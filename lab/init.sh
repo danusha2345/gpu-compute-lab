@@ -20,6 +20,14 @@ pci=/sys/bus/pci/devices/$bdf
 [ ! -L "$pci/driver" ] || fail already-bound
 echo "GCL_KERNEL $(busybox uname -r)"
 echo "GCL_MODULE $(busybox sha256sum /gcl_pci.ko)"
+for mod in virtio virtio_ring virtio_pci_legacy_dev virtio_pci_modern_dev virtio_pci; do
+    busybox insmod "/$mod.ko" || fail "$mod"
+done
+vpci=/sys/bus/pci/devices/0000:00:03.0
+vdev=/sys/bus/virtio/devices/virtio0
+[ "$(busybox cat "$vpci/vendor")" = 0x1af4 ] || fail virtio-vendor
+[ "$(busybox cat "$vpci/device")" = 0x1050 ] || fail virtio-type
+[ -d "$vdev" ] || fail virtio-device
 
 unload() {
     busybox rmmod gcl_pci || fail rmmod
@@ -28,6 +36,8 @@ unload() {
     [ ! -L "$pci/driver" ] || fail device-still-bound
     [ ! -e "$pci/gcl_info" ] || fail attribute-remains
     [ ! -e "$pci/gcl_test" ] || fail test-remains
+    [ ! -e "$vdev/gcl_queue" ] || fail queue-remains
+    [ ! -L "$vdev/driver" ] || fail virtio-still-bound
 }
 
 busybox insmod /gcl_pci.ko || fail default-load
@@ -45,7 +55,23 @@ fi
 [ ! -L "$pci/driver" ] || fail invalid-device-bound
 echo "GCL_CONFLICT_REJECTED"
 for round in 1 2; do
-    busybox insmod /gcl_pci.ko lab=1 || fail lab-load
+    if [ "$round" = 1 ]; then
+        kicks=160
+        busybox insmod /gcl_pci.ko lab=1 immediate=1 || fail immediate
+    else
+        # A real queue with replies deliberately left unconsumed. Reset it,
+        # release backing only after reset, then reprobe with normal batching.
+        busybox insmod /gcl_pci.ko lab=1 inject_timeout=1 || fail inject
+        result=$(busybox cat "$vdev/gcl_queue") || fail injected-status
+        echo "GCL_INJECT $result"
+        [ "$result" = "status=-110 submitted=12 completed=8 depth=8 highwater=4 inflight=4 kicks=3" ] || fail injected-accounting
+        unload
+        kicks=40
+        busybox insmod /gcl_pci.ko lab=1 || fail batch
+    fi
+    result=$(busybox cat "$vdev/gcl_queue") || fail queue-status
+    echo "GCL_QUEUE $round $result"
+    [ "$result" = "status=0 submitted=160 completed=160 depth=8 highwater=4 inflight=0 kicks=$kicks" ] || fail queue
     [ -L "$driver/$bdf" ] || fail lab-bind
     info=$(busybox cat "$driver/$bdf/gcl_info") || fail sysfs-read
     echo "GCL_PROBE $round $info"

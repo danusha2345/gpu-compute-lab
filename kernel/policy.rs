@@ -1,6 +1,10 @@
 //! Freestanding PCI admission and resource policy shared with host tests.
 #![cfg_attr(not(test), no_std)]
 
+mod gpfifo;
+mod queue;
+mod virtio_wire;
+
 const VGA: u32 = 0x0300;
 const COMPUTE_3D: u32 = 0x0302;
 

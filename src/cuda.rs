@@ -80,6 +80,8 @@ macro_rules! call {
     };
 }
 
+pub mod vmm;
+
 impl Api {
     fn check(&self, name: &str, rc: i32) -> Result<()> {
         if rc == 0 {

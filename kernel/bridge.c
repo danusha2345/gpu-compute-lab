@@ -9,6 +9,8 @@ extern u32 gcl_profile(u16 vendor, u16 device, u32 class, bool lab, bool selecte
 extern u32 gcl_bar_bit(u32 index, u64 start, u64 bytes, bool memory);
 extern u64 gcl_lab_offset(u32 profile, u32 mask, u64 bytes, u16 id);
 extern u32 gcl_transaction(void __iomem *page, u32 seed);
+extern int gcl_virtio_register(void);
+extern void gcl_virtio_unregister(void);
 
 u32 gcl_read32(void __iomem *page, u32 index)
 {
@@ -188,16 +190,26 @@ static struct pci_driver gcl_driver = {
 
 static int __init gcl_init(void)
 {
+    int rc;
+
     if (lab && bdf[0])
         return -EINVAL;
     gcl_driver.id_table = lab ? lab_ids : (bdf[0] ? physical_ids : inert_ids);
-    return pci_register_driver(&gcl_driver);
+    rc = pci_register_driver(&gcl_driver);
+    if (rc || !lab)
+        return rc;
+    rc = gcl_virtio_register();
+    if (rc)
+        pci_unregister_driver(&gcl_driver);
+    return rc;
 }
 static void __exit gcl_exit(void)
 {
+    if (lab)
+        gcl_virtio_unregister();
     pci_unregister_driver(&gcl_driver);
 }
 module_init(gcl_init);
 module_exit(gcl_exit);
 MODULE_LICENSE("GPL");
-MODULE_DESCRIPTION("GPU Compute Lab PCI discovery driver (no compute/DMA)");
+MODULE_DESCRIPTION("GPU Compute Lab discovery, QEMU VGA and virtio GPU lab transport");

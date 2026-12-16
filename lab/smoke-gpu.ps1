@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)]
     [ValidatePattern('\A(?:0000)?[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[01][0-9a-fA-F]\.[0-7]\z')]
-    [string] $Pci
+    [string] $Pci,
+    [switch] $VmmOnly
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -129,6 +130,35 @@ function Measure-GpuPairs([int]$Words, [int]$Steps) {
 
 $hash = (Get-FileHash -LiteralPath $gcl -Algorithm SHA256).Hash
 Assert-GpuIdle 'initial'
+if ($VmmOnly) {
+    $index = Find-GpuIndex 'vmm' 'cuda'
+    Assert-GpuIdle 'vmm'
+    $test = Invoke-GpuTool 'vmm' $gcl "vmm $index" 45
+    if ($test.stdout.Trim() -notmatch '^PASS vmm .+ granule_bytes=(\d+) handles=2 va_ranges=1 maps=4 streams=2 event_waits=2 verified_bytes=(\d+) cleanup=ok$') {
+        throw "VMM verification incomplete: $($test.stdout)"
+    }
+    if ([long]$Matches[1] -lt 4096 -or [long]$Matches[2] -ne (4 * [long]$Matches[1])) {
+        throw 'VMM verification length mismatch'
+    }
+    $granule = [long]$Matches[1]
+    Start-Sleep -Seconds 2
+    $index = Find-GpuIndex 'compute-vmm' 'cuda'
+    Assert-GpuIdle 'compute-vmm'
+    $compute = Invoke-GpuTool 'compute-vmm' $gcl "compute-vmm $index" 45
+    if ($compute.stdout.Trim() -notmatch '^PASS compute-vmm .+ granule_bytes=(\d+) handles=2 va_ranges=1 maps=4 streams=2 event_waits=4 kernels=12 cpu_checks=6 verified_bytes=(\d+) cleanup=ok$') {
+        throw "VMM compute verification incomplete: $($compute.stdout)"
+    }
+    if ([long]$Matches[1] -ne $granule -or [long]$Matches[2] -ne (6 * $granule)) {
+        throw 'VMM compute length mismatch'
+    }
+    if ((Get-FileHash -LiteralPath $gcl -Algorithm SHA256).Hash -ne $hash) { throw 'Binary changed during run' }
+    $report = [pscustomobject]@{
+        status = 'PASS'; pci = $bdf; executable_sha256 = $hash; result = $test.stdout.Trim(); compute = $compute.stdout.Trim()
+    } | ConvertTo-Json
+    [IO.File]::WriteAllText((Join-Path $folder.FullName 'summary.json'), $report)
+    Write-Output $report
+    return
+}
 foreach ($backend in 'cuda', 'opencl') {
     $label = "check-$backend"
     $index = Find-GpuIndex $label $backend

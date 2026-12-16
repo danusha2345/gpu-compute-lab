@@ -8,6 +8,39 @@ use std::ffi::CString;
 
 #[test]
 #[ignore = "needs GCL_REQUIRE_PCI and GCL_CUDA_INDEX on an idle GPU"]
+fn vmm_write_only_remap_and_failed_views() {
+    use gpu_compute_lab::cuda::vmm::with_pool;
+    let index = std::env::var("GCL_CUDA_INDEX").unwrap().parse().unwrap();
+    let err = with_pool(index, |p| {
+        assert!(p.map(2, |_| Ok(())).is_err());
+        let refused = p.map(0, |m| m.read().map(|_| ())).unwrap_err();
+        assert!(refused.contains("uninitialized"));
+        assert!(p.map(1, |m| m.fill(9)).is_err());
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(err, "VMM callback discarded a failed mapping");
+    let err = with_pool(index, |p| p.map(0, |m| m.upload(&[1, 2, 3]))).unwrap_err();
+    assert!(err.starts_with("VMM upload expected") && !err.contains("cleanup"));
+    with_pool(index, |p| {
+        let mut expected = input(p.words(), 0xabcd);
+        p.map(0, |m| {
+            m.upload(&expected)?;
+            m.dispatch(5)
+        })?;
+        p.map(1, |m| m.fill(0xfeed))?;
+        reference(&mut expected, 5);
+        p.map(0, |m| m.verify(&expected))?;
+        p.map(1, |m| {
+            assert!(m.read()?.iter().all(|v| *v == 0xfeed));
+            Ok(())
+        })
+    })
+    .unwrap();
+}
+
+#[test]
+#[ignore = "needs GCL_REQUIRE_PCI and GCL_CUDA_INDEX on an idle GPU"]
 fn two_contexts_custom_ptx_and_recapture() {
     assert!(!std::env::var("GCL_REQUIRE_PCI").unwrap().is_empty());
     let i = std::env::var("GCL_CUDA_INDEX")

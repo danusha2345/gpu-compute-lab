@@ -33,7 +33,7 @@ case ${1:-} in
         k="$tmp/usr/src/linux-headers-$version"
         sed -i "s|/usr/src/|$tmp/usr/src/|" "$k/Makefile"
         mkdir "$tmp/kernel"
-        cp kernel/{Makefile,bridge.c,policy.rs} "$tmp/kernel/"
+        cp kernel/{Makefile,bridge.c,virtio.c,policy.rs,gpfifo.rs,queue.rs,virtio_wire.rs} "$tmp/kernel/"
         make -C "$k" CC=gcc-12 M="$tmp/kernel" modules
         module="$tmp/kernel/gcl_pci.ko"
         ;;
@@ -46,6 +46,7 @@ install -m755 "$tmp/bin/busybox" "$fs/bin/"
 ln -s busybox "$fs/bin/sh"
 install -m755 lab/init.sh "$fs/init"
 install -m644 "$module" "$fs/gcl_pci.ko"
+cp "$tmp/lib/modules/$version/kernel/drivers/virtio/"{virtio,virtio_ring,virtio_pci_legacy_dev,virtio_pci_modern_dev,virtio_pci}.ko "$fs/"
 (
     cd "$fs"
     find . -exec touch -h -d @0 {} +

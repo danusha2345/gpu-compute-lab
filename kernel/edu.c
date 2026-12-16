@@ -156,7 +156,7 @@ struct edu_bus {
     bool corrupt;
     bool launched;
     u32 fault, mask, tpcs, regions;
-    u64 candidate;
+    u64 candidate, free_bytes, table_pages, copied;
     unsigned int snapshots;
     dma_addr_t metadata;
     u8 *cpu;
@@ -455,7 +455,7 @@ int gcl_gsp_platform(void *ctx, u64 *words)
     return 0;
 }
 
-void gcl_gsp_record(void *ctx, u32 mask, u32 tpcs, u32 regions, u64 bytes)
+void gcl_gsp_record(void *ctx, u32 mask, u32 tpcs, u32 regions, u64 bytes, const u64 *memory)
 {
     struct edu_bus *b = ctx;
 
@@ -463,6 +463,9 @@ void gcl_gsp_record(void *ctx, u32 mask, u32 tpcs, u32 regions, u64 bytes)
     b->tpcs = tpcs;
     b->regions = regions;
     b->candidate = bytes;
+    b->free_bytes = memory[0];
+    b->table_pages = memory[1];
+    b->copied = memory[2];
 }
 
 /* Model the two cold-start mailbox words without any physical mailbox
@@ -553,11 +556,15 @@ int gcl_boot_step(void *ctx, u32 step, u64 epoch, u32 fault)
             (s->bus.launched || gcl_gsp_load(&s->bus, GSP_CMD + 16) ||
              s->bus.snapshots != fault - 11))
             return -EILSEQ;
-        if (rc && (s->bus.mask || s->bus.tpcs || s->bus.regions || s->bus.candidate))
+        if (rc && (s->bus.mask || s->bus.tpcs || s->bus.regions || s->bus.candidate ||
+                   s->bus.free_bytes || s->bus.table_pages || s->bus.copied))
             return -EILSEQ;
-        if (!rc)
+        if (!rc) {
             dev_info(&s->pdev->dev, "GCL_INFO epoch=%llu mask=%u tpcs=%u regions=%u candidate=%llu\n",
                      epoch, s->bus.mask, s->bus.tpcs, s->bus.regions, s->bus.candidate);
+            dev_info(&s->pdev->dev, "GCL_MMU epoch=%llu tables=%llu copied=%llu free=%llu\n",
+                     epoch, s->bus.table_pages, s->bus.copied, s->bus.free_bytes);
+        }
         return rc;
     case BOOT_RECHECK:
         return edu_recheck(s);

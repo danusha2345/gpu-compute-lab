@@ -192,6 +192,7 @@ pub(crate) struct Session {
     ready: bool,
     platform: Option<cold::Platform>,
     info: Option<info::Info>,
+    regions: [crate::vram::Range; info::MAX_REGIONS],
     startup: Startup,
     pending: Option<(u32, u64)>,
 }
@@ -277,7 +278,10 @@ impl Session {
                 if p.result != 0 {
                     return Err(BAD);
                 }
-                snapshot = Some(info::decode(p.payload, platform.ok_or(BAD)?).ok_or(BAD)?);
+                snapshot = Some(
+                    info::decode_into(p.payload, platform.ok_or(BAD)?, &mut self.regions)
+                        .ok_or(BAD)?,
+                );
             }
             Ok(p)
         })?;

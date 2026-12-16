@@ -341,7 +341,11 @@ pub(super) fn exchange(
     }
     let consumed = if mode == 7 { 5 } else { 3 };
     require(host.pending.is_none() && io.load(CMD + READ) == consumed && io.load(MSG + READ) == 4)?;
-    io.record(host.info.ok_or(IO)?);
+    let config = host.info.ok_or(IO)?;
+    let valid = host.regions.get(..config.usable).ok_or(BAD)?;
+    // No pending RPC uses scratch after the echo. Reuse its CPU storage.
+    let memory = crate::vram_lab::exercise(valid, io.owner() as u64, epoch, scratch)?;
+    io.record(config, memory);
     Ok(())
 }
 
@@ -356,14 +360,22 @@ mod kernel {
         fn gcl_gsp_copy(ctx: *mut c_void, off: usize, buf: *mut u8, write: bool) -> i32;
         fn gcl_gsp_time() -> u64;
         fn gcl_gsp_platform(ctx: *mut c_void, words: *mut u64) -> i32;
-        fn gcl_gsp_record(ctx: *mut c_void, mask: u32, tpcs: u32, regions: u32, bytes: u64);
+        fn gcl_gsp_record(
+            ctx: *mut c_void,
+            mask: u32,
+            tpcs: u32,
+            regions: u32,
+            bytes: u64,
+            memory: *const u64,
+        );
         fn gcl_gsp_begin(ctx: *mut c_void, low: u32, high: u32) -> i32;
     }
 
     struct Bus(*mut c_void);
     impl startup::Loader for Bus {
-        fn record(&mut self, snapshot: info::Info) {
-            // SAFETY: only copied scalars, no DMA addresses or references.
+        fn record(&mut self, snapshot: info::Info, memory: crate::vram_lab::Report) {
+            let totals = [memory.free, memory.tables, memory.copied];
+            // SAFETY: C copies three scalars synchronously, no DMA addresses.
             unsafe {
                 gcl_gsp_record(
                     self.0,
@@ -371,6 +383,7 @@ mod kernel {
                     snapshot.tpcs,
                     snapshot.regions,
                     snapshot.candidate_bytes,
+                    totals.as_ptr(),
                 )
             };
         }

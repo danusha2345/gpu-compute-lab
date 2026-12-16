@@ -11,7 +11,7 @@ const STALE: i32 = -116;
 
 /// The transport checks the address against its own WPR allocation.
 pub(crate) trait Loader: Transport {
-    fn record(&mut self, snapshot: super::info::Info);
+    fn record(&mut self, snapshot: super::info::Info, memory: crate::vram_lab::Report);
     fn platform(&self) -> Result<super::cold::Platform>;
     fn launch(&mut self, low: u32, high: u32) -> Result<()>;
 }

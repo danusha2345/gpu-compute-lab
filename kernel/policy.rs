@@ -7,12 +7,15 @@ mod ga10x;
 mod gpfifo;
 mod gsp;
 mod nv_mmu;
+mod nv_space;
 #[cfg_attr(not(test), allow(dead_code))]
 mod peer;
 mod queue;
 mod trace;
 mod upload;
 mod virtio_wire;
+mod vram;
+mod vram_lab;
 
 const VGA: u32 = 0x0300;
 const COMPUTE_3D: u32 = 0x0302;

@@ -440,3 +440,166 @@ fn shared_reset_timeout() {
     reject(&mut device(), &encode(wire::shared_hello(), &[]), 110);
     println!("\nGCL_CONTEXT_TIMEOUT_OK detach=lost blocked=2 preserved=1");
 }
+
+// The test harness itself runs in process A. B and C are separate executables
+// whose stdin pipes hold them at explicit barriers. No sleep-based ordering.
+fn quota_barrier(role: &str) {
+    println!("\nGCL_QUOTA_READY role={role} pid={}", std::process::id());
+    std::io::stdout().flush().unwrap();
+    let mut byte = [0];
+    std::io::stdin().read_exact(&mut byte).unwrap();
+    assert_eq!(byte, [1]);
+}
+
+fn quota_child(role: &str) -> std::process::Child {
+    use std::{
+        io::BufRead,
+        process::{Command, Stdio},
+    };
+    let mut child = Command::new("/gcl-tests")
+        .args([
+            "--ignored",
+            "--exact",
+            "scheduler::trace::guest::quota_participant",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("GCL_QUOTA_ROLE", role)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ready = format!("GCL_QUOTA_READY role={role} pid={}", child.id());
+    let mut output = std::io::BufReader::new(child.stdout.as_mut().unwrap());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert_ne!(
+            output.read_line(&mut line).unwrap(),
+            0,
+            "child {role} exited before barrier"
+        );
+        if line.trim_end() == ready {
+            break;
+        }
+    }
+    child
+}
+
+#[test]
+#[ignore = "spawned by shared_quota in the isolated guest"]
+fn quota_participant() {
+    let join = encode(wire::shared_hello(), &[]);
+    match std::env::var("GCL_QUOTA_ROLE").unwrap().as_str() {
+        "victim" => {
+            let mut page = Shared::new(5, 1);
+            let reserved = [Shared::new(6, 1), Shared::new(7, 1)];
+            page.submit();
+            let mut prefix = [0; 7];
+            page.fd.read_exact(&mut prefix).unwrap();
+            assert_eq!(&prefix, b"GCL5ACK");
+            reject(&mut device(), &join, 122);
+            // SIGKILL must reclaim a live backing and two empty reservations.
+            quota_barrier("victim");
+            drop((page, reserved));
+            panic!("victim was not killed");
+        }
+        "survivor" => {
+            let mut live = Shared::new(8, 2);
+            live.submit();
+            let initial = live.finish();
+            assert_eq!(&initial[11..14], &[172, 174, 172]);
+            let mut retry = device();
+            reject(&mut retry, &join, 28);
+            quota_barrier("survivor");
+            // Reuse the same fd rejected by the device limit. B's last close
+            // must have retired both fences before its slot is reusable.
+            assert_eq!(retry.write(&join).unwrap(), BYTES);
+            let welcome = read(&mut retry);
+            assert_eq!(welcome[12], 177);
+            let mut reclaimed = Shared {
+                fd: retry,
+                session: Session::from_shared_welcome(welcome, 3).unwrap(),
+                ranges: Ranges::new(1, JobEpoch::default()).unwrap(),
+                client: 9,
+            };
+            reclaimed.submit();
+            assert_eq!(&reclaimed.finish()[11..14], &[178, 180, 178]);
+            let empty = Shared::new(10, 1);
+            reject(&mut device(), &join, 122);
+            live.submit();
+            let after = live.finish();
+            assert_eq!(&after[2..5], &initial[2..5]);
+            assert_eq!(&after[11..14], &[181, 181, 172]);
+            for page in [reclaimed, live] {
+                let (mut fd, end) = page.release();
+                end.confirm(read(&mut fd)).unwrap();
+            }
+            drop(empty);
+            println!("\nGCL_QUOTA_REUSE_OK");
+        }
+        _ => panic!("unknown quota participant"),
+    }
+}
+
+#[test]
+#[ignore = "requires lab=1 shared_quota=3 shared_capacity=7 in the isolated guest"]
+fn shared_quota() {
+    use std::os::unix::process::ExitStatusExt;
+    let join = encode(wire::shared_hello(), &[]);
+    let mut malformed = wire::shared_hello();
+    malformed[13] = 1;
+    reject(&mut device(), &encode(malformed, &[]), 22);
+    let mut live = Shared::new(0, 2);
+    let mut victim = Shared::new(1, 1);
+    let reserved = Shared::new(2, 1);
+    live.submit();
+    assert_eq!(live.finish()[13], 161);
+    victim.submit();
+    assert_eq!(victim.finish()[13], 164);
+
+    // dup holds its original charge after close. Another thread has the
+    // same TGID as the test runner thread, even though its TID differs.
+    let duplicate = reserved.fd.try_clone().unwrap();
+    drop(reserved);
+    std::thread::scope(|scope| {
+        scope.spawn(|| reject(&mut device(), &join, 122));
+    });
+    drop(duplicate);
+    let hold = Shared::new(3, 1);
+    let reset = victim.session.into_reset().unwrap();
+    let request = encode(*reset.request(), &[]);
+    assert_eq!(victim.fd.write(&request).unwrap(), BYTES);
+    let mut replacement = Shared::new(4, 1);
+    reject(&mut replacement.fd, &request, 116);
+    reject(&mut victim.fd, &request, 32);
+    reset.confirm(read(&mut victim.fd)).unwrap();
+    reject(&mut device(), &join, 122);
+
+    let mut b = quota_child("victim");
+    let mut c = quota_child("survivor");
+    assert_ne!(b.id(), c.id());
+    assert_ne!(std::process::id(), b.id());
+    assert_ne!(std::process::id(), c.id());
+    // Seven simultaneous leases. C's failed join cannot change A's page.
+    live.submit();
+    assert_eq!(&live.finish()[11..14], &[175, 175, 161]);
+    b.kill().unwrap();
+    assert_eq!(b.wait().unwrap().signal(), Some(9));
+    c.stdin.take().unwrap().write_all(&[1]).unwrap();
+    let result = c.wait_with_output().unwrap();
+    assert!(
+        result.status.success()
+            && String::from_utf8_lossy(&result.stdout).contains("GCL_QUOTA_REUSE_OK"),
+        "{result:?}"
+    );
+    let (mut fd, end) = live.release();
+    let receipt = read(&mut fd);
+    assert_eq!(&receipt[11..14], &[186, 187, 161]);
+    end.confirm(receipt).unwrap();
+    drop((hold, replacement));
+    drop(open(3));
+    println!(
+        "\nGCL_QUOTA_OK processes=3 limit=3 capacity=7 edquot=4 enospc=1 dup=1 killed=1 reset=1 reused=1"
+    );
+}

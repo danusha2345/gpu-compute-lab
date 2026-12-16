@@ -4,6 +4,8 @@ use super::gpfifo;
 
 #[path = "nv_channel.rs"]
 mod channel;
+#[path = "quotas.rs"]
+mod quotas;
 
 const DEPTH: usize = 8;
 const PAGE: u64 = 4096;

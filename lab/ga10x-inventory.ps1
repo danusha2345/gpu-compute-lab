@@ -1,13 +1,22 @@
 #requires -Version 5.1
-# Read-only EPYC inventory. No raw tool output, process list or persistent IDs.
+# Read-only NVIDIA inventory. No raw tool output, process list or persistent IDs.
 # powershell.exe -NoProfile -File .\lab\ga10x-inventory.ps1
 [CmdletBinding()]
-param()
+param([string[]] $Pci = @())
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$targets = @('0000:01:00.0', '0000:21:00.0')
-$expectedId = '10de:2204'
+$targets = @()
+foreach ($item in $Pci) {
+    foreach ($part in $item.Split(',')) {
+        if ($part.Trim() -notmatch '^(?:0000)?([0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7])$') {
+            throw 'Expected PCI addresses dddd:bb:dd.f'
+        }
+        $target = $Matches[1].ToLowerInvariant()
+        if ($target -in $targets) { throw 'Duplicate PCI address' }
+        $targets += $target
+    }
+}
 $tool = Get-Command nvidia-smi.exe -CommandType Application -ErrorAction SilentlyContinue |
     Select-Object -First 1
 
@@ -49,7 +58,6 @@ function Get-GaRows([string[]] $Fields) {
         if ($cells.Count -ne $Fields.Count -or $cells[0] -notmatch '^[0-9]{1,4}$') { continue }
         if ($cells[1] -notmatch '^(?:0000)?([0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7])$') { continue }
         $address = $Matches[1].ToLowerInvariant()
-        if ($address -notin $targets) { continue }
         $row = @{ index = [int] $cells[0]; pci = $address }
         for ($i = 2; $i -lt $Fields.Count; $i++) { $row[$Fields[$i]] = $cells[$i] }
         $row
@@ -66,6 +74,34 @@ function ConvertTo-GaId([string] $Value) {
 
 function ConvertTo-GaInteger([string] $Value) {
     if ($Value -match '^[1-9][0-9]{0,7}$') { return [int] $Value }
+}
+
+function Get-GaPnp {
+    try {
+        $controllers = @(Get-CimInstance -ClassName Win32_VideoController -Property PNPDeviceID -ErrorAction Stop)
+    } catch { return }
+    foreach ($controller in $controllers) {
+        $instance = $controller.PNPDeviceID
+        if ($instance -notmatch '^PCI\\VEN_(10DE)&DEV_([0-9A-F]{4})&SUBSYS_([0-9A-F]{8})&REV_([0-9A-F]{2})\\') { continue }
+        $candidate = @{
+            id = ('10de:' + $Matches[2]).ToLowerInvariant()
+            subsystem = ConvertTo-GaId $Matches[3]
+            revision = $Matches[4].ToLowerInvariant()
+        }
+        try {
+            $keys = @('DEVPKEY_Device_BusNumber','DEVPKEY_Device_Address')
+            $props = @(Get-PnpDeviceProperty -InstanceId $instance -KeyName $keys -ErrorAction Stop -WarningAction SilentlyContinue)
+            $bus = @($props | Where-Object { $_.KeyName -eq $keys[0] -and $_.InstanceId -eq $instance })
+            $addr = @($props | Where-Object { $_.KeyName -eq $keys[1] -and $_.InstanceId -eq $instance })
+            if ($bus.Count -ne 1 -or $addr.Count -ne 1 -or $null -eq $bus[0].Data -or $null -eq $addr[0].Data) { continue }
+            $b = [uint32]$bus[0].Data
+            $d = [uint32]$addr[0].Data -shr 16
+            $f = [uint32]$addr[0].Data -band 65535
+            if ($b -gt 255 -or $d -gt 31 -or $f -gt 7) { continue }
+            $candidate.bdf = '{0:x2}:{1:x2}.{2}' -f $b,$d,$f
+            $candidate
+        } catch { continue }
+    }
 }
 
 function Get-GaLink($Row, [string] $When) {
@@ -122,6 +158,9 @@ if ($rows.Count -eq 0 -and $null -ne $tool) {
     }
 }
 
+if (-not $targets.Count) { $targets = @($rows | ForEach-Object { $_.pci } | Select-Object -Unique) }
+$pnp = @()
+if ($rows.Count) { $pnp = @(Get-GaPnp) }
 $missing = @()
 $cards = @()
 foreach ($target in $targets) {
@@ -132,13 +171,28 @@ foreach ($target in $targets) {
     }
     $r = $hits[0]
     $id = ConvertTo-GaId $r['pci.device_id']
+    $subsystem = ConvertTo-GaId $r['pci.sub_device_id']
+    $bdf = $target.Substring(5)
+    $candidates = @($pnp | Where-Object { $_.bdf -eq $bdf })
+    $same = @($rows | Where-Object { $_.pci.Substring(5) -eq $bdf })
+    $check = 'unavailable'
+    $revision = $null
+    if ($candidates.Count -gt 1 -or $same.Count -ne 1) {
+        $check = 'ambiguous'
+    } elseif ($candidates.Count -eq 1 -and $id -and $subsystem -and $candidates[0].subsystem) {
+        if ($candidates[0].id -eq $id -and $candidates[0].subsystem -eq $subsystem) {
+            $check = 'matched'
+            $revision = $candidates[0].revision
+        } else { $check = 'mismatch' }
+    }
     $card = [ordered]@{
         pci = $target
         index = $r.index
-        model = $(if ($r['name'] -match '^(?:NVIDIA )?GeForce RTX 3090$') { 'GeForce RTX 3090' })
+        model = $(if ($r['name'] -match '^[a-z0-9][a-z0-9 ._()+-]{0,95}$') { $r['name'] })
         pci_id = $id
-        expected_ga102 = ($id -eq $expectedId)
-        subsystem_id = ConvertTo-GaId $r['pci.sub_device_id']
+        subsystem_id = $subsystem
+        revision = $revision
+        pnp_bdf_subsystem = $check
         memory_mib = ConvertTo-GaInteger $r['memory.total']
         driver_version = $(if ($r['driver_version'] -match '^[0-9]{1,5}(\.[0-9]{1,5}){1,4}$') { $r['driver_version'] })
         driver_model = $(if ($r['driver_model.current'] -in @('WDDM','TCC','MCDM')) { $r['driver_model.current'] })
@@ -147,7 +201,6 @@ foreach ($target in $targets) {
         pcie_current = Get-GaLink $r 'current'
         pcie_max = Get-GaLink $r 'max'
     }
-    if (-not $card.expected_ga102) { $missing += "$target expected_10de_2204_unconfirmed" }
     foreach ($key in @($card.Keys)) {
         if ($null -eq $card[$key]) {
             # Windows PowerShell otherwise serializes AutomationNull as {}.
@@ -166,36 +219,46 @@ foreach ($target in $targets) {
     $cards += $card
 }
 
-$ab = $null
-$ba = $null
-if ($cards.Count -eq 2 -and $cards[0].index -ne $cards[1].index) {
+$routes = @()
+if ($cards.Count -gt 1) {
     $matrix = Invoke-GaRead 'topo -m'
     $after = @(Get-GaRows $base)
-    $stable = $true
+    $stable = @{}
     foreach ($card in $cards) {
         $same = @($after | Where-Object { $_.pci -eq $card.pci })
-        if ($same.Count -ne 1 -or $same[0].index -ne $card.index) { $stable = $false }
+        $beforeIndex = @($rows | Where-Object { $_.index -eq $card.index })
+        $afterIndex = @($after | Where-Object { $_.index -eq $card.index })
+        $stable[$card.pci] = ($same.Count -eq 1 -and $same[0].index -eq $card.index -and
+            $beforeIndex.Count -eq 1 -and $afterIndex.Count -eq 1)
     }
-    if ($stable -and $matrix) {
-        $ab = Get-GaRoute $matrix $cards[0].index $cards[1].index
-        $ba = Get-GaRoute $matrix $cards[1].index $cards[0].index
+    foreach ($from in $cards) {
+        foreach ($to in $cards) {
+            if ($from.pci -eq $to.pci) { continue }
+            $link = $null
+            if ($matrix -and $stable[$from.pci] -and $stable[$to.pci]) {
+                $link = Get-GaRoute $matrix $from.index $to.index
+            }
+            if (-not $link) {
+                $link = $null
+                $missing += "topology $($from.pci) $($to.pci)"
+            }
+            $routes += [ordered]@{ from = $from.pci; to = $to.pci; link = $link }
+        }
     }
 }
-if (-not $ab) { $ab = $null }
-if (-not $ba) { $ba = $null }
-if (-not $ab -or -not $ba) { $missing += 'topology_unconfirmed' }
 if ($null -eq $tool) { $missing += 'nvidia_smi_unavailable' }
+elseif (-not $rows.Count) { $missing += 'nvidia_smi_no_rows' }
 
 [ordered]@{
-    schema = 'gcl.ga10x.inventory.v1'
+    schema = 'gcl.ga10x.inventory.v2'
     observed_utc = [DateTime]::UtcNow.ToString('o')
-    source = 'nvidia-smi'
+    source = 'nvidia-smi + Win32_VideoController + Get-PnpDeviceProperty'
     status = $(if ($cards.Count -eq 0) { 'unavailable' } elseif ($missing.Count) { 'partial' } else { 'ok' })
     targets = $targets
     cards = $cards
-    topology = [ordered]@{ source = 'topo -m'; a_to_b = $ab; b_to_a = $ba }
+    topology = [ordered]@{ source = 'topo -m'; routes = $routes }
     missing = $missing
-    not_established = @('pci_revision','boot_vga','exclusive_ownership','linux_driver',
+    not_established = @('boot_vga','exclusive_ownership','linux_driver',
         'bar_layout','iommu_isolation','gsp_authentication','recovery_console',
         'power_and_cooling_margin','direct_p2p','measured_pcie_bandwidth')
 } | ConvertTo-Json -Depth 6

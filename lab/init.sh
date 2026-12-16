@@ -329,6 +329,39 @@ for mode in shared_reset_timeout shared_reset; do
     echo "GCL_CONTEXT_STATS $mode $stats"
     [ "$stats" = "$counts" ] || fail "stats-$mode"
 done
+for option in shared_quota=9 shared_capacity=9; do
+    if busybox insmod /gcl_pci.ko lab=1 "$option"; then
+        fail "accepted-$option"
+    fi
+    [ ! -d /sys/module/gcl_pci ] && [ ! -e /dev/gcl-vgpu ] || fail "partial-$option"
+done
+echo GCL_QUOTA_LIMITS_REJECTED
+for mode in quota_timeout shared_quota; do
+    if [ "$mode" = quota_timeout ]; then
+        # Replay the lost DETACH case under quota. No charge can be refunded
+        # by close while the common device status is uncertain.
+        busybox insmod /gcl_pci.ko lab=1 shared_quota=2 shared_capacity=2 inject_user_timeout=1 || fail "load-$mode"
+        evidence=$(GCL_LAB_SHARED=1 /gcl-tests --ignored --exact scheduler::trace::guest::shared_reset_timeout --nocapture --test-threads=1) || fail "$mode"
+        case "$evidence" in
+            *"GCL_CONTEXT_TIMEOUT_OK detach=lost blocked=2 preserved=1"*) ;;
+            *) fail quota-timeout-client ;;
+        esac
+        expected="status=-110 submitted=167 completed=166 depth=8 highwater=4 inflight=1 kicks=47 shadow_bytes=6912"
+        counts="limit=2 capacity=2 admitted=2 returned=0 edquot=0 enospc=0 peak=2 held=2 drained_refs=2"
+    else
+        busybox insmod /gcl_pci.ko lab=1 shared_quota=3 shared_capacity=7 || fail "load-$mode"
+        GCL_LAB_SHARED=1 /gcl-tests --ignored --exact scheduler::trace::guest::shared_quota --nocapture --test-threads=1 || fail "$mode"
+        expected="status=0 submitted=187 completed=187 depth=8 highwater=4 inflight=0 kicks=67 shadow_bytes=6912"
+        counts="limit=3 capacity=7 admitted=11 returned=11 edquot=4 enospc=1 peak=7 held=0 drained_refs=0"
+    fi
+    result=$(busybox cat "$vdev/gcl_queue") || fail "status-$mode"
+    echo "GCL_QUOTA_QUEUE $mode $result"
+    [ "$result" = "$expected" ] || fail "counters-$mode"
+    unload
+    stats=$(busybox dmesg | busybox sed -n 's/^.*GCL_QUOTA_STATS //p' | busybox tail -n 1)
+    echo "GCL_QUOTA_STATS $mode $stats"
+    [ "$stats" = "$counts" ] || fail "stats-$mode"
+done
 if busybox grep -qw 'gcl_dma=1' /proc/cmdline; then
     edu=/sys/bus/pci/devices/0000:00:05.0
     [ "$(busybox cat "$edu/vendor")" = 0x1234 ] && [ "$(busybox cat "$edu/device")" = 0x11e8 ] || fail edu-id

@@ -3,6 +3,7 @@
 #include <linux/completion.h>
 #include <linux/dma-mapping.h>
 #include <linux/fs.h>
+#include <linux/firmware.h>
 #include <linux/interrupt.h>
 #include <linux/iopoll.h>
 #include <linux/kref.h>
@@ -20,7 +21,11 @@
 #define RUN 0x98
 #define IRQ_DMA 0x100
 
-static bool edu, edu_timeout;
+static bool edu, edu_timeout, radix_lab, radix_partial;
+module_param(radix_lab, bool, 0444);
+module_param(radix_partial, bool, 0444);
+MODULE_PARM_DESC(radix_lab, "Read back pinned GSP pages as inert data on the virtual EDU device");
+MODULE_PARM_DESC(radix_partial, "Stop EDU radix page allocation after 24 pages");
 module_param(edu, bool, 0444);
 module_param(edu_timeout, bool, 0444);
 MODULE_PARM_DESC(edu, "Enable only the QEMU EDU DMA controller in slot 05 with lab=1");
@@ -89,6 +94,126 @@ int gcl_edu_transfer(void *ctx, u64 src, u64 dst, u64 bytes, u32 cmd)
         return -EIO;
     dma_rmb();
     return 0;
+}
+
+/* Test real Linux DMA mappings with a virtual device. The opaque GSP file
+ * is test data. The EDU driver never executes it, and never binds a GPU. */
+#define RX_TABLES 21
+#define RX_IMAGE 9288
+#define RX_TOTAL (RX_TABLES + RX_IMAGE)
+struct gcl_radix_workspace {
+    u64 dma[RX_TOTAL];
+    __le64 tables[RX_TABLES][512];
+    u64 seen[32768];
+};
+extern size_t gcl_ga10x_radix(const u8 *, size_t, struct gcl_radix_workspace *, size_t, u64);
+extern int gcl_ga10x_reference(struct device *, const struct firmware **);
+
+/* Compare virtual DMA readback against independent host memory. The pages
+ * have already been allocated and indexed by the kernel. No value obtained
+ * from device memory is ever used as a DMA command address. */
+static int edu_check_page(struct edu_device *d, dma_addr_t src, const void *expected)
+{
+    int rc;
+    u8 *rx = d->rx.cpu + GUARD;
+
+    memset(rx, 0xa5, BLOCK);
+    dma_wmb();
+    rc = gcl_edu_transfer(d, src, 0x40000, BLOCK, 5);
+    if (!rc)
+        rc = gcl_edu_transfer(d, 0x40000, d->rx.dma + GUARD, BLOCK, 7);
+    if (!rc && memcmp(rx, expected, BLOCK))
+        rc = -EILSEQ;
+    return rc;
+}
+
+static int edu_radix(struct pci_dev *p, struct edu_device *d, bool *quarantine)
+{
+    static const unsigned int samples[] = { 0, 511, 512, RX_IMAGE - 1 };
+    struct gcl_radix_workspace *w;
+    const struct firmware *fw;
+    unsigned int n = 0, i, released = 0;
+    void **cpu;
+    size_t offset;
+    u32 cmd;
+    int rc = gcl_ga10x_reference(&p->dev, &fw);
+
+    if (rc) {
+        dev_info(&p->dev, "GCL_RADIX_REJECT rc=%d allocated=0\n", rc);
+        return rc;
+    }
+    rc = -ENOMEM;
+    w = kvzalloc(sizeof(*w), GFP_KERNEL);
+    cpu = kvcalloc(RX_TOTAL, sizeof(*cpu), GFP_KERNEL);
+    if (!w || !cpu)
+        goto out;
+    for (; n < RX_TOTAL; n++) {
+        dma_addr_t addr;
+
+        if (radix_partial && n == RX_TABLES + 3)
+            goto out;
+        cpu[n] = dma_alloc_coherent(&p->dev, BLOCK, &addr, GFP_KERNEL);
+        if (!cpu[n])
+            goto out;
+        w->dma[n] = addr;
+    }
+    rc = -EINVAL;
+    offset = gcl_ga10x_radix(fw->data, fw->size, w, sizeof(*w), DMA_BIT_MASK(32));
+    if (!offset || fw->size < RX_IMAGE * BLOCK || offset > fw->size - RX_IMAGE * BLOCK)
+        goto out;
+    for (i = 0; i < RX_TABLES; i++)
+        memcpy(cpu[i], w->tables[i], BLOCK);
+    for (i = 0; i < RX_IMAGE; i++)
+        memcpy(cpu[RX_TABLES + i], fw->data + offset + i * BLOCK, BLOCK);
+    dma_wmb();
+
+    /* Independent full traversal before the first submission. */
+    rc = -EILSEQ;
+    if (le64_to_cpup(cpu[0]) != w->dma[1])
+        goto out;
+    for (i = 0; i < RX_IMAGE; i++) {
+        unsigned int leaf = 2 + i / 512;
+        const __le64 *directory = cpu[1], *entries = cpu[leaf];
+
+        if (le64_to_cpu(directory[i / 512]) != w->dma[leaf] ||
+            le64_to_cpu(entries[i % 512]) != w->dma[RX_TABLES + i] ||
+            memcmp(cpu[RX_TABLES + i], fw->data + offset + i * BLOCK, BLOCK))
+            goto out;
+    }
+    for (i = 0; i < RX_TABLES; i++) {
+        rc = edu_check_page(d, w->dma[i], w->tables[i]);
+        if (rc)
+            goto out;
+    }
+    for (i = 0; i < ARRAY_SIZE(samples); i++) {
+        unsigned int page = samples[i];
+
+        rc = edu_check_page(d, w->dma[RX_TABLES + page],
+                            fw->data + offset + page * BLOCK);
+        if (rc)
+            goto out;
+    }
+    dev_info(&p->dev, "GCL_RADIX_OK digest=4 offset=%zu pages=%u cpu_bytes=%u dma_tables=%u dma_data=%zu irq=%d gsp_started=0\n",
+             offset, RX_IMAGE, RX_IMAGE * BLOCK, RX_TABLES, ARRAY_SIZE(samples),
+             atomic_read(&d->irqs));
+out:
+    /* A timed-out controller may still own a coherent page. Drain before
+     * releasing any of the pages, including the common TX/RX buffers. */
+    if (d->issued && readl_poll_timeout(d->bar + RUN, cmd, !(cmd & 1), 500, 2000000)) {
+        *quarantine = true;
+        rc = -EBUSY;
+    } else {
+        for (; released < n; released++) {
+            i = n - released - 1;
+            dma_free_coherent(&p->dev, BLOCK, cpu[i], w->dma[i]);
+        }
+    }
+    dev_info(&p->dev, "GCL_RADIX_RELEASE rc=%d allocated=%u released=%u commands=%llu quarantine=%u\n",
+             rc, n, released, d->issued, *quarantine);
+    kvfree(cpu);
+    kvfree(w);
+    release_firmware(fw);
+    return rc;
 }
 
 static void edu_free(struct kref *ref)
@@ -210,6 +335,7 @@ static int edu_probe(struct pci_dev *p, const struct pci_device_id *id)
 {
     struct edu_device *d;
     int rc;
+    bool quarantine = false;
 
     if (strcmp(pci_name(p), "0000:00:05.0") ||
         !(pci_resource_flags(p, 0) & IORESOURCE_MEM) || pci_resource_len(p, 0) != SZ_1M)
@@ -256,8 +382,11 @@ static int edu_probe(struct pci_dev *p, const struct pci_device_id *id)
     if (rc)
         goto irq;
     pci_set_master(p);
-    d->live = true;
-    rc = misc_register(&d->misc);
+    rc = radix_lab ? edu_radix(p, d, &quarantine) : 0;
+    if (!rc) {
+        d->live = true;
+        rc = misc_register(&d->misc);
+    }
     if (!rc)
         return 0;
     pci_clear_master(p);
@@ -267,6 +396,8 @@ irq:
 vectors:
     pci_free_irq_vectors(p);
 rx:
+    if (quarantine)
+        goto free;
     dma_free_coherent(&p->dev, ALLOC, d->rx.cpu, d->rx.dma);
 tx:
     dma_free_coherent(&p->dev, ALLOC, d->tx.cpu, d->tx.dma);

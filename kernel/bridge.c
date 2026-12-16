@@ -2,6 +2,7 @@
 // Physical adapters are discovery-only. Active I/O is limited to QEMU devices.
 #include <linux/module.h>
 #include <linux/firmware.h>
+#include <crypto/sha2.h>
 #include <linux/iommu.h>
 #include <linux/pci.h>
 #include <linux/io.h>
@@ -115,13 +116,62 @@ static int gcl_ga10x_report(struct pci_dev *pdev, u32 headers, char *buf, int po
     return pos;
 }
 
+static const char * const names[] = { "gsp", "booter_load", "booter_unload", "bootloader" };
+
+/* Byte identity against the reference manifest, independent of hardware
+ * authentication. Never hash a file whose structure or size was rejected. */
+static bool gcl_pinned_digest(unsigned int kind, const struct firmware *fw)
+{
+    static const char * const hashes[] = {
+        "e30231ec0d317021770e16c81ae2c0553f728d0344248827582f78132c9447d4",
+        "3ab46bf4c70d72e8fc89d98e6bdc9b83a61954a586629d26b8b5653a620237e0",
+        "09240c83595856a0fe70d2ab3ec7325455cd8adfc48ec7b47f6fced1e5431beb",
+        "076d2a0675131ad8a8de215c611ce4271289adcc03e2cf39995f9b29079e2136",
+    };
+    u8 digest[SHA256_DIGEST_SIZE], expected[SHA256_DIGEST_SIZE];
+
+    if (kind >= ARRAY_SIZE(hashes) || hex2bin(expected, hashes[kind], sizeof(expected)))
+        return false;
+    sha256(fw->data, fw->size, digest);
+    return !memcmp(expected, digest, sizeof(expected));
+}
+
+/* Only used by the opt-in EDU test on a virtual PCI device. Verify all four
+ * files, keeping the same immutable RM allocation for DMA preparation. */
+int gcl_ga10x_reference(struct device *dev, const struct firmware **image)
+{
+    unsigned int i;
+
+    *image = NULL;
+    for (i = ARRAY_SIZE(names); i-- > 0;) {
+        const struct firmware *fw;
+        char name[96];
+        int rc;
+
+        snprintf(name, sizeof(name), "nvidia/ga102/gsp/%s-535.113.01.bin", names[i]);
+        rc = request_firmware_direct(&fw, name, dev);
+        if (rc)
+            return rc;
+        if (gcl_ga10x_fw(102, i, fw->data, fw->size))
+            rc = -EINVAL;
+        else if (!gcl_pinned_digest(i, fw))
+            rc = -EBADMSG;
+        if (i == 0 && !rc)
+            *image = fw;
+        else
+            release_firmware(fw);
+        if (rc)
+            return rc;
+    }
+    return 0;
+}
+
 static ssize_t gcl_firmware_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
-    static const char * const names[] = { "gsp", "booter_load", "booter_unload", "bootloader" };
     struct pci_dev *pdev = to_pci_dev(dev);
     u32 chip = gcl_ga10x_chip(pdev->vendor, pdev->device, pdev->class);
     int i, pos, rc;
-    u32 headers = 0;
+    u32 headers = 0, pinned = 0;
 
     if (profile(pdev) != 2 || !chip)
         return -ENODEV;
@@ -136,12 +186,17 @@ static ssize_t gcl_firmware_show(struct device *dev, struct device_attribute *at
         rc = request_firmware_direct(&fw, name, dev);
         bytes = rc ? 0 : fw->size;
         code = gcl_ga10x_fw(chip, i, rc ? NULL : fw->data, bytes);
-        if (!rc && !code)
+        if (!rc && !code) {
             headers |= BIT(i);
+            if (gcl_pinned_digest(i, fw))
+                pinned |= BIT(i);
+        }
         pos += sysfs_emit_at(buf, pos, "%s rc=%d bytes=%zu format=%u\n", name, rc, bytes, code);
         if (!rc)
             release_firmware(fw);
     }
+    pos += sysfs_emit_at(buf, pos, "reference_sha256_mask=0x%x reference_match=%u\n",
+                         pinned, pinned == GENMASK(3, 0));
     pos = gcl_ga10x_report(pdev, headers, buf, pos);
     return pos + sysfs_emit_at(buf, pos, "headers_ok=%u authenticated=0 started=0 compute=0\n",
                                headers == 0xf);

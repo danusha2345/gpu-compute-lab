@@ -14,12 +14,19 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/pci.h>
+#include <linux/pid.h>
 #include <linux/virtio.h>
 #include <linux/virtio_config.h>
 #include <linux/virtio_ids.h>
 #include <uapi/linux/virtio_gpu.h>
 
 #define GCL_DEPTH 8
+static unsigned int shared_quota, shared_capacity;
+module_param(shared_quota, uint, 0444);
+MODULE_PARM_DESC(shared_quota, "Per-TGID shared leases on each device (0 disables, 1..8)");
+module_param(shared_capacity, uint, 0444);
+MODULE_PARM_DESC(shared_capacity, "Total shared leases on each device (0 uses all 8 slots)");
+extern int gcl_quota_pick(u64 occupied, u64 charged, u64 caller, u32 limit, u32 capacity);
 static bool immediate;
 static bool dual; /* Compatibility fixture for the original two screens. */
 static bool multi;
@@ -68,6 +75,9 @@ struct gcl_vq {
     u64 incarnation; /* Same slot and fences may be reused after rebind. */
     struct gcl_session *owner; /* Exclusive stream lease, guarded by lock. */
     unsigned long shared; /* Occupied backing pages. Mutually exclusive with owner. */
+    struct pid *payer[GCL_DEPTH]; /* One pinned TGID per charged shared slot. */
+    u64 admitted, returned, over_quota, no_space;
+    unsigned int peak;
     u64 resets, reset_discarded, reset_errors;
     u64 key; /* Stable total order for any two functions, independent of probe order. */
     char name[40];
@@ -206,6 +216,47 @@ static void gcl_log_lease(struct gcl_session *s, const char *reason, u64 token, 
             reason, before, q->last_fence, q->status, q->inflight);
 }
 
+/* q->lock protects the selection, Rust greeting check and commit. References
+ * belong to slots, not to numeric PIDs, callers of close(), or fd numbers. */
+static int gcl_pick_shared(struct gcl_vq *q, struct pid *payer)
+{
+    u64 charged = 0, mine = 0;
+    unsigned int i;
+    int rc;
+
+    for (i = 0; i < GCL_DEPTH; i++) {
+        if (!q->payer[i])
+            continue;
+        charged |= BIT_ULL(i);
+        if (q->payer[i] == payer)
+            mine |= BIT_ULL(i);
+    }
+    rc = gcl_quota_pick(q->shared, charged, mine, shared_quota, shared_capacity);
+    if (rc == -EDQUOT)
+        q->over_quota++;
+    else if (rc == -ENOSPC)
+        q->no_space++;
+    return rc;
+}
+
+/* Only after confirmed teardown (or an empty greeting). A failed queue
+ * keeps both its backing and TGID references through virtio_reset_device. */
+static void gcl_return_shared(struct gcl_session *s, bool wipe)
+{
+    struct gcl_vq *q = s->q;
+    unsigned int i = s->lease - 1;
+
+    if (wipe || shared_quota || shared_capacity)
+        memzero_explicit(page_address(q->pool[i]), PAGE_SIZE);
+    if (q->payer[i]) {
+        put_pid(q->payer[i]);
+        q->payer[i] = NULL;
+    }
+    __clear_bit(i, &q->shared);
+    s->lease = 0;
+    q->returned++;
+}
+
 static int gcl_close(struct inode *inode, struct file *file)
 {
     struct gcl_session *s = file->private_data;
@@ -228,7 +279,7 @@ static int gcl_close(struct inode *inode, struct file *file)
                           s->stream[0], before);
         if (s->lease) {
             if (q->live && !q->status)
-                __clear_bit(s->lease - 1, &q->shared);
+                gcl_return_shared(s, false);
         } else {
             q->owner = NULL;
         }
@@ -331,6 +382,7 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
     struct gcl_vq *q = s->q;
     u64 before;
     bool v5, join, reset, ended = false;
+    struct pid *payer = NULL;
     u32 lease;
     void *request;
     int rc;
@@ -351,8 +403,6 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
     lease = s->lease;
     join = !s->traced && !memcmp(request, "GCL5SHR", 8);
     reset = !memcmp(request, "GCL5RST", 8);
-    if (join)
-        lease = 1 + find_first_zero_bit(&q->shared, GCL_DEPTH);
     if (!q->live)
         rc = -ENODEV;
     else if (q->status)
@@ -363,13 +413,28 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
         rc = -EBUSY;
     else if ((s->traced && !v5) || (v5 && len < sizeof(s->trace)))
         rc = -EINVAL;
-    else if (q->shared && !lease)
+    else if (q->shared && !lease && !join)
         rc = -EBUSY;
-    else if (lease > GCL_DEPTH)
-        rc = -ENOSPC;
     else if (q->submitted > U32_MAX - 5 * GCL_DEPTH)
         rc = -EOVERFLOW;
     else {
+        if (join) {
+            if (shared_quota) {
+                payer = get_task_pid(current, PIDTYPE_TGID);
+                if (!payer) {
+                    rc = -ESRCH;
+                    goto unlock;
+                }
+            }
+            rc = gcl_pick_shared(q, payer);
+            if (rc < 0)
+                goto unlock;
+            if (!rc || rc > GCL_DEPTH) {
+                rc = -EIO;
+                goto unlock;
+            }
+            lease = rc;
+        }
         before = q->last_fence;
         if (v5) {
             u64 info[10] = {
@@ -416,15 +481,17 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
                         /* The final fence retired under this lock. A pending
                          * receipt (including a partial read) is replaced only
                          * after successful teardown. No fd can reacquire it. */
-                        memzero_explicit(page_address(q->pool[lease - 1]), PAGE_SIZE);
                         q->resets++;
                         q->reset_discarded += s->pending;
                     }
-                    __clear_bit(lease - 1, &q->shared);
-                    s->lease = 0;
+                    gcl_return_shared(s, reset);
                 } else if (join) {
                     __set_bit(lease - 1, &q->shared);
                     s->lease = lease;
+                    q->payer[lease - 1] = payer;
+                    payer = NULL;
+                    q->admitted++;
+                    q->peak = max(q->peak, (unsigned int)hweight_long(q->shared));
                 }
             } else {
                 if (s->stream[0] && !q->owner)
@@ -438,6 +505,9 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
             s->pos = 0;
         }
     }
+unlock:
+    if (payer)
+        put_pid(payer);
     if (reset && rc)
         q->reset_errors++;
     mutex_unlock(&q->lock);
@@ -496,7 +566,7 @@ static DEVICE_ATTR_RO(gcl_queue);
 static void gcl_vq_release(struct virtio_device *vdev)
 {
     struct gcl_vq *q = vdev->priv;
-    unsigned int i;
+    unsigned int i, drained = 0;
 
     mutex_lock(&q->lock);
     q->live = false;
@@ -513,9 +583,20 @@ static void gcl_vq_release(struct virtio_device *vdev)
             pr_info("GCL_RESET_DRAIN device=%llu slot=%llu outstanding=%u reset=1\n",
                     q->incarnation, q->key, q->inflight);
     }
-    for (i = 0; i < GCL_DEPTH; i++)
+    for (i = 0; i < GCL_DEPTH; i++) {
+        if (q->payer[i]) {
+            put_pid(q->payer[i]);
+            q->payer[i] = NULL;
+            drained++;
+        }
         if (q->pool[i])
             __free_page(q->pool[i]);
+    }
+    if (shared_quota || shared_capacity)
+        pr_info("GCL_QUOTA_STATS limit=%u capacity=%u admitted=%llu returned=%llu edquot=%llu enospc=%llu peak=%u held=%u drained_refs=%u\n",
+                shared_quota, shared_capacity ?: GCL_DEPTH, q->admitted, q->returned,
+                q->over_quota, q->no_space, q->peak,
+                (unsigned int)hweight_long(q->shared), drained);
     vdev->priv = NULL;
     mutex_unlock(&q->lock);
     kref_put(&q->refs, gcl_free);
@@ -630,6 +711,8 @@ static struct virtio_driver gcl_vq_driver = {
 // Called only from the explicit lab path in bridge.c. No module alias.
 int gcl_virtio_register(void)
 {
+    if (gcl_quota_pick(0, 0, 0, shared_quota, shared_capacity) != 1)
+        return -EINVAL;
     if ((dual && multi) || (multi && inject_user_timeout && !fault_pci) ||
         (fault_pci && (!multi || !inject_user_timeout)))
         return -EINVAL;

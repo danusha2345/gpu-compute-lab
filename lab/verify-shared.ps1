@@ -194,10 +194,21 @@ $folder = Get-Item -LiteralPath $Directory
 if (!$folder.PSIsContainer) { throw 'Directory must be a folder' }
 if ($Package) {
     $hash = (Get-FileHash -LiteralPath (Join-Path $Package 'lab-vm/gcl_pci.ko')).Hash.ToLowerInvariant()
-    $series = if (Test-Path -LiteralPath (Join-Path $folder.FullName 'vm-stream5-1.log')) { 5 } else { 4 }
+    $series = if (Test-Path -LiteralPath (Join-Path $folder.FullName 'vm-stream6-1.log')) { 6 } elseif (Test-Path -LiteralPath (Join-Path $folder.FullName 'vm-stream5-1.log')) { 5 } else { 4 }
     foreach ($tag in "stream$series-1","stream$series-2","stream$series-3","dma$series") {
         $guest = [IO.File]::ReadAllLines((Join-Path $folder.FullName "vm-$tag.log"))
-        if ($series -eq 5) {
+        if ($series -eq 6) {
+            foreach ($item in @(
+                'GCL_QUOTA_LIMITS_REJECTED',
+                'GCL_QUOTA_OK processes=3 limit=3 capacity=7 edquot=4 enospc=1 dup=1 killed=1 reset=1 reused=1',
+                'GCL_QUOTA_QUEUE shared_quota status=0 submitted=187 completed=187 depth=8 highwater=4 inflight=0 kicks=67 shadow_bytes=6912',
+                'GCL_QUOTA_QUEUE quota_timeout status=-110 submitted=167 completed=166 depth=8 highwater=4 inflight=1 kicks=47 shadow_bytes=6912',
+                'GCL_QUOTA_STATS shared_quota limit=3 capacity=7 admitted=11 returned=11 edquot=4 enospc=1 peak=7 held=0 drained_refs=0',
+                'GCL_QUOTA_STATS quota_timeout limit=2 capacity=2 admitted=2 returned=0 edquot=0 enospc=0 peak=2 held=2 drained_refs=2')) {
+                if (@($guest | Where-Object { $_ -ceq $item }).Count -ne 1) { throw "Quota $tag mismatch for $item" }
+            }
+        }
+        if ($series -ge 5) {
             foreach ($item in @(
                 'GCL_CONTEXT_TIMEOUT_OK detach=lost blocked=2 preserved=1',
                 'GCL_CONTEXT_STATS shared_reset_timeout resets=0 discarded=0 rejected=2 retained=2 status=-110 inflight=1',

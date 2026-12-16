@@ -3,6 +3,8 @@
 //! A structural match is neither authentication nor permission to boot.
 //! See docs/ga10x.md for the exact Linux and linux-firmware revisions.
 
+#[path = "ga10x_boot.rs"]
+mod boot;
 #[path = "ga10x_start.rs"]
 mod start;
 
@@ -99,7 +101,7 @@ fn rm_header(data: &[u8]) -> bool {
         && le32(data, 60) == Some((9 << 16) | 10)
 }
 
-fn rm_layout(data: &[u8]) -> Option<()> {
+fn rm_layout(data: &[u8]) -> Option<usize> {
     let off = le64(data, 40)?;
     if off.checked_add(640)? != data.len() as u64 {
         return None;
@@ -115,6 +117,7 @@ fn rm_layout(data: &[u8]) -> Option<()> {
     }
     let mut prev = 64;
     let mut found = 0u8;
+    let mut image_offset = 0;
     for (i, sh) in sections.as_chunks::<64>().0.iter().enumerate() {
         if i == 0 {
             if sh.iter().any(|&x| x != 0) {
@@ -135,7 +138,10 @@ fn rm_layout(data: &[u8]) -> Option<()> {
             return None;
         }
         let bit = match name {
-            b".fwimage" if size == 38_043_648 => 1,
+            b".fwimage" if size == boot::IMAGE_BYTES as u64 => {
+                image_offset = usize::try_from(start).ok()?;
+                1
+            }
             b".fwversion" if span(data, start, size)? == b"535.113.01\0" => 2,
             b".fwsignature_ga10x" if size == 4096 => 4,
             b".fwimage" | b".fwversion" | b".fwsignature_ga10x" => return None,
@@ -146,7 +152,7 @@ fn rm_layout(data: &[u8]) -> Option<()> {
         }
         found |= bit;
     }
-    (found == 7).then_some(())
+    (found == 7).then_some(image_offset)
 }
 
 fn bin_header(data: &[u8]) -> bool {
@@ -263,7 +269,7 @@ pub unsafe extern "C" fn gcl_ga10x_fw(chip: u32, kind: u32, data: *const u8, len
         if !rm_header(buf) {
             return BAD_HEADER;
         }
-        rm_layout(buf)
+        rm_layout(buf).map(|_| ())
     } else {
         if !bin_header(buf) {
             return BAD_HEADER;
@@ -467,6 +473,9 @@ mod tests {
                     unsafe { gcl_ga10x_fw(chip, kind as u32, data.as_ptr(), data.len() as u64) },
                     0
                 );
+            }
+            if kind == 0 {
+                boot::verify_fixture(&data);
             }
             assert_eq!(check(kind as u32, &data[..data.len() - 1]), BAD_SIZE);
         }

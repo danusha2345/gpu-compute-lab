@@ -1,0 +1,79 @@
+.version 6.0
+.target sm_50
+.address_size 64
+
+// The only payload movement. Either the load or the store accesses the
+// approved peer allocation. Neither pointer can denote host memory.
+.visible .entry peer_copy(.param .u64 source, .param .u64 destination, .param .u32 length)
+{
+    .reg .pred p;
+    .reg .b32 i, b, w, n, x;
+    .reg .b64 src, dst, off;
+    mov.u32 i, %tid.x;
+    mov.u32 w, %ntid.x;
+    mov.u32 b, %ctaid.x;
+    mad.lo.u32 i, b, w, i;
+    ld.param.u32 n, [length];
+    setp.ge.u32 p, i, n;
+    @p ret;
+    ld.param.u64 src, [source];
+    ld.param.u64 dst, [destination];
+    cvt.u64.u32 off, i;
+    add.u64 src, src, off;
+    add.u64 dst, dst, off;
+    ld.global.u8 x, [src];
+    st.global.u8 [dst], x;
+    membar.sys;
+    ret;
+}
+
+// Generator runs on the source GPU. The destination GPU checks the whole
+// frame (guards included) against the original source offset and seed.
+.visible .entry frame(.param .u64 data, .param .u32 size, .param .u32 seed,
+                      .param .u32 from, .param .u32 to, .param .u32 length,
+                      .param .u32 verify, .param .u64 errors)
+{
+    .reg .pred p, inside;
+    .reg .b32 i, w, b, n, x, y, mode, first, offset, len, old;
+    .reg .b64 addr, off, counter;
+    mov.u32 i, %tid.x;
+    mov.u32 w, %ntid.x;
+    mov.u32 b, %ctaid.x;
+    mad.lo.u32 i, b, w, i;
+    ld.param.u32 n, [size];
+    setp.ge.u32 p, i, n;
+    @p ret;
+    ld.param.u64 addr, [data];
+    cvt.u64.u32 off, i;
+    add.u64 addr, addr, off;
+    ld.param.u32 mode, [verify];
+    ld.param.u32 first, [to];
+    sub.u32 offset, i, first;
+    ld.param.u32 len, [length];
+    setp.lt.u32 inside, offset, len;
+    ld.param.u32 first, [from];
+    add.u32 offset, first, offset;
+    setp.eq.u32 p, mode, 0;
+    selp.u32 x, i, offset, p;
+    ld.param.u32 y, [seed];
+    add.u32 x, x, y;
+    shr.u32 y, x, 16;
+    xor.b32 x, y, x;
+    mul.lo.u32 x, x, 0x7feb352d;
+    shr.u32 y, x, 15;
+    xor.b32 x, y, x;
+    mul.lo.u32 x, x, 0x846ca68b;
+    shr.u32 y, x, 16;
+    xor.b32 x, y, x;
+    and.b32 x, x, 127;
+    or.b32 x, x, 128;
+    @p st.global.u8 [addr], x;
+    @p ret;
+    selp.u32 x, x, 0x5a, inside;
+    ld.global.u8 y, [addr];
+    setp.eq.u32 p, y, x;
+    @p ret;
+    ld.param.u64 counter, [errors];
+    atom.global.add.u32 old, [counter], 1;
+    ret;
+}

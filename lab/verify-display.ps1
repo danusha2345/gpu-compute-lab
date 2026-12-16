@@ -8,6 +8,45 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
+function Confirm-GuestTrace([string[]] $Lines) {
+    $claims = @($Lines -cmatch '^GCL_CLAIM ')
+    $acks = @($Lines -cmatch '^GCL_KERNEL_TRACE ')
+    $published = @($Lines -cmatch '^GCL_RESULT ')
+    if ($claims.Count -ne 5 -or $acks.Count -ne 5 -or $published.Count -ne 5 -or
+        @($Lines -ceq 'GCL_TRACE_OK requests=5 sessions=3 published=3 retired=1 cancelled=1').Count -ne 1 -or
+        @($Lines -ceq 'GCL_GA10X_MODEL_OK stages=6 refusals=6 quarantine=18 cycles=10 hardware=0').Count -ne 1) {
+        throw 'Incomplete or repeated traces'
+    }
+    $expected = @(
+        '3 1 42 1 0 1 0 bdf0a19d621d2f25 161 163 161 0'
+        '4 1 42 1 0 2 1 bdf0a19d621d2f25 161 163 161 1'
+        '4 2 42 1 1 3 1 c3463e7458eef325 164 164 161 1'
+        '4 3 43 2 0 1 1 511dd22b72d32325 165 165 161 0'
+        '3 1 44 3 0 1 0 a465d793cfd27325 166 168 166 1'
+    )
+    $sessions = @()
+    $devices = @()
+    foreach ($i in 0..4) {
+        $slot,$seq,$job,$gen,$range,$attempt,$worker,$digest,$first,$last,$token,$ok = $expected[$i].Split(' ')
+        if ($claims[$i] -cnotmatch '^GCL_CLAIM session=([1-9][0-9]*) device=([1-9][0-9]*) ') {
+            throw "Invalid identity on claim $i"
+        }
+        $sessions += $Matches[1]
+        $devices += $Matches[2]
+        $claim = "session=$($sessions[$i]) device=$($devices[$i]) slot=$slot seq=$seq job=$job gen=$gen range=$range attempt=$attempt worker=$worker digest=$digest"
+        $ack = "$claim first=$first last=$last token=$token"
+        $resultIndex = @(1,0,2,3,4)[$i]
+        if ($claims[$i] -cne "GCL_CLAIM $claim" -or $acks[$i] -cne "GCL_KERNEL_TRACE $ack" -or
+            $published[$resultIndex] -cne "GCL_RESULT $ack published=$ok") { throw "Inconsistent trace $i" }
+    }
+    if (@($sessions | Sort-Object -Unique).Count -ne 3 -or @($devices | Sort-Object -Unique).Count -ne 2 -or
+        $sessions[1] -ne $sessions[2] -or $sessions[2] -ne $sessions[3] -or
+        $devices[0] -ne $devices[4] -or $devices[1] -ne $devices[2] -or $devices[2] -ne $devices[3]) {
+        throw 'Inconsistent queue ownership'
+    }
+    Write-Output 'GCL_TRACE_VERIFIED requests=5 sessions=3 devices=2 published=3'
+}
+
 function Get-DisplayBudget {
     $left = 1000 * $TimeoutSeconds - $clock.ElapsedMilliseconds
     if ($left -le 0) { throw 'QEMU display deadline expired' }
@@ -121,6 +160,7 @@ if ($Dual) {
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', $token, [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::Asynchronous)
 $frame = 0
+$traceLines = @()
 $moduleOk = $clientOk = $started = $false
 $serial = $stderr = $null
 try {
@@ -154,7 +194,10 @@ try {
         if ($line -match 'GCL_SMOKE_FAIL|GCL_DISPLAY_FAIL|Kernel panic|Oops:|BUG:|WARNING: CPU:') {
             throw "Guest failed at frame $frame ($line)"
         }
-        if ($line -match '^GCL_') { Write-Output $line }
+        if ($line -match '^GCL_') {
+            Write-Output $line
+            if ($Dual) { $traceLines += $line }
+        }
         if ($line -match "^GCL_MODULE $moduleHash  /gcl_pci\.ko$") { $moduleOk = $true }
         if ($line -match "^GCL_CLIENT $clientHash  /gcl-submit$") { $clientOk = $true }
         if ($line -ceq $pass) { break }
@@ -176,6 +219,7 @@ try {
         throw "Guest shutdown failed (exit $($p.ExitCode))"
     }
     if ($Dual) {
+        Confirm-GuestTrace $traceLines
         Write-Output 'PASS dual devices=gclgpu,gclpeer frames=16 screens=32 pixels=32768 rgb_bytes=98304 corrupt_rejected=32 stale_rejected=30'
         return
     }

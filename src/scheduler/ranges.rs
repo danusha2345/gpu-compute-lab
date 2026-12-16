@@ -101,13 +101,23 @@ impl Ranges {
         count
     }
 
+    /// A late response may race a new attempt on the same worker and index.
+    /// The ledger's identity matters even when all numeric fields coincide.
+    fn owns_attempt(&self, t: &Claim) -> bool {
+        Arc::ptr_eq(&self.owner, &t.owner)
+            && matches!(self.states[t.index], State::Busy { worker, attempt }
+                if (worker, attempt) == (t.worker, t.attempt))
+    }
+
+    pub(super) fn current_attempt(&self, t: &Claim) -> bool {
+        self.owns_attempt(t) && self.epoch.is_current()
+    }
+
     /// Hand off an already verified result at most once. As with
     /// JobEpoch::publish_if_current, do not block or re-enter the epoch.
     /// A false return indicates a foreign, cancelled or superseded attempt.
     pub fn publish_verified(&mut self, t: &Claim, send: impl FnOnce()) -> bool {
-        if !Arc::ptr_eq(&self.owner, &t.owner)
-            || !matches!(self.states[t.index],State::Busy{worker,attempt} if (worker,attempt)==(t.worker,t.attempt))
-        {
+        if !self.owns_attempt(t) {
             return false;
         }
         self.epoch

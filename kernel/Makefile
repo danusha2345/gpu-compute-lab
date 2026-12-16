@@ -15,7 +15,7 @@ quiet_cmd_gclrs = RUST    $@
 # Linux modules use direct calls to exported memory routines, not a userspace
 # GOT. Reject any unexpected indirect branches before objtool checks the object.
 
-$(obj)/gcl_policy.S: $(src)/policy.rs $(src)/edu.rs $(src)/ga10x.rs $(src)/gpfifo.rs $(src)/queue.rs $(src)/upload.rs $(src)/retained.rs $(src)/peer.rs $(src)/pair_io.rs $(src)/virtio_wire.rs $(src)/nv_mmu.rs $(src)/nv_channel.rs $(src)/copy_plan.rs $(src)/ce.rs FORCE
+$(obj)/gcl_policy.S: $(src)/policy.rs $(src)/edu.rs $(src)/ga10x.rs $(src)/ga10x_start.rs $(src)/trace.rs $(src)/trace_io.rs $(src)/gpfifo.rs $(src)/queue.rs $(src)/upload.rs $(src)/retained.rs $(src)/peer.rs $(src)/pair_io.rs $(src)/virtio_wire.rs $(src)/nv_mmu.rs $(src)/nv_channel.rs $(src)/copy_plan.rs $(src)/ce.rs FORCE
 	$(call if_changed,gclrs)
 
 $(obj)/gcl_policy.o: $(obj)/gcl_policy.S

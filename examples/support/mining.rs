@@ -12,13 +12,17 @@ use std::time::Instant;
 pub(super) const COUNT: usize = 262_144;
 const PACK: [usize; 4] = [1, 4, 8, 32];
 pub(super) const REPS: usize = 5;
-const TARGET: u32 = 0x00ff_ffff;
+pub(super) const TARGET: u32 = 0x00ff_ffff;
 const IV: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 type Result<T> = std::result::Result<T, String>;
 
 pub(super) fn job(header: &[u8; 76], pack: usize, raw: bool) -> [u32; 256] {
+    job_for(header, pack, raw, TARGET)
+}
+
+pub(super) fn job_for(header: &[u8; 76], pack: usize, raw: bool, target: u32) -> [u32; 256] {
     let mut state = IV;
     compress256(&mut state, &[header[..64].try_into().unwrap()]);
     let mut words = [0; 256];
@@ -30,7 +34,7 @@ pub(super) fn job(header: &[u8; 76], pack: usize, raw: bool) -> [u32; 256] {
         *dst = u32::from_be_bytes(*src);
     }
     words[11] = pack as u32;
-    words[12] = TARGET;
+    words[12] = target;
     words[13] = u32::from(raw);
     words
 }
@@ -52,13 +56,17 @@ pub(super) fn prefixes(header: &[u8; 76], base: u32, count: usize) -> Result<Vec
 }
 
 pub(super) fn masks(values: &[u32], pack: usize) -> Vec<u32> {
+    masks_for(values, pack, TARGET)
+}
+
+pub(super) fn masks_for(values: &[u32], pack: usize, target: u32) -> Vec<u32> {
     values
         .chunks_exact(pack)
         .map(|slice| {
             slice
                 .iter()
                 .enumerate()
-                .fold(0, |bits, (i, &v)| bits | (u32::from(v <= TARGET) << i))
+                .fold(0, |bits, (i, &v)| bits | (u32::from(v <= target) << i))
         })
         .collect()
 }
@@ -81,7 +89,9 @@ pub const WORDS: usize = COUNT / 32;
 const JOBS: usize = 16;
 const START: u32 = 0x1000_0000;
 
-struct Scanner {
+// Retain the fixed diagnostic wire format for pow multi and paired. The
+// asynchronous, variable-header Scanner lives in support/scanner.rs.
+struct DiagnosticQueue {
     queue: gpu_compute_lab::vulkan::Queue,
     pack: usize,
     scratch: Vec<u32>,
@@ -114,7 +124,7 @@ pub(super) fn merge_masks<T: Copy>(
 }
 
 // Transport always carries 32 candidates per word regardless of local tuning.
-impl ComputeQueue for Scanner {
+impl ComputeQueue for DiagnosticQueue {
     fn execute(&mut self, data: &mut [u32], steps: u32) -> Result<()> {
         if steps != 1 || data.len() != WORDS {
             return Err("expected one nonce range".into());
@@ -225,7 +235,7 @@ pub fn calibrate(a: &Adapter, verbose: bool) -> Result<Box<dyn ComputeQueue>> {
         .iter()
         .position(|&p| p == best.0)
         .ok_or("no candidate")?;
-    Ok(Box::new(Scanner {
+    Ok(Box::new(DiagnosticQueue {
         queue: queues.swap_remove(index),
         pack: best.0,
         scratch: vec![0; COUNT / best.0],

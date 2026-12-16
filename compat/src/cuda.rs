@@ -3,7 +3,7 @@
 //! No PTX, streams, peer transfers, context stacks or implicit primary contexts.
 #![allow(non_snake_case)]
 
-use gpu_compute_lab::vulkan::Arena;
+use crate::Transport;
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -107,7 +107,7 @@ impl Registry {
 
 struct Context {
     token: usize,
-    arena: Arc<Mutex<Arena>>,
+    arena: Arc<Mutex<Transport>>,
     memory: Registry,
     readback: Vec<u8>,
     failed: bool,
@@ -128,7 +128,7 @@ fn local<T>(f: impl FnOnce(&mut Option<Context>) -> Cu<T>) -> Cu<T> {
         .map_err(|_| INVALID_CONTEXT)?
 }
 
-fn current(f: impl FnOnce(&mut Context, &mut Arena) -> Cu<()>) -> Cu<()> {
+fn current(f: impl FnOnce(&mut Context, &mut Transport) -> Cu<()>) -> Cu<()> {
     selected(0)?;
     local(|slot| {
         let ctx = slot.as_mut().ok_or(INVALID_CONTEXT)?;
@@ -152,7 +152,7 @@ pub extern "system" fn cuInit(flags: u32) -> i32 {
             return Err(INVALID_VALUE);
         }
         let pci = crate::selected().map_err(|_| NO_DEVICE)?;
-        let arena = crate::engine().map_err(|_| NO_DEVICE)?;
+        let arena = crate::gpu_engine().map_err(|_| NO_DEVICE)?;
         arena
             .lock()
             .map_err(|_| UNKNOWN)?
@@ -249,7 +249,7 @@ pub unsafe extern "system" fn cuCtxCreate_v2(out: *mut *mut c_void, flags: u32, 
             let token = NEXT_CONTEXT
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                 .map_err(|_| OUT_OF_MEMORY)?;
-            let arena = crate::engine().map_err(|_| NO_DEVICE)?;
+            let arena = crate::gpu_engine().map_err(|_| NO_DEVICE)?;
             arena
                 .lock()
                 .map_err(|_| UNKNOWN)?
@@ -288,7 +288,7 @@ pub extern "system" fn cuCtxDestroy_v2(handle: *mut c_void) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "system" fn cuCtxSynchronize() -> i32 {
-    // All Arena transfers synchronously wait for completion. The checked
+    // All Transport transfers synchronously wait for completion. The checked
     // context and engine lock enforce that no transfer is still in progress.
     ffi(|| current(|_, arena| arena.synchronize().map_err(|_| UNKNOWN)))
 }
@@ -306,7 +306,7 @@ pub unsafe extern "system" fn cuMemAlloc_v2(out: *mut u64, bytes: usize) -> i32 
             let id = match crate::placement::allocate(arena, bytes) {
                 Ok(storage) => storage.id,
                 Err(_) => {
-                    // Arena zero-fills new storage. Distinguish a failed queue
+                    // Transport zero-fills new storage. Distinguish a failed queue
                     // submission from an exhausted but otherwise usable heap.
                     arena.synchronize().map_err(|_| UNKNOWN)?;
                     return Err(OUT_OF_MEMORY);

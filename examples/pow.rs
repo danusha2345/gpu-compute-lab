@@ -3,6 +3,8 @@
 mod mining;
 #[path = "support/probes.rs"]
 mod probes;
+#[path = "support/scanner.rs"]
+mod scanner;
 use gpu_compute_lab::{
     driver::{Adapter, Backend},
     scheduler::{self, Device, Pool},
@@ -11,6 +13,8 @@ use gpu_compute_lab::{
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [cmd, target] if cmd == "queue" => scanner::run(target),
+        [cmd, mode, a, b] if cmd == "queue" && mode == "--pair" => scanner::pair(a, b),
         [cmd, pci] if cmd == "compare" => {
             probes::compare(&Adapter::select(pci, Some(Backend::Vulkan))?)
         }
@@ -40,6 +44,9 @@ fn main() -> Result<(), String> {
             })?;
             mining::verify(pool)
         }
-        _ => Err("usage: pow [compare|switch] <PCI> | pow multi <PCI> ...".into()),
+        _ => Err(
+            "usage: pow [compare|switch] <PCI> | pow multi <PCI> ... | pow queue <PCI|--software> | pow queue --pair <PCI-A> <PCI-B>"
+                .into(),
+        ),
     }
 }

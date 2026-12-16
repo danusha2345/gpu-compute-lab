@@ -3,8 +3,8 @@
 //! Coherent host access covers whole allocations, only between map/unmap.
 #![allow(non_snake_case)]
 
+use crate::Transport;
 use ash::vk::{self as v, Handle};
-use gpu_compute_lab::vulkan::Arena;
 use std::{
     collections::HashMap,
     ffi::c_void,
@@ -63,7 +63,7 @@ enum Mapping {
 }
 
 impl Allocation {
-    fn release(self, gpu: &mut Arena) -> Vk<()> {
+    fn release(self, gpu: &mut Transport) -> Vk<()> {
         if matches!(self.mapping, Some(Mapping::Shared)) {
             gpu.unmap_shared(self.id).map_err(|_| LOST)?;
         }
@@ -77,7 +77,7 @@ impl Allocation {
 const CACHE_LIMIT: usize = 1 << 20;
 enum Snapshot {
     Shared, // Direct mapping of the GPU storage.
-    Zero,   // Arena::alloc completes a zero fill before returning.
+    Zero,   // Transport::alloc completes a zero fill before returning.
     Known(Vec<u8>),
     Unknown,
 }
@@ -171,7 +171,7 @@ impl State {
         crate::selected().map(|_| ()).map_err(|_| LOST)
     }
 
-    fn gpu<T>(&self, f: impl FnOnce(&mut Arena) -> Result<T, String>) -> Vk<T> {
+    fn gpu<T>(&self, f: impl FnOnce(&mut Transport) -> Result<T, String>) -> Vk<T> {
         self.ready()?;
         let mut a = self.arena.as_ref().ok_or(BAD)?.lock().map_err(|_| LOST)?;
         f(&mut a).map_err(|_| LOST)
@@ -182,7 +182,7 @@ impl State {
     fn host_access(
         &mut self,
         m: v::DeviceMemory,
-        f: impl FnOnce(&mut Allocation, &mut Arena) -> Vk<()>,
+        f: impl FnOnce(&mut Allocation, &mut Transport) -> Vk<()>,
     ) -> Vk<()> {
         self.ready()?;
         let mut a = self.arena.as_ref().ok_or(BAD)?.lock().map_err(|_| LOST)?;
@@ -313,7 +313,7 @@ entry!(vkCreateInstance(p:*const v::InstanceCreateInfo<'_>, a:Alloc, out:*mut v:
         }
         vulkan11 = app.api_version >= v::API_VERSION_1_1;
     }
-    let arena = crate::engine().map_err(|_| BAD)?;
+    let arena = crate::gpu_engine().map_err(|_| BAD)?;
     arena.lock().map_err(|_| LOST)?.synchronize().map_err(|_| LOST)?;
     *s = State { instance:token()?, physical:token()?, vulkan11, arena:Some(arena), ..State::default() };
     output!(out, s.instance);
@@ -564,7 +564,7 @@ entry!(vkQueueSubmit(queue:v::Queue,n:u32,p:*const v::SubmitInfo<'_>,fence:v::Fe
 
 entry!(vkQueueWaitIdle(queue:v::Queue) -> v::Result,s {
     valid(queue,s.queue)?;
-    s.gpu(Arena::synchronize)
+    s.gpu(Transport::synchronize)
 });
 
 entry!(vkDestroyCommandPool(device:v::Device,pool:v::CommandPool,a:Alloc),s {

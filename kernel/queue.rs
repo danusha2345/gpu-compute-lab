@@ -327,6 +327,7 @@ mod linux {
         fn gcl_vq_page(ctx: *mut c_void, page: u32) -> *mut u8;
     }
     include!("pair_io.rs");
+    include!("trace_io.rs");
     struct Port(*mut c_void);
     impl Transport for Port {
         fn kick(&mut self) -> Result<()> {

@@ -5,8 +5,8 @@
 //! Callers supply valid C input ranges, output storage and terminated property
 //! lists per CL/cl.h. Object handles are opaque tokens, never host pointers.
 //! No host pointer is retained beyond a call.
-use crate::{engine, selected};
-use gpu_compute_lab::vulkan::Arena;
+use crate::Transport;
+use crate::{engine, selected, transport::CPU_ID};
 use std::{
     collections::HashMap,
     ffi::{c_char, c_void},
@@ -106,6 +106,9 @@ pub unsafe extern "system" fn clGetPlatformInfo(
         let text: &[u8] = match key {
             0x0900 => b"GCL_TRANSFER_SUBSET\0",
             0x0901 => b"OpenCL 1.2 GCL transfer subset\0",
+            0x0902 if std::env::var("GCL_TRANSPORT").as_deref() == Ok(CPU_ID) => {
+                b"GCL CPU test transfers\0"
+            }
             0x0902 => b"GPU Compute Lab Vulkan transfers\0",
             0x0903 => b"GPU Compute Lab\0",
             0x0904 => b"\0",
@@ -130,7 +133,8 @@ pub unsafe extern "system" fn clGetDeviceIDs(
         if kind == 0 || (kind != 0xffff_ffff && kind & !0x1f != 0) {
             return Err(DEVICE_TYPE);
         }
-        if kind & 5 == 0 || selected().is_err() {
+        let matches = selected().is_ok_and(|id| kind & if id == CPU_ID { 3 } else { 5 } != 0);
+        if !matches {
             if !count.is_null() {
                 unsafe { count.write(0) }
             }
@@ -168,22 +172,26 @@ pub unsafe extern "system" fn clGetDeviceInfo(
             return Err(BAD_DEVICE);
         }
         let pci = selected().map_err(|_| DEVICE_UNAVAILABLE)?;
+        let cpu = pci == CPU_ID;
         let put = |bytes: &[u8]| info(bytes, cap, out, len);
         match key {
-            0x1000 => put(&4u64.to_ne_bytes()), // CL_DEVICE_TYPE_GPU
+            0x1000 if cpu => put(&2u64.to_ne_bytes()), // CL_DEVICE_TYPE_CPU
+            0x1000 => put(&4u64.to_ne_bytes()),        // CL_DEVICE_TYPE_GPU
             0x100d => put(&64u32.to_ne_bytes()),
             0x1010 => put(&(MAX_BUFFER as u64).to_ne_bytes()),
             0x1016 | 0x1028 | 0x103e => put(&0u32.to_ne_bytes()), // images, compiler, linker
             0x1026 | 0x1027 | 0x1047 => put(&1u32.to_ne_bytes()),
             0x102a => put(&0u64.to_ne_bytes()),
+            0x102b if cpu => put(b"GCL CPU test memory\0"),
             0x102b => put(format!("GCL Vulkan GPU {pci}\0").as_bytes()),
             0x102c => put(b"GPU Compute Lab\0"),
             0x102d => put(concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes()),
             0x102e => put(b"GCL_TRANSFER_SUBSET\0"),
             0x102f => put(b"OpenCL 1.2 GCL transfer subset\0"),
+            0x1030 if cpu => put(b"\0"),
             0x1030 => put(b"cl_khr_pci_bus_info\0"),
             0x1031 => put(&PLATFORM.to_ne_bytes()),
-            0x410f => put(&pci_info(&pci)?),
+            0x410f if !cpu => put(&pci_info(&pci)?),
             _ => Err(VALUE),
         }
     })
@@ -208,7 +216,7 @@ struct Registry {
     next: usize,
     objects: HashMap<usize, Object>,
     // Keep the arena alive when the application releases its context first.
-    arena: Option<Arc<Mutex<Arena>>>,
+    arena: Option<Arc<Mutex<Transport>>>,
 }
 
 static OBJECTS: LazyLock<Mutex<Registry>> = LazyLock::new(|| Mutex::new(Registry::default()));
@@ -223,7 +231,11 @@ impl Registry {
         self.next = self.next.checked_add(1).ok_or(RESOURCES)?;
         DEVICE.checked_add(self.next).ok_or(RESOURCES)
     }
-    fn arena(&self) -> Cl<MutexGuard<'_, Arena>> {
+    fn arena(&self) -> Cl<MutexGuard<'_, Transport>> {
+        crate::device().map_err(|_| DEVICE_UNAVAILABLE)?;
+        self.for_release()
+    }
+    fn for_release(&self) -> Cl<MutexGuard<'_, Transport>> {
         self.arena
             .as_ref()
             .ok_or(RESOURCES)?
@@ -311,6 +323,7 @@ fn new_queue(c: H, d: H, flags: u64) -> Cl<usize> {
     if flags != 0 {
         return Err(QUEUE_PROPS);
     }
+    crate::device().map_err(|_| DEVICE_UNAVAILABLE)?;
     let id = r.reserve()?;
     r.objects.insert(id, Object::Queue(c.addr()));
     Ok(id)
@@ -527,7 +540,7 @@ pub unsafe extern "system" fn clReleaseMemObject(mem: H) -> i32 {
         let Some(Object::Mem(b)) = r.objects.get(&mem.addr()) else {
             return Err(MEMORY);
         };
-        r.arena()?.free(b.id).map_err(|_| RESOURCES)?;
+        r.for_release()?.free(b.id).map_err(|_| RESOURCES)?;
         r.remove(mem);
         Ok(())
     })

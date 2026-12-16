@@ -8,6 +8,7 @@ mod nv_mmu;
 #[cfg_attr(not(test), allow(dead_code))]
 mod peer;
 mod queue;
+mod trace;
 mod upload;
 mod virtio_wire;
 

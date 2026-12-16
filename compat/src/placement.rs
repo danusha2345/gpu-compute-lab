@@ -1,6 +1,6 @@
 //! Placement for the explicit compatibility library. The native API keeps
 //! device-local storage by default for data reused across many dispatches.
-use gpu_compute_lab::vulkan::Arena;
+use crate::Transport;
 use std::sync::OnceLock;
 
 pub(super) struct Storage {
@@ -46,7 +46,7 @@ fn choose<T>(
     staged(provider, bytes).map(|id| Storage { id, shared: false })
 }
 
-pub(super) fn allocate(arena: &mut Arena, bytes: usize) -> Result<Storage, String> {
+pub(super) fn allocate(arena: &mut Transport, bytes: usize) -> Result<Storage, String> {
     static POLICY: OnceLock<Result<Mode, String>> = OnceLock::new();
     let policy = POLICY
         .get_or_init(|| match std::env::var("GCL_MEMORY_MODE") {
@@ -55,7 +55,18 @@ pub(super) fn allocate(arena: &mut Arena, bytes: usize) -> Result<Storage, Strin
             Err(_) => Err("invalid GCL_MEMORY_MODE".into()),
         })
         .clone()?;
-    choose(arena, policy, bytes, Arena::alloc_shared, Arena::alloc)
+    let policy = if policy == Mode::Auto && arena.route() == crate::Route::Cpu {
+        Mode::Staged
+    } else {
+        policy
+    };
+    choose(
+        arena,
+        policy,
+        bytes,
+        Transport::alloc_shared,
+        Transport::alloc,
+    )
 }
 
 #[cfg(test)]

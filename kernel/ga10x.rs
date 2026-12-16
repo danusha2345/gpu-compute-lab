@@ -3,6 +3,9 @@
 //! A structural match is neither authentication nor permission to boot.
 //! See docs/ga10x.md for the exact Linux and linux-firmware revisions.
 
+#[path = "ga10x_start.rs"]
+mod start;
+
 const MISSING: u32 = 1;
 const UNSUPPORTED: u32 = 2;
 const BAD_SIZE: u32 = 3;

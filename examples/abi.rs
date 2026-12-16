@@ -1,5 +1,6 @@
 //! Independent OpenCL 1.2 / CUDA Driver API transfer client.
 //! Usage: abi opencl|cuda <absolute path to a trusted library> <dddd:bb:dd.f>
+//! GCL_TRANSPORT=cpu-test also admits 'abi opencl <library> cpu-test'.
 use libloading::Library;
 use std::{
     ffi::{CStr, c_char, c_void},
@@ -270,16 +271,46 @@ fn opencl(lib: &Library, target: &str) -> R<Report> {
     // The in-order queue uses blocking reads/writes to live host slices.
     unsafe {
         let mut selected = None;
+        let cpu = target == "cpu-test";
         for p in ids("clGetPlatformIDs", |n, o, c| clGetPlatformIDs(n, o, c))? {
-            for d in ids("clGetDeviceIDs", |n, o, c| clGetDeviceIDs(p, 4, n, o, c))? {
-                if cl_pci(clGetDeviceInfo, d)?.as_deref() == Some(target)
-                    && selected.replace((p, d)).is_some()
-                {
-                    return Err(format!("ambiguous OpenCL PCI {target}"));
+            if cpu && !ids("clGetDeviceIDs", |n, o, c| clGetDeviceIDs(p, 4, n, o, c))?.is_empty() {
+                return Err("cpu-test unexpectedly reported a GPU".into());
+            }
+            let kind = if cpu { 2 } else { 4 };
+            for d in ids("clGetDeviceIDs", |n, o, c| clGetDeviceIDs(p, kind, n, o, c))? {
+                let addr = cl_pci(clGetDeviceInfo, d)?;
+                if cpu {
+                    let mut actual = 0u64;
+                    let mut name = [0u8; 64];
+                    call!(clGetDeviceInfo(
+                        d,
+                        0x1000,
+                        8,
+                        std::ptr::from_mut(&mut actual).cast(),
+                        null_mut()
+                    ))?;
+                    call!(clGetDeviceInfo(
+                        d,
+                        0x102b,
+                        name.len(),
+                        name.as_mut_ptr().cast(),
+                        null_mut()
+                    ))?;
+                    if actual != 2
+                        || addr.is_some()
+                        || CStr::from_bytes_until_nul(&name).ok() != Some(c"GCL CPU test memory")
+                    {
+                        return Err("unexpected CPU type, PCI or identity".into());
+                    }
+                } else if addr.as_deref() != Some(target) {
+                    continue;
+                }
+                if selected.replace((p, d)).is_some() {
+                    return Err(format!("ambiguous OpenCL target {target}"));
                 }
             }
         }
-        let (p, d) = selected.ok_or_else(|| format!("no OpenCL GPU at {target}"))?;
+        let (p, d) = selected.ok_or_else(|| format!("no OpenCL device at {target}"))?;
         scoped(|release| {
             let mut create =
                 |name, make: &dyn Fn(*mut i32) -> H, free: unsafe extern "system" fn(H) -> i32| {
@@ -326,8 +357,40 @@ fn opencl(lib: &Library, target: &str) -> R<Report> {
     }
 }
 
+// Keep the unpinned provider comparison on standard symbols only. An explicit
+// transport must also be acknowledged by the loaded library before any work.
+fn require_route(lib: &Library, target: &str) -> R<()> {
+    let mode = match std::env::var("GCL_TRANSPORT") {
+        Err(std::env::VarError::NotPresent) if target != "cpu-test" => return Ok(()),
+        Ok(mode) => mode,
+        _ => return Err("invalid or missing GCL_TRANSPORT".into()),
+    };
+    let expected = match mode.as_str() {
+        "system-vulkan" | "gcl-kmd" if target != "cpu-test" => {
+            let pin = std::env::var("GCL_REQUIRE_PCI").map_err(|_| "GCL_REQUIRE_PCI required")?;
+            if pci(&pin)? != target {
+                return Err("GCL_REQUIRE_PCI differs from target".into());
+            }
+            if mode == "system-vulkan" { 1 } else { 2 }
+        }
+        "cpu-test" if target == "cpu-test" && std::env::var_os("GCL_REQUIRE_PCI").is_none() => 3,
+        _ => return Err("transport and target conflict".into()),
+    };
+    // SAFETY: optional no-argument diagnostic export of the selected library.
+    let actual = unsafe {
+        lib.get::<unsafe extern "system" fn() -> u32>(b"gclTransportV1\0")
+            .map_err(|_| "explicit transport requires gclTransportV1")?()
+    };
+    if actual != expected {
+        return Err(format!(
+            "transport {mode} unavailable or mismatched (actual={actual})"
+        ));
+    }
+    Ok(())
+}
+
 fn main() -> R<()> {
-    const USAGE: &str = "usage: abi opencl|cuda <absolute library path> <dddd:bb:dd.f>";
+    const USAGE: &str = "usage: abi opencl|cuda <absolute library path> <dddd:bb:dd.f> or abi opencl <absolute library path> cpu-test";
     let args: Vec<_> = std::env::args().collect();
     let [_, api, file, address] = args.as_slice() else {
         return Err(USAGE.into());
@@ -337,15 +400,30 @@ fn main() -> R<()> {
         "cuda" => cuda,
         _ => return Err(USAGE.into()),
     };
-    let target = pci(address)?;
+    let cpu = api == "opencl" && address == "cpu-test";
+    let target = if cpu { address.clone() } else { pci(address)? };
     if !Path::new(file).is_absolute() || !Path::new(file).is_file() {
         return Err(USAGE.into());
     }
     // SAFETY: the operator supplies a trusted native library for this ABI.
     let lib = unsafe { Library::new(file) }.map_err(|e| e.to_string())?;
+    require_route(&lib, &target)?;
     let (checksum, median) = run(&lib, &target)?;
+    let identity = if cpu {
+        // SAFETY: the explicit CPU transport must report no GPU submissions.
+        let submissions = unsafe {
+            lib.get::<unsafe extern "system" fn() -> u64>(b"gclQueueSubmissions\0")
+                .map_err(|_| "missing submission count")?()
+        };
+        if submissions != 0 {
+            return Err("unexpected CPU GPU submissions".into());
+        }
+        "target=cpu-test gpu_submissions=0".to_owned()
+    } else {
+        format!("pci={target}")
+    };
     println!(
-        "PASS api={api} pci={target} bytes={BYTES} copy_bytes={COPY} checksum={checksum:016x} warmup=1 samples=9 median_ns={median}"
+        "PASS api={api} {identity} bytes={BYTES} copy_bytes={COPY} checksum={checksum:016x} warmup=1 samples=9 median_ns={median}"
     );
     Ok(())
 }

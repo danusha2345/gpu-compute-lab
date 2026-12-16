@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Diskless lab VM only. Synchronous Rust producer, no IRQ callbacks.
 #include <linux/fs.h>
+#include <linux/random.h>
 #include <linux/atomic.h>
 #include <linux/file.h>
 #include <linux/kref.h>
@@ -24,6 +25,7 @@ static bool dual;
 static atomic64_t serial = ATOMIC64_INIT(0);
 module_param(dual, bool, 0444);
 MODULE_PARM_DESC(dual, "Lab only: allow a second virtio GPU in PCI slot 04 and paired requests");
+extern int gcl_trace_io(void *, const void *, size_t, u64 *, u64 *, bool);
 extern int gcl_pair_io(void *, void *, const u64 *, u64 *, void *, u64 *, bool);
 static bool inject_timeout;
 static bool inject_user_timeout;
@@ -57,6 +59,7 @@ struct gcl_vq {
     struct kref refs;
     struct miscdevice endpoint;
     u64 last_fence;
+    u64 incarnation; /* Same slot and fences may be reused after rebind. */
     struct gcl_session *owner; /* Exclusive stream lease, guarded by lock. */
     bool live, second;
 };
@@ -153,6 +156,8 @@ struct gcl_session {
     u64 previous;
     u64 stream[2]; /* first fence of the lease, display flag */
     u64 reply[8];
+    u64 session, trace[16];
+    bool traced; /* Once negotiated, this fd cannot switch to a legacy ABI. */
     u64 instance, permit; /* Instance changes even if a reset reuses fence 161. */
     u64 pair[128]; /* Opaque Rust state, initialized iff permit != 0. */
     loff_t pos;
@@ -173,6 +178,7 @@ static int gcl_open(struct inode *inode, struct file *file)
         return -ENOMEM;
     kref_get(&q->refs);
     s->q = q;
+    s->session = atomic64_inc_return(&serial);
     mutex_init(&s->lock);
     file->private_data = s;
     return nonseekable_open(inode, file);
@@ -187,7 +193,7 @@ static int gcl_close(struct inode *inode, struct file *file)
     if (q->owner == s) {
         // Never touch a detached transport or recycle a quarantined page.
         // A partial read does not affect resource ownership.
-        if (q->live && !q->status) {
+        if (q->live && !q->status && s->stream[0]) {
             q->status = gcl_stream_close(q, q->last_fence, s->stream);
             if (!q->status && q->inflight)
                 q->status = -EIO;
@@ -243,6 +249,8 @@ static int gcl_pair_write(struct gcl_session *s, const u64 *r)
         rc = -ENODEV;
     else if (q->status || (src && src->q->status))
         rc = q->status ? q->status : src->q->status;
+    else if (s->traced || (src && src->traced))
+        rc = -EINVAL;
     else if (q->owner != s || (src && src->q->owner != src))
         rc = -EACCES;
     else if (s->pending || (map && s->permit))
@@ -289,6 +297,7 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
     struct gcl_session *s = file->private_data;
     struct gcl_vq *q = s->q;
     u64 before;
+    bool v5;
     void *request;
     int rc;
 
@@ -297,6 +306,7 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
     request = memdup_user(buf, len);
     if (IS_ERR(request))
         return PTR_ERR(request);
+    v5 = !memcmp(request, "GCL5", 4);
     if (len == sizeof(s->reply) && !memcmp(request, "GCL3", 4)) {
         rc = gcl_pair_write(s, request);
         kfree(request);
@@ -310,12 +320,25 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
         rc = q->status;
     else if (s->pending || (q->owner && q->owner != s))
         rc = -EBUSY;
+    else if ((s->traced && !v5) || (v5 && len < sizeof(s->trace)))
+        rc = -EINVAL;
     else if (q->submitted > U32_MAX - 5 * GCL_DEPTH)
         rc = -EOVERFLOW;
     else {
         before = q->last_fence;
-        rc = gcl_user_upload(q, request, len, &s->previous, before, immediate,
-                             s->reply, s->stream, inject_user_timeout && !dual);
+        if (v5) {
+            u64 info[10] = {
+                s->session, q->incarnation, q->second ? 4 : 3, s->previous,
+                s->stream[0], s->trace[5], s->trace[6], s->trace[8], before, s->traced
+            };
+
+            rc = gcl_trace_io(q, request, len, info, s->trace, inject_user_timeout);
+            if (rc && info[9] == 2)
+                q->status = rc;
+        } else {
+            rc = gcl_user_upload(q, request, len, &s->previous, before, immediate,
+                                 s->reply, s->stream, inject_user_timeout && !dual);
+        }
         if (!rc && q->inflight)
             rc = -EIO;
         // Invalid input never touches the transport. Once submitted, a
@@ -323,11 +346,23 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
         if (rc && (before != q->last_fence || q->inflight))
             q->status = rc;
         if (!rc) {
+            if (v5) {
+                const u64 *h = s->trace;
+
+                s->traced = true;
+                s->previous = h[1];
+                s->stream[0] = h[13];
+                if (h[1])
+                    pr_info("GCL_KERNEL_TRACE session=%llu device=%llu slot=%llu seq=%llu job=%llu gen=%llu range=%llu attempt=%llu worker=%llu digest=%016llx first=%llu last=%llu token=%llu\n",
+                            h[2], h[3], h[4], h[1], h[5], h[6], h[7], h[8],
+                            h[9], h[10], h[11], h[12], h[13]);
+            }
             if (s->stream[0] && !q->owner)
                 s->instance = atomic64_inc_return(&serial);
             if (!s->stream[0])
                 s->permit = 0;
-            q->owner = s->stream[0] ? s : NULL;
+            /* HELLO reserves the fence cursor until close, even before PUT. */
+            q->owner = (s->traced || s->stream[0]) ? s : NULL;
             s->pending = true;
             s->pos = 0;
         }
@@ -348,10 +383,16 @@ static ssize_t gcl_read(struct file *file, char __user *buf, size_t len, loff_t 
     // A completed receipt belongs to this fd even after device removal.
     // No user copy is done while holding the transport mutex.
     mutex_lock(&s->lock);
-    rc = s->pending ? simple_read_from_buffer(buf, len, &s->pos, s->reply,
-                                             sizeof(s->reply)) : -ENODATA;
-    if (s->pos == sizeof(s->reply))
-        s->pending = false;
+    if (s->pending) {
+        size_t bytes = s->traced ? sizeof(s->trace) : sizeof(s->reply);
+
+        rc = simple_read_from_buffer(buf, len, &s->pos,
+                                     s->traced ? s->trace : s->reply, bytes);
+        if (s->pos == bytes)
+            s->pending = false;
+    } else {
+        rc = -ENODATA;
+    }
     mutex_unlock(&s->lock);
     return rc;
 }
@@ -427,6 +468,7 @@ static int gcl_vq_probe(struct virtio_device *vdev)
     if (!q)
         return -ENOMEM;
     q->second = PCI_SLOT(pdev->devfn) == 4;
+    q->incarnation = get_random_u64() ?: 1;
     kref_init(&q->refs);
     mutex_init(&q->lock);
     vdev->priv = q;

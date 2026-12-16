@@ -116,9 +116,22 @@ if busybox grep -qw 'gcl_dual=1' /proc/cmdline; then
         unload
         [ ! -e /dev/gcl-vgpu1 ] && [ ! -e "$vpeer/gcl_queue" ] && [ ! -L "$vpeer/driver" ] || fail peer-remains
     done
+    mode=trace
+    busybox insmod /gcl_pci.ko lab=1 dual=1 || fail load-trace
+    /gcl-tests --ignored --exact scheduler::trace::guest::paired_claims --nocapture --test-threads=1 || fail trace
+    busybox dmesg | busybox sed -n 's/^.*GCL_KERNEL_TRACE /GCL_KERNEL_TRACE /p'
+    expect_queue "$vdev" 0 170 170 0 50
+    expect_queue "$vpeer" 0 167 167 0 47
+    unload
+    [ ! -e /dev/gcl-vgpu1 ] && [ ! -e "$vpeer/gcl_queue" ] || fail trace-remains
     if busybox dmesg | busybox grep -Eq 'BUG:|WARNING: CPU:|Oops:|general protection fault'; then
         fail dual-kernel-diagnostic
     fi
+    startup=$(busybox dmesg | busybox grep 'GA10X_MODEL_OK' | busybox tail -n 1)
+    case "$startup" in
+        *"GA10X_MODEL_OK stages=6 refusals=6 quarantine=18 cycles=10 hardware=0"*) echo GCL_GA10X_MODEL_OK stages=6 refusals=6 quarantine=18 cycles=10 hardware=0 ;;
+        *) fail missing-ga10x-model ;;
+    esac
     echo GCL_DUAL_PASS
     busybox poweroff -f
     exit 0

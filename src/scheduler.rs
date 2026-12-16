@@ -24,6 +24,7 @@ pub mod diagnostic;
 pub mod ranges;
 #[cfg(test)]
 mod tests;
+pub mod trace;
 
 type Result<T> = std::result::Result<T, String>;
 

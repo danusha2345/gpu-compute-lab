@@ -75,7 +75,7 @@ impl Compute {
 
     // Also reached on device teardown after a recording or pin failure.
     // Only the arena may retire a native kernel after a queue error.
-    pub(super) fn release(&mut self, gpu: &mut Arena) -> Vk<()> {
+    pub(super) fn release(&mut self, gpu: &mut Transport) -> Vk<()> {
         self.pipeline = v::Pipeline::null();
         if let Some(id) = self.kernel.take() {
             gpu.drop_kernel(id).map_err(|_| LOST)?;
@@ -296,7 +296,7 @@ entry!(vkCreateComputePipelines(device:v::Device,cache:v::PipelineCache,count:u3
 });
 
 impl Recording {
-    // Arena imports uploads before compute and exports writes on readback.
+    // Transport imports uploads before compute and exports writes on readback.
     // These two barriers are the only scopes represented by that execution.
     fn barrier(&mut self, src: Stage, dst: Stage, b: v::MemoryBarrier<'_>) -> Vk<()> {
         require(b.s_type == v::StructureType::MEMORY_BARRIER && b.p_next.is_null())?;

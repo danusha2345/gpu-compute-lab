@@ -1,0 +1,203 @@
+//! A claim can outlive its worker. Match a device receipt to the exact
+//! request first, then check the ledger again at publication. A trace proves
+//! transport completion only, never the validity of a mining solution.
+use super::{
+    Result,
+    ranges::{Claim, Ranges},
+};
+
+#[path = "../../kernel/trace.rs"]
+pub mod wire;
+use wire::{Header, PAGE};
+
+/// The only live request on a V5 file. No reuse until a matching completion.
+/// On a failed write or ambiguous I/O, discard the session and close its fd.
+pub struct Session {
+    cursor: wire::Cursor,
+    fence: u64,
+    pending: Option<(Header, Claim)>,
+}
+
+/// The claim cannot be replaced by an unrelated numeric range identifier.
+pub struct Completion {
+    claim: Claim,
+    header: Header,
+}
+
+impl Completion {
+    pub fn receipt(&self) -> &Header {
+        &self.header
+    }
+
+    /// Caller has verified the application result independently.
+    pub fn publish_verified(self, ledger: &mut Ranges, send: impl FnOnce()) -> bool {
+        ledger.publish_verified(&self.claim, send)
+    }
+}
+
+impl Session {
+    pub fn from_welcome(reply: Header, slot: u64) -> Result<Self> {
+        let identity = [reply[2], reply[3], slot];
+        if !matches!(slot, 3 | 4)
+            || identity.contains(&0)
+            || reply != wire::welcome(identity, reply[12])
+        {
+            return Err("bad V5 device identity".into());
+        }
+        Ok(Self {
+            cursor: wire::Cursor {
+                identity,
+                previous: 0,
+                token: 0,
+                job: 0,
+                generation: 0,
+                attempt: 0,
+            },
+            fence: reply[12],
+            pending: None,
+        })
+    }
+
+    pub fn prepare(
+        &mut self,
+        ledger: &Ranges,
+        claim: &Claim,
+        job: u64,
+        generation: u64,
+        page: &[u8; PAGE],
+    ) -> Result<Header> {
+        if self.pending.is_some() {
+            return Err("receipt outstanding".into());
+        }
+        if !ledger.current_attempt(claim) {
+            return Err("claim expired or foreign".into());
+        }
+        let seq = self
+            .cursor
+            .previous
+            .checked_add(1)
+            .ok_or("sequence exhausted")?;
+        let [session, device, queue] = self.cursor.identity;
+        let request = [
+            wire::PUT,
+            seq,
+            session,
+            device,
+            queue,
+            job,
+            generation,
+            claim.index() as u64,
+            claim.attempt(),
+            claim.worker() as u64,
+            wire::digest(page),
+            0,
+            0,
+            self.cursor.token,
+            0,
+            0,
+        ];
+        self.cursor
+            .check(request, wire::BYTES + PAGE)
+            .map_err(|e| format!("invalid trace sequence ({e})"))?;
+        self.pending = Some((request, claim.clone()));
+        Ok(request)
+    }
+
+    /// A mismatch never consumes the real pending request. The first transfer
+    /// creates/attaches a resource. Later transfers reuse the same page.
+    pub fn complete(&mut self, received: Header) -> Result<Completion> {
+        let &(request, _) = self.pending.as_ref().ok_or("no outstanding request")?;
+        let first = self.fence.checked_add(1).ok_or("fence exhausted")?;
+        let (last, token) = if self.cursor.token == 0 {
+            (first.checked_add(2).ok_or("fence exhausted")?, first)
+        } else {
+            (first, self.cursor.token)
+        };
+        if received != wire::acknowledged(request, first, last, token) {
+            return Err("receipt identity, digest or fence mismatch".into());
+        }
+        let (_, claim) = self.pending.take().ok_or("claim missing")?;
+        self.fence = last;
+        self.cursor.previous = request[1];
+        self.cursor.token = token;
+        self.cursor.job = request[5];
+        self.cursor.generation = request[6];
+        self.cursor.attempt = request[8];
+        Ok(Completion {
+            claim,
+            header: received,
+        })
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[path = "trace_guest.rs"]
+mod guest;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scheduler::JobEpoch;
+
+    #[test]
+    fn equal_fences_are_not_a_global_completion_id() {
+        let mut ledger = Ranges::new(1, JobEpoch::default()).unwrap();
+        let mut other = Ranges::new(1, JobEpoch::default()).unwrap();
+        let claim = ledger.claim(1).unwrap().unwrap();
+        let second = other.claim(1).unwrap().unwrap();
+        let id = [9, 40, 3];
+        let hello = wire::welcome(id, 160);
+        assert!(Session::from_welcome(hello, 4).is_err());
+        let mut a = Session::from_welcome(hello, 3).unwrap();
+        let mut b = Session::from_welcome(wire::welcome([10, 40, 3], 160), 3).unwrap();
+        let page = [37; PAGE];
+        assert!(a.prepare(&other, &claim, 2, 3, &page).is_err());
+        let h = a.prepare(&ledger, &claim, 2, 3, &page).unwrap();
+        let k = b.prepare(&other, &second, 2, 3, &page).unwrap();
+        let ack = wire::acknowledged(h, 161, 163, 161);
+        assert!(a.prepare(&ledger, &claim, 2, 3, &page).is_err());
+        assert!(b.complete(ack).is_err());
+        for i in 0..16 {
+            let mut wrong = ack;
+            wrong[i] ^= 1;
+            assert!(a.complete(wrong).is_err());
+        }
+        assert_eq!(ledger.retire(1), 1);
+        let replacement = ledger.claim(1).unwrap().unwrap();
+        assert!(
+            !a.complete(ack)
+                .unwrap()
+                .publish_verified(&mut ledger, || panic!())
+        );
+        assert!(a.complete(ack).is_err());
+        let h = a.prepare(&ledger, &replacement, 2, 3, &page).unwrap();
+        assert!(a.complete(ack).is_err());
+        assert!(
+            a.complete(wire::acknowledged(h, 164, 164, 161))
+                .unwrap()
+                .publish_verified(&mut ledger, || {})
+        );
+        assert!(
+            b.complete(wire::acknowledged(k, 161, 163, 161))
+                .unwrap()
+                .publish_verified(&mut other, || {})
+        );
+        assert!(ledger.complete() && other.complete());
+    }
+
+    #[test]
+    fn cancellation_after_receipt_still_reaches_publication_gate() {
+        let epoch = JobEpoch::default();
+        let mut ledger = Ranges::new(2, epoch.clone()).unwrap();
+        let mut s = Session::from_welcome(wire::welcome([2, 3, 4], 160), 4).unwrap();
+        let first = ledger.claim(0).unwrap().unwrap();
+        let h = s.prepare(&ledger, &first, 9, 1, &[16; PAGE]).unwrap();
+        let done = s.complete(wire::acknowledged(h, 161, 163, 161)).unwrap();
+        let second = ledger.claim(0).unwrap().unwrap();
+        assert!(s.prepare(&ledger, &second, 10, 1, &[16; PAGE]).is_err());
+        epoch.cancel();
+        assert!(!done.publish_verified(&mut ledger, || panic!()));
+        assert!(s.prepare(&ledger, &second, 9, 1, &[16; PAGE]).is_err());
+        assert_eq!(ledger.published(), 0);
+    }
+}

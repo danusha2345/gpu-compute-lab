@@ -843,6 +843,24 @@ fn median(mut ns: [u64; REPS]) -> f64 {
 
 fn main() -> Result<()> {
     let (lib, software, mode) = load()?;
+    if let Some(route) = env::var_os("GCL_TRANSPORT") {
+        let expected = match route.to_str() {
+            Some("system-vulkan") if !software => 1,
+            Some("gcl-kmd") if !software => 2,
+            _ => return Err("explicit transport requires gcl_compat and a GPU transport".into()),
+        };
+        // SAFETY: diagnostic ABI. With explicit selection, an older DLL
+        // that would ignore GCL_TRANSPORT cannot perform any submission.
+        let actual = unsafe {
+            lib.get::<unsafe extern "system" fn() -> u32>(b"gclTransportV1\0")
+                .map_err(|_| "explicit transport requires gclTransportV1")?()
+        };
+        if expected != actual {
+            return Err(format!(
+                "requested transport unavailable or mismatched (actual={actual})"
+            ));
+        }
+    }
     let api = Api::load(lib)?;
     let mut objects = Objects {
         mode,

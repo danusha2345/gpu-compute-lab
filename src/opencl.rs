@@ -1,5 +1,6 @@
 //! OpenCL 1.2 ICD. One context and one in-order queue per selected GPU.
 //! GPU indices are local to this backend, not CUDA ordinals.
+pub(crate) mod copy;
 use libloading::Library;
 use std::ffi::{c_char, c_void};
 use std::mem::{size_of, size_of_val};
@@ -174,11 +175,90 @@ fn pci_address(api: &Api, d: Handle) -> Option<String> {
             &mut bytes,
         )
     };
-    if rc != 0 || bytes != size_of_val(&ids) {
+    if rc == 0 && bytes == size_of_val(&ids) {
+        let [domain, bus, device, function] = ids;
+        return crate::identity::canonical_pci(&format!(
+            "{domain:04x}:{bus:02x}:{device:02x}.{function}"
+        ))
+        .ok();
+    }
+    // Older AMD ICDs expose cl_amd_device_attribute_query instead of KHR.
+    let extensions =
+        text_info(|n, p, len| unsafe { (api.clGetDeviceInfo)(d, 0x1030, n, p, len) }).ok()?;
+    if !extensions
+        .split_ascii_whitespace()
+        .any(|x| x == "cl_amd_device_attribute_query")
+    {
         return None;
     }
-    let [domain, bus, device, function] = ids;
-    Some(format!("{domain:04x}:{bus:02x}:{device:02x}.{function}"))
+    let mut topology = [0u32; 6];
+    let rc = unsafe {
+        (api.clGetDeviceInfo)(
+            d,
+            0x4037,
+            size_of_val(&topology),
+            topology.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if rc != 0 || bytes != size_of_val(&topology) {
+        return None;
+    }
+    let suffix = amd_bdf(topology)?;
+    #[cfg(windows)]
+    return Some(format!("0000:{suffix}"));
+    #[cfg(target_os = "linux")]
+    {
+        let mut matches = std::fs::read_dir("/sys/bus/pci/devices")
+            .ok()?
+            .filter_map(|entry| {
+                let e = entry.ok()?;
+                let pci = e.file_name().into_string().ok()?;
+                if pci.get(5..)? != suffix
+                    || std::fs::read_to_string(e.path().join("vendor"))
+                        .ok()?
+                        .trim()
+                        != "0x1002"
+                {
+                    return None;
+                }
+                crate::identity::canonical_pci(&pci).ok()
+            });
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = suffix;
+        None
+    }
+}
+
+// cl_device_topology_amd.pcie has 17 reserved bytes after its u32 type.
+fn amd_bdf(raw: [u32; 6]) -> Option<String> {
+    let [_, bus, device, function] = raw[5].to_ne_bytes();
+    (raw[0] == 1 && device <= 31 && function <= 7)
+        .then(|| format!("{bus:02x}:{device:02x}.{function}"))
+}
+
+pub(crate) fn addresses() -> Result<Vec<Option<String>>> {
+    let api = Api::load()?;
+    Ok(api
+        .gpus()?
+        .into_iter()
+        .map(|(_, d)| pci_address(&api, d))
+        .collect())
+}
+
+#[test]
+fn amd_topology_checks_pcie_and_unsigned_bus() {
+    let mut info = [1, 0, 0, 0, 0, u32::from_ne_bytes([0, 0xef, 31, 7])];
+    assert_eq!(amd_bdf(info).as_deref(), Some("ef:1f.7"));
+    info[0] = 0;
+    assert!(amd_bdf(info).is_none());
+    info[0] = 1;
+    info[5] = u32::from_ne_bytes([0, 0, 32, 0]);
+    assert!(amd_bdf(info).is_none());
 }
 
 pub fn devices() -> Result<Vec<String>> {
@@ -215,8 +295,24 @@ pub struct Queue {
 
 impl Queue {
     pub fn new(index: usize, words: usize) -> Result<Self> {
+        Self::pinned(index, words, None)
+    }
+    pub(crate) fn pinned(index: usize, words: usize, pin: Option<&str>) -> Result<Self> {
+        // SAFETY: the bundled step kernel accesses exactly its own word.
+        unsafe { Self::load_source(index, words, pin, SOURCE) }
+    }
+    // Same kernel and termination requirements as Adapter::queue_with_program.
+    pub(crate) unsafe fn load_source(
+        index: usize,
+        words: usize,
+        pin: Option<&str>,
+        source: &str,
+    ) -> Result<Self> {
         if !(1..=16_777_216).contains(&words) {
             return Err("OpenCL words must be in 1..=16777216".into());
+        }
+        if source.trim().is_empty() || source.as_bytes().contains(&0) {
+            return Err("empty or NUL-containing OpenCL source".into());
         }
         let api = Api::load()?;
         let (platform, device) = api
@@ -224,7 +320,11 @@ impl Queue {
             .get(index)
             .copied()
             .ok_or_else(|| format!("OpenCL GPU {index} not found"))?;
-        crate::identity::require_pci(pci_address(&api, device).as_deref())?;
+        let actual = pci_address(&api, device);
+        if let Some(pci) = pin {
+            crate::identity::check_pin(pci, actual.as_deref())?;
+        }
+        crate::identity::require_pci(actual.as_deref())?;
         let mut q = Self {
             api,
             words,
@@ -248,8 +348,8 @@ impl Queue {
             q.program = (a.clCreateProgramWithSource)(
                 q.context,
                 1,
-                &SOURCE.as_ptr().cast(),
-                &SOURCE.len(),
+                &source.as_ptr().cast(),
+                &source.len(),
                 &mut rc,
             );
             check("clCreateProgramWithSource", rc)?;

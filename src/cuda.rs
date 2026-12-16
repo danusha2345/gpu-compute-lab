@@ -153,6 +153,15 @@ impl Api {
     }
 }
 
+pub(crate) fn addresses() -> Result<Vec<Option<String>>> {
+    let api = Api::load()?;
+    let mut n = 0;
+    call!(api, cuDeviceGetCount(&mut n))?;
+    (0..n as usize)
+        .map(|i| api.device(i).map(|(_, pci, _)| Some(pci)))
+        .collect()
+}
+
 pub fn devices() -> Result<Vec<String>> {
     let a = Api::load()?;
     let mut n = 0;
@@ -207,14 +216,24 @@ impl Drop for Current<'_> {
 
 impl Queue {
     pub fn new(index: usize, words: usize, mode: Mode) -> Result<Self> {
+        Self::pinned(index, words, mode, None)
+    }
+
+    pub(crate) fn pinned(
+        index: usize,
+        words: usize,
+        mode: Mode,
+        pin: Option<&str>,
+    ) -> Result<Self> {
         // SAFETY: bundled kernel checks n and has the specified ABI.
         unsafe {
-            Self::with_ptx(
+            Self::load_ptx(
                 index,
                 words,
                 mode,
                 CStr::from_bytes_with_nul(concat!(include_str!("step.ptx"), "\0").as_bytes())
                     .unwrap(),
+                pin,
             )
         }
     }
@@ -224,11 +243,25 @@ impl Queue {
     /// PTX must expose step(u64 data, u32 n), use 256-thread 1D blocks, guard
     /// the tail, terminate and access only the n allocated u32 elements in place.
     pub unsafe fn with_ptx(index: usize, words: usize, mode: Mode, ptx: &CStr) -> Result<Self> {
+        // SAFETY: forwarded with the same PTX preconditions as above.
+        unsafe { Self::load_ptx(index, words, mode, ptx, None) }
+    }
+
+    pub(crate) unsafe fn load_ptx(
+        index: usize,
+        words: usize,
+        mode: Mode,
+        ptx: &CStr,
+        pin: Option<&str>,
+    ) -> Result<Self> {
         if !(1..=16_777_216).contains(&words) {
             return Err("words must be in 1..=16777216".into());
         }
         let api = Api::load()?;
         let (dev, pci, name) = api.device(index)?;
+        if let Some(request) = pin {
+            crate::identity::check_pin(request, Some(&pci))?;
+        }
         crate::identity::require_pci(Some(&pci))?;
         let adapter = format!("{name} {}", api.verify(dev, &pci)?);
         let mut q = Self {

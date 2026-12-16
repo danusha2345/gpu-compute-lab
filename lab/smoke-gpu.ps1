@@ -4,11 +4,12 @@ param(
     [ValidatePattern('\A(?:0000)?[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[01][0-9a-fA-F]\.[0-7]\z')]
     [string] $Pci,
     [switch] $VmmOnly,
-    [switch] $TimelineOnly
+    [switch] $TimelineOnly,
+    [switch] $UniversalOnly
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-if ($VmmOnly -and $TimelineOnly) { throw 'Choose one test mode' }
+if (($VmmOnly -and $TimelineOnly) -or ($UniversalOnly -and ($VmmOnly -or $TimelineOnly))) { throw 'Choose one test mode' }
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $gcl = (Resolve-Path -LiteralPath (Join-Path $root 'target\release\gcl.exe')).Path
 $smi = (Get-Command nvidia-smi.exe -CommandType Application | Select-Object -First 1).Source
@@ -132,6 +133,36 @@ function Measure-GpuPairs([int]$Words, [int]$Steps) {
 
 $hash = (Get-FileHash -LiteralPath $gcl -Algorithm SHA256).Hash
 Assert-GpuIdle 'initial'
+if ($UniversalOnly) {
+    # NVIDIA lab host only. The CLI itself also runs without nvidia-smi.
+    $sample = (Resolve-Path -LiteralPath (Join-Path $root 'target\release\examples\portable.exe')).Path
+    $sampleHash = (Get-FileHash -LiteralPath $sample -Algorithm SHA256).Hash
+    $rows = [ordered]@{}
+    foreach ($mode in 'auto','opencl','cuda') {
+        $label = "universal-$mode"
+        Assert-GpuIdle $label
+        $runResult = Invoke-GpuTool $label $gcl "universal $bdf $mode" 60
+        $pattern = '^PASS universal pci=' + [regex]::Escape($bdf) + ' backend=(opencl|cuda) index=\d+ copies=18 payload_bytes=6912 checked_bytes=9600 compute_runs=3 compute_words=12291$'
+        if ($runResult.stdout.Trim() -notmatch $pattern) { throw "Invalid $label readback" }
+        if ($mode -ne 'auto' -and $Matches[1] -ne $mode) { throw "Wrong backend for $label" }
+        $chosen = $Matches[1]
+        $rows[$mode] = $runResult.stdout.Trim()
+        Start-Sleep -Seconds 2
+        Assert-GpuIdle "portable-$mode"
+        $extra = Invoke-GpuTool "portable-$mode" $sample "$bdf $mode" 60
+        if ($extra.stdout.Trim() -cne "PASS portable pci=$bdf backend=$chosen words=196611 checksum=3afbbf10ef3e0adb") {
+            throw "Portable kernel verification failed on $mode"
+        }
+        $rows["portable-$mode"] = $extra.stdout.Trim()
+        Start-Sleep -Seconds 2
+    }
+    if ((Get-FileHash -LiteralPath $gcl -Algorithm SHA256).Hash -ne $hash) { throw 'Binary changed during run' }
+    if ((Get-FileHash -LiteralPath $sample -Algorithm SHA256).Hash -ne $sampleHash) { throw 'Example changed during run' }
+    $report = [pscustomobject]@{status='PASS'; pci=$bdf; executable_sha256=$hash; example_sha256=$sampleHash; runs=$rows} | ConvertTo-Json -Depth 4
+    [IO.File]::WriteAllText((Join-Path $folder.FullName 'summary.json'), $report)
+    Write-Output $report
+    return
+}
 if ($TimelineOnly) {
     $index = Find-GpuIndex 'timeline' 'cuda'
     Assert-GpuIdle 'timeline'

@@ -2,8 +2,11 @@
 //! No BAR, GPU address space, firmware channel, or device notification.
 use super::{DEPTH, EIO, EPROTO, NvRing, Result, Ticket};
 use crate::nv_mmu::{self as mmu, Access, Aperture, PAGE};
+#[path = "ce.rs"]
+mod ce;
 #[path = "copy_plan.rs"]
 mod plan;
+use ce::DWORDS;
 use plan::{BATCH, GUARD, LENGTH, WAVES, value};
 const _: () = assert!(plan::SLOTS == DEPTH && BATCH < DEPTH);
 
@@ -12,7 +15,6 @@ const PUSH: u64 = BASE + PAGE;
 const SEM: u64 = BASE + 9 * PAGE;
 const SRC: u64 = BASE + 11 * PAGE - plan::SRC_BACK;
 const DST: u64 = BASE + 13 * PAGE - plan::DST_BACK;
-const DWORDS: usize = 17;
 const TABLES: usize = 6; // PDE3/2/1/0, two small-page tables across the 2 MiB boundary
 const USERD: usize = TABLES;
 const DATA: usize = USERD + 1;
@@ -139,7 +141,9 @@ impl Image<'_> {
         let t = q.prepare(DWORDS as u32 * 4, false)?;
         let gp = u64::from_le(q.words[put as usize & (DEPTH - 1)]);
         let pb = gp & ((1 << 40) - 1);
-        for (i, w) in copy_packet(t).into_iter().enumerate() {
+        let (src, dst) = ranges(t.slot);
+        let packet = ce::packet(src, dst, SEM, LENGTH, t.fence as u32).ok_or(EPROTO)?;
+        for (i, w) in packet.into_iter().enumerate() {
             self.store(pb + i as u64 * 4, w, false)?;
         }
         self.write(self.translate(BASE + u64::from(put) * 8, false)?, gp)?;
@@ -241,36 +245,9 @@ impl Image<'_> {
 fn next(i: u32) -> u32 {
     (i + 1) & (DEPTH as u32 - 1)
 }
-// Class C7B5, subchannel 4. Virtual pitch-to-pitch one-line copy, SYS
-// flush, then a separate one-word completion release. No physical modes.
-fn method(offset: u32, count: u32) -> u32 {
-    (1 << 29) | (count << 16) | (4 << 13) | (offset >> 2)
-}
 fn ranges(slot: u32) -> (u64, u64) {
     let offset = u64::from(slot) * u64::from(plan::STRIDE);
     (SRC + offset, DST + offset)
-}
-fn copy_packet(t: Ticket) -> [u32; DWORDS] {
-    let (src, dst) = ranges(t.slot);
-    [
-        method(0, 1),
-        0xc7b5,
-        method(0x400, 4),
-        (src >> 32) as u32,
-        src as u32,
-        (dst >> 32) as u32,
-        dst as u32,
-        method(0x418, 1),
-        LENGTH,
-        method(0x300, 1),
-        2 | 4 | (1 << 7) | (1 << 8),
-        method(0x240, 3),
-        (SEM >> 32) as u32,
-        SEM as u32,
-        t.fence as u32,
-        method(0x300, 1),
-        4 | 8,
-    ]
 }
 
 fn preflight(buf: &mut [u64]) -> Result<u32> {

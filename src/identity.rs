@@ -45,7 +45,11 @@ impl Pci {
     }
 }
 
-fn check_pin(request: &str, actual: Option<&str>) -> Result<(), String> {
+pub(crate) fn canonical_pci(pci: &str) -> Result<String, String> {
+    Ok(Pci::parse(pci)?.address())
+}
+
+pub(crate) fn check_pin(request: &str, actual: Option<&str>) -> Result<(), String> {
     let observed = actual.ok_or("selected GPU has no PCI identity")?;
     if Pci::parse(request)? != Pci::parse(observed)? {
         return Err(format!("requested PCI {request}, selected {observed}"));

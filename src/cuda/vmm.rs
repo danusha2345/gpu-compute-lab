@@ -473,19 +473,23 @@ impl Mapping<'_, '_> {
 /// # Ok::<(), String>(())
 /// ```
 pub fn with_pool<T>(index: usize, f: impl FnOnce(&mut Pool<'_>) -> Result<T>) -> Result<T> {
-    with_layout(index, Layout::Remap, f)
+    with_layout(index, Layout::Remap, None, f)
 }
 
 fn with_layout<T>(
     index: usize,
     layout: Layout,
+    pin: Option<&str>,
     f: impl FnOnce(&mut Pool<'_>) -> Result<T>,
 ) -> Result<T> {
-    if std::env::var_os("GCL_REQUIRE_PCI").is_none() {
+    if pin.is_none() && std::env::var_os("GCL_REQUIRE_PCI").is_none() {
         return Err("VMM requires GCL_REQUIRE_PCI=<domain:bus:device.function>".into());
     }
     let api = Api::load()?;
     let (dev, pci, name) = api.device(index)?;
+    if let Some(request) = pin {
+        crate::identity::check_pin(request, Some(&pci))?;
+    }
     crate::identity::require_pci(Some(&pci))?;
     let adapter = api.verify(dev, &pci)?;
     let v = Vmm::load(&api)?;
@@ -533,9 +537,8 @@ fn with_layout<T>(
 }
 
 mod crossing;
-#[path = "../../kernel/copy_plan.rs"]
-mod plan;
 pub use crossing::crossing_check;
+pub(crate) use crossing::pinned_crossing;
 
 /// Fill A and B separately, then recheck both after remapping without a write.
 pub fn exercise(index: usize) -> Result<String> {

@@ -117,6 +117,30 @@ fn number<T: std::str::FromStr>(s: &str) -> Result<T, String> {
 
 fn run(args: &[String]) -> Result<(), String> {
     match args {
+        [cmd, pci] | [cmd, pci, _] if cmd == "universal" => {
+            use gpu_compute_lab::driver::{Adapter, Backend};
+            let preference = match args.get(2).map(String::as_str) {
+                None | Some("auto") => None,
+                Some("cuda") => Some(Backend::Cuda),
+                Some("opencl") => Some(Backend::OpenCl),
+                _ => return Err(USAGE.into()),
+            };
+            let device = Adapter::select(pci, preference)?;
+            println!("PASS universal {}", device.smoke()?);
+            Ok(())
+        }
+        [cmd, pci] if matches!(cmd.as_str(), "nouveau-probe" | "nouveau-copy") => {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            {
+                let report = gpu_compute_lab::nouveau::run(pci, cmd == "nouveau-copy")?;
+                println!("PASS {cmd} {report}");
+                Ok(())
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            Err(format!(
+                "{cmd} {pci} requires native x86_64 Linux and a nouveau render node"
+            ))
+        }
         [cmd] if cmd == "list" => list(),
         [cmd, i] if cmd == "crossing" => {
             let report = cuda::vmm::crossing_check(number(i)?)?;
@@ -152,6 +176,10 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("ERROR: {e}");
+            if e == USAGE {
+                eprintln!("gcl universal <pci-address> [auto|opencl|cuda]");
+                eprintln!("Linux x86_64: gcl <nouveau-probe|nouveau-copy> <pci-address>");
+            }
             ExitCode::FAILURE
         }
     }

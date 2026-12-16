@@ -20,6 +20,9 @@ pci=/sys/bus/pci/devices/$bdf
 [ ! -L "$pci/driver" ] || fail already-bound
 echo "GCL_KERNEL $(busybox uname -r)"
 echo "GCL_MODULE $(busybox sha256sum /gcl_pci.ko)"
+echo "GCL_TESTS $(busybox sha256sum /gcl-tests)"
+/gcl-tests --test-threads=1 || fail rust-tests
+echo "GCL_NOUVEAU_MEMFD_OK"
 for mod in virtio virtio_ring virtio_pci_legacy_dev virtio_pci_modern_dev virtio_pci; do
     busybox insmod "/$mod.ko" || fail "$mod"
 done

@@ -4,12 +4,13 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $vm = Join-Path $PSScriptRoot '..\target\vm'
-foreach ($name in 'vmlinuz', 'initrd.gz', 'gcl_pci.ko') {
+foreach ($name in 'vmlinuz', 'initrd.gz', 'gcl_pci.ko', 'gcl-tests') {
     $file = Join-Path $vm $name
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing $file" }
     Get-FileHash -LiteralPath $file -Algorithm SHA256 | ForEach-Object { "$name $($_.Hash)" }
 }
 $moduleHash = (Get-FileHash -LiteralPath (Join-Path $vm 'gcl_pci.ko') -Algorithm SHA256).Hash
+$testsHash = (Get-FileHash -LiteralPath (Join-Path $vm 'gcl-tests') -Algorithm SHA256).Hash
 $p = New-Object System.Diagnostics.Process
 $p.StartInfo.FileName = (Resolve-Path -LiteralPath $Qemu).Path
 $p.StartInfo.WorkingDirectory = (Resolve-Path -LiteralPath $vm).Path
@@ -33,6 +34,9 @@ try {
     if ($p.ExitCode -ne 0 -or $log -match 'GCL_SMOKE_FAIL|Kernel panic|Oops:|BUG:' -or
         $log -notmatch '(?m)^GCL_DEFAULT_UNBOUND_OK\r?$' -or
         $log -notmatch "(?m)^GCL_MODULE $moduleHash  /gcl_pci\.ko\r?$" -or
+        $log -notmatch "(?m)^GCL_TESTS $testsHash  /gcl-tests\r?$" -or
+        $log -notmatch '(?m)^test nouveau::tests::mmap_roundtrip_decodes_all_packets_and_checks_rollover \.\.\. ok\r?$' -or
+        $log -notmatch '(?m)^GCL_NOUVEAU_MEMFD_OK\r?$' -or
         $log -notmatch '(?m)^GCL_CONFLICT_REJECTED\r?$' -or
         $log -notmatch '(?m)^GCL_QUEUE 1 status=0 submitted=160 completed=160 depth=8 highwater=4 inflight=0 kicks=160 shadow_bytes=6912\r?$' -or
         $log -notmatch '(?m)^GCL_INJECT status=-110 submitted=12 completed=8 depth=8 highwater=4 inflight=4 kicks=3 shadow_bytes=6912\r?$' -or

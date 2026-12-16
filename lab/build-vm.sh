@@ -33,7 +33,7 @@ case ${1:-} in
         k="$tmp/usr/src/linux-headers-$version"
         sed -i "s|/usr/src/|$tmp/usr/src/|" "$k/Makefile"
         mkdir "$tmp/kernel"
-        cp kernel/{Makefile,bridge.c,virtio.c,policy.rs,gpfifo.rs,queue.rs,virtio_wire.rs,nv_mmu.rs,nv_channel.rs,copy_plan.rs} "$tmp/kernel/"
+        cp kernel/{Makefile,bridge.c,virtio.c,policy.rs,gpfifo.rs,queue.rs,virtio_wire.rs,nv_mmu.rs,nv_channel.rs,copy_plan.rs,ce.rs} "$tmp/kernel/"
         make -C "$k" CC=gcc-12 M="$tmp/kernel" modules
         module="$tmp/kernel/gcl_pci.ko"
         ;;
@@ -46,6 +46,16 @@ install -m755 "$tmp/bin/busybox" "$fs/bin/"
 ln -s busybox "$fs/bin/sh"
 install -m755 lab/init.sh "$fs/init"
 install -m644 "$module" "$fs/gcl_pci.ko"
+# Userspace test process with a private memfd. No GPU node or shared host path.
+# Build in a fresh target so the executable cannot come from a stale glob.
+CARGO_TARGET_DIR="$tmp/guest" RUSTFLAGS="-C target-feature=+crt-static" \
+    cargo test --offline --locked --release --lib --no-run
+mapfile -t tests < <(find "$tmp/guest/release" -type f -executable -name 'gpu_compute_lab-*')
+[[ ${#tests[@]} -eq 1 ]] || { echo "Ambiguous guest test binary" >&2; exit 1; }
+if readelf -l "${tests[0]}" | grep -q INTERP; then
+    echo "Guest test executable is dynamically linked" >&2; exit 1
+fi
+install -m755 "${tests[0]}" "$fs/gcl-tests"
 cp "$tmp/lib/modules/$version/kernel/drivers/virtio/"{virtio,virtio_ring,virtio_pci_legacy_dev,virtio_pci_modern_dev,virtio_pci}.ko "$fs/"
 (
     cd "$fs"
@@ -53,6 +63,6 @@ cp "$tmp/lib/modules/$version/kernel/drivers/virtio/"{virtio,virtio_ring,virtio_
     find . -print0 | LC_ALL=C sort -z | bin/busybox cpio -0 -o -H newc -R 0:0 --ignore-devno --renumber-inodes | gzip -n > "$tmp/initrd.gz"
 )
 cp "$tmp/boot/vmlinuz-$version" "$vm/vmlinuz"
-cp "$tmp/initrd.gz" "$fs/gcl_pci.ko" "$vm/"
+cp "$tmp/initrd.gz" "$fs/gcl_pci.ko" "$fs/gcl-tests" "$vm/"
 cd "$vm"
-sha256sum vmlinuz initrd.gz gcl_pci.ko
+sha256sum vmlinuz initrd.gz gcl_pci.ko gcl-tests

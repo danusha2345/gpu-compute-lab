@@ -8,7 +8,7 @@
 Set-Location E:\gpu-compute-lab
 $env:Path = "$HOME\.cargo\bin;" + $env:Path
 cargo test --locked --offline
-cargo build --release --locked --offline
+cargo build --release --locked --offline --bins --examples
 .\target\release\gcl.exe list
 ```
 
@@ -26,6 +26,7 @@ cargo test --locked --offline --test nv_oracle --test mmu_oracle -- --ignored --
 powershell -NoProfile -File .\lab\smoke-gpu.ps1 -Pci 0000:21:00.0
 powershell -NoProfile -File .\lab\smoke-gpu.ps1 -Pci 0000:21:00.0 -VmmOnly
 powershell -NoProfile -File .\lab\smoke-gpu.ps1 -Pci 0000:21:00.0 -TimelineOnly
+powershell -NoProfile -File .\lab\smoke-gpu.ps1 -Pci 0000:21:00.0 -UniversalOnly
 ```
 
 Пример использует адрес, проверенный на EPYC 16 декабря. Сценарий рассчитан на NVIDIA WDDM с OpenCL и nvidia-smi. Он подбирает индексы по PCI-адресу и отказывается от нагрузки при активности, занятой памяти более 32 MiB или неоднозначном сопоставлении. Проверка состояния не резервирует устройство. GCL_REQUIRE_PCI проверяется внутри каждого дочернего процесса перед созданием контекста, включая OpenCL через cl_khr_pci_bus_info. Ручные вызовы check и compare не проверяют простой. Для повторения на общем сервере используйте сценарий.
@@ -48,7 +49,9 @@ powershell -NoProfile -Command {
 }
 ```
 
-Контракт библиотеки в src/cuda.rs. Queue::with_ptx принимает доверенный PTX с точкой входа step(u64 data, u32 n). Размер блока 256, одна сетка по X. Вычисления выполняются на месте, хвост проверяет ядро. Ответственность за память и завершение внешнего PTX несёт вызывающая сторона. Пример в tests/live_cuda.rs. В OpenCL пока встроено только эталонное ядро.
+Вариант -UniversalOnly проверяет автоматический выбор, OpenCL и CUDA на одной свободной NVIDIA. Для каждого режима он также запускает examples/portable.rs и сравнивает контрольную сумму. Нужна сборка с --examples. Для AMD и других устройств без nvidia-smi используйте [переносимый CLI](universal.md).
+
+Контракт библиотеки в src/driver.rs. Adapter::queue_with_program принимает доверенный OpenCL C и опциональный PTX. Прямой интерфейс Queue::with_ptx сохранён. Размер блока CUDA 256, одна сетка по X. Хвост проверяет ядро. Ответственность за память и завершение внешнего кода несёт вызывающая сторона.
 
 ## Модуль ядра в изолированной ВМ
 
@@ -56,14 +59,14 @@ powershell -NoProfile -Command {
 powershell -NoProfile -File .\lab\smoke-vm.ps1
 ```
 
-На сервере подготовлены target/vm/vmlinuz, initrd.gz и gcl_pci.ko. Сценарий запускает QEMU x86_64 TCG с 384 MiB RAM, без дисков, сети, общих каталогов и передачи физических PCI-устройств. Тайм-аут 90 секунд. Хеш модуля внутри initrd сверяется с отдельным файлом .ko. Проверяется именно образ, исходники при запуске не компилируются. После изменения kernel/ или lab/init.sh пересоберите образ. cargo clean удалит и target/vm.
+На сервере подготовлены target/vm/vmlinuz, initrd.gz, gcl_pci.ko и gcl-tests. Сценарий запускает QEMU x86_64 TCG с 384 MiB RAM, без дисков, сети, общих каталогов и передачи физических PCI-устройств. Тайм-аут 90 секунд. Хеши модуля и тестовой программы внутри initrd сверяются с отдельными файлами. Образ включает статические тесты Rust, в том числе транспорт Nouveau на memfd. После изменения kernel/, src/ или lab/init.sh пересоберите образ. Для сборки нужны также Cargo, статическая libc и закэшированные зависимости Cargo.lock. cargo clean удалит и target/vm.
 
 Пересборка в Linux x86_64. На этой машине применялся WSL Ubuntu, на EPYC WSL не установлен. Нужны Bash, make, gcc-12, binutils, curl, dpkg-deb, libelf, gzip, Rust и компоненты x86_64-unknown-none. Из корня копии проекта на Linux:
 
 ```bash
 rustup target add x86_64-unknown-none
 bash lab/build-vm.sh
-scp target/vm/{vmlinuz,initrd.gz,gcl_pci.ko} epyc-windows:E:/gpu-compute-lab/target/vm/
+scp target/vm/{vmlinuz,initrd.gz,gcl_pci.ko,gcl-tests} epyc-windows:E:/gpu-compute-lab/target/vm/
 ```
 
 Для scp нужен настроенный SSH-алиас. При запуске из WSL передачу можно выполнить через scp.exe на стороне Windows. Скрипт загружает пакеты Debian с фиксированными SHA-256 и распаковывает их в отдельный временный каталог. Сборка привязана к Linux 6.1.0-50-cloud-amd64, без установки пакетов и модулей на хост. Kbuild собирает мост и ассемблер Rust с макросом возврата RET ядра. Без отладочного vmlinux сборка пропускает BTF. Кэш можно задать через GCL_CACHE. Флаг --pack-only упаковывает имеющийся kernel/gcl_pci.ko без проверки свежести исходников.

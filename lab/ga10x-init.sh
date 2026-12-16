@@ -35,8 +35,8 @@ check() {
     echo "$log" | busybox sed -n 's/^.*\(GCL_RADIX_.*\)$/\1/p'
     case "$mode" in
         partial) want='GCL_RADIX_RELEASE rc=-12 allocated=24 released=24 commands=0 quarantine=0' ;;
-        timeout) want='GCL_RADIX_RELEASE rc=-110 allocated=9309 released=9309 commands=1 quarantine=0' ;;
-        success) want='GCL_RADIX_RELEASE rc=0 allocated=9309 released=9309 commands=50 quarantine=0' ;;
+        timeout) want='GCL_RADIX_RELEASE rc=-110 allocated=9316 released=9316 commands=1 quarantine=0' ;;
+        success) want='GCL_RADIX_RELEASE rc=0 allocated=9316 released=9316 commands=64 quarantine=0' ;;
         mismatch) want='GCL_RADIX_REJECT rc=-74 allocated=0' ;;
         *) fail bad-mode ;;
     esac

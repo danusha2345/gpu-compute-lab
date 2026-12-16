@@ -101,7 +101,7 @@ fn rm_header(data: &[u8]) -> bool {
         && le32(data, 60) == Some((9 << 16) | 10)
 }
 
-fn rm_layout(data: &[u8]) -> Option<usize> {
+fn rm_layout(data: &[u8]) -> Option<(usize, usize)> {
     let off = le64(data, 40)?;
     if off.checked_add(640)? != data.len() as u64 {
         return None;
@@ -118,6 +118,7 @@ fn rm_layout(data: &[u8]) -> Option<usize> {
     let mut prev = 64;
     let mut found = 0u8;
     let mut image_offset = 0;
+    let mut signature_offset = 0;
     for (i, sh) in sections.as_chunks::<64>().0.iter().enumerate() {
         if i == 0 {
             if sh.iter().any(|&x| x != 0) {
@@ -143,7 +144,10 @@ fn rm_layout(data: &[u8]) -> Option<usize> {
                 1
             }
             b".fwversion" if span(data, start, size)? == b"535.113.01\0" => 2,
-            b".fwsignature_ga10x" if size == 4096 => 4,
+            b".fwsignature_ga10x" if size == 4096 => {
+                signature_offset = usize::try_from(start).ok()?;
+                4
+            }
             b".fwimage" | b".fwversion" | b".fwsignature_ga10x" => return None,
             _ => continue,
         };
@@ -152,7 +156,7 @@ fn rm_layout(data: &[u8]) -> Option<usize> {
         }
         found |= bit;
     }
-    (found == 7).then_some(image_offset)
+    (found == 7).then_some((image_offset, signature_offset))
 }
 
 fn bin_header(data: &[u8]) -> bool {

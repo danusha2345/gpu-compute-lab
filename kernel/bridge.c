@@ -138,30 +138,43 @@ static bool gcl_pinned_digest(unsigned int kind, const struct firmware *fw)
 
 /* Only used by the opt-in EDU test on a virtual PCI device. Verify all four
  * files, keeping the same immutable RM allocation for DMA preparation. */
-int gcl_ga10x_reference(struct device *dev, const struct firmware **image)
+int gcl_ga10x_reference(struct device *dev, const struct firmware **image,
+                         const struct firmware **loader)
 {
     unsigned int i;
 
     *image = NULL;
-    for (i = ARRAY_SIZE(names); i-- > 0;) {
+    *loader = NULL;
+    /* Keep both payloads in their verified allocations. Acquire the
+     * loader last so a failed request can always release the image. */
+    for (i = 0; i < ARRAY_SIZE(names); i++) {
         const struct firmware *fw;
         char name[96];
         int rc;
 
         snprintf(name, sizeof(name), "nvidia/ga102/gsp/%s-535.113.01.bin", names[i]);
         rc = request_firmware_direct(&fw, name, dev);
-        if (rc)
+        if (rc) {
+            release_firmware(*image);
+            *image = NULL;
             return rc;
+        }
         if (gcl_ga10x_fw(102, i, fw->data, fw->size))
             rc = -EINVAL;
         else if (!gcl_pinned_digest(i, fw))
             rc = -EBADMSG;
-        if (i == 0 && !rc)
+        if (rc) {
+            release_firmware(fw);
+            release_firmware(*image);
+            *image = NULL;
+            return rc;
+        }
+        if (i == 0)
             *image = fw;
+        else if (i == 3)
+            *loader = fw;
         else
             release_firmware(fw);
-        if (rc)
-            return rc;
     }
     return 0;
 }

@@ -3,6 +3,9 @@
 //! Input order is root, intermediate, leaves, payload in logical image order.
 //! Entries are little-endian device addresses, never CPU or PFN values.
 
+#[path = "ga10x_wpr.rs"]
+mod wpr;
+
 const PAGE: usize = 4096;
 const FANOUT: usize = PAGE / 8;
 pub(super) const IMAGE_BYTES: usize = 38_043_648;
@@ -21,6 +24,7 @@ pub struct Workspace {
     dma: [u64; PAGES],
     tables: [u64; TABLES * FANOUT],
     seen: [u64; SET],
+    signature: usize,
 }
 
 fn unique(address: u64, mask: u64, seen: &mut [u64]) -> Option<()> {
@@ -99,12 +103,13 @@ pub unsafe extern "C" fn gcl_ga10x_radix(
     if !super::rm_header(data) {
         return 0;
     }
-    let Some(offset) = super::rm_layout(data) else {
+    let Some((offset, signature)) = super::rm_layout(data) else {
         return 0;
     };
     if build(&w.dma, mask, &mut w.tables, &mut w.seen).is_none() {
         return 0;
     }
+    w.signature = signature;
     offset
 }
 
@@ -151,6 +156,7 @@ pub(super) fn verify_fixture(data: &[u8]) {
         )
     };
     assert_eq!(offset, 64);
+    assert_eq!(w.signature, 0x244b04b);
     let image = &data[offset..offset + IMAGE_BYTES];
     let mut storage = vec![0u8; IMAGE_BYTES];
     for (i, page) in walk(&w.dma, &w.tables).into_iter().enumerate() {

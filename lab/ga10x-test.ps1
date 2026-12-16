@@ -31,9 +31,10 @@ try {
     $expected = @(
         "GCL_MODULE $hash  /gcl_pci.ko",
         'GCL_RADIX_RELEASE rc=-12 allocated=24 released=24 commands=0 quarantine=0',
-        'GCL_RADIX_RELEASE rc=-110 allocated=9309 released=9309 commands=1 quarantine=0',
-        'GCL_RADIX_OK digest=4 offset=64 pages=9288 cpu_bytes=38043648 dma_tables=21 dma_data=4 irq=50 gsp_started=0',
-        'GCL_RADIX_RELEASE rc=0 allocated=9309 released=9309 commands=50 quarantine=0',
+        'GCL_RADIX_RELEASE rc=-110 allocated=9316 released=9316 commands=1 quarantine=0',
+        'GCL_RADIX_WPR fixture_mib=24576 reserved_mib=168 heap_mib=127 boot=20480 signature=4096 metadata=256 verified=0',
+        'GCL_RADIX_OK digest=4 offset=64 pages=9288 cpu_bytes=38043648 dma_tables=21 dma_data=4 irq=64 gsp_started=0',
+        'GCL_RADIX_RELEASE rc=0 allocated=9316 released=9316 commands=64 quarantine=0',
         'GCL_RADIX_REJECT rc=-74 allocated=0',
         'GCL_RADIX_PASS'
     )

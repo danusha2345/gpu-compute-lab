@@ -105,9 +105,18 @@ struct gcl_radix_workspace {
     u64 dma[RX_TOTAL];
     __le64 tables[RX_TABLES][512];
     u64 seen[32768];
+    size_t signature;
+};
+#define GCL_STAGE_PAGES 7
+struct gcl_wpr_request {
+    u64 fb, vga_start, staging, mask;
+    __le64 metadata[512];
 };
 extern size_t gcl_ga10x_radix(const u8 *, size_t, struct gcl_radix_workspace *, size_t, u64);
-extern int gcl_ga10x_reference(struct device *, const struct firmware **);
+extern int gcl_ga10x_reference(struct device *, const struct firmware **,
+                               const struct firmware **);
+extern u64 gcl_ga10x_wpr(const struct gcl_radix_workspace *, struct gcl_wpr_request *,
+                         const u8 *, size_t);
 
 /* Compare virtual DMA readback against independent host memory. The pages
  * have already been allocated and indexed by the kernel. No value obtained
@@ -131,12 +140,16 @@ static int edu_radix(struct pci_dev *p, struct edu_device *d, bool *quarantine)
 {
     static const unsigned int samples[] = { 0, 511, 512, RX_IMAGE - 1 };
     struct gcl_radix_workspace *w;
-    const struct firmware *fw;
+    const struct firmware *fw, *loader;
+    struct gcl_wpr_request *req;
+    dma_addr_t stage_dma = 0;
+    u8 *stage = NULL;
+    u64 first_reserved;
     unsigned int n = 0, i, released = 0;
     void **cpu;
     size_t offset;
     u32 cmd;
-    int rc = gcl_ga10x_reference(&p->dev, &fw);
+    int rc = gcl_ga10x_reference(&p->dev, &fw, &loader);
 
     if (rc) {
         dev_info(&p->dev, "GCL_RADIX_REJECT rc=%d allocated=0\n", rc);
@@ -145,7 +158,8 @@ static int edu_radix(struct pci_dev *p, struct edu_device *d, bool *quarantine)
     rc = -ENOMEM;
     w = kvzalloc(sizeof(*w), GFP_KERNEL);
     cpu = kvcalloc(RX_TOTAL, sizeof(*cpu), GFP_KERNEL);
-    if (!w || !cpu)
+    req = kvzalloc(sizeof(*req), GFP_KERNEL);
+    if (!w || !cpu || !req)
         goto out;
     for (; n < RX_TOTAL; n++) {
         dma_addr_t addr;
@@ -157,10 +171,31 @@ static int edu_radix(struct pci_dev *p, struct edu_device *d, bool *quarantine)
             goto out;
         w->dma[n] = addr;
     }
+    stage = dma_alloc_coherent(&p->dev, GCL_STAGE_PAGES * BLOCK, &stage_dma, GFP_KERNEL);
+    if (!stage)
+        goto out;
     rc = -EINVAL;
     offset = gcl_ga10x_radix(fw->data, fw->size, w, sizeof(*w), DMA_BIT_MASK(32));
     if (!offset || fw->size < RX_IMAGE * BLOCK || offset > fw->size - RX_IMAGE * BLOCK)
         goto out;
+    /* Guest fixture only. A physical adapter needs measured VRAM and VGA
+     * bounds. Never infer these from BAR length or a host GPU model. */
+    req->fb = 24ULL << 30;
+    req->vga_start = req->fb - SZ_1M;
+    req->staging = stage_dma;
+    req->mask = DMA_BIT_MASK(32);
+    first_reserved = gcl_ga10x_wpr(w, req, loader->data, loader->size);
+    if (first_reserved != 0x5f5800000ULL || w->signature > fw->size - BLOCK ||
+        loader->size != 108 + 5 * BLOCK ||
+        le64_to_cpu(req->metadata[2]) != w->dma[0] ||
+        le64_to_cpu(req->metadata[4]) != stage_dma ||
+        le64_to_cpu(req->metadata[9]) != stage_dma + 5 * BLOCK ||
+        le64_to_cpu(req->metadata[16]) != 127 * SZ_1M ||
+        le64_to_cpu(req->metadata[31]))
+        goto out;
+    memcpy(stage, loader->data + 108, 5 * BLOCK);
+    memcpy(stage + 5 * BLOCK, fw->data + w->signature, BLOCK);
+    memcpy(stage + 6 * BLOCK, req->metadata, BLOCK);
     for (i = 0; i < RX_TABLES; i++)
         memcpy(cpu[i], w->tables[i], BLOCK);
     for (i = 0; i < RX_IMAGE; i++)
@@ -193,6 +228,22 @@ static int edu_radix(struct pci_dev *p, struct edu_device *d, bool *quarantine)
         if (rc)
             goto out;
     }
+    for (i = 0; i < GCL_STAGE_PAGES; i++) {
+        const void *expected;
+
+        if (i < 5)
+            expected = loader->data + 108 + i * BLOCK;
+        else if (i == 5)
+            expected = fw->data + w->signature;
+        else
+            expected = req->metadata;
+        rc = edu_check_page(d, stage_dma + i * BLOCK, expected);
+        if (rc)
+            goto out;
+    }
+    dev_info(&p->dev, "GCL_RADIX_WPR fixture_mib=%llu reserved_mib=%llu heap_mib=%llu boot=20480 signature=4096 metadata=256 verified=0\n",
+             req->fb >> 20, (req->fb - first_reserved) >> 20,
+             le64_to_cpu(req->metadata[16]) >> 20);
     dev_info(&p->dev, "GCL_RADIX_OK digest=4 offset=%zu pages=%u cpu_bytes=%u dma_tables=%u dma_data=%zu irq=%d gsp_started=0\n",
              offset, RX_IMAGE, RX_IMAGE * BLOCK, RX_TABLES, ARRAY_SIZE(samples),
              atomic_read(&d->irqs));
@@ -203,13 +254,19 @@ out:
         *quarantine = true;
         rc = -EBUSY;
     } else {
+        if (stage)
+            dma_free_coherent(&p->dev, GCL_STAGE_PAGES * BLOCK, stage, stage_dma);
         for (; released < n; released++) {
             i = n - released - 1;
             dma_free_coherent(&p->dev, BLOCK, cpu[i], w->dma[i]);
         }
     }
     dev_info(&p->dev, "GCL_RADIX_RELEASE rc=%d allocated=%u released=%u commands=%llu quarantine=%u\n",
-             rc, n, released, d->issued, *quarantine);
+             rc, n + (stage ? GCL_STAGE_PAGES : 0),
+             released + ((stage && !*quarantine) ? GCL_STAGE_PAGES : 0),
+             d->issued, *quarantine);
+    kvfree(req);
+    release_firmware(loader);
     kvfree(cpu);
     kvfree(w);
     release_firmware(fw);

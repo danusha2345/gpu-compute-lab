@@ -1,0 +1,80 @@
+#version 450
+// Pearl V3 cumulative dot products and 16-word fold. Each 64-lane group
+// tests one synthetic 12x16 tile. No optional int8/16 or subgroup features.
+layout(local_size_x_id=0, local_size_y=1, local_size_z=1) in;
+layout(set=0,binding=0,std430) readonly buffer Input { uint salt[]; };
+layout(set=0,binding=1,std430) writeonly buffer Output { uint result[]; };
+layout(set=0,binding=2,std430) readonly buffer Job { uint job[256]; };
+layout(push_constant) uniform Params { uint n; };
+
+// 14,592 bytes total. Each vector contains four consecutive signed samples
+// from one row. The 12 rows of A are followed by the 16 rows of B.
+shared ivec4 samples[32*28];
+shared uint partial[64];
+
+// Generate two independent, deterministic test streams per row. This is a
+// fixture generator, not the network proof/seed or noise derivation.
+ivec4 bytes(uint key, uint index) {
+    uint x = key + index * 0x9e3779b9u;
+    x = (x ^ (x >> 16)) * 0x7feb352du;
+    x = (x ^ (x >> 15)) * 0x846ca68bu;
+    int b = int(x ^ (x >> 16));
+    return ivec4(bitfieldExtract(b, 0, 8), bitfieldExtract(b, 8, 8),
+                 bitfieldExtract(b, 16, 8), bitfieldExtract(b, 24, 8));
+}
+
+uint dot4(ivec4 a, ivec4 b) {
+    ivec4 p = a * b;
+    return uint(p.x + p.y + p.z + p.w);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    // Uniform checks before any barrier. A partial last group never enters
+    // the shared-memory path, even for its in-range invocations.
+    if (gl_WorkGroupSize.x != 64u || (n & 63u) != 0u ||
+        gl_WorkGroupID.x >= n / 64u) {
+        if (i < n) result[i] = 0u;
+        return;
+    }
+    uint ranks = job[56];
+    if (ranks == 0u || ranks > 512u) {
+        result[i] = 0u;
+        return;
+    }
+    uint lane = gl_LocalInvocationIndex;
+    uint key = salt[i];
+    // Four groups of sixteen lanes cover all columns and three rows each.
+    uint row = lane / 16u;
+    uint col = 12u + (lane & 15u);
+    uvec3 sums = uvec3(0u);
+    uint word = 0u;
+    for (uint rank = 0u; rank < ranks; ++rank) {
+        for (uint j = lane; j < 32u * 28u; j += 64u) {
+            uint r = j % 28u;
+            uint block = rank * 32u + j / 28u;
+            samples[j] = bytes(job[r] ^ key, block)
+                       + bytes(job[28u + r] ^ key, block);
+        }
+        barrier();
+        // Signed products fit in 32 bits. Accumulate modulo 2^32 like
+        // packed i32 addition in the original checker.
+        for (uint t = 0u; t < 32u * 28u; t += 28u) {
+            ivec4 b = samples[t + col];
+            sums.x += dot4(samples[t + row], b);
+            sums.y += dot4(samples[t + row + 4u], b);
+            sums.z += dot4(samples[t + row + 8u], b);
+        }
+        partial[lane] = sums.x ^ sums.y ^ sums.z;
+        barrier();
+        // Each of lanes 0..15 retains its own slot across all revolutions.
+        // The next rank's first barrier precedes any overwrite of partial.
+        if (lane == (rank & 15u)) {
+            uint fold = 0u;
+            for (uint j = 0u; j < 64u; j += 4u)
+                fold ^= partial[j] ^ partial[j+1u] ^ partial[j+2u] ^ partial[j+3u];
+            word = ((word << 13) | (word >> 19)) ^ fold;
+        }
+    }
+    result[i] = word;  // zero padding for lanes 16..63
+}

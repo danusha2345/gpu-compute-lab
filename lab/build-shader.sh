@@ -9,7 +9,7 @@ case "$*" in
 esac
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
-shaders=(src/vulkan/step examples/shaders/portable examples/shaders/pow)
+shaders=(src/vulkan/step examples/shaders/{portable,pow,pearl,cfx})
 for base in "${shaders[@]}"; do
     spv="$tmp/${base##*/}.spv"
     glslangValidator -V --target-env vulkan1.1 -o "$spv" "$base.comp"

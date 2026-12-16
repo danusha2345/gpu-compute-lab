@@ -9,16 +9,16 @@ use gpu_compute_lab::{
 use sha2::{Digest, Sha256, block_api::compress256};
 use std::time::Instant;
 
-const COUNT: usize = 262_144;
+pub(super) const COUNT: usize = 262_144;
 const PACK: [usize; 4] = [1, 4, 8, 32];
-const REPS: usize = 5;
+pub(super) const REPS: usize = 5;
 const TARGET: u32 = 0x00ff_ffff;
 const IV: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 type Result<T> = std::result::Result<T, String>;
 
-fn job(header: &[u8; 76], pack: usize, raw: bool) -> [u32; 256] {
+pub(super) fn job(header: &[u8; 76], pack: usize, raw: bool) -> [u32; 256] {
     let mut state = IV;
     compress256(&mut state, &[header[..64].try_into().unwrap()]);
     let mut words = [0; 256];
@@ -35,7 +35,7 @@ fn job(header: &[u8; 76], pack: usize, raw: bool) -> [u32; 256] {
     words
 }
 
-fn prefixes(header: &[u8; 76], base: u32, count: usize) -> Result<Vec<u32>> {
+pub(super) fn prefixes(header: &[u8; 76], base: u32, count: usize) -> Result<Vec<u32>> {
     let end = u64::from(base) + count as u64;
     if end > 1u64 << 32 {
         return Err("nonce range wraps".into());
@@ -51,7 +51,7 @@ fn prefixes(header: &[u8; 76], base: u32, count: usize) -> Result<Vec<u32>> {
         .collect())
 }
 
-fn masks(values: &[u32], pack: usize) -> Vec<u32> {
+pub(super) fn masks(values: &[u32], pack: usize) -> Vec<u32> {
     values
         .chunks_exact(pack)
         .map(|slice| {
@@ -63,17 +63,17 @@ fn masks(values: &[u32], pack: usize) -> Vec<u32> {
         .collect()
 }
 
-fn bases(base: u32, pack: usize, count: usize) -> Vec<u32> {
+pub(super) fn bases(base: u32, pack: usize, count: usize) -> Vec<u32> {
     (0..count).step_by(pack).map(|i| base + i as u32).collect()
 }
 
-fn queue(a: &Adapter, n: usize) -> Result<gpu_compute_lab::vulkan::Queue> {
+pub(super) fn queue(a: &Adapter, n: usize) -> Result<gpu_compute_lab::vulkan::Queue> {
     // SAFETY: validated Vulkan 1.1 main shader uses precisely this ABI,
     // one bounded output per invocation and no cross-thread dependencies.
     unsafe { a.vulkan_with_spirv(n, include_bytes!("../shaders/pow.spv")) }
 }
 
-fn template() -> [u8; 76] {
+pub(super) fn template() -> [u8; 76] {
     std::array::from_fn(|i| (i as u8).wrapping_mul(29).wrapping_add(7))
 }
 

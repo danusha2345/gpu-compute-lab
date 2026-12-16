@@ -249,7 +249,6 @@ impl Context {
         Self::create(instance, adapter)
     }
 
-    #[cfg(test)]
     pub fn software() -> Result<Self> {
         // A software ICD can never satisfy a physical PCI requirement.
         identity::require_pci(None)?;

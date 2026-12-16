@@ -9,7 +9,7 @@ use std::{
     collections::HashSet,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
@@ -22,6 +22,35 @@ pub mod diagnostic;
 mod tests;
 
 type Result<T> = std::result::Result<T, String>;
+
+/// One mining job (header and target). All clones are revoked together.
+/// Create a fresh epoch for the next job, even if the header is reused.
+#[derive(Clone, Debug)]
+pub struct JobEpoch(Arc<Mutex<bool>>);
+
+impl Default for JobEpoch {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(true)))
+    }
+}
+
+impl JobEpoch {
+    pub fn cancel(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.0.lock().is_ok_and(|live| *live)
+    }
+
+    /// Serialize handing off a verified result with cancellation. Keep this
+    /// callback short (e.g. a nonblocking enqueue). Do not reenter the epoch.
+    /// A queued downstream consumer should recheck the epoch at its own gate.
+    pub fn publish_if_current<T>(&self, publish: impl FnOnce() -> T) -> Option<T> {
+        let live = self.0.lock().ok()?;
+        (*live).then(publish)
+    }
+}
 
 #[derive(Debug)]
 pub struct Job {
@@ -117,14 +146,21 @@ pub fn select(specs: &[String]) -> Result<Vec<Adapter>> {
 enum Event {
     Ready,
     Done(usize, Completion),
+    Skipped(usize, usize),
     Failed(String),
+}
+
+struct Work {
+    index: usize,
+    job: Job,
+    epoch: Option<JobEpoch>,
 }
 
 pub struct Pool {
     devices: Vec<Device>,
     words: usize,
     next: usize,
-    tx: Vec<SyncSender<(usize, Job)>>,
+    tx: Vec<SyncSender<Work>>,
     events: Receiver<Event>,
     threads: Vec<JoinHandle<()>>,
     stopping: Arc<AtomicBool>,
@@ -264,7 +300,7 @@ impl Pool {
         };
         let factory = Arc::new(create);
         for (worker, device) in pool.devices.iter().enumerate() {
-            let (tx, rx) = mpsc::sync_channel::<(usize, Job)>(1);
+            let (tx, rx) = mpsc::sync_channel::<Work>(1);
             let ready = responses.clone();
             let factory = Arc::clone(&factory);
             let stop = Arc::clone(&pool.stopping);
@@ -278,9 +314,20 @@ impl Pool {
                         if ready.send(Event::Ready).is_err() {
                             return Ok(());
                         }
-                        while let Ok((index, mut job)) = rx.recv() {
+                        while let Ok(Work {
+                            index,
+                            mut job,
+                            epoch,
+                        }) = rx.recv()
+                        {
                             if stop.load(Ordering::Acquire) {
                                 break;
+                            }
+                            if epoch.is_some_and(|e| !e.is_current()) {
+                                if ready.send(Event::Skipped(index, worker)).is_err() {
+                                    break;
+                                }
+                                continue;
                             }
                             let started = Instant::now();
                             queue
@@ -333,6 +380,19 @@ impl Pool {
     /// job per device. Faster workers pull more jobs as they finish. Failed
     /// execution shuts the pool down without retrying or returning partial data.
     pub fn execute(&mut self, jobs: Vec<Job>) -> Result<Batch> {
+        self.run(jobs, None)?
+            .ok_or_else(|| "unexpected cancellation".into())
+    }
+
+    /// Stop refilling when the job changes. Drain at most one outstanding
+    /// call per GPU before returning None. GPU errors still close the pool.
+    /// A returned batch may expire during verification. Use the same epoch's
+    /// publish_if_current at the final handoff.
+    pub fn execute_current(&mut self, jobs: Vec<Job>, epoch: &JobEpoch) -> Result<Option<Batch>> {
+        self.run(jobs, Some(epoch))
+    }
+
+    fn run(&mut self, jobs: Vec<Job>, epoch: Option<&JobEpoch>) -> Result<Option<Batch>> {
         if self.tx.is_empty() {
             return Err("GPU pool closed".into());
         }
@@ -347,44 +407,55 @@ impl Pool {
                 ));
             }
         }
-        let outcome = self.dispatch(jobs);
+        if epoch.is_some_and(|e| !e.is_current()) {
+            return Ok(None);
+        }
+        let outcome = self.dispatch(jobs, epoch);
         if outcome.is_err() {
             self.shutdown();
         }
         outcome
     }
 
-    fn dispatch(&mut self, jobs: Vec<Job>) -> Result<Batch> {
+    fn dispatch(&mut self, jobs: Vec<Job>, epoch: Option<&JobEpoch>) -> Result<Option<Batch>> {
         let start = Instant::now();
         let count = jobs.len();
         let mut todo = jobs.into_iter().enumerate();
         let mut slots = vec![None; self.tx.len()];
         let mut results: Vec<Option<Completion>> = (0..count).map(|_| None).collect();
-        let mut send = |worker: usize, slots: &mut [Option<usize>]| -> Result<()> {
-            if self.stopping.load(Ordering::Acquire) {
-                return Ok(());
+        let mut send = |worker: usize, slots: &mut [Option<usize>]| -> Result<usize> {
+            if self.stopping.load(Ordering::Acquire) || epoch.is_some_and(|e| !e.is_current()) {
+                return Ok(0);
             }
             if let Some((index, job)) = todo.next() {
                 if slots[worker].replace(index).is_some() {
                     return Err("worker already occupied".into());
                 }
                 self.tx[worker]
-                    .send((index, job))
+                    .send(Work {
+                        index,
+                        job,
+                        epoch: epoch.cloned(),
+                    })
                     .map_err(|_| format!("worker {worker} disconnected"))?;
+                return Ok(1);
             }
-            Ok(())
+            Ok(0)
         };
         // Rotate short batches instead of always starting on the first GPU.
         let n = self.tx.len();
+        let mut pending = 0;
         for i in 0..count.min(n) {
-            send((self.next + i) % n, &mut slots)?;
+            pending += send((self.next + i) % n, &mut slots)?;
         }
-        self.next = (self.next + count.min(n)) % n;
-        for _ in 0..count {
-            let Event::Done(index, done) = self.receive()? else {
-                return Err("unexpected worker readiness".into());
+        self.next = (self.next + pending) % n;
+        while pending != 0 {
+            let (index, worker, done) = match self.receive()? {
+                Event::Done(index, done) => (index, done.worker, Some(done)),
+                Event::Skipped(index, worker) => (index, worker, None),
+                _ => return Err("unexpected worker readiness".into()),
             };
-            let worker = done.worker;
+            pending -= 1;
             if index >= count
                 || worker >= n
                 || slots[worker].take() != Some(index)
@@ -392,16 +463,19 @@ impl Pool {
             {
                 return Err("mismatched or duplicate queue completion".into());
             }
-            results[index] = Some(done);
-            send(worker, &mut slots)?;
+            results[index] = done;
+            pending += send(worker, &mut slots)?;
         }
-        Ok(Batch {
+        if epoch.is_some_and(|e| !e.is_current()) {
+            return Ok(None);
+        }
+        Ok(Some(Batch {
             jobs: results
                 .into_iter()
                 .collect::<Option<_>>()
                 .ok_or("incomplete batch")?,
             elapsed: start.elapsed(),
-        })
+        }))
     }
     fn shutdown(&mut self) {
         self.stopping.store(true, Ordering::Release);

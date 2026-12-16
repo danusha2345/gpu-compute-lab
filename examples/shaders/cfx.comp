@@ -1,0 +1,95 @@
+#version 450
+
+// One complete 64-invocation workgroup per nonce. Each workgroup regenerates
+// the polynomial shared by its warp of 32 consecutive Octopus nonces.
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Points { uint src[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer Results { uint dst[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Job { uint table[256]; };
+layout(push_constant) uniform Parameters { uint n; };
+
+const uint P = 1032193u;
+const uint FNV = 0x01000193u;
+shared uint coefficients[1024];
+shared uint values[32];
+
+// Each pair holds the low, then high half of a wrapping 64-bit word.
+uvec2 add64(uvec2 a, uvec2 b) {
+    uint lo = a.x + b.x;
+    return uvec2(lo, a.y + b.y + uint(lo < a.x));
+}
+
+uvec2 rot(uvec2 a, uint k) {
+    return (a << k) | (a.yx >> (32u - k));
+}
+
+void sip_round(inout uvec2 a, inout uvec2 b, inout uvec2 c, inout uvec2 d) {
+    a = add64(a, b);
+    c = add64(c, d);
+    b = rot(b, 13u) ^ a;
+    d = rot(d, 16u) ^ c;
+    a = a.yx;
+    c = add64(c, b);
+    a = add64(a, d);
+    b = rot(b, 17u) ^ c;
+    d = rot(d, 21u) ^ a;
+    c = c.yx;
+}
+
+void generate(uint lane) {
+    uvec2 a = uvec2(table[0], table[1]);
+    uvec2 b = uvec2(table[2], table[3]);
+    uvec2 c = uvec2(table[4], table[5]);
+    uvec2 d = uvec2(table[6], table[7]);
+    uvec2 nonce = uvec2((table[8] & ~31u) | lane, table[9]);
+    d ^= nonce;
+    for (int r = 0; r < 2; ++r) sip_round(a, b, c, d);
+    a ^= nonce;
+    c.x ^= 255u;
+    for (int r = 0; r < 4; ++r) sip_round(a, b, c, d);
+    for (uint j = 0u; j < 32u; ++j) {
+        sip_round(a, b, c, d);
+        coefficients[j * 32u + lane] = (a.x ^ b.x ^ c.x ^ d.x) % P;
+    }
+}
+
+uint evaluate(uint x) {
+    uint v = 0u;
+    for (int j = 1023; j >= 0; --j) {
+        // Split v at bit 10 to keep (v*x + d) mod P exact in 32 bits.
+        // x,v,d < P. The first product is below 2^30, the sum below 2^31.
+        uint hi = ((v >> 10u) * x) % P;
+        v = ((hi << 10u) + (v & 1023u) * x + coefficients[j]) % P;
+    }
+    return v;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= n) return;
+    // The example dispatches only whole groups. Other specializations and
+    // partial batches never reach a workgroup barrier.
+    if (gl_WorkGroupSize.x != 64u || n != 2048u) {
+        dst[i] = 0u;
+        return;
+    }
+    uint lane = gl_LocalInvocationID.x;
+    if (lane < 32u) generate(lane);
+    barrier();
+    if (lane < 32u) values[lane] = evaluate(src[i] % P);
+    barrier();
+    if (lane < 32u) {
+        dst[i] = values[lane];
+    } else {
+        // Return a low/high pair for every two FNV steps. The last pair
+        // is the 64-bit Octopus thread_result.
+        uvec2 h = uvec2(0u);
+        uint end = ((lane - 32u) | 1u) + 1u;
+        for (uint j = 0u; j < end; ++j) {
+            uint hi, lo;
+            umulExtended(h.x, FNV, hi, lo);
+            h = uvec2(lo ^ values[j], hi + h.y * FNV);
+        }
+        dst[i] = h[lane & 1u];
+    }
+}

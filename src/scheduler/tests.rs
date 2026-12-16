@@ -144,6 +144,81 @@ fn short_batches_rotate_and_bad_inputs_never_launch() {
 }
 
 #[test]
+fn cancel_before_dispatch_and_before_publication() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let runs = calls.clone();
+    let mut pool = Pool::build(list(1), 2, move |_| {
+        let runs = runs.clone();
+        Ok(queue(move |_| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }))
+    })
+    .unwrap();
+    let old = JobEpoch::default();
+    old.clone().cancel();
+    assert!(pool.execute_current(jobs(3), &old).unwrap().is_none());
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    let current = JobEpoch::default();
+    let batch = pool.execute_current(jobs(1), &current).unwrap().unwrap();
+    assert_eq!(current.publish_if_current(|| batch.jobs.len()), Some(1));
+    current.cancel();
+    assert!(
+        current
+            .publish_if_current(|| panic!("stale publication"))
+            .is_none()
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn cancel_drains_two_live_calls_then_reuses_both_queues() {
+    // The first two jobs must both have started before cancellation.
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let epoch = JobEpoch::default();
+    let (old, total) = (epoch.clone(), calls.clone());
+    let mut pool = Pool::build(list(2), 2, move |_| {
+        let (barrier, old, total) = (entered.clone(), old.clone(), total.clone());
+        Ok(queue(move |_| {
+            if total.fetch_add(1, Ordering::Relaxed) < 2 {
+                barrier.wait();
+                old.cancel();
+            }
+            Ok(())
+        }))
+    })
+    .unwrap();
+    assert!(pool.execute_current(jobs(16), &epoch).unwrap().is_none());
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    let new = JobEpoch::default();
+    let batch = pool.execute_current(jobs(2), &new).unwrap().unwrap();
+    assert_eq!(batch.jobs.len(), 2);
+    assert_ne!(batch.jobs[0].worker, batch.jobs[1].worker);
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn cancellation_never_hides_a_queue_error() {
+    let epoch = JobEpoch::default();
+    let old = epoch.clone();
+    let mut pool = Pool::build(list(1), 2, move |_| {
+        let old = old.clone();
+        Ok(queue(move |_| {
+            old.cancel();
+            Err("device lost".into())
+        }))
+    })
+    .unwrap();
+    assert!(
+        pool.execute_current(jobs(5), &epoch)
+            .unwrap_err()
+            .contains("device lost")
+    );
+    assert!(pool.execute(jobs(1)).unwrap_err().contains("closed"));
+}
+
+#[test]
 fn failure_and_worker_panic_poison_the_pool_without_replay() {
     for panic in [false, true] {
         let calls = Arc::new(AtomicUsize::new(0));

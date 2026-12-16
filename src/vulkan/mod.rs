@@ -82,13 +82,28 @@ impl Queue {
         words: usize,
         spirv: &[u8],
     ) -> Result<Self> {
+        Self::check_header(spirv)?;
+        Self::initialize(Context::open(index, pci)?, words, Shader(spirv), false)
+    }
+
+    /// Explicit CPU Vulkan test path. Never falls back to a physical GPU
+    /// and rejects a process with a physical PCI requirement.
+    ///
+    /// # Safety
+    /// The binary must meet the full Adapter::vulkan_with_spirv contract.
+    pub unsafe fn software_with_spirv(words: usize, spirv: &[u8]) -> Result<Self> {
+        Self::check_header(spirv)?;
+        Self::initialize(Context::software()?, words, Shader(spirv), false)
+    }
+
+    fn check_header(spirv: &[u8]) -> Result<()> {
         if spirv.len() < 20
             || !spirv.len().is_multiple_of(4)
             || !spirv.starts_with(&0x07230203u32.to_le_bytes())
         {
             return Err("invalid SPIR-V header or length".into());
         }
-        Self::initialize(Context::open(index, pci)?, words, Shader(spirv), false)
+        Ok(())
     }
 
     fn initialize(ctx: Context, words: usize, shader: Shader<'_>, builtin: bool) -> Result<Self> {

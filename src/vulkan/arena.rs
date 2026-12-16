@@ -1,5 +1,6 @@
-//! Synchronous, byte-addressed storage buffers on one exclusive Vulkan queue.
+//! Synchronous transfers and resident compute on one exclusive Vulkan queue.
 //! Handles never encode a GPU address. Transfers require whole 32-bit words.
+mod compute;
 use super::{Result, device::Context, memory::Buffer};
 use ash::vk;
 use std::{
@@ -11,8 +12,14 @@ use std::{
 use vk::{AccessFlags as Access, PipelineStageFlags as Stage};
 
 const WAIT_NS: u64 = 5_000_000_000;
-// Global across arenas so a stale or foreign ID cannot alias a new buffer.
+// Shared by buffers and kernels across arenas. No stale ID can be recycled.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_id() -> Result<u64> {
+    NEXT_ID
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .map_err(|_| "Vulkan arena IDs exhausted".into())
+}
 
 fn check_range(limit: usize, offset: usize, bytes: usize) -> Result<()> {
     if bytes == 0
@@ -51,6 +58,7 @@ struct State {
     fence: vk::Fence,
     pending: bool,
     failed: bool,
+    kernels: HashMap<u64, compute::Kernel>,
     buffers: HashMap<u64, Buffer>,
     staging: Option<Buffer>,
     // Declared last so the Vulkan device and loader outlive all children.
@@ -81,16 +89,16 @@ impl State {
         self.failed = true;
         let cmd = self.command;
         let device = &self.ctx.device;
+        // Each consumer imports earlier device writes on this queue. A
+        // transfer can read or overwrite the result of a compute dispatch.
         let before = vk::MemoryBarrier::default()
-            .src_access_mask(Access::TRANSFER_WRITE | Access::HOST_WRITE)
+            .src_access_mask(Access::TRANSFER_WRITE | Access::HOST_WRITE | Access::SHADER_WRITE)
             .dst_access_mask(Access::TRANSFER_READ | Access::TRANSFER_WRITE);
         let after = vk::MemoryBarrier::default()
             .src_access_mask(Access::TRANSFER_WRITE)
             .dst_access_mask(Access::HOST_READ);
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        let list = [cmd];
-        let info = vk::SubmitInfo::default().command_buffers(&list);
         // SAFETY: only this arena uses the queue and pool. No previous transfer
         // is pending. The source/destination spans are live, aligned, bounded
         // and disjoint, and all buffers support both transfer usages.
@@ -100,7 +108,7 @@ impl State {
                 .map_err(command_error)?;
             device.cmd_pipeline_barrier(
                 cmd,
-                Stage::TRANSFER | Stage::HOST,
+                Stage::TRANSFER | Stage::HOST | Stage::COMPUTE_SHADER,
                 Stage::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &[before],
@@ -125,6 +133,17 @@ impl State {
                 &[],
             );
             device.end_command_buffer(cmd).map_err(command_error)?;
+        }
+        self.execute(cmd)
+    }
+
+    fn execute(&mut self, cmd: vk::CommandBuffer) -> Result<()> {
+        let device = &self.ctx.device;
+        let list = [cmd];
+        let info = vk::SubmitInfo::default().command_buffers(&list);
+        // SAFETY: transfers and dispatches share one exclusive queue and
+        // fence. Only a confirmed completion makes the arena usable again.
+        unsafe {
             device.reset_fences(&[self.fence]).map_err(command_error)?;
             // On device loss a submit error does not prove the queue is idle.
             self.pending = true;
@@ -143,6 +162,8 @@ impl State {
 
 impl Drop for State {
     fn drop(&mut self) {
+        // Kernel command buffers belong to this command pool.
+        self.kernels.clear();
         // SAFETY: the arena retains pending state instead of dropping it.
         // Null handles are allowed during partial construction.
         unsafe {
@@ -185,6 +206,7 @@ impl Arena {
             fence: vk::Fence::null(),
             pending: false,
             failed: false,
+            kernels: HashMap::new(),
             buffers: HashMap::new(),
             staging: None,
             ctx,
@@ -236,9 +258,7 @@ impl Arena {
         if state.buffers.len() + 2 > state.ctx.limits.max_memory_allocation_count as usize {
             return Err("Vulkan allocation count exhausted".into());
         }
-        let id = NEXT_ID
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .map_err(|_| "Vulkan buffer IDs exhausted")?;
+        let id = next_id()?;
         let buffer = Buffer::storage(&state.ctx, bytes / 4)?;
         let handle = buffer.handle;
         // Establish ownership before submission, even if initialization fails.

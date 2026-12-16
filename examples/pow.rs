@@ -1,6 +1,8 @@
 //! Local fixed SHA-256d test. No pool, network client, wallet or external work.
 #[path = "support/mining.rs"]
 mod mining;
+#[path = "support/probes.rs"]
+mod probes;
 use gpu_compute_lab::{
     driver::{Adapter, Backend},
     scheduler::{self, Device, Pool},
@@ -9,6 +11,12 @@ use gpu_compute_lab::{
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [cmd, pci] if cmd == "compare" => {
+            probes::compare(&Adapter::select(pci, Some(Backend::Vulkan))?)
+        }
+        [cmd, pci] if cmd == "switch" => {
+            probes::switch(Adapter::select(pci, Some(Backend::Vulkan))?)
+        }
         [pci] if pci != "multi" => {
             let gpu = Adapter::select(pci, Some(Backend::Vulkan))?;
             mining::calibrate(&gpu, true)?;
@@ -32,6 +40,6 @@ fn main() -> Result<(), String> {
             })?;
             mining::verify(pool)
         }
-        _ => Err("usage: pow <PCI> | pow multi <PCI> ...".into()),
+        _ => Err("usage: pow [compare|switch] <PCI> | pow multi <PCI> ...".into()),
     }
 }

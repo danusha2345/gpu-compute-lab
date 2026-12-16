@@ -20,6 +20,7 @@ use std::{
 
 mod adaptive;
 use adaptive::{Feedback, WorkerQueue};
+pub mod admission;
 pub mod diagnostic;
 pub mod ranges;
 #[cfg(test)]

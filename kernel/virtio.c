@@ -31,7 +31,7 @@ MODULE_PARM_DESC(fault_pci, "Lab only: PCI address selected for multi-device tim
 static atomic64_t serial = ATOMIC64_INIT(0);
 module_param(dual, bool, 0444);
 MODULE_PARM_DESC(dual, "Lab only: allow a second virtio GPU in PCI slot 04 and paired requests");
-extern int gcl_trace_io(void *, const void *, size_t, u64 *, u64 *, bool);
+extern int gcl_trace_io(void *, const void *, size_t, u64 *, u64 *, bool, u32);
 extern int gcl_pair_io(void *, void *, const u64 *, u64 *, void *, u64 *, bool);
 static bool inject_timeout;
 static bool inject_user_timeout;
@@ -44,7 +44,7 @@ MODULE_PARM_DESC(inject_timeout, "Lab test: abort with unconsumed transfer compl
 extern int gcl_run_queue(void *context, bool immediate, bool inject_timeout);
 extern int gcl_nv_shadow(void);
 extern int gcl_user_upload(void *, const void *, size_t, u64 *, u64, bool, void *, u64 *, bool);
-extern int gcl_stream_close(void *, u64, const u64 *);
+extern int gcl_stream_close(void *, u64, const u64 *, u32);
 extern u32 gcl_encode(void *request, u32 op, u32 id, u64 address, u64 fence);
 extern bool gcl_response_ok(const void *response, u32 len, u64 fence);
 
@@ -67,6 +67,7 @@ struct gcl_vq {
     u64 last_fence;
     u64 incarnation; /* Same slot and fences may be reused after rebind. */
     struct gcl_session *owner; /* Exclusive stream lease, guarded by lock. */
+    unsigned long shared; /* Occupied backing pages. Mutually exclusive with owner. */
     u64 key; /* Stable total order for any two functions, independent of probe order. */
     char name[40];
     bool live, inject;
@@ -167,6 +168,7 @@ struct gcl_session {
     u64 session, trace[16];
     bool ended; /* Successful V5 release permits reads of the final receipt only. */
     bool traced; /* Once negotiated, this fd cannot switch to a legacy ABI. */
+    u32 lease; /* Zero for exclusive ABI, otherwise driver-selected page + 1. */
     u64 instance, permit; /* Instance changes even if a reset reuses fence 161. */
     u64 pair[128]; /* Opaque Rust state, initialized iff permit != 0. */
     loff_t pos;
@@ -209,20 +211,26 @@ static int gcl_close(struct inode *inode, struct file *file)
     struct gcl_vq *q = s->q;
 
     mutex_lock(&q->lock);
-    if (q->owner == s) {
+    if (q->owner == s || s->lease) {
         u64 before = q->last_fence;
 
         // Never touch a detached transport or recycle a quarantined page.
         // A partial read does not affect resource ownership.
         if (q->live && !q->status && s->stream[0]) {
-            q->status = gcl_stream_close(q, q->last_fence, s->stream);
+            q->status = gcl_stream_close(q, q->last_fence, s->stream,
+                                         s->lease ? s->lease - 1 : 0);
             if (!q->status && q->inflight)
                 q->status = -EIO;
         }
         if (s->traced && s->stream[0])
             gcl_log_lease(s, !q->live ? "detached" : q->status ? "quarantine" : "close",
                           s->stream[0], before);
-        q->owner = NULL;
+        if (s->lease) {
+            if (q->live && !q->status)
+                __clear_bit(s->lease - 1, &q->shared);
+        } else {
+            q->owner = NULL;
+        }
     }
     mutex_unlock(&q->lock);
     kref_put(&q->refs, gcl_free);
@@ -321,7 +329,8 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
     struct gcl_session *s = file->private_data;
     struct gcl_vq *q = s->q;
     u64 before;
-    bool v5, ended = false;
+    bool v5, join, ended = false;
+    u32 lease;
     void *request;
     int rc;
 
@@ -338,6 +347,10 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
     }
     mutex_lock(&s->lock);
     mutex_lock(&q->lock);
+    lease = s->lease;
+    join = !s->traced && !memcmp(request, "GCL5SHR", 8);
+    if (join)
+        lease = 1 + find_first_zero_bit(&q->shared, GCL_DEPTH);
     if (!q->live)
         rc = -ENODEV;
     else if (q->status)
@@ -348,6 +361,10 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
         rc = -EBUSY;
     else if ((s->traced && !v5) || (v5 && len < sizeof(s->trace)))
         rc = -EINVAL;
+    else if (q->shared && !lease)
+        rc = -EBUSY;
+    else if (lease > GCL_DEPTH)
+        rc = -ENOSPC;
     else if (q->submitted > U32_MAX - 5 * GCL_DEPTH)
         rc = -EOVERFLOW;
     else {
@@ -359,7 +376,7 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
             };
 
             rc = gcl_trace_io(q, request, len, info, s->trace,
-                              q->inject);
+                              q->inject, lease);
             ended = info[9] == 3;
             if (rc && info[9] == 2)
                 q->status = rc;
@@ -388,12 +405,23 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
                             h[2], h[3], h[4], h[1], h[5], h[6], h[7], h[8],
                             h[9], h[10], h[11], h[12], h[13]);
             }
-            if (s->stream[0] && !q->owner)
-                s->instance = atomic64_inc_return(&serial);
-            if (!s->stream[0])
-                s->permit = 0;
-            /* GET reserves the cursor until explicit release or last close. */
-            q->owner = !s->ended && (s->traced || s->stream[0]) ? s : NULL;
+            /* Reserve only after Rust validates the greeting. */
+            if (lease) {
+                if (ended) {
+                    __clear_bit(lease - 1, &q->shared);
+                    s->lease = 0;
+                } else if (join) {
+                    __set_bit(lease - 1, &q->shared);
+                    s->lease = lease;
+                }
+            } else {
+                if (s->stream[0] && !q->owner)
+                    s->instance = atomic64_inc_return(&serial);
+                if (!s->stream[0])
+                    s->permit = 0;
+                /* GET reserves the cursor until explicit release or last close. */
+                q->owner = !s->ended && (s->traced || s->stream[0]) ? s : NULL;
+            }
             s->pending = true;
             s->pos = 0;
         }

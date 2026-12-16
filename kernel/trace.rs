@@ -26,6 +26,21 @@ pub fn welcome(identity: [u64; 3], fence: u64) -> Header {
     h
 }
 
+/// Opt in to a shared queue. The driver chooses the page and resource.
+#[allow(dead_code)] // The standalone legacy gcl-submit client uses only GET.
+pub fn shared_hello() -> Header {
+    let mut h = hello();
+    h[0] = u64::from_le_bytes(*b"GCL5SHR\0");
+    h
+}
+
+#[allow(dead_code)]
+pub fn shared_welcome(identity: [u64; 3], fence: u64) -> Header {
+    let mut h = welcome(identity, fence);
+    h[14] = 1;
+    h
+}
+
 /// Indices 2..5 identify the file, device incarnation and queue. Positions
 /// 5..10 identify the job, generation, range, attempt and worker. A job can
 /// span multiple files. Attempt order is strict only within one V5 stream.

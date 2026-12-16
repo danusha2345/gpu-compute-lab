@@ -117,6 +117,10 @@ try {
         $log -notmatch '(?m)^GCL_STREAM_QUEUE fault status=-110 submitted=164 completed=163 depth=8 highwater=4 inflight=1 kicks=44 shadow_bytes=6912\r?$' -or
         $log -notmatch '(?m)^GCL_STREAM_QUEUE stream status=0 submitted=260 completed=260 depth=8 highwater=4 inflight=0 kicks=140 shadow_bytes=6912\r?$' -or
         $log -notmatch '(?m)^GCL_STREAM_QUEUE isolation status=0 submitted=181 completed=181 depth=8 highwater=4 inflight=0 kicks=61 shadow_bytes=6912\r?$' -or
+        $log -notmatch '(?m)^GCL_SHARED_TIMEOUT_OK clients=2 frozen=1 preserved=1\r?$' -or
+        $log -notmatch '(?m)^GCL_SHARED_OK peak=8 processes=2 uploads=41 leases=9 released=8 closed=1\r?$' -or
+        $log -notmatch '(?m)^GCL_SHARED_QUEUE shared_timeout status=-110 submitted=167 completed=166 depth=8 highwater=4 inflight=1 kicks=47 shadow_bytes=6912\r?$' -or
+        $log -notmatch '(?m)^GCL_SHARED_QUEUE shared_clients status=0 submitted=237 completed=237 depth=8 highwater=4 inflight=0 kicks=117 shadow_bytes=6912\r?$' -or
         $log -notmatch '(?m)^GCL_SMOKE_PASS\r?$') {
         throw "Guest test failed (QEMU exit $($p.ExitCode))"
     }

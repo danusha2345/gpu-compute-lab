@@ -13,6 +13,7 @@ pub unsafe extern "C" fn gcl_trace_io(
     info: &mut [u64; 10],
     out: &mut crate::trace::Header,
     inject: bool,
+    lease: u32,
 ) -> i32 {
     use crate::trace;
     let [
@@ -30,11 +31,25 @@ pub unsafe extern "C" fn gcl_trace_io(
     // SAFETY: data is a private copy with at least one complete header.
     let header = unsafe { data.cast::<trace::Header>().read_unaligned() };
     let identity = [session, device, queue];
+    let shared = lease != 0;
+    let index = lease.saturating_sub(1);
+    if index >= DEPTH as u32 {
+        return trace::INVALID;
+    }
     if ready == 0 {
-        if previous != 0 || token != 0 || len != trace::BYTES || header != trace::hello() {
+        let expected = if shared {
+            trace::shared_hello()
+        } else {
+            trace::hello()
+        };
+        if previous != 0 || token != 0 || len != trace::BYTES || header != expected {
             return trace::INVALID;
         }
-        *out = trace::welcome(identity, fence);
+        *out = if shared {
+            trace::shared_welcome(identity, fence)
+        } else {
+            trace::welcome(identity, fence)
+        };
         return 0;
     }
     let cursor = trace::Cursor {
@@ -46,11 +61,31 @@ pub unsafe extern "C" fn gcl_trace_io(
         attempt,
     };
     (|| -> Result<()> {
+        // SAFETY: the live, locked queue has no pending transfer. The lease
+        // selects a private backing page for this file until fenced teardown.
+        let page = unsafe { gcl_vq_page(ctx, index) };
+        if page.is_null() {
+            return Err(EIO);
+        }
+        if shared && token != 0 {
+            // Detect corruption between submissions, including another client's
+            // accidental write to our backing. Never recycle on mismatch.
+            // SAFETY: the pinned page remains readable under the same lock.
+            let old = unsafe { core::slice::from_raw_parts(page, trace::PAGE) };
+            if trace::digest(old) != out[10] {
+                info[9] = 2;
+                return Err(EIO);
+            }
+        }
         if header[0] == trace::RELEASE {
             if len != trace::BYTES {
                 return Err(trace::INVALID);
             }
-            if header != trace::release(*out)? || out[12] != fence || token != out[13] {
+            if header != trace::release(*out)?
+                || out[12] > fence
+                || (!shared && out[12] != fence)
+                || token != out[13]
+            {
                 return Err(trace::STALE);
             }
             let end = trace::end_receipt(header, fence)?;
@@ -62,7 +97,7 @@ pub unsafe extern "C" fn gcl_trace_io(
                 [token, 0],
             )?;
             info[9] = 2;
-            plan.execute(&mut Port(ctx), false)?;
+            plan.execute_on(&mut Port(ctx), false, index)?;
             *out = end;
             info[9] = 3;
             return Ok(());
@@ -80,16 +115,11 @@ pub unsafe extern "C" fn gcl_trace_io(
             fence,
             [token, 0],
         )?;
-        // SAFETY: the live, locked device has a single owner and no pending transfer.
-        let page = unsafe { gcl_vq_page(ctx, 0) };
-        if page.is_null() {
-            return Err(EIO);
-        }
         // Mark dirty before touching the backing, even if submission fails.
         info[9] = 2;
         // SAFETY: source and backing are two independent 4096-byte buffers.
         unsafe { copy_page(bytes.as_ptr(), page) };
-        plan.execute(&mut Port(ctx), inject)?;
+        plan.execute_on(&mut Port(ctx), inject, index)?;
         // SAFETY: all operations referencing this page have completed.
         if unsafe { core::slice::from_raw_parts(page, trace::PAGE) } != bytes {
             return Err(EIO);

@@ -356,14 +356,15 @@ mod linux {
     }
 
     /// # Safety
-    /// Called on last close by the exclusive owner under the live device lock.
+    /// Called on last close under the live device lock, with the file's page.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn gcl_stream_close(
         ctx: *mut c_void,
         fence: u64,
         state: &[u64; 2],
+        page: u32,
     ) -> i32 {
-        retained::close(&mut Port(ctx), fence, *state)
+        retained::close(&mut Port(ctx), fence, *state, page)
             .err()
             .unwrap_or(0)
     }

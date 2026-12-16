@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Single-page virtio-gpu stream. One file holds the exclusive lease.
+//! Single-page virtio-gpu stream. Each file retains its own page.
 //! Resource and page numbers are fixed by the driver, never by userspace.
 use super::{EOVERFLOW, EPROTO, Op, Result, Ring, Transport};
 use crate::upload::{PAGE_BYTES, REQUEST_BYTES};
@@ -62,11 +62,24 @@ impl Plan {
     }
 
     pub fn execute(&self, port: &mut impl Transport, inject: bool) -> Result<()> {
+        self.execute_on(port, inject, 0)
+    }
+
+    pub fn execute_on(&self, port: &mut impl Transport, inject: bool, page: u32) -> Result<()> {
+        if page >= super::DEPTH as u32
+            || (page != 0
+                && self
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, Scanout | Flush | Disable)))
+        {
+            return Err(-22);
+        }
         let mut ring = Ring::new();
         ring.last = self.first - 1;
         for &op in self.ops {
             let ticket = ring.reserve()?;
-            port.submit(ticket, op, RESOURCE, 0)?;
+            port.submit(ticket, op, RESOURCE + page, page)?;
             port.kick()?;
             // Fault only on re-use. Leave the descriptor and backing owned by
             // the transport until the outer device reset completes.
@@ -90,10 +103,15 @@ impl Plan {
     }
 }
 
-pub(super) fn close(port: &mut impl Transport, fence: u64, state: [u64; 2]) -> Result<()> {
+pub(super) fn close(
+    port: &mut impl Transport,
+    fence: u64,
+    state: [u64; 2],
+    page: u32,
+) -> Result<()> {
     // An implicit close must work even when the final user id was u64::MAX.
     let header = [END, 1, state[0], state[1]].map(u64::to_le);
-    Plan::parse(header, REQUEST_BYTES, 0, fence, state)?.execute(port, false)
+    Plan::parse(header, REQUEST_BYTES, 0, fence, state)?.execute_on(port, false, page)
 }
 
 #[cfg(test)]
@@ -102,6 +120,7 @@ mod tests {
     use super::*;
     #[derive(Default)]
     struct Device {
+        page: u32,
         log: Vec<Op>,
         pending: Option<Ticket>,
         last: u64,
@@ -112,7 +131,7 @@ mod tests {
         fn submit(&mut self, t: Ticket, op: Op, id: u32, page: u32) -> Result<()> {
             assert!(self.pending.replace(t).is_none());
             assert_eq!(self.last + 1, t.fence);
-            assert_eq!((id, page), (33, 0));
+            assert_eq!((id, page), (33 + self.page, self.page));
             self.last = t.fence;
             self.log.push(op);
             Ok(())
@@ -127,6 +146,26 @@ mod tests {
                 t.fence -= 1;
             }
             Ok(t)
+        }
+    }
+
+    #[test]
+    fn retained_slots_follow_the_same_backing_through_close() {
+        for page in 0..=super::super::DEPTH as u32 {
+            let mut d = Device {
+                page,
+                ..Default::default()
+            };
+            let job = Plan::parse([PUT, 1, 0, 0].map(u64::to_le), 4128, 0, 0, [0; 2]).unwrap();
+            let result = job.execute_on(&mut d, false, page);
+            if page == super::super::DEPTH as u32 {
+                assert_eq!(result, Err(-22));
+                assert!(d.log.is_empty());
+            } else {
+                result.unwrap();
+                close(&mut d, 3, job.next, page).unwrap();
+                assert_eq!(d.log, [Create, Attach, Transfer, Detach, Release]);
+            }
         }
     }
 
@@ -211,7 +250,7 @@ mod tests {
             last: 165,
             ..Default::default()
         };
-        close(&mut d, 165, [161, 1]).unwrap();
+        close(&mut d, 165, [161, 1], 0).unwrap();
         assert_eq!(d.log, [Disable, Detach, Release]);
         for fault in [true, false] {
             let mut d = Device {

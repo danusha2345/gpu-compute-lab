@@ -14,6 +14,7 @@ use wire::{Header, PAGE};
 /// On a failed write or ambiguous I/O, discard the session and close its fd.
 pub struct Session {
     cursor: wire::Cursor,
+    shared: bool,
     fence: u64,
     pending: Option<(Header, Claim)>,
     last: Option<Header>,
@@ -28,6 +29,7 @@ pub struct Completion {
 pub struct Release {
     request: Header,
     expected: Header,
+    shared: bool,
 }
 
 impl Release {
@@ -35,7 +37,16 @@ impl Release {
         &self.request
     }
 
-    pub fn confirm(self, receipt: Header) -> Result<()> {
+    pub fn confirm(mut self, receipt: Header) -> Result<()> {
+        if self.shared {
+            // Other files may use the queue before detach, never between
+            // detach and unref in the same submission.
+            if receipt[11] < self.expected[11] {
+                return Err("stale release fence".into());
+            }
+            self.expected = wire::end_receipt(self.request, receipt[11] - 1)
+                .map_err(|_| "release fence exhausted")?;
+        }
         if receipt != self.expected {
             return Err("release identity or fence mismatch".into());
         }
@@ -56,11 +67,26 @@ impl Completion {
 
 impl Session {
     pub fn from_welcome(reply: Header, slot: u64) -> Result<Self> {
+        Self::bind(reply, slot, false)
+    }
+
+    /// Requires the reply to a shared_hello. No implicit mode changes.
+    pub fn from_shared_welcome(reply: Header, slot: u64) -> Result<Self> {
+        Self::bind(reply, slot, true)
+    }
+
+    fn bind(reply: Header, slot: u64, shared: bool) -> Result<Self> {
         let identity = [reply[2], reply[3], slot];
-        if identity.contains(&0) || reply != wire::welcome(identity, reply[12]) {
+        let expected = if shared {
+            wire::shared_welcome(identity, reply[12])
+        } else {
+            wire::welcome(identity, reply[12])
+        };
+        if identity.contains(&0) || reply != expected {
             return Err("bad V5 device identity".into());
         }
         Ok(Self {
+            shared,
             cursor: wire::Cursor {
                 identity,
                 previous: 0,
@@ -84,7 +110,11 @@ impl Session {
         let ack = self.last.ok_or("no retained page")?;
         let request = wire::release(ack).map_err(|_| "invalid final sequence")?;
         let expected = wire::end_receipt(request, self.fence).map_err(|_| "fence exhausted")?;
-        Ok(Release { request, expected })
+        Ok(Release {
+            request,
+            expected,
+            shared: self.shared,
+        })
     }
 
     pub fn prepare(
@@ -136,7 +166,12 @@ impl Session {
     /// creates/attaches a resource. Later transfers reuse the same page.
     pub fn complete(&mut self, received: Header) -> Result<Completion> {
         let &(request, _) = self.pending.as_ref().ok_or("no outstanding request")?;
-        let first = self.fence.checked_add(1).ok_or("fence exhausted")?;
+        let minimum = self.fence.checked_add(1).ok_or("fence exhausted")?;
+        let first = if self.shared && received[11] >= minimum {
+            received[11]
+        } else {
+            minimum
+        };
         let (last, token) = if self.cursor.token == 0 {
             (first.checked_add(2).ok_or("fence exhausted")?, first)
         } else {
@@ -168,6 +203,54 @@ mod guest;
 mod tests {
     use super::*;
     use crate::scheduler::JobEpoch;
+
+    #[test]
+    fn shared_fences_allow_interleaving_only_between_operations() {
+        let id = [7, 4, 3];
+        let ready = wire::shared_welcome(id, 160);
+        assert_ne!(wire::hello(), wire::shared_hello());
+        assert!(Session::from_welcome(ready, 3).is_err());
+        assert!(Session::from_shared_welcome(wire::welcome(id, 160), 3).is_err());
+        for fault in 0..=5 {
+            let mut ledger = Ranges::new(2, JobEpoch::default()).unwrap();
+            let mut s = Session::from_shared_welcome(ready, 3).unwrap();
+            let c = ledger.claim(0).unwrap().unwrap();
+            let req = s.prepare(&ledger, &c, 1, 1, &[7; PAGE]).unwrap();
+            for (first, last, token) in [
+                (160, 162, 160),
+                (165, 168, 165),
+                (165, 167, 161),
+                (u64::MAX, 1, 1),
+            ] {
+                assert!(
+                    s.complete(wire::acknowledged(req, first, last, token))
+                        .is_err()
+                );
+            }
+            let ack = s.complete(wire::acknowledged(req, 165, 167, 165)).unwrap();
+            assert!(ack.publish_verified(&mut ledger, || {}));
+            let c = ledger.claim(0).unwrap().unwrap();
+            let req = s.prepare(&ledger, &c, 1, 1, &[9; PAGE]).unwrap();
+            for (first, last, token) in [(167, 167, 165), (173, 174, 165), (173, 173, 173)] {
+                assert!(
+                    s.complete(wire::acknowledged(req, first, last, token))
+                        .is_err()
+                );
+            }
+            s.complete(wire::acknowledged(req, 173, 173, 165)).unwrap();
+            let release = s.into_release().unwrap();
+            let mut end = wire::end_receipt(*release.request(), 182).unwrap();
+            match fault {
+                1 => end[2] += 1,
+                2 => end[11..13].copy_from_slice(&[173, 174]),
+                3 => end[12] += 1,
+                4 => end[11] = u64::MAX,
+                5 => end[13] += 1,
+                _ => {}
+            }
+            assert_eq!(release.confirm(end).is_ok(), fault == 0);
+        }
+    }
 
     #[test]
     fn queue_identity_is_opaque_and_must_match_the_requested_endpoint() {

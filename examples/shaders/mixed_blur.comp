@@ -1,0 +1,26 @@
+#version 450
+// Integer 3x3 box filter, clamped edges. Each word is one RGBA8 pixel.
+layout(local_size_x_id=0, local_size_y=1, local_size_z=1) in;
+layout(set=0,binding=0,std430) readonly buffer Image { uint src[]; };
+layout(set=0,binding=1,std430) writeonly buffer Result { uint dst[]; };
+layout(set=0,binding=2,std430) readonly buffer Shape { uint table[256]; };
+layout(push_constant) uniform Params { uint n; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= n) return;
+    uint w = table[0], h = table[1];
+    // Reject malformed geometry before indexing neighbours or multiplying.
+    if (w == 0u || h == 0u || w > 16384u || h > 16384u || w*h != n) return;
+    int x = int(i % w), y = int(i / w);
+    uvec3 sum = uvec3(0u);
+    for (int dy=-1;dy<=1;dy++) {
+        uint row = uint(clamp(y+dy, 0, int(h)-1)) * w;
+        for (int dx=-1;dx<=1;dx++) {
+            uint p = src[row + uint(clamp(x+dx, 0, int(w)-1))];
+            sum += uvec3(p, p >> 8, p >> 16) & uvec3(255u);
+        }
+    }
+    uvec3 rgb = (sum + 4u) / 9u;
+    dst[i] = (src[i] & 0xff000000u) | (rgb.b << 16) | (rgb.g << 8) | rgb.r;
+}

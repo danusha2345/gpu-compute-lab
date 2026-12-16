@@ -158,3 +158,183 @@ fn paired_claims() {
     drop((fc, fb));
     println!("GCL_TRACE_OK requests=5 sessions=3 published=3 retired=1 cancelled=1");
 }
+
+// Identical job IDs and sequence numbers across clients are deliberate.
+struct Shared {
+    fd: File,
+    session: Session,
+    ranges: Ranges,
+    client: u8,
+}
+
+fn device() -> File {
+    assert_eq!(std::env::var("GCL_LAB_SHARED").as_deref(), Ok("1"));
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/gcl-vgpu")
+        .unwrap()
+}
+
+impl Shared {
+    fn new(client: u8, count: usize) -> Self {
+        let mut fd = device();
+        let join = encode(wire::shared_hello(), &[]);
+        assert_eq!(fd.write(&join).unwrap(), BYTES);
+        let session = Session::from_shared_welcome(read(&mut fd), 3).unwrap();
+        reject(&mut fd, &join, 22);
+        Self {
+            fd,
+            session,
+            ranges: Ranges::new(count, JobEpoch::default()).unwrap(),
+            client,
+        }
+    }
+
+    fn next(&mut self) -> Vec<u8> {
+        let claim = self.ranges.claim(self.client as usize).unwrap().unwrap();
+        let page = [self.client * 16 + claim.index() as u8; PAGE];
+        let h = self
+            .session
+            .prepare(&self.ranges, &claim, 42, 1, &page)
+            .unwrap();
+        encode(h, &page)
+    }
+
+    fn submit(&mut self) {
+        let bytes = self.next();
+        assert_eq!(self.fd.write(&bytes).unwrap(), bytes.len());
+        reject(&mut self.fd, &bytes, 16);
+    }
+
+    fn finish(&mut self) -> Header {
+        let h = read(&mut self.fd);
+        let c = self.session.complete(h).unwrap();
+        assert!(c.publish_verified(&mut self.ranges, || {}));
+        h
+    }
+
+    fn release(mut self) -> (File, super::Release) {
+        assert!(self.ranges.complete());
+        let release = self.session.into_release().unwrap();
+        assert_eq!(
+            self.fd.write(&encode(*release.request(), &[])).unwrap(),
+            BYTES
+        );
+        (self.fd, release)
+    }
+}
+
+#[test]
+#[ignore = "spawned by shared_clients in the isolated guest"]
+fn shared_reuse() {
+    let mut c = Shared::new(8, 1);
+    c.submit();
+    let h = c.finish();
+    assert_eq!(h[13], 219);
+    let (mut fd, end) = c.release();
+    end.confirm(read(&mut fd)).unwrap();
+    println!("GCL_CHILD_REUSE_OK");
+}
+
+#[test]
+#[ignore = "requires a guest queue with injected timeout"]
+fn shared_timeout() {
+    let mut a = Shared::new(0, 2);
+    let mut b = Shared::new(1, 2);
+    a.submit();
+    a.finish();
+    b.submit();
+    let bytes = a.next();
+    reject(&mut a.fd, &bytes, 110);
+    // Completed receipts remain readable while all new work is blocked.
+    assert_eq!(b.finish()[12], 166);
+    let retry = b.next();
+    reject(&mut b.fd, &retry, 110);
+    reject(&mut device(), &encode(wire::shared_hello(), &[]), 110);
+    drop((a, b));
+    println!("\nGCL_SHARED_TIMEOUT_OK clients=2 frozen=1 preserved=1");
+}
+
+#[test]
+#[ignore = "requires PID 1 in the isolated virtio guest"]
+fn shared_clients() {
+    let join = encode(wire::shared_hello(), &[]);
+    let mut probe = device();
+    let mut bad = wire::shared_hello();
+    bad[14] = 1;
+    reject(&mut probe, &encode(bad, &[]), 22);
+    drop(Shared::new(9, 1));
+    let mut clients: Vec<_> = (0..8).map(|id| Shared::new(id, 5)).collect();
+    reject(&mut probe, &join, 28);
+    reject(&mut probe, &encode(wire::hello(), &[]), 16);
+    reject(&mut probe, &[0; 32], 16);
+    for c in &mut clients {
+        c.submit();
+    }
+    // Eight outstanding receipts, read in reverse order.
+    let mut previous = None;
+    for c in clients.iter_mut().rev() {
+        if let Some(foreign) = previous {
+            assert!(c.session.complete(foreign).is_err());
+            reject(&mut c.fd, &encode(wire::release(foreign).unwrap(), &[]), 16);
+        }
+        let h = c.finish();
+        if let Some(foreign) = previous {
+            reject(
+                &mut c.fd,
+                &encode(wire::release(foreign).unwrap(), &[]),
+                116,
+            );
+        }
+        assert_eq!(h[13], 161 + 3 * u64::from(c.client));
+        previous = Some(h);
+    }
+    std::thread::scope(|scope| {
+        for c in &mut clients {
+            scope.spawn(move || {
+                for _ in 0..4 {
+                    c.submit();
+                    c.finish();
+                }
+                assert!(c.ranges.complete());
+            });
+        }
+    });
+    // Recycle one slot while its old terminal receipt is still unread.
+    let (mut fd, release) = clients.pop().unwrap().release();
+    reject(&mut clients[0].fd, &encode(*release.request(), &[]), 116);
+    let child = std::process::Command::new("/gcl-tests")
+        .args([
+            "--ignored",
+            "--exact",
+            "scheduler::trace::guest::shared_reuse",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success()
+            && String::from_utf8_lossy(&child.stdout).contains("GCL_CHILD_REUSE_OK"),
+        "{child:?}"
+    );
+    release.confirm(read(&mut fd)).unwrap();
+    reject(&mut fd, &join, 32);
+    let implicit = clients.pop().unwrap();
+    let duplicate = implicit.fd.try_clone().unwrap();
+    drop(implicit);
+    let empty = Shared::new(9, 1);
+    reject(&mut probe, &join, 28);
+    drop(duplicate);
+    drop(Shared::new(10, 1));
+    drop(empty);
+    for c in clients {
+        let (mut fd, end) = c.release();
+        end.confirm(read(&mut fd)).unwrap();
+    }
+    let exclusive = open(3);
+    reject(&mut probe, &join, 16);
+    drop(exclusive);
+    println!("\nGCL_SHARED_OK peak=8 processes=2 uploads=41 leases=9 released=8 closed=1");
+}

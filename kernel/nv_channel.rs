@@ -6,6 +6,10 @@ use crate::{
     nv_space::{Mapping, Space, TABLE_WORDS},
     vram::{Arena, PAGE, Range, Slot},
 };
+#[path = "app_queue.rs"]
+mod app;
+#[path = "byte_plan.rs"]
+mod byte_plan;
 #[path = "ce.rs"]
 mod ce;
 #[path = "channel_layout.rs"]
@@ -39,6 +43,29 @@ struct Chunk {
     from: usize,
     to: usize,
     words: usize,
+}
+
+// Independent of the packet builder. Both replay paths verify every word.
+fn expected_words(src: u64, dst: u64, sem: u64, len: u32, tag: u32) -> [u32; DWORDS] {
+    [
+        0x20018000,
+        0xc7b5,
+        0x20048100,
+        (src >> 32) as u32,
+        src as u32,
+        (dst >> 32) as u32,
+        dst as u32,
+        0x20018106,
+        len,
+        0x200180c0,
+        0x186,
+        0x20038090,
+        (sem >> 32) as u32,
+        sem as u32,
+        tag,
+        0x200180c0,
+        12,
+    ]
 }
 
 impl Image<'_, '_> {
@@ -161,25 +188,7 @@ impl Image<'_, '_> {
         let (src, dst) = self.layout.ranges(t.slot)?;
         let sem = self.layout.sem;
         // Compare every method and operand, independent of the encoder.
-        let expected = [
-            0x20018000,
-            0xc7b5,
-            0x20048100,
-            (src >> 32) as u32,
-            src as u32,
-            (dst >> 32) as u32,
-            dst as u32,
-            0x20018106,
-            LENGTH,
-            0x200180c0,
-            0x186,
-            0x20038090,
-            (sem >> 32) as u32,
-            sem as u32,
-            t.fence as u32,
-            0x200180c0,
-            12,
-        ];
+        let expected = expected_words(src, dst, sem, LENGTH, t.fence as u32);
         for (i, w) in expected.into_iter().enumerate() {
             if self.load(Push, pb + i as u64 * 4)? != w {
                 return Err(EPROTO);
@@ -370,15 +379,17 @@ fn preflight(image: &mut [u64]) -> Result<u32> {
     Ok(exercise(&mut local, image)?.bytes as u32)
 }
 
+#[cfg(not(test))]
+unsafe extern "C" {
+    fn vzalloc(bytes: usize) -> *mut u8;
+    fn vfree(p: *mut u8);
+}
+
 // The scratch image must not live on the kernel stack. This is ordinary
 // zeroed CPU memory and is never registered with DMA or a physical GPU.
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
 pub extern "C" fn gcl_nv_shadow() -> i32 {
-    unsafe extern "C" {
-        fn vzalloc(bytes: usize) -> *mut u64;
-        fn vfree(p: *mut u64);
-    }
     // SAFETY: sleepable probe context. Zeroed allocation, naturally aligned,
     // exclusively owned until vfree. No pointer escapes preflight.
     unsafe {
@@ -386,7 +397,7 @@ pub extern "C" fn gcl_nv_shadow() -> i32 {
         if p.is_null() {
             return -12;
         }
-        let result = preflight(core::slice::from_raw_parts_mut(p, WORDS));
+        let result = preflight(core::slice::from_raw_parts_mut(p.cast::<u64>(), WORDS));
         vfree(p);
         match result {
             Ok(bytes) => bytes as i32,

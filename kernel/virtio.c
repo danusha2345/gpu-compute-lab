@@ -18,15 +18,23 @@
 #include <linux/virtio.h>
 #include <linux/virtio_config.h>
 #include <linux/virtio_ids.h>
+#include <linux/workqueue.h>
 #include <uapi/linux/virtio_gpu.h>
 
 #define GCL_DEPTH 8
+#define GCL_APP_HEADER 64
+#define GCL_APP_MAX (GCL_APP_HEADER + 4096)
+#define GCL_APP_RUN 8
 static unsigned int shared_quota, shared_capacity;
 module_param(shared_quota, uint, 0444);
-MODULE_PARM_DESC(shared_quota, "Per-TGID shared leases on each device (0 disables, 1..8)");
+MODULE_PARM_DESC(shared_quota, "Per-TGID limit per device, separately for shared leases and GCL6 contexts (0 disables, 1..8)");
 module_param(shared_capacity, uint, 0444);
-MODULE_PARM_DESC(shared_capacity, "Total shared leases on each device (0 uses all 8 slots)");
+MODULE_PARM_DESC(shared_capacity, "Capacity per device, separately for shared leases and GCL6 contexts (0 uses all 8 slots)");
 extern int gcl_quota_pick(u64 occupied, u64 charged, u64 caller, u32 limit, u32 capacity);
+extern int gcl_app_request(void **state, u64 device, u64 session,
+                           const u8 *request, size_t len, u8 *reply);
+extern int gcl_app_pump(void *state);
+extern void gcl_app_drop(void *state);
 static bool immediate;
 static bool dual; /* Compatibility fixture for the original two screens. */
 static bool multi;
@@ -76,6 +84,8 @@ struct gcl_vq {
     struct gcl_session *owner; /* Exclusive stream lease, guarded by lock. */
     unsigned long shared; /* Occupied backing pages. Mutually exclusive with owner. */
     struct pid *payer[GCL_DEPTH]; /* One pinned TGID per charged shared slot. */
+    unsigned long apps; /* Independent, private CPU contexts, including pending INIT. */
+    struct pid *app_payer[GCL_DEPTH];
     u64 admitted, returned, over_quota, no_space;
     unsigned int peak;
     u64 resets, reset_discarded, reset_errors;
@@ -182,6 +192,12 @@ struct gcl_session {
     u32 lease; /* Zero for exclusive ABI, otherwise driver-selected page + 1. */
     u64 instance, permit; /* Instance changes even if a reset reuses fence 161. */
     u64 pair[128]; /* Opaque Rust state, initialized iff permit != 0. */
+    u32 app_slot; /* One-based admission, also visible to pair lookups under q->lock. */
+    void *app;
+    u8 *app_reply;
+    size_t app_bytes;
+    struct work_struct app_work;
+    bool app_closing;
     loff_t pos;
     bool pending;
 };
@@ -189,6 +205,26 @@ struct gcl_session {
 static void gcl_free(struct kref *ref)
 {
     kfree(container_of(ref, struct gcl_vq, refs));
+}
+
+/* RUN alone enables asynchronous progress. One bounded batch per work item
+ * lets reads and further requests acquire the session lock between batches.
+ * Unbind can finish during a batch: Rust owns no transport or device memory. */
+static void gcl_app_worker(struct work_struct *work)
+{
+    struct gcl_session *s = container_of(work, struct gcl_session, app_work);
+    struct gcl_vq *q = s->q;
+    bool live;
+
+    mutex_lock(&s->lock);
+    if (!s->app_closing && s->app) {
+        mutex_lock(&q->lock);
+        live = q->live;
+        mutex_unlock(&q->lock);
+        if (live && gcl_app_pump(s->app) == 1)
+            schedule_work(&s->app_work);
+    }
+    mutex_unlock(&s->lock);
 }
 
 static int gcl_open(struct inode *inode, struct file *file)
@@ -200,8 +236,11 @@ static int gcl_open(struct inode *inode, struct file *file)
         return -ENOMEM;
     kref_get(&q->refs);
     s->q = q;
-    s->session = atomic64_inc_return(&serial);
+    do {
+        s->session = atomic64_inc_return(&serial);
+    } while (!s->session);
     mutex_init(&s->lock);
+    INIT_WORK(&s->app_work, gcl_app_worker);
     file->private_data = s;
     return nonseekable_open(inode, file);
 }
@@ -216,27 +255,133 @@ static void gcl_log_lease(struct gcl_session *s, const char *reason, u64 token, 
             reason, before, q->last_fence, q->status, q->inflight);
 }
 
-/* q->lock protects the selection, Rust greeting check and commit. References
- * belong to slots, not to numeric PIDs, callers of close(), or fd numbers. */
-static int gcl_pick_shared(struct gcl_vq *q, struct pid *payer)
+/* q->lock protects slot selection and charging. References belong to slots,
+ * not to numeric PIDs, callers of close(), or fd numbers. */
+static int gcl_pick_slot(unsigned long occupied, struct pid *const *payers, struct pid *payer)
 {
     u64 charged = 0, mine = 0;
     unsigned int i;
-    int rc;
 
     for (i = 0; i < GCL_DEPTH; i++) {
-        if (!q->payer[i])
+        if (!payers[i])
             continue;
         charged |= BIT_ULL(i);
-        if (q->payer[i] == payer)
+        if (payers[i] == payer)
             mine |= BIT_ULL(i);
     }
-    rc = gcl_quota_pick(q->shared, charged, mine, shared_quota, shared_capacity);
+    return gcl_quota_pick(occupied, charged, mine, shared_quota, shared_capacity);
+}
+
+static int gcl_pick_shared(struct gcl_vq *q, struct pid *payer)
+{
+    int rc = gcl_pick_slot(q->shared, q->payer, payer);
+
     if (rc == -EDQUOT)
         q->over_quota++;
     else if (rc == -ENOSPC)
         q->no_space++;
     return rc;
+}
+
+/* s->lock serializes writes and partial reads, including dup() users. Charge
+ * before allocating either the reply or the private Rust arena. The device
+ * lock is never held while pumping an application queue. */
+static int gcl_app_admit(struct gcl_session *s)
+{
+    struct gcl_vq *q = s->q;
+    struct pid *payer = NULL;
+    int rc = 0;
+
+    mutex_lock(&q->lock);
+    if (!q->live)
+        rc = -ENODEV;
+    else if (s->pending)
+        rc = -EBUSY;
+    else if (s->traced || s->previous || s->lease || s->permit || q->owner == s)
+        rc = -EINVAL;
+    else if (!s->app_slot) {
+        if (shared_quota) {
+            payer = get_task_pid(current, PIDTYPE_TGID);
+            if (!payer) {
+                rc = -ESRCH;
+                goto out;
+            }
+        }
+        rc = gcl_pick_slot(q->apps, q->app_payer, payer);
+        if (rc < 1 || rc > GCL_DEPTH) {
+            if (payer)
+                put_pid(payer);
+            if (rc >= 0)
+                rc = -EIO;
+            goto out;
+        }
+        s->app_slot = rc;
+        __set_bit(rc - 1, &q->apps);
+        q->app_payer[rc - 1] = payer;
+        rc = 0;
+    }
+out:
+    mutex_unlock(&q->lock);
+    return rc;
+}
+
+/* Final file release or failed INIT. A detached device retains these
+ * charges until the owning fd actually frees its private resources. */
+static void gcl_app_release(struct gcl_session *s)
+{
+    struct gcl_vq *q = s->q;
+    unsigned int i = s->app_slot - 1;
+
+    if (s->app)
+        gcl_app_drop(s->app);
+    s->app = NULL;
+    kfree_sensitive(s->app_reply);
+    s->app_reply = NULL;
+    mutex_lock(&q->lock);
+    if (q->app_payer[i])
+        put_pid(q->app_payer[i]);
+    q->app_payer[i] = NULL;
+    __clear_bit(i, &q->apps);
+    s->app_slot = 0;
+    mutex_unlock(&q->lock);
+}
+
+static int gcl_app_write(struct gcl_session *s, const u8 *request, size_t len)
+{
+    bool init = !s->app_slot;
+    __le64 op;
+    int rc;
+
+    if (len < GCL_APP_HEADER || len > GCL_APP_MAX)
+        return -EINVAL;
+    rc = gcl_app_admit(s);
+    if (rc)
+        return rc;
+    if (init) {
+        s->app_reply = kzalloc(GCL_APP_MAX, GFP_KERNEL_ACCOUNT);
+        if (!s->app_reply) {
+            gcl_app_release(s);
+            return -ENOMEM;
+        }
+    }
+    /* Incarnation is immutable and the open file pins q across unbind.
+     * Rust receives only scalar identities and private buffers. */
+    rc = gcl_app_request(&s->app, s->q->incarnation, s->session,
+                         request, len, s->app_reply);
+    if (rc < GCL_APP_HEADER || rc > GCL_APP_MAX || !s->app) {
+        if (init)
+            gcl_app_release(s);
+        else
+            memzero_explicit(s->app_reply, GCL_APP_MAX);
+        return rc < 0 ? rc : -EPROTO;
+    }
+    s->app_bytes = rc;
+    s->pos = 0;
+    s->pending = true;
+    memcpy(&op, request + 8, sizeof(op));
+    if (!init && le64_to_cpu(op) == GCL_APP_RUN)
+        schedule_work(&s->app_work);
+    return 0;
 }
 
 /* Only after confirmed teardown (or an empty greeting). A failed queue
@@ -262,6 +407,15 @@ static int gcl_close(struct inode *inode, struct file *file)
     struct gcl_session *s = file->private_data;
     struct gcl_vq *q = s->q;
 
+    if (s->app_slot) {
+        /* Last file reference. Forbid self-requeue before waiting, then
+         * drain outside both mutexes while the session still pins q. */
+        mutex_lock(&s->lock);
+        s->app_closing = true;
+        mutex_unlock(&s->lock);
+        cancel_work_sync(&s->app_work);
+        gcl_app_release(s);
+    }
     mutex_lock(&q->lock);
     if (q->owner == s || s->lease) {
         u64 before = q->last_fence;
@@ -333,7 +487,9 @@ static int gcl_pair_write(struct gcl_session *s, const u64 *r)
         rc = -ENODEV;
     else if (q->status || (src && src->q->status))
         rc = q->status ? q->status : src->q->status;
-    else if (s->traced || (src && src->traced))
+    else if (s->app_slot)
+        rc = s->pending ? -EBUSY : -EINVAL;
+    else if (s->traced || (src && (src->traced || src->app_slot)))
         rc = -EINVAL;
     else if (q->owner != s || (src && src->q->owner != src))
         rc = -EACCES;
@@ -392,6 +548,13 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
     request = memdup_user(buf, len);
     if (IS_ERR(request))
         return PTR_ERR(request);
+    if (!memcmp(request, "GCL6COPY", 8)) {
+        mutex_lock(&s->lock);
+        rc = gcl_app_write(s, request, len);
+        mutex_unlock(&s->lock);
+        kfree_sensitive(request);
+        return rc ? (ssize_t)rc : (ssize_t)len;
+    }
     v5 = !memcmp(request, "GCL5", 4);
     if (len == sizeof(s->reply) && !memcmp(request, "GCL3", 4)) {
         rc = gcl_pair_write(s, request);
@@ -399,6 +562,12 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
         return rc ? (ssize_t)rc : (ssize_t)len;
     }
     mutex_lock(&s->lock);
+    if (s->app_slot) {
+        rc = s->pending ? -EBUSY : -EINVAL;
+        mutex_unlock(&s->lock);
+        kfree_sensitive(request);
+        return rc;
+    }
     mutex_lock(&q->lock);
     lease = s->lease;
     join = !s->traced && !memcmp(request, "GCL5SHR", 8);
@@ -526,7 +695,14 @@ static ssize_t gcl_read(struct file *file, char __user *buf, size_t len, loff_t 
     // A completed receipt belongs to this fd even after device removal.
     // No user copy is done while holding the transport mutex.
     mutex_lock(&s->lock);
-    if (s->pending) {
+    if (s->pending && s->app_slot) {
+        rc = simple_read_from_buffer(buf, len, &s->pos, s->app_reply, s->app_bytes);
+        if (s->pos == s->app_bytes) {
+            memzero_explicit(s->app_reply, GCL_APP_MAX);
+            s->app_bytes = 0;
+            s->pending = false;
+        }
+    } else if (s->pending) {
         size_t bytes = s->traced ? sizeof(s->trace) : sizeof(s->reply);
 
         rc = simple_read_from_buffer(buf, len, &s->pos,

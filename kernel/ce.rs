@@ -10,7 +10,16 @@ fn method(offset: u32, count: u32) -> u32 {
 /// Private diagnostic subset. The caller owns all mappings. Restrict the
 /// address space and length even though the hardware fields allow more.
 pub fn packet(src: u64, dst: u64, sem: u64, len: u32, tag: u32) -> Option<[u32; DWORDS]> {
-    if !(4..=4096).contains(&len) || (src | dst | sem | u64::from(len)) & 3 != 0 {
+    if (src | dst | u64::from(len)) & 3 != 0 {
+        return None;
+    }
+    byte_packet(src, dst, sem, len, tag)
+}
+
+/// Byte granularity is for the CPU model only. The release still writes
+/// one aligned word. The caller checks mapping and page boundaries.
+pub fn byte_packet(src: u64, dst: u64, sem: u64, len: u32, tag: u32) -> Option<[u32; DWORDS]> {
+    if !(1..=4096).contains(&len) || sem & 3 != 0 {
         return None;
     }
     let end = 1u64 << 40;
@@ -19,8 +28,8 @@ pub fn packet(src: u64, dst: u64, sem: u64, len: u32, tag: u32) -> Option<[u32; 
         || dst > end - n
         || sem > end - 4
         || src.abs_diff(dst) < n
-        || (src..src + n).contains(&sem)
-        || (dst..dst + n).contains(&sem)
+        || (src < sem + 4 && sem < src + n)
+        || (dst < sem + 4 && sem < dst + n)
     {
         return None;
     }
@@ -65,6 +74,50 @@ mod tests {
             (0, 4096, 1 << 40, 16),
         ] {
             assert!(packet(src, dst, sem, len, 1).is_none());
+        }
+    }
+
+    #[test]
+    fn byte_transfers_preserve_exact_addresses_lengths_and_aligned_packets() {
+        let end = 1u64 << 40;
+        for len in [1, 2, 3, 4, 5, 4095, 4096] {
+            let src = (1u64 << 36) + 3;
+            let dst = end - u64::from(len);
+            let p = byte_packet(src, dst, 0, len, u32::MAX).unwrap();
+            assert_eq!(&p[3..7], &[16, 3, 255, dst as u32]);
+            assert_eq!(p[8], len);
+            assert_eq!(&p[12..15], &[0, 0, u32::MAX]);
+            assert!(packet(src, dst, 0, len, u32::MAX).is_none());
+        }
+        for len in (4..=4096).step_by(4) {
+            let strict = packet(0, 4096, end - 4, len, 9).unwrap();
+            assert_eq!(byte_packet(0, 4096, end - 4, len, 9), Some(strict));
+        }
+    }
+
+    #[test]
+    fn entire_release_word_and_both_byte_spans_must_be_disjoint_and_in_range() {
+        let end = 1u64 << 40;
+        for inside in 8..12 {
+            assert!(byte_packet(inside, 16, 8, 1, 1).is_none());
+            assert!(byte_packet(16, inside, 8, 1, 1).is_none());
+        }
+        assert!(byte_packet(5, 12, 8, 3, 0).is_some());
+        assert!(byte_packet(9, 12, 4, 3, 0).is_some());
+        assert!(byte_packet(9, 11, 4, 3, 0).is_none());
+        for (src, dst, sem, len) in [
+            (0, 1, 8, 0),
+            (0, 8192, 16384, 4097),
+            (1, 8, 13, 1),
+            (7, 16, 8, 2),
+            (16, 7, 8, 2),
+            (end - 1, 16, 8, 2),
+            (16, end - 1, 8, 2),
+            (0, 1, end, 1),
+            (0, 1, u64::MAX - 3, 1),
+            (u64::MAX, 1, 8, 1),
+        ] {
+            assert!(byte_packet(src, dst, sem, len, 0).is_none());
         }
     }
 }

@@ -27,6 +27,39 @@ echo "GCL_NOUVEAU_MEMFD_OK"
 for mod in virtio virtio_ring virtio_pci_legacy_dev virtio_pci_modern_dev virtio_pci; do
     busybox insmod "/$mod.ko" || fail "$mod"
 done
+if busybox grep -qw 'gcl_apps=1' /proc/cmdline; then
+    busybox dmesg -c >/dev/null || fail apps-log-clear
+    busybox insmod /gcl_pci.ko lab=1 multi=1 shared_quota=1 shared_capacity=2 || fail apps-load
+    # GCL6 is a private kernel copy queue. The virtio queue stays idle.
+    apps_state() {
+        for endpoint in /dev/gcl-vgpu-*; do
+            [ -c "$endpoint" ] || fail apps-endpoint
+            addr=${endpoint##*/gcl-vgpu-}
+            dev=/sys/bus/pci/devices/$addr
+            [ "$(busybox cat "$dev/vendor")" = 0x1af4 ] &&
+                [ "$(busybox cat "$dev/device")" = 0x1050 ] || fail apps-device
+            set -- "$dev"/virtio*/gcl_queue
+            [ "$#" = 1 ] && [ -f "$1" ] || fail apps-queue
+            state=$(busybox cat "$1") || fail apps-state
+            [ "$state" = "status=0 submitted=160 completed=160 depth=8 highwater=4 inflight=0 kicks=40 shadow_bytes=6912" ] ||
+                fail "apps-accounting-$addr-$state"
+        done
+    }
+    apps_state
+    /gcl-submit app-queues || fail apps-client
+    apps_state
+    busybox rmmod gcl_pci || fail apps-unload
+    for entry in /sys/module/gcl_pci "$driver" /dev/gcl-vgpu* /sys/bus/virtio/devices/*/gcl_queue; do
+        [ ! -e "$entry" ] || fail apps-remains
+    done
+    log=$(busybox dmesg) || fail apps-log
+    if printf '%s\n' "$log" | busybox grep -Eq 'BUG:|WARNING:|Oops:|Kernel panic|Call Trace:|general protection fault|KASAN:|UBSAN:'; then
+        fail apps-diagnostic
+    fi
+    echo GCL_APPS_PASS
+    busybox poweroff -f
+    exit 0
+fi
 if busybox grep -qw 'gcl_gsp=1' /proc/cmdline; then
     if busybox grep -Eqw 'gcl_dma=1|gcl_pool=1' /proc/cmdline; then fail gsp-conflict; fi
     edu=/sys/bus/pci/devices/0000:00:05.0

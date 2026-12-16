@@ -1,0 +1,36 @@
+#requires -Version 5.1
+# Validate the archived output of test-apps.sh and the matching guest binaries.
+[CmdletBinding(DefaultParameterSetName='Archive')]
+param(
+    [Parameter(Mandatory,ParameterSetName='Archive')][string] $Directory,
+    [Parameter(Mandatory,ParameterSetName='Log')][string] $Log,
+    [Parameter(Mandatory)][ValidateSet(1,2,5)][int] $Devices,
+    [Parameter(Mandatory)][string] $Vm
+)
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+if ($PSCmdlet.ParameterSetName -eq 'Archive') {
+    $Log = Get-Content -Raw -LiteralPath (Join-Path $Directory "vm-apps14-$Devices.log")
+}
+$slot = switch ($Devices) {1 {'0a'} 2 {'09'} 5 {'03'}}
+$expected = @(
+    'GCL_KERNEL 6.1.0-50-cloud-amd64'
+    foreach ($entry in 'MODULE gcl_pci.ko','CLIENT gcl-submit','TESTS gcl-tests') {
+        $label,$file = $entry -split ' '
+        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $Vm $file)).Hash.ToLowerInvariant()
+        "GCL_$label $hash  /$file"
+    }
+    'GCL_NOUVEAU_MEMFD_OK'
+    "GCL_APPS_PAUSED endpoint=/dev/gcl-vgpu-0000:00:$slot.0 pending=8 progress=5"
+    'GCL_APPS_ASYNC_OK completed=8 bytes=53195 progress_a=5'
+    'GCL_APPS_MANUAL_OK completed=8 bytes=57255 pending=0'
+    'GCL_APPS_STREAM bytes=8388681 batches=129 buffer=65533 quota=1 reopened=1'
+    'GCL_APPS_OK processes=2 sessions=2 fifo=8 foreign=2 stale=2 zero_reuse=2 close_pending=2'
+    'GCL_APPS_PASS'
+)
+$lines=@($Log.TrimEnd([char[]]"`r`n") -split '\r?\n')
+if ($lines.Count -ne $expected.Count) { throw 'Unexpected app record count' }
+for ($i=0; $i -lt $lines.Count; $i++) {
+    if ($lines[$i] -cne $expected[$i]) { throw "Unexpected app record $($i+1)" }
+}
+"PASS apps devices=$Devices isolated=2 completed=16 stream=8388681"

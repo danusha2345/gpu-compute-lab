@@ -1,5 +1,5 @@
 //! Compute queues. CUDA/OpenCL execute through the installed vendor driver.
-//! The standalone Linux PCI module is deliberately not part of this path.
+//! The standalone GCL6 Linux guest client exposes a separate copy queue.
 #[cfg(not(target_pointer_width = "64"))]
 compile_error!("Only 64-bit hosts are supported");
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -8,6 +8,8 @@ pub mod cuda;
 pub mod driver;
 pub mod fabric;
 mod identity;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod native_queue;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod nouveau;
 pub mod opencl;

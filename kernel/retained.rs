@@ -66,6 +66,11 @@ impl Plan {
     }
 
     pub fn execute_on(&self, port: &mut impl Transport, inject: bool, page: u32) -> Result<()> {
+        let fault = (inject && self.first != self.token).then_some(Transfer);
+        self.run(port, page, fault)
+    }
+
+    fn run(&self, port: &mut impl Transport, page: u32, fault: Option<Op>) -> Result<()> {
         if page >= super::DEPTH as u32
             || (page != 0
                 && self
@@ -81,9 +86,8 @@ impl Plan {
             let ticket = ring.reserve()?;
             port.submit(ticket, op, RESOURCE + page, page)?;
             port.kick()?;
-            // Fault only on re-use. Leave the descriptor and backing owned by
-            // the transport until the outer device reset completes.
-            if inject && op == Transfer && self.first != self.token {
+            // Leave the descriptor and backing owned until device reset.
+            if fault == Some(op) {
                 return Err(-110);
             }
             ring.retire(port.receive()?)?;
@@ -101,6 +105,22 @@ impl Plan {
         ]
         .map(u64::to_le)
     }
+}
+
+/// A shared client may cancel even after the maximum sequence number.
+pub(super) fn cancel(
+    port: &mut impl Transport,
+    fence: u64,
+    token: u64,
+    page: u32,
+    inject: bool,
+) -> Result<()> {
+    let header = [END, 1, token, 0].map(u64::to_le);
+    Plan::parse(header, REQUEST_BYTES, 0, fence, [token, 0])?.run(
+        port,
+        page,
+        inject.then_some(Detach),
+    )
 }
 
 pub(super) fn close(
@@ -146,6 +166,28 @@ mod tests {
                 t.fence -= 1;
             }
             Ok(t)
+        }
+    }
+
+    #[test]
+    fn cancellation_waits_for_detach_before_unref() {
+        for inject in [false, true] {
+            let mut d = Device {
+                page: 7,
+                last: 166,
+                ..Default::default()
+            };
+            let result = cancel(&mut d, 166, 161, 7, inject);
+            if inject {
+                assert_eq!(result, Err(-110));
+                assert_eq!(d.log, [Detach]);
+                assert_eq!(d.pending.unwrap().fence, 167);
+            } else {
+                result.unwrap();
+                assert_eq!(d.log, [Detach, Release]);
+                assert_eq!(d.last, 168);
+                assert!(d.pending.is_none());
+            }
         }
     }
 

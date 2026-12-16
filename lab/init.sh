@@ -307,6 +307,28 @@ for mode in shared_timeout shared_clients; do
     [ "$result" = "$expected" ] || fail "counters-$mode"
     unload
 done
+# One context can be cancelled while other clients retain pages on this PCI.
+# Lose a real DETACH acknowledgement first, then reload for the healthy case.
+for mode in shared_reset_timeout shared_reset; do
+    if [ "$mode" = shared_reset_timeout ]; then
+        options=inject_user_timeout=1
+        expected="status=-110 submitted=167 completed=166 depth=8 highwater=4 inflight=1 kicks=47 shadow_bytes=6912"
+        counts="resets=0 discarded=0 rejected=2 retained=2 status=-110 inflight=1"
+    else
+        options=
+        expected="status=0 submitted=177 completed=177 depth=8 highwater=4 inflight=0 kicks=57 shadow_bytes=6912"
+        counts="resets=3 discarded=2 rejected=7 retained=0 status=0 inflight=0"
+    fi
+    busybox insmod /gcl_pci.ko lab=1 $options || fail "load-$mode"
+    GCL_LAB_SHARED=1 /gcl-tests --ignored --exact "scheduler::trace::guest::$mode" --nocapture --test-threads=1 || fail "$mode"
+    result=$(busybox cat "$vdev/gcl_queue") || fail "status-$mode"
+    echo "GCL_CONTEXT_QUEUE $mode $result"
+    [ "$result" = "$expected" ] || fail "counters-$mode"
+    unload
+    stats=$(busybox dmesg | busybox sed -n 's/^.*GCL_CONTEXT_STATS //p' | busybox tail -n 1)
+    echo "GCL_CONTEXT_STATS $mode $stats"
+    [ "$stats" = "$counts" ] || fail "stats-$mode"
+done
 if busybox grep -qw 'gcl_dma=1' /proc/cmdline; then
     edu=/sys/bus/pci/devices/0000:00:05.0
     [ "$(busybox cat "$edu/vendor")" = 0x1234 ] && [ "$(busybox cat "$edu/device")" = 0x11e8 ] || fail edu-id

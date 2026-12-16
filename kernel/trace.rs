@@ -6,6 +6,8 @@ pub const PUT: u64 = u64::from_le_bytes(*b"GCL5PUT\0");
 pub const ACK: u64 = u64::from_le_bytes(*b"GCL5ACK\0");
 pub const RELEASE: u64 = u64::from_le_bytes(*b"GCL5REL\0");
 pub const ENDED: u64 = u64::from_le_bytes(*b"GCL5END\0");
+pub const RESET: u64 = u64::from_le_bytes(*b"GCL5RST\0");
+pub const CANCELLED: u64 = u64::from_le_bytes(*b"GCL5CAN\0");
 pub const PAGE: usize = 4096;
 pub type Header = [u64; 16];
 pub const BYTES: usize = size_of::<Header>();
@@ -131,9 +133,72 @@ pub fn end_receipt(mut request: Header, fence: u64) -> Result<Header, i32> {
     Ok(request)
 }
 
+/// Identify the exact accepted PUT even if its ACK has only been partly read.
+/// The creating PUT had token zero. Subsequent PUTs carry the original token.
+/// A shared greeting with no PUT yet is cancellable without a device command.
+#[allow(dead_code)] // Also compiled into the standalone legacy guest client.
+pub fn reset(mut h: Header) -> Result<Header, i32> {
+    match h[0] {
+        READY if h == shared_welcome([h[2], h[3], h[4]], h[12]) => (),
+        PUT if h[1] != 0 && h[11] | h[12] | h[14] | h[15] == 0 => (),
+        ACK if h[1] != 0 && h[13] != 0 => {
+            if h[11] == h[13] {
+                h[13] = 0;
+            }
+        }
+        _ => return Err(INVALID),
+    }
+    h[0] = RESET;
+    h[11] = 0;
+    h[12] = 0;
+    Ok(h)
+}
+
+#[allow(dead_code)]
+pub fn reset_receipt(mut h: Header, token: u64, fence: u64) -> Result<Header, i32> {
+    if h[0] != RESET || (h[1] == 0) != (token == 0) || (h[13] != 0 && h[13] != token) {
+        return Err(INVALID);
+    }
+    h[0] = CANCELLED;
+    h[13] = token;
+    if token == 0 {
+        h[12] = fence;
+    } else {
+        if token.checked_add(2).ok_or(-75)? > fence {
+            return Err(STALE);
+        }
+        h[11] = fence.checked_add(1).ok_or(-75)?;
+        h[12] = fence.checked_add(2).ok_or(-75)?;
+    }
+    Ok(h)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reset_is_bound_to_the_original_put_even_without_its_receipt() {
+        let id = [1, 2, 3];
+        assert_eq!(reset(welcome(id, 160)), Err(INVALID));
+        let empty = reset(shared_welcome(id, 160)).unwrap();
+        assert_eq!(reset_receipt(empty, 0, 165).unwrap()[11..14], [0, 165, 0]);
+        let mut h = [PUT, 1, 1, 2, 3, 9, 8, 1, 1, 0, 42, 0, 0, 0, 0, 0];
+        let cancel = reset(h).unwrap();
+        assert_eq!(reset(acknowledged(h, 161, 163, 161)), Ok(cancel));
+        assert_eq!(reset_receipt(cancel, 161, 162), Err(STALE));
+        assert_eq!(reset_receipt(cancel, 161, u64::MAX - 1), Err(-75));
+        assert_eq!(reset_receipt(cancel, 0, 163), Err(INVALID));
+        h[1] = u64::MAX;
+        h[13] = 161;
+        let next = reset(acknowledged(h, 168, 168, 161)).unwrap();
+        assert_eq!(reset(h), Ok(next));
+        assert_ne!(next, cancel);
+        assert_eq!(reset_receipt(next, 162, 168), Err(INVALID));
+        assert_eq!(
+            reset_receipt(next, 161, 168).unwrap()[11..14],
+            [169, 170, 161]
+        );
+    }
     #[test]
     fn release_is_terminal_and_retains_identity() {
         let mut h = [PUT, 6, 9, 10, 3, 7, 11, 0, 13, 0, 17, 0, 0, 161, 0, 0];

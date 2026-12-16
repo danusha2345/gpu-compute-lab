@@ -15,6 +15,8 @@ use wire::{Header, PAGE};
 pub struct Session {
     cursor: wire::Cursor,
     shared: bool,
+    // A client-local publication gate, independent of the application's job.
+    publication: Option<super::JobEpoch>,
     fence: u64,
     pending: Option<(Header, Claim)>,
     last: Option<Header>,
@@ -24,6 +26,48 @@ pub struct Session {
 pub struct Completion {
     claim: Claim,
     header: Header,
+    publication: Option<super::JobEpoch>,
+}
+
+/// Terminal cancellation of one shared fd, including its duplicate handles.
+/// A successful write replaces any unread part of the previous receipt.
+pub struct Reset {
+    request: Header,
+    fence: u64,
+    token: u64,
+    unread: bool,
+}
+
+impl Reset {
+    pub fn request(&self) -> &Header {
+        &self.request
+    }
+
+    pub fn confirm(self, reply: Header) -> Result<()> {
+        let mut minimum = self.fence;
+        let mut token = self.token;
+        if self.unread {
+            if token == 0 {
+                // The first PUT was accepted without reading its token.
+                token = reply[13];
+                if token <= self.fence {
+                    return Err("stale creating PUT".into());
+                }
+                minimum = token.checked_add(2).ok_or("creating PUT overflow")?;
+            } else {
+                minimum = minimum.checked_add(1).ok_or("PUT overflow")?;
+            }
+        }
+        let before = if token == 0 {
+            reply[12]
+        } else {
+            reply[11].checked_sub(1).ok_or("missing reset fences")?
+        };
+        if before < minimum || wire::reset_receipt(self.request, token, before) != Ok(reply) {
+            return Err("reset identity, token or fence mismatch".into());
+        }
+        Ok(())
+    }
 }
 
 pub struct Release {
@@ -59,9 +103,14 @@ impl Completion {
         &self.header
     }
 
-    /// Caller has verified the application result independently.
+    /// Caller has verified the application result independently. The callback
+    /// must be short and cannot reenter this session or its job epoch.
     pub fn publish_verified(self, ledger: &mut Ranges, send: impl FnOnce()) -> bool {
-        ledger.publish_verified(&self.claim, send)
+        let publish = || ledger.publish_verified(&self.claim, send);
+        match self.publication {
+            Some(gate) => gate.publish_if_current(publish).unwrap_or(false),
+            None => publish(),
+        }
     }
 }
 
@@ -87,6 +136,7 @@ impl Session {
         }
         Ok(Self {
             shared,
+            publication: shared.then(super::JobEpoch::default),
             cursor: wire::Cursor {
                 identity,
                 previous: 0,
@@ -98,6 +148,26 @@ impl Session {
             fence: reply[12],
             pending: None,
             last: None,
+        })
+    }
+
+    /// Stop publication for this shared client immediately, including held
+    /// completions. A pending PUT must already have been accepted by write().
+    /// Close the fd on any error and retire outstanding claims in the ledger.
+    pub fn into_reset(self) -> Result<Reset> {
+        let gate = self.publication.ok_or("reset requires a shared session")?;
+        gate.cancel();
+        let reference = self
+            .pending
+            .as_ref()
+            .map(|(h, _)| *h)
+            .or(self.last)
+            .unwrap_or_else(|| wire::shared_welcome(self.cursor.identity, self.fence));
+        Ok(Reset {
+            request: wire::reset(reference).map_err(|_| "invalid reset reference")?,
+            fence: self.fence,
+            token: self.cursor.token,
+            unread: self.pending.is_some(),
         })
     }
 
@@ -191,6 +261,7 @@ impl Session {
         Ok(Completion {
             claim,
             header: received,
+            publication: self.publication.clone(),
         })
     }
 }
@@ -203,6 +274,77 @@ mod guest;
 mod tests {
     use super::*;
     use crate::scheduler::JobEpoch;
+
+    #[test]
+    fn reset_revokes_held_results_without_cancelling_the_job() {
+        let id = [7, 4, 3];
+        assert!(
+            Session::from_welcome(wire::welcome(id, 160), 3)
+                .unwrap()
+                .into_reset()
+                .is_err()
+        );
+        let mut ledger = Ranges::new(2, JobEpoch::default()).unwrap();
+        let open = |id| Session::from_shared_welcome(wire::shared_welcome(id, 160), 3).unwrap();
+        let mut a = open(id);
+        let mut b = open([8, 4, 3]);
+        let ca = ledger.claim(0).unwrap().unwrap();
+        let cb = ledger.claim(1).unwrap().unwrap();
+        let ha = a.prepare(&ledger, &ca, 1, 1, &[1; PAGE]).unwrap();
+        let hb = b.prepare(&ledger, &cb, 1, 1, &[2; PAGE]).unwrap();
+        let late = a.complete(wire::acknowledged(ha, 161, 163, 161)).unwrap();
+        let live = b.complete(wire::acknowledged(hb, 164, 166, 164)).unwrap();
+        let reset = a.into_reset().unwrap();
+        let receipt = wire::reset_receipt(*reset.request(), 161, 166).unwrap();
+        reset.confirm(receipt).unwrap();
+        assert!(!late.publish_verified(&mut ledger, || panic!()));
+        assert!(live.publish_verified(&mut ledger, || {}));
+        assert_eq!(ledger.retire(0), 1);
+        let retry = ledger.claim(1).unwrap().unwrap();
+        assert_eq!(retry.index(), ca.index());
+        let h = b.prepare(&ledger, &retry, 1, 1, &[3; PAGE]).unwrap();
+        let ok = b.complete(wire::acknowledged(h, 169, 169, 164)).unwrap();
+        assert!(ok.publish_verified(&mut ledger, || {}));
+        assert!(ledger.complete());
+    }
+
+    #[test]
+    fn reset_checks_empty_unread_and_reused_pages() {
+        for state in 0..4 {
+            for failure in 0..=16 {
+                let mut s =
+                    Session::from_shared_welcome(wire::shared_welcome([7, 4, 3], 160), 3).unwrap();
+                let mut ledger = Ranges::new(2, JobEpoch::default()).unwrap();
+                if state > 0 {
+                    let c = ledger.claim(0).unwrap().unwrap();
+                    let h = s.prepare(&ledger, &c, 1, 1, &[9; PAGE]).unwrap();
+                    if state >= 2 {
+                        s.complete(wire::acknowledged(h, 161, 163, 161)).unwrap();
+                    }
+                    if state == 3 {
+                        let c = ledger.claim(0).unwrap().unwrap();
+                        s.prepare(&ledger, &c, 1, 1, &[8; PAGE]).unwrap();
+                    }
+                }
+                let reset = s.into_reset().unwrap();
+                let mut reply =
+                    wire::reset_receipt(*reset.request(), if state == 0 { 0 } else { 161 }, 164)
+                        .unwrap();
+                if failure < 16 {
+                    if state == 0 && failure == 12 {
+                        reply[12] = 159;
+                    } else {
+                        reply[failure] ^= 1;
+                    }
+                }
+                assert_eq!(
+                    reset.confirm(reply).is_ok(),
+                    failure == 16,
+                    "state {state} field {failure}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn shared_fences_allow_interleaving_only_between_operations() {

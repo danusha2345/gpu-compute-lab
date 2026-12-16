@@ -1,4 +1,6 @@
-//! Two independent Vulkan instances, one PCI pin. No external work or network.
+//! Independent Vulkan instances, one PCI pin. No external work or network.
+#[path = "support/clients.rs"]
+mod clients;
 #[path = "support/foreground.rs"]
 mod foreground;
 use gpu_compute_lab::vulkan::Arena;
@@ -128,11 +130,15 @@ struct Engine {
 
 impl Engine {
     fn new(device: &str, image: bool) -> Result<Self> {
-        let mut arena = if device == "--software" {
+        let arena = if device == "--software" {
             Arena::software()?
         } else {
             Arena::open(device)?
         };
+        Self::with_arena(arena, image)
+    }
+
+    fn with_arena(mut arena: Arena, image: bool) -> Result<Self> {
         let (words, shader, table) = if image {
             let mut shape = [0; 1024];
             shape[..4].copy_from_slice(&(WIDTH as u32).to_le_bytes());
@@ -382,10 +388,23 @@ fn report(device: &str, app: Series, sha: Series) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [flag, limit, list, options @ .., device] = args.as_slice()
+        && flag == "--clients"
+    {
+        if device != "--software" {
+            std::env::var("GCL_REQUIRE_PCI")
+                .map_err(|_| "set GCL_REQUIRE_PCI to the target PCI")?;
+        }
+        return clients::run(device, limit, list, options);
+    }
     let (device, priority) = match args.as_slice() {
         [device] => (device, false),
         [flag, device] if flag == "--foreground" => (device, true),
-        _ => return Err("usage: mixed [--foreground] (--software | <PCI>)".into()),
+        _ => {
+            return Err(
+                "usage: mixed [--foreground | --clients LIMIT TASKS [--memory-mib DEVICE CLIENT]] (--software | <PCI>)".into(),
+            );
+        }
     };
     if device != "--software" {
         std::env::var("GCL_REQUIRE_PCI").map_err(|_| "set GCL_REQUIRE_PCI to the target PCI")?;

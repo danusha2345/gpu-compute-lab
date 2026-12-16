@@ -338,3 +338,105 @@ fn shared_clients() {
     drop(exclusive);
     println!("\nGCL_SHARED_OK peak=8 processes=2 uploads=41 leases=9 released=8 closed=1");
 }
+
+#[test]
+#[ignore = "requires a fresh isolated guest queue"]
+fn shared_reset() {
+    assert_eq!(std::env::var("GCL_LAB_SHARED").as_deref(), Ok("1"));
+    let join = encode(wire::shared_hello(), &[]);
+    let (mut exclusive, _) = open(3);
+    let empty = wire::reset(wire::shared_welcome([1, 2, 3], 160)).unwrap();
+    reject(&mut exclusive, &encode(empty, &[]), 22);
+    drop(exclusive);
+
+    let mut a = Shared::new(1, 2);
+    let mut b = Shared::new(2, 2);
+    let held: Vec<_> = (3..9).map(|id| Shared::new(id, 1)).collect();
+    reject(&mut device(), &join, 28);
+    let old_put = a.next();
+    assert_eq!(a.fd.write(&old_put).unwrap(), old_put.len());
+    let first = a.finish();
+    assert_eq!(first[13], 161);
+    b.submit(); // Leave B's first receipt unread through A's cancellation.
+    a.submit();
+    let mut duplicate = a.fd.try_clone().unwrap();
+    let mut prefix = [0; 7];
+    a.fd.read_exact(&mut prefix).unwrap();
+    assert_eq!(&prefix, b"GCL5ACK");
+    let reset = a.session.into_reset().unwrap();
+    let bytes = encode(*reset.request(), &[]);
+    let mut corrupt = bytes.clone();
+    corrupt[10 * 8] ^= 1;
+    reject(&mut a.fd, &corrupt, 116);
+    reject(&mut a.fd, &encode(wire::reset(first).unwrap(), &[]), 116);
+    reject(&mut a.fd, &bytes[..BYTES - 1], 22);
+    reject(&mut b.fd, &bytes, 116);
+    let mut suffix = [0; 9];
+    duplicate.read_exact(&mut suffix).unwrap();
+    assert_eq!(suffix, [0, 2, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(duplicate.write(&bytes).unwrap(), BYTES);
+    reject(&mut a.fd, &bytes, 32);
+    reject(&mut duplicate, &old_put, 32);
+
+    // Exactly one slot is available even while the reset receipt is unread.
+    let mut c = Shared::new(9, 1);
+    reject(&mut device(), &join, 28);
+    reject(&mut c.fd, &old_put, 116);
+    reject(&mut c.fd, &bytes, 116);
+    c.submit();
+    let cancelled = read(&mut a.fd);
+    assert_eq!(&cancelled[11..14], &[168, 169, 161]);
+    reset.confirm(cancelled).unwrap();
+    assert_eq!(
+        duplicate.read(&mut prefix).unwrap_err().raw_os_error(),
+        Some(61)
+    );
+    let survivor = b.finish();
+    assert_eq!(&survivor[11..14], &[164, 166, 164]);
+    b.submit();
+    let next = b.finish();
+    assert_eq!(&survivor[2..5], &next[2..5]);
+    assert_eq!(&next[11..14], &[173, 173, 164]);
+    let (mut fd, end) = b.release();
+    end.confirm(read(&mut fd)).unwrap();
+
+    // Cancel a creating PUT before the client has even seen its token.
+    let reset = c.session.into_reset().unwrap();
+    assert_eq!(c.fd.write(&encode(*reset.request(), &[])).unwrap(), BYTES);
+    let cancelled = read(&mut c.fd);
+    assert_ne!(cancelled[2], first[2]);
+    assert_eq!(&cancelled[11..14], &[176, 177, 170]);
+    reset.confirm(cancelled).unwrap();
+    let mut empty = Shared::new(10, 1);
+    let reset = empty.session.into_reset().unwrap();
+    assert_eq!(
+        empty.fd.write(&encode(*reset.request(), &[])).unwrap(),
+        BYTES
+    );
+    let cancelled = read(&mut empty.fd);
+    assert_eq!(&cancelled[11..14], &[0, 177, 0]);
+    reset.confirm(cancelled).unwrap();
+    drop(held);
+    drop(open(3));
+    println!("\nGCL_CONTEXT_OK peak=8 cancelled=3 discarded=2 survivor=2 reused=1 replay=blocked");
+}
+
+#[test]
+#[ignore = "requires a guest queue with a lost DETACH completion"]
+fn shared_reset_timeout() {
+    let mut a = Shared::new(1, 1);
+    let mut b = Shared::new(2, 2);
+    a.submit();
+    a.finish();
+    b.submit();
+    let reset = a.session.into_reset().unwrap();
+    let bytes = encode(*reset.request(), &[]);
+    reject(&mut a.fd, &bytes, 110);
+    reject(&mut a.fd, &bytes, 110);
+    assert_eq!(a.fd.read(&mut [0; 7]).unwrap_err().raw_os_error(), Some(61));
+    assert_eq!(b.finish()[12], 166);
+    let next = b.next();
+    reject(&mut b.fd, &next, 110);
+    reject(&mut device(), &encode(wire::shared_hello(), &[]), 110);
+    println!("\nGCL_CONTEXT_TIMEOUT_OK detach=lost blocked=2 preserved=1");
+}

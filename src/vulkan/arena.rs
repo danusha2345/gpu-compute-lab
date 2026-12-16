@@ -1,19 +1,23 @@
 //! Synchronous transfers and resident compute on one exclusive Vulkan queue.
 //! Handles never encode a GPU address. Transfers require whole 32-bit words.
+mod budget;
 mod compute;
 mod reuse;
 use super::{
     Result,
     device::Context,
-    memory::{Buffer, Kind},
+    memory::{self, Kind},
 };
 use ash::vk;
+pub use budget::{ArenaBudgetStats, BudgetUsage, DeviceBudget};
 pub use reuse::ReuseStats;
 use std::{
     cell::Cell,
     collections::HashMap,
     marker::PhantomData,
+    ops::{Deref, DerefMut},
     ptr::NonNull,
+    sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
 };
 use vk::{AccessFlags as Access, PipelineStageFlags as Stage};
@@ -44,6 +48,26 @@ fn command_error(e: vk::Result) -> String {
     format!("Vulkan arena commands: {e}")
 }
 
+// Ownership travels with the Vulkan allocation, including across idle
+// cache entries. Field order ensures vkFreeMemory precedes credit release.
+struct Buffer {
+    raw: memory::Buffer,
+    _charge: Option<budget::Charge>,
+}
+
+impl Deref for Buffer {
+    type Target = memory::Buffer;
+    fn deref(&self) -> &Self::Target {
+        &self.raw
+    }
+}
+
+impl DerefMut for Buffer {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.raw
+    }
+}
+
 enum Transfer {
     Copy(vk::Buffer, vk::Buffer, vk::BufferCopy),
     Fill(vk::Buffer, u64, u64, u32),
@@ -70,6 +94,7 @@ struct State {
     buffers: HashMap<u64, Buffer>,
     cache: reuse::Cache,
     staging: Option<Buffer>,
+    client: Option<Arc<budget::Client>>,
     // Declared last so the Vulkan device and loader outlive all children.
     ctx: Context,
 }
@@ -84,11 +109,26 @@ impl State {
             .checked_sub(required)
             .ok_or("Vulkan allocation count exhausted")?;
         self.cache.trim_to(spare);
-        Buffer::new(&self.ctx, bytes / 4, kind, || {
-            // All previous transfers have completed. Reclaim the high-water
-            // staging allocation too if a new allocation hits memory pressure.
-            let released = self.staging.take().is_some();
-            self.cache.trim_to(0) || released
+        let (raw, charge) = memory::Buffer::new_reserved(
+            &self.ctx,
+            bytes / 4,
+            kind,
+            |size| {
+                self.client
+                    .as_ref()
+                    .map(|client| client.reserve(size))
+                    .transpose()
+            },
+            || {
+                // All previous transfers have completed. Reclaim the high-water
+                // staging allocation too if a new allocation hits memory pressure.
+                let released = self.staging.take().is_some();
+                self.cache.trim_to(0) || released
+            },
+        )?;
+        Ok(Buffer {
+            raw,
+            _charge: charge,
         })
     }
 
@@ -249,6 +289,7 @@ impl Arena {
             buffers: HashMap::new(),
             cache: reuse::Cache::new(),
             staging: None,
+            client: None,
             ctx,
         });
         let device = &state.ctx.device;

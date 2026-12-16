@@ -2,7 +2,7 @@
 //! dispatches. A third, read-only lookup table stays resident across jobs.
 //! No OpenCL or CUDA dependency. The OS Vulkan driver owns the physical ring.
 mod arena;
-pub use arena::{Arena, ReuseStats};
+pub use arena::{Arena, ArenaBudgetStats, BudgetUsage, DeviceBudget, ReuseStats};
 mod calibration;
 pub use calibration::{StreamPlan, StreamProfile, StreamTrial};
 mod commands;

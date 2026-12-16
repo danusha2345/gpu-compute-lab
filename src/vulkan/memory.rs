@@ -17,6 +17,7 @@ pub(super) enum Kind {
 
 enum AllocationError {
     Driver(&'static str, vk::Result),
+    Budget(String),
     Other(String),
 }
 
@@ -36,19 +37,20 @@ fn allocate_with_reclaim<T>(
     let mut result = attempt();
     if matches!(
         &result,
-        Err(Driver(
-            _,
-            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
-                | vk::Result::ERROR_OUT_OF_HOST_MEMORY
-                | vk::Result::ERROR_TOO_MANY_OBJECTS
-        ))
+        Err(Budget(_))
+            | Err(Driver(
+                _,
+                vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                    | vk::Result::ERROR_OUT_OF_HOST_MEMORY
+                    | vk::Result::ERROR_TOO_MANY_OBJECTS
+            ))
     ) && reclaim()
     {
         result = attempt();
     }
     result.map_err(|error| match error {
         Driver(api, code) => format!("{api}: {}", code.as_raw()),
-        Other(message) => message,
+        Budget(message) | Other(message) => message,
     })
 }
 
@@ -197,14 +199,27 @@ impl Buffer {
         kind: Kind,
         reclaim: impl FnOnce() -> bool,
     ) -> Result<Self> {
-        allocate_with_reclaim(|| Self::create(ctx, words, kind), reclaim)
+        Self::new_reserved(ctx, words, kind, |_| Ok(()), reclaim).map(|(buffer, ())| buffer)
     }
 
-    fn create(
+    /// Reserve the exact allocation requirement immediately before allocating
+    /// memory. The guard must outlive the buffer, including on partial failure.
+    pub(super) fn new_reserved<G>(
         ctx: &Context,
         words: usize,
         kind: Kind,
-    ) -> std::result::Result<Self, AllocationError> {
+        reserve: impl Fn(u64) -> Result<G>,
+        reclaim: impl FnOnce() -> bool,
+    ) -> Result<(Self, G)> {
+        allocate_with_reclaim(|| Self::create(ctx, words, kind, &reserve), reclaim)
+    }
+
+    fn create<G>(
+        ctx: &Context,
+        words: usize,
+        kind: Kind,
+        reserve: &impl Fn(u64) -> Result<G>,
+    ) -> std::result::Result<(Self, G), AllocationError> {
         use AllocationError::Driver;
         let mut usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
         let limit = match kind {
@@ -251,6 +266,11 @@ impl Buffer {
             .allocation_size(req.size)
             .memory_type_index(index)
             .push_next(&mut dedicated);
+        // Tuple fields drop in declaration order, even on allocation, bind,
+        // map or flush failure. Return the credit only after vkFreeMemory.
+        let guard = reserve(req.size).map_err(AllocationError::Budget)?;
+        let mut allocation = (out, guard);
+        let out = &mut allocation.0;
         // SAFETY: matching resource, compatible memory type, exact required
         // allocation size. Mappings use host-visible memory exclusively.
         unsafe {
@@ -279,7 +299,7 @@ impl Buffer {
                 out.zero_mapped()?;
             }
         }
-        Ok(out)
+        Ok(allocation)
     }
 
     fn sync(&self, invalidate: bool, offset: u64, bytes: u64) -> Result<()> {

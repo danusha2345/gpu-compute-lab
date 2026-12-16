@@ -194,8 +194,20 @@ $folder = Get-Item -LiteralPath $Directory
 if (!$folder.PSIsContainer) { throw 'Directory must be a folder' }
 if ($Package) {
     $hash = (Get-FileHash -LiteralPath (Join-Path $Package 'lab-vm/gcl_pci.ko')).Hash.ToLowerInvariant()
-    foreach ($tag in 'stream4-1','stream4-2','stream4-3','dma4') {
+    $series = if (Test-Path -LiteralPath (Join-Path $folder.FullName 'vm-stream5-1.log')) { 5 } else { 4 }
+    foreach ($tag in "stream$series-1","stream$series-2","stream$series-3","dma$series") {
         $guest = [IO.File]::ReadAllLines((Join-Path $folder.FullName "vm-$tag.log"))
+        if ($series -eq 5) {
+            foreach ($item in @(
+                'GCL_CONTEXT_TIMEOUT_OK detach=lost blocked=2 preserved=1',
+                'GCL_CONTEXT_STATS shared_reset_timeout resets=0 discarded=0 rejected=2 retained=2 status=-110 inflight=1',
+                'GCL_CONTEXT_QUEUE shared_reset_timeout status=-110 submitted=167 completed=166 depth=8 highwater=4 inflight=1 kicks=47 shadow_bytes=6912',
+                'GCL_CONTEXT_OK peak=8 cancelled=3 discarded=2 survivor=2 reused=1 replay=blocked',
+                'GCL_CONTEXT_STATS shared_reset resets=3 discarded=2 rejected=7 retained=0 status=0 inflight=0',
+                'GCL_CONTEXT_QUEUE shared_reset status=0 submitted=177 completed=177 depth=8 highwater=4 inflight=0 kicks=57 shadow_bytes=6912')) {
+                if (@($guest | Where-Object { $_ -ceq $item }).Count -ne 1) { throw "Reset $tag mismatch for $item" }
+            }
+        }
         foreach ($marker in @("GCL_MODULE $hash  /gcl_pci.ko",
             'GCL_SHARED_TIMEOUT_OK clients=2 frozen=1 preserved=1',
             'GCL_SHARED_QUEUE shared_timeout status=-110 submitted=167 completed=166 depth=8 highwater=4 inflight=1 kicks=47 shadow_bytes=6912',

@@ -121,6 +121,12 @@ try {
         $log -notmatch '(?m)^GCL_SHARED_OK peak=8 processes=2 uploads=41 leases=9 released=8 closed=1\r?$' -or
         $log -notmatch '(?m)^GCL_SHARED_QUEUE shared_timeout status=-110 submitted=167 completed=166 depth=8 highwater=4 inflight=1 kicks=47 shadow_bytes=6912\r?$' -or
         $log -notmatch '(?m)^GCL_SHARED_QUEUE shared_clients status=0 submitted=237 completed=237 depth=8 highwater=4 inflight=0 kicks=117 shadow_bytes=6912\r?$' -or
+        $log -notmatch '(?m)^GCL_CONTEXT_TIMEOUT_OK detach=lost blocked=2 preserved=1\r?$' -or
+        $log -notmatch '(?m)^GCL_CONTEXT_OK peak=8 cancelled=3 discarded=2 survivor=2 reused=1 replay=blocked\r?$' -or
+        $log -notmatch '(?m)^GCL_CONTEXT_QUEUE shared_reset_timeout status=-110 submitted=167 completed=166 depth=8 highwater=4 inflight=1 kicks=47 shadow_bytes=6912\r?$' -or
+        $log -notmatch '(?m)^GCL_CONTEXT_QUEUE shared_reset status=0 submitted=177 completed=177 depth=8 highwater=4 inflight=0 kicks=57 shadow_bytes=6912\r?$' -or
+        $log -notmatch '(?m)^GCL_CONTEXT_STATS shared_reset_timeout resets=0 discarded=0 rejected=2 retained=2 status=-110 inflight=1\r?$' -or
+        $log -notmatch '(?m)^GCL_CONTEXT_STATS shared_reset resets=3 discarded=2 rejected=7 retained=0 status=0 inflight=0\r?$' -or
         $log -notmatch '(?m)^GCL_SMOKE_PASS\r?$') {
         throw "Guest test failed (QEMU exit $($p.ExitCode))"
     }

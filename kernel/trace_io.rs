@@ -77,6 +77,22 @@ pub unsafe extern "C" fn gcl_trace_io(
                 return Err(EIO);
             }
         }
+        if header[0] == trace::RESET {
+            if !shared || len != trace::BYTES {
+                return Err(trace::INVALID);
+            }
+            if header != trace::reset(*out)? || out[12] > fence || out[13] != token {
+                return Err(trace::STALE);
+            }
+            let receipt = trace::reset_receipt(header, token, fence)?;
+            if token != 0 {
+                info[9] = 2;
+                retained::cancel(&mut Port(ctx), fence, token, index, inject)?;
+            }
+            *out = receipt;
+            info[9] = 4; // Terminal reset. C wipes backing before freeing its slot.
+            return Ok(());
+        }
         if header[0] == trace::RELEASE {
             if len != trace::BYTES {
                 return Err(trace::INVALID);

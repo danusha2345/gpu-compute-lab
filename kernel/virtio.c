@@ -36,7 +36,7 @@ extern int gcl_pair_io(void *, void *, const u64 *, u64 *, void *, u64 *, bool);
 static bool inject_timeout;
 static bool inject_user_timeout;
 module_param(inject_user_timeout, bool, 0444);
-MODULE_PARM_DESC(inject_user_timeout, "Lab test: leave the second stream upload outstanding");
+MODULE_PARM_DESC(inject_user_timeout, "Lab test: lose completion of a repeated upload or shared cancellation detach");
 module_param(immediate, bool, 0444);
 module_param(inject_timeout, bool, 0444);
 MODULE_PARM_DESC(immediate, "Lab control: kick after every descriptor");
@@ -68,6 +68,7 @@ struct gcl_vq {
     u64 incarnation; /* Same slot and fences may be reused after rebind. */
     struct gcl_session *owner; /* Exclusive stream lease, guarded by lock. */
     unsigned long shared; /* Occupied backing pages. Mutually exclusive with owner. */
+    u64 resets, reset_discarded, reset_errors;
     u64 key; /* Stable total order for any two functions, independent of probe order. */
     char name[40];
     bool live, inject;
@@ -329,7 +330,7 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
     struct gcl_session *s = file->private_data;
     struct gcl_vq *q = s->q;
     u64 before;
-    bool v5, join, ended = false;
+    bool v5, join, reset, ended = false;
     u32 lease;
     void *request;
     int rc;
@@ -349,6 +350,7 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
     mutex_lock(&q->lock);
     lease = s->lease;
     join = !s->traced && !memcmp(request, "GCL5SHR", 8);
+    reset = !memcmp(request, "GCL5RST", 8);
     if (join)
         lease = 1 + find_first_zero_bit(&q->shared, GCL_DEPTH);
     if (!q->live)
@@ -357,7 +359,7 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
         rc = q->status;
     else if (s->ended)
         rc = -EPIPE;
-    else if (s->pending || (q->owner && q->owner != s))
+    else if ((s->pending && !(reset && lease)) || (q->owner && q->owner != s))
         rc = -EBUSY;
     else if ((s->traced && !v5) || (v5 && len < sizeof(s->trace)))
         rc = -EINVAL;
@@ -377,7 +379,9 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
 
             rc = gcl_trace_io(q, request, len, info, s->trace,
                               q->inject, lease);
-            ended = info[9] == 3;
+            ended = info[9] == 3 || info[9] == 4;
+            if (!rc && reset && (!lease || info[9] != 4))
+                rc = -EIO;
             if (rc && info[9] == 2)
                 q->status = rc;
         } else {
@@ -399,7 +403,7 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
                 s->ended = ended;
                 s->stream[0] = ended ? 0 : h[13];
                 if (ended)
-                    gcl_log_lease(s, "release", h[13], before);
+                    gcl_log_lease(s, reset ? "cancel" : "release", h[13], before);
                 else if (h[1])
                     pr_info("GCL_KERNEL_TRACE session=%llu device=%llu slot=%llu seq=%llu job=%llu gen=%llu range=%llu attempt=%llu worker=%llu digest=%016llx first=%llu last=%llu token=%llu\n",
                             h[2], h[3], h[4], h[1], h[5], h[6], h[7], h[8],
@@ -408,6 +412,14 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
             /* Reserve only after Rust validates the greeting. */
             if (lease) {
                 if (ended) {
+                    if (reset) {
+                        /* The final fence retired under this lock. A pending
+                         * receipt (including a partial read) is replaced only
+                         * after successful teardown. No fd can reacquire it. */
+                        memzero_explicit(page_address(q->pool[lease - 1]), PAGE_SIZE);
+                        q->resets++;
+                        q->reset_discarded += s->pending;
+                    }
                     __clear_bit(lease - 1, &q->shared);
                     s->lease = 0;
                 } else if (join) {
@@ -426,6 +438,8 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
             s->pos = 0;
         }
     }
+    if (reset && rc)
+        q->reset_errors++;
     mutex_unlock(&q->lock);
     mutex_unlock(&s->lock);
     kfree(request);
@@ -486,6 +500,10 @@ static void gcl_vq_release(struct virtio_device *vdev)
 
     mutex_lock(&q->lock);
     q->live = false;
+    if (q->resets || q->reset_errors)
+        pr_info("GCL_CONTEXT_STATS resets=%llu discarded=%llu rejected=%llu retained=%u status=%d inflight=%u\n",
+                q->resets, q->reset_discarded, q->reset_errors, (unsigned int)hweight_long(q->shared),
+                q->status, q->inflight);
     if (q->control) {
         virtio_reset_device(vdev);
         while (virtqueue_detach_unused_buf(q->control))

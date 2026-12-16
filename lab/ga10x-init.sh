@@ -5,11 +5,12 @@ export PATH=/bin
 busybox mount -t devtmpfs devtmpfs /dev || exit 2
 exec </dev/console >/dev/console 2>&1
 fail() {
-    echo "GCL_RADIX_FAIL $*"
+    echo "$failure $*"
     busybox dmesg | busybox tail -n 24
     busybox poweroff -f
     exit 1
 }
+failure=GCL_RADIX_FAIL
 busybox mount -t sysfs sysfs /sys || fail sysfs
 busybox mount -t proc proc /proc || fail proc
 dev=/sys/bus/pci/devices/0000:00:05.0
@@ -19,6 +20,27 @@ echo "GCL_MODULE $(busybox sha256sum /gcl_pci.ko)"
 for mod in virtio virtio_ring virtio_pci_legacy_dev virtio_pci_modern_dev virtio_pci; do
     busybox insmod "/$mod.ko" || fail "$mod"
 done
+if busybox grep -qw 'gcl_session=1' /proc/cmdline; then
+    failure=GCL_BOOT_FAIL
+    [ ! -L "$dev/driver" ] || fail unexpected-owner
+    busybox dmesg -c >/dev/null || fail log-clear
+    busybox insmod /gcl_pci.ko lab=1 edu=1 boot_lab=1 || fail session-load
+    [ "$(busybox readlink -f "$dev/driver")" = /sys/bus/pci/drivers/gcl_edu ] || fail session-binding
+    records=$(busybox dmesg | busybox sed -n 's/^.*\(GCL_BOOT .*\)$/\1/p')
+    printf '%s\n' "$records"
+    busybox rmmod gcl_pci || fail session-unload
+    [ ! -L "$dev/driver" ] && [ ! -d /sys/module/gcl_pci ] &&
+        [ ! -e /dev/gcl-dma ] && [ ! -e "$dev/gcl_dma" ] || fail session-lingering
+    log=$(busybox dmesg) || fail session-log
+    if printf '%s\n' "$log" | busybox grep -Eq 'BUG:|WARNING:|Oops:|Kernel panic|Call Trace:|general protection fault|GCL_EDU_DRAIN_FAILED'; then
+        fail session-kernel
+    fi
+    [ "$(printf '%s\n' "$records" | busybox grep -c '^GCL_BOOT ')" = 10 ] &&
+        [ "$(printf '%s\n' "$log" | busybox grep -c 'GCL_BOOT')" = 10 ] || fail session-count
+    echo GCL_BOOT_PASS
+    busybox poweroff -f
+    exit 0
+fi
 check() {
     mode=$1
     shift

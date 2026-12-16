@@ -1,0 +1,48 @@
+#requires -Version 5.1
+# Both QEMU and the archived transcript use the same ordered checks.
+[CmdletBinding(DefaultParameterSetName='Archive')]
+param(
+    [Parameter(Mandatory,ParameterSetName='Archive')] [string] $Directory,
+    [Parameter(ParameterSetName='Archive')] [ValidateRange(1,3)] [int] $Run = 1,
+    [Parameter(Mandatory,ParameterSetName='Live')] [string] $LiveLog,
+    [Parameter(Mandatory)] [string] $Module
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$hash = (Get-FileHash -LiteralPath $Module -Algorithm SHA256).Hash.ToLowerInvariant()
+$archive = $PSCmdlet.ParameterSetName -eq 'Archive'
+if ($archive) {
+    $file = if ($Run -eq 1) { 'vm-session9.log' } else { "vm-session9-$Run.log" }
+    $LiveLog = Get-Content -Raw -LiteralPath (Join-Path $Directory $file)
+}
+if (!$LiveLog -or $LiveLog -match 'BUG:|WARNING:|Oops:|Kernel panic|Call Trace:|general protection fault|GCL_[A-Z_]*FAIL') {
+    throw 'Missing boot transcript or guest failure'
+}
+
+# Match whole lines, including spacing. A duplicated, prefixed or reordered
+# marker must not turn into a successful trace when other output is removed.
+$actual = if ($archive) {
+    $LiveLog.TrimEnd([char[]]"`r`n") -split '\r?\n'
+} else {
+    $LiveLog -split '\r?\n' | Where-Object { $_ -cmatch 'GCL_' }
+}
+$actual = @($actual)
+$faults = 1, 2, 3, 4, 5, 6, 7, 8, 0, 0
+$status = -12, -12, -12, -22, -110, -74, -110, -116, 0, 0
+$pages = 24, 9309, 9316, 9495, 9495, 9495, 9495, 9495, 9495, 9495
+$commands = 0, 0, 0, 0, 1, 82, 86, 86, 92, 92
+$expected = @(
+    "GCL_MODULE $hash  /gcl_pci.ko"
+    for ($i = 0; $i -lt $faults.Count; $i++) {
+        'GCL_BOOT epoch={0} fault={1} rc={2} pages={3} released={3} commands={4} irq={4} quarantine=0' -f
+            ($i + 1), $faults[$i], $status[$i], $pages[$i], $commands[$i]
+    }
+    'GCL_BOOT_PASS'
+)
+if ($actual.Count -ne $expected.Count) { throw "Unexpected marker count $($actual.Count)" }
+for ($i = 0; $i -lt $expected.Count; $i++) {
+    if (![string]::Equals($actual[$i], $expected[$i], [StringComparison]::Ordinal)) {
+        throw "Unexpected boot marker $($i + 1), expected $($expected[$i])"
+    }
+}
+if ($archive) { "PASS boot_session run=$Run epochs=10 faults=8 successful=2 quarantine=0" }

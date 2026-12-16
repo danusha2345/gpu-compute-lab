@@ -11,7 +11,7 @@ const QUEUE: usize = 64 * PAGE;
 const ENTRIES: usize = 1 + 2 * QUEUE / PAGE;
 pub(super) const CMD: usize = SHARED + PAGE;
 pub(super) const MSG: usize = CMD + QUEUE;
-pub(super) const BYTES: usize = MSG + QUEUE;
+pub(crate) const BYTES: usize = MSG + QUEUE;
 pub(super) const WRITE: usize = 16;
 pub(super) const READ: usize = 32;
 

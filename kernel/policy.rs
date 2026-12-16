@@ -1,6 +1,7 @@
 //! Freestanding PCI admission and resource policy shared with host tests.
 #![cfg_attr(not(test), no_std)]
 
+mod bootstrap;
 mod edu;
 mod ga10x;
 mod gpfifo;

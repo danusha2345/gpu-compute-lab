@@ -3,7 +3,7 @@
 #[path = "gsp_lab.rs"]
 mod lab;
 #[path = "gsp_libos.rs"]
-mod libos;
+pub(crate) mod libos;
 #[path = "gsp_packet.rs"]
 pub(crate) mod packet;
 #[cfg(test)]

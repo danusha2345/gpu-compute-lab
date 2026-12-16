@@ -21,6 +21,9 @@
 #define RUN 0x98
 #define IRQ_DMA 0x100
 
+static bool boot_lab;
+module_param(boot_lab, bool, 0444);
+MODULE_PARM_DESC(boot_lab, "EDU guest only: integrated image and queue lifetime");
 static unsigned int gsp_lab;
 module_param(gsp_lab, uint, 0444);
 MODULE_PARM_DESC(gsp_lab, "EDU guest only: 1 exchange, 2 checksum fault, 3 late reply");
@@ -49,7 +52,7 @@ struct edu_device {
     atomic_t irqs;
     u64 issued, verified;
     int status;
-    bool live;
+    bool live, lost_wait;
 };
 struct edu_file {
     struct edu_device *device;
@@ -91,7 +94,7 @@ int gcl_edu_transfer(void *ctx, u64 src, u64 dst, u64 bytes, u32 cmd)
     dma_wmb();
     writel(cmd, d->bar + RUN);
     readl(d->bar + RUN);
-    if (edu_timeout || !wait_for_completion_timeout(&d->done, msecs_to_jiffies(1500)))
+    if (edu_timeout || d->lost_wait || !wait_for_completion_timeout(&d->done, msecs_to_jiffies(1500)))
         return -ETIMEDOUT;
     if ((readl(d->bar + RUN) & 1) || (u64)atomic_read(&d->irqs) != d->issued)
         return -EIO;
@@ -150,6 +153,7 @@ static int edu_check_page(struct edu_device *d, dma_addr_t src, const void *expe
 
 struct edu_bus {
     struct edu_device *device;
+    bool corrupt;
     u8 *cpu;
     dma_addr_t dma;
 };
@@ -216,7 +220,7 @@ int gcl_gsp_copy(void *ctx, size_t off, u8 *data, bool write)
     }
     if (write) {
         memcpy(d->tx.cpu + GUARD, data, BLOCK);
-        if (gsp_lab == 2)
+        if (b->corrupt)
             d->tx.cpu[GUARD + 80] ^= 1;
         rc = gcl_edu_transfer(d, d->tx.dma + GUARD, 0x40000, BLOCK, 5);
         if (!rc)
@@ -232,111 +236,89 @@ int gcl_gsp_copy(void *ctx, size_t off, u8 *data, bool write)
     return rc;
 }
 
-static int edu_gsp(struct pci_dev *p, struct edu_device *d, bool *quarantine)
-{
-    static const unsigned int headers[] = { 0, 1, 17, 33, 49, 50, 51, 115 };
-    struct edu_bus b = { .device = d };
-    u8 *scratch;
-    unsigned int i;
-    u32 cmd;
-    int rc = -ENOMEM;
-
-    scratch = kvzalloc(GSP_SCRATCH, GFP_KERNEL);
-    if (!scratch)
-        return rc;
-    b.cpu = dma_alloc_coherent(&p->dev, GSP_BYTES, &b.dma, GFP_KERNEL);
-    if (!b.cpu) {
-        kvfree(scratch);
-        return rc;
-    }
-    rc = gcl_gsp_init(b.cpu, GSP_BYTES, b.dma, DMA_BIT_MASK(32));
-    if (rc)
-        goto drain;
-    if (gsp_lab == 1) {
-        for (i = 0; i < ARRAY_SIZE(headers); i++) {
-            size_t off = headers[i] * BLOCK;
-
-            rc = edu_check_page(d, b.dma + off, b.cpu + off);
-            if (rc)
-                goto drain;
-        }
-    }
-    /* The test endpoint, in its role as firmware, advertises SWAP_RX.
-     * Both matching headers are private to this guest, initially empty. */
-    memcpy(b.cpu + GSP_MSG, b.cpu + GSP_CMD, 32);
-    dma_wmb();
-    rc = gcl_gsp_lab(&b, gsp_lab, scratch, GSP_SCRATCH);
-drain:
-    if (d->issued && readl_poll_timeout(d->bar + RUN, cmd, !(cmd & 1), 500, 2000000)) {
-        *quarantine = true;
-        rc = -EBUSY;
-    } else {
-        dma_free_coherent(&p->dev, GSP_BYTES, b.cpu, b.dma);
-    }
-    kvfree(scratch);
-    dev_info(&p->dev, "GCL_GSP mode=%u rc=%d pages=%u released=%u commands=%llu irq=%d quarantine=%u\n",
-             gsp_lab, rc, GSP_PAGES, *quarantine ? 0 : GSP_PAGES, d->issued,
-             atomic_read(&d->irqs), *quarantine);
-    return rc;
-}
-
-static int edu_radix(struct pci_dev *p, struct edu_device *d, bool *quarantine)
-{
-    static const unsigned int samples[] = { 0, 511, 512, RX_IMAGE - 1 };
-    struct gcl_radix_workspace *w;
+/* One owner per EDU PCI function. The cold image, staging and queue
+ * allocations remain live together until Rust has confirmed an idle bus.
+ * Only the two small command bounce buffers belong to the outer probe. */
+struct edu_boot {
+    struct pci_dev *pdev;
+    struct edu_device *d;
+    struct edu_bus bus;
     const struct firmware *fw, *loader;
+    struct gcl_radix_workspace *w;
     struct gcl_wpr_request *req;
-    dma_addr_t stage_dma = 0;
-    u8 *stage = NULL;
-    u64 first_reserved;
-    unsigned int n = 0, i, released = 0;
     void **cpu;
+    u8 *stage, *scratch;
+    dma_addr_t stage_dma;
     size_t offset;
-    u32 cmd;
-    int rc = gcl_ga10x_reference(&p->dev, &fw, &loader);
+    unsigned int n, pages, released;
+    u64 first_reserved, before;
+    bool quarantine;
+};
 
-    if (rc) {
-        dev_info(&p->dev, "GCL_RADIX_REJECT rc=%d allocated=0\n", rc);
+extern int gcl_boot_lab(void *);
+extern int gcl_ga10x_link(struct gcl_radix_workspace *, u64, u64, u64, const __le64 *);
+extern int gcl_gsp_exchange(void *, u8 *, size_t, u64, u32);
+
+static int edu_image(struct edu_boot *s, bool partial)
+{
+    int rc = gcl_ga10x_reference(&s->pdev->dev, &s->fw, &s->loader);
+
+    if (rc)
         return rc;
-    }
-    rc = -ENOMEM;
-    w = kvzalloc(sizeof(*w), GFP_KERNEL);
-    cpu = kvcalloc(RX_TOTAL, sizeof(*cpu), GFP_KERNEL);
-    req = kvzalloc(sizeof(*req), GFP_KERNEL);
-    if (!w || !cpu || !req)
-        goto out;
-    for (; n < RX_TOTAL; n++) {
+    s->w = kvzalloc(sizeof(*s->w), GFP_KERNEL);
+    s->cpu = kvcalloc(RX_TOTAL, sizeof(*s->cpu), GFP_KERNEL);
+    s->req = kvzalloc(sizeof(*s->req), GFP_KERNEL);
+    if (!s->w || !s->cpu || !s->req)
+        return -ENOMEM;
+    for (; s->n < RX_TOTAL; s->n++) {
         dma_addr_t addr;
 
-        if (radix_partial && n == RX_TABLES + 3)
-            goto out;
-        cpu[n] = dma_alloc_coherent(&p->dev, BLOCK, &addr, GFP_KERNEL);
-        if (!cpu[n])
-            goto out;
-        w->dma[n] = addr;
+        if (partial && s->n == RX_TABLES + 3)
+            return -ENOMEM;
+        s->cpu[s->n] = dma_alloc_coherent(&s->pdev->dev, BLOCK, &addr, GFP_KERNEL);
+        if (!s->cpu[s->n])
+            return -ENOMEM;
+        s->w->dma[s->n] = addr;
+        s->pages++;
     }
-    stage = dma_alloc_coherent(&p->dev, GCL_STAGE_PAGES * BLOCK, &stage_dma, GFP_KERNEL);
+    return 0;
+}
+
+static int edu_stage(struct edu_boot *s)
+{
+    struct gcl_radix_workspace *w = s->w;
+    const struct firmware *fw = s->fw, *loader = s->loader;
+    struct gcl_wpr_request *req = s->req;
+    void **cpu = s->cpu;
+    size_t offset;
+    unsigned int i;
+    u64 first_reserved;
+    int rc;
+    u8 *stage = dma_alloc_coherent(&s->pdev->dev, GCL_STAGE_PAGES * BLOCK,
+                                   &s->stage_dma, GFP_KERNEL);
     if (!stage)
-        goto out;
+        return -ENOMEM;
+    s->stage = stage;
+    s->pages += GCL_STAGE_PAGES;
     rc = -EINVAL;
     offset = gcl_ga10x_radix(fw->data, fw->size, w, sizeof(*w), DMA_BIT_MASK(32));
     if (!offset || fw->size < RX_IMAGE * BLOCK || offset > fw->size - RX_IMAGE * BLOCK)
-        goto out;
+        return rc;
     /* Guest fixture only. A physical adapter needs measured VRAM and VGA
      * bounds. Never infer these from BAR length or a host GPU model. */
     req->fb = 24ULL << 30;
     req->vga_start = req->fb - SZ_1M;
-    req->staging = stage_dma;
+    req->staging = s->stage_dma;
     req->mask = DMA_BIT_MASK(32);
     first_reserved = gcl_ga10x_wpr(w, req, loader->data, loader->size);
     if (first_reserved != 0x5f5800000ULL || w->signature > fw->size - BLOCK ||
         loader->size != 108 + 5 * BLOCK ||
         le64_to_cpu(req->metadata[2]) != w->dma[0] ||
-        le64_to_cpu(req->metadata[4]) != stage_dma ||
-        le64_to_cpu(req->metadata[9]) != stage_dma + 5 * BLOCK ||
+        le64_to_cpu(req->metadata[4]) != s->stage_dma ||
+        le64_to_cpu(req->metadata[9]) != s->stage_dma + 5 * BLOCK ||
         le64_to_cpu(req->metadata[16]) != 127 * SZ_1M ||
         le64_to_cpu(req->metadata[31]))
-        goto out;
+        return rc;
     memcpy(stage, loader->data + 108, 5 * BLOCK);
     memcpy(stage + 5 * BLOCK, fw->data + w->signature, BLOCK);
     memcpy(stage + 6 * BLOCK, req->metadata, BLOCK);
@@ -349,7 +331,7 @@ static int edu_radix(struct pci_dev *p, struct edu_device *d, bool *quarantine)
     /* Independent full traversal before the first submission. */
     rc = -EILSEQ;
     if (le64_to_cpup(cpu[0]) != w->dma[1])
-        goto out;
+        return rc;
     for (i = 0; i < RX_IMAGE; i++) {
         unsigned int leaf = 2 + i / 512;
         const __le64 *directory = cpu[1], *entries = cpu[leaf];
@@ -357,12 +339,28 @@ static int edu_radix(struct pci_dev *p, struct edu_device *d, bool *quarantine)
         if (le64_to_cpu(directory[i / 512]) != w->dma[leaf] ||
             le64_to_cpu(entries[i % 512]) != w->dma[RX_TABLES + i] ||
             memcmp(cpu[RX_TABLES + i], fw->data + offset + i * BLOCK, BLOCK))
-            goto out;
+            return rc;
     }
+    s->offset = offset;
+    s->first_reserved = first_reserved;
+    return 0;
+}
+
+static int edu_image_readback(struct edu_boot *s)
+{
+    static const unsigned int samples[] = { 0, 511, 512, RX_IMAGE - 1 };
+    struct edu_device *d = s->d;
+    struct gcl_radix_workspace *w = s->w;
+    const struct firmware *fw = s->fw, *loader = s->loader;
+    struct gcl_wpr_request *req = s->req;
+    size_t offset = s->offset;
+    unsigned int i;
+    int rc;
+
     for (i = 0; i < RX_TABLES; i++) {
         rc = edu_check_page(d, w->dma[i], w->tables[i]);
         if (rc)
-            goto out;
+            return rc;
     }
     for (i = 0; i < ARRAY_SIZE(samples); i++) {
         unsigned int page = samples[i];
@@ -370,7 +368,7 @@ static int edu_radix(struct pci_dev *p, struct edu_device *d, bool *quarantine)
         rc = edu_check_page(d, w->dma[RX_TABLES + page],
                             fw->data + offset + page * BLOCK);
         if (rc)
-            goto out;
+            return rc;
     }
     for (i = 0; i < GCL_STAGE_PAGES; i++) {
         const void *expected;
@@ -381,39 +379,282 @@ static int edu_radix(struct pci_dev *p, struct edu_device *d, bool *quarantine)
             expected = fw->data + w->signature;
         else
             expected = req->metadata;
-        rc = edu_check_page(d, stage_dma + i * BLOCK, expected);
+        rc = edu_check_page(d, s->stage_dma + i * BLOCK, expected);
         if (rc)
-            goto out;
+            return rc;
     }
-    dev_info(&p->dev, "GCL_RADIX_WPR fixture_mib=%llu reserved_mib=%llu heap_mib=%llu boot=20480 signature=4096 metadata=256 verified=0\n",
-             req->fb >> 20, (req->fb - first_reserved) >> 20,
-             le64_to_cpu(req->metadata[16]) >> 20);
-    dev_info(&p->dev, "GCL_RADIX_OK digest=4 offset=%zu pages=%u cpu_bytes=%u dma_tables=%u dma_data=%zu irq=%d gsp_started=0\n",
-             offset, RX_IMAGE, RX_IMAGE * BLOCK, RX_TABLES, ARRAY_SIZE(samples),
-             atomic_read(&d->irqs));
-out:
-    /* A timed-out controller may still own a coherent page. Drain before
-     * releasing any of the pages, including the common TX/RX buffers. */
-    if (d->issued && readl_poll_timeout(d->bar + RUN, cmd, !(cmd & 1), 500, 2000000)) {
+    return 0;
+}
+
+static int edu_queues(struct edu_boot *s)
+{
+    struct edu_bus *b = &s->bus;
+
+    s->scratch = kvzalloc(GSP_SCRATCH, GFP_KERNEL);
+    if (!s->scratch)
+        return -ENOMEM;
+    b->device = s->d;
+    b->cpu = dma_alloc_coherent(&s->pdev->dev, GSP_BYTES, &b->dma, GFP_KERNEL);
+    if (!b->cpu)
+        return -ENOMEM;
+    s->pages += GSP_PAGES;
+    return gcl_gsp_init(b->cpu, GSP_BYTES, b->dma, DMA_BIT_MASK(32));
+}
+
+static int edu_queue_readback(struct edu_boot *s)
+{
+    static const unsigned int headers[] = { 0, 1, 17, 33, 49, 50, 51, 115 };
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(headers); i++) {
+        size_t off = headers[i] * BLOCK;
+        int rc = edu_check_page(s->d, s->bus.dma + off, s->bus.cpu + off);
+
+        if (rc)
+            return rc;
+    }
+    return 0;
+}
+
+/* This fixture supplies the peer header only after verifying cold MSG. */
+static void edu_peer_ready(struct edu_bus *b)
+{
+    memcpy(b->cpu + GSP_MSG, b->cpu + GSP_CMD, 32);
+    dma_wmb();
+}
+
+static int edu_link(struct edu_boot *s, bool overlap)
+{
+    /* Deliberately alias only a validation input. Descriptors used for
+     * transfer and release always retain the original kernel DMA addresses. */
+    u64 queues = overlap ? s->stage_dma + 6 * BLOCK : s->bus.dma;
+
+    if (s->pages != RX_TOTAL + GCL_STAGE_PAGES + GSP_PAGES ||
+        memcmp(s->stage + 6 * BLOCK, s->req->metadata, BLOCK))
+        return -EINVAL;
+    return gcl_ga10x_link(s->w, s->stage_dma, queues, DMA_BIT_MASK(32),
+                          s->req->metadata);
+}
+
+static int edu_recheck(struct edu_boot *s)
+{
+    int rc = edu_link(s, false);
+
+    /* Keep all three mappings accessible after the synthetic reply. */
+    if (!rc)
+        rc = edu_check_page(s->d, s->w->dma[0], s->w->tables[0]);
+    if (!rc)
+        rc = edu_check_page(s->d, s->stage_dma + 6 * BLOCK, s->req->metadata);
+    if (!rc)
+        rc = edu_check_page(s->d, s->bus.dma, s->bus.cpu);
+    return rc;
+}
+
+/* Stable step values match kernel/bootstrap.rs. No callbacks from a
+ * physical profile and no userspace-controlled steps or DMA addresses. */
+enum boot_step {
+    BOOT_IMAGE = 1, BOOT_STAGING, BOOT_QUEUES, BOOT_LINK,
+    BOOT_READBACK, BOOT_HANDSHAKE, BOOT_RECHECK,
+};
+
+int gcl_boot_step(void *ctx, u32 step, u64 epoch, u32 fault)
+{
+    struct edu_boot *s = ctx;
+    struct edu_device *d = s->d;
+    u32 mode;
+    int rc;
+
+    switch (step) {
+    case BOOT_IMAGE:
+        if (s->pages != s->released || s->quarantine)
+            return -EBUSY;
+        s->before = d->issued;
+        s->pages = s->released = 0;
+        return edu_image(s, fault == 1);
+    case BOOT_STAGING:
+        return fault == 2 ? -ENOMEM : edu_stage(s);
+    case BOOT_QUEUES:
+        return fault == 3 ? -ENOMEM : edu_queues(s);
+    case BOOT_LINK:
+        return edu_link(s, fault == 4);
+    case BOOT_READBACK:
+        dma_wmb();
+        d->lost_wait = fault == 5;
+        rc = edu_image_readback(s);
+        d->lost_wait = false;
+        return rc ? rc : edu_queue_readback(s);
+    case BOOT_HANDSHAKE:
+        edu_peer_ready(&s->bus);
+        mode = fault >= 6 ? fault - 5 : 0;
+        s->bus.corrupt = mode == 1;
+        return gcl_gsp_exchange(&s->bus, s->scratch, GSP_SCRATCH, epoch, mode);
+    case BOOT_RECHECK:
+        return edu_recheck(s);
+    default:
+        return -EINVAL;
+    }
+}
+
+/* After a lost wait the RUN bit can clear before the pending interrupt
+ * reaches us. Do not let a completion from this generation wake the next. */
+int gcl_boot_drain(void *ctx)
+{
+    struct edu_boot *s = ctx;
+    struct edu_device *d = s->d;
+    u32 cmd;
+
+    if (d->issued == s->before)
+        return 0;
+    if (readl_poll_timeout(d->bar + RUN, cmd, !(cmd & 1), 500, 2000000))
+        goto retain;
+    if (atomic_read(&d->irqs) != d->issued &&
+        !wait_for_completion_timeout(&d->done, msecs_to_jiffies(1500)))
+        goto retain;
+    synchronize_irq(pci_irq_vector(s->pdev, 0));
+    if ((readl(d->bar + RUN) & 1) || atomic_read(&d->irqs) != d->issued)
+        goto retain;
+    dma_rmb();
+    return 0;
+retain:
+    s->quarantine = true;
+    dev_err(&s->pdev->dev, "GCL_EDU_DRAIN_FAILED pages quarantined\n");
+    return -EBUSY;
+}
+
+static void edu_private_release(struct edu_boot *s)
+{
+    kvfree(s->scratch);
+    kvfree(s->req);
+    kvfree(s->cpu);
+    kvfree(s->w);
+    release_firmware(s->loader);
+    release_firmware(s->fw);
+    s->scratch = NULL;
+    s->req = NULL;
+    s->cpu = NULL;
+    s->w = NULL;
+    s->loader = NULL;
+    s->fw = NULL;
+}
+
+void gcl_boot_release(void *ctx, u32 step)
+{
+    struct edu_boot *s = ctx;
+    struct device *dev = &s->pdev->dev;
+
+    if (s->quarantine)
+        return;
+    switch (step) {
+    case BOOT_QUEUES:
+        if (s->bus.cpu) {
+            dma_free_coherent(dev, GSP_BYTES, s->bus.cpu, s->bus.dma);
+            s->released += GSP_PAGES;
+        }
+        s->bus = (struct edu_bus){};
+        kvfree(s->scratch);
+        s->scratch = NULL;
+        break;
+    case BOOT_STAGING:
+        if (s->stage) {
+            dma_free_coherent(dev, GCL_STAGE_PAGES * BLOCK, s->stage, s->stage_dma);
+            s->released += GCL_STAGE_PAGES;
+        }
+        s->stage = NULL;
+        s->stage_dma = 0;
+        break;
+    case BOOT_IMAGE:
+        while (s->n) {
+            unsigned int i = --s->n;
+
+            dma_free_coherent(dev, BLOCK, s->cpu[i], s->w->dma[i]);
+            s->released++;
+        }
+        edu_private_release(s);
+        break;
+    }
+}
+
+int gcl_boot_report(void *ctx, u64 epoch, u32 fault, int rc, u32 retained)
+{
+    struct edu_boot *s = ctx;
+    u64 commands = s->d->issued - s->before;
+    u64 irqs = (u64)atomic_read(&s->d->irqs) - s->before;
+
+    dev_info(&s->pdev->dev, "GCL_BOOT epoch=%llu fault=%u rc=%d pages=%u released=%u commands=%llu irq=%llu quarantine=%u\n",
+             epoch, fault, rc, s->pages, s->released, commands, irqs, s->quarantine);
+    if (retained || s->quarantine || s->pages != s->released ||
+        commands != irqs || s->stage || s->bus.cpu || s->n || s->cpu ||
+        s->w || s->scratch || s->fw || s->loader || s->req)
+        return -EIO;
+    return 0;
+}
+
+static int edu_boot_lab(struct pci_dev *p, struct edu_device *d, bool *quarantine)
+{
+    struct edu_boot s = { .pdev = p, .d = d };
+    int rc = gcl_boot_lab(&s);
+
+    *quarantine = s.quarantine;
+    if (s.quarantine)
+        edu_private_release(&s); /* CPU only. No DMA allocation may be recycled. */
+    return rc;
+}
+
+static int edu_gsp(struct pci_dev *p, struct edu_device *d, bool *quarantine)
+{
+    struct edu_boot s = { .pdev = p, .d = d };
+    int rc = edu_queues(&s);
+
+    if (!rc && gsp_lab == 1)
+        rc = edu_queue_readback(&s);
+    if (!rc) {
+        edu_peer_ready(&s.bus);
+        s.bus.corrupt = gsp_lab == 2;
+        rc = gcl_gsp_lab(&s.bus, gsp_lab, s.scratch, GSP_SCRATCH);
+    }
+    if (gcl_boot_drain(&s)) {
         *quarantine = true;
         rc = -EBUSY;
+        edu_private_release(&s);
     } else {
-        if (stage)
-            dma_free_coherent(&p->dev, GCL_STAGE_PAGES * BLOCK, stage, stage_dma);
-        for (; released < n; released++) {
-            i = n - released - 1;
-            dma_free_coherent(&p->dev, BLOCK, cpu[i], w->dma[i]);
-        }
+        gcl_boot_release(&s, BOOT_QUEUES);
+    }
+    dev_info(&p->dev, "GCL_GSP mode=%u rc=%d pages=%u released=%u commands=%llu irq=%d quarantine=%u\n",
+             gsp_lab, rc, s.pages, s.released, d->issued,
+             atomic_read(&d->irqs), *quarantine);
+    return rc;
+}
+
+static int edu_radix(struct pci_dev *p, struct edu_device *d, bool *quarantine)
+{
+    struct edu_boot s = { .pdev = p, .d = d };
+    int rc = edu_image(&s, radix_partial);
+
+    if (rc && !s.fw) {
+        dev_info(&p->dev, "GCL_RADIX_REJECT rc=%d allocated=0\n", rc);
+        return rc;
+    }
+    if (!rc)
+        rc = edu_stage(&s);
+    if (!rc)
+        rc = edu_image_readback(&s);
+    if (!rc) {
+        dev_info(&p->dev, "GCL_RADIX_WPR fixture_mib=%llu reserved_mib=%llu heap_mib=%llu boot=20480 signature=4096 metadata=256 verified=0\n",
+                 s.req->fb >> 20, (s.req->fb - s.first_reserved) >> 20,
+                 le64_to_cpu(s.req->metadata[16]) >> 20);
+        dev_info(&p->dev, "GCL_RADIX_OK digest=4 offset=%zu pages=%u cpu_bytes=%u dma_tables=%u dma_data=4 irq=%d gsp_started=0\n",
+                 s.offset, RX_IMAGE, RX_IMAGE * BLOCK, RX_TABLES, atomic_read(&d->irqs));
+    }
+    if (gcl_boot_drain(&s)) {
+        *quarantine = true;
+        rc = -EBUSY;
+        edu_private_release(&s);
+    } else {
+        gcl_boot_release(&s, BOOT_STAGING);
+        gcl_boot_release(&s, BOOT_IMAGE);
     }
     dev_info(&p->dev, "GCL_RADIX_RELEASE rc=%d allocated=%u released=%u commands=%llu quarantine=%u\n",
-             rc, n + (stage ? GCL_STAGE_PAGES : 0),
-             released + ((stage && !*quarantine) ? GCL_STAGE_PAGES : 0),
-             d->issued, *quarantine);
-    kvfree(req);
-    release_firmware(loader);
-    kvfree(cpu);
-    kvfree(w);
-    release_firmware(fw);
+             rc, s.pages, s.released, d->issued, *quarantine);
     return rc;
 }
 
@@ -583,7 +824,9 @@ static int edu_probe(struct pci_dev *p, const struct pci_device_id *id)
     if (rc)
         goto irq;
     pci_set_master(p);
-    if (gsp_lab)
+    if (boot_lab)
+        rc = edu_boot_lab(p, d, &quarantine);
+    else if (gsp_lab)
         rc = edu_gsp(p, d, &quarantine);
     else if (radix_lab)
         rc = edu_radix(p, d, &quarantine);
@@ -650,6 +893,8 @@ static struct pci_driver edu_driver = {
 
 int gcl_edu_register(void)
 {
+    if (boot_lab && (!edu || gsp_lab || edu_timeout || radix_lab || radix_partial))
+        return -EINVAL;
     if (gsp_lab && (!edu || gsp_lab > 3 || edu_timeout || radix_lab || radix_partial))
         return -EINVAL;
     return edu ? pci_register_driver(&edu_driver) : 0;

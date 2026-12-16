@@ -3,6 +3,8 @@
 //! Input order is root, intermediate, leaves, payload in logical image order.
 //! Entries are little-endian device addresses, never CPU or PFN values.
 
+#[path = "ga10x_link.rs"]
+mod link;
 #[path = "ga10x_wpr.rs"]
 mod wpr;
 

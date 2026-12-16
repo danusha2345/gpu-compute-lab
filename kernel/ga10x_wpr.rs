@@ -30,7 +30,13 @@ fn below(top: u64, size: u64, align: u64) -> Option<u64> {
 
 /// The first 25 words are initialized. Boot count, partition fields, VF
 /// count, padding, verified and the rest of the page must all stay zero.
-fn initial(fb: u64, vga: u64, root: u64, staging: u64, monitor: [u64; 3]) -> Option<[u64; 25]> {
+pub(super) fn initial(
+    fb: u64,
+    vga: u64,
+    root: u64,
+    staging: u64,
+    monitor: [u64; 3],
+) -> Option<[u64; 25]> {
     if fb == 0 || fb > 1 << 48 || (fb | vga) & (PAGE - 1) != 0 {
         return None;
     }

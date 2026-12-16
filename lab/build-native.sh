@@ -25,7 +25,7 @@ headers=${KDIR:-/lib/modules/$(uname -r)/build}
 make -C "$headers" CC="${CC:-gcc-12}" M="$tmp/kernel" modules
 ko=$tmp/kernel/gcl_pci.ko
 readelf -Ws "$ko" >"$tmp/symbols"
-for symbol in gcl_ga10x_wpr gcl_ga10x_radix gcl_gsp_init gcl_gsp_lab gcl_quota_pick; do
+for symbol in gcl_ga10x_wpr gcl_ga10x_radix gcl_gsp_init gcl_gsp_lab gcl_boot_lab gcl_gsp_exchange gcl_ga10x_link gcl_quota_pick; do
     awk -v want="$symbol" '$4=="FUNC" && $5=="GLOBAL" && $7!="UND" && $8==want {found=1} END {exit !found}' "$tmp/symbols"
 done
 readelf -rW "$ko" >"$tmp/relocations"

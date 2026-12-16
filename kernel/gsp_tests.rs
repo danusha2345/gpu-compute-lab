@@ -7,6 +7,7 @@ struct Memory {
     dma_pages: usize,
     break_at: Option<usize>,
     corrupt: bool,
+    substitute_epoch: Option<u64>,
     published: Vec<(usize, u32)>,
 }
 
@@ -26,6 +27,7 @@ impl Memory {
             dma_pages: 0,
             break_at: None,
             corrupt: false,
+            substitute_epoch: None,
             published: vec![],
         }
     }
@@ -53,6 +55,14 @@ impl Transport for Memory {
             self.dma_pages += 1
         }
         if write {
+            if off == MSG + 2 * PAGE
+                && let Some(epoch) = self.substitute_epoch
+            {
+                let p = packet::decode(buf).unwrap();
+                let (function, sequence, result) = (p.function, p.sequence, p.result);
+                packet::encode_reply(buf, function, sequence, result, &epoch.to_le_bytes())
+                    .unwrap();
+            }
             self.data[off..off + PAGE].copy_from_slice(buf);
             if self.corrupt {
                 self.data[off + 80] ^= 1;
@@ -71,6 +81,102 @@ fn guest_counts_only_peer_data_pages_and_rejects_both_faults() {
         mem.corrupt = mode == 2;
         assert_eq!(lab::exercise(&mut mem, mode), outcome);
         assert_eq!(mem.dma_pages, pages);
+    }
+}
+
+#[test]
+fn short_exchange_checks_both_wire_epochs_and_counts_dma_pages() {
+    let mut work = vec![0x55; lab::SCRATCH];
+    for epoch in [1u64, 0x1012_34ff_0000_0000, u64::MAX] {
+        for (mode, expected) in [
+            (0, Ok(())),
+            (1, Err(BAD)),
+            (2, Err(TIMEOUT)),
+            (3, Err(-116)),
+        ] {
+            let mut io = Memory::new();
+            io.corrupt = mode == 1;
+            let tick = core::cell::Cell::new(0);
+            let result = lab::exchange(&mut io, &mut work, epoch, mode, || {
+                tick.set(tick.get() + 1_000_000);
+                tick.get()
+            });
+            assert_eq!(result, expected);
+            if mode == 1 {
+                assert_eq!(io.dma_pages, 1);
+                assert_eq!(io.published, [(MSG + WRITE, 1)]);
+                assert!(packet::decode(&io.data[MSG + PAGE..MSG + 2 * PAGE]).is_none());
+                continue;
+            }
+            assert_eq!(io.dma_pages, 3);
+            assert_eq!(io.load(CMD + WRITE), 1);
+            assert_eq!(io.load(MSG + READ), 1);
+            assert_eq!(io.load(MSG + WRITE), 2);
+            assert_eq!(io.load(CMD + READ), if mode == 2 { 1 } else { 2 });
+            let cmd = packet::decode(&io.data[CMD + PAGE..CMD + 2 * PAGE]).unwrap();
+            let reply = packet::decode(&io.data[MSG + 2 * PAGE..MSG + 3 * PAGE]).unwrap();
+            assert_eq!((cmd.sequence, cmd.result), (0, REQUEST_RESULT));
+            assert_eq!(cmd.payload, epoch.to_le_bytes());
+            assert_eq!(
+                (reply.sequence, reply.result, reply.function),
+                (1, 0, cmd.function)
+            );
+            let echoed = if mode != 3 {
+                epoch
+            } else if epoch == 1 {
+                u64::MAX
+            } else {
+                epoch - 1
+            };
+            assert_eq!(reply.payload, echoed.to_le_bytes());
+        }
+    }
+}
+
+#[test]
+fn short_exchange_detects_a_wrong_upper_half_even_in_normal_mode() {
+    let mut io = Memory::new();
+    io.substitute_epoch = Some(1);
+    let mut work = vec![0; lab::SCRATCH];
+    assert_eq!(
+        lab::exchange(&mut io, &mut work, 0x1_0000_0001, 0, || 0),
+        Err(-116)
+    );
+    assert_eq!(io.dma_pages, 3);
+}
+
+#[test]
+fn short_exchange_rejects_invalid_inputs_and_unobserved_faults() {
+    let mut work = vec![0; lab::SCRATCH];
+    let mut io = Memory::new();
+    assert_eq!(lab::exchange(&mut io, &mut work, 0, 0, || 0), Err(-22));
+    assert_eq!(lab::exchange(&mut io, &mut work, 1, 4, || 0), Err(-22));
+    assert_eq!(
+        lab::exchange(&mut io, &mut work[..PAGE], 1, 0, || 0),
+        Err(-22)
+    );
+    assert_eq!(
+        lab::exchange(&mut io, &mut work, 1, 0, || u64::MAX),
+        Err(IO)
+    );
+    assert_eq!(io.moves, 0);
+    assert_eq!(lab::exchange(&mut io, &mut work, 1, 1, || 0), Err(IO));
+    assert_eq!(io.dma_pages, 1);
+    let mut io = Memory::new();
+    // No passage of real time means there was no timeout to report.
+    assert_eq!(lab::exchange(&mut io, &mut work, 1, 2, || 0), Err(IO));
+    assert_eq!(io.load(MSG + WRITE), 1);
+}
+
+#[test]
+fn short_exchange_stops_immediately_at_each_failed_page_move() {
+    let mut work = vec![0; lab::SCRATCH];
+    for fail in 1..=6 {
+        let mut io = Memory::new();
+        io.break_at = Some(fail);
+        assert_eq!(lab::exchange(&mut io, &mut work, 1, 0, || 0), Err(IO));
+        assert_eq!(io.moves, fail);
+        assert_eq!(io.published.len(), fail - 1);
     }
 }
 

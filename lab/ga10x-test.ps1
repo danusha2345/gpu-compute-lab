@@ -1,7 +1,8 @@
 #requires -Version 5.1
 param(
     [string] $Qemu = 'C:\Program Files\qemu\qemu-system-x86_64.exe',
-    [ValidateRange(10,600)] [int] $TimeoutSeconds = 120
+    [ValidateRange(10,600)] [int] $TimeoutSeconds = 120,
+    [switch] $Session
 )
 $ErrorActionPreference = 'Stop'
 $vm = (Resolve-Path (Join-Path $PSScriptRoot '..\target\vm')).Path
@@ -14,6 +15,10 @@ $p.StartInfo.CreateNoWindow = $true
 $p.StartInfo.RedirectStandardOutput = $true
 $p.StartInfo.RedirectStandardError = $true
 $p.StartInfo.Arguments = '-nodefaults -no-user-config -no-reboot -machine pc -accel tcg -cpu max -smp 1 -m 512M -display none -monitor none -serial stdio -nic none -device edu,addr=0x5,dma_mask=0xffffffff -kernel vmlinuz -initrd radix-private.gz -append "console=ttyS0 quiet panic=-1 oops=panic"'
+if ($Session) {
+    if (!$PSBoundParameters.ContainsKey('TimeoutSeconds')) { $TimeoutSeconds = 240 }
+    $p.StartInfo.Arguments = $p.StartInfo.Arguments.Replace('oops=panic', 'oops=panic gcl_session=1')
+}
 try {
     if (!$p.Start()) { throw 'QEMU launch failed' }
     $out = $p.StandardOutput.ReadToEndAsync()
@@ -24,6 +29,11 @@ try {
     $errors = $err.GetAwaiter().GetResult()
     $log
     if ($errors) { $errors }
+    if ($Session) {
+        if (!$finished -or $p.ExitCode -ne 0) { throw 'Boot session timed out or QEMU failed' }
+        & "$PSScriptRoot\verify-session.ps1" -Module "$vm\gcl_pci.ko" -LiveLog ($log + [char]10 + $errors)
+        return
+    }
     if (!$finished -or $p.ExitCode -ne 0 -or $log -match 'GCL_RADIX_FAIL|BUG:|Oops:|WARNING:|Kernel panic') {
         throw 'Radix guest failed'
     }

@@ -5,7 +5,7 @@ use super::*;
 
 const TEST_RPC: u32 = 0x7fff_0011;
 const LONG: usize = PAGE + 17;
-const SCRATCH: usize = packet::MAX_WIRE + LONG;
+pub(super) const SCRATCH: usize = packet::MAX_WIRE + LONG;
 
 fn require(ok: bool) -> Result<()> {
     if ok { Ok(()) } else { Err(IO) }
@@ -132,6 +132,67 @@ fn run(
     require(io.load(CMD + READ) == 5 && io.load(MSG + WRITE) == 5)
 }
 
+// Short exchange for a freshly prepared, empty EDU image. The epoch is
+// part of this private test RPC's payload, not a generic R535 replay guard.
+pub(super) fn exchange(
+    io: &mut impl Transport,
+    scratch: &mut [u8],
+    epoch: u64,
+    mode: u32,
+    clock: impl Fn() -> u64,
+) -> Result<()> {
+    if epoch == 0 || mode > 3 || scratch.len() != SCRATCH {
+        return Err(-22);
+    }
+    let mut host = Session::default();
+    let mut peer = Endpoint::<false>::default();
+    let boot_until = clock().checked_add(5_000_000_000).ok_or(IO)?;
+    require(host.boot(io, scratch, clock(), boot_until) == Err(AGAIN))?;
+    peer.send(io, scratch, INIT_DONE, 0, &[0; 4])?;
+    host.boot(io, scratch, clock(), boot_until)?;
+    // In mode 1 C must have damaged INIT_DONE. A clean boot is a test failure.
+    require(mode != 1)?;
+
+    let start = clock();
+    let budget = if mode == 2 { 1_000_000 } else { 5_000_000_000 };
+    let deadline = start.checked_add(budget).ok_or(IO)?;
+    host.call(io, scratch, TEST_RPC, &epoch.to_le_bytes(), start, deadline)?;
+    let request = peer.receive(io, scratch)?;
+    if request.function != TEST_RPC || request.result != REQUEST_RESULT {
+        return Err(BAD);
+    }
+    let received = u64::from_le_bytes(request.payload.try_into().map_err(|_| BAD)?);
+    if received != epoch {
+        return Err(BAD);
+    }
+    if mode == 2 {
+        // The EDU round trip on CMD must actually exhaust the 1 ms budget.
+        // A frozen clock or an early poll fails this test without spinning.
+        require(matches!(host.poll(io, scratch, clock()), Err(TIMEOUT)))?;
+    }
+    // A valid seq=1 and checksum, but the previous (nonzero) generation.
+    let echo = match (mode, received) {
+        (3, 1) => u64::MAX,
+        (3, n) => n.wrapping_sub(1),
+        _ => received,
+    };
+    peer.send(io, scratch, TEST_RPC, 0, &echo.to_le_bytes())?;
+    if mode == 2 {
+        require(matches!(host.poll(io, scratch, clock()), Err(TIMEOUT)))?;
+        require(host.pending.is_some() && io.load(CMD + READ) == 1 && io.load(MSG + WRITE) == 2)?;
+        return Err(TIMEOUT);
+    }
+
+    let reply = host.poll(io, scratch, clock())?;
+    if reply.function != TEST_RPC || reply.result != 0 || reply.payload.len() != 8 {
+        return Err(BAD);
+    }
+    if reply.payload != epoch.to_le_bytes() {
+        return Err(-116); // ESTALE
+    }
+    require(host.pending.is_none() && io.load(CMD + READ) == 2 && io.load(MSG + READ) == 1)
+}
+
 #[cfg(not(test))]
 mod kernel {
     use super::*;
@@ -159,6 +220,35 @@ mod kernel {
             // only sees its separate coherent pools, never this pointer.
             let rc = unsafe { gcl_gsp_copy(self.0, offset, data.as_mut_ptr(), write) };
             if rc == 0 { Ok(()) } else { Err(rc) }
+        }
+    }
+
+    /// # Safety
+    /// A live serialized EDU context, freshly initialized rings and an
+    /// exclusive, initialized CPU-only scratch allocation for the whole call.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn gcl_gsp_exchange(
+        ctx: *mut c_void,
+        buf: *mut u8,
+        len: usize,
+        epoch: u64,
+        mode: u32,
+    ) -> i32 {
+        if ctx.is_null()
+            || buf.is_null()
+            || len != SCRATCH
+            || (buf as usize).checked_add(len).is_none()
+        {
+            return -22;
+        }
+        // SAFETY: fixed size, exclusive CPU allocation per contract.
+        let scratch = unsafe { core::slice::from_raw_parts_mut(buf, len) };
+        // SAFETY: Linux supplies its monotonic time source.
+        match exchange(&mut Bus(ctx), scratch, epoch, mode, || unsafe {
+            gcl_gsp_time()
+        }) {
+            Ok(()) => 0,
+            Err(e) => e,
         }
     }
 

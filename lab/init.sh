@@ -64,14 +64,14 @@ for round in 1 2; do
         busybox insmod /gcl_pci.ko lab=1 inject_timeout=1 || fail inject
         result=$(busybox cat "$vdev/gcl_queue") || fail injected-status
         echo "GCL_INJECT $result"
-        [ "$result" = "status=-110 submitted=12 completed=8 depth=8 highwater=4 inflight=4 kicks=3" ] || fail injected-accounting
+        [ "$result" = "status=-110 submitted=12 completed=8 depth=8 highwater=4 inflight=4 kicks=3 shadow_bytes=6912" ] || fail injected-accounting
         unload
         kicks=40
         busybox insmod /gcl_pci.ko lab=1 || fail batch
     fi
     result=$(busybox cat "$vdev/gcl_queue") || fail queue-status
     echo "GCL_QUEUE $round $result"
-    [ "$result" = "status=0 submitted=160 completed=160 depth=8 highwater=4 inflight=0 kicks=$kicks" ] || fail queue
+    [ "$result" = "status=0 submitted=160 completed=160 depth=8 highwater=4 inflight=0 kicks=$kicks shadow_bytes=6912" ] || fail queue
     [ -L "$driver/$bdf" ] || fail lab-bind
     info=$(busybox cat "$driver/$bdf/gcl_info") || fail sysfs-read
     echo "GCL_PROBE $round $info"

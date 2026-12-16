@@ -6,7 +6,7 @@ use gpu_compute_lab::{
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "usage: gcl list | gcl check <cuda|opencl> <index> | gcl compare <cuda-index> [words steps pairs] | gcl <vmm|compute-vmm> <cuda-index>";
+const USAGE: &str = "usage: gcl list | gcl check <cuda|opencl> <index> | gcl compare <cuda-index> [words steps pairs] | gcl <vmm|compute-vmm|timeline|crossing> <cuda-index>";
 
 fn list() -> Result<(), String> {
     let mut any = false;
@@ -118,6 +118,16 @@ fn number<T: std::str::FromStr>(s: &str) -> Result<T, String> {
 fn run(args: &[String]) -> Result<(), String> {
     match args {
         [cmd] if cmd == "list" => list(),
+        [cmd, i] if cmd == "crossing" => {
+            let report = cuda::vmm::crossing_check(number(i)?)?;
+            println!("PASS crossing {report}");
+            Ok(())
+        }
+        [cmd, i] if cmd == "timeline" => {
+            let report = cuda::timeline::exercise(number(i)?)?;
+            println!("PASS timeline {report}");
+            Ok(())
+        }
         [cmd, i] if cmd == "compute-vmm" => {
             let report = cuda::vmm::compute_check(number(i)?)?;
             println!("PASS compute-vmm {report}");

@@ -2,6 +2,9 @@
 //! no callbacks from interrupt context. Only one producer owns each queue.
 use super::gpfifo;
 
+#[path = "nv_channel.rs"]
+mod channel;
+
 const DEPTH: usize = 8;
 const PAGE: u64 = 4096;
 const EIO: i32 = -5;

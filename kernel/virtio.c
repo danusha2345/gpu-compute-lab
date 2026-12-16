@@ -18,6 +18,7 @@ module_param(inject_timeout, bool, 0444);
 MODULE_PARM_DESC(immediate, "Lab control: kick after every descriptor");
 MODULE_PARM_DESC(inject_timeout, "Lab test: abort with unconsumed transfer completions");
 extern int gcl_run_queue(void *context, bool immediate, bool inject_timeout);
+extern int gcl_nv_shadow(void);
 extern u32 gcl_encode(void *request, u32 op, u32 id, u64 address, u64 fence);
 extern bool gcl_response_ok(const void *response, u32 len, u64 fence);
 
@@ -33,6 +34,7 @@ struct gcl_vq {
     struct page *pool[GCL_DEPTH];
     u32 submitted, completed, inflight, highwater, kicks;
     int status;
+    int shadow_bytes;
 };
 
 // Rust owns the lifetime of resource IDs, backing allocations and fence order.
@@ -114,9 +116,9 @@ static ssize_t gcl_queue_show(struct device *dev,
 {
     const struct gcl_vq *q = dev_to_virtio(dev)->priv;
 
-    return sysfs_emit(buf, "status=%d submitted=%u completed=%u depth=%u highwater=%u inflight=%u kicks=%u\n",
+    return sysfs_emit(buf, "status=%d submitted=%u completed=%u depth=%u highwater=%u inflight=%u kicks=%u shadow_bytes=%d\n",
                       q->status, q->submitted, q->completed, GCL_DEPTH,
-                      q->highwater, q->inflight, q->kicks);
+                      q->highwater, q->inflight, q->kicks, q->shadow_bytes);
 }
 static DEVICE_ATTR_RO(gcl_queue);
 
@@ -164,6 +166,11 @@ static int gcl_vq_probe(struct virtio_device *vdev)
     if (!q)
         return -ENOMEM;
     vdev->priv = q;
+    q->shadow_bytes = gcl_nv_shadow();
+    if (q->shadow_bytes < 0) {
+        rc = q->shadow_bytes;
+        goto fail;
+    }
     for (i = 0; i < GCL_DEPTH; i++) {
         q->pool[i] = alloc_page(GFP_KERNEL);
         if (!q->pool[i]) {

@@ -80,6 +80,7 @@ macro_rules! call {
     };
 }
 
+pub mod timeline;
 pub mod vmm;
 
 impl Api {

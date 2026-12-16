@@ -2,6 +2,7 @@
 #![cfg_attr(not(test), no_std)]
 
 mod gpfifo;
+mod nv_mmu;
 mod queue;
 mod virtio_wire;
 

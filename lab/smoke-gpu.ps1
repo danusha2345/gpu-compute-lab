@@ -3,10 +3,12 @@ param(
     [Parameter(Mandatory)]
     [ValidatePattern('\A(?:0000)?[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[01][0-9a-fA-F]\.[0-7]\z')]
     [string] $Pci,
-    [switch] $VmmOnly
+    [switch] $VmmOnly,
+    [switch] $TimelineOnly
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($VmmOnly -and $TimelineOnly) { throw 'Choose one test mode' }
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $gcl = (Resolve-Path -LiteralPath (Join-Path $root 'target\release\gcl.exe')).Path
 $smi = (Get-Command nvidia-smi.exe -CommandType Application | Select-Object -First 1).Source
@@ -130,6 +132,28 @@ function Measure-GpuPairs([int]$Words, [int]$Steps) {
 
 $hash = (Get-FileHash -LiteralPath $gcl -Algorithm SHA256).Hash
 Assert-GpuIdle 'initial'
+if ($TimelineOnly) {
+    $index = Find-GpuIndex 'timeline' 'cuda'
+    Assert-GpuIdle 'timeline'
+    $test = Invoke-GpuTool 'timeline' $gcl "timeline $index" 45
+    if ($test.stdout.Trim() -notmatch '^PASS timeline .+ streams=2 slots=4 batches_per_mode=4 event_only=16 memops32_v2=16 rollovers=1 d2d_copies=32 verified_bytes=524288 cleanup=ok$') {
+        throw "Timeline verification incomplete: $($test.stdout)"
+    }
+    Start-Sleep -Seconds 2
+    $index = Find-GpuIndex 'crossing' 'cuda'
+    Assert-GpuIdle 'crossing'
+    $crossing = Invoke-GpuTool 'crossing' $gcl "crossing $index" 45
+    if ($crossing.stdout.Trim() -notmatch '^PASS crossing .+ granule_bytes=(\d+) handles=4 streams=2 d2d_copies=18 split_copies=2 payload_bytes=6912 verified_bytes=9600 cleanup=ok$' -or [long]$Matches[1] -lt 4096) {
+        throw "Crossing verification incomplete: $($crossing.stdout)"
+    }
+    if ((Get-FileHash -LiteralPath $gcl -Algorithm SHA256).Hash -ne $hash) { throw 'Binary changed during run' }
+    $report = [pscustomobject]@{
+        status = 'PASS'; pci = $bdf; executable_sha256 = $hash; result = $test.stdout.Trim(); crossing = $crossing.stdout.Trim()
+    } | ConvertTo-Json
+    [IO.File]::WriteAllText((Join-Path $folder.FullName 'summary.json'), $report)
+    Write-Output $report
+    return
+}
 if ($VmmOnly) {
     $index = Find-GpuIndex 'vmm' 'cuda'
     Assert-GpuIdle 'vmm'

@@ -1,5 +1,5 @@
-//! Explicit CUDA virtual memory. Reserve one VA range and alternately attach
-//! two live device allocations to it. No CPU emulation or cuMemAlloc fallback.
+//! Explicit CUDA virtual memory. Reuse a single VA or map four adjacent
+//! allocations for boundary tests. No CPU emulation or cuMemAlloc fallback.
 use super::{Api, BLOCK, H, Result, null_mut};
 use std::ptr;
 
@@ -75,6 +75,7 @@ vmm_api! {
     cuMemSetAccess(u64,usize,*const AccessDesc,usize);
     cuMemGetAccess(*mut u64,*const Location,u64);
     cuMemsetD32Async(u64,u32,usize,H);
+    cuMemcpyDtoDAsync_v2(u64,u64,usize,H);
     cuStreamWaitEvent(H,H,u32);
     cuEventDestroy_v2(H);
     cuCtxGetCurrent(*mut H);
@@ -101,7 +102,22 @@ fn check_pattern(words: &[u32], expected: u32) -> Result<()> {
     Ok(())
 }
 
-/// Two physical allocations, one shared VA and one pinned staging buffer.
+#[derive(Clone, Copy, PartialEq)]
+enum Layout {
+    Remap,
+    Adjacent,
+}
+
+impl Layout {
+    fn ranges(self) -> usize {
+        match self {
+            Self::Remap => 1,
+            Self::Adjacent => 4,
+        }
+    }
+}
+
+/// Public pools expose two physical allocations and one shared VA.
 /// Accessible only from the callback passed to [`with_pool`].
 pub struct Pool<'a> {
     v: Vmm<'a>,
@@ -116,8 +132,9 @@ pub struct Pool<'a> {
     bytes: usize,
     va: u64,
     reserved: bool,
-    mapped: bool,
-    handles: [u64; 2],
+    layout: Layout,
+    mapped: usize,
+    handles: [u64; 4],
     created: usize,
     initialized: [bool; 2],
     poisoned: bool,
@@ -139,9 +156,10 @@ impl<'a> Pool<'a> {
         call!(v, cuMemGetAllocationGranularity(&mut granule, &prop, 0))?;
         let n = allocation_size(granule)?;
         self.bytes = n;
-        call!(v, cuMemAddressReserve(&mut self.va, n, 0, 0, 0))?;
+        let ranges = self.layout.ranges();
+        call!(v, cuMemAddressReserve(&mut self.va, n * ranges, 0, 0, 0))?;
         self.reserved = true;
-        for handle in &mut self.handles {
+        for handle in &mut self.handles[..ranges.max(2)] {
             call!(v, cuMemCreate(handle, n, &prop, 0))?;
             self.created += 1;
         }
@@ -171,6 +189,30 @@ impl<'a> Pool<'a> {
         Ok(())
     }
 
+    fn map_next(&mut self, slot: usize) -> Result<()> {
+        if self.mapped >= self.layout.ranges() || slot >= self.created {
+            return Err("VMM mapping out of range".into());
+        }
+        let address = self.va + (self.bytes * self.mapped) as u64;
+        let access = AccessDesc {
+            location: self.location,
+            flags: ACCESS_RW,
+        };
+        call!(
+            self.v,
+            cuMemMap(address, self.bytes, 0, self.handles[slot], 0)
+        )?;
+        // Track a successful map even if permission setup or readback fails.
+        self.mapped += 1;
+        call!(self.v, cuMemSetAccess(address, self.bytes, &access, 1))?;
+        let mut flags = 0;
+        call!(self.v, cuMemGetAccess(&mut flags, &self.location, address))?;
+        if flags != u64::from(ACCESS_RW) {
+            return Err(format!("VMM expected read/write, got {flags:#x}"));
+        }
+        Ok(())
+    }
+
     /// Attach slot 0 or 1 for the duration of `f`. On success all writes
     /// are complete and the VA is unmapped. Any failed operation poisons
     /// this pool, even when the callback catches the error or unwinds.
@@ -182,21 +224,12 @@ impl<'a> Pool<'a> {
         if self.poisoned {
             return Err("discard VMM pool after failed mapping".into());
         }
-        let handle = *self.handles.get(slot).ok_or("VMM slot must be 0 or 1")?;
+        if self.layout != Layout::Remap || slot >= self.initialized.len() {
+            return Err("VMM slot must be 0 or 1".into());
+        }
         self.poisoned = true;
         self.check_current()?;
-        let access = AccessDesc {
-            location: self.location,
-            flags: ACCESS_RW,
-        };
-        call!(self.v, cuMemMap(self.va, self.bytes, 0, handle, 0))?;
-        self.mapped = true;
-        call!(self.v, cuMemSetAccess(self.va, self.bytes, &access, 1))?;
-        let mut flags = 0;
-        call!(self.v, cuMemGetAccess(&mut flags, &self.location, self.va))?;
-        if flags != u64::from(ACCESS_RW) {
-            return Err(format!("VMM expected read/write, got {flags:#x}"));
-        }
+        self.map_next(slot)?;
         let mut view = Mapping {
             slot,
             state: State {
@@ -216,7 +249,7 @@ impl<'a> Pool<'a> {
             call!(self.v.api, cuStreamSynchronize(self.writer))?;
         }
         call!(self.v, cuMemUnmap(self.va, self.bytes))?;
-        self.mapped = false;
+        self.mapped = 0;
         self.initialized[slot] = state.initialized;
         self.poisoned = false;
         Ok(result)
@@ -253,14 +286,18 @@ impl<'a> Pool<'a> {
         if !self.host.is_null() {
             attempt(call!(a, cuMemFreeHost(self.host)));
         }
-        if self.mapped {
-            attempt(call!(v, cuMemUnmap(self.va, self.bytes)));
+        for i in (0..self.mapped).rev() {
+            let address = self.va + (self.bytes * i) as u64;
+            attempt(call!(v, cuMemUnmap(address, self.bytes)));
         }
         for handle in &self.handles[..self.created] {
             attempt(call!(v, cuMemRelease(*handle)));
         }
         if self.reserved {
-            attempt(call!(v, cuMemAddressFree(self.va, self.bytes)));
+            attempt(call!(
+                v,
+                cuMemAddressFree(self.va, self.bytes * self.layout.ranges())
+            ));
         }
         // Destroying the current context also pops it from this thread.
         attempt(call!(a, cuCtxDestroy_v2(self.ctx)));
@@ -436,6 +473,14 @@ impl Mapping<'_, '_> {
 /// # Ok::<(), String>(())
 /// ```
 pub fn with_pool<T>(index: usize, f: impl FnOnce(&mut Pool<'_>) -> Result<T>) -> Result<T> {
+    with_layout(index, Layout::Remap, f)
+}
+
+fn with_layout<T>(
+    index: usize,
+    layout: Layout,
+    f: impl FnOnce(&mut Pool<'_>) -> Result<T>,
+) -> Result<T> {
     if std::env::var_os("GCL_REQUIRE_PCI").is_none() {
         return Err("VMM requires GCL_REQUIRE_PCI=<domain:bus:device.function>".into());
     }
@@ -465,8 +510,9 @@ pub fn with_pool<T>(index: usize, f: impl FnOnce(&mut Pool<'_>) -> Result<T>) ->
         bytes: 0,
         va: 0,
         reserved: false,
-        mapped: false,
-        handles: [0; 2],
+        layout,
+        mapped: 0,
+        handles: [0; 4],
         created: 0,
         initialized: [false; 2],
         poisoned: false,
@@ -485,6 +531,11 @@ pub fn with_pool<T>(index: usize, f: impl FnOnce(&mut Pool<'_>) -> Result<T>) ->
         (Ok(x), Ok(())) => Ok(x),
     }
 }
+
+mod crossing;
+#[path = "../../kernel/copy_plan.rs"]
+mod plan;
+pub use crossing::crossing_check;
 
 /// Fill A and B separately, then recheck both after remapping without a write.
 pub fn exercise(index: usize) -> Result<String> {

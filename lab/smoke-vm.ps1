@@ -34,9 +34,9 @@ try {
         $log -notmatch '(?m)^GCL_DEFAULT_UNBOUND_OK\r?$' -or
         $log -notmatch "(?m)^GCL_MODULE $moduleHash  /gcl_pci\.ko\r?$" -or
         $log -notmatch '(?m)^GCL_CONFLICT_REJECTED\r?$' -or
-        $log -notmatch '(?m)^GCL_QUEUE 1 status=0 submitted=160 completed=160 depth=8 highwater=4 inflight=0 kicks=160\r?$' -or
-        $log -notmatch '(?m)^GCL_INJECT status=-110 submitted=12 completed=8 depth=8 highwater=4 inflight=4 kicks=3\r?$' -or
-        $log -notmatch '(?m)^GCL_QUEUE 2 status=0 submitted=160 completed=160 depth=8 highwater=4 inflight=0 kicks=40\r?$' -or
+        $log -notmatch '(?m)^GCL_QUEUE 1 status=0 submitted=160 completed=160 depth=8 highwater=4 inflight=0 kicks=160 shadow_bytes=6912\r?$' -or
+        $log -notmatch '(?m)^GCL_INJECT status=-110 submitted=12 completed=8 depth=8 highwater=4 inflight=4 kicks=3 shadow_bytes=6912\r?$' -or
+        $log -notmatch '(?m)^GCL_QUEUE 2 status=0 submitted=160 completed=160 depth=8 highwater=4 inflight=0 kicks=40 shadow_bytes=6912\r?$' -or
         ([regex]::Matches($log,'(?m)^GCL_MMIO [12] dispi=0xb0c[0-5] seed=(0|4294967295) completed=1024 failed=0\r?$')).Count -ne 4 -or
         $log -notmatch '(?m)^GCL_REMOVE_OK 2\r?$' -or
         $log -notmatch '(?m)^GCL_SMOKE_PASS\r?$') {

@@ -33,7 +33,7 @@ case ${1:-} in
         k="$tmp/usr/src/linux-headers-$version"
         sed -i "s|/usr/src/|$tmp/usr/src/|" "$k/Makefile"
         mkdir "$tmp/kernel"
-        cp kernel/{Makefile,bridge.c,virtio.c,policy.rs,gpfifo.rs,queue.rs,virtio_wire.rs} "$tmp/kernel/"
+        cp kernel/{Makefile,bridge.c,virtio.c,policy.rs,gpfifo.rs,queue.rs,virtio_wire.rs,nv_mmu.rs,nv_channel.rs,copy_plan.rs} "$tmp/kernel/"
         make -C "$k" CC=gcc-12 M="$tmp/kernel" modules
         module="$tmp/kernel/gcl_pci.ko"
         ;;

@@ -2,12 +2,13 @@
 //! Mutable GA10x small-page tree. The caller holds an exclusive CPU image.
 //! No CPU pointer is used as a physical address.
 use super::{BAD, FULL, INVALID, Result};
-use crate::nv_mmu::{self as mmu, Access, Aperture::Vram, PAGE};
+use crate::nv_mmu::{self as mmu, Access, Aperture, Aperture::Vram, PAGE};
 
 const WORDS: usize = 512;
 const SPAN: u64 = PAGE * WORDS as u64;
 const SHIFTS: [u32; 4] = [47, 38, 29, 21];
 pub(super) const LIMIT: u64 = 1 << 37;
+const SYS_LIMIT: u64 = 1 << 58;
 pub(super) const STRIDE: usize = WORDS + 1;
 
 // Metadata is separate from the contiguous hardware page images.
@@ -140,14 +141,21 @@ impl<'a> Tables<'a> {
         start: u64,
         end: u64,
         pa: u64,
+        domain: Aperture,
         access: Access,
         remove: bool,
     ) -> Result<()> {
+        // Only leaf PTEs may address SYS. All directory pages and the
+        // root remain in the same 37-bit VRAM run.
+        let limit = match domain {
+            Vram => LIMIT,
+            Aperture::Sys => SYS_LIMIT,
+        };
         if start >= end
             || end > 1 << 49
             || !(start | end | pa).is_multiple_of(PAGE)
-            || pa >= LIMIT
-            || end - start > LIMIT - pa
+            || pa >= limit
+            || end - start > limit - pa
         {
             return Err(INVALID);
         }
@@ -185,7 +193,7 @@ impl<'a> Tables<'a> {
                     .ok_or(BAD)?;
                 for (i, &w) in entries.iter().enumerate() {
                     let want = if remove {
-                        mmu::pte(pa + (va - start) + i as u64 * PAGE, Vram, access, false)
+                        mmu::pte(pa + (va - start) + i as u64 * PAGE, domain, access, false)
                             .ok_or(BAD)?
                     } else {
                         0
@@ -205,6 +213,7 @@ impl<'a> Tables<'a> {
         start: u64,
         end: u64,
         pa: u64,
+        domain: Aperture,
         access: Access,
         remove: bool,
     ) -> Result<()> {
@@ -231,7 +240,7 @@ impl<'a> Tables<'a> {
                 self.prune(page)?;
             } else {
                 for (i, w) in entries.iter_mut().enumerate() {
-                    *w = mmu::pte(pa + (va - start) + i as u64 * PAGE, Vram, access, false)
+                    *w = mmu::pte(pa + (va - start) + i as u64 * PAGE, domain, access, false)
                         .ok_or(BAD)?
                         .to_le();
                 }
@@ -240,16 +249,16 @@ impl<'a> Tables<'a> {
         }
         Ok(())
     }
-    pub(super) fn walk(&self, va: u64) -> Result<(u64, Access)> {
+    pub(super) fn walk(&self, va: u64) -> Result<(u64, Aperture, Access)> {
         let (indices, leaf) = path(va)?;
         let mut page = 0;
         for (index, shift) in indices.into_iter().zip(SHIFTS) {
             page = self.child(page, index, shift == 21)?.ok_or(BAD)?;
         }
-        let Some((pa, Vram, access, false)) = mmu::decode_pte(self.read(page, leaf)?) else {
+        let Some((pa, domain, access, false)) = mmu::decode_pte(self.read(page, leaf)?) else {
             return Err(BAD);
         };
-        Ok((pa + (va & (PAGE - 1)), access))
+        Ok((pa + (va & (PAGE - 1)), domain, access))
     }
     pub(super) fn empty(&self) -> bool {
         self.used() == 1

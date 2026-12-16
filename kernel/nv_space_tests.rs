@@ -388,3 +388,221 @@ fn canonical_but_foreign_entries_and_large_half_do_not_grant_access() {
     a.free(1, h).unwrap();
     s.close(&mut a).unwrap();
 }
+
+#[test]
+fn command_pages_and_vram_data_share_virtual_space_and_one_atomic_fence() {
+    let mut local = [Slot::EMPTY; 12];
+    let mut coherent = [Slot::EMPTY; 12];
+    let mut vram = arena(&mut local, 8, 15);
+    let mut sys = arena(&mut coherent, 9, 15);
+    let src = vram.alloc(6, PAGE, PAGE).unwrap();
+    let dst = vram.alloc(6, PAGE, PAGE).unwrap();
+    let mut image = vec![0; 5 * TABLE_WORDS];
+    let mut bindings = [None; 5];
+    let mut s = Space::new(&mut vram, 6, &mut image, &mut bindings).unwrap();
+    let a = map(&mut s, &mut vram, src, 0, ReadOnly);
+    let b = map(&mut s, &mut vram, dst, PAGE, ReadWrite);
+    let mut command = vec![];
+    for (i, access) in [ReadOnly, ReadOnly, Atomic].into_iter().enumerate() {
+        let h = sys.alloc(6, PAGE, PAGE).unwrap();
+        let va = (2 + i as u64) * PAGE;
+        let u = s.map_sys(&vram, &mut sys, h, va, access).unwrap();
+        assert_eq!(s.mark_batch(&[a, b], 1), Err(BUSY));
+        s.complete_sys(&vram, &mut sys, u, Ok(())).unwrap();
+        let m = u.mapping;
+        let pa = BASE + i as u64 * PAGE;
+        assert_eq!(s.translate_in(m, va + 19, Sys, access), Ok(pa + 19));
+        assert_eq!(s.translate(m, va, ReadOnly), Err(DENIED));
+        assert_eq!(s.translate_in(m, va + PAGE, Sys, ReadOnly), Err(INVALID));
+        assert_eq!(sys.free(6, h), Err(BUSY));
+        command.push((m, h));
+    }
+    let (fifo, push, sem) = (command[0].0, command[1].0, command[2].0);
+    assert_eq!(s.translate_in(a, 0, Vram, ReadOnly), Ok(BASE));
+    assert_eq!(s.translate_in(a, 0, Sys, ReadOnly), Err(DENIED));
+    assert_eq!(s.translate_in(fifo, 2 * PAGE, Sys, ReadOnly), Ok(BASE));
+    assert_eq!(s.translate_in(fifo, 2 * PAGE, Sys, ReadWrite), Err(DENIED));
+    assert_eq!(s.translate_in(push, 3 * PAGE, Sys, Atomic), Err(DENIED));
+    assert_eq!(
+        s.translate_in(sem, 4 * PAGE, Sys, ReadWrite),
+        Ok(BASE + 2 * PAGE)
+    );
+    let all = [fifo, push, sem, a, b];
+    assert_eq!(s.mark_batch(&[], 4), Err(INVALID));
+    assert_eq!(s.mark_batch(&[fifo, push, fifo], 4), Err(EXISTS));
+    let wrong = Mapping {
+        serial: push.serial + 1,
+        ..push
+    };
+    assert_eq!(s.mark_batch(&[fifo, wrong], 4), Err(STALE));
+    assert!(all.iter().all(|&m| s.lookup(m).unwrap().fence == 0));
+    s.mark_used(push, 9).unwrap();
+    assert_eq!(s.mark_batch(&all, 9), Err(STALE));
+    assert_eq!(s.lookup(fifo).unwrap().fence, 0);
+    s.mark_batch(&all, 10).unwrap();
+    for m in all {
+        assert_eq!(s.unmap(m, 9), Err(BUSY));
+    }
+    for (m, h) in command {
+        let r = s.unmap(m, 10).unwrap();
+        assert_eq!(s.complete(&mut vram, r, Ok(())), Err(STALE));
+        s.complete_sys(&vram, &mut sys, r, Ok(())).unwrap();
+        sys.free(6, h).unwrap();
+    }
+    assert_eq!(s.translate(a, 0, ReadOnly), Ok(BASE));
+    for (m, h) in [(a, src), (b, dst)] {
+        let r = s.unmap(m, 10).unwrap();
+        assert_eq!(s.complete_sys(&vram, &mut sys, r, Ok(())), Err(STALE));
+        s.complete(&mut vram, r, Ok(())).unwrap();
+        vram.free(6, h).unwrap();
+    }
+    s.close(&mut vram).unwrap();
+    assert_eq!((sys.free_bytes(), vram.free_bytes()), (SIZE, SIZE));
+}
+
+#[test]
+fn sys_pool_identity_is_sticky_and_failed_acks_never_drop_a_pin() {
+    let mut local = [Slot::EMPTY; 8];
+    let mut host = [Slot::EMPTY; 8];
+    let mut other = [Slot::EMPTY; 8];
+    let mut vram = arena(&mut local, 1, 4);
+    let mut sys = arena(&mut host, 2, 4);
+    let mut image = vec![0; 5 * TABLE_WORDS];
+    let mut bindings = [None; 3];
+    let mut s = Space::new(&mut vram, 5, &mut image, &mut bindings).unwrap();
+    for (device, epoch) in [(1, 4), (2, 3)] {
+        let mut bad = arena(&mut other, device, epoch);
+        let foreign = bad.alloc(5, PAGE, PAGE).unwrap();
+        assert_eq!(s.map_sys(&vram, &mut bad, foreign, 0, ReadOnly), Err(STALE));
+        bad.free(5, foreign).unwrap();
+    }
+    let mut alt = arena(&mut other, 3, 4);
+    let foreign = alt.alloc(5, PAGE, PAGE).unwrap();
+    let h = sys.alloc(5, PAGE, PAGE).unwrap();
+    let wrong = sys.alloc(6, PAGE, PAGE).unwrap();
+    assert_eq!(s.map_sys(&vram, &mut sys, wrong, 0, ReadOnly), Err(STALE));
+    assert_eq!(s.map_sys(&vram, &mut sys, foreign, 0, ReadOnly), Err(STALE));
+    assert_eq!(s.map_sys(&alt, &mut sys, h, 0, ReadOnly), Err(STALE));
+    assert_eq!(s.map(&mut vram, h, 0, ReadOnly), Err(STALE));
+    let u = s.map_sys(&vram, &mut sys, h, 0, ReadWrite).unwrap();
+    assert_eq!(s.complete(&mut vram, u, Ok(())), Err(STALE));
+    assert_eq!(s.complete_sys(&vram, &mut alt, u, Ok(())), Err(STALE));
+    assert_eq!(s.complete_sys(&alt, &mut sys, u, Ok(())), Err(STALE));
+    assert_eq!(s.complete_sys(&vram, &mut sys, u, Err(-110)), Err(-110));
+    assert_eq!(s.translate_in(u.mapping, 0, Sys, ReadOnly), Err(BUSY));
+    assert_eq!(sys.free(5, h), Err(BUSY));
+    s.complete_sys(&vram, &mut sys, u, Ok(())).unwrap();
+    assert_eq!(s.complete_sys(&vram, &mut sys, u, Ok(())), Err(STALE));
+    assert_eq!(s.translate_in(u.mapping, 0, Sys, Atomic), Err(DENIED));
+    assert_eq!(
+        s.map_sys(&vram, &mut alt, foreign, PAGE, ReadOnly),
+        Err(STALE)
+    );
+    assert_eq!(s.map_sys(&vram, &mut sys, h, PAGE, ReadOnly), Err(EXISTS));
+    let r = s.unmap(u.mapping, 0).unwrap();
+    assert_eq!(s.complete_sys(&vram, &mut sys, u, Ok(())), Err(STALE));
+    assert_eq!(s.complete_sys(&vram, &mut alt, r, Ok(())), Err(STALE));
+    assert_eq!(s.complete_sys(&vram, &mut sys, r, Err(-110)), Err(-110));
+    assert_eq!(s.close(&mut vram), Err(BUSY));
+    assert_eq!(sys.free(5, h), Err(BUSY));
+    s.complete_sys(&vram, &mut sys, r, Ok(())).unwrap();
+    assert_eq!(s.translate_in(u.mapping, 0, Sys, ReadOnly), Err(STALE));
+    assert_eq!(s.map_sys(&vram, &mut alt, foreign, 0, ReadOnly), Err(STALE));
+    sys.free(5, h).unwrap();
+    sys.free(6, wrong).unwrap();
+    alt.free(5, foreign).unwrap();
+    s.close(&mut vram).unwrap();
+}
+
+#[test]
+fn sys_preflight_covers_every_byte_before_selecting_or_pinning_the_pool() {
+    let mut local = [Slot::EMPTY; 8];
+    let mut host = [Slot::EMPTY; 8];
+    let mut vram = arena(&mut local, 1, 8);
+    let mut sys = arena(&mut host, 2, 8);
+    let mut image = vec![0; 5 * TABLE_WORDS];
+    let mut bindings = [None; 2];
+    let mut s = Space::new(&mut vram, 7, &mut image, &mut bindings).unwrap();
+    let local_h = vram.alloc(7, PAGE, PAGE).unwrap();
+    let local_m = map(&mut s, &mut vram, local_h, 0, ReadOnly);
+    let before = s.tree.snapshot();
+    let h = sys.alloc(7, 2 * PAGE, PAGE).unwrap();
+    for (va, error) in [
+        (0, EXISTS),
+        (PAGE + 1, INVALID),
+        ((1 << 49) - PAGE, INVALID),
+        ((1 << 21) - PAGE, FULL),
+    ] {
+        assert_eq!(s.map_sys(&vram, &mut sys, h, va, ReadOnly), Err(error));
+        assert_eq!(s.tree.snapshot(), before);
+    }
+    sys.free(7, h).unwrap();
+    let limit = 1u64 << 58;
+    let range = Range {
+        start: limit - PAGE,
+        end: limit + PAGE,
+    };
+    let mut sys = Arena::new(3, 8, &[range], &[], &mut host).unwrap();
+    let high = sys.alloc(7, 2 * PAGE, PAGE).unwrap();
+    assert_eq!(
+        s.map_sys(&vram, &mut sys, high, PAGE, ReadOnly),
+        Err(INVALID)
+    );
+    assert_eq!(s.tree.snapshot(), before);
+    sys.free(7, high).unwrap();
+    let last = sys.alloc(7, PAGE, PAGE).unwrap();
+    let u = s.map_sys(&vram, &mut sys, last, PAGE, ReadWrite).unwrap();
+    s.complete_sys(&vram, &mut sys, u, Ok(())).unwrap();
+    assert_eq!(
+        s.translate_in(u.mapping, 2 * PAGE - 1, Sys, ReadWrite),
+        Ok(limit - 1)
+    );
+    unmap(&mut s, &mut vram, local_m);
+    vram.free(7, local_h).unwrap();
+    let r = s.unmap(u.mapping, 0).unwrap();
+    s.complete_sys(&vram, &mut sys, r, Ok(())).unwrap();
+    sys.free(7, last).unwrap();
+    s.close(&mut vram).unwrap();
+}
+
+#[test]
+fn sys_leaf_rejects_substituted_aperture_permissions_cache_and_directory() {
+    let mut local = [Slot::EMPTY; 8];
+    let mut host = [Slot::EMPTY; 8];
+    let mut vram = arena(&mut local, 1, 7);
+    let mut sys = arena(&mut host, 2, 7);
+    let mut image = vec![0; 6 * TABLE_WORDS];
+    let mut bindings = [None; 2];
+    let mut s = Space::new(&mut vram, 3, &mut image, &mut bindings).unwrap();
+    let h = sys.alloc(3, 2 * PAGE, PAGE).unwrap();
+    let cut = 1 << 21;
+    let u = s.map_sys(&vram, &mut sys, h, cut - PAGE, ReadOnly).unwrap();
+    s.complete_sys(&vram, &mut sys, u, Ok(())).unwrap();
+    assert_eq!(
+        s.translate_in(u.mapping, cut - 1, Sys, ReadOnly),
+        Ok(BASE + PAGE - 1)
+    );
+    assert_eq!(
+        s.translate_in(u.mapping, cut, Sys, ReadOnly),
+        Ok(BASE + PAGE)
+    );
+    for (id, index, word) in [
+        (5, 0, mmu::pte(BASE + PAGE, Vram, ReadOnly, false).unwrap()),
+        (5, 0, mmu::pte(BASE + PAGE, Sys, ReadWrite, false).unwrap()),
+        (5, 0, mmu::pte(BASE + PAGE, Sys, ReadOnly, true).unwrap()),
+        (0, 0, mmu::pde(BASE + PAGE, Sys).unwrap()),
+    ] {
+        let old = std::mem::replace(&mut s.tree.page_mut(id)[index], word.to_le());
+        let before = s.tree.snapshot();
+        assert_eq!(s.translate_in(u.mapping, cut, Sys, ReadOnly), Err(BAD));
+        assert_eq!(s.unmap(u.mapping, 0), Err(BAD));
+        assert_eq!(s.tree.snapshot(), before);
+        assert_eq!(sys.free(3, h), Err(BUSY));
+        s.tree.page_mut(id)[index] = old;
+    }
+    let r = s.unmap(u.mapping, 0).unwrap();
+    s.complete_sys(&vram, &mut sys, r, Ok(())).unwrap();
+    sys.free(3, h).unwrap();
+    assert_eq!(s.used_tables(), 1);
+    s.close(&mut vram).unwrap();
+}

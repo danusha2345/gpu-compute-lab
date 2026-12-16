@@ -3,7 +3,7 @@
 use super::gpfifo;
 
 #[path = "nv_channel.rs"]
-mod channel;
+pub(crate) mod channel;
 #[path = "quotas.rs"]
 mod quotas;
 
@@ -121,6 +121,7 @@ impl Ring {
 // but these entries are NEVER sent to the virtio device. A real NV channel
 // requires owned GPU mappings, USERD and a work token before publication.
 struct NvRing {
+    mapping: Option<crate::nv_space::Mapping>,
     ring: Ring,
     arena: Pages,
     base: u64,
@@ -137,6 +138,7 @@ impl NvRing {
             return Err(EOVERFLOW);
         }
         Ok(Self {
+            mapping: None,
             ring: Ring::new(),
             arena: Pages::new(pages)?,
             base,
@@ -145,6 +147,17 @@ impl NvRing {
         })
     }
     fn prepare(&mut self, bytes: u32, wait: bool) -> Result<Ticket> {
+        self.prepare_with(bytes, wait, |_, _| Ok(()))
+    }
+
+    // The single producer has not published PUT yet. Only the most recent
+    // reservation can be cancelled. A failed callback must not publish it.
+    fn prepare_with(
+        &mut self,
+        bytes: u32,
+        wait: bool,
+        stage: impl FnOnce(Ticket, u64) -> Result<()>,
+    ) -> Result<Ticket> {
         if self.ring.failed {
             return Err(EIO);
         }
@@ -171,13 +184,29 @@ impl NvRing {
             }
         };
         let i = t.slot as usize & (DEPTH - 1);
+        if let Err(code) = stage(t, word) {
+            self.ring.live[i] = 0;
+            self.ring.last = t.fence - 1;
+            self.arena.release(span);
+            return Err(code);
+        }
         self.words[i] = word.to_le();
         self.pins[i] = Some(span);
         Ok(t)
     }
     fn complete(&mut self, t: Ticket) -> Result<()> {
-        self.ring.retire(t)?;
         let i = t.slot as usize & (DEPTH - 1);
+        if self.ring.failed {
+            return Err(EIO);
+        }
+        if self.pins[i]
+            .as_ref()
+            .is_none_or(|p| self.arena.occupied & p.mask != p.mask)
+        {
+            self.ring.failed = true;
+            return Err(EPROTO);
+        }
+        self.ring.retire(t)?;
         let span = self.pins[i].take().ok_or(EPROTO)?;
         self.words[i] = 0;
         self.arena.release(span);

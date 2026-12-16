@@ -51,6 +51,11 @@ impl startup::Loader for Memory {
     fn record(&mut self, snapshot: info::Info, memory: crate::vram_lab::Report) {
         assert_eq!(memory.free, snapshot.candidate_bytes - 2 * PAGE as u64);
         assert_eq!((memory.tables, memory.copied), (12, 8192));
+        let q = memory.channel;
+        assert_eq!(
+            (q.submitted, q.retired, q.bytes, q.fence),
+            (18, 18, 6912, 0x1_0000_0010)
+        );
         assert!(self.recorded.replace(snapshot).is_none());
     }
     fn platform(&self) -> Result<cold::Platform> {

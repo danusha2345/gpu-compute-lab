@@ -26,7 +26,7 @@ if busybox grep -qw 'gcl_session=1' /proc/cmdline; then
     busybox dmesg -c >/dev/null || fail log-clear
     busybox insmod /gcl_pci.ko lab=1 edu=1 boot_lab=1 || fail session-load
     [ "$(busybox readlink -f "$dev/driver")" = /sys/bus/pci/drivers/gcl_edu ] || fail session-binding
-    records=$(busybox dmesg | busybox sed -n 's/^.*\(GCL_\(BOOT\|INFO\|MMU\) .*\)$/\1/p')
+    records=$(busybox dmesg | busybox sed -n 's/^.*\(GCL_\(BOOT\|INFO\|MMU\|CE\) .*\)$/\1/p')
     printf '%s\n' "$records"
     busybox rmmod gcl_pci || fail session-unload
     [ ! -L "$dev/driver" ] && [ ! -d /sys/module/gcl_pci ] &&
@@ -39,6 +39,7 @@ if busybox grep -qw 'gcl_session=1' /proc/cmdline; then
         [ "$(printf '%s\n' "$log" | busybox grep -c 'GCL_BOOT')" = 16 ] || fail session-count
     [ "$(printf '%s\n' "$records" | busybox grep -c '^GCL_INFO ')" = 2 ] || fail session-info
     [ "$(printf '%s\n' "$records" | busybox grep -c '^GCL_MMU ')" = 2 ] || fail session-mmu
+    [ "$(printf '%s\n' "$records" | busybox grep -c '^GCL_CE ')" = 2 ] || fail session-ce
     echo GCL_BOOT_PASS
     busybox poweroff -f
     exit 0

@@ -33,7 +33,7 @@ case ${1:-} in
         k="$tmp/usr/src/linux-headers-$version"
         sed -i "s|/usr/src/|$tmp/usr/src/|" "$k/Makefile"
         mkdir "$tmp/kernel"
-        cp kernel/{Makefile,bridge.c,virtio.c,edu.c,bootstrap.rs,ga10x_link.rs,edu.rs,gsp.rs,gsp_static.rs,gsp_cold.rs,gsp_registry.rs,gsp_system.rs,gsp_sequencer.rs,gsp_startup.rs,gsp_lab.rs,gsp_packet.rs,gsp_libos.rs,ga10x.rs,ga10x_start.rs,ga10x_boot.rs,ga10x_wpr.rs,trace.rs,trace_io.rs,policy.rs,gpfifo.rs,queue.rs,quotas.rs,upload.rs,retained.rs,peer.rs,pair_io.rs,virtio_wire.rs,nv_mmu.rs,nv_space.rs,nv_tables.rs,vram.rs,vram_lab.rs,nv_channel.rs,copy_plan.rs,ce.rs} "$tmp/kernel/"
+        cp kernel/{Makefile,bridge.c,virtio.c,edu.c,bootstrap.rs,ga10x_link.rs,edu.rs,gsp.rs,gsp_static.rs,gsp_cold.rs,gsp_registry.rs,gsp_system.rs,gsp_sequencer.rs,gsp_startup.rs,gsp_lab.rs,gsp_packet.rs,gsp_libos.rs,ga10x.rs,ga10x_start.rs,ga10x_boot.rs,ga10x_wpr.rs,trace.rs,trace_io.rs,policy.rs,gpfifo.rs,queue.rs,quotas.rs,upload.rs,retained.rs,peer.rs,pair_io.rs,virtio_wire.rs,nv_mmu.rs,nv_space.rs,nv_tables.rs,vram.rs,vram_lab.rs,nv_channel.rs,channel_layout.rs,channel_memory.rs,copy_plan.rs,ce.rs} "$tmp/kernel/"
         make -C "$k" CC=gcc-12 M="$tmp/kernel" modules
         module="$tmp/kernel/gcl_pci.ko"
         ;;

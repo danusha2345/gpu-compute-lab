@@ -36,6 +36,7 @@ expected() {
         if (( fault == 0 )); then
             printf 'GCL_INFO epoch=%d mask=5 tpcs=5 regions=3 candidate=25592594432\n' "$((i+1))"
             printf 'GCL_MMU epoch=%d tables=12 copied=8192 free=25592586240\n' "$((i+1))"
+            printf 'GCL_CE epoch=%d posted=18 retired=18 bytes=6912 fence=4294967312\n' "$((i+1))"
         fi
         printf 'GCL_BOOT epoch=%d fault=%d rc=%d pages=%d released=%d commands=%d irq=%d quarantine=0\n' \
             "$((i+1))" "$fault" "${statuses[i]}" "$pages" "$pages" "${counts[i]}" "${counts[i]}"

@@ -5,7 +5,8 @@ use super::*;
 
 const TEST_RPC: u32 = 0x7fff_0011;
 const LONG: usize = PAGE + 17;
-pub(super) const SCRATCH: usize = packet::MAX_WIRE + LONG;
+// Reused after RPC drain for page tables, USERD and channel backing.
+pub(super) const SCRATCH: usize = 22 * PAGE;
 
 fn require(ok: bool) -> Result<()> {
     if ok { Ok(()) } else { Err(IO) }
@@ -97,6 +98,7 @@ fn run(
         return Err(SIZE);
     }
     let (wire, data) = scratch.split_at_mut_checked(packet::MAX_WIRE).ok_or(SIZE)?;
+    let data = data.get_mut(..LONG).ok_or(SIZE)?;
     let mut host = Session::default();
     let mut peer = Endpoint::<false>::default();
     let boot_until = clock().checked_add(5_000_000_000).ok_or(IO)?;
@@ -374,8 +376,16 @@ mod kernel {
     struct Bus(*mut c_void);
     impl startup::Loader for Bus {
         fn record(&mut self, snapshot: info::Info, memory: crate::vram_lab::Report) {
-            let totals = [memory.free, memory.tables, memory.copied];
-            // SAFETY: C copies three scalars synchronously, no DMA addresses.
+            let totals = [
+                memory.free,
+                memory.tables,
+                memory.copied,
+                memory.channel.submitted,
+                memory.channel.retired,
+                memory.channel.bytes,
+                memory.channel.fence,
+            ];
+            // SAFETY: C copies seven scalars synchronously, no DMA addresses.
             unsafe {
                 gcl_gsp_record(
                     self.0,

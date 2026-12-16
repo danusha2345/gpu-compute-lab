@@ -12,7 +12,7 @@ $ErrorActionPreference = 'Stop'
 $hash = (Get-FileHash -LiteralPath $Module -Algorithm SHA256).Hash.ToLowerInvariant()
 $archive = $PSCmdlet.ParameterSetName -eq 'Archive'
 if ($archive) {
-    $file = "vm-memory12-$Run.log"
+    $file = "vm-channel13-$Run.log"
     $LiveLog = Get-Content -Raw -LiteralPath (Join-Path $Directory $file)
 }
 if (!$LiveLog -or $LiveLog -match 'BUG:|WARNING:|Oops:|Kernel panic|Call Trace:|general protection fault|GCL_[A-Z_]*FAIL') {
@@ -37,6 +37,7 @@ $expected = @(
         if ($faults[$i] -eq 0) {
             'GCL_INFO epoch={0} mask=5 tpcs=5 regions=3 candidate=25592594432' -f ($i + 1)
             'GCL_MMU epoch={0} tables=12 copied=8192 free=25592586240' -f ($i + 1)
+            'GCL_CE epoch={0} posted=18 retired=18 bytes=6912 fence=4294967312' -f ($i + 1)
         }
         'GCL_BOOT epoch={0} fault={1} rc={2} pages={3} released={3} commands={4} irq={4} quarantine=0' -f
             ($i + 1), $faults[$i], $status[$i], $pages[$i], $commands[$i]

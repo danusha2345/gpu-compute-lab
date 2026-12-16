@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! One serialized, offline VRAM address space. The caller supplies storage,
-//! a non-recycled arena identity, and an ordered per-context completion
-//! timeline. Pending changes retain all pins and block further publication.
+//! One serialized, offline address space rooted in VRAM. The caller supplies
+//! non-recycled pool identities, trusted coherent SYS ranges (never CPU
+//! pointers) and an ordered per-context completion timeline. Pending changes
+//! retain all pins and block further publication.
 use crate::{
-    nv_mmu::Access,
+    nv_mmu::{Access, Aperture},
     vram::{Arena, Handle, PAGE},
 };
 #[path = "nv_tables.rs"]
@@ -43,6 +44,7 @@ pub(crate) struct Binding {
     start: u64,
     end: u64,
     base: u64,
+    domain: Aperture,
     access: Access,
     fence: u64,
 }
@@ -51,6 +53,7 @@ pub(crate) struct Binding {
 pub(crate) struct Space<'a> {
     owner: u64,
     pool: Handle,
+    sys_device: u64, // zero until the first successful SYS admission
     tree: Tables<'a>,
     bindings: &'a mut [Option<Binding>],
     serial: u64,
@@ -84,6 +87,7 @@ impl<'a> Space<'a> {
         Ok(Self {
             owner,
             pool,
+            sys_device: 0,
             tree,
             bindings,
             serial: 0,
@@ -92,6 +96,10 @@ impl<'a> Space<'a> {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_page(&mut self, id: usize) -> &mut [u64; 512] {
+        self.tree.page_mut(id)
+    }
     pub(crate) fn used_tables(&self) -> usize {
         self.tree.used()
     }
@@ -120,7 +128,7 @@ impl<'a> Space<'a> {
         // inconsistent internal tree must not release or reuse anything.
         self.stopped = true;
         self.tree
-            .apply(b.start, b.end, b.base, b.access, update.remove)?;
+            .apply(b.start, b.end, b.base, b.domain, b.access, update.remove)?;
         self.pending = Some(update);
         self.stopped = false;
         Ok(update)
@@ -136,6 +144,47 @@ impl<'a> Space<'a> {
     ) -> Result<Update> {
         self.idle()?;
         arena.resolve(DRIVER, self.pool)?;
+        self.map_in(arena, buffer, start, Aperture::Vram, access)
+    }
+
+    fn check_sys(&self, vram: &Arena<'_>, sys: &Arena<'_>) -> Result<()> {
+        vram.resolve(DRIVER, self.pool)?;
+        let (gpu, epoch) = vram.identity();
+        let (device, sys_epoch) = sys.identity();
+        if device == gpu
+            || sys_epoch != epoch
+            || (self.sys_device != 0 && self.sys_device != device)
+        {
+            return Err(STALE);
+        }
+        Ok(())
+    }
+
+    /// Bind one trusted SYS pool to this root for its entire lifetime. A
+    /// rejected first map cannot choose the pool or retain a pin.
+    pub(crate) fn map_sys(
+        &mut self,
+        vram: &Arena<'_>,
+        sys: &mut Arena<'_>,
+        buffer: Handle,
+        start: u64,
+        access: Access,
+    ) -> Result<Update> {
+        self.idle()?;
+        self.check_sys(vram, sys)?;
+        let update = self.map_in(sys, buffer, start, Aperture::Sys, access)?;
+        self.sys_device = sys.identity().0;
+        Ok(update)
+    }
+
+    fn map_in(
+        &mut self,
+        arena: &mut Arena<'_>,
+        buffer: Handle,
+        start: u64,
+        domain: Aperture,
+        access: Access,
+    ) -> Result<Update> {
         let range = arena.resolve(self.owner, buffer)?;
         let end = start.checked_add(range.end - range.start).ok_or(INVALID)?;
         let mut vacant = None;
@@ -156,10 +205,11 @@ impl<'a> Space<'a> {
             start,
             end,
             base: range.start,
+            domain,
             access,
             fence: 0,
         };
-        self.tree.check(start, end, b.base, access, false)?;
+        self.tree.check(start, end, b.base, domain, access, false)?;
         let target = self.bindings.get_mut(slot).ok_or(BAD)?;
         arena.pin(self.owner, buffer)?;
         *target = Some(b);
@@ -178,16 +228,29 @@ impl<'a> Space<'a> {
     }
     /// Record the last submitted use on the context's monotonic timeline.
     pub(crate) fn mark_used(&mut self, m: Mapping, fence: u64) -> Result<()> {
+        self.mark_batch(core::slice::from_ref(&m), fence)
+    }
+
+    /// Publish a single command's use of distinct allocations atomically.
+    /// Only the caller's serialized reference can change the binding slots.
+    pub(crate) fn mark_batch(&mut self, mappings: &[Mapping], fence: u64) -> Result<()> {
         self.idle()?;
-        let b = self.lookup(m)?;
-        if fence <= b.fence {
-            return Err(STALE);
+        if mappings.is_empty() {
+            return Err(INVALID);
         }
-        self.bindings
-            .get_mut(m.slot)
-            .and_then(Option::as_mut)
-            .ok_or(BAD)?
-            .fence = fence;
+        for (i, &m) in mappings.iter().enumerate() {
+            if fence <= self.lookup(m)?.fence {
+                return Err(STALE);
+            }
+            if mappings.get(..i).ok_or(BAD)?.contains(&m) {
+                return Err(EXISTS);
+            }
+        }
+        for m in mappings {
+            if let Some(Some(b)) = self.bindings.get_mut(m.slot) {
+                b.fence = fence;
+            }
+        }
         Ok(())
     }
 
@@ -198,7 +261,8 @@ impl<'a> Space<'a> {
         if completed < b.fence {
             return Err(BUSY);
         }
-        self.tree.check(b.start, b.end, b.base, b.access, true)?;
+        self.tree
+            .check(b.start, b.end, b.base, b.domain, b.access, true)?;
         self.apply(
             b,
             Update {
@@ -217,11 +281,41 @@ impl<'a> Space<'a> {
         update: Update,
         outcome: Result<()>,
     ) -> Result<()> {
+        arena.resolve(DRIVER, self.pool)?;
+        self.complete_in(arena, Aperture::Vram, update, outcome)
+    }
+
+    /// Confirm a SYS change against both the owning VRAM root and the
+    /// pinned backing. A failed acknowledgement leaves the update pending.
+    pub(crate) fn complete_sys(
+        &mut self,
+        vram: &Arena<'_>,
+        sys: &mut Arena<'_>,
+        update: Update,
+        outcome: Result<()>,
+    ) -> Result<()> {
+        self.check_sys(vram, sys)?;
+        self.complete_in(sys, Aperture::Sys, update, outcome)
+    }
+
+    fn complete_in(
+        &mut self,
+        arena: &mut Arena<'_>,
+        domain: Aperture,
+        update: Update,
+        outcome: Result<()>,
+    ) -> Result<()> {
         if self.pending != Some(update) {
             return Err(STALE);
         }
         let b = self.lookup(update.mapping)?;
-        arena.resolve(DRIVER, self.pool)?;
+        if b.domain != domain {
+            return Err(STALE);
+        }
+        let range = arena.resolve(self.owner, b.buffer)?;
+        if range.start != b.base || range.end - range.start != b.end - b.start {
+            return Err(STALE);
+        }
         outcome?;
         if update.remove {
             arena.unpin(self.owner, b.buffer)?;
@@ -231,15 +325,30 @@ impl<'a> Space<'a> {
         Ok(())
     }
 
-    /// Check both the serialized walk and the immutable mapping contract.
+    /// Existing callers exclusively consume local VRAM addresses.
     pub(crate) fn translate(&self, m: Mapping, va: u64, requested: Access) -> Result<u64> {
+        self.translate_in(m, va, Aperture::Vram, requested)
+    }
+
+    /// Check both the serialized walk and the immutable mapping contract.
+    /// The caller must explicitly request the aperture it will access.
+    pub(crate) fn translate_in(
+        &self,
+        m: Mapping,
+        va: u64,
+        domain: Aperture,
+        requested: Access,
+    ) -> Result<u64> {
         self.idle()?;
         let b = self.lookup(m)?;
+        if domain != b.domain {
+            return Err(DENIED);
+        }
         if va < b.start || va >= b.end {
             return Err(INVALID);
         }
-        let (addr, access) = self.tree.walk(va)?;
-        if addr != b.base + (va - b.start) || access != b.access {
+        let (addr, aperture, access) = self.tree.walk(va)?;
+        if aperture != b.domain || addr != b.base + (va - b.start) || access != b.access {
             return Err(BAD);
         }
         if !matches!(

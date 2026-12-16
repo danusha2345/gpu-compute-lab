@@ -149,7 +149,7 @@ static int edu_check_page(struct edu_device *d, dma_addr_t src, const void *expe
 #define GSP_BYTES (GSP_PAGES * BLOCK)
 #define GSP_CMD (51 * BLOCK)
 #define GSP_MSG (115 * BLOCK)
-#define GSP_SCRATCH (17 * BLOCK + 17)
+#define GSP_SCRATCH (22 * BLOCK)
 
 struct edu_bus {
     struct edu_device *device;
@@ -157,6 +157,7 @@ struct edu_bus {
     bool launched;
     u32 fault, mask, tpcs, regions;
     u64 candidate, free_bytes, table_pages, copied;
+    u64 posted, retired, payload, fence;
     unsigned int snapshots;
     dma_addr_t metadata;
     u8 *cpu;
@@ -466,6 +467,10 @@ void gcl_gsp_record(void *ctx, u32 mask, u32 tpcs, u32 regions, u64 bytes, const
     b->free_bytes = memory[0];
     b->table_pages = memory[1];
     b->copied = memory[2];
+    b->posted = memory[3];
+    b->retired = memory[4];
+    b->payload = memory[5];
+    b->fence = memory[6];
 }
 
 /* Model the two cold-start mailbox words without any physical mailbox
@@ -557,13 +562,16 @@ int gcl_boot_step(void *ctx, u32 step, u64 epoch, u32 fault)
              s->bus.snapshots != fault - 11))
             return -EILSEQ;
         if (rc && (s->bus.mask || s->bus.tpcs || s->bus.regions || s->bus.candidate ||
-                   s->bus.free_bytes || s->bus.table_pages || s->bus.copied))
+                   s->bus.free_bytes || s->bus.table_pages || s->bus.copied ||
+                   s->bus.posted || s->bus.retired || s->bus.payload || s->bus.fence))
             return -EILSEQ;
         if (!rc) {
             dev_info(&s->pdev->dev, "GCL_INFO epoch=%llu mask=%u tpcs=%u regions=%u candidate=%llu\n",
                      epoch, s->bus.mask, s->bus.tpcs, s->bus.regions, s->bus.candidate);
             dev_info(&s->pdev->dev, "GCL_MMU epoch=%llu tables=%llu copied=%llu free=%llu\n",
                      epoch, s->bus.table_pages, s->bus.copied, s->bus.free_bytes);
+            dev_info(&s->pdev->dev, "GCL_CE epoch=%llu posted=%llu retired=%llu bytes=%llu fence=%llu\n",
+                     epoch, s->bus.posted, s->bus.retired, s->bus.payload, s->bus.fence);
         }
         return rc;
     case BOOT_RECHECK:

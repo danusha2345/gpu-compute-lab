@@ -19,6 +19,7 @@ pub(crate) struct Report {
     pub free: u64,
     pub tables: u64,
     pub copied: u64,
+    pub channel: crate::queue::channel::Stats,
 }
 
 #[inline(never)]
@@ -41,7 +42,11 @@ pub(crate) fn exercise(
     let (_, image, _) = unsafe { scratch.align_to_mut::<u64>() };
     let (tables, copied) = contexts(&mut arena, image)?;
     check(arena.free_bytes() == initial)?;
+    // Reuse the same allocation owner and ranges after both contexts drain.
+    let channel = crate::queue::channel::exercise(&mut arena, image)?;
+    check(arena.free_bytes() == initial)?;
     Ok(Report {
+        channel,
         free: arena.free_bytes(),
         tables,
         copied,

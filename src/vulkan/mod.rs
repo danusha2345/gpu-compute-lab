@@ -2,10 +2,12 @@
 //! dispatches. A third, read-only lookup table stays resident across jobs.
 //! No OpenCL or CUDA dependency. The OS Vulkan driver owns the physical ring.
 mod arena;
-pub use arena::Arena;
+pub use arena::{Arena, ReuseStats};
 mod commands;
 mod device;
 mod memory;
+mod pipeline;
+pub use pipeline::{Pipeline, Ticket};
 mod tune;
 
 use crate::{ComputeQueue, transfer};
@@ -189,8 +191,8 @@ impl Queue {
         self.words
     }
 
-    /// Completed queue submissions, including the initial lookup upload
-    /// and each subsequent table replacement.
+    /// Successful submissions, including pending work, the initial lookup
+    /// upload and each subsequent table replacement.
     pub fn submissions(&self) -> u64 {
         self.engine.as_ref().unwrap().commands.submissions
     }
@@ -235,14 +237,14 @@ impl Queue {
         Ok(())
     }
 
-    fn with_engine(&mut self, run: impl FnOnce(&mut Engine) -> Result<()>) -> Result<()> {
+    fn with_engine<T>(&mut self, run: impl FnOnce(&mut Engine) -> Result<T>) -> Result<T> {
         if self.failed {
             return Err("Vulkan queue closed after a failure".into());
         }
         self.failed = true;
-        run(self.engine.as_mut().unwrap())?;
+        let output = run(self.engine.as_mut().unwrap())?;
         self.failed = false;
-        Ok(())
+        Ok(output)
     }
 
     /// Replace all 256 lookup entries. Entry i is XORed into each update

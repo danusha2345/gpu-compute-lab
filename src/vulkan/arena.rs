@@ -1,8 +1,14 @@
 //! Synchronous transfers and resident compute on one exclusive Vulkan queue.
 //! Handles never encode a GPU address. Transfers require whole 32-bit words.
 mod compute;
-use super::{Result, device::Context, memory::Buffer};
+mod reuse;
+use super::{
+    Result,
+    device::Context,
+    memory::{Buffer, Kind},
+};
 use ash::vk;
+pub use reuse::ReuseStats;
 use std::{
     cell::Cell,
     collections::HashMap,
@@ -62,12 +68,25 @@ struct State {
     submissions: u64,
     kernels: HashMap<u64, compute::Kernel>,
     buffers: HashMap<u64, Buffer>,
+    cache: reuse::Cache,
     staging: Option<Buffer>,
     // Declared last so the Vulkan device and loader outlive all children.
     ctx: Context,
 }
 
 impl State {
+    fn fresh(&mut self, bytes: usize, kind: Kind) -> Result<Buffer> {
+        // Every buffer has a dedicated VkDeviceMemory. Count idle allocations
+        // too and always reserve one slot for staging (including replacement).
+        let required = self.buffers.len() + 1 + usize::from(!matches!(kind, Kind::Staging));
+        let limit = self.ctx.limits.max_memory_allocation_count as usize;
+        let spare = limit
+            .checked_sub(required)
+            .ok_or("Vulkan allocation count exhausted")?;
+        self.cache.trim_to(spare);
+        Buffer::new(&self.ctx, bytes / 4, kind, || self.cache.trim_to(0))
+    }
+
     fn buffer(&mut self, id: u64) -> Result<&mut Buffer> {
         self.buffers
             .get_mut(&id)
@@ -89,7 +108,7 @@ impl State {
         {
             // Drop the old allocation first, even when at the device limit.
             self.staging = None;
-            self.staging = Some(Buffer::staging(&self.ctx, bytes / 4)?);
+            self.staging = Some(self.fresh(bytes, Kind::Staging)?);
         }
         Ok(self.staging.as_mut().unwrap())
     }
@@ -198,6 +217,11 @@ pub struct Arena {
 unsafe impl Send for Arena {}
 
 impl Arena {
+    /// Open an explicit CPU Vulkan device for tests. A PCI pin is incompatible.
+    pub fn software() -> Result<Self> {
+        Self::new(Context::software()?)
+    }
+
     /// Open precisely the requested PCI function, rechecking it at creation.
     pub fn open(pci: &str) -> Result<Self> {
         let pin = crate::identity::canonical_pci(pci)?;
@@ -219,6 +243,7 @@ impl Arena {
             submissions: 0,
             kernels: HashMap::new(),
             buffers: HashMap::new(),
+            cache: reuse::Cache::new(),
             staging: None,
             ctx,
         });
@@ -280,17 +305,16 @@ impl Arena {
     fn allocate(&mut self, bytes: usize, shared: bool) -> Result<u64> {
         let state = self.live()?;
         check_range(state.ctx.limits.max_storage_buffer_range as usize, 0, bytes)?;
-        // Buffer uses one dedicated allocation. Reserve another for staging.
-        if state.buffers.len() + 2 > state.ctx.limits.max_memory_allocation_count as usize {
-            return Err("Vulkan allocation count exhausted".into());
-        }
         let id = next_id()?;
         if shared {
-            let buffer = Buffer::shared(&state.ctx, bytes / 4)?;
+            let buffer = match state.cache.take(bytes as u64)? {
+                Some(buffer) => buffer,
+                None => state.fresh(bytes, Kind::Shared)?,
+            };
             state.buffers.insert(id, buffer);
             return Ok(id);
         }
-        let buffer = Buffer::storage(&state.ctx, bytes / 4)?;
+        let buffer = state.fresh(bytes, Kind::Storage)?;
         let handle = buffer.handle;
         // Establish ownership before submission, even if initialization fails.
         state.buffers.insert(id, buffer);
@@ -301,7 +325,13 @@ impl Arena {
     pub fn free(&mut self, id: u64) -> Result<()> {
         let state = self.live()?;
         state.buffer(id)?.available()?;
-        state.buffers.remove(&id);
+        // live() excludes pending GPU use. The external pointer lease has
+        // ended. Retire the ID before handing ownership to this arena's cache.
+        let buffer = state
+            .buffers
+            .remove(&id)
+            .ok_or("unknown Vulkan arena buffer")?;
+        state.cache.put(buffer);
         Ok(())
     }
 

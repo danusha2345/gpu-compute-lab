@@ -9,10 +9,47 @@ type Result<T> = std::result::Result<T, String>;
 const MAX_BYTES: u64 = 64 << 20;
 
 #[derive(Clone, Copy)]
-enum Kind {
+pub(super) enum Kind {
     Storage,
     Staging,
     Shared,
+}
+
+enum AllocationError {
+    Driver(&'static str, vk::Result),
+    Other(String),
+}
+
+impl From<String> for AllocationError {
+    fn from(value: String) -> Self {
+        Self::Other(value)
+    }
+}
+
+// Retry once only if releasing idle allocations could resolve the original
+// failure. The first attempt has already dropped every partial acquisition.
+fn allocate_with_reclaim<T>(
+    mut attempt: impl FnMut() -> std::result::Result<T, AllocationError>,
+    reclaim: impl FnOnce() -> bool,
+) -> Result<T> {
+    use AllocationError::*;
+    let mut result = attempt();
+    if matches!(
+        &result,
+        Err(Driver(
+            _,
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                | vk::Result::ERROR_OUT_OF_HOST_MEMORY
+                | vk::Result::ERROR_TOO_MANY_OBJECTS
+        ))
+    ) && reclaim()
+    {
+        result = attempt();
+    }
+    result.map_err(|error| match error {
+        Driver(api, code) => format!("{api}: {}", code.as_raw()),
+        Other(message) => message,
+    })
 }
 
 fn byte_count(words: usize, limit: u64) -> Result<u64> {
@@ -84,6 +121,7 @@ fn select(
 pub(super) struct Buffer {
     pub handle: vk::Buffer,
     pub bytes: u64,
+    pub allocation_size: u64,
     device: Device,
     memory: vk::DeviceMemory,
     mapped: Option<NonNull<u8>>,
@@ -95,15 +133,20 @@ pub(super) struct Buffer {
 
 impl Buffer {
     pub fn storage(ctx: &Context, words: usize) -> Result<Self> {
-        Self::new(ctx, words, Kind::Storage)
+        Self::new(ctx, words, Kind::Storage, || false)
     }
 
     pub fn staging(ctx: &Context, words: usize) -> Result<Self> {
-        Self::new(ctx, words, Kind::Staging)
+        Self::new(ctx, words, Kind::Staging, || false)
     }
 
-    pub fn shared(ctx: &Context, words: usize) -> Result<Self> {
-        Self::new(ctx, words, Kind::Shared)
+    pub fn zero_mapped(&mut self) -> Result<()> {
+        self.available()?;
+        let ptr = self.mapped.ok_or("Vulkan buffer is not mapped")?;
+        // SAFETY: dedicated, fully mapped, exclusively held allocation, with
+        // no pending GPU use. All bytes, including any padding, are replaced.
+        unsafe { ptr.as_ptr().write_bytes(0, self.allocation_size as usize) };
+        self.sync(false, 0, self.bytes)
     }
 
     pub fn is_mapped(&self) -> bool {
@@ -138,7 +181,21 @@ impl Buffer {
         self.heap
     }
 
-    fn new(ctx: &Context, words: usize, kind: Kind) -> Result<Self> {
+    pub fn new(
+        ctx: &Context,
+        words: usize,
+        kind: Kind,
+        reclaim: impl FnOnce() -> bool,
+    ) -> Result<Self> {
+        allocate_with_reclaim(|| Self::create(ctx, words, kind), reclaim)
+    }
+
+    fn create(
+        ctx: &Context,
+        words: usize,
+        kind: Kind,
+    ) -> std::result::Result<Self, AllocationError> {
+        use AllocationError::Driver;
         let mut usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
         let limit = match kind {
             Kind::Storage | Kind::Shared => {
@@ -156,10 +213,11 @@ impl Buffer {
         // SAFETY: valid length and usage, exclusive queue, same device for
         // all operations. The owner below cleans up every partial acquisition.
         let handle = unsafe { device.create_buffer(&info, None) }
-            .map_err(|e| format!("vkCreateBuffer: {}", e.as_raw()))?;
+            .map_err(|e| Driver("vkCreateBuffer", e))?;
         let mut out = Self {
             handle,
             bytes,
+            allocation_size: 0,
             device,
             memory: vk::DeviceMemory::null(),
             mapped: None,
@@ -170,8 +228,9 @@ impl Buffer {
         };
         let req = unsafe { out.device.get_buffer_memory_requirements(handle) };
         if !(bytes..=MAX_BYTES).contains(&req.size) {
-            return Err(format!("unsupported Vulkan allocation size {}", req.size));
+            return Err(format!("unsupported Vulkan allocation size {}", req.size).into());
         }
+        out.allocation_size = req.size;
         let (index, ty) = select(&ctx.memory, req, kind)?;
         out.heap = ty.heap_index;
         out.coherent = ty.property_flags.contains(Flags::HOST_COHERENT);
@@ -188,26 +247,26 @@ impl Buffer {
             out.memory = out
                 .device
                 .allocate_memory(&alloc, None)
-                .map_err(|e| format!("vkAllocateMemory: {}", e.as_raw()))?;
+                .map_err(|e| Driver("vkAllocateMemory", e))?;
             out.device
                 .bind_buffer_memory(handle, out.memory, 0)
-                .map_err(|e| format!("vkBindBufferMemory: {}", e.as_raw()))?;
+                .map_err(|e| Driver("vkBindBufferMemory", e))?;
             if matches!(kind, Kind::Staging | Kind::Shared) {
                 let ptr = out
                     .device
                     .map_memory(out.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
-                    .map_err(|e| format!("vkMapMemory: {}", e.as_raw()))?;
+                    .map_err(|e| Driver("vkMapMemory", e))?;
                 let Some(mapped) = NonNull::<u8>::new(ptr.cast()) else {
                     out.device.unmap_memory(out.memory);
-                    return Err("vkMapMemory returned null".into());
+                    return Err(AllocationError::Other("vkMapMemory returned null".into()));
                 };
                 out.mapped = Some(mapped);
                 if matches!(kind, Kind::Shared) && !mapped.as_ptr().addr().is_multiple_of(64) {
-                    return Err("shared Vulkan mapping lacks 64-byte alignment".into());
+                    return Err(AllocationError::Other(
+                        "shared Vulkan mapping lacks 64-byte alignment".into(),
+                    ));
                 }
-                // Ensure that even a read before the first upload is defined.
-                mapped.as_ptr().write_bytes(0, bytes as usize);
-                out.sync(false, 0, bytes)?;
+                out.zero_mapped()?;
             }
         }
         Ok(out)
@@ -330,6 +389,66 @@ impl Drop for Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reclaim_only_for_pressure_and_only_once() {
+        use AllocationError::Driver;
+        for code in [
+            vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+            vk::Result::ERROR_TOO_MANY_OBJECTS,
+        ] {
+            let mut attempts = 0;
+            let recovered = allocate_with_reclaim(
+                || {
+                    attempts += 1;
+                    if attempts == 1 {
+                        Err(Driver("alloc", code))
+                    } else {
+                        Ok(7)
+                    }
+                },
+                || true,
+            )
+            .unwrap();
+            assert_eq!((attempts, recovered), (2, 7));
+            let mut attempts = 0;
+            let failed = allocate_with_reclaim::<()>(
+                || {
+                    attempts += 1;
+                    Err(Driver("alloc", code))
+                },
+                || false,
+            );
+            assert!(failed.is_err());
+            assert_eq!(attempts, 1);
+        }
+        let lost = vk::Result::ERROR_DEVICE_LOST;
+        let error = allocate_with_reclaim::<()>(
+            || Err(Driver("alloc", lost)),
+            || panic!("must propagate device loss"),
+        )
+        .unwrap_err();
+        assert_eq!(error, format!("alloc: {}", lost.as_raw()));
+        let mut attempts = 0;
+        let error = allocate_with_reclaim::<()>(
+            || {
+                attempts += 1;
+                Err(Driver(
+                    "alloc",
+                    if attempts == 1 {
+                        vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                    } else {
+                        lost
+                    },
+                ))
+            },
+            || true,
+        )
+        .unwrap_err();
+        assert_eq!(attempts, 2);
+        assert_eq!(error, format!("alloc: {}", lost.as_raw()));
+    }
 
     #[test]
     fn bounded_sizes_obey_descriptor_limit() {

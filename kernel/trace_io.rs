@@ -46,6 +46,27 @@ pub unsafe extern "C" fn gcl_trace_io(
         attempt,
     };
     (|| -> Result<()> {
+        if header[0] == trace::RELEASE {
+            if len != trace::BYTES {
+                return Err(trace::INVALID);
+            }
+            if header != trace::release(*out)? || out[12] != fence || token != out[13] {
+                return Err(trace::STALE);
+            }
+            let end = trace::end_receipt(header, fence)?;
+            let plan = retained::Plan::parse(
+                [u64::from_le_bytes(*b"GCL2END\0"), header[1], token, 0],
+                crate::upload::REQUEST_BYTES,
+                previous,
+                fence,
+                [token, 0],
+            )?;
+            info[9] = 2;
+            plan.execute(&mut Port(ctx), false)?;
+            *out = end;
+            info[9] = 3;
+            return Ok(());
+        }
         cursor.check(header, len)?;
         // SAFETY: check covered the exact payload size.
         let bytes = unsafe { core::slice::from_raw_parts(data.add(trace::BYTES), trace::PAGE) };

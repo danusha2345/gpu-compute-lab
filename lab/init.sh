@@ -124,6 +124,23 @@ if busybox grep -qw 'gcl_dual=1' /proc/cmdline; then
     expect_queue "$vpeer" 0 167 167 0 47
     unload
     [ ! -e /dev/gcl-vgpu1 ] && [ ! -e "$vpeer/gcl_queue" ] || fail trace-remains
+    for mode in objects objects-fault; do
+        options=
+        if [ "$mode" = objects-fault ]; then options=inject_user_timeout=1; fi
+        busybox insmod /gcl_pci.ko lab=1 dual=1 $options || fail "load-$mode"
+        /gcl-submit "$mode" || fail "client-$mode"
+        if [ "$mode" = objects ]; then
+            expect_queue "$vdev" 0 172 172 0 52
+            expect_queue "$vpeer" 0 171 171 0 51
+        else
+            expect_queue "$vdev" 0 166 166 0 46
+            expect_queue "$vpeer" -110 164 163 1 44
+        fi
+        unload
+        [ ! -e /dev/gcl-vgpu1 ] && [ ! -e "$vpeer/gcl_queue" ] || fail "peer-$mode"
+    done
+    busybox dmesg | busybox sed -n 's/^.*GCL_LEASE /GCL_LEASE /p' | busybox tail -n 6
+    busybox dmesg | busybox sed -n 's/^.*GCL_RESET_DRAIN /GCL_RESET_DRAIN /p' | busybox tail -n 1
     if busybox dmesg | busybox grep -Eq 'BUG:|WARNING: CPU:|Oops:|general protection fault'; then
         fail dual-kernel-diagnostic
     fi

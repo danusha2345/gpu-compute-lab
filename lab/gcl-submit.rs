@@ -3,7 +3,12 @@
 mod dma;
 #[cfg(target_os = "linux")]
 mod dual;
+#[cfg(target_os = "linux")]
+mod objects;
 mod stream;
+#[cfg(target_os = "linux")]
+#[path = "../kernel/trace.rs"]
+mod trace;
 #[path = "../kernel/upload.rs"]
 mod upload;
 
@@ -196,6 +201,10 @@ fn main() -> io::Result<()> {
         #[cfg(target_os = "linux")]
         [arg] if arg == "dma-fault" => return dma::run(true),
         #[cfg(target_os = "linux")]
+        [arg] if arg == "objects" => return objects::run(false),
+        #[cfg(target_os = "linux")]
+        [arg] if arg == "objects-fault" => return objects::run(true),
+        #[cfg(target_os = "linux")]
         [arg] if arg == "dual-reset" => return dual::rebind(),
         #[cfg(target_os = "linux")]
         [arg] if arg == "dual" => return dual::run(false),
@@ -209,7 +218,7 @@ fn main() -> io::Result<()> {
         [arg] if arg == "2" => 2,
         _ => {
             return Err(io::Error::other(
-                "usage: gcl-submit 1|2|pre-unbind|post-unbind|stream|display|fault|isolation|dual|dual-fault|dual-reset|dma|dma-fault",
+                "usage: gcl-submit 1|2|pre-unbind|post-unbind|stream|display|fault|isolation|dual|dual-fault|dual-reset|objects|objects-fault|dma|dma-fault",
             ));
         }
     };

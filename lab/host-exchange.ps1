@@ -1,5 +1,5 @@
 #requires -Version 5.1
-# cargo build --offline --locked --release --example peer_probe --example host_exchange
+# cargo build --offline --locked --release --example peer_probe --example host_exchange --example route_report
 # .\lab\host-exchange.ps1 0000:01:00.0 0000:21:00.0
 [CmdletBinding()]
 param(
@@ -33,6 +33,7 @@ if ($env:GCL_REQUIRE_PAIR -and $env:GCL_REQUIRE_PAIR -cne $key) {
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $probe = (Resolve-Path -LiteralPath (Join-Path $BinDir 'peer_probe.exe')).Path
 $client = (Resolve-Path -LiteralPath (Join-Path $BinDir 'host_exchange.exe')).Path
+$reporter = (Resolve-Path -LiteralPath (Join-Path $BinDir 'route_report.exe')).Path
 $smi = (Get-Command nvidia-smi.exe -CommandType Application | Select-Object -First 1).Source
 $name = 'host-exchange-{0}-{1}' -f [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ'),[guid]::NewGuid().ToString('N')
 $folder = (New-Item -ItemType Directory -Path (Join-Path $root "results\$name")).FullName
@@ -40,7 +41,7 @@ Write-Host "Evidence directory $folder"
 $manifest = Join-Path $folder 'run.txt'
 "pair=$key node=$env:COMPUTERNAME os=$([Environment]::OSVersion) direct=NOT_RUN desktop=$DesktopPci" |
     Set-Content -LiteralPath $manifest -Encoding UTF8
-foreach ($path in $probe,$client,$smi,$PSCommandPath) {
+foreach ($path in $probe,$client,$reporter,$smi,$PSCommandPath) {
     "sha256=$((Get-FileHash -LiteralPath $path).Hash) file=$path" |
         Add-Content -LiteralPath $manifest -Encoding UTF8
 }
@@ -157,7 +158,6 @@ foreach ($d in $before) {
 }
 $inventory = Invoke-ExchangeTool 'peer_probe' $probe ($pair -join ' ')
 foreach ($d in $before) { Confirm-ExchangeIdentity $inventory $d }
-Write-Output $inventory
 Start-Sleep -Milliseconds 1200
 foreach ($phase in 'ready','after') {
     foreach ($d in $before) {
@@ -172,5 +172,16 @@ foreach ($phase in 'ready','after') {
         Confirm-ExchangeResults $result
     }
 }
-Write-Output $result
+# Keep machine identifiers in the private inputs. Publish only the validated
+# aggregate after both driver-identity checks and the offline cross-check.
+$routeArgs = '--strict "{0}" "{1}"' -f (Join-Path $folder 'peer_probe.stdout'),(Join-Path $folder 'host_exchange.stdout')
+$report = Invoke-ExchangeTool 'route_report' $reporter $routeArgs
+$records = @($report -split '\r?\n')
+$header = $records[0] | ConvertFrom-Json
+if ($records.Count -ne 18 -or $header.schema -ne 1 -or $header.identity -cne 'verified' -or
+    $header.a -cne $pair[0] -or $header.b -cne $pair[1]) {
+    throw 'Invalid route report or mismatched pair'
+}
+[IO.File]::WriteAllText((Join-Path $folder 'routes.jsonl'),$report + [Environment]::NewLine)
+Write-Output $report
 "PASS verified pair=$key evidence=$folder direct=NOT_RUN" | Tee-Object -FilePath (Join-Path $folder 'verified.txt')

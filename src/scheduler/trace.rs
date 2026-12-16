@@ -16,12 +16,31 @@ pub struct Session {
     cursor: wire::Cursor,
     fence: u64,
     pending: Option<(Header, Claim)>,
+    last: Option<Header>,
 }
 
 /// The claim cannot be replaced by an unrelated numeric range identifier.
 pub struct Completion {
     claim: Claim,
     header: Header,
+}
+
+pub struct Release {
+    request: Header,
+    expected: Header,
+}
+
+impl Release {
+    pub fn request(&self) -> &Header {
+        &self.request
+    }
+
+    pub fn confirm(self, receipt: Header) -> Result<()> {
+        if receipt != self.expected {
+            return Err("release identity or fence mismatch".into());
+        }
+        Ok(())
+    }
 }
 
 impl Completion {
@@ -55,7 +74,20 @@ impl Session {
             },
             fence: reply[12],
             pending: None,
+            last: None,
         })
+    }
+
+    /// Consume the lease before issuing the final command. Close the file on
+    /// any error. The caller must validate the reply before reporting release.
+    pub fn into_release(self) -> Result<Release> {
+        if self.pending.is_some() {
+            return Err("receipt outstanding".into());
+        }
+        let ack = self.last.ok_or("no retained page")?;
+        let request = wire::release(ack).map_err(|_| "invalid final sequence")?;
+        let expected = wire::end_receipt(request, self.fence).map_err(|_| "fence exhausted")?;
+        Ok(Release { request, expected })
     }
 
     pub fn prepare(
@@ -118,6 +150,7 @@ impl Session {
         }
         let (_, claim) = self.pending.take().ok_or("claim missing")?;
         self.fence = last;
+        self.last = Some(received);
         self.cursor.previous = request[1];
         self.cursor.token = token;
         self.cursor.job = request[5];
@@ -183,6 +216,32 @@ mod tests {
                 .publish_verified(&mut other, || {})
         );
         assert!(ledger.complete() && other.complete());
+    }
+
+    #[test]
+    fn release_requires_an_idle_lease_and_both_fences() {
+        let open = || Session::from_welcome(wire::welcome([8, 9, 4], 160), 4).unwrap();
+        assert!(open().into_release().is_err());
+        let mut ledger = Ranges::new(1, JobEpoch::default()).unwrap();
+        let claim = ledger.claim(1).unwrap().unwrap();
+        for trial in 0..=17 {
+            let mut s = open();
+            let h = s.prepare(&ledger, &claim, 12, 1, &[7; PAGE]).unwrap();
+            if trial == 0 {
+                assert!(s.into_release().is_err());
+                continue;
+            }
+            s.complete(wire::acknowledged(h, 161, 163, 161)).unwrap();
+            let release = s.into_release().unwrap();
+            let mut reply = *release.request();
+            reply[0] = wire::ENDED;
+            reply[11] = 164;
+            reply[12] = 165;
+            if trial <= 16 {
+                reply[trial - 1] ^= 1;
+            }
+            assert_eq!(release.confirm(reply).is_ok(), trial == 17);
+        }
     }
 
     #[test]

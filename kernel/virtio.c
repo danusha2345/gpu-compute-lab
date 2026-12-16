@@ -157,6 +157,7 @@ struct gcl_session {
     u64 stream[2]; /* first fence of the lease, display flag */
     u64 reply[8];
     u64 session, trace[16];
+    bool ended; /* Successful V5 release permits reads of the final receipt only. */
     bool traced; /* Once negotiated, this fd cannot switch to a legacy ABI. */
     u64 instance, permit; /* Instance changes even if a reset reuses fence 161. */
     u64 pair[128]; /* Opaque Rust state, initialized iff permit != 0. */
@@ -184,6 +185,16 @@ static int gcl_open(struct inode *inode, struct file *file)
     return nonseekable_open(inode, file);
 }
 
+/* Under q->lock. A quarantined page stays owned until device reset. */
+static void gcl_log_lease(struct gcl_session *s, const char *reason, u64 token, u64 before)
+{
+    struct gcl_vq *q = s->q;
+
+    pr_info("GCL_LEASE session=%llu device=%llu slot=%u token=%llu reason=%s before=%llu last=%llu status=%d inflight=%u\n",
+            s->session, q->incarnation, q->second ? 4U : 3U, token,
+            reason, before, q->last_fence, q->status, q->inflight);
+}
+
 static int gcl_close(struct inode *inode, struct file *file)
 {
     struct gcl_session *s = file->private_data;
@@ -191,6 +202,8 @@ static int gcl_close(struct inode *inode, struct file *file)
 
     mutex_lock(&q->lock);
     if (q->owner == s) {
+        u64 before = q->last_fence;
+
         // Never touch a detached transport or recycle a quarantined page.
         // A partial read does not affect resource ownership.
         if (q->live && !q->status && s->stream[0]) {
@@ -198,6 +211,9 @@ static int gcl_close(struct inode *inode, struct file *file)
             if (!q->status && q->inflight)
                 q->status = -EIO;
         }
+        if (s->traced && s->stream[0])
+            gcl_log_lease(s, !q->live ? "detached" : q->status ? "quarantine" : "close",
+                          s->stream[0], before);
         q->owner = NULL;
     }
     mutex_unlock(&q->lock);
@@ -297,7 +313,7 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
     struct gcl_session *s = file->private_data;
     struct gcl_vq *q = s->q;
     u64 before;
-    bool v5;
+    bool v5, ended = false;
     void *request;
     int rc;
 
@@ -318,6 +334,8 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
         rc = -ENODEV;
     else if (q->status)
         rc = q->status;
+    else if (s->ended)
+        rc = -EPIPE;
     else if (s->pending || (q->owner && q->owner != s))
         rc = -EBUSY;
     else if ((s->traced && !v5) || (v5 && len < sizeof(s->trace)))
@@ -332,7 +350,9 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
                 s->stream[0], s->trace[5], s->trace[6], s->trace[8], before, s->traced
             };
 
-            rc = gcl_trace_io(q, request, len, info, s->trace, inject_user_timeout);
+            rc = gcl_trace_io(q, request, len, info, s->trace,
+                              inject_user_timeout && (!dual || q->second));
+            ended = info[9] == 3;
             if (rc && info[9] == 2)
                 q->status = rc;
         } else {
@@ -351,8 +371,11 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
 
                 s->traced = true;
                 s->previous = h[1];
-                s->stream[0] = h[13];
-                if (h[1])
+                s->ended = ended;
+                s->stream[0] = ended ? 0 : h[13];
+                if (ended)
+                    gcl_log_lease(s, "release", h[13], before);
+                else if (h[1])
                     pr_info("GCL_KERNEL_TRACE session=%llu device=%llu slot=%llu seq=%llu job=%llu gen=%llu range=%llu attempt=%llu worker=%llu digest=%016llx first=%llu last=%llu token=%llu\n",
                             h[2], h[3], h[4], h[1], h[5], h[6], h[7], h[8],
                             h[9], h[10], h[11], h[12], h[13]);
@@ -361,8 +384,8 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
                 s->instance = atomic64_inc_return(&serial);
             if (!s->stream[0])
                 s->permit = 0;
-            /* HELLO reserves the fence cursor until close, even before PUT. */
-            q->owner = (s->traced || s->stream[0]) ? s : NULL;
+            /* GET reserves the cursor until explicit release or last close. */
+            q->owner = !s->ended && (s->traced || s->stream[0]) ? s : NULL;
             s->pending = true;
             s->pos = 0;
         }
@@ -432,6 +455,9 @@ static void gcl_vq_release(struct virtio_device *vdev)
         while (virtqueue_detach_unused_buf(q->control))
             ;
         vdev->config->del_vqs(vdev);
+        if (q->status && q->inflight)
+            pr_info("GCL_RESET_DRAIN device=%llu slot=%u outstanding=%u reset=1\n",
+                    q->incarnation, q->second ? 4U : 3U, q->inflight);
     }
     for (i = 0; i < GCL_DEPTH; i++)
         if (q->pool[i])

@@ -4,9 +4,51 @@
 param(
     [string] $Qemu = 'C:\Program Files\qemu\qemu-system-x86_64.exe',
     [ValidateRange(5,600)] [int] $TimeoutSeconds = 90,
-    [switch] $Dual
+    [switch] $Dual,
+    [string] $TraceLog
 )
 $ErrorActionPreference = 'Stop'
+
+function Confirm-GuestLeases([string[]] $Lines) {
+    $owners = @($Lines -cmatch '^GCL_OWNER ')
+    $events = @($Lines -cmatch '^GCL_LEASE ')
+    $reset = @($Lines -cmatch '^GCL_RESET_DRAIN ')
+    if ($owners.Count -ne 6 -or $events.Count -ne 6 -or $reset.Count -ne 1 -or
+        @($Lines -ceq 'GCL_OBJECTS_OK owners=4 uploads=7 explicit=3 implicit=1').Count -ne 1 -or
+        @($Lines -ceq 'GCL_OBJECT_FAULT_OK isolated=4 healthy=3 outstanding=1').Count -ne 1) {
+        throw 'Missing owner, release or reset records'
+    }
+    # slot, token, exit, uploads, last ACK, before/after cleanup, status, outstanding
+    $expected = @(
+        '3 161 release 3 165 165 167 0 0'
+        '4 161 close 2 164 164 166 0 0'
+        '3 168 release 1 170 170 172 0 0'
+        '4 167 release 1 169 169 171 0 0'
+        '4 161 quarantine 1 163 164 164 -110 1'
+        '3 161 release 2 164 164 166 0 0'
+    )
+    $ids = @()
+    $dev = @()
+    foreach ($i in 0..5) {
+        $slot,$token,$exitKind,$n,$ack,$before,$after,$status,$outstanding = $expected[$i].Split(' ')
+        if ($owners[$i] -cnotmatch '^GCL_OWNER session=([1-9][0-9]*) device=([1-9][0-9]*) ') {
+            throw "Missing identity for owner $i"
+        }
+        $ids += $Matches[1]
+        $dev += $Matches[2]
+        $tag = "session=$($ids[$i]) device=$($dev[$i]) slot=$slot token=$token reason=$exitKind"
+        if ($owners[$i] -cne "GCL_OWNER $tag uploads=$n last=$ack" -or
+            $events[$i] -cne "GCL_LEASE $tag before=$before last=$after status=$status inflight=$outstanding") {
+            throw "Owner and kernel disagree at step $i"
+        }
+    }
+    if (@($ids[0..3] | Sort-Object -Unique).Count -ne 4 -or $ids[4] -eq $ids[5] -or
+        @($dev | Sort-Object -Unique).Count -ne 4 -or $dev[0] -ne $dev[2] -or $dev[1] -ne $dev[3] -or
+        $reset[0] -cne "GCL_RESET_DRAIN device=$($dev[4]) slot=4 outstanding=1 reset=1") {
+        throw 'Invalid ownership, reuse or reset'
+    }
+    Write-Output 'GCL_LEASES_VERIFIED owners=6 releases=4 close=1 quarantine=1 reset=1'
+}
 
 function Confirm-GuestTrace([string[]] $Lines) {
     $claims = @($Lines -cmatch '^GCL_CLAIM ')
@@ -45,6 +87,15 @@ function Confirm-GuestTrace([string[]] $Lines) {
         throw 'Inconsistent queue ownership'
     }
     Write-Output 'GCL_TRACE_VERIFIED requests=5 sessions=3 devices=2 published=3'
+}
+
+# Replay checks only serial protocol records. No guest or display is opened.
+if ($PSBoundParameters.ContainsKey('TraceLog')) {
+    if (!$TraceLog -or $Dual) { throw 'Supply only the saved dual trace' }
+    $lines = Get-Content -LiteralPath $TraceLog
+    Confirm-GuestTrace $lines
+    Confirm-GuestLeases $lines
+    return
 }
 
 function Get-DisplayBudget {
@@ -220,6 +271,7 @@ try {
     }
     if ($Dual) {
         Confirm-GuestTrace $traceLines
+        Confirm-GuestLeases $traceLines
         Write-Output 'PASS dual devices=gclgpu,gclpeer frames=16 screens=32 pixels=32768 rgb_bytes=98304 corrupt_rejected=32 stale_rejected=30'
         return
     }

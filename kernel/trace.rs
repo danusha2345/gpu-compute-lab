@@ -4,6 +4,8 @@ pub const GET: u64 = u64::from_le_bytes(*b"GCL5GET\0");
 pub const READY: u64 = u64::from_le_bytes(*b"GCL5RDY\0");
 pub const PUT: u64 = u64::from_le_bytes(*b"GCL5PUT\0");
 pub const ACK: u64 = u64::from_le_bytes(*b"GCL5ACK\0");
+pub const RELEASE: u64 = u64::from_le_bytes(*b"GCL5REL\0");
+pub const ENDED: u64 = u64::from_le_bytes(*b"GCL5END\0");
 pub const PAGE: usize = 4096;
 pub type Header = [u64; 16];
 pub const BYTES: usize = size_of::<Header>();
@@ -91,9 +93,53 @@ pub fn acknowledged(mut h: Header, first: u64, last: u64, token: u64) -> Header 
     h
 }
 
+/// Release exactly the page from the last acknowledged upload. Bind all
+/// identity, job and checksum fields as well as its token. The descriptor
+/// becomes terminal after DETACH_BACKING and RESOURCE_UNREF have completed.
+pub fn release(mut ack: Header) -> Result<Header, i32> {
+    if ack[0] != ACK || ack[13] == 0 {
+        return Err(INVALID);
+    }
+    ack[0] = RELEASE;
+    ack[1] = ack[1].checked_add(1).ok_or(-75)?;
+    ack[11..13].fill(0);
+    Ok(ack)
+}
+
+pub fn end_receipt(mut request: Header, fence: u64) -> Result<Header, i32> {
+    if request[0] != RELEASE || request[13] == 0 {
+        return Err(INVALID);
+    }
+    request[0] = ENDED;
+    request[11] = fence.checked_add(1).ok_or(-75)?;
+    request[12] = fence.checked_add(2).ok_or(-75)?;
+    Ok(request)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn release_is_terminal_and_retains_identity() {
+        let mut h = [PUT, 6, 9, 10, 3, 7, 11, 0, 13, 0, 17, 0, 0, 161, 0, 0];
+        assert_eq!(release(h), Err(INVALID));
+        let ack = acknowledged(h, 166, 166, 161);
+        let req = release(ack).unwrap();
+        h[0] = RELEASE;
+        h[1] = 7;
+        assert_eq!(req, h);
+        let end = end_receipt(req, 166).unwrap();
+        h[0] = ENDED;
+        h[11] = 167;
+        h[12] = 168;
+        assert_eq!(end, h);
+        assert_eq!(release(end), Err(INVALID));
+        assert_eq!(end_receipt(req, u64::MAX - 1), Err(-75));
+        let mut last = ack;
+        last[1] = u64::MAX;
+        assert_eq!(release(last), Err(-75));
+    }
+
     #[test]
     fn validate_every_identity_and_cursor_before_reuse() {
         let c = Cursor {

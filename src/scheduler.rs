@@ -99,6 +99,7 @@ pub fn select(specs: &[String]) -> Result<Vec<Adapter>> {
             "auto" => None,
             "opencl" => Some(Backend::OpenCl),
             "cuda" => Some(Backend::Cuda),
+            "vulkan" => Some(Backend::Vulkan),
             _ => return Err(format!("unknown backend {mode}")),
         };
         parsed.push((identity::canonical_pci(pci)?, api));
@@ -141,6 +142,37 @@ fn devices(adapters: &[Adapter]) -> Vec<Device> {
 }
 
 impl Pool {
+    /// Calibrate each selected Vulkan GPU on its owner thread. The selected
+    /// pipelines and the resident buffers remain live in the returned pool.
+    /// Reports are returned in adapter order even if startup finishes out of order.
+    pub fn tuned_vulkan(adapters: Vec<Adapter>) -> Result<(Self, Vec<Calibration>)> {
+        if adapters.iter().any(|a| a.backend() != Backend::Vulkan) {
+            return Err("Vulkan calibration requires Vulkan adapters".into());
+        }
+        let (tx, rx) = mpsc::channel();
+        let pool = Self::build(devices(&adapters), diagnostic::WORDS, move |i| {
+            let mut q = adapters[i].vulkan_queue(diagnostic::WORDS)?;
+            let table_words = q.check_residency()?;
+            let tuning = q.tune()?;
+            tx.send((
+                i,
+                Calibration {
+                    device: q.info(),
+                    table_words,
+                    tuning,
+                },
+            ))
+            .map_err(|_| "calibration receiver disconnected")?;
+            Ok(Box::new(q))
+        })?;
+        let mut results: Vec<_> = rx.try_iter().collect();
+        results.sort_by_key(|(i, _)| *i);
+        if results.len() != pool.devices.len() {
+            return Err("incomplete calibration".into());
+        }
+        Ok((pool, results.into_iter().map(|(_, c)| c).collect()))
+    }
+
     pub fn new(adapters: Vec<Adapter>, words: usize) -> Result<Self> {
         Self::build(devices(&adapters), words, move |i| adapters[i].queue(words))
     }
@@ -155,9 +187,35 @@ impl Pool {
         words: usize,
         program: Program<'_>,
     ) -> Result<Self> {
+        // SAFETY: same requirements. No SPIR-V binary provided here.
+        unsafe { Self::with_program_spirv(adapters, words, program, None) }
+    }
+
+    /// Optional Vulkan implementation of the same application kernel.
+    ///
+    /// # Safety
+    /// Each supplied implementation must follow the requirements of
+    /// Adapter::queue_with_program or Adapter::vulkan_with_spirv respectively.
+    pub unsafe fn with_program_spirv(
+        adapters: Vec<Adapter>,
+        words: usize,
+        program: Program<'_>,
+        spirv: Option<&[u8]>,
+    ) -> Result<Self> {
+        if spirv.is_none() && adapters.iter().any(|a| a.backend() == Backend::Vulkan) {
+            return Err("Vulkan backend requires a SPIR-V kernel".into());
+        }
+        let spirv = spirv.map(<[u8]>::to_vec);
         let source = program.opencl.to_owned();
         let ptx = program.ptx.map(|p| p.to_owned());
         Self::build(devices(&adapters), words, move |i| {
+            if adapters[i].backend() == Backend::Vulkan {
+                let bytes = spirv.as_deref().ok_or("missing SPIR-V")?;
+                // SAFETY: caller supplies a trusted implementation of this ABI.
+                return Ok(Box::new(unsafe {
+                    adapters[i].vulkan_with_spirv(words, bytes)?
+                }));
+            }
             let p = Program {
                 opencl: &source,
                 ptx: ptx.as_deref(),
@@ -358,4 +416,11 @@ impl Drop for Pool {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+#[derive(Debug)]
+pub struct Calibration {
+    pub device: String,
+    pub table_words: usize,
+    pub tuning: crate::vulkan::Tuning,
 }

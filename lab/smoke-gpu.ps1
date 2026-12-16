@@ -5,11 +5,12 @@ param(
     [string] $Pci,
     [switch] $VmmOnly,
     [switch] $TimelineOnly,
-    [switch] $UniversalOnly
+    [switch] $UniversalOnly,
+    [switch] $VulkanOnly
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-if (($VmmOnly -and $TimelineOnly) -or ($UniversalOnly -and ($VmmOnly -or $TimelineOnly))) { throw 'Choose one test mode' }
+if (@(@($VmmOnly,$TimelineOnly,$UniversalOnly,$VulkanOnly) | Where-Object { $_.IsPresent }).Count -gt 1) { throw 'Choose one test mode' }
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $gcl = (Resolve-Path -LiteralPath (Join-Path $root 'target\release\gcl.exe')).Path
 $smi = (Get-Command nvidia-smi.exe -CommandType Application | Select-Object -First 1).Source
@@ -133,16 +134,18 @@ function Measure-GpuPairs([int]$Words, [int]$Steps) {
 
 $hash = (Get-FileHash -LiteralPath $gcl -Algorithm SHA256).Hash
 Assert-GpuIdle 'initial'
-if ($UniversalOnly) {
+if ($UniversalOnly -or $VulkanOnly) {
     # NVIDIA lab host only. The CLI itself also runs without nvidia-smi.
     $sample = (Resolve-Path -LiteralPath (Join-Path $root 'target\release\examples\portable.exe')).Path
     $sampleHash = (Get-FileHash -LiteralPath $sample -Algorithm SHA256).Hash
     $rows = [ordered]@{}
-    foreach ($mode in 'auto','opencl','cuda') {
+    $modes = @('auto','opencl','cuda')
+    if ($VulkanOnly) { $modes = @('vulkan') }
+    foreach ($mode in $modes) {
         $label = "universal-$mode"
         Assert-GpuIdle $label
         $runResult = Invoke-GpuTool $label $gcl "universal $bdf $mode" 60
-        $pattern = '^PASS universal pci=' + [regex]::Escape($bdf) + ' backend=(opencl|cuda) index=\d+ copies=18 payload_bytes=6912 checked_bytes=9600 compute_runs=3 compute_words=12291$'
+        $pattern = '^PASS universal pci=' + [regex]::Escape($bdf) + ' backend=(opencl|cuda|vulkan) index=\d+ copies=18 payload_bytes=6912 checked_bytes=9600 compute_runs=3 compute_words=12291$'
         if ($runResult.stdout.Trim() -notmatch $pattern) { throw "Invalid $label readback" }
         if ($mode -ne 'auto' -and $Matches[1] -ne $mode) { throw "Wrong backend for $label" }
         $chosen = $Matches[1]
@@ -155,6 +158,19 @@ if ($UniversalOnly) {
         }
         $rows["portable-$mode"] = $extra.stdout.Trim()
         Start-Sleep -Seconds 2
+    }
+    if ($VulkanOnly) {
+        Assert-GpuIdle 'tune'
+        $tuned = Invoke-GpuTool 'tune' $gcl "tune $bdf" 60
+        $lines = @($tuned.stdout.Trim() -split '\r?\n')
+        $pciField = ' pci=' + [regex]::Escape($bdf) + ' '
+        if ($lines.Count -ne 3 -or $lines[0] -notmatch $pciField -or
+            $lines[0] -notmatch ' table_words=262148 calibration_words=(524296|1048592|1572888|2097184) medians_ns=.+ selected=(32|64|128|256)$' -or
+            $lines[1] -notmatch $pciField -or $lines[1] -notmatch ' backend=vulkan jobs=16 ' -or
+            $lines[2] -cne 'PASS tune devices=1 batches=2 jobs=16 checked_words=1048592 peak_host_calls=1 checksum=d6c23da6c2cba774') {
+            throw "Incomplete Vulkan calibration: $($tuned.stdout)"
+        }
+        $rows['tune'] = $lines
     }
     if ((Get-FileHash -LiteralPath $gcl -Algorithm SHA256).Hash -ne $hash) { throw 'Binary changed during run' }
     if ((Get-FileHash -LiteralPath $sample -Algorithm SHA256).Hash -ne $sampleHash) { throw 'Example changed during run' }

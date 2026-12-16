@@ -162,6 +162,28 @@ impl Api {
     }
 }
 
+#[cfg(any(windows, test))]
+fn luid_candidate(valid: u32, mask: u32, luid: [u8; 8]) -> Option<[u8; 8]> {
+    (valid == 1 && mask.count_ones() == 1 && luid != [0; 8]).then_some(luid)
+}
+
+#[cfg(windows)]
+fn opencl_luid(api: &Api, d: Handle) -> Option<[u8; 8]> {
+    fn query<const N: usize>(api: &Api, d: Handle, field: u32) -> Option<[u8; N]> {
+        let mut value = [0u8; N];
+        let mut len = 0;
+        // SAFETY: clGetDeviceInfo synchronously copies into a sized output.
+        let rc = unsafe { (api.clGetDeviceInfo)(d, field, N, value.as_mut_ptr().cast(), &mut len) };
+        (rc == 0 && len == N).then_some(value)
+    }
+    let valid = u32::from_ne_bytes(query(api, d, 0x106c)?);
+    if valid != 1 {
+        return None;
+    }
+    let mask = u32::from_ne_bytes(query(api, d, 0x106e)?);
+    luid_candidate(valid, mask, query(api, d, 0x106d)?)
+}
+
 fn pci_address(api: &Api, d: Handle) -> Option<String> {
     // Optional cl_khr_pci_bus_info: four consecutive cl_uint fields.
     let mut ids = [0u32; 4];
@@ -185,6 +207,16 @@ fn pci_address(api: &Api, d: Handle) -> Option<String> {
     // Older AMD ICDs expose cl_amd_device_attribute_query instead of KHR.
     let extensions =
         text_info(|n, p, len| unsafe { (api.clGetDeviceInfo)(d, 0x1030, n, p, len) }).ok()?;
+    // Includes Intel iGPU/Arc drivers exposing cl_khr_device_uuid without
+    // cl_khr_pci_bus_info. Never guess from a vendor string or ordinal.
+    #[cfg(windows)]
+    if extensions
+        .split_ascii_whitespace()
+        .any(|x| x == "cl_khr_device_uuid")
+        && let Some(luid) = opencl_luid(api, d)
+    {
+        return crate::identity::wddm_pci(luid).ok();
+    }
     if !extensions
         .split_ascii_whitespace()
         .any(|x| x == "cl_amd_device_attribute_query")
@@ -248,6 +280,17 @@ pub(crate) fn addresses() -> Result<Vec<Option<String>>> {
         .into_iter()
         .map(|(_, d)| pci_address(&api, d))
         .collect())
+}
+
+#[test]
+fn intel_single_node_luid_requires_valid_unambiguous_identity() {
+    let luid = 42u64.to_le_bytes();
+    assert_eq!(luid_candidate(1, 1, luid), Some(luid));
+    assert_eq!(luid_candidate(1, 2, luid), Some(luid));
+    for (valid, mask) in [(0, 1), (1, 0), (1, 3), (2, 1)] {
+        assert_eq!(luid_candidate(valid, mask, luid), None);
+    }
+    assert_eq!(luid_candidate(1, 1, [0; 8]), None);
 }
 
 #[test]

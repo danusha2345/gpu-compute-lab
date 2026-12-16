@@ -21,6 +21,7 @@ fn greeting(pci: &str, backend: Backend, words: usize) -> Result<[u8; 24]> {
     hello[16] = match backend {
         Backend::OpenCl => 1,
         Backend::Cuda => 2,
+        Backend::Vulkan => 3,
     };
     hello[20..].copy_from_slice(&(words as u32).to_le_bytes());
     Ok(hello)

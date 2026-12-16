@@ -1,5 +1,5 @@
 //! The same application, input and CPU reference on all supported GPU vendors.
-//! Run with one PCI address or a comma-separated list, optionally followed by opencl or cuda.
+//! Run with a PCI address or comma-separated list, optionally followed by opencl, cuda or vulkan.
 use gpu_compute_lab::{
     driver::Program,
     input,
@@ -65,9 +65,17 @@ fn main() -> Result<(), String> {
         return Err("this example provides only three independent jobs".into());
     }
     const N: usize = 65537;
-    // SAFETY: both embedded kernels use one word per thread. The PTX kernel
-    // checks the tail explicitly. OpenCL dispatches precisely N work items.
-    let mut pool = unsafe { Pool::with_program(adapters, N, WORK)? };
+    // SAFETY: the three embedded kernels process one word per thread.
+    // PTX and SPIR-V guard the tail. The SPIR-V kernel uses the identity
+    // table and writes the opposite buffer. OpenCL dispatches exactly N items.
+    let mut pool = unsafe {
+        Pool::with_program_spirv(
+            adapters,
+            N,
+            WORK,
+            Some(include_bytes!("shaders/portable.spv")),
+        )?
+    };
     let steps = [1, 3, 17];
     let batch = pool.execute(
         steps

@@ -13,6 +13,7 @@ pub mod opencl;
 pub mod pipe;
 pub mod scheduler;
 mod transfer;
+pub mod vulkan;
 
 /// One upload, ordered in-place dispatches, one completed readback.
 pub trait ComputeQueue {

@@ -8,6 +8,7 @@ type Result<T> = std::result::Result<T, String>;
 pub enum Backend {
     OpenCl,
     Cuda,
+    Vulkan,
 }
 
 /// A trusted workload. OpenCL C is shared across vendors. A CUDA equivalent
@@ -23,6 +24,7 @@ impl Backend {
         match self {
             Self::OpenCl => "opencl",
             Self::Cuda => "cuda",
+            Self::Vulkan => "vulkan",
         }
     }
 }
@@ -42,7 +44,7 @@ fn choose(
     mut enumerate: impl FnMut(Backend) -> Result<Vec<Option<String>>>,
 ) -> Result<Adapter> {
     let mut reasons = Vec::new();
-    for backend in [Backend::OpenCl, Backend::Cuda] {
+    for backend in [Backend::OpenCl, Backend::Cuda, Backend::Vulkan] {
         if preferred.is_some_and(|want| want != backend) {
             continue;
         }
@@ -80,6 +82,7 @@ impl Adapter {
         choose(&pci, preferred, |backend| match backend {
             Backend::OpenCl => opencl::addresses(),
             Backend::Cuda => cuda::addresses(),
+            Backend::Vulkan => crate::vulkan::addresses(),
         })
     }
     pub fn pci(&self) -> &str {
@@ -88,10 +91,40 @@ impl Adapter {
     pub fn backend(&self) -> Backend {
         self.backend
     }
+    /// Direct access to Vulkan's persistent table and workgroup selection.
+    pub fn vulkan_queue(&self, words: usize) -> Result<crate::vulkan::Queue> {
+        if self.backend != Backend::Vulkan {
+            return Err("select the Vulkan backend first".into());
+        }
+        crate::vulkan::Queue::pinned(self.index, self.pci(), words)
+    }
+    /// Compile a trusted application shader with three storage buffers.
+    ///
+    /// # Safety
+    /// Supply valid Vulkan 1.1 compute SPIR-V for the selected device, entry
+    /// main, specialization ID 0 = local_size_x (32/64/128/256), y=z=1.
+    /// The u32 push constant at offset zero is the word count. In set 0,
+    /// bindings 0/1/2 are respectively readonly input, writeonly output and
+    /// readonly table[256], all std430 arrays of u32. A work item i must
+    /// return before access for i>=count, otherwise read only input[i] and
+    /// valid table indices and write exactly output[i]. Must terminate, race
+    /// free, without other resources or optional device features.
+    pub unsafe fn vulkan_with_spirv(
+        &self,
+        words: usize,
+        spirv: &[u8],
+    ) -> Result<crate::vulkan::Queue> {
+        if self.backend != Backend::Vulkan {
+            return Err("select the Vulkan backend first".into());
+        }
+        // SAFETY: identical contract forwarded from the application.
+        unsafe { crate::vulkan::Queue::custom(self.index, self.pci(), words, spirv) }
+    }
     pub fn queue(&self, words: usize) -> Result<Box<dyn ComputeQueue>> {
         let pin = Some(self.pci());
         match self.backend {
             Backend::OpenCl => Ok(Box::new(opencl::Queue::pinned(self.index, words, pin)?)),
+            Backend::Vulkan => Ok(Box::new(self.vulkan_queue(words)?)),
             Backend::Cuda => Ok(Box::new(cuda::Queue::pinned(
                 self.index,
                 words,
@@ -116,6 +149,7 @@ impl Adapter {
         // SAFETY: the caller guarantees the selected ABI and memory contract.
         unsafe {
             match self.backend {
+                Backend::Vulkan => Err("Vulkan programs require vulkan_with_spirv".into()),
                 Backend::OpenCl => Ok(Box::new(opencl::Queue::load_source(
                     self.index,
                     words,
@@ -141,6 +175,7 @@ impl Adapter {
     pub fn check_copies(&self) -> Result<()> {
         match self.backend {
             Backend::OpenCl => opencl::copy::execute(self.index, self.pci()),
+            Backend::Vulkan => crate::vulkan::check_copies(self.index, self.pci()),
             Backend::Cuda => cuda::vmm::pinned_crossing(self.index, Some(self.pci())).map(|_| ()),
         }
     }
@@ -206,10 +241,33 @@ mod tests {
                 Backend::OpenCl if missing => Err("no ICD".into()),
                 Backend::OpenCl => Ok(vec![None, Some("0000:ab:02.0".into())]),
                 Backend::Cuda => Ok(vec![Some(PCI.into())]),
+                Backend::Vulkan => panic!("CUDA was already selected"),
             })
             .unwrap();
             assert_eq!((a.backend(), a.index), (Backend::Cuda, 0));
         }
+    }
+    #[test]
+    fn vulkan_fallback_only_during_selection() {
+        let a = choose(PCI, None, |api| match api {
+            Backend::Vulkan => Ok(vec![Some(PCI.to_owned())]),
+            _ => Err("missing runtime".into()),
+        })
+        .unwrap();
+        assert_eq!(a.backend(), Backend::Vulkan);
+        // SAFETY: no shader is loaded for this unsupported combination.
+        assert!(
+            unsafe {
+                a.queue_with_program(
+                    32,
+                    Program {
+                        opencl: "",
+                        ptx: None,
+                    },
+                )
+            }
+            .is_err()
+        );
     }
     #[test]
     fn rejects_ambiguous_unidentified_and_wrong_provider() {

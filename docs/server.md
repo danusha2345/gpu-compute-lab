@@ -7,15 +7,15 @@
 ```powershell
 Set-Location E:\gpu-compute-lab
 $env:Path = "$HOME\.cargo\bin;" + $env:Path
-cargo test --locked --offline
-cargo test --locked --offline --example paired
-cargo build --release --locked --offline --bins --examples
+cargo test --locked --offline --workspace --all-targets
+cargo test --locked --offline --doc
+cargo build --release --locked --offline --workspace --lib --bins --examples
 .\target\release\gcl.exe list
 ```
 
-Для работы с несколькими GPU см. [команды и результаты проверок](scheduler-amd.md). Журналы на EPYC находятся в `results` под именами `scheduler-tests.log`, `scheduler-oracles.log`, `vm-scheduler.log`, `amd-scheduler.log`, `multi-*.log` и `paired-*.log`. В гостевой ВМ сценарий требует подтверждения тестов планировщика, протокола и модели AMD. Доступ к физическим GPU для этого не нужен.
+Для проверки [майнингового теста и совместимости](mining.md) используйте собранные примеры. Для работы с несколькими GPU см. [команды и результаты проверок](scheduler-amd.md). Журналы на EPYC находятся в `results` под именами `scheduler-tests.log`, `scheduler-oracles.log`, `vm-scheduler.log`, `amd-scheduler.log`, `multi-*.log` и `paired-*.log`. В гостевой ВМ сценарий требует подтверждения тестов планировщика, протокола и модели AMD. Доступ к физическим GPU для этого не нужен.
 
-Тесты live_cuda и сравнение с внешними векторами nv_oracle и mmu_oracle по умолчанию пропущены. Команда list отдельно перечисляет адаптеры CUDA и OpenCL. Совпадение индексов не гарантируется. Windows-путь CUDA проверяет LUID и адрес через D3DKMT. Обычный Linux-путь сверяет vendor и привязку к nvidia через sysfs. Для TCC и WSL этот вариант проверки CUDA не предназначен.
+Тесты live_cuda и сравнение с внешними векторами nv_oracle и mmu_oracle по умолчанию пропущены. Команда list отдельно перечисляет адаптеры CUDA, OpenCL и Vulkan. Совпадение индексов не гарантируется. Windows-путь CUDA проверяет LUID и адрес через D3DKMT. Обычный Linux-путь сверяет vendor и привязку к nvidia через sysfs. Для TCC и WSL этот вариант проверки CUDA не предназначен.
 
 Для сверки кодировщиков с закреплённой ревизией в references/nvdriver выполните без GPU
 
@@ -52,7 +52,7 @@ powershell -NoProfile -Command {
 }
 ```
 
-Вариант -UniversalOnly проверяет автоматический выбор, OpenCL и CUDA на одной свободной NVIDIA. Для каждого режима он также запускает examples/portable.rs и сравнивает контрольную сумму. Нужна сборка с --examples. Для AMD и других устройств без nvidia-smi используйте [переносимый CLI](universal.md).
+Вариант `-VulkanOnly` выполняет три проверки Vulkan с привязкой по PCI, включая [подбор группы](vulkan.md). Вариант -UniversalOnly проверяет автоматический выбор, OpenCL и CUDA на одной свободной NVIDIA. Для каждого режима он также запускает examples/portable.rs и сравнивает контрольную сумму. Нужна сборка с --examples. Для AMD и других устройств без nvidia-smi используйте [переносимый CLI](universal.md).
 
 Контракт библиотеки в src/driver.rs. Adapter::queue_with_program принимает доверенный OpenCL C и опциональный PTX. Прямой интерфейс Queue::with_ptx сохранён. Размер блока CUDA 256, одна сетка по X. Хвост проверяет ядро. Ответственность за память и завершение внешнего кода несёт вызывающая сторона.
 

@@ -3,4 +3,6 @@
 *.sh text eol=lf
 *.c text eol=lf
 *.ptx text eol=lf
+*.comp text eol=lf
+*.spv binary
 Makefile text eol=lf

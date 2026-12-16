@@ -10,7 +10,11 @@ const USAGE: &str = "usage: gcl list | gcl check <cuda|opencl> <index> | gcl com
 
 fn list() -> Result<(), String> {
     let mut any = false;
-    for (kind, result) in [("cuda", cuda::devices()), ("opencl", opencl::devices())] {
+    for (kind, result) in [
+        ("cuda", cuda::devices()),
+        ("opencl", opencl::devices()),
+        ("vulkan", gpu_compute_lab::vulkan::devices()),
+    ] {
         match result {
             Ok(devices) => {
                 for (i, desc) in devices.iter().enumerate() {
@@ -115,6 +119,23 @@ fn number<T: std::str::FromStr>(s: &str) -> Result<T, String> {
     s.parse().map_err(|_| format!("invalid number: {s}"))
 }
 
+fn tune(addresses: &[String]) -> Result<(), String> {
+    use gpu_compute_lab::scheduler::{self, Pool, diagnostic};
+    let specs: Vec<_> = addresses
+        .iter()
+        .map(|pci| format!("vulkan@{pci}"))
+        .collect();
+    let (pool, reports) = Pool::tuned_vulkan(scheduler::select(&specs)?)?;
+    for (i, r) in reports.iter().enumerate() {
+        println!(
+            "worker={i} {} table_words={} calibration_words={} medians_ns={:?} selected={}",
+            r.device, r.table_words, r.tuning.checked_words, r.tuning.medians_ns, r.tuning.selected
+        );
+    }
+    diagnostic::verify(pool)?.print("tune");
+    Ok(())
+}
+
 fn multi(specs: &[String]) -> Result<(), String> {
     use gpu_compute_lab::scheduler::{self, Pool, diagnostic};
     let pool = Pool::new(scheduler::select(specs)?, diagnostic::WORDS)?;
@@ -125,12 +146,14 @@ fn multi(specs: &[String]) -> Result<(), String> {
 fn run(args: &[String]) -> Result<(), String> {
     match args {
         [cmd, specs @ ..] if cmd == "multi" => multi(specs),
+        [cmd, addresses @ ..] if cmd == "tune" => tune(addresses),
         [cmd, pci] | [cmd, pci, _] if cmd == "universal" => {
             use gpu_compute_lab::driver::{Adapter, Backend};
             let preference = match args.get(2).map(String::as_str) {
                 None | Some("auto") => None,
                 Some("cuda") => Some(Backend::Cuda),
                 Some("opencl") => Some(Backend::OpenCl),
+                Some("vulkan") => Some(Backend::Vulkan),
                 _ => return Err(USAGE.into()),
             };
             let device = Adapter::select(pci, preference)?;
@@ -194,8 +217,9 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("ERROR: {e}");
             if e == USAGE {
-                eprintln!("gcl universal <pci-address> [auto|opencl|cuda]");
-                eprintln!("gcl multi [auto@|opencl@|cuda@]<pci-address> ...");
+                eprintln!("gcl universal <pci-address> [auto|opencl|cuda|vulkan]");
+                eprintln!("gcl multi [auto@|opencl@|cuda@|vulkan@]<pci-address> ...");
+                eprintln!("gcl tune <pci-address> ... (Vulkan)");
                 eprintln!(
                     "Linux x86_64: gcl <nouveau-probe|nouveau-copy|amd-probe|amd-copy> <pci-address>"
                 );

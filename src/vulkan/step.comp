@@ -1,0 +1,17 @@
+#version 450
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Source { uint src[]; };
+layout(set = 0, binding = 1, std430) writeonly buffer Destination { uint dst[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Lookup { uint table[256]; };
+layout(push_constant) uniform Parameters { uint n; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= n)
+        return;
+
+    // With an identity lookup the last two terms reconstruct the full index.
+    dst[i] = (src[i] * 1664525u + 1013904223u)
+           ^ (i & 0xffffff00u) ^ table[i & 255u];
+}

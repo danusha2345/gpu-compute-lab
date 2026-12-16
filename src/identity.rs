@@ -126,6 +126,18 @@ fn match_wddm(addr: &Pci, bdf: [u32; 3]) -> Result<(), String> {
     Ok(())
 }
 
+// WDDM does not expose PCI domain here. Restrict the fallback to domain
+// zero and reject out-of-range fields before any conversion to a narrow type.
+#[cfg(any(windows, test))]
+fn wddm_address([bus, device, function]: [u32; 3]) -> Result<String, String> {
+    canonical_pci(&format!("0000:{bus:02x}:{device:02x}.{function:x}"))
+}
+
+#[cfg(windows)]
+pub(crate) fn wddm_pci(luid: [u8; 8]) -> Result<String, String> {
+    wddm_address(windows::query_adapter(luid)?.0)
+}
+
 #[cfg(windows)]
 mod windows {
     use super::{Pci, match_wddm};
@@ -178,7 +190,7 @@ mod windows {
         check(&format!("D3DKMTQueryAdapterInfo({kind})"), status)
     }
 
-    pub(super) fn verify_adapter(addr: &Pci, luid: [u8; 8]) -> Result<String, String> {
+    pub(super) fn query_adapter(luid: [u8; 8]) -> Result<([u32; 3], u32), String> {
         let id = u64::from_le_bytes(luid);
         let mut open = Open {
             luid_low: id as u32,
@@ -198,11 +210,16 @@ mod windows {
         let closed = unsafe { D3DKMTCloseAdapter(&Close { adapter }) };
         result?;
         check("D3DKMTCloseAdapter", closed)?;
+        Ok((bdf, version[0]))
+    }
+
+    pub(super) fn verify_adapter(addr: &Pci, luid: [u8; 8]) -> Result<String, String> {
+        let (bdf, version) = query_adapter(luid)?;
+        let id = u64::from_le_bytes(luid);
         match_wddm(addr, bdf)?;
         Ok(format!(
-            "d3dkmt luid={id:016x} pci={} wddm_raw={}",
-            addr.address(),
-            version[0]
+            "d3dkmt luid={id:016x} pci={} wddm_raw={version}",
+            addr.address()
         ))
     }
 }
@@ -239,6 +256,14 @@ mod tests {
             "10000000:21:00.0",
         ] {
             assert!(Pci::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn wddm_address_never_truncates() {
+        assert_eq!(wddm_address([0x74, 0, 0]).unwrap(), "0000:74:00.0");
+        for bdf in [[0x174, 0, 0], [0x74, 32, 0], [0x74, 0, 8]] {
+            assert!(wddm_address(bdf).is_err());
         }
     }
 

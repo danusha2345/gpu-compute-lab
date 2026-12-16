@@ -1,6 +1,8 @@
 //! Two nodes, one scheduler. The remote peer runs one fixed GPU kernel and
 //! returns the resulting words over a private SSH process's standard streams.
 //! No service, shell script, network listener or remote source upload.
+#[path = "support/mining.rs"]
+mod mining;
 use gpu_compute_lab::{
     ComputeQueue,
     driver::{Adapter, Backend},
@@ -19,10 +21,13 @@ use std::{
 type Result<T> = std::result::Result<T, String>;
 
 fn target(s: &str, node: &str) -> Result<Device> {
-    let (prefix, pci) = s.split_once('@').ok_or("expected opencl@PCI or cuda@PCI")?;
+    let (prefix, pci) = s
+        .split_once('@')
+        .ok_or("expected opencl@PCI, vulkan@PCI or cuda@PCI")?;
     let backend = match prefix {
         "cuda" => Backend::Cuda,
         "opencl" => Backend::OpenCl,
+        "vulkan" => Backend::Vulkan,
         _ => return Err("invalid backend".into()),
     };
     // Restrict SSH argv to a canonical numeric BDF. The adapter rechecks
@@ -86,7 +91,7 @@ struct Remote {
 }
 
 impl Remote {
-    fn start(d: &Device, exe: &str) -> Result<Self> {
+    fn start(d: &Device, exe: &str, pow: bool) -> Result<Self> {
         validate_ssh(&d.node, exe)?;
         let mut process = Command::new("ssh")
             .args([
@@ -101,7 +106,7 @@ impl Remote {
                 "ServerAliveCountMax=2",
                 &d.node,
                 exe,
-                "worker",
+                if pow { "pow-worker" } else { "worker" },
                 &format!("{}@{}", d.backend.name(), d.pci),
             ])
             .stdin(Stdio::piped())
@@ -114,7 +119,13 @@ impl Remote {
             queue: None,
             process,
         };
-        remote.queue = Some(PipeQueue::connect(input, output, &d.pci, d.backend, N)?);
+        remote.queue = Some(PipeQueue::connect(
+            input,
+            output,
+            &d.pci,
+            d.backend,
+            if pow { mining::WORDS } else { N },
+        )?);
         Ok(remote)
     }
 }
@@ -141,39 +152,56 @@ impl Drop for Remote {
     }
 }
 
-fn run(local: &str, alias: &str, path: &str, remote: &str) -> Result<()> {
+fn run(local: &str, alias: &str, path: &str, remote: &str, pow: bool) -> Result<()> {
     validate_ssh(alias, path)?;
     let devices = vec![target(local, "local")?, target(remote, alias)?];
+    if pow && devices.iter().any(|d| d.backend != Backend::Vulkan) {
+        return Err("pow requires vulkan@PCI".into());
+    }
     let nodes = devices.clone();
     let exe = path.to_owned();
-    let pool = Pool::build(devices, N, move |i| {
+    let pool = Pool::build(devices, if pow { mining::WORDS } else { N }, move |i| {
         let d = &nodes[i];
         if i == 0 {
-            Adapter::select(&d.pci, Some(d.backend))?.queue(N)
+            local_queue(d, pow)
         } else {
-            Ok(Box::new(Remote::start(d, &exe)?))
+            Ok(Box::new(Remote::start(d, &exe, pow)?))
         }
     })?;
+    if pow {
+        return mining::verify(pool);
+    }
     diagnostic::verify(pool)?.print("paired");
     Ok(())
 }
 
+fn local_queue(d: &Device, pow: bool) -> Result<Box<dyn ComputeQueue>> {
+    let gpu = Adapter::select(&d.pci, Some(d.backend))?;
+    if pow {
+        mining::calibrate(&gpu, false)
+    } else {
+        gpu.queue(N)
+    }
+}
 fn main() -> Result<()> {
-    const USAGE: &str = "usage: paired run <api@local-pci> <ssh-alias> <absolute-remote-paired-path> <api@remote-pci>";
+    const USAGE: &str = "usage: paired run|pow <api@local-pci> <ssh-alias> <absolute-remote-paired-path> <api@remote-pci>";
     match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
-        [mode, pci] if mode == "worker" => {
+        [mode, pci] if mode == "worker" || mode == "pow-worker" => {
+            let pow = mode == "pow-worker";
             let d = target(pci, "local")?;
-            let mut queue = Adapter::select(&d.pci, Some(d.backend))?.queue(N)?;
+            let mut queue = local_queue(&d, pow)?;
             pipe::serve(
                 io::stdin().lock(),
                 io::stdout().lock(),
                 &d.pci,
                 d.backend,
-                N,
+                if pow { mining::WORDS } else { N },
                 &mut *queue,
             )
         }
-        [mode, local, alias, path, remote] if mode == "run" => run(local, alias, path, remote),
+        [mode, local, alias, path, remote] if mode == "run" || mode == "pow" => {
+            run(local, alias, path, remote, mode == "pow")
+        }
         _ => Err(USAGE.into()),
     }
 }

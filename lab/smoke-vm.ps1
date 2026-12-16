@@ -35,6 +35,9 @@ try {
         $log -notmatch '(?m)^GCL_DEFAULT_UNBOUND_OK\r?$' -or
         $log -notmatch "(?m)^GCL_MODULE $moduleHash  /gcl_pci\.ko\r?$" -or
         $log -notmatch "(?m)^GCL_TESTS $testsHash  /gcl-tests\r?$" -or
+        $log -notmatch '(?m)^test vulkan::device::tests::replaces_neither_stale_index_nor_missing_identity \.\.\. ok\r?$' -or
+        $log -notmatch '(?m)^test vulkan::memory::tests::compatible_visible_types_and_discrete_storage \.\.\. ok\r?$' -or
+        $log -notmatch '(?m)^test vulkan::tune::tests::select_requires_three_percent_less_time \.\.\. ok\r?$' -or
         $log -notmatch '(?m)^test amdgpu::tests::requires_complete_waves_and_successful_teardown \.\.\. ok\r?$' -or
         $log -notmatch '(?m)^test scheduler::tests::dynamic_refill_preserves_order_across_slow_and_fast_workers \.\.\. ok\r?$' -or
         $log -notmatch '(?m)^test pipe::tests::transcript_roundtrip_and_request_cap \.\.\. ok\r?$' -or

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Physical adapters are discovery-only. MMIO is confined to QEMU standard VGA.
+// Physical adapters are discovery-only. Active I/O is limited to QEMU devices.
 #include <linux/module.h>
+#include <linux/firmware.h>
 #include <linux/pci.h>
 #include <linux/io.h>
 #include <linux/mutex.h>
@@ -9,6 +10,8 @@ extern u32 gcl_profile(u16 vendor, u16 device, u32 class, bool lab, bool selecte
 extern u32 gcl_bar_bit(u32 index, u64 start, u64 bytes, bool memory);
 extern u64 gcl_lab_offset(u32 profile, u32 mask, u64 bytes, u16 id);
 extern u32 gcl_transaction(void __iomem *page, u32 seed);
+extern int gcl_edu_register(void);
+extern void gcl_edu_unregister(void);
 extern int gcl_virtio_register(void);
 extern void gcl_virtio_unregister(void);
 
@@ -24,7 +27,7 @@ void gcl_write32(void __iomem *page, u32 index, u32 value)
 
 static bool lab;
 module_param(lab, bool, 0444);
-MODULE_PARM_DESC(lab, "Allow only QEMU standard VGA in an isolated VM");
+MODULE_PARM_DESC(lab, "Enable the isolated QEMU lab bus");
 static char bdf[16];
 module_param_string(bdf, bdf, sizeof(bdf), 0444);
 MODULE_PARM_DESC(bdf, "Exact PCI address of an already unbound lab GPU");
@@ -34,6 +37,43 @@ static u32 profile(struct pci_dev *pdev)
     return gcl_profile(pdev->vendor, pdev->device, pdev->class, lab,
                        bdf[0] && !strcmp(bdf, pci_name(pdev)));
 }
+
+/* Preflight for the pinned Nouveau R535 reference. Diagnostics only.
+ * The request is explicit and reads from the local firmware store.
+ * No execution, MMIO, bus mastering or fallback to a userspace loader. */
+extern u32 gcl_ga10x_chip(u16 vendor, u16 device, u32 class);
+extern u32 gcl_ga10x_fw(u32 chip, u32 kind, const u8 *blob, u64 size);
+static ssize_t gcl_firmware_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    static const char * const names[] = { "gsp", "booter_load", "booter_unload", "bootloader" };
+    struct pci_dev *pdev = to_pci_dev(dev);
+    u32 chip = gcl_ga10x_chip(pdev->vendor, pdev->device, pdev->class);
+    int i, pos, rc;
+    bool valid = true;
+
+    if (profile(pdev) != 2 || !chip)
+        return -ENODEV;
+    pos = sysfs_emit(buf, "bdf=%s chip=ga%u reference=535.113.01\n", pci_name(pdev), chip);
+    for (i = 0; i < ARRAY_SIZE(names); i++) {
+        const struct firmware *fw = NULL;
+        char name[96];
+        u32 code;
+        size_t bytes;
+
+        snprintf(name, sizeof(name), "nvidia/ga%u/gsp/%s-535.113.01.bin", chip, names[i]);
+        rc = request_firmware_direct(&fw, name, dev);
+        bytes = rc ? 0 : fw->size;
+        code = gcl_ga10x_fw(chip, i, rc ? NULL : fw->data, bytes);
+        if (rc || code)
+            valid = false;
+        pos += sysfs_emit_at(buf, pos, "%s rc=%d bytes=%zu format=%u\n", name, rc, bytes, code);
+        if (!rc)
+            release_firmware(fw);
+    }
+    return pos + sysfs_emit_at(buf, pos, "headers_ok=%u authenticated=0 started=0 compute=0\n",
+                               valid);
+}
+static struct device_attribute dev_attr_gcl_firmware = __ATTR(gcl_firmware, 0400, gcl_firmware_show, NULL);
 
 static u32 bar_mask(struct pci_dev *pdev)
 {
@@ -153,9 +193,12 @@ static int gcl_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (!profile(pdev) || !bar_mask(pdev))
         return -ENODEV;
     rc = device_create_file(&pdev->dev, &dev_attr_gcl_info);
-    if (rc || profile(pdev) != 1)
+    if (rc)
         return rc;
-    rc = attach_lab(pdev);
+    if (profile(pdev) == 1)
+        rc = attach_lab(pdev);
+    else if (gcl_ga10x_chip(pdev->vendor, pdev->device, pdev->class))
+        rc = device_create_file(&pdev->dev, &dev_attr_gcl_firmware);
     if (rc)
         device_remove_file(&pdev->dev, &dev_attr_gcl_info);
     return rc;
@@ -165,6 +208,8 @@ static void gcl_remove(struct pci_dev *pdev)
 {
     struct lab_device *ld = pci_get_drvdata(pdev);
 
+    if (profile(pdev) == 2 && gcl_ga10x_chip(pdev->vendor, pdev->device, pdev->class))
+        device_remove_file(&pdev->dev, &dev_attr_gcl_firmware);
     if (profile(pdev) == 1 && ld) {
         device_remove_file(&pdev->dev, &dev_attr_gcl_test);
         pci_iounmap(pdev, ld->page);
@@ -199,14 +244,21 @@ static int __init gcl_init(void)
     if (rc || !lab)
         return rc;
     rc = gcl_virtio_register();
+    if (!rc) {
+        rc = gcl_edu_register();
+        if (rc)
+            gcl_virtio_unregister();
+    }
     if (rc)
         pci_unregister_driver(&gcl_driver);
     return rc;
 }
 static void __exit gcl_exit(void)
 {
-    if (lab)
+    if (lab) {
+        gcl_edu_unregister();
         gcl_virtio_unregister();
+    }
     pci_unregister_driver(&gcl_driver);
 }
 module_init(gcl_init);

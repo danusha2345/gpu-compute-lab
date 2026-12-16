@@ -163,13 +163,15 @@ fn run(args: &[String]) -> Result<(), String> {
         [cmd, pci]
             if matches!(
                 cmd.as_str(),
-                "nouveau-probe" | "nouveau-copy" | "amd-probe" | "amd-copy"
+                "nouveau-probe" | "nouveau-copy" | "nouveau-stress" | "amd-probe" | "amd-copy"
             ) =>
         {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             {
                 let report = if cmd.starts_with("amd-") {
                     gpu_compute_lab::amdgpu::run(pci, cmd == "amd-copy")?
+                } else if cmd == "nouveau-stress" {
+                    gpu_compute_lab::nouveau::stress(pci)?
                 } else {
                     gpu_compute_lab::nouveau::run(pci, cmd == "nouveau-copy")?
                 };
@@ -221,7 +223,7 @@ fn main() -> ExitCode {
                 eprintln!("gcl multi [auto@|opencl@|cuda@|vulkan@]<pci-address> ...");
                 eprintln!("gcl tune <pci-address> ... (Vulkan)");
                 eprintln!(
-                    "Linux x86_64: gcl <nouveau-probe|nouveau-copy|amd-probe|amd-copy> <pci-address>"
+                    "Linux x86_64: gcl <nouveau-probe|nouveau-copy|nouveau-stress|amd-probe|amd-copy> <pci-address>"
                 );
             }
             ExitCode::FAILURE

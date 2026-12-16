@@ -29,9 +29,11 @@ enum Fault {
     New,
     BindVideo,
     MmapOffset,
-    Submit,
-    Timeout,
+    Submit(usize),
+    Timeout(usize),
     Marker(usize, usize),
+    Stale(usize),
+    OtherSlot(usize),
     Data(usize),
     Unmap,
 }
@@ -41,6 +43,7 @@ struct Fake {
     fault: Fault,
     log: Vec<&'static str>,
     wave: usize,
+    rotate: bool,
     allocated: usize,
     tags: Vec<u32>,
 }
@@ -58,8 +61,23 @@ impl Fake {
             fault,
             log: vec![],
             wave: 0,
+            rotate: false,
             allocated: 0,
             tags: vec![],
+        }
+    }
+
+    fn long(fault: Fault) -> Self {
+        let mut d = Self::new(fault);
+        d.rotate = true;
+        d
+    }
+
+    fn push(&self) -> u64 {
+        GART + if self.rotate {
+            (self.wave % 3) as u64 * 20480
+        } else {
+            0
         }
     }
 
@@ -91,7 +109,10 @@ impl Fake {
     // Do not fabricate the readback: each copy reads the previous copy's bytes.
     fn execute_push(&mut self) {
         let mut pb = [0u8; 9 * 17 * 4];
-        self.file.read_exact_at(&mut pb, GART_FILE).unwrap();
+        let push = self.push();
+        self.file
+            .read_exact_at(&mut pb, Self::offset(push, 612))
+            .unwrap();
         let in_vram = VRAM + 8192 - 128;
         let out_vram = VRAM + 24576 - 192;
         let wave_tag = 0x5100_0000 | ((self.wave as u32) << 8);
@@ -106,9 +127,9 @@ impl Fake {
             let addr = |j: usize| (u64::from(w[j]) << 32) | u64::from(w[j + 1]);
             let (src, dst, marker, len, tag) = (addr(3), addr(5), addr(12), w[8] as usize, w[14]);
             let expected = match i {
-                0 => (GART + 8192, in_vram, 3200, wave_tag),
-                1 => (GART + 12288, out_vram - 4, 3200, wave_tag + 1),
-                8 => (out_vram - 4, GART + 16384, 3200, wave_tag + 2),
+                0 => (push + 8192, in_vram, 3200, wave_tag),
+                1 => (push + 12288, out_vram - 4, 3200, wave_tag + 1),
+                8 => (out_vram - 4, push + 16384, 3200, wave_tag + 2),
                 _ => {
                     let n = self.wave * 6 + i - 2;
                     let offset = ((6 + n) % 8) as u64 * 400;
@@ -117,12 +138,18 @@ impl Fake {
                 }
             };
             assert_eq!((src, dst, len, tag), expected);
-            assert_eq!(marker, GART + 4096 + i as u64 * 16);
+            assert_eq!(marker, push + 4096 + i as u64 * 16);
             assert_eq!(self.word(marker), !tag);
             let mut data = vec![0; len];
             self.file
                 .read_exact_at(&mut data, Self::offset(src, len))
                 .unwrap();
+            if (2..8).contains(&i) {
+                for (word, &raw) in data.as_chunks::<4>().0.iter().enumerate() {
+                    let expected = tag.wrapping_mul(0x0819_0155) ^ word as u32 ^ 0xabba_cafe;
+                    assert_eq!(u32::from_le_bytes(raw), expected);
+                }
+            }
             self.file
                 .write_all_at(&data, Self::offset(dst, len))
                 .unwrap();
@@ -132,7 +159,19 @@ impl Fake {
             self.tags.push(tag);
         }
         if let Fault::Data(i) = self.fault {
-            let addr = GART + 16384 + i as u64 * 4;
+            let addr = push + 16384 + i as u64 * 4;
+            self.put(addr, self.word(addr) ^ 1);
+        }
+        if self.fault == Fault::Stale(self.wave) {
+            // Twelve submissions ago, both the host slot and VRAM offsets
+            // coincided. Replay a word while leaving all current tags valid.
+            let n = (self.wave - 12) * 6;
+            let pos = (6 + n) % 8;
+            let old = (n as u32).wrapping_sub(1).wrapping_mul(0x0819_0155) ^ 0xabba_cafe;
+            self.put(push + 16388 + pos as u64 * 400, old);
+        }
+        if self.fault == Fault::OtherSlot(self.wave) {
+            let addr = GART + ((self.wave + 2) % 3) as u64 * 20480 + 8;
             self.put(addr, self.word(addr) ^ 1);
         }
     }
@@ -276,9 +315,9 @@ impl Device for Fake {
                         *(e.sig_ptr as *const NvSync),
                     )
                 };
-                assert_eq!((p.va, p.va_len, p.flags), (GART, 612, 0));
+                assert_eq!((p.va, p.va_len, p.flags), (self.push(), 612, 0));
                 assert_eq!((s.flags, s.handle, s.timeline_value), (0, sync, 0));
-                if self.fault == Fault::Submit {
+                if self.fault == Fault::Submit(self.wave) {
                     return Err("EXEC interrupted".into());
                 }
             }
@@ -288,7 +327,7 @@ impl Device for Fake {
                 assert!(w.timeout_nsec > 0 && w.timeout_nsec <= io::deadline()?);
                 // SAFETY: submit() lends the syncobj handle until this call returns.
                 assert_eq!(unsafe { *(w.handles as *const u32) }, sync);
-                if self.fault == Fault::Timeout {
+                if self.fault == Fault::Timeout(self.wave) {
                     return Err("SYNCOBJ timeout".into());
                 }
                 // Make results visible only at completion, never on EXEC.
@@ -372,12 +411,68 @@ fn mmap_roundtrip_decodes_all_packets_and_checks_rollover() {
 
 #[test]
 fn unconfirmed_exec_never_releases_any_gpu_resource() {
-    for (fault, n) in [(Fault::Submit, 2), (Fault::Timeout, 3)] {
+    for (fault, n) in [(Fault::Submit(0), 2), (Fault::Timeout(0), 3)] {
         let mut d = Fake::new(fault);
         let e = execute(&mut d).unwrap_err();
         assert!(e.contains("unconfirmed EXEC"), "{e}");
         assert_eq!(d.log, [START, &ROUND[..n]].concat());
         assert!(d.tags.is_empty());
+    }
+}
+
+#[test]
+fn stress_one_channel_rotates_slots_with_unique_sequences() {
+    let mut d = Fake::long(Fault::None);
+    let stats = exercise(&mut d, true).unwrap();
+    assert_eq!(d.wave, 256);
+    assert_eq!(d.allocated, 2);
+    assert_eq!(d.log, [START, &ROUND.repeat(256), END].concat());
+    assert_eq!(d.tags.len(), 2304);
+    assert_eq!(
+        d.tags
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        2304
+    );
+    let report = stats.report();
+    assert!(report.starts_with("class=c7b5 channels=1 push_slots=3 slot_cycles=85 submissions=256 sync_waits=256 copies=1536 semaphores=2304 payload_bytes=589824 checked_bytes=819200 gart_audited_bytes=16777216 first_sequence=4294967295 last_sequence=4294968830 "),"{report}");
+    assert!(report.ends_with("cleanup=ok"));
+    assert!(Batch::new(3, false).is_err());
+    assert!(Batch::new(256, true).is_err());
+}
+
+#[test]
+fn stress_detects_old_payload_other_slot_writes_and_stale_completion() {
+    for (fault, wave, message) in [
+        (Fault::Stale(12), 12, "VRAM readback word"),
+        (Fault::OtherSlot(91), 91, "GART word"),
+        (Fault::Marker(255, 8), 255, "C7B5 semaphore 8"),
+    ] {
+        let mut d = Fake::long(fault);
+        let error = exercise(&mut d, true).unwrap_err();
+        assert!(
+            error.contains(&format!("wave {wave}: {message}")),
+            "{error}"
+        );
+        assert_eq!(d.wave, wave + 1);
+        assert!(d.log.ends_with(END));
+    }
+}
+
+#[test]
+fn stress_late_uncertainty_never_reuses_the_slot_or_unbinds() {
+    for (fault, wave, count) in [(Fault::Submit(103), 103, 2), (Fault::Timeout(251), 251, 3)] {
+        let mut d = Fake::long(fault);
+        let error = exercise(&mut d, true).unwrap_err();
+        assert!(error.contains(&format!("wave {wave}:")), "{error}");
+        assert!(error.contains("unconfirmed EXEC"), "{error}");
+        assert_eq!(
+            d.log,
+            [START, &ROUND.repeat(wave), &ROUND[..count]].concat()
+        );
+        assert_eq!(d.wave, wave);
+        assert_eq!(d.tags.len(), wave * 9);
     }
 }
 

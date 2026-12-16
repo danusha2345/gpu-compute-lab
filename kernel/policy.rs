@@ -1,8 +1,12 @@
 //! Freestanding PCI admission and resource policy shared with host tests.
 #![cfg_attr(not(test), no_std)]
 
+mod edu;
+mod ga10x;
 mod gpfifo;
 mod nv_mmu;
+#[cfg_attr(not(test), allow(dead_code))]
+mod peer;
 mod queue;
 mod upload;
 mod virtio_wire;

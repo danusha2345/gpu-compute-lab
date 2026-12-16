@@ -3,7 +3,8 @@
 # uses a temporary local named pipe. No network interfaces or listening ports.
 param(
     [string] $Qemu = 'C:\Program Files\qemu\qemu-system-x86_64.exe',
-    [ValidateRange(5,600)] [int] $TimeoutSeconds = 90
+    [ValidateRange(5,600)] [int] $TimeoutSeconds = 90,
+    [switch] $Dual
 )
 $ErrorActionPreference = 'Stop'
 
@@ -64,13 +65,13 @@ function Get-DisplayMismatch([byte[]] $Ppm, [int] $Frame) {
     return -1
 }
 
-function Confirm-DisplayFrame([int] $Frame) {
-    $file = "$token-$Frame.ppm"
+function Confirm-DisplayFrame([int] $Frame, [string] $Device = 'gclgpu') {
+    $file = "$token-$Device-$Frame.ppm"
     $path = Join-Path $vm $file
     if (Test-Path -LiteralPath $path) { throw "Unexpected existing dump $file" }
     try {
         # Never omit device: that would silently select the boot VGA.
-        $null = Invoke-DisplayQmp 'screendump' @{ filename = $file; device = 'gclgpu'; head = 0 }
+        $null = Invoke-DisplayQmp 'screendump' @{ filename = $file; device = $Device; head = 0 }
         $ppm = [IO.File]::ReadAllBytes($path)
         $bad = Get-DisplayMismatch $ppm $Frame
         if ($bad -ge 0) {
@@ -111,6 +112,12 @@ $p.StartInfo.Arguments = '-nodefaults -no-user-config -no-reboot -machine pc -ac
     "-chardev pipe,id=uart,path=$token -serial chardev:uart " +
     '-device VGA,id=gclvga,addr=0x2 -device virtio-gpu-pci,id=gclgpu,addr=0x3,disable-legacy=on,max_outputs=1 ' +
     '-kernel vmlinuz -initrd initrd.gz -append "console=ttyS0 quiet panic=-1 oops=panic gcl_display=1"'
+$pass = 'GCL_DISPLAY_PASS'
+if ($Dual) {
+    $pass = 'GCL_DUAL_PASS'
+    $p.StartInfo.Arguments = $p.StartInfo.Arguments.Replace('gcl_display=1','gcl_dual=1').Replace(
+        '-kernel vmlinuz','-device virtio-gpu-pci,id=gclpeer,addr=0x4,disable-legacy=on,max_outputs=1 -kernel vmlinuz')
+}
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $pipe = [IO.Pipes.NamedPipeClientStream]::new('.', $token, [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::Asynchronous)
 $frame = 0
@@ -134,6 +141,13 @@ try {
         $gpu[0].function -ne 0 -or $gpu[0].id.vendor -ne 0x1af4 -or $gpu[0].id.device -ne 0x1050) {
         throw 'QMP did not identify gclgpu as 1af4:1050 at 00:03.0'
     }
+    if ($Dual) {
+        $peer = @($buses.devices | Where-Object { $_.qdev_id -ceq 'gclpeer' })
+        if ($peer.Count -ne 1 -or $peer[0].bus -ne 0 -or $peer[0].slot -ne 4 -or
+            $peer[0].function -ne 0 -or $peer[0].id.vendor -ne 0x1af4 -or $peer[0].id.device -ne 0x1050) {
+            throw 'QMP did not identify gclpeer as 1af4:1050 at 00:04.0'
+        }
+    }
     $null = Invoke-DisplayQmp 'cont'
     while ($true) {
         $line = Read-DisplayLine $serial "guest frame $frame"
@@ -143,11 +157,12 @@ try {
         if ($line -match '^GCL_') { Write-Output $line }
         if ($line -match "^GCL_MODULE $moduleHash  /gcl_pci\.ko$") { $moduleOk = $true }
         if ($line -match "^GCL_CLIENT $clientHash  /gcl-submit$") { $clientOk = $true }
-        if ($line -ceq 'GCL_DISPLAY_PASS') { break }
+        if ($line -ceq $pass) { break }
         if ($line -cmatch '^GCL_FRAME') {
             if (-not ($moduleOk -and $clientOk)) { throw 'Missing guest module or client hash' }
             if ($frame -ge 16 -or $line -cne "GCL_FRAME $frame") { throw "Unexpected frame ($line)" }
             Confirm-DisplayFrame $frame
+            if ($Dual) { Confirm-DisplayFrame $frame 'gclpeer' }
             Send-DisplayLine $pipe "ACK $frame"
             Write-Output "GCL_RGB_OK frame=$frame pixels=1024 corrupted=rejected"
             ++$frame
@@ -159,6 +174,10 @@ try {
     if ($p.ExitCode -ne 0 -or -not $tail.Wait((Get-DisplayBudget)) -or
         $tail.Result -match 'GCL_FRAME|GCL_DISPLAY_FAIL|GCL_SMOKE_FAIL|BUG:|Oops:|Kernel panic') {
         throw "Guest shutdown failed (exit $($p.ExitCode))"
+    }
+    if ($Dual) {
+        Write-Output 'PASS dual devices=gclgpu,gclpeer frames=16 screens=32 pixels=32768 rgb_bytes=98304 corrupt_rejected=32 stale_rejected=30'
+        return
     }
     Write-Output 'PASS display device=gclgpu pci=0000:00:03.0 head=0 frames=16 pixels=16384 rgb_bytes=49152 corrupt_rejected=16 stale_rejected=15'
 } finally {

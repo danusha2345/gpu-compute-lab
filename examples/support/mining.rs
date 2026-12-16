@@ -87,6 +87,32 @@ struct Scanner {
     scratch: Vec<u32>,
 }
 
+// Both Arena paths and the original queue return one low-bit mask per
+// invocation. Reject stray bits rather than OR-ing them into the next mask.
+pub(super) fn merge_masks<T: Copy>(
+    src: &[T],
+    pack: usize,
+    out: &mut [u32],
+    decode: impl Fn(T) -> u32,
+) -> Result<()> {
+    if !PACK.contains(&pack) || out.len().checked_mul(32 / pack) != Some(src.len()) {
+        return Err("unexpected mask geometry".into());
+    }
+    let allowed = u32::MAX >> (32 - pack);
+    for (dst, group) in out.iter_mut().zip(src.chunks_exact(32 / pack)) {
+        let mut bits = 0;
+        for (i, &item) in group.iter().enumerate() {
+            let word = decode(item);
+            if word > allowed {
+                return Err("unexpected high mask bits".into());
+            }
+            bits |= word << (i * pack);
+        }
+        *dst = bits;
+    }
+    Ok(())
+}
+
 // Transport always carries 32 candidates per word regardless of local tuning.
 impl ComputeQueue for Scanner {
     fn execute(&mut self, data: &mut [u32], steps: u32) -> Result<()> {
@@ -108,16 +134,7 @@ impl ComputeQueue for Scanner {
             *n = first + (i * self.pack) as u32;
         }
         self.queue.execute(&mut self.scratch, 1)?;
-        for (out, chunk) in data
-            .iter_mut()
-            .zip(self.scratch.chunks_exact(32 / self.pack))
-        {
-            *out = chunk
-                .iter()
-                .enumerate()
-                .fold(0, |bits, (i, &x)| bits | (x << (i * self.pack)));
-        }
-        Ok(())
+        merge_masks(&self.scratch, self.pack, data, |x| x)
     }
 }
 

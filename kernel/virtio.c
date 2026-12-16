@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Diskless lab VM only. Synchronous Rust producer, no IRQ callbacks.
 #include <linux/fs.h>
+#include <linux/atomic.h>
+#include <linux/file.h>
 #include <linux/kref.h>
 #include <linux/miscdevice.h>
 #include <linux/mutex.h>
@@ -18,6 +20,11 @@
 
 #define GCL_DEPTH 8
 static bool immediate;
+static bool dual;
+static atomic64_t serial = ATOMIC64_INIT(0);
+module_param(dual, bool, 0444);
+MODULE_PARM_DESC(dual, "Lab only: allow a second virtio GPU in PCI slot 04 and paired requests");
+extern int gcl_pair_io(void *, void *, const u64 *, u64 *, void *, u64 *, bool);
 static bool inject_timeout;
 static bool inject_user_timeout;
 module_param(inject_user_timeout, bool, 0444);
@@ -51,7 +58,7 @@ struct gcl_vq {
     struct miscdevice endpoint;
     u64 last_fence;
     struct gcl_session *owner; /* Exclusive stream lease, guarded by lock. */
-    bool live;
+    bool live, second;
 };
 
 // Rust owns the lifetime of resource IDs, backing allocations and fence order.
@@ -146,6 +153,8 @@ struct gcl_session {
     u64 previous;
     u64 stream[2]; /* first fence of the lease, display flag */
     u64 reply[8];
+    u64 instance, permit; /* Instance changes even if a reset reuses fence 161. */
+    u64 pair[128]; /* Opaque Rust state, initialized iff permit != 0. */
     loff_t pos;
     bool pending;
 };
@@ -191,6 +200,89 @@ static int gcl_close(struct inode *inode, struct file *file)
     return 0;
 }
 
+static const struct file_operations gcl_fops;
+
+/* fget pins the source until both queues have been released. No peer
+ * pointers or file references survive the syscall. Lock both devices in
+ * PCI slot order even for a reverse copy. All lease mutations, including
+ * close/unbind, hold the device lock. */
+static int gcl_pair_write(struct gcl_session *s, const u64 *r)
+{
+    struct gcl_vq *q = s->q, *first = q, *second = NULL;
+    struct gcl_session *src = NULL;
+    struct file *peer = NULL;
+    bool del = !memcmp(r, "GCL3DEL", 8);
+    bool map = !memcmp(r, "GCL3MAP", 8);
+    u64 info[6];
+    int rc;
+
+    if (!dual || (!del && !map && memcmp(r, "GCL3CPY", 8)))
+        return -EINVAL;
+    if (!del) {
+        if (r[2] > INT_MAX)
+            return -EBADF;
+        peer = fget((int)r[2]);
+        if (!peer)
+            return -EBADF;
+        rc = -EACCES;
+        if (peer->f_op != &gcl_fops ||
+            (peer->f_mode & (FMODE_READ | FMODE_WRITE)) != (FMODE_READ | FMODE_WRITE))
+            goto put;
+        src = peer->private_data;
+        rc = -EINVAL;
+        if (src->q->second == q->second)
+            goto put;
+        first = q->second ? src->q : q;
+        second = q->second ? q : src->q;
+    }
+    mutex_lock(&s->lock);
+    mutex_lock(&first->lock);
+    if (second)
+        mutex_lock_nested(&second->lock, SINGLE_DEPTH_NESTING);
+    if (!q->live || (src && !src->q->live))
+        rc = -ENODEV;
+    else if (q->status || (src && src->q->status))
+        rc = q->status ? q->status : src->q->status;
+    else if (q->owner != s || (src && src->q->owner != src))
+        rc = -EACCES;
+    else if (s->pending || (map && s->permit))
+        rc = -EBUSY;
+    else if (r[1] <= s->previous)
+        rc = -EINVAL;
+    else if (r[4] != s->stream[0] || (src && r[3] != src->stream[0]))
+        rc = -ESTALE;
+    else if (!map && !del && q->submitted > U32_MAX - 2)
+        rc = -EOVERFLOW;
+    else {
+        info[0] = s->stream[1];
+        info[1] = q->last_fence;
+        info[2] = src ? src->instance : 0;
+        info[3] = s->permit;
+        info[4] = map ? atomic64_inc_return(&serial) : 0;
+        info[5] = 0; /* Rust marks dirty before the first backing change. */
+        rc = gcl_pair_io(q, src ? src->q : NULL, r, s->reply, s->pair, info,
+                         inject_user_timeout && q->second);
+        if (!rc && q->inflight)
+            rc = -EIO;
+        if (rc && info[5])
+            q->status = rc;
+        if (!rc) {
+            s->permit = del ? 0 : s->reply[2];
+            s->previous = r[1];
+            s->pending = true;
+            s->pos = 0;
+        }
+    }
+    if (second)
+        mutex_unlock(&second->lock);
+    mutex_unlock(&first->lock);
+    mutex_unlock(&s->lock);
+put:
+    if (peer)
+        fput(peer);
+    return rc;
+}
+
 static ssize_t gcl_write(struct file *file, const char __user *buf,
                          size_t len, loff_t *pos)
 {
@@ -205,6 +297,11 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
     request = memdup_user(buf, len);
     if (IS_ERR(request))
         return PTR_ERR(request);
+    if (len == sizeof(s->reply) && !memcmp(request, "GCL3", 4)) {
+        rc = gcl_pair_write(s, request);
+        kfree(request);
+        return rc ? (ssize_t)rc : (ssize_t)len;
+    }
     mutex_lock(&s->lock);
     mutex_lock(&q->lock);
     if (!q->live)
@@ -218,7 +315,7 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
     else {
         before = q->last_fence;
         rc = gcl_user_upload(q, request, len, &s->previous, before, immediate,
-                             s->reply, s->stream, inject_user_timeout);
+                             s->reply, s->stream, inject_user_timeout && !dual);
         if (!rc && q->inflight)
             rc = -EIO;
         // Invalid input never touches the transport. Once submitted, a
@@ -226,6 +323,10 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
         if (rc && (before != q->last_fence || q->inflight))
             q->status = rc;
         if (!rc) {
+            if (s->stream[0] && !q->owner)
+                s->instance = atomic64_inc_return(&serial);
+            if (!s->stream[0])
+                s->permit = 0;
             q->owner = s->stream[0] ? s : NULL;
             s->pending = true;
             s->pos = 0;
@@ -316,7 +417,8 @@ static int gcl_vq_probe(struct virtio_device *vdev)
         return -ENODEV;
     pdev = to_pci_dev(vdev->dev.parent);
     if (pdev->vendor != 0x1af4 || pdev->device != 0x1050 ||
-        strcmp(pci_name(pdev), "0000:00:03.0"))
+        (strcmp(pci_name(pdev), "0000:00:03.0") &&
+         (!dual || strcmp(pci_name(pdev), "0000:00:04.0"))))
         return -ENODEV;
     BUILD_BUG_ON(PAGE_SIZE != 4096);
     BUILD_BUG_ON(sizeof(struct virtio_gpu_transfer_to_host_2d) != 56);
@@ -324,6 +426,7 @@ static int gcl_vq_probe(struct virtio_device *vdev)
     q = kzalloc(sizeof(*q), GFP_KERNEL);
     if (!q)
         return -ENOMEM;
+    q->second = PCI_SLOT(pdev->devfn) == 4;
     kref_init(&q->refs);
     mutex_init(&q->lock);
     vdev->priv = q;
@@ -357,7 +460,7 @@ static int gcl_vq_probe(struct virtio_device *vdev)
         return 0;
     q->endpoint = (struct miscdevice) {
         .minor = MISC_DYNAMIC_MINOR,
-        .name = "gcl-vgpu",
+        .name = q->second ? "gcl-vgpu1" : "gcl-vgpu",
         .fops = &gcl_fops,
         .mode = 0600,
         .parent = &vdev->dev,

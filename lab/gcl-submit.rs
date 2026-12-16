@@ -1,4 +1,8 @@
 //! Standalone Linux guest probe. One write syscall is one complete frame.
+#[cfg(target_os = "linux")]
+mod dma;
+#[cfg(target_os = "linux")]
+mod dual;
 mod stream;
 #[path = "../kernel/upload.rs"]
 mod upload;
@@ -187,6 +191,16 @@ fn main() -> io::Result<()> {
         [arg] if arg == "pre-unbind" || arg == "post-unbind" => {
             return removal(arg == "post-unbind");
         }
+        #[cfg(target_os = "linux")]
+        [arg] if arg == "dma" => return dma::run(false),
+        #[cfg(target_os = "linux")]
+        [arg] if arg == "dma-fault" => return dma::run(true),
+        #[cfg(target_os = "linux")]
+        [arg] if arg == "dual-reset" => return dual::rebind(),
+        #[cfg(target_os = "linux")]
+        [arg] if arg == "dual" => return dual::run(false),
+        #[cfg(target_os = "linux")]
+        [arg] if arg == "dual-fault" => return dual::run(true),
         [arg] if arg == "stream" => return stream::compare(),
         [arg] if arg == "display" => return stream::display(),
         [arg] if arg == "fault" => return stream::fault(),
@@ -195,7 +209,7 @@ fn main() -> io::Result<()> {
         [arg] if arg == "2" => 2,
         _ => {
             return Err(io::Error::other(
-                "usage: gcl-submit 1|2|pre-unbind|post-unbind|stream|display|fault|isolation",
+                "usage: gcl-submit 1|2|pre-unbind|post-unbind|stream|display|fault|isolation|dual|dual-fault|dual-reset|dma|dma-fault",
             ));
         }
     };

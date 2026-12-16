@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Single-flight PCI driver for the EDU function on the diskless lab bus.
+//! Only DMA addresses supplied by the kernel enter the transfer plan.
+
+const PUT: u64 = u64::from_le_bytes(*b"GCL4PUT\0");
+const ACK: u64 = u64::from_le_bytes(*b"GCL4ACK\0");
+const LOCAL: u64 = 0x40000;
+const PAGE: u64 = 4096;
+const HEADER: usize = 32;
+
+fn plan(header: [u64; 4], len: usize, previous: u64) -> Option<[u64; 4]> {
+    let [op, id, offset, bytes] = header;
+    if op != PUT
+        || id <= previous
+        || bytes == 0
+        || (offset | bytes) & 7 != 0
+        || offset.checked_add(bytes)? > PAGE
+        || len != HEADER + bytes as usize
+    {
+        return None;
+    }
+    Some([ACK, id, offset, bytes])
+}
+
+#[cfg(not(test))]
+unsafe extern "C" {
+    fn gcl_edu_transfer(
+        ctx: *mut core::ffi::c_void,
+        source: u64,
+        destination: u64,
+        bytes: u64,
+        cmd: u32,
+    ) -> i32;
+}
+
+/// # Safety
+/// The PCI transport holds its device lock and pins the coherent source and
+/// destination buffers for every operation, including a pending timeout.
+/// The only C caller checks the header, copies the payload into tx and
+/// poisons rx before starting. The two DMA addresses are kernel mappings.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_edu_run(
+    ctx: *mut core::ffi::c_void,
+    header: &[u64; 4],
+    len: usize,
+    previous: u64,
+    tx: u64,
+    rx: u64,
+    out: &mut [u64; 4],
+) -> i32 {
+    let Some(reply) = plan(*header, len, previous) else {
+        return -22;
+    };
+    let local = LOCAL + reply[2];
+    let bytes = reply[3];
+    // Start + interrupt on completion. Do not touch the receive buffer or
+    // issue a second descriptor if the first interrupt has been lost.
+    for (src, dst, cmd) in [(tx, local, 5), (local, rx, 7)] {
+        // SAFETY: command and local offsets are generated here. The device
+        // cannot reach beyond either validated coherent payload buffer.
+        let rc = unsafe { gcl_edu_transfer(ctx, src, dst, bytes, cmd) };
+        if rc != 0 {
+            return rc;
+        }
+    }
+    *out = reply;
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_aligned_edu_range_fits_and_replay_is_rejected() {
+        for start in (0..=PAGE).step_by(8) {
+            for n in (0..=PAGE).step_by(8) {
+                let r = [PUT, 9, start, n];
+                let ok = n > 0 && start + n <= PAGE;
+                let size = HEADER + n as usize;
+                assert_eq!(plan(r, size, 8).is_some(), ok);
+                assert!(plan(r, size, 9).is_none());
+                assert!(plan(r, size + 1, 8).is_none());
+            }
+        }
+        assert_eq!(LOCAL, 0x40000);
+        for r in [
+            [PUT, 9, !7, 8],
+            [PUT, 9, 8, !7],
+            [PUT, 9, 1, 8],
+            [PUT, 9, 0, 7],
+            [ACK, 9, 0, 8],
+        ] {
+            assert!(plan(r, 40, 0).is_none());
+        }
+    }
+}

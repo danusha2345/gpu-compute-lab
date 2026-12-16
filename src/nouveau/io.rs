@@ -106,11 +106,11 @@ impl Mapping {
             bytes,
         })
     }
-    pub(super) fn upload(&mut self, words: &[u32]) {
-        assert!(size_of_val(words) <= self.bytes);
+    pub(super) fn upload(&mut self, first: usize, words: &[u32]) {
+        assert!(first <= self.bytes / 4 && words.len() <= self.bytes / 4 - first);
         for (i, &word) in words.iter().enumerate() {
             // SAFETY: aligned private mapping, no submission outstanding.
-            unsafe { self.addr.add(i).write_volatile(word) };
+            unsafe { self.addr.add(first + i).write_volatile(word) };
         }
         // Drain x86 write-combining stores before entering the kernel.
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);

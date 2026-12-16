@@ -67,6 +67,63 @@ stream_case() {
     unload
 }
 
+if busybox grep -qw 'gcl_dual=1' /proc/cmdline; then
+    vpeer=/sys/bus/virtio/devices/virtio1
+    peerpci=/sys/bus/pci/devices/0000:00:04.0
+    [ -d "$peerpci/virtio1" ] && [ -d "$vpci/virtio0" ] || fail wrong-slots
+    [ "$(busybox cat "$peerpci/vendor")" = 0x1af4 ] || fail peer-vendor
+    [ "$(busybox cat "$peerpci/device")" = 0x1050 ] || fail peer-type
+    busybox insmod /gcl_pci.ko lab=1 || fail default-single
+    [ -c /dev/gcl-vgpu ] && [ ! -e /dev/gcl-vgpu1 ] || fail dual-opt-in
+    unload
+    expect_queue() {
+        actual=$(busybox cat "$1/gcl_queue") || fail "queue-$mode"
+        echo "GCL_PAIR_QUEUE $mode $1 $actual"
+        [ "$actual" = "status=$2 submitted=$3 completed=$4 depth=8 highwater=4 inflight=$5 kicks=$6 shadow_bytes=6912" ] || fail "counts-$mode"
+    }
+    for mode in dual dual-fault dual-reset; do
+        options=
+        if [ "$mode" = dual-fault ]; then options=inject_user_timeout=1; fi
+        busybox insmod /gcl_pci.ko lab=1 dual=1 $options || fail "load-$mode"
+        [ -c /dev/gcl-vgpu ] && [ -c /dev/gcl-vgpu1 ] || fail "devices-$mode"
+        if [ "$mode" = dual-reset ]; then
+            busybox mkfifo /req /ack || fail fifo
+            exec 3<>/req 4<>/ack
+            /gcl-submit dual-reset <&4 >&3 &
+            client=$!
+            read -r -t 10 request <&3 && [ "$request" = RESET_A ] || fail reset-request
+            echo virtio0 > /sys/bus/virtio/drivers/gcl_virtio/unbind || fail unbind-peer
+            [ ! -e /dev/gcl-vgpu ] && [ -c /dev/gcl-vgpu1 ] || fail isolated-removal
+            echo virtio0 > /sys/bus/virtio/drivers/gcl_virtio/bind || fail bind-peer
+            echo BOUND_A >&4
+            wait "$client" || fail reset-client
+            read -r -t 10 result <&3 && [ "$result" = "GCL_DUAL_RESET_OK token=161 detached=19 old_key=116" ] || fail reset-result
+            echo "$result"
+            exec 3>&- 4>&-
+        else
+            /gcl-submit "$mode" || fail "client-$mode"
+        fi
+        if [ "$mode" = dual ]; then
+            expect_queue "$vdev" 0 208 208 0 88
+            expect_queue "$vpeer" 0 206 206 0 86
+        elif [ "$mode" = dual-reset ]; then
+            expect_queue "$vdev" 0 168 168 0 48
+            expect_queue "$vpeer" 0 170 170 0 50
+        else
+            expect_queue "$vdev" 0 170 170 0 50
+            expect_queue "$vpeer" -110 166 165 1 46
+        fi
+        unload
+        [ ! -e /dev/gcl-vgpu1 ] && [ ! -e "$vpeer/gcl_queue" ] && [ ! -L "$vpeer/driver" ] || fail peer-remains
+    done
+    if busybox dmesg | busybox grep -Eq 'BUG:|WARNING: CPU:|Oops:|general protection fault'; then
+        fail dual-kernel-diagnostic
+    fi
+    echo GCL_DUAL_PASS
+    busybox poweroff -f
+    exit 0
+fi
+
 if busybox grep -qw 'gcl_display=1' /proc/cmdline; then
     stream_case display
     if busybox dmesg | busybox grep -Eq 'BUG:|WARNING: CPU:|Oops:|general protection fault'; then
@@ -158,7 +215,31 @@ done
 stream_case fault
 stream_case isolation
 stream_case stream
-if busybox dmesg | busybox grep -Eq 'BUG:|WARNING: CPU:|Oops:|general protection fault'; then
+if busybox grep -qw 'gcl_dma=1' /proc/cmdline; then
+    edu=/sys/bus/pci/devices/0000:00:05.0
+    [ "$(busybox cat "$edu/vendor")" = 0x1234 ] && [ "$(busybox cat "$edu/device")" = 0x11e8 ] || fail edu-id
+    [ ! -L "$edu/driver" ] || fail edu-unexpected-owner
+    for mode in dma-fault dma; do
+        args=
+        if [ "$mode" = dma-fault ]; then args=edu_timeout=1; fi
+        busybox insmod /gcl_pci.ko lab=1 edu=1 $args || fail edu-load
+        [ -c /dev/gcl-dma ] || fail edu-node
+        /gcl-submit "$mode" || fail "client-$mode"
+        if [ "$mode" = dma-fault ]; then
+            # Observe the late interrupt while the request stays quarantined.
+            busybox sleep 1
+            expected="status=-110 issued=1 irq=1 verified=0 busy=0"
+        else
+            expected="status=0 issued=128 irq=128 verified=131072 busy=0"
+        fi
+        result=$(busybox cat "$edu/gcl_dma") || fail edu-queue
+        echo "GCL_EDU $mode $result"
+        [ "$result" = "$expected" ] || fail "counters-$mode"
+        unload
+        [ ! -e /dev/gcl-dma ] && [ ! -L "$edu/driver" ] && [ ! -e "$edu/gcl_dma" ] || fail edu-remains
+    done
+fi
+if busybox dmesg | busybox grep -Eq 'BUG:|WARNING: CPU:|Oops:|general protection fault|GCL_EDU_DRAIN_FAILED'; then
     fail kernel-diagnostic
 fi
 echo GCL_SMOKE_PASS

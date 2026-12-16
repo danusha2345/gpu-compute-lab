@@ -4,6 +4,7 @@
 //! range_policy train1.log train2.log check1.log check2.log check3.log [...]
 //! NODE/DEVICE/DRIVER are operator attestations. SHA-256 detects damage,
 //! not malicious edits. Runs have fresh timings but repeat the same nonces.
+use gpu_compute_lab::vulkan::range_policy::{Times, choose, median, second_wins, strong, wins};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -13,7 +14,6 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, String>;
-type Times = [u64; 9];
 const PACKS: [usize; 4] = [1, 4, 8, 32];
 const LIMIT: u64 = 128 * 1024;
 
@@ -138,29 +138,6 @@ impl<'a> Fields<'a> {
         }
         Ok(())
     }
-}
-
-fn median(mut t: Times) -> u64 {
-    t.sort_unstable();
-    t[4]
-}
-
-fn wins(a: Times, b: Times) -> usize {
-    a.iter().zip(&b).filter(|(x, y)| y < x).count()
-}
-
-fn strong(a: Times, b: Times) -> bool {
-    // Require an outright majority both when B runs second (5 AB pairs)
-    // and when B runs first (4 BA pairs), even if 7/9 passed overall.
-    u128::from(median(b)) * 100 <= u128::from(median(a)) * 95
-        && wins(a, b) >= 7
-        && (0..2).all(|start| (start..9).step_by(2).filter(|&i| b[i] < a[i]).count() >= 3)
-}
-
-fn second_wins(a: Times, b: Times) -> usize {
-    (0..9)
-        .filter(|&i| if i % 2 == 0 { b[i] < a[i] } else { a[i] < b[i] })
-        .count()
 }
 
 struct Run {
@@ -313,48 +290,6 @@ fn parse(text: &str) -> Result<Run> {
         cost,
         packs,
     })
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct Choice {
-    trained: bool,
-    rollback: Option<usize>,
-    confirmed: bool,
-    saving: u64,
-}
-
-fn choose(samples: &[[Times; 2]]) -> Choice {
-    let trained = samples[..2].iter().all(|&[a, b]| strong(a, b));
-    let controls = &samples[2..];
-    let mut bad = 0;
-    let mut good = 0;
-    let mut rollback = None;
-    let mut savings = Vec::new();
-    for (i, &[a, b]) in controls.iter().enumerate() {
-        if strong(a, b) {
-            good += 1;
-        }
-        bad = if strong(b, a) { bad + 1 } else { 0 };
-        if trained && bad == 2 {
-            rollback = Some(i + 1);
-            break;
-        }
-        savings.push(median(a).saturating_sub(median(b)));
-    }
-    // A marginal result is not enough to recommend B for the next session.
-    let confirmed = trained && rollback.is_none() && good * 3 >= controls.len() * 2;
-    savings.sort_unstable();
-    let saving = if confirmed {
-        savings[(savings.len() - 1) / 2]
-    } else {
-        0
-    };
-    Choice {
-        trained,
-        rollback,
-        confirmed,
-        saving,
-    }
 }
 
 fn analyze(runs: &[Run]) -> Result<()> {

@@ -1,6 +1,7 @@
 param(
     [string] $Qemu = 'C:\Program Files\qemu\qemu-system-x86_64.exe',
-    [ValidateRange(5,600)] [int] $TimeoutSeconds = 90
+    [ValidateRange(5,600)] [int] $TimeoutSeconds = 90,
+    [switch] $Dma
 )
 $ErrorActionPreference = 'Stop'
 $vm = Join-Path $PSScriptRoot '..\target\vm'
@@ -21,6 +22,10 @@ $p.StartInfo.RedirectStandardOutput = $true
 $p.StartInfo.RedirectStandardError = $true
 # Fixed virtual BDF; no disks, network, USB, physical GPUs, or host filesystems.
 $p.StartInfo.Arguments = '-nodefaults -no-user-config -no-reboot -machine pc -accel tcg -cpu max -smp 1 -m 384M -display none -monitor none -serial stdio -nic none -device VGA,addr=0x2 -device virtio-gpu-pci,addr=0x3,disable-legacy=on -kernel vmlinuz -initrd initrd.gz -append "console=ttyS0 quiet panic=-1 oops=panic"'
+if ($Dma) {
+    $p.StartInfo.Arguments = $p.StartInfo.Arguments.Replace('oops=panic','oops=panic gcl_dma=1').Replace(
+        '-kernel vmlinuz','-device edu,addr=0x5,dma_mask=0xffffffff -kernel vmlinuz')
+}
 try {
     if (-not $p.Start()) { throw 'QEMU launch failed' }
     $out = $p.StandardOutput.ReadToEndAsync()
@@ -32,6 +37,10 @@ try {
     Write-Output $log
     if ($stderr) { Write-Output $stderr }
     if (-not $finished) { throw 'QEMU timed out' }
+    if ($Dma -and ($log -notmatch 'GCL_EDU dma-fault status=-110 issued=1 irq=1 verified=0 busy=0' -or
+        $log -notmatch 'GCL_EDU dma status=0 issued=128 irq=128 verified=131072 busy=0')) {
+        throw 'Missing PCI DMA evidence'
+    }
     if ($p.ExitCode -ne 0 -or $log -match 'GCL_SMOKE_FAIL|Kernel panic|Oops:|BUG:' -or
         $log -notmatch '(?m)^GCL_DEFAULT_UNBOUND_OK\r?$' -or
         $log -notmatch "(?m)^GCL_MODULE $moduleHash  /gcl_pci\.ko\r?$" -or

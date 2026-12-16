@@ -19,6 +19,7 @@ use std::{
     fs::{self, File},
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::Path,
+    time::Instant,
 };
 type Result<T> = std::result::Result<T, String>;
 
@@ -121,27 +122,41 @@ fn capabilities(d: &mut impl Device) -> Result<String> {
     ))
 }
 
-/// A probe queries the driver only. The copy path additionally requires
-/// GCL_REQUIRE_PCI to match the explicit BDF. It never changes driver bindings.
-pub fn run(pci: &str, copy: bool) -> Result<String> {
+fn selected(pci: &str, active: Option<&str>) -> Result<(File, String)> {
     let bdf = crate::identity::canonical_pci(pci)?;
-    if copy && std::env::var_os("GCL_REQUIRE_PCI").is_none() {
-        return Err("nouveau-copy requires GCL_REQUIRE_PCI".into());
+    if let Some(mode) = active
+        && std::env::var_os("GCL_REQUIRE_PCI").is_none()
+    {
+        return Err(format!("{mode} requires GCL_REQUIRE_PCI"));
     }
     crate::identity::require_pci(Some(&bdf))?;
-    let mut device = open_render(&bdf, copy)?;
+    let mut device = open_render(&bdf, active.is_some())?;
     let info = capabilities(&mut device)?;
+    Ok((device, format!("pci={bdf} {info}")))
+}
+
+/// A probe queries the driver only. Active paths additionally require
+/// GCL_REQUIRE_PCI to match the explicit BDF. They never change driver bindings.
+pub fn run(pci: &str, copy: bool) -> Result<String> {
+    let (mut device, info) = selected(pci, copy.then_some("nouveau-copy"))?;
     if !copy {
-        return Ok(format!("pci={bdf} {info} submissions=0"));
+        return Ok(format!("{info} submissions=0"));
     }
     execute(&mut device)?;
     Ok(format!(
-        "pci={bdf} {info} class=c7b5 submissions={} copies={} semaphores={} payload_bytes={} checked_bytes={CHECKED} cleanup=ok",
+        "{info} class=c7b5 submissions={} copies={} semaphores={} payload_bytes={} checked_bytes={CHECKED} cleanup=ok",
         plan::WAVES,
         plan::WAVES * plan::BATCH,
         plan::WAVES * PACKETS,
         plan::PAYLOAD_BYTES
     ))
+}
+
+/// Reuse one VM, CE channel, object and pair of BOs across all submissions.
+pub fn stress(pci: &str) -> Result<String> {
+    let (mut device, info) = selected(pci, Some("nouveau-stress"))?;
+    let stats = exercise(&mut device, true)?;
+    Ok(format!("{info} {}", stats.report()))
 }
 
 #[derive(Default)]
@@ -254,12 +269,12 @@ impl Session {
         Ok((id, Mapping::new(d.file(), offset, SIZE)?))
     }
 
-    fn submit(&mut self, d: &mut impl Device, channel: u32) -> Result<()> {
+    fn submit(&mut self, d: &mut impl Device, channel: u32, batch: &Batch) -> Result<()> {
         let mut sync = SyncobjCreate::default();
         d.call(Request::SyncobjCreate(&mut sync))?;
         self.sync = Some(sync.handle);
         let push = ExecPush {
-            va: HOST,
+            va: batch.push_va(),
             va_len: PUSH_BYTES,
             flags: 0,
         };
@@ -344,22 +359,69 @@ impl Session {
 }
 
 fn execute(d: &mut impl Device) -> Result<()> {
+    exercise(d, false).map(drop)
+}
+
+#[derive(Debug)]
+struct Stats {
+    elapsed: u128,
+    waits: Vec<u128>,
+}
+impl Stats {
+    fn report(&self) -> String {
+        let mut samples = self.waits.clone();
+        samples.sort_unstable();
+        let n = samples.len();
+        let copies = n * plan::BATCH;
+        format!(
+            "class=c7b5 channels=1 push_slots={PUSH_SLOTS} slot_cycles={} submissions={n} sync_waits={n} copies={copies} semaphores={} payload_bytes={} checked_bytes={} gart_audited_bytes={} first_sequence={} last_sequence={} loop_ns={} submit_wait_p50_ns={} submit_wait_p95_ns={} cleanup=ok",
+            n / PUSH_SLOTS,
+            n * PACKETS,
+            copies * plan::LENGTH as usize,
+            n * FRAME,
+            n * SIZE,
+            plan::START + 1,
+            plan::START + copies as u64,
+            self.elapsed,
+            samples[n.div_ceil(2) - 1],
+            samples[(95 * n).div_ceil(100) - 1]
+        )
+    }
+}
+
+fn exercise(d: &mut impl Device, rotate: bool) -> Result<Stats> {
     let mut s = Session::default();
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<Stats> {
         let (channel, mut map) = s.start(d)?;
-        for wave in 0..plan::WAVES {
-            let b = Batch::new(wave)?;
-            b.publish(&mut map);
-            s.submit(d, channel)
-                .map_err(|e| format!("wave {wave}: {e}"))?;
-            b.verify(&map).map_err(|e| format!("wave {wave}: {e}"))?;
+        let waves = if rotate { STRESS_WAVES } else { plan::WAVES };
+        let mut shadow = rotate.then(|| vec![plan::GUARD; SIZE / 4]);
+        if let Some(words) = &shadow {
+            map.upload(0, words);
         }
-        Ok(())
+        let mut waits = Vec::with_capacity(waves);
+        let start = Instant::now();
+        for wave in 0..waves {
+            let b = Batch::new(wave, rotate)?;
+            b.publish(&mut map);
+            let submitted = Instant::now();
+            s.submit(d, channel, &b)
+                .map_err(|e| format!("wave {wave}: {e}"))?;
+            waits.push(submitted.elapsed().as_nanos());
+            b.verify(&map).map_err(|e| format!("wave {wave}: {e}"))?;
+            if let Some(words) = &mut shadow {
+                b.audit(&map, words)
+                    .map_err(|e| format!("wave {wave}: {e}"))?;
+            }
+        }
+        Ok(Stats {
+            elapsed: start.elapsed().as_nanos(),
+            waits,
+        })
     })();
     match (result, s.close(d)) {
         (Err(e), Err(c)) => Err(format!("{e}, cleanup: {c}")),
         (Err(e), _) => Err(e),
         (_, Err(c)) => Err(format!("cleanup: {c}")),
-        _ => Ok(()),
+        (Ok(stats), Ok(())) => Ok(stats),
     }
 }

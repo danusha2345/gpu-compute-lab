@@ -362,7 +362,9 @@ pub unsafe extern "system" fn clCreateBuffer(
             return Err(BUFFER_SIZE);
         }
         let key = r.reserve()?;
-        let id = r.arena()?.alloc(size).map_err(|_| ALLOCATION_FAILED)?;
+        let id = crate::placement::allocate(&mut *r.arena()?, size)
+            .map_err(|_| ALLOCATION_FAILED)?
+            .id;
         r.objects.insert(
             key,
             Object::Mem(Buffer {

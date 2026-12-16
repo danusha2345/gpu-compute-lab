@@ -15,6 +15,20 @@ use memory::Buffer;
 pub use tune::Tuning;
 
 type Result<T> = std::result::Result<T, String>;
+const MAX_JOBS: usize = 8;
+const BATCH_BYTES: usize = 64 << 20;
+
+fn check_batch(words: usize, count: usize, steps: u32) -> Result<()> {
+    if !(1..=MAX_JOBS).contains(&count)
+        || !(1..=4096).contains(&steps)
+        || !(1..=BATCH_BYTES / size_of::<u32>() / count).contains(&words)
+    {
+        return Err(
+            "Vulkan batch requires 1..=8 jobs, 1..=4096 steps and at most 64 MiB total".into(),
+        );
+    }
+    Ok(())
+}
 
 // Only constructed from the checked-in kernel or by an unsafe ABI contract.
 struct Shader<'a>(&'a [u8]);
@@ -46,6 +60,29 @@ struct Buffers {
     input: Buffer,
     output: Buffer,
     lookup: Buffer,
+    // For batches, the first two staging allocations are input and output.
+    // Each job reuses its own allocation for readback after its upload.
+    extra: Vec<Buffer>,
+}
+
+impl Buffers {
+    fn batch_mut(&mut self) -> impl Iterator<Item = &mut Buffer> {
+        [&mut self.input, &mut self.output]
+            .into_iter()
+            .chain(&mut self.extra)
+    }
+
+    fn io(&self, job: usize, count: usize) -> (&Buffer, &Buffer) {
+        if count == 1 {
+            return (&self.input, &self.output);
+        }
+        let staging = match job {
+            0 => &self.input,
+            1 => &self.output,
+            i => &self.extra[i - 2],
+        };
+        (staging, staging)
+    }
 }
 
 // Declaration order matters: commands first, then the buffers they reference,
@@ -119,6 +156,7 @@ impl Queue {
             input: Buffer::staging(&ctx, words)?,
             output: Buffer::staging(&ctx, words)?,
             lookup: Buffer::staging(&ctx, 256)?,
+            extra: Vec::new(),
         };
         let commands = Commands::new(&ctx, &buffers, &groups, shader)?;
         let index = groups
@@ -150,6 +188,44 @@ impl Queue {
     pub fn words(&self) -> usize {
         self.words
     }
+
+    /// Completed queue submissions, including the initial lookup upload
+    /// and each subsequent table replacement.
+    pub fn submissions(&self) -> u64 {
+        self.engine.as_ref().unwrap().commands.submissions
+    }
+
+    /// Run 1..=8 independent, equally sized jobs in one submission, with a
+    /// single fence wait. Combined job payload is limited to 64 MiB. Reuse
+    /// the same two device work buffers and the currently resident table.
+    pub fn execute_batch(&mut self, jobs: &mut [Vec<u32>], steps: u32) -> Result<()> {
+        let count = jobs.len();
+        check_batch(self.words, count, steps)?;
+        if jobs.iter().any(|j| j.len() != self.words) {
+            return Err("Vulkan batch job length differs from queue word count".into());
+        }
+        if count == 1 {
+            return self.execute(&mut jobs[0], steps);
+        }
+        let (index, words) = (self.index, self.words);
+        self.with_engine(|e| {
+            let b = &mut e.buffers;
+            // Only grow: every cached recording retains valid VkBuffer handles
+            // until the command pool is destroyed, even if this Vec moves.
+            while b.extra.len() < count - 2 {
+                b.extra.push(Buffer::staging(&e.ctx, words)?);
+            }
+            for (stage, job) in b.batch_mut().zip(jobs.iter()) {
+                stage.write(job)?;
+            }
+            e.commands.run(e.ctx.queue, b, index, steps, count)?;
+            for (stage, job) in b.batch_mut().zip(jobs) {
+                stage.read(job)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn set_group(&mut self, group: u32) -> Result<()> {
         self.index = self
             .groups
@@ -239,15 +315,22 @@ impl Queue {
 }
 
 impl ComputeQueue for Queue {
+    fn supports_batch(&self) -> bool {
+        true
+    }
+
+    fn execute_batch(&mut self, jobs: &mut [Vec<u32>], steps: u32) -> Result<()> {
+        Queue::execute_batch(self, jobs, steps)
+    }
+
     fn execute(&mut self, data: &mut [u32], steps: u32) -> Result<()> {
         if data.len() != self.words || !(1..=4096).contains(&steps) {
             return Err("wrong Vulkan buffer length or step count".into());
         }
-        let (index, group) = (self.index, self.group());
+        let index = self.index;
         self.with_engine(|e| {
             e.buffers.input.write(data)?;
-            e.commands
-                .run(e.ctx.queue, &e.buffers, index, group, steps)?;
+            e.commands.run(e.ctx.queue, &e.buffers, index, steps, 1)?;
             e.buffers.output.read(data)
         })
     }
@@ -270,6 +353,98 @@ pub(crate) fn check_copies(index: usize, pci: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn batch_payload_and_grid_limits() {
+        for count in 1..=MAX_JOBS {
+            let largest = BATCH_BYTES / count / size_of::<u32>();
+            assert!(check_batch(largest, count, 4096).is_ok());
+            assert!(check_batch(largest + 1, count, 1).is_err());
+        }
+        for (n, count, steps) in [
+            (1, 0, 1),
+            (0, 1, 1),
+            (1, 9, 1),
+            (1, 1, 0),
+            (1, 1, 4097),
+            (usize::MAX, 8, 1),
+        ] {
+            assert!(check_batch(n, count, steps).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "explicit CPU Vulkan ICD required, never selects a physical GPU"]
+    fn software_batches_reuse_and_refresh() {
+        const N: usize = 257;
+        let mut q = Queue::build(Context::software().unwrap(), N).unwrap();
+        let recordings = |q: &Queue| q.engine.as_ref().unwrap().commands.recordings;
+        let inputs = |count: usize, seed: u32| {
+            (0..count)
+                .map(|i| crate::input(N, seed + i as u32))
+                .collect::<Vec<_>>()
+        };
+        let mut wrong = inputs(3, 1);
+        wrong[2].pop();
+        let saved = wrong.clone();
+        assert!(q.execute_batch(&mut wrong, 2).is_err());
+        assert_eq!(wrong, saved);
+        assert!(q.execute_batch(&mut [], 1).is_err());
+        assert!(q.execute_batch(&mut inputs(9, 2), 1).is_err());
+        assert!(q.execute_batch(&mut inputs(2, 2), 0).is_err());
+        assert_eq!(q.submissions(), 1);
+        assert_eq!(recordings(&q), 0);
+
+        // Warm all eight slots, grow staging, then replay in reverse order
+        // on different data after a table upload. One submit per batch.
+        for salt in [0, 0x963a_c018] {
+            if salt != 0 {
+                q.set_table(&std::array::from_fn(|i| i as u32 ^ salt))
+                    .unwrap();
+            }
+            for i in 1..=MAX_JOBS {
+                let count = if salt == 0 { i } else { MAX_JOBS + 1 - i };
+                let mut jobs = inputs(count, salt);
+                let mut expected = jobs.clone();
+                let steps = 1 + count as u32 % 3;
+                for job in &mut expected {
+                    for _ in 0..steps {
+                        for (i, x) in job.iter_mut().enumerate() {
+                            *x = x.wrapping_mul(1664525).wrapping_add(1013904223) ^ i as u32 ^ salt;
+                        }
+                    }
+                }
+                let before = q.submissions();
+                q.execute_batch(&mut jobs, steps).unwrap();
+                assert_eq!(q.submissions(), before + 1);
+                assert_eq!(jobs, expected);
+            }
+            assert_eq!(recordings(&q), MAX_JOBS);
+        }
+
+        // Changing either steps or width replaces the corresponding batch
+        // recording. Compare each output to a separate one-job submission.
+        let mut jobs = inputs(8, 42);
+        for group in q.groups().to_vec() {
+            q.set_group(group).unwrap();
+            for steps in [4, 7] {
+                let mut separate = jobs.clone();
+                for job in &mut separate {
+                    q.execute(job, steps).unwrap();
+                }
+                let before = recordings(&q);
+                q.execute_batch(&mut jobs, steps).unwrap();
+                assert_eq!(recordings(&q), before + 1);
+                assert_eq!(jobs, separate);
+            }
+        }
+        if q.groups().len() > 1 {
+            q.set_group(q.groups()[0]).unwrap();
+            let before = recordings(&q);
+            q.execute_batch(&mut jobs, 7).unwrap();
+            assert_eq!(recordings(&q), before + 1);
+        }
+    }
+
     #[test]
     fn device_limits_are_checked_before_allocation() {
         assert_eq!(allowed(65537, 128, 1024).unwrap(), [128]);

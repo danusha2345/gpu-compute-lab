@@ -1,5 +1,5 @@
-//! One allocation per buffer. Staging remains mapped until drop. The queue
-//! owns device synchronization and drops its buffers before the Context.
+//! One allocation per buffer. Staging and shared storage stay mapped until
+//! drop. The queue owns synchronization and drops buffers before the Context.
 use super::device::Context;
 use ash::{Device, vk};
 use std::ptr::NonNull;
@@ -12,6 +12,7 @@ const MAX_BYTES: u64 = 64 << 20;
 enum Kind {
     Storage,
     Staging,
+    Shared,
 }
 
 fn byte_count(words: usize, limit: u64) -> Result<u64> {
@@ -32,6 +33,7 @@ fn select(
     let required = match kind {
         Kind::Storage => Flags::DEVICE_LOCAL,
         Kind::Staging => Flags::HOST_VISIBLE,
+        Kind::Shared => Flags::HOST_VISIBLE | Flags::HOST_CACHED,
     };
     let excluded = Flags::LAZILY_ALLOCATED
         | Flags::PROTECTED
@@ -63,6 +65,10 @@ fn select(
                     !f.contains(Flags::HOST_CACHED),
                     !f.contains(Flags::HOST_COHERENT),
                 ),
+                Kind::Shared => (
+                    !f.contains(Flags::HOST_COHERENT),
+                    !f.contains(Flags::DEVICE_LOCAL),
+                ),
             }
         })
         .map(|(i, ty)| (i as u32, ty))
@@ -81,7 +87,9 @@ pub(super) struct Buffer {
     device: Device,
     memory: vk::DeviceMemory,
     mapped: Option<NonNull<u8>>,
+    borrowed: bool,
     coherent: bool,
+    atom: u64,
     heap: u32,
 }
 
@@ -94,6 +102,38 @@ impl Buffer {
         Self::new(ctx, words, Kind::Staging)
     }
 
+    pub fn shared(ctx: &Context, words: usize) -> Result<Self> {
+        Self::new(ctx, words, Kind::Shared)
+    }
+
+    pub fn is_mapped(&self) -> bool {
+        self.mapped.is_some()
+    }
+
+    pub fn available(&self) -> Result<()> {
+        if self.borrowed {
+            return Err("Vulkan buffer is borrowed by the host".into());
+        }
+        Ok(())
+    }
+
+    pub fn borrow_mapping(&mut self) -> Result<NonNull<u8>> {
+        self.available()?;
+        let ptr = self.mapped.ok_or("Vulkan buffer is not shared")?;
+        self.sync(true, 0, self.bytes)?;
+        self.borrowed = true;
+        Ok(ptr)
+    }
+
+    pub fn return_mapping(&mut self) -> Result<()> {
+        if !self.borrowed {
+            return Err("Vulkan buffer has no active host mapping".into());
+        }
+        self.sync(false, 0, self.bytes)?;
+        self.borrowed = false;
+        Ok(())
+    }
+
     pub fn heap(&self) -> u32 {
         self.heap
     }
@@ -101,7 +141,7 @@ impl Buffer {
     fn new(ctx: &Context, words: usize, kind: Kind) -> Result<Self> {
         let mut usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
         let limit = match kind {
-            Kind::Storage => {
+            Kind::Storage | Kind::Shared => {
                 usage |= vk::BufferUsageFlags::STORAGE_BUFFER;
                 u64::from(ctx.limits.max_storage_buffer_range)
             }
@@ -123,7 +163,9 @@ impl Buffer {
             device,
             memory: vk::DeviceMemory::null(),
             mapped: None,
+            borrowed: false,
             coherent: false,
+            atom: ctx.limits.non_coherent_atom_size,
             heap: 0,
         };
         let req = unsafe { out.device.get_buffer_memory_requirements(handle) };
@@ -141,7 +183,7 @@ impl Buffer {
             .memory_type_index(index)
             .push_next(&mut dedicated);
         // SAFETY: matching resource, compatible memory type, exact required
-        // allocation size. Only the host-visible staging buffer is mapped.
+        // allocation size. Mappings use host-visible memory exclusively.
         unsafe {
             out.memory = out
                 .device
@@ -150,7 +192,7 @@ impl Buffer {
             out.device
                 .bind_buffer_memory(handle, out.memory, 0)
                 .map_err(|e| format!("vkBindBufferMemory: {}", e.as_raw()))?;
-            if matches!(kind, Kind::Staging) {
+            if matches!(kind, Kind::Staging | Kind::Shared) {
                 let ptr = out
                     .device
                     .map_memory(out.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
@@ -160,25 +202,28 @@ impl Buffer {
                     return Err("vkMapMemory returned null".into());
                 };
                 out.mapped = Some(mapped);
+                if matches!(kind, Kind::Shared) && !mapped.as_ptr().addr().is_multiple_of(64) {
+                    return Err("shared Vulkan mapping lacks 64-byte alignment".into());
+                }
                 // Ensure that even a read before the first upload is defined.
                 mapped.as_ptr().write_bytes(0, bytes as usize);
-                out.sync(false)?;
+                out.sync(false, 0, bytes)?;
             }
         }
         Ok(out)
     }
 
-    fn sync(&self, invalidate: bool) -> Result<()> {
+    fn sync(&self, invalidate: bool, offset: u64, bytes: u64) -> Result<()> {
         if self.coherent {
             return Ok(());
         }
-        // SAFETY: mapping and range cover the entire dedicated allocation.
-        // Offset 0 and the allocation end satisfy nonCoherentAtomSize even
-        // when the logical payload has an odd number of words.
+        // SAFETY: the entire dedicated allocation is mapped. A non-coherent
+        // range is a multiple of the atom size or extends to allocation end.
+        let (start, size) = sync_range(self.atom, self.bytes, offset, bytes);
         let ranges = [vk::MappedMemoryRange::default()
             .memory(self.memory)
-            .offset(0)
-            .size(vk::WHOLE_SIZE)];
+            .offset(start)
+            .size(size)];
         if invalidate {
             unsafe { self.device.invalidate_mapped_memory_ranges(&ranges) }
                 .map_err(|e| format!("vkInvalidateMappedMemoryRanges: {}", e.as_raw()))
@@ -188,12 +233,18 @@ impl Buffer {
         }
     }
 
-    fn staging_ptr(&self, words: usize) -> Result<NonNull<u8>> {
-        if byte_count(words, MAX_BYTES)? != self.bytes {
-            return Err("Vulkan staging length mismatch".into());
+    fn mapped_at(&self, offset: usize, bytes: usize) -> Result<NonNull<u8>> {
+        if bytes == 0
+            || (offset | bytes) & 3 != 0
+            || offset
+                .checked_add(bytes)
+                .is_none_or(|end| end > self.bytes as usize)
+        {
+            return Err("invalid Vulkan mapping range".into());
         }
-        self.mapped
-            .ok_or_else(|| "Vulkan storage buffer is not mapped".into())
+        let base = self.mapped.ok_or("Vulkan storage buffer is not mapped")?;
+        // SAFETY: nonempty range checked inside the persistent mapping.
+        Ok(unsafe { base.add(offset) })
     }
 
     pub fn write(&mut self, data: &[u32]) -> Result<()> {
@@ -203,13 +254,23 @@ impl Buffer {
         })
     }
     pub fn write_bytes(&mut self, data: &[u8]) -> Result<()> {
-        if !data.len().is_multiple_of(4) {
-            return Err("unaligned upload".into());
+        if data.len() as u64 != self.bytes {
+            return Err("Vulkan staging length mismatch".into());
         }
-        let dest = self.staging_ptr(data.len() / 4)?;
+        self.write_at(0, data)
+    }
+
+    pub fn write_at(&mut self, offset: usize, data: &[u8]) -> Result<()> {
+        let dest = self.mapped_at(offset, data.len())?;
+        let bytes = data.len() as u64;
+        // A partial flush can cover bytes last written by the device in
+        // either edge atom. Preserve them before overwriting the subrange.
+        if bytes != self.bytes {
+            self.sync(true, offset as u64, bytes)?;
+        }
         // SAFETY: matching sizes, private mapped memory, no active GPU use.
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dest.as_ptr(), data.len()) };
-        self.sync(false)
+        self.sync(false, offset as u64, bytes)
     }
 
     pub fn read(&mut self, data: &mut [u32]) -> Result<()> {
@@ -219,16 +280,35 @@ impl Buffer {
         })
     }
     pub fn read_bytes(&mut self, data: &mut [u8]) -> Result<()> {
-        if !data.len().is_multiple_of(4) {
-            return Err("unaligned readback".into());
+        if data.len() as u64 != self.bytes {
+            return Err("Vulkan staging length mismatch".into());
         }
-        let src = self.staging_ptr(data.len() / 4)?;
-        self.sync(true)?;
+        self.read_at(0, data)
+    }
+
+    pub fn read_at(&mut self, offset: usize, data: &mut [u8]) -> Result<()> {
+        let src = self.mapped_at(offset, data.len())?;
+        self.sync(true, offset as u64, data.len() as u64)?;
         // SAFETY: the caller has observed transfer completion. Copy bytes
         // rather than requiring a host u32 alignment from the mapped pointer.
         unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), data.as_mut_ptr(), data.len()) };
         Ok(())
     }
+}
+
+// The device supplies a nonzero power-of-two atom size. Callers bound the
+// entire logical range by MAX_BYTES before rounding to cache boundaries.
+fn sync_range(atom: u64, limit: u64, offset: u64, bytes: u64) -> (u64, u64) {
+    let start = offset / atom * atom;
+    let end = (offset + bytes).div_ceil(atom) * atom;
+    (
+        start,
+        if end >= limit {
+            vk::WHOLE_SIZE
+        } else {
+            end - start
+        },
+    )
 }
 
 impl Drop for Buffer {
@@ -294,9 +374,23 @@ mod tests {
         assert_eq!(pick(31, 4096, Kind::Storage).unwrap(), 1);
         assert_eq!(pick(31, 4096, Kind::Staging).unwrap(), 3);
         assert_eq!(pick(31, 8192, Kind::Staging).unwrap(), 2);
+        assert_eq!(pick(31, 4096, Kind::Shared).unwrap(), 3);
+        assert_eq!(pick(31, 8192, Kind::Shared).unwrap(), 2);
+        assert!(pick(1, 4096, Kind::Shared).is_err());
+        assert!(pick(2, 4096, Kind::Shared).is_err());
         assert_eq!(pick(1, 4096, Kind::Storage).unwrap(), 0);
         assert!(pick(16, 4096, Kind::Storage).is_err());
         assert!(pick(2, 4096, Kind::Staging).is_err());
         assert!(pick(0, 4096, Kind::Storage).is_err());
+    }
+
+    #[test]
+    fn noncoherent_subranges_use_complete_atoms() {
+        assert_eq!(sync_range(64, 4100, 0, 4), (0, 64));
+        assert_eq!(sync_range(64, 4100, 60, 8), (0, 128));
+        assert_eq!(sync_range(64, 4100, 64, 64), (64, 64));
+        assert_eq!(sync_range(64, 4100, 4092, 8), (4032, vk::WHOLE_SIZE));
+        assert_eq!(sync_range(64, 4100, 4096, 4), (4096, vk::WHOLE_SIZE));
+        assert_eq!(sync_range(256, 4, 0, 4), (0, vk::WHOLE_SIZE));
     }
 }

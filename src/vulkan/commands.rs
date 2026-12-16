@@ -1,5 +1,5 @@
-//! Executable command buffers, one per specialization plus one for transfers.
-//! Only the last step count per specialization is cached, bounding driver memory.
+//! One cached command per specialization for a single job, one per batch
+//! length for multiple jobs, and a separate command for table and copy work.
 use super::{Buffers, Result, device::Context};
 use crate::transfer;
 use ash::{Device, vk};
@@ -15,8 +15,26 @@ fn err(e: vk::Result) -> String {
 
 struct Slot {
     pipeline: vk::Pipeline,
+    group: u32,
+    single: Recording,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Geometry {
+    group: u32,
+    steps: u32,
+    count: usize,
+}
+
+struct Recording {
     cmd: vk::CommandBuffer,
-    steps: Option<u32>,
+    key: Option<Geometry>,
+}
+
+impl Recording {
+    fn empty(cmd: vk::CommandBuffer) -> Self {
+        Self { cmd, key: None }
+    }
 }
 
 pub(super) struct Commands {
@@ -29,9 +47,10 @@ pub(super) struct Commands {
     pool: vk::CommandPool,
     aux: vk::CommandBuffer,
     slots: Vec<Slot>,
+    batches: Vec<Recording>,
     fence: vk::Fence,
     pub pending: bool,
-    pub submissions: usize,
+    pub submissions: u64,
     pub recordings: usize,
 }
 
@@ -53,6 +72,7 @@ impl Commands {
             pool: vk::CommandPool::null(),
             aux: vk::CommandBuffer::null(),
             slots: Vec::new(),
+            batches: Vec::new(),
             fence: vk::Fence::null(),
             pending: false,
             submissions: 0,
@@ -137,10 +157,11 @@ impl Commands {
                     &vk::CommandBufferAllocateInfo::default()
                         .command_pool(me.pool)
                         .level(vk::CommandBufferLevel::PRIMARY)
-                        .command_buffer_count(groups.len() as u32 + 1),
+                        .command_buffer_count((groups.len() + super::MAX_JOBS) as u32),
                 )
                 .map_err(err)?;
             me.aux = cmds.pop().ok_or("missing transfer command buffer")?;
+            me.batches = cmds.drain(groups.len()..).map(Recording::empty).collect();
             for (&group, cmd) in groups.iter().zip(cmds) {
                 let entries = [vk::SpecializationMapEntry::default().constant_id(0).size(4)];
                 let local = group.to_ne_bytes();
@@ -167,8 +188,8 @@ impl Commands {
                     };
                 me.slots.push(Slot {
                     pipeline,
-                    cmd,
-                    steps: None,
+                    group,
+                    single: Recording::empty(cmd),
                 });
             }
             me.fence = d
@@ -240,8 +261,7 @@ impl Commands {
         }
     }
 
-    fn readback(&self, cmd: vk::CommandBuffer, b: &Buffers, side: usize) -> Result<()> {
-        self.upload(cmd, &b.data[side], &b.output);
+    fn finish_readback(&self, cmd: vk::CommandBuffer) -> Result<()> {
         self.barrier(
             cmd,
             Stage::TRANSFER,
@@ -304,7 +324,8 @@ impl Commands {
             Stage::TRANSFER,
             Access::TRANSFER_READ,
         );
-        self.readback(cmd, b, 1)?;
+        self.upload(cmd, &b.data[1], &b.output);
+        self.finish_readback(cmd)?;
         self.submit(queue, cmd)
     }
 
@@ -313,15 +334,69 @@ impl Commands {
         queue: vk::Queue,
         b: &Buffers,
         index: usize,
-        group: u32,
         steps: u32,
+        count: usize,
     ) -> Result<()> {
         let slot = &self.slots[index];
-        let cmd = slot.cmd;
-        if slot.steps != Some(steps) {
-            self.begin(cmd)?;
-            self.upload(cmd, &b.input, &b.data[0]);
-            let compute = Stage::COMPUTE_SHADER;
+        let key = Geometry {
+            group: slot.group,
+            steps,
+            count,
+        };
+        let rec = if count == 1 {
+            &slot.single
+        } else {
+            &self.batches[count - 2]
+        };
+        let cmd = rec.cmd;
+        if rec.key != Some(key) {
+            self.record(cmd, b, slot.pipeline, key)?;
+            if count == 1 {
+                self.slots[index].single.key = Some(key);
+            } else {
+                self.batches[count - 2].key = Some(key);
+            }
+            self.recordings += 1;
+        }
+        self.submit(queue, cmd)
+    }
+
+    fn record(
+        &self,
+        cmd: vk::CommandBuffer,
+        b: &Buffers,
+        pipeline: vk::Pipeline,
+        key: Geometry,
+    ) -> Result<()> {
+        self.begin(cmd)?;
+        let compute = Stage::COMPUTE_SHADER;
+        let n = (b.input.bytes / 4) as u32;
+        let point = vk::PipelineBindPoint::COMPUTE;
+        // SAFETY: one pipeline and push constant for the entire recording.
+        // All jobs have the queue's immutable word count and descriptor ABI.
+        unsafe {
+            self.dev.cmd_bind_pipeline(cmd, point, pipeline);
+            self.dev
+                .cmd_push_constants(cmd, self.pipeline_layout, COMPUTE, 0, &n.to_ne_bytes());
+        }
+        for job in 0..key.count {
+            let (input, output) = b.io(job, key.count);
+            if job != 0 {
+                // The next upload overwrites side 0 and dispatch overwrites
+                // side 1. Wait for both the preceding dispatch and readback,
+                // regardless of which side contained that job's final output.
+                self.barrier(
+                    cmd,
+                    Stage::TRANSFER | compute,
+                    Access::TRANSFER_READ
+                        | Access::TRANSFER_WRITE
+                        | Access::SHADER_READ
+                        | Access::SHADER_WRITE,
+                    Stage::TRANSFER | compute,
+                    Access::TRANSFER_WRITE | Access::SHADER_WRITE,
+                );
+            }
+            self.upload(cmd, input, &b.data[0]);
             self.barrier(
                 cmd,
                 Stage::TRANSFER,
@@ -329,20 +404,10 @@ impl Commands {
                 compute,
                 Access::SHADER_READ,
             );
-            let n = (b.input.bytes / 4) as u32;
-            let point = vk::PipelineBindPoint::COMPUTE;
-            // SAFETY: fixed shader ABI, matching push range, validated grid and
-            // alternation of independent buffers with a compute dependency.
+            // SAFETY: validated grid and alternating, distinct work buffers.
+            // Each job starts with descriptor set 0 and independent input.
             unsafe {
-                self.dev.cmd_bind_pipeline(cmd, point, slot.pipeline);
-                self.dev.cmd_push_constants(
-                    cmd,
-                    self.pipeline_layout,
-                    COMPUTE,
-                    0,
-                    &n.to_ne_bytes(),
-                );
-                for step in 0..steps {
+                for step in 0..key.steps {
                     if step != 0 {
                         self.barrier(
                             cmd,
@@ -360,9 +425,11 @@ impl Commands {
                         &[self.sets[(step % 2) as usize]],
                         &[],
                     );
-                    self.dev.cmd_dispatch(cmd, n.div_ceil(group), 1, 1);
+                    self.dev.cmd_dispatch(cmd, n.div_ceil(key.group), 1, 1);
                 }
             }
+            // The transfer -> compute -> transfer execution chain also
+            // orders the staging read before the write to the same allocation.
             self.barrier(
                 cmd,
                 compute,
@@ -370,11 +437,9 @@ impl Commands {
                 Stage::TRANSFER,
                 Access::TRANSFER_READ,
             );
-            self.readback(cmd, b, (steps % 2) as usize)?;
-            self.slots[index].steps = Some(steps);
-            self.recordings += 1;
+            self.upload(cmd, &b.data[(key.steps % 2) as usize], output);
         }
-        self.submit(queue, cmd)
+        self.finish_readback(cmd)
     }
 }
 

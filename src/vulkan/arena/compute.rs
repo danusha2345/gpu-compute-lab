@@ -1,6 +1,6 @@
 //! A resident pipeline, descriptor set and replayable command per kernel.
 //! All kernels share the arena's queue, pool and fence.
-use super::{Access, Arena, Result, Stage, State, command_error, next_id};
+use super::{Access, Arena, Buffer, Result, Stage, State, command_error, next_id};
 use ash::{Device, vk};
 
 const COMPUTE: vk::ShaderStageFlags = vk::ShaderStageFlags::COMPUTE;
@@ -153,13 +153,14 @@ impl Kernel {
         Ok(k)
     }
 
-    fn record(
-        &mut self,
-        info: [vk::DescriptorBufferInfo; 3],
-        words: u32,
-        groups: u32,
-    ) -> Result<()> {
+    fn record(&mut self, bindings: [&Buffer; 3], words: u32, groups: u32) -> Result<()> {
         let d = &self.device;
+        let shared = bindings.iter().any(|b| b.is_mapped());
+        let info = bindings.map(|b| {
+            vk::DescriptorBufferInfo::default()
+                .buffer(b.handle)
+                .range(b.bytes)
+        });
         let writes = [0, 1, 2].map(|i| {
             vk::WriteDescriptorSet::default()
                 .dst_set(self.set)
@@ -169,8 +170,14 @@ impl Kernel {
         });
         // Each consumer imports previous writes, including compute -> compute.
         // State::submit supplies the corresponding compute -> transfer barrier.
+        let mut sources = Stage::TRANSFER | Stage::COMPUTE_SHADER;
+        let mut writes_before = Access::TRANSFER_WRITE | Access::SHADER_WRITE;
+        if shared {
+            sources |= Stage::HOST;
+            writes_before |= Access::HOST_WRITE;
+        }
         let barrier = vk::MemoryBarrier::default()
-            .src_access_mask(Access::TRANSFER_WRITE | Access::SHADER_WRITE)
+            .src_access_mask(writes_before)
             .dst_access_mask(Access::SHADER_READ | Access::SHADER_WRITE);
         let point = vk::PipelineBindPoint::COMPUTE;
         let cmd = self.cmd;
@@ -183,7 +190,7 @@ impl Kernel {
             d.update_descriptor_sets(&writes, &[]);
             d.cmd_pipeline_barrier(
                 cmd,
-                Stage::TRANSFER | Stage::COMPUTE_SHADER,
+                sources,
                 Stage::COMPUTE_SHADER,
                 vk::DependencyFlags::empty(),
                 &[barrier],
@@ -194,6 +201,20 @@ impl Kernel {
             d.cmd_bind_descriptor_sets(cmd, point, self.pipeline_layout, 0, &[self.set], &[]);
             d.cmd_push_constants(cmd, self.pipeline_layout, COMPUTE, 0, &words.to_ne_bytes());
             d.cmd_dispatch(cmd, groups, 1, 1);
+            if shared {
+                let host = vk::MemoryBarrier::default()
+                    .src_access_mask(Access::SHADER_WRITE)
+                    .dst_access_mask(Access::HOST_READ | Access::HOST_WRITE);
+                d.cmd_pipeline_barrier(
+                    cmd,
+                    Stage::COMPUTE_SHADER,
+                    Stage::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[host],
+                    &[],
+                    &[],
+                );
+            }
             d.end_command_buffer(cmd).map_err(command_error)?;
         }
         #[cfg(test)]
@@ -285,15 +306,14 @@ impl Arena {
                 .buffers
                 .get(&id)
                 .ok_or("unknown Vulkan arena buffer")?;
+            b.available()?;
             if b.bytes != expected {
                 return Err(format!(
                     "Vulkan binding {id}: {} bytes, expected {expected}",
                     b.bytes
                 ));
             }
-            Ok(vk::DescriptorBufferInfo::default()
-                .buffer(b.handle)
-                .range(b.bytes))
+            Ok(b)
         };
         let info = [
             binding(src, bytes)?,
@@ -357,6 +377,62 @@ mod tests {
         }
         limits.max_compute_work_group_count[0] = u32::MAX;
         assert!(grid(&limits, 64, 1025).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires an explicit CPU Vulkan ICD"]
+    fn software_shared_dispatch() -> Result<()> {
+        const N: usize = 1025;
+        let mut arena = Arena::new(Context::software()?)?;
+        let spirv = ash::util::read_spv(&mut std::io::Cursor::new(include_bytes!("../step.spv")))
+            .map_err(|e| e.to_string())?;
+        // SAFETY: the checked-in shader matches this ABI and bounds its tail.
+        let kernel = unsafe { arena.create_kernel(&spirv, 64)? };
+        let a = arena.alloc_shared(N * 4)?;
+        let b = arena.alloc_shared(N * 4)?;
+        let t = arena.alloc_shared(256 * 4)?;
+        let ids = [a, b, t];
+        let bytes = |data: &[u32]| {
+            data.iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect::<Vec<_>>()
+        };
+        let table: Vec<_> = (0..256u32).collect();
+        arena.write(t, 0, &bytes(&table))?;
+        let mut input = crate::input(N, 19);
+        assert_eq!(arena.submissions(), 0);
+        for iteration in 1..=3 {
+            let src = arena.map_shared(a)?;
+            assert!(arena.dispatch(kernel, ids, N as u32).is_err());
+            // SAFETY: exact size, disjoint source, active exclusive host borrow.
+            unsafe {
+                src.cast::<u32>()
+                    .as_ptr()
+                    .copy_from_nonoverlapping(input.as_ptr(), N)
+            };
+            arena.unmap_shared(a)?;
+            arena.dispatch(kernel, ids, N as u32)?;
+            crate::reference(&mut input, 1);
+            let dst = arena.map_shared(b)?;
+            assert!(arena.dispatch(kernel, ids, N as u32).is_err());
+            // SAFETY: aligned live borrow after fence and invalidate.
+            assert_eq!(
+                unsafe { std::slice::from_raw_parts(dst.cast::<u32>().as_ptr(), N) },
+                input
+            );
+            arena.unmap_shared(b)?;
+            assert_eq!(arena.submissions(), iteration);
+        }
+        assert_eq!(arena.live()?.kernels[&kernel].recordings, 1);
+        // The next dispatch consumes the device's output directly.
+        arena.dispatch(kernel, [b, a, t], N as u32)?;
+        crate::reference(&mut input, 1);
+        let mut got = vec![0; N * 4];
+        arena.read(a, 0, &mut got)?;
+        assert_eq!(got, bytes(&input));
+        assert_eq!(arena.submissions(), 4);
+        assert!(arena.live()?.staging.is_none());
+        Ok(())
     }
 
     #[test]

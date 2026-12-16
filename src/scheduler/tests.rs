@@ -51,6 +51,217 @@ fn queue(f: impl FnMut(u32) -> Result<()> + 'static) -> Box<dyn ComputeQueue> {
     })
 }
 
+// Report one physical queue call, including its width and first job ID.
+struct Grouped<F>(F);
+impl<F: FnMut(u32, usize, u32) -> Result<()>> ComputeQueue for Grouped<F> {
+    fn supports_batch(&self) -> bool {
+        true
+    }
+
+    fn execute(&mut self, data: &mut [u32], steps: u32) -> Result<()> {
+        (self.0)(data[0], 1, steps)?;
+        crate::reference(data, steps);
+        Ok(())
+    }
+
+    fn execute_batch(&mut self, jobs: &mut [Vec<u32>], steps: u32) -> Result<()> {
+        assert!((2..=8).contains(&jobs.len()));
+        let start = jobs[0][0];
+        (self.0)(start, jobs.len(), steps)?;
+        for (i, data) in jobs.iter_mut().enumerate() {
+            assert_eq!(data[0], start + i as u32);
+            crate::reference(data, steps);
+        }
+        Ok(())
+    }
+}
+
+fn grouped(f: impl FnMut(u32, usize, u32) -> Result<()> + 'static) -> Box<dyn ComputeQueue> {
+    Box::new(Grouped(f))
+}
+
+#[test]
+fn batching_is_opt_in_atomic_and_never_crosses_step_changes() {
+    let (tx, rx) = mpsc::channel();
+    let mut p = Pool::build(list(1), 2, move |_| {
+        let tx = tx.clone();
+        Ok(grouped(move |index, len, steps| {
+            tx.send((index, len, steps)).unwrap();
+            Ok(())
+        }))
+    })
+    .unwrap();
+    assert_eq!(p.execute(jobs(3)).unwrap().host_calls(), 3);
+    assert_eq!(rx.try_iter().count(), 3);
+    p.set_batch_limits(&[3]).unwrap();
+    for bad in [&[][..], &[2, 2], &[0], &[9], &[usize::MAX]] {
+        assert!(p.set_batch_limits(bad).is_err());
+    }
+    let mut tasks = jobs(10);
+    let steps = [1, 1, 1, 1, 2, 2, 1, 1, 1, 2];
+    for (job, steps) in tasks.iter_mut().zip(steps) {
+        job.steps = steps;
+    }
+    let batch = p.execute(tasks).unwrap();
+    assert_eq!(
+        rx.try_iter().collect::<Vec<_>>(),
+        [(0, 3, 1), (3, 1, 1), (4, 2, 2), (6, 3, 1), (9, 1, 2)]
+    );
+    assert_eq!(batch.host_calls(), 5);
+    assert_eq!(batch.worker_calls(0), 5);
+    assert!(batch.peak_host_calls() <= 1);
+    for (i, item) in batch.jobs.iter().enumerate() {
+        let mut data = [i as u32; 2];
+        crate::reference(&mut data, steps[i]);
+        assert_eq!(item.data, data);
+        assert_eq!(item.call_start, [0, 0, 0, 3, 4, 4, 6, 6, 6, 9][i]);
+        assert_eq!(item.started, batch.jobs[item.call_start].started);
+        assert_eq!(item.finished, batch.jobs[item.call_start].finished);
+    }
+    p.set_batch_limits(&[1]).unwrap();
+    assert_eq!(p.execute(jobs(5)).unwrap().host_calls(), 5);
+}
+
+#[test]
+fn payload_bound_and_first_wave_leave_work_for_every_device() {
+    let build = |words| Pool::build(list(3), words, |_| Ok(grouped(|_, _, _| Ok(())))).unwrap();
+    let mut large = build(2_097_153);
+    large.set_batch_limits(&[1, 2, 7]).unwrap();
+    assert!(large.set_batch_limits(&[3, 8, 2]).is_err());
+    assert_eq!(large.limits, [1, 2, 7]);
+
+    let mut p = build(2);
+    p.set_batch_limits(&[8, 8, 8]).unwrap();
+    let b = p.execute(jobs(6)).unwrap();
+    assert_eq!(
+        b.jobs.iter().map(|j| j.worker).collect::<Vec<_>>(),
+        [0, 0, 1, 1, 2, 2]
+    );
+    assert_eq!(b.host_calls(), 3);
+    for i in 0..3 {
+        let short = p.execute(jobs(2)).unwrap();
+        assert_eq!(short.jobs[0].worker, (2 * i) % 3);
+        assert_eq!(short.jobs[1].worker, (2 * i + 1) % 3);
+    }
+}
+
+#[test]
+fn mixed_queues_refill_the_single_job_device_without_reserving_a_group() {
+    let (tx, rx) = mpsc::channel();
+    let slow = Mutex::new(Some(rx));
+    let mut p = Pool::build(list(2), 2, move |i| {
+        if i == 0 {
+            let slow = slow.lock().unwrap().take().unwrap();
+            Ok(grouped(move |first, width, _| {
+                assert_eq!((first, width), (0, 4));
+                slow.recv_timeout(Duration::from_secs(5))
+                    .map_err(|e| e.to_string())
+            }))
+        } else {
+            let tx = tx.clone();
+            Ok(queue(move |id| {
+                if id == 11 {
+                    tx.send(()).unwrap();
+                }
+                Ok(())
+            }))
+        }
+    })
+    .unwrap();
+    p.set_batch_limits(&[4, 8]).unwrap();
+    let b = p.execute(jobs(12)).unwrap();
+    assert_eq!(b.worker_calls(0), 1);
+    assert_eq!(b.worker_calls(1), 8);
+    for (i, job) in b.jobs.iter().enumerate() {
+        let mut expected = [i as u32; 2];
+        crate::reference(&mut expected, 2);
+        assert_eq!(job.data, expected);
+        assert_eq!(job.worker, usize::from(i >= 4));
+    }
+}
+
+#[test]
+fn cancellation_drains_one_group_per_worker_without_refill() {
+    let epoch = JobEpoch::default();
+    let old = epoch.clone();
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let (tx, rx) = mpsc::channel();
+    let mut p = Pool::build(list(2), 2, move |i| {
+        let (gate, epoch, tx) = (gate.clone(), old.clone(), tx.clone());
+        let mut first = true;
+        Ok(grouped(move |id, width, _| {
+            tx.send((i, id, width)).unwrap();
+            if first {
+                gate.wait();
+                epoch.cancel();
+                first = false;
+            }
+            Ok(())
+        }))
+    })
+    .unwrap();
+    p.set_batch_limits(&[4, 8]).unwrap();
+    assert!(p.execute_current(jobs(40), &epoch).unwrap().is_none());
+    let mut calls = rx.try_iter().collect::<Vec<_>>();
+    calls.sort_unstable();
+    assert_eq!(calls, [(0, 0, 4), (1, 4, 8)]);
+    let next = JobEpoch::default();
+    let batch = p.execute_current(jobs(12), &next).unwrap().unwrap();
+    assert_eq!(batch.host_calls(), 2);
+    assert_eq!(batch.jobs.len(), 12);
+}
+
+#[test]
+fn expired_batch_failure_is_never_retried() {
+    let epoch = JobEpoch::default();
+    let old = epoch.clone();
+    let (tx, rx) = mpsc::channel();
+    let mut p = Pool::build(list(1), 2, move |_| {
+        let (epoch, tx) = (old.clone(), tx.clone());
+        Ok(grouped(move |id, width, _| {
+            tx.send((id, width)).unwrap();
+            epoch.cancel();
+            Err("unconfirmed batch".into())
+        }))
+    })
+    .unwrap();
+    p.set_batch_limits(&[8]).unwrap();
+    assert!(
+        p.execute_current(jobs(19), &epoch)
+            .unwrap_err()
+            .contains("unconfirmed batch")
+    );
+    assert_eq!(rx.try_iter().collect::<Vec<_>>(), [(0, 8)]);
+    assert!(p.execute(jobs(1)).unwrap_err().contains("closed"));
+    assert!(p.set_batch_limits(&[1]).is_err());
+}
+
+#[test]
+#[ignore = "requires an explicitly selected CPU Vulkan ICD"]
+fn software_vulkan_dispatches_through_pool_trait() {
+    let mut devices = list(1);
+    devices[0].backend = Backend::Vulkan;
+    devices[0].node = "software-test".into();
+    let mut p = Pool::build(devices, 2, |_| {
+        // SAFETY: the built-in shader implements the checked step ABI.
+        // This constructor accepts CPU Vulkan devices exclusively.
+        Ok(Box::new(unsafe {
+            crate::vulkan::Queue::software_with_spirv(2, include_bytes!("../vulkan/step.spv"))?
+        }))
+    })
+    .unwrap();
+    for (limit, calls) in [(1, 17), (8, 3), (2, 9), (4, 5)] {
+        p.set_batch_limits(&[limit]).unwrap();
+        let batch = p.execute(jobs(17)).unwrap();
+        assert_eq!(batch.host_calls(), calls);
+        for (i, job) in batch.jobs.iter().enumerate() {
+            let mut data = [i as u32; 2];
+            crate::reference(&mut data, 2);
+            assert_eq!(job.data, data);
+        }
+    }
+}
+
 #[test]
 fn address_is_unique_per_node() {
     let mut devices = list(2);
@@ -282,17 +493,18 @@ fn builtin_diagnostic_matches_on_two_queues_and_rejects_bad_readback() {
 #[test]
 fn host_overlap_excludes_touching_intervals() {
     let epoch = Instant::now();
-    let record = |a, b| Completion {
+    let record = |call_start, a, b| Completion {
         data: vec![],
         worker: 0,
+        call_start,
         started: epoch + Duration::from_millis(a),
         finished: epoch + Duration::from_millis(b),
     };
     let mut batch = Batch {
-        jobs: vec![record(0, 2), record(2, 5), record(3, 3)],
+        jobs: vec![record(0, 0, 2), record(1, 2, 5), record(2, 3, 3)],
         elapsed: Duration::from_millis(5),
     };
     assert_eq!(batch.peak_host_calls(), 1);
-    batch.jobs.push(record(1, 4));
+    batch.jobs.push(record(3, 1, 4));
     assert_eq!(batch.peak_host_calls(), 2);
 }

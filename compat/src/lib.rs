@@ -2,6 +2,7 @@
 //! device selection, or calls into an OpenCL / CUDA runtime.
 mod cuda;
 mod opencl;
+mod placement;
 mod vk;
 
 use gpu_compute_lab::{
@@ -32,4 +33,18 @@ fn selected() -> Result<String, String> {
 }
 fn engine() -> Result<Shared, String> {
     device().map(|(_, a)| a.clone())
+}
+
+/// Optional diagnostic extension. Counts all successful queue submissions
+/// in this process, including transfers. Never initializes a GPU on query.
+/// u64::MAX indicates an uninitialized or unavailable arena.
+#[unsafe(no_mangle)]
+pub extern "system" fn gclQueueSubmissions() -> u64 {
+    std::panic::catch_unwind(|| {
+        let (_, arena) = DEVICE.get()?.as_ref().ok()?;
+        Some(arena.lock().ok()?.submissions())
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(u64::MAX)
 }

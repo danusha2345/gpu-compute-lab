@@ -7,6 +7,7 @@ use std::{
     cell::Cell,
     collections::HashMap,
     marker::PhantomData,
+    ptr::NonNull,
     sync::atomic::{AtomicU64, Ordering},
 };
 use vk::{AccessFlags as Access, PipelineStageFlags as Stage};
@@ -58,6 +59,7 @@ struct State {
     fence: vk::Fence,
     pending: bool,
     failed: bool,
+    submissions: u64,
     kernels: HashMap<u64, compute::Kernel>,
     buffers: HashMap<u64, Buffer>,
     staging: Option<Buffer>,
@@ -66,10 +68,17 @@ struct State {
 }
 
 impl State {
-    fn storage(&self, id: u64, offset: usize, bytes: usize) -> Result<vk::Buffer> {
-        let b = self.buffers.get(&id).ok_or("unknown Vulkan arena buffer")?;
+    fn buffer(&mut self, id: u64) -> Result<&mut Buffer> {
+        self.buffers
+            .get_mut(&id)
+            .ok_or_else(|| "unknown Vulkan arena buffer".into())
+    }
+
+    fn storage(&mut self, id: u64, offset: usize, bytes: usize) -> Result<&mut Buffer> {
+        let b = self.buffer(id)?;
+        b.available()?;
         check_range(b.bytes as usize, offset, bytes)?;
-        Ok(b.handle)
+        Ok(b)
     }
 
     fn staging(&mut self, bytes: usize) -> Result<&mut Buffer> {
@@ -96,7 +105,7 @@ impl State {
             .dst_access_mask(Access::TRANSFER_READ | Access::TRANSFER_WRITE);
         let after = vk::MemoryBarrier::default()
             .src_access_mask(Access::TRANSFER_WRITE)
-            .dst_access_mask(Access::HOST_READ);
+            .dst_access_mask(Access::HOST_READ | Access::HOST_WRITE);
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         // SAFETY: only this arena uses the queue and pool. No previous transfer
@@ -150,6 +159,7 @@ impl State {
             device
                 .queue_submit(self.ctx.queue, &[info], self.fence)
                 .map_err(command_error)?;
+            self.submissions = self.submissions.saturating_add(1);
             device
                 .wait_for_fences(&[self.fence], true, WAIT_NS)
                 .map_err(|e| format!("unconfirmed Vulkan arena submission: {e}"))?;
@@ -181,10 +191,10 @@ pub struct Arena {
 }
 
 // SAFETY: Buffer's NonNull is an exclusive, persistently mapped Vulkan
-// allocation, not thread-local memory. No raw handle, view or reference
-// escapes. Moving the owner does not move the mapping. All accesses require
-// &mut self, including queue submission and host synchronization. Vulkan has
-// no creating-thread affinity here. Cell deliberately precludes Sync.
+// allocation with no thread affinity. Moving the owner does not move the
+// mapping. Host pointer access requires external synchronization and the
+// arena excludes borrowed buffers from other operations until unmap.
+// The queue itself requires &mut self. Cell deliberately precludes Sync.
 unsafe impl Send for Arena {}
 
 impl Arena {
@@ -206,6 +216,7 @@ impl Arena {
             fence: vk::Fence::null(),
             pending: false,
             failed: false,
+            submissions: 0,
             kernels: HashMap::new(),
             buffers: HashMap::new(),
             staging: None,
@@ -250,8 +261,23 @@ impl Arena {
         self.live().map(|_| ())
     }
 
+    /// Count successful vkQueueSubmit calls across transfers and dispatches.
+    pub fn submissions(&self) -> u64 {
+        self.state.as_ref().map_or(0, |s| s.submissions)
+    }
+
     /// Allocate zero-initialized storage, bounded by Buffer and device limits.
     pub fn alloc(&mut self, bytes: usize) -> Result<u64> {
+        self.allocate(bytes, false)
+    }
+
+    /// Allocate zeroed, CPU-visible, cached storage. Coherent memory is
+    /// preferred. No implicit fallback or GPU submission occurs here.
+    pub fn alloc_shared(&mut self, bytes: usize) -> Result<u64> {
+        self.allocate(bytes, true)
+    }
+
+    fn allocate(&mut self, bytes: usize, shared: bool) -> Result<u64> {
         let state = self.live()?;
         check_range(state.ctx.limits.max_storage_buffer_range as usize, 0, bytes)?;
         // Buffer uses one dedicated allocation. Reserve another for staging.
@@ -259,6 +285,11 @@ impl Arena {
             return Err("Vulkan allocation count exhausted".into());
         }
         let id = next_id()?;
+        if shared {
+            let buffer = Buffer::shared(&state.ctx, bytes / 4)?;
+            state.buffers.insert(id, buffer);
+            return Ok(id);
+        }
         let buffer = Buffer::storage(&state.ctx, bytes / 4)?;
         let handle = buffer.handle;
         // Establish ownership before submission, even if initialization fails.
@@ -268,16 +299,36 @@ impl Arena {
     }
 
     pub fn free(&mut self, id: u64) -> Result<()> {
-        self.live()?
-            .buffers
-            .remove(&id)
-            .ok_or("unknown Vulkan arena buffer")?;
+        let state = self.live()?;
+        state.buffer(id)?.available()?;
+        state.buffers.remove(&id);
         Ok(())
+    }
+
+    /// Borrow the entire shared buffer at a 64-byte aligned address.
+    /// The caller must externally synchronize raw pointer access, stay
+    /// within the requested allocation and stop all access before calling
+    /// unmap_shared or dropping this arena. No operation on this buffer is
+    /// accepted during the borrow except unmap_shared.
+    pub fn map_shared(&mut self, id: u64) -> Result<NonNull<u8>> {
+        self.live()?.buffer(id)?.borrow_mapping()
+    }
+
+    /// Publish host writes and end the borrow. The private Vulkan mapping
+    /// stays resident, but the returned pointer may no longer be accessed.
+    pub fn unmap_shared(&mut self, id: u64) -> Result<()> {
+        self.live()?.buffer(id)?.return_mapping()
     }
 
     pub fn write(&mut self, id: u64, offset: usize, data: &[u8]) -> Result<()> {
         let state = self.live()?;
         let dst = state.storage(id, offset, data.len())?;
+        if dst.is_mapped() {
+            let result = dst.write_at(offset, data);
+            state.failed = result.is_err();
+            return result;
+        }
+        let dst = dst.handle;
         let stage = state.staging(data.len())?;
         stage.write_bytes(data)?;
         let src = stage.handle;
@@ -287,6 +338,12 @@ impl Arena {
     pub fn read(&mut self, id: u64, offset: usize, out: &mut [u8]) -> Result<()> {
         let state = self.live()?;
         let src = state.storage(id, offset, out.len())?;
+        if src.is_mapped() {
+            let result = src.read_at(offset, out);
+            state.failed = result.is_err();
+            return result;
+        }
+        let src = src.handle;
         let dst = state.staging(out.len())?.handle;
         state.submit(Transfer::copy(src, dst, offset, 0, out.len()))?;
         state.staging(out.len())?.read_bytes(out)
@@ -302,8 +359,8 @@ impl Arena {
         bytes: usize,
     ) -> Result<()> {
         let state = self.live()?;
-        let from = state.storage(src, src_offset, bytes)?;
-        let to = state.storage(dst, dst_offset, bytes)?;
+        let from = state.storage(src, src_offset, bytes)?.handle;
+        let to = state.storage(dst, dst_offset, bytes)?.handle;
         if src == dst && src_offset.abs_diff(dst_offset) < bytes {
             return Err("overlapping Vulkan copy ranges".into());
         }
@@ -312,7 +369,7 @@ impl Arena {
 
     pub fn fill(&mut self, id: u64, offset: usize, bytes: usize, value: u32) -> Result<()> {
         let state = self.live()?;
-        let dst = state.storage(id, offset, bytes)?;
+        let dst = state.storage(id, offset, bytes)?.handle;
         state.submit(Transfer::Fill(dst, offset as u64, bytes as u64, value))
     }
 }
@@ -348,6 +405,82 @@ mod tests {
         ] {
             assert!(check_range(16, offset, size).is_err());
         }
+    }
+
+    #[test]
+    #[ignore = "requires an explicit CPU Vulkan ICD"]
+    fn software_shared_transfers() -> Result<()> {
+        for explicit_sync in [false, true] {
+            let mut ctx = Context::software()?;
+            if explicit_sync {
+                // Request real flush/invalidate calls even when this ICD only
+                // offers coherent memory. This exercises atom alignment and
+                // validation, without emulating a non-coherent physical cache.
+                for ty in &mut ctx.memory.memory_types {
+                    ty.property_flags &= !vk::MemoryPropertyFlags::HOST_COHERENT;
+                }
+            }
+            let mut arena = Arena::new(ctx)?;
+            assert!(arena.alloc_shared(0).is_err());
+            assert!(arena.alloc_shared(9).is_err());
+            let a = arena.alloc_shared(4100)?;
+            let b = arena.alloc_shared(4100)?;
+            let mut got = [0xff; 4100];
+            arena.read(a, 0, &mut got)?;
+            assert_eq!(got, [0; 4100]);
+            assert!(arena.write(a, 4096, &[0; 8]).is_err());
+            assert!(arena.write(a, 1, &[0; 4]).is_err());
+            assert!(arena.read(a, usize::MAX - 3, &mut got).is_err());
+            assert!(arena.unmap_shared(a).is_err());
+            let ptr = arena.map_shared(a)?;
+            assert_eq!(ptr.as_ptr().addr() % 64, 0);
+            assert!(arena.map_shared(a).is_err());
+            assert!(arena.free(a).is_err());
+            assert!(arena.fill(a, 0, 4, 7).is_err());
+            assert!(arena.copy(a, b, 0, 0, 4).is_err());
+            assert!(arena.copy(b, a, 0, 0, 4).is_err());
+            assert!(arena.write(a, 0, &[1; 4]).is_err());
+            assert!(arena.read(a, 0, &mut got).is_err());
+            // SAFETY: exclusive borrow, last word of the 4100-byte allocation.
+            unsafe {
+                ptr.cast::<u32>().add(1024).write(0x1234_5678);
+            }
+            arena.unmap_shared(a)?;
+            assert_eq!(arena.submissions(), 0);
+
+            arena.fill(b, 0, 4100, 0x5a5a_5a5a)?;
+            arena.copy(a, b, 4096, 64, 4)?;
+            // Overwrite the two neighbours of a GPU-updated word, then
+            // replace the final word in a partial cache atom.
+            arena.write(b, 60, &[0, 1, 2, 3, 4][1..])?;
+            arena.write(b, 68, &[5, 6, 7, 8])?;
+            arena.write(b, 4096, &[9; 4])?;
+            let mut expected = [0x5a; 4100];
+            expected[60..64].copy_from_slice(&[1, 2, 3, 4]);
+            expected[64..68].copy_from_slice(&0x1234_5678u32.to_ne_bytes());
+            expected[68..72].copy_from_slice(&[5, 6, 7, 8]);
+            expected[4096..].fill(9);
+            arena.read(b, 0, &mut got)?;
+            assert_eq!(got, expected);
+            assert_eq!(arena.submissions(), 2);
+            assert!(arena.live()?.staging.is_none());
+
+            let local = arena.alloc(4100)?;
+            assert!(arena.map_shared(local).is_err());
+            arena.copy(b, local, 0, 0, 4100)?;
+            arena.copy(local, a, 0, 0, 4100)?;
+            let readback = arena.map_shared(a)?;
+            // SAFETY: complete initialized buffer after the copy fence.
+            assert_eq!(
+                unsafe { std::slice::from_raw_parts(readback.as_ptr(), 4100) },
+                expected
+            );
+            arena.unmap_shared(a)?;
+            assert_eq!(arena.submissions(), 5);
+            arena.free(a)?;
+            assert!(arena.map_shared(a).is_err());
+        }
+        Ok(())
     }
 
     #[test]

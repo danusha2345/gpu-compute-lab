@@ -53,8 +53,22 @@ struct Buffer {
 struct Allocation {
     bytes: u64,
     id: u64,
-    mapping: Option<Vec<u8>>,
+    mapping: Option<Mapping>,
     snapshot: Snapshot,
+}
+
+enum Mapping {
+    Shared,
+    Staged(Vec<u8>),
+}
+
+impl Allocation {
+    fn release(self, gpu: &mut Arena) -> Vk<()> {
+        if matches!(self.mapping, Some(Mapping::Shared)) {
+            gpu.unmap_shared(self.id).map_err(|_| LOST)?;
+        }
+        gpu.free(self.id).map_err(|_| LOST)
+    }
 }
 
 // Each allocation belongs exclusively to this frontend. A snapshot is
@@ -62,7 +76,8 @@ struct Allocation {
 // Extra storage stays below 1 MiB per buffer and at most HEAP in aggregate.
 const CACHE_LIMIT: usize = 1 << 20;
 enum Snapshot {
-    Zero, // Arena::alloc completes a zero fill before returning.
+    Shared, // Direct mapping of the GPU storage.
+    Zero,   // Arena::alloc completes a zero fill before returning.
     Known(Vec<u8>),
     Unknown,
 }
@@ -79,6 +94,7 @@ impl Snapshot {
 
     fn load(&mut self, data: &mut [u8], read: impl FnOnce(&mut [u8]) -> Vk<()>) -> Vk<()> {
         match self {
+            Self::Shared => return Err(MAP_FAILED),
             Self::Zero => data.fill(0),
             Self::Known(saved) => data.copy_from_slice(saved),
             Self::Unknown => {
@@ -91,6 +107,7 @@ impl Snapshot {
 
     fn upload(&mut self, data: &[u8], write: impl FnOnce(&[u8]) -> Vk<()>) -> Vk<()> {
         let unchanged = match self {
+            Self::Shared => return Err(MAP_FAILED),
             Self::Zero => data.iter().all(|&byte| byte == 0),
             Self::Known(saved) => saved.as_slice() == data,
             Self::Unknown => false,
@@ -173,7 +190,10 @@ impl State {
 
     fn invalidate(&mut self, dst: v::Buffer) -> Vk<()> {
         let m = self.buffers.get(&dst).ok_or(BAD)?.memory;
-        self.memory.get_mut(&m).ok_or(BAD)?.snapshot = Snapshot::Unknown;
+        let snapshot = &mut self.memory.get_mut(&m).ok_or(BAD)?.snapshot;
+        if !matches!(snapshot, Snapshot::Shared) {
+            *snapshot = Snapshot::Unknown;
+        }
         Ok(())
     }
 
@@ -389,9 +409,13 @@ entry!(vkAllocateMemory(device:v::Device,p:*const v::MemoryAllocateInfo<'_>,a:Al
         return Err(v::Result::ERROR_OUT_OF_DEVICE_MEMORY);
     }
     let id = token()?;
-    let storage = s.arena.as_ref().ok_or(BAD)?.lock().map_err(|_| LOST)?.alloc(bytes as usize)
-        .map_err(|_| v::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
-    s.memory.insert(id,Allocation {bytes,id:storage,mapping:None,snapshot:Snapshot::Zero});
+    let storage = {
+        let mut arena = s.arena.as_ref().ok_or(BAD)?.lock().map_err(|_| LOST)?;
+        crate::placement::allocate(&mut arena, bytes as usize)
+            .map_err(|_| v::Result::ERROR_OUT_OF_DEVICE_MEMORY)?
+    };
+    let snapshot = if storage.shared {Snapshot::Shared} else {Snapshot::Zero};
+    s.memory.insert(id,Allocation {bytes,id:storage.id,mapping:None,snapshot});
     output!(out,id);
     Ok(())
 });
@@ -411,6 +435,16 @@ entry!(vkMapMemory(device:v::Device,m:v::DeviceMemory,offset:u64,bytes:u64,flags
     let mem = s.memory.get(&m).ok_or(BAD)?;
     if !flags.is_empty() || mem.mapping.is_some() || offset != 0 || out.is_null()
         || (bytes != v::WHOLE_SIZE && bytes != mem.bytes) { return Err(MAP_FAILED); }
+    if matches!(mem.snapshot,Snapshot::Shared) {
+        // Exclusive host access until unmap. Submissions reject mapped
+        // resources both here and inside the arena.
+        return s.host_access(m,|mem,gpu| {
+            let ptr = gpu.map_shared(mem.id).map_err(|_| MAP_FAILED)?;
+            mem.mapping = Some(Mapping::Shared);
+            output!(out,ptr.as_ptr().cast());
+            Ok(())
+        });
+    }
     let size = mem.bytes as usize;
     let mut data = Vec::<u8>::new();
     data.try_reserve_exact(size+63).map_err(|_| v::Result::ERROR_OUT_OF_HOST_MEMORY)?;
@@ -421,14 +455,16 @@ entry!(vkMapMemory(device:v::Device,m:v::DeviceMemory,offset:u64,bytes:u64,flags
         mem.snapshot.load(slice,|dst|gpu.read(mem.id,0,dst).map_err(|_|LOST))
     })?;
     output!(out,slice.as_mut_ptr().cast());
-    s.memory.get_mut(&m).ok_or(BAD)?.mapping = Some(data);
+    s.memory.get_mut(&m).ok_or(BAD)?.mapping = Some(Mapping::Staged(data));
     Ok(())
 });
 
 entry!(vkUnmapMemory(device:v::Device,m:v::DeviceMemory),s {
     valid(device,s.device)?;
     s.host_access(m,|mem,gpu| {
-        let data = mem.mapping.take().ok_or(MAP_FAILED)?;
+        let Mapping::Staged(data) = mem.mapping.take().ok_or(MAP_FAILED)? else {
+            return gpu.unmap_shared(mem.id).map_err(|_| LOST);
+        };
         let start = data.as_ptr().align_offset(64);
         let slice = &data[start..start+mem.bytes as usize];
         mem.snapshot.upload(slice,|src|gpu.write(mem.id,0,src).map_err(|_|LOST))
@@ -551,7 +587,8 @@ entry!(vkFreeMemory(device:v::Device,m:v::DeviceMemory,a:Alloc),s {
     valid(device,s.device)?;
     require(a.is_null() && !s.buffers.values().any(|b|b.memory==m))?;
     let memory=s.memory.remove(&m).ok_or(BAD)?;
-    s.arena.as_ref().ok_or(BAD)?.lock().map_err(|_|LOST)?.free(memory.id).map_err(|_|LOST)
+    let mut gpu=s.arena.as_ref().ok_or(BAD)?.lock().map_err(|_|LOST)?;
+    memory.release(&mut gpu)
 });
 
 entry!(vkDestroyDevice(device:v::Device,a:Alloc),s {
@@ -567,7 +604,7 @@ entry!(vkDestroyDevice(device:v::Device,a:Alloc),s {
     let mut rc=s.compute.release(&mut gpu);
     s.compute=compute::Compute::default();
     for (_,mem) in s.memory.drain(){
-        rc=rc.and(gpu.free(mem.id).map_err(|_|LOST));
+        rc=rc.and(mem.release(&mut gpu));
     }
     rc
 });
@@ -700,6 +737,10 @@ mod tests {
             s.memory[&s.buffers[&dst].memory].snapshot,
             Snapshot::Unknown
         ));
+        let m = s.buffers[&dst].memory;
+        s.memory.get_mut(&m).unwrap().snapshot = Snapshot::Shared;
+        s.invalidate(dst).unwrap();
+        assert!(matches!(s.memory[&m].snapshot, Snapshot::Shared));
         assert!(
             s.validate_copy(CopyOp {
                 src: dst,

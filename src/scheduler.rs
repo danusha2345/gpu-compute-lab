@@ -63,6 +63,9 @@ pub struct Completion {
     pub data: Vec<u32>,
     /// Index into Pool::devices(), independent of the CUDA/OpenCL ordinal.
     pub worker: usize,
+    /// Original index of this call's first job. All jobs in the same
+    /// submission share this index and the full host timing interval.
+    pub call_start: usize,
     /// Host interval of the complete queue call, including transfers.
     pub started: Instant,
     pub finished: Instant,
@@ -76,10 +79,26 @@ pub struct Batch {
 }
 
 impl Batch {
+    fn calls(&self) -> impl Iterator<Item = &Completion> {
+        self.jobs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, j)| (i == j.call_start).then_some(j))
+    }
+
+    /// Number of completed queue calls, counting a grouped call once.
+    pub fn host_calls(&self) -> usize {
+        self.calls().count()
+    }
+
+    pub fn worker_calls(&self, worker: usize) -> usize {
+        self.calls().filter(|j| j.worker == worker).count()
+    }
+
     /// Overlap of host API calls. This is not a measurement of GPU occupancy.
     pub fn peak_host_calls(&self) -> usize {
         let mut edges = Vec::with_capacity(self.jobs.len() * 2);
-        for job in &self.jobs {
+        for job in self.calls() {
             if job.started < job.finished {
                 edges.extend([(job.started, 1i64), (job.finished, -1)]);
             }
@@ -144,22 +163,82 @@ pub fn select(specs: &[String]) -> Result<Vec<Adapter>> {
 }
 
 enum Event {
-    Ready,
-    Done(usize, Completion),
+    Ready(usize, bool),
+    Done {
+        index: usize,
+        worker: usize,
+        data: Payload,
+        started: Instant,
+        finished: Instant,
+    },
     Skipped(usize, usize),
     Failed(String),
 }
 
+// Keep the default single-job path free of extra heap allocations.
+enum Payload {
+    One(Vec<u32>),
+    Many(Vec<Vec<u32>>),
+}
+
+impl Payload {
+    fn jobs(&mut self) -> &mut [Vec<u32>] {
+        match self {
+            Self::One(job) => std::slice::from_mut(job),
+            Self::Many(jobs) => jobs,
+        }
+    }
+}
+
 struct Work {
     index: usize,
-    job: Job,
+    data: Payload,
+    steps: u32,
     epoch: Option<JobEpoch>,
+}
+
+// On the first wave, split a short input proportionally to the remaining
+// limits, reserving at least one job for each other idle worker. Later
+// refills go to whichever worker finishes first, up to its full limit.
+fn take_payload(
+    todo: &mut std::vec::IntoIter<Job>,
+    limit: usize,
+    remaining_capacity: usize,
+    reserve: usize,
+) -> Option<(Payload, u32)> {
+    let available = todo.len();
+    let Job { data, steps } = todo.next()?;
+    if limit == 1 {
+        return Some((Payload::One(data), steps));
+    }
+    let share = if available < remaining_capacity {
+        (available * limit)
+            .div_ceil(remaining_capacity)
+            .min(available - reserve)
+    } else {
+        limit
+    };
+    let extra = todo
+        .as_slice()
+        .iter()
+        .take(share - 1)
+        .take_while(|j| j.steps == steps)
+        .count();
+    if extra == 0 {
+        return Some((Payload::One(data), steps));
+    }
+    let mut jobs = Vec::with_capacity(1 + extra);
+    jobs.push(data);
+    jobs.extend(todo.take(extra).map(|j| j.data));
+    Some((Payload::Many(jobs), steps))
 }
 
 pub struct Pool {
     devices: Vec<Device>,
     words: usize,
     next: usize,
+    can_batch: Vec<bool>,
+    limits: Vec<usize>,
     tx: Vec<SyncSender<Work>>,
     events: Receiver<Event>,
     threads: Vec<JoinHandle<()>>,
@@ -264,6 +343,29 @@ impl Pool {
         &self.devices
     }
 
+    /// Set one upper bound in device order. Default is one. A queue that
+    /// does not advertise native batching always receives one job at a time.
+    /// Validate all limits before changing the pool's active configuration.
+    pub fn set_batch_limits(&mut self, limits: &[usize]) -> Result<()> {
+        if self.tx.is_empty() {
+            return Err("GPU pool closed".into());
+        }
+        if limits.len() != self.devices.len() {
+            return Err("expected one batch limit per worker".into());
+        }
+        for (worker, &limit) in limits.iter().enumerate() {
+            if !(1..=8).contains(&limit) || self.words > (64 << 20) / size_of::<u32>() / limit {
+                return Err(format!(
+                    "worker {worker}: batch limit requires 1..=8 jobs and at most 64 MiB"
+                ));
+            }
+        }
+        for (worker, &limit) in limits.iter().enumerate() {
+            self.limits[worker] = if self.can_batch[worker] { limit } else { 1 };
+        }
+        Ok(())
+    }
+
     /// For application-supplied transports. The factory runs on the owning
     /// thread and must confirm each physical identity before returning.
     /// No queue or GPU handle crosses threads. All devices must implement
@@ -290,6 +392,8 @@ impl Pool {
         }
         let (responses, events) = mpsc::channel();
         let mut pool = Self {
+            can_batch: vec![false; devices.len()],
+            limits: vec![1; devices.len()],
             devices,
             words,
             next: 0,
@@ -311,12 +415,16 @@ impl Pool {
                     let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
                         let mut queue = factory(worker)?;
                         drop(factory);
-                        if ready.send(Event::Ready).is_err() {
+                        if ready
+                            .send(Event::Ready(worker, queue.supports_batch()))
+                            .is_err()
+                        {
                             return Ok(());
                         }
                         while let Ok(Work {
                             index,
-                            mut job,
+                            mut data,
+                            steps,
                             epoch,
                         }) = rx.recv()
                         {
@@ -330,17 +438,22 @@ impl Pool {
                                 continue;
                             }
                             let started = Instant::now();
-                            queue
-                                .execute(&mut job.data, job.steps)
-                                .map_err(|e| format!("job {index}: {e}"))?;
+                            match &mut data {
+                                Payload::One(job) => queue.execute(job, steps),
+                                Payload::Many(jobs) => queue.execute_batch(jobs, steps),
+                            }
+                            .map_err(|e| format!("job {index}: {e}"))?;
                             let finished = Instant::now();
-                            let result = Completion {
-                                data: job.data,
-                                worker,
-                                started,
-                                finished,
-                            };
-                            if ready.send(Event::Done(index, result)).is_err() {
+                            if ready
+                                .send(Event::Done {
+                                    index,
+                                    worker,
+                                    data,
+                                    started,
+                                    finished,
+                                })
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -362,7 +475,7 @@ impl Pool {
         // Do not submit any work until every context and program is ready.
         for _ in 0..pool.devices.len() {
             match pool.receive()? {
-                Event::Ready => {}
+                Event::Ready(worker, can_batch) => pool.can_batch[worker] = can_batch,
                 _ => return Err("early completion during initialization".into()),
             }
         }
@@ -377,7 +490,7 @@ impl Pool {
     }
 
     /// Validate the entire batch before dispatch. At most one outstanding
-    /// job per device. Faster workers pull more jobs as they finish. Failed
+    /// call per device. Faster workers pull more jobs as they finish. Failed
     /// execution shuts the pool down without retrying or returning partial data.
     pub fn execute(&mut self, jobs: Vec<Job>) -> Result<Batch> {
         self.run(jobs, None)?
@@ -420,21 +533,30 @@ impl Pool {
     fn dispatch(&mut self, jobs: Vec<Job>, epoch: Option<&JobEpoch>) -> Result<Option<Batch>> {
         let start = Instant::now();
         let count = jobs.len();
-        let mut todo = jobs.into_iter().enumerate();
+        let mut todo = jobs.into_iter();
         let mut slots = vec![None; self.tx.len()];
         let mut results: Vec<Option<Completion>> = (0..count).map(|_| None).collect();
-        let mut send = |worker: usize, slots: &mut [Option<usize>]| -> Result<usize> {
+        let mut send = |worker: usize,
+                        capacity: usize,
+                        reserve: usize,
+                        slots: &mut [Option<(usize, usize)>]|
+         -> Result<usize> {
             if self.stopping.load(Ordering::Acquire) || epoch.is_some_and(|e| !e.is_current()) {
                 return Ok(0);
             }
-            if let Some((index, job)) = todo.next() {
-                if slots[worker].replace(index).is_some() {
+            let index = count - todo.len();
+            if let Some((data, steps)) =
+                take_payload(&mut todo, self.limits[worker], capacity, reserve)
+            {
+                let end = count - todo.len();
+                if slots[worker].replace((index, end)).is_some() {
                     return Err("worker already occupied".into());
                 }
                 self.tx[worker]
                     .send(Work {
                         index,
-                        job,
+                        data,
+                        steps,
                         epoch: epoch.cloned(),
                     })
                     .map_err(|_| format!("worker {worker} disconnected"))?;
@@ -445,26 +567,54 @@ impl Pool {
         // Rotate short batches instead of always starting on the first GPU.
         let n = self.tx.len();
         let mut pending = 0;
-        for i in 0..count.min(n) {
-            pending += send((self.next + i) % n, &mut slots)?;
+        let first = count.min(n);
+        let mut capacity = (0..first).map(|i| self.limits[(self.next + i) % n]).sum();
+        for i in 0..first {
+            let worker = (self.next + i) % n;
+            pending += send(worker, capacity, first - i - 1, &mut slots)?;
+            capacity -= self.limits[worker];
         }
         self.next = (self.next + pending) % n;
         while pending != 0 {
             let (index, worker, done) = match self.receive()? {
-                Event::Done(index, done) => (index, done.worker, Some(done)),
+                Event::Done {
+                    index,
+                    worker,
+                    data,
+                    started,
+                    finished,
+                } => (index, worker, Some((data, started, finished))),
                 Event::Skipped(index, worker) => (index, worker, None),
                 _ => return Err("unexpected worker readiness".into()),
             };
             pending -= 1;
-            if index >= count
-                || worker >= n
-                || slots[worker].take() != Some(index)
-                || results[index].is_some()
+            let (expected, end) = slots
+                .get_mut(worker)
+                .and_then(Option::take)
+                .ok_or("completion from idle or unknown worker")?;
+            if index != expected
+                || end > count
+                || index >= end
+                || results[index..end].iter().any(Option::is_some)
             {
                 return Err("mismatched or duplicate queue completion".into());
             }
-            results[index] = done;
-            pending += send(worker, &mut slots)?;
+            if let Some((mut data, started, finished)) = done {
+                let jobs = data.jobs();
+                if jobs.len() != end - index || jobs.iter().any(|j| j.len() != self.words) {
+                    return Err("queue returned an invalid batch shape".into());
+                }
+                for (slot, job) in results[index..end].iter_mut().zip(jobs) {
+                    *slot = Some(Completion {
+                        data: std::mem::take(job),
+                        worker,
+                        call_start: index,
+                        started,
+                        finished,
+                    });
+                }
+            }
+            pending += send(worker, 0, 0, &mut slots)?;
         }
         if epoch.is_some_and(|e| !e.is_current()) {
             return Ok(None);

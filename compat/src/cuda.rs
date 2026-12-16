@@ -303,8 +303,8 @@ pub unsafe extern "system" fn cuMemAlloc_v2(out: *mut u64, bytes: usize) -> i32 
                 return Err(INVALID_VALUE);
             }
             let base = reserve(bytes)?;
-            let id = match arena.alloc(bytes) {
-                Ok(id) => id,
+            let id = match crate::placement::allocate(arena, bytes) {
+                Ok(storage) => storage.id,
                 Err(_) => {
                     // Arena zero-fills new storage. Distinguish a failed queue
                     // submission from an exhausted but otherwise usable heap.

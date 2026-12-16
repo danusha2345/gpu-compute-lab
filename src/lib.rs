@@ -18,6 +18,21 @@ pub mod vulkan;
 /// One upload, ordered in-place dispatches, one completed readback.
 pub trait ComputeQueue {
     fn execute(&mut self, data: &mut [u32], steps: u32) -> Result<(), String>;
+
+    /// Advertise a single queue submission for multiple independent inputs.
+    /// The pool checks this on the owning thread before assigning any work.
+    fn supports_batch(&self) -> bool {
+        false
+    }
+
+    /// Complete all jobs in one call. Queues without native multi-job
+    /// support never reserve a group or emulate it with serial submissions.
+    fn execute_batch(&mut self, jobs: &mut [Vec<u32>], steps: u32) -> Result<(), String> {
+        match jobs {
+            [data] => self.execute(data, steps),
+            _ => Err("this queue supports only single-job submissions".into()),
+        }
+    }
 }
 
 pub fn input(words: usize, seed: u32) -> Vec<u32> {

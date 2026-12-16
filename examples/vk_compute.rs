@@ -1,6 +1,8 @@
 //! Direct Vulkan 1.1 probes without a driver crate dependency. Default SHA-256d
 //! reuses one recorded command over six ranges. Optional CFX and Pearl modes
 //! check a fixed algorithm stage against independently generated vectors.
+#[path = "support/stream.rs"]
+mod stream;
 use ash::vk::{self, Handle};
 use libloading::Library;
 use sha2::{Digest, Sha256, block_api::compress256};
@@ -24,11 +26,13 @@ enum Mode {
     Pow,
     Cfx,
     Pearl,
+    Stream(usize),
 }
 
 impl Mode {
     fn profile(self) -> (usize, u32, &'static [u8]) {
         match self {
+            Self::Stream(n) => (n, 128, include_bytes!("../src/vulkan/step.spv")),
             Self::Pow => (N, 128, include_bytes!("shaders/pow.spv")),
             Self::Cfx => (2048, 64, include_bytes!("shaders/cfx.spv")),
             Self::Pearl => (64, 64, include_bytes!("shaders/pearl.spv")),
@@ -141,11 +145,20 @@ fn masks(header: &[u8; 76], first: u32) -> Vec<u32> {
 }
 
 fn load() -> Result<(Library, bool, Mode)> {
-    const USAGE: &str = "usage: vk_compute <absolute library path> [cfx|pearl]";
+    const USAGE: &str =
+        "usage: vk_compute <absolute library path> [cfx|pearl|stream <1..262144 words>]";
     let mut args = env::args_os().skip(1);
     let path = PathBuf::from(args.next().ok_or(USAGE)?);
     let mode = match args.next() {
         None => Mode::Pow,
+        Some(m) if m == "stream" => {
+            let n = args
+                .next()
+                .and_then(|x| x.to_str()?.parse::<usize>().ok())
+                .filter(|n| (1..=262144).contains(n))
+                .ok_or(USAGE)?;
+            Mode::Stream(n)
+        }
         Some(m) if m == "cfx" => Mode::Cfx,
         Some(m) if m == "pearl" => Mode::Pearl,
         _ => return Err(USAGE.into()),
@@ -619,7 +632,7 @@ impl Objects {
         Ok(())
     }
 
-    fn run(&mut self, v: &Api) -> Result<Option<Samples>> {
+    fn run(&mut self, v: &Api) -> Result<Report> {
         let (queue, family) = self.open(v)?;
         let set = self.prepare(v)?;
         let cmd = self.record(v, family, set)?;
@@ -630,6 +643,9 @@ impl Objects {
         let case: Option<(_, Checker)> = match self.mode {
             Mode::Cfx => Some((cfx_input(), check_cfx)),
             Mode::Pearl => Some((pearl_input(), check_pearl)),
+            Mode::Stream(n) => {
+                return stream::measure(self, v, queue, &submit, n).map(Report::Stream);
+            }
             Mode::Pow => None,
         };
         if let Some(((mut table, mut input), verify)) = case {
@@ -644,7 +660,7 @@ impl Objects {
                 check("vkQueueWaitIdle after readback", (v.vkQueueWaitIdle)(queue))?;
             }
             verify(&out)?;
-            return Ok(None);
+            return Ok(Report::Stage);
         }
 
         let header = std::array::from_fn(|i| (i as u8).wrapping_mul(29).wrapping_add(7));
@@ -694,7 +710,7 @@ impl Objects {
                 samples.hits
             ));
         }
-        Ok(Some(samples))
+        Ok(Report::Pow(samples))
     }
 
     fn release(self, v: &Api) {
@@ -739,6 +755,12 @@ impl Objects {
     }
 }
 
+enum Report {
+    Stage,
+    Stream(String),
+    Pow(Samples),
+}
+
 #[derive(Default)]
 struct Samples {
     hits: u32,
@@ -768,19 +790,26 @@ fn main() -> Result<()> {
     }
 
     let provider = if software { "lavapipe" } else { "gcl_compat" };
-    let Some(samples) = result? else {
-        let summary = match mode {
-            Mode::Cfx => {
-                "algo=cfx stage=multi_eval nonces=32 evaluations=1024 base=0123456789abcde0"
-            }
-            Mode::Pearl => "algo=pearl-v3 stage=sparse_words synthetic=true tile=12x16 k=65536",
-            Mode::Pow => return Err("missing SHA-256d samples".into()),
-        };
-        println!(
-            "PASS vk_compute provider={provider} {summary} group=64 verified_words={}",
-            mode.profile().0
-        );
-        return Ok(());
+    let samples = match result? {
+        Report::Pow(s) => s,
+        Report::Stream(summary) => {
+            println!("PASS stream provider={provider} {summary}");
+            return Ok(());
+        }
+        Report::Stage => {
+            let summary = match mode {
+                Mode::Cfx => {
+                    "algo=cfx stage=multi_eval nonces=32 evaluations=1024 base=0123456789abcde0"
+                }
+                Mode::Pearl => "algo=pearl-v3 stage=sparse_words synthetic=true tile=12x16 k=65536",
+                _ => return Err("missing samples".into()),
+            };
+            println!(
+                "PASS vk_compute provider={provider} {summary} group=64 verified_words={}",
+                mode.profile().0
+            );
+            return Ok(());
+        }
     };
     let full = median(samples.full);
     let submit = median(samples.submit);

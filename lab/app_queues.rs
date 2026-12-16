@@ -2,6 +2,8 @@
 //! This client checks the GCL6 fd protocol and data, never submits raw GPU work.
 #[path = "../src/native_queue.rs"]
 mod native_queue;
+#[path = "recovery.rs"]
+pub(crate) mod recovery;
 use super::{EBUSY, EINVAL, empty, expect_errno};
 use std::{
     fs::{self, File, OpenOptions},
@@ -481,6 +483,7 @@ pub(super) fn run() -> io::Result<()> {
         );
         app.close_pending(false)?;
         stream_test(&path)?;
+        recovery::run(&path)?;
         println!(
             "GCL_APPS_OK processes=2 sessions=2 fifo=8 foreign=2 stale=2 zero_reuse=2 close_pending=2"
         );

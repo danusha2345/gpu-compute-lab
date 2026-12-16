@@ -199,6 +199,8 @@ fn main() -> io::Result<()> {
         #[cfg(target_os = "linux")]
         [arg, path] if arg == "--app-worker" => return app_queues::worker(path),
         #[cfg(target_os = "linux")]
+        [arg, path] if arg == "--compute-peer" => return app_queues::recovery::peer(path),
+        #[cfg(target_os = "linux")]
         [arg] if arg == "pre-unbind" || arg == "post-unbind" => {
             return removal(arg == "post-unbind");
         }

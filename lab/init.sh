@@ -29,7 +29,7 @@ for mod in virtio virtio_ring virtio_pci_legacy_dev virtio_pci_modern_dev virtio
 done
 if busybox grep -qw 'gcl_apps=1' /proc/cmdline; then
     busybox dmesg -c >/dev/null || fail apps-log-clear
-    busybox insmod /gcl_pci.ko lab=1 multi=1 shared_quota=1 shared_capacity=2 || fail apps-load
+    busybox insmod /gcl_pci.ko lab=1 multi=1 shared_quota=1 shared_capacity=2 app_stall_test=1 || fail apps-load
     # GCL6 is a private kernel copy queue. The virtio queue stays idle.
     apps_state() {
         for endpoint in /dev/gcl-vgpu-*; do

@@ -40,6 +40,8 @@ expected() {
     echo 'GCL_APPS_ASYNC_OK completed=8 bytes=53195 progress_a=5'
     echo 'GCL_APPS_MANUAL_OK completed=8 bytes=57255 pending=0'
     echo 'GCL_APPS_STREAM bytes=8388681 batches=129 buffer=65533 quota=1 reopened=1'
+    echo 'GCL_RECOVERY timeout=1 canceled=2 scrubbed=4 stale=1 epoch=2 peer_epoch=1 peer_pending=2'
+    echo 'GCL_COMPUTE words=8195 launches=18 local_jobs=2 peer_jobs=4 chained_bytes=32780 guards=1'
     echo 'GCL_APPS_OK processes=2 sessions=2 fifo=8 foreign=2 stale=2 zero_reuse=2 close_pending=2'
     echo 'GCL_APPS_PASS'
 }

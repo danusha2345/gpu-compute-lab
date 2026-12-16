@@ -85,8 +85,8 @@ impl App<'_> {
         payload: &[u8],
         out: &mut [u8],
     ) -> Result<(u64, usize)> {
-        if self.stopped {
-            return Err(EIO);
+        if self.recovery.error != 0 && !matches!(op, 9 | 12) {
+            return Err(self.recovery.error);
         }
         if op != 4 && !payload.is_empty() {
             return Err(INVALID);
@@ -111,8 +111,37 @@ impl App<'_> {
                 return Ok((n, n as usize));
             }
             (6, [a, from, b, to, n, 0]) => self.enqueue(a, from, b, to, n)?,
-            (7, [budget, 0, 0, 0, 0, 0]) => self.step(budget)?,
+            (7, [budget, 0, 0, 0, 0, 0]) => {
+                if budget != 0 && self.recovery.countdown.is_some() {
+                    return Err(BUSY);
+                }
+                self.step(budget)?
+            }
             (8, [0, 0, 0, 0, 0, 0]) => 0,
+            (9, [0, 0, 0, 0, 0, 0]) => self.reset()?,
+            (10, [a, from, b, to, words, 0]) => {
+                self.submit(Kind::Transform, [a, from, b, to, words])?
+            }
+            (11, [packets, 0, 0, 0, 0, 0]) => self.arm(packets)?,
+            (12, [0, 0, 0, 0, 0, 0]) => {
+                let counters = [
+                    self.computed,
+                    self.launches,
+                    self.recovery.canceled,
+                    self.recovery.timeouts,
+                ];
+                for (dst, counter) in out
+                    .get_mut(..32)
+                    .ok_or(INVALID)?
+                    .as_chunks_mut::<8>()
+                    .0
+                    .iter_mut()
+                    .zip(counters)
+                {
+                    *dst = counter.to_le_bytes();
+                }
+                return Ok((self.recovery.epoch, 32));
+            }
             _ => return Err(INVALID),
         };
         Ok((value, 0))
@@ -128,7 +157,7 @@ impl App<'_> {
             self.mem.owner,
             op,
             value,
-            self.retired,
+            self.recovery.last_complete,
             self.pending(),
             self.copied,
             self.issued,
@@ -223,10 +252,18 @@ pub unsafe extern "C" fn gcl_app_pump(state: *mut c_void) -> i32 {
         return INVALID;
     }
     let app = unsafe { (*state.cast::<Block>()).app.assume_init_mut() };
-    match app.step(BATCH) {
-        Ok(_) => i32::from(app.pending() != 0),
-        Err(e) => e,
+    app.pump(BATCH)
+}
+
+/// # Safety
+/// The delayed worker rechecked a missing completion at its deadline
+/// under the same session mutex that serializes reset.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_app_expire(state: *mut c_void) -> i32 {
+    if state.is_null() {
+        return INVALID;
     }
+    unsafe { (*state.cast::<Block>()).app.assume_init_mut().expire() }
 }
 
 /// # Safety

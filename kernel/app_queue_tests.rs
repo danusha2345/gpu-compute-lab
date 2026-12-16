@@ -227,3 +227,233 @@ fn wire_errors_and_worker_requeue_follow_open_lifetime() {
         io::gcl_app_drop(handle);
     }
 }
+
+#[test]
+fn stale_completion_cannot_retire_a_new_generation_with_identical_ticket() {
+    let mut s = scratch();
+    let mut d = vec![0; 4 * 4096];
+    let mut a = App::new(27, 19, &mut s, &mut d).unwrap();
+    let (x, y) = buffers(&mut a, 8192);
+    assert_eq!(a.expire(), STALE);
+    assert_eq!(a.arm(0), Err(BUSY));
+    let mut old: Option<Issued> = None;
+    for i in 0..64 {
+        assert_eq!(a.submit(Kind::Transform, [x, 4, y, 8, 129]), Ok(i + 1));
+        a.arm(0).unwrap();
+        for _ in 0..10 {
+            assert_eq!(a.pump(32), 2);
+        }
+        assert_eq!(a.queue.arena.occupied, 1);
+        assert_eq!(a.queue.ring.last, 1);
+        let current = a.recovery.held.unwrap();
+        if let Some(saved) = old {
+            assert_eq!(saved.packet, current.packet);
+            assert_eq!(saved.ring, current.ring);
+            assert_ne!(saved.epoch, current.epoch);
+            assert_eq!(a.finish(saved), Err(STALE));
+            assert_eq!(a.recovery.held, Some(current));
+            assert_eq!(a.queue.arena.occupied, 1);
+        }
+        old = Some(current);
+        assert_eq!(a.expire(), -110);
+        assert_eq!(a.expire(), -110);
+        assert_eq!(a.pump(32), -110);
+        assert_eq!(a.recovery.timeouts, i + 1);
+        assert_eq!(a.reset(), Ok(1));
+        assert_eq!(a.recovery.epoch, i + 2);
+        assert_eq!(a.recovery.last_complete, 0);
+        assert_eq!(a.recovery.canceled, i + 1);
+        assert_eq!(a.mem.commands.iter().copied().max(), Some(0));
+    }
+    assert_eq!(a.submit(Kind::Transform, [x, 4, y, 8, 129]), Ok(65));
+    assert_eq!(a.pump(32), 0);
+    assert_eq!(
+        (a.recovery.last_complete, a.computed, a.launches),
+        (65, 129, 1)
+    );
+    a.close().unwrap();
+}
+
+#[test]
+fn cancel_halfway_through_copy_preserves_neighbors_and_unstarted_jobs() {
+    let mut s = scratch();
+    let mut d = vec![0; 4 * 4096];
+    let mut a = App::new(1, 37, &mut s, &mut d).unwrap();
+    let (x, y) = buffers(&mut a, 8192);
+    a.mem.data[..8192].fill(0xef);
+    a.mem.data[8192..].fill(0x54);
+    a.enqueue(x, 0, y, 0, 1).unwrap();
+    a.enqueue(x, 4019, y, 100, 4097).unwrap();
+    a.submit(Kind::Transform, [x, 0, y, 5000, 500]).unwrap();
+    assert_eq!(a.step(2), Ok(2));
+    assert_eq!(a.copied, 78);
+    assert_eq!(a.reset(), Ok(2));
+    assert_eq!(a.recovery.last_complete, 1);
+    assert_eq!(a.pending(), 0);
+    assert_eq!(a.reset(), Ok(0));
+    for (i, &byte) in a.mem.data[8192..].iter().enumerate() {
+        let expected = match i {
+            0 => 0xef,
+            100..=176 => 0,
+            _ => 0x54,
+        };
+        assert_eq!(byte, expected);
+    }
+    assert_eq!(a.enqueue(x, 0, y, 9, 20), Ok(4));
+    assert_eq!(a.step(4), Ok(1));
+    a.close().unwrap();
+}
+
+#[test]
+fn corrupted_translation_cannot_be_reactivated_by_reset() {
+    let mut s = scratch();
+    let mut d = vec![0; 4 * 4096];
+    let mut a = App::new(1, 88, &mut s, &mut d).unwrap();
+    let (x, y) = buffers(&mut a, 8192);
+    a.enqueue(x, 0, y, 0, 8192).unwrap();
+    a.arm(1).unwrap();
+    assert_eq!(a.pump(32), 2);
+    assert_eq!(a.expire(), -110);
+    let saved = std::mem::take(&mut a.mem.space.test_page(5)[3]);
+    assert!(a.reset().is_err());
+    assert_eq!(a.recovery.epoch, 1);
+    assert_eq!(a.pending(), 1);
+    assert_eq!(a.pump(32), -110);
+    assert_eq!(a.mem.release(y, a.retired), Err(BUSY));
+    a.mem.space.test_page(5)[3] = saved;
+    assert_eq!(a.reset(), Ok(1));
+    a.close().unwrap();
+}
+
+#[test]
+fn compute_boundaries_mixed_commands_and_in_place_disjoint_spans() {
+    let mut s = scratch();
+    let mut d = vec![0; 40960];
+    let mut a = App::new(3, 97, &mut s, &mut d).unwrap();
+    let (x, y) = buffers(&mut a, 20480);
+    for args in [
+        [x, 0, y, 0, 0],
+        [x, 2, y, 4, 3],
+        [x, 4, y, 2, 3],
+        [x, 0, y, 0, u64::MAX],
+        [x, 0, x, 4, 2],
+        [x, 0, y, 20480, 1],
+        [x, u64::MAX - 3, y, 4, 1],
+    ] {
+        assert_eq!(a.submit(Kind::Transform, args), Err(INVALID));
+    }
+    assert_eq!(a.issued, 0);
+    let mut total = 0u64;
+    for words in [1u64, 127, 128, 129, 1023, 1024, 1025, 2047, 3073, 4096] {
+        for (i, b) in a.mem.data.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(113) ^ (i >> 7)) as u8;
+        }
+        let mut oracle = a.mem.data.to_vec();
+        a.submit(Kind::Transform, [x, 4092, y, 20, words]).unwrap();
+        a.enqueue(y, 20, x, 40, 4 * words).unwrap();
+        for i in 0..words as usize {
+            let p = 4092 + 4 * i;
+            let value = u32::from_le_bytes(a.mem.data[p..p + 4].try_into().unwrap());
+            let out = (((u64::from(value) * 1664525 + 1013904223) as u32) ^ i as u32).to_le_bytes();
+            for start in [20480 + 20, 40] {
+                oracle[start + 4 * i..start + 4 * i + 4].copy_from_slice(&out);
+            }
+        }
+        while a.pending() > 0 {
+            a.step(1).unwrap();
+        }
+        assert_eq!(a.mem.data, oracle);
+        total += words;
+        assert_eq!((a.computed, a.copied), (total, 4 * total));
+    }
+    a.submit(Kind::Transform, [x, 0, x, 512, 128]).unwrap();
+    assert_eq!(a.step(1), Ok(1));
+    a.close().unwrap();
+}
+
+#[test]
+fn staged_image_corruption_is_detected_before_compute() {
+    let mut s = scratch();
+    let mut d = vec![0; 2 * 4096];
+    let mut a = App::new(2, 7, &mut s, &mut d).unwrap();
+    let (x, y) = buffers(&mut a, 4096);
+    a.submit(Kind::Transform, [x, 0, y, 4, 129]).unwrap();
+    a.arm(0).unwrap();
+    assert_eq!(a.pump(32), 2);
+    let job = a.jobs[0].unwrap();
+    let c = job.plan.chunk(0).unwrap();
+    let pb = (PUSH - RING) as usize;
+    let verify = |a: &App<'_>| {
+        compute::validate(
+            &a.mem,
+            &a.mem.commands[pb..pb + 4 * gpu::PUSH_WORDS],
+            c,
+            0,
+            1,
+        )
+        .is_ok()
+    };
+    assert!(verify(&a));
+    for (addr, bytes) in [
+        (PUSH, 4 * gpu::PUSH_WORDS),
+        (memory::CODE, 512),
+        (memory::CB, 4 * gpu::CB_WORDS),
+        (memory::QMD, 4 * gpu::QMD_WORDS),
+    ] {
+        for offset in 0..bytes {
+            let i = (addr - RING) as usize + offset;
+            a.mem.commands[i] ^= 1;
+            assert!(!verify(&a));
+            a.mem.commands[i] ^= 1;
+        }
+    }
+    assert!(verify(&a));
+    assert!(a.mem.data.iter().all(|&b| b == 0));
+    a.close().unwrap();
+}
+
+#[test]
+fn raw_fd_timeout_blocks_mutations_until_valid_reset() {
+    use core::ptr;
+    let mut state = ptr::null_mut();
+    let mut reply = [0u8; 4160];
+    let mut call = |op: u64, args: [u64; 6]| {
+        let mut req = Vec::from(*b"GCL6COPY");
+        req.extend(op.to_le_bytes());
+        for x in args {
+            req.extend(x.to_le_bytes());
+        }
+        let rc = unsafe {
+            io::gcl_app_request(
+                &mut state,
+                1,
+                41,
+                req.as_ptr(),
+                req.len(),
+                reply.as_mut_ptr(),
+            )
+        };
+        let value = u64::from_le_bytes(reply[16..24].try_into().unwrap());
+        (rc, value, state)
+    };
+    let (rc, _, handle) = call(1, [8192, 0, 0, 0, 0, 0]);
+    assert_eq!(rc, 64);
+    let x = call(2, [4096, 0, 0, 0, 0, 0]).1;
+    let y = call(2, [4096, 0, 0, 0, 0, 0]).1;
+    assert_eq!(call(10, [x, 0, y, 0, 5, 0]).1, 1);
+    assert_eq!(call(11, [0; 6]).0, 64);
+    assert_eq!(unsafe { io::gcl_app_pump(handle) }, 2);
+    assert_eq!(unsafe { io::gcl_app_expire(handle) }, -110);
+    for op in [2, 3, 4, 5, 6, 7, 8, 10, 11] {
+        assert_eq!(call(op, [0; 6]).0, -110);
+    }
+    assert_eq!(call(9, [1; 6]).0, INVALID);
+    assert_eq!(call(12, [0; 6]), (96, 1, handle));
+    assert_eq!(call(9, [0; 6]), (64, 1, handle));
+    assert_eq!(call(12, [0; 6]), (96, 2, handle));
+    assert_eq!(call(10, [x, 0, y, 0, 17, 0]), (64, 2, handle));
+    assert_eq!(unsafe { io::gcl_app_pump(handle) }, 0);
+    unsafe {
+        io::gcl_app_drop(handle);
+    }
+}

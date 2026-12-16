@@ -1,5 +1,5 @@
 //! Client for a private GCL6COPY queue on a Linux guest character device.
-//! Each open owns a heap and FIFO. The kernel currently replays copies on
+//! Each open owns a heap and FIFO. The kernel currently executes jobs on
 //! the CPU. Dropping the queue closes the session and releases its buffers.
 use std::{
     fs::{File, OpenOptions},
@@ -19,6 +19,12 @@ const GET: u64 = 5;
 const COPY: u64 = 6;
 const STEP: u64 = 7;
 const RUN: u64 = 8;
+const RESET: u64 = 9;
+const TRANSFORM: u64 = 10;
+const STALL_AFTER: u64 = 11;
+const STATS: u64 = 12;
+const ETIMEDOUT: i32 = 110;
+const ESTALE: i32 = 116;
 
 /// A session-local allocation. Freeing it invalidates every copy of this handle.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,18 +36,32 @@ pub struct Buffer {
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Status {
-    /// Last completed FIFO job ID, initially zero.
+    /// Last actually completed job. A reset can leave gaps in the IDs.
     pub completed: u64,
     pub pending: u64,
-    /// Total bytes copied, including progress on the current job.
+    /// Copy bytes only, including progress on the current job.
     pub bytes: u64,
+}
+
+/// Cumulative accounting for this open file, including earlier epochs.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Stats {
+    /// Starts at one and increases on every successful reset.
+    pub epoch: u64,
+    pub computed_words: u64,
+    pub launches: u64,
+    pub canceled: u64,
+    pub timeouts: u64,
 }
 
 pub struct Queue {
     fd: File,
     session: u64,
     issued: u64,
+    floor: u64,
     last: Status,
+    totals: Stats,
+    timed_out: bool,
     failed: bool,
 }
 
@@ -63,7 +83,13 @@ impl Queue {
             fd,
             session: 0,
             issued: 0,
+            floor: 0,
             last: Status::default(),
+            totals: Stats {
+                epoch: 1,
+                ..Stats::default()
+            },
+            timed_out: false,
             failed: false,
         };
         queue.request(INIT, &[capacity], &[], &mut [])?;
@@ -75,6 +101,9 @@ impl Queue {
     fn request(&mut self, op: u64, args: &[u64], put: &[u8], get: &mut [u8]) -> io::Result<u64> {
         if self.failed {
             return Err(io::Error::other("GCL queue lost synchronization"));
+        }
+        if self.timed_out && !matches!(op, STATS | RESET) {
+            return Err(io::Error::from_raw_os_error(ETIMEDOUT));
         }
         let mut frame = [0u8; HEADER + PAGE];
         for (dst, word) in frame[..HEADER]
@@ -90,6 +119,12 @@ impl Queue {
         let sent = loop {
             match self.fd.write(&frame[..n]) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.raw_os_error() == Some(ETIMEDOUT) => {
+                    // A rejected write has no receipt. The transport is still
+                    // synchronized and this fd can be inspected and reset.
+                    self.timed_out = true;
+                    return Err(e);
+                }
                 result => break result?,
             }
         };
@@ -106,22 +141,44 @@ impl Queue {
             INIT => value == args[0] && bytes == 0,
             ALLOC => value != 0,
             PUT | GET => value == args[2],
-            COPY => value == issued,
+            COPY | TRANSFORM => value == issued,
+            RESET => pending == 0,
+            STALL_AFTER => value == args[0],
+            STATS => value == self.totals.epoch,
             _ => value == 0,
         };
+        // A worker may complete a prefix before RESET takes the file lock.
+        // Account for the remaining suffix from this receipt, not a prior poll.
+        let outstanding = if op == RESET { value } else { pending };
+        let submitted = u64::from(matches!(op, COPY | TRANSFORM));
         if session == 0
             || (op != INIT && session != self.session)
             || echoed != op
             || !value_ok
-            || self.issued.checked_add(u64::from(op == COPY)) != Some(issued)
-            || completed.checked_add(pending) != Some(issued)
+            || self.issued.checked_add(submitted) != Some(issued)
+            || completed.max(self.floor).checked_add(outstanding) != Some(issued)
             || completed < self.last.completed
+            || (completed != self.last.completed && completed <= self.floor)
             || bytes < self.last.bytes
         {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
                 "invalid GCL receipt",
             ));
+        }
+        if op == RESET {
+            self.totals.epoch = self
+                .totals
+                .epoch
+                .checked_add(1)
+                .ok_or(ErrorKind::InvalidData)?;
+            self.totals.canceled = self
+                .totals
+                .canceled
+                .checked_add(value)
+                .ok_or(ErrorKind::InvalidData)?;
+            self.floor = issued;
+            self.timed_out = false;
         }
         get.copy_from_slice(&reply[HEADER..]);
         self.session = session;
@@ -136,6 +193,9 @@ impl Queue {
     }
 
     fn check(&self, buf: Buffer, offset: u64, len: u64) -> io::Result<()> {
+        if self.timed_out {
+            return Err(io::Error::from_raw_os_error(ETIMEDOUT));
+        }
         if buf.session != self.session || offset > buf.len || len > buf.len - offset {
             return Err(ErrorKind::InvalidInput.into());
         }
@@ -198,6 +258,34 @@ impl Queue {
         )
     }
 
+    /// Enqueue a transform of disjoint, word-aligned byte spans. For word i
+    /// within this job, write (x * 1664525 + 1013904223) XOR i with wrapping
+    /// u32 arithmetic. The index continues across page boundaries.
+    pub fn transform(
+        &mut self,
+        src: Buffer,
+        src_offset: u64,
+        dst: Buffer,
+        dst_offset: u64,
+        words: u64,
+    ) -> io::Result<u64> {
+        let bytes = words.checked_mul(4).ok_or(ErrorKind::InvalidInput)?;
+        self.check(src, src_offset, bytes)?;
+        self.check(dst, dst_offset, bytes)?;
+        if words == 0
+            || !(src_offset | dst_offset).is_multiple_of(4)
+            || (src == dst && src_offset.abs_diff(dst_offset) < bytes)
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.request(
+            TRANSFORM,
+            &[src.id, src_offset, dst.id, dst_offset, words],
+            &[],
+            &mut [],
+        )
+    }
+
     pub fn run(&mut self) -> io::Result<()> {
         self.request(RUN, &[], &[], &mut [])?;
         Ok(())
@@ -209,13 +297,59 @@ impl Queue {
         Ok(self.last)
     }
 
-    /// A timeout leaves the job queued. A later wait can still succeed.
+    /// Cancel the pending suffix of this queue and return its job count.
+    /// Existing handles survive. The written prefix of a canceled head is cleared.
+    /// Every job ID from an earlier epoch becomes stale.
+    pub fn reset(&mut self) -> io::Result<u64> {
+        self.request(RESET, &[], &[], &mut [])
+    }
+
+    /// Read cumulative counters, including while the worker is timed out.
+    pub fn stats(&mut self) -> io::Result<Stats> {
+        let mut data = [0; 32];
+        let epoch = self.request(STATS, &[], &[], &mut data)?;
+        let words = data.as_chunks::<8>().0;
+        let [computed_words, launches, canceled, timeouts] =
+            std::array::from_fn(|i| u64::from_le_bytes(words[i]));
+        if computed_words < self.totals.computed_words
+            || launches < self.totals.launches
+            || canceled != self.totals.canceled
+            || timeouts < self.totals.timeouts
+        {
+            self.failed = true;
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "invalid GCL statistics",
+            ));
+        }
+        self.totals = Stats {
+            epoch,
+            computed_words,
+            launches,
+            canceled,
+            timeouts,
+        };
+        Ok(self.totals)
+    }
+
+    /// Guest-only fault injection. Requires the module's explicit opt-in.
+    #[doc(hidden)]
+    pub fn stall_after(&mut self, packets: u64) -> io::Result<()> {
+        self.request(STALL_AFTER, &[packets], &[], &mut [])?;
+        Ok(())
+    }
+
+    /// A local wait timeout leaves the job queued. A worker timeout requires
+    /// reset. Waiting for any job from before the last reset returns ESTALE.
     pub fn wait(&mut self, job: u64, timeout: Duration) -> io::Result<()> {
         if job == 0 || job > self.issued {
             return Err(ErrorKind::InvalidInput.into());
         }
+        if job <= self.floor {
+            return Err(io::Error::from_raw_os_error(ESTALE));
+        }
         let start = Instant::now();
-        while self.last.completed < job && self.status()?.completed < job {
+        while self.status()?.completed < job {
             let left = timeout.saturating_sub(start.elapsed());
             if left.is_zero() {
                 return Err(ErrorKind::TimedOut.into());

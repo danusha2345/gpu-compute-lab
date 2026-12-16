@@ -10,7 +10,7 @@ param(
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 if ($PSCmdlet.ParameterSetName -eq 'Archive') {
-    $Log = Get-Content -Raw -LiteralPath (Join-Path $Directory "vm-apps14-$Devices.log")
+    $Log = Get-Content -Raw -LiteralPath (Join-Path $Directory "vm-apps15-$Devices.log")
 }
 $slot = switch ($Devices) {1 {'0a'} 2 {'09'} 5 {'03'}}
 $expected = @(
@@ -25,6 +25,8 @@ $expected = @(
     'GCL_APPS_ASYNC_OK completed=8 bytes=53195 progress_a=5'
     'GCL_APPS_MANUAL_OK completed=8 bytes=57255 pending=0'
     'GCL_APPS_STREAM bytes=8388681 batches=129 buffer=65533 quota=1 reopened=1'
+    'GCL_RECOVERY timeout=1 canceled=2 scrubbed=4 stale=1 epoch=2 peer_epoch=1 peer_pending=2'
+    'GCL_COMPUTE words=8195 launches=18 local_jobs=2 peer_jobs=4 chained_bytes=32780 guards=1'
     'GCL_APPS_OK processes=2 sessions=2 fifo=8 foreign=2 stale=2 zero_reuse=2 close_pending=2'
     'GCL_APPS_PASS'
 )

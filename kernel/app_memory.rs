@@ -6,28 +6,41 @@ use crate::nv_space::Binding;
 use core::mem::MaybeUninit;
 
 const MAX_BUFFERS: usize = 16;
-const CONTROL_PAGES: usize = DEPTH + 2;
+const CONTROL_PAGES: usize = DEPTH + 5;
 const HEAP: u64 = 1 << 21;
 const PA: u64 = 1 << 28;
 const SYS_PA: u64 = 1 << 48;
 pub(super) const RING: u64 = PAGE;
 pub(super) const PUSH: u64 = RING + PAGE;
 pub(super) const SEM: u64 = PUSH + DEPTH as u64 * PAGE;
+pub(super) const CODE: u64 = SEM + PAGE;
+pub(super) const CB: u64 = CODE + PAGE;
+pub(super) const QMD: u64 = CB + PAGE;
 // Four upper levels plus one SYS and four data leaves (8 MiB).
 const TABLES: usize = 9;
 pub(super) const LIMIT: u64 = (TABLES as u64 - 5) * HEAP;
-const _: () = assert!(SEM + PAGE <= HEAP);
+const _: () = assert!(QMD + PAGE <= HEAP);
 
 // Zero is valid for slots and words. Initialize the potentially
 // niche-bearing Option<T> entries before creating the typed slices.
 pub(super) struct Scratch {
+    control: MaybeUninit<[Mapping; 3]>,
+    program: MaybeUninit<[Mapping; 2]>,
+    allocations: MaybeUninit<[Handle; 5]>,
+    queue: MaybeUninit<NvRing>,
     slots: [Slot; 2 * MAX_BUFFERS + 2],
-    sys_slots: [Slot; 4],
-    bindings: [MaybeUninit<Option<Binding>>; MAX_BUFFERS + 3],
+    sys_slots: [Slot; 6],
+    bindings: [MaybeUninit<Option<Binding>>; MAX_BUFFERS + 5],
     buffers: [MaybeUninit<Option<Buffer>>; MAX_BUFFERS],
     jobs: [MaybeUninit<Option<Job>>; DEPTH],
     tables: [u64; TABLES * TABLE_WORDS],
     controls: [u8; CONTROL_PAGES * PAGE as usize],
+}
+// Keep large one-time initializers separate so the freestanding backend
+// can use direct calls to Linux memcpy rather than retaining a GOT entry.
+#[inline(never)]
+fn install<T>(slot: &mut MaybeUninit<T>, value: T) -> &T {
+    slot.write(value)
 }
 fn empty<T>(raw: &mut [MaybeUninit<Option<T>>]) -> &mut [Option<T>] {
     for item in raw.iter_mut() {
@@ -58,20 +71,22 @@ pub(super) struct Memory<'a> {
     local: Arena<'a>,
     sys: Arena<'a>,
     pub space: Space<'a>,
-    pub control: [Mapping; 3],
-    allocations: [Handle; 3],
+    pub control: &'a [Mapping; 3],
+    pub program: &'a [Mapping; 2],
+    allocations: &'a [Handle; 5],
     buffers: &'a mut [Option<Buffer>],
     pub commands: &'a mut [u8],
     pub data: &'a mut [u8],
 }
 
 impl<'a> Memory<'a> {
+    #[inline(never)]
     pub fn new(
         device: u64,
         owner: u64,
         raw: &'a mut Scratch,
         data: &'a mut [u8],
-    ) -> Result<(Self, &'a mut [Option<Job>])> {
+    ) -> Result<(Self, &'a mut [Option<Job>], &'a mut NvRing)> {
         let size = data.len() as u64;
         if size == 0 || size > LIMIT || !size.is_multiple_of(PAGE) || owner > u32::MAX as u64 {
             return Err(INVALID);
@@ -105,8 +120,12 @@ impl<'a> Memory<'a> {
             Ok((update.mapping, h))
         };
         let (r, rh) = bind(RING, 1u64, Access::ReadOnly)?;
+        let queue = raw.queue.write(NvRing::new(PUSH, DEPTH as u32)?);
+        queue.mapping = Some(r);
         let (p, ph) = bind(PUSH, DEPTH as u64, Access::ReadOnly)?;
         let (s, sh) = bind(SEM, 1u64, Access::ReadWrite)?;
+        let (code, ch) = bind(CODE, 2u64, Access::ReadOnly)?;
+        let (qmd, qh) = bind(QMD, 1u64, Access::ReadWrite)?;
         raw.controls.fill(0);
         Ok((
             Self {
@@ -115,13 +134,15 @@ impl<'a> Memory<'a> {
                 local,
                 sys,
                 space,
-                control: [r, p, s],
-                allocations: [rh, ph, sh],
+                control: install(&mut raw.control, [r, p, s]),
+                program: raw.program.write([code, qmd]),
+                allocations: install(&mut raw.allocations, [rh, ph, sh, ch, qh]),
                 buffers: empty(&mut raw.buffers),
                 commands: &mut raw.controls,
                 data,
             },
             empty(&mut raw.jobs),
+            queue,
         ))
     }
 
@@ -230,13 +251,43 @@ impl<'a> Memory<'a> {
         }
         Ok(at as usize..at as usize + bytes)
     }
+    // A reset is not authority to repair corrupt translations. Check every
+    // live data run and control page before allowing the channel to reopen.
+    pub fn validate(&self) -> Result<()> {
+        for b in self.buffers.iter().flatten() {
+            self.local.resolve(self.owner, b.allocation)?;
+            self.span(b.map, b.va, b.len, Access::ReadWrite)?;
+        }
+        let [r, p, s] = *self.control;
+        let [code, qmd] = *self.program;
+        for (map, va, access) in [
+            (r, RING, Access::ReadOnly),
+            (s, SEM, Access::ReadWrite),
+            (code, CODE, Access::ReadOnly),
+            (code, CB, Access::ReadOnly),
+            (qmd, QMD, Access::ReadWrite),
+        ] {
+            self.ctrl(map, va, PAGE as usize, access)?;
+        }
+        for i in 0..DEPTH {
+            self.ctrl(p, PUSH + i as u64 * PAGE, PAGE as usize, Access::ReadOnly)?;
+        }
+        Ok(())
+    }
+
     // Called only after the executor is quiescent, including cancellation.
     pub fn close(&mut self, last: u64) -> Result<()> {
         while let Some(id) = self.buffers.iter().flatten().next().map(|b| b.id) {
             self.release(id, last)?;
         }
         self.commands.fill(0);
-        for (map, h) in self.control.into_iter().zip(self.allocations) {
+        for (map, h) in self
+            .control
+            .iter()
+            .chain(self.program)
+            .copied()
+            .zip(self.allocations.iter().copied())
+        {
             let u = self.space.unmap(map, last)?;
             self.space
                 .complete_sys(&self.local, &mut self.sys, u, Ok(()))?;

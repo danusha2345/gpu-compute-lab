@@ -15,6 +15,7 @@
 #include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/pid.h>
+#include <linux/string.h>
 #include <linux/virtio.h>
 #include <linux/virtio_config.h>
 #include <linux/virtio_ids.h>
@@ -24,7 +25,15 @@
 #define GCL_DEPTH 8
 #define GCL_APP_HEADER 64
 #define GCL_APP_MAX (GCL_APP_HEADER + 4096)
+#define GCL_APP_INIT 1
 #define GCL_APP_RUN 8
+#define GCL_APP_RESET 9
+#define GCL_APP_STALL_TEST 11
+#define GCL_APP_TIMEOUT_MS 50
+#define GCL_APP_POLL_MS 5
+static bool app_stall_test;
+module_param(app_stall_test, bool, 0444);
+MODULE_PARM_DESC(app_stall_test, "Lab only: allow GCL6 per-session completion stall injection");
 static unsigned int shared_quota, shared_capacity;
 module_param(shared_quota, uint, 0444);
 MODULE_PARM_DESC(shared_quota, "Per-TGID limit per device, separately for shared leases and GCL6 contexts (0 disables, 1..8)");
@@ -34,6 +43,7 @@ extern int gcl_quota_pick(u64 occupied, u64 charged, u64 caller, u32 limit, u32 
 extern int gcl_app_request(void **state, u64 device, u64 session,
                            const u8 *request, size_t len, u8 *reply);
 extern int gcl_app_pump(void *state);
+extern int gcl_app_expire(void *state);
 extern void gcl_app_drop(void *state);
 static bool immediate;
 static bool dual; /* Compatibility fixture for the original two screens. */
@@ -196,8 +206,9 @@ struct gcl_session {
     void *app;
     u8 *app_reply;
     size_t app_bytes;
-    struct work_struct app_work;
-    bool app_closing;
+    struct delayed_work app_work;
+    unsigned long app_deadline;
+    enum { APP_IDLE, APP_RUNNING, APP_STALLED, APP_QUIESCING } app_phase;
     loff_t pos;
     bool pending;
 };
@@ -212,19 +223,56 @@ static void gcl_free(struct kref *ref)
  * Unbind can finish during a batch: Rust owns no transport or device memory. */
 static void gcl_app_worker(struct work_struct *work)
 {
-    struct gcl_session *s = container_of(work, struct gcl_session, app_work);
+    struct gcl_session *s = container_of(to_delayed_work(work), struct gcl_session, app_work);
     struct gcl_vq *q = s->q;
+    unsigned long now, delay = 0;
     bool live;
+    int rc;
 
     mutex_lock(&s->lock);
-    if (!s->app_closing && s->app) {
-        mutex_lock(&q->lock);
-        live = q->live;
-        mutex_unlock(&q->lock);
-        if (live && gcl_app_pump(s->app) == 1)
-            schedule_work(&s->app_work);
+    if (s->app_phase == APP_QUIESCING || s->app_phase == APP_IDLE || !s->app)
+        goto out;
+    mutex_lock(&q->lock);
+    live = q->live;
+    mutex_unlock(&q->lock);
+    if (!live)
+        goto stop;
+
+    rc = gcl_app_pump(s->app);
+    if (rc == 1) {
+        s->app_phase = APP_RUNNING;
+    } else if (rc == 2) {
+        now = jiffies;
+        if (s->app_phase != APP_STALLED) {
+            s->app_phase = APP_STALLED;
+            s->app_deadline = now + msecs_to_jiffies(GCL_APP_TIMEOUT_MS);
+        }
+        if (time_after_eq(now, s->app_deadline)) {
+            /* Rust records the failure in this session, never in q->status. */
+            gcl_app_expire(s->app);
+            goto stop;
+        }
+        delay = min(msecs_to_jiffies(GCL_APP_POLL_MS), s->app_deadline - now);
+    } else {
+        goto stop;
     }
+    schedule_delayed_work(&s->app_work, delay);
+    goto out;
+stop:
+    s->app_phase = APP_IDLE;
+out:
     mutex_unlock(&s->lock);
+}
+
+/* Called and returned with s->lock held. Block competing writes on dup'd
+ * descriptors while draining both the timer and any worker waiting on us. */
+static void gcl_app_quiesce(struct gcl_session *s)
+{
+    s->app_phase = APP_QUIESCING;
+    mutex_unlock(&s->lock);
+    cancel_delayed_work_sync(&s->app_work);
+    mutex_lock(&s->lock);
+    s->app_deadline = 0;
 }
 
 static int gcl_open(struct inode *inode, struct file *file)
@@ -240,7 +288,7 @@ static int gcl_open(struct inode *inode, struct file *file)
         s->session = atomic64_inc_return(&serial);
     } while (!s->session);
     mutex_init(&s->lock);
-    INIT_WORK(&s->app_work, gcl_app_worker);
+    INIT_DELAYED_WORK(&s->app_work, gcl_app_worker);
     file->private_data = s;
     return nonseekable_open(inode, file);
 }
@@ -286,7 +334,7 @@ static int gcl_pick_shared(struct gcl_vq *q, struct pid *payer)
 /* s->lock serializes writes and partial reads, including dup() users. Charge
  * before allocating either the reply or the private Rust arena. The device
  * lock is never held while pumping an application queue. */
-static int gcl_app_admit(struct gcl_session *s)
+static int gcl_app_admit(struct gcl_session *s, u64 op)
 {
     struct gcl_vq *q = s->q;
     struct pid *payer = NULL;
@@ -295,9 +343,13 @@ static int gcl_app_admit(struct gcl_session *s)
     mutex_lock(&q->lock);
     if (!q->live)
         rc = -ENODEV;
-    else if (s->pending)
+    else if (s->pending || s->app_phase == APP_QUIESCING)
         rc = -EBUSY;
     else if (s->traced || s->previous || s->lease || s->permit || q->owner == s)
+        rc = -EINVAL;
+    else if (op == GCL_APP_STALL_TEST && !app_stall_test)
+        rc = -EPERM;
+    else if (!s->app_slot && op != GCL_APP_INIT)
         rc = -EINVAL;
     else if (!s->app_slot) {
         if (shared_quota) {
@@ -349,14 +401,28 @@ static void gcl_app_release(struct gcl_session *s)
 static int gcl_app_write(struct gcl_session *s, const u8 *request, size_t len)
 {
     bool init = !s->app_slot;
-    __le64 op;
+    __le64 wire_op;
+    u64 op;
     int rc;
 
     if (len < GCL_APP_HEADER || len > GCL_APP_MAX)
         return -EINVAL;
-    rc = gcl_app_admit(s);
+    memcpy(&wire_op, request + 8, sizeof(wire_op));
+    op = le64_to_cpu(wire_op);
+    rc = gcl_app_admit(s, op);
     if (rc)
         return rc;
+    if (op == GCL_APP_RESET) {
+        /* Reject malformed reset before disturbing the current generation. */
+        if (len != GCL_APP_HEADER || memchr_inv(request + 16, 0, GCL_APP_HEADER - 16))
+            return -EINVAL;
+        gcl_app_quiesce(s);
+        s->app_phase = APP_IDLE;
+        /* Unbind may have won while the session mutex was dropped. */
+        rc = gcl_app_admit(s, op);
+        if (rc)
+            return rc;
+    }
     if (init) {
         s->app_reply = kzalloc(GCL_APP_MAX, GFP_KERNEL_ACCOUNT);
         if (!s->app_reply) {
@@ -378,9 +444,10 @@ static int gcl_app_write(struct gcl_session *s, const u8 *request, size_t len)
     s->app_bytes = rc;
     s->pos = 0;
     s->pending = true;
-    memcpy(&op, request + 8, sizeof(op));
-    if (!init && le64_to_cpu(op) == GCL_APP_RUN)
-        schedule_work(&s->app_work);
+    if (op == GCL_APP_RUN && s->app_phase == APP_IDLE) {
+        s->app_phase = APP_RUNNING;
+        schedule_delayed_work(&s->app_work, 0);
+    }
     return 0;
 }
 
@@ -411,9 +478,8 @@ static int gcl_close(struct inode *inode, struct file *file)
         /* Last file reference. Forbid self-requeue before waiting, then
          * drain outside both mutexes while the session still pins q. */
         mutex_lock(&s->lock);
-        s->app_closing = true;
+        gcl_app_quiesce(s);
         mutex_unlock(&s->lock);
-        cancel_work_sync(&s->app_work);
         gcl_app_release(s);
     }
     mutex_lock(&q->lock);

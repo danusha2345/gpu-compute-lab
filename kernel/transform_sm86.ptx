@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Fixed acceptance shader, launched in one-dimensional blocks of 128.
+.version 7.1
+.target sm_86
+.address_size 64
+.visible .entry gcl_transform(
+    .param .u64 source,
+    .param .u64 destination,
+    .param .u32 count,
+    .param .u32 base
+)
+.reqntid 128, 1, 1
+{
+    .reg .b32 %r<10>;
+    .reg .b64 %d<5>;
+    .reg .pred %p;
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %tid.x;
+    mad.lo.u32 %r2, %r0, 128, %r1;
+    ld.param.u32 %r3, [count];
+    setp.ge.u32 %p, %r2, %r3;
+    @%p bra done;
+    ld.param.u64 %d0, [source];
+    ld.param.u64 %d1, [destination];
+    ld.param.u32 %r4, [base];
+    mul.wide.u32 %d2, %r2, 4;
+    add.u64 %d3, %d0, %d2;
+    add.u64 %d4, %d1, %d2;
+    ld.global.u32 %r5, [%d3];
+    mad.lo.u32 %r6, %r5, 1664525, 1013904223;
+    add.u32 %r7, %r2, %r4;
+    xor.b32 %r8, %r6, %r7;
+    st.global.u32 [%d4], %r8;
+done:
+    ret;
+}

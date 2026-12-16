@@ -84,7 +84,7 @@ fn reference(job: &[u32; 256], salt: u32) -> [u32; 16] {
 fn queue(target: &str, words: usize) -> Result<Queue> {
     // SAFETY: Vulkan 1.1 main uses one input and output per invocation, with
     // bounded table indices. A uniform guard excludes incomplete groups and
-    // all but the 64-lane specialization before either workgroup barrier.
+    // all but the 64-lane specialization before any workgroup barrier.
     unsafe {
         if target == "--software" {
             Queue::software_with_spirv(words, SHADER)
@@ -119,8 +119,16 @@ fn check(q: &mut Queue, job: &[u32; 256], salt: u32) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let [target] = args.as_slice() else {
-        return Err("usage: pearl <PCI> | pearl --software".into());
+    let (target, repeats) = match args.as_slice() {
+        [target] => (target, REPS),
+        [target, flag, count] if flag == "--repeat" => {
+            let n = count.parse::<usize>().map_err(|_| "invalid repeat count")?;
+            if !(1..=2048).contains(&n) {
+                return Err("repeat count must be in 1..=2048".into());
+            }
+            (target, n)
+        }
+        _ => return Err("usage: pearl <PCI|--software> [--repeat 1..2048]".into()),
     };
     if target == "--software" {
         // Regression check for the uniform exit in the last partial group.
@@ -156,20 +164,31 @@ fn main() -> Result<()> {
     q.set_table(&job)?;
     let (input, expected) = cases(&job, SALT);
     validate(&expected[..16], &GOLDEN)?;
-    let mut samples = [0u64; REPS];
+    let mut samples = vec![0u64; repeats];
     let mut data = vec![0; input.len()];
-    for round in 0..=REPS {
+    for round in 0..=repeats {
         data.copy_from_slice(&input);
         let start = Instant::now();
         q.execute(&mut data, 1)?;
         let ns = start.elapsed().as_nanos() as u64;
-        validate(&data, &expected)?;
+        if let Err(error) = validate(&data, &expected) {
+            for (i, (got, want)) in data.iter().zip(&expected).enumerate() {
+                if got != want {
+                    eprintln!(
+                        "PEARL_MISMATCH round={round} tile={} lane={} got={got:08x} expected={want:08x}",
+                        i / GROUP,
+                        i % GROUP
+                    );
+                }
+            }
+            return Err(format!("round={round} {error}"));
+        }
         if round > 0 {
             samples[round - 1] = ns;
         }
     }
     samples.sort_unstable();
-    let ns = samples[REPS / 2];
+    let ns = samples[repeats / 2];
     if ns == 0 {
         return Err("zero-duration sample".into());
     }
@@ -178,7 +197,7 @@ fn main() -> Result<()> {
     // Time covers upload, synthetic generation, dot products, fold and
     // readback. Count one multiply-accumulate per matrix element pair.
     println!(
-        "PASS pearl-v3 stage=sparse_words target={target} synthetic=true tile=12x16 k={k} rank={RANK} ranks={RANKS} group={} tiles={TILES} words={} warmup=1 repeats={REPS} median_us={:.1} GMAC_s={:.3} samples_ns={samples:?} first_tile={:08x?}",
+        "PASS pearl-v3 stage=sparse_words target={target} synthetic=true tile=12x16 k={k} rank={RANK} ranks={RANKS} group={} tiles={TILES} words={} warmup=1 repeats={repeats} median_us={:.1} GMAC_s={:.3} samples_ns={samples:?} first_tile={:08x?}",
         q.group(),
         TILES * 16,
         ns as f64 / 1000.,
@@ -200,6 +219,29 @@ mod tests {
         assert_eq!(next[0], 0xf2261e93);
         assert_eq!(&first[1..], &next[1..]);
         assert_eq!(reference(&table(32), SALT)[15], 0x618812db);
+    }
+
+    #[test]
+    fn deferred_lane_fold_matches_rank_order_after_every_prefix() {
+        // Verify linearity even with carries in the cumulative dot products.
+        // Rotation distributes over XOR, not over the wrapping additions.
+        let mut lane_sums = [0u32; GROUP];
+        let mut local = [[0u32; 16]; GROUP];
+        let mut reference = [0u32; 16];
+        for rank in 0..RANKS {
+            let slot = rank % 16;
+            let mut merged = 0;
+            for lane in 0..GROUP {
+                let delta =
+                    u32::from_le_bytes(fixture(SALT ^ lane as u32, rank as u32).map(|b| b as u8));
+                lane_sums[lane] = lane_sums[lane].wrapping_add(delta);
+                merged ^= lane_sums[lane];
+                local[lane][slot] = local[lane][slot].rotate_left(13) ^ lane_sums[lane];
+            }
+            reference[slot] = reference[slot].rotate_left(13) ^ merged;
+            let deferred = local.iter().fold(0, |x, lanes| x ^ lanes[slot]);
+            assert_eq!(reference[slot], deferred, "rank {rank}");
+        }
     }
 
     #[test]

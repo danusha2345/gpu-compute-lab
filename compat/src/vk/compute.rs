@@ -6,6 +6,9 @@ use v::{AccessFlags as Access, PipelineStageFlags as Stage};
 
 const CFX: &[u8] = include_bytes!("../../../examples/shaders/cfx.spv");
 const PEARL: &[u8] = include_bytes!("../../../examples/shaders/pearl.spv");
+// Exact wire image embedded by clients through 124639e. Only used to
+// recognize their requests, never passed to a pipeline compiler.
+const PEARL_V1: &[u8] = include_bytes!("pearl_v1.spv");
 const RANGE: &[u8] = include_bytes!("../../../examples/shaders/resident_range.spv");
 const SHADERS: [&[u8]; 6] = [
     include_bytes!("../../../src/vulkan/step.spv"),
@@ -156,6 +159,9 @@ impl State {
 // Compare the entire binary, not the magic, length or a user-supplied hash.
 // The pipeline compiler receives only bytes from our immutable build inputs.
 fn trusted(bytes: &[u8]) -> Vk<&'static [u8]> {
+    if bytes == PEARL_V1 {
+        return Ok(PEARL);
+    }
     SHADERS.into_iter().find(|&b| b == bytes).ok_or(UNSUPPORTED)
 }
 
@@ -165,7 +171,7 @@ entry!(vkCreateShaderModule(device:v::Device,p:*const v::ShaderModuleCreateInfo<
     require(info.s_type == v::StructureType::SHADER_MODULE_CREATE_INFO && info.p_next.is_null()
         && info.flags.is_empty() && a.is_null() && !out.is_null() && s.compute.shader.is_null()
         && !info.p_code.is_null() && info.p_code.is_aligned() && info.code_size.is_multiple_of(4)
-        && SHADERS.iter().any(|b| b.len() == info.code_size))?;
+        && (info.code_size == PEARL_V1.len() || SHADERS.iter().any(|b| b.len() == info.code_size)))?;
     // SAFETY: the API guarantees code_size readable bytes during this call.
     let bytes = unsafe { std::slice::from_raw_parts(info.p_code.cast::<u8>(),info.code_size) };
     let code = trusted(bytes)?;
@@ -512,6 +518,20 @@ mod tests {
             let mut modified = b.to_vec();
             modified[b.len() - 1] ^= 1;
             assert!(trusted(&modified).is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_pearl_maps_only_exact_requests_to_the_new_fold() {
+        assert_ne!(PEARL, PEARL_V1);
+        let code = trusted(PEARL_V1).unwrap();
+        assert_eq!(code, PEARL);
+        assert!(matches!(Grid::for_code(code), Grid::Pearl));
+        assert!(trusted(&PEARL_V1[..PEARL_V1.len() - 4]).is_err());
+        for pos in [0, PEARL_V1.len() / 2, PEARL_V1.len() - 1] {
+            let mut changed = PEARL_V1.to_vec();
+            changed[pos] ^= 1;
+            assert_eq!(trusted(&changed), Err(UNSUPPORTED));
         }
     }
 

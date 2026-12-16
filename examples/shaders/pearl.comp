@@ -7,10 +7,9 @@ layout(set=0,binding=1,std430) writeonly buffer Output { uint result[]; };
 layout(set=0,binding=2,std430) readonly buffer Job { uint job[256]; };
 layout(push_constant) uniform Params { uint n; };
 
-// 14,592 bytes total. Each vector contains four consecutive signed samples
+// 14,336 bytes total. Each vector contains four consecutive signed samples
 // from one row. The 12 rows of A are followed by the 16 rows of B.
 shared ivec4 samples[32*28];
-shared uint partial[64];
 
 // Generate two independent, deterministic test streams per row. This is a
 // fixture generator, not the network proof/seed or noise derivation.
@@ -48,7 +47,8 @@ void main() {
     uint row = lane / 16u;
     uint col = 12u + (lane & 15u);
     uvec3 sums = uvec3(0u);
-    uint word = 0u;
+    uint words[16];
+    for (uint w = 0u; w < 16u; ++w) words[w] = 0u;
     for (uint rank = 0u; rank < ranks; ++rank) {
         for (uint j = lane; j < 32u * 28u; j += 64u) {
             uint r = j % 28u;
@@ -65,16 +65,25 @@ void main() {
             sums.y += dot4(samples[t + row + 4u], b);
             sums.z += dot4(samples[t + row + 8u], b);
         }
-        partial[lane] = sums.x ^ sums.y ^ sums.z;
         barrier();
-        // Each of lanes 0..15 retains its own slot across all revolutions.
-        // The next rank's first barrier precedes any overwrite of partial.
-        if (lane == (rank & 15u)) {
-            uint fold = 0u;
-            for (uint j = 0u; j < 64u; j += 4u)
-                fold ^= partial[j] ^ partial[j+1u] ^ partial[j+2u] ^ partial[j+3u];
-            word = ((word << 13) | (word >> 19)) ^ fold;
-        }
+        // ROL and XOR both distribute over XOR. Keep running sums and
+        // contributions local until all ranks have been consumed.
+        uint slot = rank & 15u;
+        uint old = words[slot];
+        words[slot] = ((old << 13) | (old >> 19)) ^ sums.x ^ sums.y ^ sums.z;
     }
-    result[i] = word;  // zero padding for lanes 16..63
+    // The last rank's barrier released the shared tile. Reuse its first
+    // 256 vectors for 64 lanes x 16 words without component-wise stores.
+    for (uint w = 0u; w < 4u; ++w) {
+        uint base = w * 4u;
+        samples[w * 64u + lane] = ivec4(words[base], words[base+1u],
+                                        words[base+2u], words[base+3u]);
+    }
+    barrier();
+    uint value = 0u;
+    if (lane < 16u) {
+        for (uint j = 0u; j < 64u; ++j)
+            value ^= uint(samples[(lane / 4u) * 64u + j][lane & 3u]);
+    }
+    result[i] = value;
 }

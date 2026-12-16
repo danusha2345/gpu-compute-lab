@@ -79,6 +79,7 @@ impl Instance {
             };
             devices.push(Adapter {
                 handle,
+                vendor_id: props.vendor_id,
                 family,
                 timestamp_valid_bits: families[family as usize].timestamp_valid_bits,
                 name,
@@ -199,11 +200,20 @@ fn compute_family(families: &[vk::QueueFamilyProperties]) -> Option<u32> {
 
 struct Adapter {
     handle: vk::PhysicalDevice,
+    vendor_id: u32,
     family: u32,
     timestamp_valid_bits: u32,
     name: String,
     pci: Option<String>,
     limits: vk::PhysicalDeviceLimits,
+}
+
+pub(crate) fn pci_vendors() -> Result<Vec<(Option<String>, u32)>> {
+    Ok(Instance::load()?
+        .enumerate(false)?
+        .into_iter()
+        .map(|a| (a.pci, a.vendor_id))
+        .collect())
 }
 
 pub(super) fn addresses() -> Result<Vec<Option<String>>> {
@@ -376,6 +386,7 @@ mod tests {
         fn fake(addr: Option<&str>) -> Adapter {
             Adapter {
                 handle: vk::PhysicalDevice::null(),
+                vendor_id: 0,
                 family: 0,
                 timestamp_valid_bits: 0,
                 name: String::new(),

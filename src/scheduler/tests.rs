@@ -51,6 +51,46 @@ fn queue(f: impl FnMut(u32) -> Result<()> + 'static) -> Box<dyn ComputeQueue> {
     })
 }
 
+#[test]
+fn pool_binding_uses_unique_ordered_pci_addresses_across_domains() {
+    assert!(check_pool_binding(&[], "", false).is_err());
+    let single = ["0000:ab:00.1".to_owned()];
+    assert!(check_pool_binding(&single, "00000000:AB:00.1", false).is_ok());
+    assert!(check_pool_binding(&single, "0000:ab:00.1", true).is_err());
+    let repeated = ["0000:ab:00.1".into(), "00000000:AB:00.1".into()];
+    assert!(check_pool_binding(&repeated, &repeated.join(","), false).is_err());
+    let mut pci: Vec<_> = (0..257).map(|n| format!("{n:04x}:ab:00.1")).collect();
+    let pin = pci.join(",");
+    assert!(check_pool_binding(&pci, &pin, false).is_ok());
+    assert!(check_pool_binding(&pci[..256], &pin, false).is_err());
+    assert!(check_pool_binding(&pci, &pci[..256].join(","), false).is_err());
+    pci.swap(0, 256);
+    assert!(check_pool_binding(&pci, &pin, false).is_err());
+}
+
+#[test]
+fn heterogeneous_pools_have_no_pair_or_word_mask_limit() {
+    for n in [1, 3, 5, 17, 65] {
+        let mut devices = list(n);
+        for (i, d) in devices.iter_mut().enumerate() {
+            d.backend = [Backend::Cuda, Backend::OpenCl, Backend::Vulkan][i % 3];
+        }
+        let mut pool = Pool::build(devices, 2, |_| Ok(queue(|_| Ok(())))).unwrap();
+        for count in [1, n, 2 * n + 1] {
+            let batch = pool.execute(jobs(count)).unwrap();
+            assert_eq!(batch.jobs.len(), count);
+            for (index, job) in batch.jobs.iter().enumerate() {
+                let mut want = [index as u32; 2];
+                crate::reference(&mut want, 2);
+                assert_eq!(job.data, want);
+            }
+            if count >= n {
+                assert!((0..n).all(|i| batch.worker_calls(i) > 0));
+            }
+        }
+    }
+}
+
 // Report one physical queue call, including its width and first job ID.
 struct Grouped<F>(F);
 impl<F: FnMut(u32, usize, u32) -> Result<()>> ComputeQueue for Grouped<F> {

@@ -27,6 +27,54 @@ echo "GCL_NOUVEAU_MEMFD_OK"
 for mod in virtio virtio_ring virtio_pci_legacy_dev virtio_pci_modern_dev virtio_pci; do
     busybox insmod "/$mod.ko" || fail "$mod"
 done
+# Pool test has no fixed virtio PCI addresses. Enumerate independently of
+# driver probe order and compare every device's final hardware counters.
+if busybox grep -qw 'gcl_pool=1' /proc/cmdline; then
+    victim=$(busybox sed -n 's/.*gcl_victim=\([^ ]*\).*/\1/p' /proc/cmdline)
+    [ -n "$victim" ] || fail missing-victim
+    for mode in pool pool-fault; do
+        if [ "$mode" = pool ]; then
+            busybox insmod /gcl_pci.ko lab=1 multi=1 || fail pool-load
+            /gcl-submit pool || fail pool-client
+        else
+            busybox insmod /gcl_pci.ko lab=1 multi=1 inject_user_timeout=1 fault_pci="$victim" || fail fault-load
+            /gcl-submit pool-fault "$victim" || fail pool-timeout
+        fi
+        set -- /dev/gcl-vgpu-*
+        count=$#
+        for endpoint in "$@"; do
+            [ -c "$endpoint" ] || fail missing-endpoint
+            addr=${endpoint##*/gcl-vgpu-}
+            set -- /sys/bus/pci/devices/"$addr"/virtio*/gcl_queue
+            [ "$#" = 1 ] && [ -f "$1" ] || fail wrong-queue
+            state=$(busybox cat "$1") || fail missing-state
+            status=0
+            pending=0
+            if [ "$mode" = pool ]; then
+                submitted=$((176 + 2 * (count - 1)))
+            elif [ "$addr" = "$victim" ]; then
+                submitted=164
+                pending=1
+                status=-110
+            else
+                submitted=166
+            fi
+            [ "$state" = "status=$status submitted=$submitted completed=$((submitted - pending)) depth=8 highwater=4 inflight=$pending kicks=$((submitted - 120)) shadow_bytes=6912" ] || fail "pool-accounting-$addr-$state"
+            echo "GCL_POOL_STATE mode=$mode pci=$addr $state"
+        done
+        busybox rmmod gcl_pci || fail pool-unload
+        for entry in /dev/gcl-vgpu* /sys/bus/virtio/devices/*/gcl_queue; do
+            [ ! -e "$entry" ] || fail pool-endpoint-remains
+        done
+    done
+    if busybox dmesg | busybox grep -Eq 'BUG:|WARNING: CPU:|Oops:|general protection fault'; then
+        fail pool-diagnostic
+    fi
+    echo GCL_POOL_PASS
+    busybox poweroff -f
+    exit 0
+fi
+
 vpci=/sys/bus/pci/devices/0000:00:03.0
 vdev=/sys/bus/virtio/devices/virtio0
 [ "$(busybox cat "$vpci/vendor")" = 0x1af4 ] || fail virtio-vendor

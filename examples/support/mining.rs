@@ -86,7 +86,7 @@ pub(super) fn template() -> [u8; 76] {
 }
 
 pub const WORDS: usize = COUNT / 32;
-const JOBS: usize = 16;
+const MIN_JOBS: usize = 16;
 const START: u32 = 0x1000_0000;
 
 // Retain the fixed diagnostic wire format for pow multi and paired. The
@@ -131,7 +131,7 @@ impl ComputeQueue for DiagnosticQueue {
         }
         let first = data[0];
         if first < START
-            || first >= START + (COUNT * JOBS) as u32
+            || first.checked_add((COUNT - 1) as u32).is_none()
             || !(first as usize).is_multiple_of(COUNT)
             || data
                 .iter()
@@ -250,12 +250,27 @@ fn no_lost_hits_or_nonce_wrap() {
     assert_eq!(prefixes(&[0; 76], 0, 1).unwrap(), [0x4be7570e]);
 }
 
-pub fn verify(mut pool: Pool) -> Result<()> {
-    if pool.devices().len() > JOBS {
-        return Err("more workers than the diagnostic job count".into());
+fn diagnostic_jobs(workers: usize) -> Result<usize> {
+    let n = workers.max(MIN_JOBS);
+    if n > ((u32::MAX - START) as usize + 1) / COUNT {
+        return Err("diagnostic ranges would exhaust the nonce space".into());
     }
+    Ok(n)
+}
+
+#[test]
+fn diagnostic_scales_past_initial_job_count() {
+    assert_eq!(diagnostic_jobs(1), Ok(16));
+    assert_eq!(diagnostic_jobs(17), Ok(17));
+    let last = ((u32::MAX - START) as usize + 1) / COUNT;
+    assert_eq!(diagnostic_jobs(last), Ok(last));
+    assert!(diagnostic_jobs(last + 1).is_err());
+}
+
+pub fn verify(mut pool: Pool) -> Result<()> {
+    let n = diagnostic_jobs(pool.devices().len())?;
     let first = |i: usize| START + (i * COUNT) as u32;
-    let jobs = (0..JOBS)
+    let jobs = (0..n)
         .map(|i| Job {
             data: bases(first(i), 32, COUNT),
             steps: 1,
@@ -275,7 +290,7 @@ pub fn verify(mut pool: Pool) -> Result<()> {
             checksum = checksum.rotate_left(7) ^ u64::from(bits);
         }
     }
-    if counts.contains(&0) || counts.iter().sum::<usize>() != JOBS || hits == 0 {
+    if counts.contains(&0) || counts.iter().sum::<usize>() != n || hits == 0 {
         return Err("incomplete work".into());
     }
     for (device, count) in pool.devices().iter().zip(counts) {
@@ -287,8 +302,8 @@ pub fn verify(mut pool: Pool) -> Result<()> {
         );
     }
     println!(
-        "PASS pow-pool jobs={JOBS} unique_nonces={} hits={hits} checksum={checksum:016x} elapsed_us={}",
-        JOBS * COUNT,
+        "PASS pow-pool jobs={n} unique_nonces={} hits={hits} checksum={checksum:016x} elapsed_us={}",
+        n * COUNT,
         batch.elapsed.as_micros()
     );
     Ok(())

@@ -21,7 +21,13 @@
 
 #define GCL_DEPTH 8
 static bool immediate;
-static bool dual;
+static bool dual; /* Compatibility fixture for the original two screens. */
+static bool multi;
+static char *fault_pci;
+module_param(multi, bool, 0444);
+MODULE_PARM_DESC(multi, "Lab only: enumerate all compatible virtio GPU functions by PCI address");
+module_param(fault_pci, charp, 0444);
+MODULE_PARM_DESC(fault_pci, "Lab only: PCI address selected for multi-device timeout injection");
 static atomic64_t serial = ATOMIC64_INIT(0);
 module_param(dual, bool, 0444);
 MODULE_PARM_DESC(dual, "Lab only: allow a second virtio GPU in PCI slot 04 and paired requests");
@@ -61,7 +67,9 @@ struct gcl_vq {
     u64 last_fence;
     u64 incarnation; /* Same slot and fences may be reused after rebind. */
     struct gcl_session *owner; /* Exclusive stream lease, guarded by lock. */
-    bool live, second;
+    u64 key; /* Stable total order for any two functions, independent of probe order. */
+    char name[40];
+    bool live, inject;
 };
 
 // Rust owns the lifetime of resource IDs, backing allocations and fence order.
@@ -190,8 +198,8 @@ static void gcl_log_lease(struct gcl_session *s, const char *reason, u64 token, 
 {
     struct gcl_vq *q = s->q;
 
-    pr_info("GCL_LEASE session=%llu device=%llu slot=%u token=%llu reason=%s before=%llu last=%llu status=%d inflight=%u\n",
-            s->session, q->incarnation, q->second ? 4U : 3U, token,
+    pr_info("GCL_LEASE session=%llu device=%llu slot=%llu token=%llu reason=%s before=%llu last=%llu status=%d inflight=%u\n",
+            s->session, q->incarnation, q->key, token,
             reason, before, q->last_fence, q->status, q->inflight);
 }
 
@@ -238,7 +246,7 @@ static int gcl_pair_write(struct gcl_session *s, const u64 *r)
     u64 info[6];
     int rc;
 
-    if (!dual || (!del && !map && memcmp(r, "GCL3CPY", 8)))
+    if ((!dual && !multi) || (!del && !map && memcmp(r, "GCL3CPY", 8)))
         return -EINVAL;
     if (!del) {
         if (r[2] > INT_MAX)
@@ -252,10 +260,10 @@ static int gcl_pair_write(struct gcl_session *s, const u64 *r)
             goto put;
         src = peer->private_data;
         rc = -EINVAL;
-        if (src->q->second == q->second)
+        if (src->q->key == q->key)
             goto put;
-        first = q->second ? src->q : q;
-        second = q->second ? q : src->q;
+        first = src->q->key < q->key ? src->q : q;
+        second = first == q ? src->q : q;
     }
     mutex_lock(&s->lock);
     mutex_lock(&first->lock);
@@ -285,7 +293,7 @@ static int gcl_pair_write(struct gcl_session *s, const u64 *r)
         info[4] = map ? atomic64_inc_return(&serial) : 0;
         info[5] = 0; /* Rust marks dirty before the first backing change. */
         rc = gcl_pair_io(q, src ? src->q : NULL, r, s->reply, s->pair, info,
-                         inject_user_timeout && q->second);
+                         q->inject);
         if (!rc && q->inflight)
             rc = -EIO;
         if (rc && info[5])
@@ -346,18 +354,18 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
         before = q->last_fence;
         if (v5) {
             u64 info[10] = {
-                s->session, q->incarnation, q->second ? 4 : 3, s->previous,
+                s->session, q->incarnation, q->key, s->previous,
                 s->stream[0], s->trace[5], s->trace[6], s->trace[8], before, s->traced
             };
 
             rc = gcl_trace_io(q, request, len, info, s->trace,
-                              inject_user_timeout && (!dual || q->second));
+                              q->inject);
             ended = info[9] == 3;
             if (rc && info[9] == 2)
                 q->status = rc;
         } else {
             rc = gcl_user_upload(q, request, len, &s->previous, before, immediate,
-                                 s->reply, s->stream, inject_user_timeout && !dual);
+                                 s->reply, s->stream, q->inject && !dual);
         }
         if (!rc && q->inflight)
             rc = -EIO;
@@ -456,8 +464,8 @@ static void gcl_vq_release(struct virtio_device *vdev)
             ;
         vdev->config->del_vqs(vdev);
         if (q->status && q->inflight)
-            pr_info("GCL_RESET_DRAIN device=%llu slot=%u outstanding=%u reset=1\n",
-                    q->incarnation, q->second ? 4U : 3U, q->inflight);
+            pr_info("GCL_RESET_DRAIN device=%llu slot=%llu outstanding=%u reset=1\n",
+                    q->incarnation, q->key, q->inflight);
     }
     for (i = 0; i < GCL_DEPTH; i++)
         if (q->pool[i])
@@ -484,7 +492,7 @@ static int gcl_vq_probe(struct virtio_device *vdev)
         return -ENODEV;
     pdev = to_pci_dev(vdev->dev.parent);
     if (pdev->vendor != 0x1af4 || pdev->device != 0x1050 ||
-        (strcmp(pci_name(pdev), "0000:00:03.0") &&
+        (!multi && strcmp(pci_name(pdev), "0000:00:03.0") &&
          (!dual || strcmp(pci_name(pdev), "0000:00:04.0"))))
         return -ENODEV;
     BUILD_BUG_ON(PAGE_SIZE != 4096);
@@ -493,7 +501,17 @@ static int gcl_vq_probe(struct virtio_device *vdev)
     q = kzalloc(sizeof(*q), GFP_KERNEL);
     if (!q)
         return -ENOMEM;
-    q->second = PCI_SLOT(pdev->devfn) == 4;
+    if (multi) {
+        /* Nonzero namespace separate from legacy slot-only wire values. */
+        q->key = BIT_ULL(32) | ((u64)pci_domain_nr(pdev->bus) << 16) |
+                 ((u64)pdev->bus->number << 8) | pdev->devfn;
+        snprintf(q->name, sizeof(q->name), "gcl-vgpu-%s", pci_name(pdev));
+        q->inject = inject_user_timeout && fault_pci && !strcmp(fault_pci, pci_name(pdev));
+    } else {
+        q->key = PCI_SLOT(pdev->devfn);
+        strscpy(q->name, q->key == 4 ? "gcl-vgpu1" : "gcl-vgpu", sizeof(q->name));
+        q->inject = inject_user_timeout && (!dual || q->key == 4);
+    }
     q->incarnation = get_random_u64() ?: 1;
     kref_init(&q->refs);
     mutex_init(&q->lock);
@@ -528,7 +546,7 @@ static int gcl_vq_probe(struct virtio_device *vdev)
         return 0;
     q->endpoint = (struct miscdevice) {
         .minor = MISC_DYNAMIC_MINOR,
-        .name = q->second ? "gcl-vgpu1" : "gcl-vgpu",
+        .name = q->name,
         .fops = &gcl_fops,
         .mode = 0600,
         .parent = &vdev->dev,
@@ -566,6 +584,9 @@ static struct virtio_driver gcl_vq_driver = {
 // Called only from the explicit lab path in bridge.c. No module alias.
 int gcl_virtio_register(void)
 {
+    if ((dual && multi) || (multi && inject_user_timeout && !fault_pci) ||
+        (fault_pci && (!multi || !inject_user_timeout)))
+        return -EINVAL;
     return register_virtio_driver(&gcl_vq_driver);
 }
 

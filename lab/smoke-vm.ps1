@@ -1,7 +1,8 @@
 param(
     [string] $Qemu = 'C:\Program Files\qemu\qemu-system-x86_64.exe',
     [ValidateRange(5,600)] [int] $TimeoutSeconds = 90,
-    [switch] $Dma
+    [switch] $Dma,
+    [int[]] $PoolSlots
 )
 $ErrorActionPreference = 'Stop'
 $vm = Join-Path $PSScriptRoot '..\target\vm'
@@ -20,8 +21,24 @@ $p.StartInfo.UseShellExecute = $false
 $p.StartInfo.CreateNoWindow = $true
 $p.StartInfo.RedirectStandardOutput = $true
 $p.StartInfo.RedirectStandardError = $true
-# Fixed virtual BDF; no disks, network, USB, physical GPUs, or host filesystems.
+# Virtual devices only; no disks, network, USB, physical GPUs, or host filesystems.
 $p.StartInfo.Arguments = '-nodefaults -no-user-config -no-reboot -machine pc -accel tcg -cpu max -smp 1 -m 384M -display none -monitor none -serial stdio -nic none -device VGA,addr=0x2 -device virtio-gpu-pci,addr=0x3,disable-legacy=on -kernel vmlinuz -initrd initrd.gz -append "console=ttyS0 quiet panic=-1 oops=panic"'
+$poolMode = $PSBoundParameters.ContainsKey('PoolSlots')
+if ($poolMode) {
+    # The pc fixture reserves 00..02. This constraint only belongs to its single PCI bus.
+    if ($Dma -or !$PoolSlots -or @($PoolSlots | Sort-Object -Unique).Count -ne $PoolSlots.Count) {
+        throw 'Use a nonempty, distinct list of test slots without Dma'
+    }
+    $options = foreach ($slot in $PoolSlots) {
+        if ($slot -lt 3 -or $slot -gt 31) { throw 'Select free QEMU pc slots 3..31' }
+        '-device virtio-gpu-pci,addr=0x{0:x},disable-legacy=on,max_outputs=1' -f $slot
+    }
+    $pci = @($PoolSlots | ForEach-Object { '0000:00:{0:x2}.0' -f $_ })
+    $victim = $pci[-1]
+    $p.StartInfo.Arguments = $p.StartInfo.Arguments.Replace(
+        '-device virtio-gpu-pci,addr=0x3,disable-legacy=on', ($options -join ' ')).Replace(
+        'oops=panic',"oops=panic gcl_pool=1 gcl_victim=$victim")
+}
 if ($Dma) {
     $p.StartInfo.Arguments = $p.StartInfo.Arguments.Replace('oops=panic','oops=panic gcl_dma=1').Replace(
         '-kernel vmlinuz','-device edu,addr=0x5,dma_mask=0xffffffff -kernel vmlinuz')
@@ -37,6 +54,35 @@ try {
     Write-Output $log
     if ($stderr) { Write-Output $stderr }
     if (-not $finished) { throw 'QEMU timed out' }
+    if ($poolMode) {
+        $n = $pci.Count
+        $links = $n * ($n-1)
+        $lines = @($log -split '\r?\n')
+        if ($p.ExitCode -ne 0 -or $log -match 'GCL_SMOKE_FAIL|Kernel panic|Oops:|BUG:' -or
+            $lines -notcontains "GCL_MODULE $moduleHash  /gcl_pci.ko" -or
+            $lines -notcontains "GCL_CLIENT $clientHash  /gcl-submit" -or
+            $lines -notcontains "GCL_TESTS $testsHash  /gcl-tests" -or
+            $lines -cnotcontains "GCL_POOL_OK devices=$n edges=$links transport=guest_ram" -or
+            $lines -cnotcontains "GCL_POOL_FAULT pci=$victim healthy=$($n-1) isolated=1" -or
+            $lines -cnotcontains 'GCL_POOL_PASS' -or
+            @($lines -cmatch '^GCL_POOL_DEVICE ').Count -ne $n -or
+            @($lines -cmatch '^GCL_POOL_STATE ').Count -ne (2*$n) -or
+            @($lines -cmatch '^GCL_POOL_EDGE ').Count -ne $links) {
+            throw 'Invalid guest pool result'
+        }
+        foreach ($src in $pci) {
+            if ($lines -cnotcontains "GCL_POOL_DEVICE pci=$src last=$(176 + 2*($n-1)) inflight=0") {
+                throw "Incomplete guest queue $src"
+            }
+            foreach ($dst in $pci) {
+                if ($dst -cne $src -and $lines -cnotcontains "GCL_POOL_EDGE src=$src dst=$dst bytes=4096 revoked=1") {
+                    throw "Missing directed edge from $src to $dst"
+                }
+            }
+        }
+        "PASS guest_pool devices=$n edges=$links failed=$victim healthy=$($n-1)"
+        return
+    }
     if ($Dma -and ($log -notmatch 'GCL_EDU dma-fault status=-110 issued=1 irq=1 verified=0 busy=0' -or
         $log -notmatch 'GCL_EDU dma status=0 issued=128 irq=128 verified=131072 busy=0')) {
         throw 'Missing PCI DMA evidence'

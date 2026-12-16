@@ -6,6 +6,7 @@ compile_error!("Only 64-bit hosts are supported");
 pub mod amdgpu;
 pub mod cuda;
 pub mod driver;
+pub mod fabric;
 mod identity;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod nouveau;

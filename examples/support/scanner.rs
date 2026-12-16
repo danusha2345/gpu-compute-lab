@@ -29,6 +29,7 @@ pub(super) struct Work {
     pub(super) target: u32,
     pub(super) base: u32,
     pub(super) first: usize,
+    pub(super) width: usize,
     pub(super) ranges: usize,
 }
 
@@ -36,17 +37,21 @@ impl Work {
     // Index zero may be a short prefix. Every following range is full,
     // contiguous and disjoint, including when the last nonce is u32::MAX.
     pub(super) fn span(&self, index: usize) -> Result<(u32, usize)> {
-        if index >= self.ranges || !matches!(self.first, SHORT | COUNT) {
+        if index >= self.ranges
+            || !(32..=COUNT).contains(&self.width)
+            || !self.width.is_multiple_of(32)
+            || !(self.first == self.width || self.first == SHORT && self.width == COUNT)
+        {
             return Err("invalid scanner geometry".into());
         }
         let (offset, len) = if index == 0 {
             (0, self.first)
         } else {
             let off = (index - 1)
-                .checked_mul(COUNT)
+                .checked_mul(self.width)
                 .and_then(|n| n.checked_add(self.first))
                 .ok_or("nonce offset overflow")?;
-            (off, COUNT)
+            (off, self.width)
         };
         let base = self
             .base
@@ -152,7 +157,7 @@ struct Pending {
 }
 
 pub(super) struct Scanner {
-    lanes: [Lane; 2],
+    lanes: Vec<Lane>,
     pending: VecDeque<Pending>,
     current: Task,
 }
@@ -160,11 +165,12 @@ pub(super) struct Scanner {
 impl Scanner {
     pub(super) fn new(adapter: Option<&Adapter>, depth: usize, work: Work) -> Result<Self> {
         let current = Task::new(work)?;
+        let mut lanes = vec![Lane::new(adapter, depth, work.width)?];
+        if work.width == COUNT {
+            lanes.push(Lane::new(adapter, depth, SHORT)?);
+        }
         Ok(Self {
-            lanes: [
-                Lane::new(adapter, depth, COUNT)?,
-                Lane::new(adapter, depth, SHORT)?,
-            ],
+            lanes,
             pending: VecDeque::with_capacity(depth),
             current,
         })
@@ -184,7 +190,7 @@ impl Scanner {
             return Ok(false);
         };
         let (base, len) = self.current.work.span(claim.index())?;
-        let lane = usize::from(len == SHORT);
+        let lane = usize::from(len != self.current.work.width);
         let ticket = match self.lanes[lane].submit(&self.current.work, base) {
             Ok(t) => t,
             Err(e) => {
@@ -225,6 +231,9 @@ impl Scanner {
         if next.generation <= self.current.work.generation {
             return Err("scanner generation must increase".into());
         }
+        if next.width != self.current.work.width {
+            return Err("scanner range width changed".into());
+        }
         self.current.epoch.cancel();
         for lane in &mut self.lanes {
             lane.pipe.drain_discard()?;
@@ -258,10 +267,14 @@ struct Replay {
 
 impl Replay {
     fn new(i: usize, first: usize, base: u32) -> Result<Self> {
+        Self::prepare(Self::work(i, first, base, COUNT, SWITCHES)?)
+    }
+
+    fn work(i: usize, first: usize, base: u32, width: usize, switches: usize) -> Result<Work> {
         let mut header = template();
         header[..4].copy_from_slice(&(i as u32).to_le_bytes());
         header[72..].copy_from_slice(&(i as u32).to_be_bytes());
-        let work = Work {
+        Ok(Work {
             generation: i as u64 + 1,
             header,
             target: if i.is_multiple_of(2) {
@@ -273,8 +286,12 @@ impl Replay {
                 .checked_add((i * 7) as u32)
                 .ok_or("replay base overflow")?,
             first,
-            ranges: USEFUL + if i == SWITCHES { 0 } else { 2 },
-        };
+            width,
+            ranges: USEFUL + if i == switches { 0 } else { 2 },
+        })
+    }
+
+    fn prepare(work: Work) -> Result<Self> {
         let expected = (0..USEFUL)
             .map(|j| work.expected(j))
             .collect::<Result<_>>()?;
@@ -335,7 +352,7 @@ impl Samples {
         while s.issue()? {}
         if s.pending.len() != s.depth()
             || s.lanes[0].pipe.outstanding() != s.depth()
-            || s.lanes[1].pipe.outstanding() != 0
+            || s.lanes.iter().skip(1).any(|l| l.pipe.outstanding() != 0)
         {
             return Err("scanner cancellation requires full-size occupied slots".into());
         }
@@ -553,9 +570,347 @@ fn paired_compare(adapters: [Option<&Adapter>; 2], first: usize) -> Result<()> {
     Ok(())
 }
 
+const POOL_SWITCHES: usize = 8;
+const POOL_DEPTH: usize = 2;
+
+#[derive(Clone, Copy)]
+struct Layout {
+    workers: usize,
+    width: usize,
+    stride: usize,
+}
+
+impl Layout {
+    fn new(workers: usize) -> Result<Self> {
+        if workers == 0 {
+            return Err("at least one scanner required".into());
+        }
+        // Bound the total CPU reference work. One complete mask word is
+        // the smallest possible share per worker, even on very large hosts.
+        let width = (COUNT / workers / 32).max(1) * 32;
+        let stride = width * (USEFUL + POOL_DEPTH);
+        let last = workers
+            .checked_mul(stride)
+            .and_then(|size| size.checked_add(7 * POOL_SWITCHES - 1));
+        if last.is_none_or(|n| u32::try_from(n).is_err()) {
+            return Err("scanner pool exhausts 32-bit nonce space".into());
+        }
+        Ok(Self {
+            workers,
+            width,
+            stride,
+        })
+    }
+
+    fn work(&self, worker: usize, step: usize) -> Result<Work> {
+        if worker >= self.workers || step > POOL_SWITCHES {
+            return Err("invalid scanner schedule".into());
+        }
+        Replay::work(
+            step,
+            self.width,
+            (worker * self.stride) as u32,
+            self.width,
+            POOL_SWITCHES,
+        )
+    }
+}
+
+// Read every ready message before releasing any worker. Unlike a Barrier,
+// dropping an endpoint (including on unwind) breaks the rendezvous.
+fn coordinate(links: &[Link], steps: usize) -> Result<()> {
+    for step in 1..=steps {
+        for link in links {
+            if link
+                .rx
+                .recv_timeout(Duration::from_secs(120))
+                .map_err(|e| e.to_string())?
+                != step
+            {
+                return Err("pool scanner schedule mismatch".into());
+            }
+        }
+        for link in links {
+            link.tx.send(step).map_err(|_| "pool scanner exited")?;
+        }
+    }
+    Ok(())
+}
+
+fn together<T: Send>(
+    workers: usize,
+    steps: usize,
+    work: impl Fn(usize, Link) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    thread::scope(|scope| {
+        let mut links = Vec::new();
+        let mut handles = Vec::new();
+        let mut errors = Vec::new();
+        for index in 0..workers {
+            let [host, worker] = Link::pair();
+            let run = &work;
+            match thread::Builder::new().spawn_scoped(scope, move || run(index, worker)) {
+                Ok(handle) => {
+                    handles.push(handle);
+                    links.push(host);
+                }
+                Err(e) => {
+                    errors.push(format!("scanner {index} spawn: {e}"));
+                    break;
+                }
+            }
+        }
+        if errors.is_empty()
+            && let Err(e) = coordinate(&links, steps)
+        {
+            errors.push(e);
+        }
+        // This must happen before any join, in particular on partial startup.
+        drop(links);
+        let mut results = Vec::new();
+        for (index, handle) in handles.into_iter().enumerate() {
+            match handle.join() {
+                Ok(Ok(result)) => results.push(result),
+                Ok(Err(e)) => errors.push(format!("scanner {index}: {e}")),
+                Err(_) => errors.push(format!("scanner {index} panicked")),
+            }
+        }
+        if errors.is_empty() {
+            Ok(results)
+        } else {
+            Err(errors.join(", "))
+        }
+    })
+}
+
+struct WorkerRun {
+    samples: Samples,
+    submissions: u64,
+    oracle_ns: u128,
+}
+
+fn pool_worker(
+    adapter: Option<&Adapter>,
+    layout: Layout,
+    index: usize,
+    link: Link,
+) -> Result<WorkerRun> {
+    let warm = Replay::prepare(layout.work(index, 0)?)?;
+    let mut scanner = Scanner::new(adapter, POOL_DEPTH, warm.work)?;
+    warm.first(&mut scanner)?;
+    warm.rest(&mut scanner)?;
+    drop(warm);
+    let before = scanner.submissions();
+    let mut samples = Samples::default();
+    let mut oracle_ns = 0;
+    for i in 1..=POOL_SWITCHES {
+        let start = Instant::now();
+        let next = Replay::prepare(layout.work(index, i)?)?;
+        oracle_ns += start.elapsed().as_nanos();
+        link.ready(2 * i - 1)?;
+        samples.measure(&mut scanner, &next)?;
+        // Keep the next CPU reference calculation out of every worker's window.
+        link.ready(2 * i)?;
+    }
+    let submissions = scanner.submissions() - before;
+    if !scanner.current.ledger.complete()
+        || samples.intervals.len() != POOL_SWITCHES
+        || submissions != ((USEFUL + POOL_DEPTH + 1) * POOL_SWITCHES) as u64
+    {
+        return Err("incomplete pool scanner accounting".into());
+    }
+    Ok(WorkerRun {
+        samples,
+        submissions,
+        oracle_ns,
+    })
+}
+
+fn wall_samples(runs: &[WorkerRun]) -> Result<Vec<u64>> {
+    if runs.is_empty()
+        || runs
+            .iter()
+            .any(|r| r.samples.intervals.len() != POOL_SWITCHES)
+    {
+        return Err("missing pool scanner intervals".into());
+    }
+    let mut wall = Vec::new();
+    let mut previous = None;
+    for i in 0..POOL_SWITCHES {
+        let (mut start, mut end) = runs[0].samples.intervals[i];
+        for run in runs {
+            let (a, b) = run.samples.intervals[i];
+            if b <= a {
+                return Err("empty pool scanner window".into());
+            }
+            start = start.min(a);
+            end = end.max(b);
+        }
+        if previous.is_some_and(|p| p > start) {
+            return Err("overlapping scanner generations".into());
+        }
+        previous = Some(end);
+        wall.push((end - start).as_nanos() as u64);
+    }
+    Ok(wall)
+}
+
+fn pool(workers: usize, physical: Option<&[Adapter]>) -> Result<()> {
+    let layout = Layout::new(workers)?;
+    if physical.is_some_and(|a| a.len() != workers) {
+        return Err("incomplete pool adapter selection".into());
+    }
+    let runs = together(workers, POOL_SWITCHES * 2, |index, link| {
+        pool_worker(physical.map(|a| &a[index]), layout, index, link)
+    })?;
+    let wall = wall_samples(&runs)?;
+    let wall_ns: u64 = wall.iter().sum();
+    let mut hits = 0;
+    let mut submissions = 0;
+    let width = layout.width;
+    let published = POOL_SWITCHES * USEFUL;
+    let discarded = POOL_SWITCHES * POOL_DEPTH;
+    let useful = published as u64 * width as u64;
+    for (i, r) in runs.iter().enumerate() {
+        let target = physical.map_or("software", |a| a[i].pci());
+        let s = &r.samples;
+        let elapsed: u64 = s.window.iter().sum();
+        hits += s.hits;
+        submissions += r.submissions;
+        println!(
+            "WORKER scanner_queue index={i} target={target} base={:#010x} width={width} published={published} discarded={discarded} submissions={} useful_nonces={useful} hits={} oracle_ns={} elapsed_ns={elapsed} first_p95_ns={} window_ns={}",
+            i * layout.stride,
+            r.submissions,
+            s.hits,
+            r.oracle_ns,
+            percentile(&s.first, 95),
+            raw(&s.window)
+        );
+    }
+    let useful = useful * workers as u64;
+    println!(
+        "PASS scanner_pool workers={workers} depth={POOL_DEPTH} pack={PACK} group={GROUP} width={width} stride={} switches={POOL_SWITCHES} published={} discarded={} stale=0 duplicate=0 missing=0 submissions={submissions} useful_nonces={useful} hits={hits} wall_ns={wall_ns} useful_per_s={:.2} wall_samples_ns={}",
+        layout.stride,
+        published * workers,
+        discarded * workers,
+        useful as f64 * 1e9 / wall_ns as f64,
+        raw(&wall)
+    );
+    Ok(())
+}
+
+pub(super) fn command(args: &[String]) -> Result<()> {
+    const USAGE: &str = "usage: scanner_queue --software | <PCI> | --pair <PCI-A> <PCI-B> | --pool <PCI> ... | --software-pool N";
+    match args {
+        [mode, a, b] if mode == "--pair" => pair(a, b),
+        [mode, addresses @ ..] if mode == "--pool" => {
+            gpu_compute_lab::scheduler::validate_pool_binding(addresses)?;
+            Layout::new(addresses.len())?;
+            let adapters = addresses
+                .iter()
+                .map(|p| Adapter::select(p, Some(Backend::Vulkan)))
+                .collect::<Result<Vec<_>>>()?;
+            pool(adapters.len(), Some(&adapters))
+        }
+        [mode, n] if mode == "--software-pool" => {
+            if ["GCL_REQUIRE_PCI", "GCL_REQUIRE_PAIR", "GCL_REQUIRE_POOL"]
+                .iter()
+                .any(|key| std::env::var_os(key).is_some())
+            {
+                return Err("unset PCI, pair and pool pins for --software-pool".into());
+            }
+            pool(
+                n.parse().map_err(|_| "expected positive scanner count")?,
+                None,
+            )
+        }
+        [arg] if arg == "--software" || !arg.starts_with('-') => run(arg),
+        _ => Err(USAGE.into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pools_partition_every_generation_including_cancelled_ranges() {
+        assert!(Layout::new(0).is_err());
+        assert!(Layout::new(usize::MAX).is_err());
+        for n in [1, 2, 3, 17, 128, 8193] {
+            let plan = Layout::new(n).unwrap();
+            assert!(plan.width * n <= COUNT.max(n * 32));
+            assert!(plan.work(n, 0).is_err());
+            assert!(plan.work(0, POOL_SWITCHES + 1).is_err());
+            for step in 0..=POOL_SWITCHES {
+                let mut end = 7 * step;
+                let head = plan.work(0, step).unwrap();
+                if step != 0 {
+                    assert_ne!(head.header, plan.work(0, step - 1).unwrap().header);
+                }
+                for index in 0..n {
+                    let job = plan.work(index, step).unwrap();
+                    assert_eq!(job.header, head.header);
+                    assert_eq!(job.target, head.target);
+                    for range in 0..job.ranges {
+                        let (first, len) = job.span(range).unwrap();
+                        assert_eq!(len, plan.width);
+                        assert!(first as usize >= end);
+                        end = first as usize + len;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn broken_pool_releases_peers_even_on_unwind() {
+        let ready = together(3, 2, |idx, link| {
+            link.ready(1)?;
+            link.ready(2)?;
+            Ok(idx)
+        });
+        assert_eq!(ready, Ok(vec![0, 1, 2]));
+        for failure in 0..4 {
+            let result = together(3, 2, |idx, link| {
+                if idx == 2 && failure == 0 {
+                    return Err("startup failure".into());
+                }
+                link.ready(1)?;
+                if idx == 1 {
+                    match failure {
+                        1 => return Err("device lost".into()),
+                        2 => return link.ready(123),
+                        3 => panic!("test worker unwind"),
+                        _ => {}
+                    }
+                }
+                link.ready(2)
+            });
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn common_time_spans_all_workers_once() {
+        let now = Instant::now();
+        let worker = |offset: u64, len: u64| {
+            let mut samples = Samples::default();
+            for i in 0..POOL_SWITCHES {
+                let t = now + Duration::from_nanos(i as u64 * 100 + offset);
+                samples.intervals.push((t, t + Duration::from_nanos(len)));
+            }
+            WorkerRun {
+                samples,
+                submissions: 0,
+                oracle_ns: 0,
+            }
+        };
+        let runs = [worker(20, 3), worker(10, 30), worker(37, 5)];
+        assert_eq!(wall_samples(&runs), Ok(vec![32; POOL_SWITCHES]));
+        assert!(wall_samples(&[worker(0, 101)]).is_err());
+        assert!(wall_samples(&[]).is_err());
+    }
 
     fn job() -> Work {
         Work {
@@ -564,6 +919,7 @@ mod tests {
             target: 0,
             base: 0,
             first: SHORT,
+            width: COUNT,
             ranges: 3,
         }
     }

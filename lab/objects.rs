@@ -48,12 +48,16 @@ fn receive(fd: &mut File) -> io::Result<Header> {
 
 struct Object {
     fd: File,
+    worker: u64,
     last: Header,
 }
 
 impl Object {
     fn new(slot: u64, fence: u64) -> io::Result<Self> {
-        let mut fd = open(slot)?;
+        Self::attach(open(slot)?, slot, fence, slot - 3)
+    }
+
+    fn attach(mut fd: File, slot: u64, fence: u64, worker: u64) -> io::Result<Self> {
         send(&mut fd, &encode(trace::hello()))?;
         let last = receive(&mut fd)?;
         let id = [last[2], last[3], slot];
@@ -61,7 +65,7 @@ impl Object {
             !id.contains(&0) && last == trace::welcome(id, fence),
             "bad V5 greeting",
         )?;
-        Ok(Self { fd, last })
+        Ok(Self { fd, last, worker })
     }
 
     fn upload(&mut self, seed: u8) -> io::Result<()> {
@@ -79,7 +83,7 @@ impl Object {
             1,
             seq - 1,
             seq,
-            slot - 3,
+            self.worker,
             trace::digest(&data),
             0,
             0,
@@ -147,6 +151,89 @@ impl Object {
         self.report("release");
         Ok(())
     }
+}
+
+/// Discover endpoints by BDF, independently of driver registration order.
+fn endpoint_key(pci: &str) -> io::Result<u64> {
+    let err = || io::Error::other("bad PCI name");
+    let (prefix, function) = pci.rsplit_once('.').ok_or_else(err)?;
+    let (domain, rest) = prefix.split_once(':').ok_or_else(err)?;
+    let (bus, slot) = rest.split_once(':').ok_or_else(err)?;
+    let parse = |s| u64::from_str_radix(s, 16).map_err(|_| err());
+    let (d, b, s, f) = (parse(domain)?, parse(bus)?, parse(slot)?, parse(function)?);
+    if d > 65535 || b > 255 || s > 31 || f > 7 || pci != format!("{d:04x}:{b:02x}:{s:02x}.{f:x}") {
+        return Err(err());
+    }
+    Ok((1 << 32) | (d << 16) | (b << 8) | (s << 3) | f)
+}
+
+fn pool_fd(pci: &str) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(format!("/dev/gcl-vgpu-{pci}"))
+}
+
+pub(super) fn pool(fault: Option<&str>) -> io::Result<()> {
+    let mut devices = Vec::new();
+    for item in std::fs::read_dir("/dev")? {
+        let name = item?.file_name();
+        if let Some(pci) = name.to_str().and_then(|n| n.strip_prefix("gcl-vgpu-")) {
+            endpoint_key(pci)?;
+            devices.push(pci.to_owned());
+        }
+    }
+    devices.sort();
+    require(!devices.is_empty(), "no pool endpoints")?;
+    let mut pages = Vec::new();
+    let mut instances = std::collections::HashSet::new();
+    for (worker, pci) in devices.iter().enumerate() {
+        let key = endpoint_key(pci)?;
+        let mut page = Object::attach(pool_fd(pci)?, key, 160, worker as u64)?;
+        require(instances.insert(page.last[3]), "duplicate incarnation")?;
+        page.upload(worker as u8)?;
+        require(page.last[13] == 161, "unexpected first page")?;
+        pages.push(page);
+    }
+    // All files are live at once, with the same token. Reject cross-device releases.
+    if pages.len() > 1 {
+        for i in 0..pages.len() {
+            let foreign = encode(pages[(i + 1) % pages.len()].release()?);
+            expect_errno("foreign pool lease", pages[i].fd.write(&foreign), 116)?;
+        }
+    }
+    if let Some(failed) = fault {
+        let index = devices
+            .iter()
+            .position(|pci| pci == failed)
+            .ok_or_else(|| io::Error::other("missing fault target"))?;
+        let mut victim = pages.remove(index);
+        let e = victim
+            .upload(99)
+            .err()
+            .ok_or_else(|| io::Error::other("timeout missing"))?;
+        require(e.raw_os_error() == Some(110), "unexpected device failure")?;
+        empty(&mut victim.fd)?;
+        drop(victim);
+        expect_errno(
+            "no early reuse",
+            pool_fd(failed)?.write(&encode(trace::hello())),
+            110,
+        )?;
+    }
+    let healthy = pages.len();
+    for mut page in pages {
+        page.upload(55)?;
+        let end = page.end()?;
+        require(end[12] == 166, "pool release fence")?;
+        page.confirm(end)?;
+    }
+    if let Some(pci) = fault {
+        println!("GCL_POOL_FAULT pci={pci} healthy={healthy} isolated=1");
+    } else {
+        super::dual::matrix(&devices)?;
+    }
+    Ok(())
 }
 
 pub(super) fn run(fault: bool) -> io::Result<()> {
@@ -230,6 +317,16 @@ pub(super) fn run(fault: bool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn keys_include_domain_bus_slot_and_function() {
+        assert_eq!(endpoint_key("0000:00:00.0").unwrap(), 1 << 32);
+        assert_eq!(endpoint_key("0001:02:03.4").unwrap(), 0x1_0001_021c);
+        assert_eq!(endpoint_key("ffff:ff:1f.7").unwrap(), 0x1_ffff_ffff);
+        for bad in ["0:00:00.0", "0000:01:20.0", "0000:01:00.8", "0000:01:00.0/"] {
+            assert!(endpoint_key(bad).is_err());
+        }
+    }
+
     #[test]
     fn client_header_matches_the_little_endian_wire() {
         let h = trace::welcome([1, 2, 3], 160);

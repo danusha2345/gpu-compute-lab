@@ -8,6 +8,7 @@ pub use calibration::{StreamPlan, StreamProfile, StreamTrial};
 mod commands;
 pub use commands::GpuTiming;
 mod device;
+pub(crate) use device::pci_vendors;
 mod memory;
 mod pipeline;
 pub use pipeline::{Pipeline, Ticket, WaitPolicy, WaitStats};

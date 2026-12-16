@@ -13,8 +13,7 @@ use gpu_compute_lab::{
 fn main() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
-        [cmd, target] if cmd == "queue" => scanner::run(target),
-        [cmd, mode, a, b] if cmd == "queue" && mode == "--pair" => scanner::pair(a, b),
+        [cmd, args @ ..] if cmd == "queue" => scanner::command(args),
         [cmd, pci] if cmd == "compare" => {
             probes::compare(&Adapter::select(pci, Some(Backend::Vulkan))?)
         }
@@ -26,9 +25,7 @@ fn main() -> Result<(), String> {
             mining::calibrate(&gpu, true)?;
             Ok(())
         }
-        [cmd, addresses @ ..]
-            if cmd == "multi" && !addresses.is_empty() && addresses.len() <= 16 =>
-        {
+        [cmd, addresses @ ..] if cmd == "multi" && !addresses.is_empty() => {
             let specs: Vec<_> = addresses.iter().map(|p| format!("vulkan@{p}")).collect();
             let adapters = scheduler::select(&specs)?;
             let devices = adapters
@@ -45,7 +42,7 @@ fn main() -> Result<(), String> {
             mining::verify(pool)
         }
         _ => Err(
-            "usage: pow [compare|switch] <PCI> | pow multi <PCI> ... | pow queue <PCI|--software> | pow queue --pair <PCI-A> <PCI-B>"
+            "usage: pow [compare|switch] <PCI> | pow multi <PCI> ... | pow queue <PCI|--software|--pair A B|--pool PCI...|--software-pool N>"
                 .into(),
         ),
     }

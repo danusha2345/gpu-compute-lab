@@ -57,10 +57,7 @@ impl Completion {
 impl Session {
     pub fn from_welcome(reply: Header, slot: u64) -> Result<Self> {
         let identity = [reply[2], reply[3], slot];
-        if !matches!(slot, 3 | 4)
-            || identity.contains(&0)
-            || reply != wire::welcome(identity, reply[12])
-        {
+        if identity.contains(&0) || reply != wire::welcome(identity, reply[12]) {
             return Err("bad V5 device identity".into());
         }
         Ok(Self {
@@ -171,6 +168,16 @@ mod guest;
 mod tests {
     use super::*;
     use crate::scheduler::JobEpoch;
+
+    #[test]
+    fn queue_identity_is_opaque_and_must_match_the_requested_endpoint() {
+        for key in [1, 3, 4, 7, 31, 0x1_0003_1121, u64::MAX] {
+            let ready = wire::welcome([1, 9, key], 160);
+            assert!(Session::from_welcome(ready, key).is_ok());
+            assert!(Session::from_welcome(ready, key ^ 1).is_err());
+        }
+        assert!(Session::from_welcome(wire::welcome([1, 9, 0], 160), 0).is_err());
+    }
 
     #[test]
     fn equal_fences_are_not_a_global_completion_id() {

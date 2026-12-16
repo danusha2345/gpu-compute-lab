@@ -143,6 +143,36 @@ fn unique(pcis: impl IntoIterator<Item = String>) -> Result<()> {
     Ok(())
 }
 
+fn check_pool_binding(pci: &[String], pin: &str, conflicting: bool) -> Result<()> {
+    if conflicting {
+        return Err("GCL_REQUIRE_POOL conflicts with a single GPU or pair binding".into());
+    }
+    unique(pci.iter().cloned())?;
+    let mut pinned = pin.split(',');
+    for addr in pci {
+        let requested = pinned.next().ok_or("missing GPU in GCL_REQUIRE_POOL")?;
+        identity::check_pin(requested, Some(addr))?;
+    }
+    if pinned.next().is_some() {
+        return Err("extra GPU in GCL_REQUIRE_POOL".into());
+    }
+    Ok(())
+}
+
+/// Explicit, ordered physical device selection for pool workloads. Do not
+/// infer additional adapters from vendor, local ordinal or display name.
+pub fn validate_pool_binding(pci: &[String]) -> Result<()> {
+    let pin = std::env::var("GCL_REQUIRE_POOL")
+        .map_err(|_| "set GCL_REQUIRE_POOL to the ordered comma-separated PCI list")?;
+    check_pool_binding(
+        pci,
+        &pin,
+        ["GCL_REQUIRE_PCI", "GCL_REQUIRE_PAIR"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some()),
+    )
+}
+
 /// Accept a list such as ["opencl@0000:01:00.0", "cuda@0000:21:00.0"].
 /// No wildcard, implicit extra GPU or process-wide environment change.
 pub fn select(specs: &[String]) -> Result<Vec<Adapter>> {
@@ -159,6 +189,10 @@ pub fn select(specs: &[String]) -> Result<Vec<Adapter>> {
         parsed.push((identity::canonical_pci(pci)?, api));
     }
     unique(parsed.iter().map(|(pci, _)| pci.clone()))?;
+    if std::env::var_os("GCL_REQUIRE_POOL").is_some() {
+        let addresses: Vec<_> = parsed.iter().map(|(pci, _)| pci.clone()).collect();
+        validate_pool_binding(&addresses)?;
+    }
     for (pci, _) in &parsed {
         identity::require_pci(Some(pci))?;
     }

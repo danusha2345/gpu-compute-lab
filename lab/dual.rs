@@ -1,4 +1,4 @@
-//! Two guest display queues. The protocol copies between guest pages.
+//! Guest display queues. The protocol copies between guest pages.
 //! Visible pixels are independently checked by the host before each ACK.
 use super::{EBUSY, EINVAL, PAGE_BYTES, REPLY_BYTES, checksum, empty, expect_errno};
 use std::{
@@ -208,6 +208,48 @@ impl Display {
         self.page = expected;
         Ok(())
     }
+}
+
+/// Hold all endpoints open. Map and revoke one directed edge at a time.
+/// The transport copies guest RAM between distinct device backings.
+pub(super) fn matrix(devices: &[String]) -> io::Result<()> {
+    let mut screens = Vec::new();
+    for pci in devices {
+        screens.push(Display::open(&format!("/dev/gcl-vgpu-{pci}"), 166, 0)?);
+    }
+    let mut edges = 0usize;
+    for i in 0..screens.len() {
+        // Rewrite the source before each fan-out so copies always change the destination.
+        screens[i].update(Some((i % 255 + 1) as u32))?;
+        for j in 0..screens.len() {
+            if i == j {
+                continue;
+            }
+            let [src, dst] = screens
+                .get_disjoint_mut([i, j])
+                .map_err(|_| io::Error::other("aliased devices"))?;
+            let key = dst.map(src, 0, FULL)?;
+            dst.copy(src, key, 0, FULL, false)?;
+            dst.revoke(key)?;
+            let stale = dst.request(CPY, src, key, 0, FULL);
+            dst.reject("revoked matrix edge", stale, ESTALE)?;
+            println!(
+                "GCL_POOL_EDGE src={} dst={} bytes={FULL} revoked=1",
+                devices[i], devices[j]
+            );
+            edges += 1;
+        }
+    }
+    let n = screens.len();
+    for (pci, mut screen) in devices.iter().zip(screens) {
+        screen.update(None)?;
+        if screen.fence != 176 + 2 * (n as u64 - 1) {
+            return Err(io::Error::other("wrong final fence"));
+        }
+        println!("GCL_POOL_DEVICE pci={pci} last={} inflight=0", screen.fence);
+    }
+    println!("GCL_POOL_OK devices={n} edges={edges} transport=guest_ram");
+    Ok(())
 }
 
 fn boundaries(mut a: Display, b: &mut Display) -> io::Result<Display> {

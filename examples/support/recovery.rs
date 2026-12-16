@@ -16,7 +16,7 @@ pub(super) struct Answer {
 
 enum Command {
     Install([u8; 76], bool),
-    Submit(Vec<Claim>),
+    Submit([u8; 76], Vec<Claim>),
     Read { lose_last: bool },
 }
 
@@ -42,7 +42,7 @@ fn submit(p: &mut Pipeline, worker: usize, claims: Vec<Claim>) -> Result<Vec<(Cl
         if claim.worker() != worker {
             return Err("foreign recovery assignment".into());
         }
-        let input = mining::bases(base(claim.index())?, PACK, mining::COUNT);
+        let input = mining::bases(base(claim.index()), PACK, mining::COUNT);
         let t = p.submit(&[input], 1)?.ok_or("unexpected backpressure")?;
         pending.push((claim, t));
     }
@@ -90,6 +90,7 @@ fn serve(
     responses: &mpsc::Sender<Reply>,
 ) -> Result<()> {
     let mut pipe = None;
+    let mut loaded = None;
     let mut pending = Vec::new();
     while let Ok(request) = requests.recv() {
         let mut answers = Vec::new();
@@ -105,9 +106,15 @@ fn serve(
                 pipe.as_mut()
                     .ok_or("no pipeline")?
                     .set_table(&mining::job(&header, PACK, false))?;
+                loaded = Some(header);
             }
-            Command::Submit(claims) => {
-                pending = submit(pipe.as_mut().ok_or("install a job first")?, id, claims)?;
+            Command::Submit(header, claims) => {
+                let p = pipe.as_mut().ok_or("install a job first")?;
+                if loaded != Some(header) {
+                    p.set_table(&mining::job(&header, PACK, false))?;
+                    loaded = Some(header);
+                }
+                pending = submit(p, id, claims)?;
             }
             Command::Read { lose_last } => {
                 answers = read(
@@ -167,8 +174,9 @@ impl Worker {
     pub fn install(&self, header: [u8; 76], reopen: bool) -> Result<()> {
         self.ask(Command::Install(header, reopen)).map(|_| ())
     }
-    pub fn issue(&self, claims: &[Claim]) -> Result<()> {
-        self.ask(Command::Submit(claims.to_vec())).map(|_| ())
+    pub fn issue(&self, header: [u8; 76], claims: &[Claim]) -> Result<()> {
+        self.ask(Command::Submit(header, claims.to_vec()))
+            .map(|_| ())
     }
     pub fn collect(&self, lose_last: bool) -> Reply {
         self.ask(Command::Read { lose_last })

@@ -32,7 +32,7 @@ impl Pipeline {
         Ok(epoch.publish_if_current(|| jobs))
     }
 
-    fn stream(
+    pub(crate) fn stream(
         &mut self,
         jobs: &mut [Vec<u32>],
         steps: u32,

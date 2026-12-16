@@ -3,6 +3,8 @@
 //! No OpenCL or CUDA dependency. The OS Vulkan driver owns the physical ring.
 mod arena;
 pub use arena::{Arena, ReuseStats};
+mod calibration;
+pub use calibration::{StreamPlan, StreamProfile, StreamTrial};
 mod commands;
 mod device;
 mod memory;
@@ -105,6 +107,12 @@ pub struct Queue {
 }
 
 impl Queue {
+    /// Built-in shader on a CPU Vulkan ICD only. A physical PCI pin rejects
+    /// this path, including when a hardware device is also present.
+    pub fn software(words: usize) -> Result<Self> {
+        Self::build(Context::software()?, words)
+    }
+
     pub(crate) fn pinned(index: usize, pci: &str, words: usize) -> Result<Self> {
         Self::build(Context::open(index, pci)?, words)
     }

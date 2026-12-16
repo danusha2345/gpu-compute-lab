@@ -17,6 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod adaptive;
+use adaptive::{Feedback, WorkerQueue};
 pub mod diagnostic;
 #[cfg(test)]
 mod tests;
@@ -64,7 +66,8 @@ pub struct Completion {
     /// Index into Pool::devices(), independent of the CUDA/OpenCL ordinal.
     pub worker: usize,
     /// Original index of this call's first job. All jobs in the same
-    /// submission share this index and the full host timing interval.
+    /// host call share this index and the full timing interval. A stream
+    /// worker may submit several GPU batches during one call.
     pub call_start: usize,
     /// Host interval of the complete queue call, including transfers.
     pub started: Instant,
@@ -167,6 +170,7 @@ enum Event {
     Done {
         index: usize,
         worker: usize,
+        steps: u32,
         data: Payload,
         started: Instant,
         finished: Instant,
@@ -239,6 +243,9 @@ pub struct Pool {
     next: usize,
     can_batch: Vec<bool>,
     limits: Vec<usize>,
+    feedback: Vec<Option<Feedback>>,
+    profile_steps: Option<u32>,
+    managed: bool,
     tx: Vec<SyncSender<Work>>,
     events: Receiver<Event>,
     threads: Vec<JoinHandle<()>>,
@@ -347,6 +354,9 @@ impl Pool {
     /// does not advertise native batching always receives one job at a time.
     /// Validate all limits before changing the pool's active configuration.
     pub fn set_batch_limits(&mut self, limits: &[usize]) -> Result<()> {
+        if self.managed {
+            return Err("streaming pools manage their own per-device limits".into());
+        }
         if self.tx.is_empty() {
             return Err("GPU pool closed".into());
         }
@@ -370,9 +380,16 @@ impl Pool {
     /// thread and must confirm each physical identity before returning.
     /// No queue or GPU handle crosses threads. All devices must implement
     /// exactly the same computation for one job.
-    pub fn build<F>(mut devices: Vec<Device>, words: usize, create: F) -> Result<Self>
+    pub fn build<F>(devices: Vec<Device>, words: usize, create: F) -> Result<Self>
     where
         F: Fn(usize) -> Result<Box<dyn ComputeQueue>> + Send + Sync + 'static,
+    {
+        Self::build_workers(devices, words, move |i| create(i).map(WorkerQueue::Direct))
+    }
+
+    fn build_workers<F>(mut devices: Vec<Device>, words: usize, create: F) -> Result<Self>
+    where
+        F: Fn(usize) -> Result<WorkerQueue> + Send + Sync + 'static,
     {
         if devices.is_empty() {
             return Err("select at least one GPU".into());
@@ -394,6 +411,9 @@ impl Pool {
         let mut pool = Self {
             can_batch: vec![false; devices.len()],
             limits: vec![1; devices.len()],
+            feedback: vec![None; devices.len()],
+            profile_steps: None,
+            managed: false,
             devices,
             words,
             next: 0,
@@ -431,23 +451,28 @@ impl Pool {
                             if stop.load(Ordering::Acquire) {
                                 break;
                             }
-                            if epoch.is_some_and(|e| !e.is_current()) {
+                            if epoch.as_ref().is_some_and(|e| !e.is_current()) {
                                 if ready.send(Event::Skipped(index, worker)).is_err() {
                                     break;
                                 }
                                 continue;
                             }
                             let started = Instant::now();
-                            match &mut data {
-                                Payload::One(job) => queue.execute(job, steps),
-                                Payload::Many(jobs) => queue.execute_batch(jobs, steps),
+                            let complete = queue
+                                .run(&mut data, steps, epoch.as_ref())
+                                .map_err(|e| format!("job {index}: {e}"))?;
+                            if !complete {
+                                if ready.send(Event::Skipped(index, worker)).is_err() {
+                                    break;
+                                }
+                                continue;
                             }
-                            .map_err(|e| format!("job {index}: {e}"))?;
                             let finished = Instant::now();
                             if ready
                                 .send(Event::Done {
                                     index,
                                     worker,
+                                    steps,
                                     data,
                                     started,
                                     finished,
@@ -539,15 +564,19 @@ impl Pool {
         let mut send = |worker: usize,
                         capacity: usize,
                         reserve: usize,
+                        limit: usize,
                         slots: &mut [Option<(usize, usize)>]|
          -> Result<usize> {
             if self.stopping.load(Ordering::Acquire) || epoch.is_some_and(|e| !e.is_current()) {
                 return Ok(0);
             }
             let index = count - todo.len();
-            if let Some((data, steps)) =
-                take_payload(&mut todo, self.limits[worker], capacity, reserve)
-            {
+            // A measured plan applies only to the calibrated workload.
+            let limit = match (self.profile_steps, todo.as_slice().first()) {
+                (Some(steps), Some(job)) if steps != job.steps => 1,
+                _ => limit,
+            };
+            if let Some((data, steps)) = take_payload(&mut todo, limit, capacity, reserve) {
                 let end = count - todo.len();
                 if slots[worker].replace((index, end)).is_some() {
                     return Err("worker already occupied".into());
@@ -571,7 +600,13 @@ impl Pool {
         let mut capacity = (0..first).map(|i| self.limits[(self.next + i) % n]).sum();
         for i in 0..first {
             let worker = (self.next + i) % n;
-            pending += send(worker, capacity, first - i - 1, &mut slots)?;
+            pending += send(
+                worker,
+                capacity,
+                first - i - 1,
+                self.limits[worker],
+                &mut slots,
+            )?;
             capacity -= self.limits[worker];
         }
         self.next = (self.next + pending) % n;
@@ -580,10 +615,11 @@ impl Pool {
                 Event::Done {
                     index,
                     worker,
+                    steps,
                     data,
                     started,
                     finished,
-                } => (index, worker, Some((data, started, finished))),
+                } => (index, worker, Some((data, steps, started, finished))),
                 Event::Skipped(index, worker) => (index, worker, None),
                 _ => return Err("unexpected worker readiness".into()),
             };
@@ -599,10 +635,15 @@ impl Pool {
             {
                 return Err("mismatched or duplicate queue completion".into());
             }
-            if let Some((mut data, started, finished)) = done {
+            if let Some((mut data, steps, started, finished)) = done {
                 let jobs = data.jobs();
                 if jobs.len() != end - index || jobs.iter().any(|j| j.len() != self.words) {
                     return Err("queue returned an invalid batch shape".into());
+                }
+                if let Some(policy) = self.feedback[worker].as_mut()
+                    && self.profile_steps == Some(steps)
+                {
+                    policy.observe(&mut self.limits[worker], jobs.len(), finished - started);
                 }
                 for (slot, job) in results[index..end].iter_mut().zip(jobs) {
                     *slot = Some(Completion {
@@ -614,7 +655,7 @@ impl Pool {
                     });
                 }
             }
-            pending += send(worker, 0, 0, &mut slots)?;
+            pending += send(worker, 0, 0, self.limits[worker], &mut slots)?;
         }
         if epoch.is_some_and(|e| !e.is_current()) {
             return Ok(None);

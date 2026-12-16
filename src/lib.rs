@@ -2,12 +2,16 @@
 //! The standalone Linux PCI module is deliberately not part of this path.
 #[cfg(not(target_pointer_width = "64"))]
 compile_error!("Only 64-bit hosts are supported");
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod amdgpu;
 pub mod cuda;
 pub mod driver;
 mod identity;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod nouveau;
 pub mod opencl;
+pub mod pipe;
+pub mod scheduler;
 mod transfer;
 
 /// One upload, ordered in-place dispatches, one completed readback.

@@ -1,0 +1,361 @@
+//! One persistent queue per physical GPU, created and dropped on its own
+//! thread. Only owned jobs and completion records cross thread boundaries.
+use crate::{
+    ComputeQueue,
+    driver::{Adapter, Backend, Program},
+    identity,
+};
+use std::{
+    collections::HashSet,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+pub mod diagnostic;
+#[cfg(test)]
+mod tests;
+
+type Result<T> = std::result::Result<T, String>;
+
+#[derive(Debug)]
+pub struct Job {
+    pub data: Vec<u32>,
+    pub steps: u32,
+}
+
+#[derive(Debug)]
+pub struct Completion {
+    pub data: Vec<u32>,
+    /// Index into Pool::devices(), independent of the CUDA/OpenCL ordinal.
+    pub worker: usize,
+    /// Host interval of the complete queue call, including transfers.
+    pub started: Instant,
+    pub finished: Instant,
+}
+
+#[derive(Debug)]
+pub struct Batch {
+    /// One result per input, in the original order.
+    pub jobs: Vec<Completion>,
+    pub elapsed: Duration,
+}
+
+impl Batch {
+    /// Overlap of host API calls. This is not a measurement of GPU occupancy.
+    pub fn peak_host_calls(&self) -> usize {
+        let mut edges = Vec::with_capacity(self.jobs.len() * 2);
+        for job in &self.jobs {
+            if job.started < job.finished {
+                edges.extend([(job.started, 1i64), (job.finished, -1)]);
+            }
+        }
+        edges.sort_unstable(); // A finish comes before a simultaneous start.
+        let mut now = 0;
+        let mut peak = 0;
+        for (_, delta) in edges {
+            now += delta;
+            peak = peak.max(now);
+        }
+        peak as usize
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Device {
+    /// One stable label per machine. PCI addresses are unique within a node.
+    pub node: String,
+    pub pci: String,
+    pub backend: Backend,
+}
+
+/// Reject duplicate physical addresses even if selected via different APIs.
+fn unique(pcis: impl IntoIterator<Item = String>) -> Result<()> {
+    let mut seen = HashSet::new();
+    for addr in pcis {
+        let canonical = identity::canonical_pci(&addr)?;
+        if !seen.insert(canonical.clone()) {
+            return Err(format!("duplicate physical GPU {canonical}"));
+        }
+    }
+    if seen.is_empty() {
+        return Err("select at least one GPU".into());
+    }
+    Ok(())
+}
+
+/// Accept a list such as ["opencl@0000:01:00.0", "cuda@0000:21:00.0"].
+/// No wildcard, implicit extra GPU or process-wide environment change.
+pub fn select(specs: &[String]) -> Result<Vec<Adapter>> {
+    let mut parsed = Vec::new();
+    for spec in specs {
+        let (mode, pci) = spec.split_once('@').unwrap_or(("auto", spec));
+        let api = match mode {
+            "auto" => None,
+            "opencl" => Some(Backend::OpenCl),
+            "cuda" => Some(Backend::Cuda),
+            _ => return Err(format!("unknown backend {mode}")),
+        };
+        parsed.push((identity::canonical_pci(pci)?, api));
+    }
+    unique(parsed.iter().map(|(pci, _)| pci.clone()))?;
+    for (pci, _) in &parsed {
+        identity::require_pci(Some(pci))?;
+    }
+    parsed
+        .into_iter()
+        .map(|(pci, api)| Adapter::select(&pci, api))
+        .collect()
+}
+
+enum Event {
+    Ready,
+    Done(usize, Completion),
+    Failed(String),
+}
+
+pub struct Pool {
+    devices: Vec<Device>,
+    words: usize,
+    next: usize,
+    tx: Vec<SyncSender<(usize, Job)>>,
+    events: Receiver<Event>,
+    threads: Vec<JoinHandle<()>>,
+    stopping: Arc<AtomicBool>,
+}
+
+fn devices(adapters: &[Adapter]) -> Vec<Device> {
+    adapters
+        .iter()
+        .map(|a| Device {
+            node: "local".into(),
+            pci: a.pci().to_owned(),
+            backend: a.backend(),
+        })
+        .collect()
+}
+
+impl Pool {
+    pub fn new(adapters: Vec<Adapter>, words: usize) -> Result<Self> {
+        Self::build(devices(&adapters), words, move |i| adapters[i].queue(words))
+    }
+
+    /// Build the supplied program once per selected adapter.
+    ///
+    /// # Safety
+    /// The program must satisfy Adapter::queue_with_program's kernel ABI,
+    /// memory safety and termination requirements for every selected API.
+    pub unsafe fn with_program(
+        adapters: Vec<Adapter>,
+        words: usize,
+        program: Program<'_>,
+    ) -> Result<Self> {
+        let source = program.opencl.to_owned();
+        let ptx = program.ptx.map(|p| p.to_owned());
+        Self::build(devices(&adapters), words, move |i| {
+            let p = Program {
+                opencl: &source,
+                ptx: ptx.as_deref(),
+            };
+            // SAFETY: validated by the caller. Code storage lives until compilation returns.
+            unsafe { adapters[i].queue_with_program(words, p) }
+        })
+    }
+    pub fn devices(&self) -> &[Device] {
+        &self.devices
+    }
+
+    /// For application-supplied transports. The factory runs on the owning
+    /// thread and must confirm each physical identity before returning.
+    /// No queue or GPU handle crosses threads. All devices must implement
+    /// exactly the same computation for one job.
+    pub fn build<F>(mut devices: Vec<Device>, words: usize, create: F) -> Result<Self>
+    where
+        F: Fn(usize) -> Result<Box<dyn ComputeQueue>> + Send + Sync + 'static,
+    {
+        if devices.is_empty() {
+            return Err("select at least one GPU".into());
+        }
+        let mut seen = HashSet::new();
+        for d in &mut devices {
+            if d.node.trim().is_empty() || d.node.trim() != d.node {
+                return Err("invalid node name".into());
+            }
+            d.pci = identity::canonical_pci(&d.pci)?;
+            if !seen.insert((d.node.to_ascii_lowercase(), d.pci.clone())) {
+                return Err(format!("duplicate physical GPU {} {}", d.node, d.pci));
+            }
+        }
+        if !(1..=16_777_216).contains(&words) {
+            return Err("invalid queue word count".into());
+        }
+        let (responses, events) = mpsc::channel();
+        let mut pool = Self {
+            devices,
+            words,
+            next: 0,
+            tx: Vec::new(),
+            events,
+            threads: Vec::new(),
+            stopping: Arc::new(AtomicBool::new(false)),
+        };
+        let factory = Arc::new(create);
+        for (worker, device) in pool.devices.iter().enumerate() {
+            let (tx, rx) = mpsc::sync_channel::<(usize, Job)>(1);
+            let ready = responses.clone();
+            let factory = Arc::clone(&factory);
+            let stop = Arc::clone(&pool.stopping);
+            let pci = format!("{} {}", device.node, device.pci);
+            let handle = thread::Builder::new()
+                .name(format!("gpu-{pci}"))
+                .spawn(move || {
+                    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<()> {
+                        let mut queue = factory(worker)?;
+                        drop(factory);
+                        if ready.send(Event::Ready).is_err() {
+                            return Ok(());
+                        }
+                        while let Ok((index, mut job)) = rx.recv() {
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let started = Instant::now();
+                            queue
+                                .execute(&mut job.data, job.steps)
+                                .map_err(|e| format!("job {index}: {e}"))?;
+                            let finished = Instant::now();
+                            let result = Completion {
+                                data: job.data,
+                                worker,
+                                started,
+                                finished,
+                            };
+                            if ready.send(Event::Done(index, result)).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(())
+                    }));
+                    let failure = match outcome {
+                        Ok(Ok(())) => return,
+                        Ok(Err(e)) => e,
+                        Err(_) => "queue worker panicked".into(),
+                    };
+                    stop.store(true, Ordering::Release);
+                    let _ = ready.send(Event::Failed(format!("PCI {pci}: {failure}")));
+                })
+                .map_err(|e| format!("creating queue thread: {e}"))?;
+            pool.tx.push(tx);
+            pool.threads.push(handle);
+        }
+        drop(responses);
+        // Do not submit any work until every context and program is ready.
+        for _ in 0..pool.devices.len() {
+            match pool.receive()? {
+                Event::Ready => {}
+                _ => return Err("early completion during initialization".into()),
+            }
+        }
+        Ok(pool)
+    }
+    fn receive(&self) -> Result<Event> {
+        match self.events.recv() {
+            Ok(Event::Failed(e)) => Err(e),
+            Ok(event) => Ok(event),
+            Err(_) => Err("all GPU workers disconnected".into()),
+        }
+    }
+
+    /// Validate the entire batch before dispatch. At most one outstanding
+    /// job per device. Faster workers pull more jobs as they finish. Failed
+    /// execution shuts the pool down without retrying or returning partial data.
+    pub fn execute(&mut self, jobs: Vec<Job>) -> Result<Batch> {
+        if self.tx.is_empty() {
+            return Err("GPU pool closed".into());
+        }
+        if jobs.is_empty() {
+            return Err("empty batch".into());
+        }
+        for (index, j) in jobs.iter().enumerate() {
+            if j.data.len() != self.words || !(1..=4096).contains(&j.steps) {
+                return Err(format!(
+                    "job {index}: expected {} words and 1..=4096 steps",
+                    self.words
+                ));
+            }
+        }
+        let outcome = self.dispatch(jobs);
+        if outcome.is_err() {
+            self.shutdown();
+        }
+        outcome
+    }
+
+    fn dispatch(&mut self, jobs: Vec<Job>) -> Result<Batch> {
+        let start = Instant::now();
+        let count = jobs.len();
+        let mut todo = jobs.into_iter().enumerate();
+        let mut slots = vec![None; self.tx.len()];
+        let mut results: Vec<Option<Completion>> = (0..count).map(|_| None).collect();
+        let mut send = |worker: usize, slots: &mut [Option<usize>]| -> Result<()> {
+            if self.stopping.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if let Some((index, job)) = todo.next() {
+                if slots[worker].replace(index).is_some() {
+                    return Err("worker already occupied".into());
+                }
+                self.tx[worker]
+                    .send((index, job))
+                    .map_err(|_| format!("worker {worker} disconnected"))?;
+            }
+            Ok(())
+        };
+        // Rotate short batches instead of always starting on the first GPU.
+        let n = self.tx.len();
+        for i in 0..count.min(n) {
+            send((self.next + i) % n, &mut slots)?;
+        }
+        self.next = (self.next + count.min(n)) % n;
+        for _ in 0..count {
+            let Event::Done(index, done) = self.receive()? else {
+                return Err("unexpected worker readiness".into());
+            };
+            let worker = done.worker;
+            if index >= count
+                || worker >= n
+                || slots[worker].take() != Some(index)
+                || results[index].is_some()
+            {
+                return Err("mismatched or duplicate queue completion".into());
+            }
+            results[index] = Some(done);
+            send(worker, &mut slots)?;
+        }
+        Ok(Batch {
+            jobs: results
+                .into_iter()
+                .collect::<Option<_>>()
+                .ok_or("incomplete batch")?,
+            elapsed: start.elapsed(),
+        })
+    }
+    fn shutdown(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        self.tx.clear();
+        for worker in self.threads.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}

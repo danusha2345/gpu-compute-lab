@@ -1,8 +1,10 @@
 //! The same application, input and CPU reference on all supported GPU vendors.
-//! Run with an explicit PCI address, optionally followed by opencl or cuda.
+//! Run with one PCI address or a comma-separated list, optionally followed by opencl or cuda.
 use gpu_compute_lab::{
-    driver::{Adapter, Backend, Program},
-    input, validate,
+    driver::Program,
+    input,
+    scheduler::{self, Job, Pool},
+    validate,
 };
 
 const WORK: Program<'static> = Program {
@@ -47,39 +49,59 @@ const WORK: Program<'static> = Program {
 fn main() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let pci = args.next().ok_or("expected PCI address")?;
-    let api = match args.next().as_deref() {
-        None | Some("auto") => None,
-        Some("opencl") => Some(Backend::OpenCl),
-        Some("cuda") => Some(Backend::Cuda),
-        _ => return Err("expected auto, opencl or cuda".into()),
-    };
+    let api = args.next();
     if args.next().is_some() {
         return Err("too many arguments".into());
     }
-    let adapter = Adapter::select(&pci, api)?;
+    let specs: Vec<_> = pci
+        .split(',')
+        .map(|addr| match &api {
+            Some(mode) => format!("{mode}@{addr}"),
+            None => addr.to_owned(),
+        })
+        .collect();
+    let adapters = scheduler::select(&specs)?;
+    if adapters.len() > 3 {
+        return Err("this example provides only three independent jobs".into());
+    }
     const N: usize = 65537;
     // SAFETY: both embedded kernels use one word per thread. The PTX kernel
     // checks the tail explicitly. OpenCL dispatches precisely N work items.
-    let mut queue = unsafe { adapter.queue_with_program(N, WORK)? };
+    let mut pool = unsafe { Pool::with_program(adapters, N, WORK)? };
+    let steps = [1, 3, 17];
+    let batch = pool.execute(
+        steps
+            .map(|steps| Job {
+                data: input(N, steps),
+                steps,
+            })
+            .into(),
+    )?;
     let mut checksum = 0u64;
-    for steps in [1, 3, 17] {
-        let mut got = input(N, steps);
-        let mut expected = got.clone();
+    for (steps, record) in steps.into_iter().zip(batch.jobs) {
+        let mut expected = input(N, steps);
         for (i, x) in expected.iter_mut().enumerate() {
             for _ in 0..steps {
                 *x = (*x ^ i as u32).rotate_left(9).wrapping_add(0x61c88647);
             }
         }
-        queue.execute(&mut got, steps)?;
-        validate(&got, &expected)?;
-        for x in got {
+        validate(&record.data, &expected)?;
+        for x in record.data {
             checksum = checksum.rotate_left(7) ^ u64::from(x);
         }
     }
     println!(
         "PASS portable pci={} backend={} words={} checksum={checksum:016x}",
-        adapter.pci(),
-        adapter.backend().name(),
+        pool.devices()
+            .iter()
+            .map(|d| d.pci.as_str())
+            .collect::<Vec<_>>()
+            .join(","),
+        pool.devices()
+            .iter()
+            .map(|d| d.backend.name())
+            .collect::<Vec<_>>()
+            .join(","),
         3 * N
     );
     Ok(())

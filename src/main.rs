@@ -115,8 +115,16 @@ fn number<T: std::str::FromStr>(s: &str) -> Result<T, String> {
     s.parse().map_err(|_| format!("invalid number: {s}"))
 }
 
+fn multi(specs: &[String]) -> Result<(), String> {
+    use gpu_compute_lab::scheduler::{self, Pool, diagnostic};
+    let pool = Pool::new(scheduler::select(specs)?, diagnostic::WORDS)?;
+    diagnostic::verify(pool)?.print("multi");
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     match args {
+        [cmd, specs @ ..] if cmd == "multi" => multi(specs),
         [cmd, pci] | [cmd, pci, _] if cmd == "universal" => {
             use gpu_compute_lab::driver::{Adapter, Backend};
             let preference = match args.get(2).map(String::as_str) {
@@ -129,16 +137,25 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("PASS universal {}", device.smoke()?);
             Ok(())
         }
-        [cmd, pci] if matches!(cmd.as_str(), "nouveau-probe" | "nouveau-copy") => {
+        [cmd, pci]
+            if matches!(
+                cmd.as_str(),
+                "nouveau-probe" | "nouveau-copy" | "amd-probe" | "amd-copy"
+            ) =>
+        {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             {
-                let report = gpu_compute_lab::nouveau::run(pci, cmd == "nouveau-copy")?;
+                let report = if cmd.starts_with("amd-") {
+                    gpu_compute_lab::amdgpu::run(pci, cmd == "amd-copy")?
+                } else {
+                    gpu_compute_lab::nouveau::run(pci, cmd == "nouveau-copy")?
+                };
                 println!("PASS {cmd} {report}");
                 Ok(())
             }
             #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
             Err(format!(
-                "{cmd} {pci} requires native x86_64 Linux and a nouveau render node"
+                "{cmd} {pci} requires native x86_64 Linux and the matching DRM render node"
             ))
         }
         [cmd] if cmd == "list" => list(),
@@ -178,7 +195,10 @@ fn main() -> ExitCode {
             eprintln!("ERROR: {e}");
             if e == USAGE {
                 eprintln!("gcl universal <pci-address> [auto|opencl|cuda]");
-                eprintln!("Linux x86_64: gcl <nouveau-probe|nouveau-copy> <pci-address>");
+                eprintln!("gcl multi [auto@|opencl@|cuda@]<pci-address> ...");
+                eprintln!(
+                    "Linux x86_64: gcl <nouveau-probe|nouveau-copy|amd-probe|amd-copy> <pci-address>"
+                );
             }
             ExitCode::FAILURE
         }

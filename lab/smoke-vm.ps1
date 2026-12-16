@@ -35,6 +35,9 @@ try {
         $log -notmatch '(?m)^GCL_DEFAULT_UNBOUND_OK\r?$' -or
         $log -notmatch "(?m)^GCL_MODULE $moduleHash  /gcl_pci\.ko\r?$" -or
         $log -notmatch "(?m)^GCL_TESTS $testsHash  /gcl-tests\r?$" -or
+        $log -notmatch '(?m)^test amdgpu::tests::requires_complete_waves_and_successful_teardown \.\.\. ok\r?$' -or
+        $log -notmatch '(?m)^test scheduler::tests::dynamic_refill_preserves_order_across_slow_and_fast_workers \.\.\. ok\r?$' -or
+        $log -notmatch '(?m)^test pipe::tests::transcript_roundtrip_and_request_cap \.\.\. ok\r?$' -or
         $log -notmatch '(?m)^test nouveau::tests::mmap_roundtrip_decodes_all_packets_and_checks_rollover \.\.\. ok\r?$' -or
         $log -notmatch '(?m)^GCL_NOUVEAU_MEMFD_OK\r?$' -or
         $log -notmatch '(?m)^GCL_CONFLICT_REJECTED\r?$' -or

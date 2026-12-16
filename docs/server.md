@@ -8,9 +8,12 @@
 Set-Location E:\gpu-compute-lab
 $env:Path = "$HOME\.cargo\bin;" + $env:Path
 cargo test --locked --offline
+cargo test --locked --offline --example paired
 cargo build --release --locked --offline --bins --examples
 .\target\release\gcl.exe list
 ```
+
+Для работы с несколькими GPU см. [команды и результаты проверок](scheduler-amd.md). Журналы на EPYC находятся в `results` под именами `scheduler-tests.log`, `scheduler-oracles.log`, `vm-scheduler.log`, `amd-scheduler.log`, `multi-*.log` и `paired-*.log`. В гостевой ВМ сценарий требует подтверждения тестов планировщика, протокола и модели AMD. Доступ к физическим GPU для этого не нужен.
 
 Тесты live_cuda и сравнение с внешними векторами nv_oracle и mmu_oracle по умолчанию пропущены. Команда list отдельно перечисляет адаптеры CUDA и OpenCL. Совпадение индексов не гарантируется. Windows-путь CUDA проверяет LUID и адрес через D3DKMT. Обычный Linux-путь сверяет vendor и привязку к nvidia через sysfs. Для TCC и WSL этот вариант проверки CUDA не предназначен.
 

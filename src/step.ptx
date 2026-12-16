@@ -1,0 +1,25 @@
+.version 6.0
+.target sm_50
+.address_size 64
+
+.visible .entry step(.param .u64 data, .param .u32 n)
+{
+    .reg .pred done;
+    .reg .b32 idx, width, block, count, x;
+    .reg .b64 ptr, offset;
+    ld.param.u64 ptr, [data];
+    ld.param.u32 count, [n];
+    mov.u32 idx, %tid.x;
+    mov.u32 width, %ntid.x;
+    mov.u32 block, %ctaid.x;
+    mad.lo.u32 idx, block, width, idx;
+    setp.ge.u32 done, idx, count;
+    @done ret;
+    mul.wide.u32 offset, idx, 4;
+    add.u64 ptr, ptr, offset;
+    ld.global.u32 x, [ptr];
+    mad.lo.u32 x, x, 1664525, 1013904223;
+    xor.b32 x, x, idx;
+    st.global.u32 [ptr], x;
+    ret;
+}

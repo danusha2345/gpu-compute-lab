@@ -1,0 +1,151 @@
+#requires -Version 5.1
+param(
+    [Parameter(Mandatory)]
+    [ValidatePattern('\A(?:0000)?[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[01][0-9a-fA-F]\.[0-7]\z')]
+    [string] $Pci
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+$gcl = (Resolve-Path -LiteralPath (Join-Path $root 'target\release\gcl.exe')).Path
+$smi = (Get-Command nvidia-smi.exe -CommandType Application | Select-Object -First 1).Source
+$bdf = $Pci.Substring($Pci.Length - 12).ToLowerInvariant()
+$smiId = "0000$bdf"
+$run = 'gpu-{0}-{1}' -f [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ'), [guid]::NewGuid().ToString('N')
+$folder = New-Item -ItemType Directory -Path (Join-Path $root "results\$run")
+$inv = [Globalization.CultureInfo]::InvariantCulture
+Write-Host "Evidence directory: $($folder.FullName)"
+
+function Invoke-GpuTool([string]$Label, [string]$Tool, [string]$Arguments, [int]$Seconds = 15) {
+    $base = Join-Path $folder.FullName $Label
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo.FileName = $Tool
+    $p.StartInfo.Arguments = $Arguments
+    $p.StartInfo.WorkingDirectory = $root
+    $p.StartInfo.UseShellExecute = $false
+    $p.StartInfo.CreateNoWindow = $true
+    $p.StartInfo.RedirectStandardOutput = $true
+    $p.StartInfo.RedirectStandardError = $true
+    # Recheck the address inside the child, even if driver enumeration changes.
+    $p.StartInfo.EnvironmentVariables['GCL_REQUIRE_PCI'] = $bdf
+    try {
+        if (-not $p.Start()) { throw "Cannot start $Tool" }
+        $out = $p.StandardOutput.ReadToEndAsync()
+        $err = $p.StandardError.ReadToEndAsync()
+        $done = $p.WaitForExit(1000 * $Seconds)
+        if (-not $done) {
+            $p.Kill()
+            if (-not $p.WaitForExit(5000)) { throw "$Label timed out and did not exit" }
+        }
+        $stdout = $out.GetAwaiter().GetResult()
+        $stderr = $err.GetAwaiter().GetResult()
+        [IO.File]::WriteAllText("$base.stdout", $stdout)
+        [IO.File]::WriteAllText("$base.stderr", $stderr)
+        "{0:o} {1} {2} {3} exit={4} timed_out={5}" -f [DateTime]::UtcNow, $Label, $Tool, $Arguments, $p.ExitCode, (!$done) |
+            Add-Content -Path (Join-Path $folder.FullName 'commands.txt') -Encoding UTF8
+        if (-not $done) { throw "$Label timed out after $Seconds seconds" }
+        if ($p.ExitCode -ne 0) { throw "$Label failed ($($p.ExitCode)): $stderr $stdout" }
+        return [pscustomobject]@{ stdout = $stdout; stderr = $stderr }
+    } finally {
+        $p.Dispose()
+    }
+}
+
+function Assert-GpuIdle([string]$Label) {
+    $query = "--id=$smiId --format=csv,noheader,nounits"
+    $gpu = Invoke-GpuTool "$Label-idle" $smi "$query --query-gpu=pci.bus_id,utilization.gpu,memory.used,driver_version,uuid"
+    $pattern = '^' + [regex]::Escape($smiId) + ',\s*(\d+),\s*(\d+),\s*[\d.]+,\s*GPU-[a-f0-9-]+$'
+    if ($gpu.stdout.Trim() -notmatch $pattern) { throw "Cannot validate idle telemetry: $($gpu.stdout)" }
+    if ([int]$Matches[1] -ne 0 -or [int]$Matches[2] -gt 32) {
+        throw "GPU busy, expected 0% and at most 32 MiB: $($gpu.stdout)"
+    }
+    $apps = Invoke-GpuTool "$Label-processes" $smi "$query --query-compute-apps=pid"
+    $pids = $apps.stdout.Trim()
+    if ($pids -and $pids -notmatch '^\[?N/A\]?$|^\[Not Supported\]$') {
+        throw "Compute activity or unexpected process report on $bdf : $pids"
+    }
+    if ($pids) { Write-Warning 'No process visibility. Only utilization and VRAM could be verified.' }
+}
+
+function Find-GpuIndex([string]$Label, [string]$Backend) {
+    $list = Invoke-GpuTool "$Label-list" $gcl 'list' 30
+    $pciField = '(?:^|\s)pci=(?:0000)?' + [regex]::Escape($bdf) + '(?=\s|$)'
+    $rows = @($list.stdout -split '\r?\n' | Where-Object { $_ -match "^$Backend \d+: " -and $_ -match $pciField })
+    if ($rows.Count -ne 1) { throw "Expected exactly one $Backend device at $bdf, found $($rows.Count)" }
+    if ($rows[0] -match 'unverified' -or ($Backend -eq 'cuda' -and $rows[0] -notmatch ' d3dkmt luid=[0-9a-f]{16} ')) {
+        throw "Adapter not verified: $($rows[0])"
+    }
+    if ($rows[0] -notmatch "^$Backend (\d+): ") { throw 'Malformed GPU index' }
+    return [int]$Matches[1]
+}
+
+function Get-GpuMedian([double[]]$Samples) {
+    if ($Samples.Count -ne 20) { throw 'Expected 20 observations' }
+    $sorted = @($Samples | Sort-Object)
+    return [math]::Round(($sorted[9] + $sorted[10]) / 2, 4)
+}
+
+function Measure-GpuPairs([int]$Words, [int]$Steps) {
+    $label = "compare-$Words-$Steps"
+    $index = Find-GpuIndex $label 'cuda'
+    Assert-GpuIdle $label
+    $result = Invoke-GpuTool $label $gcl "compare $index $Words $Steps 20" 120
+    if ($result.stderr -notmatch '(?m)^PASS pairs=20 warmup=0 recapture_steps=1\r?$') {
+        throw "$label failed graph recapture validation"
+    }
+    $lines = $result.stdout.Trim() -split '\r?\n'
+    if ($lines.Count -ne 43 -or $lines[0] -cne 'pair,order,mode,words,steps,wall_us,device_us,verified_words') {
+        throw "$label wrong output length or CSV header"
+    }
+    $wall = @{ Direct = @(); Graph = @() }
+    $device = @{ Direct = @(); Graph = @() }
+    $speedup = @()
+    for ($pair = 0; $pair -le 20; ++$pair) {
+        $modes = @('Direct', 'Graph')
+        if ($pair -gt 0 -and $pair % 2 -eq 0) { $modes = @('Graph', 'Direct') }
+        for ($order = 0; $order -lt 2; ++$order) {
+            $mode = $modes[$order]
+            $row = $lines[1 + $pair * 2 + $order]
+            $pattern = "^$pair,$order,$mode,$Words,$Steps," + '(\d+\.\d+),(\d+\.\d+),' + $Words + '$'
+            if ($row -cnotmatch $pattern) { throw "$label unexpected row: $row" }
+            $us = [double]::Parse($Matches[1], $inv)
+            $gpuUs = [double]::Parse($Matches[2], $inv)
+            if ($us -le 0 -or $gpuUs -le 0) { throw "$label invalid times: $row" }
+            if ($pair -eq 0) { continue }
+            $wall[$mode] += $us
+            $device[$mode] += $gpuUs
+        }
+        if ($pair -ne 0) { $speedup += ($wall.Direct[-1] / $wall.Graph[-1] - 1) * 100 }
+    }
+    return [pscustomobject]@{
+        words = $Words; steps = $Steps; pairs = 20
+        direct_wall_us = Get-GpuMedian $wall.Direct
+        graph_wall_us = Get-GpuMedian $wall.Graph
+        direct_device_us = Get-GpuMedian $device.Direct
+        graph_device_us = Get-GpuMedian $device.Graph
+        paired_graph_speedup_pct = Get-GpuMedian $speedup
+    }
+}
+
+$hash = (Get-FileHash -LiteralPath $gcl -Algorithm SHA256).Hash
+Assert-GpuIdle 'initial'
+foreach ($backend in 'cuda', 'opencl') {
+    $label = "check-$backend"
+    $index = Find-GpuIndex $label $backend
+    Assert-GpuIdle $label
+    $check = Invoke-GpuTool $label $gcl "check $backend $index" 90
+    $pass = "PASS backend=$backend index=$index runs=15 words_checked=198918"
+    if (($check.stdout.Trim() -split '\r?\n')[-1] -cne $pass) { throw "Missing result: $pass" }
+    Write-Host $pass
+    Start-Sleep -Seconds 2
+}
+$small = Measure-GpuPairs 65537 64
+Start-Sleep -Seconds 2
+$large = Measure-GpuPairs 4194305 8
+if ((Get-FileHash -LiteralPath $gcl -Algorithm SHA256).Hash -ne $hash) { throw 'Binary changed during run' }
+$report = [pscustomobject]@{
+    status = 'PASS'; pci = $bdf; executable_sha256 = $hash
+    warmup_excluded = 0; medians = @($small, $large)
+} | ConvertTo-Json -Depth 4
+[IO.File]::WriteAllText((Join-Path $folder.FullName 'summary.json'), $report)
+Write-Output $report

@@ -1,0 +1,138 @@
+use gpu_compute_lab::{
+    ComputeQueue,
+    cuda::{self, Mode},
+    input, opencl, reference, validate,
+};
+use std::process::ExitCode;
+use std::time::Instant;
+
+const USAGE: &str = "usage: gcl list | gcl check <cuda|opencl> <index> | gcl compare <cuda-index> [words steps pairs]";
+
+fn list() -> Result<(), String> {
+    let mut any = false;
+    for (kind, result) in [("cuda", cuda::devices()), ("opencl", opencl::devices())] {
+        match result {
+            Ok(devices) => {
+                for (i, desc) in devices.iter().enumerate() {
+                    println!("{kind} {i}: {desc}");
+                    any = true;
+                }
+            }
+            Err(e) => eprintln!("{kind} unavailable: {e}"),
+        }
+    }
+    if !any {
+        return Err("no devices enumerated".into());
+    }
+    Ok(())
+}
+
+fn check(backend: &str, index: usize) -> Result<(), String> {
+    let mut runs = 0;
+    let mut verified = 0;
+    for n in [1, 255, 256, 257, 65_537] {
+        let mut q: Box<dyn ComputeQueue> = match backend {
+            "cuda" => {
+                let queue = cuda::Queue::new(index, n, Mode::Direct)?;
+                if runs == 0 {
+                    println!("{}", queue.adapter);
+                }
+                Box::new(queue)
+            }
+            "opencl" => Box::new(opencl::Queue::new(index, n)?),
+            _ => return Err(USAGE.into()),
+        };
+        // Non-power-of-two inputs and re-use after rejected submissions.
+        if q.execute(&mut [], 1).is_ok() || q.execute(&mut vec![0; n], 0).is_ok() {
+            return Err("accepted invalid command".into());
+        }
+        for k in [1, 7, 33] {
+            let mut data = input(n, k * 53);
+            let mut expected = data.clone();
+            reference(&mut expected, k);
+            q.execute(&mut data, k)?;
+            validate(&data, &expected)?;
+            runs += 1;
+            verified += n;
+        }
+    }
+    println!("PASS backend={backend} index={index} runs={runs} words_checked={verified}");
+    Ok(())
+}
+
+fn compare(index: usize, n: usize, k: u32, pairs: u32) -> Result<(), String> {
+    if !(1..=100).contains(&pairs)
+        || !(1..=4096).contains(&k)
+        || !(1..=16_777_216).contains(&n)
+        || (n as u64) * (k as u64) > 268_435_456
+    {
+        return Err(
+            "expected 1..100 pairs, 1..4096 steps, 1..16777216 words, <= 2^28 updates per batch"
+                .into(),
+        );
+    }
+    let init = Instant::now();
+    let mut q = cuda::Queue::new(index, n, Mode::Direct)?;
+    eprintln!(
+        "{} words={n} steps={k} init_us={}",
+        q.adapter,
+        init.elapsed().as_micros()
+    );
+    println!("pair,order,mode,words,steps,wall_us,device_us,verified_words");
+    // First pass covers graph construction. Only subsequent pairs are timed for comparison.
+    for pair in 0..=pairs {
+        let original = input(n, 0xa5921234 ^ pair);
+        let mut expected = original.clone();
+        reference(&mut expected, k);
+        let mut modes = [Mode::Direct, Mode::Graph];
+        if pair != 0 && pair % 2 == 0 {
+            modes.reverse();
+        }
+        for (order, mode) in modes.into_iter().enumerate() {
+            let mut data = original.clone();
+            q.set_mode(mode);
+            let t = Instant::now();
+            q.execute(&mut data, k)?;
+            let wall = t.elapsed().as_secs_f64() * 1e6;
+            let device = q.device_ms().ok_or("no CUDA timing")? * 1000.0;
+            validate(&data, &expected)?;
+            println!("{pair},{order},{mode:?},{n},{k},{wall:.3},{device:.3},{n}");
+        }
+    }
+    // Exercise invalidation of the cached executable and capture again.
+    let mut data = input(n, 0);
+    let mut expected = data.clone();
+    let other = if k == 1 { 2 } else { 1 };
+    q.set_mode(Mode::Graph);
+    q.execute(&mut data, other)?;
+    reference(&mut expected, other);
+    validate(&data, &expected)?;
+    eprintln!("PASS pairs={pairs} warmup=0 recapture_steps={other}");
+    Ok(())
+}
+
+fn number<T: std::str::FromStr>(s: &str) -> Result<T, String> {
+    s.parse().map_err(|_| format!("invalid number: {s}"))
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    match args {
+        [cmd] if cmd == "list" => list(),
+        [cmd, backend, i] if cmd == "check" => check(backend, number(i)?),
+        [cmd, i] if cmd == "compare" => compare(number(i)?, 65537, 64, 10),
+        [cmd, i, n, k, pairs] if cmd == "compare" => {
+            compare(number(i)?, number(n)?, number(k)?, number(pairs)?)
+        }
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn main() -> ExitCode {
+    match run(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

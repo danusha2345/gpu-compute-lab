@@ -2,3 +2,12 @@
 /results/
 /target/
 /traces/
+/kernel/*.o
+/kernel/*.mod
+/kernel/*.ko
+/kernel/*.mod.c
+/kernel/.*.cmd
+/kernel/gcl_policy.S
+/kernel/policy-raw.s
+/kernel/modules.order
+/kernel/Module.symvers

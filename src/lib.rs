@@ -1,0 +1,44 @@
+//! Compute queues. CUDA/OpenCL execute through the installed vendor driver.
+//! The standalone Linux PCI module is deliberately not part of this path.
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!("Only 64-bit hosts are supported");
+pub mod cuda;
+mod identity;
+pub mod opencl;
+
+/// One upload, ordered in-place dispatches, one completed readback.
+pub trait ComputeQueue {
+    fn execute(&mut self, data: &mut [u32], steps: u32) -> Result<(), String>;
+}
+
+pub fn input(words: usize, seed: u32) -> Vec<u32> {
+    (0..words)
+        .map(|i| (i as u32).wrapping_mul(0x9e37_79b9) ^ seed)
+        .collect()
+}
+
+/// Independent scalar reference. Never used as a GPU fallback.
+pub fn reference(data: &mut [u32], steps: u32) {
+    for (i, x) in data.iter_mut().enumerate() {
+        for _ in 0..steps {
+            *x = x.wrapping_mul(1664525).wrapping_add(1013904223) ^ i as u32;
+        }
+    }
+}
+
+pub fn validate(got: &[u32], expected: &[u32]) -> Result<(), String> {
+    if got.is_empty() || got.len() != expected.len() {
+        return Err(format!(
+            "invalid readback length {} (expected {})",
+            got.len(),
+            expected.len()
+        ));
+    }
+    if let Some(i) = got.iter().zip(expected).position(|(a, b)| a != b) {
+        return Err(format!(
+            "word {i}: got {:08x}, expected {:08x}",
+            got[i], expected[i]
+        ));
+    }
+    Ok(())
+}

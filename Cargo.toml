@@ -1,0 +1,16 @@
+[package]
+name = "gpu-compute-lab"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+libloading = "0.8.9"
+
+[[bin]]
+name = "gcl"
+path = "src/main.rs"
+
+[[test]]
+name = "pci_policy"
+path = "kernel/policy.rs"

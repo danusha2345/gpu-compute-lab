@@ -1,0 +1,44 @@
+param(
+    [string] $Qemu = 'C:\Program Files\qemu\qemu-system-x86_64.exe',
+    [ValidateRange(5,600)] [int] $TimeoutSeconds = 90
+)
+$ErrorActionPreference = 'Stop'
+$vm = Join-Path $PSScriptRoot '..\target\vm'
+foreach ($name in 'vmlinuz', 'initrd.gz', 'gcl_pci.ko') {
+    $file = Join-Path $vm $name
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing $file" }
+    Get-FileHash -LiteralPath $file -Algorithm SHA256 | ForEach-Object { "$name $($_.Hash)" }
+}
+$moduleHash = (Get-FileHash -LiteralPath (Join-Path $vm 'gcl_pci.ko') -Algorithm SHA256).Hash
+$p = New-Object System.Diagnostics.Process
+$p.StartInfo.FileName = (Resolve-Path -LiteralPath $Qemu).Path
+$p.StartInfo.WorkingDirectory = (Resolve-Path -LiteralPath $vm).Path
+$p.StartInfo.UseShellExecute = $false
+$p.StartInfo.CreateNoWindow = $true
+$p.StartInfo.RedirectStandardOutput = $true
+$p.StartInfo.RedirectStandardError = $true
+# Fixed virtual BDF; no disks, network, USB, physical GPUs, or host filesystems.
+$p.StartInfo.Arguments = '-nodefaults -no-user-config -no-reboot -machine pc -accel tcg -cpu max -smp 1 -m 384M -display none -monitor none -serial stdio -nic none -device VGA,addr=0x2 -kernel vmlinuz -initrd initrd.gz -append "console=ttyS0 quiet panic=-1 oops=panic"'
+try {
+    if (-not $p.Start()) { throw 'QEMU launch failed' }
+    $out = $p.StandardOutput.ReadToEndAsync()
+    $err = $p.StandardError.ReadToEndAsync()
+    $finished = $p.WaitForExit(1000 * $TimeoutSeconds)
+    if (-not $finished) { $p.Kill(); $p.WaitForExit() }
+    $log = $out.GetAwaiter().GetResult()
+    $stderr = $err.GetAwaiter().GetResult()
+    Write-Output $log
+    if ($stderr) { Write-Output $stderr }
+    if (-not $finished) { throw 'QEMU timed out' }
+    if ($p.ExitCode -ne 0 -or $log -match 'GCL_SMOKE_FAIL|Kernel panic|Oops:|BUG:' -or
+        $log -notmatch '(?m)^GCL_DEFAULT_UNBOUND_OK\r?$' -or
+        $log -notmatch "(?m)^GCL_MODULE $moduleHash  /gcl_pci\.ko\r?$" -or
+        $log -notmatch '(?m)^GCL_CONFLICT_REJECTED\r?$' -or
+        ([regex]::Matches($log,'(?m)^GCL_MMIO [12] dispi=0xb0c[0-5] seed=(0|4294967295) completed=1024 failed=0\r?$')).Count -ne 4 -or
+        $log -notmatch '(?m)^GCL_REMOVE_OK 2\r?$' -or
+        $log -notmatch '(?m)^GCL_SMOKE_PASS\r?$') {
+        throw "Guest test failed (QEMU exit $($p.ExitCode))"
+    }
+} finally {
+    $p.Dispose()
+}

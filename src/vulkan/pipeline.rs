@@ -1,7 +1,7 @@
 //! Bounded asynchronous Vulkan work. Every ticket keeps a private fence,
 //! staging and work buffers until the caller consumes or discards its result.
 //! A single device queue is used. A slot is independent of submission order.
-use super::{BATCH_BYTES, Queue, Result, check_batch, commands::Flight};
+use super::{BATCH_BYTES, GpuTiming, Queue, Result, check_batch, commands::Flight};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::atomic::{AtomicU64, Ordering},
@@ -109,6 +109,15 @@ pub struct Pipeline {
     queue: Option<Queue>,
     ledger: Ledger,
     max_batch: usize,
+    waiter: wait::Controller,
+    timing_enabled: bool,
+    last_timing: Option<GpuTiming>,
+}
+
+enum Check {
+    Poll,
+    Wait(Duration),
+    Drain(Duration),
 }
 
 fn check_limits(words: usize, depth: usize, batch: usize) -> Result<()> {
@@ -125,30 +134,84 @@ impl Queue {
     /// The sum of all staging payloads is bounded by 64 MiB. Each slot also
     /// owns two device work buffers of one job each.
     pub fn into_pipeline(self, depth: usize, max_batch: usize) -> Result<Pipeline> {
+        self.create_pipeline(depth, max_batch, false)
+    }
+
+    /// Experimental single-job submissions on host-visible, cached storage.
+    /// The shader accesses the mapped buffers directly. The host still
+    /// copies to and from caller slices. This can trade two device copies
+    /// for slower shader accesses, especially across many steps. Creation
+    /// fails on unsupported hardware instead of silently changing paths.
+    /// Per-stage timestamps are only available on the staged path.
+    pub fn into_shared_pipeline(self, depth: usize) -> Result<Pipeline> {
+        self.create_pipeline(depth, 1, true)
+    }
+
+    fn create_pipeline(self, depth: usize, max_batch: usize, shared: bool) -> Result<Pipeline> {
         check_limits(self.words, depth, max_batch)?;
         if self.failed {
             return Err("cannot pipeline a failed Vulkan queue".into());
         }
         let ledger = Ledger::new(depth)?;
         let e = self.engine.as_ref().ok_or("missing Vulkan engine")?;
-        let allocations = 6 + e.buffers.extra.len() + depth * (2 + max_batch);
+        let staging = if shared { 0 } else { max_batch };
+        let allocations = 6 + e.buffers.extra.len() + depth * (2 + staging);
         if allocations > e.ctx.limits.max_memory_allocation_count as usize {
             return Err("Vulkan pipeline exceeds allocation limit".into());
         }
         let flights = (0..depth)
-            .map(|_| Flight::new(&e.ctx, &e.commands, &e.buffers.table, self.words, max_batch))
+            .map(|_| {
+                if shared {
+                    Flight::new_shared(&e.ctx, &e.commands, &e.buffers.table, self.words)
+                } else {
+                    Flight::new(&e.ctx, &e.commands, &e.buffers.table, self.words, max_batch)
+                }
+            })
             .collect::<Result<_>>()?;
         Ok(Pipeline {
             flights,
             queue: Some(self),
             ledger,
             max_batch,
+            waiter: wait::Controller::default(),
+            timing_enabled: false,
+            last_timing: None,
         })
     }
 }
 impl Pipeline {
     pub fn depth(&self) -> usize {
         self.ledger.depth
+    }
+
+    /// Opt in to instrumented recordings on supported queue families.
+    /// A failed enable rolls back every slot. No timestamps are recorded by
+    /// default and timing results are never substituted with wall time.
+    pub fn set_gpu_timing(&mut self, enabled: bool) -> Result<()> {
+        self.live()?;
+        if self.outstanding() != 0 {
+            return Err("finish existing Vulkan tickets before changing timing".into());
+        }
+        if enabled == self.timing_enabled {
+            return Ok(());
+        }
+        for i in 0..self.flights.len() {
+            if let Err(error) = self.flights[i].set_timing(enabled) {
+                for slot in &mut self.flights[..i] {
+                    slot.set_timing(!enabled)?;
+                }
+                return Err(error);
+            }
+        }
+        self.timing_enabled = enabled;
+        self.last_timing = None;
+        Ok(())
+    }
+
+    /// Timing of the most recently *read* submission in this mode. A
+    /// readiness check, timeout or discard does not update this sample.
+    pub fn last_gpu_timing(&self) -> Option<GpuTiming> {
+        self.last_timing
     }
     /// Includes signaled submissions with unread results.
     pub fn outstanding(&self) -> usize {
@@ -183,19 +246,23 @@ impl Pipeline {
         Ok(Some(ticket))
     }
 
-    fn confirm(&mut self, ticket: Ticket, timeout: Option<Duration>) -> Result<bool> {
+    fn confirm(&mut self, ticket: Ticket, mode: Check) -> Result<bool> {
         self.live()?;
         self.ledger.check(ticket)?;
         let slot = &mut self.flights[ticket.slot];
-        self.queue.as_mut().unwrap().with_engine(|_| match timeout {
-            None => slot.poll(),
-            Some(d) => slot.wait(d.as_nanos().min(u64::MAX as u128) as u64),
+        self.queue.as_mut().unwrap().with_engine(|_| match mode {
+            Check::Poll => slot.poll(),
+            Check::Wait(d) => self.waiter.wait(d, |ns| match ns {
+                None => slot.poll(),
+                Some(ns) => slot.wait(ns),
+            }),
+            Check::Drain(d) => slot.wait(d.as_nanos() as u64),
         })
     }
 
     /// Poll the fence. Ready results still occupy their slot.
     pub fn is_ready(&mut self, ticket: Ticket) -> Result<bool> {
-        self.confirm(ticket, None)
+        self.confirm(ticket, Check::Poll)
     }
 
     fn complete(
@@ -209,7 +276,7 @@ impl Pipeline {
         if active.jobs != out.len() || out.iter().any(|j| j.len() != words) {
             return Err("Vulkan pipeline output shape mismatch".into());
         }
-        if !self.confirm(ticket, timeout)? {
+        if !self.confirm(ticket, timeout.map_or(Check::Poll, Check::Wait))? {
             return Ok(false);
         }
         let slot = &mut self.flights[ticket.slot];
@@ -217,6 +284,7 @@ impl Pipeline {
             .as_mut()
             .unwrap()
             .with_engine(|_| slot.read(out))?;
+        self.last_timing = slot.timing();
         self.ledger.retire(ticket)?;
         Ok(true)
     }
@@ -252,7 +320,7 @@ impl Pipeline {
         let start = Instant::now();
         for active in self.ledger.active.into_iter().flatten() {
             let t = active.ticket;
-            if self.confirm(t, Some(WAIT.saturating_sub(start.elapsed())))? {
+            if self.confirm(t, Check::Drain(WAIT.saturating_sub(start.elapsed())))? {
                 self.flights[t.slot].discard()?;
                 self.ledger.retire(t)?;
             }
@@ -307,5 +375,7 @@ impl Drop for Pipeline {
 }
 
 mod stream;
+mod wait;
+pub use wait::{WaitPolicy, WaitStats};
 #[cfg(test)]
 mod tests;

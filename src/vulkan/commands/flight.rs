@@ -1,9 +1,10 @@
 //! Private storage and synchronization for one in-flight submission.
 //! The owning queue outlives all flights and serializes access to VkQueue.
 use super::{
-    Buffer, Commands, Context, Device, Geometry, Recording, Result, descriptor_sets, err, vk,
+    Buffer, Commands, Context, Device, Geometry, GpuTiming, Queries, Recording, Result, Targets,
+    descriptor_sets, err, vk,
 };
-use crate::vulkan::check_batch;
+use crate::vulkan::{check_batch, memory::Kind};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -21,7 +22,13 @@ struct Resources {
     record: Recording,
     fence: vk::Fence,
     data: [Buffer; 2],
-    staging: Vec<Buffer>,
+    // None means both descriptor buffers are mapped directly. Each such
+    // slot holds a single job, with no separate upload/readback buffers.
+    staging: Option<Vec<Buffer>>,
+    timestamp_bits: u32,
+    timestamp_period: f32,
+    queries: Option<Box<Queries>>,
+    timing: Option<GpuTiming>,
 }
 
 impl Drop for Resources {
@@ -50,11 +57,37 @@ impl Flight {
         words: usize,
         max_batch: usize,
     ) -> Result<Self> {
-        check_batch(words, max_batch, 1)?;
+        Self::create(ctx, commands, table, words, Some(max_batch))
+    }
+
+    pub fn new_shared(
+        ctx: &Context,
+        commands: &Commands,
+        table: &Buffer,
+        words: usize,
+    ) -> Result<Self> {
+        Self::create(ctx, commands, table, words, None)
+    }
+
+    fn create(
+        ctx: &Context,
+        commands: &Commands,
+        table: &Buffer,
+        words: usize,
+        staging_count: Option<usize>,
+    ) -> Result<Self> {
+        check_batch(words, staging_count.unwrap_or(1), 1)?;
         if ctx.device.handle() != commands.dev.handle() || table.bytes != 1024 {
             return Err("invalid Vulkan flight device or table".into());
         }
         let d = &ctx.device;
+        let work_buffer = || {
+            if staging_count.is_some() {
+                Buffer::storage(ctx, words)
+            } else {
+                Buffer::new(ctx, words, Kind::Shared, || false)
+            }
+        };
         let mut r = Box::new(Resources {
             dev: d.clone(),
             queue: ctx.queue,
@@ -63,10 +96,18 @@ impl Flight {
             sets: [vk::DescriptorSet::null(); 2],
             record: Recording::empty(vk::CommandBuffer::null()),
             fence: vk::Fence::null(),
-            data: [Buffer::storage(ctx, words)?, Buffer::storage(ctx, words)?],
-            staging: (0..max_batch)
-                .map(|_| Buffer::staging(ctx, words))
-                .collect::<Result<_>>()?,
+            data: [work_buffer()?, work_buffer()?],
+            staging: staging_count
+                .map(|count| {
+                    (0..count)
+                        .map(|_| Buffer::staging(ctx, words))
+                        .collect::<Result<_>>()
+                })
+                .transpose()?,
+            timestamp_bits: ctx.timestamp_valid_bits,
+            timestamp_period: ctx.limits.timestamp_period,
+            queries: None,
+            timing: None,
         });
         r.sets = descriptor_sets(d, commands.layout, &r.data, table, &mut r.descriptors)?;
         // SAFETY: the pool belongs to the compute queue family. Each raw
@@ -104,6 +145,33 @@ impl Flight {
         self.phase == Phase::Pending
     }
 
+    pub fn set_timing(&mut self, enabled: bool) -> Result<()> {
+        if self.phase != Phase::Idle {
+            return Err("change Vulkan timestamps only on an idle flight".into());
+        }
+        let r = self.resources.as_mut().unwrap();
+        if enabled && r.staging.is_none() {
+            return Err("GPU transfer timestamps require a staged Vulkan flight".into());
+        }
+        if enabled != r.queries.is_some() {
+            // Allocate first so unsupported timestamps leave ordinary
+            // command replay usable. Never replay a destroyed query pool.
+            let next = if enabled {
+                Some(Queries::new(&r.dev, r.timestamp_bits, r.timestamp_period)?)
+            } else {
+                None
+            };
+            r.record.key = None;
+            r.timing = None;
+            r.queries = next;
+        }
+        Ok(())
+    }
+
+    pub fn timing(&self) -> Option<GpuTiming> {
+        self.resources.as_ref().unwrap().timing
+    }
+
     pub fn submit(
         &mut self,
         commands: &mut Commands,
@@ -120,7 +188,7 @@ impl Flight {
         check_batch(words, jobs.len(), steps)?;
         if queue != r.queue
             || commands.dev.handle() != r.dev.handle()
-            || jobs.len() > r.staging.len()
+            || jobs.len() > r.staging.as_ref().map_or(1, Vec::len)
             || jobs.iter().any(|j| j.len() != words)
         {
             return Err("Vulkan flight queue or input shape mismatch".into());
@@ -134,17 +202,33 @@ impl Flight {
             steps,
             count: jobs.len(),
         };
-        for (stage, job) in r.staging.iter_mut().zip(jobs) {
-            stage.write(job)?;
+        r.timing = None;
+        if let Some(staging) = &mut r.staging {
+            for (stage, job) in staging.iter_mut().zip(jobs) {
+                stage.write(job)?;
+            }
+        } else {
+            // Idle guarantees that neither buffer has outstanding GPU use.
+            // A full overwrite also flushes non-coherent mapped memory.
+            r.data[0].write(&jobs[0])?;
         }
         let cmd = r.record.cmd;
         if r.record.key != Some(key) {
             // A failed implicit reset or recording leaves no replayable key.
             r.record.key = None;
-            commands.record(cmd, slot.pipeline, key, &r.data, &r.sets, |i| {
-                let stage = &r.staging[i];
-                (stage, stage)
-            })?;
+            if let Some(staging) = &r.staging {
+                let targets = Targets {
+                    data: &r.data,
+                    sets: &r.sets,
+                    queries: r.queries.as_deref(),
+                };
+                commands.record(cmd, slot.pipeline, key, targets, |i| {
+                    let stage = &staging[i];
+                    (stage, stage)
+                })?;
+            } else {
+                commands.record_shared(cmd, slot.pipeline, key, words as u32, &r.sets)?;
+            }
             r.record.key = Some(key);
             commands.recordings += 1;
         }
@@ -204,9 +288,18 @@ impl Flight {
         if out.len() != count || out.iter().any(|job| job.len() != words) {
             return Err("Vulkan flight output shape mismatch".into());
         }
-        for (stage, job) in r.staging.iter_mut().zip(out) {
-            stage.read(job)?;
+        let timing = r.queries.as_ref().map(|q| q.read(count)).transpose()?;
+        if let Some(staging) = &mut r.staging {
+            for (stage, job) in staging.iter_mut().zip(out) {
+                stage.read(job)?;
+            }
+        } else {
+            // Read only the final side after a positive fence result.
+            // Buffer::read invalidates non-coherent host memory first.
+            let side = (r.record.key.unwrap().steps % 2) as usize;
+            r.data[side].read(&mut out[0])?;
         }
+        r.timing = timing;
         self.phase = Phase::Idle;
         Ok(())
     }
@@ -282,4 +375,61 @@ fn software_flight_fence_and_replay() {
     assert_eq!(c.recordings, 2);
     assert_eq!(c.submissions, 4);
     c.pending = false;
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a CPU Vulkan ICD with cached host-visible storage"]
+fn software_shared_flight_replay_parity_and_discard() -> Result<()> {
+    const N: usize = 257;
+    let mut q = crate::vulkan::Queue::software(N)?;
+    let index = q.index;
+    let e = q.engine.as_mut().unwrap();
+    let mut f = Flight::new_shared(&e.ctx, &e.commands, &e.buffers.table, N)?;
+    let r = f.resources.as_ref().unwrap();
+    assert!(r.staging.is_none());
+    assert!(r.data.iter().all(Buffer::is_mapped));
+    assert!(f.set_timing(true).is_err());
+    f.set_timing(false)?;
+    let c = &mut e.commands;
+    let queue = e.ctx.queue;
+    assert!(
+        f.submit(c, queue, index, &[vec![0; N], vec![0; N]], 1)
+            .is_err()
+    );
+    assert_eq!(c.submissions, 1);
+    // Keep the shared device alive on an unexpected pending test failure.
+    c.pending = true;
+    let mut out = [vec![0; N]];
+    for (seed, (steps, recordings, discard)) in [
+        (1, 1, false),
+        (1, 1, false),
+        (2, 2, true),
+        (2, 2, false),
+        (3, 3, true),
+        (3, 3, false),
+        (6, 4, false),
+        (1, 5, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut input = [crate::input(N, 0x6b14 ^ seed as u32)];
+        f.submit(c, queue, index, &input, steps)?;
+        assert_eq!(c.recordings, recordings);
+        assert!(f.read(&mut out).is_err());
+        assert!(f.submit(c, queue, index, &input, steps).is_err());
+        assert!(f.wait(super::WAIT_NS)?);
+        if discard {
+            f.discard()?;
+        } else {
+            f.read(&mut out)?;
+            crate::reference(&mut input[0], steps);
+            assert_eq!(out, input);
+        }
+        assert!(f.timing().is_none());
+    }
+    c.pending = false;
+    assert_eq!(c.submissions, 9);
+    Ok(())
 }

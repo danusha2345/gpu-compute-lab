@@ -80,6 +80,7 @@ impl Instance {
             devices.push(Adapter {
                 handle,
                 family,
+                timestamp_valid_bits: families[family as usize].timestamp_valid_bits,
                 name,
                 pci,
                 limits: props.limits,
@@ -199,6 +200,7 @@ fn compute_family(families: &[vk::QueueFamilyProperties]) -> Option<u32> {
 struct Adapter {
     handle: vk::PhysicalDevice,
     family: u32,
+    timestamp_valid_bits: u32,
     name: String,
     pci: Option<String>,
     limits: vk::PhysicalDeviceLimits,
@@ -233,6 +235,7 @@ pub(super) struct Context {
     pub device: ash::Device,
     pub queue: vk::Queue,
     pub family: u32,
+    pub timestamp_valid_bits: u32,
     pub limits: vk::PhysicalDeviceLimits,
     pub memory: vk::PhysicalDeviceMemoryProperties,
     pub name: String,
@@ -285,6 +288,7 @@ impl Context {
             device,
             queue,
             family,
+            timestamp_valid_bits: adapter.timestamp_valid_bits,
             memory,
             limits: adapter.limits,
             name: adapter.name,
@@ -373,6 +377,7 @@ mod tests {
             Adapter {
                 handle: vk::PhysicalDevice::null(),
                 family: 0,
+                timestamp_valid_bits: 0,
                 name: String::new(),
                 pci: addr.map(String::from),
                 limits: Default::default(),

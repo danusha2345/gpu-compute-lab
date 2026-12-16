@@ -6,10 +6,11 @@ pub use arena::{Arena, ReuseStats};
 mod calibration;
 pub use calibration::{StreamPlan, StreamProfile, StreamTrial};
 mod commands;
+pub use commands::GpuTiming;
 mod device;
 mod memory;
 mod pipeline;
-pub use pipeline::{Pipeline, Ticket};
+pub use pipeline::{Pipeline, Ticket, WaitPolicy, WaitStats};
 mod tune;
 
 use crate::{ComputeQueue, transfer};

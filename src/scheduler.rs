@@ -4,6 +4,7 @@ use crate::{
     ComputeQueue,
     driver::{Adapter, Backend, Program},
     identity,
+    vulkan::WaitPolicy,
 };
 use std::{
     collections::HashSet,
@@ -166,7 +167,7 @@ pub fn select(specs: &[String]) -> Result<Vec<Adapter>> {
 }
 
 enum Event {
-    Ready(usize, bool),
+    Ready(usize, bool, Option<WaitPolicy>),
     Done {
         index: usize,
         worker: usize,
@@ -199,6 +200,7 @@ struct Work {
     data: Payload,
     steps: u32,
     epoch: Option<JobEpoch>,
+    wait_policy: Option<WaitPolicy>,
 }
 
 // On the first wave, split a short input proportionally to the remaining
@@ -242,6 +244,7 @@ pub struct Pool {
     words: usize,
     next: usize,
     can_batch: Vec<bool>,
+    wait_policies: Vec<Option<WaitPolicy>>,
     limits: Vec<usize>,
     feedback: Vec<Option<Feedback>>,
     profile_steps: Option<u32>,
@@ -410,6 +413,7 @@ impl Pool {
         let (responses, events) = mpsc::channel();
         let mut pool = Self {
             can_batch: vec![false; devices.len()],
+            wait_policies: vec![None; devices.len()],
             limits: vec![1; devices.len()],
             feedback: vec![None; devices.len()],
             profile_steps: None,
@@ -436,7 +440,11 @@ impl Pool {
                         let mut queue = factory(worker)?;
                         drop(factory);
                         if ready
-                            .send(Event::Ready(worker, queue.supports_batch()))
+                            .send(Event::Ready(
+                                worker,
+                                queue.supports_batch(),
+                                queue.wait_policy(),
+                            ))
                             .is_err()
                         {
                             return Ok(());
@@ -446,6 +454,7 @@ impl Pool {
                             mut data,
                             steps,
                             epoch,
+                            wait_policy,
                         }) = rx.recv()
                         {
                             if stop.load(Ordering::Acquire) {
@@ -459,7 +468,7 @@ impl Pool {
                             }
                             let started = Instant::now();
                             let complete = queue
-                                .run(&mut data, steps, epoch.as_ref())
+                                .run(&mut data, steps, epoch.as_ref(), wait_policy)
                                 .map_err(|e| format!("job {index}: {e}"))?;
                             if !complete {
                                 if ready.send(Event::Skipped(index, worker)).is_err() {
@@ -500,7 +509,10 @@ impl Pool {
         // Do not submit any work until every context and program is ready.
         for _ in 0..pool.devices.len() {
             match pool.receive()? {
-                Event::Ready(worker, can_batch) => pool.can_batch[worker] = can_batch,
+                Event::Ready(worker, can_batch, policy) => {
+                    pool.can_batch[worker] = can_batch;
+                    pool.wait_policies[worker] = policy;
+                }
                 _ => return Err("early completion during initialization".into()),
             }
         }
@@ -587,6 +599,7 @@ impl Pool {
                         data,
                         steps,
                         epoch: epoch.cloned(),
+                        wait_policy: self.wait_policies[worker],
                     })
                     .map_err(|_| format!("worker {worker} disconnected"))?;
                 return Ok(1);

@@ -3,6 +3,48 @@ use crate::vulkan::device::Context;
 use crate::{ComputeQueue, input, reference};
 
 #[test]
+#[ignore = "requires a Vulkan CPU ICD"]
+fn software_shared_pipeline_preserves_table_and_ticket_ownership() -> Result<()> {
+    let mut p = Queue::software(257)?.into_shared_pipeline(3)?;
+    assert!(p.set_gpu_timing(true).is_err());
+    assert!(p.submit(&[input(257, 1), input(257, 2)], 2).is_err());
+    p.set_wait_policy(WaitPolicy::Adaptive)?;
+    for salt in [3u32, 0, 0x85eb_ca6b] {
+        p.set_table(&std::array::from_fn(|i| i as u32 ^ salt))?;
+        let mut pending = Vec::new();
+        for steps in [1, 2, 7] {
+            let data = input(257, steps);
+            let t = p.submit(&[data], steps)?.unwrap();
+            pending.push((t, steps));
+        }
+        assert_eq!(p.submit(&[input(257, 11)], 1)?, None);
+        for (t, steps) in pending.into_iter().rev() {
+            let mut expected = input(257, steps);
+            for _ in 0..steps {
+                reference(&mut expected, 1);
+                for x in &mut expected {
+                    *x ^= salt;
+                }
+            }
+            let mut output = [vec![0; 257]];
+            p.wait(t, &mut output)?;
+            assert_eq!(output[0], expected);
+            assert!(p.is_ready(t).is_err());
+        }
+    }
+    let _stale = p.submit(&[input(257, 4)], 5)?.unwrap();
+    p.drain_discard()?;
+    let mut staged = p.into_queue()?.into_pipeline(2, 1)?;
+    staged.set_table(&std::array::from_fn(|i| i as u32))?;
+    let mut data = [input(257, 1)];
+    let mut expected = data.clone();
+    reference(&mut expected[0], 3);
+    staged.execute_stream(&mut data, 3, 1)?;
+    assert_eq!(data, expected);
+    Ok(())
+}
+
+#[test]
 fn depth_and_payload_are_bounded_before_allocation() {
     for depth in 1..=8 {
         for batch in 1..=8 {

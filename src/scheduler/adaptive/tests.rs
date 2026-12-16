@@ -141,11 +141,25 @@ fn software_multi_stream_order_tail_and_reuse() -> Result<()> {
     assert_eq!(reports[0].as_ref().unwrap().plan.capacity(), 9);
     assert_eq!(reports[1].as_ref().unwrap().plan.capacity(), 2);
     assert_eq!(pool.wave_limits(), [9, 2]);
+    assert_eq!(pool.wait_policies(), &[Some(WaitPolicy::Blocking), None]);
+    assert!(
+        pool.set_worker_wait_policy(1, WaitPolicy::Adaptive)
+            .is_err()
+    );
+    assert!(
+        pool.set_worker_wait_policy(2, WaitPolicy::Blocking)
+            .is_err()
+    );
+    pool.set_worker_wait_policy(0, WaitPolicy::PollOnce)?;
+    assert_eq!(pool.wait_policies(), &[Some(WaitPolicy::PollOnce), None]);
     assert!(pool.set_batch_limits(&[1, 1]).is_err());
     let expired = JobEpoch::default();
     expired.cancel();
     assert!(pool.execute_current(jobs(50, 2), &expired)?.is_none());
     for n in [11, 13, 2, 1, 72, 97] {
+        if n == 2 {
+            pool.set_worker_wait_policy(0, WaitPolicy::Adaptive)?;
+        }
         let batch = pool
             .execute_current(jobs(n, 2), &JobEpoch::default())?
             .unwrap();

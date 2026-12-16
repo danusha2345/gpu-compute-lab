@@ -5,7 +5,7 @@ use gpu_compute_lab::{
     input, reference,
     scheduler::{Batch, Job, JobEpoch, Pool},
     validate,
-    vulkan::StreamProfile,
+    vulkan::{StreamPlan, StreamProfile, WaitPolicy},
 };
 use std::{
     cmp::Ordering,
@@ -20,7 +20,8 @@ const STEPS: u32 = 2;
 const JOBS: usize = 128;
 const RUNS: usize = 9;
 const MODES: [&str; 3] = ["single", "batch", "adaptive"];
-const USAGE: &str = "usage: adaptive_pool [--budget-us=1000] <PCI> [<PCI> ...]";
+const USAGE: &str =
+    "usage: adaptive_pool [--budget-us=1000] <PCI> [<PCI> ...] | adaptive_pool --switch <PCI>";
 
 fn parse(args: impl Iterator<Item = String>) -> Result<(Vec<String>, Duration)> {
     let mut addresses = Vec::new();
@@ -207,7 +208,7 @@ fn cancellation(pool: &mut Pool) -> Result<()> {
     const ATTEMPTS: usize = 21;
     let mut timed = Vec::with_capacity(ATTEMPTS);
     for trial in 0..ATTEMPTS {
-        if let Some(ns) = switch_once(pool, trial)? {
+        if let Some(ns) = switch_once(pool, trial, "blocking")? {
             timed.push(ns);
         }
     }
@@ -228,7 +229,7 @@ fn cancellation(pool: &mut Pool) -> Result<()> {
     Ok(())
 }
 
-fn switch_once(pool: &mut Pool, trial: usize) -> Result<Option<u128>> {
+fn switch_once(pool: &mut Pool, trial: usize, policy: &str) -> Result<Option<u128>> {
     // Try to revoke inside a host call. There is no public signal for
     // physical GPU start. Scheduler timing can also let the request finish.
     let (src, wanted) = workload(RUNS + 2 + 2 * trial, JOBS);
@@ -274,7 +275,7 @@ fn switch_once(pool: &mut Pool, trial: usize) -> Result<Option<u128>> {
         "race"
     };
     println!(
-        "cancel pre_cancel=pass recovered=true status={status} gpu_inflight=unknown returned_old={} published_old=false old_call_ns={} cancel_request_to_next_ns={} cancel_return_to_next_ns={}",
+        "cancel trial={trial} policy={policy} recovered=true status={status} gpu_inflight=unknown returned_old={} published_old=false old_call_ns={} cancel_request_to_next_ns={} cancel_return_to_next_ns={}",
         result.is_some(),
         returned.duration_since(began).as_nanos(),
         completed.duration_since(requested).as_nanos(),
@@ -293,6 +294,13 @@ fn outcome(a: u128, b: u128) -> &'static str {
 }
 
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--switch") {
+        let args: Vec<_> = std::env::args().skip(2).collect();
+        let [pci] = args.as_slice() else {
+            return Err(USAGE.into());
+        };
+        return compare_switches(pci);
+    }
     let (pci, budget) = parse(std::env::args().skip(1))?;
     let adapters = || {
         pci.iter()
@@ -369,6 +377,56 @@ fn main() -> Result<()> {
         outcome(tuned, batch),
         batch as f64 / tuned as f64
     );
+    Ok(())
+}
+
+/// Hold the shader, queue, plan and worker fixed across policies. The
+/// normal adaptive mode may choose different plans between invocations.
+fn compare_switches(pci: &str) -> Result<()> {
+    const N: usize = 21;
+    let modes = [
+        ("blocking", WaitPolicy::Blocking),
+        ("poll_once", WaitPolicy::PollOnce),
+        ("adaptive", WaitPolicy::Adaptive),
+    ];
+    let selected = Adapter::select(pci, Some(Backend::Vulkan))?;
+    let plan = StreamPlan { batch: 8, depth: 4 };
+    // SAFETY: same trusted in-bounds step kernel used for CPU verification.
+    let mut pool = unsafe {
+        Pool::with_spirv_streams(
+            vec![selected],
+            WORDS,
+            include_bytes!("../src/vulkan/step.spv"),
+            vec![plan],
+        )?
+    };
+    let mut samples: [Vec<u128>; 3] = Default::default();
+    for trial in 0..N {
+        let (warm, expected) = workload(100 + trial, JOBS);
+        for index in (0..3).map(|i| (i + trial) % 3) {
+            let (label, policy) = modes[index];
+            pool.set_worker_wait_policy(0, policy)?;
+            verify(&pool.execute(jobs(&warm))?, &expected)?;
+            if let Some(ns) = switch_once(&mut pool, trial, label)? {
+                samples[index].push(ns);
+            }
+        }
+    }
+    for ((label, _), mut values) in modes.into_iter().zip(samples) {
+        let count = values.len();
+        if count == 0 {
+            return Err(format!(
+                "{label}: no observed cancellations during a host call"
+            ));
+        }
+        values.sort_unstable();
+        println!(
+            "PASS switch_wait target={pci} policy={label} words={WORDS} steps={STEPS} batch=8 depth=4 attempts={N} eligible={count} published_old=0 verified_p50_ns={} verified_p95_ns={} max_ns={}",
+            values[(count - 1) / 2],
+            values[(95 * count).div_ceil(100) - 1],
+            values[count - 1]
+        );
+    }
     Ok(())
 }
 

@@ -4,7 +4,7 @@ use super::{
     Adapter, Backend, ComputeQueue, Device, Duration, JobEpoch, Payload, Pool, Result, devices,
     mpsc,
 };
-use crate::vulkan::{Pipeline, Queue, StreamPlan, StreamProfile};
+use crate::vulkan::{Pipeline, Queue, StreamPlan, StreamProfile, WaitPolicy};
 
 pub(super) enum WorkerQueue {
     Direct(Box<dyn ComputeQueue>),
@@ -29,11 +29,19 @@ impl WorkerQueue {
         }
     }
 
+    pub(super) fn wait_policy(&self) -> Option<WaitPolicy> {
+        match self {
+            Self::Direct(_) => None,
+            Self::Stream { pipe, .. } => Some(pipe.wait_policy()),
+        }
+    }
+
     pub(super) fn run(
         &mut self,
         data: &mut Payload,
         steps: u32,
         epoch: Option<&JobEpoch>,
+        wait_policy: Option<WaitPolicy>,
     ) -> Result<bool> {
         match self {
             Self::Direct(q) => {
@@ -43,9 +51,15 @@ impl WorkerQueue {
                 }
                 Ok(true)
             }
-            Self::Stream { pipe, batch } => pipe.stream(data.jobs(), steps, *batch, || {
-                epoch.is_none_or(JobEpoch::is_current)
-            }),
+            Self::Stream { pipe, batch } => {
+                let policy = wait_policy.ok_or("missing stream wait policy")?;
+                if pipe.wait_policy() != policy {
+                    pipe.set_wait_policy(policy)?;
+                }
+                pipe.stream(data.jobs(), steps, *batch, || {
+                    epoch.is_none_or(JobEpoch::is_current)
+                })
+            }
         }
     }
 }
@@ -108,6 +122,28 @@ fn check_plan(words: usize, plan: StreamPlan) -> Result<()> {
 }
 
 impl Pool {
+    /// Selected policy for the next wave. None identifies a direct worker
+    /// without a Vulkan pipeline, including a synchronous Vulkan plan.
+    pub fn wait_policies(&self) -> &[Option<WaitPolicy>] {
+        &self.wait_policies
+    }
+
+    /// Change one streaming worker independently between calls. Workers
+    /// only receive this selection with their next assigned work.
+    pub fn set_worker_wait_policy(&mut self, worker: usize, policy: WaitPolicy) -> Result<()> {
+        if self.tx.is_empty() {
+            return Err("GPU pool closed".into());
+        }
+        let current = self
+            .wait_policies
+            .get_mut(worker)
+            .ok_or("invalid GPU worker")?
+            .as_mut()
+            .ok_or("worker has no Vulkan pipeline")?;
+        *current = policy;
+        Ok(())
+    }
+
     /// Current maximum jobs per host call in device order. Each streaming
     /// call can contain multiple submissions. Poll between execute calls.
     pub fn wave_limits(&self) -> &[usize] {

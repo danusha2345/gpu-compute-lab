@@ -1,10 +1,13 @@
 //! One cached command per specialization for a single job, one per batch
 //! length for multiple jobs, and a separate command for table and copy work.
 mod flight;
+mod timestamps;
 use super::{Buffer, Buffers, Result, device::Context};
 use crate::transfer;
 use ash::{Device, vk};
 pub(super) use flight::Flight;
+pub use timestamps::GpuTiming;
+use timestamps::Queries;
 use vk::{AccessFlags as Access, PipelineStageFlags as Stage};
 
 const COMPUTE: vk::ShaderStageFlags = vk::ShaderStageFlags::COMPUTE;
@@ -82,6 +85,12 @@ struct Geometry {
 struct Recording {
     cmd: vk::CommandBuffer,
     key: Option<Geometry>,
+}
+
+struct Targets<'a> {
+    data: &'a [Buffer; 2],
+    sets: &'a [vk::DescriptorSet; 2],
+    queries: Option<&'a Queries>,
 }
 
 impl Recording {
@@ -370,9 +379,12 @@ impl Commands {
         };
         let cmd = rec.cmd;
         if rec.key != Some(key) {
-            self.record(cmd, slot.pipeline, key, &b.data, &self.sets, |job| {
-                b.io(job, count)
-            })?;
+            let targets = Targets {
+                data: &b.data,
+                sets: &self.sets,
+                queries: None,
+            };
+            self.record(cmd, slot.pipeline, key, targets, |job| b.io(job, count))?;
             if count == 1 {
                 self.slots[index].single.key = Some(key);
             } else {
@@ -383,25 +395,104 @@ impl Commands {
         self.submit(queue, cmd)
     }
 
+    fn begin_compute(&self, cmd: vk::CommandBuffer, pipeline: vk::Pipeline, n: u32) -> Result<()> {
+        self.begin(cmd)?;
+        // SAFETY: one pipeline and push constant for the entire recording.
+        // All jobs have the queue's immutable word count and descriptor ABI.
+        unsafe {
+            self.dev
+                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+            self.dev
+                .cmd_push_constants(cmd, self.pipeline_layout, COMPUTE, 0, &n.to_ne_bytes());
+        }
+        Ok(())
+    }
+
+    fn dispatch(
+        &self,
+        cmd: vk::CommandBuffer,
+        key: Geometry,
+        n: u32,
+        sets: &[vk::DescriptorSet; 2],
+    ) {
+        let compute = Stage::COMPUTE_SHADER;
+        // SAFETY: validated grid and alternating, distinct work buffers.
+        // Each job starts with descriptor set 0 and independent input.
+        unsafe {
+            for step in 0..key.steps {
+                if step != 0 {
+                    self.barrier(
+                        cmd,
+                        compute,
+                        Access::SHADER_WRITE,
+                        compute,
+                        Access::SHADER_READ | Access::SHADER_WRITE,
+                    );
+                }
+                self.dev.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.pipeline_layout,
+                    0,
+                    &[sets[(step % 2) as usize]],
+                    &[],
+                );
+                self.dev.cmd_dispatch(cmd, n.div_ceil(key.group), 1, 1);
+            }
+        }
+    }
+
+    fn record_shared(
+        &self,
+        cmd: vk::CommandBuffer,
+        pipeline: vk::Pipeline,
+        key: Geometry,
+        n: u32,
+        sets: &[vk::DescriptorSet; 2],
+    ) -> Result<()> {
+        debug_assert_eq!(key.count, 1);
+        self.begin_compute(cmd, pipeline, n)?;
+        // Buffer::write flushes the full mapped input before submission.
+        // The first dispatch reads side zero and replaces side one.
+        self.barrier(
+            cmd,
+            Stage::HOST,
+            Access::HOST_WRITE,
+            Stage::COMPUTE_SHADER,
+            Access::SHADER_READ | Access::SHADER_WRITE,
+        );
+        self.dispatch(cmd, key, n, sets);
+        // Cover both parity choices, including a later host overwrite of
+        // side zero after a discarded result. No transfer commands here.
+        self.barrier(
+            cmd,
+            Stage::COMPUTE_SHADER,
+            Access::SHADER_WRITE,
+            Stage::HOST,
+            Access::HOST_READ | Access::HOST_WRITE,
+        );
+        // SAFETY: matching begin; readback follows fence and invalidate.
+        unsafe { self.dev.end_command_buffer(cmd) }.map_err(err)
+    }
+
     fn record<'a>(
         &self,
         cmd: vk::CommandBuffer,
         pipeline: vk::Pipeline,
         key: Geometry,
-        data: &[Buffer; 2],
-        sets: &[vk::DescriptorSet; 2],
+        targets: Targets<'_>,
         io: impl Fn(usize) -> (&'a Buffer, &'a Buffer),
     ) -> Result<()> {
-        self.begin(cmd)?;
+        let Targets {
+            data,
+            sets,
+            queries,
+        } = targets;
         let compute = Stage::COMPUTE_SHADER;
         let n = (data[0].bytes / 4) as u32;
-        let point = vk::PipelineBindPoint::COMPUTE;
-        // SAFETY: one pipeline and push constant for the entire recording.
-        // All jobs have the queue's immutable word count and descriptor ABI.
-        unsafe {
-            self.dev.cmd_bind_pipeline(cmd, point, pipeline);
-            self.dev
-                .cmd_push_constants(cmd, self.pipeline_layout, COMPUTE, 0, &n.to_ne_bytes());
+        self.begin_compute(cmd, pipeline, n)?;
+        if let Some(q) = queries {
+            q.begin(cmd, key.count);
         }
         for job in 0..key.count {
             let (input, output) = io(job);
@@ -421,6 +512,9 @@ impl Commands {
                 );
             }
             self.upload(cmd, input, &data[0]);
+            if let Some(q) = queries {
+                q.mark(cmd, 3 * job + 1);
+            }
             self.barrier(
                 cmd,
                 Stage::TRANSFER,
@@ -428,29 +522,9 @@ impl Commands {
                 compute,
                 Access::SHADER_READ,
             );
-            // SAFETY: validated grid and alternating, distinct work buffers.
-            // Each job starts with descriptor set 0 and independent input.
-            unsafe {
-                for step in 0..key.steps {
-                    if step != 0 {
-                        self.barrier(
-                            cmd,
-                            compute,
-                            Access::SHADER_WRITE,
-                            compute,
-                            Access::SHADER_READ | Access::SHADER_WRITE,
-                        );
-                    }
-                    self.dev.cmd_bind_descriptor_sets(
-                        cmd,
-                        point,
-                        self.pipeline_layout,
-                        0,
-                        &[sets[(step % 2) as usize]],
-                        &[],
-                    );
-                    self.dev.cmd_dispatch(cmd, n.div_ceil(key.group), 1, 1);
-                }
+            self.dispatch(cmd, key, n, sets);
+            if let Some(q) = queries {
+                q.mark(cmd, 3 * job + 2);
             }
             // The transfer -> compute -> transfer execution chain also
             // orders the staging read before the write to the same allocation.
@@ -462,6 +536,9 @@ impl Commands {
                 Access::TRANSFER_READ,
             );
             self.upload(cmd, &data[(key.steps % 2) as usize], output);
+            if let Some(q) = queries {
+                q.mark(cmd, 3 * job + 3);
+            }
         }
         self.finish_readback(cmd)
     }

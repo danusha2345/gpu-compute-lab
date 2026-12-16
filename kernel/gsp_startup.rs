@@ -11,6 +11,8 @@ const STALE: i32 = -116;
 
 /// The transport checks the address against its own WPR allocation.
 pub(crate) trait Loader: Transport {
+    fn record(&mut self, snapshot: super::info::Info);
+    fn platform(&self) -> Result<super::cold::Platform>;
     fn launch(&mut self, low: u32, high: u32) -> Result<()>;
 }
 
@@ -78,6 +80,20 @@ fn event(owner: usize, epoch: u64, p: Packet<'_>) -> Result<BootEvent<'_>> {
     }
 }
 
+pub(super) fn geometry(io: &impl Transport, base: usize) -> bool {
+    [
+        (0, 0),
+        (4, 0x40000),
+        (8, PAGE as u32),
+        (12, SLOTS as u32),
+        (20, 1),
+        (24, READ as u32),
+        (28, PAGE as u32),
+    ]
+    .into_iter()
+    .all(|(off, want)| io.load(base + off) == want)
+}
+
 impl Session {
     pub(super) fn check_owner(&self, io: &impl Transport) -> Result<()> {
         if self.startup.owner.is_some_and(|id| id != io.owner()) {
@@ -91,6 +107,7 @@ impl Session {
     pub(crate) fn launch(
         &mut self,
         io: &mut impl Loader,
+        scratch: &mut [u8],
         epoch: u64,
         metadata: u64,
         now: u64,
@@ -110,6 +127,9 @@ impl Session {
         self.startup.owner = Some(io.owner());
         self.startup.epoch = epoch;
         self.startup.deadline = Some(deadline);
+        if let Err(code) = self.preload(io, scratch) {
+            return self.host.stop(code);
+        }
         if let Err(code) = io.launch(metadata as u32, (metadata >> 32) as u32) {
             return self.host.stop(code);
         }
@@ -147,20 +167,8 @@ impl Session {
         if self.host.tail == 0 && self.host.seen_head == 0 && io.load(MSG + WRITE) == 0 {
             return Err(AGAIN);
         }
-        for base in [CMD, MSG] {
-            for (off, want) in [
-                (0, 0),
-                (4, 0x40000),
-                (8, PAGE as u32),
-                (12, SLOTS as u32),
-                (20, 1),
-                (24, READ as u32),
-                (28, PAGE as u32),
-            ] {
-                if io.load(base + off) != want {
-                    return self.host.stop(BAD);
-                }
-            }
+        if !geometry(io, CMD) || !geometry(io, MSG) {
+            return self.host.stop(BAD);
         }
         let owner = io.owner();
         let epoch = self.startup.epoch;

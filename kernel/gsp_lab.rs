@@ -181,6 +181,91 @@ fn early(
     require(!host.ready && io.load(CMD + READ) == 2)
 }
 
+// The EDU peer must see both complete frames before emitting any events.
+// INIT_DONE alone is insufficient evidence that configuration was sent.
+fn read_config(
+    peer: &mut Endpoint<false>,
+    io: &mut impl startup::Loader,
+    scratch: &mut [u8],
+) -> Result<()> {
+    let platform = io.platform()?;
+    require(io.load(CMD + WRITE) == 2 && io.load(MSG + WRITE) == 0)?;
+    peer.receive_with(io, scratch, |p| {
+        require(p.function == cold::SYSTEM && system::decode(p.payload) == Some(platform.system))
+    })?;
+    peer.receive_with(io, scratch, |p| {
+        require(p.function == cold::REGISTRY && registry::matches(p.payload, &cold::OPTIONS))
+    })
+}
+
+// Independent synthetic response. Sparse GPCs and a protected region at
+// either end. The malformed variant overlaps the first region by one byte.
+pub(super) fn static_body(body: &mut [u8; info::BYTES], p: cold::Platform, overlap: bool) {
+    body.fill(0);
+    body[292] = 5;
+    body[300] = 3;
+    body[312] = 2;
+    body[316] = 7;
+    body[840] = 3;
+    let low = 1u64 << 20;
+    body[856..864].copy_from_slice(&(low - 1).to_le_bytes());
+    body[878] = 1;
+    body[896..904].copy_from_slice(&(low - u64::from(overlap)).to_le_bytes());
+    body[904..912].copy_from_slice(&p.first_reserved.wrapping_sub(1).to_le_bytes());
+    body[944..952].copy_from_slice(&p.first_reserved.to_le_bytes());
+    body[952..960].copy_from_slice(&p.fb.wrapping_sub(1).to_le_bytes());
+    body[974] = 1;
+    body[1752..1760].copy_from_slice(&p.fb.to_le_bytes());
+    body[2088..2096].copy_from_slice(&0x1_0000_1000u64.to_le_bytes());
+    body[2096..2104].copy_from_slice(&0x2_0000_2000u64.to_le_bytes());
+    body[2152] = 1;
+    body[2156] = 2;
+    body[2160] = 3;
+}
+
+fn discover(
+    host: &mut Session,
+    peer: &mut Endpoint<false>,
+    io: &mut impl startup::Loader,
+    scratch: &mut [u8],
+    overlap: bool,
+    clock: impl Fn() -> u64,
+) -> Result<()> {
+    let (wire, spare) = scratch.split_at_mut_checked(packet::MAX_WIRE).ok_or(SIZE)?;
+    let body = spare.first_chunk_mut::<{ info::BYTES }>().ok_or(SIZE)?;
+    body.fill(0);
+    let start = clock();
+    host.call(
+        io,
+        wire,
+        info::GET,
+        body,
+        start,
+        start.checked_add(5_000_000_000).ok_or(IO)?,
+    )?;
+    let request = peer.receive(io, wire)?;
+    require(request.sequence == 2 && request.function == info::GET && request.payload == body)?;
+    let platform = io.platform()?;
+    static_body(body, platform, overlap);
+    peer.send(io, wire, info::GET, 0, body)?;
+    if overlap {
+        let before = io.load(CMD + READ);
+        require(matches!(host.poll(io, wire, clock()), Err(BAD)))?;
+        require(host.info.is_none() && host.pending.is_some() && io.load(CMD + READ) == before)?;
+        return Err(BAD);
+    }
+    require(host.poll(io, wire, clock())?.function == info::GET)?;
+    let value = host.info.ok_or(IO)?;
+    require(
+        value.gpc_mask == 5
+            && value.tpcs == 5
+            && value.regions == 3
+            && value.candidate_bytes == platform.first_reserved.checked_sub(1 << 20).ok_or(IO)?
+            && value.handles == [1, 2, 3]
+            && value.bar_pde == [0x1_0000_1000, 0x2_0000_2000],
+    )
+}
+
 // Short exchange for a freshly prepared, empty EDU image. The epoch is
 // part of this private test RPC's payload, not a generic R535 replay guard.
 pub(super) fn exchange(
@@ -191,22 +276,24 @@ pub(super) fn exchange(
     mode: u32,
     clock: impl Fn() -> u64,
 ) -> Result<()> {
-    if epoch == 0 || mode > 7 || scratch.len() != SCRATCH {
+    if epoch == 0 || mode > 8 || scratch.len() != SCRATCH {
         return Err(-22);
     }
     let mut host = Session::default();
     let mut peer = Endpoint::<false>::default();
     let boot_until = clock().checked_add(5_000_000_000).ok_or(IO)?;
-    host.launch(io, epoch, metadata, clock(), boot_until)?;
+    host.launch(io, scratch, epoch, metadata, clock(), boot_until)?;
+    read_config(&mut peer, io, scratch)?;
     require(host.next_boot(io, scratch, clock()) == Err(AGAIN))?;
-    if matches!(mode, 4 | 5 | 7) {
-        early(&mut host, &mut peer, io, scratch, mode, &clock)?;
+    if matches!(mode, 4 | 5 | 7 | 8) {
+        early(&mut host, &mut peer, io, scratch, mode.min(7), &clock)?;
     } else {
         peer.send(io, scratch, INIT_DONE, 0, &[0; 4])?;
     }
     require(host.next_boot(io, scratch, clock())? == BootEvent::Ready)?;
     // In mode 1 C must have damaged INIT_DONE. A clean boot is a test failure.
     require(mode != 1)?;
+    discover(&mut host, &mut peer, io, scratch, mode == 8, &clock)?;
 
     let start = clock();
     let budget = if mode == 2 { 1_000_000 } else { 5_000_000_000 };
@@ -225,12 +312,12 @@ pub(super) fn exchange(
         // A frozen clock or an early poll fails this test without spinning.
         require(matches!(host.poll(io, scratch, clock()), Err(TIMEOUT)))?;
     }
-    // A valid seq=1 and checksum, but the previous (nonzero) generation.
+    // A valid seq=2 and checksum, but the previous (nonzero) generation.
     if mode == 6 {
         // A duplicate completion cannot serve as a response to TEST_RPC.
         peer.send(io, scratch, INIT_DONE, 0, &[0; 4])?;
         require(matches!(host.poll(io, scratch, clock()), Err(BAD)))?;
-        require(host.pending.is_some() && io.load(CMD + READ) == 1)?;
+        require(host.pending.is_some() && io.load(CMD + READ) == 2)?;
         return Err(BAD);
     }
     let echo = match (mode, received) {
@@ -241,7 +328,7 @@ pub(super) fn exchange(
     peer.send(io, scratch, TEST_RPC, 0, &echo.to_le_bytes())?;
     if mode == 2 {
         require(matches!(host.poll(io, scratch, clock()), Err(TIMEOUT)))?;
-        require(host.pending.is_some() && io.load(CMD + READ) == 1 && io.load(MSG + WRITE) == 2)?;
+        require(host.pending.is_some() && io.load(CMD + READ) == 2 && io.load(MSG + WRITE) == 3)?;
         return Err(TIMEOUT);
     }
 
@@ -252,8 +339,10 @@ pub(super) fn exchange(
     if reply.payload != epoch.to_le_bytes() {
         return Err(-116); // ESTALE
     }
-    let consumed = if mode == 7 { 4 } else { 2 };
-    require(host.pending.is_none() && io.load(CMD + READ) == consumed && io.load(MSG + READ) == 1)
+    let consumed = if mode == 7 { 5 } else { 3 };
+    require(host.pending.is_none() && io.load(CMD + READ) == consumed && io.load(MSG + READ) == 4)?;
+    io.record(host.info.ok_or(IO)?);
+    Ok(())
 }
 
 #[cfg(not(test))]
@@ -266,11 +355,45 @@ mod kernel {
         fn gcl_gsp_publish(ctx: *mut c_void, off: usize, value: u32);
         fn gcl_gsp_copy(ctx: *mut c_void, off: usize, buf: *mut u8, write: bool) -> i32;
         fn gcl_gsp_time() -> u64;
+        fn gcl_gsp_platform(ctx: *mut c_void, words: *mut u64) -> i32;
+        fn gcl_gsp_record(ctx: *mut c_void, mask: u32, tpcs: u32, regions: u32, bytes: u64);
         fn gcl_gsp_begin(ctx: *mut c_void, low: u32, high: u32) -> i32;
     }
 
     struct Bus(*mut c_void);
     impl startup::Loader for Bus {
+        fn record(&mut self, snapshot: info::Info) {
+            // SAFETY: only copied scalars, no DMA addresses or references.
+            unsafe {
+                gcl_gsp_record(
+                    self.0,
+                    snapshot.gpc_mask,
+                    snapshot.tpcs,
+                    snapshot.regions,
+                    snapshot.candidate_bytes,
+                )
+            };
+        }
+        fn platform(&self) -> Result<cold::Platform> {
+            let mut words = [0u64; 7];
+            // SAFETY: the EDU binding writes seven host-endian words synchronously.
+            let rc = unsafe { gcl_gsp_platform(self.0, words.as_mut_ptr()) };
+            if rc != 0 {
+                return Err(rc);
+            }
+            let [bar0, bar1, bar3, bdf, max_user_va, fb, first_reserved] = words;
+            Ok(cold::Platform {
+                system: system::System {
+                    bar0,
+                    bar1,
+                    bar3,
+                    bdf: u32::try_from(bdf).map_err(|_| BAD)?,
+                    max_user_va,
+                },
+                fb,
+                first_reserved,
+            })
+        }
         fn launch(&mut self, low: u32, high: u32) -> Result<()> {
             // SAFETY: live, exclusive EDU fixture with validated mappings.
             let code = unsafe { gcl_gsp_begin(self.0, low, high) };

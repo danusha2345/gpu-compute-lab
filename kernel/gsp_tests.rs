@@ -9,6 +9,9 @@ struct Memory {
     dma_pages: usize,
     break_at: Option<usize>,
     corrupt: bool,
+    drift: bool,
+    device: u8,
+    recorded: Option<info::Info>,
     substitute_epoch: Option<u64>,
     mailbox: Option<(u32, u32)>,
     published: Vec<(usize, u32)>,
@@ -30,6 +33,9 @@ impl Memory {
             dma_pages: 0,
             break_at: None,
             corrupt: false,
+            drift: false,
+            device: 0,
+            recorded: None,
             substitute_epoch: None,
             mailbox: None,
             published: vec![],
@@ -42,10 +48,34 @@ impl Memory {
 const META: u64 = 0x1020_3040_5060_7000;
 
 impl startup::Loader for Memory {
+    fn record(&mut self, snapshot: info::Info) {
+        assert!(self.recorded.replace(snapshot).is_none());
+    }
+    fn platform(&self) -> Result<cold::Platform> {
+        let bus = u32::from(self.device);
+        let offset = u64::from(self.device) << 30;
+        Ok(cold::Platform {
+            system: system::System {
+                bar0: 0xf000_0000 + (u64::from(bus) << 20),
+                bar1: 0x10_0000_0000 + (offset << 7),
+                bar3: 0x20_0000_0000 + (offset << 7),
+                bdf: if self.drift && self.moves > 0 {
+                    0x30
+                } else {
+                    (bus << 8) | 0x28
+                },
+                max_user_va: 0x7fff_ffff_f000,
+            },
+            fb: (24 << 30) + offset,
+            first_reserved: 0x5_f580_0000 + offset,
+        })
+    }
     fn launch(&mut self, low: u32, high: u32) -> Result<()> {
         if self.mailbox.is_some() || (low, high) != (0x5060_7000, 0x1020_3040) {
             return Err(-22);
         }
+        assert_eq!(self.load(CMD + WRITE), 2);
+        assert_eq!(self.load(MSG + WRITE), 0);
         self.mailbox = Some((low, high));
         Ok(())
     }
@@ -74,7 +104,7 @@ impl Transport for Memory {
             self.dma_pages += 1
         }
         if write {
-            if off == MSG + 2 * PAGE
+            if off == MSG + 3 * PAGE
                 && let Some(epoch) = self.substitute_epoch
             {
                 let p = packet::decode(buf).unwrap();
@@ -83,7 +113,7 @@ impl Transport for Memory {
                     .unwrap();
             }
             self.data[off..off + PAGE].copy_from_slice(buf);
-            if self.corrupt {
+            if self.corrupt && off > MSG {
                 self.data[off + 80] ^= 1;
             }
         } else {
@@ -122,23 +152,32 @@ fn short_exchange_checks_both_wire_epochs_and_counts_dma_pages() {
             });
             assert_eq!(result, expected);
             if mode == 1 {
-                assert_eq!(io.dma_pages, 1);
-                assert_eq!(io.published, [(MSG + WRITE, 1)]);
+                assert_eq!(io.dma_pages, 3);
+                assert_eq!(
+                    io.published,
+                    [
+                        (CMD + WRITE, 2),
+                        (MSG + READ, 1),
+                        (MSG + READ, 2),
+                        (MSG + WRITE, 1)
+                    ]
+                );
                 assert!(packet::decode(&io.data[MSG + PAGE..MSG + 2 * PAGE]).is_none());
                 continue;
             }
-            assert_eq!(io.dma_pages, 3);
-            assert_eq!(io.load(CMD + WRITE), 1);
-            assert_eq!(io.load(MSG + READ), 1);
-            assert_eq!(io.load(MSG + WRITE), 2);
-            assert_eq!(io.load(CMD + READ), if mode == 2 { 1 } else { 2 });
-            let cmd = packet::decode(&io.data[CMD + PAGE..CMD + 2 * PAGE]).unwrap();
-            let reply = packet::decode(&io.data[MSG + 2 * PAGE..MSG + 3 * PAGE]).unwrap();
-            assert_eq!((cmd.sequence, cmd.result), (0, REQUEST_RESULT));
+            assert_eq!(io.dma_pages, 7);
+            assert_eq!(io.load(CMD + WRITE), 4);
+            assert_eq!(io.load(MSG + READ), 4);
+            assert_eq!(io.load(MSG + WRITE), 3);
+            assert_eq!(io.load(CMD + READ), if mode == 2 { 2 } else { 3 });
+            assert_eq!(io.recorded.is_some(), mode == 0);
+            let cmd = packet::decode(&io.data[CMD + 4 * PAGE..CMD + 5 * PAGE]).unwrap();
+            let reply = packet::decode(&io.data[MSG + 3 * PAGE..MSG + 4 * PAGE]).unwrap();
+            assert_eq!((cmd.sequence, cmd.result), (3, REQUEST_RESULT));
             assert_eq!(cmd.payload, epoch.to_le_bytes());
             assert_eq!(
                 (reply.sequence, reply.result, reply.function),
-                (1, 0, cmd.function)
+                (2, 0, cmd.function)
             );
             let echoed = if mode != 3 {
                 epoch
@@ -161,7 +200,7 @@ fn short_exchange_detects_a_wrong_upper_half_even_in_normal_mode() {
         lab::exchange(&mut io, &mut work, META, 0x1_0000_0001, 0, || 0),
         Err(-116)
     );
-    assert_eq!(io.dma_pages, 3);
+    assert_eq!(io.dma_pages, 7);
 }
 
 #[test]
@@ -173,7 +212,7 @@ fn short_exchange_rejects_invalid_inputs_and_unobserved_faults() {
         Err(-22)
     );
     assert_eq!(
-        lab::exchange(&mut io, &mut work, META, 1, 8, || 0),
+        lab::exchange(&mut io, &mut work, META, 1, 9, || 0),
         Err(-22)
     );
     assert_eq!(
@@ -186,22 +225,24 @@ fn short_exchange_rejects_invalid_inputs_and_unobserved_faults() {
     );
     assert_eq!(io.moves, 0);
     assert_eq!(lab::exchange(&mut io, &mut work, META, 1, 1, || 0), Err(IO));
-    assert_eq!(io.dma_pages, 1);
+    assert_eq!(io.dma_pages, 3);
     let mut io = Memory::new();
     // No passage of real time means there was no timeout to report.
     assert_eq!(lab::exchange(&mut io, &mut work, META, 1, 2, || 0), Err(IO));
-    assert_eq!(io.load(MSG + WRITE), 1);
+    assert_eq!(io.load(MSG + WRITE), 2);
 }
 
 #[test]
 fn short_exchange_stops_immediately_at_each_failed_page_move() {
     let mut work = vec![0; lab::SCRATCH];
-    for fail in 1..=6 {
+    for fail in 1..=14 {
         let mut io = Memory::new();
         io.break_at = Some(fail);
         assert_eq!(lab::exchange(&mut io, &mut work, META, 1, 0, || 0), Err(IO));
         assert_eq!(io.moves, fail);
-        assert_eq!(io.published.len(), fail - 1);
+        assert_eq!(io.published.len(), fail.saturating_sub(2));
+        assert_eq!(io.mailbox.is_some(), fail > 2);
+        assert_eq!(io.recorded, None);
     }
 }
 

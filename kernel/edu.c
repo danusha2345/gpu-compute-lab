@@ -155,6 +155,9 @@ struct edu_bus {
     struct edu_device *device;
     bool corrupt;
     bool launched;
+    u32 fault, mask, tpcs, regions;
+    u64 candidate;
+    unsigned int snapshots;
     dma_addr_t metadata;
     u8 *cpu;
     dma_addr_t dma;
@@ -213,6 +216,8 @@ int gcl_gsp_copy(void *ctx, size_t off, u8 *data, bool write)
         off > GSP_BYTES - BLOCK)
         return -EINVAL;
     if (write && off < GSP_MSG) {
+        if (b->fault == 12 && off == GSP_CMD + 2 * BLOCK)
+            return -EIO;
         memcpy(b->cpu + off, data, BLOCK);
         return 0;
     }
@@ -421,8 +426,43 @@ static int edu_queue_readback(struct edu_boot *s)
 /* This fixture supplies the peer header only after verifying cold MSG. */
 static void edu_peer_ready(struct edu_bus *b)
 {
-    memcpy(b->cpu + GSP_MSG, b->cpu + GSP_CMD, 32);
+    /* Copy geometry only. CMD already has two entries on cold launch.
+     * The producer index at +16 belongs exclusively to the MSG peer. */
+    memcpy(b->cpu + GSP_MSG, b->cpu + GSP_CMD, 16);
+    memcpy(b->cpu + GSP_MSG + 20, b->cpu + GSP_CMD + 20, 12);
     dma_wmb();
+}
+
+/* Never map or dereference the synthetic BAR1/BAR3 or user VA. Only
+ * BAR0 and PCI identity come from the guest's isolated EDU function. */
+int gcl_gsp_platform(void *ctx, u64 *words)
+{
+    struct edu_bus *b = ctx;
+    struct edu_boot *s = container_of(b, struct edu_boot, bus);
+    struct pci_dev *p = s->pdev;
+
+    if (!b->metadata || !s->req || pci_domain_nr(p->bus))
+        return -EINVAL;
+    words[0] = pci_resource_start(p, 0);
+    words[1] = 0x1000000000ULL;
+    words[2] = 0x2000000000ULL;
+    words[3] = ((u32)p->bus->number << 8) | p->devfn;
+    words[4] = 0x7ffffffff000ULL;
+    words[5] = s->req->fb;
+    words[6] = s->first_reserved;
+    if (++b->snapshots == 2 && b->fault == 13)
+        words[1] += BLOCK;
+    return 0;
+}
+
+void gcl_gsp_record(void *ctx, u32 mask, u32 tpcs, u32 regions, u64 bytes)
+{
+    struct edu_bus *b = ctx;
+
+    b->mask = mask;
+    b->tpcs = tpcs;
+    b->regions = regions;
+    b->candidate = bytes;
 }
 
 /* Model the two cold-start mailbox words without any physical mailbox
@@ -433,7 +473,9 @@ int gcl_gsp_begin(void *ctx, u32 low, u32 high)
     struct edu_bus *b = ctx;
     u64 value = ((u64)high << 32) | low;
 
-    if (!b->metadata || b->metadata != value || b->launched)
+    if (!b->metadata || b->metadata != value || b->launched ||
+        b->snapshots != 2 || gcl_gsp_load(b, GSP_CMD + 16) != 2 ||
+        gcl_gsp_load(b, GSP_MSG + 16) || gcl_gsp_load(b, GSP_MSG + 32))
         return -EINVAL;
     b->launched = true;
     edu_peer_ready(b);
@@ -502,10 +544,21 @@ int gcl_boot_step(void *ctx, u32 step, u64 epoch, u32 fault)
         return rc ? rc : edu_queue_readback(s);
     case BOOT_HANDSHAKE:
         s->bus.metadata = s->stage_dma + 6 * BLOCK;
-        mode = fault >= 6 ? fault - 5 : 7;
+        s->bus.fault = fault;
+        mode = fault >= 6 && fault <= 11 ? fault - 5 : (fault == 14 ? 8 : 7);
         s->bus.corrupt = mode == 1;
-        return gcl_gsp_exchange(&s->bus, s->scratch, GSP_SCRATCH, epoch, mode,
-                                s->stage_dma + (GCL_STAGE_PAGES - 1) * BLOCK);
+        rc = gcl_gsp_exchange(&s->bus, s->scratch, GSP_SCRATCH, epoch, mode,
+                              s->stage_dma + (GCL_STAGE_PAGES - 1) * BLOCK);
+        if ((fault == 12 || fault == 13) &&
+            (s->bus.launched || gcl_gsp_load(&s->bus, GSP_CMD + 16) ||
+             s->bus.snapshots != fault - 11))
+            return -EILSEQ;
+        if (rc && (s->bus.mask || s->bus.tpcs || s->bus.regions || s->bus.candidate))
+            return -EILSEQ;
+        if (!rc)
+            dev_info(&s->pdev->dev, "GCL_INFO epoch=%llu mask=%u tpcs=%u regions=%u candidate=%llu\n",
+                     epoch, s->bus.mask, s->bus.tpcs, s->bus.regions, s->bus.candidate);
+        return rc;
     case BOOT_RECHECK:
         return edu_recheck(s);
     default:

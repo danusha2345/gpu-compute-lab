@@ -3,7 +3,7 @@
 [CmdletBinding(DefaultParameterSetName='Archive')]
 param(
     [Parameter(Mandatory,ParameterSetName='Archive')] [string] $Directory,
-    [Parameter(ParameterSetName='Archive')] [ValidateRange(1,3)] [int] $Run = 1,
+    [Parameter(ParameterSetName='Archive')] [ValidateRange(1,2)] [int] $Run = 1,
     [Parameter(Mandatory,ParameterSetName='Live')] [string] $LiveLog,
     [Parameter(Mandatory)] [string] $Module
 )
@@ -12,7 +12,7 @@ $ErrorActionPreference = 'Stop'
 $hash = (Get-FileHash -LiteralPath $Module -Algorithm SHA256).Hash.ToLowerInvariant()
 $archive = $PSCmdlet.ParameterSetName -eq 'Archive'
 if ($archive) {
-    $file = if ($Run -eq 1) { 'vm-startup10.log' } else { "vm-startup10-$Run.log" }
+    $file = "vm-config11-$Run.log"
     $LiveLog = Get-Content -Raw -LiteralPath (Join-Path $Directory $file)
 }
 if (!$LiveLog -or $LiveLog -match 'BUG:|WARNING:|Oops:|Kernel panic|Call Trace:|general protection fault|GCL_[A-Z_]*FAIL') {
@@ -27,13 +27,16 @@ $actual = if ($archive) {
     $LiveLog -split '\r?\n' | Where-Object { $_ -cmatch 'GCL_' }
 }
 $actual = @($actual)
-$faults = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0, 0
-$status = -12, -12, -12, -22, -110, -74, -110, -116, -74, -95, -74, 0, 0
-$pages = 24, 9309, 9316, 9495, 9495, 9495, 9495, 9495, 9495, 9495, 9495, 9495, 9495
-$commands = 0, 0, 0, 0, 1, 82, 86, 86, 82, 84, 86, 96, 96
+$faults = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0, 0
+$status = -12, -12, -12, -22, -110, -74, -110, -116, -74, -95, -74, -5, -116, -74, 0, 0
+$pages = @(24, 9309, 9316) + @(9495) * 13
+$commands = 0, 0, 0, 0, 1, 86, 94, 94, 86, 88, 94, 80, 80, 94, 104, 104
 $expected = @(
     "GCL_MODULE $hash  /gcl_pci.ko"
     for ($i = 0; $i -lt $faults.Count; $i++) {
+        if ($faults[$i] -eq 0) {
+            'GCL_INFO epoch={0} mask=5 tpcs=5 regions=3 candidate=25592594432' -f ($i + 1)
+        }
         'GCL_BOOT epoch={0} fault={1} rc={2} pages={3} released={3} commands={4} irq={4} quarantine=0' -f
             ($i + 1), $faults[$i], $status[$i], $pages[$i], $commands[$i]
     }
@@ -45,4 +48,4 @@ for ($i = 0; $i -lt $expected.Count; $i++) {
         throw "Unexpected boot marker $($i + 1), expected $($expected[$i])"
     }
 }
-if ($archive) { "PASS boot_session run=$Run epochs=13 faults=11 successful=2 quarantine=0" }
+if ($archive) { "PASS boot_session run=$Run epochs=16 faults=14 successful=2 quarantine=0" }

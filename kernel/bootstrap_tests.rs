@@ -32,9 +32,10 @@ impl Resources for Model {
             (1, Image) | (2, Staging) | (3, Queues) => Err(-12),
             (4, Link) => Err(-22),
             (5, Readback) | (7, Handshake) => Err(-110),
-            (6 | 9 | 11, Handshake) => Err(-74),
+            (6 | 9 | 11 | 14, Handshake) => Err(-74),
             (10, Handshake) => Err(-95),
-            (8, Handshake) => Err(-116),
+            (12, Handshake) => Err(-5),
+            (8 | 13, Handshake) => Err(-116),
             _ => Ok(()),
         }
     }
@@ -152,12 +153,12 @@ fn guest_schedule_checks_faults_before_two_restarts() {
     assert_eq!(
         statuses,
         [
-            -12, -12, -12, -22, -110, -74, -110, -116, -74, -95, -74, 0, 0
+            -12, -12, -12, -22, -110, -74, -110, -116, -74, -95, -74, -5, -116, -74, 0, 0
         ]
     );
-    assert_eq!(b.epoch, 13);
-    assert_eq!(b.io.traces[12], (13, 0, 0, false));
+    assert_eq!(b.epoch, 16);
+    assert_eq!(b.io.traces[15], (16, 0, 0, false));
     b.io.reports_fail = true;
     assert_eq!(b.exercise(), Err(-71));
-    assert_eq!(b.epoch, 14);
+    assert_eq!(b.epoch, 17);
 }

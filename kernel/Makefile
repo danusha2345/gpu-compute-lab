@@ -15,7 +15,7 @@ quiet_cmd_gclrs = RUST    $@
 # Linux modules use direct calls to exported memory routines, not a userspace
 # GOT. Reject any unexpected indirect branches before objtool checks the object.
 
-$(obj)/gcl_policy.S: $(src)/policy.rs $(src)/bootstrap.rs $(src)/ga10x_link.rs $(src)/edu.rs $(src)/gsp.rs $(src)/gsp_sequencer.rs $(src)/gsp_startup.rs $(src)/gsp_lab.rs $(src)/gsp_packet.rs $(src)/gsp_libos.rs $(src)/ga10x.rs $(src)/ga10x_start.rs $(src)/ga10x_boot.rs $(src)/ga10x_wpr.rs $(src)/trace.rs $(src)/trace_io.rs $(src)/gpfifo.rs $(src)/queue.rs $(src)/quotas.rs $(src)/upload.rs $(src)/retained.rs $(src)/peer.rs $(src)/pair_io.rs $(src)/virtio_wire.rs $(src)/nv_mmu.rs $(src)/nv_channel.rs $(src)/copy_plan.rs $(src)/ce.rs FORCE
+$(obj)/gcl_policy.S: $(src)/policy.rs $(src)/bootstrap.rs $(src)/ga10x_link.rs $(src)/edu.rs $(src)/gsp.rs $(src)/gsp_static.rs $(src)/gsp_cold.rs $(src)/gsp_registry.rs $(src)/gsp_system.rs $(src)/gsp_sequencer.rs $(src)/gsp_startup.rs $(src)/gsp_lab.rs $(src)/gsp_packet.rs $(src)/gsp_libos.rs $(src)/ga10x.rs $(src)/ga10x_start.rs $(src)/ga10x_boot.rs $(src)/ga10x_wpr.rs $(src)/trace.rs $(src)/trace_io.rs $(src)/gpfifo.rs $(src)/queue.rs $(src)/quotas.rs $(src)/upload.rs $(src)/retained.rs $(src)/peer.rs $(src)/pair_io.rs $(src)/virtio_wire.rs $(src)/nv_mmu.rs $(src)/nv_channel.rs $(src)/copy_plan.rs $(src)/ce.rs FORCE
 	$(call if_changed,gclrs)
 
 $(obj)/gcl_policy.o: $(obj)/gcl_policy.S

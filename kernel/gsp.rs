@@ -1,15 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! R535.113.01 swapped-RX rings. One serialized owner per endpoint.
+#[path = "gsp_cold.rs"]
+mod cold;
+#[path = "gsp_static.rs"]
+mod info;
 #[path = "gsp_lab.rs"]
 mod lab;
 #[path = "gsp_libos.rs"]
 pub(crate) mod libos;
 #[path = "gsp_packet.rs"]
 pub(crate) mod packet;
+#[path = "gsp_registry.rs"]
+mod registry;
 #[path = "gsp_sequencer.rs"]
 mod sequencer;
 #[path = "gsp_startup.rs"]
 mod startup;
+#[path = "gsp_system.rs"]
+mod system;
 use startup::{BootEvent, RUN_SEQUENCE, Startup, line};
 #[cfg(test)]
 #[path = "gsp_tests.rs"]
@@ -182,6 +190,8 @@ impl<const HOST: bool> Endpoint<HOST> {
 pub(crate) struct Session {
     host: Endpoint<true>,
     ready: bool,
+    platform: Option<cold::Platform>,
+    info: Option<info::Info>,
     startup: Startup,
     pending: Option<(u32, u64)>,
 }
@@ -222,8 +232,22 @@ impl Session {
         if now >= deadline {
             return Err(TIMEOUT);
         }
-        if matches!(function, INIT_DONE | RUN_SEQUENCE | LINE_INTR) {
+        if matches!(
+            function,
+            INIT_DONE | RUN_SEQUENCE | LINE_INTR | cold::SYSTEM | cold::REGISTRY
+        ) {
             return Err(-22);
+        }
+        if function == info::GET {
+            if self.platform.is_none()
+                || self.info.is_some()
+                || payload.len() != info::BYTES
+                || payload.iter().any(|&byte| byte != 0)
+            {
+                return Err(-22);
+            }
+        } else if self.platform.is_some() && self.info.is_none() {
+            return Err(-16);
         }
         self.host
             .send(io, scratch, function, REQUEST_RESULT, payload)?;
@@ -242,15 +266,25 @@ impl Session {
         if now >= until {
             return self.host.stop(TIMEOUT);
         }
+        let mut snapshot = None;
+        let platform = self.platform;
         let p = self.host.receive_with(io, scratch, |p| {
             if p.function == LINE_INTR {
                 line(&p)?;
             } else if p.function != function {
                 return Err(BAD);
+            } else if function == info::GET {
+                if p.result != 0 {
+                    return Err(BAD);
+                }
+                snapshot = Some(info::decode(p.payload, platform.ok_or(BAD)?).ok_or(BAD)?);
             }
             Ok(p)
         })?;
         if p.function == function {
+            if let Some(info) = snapshot {
+                self.info = Some(info);
+            }
             self.pending = None;
         }
         Ok(p)

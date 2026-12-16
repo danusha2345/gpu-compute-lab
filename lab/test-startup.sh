@@ -27,12 +27,15 @@ fi
 expected() {
     printf 'GCL_MODULE %s  /gcl_pci.ko\n' "$(sha256sum "$vm/gcl_pci.ko" | cut -d ' ' -f1)"
     local i fault pages
-    local statuses=(-12 -12 -12 -22 -110 -74 -110 -116 -74 -95 -74 0 0)
-    local counts=(0 0 0 0 1 82 86 86 82 84 86 96 96)
+    local statuses=(-12 -12 -12 -22 -110 -74 -110 -116 -74 -95 -74 -5 -116 -74 0 0)
+    local counts=(0 0 0 0 1 86 94 94 86 88 94 80 80 94 104 104)
     local sizes=(24 9309 9316)
     for i in "${!statuses[@]}"; do
-        fault=$((i < 11 ? i + 1 : 0))
+        fault=$((i < 14 ? i + 1 : 0))
         pages=${sizes[i]:-9495}
+        if (( fault == 0 )); then
+            printf 'GCL_INFO epoch=%d mask=5 tpcs=5 regions=3 candidate=25592594432\n' "$((i+1))"
+        fi
         printf 'GCL_BOOT epoch=%d fault=%d rc=%d pages=%d released=%d commands=%d irq=%d quarantine=0\n' \
             "$((i+1))" "$fault" "${statuses[i]}" "$pages" "$pages" "${counts[i]}" "${counts[i]}"
     done

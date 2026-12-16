@@ -10,7 +10,7 @@ param(
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 if ($PSCmdlet.ParameterSetName -eq 'Archive') {
-    $Log = Get-Content -Raw -LiteralPath (Join-Path $Directory "vm-apps15-$Devices.log")
+    $Log = Get-Content -Raw -LiteralPath (Join-Path $Directory "vm-apps16-$Devices.log")
 }
 $slot = switch ($Devices) {1 {'0a'} 2 {'09'} 5 {'03'}}
 $expected = @(
@@ -28,6 +28,11 @@ $expected = @(
     'GCL_RECOVERY timeout=1 canceled=2 scrubbed=4 stale=1 epoch=2 peer_epoch=1 peer_pending=2'
     'GCL_COMPUTE words=8195 launches=18 local_jobs=2 peer_jobs=4 chained_bytes=32780 guards=1'
     'GCL_APPS_OK processes=2 sessions=2 fifo=8 foreign=2 stale=2 zero_reuse=2 close_pending=2'
+    'GCL_PROGRAMS_CHAIN_OK words=2051 copies=3 waits=2 blocked_ms=85 guards=1'
+    'GCL_PROGRAMS_CANCEL_OK reset=1 close=1 preserved=2 recovered=1 canceled=4'
+    'GCL_PROGRAMS_FANOUT_OK depth=8 rejection=1 propagated=2 producer_timeout=1'
+    if ($Devices -gt 1) { 'GCL_PROGRAMS_CROSS_OK devices=2 waits=1 shared_bytes=0' } else { 'GCL_PROGRAMS_CROSS_SKIP reason=single_endpoint' }
+    'GCL_PROGRAMS_OK queues=3 programs=2 opcodes=13'
     'GCL_APPS_PASS'
 )
 $lines=@($Log.TrimEnd([char[]]"`r`n") -split '\r?\n')
@@ -35,4 +40,4 @@ if ($lines.Count -ne $expected.Count) { throw 'Unexpected app record count' }
 for ($i=0; $i -lt $lines.Count; $i++) {
     if ($lines[$i] -cne $expected[$i]) { throw "Unexpected app record $($i+1)" }
 }
-"PASS apps devices=$Devices isolated=2 completed=16 stream=8388681"
+"PASS apps devices=$Devices isolated=2 completed=16 stream=8388681 programs=2 wait=ok"

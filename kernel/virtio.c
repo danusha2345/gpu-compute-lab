@@ -8,6 +8,7 @@
 #include <linux/miscdevice.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/uaccess.h>
 #include <linux/delay.h>
 #include <linux/jiffies.h>
@@ -29,6 +30,7 @@
 #define GCL_APP_RUN 8
 #define GCL_APP_RESET 9
 #define GCL_APP_STALL_TEST 11
+#define GCL_APP_WAIT 16
 #define GCL_APP_TIMEOUT_MS 50
 #define GCL_APP_POLL_MS 5
 static bool app_stall_test;
@@ -41,7 +43,8 @@ module_param(shared_capacity, uint, 0444);
 MODULE_PARM_DESC(shared_capacity, "Capacity per device, separately for shared leases and GCL6 contexts (0 uses all 8 slots)");
 extern int gcl_quota_pick(u64 occupied, u64 charged, u64 caller, u32 limit, u32 capacity);
 extern int gcl_app_request(void **state, u64 device, u64 session,
-                           const u8 *request, size_t len, u8 *reply);
+                           const u8 *request, size_t len, u8 *reply, void *dep);
+extern int gcl_app_progress(void *state, u64 *issued, u64 *completed, u64 *epoch);
 extern int gcl_app_pump(void *state);
 extern int gcl_app_expire(void *state);
 extern void gcl_app_drop(void *state);
@@ -79,6 +82,48 @@ struct gcl_slot {
     u64 fence; // Zero only when not owned by the device.
 };
 
+/* Only these counters survive an imported fd. No reference back to a file,
+ * session, queue, work item, or other dependency. The short lock covers
+ * publication, lookup and unbind, never Rust execution or a sleeping lock. */
+struct gcl_timeline {
+    struct kref refs;
+    u64 epoch, floor, issued, completed;
+    int error;
+    bool closed;
+};
+static DEFINE_SPINLOCK(gcl_timeline_lock);
+
+static void gcl_timeline_free(struct kref *ref)
+{
+    kfree(container_of(ref, struct gcl_timeline, refs));
+}
+
+void gcl_dep_put(void *dep)
+{
+    struct gcl_timeline *line = dep;
+
+    if (line)
+        kref_put(&line->refs, gcl_timeline_free);
+}
+
+int gcl_dep_poll(void *dep, u64 id)
+{
+    struct gcl_timeline *line = dep;
+    int rc = -ECANCELED;
+
+    if (!line)
+        return rc;
+    spin_lock(&gcl_timeline_lock);
+    if (id > line->floor && id <= line->issued) {
+        if (id <= line->completed)
+            rc = 1;
+        else if (!line->closed && !line->error)
+            rc = 0;
+    }
+    spin_unlock(&gcl_timeline_lock);
+    return rc;
+}
+
 struct gcl_vq {
     struct virtqueue *control;
     struct gcl_slot slots[GCL_DEPTH];
@@ -96,6 +141,7 @@ struct gcl_vq {
     struct pid *payer[GCL_DEPTH]; /* One pinned TGID per charged shared slot. */
     unsigned long apps; /* Independent, private CPU contexts, including pending INIT. */
     struct pid *app_payer[GCL_DEPTH];
+    struct gcl_timeline *lines[GCL_DEPTH]; /* Non-owning, for device unbind. */
     u64 admitted, returned, over_quota, no_space;
     unsigned int peak;
     u64 resets, reset_discarded, reset_errors;
@@ -204,6 +250,7 @@ struct gcl_session {
     u64 pair[128]; /* Opaque Rust state, initialized iff permit != 0. */
     u32 app_slot; /* One-based admission, also visible to pair lookups under q->lock. */
     void *app;
+    struct gcl_timeline *line; /* Producer reference, replaced on reset. */
     u8 *app_reply;
     size_t app_bytes;
     struct delayed_work app_work;
@@ -216,6 +263,107 @@ struct gcl_session {
 static void gcl_free(struct kref *ref)
 {
     kfree(container_of(ref, struct gcl_vq, refs));
+}
+
+static const struct file_operations gcl_fops;
+
+/* s->lock held. On reset Rust retains the high-water ID even for canceled
+ * jobs. The new generation can promise only IDs strictly above that floor.
+ * Never let an in-flight batch publish new completions after device removal. */
+static void gcl_app_publish(struct gcl_session *s, struct gcl_timeline *fresh,
+                            bool closing)
+{
+    struct gcl_timeline *line, *release = NULL;
+    u64 issued = 0, completed = 0, epoch = 0;
+    int error = gcl_app_progress(s->app, &issued, &completed, &epoch);
+
+    spin_lock(&gcl_timeline_lock);
+    if (fresh) {
+        release = s->line;
+        if (release)
+            release->closed = true;
+        fresh->epoch = epoch;
+        fresh->floor = issued;
+        fresh->closed = !s->q->live;
+        s->line = fresh;
+        s->q->lines[s->app_slot - 1] = fresh;
+    }
+    line = s->line;
+    if (line && !line->closed && !line->error) {
+        if (!epoch || epoch != line->epoch || completed > issued ||
+            issued < line->issued || completed < line->completed) {
+            line->error = -EPROTO;
+        } else {
+            line->issued = issued;
+            line->completed = completed;
+            line->error = error;
+        }
+    }
+    if (closing && line) {
+        line->closed = true;
+        s->q->lines[s->app_slot - 1] = NULL;
+        s->line = NULL;
+        release = line;
+    }
+    spin_unlock(&gcl_timeline_lock);
+    gcl_dep_put(release);
+}
+
+/* An edge may only target an already published job. Its own ID becomes
+ * visible after import, so even opposite-direction waits cannot form a cycle.
+ * Never take the producer's session mutex while holding the caller's. */
+static int gcl_app_import(struct gcl_session *s, const u8 *request, size_t len,
+                          struct gcl_timeline **dep)
+{
+    struct gcl_session *producer;
+    struct gcl_timeline *line;
+    struct file *file;
+    __le64 args[6];
+    u64 fd, session, epoch, id;
+    int rc = 0;
+
+    if (len != GCL_APP_HEADER)
+        return -EINVAL;
+    memcpy(args, request + 16, sizeof(args));
+    fd = le64_to_cpu(args[0]);
+    session = le64_to_cpu(args[1]);
+    epoch = le64_to_cpu(args[2]);
+    id = le64_to_cpu(args[3]);
+    if (!id || args[4] || args[5])
+        return -EINVAL;
+    if (fd > INT_MAX)
+        return -EBADF;
+    file = fget((int)fd);
+    if (!file)
+        return -EBADF;
+    if (file->f_op != &gcl_fops ||
+        (file->f_mode & (FMODE_READ | FMODE_WRITE)) != (FMODE_READ | FMODE_WRITE)) {
+        rc = -EACCES;
+        goto put;
+    }
+    producer = file->private_data;
+    spin_lock(&gcl_timeline_lock);
+    line = producer->line;
+    if (producer == s)
+        rc = -EINVAL;
+    else if (!producer->q->live)
+        rc = -ENODEV;
+    else if (!line)
+        rc = -EACCES;
+    else if (producer->session != session || line->epoch != epoch || id <= line->floor)
+        rc = -ESTALE;
+    else if (id > line->issued)
+        rc = -EINVAL;
+    else if ((line->error || line->closed) && id > line->completed)
+        rc = -ECANCELED;
+    else {
+        kref_get(&line->refs);
+        *dep = line;
+    }
+    spin_unlock(&gcl_timeline_lock);
+put:
+    fput(file);
+    return rc;
 }
 
 /* RUN alone enables asynchronous progress. One bounded batch per work item
@@ -239,8 +387,13 @@ static void gcl_app_worker(struct work_struct *work)
         goto stop;
 
     rc = gcl_app_pump(s->app);
+    gcl_app_publish(s, NULL, false);
     if (rc == 1) {
         s->app_phase = APP_RUNNING;
+    } else if (rc == 3) {
+        /* Waiting for a producer is not a missing local completion. */
+        s->app_phase = APP_RUNNING;
+        delay = msecs_to_jiffies(GCL_APP_POLL_MS);
     } else if (rc == 2) {
         now = jiffies;
         if (s->app_phase != APP_STALLED) {
@@ -250,6 +403,7 @@ static void gcl_app_worker(struct work_struct *work)
         if (time_after_eq(now, s->app_deadline)) {
             /* Rust records the failure in this session, never in q->status. */
             gcl_app_expire(s->app);
+            gcl_app_publish(s, NULL, false);
             goto stop;
         }
         delay = min(msecs_to_jiffies(GCL_APP_POLL_MS), s->app_deadline - now);
@@ -401,6 +555,7 @@ static void gcl_app_release(struct gcl_session *s)
 static int gcl_app_write(struct gcl_session *s, const u8 *request, size_t len)
 {
     bool init = !s->app_slot;
+    struct gcl_timeline *fresh = NULL, *dep = NULL;
     __le64 wire_op;
     u64 op;
     int rc;
@@ -412,35 +567,62 @@ static int gcl_app_write(struct gcl_session *s, const u8 *request, size_t len)
     rc = gcl_app_admit(s, op);
     if (rc)
         return rc;
+    if (op == GCL_APP_WAIT) {
+        rc = gcl_app_import(s, request, len, &dep);
+        if (rc)
+            return rc;
+    }
+    if (op == GCL_APP_RESET &&
+        (len != GCL_APP_HEADER || memchr_inv(request + 16, 0, GCL_APP_HEADER - 16)))
+        return -EINVAL;
+    /* Allocate before quiescing: memory pressure must not interrupt the
+     * existing worker or invalidate an otherwise healthy generation. */
+    if (init || op == GCL_APP_RESET) {
+        fresh = kzalloc(sizeof(*fresh), GFP_KERNEL_ACCOUNT);
+        if (!fresh) {
+            if (init)
+                gcl_app_release(s);
+            return -ENOMEM;
+        }
+        kref_init(&fresh->refs);
+    }
     if (op == GCL_APP_RESET) {
-        /* Reject malformed reset before disturbing the current generation. */
-        if (len != GCL_APP_HEADER || memchr_inv(request + 16, 0, GCL_APP_HEADER - 16))
-            return -EINVAL;
         gcl_app_quiesce(s);
         s->app_phase = APP_IDLE;
         /* Unbind may have won while the session mutex was dropped. */
         rc = gcl_app_admit(s, op);
-        if (rc)
+        if (rc) {
+            gcl_dep_put(fresh);
             return rc;
+        }
     }
     if (init) {
         s->app_reply = kzalloc(GCL_APP_MAX, GFP_KERNEL_ACCOUNT);
         if (!s->app_reply) {
+            gcl_dep_put(fresh);
             gcl_app_release(s);
             return -ENOMEM;
         }
     }
-    /* Incarnation is immutable and the open file pins q across unbind.
-     * Rust receives only scalar identities and private buffers. */
+    /* Rust takes the imported reference only on success. No pointers to
+     * a foreign fd or device escape the lookup. */
     rc = gcl_app_request(&s->app, s->q->incarnation, s->session,
-                         request, len, s->app_reply);
+                         request, len, s->app_reply, dep);
+    if (rc <= 0)
+        gcl_dep_put(dep);
     if (rc < GCL_APP_HEADER || rc > GCL_APP_MAX || !s->app) {
+        gcl_dep_put(fresh);
         if (init)
             gcl_app_release(s);
-        else
+        else {
+            /* A failed STEP may still have retired a prefix. */
+            if (s->app)
+                gcl_app_publish(s, NULL, false);
             memzero_explicit(s->app_reply, GCL_APP_MAX);
+        }
         return rc < 0 ? rc : -EPROTO;
     }
+    gcl_app_publish(s, fresh, false);
     s->app_bytes = rc;
     s->pos = 0;
     s->pending = true;
@@ -479,6 +661,7 @@ static int gcl_close(struct inode *inode, struct file *file)
          * drain outside both mutexes while the session still pins q. */
         mutex_lock(&s->lock);
         gcl_app_quiesce(s);
+        gcl_app_publish(s, NULL, true);
         mutex_unlock(&s->lock);
         gcl_app_release(s);
     }
@@ -509,8 +692,6 @@ static int gcl_close(struct inode *inode, struct file *file)
     kfree(s);
     return 0;
 }
-
-static const struct file_operations gcl_fops;
 
 /* fget pins the source until both queues have been released. No peer
  * pointers or file references survive the syscall. Lock both devices in
@@ -811,7 +992,14 @@ static void gcl_vq_release(struct virtio_device *vdev)
     unsigned int i, drained = 0;
 
     mutex_lock(&q->lock);
+    /* Cancel pending imports even from an idle, still-open producer.
+     * Its fd retains the owner reference until final release. */
+    spin_lock(&gcl_timeline_lock);
     q->live = false;
+    for (i = 0; i < GCL_DEPTH; i++)
+        if (q->lines[i])
+            q->lines[i]->closed = true;
+    spin_unlock(&gcl_timeline_lock);
     if (q->resets || q->reset_errors)
         pr_info("GCL_CONTEXT_STATS resets=%llu discarded=%llu rejected=%llu retained=%u status=%d inflight=%u\n",
                 q->resets, q->reset_discarded, q->reset_errors, (unsigned int)hweight_long(q->shared),

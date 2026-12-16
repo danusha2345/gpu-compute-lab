@@ -194,7 +194,15 @@ fn wire_errors_and_worker_requeue_follow_open_lifetime() {
         raw.extend_from_slice(payload);
         let mut reply = [0u8; 4160];
         let n = unsafe {
-            io::gcl_app_request(&mut ptr, 1, 7, raw.as_ptr(), raw.len(), reply.as_mut_ptr())
+            io::gcl_app_request(
+                &mut ptr,
+                1,
+                7,
+                raw.as_ptr(),
+                raw.len(),
+                reply.as_mut_ptr(),
+                core::ptr::null_mut(),
+            )
         };
         (
             n,
@@ -380,7 +388,9 @@ fn staged_image_corruption_is_detected_before_compute() {
     a.submit(Kind::Transform, [x, 0, y, 4, 129]).unwrap();
     a.arm(0).unwrap();
     assert_eq!(a.pump(32), 2);
-    let job = a.jobs[0].unwrap();
+    let Some(Job::Buffer(job)) = &a.jobs[0] else {
+        panic!()
+    };
     let c = job.plan.chunk(0).unwrap();
     let pb = (PUSH - RING) as usize;
     let verify = |a: &App<'_>| {
@@ -390,6 +400,7 @@ fn staged_image_corruption_is_detected_before_compute() {
             c,
             0,
             1,
+            Kind::Transform,
         )
         .is_ok()
     };
@@ -431,6 +442,7 @@ fn raw_fd_timeout_blocks_mutations_until_valid_reset() {
                 req.as_ptr(),
                 req.len(),
                 reply.as_mut_ptr(),
+                ptr::null_mut(),
             )
         };
         let value = u64::from_le_bytes(reply[16..24].try_into().unwrap());
@@ -456,4 +468,171 @@ fn raw_fd_timeout_blocks_mutations_until_valid_reset() {
     unsafe {
         io::gcl_app_drop(handle);
     }
+}
+
+#[test]
+fn bytecode_is_canonical_bounded_and_has_exactly_one_final_return() {
+    for bad in [&[][..], &[0; 7], &[0; 9], &[0; 16], &[0; 2056]] {
+        assert_eq!(program::verify(bad), Err(INVALID));
+    }
+    for op in 0..=255u8 {
+        let mut seq = [0u8; 16];
+        seq[0] = op;
+        assert_eq!(program::verify(&seq).is_ok(), (1..=12).contains(&op));
+    }
+    for reg in 0..=255u8 {
+        let mut seq = [0u8; 16];
+        seq[0] = 2;
+        for offset in [1, 2, 3, 10] {
+            seq[offset] = reg;
+            assert_eq!(program::verify(&seq).is_ok(), reg < 8);
+            seq[offset] = 0;
+        }
+    }
+    for byte in [4, 5, 6, 7, 9, 11, 12, 13, 14, 15] {
+        let mut seq = [0u8; 16];
+        seq[0] = 2;
+        seq[byte] = 1;
+        assert_eq!(program::verify(&seq), Err(INVALID));
+    }
+    let mut full = vec![0u8; 2048];
+    for ins in full[..2040].as_chunks_mut::<8>().0 {
+        ins[..4].copy_from_slice(&[2, 0, 0, 1]);
+    }
+    assert_eq!(program::verify(&full), Ok(()));
+    assert_eq!(program::run(&full, 0xffff_fffe, 2), Ok(508));
+    assert_eq!(program::verify(&full[..2040]), Err(INVALID));
+    full[2040] = 2;
+    full.extend([0; 8]);
+    assert_eq!(program::verify(&full), Err(INVALID));
+}
+
+#[test]
+fn programs_are_private_pinned_and_reusable_after_gr_recovery() {
+    let mut s = scratch();
+    let mut data = vec![0xa5; 32768];
+    let mut a = App::new(2, 71, &mut s, &mut data).unwrap();
+    let (x, y) = buffers(&mut a, 16384);
+    a.mem.data.fill(0x31);
+    let mut bytes = [5, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let id = a.mem.programs.load(71, &bytes).unwrap();
+    bytes[0] = 4; // changing the original upload must have no effect
+    for _ in 1..DEPTH {
+        a.mem.programs.load(71, &bytes).unwrap();
+    }
+    assert_eq!(a.mem.programs.load(71, &bytes), Err(ENOSPC));
+    let args = [x, 4092, y, 8, 2051];
+    for bad in [id ^ (1u64 << 32), x, 0] {
+        assert_eq!(a.submit(Kind::Program(bad), args), Err(STALE));
+    }
+    a.submit(Kind::Program(id), args).unwrap();
+    a.arm(1).unwrap();
+    assert_eq!(a.pump(32), 1);
+    assert_eq!(a.pump(32), 2);
+    assert_eq!(a.unload(id), Err(BUSY));
+    assert_eq!(a.expire(), -110);
+    assert_eq!(a.reset(), Ok(1));
+    assert_eq!(&a.mem.data[16392..16396], &[0; 4]);
+    assert_eq!(a.mem.data[16396], 0x31);
+    a.submit(Kind::Program(id), args).unwrap();
+    a.submit(Kind::Transform, [x, 0, y, 0, 1]).unwrap();
+    while a.pending() > 0 {
+        a.step(32).unwrap();
+    }
+    for i in 0..2051usize {
+        let off = 16392 + i * 4;
+        assert_eq!(
+            a.mem.data[off..off + 4],
+            (0x31313131u32 ^ i as u32).to_le_bytes()
+        );
+    }
+    a.unload(id).unwrap();
+    assert_ne!(a.mem.programs.load(71, &bytes).unwrap(), id);
+    assert_eq!(a.submit(Kind::Program(id), args), Err(STALE));
+    a.close().unwrap();
+}
+
+#[test]
+fn wait_blocks_only_its_suffix_and_drops_one_reference_per_slot() {
+    let line = dependency::Mock::default();
+    let handle = core::ptr::from_ref(&line).cast_mut().cast();
+    let mut s = scratch();
+    let mut data = vec![0; 8192];
+    let mut a = App::new(5, 91, &mut s, &mut data).unwrap();
+    let (x, y) = buffers(&mut a, 4096);
+    a.enqueue(x, 0, y, 0, 1).unwrap();
+    unsafe {
+        a.wait_for(handle, 1).unwrap();
+    }
+    a.enqueue(x, 1, y, 1, 2).unwrap();
+    assert_eq!(a.pump(32), 3);
+    assert_eq!((a.copied, a.retired), (1, 1));
+    for _ in 0..64 {
+        assert_eq!(a.step(32), Ok(0));
+    }
+    assert_eq!(a.expire(), STALE);
+    assert_eq!(line.releases.get(), 0);
+    line.status.set(1);
+    assert_eq!(a.pump(32), 0);
+    assert_eq!((a.copied, a.retired, line.releases.get()), (3, 3, 1));
+    for i in 1..=DEPTH {
+        unsafe {
+            a.wait_for(handle, i as u64).unwrap();
+        }
+    }
+    assert_eq!(unsafe { a.wait_for(handle, 1) }, Err(ENOSPC));
+    line.status.set(-125);
+    assert_eq!(a.pump(32), -125);
+    assert_eq!(a.pump(32), -125);
+    assert_eq!(a.reset(), Ok(8));
+    assert_eq!(line.releases.get(), 9);
+    unsafe {
+        a.wait_for(handle, 1).unwrap();
+    }
+    a.close().unwrap();
+    assert_eq!(line.releases.get(), 10);
+}
+
+#[test]
+fn changed_interpreter_or_uploaded_instruction_rejected_before_data_write() {
+    let mut s = scratch();
+    let mut data = vec![0; 8192];
+    let mut a = App::new(1, 9, &mut s, &mut data).unwrap();
+    let (x, y) = buffers(&mut a, 4096);
+    let mut bytes = vec![0u8; 2048];
+    for op in bytes[..2040].as_chunks_mut::<8>().0 {
+        op[0] = 2;
+    }
+    let id = a.mem.programs.load(9, &bytes).unwrap();
+    a.submit(Kind::Program(id), [x, 0, y, 0, 1024]).unwrap();
+    a.arm(0).unwrap();
+    assert_eq!(a.pump(32), 2);
+    let Some(Job::Buffer(b)) = &a.jobs[0] else {
+        panic!()
+    };
+    let c = b.plan.chunk(0).unwrap();
+    let verify = |a: &App<'_>| {
+        let pb = (PUSH - RING) as usize;
+        compute::validate(
+            &a.mem,
+            &a.mem.commands[pb..pb + 4 * gpu::PUSH_WORDS],
+            c,
+            0,
+            1,
+            Kind::Program(id),
+        )
+        .is_ok()
+    };
+    assert!(verify(&a));
+    for page in [memory::CODE, memory::BYTECODE] {
+        for i in 0..2048 {
+            let at = (page - RING) as usize + i;
+            a.mem.commands[at] ^= 1;
+            assert!(!verify(&a));
+            a.mem.commands[at] ^= 1;
+        }
+    }
+    assert!(verify(&a));
+    assert!(a.mem.data.iter().all(|b| *b == 0));
+    a.close().unwrap();
 }

@@ -49,6 +49,13 @@ if busybox grep -qw 'gcl_apps=1' /proc/cmdline; then
     /gcl-submit app-queues || fail apps-client
     apps_state
     busybox rmmod gcl_pci || fail apps-unload
+    # One client now owns several separate queues. Keep the original quota
+    # regression above isolated from this independent module lifetime.
+    busybox insmod /gcl_pci.ko lab=1 multi=1 shared_quota=0 shared_capacity=8 app_stall_test=1 || fail programs-load
+    apps_state
+    /gcl-submit programs || fail programs-client
+    apps_state
+    busybox rmmod gcl_pci || fail programs-unload
     for entry in /sys/module/gcl_pci "$driver" /dev/gcl-vgpu* /sys/bus/virtio/devices/*/gcl_queue; do
         [ ! -e "$entry" ] || fail apps-remains
     done

@@ -6,7 +6,7 @@ use crate::nv_space::Binding;
 use core::mem::MaybeUninit;
 
 const MAX_BUFFERS: usize = 16;
-const CONTROL_PAGES: usize = DEPTH + 5;
+const CONTROL_PAGES: usize = DEPTH + 6;
 const HEAP: u64 = 1 << 21;
 const PA: u64 = 1 << 28;
 const SYS_PA: u64 = 1 << 48;
@@ -15,7 +15,8 @@ pub(super) const PUSH: u64 = RING + PAGE;
 pub(super) const SEM: u64 = PUSH + DEPTH as u64 * PAGE;
 pub(super) const CODE: u64 = SEM + PAGE;
 pub(super) const CB: u64 = CODE + PAGE;
-pub(super) const QMD: u64 = CB + PAGE;
+pub(super) const BYTECODE: u64 = CB + PAGE;
+pub(super) const QMD: u64 = BYTECODE + PAGE;
 // Four upper levels plus one SYS and four data leaves (8 MiB).
 const TABLES: usize = 9;
 pub(super) const LIMIT: u64 = (TABLES as u64 - 5) * HEAP;
@@ -32,6 +33,7 @@ pub(super) struct Scratch {
     sys_slots: [Slot; 6],
     bindings: [MaybeUninit<Option<Binding>>; MAX_BUFFERS + 5],
     buffers: [MaybeUninit<Option<Buffer>>; MAX_BUFFERS],
+    programs: [program::Entry; DEPTH],
     jobs: [MaybeUninit<Option<Job>>; DEPTH],
     tables: [u64; TABLES * TABLE_WORDS],
     controls: [u8; CONTROL_PAGES * PAGE as usize],
@@ -75,6 +77,7 @@ pub(super) struct Memory<'a> {
     pub program: &'a [Mapping; 2],
     allocations: &'a [Handle; 5],
     buffers: &'a mut [Option<Buffer>],
+    pub programs: program::Store<'a>,
     pub commands: &'a mut [u8],
     pub data: &'a mut [u8],
 }
@@ -124,7 +127,7 @@ impl<'a> Memory<'a> {
         queue.mapping = Some(r);
         let (p, ph) = bind(PUSH, DEPTH as u64, Access::ReadOnly)?;
         let (s, sh) = bind(SEM, 1u64, Access::ReadWrite)?;
-        let (code, ch) = bind(CODE, 2u64, Access::ReadOnly)?;
+        let (code, ch) = bind(CODE, 3u64, Access::ReadOnly)?;
         let (qmd, qh) = bind(QMD, 1u64, Access::ReadWrite)?;
         raw.controls.fill(0);
         Ok((
@@ -138,6 +141,7 @@ impl<'a> Memory<'a> {
                 program: raw.program.write([code, qmd]),
                 allocations: install(&mut raw.allocations, [rh, ph, sh, ch, qh]),
                 buffers: empty(&mut raw.buffers),
+                programs: program::Store::new(&mut raw.programs),
                 commands: &mut raw.controls,
                 data,
             },
@@ -163,7 +167,11 @@ impl<'a> Memory<'a> {
             .iter_mut()
             .find(|b| b.is_none())
             .ok_or(ENOSPC)?;
-        let serial = self.serial.checked_add(1).ok_or(EOVERFLOW)?;
+        let serial = self
+            .serial
+            .checked_add(1)
+            .filter(|v| *v <= i32::MAX as u32)
+            .ok_or(EOVERFLOW)?;
         let allocation = self.local.alloc(self.owner, len, PAGE)?;
         let run = self.local.resolve(self.owner, allocation)?;
         let va = HEAP + (run.start - PA);
@@ -265,6 +273,7 @@ impl<'a> Memory<'a> {
             (s, SEM, Access::ReadWrite),
             (code, CODE, Access::ReadOnly),
             (code, CB, Access::ReadOnly),
+            (code, BYTECODE, Access::ReadOnly),
             (qmd, QMD, Access::ReadWrite),
         ] {
             self.ctrl(map, va, PAGE as usize, access)?;

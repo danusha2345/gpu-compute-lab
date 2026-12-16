@@ -7,6 +7,8 @@ mod dma;
 mod dual;
 #[cfg(target_os = "linux")]
 mod objects;
+#[cfg(target_os = "linux")]
+mod programs;
 mod stream;
 #[cfg(target_os = "linux")]
 #[path = "../kernel/trace.rs"]
@@ -197,6 +199,8 @@ fn main() -> io::Result<()> {
         #[cfg(target_os = "linux")]
         [arg] if arg == "app-queues" => return app_queues::run(),
         #[cfg(target_os = "linux")]
+        [arg] if arg == "programs" => return programs::run(),
+        #[cfg(target_os = "linux")]
         [arg, path] if arg == "--app-worker" => return app_queues::worker(path),
         #[cfg(target_os = "linux")]
         [arg, path] if arg == "--compute-peer" => return app_queues::recovery::peer(path),
@@ -230,7 +234,7 @@ fn main() -> io::Result<()> {
         [arg] if arg == "2" => 2,
         _ => {
             return Err(io::Error::other(
-                "usage: gcl-submit 1|2|pre-unbind|post-unbind|stream|display|fault|isolation|dual|dual-fault|dual-reset|objects|objects-fault|pool|pool-fault PCI|dma|dma-fault|app-queues",
+                "usage: gcl-submit 1|2|pre-unbind|post-unbind|stream|display|fault|isolation|dual|dual-fault|dual-reset|objects|objects-fault|pool|pool-fault PCI|dma|dma-fault|app-queues|programs",
             ));
         }
     };

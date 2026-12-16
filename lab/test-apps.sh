@@ -43,6 +43,15 @@ expected() {
     echo 'GCL_RECOVERY timeout=1 canceled=2 scrubbed=4 stale=1 epoch=2 peer_epoch=1 peer_pending=2'
     echo 'GCL_COMPUTE words=8195 launches=18 local_jobs=2 peer_jobs=4 chained_bytes=32780 guards=1'
     echo 'GCL_APPS_OK processes=2 sessions=2 fifo=8 foreign=2 stale=2 zero_reuse=2 close_pending=2'
+    echo 'GCL_PROGRAMS_CHAIN_OK words=2051 copies=3 waits=2 blocked_ms=85 guards=1'
+    echo 'GCL_PROGRAMS_CANCEL_OK reset=1 close=1 preserved=2 recovered=1 canceled=4'
+    echo 'GCL_PROGRAMS_FANOUT_OK depth=8 rejection=1 propagated=2 producer_timeout=1'
+    if (( ${#slots[@]} > 1 )); then
+        echo 'GCL_PROGRAMS_CROSS_OK devices=2 waits=1 shared_bytes=0'
+    else
+        echo 'GCL_PROGRAMS_CROSS_SKIP reason=single_endpoint'
+    fi
+    echo 'GCL_PROGRAMS_OK queues=3 programs=2 opcodes=13'
     echo 'GCL_APPS_PASS'
 }
 diff -u <(expected) <(grep '^GCL_' "$log")

@@ -4,6 +4,7 @@
 use std::{
     fs::{File, OpenOptions},
     io::{self, ErrorKind, Read, Write},
+    os::fd::AsRawFd,
     path::Path,
     time::{Duration, Instant},
 };
@@ -23,6 +24,11 @@ const RESET: u64 = 9;
 const TRANSFORM: u64 = 10;
 const STALL_AFTER: u64 = 11;
 const STATS: u64 = 12;
+const LOAD: u64 = 13;
+const UNLOAD: u64 = 14;
+const DISPATCH: u64 = 15;
+const WAIT: u64 = 16;
+const MAX_PROGRAM: usize = 256 * 8;
 const ETIMEDOUT: i32 = 110;
 const ESTALE: i32 = 116;
 
@@ -32,6 +38,60 @@ pub struct Buffer {
     session: u64,
     id: u64,
     len: u64,
+}
+
+/// Handle to one verified program in the queue that loaded it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Program {
+    session: u64,
+    id: u64,
+}
+
+/// Unsigned u32 arithmetic wraps. Shift and rotation counts use five low bits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum BinaryOp {
+    Add = 2,
+    Sub = 3,
+    Mul = 4,
+    Xor = 5,
+    And = 6,
+    Or = 7,
+    Shl = 8,
+    Shr = 9,
+    Rotr = 10,
+    /// Unsigned comparison, producing 0 or 1.
+    Lt = 11,
+    /// Choose a when the old destination is nonzero, otherwise b.
+    Select = 12,
+}
+
+/// One operation on eight registers. For each word r0 starts with the input,
+/// r1 with its zero-based index in the job, and r2 through r7 with zero.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Instruction {
+    /// Destination and constant.
+    Imm(u8, u32),
+    /// Operation, destination, source a and source b.
+    Binary(BinaryOp, u8, u8, u8),
+    /// Source register. Must be the last instruction.
+    Return(u8),
+}
+
+impl Instruction {
+    pub fn encode(self) -> io::Result<[u8; 8]> {
+        let (op, dst, a, b, immediate) = match self {
+            Self::Imm(dst, imm) => (1, dst, 0, 0, imm),
+            Self::Binary(op, dst, a, b) => (op as u8, dst, a, b, 0),
+            Self::Return(a) => (0, 0, a, 0, 0),
+        };
+        if dst.max(a).max(b) >= 8 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let mut bytes = [op, dst, a, b, 0, 0, 0, 0];
+        bytes[4..].copy_from_slice(&immediate.to_le_bytes());
+        Ok(bytes)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -139,9 +199,9 @@ impl Queue {
             std::array::from_fn(|i| u64::from_le_bytes(words[i]));
         let value_ok = match op {
             INIT => value == args[0] && bytes == 0,
-            ALLOC => value != 0,
+            ALLOC | LOAD => value != 0,
             PUT | GET => value == args[2],
-            COPY | TRANSFORM => value == issued,
+            COPY | TRANSFORM | DISPATCH | WAIT => value == issued,
             RESET => pending == 0,
             STALL_AFTER => value == args[0],
             STATS => value == self.totals.epoch,
@@ -150,7 +210,7 @@ impl Queue {
         // A worker may complete a prefix before RESET takes the file lock.
         // Account for the remaining suffix from this receipt, not a prior poll.
         let outstanding = if op == RESET { value } else { pending };
-        let submitted = u64::from(matches!(op, COPY | TRANSFORM));
+        let submitted = u64::from(matches!(op, COPY | TRANSFORM | DISPATCH | WAIT));
         if session == 0
             || (op != INIT && session != self.session)
             || echoed != op
@@ -258,6 +318,26 @@ impl Queue {
         )
     }
 
+    fn word_spans(
+        &self,
+        src: Buffer,
+        src_offset: u64,
+        dst: Buffer,
+        dst_offset: u64,
+        words: u64,
+    ) -> io::Result<()> {
+        let bytes = words.checked_mul(4).ok_or(ErrorKind::InvalidInput)?;
+        self.check(src, src_offset, bytes)?;
+        self.check(dst, dst_offset, bytes)?;
+        if words == 0
+            || !(src_offset | dst_offset).is_multiple_of(4)
+            || (src == dst && src_offset.abs_diff(dst_offset) < bytes)
+        {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        Ok(())
+    }
+
     /// Enqueue a transform of disjoint, word-aligned byte spans. For word i
     /// within this job, write (x * 1664525 + 1013904223) XOR i with wrapping
     /// u32 arithmetic. The index continues across page boundaries.
@@ -269,18 +349,86 @@ impl Queue {
         dst_offset: u64,
         words: u64,
     ) -> io::Result<u64> {
-        let bytes = words.checked_mul(4).ok_or(ErrorKind::InvalidInput)?;
-        self.check(src, src_offset, bytes)?;
-        self.check(dst, dst_offset, bytes)?;
-        if words == 0
-            || !(src_offset | dst_offset).is_multiple_of(4)
-            || (src == dst && src_offset.abs_diff(dst_offset) < bytes)
-        {
-            return Err(ErrorKind::InvalidInput.into());
-        }
+        self.word_spans(src, src_offset, dst, dst_offset, words)?;
         self.request(
             TRANSFORM,
             &[src.id, src_offset, dst.id, dst_offset, words],
+            &[],
+            &mut [],
+        )
+    }
+
+    /// Load 1 to 256 encoded instructions. The kernel validates the program.
+    pub fn load(&mut self, code: &[u8]) -> io::Result<Program> {
+        if !(8..=MAX_PROGRAM).contains(&code.len()) || !code.len().is_multiple_of(8) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let id = self.request(LOAD, &[code.len() as u64], code, &mut [])?;
+        Ok(Program {
+            session: self.session,
+            id,
+        })
+    }
+
+    /// Load a raw bytecode file, reading at most one byte over the limit.
+    pub fn load_file(&mut self, path: impl AsRef<Path>) -> io::Result<Program> {
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take(MAX_PROGRAM as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        self.load(&bytes)
+    }
+
+    pub fn load_instructions(&mut self, instructions: &[Instruction]) -> io::Result<Program> {
+        if !(1..=MAX_PROGRAM / 8).contains(&instructions.len()) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let mut bytes = Vec::with_capacity(instructions.len() * 8);
+        for &instruction in instructions {
+            bytes.extend(instruction.encode()?);
+        }
+        self.load(&bytes)
+    }
+
+    /// A queued dispatch keeps its program busy until completion or reset.
+    pub fn unload(&mut self, program: Program) -> io::Result<()> {
+        if program.session != self.session {
+            return Err(io::Error::from_raw_os_error(ESTALE));
+        }
+        self.request(UNLOAD, &[program.id], &[], &mut [])?;
+        Ok(())
+    }
+
+    /// Enqueue the program with byte offsets and a count of u32 words.
+    pub fn dispatch(
+        &mut self,
+        program: Program,
+        src: Buffer,
+        src_offset: u64,
+        dst: Buffer,
+        dst_offset: u64,
+        words: u64,
+    ) -> io::Result<u64> {
+        if program.session != self.session {
+            return Err(io::Error::from_raw_os_error(ESTALE));
+        }
+        self.word_spans(src, src_offset, dst, dst_offset, words)?;
+        self.request(
+            DISPATCH,
+            &[program.id, src.id, src_offset, dst.id, dst_offset, words],
+            &[],
+            &mut [],
+        )
+    }
+
+    /// Enqueue a FIFO dependency on a job already issued by another queue.
+    /// This shares completion only. Start both queues with run. If the
+    /// producer abandons that job, the consumer needs reset after ECANCELED.
+    pub fn wait_for(&mut self, producer: &Queue, job: u64) -> io::Result<u64> {
+        let fd = producer.fd.as_raw_fd() as u64;
+        self.request(
+            WAIT,
+            &[fd, producer.session, producer.totals.epoch, job],
             &[],
             &mut [],
         )

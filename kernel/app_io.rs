@@ -69,7 +69,7 @@ unsafe fn destroy(p: *mut Block) {
         std::alloc::dealloc(raw, std::alloc::Layout::from_size_align(n, 4096).unwrap());
     }
 }
-fn transfer(dst: &mut [u8], src: &[u8]) -> Result<()> {
+pub(super) fn transfer(dst: &mut [u8], src: &[u8]) -> Result<()> {
     if dst.len() != src.len() {
         return Err(INVALID);
     }
@@ -78,17 +78,19 @@ fn transfer(dst: &mut [u8], src: &[u8]) -> Result<()> {
 }
 
 impl App<'_> {
-    fn command(
+    // SAFETY: only dispatch passes the C reference for a verified WAIT.
+    unsafe fn command(
         &mut self,
         op: u64,
         args: [u64; 6],
         payload: &[u8],
         out: &mut [u8],
+        dep: *mut c_void,
     ) -> Result<(u64, usize)> {
         if self.recovery.error != 0 && !matches!(op, 9 | 12) {
             return Err(self.recovery.error);
         }
-        if op != 4 && !payload.is_empty() {
+        if !matches!(op, 4 | 13) && !payload.is_empty() {
             return Err(INVALID);
         }
         let value = match (op, args) {
@@ -142,6 +144,19 @@ impl App<'_> {
                 }
                 return Ok((self.recovery.epoch, 32));
             }
+            (13, [n, 0, 0, 0, 0, 0]) if n == payload.len() as u64 => {
+                self.mem.programs.load(self.mem.owner, payload)?
+            }
+            (14, [id, 0, 0, 0, 0, 0]) => {
+                self.unload(id)?;
+                0
+            }
+            (15, [id, a, from, b, to, words]) => {
+                self.submit(Kind::Program(id), [a, from, b, to, words])?
+            }
+            (16, [_, producer, epoch, id, 0, 0])
+                if producer != 0 && producer != self.mem.owner && epoch != 0 =>
+            unsafe { self.wait_for(dep, id)? },
             _ => return Err(INVALID),
         };
         Ok((value, 0))
@@ -150,9 +165,8 @@ impl App<'_> {
         let progress = self
             .jobs
             .get((self.retired & MASK) as usize)
-            .copied()
-            .flatten()
-            .map_or(0, |j| j.done);
+            .and_then(Option::as_ref)
+            .map_or(0, Job::progress);
         [
             self.mem.owner,
             op,
@@ -173,6 +187,7 @@ unsafe fn dispatch(
     session: u64,
     request: &[u8],
     reply: &mut [u8],
+    dep: *mut c_void,
 ) -> Result<i32> {
     let (header, payload) = request.split_at_checked(HEADER).ok_or(INVALID)?;
     let (receipt, out) = reply.split_at_mut_checked(HEADER).ok_or(INVALID)?;
@@ -181,7 +196,7 @@ unsafe fn dispatch(
         *dst = u64::from_le_bytes(*b);
     }
     let [magic, op, a, b, c, d, e, f] = words;
-    if magic != MAGIC {
+    if magic != MAGIC || (op == 16) == dep.is_null() {
         return Err(INVALID);
     }
     let (response, n) = if op == 1 {
@@ -208,7 +223,7 @@ unsafe fn dispatch(
         if app.mem.owner != session {
             return Err(STALE);
         }
-        let (value, n) = app.command(op, [a, b, c, d, e, f], payload, out)?;
+        let (value, n) = unsafe { app.command(op, [a, b, c, d, e, f], payload, out, dep)? };
         (app.receipt(op, value), n)
     };
     for (dst, w) in receipt.as_chunks_mut::<8>().0.iter_mut().zip(response) {
@@ -219,7 +234,8 @@ unsafe fn dispatch(
 
 /// # Safety
 /// C passes the session's unique state slot, a copied request and a disjoint
-/// 4160-byte reply allocation while holding the per-open mutex.
+/// 4160-byte reply allocation while holding the per-open mutex. Only WAIT
+/// passes dep, an owned timeline reference transferred on success.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_app_request(
     state: *mut *mut c_void,
@@ -228,6 +244,7 @@ pub unsafe extern "C" fn gcl_app_request(
     request: *const u8,
     len: usize,
     reply: *mut u8,
+    dep: *mut c_void,
 ) -> i32 {
     if state.is_null() || request.is_null() || reply.is_null() || !(HEADER..=MAX).contains(&len) {
         return INVALID;
@@ -239,6 +256,7 @@ pub unsafe extern "C" fn gcl_app_request(
             session,
             core::slice::from_raw_parts(request, len),
             core::slice::from_raw_parts_mut(reply, MAX),
+            dep,
         )
     }
     .unwrap_or_else(|e| e)
@@ -278,5 +296,27 @@ pub unsafe extern "C" fn gcl_app_drop(state: *mut c_void) {
         let _ = (*p).app.assume_init_mut().close();
         (*p).app.assume_init_drop();
         destroy(p);
+    }
+}
+
+/// # Safety
+/// The caller holds the session mutex and supplies three distinct valid
+/// output pointers. On fault, still publish the completed prefix.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_app_progress(
+    state: *mut c_void,
+    issued: *mut u64,
+    completed: *mut u64,
+    epoch: *mut u64,
+) -> i32 {
+    if state.is_null() || issued.is_null() || completed.is_null() || epoch.is_null() {
+        return INVALID;
+    }
+    unsafe {
+        let app = (*state.cast::<Block>()).app.assume_init_ref();
+        *issued = app.issued;
+        *completed = app.recovery.last_complete;
+        *epoch = app.recovery.epoch;
+        app.recovery.error
     }
 }

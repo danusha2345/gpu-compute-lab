@@ -49,6 +49,7 @@ impl App<'_> {
         match self.step(budget) {
             Err(WAITING) if self.recovery.held.is_some() => 2,
             Err(e) => e,
+            Ok(_) if self.blocked => 3,
             Ok(_) => i32::from(self.pending() != 0),
         }
     }
@@ -64,6 +65,7 @@ impl App<'_> {
             return STALE;
         }
         self.recovery.timeouts = self.recovery.timeouts.saturating_add(1);
+        self.gr.fault();
         self.recovery.error = TIMEOUT;
         TIMEOUT
     }
@@ -95,26 +97,29 @@ impl App<'_> {
         let canceled = self.recovery.canceled.checked_add(count).ok_or(EOVERFLOW)?;
         let mut fresh = NvRing::new(PUSH, DEPTH as u32)?;
         fresh.mapping = Some(self.mem.control[0]);
-        self.mem.validate()?;
-        // Only the head can have written bytes. Clear exactly its committed
-        // prefix. Never touch the untouched suffix or queued destinations.
+        // A WAIT never touches either arena. Only a partial buffer job
+        // can have a dirty prefix. Validate every span before committing.
+        let mut dirty = 0..0;
         if count != 0 {
             let job = self
                 .jobs
                 .get((self.retired & MASK) as usize)
-                .copied()
-                .flatten()
+                .and_then(Option::as_ref)
                 .ok_or(EPROTO)?;
-            if job.done > job.plan.bytes {
-                return Err(EPROTO);
+            if let Job::Buffer(b) = job {
+                if b.done > b.plan.bytes {
+                    return Err(EPROTO);
+                }
+                dirty = self
+                    .mem
+                    .span(b.write, b.plan.dst, b.done, Access::ReadWrite)?;
             }
-            let written = self
-                .mem
-                .span(job.write, job.plan.dst, job.done, Access::ReadWrite)?;
-            clear_prefix(self.mem.data.get_mut(written).ok_or(EPROTO)?);
         }
+        self.gr.reset(&self.mem, epoch)?;
+        clear_prefix(self.mem.data.get_mut(dirty).ok_or(EPROTO)?);
         self.mem.commands.fill(0);
-        self.jobs.fill(None);
+        self.jobs.fill_with(|| None);
+        self.blocked = false;
         *self.queue = fresh;
         self.get = 0;
         self.put = 0;

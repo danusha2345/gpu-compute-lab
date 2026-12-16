@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline verification of the SM86 shader. Never load a CUDA driver."""
+"""Offline verification of both SM86 shaders. Never load a CUDA driver."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -17,7 +17,7 @@ def check(ok, what):
         raise SystemExit("Mismatch: " + what)
 
 
-def elf_text(blob):
+def elf_text(blob, name, registers, cb0):
     check(blob[:6] == b"\x7fELF\x02\x01", "ELF64 little-endian")
     header = struct.unpack_from("<16sHHIQQQIHHHHHH", blob)
     check(header[2] == 190 and header[7] & 0xff == 86, "CUDA sm_86")
@@ -34,9 +34,10 @@ def elf_text(blob):
     strings = data(sections[names])
     by_name = {strings[s[0]:].split(b"\x00", 1)[0]: (i, s)
                for i, s in enumerate(sections)}
-    index, text = by_name[b".text.gcl_transform"]
-    check(text[7] >> 24 == 10 and text[2] & 4, "register count and execute flag")
-    check(by_name[b".nv.constant0.gcl_transform"][1][5] == 376, "CB0 size")
+    symbol = ("gcl_" + name).encode("ascii")
+    index, text = by_name[b".text." + symbol]
+    check(text[7] >> 24 == registers and text[2] & 4, "register count and execute flag")
+    check(by_name[b".nv.constant0." + symbol][1][5] == cb0, "CB0 size")
     check(not any(s[1] in (4, 9) and s[7] == index for s in sections),
           "unexpected text relocation")
     return data(text)
@@ -53,25 +54,35 @@ def main():
     parser.add_argument("--cuobjdump", default="cuobjdump")
     parser.add_argument("--module", type=Path, help="verify code in the lab kernel module")
     args = parser.parse_args()
-    program = (ROOT/"kernel/transform.sm86").read_bytes()
-    check(len(program) == 512 and hashlib.sha256(program).hexdigest() == EXPECTED,
-          "pinned shader")
-    with tempfile.TemporaryDirectory() as d:
-        cubin = Path(d)/"shader.cubin"
-        print(tool(args.ptxas, "--version").splitlines()[-1])
-        tool(args.ptxas, "-arch=sm_86", "-o", cubin, ROOT/"kernel/transform_sm86.ptx")
-        check(elf_text(cubin.read_bytes()) == program, "rebuilt .text")
-        sass = tool(args.cuobjdump, "-sass", cubin)
-        for field in ["160", "168", "170", "174", "118"]:
-            check(f"c[0x0][0x{field}]" in sass, "CB0 reference " + field)
-        for inst in ["LDG.E", "IMAD", "LOP3.LUT", "STG.E", "EXIT"]:
-            check(inst in sass, "instruction " + inst)
-        resource = tool(args.cuobjdump, "-res-usage", cubin)
-        check(re.search(r"REG:10\s+STACK:0\s+SHARED:0\s+LOCAL:0\s+CONSTANT\[0\]:376",
-                        resource), "resource usage")
-    if args.module:
-        check(program in args.module.read_bytes(), "embedded module code")
-    print("GCL_SHADER sm=86 bytes=512 registers=10 cb0=376 sha256=" + EXPECTED)
+    print(tool(args.ptxas, "--version").splitlines()[-1])
+    for name, size, regs, cb0, digest in [
+        ("transform", 512, 10, 376, EXPECTED),
+        ("interpreter", 2048, 23, 384,
+         "d73c3d9af8212a3d5715a4391b0e0adc6dd810f2894ef2d852b60cda4fa44429"),
+    ]:
+        program = (ROOT/f"kernel/{name}.sm86").read_bytes()
+        check(len(program) == size and hashlib.sha256(program).hexdigest() == digest,
+              "pinned shader " + name)
+        with tempfile.TemporaryDirectory() as d:
+            cubin = Path(d)/"shader.cubin"
+            tool(args.ptxas, "-arch=sm_86", "-o", cubin, ROOT/f"kernel/{name}_sm86.ptx")
+            check(elf_text(cubin.read_bytes(), name, regs, cb0) == program, "rebuilt .text")
+            sass = tool(args.cuobjdump, "-sass", cubin)
+            fields = ["160", "168", "170", "174", "118"]
+            instructions = ["LDG.E", "IMAD", "LOP3.LUT", "STG.E", "EXIT"]
+            if name == "interpreter":
+                fields.append("178")
+                instructions.extend(["SHF.R.W.U32", "LDG.E.64"])
+            for field in fields:
+                check(f"c[0x0][0x{field}]" in sass, "CB0 reference " + field)
+            for inst in instructions:
+                check(inst in sass, "instruction " + inst)
+            resource = tool(args.cuobjdump, "-res-usage", cubin)
+            check(re.search(rf"REG:{regs}\s+STACK:0\s+SHARED:0\s+LOCAL:0\s+CONSTANT\[0\]:{cb0}\b",
+                            resource), "resource usage")
+        if args.module:
+            check(program in args.module.read_bytes(), "embedded module code")
+        print(f"GCL_SHADER name={name} sm=86 bytes={size} registers={regs} cb0={cb0} sha256={digest}")
     print("Offline verification only. No GPU execution.")
 
 

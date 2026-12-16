@@ -1,13 +1,33 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Single fixed shader with a private mapped QMD and parameter block.
+//! Two offline shader profiles, with a private QMD, CB0 and instruction page.
 //! The CPU executor consumes validated parameters, never untrusted ISA.
 use super::{
-    Access, Chunk, EPROTO, Memory, Result, SEM, gpu,
-    memory::{CB, CODE, QMD},
+    Access, Chunk, EPROTO, Kind, Memory, Result, SEM, gpu, gr,
+    memory::{BYTECODE, CB, CODE, QMD},
+    program,
 };
 use core::ops::Range;
 
 const PROGRAM: &[u8; 512] = include_bytes!("transform.sm86");
+const INTERPRETER: &[u8; 2048] = include_bytes!("interpreter.sm86");
+pub(super) fn profile(m: &Memory<'_>, kind: Kind) -> Result<gr::Program> {
+    match kind {
+        Kind::Copy => Err(EPROTO),
+        Kind::Transform => Ok(gr::Program::Transform),
+        Kind::Program(id) => Ok(gr::Program::Interpreter {
+            id,
+            registers: program::REGISTERS,
+            instructions: (m.programs.get(id)?.len() / 8) as u32,
+        }),
+    }
+}
+fn shader(kind: Kind) -> Result<&'static [u8]> {
+    match kind {
+        Kind::Copy => Err(EPROTO),
+        Kind::Transform => Ok(PROGRAM),
+        Kind::Program(_) => Ok(INTERPRETER),
+    }
+}
 #[derive(Clone, Copy)]
 struct Image {
     push: [u32; gpu::PUSH_WORDS],
@@ -15,7 +35,7 @@ struct Image {
     cb: [u32; gpu::CB_WORDS],
 }
 impl Image {
-    fn build(&mut self, c: Chunk, done: u64, tag: u32) -> Result<()> {
+    fn build(&mut self, c: Chunk, done: u64, tag: u32, kind: Kind) -> Result<()> {
         if (done | u64::from(c.len)) & 3 != 0 {
             return Err(EPROTO);
         }
@@ -30,7 +50,13 @@ impl Image {
             base: u32::try_from(done / 4).map_err(|_| EPROTO)?,
             tag,
         };
-        launch.encode(&mut self.push, &mut self.qmd, &mut self.cb)
+        launch.encode(&mut self.push, &mut self.qmd, &mut self.cb)?;
+        if let Kind::Program(_) = kind {
+            self.cb[0x178 / 4] = BYTECODE as u32;
+            self.cb[0x17c / 4] = (BYTECODE >> 32) as u32;
+            self.qmd[20] = (self.qmd[20] & !(0xff << 8)) | (program::REGISTERS << 8);
+        }
+        Ok(())
     }
     #[inline(never)]
     fn empty() -> Self {
@@ -68,13 +94,23 @@ pub(super) fn check(raw: &[u8], expected: &[u32]) -> Result<()> {
 }
 struct Regions {
     code: Range<usize>,
+    ops: Range<usize>,
     cb: Range<usize>,
     qmd: Range<usize>,
 }
-fn regions(m: &Memory<'_>) -> Result<Regions> {
+fn regions(m: &Memory<'_>, kind: Kind) -> Result<Regions> {
     let [program, qmd] = *m.program;
     Ok(Regions {
-        code: m.ctrl(program, CODE, PROGRAM.len(), Access::ReadOnly)?,
+        code: m.ctrl(program, CODE, shader(kind)?.len(), Access::ReadOnly)?,
+        ops: match kind {
+            Kind::Program(id) => m.ctrl(
+                program,
+                BYTECODE,
+                m.programs.get(id)?.len(),
+                Access::ReadOnly,
+            )?,
+            _ => 0..0,
+        },
         cb: m.ctrl(program, CB, 4 * gpu::CB_WORDS, Access::ReadOnly)?,
         qmd: m.ctrl(qmd, QMD, 4 * gpu::QMD_WORDS, Access::ReadWrite)?,
     })
@@ -86,17 +122,18 @@ pub(super) fn stage(
     c: Chunk,
     done: u64,
     tag: u32,
+    kind: Kind,
 ) -> Result<()> {
-    let r = regions(m)?;
+    let r = regions(m, kind)?;
     let mut image = Image::empty();
-    image.build(c, done, tag)?;
-    let code: &mut [u8; 512] = m
-        .commands
-        .get_mut(r.code)
-        .ok_or(EPROTO)?
-        .try_into()
-        .map_err(|_| EPROTO)?;
-    *code = *PROGRAM;
+    image.build(c, done, tag, kind)?;
+    super::io::transfer(m.commands.get_mut(r.code).ok_or(EPROTO)?, shader(kind)?)?;
+    if let Kind::Program(id) = kind {
+        super::io::transfer(
+            m.commands.get_mut(r.ops).ok_or(EPROTO)?,
+            m.programs.get(id)?,
+        )?;
+    }
     store(m.commands, r.cb, &image.cb)?;
     store(m.commands, r.qmd, &image.qmd)?;
     store(m.commands, push, &image.push)
@@ -108,6 +145,7 @@ fn read(words: &[u8], i: usize) -> Result<u32> {
     ))
 }
 pub(super) struct Parameters {
+    ops: Range<usize>,
     blocks: u32,
     threads: u32,
     count: u32,
@@ -123,16 +161,24 @@ pub(super) fn validate(
     c: Chunk,
     done: u64,
     tag: u32,
+    kind: Kind,
 ) -> Result<Parameters> {
-    let r = regions(m)?;
+    let r = regions(m, kind)?;
     let mut image = Image::empty();
-    image.build(c, done, tag)?;
+    image.build(c, done, tag, kind)?;
     check(push, &image.push)?;
     let desc = m.commands.get(r.qmd).ok_or(EPROTO)?;
     let cb = m.commands.get(r.cb).ok_or(EPROTO)?;
     check(desc, &image.qmd)?;
     check(cb, &image.cb)?;
-    if m.commands.get(r.code) != Some(PROGRAM.as_slice())
+    if let Kind::Program(id) = kind {
+        let raw = m.commands.get(r.ops.clone()).ok_or(EPROTO)?;
+        if raw != m.programs.get(id)? {
+            return Err(EPROTO);
+        }
+        program::verify(raw).map_err(|_| EPROTO)?;
+    }
+    if m.commands.get(r.code) != Some(shader(kind)?)
         || read(push, 1)? != 0xc7c0
         || u64::from(read(push, 9)?) << 8 != QMD
         || read(desc, 26)? != tag
@@ -155,6 +201,7 @@ pub(super) fn validate(
         return Err(EPROTO);
     }
     Ok(Parameters {
+        ops: r.ops,
         blocks,
         threads,
         count,
@@ -162,13 +209,15 @@ pub(super) fn validate(
     })
 }
 
-// Functional replay of the fixed PTX program only, not a SASS interpreter.
+// CPU semantics of the selected program, consuming the verified mapped bytes.
 pub(super) fn execute(
-    data: &mut [u8],
+    m: &mut Memory<'_>,
     src: Range<usize>,
     dst: Range<usize>,
     p: Parameters,
 ) -> Result<()> {
+    let data = &mut *m.data;
+    let code = m.commands.get(p.ops).ok_or(EPROTO)?;
     if src.start & 3 != 0
         || dst.start & 3 != 0
         || src.end.checked_sub(src.start) != Some(p.count as usize * 4)
@@ -187,8 +236,12 @@ pub(super) fn execute(
             }
             let i = index as usize;
             let x = read(data, src.start / 4 + i)?;
-            let value =
-                x.wrapping_mul(1664525).wrapping_add(1013904223) ^ p.base.wrapping_add(index);
+            let lane_index = p.base.wrapping_add(index);
+            let value = if code.is_empty() {
+                x.wrapping_mul(1664525).wrapping_add(1013904223) ^ lane_index
+            } else {
+                program::run(code, x, lane_index)?
+            };
             *data
                 .as_chunks_mut::<4>()
                 .0

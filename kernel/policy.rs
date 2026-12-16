@@ -4,6 +4,7 @@
 mod edu;
 mod ga10x;
 mod gpfifo;
+mod gsp;
 mod nv_mmu;
 #[cfg_attr(not(test), allow(dead_code))]
 mod peer;

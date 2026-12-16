@@ -27,6 +27,40 @@ echo "GCL_NOUVEAU_MEMFD_OK"
 for mod in virtio virtio_ring virtio_pci_legacy_dev virtio_pci_modern_dev virtio_pci; do
     busybox insmod "/$mod.ko" || fail "$mod"
 done
+if busybox grep -qw 'gcl_gsp=1' /proc/cmdline; then
+    if busybox grep -Eqw 'gcl_dma=1|gcl_pool=1' /proc/cmdline; then fail gsp-conflict; fi
+    edu=/sys/bus/pci/devices/0000:00:05.0
+    [ "$(busybox cat "$edu/vendor")" = 0x1234 ] && [ "$(busybox cat "$edu/device")" = 0x11e8 ] || fail gsp-edu-id
+    [ ! -L "$edu/driver" ] || fail gsp-edu-owner
+    for mode in 2 3 1; do
+        case "$mode" in
+            2) rc=-74; commands=2 ;;
+            3) rc=-110; commands=6 ;;
+            1) rc=0; commands=280 ;;
+        esac
+        # Keep each probe and removal in its own guest-only log window.
+        busybox dmesg -c >/dev/null || fail gsp-log-clear
+        busybox insmod /gcl_pci.ko lab=1 edu=1 gsp_lab="$mode" || fail "gsp-load-$mode"
+        if [ "$mode" = 1 ]; then
+            [ "$(busybox readlink -f "$edu/driver")" = /sys/bus/pci/drivers/gcl_edu ] || fail gsp-binding
+        else
+            [ ! -L "$edu/driver" ] || fail "gsp-unexpected-binding-$mode"
+        fi
+        busybox rmmod gcl_pci || fail "gsp-unload-$mode"
+        [ ! -d /sys/module/gcl_pci ] && [ ! -L "$edu/driver" ] && [ ! -e "$edu/gcl_dma" ] &&
+            [ ! -e /dev/gcl-dma ] || fail "gsp-remains-$mode"
+        log=$(busybox dmesg) || fail gsp-log
+        if printf '%s\n' "$log" | busybox grep -Eq 'BUG:|WARNING:|Oops:|Kernel panic|Call Trace:|general protection fault|GCL_EDU_DRAIN_FAILED'; then
+            fail "gsp-kernel-$mode"
+        fi
+        record=$(printf '%s\n' "$log" | busybox sed -n 's/^.*\(GCL_GSP .*\)$/\1/p')
+        [ "$record" = "GCL_GSP mode=$mode rc=$rc pages=179 released=179 commands=$commands irq=$commands quarantine=0" ] || fail "gsp-record-$mode"
+        echo "$record"
+    done
+    echo GCL_GSP_PASS
+    busybox poweroff -f
+    exit 0
+fi
 # Pool test has no fixed virtio PCI addresses. Enumerate independently of
 # driver probe order and compare every device's final hardware counters.
 if busybox grep -qw 'gcl_pool=1' /proc/cmdline; then

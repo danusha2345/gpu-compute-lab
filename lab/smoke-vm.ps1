@@ -2,9 +2,14 @@ param(
     [string] $Qemu = 'C:\Program Files\qemu\qemu-system-x86_64.exe',
     [ValidateRange(5,600)] [int] $TimeoutSeconds = 90,
     [switch] $Dma,
-    [int[]] $PoolSlots
+    [int[]] $PoolSlots,
+    [switch] $Gsp
 )
 $ErrorActionPreference = 'Stop'
+$poolMode = $PSBoundParameters.ContainsKey('PoolSlots')
+if (($Gsp -and ($Dma -or $poolMode)) -or ($Dma -and $poolMode)) {
+    throw 'Select only one of -Gsp, -Dma and -PoolSlots'
+}
 $vm = Join-Path $PSScriptRoot '..\target\vm'
 foreach ($name in 'vmlinuz', 'initrd.gz', 'gcl_pci.ko', 'gcl-tests', 'gcl-submit') {
     $file = Join-Path $vm $name
@@ -23,11 +28,10 @@ $p.StartInfo.RedirectStandardOutput = $true
 $p.StartInfo.RedirectStandardError = $true
 # Virtual devices only; no disks, network, USB, physical GPUs, or host filesystems.
 $p.StartInfo.Arguments = '-nodefaults -no-user-config -no-reboot -machine pc -accel tcg -cpu max -smp 1 -m 384M -display none -monitor none -serial stdio -nic none -device VGA,addr=0x2 -device virtio-gpu-pci,addr=0x3,disable-legacy=on -kernel vmlinuz -initrd initrd.gz -append "console=ttyS0 quiet panic=-1 oops=panic"'
-$poolMode = $PSBoundParameters.ContainsKey('PoolSlots')
 if ($poolMode) {
     # The pc fixture reserves 00..02. This constraint only belongs to its single PCI bus.
-    if ($Dma -or !$PoolSlots -or @($PoolSlots | Sort-Object -Unique).Count -ne $PoolSlots.Count) {
-        throw 'Use a nonempty, distinct list of test slots without Dma'
+    if (!$PoolSlots -or @($PoolSlots | Sort-Object -Unique).Count -ne $PoolSlots.Count) {
+        throw 'Use a nonempty, distinct list of test slots'
     }
     $options = foreach ($slot in $PoolSlots) {
         if ($slot -lt 3 -or $slot -gt 31) { throw 'Select free QEMU pc slots 3..31' }
@@ -39,8 +43,9 @@ if ($poolMode) {
         '-device virtio-gpu-pci,addr=0x3,disable-legacy=on', ($options -join ' ')).Replace(
         'oops=panic',"oops=panic gcl_pool=1 gcl_victim=$victim")
 }
-if ($Dma) {
-    $p.StartInfo.Arguments = $p.StartInfo.Arguments.Replace('oops=panic','oops=panic gcl_dma=1').Replace(
+if ($Dma -or $Gsp) {
+    $mode = if ($Gsp) { 'gcl_gsp=1' } else { 'gcl_dma=1' }
+    $p.StartInfo.Arguments = $p.StartInfo.Arguments.Replace('oops=panic',"oops=panic $mode").Replace(
         '-kernel vmlinuz','-device edu,addr=0x5,dma_mask=0xffffffff -kernel vmlinuz')
 }
 try {
@@ -54,6 +59,24 @@ try {
     Write-Output $log
     if ($stderr) { Write-Output $stderr }
     if (-not $finished) { throw 'QEMU timed out' }
+    if ($Gsp) {
+        $expected = @(
+            "GCL_MODULE $($moduleHash.ToLowerInvariant())  /gcl_pci.ko",
+            "GCL_CLIENT $($clientHash.ToLowerInvariant())  /gcl-submit",
+            "GCL_TESTS $($testsHash.ToLowerInvariant())  /gcl-tests",
+            'GCL_NOUVEAU_MEMFD_OK',
+            'GCL_GSP mode=2 rc=-74 pages=179 released=179 commands=2 irq=2 quarantine=0',
+            'GCL_GSP mode=3 rc=-110 pages=179 released=179 commands=6 irq=6 quarantine=0',
+            'GCL_GSP mode=1 rc=0 pages=179 released=179 commands=280 irq=280 quarantine=0',
+            'GCL_GSP_PASS'
+        )
+        $markers = @($log -split '\r?\n' | Where-Object { $_ -cmatch '^GCL_' -and $_ -cnotmatch '^GCL_KERNEL ' })
+        if ($p.ExitCode -ne 0 -or $log -match 'GCL_SMOKE_FAIL|Kernel panic|Oops:|BUG:|WARNING:|Call Trace:|general protection fault|GCL_EDU_DRAIN_FAILED' -or
+            ($markers -join [char]10) -cne ($expected -join [char]10)) {
+            throw 'Invalid guest GSP result'
+        }
+        return
+    }
     if ($poolMode) {
         $n = $pci.Count
         $links = $n * ($n-1)

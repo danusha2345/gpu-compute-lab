@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! R535.113.01 swapped-RX rings. One serialized owner per endpoint.
+#[path = "gsp_lab.rs"]
+mod lab;
+#[path = "gsp_libos.rs"]
+mod libos;
+#[path = "gsp_packet.rs"]
+pub(crate) mod packet;
+#[cfg(test)]
+#[path = "gsp_tests.rs"]
+mod tests;
+use libos::{CMD, MSG, READ, WRITE};
+use packet::{PAGE, Packet, REQUEST_RESULT};
+type Result<T> = core::result::Result<T, i32>;
+const AGAIN: i32 = -11;
+const SIZE: i32 = -90;
+const BAD: i32 = -74;
+const IO: i32 = -5;
+const TIMEOUT: i32 = -110;
+const SLOTS: usize = 63;
+const CAPACITY: usize = SLOTS - 1;
+const INIT_DONE: u32 = 0x1001;
+const LINE_INTR: u32 = 0x1007;
+const _: () = assert!(MSG - CMD == (SLOTS + 1) * PAGE && libos::BYTES - MSG == (SLOTS + 1) * PAGE);
+
+/// Use acquire/release ordering. Access pages only while owned.
+pub(crate) trait Transport {
+    fn load(&self, offset: usize) -> u32;
+    fn publish(&mut self, offset: usize, value: u32);
+    fn page(&mut self, offset: usize, data: &mut [u8; PAGE], write: bool) -> Result<()>;
+}
+fn distance(start: usize, end: usize) -> usize {
+    (end + SLOTS - start) % SLOTS
+}
+fn page_at(base: usize, first: usize, extra: usize) -> usize {
+    base + PAGE * (1 + (first + extra) % SLOTS)
+}
+#[derive(Default)]
+struct Endpoint<const HOST: bool> {
+    head: usize,
+    tail: usize,
+    seen_head: usize,
+    seen_tail: usize,
+    tx_seq: u32,
+    rx_seq: u32,
+    fault: Option<i32>,
+}
+impl<const HOST: bool> Endpoint<HOST> {
+    const OWN: usize = if HOST { CMD } else { MSG };
+    const PEER: usize = if HOST { MSG } else { CMD };
+    fn stop<T>(&mut self, code: i32) -> Result<T> {
+        Err(*self.fault.get_or_insert(code))
+    }
+    fn check(&mut self, io: &impl Transport) -> Result<()> {
+        if let Some(code) = self.fault {
+            return Err(code);
+        }
+        if io.load(Self::OWN + WRITE) as usize != self.head
+            || io.load(Self::OWN + READ) as usize != self.tail
+        {
+            return self.stop(BAD);
+        }
+        Ok(())
+    }
+
+    // A producer reserves the entire frame, including the portion across
+    // the end of the ring. Never publish a prefix or an unconfirmed write.
+    fn send(
+        &mut self,
+        io: &mut impl Transport,
+        scratch: &mut [u8],
+        function: u32,
+        result: u32,
+        data: &[u8],
+    ) -> Result<()> {
+        self.check(io)?;
+        let bytes = packet::encoded_len(data.len()).ok_or(SIZE)?;
+        let out = scratch.get_mut(..bytes).ok_or(SIZE)?;
+        let peer = io.load(Self::PEER + READ) as usize;
+        if peer >= SLOTS || distance(self.seen_tail, peer) > distance(self.seen_tail, self.head) {
+            return self.stop(BAD);
+        }
+        self.seen_tail = peer;
+        let pages = bytes / PAGE;
+        if pages > CAPACITY - distance(peer, self.head) {
+            return Err(AGAIN);
+        }
+        let n = if HOST {
+            if result != REQUEST_RESULT {
+                return Err(BAD);
+            }
+            packet::encode(out, function, self.tx_seq, data)
+        } else {
+            packet::encode_reply(out, function, self.tx_seq, result, data)
+        };
+        if n != Some(bytes) {
+            return Err(SIZE);
+        }
+        for (i, page) in out.as_chunks_mut::<PAGE>().0.iter_mut().enumerate() {
+            if let Err(e) = io.page(page_at(Self::OWN, self.head, i), page, true) {
+                return self.stop(e);
+            }
+        }
+        self.head = (self.head + pages) % SLOTS;
+        self.tx_seq = self.tx_seq.wrapping_add(1);
+        io.publish(Self::OWN + WRITE, self.head as u32);
+        Ok(())
+    }
+
+    fn receive<'a>(
+        &mut self,
+        io: &mut impl Transport,
+        scratch: &'a mut [u8],
+    ) -> Result<Packet<'a>> {
+        self.check(io)?;
+        let peer = io.load(Self::PEER + WRITE) as usize;
+        if peer >= SLOTS
+            || distance(self.seen_head, peer) > CAPACITY - distance(self.tail, self.seen_head)
+        {
+            return self.stop(BAD);
+        }
+        self.seen_head = peer;
+        let used = distance(self.tail, peer);
+        if used == 0 {
+            return Err(AGAIN);
+        }
+        let first = scratch.first_chunk_mut::<PAGE>().ok_or(SIZE)?;
+        if let Err(e) = io.page(page_at(Self::PEER, self.tail, 0), first, false) {
+            return self.stop(e);
+        }
+        let Some(bytes) = packet::wire_len(first) else {
+            return self.stop(BAD);
+        };
+        let pages = bytes / PAGE;
+        // Keep an incomplete frame intact until its producer publishes the rest.
+        if pages > used {
+            return Err(AGAIN);
+        }
+        let out = scratch.get_mut(..bytes).ok_or(SIZE)?;
+        for (i, page) in out.as_chunks_mut::<PAGE>().0.iter_mut().enumerate().skip(1) {
+            if let Err(e) = io.page(page_at(Self::PEER, self.tail, i), page, false) {
+                return self.stop(e);
+            }
+        }
+        let Some(p) = packet::decode(out) else {
+            return self.stop(BAD);
+        };
+        if p.sequence != self.rx_seq || (p.result == REQUEST_RESULT) == HOST {
+            return self.stop(BAD);
+        }
+        self.tail = (self.tail + pages) % SLOTS;
+        self.rx_seq = self.rx_seq.wrapping_add(1);
+        io.publish(Self::OWN + READ, self.tail as u32);
+        Ok(p)
+    }
+}
+
+/// One synchronous RPC at a time. Notifications advance RX, never
+/// release a call. Faulted mappings require quiescence before teardown.
+#[derive(Default)]
+pub(crate) struct Session {
+    host: Endpoint<true>,
+    ready: bool,
+    pending: Option<(u32, u64)>,
+}
+
+impl Session {
+    /// Poll for the first INIT_DONE against a fixed monotonic deadline.
+    /// The peer header is zero at allocation. Require the agreed geometry
+    /// and swapped-RX ownership after the first producer publication.
+    pub(crate) fn boot(
+        &mut self,
+        io: &mut impl Transport,
+        scratch: &mut [u8],
+        now: u64,
+        deadline: u64,
+    ) -> Result<()> {
+        self.host.check(io)?;
+        if self.ready {
+            return Err(-16);
+        }
+        if now >= deadline {
+            return self.host.stop(TIMEOUT);
+        }
+        if io.load(MSG + WRITE) == 0 {
+            return Err(AGAIN);
+        }
+        for base in [CMD, MSG] {
+            for (off, want) in [
+                (0, 0),
+                (4, 0x40000),
+                (8, PAGE as u32),
+                (12, SLOTS as u32),
+                (20, 1),
+                (24, READ as u32),
+                (28, PAGE as u32),
+            ] {
+                if io.load(base + off) != want {
+                    return self.host.stop(BAD);
+                }
+            }
+        }
+        let p = self.host.receive(io, scratch)?;
+        if p.function != INIT_DONE || p.result != 0 || p.payload.len() != 4 {
+            return self.host.stop(BAD);
+        }
+        self.ready = true;
+        Ok(())
+    }
+
+    pub(crate) fn call(
+        &mut self,
+        io: &mut impl Transport,
+        scratch: &mut [u8],
+        function: u32,
+        payload: &[u8],
+        now: u64,
+        deadline: u64,
+    ) -> Result<()> {
+        if let Some(code) = self.host.fault {
+            return Err(code);
+        }
+        if !self.ready || self.pending.is_some() {
+            return Err(-16);
+        }
+        if now >= deadline {
+            return Err(TIMEOUT);
+        }
+        if matches!(function, INIT_DONE | LINE_INTR) {
+            return Err(-22);
+        }
+        self.host
+            .send(io, scratch, function, REQUEST_RESULT, payload)?;
+        self.pending = Some((function, deadline));
+        Ok(())
+    }
+
+    pub(crate) fn poll<'a>(
+        &mut self,
+        io: &mut impl Transport,
+        scratch: &'a mut [u8],
+        now: u64,
+    ) -> Result<Packet<'a>> {
+        let (function, until) = self.pending.ok_or(-22)?;
+        if now >= until {
+            return self.host.stop(TIMEOUT);
+        }
+        let p = self.host.receive(io, scratch)?;
+        if p.function == LINE_INTR && p.result == 0 && p.payload.len() == 8 {
+            return Ok(p);
+        }
+        if p.function != function {
+            return self.host.stop(BAD);
+        }
+        self.pending = None;
+        Ok(p)
+    }
+}
+
+/// # Safety
+/// Before publication, mem must be an exclusive, initialized CPU mapping of the specified length.
+/// No hardware or other thread may access it during initialization.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_gsp_init(mem: *mut u8, bytes: usize, dma: u64, mask: u64) -> i32 {
+    if mem.is_null() || bytes != libos::BYTES || (mem as usize).checked_add(bytes).is_none() {
+        return -22;
+    }
+    // SAFETY: exclusive CPU access, size fixed to 179 pages.
+    let data = unsafe { core::slice::from_raw_parts_mut(mem, bytes) };
+    if libos::init(data, dma, mask) && libos::verify(data, dma, mask) {
+        0
+    } else {
+        -22
+    }
+}

@@ -1,7 +1,6 @@
 #requires -Version 5.1
 param(
     [Parameter(Mandatory)]
-    [ValidatePattern('\A(?:0000)?[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[01][0-9a-fA-F]\.[0-7]\z')]
     [string] $Pci,
     [switch] $VmmOnly,
     [switch] $TimelineOnly,
@@ -11,11 +10,12 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if (@(@($VmmOnly,$TimelineOnly,$UniversalOnly,$VulkanOnly) | Where-Object { $_.IsPresent }).Count -gt 1) { throw 'Choose one test mode' }
+. (Join-Path $PSScriptRoot 'gpu-idle.ps1')
+$bdf = Resolve-SmokePci $Pci $env:GCL_REQUIRE_PCI
+$script:smokeGpuUuid = $null
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $gcl = (Resolve-Path -LiteralPath (Join-Path $root 'target\release\gcl.exe')).Path
 $smi = (Get-Command nvidia-smi.exe -CommandType Application | Select-Object -First 1).Source
-$bdf = $Pci.Substring($Pci.Length - 12).ToLowerInvariant()
-$smiId = "0000$bdf"
 $run = 'gpu-{0}-{1}' -f [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ'), [guid]::NewGuid().ToString('N')
 $folder = New-Item -ItemType Directory -Path (Join-Path $root "results\$run")
 $inv = [Globalization.CultureInfo]::InvariantCulture
@@ -54,34 +54,6 @@ function Invoke-GpuTool([string]$Label, [string]$Tool, [string]$Arguments, [int]
     } finally {
         $p.Dispose()
     }
-}
-
-function Assert-GpuIdle([string]$Label) {
-    $query = "--id=$smiId --format=csv,noheader,nounits"
-    $gpu = Invoke-GpuTool "$Label-idle" $smi "$query --query-gpu=pci.bus_id,utilization.gpu,memory.used,driver_version,uuid"
-    $pattern = '^' + [regex]::Escape($smiId) + ',\s*(\d+),\s*(\d+),\s*[\d.]+,\s*GPU-[a-f0-9-]+$'
-    if ($gpu.stdout.Trim() -notmatch $pattern) { throw "Cannot validate idle telemetry: $($gpu.stdout)" }
-    if ([int]$Matches[1] -ne 0 -or [int]$Matches[2] -gt 32) {
-        throw "GPU busy, expected 0% and at most 32 MiB: $($gpu.stdout)"
-    }
-    $apps = Invoke-GpuTool "$Label-processes" $smi "$query --query-compute-apps=pid"
-    $pids = $apps.stdout.Trim()
-    if ($pids -and $pids -notmatch '^\[?N/A\]?$|^\[Not Supported\]$') {
-        throw "Compute activity or unexpected process report on $bdf : $pids"
-    }
-    if ($pids) { Write-Warning 'No process visibility. Only utilization and VRAM could be verified.' }
-}
-
-function Find-GpuIndex([string]$Label, [string]$Backend) {
-    $list = Invoke-GpuTool "$Label-list" $gcl 'list' 30
-    $pciField = '(?:^|\s)pci=(?:0000)?' + [regex]::Escape($bdf) + '(?=\s|$)'
-    $rows = @($list.stdout -split '\r?\n' | Where-Object { $_ -match "^$Backend \d+: " -and $_ -match $pciField })
-    if ($rows.Count -ne 1) { throw "Expected exactly one $Backend device at $bdf, found $($rows.Count)" }
-    if ($rows[0] -match 'unverified' -or ($Backend -eq 'cuda' -and $rows[0] -notmatch ' d3dkmt luid=[0-9a-f]{16} ')) {
-        throw "Adapter not verified: $($rows[0])"
-    }
-    if ($rows[0] -notmatch "^$Backend (\d+): ") { throw 'Malformed GPU index' }
-    return [int]$Matches[1]
 }
 
 function Get-GpuMedian([double[]]$Samples) {

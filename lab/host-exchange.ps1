@@ -12,6 +12,8 @@ param(
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+$idleHelper = Join-Path $PSScriptRoot 'gpu-idle.ps1'
+. $idleHelper
 
 function ConvertTo-ExchangePci([string] $Text) {
     if ($Text -notmatch '\A(?:0000)?([0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7])\z') {
@@ -41,7 +43,7 @@ Write-Host "Evidence directory $folder"
 $manifest = Join-Path $folder 'run.txt'
 "pair=$key node=$env:COMPUTERNAME os=$([Environment]::OSVersion) direct=NOT_RUN desktop=$DesktopPci" |
     Set-Content -LiteralPath $manifest -Encoding UTF8
-foreach ($path in $probe,$client,$reporter,$smi,$PSCommandPath) {
+foreach ($path in $probe,$client,$reporter,$smi,$PSCommandPath,$idleHelper) {
     "sha256=$((Get-FileHash -LiteralPath $path).Hash) file=$path" |
         Add-Content -LiteralPath $manifest -Encoding UTF8
 }
@@ -72,43 +74,11 @@ function Invoke-ExchangeTool([string] $Label, [string] $Tool, [string] $Argument
         "{0:o} {1} {2} {3} exit={4} timed_out={5}" -f [DateTime]::UtcNow,$Label,$Tool,$Arguments,$p.ExitCode,(!$done) |
             Add-Content -LiteralPath $manifest -Encoding UTF8
         if (-not $done -or $p.ExitCode -ne 0) { throw "$Label failed, see $folder ($errors)" }
+        if ($Tool -eq $smi -and $errors.Trim()) { throw "Unreliable NVIDIA report for $Label, see $folder" }
         return $text.Trim()
     } finally {
         $p.Dispose()
     }
-}
-
-function Get-ExchangeIdentity([string] $Label,[string] $Address,[bool] $CheckIdle) {
-    $query = "--id=0000$Address --format=csv,noheader,nounits"
-    $row = Invoke-ExchangeTool $Label $smi "$query --query-gpu=index,pci.bus_id,uuid,driver_version,utilization.gpu,memory.used"
-    $fields = @($row -split '\s*,\s*')
-    if ($fields.Count -ne 6 -or $fields[0] -notmatch '^\d+$' -or
-        (ConvertTo-ExchangePci $fields[1]) -cne $Address -or
-        $fields[2] -notmatch '^GPU-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$' -or
-        $fields[3] -notmatch '^\d+(?:\.\d+)+$') { throw "Invalid NVIDIA identity $row" }
-    if ($CheckIdle) {
-        $display = $Address -ceq $DesktopPci
-        $maxUtil = if ($display) { 3 } else { 0 }
-        $maxMiB = if ($display) { 384 } else { 32 }
-        if ($fields[4] -notmatch '^\d+$' -or [int]$fields[4] -gt $maxUtil -or
-            $fields[5] -notmatch '^\d+$' -or [int]$fields[5] -gt $maxMiB) {
-            throw "GPU busy or unknown telemetry $row"
-        }
-        $apps = Invoke-ExchangeTool "$Label-apps" $smi "$query --query-compute-apps=pid"
-        if ($apps -and $display) {
-            $allowed = 'dwm','explorer','SearchHost','ShellExperienceHost','ShellHost','StartMenuExperienceHost','WUDFHost','browser','chrome'
-            foreach ($item in ($apps -split '\s+')) {
-                if ($item -notmatch '^\d+$') { throw 'Cannot identify the display applications' }
-                $processName = (Get-Process -Id ([int]$item) -ErrorAction Stop).ProcessName
-                if ($processName -notin $allowed) { throw "Other GPU client on $Address ($processName)" }
-            }
-        } elseif ($apps) {
-            throw "Compute activity or unknown client on $Address ($apps)"
-        }
-    }
-    $uuid = $fields[2].Substring(4).Replace('-','').ToLowerInvariant()
-    if ($uuid -eq ('0' * 32)) { throw "Empty GPU UUID $Address" }
-    [pscustomobject]@{ Pci=$Address; Index=$fields[0]; Uuid=$uuid; Driver=$fields[3] }
 }
 
 function Confirm-ExchangeIdentity([string] $Text, $Device) {

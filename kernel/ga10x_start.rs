@@ -445,6 +445,68 @@ pub extern "C" fn gcl_ga10x_start_selftest() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_chip_different_boards_cannot_reuse_start_plan() {
+        // PnP + PCI IDs captured on EPYC, 2026-12-17. Windows inventory
+        // provides identity only. It cannot grant Linux ownership or DMA.
+        let boards = [(0x0100, 0x1569, 0x2204), (0x2100, 0x1043, 0x87b5)].map(
+            |(bdf, subvendor, subdevice)| Board {
+                bdf,
+                class: 0x030000,
+                revision: 0xa1,
+                vendor: 0x10de,
+                device: 0x2204,
+                subvendor,
+                subdevice,
+            },
+        );
+        for board in boards {
+            let profile = crate::gcl_profile(board.vendor, board.device, board.class, false, true);
+            assert_eq!(profile, 2);
+            assert_eq!(gcl_ga10x_chip(board.vendor, board.device, board.class), 102);
+            let observed = Snapshot {
+                board,
+                profile,
+                owner: 0,
+                display: 0,
+                bars: 0,
+                iommu_group: -1,
+                headers: 0,
+            };
+            assert_eq!(gcl_ga10x_blockers(&observed), 0x7ffc);
+            let mut ledger = Ledger::new();
+            assert!(!ledger.begin(&observed, None));
+
+            // Hold the simulated lab conditions constant. Exercise both
+            // relocation of a board and replacement in the same slot.
+            let (s, p) = fixture();
+            let plan = Plan { board, ..p };
+            for other in boards.iter().filter(|b| **b != board) {
+                for changed in [
+                    *other,
+                    Board {
+                        bdf: board.bdf,
+                        ..*other
+                    },
+                    Board {
+                        bdf: other.bdf,
+                        ..board
+                    },
+                ] {
+                    let mismatch = Snapshot {
+                        board: changed,
+                        ..s
+                    };
+                    assert_eq!(blockers(&mismatch, Some(&plan)), BOARD);
+                    assert!(!ledger.begin(&mismatch, Some(&plan)));
+                    assert!(ledger.issue().is_none());
+                }
+            }
+            assert!(ledger.begin(&Snapshot { board, ..s }, Some(&plan)));
+        }
+    }
+
     #[test]
     fn lab_gate_and_no_production_start() {
         assert_eq!(gcl_ga10x_start_selftest(), 0);

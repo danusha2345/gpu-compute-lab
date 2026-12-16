@@ -180,7 +180,8 @@ struct Stats {
     fold: u64,
     check: u64,
     handoff: u64,
-    repeats: u64,
+    repeat_ns: u64,
+    repeats: usize,
     hits: u64,
     b: usize,
     idle: [u64; WINDOWS],
@@ -196,12 +197,26 @@ fn control_index(i: usize, width: usize) -> Option<usize> {
     (i < STEADY_WINDOW && i.is_multiple_of(stride)).then_some(i / stride)
 }
 
-fn stream(lab: &mut Lab, sink: &Sink, jobs: &[Work], width: usize) -> Result<[Stats; 3]> {
+// The monitor can roll B back to A, but cannot leave A during a session.
+// Keep paired controls on A only for reproducing the full audit benchmark.
+fn needs_controls(monitor: &Monitor, audit: bool) -> bool {
+    audit || monitor.use_b()
+}
+
+fn stream(
+    lab: &mut Lab,
+    sink: &Sink,
+    jobs: &[Work],
+    width: usize,
+    audit: bool,
+) -> Result<[Stats; 3]> {
     let mut stats: [Stats; 3] = Default::default();
     let epoch = JobEpoch::default();
     let mut cursor = 0;
     for round in 0..WINDOWS {
         let mut window = [[0; 9]; 2];
+        let controls = needs_controls(lab.monitor.as_ref().unwrap(), audit);
+        let before = stats[2].repeats;
         for turn in 0..3 {
             let mode = (turn + round) % 3;
             let mut side = if mode == 2 {
@@ -218,14 +233,19 @@ fn stream(lab: &mut Lab, sink: &Sink, jobs: &[Work], width: usize) -> Result<[St
                 stat.oracle += w.oracle_ns;
                 // One useful range per pair. The second execution is charged
                 // to AUTO time but neither counted nor published a second time.
-                let probe = control_index(i, width).filter(|_| mode == 2);
+                let probe = if mode == 2 && controls {
+                    control_index(i, width)
+                } else {
+                    None
+                };
                 let (s, check) = if let Some(j) = probe {
                     let pair = lab.pair(w, j % 2 != 0)?;
                     for path in 0..2 {
                         window[path][j] = pair[path].0.total();
                     }
                     let (extra, verify) = pair[1 - side];
-                    stat.repeats += extra.total() + verify;
+                    stat.repeat_ns += extra.total() + verify;
+                    stat.repeats += 1;
                     pair[side]
                 } else {
                     lab.run(lab.best[side], w)?
@@ -248,7 +268,17 @@ fn stream(lab: &mut Lab, sink: &Sink, jobs: &[Work], width: usize) -> Result<[St
             }
             stat.elapsed += ns(start);
         }
-        report("control", round + 1, window, stats[2].idle[round]);
+        if stats[2].repeats - before != if controls { CHECKS } else { 0 } {
+            return Err("unexpected paired control count".into());
+        }
+        if controls {
+            report("control", round + 1, window, stats[2].idle[round]);
+        } else {
+            println!(
+                "CONTROL live_range index={} pairs=0 reason=baseline_locked",
+                round + 1
+            );
+        }
     }
     if cursor != jobs.len() {
         return Err("unconsumed jobs".into());
@@ -340,10 +370,11 @@ fn switches(
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let (arg, width) = match args.as_slice() {
+    let audit = args.last().is_some_and(|s| s == "--audit");
+    let (arg, width) = match &args[..args.len() - usize::from(audit)] {
         [arg] => (arg, SHORT_WINDOW),
         [arg, flag] if flag == "--steady" => (arg, STEADY_WINDOW),
-        _ => return Err("usage: live_range (--software | <PCI>) [--steady]".into()),
+        _ => return Err("usage: live_range (--software | <PCI>) [--steady] [--audit]".into()),
     };
     let start = Instant::now();
     let (target, gpu) = if arg == "--software" {
@@ -382,9 +413,9 @@ fn main() -> Result<()> {
     let calibration_submits = lab.gpu.submissions() - before;
     let initial = usize::from(lab.monitor.as_ref().unwrap().use_b());
     let before = lab.gpu.submissions();
-    let stats = stream(&mut lab, &sink, &jobs, width)?;
+    let stats = stream(&mut lab, &sink, &jobs, width, audit)?;
     let submissions = lab.gpu.submissions() - before;
-    if submissions != (WINDOWS * (3 * width + CHECKS) * 3) as u64 {
+    if submissions != ((jobs.len() + stats[2].repeats) * 3) as u64 {
         return Err("unexpected production submission count".into());
     }
     let selected = usize::from(lab.monitor.as_ref().unwrap().use_b());
@@ -428,7 +459,7 @@ fn main() -> Result<()> {
         } else {
             ("NA".into(), "NA".into())
         };
-        let repeats = if mode == 2 { 9 * WINDOWS } else { 0 };
+        let repeats = s.repeats;
         println!(
             "PASS live_range target={target} mode={} depth=1 jobs={jobs} a_jobs={} b_jobs={} repeats={repeats} unique_nonces={unique} hits={} elapsed_ns={} unique_per_s={:.2} speedup_vs_best_a={:.6} payback_ranges={payback} payback_ns={payback_ns} prep_ns={} transfer_compute_ns={} merge_ns={} verify_ns={} scheduler_ns={} repeat_ns={} idle_ns={} reference_ns={} with_reference_per_s={:.2} stale=0 duplicates=0",
             MODES[mode],
@@ -443,7 +474,7 @@ fn main() -> Result<()> {
             s.fold,
             s.check,
             s.handoff,
-            s.repeats,
+            s.repeat_ns,
             format!("{:?}", s.idle).replace(' ', ""),
             s.oracle,
             unique as f64 * 1e9 / (s.elapsed + s.oracle) as f64,
@@ -455,6 +486,25 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_controls_stop_only_after_baseline_is_locked() {
+        let fast_b = [[100; CHECKS], [80; CHECKS]];
+        let fast_a = [[80; CHECKS], [100; CHECKS]];
+        let mut baseline = Monitor::train(&[fast_a; 2]);
+        assert!(!needs_controls(&baseline, false));
+        assert!(!baseline.observe(fast_b));
+        assert!(!baseline.use_b());
+        assert!(needs_controls(&baseline, true));
+
+        let mut candidate = Monitor::train(&[fast_b; 2]);
+        assert!(needs_controls(&candidate, false));
+        assert!(!candidate.observe(fast_a));
+        assert!(needs_controls(&candidate, false));
+        assert!(candidate.observe(fast_a));
+        assert!(!needs_controls(&candidate, false));
+        assert!(needs_controls(&candidate, true));
+    }
 
     #[test]
     fn nine_ordered_controls_inside_each_window() {

@@ -13,6 +13,10 @@ use std::{
 };
 type Result<T> = std::result::Result<T, String>;
 
+// A worker must confirm the complete seven-trial protocol. A status prefix
+// alone would also accept a truncated line or a partial readback.
+const VERIFIED: &str = "VERIFIED transfers=7 bytes=86017 first_bytes=4096 device_memory=PASS peer_va=PASS receiver=PASS readback=PASS guards=PASS source_unchanged=PASS negative_control=PASS disabled=PASS";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Route {
     initiator: usize,
@@ -59,9 +63,15 @@ fn child(pci: &[String], i: &str, j: &str, op: &str) -> Result<()> {
     match peer::exercise(pci, index(i)?, index(j)?, flow)? {
         Outcome::Unsupported(reason) => println!("UNSUPPORTED reason={reason} transfer=NOT_RUN"),
         Outcome::NotRun(reason) => println!("NOT_RUN reason={reason}"),
-        Outcome::Verified { transfers, bytes } => println!(
-            "VERIFIED transfers={transfers} bytes={bytes} first_bytes=4096 device_memory=PASS peer_va=PASS receiver=PASS readback=PASS guards=PASS source_unchanged=PASS negative_control=PASS disabled=PASS"
-        ),
+        Outcome::Verified {
+            transfers: 7,
+            bytes: 86017,
+        } => println!("{VERIFIED}"),
+        Outcome::Verified { transfers, bytes } => {
+            return Err(format!(
+                "unexpected peer result transfers={transfers} bytes={bytes}"
+            ));
+        }
     }
     Ok(())
 }
@@ -119,12 +129,37 @@ struct Totals {
     errors: usize,
 }
 
+impl Totals {
+    fn check(&self, devices: usize, require_all: bool) -> Result<()> {
+        if self.errors > 0 {
+            return Err("peer route failures".into());
+        }
+        if require_all {
+            let expected = devices
+                .checked_mul(devices.saturating_sub(1))
+                .and_then(|pairs| pairs.checked_mul(2))
+                .ok_or("peer route count overflow")?;
+            if expected == 0
+                || self.verified != expected
+                || self.unsupported != 0
+                || self.skipped != 0
+            {
+                return Err(format!(
+                    "direct peer coverage incomplete: verified={} expected={expected} unsupported={} not_run={}",
+                    self.verified, self.unsupported, self.skipped
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn matrix(pci: &[String], mut run: impl FnMut(Route) -> Result<String>) -> Totals {
     let mut totals = Totals::default();
     for route in routes(pci.len()) {
         let (src, dst) = route.endpoints();
         let detail = match run(route) {
-            Ok(line) if line.starts_with("VERIFIED ") => {
+            Ok(line) if line == VERIFIED => {
                 totals.verified += 1;
                 line
             }
@@ -158,8 +193,9 @@ fn matrix(pci: &[String], mut run: impl FnMut(Route) -> Result<String>) -> Total
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
-    match args.as_slice() {
-        [mode, i, j, op, pci @ ..] if mode == "--one" => child(pci, i, j, op),
+    let require_all = args.first().is_some_and(|s| s == "--require-all");
+    match &args[usize::from(require_all)..] {
+        [mode, i, j, op, pci @ ..] if mode == "--one" && !require_all => child(pci, i, j, op),
         [mode, pci @ ..] if mode == "--pool" => {
             validate_pool_binding(pci)?;
             println!(
@@ -171,12 +207,9 @@ fn main() -> Result<()> {
                 "DONE peer_copy verified={} unsupported={} not_run={} errors={}",
                 t.verified, t.unsupported, t.skipped, t.errors
             );
-            if t.errors > 0 {
-                return Err("peer route failures".into());
-            }
-            Ok(())
+            t.check(pci.len(), require_all)
         }
-        _ => Err("usage: peer_copy --pool <PCI> [<PCI> ...]".into()),
+        _ => Err("usage: peer_copy [--require-all] --pool <PCI> [<PCI> ...]".into()),
     }
 }
 
@@ -198,7 +231,7 @@ mod tests {
             } else if r.owner == 0 {
                 "UNSUPPORTED direction"
             } else {
-                "VERIFIED mock"
+                VERIFIED
             }
             .to_owned())
         });
@@ -213,6 +246,41 @@ mod tests {
         );
         for n in [2, 3, 9, 25] {
             assert_eq!(routes(n).count(), n * (n - 1) * 2);
+        }
+    }
+
+    #[test]
+    fn require_all_rejects_empty_partial_and_unavailable_routes() {
+        assert!(Totals::default().check(1, false).is_ok());
+        assert!(Totals::default().check(1, true).is_err());
+        for n in [2, 3, 5] {
+            let pci = vec![String::new(); n];
+            let all = matrix(&pci, |_| Ok(VERIFIED.into()));
+            assert!(all.check(n, true).is_ok());
+            assert!(all.check(n + 1, true).is_err());
+            for refusal in ["UNSUPPORTED reason=CAN_ACCESS_PEER_FALSE", "NOT_RUN absent"] {
+                let mixed = matrix(&pci, |r| {
+                    Ok(if r.initiator == 0 { refusal } else { VERIFIED }.into())
+                });
+                assert!(mixed.check(n, false).is_ok());
+                assert!(mixed.check(n, true).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_readback_is_an_error_even_in_discovery_mode() {
+        let pci = ["a".into(), "b".into()];
+        for bad in [
+            "VERIFIED transfers=7 bytes=86017".to_string(),
+            VERIFIED.replace("86017", "86016"),
+            VERIFIED.replace("guards=PASS", "guards=FAIL"),
+        ] {
+            let totals = matrix(&pci, |_| Ok(bad.clone()));
+            assert_eq!(totals.errors, 4);
+            assert_eq!(totals.verified, 0);
+            assert!(totals.check(2, false).is_err());
+            assert!(totals.check(2, true).is_err());
         }
     }
 

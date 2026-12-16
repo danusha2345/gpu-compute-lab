@@ -132,6 +132,16 @@ pub(super) struct Buffer {
 }
 
 impl Buffer {
+    /// Storage and Shared use identical VkBuffer creation parameters.
+    /// Check the actual storage buffer's mask before attempting any shared
+    /// allocation. Allocation, mapping or device errors are never treated
+    /// as missing memory-type support.
+    pub(super) fn supports_shared(&self, props: &vk::PhysicalDeviceMemoryProperties) -> bool {
+        // SAFETY: this allocation and its creating device are still live.
+        let req = unsafe { self.device.get_buffer_memory_requirements(self.handle) };
+        select(props, req, Kind::Shared).is_ok()
+    }
+
     pub fn storage(ctx: &Context, words: usize) -> Result<Self> {
         Self::new(ctx, words, Kind::Storage, || false)
     }

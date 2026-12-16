@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Diskless lab VM only. One synchronous Rust producer in probe, no IRQ callbacks.
+// Diskless lab VM only. Synchronous Rust producer, no IRQ callbacks.
+#include <linux/fs.h>
+#include <linux/kref.h>
+#include <linux/miscdevice.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
 #include <linux/delay.h>
 #include <linux/jiffies.h>
 #include <linux/mm.h>
@@ -19,6 +25,7 @@ MODULE_PARM_DESC(immediate, "Lab control: kick after every descriptor");
 MODULE_PARM_DESC(inject_timeout, "Lab test: abort with unconsumed transfer completions");
 extern int gcl_run_queue(void *context, bool immediate, bool inject_timeout);
 extern int gcl_nv_shadow(void);
+extern int gcl_user_upload(void *, const void *, size_t, u64 *, u64, bool, void *);
 extern u32 gcl_encode(void *request, u32 op, u32 id, u64 address, u64 fence);
 extern bool gcl_response_ok(const void *response, u32 len, u64 fence);
 
@@ -35,6 +42,11 @@ struct gcl_vq {
     u32 submitted, completed, inflight, highwater, kicks;
     int status;
     int shadow_bytes;
+    struct mutex lock;
+    struct kref refs;
+    struct miscdevice endpoint;
+    u64 last_fence;
+    bool live;
 };
 
 // Rust owns the lifetime of resource IDs, backing allocations and fence order.
@@ -50,7 +62,7 @@ int gcl_vq_submit(void *context, u32 slot, u32 op, u32 resource_id,
     unsigned int len;
     int rc;
 
-    if (!q || slot >= GCL_DEPTH)
+    if (!q || slot >= GCL_DEPTH || !fence || fence != q->last_fence + 1)
         return -EINVAL;
     s = &q->slots[slot];
     if (s->fence)
@@ -67,6 +79,7 @@ int gcl_vq_submit(void *context, u32 slot, u32 op, u32 resource_id,
     if (rc)
         return rc;
     s->fence = fence;
+    q->last_fence = fence;
     q->submitted++;
     q->inflight++;
     q->highwater = max(q->highwater, q->inflight);
@@ -111,14 +124,136 @@ int gcl_vq_wait(void *context, u32 *slot, u64 *fence)
     return 0;
 }
 
+void *gcl_vq_page(void *context, u32 page)
+{
+    struct gcl_vq *q = context;
+
+    if (!q || page >= GCL_DEPTH || q->inflight || !q->pool[page])
+        return NULL;
+    return page_address(q->pool[page]);
+}
+
+// The misc registration holds the probe reference until all opens have
+// finished installing their own references. An unbind can outlive an fd.
+struct gcl_session {
+    struct gcl_vq *q;
+    struct mutex lock;
+    u64 previous;
+    u64 reply[8];
+    loff_t pos;
+    bool pending;
+};
+
+static void gcl_free(struct kref *ref)
+{
+    kfree(container_of(ref, struct gcl_vq, refs));
+}
+
+static int gcl_open(struct inode *inode, struct file *file)
+{
+    struct gcl_vq *q = container_of(file->private_data, struct gcl_vq, endpoint);
+    struct gcl_session *s = kzalloc(sizeof(*s), GFP_KERNEL);
+
+    if (!s)
+        return -ENOMEM;
+    kref_get(&q->refs);
+    s->q = q;
+    mutex_init(&s->lock);
+    file->private_data = s;
+    return nonseekable_open(inode, file);
+}
+
+static int gcl_close(struct inode *inode, struct file *file)
+{
+    struct gcl_session *s = file->private_data;
+
+    kref_put(&s->q->refs, gcl_free);
+    kfree(s);
+    return 0;
+}
+
+static ssize_t gcl_write(struct file *file, const char __user *buf,
+                         size_t len, loff_t *pos)
+{
+    struct gcl_session *s = file->private_data;
+    struct gcl_vq *q = s->q;
+    u64 before;
+    void *request;
+    int rc;
+
+    if (len < 32 || len > 32 + GCL_DEPTH * PAGE_SIZE)
+        return -EINVAL;
+    request = memdup_user(buf, len);
+    if (IS_ERR(request))
+        return PTR_ERR(request);
+    mutex_lock(&s->lock);
+    mutex_lock(&q->lock);
+    if (!q->live)
+        rc = -ENODEV;
+    else if (q->status)
+        rc = q->status;
+    else if (s->pending)
+        rc = -EBUSY;
+    else if (q->submitted > U32_MAX - 5 * GCL_DEPTH)
+        rc = -EOVERFLOW;
+    else {
+        before = q->last_fence;
+        rc = gcl_user_upload(q, request, len, &s->previous, before, immediate, s->reply);
+        if (!rc && q->inflight)
+            rc = -EIO;
+        // Invalid input never touches the transport. Once submitted, a
+        // failure must quarantine all backing until the device is reset.
+        if (rc && (before != q->last_fence || q->inflight))
+            q->status = rc;
+        if (!rc) {
+            s->pending = true;
+            s->pos = 0;
+        }
+    }
+    mutex_unlock(&q->lock);
+    mutex_unlock(&s->lock);
+    kfree(request);
+    if (rc)
+        return rc;
+    return len;
+}
+
+static ssize_t gcl_read(struct file *file, char __user *buf, size_t len, loff_t *pos)
+{
+    struct gcl_session *s = file->private_data;
+    ssize_t rc;
+
+    // A completed receipt belongs to this fd even after device removal.
+    // No user copy is done while holding the transport mutex.
+    mutex_lock(&s->lock);
+    rc = s->pending ? simple_read_from_buffer(buf, len, &s->pos, s->reply,
+                                             sizeof(s->reply)) : -ENODATA;
+    if (s->pos == sizeof(s->reply))
+        s->pending = false;
+    mutex_unlock(&s->lock);
+    return rc;
+}
+
+static const struct file_operations gcl_fops = {
+    .owner = THIS_MODULE,
+    .open = gcl_open,
+    .release = gcl_close,
+    .read = gcl_read,
+    .write = gcl_write,
+};
+
 static ssize_t gcl_queue_show(struct device *dev,
                               struct device_attribute *attr, char *buf)
 {
-    const struct gcl_vq *q = dev_to_virtio(dev)->priv;
+    struct gcl_vq *q = dev_to_virtio(dev)->priv;
+    ssize_t rc;
 
-    return sysfs_emit(buf, "status=%d submitted=%u completed=%u depth=%u highwater=%u inflight=%u kicks=%u shadow_bytes=%d\n",
+    mutex_lock(&q->lock);
+    rc = sysfs_emit(buf, "status=%d submitted=%u completed=%u depth=%u highwater=%u inflight=%u kicks=%u shadow_bytes=%d\n",
                       q->status, q->submitted, q->completed, GCL_DEPTH,
                       q->highwater, q->inflight, q->kicks, q->shadow_bytes);
+    mutex_unlock(&q->lock);
+    return rc;
 }
 static DEVICE_ATTR_RO(gcl_queue);
 
@@ -127,6 +262,8 @@ static void gcl_vq_release(struct virtio_device *vdev)
     struct gcl_vq *q = vdev->priv;
     unsigned int i;
 
+    mutex_lock(&q->lock);
+    q->live = false;
     if (q->control) {
         virtio_reset_device(vdev);
         while (virtqueue_detach_unused_buf(q->control))
@@ -137,7 +274,8 @@ static void gcl_vq_release(struct virtio_device *vdev)
         if (q->pool[i])
             __free_page(q->pool[i]);
     vdev->priv = NULL;
-    kfree(q);
+    mutex_unlock(&q->lock);
+    kref_put(&q->refs, gcl_free);
 }
 
 static int gcl_vq_probe(struct virtio_device *vdev)
@@ -165,6 +303,8 @@ static int gcl_vq_probe(struct virtio_device *vdev)
     q = kzalloc(sizeof(*q), GFP_KERNEL);
     if (!q)
         return -ENOMEM;
+    kref_init(&q->refs);
+    mutex_init(&q->lock);
     vdev->priv = q;
     q->shadow_bytes = gcl_nv_shadow();
     if (q->shadow_bytes < 0) {
@@ -187,11 +327,25 @@ static int gcl_vq_probe(struct virtio_device *vdev)
     q->status = gcl_run_queue(q, immediate, inject_timeout);
     if (!q->status && q->inflight)
         q->status = -EIO;
-    // Publish an immutable result, including failures. No further submissions.
-    // The device remains bound until removal, including after a wait timeout.
+    // A failed probe workload stays observable until removal, but no
+    // client can submit to its quarantined queue.
     rc = device_create_file(&vdev->dev, &dev_attr_gcl_queue);
+    if (rc)
+        goto fail;
+    if (q->status)
+        return 0;
+    q->endpoint = (struct miscdevice) {
+        .minor = MISC_DYNAMIC_MINOR,
+        .name = "gcl-vgpu",
+        .fops = &gcl_fops,
+        .mode = 0600,
+        .parent = &vdev->dev,
+    };
+    q->live = true;
+    rc = misc_register(&q->endpoint);
     if (!rc)
         return 0;
+    device_remove_file(&vdev->dev, &dev_attr_gcl_queue);
 fail:
     gcl_vq_release(vdev);
     return rc;
@@ -199,6 +353,10 @@ fail:
 
 static void gcl_vq_remove(struct virtio_device *vdev)
 {
+    struct gcl_vq *q = vdev->priv;
+
+    if (q->live)
+        misc_deregister(&q->endpoint);
     device_remove_file(&vdev->dev, &dev_attr_gcl_queue);
     gcl_vq_release(vdev);
 }

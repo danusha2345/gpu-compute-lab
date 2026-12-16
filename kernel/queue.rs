@@ -242,7 +242,7 @@ impl Engine {
         if self.ring.failed {
             return Err(EIO);
         }
-        let result = self.waves(transport);
+        let result = self.waves(transport, 4, 8);
         // Submission may fail AFTER the device acquired a descriptor. All
         // physical pages and slots remain transport-owned until device reset.
         if result.is_err() {
@@ -250,11 +250,13 @@ impl Engine {
         }
         result
     }
-    fn waves(&mut self, transport: &mut impl Transport) -> Result<()> {
-        const WIDTH: usize = 4;
-        for wave in 0..8u32 {
-            let mut leases = [const { None }; WIDTH];
-            for slot in &mut leases {
+    fn waves(&mut self, transport: &mut impl Transport, width: usize, waves: u32) -> Result<()> {
+        if !(1..=DEPTH).contains(&width) || !(1..=8).contains(&waves) {
+            return Err(ENOSPC);
+        }
+        let mut leases = [const { None }; DEPTH];
+        for wave in 0..waves {
+            for slot in leases.iter_mut().take(width) {
                 *slot = Some(self.pages.acquire(1, 1)?);
             }
             // Only advance after *every* fence in this stage. No assumption
@@ -266,8 +268,8 @@ impl Engine {
                 Op::Detach,
                 Op::Release,
             ] {
-                for (i, lease) in leases.iter().enumerate() {
-                    let id = 1 + wave * WIDTH as u32 + i as u32;
+                for (i, lease) in leases.iter().take(width).enumerate() {
+                    let id = 1 + wave * width as u32 + i as u32;
                     let ticket = self.ring.reserve()?;
                     let page = lease.as_ref().ok_or(EIO)?.first;
                     transport.submit(ticket, op, id, page)?;
@@ -283,15 +285,15 @@ impl Engine {
                 if self.inject_timeout && op == Op::Transfer {
                     return Err(-110);
                 }
-                for _ in 0..WIDTH {
+                for _ in 0..width {
                     self.ring.retire(transport.receive()?)?;
                 }
                 if !self.ring.idle() {
                     return Err(EPROTO);
                 }
             }
-            for lease in leases {
-                self.pages.release(lease.ok_or(EIO)?);
+            for lease in leases.iter_mut().take(width) {
+                self.pages.release(lease.take().ok_or(EIO)?);
             }
         }
         if self.pages.occupied != 0 {
@@ -316,16 +318,17 @@ mod linux {
         ) -> i32;
         fn gcl_vq_wait(ctx: *mut c_void, slot: *mut u32, fence: *mut u64) -> i32;
         fn gcl_vq_kick(ctx: *mut c_void) -> i32;
+        fn gcl_vq_page(ctx: *mut c_void, page: u32) -> *mut u8;
     }
     struct Port(*mut c_void);
     impl Transport for Port {
         fn kick(&mut self) -> Result<()> {
-            // SAFETY: serialized access under the same live probe as submit.
+            // SAFETY: serialized access under the same ownership as submit.
             let rc = unsafe { gcl_vq_kick(self.0) };
             if rc == 0 { Ok(()) } else { Err(rc) }
         }
         fn submit(&mut self, t: Ticket, op: Op, id: u32, page: u32) -> Result<()> {
-            // SAFETY: the probe owns this context for the entire call.
+            // SAFETY: the probe or locked session owns this context for the entire call.
             let rc = unsafe { gcl_vq_submit(self.0, t.slot, op as u32, id, page, t.fence) };
             if rc == 0 { Ok(()) } else { Err(rc) }
         }
@@ -335,6 +338,78 @@ mod linux {
             let rc = unsafe { gcl_vq_wait(self.0, &mut t.slot, &mut t.fence) };
             if rc == 0 { Ok(t) } else { Err(rc) }
         }
+    }
+    // Isolate the constant-size copy so LLVM emits a direct call to the
+    // kernel memcpy symbol instead of hoisting a GOT lookup out of a loop.
+    #[inline(never)]
+    unsafe fn copy_page(src: *const u8, dst: *mut u8) {
+        // SAFETY: caller supplies two disjoint, live pages.
+        unsafe { core::ptr::copy_nonoverlapping(src, dst, crate::upload::PAGE_BYTES) }
+    }
+
+    /// # Safety
+    /// The caller holds the live device lock. Input is a private kernel copy,
+    /// output has room for one receipt, and neither aliases the page pool.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn gcl_user_upload(
+        ctx: *mut c_void,
+        data: *const u8,
+        len: usize,
+        previous: &mut u64,
+        fence: u64,
+        immediate: bool,
+        out: *mut u8,
+    ) -> i32 {
+        use crate::upload::*;
+        const _: () = assert!(PAGE_BYTES == PAGE as usize && MAX_PAGES == DEPTH);
+        const _: () = assert!(REPLY_BYTES == size_of::<[u64; 8]>());
+        if ctx.is_null() || data.is_null() || out.is_null() || len < REQUEST_BYTES {
+            return -22;
+        }
+        // SAFETY: the length guard covers the entire unaligned header.
+        let header = unsafe { data.cast::<[u64; 4]>().read_unaligned() };
+        let Some(request) = Upload::parse(header, len, *previous, fence) else {
+            return -22;
+        };
+        (|| -> Result<()> {
+            let mut engine = Engine::new()?;
+            engine.ring.last = fence;
+            engine.immediate = immediate;
+            let page = |i: usize| {
+                // SAFETY: a page is CPU-owned only outside the wave.
+                let ptr = unsafe { gcl_vq_page(ctx, i as u32) };
+                if ptr.is_null() { Err(EIO) } else { Ok(ptr) }
+            };
+            for i in 0..request.pages {
+                let dst = page(i)?;
+                // SAFETY: parse checked the exact payload size. Fresh leases
+                // allocate pages in ascending order, starting at zero.
+                unsafe { copy_page(data.add(REQUEST_BYTES + i * PAGE_BYTES), dst) };
+            }
+            engine.waves(&mut Port(ctx), request.pages, 1)?;
+            if engine.ring.last != request.last {
+                return Err(EPROTO);
+            }
+            // Hash guest backing after all detach/unref completions. This is
+            // deliberately NOT a readback of host graphics memory.
+            let mut checksum = START_HASH;
+            for i in 0..request.pages {
+                let src = page(i)?;
+                // SAFETY: no descriptors outstanding and lock still held.
+                checksum = hash(checksum, unsafe {
+                    core::slice::from_raw_parts(src, PAGE_BYTES)
+                });
+            }
+            // SAFETY: caller provides an exclusive 64-byte destination.
+            unsafe {
+                out.cast::<[u64; 8]>()
+                    .write_unaligned(request.receipt(checksum, immediate))
+            };
+            *previous = request.id;
+            Ok(())
+        })()
+        .err()
+        .unwrap_or(0)
     }
     /// # Safety
     /// Only from the synchronous probe of the isolated lab GPU. The transport
@@ -451,7 +526,7 @@ mod tests {
     }
     impl Transport for Mock {
         fn submit(&mut self, t: Ticket, op: Op, id: u32, page: u32) -> Result<()> {
-            assert!(self.pending.len() < 4 && page < 4);
+            assert!(self.pending.len() < DEPTH && page < DEPTH as u32);
             assert_eq!(self.count + 1, t.fence);
             let phase = &mut self.phases[(id - 1) as usize];
             *phase += 1;
@@ -474,6 +549,33 @@ mod tests {
                 Err(-110)
             } else {
                 Ok(t)
+            }
+        }
+    }
+    #[test]
+    fn user_widths_continue_probe_fences() {
+        for immediate in [false, true] {
+            let mut count = 160;
+            for width in 0..=DEPTH + 1 {
+                let mut e = Engine::new().unwrap();
+                e.immediate = immediate;
+                e.ring.last = count;
+                let mut m = Mock {
+                    count,
+                    ..Default::default()
+                };
+                let rc = e.waves(&mut m, width, 1);
+                if !(1..=DEPTH).contains(&width) {
+                    assert_eq!(rc, Err(ENOSPC));
+                    assert_eq!(m.count, count);
+                    continue;
+                }
+                rc.unwrap();
+                count += 5 * width as u64;
+                assert_eq!((m.count, e.ring.last), (count, count));
+                assert_eq!(m.kicks, if immediate { 5 * width as u32 } else { 5 });
+                assert!(m.pending.is_empty() && e.ring.idle() && e.pages.occupied == 0);
+                assert!(m.phases[..width].iter().all(|x| *x == 5));
             }
         }
     }

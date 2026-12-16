@@ -4,6 +4,7 @@
 mod gpfifo;
 mod nv_mmu;
 mod queue;
+mod upload;
 mod virtio_wire;
 
 const VGA: u32 = 0x0300;

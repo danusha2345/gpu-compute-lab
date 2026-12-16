@@ -4,12 +4,13 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $vm = Join-Path $PSScriptRoot '..\target\vm'
-foreach ($name in 'vmlinuz', 'initrd.gz', 'gcl_pci.ko', 'gcl-tests') {
+foreach ($name in 'vmlinuz', 'initrd.gz', 'gcl_pci.ko', 'gcl-tests', 'gcl-submit') {
     $file = Join-Path $vm $name
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing $file" }
     Get-FileHash -LiteralPath $file -Algorithm SHA256 | ForEach-Object { "$name $($_.Hash)" }
 }
 $moduleHash = (Get-FileHash -LiteralPath (Join-Path $vm 'gcl_pci.ko') -Algorithm SHA256).Hash
+$clientHash = (Get-FileHash -LiteralPath (Join-Path $vm 'gcl-submit') -Algorithm SHA256).Hash
 $testsHash = (Get-FileHash -LiteralPath (Join-Path $vm 'gcl-tests') -Algorithm SHA256).Hash
 $p = New-Object System.Diagnostics.Process
 $p.StartInfo.FileName = (Resolve-Path -LiteralPath $Qemu).Path
@@ -42,12 +43,18 @@ try {
         $log -notmatch '(?m)^test scheduler::tests::dynamic_refill_preserves_order_across_slow_and_fast_workers \.\.\. ok\r?$' -or
         $log -notmatch '(?m)^test pipe::tests::transcript_roundtrip_and_request_cap \.\.\. ok\r?$' -or
         $log -notmatch '(?m)^test nouveau::tests::mmap_roundtrip_decodes_all_packets_and_checks_rollover \.\.\. ok\r?$' -or
+        $log -notmatch "(?m)^GCL_CLIENT $clientHash  /gcl-submit\r?$" -or
+        $log -notmatch '(?m)^GCL_USER_OK round=1 requests=4 bytes=65536 first=161 last=240\r?$' -or
+        $log -notmatch '(?m)^GCL_USER_OK round=2 requests=4 bytes=65536 first=161 last=240\r?$' -or
+        $log -notmatch '(?m)^GCL_AFTER_USER 1 status=0 submitted=240 completed=240 depth=8 highwater=8 inflight=0 kicks=240 shadow_bytes=6912\r?$' -or
+        $log -notmatch '(?m)^GCL_AFTER_USER 2 status=0 submitted=240 completed=240 depth=8 highwater=8 inflight=0 kicks=60 shadow_bytes=6912\r?$' -or
         $log -notmatch '(?m)^GCL_NOUVEAU_MEMFD_OK\r?$' -or
         $log -notmatch '(?m)^GCL_CONFLICT_REJECTED\r?$' -or
         $log -notmatch '(?m)^GCL_QUEUE 1 status=0 submitted=160 completed=160 depth=8 highwater=4 inflight=0 kicks=160 shadow_bytes=6912\r?$' -or
         $log -notmatch '(?m)^GCL_INJECT status=-110 submitted=12 completed=8 depth=8 highwater=4 inflight=4 kicks=3 shadow_bytes=6912\r?$' -or
         $log -notmatch '(?m)^GCL_QUEUE 2 status=0 submitted=160 completed=160 depth=8 highwater=4 inflight=0 kicks=40 shadow_bytes=6912\r?$' -or
         ([regex]::Matches($log,'(?m)^GCL_MMIO [12] dispi=0xb0c[0-5] seed=(0|4294967295) completed=1024 failed=0\r?$')).Count -ne 4 -or
+        $log -notmatch '(?m)^GCL_DETACH_OK last=245 suffix=57 write=ENODEV\r?$' -or
         $log -notmatch '(?m)^GCL_REMOVE_OK 2\r?$' -or
         $log -notmatch '(?m)^GCL_SMOKE_PASS\r?$') {
         throw "Guest test failed (QEMU exit $($p.ExitCode))"

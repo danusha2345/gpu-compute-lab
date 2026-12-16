@@ -11,6 +11,8 @@ mod device;
 mod memory;
 mod pipeline;
 pub use pipeline::{Pipeline, Ticket, WaitPolicy, WaitStats};
+mod placement;
+pub use placement::{Placement, PlacementReport};
 mod tune;
 
 use crate::{ComputeQueue, transfer};

@@ -33,7 +33,7 @@ case ${1:-} in
         k="$tmp/usr/src/linux-headers-$version"
         sed -i "s|/usr/src/|$tmp/usr/src/|" "$k/Makefile"
         mkdir "$tmp/kernel"
-        cp kernel/{Makefile,bridge.c,virtio.c,policy.rs,gpfifo.rs,queue.rs,virtio_wire.rs,nv_mmu.rs,nv_channel.rs,copy_plan.rs,ce.rs} "$tmp/kernel/"
+        cp kernel/{Makefile,bridge.c,virtio.c,policy.rs,gpfifo.rs,queue.rs,upload.rs,virtio_wire.rs,nv_mmu.rs,nv_channel.rs,copy_plan.rs,ce.rs} "$tmp/kernel/"
         make -C "$k" CC=gcc-12 M="$tmp/kernel" modules
         module="$tmp/kernel/gcl_pci.ko"
         ;;
@@ -56,6 +56,10 @@ if readelf -l "${tests[0]}" | grep -q INTERP; then
     echo "Guest test executable is dynamically linked" >&2; exit 1
 fi
 install -m755 "${tests[0]}" "$fs/gcl-tests"
+rustc --edition=2024 -C opt-level=2 -C target-feature=+crt-static lab/gcl-submit.rs -o "$fs/gcl-submit"
+if readelf -l "$fs/gcl-submit" | grep -q INTERP; then
+    echo "Guest submission client is dynamically linked" >&2; exit 1
+fi
 cp "$tmp/lib/modules/$version/kernel/drivers/virtio/"{virtio,virtio_ring,virtio_pci_legacy_dev,virtio_pci_modern_dev,virtio_pci}.ko "$fs/"
 (
     cd "$fs"
@@ -63,6 +67,6 @@ cp "$tmp/lib/modules/$version/kernel/drivers/virtio/"{virtio,virtio_ring,virtio_
     find . -print0 | LC_ALL=C sort -z | bin/busybox cpio -0 -o -H newc -R 0:0 --ignore-devno --renumber-inodes | gzip -n > "$tmp/initrd.gz"
 )
 cp "$tmp/boot/vmlinuz-$version" "$vm/vmlinuz"
-cp "$tmp/initrd.gz" "$fs/gcl_pci.ko" "$fs/gcl-tests" "$vm/"
+cp "$tmp/initrd.gz" "$fs/gcl_pci.ko" "$fs/gcl-tests" "$fs/gcl-submit" "$vm/"
 cd "$vm"
-sha256sum vmlinuz initrd.gz gcl_pci.ko gcl-tests
+sha256sum vmlinuz initrd.gz gcl_pci.ko gcl-tests gcl-submit

@@ -9,13 +9,13 @@ quiet_cmd_gclrs = RUST    $@
                   -C opt-level=2 -C panic=abort -C no-redzone=yes -C code-model=kernel -C jump-tables=no \
                   -C relocation-model=static --emit=asm -o $(obj)/policy-raw.s $< && \
                   (echo '\#include <asm/linkage.h>'; \
-                   sed -E '/[.]prefalign/d; s/^[[:space:]]*retq?[[:space:]]*$$/ RET/; s/\*(memset|memcmp|memcpy)@GOTPCREL\(%rip\)/\1/' $(obj)/policy-raw.s) > $@ && \
-                  ! grep -nE 'GOTPCREL|(call|jmp)q?[[:space:]]+\*' $@
+                   sed -E '/[.]prefalign/d; s/^[[:space:]]*retq?[[:space:]]*$$/ RET/; s/\*(memset|memcmp|memcpy)@GOTPCREL\(%rip\)/\1/; s/jmpq([[:space:]]+)(memset|memcmp|memcpy)/jmp\1\2/' $(obj)/policy-raw.s) > $@ && \
+                  awk '/GOTPCREL|(call|jmp)q?[[:space:]]+\*/ { print; exit 1 }' $@ || exit 1
 
 # Linux modules use direct calls to exported memory routines, not a userspace
 # GOT. Reject any unexpected indirect branches before objtool checks the object.
 
-$(obj)/gcl_policy.S: $(src)/policy.rs $(src)/gpfifo.rs $(src)/queue.rs $(src)/virtio_wire.rs $(src)/nv_mmu.rs $(src)/nv_channel.rs $(src)/copy_plan.rs $(src)/ce.rs FORCE
+$(obj)/gcl_policy.S: $(src)/policy.rs $(src)/gpfifo.rs $(src)/queue.rs $(src)/upload.rs $(src)/virtio_wire.rs $(src)/nv_mmu.rs $(src)/nv_channel.rs $(src)/copy_plan.rs $(src)/ce.rs FORCE
 	$(call if_changed,gclrs)
 
 $(obj)/gcl_policy.o: $(obj)/gcl_policy.S

@@ -114,6 +114,53 @@ pub struct Pipeline {
     last_timing: Option<GpuTiming>,
 }
 
+/// Two warmed slot sets share one actual queue during placement calibration.
+/// Only the active pipeline can have pending work. On early return or panic,
+/// the idle slots drop first, while the active pipeline still owns the device.
+pub(super) struct PlacementPair {
+    idle: Vec<Flight>,
+    active: Pipeline,
+}
+
+impl PlacementPair {
+    pub(super) fn new(queue: Queue, depth: usize) -> Result<Self> {
+        let active = queue.into_pipeline(depth, 1)?;
+        let q = active
+            .queue
+            .as_ref()
+            .ok_or("missing Vulkan placement queue")?;
+        let e = q.engine.as_ref().ok_or("missing Vulkan engine")?;
+        // Three allocations per staged slot and two per direct slot.
+        if 6 + e.buffers.extra.len() + 5 * depth > e.ctx.limits.max_memory_allocation_count as usize
+        {
+            return Err("Vulkan placement probe exceeds allocation limit".into());
+        }
+        // A failed collect drops already-created slots before active.
+        let idle = (0..depth)
+            .map(|_| Flight::new_shared(&e.ctx, &e.commands, &e.buffers.table, q.words))
+            .collect::<Result<_>>()?;
+        Ok(Self { idle, active })
+    }
+
+    pub(super) fn active(&mut self) -> &mut Pipeline {
+        &mut self.active
+    }
+
+    pub(super) fn switch(&mut self) -> Result<()> {
+        self.active.live()?;
+        if self.active.outstanding() != 0 || self.active.flights.iter().any(Flight::pending) {
+            return Err("cannot switch placement with outstanding Vulkan work".into());
+        }
+        std::mem::swap(&mut self.idle, &mut self.active.flights);
+        Ok(())
+    }
+
+    pub(super) fn finish(self) -> Pipeline {
+        drop(self.idle);
+        self.active
+    }
+}
+
 enum Check {
     Poll,
     Wait(Duration),

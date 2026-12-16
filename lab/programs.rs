@@ -1,5 +1,7 @@
 //! Guest-only program, FIFO and cross-queue completion checks. Each queue
 //! owns its buffers. No data is transported by the dependency itself.
+#[path = "pipeline.rs"]
+mod pipeline;
 use super::app_queues::native_queue::{
     BinaryOp::*,
     Buffer,
@@ -377,6 +379,7 @@ pub(super) fn run() -> io::Result<()> {
     } else {
         println!("GCL_PROGRAMS_CROSS_SKIP reason=single_endpoint");
     }
+    pipeline::run(main, paths.get(1).map(String::as_str))?;
     println!("GCL_PROGRAMS_OK queues=3 programs=2 opcodes=13");
     Ok(())
 }

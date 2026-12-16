@@ -1,11 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Two offline shader profiles, with a private QMD, CB0 and instruction page.
+//! Two offline shader profiles. Each GPFIFO slot owns CODE, CB0, bytecode
+//! and QMD pages until retirement. The push lease can have a different index.
 //! The CPU executor consumes validated parameters, never untrusted ISA.
-use super::{
-    Access, Chunk, EPROTO, Kind, Memory, Result, SEM, gpu, gr,
-    memory::{BYTECODE, CB, CODE, QMD},
-    program,
-};
+use super::{Access, Chunk, EPROTO, Kind, Memory, Result, SEM, gpu, gr, memory::image, program};
 use core::ops::Range;
 
 const PROGRAM: &[u8; 512] = include_bytes!("transform.sm86");
@@ -35,14 +32,21 @@ struct Image {
     cb: [u32; gpu::CB_WORDS],
 }
 impl Image {
-    fn build(&mut self, c: Chunk, done: u64, tag: u32, kind: Kind) -> Result<()> {
+    fn build(
+        &mut self,
+        c: Chunk,
+        done: u64,
+        tag: u32,
+        kind: Kind,
+        &[code, constants, bytecode, qmd]: &[u64; 4],
+    ) -> Result<()> {
         if (done | u64::from(c.len)) & 3 != 0 {
             return Err(EPROTO);
         }
         let launch = gpu::Launch {
-            code: CODE,
-            constants: CB,
-            qmd: QMD,
+            code,
+            constants,
+            qmd,
             signal: SEM,
             src: c.src,
             dst: c.dst,
@@ -52,8 +56,8 @@ impl Image {
         };
         launch.encode(&mut self.push, &mut self.qmd, &mut self.cb)?;
         if let Kind::Program(_) = kind {
-            self.cb[0x178 / 4] = BYTECODE as u32;
-            self.cb[0x17c / 4] = (BYTECODE >> 32) as u32;
+            self.cb[0x178 / 4] = bytecode as u32;
+            self.cb[0x17c / 4] = (bytecode >> 32) as u32;
             self.qmd[20] = (self.qmd[20] & !(0xff << 8)) | (program::REGISTERS << 8);
         }
         Ok(())
@@ -98,21 +102,21 @@ struct Regions {
     cb: Range<usize>,
     qmd: Range<usize>,
 }
-fn regions(m: &Memory<'_>, kind: Kind) -> Result<Regions> {
-    let [program, qmd] = *m.program;
+fn regions(m: &Memory<'_>, kind: Kind, &[code, cb, bytecode, qmd]: &[u64; 4]) -> Result<Regions> {
+    let [program, descriptor] = *m.program;
     Ok(Regions {
-        code: m.ctrl(program, CODE, shader(kind)?.len(), Access::ReadOnly)?,
+        code: m.ctrl(program, code, shader(kind)?.len(), Access::ReadOnly)?,
         ops: match kind {
             Kind::Program(id) => m.ctrl(
                 program,
-                BYTECODE,
+                bytecode,
                 m.programs.get(id)?.len(),
                 Access::ReadOnly,
             )?,
             _ => 0..0,
         },
-        cb: m.ctrl(program, CB, 4 * gpu::CB_WORDS, Access::ReadOnly)?,
-        qmd: m.ctrl(qmd, QMD, 4 * gpu::QMD_WORDS, Access::ReadWrite)?,
+        cb: m.ctrl(program, cb, 4 * gpu::CB_WORDS, Access::ReadOnly)?,
+        qmd: m.ctrl(descriptor, qmd, 4 * gpu::QMD_WORDS, Access::ReadWrite)?,
     })
 }
 #[inline(never)]
@@ -123,10 +127,12 @@ pub(super) fn stage(
     done: u64,
     tag: u32,
     kind: Kind,
+    slot: u32,
 ) -> Result<()> {
-    let r = regions(m, kind)?;
+    let pages = image(slot)?;
+    let r = regions(m, kind, &pages)?;
     let mut image = Image::empty();
-    image.build(c, done, tag, kind)?;
+    image.build(c, done, tag, kind, &pages)?;
     super::io::transfer(m.commands.get_mut(r.code).ok_or(EPROTO)?, shader(kind)?)?;
     if let Kind::Program(id) = kind {
         super::io::transfer(
@@ -162,10 +168,12 @@ pub(super) fn validate(
     done: u64,
     tag: u32,
     kind: Kind,
+    slot: u32,
 ) -> Result<Parameters> {
-    let r = regions(m, kind)?;
+    let pages = image(slot)?;
+    let r = regions(m, kind, &pages)?;
     let mut image = Image::empty();
-    image.build(c, done, tag, kind)?;
+    image.build(c, done, tag, kind, &pages)?;
     check(push, &image.push)?;
     let desc = m.commands.get(r.qmd).ok_or(EPROTO)?;
     let cb = m.commands.get(r.cb).ok_or(EPROTO)?;
@@ -180,7 +188,7 @@ pub(super) fn validate(
     }
     if m.commands.get(r.code) != Some(shader(kind)?)
         || read(push, 1)? != 0xc7c0
-        || u64::from(read(push, 9)?) << 8 != QMD
+        || u64::from(read(push, 9)?) << 8 != pages[3]
         || read(desc, 26)? != tag
     {
         return Err(EPROTO);

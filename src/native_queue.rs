@@ -4,7 +4,7 @@
 use std::{
     fs::{File, OpenOptions},
     io::{self, ErrorKind, Read, Write},
-    os::fd::AsRawFd,
+    os::fd::{AsFd, AsRawFd, BorrowedFd},
     path::Path,
     time::{Duration, Instant},
 };
@@ -28,6 +28,11 @@ const LOAD: u64 = 13;
 const UNLOAD: u64 = 14;
 const DISPATCH: u64 = 15;
 const WAIT: u64 = 16;
+const EXPORT: u64 = 17;
+const IMPORT: u64 = 18;
+const REVOKE: u64 = 19;
+const PIPELINE: u64 = 20;
+const ARM: u64 = 21;
 const MAX_PROGRAM: usize = 256 * 8;
 const ETIMEDOUT: i32 = 110;
 const ESTALE: i32 = 116;
@@ -114,6 +119,20 @@ pub struct Stats {
     pub timeouts: u64,
 }
 
+/// Per-open cumulative counts, retained over queue resets.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Pipeline {
+    /// Maximum number of compute commands concurrently submitted.
+    pub peak: u64,
+    pub batches: u64,
+    /// Includes published commands whose completion was lost.
+    pub submitted: u64,
+    pub exported_bytes: u64,
+    pub imported_bytes: u64,
+    /// Worker returns caused by an incomplete WAIT or IMPORT.
+    pub dependency_sleeps: u64,
+}
+
 pub struct Queue {
     fd: File,
     session: u64,
@@ -121,6 +140,7 @@ pub struct Queue {
     floor: u64,
     last: Status,
     totals: Stats,
+    pipeline: Pipeline,
     timed_out: bool,
     failed: bool,
 }
@@ -149,6 +169,7 @@ impl Queue {
                 epoch: 1,
                 ..Stats::default()
             },
+            pipeline: Pipeline::default(),
             timed_out: false,
             failed: false,
         };
@@ -162,7 +183,7 @@ impl Queue {
         if self.failed {
             return Err(io::Error::other("GCL queue lost synchronization"));
         }
-        if self.timed_out && !matches!(op, STATS | RESET) {
+        if self.timed_out && !matches!(op, STATS | PIPELINE | RESET) {
             return Err(io::Error::from_raw_os_error(ETIMEDOUT));
         }
         let mut frame = [0u8; HEADER + PAGE];
@@ -197,25 +218,26 @@ impl Queue {
         let words = reply[..HEADER].as_chunks::<8>().0;
         let [session, echoed, value, completed, pending, bytes, issued, _] =
             std::array::from_fn(|i| u64::from_le_bytes(words[i]));
+        let submitted = matches!(op, COPY | TRANSFORM | DISPATCH | WAIT | EXPORT | IMPORT);
         let value_ok = match op {
             INIT => value == args[0] && bytes == 0,
             ALLOC | LOAD => value != 0,
             PUT | GET => value == args[2],
-            COPY | TRANSFORM | DISPATCH | WAIT => value == issued,
+            _ if submitted => value == issued,
             RESET => pending == 0,
-            STALL_AFTER => value == args[0],
+            STALL_AFTER | REVOKE | ARM => value == args[0],
             STATS => value == self.totals.epoch,
+            PIPELINE => value >= self.pipeline.peak,
             _ => value == 0,
         };
         // A worker may complete a prefix before RESET takes the file lock.
         // Account for the remaining suffix from this receipt, not a prior poll.
         let outstanding = if op == RESET { value } else { pending };
-        let submitted = u64::from(matches!(op, COPY | TRANSFORM | DISPATCH | WAIT));
         if session == 0
             || (op != INIT && session != self.session)
             || echoed != op
             || !value_ok
-            || self.issued.checked_add(submitted) != Some(issued)
+            || self.issued.checked_add(u64::from(submitted)) != Some(issued)
             || completed.max(self.floor).checked_add(outstanding) != Some(issued)
             || completed < self.last.completed
             || (completed != self.last.completed && completed <= self.floor)
@@ -434,6 +456,83 @@ impl Queue {
         )
     }
 
+    /// Queue a snapshot of a nonempty byte range. Its job ID is immediately
+    /// available for imports. Only one publication can be active per queue.
+    pub fn export(&mut self, src: Buffer, offset: u64, len: u64) -> io::Result<u64> {
+        self.check(src, offset, len)?;
+        if len == 0 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        self.request(EXPORT, &[src.id, offset, len], &[], &mut [])
+    }
+
+    /// Queue an exact-length copy of a published snapshot. Run both queues.
+    /// A producer reset or close before completion cancels the dependency.
+    pub fn import(
+        &mut self,
+        producer: &Queue,
+        job: u64,
+        dst: Buffer,
+        offset: u64,
+        len: u64,
+    ) -> io::Result<u64> {
+        self.check(dst, offset, len)?;
+        if len == 0 {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let fd = producer.fd.as_raw_fd() as u64;
+        self.request(
+            IMPORT,
+            &[fd, producer.session, job, dst.id, offset, len],
+            &[],
+            &mut [],
+        )
+    }
+
+    /// Prevent new imports. Accepted imports retain their references.
+    pub fn revoke(&mut self, job: u64) -> io::Result<()> {
+        self.request(REVOKE, &[job], &[], &mut [])?;
+        Ok(())
+    }
+
+    /// Query compute submission and snapshot counters even after failure.
+    pub fn pipeline(&mut self) -> io::Result<Pipeline> {
+        let mut data = [0; 40];
+        let peak = self.request(PIPELINE, &[], &[], &mut data)?;
+        let words = data.as_chunks::<8>().0;
+        let [
+            batches,
+            submitted,
+            exported_bytes,
+            imported_bytes,
+            dependency_sleeps,
+        ] = std::array::from_fn(|i| u64::from_le_bytes(words[i]));
+        if batches < self.pipeline.batches
+            || submitted < self.pipeline.submitted
+            || exported_bytes < self.pipeline.exported_bytes
+            || imported_bytes < self.pipeline.imported_bytes
+            || dependency_sleeps < self.pipeline.dependency_sleeps
+            || peak >= 8
+            || batches > submitted
+            || peak > submitted
+        {
+            self.failed = true;
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "invalid GCL pipeline counts",
+            ));
+        }
+        self.pipeline = Pipeline {
+            peak,
+            batches,
+            submitted,
+            exported_bytes,
+            imported_bytes,
+            dependency_sleeps,
+        };
+        Ok(self.pipeline)
+    }
+
     pub fn run(&mut self) -> io::Result<()> {
         self.request(RUN, &[], &[], &mut [])?;
         Ok(())
@@ -487,6 +586,13 @@ impl Queue {
         Ok(())
     }
 
+    /// Replace this queue's poll target and consume the ARM receipt. Use the
+    /// borrowed descriptor only for readiness, never for additional I/O.
+    pub fn arm(&mut self, job: u64) -> io::Result<BorrowedFd<'_>> {
+        self.request(ARM, &[job], &[], &mut [])?;
+        Ok(self.fd.as_fd())
+    }
+
     /// A local wait timeout leaves the job queued. A worker timeout requires
     /// reset. Waiting for any job from before the last reset returns ESTALE.
     pub fn wait(&mut self, job: u64, timeout: Duration) -> io::Result<()> {
@@ -496,15 +602,56 @@ impl Queue {
         if job <= self.floor {
             return Err(io::Error::from_raw_os_error(ESTALE));
         }
+        #[repr(C)]
+        struct PollFd {
+            fd: i32,
+            events: i16,
+            revents: i16,
+        }
+        unsafe extern "C" {
+            fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+        }
+        const POLLIN: i16 = 1;
+        const POLLERR: i16 = 8;
+        const POLLHUP: i16 = 16;
+        const POLLNVAL: i16 = 32;
         let start = Instant::now();
-        while self.status()?.completed < job {
+        let mut target = PollFd {
+            fd: self.arm(job)?.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        };
+        loop {
             let left = timeout.saturating_sub(start.elapsed());
-            if left.is_zero() {
+            let ms = left.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32;
+            // SAFETY: one writable Linux pollfd on the stack, with the queue's
+            // descriptor kept open and exclusively controlled throughout.
+            let rc = unsafe { poll(&mut target, 1, ms) };
+            if rc > 0 {
+                if target.revents & POLLNVAL != 0 {
+                    return Err(io::Error::from_raw_os_error(9));
+                }
+                if target.revents & POLLHUP != 0 {
+                    return Err(io::Error::from_raw_os_error(19));
+                }
+                if target.revents & POLLIN != 0 {
+                    return Ok(());
+                }
+                if target.revents & POLLERR != 0 {
+                    self.status()?; // retrieve the latched driver errno
+                }
+                return Err(io::Error::other("unexpected GCL readiness"));
+            }
+            if rc < 0 {
+                let e = io::Error::last_os_error();
+                if e.kind() != ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+            if start.elapsed() >= timeout {
                 return Err(ErrorKind::TimedOut.into());
             }
-            std::thread::sleep(left.min(Duration::from_millis(1)));
         }
-        Ok(())
     }
 
     /// Reuse two idle buffers and one host staging area until EOF. Timeout

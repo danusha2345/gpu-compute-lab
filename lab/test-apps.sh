@@ -51,6 +51,16 @@ expected() {
     else
         echo 'GCL_PROGRAMS_CROSS_SKIP reason=single_endpoint'
     fi
+    echo 'GCL_PIPELINE_RESULT_OK words=8192 launches=16 batches=4 transferred=32768'
+    echo 'GCL_PIPELINE_OK jobs=8 peak=7 batches=2 submitted=8 words=8192'
+    echo 'GCL_PIPELINE_STALL_OK submitted=7 canceled=8 recovered=8'
+    echo 'GCL_SNAPSHOT_OK bytes=8203 receivers=2 revoked=1 immutable=1 guards=1 poll_timeout=1 parks=1 idle_ms=80'
+    echo 'GCL_SNAPSHOT_CANCEL_OK reset=1 close=1 preserved=2 canceled=2'
+    if (( ${#slots[@]} > 1 )); then
+        echo 'GCL_SNAPSHOT_CROSS_OK devices=2 bytes=8203 guards=1'
+    else
+        echo 'GCL_SNAPSHOT_CROSS_SKIP reason=single_endpoint'
+    fi
     echo 'GCL_PROGRAMS_OK queues=3 programs=2 opcodes=13'
     echo 'GCL_APPS_PASS'
 }

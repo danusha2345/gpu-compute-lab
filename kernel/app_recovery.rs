@@ -49,7 +49,10 @@ impl App<'_> {
         match self.step(budget) {
             Err(WAITING) if self.recovery.held.is_some() => 2,
             Err(e) => e,
-            Ok(_) if self.blocked => 3,
+            Ok(_) if self.blocked => {
+                self.stats.dependency_sleeps = self.stats.dependency_sleeps.saturating_add(1);
+                3
+            }
             Ok(_) => i32::from(self.pending() != 0),
         }
     }
@@ -82,10 +85,15 @@ impl App<'_> {
             .mem
             .ctrl(self.mem.control[2], SEM, 4, Access::ReadWrite)?;
         let done = self.mem.commands.get(signal).ok_or(EPROTO)?;
-        if self.get != self.put || done != (t.fence as u32).to_le_bytes() {
+        if self.get != ((t.slot + 1) & MASK as u32) || done != (t.fence as u32).to_le_bytes() {
             return Err(EIO);
         }
+        let slot = self.mem.flights.get_mut(t.slot as usize).ok_or(EPROTO)?;
+        if slot.as_ref().map(|f| f.issue) != Some(issued) {
+            return Err(STALE);
+        }
         self.queue.complete(t)?;
+        *slot = None;
         self.recovery.held = None;
         Ok(())
     }
@@ -106,6 +114,9 @@ impl App<'_> {
                 .get((self.retired & MASK) as usize)
                 .and_then(Option::as_ref)
                 .ok_or(EPROTO)?;
+            if let Job::Exchange(x) = job {
+                dirty = x.dirty(&self.mem)?;
+            }
             if let Job::Buffer(b) = job {
                 if b.done > b.plan.bytes {
                     return Err(EPROTO);
@@ -118,6 +129,7 @@ impl App<'_> {
         self.gr.reset(&self.mem, epoch)?;
         clear_prefix(self.mem.data.get_mut(dirty).ok_or(EPROTO)?);
         self.mem.commands.fill(0);
+        self.mem.flights.fill(None);
         self.jobs.fill_with(|| None);
         self.blocked = false;
         *self.queue = fresh;

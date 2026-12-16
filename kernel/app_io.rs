@@ -78,7 +78,7 @@ pub(super) fn transfer(dst: &mut [u8], src: &[u8]) -> Result<()> {
 }
 
 impl App<'_> {
-    // SAFETY: only dispatch passes the C reference for a verified WAIT.
+    // SAFETY: only dispatch passes C references for WAIT and transfers.
     unsafe fn command(
         &mut self,
         op: u64,
@@ -87,7 +87,7 @@ impl App<'_> {
         out: &mut [u8],
         dep: *mut c_void,
     ) -> Result<(u64, usize)> {
-        if self.recovery.error != 0 && !matches!(op, 9 | 12) {
+        if self.recovery.error != 0 && !matches!(op, 9 | 12 | 20) {
             return Err(self.recovery.error);
         }
         if !matches!(op, 4 | 13) && !payload.is_empty() {
@@ -157,6 +157,32 @@ impl App<'_> {
             (16, [_, producer, epoch, id, 0, 0])
                 if producer != 0 && producer != self.mem.owner && epoch != 0 =>
             unsafe { self.wait_for(dep, id)? },
+            (17, [h, at, n, 0, 0, 0]) => unsafe { self.exchange(dep, 0, h, at, n)? },
+            (18, [_, producer, job, h, at, n])
+                if producer != 0 && producer != self.mem.owner && job != 0 =>
+            unsafe { self.exchange(dep, job, h, at, n)? },
+            // File-scoped REVOKE and ARM have been validated by C.
+            (19 | 21, [id, 0, 0, 0, 0, 0]) if id != 0 => id,
+            (20, [0, 0, 0, 0, 0, 0]) => {
+                let values = [
+                    self.stats.batches,
+                    self.stats.submitted,
+                    self.stats.exported,
+                    self.stats.imported,
+                    self.stats.dependency_sleeps,
+                ];
+                for (dst, counter) in out
+                    .get_mut(..40)
+                    .ok_or(INVALID)?
+                    .as_chunks_mut::<8>()
+                    .0
+                    .iter_mut()
+                    .zip(values)
+                {
+                    *dst = counter.to_le_bytes();
+                }
+                return Ok((self.stats.peak, 40));
+            }
             _ => return Err(INVALID),
         };
         Ok((value, 0))
@@ -196,7 +222,7 @@ unsafe fn dispatch(
         *dst = u64::from_le_bytes(*b);
     }
     let [magic, op, a, b, c, d, e, f] = words;
-    if magic != MAGIC || (op == 16) == dep.is_null() {
+    if magic != MAGIC || matches!(op, 16..=18) == dep.is_null() {
         return Err(INVALID);
     }
     let (response, n) = if op == 1 {
@@ -234,8 +260,8 @@ unsafe fn dispatch(
 
 /// # Safety
 /// C passes the session's unique state slot, a copied request and a disjoint
-/// 4160-byte reply allocation while holding the per-open mutex. Only WAIT
-/// passes dep, an owned timeline reference transferred on success.
+/// 4160-byte reply allocation while holding the per-open mutex. WAIT, EXPORT and
+/// IMPORT pass a timeline or snapshot reference transferred on success.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_app_request(
     state: *mut *mut c_void,
@@ -319,4 +345,34 @@ pub unsafe extern "C" fn gcl_app_progress(
         *epoch = app.recovery.epoch;
         app.recovery.error
     }
+}
+
+/// # Safety
+/// Called by the waiting worker with the session mutex held. The borrowed
+/// timeline remains live until this WAIT or IMPORT leaves the FIFO.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_app_blocked(state: *mut c_void, id: *mut u64) -> *mut c_void {
+    if state.is_null() || id.is_null() {
+        return ptr::null_mut();
+    }
+    let app = unsafe { (*state.cast::<Block>()).app.assume_init_ref() };
+    if !app.blocked || app.recovery.error != 0 {
+        return ptr::null_mut();
+    }
+    let target = match app
+        .jobs
+        .get((app.retired & MASK) as usize)
+        .and_then(Option::as_ref)
+    {
+        Some(Job::Wait(w)) => Some(w.target()),
+        Some(Job::Exchange(x)) => x.target(),
+        _ => None,
+    };
+    if let Some((line, job)) = target {
+        unsafe {
+            *id = job;
+        }
+        return line;
+    }
+    ptr::null_mut()
 }

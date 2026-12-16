@@ -10,7 +10,7 @@ param(
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 if ($PSCmdlet.ParameterSetName -eq 'Archive') {
-    $Log = Get-Content -Raw -LiteralPath (Join-Path $Directory "vm-apps16-$Devices.log")
+    $Log = Get-Content -Raw -LiteralPath (Join-Path $Directory "vm-apps17-$Devices.log")
 }
 $slot = switch ($Devices) {1 {'0a'} 2 {'09'} 5 {'03'}}
 $expected = @(
@@ -32,6 +32,12 @@ $expected = @(
     'GCL_PROGRAMS_CANCEL_OK reset=1 close=1 preserved=2 recovered=1 canceled=4'
     'GCL_PROGRAMS_FANOUT_OK depth=8 rejection=1 propagated=2 producer_timeout=1'
     if ($Devices -gt 1) { 'GCL_PROGRAMS_CROSS_OK devices=2 waits=1 shared_bytes=0' } else { 'GCL_PROGRAMS_CROSS_SKIP reason=single_endpoint' }
+    'GCL_PIPELINE_RESULT_OK words=8192 launches=16 batches=4 transferred=32768'
+    'GCL_PIPELINE_OK jobs=8 peak=7 batches=2 submitted=8 words=8192'
+    'GCL_PIPELINE_STALL_OK submitted=7 canceled=8 recovered=8'
+    'GCL_SNAPSHOT_OK bytes=8203 receivers=2 revoked=1 immutable=1 guards=1 poll_timeout=1 parks=1 idle_ms=80'
+    'GCL_SNAPSHOT_CANCEL_OK reset=1 close=1 preserved=2 canceled=2'
+    if ($Devices -gt 1) { 'GCL_SNAPSHOT_CROSS_OK devices=2 bytes=8203 guards=1' } else { 'GCL_SNAPSHOT_CROSS_SKIP reason=single_endpoint' }
     'GCL_PROGRAMS_OK queues=3 programs=2 opcodes=13'
     'GCL_APPS_PASS'
 )
@@ -40,4 +46,4 @@ if ($lines.Count -ne $expected.Count) { throw 'Unexpected app record count' }
 for ($i=0; $i -lt $lines.Count; $i++) {
     if ($lines[$i] -cne $expected[$i]) { throw "Unexpected app record $($i+1)" }
 }
-"PASS apps devices=$Devices isolated=2 completed=16 stream=8388681 programs=2 wait=ok"
+"PASS apps devices=$Devices isolated=2 completed=16 stream=8388681 programs=2 wait=ok peak=7 exchange=8203"

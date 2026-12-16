@@ -5,8 +5,11 @@
 #include <linux/atomic.h>
 #include <linux/file.h>
 #include <linux/kref.h>
+#include <linux/list.h>
 #include <linux/miscdevice.h>
 #include <linux/mutex.h>
+#include <linux/poll.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/uaccess.h>
@@ -27,10 +30,15 @@
 #define GCL_APP_HEADER 64
 #define GCL_APP_MAX (GCL_APP_HEADER + 4096)
 #define GCL_APP_INIT 1
+#define GCL_APP_STEP 7
 #define GCL_APP_RUN 8
 #define GCL_APP_RESET 9
 #define GCL_APP_STALL_TEST 11
 #define GCL_APP_WAIT 16
+#define GCL_APP_EXPORT 17
+#define GCL_APP_IMPORT 18
+#define GCL_APP_REVOKE 19
+#define GCL_APP_ARM 21
 #define GCL_APP_TIMEOUT_MS 50
 #define GCL_APP_POLL_MS 5
 static bool app_stall_test;
@@ -45,6 +53,7 @@ extern int gcl_quota_pick(u64 occupied, u64 charged, u64 caller, u32 limit, u32 
 extern int gcl_app_request(void **state, u64 device, u64 session,
                            const u8 *request, size_t len, u8 *reply, void *dep);
 extern int gcl_app_progress(void *state, u64 *issued, u64 *completed, u64 *epoch);
+extern void *gcl_app_blocked(void *state, u64 *id);
 extern int gcl_app_pump(void *state);
 extern int gcl_app_expire(void *state);
 extern void gcl_app_drop(void *state);
@@ -82,11 +91,12 @@ struct gcl_slot {
     u64 fence; // Zero only when not owned by the device.
 };
 
-/* Only these counters survive an imported fd. No reference back to a file,
- * session, queue, work item, or other dependency. The short lock covers
- * publication, lookup and unbind, never Rust execution or a sleeping lock. */
+/* Imports pin the generation, never the producer fd or device. Borrowed
+ * waiter nodes exist only while their owners are parked. The short lock
+ * covers these links, publication and lookup, never Rust or a mutex. */
 struct gcl_timeline {
     struct kref refs;
+    struct list_head waiters;
     u64 epoch, floor, issued, completed;
     int error;
     bool closed;
@@ -106,22 +116,67 @@ void gcl_dep_put(void *dep)
         kref_put(&line->refs, gcl_timeline_free);
 }
 
+static int gcl_dep_status_locked(struct gcl_timeline *line, u64 id)
+{
+    if (id <= line->floor || id > line->issued)
+        return -ECANCELED;
+    if (id <= line->completed)
+        return 1;
+    return (line->closed || line->error) ? -ECANCELED : 0;
+}
+
 int gcl_dep_poll(void *dep, u64 id)
 {
-    struct gcl_timeline *line = dep;
-    int rc = -ECANCELED;
+    int rc;
 
-    if (!line)
-        return rc;
+    if (!dep)
+        return -ECANCELED;
     spin_lock(&gcl_timeline_lock);
-    if (id > line->floor && id <= line->issued) {
-        if (id <= line->completed)
-            rc = 1;
-        else if (!line->closed && !line->error)
-            rc = 0;
-    }
+    rc = gcl_dep_status_locked(dep, id);
     spin_unlock(&gcl_timeline_lock);
     return rc;
+}
+
+/* The global charge follows each snapshot through REVOKE, reset and close
+ * until its last FIFO reference is gone. Sharing does not duplicate bytes. */
+static atomic_long_t gcl_exchange_bytes = ATOMIC_LONG_INIT(0);
+struct gcl_exchange {
+    struct kref refs;
+    struct gcl_timeline *line;
+    u64 job, len;
+    u8 *bytes;
+};
+
+static void gcl_exchange_free(struct kref *ref)
+{
+    struct gcl_exchange *x = container_of(ref, struct gcl_exchange, refs);
+
+    kvfree_sensitive(x->bytes, x->len);
+    atomic_long_sub(PAGE_ALIGN(x->len), &gcl_exchange_bytes);
+    gcl_dep_put(x->line);
+    kfree(x);
+}
+
+void gcl_exchange_put(void *dep)
+{
+    struct gcl_exchange *x = dep;
+
+    if (x)
+        kref_put(&x->refs, gcl_exchange_free);
+}
+
+/* The caller pins x. Data is writable only by its export job; an importer
+ * must first observe completion through gcl_dep_poll's acquire barrier. */
+void *gcl_exchange_info(void *dep, u64 *job, u64 *len, u8 **data)
+{
+    struct gcl_exchange *x = dep;
+
+    if (!x || !job || !len || !data)
+        return NULL;
+    *job = x->job;
+    *len = x->len;
+    *data = x->bytes;
+    return x->line;
 }
 
 struct gcl_vq {
@@ -141,7 +196,8 @@ struct gcl_vq {
     struct pid *payer[GCL_DEPTH]; /* One pinned TGID per charged shared slot. */
     unsigned long apps; /* Independent, private CPU contexts, including pending INIT. */
     struct pid *app_payer[GCL_DEPTH];
-    struct gcl_timeline *lines[GCL_DEPTH]; /* Non-owning, for device unbind. */
+    struct gcl_session *app_users[GCL_DEPTH]; /* Borrowed under timeline lock. */
+    wait_queue_head_t app_unbind;
     u64 admitted, returned, over_quota, no_space;
     unsigned int peak;
     u64 resets, reset_discarded, reset_errors;
@@ -251,6 +307,11 @@ struct gcl_session {
     u32 app_slot; /* One-based admission, also visible to pair lookups under q->lock. */
     void *app;
     struct gcl_timeline *line; /* Producer reference, replaced on reset. */
+    struct gcl_exchange *export; /* At most one discoverable snapshot. */
+    struct list_head app_wait;
+    u64 wait_id;
+    wait_queue_head_t app_poll;
+    u64 armed;
     u8 *app_reply;
     size_t app_bytes;
     struct delayed_work app_work;
@@ -267,6 +328,52 @@ static void gcl_free(struct kref *ref)
 
 static const struct file_operations gcl_fops;
 
+/* A waiter is linked only while its Rust FIFO head pins this timeline.
+ * Queue work before dropping the lock so close/reset cannot miss the wake
+ * between unlink and cancel_delayed_work_sync(). */
+static void gcl_notify_locked(struct gcl_timeline *line)
+{
+    struct gcl_session *s, *next;
+
+    list_for_each_entry_safe(s, next, &line->waiters, app_wait) {
+        if (!gcl_dep_status_locked(line, s->wait_id))
+            continue;
+        list_del_init(&s->app_wait);
+        schedule_delayed_work(&s->app_work, 0);
+    }
+}
+
+static bool gcl_app_unsubscribe(struct gcl_session *s)
+{
+    bool parked;
+
+    spin_lock(&gcl_timeline_lock);
+    parked = !list_empty(&s->app_wait);
+    if (parked)
+        list_del_init(&s->app_wait);
+    spin_unlock(&gcl_timeline_lock);
+    return parked;
+}
+
+/* s->lock keeps the head stable. The test and subscription are atomic
+ * against publish, including a completion between pump and this lock. */
+static void gcl_app_park(struct gcl_session *s)
+{
+    u64 id = 0;
+    struct gcl_timeline *line = gcl_app_blocked(s->app, &id);
+
+    spin_lock(&gcl_timeline_lock);
+    if (!s->q->live || !line) {
+        s->app_phase = APP_IDLE;
+    } else if (gcl_dep_status_locked(line, id)) {
+        schedule_delayed_work(&s->app_work, 0);
+    } else {
+        s->wait_id = id;
+        list_add_tail(&s->app_wait, &line->waiters);
+    }
+    spin_unlock(&gcl_timeline_lock);
+}
+
 /* s->lock held. On reset Rust retains the high-water ID even for canceled
  * jobs. The new generation can promise only IDs strictly above that floor.
  * Never let an in-flight batch publish new completions after device removal. */
@@ -274,22 +381,33 @@ static void gcl_app_publish(struct gcl_session *s, struct gcl_timeline *fresh,
                             bool closing)
 {
     struct gcl_timeline *line, *release = NULL;
+    struct gcl_exchange *unpublish = NULL;
     u64 issued = 0, completed = 0, epoch = 0;
     int error = gcl_app_progress(s->app, &issued, &completed, &epoch);
+    bool wake = false;
 
     spin_lock(&gcl_timeline_lock);
+    if (fresh || closing) {
+        unpublish = s->export;
+        s->export = NULL;
+        s->armed = 0;
+    }
     if (fresh) {
         release = s->line;
-        if (release)
+        if (release) {
             release->closed = true;
+            gcl_notify_locked(release);
+        }
         fresh->epoch = epoch;
         fresh->floor = issued;
         fresh->closed = !s->q->live;
         s->line = fresh;
-        s->q->lines[s->app_slot - 1] = fresh;
+        s->q->app_users[s->app_slot - 1] = s;
     }
     line = s->line;
     if (line && !line->closed && !line->error) {
+        u64 before = line->completed;
+
         if (!epoch || epoch != line->epoch || completed > issued ||
             issued < line->issued || completed < line->completed) {
             line->error = -EPROTO;
@@ -298,38 +416,73 @@ static void gcl_app_publish(struct gcl_session *s, struct gcl_timeline *fresh,
             line->completed = completed;
             line->error = error;
         }
+        if (line->error || before != line->completed) {
+            gcl_notify_locked(line);
+            wake = s->armed > before && (line->error || s->armed <= line->completed);
+        }
     }
     if (closing && line) {
         line->closed = true;
-        s->q->lines[s->app_slot - 1] = NULL;
+        gcl_notify_locked(line);
+        s->q->app_users[s->app_slot - 1] = NULL;
         s->line = NULL;
         release = line;
     }
     spin_unlock(&gcl_timeline_lock);
+    if (wake)
+        wake_up_interruptible_poll(&s->app_poll, EPOLLIN | EPOLLRDNORM | EPOLLERR);
+    gcl_exchange_put(unpublish);
     gcl_dep_put(release);
+}
+
+static int gcl_app_export(struct gcl_session *s, u64 bytes, void **dep)
+{
+    struct gcl_exchange *x;
+    long charge;
+
+    if (!bytes || bytes > SZ_8M)
+        return -EINVAL;
+    if (s->export)
+        return -EBUSY;
+    charge = PAGE_ALIGN(bytes);
+    if (atomic_long_add_return(charge, &gcl_exchange_bytes) > SZ_64M) {
+        atomic_long_sub(charge, &gcl_exchange_bytes);
+        return -ENOSPC;
+    }
+    x = kzalloc(sizeof(*x), GFP_KERNEL_ACCOUNT);
+    if (x)
+        x->bytes = kvzalloc(bytes, GFP_KERNEL_ACCOUNT);
+    if (!x || !x->bytes) {
+        kfree(x);
+        atomic_long_sub(charge, &gcl_exchange_bytes);
+        return -ENOMEM;
+    }
+    kref_init(&x->refs);
+    x->len = bytes;
+    x->line = s->line;
+    kref_get(&x->line->refs);
+    *dep = x;
+    return 0;
 }
 
 /* An edge may only target an already published job. Its own ID becomes
  * visible after import, so even opposite-direction waits cannot form a cycle.
  * Never take the producer's session mutex while holding the caller's. */
-static int gcl_app_import(struct gcl_session *s, const u8 *request, size_t len,
-                          struct gcl_timeline **dep)
+static int gcl_app_import(struct gcl_session *s, const __le64 *args,
+                          bool snapshot, void **dep)
 {
     struct gcl_session *producer;
     struct gcl_timeline *line;
+    struct gcl_exchange *x;
     struct file *file;
-    __le64 args[6];
-    u64 fd, session, epoch, id;
+    u64 fd, session, key, id;
     int rc = 0;
 
-    if (len != GCL_APP_HEADER)
-        return -EINVAL;
-    memcpy(args, request + 16, sizeof(args));
     fd = le64_to_cpu(args[0]);
     session = le64_to_cpu(args[1]);
-    epoch = le64_to_cpu(args[2]);
-    id = le64_to_cpu(args[3]);
-    if (!id || args[4] || args[5])
+    key = le64_to_cpu(args[2]); /* Export job or WAIT epoch. */
+    id = snapshot ? key : le64_to_cpu(args[3]);
+    if (!snapshot && (!id || args[4] || args[5]))
         return -EINVAL;
     if (fd > INT_MAX)
         return -EBADF;
@@ -344,19 +497,25 @@ static int gcl_app_import(struct gcl_session *s, const u8 *request, size_t len,
     producer = file->private_data;
     spin_lock(&gcl_timeline_lock);
     line = producer->line;
+    x = producer->export;
     if (producer == s)
         rc = -EINVAL;
     else if (!producer->q->live)
         rc = -ENODEV;
     else if (!line)
         rc = -EACCES;
-    else if (producer->session != session || line->epoch != epoch || id <= line->floor)
+    else if (producer->session != session || id <= line->floor)
         rc = -ESTALE;
-    else if (id > line->issued)
+    else if (snapshot ? (!x || x->line != line || x->job != id) : line->epoch != key)
+        rc = -ESTALE;
+    else if (id > line->issued || (snapshot && le64_to_cpu(args[5]) != x->len))
         rc = -EINVAL;
-    else if ((line->error || line->closed) && id > line->completed)
+    else if (gcl_dep_status_locked(line, id) < 0)
         rc = -ECANCELED;
-    else {
+    else if (snapshot) {
+        kref_get(&x->refs);
+        *dep = x;
+    } else {
         kref_get(&line->refs);
         *dep = line;
     }
@@ -393,7 +552,8 @@ static void gcl_app_worker(struct work_struct *work)
     } else if (rc == 3) {
         /* Waiting for a producer is not a missing local completion. */
         s->app_phase = APP_RUNNING;
-        delay = msecs_to_jiffies(GCL_APP_POLL_MS);
+        gcl_app_park(s);
+        goto out;
     } else if (rc == 2) {
         now = jiffies;
         if (s->app_phase != APP_STALLED) {
@@ -423,6 +583,7 @@ out:
 static void gcl_app_quiesce(struct gcl_session *s)
 {
     s->app_phase = APP_QUIESCING;
+    gcl_app_unsubscribe(s);
     mutex_unlock(&s->lock);
     cancel_delayed_work_sync(&s->app_work);
     mutex_lock(&s->lock);
@@ -442,6 +603,8 @@ static int gcl_open(struct inode *inode, struct file *file)
         s->session = atomic64_inc_return(&serial);
     } while (!s->session);
     mutex_init(&s->lock);
+    INIT_LIST_HEAD(&s->app_wait);
+    init_waitqueue_head(&s->app_poll);
     INIT_DELAYED_WORK(&s->app_work, gcl_app_worker);
     file->private_data = s;
     return nonseekable_open(inode, file);
@@ -554,10 +717,11 @@ static void gcl_app_release(struct gcl_session *s)
 
 static int gcl_app_write(struct gcl_session *s, const u8 *request, size_t len)
 {
-    bool init = !s->app_slot;
-    struct gcl_timeline *fresh = NULL, *dep = NULL;
-    __le64 wire_op;
-    u64 op;
+    bool init = !s->app_slot, resume;
+    struct gcl_timeline *fresh = NULL;
+    void *dep = NULL;
+    __le64 wire_op, args[6];
+    u64 op, target;
     int rc;
 
     if (len < GCL_APP_HEADER || len > GCL_APP_MAX)
@@ -567,14 +731,41 @@ static int gcl_app_write(struct gcl_session *s, const u8 *request, size_t len)
     rc = gcl_app_admit(s, op);
     if (rc)
         return rc;
-    if (op == GCL_APP_WAIT) {
-        rc = gcl_app_import(s, request, len, &dep);
-        if (rc)
-            return rc;
+    memcpy(args, request + 16, sizeof(args));
+    target = le64_to_cpu(args[0]);
+    switch (op) {
+    case GCL_APP_WAIT:
+    case GCL_APP_IMPORT:
+        if (len != GCL_APP_HEADER)
+            return -EINVAL;
+        rc = gcl_app_import(s, args, op == GCL_APP_IMPORT, &dep);
+        break;
+    case GCL_APP_EXPORT:
+        if (len != GCL_APP_HEADER || args[3] || args[4] || args[5])
+            return -EINVAL;
+        rc = gcl_app_export(s, le64_to_cpu(args[2]), &dep);
+        break;
+    case GCL_APP_REVOKE:
+    case GCL_APP_ARM:
+        if (len != GCL_APP_HEADER || memchr_inv(args + 1, 0, 5 * sizeof(*args)))
+            return -EINVAL;
+        if (op == GCL_APP_REVOKE) {
+            if (!s->export || s->export->job != target)
+                return -ESTALE;
+        } else {
+            if (!target || target > s->line->issued)
+                return -EINVAL;
+            if (target <= s->line->floor)
+                return -ESTALE;
+        }
+        break;
+    case GCL_APP_RESET:
+        if (len != GCL_APP_HEADER || memchr_inv(args, 0, sizeof(args)))
+            return -EINVAL;
+        break;
     }
-    if (op == GCL_APP_RESET &&
-        (len != GCL_APP_HEADER || memchr_inv(request + 16, 0, GCL_APP_HEADER - 16)))
-        return -EINVAL;
+    if (rc)
+        return rc;
     /* Allocate before quiescing: memory pressure must not interrupt the
      * existing worker or invalidate an otherwise healthy generation. */
     if (init || op == GCL_APP_RESET) {
@@ -585,6 +776,7 @@ static int gcl_app_write(struct gcl_session *s, const u8 *request, size_t len)
             return -ENOMEM;
         }
         kref_init(&fresh->refs);
+        INIT_LIST_HEAD(&fresh->waiters);
     }
     if (op == GCL_APP_RESET) {
         gcl_app_quiesce(s);
@@ -604,13 +796,27 @@ static int gcl_app_write(struct gcl_session *s, const u8 *request, size_t len)
             return -ENOMEM;
         }
     }
-    /* Rust takes the imported reference only on success. No pointers to
-     * a foreign fd or device escape the lookup. */
+    /* STEP may retire and release the head. A queue parked by RUN must
+     * resume afterwards, even if STEP failed after partial progress. */
+    /* STEP(0) is a read-only status query. Leave a parked worker asleep. */
+    resume = op == GCL_APP_STEP && target && gcl_app_unsubscribe(s);
+    /* Rust takes the FIFO reference only on success. Reserve the publication
+     * reference independently so Rust never needs to lend its own back. */
+    if (op == GCL_APP_EXPORT)
+        kref_get(&((struct gcl_exchange *)dep)->refs);
     rc = gcl_app_request(&s->app, s->q->incarnation, s->session,
                          request, len, s->app_reply, dep);
-    if (rc <= 0)
-        gcl_dep_put(dep);
+    if (resume)
+        schedule_delayed_work(&s->app_work, 0);
+    if (rc <= 0) {
+        if (op == GCL_APP_EXPORT || op == GCL_APP_IMPORT)
+            gcl_exchange_put(dep);
+        else
+            gcl_dep_put(dep);
+    }
     if (rc < GCL_APP_HEADER || rc > GCL_APP_MAX || !s->app) {
+        if (op == GCL_APP_EXPORT)
+            gcl_exchange_put(dep);
         gcl_dep_put(fresh);
         if (init)
             gcl_app_release(s);
@@ -623,9 +829,30 @@ static int gcl_app_write(struct gcl_session *s, const u8 *request, size_t len)
         return rc < 0 ? rc : -EPROTO;
     }
     gcl_app_publish(s, fresh, false);
+    if (op == GCL_APP_EXPORT) {
+        struct gcl_exchange *x = dep;
+        __le64 job;
+
+        memcpy(&job, s->app_reply + 16, sizeof(job));
+        x->job = le64_to_cpu(job);
+        spin_lock(&gcl_timeline_lock);
+        s->export = x;
+        spin_unlock(&gcl_timeline_lock);
+    } else if (op == GCL_APP_REVOKE) {
+        struct gcl_exchange *x;
+
+        spin_lock(&gcl_timeline_lock);
+        x = s->export;
+        s->export = NULL;
+        spin_unlock(&gcl_timeline_lock);
+        gcl_exchange_put(x);
+    } else if (op == GCL_APP_ARM) {
+        s->armed = target;
+    }
     s->app_bytes = rc;
     s->pos = 0;
     s->pending = true;
+    wake_up_interruptible_poll(&s->app_poll, EPOLLIN | EPOLLRDNORM);
     if (op == GCL_APP_RUN && s->app_phase == APP_IDLE) {
         s->app_phase = APP_RUNNING;
         schedule_delayed_work(&s->app_work, 0);
@@ -963,12 +1190,39 @@ static ssize_t gcl_read(struct file *file, char __user *buf, size_t len, loff_t 
     return rc;
 }
 
+/* Read the ARM receipt first. Completion is then level-triggered until
+ * the next ARM or RESET, including a target that already retired. */
+static __poll_t gcl_poll(struct file *file, poll_table *wait)
+{
+    struct gcl_session *s = file->private_data;
+    __poll_t mask = 0;
+
+    poll_wait(file, &s->app_poll, wait);
+    poll_wait(file, &s->q->app_unbind, wait);
+    mutex_lock(&s->lock);
+    spin_lock(&gcl_timeline_lock);
+    if (!s->app_slot) {
+        mask = DEFAULT_POLLMASK; /* Preserve the legacy no-poll ABI. */
+    } else {
+        if (s->pending || (s->armed && s->armed <= s->line->completed))
+            mask |= EPOLLIN | EPOLLRDNORM;
+        if (s->armed > s->line->completed && s->line->error)
+            mask |= EPOLLERR;
+        if (!s->q->live)
+            mask |= EPOLLERR | EPOLLHUP;
+    }
+    spin_unlock(&gcl_timeline_lock);
+    mutex_unlock(&s->lock);
+    return mask;
+}
+
 static const struct file_operations gcl_fops = {
     .owner = THIS_MODULE,
     .open = gcl_open,
     .release = gcl_close,
     .read = gcl_read,
     .write = gcl_write,
+    .poll = gcl_poll,
 };
 
 static ssize_t gcl_queue_show(struct device *dev,
@@ -996,10 +1250,17 @@ static void gcl_vq_release(struct virtio_device *vdev)
      * Its fd retains the owner reference until final release. */
     spin_lock(&gcl_timeline_lock);
     q->live = false;
-    for (i = 0; i < GCL_DEPTH; i++)
-        if (q->lines[i])
-            q->lines[i]->closed = true;
+    for (i = 0; i < GCL_DEPTH; i++) {
+        struct gcl_session *s = q->app_users[i];
+
+        if (!s)
+            continue;
+        list_del_init(&s->app_wait);
+        s->line->closed = true;
+        gcl_notify_locked(s->line);
+    }
     spin_unlock(&gcl_timeline_lock);
+    wake_up_interruptible_all(&q->app_unbind);
     if (q->resets || q->reset_errors)
         pr_info("GCL_CONTEXT_STATS resets=%llu discarded=%llu rejected=%llu retained=%u status=%d inflight=%u\n",
                 q->resets, q->reset_discarded, q->reset_errors, (unsigned int)hweight_long(q->shared),
@@ -1072,6 +1333,7 @@ static int gcl_vq_probe(struct virtio_device *vdev)
     q->incarnation = get_random_u64() ?: 1;
     kref_init(&q->refs);
     mutex_init(&q->lock);
+    init_waitqueue_head(&q->app_unbind);
     vdev->priv = q;
     q->shadow_bytes = gcl_nv_shadow();
     if (q->shadow_bytes < 0) {

@@ -6,7 +6,7 @@ use crate::nv_space::Binding;
 use core::mem::MaybeUninit;
 
 const MAX_BUFFERS: usize = 16;
-const CONTROL_PAGES: usize = DEPTH + 6;
+const CONTROL_PAGES: usize = DEPTH + 2 + 4 * DEPTH;
 const HEAP: u64 = 1 << 21;
 const PA: u64 = 1 << 28;
 const SYS_PA: u64 = 1 << 48;
@@ -16,11 +16,25 @@ pub(super) const SEM: u64 = PUSH + DEPTH as u64 * PAGE;
 pub(super) const CODE: u64 = SEM + PAGE;
 pub(super) const CB: u64 = CODE + PAGE;
 pub(super) const BYTECODE: u64 = CB + PAGE;
-pub(super) const QMD: u64 = BYTECODE + PAGE;
+pub(super) const QMD: u64 = CODE + 3 * DEPTH as u64 * PAGE;
+// A live GPFIFO slot is the lease for all four pages until retirement.
+// The three immutable launch pages and the writable QMD are separate runs.
+pub(super) fn image(slot: u32) -> Result<[u64; 4]> {
+    if slot >= DEPTH as u32 {
+        return Err(INVALID);
+    }
+    let offset = u64::from(slot) * PAGE;
+    Ok([
+        CODE + 3 * offset,
+        CB + 3 * offset,
+        BYTECODE + 3 * offset,
+        QMD + offset,
+    ])
+}
 // Four upper levels plus one SYS and four data leaves (8 MiB).
 const TABLES: usize = 9;
 pub(super) const LIMIT: u64 = (TABLES as u64 - 5) * HEAP;
-const _: () = assert!(QMD + PAGE <= HEAP);
+const _: () = assert!(QMD + DEPTH as u64 * PAGE <= HEAP);
 
 // Zero is valid for slots and words. Initialize the potentially
 // niche-bearing Option<T> entries before creating the typed slices.
@@ -35,6 +49,7 @@ pub(super) struct Scratch {
     buffers: [MaybeUninit<Option<Buffer>>; MAX_BUFFERS],
     programs: [program::Entry; DEPTH],
     jobs: [MaybeUninit<Option<Job>>; DEPTH],
+    flights: [MaybeUninit<Option<pipeline::Flight>>; DEPTH],
     tables: [u64; TABLES * TABLE_WORDS],
     controls: [u8; CONTROL_PAGES * PAGE as usize],
 }
@@ -77,6 +92,7 @@ pub(super) struct Memory<'a> {
     pub program: &'a [Mapping; 2],
     allocations: &'a [Handle; 5],
     buffers: &'a mut [Option<Buffer>],
+    pub flights: &'a mut [Option<pipeline::Flight>],
     pub programs: program::Store<'a>,
     pub commands: &'a mut [u8],
     pub data: &'a mut [u8],
@@ -127,8 +143,8 @@ impl<'a> Memory<'a> {
         queue.mapping = Some(r);
         let (p, ph) = bind(PUSH, DEPTH as u64, Access::ReadOnly)?;
         let (s, sh) = bind(SEM, 1u64, Access::ReadWrite)?;
-        let (code, ch) = bind(CODE, 3u64, Access::ReadOnly)?;
-        let (qmd, qh) = bind(QMD, 1u64, Access::ReadWrite)?;
+        let (code, ch) = bind(CODE, 3 * DEPTH as u64, Access::ReadOnly)?;
+        let (qmd, qh) = bind(QMD, DEPTH as u64, Access::ReadWrite)?;
         raw.controls.fill(0);
         Ok((
             Self {
@@ -141,6 +157,7 @@ impl<'a> Memory<'a> {
                 program: raw.program.write([code, qmd]),
                 allocations: install(&mut raw.allocations, [rh, ph, sh, ch, qh]),
                 buffers: empty(&mut raw.buffers),
+                flights: empty(&mut raw.flights),
                 programs: program::Store::new(&mut raw.programs),
                 commands: &mut raw.controls,
                 data,
@@ -268,18 +285,16 @@ impl<'a> Memory<'a> {
         }
         let [r, p, s] = *self.control;
         let [code, qmd] = *self.program;
-        for (map, va, access) in [
-            (r, RING, Access::ReadOnly),
-            (s, SEM, Access::ReadWrite),
-            (code, CODE, Access::ReadOnly),
-            (code, CB, Access::ReadOnly),
-            (code, BYTECODE, Access::ReadOnly),
-            (qmd, QMD, Access::ReadWrite),
-        ] {
+        for (map, va, access) in [(r, RING, Access::ReadOnly), (s, SEM, Access::ReadWrite)] {
             self.ctrl(map, va, PAGE as usize, access)?;
         }
         for i in 0..DEPTH {
             self.ctrl(p, PUSH + i as u64 * PAGE, PAGE as usize, Access::ReadOnly)?;
+            let [isa, cb, ops, desc] = image(i as u32)?;
+            for va in [isa, cb, ops] {
+                self.ctrl(code, va, PAGE as usize, Access::ReadOnly)?;
+            }
+            self.ctrl(qmd, desc, PAGE as usize, Access::ReadWrite)?;
         }
         Ok(())
     }

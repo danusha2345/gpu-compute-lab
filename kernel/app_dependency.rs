@@ -20,19 +20,26 @@ pub(super) struct Wait {
     id: u64,
 }
 impl Wait {
+    pub fn target(&self) -> (*mut c_void, u64) {
+        (self.line.as_ptr(), self.id)
+    }
     pub fn ready(&self) -> Result<bool> {
-        // SAFETY: this slot holds the strong reference taken by C. Tests
-        // use a live Mock instead, scoped beyond all consuming jobs.
-        #[cfg(not(test))]
-        let rc = unsafe { gcl_dep_poll(self.line.as_ptr(), self.id) };
-        #[cfg(test)]
-        let rc = unsafe { self.line.cast::<Mock>().as_ref().status.get() };
-        match (self.id, rc) {
-            (1.., 0) => Ok(false),
-            (1.., 1) => Ok(true),
-            (_, -125) => Err(-125),
-            _ => Err(EPROTO),
-        }
+        // SAFETY: Wait retains the producer timeline.
+        unsafe { ready(self.line, self.id) }
+    }
+}
+pub(super) unsafe fn ready(line: NonNull<c_void>, id: u64) -> Result<bool> {
+    // SAFETY: this slot holds the strong reference taken by C. Tests
+    // use a live Mock instead, scoped beyond all consuming jobs.
+    #[cfg(not(test))]
+    let rc = unsafe { gcl_dep_poll(line.as_ptr(), id) };
+    #[cfg(test)]
+    let rc = unsafe { line.cast::<Mock>().as_ref().status.get() };
+    match (id, rc) {
+        (1.., 0) => Ok(false),
+        (1.., 1) => Ok(true),
+        (_, -125) => Err(-125),
+        _ => Err(EPROTO),
     }
 }
 impl Drop for Wait {

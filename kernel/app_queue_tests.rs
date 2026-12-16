@@ -401,6 +401,7 @@ fn staged_image_corruption_is_detected_before_compute() {
             0,
             1,
             Kind::Transform,
+            0,
         )
         .is_ok()
     };
@@ -620,6 +621,7 @@ fn changed_interpreter_or_uploaded_instruction_rejected_before_data_write() {
             0,
             1,
             Kind::Program(id),
+            0,
         )
         .is_ok()
     };
@@ -634,5 +636,148 @@ fn changed_interpreter_or_uploaded_instruction_rejected_before_data_write() {
     }
     assert!(verify(&a));
     assert!(a.mem.data.iter().all(|b| *b == 0));
+    a.close().unwrap();
+}
+
+// The consumer starts while the export has written only the first three
+// bytes. Reset the consumer mid-import, then import again after overwriting
+// the original. No CPU or guest mapping of another queue is required.
+#[test]
+fn snapshot_visibility_lifetime_and_partial_import_recovery() {
+    let mut payload = vec![0u8; 8203];
+    let shared = exchange::Mock {
+        line: dependency::Mock::default(),
+        bytes: payload.as_mut_ptr(),
+        length: 8203,
+        job: 0.into(),
+    };
+    let dep = core::ptr::from_ref(&shared).cast_mut().cast();
+    let (mut sa, mut sb) = (scratch(), scratch());
+    let (mut da, mut db) = (vec![0; 16384], vec![0; 16384]);
+    let mut a = App::new(3, 61, &mut sa, &mut da).unwrap();
+    let mut b = App::new(4, 62, &mut sb, &mut db).unwrap();
+    let x = a.mem.allocate(16384).unwrap();
+    let y = b.mem.allocate(16384).unwrap();
+    for (i, byte) in a.mem.data.iter_mut().enumerate() {
+        *byte = (i % 251) as u8;
+    }
+    let expected = a.mem.data[4093..12296].to_vec();
+    b.mem.data.fill(0xaa);
+    // SAFETY: shared and payload outlive both apps and every job.
+    unsafe {
+        for (h, at, n, e) in [
+            (x, 0, 0, INVALID),
+            (x, 0, 8202, INVALID),
+            (x, 8192, 8203, INVALID),
+            (y, 0, 8203, STALE),
+        ] {
+            assert_eq!(a.exchange(dep, 0, h, at, n), Err(e));
+        }
+        assert_eq!(a.exchange(dep, 0, x, 4093, 8203), Ok(1));
+        shared.job.set(1);
+        assert_eq!(b.exchange(dep, 2, y, 17, 8203), Err(INVALID));
+        assert_eq!(b.exchange(dep, 1, y, 17, 8203), Ok(1));
+    }
+    assert_eq!(a.step(1), Ok(1));
+    assert_eq!(a.stats.exported, 3);
+    assert_eq!(b.pump(32), 3);
+    assert_eq!(b.stats.imported, 0);
+    assert_eq!(b.mem.release(y, 0), Err(BUSY));
+    assert!(b.mem.data.iter().all(|&v| v == 0xaa));
+    a.step(32).unwrap();
+    assert_eq!(a.stats.exported, 8203);
+    assert_eq!(shared.line.releases.get(), 1);
+    a.mem.data.fill(0);
+    a.close().unwrap();
+    shared.line.status.set(1);
+    assert_eq!(b.step(1), Ok(1));
+    assert_eq!(b.stats.imported, 4079);
+    assert_eq!(&b.mem.data[17..4096], &expected[..4079]);
+    assert_eq!(b.reset(), Ok(1));
+    assert!(b.mem.data[..17].iter().all(|&v| v == 0xaa));
+    assert!(b.mem.data[17..4096].iter().all(|&v| v == 0));
+    assert!(b.mem.data[4096..].iter().all(|&v| v == 0xaa));
+    assert_eq!(unsafe { b.exchange(dep, 1, y, 17, 8203) }, Ok(2));
+    assert_eq!(b.pump(32), 0);
+    assert_eq!(&b.mem.data[17..8220], expected.as_slice());
+    assert_eq!(shared.line.releases.get(), 3);
+    assert_eq!(unsafe { b.exchange(dep, 1, y, 17, 8203) }, Ok(3));
+    b.close().unwrap();
+    assert_eq!(shared.line.releases.get(), 4);
+}
+
+#[test]
+fn pipeline_hazards_and_wait_split_publications() {
+    let line = dependency::Mock::default();
+    let handle = core::ptr::from_ref(&line).cast_mut().cast();
+    let mut s = scratch();
+    let mut data = vec![0; 16384];
+    let mut a = App::new(3, 72, &mut s, &mut data).unwrap();
+    let (x, y) = buffers(&mut a, 8192);
+    a.mem.data.fill(0x23);
+    // Two launches read overlapping inputs, with disjoint output regions.
+    for to in [0, 1024] {
+        a.submit(Kind::Transform, [x, 0, y, to, 256]).unwrap();
+    }
+    // RAW, WAW and WAR each require a boundary.
+    a.submit(Kind::Transform, [y, 0, x, 4096, 256]).unwrap();
+    a.submit(Kind::Transform, [y, 0, x, 4096, 256]).unwrap();
+    a.submit(Kind::Transform, [x, 0, y, 0, 256]).unwrap();
+    unsafe {
+        a.wait_for(handle, 7).unwrap();
+    }
+    a.submit(Kind::Transform, [x, 0, y, 4096, 256]).unwrap();
+    assert_eq!(a.pump(32), 3);
+    assert_eq!(
+        (a.stats.peak, a.stats.batches, a.stats.submitted),
+        (2, 4, 5)
+    );
+    assert_eq!((a.retired, a.pending(), a.get, a.put), (5, 2, 5, 5));
+    assert_eq!(a.mem.data[8192 + 4096], 0x23);
+    line.status.set(1);
+    assert_eq!(a.pump(32), 0);
+    assert_eq!((a.stats.batches, a.stats.submitted), (5, 6));
+    let f = |x: u32| x.wrapping_mul(1664525).wrapping_add(1013904223);
+    assert_eq!(a.mem.data[4096..4100], f(f(0x23232323)).to_le_bytes());
+    assert_eq!(a.mem.data[12288..12292], f(0x23232323).to_le_bytes());
+    a.close().unwrap();
+}
+
+#[test]
+fn live_images_wrap_and_tamper_is_confined_to_unretired_suffix() {
+    let mut s = scratch();
+    let mut data = vec![0; 65536];
+    let mut a = App::new(4, 53, &mut s, &mut data).unwrap();
+    let (x, y) = buffers(&mut a, 32768);
+    a.mem.data.fill(0x74);
+    a.queue.ring.last = u64::from(u32::MAX) - 2;
+    a.get = 5;
+    a.put = 5;
+    let sem = a
+        .mem
+        .ctrl(a.mem.control[2], SEM, 4, Access::ReadWrite)
+        .unwrap();
+    a.mem.commands[sem].copy_from_slice(&((u32::MAX) - 2).to_le_bytes());
+    a.submit(Kind::Transform, [x, 0, y, 0, 8192]).unwrap();
+    assert_eq!(a.step(1), Ok(1));
+    assert_eq!((a.get, a.put, a.stats.peak), (6, 4, 7));
+    assert_eq!(a.mem.flights.iter().flatten().count(), 6);
+    assert_eq!(a.queue.arena.occupied.count_ones(), 6);
+    // Alter the fourth staged descriptor after publication, before GET.
+    let qmd = memory::image(0).unwrap()[3];
+    a.mem.commands[(qmd - RING) as usize + 48] ^= 1;
+    assert!(a.step(8).is_err());
+    assert_eq!(a.computed, 3072);
+    assert_eq!(a.queue.arena.occupied.count_ones(), 4);
+    assert_eq!(a.reset(), Ok(1));
+    assert!(a.mem.flights.iter().all(Option::is_none));
+    assert_eq!(a.queue.arena.occupied, 0);
+    assert!(a.mem.data[..32768].iter().all(|&v| v == 0x74));
+    assert!(a.mem.data[32768..45056].iter().all(|&v| v == 0));
+    assert!(a.mem.data[45056..].iter().all(|&v| v == 0x74));
+    a.submit(Kind::Transform, [x, 0, y, 0, 8192]).unwrap();
+    assert_eq!(a.step(32), Ok(8));
+    assert_eq!((a.stats.batches, a.stats.submitted), (3, 15));
+    assert_eq!(a.recovery.last_complete, 2);
     a.close().unwrap();
 }

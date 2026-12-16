@@ -17,10 +17,14 @@ use crate::{
 mod compute;
 #[path = "app_dependency.rs"]
 mod dependency;
+#[path = "app_exchange.rs"]
+mod exchange;
 #[path = "compute_ga10x.rs"]
 mod gpu;
 #[path = "app_gr.rs"]
 mod gr;
+#[path = "app_pipeline.rs"]
+mod pipeline;
 #[path = "app_program.rs"]
 mod program;
 #[path = "app_recovery.rs"]
@@ -48,12 +52,14 @@ enum Kind {
 enum Job {
     Buffer(BufferJob),
     Wait(dependency::Wait),
+    Exchange(exchange::Transfer),
 }
 impl Job {
     fn progress(&self) -> u64 {
         match self {
             Self::Buffer(b) => b.done,
             Self::Wait(_) => 0,
+            Self::Exchange(x) => x.done,
         }
     }
 }
@@ -79,6 +85,7 @@ struct App<'a> {
     recovery: Recovery,
     computed: u64,
     launches: u64,
+    stats: pipeline::Stats,
 }
 
 impl<'a> App<'a> {
@@ -103,6 +110,7 @@ impl<'a> App<'a> {
                 },
                 computed: 0,
                 launches: 0,
+                stats: pipeline::Stats::default(),
             }),
         }
     }
@@ -186,12 +194,11 @@ impl<'a> App<'a> {
         access: Access,
     ) -> Result<core::ops::Range<usize>> {
         let buf = self.mem.get(id)?;
-        if self
-            .jobs
-            .iter()
-            .flatten()
-            .any(|j| matches!(j,Job::Buffer(b) if b.read == buf.map || b.write == buf.map))
-        {
+        if self.jobs.iter().flatten().any(|j| match j {
+            Job::Buffer(b) => b.read == buf.map || b.write == buf.map,
+            Job::Exchange(x) => x.map == buf.map,
+            Job::Wait(_) => false,
+        }) {
             return Err(BUSY);
         }
         self.mem.span(buf.map, buf.addr(offset, len)?, len, access)
@@ -245,6 +252,7 @@ impl<'a> App<'a> {
             .ok_or(EPROTO)?
         {
             Job::Buffer(b) => *b,
+            Job::Exchange(_) => return self.advance_exchange(index),
             Job::Wait(dep) => {
                 if !dep.ready()? {
                     self.blocked = true;
@@ -291,111 +299,6 @@ impl<'a> App<'a> {
         Ok(())
     }
 
-    fn packet(&mut self, job: &BufferJob, c: Chunk) -> Result<()> {
-        let m = &mut self.mem;
-        let q = &mut self.queue;
-        let [ring, push, sem] = *m.control;
-        if q.mapping != Some(ring)
-            || self.get != self.put
-            || u64::from(self.put) != q.ring.last & MASK
-            || self.recovery.held.is_some()
-        {
-            return Err(EPROTO);
-        }
-        let from = m.span(job.read, c.src, u64::from(c.len), Access::ReadOnly)?;
-        let to = m.span(job.write, c.dst, u64::from(c.len), Access::ReadWrite)?;
-        let entry = m.ctrl(ring, RING + 8 * u64::from(self.put), 8, Access::ReadOnly)?;
-        let signal = m.ctrl(sem, SEM, 4, Access::ReadWrite)?;
-        let bytes = match job.kind {
-            Kind::Copy => DWORDS,
-            Kind::Transform | Kind::Program(_) => gpu::PUSH_WORDS,
-        } as u32
-            * 4;
-        let t = q.prepare_with(bytes, false, |t, gp| {
-            let pb = gp & ((1 << 40) - 1);
-            let span = m.ctrl(push, pb, bytes as usize, Access::ReadOnly)?;
-            match job.kind {
-                Kind::Copy => {
-                    let words =
-                        ce::byte_packet(c.src, c.dst, SEM, c.len, t.fence as u32).ok_or(EPROTO)?;
-                    compute::store(m.commands, span, &words)?;
-                }
-                Kind::Transform | Kind::Program(_) => {
-                    compute::stage(m, span, c, job.done, t.fence as u32, job.kind)?
-                }
-            }
-            let dst: &mut [u8; 8] = m
-                .commands
-                .get_mut(entry.clone())
-                .ok_or(EPROTO)?
-                .try_into()
-                .map_err(|_| EPROTO)?;
-            *dst = gp.to_le_bytes();
-            Ok(())
-        })?;
-        let issue = Issued {
-            packet: t,
-            epoch: self.recovery.epoch,
-            ring,
-        };
-        self.put = (self.put + 1) & MASK as u32;
-        self.recovery.held = Some(issue);
-        if job.kind != Kind::Copy {
-            let program = compute::profile(m, job.kind)?;
-            self.gr.begin(m, issue, program, c, job.done)?;
-        }
-        // A fault leaves a genuine published GP entry, its lease, and an
-        // unchanged GET/semaphore. The offline executor makes no writes.
-        if let Some(left) = self.recovery.countdown {
-            if left == 0 {
-                return Err(WAITING);
-            }
-            self.recovery.countdown = Some(left - 1);
-        }
-        let i = self.get as usize;
-        let pin = q.pins.get(i).and_then(Option::as_ref).ok_or(EPROTO)?;
-        let pb = PUSH + u64::from(pin.first) * PAGE;
-        let raw = m.commands.get(entry).ok_or(EPROTO)?;
-        let gp = crate::gpfifo::encode(pb, bytes, false).ok_or(EPROTO)?;
-        if t.slot != self.get
-            || raw != gp.to_le_bytes()
-            || q.words.get(i) != Some(&gp.to_le())
-            || q.arena.occupied & pin.mask != pin.mask
-            || q.ring.live.get(i) != Some(&t.fence)
-        {
-            return Err(EPROTO);
-        }
-        let span = m.ctrl(push, pb, bytes as usize, Access::ReadOnly)?;
-        let words = m.commands.get(span).ok_or(EPROTO)?;
-        if m.commands.get(signal.clone())
-            != Some((t.fence.wrapping_sub(1) as u32).to_le_bytes().as_slice())
-        {
-            return Err(EPROTO);
-        }
-        match job.kind {
-            Kind::Copy => {
-                let expected = expected_words(c.src, c.dst, SEM, c.len, t.fence as u32);
-                compute::check(words, &expected)?;
-                copy_part(m.data, from, to)?;
-            }
-            Kind::Transform | Kind::Program(_) => {
-                let params = compute::validate(m, words, c, job.done, t.fence as u32, job.kind)?;
-                compute::execute(m, from, to, params)?;
-            }
-        }
-        self.get = (self.get + 1) & MASK as u32;
-        let done: &mut [u8; 4] = m
-            .commands
-            .get_mut(signal)
-            .ok_or(EPROTO)?
-            .try_into()
-            .map_err(|_| EPROTO)?;
-        *done = (t.fence as u32).to_le_bytes();
-        if job.kind != Kind::Copy {
-            self.gr.finish(m, issue)?;
-        }
-        self.finish(issue)
-    }
     fn close(&mut self) -> Result<()> {
         // cancel_work_sync already established that no CPU executor is
         // running. Cancel queued requests without counting them as copied.

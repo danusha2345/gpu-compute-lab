@@ -106,17 +106,19 @@ impl Snapshot {
     }
 
     fn upload(&mut self, data: &[u8], write: impl FnOnce(&[u8]) -> Vk<()>) -> Vk<()> {
-        let unchanged = match self {
+        // The mapping still covers the whole allocation. A one-word update
+        // is safe only if every remaining byte matches known device contents.
+        let prefix_only = match self {
             Self::Shared => return Err(MAP_FAILED),
-            Self::Zero => data.iter().all(|&byte| byte == 0),
-            Self::Known(saved) => saved.as_slice() == data,
+            Self::Zero if data.iter().all(|&byte| byte == 0) => return Ok(()),
+            Self::Known(saved) if saved.as_slice() == data => return Ok(()),
+            Self::Zero => data.len() > 4 && data[4..].iter().all(|&b| b == 0),
+            Self::Known(saved) => data.len() > 4 && saved.get(4..) == Some(&data[4..]),
             Self::Unknown => false,
         };
-        if !unchanged {
-            *self = Self::Unknown;
-            write(data)?;
-            *self = Self::capture(data);
-        }
+        *self = Self::Unknown;
+        write(if prefix_only { &data[..4] } else { data })?;
+        *self = Self::capture(data);
         Ok(())
     }
 }
@@ -659,7 +661,7 @@ mod tests {
             bytes[offset] = 1;
             s.upload(&bytes, |data| {
                 writes += 1;
-                assert_eq!(data, &bytes);
+                assert_eq!(data, if offset == 0 { &bytes[..4] } else { &bytes[..] });
                 Ok(())
             })
             .unwrap();
@@ -669,6 +671,37 @@ mod tests {
             s.upload(&copy, |_| panic!("unexpected write")).unwrap();
         }
         assert_eq!(writes, 3);
+    }
+
+    #[test]
+    fn one_word_update_preserves_the_tail_or_uploads_everything() {
+        let mut device = [0x55u8; 128];
+        let mut s = Snapshot::capture(&device);
+        let mut host = device;
+        for (offset, length) in [(3, 4), (0, 4), (4, 128), (127, 128)] {
+            host[offset] ^= 1;
+            s.upload(&host, |data| {
+                assert_eq!(data.len(), length);
+                device[..length].copy_from_slice(data);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(device, host);
+        }
+        host[1] ^= 1;
+        assert_eq!(
+            s.upload(&host, |prefix| {
+                assert_eq!(prefix.len(), 4);
+                Err(LOST)
+            }),
+            Err(LOST)
+        );
+        assert!(matches!(s, Snapshot::Unknown));
+        s.upload(&host, |all| {
+            assert_eq!(all, &host);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

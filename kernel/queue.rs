@@ -215,7 +215,13 @@ enum Op {
     Transfer = 3,
     Detach = 4,
     Release = 5,
+    Scanout = 6,
+    Flush = 7,
+    Disable = 8,
 }
+
+#[path = "retained.rs"]
+mod retained;
 
 trait Transport {
     fn submit(&mut self, t: Ticket, op: Op, id: u32, page: u32) -> Result<()>;
@@ -348,6 +354,19 @@ mod linux {
     }
 
     /// # Safety
+    /// Called on last close by the exclusive owner under the live device lock.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn gcl_stream_close(
+        ctx: *mut c_void,
+        fence: u64,
+        state: &[u64; 2],
+    ) -> i32 {
+        retained::close(&mut Port(ctx), fence, *state)
+            .err()
+            .unwrap_or(0)
+    }
+
+    /// # Safety
     /// The caller holds the live device lock. Input is a private kernel copy,
     /// output has room for one receipt, and neither aliases the page pool.
     #[unsafe(no_mangle)]
@@ -359,6 +378,8 @@ mod linux {
         fence: u64,
         immediate: bool,
         out: *mut u8,
+        state: &mut [u64; 2],
+        inject_user_timeout: bool,
     ) -> i32 {
         use crate::upload::*;
         const _: () = assert!(PAGE_BYTES == PAGE as usize && MAX_PAGES == DEPTH);
@@ -368,6 +389,40 @@ mod linux {
         }
         // SAFETY: the length guard covers the entire unaligned header.
         let header = unsafe { data.cast::<[u64; 4]>().read_unaligned() };
+        if u64::from_le(header[0]) != UPLOAD {
+            return (|| -> Result<()> {
+                let plan = retained::Plan::parse(header, len, *previous, fence, *state)?;
+                // SAFETY: the stream owns page 0 until the fenced detach
+                // and unref complete. All writes are serialized by the lock.
+                let page = unsafe { gcl_vq_page(ctx, 0) };
+                if page.is_null() {
+                    return Err(EIO);
+                }
+                if plan.upload {
+                    // SAFETY: header and exact payload length verified above.
+                    unsafe { copy_page(data.add(REQUEST_BYTES), page) };
+                }
+                plan.execute(&mut Port(ctx), inject_user_timeout)?;
+                let digest = if plan.upload {
+                    // SAFETY: transfer is complete, no pending device access.
+                    hash(START_HASH, unsafe {
+                        core::slice::from_raw_parts(page, PAGE_BYTES)
+                    })
+                } else {
+                    0
+                };
+                // SAFETY: caller provides a separate 64-byte kernel buffer.
+                unsafe { out.cast::<[u64; 8]>().write_unaligned(plan.receipt(digest)) };
+                *previous = plan.id;
+                *state = plan.next;
+                Ok(())
+            })()
+            .err()
+            .unwrap_or(0);
+        }
+        if state[0] != 0 {
+            return -16;
+        }
         let Some(request) = Upload::parse(header, len, *previous, fence) else {
             return -22;
         };

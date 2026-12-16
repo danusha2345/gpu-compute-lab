@@ -84,7 +84,12 @@ impl State {
             .checked_sub(required)
             .ok_or("Vulkan allocation count exhausted")?;
         self.cache.trim_to(spare);
-        Buffer::new(&self.ctx, bytes / 4, kind, || self.cache.trim_to(0))
+        Buffer::new(&self.ctx, bytes / 4, kind, || {
+            // All previous transfers have completed. Reclaim the high-water
+            // staging allocation too if a new allocation hits memory pressure.
+            let released = self.staging.take().is_some();
+            self.cache.trim_to(0) || released
+        })
     }
 
     fn buffer(&mut self, id: u64) -> Result<&mut Buffer> {
@@ -101,11 +106,10 @@ impl State {
     }
 
     fn staging(&mut self, bytes: usize) -> Result<&mut Buffer> {
-        if self
-            .staging
-            .as_ref()
-            .is_none_or(|b| b.bytes != bytes as u64)
-        {
+        // Storage validation bounds the transfer. Keep a single mapped
+        // allocation (at most Buffer's 64 MiB limit) across unlike sizes.
+        // Copies and host accesses must use only the requested prefix.
+        if self.staging.as_ref().is_none_or(|b| b.bytes < bytes as u64) {
             // Drop the old allocation first, even when at the device limit.
             self.staging = None;
             self.staging = Some(self.fresh(bytes, Kind::Staging)?);
@@ -360,7 +364,7 @@ impl Arena {
         }
         let dst = dst.handle;
         let stage = state.staging(data.len())?;
-        stage.write_bytes(data)?;
+        stage.write_at(0, data)?;
         let src = stage.handle;
         state.submit(Transfer::copy(src, dst, 0, offset, data.len()))
     }
@@ -376,7 +380,7 @@ impl Arena {
         let src = src.handle;
         let dst = state.staging(out.len())?.handle;
         state.submit(Transfer::copy(src, dst, offset, 0, out.len()))?;
-        state.staging(out.len())?.read_bytes(out)
+        state.staging(out.len())?.read_at(0, out)
     }
 
     /// Copy between device buffers, or between disjoint spans of one buffer.
@@ -435,6 +439,52 @@ mod tests {
         ] {
             assert!(check_range(16, offset, size).is_err());
         }
+    }
+
+    #[test]
+    #[ignore = "requires an explicit CPU Vulkan ICD"]
+    fn software_staging_reuses_only_the_requested_prefix() -> Result<()> {
+        for explicit_sync in [false, true] {
+            let mut ctx = Context::software()?;
+            if explicit_sync {
+                for ty in &mut ctx.memory.memory_types {
+                    ty.property_flags &= !vk::MemoryPropertyFlags::HOST_COHERENT;
+                }
+            }
+            let mut arena = Arena::new(ctx)?;
+            let large = arena.alloc(4100)?;
+            let small = arena.alloc(4)?;
+            let mut expected = [0x5a; 4100];
+            arena.write(large, 0, &expected)?;
+            let stage = arena.live()?.staging.as_ref().unwrap().handle;
+            let before = arena.submissions();
+            // Capacity in staging is never a substitute for bounds on either
+            // storage object. Invalid ranges must not record a transfer.
+            assert!(arena.write(small, 0, &[0; 8]).is_err());
+            assert!(arena.read(small, 4, &mut [0; 4]).is_err());
+            assert!(arena.read(large, 4096, &mut [0; 8]).is_err());
+            assert!(arena.write(large, usize::MAX - 3, &[0; 4]).is_err());
+            assert_eq!(arena.submissions(), before);
+            let mut guard = [0x7b; 6];
+            for (id, offset, byte) in [(small, 0, 1), (large, 4096, 2), (large, 4, 3)] {
+                arena.write(id, offset, &[byte; 4])?;
+                assert!(arena.live()?.staging.as_ref().unwrap().handle == stage);
+                arena.read(id, offset, &mut guard[1..5])?;
+                assert_eq!(guard, [0x7b, byte, byte, byte, byte, 0x7b]);
+                let kept = arena.live()?.staging.as_ref().unwrap();
+                assert!(kept.handle == stage && kept.bytes == 4100);
+                if id == large {
+                    expected[offset..offset + 4].fill(byte);
+                }
+            }
+            let mut got = [0; 4100];
+            arena.read(large, 0, &mut got)?;
+            assert_eq!(got, expected);
+            assert_eq!(arena.submissions(), before + 7);
+            arena.free(small)?;
+            arena.free(large)?;
+        }
+        Ok(())
     }
 
     #[test]

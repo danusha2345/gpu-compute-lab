@@ -1,0 +1,170 @@
+# Windows + QEMU with PIXMAN. Boot the same disposable image as smoke-vm.ps1.
+# QMP stays on this child's redirected standard streams. Only the guest UART
+# uses a temporary local named pipe. No network interfaces or listening ports.
+param(
+    [string] $Qemu = 'C:\Program Files\qemu\qemu-system-x86_64.exe',
+    [ValidateRange(5,600)] [int] $TimeoutSeconds = 90
+)
+$ErrorActionPreference = 'Stop'
+
+function Get-DisplayBudget {
+    $left = 1000 * $TimeoutSeconds - $clock.ElapsedMilliseconds
+    if ($left -le 0) { throw 'QEMU display deadline expired' }
+    return [int]$left
+}
+
+function Read-DisplayLine([IO.StreamReader] $Reader, [string] $Source) {
+    $task = $Reader.ReadLineAsync()
+    if (-not $task.Wait((Get-DisplayBudget))) { throw "Timeout reading $Source" }
+    $line = $task.GetAwaiter().GetResult()
+    if ($null -eq $line) { throw "Unexpected EOF from $Source" }
+    return $line
+}
+
+function Send-DisplayLine([IO.Stream] $Stream, [string] $Line) {
+    # Exact ASCII with LF, no BOM or terminal control characters.
+    $bytes = [Text.Encoding]::ASCII.GetBytes($Line + [char]10)
+    if (-not $Stream.WriteAsync($bytes, 0, $bytes.Length).Wait((Get-DisplayBudget)) -or
+        -not $Stream.FlushAsync().Wait((Get-DisplayBudget))) {
+        throw 'QEMU control write timed out'
+    }
+}
+
+function Invoke-DisplayQmp([string] $Name, [hashtable] $Parameters = @{}) {
+    $id = [Guid]::NewGuid().ToString('N')
+    $request = @{ execute = $Name; arguments = $Parameters; id = $id }
+    Send-DisplayLine $p.StandardInput.BaseStream (ConvertTo-Json $request -Compress -Depth 4)
+    do {
+        $reply = ConvertFrom-Json -InputObject (Read-DisplayLine $p.StandardOutput "QMP $Name")
+    } while ($reply.event)
+    if ($reply.error) { throw "QMP $Name failed ($($reply.error.desc))" }
+    if ($reply.id -cne $id -or -not $reply.PSObject.Properties['return']) {
+        throw "Unmatched QMP response to $Name"
+    }
+    return $reply.'return'
+}
+
+# QEMU's ppm_save writes this binary P6 header. A row of 32 RGB pixels
+# occupies exactly 96 bytes, with no padding. Alpha is not visible in PPM.
+$header = "P6`n32 32`n255`n"
+function Get-DisplayMismatch([byte[]] $Ppm, [int] $Frame) {
+    if ($Ppm.Length -ne ($header.Length + 3072) -or
+        [Text.Encoding]::ASCII.GetString($Ppm, 0, $header.Length) -cne $header) {
+        throw "Expected a 32x32 RGB P6 dump, got $($Ppm.Length) bytes"
+    }
+    $i = $header.Length
+    for ($y = 0; $y -lt 32; ++$y) {
+        for ($x = 0; $x -lt 32; ++$x) {
+            if ($Ppm[$i] -ne ((13*$x + 19*$y + 37*$Frame) -band 255)) { return $i }
+            if ($Ppm[$i+1] -ne ((7*$x + 11*$y + 29*$Frame) -band 255)) { return ($i+1) }
+            if ($Ppm[$i+2] -ne ((3*$x + 5*$y + 17*$Frame) -band 255)) { return ($i+2) }
+            $i += 3
+        }
+    }
+    return -1
+}
+
+function Confirm-DisplayFrame([int] $Frame) {
+    $file = "$token-$Frame.ppm"
+    $path = Join-Path $vm $file
+    if (Test-Path -LiteralPath $path) { throw "Unexpected existing dump $file" }
+    try {
+        # Never omit device: that would silently select the boot VGA.
+        $null = Invoke-DisplayQmp 'screendump' @{ filename = $file; device = 'gclgpu'; head = 0 }
+        $ppm = [IO.File]::ReadAllBytes($path)
+        $bad = Get-DisplayMismatch $ppm $Frame
+        if ($bad -ge 0) {
+            $index = $bad - $header.Length
+            $pixel = [math]::Floor($index / 3)
+            throw "RGB mismatch frame=$Frame x=$($pixel % 32) y=$([math]::Floor($pixel / 32)) channel=$('RGB'[$index % 3]) got=$($ppm[$bad])"
+        }
+        if ($Frame -gt 0 -and (Get-DisplayMismatch $ppm ($Frame-1)) -lt 0) {
+            throw "Frame $Frame also matched the previous pattern"
+        }
+        # Change one visible channel in the captured bytes, including the
+        # very last byte. The identical verifier must find this exact offset.
+        $pos = $ppm.Length - 1 - $Frame
+        $ppm[$pos] = $ppm[$pos] -bxor 1
+        if ((Get-DisplayMismatch $ppm $Frame) -ne $pos) { throw "Corruption missed in frame $Frame" }
+    } finally {
+        [IO.File]::Delete($path)
+    }
+}
+
+$vm = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\target\vm')).Path
+foreach ($name in 'vmlinuz','initrd.gz','gcl_pci.ko','gcl-submit') {
+    $hash = (Get-FileHash -LiteralPath (Join-Path $vm $name) -Algorithm SHA256).Hash
+    Write-Output "$name $hash"
+    if ($name -eq 'gcl_pci.ko') { $moduleHash = $hash }
+    if ($name -eq 'gcl-submit') { $clientHash = $hash }
+}
+$token = 'gcl-display-' + [Guid]::NewGuid().ToString('N')
+$p = New-Object System.Diagnostics.Process
+$p.StartInfo.FileName = (Resolve-Path -LiteralPath $Qemu).Path
+$p.StartInfo.WorkingDirectory = $vm
+$p.StartInfo.UseShellExecute = $false
+$p.StartInfo.CreateNoWindow = $true
+$p.StartInfo.RedirectStandardInput = $true
+$p.StartInfo.RedirectStandardOutput = $true
+$p.StartInfo.RedirectStandardError = $true
+$p.StartInfo.Arguments = '-nodefaults -no-user-config -no-reboot -machine pc -accel tcg -cpu max -smp 1 -m 384M -display none -monitor none -nic none -S -qmp stdio ' +
+    "-chardev pipe,id=uart,path=$token -serial chardev:uart " +
+    '-device VGA,id=gclvga,addr=0x2 -device virtio-gpu-pci,id=gclgpu,addr=0x3,disable-legacy=on,max_outputs=1 ' +
+    '-kernel vmlinuz -initrd initrd.gz -append "console=ttyS0 quiet panic=-1 oops=panic gcl_display=1"'
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$pipe = [IO.Pipes.NamedPipeClientStream]::new('.', $token, [IO.Pipes.PipeDirection]::InOut, [IO.Pipes.PipeOptions]::Asynchronous)
+$frame = 0
+$moduleOk = $clientOk = $started = $false
+$serial = $stderr = $null
+try {
+    $started = $p.Start()
+    if (-not $started) { throw 'Could not launch QEMU' }
+    $stderr = $p.StandardError.ReadToEndAsync()
+    while (-not $pipe.IsConnected) {
+        if ($p.HasExited) { throw 'QEMU exited before opening the guest UART' }
+        try { $pipe.Connect([Math]::Min(250, (Get-DisplayBudget))) } catch [TimeoutException] {}
+    }
+    $serial = [IO.StreamReader]::new($pipe, [Text.Encoding]::ASCII)
+    $hello = ConvertFrom-Json -InputObject (Read-DisplayLine $p.StandardOutput 'QMP greeting')
+    if (-not $hello.QMP) { throw 'Missing QMP greeting' }
+    $null = Invoke-DisplayQmp 'qmp_capabilities'
+    $buses = @(Invoke-DisplayQmp 'query-pci')
+    $gpu = @($buses.devices | Where-Object { $_.qdev_id -ceq 'gclgpu' })
+    if ($gpu.Count -ne 1 -or $gpu[0].bus -ne 0 -or $gpu[0].slot -ne 3 -or
+        $gpu[0].function -ne 0 -or $gpu[0].id.vendor -ne 0x1af4 -or $gpu[0].id.device -ne 0x1050) {
+        throw 'QMP did not identify gclgpu as 1af4:1050 at 00:03.0'
+    }
+    $null = Invoke-DisplayQmp 'cont'
+    while ($true) {
+        $line = Read-DisplayLine $serial "guest frame $frame"
+        if ($line -match 'GCL_SMOKE_FAIL|GCL_DISPLAY_FAIL|Kernel panic|Oops:|BUG:|WARNING: CPU:') {
+            throw "Guest failed at frame $frame ($line)"
+        }
+        if ($line -match '^GCL_') { Write-Output $line }
+        if ($line -match "^GCL_MODULE $moduleHash  /gcl_pci\.ko$") { $moduleOk = $true }
+        if ($line -match "^GCL_CLIENT $clientHash  /gcl-submit$") { $clientOk = $true }
+        if ($line -ceq 'GCL_DISPLAY_PASS') { break }
+        if ($line -cmatch '^GCL_FRAME') {
+            if (-not ($moduleOk -and $clientOk)) { throw 'Missing guest module or client hash' }
+            if ($frame -ge 16 -or $line -cne "GCL_FRAME $frame") { throw "Unexpected frame ($line)" }
+            Confirm-DisplayFrame $frame
+            Send-DisplayLine $pipe "ACK $frame"
+            Write-Output "GCL_RGB_OK frame=$frame pixels=1024 corrupted=rejected"
+            ++$frame
+        }
+    }
+    if ($frame -ne 16) { throw "Only $frame of 16 frames checked" }
+    $tail = $serial.ReadToEndAsync()
+    if (-not $p.WaitForExit((Get-DisplayBudget))) { throw 'Guest shutdown timed out' }
+    if ($p.ExitCode -ne 0 -or -not $tail.Wait((Get-DisplayBudget)) -or
+        $tail.Result -match 'GCL_FRAME|GCL_DISPLAY_FAIL|GCL_SMOKE_FAIL|BUG:|Oops:|Kernel panic') {
+        throw "Guest shutdown failed (exit $($p.ExitCode))"
+    }
+    Write-Output 'PASS display device=gclgpu pci=0000:00:03.0 head=0 frames=16 pixels=16384 rgb_bytes=49152 corrupt_rejected=16 stale_rejected=15'
+} finally {
+    if ($started -and -not $p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
+    if ($serial) { $serial.Dispose() }
+    $pipe.Dispose()
+    if ($stderr -and $stderr.Wait(2000) -and $stderr.Result) { Write-Warning $stderr.Result }
+    $p.Dispose()
+}

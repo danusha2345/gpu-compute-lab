@@ -56,6 +56,12 @@ try {
         ([regex]::Matches($log,'(?m)^GCL_MMIO [12] dispi=0xb0c[0-5] seed=(0|4294967295) completed=1024 failed=0\r?$')).Count -ne 4 -or
         $log -notmatch '(?m)^GCL_DETACH_OK last=245 suffix=57 write=ENODEV\r?$' -or
         $log -notmatch '(?m)^GCL_REMOVE_OK 2\r?$' -or
+        $log -notmatch '(?m)^GCL_FAULT_OK submitted=164 completed=163 retries=2 errno=110\r?$' -or
+        $log -notmatch '(?m)^GCL_ISOLATION_OK commands=21 first=161 last=181 partial=7\r?$' -or
+        $log -notmatch '(?m)^GCL_STREAM_OK frames=16 bytes=65536 baseline=80 reuse=20 first=161 last=260\r?$' -or
+        $log -notmatch '(?m)^GCL_STREAM_QUEUE fault status=-110 submitted=164 completed=163 depth=8 highwater=4 inflight=1 kicks=44 shadow_bytes=6912\r?$' -or
+        $log -notmatch '(?m)^GCL_STREAM_QUEUE stream status=0 submitted=260 completed=260 depth=8 highwater=4 inflight=0 kicks=140 shadow_bytes=6912\r?$' -or
+        $log -notmatch '(?m)^GCL_STREAM_QUEUE isolation status=0 submitted=181 completed=181 depth=8 highwater=4 inflight=0 kicks=61 shadow_bytes=6912\r?$' -or
         $log -notmatch '(?m)^GCL_SMOKE_PASS\r?$') {
         throw "Guest test failed (QEMU exit $($p.ExitCode))"
     }

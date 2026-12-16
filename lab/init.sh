@@ -45,6 +45,38 @@ unload() {
     [ ! -L "$vdev/driver" ] || fail virtio-still-bound
 }
 
+stream_case() {
+    mode=$1
+    options=
+    case "$mode" in
+        stream) expected="status=0 submitted=260 completed=260 depth=8 highwater=4 inflight=0 kicks=140 shadow_bytes=6912" ;;
+        isolation) expected="status=0 submitted=181 completed=181 depth=8 highwater=4 inflight=0 kicks=61 shadow_bytes=6912" ;;
+        fault)
+            options=inject_user_timeout=1
+            expected="status=-110 submitted=164 completed=163 depth=8 highwater=4 inflight=1 kicks=44 shadow_bytes=6912"
+            ;;
+        display) expected="status=0 submitted=198 completed=198 depth=8 highwater=4 inflight=0 kicks=78 shadow_bytes=6912" ;;
+        *) fail bad-mode ;;
+    esac
+    busybox insmod /gcl_pci.ko lab=1 $options || fail "load-$mode"
+    [ -c /dev/gcl-vgpu ] || fail "no-endpoint-$mode"
+    /gcl-submit "$mode" || fail "client-$mode"
+    result=$(busybox cat "$vdev/gcl_queue") || fail "status-$mode"
+    echo "GCL_STREAM_QUEUE $mode $result"
+    [ "$result" = "$expected" ] || fail "counters-$mode"
+    unload
+}
+
+if busybox grep -qw 'gcl_display=1' /proc/cmdline; then
+    stream_case display
+    if busybox dmesg | busybox grep -Eq 'BUG:|WARNING: CPU:|Oops:|general protection fault'; then
+        fail display-kernel-diagnostic
+    fi
+    echo GCL_DISPLAY_PASS
+    busybox poweroff -f
+    exit 0
+fi
+
 busybox insmod /gcl_pci.ko || fail default-load
 [ -d /sys/module/gcl_pci ] || fail module-missing
 [ ! -L "$pci/driver" ] || fail unexpected-bind
@@ -121,6 +153,11 @@ for round in 1 2; do
     unload
     echo "GCL_REMOVE_OK $round"
 done
+# Reset the transport with an outstanding client descriptor and verify that
+# both implicit and explicit close work on subsequent clean devices.
+stream_case fault
+stream_case isolation
+stream_case stream
 if busybox dmesg | busybox grep -Eq 'BUG:|WARNING: CPU:|Oops:|general protection fault'; then
     fail kernel-diagnostic
 fi

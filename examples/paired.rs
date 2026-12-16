@@ -152,11 +152,125 @@ impl Drop for Remote {
     }
 }
 
-fn run(local: &str, alias: &str, path: &str, remote: &str, pow: bool) -> Result<()> {
+// Controlled loss of a real worker's reply, never an interruption of a host
+// process or device. Only these stateless, CPU-verifiable ranges are replayed.
+fn recover(devices: &[Device], exe: String) -> Result<()> {
+    use gpu_compute_lab::scheduler::{
+        Job, JobEpoch,
+        ranges::{Claim, Ranges},
+    };
+    use gpu_compute_lab::validate;
+    const N_RANGES: usize = 16;
+    let a = devices[0].clone();
+    let b = devices[1].clone();
+    let mut local = Pool::build(vec![a.clone()], mining::WORDS, move |_| {
+        local_queue(&a, true)
+    })?;
+    let mut remote = Pool::build(vec![b.clone()], mining::WORDS, move |_| {
+        Ok(Box::new(Remote::start(&b, &exe, true)?))
+    })?;
+    let epoch = JobEpoch::default();
+    let mut ledger = Ranges::new(N_RANGES, epoch.clone())?;
+    let first = |index: usize| 0x1000_0000 + (index * mining::COUNT) as u32;
+    let compute = |pool: &mut Pool, t: &Claim| -> Result<Vec<u32>> {
+        let job = Job {
+            data: mining::bases(first(t.index()), 32, mining::COUNT),
+            steps: 1,
+        };
+        let mut result = pool
+            .execute_current(vec![job], &epoch)?
+            .ok_or("unexpected cancellation")?;
+        Ok(result.jobs.pop().ok_or("missing completion")?.data)
+    };
+    let verify = |t: &Claim, data: &[u32]| -> Result<()> {
+        let cpu = mining::prefixes(&mining::template(), first(t.index()), mining::COUNT)?;
+        validate(data, &mining::masks(&cpu, 32))
+    };
+    let mut outputs: Vec<Option<Vec<u32>>> = (0..N_RANGES).map(|_| None).collect();
+    let commit = |ledger: &mut Ranges,
+                  t: &Claim,
+                  data: Vec<u32>,
+                  out: &mut [Option<Vec<u32>>]|
+     -> Result<()> {
+        verify(t, &data)?;
+        if out[t.index()].is_some() || !ledger.publish_verified(t, || out[t.index()] = Some(data)) {
+            return Err("rejected verified range".into());
+        }
+        Ok(())
+    };
+    let mut delayed = None;
+    for i in 0..2 {
+        let left = ledger.claim(0)?.ok_or("no local assignment")?;
+        let right = ledger.claim(1)?.ok_or("no remote assignment")?;
+        let (l, r) = std::thread::scope(|s| -> Result<_> {
+            let pending = s.spawn(|| compute(&mut remote, &right));
+            let l = compute(&mut local, &left)?;
+            Ok((l, pending.join().map_err(|_| "lost remote thread")??))
+        })?;
+        commit(&mut ledger, &left, l, &mut outputs)?;
+        if i == 0 {
+            commit(&mut ledger, &right, r, &mut outputs)?;
+        } else {
+            delayed = Some((right, r));
+        }
+    }
+    drop(remote);
+    let (old, late) = delayed.ok_or("no delayed reply")?;
+    if ledger.retire(1) != 1 {
+        return Err("wrong number of ranges to retry".into());
+    }
+    let retry = ledger.claim(0)?.ok_or("missing retry")?;
+    if retry.index() != old.index() || retry.attempt() <= old.attempt() {
+        return Err("wrong assignment".into());
+    }
+    let replacement = compute(&mut local, &retry)?;
+    if replacement != late {
+        return Err("GPU results disagree".into());
+    }
+    commit(&mut ledger, &retry, replacement, &mut outputs)?;
+    if ledger.publish_verified(&old, || {}) || ledger.publish_verified(&retry, || {}) {
+        return Err("late or duplicate completion accepted".into());
+    }
+    while let Some(t) = ledger.claim(0)? {
+        let data = compute(&mut local, &t)?;
+        commit(&mut ledger, &t, data, &mut outputs)?;
+    }
+    if !ledger.complete() || outputs.iter().any(Option::is_none) {
+        return Err("incomplete coverage".into());
+    }
+    let hits: u64 = outputs
+        .iter()
+        .flatten()
+        .flatten()
+        .map(|n| u64::from(n.count_ones()))
+        .sum();
+    let mut cancelled = Ranges::new(1, epoch.clone())?;
+    let revoked = cancelled.claim(0)?.ok_or("no cancellation probe")?;
+    epoch.cancel();
+    if cancelled.publish_verified(&revoked, || {})
+        || cancelled.retire(0) != 0
+        || cancelled.claim(0)?.is_some()
+    {
+        return Err("revoked range escaped".into());
+    }
+    println!(
+        "PASS recover injected=withheld_reply distinct={} attempts=17 local_attempts=15 remote_attempts=2 reissued={} unique_nonces={} hits={hits} stale=0 duplicates=0",
+        ledger.published(),
+        retry.index(),
+        N_RANGES * mining::COUNT
+    );
+    Ok(())
+}
+
+fn run(local: &str, alias: &str, path: &str, remote: &str, mode: &str) -> Result<()> {
+    let pow = mode != "run";
     validate_ssh(alias, path)?;
     let devices = vec![target(local, "local")?, target(remote, alias)?];
     if pow && devices.iter().any(|d| d.backend != Backend::Vulkan) {
         return Err("pow requires vulkan@PCI".into());
+    }
+    if mode == "recover" {
+        return recover(&devices, path.to_owned());
     }
     let nodes = devices.clone();
     let exe = path.to_owned();
@@ -184,7 +298,7 @@ fn local_queue(d: &Device, pow: bool) -> Result<Box<dyn ComputeQueue>> {
     }
 }
 fn main() -> Result<()> {
-    const USAGE: &str = "usage: paired run|pow <api@local-pci> <ssh-alias> <absolute-remote-paired-path> <api@remote-pci>";
+    const USAGE: &str = "usage: paired run|pow|recover <api@local-pci> <ssh-alias> <absolute-remote-paired-path> <api@remote-pci>";
     match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
         [mode, pci] if mode == "worker" || mode == "pow-worker" => {
             let pow = mode == "pow-worker";
@@ -199,8 +313,10 @@ fn main() -> Result<()> {
                 &mut *queue,
             )
         }
-        [mode, local, alias, path, remote] if mode == "run" || mode == "pow" => {
-            run(local, alias, path, remote, mode == "pow")
+        [mode, local, alias, path, remote]
+            if mode == "run" || mode == "pow" || mode == "recover" =>
+        {
+            run(local, alias, path, remote, mode)
         }
         _ => Err(USAGE.into()),
     }

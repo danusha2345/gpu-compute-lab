@@ -1,5 +1,6 @@
 //! Direct Vulkan 1.1 probes without a driver crate dependency. Default SHA-256d
-//! reuses one recorded command over six ranges. Optional CFX and Pearl modes
+//! reuses one recorded command over six ranges. The range variant updates
+//! only one source word per measured dispatch. Optional CFX and Pearl modes
 //! check a fixed algorithm stage against independently generated vectors.
 #[path = "support/stream.rs"]
 mod stream;
@@ -24,6 +25,7 @@ const TARGET: u32 = 0x00ff_ffff;
 enum Mode {
     #[default]
     Pow,
+    Range,
     Cfx,
     Pearl,
     Stream(usize),
@@ -34,6 +36,7 @@ impl Mode {
         match self {
             Self::Stream(n) => (n, 128, include_bytes!("../src/vulkan/step.spv")),
             Self::Pow => (N, 128, include_bytes!("shaders/pow.spv")),
+            Self::Range => (N, 128, include_bytes!("shaders/resident_range.spv")),
             Self::Cfx => (2048, 64, include_bytes!("shaders/cfx.spv")),
             Self::Pearl => (64, 64, include_bytes!("shaders/pearl.spv")),
         }
@@ -41,6 +44,11 @@ impl Mode {
     fn words(self) -> [usize; 3] {
         let n = self.profile().0;
         [n, n, 256]
+    }
+
+    fn valid_copy(self, i: usize, words: usize, upload: bool) -> bool {
+        self.words().get(i) == Some(&words)
+            || (matches!(self, Self::Range) && i == 0 && upload && words == 1)
     }
 }
 
@@ -131,7 +139,10 @@ fn job(header: &[u8; 76]) -> [u32; 256] {
 }
 
 // Hash whole headers independently, without the shader's midstate shortcut.
-fn masks(header: &[u8; 76], first: u32) -> Vec<u32> {
+fn masks(header: &[u8; 76], first: u32) -> Result<Vec<u32>> {
+    if u64::from(first) + COUNT as u64 > 1 << 32 {
+        return Err("nonce range wraps".into());
+    }
     let mut bytes = [0u8; 80];
     bytes[..76].copy_from_slice(header);
     let mut out = vec![0; N];
@@ -141,16 +152,17 @@ fn masks(header: &[u8; 76], first: u32) -> Vec<u32> {
         let prefix = u32::from_be_bytes(hash[..4].try_into().unwrap());
         out[i / PACK] |= u32::from(prefix <= TARGET) << (i % PACK);
     }
-    out
+    Ok(out)
 }
 
 fn load() -> Result<(Library, bool, Mode)> {
     const USAGE: &str =
-        "usage: vk_compute <absolute library path> [cfx|pearl|stream <1..262144 words>]";
+        "usage: vk_compute <absolute library path> [range|cfx|pearl|stream <1..262144 words>]";
     let mut args = env::args_os().skip(1);
     let path = PathBuf::from(args.next().ok_or(USAGE)?);
     let mode = match args.next() {
         None => Mode::Pow,
+        Some(m) if m == "range" => Mode::Range,
         Some(m) if m == "stream" => {
             let n = args
                 .next()
@@ -315,7 +327,7 @@ struct Objects {
 
 impl Objects {
     fn map(&self, v: &Api, i: usize, data: &mut [u32], upload: bool) -> Result<()> {
-        if data.len() != self.mode.words()[i] || self.pending {
+        if !self.mode.valid_copy(i, data.len(), upload) || self.pending {
             return Err("unexpected mapping size or pending work".into());
         }
         let memory = self.memory[i];
@@ -646,7 +658,7 @@ impl Objects {
             Mode::Stream(n) => {
                 return stream::measure(self, v, queue, &submit, n).map(Report::Stream);
             }
-            Mode::Pow => None,
+            Mode::Pow | Mode::Range => None,
         };
         if let Some(((mut table, mut input), verify)) = case {
             let mut out = vec![u32::MAX; input.len()];
@@ -664,21 +676,29 @@ impl Objects {
         }
 
         let header = std::array::from_fn(|i| (i as u8).wrapping_mul(29).wrapping_add(7));
+        let range = matches!(self.mode, Mode::Range);
         let mut table = job(&header);
         let mut out = vec![u32::MAX; N];
         self.map(v, 2, &mut table, true)?;
         self.map(v, 1, &mut out, true)?;
+        if range {
+            // Keep a full binding and map WHOLE_SIZE on either provider.
+            // During timing, the application writes just four bytes per map.
+            self.map(v, 0, &mut vec![0x5555_5555; N], true)?;
+        }
         // Do the CPU work once, before the warm-up, to keep measured submits
         // back to back. The device sees the same table for all six batches.
         let mut cases = (0..=REPS)
             .map(|round| {
                 let first = (round * COUNT) as u32;
-                let bases = (0..N)
-                    .map(|i| first + (i * PACK) as u32)
-                    .collect::<Vec<_>>();
-                (bases, masks(&header, first))
+                let bases = if range {
+                    vec![first]
+                } else {
+                    (0..N).map(|i| first + (i * PACK) as u32).collect()
+                };
+                Ok((bases, masks(&header, first)?))
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
         let mut samples = Samples::default();
         for (round, (bases, expected)) in cases.iter_mut().enumerate() {
             let start = Instant::now();
@@ -695,10 +715,15 @@ impl Objects {
             if let Some(i) = out.iter().zip(expected.iter()).position(|(a, b)| a != b) {
                 return Err(format!(
                     "round {round}, nonce {}: mask {:#x} != {:#x}",
-                    bases[i], out[i], expected[i]
+                    bases[0] + (i * PACK) as u32,
+                    out[i],
+                    expected[i]
                 ));
             }
             samples.hits += out.iter().map(|bits| bits.count_ones()).sum::<u32>();
+        }
+        if range {
+            self.check_range(v, queue, &submit, header)?;
         }
         // SAFETY: the queue remains live. Surface deferred unmap errors.
         unsafe {
@@ -711,6 +736,49 @@ impl Objects {
             ));
         }
         Ok(Report::Pow(samples))
+    }
+
+    // Untimed checks reuse the original pipeline, descriptors and command.
+    fn check_range(
+        &mut self,
+        v: &Api,
+        queue: vk::Queue,
+        submit: &vk::SubmitInfo<'_>,
+        mut header: [u8; 76],
+    ) -> Result<()> {
+        let mut source = vec![0; N];
+        self.map(v, 0, &mut source, false)?;
+        if source[0] != (COUNT * REPS) as u32 || source[1..].iter().any(|&x| x != 0x5555_5555) {
+            return Err("four-byte update damaged the source buffer".into());
+        }
+        let last = u32::MAX - (COUNT - 1) as u32;
+        let original = masks(&header, last)?;
+        header[6] ^= 0x5d;
+        header[75] ^= 0x5d;
+        let changed = masks(&header, last)?;
+        if original == changed {
+            return Err("job change lacks a distinguishing mask".into());
+        }
+        let mut out = vec![0; N];
+        for (pass, expected) in [&original, &original, &changed].into_iter().enumerate() {
+            match pass {
+                0 => self.map(v, 0, &mut [last], true)?,
+                1 => {
+                    source[0] = last;
+                    source[1..].fill(0xaaaa_aaaa);
+                    self.map(v, 0, &mut source, true)?;
+                }
+                _ => self.map(v, 2, &mut job(&header), true)?,
+            }
+            out.fill(u32::MAX);
+            self.map(v, 1, &mut out, true)?;
+            self.submit(v, queue, submit)?;
+            self.map(v, 1, &mut out, false)?;
+            if &out != expected {
+                return Err(format!("range mask mismatch on boundary pass {pass}"));
+            }
+        }
+        Ok(())
     }
 
     fn release(self, v: &Api) {
@@ -813,8 +881,13 @@ fn main() -> Result<()> {
     };
     let full = median(samples.full);
     let submit = median(samples.submit);
+    let variant = if matches!(mode, Mode::Range) {
+        " mode=range input_bytes=4 poisoned_tails=2 headers=2 last=u32_max extra_dispatches=3"
+    } else {
+        ""
+    };
     println!(
-        "PASS vk_compute provider={provider} pack={PACK} nonces={} hits={} median_us={full:.1} MH_s={:.3} submit_wait_us={submit:.1} submit_wait_MH_s={:.3} warmup=1 repeats={REPS} verified_masks={} samples_ns={:?} submit_wait_ns={:?}",
+        "PASS vk_compute provider={provider}{variant} pack={PACK} nonces={} hits={} median_us={full:.1} MH_s={:.3} submit_wait_us={submit:.1} submit_wait_MH_s={:.3} warmup=1 repeats={REPS} verified_masks={} samples_ns={:?} submit_wait_ns={:?}",
         COUNT * (REPS + 1),
         samples.hits,
         COUNT as f64 / full,
@@ -824,4 +897,27 @@ fn main() -> Result<()> {
         samples.submit
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn range_keeps_full_bindings_and_only_shortens_source_writes() {
+        assert_eq!(Mode::Pow.words(), Mode::Range.words());
+        assert!(Mode::Range.valid_copy(0, 1, true));
+        assert!(!Mode::Pow.valid_copy(0, 1, true));
+        assert!(!Mode::Range.valid_copy(0, 1, false));
+        assert!(!Mode::Range.valid_copy(0, 2, true));
+        assert!(!Mode::Range.valid_copy(1, 1, true));
+        assert!(!Mode::Range.valid_copy(2, 1, true));
+        assert!(Mode::Range.valid_copy(0, N, true));
+        assert!(Mode::Range.valid_copy(1, N, false));
+    }
+
+    #[test]
+    fn wraps_fail_before_hashing() {
+        assert!(masks(&[0; 76], u32::MAX - COUNT as u32 + 2).is_err());
+    }
 }

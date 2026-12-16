@@ -1,4 +1,5 @@
 //! Standalone Linux guest probe. One write syscall is one complete frame.
+mod stream;
 #[path = "../kernel/upload.rs"]
 mod upload;
 
@@ -57,19 +58,22 @@ struct Pending {
     expected: [u64; 8],
 }
 
-// Independent reference, including the exact wire tag and byte order.
+// Independent reference shared by both versions of the guest protocol.
+fn checksum(data: &[u8]) -> u64 {
+    data.iter().fold(14695981039346656037u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(1099511628211)
+    })
+}
+
 fn receipt(req: &[u8], round: u32, id: u64, pages: usize, prev: u64) -> [u64; 8] {
     let n = pages as u64;
-    let checksum = req[32..].iter().fold(14695981039346656037u64, |h, b| {
-        (h ^ u64::from(*b)).wrapping_mul(1099511628211)
-    });
     [
         u64::from_le_bytes(*b"GCL1ACK\0"),
         id,
         n,
         prev + 1,
         prev + 5 * n,
-        checksum,
+        checksum(&req[32..]),
         5 * n,
         if round == 1 { 5 * n } else { 5 },
     ]
@@ -169,6 +173,13 @@ fn removal(after: bool) -> io::Result<()> {
     Ok(())
 }
 
+fn open_device() -> io::Result<std::fs::File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/gcl-vgpu")
+}
+
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let round = match args.as_slice() {
@@ -176,17 +187,19 @@ fn main() -> io::Result<()> {
         [arg] if arg == "pre-unbind" || arg == "post-unbind" => {
             return removal(arg == "post-unbind");
         }
+        [arg] if arg == "stream" => return stream::compare(),
+        [arg] if arg == "display" => return stream::display(),
+        [arg] if arg == "fault" => return stream::fault(),
+        [arg] if arg == "isolation" => return stream::isolation(),
         [arg] if arg == "1" => 1,
         [arg] if arg == "2" => 2,
-        _ => return Err(io::Error::other("usage: gcl-submit 1|2")),
+        _ => {
+            return Err(io::Error::other(
+                "usage: gcl-submit 1|2|pre-unbind|post-unbind|stream|display|fault|isolation",
+            ));
+        }
     };
-    let open = || {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/gcl-vgpu")
-    };
-    exercise(round, open()?, open()?)?;
+    exercise(round, open_device()?, open_device()?)?;
     println!("GCL_USER_OK round={round} requests=4 bytes=65536 first=161 last=240");
     Ok(())
 }

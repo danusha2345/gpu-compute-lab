@@ -250,8 +250,10 @@ impl Arena {
     /// without optional device features. Its compute entry point must be
     /// `main`, with local size (specialization constant ID 0, 1, 1) and
     /// one u32 push constant `n` at offset zero. Set 0 has three std430
-    /// storage bindings in order: readonly u32 source[n], writeonly u32
-    /// destination[n], readonly u32 table[256]. For all inputs it must be
+    /// storage bindings in order: readonly u32 source[n], u32 destination[n],
+    /// readonly u32 table[256]. Destination accesses must be writes or
+    /// atomic read-modify-write operations on initialized words. Concurrent
+    /// accesses to the same word must all be atomic. For all inputs it must be
     /// race-free and bounded, guard invocations with global x >= n, and
     /// perform no other accesses outside its valid shader storage.
     /// Header checks here do not validate the program.

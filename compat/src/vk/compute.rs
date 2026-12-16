@@ -6,12 +6,14 @@ use v::{AccessFlags as Access, PipelineStageFlags as Stage};
 
 const CFX: &[u8] = include_bytes!("../../../examples/shaders/cfx.spv");
 const PEARL: &[u8] = include_bytes!("../../../examples/shaders/pearl.spv");
-const SHADERS: [&[u8]; 5] = [
+const RANGE: &[u8] = include_bytes!("../../../examples/shaders/resident_range.spv");
+const SHADERS: [&[u8]; 6] = [
     include_bytes!("../../../src/vulkan/step.spv"),
     include_bytes!("../../../examples/shaders/portable.spv"),
     include_bytes!("../../../examples/shaders/pow.spv"),
     CFX,
     PEARL,
+    RANGE,
 ];
 const STORAGE: v::DescriptorType = v::DescriptorType::STORAGE_BUFFER;
 const USAGE: v::BufferUsageFlags = v::BufferUsageFlags::STORAGE_BUFFER;
@@ -511,6 +513,22 @@ mod tests {
             modified[b.len() - 1] ^= 1;
             assert!(trusted(&modified).is_err());
         }
+    }
+
+    #[test]
+    fn range_still_requires_full_linear_bindings() {
+        let (mut s, r) = fixture();
+        s.compute.code = trusted(RANGE).unwrap();
+        s.compute.grid = Grid::for_code(s.compute.code);
+        assert!(matches!(s.compute.grid, Grid::Linear));
+        assert_eq!(s.validate_dispatch(r), Ok((7, [1, 2, 3], 257)));
+        // Only the first word is read, but the descriptor must cover n words.
+        let src = s.compute.buffers[0];
+        s.buffers.get_mut(&src).unwrap().bytes = 4;
+        assert!(s.validate_dispatch(r).is_err());
+        let mut changed = RANGE.to_vec();
+        changed[24] ^= 1;
+        assert_eq!(trusted(&changed), Err(UNSUPPORTED));
     }
 
     #[test]

@@ -19,13 +19,17 @@
 #define GCL_DEPTH 8
 static bool immediate;
 static bool inject_timeout;
+static bool inject_user_timeout;
+module_param(inject_user_timeout, bool, 0444);
+MODULE_PARM_DESC(inject_user_timeout, "Lab test: leave the second stream upload outstanding");
 module_param(immediate, bool, 0444);
 module_param(inject_timeout, bool, 0444);
 MODULE_PARM_DESC(immediate, "Lab control: kick after every descriptor");
 MODULE_PARM_DESC(inject_timeout, "Lab test: abort with unconsumed transfer completions");
 extern int gcl_run_queue(void *context, bool immediate, bool inject_timeout);
 extern int gcl_nv_shadow(void);
-extern int gcl_user_upload(void *, const void *, size_t, u64 *, u64, bool, void *);
+extern int gcl_user_upload(void *, const void *, size_t, u64 *, u64, bool, void *, u64 *, bool);
+extern int gcl_stream_close(void *, u64, const u64 *);
 extern u32 gcl_encode(void *request, u32 op, u32 id, u64 address, u64 fence);
 extern bool gcl_response_ok(const void *response, u32 len, u64 fence);
 
@@ -46,6 +50,7 @@ struct gcl_vq {
     struct kref refs;
     struct miscdevice endpoint;
     u64 last_fence;
+    struct gcl_session *owner; /* Exclusive stream lease, guarded by lock. */
     bool live;
 };
 
@@ -139,6 +144,7 @@ struct gcl_session {
     struct gcl_vq *q;
     struct mutex lock;
     u64 previous;
+    u64 stream[2]; /* first fence of the lease, display flag */
     u64 reply[8];
     loff_t pos;
     bool pending;
@@ -166,8 +172,21 @@ static int gcl_open(struct inode *inode, struct file *file)
 static int gcl_close(struct inode *inode, struct file *file)
 {
     struct gcl_session *s = file->private_data;
+    struct gcl_vq *q = s->q;
 
-    kref_put(&s->q->refs, gcl_free);
+    mutex_lock(&q->lock);
+    if (q->owner == s) {
+        // Never touch a detached transport or recycle a quarantined page.
+        // A partial read does not affect resource ownership.
+        if (q->live && !q->status) {
+            q->status = gcl_stream_close(q, q->last_fence, s->stream);
+            if (!q->status && q->inflight)
+                q->status = -EIO;
+        }
+        q->owner = NULL;
+    }
+    mutex_unlock(&q->lock);
+    kref_put(&q->refs, gcl_free);
     kfree(s);
     return 0;
 }
@@ -192,13 +211,14 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
         rc = -ENODEV;
     else if (q->status)
         rc = q->status;
-    else if (s->pending)
+    else if (s->pending || (q->owner && q->owner != s))
         rc = -EBUSY;
     else if (q->submitted > U32_MAX - 5 * GCL_DEPTH)
         rc = -EOVERFLOW;
     else {
         before = q->last_fence;
-        rc = gcl_user_upload(q, request, len, &s->previous, before, immediate, s->reply);
+        rc = gcl_user_upload(q, request, len, &s->previous, before, immediate,
+                             s->reply, s->stream, inject_user_timeout);
         if (!rc && q->inflight)
             rc = -EIO;
         // Invalid input never touches the transport. Once submitted, a
@@ -206,6 +226,7 @@ static ssize_t gcl_write(struct file *file, const char __user *buf,
         if (rc && (before != q->last_fence || q->inflight))
             q->status = rc;
         if (!rc) {
+            q->owner = s->stream[0] ? s : NULL;
             s->pending = true;
             s->pos = 0;
         }

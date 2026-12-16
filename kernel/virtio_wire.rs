@@ -62,6 +62,12 @@ pub extern "C" fn gcl_encode(req: &mut Request, op: u32, id: u32, address: u64, 
         3 => (0x0105, 56, [0, 0, side, side, 0, 0, id, 0]),
         4 => (0x0107, 32, [id, 0, 0, 0, 0, 0, 0, 0]), // DETACH_BACKING
         5 => (0x0102, 32, [id, 0, 0, 0, 0, 0, 0, 0]), // UNREF
+        // SET_SCANOUT (rectangle, scanout 0, resource) and RESOURCE_FLUSH.
+        6 => (0x0103, 48, [0, 0, side, side, 0, id, 0, 0]),
+        7 => (0x0104, 48, [0, 0, side, side, id, 0, 0, 0]),
+        // Disable scanout 0. The caller supplies the live resource for ownership
+        // checks but the protocol uses resource_id=0 to disconnect an output.
+        8 => (0x0103, 48, [0; 8]),
         _ => return 0,
     };
     req.header = Header {
@@ -104,6 +110,9 @@ mod tests {
             (3, 0x105, 56, [0, 0, 32, 32, 0, 0, ID, 0]),
             (4, 0x107, 32, [ID, 0, 0, 0, 0, 0, 0, 0]),
             (5, 0x102, 32, [ID, 0, 0, 0, 0, 0, 0, 0]),
+            (6, 0x103, 48, [0, 0, 32, 32, 0, ID, 0, 0]),
+            (7, 0x104, 48, [0, 0, 32, 32, ID, 0, 0, 0]),
+            (8, 0x103, 48, [0; 8]),
         ] {
             assert_eq!(gcl_encode(&mut req, op, ID, ADDR, TICKET), len);
             assert_eq!(req.header.kind.to_ne_bytes(), (kind as u32).to_le_bytes());
@@ -119,7 +128,7 @@ mod tests {
         let mut req = Request::default();
         for (op, id, addr, fence) in [
             (0, 1, 4096, 1),
-            (6, 1, 4096, 1),
+            (9, 1, 4096, 1),
             (1, 0, 4096, 1),
             (1, 1, 4096, 0),
             (2, 1, 0, 1),

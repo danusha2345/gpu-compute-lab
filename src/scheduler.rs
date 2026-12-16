@@ -21,6 +21,7 @@ use std::{
 mod adaptive;
 use adaptive::{Feedback, WorkerQueue};
 pub mod diagnostic;
+pub mod ranges;
 #[cfg(test)]
 mod tests;
 

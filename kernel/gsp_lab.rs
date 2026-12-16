@@ -66,12 +66,12 @@ fn queue_test(
     for b in data.iter_mut() {
         *b ^= 0x5a;
     }
-    peer.send(io, scratch, LINE_INTR, 0, &[1, 0, 0, 0, 7, 0, 0, 0])?;
+    peer.send(io, scratch, LINE_INTR, 0, &[1, 0, 0, 0, 1, 0, 0, 0])?;
     peer.send(io, scratch, TEST_RPC, 0, data)?;
     let event = s.poll(io, scratch, 1)?;
     require(
         event.function == LINE_INTR
-            && event.payload == [1, 0, 0, 0, 7, 0, 0, 0]
+            && event.payload == [1, 0, 0, 0, 1, 0, 0, 0]
             && s.pending.is_some(),
     )?;
     let reply = s.poll(io, scratch, 2)?;
@@ -132,24 +132,79 @@ fn run(
     require(io.load(CMD + READ) == 5 && io.load(MSG + WRITE) == 5)
 }
 
+// The only accepted program in this fixture is DELAY_US(0). It is
+// checked symbolically. No sleep, I/O, reset or command execution.
+fn early(
+    host: &mut Session,
+    peer: &mut Endpoint<false>,
+    io: &mut impl Transport,
+    scratch: &mut [u8],
+    mode: u32,
+    clock: impl Fn() -> u64,
+) -> Result<()> {
+    use sequencer::Command;
+    let mut body = [0u8; 48];
+    body[0] = 3; // capacity, one spare word
+    body[4] = 2;
+    body[40] = 3; // DELAY_US
+    if mode == 4 {
+        body[40] = 2;
+    } // truncated POLL
+    if mode == 5 {
+        body[40] = 5;
+        body[44] = 6;
+    } // unsupported core actions
+    peer.send(io, scratch, RUN_SEQUENCE, 0, &body)?;
+    if mode == 4 {
+        require(matches!(host.next_boot(io, scratch, clock()), Err(BAD)))?;
+        require(!host.ready && io.load(CMD + READ) == 0)?;
+        return Err(BAD);
+    }
+    if mode == 7 {
+        peer.send(io, scratch, LINE_INTR, 0, &[1, 0, 0, 0, 1, 0, 0, 0])?;
+    }
+    peer.send(io, scratch, INIT_DONE, 0, &0x55aau32.to_le_bytes())?;
+    let BootEvent::Sequence { token, program } = host.next_boot(io, scratch, clock())? else {
+        return Err(IO);
+    };
+    let accepted = program.commands().eq([Command::DelayUs(0)]);
+    require(!host.ready && matches!(host.next_boot(io, scratch, clock()), Err(-16)))?;
+    require(io.load(CMD + READ) == 1)?;
+    if !accepted {
+        require(host.finish_sequence(token, Err(-95), clock()) == Err(-95))?;
+        require(matches!(host.next_boot(io, scratch, clock()), Err(-95)))?;
+        require(!host.ready && io.load(CMD + READ) == 1)?;
+        return Err(-95);
+    }
+    host.finish_sequence(token, Ok(()), clock())?;
+    require(host.next_boot(io, scratch, clock())? == BootEvent::Line { head: 1, index: 1 })?;
+    require(!host.ready && io.load(CMD + READ) == 2)
+}
+
 // Short exchange for a freshly prepared, empty EDU image. The epoch is
 // part of this private test RPC's payload, not a generic R535 replay guard.
 pub(super) fn exchange(
-    io: &mut impl Transport,
+    io: &mut impl startup::Loader,
     scratch: &mut [u8],
+    metadata: u64,
     epoch: u64,
     mode: u32,
     clock: impl Fn() -> u64,
 ) -> Result<()> {
-    if epoch == 0 || mode > 3 || scratch.len() != SCRATCH {
+    if epoch == 0 || mode > 7 || scratch.len() != SCRATCH {
         return Err(-22);
     }
     let mut host = Session::default();
     let mut peer = Endpoint::<false>::default();
     let boot_until = clock().checked_add(5_000_000_000).ok_or(IO)?;
-    require(host.boot(io, scratch, clock(), boot_until) == Err(AGAIN))?;
-    peer.send(io, scratch, INIT_DONE, 0, &[0; 4])?;
-    host.boot(io, scratch, clock(), boot_until)?;
+    host.launch(io, epoch, metadata, clock(), boot_until)?;
+    require(host.next_boot(io, scratch, clock()) == Err(AGAIN))?;
+    if matches!(mode, 4 | 5 | 7) {
+        early(&mut host, &mut peer, io, scratch, mode, &clock)?;
+    } else {
+        peer.send(io, scratch, INIT_DONE, 0, &[0; 4])?;
+    }
+    require(host.next_boot(io, scratch, clock())? == BootEvent::Ready)?;
     // In mode 1 C must have damaged INIT_DONE. A clean boot is a test failure.
     require(mode != 1)?;
 
@@ -171,6 +226,13 @@ pub(super) fn exchange(
         require(matches!(host.poll(io, scratch, clock()), Err(TIMEOUT)))?;
     }
     // A valid seq=1 and checksum, but the previous (nonzero) generation.
+    if mode == 6 {
+        // A duplicate completion cannot serve as a response to TEST_RPC.
+        peer.send(io, scratch, INIT_DONE, 0, &[0; 4])?;
+        require(matches!(host.poll(io, scratch, clock()), Err(BAD)))?;
+        require(host.pending.is_some() && io.load(CMD + READ) == 1)?;
+        return Err(BAD);
+    }
     let echo = match (mode, received) {
         (3, 1) => u64::MAX,
         (3, n) => n.wrapping_sub(1),
@@ -190,7 +252,8 @@ pub(super) fn exchange(
     if reply.payload != epoch.to_le_bytes() {
         return Err(-116); // ESTALE
     }
-    require(host.pending.is_none() && io.load(CMD + READ) == 2 && io.load(MSG + READ) == 1)
+    let consumed = if mode == 7 { 4 } else { 2 };
+    require(host.pending.is_none() && io.load(CMD + READ) == consumed && io.load(MSG + READ) == 1)
 }
 
 #[cfg(not(test))]
@@ -203,10 +266,21 @@ mod kernel {
         fn gcl_gsp_publish(ctx: *mut c_void, off: usize, value: u32);
         fn gcl_gsp_copy(ctx: *mut c_void, off: usize, buf: *mut u8, write: bool) -> i32;
         fn gcl_gsp_time() -> u64;
+        fn gcl_gsp_begin(ctx: *mut c_void, low: u32, high: u32) -> i32;
     }
 
     struct Bus(*mut c_void);
+    impl startup::Loader for Bus {
+        fn launch(&mut self, low: u32, high: u32) -> Result<()> {
+            // SAFETY: live, exclusive EDU fixture with validated mappings.
+            let code = unsafe { gcl_gsp_begin(self.0, low, high) };
+            if code == 0 { Ok(()) } else { Err(code) }
+        }
+    }
     impl Transport for Bus {
+        fn owner(&self) -> usize {
+            self.0.addr()
+        }
         fn load(&self, offset: usize) -> u32 {
             // SAFETY: live private context. Linux bounds-checks all offsets.
             unsafe { gcl_gsp_load(self.0, offset) }
@@ -233,6 +307,7 @@ mod kernel {
         len: usize,
         epoch: u64,
         mode: u32,
+        metadata: u64,
     ) -> i32 {
         if ctx.is_null()
             || buf.is_null()
@@ -244,7 +319,7 @@ mod kernel {
         // SAFETY: fixed size, exclusive CPU allocation per contract.
         let scratch = unsafe { core::slice::from_raw_parts_mut(buf, len) };
         // SAFETY: Linux supplies its monotonic time source.
-        match exchange(&mut Bus(ctx), scratch, epoch, mode, || unsafe {
+        match exchange(&mut Bus(ctx), scratch, metadata, epoch, mode, || unsafe {
             gcl_gsp_time()
         }) {
             Ok(()) => 0,

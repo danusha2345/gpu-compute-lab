@@ -154,6 +154,8 @@ static int edu_check_page(struct edu_device *d, dma_addr_t src, const void *expe
 struct edu_bus {
     struct edu_device *device;
     bool corrupt;
+    bool launched;
+    dma_addr_t metadata;
     u8 *cpu;
     dma_addr_t dma;
 };
@@ -257,7 +259,7 @@ struct edu_boot {
 
 extern int gcl_boot_lab(void *);
 extern int gcl_ga10x_link(struct gcl_radix_workspace *, u64, u64, u64, const __le64 *);
-extern int gcl_gsp_exchange(void *, u8 *, size_t, u64, u32);
+extern int gcl_gsp_exchange(void *, u8 *, size_t, u64, u32, u64);
 
 static int edu_image(struct edu_boot *s, bool partial)
 {
@@ -423,6 +425,21 @@ static void edu_peer_ready(struct edu_bus *b)
     dma_wmb();
 }
 
+/* Model the two cold-start mailbox words without any physical mailbox
+ * I/O. Never use the message as a DMA address. A valid handoff may only
+ * initialize the peer header once for this particular allocation. */
+int gcl_gsp_begin(void *ctx, u32 low, u32 high)
+{
+    struct edu_bus *b = ctx;
+    u64 value = ((u64)high << 32) | low;
+
+    if (!b->metadata || b->metadata != value || b->launched)
+        return -EINVAL;
+    b->launched = true;
+    edu_peer_ready(b);
+    return 0;
+}
+
 static int edu_link(struct edu_boot *s, bool overlap)
 {
     /* Deliberately alias only a validation input. Descriptors used for
@@ -484,10 +501,11 @@ int gcl_boot_step(void *ctx, u32 step, u64 epoch, u32 fault)
         d->lost_wait = false;
         return rc ? rc : edu_queue_readback(s);
     case BOOT_HANDSHAKE:
-        edu_peer_ready(&s->bus);
-        mode = fault >= 6 ? fault - 5 : 0;
+        s->bus.metadata = s->stage_dma + 6 * BLOCK;
+        mode = fault >= 6 ? fault - 5 : 7;
         s->bus.corrupt = mode == 1;
-        return gcl_gsp_exchange(&s->bus, s->scratch, GSP_SCRATCH, epoch, mode);
+        return gcl_gsp_exchange(&s->bus, s->scratch, GSP_SCRATCH, epoch, mode,
+                                s->stage_dma + (GCL_STAGE_PAGES - 1) * BLOCK);
     case BOOT_RECHECK:
         return edu_recheck(s);
     default:

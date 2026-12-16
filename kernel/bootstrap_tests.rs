@@ -32,7 +32,8 @@ impl Resources for Model {
             (1, Image) | (2, Staging) | (3, Queues) => Err(-12),
             (4, Link) => Err(-22),
             (5, Readback) | (7, Handshake) => Err(-110),
-            (6, Handshake) => Err(-74),
+            (6 | 9 | 11, Handshake) => Err(-74),
+            (10, Handshake) => Err(-95),
             (8, Handshake) => Err(-116),
             _ => Ok(()),
         }
@@ -148,10 +149,15 @@ fn guest_schedule_checks_faults_before_two_restarts() {
     let mut b = Boot::new(Model::default());
     b.exercise().unwrap();
     let statuses: Vec<_> = b.io.traces.iter().map(|t| t.2).collect();
-    assert_eq!(statuses, [-12, -12, -12, -22, -110, -74, -110, -116, 0, 0]);
-    assert_eq!(b.epoch, 10);
-    assert_eq!(b.io.traces[9], (10, 0, 0, false));
+    assert_eq!(
+        statuses,
+        [
+            -12, -12, -12, -22, -110, -74, -110, -116, -74, -95, -74, 0, 0
+        ]
+    );
+    assert_eq!(b.epoch, 13);
+    assert_eq!(b.io.traces[12], (13, 0, 0, false));
     b.io.reports_fail = true;
     assert_eq!(b.exercise(), Err(-71));
-    assert_eq!(b.epoch, 11);
+    assert_eq!(b.epoch, 14);
 }

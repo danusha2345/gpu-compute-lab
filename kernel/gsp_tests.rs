@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use super::*;
+#[path = "gsp_startup_tests.rs"]
+mod startup_tests;
 
 struct Memory {
     data: Vec<u8>,
@@ -8,6 +10,7 @@ struct Memory {
     break_at: Option<usize>,
     corrupt: bool,
     substitute_epoch: Option<u64>,
+    mailbox: Option<(u32, u32)>,
     published: Vec<(usize, u32)>,
 }
 
@@ -28,6 +31,7 @@ impl Memory {
             break_at: None,
             corrupt: false,
             substitute_epoch: None,
+            mailbox: None,
             published: vec![],
         }
     }
@@ -35,7 +39,22 @@ impl Memory {
         self.data[off..off + 4].copy_from_slice(&x.to_le_bytes());
     }
 }
+const META: u64 = 0x1020_3040_5060_7000;
+
+impl startup::Loader for Memory {
+    fn launch(&mut self, low: u32, high: u32) -> Result<()> {
+        if self.mailbox.is_some() || (low, high) != (0x5060_7000, 0x1020_3040) {
+            return Err(-22);
+        }
+        self.mailbox = Some((low, high));
+        Ok(())
+    }
+}
+
 impl Transport for Memory {
+    fn owner(&self) -> usize {
+        self.data.as_ptr().addr()
+    }
     fn load(&self, off: usize) -> u32 {
         u32::from_le_bytes(self.data[off..off + 4].try_into().unwrap())
     }
@@ -97,7 +116,7 @@ fn short_exchange_checks_both_wire_epochs_and_counts_dma_pages() {
             let mut io = Memory::new();
             io.corrupt = mode == 1;
             let tick = core::cell::Cell::new(0);
-            let result = lab::exchange(&mut io, &mut work, epoch, mode, || {
+            let result = lab::exchange(&mut io, &mut work, META, epoch, mode, || {
                 tick.set(tick.get() + 1_000_000);
                 tick.get()
             });
@@ -139,7 +158,7 @@ fn short_exchange_detects_a_wrong_upper_half_even_in_normal_mode() {
     io.substitute_epoch = Some(1);
     let mut work = vec![0; lab::SCRATCH];
     assert_eq!(
-        lab::exchange(&mut io, &mut work, 0x1_0000_0001, 0, || 0),
+        lab::exchange(&mut io, &mut work, META, 0x1_0000_0001, 0, || 0),
         Err(-116)
     );
     assert_eq!(io.dma_pages, 3);
@@ -149,22 +168,28 @@ fn short_exchange_detects_a_wrong_upper_half_even_in_normal_mode() {
 fn short_exchange_rejects_invalid_inputs_and_unobserved_faults() {
     let mut work = vec![0; lab::SCRATCH];
     let mut io = Memory::new();
-    assert_eq!(lab::exchange(&mut io, &mut work, 0, 0, || 0), Err(-22));
-    assert_eq!(lab::exchange(&mut io, &mut work, 1, 4, || 0), Err(-22));
     assert_eq!(
-        lab::exchange(&mut io, &mut work[..PAGE], 1, 0, || 0),
+        lab::exchange(&mut io, &mut work, META, 0, 0, || 0),
         Err(-22)
     );
     assert_eq!(
-        lab::exchange(&mut io, &mut work, 1, 0, || u64::MAX),
+        lab::exchange(&mut io, &mut work, META, 1, 8, || 0),
+        Err(-22)
+    );
+    assert_eq!(
+        lab::exchange(&mut io, &mut work[..PAGE], META, 1, 0, || 0),
+        Err(-22)
+    );
+    assert_eq!(
+        lab::exchange(&mut io, &mut work, META, 1, 0, || u64::MAX),
         Err(IO)
     );
     assert_eq!(io.moves, 0);
-    assert_eq!(lab::exchange(&mut io, &mut work, 1, 1, || 0), Err(IO));
+    assert_eq!(lab::exchange(&mut io, &mut work, META, 1, 1, || 0), Err(IO));
     assert_eq!(io.dma_pages, 1);
     let mut io = Memory::new();
     // No passage of real time means there was no timeout to report.
-    assert_eq!(lab::exchange(&mut io, &mut work, 1, 2, || 0), Err(IO));
+    assert_eq!(lab::exchange(&mut io, &mut work, META, 1, 2, || 0), Err(IO));
     assert_eq!(io.load(MSG + WRITE), 1);
 }
 
@@ -174,7 +199,7 @@ fn short_exchange_stops_immediately_at_each_failed_page_move() {
     for fail in 1..=6 {
         let mut io = Memory::new();
         io.break_at = Some(fail);
-        assert_eq!(lab::exchange(&mut io, &mut work, 1, 0, || 0), Err(IO));
+        assert_eq!(lab::exchange(&mut io, &mut work, META, 1, 0, || 0), Err(IO));
         assert_eq!(io.moves, fail);
         assert_eq!(io.published.len(), fail - 1);
     }
@@ -342,7 +367,7 @@ fn event_before_reply_error_result_and_unexpected_function() {
     assert_eq!(s.call(&mut io, &mut work, 8, &[], 0, 12), Err(-16));
     assert_eq!(s.poll(&mut io, &mut work, 2), Err(AGAIN));
     peer.receive(&mut io, &mut work).unwrap();
-    peer.send(&mut io, &mut work, LINE_INTR, 0, &[1; 8])
+    peer.send(&mut io, &mut work, LINE_INTR, 0, &[1, 0, 0, 0, 1, 0, 0, 0])
         .unwrap();
     peer.send(&mut io, &mut work, 7, 0x55, &[]).unwrap();
     assert_eq!(s.poll(&mut io, &mut work, 3).unwrap().function, LINE_INTR);

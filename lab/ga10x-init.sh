@@ -35,8 +35,8 @@ if busybox grep -qw 'gcl_session=1' /proc/cmdline; then
     if printf '%s\n' "$log" | busybox grep -Eq 'BUG:|WARNING:|Oops:|Kernel panic|Call Trace:|general protection fault|GCL_EDU_DRAIN_FAILED'; then
         fail session-kernel
     fi
-    [ "$(printf '%s\n' "$records" | busybox grep -c '^GCL_BOOT ')" = 10 ] &&
-        [ "$(printf '%s\n' "$log" | busybox grep -c 'GCL_BOOT')" = 10 ] || fail session-count
+    [ "$(printf '%s\n' "$records" | busybox grep -c '^GCL_BOOT ')" = 13 ] &&
+        [ "$(printf '%s\n' "$log" | busybox grep -c 'GCL_BOOT')" = 13 ] || fail session-count
     echo GCL_BOOT_PASS
     busybox poweroff -f
     exit 0

@@ -104,6 +104,9 @@ impl<T: Resources> Boot<T> {
             (6, Handshake, -74),
             (7, Handshake, -110),
             (8, Handshake, -116),
+            (9, Handshake, -74),  // truncated sequencer program
+            (10, Handshake, -95), // unsupported sequencer operation
+            (11, Handshake, -74), // duplicate INIT_DONE
             (0, Recheck, 0),
             (0, Recheck, 0),
         ] {

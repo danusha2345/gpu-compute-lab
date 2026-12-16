@@ -6,6 +6,11 @@ mod lab;
 pub(crate) mod libos;
 #[path = "gsp_packet.rs"]
 pub(crate) mod packet;
+#[path = "gsp_sequencer.rs"]
+mod sequencer;
+#[path = "gsp_startup.rs"]
+mod startup;
+use startup::{BootEvent, RUN_SEQUENCE, Startup, line};
 #[cfg(test)]
 #[path = "gsp_tests.rs"]
 mod tests;
@@ -25,6 +30,8 @@ const _: () = assert!(MSG - CMD == (SLOTS + 1) * PAGE && libos::BYTES - MSG == (
 
 /// Use acquire/release ordering. Access pages only while owned.
 pub(crate) trait Transport {
+    // Local identity of the live allocation owner, never serialized on wire.
+    fn owner(&self) -> usize;
     fn load(&self, offset: usize) -> u32;
     fn publish(&mut self, offset: usize, value: u32);
     fn page(&mut self, offset: usize, data: &mut [u8; PAGE], write: bool) -> Result<()>;
@@ -112,6 +119,16 @@ impl<const HOST: bool> Endpoint<HOST> {
         io: &mut impl Transport,
         scratch: &'a mut [u8],
     ) -> Result<Packet<'a>> {
+        self.receive_with(io, scratch, Ok)
+    }
+
+    // Validate a private snapshot before returning slots to their producer.
+    fn receive_with<'a, T>(
+        &mut self,
+        io: &mut impl Transport,
+        scratch: &'a mut [u8],
+        accept: impl FnOnce(Packet<'a>) -> Result<T>,
+    ) -> Result<T> {
         self.check(io)?;
         let peer = io.load(Self::PEER + WRITE) as usize;
         if peer >= SLOTS
@@ -148,10 +165,14 @@ impl<const HOST: bool> Endpoint<HOST> {
         if p.sequence != self.rx_seq || (p.result == REQUEST_RESULT) == HOST {
             return self.stop(BAD);
         }
+        let value = match accept(p) {
+            Ok(v) => v,
+            Err(code) => return self.stop(code),
+        };
         self.tail = (self.tail + pages) % SLOTS;
         self.rx_seq = self.rx_seq.wrapping_add(1);
         io.publish(Self::OWN + READ, self.tail as u32);
-        Ok(p)
+        Ok(value)
     }
 }
 
@@ -161,51 +182,25 @@ impl<const HOST: bool> Endpoint<HOST> {
 pub(crate) struct Session {
     host: Endpoint<true>,
     ready: bool,
+    startup: Startup,
     pending: Option<(u32, u64)>,
 }
 
 impl Session {
-    /// Poll for the first INIT_DONE against a fixed monotonic deadline.
-    /// The peer header is zero at allocation. Require the agreed geometry
-    /// and swapped-RX ownership after the first producer publication.
-    pub(crate) fn boot(
+    // Queue-only fixture (no loader). A naked INIT_DONE is its only input.
+    fn boot(
         &mut self,
         io: &mut impl Transport,
         scratch: &mut [u8],
         now: u64,
         deadline: u64,
     ) -> Result<()> {
-        self.host.check(io)?;
-        if self.ready {
-            return Err(-16);
+        self.startup.owner.get_or_insert(io.owner());
+        self.startup.deadline.get_or_insert(deadline);
+        match self.next_boot(io, scratch, now)? {
+            BootEvent::Ready => Ok(()),
+            _ => self.host.stop(BAD),
         }
-        if now >= deadline {
-            return self.host.stop(TIMEOUT);
-        }
-        if io.load(MSG + WRITE) == 0 {
-            return Err(AGAIN);
-        }
-        for base in [CMD, MSG] {
-            for (off, want) in [
-                (0, 0),
-                (4, 0x40000),
-                (8, PAGE as u32),
-                (12, SLOTS as u32),
-                (20, 1),
-                (24, READ as u32),
-                (28, PAGE as u32),
-            ] {
-                if io.load(base + off) != want {
-                    return self.host.stop(BAD);
-                }
-            }
-        }
-        let p = self.host.receive(io, scratch)?;
-        if p.function != INIT_DONE || p.result != 0 || p.payload.len() != 4 {
-            return self.host.stop(BAD);
-        }
-        self.ready = true;
-        Ok(())
     }
 
     pub(crate) fn call(
@@ -217,6 +212,7 @@ impl Session {
         now: u64,
         deadline: u64,
     ) -> Result<()> {
+        self.check_owner(io)?;
         if let Some(code) = self.host.fault {
             return Err(code);
         }
@@ -226,7 +222,7 @@ impl Session {
         if now >= deadline {
             return Err(TIMEOUT);
         }
-        if matches!(function, INIT_DONE | LINE_INTR) {
+        if matches!(function, INIT_DONE | RUN_SEQUENCE | LINE_INTR) {
             return Err(-22);
         }
         self.host
@@ -241,18 +237,22 @@ impl Session {
         scratch: &'a mut [u8],
         now: u64,
     ) -> Result<Packet<'a>> {
+        self.check_owner(io)?;
         let (function, until) = self.pending.ok_or(-22)?;
         if now >= until {
             return self.host.stop(TIMEOUT);
         }
-        let p = self.host.receive(io, scratch)?;
-        if p.function == LINE_INTR && p.result == 0 && p.payload.len() == 8 {
-            return Ok(p);
+        let p = self.host.receive_with(io, scratch, |p| {
+            if p.function == LINE_INTR {
+                line(&p)?;
+            } else if p.function != function {
+                return Err(BAD);
+            }
+            Ok(p)
+        })?;
+        if p.function == function {
+            self.pending = None;
         }
-        if p.function != function {
-            return self.host.stop(BAD);
-        }
-        self.pending = None;
         Ok(p)
     }
 }

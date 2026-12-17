@@ -183,6 +183,13 @@ fn run(args: &[String]) -> Result<(), String> {
                 "{cmd} {pci} requires native x86_64 Linux and the matching DRM render node"
             ))
         }
+        #[cfg(target_os = "linux")]
+        [cmd, addresses @ ..] if cmd == "pci" => {
+            for card in gpu_compute_lab::pci::discover(addresses)? {
+                println!("{card}");
+            }
+            Ok(())
+        }
         [cmd] if cmd == "list" => list(),
         [cmd, i] if cmd == "crossing" => {
             let report = cuda::vmm::crossing_check(number(i)?)?;
@@ -219,6 +226,8 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("ERROR: {e}");
             if e == USAGE {
+                #[cfg(target_os = "linux")]
+                eprintln!("gcl pci [pci-address ...]");
                 eprintln!("gcl universal <pci-address> [auto|opencl|cuda|vulkan]");
                 eprintln!("gcl multi [auto@|opencl@|cuda@|vulkan@]<pci-address> ...");
                 eprintln!("gcl tune <pci-address> ... (Vulkan)");

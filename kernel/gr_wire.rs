@@ -259,7 +259,7 @@ impl<P: Port> Bus<'_, P> {
         let last = match tx.root[2] {
             27 => 0,
             28 => 8,
-            29..=35 => 16,
+            29..=38 => 16,
             _ => return Finish::Retire(BAD),
         };
         let mut run_result = Ok(());

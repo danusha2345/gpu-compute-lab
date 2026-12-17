@@ -8,17 +8,17 @@
 //! ./gr-replay --replay results/native31/gr-cuda.log 3 0000:01:00.0 0000:21:00.0
 #[cfg(test)]
 #[path = "../kernel/gpfifo.rs"]
-mod gpfifo;
+pub(crate) mod gpfifo;
 mod gr_debug;
 #[cfg(test)]
 #[path = "../kernel/gr_stage.rs"]
 mod gr_stage;
 #[cfg_attr(any(test, replay_only), allow(dead_code))]
 #[path = "../src/identity.rs"]
-mod identity;
+pub(crate) mod identity;
 #[cfg(test)]
 #[path = "../kernel/nv_mmu.rs"]
-mod nv_mmu;
+pub(crate) mod nv_mmu;
 
 use std::io::Read;
 #[cfg(any(test, not(replay_only)))]
@@ -40,13 +40,13 @@ const COUNTS: [u32; 6] = [1, 127, 128, 129, 1023, 1024];
 const BASE: u32 = 0xffff_fffe;
 const TAG: u32 = 0x9c31_0086;
 const THREADS: u32 = 128;
-const PAGE: usize = 4096;
-const SRC: usize = PAGE;
-const DST: usize = 4 * PAGE;
-const TOTAL: usize = 6 * PAGE;
+pub(crate) const PAGE: usize = 4096;
+pub(crate) const SRC: usize = PAGE;
+pub(crate) const DST: usize = 4 * PAGE;
+pub(crate) const TOTAL: usize = 6 * PAGE;
 
 #[cfg(any(test, not(replay_only)))]
-fn args(args: &[String]) -> Result<(String, &str)> {
+pub(crate) fn args(args: &[String]) -> Result<(String, &str)> {
     let (bdf, path) = match args {
         [bdf] => (bdf, DEFAULT_CUBIN),
         [bdf, path] if !path.is_empty() => (bdf, path.as_str()),
@@ -90,9 +90,31 @@ fn read_image(path: &str) -> Result<Vec<u8>> {
     Ok(image)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Case {
+    pub n: u32,
+    pub base: u32,
+    pub tag: u32,
+    pub salt: u32,
+}
+
+fn fixed(n: u32) -> Case {
+    Case {
+        n,
+        base: BASE,
+        tag: TAG,
+        salt: 0,
+    }
+}
+
+fn vectors(n: u32) -> Result<(Vec<u8>, Vec<u8>)> {
+    guarded(fixed(n))
+}
+
 // Two independent 4 KiB pages as in the direct GR probe. A full guard
 // page before and after each one catches stray writes even at N=1024.
-fn vectors(n: u32) -> Result<(Vec<u8>, Vec<u8>)> {
+pub(crate) fn guarded(job: Case) -> Result<(Vec<u8>, Vec<u8>)> {
+    let n = job.n;
     if !(1..=1024).contains(&n) {
         return Err("count outside the data page".into());
     }
@@ -100,15 +122,15 @@ fn vectors(n: u32) -> Result<(Vec<u8>, Vec<u8>)> {
         .map(|i| (i % 251) as u8 ^ (i / PAGE) as u8 ^ n as u8)
         .collect();
     for i in 0..PAGE / 4 {
-        let x = (i as u32).wrapping_mul(0x94d0_49bb) ^ 0x81ff_23ab;
+        let x = (i as u32).wrapping_mul(0x94d0_49bb) ^ 0x81ff_23ab ^ job.salt;
         upload[SRC + i * 4..SRC + i * 4 + 4].copy_from_slice(&x.to_le_bytes());
-        upload[DST + i * 4..DST + i * 4 + 4].copy_from_slice(&(x ^ TAG).to_le_bytes());
+        upload[DST + i * 4..DST + i * 4 + 4].copy_from_slice(&(x ^ job.tag).to_le_bytes());
     }
     let mut expected = upload.clone();
     for i in 0..n as usize {
         let x = u32::from_le_bytes(upload[SRC + i * 4..SRC + i * 4 + 4].try_into().unwrap());
         // Compute mad.lo in wider precision and keep the low 32 bits.
-        let y = (u64::from(x) * 1_664_525 + 1_013_904_223) as u32 ^ BASE.wrapping_add(i as u32);
+        let y = (u64::from(x) * 1_664_525 + 1_013_904_223) as u32 ^ job.base.wrapping_add(i as u32);
         let at = DST + 4 * i;
         expected[at..at + 4].copy_from_slice(&y.to_le_bytes());
         upload[at..at + 4].copy_from_slice(&(!y).to_le_bytes());
@@ -117,7 +139,11 @@ fn vectors(n: u32) -> Result<(Vec<u8>, Vec<u8>)> {
 }
 
 fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
+    extend_crc32(0, bytes)
+}
+
+pub(crate) fn extend_crc32(previous: u32, bytes: &[u8]) -> u32 {
+    let mut crc = !previous;
     for &byte in bytes {
         crc ^= u32::from(byte);
         for _ in 0..8 {
@@ -127,7 +153,7 @@ fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-fn compare(n: u32, actual: &[u8], expected: &[u8]) -> Result<()> {
+pub(crate) fn compare(n: u32, actual: &[u8], expected: &[u8]) -> Result<()> {
     if actual.len() != TOTAL || expected.len() != TOTAL {
         return Err(format!("n={n} invalid readback length"));
     }
@@ -145,15 +171,19 @@ fn compare(n: u32, actual: &[u8], expected: &[u8]) -> Result<()> {
 
 fn verify(pci: &str, n: u32, actual: &[u8], expected: &[u8], before: u32) -> Result<String> {
     compare(n, actual, expected)?;
+    Ok(fixed_line(pci, n, actual, before))
+}
+
+fn fixed_line(pci: &str, n: u32, actual: &[u8], before: u32) -> String {
     let src = crc32(&actual[SRC..SRC + PAGE]);
     let dst = crc32(&actual[DST..DST + PAGE]);
-    Ok(format!(
+    format!(
         "CUDA_GR pci={pci} n={n} blocks={} threads={THREADS} base={BASE:08x} tag={TAG:08x} text={} payload={} prechecked={TOTAL} checked={TOTAL} guard={} before_crc32={before:08x} src_crc32={src:08x} dst_crc32={dst:08x} rc=0",
         n.div_ceil(THREADS),
         TEXT.len(),
         4 * n,
         4 * PAGE
-    ))
+    )
 }
 
 fn reference_line(pci: &str, n: u32) -> Result<String> {
@@ -213,7 +243,7 @@ fn replay(mut input: impl Read, params: &[String]) -> Result<String> {
 }
 
 #[cfg(not(any(test, replay_only)))]
-mod cuda {
+pub(crate) mod cuda {
     use super::*;
     use std::ffi::{CStr, CString, c_char, c_void};
     use std::ptr::null_mut;
@@ -298,13 +328,14 @@ mod cuda {
         Ok(ctx)
     }
 
-    fn launch(pci: &str, func: Handle, mem: u64, n: u32) -> Result<String> {
-        let (upload, expected) = vectors(n)?;
+    fn launch(func: Handle, mem: u64, job: Case) -> Result<(Vec<u8>, u32, u64)> {
+        let n = job.n;
+        let (upload, expected) = guarded(job)?;
         let mut actual: Vec<u8> = upload.iter().map(|b| !b).collect();
         let mut src = mem + SRC as u64;
         let mut dst = mem + DST as u64;
         let mut count = n;
-        let mut base = BASE;
+        let mut base = job.base;
         let mut params: [Handle; 4] = [
             (&raw mut src).cast(),
             (&raw mut dst).cast(),
@@ -315,6 +346,7 @@ mod cuda {
         // Parameter types and order follow kernel/transform_sm86.ptx. All
         // transfers and launches use the same context and default stream.
         let before;
+        let elapsed;
         unsafe {
             check(
                 "cuMemcpyHtoD",
@@ -331,6 +363,9 @@ mod cuda {
             for (byte, wanted) in actual.iter_mut().zip(&expected) {
                 *byte = !wanted;
             }
+            // Wall time visible to this host thread. Neither data copies
+            // nor validation are included. Keep synchronization per launch.
+            let start = std::time::Instant::now();
             check(
                 "cuLaunchKernel",
                 cuLaunchKernel(
@@ -348,15 +383,23 @@ mod cuda {
                 ),
             )?;
             check("cuCtxSynchronize", cuCtxSynchronize())?;
+            elapsed = u64::try_from(start.elapsed().as_nanos()).map_err(|e| e.to_string())?;
             check(
                 "cuMemcpyDtoH",
                 cuMemcpyDtoH_v2(actual.as_mut_ptr().cast(), mem, TOTAL),
             )?;
         }
-        verify(pci, n, &actual, &expected, before)
+        compare(n, &actual, &expected)?;
+        Ok((actual, before, elapsed))
     }
 
-    pub(super) fn run(pci: &str, image: &[u8]) -> Result<Vec<String>> {
+    pub(crate) fn run(
+        pci: &str,
+        path: &str,
+        jobs: impl IntoIterator<Item = Case>,
+        mut record: impl FnMut(Case, &[u8], u32, u64) -> Result<()>,
+    ) -> Result<()> {
+        let image = read_image(path)?;
         let ctx = context(pci)?;
         let mut module = null_mut();
         let mut func = null_mut();
@@ -374,10 +417,12 @@ mod cuda {
                     cuModuleGetFunction(&mut func, module, c"gcl_transform".as_ptr()),
                 )?;
                 check("cuMemAlloc", cuMemAlloc_v2(&mut mem, TOTAL))?;
-                COUNTS
-                    .into_iter()
-                    .map(|n| launch(pci, func, mem, n))
-                    .collect()
+                for (seq, job) in jobs.into_iter().enumerate() {
+                    let (actual, before, elapsed) =
+                        launch(func, mem, job).map_err(|e| format!("seq={seq} {e}"))?;
+                    record(job, &actual, before, elapsed)?;
+                }
+                Ok::<(), String>(())
             })()
         };
         // Always destroy the private context. A failed drain leaves its
@@ -424,8 +469,12 @@ fn main() -> Result<()> {
     #[cfg(not(replay_only))]
     {
         let (pci, path) = args(&argv)?;
-        let image = read_image(path)?;
-        for line in cuda::run(&pci, &image)? {
+        let mut lines = Vec::new();
+        cuda::run(&pci, path, COUNTS.map(fixed), |job, actual, before, _| {
+            lines.push(fixed_line(&pci, job.n, actual, before));
+            Ok(())
+        })?;
+        for line in lines {
             println!("{line}");
         }
         Ok(())

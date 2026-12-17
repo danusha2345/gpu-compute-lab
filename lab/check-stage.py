@@ -16,6 +16,7 @@ Steps 21..24 batch those streams and check the final partial group.
 Steps 25..29 check multi-page spans, boundary crossings and striped mappings.
 Steps 30..32 verify SYS TLB invalidation after remaps and an unpublished GR tree.
 Steps 33..41 independently exercise GR discovery, context setup and SM86 execution.
+Steps 42..44 reuse a single GR channel, including a GPFIFO wrap at step 44.
 """
 import argparse
 import hashlib
@@ -50,9 +51,16 @@ CE_EVENTS = (
 )
 GR_EVENTS = ("GCL_GR_INFO", "GCL_PRAMIN", "GCL_GR_CONTEXT", "GCL_GR_RUN")
 VM_EVENTS = ("GCL_ROOT_ACK", "GCL_VM")
-OP_TAGS = tuple(dict.fromkeys(tuple(tag for _, tag in CE_EVENTS) + GR_EVENTS + VM_EVENTS))
+OP_TAGS = tuple(dict.fromkeys(tuple(tag for _, tag in CE_EVENTS) + GR_EVENTS +
+                              ("GCL_GR_STREAM",) + VM_EVENTS))
 OP_RECORD = re.compile(r"\b(?:GCL_(?:CE|GR)_\w+|" + "|".join(OP_TAGS) + r")\b")
-GR_WORDS = {33: 0, 34: 0, 35: 0, 36: 1, 37: 127, 38: 128, 39: 129, 40: 1023, 41: 1024}
+GR_JOBS = {42: 2, 43: 16, 44: 519}
+GR_LENGTHS = (1, 127, 128, 129, 1023, 1024, 65, 257)
+# CRC32 of all 4 KiB DST pages in submission order, including inactive tails.
+GR_DST_CRC = {2: "c77818e8", 16: "a7d30154", 519: "ce2a3de1"}
+# GCL_GR_RUN reports the last command length, not the combined payload.
+GR_WORDS = {33: 0, 34: 0, 35: 0, 36: 1, 37: 127, 38: 128, 39: 129, 40: 1023, 41: 1024,
+            **{step: GR_LENGTHS[(jobs-1) % len(GR_LENGTHS)] for step, jobs in GR_JOBS.items()}}
 
 
 class Stream(NamedTuple):
@@ -170,7 +178,7 @@ def engine_report(row, addr, report):
     channels, _, rom, falcon = report
     require(channels and falcon, f"{addr} engine run without channels or Falcon images")
     _, _, stride = falcon
-    step = int(field(row, "step", "[1-9]|[123][0-9]|4[01]"))
+    step = int(field(row, "step", "[1-9]|[123][0-9]|4[0-4]"))
     frts = int(step >= 3)
     imem = int(field(rom, "imem", r"\d+"))
     sizes = [("gsp_imem", imem), ("gsp_dmem", stride - imem)]
@@ -318,6 +326,21 @@ def gr_layout(sizes):
     return reserved, pages
 
 
+def validate_gr_stream(rows, jobs, elapsed):
+    row = one(rows, "GCL_GR_STREAM ", "")
+    low, high, total = (int(field(row, key, "[1-9][0-9]{0,9}"))
+                        for key in ("min_ns", "max_ns", "total_ns"))
+    # Both extrema must occur at least once. For two jobs the sum is exact.
+    require(low <= high and low*(jobs-1) + high <= elapsed <= high*(jobs-1) + low
+            and elapsed <= total <= 2_000_000_000, "inconsistent GR stream durations")
+    cycles, tail = divmod(jobs, len(GR_LENGTHS))
+    words = cycles * sum(GR_LENGTHS) + sum(GR_LENGTHS[:tail])
+    require(row == (f"GCL_GR_STREAM jobs={jobs} done={jobs} kicks={jobs} wraps={jobs//512} "
+                    f"words={words} min_ns={low} max_ns={high} total_ns={total} "
+                    f"dst_crc32={GR_DST_CRC[jobs]} rc=0"),
+            "wrong GR stream accounting")
+
+
 def validate_gr(rows, step):
     info = re.fullmatch(
         r"GCL_GR_INFO engine=1 runlist=(0|[1-9][0-9]{0,2}) methods=([1-9][0-9]{0,4}) "
@@ -333,12 +356,16 @@ def validate_gr(rows, step):
             "incomplete GR context lifecycle")
     run = one(rows, "GCL_GR_RUN ", "")
     words = GR_WORDS[step]
-    sent = int(words > 0)
+    jobs = GR_JOBS.get(step, int(words > 0))
+    cursor = jobs % 512
+    release = 0x9c310086 + jobs - 1 if jobs else 0
     elapsed = int(field(run, "elapsed_ns", "0|[1-9][0-9]{0,9}"))
-    require((0 < elapsed <= 2_000_000_000 if sent else elapsed == 0) and
-            run == (f"GCL_GR_RUN words={words} put={sent} get={sent} "
-                    f"release={0x9c310086*sent:08x} checked={57344*sent} elapsed_ns={elapsed} rc=0"),
+    require((0 < elapsed <= 2_000_000_000 if jobs else elapsed == 0) and
+            run == (f"GCL_GR_RUN words={words} put={cursor} get={cursor} "
+                    f"release={release:08x} checked={57344*jobs} elapsed_ns={elapsed} rc=0"),
             "wrong GR dispatch, RELEASE0, byte count or duration")
+    if step in GR_JOBS:
+        validate_gr_stream(rows, jobs, elapsed)
     return 9 + pages
 
 
@@ -346,6 +373,8 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
     """Match the selected device, startup/teardown ordering and final readback."""
     expected = list(GR_EVENTS) if step in GR_WORDS else [
         tag for minimum, tag in CE_EVENTS if step >= minimum]
+    if step in GR_JOBS:
+        expected.append("GCL_GR_STREAM")
     if step >= 6:
         expected.extend(VM_EVENTS)
     if step >= 5:
@@ -684,7 +713,8 @@ def add_mode_args(parser):
              "ce-pair", "ce-batch", "ce-batch-wrap", "ce-split",
              "ce-cross", "ce-edges", "ce-large", "ce-scatter", "ce-striped",
              "ce-remap", "ce-rotate", "ce-tlb-wrap", "gr-info", "gr-golden", "gr-context",
-             "gr-one", "gr-127", "gr-128", "gr-129", "gr-1023", "gr-1024")
+             "gr-one", "gr-127", "gr-128", "gr-129", "gr-1023", "gr-1024",
+             "gr-reuse", "gr-stream", "gr-wrap")
     for step, name in enumerate(names, 3):
         modes.add_argument("--" + name, dest="step", action="store_const", const=step)
 

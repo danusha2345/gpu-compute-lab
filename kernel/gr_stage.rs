@@ -8,6 +8,9 @@ use crate::{
 #[path = "compute_ga10x.rs"]
 mod gpu;
 #[cfg(test)]
+#[path = "gr_stream_tests.rs"]
+mod stream_tests;
+#[cfg(test)]
 #[path = "gr_stage_tests.rs"]
 mod tests;
 
@@ -54,6 +57,7 @@ struct Job {
     tag: u32,
     extra: bool,
     context_dma: u64,
+    seq: u32,
 }
 
 // One private 2 MiB VA window. The extended layout gives the code a second
@@ -93,10 +97,17 @@ fn map(m: &mut Image, job: &Job) -> Option<()> {
 #[inline(never)]
 fn build(m: &mut Image, job: &Job) -> Result<(), i32> {
     map(m, job).ok_or(INVALID)?;
-    m.ring[0] = gpfifo::encode(WINDOW + 3 * PAGE, (gpu::PUSH_WORDS * 4) as u32, false)
-        .ok_or(INVALID)?
-        .to_le();
     m.text[..TEXT.len()].copy_from_slice(TEXT);
+    populate(m, job)
+}
+
+#[inline(never)]
+fn populate(m: &mut Image, job: &Job) -> Result<(), i32> {
+    m.signal[0] = 0;
+    m.ring[(job.seq & 511) as usize] =
+        gpfifo::encode(WINDOW + 3 * PAGE, (gpu::PUSH_WORDS * 4) as u32, false)
+            .ok_or(INVALID)?
+            .to_le();
     let launch = gpu::Launch {
         code: WINDOW + 11 * PAGE,
         constants: WINDOW + (13 + u64::from(job.extra)) * PAGE,
@@ -109,14 +120,18 @@ fn build(m: &mut Image, job: &Job) -> Result<(), i32> {
         tag: job.tag,
     };
     // The encoder writes native dwords on the target x86_64.
+    let mut push = [0; gpu::PUSH_WORDS];
     launch.encode(
-        m.push.first_chunk_mut().ok_or(INVALID)?,
+        &mut push,
         m.qmd.first_chunk_mut().ok_or(INVALID)?,
         m.cb.first_chunk_mut().ok_or(INVALID)?,
     )?;
+    if job.seq == 0 {
+        *m.push.first_chunk_mut().ok_or(INVALID)? = push;
+    }
     for (i, (src, dst)) in m.src.iter_mut().zip(&mut m.dst).enumerate() {
         let i = i as u32;
-        let x = i.wrapping_mul(0x94d0_49bb) ^ 0x81ff_23ab;
+        let x = i.wrapping_mul(0x94d0_49bb) ^ 0x81ff_23ab ^ job.seq.wrapping_mul(0x9e37_79b9);
         *src = x.to_le();
         *dst = if i < job.count {
             // Deliberately different from every expected result, even if zero.
@@ -171,7 +186,7 @@ fn mappings(m: &Image, job: &Job) -> Check {
                         ((dma + page as u64 * 4096) >> 4) | flags
                     }
                 }
-                (5, 0) => 0x0000_3080_4020_3000,
+                (5, i) if i <= job.seq as usize => 0x0000_3080_4020_3000,
                 _ => 0,
             };
             let diff = u64::from_le(raw) ^ expected;
@@ -252,7 +267,9 @@ fn descriptors(m: &Image, job: &Job) -> Check {
 fn contents(m: &Image, job: &Job, done: bool) -> Check {
     // Independent 64-bit arithmetic from lab/ga102-smoke.rs. Verify all of
     // SRC before checking DST, including the inactive words on both pages.
-    let src = |i: usize| (i as u64 * 0x94d0_49bb) as u32 ^ 0x81ff_23ab;
+    let src = |i: usize| {
+        (i as u64 * 0x94d0_49bb) as u32 ^ 0x81ff_23ab ^ (u64::from(job.seq) * 0x9e37_79b9) as u32
+    };
     check_words(8, &m.src, src)?;
     check_words(9, &m.dst, |i| {
         let x = src(i);
@@ -273,7 +290,11 @@ fn contents(m: &Image, job: &Job, done: bool) -> Check {
 
 #[inline(never)]
 fn crc32(page: &Words) -> u32 {
-    let mut crc = u32::MAX;
+    extend_crc(0, page)
+}
+
+fn extend_crc(previous: u32, page: &Words) -> u32 {
+    let mut crc = !previous;
     for &word in page {
         crc ^= u32::from_le(word);
         for _ in 0..32 {
@@ -286,6 +307,10 @@ fn crc32(page: &Words) -> u32 {
 // Pin the CUDA control vectors to independent zlib.crc32 values *after*
 // the bytewise checks. For other caller inputs there is no pinned DST CRC.
 fn reference(m: &Image, job: &Job) -> bool {
+    // Streams use a chained full-DST CRC alongside the per-word oracle.
+    if job.seq != 0 {
+        return true;
+    }
     if crc32(&m.src) != 0xcef1_3743 {
         return false;
     }
@@ -338,6 +363,94 @@ pub unsafe extern "C" fn gcl_gr_stage(
     tag: u32,
     context_dma: u64,
 ) -> i32 {
+    if mode > 3 {
+        return INVALID;
+    }
+    let job = Job {
+        dma,
+        count,
+        base,
+        tag,
+        extra: len == EXTENDED,
+        context_dma,
+        seq: 0,
+    };
+    // SAFETY: the public entry point supplies the ownership contract.
+    unsafe { process(cpu, len, mask, mode, &job) }
+}
+
+fn stream_job(dma: u64, context_dma: u64, seq: u32) -> Job {
+    Job {
+        dma,
+        count: [1, 127, 128, 129, 1023, 1024, 65, 257][(seq & 7) as usize],
+        base: 0xffff_fffeu32.wrapping_add(seq.wrapping_mul(0x1_0001)),
+        tag: 0x9c31_0086 + seq,
+        extra: true,
+        context_dma,
+        seq,
+    }
+}
+
+/// One checked launch at a time on the same GPFIFO. Modes 0, 2 and 3
+/// match gcl_gr_stage. Only seq=0 can initialize a fresh image (1).
+/// Mode 4 advances from an intact completion at seq-1. It never rewrites
+/// page tables, immutable code or push words.
+///
+/// # Safety
+/// Same allocation and ordering contract as gcl_gr_stage. The caller must
+/// observe both GP_GET and RELEASE0, then dma_rmb, before recycling a slot.
+/// No device may use changing data until the caller publishes the new PUT.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_gr_stream(
+    cpu: *mut u8,
+    len: usize,
+    dma: u64,
+    mask: u64,
+    mode: u32,
+    seq: u32,
+    context_dma: u64,
+) -> i32 {
+    if len != EXTENDED
+        || seq >= 519
+        || mode > 4
+        || (mode == 1 && seq != 0)
+        || (mode == 4 && seq == 0)
+    {
+        return INVALID;
+    }
+    let job = stream_job(dma, context_dma, seq);
+    // SAFETY: the public entry point supplies the ownership contract.
+    unsafe { process(cpu, len, mask, mode, &job) }
+}
+
+/// Chain reflected CRC-32 over verified destination pages, including tails.
+///
+/// # Safety
+/// cpu identifies the same completed, initialized extended allocation as
+/// gcl_gr_stream. The caller holds it until the digest has been returned.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_gr_digest(cpu: *const u8, len: usize, previous: u32) -> u32 {
+    let ptr = cpu.cast::<Image>();
+    if len != EXTENDED
+        || ptr.is_null()
+        || !ptr.is_aligned()
+        || cpu.addr().checked_add(len).is_none()
+    {
+        return 0;
+    }
+    // SAFETY: CPU owns the verified image after the completion barrier.
+    extend_crc(previous, unsafe { &(*ptr).dst })
+}
+
+#[inline(never)]
+unsafe fn process(cpu: *mut u8, len: usize, mask: u64, mode: u32, job: &Job) -> i32 {
+    let Job {
+        dma,
+        count,
+        tag,
+        context_dma,
+        ..
+    } = *job;
     let ptr = cpu.cast::<Image>();
     if ptr.is_null()
         || !ptr.is_aligned()
@@ -355,24 +468,28 @@ pub unsafe extern "C" fn gcl_gr_stage(
                     .checked_add(PAGE - 1)
                     .is_none_or(|end| end > mask)
                 || context_dma.wrapping_sub(dma) < len as u64))
-        || mode > 3
+        || mode > 4
         || !(1..=1024).contains(&count)
         || tag == 0
     {
         return INVALID;
     }
-    let job = Job {
-        dma,
-        count,
-        base,
-        tag,
-        extra: len == EXTENDED,
-        context_dma,
-    };
+
     if mode == 1 {
         // SAFETY: zero every byte before creating references to the image.
         unsafe { cpu.write_bytes(0, len) };
-        if let Err(rc) = build(unsafe { &mut *ptr }, &job) {
+        if let Err(rc) = build(unsafe { &mut *ptr }, job) {
+            return rc;
+        }
+    } else if mode == 4 {
+        let prev = stream_job(dma, context_dma, job.seq - 1);
+        // SAFETY: ownership of all 14 pages returned to the host before entry.
+        let m = unsafe { &mut *ptr };
+        let page = unsafe { &*cpu.add(LEN).cast::<Words>() };
+        if verify(m, &prev, Some(page), true).is_err() || !reference(m, &prev) {
+            return MISMATCH;
+        }
+        if let Err(rc) = populate(m, job) {
             return rc;
         }
     }
@@ -384,11 +501,11 @@ pub unsafe extern "C" fn gcl_gr_stage(
     } else {
         None
     };
-    match verify(m, &job, extra, mode >= 2) {
+    match verify(m, job, extra, matches!(mode, 2 | 3)) {
         Err(offset) if mode == 3 => offset,
         Ok(()) if mode == 3 => -1,
         Err(_) => MISMATCH,
-        Ok(()) if mode == 2 && !reference(m, &job) => MISMATCH,
+        Ok(()) if mode == 2 && !reference(m, job) => MISMATCH,
         Ok(()) => 0,
     }
 }

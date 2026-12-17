@@ -27,6 +27,7 @@
 #define CH_LEN (CH_PAGES * PG)
 #define GCL_GR_LEN (13U * PG)
 #define GCL_GR_FIRST 33U
+#define GCL_GR_REPEAT 42U
 #define GCL_GR_TABLES (257U * PG)
 #define GCL_GR_GOLD (261U * PG)
 #define GCL_GR_IMAGE (14U * PG)
@@ -582,7 +583,8 @@ struct gcl_live {
         void *cpu;
         dma_addr_t dma;
         bool sealed;
-        u64 pa, bytes, elapsed;
+        u64 pa, bytes, elapsed, minimum, maximum, total;
+        u32 seq, done, kicks, wraps, payload, digest;
         u32 sizes[8], mapped, words, freed, release, checked;
         bool backed, restored, enabled, disabled;
         u8 *saved;
@@ -691,6 +693,8 @@ extern int gcl_ce_advance(u8 *, size_t, u64, u64, u32, u64, u32, u32, u32);
 
 extern int gcl_ce_tlb_plan(u64, u64, u32, u32, u32, u64 *);
 extern int gcl_gr_stage(u8 *, size_t, u64, u64, u32, u32, u32, u32, u64);
+extern int gcl_gr_stream(u8 *, size_t, u64, u64, u32, u32, u64);
+extern u32 gcl_gr_digest(const u8 *, size_t, u32);
 extern int gcl_gr_pdb(u64 *, size_t, u64, u64, const u32 *);
 extern int gcl_gr_tables(u8 *, size_t, u64, u64, const u32 *, u32);
 extern int gcl_ce_batch(u8 *, size_t, u64, u64, u32, u64, u32, u32, u32, u32, u8 *, u32);
@@ -719,7 +723,7 @@ static const struct gcl_ce_profile gcl_ce_profiles[] = {
     [30] = { 4, 2, 2, 32768, 8192, 8192 },
     [31] = { 16, 2, 2, 131072, 8192, 8192 },
     [32] = { 1040, 2, 2, 8519680, 8192, 8192 },
-    [33 ... 41] = { 0, 1, 1 }, /* GR does not use a CE job profile. */
+    [33 ... 44] = { 0, 1, 1 }, /* GR does not use a CE job profile. */
 };
 
 static const struct gcl_ce_profile *gcl_profile(u32 step)
@@ -785,10 +789,36 @@ static int gcl_gr_check(struct gcl_port *port, bool prepare)
 
 /* This root is distinct from the unpublished CE-side GR draft. A
  * previously unmapped PDE1 slot references the context allocation. */
+struct gcl_gr_profile {
+    u32 jobs, words, digest;
+};
+
+static const struct gcl_gr_profile *gcl_gr_profile(u32 step)
+{
+    static const struct gcl_gr_profile profiles[] = {
+        { 2, 128, 0xc77818e8U },
+        { 16, 5508, 0xa7d30154U },
+        { 519, 178753, 0xce2a3de1U },
+    };
+    u32 index = step - GCL_GR_REPEAT;
+
+    return index < ARRAY_SIZE(profiles) ? &profiles[index] : NULL;
+}
+
+static u32 gcl_gr_words(u32 seq)
+{
+    static const u32 lengths[] = { 1, 127, 128, 129, 1023, 1024, 65, 257 };
+
+    return lengths[seq % ARRAY_SIZE(lengths)];
+}
+
 static int gcl_gr_image(struct gcl_port *port, u32 mode)
 {
     struct gcl_live *run = port->run;
 
+    if (run->step >= GCL_GR_REPEAT)
+        return gcl_gr_stream(run->image, run->image_len, run->image_dma, port->stage->mask,
+                             mode, run->gr.seq, run->gr.dma);
     return gcl_gr_stage(run->image, run->image_len, run->image_dma, port->stage->mask,
                         mode, run->gr.words ?: 1, 0xfffffffeU, GCL_GR_TAG, run->gr.dma);
 }
@@ -798,17 +828,24 @@ static int gcl_gr_validate(struct gcl_port *port, bool prepare)
     struct gcl_live *run = port->run;
     static const u32 counts[] = { 0, 0, 0, 1, 127, 128, 129, 1023, 1024 };
     u32 index = run->step - GCL_GR_FIRST;
+    const struct gcl_gr_profile *p = gcl_gr_profile(run->step);
+    u32 words;
     int rc;
 
-    if (!run->gr.cpu || !run->gr.dma || index >= ARRAY_SIZE(counts))
+    if (!run->gr.cpu || !run->gr.dma || (!p && index >= ARRAY_SIZE(counts)))
         return -EINVAL;
+    if (p && ((run->fenced && run->gr.done != p->jobs) ||
+              (!run->fenced && (run->submitted || run->gr.done)) ||
+              run->gr.seq != (run->fenced ? p->jobs - 1 : 0)))
+        return -ESTALE;
+    words = p ? gcl_gr_words(run->gr.seq) : counts[index];
     if (prepare) {
         if (run->gr.sealed || run->gr.pa)
             return -ESTALE;
-        run->gr.words = counts[index];
+        run->gr.words = words;
         memset(run->gr.cpu, 0, GCL_GR_TABLES);
     }
-    if (run->gr.words != counts[index])
+    if (run->gr.words != words)
         return -ESTALE;
     rc = gcl_gr_image(port, prepare ? 1 : run->fenced ? 2 : 0);
     if (rc)
@@ -1500,11 +1537,97 @@ lost:
     return -EIO;
 }
 
+/* One in-flight entry. Fetch progress alone cannot return ownership of
+ * CB0, QMD, inputs or output to the host. Pair it with a unique RELEASE0. */
+static int gcl_gr_one(struct gcl_port *port, void __iomem *userd, u32 selector,
+                      u32 runlist, u32 seq, u64 deadline)
+{
+    struct gcl_live *r = port->run;
+    void __iomem *bar = port->bar;
+    const __le32 *sem = (const __le32 *)(r->image + GCL_FENCE_OFFSET);
+    u32 cursor = seq % GCL_RING_ENTRIES, next = (seq + 1) % GCL_RING_ENTRIES;
+    u32 tag = GCL_GR_TAG + seq;
+    u64 start;
+    int rc;
+
+    if (!gcl_seq_owned(port) || readl(bar + GCL_WINDOW) != selector ||
+        readl(bar) != r->boot0 || r->gr.done != seq || r->gr.kicks != seq ||
+        r->put != cursor || r->get != cursor ||
+        readl(userd + GCL_GP_PUT) != cursor || readl(userd + GCL_GP_GET) != cursor)
+        return -ESTALE;
+    if (seq) {
+        if (r->gr.release != tag - 1 || le32_to_cpu(READ_ONCE(*sem)) != tag - 1)
+            return -ESTALE;
+        dma_rmb();
+        r->gr.seq = seq;
+        r->gr.words = gcl_gr_words(seq);
+        rc = gcl_gr_image(port, 4);
+        if (rc)
+            return rc;
+    }
+    if (READ_ONCE(*sem))
+        return -ESTALE;
+    start = ktime_get_ns();
+    if (start >= deadline)
+        return -ETIMEDOUT;
+    r->submitted = true;
+    dma_wmb();
+    writel(next, userd + GCL_GP_PUT);
+    if (gcl_pramin_flush(port)) {
+        r->ap.lost = true;
+        return -EIO;
+    }
+    r->put = readl(userd + GCL_GP_PUT);
+    if (r->put != next || readl(bar + GCL_WINDOW) != selector || readl(bar) != r->boot0)
+        return -EIO;
+    wmb();
+    writel(runlist << 16, bar + GCL_DOORBELL);
+    r->gr.kicks++;
+    do {
+        r->gr.release = le32_to_cpu(READ_ONCE(*sem));
+        r->get = readl(userd + GCL_GP_GET);
+        if ((r->get != cursor && r->get != next) || (r->gr.release && r->gr.release != tag))
+            return -EBADMSG;
+        if (r->gr.release == tag && r->get == next) {
+            u64 end, ns;
+
+            dma_rmb();
+            end = ktime_get_ns();
+            if (end > deadline || end <= start)
+                return -ETIMEDOUT;
+            if (readl(userd + GCL_GP_PUT) != next || readl(bar + GCL_WINDOW) != selector)
+                return -ESTALE;
+            rc = gcl_gr_image(port, 2);
+            if (rc) {
+                dev_err(&port->p->dev, "GCL_GR_MISMATCH seq=%u byte=%d rc=%d\n",
+                        seq, gcl_gr_image(port, 3), rc);
+                return rc;
+            }
+            if (r->step >= GCL_GR_REPEAT)
+                r->gr.digest = gcl_gr_digest(r->image, r->image_len, r->gr.digest);
+            ns = end - start;
+            if (!seq || ns < r->gr.minimum)
+                r->gr.minimum = ns;
+            r->gr.maximum = max(r->gr.maximum, ns);
+            r->gr.elapsed += ns;
+            r->gr.checked += GCL_GR_IMAGE;
+            r->gr.payload += r->gr.words;
+            r->gr.wraps += next == 0;
+            r->gr.done++;
+            return 0;
+        }
+        gcl_engine_wait(10);
+    } while (ktime_get_ns() < deadline);
+    return -ETIMEDOUT;
+}
+
 static int gcl_gr_launch(struct gcl_port *port, u32 runlist)
 {
     struct gcl_live *r = port->run;
     void __iomem *bar = port->bar;
     const __le32 *sem = (const __le32 *)(r->image + GCL_FENCE_OFFSET);
+    const struct gcl_gr_profile *p = gcl_gr_profile(r->step);
+    u32 seq, jobs = p ? p->jobs : 1;
     u64 pa = r->ap.addr[1], start, deadline;
     u32 selector = (pa & ~(u64)(SZ_1M - 1)) >> 16;
     void __iomem *userd = bar + GCL_APERTURE + (pa & (SZ_1M - 1));
@@ -1530,43 +1653,25 @@ static int gcl_gr_launch(struct gcl_port *port, u32 runlist)
     }
     start = ktime_get_ns();
     deadline = start + 2ULL * NSEC_PER_SEC;
-    r->submitted = true;
-    dma_wmb();
-    writel(1, userd + GCL_GP_PUT);
-    if (gcl_pramin_flush(port))
-        goto lost;
-    r->put = readl(userd + GCL_GP_PUT);
-    if (r->put != 1 || readl(bar + GCL_WINDOW) != selector || readl(bar) != r->boot0)
+    for (seq = 0; seq < jobs; seq++) {
+        rc = gcl_gr_one(port, userd, selector, runlist, seq, deadline);
+        if (rc) {
+            dev_err(&port->p->dev, "GCL_GR_ABORT seq=%u put=%u get=%u release=%08x rc=%d\n",
+                    seq, r->put, r->get, r->gr.release, rc);
+            if (r->ap.lost)
+                goto lost;
+            goto out;
+        }
+    }
+    r->gr.total = ktime_get_ns() - start;
+    if (r->gr.total > 2ULL * NSEC_PER_SEC || r->gr.total < r->gr.elapsed ||
+        r->gr.done != jobs || r->gr.kicks != jobs || r->gr.wraps != jobs / GCL_RING_ENTRIES ||
+        (p && (p->words != r->gr.payload || p->digest != r->gr.digest))) {
+        rc = -EIO;
         goto out;
-    wmb();
-    writel(runlist << 16, bar + GCL_DOORBELL);
-    rc = -ETIMEDOUT;
-    do {
-        r->gr.release = le32_to_cpu(READ_ONCE(*sem));
-        r->get = readl(userd + GCL_GP_GET);
-        if (r->get > 1 || (r->gr.release && r->gr.release != GCL_GR_TAG)) {
-            rc = -EBADMSG;
-            break;
-        }
-        if (r->gr.release == GCL_GR_TAG && r->get == 1) {
-            dma_rmb();
-            r->gr.elapsed = ktime_get_ns() - start;
-            if (readl(userd + GCL_GP_PUT) != 1 || !r->gr.elapsed ||
-                r->gr.elapsed > 2ULL * NSEC_PER_SEC || readl(bar + GCL_WINDOW) != selector)
-                break;
-            r->fenced = true;
-            rc = gcl_gr_image(port, 2);
-            if (rc) {
-                int offset = gcl_gr_image(port, 3);
+    }
+    r->fenced = true;
 
-                dev_err(&port->p->dev, "GCL_GR_MISMATCH byte=%d rc=%d\n", offset, rc);
-            } else {
-                r->gr.checked = GCL_GR_IMAGE;
-            }
-            break;
-        }
-        gcl_engine_wait(10);
-    } while (ktime_get_ns() < deadline);
 out:
     if (readl(bar + GCL_WINDOW) != selector || readl(bar) != r->boot0)
         goto lost;
@@ -1981,6 +2086,10 @@ static int gcl_vm_verify(struct gcl_port *port)
     if (run->step >= GCL_GR_FIRST) {
         u32 golden = run->step >= 34, compute = run->step >= 35;
         u32 submit = run->step >= 36;
+        const struct gcl_gr_profile *p = gcl_gr_profile(run->step);
+        u32 jobs = p ? p->jobs : submit;
+        u32 cursor = jobs % GCL_RING_ENTRIES;
+        u32 release = jobs ? GCL_GR_TAG + jobs - 1 : 0;
         expected = 17 + 8 * golden + 8 * compute;
         mapped = 9 + run->gr.mapped;
         if (!rc && (gcl_method_check(port) || run->method_bytes != t[16] || t[33] != PG ||
@@ -1988,14 +2097,20 @@ static int gcl_vm_verify(struct gcl_port *port)
                     !run->gr.restored || run->gr.freed != golden + compute ||
                     run->gr.enabled != compute || run->gr.disabled != compute ||
                     run->visited != compute || run->submitted != submit || run->fenced != submit ||
-                    run->put != submit || run->get != submit || run->gr.release != submit * GCL_GR_TAG ||
-                    run->gr.checked != submit * GCL_GR_IMAGE || !!run->gr.elapsed != submit))
+                    run->put != cursor || run->get != cursor || run->gr.release != release ||
+                    run->gr.done != jobs || run->gr.kicks != jobs || run->gr.wraps != jobs / GCL_RING_ENTRIES ||
+                    (p && (run->gr.payload != p->words || run->gr.digest != p->digest)) ||
+                    run->gr.checked != jobs * GCL_GR_IMAGE || !!run->gr.elapsed != submit))
             rc = -EIO;
         dev_info(&port->p->dev, "GCL_GR_CONTEXT golden=%u compute=%u enabled=%u disabled=%u freed=%u restored=%u rc=%d\n",
                  !!run->gr.freed, run->gr.freed == 2, run->gr.enabled, run->gr.disabled,
                  run->gr.freed, run->gr.restored, rc);
         dev_info(&port->p->dev, "GCL_GR_RUN words=%u put=%u get=%u release=%08x checked=%u elapsed_ns=%llu rc=%d\n",
                  run->gr.words, run->put, run->get, run->gr.release, run->gr.checked, run->gr.elapsed, rc);
+        if (p)
+            dev_info(&port->p->dev, "GCL_GR_STREAM jobs=%u done=%u kicks=%u wraps=%u words=%u min_ns=%llu max_ns=%llu total_ns=%llu dst_crc32=%08x rc=%d\n",
+                     p->jobs, run->gr.done, run->gr.kicks, run->gr.wraps, run->gr.payload,
+                     run->gr.minimum, run->gr.maximum, run->gr.total, run->gr.digest, rc);
         goto root_ack;
     }
     if (run->step >= 10) {

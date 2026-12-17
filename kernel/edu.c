@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // EDU PCI transport. Only registered on the isolated lab bus by explicit opt-in.
-#include <linux/completion.h>
+#include <linux/wait.h>
 #include <linux/dma-mapping.h>
 #include <linux/fs.h>
 #include <linux/firmware.h>
@@ -61,7 +61,7 @@ struct edu_device {
     void __iomem *bar;
     struct edu_buffer tx, rx;
     struct mutex lock;
-    struct completion done;
+    wait_queue_head_t done;
     atomic_t irqs;
     u64 issued, verified;
     int status;
@@ -79,17 +79,31 @@ struct edu_file {
     } reply;
 };
 
+extern int gcl_gr_irq_route(u32, u64, u64);
+extern int gcl_gr_irq_changed(u64, u64, u64, u64);
+
+/* EDU has one IRQ binding per probe. free_irq drains that binding before
+ * the device is freed. The hardware RUN bit and exact count remain mandatory. */
+static bool edu_wait_irq(struct edu_device *d)
+{
+    u64 before = d->issued - 1;
+
+    return wait_event_timeout(d->done,
+            gcl_gr_irq_changed(1, before, 1, (u32)atomic_read(&d->irqs)),
+            msecs_to_jiffies(1500)) > 0;
+}
+
 static irqreturn_t edu_irq(int irq, void *data)
 {
     struct edu_device *d = data;
     u32 bits = readl(d->bar + 0x24);
 
-    if (!(bits & IRQ_DMA))
+    if (bits == U32_MAX || gcl_gr_irq_route(!!(bits & IRQ_DMA), 1, 1) != 2)
         return IRQ_NONE;
     writel(IRQ_DMA, d->bar + 0x64);
     readl(d->bar + 0x24);
     atomic_inc(&d->irqs);
-    complete(&d->done);
+    wake_up(&d->done);
     return IRQ_HANDLED;
 }
 
@@ -99,7 +113,8 @@ int gcl_edu_transfer(void *ctx, u64 src, u64 dst, u64 bytes, u32 cmd)
 
     if (readl(d->bar + RUN) & 1)
         return -EIO;
-    reinit_completion(&d->done);
+    if (d->issued >= INT_MAX || (u64)atomic_read(&d->irqs) != d->issued)
+        return -EIO;
     writeq(src, d->bar + 0x80);
     writeq(dst, d->bar + 0x88);
     writeq(bytes, d->bar + 0x90);
@@ -107,7 +122,7 @@ int gcl_edu_transfer(void *ctx, u64 src, u64 dst, u64 bytes, u32 cmd)
     dma_wmb();
     writel(cmd, d->bar + RUN);
     readl(d->bar + RUN);
-    if (edu_timeout || d->lost_wait || !wait_for_completion_timeout(&d->done, msecs_to_jiffies(1500)))
+    if (edu_timeout || d->lost_wait || !edu_wait_irq(d))
         return -ETIMEDOUT;
     if ((readl(d->bar + RUN) & 1) || (u64)atomic_read(&d->irqs) != d->issued)
         return -EIO;
@@ -677,7 +692,7 @@ int gcl_boot_drain(void *ctx)
     if (readl_poll_timeout(d->bar + RUN, cmd, !(cmd & 1), 500, 2000000))
         goto retain;
     if (atomic_read(&d->irqs) != d->issued &&
-        !wait_for_completion_timeout(&d->done, msecs_to_jiffies(1500)))
+        !edu_wait_irq(d))
         goto retain;
     synchronize_irq(pci_irq_vector(s->pdev, 0));
     if ((readl(d->bar + RUN) & 1) || atomic_read(&d->irqs) != d->issued)
@@ -965,7 +980,7 @@ static int edu_probe(struct pci_dev *p, const struct pci_device_id *id)
         return -ENOMEM;
     mutex_init(&d->lock);
     kref_init(&d->refs);
-    init_completion(&d->done);
+    init_waitqueue_head(&d->done);
     d->bar = pcim_iomap_table(p)[0];
     rc = -ENODEV;
     if (readl(d->bar) != 0x010000ed || (readl(d->bar + RUN) & 1))

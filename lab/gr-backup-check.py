@@ -63,10 +63,12 @@ def check_series(logs, digest, read=Path.read_bytes):
 
     for log in logs:
         require(log.parent.resolve() == directory and
-                re.fullmatch(r"native(?:35|37|38|39|40|41|42|43)-[A-Za-z0-9_-]+\.log", log.name),
-                f"expected native35, native37, native38, native39, native40, native41, native42 or native43 service logs from one directory: {log}")
+                re.fullmatch(r"native(?:35|37|38|39|40|41|42|43|44)-[A-Za-z0-9_-]+\.log", log.name),
+                f"expected native35, native37, native38, native39, native40, native41, native42, native43 or native44 service logs from one directory: {log}")
         service = data(log).decode("utf-8")
         kernel = data(log.with_suffix(".kernel.log")).decode("utf-8")
+        if log.name.startswith("native44-"):
+            require(kernel.count("GCL_GR_TLB ") == 1, "missing or duplicated GR invalidate")
         snapshot(log.with_suffix(".mem.log"))
         try:
             pci, step, size, fingerprint = check_run(service, kernel, digest)

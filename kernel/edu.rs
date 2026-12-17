@@ -2,6 +2,10 @@
 //! Single-flight PCI driver for the EDU function on the diskless lab bus.
 //! Only DMA addresses supplied by the kernel enter the transfer plan.
 
+#[cfg(not(test))]
+#[path = "irq_wake.rs"]
+mod wake;
+
 const PUT: u64 = u64::from_le_bytes(*b"GCL4PUT\0");
 const ACK: u64 = u64::from_le_bytes(*b"GCL4ACK\0");
 const LOCAL: u64 = 0x40000;

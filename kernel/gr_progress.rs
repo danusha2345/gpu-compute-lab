@@ -3,6 +3,9 @@
 //! The GPU may acknowledge entries in any order. Never infer completion
 //! of an earlier dispatch from the final slot's release.
 
+#[path = "gr_irq.rs"]
+mod irq;
+
 const RING: u32 = 512;
 const TAG: u32 = 0x9c31_0086;
 const INVALID: i32 = -22;

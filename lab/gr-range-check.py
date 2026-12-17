@@ -78,7 +78,31 @@ def self_test():
                 negatives += 1
                 continue
             raise AssertionError("incorrect range accepted")
-    print(f"PASS synthetic GR range jobs=1,512,4096 negative={negatives}")
+    # The new captures must prove a private, aligned, non-overlapping SYS root.
+    proof = (marker + "GCL_GR_TLB scope=sys issued=1 idle=1 image=0x00000000f2700000 "
+             "context=0x00000000f2400000 root=0x00000000fa319000 "
+             "flush=0x00000000fd7ee000 methods=0x00000000ff150000\n")
+    log = Path.cwd() / "native44-r1-1031a.log"
+    key = log.with_suffix(".kernel.log")
+    valid = kernel.replace(marker + "GCL_SEQ_END ", proof + marker + "GCL_SEQ_END ")
+    files = {log: service.encode(), key: valid.encode(), log.parent / "pre.log": b"ok\n",
+             log.with_suffix(".post"): b"ok\n", log.parent / "memory.log": b"allocations_4608=0\n",
+             log.with_suffix(".mem.log"): b"allocations_4608=0\n"}
+    check(log, digest, 1031, pci, files.__getitem__)
+    for bad in (kernel, kernel + proof, valid.replace(proof, proof * 2),
+                valid.replace("idle=1 image=", "idle=0 image="),
+                valid.replace("scope=sys", "scope=all"),
+                valid.replace("f2400000", "f2400001"),
+                valid.replace("fa319000", "f2500000"),
+                valid.replace("00000000ff150000", "00007ffffffff000"),
+                valid.replace(proof, proof.replace(pci, "0000:01:00.0"))):
+        try:
+            check(log, digest, 1031, pci, {**files, key: bad.encode()}.__getitem__)
+        except ValueError:
+            negatives += 1
+            continue
+        raise AssertionError("incorrect GR TLB evidence accepted")
+    print(f"PASS synthetic GR range jobs=1,512,4096 tlb=1031 negative={negatives}")
 
 
 def main():

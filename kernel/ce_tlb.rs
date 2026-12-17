@@ -38,9 +38,34 @@ fn plan(dma: u64, old: u64, step: u32, done: u32, ack: u32) -> Option<[u64; 4]> 
     let next = mmu::pte(frame(group + 1), Sys, ReadWrite, false)?;
     // The aligned PDB number starts at bit 4. SYS aperture is bit 1.
     // Upper address bits must not be discarded on high IOVAs.
+    let [lo, hi, cmd] = sys_invalidate(dma, 17)?;
+    Some([next, lo, hi, cmd])
+}
+
+fn sys_invalidate(dma: u64, pages: u64) -> Option<[u64; 3]> {
+    if dma == 0
+        || !dma.is_multiple_of(PAGE)
+        || dma > (1u64 << 47).checked_sub(pages.checked_mul(PAGE)?)?
+    {
+        return None;
+    }
     let number = dma >> 12;
-    let lo = ((number & 0x0fff_ffff) << 4) | 2;
-    Some([next, lo, number >> 28, CMD])
+    Some([((number & 0x0fff_ffff) << 4) | 2, number >> 28, CMD])
+}
+
+/// # Safety
+/// Caller owns three aligned, writable u64 words. This profile uses a
+/// 43-page image with the actual SYS PDB at page zero.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_gr_tlb_plan(dma: u64, bytes: usize, out: *mut u64) -> i32 {
+    if out.is_null() || !out.is_aligned() || bytes != 43 * PAGE as usize {
+        return -22;
+    }
+    let Some(words) = sys_invalidate(dma, 43) else {
+        return -22;
+    };
+    unsafe { out.cast::<[u64; 3]>().write(words) };
+    0
 }
 
 /// # Safety
@@ -69,6 +94,30 @@ pub unsafe extern "C" fn gcl_ce_tlb_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gr_private_pdb_has_exact_extent_and_preserves_high_bits() {
+        let bytes = 43 * PAGE as usize;
+        let last = (1 << 47) - 43 * PAGE;
+        for dma in [PAGE, 0xffff_fff000, 1 << 40, last] {
+            let mut out = [0; 3];
+            assert_eq!(unsafe { gcl_gr_tlb_plan(dma, bytes, out.as_mut_ptr()) }, 0);
+            let [lo, hi, cmd] = out;
+            assert_eq!((hi << 40) | ((lo & !15) << 8), dma);
+            assert_eq!((lo & 15, cmd), (2, 0x80000001));
+        }
+        for (dma, len) in [
+            (0, bytes),
+            (1, bytes),
+            (last + PAGE, bytes),
+            (PAGE, bytes - 1),
+            (PAGE, bytes + 1),
+        ] {
+            let mut out = [9; 3];
+            assert_eq!(unsafe { gcl_gr_tlb_plan(dma, len, out.as_mut_ptr()) }, -22);
+            assert_eq!(out, [9; 3]);
+        }
+    }
+
     fn leaf(dma: u64, page: u64) -> u64 {
         0x0600_0000_0000_008d | ((dma + page * PAGE) >> 4)
     }

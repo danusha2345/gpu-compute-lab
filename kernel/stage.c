@@ -1368,6 +1368,8 @@ int gcl_vm_root(struct gcl_port *port, u64 *out)
 #define GCL_WINDOW 0x001700
 #define GCL_APERTURE 0x700000
 #define GCL_PFLUSH 0x070000
+#define GCL_FLUSH_LO 0x100c10
+#define GCL_FLUSH_HI 0x100c40
 
 static int gcl_method_check(struct gcl_port *port)
 {
@@ -2064,6 +2066,9 @@ static u64 gcl_task_ns(struct perf_event *clock)
     return perf_event_read_value(clock, &enabled, &running);
 }
 
+extern int gcl_gr_tlb_plan(u64, size_t, u64 *);
+static int gcl_gr_invalidate(struct gcl_port *port, u32 selector);
+
 static int gcl_gr_launch(struct gcl_port *port, u32 runlist, struct perf_event *clock)
 {
     struct gcl_live *r = port->run;
@@ -2113,6 +2118,13 @@ static int gcl_gr_launch(struct gcl_port *port, u32 runlist, struct perf_event *
             rc = 0;
         goto out;
     }
+    if (r->step >= GCL_WAIT_BUSY) {
+        rc = gcl_gr_invalidate(port, selector);
+        if (rc)
+            return rc;
+        if (readl(userd + GCL_GP_PUT) || readl(userd + GCL_GP_GET) || READ_ONCE(*sem))
+            return -ESTALE;
+    }
     start = ktime_get_ns();
     if (clock)
         cpu_start = gcl_task_ns(clock);
@@ -2120,6 +2132,13 @@ static int gcl_gr_launch(struct gcl_port *port, u32 runlist, struct perf_event *
     for (seq = 0; seq < jobs; seq += depth) {
         rc = gcl_gr_group(port, userd, selector, runlist, seq, deadline);
         if (rc) {
+            if (r->step >= GCL_WAIT_BUSY) {
+                u32 lane;
+
+                for (lane = 0; lane < min_t(u32, depth, jobs - seq); lane++)
+                    dev_err(&port->p->dev, "GCL_GR_LANE seq=%u lane=%u value=%08x expected=%08x\n",
+                            seq, lane, gcl_gr_signal(r, lane), GCL_GR_TAG + seq + lane);
+            }
             dev_err(&port->p->dev, "GCL_GR_ABORT seq=%u put=%u get=%u release=%08x rc=%d\n",
                     seq, r->put, r->get, r->gr.release, rc);
             if (r->ap.lost)
@@ -2295,6 +2314,50 @@ static int gcl_tlb_idle(struct gcl_port *port, u64 deadline)
         gcl_engine_wait(10);
     } while (ktime_get_ns() < deadline);
     return -ETIMEDOUT;
+}
+
+/* After promotion, before the first PUT. The client PDB passed to GSP
+ * is the first page of image_dma. Never target the bootstrap root or
+ * invalidate unrelated address spaces. */
+static int gcl_gr_invalidate(struct gcl_port *port, u32 selector)
+{
+    struct gcl_live *r = port->run;
+    void __iomem *bar = port->bar;
+    u64 plan[3], deadline = ktime_get_ns() + 2ULL * NSEC_PER_SEC;
+    int rc;
+
+    lockdep_assert_held(&port->stage->lock);
+    if (!port->installed || !r->ap.active || r->ap.lost || r->submitted ||
+        !r->gr.enabled || !gcl_seq_owned(port) || readl(bar + GCL_WINDOW) != selector)
+        return -ESTALE;
+    if (readl(bar + GCL_FLUSH_HI) != port->flush_dma >> 40 ||
+        readl(bar + GCL_FLUSH_LO) != (u32)(port->flush_dma >> 8) ||
+        gcl_method_check(port))
+        return -ESTALE;
+    rc = gcl_gr_tlb_plan(r->image_dma, r->image_len, plan);
+    if (rc || plan[2] != (BIT(31) | BIT(0)) || (plan[0] & 15) != 2 ||
+        ((plan[1] << 40) | ((plan[0] & ~15ULL) << 8)) != r->image_dma)
+        return rc ?: -EINVAL;
+    rc = gcl_tlb_idle(port, deadline);
+    if (rc || ktime_get_ns() >= deadline)
+        return rc ?: -ETIMEDOUT;
+    dma_wmb();
+    writel((u32)plan[0], bar + GCL_INV_PDB);
+    writel((u32)plan[1], bar + GCL_INV_UPPER);
+    if (readl(bar + GCL_INV_PDB) != plan[0] || readl(bar + GCL_INV_UPPER) != plan[1] ||
+        readl(bar) != r->boot0 || !gcl_seq_owned(port))
+        return -EIO;
+    writel((u32)plan[2], bar + GCL_INV_CMD);
+    rc = gcl_tlb_idle(port, deadline);
+    if (rc || ktime_get_ns() >= deadline)
+        return rc ?: -ETIMEDOUT;
+    dma_rmb();
+    if (readl(bar + GCL_WINDOW) != selector || gcl_vm_check(port, false))
+        return -ESTALE;
+    dev_info(&port->p->dev,
+             "GCL_GR_TLB scope=sys issued=1 idle=1 image=%pad context=%pad root=%pad flush=%pad methods=%pad\n",
+             &r->image_dma, &r->gr.dma, &r->root_dma, &port->flush_dma, &r->method_dma);
+    return 0;
 }
 
 /* Called only after both fences of every entry and the complete readback
@@ -3015,8 +3078,7 @@ static int gcl_live_cycle(struct gcl_port *port)
 /* GA102 PFB sysmem flush target. A previous driver's IOVA may not
  * belong to this device any more. Keep a separate zero page from
  * before the first Falcon reset through the last DMA drain. */
-#define GCL_FLUSH_LO 0x100c10
-#define GCL_FLUSH_HI 0x100c40
+
 
 static int gcl_flush_bind(struct gcl_port *port, struct iommu_domain *domain)
 {

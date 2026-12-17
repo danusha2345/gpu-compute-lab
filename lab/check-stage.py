@@ -495,6 +495,23 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
             event = re.search(fr"\bgcl_pci ({BDF}): (GCL_.*)$", line)
             require(event and event[1] == addr, "unexpected GSP device")
             rows.append(event[2])
+    if rows and rows[0].startswith("GCL_GR_TLB "):
+        tlb = rows.pop(0)
+        require(step in GR_WAIT and kernel.count("GCL_GR_TLB") == 1 and
+                0 <= kernel.find("GCL_DMA_CHECK ") < kernel.index(tlb) < kernel.find("GCL_SEQ_END "),
+                "wrong GR invalidate order")
+        word = r"(0x[0-9a-f]{16})"
+        match = re.fullmatch("GCL_GR_TLB scope=sys issued=1 idle=1 " +
+                             " ".join(key + "=" + word for key in
+                                      ("image", "context", "root", "flush", "methods")), tlb)
+        require(match, "bad GR invalidate evidence")
+        spans = []
+        for address, pages in zip(match.groups(), (43, 257, 1, 1, 5)):
+            base = int(address, 16)
+            end = base + pages * 4096
+            require(base and not base % 4096 and end <= 1 << 47 and
+                    all(end <= lo or base >= hi for lo, hi in spans), "invalid GR DMA ranges")
+            spans.append((base, end))
     require([row.partition(" ")[0] for row in rows] == expected, "incomplete GSP lifecycle")
     if step < 4:
         return

@@ -38,6 +38,14 @@ struct ProgramImage {
 
 const _: () = assert!(size_of::<ProgramImage>() == PROGRAM_LEN);
 
+type Pair = [Words; 2];
+
+enum Data<'a> {
+    Sys,
+    Local(u64),
+    Chain(u64, Option<&'a Pair>),
+}
+
 #[derive(Clone, Copy)]
 enum Program<'a> {
     Client(&'a [u8]),
@@ -119,14 +127,18 @@ fn prepare(image: &mut ProgramImage, job: &Job, p: Program<'_>) -> Result<(), i3
         m.cb[0x17c / 4] = ((OPS >> 32) as u32).to_le();
         m.qmd[20] = ((u32::from_le(m.qmd[20]) & !0xff00) | (23 << 8)).to_le();
     } else {
-        // One outstanding launch. Keep the same input and launch shape.
-        // Only the release payload and the next GPFIFO slot change.
+        // One outstanding launch. Reuse the mapped pages and launch shape.
         m.ring[(job.seq & 511) as usize] =
             gpfifo::encode(WINDOW + 3 * PAGE, (gpu::PUSH_WORDS * 4) as u32, false)
                 .ok_or(INVALID)?
                 .to_le();
         m.signal[0] = 0;
         m.qmd[26] = job.tag.to_le();
+        if job.chain {
+            // Both addresses have the same high word. The old pair was
+            // checked against the preceding sequence before this swap.
+            m.cb.swap(88, 90);
+        }
         image.ops.fill(0);
     }
     for (pc, op) in image
@@ -138,6 +150,9 @@ fn prepare(image: &mut ProgramImage, job: &Job, p: Program<'_>) -> Result<(), i3
         .enumerate()
     {
         *op = p.instruction(pc);
+    }
+    if job.chain && job.seq != 0 {
+        return Ok(());
     }
     for (i, (&x, y)) in m.src.iter().zip(&mut m.dst).enumerate() {
         let x = u32::from_le(x);
@@ -197,8 +212,7 @@ fn source(i: usize) -> u32 {
 fn check_head(image: &ProgramImage, job: &Job, done: bool) -> Check {
     let m = &image.m;
     mappings_for(m, job, true)?;
-    commands(m, job, done)?;
-    check_words(8, &m.src, source)
+    commands(m, job, done)
 }
 
 fn check_descriptors(image: &ProgramImage, job: &Job) -> Check {
@@ -212,30 +226,54 @@ fn check_descriptors(image: &ProgramImage, job: &Job) -> Check {
     check_words(13, &image.prefetch, |_| 0)
 }
 
-#[inline(never)]
-fn check(image: &ProgramImage, job: &Job, p: Program<'_>, done: bool) -> Check {
-    let m = &image.m;
-    check_head(image, job, done)?;
-    for (i, &got) in m.dst.iter().enumerate() {
+fn check_mirrors(m: &Image, job: &Job, p: Program<'_>, done: bool) -> Check {
+    check_words(8, &m.src, source)?;
+    // After launch zero the active B mirror has no input role. Its initial
+    // program is no longer available. Both tails stay fixed until readback.
+    let start = if job.chain && job.seq != 0 {
+        COUNT as usize
+    } else {
+        0
+    };
+    for (i, &got) in m.dst.iter().enumerate().skip(start) {
         let x = source(i);
         let expected = if i >= COUNT as usize {
-            x ^ job.tag
+            x ^ if job.chain { TAG } else { job.tag }
         } else {
             let value = p.result(x, BASE.wrapping_add(i as u32))?;
-            if done { value } else { !value }
+            if done && !job.chain { value } else { !value }
         };
         let diff = u32::from_le(got) ^ expected;
         if diff != 0 {
             return Err((9 * 4096 + i * 4) as i32 + (diff.trailing_zeros() / 8) as i32);
         }
     }
+    if crc32(&m.src) != 0xcef1_3743 {
+        return Err(MISMATCH);
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn check(
+    image: &ProgramImage,
+    job: &Job,
+    p: Program<'_>,
+    done: bool,
+    expected: Option<&Pair>,
+) -> Check {
+    check_head(image, job, done)?;
+    if let Some([a, b]) = expected {
+        check_words(8, &image.m.src, |i| a[i])?;
+        check_words(9, &image.m.dst, |i| b[i])?;
+    } else {
+        check_mirrors(&image.m, job, p, done)?;
+    }
     check_descriptors(image, job)?;
     check_words(14, &image.ops, |i| expected_word(p, i))?;
-    if crc32(&m.src) != 0xcef1_3743
-        || p.fingerprints(done).is_some_and(|(ops_crc, dst_crc)| {
-            crc32(&m.dst) != dst_crc || crc32(&image.ops) != ops_crc
-        })
-    {
+    if p.fingerprints(done).is_some_and(|(ops_crc, dst_crc)| {
+        crc32(&image.m.dst) != dst_crc || crc32(&image.ops) != ops_crc
+    }) {
         return Err(MISMATCH);
     }
     Ok(())
@@ -279,7 +317,7 @@ pub unsafe extern "C" fn gcl_gr_program(
             TAG + program,
             context_dma,
             0,
-            0,
+            Data::Sys,
         )
     }
 }
@@ -311,7 +349,7 @@ pub(crate) fn client_program(
             tag,
             context_dma,
             0,
-            0,
+            Data::Sys,
         )
     }
 }
@@ -326,7 +364,7 @@ unsafe fn process(
     tag: u32,
     context_dma: u64,
     seq: u32,
-    vram: u64,
+    data: Data<'_>,
 ) -> i32 {
     let ptr = cpu.cast::<ProgramImage>();
     if mode > 4
@@ -351,9 +389,15 @@ unsafe fn process(
     {
         return INVALID;
     }
+    let (vram, chain, expected) = match data {
+        Data::Sys => (0, false, None),
+        Data::Local(pa) => (pa, false, None),
+        Data::Chain(pa, expected) => (pa, true, expected),
+    };
     let job = Job {
         dma,
         vram,
+        chain,
         count: COUNT,
         base: BASE,
         tag,
@@ -375,7 +419,17 @@ unsafe fn process(
         };
         // SAFETY: all pages returned to the adapter before mode 4.
         let image = unsafe { &*ptr };
-        if check_head(image, &prev, true).is_err() || check_descriptors(image, &prev).is_err() {
+        // Use the next seq (>0) to validate only the fixed mirror data.
+        // The adapter already validated launch zero's full B initialization.
+        let mirrors = if chain {
+            check_mirrors(&image.m, &job, p, false)
+        } else {
+            check_words(8, &image.m.src, source)
+        };
+        if mirrors.is_err()
+            || check_head(image, &prev, true).is_err()
+            || check_descriptors(image, &prev).is_err()
+        {
             return MISMATCH;
         }
     }
@@ -386,7 +440,7 @@ unsafe fn process(
         }
     }
     // SAFETY: initialized and exclusively held with no pending GPU writers.
-    match check(unsafe { &*ptr }, &job, p, matches!(mode, 2 | 3)) {
+    match check(unsafe { &*ptr }, &job, p, matches!(mode, 2 | 3), expected) {
         Err(offset) if mode == 3 => offset,
         Ok(()) if mode == 3 => -1,
         Err(_) => MISMATCH,
@@ -395,6 +449,67 @@ unsafe fn process(
 }
 
 const CLIENT_TAG: u32 = TAG + 3;
+
+fn pair_disjoint(expected: *const u32, other: *const u8, len: usize) -> bool {
+    let start = expected.addr();
+    !expected.is_null()
+        && expected.is_aligned()
+        && start.checked_add(size_of::<Pair>()).is_some_and(|end| {
+            other
+                .addr()
+                .checked_add(len)
+                .is_some_and(|other_end| other_end <= start || end <= other.addr())
+        })
+}
+
+/// Extend the host oracle by one launch. Sequence zero initializes A and B
+/// and immediately overwrites B's active words with the first output.
+///
+/// # Safety
+/// The caller owns 2048 writable, aligned native u32s disjoint from the
+/// n-byte snapshot. For seq>0 retain the result of seq-1 in that storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_chain_reference(
+    expected: *mut u32,
+    ptr: *const u8,
+    n: usize,
+    seq: u32,
+) -> i32 {
+    if seq >= SERIES_LIMIT || ptr.is_null() || n > code::MAX || !pair_disjoint(expected, ptr, n) {
+        return INVALID;
+    }
+    // SAFETY: private bounded upload, checked for overlap before borrowing.
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, n) };
+    if code::verify(bytes).is_err() {
+        return INVALID;
+    }
+    let pair = expected.cast::<Pair>();
+    if seq == 0 {
+        // SAFETY: the first launch need not supply initialized storage.
+        unsafe { pair.write_bytes(0, 1) };
+    }
+    // SAFETY: aligned, initialized, exclusively held reference pages.
+    let [a, b] = unsafe { &mut *pair };
+    if seq == 0 {
+        for (i, (x, y)) in a.iter_mut().zip(b.iter_mut()).enumerate() {
+            *x = source(i);
+            *y = *x ^ TAG;
+        }
+    }
+    let (src, dst) = if seq & 1 == 0 { (a, b) } else { (b, a) };
+    for (i, (&x, y)) in src
+        .iter()
+        .zip(dst.iter_mut())
+        .take(COUNT as usize)
+        .enumerate()
+    {
+        let Ok(value) = code::run(bytes, x, BASE.wrapping_add(i as u32)) else {
+            return INVALID;
+        };
+        *y = value;
+    }
+    0
+}
 
 /// # Safety
 /// Caller provides n readable bytes and an exclusive aligned digest word.
@@ -480,7 +595,7 @@ pub unsafe extern "C" fn gcl_client_image(
             context_dma,
             0,
             CLIENT_TAG,
-            0,
+            Data::Sys,
         )
     }
 }
@@ -520,7 +635,7 @@ pub unsafe extern "C" fn gcl_series_image(
             context_dma,
             seq,
             TAG + seq,
-            0,
+            Data::Sys,
         )
     }
 }
@@ -546,10 +661,7 @@ pub unsafe extern "C" fn gcl_series_vram(
     seq: u32,
     vram: u64,
 ) -> i32 {
-    if seq >= SERIES_LIMIT
-        || !(1 << 20..=(1 << 37) - 2 * PAGE).contains(&vram)
-        || !vram.is_multiple_of(PAGE)
-    {
+    if seq >= SERIES_LIMIT || !local_pair(vram) {
         return INVALID;
     }
     // SAFETY: shared SYS image and upload contract, checked VRAM bounds.
@@ -565,7 +677,64 @@ pub unsafe extern "C" fn gcl_series_vram(
             context_dma,
             seq,
             TAG + seq,
-            vram,
+            Data::Local(vram),
+        )
+    }
+}
+
+fn local_pair(vram: u64) -> bool {
+    (1 << 20..=(1 << 37) - 2 * PAGE).contains(&vram) && vram.is_multiple_of(PAGE)
+}
+
+/// Chain local A -> B and B -> A by changing CB0, with fixed RW mappings.
+/// The adapter uploads both pages once, then copies them back after seq 518.
+/// Until then a completed mode 2 verifies control state, not the VRAM output.
+///
+/// # Safety
+/// The gcl_series_image completion and exclusive ownership rules apply.
+/// Reserve two local pages as for gcl_series_vram. For the last mode 2/3,
+/// expected must contain 2048 immutable native u32s from gcl_chain_reference,
+/// disjoint from both the DMA image and the bytecode. Otherwise it is ignored.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_series_chain(
+    cpu: *mut u8,
+    len: usize,
+    dma: u64,
+    mask: u64,
+    mode: u32,
+    ptr: *const u8,
+    n: usize,
+    context_dma: u64,
+    seq: u32,
+    vram: u64,
+    expected: *const u32,
+) -> i32 {
+    if seq >= SERIES_LIMIT || !local_pair(vram) {
+        return INVALID;
+    }
+    let result = if seq == SERIES_LIMIT - 1 && matches!(mode, 2 | 3) {
+        if !pair_disjoint(expected, cpu, len) || !pair_disjoint(expected, ptr, n) {
+            return INVALID;
+        }
+        // SAFETY: checked, independent CPU-only oracle, retained until return.
+        Some(unsafe { &*expected.cast::<Pair>() })
+    } else {
+        None
+    };
+    // SAFETY: adapter owns a private image and snapshot throughout this call.
+    unsafe {
+        image_for_client(
+            cpu,
+            len,
+            dma,
+            mask,
+            mode,
+            ptr,
+            n,
+            context_dma,
+            seq,
+            TAG + seq,
+            Data::Chain(vram, result),
         )
     }
 }
@@ -581,7 +750,7 @@ unsafe fn image_for_client(
     context_dma: u64,
     seq: u32,
     tag: u32,
-    vram: u64,
+    data: Data<'_>,
 ) -> i32 {
     if ptr.is_null()
         || n > code::MAX
@@ -609,7 +778,7 @@ unsafe fn image_for_client(
             tag,
             context_dma,
             seq,
-            vram,
+            data,
         )
     }
 }

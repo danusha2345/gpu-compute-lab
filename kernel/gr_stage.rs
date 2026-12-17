@@ -62,6 +62,8 @@ struct Job {
     dma: u64,
     // Zero selects SYS. Otherwise pages 8 and 9 are CPU mirrors only.
     vram: u64,
+    // Both local pages are destinations on alternating launches.
+    chain: bool,
     count: u32,
     base: u32,
     tag: u32,
@@ -97,6 +99,7 @@ fn map(m: &mut Image, job: &Job) -> Option<()> {
         let idx = mmu::path(va)?[4];
         let access = match page {
             7 | 9 | 12 => Access::ReadWrite, // RELEASE0, destination and QMD
+            8 if job.chain => Access::ReadWrite,
             _ => Access::ReadOnly,
         };
         let (pa, aperture) = if job.vram != 0 && matches!(page, 8 | 9) {
@@ -188,8 +191,9 @@ fn mappings_for(m: &Image, job: &Job, program: bool) -> Check {
             let expected = match (level, slot) {
                 (0, 0) | (1, 2) | (2, 2) | (3, 3) => ((dma + (level + 1) as u64 * 4096) >> 4) | 0xc,
                 (2, 3) if job.extra => (job.context_dma >> 4) | 0xc,
-                // GA10x local memory below 2^37: uncached RO source and RW
-                // destination. No SYS aperture bit or extended address bits.
+                // GA10x local memory below 2^37. The first page becomes
+                // writable only when the two pages alternate as destinations.
+                (4, 7) if job.chain => (job.vram >> 4) | 0x0600_0000_0000_0089,
                 (4, 7) if job.vram != 0 => (job.vram >> 4) | 0x0600_0000_0000_00c9,
                 (4, 9) if job.vram != 0 => ((job.vram + PAGE) >> 4) | 0x0600_0000_0000_0089,
                 (4, _) => {
@@ -261,8 +265,10 @@ fn descriptors_for(m: &Image, job: &Job, program: bool) -> Check {
         3 => grid,
         6 => 0xfe00_0000,
         8 => 0xff00_0000,
+        88 if job.chain && job.seq & 1 != 0 => 0x4020_9000,
         88 => 0x4020_7000,
         89 | 91 => 0x80,
+        90 if job.chain && job.seq & 1 != 0 => 0x4020_7000,
         90 => 0x4020_9000,
         92 => job.count,
         93 => job.base,
@@ -402,6 +408,7 @@ pub unsafe extern "C" fn gcl_gr_stage(
     let job = Job {
         dma,
         vram: 0,
+        chain: false,
         count,
         base,
         tag,
@@ -417,6 +424,7 @@ fn stream_job(dma: u64, context_dma: u64, seq: u32) -> Job {
     Job {
         dma,
         vram: 0,
+        chain: false,
         count: [1, 127, 128, 129, 1023, 1024, 65, 257][(seq & 7) as usize],
         base: 0xffff_fffeu32.wrapping_add(seq.wrapping_mul(0x1_0001)),
         tag: 0x9c31_0086 + seq,

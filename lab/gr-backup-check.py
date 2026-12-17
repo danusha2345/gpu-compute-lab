@@ -36,7 +36,7 @@ def check_run(service, kernel, digest):
     if STAGE["GR_WORDS"][step]:
         # validate() enforces one RUN and the exact companion record for this step.
         # A journal re-export can change timestamps, host names and unrelated lines.
-        tags = ("GCL_GR_RUN ", "GCL_GR_PROGRAM ", "GCL_GR_BATCH ", "GCL_GR_STREAM ", "GCL_GR_SERIES ")
+        tags = ("GCL_GR_RUN ", "GCL_GR_PROGRAM ", "GCL_GR_BATCH ", "GCL_GR_STREAM ", "GCL_GR_SERIES ", "GCL_GR_CHAIN ")
         evidence = tuple(event for event in events if event.startswith(tags))
     else:
         # Stages 34 and 35 have no timing. Legitimate runs have identical GR
@@ -63,8 +63,8 @@ def check_series(logs, digest, read=Path.read_bytes):
 
     for log in logs:
         require(log.parent.resolve() == directory and
-                re.fullmatch(r"native(?:35|37|38|39)-[A-Za-z0-9_-]+\.log", log.name),
-                f"expected native35, native37, native38 or native39 service logs from one directory: {log}")
+                re.fullmatch(r"native(?:35|37|38|39|40)-[A-Za-z0-9_-]+\.log", log.name),
+                f"expected native35, native37, native38 , native39 or native40 service logs from one directory: {log}")
         service = data(log).decode("utf-8")
         kernel = data(log.with_suffix(".kernel.log")).decode("utf-8")
         snapshot(log.with_suffix(".mem.log"))

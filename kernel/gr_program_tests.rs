@@ -280,10 +280,25 @@ fn vram_series_keeps_the_same_mapping_across_wrap() {
     check_series(|buf, mode, code, seq| local(buf, mode, code, seq, 0x1_abcd_0000));
 }
 
-fn check_series(series: impl Fn(&mut [u64], u32, &[u8], u32) -> i32) {
+fn series_programs() -> [Vec<u8>; 3] {
     let mut full = [2, 0, 0, 1, 0, 0, 0, 0].repeat(255);
     full.extend_from_slice(&[0; 8]);
-    let programs = [client_code(), vec![0; 8], full];
+    [client_code(), vec![0; 8], full]
+}
+
+fn series_output(seq: u32, x: u32, i: usize) -> u32 {
+    let index = (i as u32).wrapping_sub(2);
+    let key = 0x5bad_f00d;
+    match seq % 3 {
+        0 if x < key => (x ^ key).wrapping_shl(index),
+        0 => (x ^ key).wrapping_shr(index),
+        1 => x,
+        _ => x.wrapping_add(index.wrapping_mul(255)),
+    }
+}
+
+fn check_series(series: impl Fn(&mut [u64], u32, &[u8], u32) -> i32) {
+    let programs = series_programs();
     let mut buf = vec![u64::MAX; 15 * 512];
     let mut previous = 0;
     for seq in 0..519u32 {
@@ -317,14 +332,7 @@ fn check_series(series: impl Fn(&mut [u64], u32, &[u8], u32) -> i32) {
                 assert_eq!(word(&buf, 9, i), x ^ tag);
                 continue;
             }
-            let index = (i as u32).wrapping_sub(2);
-            let key = 0x5bad_f00d;
-            let y = match seq % 3 {
-                0 if x < key => (x ^ key).wrapping_shl(index),
-                0 => (x ^ key).wrapping_shr(index),
-                1 => x,
-                _ => x.wrapping_add(index.wrapping_mul(255)),
-            };
+            let y = series_output(seq, x, i);
             assert_eq!(word(&buf, 9, i), !y);
             buf[9 * 512 + i / 2] ^= (u64::from(u32::MAX) << (32 * (i % 2))).to_le();
         }
@@ -347,6 +355,157 @@ fn check_series(series: impl Fn(&mut [u64], u32, &[u8], u32) -> i32) {
     }
     // Independent zlib.crc32 across all 519 pages (lab/test-live-log.py).
     assert_eq!(previous, 0x2221_315e);
+}
+
+const LOCAL_A: u64 = 0x1_abcd_0000;
+
+fn chain(buf: &mut [u64], mode: u32, code: &[u8], seq: u32, expected: *const u32) -> i32 {
+    // SAFETY: CPU test buffers, private oracle or an explicitly rejected pointer.
+    unsafe {
+        gcl_series_chain(
+            buf.as_mut_ptr().cast(),
+            size_of_val(buf),
+            DMA,
+            MASK,
+            mode,
+            code.as_ptr(),
+            code.len(),
+            CONTEXT,
+            seq,
+            LOCAL_A,
+            expected,
+        )
+    }
+}
+
+#[test]
+fn chain_swaps_cb_addresses_retains_mirrors_and_checks_both_local_pages() {
+    let programs = series_programs();
+    let mut oracle = [0xface_feed; 2048];
+    for seq in 0..519 {
+        let code = &programs[seq as usize % 3];
+        // SAFETY: private contiguous pages initialized once, advanced in order.
+        assert_eq!(
+            unsafe { gcl_chain_reference(oracle.as_mut_ptr(), code.as_ptr(), code.len(), seq) },
+            0
+        );
+    }
+    let expected = oracle.as_ptr();
+    let none = core::ptr::null();
+    let mut buf = vec![0; 15 * 512];
+    assert_eq!(chain(&mut buf, 1, &programs[0], 0, none), 0);
+    for (slot, pa) in [(7, LOCAL_A), (9, LOCAL_A + PAGE)] {
+        assert_eq!(
+            mmu::decode_pte(u64::from_le(buf[4 * 512 + slot])),
+            Some((pa, mmu::Aperture::Vram, Access::ReadWrite, false))
+        );
+    }
+    let initial = buf.clone();
+    let mut pages = [[0u32; 1024]; 2];
+    for (k, page) in pages.iter_mut().enumerate() {
+        for (i, x) in page.iter_mut().enumerate() {
+            *x = word(&buf, 8 + k, i);
+        }
+    }
+    for seq in 0..519 {
+        let code = &programs[seq as usize % 3];
+        if seq > 0 {
+            assert_eq!(chain(&mut buf, 4, code, seq, none), 0);
+        }
+        assert_eq!(chain(&mut buf, 0, code, seq, none), 0);
+        assert_eq!(buf[..5 * 512], initial[..5 * 512]);
+        assert_eq!(buf[8 * 512..10 * 512], initial[8 * 512..10 * 512]);
+        let src = seq as usize & 1;
+        let dst = src ^ 1;
+        let va = [0x80_4020_7000, 0x80_4020_9000];
+        assert_eq!(u64::from_le(buf[11 * 512 + 44]), va[src]);
+        assert_eq!(u64::from_le(buf[11 * 512 + 45]), va[dst]);
+        assert_eq!(word(&buf, 12, 26), TAG + seq);
+        for i in 0..129 {
+            pages[dst][i] = series_output(seq, pages[src][i], i);
+        }
+        buf[7 * 512] = u64::from(TAG + seq).to_le();
+        if seq < 518 {
+            assert_eq!(chain(&mut buf, 2, code, seq, none), 0);
+        }
+    }
+    let code = &programs[2];
+    assert_eq!(pages.as_flattened(), &oracle);
+    assert_eq!(crc32(&pages[0]), 0x549f_de87);
+    assert_eq!(crc32(&pages[1]), 0xde76_89c5);
+    assert_eq!(chain(&mut buf, 2, code, 518, none), INVALID);
+    let alias = buf.as_ptr().wrapping_add(8 * 512).cast();
+    assert_eq!(chain(&mut buf, 2, code, 518, alias), INVALID);
+    assert_eq!(chain(&mut buf, 2, code, 518, expected), MISMATCH);
+    for (k, page) in pages.iter().enumerate() {
+        for (i, &[lo, hi]) in page.as_chunks::<2>().0.iter().enumerate() {
+            buf[(8 + k) * 512 + i] = (u64::from(lo) | (u64::from(hi) << 32)).to_le();
+        }
+        if k == 0 {
+            assert_eq!(chain(&mut buf, 2, code, 518, expected), MISMATCH);
+        }
+    }
+    assert_eq!(chain(&mut buf, 2, code, 518, expected), 0);
+    assert_eq!(chain(&mut buf, 3, code, 518, expected), -1);
+    for slot in [8 * 512, 9 * 512 - 1, 9 * 512, 10 * 512 - 1] {
+        buf[slot] ^= (1u64 << 56).to_le();
+        assert_eq!(chain(&mut buf, 2, code, 518, expected), MISMATCH);
+        assert_eq!(
+            chain(&mut buf, 3, code, 518, expected),
+            (slot * 8 + 7) as i32
+        );
+        buf[slot] ^= (1u64 << 56).to_le();
+    }
+}
+
+#[test]
+fn chain_rejects_bad_reference_and_control_state() {
+    let mut oracle = [0xaaaa_aaaau32; 2048];
+    let p = oracle.as_mut_ptr();
+    let code = [0; 8];
+    // SAFETY: all pointers are backed by valid storage; invalid ranges are rejected.
+    unsafe {
+        assert_eq!(gcl_chain_reference(p, code.as_ptr(), 8, 519), INVALID);
+        assert_eq!(gcl_chain_reference(p, code.as_ptr(), 7, 0), INVALID);
+        assert_eq!(gcl_chain_reference(p, p.cast(), 8, 0), INVALID);
+        assert_eq!(
+            gcl_chain_reference(core::ptr::null_mut(), code.as_ptr(), 8, 0),
+            INVALID
+        );
+    }
+    assert!(oracle.iter().all(|&x| x == 0xaaaa_aaaa));
+    let mut buf = vec![0; 15 * 512];
+    let none = core::ptr::null();
+    assert_eq!(chain(&mut buf, 1, &code, 0, none), 0);
+    assert_eq!(local(&mut buf, 0, &code, 0, LOCAL_A), MISMATCH);
+    assert_eq!(chain(&mut buf, 4, &code, 1, none), MISMATCH);
+    buf[7 * 512] = u64::from(TAG).to_le();
+    assert_eq!(chain(&mut buf, 2, &code, 0, none), 0);
+    assert_eq!(chain(&mut buf, 4, &code, 1, none), 0);
+    buf[7 * 512] = u64::from(TAG + 1).to_le();
+    for slot in [
+        4 * 512 + 7,
+        4 * 512 + 9,
+        5 * 512 + 1,
+        7 * 512,
+        8 * 512,
+        10 * 512 - 1,
+        10 * 512,
+        11 * 512 + 44,
+        11 * 512 + 45,
+        12 * 512 + 13,
+        13 * 512,
+        14 * 512,
+    ] {
+        buf[slot] ^= 1;
+        let changed = buf.clone();
+        assert_eq!(chain(&mut buf, 2, &code, 1, none), MISMATCH);
+        if slot != 14 * 512 {
+            assert_eq!(chain(&mut buf, 4, &code, 2, none), MISMATCH);
+        }
+        assert_eq!(buf, changed);
+        buf[slot] ^= 1;
+    }
 }
 
 #[test]

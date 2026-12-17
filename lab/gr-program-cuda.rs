@@ -18,10 +18,10 @@ use std::{
     process::{Command, Stdio},
 };
 type Result<T> = std::result::Result<T, String>;
-const OPS: usize = 7 * PAGE;
+pub(crate) const OPS: usize = 7 * PAGE;
 pub(crate) const TOTAL: usize = 9 * PAGE;
 pub(crate) const N: u32 = 129;
-const BASE: u32 = 0xffff_fffe;
+pub(crate) const BASE: u32 = 0xffff_fffe;
 pub(crate) const TAG: u32 = 0x9c31_0086;
 const THREADS: u32 = 128;
 const COUNTS: [usize; 4] = [1, 8, 256, 7];
@@ -41,7 +41,7 @@ fn crc(bytes: &[u8]) -> u32 {
 
 // Independent raw ABI words, verified against the Linux client encoder
 // in tests. No path for supplying external instructions or GPU addresses.
-fn program(id: usize) -> Result<Vec<u8>> {
+pub(crate) fn program(id: usize) -> Result<Vec<u8>> {
     let instructions: Vec<(u32, u32)> = match id {
         0 => vec![(0, 0)],
         1 => vec![
@@ -80,6 +80,23 @@ fn frames(id: usize) -> Result<(Vec<u8>, Vec<u8>)> {
     tagged_frames(id, TAG.wrapping_add(id as u32))
 }
 
+pub(crate) fn transform(id: usize, x: u32, k: u32) -> Result<u32> {
+    Ok(match id {
+        0 => x,
+        1 => {
+            x.wrapping_mul(0x9e37_79b1)
+                .wrapping_add(k)
+                .wrapping_sub(0x1357_9bdf)
+                .rotate_right(k)
+                ^ x
+        }
+        2 => x.wrapping_add(255u32.wrapping_mul(k)),
+        3 if x < 0x5bad_f00d => (x ^ 0x5bad_f00d).wrapping_shl(k),
+        3 => (x ^ 0x5bad_f00d).wrapping_shr(k),
+        _ => return Err("unknown program".into()),
+    })
+}
+
 pub(crate) fn tagged_frames(id: usize, tag: u32) -> Result<(Vec<u8>, Vec<u8>)> {
     let code = program(id)?;
     let mut before: Vec<u8> = (0..TOTAL)
@@ -94,19 +111,7 @@ pub(crate) fn tagged_frames(id: usize, tag: u32) -> Result<(Vec<u8>, Vec<u8>)> {
         let y = if i >= N as usize {
             x ^ tag
         } else {
-            match id {
-                0 => x,
-                1 => {
-                    x.wrapping_mul(0x9e37_79b1)
-                        .wrapping_add(k)
-                        .wrapping_sub(0x1357_9bdf)
-                        .rotate_right(k)
-                        ^ x
-                }
-                3 if x < 0x5bad_f00d => (x ^ 0x5bad_f00d).wrapping_shl(k),
-                3 => (x ^ 0x5bad_f00d).wrapping_shr(k),
-                _ => x.wrapping_add(255u32.wrapping_mul(k)),
-            }
+            transform(id, x, k)?
         };
         let initial = if i < N as usize { !y } else { y };
         let src = SRC + 4 * i;
@@ -130,7 +135,12 @@ pub(crate) fn tagged_frames(id: usize, tag: u32) -> Result<(Vec<u8>, Vec<u8>)> {
 
 #[cfg(any(test, not(replay_only)))]
 fn compare(actual: &[u8], expected: &[u8]) -> Result<()> {
-    if actual.len() != TOTAL || expected.len() != TOTAL {
+    compare_bytes(actual, expected, TOTAL)
+}
+
+#[cfg(any(test, not(replay_only)))]
+pub(crate) fn compare_bytes(actual: &[u8], expected: &[u8], len: usize) -> Result<()> {
+    if actual.len() != len || expected.len() != len {
         return Err("wrong transfer length".into());
     }
     if let Some(i) = actual.iter().zip(expected).position(|(a, b)| a != b) {
@@ -335,63 +345,99 @@ pub(crate) mod cuda {
         pub(crate) elapsed_ns: u64,
     }
 
-    fn launch(func: Handle, mem: u64, id: usize, tag: u32) -> Result<Sample> {
+    pub(crate) struct Device {
+        func: Handle,
+        mem: u64,
+        bytes: usize,
+    }
+
+    impl Device {
+        pub(crate) fn upload(&mut self, data: &[u8]) -> Result<()> {
+            if data.len() != self.bytes {
+                return Err("wrong upload size".into());
+            }
+            // SAFETY: both buffers cover the entire allocation for this call.
+            unsafe {
+                check(
+                    "upload",
+                    cuMemcpyHtoD_v2(self.mem, data.as_ptr().cast(), self.bytes),
+                )
+            }
+        }
+
+        pub(crate) fn read(&mut self, data: &mut [u8]) -> Result<()> {
+            if data.len() != self.bytes {
+                return Err("wrong readback size".into());
+            }
+            // SAFETY: exclusive host storage and synchronous device-to-host copy.
+            unsafe {
+                check(
+                    "readback",
+                    cuMemcpyDtoH_v2(data.as_mut_ptr().cast(), self.mem, self.bytes),
+                )
+            }
+        }
+
+        pub(crate) fn dispatch(&mut self, from: usize, to: usize, code: usize) -> Result<u64> {
+            if !matches!((from, to), (SRC, DST) | (DST, SRC))
+                || code < OPS
+                || !code.is_multiple_of(PAGE)
+                || code > self.bytes - PAGE
+            {
+                return Err("invalid interpreter layout".into());
+            }
+            let mut src = self.mem + from as u64;
+            let mut dst = self.mem + to as u64;
+            let mut count = N;
+            let mut base = BASE;
+            let mut ops = self.mem + code as u64;
+            let mut params: [Handle; 5] = [
+                (&raw mut src).cast(),
+                (&raw mut dst).cast(),
+                (&raw mut count).cast(),
+                (&raw mut base).cast(),
+                (&raw mut ops).cast(),
+            ];
+            let start = std::time::Instant::now();
+            // SAFETY: all five arguments match the pinned interpreter's PTX
+            // signature. The context owns all three private pages until drain.
+            unsafe {
+                check(
+                    "launch",
+                    cuLaunchKernel(
+                        self.func,
+                        N.div_ceil(THREADS),
+                        1,
+                        1,
+                        THREADS,
+                        1,
+                        1,
+                        0,
+                        null_mut(),
+                        params.as_mut_ptr(),
+                        null_mut(),
+                    ),
+                )?;
+                check("synchronize", cuCtxSynchronize())?;
+            }
+            u64::try_from(start.elapsed().as_nanos()).map_err(|_| "time overflow".into())
+        }
+    }
+
+    fn launch(device: &mut Device, id: usize, tag: u32) -> Result<Sample> {
         let (upload, out) = tagged_frames(id, tag)?;
         let mut actual: Vec<_> = upload.iter().map(|b| !b).collect();
-        let mut src = mem + SRC as u64;
-        let mut dst = mem + DST as u64;
-        let mut count = N;
-        let mut base = BASE;
-        let mut ops = mem + OPS as u64;
-        let mut params: [Handle; 5] = [
-            (&raw mut src).cast(),
-            (&raw mut dst).cast(),
-            (&raw mut count).cast(),
-            (&raw mut base).cast(),
-            (&raw mut ops).cast(),
-        ];
-        let before;
-        let elapsed_ns;
-        // SAFETY: nine private pages remain live until the drain. Every one
-        // of the five arguments matches the pinned interpreter's PTX signature.
-        unsafe {
-            check(
-                "upload",
-                cuMemcpyHtoD_v2(mem, upload.as_ptr().cast(), TOTAL),
-            )?;
-            check(
-                "precheck",
-                cuMemcpyDtoH_v2(actual.as_mut_ptr().cast(), mem, TOTAL),
-            )?;
-            compare(&actual, &upload).map_err(|e| format!("upload {e}"))?;
-            before = crc(&actual[DST..DST + PAGE]);
-            for (dst, expected) in actual.iter_mut().zip(&out) {
-                *dst = !expected
-            }
-            let start = std::time::Instant::now();
-            check(
-                "launch",
-                cuLaunchKernel(
-                    func,
-                    N.div_ceil(THREADS),
-                    1,
-                    1,
-                    THREADS,
-                    1,
-                    1,
-                    0,
-                    null_mut(),
-                    params.as_mut_ptr(),
-                    null_mut(),
-                ),
-            )?;
-            check("synchronize", cuCtxSynchronize())?;
-            elapsed_ns = u64::try_from(start.elapsed().as_nanos()).map_err(|_| "time overflow")?;
-            check(
-                "readback",
-                cuMemcpyDtoH_v2(actual.as_mut_ptr().cast(), mem, TOTAL),
-            )?;
+        device.upload(&upload)?;
+        device
+            .read(&mut actual)
+            .map_err(|e| format!("precheck {e}"))?;
+        compare(&actual, &upload).map_err(|e| format!("upload {e}"))?;
+        let before = crc(&actual[DST..DST + PAGE]);
+        for (dst, expected) in actual.iter_mut().zip(&out) {
+            *dst = !expected
         }
+        let elapsed_ns = device.dispatch(SRC, DST, OPS)?;
+        device.read(&mut actual)?;
         compare(&actual, &out)?;
         Ok(Sample {
             before,
@@ -418,6 +464,20 @@ pub(crate) mod cuda {
         path: &str,
         work: impl FnOnce(&mut dyn FnMut(usize, u32) -> Result<Sample>) -> Result<T>,
     ) -> Result<T> {
+        with_device(pci, path, TOTAL, |device| {
+            work(&mut |id, tag| launch(device, id, tag))
+        })
+    }
+
+    pub(crate) fn with_device<T>(
+        pci: &str,
+        path: &str,
+        bytes: usize,
+        work: impl FnOnce(&mut Device) -> Result<T>,
+    ) -> Result<T> {
+        if bytes < TOTAL || !bytes.is_multiple_of(PAGE) {
+            return Err("invalid interpreter allocation".into());
+        }
         let image = read_image(path)?;
         let ctx = context(pci)?;
         let mut module = null_mut();
@@ -435,8 +495,8 @@ pub(crate) mod cuda {
                     "cuModuleGetFunction",
                     cuModuleGetFunction(&mut func, module, c"gcl_interpreter".as_ptr()),
                 )?;
-                check("cuMemAlloc", cuMemAlloc_v2(&mut mem, TOTAL))?;
-                work(&mut |id, tag| launch(func, mem, id, tag))
+                check("cuMemAlloc", cuMemAlloc_v2(&mut mem, bytes))?;
+                work(&mut Device { func, mem, bytes })
             })()
         };
         // Always destroy the private context. A failed drain leaves its

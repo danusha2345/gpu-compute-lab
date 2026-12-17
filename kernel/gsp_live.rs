@@ -58,14 +58,14 @@ pub(super) trait Port {
     fn channel_ready(&mut self, _method: &mut u64) -> i32 {
         -95
     }
-    fn ce_data(&mut self, _vram: u64) -> i32 {
+    fn ce_data(&mut self, _vram: u64, _depth: u32) -> i32 {
         -95
     }
     fn ce_restore(&mut self) -> i32 {
         -95
     }
     // One visit per scheduled channel, before STOP. Zero jobs checks idle.
-    fn ce_run(&mut self, _runlist: u32, _jobs: u32) -> i32 {
+    fn ce_run(&mut self, _runlist: u32, _jobs: u32, _depth: u32) -> i32 {
         -95
     }
     fn pramin_open(&mut self, _pages: [u64; 2], _write: bool, _methods: u32) -> i32 {
@@ -593,6 +593,11 @@ impl<P: Port> Bus<'_, P> {
         let vm = self.vm_cycle(s, wire, request, saved);
         // Keep the VM failure, but always try orderly shutdown when the
         // existing session and its queues still admit an unload.
+        // A missing reply leaves the current RPC pending. Preserve its
+        // timeout instead of replacing it with a second call's EBUSY.
+        if s.pending.is_some() {
+            return Err(vm.err().unwrap_or(BAD));
+        }
         // NV_VGPU_MSG_FUNCTION_UNLOADING_GUEST_DRIVER, v1F_07:
         // bInPMTransition=0, bGc6Entering=0, padding, newLevel=0.
         self.exchange(s, wire, &[0; 8], UNLOAD)?;
@@ -732,9 +737,9 @@ mod pci {
         fn gcl_live_sync(port: *mut c_void, op: u32);
         fn gcl_vm_root(port: *mut c_void, out: *mut u64) -> i32;
         fn gcl_vm_record(port: *mut c_void, words: *const u32);
-        fn gcl_ce_data(port: *mut c_void, vram: u64) -> i32;
+        fn gcl_ce_data(port: *mut c_void, vram: u64, depth: u32) -> i32;
         fn gcl_ce_restore(port: *mut c_void) -> i32;
-        fn gcl_ce_run(port: *mut c_void, runlist: u32, jobs: u32) -> i32;
+        fn gcl_ce_run(port: *mut c_void, runlist: u32, jobs: u32, depth: u32) -> i32;
         fn gcl_ce_ready(port: *mut c_void, method: *mut u64) -> i32;
         fn gcl_pramin_open(port: *mut c_void, a: u64, b: u64, write: u32, methods: u32) -> i32;
         fn gcl_pramin_io(port: *mut c_void, op: u32, slot: u32, data: *mut u8) -> i32;
@@ -764,14 +769,14 @@ mod pci {
         fn channel_ready(&mut self, method: &mut u64) -> i32 {
             unsafe { gcl_ce_ready(self.0, method) }
         }
-        fn ce_data(&mut self, vram: u64) -> i32 {
-            unsafe { gcl_ce_data(self.0, vram) }
+        fn ce_data(&mut self, vram: u64, depth: u32) -> i32 {
+            unsafe { gcl_ce_data(self.0, vram, depth) }
         }
         fn ce_restore(&mut self) -> i32 {
             unsafe { gcl_ce_restore(self.0) }
         }
-        fn ce_run(&mut self, runlist: u32, jobs: u32) -> i32 {
-            unsafe { gcl_ce_run(self.0, runlist, jobs) }
+        fn ce_run(&mut self, runlist: u32, jobs: u32, depth: u32) -> i32 {
+            unsafe { gcl_ce_run(self.0, runlist, jobs, depth) }
         }
         fn vm_record(&self, words: &vm::Trace) {
             unsafe { gcl_vm_record(self.0, words.as_ptr()) }

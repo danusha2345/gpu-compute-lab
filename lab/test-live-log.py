@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline regressions for FRTS, shutdown, GSP, VM, PRAMIN and CE streams through two GPFIFO wraps.
+"""Offline regressions through batched CE streams, ring splits and a partial final group.
 
 Without arguments, exercise synthetic service/kernel pairs only. To check a
 capture, supply --module gcl_pci.ko NAME.log [NAME.log ...] and optionally a mode.
@@ -50,14 +50,25 @@ IMAGE = {
         "put=2 get=2 fence=1 checked=4096 rc=0",
     19: "GCL_CE_IMAGE pages=6 guards=7 root=1 scheduled=1 stopped=1 "
         "put=16 get=16 fence=1 checked=4096 rc=0",
+    21: "GCL_CE_IMAGE pages=9 guards=10 root=1 scheduled=1 stopped=1 "
+        "put=2 get=2 fence=1 checked=8192 rc=0",
+    22: "GCL_CE_IMAGE pages=27 guards=28 root=1 scheduled=1 stopped=1 "
+        "put=16 get=16 fence=1 checked=32768 rc=0",
+    24: "GCL_CE_IMAGE pages=24 guards=25 root=1 scheduled=1 stopped=1 "
+        "put=16 get=16 fence=1 checked=28672 rc=0",
 }
 # The same final cursor occurs with one short batch and after two wraps.
 IMAGE[20] = IMAGE[19]
+IMAGE[23] = IMAGE[22]
 TRANSFER = {
     17: "GCL_CE_TRANSFER legs=2 fences=2 readback=4096 restored=4096 rc=0",
     18: "GCL_CE_TRANSFER legs=4 fences=4 readback=4096 restored=4096 rc=0",
     19: "GCL_CE_TRANSFER legs=32 fences=32 readback=4096 restored=4096 rc=0",
     20: "GCL_CE_TRANSFER legs=2080 fences=2080 readback=4096 restored=4096 rc=0",
+    21: "GCL_CE_TRANSFER legs=4 fences=4 readback=8192 restored=8192 rc=0",
+    22: "GCL_CE_TRANSFER legs=32 fences=32 readback=32768 restored=32768 rc=0",
+    23: "GCL_CE_TRANSFER legs=2080 fences=2080 readback=32768 restored=32768 rc=0",
+    24: "GCL_CE_TRANSFER legs=2080 fences=2080 readback=28672 restored=28672 rc=0",
 }
 STREAM = {
     18: "GCL_CE_STREAM jobs=2 wraps=0 payload=8192 checked=8192 min=4096 max=4096 "
@@ -66,6 +77,21 @@ STREAM = {
         "wait_ns=1 elapsed_ns={ns} rc=0",
     20: "GCL_CE_STREAM jobs=1040 wraps=2 payload=1330225 checked=4259840 min=1 max=4096 "
         "wait_ns=1 elapsed_ns={ns} rc=0",
+}
+STREAM.update({21: STREAM[18], 22: STREAM[19], 23: STREAM[20], 24: STREAM[20]})
+BATCH = {
+    21: "GCL_CE_BATCH depth=2 groups=1 kicks=1 split=0 tail=0 rc=0",
+    22: "GCL_CE_BATCH depth=8 groups=2 kicks=2 split=0 tail=0 rc=0",
+    23: "GCL_CE_BATCH depth=8 groups=130 kicks=130 split=0 tail=0 rc=0",
+    24: "GCL_CE_BATCH depth=7 groups=149 kicks=149 split=2 tail=4 rc=0",
+}
+# Golden values from a 8414822400-byte map: pages, reservation, held free
+# bytes and mapped GPU pages. The busy pin count remains three.
+RESERVATIONS = {
+    21: (4, 16384, 8414806016, 9),
+    22: (10, 40960, 8414781440, 27),
+    23: (10, 40960, 8414781440, 27),
+    24: (9, 36864, 8414785536, 24),
 }
 
 
@@ -122,7 +148,11 @@ Main processes terminated with: code=exited, status=0/SUCCESS
             info = ("count=10 engine=9 runlist=255 methods=65536" if sec2 else
                     "count=1 engine=0 runlist=0 methods=1")
             rows.append(f"GCL_CE_INFO {info} scheduled=0 rc=0")
-            if step >= 17:
+            if step in RESERVATIONS:
+                pages, size, free, _ = RESERVATIONS[step]
+                rows.append(f"GCL_CE_VRAM pages={pages} bytes={size} free_before=8414822400 "
+                            f"free_held={free} free_after=8414822400 pinned_busy=3 written=1 rc=0")
+            elif step >= 17:
                 rows.append("GCL_CE_VRAM pages=3 bytes=12288 free_before=8414822400 "
                             "free_held=8414810112 free_after=8414822400 pinned_busy=3 written=1 rc=0")
             else:
@@ -146,8 +176,12 @@ Main processes terminated with: code=exited, status=0/SUCCESS
             rows.append(TRANSFER[step])
         if step >= 18:
             rows.append(STREAM[step].format(ns=5_000_000_000 if sec2 else 1))
+        if step >= 21:
+            rows.append(BATCH[step])
         if step >= 6:
             mapped = 6 if step >= 17 else {14: 5, 15: 5, 16: 5}.get(step, 0)
+            if step in RESERVATIONS:
+                mapped = RESERVATIONS[step][3]
             rows.append(f"GCL_ROOT_ACK set_bytes=56 unset_bytes=32 mapped_pages={mapped}")
             rows.append("GCL_VM failed=0 sent=3ff ok=3ff checks=3 entries=4 flags=1 "
                         "rpc=0 rm=0 fn=0 len=0 seq=0,0 rc=0 post=0")
@@ -225,6 +259,7 @@ INVALID = {
     "GCL_CE_STREAM": "jobs=1 wraps=1 payload=0 checked=4096 min=2 max=4095 "
                      "wait_ns=0 wait_ns=-1 wait_ns=01 wait_ns=5000000001 elapsed_ns=0 "
                      "elapsed_ns=-1 elapsed_ns=01 elapsed_ns=5000000001 elapsed_ns=10000000000 rc=-5",
+    "GCL_CE_BATCH": "depth=0 depth=1 depth=9 groups=0 kicks=0 split=1 tail=1 rc=-5",
     "GCL_ROOT_ACK": "set_bytes=32 set_bytes=0 set_bytes=24 unset_bytes=56 unset_bytes=4 unset_bytes=24 mapped_pages=1",
     "GCL_VM": "failed=1 sent=3fe ok=1ff checks=2 entries=512 flags=0 rpc=1 rm=1 "
               "fn=76 len=32 seq=1,0 seq=0,1 rc=-5 post=-5",
@@ -249,7 +284,7 @@ def change(row, replacement):
 
 def check(service, kernel, digest, expected=None):
     cards, channels, pages, frts, step = validate(service, kernel, digest)
-    require(3 <= step <= 20 and (expected is None or step == expected), "wrong engine step")
+    require(3 <= step <= 24 and (expected is None or step == expected), "wrong engine step")
     require(frts == 1 and channels >= cards and pages == 9495*cards + 11*channels,
             "inconsistent release totals")
     count = stage["self_test"](service, kernel, digest)
@@ -269,7 +304,8 @@ def check(service, kernel, digest, expected=None):
         minimum = {"GCL_STOP": 4, "GCL_ROOT_ACK": 6, "GCL_VM": 6,
                    "GCL_CE_INFO": 7, "GCL_CE_VRAM": 7, "GCL_PRAMIN": 8,
                    "GCL_CE_CONTEXT": 10, "GCL_CE_CHANNEL": 11, "GCL_CE_BIND": 12,
-                   "GCL_CE_IMAGE": 14, "GCL_CE_TRANSFER": 17, "GCL_CE_STREAM": 18}.get(tag, 5)
+                   "GCL_CE_IMAGE": 14, "GCL_CE_TRANSFER": 17, "GCL_CE_STREAM": 18,
+                   "GCL_CE_BATCH": 21}.get(tag, 5)
         if step < minimum:
             continue
         i = next(i for i, s in enumerate(rows) if prefix + tag + " " in s)
@@ -286,7 +322,7 @@ def check(service, kernel, digest, expected=None):
         count += 3
         if tag in ("GCL_VM", "GCL_CE_INFO", "GCL_CE_VRAM", "GCL_PRAMIN",
                    "GCL_CE_CONTEXT", "GCL_CE_CHANNEL", "GCL_CE_BIND", "GCL_CE_IMAGE",
-                   "GCL_CE_TRANSFER", "GCL_CE_STREAM", "GCL_ROOT_ACK"):
+                   "GCL_CE_TRANSFER", "GCL_CE_STREAM", "GCL_CE_BATCH", "GCL_ROOT_ACK"):
             # Move one event just after its required successor, inside the
             # valid interval. Check field counts even when values agree.
             after = {"GCL_CE_INFO": "GCL_CE_VRAM",
@@ -297,7 +333,8 @@ def check(service, kernel, digest, expected=None):
                      "GCL_CE_BIND": "GCL_CE_IMAGE" if step >= 14 else "GCL_ROOT_ACK",
                      "GCL_CE_IMAGE": "GCL_CE_TRANSFER" if step >= 17 else "GCL_ROOT_ACK",
                      "GCL_CE_TRANSFER": "GCL_CE_STREAM" if step >= 18 else "GCL_ROOT_ACK",
-                     "GCL_CE_STREAM": "GCL_ROOT_ACK",
+                     "GCL_CE_STREAM": "GCL_CE_BATCH" if step >= 21 else "GCL_ROOT_ACK",
+                     "GCL_CE_BATCH": "GCL_ROOT_ACK",
                      "GCL_ROOT_ACK": "GCL_VM", "GCL_VM": "GCL_LIVE"}[tag]
             j = next(j for j, s in enumerate(rest) if prefix + after + " " in s)
             reject(rest[:j+1] + [line] + rest[j+1:], f"{tag} after {after}")
@@ -306,7 +343,7 @@ def check(service, kernel, digest, expected=None):
         if tag == "GCL_CE_VRAM":
             # Internally valid accounting from a different map.
             actual = int(stage["field"](line, "free_before", "[0-9]+"))
-            held = 12288 if step >= 17 else 8192
+            held = int(stage["field"](line, "bytes", "[0-9]+"))
             wrong = held if actual != held else held + 4096
             bad = change(change(change(line, f"free_before={wrong}"),
                                 f"free_held={wrong-held}"), f"free_after={wrong}")
@@ -320,6 +357,12 @@ def check(service, kernel, digest, expected=None):
                               f"free_held={actual-4096*pins}"):
                     reject(rows[:i] + [change(line, value)] + rows[i+1:], f"wrong VRAM size {value}")
                     count += 1
+            if step in RESERVATIONS:
+                # Counting pages as independent pins incorrectly reports
+                # four to ten busy allocations instead of three.
+                bad = change(line, f"pinned_busy={RESERVATIONS[step][0]}")
+                reject(rows[:i] + [bad] + rows[i+1:], "busy page count instead of pins")
+                count += 1
             if step == 7:
                 reject(rows[:i+1] + [prefix + PRAMIN[8]] + rows[i+1:], "PRAMIN during CE discovery")
                 count += 1
@@ -396,6 +439,14 @@ def check(service, kernel, digest, expected=None):
                 wrong = change(line, f"{key}={value}")
                 reject(rows[:i] + [wrong] + rows[i+1:], f"inconsistent image {key}")
                 count += 1
+        if tag in ("GCL_CE_IMAGE", "GCL_CE_TRANSFER") and step >= 21:
+            # At depth seven the last group uses four lanes, but all seven
+            # pages still require verification and restoration.
+            for key in ("checked",) if tag == "GCL_CE_IMAGE" else ("readback", "restored"):
+                for size in (4096, 16384) if step == 24 else (4096,):
+                    reject(rows[:i] + [change(line, f"{key}={size}")] + rows[i+1:],
+                           f"partial batch {tag} {key}")
+                    count += 1
         if tag == "GCL_CE_TRANSFER":
             if step == 17:
                 extra = STREAM[18].format(ns=12345)
@@ -418,20 +469,42 @@ def check(service, kernel, digest, expected=None):
                 if other == step:
                     continue
                 wrong = stream.format(ns=12345)
-                reject(rows[:i] + [prefix + wrong] + rows[i+1:], f"stream for step {other}")
+                if stream != STREAM[step]:
+                    reject(rows[:i] + [prefix + wrong] + rows[i+1:], f"stream for step {other}")
+                    count += 1
                 # Even a mutually consistent image, transfer count and
                 # timing report must agree with the requested engine step.
                 swapped = [s.replace(IMAGE[step], IMAGE[other]).replace(TRANSFER[step], TRANSFER[other])
                            for s in rows]
                 swapped[i] = prefix + wrong
                 reject(swapped, f"complete stream profile for step {other}")
-                count += 2
-            if step == 20:
+                count += 1
+            if step in (20, 23, 24):
                 bad = change(line, "wraps=0")
                 reject(rows[:i] + [bad] + rows[i+1:], "missing wraps")
                 count += 1
+            if step in (18, 19, 20):
+                reject(rows[:i+1] + [prefix + BATCH[step+3]] + rows[i+1:], "batch in serial run")
+                count += 1
+        if tag == "GCL_CE_BATCH":
+            for other, batch in BATCH.items():
+                if other != step:
+                    reject(rows[:i] + [prefix + batch] + rows[i+1:], f"batch for step {other}")
+                    count += 1
+            for key in ("depth", "groups", "kicks", "split", "tail"):
+                current = int(stage["field"](line, key, "[0-9]+"))
+                for value in (current + 1, max(0, current - 1)):
+                    if value != current:
+                        reject(rows[:i] + [change(line, f"{key}={value}")] + rows[i+1:],
+                               f"miscounted batch {key}")
+                        count += 1
+            if step == 24:
+                for bad in (change(line, "split=0"), change(line, "tail=0"),
+                            change(change(line, "groups=148"), "kicks=148")):
+                    reject(rows[:i] + [bad] + rows[i+1:], "ignored ring split or partial final group")
+                    count += 1
         if tag == "GCL_ROOT_ACK":
-            for pages in (0, 5, 6):
+            for pages in (0, 5, 6, 9, 24, 27):
                 if f"mapped_pages={pages}" not in line:
                     bad = change(line, f"mapped_pages={pages}")
                     reject(rows[:i] + [bad] + rows[i+1:], "wrong number of GPU mappings")
@@ -473,7 +546,7 @@ def main():
     if bool(args.module) != bool(args.logs):
         parser.error("--module and at least one service log must be supplied together")
     if not args.logs:
-        for step in (args.step,) if args.step else range(3, 21):
+        for step in (args.step,) if args.step else range(3, 25):
             for sec2 in (0,) if step == 3 else (0, 1):
                 _, count, extra = check(*fixture(step, sec2), expected=step)
                 print(f"PASS synthetic step={step} unload_sec2={sec2} negative={count} extra={extra}")

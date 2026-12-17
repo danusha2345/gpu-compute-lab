@@ -11,6 +11,9 @@ use crate::{
     },
 };
 #[cfg(any(test, gcl_hardware))]
+#[path = "ce_batch.rs"]
+mod batch;
+#[cfg(any(test, gcl_hardware))]
 #[path = "ce_stream.rs"]
 mod stream;
 
@@ -125,9 +128,8 @@ fn build(m: &mut Image, probe: &Probe) -> Option<()> {
 }
 
 // Scan every word for extra mappings. Never follow a pointer from a PTE.
-fn verify_tables(m: &Image, probe: &Probe) -> Option<()> {
-    let base = probe.base;
-    for (level, page) in m[..4].iter().enumerate() {
+fn verify_levels(pages: &[[u64; WORDS]], base: u64) -> Option<()> {
+    for (level, page) in pages.iter().enumerate() {
         let mut count = 0;
         for (index, &raw) in page.iter().enumerate().filter(|(_, x)| **x != 0) {
             let expected = base + (level + 1) as u64 * PAGE;
@@ -142,6 +144,12 @@ fn verify_tables(m: &Image, probe: &Probe) -> Option<()> {
             return None;
         }
     }
+    Some(())
+}
+
+fn verify_tables(m: &Image, probe: &Probe) -> Option<()> {
+    let base = probe.base;
+    verify_levels(&m[..4], base)?;
     for (index, &entry) in m[4].iter().enumerate() {
         if index == 11 && probe.vram != 0 {
             if mmu::decode_pte(u64::from_le(entry))? != (probe.vram, Vram, ReadWrite, false) {

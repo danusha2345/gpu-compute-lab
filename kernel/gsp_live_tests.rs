@@ -37,6 +37,12 @@ enum Mode {
     Burst16,
     Burst1040,
     BurstError,
+    Pair,
+    Batch,
+    BatchWrap,
+    Split,
+    BatchError,
+    BatchStopLost,
     BadReadback,
     EnableDenied,
     DisableDenied,
@@ -104,16 +110,26 @@ enum Mode {
 }
 
 impl Mode {
+    fn depth(self) -> u32 {
+        match self {
+            Self::Pair => 2,
+            Self::Batch | Self::BatchWrap | Self::BatchError | Self::BatchStopLost => 8,
+            Self::Split => 7,
+            _ => 1,
+        }
+    }
+
     fn roundtrip(self) -> bool {
-        matches!(
-            self,
-            Self::Roundtrip
-                | Self::Burst2
-                | Self::Burst16
-                | Self::Burst1040
-                | Self::BurstError
-                | Self::BadReadback
-        )
+        self.depth() > 1
+            || matches!(
+                self,
+                Self::Roundtrip
+                    | Self::Burst2
+                    | Self::Burst16
+                    | Self::Burst1040
+                    | Self::BurstError
+                    | Self::BadReadback
+            )
     }
     fn scheduled(self) -> bool {
         self.roundtrip()
@@ -168,6 +184,8 @@ impl Mode {
                 | Self::DisableDenied
                 | Self::ProbeTimeout
                 | Self::BurstError
+                | Self::BatchError
+                | Self::BatchStopLost
                 | Self::ChShortFree
         )
     }
@@ -381,6 +399,11 @@ impl Peer {
                     15 => {
                         assert_eq!(&reply[24..], &[0, 0]);
                         assert!(self.probe.get().is_some());
+                        if self.mode == Mode::BatchStopLost {
+                            // The device consumed STOP but never replied.
+                            set(image, MSG + READ, put);
+                            return;
+                        }
                         self.mode == Mode::DisableDenied
                     }
                     _ => panic!("unexpected schedule RPC"),
@@ -506,9 +529,10 @@ fn get(image: &[u8], off: usize) -> u32 {
 }
 
 impl Port for &Peer {
-    fn ce_data(&mut self, vram: u64) -> i32 {
+    fn ce_data(&mut self, vram: u64, depth: u32) -> i32 {
         assert!(self.mode.roundtrip());
         assert_eq!(vram, 0x102000);
+        assert_eq!(depth, self.mode.depth());
         assert_eq!(self.seq.get(), 4);
         assert_eq!(self.data.replace(1), 0);
         0
@@ -525,15 +549,16 @@ impl Port for &Peer {
             0
         }
     }
-    fn ce_run(&mut self, runlist: u32, jobs: u32) -> i32 {
+    fn ce_run(&mut self, runlist: u32, jobs: u32, depth: u32) -> i32 {
         assert!(self.mode.scheduled() && self.mode != Mode::EnableDenied);
         assert_eq!(runlist, 3);
+        assert_eq!(depth, self.mode.depth());
         let expected = match self.mode {
             Mode::Scheduled | Mode::DisableDenied => 0,
             Mode::Copy | Mode::ProbeTimeout | Mode::Roundtrip | Mode::BadReadback => 1,
-            Mode::Burst2 => 2,
-            Mode::Burst16 | Mode::BurstError => 16,
-            Mode::Burst1040 => 1040,
+            Mode::Burst2 | Mode::Pair => 2,
+            Mode::Burst16 | Mode::BurstError | Mode::Batch | Mode::BatchStopLost => 16,
+            Mode::Burst1040 | Mode::BatchWrap | Mode::Split | Mode::BatchError => 1040,
             _ => panic!("unexpected CE probe"),
         };
         assert_eq!(jobs, expected);
@@ -548,6 +573,10 @@ impl Port for &Peer {
         for job in 0..jobs {
             if self.mode == Mode::BurstError && job == 8 {
                 return IO;
+            }
+            if self.mode == Mode::BatchError && job == 520 {
+                // First ring wrap completed. One more batch failed to fence.
+                return TIMEOUT;
             }
             self.probe.set(Some(job + 1));
         }
@@ -662,6 +691,10 @@ impl Port for &Peer {
                     Mode::Burst2 => 12,
                     Mode::Burst16 | Mode::BurstError => 13,
                     Mode::Burst1040 => 14,
+                    Mode::Pair => 15,
+                    Mode::Batch | Mode::BatchStopLost => 16,
+                    Mode::BatchWrap | Mode::BatchError => 17,
+                    Mode::Split => 18,
                     m if m.channel() => 5,
                     Mode::Context | Mode::ContextBad | Mode::ContextNoMem => 4,
                     Mode::PrRead => 2,
@@ -686,6 +719,7 @@ impl Port for &Peer {
         let schedule = match self.mode {
             Mode::EnableDenied => [0, 26, 0, 0],
             Mode::DisableDenied => [1, 26, 0, 26],
+            Mode::BatchStopLost => [1, 26, 0, 0],
             mode if mode.scheduled() => [1, 26, 1, 26],
             _ => [0; 4],
         };
@@ -717,6 +751,12 @@ impl Port for &Peer {
                             assert_eq!(self.data.get(), 1); // No restore after partial DMA.
                             (0, IO)
                         }
+                        Mode::BatchError | Mode::BatchStopLost => {
+                            let done = if mode == Mode::BatchError { 520 } else { 16 };
+                            assert_eq!(self.probe.get(), Some(done));
+                            assert_eq!(self.data.get(), 1);
+                            (0, TIMEOUT)
+                        }
                         _ => (0x40, -121),
                     };
                     assert_eq!(t[6..8], [0, status]);
@@ -727,8 +767,8 @@ impl Port for &Peer {
                     Mode::ObjDenied => 17,
                     Mode::ObjBusy => 18,
                     Mode::EnableDenied => 19,
-                    Mode::DisableDenied => 20,
-                    Mode::ProbeTimeout | Mode::BurstError => 21,
+                    Mode::DisableDenied | Mode::BatchStopLost => 20,
+                    Mode::ProbeTimeout | Mode::BurstError | Mode::BatchError => 21,
                     _ => 14 + alloc,
                 };
                 (fail, 0x1f, 0x1f, 2)
@@ -751,6 +791,10 @@ impl Port for &Peer {
             | Mode::Burst2
             | Mode::Burst16
             | Mode::Burst1040
+            | Mode::Pair
+            | Mode::Batch
+            | Mode::BatchWrap
+            | Mode::Split
             | Mode::Roundtrip => {
                 match self.mode {
                     mode if mode == Mode::Context || mode.channel() => {
@@ -773,13 +817,13 @@ impl Port for &Peer {
                 }
                 assert_eq!(t[13..17], [1, 2, 3, 4096]);
                 let free = ((ARGS[6] - (1 << 20)) / 4096) as u32;
-                let n = if self.mode.roundtrip() {
+                let (pinned, busy) = if self.mode.roundtrip() {
                     assert_eq!(self.data.get(), 2);
-                    3
+                    (2 + self.mode.depth(), 3)
                 } else {
-                    2
+                    (2, 2)
                 };
-                assert_eq!(t[20..25], [0, free, free - n, free, n]);
+                assert_eq!(t[20..25], [0, free, free - pinned, free, busy]);
                 (0, 0x3ff, 0x3ff, 3)
             }
             Mode::ContextBad
@@ -1041,7 +1085,15 @@ fn vm_lifetime_across_get_and_unload() {
 
 #[test]
 fn vram_series_share_one_schedule_and_one_lease() {
-    for mode in [Mode::Burst2, Mode::Burst16, Mode::Burst1040] {
+    for mode in [
+        Mode::Burst2,
+        Mode::Burst16,
+        Mode::Burst1040,
+        Mode::Pair,
+        Mode::Batch,
+        Mode::BatchWrap,
+        Mode::Split,
+    ] {
         let (r, _, ops) = exercise(mode, 0);
         assert_eq!(r[4..7], [1, 1, 1]);
         assert_eq!(r[11..15], [23, 22, 23, 23]);
@@ -1051,12 +1103,22 @@ fn vram_series_share_one_schedule_and_one_lease() {
 
 #[test]
 fn partial_vram_series_disables_then_unloads_without_restore_or_free() {
-    let (r, _, ops) = exercise(Mode::BurstError, IO);
-    assert_eq!(r[4..7], [1, 1, 1]);
-    // STOP is the final RM request. The only remaining RPC is UNLOAD.
-    assert_eq!(r[11..15], [16, 15, 16, 16]);
-    assert_eq!(r[17], UNLOAD);
-    assert_eq!(ops.iter().filter(|&&op| op == 2).count(), 14);
+    for (mode, code) in [(Mode::BurstError, IO), (Mode::BatchError, TIMEOUT)] {
+        let (r, _, ops) = exercise(mode, code);
+        assert_eq!(r[4..7], [1, 1, 1]);
+        // STOP is the final RM request. The only remaining RPC is UNLOAD.
+        assert_eq!(r[11..15], [16, 15, 16, 16]);
+        assert_eq!(r[17], UNLOAD);
+        assert_eq!(ops.iter().filter(|&&op| op == 2).count(), 14);
+    }
+}
+
+#[test]
+fn missing_batch_stop_ack_retires_all_backing_without_another_request() {
+    let (r, _, ops) = exercise(Mode::BatchStopLost, TIMEOUT);
+    assert_eq!(r[4..7], [0, 0, 0]);
+    assert_eq!(r[11..15], [15, 13, 15, 15]);
+    assert_eq!(ops.iter().filter(|&&op| op == 2).count(), 13);
 }
 
 #[test]

@@ -7,11 +7,11 @@ use super::*;
 const SLOTS: usize = 15; // coprime to 512: slot zero changes on each ring wrap
 const STRIDE: usize = 32; // 256 bytes per push, last slot is a guard
 #[path = "ce_workload.rs"]
-mod workload;
+pub(super) mod workload;
 const _: () = assert!(STRIDE * (SLOTS + 1) == WORDS && 2 * ce::DWORDS == 34);
 
-struct Job {
-    probe: Probe,
+pub(super) struct Job {
+    pub(super) probe: Probe,
     seq: usize,
     src: usize,
     dst: usize,
@@ -21,7 +21,7 @@ struct Job {
 
 impl Job {
     // All callers have already validated the complete span of tag values.
-    fn new(base: &Probe, jobs: usize, seq: usize) -> Self {
+    pub(super) fn new(base: &Probe, jobs: usize, seq: usize) -> Self {
         let workload::Span { src, dst, mid, len } = workload::Span::new(jobs, seq);
         Self {
             probe: live_probe(base.base, base.tag + seq as u32, base.vram),
@@ -62,7 +62,7 @@ impl Job {
     // Outside the copy, the destination retains the complement of the source
     // at that index. Inside the copy, force every initial byte to differ from
     // the expected result, including one-byte transfers at unaligned offsets.
-    fn destination(&self, i: usize, completed: bool) -> u64 {
+    pub(super) fn destination(&self, i: usize, completed: bool) -> u64 {
         let at = i * 8;
         let original = pattern(&self.probe, i);
         if at >= self.dst + self.len || at + 8 <= self.dst {
@@ -124,7 +124,7 @@ impl Job {
     }
 }
 
-fn last_use(last: usize, slot: usize, stride: usize) -> Option<usize> {
+pub(super) fn last_use(last: usize, slot: usize, stride: usize) -> Option<usize> {
     let count = last.checked_sub(slot)? / stride;
     Some(slot + count * stride)
 }

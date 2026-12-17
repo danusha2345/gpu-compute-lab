@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Summarize verified CE streams from steps 18..20, grouped by GPU and step.
+"""Summarize verified CE streams from steps 18..24, grouped by GPU and step.
 
 Supply --module gcl_pci.ko and service logs. Each NAME.log is paired with
 NAME.kernel.log. Add --cuda control-cuda.log for a matched comparison.
+Use --cuda with --scaling for the change from step 20 to steps 23 and 24.
 To create that log, use --measure-cuda path/to/ce-cuda as an ordinary
 user and redirect stdout. This mode runs one fresh process per log.
 Use --self-test alone for offline synthetic checks.
@@ -23,15 +24,18 @@ from typing import NamedTuple
 stage = runpy.run_path(str(Path(__file__).with_name("check-stage.py")))
 require = stage["require"]
 CUDA = re.compile(
-    rf"CUDA_CE pci=({stage['BDF']}) step=(18|19|20) trial=([1-9][0-9]{{0,9}}) "
+    rf"CUDA_CE pci=({stage['BDF']}) step=(1[89]|2[0-4]) trial=([1-9][0-9]{{0,9}}) "
     r"jobs=([1-9][0-9]{0,3}) payload=([1-9][0-9]{0,6}) checked=([1-9][0-9]{0,6}) "
-    r"readback=4096 wait_ns=([1-9][0-9]{0,9}) elapsed_ns=([1-9][0-9]{0,9}) rc=0")
+    r"(?:depth=([278]) groups=([1-9][0-9]{0,2}) )?readback=([1-9][0-9]{0,4}) "
+    r"wait_ns=([1-9][0-9]{0,9}) elapsed_ns=([1-9][0-9]{0,9}) rc=0")
 
 
 class Run(NamedTuple):
     jobs: int
     payload: int
     checked: int
+    depth: int
+    groups: int
     wait_ns: int
     elapsed_ns: int
 
@@ -48,12 +52,18 @@ def stream(service, kernel, digest):
     # check-stage validates the module, lifecycle, BDF, event order and
     # exact stream profile. Read the same in-memory snapshot it accepted.
     *_, step = stage["validate"](service, kernel, digest)
-    require(step in (18, 19, 20), "expected engine step 18, 19 or 20")
+    require(18 <= step <= 24, "expected engine step 18..24")
     line, = (s.strip() for s in kernel.splitlines() if ": GCL_CE_STREAM " in s)
     prefix, _, body = line.partition(": GCL_CE_STREAM ")
     bdf = prefix.rsplit("gcl_pci ", 1)[1]
     fields = dict(token.split("=", 1) for token in body.split())
     require("wait_ns" in fields, "missing GCL wait_ns")
+    if step >= 21:
+        batch, = (s.partition(": GCL_CE_BATCH ")[2] for s in kernel.splitlines()
+                  if ": GCL_CE_BATCH " in s)
+        fields.update(token.split("=", 1) for token in batch.split())
+    else:
+        fields.update(depth="1", groups=fields["jobs"])
     values = Run(*(int(fields[k]) for k in Run._fields))
     # Preserve the journal timestamp so equal timings in separate runs
     # remain distinct. A copied capture with extra unrelated lines is a
@@ -81,8 +91,8 @@ def group(records):
     groups = defaultdict(list)
     seen = set()
     for event, key, values in records:
-        require(event not in seen, f"duplicate CE stream capture: {event}")
-        seen.add(event)
+        require((key, event) not in seen, f"duplicate CE stream capture: {event}")
+        seen.add((key, event))
         groups[key].append(values)
     return groups
 
@@ -90,11 +100,13 @@ def group(records):
 def cuda_record(line, i, gcl):
     match = CUDA.fullmatch(line)
     require(match, f"invalid CUDA record at line {i}")
-    bdf, step, trial, *fields = match.groups()
+    bdf, step, trial, jobs, payload, checked, depth, groups, readback, wait, elapsed = match.groups()
     key = bdf, int(step)
     require(key in gcl, f"unexpected CUDA group {key}")
-    run = Run(*map(int, fields))
-    require(run[:3] == gcl[key][0][:3], f"CUDA payload profile mismatch at line {i}")
+    require((depth is not None) == (int(step) >= 21), f"CUDA batch format mismatch at line {i}")
+    run = Run(*map(int, (jobs, payload, checked, depth or 1, groups or jobs, wait, elapsed)))
+    require(run[:5] == gcl[key][0][:5] and int(readback) == run.depth * 4096,
+            f"CUDA payload or batch profile mismatch at line {i}")
     require(run.wait_ns <= run.elapsed_ns <= 5_000_000_000,
             f"invalid CUDA timer interval at line {i}")
     return key, int(trial), run
@@ -170,16 +182,46 @@ def summary(groups):
     return rows
 
 
+def factor(before, after):
+    ratio = before / after
+    return f"{ratio:.6f}" if ratio >= Decimal("0.000001") else f"{ratio:.6e}"
+
+
 def comparison(gcl, cuda):
     rows = []
     for key, runs in sorted(gcl.items()):
         for timer in ("wait_ns", "elapsed_ns"):
             a = timing(runs, timer)
             b = timing(cuda[key], timer)
-            ratio = a.median_us / b.median_us
-            factor = f"{ratio:.6f}" if ratio >= Decimal("0.000001") else f"{ratio:.6e}"
             rows.append((*key, len(runs), timer[:-3], f"{a.median_us:.6f}",
-                         f"{b.median_us:.6f}", factor, f"{a.mbps:.6f}", f"{b.mbps:.6f}"))
+                         f"{b.median_us:.6f}", factor(a.median_us, b.median_us),
+                         f"{a.mbps:.6f}", f"{b.mbps:.6f}"))
+    return rows
+
+
+def scaling(gcl, cuda):
+    # Each driver is compared to its own single-job synchronization
+    # baseline. Divide unrounded medians, never individual trial ratios.
+    rows = []
+    for bdf in sorted({addr for addr, _ in gcl}):
+        baseline = (bdf, 20)
+        require(baseline in gcl, f"{bdf} missing baseline step 20")
+        n = len(gcl[baseline])
+        base = gcl[baseline][0]
+        for step in (23, 24):
+            key = bdf, step
+            require(key in gcl, f"{bdf} missing batch step {step}")
+            require(len(gcl[key]) == n, f"{bdf} steps 20 and {step} have different run counts")
+            batch = gcl[key][0]
+            require(base[:3] == batch[:3], f"{bdf} steps 20 and {step} have different workloads")
+            for timer in ("wait_ns", "elapsed_ns"):
+                times = []
+                for driver in (gcl, cuda):
+                    before = timing(driver[baseline], timer).median_us
+                    after = timing(driver[key], timer).median_us
+                    times.extend((f"{before:.6f}", f"{after:.6f}", factor(before, after)))
+                rows.append((bdf, f"20->{step}", n, base.jobs, f"{base.depth}->{batch.depth}",
+                             f"{base.groups}->{batch.groups}", timer[:-3], *times))
     return rows
 
 
@@ -228,7 +270,51 @@ def test_measurement(records, lines):
             require(stub.call_count == 1, "continued after bad CUDA output")
 
 
+def test_scaling():
+    a, b = "0000:42:00.0", "0000:43:00.0"
+
+    def series(base, eight, seven):
+        data = {}
+        for pci in (b, a):
+            for step, depth, times in [(20, 1, base), (23, 8, eight), (24, 7, seven)]:
+                # Different outliers in different series distinguish a ratio
+                # of medians from an average or a ratio paired by trial ID.
+                data[pci, step] = [
+                    Run(1040, 1330225, 4259840, depth, (1040 + depth - 1) // depth,
+                        wait * 1040000, full * 1040000)
+                    for wait, full in times]
+        data[a, 18] = [Run(2, 8192, 8192, 1, 2, 1000, 2000)]
+        return data
+
+    gcl = series([(4, 10), (8, 12), (40, 50)], [(2, 6), (17, 30), (1, 4)],
+                 [(5, 13), (4, 8), (2, 3)])
+    cuda = series([(2, 3), (3, 10), (8, 12)], [(1, 8), (3, 5), (2, 4)],
+                  [(1, 2), (3, 6), (1, 4)])
+    result = scaling(gcl, cuda)
+    require(len(result) == 8 and result[4][0] == b and
+            result[0] == (a, "20->23", 3, 1040, "1->8", "1040->130", "wait",
+                          "8.000000", "2.000000", "4.000000", "3.000000", "2.000000", "1.500000")
+            and result[1][6:] == ("elapsed", "12.000000", "6.000000", "2.000000",
+                                   "10.000000", "5.000000", "2.000000")
+            and result[2][1:7] == ("20->24", 3, 1040, "1->7", "1040->149", "wait")
+            and result[3][9::3] == ("1.500000", "2.500000"), "incorrect batch scaling")
+    for step in (20, 23, 24):
+        key = b, step
+        for reduced in ([], gcl[key][:2]):
+            bad = gcl.copy()
+            if reduced:
+                bad[key] = reduced
+            else:
+                del bad[key]
+            try:
+                scaling(bad, bad)
+            except ValueError:
+                continue
+            raise ValueError(f"incomplete scaling series accepted for {key}")
+
+
 def self_test():
+    test_scaling()
     fixture = runpy.run_path(str(Path(__file__).with_name("test-live-log.py")))["fixture"]
 
     def sample(step, ns, stamp):
@@ -294,6 +380,26 @@ def self_test():
             continue
         raise ValueError("invalid CUDA control accepted")
 
+    for step, jobs, payload, depth, groups in [
+            (21, 2, 8192, 2, 1), (22, 16, 20465, 8, 2),
+            (23, 1040, 1330225, 8, 130), (24, 1040, 1330225, 7, 149)]:
+        batched = group([stream(*sample(step, jobs * 2000, step))])
+        layout = f"depth={depth} groups={groups} "
+        control = (f"CUDA_CE pci=0000:42:00.0 step={step} trial=1 jobs={jobs} payload={payload} "
+                   f"checked={jobs * 4096} {layout}readback={depth * 4096} "
+                   f"wait_ns={jobs * 1000} elapsed_ns={jobs * 2000} rc=0")
+        controls = cuda_groups(control, batched)
+        require(controls == batched and comparison(batched, controls)[0][4] == "1.000000",
+                "batched rates must use the number of jobs")
+        for bad in (control.replace(layout, ""), control.replace(f"depth={depth}", "depth=1"),
+                    control.replace(f"groups={groups}", f"groups={groups + 1}"),
+                    control.replace(f"readback={depth * 4096}", "readback=4096")):
+            try:
+                cuda_groups(bad, batched)
+            except ValueError:
+                continue
+            raise ValueError("invalid batch layout accepted")
+
 
 def print_table(header, rows):
     table = [header.split(), *(list(map(str, row)) for row in rows)]
@@ -309,9 +415,13 @@ def main():
     controls.add_argument("--cuda", type=Path, help="matched CUDA_CE control log")
     controls.add_argument("--measure-cuda", type=Path, metavar="BINARY",
                           help="run compiled lab/ce-cuda.rs and emit only CUDA_CE lines")
+    parser.add_argument("--scaling", action="store_true",
+                        help="compare step 20 with steps 23 and 24 for each GPU, requires --cuda")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("logs", nargs="*", type=Path)
     args = parser.parse_args()
+    if args.scaling and not args.cuda:
+        parser.error("--scaling requires --cuda")
     if bool(args.module) != bool(args.logs) or (
             not args.logs and (args.cuda or args.measure_cuda or not args.self_test)):
         parser.error("supply --module and service logs, or --self-test")
@@ -332,6 +442,11 @@ def main():
             return
         if args.cuda:
             cuda = cuda_groups(args.cuda.read_text(encoding="utf-8"), groups)
+        if args.scaling:
+            rows = scaling(groups, cuda)
+            header = ("bdf steps runs jobs/run depth groups/run window "
+                      "GCL_base_us/job GCL_new_us/job GCL_x CUDA_base_us/job CUDA_new_us/job CUDA_x")
+        elif args.cuda:
             rows = comparison(groups, cuda)
             header = ("bdf step runs window GCL_us/job CUDA_us/job time_GCL/CUDA "
                       "GCL_MB/s CUDA_MB/s")
@@ -339,16 +454,28 @@ def main():
             rows = summary(groups)
             header = ("bdf step runs jobs payload_bytes elapsed_ns median_us/job min_us/job "
                       "max_us/job payload_MB/s both_legs_MB/s wait_ns wait_us/job wait_MB/s")
+        batched = any(step >= 21 for _, step in groups)
+        if batched and not args.scaling:
+            header = header.replace("step runs", "step depth groups/run runs")
+            layout = {key: (runs[0].depth, runs[0].groups) for key, runs in groups.items()}
+            rows = [(*row[:2], *layout[row[:2]], *row[2:]) for row in rows]
         print(f"sha256={digest} runs={len(args.logs)}")
         print_table(header, rows)
-        if args.cuda:
-            print("Time GCL/CUDA below 1 means lower GCL latency. Rates use each row's window.")
+        if args.scaling:
+            print("Speedup = median step 20 time / median batch time for each driver and window.")
+            print("Values above 1 mean lower amortized time per job. Runs are counted per step.")
+        elif args.cuda:
+            metric = "amortized time per job" if batched else "latency"
+            print(f"Time GCL/CUDA below 1 means lower GCL {metric}. Rates use each row's window.")
         else:
             print("both_legs_MB/s counts payload twice over elapsed time.")
-        print("Median of per-run us/job. Wait sums submission through synchronization per job.")
+        if batched:
+            print("Median of per-run us/job. Wait sums each group's submissions through one synchronization.")
+        else:
+            print("Median of per-run us/job. Wait sums submission through synchronization per job.")
         print("Elapsed covers first submission through final check, including CPU work and barriers.")
-        print("Decimal MB/s = total payload / total time. SYS -> VRAM -> SYS only. "
-              "P2P and raw VRAM bandwidth are outside this test.")
+        rate = "" if args.scaling else "Decimal MB/s = total payload / total time. "
+        print(rate + "SYS -> VRAM -> SYS only. P2P and raw VRAM bandwidth are outside this test.")
 
 
 if __name__ == "__main__":

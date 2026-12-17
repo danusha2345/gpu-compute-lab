@@ -8,7 +8,7 @@ use crate::mmu_root::{ENTRIES, FLAGS};
 const CREATE: [Op; 5] = [Client, Device, Subdevice, Va, Set];
 const RELEASE: [Op; 5] = [Unset, FreeVa, FreeSubdevice, FreeDevice, FreeClient];
 const FIRST_DATA_MODE: u64 = 11;
-const LAST_MODE: u64 = 14;
+const LAST_MODE: u64 = 18;
 // C gcl_live.vm: [20] is placement status, [21..24] are free page
 // counts before/while pinned/after release, [24] counts rejected frees.
 // 37..43: ALLOC and FREE confirmed, response lengths, channel status,
@@ -36,6 +36,8 @@ const _: () = assert!(Op::Client as u32 == 0 && Op::FreeClient as u32 == 9);
 
 struct Transaction<'a> {
     root: [u64; 3],
+    jobs: u32,
+    depth: u32,
     trace: Trace,
     set_denied: bool,
     wire: &'a mut [u8],
@@ -309,16 +311,6 @@ impl<P: Port> Bus<'_, P> {
             tx.trace[41] = BAD as u32;
             return Finish::Reclaim(Err(BAD));
         }
-        // The entire series runs inside one ce_run callback with the same
-        // pinned pages. Increasing its length never adds another RM request.
-        let jobs = match tx.root[2] {
-            5..=9 => 0,
-            10 | 11 => 1,
-            12 => 2,
-            13 => 16,
-            14 => 1040,
-            _ => return Finish::Reclaim(Err(BAD)),
-        };
         tx.trace[42] = 1;
         let alloc = Channel {
             free: false,
@@ -372,7 +364,7 @@ impl<P: Port> Bus<'_, P> {
                 return Finish::Retire(e);
             }
             if matches!(op, Engine(EngineOp::Enable)) {
-                probe = status(self.port.ce_run(tx.trace[15], jobs));
+                probe = status(self.port.ce_run(tx.trace[15], tx.jobs, tx.depth));
             } else if matches!(op, Engine(EngineOp::Disable))
                 && let Err(e) = probe
             {
@@ -418,8 +410,24 @@ impl<P: Port> Bus<'_, P> {
         {
             return Err(BAD);
         }
+        // Select a single profile before reserving VRAM. All batches share
+        // these pins and one SCHEDULE pair, including a partial final batch.
+        let (jobs, depth) = match root[2] {
+            0..=9 => (0, 1),
+            10 | 11 => (1, 1),
+            12 => (2, 1),
+            13 => (16, 1),
+            14 => (1040, 1),
+            15 => (2, 2),
+            16 => (16, 8),
+            17 => (1040, 8),
+            18 => (1040, 7),
+            _ => return Err(BAD),
+        };
         let mut tx = Transaction {
             root,
+            jobs,
+            depth,
             wire,
             request,
             trace: [0; 61],
@@ -456,7 +464,7 @@ impl<P: Port> Bus<'_, P> {
             let cutoff = self.args[6];
             let mut probe = |a, b, data| {
                 if let Some(pa) = data
-                    && let Err(e) = status(self.port.ce_data(pa))
+                    && let Err(e) = status(self.port.ce_data(pa, depth))
                 {
                     return Finish::Reclaim(Err(e));
                 }
@@ -472,7 +480,7 @@ impl<P: Port> Bus<'_, P> {
                 }
             };
             let placement = if root[2] >= FIRST_DATA_MODE {
-                crate::ce_vram::with_data(device, epoch, epoch, cutoff, ranges, |a, b, c| {
+                crate::ce_vram::with_data(device, epoch, epoch, cutoff, ranges, depth, |a, b, c| {
                     probe(a, b, Some(c))
                 })
             } else {

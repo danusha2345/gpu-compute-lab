@@ -219,6 +219,7 @@ GR_PROGRAMS = {
     49: (0, 1, "9c310086", "c7a5c0d7", "5a5aac70"),
     50: (1, 8, "9c310087", "a5b81c87", "38477020"),
     51: (2, 256, "9c310088", "2d470cd5", "b0b86072"),
+    52: (3, 7, "9c310089", "ef15b254", "72eadef3"),
 }
 GR_CASES = {
     # step: (words, TX count, context fields)
@@ -226,7 +227,7 @@ GR_CASES = {
     34: (0, 25, "golden=1 compute=0 enabled=0 disabled=0 freed=1"),
     **{step: (words, 33, "golden=1 compute=1 enabled=1 disabled=1 freed=2")
        for step, words in enumerate((0, 1, 127, 128, 129, 1023, 1024, 127, 257, 65,
-                                     127, 257, 65, 65, 129, 129, 129), 35)},
+                                     127, 257, 65, 65, 129, 129, 129, 129), 35)},
 }
 
 # Fixed counters for two, sixteen and 512+7 launches. Do not derive these
@@ -434,7 +435,7 @@ INVALID = {
     "GCL_GR_BATCH": "jobs=0 done=1 depth=0 depth=1 depth=9 kicks=0 wraps=2 split=2 tail=8 "
                     "words=0 min_ns=0 max_ns=0 min_ns=01 max_ns=-1 total_ns=0 "
                     "total_ns=2000000001 dst_crc32=00000000 rc=-5",
-    "GCL_GR_PROGRAM": "id=3 id=00 instructions=0 instructions=257 registers=10 registers=24 "
+    "GCL_GR_PROGRAM": "id=4 id=00 instructions=0 instructions=257 registers=10 registers=24 "
                       "text=512 text=2047 cb0=376 cb0=383 dst_crc32=00000000 rc=-5",
     "GCL_ROOT_ACK": "set_bytes=32 set_bytes=0 set_bytes=24 unset_bytes=56 unset_bytes=4 unset_bytes=24 mapped_pages=1",
     "GCL_VM": "failed=1 sent=3fe ok=1ff checks=2 entries=512 flags=0 rpc=1 rm=1 "
@@ -460,7 +461,7 @@ def change(row, replacement):
 
 def check(service, kernel, digest, expected=None):
     cards, channels, pages, frts, step = validate(service, kernel, digest)
-    require(3 <= step <= 51 and (expected is None or step == expected), "wrong engine step")
+    require(3 <= step <= 52 and (expected is None or step == expected), "wrong engine step")
     require(frts == 1 and channels >= cards and pages == 9495*cards + 11*channels,
             "inconsistent release totals")
     count = stage["self_test"](service, kernel, digest)
@@ -920,7 +921,7 @@ def main():
     if bool(args.module) != bool(args.logs):
         parser.error("--module and at least one service log must be supplied together")
     if not args.logs:
-        for step in (args.step,) if args.step else range(3, 52):
+        for step in (args.step,) if args.step else range(3, 53):
             for sec2 in (0,) if step == 3 else (0, 1):
                 _, count, extra = check(*fixture(step, sec2), expected=step)
                 print(f"PASS synthetic step={step} unload_sec2={sec2} negative={count} extra={extra}")

@@ -187,3 +187,46 @@ fn reject_invalid_program_extents_before_touching_the_image() {
         assert_eq!(buf, prev);
     }
 }
+
+#[test]
+fn client_ffi_checks_reference_aliases_and_release() {
+    let code = [
+        0x5bad_f00d_0000_0201u64,
+        0x02000305,
+        0x01030408,
+        0x01030509,
+        0x0200060b,
+        0x0504060c,
+        0x60000,
+    ];
+    let code: Vec<u8> = code.into_iter().flat_map(u64::to_le_bytes).collect();
+    let mut m = vec![0u64; 15 * 512];
+    let mut crc = 0;
+    let ptr = m.as_mut_ptr().cast::<u8>();
+    let call = |mode, op, len| unsafe {
+        gcl_client_image(ptr, PROGRAM_LEN, DMA, MASK, mode, op, len, CONTEXT)
+    };
+    // SAFETY: private disjoint buffers except for the rejected alias probe.
+    unsafe {
+        for n in [0, 1, 8, 55] {
+            assert_eq!(gcl_client_reference(code.as_ptr(), n, &mut crc), INVALID);
+            assert_eq!(call(1, code.as_ptr(), n), INVALID);
+        }
+        assert_eq!(crc, 0);
+        assert_eq!(gcl_client_reference(code.as_ptr(), code.len(), &mut crc), 0);
+    }
+    assert_eq!(crc, 0x72ea_def3);
+    assert_eq!(call(1, ptr, 8), INVALID);
+    assert_eq!(call(1, code.as_ptr(), code.len()), 0);
+    assert_eq!(call(0, code.as_ptr(), code.len()), 0);
+    assert_eq!(call(2, code.as_ptr(), code.len()), MISMATCH);
+    for v in &mut m[9 * 512..9 * 512 + 64] {
+        *v = !*v;
+    }
+    m[9 * 512 + 64] ^= u64::from(u32::MAX).to_le();
+    m[7 * 512] = u64::from(CLIENT_TAG).to_le();
+    assert_eq!(call(2, code.as_ptr(), code.len()), 0);
+    assert_eq!(unsafe { gcl_gr_digest(ptr, PROGRAM_LEN, 0) }, crc);
+    m[7 * 512] = u64::from(CLIENT_TAG - 1).to_le();
+    assert_eq!(call(2, code.as_ptr(), code.len()), MISMATCH);
+}

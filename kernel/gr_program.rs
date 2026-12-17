@@ -329,3 +329,86 @@ unsafe fn process(
         Ok(()) => 0,
     }
 }
+
+const CLIENT_TAG: u32 = TAG + 3;
+
+/// # Safety
+/// Caller provides n readable bytes and an exclusive aligned digest word.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_client_reference(ptr: *const u8, n: usize, digest: *mut u32) -> i32 {
+    if ptr.is_null()
+        || n > code::MAX
+        || digest.is_null()
+        || !digest.is_aligned()
+        || ptr.addr().checked_add(n).is_none()
+    {
+        return INVALID;
+    }
+    // SAFETY: bounded by the adapter's private byte array.
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, n) };
+    if code::verify(bytes).is_err() {
+        return INVALID;
+    }
+    let mut crc = !0u32;
+    for i in 0..1024u32 {
+        let x = i.wrapping_mul(0x94d0_49bb) ^ 0x81ff_23ab;
+        let y = if i < COUNT {
+            let Ok(y) = code::run(bytes, x, BASE.wrapping_add(i)) else {
+                return INVALID;
+            };
+            y
+        } else {
+            x ^ CLIENT_TAG
+        };
+        crc ^= y;
+        for _ in 0..32 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    // SAFETY: aligned caller-owned output, written only on success.
+    unsafe { digest.write(!crc) };
+    0
+}
+
+/// # Safety
+/// Same ownership and DMA ordering as gcl_gr_program. The code buffer is
+/// CPU-only, readable for n bytes, and never shared with the DMA image.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_client_image(
+    cpu: *mut u8,
+    len: usize,
+    dma: u64,
+    mask: u64,
+    mode: u32,
+    ptr: *const u8,
+    n: usize,
+    context_dma: u64,
+) -> i32 {
+    if ptr.is_null()
+        || n > code::MAX
+        || len != PROGRAM_LEN
+        || ptr.addr().checked_add(n).is_none()
+        || cpu.addr().checked_add(len).is_none()
+        || (ptr.addr() < cpu.addr() + len && cpu.addr() < ptr.addr() + n)
+    {
+        return INVALID;
+    }
+    // SAFETY: the live snapshot is independent of the image.
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, n) };
+    if code::verify(bytes).is_err() {
+        return INVALID;
+    }
+    // SAFETY: use the same checked image path as the three built-in profiles.
+    unsafe {
+        process(
+            cpu,
+            len,
+            dma,
+            mask,
+            mode,
+            Program::Client(bytes),
+            CLIENT_TAG,
+            context_dma,
+        )
+    }
+}

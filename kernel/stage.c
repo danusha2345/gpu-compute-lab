@@ -10,6 +10,8 @@
 #include <linux/firmware.h>
 #include <linux/io.h>
 #include <linux/mutex.h>
+#include <linux/moduleparam.h>
+#include <linux/hex.h>
 #include <linux/pci.h>
 #include <linux/random.h>
 #include <linux/sizes.h>
@@ -727,7 +729,7 @@ static const struct gcl_ce_profile gcl_ce_profiles[] = {
     [30] = { 4, 2, 2, 32768, 8192, 8192 },
     [31] = { 16, 2, 2, 131072, 8192, 8192 },
     [32] = { 1040, 2, 2, 8519680, 8192, 8192 },
-    [33 ... 51] = { 0, 1, 1 }, /* GR does not use a CE job profile. */
+    [33 ... 52] = { 0, 1, 1 }, /* GR does not use a CE job profile. */
 };
 
 static const struct gcl_ce_profile *gcl_profile(u32 step)
@@ -817,6 +819,28 @@ struct gcl_program_profile {
     u32 id, instructions, digest;
 };
 
+/* Single-shot PCI test. Decode before binding either endpoint. No writable
+ * sysfs parameter or client-supplied launch descriptor survives init. */
+static char client_hex[4097] __ro_after_init;
+module_param_string(gr_client, client_hex, sizeof(client_hex), 0);
+static u8 client_ops[2048] __ro_after_init;
+static struct gcl_program_profile client_profile __ro_after_init = { .id = 3 };
+extern int gcl_client_reference(const u8 *, size_t, u32 *);
+extern int gcl_client_image(u8 *, size_t, u64, u64, u32, const u8 *, size_t, u64);
+
+int __init gcl_client_init(u32 step)
+{
+    size_t n = strlen(client_hex);
+
+    if (step != 52)
+        return n ? -EINVAL : 0;
+    if (!n || n % 16 || n > sizeof(client_ops) * 2 ||
+        hex2bin(client_ops, client_hex, n / 2))
+        return -EINVAL;
+    client_profile.instructions = n / 16;
+    return gcl_client_reference(client_ops, n / 2, &client_profile.digest);
+}
+
 static const struct gcl_program_profile *gcl_program_profile(u32 step)
 {
     static const struct gcl_program_profile programs[] = {
@@ -826,6 +850,8 @@ static const struct gcl_program_profile *gcl_program_profile(u32 step)
     };
     u32 index = step - GCL_GR_PROGRAM_FIRST;
 
+    if (step == 52)
+        return client_profile.instructions ? &client_profile : NULL;
     return index < ARRAY_SIZE(programs) ? &programs[index] : NULL;
 }
 
@@ -870,6 +896,9 @@ static int gcl_gr_image(struct gcl_port *port, u32 mode)
     struct gcl_live *run = port->run;
     const struct gcl_gr_profile *p = gcl_gr_profile(run->step);
 
+    if (run->step == 52)
+        return gcl_client_image(run->image, run->image_len, run->image_dma, port->stage->mask,
+                                mode, client_ops, client_profile.instructions * 8, run->gr.dma);
     if (gcl_program_profile(run->step))
         return gcl_gr_program(run->image, run->image_len, run->image_dma, port->stage->mask,
                                mode, gcl_gr_bias(run->step), run->gr.dma);

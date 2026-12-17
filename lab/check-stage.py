@@ -19,6 +19,7 @@ Steps 33..41 independently exercise GR discovery, context setup and SM86 executi
 Steps 42..44 reuse a single GR channel, including a GPFIFO wrap at step 44.
 Steps 45..48 submit distinct GR slots in batches, including a split across slot 511.
 Steps 49..51 execute one of three fixed bytecode programs via the SM86 interpreter.
+Step 52 checks a seven-instruction client program using the same interpreter.
 """
 import argparse
 import hashlib
@@ -62,7 +63,8 @@ GR_LENGTHS = (1, 127, 128, 129, 1023, 1024, 65, 257)
 # CRC32 of all 4 KiB DST pages in submission order, including inactive tails.
 GR_DST_CRC = {2: "c77818e8", 16: "a7d30154", 519: "ce2a3de1"}
 # Step -> (program ID, instruction count, CRC32 of all 1024 DST words).
-GR_PROGRAMS = {49: (0, 1, "5a5aac70"), 50: (1, 8, "38477020"), 51: (2, 256, "b0b86072")}
+GR_PROGRAMS = {49: (0, 1, "5a5aac70"), 50: (1, 8, "38477020"),
+               51: (2, 256, "b0b86072"), 52: (3, 7, "72eadef3")}
 # GCL_GR_RUN reports the last command length, not the combined payload.
 GR_WORDS = {33: 0, 34: 0, 35: 0, 36: 1, 37: 127, 38: 128, 39: 129, 40: 1023, 41: 1024,
             **{step: 129 for step in GR_PROGRAMS},
@@ -184,7 +186,7 @@ def engine_report(row, addr, report):
     channels, _, rom, falcon = report
     require(channels and falcon, f"{addr} engine run without channels or Falcon images")
     _, _, stride = falcon
-    step = int(field(row, "step", "[1-9]|[1-4][0-9]|5[01]"))
+    step = int(field(row, "step", "[1-9]|[1-4][0-9]|5[0-2]"))
     frts = int(step >= 3)
     imem = int(field(rom, "imem", r"\d+"))
     sizes = [("gsp_imem", imem), ("gsp_dmem", stride - imem)]
@@ -747,7 +749,7 @@ def add_mode_args(parser):
              "ce-remap", "ce-rotate", "ce-tlb-wrap", "gr-info", "gr-golden", "gr-context",
              "gr-one", "gr-127", "gr-128", "gr-129", "gr-1023", "gr-1024",
              "gr-reuse", "gr-stream", "gr-wrap", "gr-pair", "gr-batch", "gr-batch-wrap", "gr-cross",
-             "gr-program-one", "gr-program-mix", "gr-program-full")
+             "gr-program-one", "gr-program-mix", "gr-program-full", "gr-client")
     for step, name in enumerate(names, 3):
         modes.add_argument("--" + name, dest="step", action="store_const", const=step)
 

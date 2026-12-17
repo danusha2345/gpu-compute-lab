@@ -3,20 +3,22 @@
 
 #[cfg(not(gcl_hardware))]
 mod bootstrap;
-#[cfg(not(gcl_hardware))]
-mod edu;
 #[cfg(gcl_hardware)]
 mod ce;
 #[cfg(gcl_hardware)]
 mod channel_stage;
 #[cfg(not(gcl_hardware))]
+mod edu;
+#[cfg(not(gcl_hardware))]
 use queue::channel::stage as channel_stage;
+mod ga102_rom;
 mod ga102_sec2;
 pub mod ga10x;
 mod gpfifo;
 // The hardware profile currently uses only the host side of startup.
 #[cfg_attr(gcl_hardware, allow(dead_code))]
 mod gsp;
+mod inventory;
 mod nv_mmu;
 #[cfg(not(gcl_hardware))]
 mod nv_space;

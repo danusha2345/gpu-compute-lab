@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Physical adapters are diagnostic-only. Cold DMA images stay unpublished.
 #include <linux/module.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
 #include <linux/firmware.h>
 #include <crypto/sha2.h>
 #include <linux/iommu.h>
@@ -38,6 +40,35 @@ MODULE_PARM_DESC(lab, "Enable the isolated QEMU lab bus");
 #else
 static const bool lab;
 #endif
+static bool inventory;
+module_param(inventory, bool, 0444);
+MODULE_PARM_DESC(inventory, "Enumerate all PCI display and accelerator candidates without claiming devices");
+static struct proc_dir_entry *inventory_file;
+extern u32 gcl_inventory_kind(u16 vendor, u16 device, u32 class);
+
+/* No BAR mapping, firmware access, driver registration or fixed pair.
+ * seq_file can grow past one page. A new read sees hotplug changes. */
+static int inventory_show(struct seq_file *seq, void *data)
+{
+    struct pci_dev *p = NULL;
+
+    for_each_pci_dev(p) {
+        u32 kind = gcl_inventory_kind(p->vendor, p->device, p->class);
+
+        if (!kind)
+            continue;
+        seq_printf(seq, "bdf=%s vendor=%04x device=%04x class=%06x subsystem=%04x:%04x kind=%s ga10x=%u claimed=0\n",
+                   pci_name(p), p->vendor, p->device, p->class,
+                   p->subsystem_vendor, p->subsystem_device,
+                   (kind & 0xff) == 1 ? "display" : "accelerator", kind >> 8);
+        if (seq_has_overflowed(seq)) {
+            pci_dev_put(p);
+            break;
+        }
+    }
+    return 0;
+}
+
 static bool observe;
 module_param(observe, bool, 0444);
 MODULE_PARM_DESC(observe, "Snapshot one display function without registering a bus driver");
@@ -53,6 +84,11 @@ static const unsigned int stage_test;
 static unsigned int stage_test;
 module_param(stage_test, uint, 0444);
 MODULE_PARM_DESC(stage_test, "Isolated VGA only: 1 prepare, 2 allocation failure, 3 alias, 4 image, 5 LibOS, 6 PTE, 7 partial channels, 8 prefix corruption, 9 prefilled RX");
+#endif
+static bool stage_rom;
+#ifdef GCL_HARDWARE
+module_param(stage_rom, bool, 0444);
+MODULE_PARM_DESC(stage_rom, "Read the GA102 PROM aperture, never execute FWSEC");
 #endif
 static unsigned int stage_channels;
 module_param(stage_channels, uint, 0444);
@@ -480,7 +516,7 @@ static int gcl_probe(struct pci_dev *pdev, const struct pci_device_id *id)
                 return rc;
         }
         if (stage || stage_test) {
-            rc = gcl_stage_open(pdev, stage_test, stage_channels, &card->cold);
+            rc = gcl_stage_open(pdev, stage_test, stage_channels, stage_rom, &card->cold);
             if (rc)
                 return rc;
         }
@@ -781,6 +817,19 @@ static int __init gcl_init(void)
 {
     int rc;
 
+    if (inventory) {
+        if (stage || stage_rom || stage_test || stage_channels || observe ||
+            lab || boot_id || bdf[0] || peer_bdf[0])
+            return -EINVAL;
+#ifndef GCL_HARDWARE
+        if (gcl_edu_peer_requested())
+            return -EINVAL;
+#endif
+        inventory_file = proc_create_single("gcl_pci_inventory", 0400, NULL, inventory_show);
+        return inventory_file ? 0 : -ENOMEM;
+    }
+    if (stage_rom && !stage)
+        return -EINVAL;
     if (stage && (!boot_id || observe || lab || stage_test || !bdf[0]))
         return -EINVAL;
     if (stage_channels > 32 || (stage_channels && !stage && !stage_test) ||
@@ -851,6 +900,10 @@ static int __init gcl_init(void)
 }
 static void __exit gcl_exit(void)
 {
+    if (inventory_file) {
+        proc_remove(inventory_file);
+        return;
+    }
     if (observe)
         return;
 #ifndef GCL_HARDWARE

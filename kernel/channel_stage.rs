@@ -28,7 +28,13 @@ fn pattern(base: u64, slot: u32, word: usize) -> u64 {
 }
 
 // Independent of the packet builder. Both replay paths verify every word.
-pub(super) fn expected_words(src: u64, dst: u64, sem: u64, len: u32, tag: u32) -> [u32; ce::DWORDS] {
+pub(super) fn expected_words(
+    src: u64,
+    dst: u64,
+    sem: u64,
+    len: u32,
+    tag: u32,
+) -> [u32; ce::DWORDS] {
     [
         0x20018000,
         0xc7b5,

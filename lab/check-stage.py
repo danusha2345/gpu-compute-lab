@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Verify one or more bind-test.sh --hardware staging runs against their .ko.
+
+Each NAME.log must have a matching NAME.kernel.log from the same interval.
+--self-test also runs negative controls on in-memory copies of each valid pair.
+No device access. Passing shows host staging and cleanup, not GPU execution.
+"""
+import argparse
+import hashlib
+from pathlib import Path
+import re
+import sys
+
+BDF = r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]"
+SEC2 = [
+    "GCL_SEC2 kind=1 imem=33536 dmem=25088 slots=2 signature_bytes=384 executed=0",
+    "GCL_SEC2 kind=2 imem=18688 dmem=19712 slots=2 signature_bytes=384 executed=0",
+]
+RELEASE = "GCL_STAGE_RELEASE pages=9495 freed=9495"
+FIRMWARE = {"gsp": 38061600, "booter_load": 59768,
+            "booter_unload": 39544, "bootloader": 20588}
+KERNEL_BAD = re.compile(
+    r"\b(?:WARNING|BUG|Oops|AER|IOMMU|IO_PAGE_FAULT|DMAR|panic|Xid)\b|"
+    r"Call Trace:|\berror:|(?:gcl_pci|GCL_|NVRM:).*(?:\berror\b(?![= ]0\b)|"
+    r"failed|timeout|fault|\brc=-?[1-9])", re.I)
+SERVICE_BAD = re.compile(r"^(?:STOP:|FAIL(?:ED)?\b|ERROR\b|WARNING:)|"
+                         r"\b(?:rc=-?[1-9]|source=fixture|stage_test=[1-9]|lab=1)")
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def one(lines, prefix, required):
+    rows = [s for s in lines if s.startswith(prefix)]
+    require(len(rows) == 1, f"expected one {prefix} record, got {len(rows)}")
+    fields = rows[0].split()
+    for field in required.split():
+        key = field.split("=")[0] + "="
+        require([v for v in fields if v.startswith(key)] == [field], f"expected {field}")
+    return rows[0]
+
+
+def field(row, name, pattern):
+    values = [word.partition("=")[2] for word in row.split() if word.startswith(name + "=")]
+    require(len(values) == 1 and re.fullmatch(pattern, values[0]), f"invalid {name}: {row}")
+    return values[0]
+
+
+def device(block, addr):
+    ident = one(block, "vendor=", f"vendor=10de bdf={addr} profile=2 compute=0")
+    device_id = field(ident, "device", r"(?!ffff)[0-9a-f]{4}")
+    pci_class = field(ident, "class", r"030[02]00")
+    one(block, "boot0=", "chipset=0x172 match=ga102 reads=1 writes=0 compute=0")
+    stage = [s for s in block if s.startswith("bdf=") and " fb_bytes=" in s]
+    first = one(stage, "bdf=", f"bdf={addr} source=hardware mmio_writes=0")
+    reads = int(field(first, "mmio_reads", r"[1-9][0-9]*"))
+    rom = None
+    if any(row.startswith("rom_checked=") for row in block):
+        row = one(block, "rom_checked=", "rom_checked=1 rom_config_writes=0 fwsec_version=3 "
+                  "frts_pages=256 fwsec_plans=2 fwsec_started=0")
+        images = field(row, "rom_images", r"[1-9][0-9]*")
+        imem = field(row, "fwsec_imem", r"[1-9][0-9]*")
+        dmem = field(row, "fwsec_dmem", r"[1-9][0-9]*")
+        rom = (f"bytes=1048576 config_writes=0 phase=0 images={images} fwsec=3 "
+               f"imem={imem} dmem={dmem} rc=0")
+    # One 32-bit read per word of the 1 MiB ROM plus the base probes.
+    require(reads in ((262152, 262153) if rom else (8, 9)), f"{addr} unexpected MMIO read count")
+    one(block, "mask_bits=", "pages=9495 tables=21 payload=9288 boot=7 libos=179 "
+        "verified=1 rpc_drafts=2")
+    one(block, "bus_master=", "bus_master=0 published=0 started=0 compute=0")
+    one(block, "host_put=", "host_put=2 host_rx=0 sec2_headers=2 init_done=0 config_reply=0")
+    prior = one(block, "prior_riscv=", "")
+    for key in ("prior_riscv", "prior_wpr_lo_set", "prior_wpr_hi_set", "prior_frts", "prior_sb"):
+        field(prior, key, r"[0-9]+" if key in ("prior_frts", "prior_sb") else r"[01]")
+    one(block, f"bdf={addr} chip=", "chip=ga102 reference=535.113.01")
+    for name, size in FIRMWARE.items():
+        one(block, f"nvidia/ga102/gsp/{name}-535.113.01.bin ", f"rc=0 bytes={size} format=0")
+    one(block, "reference_sha256_mask=", "reference_sha256_mask=0xf reference_match=1")
+    one(block, "mode=diagnostic ", "start_authorized=0 owner_gcl=1 boot_display=secondary "
+        f"vendor=10de device={device_id} class={pci_class}")
+    one(block, "mem_bars=", "headers_mask=0xf")
+    one(block, "headers_ok=", "headers_ok=1 authenticated=0 started=0 compute=0")
+    channels = 0
+    if any(s.startswith("channels=") for s in block):
+        row = one(block, "channels=", "channel_verified=1 gpfifo_put=0 root_installed=0")
+        channels = int(row.split()[0].split("=")[1])
+        require(1 <= channels <= 32, f"{addr} invalid channel count")
+        one(block, "channels=", f"channels={channels} channel_pages={11 * channels}")
+    return channels, reads, rom
+
+
+def validate(service, kernel, digest):
+    lines = [s.strip() for s in service.splitlines()]
+    for line in lines:
+        # systemd's mixed-case unit-file reload notices are not kernel warnings.
+        require(not SERVICE_BAD.search(line), line)
+    starts = [s for s in lines if s.startswith("BEGIN ")]
+    require(1 <= len(starts) <= 2, "expected one or two BEGIN records")
+    devices = []
+    for line in starts:
+        info = re.fullmatch(fr"BEGIN pci=({BDF}) kernel=\S+ other_devices=(\d+)", line)
+        require(info and info[1] not in devices, f"bad or duplicate BEGIN: {line}")
+        devices.append(info[1])
+
+    def phase(name):
+        return f"GCL_INDEPENDENT phase={name} nvidia=0 nouveau=0 gcl_direct=0 sha256={digest}"
+
+    markers = ("BEGIN ", "GCL_INDEPENDENT", "PASS ", "RESTORE ", "Finished with result:",
+               "Main processes terminated with:")
+    expected = starts + [phase("before"), phase("bound")]
+    for addr, line in zip(devices, starts):
+        count = line.rsplit("=", 1)[1]
+        expected.append(f"PASS bound pci={addr} owner=gcl_pci others_unchanged={count} compute=0")
+    expected.append(phase("verified"))
+    expected.extend(f"RESTORE pci={addr} owner=nvidia gdm=active rc=0" for addr in devices)
+    expected += ["Finished with result: success",
+                 "Main processes terminated with: code=exited, status=0/SUCCESS"]
+    actual = [s for s in lines if s.startswith(markers)]
+    require(actual == expected, "wrong SHA, independent phases, owner, restore or service result")
+    indexes = [i for i, line in enumerate(lines) if line.startswith("vendor=")]
+    require(len(indexes) == len(devices) and lines.index(phase("bound")) < indexes[0],
+            "missing or misplaced GPU report")
+    indexes.append(next(i for i, line in enumerate(lines) if line.startswith("PASS ")))
+    reports = {}
+    for i, addr in enumerate(devices):
+        reports[addr] = device(lines[indexes[i]:indexes[i + 1]], addr)
+    rom_count = sum(s.startswith("rom_checked=") for s in lines)
+    require(rom_count in (0, len(devices)) and
+            rom_count == sum(bool(item[2]) for item in reports.values()),
+            "incomplete or misplaced ROM reports")
+    routes = [s for s in lines if s.startswith("route ")]
+    require(len(routes) == (2 if len(devices) == 2 else 0), "unexpected route count")
+    if len(devices) == 2:
+        reads = sum(item[1] for item in reports.values())
+        one(lines, "mode=peer_owned ", f"bdf={devices[0]} peer_bdf={devices[1]} "
+            f"binding_changed=1 mmio={reads} dma=0 compute=0")
+        for a, b in (devices, devices[::-1]):
+            one(routes, f"route requester={a} ", f"provider={b} peer_memory=0 "
+                "host_fallback=0 transfer=NOT_RUN")
+
+    # Different PCI functions may interleave probe and remove events.
+    events = {addr: [] for addr in devices}
+    for line in kernel.splitlines():
+        require(not KERNEL_BAD.search(line), line)
+        if re.search(r"\bGCL_(?:SEC2|ROM|STAGE_RELEASE|CHANNEL_RELEASE)\b", line):
+            event = re.search(fr"\bgcl_pci ({BDF}): (GCL_.*)$", line)
+            require(event and event[1] in events, f"unmatched PCI event: {line}")
+            events[event[1]].append(event[2])
+    total = 0
+    for addr, (n, _, rom) in reports.items():
+        rom_events = [one(events[addr], "GCL_ROM ", rom)] if rom else []
+        channels = [f"GCL_CHANNEL_RELEASE channels={n} freed={n * 11}"] if n else []
+        require(events[addr] == SEC2 + rom_events + channels + [RELEASE],
+                f"{addr}: incorrect SEC2, ROM or release records: {events[addr]}")
+        total += 9495 + n * 11
+    return len(devices), sum(item[0] for item in reports.values()), total
+
+
+def self_test(service, kernel, digest):
+    mutations = [
+        (digest, "0" * 64 if digest != "0" * 64 else "1" * 64),
+        ("phase=before", "phase=bound"), ("nvidia=0", "nvidia=1"),
+        ("vendor=10de", "vendor=1002"), ("device=", "device=ffff"),
+        ("class=030", "class=040"), ("bdf=", "bdf=invalid"),
+        ("source=hardware", "source=fixture"), ("owner_gcl=1", "owner_gcl=0"),
+        ("owner=gcl_pci", "owner=nouveau"), ("owner=nvidia", "owner=none"),
+        ("host_rx=0", "host_rx=1"), ("published=0", "published=1"),
+        ("reference_match=1", "reference_match=0"), ("status=0/SUCCESS", "status=1/FAILURE"),
+        ("Finished with result: success", "Finished with result: failed"),
+    ]
+    cases = [(service.replace(old, new, 1), kernel) for old, new in mutations]
+    for old, new in [(SEC2[0], SEC2[1]), ("executed=0", "executed=1"),
+                     ("freed=9495", "freed=9494"), (RELEASE, "")]:
+        cases.append((service, kernel.replace(old, new, 1)))
+    if "GCL_CHANNEL_RELEASE" in kernel:
+        cases.append((service, kernel.replace("GCL_CHANNEL_RELEASE", "omitted", 1)))
+    if "GCL_ROM " in kernel:
+        rom_line = next(s for s in service.splitlines() if s.startswith("rom_checked="))
+        rom_event = next(s for s in kernel.splitlines() if "GCL_ROM " in s)
+        for old, new in [("rom_checked=", "omitted="), ("rom_config_writes=0", "rom_config_writes=1"),
+                         ("fwsec_imem=", "fwsec_imem=9"), ("fwsec_dmem=", "fwsec_dmem=9"),
+                         ("frts_pages=256", "frts_pages=255"), ("fwsec_plans=2", "fwsec_plans=1"),
+                         ("fwsec_started=0", "fwsec_started=1")]:
+            cases.append((service.replace(rom_line, rom_line.replace(old, new, 1), 1), kernel))
+        cases.append((service.replace("mmio_reads=", "mmio_reads=9", 1), kernel))
+        for old, new in [("GCL_ROM ", "ignored "), ("phase=0", "phase=1"),
+                         ("config_writes=0", "config_writes=1"), ("rc=0", "rc=1")]:
+            cases.append((service, kernel.replace(rom_event, rom_event.replace(old, new, 1), 1)))
+    for error in ("WARNING:", "IOMMU fault", "AER:", "NVRM: Xid", "gcl_pci: timeout", "error:"):
+        cases.append((service, kernel + "\n" + error))
+    for index, (log, journal) in enumerate(cases, 1):
+        try:
+            validate(log, journal, digest)
+        except ValueError:
+            continue
+        raise ValueError(f"negative control {index} accepted")
+    return len(cases)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--module", type=Path, required=True)
+    parser.add_argument("logs", nargs="+", type=Path)
+    args = parser.parse_args()
+    digest = hashlib.sha256(args.module.read_bytes()).hexdigest()
+    seen = set()
+    for path in args.logs:
+        try:
+            require(path.suffix == ".log" and not path.name.endswith(".kernel.log")
+                    and path.resolve() not in seen, "expected distinct service logs")
+            seen.add(path.resolve())
+            data = (path.read_text(), path.with_suffix(".kernel.log").read_text(), digest)
+            cards, channels, pages = validate(*data)
+            controls = self_test(*data) if args.self_test else 0
+            print(f"PASS stage log={path} sha256={digest} devices={cards} channels={channels} "
+                  f"freed={pages} executed=0 negative={controls}")
+        except ValueError as err:
+            raise ValueError(f"{path}: {err}") from err
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError) as exc:
+        sys.exit(f"FAIL stage: {exc}")

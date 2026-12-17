@@ -45,6 +45,8 @@ struct gcl_stage {
     u64 channel_dma[32];
     u32 count;
     u32 rv, wpr_lo, wpr_hi, frts, sb;
+    u32 rom[14], fwsec[32];
+    bool rom_checked;
 };
 
 static int stopped(struct gcl_stage *s)
@@ -135,6 +137,53 @@ static int geometry(struct gcl_stage *s)
     return 0;
 }
 
+/* This is the dedicated 1 MiB GA102 PROM aperture in BAR0. PCI ROM
+ * decoding only exposed the first 512 KiB on the test boards. Read-only,
+ * no PCI reconfiguration or writes to the shadow-control register. */
+extern int gcl_fwsec_plan(const u32 *, const __le64 *, u32 *, u32);
+extern int gcl_ga102_rom(const u8 *, size_t, u32, u32 *);
+static int inspect_rom(struct gcl_stage *s)
+{
+    struct pci_dev *p = s->pci;
+    void __iomem *window;
+    u32 *m = s->rom;
+    __le32 *image;
+    u32 i;
+    int rc;
+
+    if (s->fixture || stopped(s) || pci_resource_len(p, 0) < SZ_4M)
+        return -ENODEV;
+    image = kvmalloc(SZ_1M, GFP_KERNEL);
+    if (!image)
+        return -ENOMEM;
+    rc = pci_request_region(p, 0, "gcl_prom");
+    if (rc)
+        goto free;
+    window = pci_iomap_range(p, 0, 0x300000, SZ_1M);
+    if (!window) {
+        rc = -ENOMEM;
+        goto release;
+    }
+    for (i = 0; i < SZ_1M / sizeof(*image); i++) {
+        image[i] = cpu_to_le32(readl(window + 4 * i));
+        s->reads++;
+        if (!(i % 1024))
+            cond_resched();
+    }
+    pci_iounmap(p, window);
+    rc = stopped(s) ?: gcl_ga102_rom((const u8 *)image, SZ_1M,
+                                         ((u32)p->device << 16) | p->vendor, m);
+    dev_info(&p->dev, "GCL_ROM bytes=%u config_writes=0 phase=%u images=%u fwsec=%u header=%u imem=%u dmem=%u slots=%u mapper=%u mapper_size=%u layout=%08x pos=%x detail=%x rc=%d\n",
+             SZ_1M, m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], rc);
+    if (!rc)
+        s->rom_checked = true;
+release:
+    pci_release_region(p, 0);
+free:
+    kvfree(image);
+    return rc;
+}
+
 static int reserve(struct gcl_stage *s)
 {
     struct device *dev = &s->pci->dev;
@@ -185,6 +234,11 @@ static int assemble(struct gcl_stage *s)
     s->first = gcl_ga10x_wpr(s->w, req, s->loader->data, s->loader->size);
     if (!s->first || s->first >= req->vga_start)
         return -ERANGE;
+    if (s->rom_checked) {
+        rc = gcl_fwsec_plan(s->rom, req->metadata, s->fwsec, 1);
+        if (rc)
+            return rc;
+    }
     for (i = 0; i < RX_TABLES; i++)
         memcpy(s->cpu[i], s->w->tables[i], PG);
     for (i = 0; i < RX_IMAGE; i++)
@@ -264,6 +318,8 @@ static int verify(struct gcl_stage *s)
         if (rc)
             return rc;
     }
+    if (s->rom_checked && gcl_fwsec_plan(s->rom, s->req->metadata, s->fwsec, 0))
+        return -EILSEQ;
     if (memcmp(s->boot, s->loader->data + 108, 5 * PG) ||
         memcmp(s->boot + 5 * PG, s->image->data + s->w->signature, PG) ||
         memcmp(s->boot + 6 * PG, s->req->metadata, PG))
@@ -326,7 +382,7 @@ void gcl_stage_close(struct gcl_stage *s)
     kfree(s);
 }
 
-int gcl_stage_open(struct pci_dev *p, u32 fixture, u32 channels, struct gcl_stage **out)
+int gcl_stage_open(struct pci_dev *p, u32 fixture, u32 channels, bool rom, struct gcl_stage **out)
 {
     struct gcl_stage *s = kzalloc(sizeof(*s), GFP_KERNEL);
     int rc;
@@ -363,6 +419,12 @@ int gcl_stage_open(struct pci_dev *p, u32 fixture, u32 channels, struct gcl_stag
     rc = geometry(s);
     if (rc)
         goto failed;
+    if (rom) {
+        phase = "rom";
+        rc = inspect_rom(s);
+        if (rc)
+            goto failed;
+    }
     phase = "reserve";
     rc = reserve(s);
     if (rc)
@@ -419,6 +481,10 @@ ssize_t gcl_stage_show(struct gcl_stage *s, char *buf)
         rc += sysfs_emit_at(buf, rc,
             "prior_riscv=%u prior_wpr_lo_set=%u prior_wpr_hi_set=%u prior_frts=%u prior_sb=%u\n",
             !!(s->rv & BIT(7)), !!s->wpr_lo, !!s->wpr_hi, s->frts >> 16, s->sb & 0xffff);
+    if (rc > 0 && s->rom_checked)
+        rc += sysfs_emit_at(buf, rc,
+            "rom_checked=1 rom_config_writes=0 rom_images=%u fwsec_version=%u fwsec_imem=%u fwsec_dmem=%u frts_pages=%u fwsec_plans=2 fwsec_started=0\n",
+            s->rom[1], s->rom[2], s->rom[4], s->rom[5], s->fwsec[13]);
     if (rc > 0 && s->count)
         rc += sysfs_emit_at(buf, rc,
             "channels=%u channel_pages=%u channel_verified=1 gpfifo_put=0 root_installed=0\n",

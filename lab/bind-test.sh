@@ -5,7 +5,7 @@
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 die() { echo "STOP: $*" >&2; exit 1; }
-[[ $EUID == 0 && $# -ge 3 && $# -le 7 && $1 == --idle-greeter ]] || die 'expected --idle-greeter BDF SHA256 [--hardware] [(--boot-id | --stage | --channels N) [PEER]]'
+[[ $EUID == 0 && $# -ge 3 && $# -le 7 && $1 == --idle-greeter ]] || die 'expected --idle-greeter BDF SHA256 [--hardware|--hardware-rom] [(--boot-id | --stage | --channels N) [PEER]]'
 bdf=$2
 hash=$3
 peer=
@@ -17,6 +17,8 @@ stage=0
 channels=0
 shift 3
 hardware=0
+rom=0
+if [[ ${1:-} == --hardware-rom ]]; then hardware=1; rom=1; shift; fi
 if [[ ${1:-} == --hardware ]]; then hardware=1; shift; fi
 if (( $# )); then
     case $1 in
@@ -87,13 +89,16 @@ verify_module() {
 verify_module
 stage_reads=0
 verify_stage() {
-    local addr=$1 file=$pci/$1/gcl_stage first again field key
+    local addr=$1 file=$pci/$1/gcl_stage first again field key min=$((8 + rom * 262144))
     local -a words
     local -A values=()
     [[ -f $file ]] || die "stage report missing: $addr"
     first=$(cat "$file") || die "cannot read stage report: $addr"
     again=$(cat "$file") || die "cannot reread stage report: $addr"
     [[ -n $first && $first == "$again" ]] || die "unstable stage report: $addr"
+    if (( rom )); then
+        grep -Eq '^rom_checked=1 rom_config_writes=0 rom_images=[1-9][0-9]* fwsec_version=3 fwsec_imem=[1-9][0-9]* fwsec_dmem=[1-9][0-9]* frts_pages=256 fwsec_plans=2 fwsec_started=0$' <<<"$first" || die 'invalid FWSEC report'
+    fi
     printf '%s\n' "$first"
     read -r -a words <<<"${first//$'\n'/ }"
     for field in "${words[@]}"; do
@@ -119,7 +124,8 @@ verify_stage() {
        ${values[init_done]:-} == 0 && ${values[config_reply]:-} == 0 && ${values[sec2_headers]:-} == 2 &&
        ${values[prior_riscv]:-} =~ ^[01]$ && ${values[prior_wpr_lo_set]:-} =~ ^[01]$ &&
        ${values[prior_wpr_hi_set]:-} =~ ^[01]$ && ${values[prior_frts]:-} =~ ^[0-9]+$ &&
-       ${values[prior_sb]:-} =~ ^[0-9]+$ && ${values[mmio_reads]:-} =~ ^[89]$ ]] || die "invalid stage report: $addr"
+       ${values[prior_sb]:-} =~ ^[0-9]+$ && ${values[mmio_reads]:-} =~ ^[0-9]+$ &&
+       ( ${values[mmio_reads]} == "$min" || ${values[mmio_reads]} == "$((min+1))" ) ]] || die "invalid stage report: $addr"
     if (( channels )); then
         [[ ${values[channels]:-} == "$channels" && ${values[channel_pages]:-} == "$((11 * channels))" &&
            ${values[channel_verified]:-} == 1 && ${values[gpfifo_put]:-} == 0 &&
@@ -244,6 +250,7 @@ interrupted=0
 trap 'interrupted=1' INT TERM
 module_args=(bdf="$bdf" boot_id="$read_id")
 if (( stage )); then module_args+=(stage=1); fi
+if (( rom )); then module_args+=(stage_rom=1); fi
 if (( channels )); then module_args+=(stage_channels="$channels"); fi
 if [[ -n $peer ]]; then module_args+=(peer_bdf="$peer"); fi
 insmod "$ko" "${module_args[@]}"
@@ -282,7 +289,7 @@ if [[ -n $peer ]]; then
     mapfile -t lines <<<"$snapshot"
     expected_mmio=2
     if (( stage )); then
-        (( stage_reads >= 16 && stage_reads <= 18 )) || die 'invalid total stage read count'
+        (( stage_reads >= 16 + 524288*rom && stage_reads <= 18 + 524288*rom )) || die 'invalid total stage read count'
         expected_mmio=$stage_reads
     fi
     [[ ${#lines[@]} == 3 && ${lines[0]} == "mode=peer_owned bdf=$bdf peer_bdf=$peer binding_changed=1 mmio=$expected_mmio dma=0 compute=0" ]] || die 'invalid peer report'

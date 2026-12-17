@@ -1547,7 +1547,7 @@ static int gcl_gr_one(struct gcl_port *port, void __iomem *userd, u32 selector,
     const __le32 *sem = (const __le32 *)(r->image + GCL_FENCE_OFFSET);
     u32 cursor = seq % GCL_RING_ENTRIES, next = (seq + 1) % GCL_RING_ENTRIES;
     u32 tag = GCL_GR_TAG + seq;
-    u64 start;
+    u64 start, spin_until;
     int rc;
 
     if (!gcl_seq_owned(port) || readl(bar + GCL_WINDOW) != selector ||
@@ -1583,9 +1583,14 @@ static int gcl_gr_one(struct gcl_port *port, void __iomem *userd, u32 selector,
     wmb();
     writel(runlist << 16, bar + GCL_DOORBELL);
     r->gr.kicks++;
+    /* Observe the coherent release locally during the short path. Avoid
+     * an MMIO round trip per poll. Once the release arrives, GP_GET,
+     * PUT and the complete readback are still required before reuse. */
+    spin_until = ktime_get_ns() + 24 * NSEC_PER_USEC;
     do {
         r->gr.release = le32_to_cpu(READ_ONCE(*sem));
-        r->get = readl(userd + GCL_GP_GET);
+        if (r->gr.release || ktime_get_ns() >= spin_until)
+            r->get = readl(userd + GCL_GP_GET);
         if ((r->get != cursor && r->get != next) || (r->gr.release && r->gr.release != tag))
             return -EBADMSG;
         if (r->gr.release == tag && r->get == next) {
@@ -1616,7 +1621,10 @@ static int gcl_gr_one(struct gcl_port *port, void __iomem *userd, u32 selector,
             r->gr.done++;
             return 0;
         }
-        gcl_engine_wait(10);
+        if (ktime_get_ns() < spin_until)
+            cpu_relax();
+        else
+            gcl_engine_wait(10);
     } while (ktime_get_ns() < deadline);
     return -ETIMEDOUT;
 }

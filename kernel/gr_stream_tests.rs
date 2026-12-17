@@ -58,6 +58,7 @@ fn execute(buf: &mut [u64], seq: u32) {
 fn all_519_completions_preserve_ring_history_and_match_full_page_crcs() {
     let mut buf = vec![u64::MAX; EXTENDED / 8];
     let mut crc = u32::MAX;
+    let mut digest = 0;
     let mut first = None;
     for seq in 0..519 {
         assert_eq!(stream(&mut buf, if seq == 0 { 1 } else { 4 }, seq), 0);
@@ -95,6 +96,9 @@ fn all_519_completions_preserve_ring_history_and_match_full_page_crcs() {
                 crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
             }
         }
+        // SAFETY: this test owns the full aligned image after readback.
+        digest = unsafe { gcl_gr_digest(buf.as_ptr().cast(), EXTENDED, digest) };
+        assert_eq!(digest, !crc, "incremental digest at sequence {seq}");
         match seq + 1 {
             2 => assert_eq!(!crc, 0xc778_18e8),
             16 => assert_eq!(!crc, 0xa7d3_0154),

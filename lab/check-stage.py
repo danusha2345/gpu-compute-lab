@@ -20,6 +20,7 @@ Steps 42..44 reuse a single GR channel, including a GPFIFO wrap at step 44.
 Steps 45..48 submit distinct GR slots in batches, including a split across slot 511.
 Steps 49..51 execute one of three fixed bytecode programs via the SM86 interpreter.
 Step 52 checks a seven-instruction client program using the same interpreter.
+Step 53 rotates three bytecode programs over 519 submissions on one channel.
 """
 import argparse
 import hashlib
@@ -55,9 +56,10 @@ CE_EVENTS = (
 GR_EVENTS = ("GCL_GR_INFO", "GCL_PRAMIN", "GCL_GR_CONTEXT", "GCL_GR_RUN")
 VM_EVENTS = ("GCL_ROOT_ACK", "GCL_VM")
 OP_TAGS = tuple(dict.fromkeys(tuple(tag for _, tag in CE_EVENTS) + GR_EVENTS +
-                              ("GCL_GR_STREAM", "GCL_GR_BATCH", "GCL_GR_PROGRAM") + VM_EVENTS))
+                              ("GCL_GR_STREAM", "GCL_GR_BATCH", "GCL_GR_PROGRAM", "GCL_GR_SERIES")
+                              + VM_EVENTS))
 OP_RECORD = re.compile(r"\b(?:GCL_(?:CE|GR)_\w+|" + "|".join(OP_TAGS) + r")\b")
-GR_JOBS = {42: 2, 43: 16, 44: 519, 45: 2, 46: 16, 47: 519, 48: 519}
+GR_JOBS = {42: 2, 43: 16, 44: 519, 45: 2, 46: 16, 47: 519, 48: 519, 53: 519}
 GR_BATCH_DEPTH = {45: 2, 46: 4, 47: 8, 48: 7}
 GR_LENGTHS = (1, 127, 128, 129, 1023, 1024, 65, 257)
 # CRC32 of all 4 KiB DST pages in submission order, including inactive tails.
@@ -65,10 +67,14 @@ GR_DST_CRC = {2: "c77818e8", 16: "a7d30154", 519: "ce2a3de1"}
 # Step -> (program ID, instruction count, CRC32 of all 1024 DST words).
 GR_PROGRAMS = {49: (0, 1, "5a5aac70"), 50: (1, 8, "38477020"),
                51: (2, 256, "b0b86072"), 52: (3, 7, "72eadef3")}
+# Step -> (programs, words per launch, CRC32 across all DST pages).
+GR_CLIENT_SERIES = {53: (3, 129, "2221315e")}
 # GCL_GR_RUN reports the last command length, not the combined payload.
 GR_WORDS = {33: 0, 34: 0, 35: 0, 36: 1, 37: 127, 38: 128, 39: 129, 40: 1023, 41: 1024,
             **{step: 129 for step in GR_PROGRAMS},
-            **{step: GR_LENGTHS[(jobs-1) % len(GR_LENGTHS)] for step, jobs in GR_JOBS.items()}}
+            **{step: GR_LENGTHS[(jobs-1) % len(GR_LENGTHS)] for step, jobs in GR_JOBS.items()
+               if step not in GR_CLIENT_SERIES},
+            **{step: words for step, (_, words, _) in GR_CLIENT_SERIES.items()}}
 
 
 class Stream(NamedTuple):
@@ -186,7 +192,7 @@ def engine_report(row, addr, report):
     channels, _, rom, falcon = report
     require(channels and falcon, f"{addr} engine run without channels or Falcon images")
     _, _, stride = falcon
-    step = int(field(row, "step", "[1-9]|[1-4][0-9]|5[0-2]"))
+    step = int(field(row, "step", "[1-9]|[1-4][0-9]|5[0-3]"))
     frts = int(step >= 3)
     imem = int(field(rom, "imem", r"\d+"))
     sizes = [("gsp_imem", imem), ("gsp_dmem", stride - imem)]
@@ -334,8 +340,15 @@ def gr_layout(sizes):
     return reserved, pages
 
 
-def validate_gr_stream(rows, jobs, elapsed, depth, kicks):
-    tag = "GCL_GR_BATCH" if depth > 1 else "GCL_GR_STREAM"
+def gr_stream_tag(step):
+    if step in GR_CLIENT_SERIES:
+        return "GCL_GR_SERIES"
+    return "GCL_GR_BATCH" if step in GR_BATCH_DEPTH else "GCL_GR_STREAM"
+
+
+def validate_gr_stream(rows, step, elapsed, depth, kicks):
+    jobs = GR_JOBS[step]
+    tag = gr_stream_tag(step)
     row = one(rows, tag + " ", "")
     low, high, total = (int(field(row, key, "[1-9][0-9]{0,9}"))
                         for key in ("min_ns", "max_ns", "total_ns"))
@@ -343,9 +356,15 @@ def validate_gr_stream(rows, jobs, elapsed, depth, kicks):
     # Both extrema must occur. A single kick requires low == high == elapsed.
     require(low <= high and low*(kicks-1) + high <= elapsed <= high*(kicks-1) + low
             and elapsed <= total <= 2_000_000_000, "inconsistent GR stream durations")
-    cycles, tail = divmod(jobs, len(GR_LENGTHS))
-    words = cycles * sum(GR_LENGTHS) + sum(GR_LENGTHS[:tail])
     prefix = f"{tag} jobs={jobs} done={jobs} "
+    if step in GR_CLIENT_SERIES:
+        programs, length, crc = GR_CLIENT_SERIES[step]
+        words = length * jobs
+        prefix += f"programs={programs} "
+    else:
+        cycles, tail = divmod(jobs, len(GR_LENGTHS))
+        words = cycles * sum(GR_LENGTHS) + sum(GR_LENGTHS[:tail])
+        crc = GR_DST_CRC[jobs]
     if depth > 1:
         prefix += f"depth={depth} "
     prefix += f"kicks={kicks} wraps={jobs//512} "
@@ -355,7 +374,7 @@ def validate_gr_stream(rows, jobs, elapsed, depth, kicks):
                     for first in range(0, jobs, depth))
         prefix += f"split={split} tail={jobs%depth} "
     require(row == (f"{prefix}words={words} min_ns={low} max_ns={high} total_ns={total} "
-                    f"dst_crc32={GR_DST_CRC[jobs]} rc=0"),
+                    f"dst_crc32={crc} rc=0"),
             "wrong GR stream accounting")
 
 
@@ -382,10 +401,11 @@ def validate_gr(rows, step):
     extra_pages = 6 * (depth - 1)
     cursor = jobs % 512
     release = 0x9c310086 + jobs - 1 if jobs else 0
+    if step in GR_PROGRAMS or step in GR_CLIENT_SERIES:
+        # A single mapped read-only bytecode page, also reused across the series.
+        extra_pages += 1
     if step in GR_PROGRAMS:
         program, instructions, crc = GR_PROGRAMS[step]
-        # A distinct mapped read-only bytecode page, even for RETURN r0.
-        extra_pages += 1
         release += program
         require(one(rows, "GCL_GR_PROGRAM ", "") ==
                 (f"GCL_GR_PROGRAM id={program} instructions={instructions} registers=23 "
@@ -397,7 +417,7 @@ def validate_gr(rows, step):
                     f"release={release:08x} checked={checked} elapsed_ns={elapsed} rc=0"),
             "wrong GR dispatch, RELEASE0, byte count or duration")
     if step in GR_JOBS:
-        validate_gr_stream(rows, jobs, elapsed, depth, kicks)
+        validate_gr_stream(rows, step, elapsed, depth, kicks)
     return 9 + extra_pages + pages
 
 
@@ -406,7 +426,7 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
     expected = list(GR_EVENTS) if step in GR_WORDS else [
         tag for minimum, tag in CE_EVENTS if step >= minimum]
     if step in GR_JOBS:
-        expected.append("GCL_GR_BATCH" if step in GR_BATCH_DEPTH else "GCL_GR_STREAM")
+        expected.append(gr_stream_tag(step))
     elif step in GR_PROGRAMS:
         expected.append("GCL_GR_PROGRAM")
     if step >= 6:
@@ -749,7 +769,7 @@ def add_mode_args(parser):
              "ce-remap", "ce-rotate", "ce-tlb-wrap", "gr-info", "gr-golden", "gr-context",
              "gr-one", "gr-127", "gr-128", "gr-129", "gr-1023", "gr-1024",
              "gr-reuse", "gr-stream", "gr-wrap", "gr-pair", "gr-batch", "gr-batch-wrap", "gr-cross",
-             "gr-program-one", "gr-program-mix", "gr-program-full", "gr-client")
+             "gr-program-one", "gr-program-mix", "gr-program-full", "gr-client", "gr-series")
     for step, name in enumerate(names, 3):
         modes.add_argument("--" + name, dest="step", action="store_const", const=step)
 

@@ -729,7 +729,7 @@ static const struct gcl_ce_profile gcl_ce_profiles[] = {
     [30] = { 4, 2, 2, 32768, 8192, 8192 },
     [31] = { 16, 2, 2, 131072, 8192, 8192 },
     [32] = { 1040, 2, 2, 8519680, 8192, 8192 },
-    [33 ... 52] = { 0, 1, 1 }, /* GR does not use a CE job profile. */
+    [33 ... 53] = { 0, 1, 1 }, /* GR does not use a CE job profile. */
 };
 
 static const struct gcl_ce_profile *gcl_profile(u32 step)
@@ -799,6 +799,59 @@ struct gcl_gr_profile {
     u32 jobs, words, digest, depth;
 };
 
+#define GCL_SERIES 53U
+#define GCL_SERIES_JOBS 519U
+#define GCL_SERIES_MAX 8U
+struct gcl_series_code {
+    u32 len;
+    u8 ops[2048];
+};
+
+static char series_hex[GCL_SERIES_MAX * 4097] __ro_after_init;
+module_param_string(gr_series, series_hex, sizeof(series_hex), 0);
+static struct gcl_series_code series_code[GCL_SERIES_MAX] __ro_after_init;
+static u32 series_count __ro_after_init;
+static u32 series_crc[GCL_SERIES_JOBS] __ro_after_init;
+static struct gcl_gr_profile series_profile __ro_after_init = {
+    GCL_SERIES_JOBS, GCL_SERIES_JOBS * 129, 0, 1
+};
+extern int gcl_series_reference(const u8 *, size_t, u32, u32, u32 *);
+extern int gcl_series_image(u8 *, size_t, u64, u64, u32, const u8 *, size_t, u64, u32);
+
+/* Decode once before PCI registration. Keep only the bounded immutable
+ * snapshots and their expected cumulative CRC at each retirement. */
+static int __init gcl_series_init(void)
+{
+    char *rest = series_hex, *code;
+    u32 seq, crc = 0;
+
+    while ((code = strsep(&rest, ":"))) {
+        size_t n = strlen(code);
+        struct gcl_series_code *slot;
+
+        if (series_count >= GCL_SERIES_MAX || !n || n % 16)
+            return -EINVAL;
+        slot = &series_code[series_count++];
+        if (n > sizeof(slot->ops) * 2 || hex2bin(slot->ops, code, n / 2))
+            return -EINVAL;
+        slot->len = n / 2;
+    }
+    memzero_explicit(series_hex, sizeof(series_hex));
+    if (series_count < 2)
+        return -EINVAL;
+    for (seq = 0; seq < GCL_SERIES_JOBS; ++seq) {
+        const struct gcl_series_code *slot = &series_code[seq % series_count];
+
+        if (gcl_series_reference(slot->ops, slot->len, seq, crc, &series_crc[seq]))
+            return -EINVAL;
+        crc = series_crc[seq];
+        if (!(seq % 16))
+            cond_resched();
+    }
+    series_profile.digest = crc;
+    return 0;
+}
+
 static const struct gcl_gr_profile *gcl_gr_profile(u32 step)
 {
     static const struct gcl_gr_profile profiles[] = {
@@ -812,6 +865,8 @@ static const struct gcl_gr_profile *gcl_gr_profile(u32 step)
     };
     u32 index = step - GCL_GR_REPEAT;
 
+    if (step == GCL_SERIES)
+        return series_count >= 2 ? &series_profile : NULL;
     return index < ARRAY_SIZE(profiles) ? &profiles[index] : NULL;
 }
 
@@ -832,6 +887,10 @@ int __init gcl_client_init(u32 step)
 {
     size_t n = strlen(client_hex);
 
+    if (step == GCL_SERIES)
+        return n ? -EINVAL : gcl_series_init();
+    if (series_hex[0])
+        return -EINVAL;
     if (step != 52)
         return n ? -EINVAL : 0;
     if (!n || n % 16 || n > sizeof(client_ops) * 2 ||
@@ -866,7 +925,7 @@ static u32 gcl_gr_bytes(u32 step)
 {
     const struct gcl_gr_profile *p = gcl_gr_profile(step);
 
-    if (gcl_program_profile(step))
+    if (step == GCL_SERIES || gcl_program_profile(step))
         return GCL_GR_IMAGE + PG;
     /* Each additional lane needs a private push buffer, release, input,
      * output, CB0 and QMD. Tables, ring and program remain shared. */
@@ -896,6 +955,15 @@ static int gcl_gr_image(struct gcl_port *port, u32 mode)
     struct gcl_live *run = port->run;
     const struct gcl_gr_profile *p = gcl_gr_profile(run->step);
 
+    if (run->step == GCL_SERIES) {
+        const struct gcl_series_code *slot;
+
+        if (!p || run->gr.seq >= p->jobs || series_count < 2)
+            return -EINVAL;
+        slot = &series_code[run->gr.seq % series_count];
+        return gcl_series_image(run->image, run->image_len, run->image_dma, port->stage->mask,
+                                mode, slot->ops, slot->len, run->gr.dma, run->gr.seq);
+    }
     if (run->step == 52)
         return gcl_client_image(run->image, run->image_len, run->image_dma, port->stage->mask,
                                 mode, client_ops, client_profile.instructions * 8, run->gr.dma);
@@ -930,7 +998,7 @@ static int gcl_gr_validate(struct gcl_port *port, bool prepare)
               (!run->fenced && (run->submitted || run->gr.done)) ||
               run->gr.seq != (run->fenced ? rounddown(p->jobs - 1, p->depth) : 0)))
         return -ESTALE;
-    if (prog)
+    if (prog || run->step == GCL_SERIES)
         words = 129;
     else
         words = p ? gcl_gr_words(run->fenced ? p->jobs - 1 : 0) : counts[index];
@@ -1672,12 +1740,15 @@ static int gcl_gr_group(struct gcl_port *port, void __iomem *userd, u32 selector
             if (gcl_gr_signal(r, lane) != GCL_GR_TAG + seq - depth + lane)
                 return -ESTALE;
         dma_rmb();
+        if (r->step == GCL_SERIES &&
+            (r->gr.seq != seq - 1 || gcl_gr_image(port, 2)))
+            return -ESTALE;
         r->gr.seq = seq;
         rc = gcl_gr_image(port, 4);
         if (rc)
             return rc;
     }
-    if (p)
+    if (p && r->step != GCL_SERIES)
         r->gr.words = gcl_gr_words(seq + count - 1);
     for (lane = 0; lane < count; lane++)
         if (gcl_gr_signal(r, lane))
@@ -1729,6 +1800,8 @@ static int gcl_gr_group(struct gcl_port *port, void __iomem *userd, u32 selector
             }
             if (gcl_program_profile(r->step) || (p && depth == 1))
                 r->gr.digest = gcl_gr_digest(r->image, r->image_len, r->gr.digest);
+            if (r->step == GCL_SERIES && r->gr.digest != series_crc[seq])
+                return -EILSEQ;
             ns = end - start;
             if (!seq || ns < r->gr.minimum)
                 r->gr.minimum = ns;
@@ -1736,7 +1809,7 @@ static int gcl_gr_group(struct gcl_port *port, void __iomem *userd, u32 selector
             r->gr.elapsed += ns;
             r->gr.checked += r->image_len;
             for (lane = 0; lane < count; lane++)
-                r->gr.payload += p ? gcl_gr_words(seq + lane) : r->gr.words;
+                r->gr.payload += p && r->step != GCL_SERIES ? gcl_gr_words(seq + lane) : r->gr.words;
             r->gr.wraps += cursor + count >= GCL_RING_ENTRIES;
             r->gr.split += cursor + count > GCL_RING_ENTRIES;
             r->gr.done += count;
@@ -2226,7 +2299,7 @@ static int gcl_vm_verify(struct gcl_port *port)
         u32 cursor = jobs % GCL_RING_ENTRIES;
         u32 release = jobs ? GCL_GR_TAG + gcl_gr_bias(run->step) + jobs - 1 : 0;
         expected = 17 + 8 * golden + 8 * compute;
-        mapped = 9 + !!prog + 6 * (depth - 1) + run->gr.mapped;
+        mapped = 9 + (prog || run->step == GCL_SERIES) + 6 * (depth - 1) + run->gr.mapped;
         if (!rc && (gcl_method_check(port) || run->method_bytes != t[16] || t[33] != PG ||
                     t[34] != PG || t[35] != 1 || t[36] != 1 || t[41] || t[42] ||
                     !run->gr.restored || run->gr.freed != golden + compute ||
@@ -2244,7 +2317,11 @@ static int gcl_vm_verify(struct gcl_port *port)
                  run->gr.freed, run->gr.restored, rc);
         dev_info(&port->p->dev, "GCL_GR_RUN words=%u put=%u get=%u release=%08x checked=%u elapsed_ns=%llu rc=%d\n",
                  run->gr.words, run->put, run->get, run->gr.release, run->gr.checked, run->gr.elapsed, rc);
-        if (prog)
+        if (run->step == GCL_SERIES)
+            dev_info(&port->p->dev, "GCL_GR_SERIES jobs=%u done=%u programs=%u kicks=%u wraps=%u words=%u min_ns=%llu max_ns=%llu total_ns=%llu dst_crc32=%08x rc=%d\n",
+                     jobs, run->gr.done, series_count, run->gr.kicks, run->gr.wraps, run->gr.payload,
+                     run->gr.minimum, run->gr.maximum, run->gr.total, run->gr.digest, rc);
+        else if (prog)
             dev_info(&port->p->dev, "GCL_GR_PROGRAM id=%u instructions=%u registers=23 text=2048 cb0=384 dst_crc32=%08x rc=%d\n",
                      prog->id, prog->instructions, run->gr.digest, rc);
         else if (depth > 1)

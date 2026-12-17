@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! SM86 interpreter with one read-only page of verified bytecode.
-//! The PCI entry point still accepts only built-in profiles.
+//! Profiles, a single client upload, or an ordered series on one channel.
 use super::*;
 #[path = "program_code.rs"]
 mod code;
@@ -15,6 +15,7 @@ const OPS: u64 = WINDOW + 18 * PAGE;
 const COUNT: u32 = 129;
 const BASE: u32 = 0xffff_fffe;
 const TAG: u32 = 0x9c31_0086;
+const SERIES_LIMIT: u32 = 519;
 
 // Prevent source drift even if another machine program has the same size.
 // lab/verify-transform.py separately checks the SHA and register count.
@@ -108,14 +109,26 @@ impl Program<'_> {
 #[inline(never)]
 fn prepare(image: &mut ProgramImage, job: &Job, p: Program<'_>) -> Result<(), i32> {
     let m = &mut image.m;
-    build(m, job)?;
-    m.tables[4][18] = mmu::pte(job.dma + 14 * PAGE, Sys, Access::ReadOnly, false)
-        .ok_or(INVALID)?
-        .to_le();
-    m.text[..INTERPRETER.len()].copy_from_slice(INTERPRETER);
-    m.cb[0x178 / 4] = (OPS as u32).to_le();
-    m.cb[0x17c / 4] = ((OPS >> 32) as u32).to_le();
-    m.qmd[20] = ((u32::from_le(m.qmd[20]) & !0xff00) | (23 << 8)).to_le();
+    if job.seq == 0 {
+        build(m, job)?;
+        m.tables[4][18] = mmu::pte(job.dma + 14 * PAGE, Sys, Access::ReadOnly, false)
+            .ok_or(INVALID)?
+            .to_le();
+        m.text[..INTERPRETER.len()].copy_from_slice(INTERPRETER);
+        m.cb[0x178 / 4] = (OPS as u32).to_le();
+        m.cb[0x17c / 4] = ((OPS >> 32) as u32).to_le();
+        m.qmd[20] = ((u32::from_le(m.qmd[20]) & !0xff00) | (23 << 8)).to_le();
+    } else {
+        // One outstanding launch. Keep the same input and launch shape.
+        // Only the release payload and the next GPFIFO slot change.
+        m.ring[(job.seq & 511) as usize] =
+            gpfifo::encode(WINDOW + 3 * PAGE, (gpu::PUSH_WORDS * 4) as u32, false)
+                .ok_or(INVALID)?
+                .to_le();
+        m.signal[0] = 0;
+        m.qmd[26] = job.tag.to_le();
+        image.ops.fill(0);
+    }
     for (pc, op) in image
         .ops
         .as_chunks_mut::<2>()
@@ -126,14 +139,14 @@ fn prepare(image: &mut ProgramImage, job: &Job, p: Program<'_>) -> Result<(), i3
     {
         *op = p.instruction(pc);
     }
-    for (i, (&x, y)) in m
-        .src
-        .iter()
-        .zip(&mut m.dst)
-        .take(COUNT as usize)
-        .enumerate()
-    {
-        *y = (!p.result(u32::from_le(x), BASE.wrapping_add(i as u32))?).to_le();
+    for (i, (&x, y)) in m.src.iter().zip(&mut m.dst).enumerate() {
+        let x = u32::from_le(x);
+        *y = if i < COUNT as usize {
+            !p.result(x, BASE.wrapping_add(i as u32))?
+        } else {
+            x ^ job.tag
+        }
+        .to_le();
     }
     Ok(())
 }
@@ -177,13 +190,32 @@ fn expected_word(p: Program<'_>, i: usize) -> u32 {
     }
 }
 
-#[inline(never)]
-fn check(image: &ProgramImage, job: &Job, p: Program<'_>, done: bool) -> Check {
+fn source(i: usize) -> u32 {
+    (i as u64 * 0x94d0_49bb) as u32 ^ 0x81ff_23ab
+}
+
+fn check_head(image: &ProgramImage, job: &Job, done: bool) -> Check {
     let m = &image.m;
     mappings_for(m, job, true)?;
     commands(m, job, done)?;
-    let source = |i: usize| (i as u64 * 0x94d0_49bb) as u32 ^ 0x81ff_23ab;
-    check_words(8, &m.src, source)?;
+    check_words(8, &m.src, source)
+}
+
+fn check_descriptors(image: &ProgramImage, job: &Job) -> Check {
+    let m = &image.m;
+    for (i, &v) in m.text.iter().enumerate() {
+        if v != INTERPRETER.get(i).copied().unwrap_or(0) {
+            return Err((10 * 4096 + i) as i32);
+        }
+    }
+    descriptors_for(m, job, true)?;
+    check_words(13, &image.prefetch, |_| 0)
+}
+
+#[inline(never)]
+fn check(image: &ProgramImage, job: &Job, p: Program<'_>, done: bool) -> Check {
+    let m = &image.m;
+    check_head(image, job, done)?;
     for (i, &got) in m.dst.iter().enumerate() {
         let x = source(i);
         let expected = if i >= COUNT as usize {
@@ -197,13 +229,7 @@ fn check(image: &ProgramImage, job: &Job, p: Program<'_>, done: bool) -> Check {
             return Err((9 * 4096 + i * 4) as i32 + (diff.trailing_zeros() / 8) as i32);
         }
     }
-    for (i, &v) in m.text.iter().enumerate() {
-        if v != INTERPRETER.get(i).copied().unwrap_or(0) {
-            return Err((10 * 4096 + i) as i32);
-        }
-    }
-    descriptors_for(m, job, true)?;
-    check_words(13, &image.prefetch, |_| 0)?;
+    check_descriptors(image, job)?;
     check_words(14, &image.ops, |i| expected_word(p, i))?;
     if crc32(&m.src) != 0xcef1_3743
         || p.fingerprints(done).is_some_and(|(ops_crc, dst_crc)| {
@@ -242,7 +268,7 @@ pub unsafe extern "C" fn gcl_gr_program(
         _ => return INVALID,
     };
     // SAFETY: the C caller owns the image for the duration of this call.
-    unsafe { process(cpu, len, dma, mask, mode, p, TAG + program, context_dma) }
+    unsafe { process(cpu, len, dma, mask, mode, p, TAG + program, context_dma, 0) }
 }
 
 /// Rust-only bridge. The caller retains the job snapshot until retirement.
@@ -271,6 +297,7 @@ pub(crate) fn client_program(
             Program::Client(bytes),
             tag,
             context_dma,
+            0,
         )
     }
 }
@@ -284,9 +311,13 @@ unsafe fn process(
     p: Program<'_>,
     tag: u32,
     context_dma: u64,
+    seq: u32,
 ) -> i32 {
     let ptr = cpu.cast::<ProgramImage>();
-    if mode > 3
+    if mode > 4
+        || seq >= SERIES_LIMIT
+        || (mode == 1 && seq != 0)
+        || (mode == 4 && seq == 0)
         || len != PROGRAM_LEN
         || ptr.is_null()
         || !ptr.is_aligned()
@@ -312,17 +343,34 @@ unsafe fn process(
         tag,
         extra: true,
         context_dma,
-        seq: 0,
+        seq,
     };
     if mode == 1 {
         // SAFETY: caller provides an exclusive buffer of the checked size.
         unsafe { cpu.write_bytes(0, len) };
+    } else if mode == 4 {
+        // The adapter validated the previous OPS and DST against its own
+        // snapshot in mode 2. Never interpret old code read back from DMA.
+        // Recheck the retained pages and the exact preceding release here.
+        let prev = Job {
+            seq: seq - 1,
+            tag: TAG + seq - 1,
+            ..job
+        };
+        // SAFETY: all pages returned to the adapter before mode 4.
+        let image = unsafe { &*ptr };
+        if check_head(image, &prev, true).is_err() || check_descriptors(image, &prev).is_err() {
+            return MISMATCH;
+        }
+    }
+    if matches!(mode, 1 | 4) {
+        // SAFETY: the initialized image remains exclusively CPU-owned.
         if let Err(rc) = prepare(unsafe { &mut *ptr }, &job, p) {
             return rc;
         }
     }
     // SAFETY: initialized and exclusively held with no pending GPU writers.
-    match check(unsafe { &*ptr }, &job, p, mode >= 2) {
+    match check(unsafe { &*ptr }, &job, p, matches!(mode, 2 | 3)) {
         Err(offset) if mode == 3 => offset,
         Ok(()) if mode == 3 => -1,
         Err(_) => MISMATCH,
@@ -336,11 +384,30 @@ const CLIENT_TAG: u32 = TAG + 3;
 /// Caller provides n readable bytes and an exclusive aligned digest word.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_client_reference(ptr: *const u8, n: usize, digest: *mut u32) -> i32 {
-    if ptr.is_null()
+    // SAFETY: identical ownership, one page and the original client tag.
+    unsafe { gcl_series_reference(ptr, n, CLIENT_TAG - TAG, 0, digest) }
+}
+
+/// Extend the host CRC by one entire little-endian destination page.
+///
+/// # Safety
+/// Caller provides n readable bytes and an exclusive disjoint digest word.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_series_reference(
+    ptr: *const u8,
+    n: usize,
+    seq: u32,
+    previous: u32,
+    digest: *mut u32,
+) -> i32 {
+    if seq >= SERIES_LIMIT
+        || ptr.is_null()
         || n > code::MAX
         || digest.is_null()
         || !digest.is_aligned()
         || ptr.addr().checked_add(n).is_none()
+        || digest.addr().checked_add(4).is_none()
+        || (ptr.addr() < digest.addr() + 4 && digest.addr() < ptr.addr() + n)
     {
         return INVALID;
     }
@@ -349,7 +416,7 @@ pub unsafe extern "C" fn gcl_client_reference(ptr: *const u8, n: usize, digest: 
     if code::verify(bytes).is_err() {
         return INVALID;
     }
-    let mut crc = !0u32;
+    let mut crc = !previous;
     for i in 0..1024u32 {
         let x = i.wrapping_mul(0x94d0_49bb) ^ 0x81ff_23ab;
         let y = if i < COUNT {
@@ -358,7 +425,7 @@ pub unsafe extern "C" fn gcl_client_reference(ptr: *const u8, n: usize, digest: 
             };
             y
         } else {
-            x ^ CLIENT_TAG
+            x ^ (TAG + seq)
         };
         crc ^= y;
         for _ in 0..32 {
@@ -384,6 +451,74 @@ pub unsafe extern "C" fn gcl_client_image(
     n: usize,
     context_dma: u64,
 ) -> i32 {
+    // SAFETY: original single-launch ABI, with its own fixed release tag.
+    unsafe {
+        image_for_client(
+            cpu,
+            len,
+            dma,
+            mask,
+            mode,
+            ptr,
+            n,
+            context_dma,
+            0,
+            CLIENT_TAG,
+        )
+    }
+}
+
+/// Modes 0, 2 and 3 check a staged launch, completion and first mismatch.
+/// Mode 1 starts at seq=0. Mode 4 stages seq=1..518 with a new snapshot.
+///
+/// # Safety
+/// Same ownership and DMA ordering as gcl_client_image. Before mode 4 the
+/// adapter must observe GP_GET and RELEASE0, issue dma_rmb, and successfully
+/// check mode 2 using the previous snapshot. No intervening DMA or writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_series_image(
+    cpu: *mut u8,
+    len: usize,
+    dma: u64,
+    mask: u64,
+    mode: u32,
+    ptr: *const u8,
+    n: usize,
+    context_dma: u64,
+    seq: u32,
+) -> i32 {
+    if seq >= SERIES_LIMIT {
+        return INVALID;
+    }
+    // SAFETY: private code and image as required by the adapter contract.
+    unsafe {
+        image_for_client(
+            cpu,
+            len,
+            dma,
+            mask,
+            mode,
+            ptr,
+            n,
+            context_dma,
+            seq,
+            TAG + seq,
+        )
+    }
+}
+
+unsafe fn image_for_client(
+    cpu: *mut u8,
+    len: usize,
+    dma: u64,
+    mask: u64,
+    mode: u32,
+    ptr: *const u8,
+    n: usize,
+    context_dma: u64,
+    seq: u32,
+    tag: u32,
+) -> i32 {
     if ptr.is_null()
         || n > code::MAX
         || len != PROGRAM_LEN
@@ -407,8 +542,9 @@ pub unsafe extern "C" fn gcl_client_image(
             mask,
             mode,
             Program::Client(bytes),
-            CLIENT_TAG,
+            tag,
             context_dma,
+            seq,
         )
     }
 }

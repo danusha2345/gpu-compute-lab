@@ -188,8 +188,7 @@ fn reject_invalid_program_extents_before_touching_the_image() {
     }
 }
 
-#[test]
-fn client_ffi_checks_reference_aliases_and_release() {
+fn client_code() -> Vec<u8> {
     let code = [
         0x5bad_f00d_0000_0201u64,
         0x02000305,
@@ -199,7 +198,12 @@ fn client_ffi_checks_reference_aliases_and_release() {
         0x0504060c,
         0x60000,
     ];
-    let code: Vec<u8> = code.into_iter().flat_map(u64::to_le_bytes).collect();
+    code.into_iter().flat_map(u64::to_le_bytes).collect()
+}
+
+#[test]
+fn client_ffi_checks_reference_aliases_and_release() {
+    let code = client_code();
     let mut m = vec![0u64; 15 * 512];
     let mut crc = 0;
     let ptr = m.as_mut_ptr().cast::<u8>();
@@ -229,4 +233,153 @@ fn client_ffi_checks_reference_aliases_and_release() {
     assert_eq!(unsafe { gcl_gr_digest(ptr, PROGRAM_LEN, 0) }, crc);
     m[7 * 512] = u64::from(CLIENT_TAG - 1).to_le();
     assert_eq!(call(2, code.as_ptr(), code.len()), MISMATCH);
+}
+
+fn series(buf: &mut [u64], mode: u32, code: &[u8], seq: u32) -> i32 {
+    // SAFETY: disjoint, aligned host image, no DMA, private snapshot.
+    unsafe {
+        gcl_series_image(
+            buf.as_mut_ptr().cast(),
+            size_of_val(buf),
+            DMA,
+            MASK,
+            mode,
+            code.as_ptr(),
+            code.len(),
+            CONTEXT,
+            seq,
+        )
+    }
+}
+
+#[test]
+fn series_switches_programs_across_wrap_and_chains_all_dst_pages() {
+    let mut full = [2, 0, 0, 1, 0, 0, 0, 0].repeat(255);
+    full.extend_from_slice(&[0; 8]);
+    let programs = [client_code(), vec![0; 8], full];
+    let mut buf = vec![u64::MAX; 15 * 512];
+    let mut previous = 0;
+    for seq in 0..519u32 {
+        let code = &programs[seq as usize % 3];
+        let tag = TAG + seq;
+        let old = buf.clone();
+        let mode = if seq == 0 { 1 } else { 4 };
+        assert_eq!(series(&mut buf, mode, code, seq), 0);
+        assert_eq!(series(&mut buf, 0, code, seq), 0);
+        assert_eq!(word(&buf, 12, 26), tag);
+        assert_eq!(word(&buf, 7, 0), 0);
+        if seq > 0 {
+            for page in [0, 1, 2, 3, 4, 6, 8, 10, 11, 13] {
+                let range = page * 512..(page + 1) * 512;
+                assert_eq!(buf[range.clone()], old[range]);
+            }
+        }
+        for i in 0..512 {
+            let entry = if i <= seq as usize {
+                0x0000_3080_4020_3000
+            } else {
+                0
+            };
+            assert_eq!(u64::from_le(buf[5 * 512 + i]), entry);
+        }
+        // Compute directly from the three client formulas, not the VM.
+        for i in 0..1024 {
+            let x = (i as u32).wrapping_mul(0x94d0_49bb) ^ 0x81ff_23ab;
+            assert_eq!(word(&buf, 8, i), x);
+            if i >= 129 {
+                assert_eq!(word(&buf, 9, i), x ^ tag);
+                continue;
+            }
+            let index = (i as u32).wrapping_sub(2);
+            let key = 0x5bad_f00d;
+            let y = match seq % 3 {
+                0 if x < key => (x ^ key).wrapping_shl(index),
+                0 => (x ^ key).wrapping_shr(index),
+                1 => x,
+                _ => x.wrapping_add(index.wrapping_mul(255)),
+            };
+            assert_eq!(word(&buf, 9, i), !y);
+            buf[9 * 512 + i / 2] ^= (u64::from(u32::MAX) << (32 * (i % 2))).to_le();
+        }
+        buf[7 * 512] = u64::from(tag).to_le();
+        assert_eq!(series(&mut buf, 2, code, seq), 0);
+        let mut expected = 0;
+        // SAFETY: the CPU owns all buffers and the completed image.
+        unsafe {
+            assert_eq!(
+                gcl_series_reference(code.as_ptr(), code.len(), seq, previous, &mut expected),
+                0
+            );
+            previous = gcl_gr_digest(buf.as_ptr().cast(), PROGRAM_LEN, previous);
+        }
+        assert_eq!(previous, expected);
+        if seq == 511 || seq == 512 {
+            assert_eq!(series(&mut buf, 3, code, seq), -1);
+            assert_eq!(series(&mut buf, 2, code, seq - 1), MISMATCH);
+        }
+    }
+    // Independent zlib.crc32 across all 519 pages (lab/test-live-log.py).
+    assert_eq!(previous, 0x2221_315e);
+}
+
+#[test]
+fn series_rejects_bad_transitions_and_aliases_without_writes() {
+    let code = [0; 8];
+    let mut buf = vec![0; 15 * 512];
+    assert_eq!(series(&mut buf, 1, &code, 0), 0);
+    let before = buf.clone();
+    for (mode, seq) in [(1, 1), (4, 0), (5, 1), (4, 519), (2, u32::MAX)] {
+        assert_eq!(series(&mut buf, mode, &code, seq), INVALID);
+    }
+    assert_eq!(series(&mut buf, 4, &code, 1), MISMATCH);
+    assert_eq!(buf, before);
+    execute(&mut buf, 0);
+    assert_eq!(series(&mut buf, 2, &code, 0), 0);
+    let done = buf.clone();
+    assert_eq!(series(&mut buf, 4, &code, 2), MISMATCH);
+    assert_eq!(series(&mut buf, 4, &[0; 16], 1), INVALID);
+    let mut digest = 0xfeed_abcd;
+    let ptr = buf.as_mut_ptr().cast::<u8>();
+    // SAFETY: all probes are in bounds, aliases must fail before use.
+    unsafe {
+        assert_eq!(
+            gcl_series_reference(code.as_ptr(), 8, 519, 0, &mut digest),
+            INVALID
+        );
+        assert_eq!(gcl_series_reference(ptr, 8, 1, 0, ptr.cast()), INVALID);
+        assert_eq!(
+            gcl_series_image(
+                ptr,
+                PROGRAM_LEN,
+                DMA,
+                MASK,
+                4,
+                ptr.add(14 * 4096),
+                8,
+                CONTEXT,
+                1
+            ),
+            INVALID
+        );
+    }
+    assert_eq!(digest, 0xfeed_abcd);
+    assert_eq!(buf, done);
+    for slot in [
+        0,
+        5 * 512,
+        5 * 512 + 1,
+        6 * 512,
+        7 * 512,
+        8 * 512,
+        10 * 512,
+        11 * 512 + 47,
+        12 * 512 + 13,
+        13 * 512,
+    ] {
+        buf[slot] ^= 1;
+        let bad = buf.clone();
+        assert_eq!(series(&mut buf, 4, &code, 1), MISMATCH);
+        assert_eq!(buf, bad);
+        buf[slot] ^= 1;
+    }
 }

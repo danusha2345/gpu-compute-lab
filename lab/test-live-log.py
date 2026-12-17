@@ -11,7 +11,9 @@ import hashlib
 from pathlib import Path
 import re
 import runpy
+import struct
 import sys
+from zlib import crc32
 
 stage = runpy.run_path(str(Path(__file__).with_name("check-stage.py")))
 validate = stage["validate"]
@@ -227,7 +229,7 @@ GR_CASES = {
     34: (0, 25, "golden=1 compute=0 enabled=0 disabled=0 freed=1"),
     **{step: (words, 33, "golden=1 compute=1 enabled=1 disabled=1 freed=2")
        for step, words in enumerate((0, 1, 127, 128, 129, 1023, 1024, 127, 257, 65,
-                                     127, 257, 65, 65, 129, 129, 129, 129), 35)},
+                                     127, 257, 65, 65, 129, 129, 129, 129, 129), 35)},
 }
 
 # Fixed counters for two, sixteen and 512+7 launches. Do not derive these
@@ -252,7 +254,28 @@ GR_SERIES = {
     48: ("put=7 get=7 release=9c31028c checked=15360000",
          "GCL_GR_BATCH jobs=519 done=519 depth=7 kicks=75 wraps=1 split=1 tail=1 words=178753",
          519, 75, 36, "ce2a3de1"),
+    53: ("put=7 get=7 release=9c31028c checked=31887360",
+         "GCL_GR_SERIES jobs=519 done=519 programs=3 kicks=519 wraps=1 words=66951",
+         519, 519, 1, "2221315e"),
 }
+
+
+def client_series_crc():
+    """Reconstruct client, one and full outputs independently of the driver."""
+    mask, key = 0xffffffff, 0x5badf00d
+    src = [(i * 0x94d049bb & mask) ^ 0x81ff23ab for i in range(1024)]
+    client, one, full = [], src[:129], []
+    for i, x in enumerate(one):
+        shift = (i - 2) & 31
+        y = (x ^ key) << shift if x < key else (x ^ key) >> shift
+        client.append(y & mask)
+        full.append((x + 255 * (i - 2)) & mask)
+    crc = 0
+    for seq in range(519):
+        head = (client, one, full)[seq % 3]
+        tail = [x ^ (0x9c310086 + seq) for x in src[129:]]
+        crc = crc32(struct.pack("<1024I", *head, *tail), crc)
+    return f"{crc:08x}"
 
 
 def gr_records(step, sec2):
@@ -437,6 +460,9 @@ INVALID = {
                     "total_ns=2000000001 dst_crc32=00000000 rc=-5",
     "GCL_GR_PROGRAM": "id=4 id=00 instructions=0 instructions=257 registers=10 registers=24 "
                       "text=512 text=2047 cb0=376 cb0=383 dst_crc32=00000000 rc=-5",
+    "GCL_GR_SERIES": "jobs=518 done=520 programs=1 programs=2 programs=4 kicks=1 wraps=2 "
+                     "words=178753 min_ns=0 max_ns=0 min_ns=01 max_ns=-1 total_ns=0 "
+                     "total_ns=2000000001 dst_crc32=ce2a3de1 dst_crc32=72eadef3 rc=-5",
     "GCL_ROOT_ACK": "set_bytes=32 set_bytes=0 set_bytes=24 unset_bytes=56 unset_bytes=4 unset_bytes=24 mapped_pages=1",
     "GCL_VM": "failed=1 sent=3fe ok=1ff checks=2 entries=512 flags=0 rpc=1 rm=1 "
               "fn=76 len=32 seq=1,0 seq=0,1 rc=-5 post=-5",
@@ -461,7 +487,7 @@ def change(row, replacement):
 
 def check(service, kernel, digest, expected=None):
     cards, channels, pages, frts, step = validate(service, kernel, digest)
-    require(3 <= step <= 52 and (expected is None or step == expected), "wrong engine step")
+    require(3 <= step <= 53 and (expected is None or step == expected), "wrong engine step")
     require(frts == 1 and channels >= cards and pages == 9495*cards + 11*channels,
             "inconsistent release totals")
     count = stage["self_test"](service, kernel, digest)
@@ -488,7 +514,7 @@ def check(service, kernel, digest, expected=None):
                 continue
         elif tag.startswith("GCL_GR_") and step not in GR_CASES:
             continue
-        if tag in ("GCL_GR_STREAM", "GCL_GR_BATCH", "GCL_GR_PROGRAM") and tag != aggregate:
+        if tag in ("GCL_GR_STREAM", "GCL_GR_BATCH", "GCL_GR_PROGRAM", "GCL_GR_SERIES") and tag != aggregate:
             continue
         minimum = {"GCL_STOP": 4, "GCL_ROOT_ACK": 6, "GCL_VM": 6,
                    "GCL_CE_INFO": 7, "GCL_CE_VRAM": 7, "GCL_PRAMIN": 8,
@@ -515,7 +541,7 @@ def check(service, kernel, digest, expected=None):
                    "GCL_CE_TRANSFER", "GCL_CE_STREAM", "GCL_CE_BATCH", "GCL_CE_SPAN",
                    "GCL_CE_TLB", "GCL_GR_STAGE", "GCL_ROOT_ACK",
                    "GCL_GR_INFO", "GCL_GR_CONTEXT", "GCL_GR_RUN", "GCL_GR_STREAM",
-                   "GCL_GR_BATCH", "GCL_GR_PROGRAM"):
+                   "GCL_GR_BATCH", "GCL_GR_PROGRAM", "GCL_GR_SERIES"):
             # Move one event just after its required successor, inside the
             # valid interval. Check field counts even when values agree.
             after = {"GCL_CE_INFO": "GCL_CE_VRAM",
@@ -533,6 +559,7 @@ def check(service, kernel, digest, expected=None):
                      "GCL_GR_INFO": "GCL_PRAMIN", "GCL_GR_CONTEXT": "GCL_GR_RUN",
                      "GCL_GR_RUN": aggregate, "GCL_GR_STREAM": "GCL_ROOT_ACK",
                      "GCL_GR_BATCH": "GCL_ROOT_ACK", "GCL_GR_PROGRAM": "GCL_ROOT_ACK",
+                     "GCL_GR_SERIES": "GCL_ROOT_ACK",
                      "GCL_ROOT_ACK": "GCL_VM", "GCL_VM": "GCL_LIVE"}[tag]
             if tag == "GCL_PRAMIN" and step in GR_CASES:
                 after = "GCL_GR_CONTEXT"
@@ -616,13 +643,23 @@ def check(service, kernel, digest, expected=None):
                 bad[pos], bad[i] = prefix + run, prefix + record
                 reject(bad, f"coherent program and dispatch for wrong step {other}")
                 count += 1
-        if tag in ("GCL_GR_STREAM", "GCL_GR_BATCH"):
+        if tag in ("GCL_GR_STREAM", "GCL_GR_BATCH", "GCL_GR_SERIES"):
             _, _, jobs, kicks, extra, crc = GR_SERIES[step]
             pos = next(j for j, s in enumerate(rows) if prefix + "GCL_GR_RUN " in s)
             for value in (f"wraps={int(jobs < 512)}", f"done={jobs-1}", f"kicks={kicks-1}",
                           f"words={GR_CASES[step][0]}", f"dst_crc32={int(crc,16)^1:08x}"):
                 reject(rows[:i] + [change(line, value)] + rows[i+1:], f"incorrect stream {value}")
                 count += 1
+            if tag == "GCL_GR_SERIES":
+                require(crc == client_series_crc(), "wrong reference digest for client series")
+                for value in ("checked=29761536", "checked=61440", "release=9c310089", "words=66951"):
+                    reject(rows[:pos] + [change(rows[pos], value)] + rows[pos+1:],
+                           f"wrong series dispatch {value}")
+                    count += 1
+                program = prefix + gr_records(52, 0)[0][-1]
+                reject(rows[:i] + [program] + rows[i+1:], "single program instead of series")
+                reject(rows[:i] + [program] + rows[i:], "extra program in series")
+                count += 2
             if tag == "GCL_GR_BATCH":
                 for key in ("depth", "split", "tail"):
                     wrong = int(stage["field"](line, key, "[0-9]+")) ^ 1
@@ -921,7 +958,7 @@ def main():
     if bool(args.module) != bool(args.logs):
         parser.error("--module and at least one service log must be supplied together")
     if not args.logs:
-        for step in (args.step,) if args.step else range(3, 53):
+        for step in (args.step,) if args.step else range(3, 54):
             for sec2 in (0,) if step == 3 else (0, 1):
                 _, count, extra = check(*fixture(step, sec2), expected=step)
                 print(f"PASS synthetic step={step} unload_sec2={sec2} negative={count} extra={extra}")

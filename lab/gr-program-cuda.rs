@@ -8,10 +8,10 @@
 
 #[path = "gr-cuda.rs"]
 #[allow(dead_code)]
-mod reference;
+pub(crate) mod reference;
 use reference::{DST, PAGE, SRC, identity};
 #[cfg(test)]
-use reference::{gpfifo, nv_mmu};
+pub(crate) use reference::{gpfifo, nv_mmu};
 #[cfg(not(any(test, replay_only)))]
 use std::{
     io::{Read, Write},
@@ -19,10 +19,10 @@ use std::{
 };
 type Result<T> = std::result::Result<T, String>;
 const OPS: usize = 7 * PAGE;
-const TOTAL: usize = 9 * PAGE;
-const N: u32 = 129;
+pub(crate) const TOTAL: usize = 9 * PAGE;
+pub(crate) const N: u32 = 129;
 const BASE: u32 = 0xffff_fffe;
-const TAG: u32 = 0x9c31_0086;
+pub(crate) const TAG: u32 = 0x9c31_0086;
 const THREADS: u32 = 128;
 const COUNTS: [usize; 4] = [1, 8, 256, 7];
 const TEXT: &[u8; 2048] = include_bytes!("../kernel/interpreter.sm86");
@@ -77,8 +77,11 @@ fn program(id: usize) -> Result<Vec<u8>> {
 }
 
 fn frames(id: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+    tagged_frames(id, TAG.wrapping_add(id as u32))
+}
+
+pub(crate) fn tagged_frames(id: usize, tag: u32) -> Result<(Vec<u8>, Vec<u8>)> {
     let code = program(id)?;
-    let tag = TAG + id as u32;
     let mut before: Vec<u8> = (0..TOTAL)
         .map(|i| (i % 251) as u8 ^ (i / PAGE) as u8 ^ id as u8)
         .collect();
@@ -115,11 +118,10 @@ fn frames(id: usize) -> Result<(Vec<u8>, Vec<u8>)> {
     }
     if code.len() != COUNTS[id] * 8
         || crc(&before[SRC..SRC + PAGE]) != 0xcef13743
-        || (
-            crc(&code),
-            crc(&before[DST..DST + PAGE]),
-            crc(&expected[DST..DST + PAGE]),
-        ) != CRC[id]
+        || crc(&code) != CRC[id].0
+        || (tag == TAG + id as u32
+            && (crc(&before[DST..DST + PAGE]) != CRC[id].1
+                || crc(&expected[DST..DST + PAGE]) != CRC[id].2))
     {
         return Err(format!("host reference drift program={id}"));
     }
@@ -326,8 +328,15 @@ pub(crate) mod cuda {
         Ok(image)
     }
 
-    fn launch(pci: &str, func: Handle, mem: u64, id: usize) -> Result<String> {
-        let (upload, out) = frames(id)?;
+    pub(crate) struct Sample {
+        before: u32,
+        pub(crate) actual: Vec<u8>,
+        #[allow(dead_code)] // Only gr-series-cuda collects latency.
+        pub(crate) elapsed_ns: u64,
+    }
+
+    fn launch(func: Handle, mem: u64, id: usize, tag: u32) -> Result<Sample> {
+        let (upload, out) = tagged_frames(id, tag)?;
         let mut actual: Vec<_> = upload.iter().map(|b| !b).collect();
         let mut src = mem + SRC as u64;
         let mut dst = mem + DST as u64;
@@ -342,6 +351,7 @@ pub(crate) mod cuda {
             (&raw mut ops).cast(),
         ];
         let before;
+        let elapsed_ns;
         // SAFETY: nine private pages remain live until the drain. Every one
         // of the five arguments matches the pinned interpreter's PTX signature.
         unsafe {
@@ -358,6 +368,7 @@ pub(crate) mod cuda {
             for (dst, expected) in actual.iter_mut().zip(&out) {
                 *dst = !expected
             }
+            let start = std::time::Instant::now();
             check(
                 "launch",
                 cuLaunchKernel(
@@ -375,16 +386,38 @@ pub(crate) mod cuda {
                 ),
             )?;
             check("synchronize", cuCtxSynchronize())?;
+            elapsed_ns = u64::try_from(start.elapsed().as_nanos()).map_err(|_| "time overflow")?;
             check(
                 "readback",
                 cuMemcpyDtoH_v2(actual.as_mut_ptr().cast(), mem, TOTAL),
             )?;
         }
         compare(&actual, &out)?;
-        Ok(line(pci, id, before, &actual))
+        Ok(Sample {
+            before,
+            actual,
+            elapsed_ns,
+        })
     }
 
     pub(super) fn run(pci: &str, path: &str, client: bool) -> Result<String> {
+        with_cuda(pci, path, |submit| {
+            let mut log = String::new();
+            for id in cases(client) {
+                let sample =
+                    submit(id, TAG + id as u32).map_err(|e| format!("program={id} {e}"))?;
+                log.push_str(&line(pci, id, sample.before, &sample.actual));
+            }
+            log.push_str(&footer(pci, client));
+            Ok(log)
+        })
+    }
+
+    pub(crate) fn with_cuda<T>(
+        pci: &str,
+        path: &str,
+        work: impl FnOnce(&mut dyn FnMut(usize, u32) -> Result<Sample>) -> Result<T>,
+    ) -> Result<T> {
         let image = read_image(path)?;
         let ctx = context(pci)?;
         let mut module = null_mut();
@@ -403,14 +436,7 @@ pub(crate) mod cuda {
                     cuModuleGetFunction(&mut func, module, c"gcl_interpreter".as_ptr()),
                 )?;
                 check("cuMemAlloc", cuMemAlloc_v2(&mut mem, TOTAL))?;
-                let mut log = String::new();
-                for id in cases(client) {
-                    let row =
-                        launch(pci, func, mem, id).map_err(|e| format!("program={id} {e}"))?;
-                    log.push_str(&row);
-                }
-                log.push_str(&footer(pci, client));
-                Ok::<String, String>(log)
+                work(&mut |id, tag| launch(func, mem, id, tag))
             })()
         };
         // Always destroy the private context. A failed drain leaves its

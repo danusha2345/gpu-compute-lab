@@ -16,7 +16,7 @@ pub fn packet(src: u64, dst: u64, sem: u64, len: u32, tag: u32) -> Option<[u32; 
     byte_packet(src, dst, sem, len, tag)
 }
 
-/// Byte granularity is for the CPU model only. The release still writes
+/// The CPU model and the direct GA102 channel use byte lengths. The release writes
 /// one aligned word. The caller checks mapping and page boundaries.
 pub fn byte_packet(src: u64, dst: u64, sem: u64, len: u32, tag: u32) -> Option<[u32; DWORDS]> {
     if !(1..=4096).contains(&len) || sem & 3 != 0 {

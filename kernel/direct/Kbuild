@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# The Ubuntu kernel source supplies the NVKM device library. No DRM frontend.
+ccflags-y += -I $(src)/include -I $(src)/include/nvkm -I $(src)/nvkm
+ccflags-y += -I $(src)/nvkm/subdev/gsp -I $(src)
+include $(src)/nvif/Kbuild
+include $(src)/nvkm/Kbuild
+obj-m := gcl_direct.o
+gcl_direct-y := $(nvif-y) $(nvkm-y) nouveau_nvif.o direct.o memory.o submit.o transfer.o gcl_rs.o
+include $(src)/rust.mk
+targets += gcl_rs.S
+$(obj)/gcl_rs.S: $(src)/live.rs $(src)/ce.rs $(src)/nv_mmu.rs $(src)/gpfifo.rs FORCE
+	$(call if_changed,gclrs)
+$(obj)/gcl_rs.o: $(obj)/gcl_rs.S

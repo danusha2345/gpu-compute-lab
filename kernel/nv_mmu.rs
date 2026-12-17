@@ -1,7 +1,8 @@
-//! Offline GA10x MMU v2, 4 KiB pages only. No DMA or address-space installation.
+//! GA10x MMU v2, 4 KiB pages. The live path installs validated leaves via direct/memory.c.
 //! NVIDIA open-gpu-kernel-modules: kernel-open/nvidia-uvm/uvm_ampere_mmu.c
 //! inherits uvm_turing_mmu.c's 4 KiB path and GENERIC_MEMORY PTE layout.
-//! No peer, ATS, sparse, encrypted, privileged, reflected or compressed entries.
+//! No native GPU peer-aperture, ATS, sparse, encrypted, privileged or compressed entries.
+//! A PCIe peer BAR mapped by the Linux DMA API uses the SYS aperture.
 //! Physical addresses here describe bit fields, not accessible system memory.
 
 pub const PAGE: u64 = 4096;

@@ -9,7 +9,7 @@ const CREATE: [Op; 5] = [Client, Device, Subdevice, Va, Set];
 const RELEASE: [Op; 5] = [Unset, FreeVa, FreeSubdevice, FreeDevice, FreeClient];
 // C gcl_live.vm: [20] is placement status, [21..24] are free page
 // counts before/both pinned/after release, [24] counts rejected frees.
-pub(super) type Trace = [u32; 25];
+pub(super) type Trace = [u32; 37];
 
 #[derive(Copy, Clone)]
 enum Request {
@@ -163,7 +163,7 @@ impl<P: Port> Bus<'_, P> {
         if root == [0; 3] {
             return Ok(());
         } // Step 5 does not request a VM.
-        if root[2] > 1
+        if root[2] > 4
             || root[1] != u64::from(ENTRIES)
             || root[0] == 0
             || !root[0].is_multiple_of(4096)
@@ -179,13 +179,13 @@ impl<P: Port> Bus<'_, P> {
             root,
             wire,
             request,
-            trace: [0; 25],
+            trace: [0; 37],
             set_denied: false,
         };
         tx.trace[3] = 1;
         tx.trace[4] = ENTRIES;
         tx.trace[5] = FLAGS;
-        if root[2] == 1 {
+        if root[2] >= 1 {
             for i in 0..2 {
                 if let Err(e) = self.vm_call(s, &mut tx, Discover(i)) {
                     tx.trace[0] = 11 + i as u32;
@@ -212,7 +212,7 @@ impl<P: Port> Bus<'_, P> {
             }
         }
 
-        if root[2] == 1 && result.is_ok() {
+        if root[2] >= 1 && result.is_ok() {
             // Validate a live allocation between confirmed SET and UNSET.
             // Neither handle is exposed to firmware. No second arena exists
             // until the post-stop image check. Never skip teardown on error.
@@ -222,13 +222,52 @@ impl<P: Port> Bus<'_, P> {
                 .and_then(|cfg| s.regions.get(..cfg.usable))
                 .ok_or(BAD)
                 .and_then(|ranges| {
-                    crate::ce_vram::reserve(
-                        self.args[3].wrapping_add(1),
-                        self.args[10],
-                        self.args[10],
-                        self.args[6],
+                    let device = self.args[3].checked_add(1).ok_or(BAD)?;
+                    let epoch = self.args[10];
+                    let cutoff = self.args[6];
+                    if root[2] == 1 {
+                        return crate::ce_vram::reserve(device, epoch, epoch, cutoff, ranges);
+                    }
+                    if s.pending.is_some()
+                        || s.host.fault.is_some()
+                        || tx.trace[2] != 0x1f
+                        || tx.trace[18] != 56
+                    {
+                        return Err(BAD);
+                    }
+                    use super::pramin::Target;
+                    let target = match root[2] {
+                        2 => Target::Read,
+                        3 => Target::Patterns,
+                        4 => Target::Context {
+                            root: root[0],
+                            methods: tx.trace[16],
+                        },
+                        _ => return Err(BAD),
+                    };
+                    let mut report = [0; 12];
+                    let result = crate::ce_vram::with_pinned(
+                        device,
+                        epoch,
+                        epoch,
+                        cutoff,
                         ranges,
-                    )
+                        |a, b| {
+                            super::pramin::probe(
+                                &mut self.port,
+                                [a, b],
+                                target,
+                                epoch,
+                                tx.wire,
+                                &mut report,
+                            )
+                        },
+                    );
+                    if let Err(e) = result {
+                        report[7] = e as u32;
+                    }
+                    tx.trace[25..37].copy_from_slice(&report);
+                    result
                 });
             match placement {
                 Ok(words) => tx.trace[21..25].copy_from_slice(&words),

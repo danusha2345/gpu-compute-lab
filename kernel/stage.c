@@ -552,7 +552,17 @@ struct gcl_live {
     dma_addr_t addr[3];
     u64 dma[8], args[11], mmu[16];
     u32 start[16], stop[16], rpc[24];
-    u32 vm[25];
+    u32 vm[37];
+    struct iommu_domain *domain;
+    dma_addr_t frts_dma, method_dma;
+    size_t frts_len;
+    u32 method_bytes;
+    void *methods;
+    struct {
+        u64 addr[2];
+        u32 saved, current_window;
+        bool active, used, closed, lost;
+    } ap;
     u64 *root, binding[12];
     dma_addr_t root_dma;
     u8 *work;
@@ -654,22 +664,17 @@ static bool gcl_root_overlaps(dma_addr_t root, u64 base, size_t bytes)
     return base < root + PG && (base >= root || root - base < bytes);
 }
 
-static int gcl_vm_prepare(struct gcl_port *port, dma_addr_t frts, size_t bytes,
-                          struct iommu_domain *domain)
+static int gcl_vm_page(struct gcl_port *port, dma_addr_t root)
 {
     struct gcl_live *run = port->run;
     struct gcl_stage *s = port->stage;
-    dma_addr_t root;
     unsigned int i;
 
-    run->root = dma_alloc_coherent(&port->p->dev, PG, &run->root_dma, GFP_KERNEL);
-    if (!run->root)
-        return -ENOMEM;
-    root = run->root_dma;
     if (!root || !IS_ALIGNED(root, PG) || root > s->mask - (PG - 1) ||
-        !iommu_iova_to_phys(domain, root) ||
+        !run->domain || iommu_get_domain_for_dev(&port->p->dev) != run->domain ||
+        !iommu_iova_to_phys(run->domain, root) ||
         gcl_root_overlaps(root, port->flush_dma, PG) ||
-        gcl_root_overlaps(root, frts, bytes) ||
+        gcl_root_overlaps(root, run->frts_dma, run->frts_len) ||
         gcl_root_overlaps(root, s->lib_dma, LIB_LEN) ||
         gcl_root_overlaps(root, s->boot_dma, BOOT_LEN))
         return -ERANGE;
@@ -682,6 +687,22 @@ static int gcl_vm_prepare(struct gcl_port *port, dma_addr_t frts, size_t bytes,
     for (i = 0; i < ARRAY_SIZE(run->copy); i++)
         if (gcl_root_overlaps(root, run->addr[i], run->bytes[i]))
             return -ERANGE;
+    return 0;
+}
+
+static int gcl_vm_prepare(struct gcl_port *port, dma_addr_t frts, size_t bytes,
+                          struct iommu_domain *domain)
+{
+    struct gcl_live *run = port->run;
+
+    run->domain = domain;
+    run->frts_dma = frts;
+    run->frts_len = bytes;
+    run->root = dma_alloc_coherent(&port->p->dev, PG, &run->root_dma, GFP_KERNEL);
+    if (!run->root)
+        return -ENOMEM;
+    if (gcl_vm_page(port, run->root_dma))
+        return -ERANGE;
     memset(run->root, 0, PG);
     dma_wmb();
     return gcl_vm_check(port, true);
@@ -703,10 +724,164 @@ int gcl_vm_root(struct gcl_port *port, u64 *out)
     if (!rc) {
         out[0] = run->binding[0];
         out[1] = run->binding[1];
-        out[2] = run->step == 7;
+        out[2] = run->step - 6;
         dma_wmb();
     }
     return rc;
+}
+
+/* GA102 PRAMIN, nv50_instmem_set_bar0_window_addr and g84_bar_flush.
+ * Stage lock is per PCI function and held through shutdown. No IRQ path
+ * in this driver touches the selector. No user-controlled MMIO access. */
+#define GCL_WINDOW 0x001700
+#define GCL_APERTURE 0x700000
+#define GCL_PFLUSH 0x070000
+
+static int gcl_method_check(struct gcl_port *port)
+{
+    struct gcl_live *run = port->run;
+    size_t i;
+
+    if (!run->methods || !run->method_bytes || run->method_bytes > SZ_64K ||
+        run->method_dma > port->stage->mask - (PAGE_ALIGN(run->method_bytes) - 1))
+        return -EINVAL;
+    for (i = 0; i < PAGE_ALIGN(run->method_bytes); i += PG) {
+        dma_addr_t pa = run->method_dma + i;
+        if (pa == run->root_dma || gcl_vm_page(port, pa))
+            return -ERANGE;
+    }
+    dma_rmb();
+    return memchr_inv(run->methods, 0, PAGE_ALIGN(run->method_bytes)) ? -EIO : 0;
+}
+
+static int gcl_method_prepare(struct gcl_port *port, u32 bytes)
+{
+    struct gcl_live *run = port->run;
+
+    if (run->methods || !bytes || bytes > SZ_64K)
+        return -EINVAL;
+    run->method_bytes = bytes;
+    run->methods = dma_alloc_coherent(&port->p->dev, PAGE_ALIGN(bytes),
+                                      &run->method_dma, GFP_KERNEL);
+    if (!run->methods)
+        return -ENOMEM;
+    memset(run->methods, 0, PAGE_ALIGN(bytes));
+    dma_wmb();
+    return gcl_method_check(port);
+}
+
+int gcl_pramin_open(struct gcl_port *, u64, u64, u32, u32);
+int gcl_pramin_io(struct gcl_port *, u32, u32, u8 *);
+
+static bool gcl_pramin_valid(u32 v)
+{
+    return v != U32_MAX && (v >> 16) != 0xbadf;
+}
+
+int gcl_pramin_open(struct gcl_port *port, u64 a, u64 b, u32 write, u32 methods)
+{
+    struct gcl_live *run = port->run;
+    u64 limit = port->stage->first;
+    int rc;
+
+    lockdep_assert_held(&port->stage->lock);
+    if (!gcl_seq_owned(port) || !port->installed || run->step < 8 ||
+        run->step > 10 || write != (run->step >= 9) || run->ap.used ||
+        (!!methods != (run->step == 10)) ||
+        run->done || !run->root || run->vm[3] || limit > BIT_ULL(37) ||
+        limit < SZ_1M + 2 * PG || min(a, b) < SZ_1M || a == b ||
+        max(a, b) > limit - PG || !IS_ALIGNED(a | b, PG))
+        return -EPERM;
+    if (readl(port->bar) != run->boot0 || gcl_vm_check(port, false))
+        return -EIO;
+    if (methods) {
+        rc = gcl_method_prepare(port, methods);
+        if (rc)
+            return rc;
+    }
+    run->ap.saved = readl(port->bar + GCL_WINDOW);
+    if (!gcl_pramin_valid(run->ap.saved))
+        return -ENODEV;
+    run->ap.current_window = run->ap.saved;
+    run->ap.addr[0] = a;
+    run->ap.addr[1] = b;
+    run->ap.used = true;
+    run->ap.active = true;
+    return 0;
+}
+
+static int gcl_pramin_flush(struct gcl_port *port)
+{
+    u64 end = gcl_engine_time() + 2000000;
+    u32 value;
+
+    wmb();
+    writel(1, port->bar + GCL_PFLUSH);
+    do {
+        value = readl(port->bar + GCL_PFLUSH);
+        if (!gcl_pramin_valid(value))
+            return -EIO;
+        if (!(value & BIT(1)))
+            return 0;
+        gcl_engine_wait(10);
+    } while (gcl_engine_time() < end);
+    return -ETIMEDOUT;
+}
+
+/* op 0/1 = exactly one 4 KiB read/write, 2 = drain, 3 = close. The
+ * saved pages occupy slots 0 and 1 of private CPU scratch. Only slot 2
+ * can be used as a write source, slot 3 holds the independent readback. */
+int gcl_pramin_io(struct gcl_port *port, u32 op, u32 slot, u8 *buf)
+{
+    struct gcl_live *run = port->run;
+    void __iomem *mmio = port->bar;
+    u32 selector, i, offset;
+    u64 pa;
+
+    lockdep_assert_held(&port->stage->lock);
+    if (!run || !run->ap.active || op > 3 || slot > 1 ||
+        (op >= 2 && (slot || buf)) ||
+        (op == 0 && buf != run->work + slot * PG && buf != run->work + 3 * PG) ||
+        (op == 1 && buf != run->work + 2 * PG) ||
+        ((op == 1 || op == 2) && run->step < 9))
+        return -EPERM;
+    if (op == 3)
+        run->ap.active = false;
+    if (!gcl_seq_owned(port) || !port->installed || readl(mmio) != run->boot0 ||
+        readl(mmio + GCL_WINDOW) != run->ap.current_window) {
+        run->ap.lost = true;
+        return -ENODEV;
+    }
+    if (op == 3) {
+        writel(run->ap.saved, mmio + GCL_WINDOW);
+        run->ap.closed = readl(mmio + GCL_WINDOW) == run->ap.saved;
+        return run->ap.closed ? 0 : -EIO;
+    }
+    if (run->ap.lost)
+        return -EIO;
+    if (op == 2)
+        return gcl_pramin_flush(port);
+
+    pa = run->ap.addr[slot];
+    selector = (pa & ~((u64)SZ_1M - 1)) >> 16;
+    offset = GCL_APERTURE + (pa & (SZ_1M - 1));
+    writel(selector, mmio + GCL_WINDOW);
+    run->ap.current_window = selector;
+    if (readl(mmio + GCL_WINDOW) != selector)
+        goto lost;
+    for (i = 0; i < PG; i += sizeof(u32)) {
+        if (op)
+            writel(get_unaligned_le32(buf + i), mmio + offset + i);
+        else
+            put_unaligned_le32(readl(mmio + offset + i), buf + i);
+    }
+    if (op)
+        wmb();
+    if (readl(mmio + GCL_WINDOW) == selector && readl(mmio) == run->boot0)
+        return 0;
+lost:
+    run->ap.lost = true;
+    return -EIO;
 }
 
 void gcl_vm_record(struct gcl_port *port, const u32 *words)
@@ -725,20 +900,42 @@ static int gcl_vm_verify(struct gcl_port *port)
     struct gcl_live *run = port->run;
     u32 *t = run->vm;
     int rc = run->done ? gcl_vm_check(port, false) : -EBUSY;
-    u32 expected = run->step == 7 ? 16 : 14;
+    u32 expected = run->step >= 7 ? 16 : 14;
 
-    if (run->step == 7) {
+    if (run->step >= 7) {
         dev_info(&port->p->dev, "GCL_CE_INFO count=%u engine=%u runlist=%u methods=%u scheduled=0 rc=%d\n",
                  t[13], t[14], t[15], t[16], (int)t[17]);
         if (!rc && (!t[13] || t[13] > 10 || t[14] > 9 || t[15] > 255 ||
                     !t[16] || t[16] > SZ_64K || t[17]))
             rc = -EIO;
-        dev_info(&port->p->dev, "GCL_CE_VRAM pages=%u bytes=%llu free_before=%llu free_held=%llu free_after=%llu pinned_busy=%u written=0 rc=%d\n",
+        dev_info(&port->p->dev, "GCL_CE_VRAM pages=%u bytes=%llu free_before=%llu free_held=%llu free_after=%llu pinned_busy=%u written=%u rc=%d\n",
                  t[21] - min(t[21], t[22]), (u64)(t[21] - min(t[21], t[22])) * PG,
-                 (u64)t[21] * PG, (u64)t[22] * PG, (u64)t[23] * PG, t[24], (int)t[20]);
+                 (u64)t[21] * PG, (u64)t[22] * PG, (u64)t[23] * PG, t[24], t[31], (int)t[20]);
         if (!rc && (t[20] || t[21] < 2 || (u64)t[21] * PG > port->stage->first ||
                     t[21] - 2 != t[22] || t[21] != t[23] || t[24] != 2))
             rc = -EIO;
+    }
+
+    if (run->step >= 8) {
+        u32 write = run->step >= 9;
+
+        dev_info(&port->p->dev, "GCL_PRAMIN pages=%u bytes=%u stable=%u patterns=%u checked=%u restored=%u window=%u flushes=%u scheduled=0 rc=%d\n",
+                 run->ap.used * 2U, run->ap.used * (2U * PG),
+                 t[25], t[26], t[27], t[28], t[29], t[30], (int)t[32]);
+        if (!rc && (!run->ap.used || run->ap.active || run->ap.lost ||
+                    !run->ap.closed || t[25] != 1 || t[26] != 2 * write ||
+                    t[27] != 4 * PG * write || t[28] != 2 * PG * write ||
+                    t[29] != 1 || t[30] != 3 * write + (run->step == 10) || t[31] != write || t[32]))
+            rc = -EIO;
+    }
+
+    if (run->step == 10) {
+        int valid = gcl_method_check(port);
+        if (!rc && (valid || run->method_bytes != t[16] || t[33] != PG ||
+                    t[34] != PG || t[35] != 1 || t[36] != 1))
+            rc = valid ?: -EIO;
+        dev_info(&port->p->dev, "GCL_CE_CONTEXT ramin=%u userd=%u pdb=%u put=%d methods=%u mapped=%u submitted=0 rc=%d\n",
+                 t[33], t[34], t[35], t[36] ? 0 : -1, run->method_bytes, !valid, rc);
     }
 
     dev_info(&port->p->dev, "GCL_ROOT_ACK set_bytes=%u unset_bytes=%u mapped_pages=0\n",
@@ -825,6 +1022,9 @@ static void gcl_live_release(struct gcl_port *port)
     if (!run)
         return;
     if (!port->stage->quarantine) {
+        if (run->methods)
+            dma_free_coherent(&port->p->dev, PAGE_ALIGN(run->method_bytes),
+                              run->methods, run->method_dma);
         if (run->root)
             dma_free_coherent(&port->p->dev, PG, run->root, run->root_dma);
         for (i = 0; i < ARRAY_SIZE(run->copy); i++)
@@ -832,6 +1032,8 @@ static void gcl_live_release(struct gcl_port *port)
                 dma_free_coherent(&port->p->dev, run->bytes[i], run->copy[i], run->addr[i]);
     }
     kvfree(run->leaf);
+    if (run->ap.used)
+        memzero_explicit(run->work, 4 * PG);
     kvfree(run->work);
     kfree(run);
     port->run = NULL;
@@ -923,7 +1125,7 @@ static int gcl_live_mmu(struct gcl_port *port)
         rc = gcl_mmu_live(cfg, ranges, s->channel[0], run->leaf, run->mmu);
     }
     /* Cross-check the independent post-stop reconstruction. */
-    if (!rc && run->step == 7 && (u64)run->vm[23] * PG != run->mmu[0])
+    if (!rc && run->step >= 7 && (u64)run->vm[23] * PG != run->mmu[0])
         rc = -EIO;
     dev_info(&p->dev, "GCL_MMU regions=%u usable=%llu free=%llu pte_checked=%u published=0 rc=%d\n",
              run->rpc[10], run->mmu[0], run->mmu[1], !rc, rc);
@@ -1052,7 +1254,8 @@ static int gcl_flush_unbind(struct gcl_port *port)
 }
 
 /* Step 3 transfers FRTS only. Step 4 tests shutdown with SB and unload.
- * Steps 5-7 supply R535. Steps 6-7 register and revoke an empty root. */
+ * Steps 5-10 supply R535. Steps 6-10 register and revoke an empty root.
+ * Steps 8-10 access pinned VRAM via PRAMIN. Only 9 and 10 write data. */
 int gcl_stage_engine(struct gcl_stage *s, u32 boot0, u32 step)
 {
     struct pci_dev *p = s->pci;
@@ -1068,7 +1271,7 @@ int gcl_stage_engine(struct gcl_stage *s, u32 boot0, u32 step)
     int rc = -EINVAL;
 
     mutex_lock(&s->lock);
-    if (s->used || !s->rom_checked || step < 1 || step > 7 || s->fixture ||
+    if (s->used || !s->rom_checked || step < 1 || step > 10 || s->fixture ||
         s->wpr_hi || (s->rv & BIT(7)) || !bytes || bytes > SZ_1M ||
         s->fw_bytes != bytes * 2 || pci_resource_len(p, 0) < SZ_16M)
         goto out;

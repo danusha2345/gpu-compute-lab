@@ -4,8 +4,9 @@
 Each NAME.log must have a matching NAME.kernel.log from the same interval.
 --self-test also runs negative controls on in-memory copies of each valid pair.
 No device access. Steps 3..7 test FRTS, shutdown, GSP-RM, external VM and
-CE discovery respectively. CE discovery reserves two pages without writing
-VRAM or scheduling work.
+CE discovery respectively. Steps 8 and 9 also use the PRAMIN window to
+read two reserved pages or to verify patterns and restore their contents.
+Step 10 also prepares the CE context without submitting work.
 """
 import argparse
 import hashlib
@@ -115,7 +116,7 @@ def engine_report(row, addr, report):
     channels, _, rom, falcon = report
     require(channels and falcon, f"{addr} engine run without channels or Falcon images")
     _, _, stride = falcon
-    step = int(field(row, "step", "[1-7]"))
+    step = int(field(row, "step", "[1-9]|10"))
     frts = int(step >= 3)
     imem = int(field(rom, "imem", r"\d+"))
     sizes = [("gsp_imem", imem), ("gsp_dmem", stride - imem)]
@@ -140,20 +141,28 @@ def validate_ce(row):
     count, engine, runlist, methods = map(int, match.groups())
     require(count <= 10 and engine < 10 and runlist <= 255 and methods <= 65536,
             "out-of-range CE discovery")
+    return methods
 
 
 def validate_cycle(kernel, addr, step, stride, first, vga):
     """Match the selected device, startup/teardown ordering and final readback."""
-    tags = ["GCL_LIVE", "GCL_LOAD", "GCL_STOP", "GCL_MMU"]
-    expected = tags if step >= 5 else ["GCL_STOP"] if step == 4 else []
+    expected = []
+    if step >= 7:
+        expected.extend(("GCL_CE_INFO", "GCL_CE_VRAM"))
+    if step >= 8:
+        expected.append("GCL_PRAMIN")
+    if step == 10:
+        expected.append("GCL_CE_CONTEXT")
     if step >= 6:
-        expected = ["GCL_ROOT_ACK", "GCL_VM"] + expected
-    if step == 7:
-        expected = ["GCL_CE_INFO", "GCL_CE_VRAM"] + expected
+        expected.extend(("GCL_ROOT_ACK", "GCL_VM"))
+    if step >= 5:
+        expected.extend(("GCL_LIVE", "GCL_LOAD", "GCL_STOP", "GCL_MMU"))
+    elif step == 4:
+        expected.append("GCL_STOP")
     marker = f"gcl_pci {addr}: "
     rows = []
     for line in kernel.splitlines():
-        if re.search(r"\bGCL_(?:CE_INFO|CE_VRAM|ROOT_ACK|VM|LIVE|LOAD|STOP|MMU)\b", line):
+        if re.search(r"\bGCL_(?:CE_INFO|CE_VRAM|PRAMIN|CE_CONTEXT|ROOT_ACK|VM|LIVE|LOAD|STOP|MMU)\b", line):
             event = re.search(fr"\bgcl_pci ({BDF}): (GCL_.*)$", line)
             require(event and event[1] == addr, "unexpected GSP device")
             rows.append(event[2])
@@ -179,8 +188,21 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
         require(seq.endswith(marker + "GCL_SEQ_END commands=417 runs=1 op=8 reg=00000000") and
                 kernel.index(bind) < kernel.index(seq) < kernel.index(rows[0]),
                 "missing cold boot program")
-    if step == 7:
-        validate_ce(rows[0])
+    if step >= 7:
+        methods = validate_ce(rows[0])
+    if step >= 8:
+        patterns, checked, restored = (2, 16384, 8192) if step >= 9 else (0, 0, 0)
+        flushes = {8: 0, 9: 3, 10: 4}[step]
+        require(one(rows, "GCL_PRAMIN ", "") ==
+                (f"GCL_PRAMIN pages=2 bytes=8192 stable=1 patterns={patterns} "
+                 f"checked={checked} restored={restored} window=1 flushes={flushes} scheduled=0 rc=0"),
+                "inconsistent PRAMIN access, verification or restoration")
+    if step == 10:
+        # mapped=1 is the IOMMU mapping of the system-memory fault buffer.
+        # The GPU root below must still have no mapped pages.
+        require(one(rows, "GCL_CE_CONTEXT ", "") ==
+                (f"GCL_CE_CONTEXT ramin=4096 userd=4096 pdb=1 put=0 methods={methods} "
+                 "mapped=1 submitted=0 rc=0"), "invalid CE context or unexpected submission")
     if step >= 6:
         # The live R535 path additionally requires complete echoed controls.
         require(one(rows, "GCL_ROOT_ACK ", "") ==
@@ -208,7 +230,7 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
     live = one(rows, "GCL_LIVE ", "phase=9 launch=1 init=1 config=1 unloading=1 ack=1 stopped=1 rc=0")
     rx = int(field(live, "rx", r"[1-9]\d{0,9}"))
     inner = int(field(live, "len", "32|40") == "40")
-    tx = {5: 4, 6: 14, 7: 16}[step]
+    tx = 16 if step >= 7 else {5: 4, 6: 14}[step]
     one(rows, "GCL_LIVE ", f"tx={tx} cmd={tx},{tx} last=2f result=0 seq={rx-1},{inner} detail=0")
     field(live, "private", "0|ffffffff")
     put, get = map(int, field(live, "msg", r"\d{1,2},\d{1,2}").split(","))
@@ -223,12 +245,12 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
     free = int(field(mmu, "free", r"\d+"))
     require(usable % 4096 == 0 and free + 4096 == usable <= first,
             "incorrect trial allocation")
-    if step == 7:
+    if step >= 7:
         # Both temporary pins must be gone before the separate one-page
         # MMU trial. Derive all three counters from that same map.
         require(8192 <= usable <= 1 << 37 and one(rows, "GCL_CE_VRAM ", "") ==
                 (f"GCL_CE_VRAM pages=2 bytes=8192 free_before={usable} "
-                 f"free_held={usable-8192} free_after={usable} pinned_busy=2 written=0 rc=0"),
+                 f"free_held={usable-8192} free_after={usable} pinned_busy=2 written={int(step>=9)} rc=0"),
                 "inconsistent CE reservation, pinning or release")
 
 
@@ -237,7 +259,8 @@ def validate(service, kernel, digest):
     for line in lines:
         # systemd's mixed-case unit-file reload notices are not kernel warnings.
         require(not SERVICE_BAD.search(line), line)
-        require(not re.search(r"\bGCL_(?:VM|CE_INFO|CE_VRAM|ROOT_ACK)\b", line), "kernel record in service log")
+        require(not re.search(r"\bGCL_(?:VM|CE_INFO|CE_VRAM|PRAMIN|CE_CONTEXT|ROOT_ACK)\b", line),
+                "kernel record in service log")
     starts = [s for s in lines if s.startswith("BEGIN ")]
     require(1 <= len(starts) <= 2, "expected one or two BEGIN records")
     devices = []
@@ -298,7 +321,7 @@ def validate(service, kernel, digest):
                 not any(s.startswith(("route ", "mode=peer_owned ")) for s in lines[pos:]),
                 "duplicate or misplaced engine report")
         frts = engine_report(engine[0], devices[0], reports[devices[0]])
-        step = int(field(engine[0], "step", "[1-7]"))
+        step = int(field(engine[0], "step", "[1-9]|10"))
     stride = reports[devices[0]][3][2] if frts else 0
     first = vga = 0
 
@@ -421,7 +444,7 @@ def self_test(service, kernel, digest):
         cases.append((service, kernel.replace(row, other, 1)))
         # Matching logs must still describe a valid operation, including the first GPU's stride.
         devices = re.findall(r"BEGIN pci=(\S+)", service)
-        bad_fields = {"step": 9, "blocks": int(field(row, "blocks", r"\d+")) + 1,
+        bad_fields = {"step": 11, "blocks": int(field(row, "blocks", r"\d+")) + 1,
                       "bdf": devices[1] if len(devices) > 1 else "invalid"}
         for key in ("gsp_imem", "gsp_dmem", "sec2_imem", "sec2_dmem"):
             bad_fields[key] = 256 if key.startswith("sec2_") else 1
@@ -431,13 +454,15 @@ def self_test(service, kernel, digest):
             bad = re.sub(rf"\b{key}=\S+", f"{key}={value}", row)
             cases.append((service.replace(row, bad, 1), kernel.replace(row, bad, 1)))
     for tag in ("GCL_LIVE ", "GCL_STOP ", "GCL_LOAD ", "GCL_MMU ", "GCL_FLUSH ",
-                "GCL_SEQ_END ", "GCL_VM ", "GCL_CE_INFO ", "GCL_CE_VRAM ", "GCL_ROOT_ACK "):
+                "GCL_SEQ_END ", "GCL_VM ", "GCL_CE_INFO ", "GCL_CE_VRAM ", "GCL_PRAMIN ",
+                "GCL_CE_CONTEXT ", "GCL_ROOT_ACK "):
         for line in kernel.splitlines():
             if tag not in line:
                 continue
             for value in ("", line + "\n" + line, line.replace(tag, "bad ")):
                 cases.append((service, kernel.replace(line, value, 1)))
-            if tag in ("GCL_VM ", "GCL_CE_INFO ", "GCL_CE_VRAM ", "GCL_ROOT_ACK "):
+            if tag in ("GCL_VM ", "GCL_CE_INFO ", "GCL_CE_VRAM ", "GCL_PRAMIN ",
+                       "GCL_CE_CONTEXT ", "GCL_ROOT_ACK "):
                 for token in line.partition(tag)[2].split():
                     key = token.partition("=")[0]
                     bad = line.replace(" " + token, f" {key}=invalid", 1)
@@ -460,7 +485,8 @@ def self_test(service, kernel, digest):
 
 def add_mode_args(parser):
     modes = parser.add_mutually_exclusive_group()
-    for step, name in enumerate(("frts", "shutdown", "gsp", "vm", "ce-info"), 3):
+    names = ("frts", "shutdown", "gsp", "vm", "ce-info", "pramin-read", "pramin", "ce-context")
+    for step, name in enumerate(names, 3):
         modes.add_argument("--" + name, dest="step", action="store_const", const=step)
 
 
@@ -484,7 +510,8 @@ def main():
             controls = self_test(*data) if args.self_test else 0
             print(f"PASS stage log={path} sha256={digest} devices={cards} channels={channels} "
                   f"freed={pages} fwsec_frts={frts} gsp_rm={int(step>=5)} "
-                  f"vm={int(step>=6)} ce_info={int(step==7)} negative={controls}")
+                  f"vm={int(step>=6)} ce_info={int(step>=7)} pramin={int(step>=8)} "
+                  f"written={int(step>=9)} ce_context={int(step==10)} negative={controls}")
         except ValueError as err:
             raise ValueError(f"{path}: {err}") from err
 

@@ -33,4 +33,4 @@ $(obj)/gcl_policy.S: $(src)/policy.rs $(src)/bootstrap.rs $(src)/ga10x_link.rs $
 	$(call if_changed,gclrs)
 
 $(obj)/gcl_policy.o: $(obj)/gcl_policy.S
-$(obj)/gcl_policy.S: $(src)/ga102_falcon.rs $(src)/ga102_booter.rs $(src)/mmu_live.rs $(src)/gsp_live.rs $(src)/gsp_seq_live.rs $(src)/gsp_vm.rs $(src)/gsp_rm_wire.rs $(src)/gsp_ce_info.rs $(src)/ce_vram.rs $(src)/mmu_root.rs $(src)/channel_stage.rs $(src)/ga102_sec2.rs $(src)/ga102_rom.rs $(src)/inventory.rs $(src)/gsp_host.rs
+$(obj)/gcl_policy.S: $(src)/ga102_falcon.rs $(src)/ga102_booter.rs $(src)/mmu_live.rs $(src)/gsp_live.rs $(src)/gsp_seq_live.rs $(src)/gsp_vm.rs $(src)/gsp_rm_wire.rs $(src)/gsp_ce_info.rs $(src)/ce_vram.rs $(src)/pramin.rs $(src)/ce_context.rs $(src)/mmu_root.rs $(src)/channel_stage.rs $(src)/ga102_sec2.rs $(src)/ga102_rom.rs $(src)/inventory.rs $(src)/gsp_host.rs

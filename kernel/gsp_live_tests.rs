@@ -26,6 +26,18 @@ enum Mode {
     Ce,
     CeDenied,
     CeOnePage,
+    Context,
+    ContextBad,
+    ContextNoMem,
+    PrRead,
+    PrWrite,
+    PrBus,
+    PrTorn,
+    PrPartial,
+    PrMismatch,
+    PrRestore,
+    PrTimeout,
+    PrClose,
     VmDenied,
     VmRpcError,
     VmDrift,
@@ -75,6 +87,18 @@ impl Mode {
                 | Self::Ce
                 | Self::CeDenied
                 | Self::CeOnePage
+                | Self::Context
+                | Self::ContextBad
+                | Self::ContextNoMem
+                | Self::PrRead
+                | Self::PrWrite
+                | Self::PrBus
+                | Self::PrTorn
+                | Self::PrPartial
+                | Self::PrMismatch
+                | Self::PrRestore
+                | Self::PrTimeout
+                | Self::PrClose
                 | Self::VmDenied
                 | Self::VmRpcError
                 | Self::VmDrift
@@ -94,6 +118,8 @@ struct Peer {
     tick: Cell<u64>,
     seq: Cell<u32>,
     syncs: RefCell<Vec<u32>>,
+    access: Cell<u32>,
+    memory: RefCell<Vec<u8>>,
 }
 
 impl Peer {
@@ -285,15 +311,103 @@ fn get(image: &[u8], off: usize) -> u32 {
 }
 
 impl Port for &Peer {
+    fn pramin_open(&mut self, pages: [u64; 2], write: bool, methods: u32) -> i32 {
+        assert_eq!(pages, [0x100000, 0x101000]);
+        assert_eq!(write, self.mode != Mode::PrRead);
+        assert_eq!(
+            methods,
+            if matches!(
+                self.mode,
+                Mode::Context | Mode::ContextBad | Mode::ContextNoMem
+            ) {
+                4096
+            } else {
+                0
+            }
+        );
+        if self.mode == Mode::ContextNoMem {
+            return -12;
+        }
+        assert!(self.memory.borrow().is_empty());
+        let mut m = self.memory.borrow_mut();
+        m.extend((0..2 * PAGE).map(|i| (i / PAGE + i % 251) as u8));
+        if self.mode == Mode::PrBus {
+            m.fill(0xff);
+        }
+        0
+    }
+    fn pramin_io(&mut self, op: u32, slot: u32, data: Option<&mut [u8; PAGE]>) -> i32 {
+        let n = self.access.get() + 1;
+        self.access.set(n);
+        let mut m = self.memory.borrow_mut();
+        assert_eq!(m.len(), 2 * PAGE);
+        assert!(slot <= 1);
+        let offset = slot as usize * PAGE;
+        match op {
+            0 => {
+                let out = data.unwrap();
+                out.copy_from_slice(&m[offset..offset + PAGE]);
+                if (self.mode == Mode::ContextBad && n == 18)
+                    || (self.mode == Mode::PrTorn && n == 4)
+                    || (self.mode == Mode::PrMismatch && n == 9)
+                    || (self.mode == Mode::PrRestore && n == 19)
+                {
+                    out[PAGE - 1] ^= 0x80;
+                }
+            }
+            1 => {
+                assert_ne!(self.mode, Mode::PrRead);
+                let buf = data.unwrap();
+                if self.mode == Mode::PrPartial && n == 6 {
+                    m[offset..offset + 28].copy_from_slice(&buf[..28]);
+                    return IO;
+                }
+                m[offset..offset + PAGE].copy_from_slice(buf);
+            }
+            2 => {
+                assert!(data.is_none());
+                if self.mode == Mode::PrTimeout && n == 7 {
+                    return TIMEOUT;
+                }
+            }
+            3 => {
+                assert!(data.is_none());
+                if self.mode != Mode::PrBus {
+                    assert!(
+                        m.iter()
+                            .copied()
+                            .enumerate()
+                            .all(|(i, x)| x == (i / PAGE + i % 251) as u8)
+                    );
+                }
+                m.clear();
+                if self.mode == Mode::PrClose {
+                    return IO;
+                }
+            }
+            _ => panic!(),
+        }
+        0
+    }
     fn vm_root(&self, out: &mut [u64; 3]) -> i32 {
         if self.mode.vm() {
             *out = [
                 0x1000_2000,
                 4,
-                u64::from(matches!(
-                    self.mode,
-                    Mode::Ce | Mode::CeDenied | Mode::CeOnePage
-                )),
+                match self.mode {
+                    Mode::Ce | Mode::CeDenied | Mode::CeOnePage => 1,
+                    Mode::Context | Mode::ContextBad | Mode::ContextNoMem => 4,
+                    Mode::PrRead => 2,
+                    Mode::PrWrite
+                    | Mode::PrBus
+                    | Mode::PrTorn
+                    | Mode::PrPartial
+                    | Mode::PrMismatch
+                    | Mode::PrRestore
+                    | Mode::PrTimeout
+                    | Mode::PrClose => 3,
+                    _ => 0,
+                },
             ];
             if self.mode == Mode::VmDrift && self.seq.get() > 2 {
                 out[0] += 4096;
@@ -303,16 +417,45 @@ impl Port for &Peer {
     }
     fn vm_record(&self, t: &vm::Trace) {
         let (failed, sent, confirmed, checks) = match self.mode {
-            Mode::Ce => {
+            Mode::Ce | Mode::PrRead | Mode::PrWrite | Mode::Context => {
+                match self.mode {
+                    Mode::Context => {
+                        assert_eq!(t[25..33], [1, 2, 16384, 8192, 1, 4, 1, 0]);
+                        assert_eq!(t[33..], [4096, 4096, 1, 1]);
+                    }
+                    Mode::PrRead => assert_eq!(t[25..33], [1, 0, 0, 0, 1, 0, 0, 0]),
+                    Mode::PrWrite => assert_eq!(t[25..33], [1, 2, 16384, 8192, 1, 3, 1, 0]),
+                    _ => assert_eq!(t[25..33], [0; 8]),
+                }
                 assert_eq!(t[13..17], [1, 2, 3, 4096]);
                 let free = ((ARGS[6] - (1 << 20)) / 4096) as u32;
-                assert_eq!(t[20..], [0, free, free - 2, free, 2]);
+                assert_eq!(t[20..25], [0, free, free - 2, free, 2]);
                 (0, 0x3ff, 0x3ff, 3)
+            }
+            Mode::ContextBad
+            | Mode::ContextNoMem
+            | Mode::PrBus
+            | Mode::PrTorn
+            | Mode::PrPartial
+            | Mode::PrMismatch
+            | Mode::PrRestore
+            | Mode::PrTimeout
+            | Mode::PrClose => {
+                assert_ne!(t[32], 0);
+                assert_eq!(t[32], t[20]);
+                assert!(self.memory.borrow().is_empty());
+                match self.mode {
+                    Mode::ContextNoMem | Mode::PrTorn | Mode::PrBus => assert_eq!(t[31], 0),
+                    Mode::PrRestore => assert_eq!(t[28], 4096),
+                    Mode::PrClose => assert_eq!(t[29], 0),
+                    _ => assert_eq!(t[28], 8192),
+                }
+                (13, 0x3ff, 0x3ff, 3)
             }
             Mode::CeDenied => (12, 0, 0, 1),
             Mode::CeOnePage => {
                 assert_eq!(t[20] as i32, -12);
-                assert_eq!(t[21..], [0; 4]);
+                assert_eq!(t[21..25], [0; 4]);
                 (13, 0x3ff, 0x3ff, 3)
             }
             Mode::Vm => (0, 0x3ff, 0x3ff, 3),
@@ -465,6 +608,8 @@ fn exercise(mode: Mode, expected: i32) -> (Report, Vec<u64>, Vec<u32>) {
         tick: Cell::new(0),
         seq: Cell::new(0),
         syncs: RefCell::new(vec![]),
+        access: Cell::new(0),
+        memory: RefCell::new(vec![]),
     };
     let rc = unsafe {
         invoke(
@@ -490,6 +635,18 @@ fn exercise(mode: Mode, expected: i32) -> (Report, Vec<u64>, Vec<u32>) {
 fn vm_lifetime_across_get_and_unload() {
     for (mode, rc, tx) in [
         (Mode::Ce, 0, 16),
+        (Mode::Context, 0, 16),
+        (Mode::ContextBad, -84, 16),
+        (Mode::ContextNoMem, -12, 16),
+        (Mode::PrRead, 0, 16),
+        (Mode::PrWrite, 0, 16),
+        (Mode::PrBus, IO, 16),
+        (Mode::PrTorn, BAD, 16),
+        (Mode::PrPartial, IO, 16),
+        (Mode::PrMismatch, BAD, 16),
+        (Mode::PrRestore, BAD, 16),
+        (Mode::PrTimeout, TIMEOUT, 16),
+        (Mode::PrClose, IO, 16),
         (Mode::CeDenied, -121, 6),
         (Mode::CeOnePage, -12, 16),
         (Mode::Vm, 0, 14),
@@ -605,6 +762,8 @@ fn live_unimplemented_sequencer_callbacks_fail_closed() {
         tick: Cell::new(0),
         seq: Cell::new(0),
         syncs: RefCell::new(vec![]),
+        access: Cell::new(0),
+        memory: RefCell::new(vec![]),
     };
     let mut port = &peer;
     port.trace(0, 0, 0);
@@ -685,6 +844,8 @@ fn live_workspace_rejects_short_unaligned_and_aliased_buffers() {
         tick: Cell::new(0),
         seq: Cell::new(0),
         syncs: RefCell::new(vec![]),
+        access: Cell::new(0),
+        memory: RefCell::new(vec![]),
     };
     let mut work = vec![0u64; WORK / 8 + 1];
     let w = work.as_mut_ptr().cast::<u8>();

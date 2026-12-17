@@ -13,6 +13,8 @@ use super::{
 };
 use core::mem::{align_of, size_of};
 
+#[path = "pramin.rs"]
+mod pramin;
 #[cfg(test)]
 #[path = "gsp_live_tests.rs"]
 mod tests;
@@ -49,6 +51,12 @@ pub(super) trait Port {
         0
     }
     fn vm_record(&self, _words: &vm::Trace) {}
+    fn pramin_open(&mut self, _pages: [u64; 2], _write: bool, _methods: u32) -> i32 {
+        -95
+    }
+    fn pramin_io(&mut self, _op: u32, _slot: u32, _data: Option<&mut [u8; PAGE]>) -> i32 {
+        -95
+    }
     fn core(&mut self, _op: u32) -> i32 {
         -95
     }
@@ -705,6 +713,8 @@ mod pci {
         fn gcl_live_sync(port: *mut c_void, op: u32);
         fn gcl_vm_root(port: *mut c_void, out: *mut u64) -> i32;
         fn gcl_vm_record(port: *mut c_void, words: *const u32);
+        fn gcl_pramin_open(port: *mut c_void, a: u64, b: u64, write: u32, methods: u32) -> i32;
+        fn gcl_pramin_io(port: *mut c_void, op: u32, slot: u32, data: *mut u8) -> i32;
         fn gcl_seq_core(port: *mut c_void, op: u32) -> i32;
         fn gcl_seq_reg(port: *mut c_void, addr: u32) -> u32;
         fn gcl_seq_put(port: *mut c_void, addr: u32, value: u32) -> i32;
@@ -720,6 +730,13 @@ mod pci {
     impl Port for Pci {
         fn vm_root(&self, out: &mut [u64; 3]) -> i32 {
             unsafe { gcl_vm_root(self.0, out.as_mut_ptr()) }
+        }
+        fn pramin_open(&mut self, pages: [u64; 2], write: bool, methods: u32) -> i32 {
+            unsafe { gcl_pramin_open(self.0, pages[0], pages[1], u32::from(write), methods) }
+        }
+        fn pramin_io(&mut self, op: u32, slot: u32, data: Option<&mut [u8; PAGE]>) -> i32 {
+            let buf = data.map_or(core::ptr::null_mut(), |d| d.as_mut_ptr());
+            unsafe { gcl_pramin_io(self.0, op, slot, buf) }
         }
         fn vm_record(&self, words: &vm::Trace) {
             unsafe { gcl_vm_record(self.0, words.as_ptr()) }

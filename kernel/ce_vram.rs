@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! CPU-only RAMIN and USERD reservation check on a temporary R535 arena.
-//! No device memory access, persistent ownership or physical address export.
+//! Temporary R535 RAMIN and USERD reservations. Only the synchronous probe
+//! sees the two offsets. Ownership ends before returning to the caller.
 use crate::vram::{Arena, PAGE, Range, Slot};
 
 const REGIONS: usize = 16;
@@ -27,6 +27,24 @@ pub(crate) fn reserve(
     cutoff: u64,
     ranges: &[Range],
 ) -> Result<[u32; 4], i32> {
+    with_pinned(device, epoch, owner, cutoff, ranges, |_, _| Ok(()))
+}
+
+/// Run the probe once with both pages pinned, in RAMIN, USERD order.
+/// The caller serializes access to the snapshot. The probe must finish all
+/// accesses before returning, including on error. No address may be retained.
+#[inline(never)]
+pub(crate) fn with_pinned<F>(
+    device: u64,
+    epoch: u64,
+    owner: u64,
+    cutoff: u64,
+    ranges: &[Range],
+    probe: F,
+) -> Result<[u32; 4], i32>
+where
+    F: FnOnce(u64, u64) -> Result<(), i32>,
+{
     if !(1..=1 << 32).contains(&device)
         || epoch == 0
         || owner == 0
@@ -55,10 +73,20 @@ pub(crate) fn reserve(
         end: LOW_GUARD,
     }];
     let mut arena = Arena::new(device, epoch, ranges, &reserved, &mut slots)?;
-    let total = arena.free_bytes();
-    if total != expected {
+    if arena.free_bytes() != expected {
         return Err(BAD_IMAGE);
     }
+    probe_pair(&mut arena, owner, cutoff, ranges, probe)
+}
+
+fn probe_pair(
+    arena: &mut Arena<'_>,
+    owner: u64,
+    cutoff: u64,
+    ranges: &[Range],
+    probe: impl FnOnce(u64, u64) -> Result<(), i32>,
+) -> Result<[u32; 4], i32> {
+    let total = arena.free_bytes();
     let ramin = arena.alloc(owner, PAGE, PAGE)?;
     let userd = arena.alloc(owner, PAGE, PAGE)?;
     let a = arena.pin(owner, ramin)?;
@@ -84,6 +112,9 @@ pub(crate) fn reserve(
         busy = busy.checked_add(1).ok_or(BAD_IMAGE)?;
     }
 
+    // Defer propagation until both pages have been returned and the
+    // accounting has been checked, including after a failed device probe.
+    let result = probe(a.start, b.start);
     for handle in [userd, ramin] {
         let before = arena.free_bytes();
         arena.unpin(owner, handle)?;
@@ -98,6 +129,7 @@ pub(crate) fn reserve(
     if restored != total {
         return Err(BAD_IMAGE);
     }
+    result?;
     Ok([pages(total)?, pages(held)?, pages(restored)?, busy])
 }
 
@@ -127,6 +159,74 @@ mod tests {
     fn disjoint_single_pages_do_not_charge_the_hole() {
         let ranges = [span(4095, 4096), span(0, 32), span(255, 257)];
         assert_eq!(reserve(2, 1, 9, 4096 * PAGE, &ranges), Ok([2, 0, 2, 2]));
+    }
+
+    #[test]
+    fn probe_receives_ramin_then_userd_once_across_a_gap() {
+        let ranges = [span(4095, 4096), span(0, 257)];
+        let mut calls = 0;
+        let report = with_pinned(2, 1, 9, 4096 * PAGE, &ranges, |ramin, userd| {
+            calls += 1;
+            assert_eq!(ramin, LOW_GUARD);
+            assert_eq!(userd, 4095 * PAGE);
+            Ok(())
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(report, Ok([2, 0, 2, 2]));
+        assert_eq!(report, reserve(2, 1, 9, 4096 * PAGE, &ranges));
+    }
+
+    #[test]
+    fn probe_failure_is_propagated_after_releasing_both_pins() {
+        let ranges = [span(256, 258)];
+        let mut calls = 0;
+        assert_eq!(
+            with_pinned(1, 2, 3, 258 * PAGE, &ranges, |_, _| {
+                calls += 1;
+                Err(-110)
+            }),
+            Err(-110)
+        );
+        assert_eq!(calls, 1);
+
+        // Inspect the same arena after the error. A second call to
+        // with_pinned would start from fresh slots and mask a leaked pin.
+        let mut slots = [Slot::EMPTY; 2];
+        let mut arena = Arena::new(1, 2, &ranges, &[], &mut slots).unwrap();
+        let rc = probe_pair(&mut arena, 3, 258 * PAGE, &ranges, |_, _| Err(-5));
+        assert_eq!(rc, Err(-5));
+        assert_eq!(arena.free_bytes(), 2 * PAGE);
+        let both = arena.alloc(4, 2 * PAGE, PAGE).unwrap();
+        assert_eq!(arena.resolve(4, both), Ok(ranges[0]));
+        arena.free(4, both).unwrap();
+    }
+
+    #[test]
+    fn invalid_inputs_and_incomplete_pairs_never_invoke_the_probe() {
+        let mut calls = 0;
+        let mut probe = |_, _| {
+            calls += 1;
+            Ok(())
+        };
+        let valid = [span(256, 258)];
+        let cutoff = 258 * PAGE;
+        assert_eq!(
+            with_pinned(1, 1, 0, cutoff, &valid, &mut probe),
+            Err(INVALID)
+        );
+        assert_eq!(
+            with_pinned(1, 1, 1, cutoff, &[valid[0]; 2], &mut probe),
+            Err(INVALID)
+        );
+        assert_eq!(
+            with_pinned(1, 1, 1, cutoff, &[span(0, 256)], &mut probe),
+            Err(-12)
+        );
+        assert_eq!(
+            with_pinned(1, 1, 1, cutoff, &[span(0, 257)], &mut probe),
+            Err(-12)
+        );
+        assert_eq!(calls, 0);
     }
 
     #[test]

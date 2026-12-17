@@ -418,6 +418,18 @@ def validate_gr(rows, step):
             "wrong GR dispatch, RELEASE0, byte count or duration")
     if step in GR_JOBS:
         validate_gr_stream(rows, step, elapsed, depth, kicks)
+        if step == 53 and any(row.startswith("GCL_GR_TIMING ") for row in rows):
+            timing = re.fullmatch(
+                r"GCL_GR_TIMING vram=([01]) spin_us=(24|80) prepare_ns=([1-9]\d*) "
+                r"submit_ns=([1-9]\d*) wait_ns=([1-9]\d*) check_ns=([1-9]\d*) "
+                r"polls=([1-9]\d*) sleeps=(0|[1-9]\d*) rc=0",
+                one(rows, "GCL_GR_TIMING ", ""))
+            require(timing, "invalid timing profile")
+            _, _, prepare, submit, wait, check, polls, sleeps = map(int, timing.groups())
+            total = int(field(one(rows, "GCL_GR_SERIES ", ""), "total_ns", "[1-9][0-9]*"))
+            require(submit + wait == elapsed and prepare + elapsed + check <= total
+                    and polls >= kicks and sleeps * 10000 <= wait + 1000 * sleeps,
+                    "inconsistent timing totals")
     return 9 + extra_pages + pages
 
 
@@ -427,6 +439,8 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
         tag for minimum, tag in CE_EVENTS if step >= minimum]
     if step in GR_JOBS:
         expected.append(gr_stream_tag(step))
+        if step == 53 and "GCL_GR_TIMING " in kernel:
+            expected.append("GCL_GR_TIMING")
     elif step in GR_PROGRAMS:
         expected.append("GCL_GR_PROGRAM")
     if step >= 6:

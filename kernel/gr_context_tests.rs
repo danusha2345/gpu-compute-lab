@@ -20,6 +20,72 @@ fn image(buf: &mut [u64], sizes: Sizes, build: u32) -> i32 {
 }
 
 #[test]
+fn data_pair_fits_outside_every_context_and_golden_page_at_all_base_offsets() {
+    let mut large = RAW;
+    large[4] = 2 << 20;
+    // Independent page counts through the end of the normal PATCH.
+    // The 2 MiB ATTR occupies pages 512..1024, then 4 globals, 12
+    // padding pages and the 66-page second MAIN/PATCH pair.
+    for (raw, alignment, occupied) in [(RAW, 16, 146), (large, 512, 1106)] {
+        let reserve = (occupied + alignment - 1) * PAGE;
+        let total = reserve + 261 * PAGE;
+        assert_eq!(bytes(raw), Some(reserve));
+        for offset in 0..alignment {
+            let pa = (1 << 32) + offset * PAGE;
+            let pd = pa + reserve;
+            let first = pa + ((alignment - offset) % alignment) * PAGE;
+            let last = first + occupied * PAGE;
+            let src = unsafe { gcl_gr_data_pa(pa, total, raw.as_ptr()) };
+            // Offsets 1 and 2 leave zero or one page after PATCH.
+            let expected = if matches!(offset, 1 | 2) {
+                pa
+            } else {
+                pd - 2 * PAGE
+            };
+            assert_eq!(src, expected, "alignment={alignment} offset={offset}");
+            assert!(src >= pa && src + 2 * PAGE <= pd);
+            assert!(src + 2 * PAGE <= first || src >= last);
+        }
+    }
+}
+
+#[test]
+fn data_pair_rejects_bad_geometry_and_truncated_or_oversized_reservations() {
+    let total = (161 + 261) * PAGE;
+    let max = (1 << 37) - total;
+    let query = |pa, len, ptr| unsafe { gcl_gr_data_pa(pa, len, ptr) };
+    for pa in [1 << 20, max] {
+        assert_ne!(query(pa, total, RAW.as_ptr()), 0);
+    }
+    for pa in [0, (1 << 20) - PAGE, PA + 1, max + PAGE, u64::MAX] {
+        assert_eq!(query(pa, total, RAW.as_ptr()), 0);
+    }
+    for len in [
+        0,
+        161 * PAGE,
+        total - PAGE,
+        total - 1,
+        total + PAGE,
+        u64::MAX,
+    ] {
+        assert_eq!(query(PA, len, RAW.as_ptr()), 0);
+    }
+    for ptr in [
+        core::ptr::null(),
+        RAW.as_ptr().cast::<u8>().wrapping_add(1).cast(),
+        core::ptr::without_provenance(usize::MAX - 3),
+    ] {
+        assert_eq!(query(PA, total, ptr), 0);
+    }
+    assert_eq!(query(PA, total, [0; 8].as_ptr()), 0);
+    let mut raw = RAW;
+    raw[4] = 64_176 * 4096;
+    let too_large = bytes(raw).unwrap() + 261 * PAGE;
+    assert!(too_large > LIMIT);
+    assert_eq!(query(PA, too_large, raw.as_ptr()), 0);
+}
+
+#[test]
 fn raw_gr0_selection_and_zero_diagnostics() {
     let mut params = [0xff; 1600];
     for i in 0..25 {

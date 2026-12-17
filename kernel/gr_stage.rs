@@ -60,6 +60,8 @@ const _: () = assert!(size_of::<Image>() == LEN);
 
 struct Job {
     dma: u64,
+    // Zero selects SYS. Otherwise pages 8 and 9 are CPU mirrors only.
+    vram: u64,
     count: u32,
     base: u32,
     tag: u32,
@@ -97,7 +99,12 @@ fn map(m: &mut Image, job: &Job) -> Option<()> {
             7 | 9 | 12 => Access::ReadWrite, // RELEASE0, destination and QMD
             _ => Access::ReadOnly,
         };
-        *m.tables[4].get_mut(idx)? = mmu::pte(dma + page * PAGE, Sys, access, false)?.to_le();
+        let (pa, aperture) = if job.vram != 0 && matches!(page, 8 | 9) {
+            (job.vram + (page - 8) * PAGE, mmu::Aperture::Vram)
+        } else {
+            (dma + page * PAGE, Sys)
+        };
+        *m.tables[4].get_mut(idx)? = mmu::pte(pa, aperture, access, false)?.to_le();
     }
     Some(())
 }
@@ -181,6 +188,10 @@ fn mappings_for(m: &Image, job: &Job, program: bool) -> Check {
             let expected = match (level, slot) {
                 (0, 0) | (1, 2) | (2, 2) | (3, 3) => ((dma + (level + 1) as u64 * 4096) >> 4) | 0xc,
                 (2, 3) if job.extra => (job.context_dma >> 4) | 0xc,
+                // GA10x local memory below 2^37: uncached RO source and RW
+                // destination. No SYS aperture bit or extended address bits.
+                (4, 7) if job.vram != 0 => (job.vram >> 4) | 0x0600_0000_0000_00c9,
+                (4, 9) if job.vram != 0 => ((job.vram + PAGE) >> 4) | 0x0600_0000_0000_0089,
                 (4, _) => {
                     let page = match (slot, job.extra) {
                         (1 | 3 | 5 | 7 | 9 | 11, _) => 5 + slot / 2,
@@ -390,6 +401,7 @@ pub unsafe extern "C" fn gcl_gr_stage(
     }
     let job = Job {
         dma,
+        vram: 0,
         count,
         base,
         tag,
@@ -404,6 +416,7 @@ pub unsafe extern "C" fn gcl_gr_stage(
 fn stream_job(dma: u64, context_dma: u64, seq: u32) -> Job {
     Job {
         dma,
+        vram: 0,
         count: [1, 127, 128, 129, 1023, 1024, 65, 257][(seq & 7) as usize],
         base: 0xffff_fffeu32.wrapping_add(seq.wrapping_mul(0x1_0001)),
         tag: 0x9c31_0086 + seq,

@@ -63,8 +63,8 @@ def check_series(logs, digest, read=Path.read_bytes):
 
     for log in logs:
         require(log.parent.resolve() == directory and
-                re.fullmatch(r"native(?:35|37|38)-[A-Za-z0-9_-]+\.log", log.name),
-                f"expected native35, native37 or native38 service logs from one directory: {log}")
+                re.fullmatch(r"native(?:35|37|38|39)-[A-Za-z0-9_-]+\.log", log.name),
+                f"expected native35, native37, native38 or native39 service logs from one directory: {log}")
         service = data(log).decode("utf-8")
         kernel = data(log.with_suffix(".kernel.log")).decode("utf-8")
         snapshot(log.with_suffix(".mem.log"))

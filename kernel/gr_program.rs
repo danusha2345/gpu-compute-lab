@@ -268,7 +268,20 @@ pub unsafe extern "C" fn gcl_gr_program(
         _ => return INVALID,
     };
     // SAFETY: the C caller owns the image for the duration of this call.
-    unsafe { process(cpu, len, dma, mask, mode, p, TAG + program, context_dma, 0) }
+    unsafe {
+        process(
+            cpu,
+            len,
+            dma,
+            mask,
+            mode,
+            p,
+            TAG + program,
+            context_dma,
+            0,
+            0,
+        )
+    }
 }
 
 /// Rust-only bridge. The caller retains the job snapshot until retirement.
@@ -298,6 +311,7 @@ pub(crate) fn client_program(
             tag,
             context_dma,
             0,
+            0,
         )
     }
 }
@@ -312,6 +326,7 @@ unsafe fn process(
     tag: u32,
     context_dma: u64,
     seq: u32,
+    vram: u64,
 ) -> i32 {
     let ptr = cpu.cast::<ProgramImage>();
     if mode > 4
@@ -338,6 +353,7 @@ unsafe fn process(
     }
     let job = Job {
         dma,
+        vram,
         count: COUNT,
         base: BASE,
         tag,
@@ -464,6 +480,7 @@ pub unsafe extern "C" fn gcl_client_image(
             context_dma,
             0,
             CLIENT_TAG,
+            0,
         )
     }
 }
@@ -503,6 +520,52 @@ pub unsafe extern "C" fn gcl_series_image(
             context_dma,
             seq,
             TAG + seq,
+            0,
+        )
+    }
+}
+
+/// Same modes as gcl_series_image, with two adjacent local VRAM pages.
+/// The 15-page SYS image retains host mirrors at offsets 8 and 9 pages.
+///
+/// # Safety
+/// In addition to gcl_series_image, the adapter must own two distinct
+/// reserved pages at vram, disjoint from all other GPU allocations. Copy
+/// both mirrors to VRAM before PUT, and read both pages back after ordered
+/// completion before checking mode 2 or 3. This routine performs no VRAM IO.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_series_vram(
+    cpu: *mut u8,
+    len: usize,
+    dma: u64,
+    mask: u64,
+    mode: u32,
+    ptr: *const u8,
+    n: usize,
+    context_dma: u64,
+    seq: u32,
+    vram: u64,
+) -> i32 {
+    if seq >= SERIES_LIMIT
+        || !(1 << 20..=(1 << 37) - 2 * PAGE).contains(&vram)
+        || !vram.is_multiple_of(PAGE)
+    {
+        return INVALID;
+    }
+    // SAFETY: shared SYS image and upload contract, checked VRAM bounds.
+    unsafe {
+        image_for_client(
+            cpu,
+            len,
+            dma,
+            mask,
+            mode,
+            ptr,
+            n,
+            context_dma,
+            seq,
+            TAG + seq,
+            vram,
         )
     }
 }
@@ -518,6 +581,7 @@ unsafe fn image_for_client(
     context_dma: u64,
     seq: u32,
     tag: u32,
+    vram: u64,
 ) -> i32 {
     if ptr.is_null()
         || n > code::MAX
@@ -545,6 +609,7 @@ unsafe fn image_for_client(
             tag,
             context_dma,
             seq,
+            vram,
         )
     }
 }

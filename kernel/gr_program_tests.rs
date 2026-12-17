@@ -252,8 +252,35 @@ fn series(buf: &mut [u64], mode: u32, code: &[u8], seq: u32) -> i32 {
     }
 }
 
+fn local(buf: &mut [u64], mode: u32, code: &[u8], seq: u32, vram: u64) -> i32 {
+    // SAFETY: simulated addresses, disjoint host buffers and no device IO.
+    unsafe {
+        gcl_series_vram(
+            buf.as_mut_ptr().cast(),
+            size_of_val(buf),
+            DMA,
+            MASK,
+            mode,
+            code.as_ptr(),
+            code.len(),
+            CONTEXT,
+            seq,
+            vram,
+        )
+    }
+}
+
 #[test]
 fn series_switches_programs_across_wrap_and_chains_all_dst_pages() {
+    check_series(series);
+}
+
+#[test]
+fn vram_series_keeps_the_same_mapping_across_wrap() {
+    check_series(|buf, mode, code, seq| local(buf, mode, code, seq, 0x1_abcd_0000));
+}
+
+fn check_series(series: impl Fn(&mut [u64], u32, &[u8], u32) -> i32) {
     let mut full = [2, 0, 0, 1, 0, 0, 0, 0].repeat(255);
     full.extend_from_slice(&[0; 8]);
     let programs = [client_code(), vec![0; 8], full];
@@ -320,6 +347,74 @@ fn series_switches_programs_across_wrap_and_chains_all_dst_pages() {
     }
     // Independent zlib.crc32 across all 519 pages (lab/test-live-log.py).
     assert_eq!(previous, 0x2221_315e);
+}
+
+#[test]
+fn vram_changes_only_two_leaves_and_requires_complete_readback() {
+    const SRC: usize = 4 * 512 + 7;
+    const DST: usize = 4 * 512 + 9;
+    let code = [0; 8];
+    let mut sys = vec![0; 15 * 512];
+    assert_eq!(series(&mut sys, 1, &code, 0), 0);
+    let mut buf = vec![u64::MAX; 15 * 512];
+    for pa in [1 << 20, (1 << 37) - 2 * PAGE] {
+        assert_eq!(local(&mut buf, 1, &code, 0, pa), 0);
+        assert_eq!(series(&mut buf, 0, &code, 0), MISMATCH);
+        assert_eq!(local(&mut sys, 0, &code, 0, pa), MISMATCH);
+        let mut expected = sys.clone();
+        for (slot, addr, access) in [
+            (SRC, pa, Access::ReadOnly),
+            (DST, pa + PAGE, Access::ReadWrite),
+        ] {
+            assert_eq!(
+                mmu::decode_pte(u64::from_le(buf[slot])),
+                Some((addr, mmu::Aperture::Vram, access, false))
+            );
+            expected[slot] = buf[slot];
+        }
+        assert_eq!(buf, expected);
+        // A release alone cannot make the untouched destination mirror valid.
+        let mut device = buf.clone();
+        execute(&mut device, 0);
+        buf[7 * 512] = device[7 * 512];
+        assert_eq!(local(&mut buf, 2, &code, 0, pa), MISMATCH);
+        buf[8 * 512..10 * 512].copy_from_slice(&device[8 * 512..10 * 512]);
+        assert_eq!(local(&mut buf, 2, &code, 0, pa), 0);
+        for (slot, diff) in [
+            (SRC, 4u64),
+            (SRC, 0x40),
+            (DST, 8),
+            (DST, 0x40),
+            (DST, 0x100),
+            (8 * 512, 1),
+            (10 * 512 - 1, 1),
+        ] {
+            buf[slot] ^= diff.to_le();
+            assert_eq!(local(&mut buf, 2, &code, 0, pa), MISMATCH);
+            assert_eq!(
+                local(&mut buf, 3, &code, 0, pa),
+                (slot * 8) as i32 + (diff.trailing_zeros() / 8) as i32
+            );
+            buf[slot] ^= diff.to_le();
+        }
+        let changed = if pa == 1 << 20 { pa + PAGE } else { pa - PAGE };
+        assert_eq!(local(&mut buf, 4, &code, 1, changed), MISMATCH);
+        assert_eq!(series(&mut buf, 4, &code, 1), MISMATCH);
+        assert_eq!(buf, device);
+    }
+    let done = buf.clone();
+    for pa in [
+        0,
+        (1 << 20) - PAGE,
+        (1 << 20) + 1,
+        (1 << 37) - PAGE,
+        1 << 37,
+        u64::MAX,
+    ] {
+        assert_eq!(local(&mut buf, 1, &code, 0, pa), INVALID);
+    }
+    assert_eq!(local(&mut buf, 4, &code, u32::MAX, 1 << 20), INVALID);
+    assert_eq!(buf, done);
 }
 
 #[test]

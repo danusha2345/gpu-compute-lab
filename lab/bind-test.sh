@@ -71,7 +71,13 @@ case ${1:-} in
     --gr-program-one) step=49 ;;
     --gr-program-mix) step=50 ;;
     --gr-program-full) step=51 ;;
-    --gr-series=*)
+    --gr-series=*|--gr-series-fast=*|--gr-series-vram=*)
+        spin=24
+        vram=0
+        case "$1" in
+            --gr-series-fast=*) spin=80 ;;
+            --gr-series-vram=*) spin=80; vram=1 ;;
+        esac
         series=${1#*=}
         [[ $series =~ ^[0-9a-f]+(:[0-9a-f]+)+$ ]] || die 'invalid GR series'
         IFS=: read -r -a programs <<< "$series"
@@ -363,7 +369,7 @@ module_args=(bdf="$bdf" boot_id="$read_id")
 if (( stage )); then module_args+=(stage=1); fi
 if (( rom )); then module_args+=(stage_rom=1); fi
 if (( step )); then module_args+=(falcon_step="$step"); fi
-if (( step == 53 )); then module_args+=(gr_series="$series"); fi
+if (( step == 53 )); then module_args+=(gr_series="$series" gr_spin_us="$spin" gr_vram="$vram"); fi
 if (( step == 52 )); then module_args+=(gr_client="$client_hex"); fi
 if (( channels )); then module_args+=(stage_channels="$channels"); fi
 if [[ -n $peer ]]; then module_args+=(peer_bdf="$peer"); fi

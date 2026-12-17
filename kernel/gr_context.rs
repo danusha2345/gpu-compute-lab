@@ -139,6 +139,34 @@ impl Plan {
         }
         Some(align(pa, self.alignment))
     }
+
+    // Keep the golden tree at pa + reserve. Alignment slack is split
+    // between the two ends of the context allocation. The tail can be
+    // empty, so also try the prefix. Never use internal padding.
+    fn data_pa(&self, pa: u64, bytes: u64) -> Option<u64> {
+        if bytes != self.reserve + 261 * PAGE || bytes > LIMIT || pa > (1 << 37) - bytes {
+            return None;
+        }
+        let base = self.base(pa)?;
+        let pd = pa + self.reserve;
+        let mut end = base;
+        for b in self.buffers.iter().filter(|b| b.size != 0) {
+            let last = base
+                .checked_add(b.offset)?
+                .checked_add(align(b.size, PAGE))?;
+            if last > pd {
+                return None;
+            }
+            end = end.max(last);
+        }
+        if pd.checked_sub(end)? >= 2 * PAGE {
+            Some(pd - 2 * PAGE)
+        } else if base - pa >= 2 * PAGE {
+            Some(pa)
+        } else {
+            None
+        }
+    }
 }
 
 pub(crate) fn bytes(sizes: Sizes) -> Option<u64> {
@@ -147,6 +175,26 @@ pub(crate) fn bytes(sizes: Sizes) -> Option<u64> {
 
 pub(crate) fn mapped(sizes: Sizes) -> Option<u32> {
     Some(Plan::new(sizes)?.pages)
+}
+
+/// Return the physical SRC page of a contiguous SRC/DST pair, or zero.
+/// The reservation includes the 261 pages of the golden tree.
+///
+/// # Safety
+/// Caller provides eight readable, stable u32 sizes and owns the entire
+/// pinned VRAM reservation. Keep it pinned until the VASpace is retired.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_gr_data_pa(pa: u64, bytes: u64, sizes: *const u32) -> u64 {
+    if sizes.is_null()
+        || !sizes.is_aligned()
+        || sizes.addr().checked_add(size_of::<Sizes>()).is_none()
+    {
+        return 0;
+    }
+    // SAFETY: the caller holds the immutable GR0 snapshot through this call.
+    Plan::new(unsafe { sizes.cast::<Sizes>().read() })
+        .and_then(|plan| plan.data_pa(pa, bytes))
+        .unwrap_or(0)
 }
 
 /// NV2080_CTRL_GPU_PROMOTE_CTX_PARAMS, without the RM control header.

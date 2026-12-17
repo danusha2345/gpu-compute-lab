@@ -11,6 +11,8 @@ mod batch;
 mod gpu;
 #[path = "gr_program.rs"]
 mod program_image;
+#[allow(unused_imports)]
+pub(crate) use program_image::client_program;
 #[path = "gr_progress.rs"]
 mod progress;
 #[cfg(test)]

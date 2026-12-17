@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! SM86 interpreter with one read-only page of bounded fixture bytecode.
-//! No caller-supplied pointers or opcodes are ever placed in a launch.
+//! SM86 interpreter with one read-only page of verified bytecode.
+//! The PCI entry point still accepts only built-in profiles.
 use super::*;
+#[path = "program_code.rs"]
+mod code;
 
 #[cfg(test)]
 #[path = "gr_program_tests.rs"]
@@ -36,18 +38,20 @@ struct ProgramImage {
 const _: () = assert!(size_of::<ProgramImage>() == PROGRAM_LEN);
 
 #[derive(Clone, Copy)]
-enum Program {
+enum Program<'a> {
+    Client(&'a [u8]),
     Identity,
     Mix,
     Full,
 }
 
-impl Program {
+impl Program<'_> {
     // All operations use the 8-byte layout in native_queue::Instruction.
     // RETURN r0 is encoded as eight zero bytes, so length must come from
     // the selected profile, never from a scan for nonzero bytes.
     fn length(self) -> usize {
         match self {
+            Self::Client(bytes) => bytes.len() / 8,
             Self::Identity => 1,
             Self::Mix => 8,
             Self::Full => 256,
@@ -55,6 +59,9 @@ impl Program {
     }
 
     fn instruction(self, pc: usize) -> [u32; 2] {
+        if let Self::Client(bytes) = self {
+            return [client_word(bytes, pc * 2), client_word(bytes, pc * 2 + 1)];
+        }
         let (fields, imm) = match (self, pc) {
             (Self::Mix, 0) => ([1, 2, 0, 0], 0x9e37_79b1u32),
             (Self::Mix, 1) => ([4, 3, 0, 2], 0),
@@ -71,8 +78,9 @@ impl Program {
     }
 
     // Independent closed forms. Do not execute anything read from the DMA image.
-    fn result(self, x: u32, index: u32) -> u32 {
-        match self {
+    fn result(self, x: u32, index: u32) -> Result<u32, i32> {
+        Ok(match self {
+            Self::Client(bytes) => return code::run(bytes, x, index),
             Self::Identity => x,
             Self::Mix => {
                 x.wrapping_mul(0x9e37_79b1)
@@ -82,22 +90,23 @@ impl Program {
                     ^ x
             }
             Self::Full => x.wrapping_add(index.wrapping_mul(255)),
-        }
+        })
     }
 
     // Independent zlib.crc32 vectors over three full little-endian pages.
-    fn fingerprints(self, done: bool) -> (u32, u32) {
+    fn fingerprints(self, done: bool) -> Option<(u32, u32)> {
         let (code, before, after) = match self {
+            Self::Client(_) => return None,
             Self::Identity => (0xc71c_0011, 0xc7a5_c0d7, 0x5a5a_ac70),
             Self::Mix => (0xccb1_bc55, 0xa5b8_1c87, 0x3847_7020),
             Self::Full => (0xe396_273c, 0x2d47_0cd5, 0xb0b8_6072),
         };
-        (code, if done { after } else { before })
+        Some((code, if done { after } else { before }))
     }
 }
 
 #[inline(never)]
-fn prepare(image: &mut ProgramImage, job: &Job, p: Program) -> Result<(), i32> {
+fn prepare(image: &mut ProgramImage, job: &Job, p: Program<'_>) -> Result<(), i32> {
     let m = &mut image.m;
     build(m, job)?;
     m.tables[4][18] = mmu::pte(job.dma + 14 * PAGE, Sys, Access::ReadOnly, false)
@@ -124,14 +133,24 @@ fn prepare(image: &mut ProgramImage, job: &Job, p: Program) -> Result<(), i32> {
         .take(COUNT as usize)
         .enumerate()
     {
-        *y = (!p.result(u32::from_le(x), BASE.wrapping_add(i as u32))).to_le();
+        *y = (!p.result(u32::from_le(x), BASE.wrapping_add(i as u32))?).to_le();
     }
     Ok(())
 }
 
 // Match every field independently, including the final RETURN and all
 // padding. A damaged op cannot influence addresses or expected results.
-fn expected_word(p: Program, i: usize) -> u32 {
+fn client_word(bytes: &[u8], i: usize) -> u32 {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .get(i)
+        .copied()
+        .map(u32::from_ne_bytes)
+        .unwrap_or(0)
+}
+
+fn expected_word(p: Program<'_>, i: usize) -> u32 {
     const MIX: [u32; 16] = [
         0x0000_0201,
         0x9e37_79b1,
@@ -151,6 +170,7 @@ fn expected_word(p: Program, i: usize) -> u32 {
         0,
     ];
     match p {
+        Program::Client(bytes) => client_word(bytes, i),
         Program::Mix => MIX.get(i).copied().unwrap_or(0),
         Program::Full if i < 510 && i % 2 == 0 => 0x0100_0002,
         _ => 0,
@@ -158,20 +178,25 @@ fn expected_word(p: Program, i: usize) -> u32 {
 }
 
 #[inline(never)]
-fn check(image: &ProgramImage, job: &Job, p: Program, done: bool) -> Check {
+fn check(image: &ProgramImage, job: &Job, p: Program<'_>, done: bool) -> Check {
     let m = &image.m;
     mappings_for(m, job, true)?;
     commands(m, job, done)?;
     let source = |i: usize| (i as u64 * 0x94d0_49bb) as u32 ^ 0x81ff_23ab;
     check_words(8, &m.src, source)?;
-    check_words(9, &m.dst, |i| {
+    for (i, &got) in m.dst.iter().enumerate() {
         let x = source(i);
-        if i >= COUNT as usize {
-            return x ^ job.tag;
+        let expected = if i >= COUNT as usize {
+            x ^ job.tag
+        } else {
+            let value = p.result(x, BASE.wrapping_add(i as u32))?;
+            if done { value } else { !value }
+        };
+        let diff = u32::from_le(got) ^ expected;
+        if diff != 0 {
+            return Err((9 * 4096 + i * 4) as i32 + (diff.trailing_zeros() / 8) as i32);
         }
-        let value = p.result(x, BASE.wrapping_add(i as u32));
-        if done { value } else { !value }
-    })?;
+    }
     for (i, &v) in m.text.iter().enumerate() {
         if v != INTERPRETER.get(i).copied().unwrap_or(0) {
             return Err((10 * 4096 + i) as i32);
@@ -180,8 +205,11 @@ fn check(image: &ProgramImage, job: &Job, p: Program, done: bool) -> Check {
     descriptors_for(m, job, true)?;
     check_words(13, &image.prefetch, |_| 0)?;
     check_words(14, &image.ops, |i| expected_word(p, i))?;
-    let (ops_crc, dst_crc) = p.fingerprints(done);
-    if crc32(&m.src) != 0xcef1_3743 || crc32(&m.dst) != dst_crc || crc32(&image.ops) != ops_crc {
+    if crc32(&m.src) != 0xcef1_3743
+        || p.fingerprints(done).is_some_and(|(ops_crc, dst_crc)| {
+            crc32(&m.dst) != dst_crc || crc32(&image.ops) != ops_crc
+        })
+    {
         return Err(MISMATCH);
     }
     Ok(())
@@ -213,6 +241,50 @@ pub unsafe extern "C" fn gcl_gr_program(
         2 => Program::Full,
         _ => return INVALID,
     };
+    // SAFETY: the C caller owns the image for the duration of this call.
+    unsafe { process(cpu, len, dma, mask, mode, p, TAG + program, context_dma) }
+}
+
+/// Rust-only bridge. The caller retains the job snapshot until retirement.
+/// No device pointer or channel submission crosses this API.
+#[allow(dead_code)]
+pub(crate) fn client_program(
+    image: &mut [u64],
+    dma: u64,
+    mask: u64,
+    mode: u32,
+    bytes: &[u8],
+    tag: u32,
+    context_dma: u64,
+) -> i32 {
+    if tag == 0 || code::verify(bytes).is_err() {
+        return INVALID;
+    }
+    // SAFETY: exclusive initialized storage, aligned and disjoint from bytes.
+    unsafe {
+        process(
+            image.as_mut_ptr().cast(),
+            core::mem::size_of_val(image),
+            dma,
+            mask,
+            mode,
+            Program::Client(bytes),
+            tag,
+            context_dma,
+        )
+    }
+}
+
+unsafe fn process(
+    cpu: *mut u8,
+    len: usize,
+    dma: u64,
+    mask: u64,
+    mode: u32,
+    p: Program<'_>,
+    tag: u32,
+    context_dma: u64,
+) -> i32 {
     let ptr = cpu.cast::<ProgramImage>();
     if mode > 3
         || len != PROGRAM_LEN
@@ -237,7 +309,7 @@ pub unsafe extern "C" fn gcl_gr_program(
         dma,
         count: COUNT,
         base: BASE,
-        tag: TAG + program,
+        tag,
         extra: true,
         context_dma,
         seq: 0,

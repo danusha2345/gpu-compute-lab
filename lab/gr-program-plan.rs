@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! CPU-only comparison of Store uploads with the three fixed GR program
-//! images. No channel creation, CUDA, or hardware submission.
+//! CPU-only Store tests for three fixed GR profiles and a client-defined
+//! program. No channel creation, CUDA, or hardware submission.
 //! rustc --edition 2024 --test -D warnings lab/gr-program-plan.rs -o /tmp/gr-plan
 #[path = "../kernel/gpfifo.rs"]
 mod gpfifo;
@@ -31,7 +31,6 @@ enum Kind {
 struct Buffer {
     kind: Kind,
 }
-#[allow(dead_code)]
 enum Job {
     Buffer(Buffer),
 }
@@ -100,6 +99,10 @@ impl Plan {
         let mut entries: [program::Entry; 1] = unsafe { std::mem::zeroed() };
         let mut store = program::Store::new(&mut entries);
         let id = store.load(1, upload).ok()?;
+        Self::from_store(&store, id, tag)
+    }
+
+    fn from_store(store: &program::Store<'_>, id: u64, tag: u32) -> Option<Self> {
         let upload = store.get(id).ok()?;
         let mut m = pristine(tag);
         let pte = nv_mmu::pte(DMA + 14 * 4096, Sys, ReadOnly, false)?;
@@ -285,6 +288,135 @@ fn client_store_and_native_profiles_match_through_completion() {
         assert_eq!(native_call(&mut image, 2, id), -84);
         assert_eq!(native_call(&mut image, 3, id), (7 * PAGE) as i32);
     }
+}
+
+#[test]
+fn client_defined_program_survives_upload_edits_and_rejects_replaced_handles() {
+    use BinaryOp::*;
+    const KEY: u32 = 0x5bad_f00d;
+    let tag = TAG + 3;
+    let mut upload = encode(&[
+        Imm(2, KEY),
+        Binary(Xor, 3, 0, 2),
+        Binary(Shl, 4, 3, 1),
+        Binary(Shr, 5, 3, 1),
+        Binary(Lt, 6, 0, 2),
+        Binary(Select, 6, 4, 5),
+        Return(6),
+    ]);
+    // SAFETY: Entry is integer-only, as in Plan::stage.
+    let mut entries: [program::Entry; 1] = unsafe { std::mem::zeroed() };
+    let mut programs = program::Store::new(&mut entries);
+    let id = programs.load(7, &upload).unwrap();
+    let jobs = [Some(Job::Buffer(Buffer {
+        kind: Kind::Program(id),
+    }))];
+    let mut app = App {
+        jobs: &jobs,
+        mem: Memory { programs },
+    };
+    upload[4] ^= 1; // valid replacement, same length
+    program::verify(&upload).unwrap();
+    let plan = Plan::from_store(&app.mem.programs, id, tag).unwrap();
+    assert_eq!(app.unload(id), Err(BUSY));
+    let mut snapshot = [0xa5; program::MAX];
+    assert_eq!(app.mem.programs.snapshot(8, id, &mut snapshot), Err(STALE));
+    assert_eq!(
+        app.mem.programs.snapshot(7, id, &mut snapshot[..8]),
+        Err(ENOSPC)
+    );
+    assert!(snapshot.iter().all(|&b| b == 0xa5));
+    let len = app.mem.programs.snapshot(7, id, &mut snapshot).unwrap();
+    assert!(snapshot[len..].iter().all(|&b| b == 0));
+    let original = &snapshot[..len];
+    assert_eq!(original, app.mem.programs.get(id).unwrap());
+    let call = |m: &mut [u64], mode, code: &[u8]| {
+        gr_stage::client_program(m, DMA, (1 << 47) - 1, mode, code, tag, CONTEXT)
+    };
+    let mut image = vec![u64::MAX; 15 * PAGE / 8];
+    let clean = image.clone();
+    for invalid in [&[][..], &original[..len - 1], &[0xff; 8], &[0; 16]] {
+        assert_ne!(call(&mut image, 1, invalid), 0);
+        assert!(image == clean);
+    }
+    assert_ne!(
+        gr_stage::client_program(&mut image, DMA, (1 << 47) - 1, 1, original, 0, CONTEXT),
+        0
+    );
+    assert!(image == clean);
+    assert_eq!(call(&mut image, 1, original), 0);
+    assert_eq!(call(&mut image, 0, original), 0);
+    assert_ne!(call(&mut image, 2, original), 0);
+    assert_ne!(call(&mut image, 0, &upload), 0);
+    assert!(plan.complete(&upload, &mut image).is_none());
+    assert!(image_bytes(&mut image) == plan.image);
+    image_bytes(&mut image)[14 * PAGE + 4] ^= 1;
+    let changed = image.clone();
+    assert_ne!(call(&mut image, 0, original), 0);
+    assert!(plan.complete(original, &mut image).is_none());
+    assert!(image == changed);
+    assert_eq!(call(&mut image, 1, original), 0);
+    plan.complete(original, &mut image).unwrap();
+    assert_eq!(call(&mut image, 2, original), 0);
+    assert_eq!(call(&mut image, 3, original), -1);
+
+    assert_ne!(
+        gr_stage::client_program(
+            &mut image,
+            DMA,
+            (1 << 47) - 1,
+            2,
+            original,
+            tag + 1,
+            CONTEXT
+        ),
+        0
+    );
+    let mut expected = plan.image.clone();
+    for i in 0..N {
+        let x = i.wrapping_mul(0x94d0_49bb) ^ 0x81ff_23ab;
+        let shift = BASE.wrapping_add(i) & 31;
+        let y = if x < KEY {
+            (x ^ KEY) << shift
+        } else {
+            (x ^ KEY) >> shift
+        };
+        let at = 9 * PAGE + 4 * i as usize;
+        assert_eq!(word(&expected, at), !y);
+        expected[at..at + 4].copy_from_slice(&y.to_le_bytes());
+    }
+    expected[7 * PAGE..7 * PAGE + 4].copy_from_slice(&tag.to_le_bytes());
+    assert!(image_bytes(&mut image) == expected);
+    // Independent zlib.crc32 of the entire DST page, including its tail.
+    // SAFETY: the aligned host image passed the completed-image check above.
+    let crc = unsafe { gr_stage::gcl_gr_digest(image.as_ptr().cast(), 15 * PAGE, 0) };
+    assert_eq!(crc, 0x72ea_def3);
+    for at in [7 * PAGE, 9 * PAGE + 7, 10 * PAGE - 1, 14 * PAGE + 4] {
+        image_bytes(&mut image)[at] ^= 1;
+        assert_ne!(call(&mut image, 2, original), 0);
+        assert_eq!(call(&mut image, 3, original), at as i32);
+        image_bytes(&mut image)[at] ^= 1;
+    }
+
+    app.jobs = &[];
+    app.unload(id).unwrap();
+    assert_eq!(app.mem.programs.get(id), Err(STALE));
+    let next = app.mem.programs.load(7, &upload).unwrap();
+    assert_ne!(next, id);
+    assert!(Plan::from_store(&app.mem.programs, id, tag).is_none());
+    let mut replacement = [0; program::MAX];
+    assert_eq!(
+        app.mem.programs.snapshot(7, id, &mut replacement),
+        Err(STALE)
+    );
+    assert_eq!(
+        app.mem.programs.snapshot(7, next, &mut replacement),
+        Ok(len)
+    );
+    assert_ne!(call(&mut image, 2, &replacement[..len]), 0);
+    assert_eq!(call(&mut image, 2, original), 0);
+    assert!(plan.checked(app.mem.programs.get(next).unwrap()).is_none());
+    assert!(Plan::from_store(&app.mem.programs, next, tag + 1).is_some());
 }
 
 #[test]

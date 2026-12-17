@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Pinned SM86 gcl_interpreter on CUDA. Three immutable client programs.
+//! Pinned SM86 gcl_interpreter on CUDA. Three fixed profiles or the fourth Store test vector via --client.
 //! rustc --edition 2024 -D warnings -O lab/gr-program-cuda.rs -o gr-program-cuda -l cuda
-//! GCL_REQUIRE_PCI=$pci ./gr-program-cuda "$pci" [interpreter.cubin]
+//! GCL_REQUIRE_PCI=$pci ./gr-program-cuda [--client] "$pci" [interpreter.cubin]
 //! rustc --edition 2024 -D warnings -O --cfg replay_only lab/gr-program-cuda.rs -o gr-program-replay
-//! ./gr-program-replay --replay LOG PCI [PCI ...]
+//! ./gr-program-replay --replay|--replay-client LOG PCI [PCI ...]
 //! ./gr-program-replay --check-debug CUDA_GDB_LOG PCI
 
 #[path = "gr-cuda.rs"]
@@ -24,14 +24,15 @@ const N: u32 = 129;
 const BASE: u32 = 0xffff_fffe;
 const TAG: u32 = 0x9c31_0086;
 const THREADS: u32 = 128;
-const COUNTS: [usize; 3] = [1, 8, 256];
+const COUNTS: [usize; 4] = [1, 8, 256, 7];
 const TEXT: &[u8; 2048] = include_bytes!("../kernel/interpreter.sm86");
 // Bytecode CRC, input DST CRC, complete output DST CRC. Independent
 // Python zlib.crc32 vectors over LE data, including the inactive tail.
-const CRC: [(u32, u32, u32); 3] = [
+const CRC: [(u32, u32, u32); 4] = [
     (0x6522df69, 0xc7a5c0d7, 0x5a5aac70),
     (0xe464c286, 0xa5b81c87, 0x38477020),
     (0x4a15bff8, 0x2d470cd5, 0xb0b86072),
+    (0x4684cd8f, 0xef15b254, 0x72eadef3),
 ];
 
 fn crc(bytes: &[u8]) -> u32 {
@@ -58,6 +59,15 @@ fn program(id: usize) -> Result<Vec<u8>> {
             p.push((0, 0));
             p
         }
+        3 => vec![
+            (0x201, 0x5bad_f00d),
+            (0x02000305, 0),
+            (0x01030408, 0),
+            (0x01030509, 0),
+            (0x0200060b, 0),
+            (0x0504060c, 0),
+            (0x60000, 0),
+        ],
         _ => return Err("unknown program".into()),
     };
     Ok(instructions
@@ -90,6 +100,8 @@ fn frames(id: usize) -> Result<(Vec<u8>, Vec<u8>)> {
                         .rotate_right(k)
                         ^ x
                 }
+                3 if x < 0x5bad_f00d => (x ^ 0x5bad_f00d).wrapping_shl(k),
+                3 => (x ^ 0x5bad_f00d).wrapping_shr(k),
                 _ => x.wrapping_add(255u32.wrapping_mul(k)),
             }
         };
@@ -143,24 +155,33 @@ fn line(pci: &str, id: usize, before: u32, out: &[u8]) -> String {
     )
 }
 
-fn footer(pci: &str) -> String {
-    format!("PASS CUDA_GR_PROGRAM pci={pci} launches=3 cleanup=ok\n")
+fn footer(pci: &str, client: bool) -> String {
+    format!(
+        "PASS CUDA_GR_PROGRAM pci={pci} launches={} cleanup=ok\n",
+        if client { 1 } else { 3 }
+    )
 }
 
+fn cases(client: bool) -> core::ops::Range<usize> {
+    if client { 3..4 } else { 0..3 }
+}
 fn expected(pci: &str) -> Result<String> {
+    expected_set(pci, false)
+}
+fn expected_set(pci: &str, client: bool) -> Result<String> {
     if identity::canonical_pci(pci)? != pci {
         return Err("noncanonical PCI address".into());
     }
     let mut log = String::new();
-    for id in 0..3 {
+    for id in cases(client) {
         let (upload, out) = frames(id)?;
         log.push_str(&line(pci, id, crc(&upload[DST..DST + PAGE]), &out));
     }
-    log.push_str(&footer(pci));
+    log.push_str(&footer(pci, client));
     Ok(log)
 }
 
-fn replay(log: &str, devices: &[String]) -> Result<String> {
+fn replay(log: &str, devices: &[String], client: bool) -> Result<String> {
     let mut seen = std::collections::BTreeSet::new();
     let mut rest = log;
     if devices.is_empty() {
@@ -171,15 +192,16 @@ fn replay(log: &str, devices: &[String]) -> Result<String> {
             return Err("duplicate PCI address".into());
         }
         rest = rest
-            .strip_prefix(&expected(pci)?)
+            .strip_prefix(&expected_set(pci, client)?)
             .ok_or_else(|| format!("program replay mismatch pci={pci}"))?;
     }
     if !rest.is_empty() {
         return Err("extra program log data".into());
     }
     Ok(format!(
-        "PASS CUDA_GR_PROGRAM replay devices={} programs=3",
-        devices.len()
+        "PASS CUDA_GR_PROGRAM replay devices={} programs={}",
+        devices.len(),
+        cases(client).len()
     ))
 }
 #[cfg(not(any(test, replay_only)))]
@@ -362,7 +384,7 @@ pub(crate) mod cuda {
         Ok(line(pci, id, before, &actual))
     }
 
-    pub(super) fn run(pci: &str, path: &str) -> Result<String> {
+    pub(super) fn run(pci: &str, path: &str, client: bool) -> Result<String> {
         let image = read_image(path)?;
         let ctx = context(pci)?;
         let mut module = null_mut();
@@ -382,12 +404,12 @@ pub(crate) mod cuda {
                 )?;
                 check("cuMemAlloc", cuMemAlloc_v2(&mut mem, TOTAL))?;
                 let mut log = String::new();
-                for id in 0..3 {
+                for id in cases(client) {
                     let row =
                         launch(pci, func, mem, id).map_err(|e| format!("program={id} {e}"))?;
                     log.push_str(&row);
                 }
-                log.push_str(&footer(pci));
+                log.push_str(&footer(pci, client));
                 Ok::<String, String>(log)
             })()
         };
@@ -541,11 +563,11 @@ fn debug(log: &str, pci: &str) -> Result<String> {
 fn run() -> Result<()> {
     let argv: Vec<_> = std::env::args().skip(1).collect();
     if let [mode, path, devices @ ..] = argv.as_slice()
-        && (mode == "--replay" || mode == "--check-debug")
+        && (mode == "--replay" || mode == "--replay-client" || mode == "--check-debug")
     {
         let log = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-        let result = if mode == "--replay" {
-            replay(&log, devices)?
+        let result = if mode != "--check-debug" {
+            replay(&log, devices, mode == "--replay-client")?
         } else if let [pci] = devices {
             debug(&log, pci)?
         } else {
@@ -556,18 +578,19 @@ fn run() -> Result<()> {
     }
     #[cfg(replay_only)]
     return Err(
-        "usage: gr-program-replay --replay LOG PCI [PCI ...] | --check-debug LOG PCI".into(),
+        "usage: gr-program-replay --replay|--replay-client LOG PCI [PCI ...] | --check-debug LOG PCI".into(),
     );
     #[cfg(not(replay_only))]
     {
-        let (pci, path) = match argv.as_slice() {
+        let client = argv.first().is_some_and(|a| a == "--client");
+        let (pci, path) = match &argv[usize::from(client)..] {
             [pci] => (pci, "target/ga102-cubins/interpreter.cubin"),
             [pci, path] => (pci, path.as_str()),
-            _ => return Err("usage: gr-program-cuda PCI [interpreter.cubin]".into()),
+            _ => return Err("usage: gr-program-cuda [--client] PCI [interpreter.cubin]".into()),
         };
         let addr = identity::canonical_pci(pci)?;
-        let log = cuda::run(&addr, path)?;
-        if log != expected(&addr)? {
+        let log = cuda::run(&addr, path, client)?;
+        if log != expected_set(&addr, client)? {
             return Err("CUDA result differs from host".into());
         }
         print!("{log}");
@@ -608,7 +631,16 @@ mod tests {
         ];
         let mut full = vec![Binary(Add, 0, 0, 1); 255];
         full.push(Return(0));
-        for (i, p) in [vec![Return(0)], mul, full].into_iter().enumerate() {
+        let fourth = vec![
+            Imm(2, 0x5bad_f00d),
+            Binary(Xor, 3, 0, 2),
+            Binary(Shl, 4, 3, 1),
+            Binary(Shr, 5, 3, 1),
+            Binary(Lt, 6, 0, 2),
+            Binary(Select, 6, 4, 5),
+            Return(6),
+        ];
+        for (i, p) in [vec![Return(0)], mul, full, fourth].into_iter().enumerate() {
             let encoded: Vec<u8> = p.into_iter().flat_map(|op| op.encode().unwrap()).collect();
             assert_eq!(encoded, program(i).unwrap());
         }
@@ -616,7 +648,7 @@ mod tests {
 
     #[test]
     fn exact_layout_checks_tail_code_and_guards() {
-        for id in 0..3 {
+        for id in 0..4 {
             let (before, after) = frames(id).unwrap();
             let ops = program(id).unwrap();
             assert_eq!(&after[OPS..OPS + ops.len()], ops);
@@ -642,14 +674,18 @@ mod tests {
                 dirty[index] ^= 1;
             }
         }
-        assert!(frames(3).is_err());
+        assert!(frames(4).is_err());
     }
 
     #[test]
     fn replay_rejects_reordering_repeated_devices_and_changed_results() {
         let log = expected(PCI).unwrap();
-        let check = |s: &str| replay(s, &[PCI.into()]);
+        let check = |s: &str| replay(s, &[PCI.into()], false);
         check(&log).unwrap();
+        let fourth = expected_set(PCI, true).unwrap();
+        assert!(check(&fourth).is_err());
+        replay(&fourth, &[PCI.into()], true).unwrap();
+        assert!(replay(&fourth.replace("72eadef3", "00000000"), &[PCI.into()], true).is_err());
         for (a, b) in [
             ("instructions=8", "instructions=7"),
             ("program=1", "program=2"),
@@ -663,7 +699,7 @@ mod tests {
             assert!(check(&log.replace(a, b)).is_err());
         }
         assert!(check(log.trim_end()).is_err());
-        assert!(replay(&log.repeat(2), &[PCI.into(), PCI.into()]).is_err());
+        assert!(replay(&log.repeat(2), &[PCI.into(), PCI.into()], false).is_err());
     }
 
     #[test]

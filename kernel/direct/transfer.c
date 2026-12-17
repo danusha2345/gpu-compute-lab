@@ -4,20 +4,15 @@
 #include <linux/dma-mapping.h>
 #include <linux/pci-p2pdma.h>
 #include <linux/random.h>
+#include <linux/sizes.h>
 #include <nvif/if900b.h>
 #include "direct.h"
 
 #define PAYLOAD (32 * PAGE_SIZE)
 #define SPAN (PAYLOAD + 2 * PAGE_SIZE)
 #define MAX_WORDS (17 * 33)
-struct window {
-	struct gcl_mem buf;
-	u64 bar;
-	void __iomem *io;
-	bool mapped;
-};
 
-static int window_open(struct gcl_gpu *g, struct window *w, bool local)
+int gcl_window_open(struct gcl_gpu *g, struct window *w, bool local, u64 span)
 {
 	struct gf100_mem_v0 args = { .contig = 1 };
 	struct gf100_mem_map_v0 map = { .kind = 6 };
@@ -25,28 +20,30 @@ static int window_open(struct gcl_gpu *g, struct window *w, bool local)
 	u64 len, base = pci_resource_start(g->pci, 1);
 	int ret;
 
-	m->len = SPAN;
+	if (span < 3 * PAGE_SIZE || span > SZ_8M + 2 * PAGE_SIZE || !PAGE_ALIGNED(span))
+		return -EINVAL;
+	m->len = span;
 	ret = nvif_mem_ctor(&g->mmu, "gclVram", g->mmu.mem,
 			    NVIF_MEM_VRAM | NVIF_MEM_COHERENT | NVIF_MEM_MAPPABLE,
-			    PAGE_SHIFT, SPAN, &args, sizeof(args), &m->mem);
+			    PAGE_SHIFT, span, &args, sizeof(args), &m->mem);
 	if (ret)
 		return ret;
-	if (!(m->mem.type & NVIF_MEM_VRAM) || m->mem.size != SPAN)
+	if (!(m->mem.type & NVIF_MEM_VRAM) || m->mem.size != span)
 		return -EINVAL;
 	ret = nvif_object_map_handle(&m->mem.object, &map, sizeof(map), &w->bar, &len);
 	if (ret < 0)
 		return ret;
 	w->mapped = true;
-	if (ret != 1 || len != SPAN || !PAGE_ALIGNED(w->bar) || w->bar < base ||
-	    pci_resource_len(g->pci, 1) < SPAN || w->bar - base > pci_resource_len(g->pci, 1) - SPAN)
+	if (ret != 1 || len != span || !PAGE_ALIGNED(w->bar) || w->bar < base ||
+	    pci_resource_len(g->pci, 1) < span || w->bar - base > pci_resource_len(g->pci, 1) - span)
 		return -ERANGE;
-	w->io = ioremap(w->bar, SPAN);
+	w->io = ioremap(w->bar, span);
 	if (!w->io)
 		return -ENOMEM;
 	return local ? gcl_map(g, m, false, false) : 0;
 }
 
-static void window_close(struct gcl_gpu *g, struct window *w)
+void gcl_window_close(struct gcl_gpu *g, struct window *w)
 {
 	if (w->io)
 		iounmap(w->io);
@@ -169,11 +166,11 @@ int gcl_test(struct gcl_gpu *g, struct gcl_gpu *peer, bool copy)
 	if (ret)
 		goto out;
 	phase = "source";
-	ret = window_open(g, &a, true);
+	ret = gcl_window_open(g, &a, true, SPAN);
 	if (ret)
 		goto out;
 	phase = "destination";
-	ret = window_open(other, &b, !peer);
+	ret = gcl_window_open(other, &b, !peer, SPAN);
 	if (ret)
 		goto out;
 	if (copy) {
@@ -189,8 +186,8 @@ int gcl_test(struct gcl_gpu *g, struct gcl_gpu *peer, bool copy)
 out:
 	if (ret)
 		dev_err(d, "GCL test phase=%s rc=%d\n", phase, ret);
-	window_close(other, &b);
-	window_close(g, &a);
+	gcl_window_close(other, &b);
+	gcl_window_close(g, &a);
 	gcl_free(g, &sem);
 	kvfree(scratch);
 	return ret;

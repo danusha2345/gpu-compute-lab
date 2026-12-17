@@ -28,6 +28,35 @@ struct gcl_mem {
 	u64 len;
 };
 
+/* One in-flight batch per channel. Producer advances only after the
+ * previous tag and USERD GET are both observed. No shared command pages. */
+struct gcl_queue {
+	struct gcl_gpu *g;
+	struct nvif_object channel, copy;
+	struct nvif_mem userd;
+	struct gcl_mem push;
+	void __iomem *ctrl, *sem;
+	u32 token, chid, put, tag;
+	bool armed, busy;
+};
+
+struct window {
+	struct gcl_mem buf;
+	u64 bar;
+	void __iomem *io;
+	bool mapped;
+};
+
+int gcl_window_open(struct gcl_gpu *, struct window *, bool, u64);
+void gcl_window_close(struct gcl_gpu *, struct window *);
+int gcl_queue_open(struct gcl_gpu *, struct gcl_queue *);
+void gcl_queue_close(struct gcl_queue *);
+int gcl_arm(struct gcl_queue *, const u32 *, u32, void __iomem *, u32);
+void gcl_kick(struct gcl_queue *);
+int gcl_wait(struct gcl_queue *);
+int gcl_drain(struct gcl_queue *);
+int gcl_bench(struct gcl_gpu *, struct gcl_gpu *);
+extern int gcl_rs_stream(u64, u64, u64, u32, u32, u32, u32, u32 *, u32);
 int gcl_map(struct gcl_gpu *, struct gcl_mem *, bool, bool);
 int gcl_import(struct gcl_gpu *, struct gcl_mem *, dma_addr_t, bool);
 int gcl_alloc(struct gcl_gpu *, struct gcl_mem *, u64);

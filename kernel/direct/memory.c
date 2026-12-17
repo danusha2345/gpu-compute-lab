@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/dma-mapping.h>
+#include <linux/sizes.h>
 #include <nvif/if000a.h>
 #include <nvif/if900d.h>
 #include "direct.h"
@@ -95,10 +96,10 @@ int gcl_import(struct gcl_gpu *g, struct gcl_mem *m, dma_addr_t start, bool ro)
 	u32 i, n = m->len >> PAGE_SHIFT;
 	int ret;
 
-	if (!n || n > 64 || !PAGE_ALIGNED(start) || !PAGE_ALIGNED(m->len) ||
+	if (!n || m->len > SZ_8M || !PAGE_ALIGNED(start) || !PAGE_ALIGNED(m->len) ||
 	    start > BIT_ULL(47) - m->len)
 		return -ERANGE;
-	m->pages = kcalloc(n, sizeof(*m->pages), GFP_KERNEL);
+	m->pages = kvcalloc(n, sizeof(*m->pages), GFP_KERNEL);
 	if (!m->pages)
 		return -ENOMEM;
 	for (i = 0; i < n; i++)
@@ -118,7 +119,7 @@ void gcl_free(struct gcl_gpu *g, struct gcl_mem *m)
 	nvif_mem_dtor(&m->mem);
 	if (m->cpu)
 		dma_free_coherent(&g->pci->dev, m->len, m->cpu, m->dma);
-	kfree(m->pages);
+	kvfree(m->pages);
 	memset(m, 0, sizeof(*m));
 }
 

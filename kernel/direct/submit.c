@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* One private, unprivileged GA10x copy channel per diagnostic batch.
+/* Private, unprivileged GA10x channel. One batch outstanding at a time.
  * The caller owns the GPU VA mappings until this function returns. No
  * userspace command stream, physical addressing or shared hardware ring.
  */
@@ -46,58 +46,59 @@ static bool gcl_ce_batch(const u32 *words, u32 count, u32 tag)
 	return true;
 }
 
-int gcl_submit(struct gcl_gpu *g, const u32 *words, u32 count,
-	       void __iomem *sem, u32 tag)
+void gcl_queue_close(struct gcl_queue *q)
+{
+	if (!q->g)
+		return;
+	/* On error remove the channel from the runlist before unmapping its
+	 * data, USERD, command buffer or peer window. */
+	nvif_object_dtor(&q->copy);
+	nvif_object_dtor(&q->channel);
+	nvif_mem_dtor(&q->userd);
+	gcl_free(q->g, &q->push);
+	memset(q, 0, sizeof(*q));
+}
+
+int gcl_queue_open(struct gcl_gpu *g, struct gcl_queue *q)
 {
 	DEFINE_RAW_FLEX(struct nvif_chan_v0, args, name, 16);
 	struct nvif_user *user = &g->dev.user;
 	struct device *dev = &g->pci->dev;
-	struct nvif_object channel = {}, copy = {};
-	struct nvif_mem userd = {};
-	u64 entry;
-	struct gcl_mem push = {};
 	void __iomem *base, *ctrl;
-	const char *phase = "packet";
-	u32 bytes, value;
+	const char *phase;
 	u64 mask;
-	int ret = -EINVAL;
+	int ret;
 
-	if (!sem || !gcl_ce_batch(words, count, tag) || readl(sem) == tag)
-		goto failed;
-	bytes = GCL_PREFIX + count * sizeof(*words);
-
+	q->g = g;
 	phase = "doorbell";
 	ret = -ENODEV;
 	if (!user->func || !user->func->doorbell || !user->object.map.ptr)
-		goto failed;
+		goto done;
 
 	phase = "runlist";
 	mask = nvif_fifo_runlist_ce(&g->dev);
 	if (!mask)
-		goto failed;
-
-	phase = "push-alloc";
-	ret = gcl_alloc(g, &push, GCL_TOTAL_BYTES);
-	if (ret)
-		goto failed;
-	base = push.mem.object.map.ptr;
-	phase = "push-range";
-	ret = -ERANGE;
-	if (!base || push.va.size < GCL_TOTAL_BYTES ||
-	    push.mem.size < GCL_TOTAL_BYTES || !IS_ALIGNED(push.va.addr, SZ_4K) ||
-	    push.va.addr > BIT_ULL(40) - GCL_TOTAL_BYTES)
 		goto done;
 
-	/* All ring entries are initially invalid. The packet occupies the first
-	 * page. Keep a separate scratch page for the NVIF FIFO bookkeeping.
-	 */
+	phase = "push-alloc";
+	ret = gcl_alloc(g, &q->push, GCL_TOTAL_BYTES);
+	if (ret)
+		goto done;
+	base = q->push.mem.object.map.ptr;
+	phase = "push-range";
+	ret = -ERANGE;
+	if (!base || q->push.va.size < GCL_TOTAL_BYTES ||
+	    q->push.mem.size < GCL_TOTAL_BYTES || !IS_ALIGNED(q->push.va.addr, SZ_4K) ||
+	    q->push.va.addr > BIT_ULL(40) - GCL_TOTAL_BYTES)
+		goto done;
+
+	/* Private coherent push area and ring. Only reuse after completion. */
 	memset_io(base, 0, GCL_TOTAL_BYTES);
-	memcpy_toio(base + GCL_PREFIX, words, count * sizeof(*words));
 	wmb();
 	phase = "userd-alloc";
 	ret = nvif_mem_ctor(&g->mmu, "gclUserd", NVIF_CLASS_MEM_GF100,
 			    NVIF_MEM_VRAM | NVIF_MEM_COHERENT | NVIF_MEM_MAPPABLE,
-			    0, PAGE_SIZE, NULL, 0, &userd);
+			    0, PAGE_SIZE, NULL, 0, &q->userd);
 	if (ret)
 		goto done;
 
@@ -106,70 +107,133 @@ int gcl_submit(struct gcl_gpu *g, const u32 *words, u32 count,
 	args->runlist = __ffs64(mask);
 	args->devm = BIT(0);
 	args->vmm = nvif_handle(&g->vmm.object);
-	args->huserd = nvif_handle(&userd.object);
-	args->offset = push.va.addr + GCL_PUSH_BYTES;
+	args->huserd = nvif_handle(&q->userd.object);
+	args->offset = q->push.va.addr + GCL_PUSH_BYTES;
 	args->length = GCL_RING_BYTES;
 	phase = "channel";
 	ret = nvif_object_ctor(&g->dev.object, "gclFifo", 0,
 			       AMPERE_CHANNEL_GPFIFO_A, args, __struct_size(args),
-			       &channel);
+			       &q->channel);
 	if (ret)
 		goto done;
 	dev_info(dev, "GCL CE runlist=%u chid=%u class=%04x priv=0\n",
-		 args->runlist, args->chid, channel.oclass);
+		 args->runlist, args->chid, q->channel.oclass);
 
 	phase = "userd-map";
-	ret = nvif_object_map(&userd.object, NULL, 0);
+	ret = nvif_object_map(&q->userd.object, NULL, 0);
 	if (ret)
 		goto done;
-	ctrl = userd.object.map.ptr;
+	ctrl = q->userd.object.map.ptr;
 	ret = -EIO;
 	if (!ctrl || args->token == U32_MAX || readl(ctrl + 0x8c) ||
 	    readl(ctrl + 0x88))
 		goto done;
 	phase = "copy-object";
-	ret = nvif_object_ctor(&channel, "gclCopy", (4U << 16) | AMPERE_DMA_COPY_B,
-			       AMPERE_DMA_COPY_B, NULL, 0, &copy);
+	ret = nvif_object_ctor(&q->channel, "gclCopy", (4U << 16) | AMPERE_DMA_COPY_B,
+			       AMPERE_DMA_COPY_B, NULL, 0, &q->copy);
 	if (ret)
 		goto done;
-
-	phase = "ring";
-	/* GCL encodes the only GPFIFO entry. Order the coherent ring before
-	 * PUT and drain the USERD BAR write before the doorbell. */
-	entry = gcl_rs_fifo(push.va.addr, bytes);
-	if (!entry) {
-		ret = -ERANGE;
-		goto done;
-	}
-	writel(lower_32_bits(entry), base + GCL_PUSH_BYTES);
-	writel(upper_32_bits(entry), base + GCL_PUSH_BYTES + 4);
-	wmb();
-	writel(1, ctrl + 0x8c);
-	wmb();
-	readl(ctrl);
-	user->func->doorbell(user, args->token);
-	phase = "ce-release";
-	ret = readl_poll_timeout(sem, value, value == tag, 100, 3000000);
-	if (!ret) {
-		u32 get;
-		dma_rmb();
-		ret = readl_poll_timeout(ctrl + 0x88, get, get == 1, 50, 100000);
-		if (!ret && readl(ctrl + 0x8c) != 1)
-			ret = -EIO;
-	}
-	dev_info(dev, "GCL CE chid=%u dwords=%u put=%u get=%u release=%08x expected=%08x rc=%d\n",
-		 args->chid, count, readl(ctrl + 0x8c), readl(ctrl + 0x88),
-		 value, tag, ret);
+	q->ctrl = ctrl;
+	q->token = args->token;
+	q->chid = args->chid;
+	return 0;
 done:
-	/* NVKM removes the channel from its runlist before USERD and the VA
-	 * containing the ring can be released, including on a timeout.
-	 */
-	nvif_object_dtor(&copy);
-	nvif_object_dtor(&channel);
-	nvif_mem_dtor(&userd);
-	gcl_free(g, &push);
-failed:
+	dev_err(dev, "GCL CE phase=%s rc=%d\n", phase, ret);
+	gcl_queue_close(q);
+	return ret;
+}
+
+/* Called only with output from one of the two bounded Rust encoders. */
+int gcl_arm(struct gcl_queue *q, const u32 *words, u32 count,
+	    void __iomem *sem, u32 tag)
+{
+	void __iomem *base, *slot;
+	u64 entry;
+
+	if (!q->ctrl || q->armed || q->busy || !words || !count ||
+	    count > (GCL_PUSH_BYTES - GCL_PREFIX) / sizeof(*words) ||
+	    !sem || !tag || readl(sem) == tag ||
+	    readl(q->ctrl + 0x88) != q->put || readl(q->ctrl + 0x8c) != q->put)
+		return -EINVAL;
+	entry = gcl_rs_fifo(q->push.va.addr, GCL_PREFIX + count * sizeof(*words));
+	if (!entry)
+		return -ERANGE;
+	base = q->push.mem.object.map.ptr;
+	slot = base + GCL_PUSH_BYTES + q->put * 8;
+	memcpy_toio(base + GCL_PREFIX, words, count * sizeof(*words));
+	writel(lower_32_bits(entry), slot);
+	writel(upper_32_bits(entry), slot + 4);
+	wmb();
+	q->put = (q->put + 1) & (GCL_RING_BYTES / 8 - 1);
+	q->tag = tag;
+	q->sem = sem;
+	q->armed = true;
+	return 0;
+}
+
+void gcl_kick(struct gcl_queue *q)
+{
+	struct nvif_user *user = &q->g->dev.user;
+
+	q->armed = false;
+	q->busy = true;
+	writel(q->put, q->ctrl + 0x8c);
+	wmb();
+	readl(q->ctrl);
+	user->func->doorbell(user, q->token);
+}
+
+int gcl_wait(struct gcl_queue *q)
+{
+	u64 deadline = ktime_get_ns() + 3ULL * NSEC_PER_SEC;
+	u32 spin = 0;
+
+	if (!q->busy)
+		return -EINVAL;
+	/* This word is coherent RAM, not a read across the PCIe link. */
+	while (readl(q->sem) != q->tag) {
+		cpu_relax();
+		if (!(++spin & 1023)) {
+			if (ktime_get_ns() >= deadline)
+				return -ETIMEDOUT;
+			cond_resched();
+		}
+	}
+	dma_rmb();
+	return 0;
+}
+
+int gcl_drain(struct gcl_queue *q)
+{
+	u32 get;
+	int ret = readl_poll_timeout(q->ctrl + 0x88, get, get == q->put, 50, 100000);
+
+	if (ret || readl(q->ctrl + 0x8c) != q->put || readl(q->sem) != q->tag)
+		return ret ?: -EIO;
+	q->busy = false;
+	return 0;
+}
+
+int gcl_submit(struct gcl_gpu *g, const u32 *words, u32 count,
+	       void __iomem *sem, u32 tag)
+{
+	struct gcl_queue q = {};
+	int ret;
+
+	if (!gcl_ce_batch(words, count, tag))
+		return -EINVAL;
+	ret = gcl_queue_open(g, &q);
 	if (ret)
-		dev_err(dev, "GCL CE phase=%s rc=%d\n", phase, ret);
+		return ret;
+	ret = gcl_arm(&q, words, count, sem, tag);
+	if (!ret) {
+		gcl_kick(&q);
+		ret = gcl_wait(&q) ?: gcl_drain(&q);
+		dev_info(&g->pci->dev,
+			 "GCL CE chid=%u dwords=%u put=%u get=%u release=%08x expected=%08x rc=%d\n",
+			 q.chid, count, readl(q.ctrl + 0x8c), readl(q.ctrl + 0x88),
+			 readl(sem), tag, ret);
+	}
+	gcl_queue_close(&q);
 	return ret;
 }

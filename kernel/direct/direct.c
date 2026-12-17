@@ -23,7 +23,7 @@ module_param(mode, charp, 0400);
 struct dentry *nouveau_debugfs_root; /* NVKM expects its own directory. */
 static DEFINE_MUTEX(pair_lock);
 static struct gcl_gpu *initiator, *provider;
-static enum { BOOT, MMU, COPY, PEER } level;
+static enum { BOOT, MMU, COPY, PEER, BENCH } level;
 static bool accepting;
 static const char cfg[] = "NvGspRm=1,NvGspFw=0";
 static void __printf(2, 3) quiet(struct nvif_object *obj, const char *fmt, ...) {}
@@ -65,7 +65,7 @@ static ssize_t gcl_result_show(struct device *d, struct device_attribute *a, cha
 	if (!g || !g->ready || !g->hw->gsp->running)
 		return -EIO;
 	return sysfs_emit(buf, "mode=%s gsp=1 mmu=%d copy=%d peer=%d\n", mode,
-			  level >= MMU, level >= COPY, level == PEER);
+			  level >= MMU, level >= COPY, level >= PEER);
 }
 static DEVICE_ATTR_RO(gcl_result);
 
@@ -229,9 +229,11 @@ static int __init start(void)
 		level = COPY;
 	else if (!strcmp(mode, "peer"))
 		level = PEER;
+	else if (!strcmp(mode, "bench"))
+		level = BENCH;
 	else
 		return -EINVAL;
-	if ((level == PEER) != !!peer_bdf || (peer_bdf && !strcmp(bdf, peer_bdf)))
+	if ((level >= PEER) != !!peer_bdf || (peer_bdf && !strcmp(bdf, peer_bdf)))
 		return -EINVAL;
 	nouveau_debugfs_root = debugfs_create_dir("gcl_direct", NULL);
 	accepting = true;
@@ -245,7 +247,8 @@ static int __init start(void)
 	if (!initiator || (peer_bdf && !provider))
 		ret = -ENODEV;
 	if (!ret && provider)
-		ret = gcl_test(initiator, provider, true);
+		ret = level == BENCH ? gcl_bench(initiator, provider) :
+				       gcl_test(initiator, provider, true);
 	if (!ret)
 		ret = publish(initiator);
 	if (!ret && provider)

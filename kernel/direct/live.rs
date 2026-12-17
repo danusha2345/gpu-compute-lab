@@ -9,6 +9,7 @@ mod gpfifo;
 #[allow(dead_code)]
 #[cfg_attr(test, path = "../nv_mmu.rs")]
 mod nv_mmu;
+mod rate;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn gcl_rs_fifo(addr: u64, bytes: u32) -> u64 {

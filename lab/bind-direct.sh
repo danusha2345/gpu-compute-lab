@@ -19,16 +19,16 @@ case $mode in
     boot) result='gsp=1 mmu=0 copy=0 peer=0' ;;
     mmu)  result='gsp=1 mmu=1 copy=0 peer=0' ;;
     copy) result='gsp=1 mmu=1 copy=1 peer=0' ;;
-    peer)
+    peer|bench)
         [[ $# == 5 && $5 =~ $address_re && $5 != "$bdf" ]] || die 'expected a distinct peer'
         peer=$5
         targets+=("$peer")
         module_args+=(peer_bdf="$peer")
         result='gsp=1 mmu=1 copy=1 peer=1'
         ;;
-    *) die 'expected boot, mmu, copy or peer' ;;
+    *) die 'expected boot, mmu, copy, peer or bench' ;;
 esac
-[[ $mode == peer || $# == 4 ]] || die 'unexpected peer'
+[[ -n $peer || $# == 4 ]] || die 'unexpected peer'
 expected="mode=$mode $result"
 cd "$(dirname "$0")/.."
 ko=target/direct/gcl_direct.ko
@@ -160,6 +160,13 @@ check_kernel() {
         [[ $(grep -Fc "gcl_direct $addr: GCL gsp_running=1 riscv=1 init_done=1 " <<<"$lines") == 1 &&
            $(grep -Fxc "gcl_direct $addr: GCL shutdown gsp_running=0" <<<"$lines") == 1 ]] || return 1
     done
+    if [[ $mode == bench ]]; then
+        # One run measures one direction. Require exactly one completion
+        # from this initiator, with the selected provider and no fallback.
+        local completion
+        completion=$(grep -F "gcl_direct $bdf: GCL BENCH_DONE " <<<"$lines") || return 1
+        [[ $completion == "gcl_direct $bdf: GCL BENCH_DONE provider=$peer verified=1 host_fallback=0 rc=0" ]] || return 1
+    fi
 }
 attempted=no
 removed=()

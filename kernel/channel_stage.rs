@@ -18,8 +18,13 @@ const VA: u64 = 0x80_4020_0000;
 type Image = [[u64; WORDS]; PAGES];
 const _: () = assert!(size_of::<Image>() == LEN);
 
-fn pattern(slot: u32, word: usize) -> u64 {
-    0x7142_31d5_0000_0000 ^ (u64::from(slot) << 32) ^ (word as u64 * 0x9e37_79b9)
+// Distinguish the same slot reused at a different DMA base. The 35-bit
+// page number, 5-bit slot and 9-bit word index are disjoint. The odd
+// multiplier and rotation preserve uniqueness. An IOVA is only local to
+// its device, so this is not a cross-device transfer identifier.
+fn pattern(base: u64, slot: u32, word: usize) -> u64 {
+    let key = ((base / PAGE) << 14) | (u64::from(slot) << 9) | word as u64;
+    0x7142_31d5_0000_0000 ^ key.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(23)
 }
 
 // Same VA in all spaces, disjoint backing. Every mapped leaf has a guard
@@ -51,7 +56,7 @@ fn build(m: &mut Image, base: u64, slot: u32) -> Option<()> {
     }
     m[RING][0] = gpfifo::encode(va(PUSH), (words.len() * 4) as u32, false)?.to_le();
     for i in 0..WORDS {
-        let word = pattern(slot, i);
+        let word = pattern(base, slot, i);
         m[SRC][i] = word.to_le();
         m[DST][i] = (!word).to_le();
     }
@@ -97,12 +102,13 @@ fn verify(m: &Image, base: u64, slot: u32) -> Option<()> {
     for i in 0..WORDS {
         let word = |n: usize| u64::from(pb.get(n).copied().unwrap_or(0));
         let packet = word(2 * i) | (word(2 * i + 1) << 32);
+        let expected = pattern(base, slot, i);
         if u64::from_le(m[PUSH][i]) != packet
             || u64::from_le(m[RING][i]) != if i == 0 { fifo } else { 0 }
             || m[SEM][i] != 0
             || m[USERD][i] != 0
-            || u64::from_le(m[SRC][i]) != pattern(slot, i)
-            || u64::from_le(m[DST][i]) != !pattern(slot, i)
+            || u64::from_le(m[SRC][i]) != expected
+            || u64::from_le(m[DST][i]) != !expected
         {
             return None;
         }
@@ -154,6 +160,65 @@ mod tests {
     fn call(m: &mut Image, base: u64, slot: u32, prepare: u32) -> i32 {
         unsafe { gcl_channel_stage(m.as_mut_ptr().cast(), LEN, base, MASK, slot, prepare) }
     }
+
+    // Independent wire values for the fixed probe. NVIDIA 535.113.01
+    // uvm_volta_mmu.c, uvm_turing_mmu.c, clc56f.h and clc7b5.h.
+    // Exercise bit 46 of the IOVA and bit 39 of the GPU VA together.
+    #[test]
+    fn last_47_bit_allocation_matches_ga102_wire_layout() {
+        let mut m = Box::new([[u64::MAX; WORDS]; PAGES]);
+        let base = (1u64 << 47) - 11 * 4096;
+        assert_eq!(call(&mut m, base, 31, 1), 0);
+        let addr = |page: u64| ((base >> 12) + page) << 8;
+        // VA 0x80_4020_0000, small half of the 128-bit dual PDE.
+        for (page, index) in [0, 2, 2, 3].into_iter().enumerate() {
+            assert_eq!(u64::from_le(m[page][index]), addr(page as u64 + 1) | 0x0c);
+        }
+        assert_eq!(m[3][2], 0);
+        for (i, &raw) in m[4].iter().enumerate() {
+            let flags = match i {
+                1 | 3 | 7 => 0x0600_0000_0000_00cd, // read-only SYS
+                5 | 9 => 0x0600_0000_0000_008d,     // writable SYS
+                _ => {
+                    assert_eq!(raw, 0);
+                    continue;
+                }
+            };
+            assert_eq!(u64::from_le(raw), addr(5 + (i / 2) as u64) | flags);
+        }
+        // C56F GET and LENGTH=17, followed by C7B5 method/data pairs.
+        assert_eq!(u64::from_le(m[5][0]), 0x0000_4480_4020_3000);
+        let push = [
+            0x0000_c7b5_2001_8000, // SET_OBJECT
+            0x0000_0080_2004_8100, // OFFSET_IN_UPPER
+            0x0000_0080_4020_7000, // source low, destination high
+            0x2001_8106_4020_9000, // destination low, LINE_LENGTH_IN
+            0x2001_80c0_0000_1000, // 4096 bytes, LAUNCH_DMA
+            0x2003_8090_0000_0186, // pitch copy + SYS flush, SET_SEMAPHORE_A
+            0x4020_5000_0000_0080, // semaphore VA
+            0x2001_80c0_0000_0020, // payload 32, LAUNCH_DMA
+            0x0000_0000_0000_000c, // one-word release + SYS flush, padding
+        ];
+        assert_eq!(m[6][..push.len()], push.map(u64::to_le));
+        assert_eq!(call(&mut m, base + 4096, 31, 1), -22);
+        assert_eq!(call(&mut m, base, 31, 0), 0);
+    }
+
+    #[test]
+    fn same_slot_cannot_reuse_payload_from_another_dma_allocation() {
+        let mut a = Box::new([[0; WORDS]; PAGES]);
+        let mut b = a.clone();
+        let other = BASE + LEN as u64;
+        assert_eq!(call(&mut a, BASE, 0, 1), 0);
+        assert_eq!(call(&mut b, other, 0, 1), 0);
+        for page in [SRC, DST] {
+            std::mem::swap(&mut a[page], &mut b[page]);
+            assert_eq!(call(&mut a, BASE, 0, 0), -84);
+            assert_eq!(call(&mut b, other, 0, 0), -84);
+            std::mem::swap(&mut a[page], &mut b[page]);
+        }
+    }
+
     #[test]
     fn identical_virtual_ranges_resolve_to_distinct_sys_pages() {
         let mut a = Box::new([[0; WORDS]; PAGES]);

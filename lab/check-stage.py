@@ -65,8 +65,26 @@ def device(block, addr):
         dmem = field(row, "fwsec_dmem", r"[1-9][0-9]*")
         rom = (f"bytes=1048576 config_writes=0 phase=0 images={images} fwsec=3 "
                f"imem={imem} dmem={dmem} rc=0")
-    # One 32-bit read per word of the 1 MiB ROM plus the base probes.
-    require(reads in ((262152, 262153) if rom else (8, 9)), f"{addr} unexpected MMIO read count")
+    falcon = None
+    if any(s.startswith(("sec2_copies=", "fwsec_copies=")) for s in block):
+        require(rom, f"{addr} Falcon images without a ROM")
+        sec = one(block, "sec2_copies=", "")
+        fw = one(block, "fwsec_copies=", "")
+        require(sec == "sec2_copies=2 sec2_slots=0,0 sec2_revision=1 sec2_verified=1",
+                f"{addr} unexpected SEC2 selection")
+        slot = int(field(fw, "fwsec_slot", r"[0-9]{1,2}"))
+        rev = int(field(fw, "fwsec_revision", r"[0-9]{1,2}"))
+        stride = int(field(fw, "fwsec_stride", r"[1-9][0-9]{0,6}"))
+        require(rev < 16 and int(imem) % 256 == 0
+                and stride == int(imem) + ((int(dmem) + 255) & ~255)
+                and stride <= 1048576 and fw ==
+                f"fwsec_copies=2 fwsec_slot={slot} fwsec_revision={rev} "
+                f"fwsec_stride={stride} fwsec_verified=1", f"{addr} invalid FWSEC report")
+        falcon = rev, slot, stride
+    # One 32-bit read per ROM word and one revision read for each Falcon.
+    extra = (262144 if rom else 0) + (2 if falcon else 0)
+    vga = field(first, "vga_source", "no_display|default|relocated|register")
+    require(reads == extra + 8 + int(vga != "no_display"), f"{addr} unexpected MMIO read count")
     one(block, "mask_bits=", "pages=9495 tables=21 payload=9288 boot=7 libos=179 "
         "verified=1 rpc_drafts=2")
     one(block, "bus_master=", "bus_master=0 published=0 started=0 compute=0")
@@ -88,7 +106,7 @@ def device(block, addr):
         channels = int(row.split()[0].split("=")[1])
         require(1 <= channels <= 32, f"{addr} invalid channel count")
         one(block, "channels=", f"channels={channels} channel_pages={11 * channels}")
-    return channels, reads, rom
+    return channels, reads, rom, falcon
 
 
 def validate(service, kernel, digest):
@@ -130,6 +148,10 @@ def validate(service, kernel, digest):
     require(rom_count in (0, len(devices)) and
             rom_count == sum(bool(item[2]) for item in reports.values()),
             "incomplete or misplaced ROM reports")
+    new_count = sum(bool(item[3]) for item in reports.values())
+    require(new_count in (0, len(devices)) and all(
+        sum(s.startswith(key) for s in lines) == new_count
+        for key in ("sec2_copies=", "fwsec_copies=")), "incomplete or misplaced Falcon reports")
     routes = [s for s in lines if s.startswith("route ")]
     require(len(routes) == (2 if len(devices) == 2 else 0), "unexpected route count")
     if len(devices) == 2:
@@ -144,16 +166,30 @@ def validate(service, kernel, digest):
     events = {addr: [] for addr in devices}
     for line in kernel.splitlines():
         require(not KERNEL_BAD.search(line), line)
-        if re.search(r"\bGCL_(?:SEC2|ROM|STAGE_RELEASE|CHANNEL_RELEASE)\b", line):
+        if re.search(r"\bGCL_(?:SEC2|ROM|REVISIONS|FALCON|STAGE_RELEASE|CHANNEL_RELEASE)\b", line):
             event = re.search(fr"\bgcl_pci ({BDF}): (GCL_.*)$", line)
             require(event and event[1] in events, f"unmatched PCI event: {line}")
             events[event[1]].append(event[2])
     total = 0
-    for addr, (n, _, rom) in reports.items():
+    for addr, (n, _, rom, falcon) in reports.items():
         rom_events = [one(events[addr], "GCL_ROM ", rom)] if rom else []
+        if falcon:
+            rev, slot, stride = falcon
+            revisions = one(events[addr], "GCL_REVISIONS ", "")
+            ucode = int(field(revisions, "ucode", r"[1-9][0-9]?"))
+            mask = int(field(revisions, "versions", r"[1-9a-f][0-9a-f]{0,3}"), 16)
+            slots = int(field(rom_events[0], "slots", r"[1-9][0-9]?"))
+            one(rom_events, "GCL_ROM ", f"header={44 + 384 * slots}")
+            require(ucode <= 16 and slots == bin(mask).count("1") and mask & (1 << rev)
+                    and slot == bin(mask & ((1 << rev) - 1)).count("1"),
+                    f"{addr} incompatible FWSEC signature selection")
+            rom_events += [f"GCL_REVISIONS sec2=1 fwsec={rev} ucode={ucode} "
+                           f"versions={mask:x} slots={slots}",
+                           f"GCL_FALCON sec2_slots=0,0 fwsec_slot={slot} stride={stride} "
+                           "verified=4 executed=0"]
         channels = [f"GCL_CHANNEL_RELEASE channels={n} freed={n * 11}"] if n else []
         require(events[addr] == SEC2 + rom_events + channels + [RELEASE],
-                f"{addr}: incorrect SEC2, ROM or release records: {events[addr]}")
+                f"{addr}: incorrect SEC2, ROM, Falcon or release records: {events[addr]}")
         total += 9495 + n * 11
     return len(devices), sum(item[0] for item in reports.values()), total
 
@@ -188,6 +224,22 @@ def self_test(service, kernel, digest):
         for old, new in [("GCL_ROM ", "ignored "), ("phase=0", "phase=1"),
                          ("config_writes=0", "config_writes=1"), ("rc=0", "rc=1")]:
             cases.append((service, kernel.replace(rom_event, rom_event.replace(old, new, 1), 1)))
+    if "GCL_FALCON " in kernel:
+        for key in ("sec2_copies", "sec2_slots", "sec2_revision", "sec2_verified",
+                    "fwsec_copies", "fwsec_slot", "fwsec_revision", "fwsec_stride", "fwsec_verified"):
+            cases.append((service.replace(key + "=", key + "=9", 1), kernel))
+        for prefix, keys in [("GCL_REVISIONS ", ("sec2", "fwsec", "ucode", "versions", "slots")),
+                             ("GCL_FALCON ", ("sec2_slots", "fwsec_slot", "stride", "verified", "executed"))]:
+            event = next(s for s in kernel.splitlines() if prefix in s)
+            for bad in ["", event + "\n" + event] + [
+                    event.replace(key + "=", key + "=invalid", 1) for key in keys]:
+                cases.append((service, kernel.replace(event, bad, 1)))
+        cases.append((re.sub(r"mmio_reads=\d+", "mmio_reads=262153", service, count=1), kernel))
+        # A mutually consistent, but wrong, slot must still fail the mask check.
+        bad_slot = (int(re.search(r"fwsec_slot=(\d+)", service)[1]) + 1) % 16
+        cases.append(tuple(re.sub(r"fwsec_slot=\d+", f"fwsec_slot={bad_slot}", log, count=1)
+                           for log in (service, kernel)))
+        cases.append((service, re.sub(r"versions=[0-9a-f]+", "versions=0", kernel, count=1)))
     for error in ("WARNING:", "IOMMU fault", "AER:", "NVRM: Xid", "gcl_pci: timeout", "error:"):
         cases.append((service, kernel + "\n" + error))
     for index, (log, journal) in enumerate(cases, 1):

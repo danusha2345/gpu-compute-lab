@@ -83,7 +83,7 @@ static const unsigned int stage_test;
 #else
 static unsigned int stage_test;
 module_param(stage_test, uint, 0444);
-MODULE_PARM_DESC(stage_test, "Isolated VGA only: 1 prepare, 2 allocation failure, 3 alias, 4 image, 5 LibOS, 6 PTE, 7 partial channels, 8 prefix corruption, 9 prefilled RX");
+MODULE_PARM_DESC(stage_test, "Isolated VGA only: 1 prepare, 2 allocation failure, 3 alias, 4 image, 5 LibOS, 6 PTE, 7 partial channels, 8 prefix corruption, 9 prefilled RX, 10 damaged booter, 11 wrong revision");
 #endif
 static bool stage_rom;
 #ifdef GCL_HARDWARE
@@ -204,14 +204,14 @@ extern int gcl_ga102_sec2(u32 kind, const u8 *bytes, size_t len, u32 *out);
 /* Verify all four GA102 files, keeping the same immutable RM allocation
  * for the isolated transport or private cold preparation. */
 int gcl_ga10x_reference(struct device *dev, const struct firmware **image,
-                         const struct firmware **loader)
+                         const struct firmware **loader, const struct firmware **booters)
 {
     unsigned int i;
 
     *image = NULL;
     *loader = NULL;
-    /* Keep both payloads in their verified allocations. Acquire the
-     * loader last so a failed request can always release the image. */
+    /* Optional zeroed booter slots are owned by the stage and released
+     * by gcl_stage_close even after a partially successful request. */
     for (i = 0; i < ARRAY_SIZE(names); i++) {
         const struct firmware *fw;
         char name[96];
@@ -246,6 +246,8 @@ int gcl_ga10x_reference(struct device *dev, const struct firmware **image,
             *image = fw;
         else if (i == 3)
             *loader = fw;
+        else if (booters)
+            booters[i - 1] = fw;
         else
             release_firmware(fw);
     }
@@ -836,7 +838,7 @@ static int __init gcl_init(void)
         (stage_test >= 6 && !stage_channels))
         return -EINVAL;
 #ifndef GCL_HARDWARE
-    if (stage_test && (stage_test > 9 || !lab || observe || boot_id ||
+    if (stage_test && (stage_test > 11 || !lab || observe || boot_id ||
                        bdf[0] || peer_bdf[0] || gcl_edu_peer_requested()))
         return -EINVAL;
     if (!lab && gcl_edu_peer_requested())

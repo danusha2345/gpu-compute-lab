@@ -39,7 +39,7 @@ v=/sys/bus/pci/devices/0000:00:02.0
 attr=$v/gcl_stage
 [ "$(busybox cat "$v/vendor")" = 0x1234 ] &&
     [ "$(busybox cat "$v/device")" = 0x1111 ] && [ ! -L "$v/driver" ] || fail vga
-for fault in 6 7 8 9 1; do
+for fault in 6 7 8 9 10 11 1; do
     busybox dmesg -c >/dev/null || fail clear
     busybox insmod /gcl_pci.ko lab=1 stage_test="$fault" stage_channels=3 || fail load
     case $fault in
@@ -47,13 +47,18 @@ for fault in 6 7 8 9 1; do
             report=$(busybox cat "$attr") || fail missing
             [ "$report" = "$(busybox cat "$attr")" ] || fail reread
             echo "$report"
-            for expected in 'source=fixture' 'pages=9495' 'verified=1 rpc_drafts=2' \
+            for expected in 'sec2_copies=2 sec2_slots=0,0 sec2_revision=1 sec2_verified=1' 'source=fixture' 'pages=9495' 'verified=1 rpc_drafts=2' \
                 'host_put=2 host_rx=0 sec2_headers=2 init_done=0 config_reply=0' \
                 'bus_master=0 published=0 started=0 compute=0' \
                 'channels=3 channel_pages=33 channel_verified=1 gpfifo_put=0 root_installed=0'; do
                 echo "$report" | busybox grep -Fq "$expected" || fail verify
             done
             freed='channels=3 freed=33' ;;
+        10|11)
+            [ ! -e "$attr" ] && [ ! -L "$v/driver" ] || fail booter
+            if [ "$fault" = 10 ]; then phase=verify; err=-84; freed='channels=3 freed=33'
+            else phase=falcon; err=-129; freed=; fi
+            busybox dmesg | busybox grep -F "GCL_STAGE_FAIL phase=$phase rc=$err" || fail rejection ;;
         8|9)
             [ ! -e "$attr" ] && [ ! -L "$v/driver" ] || fail corruption
             if [ "$fault" = 8 ]; then phase=verify; freed='channels=3 freed=33'
@@ -89,5 +94,5 @@ timeout 120s "$qemu" "${opts[@]}" -nodefaults -no-user-config -no-reboot \
     -machine pc -accel tcg -cpu max -smp 2 -m 768M -display none -monitor none \
     -nic none -serial stdio -device VGA,addr=0x2 -kernel "$kernel" -initrd "$tmp/guest.gz" \
     -append 'console=ttyS0 quiet panic=-1 oops=panic' | tr -d '\r' | tee "$tmp/run.log"
-for mode in 6 7 8 9 1; do grep -Fxq "GCL_STAGE_VM_PASS mode=$mode" "$tmp/run.log"; done
+for mode in 6 7 8 9 10 11 1; do grep -Fxq "GCL_STAGE_VM_PASS mode=$mode" "$tmp/run.log"; done
 if grep -Eq 'GCL_STAGE_VM_FAIL|BUG:|WARNING:|Kernel panic|Oops:' "$tmp/run.log"; then exit 1; fi

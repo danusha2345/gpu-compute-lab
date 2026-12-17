@@ -47,6 +47,10 @@ struct gcl_stage {
     u32 rv, wpr_lo, wpr_hi, frts, sb;
     u32 rom[14], fwsec[32];
     bool rom_checked;
+    const struct firmware *booter[2];
+    u8 *bios, *sec2[2], *fw_pair;
+    u32 desc[2][8], meta[16], sec2_rev, fwsec_rev;
+    size_t fw_bytes;
 };
 
 static int stopped(struct gcl_stage *s)
@@ -175,13 +179,99 @@ static int inspect_rom(struct gcl_stage *s)
                                          ((u32)p->device << 16) | p->vendor, m);
     dev_info(&p->dev, "GCL_ROM bytes=%u config_writes=0 phase=%u images=%u fwsec=%u header=%u imem=%u dmem=%u slots=%u mapper=%u mapper_size=%u layout=%08x pos=%x detail=%x rc=%d\n",
              SZ_1M, m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10], m[11], rc);
-    if (!rc)
+    if (!rc) {
         s->rom_checked = true;
+        s->bios = (u8 *)image;
+        image = NULL;
+    }
 release:
     pci_release_region(p, 0);
 free:
     kvfree(image);
     return rc;
+}
+
+/* This profile accepts only the two pinned R535 SEC2 images and a VBIOS
+ * which matches the current PCI function. Never turn ROM data into an
+ * arbitrary BAR address. No engine has access to these CPU-only copies. */
+extern int gcl_ga102_sec2_prepare(u32, const u8 *, size_t, u32, u8 *, size_t, u32 *);
+extern int gcl_ga102_sec2_verify(u32, const u8 *, size_t, u32, const u8 *, size_t, const u32 *);
+extern int gcl_fwsec_info(const u8 *, size_t, u32, u32 *);
+extern int gcl_fwsec_images(const u8 *, size_t, u32, const __le64 *, u32, u8 *, size_t, u32 *, u32);
+
+static u32 board_id(const struct gcl_stage *s)
+{
+    return ((u32)s->pci->device << 16) | s->pci->vendor;
+}
+
+static int read_revisions(struct gcl_stage *s)
+{
+    u32 *m = s->meta;
+    int rc;
+
+    if (s->fixture) {
+        s->sec2_rev = s->fixture == 11 ? 2 : 1;
+        return 0;
+    }
+    rc = gcl_fwsec_info(s->bios, SZ_1M, board_id(s), m);
+    if (rc) {
+        dev_err(&s->pci->dev, "GCL_FWSEC_INFO phase=%u detail=%x engine=%x ucode=%u versions=%x rc=%d\n",
+                m[13], m[14], m[1], m[2], m[3], rc);
+        return rc;
+    }
+    if (m[1] != 0x400 || !m[2] || m[2] > 16 ||
+        m[0] != 0x8241c0 + 4 * (m[2] - 1) ||
+        !m[10] || m[10] > SZ_1M || (m[10] & 255))
+        return -EINVAL;
+    rc = stopped(s) ?: pci_request_region(s->pci, 0, "gcl_revisions");
+    if (rc)
+        return rc;
+    rc = sample(s, 0x824148, &s->sec2_rev);
+    if (!rc)
+        rc = sample(s, m[0], &s->fwsec_rev);
+    pci_release_region(s->pci, 0);
+    if (!rc)
+        dev_info(&s->pci->dev, "GCL_REVISIONS sec2=%u fwsec=%u ucode=%u versions=%x slots=%u\n",
+                 fls(s->sec2_rev), fls(s->fwsec_rev), m[2], m[3], m[4]);
+    return rc ?: stopped(s);
+}
+
+static int falcon_images(struct gcl_stage *s, bool build)
+{
+    static const size_t bytes[] = { 58880, 38656 };
+    u32 i;
+    int rc;
+
+    if (!s->rom_checked && !s->fixture)
+        return 0;
+    for (i = 0; i < ARRAY_SIZE(bytes); i++) {
+        const struct firmware *fw = s->booter[i];
+
+        if (!fw || fw->size != bytes[i] + 888)
+            return -EINVAL;
+        if (build) {
+            s->sec2[i] = kvzalloc(bytes[i], GFP_KERNEL);
+            if (!s->sec2[i])
+                return -ENOMEM;
+            rc = gcl_ga102_sec2_prepare(i + 1, fw->data, fw->size, s->sec2_rev,
+                                        s->sec2[i], bytes[i], s->desc[i]);
+        } else {
+            rc = gcl_ga102_sec2_verify(i + 1, fw->data, fw->size, s->sec2_rev,
+                                       s->sec2[i], bytes[i], s->desc[i]);
+        }
+        if (rc)
+            return rc;
+    }
+    if (!s->rom_checked)
+        return 0;
+    if (build) {
+        s->fw_bytes = 2 * s->meta[10];
+        s->fw_pair = kvzalloc(s->fw_bytes, GFP_KERNEL);
+        if (!s->fw_pair)
+            return -ENOMEM;
+    }
+    return gcl_fwsec_images(s->bios, SZ_1M, board_id(s), s->req->metadata,
+                            s->fwsec_rev, s->fw_pair, s->fw_bytes, s->meta, build);
 }
 
 static int reserve(struct gcl_stage *s)
@@ -320,6 +410,9 @@ static int verify(struct gcl_stage *s)
     }
     if (s->rom_checked && gcl_fwsec_plan(s->rom, s->req->metadata, s->fwsec, 0))
         return -EILSEQ;
+    rc = falcon_images(s, false);
+    if (rc)
+        return rc;
     if (memcmp(s->boot, s->loader->data + 108, 5 * PG) ||
         memcmp(s->boot + 5 * PG, s->image->data + s->w->signature, PG) ||
         memcmp(s->boot + 6 * PG, s->req->metadata, PG))
@@ -372,6 +465,12 @@ void gcl_stage_close(struct gcl_stage *s)
         dma_free_coherent(dev, LIB_LEN, s->lib, s->lib_dma);
         freed += GSP_PAGES;
     }
+    kvfree(s->fw_pair);
+    kvfree(s->bios);
+    kvfree(s->sec2[0]);
+    kvfree(s->sec2[1]);
+    release_firmware(s->booter[0]);
+    release_firmware(s->booter[1]);
     kvfree(s->req);
     kvfree(s->cpu);
     kvfree(s->w);
@@ -404,7 +503,7 @@ int gcl_stage_open(struct pci_dev *p, u32 fixture, u32 channels, bool rom, struc
     if (rc)
         goto failed;
     phase = "firmware";
-    rc = gcl_ga10x_reference(&p->dev, &s->image, &s->loader);
+    rc = gcl_ga10x_reference(&p->dev, &s->image, &s->loader, s->booter);
     if (rc)
         goto failed;
     phase = "workspace";
@@ -425,6 +524,12 @@ int gcl_stage_open(struct pci_dev *p, u32 fixture, u32 channels, bool rom, struc
         if (rc)
             goto failed;
     }
+    if (rom || fixture) {
+        phase = "revisions";
+        rc = read_revisions(s);
+        if (rc)
+            goto failed;
+    }
     phase = "reserve";
     rc = reserve(s);
     if (rc)
@@ -433,6 +538,12 @@ int gcl_stage_open(struct pci_dev *p, u32 fixture, u32 channels, bool rom, struc
     rc = assemble(s);
     if (rc)
         goto failed;
+    phase = "falcon";
+    rc = falcon_images(s, true);
+    if (rc)
+        goto failed;
+    if (fixture == 10)
+        s->sec2[1][38655] ^= 1;
     if (channels) {
         phase = "channels";
         rc = prepare_channels(s, channels);
@@ -443,6 +554,9 @@ int gcl_stage_open(struct pci_dev *p, u32 fixture, u32 channels, bool rom, struc
     rc = verify(s);
     if (rc)
         goto failed;
+    if (s->rom_checked)
+        dev_info(&p->dev, "GCL_FALCON sec2_slots=%u,%u fwsec_slot=%u stride=%u verified=4 executed=0\n",
+                 s->desc[0][5], s->desc[1][5], s->meta[13], s->meta[10]);
     *out = s;
     return 0;
 failed:
@@ -485,6 +599,13 @@ ssize_t gcl_stage_show(struct gcl_stage *s, char *buf)
         rc += sysfs_emit_at(buf, rc,
             "rom_checked=1 rom_config_writes=0 rom_images=%u fwsec_version=%u fwsec_imem=%u fwsec_dmem=%u frts_pages=%u fwsec_plans=2 fwsec_started=0\n",
             s->rom[1], s->rom[2], s->rom[4], s->rom[5], s->fwsec[13]);
+    if (rc > 0 && (s->fixture || s->rom_checked))
+        rc += sysfs_emit_at(buf, rc, "sec2_copies=2 sec2_slots=%u,%u sec2_revision=%u sec2_verified=1\n",
+                           s->desc[0][5], s->desc[1][5], fls(s->sec2_rev));
+    if (rc > 0 && s->rom_checked)
+        rc += sysfs_emit_at(buf, rc,
+            "fwsec_copies=2 fwsec_slot=%u fwsec_revision=%u fwsec_stride=%u fwsec_verified=1\n",
+            s->meta[13], s->meta[14], s->meta[10]);
     if (rc > 0 && s->count)
         rc += sysfs_emit_at(buf, rc,
             "channels=%u channel_pages=%u channel_verified=1 gpfifo_put=0 root_installed=0\n",

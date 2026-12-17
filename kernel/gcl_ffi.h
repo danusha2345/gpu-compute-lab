@@ -39,7 +39,7 @@ unsigned int gcl_stage_reads(struct gcl_stage *s);
 u32 gcl_read32(void __iomem *page, u32 index);
 void gcl_write32(void __iomem *page, u32 index, u32 value);
 int gcl_ga10x_reference(struct device *dev, const struct firmware **image,
-                         const struct firmware **loader);
+                         const struct firmware **loader, const struct firmware **booters);
 
 void *gcl_vzalloc(size_t bytes);
 void gcl_dep_put(void *dep);

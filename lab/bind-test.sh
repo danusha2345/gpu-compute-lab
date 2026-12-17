@@ -89,7 +89,7 @@ verify_module() {
 verify_module
 stage_reads=0
 verify_stage() {
-    local addr=$1 file=$pci/$1/gcl_stage first again field key min=$((8 + rom * 262144))
+    local addr=$1 file=$pci/$1/gcl_stage first again field key min=$((8 + rom * 262146))
     local -a words
     local -A values=()
     [[ -f $file ]] || die "stage report missing: $addr"
@@ -98,6 +98,8 @@ verify_stage() {
     [[ -n $first && $first == "$again" ]] || die "unstable stage report: $addr"
     if (( rom )); then
         grep -Eq '^rom_checked=1 rom_config_writes=0 rom_images=[1-9][0-9]* fwsec_version=3 fwsec_imem=[1-9][0-9]* fwsec_dmem=[1-9][0-9]* frts_pages=256 fwsec_plans=2 fwsec_started=0$' <<<"$first" || die 'invalid FWSEC report'
+        grep -Fxq 'sec2_copies=2 sec2_slots=0,0 sec2_revision=1 sec2_verified=1' <<<"$first" || die 'invalid SEC2 selection'
+        grep -Eq '^fwsec_copies=2 fwsec_slot=[0-9]+ fwsec_revision=[0-9]+ fwsec_stride=[1-9][0-9]* fwsec_verified=1$' <<<"$first" || die 'invalid FWSEC copies'
     fi
     printf '%s\n' "$first"
     read -r -a words <<<"${first//$'\n'/ }"
@@ -289,7 +291,7 @@ if [[ -n $peer ]]; then
     mapfile -t lines <<<"$snapshot"
     expected_mmio=2
     if (( stage )); then
-        (( stage_reads >= 16 + 524288*rom && stage_reads <= 18 + 524288*rom )) || die 'invalid total stage read count'
+        (( stage_reads >= 16 + 524292*rom && stage_reads <= 18 + 524292*rom )) || die 'invalid total stage read count'
         expected_mmio=$stage_reads
     fi
     [[ ${#lines[@]} == 3 && ${lines[0]} == "mode=peer_owned bdf=$bdf peer_bdf=$peer binding_changed=1 mmio=$expected_mmio dma=0 compute=0" ]] || die 'invalid peer report'

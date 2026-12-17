@@ -352,7 +352,7 @@ extern int gcl_gsp_exchange(void *, u8 *, size_t, u64, u32, u64);
 
 static int edu_image(struct edu_boot *s, bool partial)
 {
-    int rc = gcl_ga10x_reference(&s->pdev->dev, &s->fw, &s->loader);
+    int rc = gcl_ga10x_reference(&s->pdev->dev, &s->fw, &s->loader, NULL);
 
     if (rc)
         return rc;

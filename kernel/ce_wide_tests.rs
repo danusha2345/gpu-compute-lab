@@ -28,6 +28,9 @@ impl Layout {
             26 => (16, 4, 2),
             27 | 29 => (128, 4, 16),
             28 => (1040, 3, 16),
+            30 => (4, 2, 2),
+            31 => (16, 2, 2),
+            32 => (1040, 2, 2),
             _ => panic!("unsupported test profile"),
         };
         Self {
@@ -39,7 +42,7 @@ impl Layout {
     }
 
     fn frame(self, lane: usize, page: usize) -> usize {
-        if self.step >= 28 {
+        if matches!(self.step, 28 | 29) {
             page * self.depth + lane
         } else {
             lane * self.width + page
@@ -145,7 +148,7 @@ impl Replay {
             .collect();
         let mut r = Self {
             cfg,
-            image: vec![[u64::MAX; 512]; 8 + 2 * d],
+            image: vec![[u64::MAX; 512]; 8 + 2 * d + usize::from(step >= 30)],
             shadow: local.clone(),
             local,
         };
@@ -255,6 +258,44 @@ impl Replay {
         word.copy_from_slice(&command.tag.to_le_bytes());
     }
 
+    fn destination(&self, seq: usize) -> Vec<u8> {
+        // Independent of the actual leaf. Odd groups send only the first
+        // page of lane zero to the spare. The following page stays at 13.
+        if self.cfg.step >= 30 && seq % 4 == 2 {
+            return bytes(&[self.image[16], self.image[13]]).to_vec();
+        }
+        let d = self.cfg.depth * self.cfg.width;
+        self.cfg
+            .gather(bytes(&self.image[8 + d..]), seq % self.cfg.depth)
+    }
+
+    fn switch_leaf(&mut self, done: usize) {
+        let mut plan = [u64::MAX; 4];
+        let old = u64::from_le(self.image[4][10]);
+        let ack = (done / 2 - 1) as u32;
+        // SAFETY: the four outputs are private and separate from the image.
+        let rc = unsafe {
+            tlb::gcl_ce_tlb_plan(
+                SYS,
+                old,
+                self.cfg.step as u32,
+                done as u32,
+                ack,
+                plan.as_mut_ptr(),
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(plan[1] & 15, 2);
+        assert_eq!((plan[2] << 40) | ((plan[1] & !15) << 8), SYS);
+        assert_eq!(plan[3], 0x8000_0001);
+        assert_ne!(plan[0], old);
+        self.image[4][10] = plan[0].to_le();
+        // Simulate the owner's completed invalidation before the next PUT.
+        let before = self.image.clone();
+        assert_eq!(self.call(done, 4), 0);
+        assert!(self.image == before && self.shadow == self.local);
+    }
+
     fn execute(&mut self, seq: usize, crosses: &mut [usize; 3]) -> usize {
         let cfg = self.cfg;
         let lane = seq % cfg.depth;
@@ -278,7 +319,7 @@ impl Replay {
         }
         let d = cfg.depth * cfg.width;
         let input = cfg.gather(bytes(&self.image[8..8 + d]), lane);
-        let mut expected = cfg.gather(bytes(&self.image[8 + d..]), lane);
+        let mut expected = self.destination(seq);
         let mut video = cfg.gather(&self.local[K..], lane);
         let payload = &input[span.src..span.src + span.len];
         expected[span.dst..span.dst + span.len].copy_from_slice(payload);
@@ -290,7 +331,7 @@ impl Replay {
         );
         self.copy(&down, false);
         assert!(
-            cfg.gather(bytes(&self.image[8 + d..]), lane) == expected,
+            self.destination(seq) == expected,
             "SYS span mismatch at {seq}"
         );
         span.len
@@ -372,6 +413,120 @@ fn contiguous_and_striped_64k_copy_the_same_payload() {
 #[test]
 fn scatter_handles_two_splits_and_retains_the_third_lane() {
     replay(28, 21_632_000, 347, 2, [1040; 3]);
+}
+
+#[test]
+fn remaps_alternate_one_leaf_across_both_ring_wraps_and_preserve_retired_data() {
+    for (step, jobs, swaps) in [(30, 4, 1), (31, 16, 7), (32, 1040, 519)] {
+        let mut r = Replay::new(step);
+        assert_eq!(r.image.len(), 17);
+        let mut tables = r.cfg.tables();
+        let mut previous = [0; 512];
+        let mut ring = [0; 512];
+        let mut crosses = [0; 3];
+        let mut changes = 0;
+        for first in (0..jobs).step_by(2) {
+            let (active, retired) = if first % 4 == 0 { (12, 16) } else { (16, 12) };
+            // Mode 2 has prepared data but must never edit a published PTE.
+            assert!(r.image[..5] == tables && r.image[retired] == previous);
+            assert!(r.image[7] == [0; 512]);
+            assert!(r.image[active] == r.image[8].map(|v| !v));
+            if first != 0 {
+                r.reject(first, 4); // old leaf, including A after a full A-B-A
+                r.switch_leaf(first);
+                changes += 1;
+            }
+            tables[4][10] = (0x0600_0000_0000_008d | ((SYS + active as u64 * 4096) >> 4)).to_le();
+            assert!(r.image[..5] == tables);
+            for seq in first..first + 2 {
+                ring[seq % 512] = (0x0000_8880_4020_3000u64 + (seq % 2 * 256) as u64).to_le();
+            }
+            assert!(r.image[5] == ring);
+            for seq in first..first + 2 {
+                assert_eq!(r.execute(seq, &mut crosses), 8192);
+            }
+            assert!(r.image[retired] == previous && r.image[active] == r.image[8]);
+            previous = r.image[active];
+            assert_eq!(r.call(first + 2, 2), 16384);
+            assert!(r.shadow == r.local && r.image[..5] == tables);
+        }
+        assert_eq!((changes, crosses), (swaps, [jobs; 3]));
+        r.reject(jobs, 4);
+        let sealed = r.image.clone();
+        assert_eq!(r.call(jobs, 3), 0);
+        assert!(r.image == sealed && r.shadow == r.local);
+        r.corrupt(jobs, 3, 12, 511, 63); // retired A
+        r.corrupt(jobs, 3, 16, 0, 0); // active B
+    }
+}
+
+#[test]
+fn prepared_remap_rejects_bad_backing_releases_and_retired_bytes() {
+    let mut r = Replay::new(31);
+    let spare = r.image.pop().unwrap();
+    r.reject(0, 1);
+    r.image.push(spare);
+    r.corrupt(0, 0, 16, 0, 0);
+    r.reject(0, 4);
+    let mut crosses = [0; 3];
+    for first in [0, 2] {
+        for seq in first..first + 2 {
+            r.execute(seq, &mut crosses);
+        }
+        let releases = r.image[7];
+        let done = first + 2;
+        assert_eq!(r.call(done, 2), 16384);
+        r.reject(done, 4);
+        r.switch_leaf(done);
+        let (retired, active) = if first == 0 { (12, 16) } else { (16, 12) };
+        for page in [retired, active, 8, 13, 15] {
+            r.corrupt(done, 4, page, 0, 0);
+            r.corrupt(done, 4, page, 511, 63);
+        }
+        r.image[7] = releases;
+        r.reject(done, 4);
+        r.image[7].fill(0);
+        r.reject(done + 1, 4);
+        r.reject(done + 4, 4); // same physical leaf, wrong generation
+        r.reject(done, 2);
+        assert_eq!(r.call(done, 4), 0);
+    }
+}
+
+#[test]
+fn stale_translation_is_detected_with_correct_pte_and_all_four_releases() {
+    let mut r = Replay::new(30);
+    let mut crosses = [0; 3];
+    r.execute(0, &mut crosses);
+    r.execute(1, &mut crosses);
+    assert_eq!(r.call(2, 2), 16384);
+    let old = r.image[4][10];
+    let retired = r.image[12];
+    r.switch_leaf(2);
+    let current = r.image[4][10];
+    let pristine = r.image[16];
+    let [up, down] = r.commands(2);
+    r.copy(&up, true);
+    // Let the emulated download see a stale translation. The CPU verifier
+    // sees the correct new leaf and complete tags, just as on a stale TLB hit.
+    r.image[4][10] = old;
+    r.copy(&down, false);
+    r.image[4][10] = current;
+    r.execute(3, &mut crosses);
+    assert!(r.image[12] == r.image[8] && r.image[12] != retired);
+    assert!(r.image[16] == pristine && r.image[13] == r.image[9]);
+    for lane in 0..2 {
+        let tag = TAG + 2 + lane as u32;
+        assert_eq!(u64::from_le(r.image[7][2 * lane]), u64::from(tag));
+        assert_eq!(u64::from_le(r.image[7][2 * lane + 1]), u64::from(!tag));
+    }
+    r.reject(4, 2);
+    r.image[16] = r.image[8]; // active output now correct, retired still corrupted
+    r.reject(4, 2);
+    r.image[12] = retired;
+    assert_eq!(r.call(4, 2), 16384);
+    assert!(r.shadow == r.local);
+    assert_eq!(r.call(4, 3), 0);
 }
 
 #[test]

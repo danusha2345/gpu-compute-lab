@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline regressions through CE batches, cross-page transfers and striped mappings.
+"""Offline regressions through CE remapping, TLB acknowledgments and GR staging.
 
 Without arguments, exercise synthetic service/kernel pairs only. To check a
 capture, supply --module gcl_pci.ko NAME.log [NAME.log ...] and optionally a mode.
@@ -64,11 +64,16 @@ IMAGE = {
         "put=128 get=128 fence=1 checked=262144 rc=0",
     28: "GCL_CE_IMAGE pages=147 guards=13 root=1 scheduled=1 stopped=1 "
         "put=16 get=16 fence=1 checked=196608 rc=0",
+    30: "GCL_CE_IMAGE pages=15 guards=10 root=1 scheduled=1 stopped=1 "
+        "put=4 get=4 fence=1 checked=16384 rc=0",
+    31: "GCL_CE_IMAGE pages=15 guards=10 root=1 scheduled=1 stopped=1 "
+        "put=16 get=16 fence=1 checked=16384 rc=0",
 }
 IMAGE[29] = IMAGE[27]
 # The same final cursor occurs with one short batch and after two wraps.
 IMAGE[20] = IMAGE[19]
 IMAGE[23] = IMAGE[22]
+IMAGE[32] = IMAGE[31]
 TRANSFER = {
     17: "GCL_CE_TRANSFER legs=2 fences=2 readback=4096 restored=4096 rc=0",
     18: "GCL_CE_TRANSFER legs=4 fences=4 readback=4096 restored=4096 rc=0",
@@ -82,6 +87,9 @@ TRANSFER = {
     26: "GCL_CE_TRANSFER legs=32 fences=32 readback=32768 restored=32768 rc=0",
     27: "GCL_CE_TRANSFER legs=256 fences=256 readback=262144 restored=262144 rc=0",
     28: "GCL_CE_TRANSFER legs=2080 fences=2080 readback=196608 restored=196608 rc=0",
+    30: "GCL_CE_TRANSFER legs=8 fences=8 readback=16384 restored=16384 rc=0",
+    31: "GCL_CE_TRANSFER legs=32 fences=32 readback=16384 restored=16384 rc=0",
+    32: "GCL_CE_TRANSFER legs=2080 fences=2080 readback=16384 restored=16384 rc=0",
 }
 TRANSFER[29] = TRANSFER[27]
 STREAM = {
@@ -99,6 +107,12 @@ STREAM = {
         "wait_ns=1 elapsed_ns={ns} rc=0",
     28: "GCL_CE_STREAM jobs=1040 wraps=2 payload=21632000 checked=68157440 min=4097 max=65536 "
         "wait_ns=1 elapsed_ns={ns} rc=0",
+    30: "GCL_CE_STREAM jobs=4 wraps=0 payload=32768 checked=32768 min=8192 max=8192 "
+        "wait_ns=1 elapsed_ns={ns} rc=0",
+    31: "GCL_CE_STREAM jobs=16 wraps=0 payload=131072 checked=131072 min=8192 max=8192 "
+        "wait_ns=1 elapsed_ns={ns} rc=0",
+    32: "GCL_CE_STREAM jobs=1040 wraps=2 payload=8519680 checked=8519680 min=8192 max=8192 "
+        "wait_ns=1 elapsed_ns={ns} rc=0",
 }
 STREAM[29] = STREAM[27]
 STREAM.update({21: STREAM[18], 22: STREAM[19], 23: STREAM[20], 24: STREAM[20]})
@@ -111,6 +125,9 @@ BATCH = {
     26: "GCL_CE_BATCH depth=4 groups=4 kicks=4 split=0 tail=0 rc=0",
     27: "GCL_CE_BATCH depth=4 groups=32 kicks=32 split=0 tail=0 rc=0",
     28: "GCL_CE_BATCH depth=3 groups=347 kicks=347 split=2 tail=2 rc=0",
+    30: "GCL_CE_BATCH depth=2 groups=2 kicks=2 split=0 tail=0 rc=0",
+    31: "GCL_CE_BATCH depth=2 groups=8 kicks=8 split=0 tail=0 rc=0",
+    32: "GCL_CE_BATCH depth=2 groups=520 kicks=520 split=0 tail=0 rc=0",
 }
 BATCH[29] = BATCH[27]
 SPAN = {
@@ -119,7 +136,17 @@ SPAN = {
     27: "GCL_CE_SPAN pages=16 striped=0 src_cross=128 mid_cross=128 dst_cross=128 rc=0",
     28: "GCL_CE_SPAN pages=16 striped=1 src_cross=1040 mid_cross=1040 dst_cross=1040 rc=0",
     29: "GCL_CE_SPAN pages=16 striped=1 src_cross=128 mid_cross=128 dst_cross=128 rc=0",
+    30: "GCL_CE_SPAN pages=2 striped=0 src_cross=4 mid_cross=4 dst_cross=4 rc=0",
+    31: "GCL_CE_SPAN pages=2 striped=0 src_cross=16 mid_cross=16 dst_cross=16 rc=0",
+    32: "GCL_CE_SPAN pages=2 striped=0 src_cross=1040 mid_cross=1040 dst_cross=1040 rc=0",
 }
+TLB = {
+    30: "GCL_CE_TLB swaps=1 issued=1 ack=1 retired=1 active=1 scope=sys rc=0",
+    31: "GCL_CE_TLB swaps=7 issued=7 ack=7 retired=7 active=1 scope=sys rc=0",
+    32: "GCL_CE_TLB swaps=519 issued=519 ack=519 retired=519 active=1 scope=sys rc=0",
+}
+GR_STAGE = ("GCL_GR_STAGE pages=13 mapped=8 text=512 words=1024 checked=53248 "
+            "published=0 submitted=0 rc=0")
 # Golden values from a 8414822400-byte map: pages, reservation, held free
 # bytes and mapped GPU pages. The busy pin count remains three.
 RESERVATIONS = {
@@ -132,6 +159,9 @@ RESERVATIONS = {
     27: (66, 270336, 8414552064, 195),
     28: (50, 204800, 8414617600, 147),
     29: (66, 270336, 8414552064, 195),
+    30: (6, 24576, 8414797824, 15),
+    31: (6, 24576, 8414797824, 15),
+    32: (6, 24576, 8414797824, 15),
 }
 
 
@@ -220,6 +250,8 @@ Main processes terminated with: code=exited, status=0/SUCCESS
             rows.append(BATCH[step])
         if step >= 25:
             rows.append(SPAN[step])
+        if step >= 30:
+            rows.extend((TLB[step], GR_STAGE))
         if step >= 6:
             mapped = 6 if step >= 17 else {14: 5, 15: 5, 16: 5}.get(step, 0)
             if step in RESERVATIONS:
@@ -303,6 +335,9 @@ INVALID = {
                      "elapsed_ns=-1 elapsed_ns=01 elapsed_ns=5000000001 elapsed_ns=10000000000 rc=-5",
     "GCL_CE_BATCH": "depth=0 depth=1 depth=9 groups=0 kicks=0 split=1 tail=1 rc=-5",
     "GCL_CE_SPAN": "pages=1 pages=17 striped=2 src_cross=0 mid_cross=0 dst_cross=0 rc=-5",
+    "GCL_CE_TLB": "swaps=0 issued=0 ack=0 retired=0 active=0 active=2 scope=gpu rc=-5",
+    "GCL_GR_STAGE": "pages=12 mapped=0 mapped=15 text=2048 words=1023 checked=53247 "
+                    "published=1 submitted=1 rc=-5",
     "GCL_ROOT_ACK": "set_bytes=32 set_bytes=0 set_bytes=24 unset_bytes=56 unset_bytes=4 unset_bytes=24 mapped_pages=1",
     "GCL_VM": "failed=1 sent=3fe ok=1ff checks=2 entries=512 flags=0 rpc=1 rm=1 "
               "fn=76 len=32 seq=1,0 seq=0,1 rc=-5 post=-5",
@@ -327,7 +362,7 @@ def change(row, replacement):
 
 def check(service, kernel, digest, expected=None):
     cards, channels, pages, frts, step = validate(service, kernel, digest)
-    require(3 <= step <= 29 and (expected is None or step == expected), "wrong engine step")
+    require(3 <= step <= 32 and (expected is None or step == expected), "wrong engine step")
     require(frts == 1 and channels >= cards and pages == 9495*cards + 11*channels,
             "inconsistent release totals")
     count = stage["self_test"](service, kernel, digest)
@@ -348,7 +383,8 @@ def check(service, kernel, digest, expected=None):
                    "GCL_CE_INFO": 7, "GCL_CE_VRAM": 7, "GCL_PRAMIN": 8,
                    "GCL_CE_CONTEXT": 10, "GCL_CE_CHANNEL": 11, "GCL_CE_BIND": 12,
                    "GCL_CE_IMAGE": 14, "GCL_CE_TRANSFER": 17, "GCL_CE_STREAM": 18,
-                   "GCL_CE_BATCH": 21, "GCL_CE_SPAN": 25}.get(tag, 5)
+                   "GCL_CE_BATCH": 21, "GCL_CE_SPAN": 25,
+                   "GCL_CE_TLB": 30, "GCL_GR_STAGE": 30}.get(tag, 5)
         if step < minimum:
             continue
         i = next(i for i, s in enumerate(rows) if prefix + tag + " " in s)
@@ -365,7 +401,8 @@ def check(service, kernel, digest, expected=None):
         count += 3
         if tag in ("GCL_VM", "GCL_CE_INFO", "GCL_CE_VRAM", "GCL_PRAMIN",
                    "GCL_CE_CONTEXT", "GCL_CE_CHANNEL", "GCL_CE_BIND", "GCL_CE_IMAGE",
-                   "GCL_CE_TRANSFER", "GCL_CE_STREAM", "GCL_CE_BATCH", "GCL_CE_SPAN", "GCL_ROOT_ACK"):
+                   "GCL_CE_TRANSFER", "GCL_CE_STREAM", "GCL_CE_BATCH", "GCL_CE_SPAN",
+                   "GCL_CE_TLB", "GCL_GR_STAGE", "GCL_ROOT_ACK"):
             # Move one event just after its required successor, inside the
             # valid interval. Check field counts even when values agree.
             after = {"GCL_CE_INFO": "GCL_CE_VRAM",
@@ -378,7 +415,8 @@ def check(service, kernel, digest, expected=None):
                      "GCL_CE_TRANSFER": "GCL_CE_STREAM" if step >= 18 else "GCL_ROOT_ACK",
                      "GCL_CE_STREAM": "GCL_CE_BATCH" if step >= 21 else "GCL_ROOT_ACK",
                      "GCL_CE_BATCH": "GCL_CE_SPAN" if step >= 25 else "GCL_ROOT_ACK",
-                     "GCL_CE_SPAN": "GCL_ROOT_ACK",
+                     "GCL_CE_SPAN": "GCL_CE_TLB" if step >= 30 else "GCL_ROOT_ACK",
+                     "GCL_CE_TLB": "GCL_GR_STAGE", "GCL_GR_STAGE": "GCL_ROOT_ACK",
                      "GCL_ROOT_ACK": "GCL_VM", "GCL_VM": "GCL_LIVE"}[tag]
             j = next(j for j, s in enumerate(rest) if prefix + after + " " in s)
             reject(rest[:j+1] + [line] + rest[j+1:], f"{tag} after {after}")
@@ -525,7 +563,7 @@ def check(service, kernel, digest, expected=None):
                 swapped[i] = prefix + wrong
                 reject(swapped, f"complete stream profile for step {other}")
                 count += 1
-            if step in (20, 23, 24, 28):
+            if step in (20, 23, 24, 28, 32):
                 bad = change(line, "wraps=0")
                 reject(rows[:i] + [bad] + rows[i+1:], "missing wraps")
                 count += 1
@@ -558,7 +596,7 @@ def check(service, kernel, digest, expected=None):
                 if other != step:
                     reject(rows[:i] + [prefix + span] + rows[i+1:], f"span for step {other}")
                     count += 1
-            reject(rows[:i] + [change(line, f"striped={int(step < 28)}")] + rows[i+1:],
+            reject(rows[:i] + [change(line, f"striped={int(step not in (28, 29))}")] + rows[i+1:],
                    "wrong physical page order")
             count += 1
             for key in ("pages", "src_cross", "mid_cross", "dst_cross"):
@@ -570,8 +608,24 @@ def check(service, kernel, digest, expected=None):
             extra = change(rows[index], f"guards={RESERVATIONS[step][3] + 1}")
             reject(rows[:index] + [extra] + rows[index+1:], "guard after every mapped page")
             count += 1
+            if step < 30:
+                for extra in (TLB[30], GR_STAGE):
+                    reject(rows[:i+1] + [prefix + extra] + rows[i+1:], "unexpected TLB or GR report")
+                    count += 1
+        if tag == "GCL_CE_TLB":
+            # A consistent set of counters must still match this batch run.
+            swaps = int(stage["field"](line, "swaps", "[0-9]+"))
+            for n in (swaps - 1, swaps + 1):
+                bad = (f"GCL_CE_TLB swaps={n} issued={n} ack={n} retired={n} "
+                       f"active={n%2} scope=sys rc=0")
+                reject(rows[:i] + [prefix + bad] + rows[i+1:], "miscounted remaps")
+                count += 1
+            for other, tlb in TLB.items():
+                if step != other:
+                    reject(rows[:i] + [prefix + tlb] + rows[i+1:], f"TLB report for step {other}")
+                    count += 1
         if tag == "GCL_ROOT_ACK":
-            for pages in (0, 5, 6, 9, 15, 24, 27, 147, 195):
+            for pages in (0, 5, 6, 8, 9, 15, 23, 24, 27, 147, 195):
                 if f"mapped_pages={pages}" not in line:
                     bad = change(line, f"mapped_pages={pages}")
                     reject(rows[:i] + [bad] + rows[i+1:], "wrong number of GPU mappings")
@@ -613,7 +667,7 @@ def main():
     if bool(args.module) != bool(args.logs):
         parser.error("--module and at least one service log must be supplied together")
     if not args.logs:
-        for step in (args.step,) if args.step else range(3, 30):
+        for step in (args.step,) if args.step else range(3, 33):
             for sec2 in (0,) if step == 3 else (0, 1):
                 _, count, extra = check(*fixture(step, sec2), expected=step)
                 print(f"PASS synthetic step={step} unload_sec2={sec2} negative={count} extra={extra}")

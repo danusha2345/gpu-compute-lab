@@ -34,6 +34,8 @@ mod mmu_live;
 mod mmu_root;
 #[cfg(any(test, gcl_hardware))]
 mod ce_vram;
+#[cfg(any(test, gcl_hardware))]
+mod gr_stage;
 mod nv_mmu;
 #[cfg(not(gcl_hardware))]
 mod nv_space;

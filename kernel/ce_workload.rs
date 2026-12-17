@@ -34,6 +34,9 @@ impl Span {
                 (len, room.min(4095), room.min(4094), room.min(4093))
             }
             27 | 29 if seq < 128 => (65536, 0, 0, 0),
+            30 if seq < 4 => (8192, 0, 0, 0),
+            31 if seq < 16 => (8192, 0, 0, 0),
+            32 if seq < 1040 => (8192, 0, 0, 0),
             28 if seq < 1040 => {
                 let len = SCATTER[seq & 15];
                 let room = 65537 - len;
@@ -72,6 +75,9 @@ mod tests {
             (27, 128, 8388608, 65536, [128; 3]),
             (28, 1040, 21632000, 65536, [1040; 3]),
             (29, 128, 8388608, 65536, [128; 3]),
+            (30, 4, 32768, 8192, [4; 3]),
+            (31, 16, 131072, 8192, [16; 3]),
+            (32, 1040, 8519680, 8192, [1040; 3]),
         ] {
             let mut sum = 0;
             let mut count = [0; 3];
@@ -88,7 +94,7 @@ mod tests {
             assert!(Span::wide(step, usize::MAX).is_none());
         }
         assert!(Span::wide(24, 0).is_none());
-        assert!(Span::wide(30, 0).is_none());
+        assert!(Span::wide(33, 0).is_none());
     }
 
     #[test]

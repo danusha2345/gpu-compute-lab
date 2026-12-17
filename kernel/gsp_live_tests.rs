@@ -1162,6 +1162,9 @@ fn multipage_series_reserve_the_whole_extent_once_and_submit_by_lane() {
         (27, 128, 4, 64),
         (28, 1040, 3, 48),
         (29, 128, 4, 64),
+        (30, 4, 2, 4),
+        (31, 16, 2, 4),
+        (32, 1040, 2, 4),
     ] {
         let mode = Mode::Wide {
             step,
@@ -1183,7 +1186,7 @@ fn invalid_multipage_requests_never_reach_set_or_create_a_channel() {
         assert_eq!(r[11..15], [6, 5, 6, 6]); // Discovery only, then unload.
     }
     let unknown = Mode::Wide {
-        step: 30,
+        step: 33,
         jobs: 128,
         depth: 4,
         pages: 64,

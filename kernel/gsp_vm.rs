@@ -8,7 +8,7 @@ use crate::mmu_root::{ENTRIES, FLAGS};
 const CREATE: [Op; 5] = [Client, Device, Subdevice, Va, Set];
 const RELEASE: [Op; 5] = [Unset, FreeVa, FreeSubdevice, FreeDevice, FreeClient];
 const FIRST_DATA_MODE: u64 = 11;
-const LAST_MODE: u64 = 23;
+const LAST_MODE: u64 = 26;
 // C gcl_live.vm: [20] is placement status, [21..24] are free page
 // counts before/while pinned/after release, [24] counts rejected frees.
 // 37..43: ALLOC and FREE confirmed, response lengths, channel status,
@@ -428,6 +428,9 @@ impl<P: Port> Bus<'_, P> {
             20 => (16, 4, 2),
             21 | 23 => (128, 4, 16),
             22 => (1040, 3, 16),
+            24 => (4, 2, 2),
+            25 => (16, 2, 2),
+            26 => (1040, 2, 2),
             _ => return Err(BAD),
         };
         let pages = depth.checked_mul(width).ok_or(BAD)?;

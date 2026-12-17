@@ -25,6 +25,7 @@
 #define ALL_PAGES (RX_TOTAL + GCL_STAGE_PAGES + GSP_PAGES)
 #define CH_PAGES 11U
 #define CH_LEN (CH_PAGES * PG)
+#define GCL_GR_LEN (13U * PG)
 static_assert(PAGE_SIZE == PG);
 static_assert(ALL_PAGES == 9495);
 static_assert(sizeof(struct gcl_wpr_request) == 32 + PG);
@@ -571,6 +572,14 @@ struct gcl_live {
     u8 *image;
     dma_addr_t image_dma;
     size_t image_len;
+    struct {
+        void *cpu;
+        dma_addr_t dma;
+        bool sealed;
+    } gr;
+    struct {
+        u32 swaps, issued, ack, retired;
+    } tlb;
     u32 tag, put, get;
     bool visited, submitted, fenced;
     struct {
@@ -670,6 +679,8 @@ extern int gcl_ce_advance(u8 *, size_t, u64, u64, u32, u64, u32, u32, u32);
 #define GCL_RING_ENTRIES 512U
 #define GCL_STREAM_NS (5ULL * NSEC_PER_SEC)
 
+extern int gcl_ce_tlb_plan(u64, u64, u32, u32, u32, u64 *);
+extern int gcl_gr_stage(u8 *, size_t, u64, u64, u32, u32, u32, u32);
 extern int gcl_ce_batch(u8 *, size_t, u64, u64, u32, u64, u32, u32, u32, u32, u8 *, u32);
 
 /* Independent of the Rust packet builder. Width counts contiguous virtual
@@ -693,6 +704,9 @@ static const struct gcl_ce_profile gcl_ce_profiles[] = {
     [27] = { 128, 4, 16, 8388608, 65536, 65536 },
     [28] = { 1040, 3, 16, 21632000, 4097, 65536 },
     [29] = { 128, 4, 16, 8388608, 65536, 65536 },
+    [30] = { 4, 2, 2, 32768, 8192, 8192 },
+    [31] = { 16, 2, 2, 131072, 8192, 8192 },
+    [32] = { 1040, 2, 2, 8519680, 8192, 8192 },
 };
 
 static const struct gcl_ce_profile *gcl_profile(u32 step)
@@ -740,6 +754,22 @@ static int gcl_stream_check(struct gcl_port *port, u32 done, bool advance)
                           run->tag, run->data.pa, gcl_ce_jobs(run->step), done, advance);
 }
 
+/* The GR draft owns a separate coherent allocation. Neither its root nor
+ * its ring is ever exported to RM, the CE tree, or a hardware channel. */
+static int gcl_gr_check(struct gcl_port *port, bool prepare)
+{
+    struct gcl_live *run = port->run;
+    int rc;
+
+    if (!run->gr.cpu || !run->gr.dma || prepare == run->gr.sealed)
+        return -ESTALE;
+    rc = gcl_gr_stage(run->gr.cpu, GCL_GR_LEN, run->gr.dma, port->stage->mask,
+                      prepare, 1024, 0xfffffffeU, 0x9c310086U);
+    if (!rc && prepare)
+        run->gr.sealed = true;
+    return rc;
+}
+
 static int gcl_vm_check(struct gcl_port *port, bool prepare)
 {
     struct gcl_live *run = port->run;
@@ -757,6 +787,11 @@ static int gcl_vm_check(struct gcl_port *port, bool prepare)
         return rc;
     if (!run->image || !run->tag || (run->submitted && !run->fenced))
         return -ESTALE;
+    if (run->step >= 30) {
+        rc = gcl_gr_check(port, prepare);
+        if (rc)
+            return rc;
+    }
     if (run->step >= 21 && run->data.pa) {
         if (prepare || (run->submitted && run->stream.done != gcl_ce_jobs(run->step)))
             return -ESTALE;
@@ -823,7 +858,9 @@ static int gcl_vm_prepare(struct gcl_port *port, dma_addr_t frts, size_t bytes,
         return -ERANGE;
     memset(run->root, 0, PG);
     if (run->step >= 14) {
-        run->image_len = run->step >= 25 ? (8 + 2 * gcl_ce_pages(run->step)) * PG :
+        /* Remap has a fifth output page, initially outside the tree. */
+        run->image_len = run->step >= 30 ? 17 * PG :
+                         run->step >= 25 ? (8 + 2 * gcl_ce_pages(run->step)) * PG :
                          run->step >= 21 ? 24 * PG : CH_LEN;
         run->image = dma_alloc_coherent(&port->p->dev, run->image_len,
                                         &run->image_dma, GFP_KERNEL);
@@ -835,6 +872,21 @@ static int gcl_vm_prepare(struct gcl_port *port, dma_addr_t frts, size_t bytes,
             dma_addr_t page = run->image_dma + off;
             if (page == run->root_dma || gcl_vm_page(port, page))
                 return -ERANGE;
+        }
+        if (run->step >= 30) {
+            run->gr.cpu = dma_alloc_coherent(&port->p->dev, GCL_GR_LEN,
+                                             &run->gr.dma, GFP_KERNEL);
+            if (!run->gr.cpu)
+                return -ENOMEM;
+            if (run->gr.dma > port->stage->mask - (GCL_GR_LEN - 1))
+                return -ERANGE;
+            for (off = 0; off < GCL_GR_LEN; off += PG) {
+                dma_addr_t page = run->gr.dma + off;
+
+                if (page == run->root_dma || gcl_vm_page(port, page) ||
+                    gcl_root_overlaps(page, run->image_dma, run->image_len))
+                    return -ERANGE;
+            }
         }
         /* Disjoint low/high tag halves for up to 1040 jobs with two
          * nonzero completions each. The low half never wraps. */
@@ -918,6 +970,7 @@ static int gcl_method_check(struct gcl_port *port)
     for (i = 0; i < PAGE_ALIGN(run->method_bytes); i += PG) {
         dma_addr_t pa = run->method_dma + i;
         if (pa == run->root_dma || gcl_vm_page(port, pa) ||
+            (run->gr.cpu && gcl_root_overlaps(pa, run->gr.dma, GCL_GR_LEN)) ||
             (run->image && gcl_root_overlaps(pa, run->image_dma, run->image_len)))
             return -ERANGE;
     }
@@ -1253,6 +1306,86 @@ static int gcl_ce_one(struct gcl_port *port, void __iomem *userd, u32 runlist,
     return -ETIMEDOUT;
 }
 
+/* GA102 VFN privilege window. Same device lease and mutex as the CE
+ * doorbell. The independent Rust plan never enables ALL_PDB. */
+#define GCL_INV_PDB    0xb830a0
+#define GCL_INV_UPPER  0xb830a4
+#define GCL_INV_CMD    0xb830b0
+
+static int gcl_tlb_idle(struct gcl_port *port, u64 deadline)
+{
+    u32 value;
+
+    do {
+        if (!gcl_seq_owned(port) || readl(port->bar) != port->run->boot0)
+            return -ENODEV;
+        value = readl(port->bar + GCL_INV_CMD);
+        if (value == U32_MAX || (value >> 20) == 0xbad)
+            return -EIO;
+        if (!(value & BIT(31)))
+            return 0;
+        gcl_engine_wait(10);
+    } while (ktime_get_ns() < deadline);
+    return -ETIMEDOUT;
+}
+
+/* Called only after both fences of every entry and the complete readback
+ * of the previous group. Keep both pinned until UNSET and global shutdown.
+ * A failed swap is terminal: no new PUT, rollback store or page release. */
+static int gcl_ce_rebind(struct gcl_port *port, void __iomem *userd,
+                         u32 selector, u64 end)
+{
+    struct gcl_live *run = port->run;
+    void __iomem *bar = port->bar;
+    u64 deadline = min_t(u64, end, ktime_get_ns() + 2ULL * NSEC_PER_SEC);
+    u64 plan[4], old;
+    __le64 *leaf;
+    u32 done = run->stream.done;
+    int rc;
+
+    lockdep_assert_held(&port->stage->lock);
+    if (!gcl_seq_owned(port) || !port->installed || !run->submitted ||
+        run->done || run->fenced || run->step < 30 || run->image_len != 17 * PG ||
+        !run->ap.active || run->ap.lost || readl(bar + GCL_WINDOW) != selector ||
+        run->stream.fences != 2 * done || run->tlb.ack != run->tlb.swaps ||
+        run->tlb.ack != run->tlb.issued || run->tlb.ack != run->tlb.retired ||
+        run->put != done % GCL_RING_ENTRIES || run->get != run->put ||
+        readl(userd + GCL_GP_GET) != run->get || readl(userd + GCL_GP_PUT) != run->put)
+        return -ESTALE;
+
+    leaf = (__le64 *)(run->image + 4 * PG) + 10;
+    old = le64_to_cpu(READ_ONCE(*leaf));
+    rc = gcl_ce_tlb_plan(run->image_dma, old, run->step, done, run->tlb.ack, plan);
+    if (rc || plan[3] != (BIT(31) | BIT(0)))
+        return rc ?: -EINVAL;
+    rc = gcl_tlb_idle(port, deadline);
+    if (rc)
+        return rc;
+    if (ktime_get_ns() >= deadline || le64_to_cpu(READ_ONCE(*leaf)) != old)
+        return -ESTALE;
+
+    /* x86_64 aligned coherent PTE, one store. Do not edit the directory. */
+    WRITE_ONCE(*leaf, cpu_to_le64(plan[0]));
+    run->tlb.swaps++;
+    dma_wmb();
+    writel((u32)plan[1], bar + GCL_INV_PDB);
+    writel((u32)plan[2], bar + GCL_INV_UPPER);
+    if (readl(bar + GCL_INV_PDB) != plan[1] ||
+        readl(bar + GCL_INV_UPPER) != plan[2] || readl(bar) != run->boot0)
+        return -EIO;
+    writel((u32)plan[3], bar + GCL_INV_CMD);
+    run->tlb.issued++;
+    rc = gcl_tlb_idle(port, deadline);
+    if (rc)
+        return rc;
+    dma_rmb();
+    if (readl(bar + GCL_WINDOW) != selector ||
+        le64_to_cpu(READ_ONCE(*leaf)) != plan[0])
+        return -ESTALE;
+    run->tlb.ack++;
+    return gcl_batch_check(port, done, 4);
+}
+
 static int gcl_ce_series(struct gcl_port *port, void __iomem *userd, u32 runlist,
                          u32 selector, u32 jobs)
 {
@@ -1315,6 +1448,17 @@ static int gcl_ce_series(struct gcl_port *port, void __iomem *userd, u32 runlist
         }
         run->stream.done += count;
         run->stream.groups++;
+        if (run->step >= 30) {
+            /* The just-verified successor proved both the new destination
+             * and the retained bytes of the frame no longer mapped. */
+            if (i)
+                run->tlb.retired++;
+            if (run->stream.done < jobs) {
+                rc = gcl_ce_rebind(port, userd, selector, deadline);
+                if (rc)
+                    return rc;
+            }
+        }
         if (count < depth)
             run->stream.tail = count;
         if (i % GCL_RING_ENTRIES + count >= GCL_RING_ENTRIES) {
@@ -1524,8 +1668,23 @@ static int gcl_vm_verify(struct gcl_port *port)
                         run->stream.dst_cross != jobs - 3 * edges))
                 rc = -EIO;
             dev_info(&port->p->dev, "GCL_CE_SPAN pages=%u striped=%u src_cross=%u mid_cross=%u dst_cross=%u rc=%d\n",
-                     profile->width, run->step >= 28, run->stream.src_cross,
+                     profile->width, run->step == 28 || run->step == 29, run->stream.src_cross,
                      run->stream.mid_cross, run->stream.dst_cross, rc ?: (int)t[41]);
+        }
+        if (run->step >= 30) {
+            u32 expected_swaps = jobs / 2 - 1;
+            int gr = run->done ? gcl_gr_check(port, false) : -EBUSY;
+
+            if (!rc && (run->tlb.swaps != expected_swaps || run->tlb.issued != expected_swaps ||
+                        run->tlb.ack != expected_swaps || run->tlb.retired != expected_swaps))
+                rc = -EIO;
+            dev_info(&port->p->dev, "GCL_CE_TLB swaps=%u issued=%u ack=%u retired=%u active=%u scope=sys rc=%d\n",
+                     run->tlb.swaps, run->tlb.issued, run->tlb.ack, run->tlb.retired,
+                     run->tlb.ack & 1, rc ?: (int)t[41]);
+            dev_info(&port->p->dev, "GCL_GR_STAGE pages=13 mapped=8 text=512 words=1024 checked=%u published=0 submitted=0 rc=%d\n",
+                     gr ? 0U : GCL_GR_LEN, gr);
+            if (!rc)
+                rc = gr;
         }
         if (rc || t[41])
             dev_info(&port->p->dev, "GCL_CE_ERROR enable_bytes=%u disable_bytes=%u visited=%u submitted=%u\n",
@@ -1618,6 +1777,8 @@ static void gcl_live_release(struct gcl_port *port)
         if (run->methods)
             dma_free_coherent(&port->p->dev, PAGE_ALIGN(run->method_bytes),
                               run->methods, run->method_dma);
+        if (run->gr.cpu)
+            dma_free_coherent(&port->p->dev, GCL_GR_LEN, run->gr.cpu, run->gr.dma);
         if (run->image)
             dma_free_coherent(&port->p->dev, run->image_len, run->image, run->image_dma);
         if (run->root)

@@ -5,7 +5,7 @@
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 die() { echo "STOP: $*" >&2; exit 1; }
-[[ $EUID == 0 && $# -ge 3 && $# -le 7 && $1 == --idle-greeter ]] || die 'expected --idle-greeter BDF SHA256 [--hardware|--hardware-rom|--limits|--reset-falcon|--frts|--shutdown|--gsp|--vm|--ce-info|--pramin-read|--pramin|--ce-context|--ce-channel|--ce-bind|--ce-object|--ce-mapped|--ce-idle|--ce-copy|--ce-roundtrip|--ce-reuse|--ce-bytes|--ce-wrap|--ce-pair|--ce-batch|--ce-batch-wrap|--ce-split|--ce-cross|--ce-edges|--ce-large|--ce-scatter|--ce-striped] [(--boot-id | --stage | --channels N) [PEER]]'
+[[ $EUID == 0 && $# -ge 3 && $# -le 7 && $1 == --idle-greeter ]] || die 'expected --idle-greeter BDF SHA256 [--hardware|--hardware-rom|--limits|--reset-falcon|--frts|--shutdown|--gsp|--vm|--ce-info|--pramin-read|--pramin|--ce-context|--ce-channel|--ce-bind|--ce-object|--ce-mapped|--ce-idle|--ce-copy|--ce-roundtrip|--ce-reuse|--ce-bytes|--ce-wrap|--ce-pair|--ce-batch|--ce-batch-wrap|--ce-split|--ce-cross|--ce-edges|--ce-large|--ce-scatter|--ce-striped|--ce-remap|--ce-rotate|--ce-tlb-wrap] [(--boot-id | --stage | --channels N) [PEER]]'
 bdf=$2
 hash=$3
 peer=
@@ -49,6 +49,9 @@ case ${1:-} in
     --ce-large) step=27 ;;
     --ce-scatter) step=28 ;;
     --ce-striped) step=29 ;;
+    --ce-remap) step=30 ;;
+    --ce-rotate) step=31 ;;
+    --ce-tlb-wrap) step=32 ;;
 esac
 if (( step )); then hardware=1; rom=1; shift; fi
 if [[ ${1:-} == --hardware-rom ]]; then hardware=1; rom=1; shift; fi

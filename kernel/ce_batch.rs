@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Multiple disjoint CE round trips per publication. Keep the mapping fixed
-//! for the lifetime of the channel. The last, short group leaves previously
+//! Multiple disjoint CE round trips per publication. Only the dedicated TLB
+//! tests replace a leaf. The last, short group leaves previously
 //! completed lanes resident and checks them again.
 use super::*;
+#[path = "ce_tlb.rs"]
+mod tlb;
 use stream::{Job, last_use, workload::Span};
 
 const STRIDE: usize = 32; // qwords per push
@@ -35,7 +37,7 @@ impl Series {
     // Same contiguous VA layout in both tests. Interleaving the backing
     // pages of different lanes forces a non-adjacent DMA page at every hop.
     fn slot(&self, lane: usize, page: usize) -> usize {
-        if self.step >= 28 {
+        if matches!(self.step, 28 | 29) {
             page * self.depth + lane
         } else {
             lane * self.width + page
@@ -66,7 +68,7 @@ impl Series {
         Some(())
     }
 
-    fn verify_tables(&self, m: &Header) -> Option<()> {
+    fn verify_tables(&self, m: &Header, group: usize) -> Option<()> {
         verify_levels(&m[..4], self.base.base)?;
         let sys = |p: usize, perm| (self.base.base + p as u64 * PAGE, Sys, perm, false);
         let stride = self.width + 1;
@@ -85,13 +87,14 @@ impl Series {
                     }
                     let segment = (x - 7).checked_div(stride)?;
                     let lane = segment / 3;
-                    let j = if self.step < 28 {
+                    let j = if !matches!(self.step, 28 | 29) {
                         lane * self.width + page
                     } else {
                         lane + page * self.depth
                     };
                     match segment % 3 {
                         0 => sys(SRC + j, ReadOnly),
+                        1 if self.step >= 30 && j == 0 => sys(tlb::active(group), ReadWrite),
                         1 => sys(SRC + self.capacity + j, ReadWrite),
                         _ => (self.base.vram + j as u64 * PAGE, Vram, ReadWrite, false),
                     }
@@ -129,6 +132,14 @@ impl Series {
         }
     }
 
+    fn output(&self, slot: usize, first: usize) -> usize {
+        if self.step >= 30 && slot == 0 {
+            tlb::active(first / 2) - SRC - self.capacity
+        } else {
+            slot
+        }
+    }
+
     fn prepare(&self, pages: &mut [Page], first: usize) -> Option<()> {
         let (p, data) = pages.split_first_chunk_mut::<3>()?;
         let (inputs, outputs) = data.split_at_mut_checked(self.capacity)?;
@@ -151,7 +162,7 @@ impl Series {
             for page in 0..self.width {
                 let slot = self.slot(lane, page);
                 let src = inputs.get_mut(slot)?;
-                let dst = outputs.get_mut(slot)?;
+                let dst = outputs.get_mut(self.output(slot, first))?;
                 let offset = page * WORDS;
                 if matches!(self.step, 27 | 29) {
                     for i in 0..WORDS {
@@ -171,11 +182,19 @@ impl Series {
         Some(())
     }
 
-    fn verify(&self, pages: &[Page], done: usize) -> Option<()> {
+    fn verify(&self, pages: &[Page], done: usize, pending: bool) -> Option<()> {
         let (m, data) = pages.split_first_chunk::<SRC>()?;
         let (inputs, outputs) = data.split_at_checked(self.capacity)?;
-        self.verify_tables(m)?;
-        let last = done.max(self.depth) - 1;
+        // A pending successor is checked after the targeted invalidation
+        // and before advancing PUT. Its releases must still be zero.
+        let last = if pending {
+            done + self.depth - 1
+        } else {
+            done.max(self.depth) - 1
+        };
+        let group = last / 2; // The remap profiles always have two lanes.
+        let completed = !pending && done != 0;
+        self.verify_tables(m, group)?;
         for (i, &raw) in m[RING].iter().enumerate() {
             let expected = match last_use(last, i, WORDS) {
                 Some(seq) => {
@@ -192,7 +211,31 @@ impl Series {
             return None;
         }
         let used = self.depth * self.width;
-        for page in inputs.get(used..)?.iter().chain(outputs.get(used..)?) {
+        if self.step >= 30 {
+            // Before the first swap the spare must be pristine. Later the
+            // inactive page must still contain the prior lane-0 result.
+            let retired = pages.get(tlb::active(group ^ 1))?;
+            if group == 0 {
+                if !empty(retired) {
+                    return None;
+                }
+            } else {
+                let seq = (group - 1) * 2;
+                let old = Job::with_span(&self.base, seq, self.span(seq)?);
+                if retired
+                    .iter()
+                    .enumerate()
+                    .any(|(i, &word)| u64::from_le(word) != old.source(i))
+                {
+                    return None;
+                }
+            }
+        }
+        for page in inputs
+            .get(used..)?
+            .iter()
+            .chain(outputs.get(used..self.capacity)?)
+        {
             if !empty(page) {
                 return None;
             }
@@ -201,7 +244,7 @@ impl Series {
             let seq = last_use(last, lane, self.depth)?;
             let job = Job::with_span(&self.base, seq, self.span(seq)?);
             let tag = job.probe.tag;
-            let releases = if done == 0 {
+            let releases = if !completed {
                 [0, 0]
             } else {
                 [u64::from(tag).to_le(), u64::from(!tag).to_le()]
@@ -220,10 +263,10 @@ impl Series {
             for page in 0..self.width {
                 let slot = self.slot(lane, page);
                 let src = inputs.get(slot)?;
-                let dst = outputs.get(slot)?;
+                let dst = outputs.get(self.output(slot, seq))?;
                 let start = page * WORDS;
                 if matches!(self.step, 27 | 29) {
-                    let flip = if done == 0 { u64::MAX } else { 0 };
+                    let flip = if !completed { u64::MAX } else { 0 };
                     for i in 0..WORDS {
                         let word = job.source(start + i).to_le();
                         if src[i] != word || dst[i] != (word ^ flip) {
@@ -233,7 +276,7 @@ impl Series {
                 } else {
                     for i in 0..WORDS {
                         if u64::from_le(src[i]) != job.source(start + i)
-                            || u64::from_le(dst[i]) != job.destination(start + i, done != 0)
+                            || u64::from_le(dst[i]) != job.destination(start + i, completed)
                         {
                             return None;
                         }
@@ -277,6 +320,8 @@ impl Series {
 
 /// 1 builds before SET, 0 verifies before first PUT, 2 retires a group
 /// and prepares its successor, 3 checks the final state without mutation.
+/// 4 checks the next image after the C owner has switched the leaf and
+/// confirmed invalidation. The Rust side never writes a live PTE.
 ///
 /// # Safety
 /// Caller owns one coherent image, with no pending GPU writes. Mode 2
@@ -299,7 +344,7 @@ pub unsafe extern "C" fn gcl_ce_batch(
 ) -> i32 {
     let width: usize = match (step, jobs, depth) {
         (21, 2, 2) | (22, 16, 8) | (23, 1040, 8) | (24, 1040, 7) => 1,
-        (25, 2, 2) | (26, 16, 4) => 2,
+        (25, 2, 2) | (26, 16, 4) | (30, 4, 2) | (31, 16, 2) | (32, 1040, 2) => 2,
         (27 | 29, 128, 4) | (28, 1040, 3) => 16,
         _ => return -22,
     };
@@ -309,11 +354,12 @@ pub unsafe extern "C" fn gcl_ce_batch(
         depth as usize * width
     };
     let size = depth as usize * width * PAGE as usize;
+    let pending = mode == 4 && step >= 30 && done > 0 && done < jobs;
     if depth == 0
-        || len != (SRC + 2 * capacity) * PAGE as usize
+        || len != (SRC + 2 * capacity + usize::from(step >= 30)) * PAGE as usize
         || done > jobs
         || !(done == jobs || done.checked_rem(depth) == Some(0))
-        || !matches!((mode, done), (0 | 1, 0) | (2, 1..)) && !(mode == 3 && done == jobs)
+        || !(matches!((mode, done), (0 | 1, 0) | (2, 1..)) || mode == 3 && done == jobs || pending)
         || invalid_mapping(mem, LEN, mask, dma)
         || mem.addr().checked_add(len).is_none()
         || dma.checked_add(len as u64 - 1).is_none_or(|end| end > mask)
@@ -357,7 +403,7 @@ pub unsafe extern "C" fn gcl_ce_batch(
     }
     // SAFETY: the owner has synchronized the entire image.
     let m = unsafe { core::slice::from_raw_parts(mem.cast::<Page>(), count) };
-    if s.verify(m, done).is_none() {
+    if s.verify(m, done, pending).is_none() {
         return -84;
     }
     if mode != 2 {

@@ -14,6 +14,7 @@ Step 17 requires two fenced transfers, readback and restoration of 4 KiB.
 Steps 18..20 verify reuse, variable byte counts and two GPFIFO wraps.
 Steps 21..24 batch those streams and check the final partial group.
 Steps 25..29 check multi-page spans, boundary crossings and striped mappings.
+Steps 30..32 verify SYS TLB invalidation after remaps and an unpublished GR tree.
 """
 import argparse
 import hashlib
@@ -43,7 +44,8 @@ OP_EVENTS = (
     (7, "GCL_CE_INFO"), (7, "GCL_CE_VRAM"), (8, "GCL_PRAMIN"),
     (10, "GCL_CE_CONTEXT"), (11, "GCL_CE_CHANNEL"), (12, "GCL_CE_BIND"),
     (14, "GCL_CE_IMAGE"), (17, "GCL_CE_TRANSFER"), (18, "GCL_CE_STREAM"),
-    (21, "GCL_CE_BATCH"), (25, "GCL_CE_SPAN"), (6, "GCL_ROOT_ACK"), (6, "GCL_VM"),
+    (21, "GCL_CE_BATCH"), (25, "GCL_CE_SPAN"), (30, "GCL_CE_TLB"),
+    (30, "GCL_GR_STAGE"), (6, "GCL_ROOT_ACK"), (6, "GCL_VM"),
 )
 OP_RECORD = re.compile(r"\b(?:" + "|".join(tag for _, tag in OP_EVENTS) + r")\b")
 
@@ -71,6 +73,9 @@ STREAMS = {
     27: Stream(128, 4, 16, 8388608, 65536, 65536),
     28: Stream(1040, 3, 16, 21632000, 4097, 65536, 1),
     29: Stream(128, 4, 16, 8388608, 65536, 65536, 1),
+    30: Stream(4, 2, 2, 32768, 8192, 8192),
+    31: Stream(16, 2, 2, 131072, 8192, 8192),
+    32: Stream(1040, 2, 2, 8519680, 8192, 8192),
 }
 
 
@@ -160,7 +165,7 @@ def engine_report(row, addr, report):
     channels, _, rom, falcon = report
     require(channels and falcon, f"{addr} engine run without channels or Falcon images")
     _, _, stride = falcon
-    step = int(field(row, "step", "[1-9]|[12][0-9]"))
+    step = int(field(row, "step", "[1-9]|[12][0-9]|3[0-2]"))
     frts = int(step >= 3)
     imem = int(field(rom, "imem", r"\d+"))
     sizes = [("gsp_imem", imem), ("gsp_dmem", stride - imem)]
@@ -312,6 +317,16 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
                 "wrong CE batch depth, kick count, split count or tail")
     if step >= 25:
         validate_span(one(rows, "GCL_CE_SPAN ", ""), step)
+    if step >= 30:
+        # Alternate mappings only between completed groups.
+        swaps = groups - 1
+        require(one(rows, "GCL_CE_TLB ", "") ==
+                (f"GCL_CE_TLB swaps={swaps} issued={swaps} ack={swaps} retired={swaps} "
+                 f"active={swaps%2} scope=sys rc=0"), "incomplete SYS TLB invalidation or retirement")
+        # The private GR tree contributes no mappings to the live CE root.
+        require(one(rows, "GCL_GR_STAGE ", "") ==
+                "GCL_GR_STAGE pages=13 mapped=8 text=512 words=1024 checked=53248 "
+                "published=0 submitted=0 rc=0", "invalid GR staging or unexpected publication")
     if step >= 6:
         # The live R535 path additionally requires complete echoed controls.
         require(one(rows, "GCL_ROOT_ACK ", "") ==
@@ -597,7 +612,8 @@ def add_mode_args(parser):
              "ce-context", "ce-channel", "ce-bind", "ce-object", "ce-mapped", "ce-idle", "ce-copy",
              "ce-roundtrip", "ce-reuse", "ce-bytes", "ce-wrap",
              "ce-pair", "ce-batch", "ce-batch-wrap", "ce-split",
-             "ce-cross", "ce-edges", "ce-large", "ce-scatter", "ce-striped")
+             "ce-cross", "ce-edges", "ce-large", "ce-scatter", "ce-striped",
+             "ce-remap", "ce-rotate", "ce-tlb-wrap")
     for step, name in enumerate(names, 3):
         modes.add_argument("--" + name, dest="step", action="store_const", const=step)
 
@@ -628,10 +644,10 @@ def main():
                   f"ce_object={int(step>=13)} ce_mapped={int(step>=14)} ce_idle={int(step==15)} "
                   f"ce_copy={int(step>=16)} ce_roundtrip={int(step>=17)} "
                   f"ce_reuse={int(step>=18)} ce_bytes={int(step in (19,20,22,23,24,26,28))} "
-                  f"ce_wrap={int(step in (20,23,24,28))} ce_pair={int(step==21)} "
-                  f"ce_batch={int(step>=21)} ce_batch_wrap={int(step in (23,24,28))} "
+                  f"ce_wrap={int(step in (20,23,24,28,32))} ce_pair={int(step==21)} "
+                  f"ce_batch={int(step>=21)} ce_batch_wrap={int(step in (23,24,28,32))} "
                   f"ce_split={int(step in (24,28))} ce_span={int(step>=25)} "
-                  f"ce_striped={int(step in (28,29))} "
+                  f"ce_striped={int(step in (28,29))} ce_tlb={int(step>=30)} gr_stage={int(step>=30)} "
                   f"negative={controls}")
         except ValueError as err:
             raise ValueError(f"{path}: {err}") from err

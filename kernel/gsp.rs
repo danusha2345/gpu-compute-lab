@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! R535.113.01 swapped-RX rings. One serialized owner per endpoint.
 #[path = "gsp_cold.rs"]
-mod cold;
+pub(crate) mod cold;
 #[path = "gsp_static.rs"]
 mod info;
 #[cfg(not(gcl_hardware))]
@@ -16,9 +16,9 @@ mod registry;
 #[path = "gsp_sequencer.rs"]
 mod sequencer;
 #[path = "gsp_startup.rs"]
-mod startup;
+pub(crate) mod startup;
 #[path = "gsp_system.rs"]
-mod system;
+pub(crate) mod system;
 use startup::{BootEvent, RUN_SEQUENCE, Startup, line};
 #[cfg(test)]
 #[path = "gsp_tests.rs"]

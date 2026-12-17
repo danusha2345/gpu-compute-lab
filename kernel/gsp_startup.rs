@@ -17,6 +17,15 @@ pub(crate) trait Loader: Transport {
     fn launch(&mut self, low: u32, high: u32) -> Result<()>;
 }
 
+/// A stopped stage whose RPCs were published to CPU-private memory.
+/// owner() identifies the LibOS CPU base. Hold the stage lock throughout
+/// launch_prepared, including the DMA barrier and handoff in Loader::launch.
+/// The returned platform is the staged snapshot, platform() reads it anew.
+#[cfg(any(test, gcl_hardware))]
+pub(crate) trait PreparedLoader: Loader {
+    fn prepared(&self) -> Result<super::cold::PreparedPrefix<'_>>;
+}
+
 #[derive(Default)]
 pub(super) struct Startup {
     pub(super) owner: Option<usize>,
@@ -116,6 +125,53 @@ impl Session {
     ) -> Result<()> {
         self.check_owner(io)?;
         self.host.check(io)?;
+        self.launch_with(io, epoch, metadata, now, deadline, |s, io| {
+            s.preload(io, scratch, |io| io.platform())
+        })
+    }
+
+    /// Adopt the exact host prefix built by gcl_gsp_host_prefix(build=1).
+    /// No queue write, publish or acknowledgement is permitted here.
+    #[cfg(any(test, gcl_hardware))]
+    pub(crate) fn launch_prepared(
+        &mut self,
+        io: &mut impl PreparedLoader,
+        scratch: &mut [u8],
+        epoch: u64,
+        metadata: u64,
+        now: u64,
+        deadline: u64,
+    ) -> Result<()> {
+        self.check_owner(io)?;
+        if let Some(code) = self.host.fault {
+            return Err(code);
+        }
+        self.launch_with(io, epoch, metadata, now, deadline, |s, io| {
+            s.check_cold(io, 2)?;
+            let platform = io.platform()?;
+            let staged = io.prepared()?;
+            if staged.platform != platform {
+                return Err(STALE);
+            }
+            staged.verify(io.owner(), scratch)?;
+            if io.platform()? != platform {
+                return Err(STALE);
+            }
+            s.check_cold(io, 2)?;
+            s.adopt_prefix(platform);
+            Ok(())
+        })
+    }
+
+    fn launch_with<T: Loader>(
+        &mut self,
+        io: &mut T,
+        epoch: u64,
+        metadata: u64,
+        now: u64,
+        deadline: u64,
+        prepare: impl FnOnce(&mut Self, &mut T) -> Result<()>,
+    ) -> Result<()> {
         if self.startup.deadline.is_some() {
             return Err(-16);
         }
@@ -128,7 +184,7 @@ impl Session {
         self.startup.owner = Some(io.owner());
         self.startup.epoch = epoch;
         self.startup.deadline = Some(deadline);
-        if let Err(code) = self.preload(io, scratch, |io| io.platform()) {
+        if let Err(code) = prepare(self, io) {
             return self.host.stop(code);
         }
         if let Err(code) = io.launch(metadata as u32, (metadata >> 32) as u32) {

@@ -9,6 +9,8 @@ use registry::{Entry, Value};
 
 #[path = "gsp_host.rs"]
 mod host;
+#[cfg(test)]
+pub(super) use host::gcl_gsp_host_prefix;
 
 pub(super) const SYSTEM: u32 = 72;
 pub(super) const REGISTRY: u32 = 73;
@@ -28,6 +30,18 @@ pub(crate) struct Platform {
     pub system: system::System,
     pub fb: u64,
     pub first_reserved: u64,
+}
+
+impl Platform {
+    fn check_limits(self) -> Result<()> {
+        if self.first_reserved == 0
+            || self.first_reserved >= self.fb
+            || !(self.fb | self.first_reserved).is_multiple_of(PAGE as u64)
+        {
+            return Err(-22);
+        }
+        Ok(())
+    }
 }
 
 // Shared encoder only. Nothing here advances the queue or sends a reply.
@@ -64,13 +78,72 @@ fn check_pair(first: &[u8; PAGE], second: &[u8; PAGE], params: system::System) -
     Ok(())
 }
 
+// Shared by the CPU-only verifier and the final handoff. Recheck all LibOS
+// arguments, logs, page entries, queue cursors, unused slots and RPC padding.
+fn check_image(
+    image: &[u8],
+    dma: u64,
+    mask: u64,
+    head: u32,
+    sys: system::System,
+    encoded: &[u8],
+) -> Result<()> {
+    let (a, b) = libos::prefix_slots(image, dma, mask, head).ok_or(BAD)?;
+    check_pair(a, b, sys)?;
+    if image[REQUESTS] != encoded[..2 * PAGE] {
+        return Err(BAD);
+    }
+    Ok(())
+}
+
+/// Private allocation and original platform retained by the stage owner.
+/// Only valid while the host holds the allocation and DMA is stopped.
+#[cfg(any(test, gcl_hardware))]
+pub(crate) struct PreparedPrefix<'a> {
+    pub image: &'a [u8],
+    pub dma: u64,
+    pub mask: u64,
+    pub platform: Platform,
+}
+
+#[cfg(any(test, gcl_hardware))]
+impl PreparedPrefix<'_> {
+    pub(super) fn verify(&self, owner: usize, scratch: &mut [u8]) -> Result<()> {
+        if self.image.as_ptr().addr() != owner {
+            return Err(-116);
+        }
+        check_mapping(owner, self.mask)?;
+        self.platform.check_limits()?;
+        let sys = self.platform.system;
+        encode_pair(scratch, sys)?;
+        check_image(self.image, self.dma, self.mask, 2, sys, scratch)
+    }
+}
+
+fn check_mapping(addr: usize, mask: u64) -> Result<()> {
+    if !addr.is_multiple_of(4) || !mask.wrapping_add(1).is_power_of_two() || mask >= (1 << 47) {
+        return Err(-22);
+    }
+    Ok(())
+}
+
 impl Session {
-    fn empty_cmd(&mut self, io: &impl Transport) -> Result<()> {
+    // Both paths start with a fresh local session. Only the staged producer
+    // cursor can differ between a new and a prepared image.
+    pub(super) fn check_cold(&self, io: &impl Transport, head: u32) -> Result<()> {
         self.check_owner(io)?;
-        self.host.check(io)?;
-        if self.host.head != 0
+        if self.platform.is_some()
+            || self.ready
+            || self.pending.is_some()
+            || self.info.is_some()
+            || self.host.head != 0
             || self.host.tail != 0
+            || self.host.seen_head != 0
+            || self.host.seen_tail != 0
             || self.host.tx_seq != 0
+            || self.host.rx_seq != 0
+            || io.load(CMD + WRITE) != head
+            || io.load(CMD + READ) != 0
             || io.load(MSG + WRITE) != 0
             || io.load(MSG + READ) != 0
             || !super::startup::geometry(io, CMD)
@@ -80,30 +153,30 @@ impl Session {
         Ok(())
     }
 
+    pub(super) fn adopt_prefix(&mut self, platform: Platform) {
+        self.platform = Some(platform);
+        self.host.head = 2;
+        self.host.tx_seq = 2;
+    }
+
     pub(super) fn preload<T: Transport>(
         &mut self,
         io: &mut T,
         scratch: &mut [u8],
         snapshot: impl Fn(&T) -> Result<Platform>,
     ) -> Result<()> {
-        self.empty_cmd(io)?;
+        self.host.check(io)?;
+        self.check_cold(io, 0)?;
         let platform = snapshot(io)?;
-        if platform.first_reserved == 0
-            || platform.first_reserved >= platform.fb
-            || !(platform.fb | platform.first_reserved).is_multiple_of(PAGE as u64)
-        {
-            return Err(-22);
-        }
+        platform.check_limits()?;
         let (first, second) = encode_pair(scratch, platform.system)?;
         io.page(CMD + PAGE, first, true)?;
         io.page(CMD + 2 * PAGE, second, true)?;
         if snapshot(io)? != platform {
             return Err(-116);
         }
-        self.empty_cmd(io)?;
-        self.platform = Some(platform);
-        self.host.head = 2;
-        self.host.tx_seq = 2;
+        self.check_cold(io, 0)?;
+        self.adopt_prefix(platform);
         // A single release store makes the complete prefix visible.
         io.publish(CMD + WRITE, 2);
         Ok(())
@@ -174,12 +247,7 @@ impl Draft {
         };
         let work = unsafe { core::slice::from_raw_parts_mut(scratch, SCRATCH) };
         if let Some((fb, first_reserved)) = limits {
-            if !mem.addr().is_multiple_of(4)
-                || !mask.wrapping_add(1).is_power_of_two()
-                || mask >= (1 << 47)
-            {
-                return Err(-22);
-            }
+            check_mapping(mem.addr(), mask)?;
             if prepare {
                 // All buffers below are CPU-private until the PCI owner performs
                 // the later DMA barrier and a separate hardware handoff.
@@ -216,12 +284,7 @@ impl Draft {
         // can access the image during either call.
         let image = unsafe { core::slice::from_raw_parts(mem, len) };
         let head = if limits.is_some() { 2 } else { 0 };
-        let (a, b) = libos::prefix_slots(image, dma, mask, head).ok_or(BAD)?;
-        check_pair(a, b, sys)?;
-        if image[REQUESTS] != work[..2 * PAGE] {
-            return Err(BAD);
-        }
-        Ok(())
+        check_image(image, dma, mask, head, sys, work)
     }
 }
 

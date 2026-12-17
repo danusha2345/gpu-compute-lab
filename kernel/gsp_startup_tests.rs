@@ -1,6 +1,222 @@
 // SPDX-License-Identifier: GPL-2.0-only
 use super::*;
 
+mod prepared {
+    use super::*;
+    use startup::{Loader, PreparedLoader};
+
+    const DMA: u64 = 0x2000_0000;
+    const MASK: u64 = u32::MAX as u64;
+
+    struct Stage {
+        io: Memory,
+        saved: cold::Platform,
+        dma: u64,
+        mask: u64,
+        other_owner: bool,
+        launches: usize,
+    }
+
+    impl Stage {
+        fn new() -> Self {
+            let mut io = Memory::new();
+            // Memory normally emulates a peer with a populated RX header.
+            // At this boundary only the producer has touched the image.
+            io.data[MSG..].fill(0);
+            let saved = io.platform().unwrap();
+            let p = saved.system;
+            let params = [p.bar0, p.bar1, p.bar3, u64::from(p.bdf), p.max_user_va];
+            let mut scratch = vec![0; 3 * PAGE];
+            for build in [1, 0] {
+                // SAFETY: fresh, disjoint, CPU-owned allocations.
+                let rc = unsafe {
+                    cold::gcl_gsp_host_prefix(
+                        io.data.as_mut_ptr(),
+                        io.data.len(),
+                        DMA,
+                        MASK,
+                        params.as_ptr(),
+                        scratch.as_mut_ptr(),
+                        scratch.len(),
+                        saved.fb,
+                        saved.first_reserved,
+                        build,
+                    )
+                };
+                assert_eq!(rc, 0);
+            }
+            Self {
+                io,
+                saved,
+                dma: DMA,
+                mask: MASK,
+                other_owner: false,
+                launches: 0,
+            }
+        }
+    }
+
+    impl Transport for Stage {
+        fn owner(&self) -> usize {
+            self.io.owner() ^ usize::from(self.other_owner)
+        }
+        fn load(&self, off: usize) -> u32 {
+            self.io.load(off)
+        }
+        fn publish(&mut self, _: usize, _: u32) {
+            panic!("prefix already published");
+        }
+        fn page(&mut self, _: usize, _: &mut [u8; PAGE], _: bool) -> Result<()> {
+            panic!("handoff must use the private mapping");
+        }
+    }
+
+    impl Loader for Stage {
+        fn record(&mut self, _: info::Info, _: crate::vram_lab::Report) {
+            unreachable!()
+        }
+        fn platform(&self) -> Result<cold::Platform> {
+            self.io.platform()
+        }
+        fn launch(&mut self, low: u32, high: u32) -> Result<()> {
+            self.launches += 1;
+            self.io.launch(low, high)
+        }
+    }
+
+    impl PreparedLoader for Stage {
+        fn prepared(&self) -> Result<cold::PreparedPrefix<'_>> {
+            Ok(cold::PreparedPrefix {
+                image: &self.io.data,
+                dma: self.dma,
+                mask: self.mask,
+                platform: self.saved,
+            })
+        }
+    }
+
+    #[test]
+    fn prepared_prefix_launches_once_and_continues_at_sequence_two() {
+        let mut stage = Stage::new();
+        let image = stage.io.data.clone();
+        let mut work = vec![0xa5; 3 * PAGE];
+        let mut s = Session::default();
+        s.launch_prepared(&mut stage, &mut work, 42, META, 1, 10)
+            .unwrap();
+        assert_eq!(stage.io.data, image);
+        assert_eq!(stage.io.mailbox, Some((0x5060_7000, 0x1020_3040)));
+        assert_eq!(s.platform, Some(stage.saved));
+        assert_eq!(
+            s.launch_prepared(&mut stage, &mut work, 43, META, 2, 10),
+            Err(-16)
+        );
+        assert_eq!(s.launch(&mut stage, &mut work, 43, META, 2, 10), Err(-16));
+        assert_eq!(stage.launches, 1);
+        assert_eq!(s.next_boot(&mut stage, &mut work, 2), Err(AGAIN));
+        assert!(!s.ready);
+
+        let io = &mut stage.io;
+        io.data.copy_within(CMD..CMD + 32, MSG);
+        io.set(MSG + WRITE, 0);
+        let mut peer = Endpoint::<false>::default();
+        for expected in [72, 73] {
+            assert_eq!(peer.receive(io, &mut work).unwrap().function, expected);
+        }
+        peer.send(io, &mut work, INIT_DONE, 0, &[0; 4]).unwrap();
+        assert_eq!(s.next_boot(io, &mut work, 3), Ok(BootEvent::Ready));
+        s.call(io, &mut work, info::GET, &[0; info::BYTES], 4, 9)
+            .unwrap();
+        let p = peer.receive(io, &mut work).unwrap();
+        assert_eq!((p.function, p.sequence), (65, 2));
+    }
+
+    fn rejected(stage: &mut Stage, expected: i32) {
+        let before = stage.io.data.clone();
+        let mut s = Session::default();
+        let mut work = vec![0; 3 * PAGE];
+        for epoch in [42, 43] {
+            assert_eq!(
+                s.launch_prepared(stage, &mut work, epoch, META, 1, 10),
+                Err(expected)
+            );
+        }
+        assert_eq!(stage.launches, 0);
+        assert!(stage.io.mailbox.is_none() && s.platform.is_none() && !s.ready);
+        assert_eq!((s.host.head, s.host.tx_seq), (0, 0));
+        assert_eq!(stage.io.data, before);
+    }
+
+    #[test]
+    fn prepared_prefix_rechecks_both_queues_and_libos_before_mailbox() {
+        let mut stage = Stage::new();
+        stage.io.set(CMD + WRITE, 0);
+        rejected(&mut stage, BAD);
+        stage.io.set(CMD + WRITE, 2);
+        for offset in [
+            8,
+            CMD - PAGE,
+            CMD + 12,
+            CMD + WRITE,
+            CMD + READ,
+            CMD + PAGE + 88,
+            CMD + 2 * PAGE + 130,
+            CMD + 3 * PAGE,
+            MSG - 1,
+            MSG,
+            MSG + WRITE,
+            MSG + READ,
+            MSG + PAGE,
+            libos::BYTES - 1,
+        ] {
+            stage.io.data[offset] ^= 1;
+            rejected(&mut stage, BAD);
+            stage.io.data[offset] ^= 1;
+        }
+        // A valid checksum on a request for a different BDF is insufficient.
+        let mut sys = stage.saved.system;
+        sys.bdf ^= 0x100;
+        let mut payload = [0; system::BYTES];
+        assert!(system::encode(&mut payload, sys));
+        let first = &mut stage.io.data[CMD + PAGE..CMD + 2 * PAGE];
+        assert_eq!(packet::encode(first, 72, 0, &payload), Some(PAGE));
+        assert!(packet::decode(first).is_some());
+        rejected(&mut stage, BAD);
+    }
+
+    #[test]
+    fn prepared_prefix_rejects_stale_owner_platform_dma_and_loader_failure() {
+        let mut stage = Stage::new();
+        stage.other_owner = true;
+        rejected(&mut stage, -116);
+        stage.other_owner = false;
+        stage.saved.first_reserved -= PAGE as u64;
+        rejected(&mut stage, -116);
+        stage.saved = stage.io.platform().unwrap();
+        stage.dma += PAGE as u64;
+        rejected(&mut stage, BAD);
+        stage.dma = DMA;
+        stage.mask = u64::MAX;
+        rejected(&mut stage, -22);
+        stage.mask = MASK;
+        let mut work = vec![0; 3 * PAGE];
+        let mut s = Session::default();
+        assert_eq!(
+            s.launch_prepared(&mut stage, &mut work, 1, META, 2, 2),
+            Err(TIMEOUT)
+        );
+        assert_eq!(stage.launches, 0);
+        let mut s = Session::default();
+        for addr in [META ^ (1 << 32), META] {
+            assert_eq!(
+                s.launch_prepared(&mut stage, &mut work, 1, addr, 1, 2),
+                Err(-22)
+            );
+        }
+        assert_eq!(stage.launches, 1);
+        assert!(stage.io.mailbox.is_none());
+    }
+}
+
 fn launch(io: &mut Memory, epoch: u64) -> Session {
     let mut s = Session::default();
     s.launch(io, &mut vec![0; 3 * PAGE], epoch, META, 0, 1000)

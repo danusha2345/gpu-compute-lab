@@ -49,7 +49,7 @@ impl Args {
 
     // NV_CHANNEL_ALLOC_PARAMS, byte offsets. Called only after valid().
     // Keep padding, reserved fields, privilege and runqueue zero. The
-    // empty SYS root is already registered and has no mapping for RING_VA.
+    // registered SYS root must cover RING_VA before any SCHEDULE.
     fn word(&self, offset: usize) -> u32 {
         let [ramin, userd] = self.pages;
         match offset {

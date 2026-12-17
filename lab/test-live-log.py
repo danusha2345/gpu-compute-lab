@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline regressions for FRTS, shutdown, GSP, VM, PRAMIN and CE setup through a 4 KiB copy.
+"""Offline regressions for FRTS, shutdown, GSP, VM, PRAMIN and CE setup through a 4 KiB round trip.
 
 Without arguments, exercise synthetic service/kernel pairs only. To check a
 capture, supply --module gcl_pci.ko NAME.log [NAME.log ...] and optionally a mode.
@@ -44,7 +44,10 @@ IMAGE = {
         "put=0 get=0 fence=0 checked=0 rc=0",
     16: "GCL_CE_IMAGE pages=5 guards=6 root=1 scheduled=1 stopped=1 "
         "put=1 get=1 fence=1 checked=4096 rc=0",
+    17: "GCL_CE_IMAGE pages=6 guards=7 root=1 scheduled=1 stopped=1 "
+        "put=1 get=1 fence=1 checked=4096 rc=0",
 }
+TRANSFER = "GCL_CE_TRANSFER legs=2 fences=2 readback=4096 restored=4096 rc=0"
 
 
 def fixture(step, sec2):
@@ -100,8 +103,12 @@ Main processes terminated with: code=exited, status=0/SUCCESS
             info = ("count=10 engine=9 runlist=255 methods=65536" if sec2 else
                     "count=1 engine=0 runlist=0 methods=1")
             rows.append(f"GCL_CE_INFO {info} scheduled=0 rc=0")
-            rows.append("GCL_CE_VRAM pages=2 bytes=8192 free_before=8414822400 "
-                        f"free_held=8414814208 free_after=8414822400 pinned_busy=2 written={int(step>=9)} rc=0")
+            if step == 17:
+                rows.append("GCL_CE_VRAM pages=3 bytes=12288 free_before=8414822400 "
+                            "free_held=8414810112 free_after=8414822400 pinned_busy=3 written=1 rc=0")
+            else:
+                rows.append("GCL_CE_VRAM pages=2 bytes=8192 free_before=8414822400 "
+                            f"free_held=8414814208 free_after=8414822400 pinned_busy=2 written={int(step>=9)} rc=0")
         if step >= 8:
             rows.append(PRAMIN[min(step, 10)])
         if step >= 10:
@@ -110,19 +117,23 @@ Main processes terminated with: code=exited, status=0/SUCCESS
             if sec2:
                 rows.append("GCL_ALLOC_DIFF words=00000000,00000000,00000000,00000000 "
                             "status=0 flags=0 cid=0 sub=0 retained=0")
-            rows.append(CHANNEL.format(bound=int(step >= 12), scheduled=int(step in (15, 16))))
+            rows.append(CHANNEL.format(bound=int(step >= 12), scheduled=int(step in (15, 16, 17))))
         if step >= 12:
-            rows.append(BIND[13 if step in (14, 15) else step].format(engine=9 if sec2 else 0))
+            profile = {12: 12, 13: 13, 14: 13, 15: 13, 16: 16, 17: 16}[step]
+            rows.append(BIND[profile].format(engine=9 if sec2 else 0))
         if step >= 14:
             rows.append(IMAGE[step])
+        if step == 17:
+            rows.append(TRANSFER)
         if step >= 6:
-            rows.append(f"GCL_ROOT_ACK set_bytes=56 unset_bytes=32 mapped_pages={5 if step in IMAGE else 0}")
+            mapped = {14: 5, 15: 5, 16: 5, 17: 6}.get(step, 0)
+            rows.append(f"GCL_ROOT_ACK set_bytes=56 unset_bytes=32 mapped_pages={mapped}")
             rows.append("GCL_VM failed=0 sent=3ff ok=3ff checks=3 entries=4 flags=1 "
                         "rpc=0 rm=0 fn=0 len=0 seq=0,0 rc=0 post=0")
         # The second branch includes extra boot events and both accepted
         # private-result encodings from gsp_packet::wire_len_for.
         tx = {5: 4, 6: 14, 7: 16, 8: 16, 9: 16, 10: 16, 11: 18,
-              12: 19, 13: 21, 14: 21, 15: 23, 16: 23}[step]
+              12: 19, 13: 21, 14: 21, 15: 23, 16: 23, 17: 23}[step]
         n = tx + 4 * sec2
         private = "ffffffff" if sec2 else "0"
         rows += [
@@ -186,8 +197,10 @@ INVALID = {
                       "alloc_bytes=393 free_bytes=0 free_bytes=4 bound=2 scheduled=2 rc=-5",
     "GCL_CE_BIND": "engine=10 bind_bytes=0 bind_bytes=27 bind_bytes=29 object=2 "
                    "alloc_bytes=39 freed=2 free_bytes=4 submitted=2 rc=-5",
-    "GCL_CE_IMAGE": "pages=4 pages=6 guards=5 guards=7 root=0 scheduled=2 stopped=2 "
+    "GCL_CE_IMAGE": "pages=4 pages=7 guards=5 guards=8 root=0 scheduled=2 stopped=2 "
                     "put=2 get=2 fence=2 checked=4095 checked=4097 rc=-5",
+    "GCL_CE_TRANSFER": "legs=1 legs=3 fences=1 fences=3 readback=0 readback=4095 readback=4097 "
+                       "restored=0 restored=4095 restored=4097 rc=-5",
     "GCL_ROOT_ACK": "set_bytes=32 set_bytes=0 set_bytes=24 unset_bytes=56 unset_bytes=4 unset_bytes=24 mapped_pages=1",
     "GCL_VM": "failed=1 sent=3fe ok=1ff checks=2 entries=512 flags=0 rpc=1 rm=1 "
               "fn=76 len=32 seq=1,0 seq=0,1 rc=-5 post=-5",
@@ -212,7 +225,7 @@ def change(row, replacement):
 
 def check(service, kernel, digest, expected=None):
     cards, channels, pages, frts, step = validate(service, kernel, digest)
-    require(3 <= step <= 16 and (expected is None or step == expected), "wrong engine step")
+    require(3 <= step <= 17 and (expected is None or step == expected), "wrong engine step")
     require(frts == 1 and channels >= cards and pages == 9495*cards + 11*channels,
             "inconsistent release totals")
     count = stage["self_test"](service, kernel, digest)
@@ -232,7 +245,7 @@ def check(service, kernel, digest, expected=None):
         minimum = {"GCL_STOP": 4, "GCL_ROOT_ACK": 6, "GCL_VM": 6,
                    "GCL_CE_INFO": 7, "GCL_CE_VRAM": 7, "GCL_PRAMIN": 8,
                    "GCL_CE_CONTEXT": 10, "GCL_CE_CHANNEL": 11, "GCL_CE_BIND": 12,
-                   "GCL_CE_IMAGE": 14}.get(tag, 5)
+                   "GCL_CE_IMAGE": 14, "GCL_CE_TRANSFER": 17}.get(tag, 5)
         if step < minimum:
             continue
         i = next(i for i, s in enumerate(rows) if prefix + tag + " " in s)
@@ -248,7 +261,8 @@ def check(service, kernel, digest, expected=None):
         reject(rest + [line], f"{tag} late")
         count += 3
         if tag in ("GCL_VM", "GCL_CE_INFO", "GCL_CE_VRAM", "GCL_PRAMIN",
-                   "GCL_CE_CONTEXT", "GCL_CE_CHANNEL", "GCL_CE_BIND", "GCL_CE_IMAGE", "GCL_ROOT_ACK"):
+                   "GCL_CE_CONTEXT", "GCL_CE_CHANNEL", "GCL_CE_BIND", "GCL_CE_IMAGE",
+                   "GCL_CE_TRANSFER", "GCL_ROOT_ACK"):
             # Move one event just after its required successor, inside the
             # valid interval. Check field counts even when values agree.
             after = {"GCL_CE_INFO": "GCL_CE_VRAM",
@@ -257,22 +271,30 @@ def check(service, kernel, digest, expected=None):
                      "GCL_CE_CONTEXT": "GCL_CE_CHANNEL" if step >= 11 else "GCL_ROOT_ACK",
                      "GCL_CE_CHANNEL": "GCL_CE_BIND" if step >= 12 else "GCL_ROOT_ACK",
                      "GCL_CE_BIND": "GCL_CE_IMAGE" if step >= 14 else "GCL_ROOT_ACK",
-                     "GCL_CE_IMAGE": "GCL_ROOT_ACK",
+                     "GCL_CE_IMAGE": "GCL_CE_TRANSFER" if step == 17 else "GCL_ROOT_ACK",
+                     "GCL_CE_TRANSFER": "GCL_ROOT_ACK",
                      "GCL_ROOT_ACK": "GCL_VM", "GCL_VM": "GCL_LIVE"}[tag]
             j = next(j for j, s in enumerate(rest) if prefix + after + " " in s)
             reject(rest[:j+1] + [line] + rest[j+1:], f"{tag} after {after}")
             reject(rows[:i] + [line + " " + line.split()[-1]] + rows[i+1:], f"{tag} duplicate field")
             count += 2
         if tag == "GCL_CE_VRAM":
-            # Internally valid two-page accounting from a different map.
+            # Internally valid accounting from a different map.
             actual = int(stage["field"](line, "free_before", "[0-9]+"))
-            wrong = 8192 if actual != 8192 else 12288
+            held = 12288 if step == 17 else 8192
+            wrong = held if actual != held else held + 4096
             bad = change(change(change(line, f"free_before={wrong}"),
-                                f"free_held={wrong-8192}"), f"free_after={wrong}")
+                                f"free_held={wrong-held}"), f"free_after={wrong}")
             reject(rows[:i] + [bad] + rows[i+1:], "CE and MMU capacity mismatch")
             bad = change(line, f"written={int(step < 9)}")
             reject(rows[:i] + [bad] + rows[i+1:], "CE write flag for wrong step")
             count += 2
+            if step in (16, 17):
+                pins = 2 if step == 17 else 3
+                for value in (f"pages={pins}", f"bytes={4096*pins}", f"pinned_busy={pins}",
+                              f"free_held={actual-4096*pins}"):
+                    reject(rows[:i] + [change(line, value)] + rows[i+1:], f"wrong VRAM size {value}")
+                    count += 1
             if step == 7:
                 reject(rows[:i+1] + [prefix + PRAMIN[8]] + rows[i+1:], "PRAMIN during CE discovery")
                 count += 1
@@ -321,7 +343,7 @@ def check(service, kernel, digest, expected=None):
             reject(rows[:i] + [bad] + rows[i+1:], "engine differs from CE discovery")
             other = BIND[13 if step == 12 else 12].format(engine=engine)
             reject(rows[:i] + [prefix + other] + rows[i+1:], "object lifecycle for wrong step")
-            bad = change(line, f"submitted={int(step != 16)}")
+            bad = change(line, f"submitted={int(step < 16)}")
             reject(rows[:i] + [bad] + rows[i+1:], "wrong CE submission flag")
             count += 3
             for value in other.split()[3:7]:
@@ -331,6 +353,12 @@ def check(service, kernel, digest, expected=None):
                 reject(rows[:i+1] + [prefix + IMAGE[14]] + rows[i+1:], "image during object allocation")
                 count += 1
         if tag == "GCL_CE_IMAGE":
+            if step == 16:
+                reject(rows[:i+1] + [prefix + TRANSFER] + rows[i+1:], "round trip during one-way copy")
+                count += 1
+            for value in (("pages=5", "guards=6") if step == 17 else ("pages=6", "guards=7")):
+                reject(rows[:i] + [change(line, value)] + rows[i+1:], f"wrong image size {value}")
+                count += 1
             # A complete event for a different mode must be rejected, as
             # must a partial copy or a channel left running after scheduling.
             for other_step, image in IMAGE.items():
@@ -344,9 +372,11 @@ def check(service, kernel, digest, expected=None):
                 reject(rows[:i] + [wrong] + rows[i+1:], f"inconsistent image {key}")
                 count += 1
         if tag == "GCL_ROOT_ACK":
-            bad = change(line, f"mapped_pages={0 if step >= 14 else 5}")
-            reject(rows[:i] + [bad] + rows[i+1:], "wrong number of GPU mappings")
-            count += 1
+            for pages in (0, 5, 6):
+                if f"mapped_pages={pages}" not in line:
+                    bad = change(line, f"mapped_pages={pages}")
+                    reject(rows[:i] + [bad] + rows[i+1:], "wrong number of GPU mappings")
+                    count += 1
         if tag == "GCL_LIVE":
             event = line.split(prefix)[-1]
             live_fields(event, step)
@@ -356,7 +386,7 @@ def check(service, kernel, digest, expected=None):
             reject(rows[:i] + [short] + rows[i+1:], "short RX with consistent sequence")
             count += 1
             if step >= 11:
-                previous = {11: 16, 12: 18, 13: 19, 14: 19, 15: 21, 16: 21}[step]
+                previous = {11: 16, 12: 18, 13: 19, 14: 19, 15: 21, 16: 21, 17: 21}[step]
                 cmd = f"cmd={previous},{previous}"
                 short = change(line, f"tx={previous}")
                 for bad in (short, change(line, cmd), change(short, cmd)):
@@ -384,7 +414,7 @@ def main():
     if bool(args.module) != bool(args.logs):
         parser.error("--module and at least one service log must be supplied together")
     if not args.logs:
-        for step in (args.step,) if args.step else range(3, 17):
+        for step in (args.step,) if args.step else range(3, 18):
             for sec2 in (0,) if step == 3 else (0, 1):
                 _, count, extra = check(*fixture(step, sec2), expected=step)
                 print(f"PASS synthetic step={step} unload_sec2={sec2} negative={count} extra={extra}")

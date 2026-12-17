@@ -75,7 +75,7 @@ impl<P: Port> Bus<'_, P> {
                     EngineOp::Free => {
                         let ready = match tx.root[2] {
                             7 | 8 => seq == 13,
-                            9 | 10 => seq == 15 && tx.trace[59] == 1,
+                            9..=11 => seq == 15 && tx.trace[59] == 1,
                             _ => false,
                         };
                         ready && tx.trace[53] == 1 && tx.trace[55] == 0
@@ -92,11 +92,11 @@ impl<P: Port> Bus<'_, P> {
                 method,
             } => {
                 let valid = match (tx.root[2], free) {
-                    (5..=10, false) => seq == 10,
+                    (5..=11, false) => seq == 10,
                     (5, true) => seq == 11,
                     (6, true) => seq == 12 && tx.trace[51] == 1,
                     (7 | 8, true) => seq == 14 && tx.trace[55] == 1,
-                    (9 | 10, true) => seq == 16 && tx.trace[55] == 1 && tx.trace[59] == 1,
+                    (9..=11, true) => seq == 16 && tx.trace[55] == 1 && tx.trace[59] == 1,
                     _ => false,
                 };
                 if !valid
@@ -331,7 +331,7 @@ impl<P: Port> Bus<'_, P> {
                 Engine(EngineOp::Free),
                 free,
             ],
-            9 | 10 => &[
+            9..=11 => &[
                 alloc,
                 Engine(EngineOp::Bind),
                 Engine(EngineOp::Create),
@@ -360,7 +360,7 @@ impl<P: Port> Bus<'_, P> {
                 return Finish::Retire(e);
             }
             if matches!(op, Engine(EngineOp::Enable)) {
-                probe = status(self.port.ce_run(tx.trace[15], tx.root[2] == 10));
+                probe = status(self.port.ce_run(tx.trace[15], tx.root[2] >= 10));
             } else if matches!(op, Engine(EngineOp::Disable))
                 && let Err(e) = probe
             {
@@ -371,6 +371,13 @@ impl<P: Port> Bus<'_, P> {
         }
 
         tx.trace[42] = 0;
+        if tx.root[2] == 11
+            && let Err(e) = status(self.port.ce_restore())
+        {
+            tx.trace[0] = 22;
+            tx.trace[41] = e as u32;
+            return Finish::Reclaim(Err(e));
+        }
         Finish::Reclaim(Ok(()))
     }
 
@@ -387,7 +394,7 @@ impl<P: Port> Bus<'_, P> {
         if root == [0; 3] {
             return Ok(());
         } // Step 5 does not request a VM.
-        if root[2] > 10
+        if root[2] > 11
             || root[1] != u64::from(ENTRIES)
             || root[0] == 0
             || !root[0].is_multiple_of(4096)
@@ -422,14 +429,81 @@ impl<P: Port> Bus<'_, P> {
                 }
             }
         }
+        // Pin before SET and hold the arena through channel teardown and
+        // directory revocation. The region snapshot never aliases the GSP
+        // session, which continues handling asynchronous messages.
+        let result = if root[2] < 2 {
+            self.resources(s, &mut tx, saved, None)
+        } else {
+            let regions = s.regions;
+            let ranges = regions
+                .get(..s.info.as_ref().ok_or(BAD)?.usable)
+                .ok_or(BAD)?;
+            let device = self.args[3].checked_add(1).ok_or(BAD)?;
+            let epoch = self.args[10];
+            let cutoff = self.args[6];
+            let mut probe = |a, b, data| {
+                if let Some(pa) = data
+                    && let Err(e) = status(self.port.ce_data(pa))
+                {
+                    return Finish::Reclaim(Err(e));
+                }
+                let rc = self.resources(s, &mut tx, saved, Some([a, b]));
+                // A missing ACK for SET or UNSET is not permission to
+                // recycle backing, even if the transfer itself succeeded.
+                if tx.trace[42] != 0
+                    || (tx.trace[1] & 16 != 0 && !tx.set_denied && tx.trace[2] & 32 == 0)
+                {
+                    Finish::Retire(rc.err().unwrap_or(BAD))
+                } else {
+                    Finish::Reclaim(rc)
+                }
+            };
+            let placement = if root[2] == 11 {
+                crate::ce_vram::with_data(device, epoch, epoch, cutoff, ranges, |a, b, c| {
+                    probe(a, b, Some(c))
+                })
+            } else {
+                crate::ce_vram::with_lease(device, epoch, epoch, cutoff, ranges, |a, b| {
+                    probe(a, b, None)
+                })
+            };
+            match placement {
+                Ok(words) => {
+                    tx.trace[21..25].copy_from_slice(&words);
+                    Ok(())
+                }
+                Err(e) => {
+                    if tx.trace[0] == 0 {
+                        tx.trace[0] = 13;
+                    }
+                    tx.trace[12] = e as u32;
+                    tx.trace[20] = e as u32;
+                    Err(e)
+                }
+            }
+        };
+        self.port.vm_record(&tx.trace);
+        result
+    }
+
+    #[inline(never)]
+    fn resources(
+        &mut self,
+        s: &mut Session,
+        tx: &mut Transaction<'_>,
+        saved: &mut [u8],
+        pages: Option<[u64; 2]>,
+    ) -> Result<()> {
+        let root = tx.root;
         let mut result = Ok(());
         for op in CREATE {
             let check = if op == Set {
-                self.check_root(&mut tx)
+                self.check_root(tx)
             } else {
                 Ok(())
             };
-            if let Err(e) = check.and_then(|_| self.vm_call(s, &mut tx, Resource(op))) {
+            if let Err(e) = check.and_then(|_| self.vm_call(s, tx, Resource(op))) {
                 self.failure(&mut tx.trace, op, e);
                 result = Err(e);
                 break;
@@ -437,77 +511,66 @@ impl<P: Port> Bus<'_, P> {
         }
 
         if root[2] >= 1 && result.is_ok() {
-            // The allocator owns an immutable snapshot, separate from the
-            // mutable session that must keep processing firmware events.
-            let regions = s.regions;
-            let usable = s.info.as_ref().map(|cfg| cfg.usable);
-            let placement = usable
-                .and_then(|n| regions.get(..n))
-                .ok_or(BAD)
-                .and_then(|ranges| {
+            let epoch = self.args[10];
+            let placement = (|| {
+                if root[2] == 1 {
                     let device = self.args[3].checked_add(1).ok_or(BAD)?;
-                    let epoch = self.args[10];
-                    let cutoff = self.args[6];
-                    if root[2] == 1 {
-                        return crate::ce_vram::reserve(device, epoch, epoch, cutoff, ranges);
-                    }
-                    if s.pending.is_some()
-                        || s.host.fault.is_some()
-                        || tx.trace[2] != 0x1f
-                        || tx.trace[18] != 56
-                    {
-                        return Err(BAD);
-                    }
-                    use super::pramin::Target;
-                    let target = match root[2] {
-                        2 => Target::Read,
-                        3 => Target::Patterns,
-                        4..=10 => Target::Context {
-                            root: root[0],
-                            methods: tx.trace[16],
-                        },
-                        _ => return Err(BAD),
-                    };
-                    let mut report = [0; 12];
-                    let result =
-                        crate::ce_vram::with_lease(device, epoch, epoch, cutoff, ranges, |a, b| {
-                            let rc = super::pramin::probe(
-                                self,
-                                |bus| {
-                                    if root[2] >= 5 {
-                                        bus.channel_cycle(s, &mut tx, [a, b])
-                                    } else {
-                                        Finish::Reclaim(Ok(()))
-                                    }
-                                },
-                                [a, b],
-                                target,
-                                epoch,
-                                saved,
-                                &mut report,
-                            );
-                            if tx.trace[42] != 0 {
-                                Finish::Retire(rc.err().unwrap_or(BAD))
-                            } else {
-                                Finish::Reclaim(rc)
-                            }
-                        });
-                    if let Err(e) = result {
-                        report[7] = e as u32;
-                    }
-                    tx.trace[25..37].copy_from_slice(&report);
-                    result
-                });
-            match placement {
-                Ok(words) => tx.trace[21..25].copy_from_slice(&words),
-                Err(e) => {
-                    if tx.trace[0] == 0 {
-                        tx.trace[0] = 13;
-                    }
-                    tx.trace[12] = e as u32;
-                    tx.trace[20] = e as u32;
-                    result = Err(e);
+                    let ranges = s
+                        .regions
+                        .get(..s.info.as_ref().ok_or(BAD)?.usable)
+                        .ok_or(BAD)?;
+                    let counts =
+                        crate::ce_vram::reserve(device, epoch, epoch, self.args[6], ranges)?;
+                    tx.trace[21..25].copy_from_slice(&counts);
+                    return Ok(());
                 }
+                if s.pending.is_some()
+                    || s.host.fault.is_some()
+                    || tx.trace[2] != 0x1f
+                    || tx.trace[18] != 56
+                {
+                    return Err(BAD);
+                }
+                let pages = pages.ok_or(BAD)?;
+                use super::pramin::Target;
+                let target = match root[2] {
+                    2 => Target::Read,
+                    3 => Target::Patterns,
+                    4..=11 => Target::Context {
+                        root: root[0],
+                        methods: tx.trace[16],
+                    },
+                    _ => return Err(BAD),
+                };
+                let mut report = [0; 12];
+                let rc = super::pramin::probe(
+                    self,
+                    |bus| {
+                        if root[2] >= 5 {
+                            bus.channel_cycle(s, tx, pages)
+                        } else {
+                            Finish::Reclaim(Ok(()))
+                        }
+                    },
+                    pages,
+                    target,
+                    epoch,
+                    saved,
+                    &mut report,
+                );
+                if let Err(e) = rc {
+                    report[7] = e as u32;
+                }
+                tx.trace[25..37].copy_from_slice(&report);
+                rc
+            })();
+            if let Err(e) = placement {
+                if tx.trace[0] == 0 {
+                    tx.trace[0] = 13;
+                }
+                tx.trace[12] = e as u32;
+                tx.trace[20] = e as u32;
+                result = Err(e);
             }
         }
 
@@ -520,20 +583,19 @@ impl<P: Port> Bus<'_, P> {
                 if tx.trace[2] & (1 << (9 - op as u32)) == 0 {
                     continue;
                 }
-                if let Err(e) = self.vm_call(s, &mut tx, Resource(op)) {
+                if let Err(e) = self.vm_call(s, tx, Resource(op)) {
                     self.failure(&mut tx.trace, op, e);
                     result = result.and(Err(e));
                     break;
                 }
                 if op == Unset
-                    && let Err(e) = self.check_root(&mut tx)
+                    && let Err(e) = self.check_root(tx)
                 {
                     self.failure(&mut tx.trace, op, e);
                     result = result.and(Err(e));
                 }
             }
         }
-        self.port.vm_record(&tx.trace);
         result
     }
 }

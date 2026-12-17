@@ -10,6 +10,7 @@ Step 10 also prepares the CE context without submitting work.
 Step 11 allocates and frees the channel without binding or scheduling it.
 Steps 12 and 13 bind the CE engine and optionally allocate and free its object.
 Steps 14..16 map the CE image, schedule an idle channel and verify a 4 KiB copy.
+Step 17 requires two fenced transfers, readback and restoration of 4 KiB.
 """
 import argparse
 import hashlib
@@ -26,7 +27,7 @@ RELEASE = "GCL_STAGE_RELEASE pages=9495 freed=9495"
 FIRMWARE = {"gsp": 38061600, "booter_load": 59768,
             "booter_unload": 39544, "bootloader": 20588}
 KERNEL_BAD = re.compile(
-    r"\b(?:WARNING|BUG|Oops|AER|IOMMU|IO_PAGE_FAULT|DMAR|panic|Xid)\b|"
+    r"\b(?:WARNING|BUG|Oops|AER|IOMMU|IO_PAGE_FAULT|DMAR|panic|Xid|GCL_CE_ERROR)\b|"
     r"Call Trace:|\berror:|(?:gcl_pci|GCL_|NVRM:).*(?:\berror\b(?![= ]0\b)|"
     r"(?<!GCL_VM )failed|timeout|fault|\brc=-?[1-9])", re.I)
 SERVICE_BAD = re.compile(r"^(?:STOP:|FAIL(?:ED)?\b|ERROR\b|WARNING:)|"
@@ -37,7 +38,7 @@ SERVICE_BAD = re.compile(r"^(?:STOP:|FAIL(?:ED)?\b|ERROR\b|WARNING:)|"
 OP_EVENTS = (
     (7, "GCL_CE_INFO"), (7, "GCL_CE_VRAM"), (8, "GCL_PRAMIN"),
     (10, "GCL_CE_CONTEXT"), (11, "GCL_CE_CHANNEL"), (12, "GCL_CE_BIND"),
-    (14, "GCL_CE_IMAGE"), (6, "GCL_ROOT_ACK"), (6, "GCL_VM"),
+    (14, "GCL_CE_IMAGE"), (17, "GCL_CE_TRANSFER"), (6, "GCL_ROOT_ACK"), (6, "GCL_VM"),
 )
 OP_RECORD = re.compile(r"\b(?:" + "|".join(tag for _, tag in OP_EVENTS) + r")\b")
 
@@ -128,7 +129,7 @@ def engine_report(row, addr, report):
     channels, _, rom, falcon = report
     require(channels and falcon, f"{addr} engine run without channels or Falcon images")
     _, _, stride = falcon
-    step = int(field(row, "step", "[1-9]|1[0-6]"))
+    step = int(field(row, "step", "[1-9]|1[0-7]"))
     frts = int(step >= 3)
     imem = int(field(rom, "imem", r"\d+"))
     sizes = [("gsp_imem", imem), ("gsp_dmem", stride - imem)]
@@ -208,7 +209,9 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
                 (f"GCL_CE_CONTEXT ramin=4096 userd=4096 pdb=1 put=0 methods={methods} "
                  "mapped=1 submitted=0 rc=0"), "invalid CE context or unexpected submission")
     scheduled = int(step >= 15)
-    submitted = int(step == 16)
+    submitted = int(step >= 16)
+    vram_pages = 3 if step == 17 else 2
+    mapped_pages = vram_pages + 3 if step >= 14 else 0
     if step >= 11:
         require(one(rows, "GCL_CE_CHANNEL ", "") ==
                 "GCL_CE_CHANNEL class=c56f chid=0 alloc=1 freed=1 alloc_bytes=392 "
@@ -222,13 +225,18 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
                 "CE binding, object allocation or release mismatch")
     if step >= 14:
         require(one(rows, "GCL_CE_IMAGE ", "") ==
-                (f"GCL_CE_IMAGE pages=5 guards=6 root=1 scheduled={scheduled} stopped={scheduled} "
+                (f"GCL_CE_IMAGE pages={mapped_pages} guards={mapped_pages+1} root=1 "
+                 f"scheduled={scheduled} stopped={scheduled} "
                  f"put={submitted} get={submitted} fence={submitted} checked={4096*submitted} rc=0"),
                 "CE image, scheduling, completion or byte count mismatch")
+    if step == 17:
+        require(one(rows, "GCL_CE_TRANSFER ", "") ==
+                "GCL_CE_TRANSFER legs=2 fences=2 readback=4096 restored=4096 rc=0",
+                "incomplete CE round trip, readback or restoration")
     if step >= 6:
         # The live R535 path additionally requires complete echoed controls.
         require(one(rows, "GCL_ROOT_ACK ", "") ==
-                f"GCL_ROOT_ACK set_bytes=56 unset_bytes=32 mapped_pages={5 if step>=14 else 0}",
+                f"GCL_ROOT_ACK set_bytes=56 unset_bytes=32 mapped_pages={mapped_pages}",
                 "invalid root reply lengths or mappings")
         require(one(rows, "GCL_VM ", "") ==
                 "GCL_VM failed=0 sent=3ff ok=3ff checks=3 entries=4 flags=1 "
@@ -252,7 +260,7 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
     live = one(rows, "GCL_LIVE ", "phase=9 launch=1 init=1 config=1 unloading=1 ack=1 stopped=1 rc=0")
     rx = int(field(live, "rx", r"[1-9]\d{0,9}"))
     inner = int(field(live, "len", "32|40") == "40")
-    tx = {5: 4, 6: 14, 11: 18, 12: 19, 13: 21, 14: 21, 15: 23, 16: 23}.get(step, 16)
+    tx = 23 if step >= 15 else {5: 4, 6: 14, 11: 18, 12: 19, 13: 21, 14: 21}.get(step, 16)
     one(rows, "GCL_LIVE ", f"tx={tx} cmd={tx},{tx} last=2f result=0 seq={rx-1},{inner} detail=0")
     field(live, "private", "0|ffffffff")
     put, get = map(int, field(live, "msg", r"\d{1,2},\d{1,2}").split(","))
@@ -268,11 +276,13 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
     require(usable % 4096 == 0 and free + 4096 == usable <= first,
             "incorrect trial allocation")
     if step >= 7:
-        # Both temporary pins must be gone before the separate one-page
+        # All temporary pins must be gone before the separate one-page
         # MMU trial. Derive all three counters from that same map.
-        require(8192 <= usable <= 1 << 37 and one(rows, "GCL_CE_VRAM ", "") ==
-                (f"GCL_CE_VRAM pages=2 bytes=8192 free_before={usable} "
-                 f"free_held={usable-8192} free_after={usable} pinned_busy=2 written={int(step>=9)} rc=0"),
+        reserved = 4096 * vram_pages
+        require(reserved <= usable <= 1 << 37 and one(rows, "GCL_CE_VRAM ", "") ==
+                (f"GCL_CE_VRAM pages={vram_pages} bytes={reserved} free_before={usable} "
+                 f"free_held={usable-reserved} free_after={usable} pinned_busy={vram_pages} "
+                 f"written={int(step>=9)} rc=0"),
                 "inconsistent CE reservation, pinning or release")
 
 
@@ -490,7 +500,8 @@ def self_test(service, kernel, digest):
                         "commands", "runs", "op", "verified", "cleared", "bound"):
                 if f" {key}=" in line:
                     cases.append((service, kernel.replace(line, line.replace(f" {key}=", f" {key}=9"), 1)))
-    for error in ("GCL_STAGE_QUARANTINE", "GCL_ENGINE_FAIL", "WARNING:", "IOMMU fault", "AMD-Vi: IO_PAGE_FAULT", "AER:", "NVRM: Xid", "gcl_pci: timeout", "error:"):
+    for error in ("GCL_STAGE_QUARANTINE", "GCL_ENGINE_FAIL", "GCL_CE_ERROR", "WARNING:", "IOMMU fault",
+                  "AMD-Vi: IO_PAGE_FAULT", "AER:", "NVRM: Xid", "gcl_pci: timeout", "error:"):
         cases.append((service, kernel + "\n" + error))
     for index, (log, journal) in enumerate(cases, 1):
         try:
@@ -504,7 +515,8 @@ def self_test(service, kernel, digest):
 def add_mode_args(parser):
     modes = parser.add_mutually_exclusive_group()
     names = ("frts", "shutdown", "gsp", "vm", "ce-info", "pramin-read", "pramin",
-             "ce-context", "ce-channel", "ce-bind", "ce-object", "ce-mapped", "ce-idle", "ce-copy")
+             "ce-context", "ce-channel", "ce-bind", "ce-object", "ce-mapped", "ce-idle", "ce-copy",
+             "ce-roundtrip")
     for step, name in enumerate(names, 3):
         modes.add_argument("--" + name, dest="step", action="store_const", const=step)
 
@@ -533,7 +545,7 @@ def main():
                   f"written={int(step>=9)} ce_context={int(step>=10)} "
                   f"ce_channel={int(step>=11)} ce_bind={int(step>=12)} "
                   f"ce_object={int(step>=13)} ce_mapped={int(step>=14)} ce_idle={int(step==15)} "
-                  f"ce_copy={int(step==16)} negative={controls}")
+                  f"ce_copy={int(step>=16)} ce_roundtrip={int(step==17)} negative={controls}")
         except ValueError as err:
             raise ValueError(f"{path}: {err}") from err
 

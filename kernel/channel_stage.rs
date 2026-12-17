@@ -3,7 +3,12 @@
 use super::ce;
 use crate::{
     gpfifo,
-    nv_mmu::{self as mmu, Access::*, Aperture::Sys, PAGE},
+    nv_mmu::{
+        self as mmu,
+        Access::*,
+        Aperture::{Sys, Vram},
+        PAGE,
+    },
 };
 const WORDS: usize = 512;
 pub(crate) const PAGES: usize = 11;
@@ -15,12 +20,14 @@ const SRC: usize = 8;
 const DST: usize = 9;
 const USERD: usize = 10;
 const VA: u64 = 0x80_4020_0000;
+const VRAM_VA: u64 = VA + 11 * PAGE;
 type Image = [[u64; WORDS]; PAGES];
 const _: () = assert!(size_of::<Image>() == LEN);
 
 struct Probe {
     base: u64,
     tag: u32,
+    vram: u64,
     seeds: [u64; 2],
 }
 
@@ -82,13 +89,29 @@ fn build(m: &mut Image, probe: &Probe) -> Option<()> {
         };
         *m[4].get_mut(entry)? = mmu::pte(base + page as u64 * PAGE, Sys, access, false)?.to_le();
     }
-    let words = ce::packet(va(SRC), va(DST), va(SEM), 4096, probe.tag)?;
-    for (out, pair) in m[PUSH].iter_mut().zip(words.chunks(2)) {
-        let lo = u64::from(*pair.first()?);
-        let hi = u64::from(pair.get(1).copied().unwrap_or(0));
+    // Flatten before packing into LE64 so the second SET_OBJECT immediately
+    // follows the first 17 dwords, in the upper half of the same qword.
+    let mut packets = [[0; ce::DWORDS]; 2];
+    let count = if probe.vram == 0 {
+        packets[0] = ce::packet(va(SRC), va(DST), va(SEM), 4096, probe.tag)?;
+        1
+    } else {
+        let entry = mmu::path(VRAM_VA)?[4];
+        *m[4].get_mut(entry)? = mmu::pte(probe.vram, Vram, ReadWrite, false)?.to_le();
+        let first = (!probe.tag).max(1);
+        packets[0] = ce::packet(va(SRC), VRAM_VA, va(SEM) + 8, 4096, first)?;
+        packets[1] = ce::packet(VRAM_VA, va(DST), va(SEM), 4096, probe.tag)?;
+        2
+    };
+    for (out, pair) in m[PUSH]
+        .iter_mut()
+        .zip(packets.as_flattened().as_chunks::<2>().0)
+    {
+        let lo = u64::from(pair[0]);
+        let hi = u64::from(pair[1]);
         *out = (lo | hi << 32).to_le();
     }
-    m[RING][0] = gpfifo::encode(va(PUSH), (words.len() * 4) as u32, false)?.to_le();
+    m[RING][0] = gpfifo::encode(va(PUSH), count * ce::DWORDS as u32 * 4, false)?.to_le();
     for i in 0..WORDS {
         let word = pattern(probe, i);
         m[SRC][i] = word.to_le();
@@ -116,6 +139,12 @@ fn verify(m: &Image, probe: &Probe, complete: bool) -> Option<()> {
         }
     }
     for (index, &entry) in m[4].iter().enumerate() {
+        if index == 11 && probe.vram != 0 {
+            if mmu::decode_pte(u64::from_le(entry))? != (probe.vram, Vram, ReadWrite, false) {
+                return None;
+            }
+            continue;
+        }
         if !(1..=9).contains(&index) || index % 2 == 0 {
             if entry != 0 {
                 return None;
@@ -132,16 +161,37 @@ fn verify(m: &Image, probe: &Probe, complete: bool) -> Option<()> {
             return None;
         }
     }
-    let pb = expected_words(VA + 7 * PAGE, VA + 9 * PAGE, VA + 5 * PAGE, 4096, probe.tag);
-    let fifo = (VA + 3 * PAGE) | ((pb.len() as u64) << 42);
+    let src = VA + 7 * PAGE;
+    let dst = VA + 9 * PAGE;
+    let release = VA + 5 * PAGE;
+    let first_tag = if probe.tag == u32::MAX { 1 } else { !probe.tag };
+    let (expected_packets, dwords) = if probe.vram == 0 {
+        (
+            [
+                expected_words(src, dst, release, 4096, probe.tag),
+                [0; ce::DWORDS],
+            ],
+            17u64,
+        )
+    } else {
+        (
+            [
+                expected_words(src, VA + 11 * PAGE, release + 8, 4096, first_tag),
+                expected_words(VA + 11 * PAGE, dst, release, 4096, probe.tag),
+            ],
+            34u64,
+        )
+    };
+    let pb = expected_packets.as_flattened();
+    let fifo = (VA + 3 * PAGE) | (dwords << 42);
     for i in 0..WORDS {
         let word = |n: usize| u64::from(pb.get(n).copied().unwrap_or(0));
         let packet = word(2 * i) | (word(2 * i + 1) << 32);
         let expected = pattern(probe, i);
-        let sem = if complete && i == 0 {
-            u64::from(probe.tag)
-        } else {
-            0
+        let sem = match i {
+            0 if complete => u64::from(probe.tag),
+            1 if complete && probe.vram != 0 => u64::from(first_tag),
+            _ => 0,
         };
         if u64::from_le(m[PUSH][i]) != packet
             || u64::from_le(m[RING][i]) != if i == 0 { fifo } else { 0 }
@@ -176,6 +226,7 @@ pub unsafe extern "C" fn gcl_channel_stage(
     let probe = Probe {
         base: dma,
         tag: slot + 1,
+        vram: 0,
         seeds: [((dma / PAGE) << 14) | (u64::from(slot) << 9); 2],
     };
     // SAFETY: the training contract gives exclusive CPU ownership.
@@ -183,7 +234,9 @@ pub unsafe extern "C" fn gcl_channel_stage(
 }
 
 /// One private coherent image. Mode 1 prepares and verifies, 0 checks
-/// pristine bytes, 2 checks the full completed copy and one-word release.
+/// pristine bytes, 2 checks the full completed copy and its releases.
+/// A nonzero physical VRAM offset adds a SYS -> VRAM -> SYS round trip.
+/// Mode 2 verifies the SYS result and both tags, without reading VRAM.
 /// The real USERD lives in VRAM. Page ten stays zero and unmapped.
 ///
 /// # Safety
@@ -191,6 +244,8 @@ pub unsafe extern "C" fn gcl_channel_stage(
 /// Complete preparation before DMA publication. Before mode 2, observe
 /// completion or quiesce the device, order its writes with dma_rmb() and
 /// prevent further DMA writes during the check. Never poll via this API.
+/// The caller must exclusively pin the optional local page, outside
+/// reserved memory, RAMIN and USERD, until after revocation and drain.
 #[cfg(any(test, gcl_hardware))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_ce_image(
@@ -200,8 +255,12 @@ pub unsafe extern "C" fn gcl_ce_image(
     mask: u64,
     mode: u32,
     tag: u32,
+    vram: u64,
 ) -> i32 {
-    if tag == 0 || mode > 2 {
+    if tag == 0
+        || mode > 2
+        || (vram != 0 && (!(1 << 20..1 << 37).contains(&vram) || !vram.is_multiple_of(PAGE)))
+    {
         return -22;
     }
     // Bit 63 distinguishes live data from drafts. The 35-bit page and
@@ -211,6 +270,7 @@ pub unsafe extern "C" fn gcl_ce_image(
     let probe = Probe {
         base: dma,
         tag,
+        vram,
         seeds: [key ^ (u64::from(tag) << 31), key ^ (u64::from(tag) << 9)],
     };
     // SAFETY: the caller has synchronized the entire image for CPU access.
@@ -252,7 +312,115 @@ mod tests {
     }
 
     fn live(m: &mut Image, mode: u32, tag: u32) -> i32 {
-        unsafe { gcl_ce_image(m.as_mut_ptr().cast(), LEN, BASE, MASK, mode, tag) }
+        round_trip(m, mode, tag, 0)
+    }
+
+    fn round_trip(m: &mut Image, mode: u32, tag: u32, vram: u64) -> i32 {
+        unsafe { gcl_ce_image(m.as_mut_ptr().cast(), LEN, BASE, MASK, mode, tag, vram) }
+    }
+
+    #[test]
+    fn vram_leaf_and_two_contiguous_packets_in_one_fifo_entry() {
+        let mut m = Box::new([[u64::MAX; WORDS]; PAGES]);
+        for (vram, tag, first) in [
+            (1 << 20, 0x8765_4321, 0x789a_bcde),
+            ((1 << 37) - PAGE, u32::MAX, 1),
+        ] {
+            assert_eq!(round_trip(&mut m, 1, tag, vram), 0);
+            assert_eq!(round_trip(&mut m, 0, tag, vram), 0);
+            assert_eq!(live(&mut m, 0, tag), -84);
+            assert_eq!(u64::from_le(m[4][11]), (vram >> 4) | 0x0600_0000_0000_0089);
+            assert_eq!((m[4][10], m[4][12]), (0, 0));
+            assert_eq!(m[USERD], [0; WORDS]);
+            assert_eq!(m[SEM], [0; WORDS]);
+            assert_eq!(u64::from_le(m[RING][0]), 0x0000_8880_4020_3000);
+            assert!(m[RING][1..].iter().all(|&x| x == 0));
+            let expected = [
+                0x20018000, 0xc7b5, 0x20048100, 0x80, 0x40207000, 0x80, 0x4020b000, 0x20018106,
+                4096, 0x200180c0, 0x186, 0x20038090, 0x80, 0x40205008, first, 0x200180c0, 12,
+                0x20018000, 0xc7b5, 0x20048100, 0x80, 0x4020b000, 0x80, 0x40209000, 0x20018106,
+                4096, 0x200180c0, 0x186, 0x20038090, 0x80, 0x40205000, tag, 0x200180c0, 12,
+            ];
+            for (i, word) in expected.into_iter().enumerate() {
+                assert_eq!(
+                    (u64::from_le(m[PUSH][i / 2]) >> (32 * (i % 2))) as u32,
+                    word
+                );
+            }
+            assert!(m[PUSH][17..].iter().all(|&x| x == 0));
+        }
+    }
+
+    #[test]
+    fn vram_requires_both_releases_and_a_complete_copy() {
+        let mut m = Box::new([[0; WORDS]; PAGES]);
+        let vram = 0x1234_5000;
+        for (tag, first) in [
+            (1, 0xffff_fffeu32),
+            (0x1234_5678, 0xedcb_a987),
+            (u32::MAX, 1),
+        ] {
+            assert_eq!(round_trip(&mut m, 1, tag, vram), 0);
+            assert_eq!(round_trip(&mut m, 2, tag, vram), -84);
+            m[SEM][1] = u64::from(first).to_le();
+            assert_eq!(round_trip(&mut m, 0, tag, vram), -84);
+            m[SEM][0] = u64::from(tag).to_le();
+            assert_eq!(round_trip(&mut m, 2, tag, vram), -84);
+            m[DST] = m[SRC];
+            assert_eq!(round_trip(&mut m, 2, tag, vram), 0);
+            for i in [0, 1] {
+                let good = m[SEM][i];
+                for bad in [0, m[SEM][1 - i], good | (1u64 << 32).to_le()] {
+                    m[SEM][i] = bad;
+                    assert_eq!(round_trip(&mut m, 2, tag, vram), -84);
+                }
+                m[SEM][i] = good;
+            }
+            let good = m.clone();
+            for (page, index) in [
+                (4, 11),
+                (4, 12),
+                (PUSH, 8),
+                (PUSH, 16),
+                (PUSH, 17),
+                (RING, 1),
+                (SRC, 0),
+                (DST, 511),
+                (SEM, 2),
+                (USERD, 511),
+            ] {
+                m[page][index] ^= 1;
+                assert_eq!(round_trip(&mut m, 2, tag, vram), -84);
+                m[page][index] ^= 1;
+            }
+            assert_eq!(m, good);
+            assert_eq!(round_trip(&mut m, 2, tag, vram + PAGE), -84);
+            assert_eq!(round_trip(&mut m, 2, tag, vram), 0);
+        }
+    }
+
+    #[test]
+    fn vram_rejects_bad_offsets_and_leaf_substitutions_without_repair() {
+        let mut m = Box::new([[0; WORDS]; PAGES]);
+        let vram = 1 << 20;
+        assert_eq!(round_trip(&mut m, 1, 99, vram), 0);
+        let good = m.clone();
+        for bad in [1, vram - PAGE, vram + 1, 1 << 37, u64::MAX] {
+            for mode in 0..=2 {
+                assert_eq!(round_trip(&mut m, mode, 99, bad), -22);
+            }
+        }
+        assert_eq!(m, good);
+        for bit in 0..64 {
+            m[4][11] ^= 1 << bit;
+            assert_eq!(round_trip(&mut m, 0, 99, vram), -84);
+            m[4][11] ^= 1 << bit;
+        }
+        assert_eq!(m, good);
+        assert_eq!(live(&mut m, 1, 99), 0);
+        assert_eq!(round_trip(&mut m, 0, 99, vram), -84);
+        assert_eq!(m[4][11], 0);
+        assert_eq!(u64::from_le(m[RING][0]), 0x0000_4480_4020_3000);
     }
 
     #[test]
@@ -294,7 +462,7 @@ mod tests {
         for bit in [12, 34] {
             let dma = BASE ^ (1 << bit);
             assert_eq!(
-                unsafe { gcl_ce_image(b.as_mut_ptr().cast(), LEN, dma, MASK, 1, tag ^ 1) },
+                unsafe { gcl_ce_image(b.as_mut_ptr().cast(), LEN, dma, MASK, 1, tag ^ 1, 0) },
                 0
             );
             a[SEM][0] = u64::from(tag).to_le();
@@ -353,7 +521,7 @@ mod tests {
             (cpu, LEN, BASE, MASK - 1),
             (cpu, LEN, BASE, u64::MAX),
         ] {
-            assert_eq!(unsafe { gcl_ce_image(ptr, len, base, mask, 1, 1) }, -22);
+            assert_eq!(unsafe { gcl_ce_image(ptr, len, base, mask, 1, 1, 0) }, -22);
         }
         assert_eq!(m, draft);
         assert_eq!(live(&mut m, 1, 1), 0);

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! Temporary R535 RAMIN and USERD reservations. Only the synchronous probe
-//! sees the two offsets. Ownership ends before returning to the caller.
+//! Temporary R535 RAMIN, USERD and optional data reservations. Only the
+//! synchronous probe sees the offsets. Ambiguous ownership retires the arena.
 use crate::vram::{Arena, PAGE, Range, Slot};
 
 const REGIONS: usize = 16;
 const LOW_GUARD: u64 = 1 << 20;
 const INVALID: i32 = -22;
+const NO_MEMORY: i32 = -12;
 const BUSY: i32 = -16;
 const BAD_IMAGE: i32 = -84;
 const _: () = assert!(PAGE == 4096);
@@ -66,6 +67,34 @@ pub(crate) fn with_lease(
     ranges: &[Range],
     probe: impl FnOnce(u64, u64) -> Finish,
 ) -> Result<[u32; 4], i32> {
+    lease::<2>(device, epoch, owner, cutoff, ranges, |[a, b]| probe(a, b))
+}
+
+/// Keep RAMIN, USERD and one separate VRAM data page pinned together.
+/// Reclaim only after the caller has ruled out further GPU accesses.
+#[inline(never)]
+pub(crate) fn with_data(
+    device: u64,
+    epoch: u64,
+    owner: u64,
+    cutoff: u64,
+    ranges: &[Range],
+    probe: impl FnOnce(u64, u64, u64) -> Finish,
+) -> Result<[u32; 4], i32> {
+    lease::<3>(device, epoch, owner, cutoff, ranges, |[a, b, data]| {
+        probe(a, b, data)
+    })
+}
+
+#[inline(never)]
+fn lease<const N: usize>(
+    device: u64,
+    epoch: u64,
+    owner: u64,
+    cutoff: u64,
+    ranges: &[Range],
+    probe: impl FnOnce([u64; N]) -> Finish,
+) -> Result<[u32; 4], i32> {
     if !(1..=1 << 32).contains(&device)
         || epoch == 0
         || owner == 0
@@ -88,7 +117,7 @@ pub(crate) fn with_lease(
     }
 
     // Up to 16 runs and one extra suffix descriptor per page allocated.
-    let mut slots = [Slot::EMPTY; REGIONS + 2];
+    let mut slots = [Slot::EMPTY; REGIONS + 3];
     let reserved = [Range {
         start: 0,
         end: LOW_GUARD,
@@ -97,29 +126,40 @@ pub(crate) fn with_lease(
     if arena.free_bytes() != expected {
         return Err(BAD_IMAGE);
     }
-    probe_pair(&mut arena, owner, cutoff, ranges, probe)
+    probe_pages(&mut arena, owner, cutoff, ranges, probe)
 }
 
-fn probe_pair(
+#[inline(never)]
+fn probe_pages<const N: usize>(
     arena: &mut Arena<'_>,
     owner: u64,
     cutoff: u64,
     ranges: &[Range],
-    probe: impl FnOnce(u64, u64) -> Finish,
+    probe: impl FnOnce([u64; N]) -> Finish,
 ) -> Result<[u32; 4], i32> {
+    const { assert!(N == 2 || N == 3) }
     let total = arena.free_bytes();
-    let ramin = arena.alloc(owner, PAGE, PAGE)?;
-    let userd = arena.alloc(owner, PAGE, PAGE)?;
-    let a = arena.pin(owner, ramin)?;
-    let b = arena.pin(owner, userd)?;
+    let needed = N as u64 * PAGE;
+    if total < needed {
+        return Err(NO_MEMORY);
+    }
+    let mut handles = [arena.alloc(owner, PAGE, PAGE)?; N];
+    for handle in handles.iter_mut().skip(1) {
+        *handle = arena.alloc(owner, PAGE, PAGE)?;
+    }
     let held = arena.free_bytes();
-    if held.checked_add(2 * PAGE) != Some(total) || (a.start < b.end && b.start < a.end) {
+    if held.checked_add(needed) != Some(total) {
         return Err(BAD_IMAGE);
     }
 
     let mut busy = 0u32;
-    for (handle, p) in [(ramin, a), (userd, b)] {
-        if p.start < LOW_GUARD
+    let mut starts = [0; N];
+    // First-fit allocates whole pages in ascending order, including across
+    // holes. Requiring each start at or beyond the prior end excludes aliases.
+    let mut floor = LOW_GUARD;
+    for (handle, start) in handles.into_iter().zip(&mut starts) {
+        let p = arena.pin(owner, handle)?;
+        if p.start < floor
             || p.end > cutoff
             || !p.start.is_multiple_of(PAGE)
             || p.start.checked_add(PAGE) != Some(p.end)
@@ -130,16 +170,18 @@ fn probe_pair(
         {
             return Err(BAD_IMAGE);
         }
+        *start = p.start;
+        floor = p.end;
         busy = busy.checked_add(1).ok_or(BAD_IMAGE)?;
     }
 
-    // Defer propagation until both pages have been returned and the
+    // Defer propagation until all pages have been returned and the
     // accounting has been checked, including after a failed device probe.
-    let result = match probe(a.start, b.start) {
+    let result = match probe(starts) {
         Finish::Reclaim(result) => result,
         Finish::Retire(code) => return Err(code),
     };
-    for handle in [userd, ramin] {
+    for handle in handles.into_iter().rev() {
         let before = arena.free_bytes();
         arena.unpin(owner, handle)?;
         arena.free(owner, handle)?;
@@ -217,7 +259,7 @@ mod tests {
         // with_pinned would start from fresh slots and mask a leaked pin.
         let mut slots = [Slot::EMPTY; 2];
         let mut arena = Arena::new(1, 2, &ranges, &[], &mut slots).unwrap();
-        let rc = probe_pair(&mut arena, 3, 258 * PAGE, &ranges, |_, _| {
+        let rc = probe_pages::<2>(&mut arena, 3, 258 * PAGE, &ranges, |_| {
             Finish::Reclaim(Err(-5))
         });
         assert_eq!(rc, Err(-5));
@@ -232,9 +274,7 @@ mod tests {
         let ranges = [span(256, 258)];
         let mut slots = [Slot::EMPTY; 2];
         let mut arena = Arena::new(1, 2, &ranges, &[], &mut slots).unwrap();
-        let rc = probe_pair(&mut arena, 3, 258 * PAGE, &ranges, |_, _| {
-            Finish::Retire(-110)
-        });
+        let rc = probe_pages::<2>(&mut arena, 3, 258 * PAGE, &ranges, |_| Finish::Retire(-110));
         assert_eq!(rc, Err(-110));
         assert_eq!(arena.free_bytes(), 0);
         assert!(arena.alloc(4, PAGE, PAGE).is_err());
@@ -275,6 +315,86 @@ mod tests {
             span(start, start + 3)
         });
         assert_eq!(reserve(7, 1, 8, 320 * PAGE, &ranges), Ok([48, 46, 48, 2]));
+    }
+
+    #[test]
+    fn data_pin_uses_a_third_exported_page_across_gaps() {
+        let end = 1 << 37;
+        let top = Range {
+            start: end - PAGE,
+            end,
+        };
+        let ranges = [top, span(0, 257), span(999, 1000)];
+        let mut calls = 0;
+        let rc = with_data(1 << 32, 2, 3, end, &ranges, |ramin, userd, data| {
+            calls += 1;
+            assert_eq!([ramin, userd, data], [LOW_GUARD, 999 * PAGE, top.start]);
+            Finish::Reclaim(Ok(()))
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(rc, Ok([3, 0, 3, 3]));
+    }
+
+    #[test]
+    fn three_pins_leave_room_for_every_run_and_three_splits() {
+        let ranges: [Range; REGIONS] = core::array::from_fn(|i| {
+            let start = 256 + (15 - i as u64) * 5;
+            span(start, start + 4)
+        });
+        let rc = with_data(1, 2, 3, 336 * PAGE, &ranges, |a, b, data| {
+            assert_eq!([a, b, data], [256 * PAGE, 257 * PAGE, 258 * PAGE]);
+            Finish::Reclaim(Ok(()))
+        });
+        assert_eq!(rc, Ok([64, 61, 64, 3]));
+    }
+
+    #[test]
+    fn missing_or_unadvertised_data_page_never_reaches_probe() {
+        let end = 259 * PAGE;
+        let mut calls = 0;
+        let mut probe = |_, _, _| {
+            calls += 1;
+            Finish::Reclaim(Ok(()))
+        };
+        let ranges = [span(256, 259)];
+        assert_eq!(with_data(1, 2, 0, end, &ranges, &mut probe), Err(INVALID));
+        assert_eq!(
+            with_data(1, 2, 3, end - PAGE, &ranges, &mut probe),
+            Err(INVALID)
+        );
+        assert_eq!(
+            with_data(1, 2, 3, end, &[span(0, 258)], &mut probe),
+            Err(NO_MEMORY)
+        );
+
+        // An inconsistent snapshot omits only the last allocated page.
+        // The individual range check must catch this even below the cutoff.
+        let mut slots = [Slot::EMPTY; 3];
+        let mut arena = Arena::new(1, 2, &ranges, &[], &mut slots).unwrap();
+        let rc = probe_pages::<3>(&mut arena, 3, end, &[span(256, 258)], |[a, b, c]| {
+            probe(a, b, c)
+        });
+        assert_eq!(rc, Err(BAD_IMAGE));
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn all_three_pins_follow_the_same_reclaim_or_retire_decision() {
+        let ranges = [span(256, 259)];
+        let mut slots = [Slot::EMPTY; 3];
+        let mut arena = Arena::new(1, 2, &ranges, &[], &mut slots).unwrap();
+        let rc = probe_pages::<3>(&mut arena, 3, 259 * PAGE, &ranges, |_| {
+            Finish::Reclaim(Err(-5))
+        });
+        assert_eq!(rc, Err(-5));
+        assert_eq!(arena.free_bytes(), 3 * PAGE);
+        let all = arena.alloc(4, 3 * PAGE, PAGE).unwrap();
+        assert_eq!(arena.resolve(4, all), Ok(ranges[0]));
+        arena.free(4, all).unwrap();
+        let rc = probe_pages::<3>(&mut arena, 3, 259 * PAGE, &ranges, |_| Finish::Retire(-110));
+        assert_eq!(rc, Err(-110));
+        assert_eq!(arena.free_bytes(), 0);
+        assert_eq!(arena.alloc(4, PAGE, PAGE), Err(NO_MEMORY));
     }
 
     #[test]

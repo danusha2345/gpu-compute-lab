@@ -22,6 +22,7 @@ BDF = direct["BDF"]
 SHORT_WARM = "ec85f336daac93f3f70d508407f0a3157238f04377df76232294966cb3e0ae05"
 SINGLE_WARM = "75b238fd39613fad60827cc172c83e6cac2ac7e45b57b988d0fed9df697fe2bc"
 LOCAL_HELPER = "b24bb2bf7e1ce4fbf9e4b392097bdb346678774859ed4d132e57a87d5baef61c"
+FIXED_PEER = "877ee0e5c4a6d8635fe45a1e882d39b0179f8bfd133250ee6083337602c656bd"
 SIZES = (4096, 131072, 1048576, 8388608)
 REQUIRED = {(op, size) for op in ("LOCAL", "PUSH", "PULL") for size in SIZES}
 DUPLEX = ("DUPLEX", SIZES[-1])
@@ -61,18 +62,26 @@ def read_rates(kernel, digest, cards):
     tags = defaultdict(set)
     links = set()
     paired = digest not in (SHORT_WARM, SINGLE_WARM)
+    balanced = paired and digest not in (LOCAL_HELPER, FIXED_PEER)
     position, previous = 0, None
     while trace.rows and trace.rows[0][2].startswith(("PREP", "RATE")):
         warm = 2
         if digest != SHORT_WARM:
-            prep = r"assist=([012]) " if paired else ""
+            prep = r"assist=([0123]) " if paired else ""
+            if balanced:
+                prep += r"helper_bytes=(\d+) "
             kind, length, rounds, duration, *helper = trace.take(
                 initiator, r"PREP op=(LOCAL|PUSH|PULL|DUPLEX) bytes=(\d+) rounds=(\d+) ns=(\d+) "
                            rf"{prep}gen=\d+ width=\d+ remote_gen=\d+ remote_width=\d+")
             if paired:
-                assist = 1 if digest == LOCAL_HELPER else 2
-                require(helper == [str(assist if kind in ("PUSH", "PULL") else 0)],
-                        "wrong helper queue state")
+                assist = 3 if balanced else (1 if digest == LOCAL_HELPER else 2)
+                active = kind in ("PUSH", "PULL")
+                require(helper[0] == str(assist if active else 0), "wrong helper queue state")
+                if balanced:
+                    n = int(length)
+                    require(n in SWEEPS, "unknown probe size")
+                    require(int(helper[1]) == (SWEEPS[n][0] * n if active else 0),
+                            "unbalanced warmup traffic")
             warm = int(rounds)
             require(2 <= warm <= 4096 and int(duration) >= 500_000_000, "incomplete preconditioning")
         rates = []
@@ -163,8 +172,10 @@ def self_test(output, kernel):
         reject(check, re.sub(r"rounds=\d+", "rounds=1", kernel, count=1))
         reject(check, re.sub(r"(GCL PREP .*? ns=)\d+", r"\g<1>1", kernel, count=1))
     if digest not in (SHORT_WARM, SINGLE_WARM):
-        reject(check, re.sub(r"assist=[12]", "assist=0", kernel, count=1))
+        reject(check, re.sub(r"assist=[123]", "assist=0", kernel, count=1))
         reject(check, kernel.replace("helper=2113536", "helper=0", 1))
+    if digest not in (SHORT_WARM, SINGLE_WARM, LOCAL_HELPER, FIXED_PEER):
+        reject(check, re.sub(r"helper_bytes=[1-9]\d*", "helper_bytes=0", kernel, count=1))
     return count
 
 

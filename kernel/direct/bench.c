@@ -224,7 +224,10 @@ static int measure(struct lane *lanes, enum operation op, const struct sweep *s)
 	struct device *d = &g->pci->dev;
 	/* During preparation only, run the reverse transfer in disjoint windows.
 	 * Drain both channels, then time exactly one for PUSH and PULL. */
-	static const struct sweep probe = { SZ_1M, 64, SZ_1M };
+	/* Balance bytes in each direction during conditioning. Otherwise the
+	 * smaller primary transfer sits idle behind a 64 MiB remote batch. */
+	u32 helper_bytes = min_t(u32, s->bytes, SZ_1M);
+	const struct sweep probe = { helper_bytes, s->bytes * s->reps / helper_bytes, SZ_1M };
 	bool assist = op == PUSH || op == PULL;
 	const struct sweep *work[] = { s, assist ? &probe : s };
 	u32 allocated = op == LOCAL ? 1 : 2;
@@ -271,8 +274,9 @@ static int measure(struct lane *lanes, enum operation op, const struct sweep *s)
 				warm = run + 1;
 				if (assist)
 					n = 1;
-				dev_info(d, "GCL PREP op=%s bytes=%u rounds=%u ns=%llu assist=%u gen=%u width=%u remote_gen=%u remote_width=%u\n",
-					 names[op], s->bytes, warm, dt, assist ? 2 : 0, gen, width, rgen, rwidth);
+				dev_info(d, "GCL PREP op=%s bytes=%u rounds=%u ns=%llu assist=%u helper_bytes=%u gen=%u width=%u remote_gen=%u remote_width=%u\n",
+					 names[op], s->bytes, warm, dt, assist ? 3 : 0,
+					 assist ? probe.bytes * probe.reps : 0, gen, width, rgen, rwidth);
 			} else if (run + 1 >= WARM_LIMIT) {
 				ret = -ETIMEDOUT;
 				goto done;

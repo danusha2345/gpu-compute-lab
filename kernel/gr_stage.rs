@@ -187,6 +187,11 @@ fn mappings(m: &Image, job: &Job) -> Check {
 
 #[inline(never)]
 fn mappings_for(m: &Image, job: &Job, program: bool) -> Check {
+    group_mappings(m, job, program, 1)
+}
+
+#[inline(never)]
+fn group_mappings(m: &Image, job: &Job, program: bool, depth: u32) -> Check {
     let dma = job.dma;
     for (level, table) in m.tables.iter().chain(core::iter::once(&m.ring)).enumerate() {
         for (slot, &raw) in table.iter().enumerate() {
@@ -207,6 +212,21 @@ fn mappings_for(m: &Image, job: &Job, program: bool) -> Check {
                     let pa = job.ops_pa + ((slot - 18) / 2) as u64 * PAGE;
                     (pa >> 4) | 0x0600_0000_0000_00c9
                 }
+                (4, i) if i >= 32 && i / 32 < depth as usize => {
+                    let page = 15 + (i / 32 - 1) * 4;
+                    let (index, flags) = match i % 32 {
+                        3 => (page, 0x0600_0000_0000_00cd),
+                        5 => (page + 1, 0x0600_0000_0000_008d),
+                        14 => (page + 2, 0x0600_0000_0000_00cd),
+                        16 => (page + 3, 0x0600_0000_0000_008d),
+                        _ => (0, 0),
+                    };
+                    if flags == 0 {
+                        0
+                    } else {
+                        ((dma + index as u64 * PAGE) >> 4) | flags
+                    }
+                }
                 (4, _) => {
                     let page = match (slot, job.extra) {
                         (1 | 3 | 5 | 7 | 9 | 11, _) => 5 + slot / 2,
@@ -226,7 +246,15 @@ fn mappings_for(m: &Image, job: &Job, program: bool) -> Check {
                         ((dma + page as u64 * 4096) >> 4) | flags
                     }
                 }
-                (5, i) if i <= job.seq as usize => 0x0000_3080_4020_3000,
+                // Group depths divide 512. Reused entries keep the same lane.
+                (5, i) if (i as u32) < job.seq + depth => {
+                    let lane = (i as u32) & (depth - 1);
+                    if lane == 0 {
+                        0x0000_3080_4020_3000
+                    } else {
+                        0x0000_3880_4020_3000 + (u64::from(lane) << 17)
+                    }
+                }
                 _ => 0,
             };
             let diff = u64::from_le(raw) ^ expected;

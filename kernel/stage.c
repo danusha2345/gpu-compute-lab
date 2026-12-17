@@ -732,7 +732,7 @@ static const struct gcl_ce_profile gcl_ce_profiles[] = {
     [30] = { 4, 2, 2, 32768, 8192, 8192 },
     [31] = { 16, 2, 2, 131072, 8192, 8192 },
     [32] = { 1040, 2, 2, 8519680, 8192, 8192 },
-    [33 ... 55] = { 0, 1, 1 }, /* GR does not use a CE job profile. */
+    [33 ... 58] = { 0, 1, 1 }, /* GR does not use a CE job profile. */
 };
 
 static const struct gcl_ce_profile *gcl_profile(u32 step)
@@ -805,10 +805,20 @@ struct gcl_gr_profile {
 #define GCL_SERIES 53U
 #define GCL_CHAIN 54U
 #define GCL_RESIDENT 55U
+#define GCL_GROUP_FIRST 56U
+#define GCL_GROUP_LAST 58U
+
+static bool gcl_resident(u32 step)
+{
+    return step >= GCL_RESIDENT && step <= GCL_GROUP_LAST;
+}
+
+extern int gcl_series_group(u8 *, size_t, u64, u64, u32, u64, u32, u64,
+                            const u32 *, u64, u32, u32);
 
 static bool gcl_is_chain(u32 step)
 {
-    return step == GCL_CHAIN || step == GCL_RESIDENT;
+    return step == GCL_CHAIN || gcl_resident(step);
 }
 
 static bool gcl_is_series(u32 step)
@@ -942,6 +952,8 @@ int __init gcl_client_init(u32 step)
         return -EINVAL;
     if (gcl_is_chain(step) && (!gr_vram || gr_spin_us != 80))
         return -EINVAL;
+    if (step >= GCL_GROUP_FIRST && step <= GCL_GROUP_LAST)
+        series_profile.depth = 2U << (step - GCL_GROUP_FIRST);
     if (gcl_is_series(step))
         return n ? -EINVAL : gcl_series_init(gcl_is_chain(step));
     if (series_hex[0])
@@ -980,6 +992,8 @@ static u32 gcl_gr_bytes(u32 step)
 {
     const struct gcl_gr_profile *p = gcl_gr_profile(step);
 
+    if (gcl_resident(step) && p)
+        return GCL_GR_IMAGE + PG + (p->depth - 1) * 4 * PG;
     if (gcl_is_series(step) || gcl_program_profile(step))
         return GCL_GR_IMAGE + PG;
     /* Each additional lane needs a private push buffer, release, input,
@@ -1015,17 +1029,22 @@ static int gcl_gr_image(struct gcl_port *port, u32 mode)
 
         if (!p || run->gr.seq >= p->jobs || series_count < 2)
             return -EINVAL;
+        if (p->depth > 1 && run->gr.data_pa)
+            return gcl_series_group(run->image, run->image_len, run->image_dma, port->stage->mask,
+                                    mode, run->gr.dma, run->gr.seq, run->gr.data_pa, chain_expected,
+                                    run->gr.ops_pa, series_count, p->depth);
         slot = &series_code[run->gr.seq % series_count];
         if (gcl_is_chain(run->step) && run->gr.data_pa)
             return gcl_series_chain(run->image, run->image_len, run->image_dma, port->stage->mask,
                                     mode, slot->ops, slot->len, run->gr.dma, run->gr.seq,
                                     run->gr.data_pa, chain_expected, run->gr.ops_pa,
-                                    run->step == GCL_RESIDENT ? series_count : 0);
+                                    gcl_resident(run->step) ? series_count : 0);
         if (run->gr.data_pa)
             return gcl_series_vram(run->image, run->image_len, run->image_dma, port->stage->mask,
                                    mode, slot->ops, slot->len, run->gr.dma, run->gr.seq,
                                    run->gr.data_pa);
-        return gcl_series_image(run->image, run->image_len, run->image_dma, port->stage->mask,
+        /* Before the VRAM lease only the single-lane SYS draft is published to the verifier. */
+        return gcl_series_image(run->image, GCL_GR_IMAGE + PG, run->image_dma, port->stage->mask,
                                 mode, slot->ops, slot->len, run->gr.dma, run->gr.seq);
     }
     if (run->step == 52)
@@ -1112,7 +1131,7 @@ int gcl_gr_prepare(struct gcl_port *port, u64 pa, u64 bytes, const u32 *sizes, u
             return -ERANGE;
         /* The first draft used SYS before the lease was known. Replace both
          * PTEs and verify the whole image before publishing this root. */
-        if (run->step == GCL_RESIDENT) {
+        if (gcl_resident(run->step)) {
             u64 ops = gcl_gr_ops_pa(pa, bytes, sizes, series_count);
             u64 len = (u64)series_count * PG;
 
@@ -1792,7 +1811,9 @@ lost:
  * the prefetch guard in groups of six consecutive physical pages. */
 static u32 gcl_gr_signal(const struct gcl_live *r, u32 lane)
 {
-    size_t off = lane ? (15 + 6 * (lane - 1)) * PG : GCL_FENCE_OFFSET;
+    size_t first = gcl_resident(r->step) ? 16 : 15;
+    size_t stride = gcl_resident(r->step) ? 4 : 6;
+    size_t off = lane ? (first + stride * (lane - 1)) * PG : GCL_FENCE_OFFSET;
     const __le32 *word = (const __le32 *)(r->image + off);
 
     return le32_to_cpu(READ_ONCE(*word));
@@ -1811,10 +1832,10 @@ static int gcl_gr_transfer(struct gcl_port *port, u32 selector, bool upload)
         !r->gr.data_pa || r->gr.data_pa != gcl_gr_data_pa(r->gr.pa, r->gr.bytes, r->gr.sizes) ||
         readl(bar + GCL_WINDOW) != selector || readl(bar) != r->boot0)
         return -ESTALE;
-    if (r->step == GCL_RESIDENT && (!r->gr.ops_pa ||
+    if (gcl_resident(r->step) && (!r->gr.ops_pa ||
         r->gr.ops_pa != gcl_gr_ops_pa(r->gr.pa, r->gr.bytes, r->gr.sizes, series_count)))
         return -ESTALE;
-    for (page = 0; page < 2 + (r->step == GCL_RESIDENT ? series_count : 0); page++) {
+    for (page = 0; page < 2 + (gcl_resident(r->step) ? series_count : 0); page++) {
         bool code = page >= 2;
         u64 pa = code ? r->gr.ops_pa + (u64)(page - 2) * PG : r->gr.data_pa + (u64)page * PG;
         u32 within = pa & (SZ_1M - 1);
@@ -1887,7 +1908,7 @@ static int gcl_gr_group(struct gcl_port *port, void __iomem *userd, u32 selector
                 return -ESTALE;
         dma_rmb();
         if (gcl_is_series(r->step) &&
-            (r->gr.seq != seq - 1 || gcl_gr_image(port, 2)))
+            (r->gr.seq != seq - depth || (depth == 1 && gcl_gr_image(port, 2))))
             return -ESTALE;
         r->gr.seq = seq;
         rc = gcl_gr_image(port, 4);
@@ -1951,7 +1972,7 @@ static int gcl_gr_group(struct gcl_port *port, void __iomem *userd, u32 selector
                 if (rc)
                     return rc;
             }
-            rc = gcl_gr_image(port, depth > 1 ? 5 : 2);
+            rc = gcl_gr_image(port, depth > 1 && !gcl_is_chain(r->step) ? 5 : 2);
             if (rc) {
                 dev_err(&port->p->dev, "GCL_GR_MISMATCH seq=%u byte=%d rc=%d\n",
                         seq, gcl_gr_image(port, 3), rc);
@@ -1974,7 +1995,7 @@ static int gcl_gr_group(struct gcl_port *port, void __iomem *userd, u32 selector
                 r->gr.minimum = ns;
             r->gr.maximum = max(r->gr.maximum, ns);
             r->gr.elapsed += ns;
-            r->gr.checked += r->image_len - (r->step == GCL_RESIDENT ? PG : 0);
+            r->gr.checked += r->image_len - (gcl_resident(r->step) ? PG : 0);
             if (gcl_is_chain(r->step) && seq + count < jobs)
                 r->gr.checked -= 2 * PG;
             for (lane = 0; lane < count; lane++)
@@ -2474,8 +2495,9 @@ static int gcl_vm_verify(struct gcl_port *port)
         u32 cursor = jobs % GCL_RING_ENTRIES;
         u32 release = jobs ? GCL_GR_TAG + gcl_gr_bias(run->step) + jobs - 1 : 0;
         expected = 17 + 8 * golden + 8 * compute;
-        mapped = 9 + (prog || gcl_is_series(run->step)) + 6 * (depth - 1) + run->gr.mapped;
-        if (run->step == GCL_RESIDENT)
+        mapped = 9 + (prog || gcl_is_series(run->step)) + run->gr.mapped;
+        mapped += (gcl_resident(run->step) ? 4 : 6) * (depth - 1);
+        if (gcl_resident(run->step))
             mapped += series_count - 1;
         if (!rc && (gcl_method_check(port) || run->method_bytes != t[16] || t[33] != PG ||
                     t[34] != PG || t[35] != 1 || t[36] != 1 || t[41] || t[42] ||
@@ -2487,10 +2509,10 @@ static int gcl_vm_verify(struct gcl_port *port)
                     run->gr.wraps != jobs / GCL_RING_ENTRIES ||
                     (prog && (run->gr.payload != 129 || run->gr.digest != prog->digest)) ||
                     (p && (run->gr.payload != p->words || run->gr.digest != p->digest)) ||
-                    (run->step == GCL_RESIDENT && (run->gr.uploaded != series_count * PG ||
+                    (gcl_resident(run->step) && (run->gr.uploaded != series_count * PG ||
                      run->gr.verified != series_count * PG)) ||
                     run->gr.checked != kicks * (gcl_gr_bytes(run->step) -
-                        (run->step == GCL_RESIDENT ? PG : 0)) -
+                        (gcl_resident(run->step) ? PG : 0)) -
                         (gcl_is_chain(run->step) ? (kicks - 1) * 2 * PG : 0) || !!run->gr.elapsed != submit))
             rc = -EIO;
         dev_info(&port->p->dev, "GCL_GR_CONTEXT golden=%u compute=%u enabled=%u disabled=%u freed=%u restored=%u rc=%d\n",
@@ -2510,7 +2532,7 @@ static int gcl_vm_verify(struct gcl_port *port)
             dev_info(&port->p->dev, "GCL_GR_TIMING vram=%u spin_us=%u prepare_ns=%llu submit_ns=%llu wait_ns=%llu check_ns=%llu polls=%llu sleeps=%llu rc=%d\n",
                      !!run->gr.data_pa, gr_spin_us, run->gr.prepare_ns, run->gr.submit_ns,
                      run->gr.wait_ns, run->gr.check_ns, run->gr.polls, run->gr.sleeps, rc);
-            if (run->step == GCL_RESIDENT)
+            if (gcl_resident(run->step))
                 dev_info(&port->p->dev, "GCL_GR_RESIDENT pages=%u uploaded=%u verified=%u rc=%d\n",
                          series_count, run->gr.uploaded, run->gr.verified, rc);
         } else if (prog)

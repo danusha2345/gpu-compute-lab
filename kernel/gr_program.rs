@@ -5,9 +5,16 @@ use super::*;
 #[path = "program_code.rs"]
 mod code;
 
+#[path = "gr_groups.rs"]
+mod groups;
 #[cfg(test)]
 #[path = "gr_program_tests.rs"]
 mod tests;
+#[cfg(test)]
+use groups::gcl_series_group;
+#[cfg(test)]
+#[path = "gr_groups_tests.rs"]
+mod groups_tests;
 
 const PROGRAM_LEN: usize = EXTENDED + 4096;
 const INTERPRETER: &[u8; 2048] = include_bytes!("interpreter.sm86");

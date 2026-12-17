@@ -23,6 +23,7 @@ Step 52 checks a seven-instruction client program using the same interpreter.
 Step 53 rotates three bytecode programs over 519 submissions on one channel.
 Step 54 chains their results between two resident VRAM pages and reads both back once.
 Step 55 also keeps the three bytecode pages in VRAM for the whole chain.
+Steps 56-58 submit groups of 2, 4 and 8 launches sharing those pages.
 """
 import argparse
 import hashlib
@@ -62,7 +63,9 @@ OP_TAGS = tuple(dict.fromkeys(tuple(tag for _, tag in CE_EVENTS) + GR_EVENTS +
                                "GCL_GR_CHAIN")
                               + VM_EVENTS))
 OP_RECORD = re.compile(r"\b(?:GCL_(?:CE|GR)_\w+|" + "|".join(OP_TAGS) + r")\b")
-GR_JOBS = {42: 2, 43: 16, 44: 519, 45: 2, 46: 16, 47: 519, 48: 519, 53: 519, 54: 519, 55: 519}
+GR_RESIDENT = {55: 1, 56: 2, 57: 4, 58: 8}
+GR_JOBS = {42: 2, 43: 16, 44: 519, 45: 2, 46: 16, 47: 519, 48: 519, 53: 519, 54: 519,
+           **dict.fromkeys(GR_RESIDENT, 519)}
 GR_BATCH_DEPTH = {45: 2, 46: 4, 47: 8, 48: 7}
 GR_LENGTHS = (1, 127, 128, 129, 1023, 1024, 65, 257)
 # CRC32 of all 4 KiB DST pages in submission order, including inactive tails.
@@ -73,8 +76,8 @@ GR_PROGRAMS = {49: (0, 1, "5a5aac70"), 50: (1, 8, "38477020"),
 # Step -> (programs, words per launch, destination CRC32). The chain reports
 # final A and B pages, while step 53 covers all destination pages in sequence.
 GR_CLIENT_SERIES = {53: (3, 129, "2221315e"), 54: (3, 129, "de7689c5"),
-                    55: (3, 129, "de7689c5")}
-GR_CHAIN_SRC = {54: "549fde87", 55: "549fde87"}
+                    **dict.fromkeys(GR_RESIDENT, (3, 129, "de7689c5"))}
+GR_CHAIN_SRC = dict.fromkeys((54, *GR_RESIDENT), "549fde87")
 # GCL_GR_RUN reports the last command length, not the combined payload.
 GR_WORDS = {33: 0, 34: 0, 35: 0, 36: 1, 37: 127, 38: 128, 39: 129, 40: 1023, 41: 1024,
             **{step: 129 for step in GR_PROGRAMS},
@@ -198,7 +201,7 @@ def engine_report(row, addr, report):
     channels, _, rom, falcon = report
     require(channels and falcon, f"{addr} engine run without channels or Falcon images")
     _, _, stride = falcon
-    step = int(field(row, "step", "[1-9]|[1-4][0-9]|5[0-5]"))
+    step = int(field(row, "step", "[1-9]|[1-4][0-9]|5[0-8]"))
     frts = int(step >= 3)
     imem = int(field(rom, "imem", r"\d+"))
     sizes = [("gsp_imem", imem), ("gsp_dmem", stride - imem)]
@@ -373,10 +376,10 @@ def validate_gr_stream(rows, step, elapsed, depth, kicks):
         cycles, tail = divmod(jobs, len(GR_LENGTHS))
         words = cycles * sum(GR_LENGTHS) + sum(GR_LENGTHS[:tail])
         crc = GR_DST_CRC[jobs]
-    if depth > 1:
+    if step in GR_BATCH_DEPTH:
         prefix += f"depth={depth} "
     prefix += f"kicks={kicks} wraps={jobs//512} "
-    if depth > 1:
+    if step in GR_BATCH_DEPTH:
         # A batch ending exactly at the boundary wraps without a split.
         split = sum(first % 512 + min(depth, jobs-first) > 512
                     for first in range(0, jobs, depth))
@@ -404,11 +407,11 @@ def validate_gr(rows, step):
     run = one(rows, "GCL_GR_RUN ", "")
     words = GR_WORDS[step]
     jobs = GR_JOBS.get(step, int(words > 0))
-    depth = GR_BATCH_DEPTH.get(step, 1)
+    depth = GR_RESIDENT.get(step, GR_BATCH_DEPTH.get(step, 1))
     kicks = (jobs + depth - 1) // depth
-    # Every additional slot maps its own push, signal, SRC, DST, CB0 and QMD.
+    # Resident slots share A/B. Each maps only push, signal, CB0 and QMD.
     # Verify the full image on each kick, including slots unused in the tail.
-    extra_pages = 6 * (depth - 1)
+    extra_pages = (4 if step in GR_RESIDENT else 6) * (depth - 1)
     cursor = jobs % 512
     release = 0x9c310086 + jobs - 1 if jobs else 0
     if step in GR_PROGRAMS or step in GR_CLIENT_SERIES:
@@ -425,7 +428,7 @@ def validate_gr(rows, step):
         # A and B stay on the GPU between submissions. Only the final kick
         # includes their two complete pages in the host verification count.
         checked -= (kicks - 1) * 2 * 4096
-    if step == 55:
+    if step in GR_RESIDENT:
         # Count resident OPS separately, once per program rather than per kick.
         checked -= kicks * 4096
         extra_pages += 2
@@ -463,7 +466,7 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
         expected.append(gr_stream_tag(step))
         if step in GR_CHAIN_SRC or (step == 53 and "GCL_GR_TIMING " in kernel):
             expected.append("GCL_GR_TIMING")
-        if step == 55:
+        if step in GR_RESIDENT:
             expected.append("GCL_GR_RESIDENT")
     elif step in GR_PROGRAMS:
         expected.append("GCL_GR_PROGRAM")
@@ -810,7 +813,7 @@ def add_mode_args(parser):
              "gr-one", "gr-127", "gr-128", "gr-129", "gr-1023", "gr-1024",
              "gr-reuse", "gr-stream", "gr-wrap", "gr-pair", "gr-batch", "gr-batch-wrap", "gr-cross",
              "gr-program-one", "gr-program-mix", "gr-program-full", "gr-client", "gr-series",
-             "gr-chain", "gr-resident")
+             "gr-chain", "gr-resident", "gr-resident-2", "gr-resident-4", "gr-resident-8")
     for step, name in enumerate(names, 3):
         modes.add_argument("--" + name, dest="step", action="store_const", const=step)
 

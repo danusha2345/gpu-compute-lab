@@ -529,7 +529,7 @@ fn chain_rejects_bad_reference_and_control_state() {
     let code = [0; 8];
     // SAFETY: all pointers are backed by valid storage; invalid ranges are rejected.
     unsafe {
-        assert_eq!(gcl_chain_reference(p, code.as_ptr(), 8, 519), INVALID);
+        assert_eq!(gcl_chain_reference(p, code.as_ptr(), 8, 4096), INVALID);
         assert_eq!(gcl_chain_reference(p, code.as_ptr(), 7, 0), INVALID);
         assert_eq!(gcl_chain_reference(p, p.cast(), 8, 0), INVALID);
         assert_eq!(

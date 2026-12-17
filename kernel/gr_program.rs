@@ -500,7 +500,7 @@ pub unsafe extern "C" fn gcl_chain_reference(
     n: usize,
     seq: u32,
 ) -> i32 {
-    if seq >= SERIES_LIMIT || ptr.is_null() || n > code::MAX || !pair_disjoint(expected, ptr, n) {
+    if seq >= RANGE_LIMIT || ptr.is_null() || n > code::MAX || !pair_disjoint(expected, ptr, n) {
         return INVALID;
     }
     // SAFETY: private bounded upload, checked for overlap before borrowing.

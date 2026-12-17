@@ -9,9 +9,14 @@ const INVALID: i32 = -22;
 const BAD: i32 = -74;
 
 fn observe(first: u32, get: u32, bias: u32, releases: &[u32]) -> i32 {
+    observe_range(first, get, bias, releases, 519)
+}
+
+fn observe_range(first: u32, get: u32, bias: u32, releases: &[u32], jobs: u32) -> i32 {
     let count = releases.len() as u32;
     if !(1..=8).contains(&count)
-        || first > 519 - count
+        || count > jobs
+        || first > jobs - count
         || (bias != 0 && (bias > 3 || count != 1 || first != 0))
     {
         return INVALID;
@@ -52,6 +57,36 @@ pub unsafe extern "C" fn gcl_gr_progress(
     observe(first, get, bias, unsafe {
         core::slice::from_raw_parts(words, count as usize)
     })
+}
+
+/// # Safety
+/// Caller provides a copied, CPU-owned snapshot of count initialized words.
+/// GET wraps modulo 512, while release tags are absolute within the range.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_gr_range_progress(
+    first: u32,
+    count: u32,
+    get: u32,
+    bias: u32,
+    words: *const u32,
+    jobs: u32,
+) -> i32 {
+    if !(1..=super::RANGE_LIMIT).contains(&jobs)
+        || bias != 0
+        || !(1..=8).contains(&count)
+        || words.is_null()
+        || !words.is_aligned()
+    {
+        return INVALID;
+    }
+    // SAFETY: private snapshot with checked length.
+    observe_range(
+        first,
+        get,
+        bias,
+        unsafe { core::slice::from_raw_parts(words, count as usize) },
+        jobs,
+    )
 }
 
 #[cfg(test)]
@@ -115,5 +150,24 @@ mod tests {
         assert_eq!(progress(u32::MAX, 0, &[0]), INVALID);
         assert_eq!(progress(0, 0, &[0; 9]), INVALID);
         assert_eq!(progress(0, 0, &[]), INVALID);
+    }
+
+    #[test]
+    fn check_range_across_eight_turns() {
+        let sample = |first, count, get, bias, jobs| {
+            let releases: [u32; 8] = core::array::from_fn(|i| TAG + first + i as u32);
+            // SAFETY: complete CPU snapshot.
+            unsafe { gcl_gr_range_progress(first, count, get, bias, releases.as_ptr(), jobs) }
+        };
+        for first in (0..4096).step_by(8) {
+            assert_eq!(sample(first, 8, (first + 8) % 512, 0, 4096), 1);
+            assert_eq!(sample(first, 8, first % 512, 0, 4096), 0);
+        }
+        assert_eq!(sample(1024, 7, 7, 0, 1031), 1);
+        assert_eq!(sample(1024, 8, 8, 0, 1031), INVALID);
+        assert_eq!(sample(0, 8, 8, 0, 1), INVALID);
+        assert_eq!(sample(0, 1, 1, 1, 1), INVALID);
+        assert_eq!(sample(0, 1, 1, 0, 4097), INVALID);
+        assert_eq!(sample(0, 1, 1, 0, 0), INVALID);
     }
 }

@@ -5,7 +5,7 @@
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 die() { echo "STOP: $*" >&2; exit 1; }
-[[ $EUID == 0 && $# -ge 3 && $# -le 7 && $1 == --idle-greeter ]] || die 'expected --idle-greeter BDF SHA256 [--hardware|--hardware-rom|--limits|--reset-falcon|--frts|--shutdown|--gsp|--vm|--ce-info|--pramin-read|--pramin|--ce-context|--ce-channel|--ce-bind|--ce-object|--ce-mapped|--ce-idle|--ce-copy|--ce-roundtrip|--ce-reuse|--ce-bytes|--ce-wrap|--ce-pair|--ce-batch|--ce-batch-wrap|--ce-split|--ce-cross|--ce-edges|--ce-large|--ce-scatter|--ce-striped|--ce-remap|--ce-rotate|--ce-tlb-wrap|--gr-info|--gr-golden|--gr-context|--gr-one|--gr-127|--gr-128|--gr-129|--gr-1023|--gr-1024|--gr-reuse|--gr-stream|--gr-wrap|--gr-pair|--gr-batch|--gr-batch-wrap|--gr-cross|--gr-program-one|--gr-program-mix|--gr-program-full|--gr-client=HEX|--gr-series=HEX:HEX:...|--gr-chain=HEX:HEX:...|--gr-resident=HEX:HEX:...|--gr-resident-[248]=HEX:HEX:...] [(--boot-id | --stage | --channels N) [PEER]]'
+[[ $EUID == 0 && $# -ge 3 && $# -le 7 && $1 == --idle-greeter ]] || die 'expected --idle-greeter BDF SHA256 [--hardware|--hardware-rom|--limits|--reset-falcon|--frts|--shutdown|--gsp|--vm|--ce-info|--pramin-read|--pramin|--ce-context|--ce-channel|--ce-bind|--ce-object|--ce-mapped|--ce-idle|--ce-copy|--ce-roundtrip|--ce-reuse|--ce-bytes|--ce-wrap|--ce-pair|--ce-batch|--ce-batch-wrap|--ce-split|--ce-cross|--ce-edges|--ce-large|--ce-scatter|--ce-striped|--ce-remap|--ce-rotate|--ce-tlb-wrap|--gr-info|--gr-golden|--gr-context|--gr-one|--gr-127|--gr-128|--gr-129|--gr-1023|--gr-1024|--gr-reuse|--gr-stream|--gr-wrap|--gr-pair|--gr-batch|--gr-batch-wrap|--gr-cross|--gr-program-one|--gr-program-mix|--gr-program-full|--gr-client=HEX|--gr-series=HEX:HEX:...|--gr-chain=HEX:HEX:...|--gr-resident=HEX:HEX:...|--gr-resident-[248]=HEX:HEX:...|--gr-busy=HEX:HEX:...|--gr-hybrid=HEX:HEX:...|--gr-long=HEX:HEX:...|--gr-range=N:HEX:HEX:...] [(--boot-id | --stage | --channels N) [PEER]]'
 bdf=$2
 hash=$3
 peer=
@@ -19,6 +19,7 @@ shift 3
 hardware=0
 rom=0
 step=0
+gr_jobs=0
 case ${1:-} in
     --limits) step=1 ;;
     --reset-falcon) step=2 ;;
@@ -71,14 +72,20 @@ case ${1:-} in
     --gr-program-one) step=49 ;;
     --gr-program-mix) step=50 ;;
     --gr-program-full) step=51 ;;
-    --gr-series=*|--gr-series-fast=*|--gr-series-vram=*|--gr-chain=*|--gr-resident=*|--gr-resident-[248]=*)
+    --gr-series=*|--gr-series-fast=*|--gr-series-vram=*|--gr-chain=*|--gr-resident=*|--gr-resident-[248]=*|--gr-busy=*|--gr-hybrid=*|--gr-long=*|--gr-range=*)
         spin=24
         vram=0
         case "$1" in
             --gr-series-fast=*) spin=80 ;;
-            --gr-series-vram=*|--gr-chain=*|--gr-resident=*|--gr-resident-[248]=*) spin=80; vram=1 ;;
+            --gr-series-vram=*|--gr-chain=*|--gr-resident=*|--gr-resident-[248]=*|--gr-busy=*|--gr-hybrid=*|--gr-long=*|--gr-range=*) spin=80; vram=1 ;;
         esac
         series=${1#*=}
+        if [[ $1 == --gr-range=* ]]; then
+            gr_jobs=${series%%:*}
+            [[ $series == *:* && $gr_jobs =~ ^[1-9][0-9]{0,3}$ ]] &&
+                (( gr_jobs <= 4096 )) || die 'expected --gr-range=1..4096:HEX:HEX:...'
+            series=${series#*:}
+        fi
         [[ $series =~ ^[0-9a-f]+(:[0-9a-f]+)+$ ]] || die 'invalid GR series'
         IFS=: read -r -a programs <<< "$series"
         (( ${#programs[@]} <= 8 )) || die 'too many programs'
@@ -92,6 +99,9 @@ case ${1:-} in
             --gr-resident-2=*) step=56 ;;
             --gr-resident-4=*) step=57 ;;
             --gr-resident-8=*) step=58 ;;
+            --gr-busy=*) step=59 ;;
+            --gr-hybrid=*) step=60 ;;
+            --gr-long=*|--gr-range=*) step=61 ;;
         esac ;;
     --gr-client=*)
         client_hex=${1#*=}
@@ -270,6 +280,19 @@ need_flr=no
 restore_base=no
 removed=()
 released=()
+falcon_write_failed() {
+    local dev=$pci/$bdf
+    local expected="GCL_RECOVERED bdf=$bdf step=$step flr=1 wpr=0 bus_master=0 pending=0 riscv=0"
+    # Accept only the complete, newline-terminated sysfs record for this
+    # device and request. The module has reset it and released DMA already.
+    if [[ $need_flr == yes && $attr == "$dev/gcl_falcon" && $(owner "$dev") == gcl_pci ]] &&
+        cmp -s "$attr" <(printf '%s\n' "$expected") &&
+        [[ $(owner "$dev") == gcl_pci ]]; then
+        need_flr=no
+        echo "$expected" >&2
+    fi
+    die 'Falcon request failed'
+}
 recovery_stop() {
     die "RECOVERY_FAILED pci=$bdf method=flr reason=$1 nvidia_and_gdm_restore=blocked"
 }
@@ -376,7 +399,8 @@ module_args=(bdf="$bdf" boot_id="$read_id")
 if (( stage )); then module_args+=(stage=1); fi
 if (( rom )); then module_args+=(stage_rom=1); fi
 if (( step )); then module_args+=(falcon_step="$step"); fi
-if (( step >= 53 && step <= 58 )); then module_args+=(gr_series="$series" gr_spin_us="$spin" gr_vram="$vram"); fi
+if (( step >= 53 && step <= 61 )); then module_args+=(gr_series="$series" gr_spin_us="$spin" gr_vram="$vram"); fi
+if (( gr_jobs )); then module_args+=(gr_jobs="$gr_jobs"); fi
 if (( step == 52 )); then module_args+=(gr_client="$client_hex"); fi
 if (( channels )); then module_args+=(stage_channels="$channels"); fi
 if [[ -n $peer ]]; then module_args+=(peer_bdf="$peer"); fi
@@ -443,7 +467,7 @@ if (( step )); then
         [[ " $reset_saved " == " flr "* ]] || die 'FLR is not the first reset method'
         need_flr=yes
     fi
-    printf '%s' "$bdf" > "$attr" || die 'Falcon request failed'
+    printf '%s' "$bdf" > "$attr" || falcon_write_failed
     outcome=$(cat "$attr") || die 'missing Falcon result'
     [[ $outcome == "$(cat "$attr")" && $outcome == "GCL_ENGINE bdf=$bdf step=$step "* &&
        $outcome == *" bus_master=0 pending=0 riscv=0 rc=0" ]] || die 'unstable or incomplete Falcon result'

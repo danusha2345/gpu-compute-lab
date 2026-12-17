@@ -13,6 +13,7 @@ mod gpu;
 mod program_image;
 #[allow(unused_imports)]
 pub(crate) use program_image::client_program;
+const RANGE_LIMIT: u32 = 4096;
 #[path = "gr_progress.rs"]
 mod progress;
 #[cfg(test)]
@@ -187,11 +188,11 @@ fn mappings(m: &Image, job: &Job) -> Check {
 
 #[inline(never)]
 fn mappings_for(m: &Image, job: &Job, program: bool) -> Check {
-    group_mappings(m, job, program, 1)
+    group_mappings(m, job, program, 1, job.seq + 1)
 }
 
 #[inline(never)]
-fn group_mappings(m: &Image, job: &Job, program: bool, depth: u32) -> Check {
+fn group_mappings(m: &Image, job: &Job, program: bool, depth: u32, jobs: u32) -> Check {
     let dma = job.dma;
     for (level, table) in m.tables.iter().chain(core::iter::once(&m.ring)).enumerate() {
         for (slot, &raw) in table.iter().enumerate() {
@@ -247,7 +248,7 @@ fn group_mappings(m: &Image, job: &Job, program: bool, depth: u32) -> Check {
                     }
                 }
                 // Group depths divide 512. Reused entries keep the same lane.
-                (5, i) if (i as u32) < job.seq + depth => {
+                (5, i) if (i as u32) < jobs.min(job.seq + depth) => {
                     let lane = (i as u32) & (depth - 1);
                     if lane == 0 {
                         0x0000_3080_4020_3000

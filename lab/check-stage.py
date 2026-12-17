@@ -24,6 +24,7 @@ Step 53 rotates three bytecode programs over 519 submissions on one channel.
 Step 54 chains their results between two resident VRAM pages and reads both back once.
 Step 55 also keeps the three bytecode pages in VRAM for the whole chain.
 Steps 56-58 submit groups of 2, 4 and 8 launches sharing those pages.
+Steps 59-61 measure CPU time with active or hybrid waits, including 1031 launches.
 """
 import argparse
 import hashlib
@@ -63,9 +64,10 @@ OP_TAGS = tuple(dict.fromkeys(tuple(tag for _, tag in CE_EVENTS) + GR_EVENTS +
                                "GCL_GR_CHAIN")
                               + VM_EVENTS))
 OP_RECORD = re.compile(r"\b(?:GCL_(?:CE|GR)_\w+|" + "|".join(OP_TAGS) + r")\b")
-GR_RESIDENT = {55: 1, 56: 2, 57: 4, 58: 8}
+GR_RESIDENT = {55: 1, 56: 2, 57: 4, 58: 8, 59: 8, 60: 8, 61: 8}
+GR_WAIT = {59: 'busy', 60: 'hybrid', 61: 'hybrid'}
 GR_JOBS = {42: 2, 43: 16, 44: 519, 45: 2, 46: 16, 47: 519, 48: 519, 53: 519, 54: 519,
-           **dict.fromkeys(GR_RESIDENT, 519)}
+           **dict.fromkeys(GR_RESIDENT, 519), 61: 1031}
 GR_BATCH_DEPTH = {45: 2, 46: 4, 47: 8, 48: 7}
 GR_LENGTHS = (1, 127, 128, 129, 1023, 1024, 65, 257)
 # CRC32 of all 4 KiB DST pages in submission order, including inactive tails.
@@ -76,8 +78,8 @@ GR_PROGRAMS = {49: (0, 1, "5a5aac70"), 50: (1, 8, "38477020"),
 # Step -> (programs, words per launch, destination CRC32). The chain reports
 # final A and B pages, while step 53 covers all destination pages in sequence.
 GR_CLIENT_SERIES = {53: (3, 129, "2221315e"), 54: (3, 129, "de7689c5"),
-                    **dict.fromkeys(GR_RESIDENT, (3, 129, "de7689c5"))}
-GR_CHAIN_SRC = dict.fromkeys((54, *GR_RESIDENT), "549fde87")
+                    **dict.fromkeys(GR_RESIDENT, (3, 129, "de7689c5")), 61: (3, 129, "01af4a51")}
+GR_CHAIN_SRC = {**dict.fromkeys((54, *GR_RESIDENT), "549fde87"), 61: "9504d162"}
 # GCL_GR_RUN reports the last command length, not the combined payload.
 GR_WORDS = {33: 0, 34: 0, 35: 0, 36: 1, 37: 127, 38: 128, 39: 129, 40: 1023, 41: 1024,
             **{step: 129 for step in GR_PROGRAMS},
@@ -201,7 +203,7 @@ def engine_report(row, addr, report):
     channels, _, rom, falcon = report
     require(channels and falcon, f"{addr} engine run without channels or Falcon images")
     _, _, stride = falcon
-    step = int(field(row, "step", "[1-9]|[1-4][0-9]|5[0-8]"))
+    step = int(field(row, "step", "[1-9]|[1-5][0-9]|6[01]"))
     frts = int(step >= 3)
     imem = int(field(rom, "imem", r"\d+"))
     sizes = [("gsp_imem", imem), ("gsp_dmem", stride - imem)]
@@ -442,6 +444,14 @@ def validate_gr(rows, step):
             "wrong GR dispatch, RELEASE0, byte count or duration")
     if step in GR_JOBS:
         total = validate_gr_stream(rows, step, elapsed, depth, kicks)
+        if step in GR_WAIT:
+            policy = GR_WAIT[step]
+            naps = kicks if policy == "hybrid" else 0
+            row = one(rows, "GCL_GR_WAIT ", "")
+            cpu = int(field(row, "cpu_ns", "[1-9][0-9]{0,9}"))
+            require(cpu <= total + 1_000_000 and
+                    row == f"GCL_GR_WAIT policy={policy} cpu_ns={cpu} naps={naps} rc=0",
+                    "wrong GR wait policy, nap count or CPU time")
         if step in GR_CHAIN_SRC or (step == 53 and any(row.startswith("GCL_GR_TIMING ") for row in rows)):
             timing = re.fullmatch(
                 r"GCL_GR_TIMING vram=([01]) spin_us=(24|80) prepare_ns=([1-9]\d*) "
@@ -468,6 +478,8 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
             expected.append("GCL_GR_TIMING")
         if step in GR_RESIDENT:
             expected.append("GCL_GR_RESIDENT")
+        if step in GR_WAIT:
+            expected.append("GCL_GR_WAIT")
     elif step in GR_PROGRAMS:
         expected.append("GCL_GR_PROGRAM")
     if step >= 6:
@@ -493,6 +505,12 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
     require(len(lifecycle) == (3 if step >= 5 else 2) and
             all(marker in s for s in lifecycle), "missing or foreign DMA lifecycle")
     bind, clear = lifecycle[0], lifecycle[-1]
+    if step in GR_WAIT:
+        proof = [s for s in kernel.splitlines() if "GCL_DMA_CHECK " in s]
+        require(len(proof) == 1 and proof[0].endswith(
+            marker + "GCL_DMA_CHECK root=1 flush=1 image=43 context=257")
+            and kernel.index(bind) < kernel.index(proof[0]) < kernel.index(rows[0]),
+            "missing or invalid DMA check before GR")
     require(re.fullmatch(r"GCL_FLUSH bound=1 prior_present=[01] prior_mapped=[01] verified=1",
                          bind.split(marker)[-1]) and
             clear.endswith(marker + "GCL_FLUSH cleared=1 bus_master=0 pending=0"),
@@ -772,7 +790,7 @@ def self_test(service, kernel, digest):
             cases.append((service.replace(row, bad, 1), kernel.replace(row, bad, 1)))
     op_tags = tuple(tag + " " for tag in OP_TAGS)
     if "GCL_GR_CHAIN " in kernel:
-        op_tags += ("GCL_GR_TIMING ", "GCL_GR_RESIDENT ")
+        op_tags += ("GCL_GR_TIMING ", "GCL_GR_RESIDENT ", "GCL_GR_WAIT ")
     for tag in ("GCL_LIVE ", "GCL_STOP ", "GCL_LOAD ", "GCL_MMU ", "GCL_FLUSH ", "GCL_SEQ_END ") + op_tags:
         for line in kernel.splitlines():
             if tag not in line:
@@ -813,7 +831,8 @@ def add_mode_args(parser):
              "gr-one", "gr-127", "gr-128", "gr-129", "gr-1023", "gr-1024",
              "gr-reuse", "gr-stream", "gr-wrap", "gr-pair", "gr-batch", "gr-batch-wrap", "gr-cross",
              "gr-program-one", "gr-program-mix", "gr-program-full", "gr-client", "gr-series",
-             "gr-chain", "gr-resident", "gr-resident-2", "gr-resident-4", "gr-resident-8")
+             "gr-chain", "gr-resident", "gr-resident-2", "gr-resident-4", "gr-resident-8",
+             "gr-busy", "gr-hybrid", "gr-long")
     for step, name in enumerate(names, 3):
         modes.add_argument("--" + name, dest="step", action="store_const", const=step)
 

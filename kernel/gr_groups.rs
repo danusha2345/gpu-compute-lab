@@ -13,7 +13,7 @@ struct Lane {
 const _: () = assert!(size_of::<Lane>() == 4 * 4096);
 
 #[inline(never)]
-fn stage(image: &mut ProgramImage, slots: &mut [Lane], j: &Job) -> Result<(), i32> {
+fn stage(image: &mut ProgramImage, slots: &mut [Lane], j: &Job, jobs: u32) -> Result<(), i32> {
     if j.seq == 0 {
         // Identity initializes the unused B sentinel. Programs live in VRAM.
         prepare(image, j, Program::Identity)?;
@@ -58,7 +58,7 @@ fn stage(image: &mut ProgramImage, slots: &mut [Lane], j: &Job) -> Result<(), i3
             s.qmd[24] = ((va + 5 * PAGE) as u32).to_le();
             s.qmd[32] = ((va + 14 * PAGE) as u32).to_le();
         }
-        if seq >= SERIES_LIMIT {
+        if seq >= jobs {
             // SAFETY: private slot consists entirely of plain words.
             unsafe { core::ptr::write_bytes(s, 0, 1) };
             continue;
@@ -78,11 +78,12 @@ fn verify_group(
     image: &ProgramImage,
     slots: &[Lane],
     j: &Job,
+    jobs: u32,
     done: bool,
     result: Option<&Pair>,
 ) -> Check {
     let m = &image.m;
-    group_mappings(m, j, true, slots.len() as u32 + 1)?;
+    group_mappings(m, j, true, slots.len() as u32 + 1, jobs)?;
     commands(m, j, done)?;
     if let Some([a, b]) = result {
         check_words(8, &m.src, |k| a[k])?;
@@ -95,7 +96,7 @@ fn verify_group(
         let page = 15 + i * 4;
         let lane = i as u32 + 1;
         let seq = j.seq + lane;
-        if seq >= SERIES_LIMIT {
+        if seq >= jobs {
             for (off, w) in [&s.push, &s.signal, &s.cb, &s.qmd].into_iter().enumerate() {
                 check_words(page + off, w, |_| 0)?;
             }
@@ -148,8 +149,51 @@ pub unsafe extern "C" fn gcl_series_group(
     ops_count: u32,
     depth: u32,
 ) -> i32 {
-    if !matches!(depth, 2 | 4 | 8)
-        || seq >= SERIES_LIMIT
+    // SAFETY: identical allocation and ownership contract, legacy length.
+    unsafe {
+        gcl_series_range(
+            cpu,
+            len,
+            dma,
+            mask,
+            mode,
+            context_dma,
+            seq,
+            vram,
+            expected,
+            ops_pa,
+            ops_count,
+            depth,
+            SERIES_LIMIT,
+        )
+    }
+}
+
+/// Supply the same jobs and depth on every call for this image.
+/// # Safety
+/// Caller owns the complete DMA allocation exclusively. Reserve disjoint
+/// local pages and keep verified bytecode immutable until channel teardown.
+/// Check GET and every release before reuse. Supply a separate immutable
+/// reference and both VRAM readbacks on final completion.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_series_range(
+    cpu: *mut u8,
+    len: usize,
+    dma: u64,
+    mask: u64,
+    mode: u32,
+    context_dma: u64,
+    seq: u32,
+    vram: u64,
+    expected: *const u32,
+    ops_pa: u64,
+    ops_count: u32,
+    depth: u32,
+    jobs: u32,
+) -> i32 {
+    if !(1..=RANGE_LIMIT).contains(&jobs)
+        || !matches!(depth, 2 | 4 | 8)
+        || seq >= jobs
         || seq & (depth - 1) != 0
         || mode > 4
         || mode == 1 && seq != 0
@@ -176,7 +220,7 @@ pub unsafe extern "C" fn gcl_series_group(
         return INVALID;
     }
     let done = matches!(mode, 2 | 3);
-    let result = if done && seq + depth >= SERIES_LIMIT {
+    let result = if done && seq + depth >= jobs {
         if !pair_disjoint(expected, cpu, len) {
             return INVALID;
         }
@@ -218,16 +262,16 @@ pub unsafe extern "C" fn gcl_series_group(
             tag: job.tag - depth,
             ..job
         };
-        if verify_group(image, slots, &prev, true, None).is_err() {
+        if verify_group(image, slots, &prev, jobs, true, None).is_err() {
             return MISMATCH;
         }
     }
     if matches!(mode, 1 | 4)
-        && let Err(rc) = stage(image, slots, &job)
+        && let Err(rc) = stage(image, slots, &job, jobs)
     {
         return rc;
     }
-    match verify_group(image, slots, &job, done, result) {
+    match verify_group(image, slots, &job, jobs, done, result) {
         Err(offset) if mode == 3 => offset,
         Ok(()) if mode == 3 => -1,
         Err(_) => MISMATCH,

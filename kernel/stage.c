@@ -13,6 +13,7 @@
 #include <linux/moduleparam.h>
 #include <linux/hex.h>
 #include <linux/pci.h>
+#include <linux/perf_event.h>
 #include <linux/random.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
@@ -587,7 +588,8 @@ struct gcl_live {
         dma_addr_t dma;
         bool sealed;
         u64 pa, bytes, elapsed, minimum, maximum, total;
-        u64 ops_pa;
+        u64 ops_pa, cpu_ns;
+        u32 naps;
         u32 uploaded, verified;
         u64 data_pa, prepare_ns, submit_ns, wait_ns, check_ns, polls, sleeps;
         u32 seq, done, kicks, wraps, split, payload, digest, src_crc;
@@ -732,7 +734,7 @@ static const struct gcl_ce_profile gcl_ce_profiles[] = {
     [30] = { 4, 2, 2, 32768, 8192, 8192 },
     [31] = { 16, 2, 2, 131072, 8192, 8192 },
     [32] = { 1040, 2, 2, 8519680, 8192, 8192 },
-    [33 ... 58] = { 0, 1, 1 }, /* GR does not use a CE job profile. */
+    [33 ... 61] = { 0, 1, 1 }, /* GR does not use a CE job profile. */
 };
 
 static const struct gcl_ce_profile *gcl_profile(u32 step)
@@ -806,7 +808,14 @@ struct gcl_gr_profile {
 #define GCL_CHAIN 54U
 #define GCL_RESIDENT 55U
 #define GCL_GROUP_FIRST 56U
-#define GCL_GROUP_LAST 58U
+#define GCL_WAIT_BUSY 59U
+#define GCL_WAIT_HYBRID 60U
+#define GCL_WAIT_LONG 61U
+#define GCL_GROUP_LAST GCL_WAIT_LONG
+
+extern int gcl_series_range(u8 *, size_t, u64, u64, u32, u64, u32, u64,
+                            const u32 *, u64, u32, u32, u32);
+extern int gcl_gr_range_progress(u32, u32, u32, u32, const u32 *, u32);
 
 static bool gcl_resident(u32 step)
 {
@@ -845,6 +854,9 @@ static u32 gcl_chain_crc(const u8 *page)
     return ~crc;
 }
 
+static unsigned int gr_jobs;
+module_param(gr_jobs, uint, 0400);
+MODULE_PARM_DESC(gr_jobs, "Step 61 only: 1..4096 launches (zero selects 1031)");
 static unsigned int gr_spin_us = 24;
 static bool gr_vram;
 module_param(gr_spin_us, uint, 0400);
@@ -890,7 +902,9 @@ static int __init gcl_series_init(bool chain)
     memzero_explicit(series_hex, sizeof(series_hex));
     if (series_count < 2)
         return -EINVAL;
-    for (seq = 0; seq < GCL_SERIES_JOBS; ++seq) {
+    if (!chain && series_profile.jobs != ARRAY_SIZE(series_crc))
+        return -EINVAL;
+    for (seq = 0; seq < series_profile.jobs; ++seq) {
         const struct gcl_series_code *slot = &series_code[seq % series_count];
 
         if (chain) {
@@ -952,7 +966,15 @@ int __init gcl_client_init(u32 step)
         return -EINVAL;
     if (gcl_is_chain(step) && (!gr_vram || gr_spin_us != 80))
         return -EINVAL;
-    if (step >= GCL_GROUP_FIRST && step <= GCL_GROUP_LAST)
+    if ((gr_jobs && step != GCL_WAIT_LONG) || gr_jobs > 4096)
+        return -EINVAL;
+    if (step == GCL_WAIT_LONG) {
+        series_profile.jobs = gr_jobs ?: 1031;
+        series_profile.words = series_profile.jobs * 129;
+    }
+    if (step >= GCL_WAIT_BUSY && step <= GCL_WAIT_LONG)
+        series_profile.depth = 8;
+    else if (step >= GCL_GROUP_FIRST && step < GCL_WAIT_BUSY)
         series_profile.depth = 2U << (step - GCL_GROUP_FIRST);
     if (gcl_is_series(step))
         return n ? -EINVAL : gcl_series_init(gcl_is_chain(step));
@@ -1029,6 +1051,10 @@ static int gcl_gr_image(struct gcl_port *port, u32 mode)
 
         if (!p || run->gr.seq >= p->jobs || series_count < 2)
             return -EINVAL;
+        if (run->step == GCL_WAIT_LONG && run->gr.data_pa)
+            return gcl_series_range(run->image, run->image_len, run->image_dma, port->stage->mask,
+                                    mode, run->gr.dma, run->gr.seq, run->gr.data_pa, chain_expected,
+                                    run->gr.ops_pa, series_count, p->depth, p->jobs);
         if (p->depth > 1 && run->gr.data_pa)
             return gcl_series_group(run->image, run->image_len, run->image_dma, port->stage->mask,
                                     mode, run->gr.dma, run->gr.seq, run->gr.data_pa, chain_expected,
@@ -1947,6 +1973,15 @@ static int gcl_gr_group(struct gcl_port *port, void __iomem *userd, u32 selector
      * PUT and the complete readback are still required before reuse. */
     doorbell = ktime_get_ns();
     spin_until = doorbell + gr_spin_us * NSEC_PER_USEC;
+    if (r->step == GCL_WAIT_HYBRID || r->step == GCL_WAIT_LONG) {
+        /* Sleep once per group. Only the diagnostic profile uses this
+         * estimate. Preserve the absolute watchdog and every release check. */
+        u32 nap_us = 12 * count;
+
+        usleep_range(nap_us, nap_us + 10);
+        r->gr.naps++;
+        spin_until = ktime_get_ns() + gr_spin_us * NSEC_PER_USEC;
+    }
     do {
         for (lane = 0; lane < count; lane++)
             snapshot[lane] = gcl_gr_signal(r, lane);
@@ -1955,7 +1990,10 @@ static int gcl_gr_group(struct gcl_port *port, void __iomem *userd, u32 selector
             r->get = readl(userd + GCL_GP_GET);
             r->gr.polls++;
         }
-        rc = gcl_gr_progress(seq, count, r->get, gcl_gr_bias(r->step), snapshot);
+        if (r->step == GCL_WAIT_LONG)
+            rc = gcl_gr_range_progress(seq, count, r->get, 0, snapshot, jobs);
+        else
+            rc = gcl_gr_progress(seq, count, r->get, gcl_gr_bias(r->step), snapshot);
         if (rc < 0)
             return rc;
         if (rc == 1) {
@@ -2019,7 +2057,14 @@ static int gcl_gr_group(struct gcl_port *port, void __iomem *userd, u32 selector
     return -ETIMEDOUT;
 }
 
-static int gcl_gr_launch(struct gcl_port *port, u32 runlist)
+static u64 gcl_task_ns(struct perf_event *clock)
+{
+    u64 enabled, running;
+
+    return perf_event_read_value(clock, &enabled, &running);
+}
+
+static int gcl_gr_launch(struct gcl_port *port, u32 runlist, struct perf_event *clock)
 {
     struct gcl_live *r = port->run;
     void __iomem *bar = port->bar;
@@ -2027,7 +2072,7 @@ static int gcl_gr_launch(struct gcl_port *port, u32 runlist)
     const struct gcl_gr_profile *p = gcl_gr_profile(r->step);
     const struct gcl_program_profile *prog = gcl_program_profile(r->step);
     u32 seq, jobs = p ? p->jobs : 1, depth = p ? p->depth : 1;
-    u64 pa = r->ap.addr[1], start, deadline;
+    u64 pa = r->ap.addr[1], start, deadline, cpu_start = 0;
     u32 selector = (pa & ~(u64)(SZ_1M - 1)) >> 16;
     void __iomem *userd = bar + GCL_APERTURE + (pa & (SZ_1M - 1));
     int rc = -ESTALE;
@@ -2036,6 +2081,24 @@ static int gcl_gr_launch(struct gcl_port *port, u32 runlist)
         r->step < 35 || !r->gr.enabled || r->gr.disabled ||
         r->gr.words > 1024 || gcl_vm_check(port, false))
         return rc;
+    if (r->step >= GCL_WAIT_BUSY) {
+        size_t off;
+
+        /* Confirm that every control page still has an IOMMU translation
+         * after GSP context creation, before the first doorbell. */
+        if (!r->domain || iommu_get_domain_for_dev(&port->p->dev) != r->domain ||
+            !iommu_iova_to_phys(r->domain, r->root_dma) ||
+            !iommu_iova_to_phys(r->domain, port->flush_dma))
+            return -ESTALE;
+        for (off = 0; off < r->image_len; off += PG)
+            if (!iommu_iova_to_phys(r->domain, r->image_dma + off))
+                return -ESTALE;
+        for (off = 0; off < GCL_GR_TABLES; off += PG)
+            if (!iommu_iova_to_phys(r->domain, r->gr.dma + off))
+                return -ESTALE;
+        dev_info(&port->p->dev, "GCL_DMA_CHECK root=1 flush=1 image=%zu context=%u\n",
+                 (size_t)r->image_len / PG, GCL_GR_TABLES / PG);
+    }
     r->visited = true;
     writel(selector, bar + GCL_WINDOW);
     if (readl(bar + GCL_WINDOW) != selector)
@@ -2051,6 +2114,8 @@ static int gcl_gr_launch(struct gcl_port *port, u32 runlist)
         goto out;
     }
     start = ktime_get_ns();
+    if (clock)
+        cpu_start = gcl_task_ns(clock);
     deadline = start + 2ULL * NSEC_PER_SEC;
     for (seq = 0; seq < jobs; seq += depth) {
         rc = gcl_gr_group(port, userd, selector, runlist, seq, deadline);
@@ -2062,6 +2127,8 @@ static int gcl_gr_launch(struct gcl_port *port, u32 runlist)
             goto out;
         }
     }
+    if (clock)
+        r->gr.cpu_ns = gcl_task_ns(clock) - cpu_start;
     r->gr.total = ktime_get_ns() - start;
     if (r->gr.total > 2ULL * NSEC_PER_SEC || r->gr.total < r->gr.elapsed ||
         r->gr.done != jobs || r->gr.kicks != DIV_ROUND_UP(jobs, depth) ||
@@ -2103,8 +2170,25 @@ int gcl_gr_event(struct gcl_port *port, u32 phase, u32 runlist)
         return gcl_gr_bootstrap(port, true);
     }
     if (phase == 10 && !r->gr.enabled && r->gr.freed == 1) {
+        struct perf_event *clock = NULL;
+        int rc;
+
+        if (r->step >= GCL_WAIT_BUSY) {
+            struct perf_event_attr attr = {
+                .type = PERF_TYPE_SOFTWARE,
+                .size = sizeof(attr),
+                .config = PERF_COUNT_SW_TASK_CLOCK,
+            };
+
+            clock = perf_event_create_kernel_counter(&attr, -1, current, NULL, NULL);
+            if (IS_ERR(clock))
+                return PTR_ERR(clock);
+        }
         r->gr.enabled = true;
-        return gcl_gr_launch(port, runlist);
+        rc = gcl_gr_launch(port, runlist, clock);
+        if (clock)
+            perf_event_release_kernel(clock);
+        return rc;
     }
     if (phase == 13 && r->gr.enabled && r->visited && r->gr.freed == 1) {
         r->gr.disabled = true;
@@ -2535,6 +2619,10 @@ static int gcl_vm_verify(struct gcl_port *port)
             if (gcl_resident(run->step))
                 dev_info(&port->p->dev, "GCL_GR_RESIDENT pages=%u uploaded=%u verified=%u rc=%d\n",
                          series_count, run->gr.uploaded, run->gr.verified, rc);
+            if (run->step >= GCL_WAIT_BUSY)
+                dev_info(&port->p->dev, "GCL_GR_WAIT policy=%s cpu_ns=%llu naps=%u rc=%d\n",
+                         run->step == GCL_WAIT_BUSY ? "busy" : "hybrid",
+                         run->gr.cpu_ns, run->gr.naps, rc);
         } else if (prog)
             dev_info(&port->p->dev, "GCL_GR_PROGRAM id=%u instructions=%u registers=23 text=2048 cb0=384 dst_crc32=%08x rc=%d\n",
                      prog->id, prog->instructions, run->gr.digest, rc);
@@ -3138,6 +3226,14 @@ out:
     if (!rc)
         rc = stopped(s);
     if (rc) {
+        /* Preserve the original error. Only a verified reset followed
+         * by complete DMA teardown permits the harness to skip a retry. */
+        if (!reset_rc && !s->quarantine && !port.installed && !port.master &&
+            !port.pending && !clean && !(rv & BIT(7)) && rv >> 20 != 0xbad &&
+            !stopped(s))
+            scnprintf(s->result, sizeof(s->result),
+                      "GCL_RECOVERED bdf=%s step=%u flr=1 wpr=0 bus_master=0 pending=0 riscv=0",
+                      pci_name(p), step);
         dev_err(&p->dev, "GCL_ENGINE_FAIL step=%u phase=%u gsp=%u,%u sec2=%u,%u reset=%u blocks=%u halted=%u mbox=%x frts=%x hi=%x master=%u pending=%u reads=%u writes=%u rc=%d\n",
                 step, stats[8], stats[0], stats[1], stats[2], stats[3], stats[4], stats[5],
                 stats[6], stats[9], frts, hi, port.master, port.pending, port.reads, port.writes, rc);

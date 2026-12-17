@@ -229,7 +229,7 @@ GR_CASES = {
     34: (0, 25, "golden=1 compute=0 enabled=0 disabled=0 freed=1"),
     **{step: (words, 33, "golden=1 compute=1 enabled=1 disabled=1 freed=2")
        for step, words in enumerate((0, 1, 127, 128, 129, 1023, 1024, 127, 257, 65,
-                                     127, 257, 65, 65) + (129,) * 10, 35)},
+                                     127, 257, 65, 65) + (129,) * 13, 35)},
 }
 
 # Fixed counters for two, sixteen and 512+7 launches. Do not derive these
@@ -269,9 +269,12 @@ GR_SERIES = {
     57: ("put=7 get=7 release=9c31028c checked=12787712",
          "GCL_GR_CHAIN jobs=519 done=519 programs=3 kicks=130 wraps=1 words=66951",
          519, 130, 15, "de7689c5"),
-    58: ("put=7 get=7 release=9c31028c checked=10657792",
+    **dict.fromkeys((58, 59, 60), ("put=7 get=7 release=9c31028c checked=10657792",
          "GCL_GR_CHAIN jobs=519 done=519 programs=3 kicks=65 wraps=1 words=66951",
-         519, 65, 31, "de7689c5"),
+         519, 65, 31, "de7689c5")),
+    61: ("put=7 get=7 release=9c31048c checked=21143552",
+         "GCL_GR_CHAIN jobs=1031 done=1031 programs=3 kicks=129 wraps=2 words=132999",
+         1031, 129, 31, "01af4a51"),
 }
 
 
@@ -293,13 +296,13 @@ def client_series_crc():
     return f"{crc:08x}"
 
 
-def chain_crc():
+def chain_crc(jobs=519):
     """Alternate writes to the first 129 words. Each page keeps its own tail."""
     mask, key = 0xffffffff, 0x5badf00d
     a = [(i * 0x94d049bb & mask) ^ 0x81ff23ab for i in range(1024)]
     b = [x ^ 0x9c310086 for x in a]
     src, dst = a, b
-    for seq in range(519):
+    for seq in range(jobs):
         for i, x in enumerate(src[:129]):
             shift = (i - 2) & 31
             if seq % 3 == 0:
@@ -335,16 +338,21 @@ def gr_records(step, sec2):
     if step in GR_SERIES:
         run, stream, _, kicks, extra, crc = GR_SERIES[step]
         if step >= 54:
+            src_crc = "9504d162" if step == 61 else "549fde87"
             delta = sec2 * 1000
             low = 5190000 // kicks
             high = 5190000 + delta - low * (kicks - 1)
             rows += [f"GCL_GR_RUN words={words} {run} elapsed_ns={5190000+delta} rc=0",
                      f"{stream} min_ns={low} max_ns={high} total_ns={7785000+delta} "
-                     f"src_crc32=549fde87 dst_crc32={crc} rc=0",
+                     f"src_crc32={src_crc} dst_crc32={crc} rc=0",
                      "GCL_GR_TIMING vram=1 spin_us=80 prepare_ns=1038000 submit_ns=1038000 "
                      f"wait_ns={4152000+delta} check_ns=1557000 polls={kicks} sleeps=0 rc=0"]
             if step >= 55:
                 rows.append("GCL_GR_RESIDENT pages=3 uploaded=12288 verified=12288 rc=0")
+            if step >= 59:
+                policy = "busy" if step == 59 else "hybrid"
+                naps = 0 if step == 59 else kicks
+                rows.append(f"GCL_GR_WAIT policy={policy} cpu_ns=5000000 naps={naps} rc=0")
             return rows, mapped + extra, tx
         # All samples equal, or one maximum and kicks-1 samples at the minimum.
         elapsed = 2_000_000_000 if sec2 else kicks
@@ -406,6 +414,8 @@ Main processes terminated with: code=exited, status=0/SUCCESS
     ]
     if step >= 4:
         rows.append("GCL_FLUSH bound=1 prior_present=1 prior_mapped=0 verified=1")
+    if step in (59, 60, 61):
+        rows.append("GCL_DMA_CHECK root=1 flush=1 image=43 context=257")
     if step >= 5:
         rows.append("GCL_SEQ_END commands=417 runs=1 op=8 reg=00000000")
         ops, mapped, tx = gr_records(step, sec2) if step >= 33 else ce_records(step, sec2)
@@ -508,9 +518,10 @@ INVALID = {
     "GCL_GR_SERIES": "jobs=518 done=520 programs=1 programs=2 programs=4 kicks=1 wraps=2 "
                      "words=178753 min_ns=0 max_ns=0 min_ns=01 max_ns=-1 total_ns=0 "
                      "total_ns=2000000001 dst_crc32=ce2a3de1 dst_crc32=72eadef3 rc=-5",
-    "GCL_GR_CHAIN": "jobs=518 done=520 programs=1 programs=2 programs=4 kicks=1 wraps=2 "
+    "GCL_GR_CHAIN": "jobs=518 done=520 programs=1 programs=2 programs=4 kicks=1 wraps=3 "
                     "words=178753 min_ns=0 max_ns=0 total_ns=2000000001 src_crc32=cef13743 "
                     "src_crc32=549fde86 dst_crc32=c03445b4 dst_crc32=2221315e rc=-5",
+    "GCL_GR_WAIT": "cpu_ns=0 cpu_ns=2001000001 naps=1 rc=-5",
     "GCL_GR_RESIDENT": "pages=1 pages=4 uploaded=4096 verified=8192 rc=-5",
     "GCL_GR_TIMING": "vram=0 spin_us=24 prepare_ns=0 submit_ns=0 wait_ns=0 check_ns=2000000000 "
                      "polls=0 sleeps=999999 rc=-5",
@@ -538,7 +549,7 @@ def change(row, replacement):
 
 def check(service, kernel, digest, expected=None):
     cards, channels, pages, frts, step = validate(service, kernel, digest)
-    require(3 <= step <= 58 and (expected is None or step == expected), "wrong engine step")
+    require(3 <= step <= 61 and (expected is None or step == expected), "wrong engine step")
     require(frts == 1 and channels >= cards and pages == 9495*cards + 11*channels,
             "inconsistent release totals")
     count = stage["self_test"](service, kernel, digest)
@@ -565,6 +576,8 @@ def check(service, kernel, digest, expected=None):
                 continue
         elif tag.startswith("GCL_GR_") and step not in GR_CASES:
             continue
+        if tag == "GCL_GR_WAIT" and step < 59:
+            continue
         if tag == "GCL_GR_RESIDENT" and step < 55:
             continue
         if tag == "GCL_GR_TIMING" and step < 54:
@@ -582,6 +595,11 @@ def check(service, kernel, digest, expected=None):
             continue
         i = next(i for i, s in enumerate(rows) if prefix + tag + " " in s)
         line = rows[i]
+        if tag == "GCL_GR_WAIT":
+            wrong = "hybrid" if step == 59 else "busy"
+            for value in (f"policy={wrong}", f"naps={GR_SERIES[step][3] if step == 59 else 0}"):
+                reject(rows[:i] + [change(line, value)] + rows[i+1:], "wrong wait accounting")
+                count += 1
         if tag == "GCL_GR_TIMING":
             short = GR_SERIES[step][3] - 1
             reject(rows[:i] + [change(line, f"polls={short}")] + rows[i+1:], "missing poll")
@@ -602,7 +620,7 @@ def check(service, kernel, digest, expected=None):
                    "GCL_CE_TLB", "GCL_GR_STAGE", "GCL_ROOT_ACK",
                    "GCL_GR_INFO", "GCL_GR_CONTEXT", "GCL_GR_RUN", "GCL_GR_STREAM",
                    "GCL_GR_BATCH", "GCL_GR_PROGRAM", "GCL_GR_SERIES", "GCL_GR_CHAIN", "GCL_GR_TIMING",
-                   "GCL_GR_RESIDENT"):
+                   "GCL_GR_RESIDENT", "GCL_GR_WAIT"):
             # Move one event just after its required successor, inside the
             # valid interval. Check field counts even when values agree.
             after = {"GCL_CE_INFO": "GCL_CE_VRAM",
@@ -623,7 +641,8 @@ def check(service, kernel, digest, expected=None):
                      "GCL_GR_SERIES": "GCL_ROOT_ACK",
                      "GCL_GR_CHAIN": "GCL_GR_TIMING",
                      "GCL_GR_TIMING": "GCL_GR_RESIDENT" if step >= 55 else "GCL_ROOT_ACK",
-                     "GCL_GR_RESIDENT": "GCL_ROOT_ACK",
+                     "GCL_GR_RESIDENT": "GCL_GR_WAIT" if step >= 59 else "GCL_ROOT_ACK",
+                     "GCL_GR_WAIT": "GCL_ROOT_ACK",
                      "GCL_ROOT_ACK": "GCL_VM", "GCL_VM": "GCL_LIVE"}[tag]
             if tag == "GCL_PRAMIN" and step in GR_CASES:
                 after = "GCL_GR_CONTEXT"
@@ -681,6 +700,8 @@ def check(service, kernel, digest, expected=None):
                 reject(rows[:i] + [change(line, value)] + rows[i+1:], f"unexpected GR {value}")
                 count += 1
             for other, (n, _, ctx) in GR_CASES.items():
+                if step in GR_SERIES and GR_SERIES[step] == GR_SERIES.get(other):
+                    continue
                 if step not in GR_PROGRAMS and other in GR_PROGRAMS:
                     continue
                 if ((tag == "GCL_GR_CONTEXT" and ctx != GR_CASES[step][2])
@@ -725,8 +746,9 @@ def check(service, kernel, digest, expected=None):
                 reject(rows[:i] + [program] + rows[i:], "extra program in series")
                 count += 2
             if tag == "GCL_GR_CHAIN":
-                require(chain_crc() == ("549fde87", crc), "wrong final VRAM pages")
-                swapped = change(change(line, f"src_crc32={crc}"), "dst_crc32=549fde87")
+                src_crc = "9504d162" if step == 61 else "549fde87"
+                require(chain_crc(jobs) == (src_crc, crc), "wrong final VRAM pages")
+                swapped = change(change(line, f"src_crc32={crc}"), f"dst_crc32={src_crc}")
                 reject(rows[:i] + [swapped] + rows[i+1:], "swapped chain pages")
                 count += 1
                 if step >= 56:
@@ -769,7 +791,7 @@ def check(service, kernel, digest, expected=None):
                 reject(bad, "inconsistent GR stream durations")
                 count += 1
             for other in GR_SERIES:
-                if step != other:
+                if GR_SERIES[step] != GR_SERIES[other]:
                     run, stream = gr_records(other, 0)[0][3:5]
                     bad = rows.copy()
                     bad[pos], bad[i] = prefix + run, prefix + stream
@@ -1039,7 +1061,7 @@ def main():
     if bool(args.module) != bool(args.logs):
         parser.error("--module and at least one service log must be supplied together")
     if not args.logs:
-        for step in (args.step,) if args.step else range(3, 59):
+        for step in (args.step,) if args.step else range(3, 62):
             for sec2 in (0,) if step == 3 else (0, 1):
                 _, count, extra = check(*fixture(step, sec2), expected=step)
                 print(f"PASS synthetic step={step} unload_sec2={sec2} negative={count} extra={extra}")

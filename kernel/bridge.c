@@ -45,7 +45,10 @@ module_param(stage, bool, 0444);
 MODULE_PARM_DESC(stage, "Prepare a private GA102 R535 image on a stopped boot_id target");
 static unsigned int stage_test;
 module_param(stage_test, uint, 0444);
-MODULE_PARM_DESC(stage_test, "Isolated VGA only: 1 prepare, 2 allocation failure, 3 alias, 4 image, 5 LibOS fault");
+MODULE_PARM_DESC(stage_test, "Isolated VGA only: 1 prepare, 2 allocation failure, 3 alias, 4 image, 5 LibOS, 6 PTE, 7 partial channels");
+static unsigned int stage_channels;
+module_param(stage_channels, uint, 0444);
+MODULE_PARM_DESC(stage_channels, "Prepare 1..32 independent unpublished SYS page trees and copy channel drafts per staged device");
 struct gcl_card {
     u32 raw;
     struct gcl_stage *cold;
@@ -418,7 +421,8 @@ static int read_boot_id(struct pci_dev *pdev, u32 *raw)
         return -ENODEV;
     iommu_group_put(group);
     if (pci_read_config_word(pdev, PCI_COMMAND, &command) ||
-        command == 0xffff || !(command & PCI_COMMAND_MEMORY))
+        command == 0xffff || !(command & PCI_COMMAND_MEMORY) ||
+        (stage && (command & PCI_COMMAND_MASTER)))
         return -EIO;
     rc = pci_request_region(pdev, 0, "gcl_boot_id");
     if (rc)
@@ -456,7 +460,7 @@ static int gcl_probe(struct pci_dev *pdev, const struct pci_device_id *id)
                 return rc;
         }
         if (stage || stage_test) {
-            rc = gcl_stage_open(pdev, stage_test, &card->cold);
+            rc = gcl_stage_open(pdev, stage_test, stage_channels, &card->cold);
             if (rc)
                 return rc;
         }
@@ -750,7 +754,10 @@ static int __init gcl_init(void)
 
     if (stage && (!boot_id || observe || lab || stage_test || !bdf[0]))
         return -EINVAL;
-    if (stage_test && (stage_test > 5 || !lab || observe || boot_id ||
+    if (stage_channels > 32 || (stage_channels && !stage && !stage_test) ||
+        (stage_test >= 6 && !stage_channels))
+        return -EINVAL;
+    if (stage_test && (stage_test > 7 || !lab || observe || boot_id ||
                        bdf[0] || peer_bdf[0] || gcl_edu_peer_requested()))
         return -EINVAL;
     if (!lab && gcl_edu_peer_requested())

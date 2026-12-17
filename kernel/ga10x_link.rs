@@ -85,6 +85,42 @@ pub extern "C" fn gcl_ga10x_link(
     }
 }
 
+// One complete address census, including the cold RPC/WPR area and every
+// channel root, directory, guard backing and data page on this device.
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_ga10x_link_channels(
+    w: &mut Workspace,
+    staging: u64,
+    libos: u64,
+    mask: u64,
+    metadata: &[u64; 512],
+    bases: &[u64; 32],
+    count: u32,
+) -> i32 {
+    const N: usize = crate::queue::channel::stage::PAGES;
+    const _: () = assert!(PAGES + STAGING + LIBOS + 32 * N < SET / 2);
+    if count == 0 || count > 32 || check(w, staging, libos, mask, metadata).is_none() {
+        return -22;
+    }
+    for (i, &base) in bases.iter().enumerate() {
+        if i >= count as usize {
+            if base != 0 {
+                return -22;
+            }
+            continue;
+        }
+        for n in 0..N {
+            let Some(addr) = base.checked_add((n * PAGE) as u64) else {
+                return -22;
+            };
+            if unique(addr, mask, &mut w.seen).is_none() {
+                return -22;
+            }
+        }
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{DATA, build, scatter};
@@ -114,6 +150,38 @@ mod tests {
         let mut page = [0; 512];
         page[..words.len()].copy_from_slice(&words.map(u64::to_le));
         page
+    }
+
+    #[test]
+    fn channel_ranges_reject_overlap_with_each_other_and_cold_allocations() {
+        let mut w = workspace();
+        let meta = wpr_page(w.dma[0], STAGE);
+        let root = w.dma[0];
+        let start = 0x3000_0000_0000;
+        let mut list = [0; 32];
+        list[0] = start;
+        list[1] = start + 11 * P;
+        let mut link = |list: &[u64; 32], n| {
+            gcl_ga10x_link_channels(&mut w, STAGE, LOGS, MASK, &meta, list, n)
+        };
+        assert_eq!(link(&list, 2), 0);
+        for n in [0, 1, 3, 33] {
+            assert_ne!(link(&list, n), 0);
+        }
+        for bad in [
+            start + 10 * P,
+            root,
+            STAGE - 10 * P,
+            LOGS + 178 * P,
+            MASK + 1 - P,
+        ] {
+            list[1] = bad;
+            assert_ne!(link(&list, 2), 0);
+        }
+        for (i, addr) in list.iter_mut().enumerate() {
+            *addr = start + 11 * P * i as u64;
+        }
+        assert_eq!(link(&list, 32), 0);
     }
 
     #[test]

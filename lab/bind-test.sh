@@ -5,7 +5,7 @@
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 die() { echo "STOP: $*" >&2; exit 1; }
-[[ $EUID == 0 && $# -ge 3 && $# -le 5 && $1 == --idle-greeter ]] || die 'expected --idle-greeter BDF SHA256 [--boot-id|--stage [PEER]]'
+[[ $EUID == 0 && $# -ge 3 && $# -le 6 && $1 == --idle-greeter ]] || die 'expected --idle-greeter BDF SHA256 [(--boot-id | --stage | --channels N) [PEER]]'
 bdf=$2
 hash=$3
 peer=
@@ -14,15 +14,26 @@ address_re='^[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]$'
 [[ $bdf =~ $address_re && $hash =~ ^[0-9a-f]{64}$ ]] || die 'invalid target'
 read_id=0
 stage=0
-if [[ $# -ge 4 ]]; then
-    case $4 in
+channels=0
+shift 3
+if (( $# )); then
+    case $1 in
         --boot-id) read_id=1 ;;
         --stage) read_id=1; stage=1 ;;
+        --channels)
+            [[ $# -ge 2 && $2 =~ ^([1-9]|[12][0-9]|3[0-2])$ ]] || die 'expected 1..32 channels'
+            read_id=1
+            stage=1
+            channels=$2
+            shift
+            ;;
         *) die 'unknown mode' ;;
     esac
+    shift
 fi
-if [[ $# == 5 ]]; then
-    peer=$5
+if (( $# )); then
+    [[ $# == 1 ]] || die 'expected at most one peer'
+    peer=$1
     [[ $peer =~ $address_re && $peer != "$bdf" ]] || die 'expected a distinct peer PCI address'
     targets+=("$peer")
 fi
@@ -48,6 +59,9 @@ verify_module() {
         local params
         params=$(modinfo -F parm "$ko") || die 'cannot inspect stage parameter'
         grep -q '^stage:' <<<"$params" || die 'stage mode unavailable'
+        if (( channels )); then
+            grep -q '^stage_channels:' <<<"$params" || die 'channel staging unavailable'
+        fi
     fi
     if [[ -n $peer ]]; then
         grep -q '^peer_bdf:' <<<"$(modinfo -F parm "$ko")" || die 'peer mode unavailable'
@@ -67,18 +81,31 @@ verify_stage() {
     read -r -a words <<<"${first//$'\n'/ }"
     for field in "${words[@]}"; do
         case $field in
-            source=*|pages=*|verified=*|rpc_drafts=*|bus_master=*|published=*|started=*|compute=*|mmio_reads=*)
+            bdf=*|source=*|pages=*|tables=*|payload=*|boot=*|libos=*|verified=*|rpc_drafts=*|\
+            bus_master=*|published=*|started=*|compute=*|mmio_reads=*|mmio_writes=*|\
+            channels=*|channel_pages=*|channel_verified=*|gpfifo_put=*|root_installed=*)
                 key=${field%%=*}
                 [[ ! ${values[$key]+present} ]] || die "duplicate stage field $key: $addr"
                 values[$key]=${field#*=}
                 ;;
         esac
     done
-    [[ ${values[source]:-} == hardware && ${values[pages]:-} == 9495 &&
+    [[ ${values[bdf]:-} == "$addr" && ${values[source]:-} == hardware && ${values[pages]:-} == 9495 &&
+       ${values[tables]:-} == 21 && ${values[payload]:-} == 9288 &&
+       ${values[boot]:-} == 7 && ${values[libos]:-} == 179 && ${values[mmio_writes]:-} == 0 &&
        ${values[verified]:-} == 1 && ${values[rpc_drafts]:-} == 2 &&
        ${values[bus_master]:-} == 0 && ${values[published]:-} == 0 &&
        ${values[started]:-} == 0 && ${values[compute]:-} == 0 &&
        ${values[mmio_reads]:-} =~ ^[34]$ ]] || die "invalid stage report: $addr"
+    if (( channels )); then
+        [[ ${values[channels]:-} == "$channels" && ${values[channel_pages]:-} == "$((11 * channels))" &&
+           ${values[channel_verified]:-} == 1 && ${values[gpfifo_put]:-} == 0 &&
+           ${values[root_installed]:-} == 0 ]] || die "invalid channel report: $addr"
+    else
+        for key in channels channel_pages channel_verified gpfifo_put root_installed; do
+            [[ ! ${values[$key]+present} ]] || die "unexpected channel field $key: $addr"
+        done
+    fi
     # The per-device count already includes the single BOOT0 read.
     stage_reads=$((stage_reads + values[mmio_reads]))
 }
@@ -177,6 +204,7 @@ interrupted=0
 trap 'interrupted=1' INT TERM
 module_args=(bdf="$bdf" boot_id="$read_id")
 if (( stage )); then module_args+=(stage=1); fi
+if (( channels )); then module_args+=(stage_channels="$channels"); fi
 if [[ -n $peer ]]; then module_args+=(peer_bdf="$peer"); fi
 insmod "$ko" "${module_args[@]}"
 loaded=yes

@@ -18,6 +18,8 @@ mod layout;
 mod memory;
 #[path = "copy_plan.rs"]
 mod plan;
+#[path = "channel_stage.rs"]
+pub(crate) mod stage;
 #[cfg(test)]
 #[path = "nv_channel_tests.rs"]
 mod tests;

@@ -17,12 +17,17 @@
 #define LIB_LEN (GSP_PAGES * PG)
 #define TEMP_LEN (3 * PG)
 #define ALL_PAGES (RX_TOTAL + GCL_STAGE_PAGES + GSP_PAGES)
+#define CH_PAGES 11U
+#define CH_LEN (CH_PAGES * PG)
 static_assert(PAGE_SIZE == PG);
 static_assert(ALL_PAGES == 9495);
 static_assert(sizeof(struct gcl_wpr_request) == 32 + PG);
 extern u32 gcl_ga102_bounds(u32 mib, u32 fuse, u32 vga, u64 *out);
 extern int gcl_gsp_cold_prepare(u8 *, size_t, u64, u64, const u64 *, u8 *, size_t);
 extern int gcl_gsp_cold_check(u8 *, size_t, u64, u64, const u64 *, u8 *, size_t);
+extern int gcl_channel_stage(u8 *, size_t, u64, u64, u32, u32);
+extern int gcl_ga10x_link_channels(struct gcl_radix_workspace *, u64, u64, u64,
+                                   const __le64 *, const u64 *, u32);
 
 struct gcl_stage {
     struct pci_dev *pci;
@@ -36,6 +41,9 @@ struct gcl_stage {
     u64 params[5], mask, first;
     size_t off;
     u32 fixture, vga_mode, reads, n, pages;
+    u8 *channel[32];
+    u64 channel_dma[32];
+    u32 count;
 };
 
 static int stopped(struct gcl_stage *s)
@@ -186,6 +194,33 @@ static int assemble(struct gcl_stage *s)
     return 0;
 }
 
+static int prepare_channels(struct gcl_stage *s, unsigned int requested)
+{
+    unsigned int i;
+
+    if (!requested || requested > ARRAY_SIZE(s->channel))
+        return -EINVAL;
+    for (i = 0; i < requested; i++) {
+        dma_addr_t dma;
+        int rc;
+
+        s->channel[i] = dma_alloc_coherent(&s->pci->dev, CH_LEN, &dma, GFP_KERNEL);
+        if (!s->channel[i])
+            return -ENOMEM;
+        s->channel_dma[i] = dma;
+        s->count++;
+        rc = gcl_channel_stage(s->channel[i], CH_LEN, dma, s->mask, i, 1);
+        if (rc)
+            return rc;
+        if (s->fixture == 7)
+            return -ENOMEM;
+    }
+    if (s->fixture == 6)
+        s->channel[requested - 1][4 * PG + 7 * sizeof(u64)] ^= 1;
+    dma_wmb();
+    return 0;
+}
+
 /* Validate the actual coherent bytes, not just the builder's workspace.
  * No dereference is based on any entry read back from a table. */
 static int verify(struct gcl_stage *s)
@@ -199,9 +234,18 @@ static int verify(struct gcl_stage *s)
     if (s->n != RX_TOTAL || s->pages != ALL_PAGES)
         return -EIO;
     dma_rmb();
-    rc = gcl_ga10x_link(s->w, s->boot_dma, lib, s->mask, s->req->metadata);
+    if (s->count)
+        rc = gcl_ga10x_link_channels(s->w, s->boot_dma, lib, s->mask,
+                                     s->req->metadata, s->channel_dma, s->count);
+    else
+        rc = gcl_ga10x_link(s->w, s->boot_dma, lib, s->mask, s->req->metadata);
     if (rc)
         return rc;
+    for (i = 0; i < s->count; i++) {
+        rc = gcl_channel_stage(s->channel[i], CH_LEN, s->channel_dma[i], s->mask, i, 0);
+        if (rc)
+            return rc;
+    }
     if (memcmp(s->boot, s->loader->data + 108, 5 * PG) ||
         memcmp(s->boot + 5 * PG, s->image->data + s->w->signature, PG) ||
         memcmp(s->boot + 6 * PG, s->req->metadata, PG))
@@ -228,6 +272,16 @@ void gcl_stage_close(struct gcl_stage *s)
     if (!s)
         return;
     dev = &s->pci->dev;
+    if (s->count) {
+        unsigned int n = s->count;
+
+        while (s->count) {
+            unsigned int i = --s->count;
+
+            dma_free_coherent(dev, CH_LEN, s->channel[i], s->channel_dma[i]);
+        }
+        dev_info(dev, "GCL_CHANNEL_RELEASE channels=%u freed=%u\n", n, n * CH_PAGES);
+    }
     while (s->n) {
         unsigned int i = --s->n;
 
@@ -254,7 +308,7 @@ void gcl_stage_close(struct gcl_stage *s)
     kfree(s);
 }
 
-int gcl_stage_open(struct pci_dev *p, u32 fixture, struct gcl_stage **out)
+int gcl_stage_open(struct pci_dev *p, u32 fixture, u32 channels, struct gcl_stage **out)
 {
     struct gcl_stage *s = kzalloc(sizeof(*s), GFP_KERNEL);
     int rc;
@@ -293,6 +347,12 @@ int gcl_stage_open(struct pci_dev *p, u32 fixture, struct gcl_stage **out)
     rc = assemble(s);
     if (rc)
         goto failed;
+    if (channels) {
+        phase = "channels";
+        rc = prepare_channels(s, channels);
+        if (rc)
+            goto failed;
+    }
     phase = "verify";
     rc = verify(s);
     if (rc)
@@ -328,6 +388,10 @@ ssize_t gcl_stage_show(struct gcl_stage *s, char *buf)
             s->req->fb, s->req->vga_start, modes[s->vga_mode], s->first,
             s->reads + !s->fixture, fls64(s->mask), s->pages, RX_TABLES, RX_IMAGE,
             GCL_STAGE_PAGES, GSP_PAGES);
+    if (rc > 0 && s->count)
+        rc += sysfs_emit_at(buf, rc,
+            "channels=%u channel_pages=%u channel_verified=1 gpfifo_put=0 root_installed=0\n",
+            s->count, s->count * CH_PAGES);
     mutex_unlock(&s->lock);
     return rc;
 }

@@ -5,7 +5,7 @@
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 die() { echo "STOP: $*" >&2; exit 1; }
-[[ $EUID == 0 && $# -ge 3 && $# -le 7 && $1 == --idle-greeter ]] || die 'expected --idle-greeter BDF SHA256 [--hardware|--hardware-rom|--limits|--reset-falcon|--frts] [(--boot-id | --stage | --channels N) [PEER]]'
+[[ $EUID == 0 && $# -ge 3 && $# -le 7 && $1 == --idle-greeter ]] || die 'expected --idle-greeter BDF SHA256 [--hardware|--hardware-rom|--limits|--reset-falcon|--frts|--shutdown|--gsp] [(--boot-id | --stage | --channels N) [PEER]]'
 bdf=$2
 hash=$3
 peer=
@@ -23,6 +23,8 @@ case ${1:-} in
     --limits) step=1 ;;
     --reset-falcon) step=2 ;;
     --frts) step=3 ;;
+    --shutdown) step=4 ;;
+    --gsp) step=5 ;;
 esac
 if (( step )); then hardware=1; rom=1; shift; fi
 if [[ ${1:-} == --hardware-rom ]]; then hardware=1; rom=1; shift; fi
@@ -333,7 +335,7 @@ if (( step )); then
     attr=$pci/$bdf/gcl_falcon
     [[ -f $attr && $(owner "$pci/$bdf") == gcl_pci ]] || die 'no Falcon control'
     if [[ -n $peer && -e $pci/$peer/gcl_falcon ]]; then die 'unexpected peer control'; fi
-    if (( step == 3 )); then
+    if (( step >= 3 )); then
         dev=$pci/$bdf
         [[ -w $dev/reset && -r $dev/reset_method ]] || die 'no function reset'
         reset_saved=$(<"$dev/reset_method")

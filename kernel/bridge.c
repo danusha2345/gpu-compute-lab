@@ -89,7 +89,7 @@ static bool stage_rom;
 static unsigned int falcon_step;
 #ifdef GCL_HARDWARE
 module_param(falcon_step, uint, 0400);
-MODULE_PARM_DESC(falcon_step, "Enable one explicit BDF-only Falcon operation (1 limits, 2 reset, 3 signed FWSEC FRTS)");
+MODULE_PARM_DESC(falcon_step, "Enable one explicit BDF-only Falcon operation (1 limits, 2 reset, 3 FRTS, 4 shutdown, 5 GSP-RM round trip)");
 #endif
 #ifdef GCL_HARDWARE
 module_param(stage_rom, bool, 0444);
@@ -862,7 +862,7 @@ static int __init gcl_init(void)
 {
     int rc;
 
-    if (falcon_step && (falcon_step > 3 || !stage_rom || inventory))
+    if (falcon_step && (falcon_step > 5 || !stage_rom || inventory))
         return -EINVAL;
     if (inventory) {
         if (stage || stage_rom || stage_test || stage_channels || observe ||

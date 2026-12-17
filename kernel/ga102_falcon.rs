@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! GA102 only. FWSEC runs on the Falcon in GSP, not the SEC2 booter.
-//! The caller owns the BAR, verified ROM and a single private FRTS image.
+//! The standalone FRTS probe uses only the verified ROM image. The
+//! separate booter path also requires pinned R535 controller firmware.
 //! Offsets are relative to the GSP Falcon. No user command stream is accepted.
+
+#[path = "ga102_booter.rs"]
+mod booter;
 
 type Result<T> = core::result::Result<T, i32>;
 type Meta = [u32; 16];
@@ -14,6 +18,10 @@ const SEC2: u32 = 0x840000 - 0x110000;
 const LIMIT: u32 = 0x108;
 const DMA: u32 = 0x118;
 const CTRL: u32 = 0x100;
+// GA102 dev_falcon_v4.h: CPUCTL.STARTCPU (bit 1) is a write-only
+// command. HALTED is readable and only proves completion after START.
+const HALTED: u32 = 1 << 4;
+const ALIAS: u32 = 0x130;
 const RESET: u32 = 0x3c0;
 const SELECT: u32 = 0x1668;
 const HWCFG: u32 = 0xf4;
@@ -65,6 +73,14 @@ fn scrub(b: &mut impl Bus) -> Result<()> {
     poll(b, HWCFG, 0x1000, 0, 20_000)
 }
 fn pulse(b: &mut impl Bus) -> Result<()> {
+    pulse_engine(b, false)
+}
+fn pulse_engine(b: &mut impl Bus, allow_held_reset: bool) -> Result<()> {
+    pulse_reset(b, allow_held_reset)?;
+    scrub(b)
+}
+
+fn pulse_reset(b: &mut impl Bus, allow_held_reset: bool) -> Result<()> {
     rd(b, HWCFG)?;
     // The idle hint may remain clear on a stopped engine. As in GA102
     // reset_prep it is advisory. Bus errors and scrub timeout are fatal.
@@ -73,29 +89,55 @@ fn pulse(b: &mut impl Bus) -> Result<()> {
         Err(e) => return Err(e),
     }
     let old = rd(b, RESET)?;
-    if old & 1 != 0 {
+    if old & 1 != 0 && !allow_held_reset {
         return Err(BUSY);
     }
     b.write(RESET, old | 1);
     b.wait_us(10);
-    b.write(RESET, old);
+    b.write(RESET, old & !1);
     if rd(b, RESET)? & 1 != 0 {
         return Err(IO);
     }
-    scrub(b)
+    Ok(())
 }
-fn reset(b: &mut impl Bus, boot0: u32) -> Result<()> {
+fn reset_core(b: &mut impl Bus, boot0: u32, sec2: bool) -> Result<()> {
     select(b)?;
     modify(b, 0x48, 3, 0)?;
     b.write(0x14, u32::MAX);
-    pulse(b)?;
+    // The first SEC2 reset may already be asserted by the previous
+    // owner. Pulse it as in gp102_flcn_reset_eng. The second pulse
+    // requires confirmed release of the first.
+    pulse_engine(b, sec2)?;
     pulse(b)?;
     select(b)?;
     scrub(b)?;
     b.write(0x84, boot0);
-    if rd(b, RISCV)? & 128 != 0 || rd(b, CTRL)? & 2 != 0 {
+    Ok(())
+}
+fn reset(b: &mut impl Bus, boot0: u32) -> Result<()> {
+    reset_core(b, boot0, false)?;
+    if rd(b, RISCV)? & 128 != 0 {
         return Err(BUSY);
     }
+    // Both controllers can already report HALTED while held in reset.
+    rd(b, CTRL)?;
+    Ok(())
+}
+
+// NVIDIA kflcnSecureReset_TU102 and kflcnSwitchToFalcon_GA10X. A live
+// RISC-V can prevent reads of Falcon CPUCTL, interfaces and mailboxes.
+// Reset via the engine registers, poll HWCFG2, and only then switch back
+// to Falcon. A bad register read must never become a write mask.
+fn reset_live(b: &mut impl Bus, boot0: u32) -> Result<()> {
+    for _ in 0..2 {
+        pulse_reset(b, false)?;
+        poll(b, HWCFG, 0x1000, 0, 20_000)?;
+        select(b)?;
+        poll(b, SELECT, 0x10, 0, 10_000)?;
+        poll(b, RISCV, 128, 0, 10_000)?;
+    }
+    poll(b, HWCFG, 0x1000, 0, 20_000)?;
+    b.write(0x84, boot0);
     Ok(())
 }
 
@@ -126,17 +168,16 @@ fn geometry(m: &Meta, dma: u64, step: u32, s: &Report) -> Result<()> {
     Ok(())
 }
 
-fn transfer(b: &mut impl Bus, m: &Meta, dma: u64, s: &mut Report) -> Result<()> {
+fn copy_blocks(
+    b: &mut impl Bus,
+    regions: [(u64, u32, u32, u32, u32); 2],
+    blocks: &mut u32,
+) -> Result<()> {
     modify(b, 0x624, 0x80, 0x80)?;
     b.write(0x10c, 0);
     modify(b, 0x600, 0x10007, 5)?;
-    // DMEM has an independent DMA base. Both sources start at relative
-    // offset zero, unlike SEC2 images with an OS prefix.
     let start = b.now_us();
-    for (addr, base, len, cmd) in [
-        (dma, m[5], m[6], 0x614),
-        (dma + u64::from(m[6]), m[7], m[8], 0x600),
-    ] {
+    for (addr, base, src, len, cmd) in regions {
         b.write(0x110, (addr >> 8) as u32);
         b.write(0x128, 0);
         let mut i = 0;
@@ -145,14 +186,26 @@ fn transfer(b: &mut impl Bus, m: &Meta, dma: u64, s: &mut Report) -> Result<()> 
                 return Err(TIMEOUT);
             }
             b.write(0x114, base + i);
-            b.write(0x11c, i);
+            b.write(0x11c, src + i);
             b.write(DMA, cmd);
             poll(b, DMA, 2, 2, 2_000_000)?;
-            s[5] += 1;
+            *blocks += 1;
             i += 256;
         }
     }
     Ok(())
+}
+
+fn transfer(b: &mut impl Bus, m: &Meta, dma: u64, s: &mut Report) -> Result<()> {
+    // Both FWSEC sources start at relative offset zero.
+    copy_blocks(
+        b,
+        [
+            (dma, m[5], 0, m[6], 0x614),
+            (dma + u64::from(m[6]), m[7], 0, m[8], 0x600),
+        ],
+        &mut s[5],
+    )
 }
 
 fn run(b: &mut impl Bus, boot0: u32, m: &Meta, dma: u64, step: u32, s: &mut Report) -> Result<()> {
@@ -187,10 +240,45 @@ fn run(b: &mut impl Bus, boot0: u32, m: &Meta, dma: u64, step: u32, s: &mut Repo
     let drained = b.master(false);
     result?;
     drained?;
-    if s[5] != m[10] / 256 || rd(b, CTRL)? & 2 != 0 {
+    if s[5] != m[10] / 256 {
         return Err(IO);
     }
+    rd(b, CTRL)?;
     s[8] = 4;
+    start_fwsec(b, m, s, false)?;
+    s[8] = 5;
+    Ok(())
+}
+
+fn issue_start(b: &mut impl Bus) -> Result<u32> {
+    // NVIDIA kflcnStartCpu_TU102: select the write port after setting
+    // boot parameters. Neither port's STARTCPU bit reports run state.
+    let before = rd(b, CTRL)?;
+    let start = if before & 0x40 != 0 { ALIAS } else { CTRL };
+    b.write(start, 2);
+    Ok(before)
+}
+
+fn start_cpu(b: &mut impl Bus) -> Result<()> {
+    let before = issue_start(b)?;
+    // HALTED may still reflect reset. Sample immediately, before sleeping,
+    // until the new invocation leaves halt. Reject a stuck high status.
+    if before & HALTED != 0 {
+        let t = b.now_us();
+        loop {
+            if rd(b, CTRL)? & HALTED == 0 {
+                break;
+            }
+            if b.now_us().wrapping_sub(t) >= 500 {
+                return Err(-114);
+            }
+            b.wait_us(1);
+        }
+    }
+    Ok(())
+}
+
+fn start_fwsec(b: &mut impl Bus, m: &Meta, s: &mut Report, sb: bool) -> Result<()> {
     for (off, v) in [
         (0x1210, m[9]),
         (0x119c, m[1]),
@@ -198,11 +286,16 @@ fn run(b: &mut impl Bus, boot0: u32, m: &Meta, dma: u64, step: u32, s: &mut Repo
         (0x1180, 1),
         (0x40, 0),
         (0x104, 0),
-        (CTRL, 2),
     ] {
         b.write(off, v);
     }
-    poll(b, CTRL, 0x10, 0x10, 2_000_000)?;
+    if sb {
+        start_cpu(b)?;
+    } else {
+        // Keep the original isolated FRTS probe's launch sequence.
+        b.write(CTRL, 2);
+    }
+    poll(b, CTRL, HALTED, HALTED, 2_000_000)?;
     s[6] = 1;
     s[9] = rd(b, 0x40)?;
     if s[9] != 0 {
@@ -211,7 +304,6 @@ fn run(b: &mut impl Bus, boot0: u32, m: &Meta, dma: u64, step: u32, s: &mut Repo
     if rd(b, RISCV)? & 128 != 0 {
         return Err(BUSY);
     }
-    s[8] = 5;
     Ok(())
 }
 
@@ -247,6 +339,26 @@ mod hw {
             unsafe { gcl_engine_time() }
         }
     }
+
+    /// # Safety
+    /// Caller owns this device's live port, validates the whole sequencer
+    /// program and transition order first, and supplies the same boot ID,
+    /// pinned LibOS and version as for load. No address comes from the RPC.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn gcl_ga102_seq_core(
+        ctx: *mut c_void,
+        op: u32,
+        boot0: u32,
+        libos: u64,
+        app: u32,
+    ) -> i32 {
+        if ctx.is_null() {
+            return -22;
+        }
+        booter::core_command(&mut Port(ctx), op, boot0, libos, app)
+            .err()
+            .unwrap_or(0)
+    }
     /// # Safety
     /// Kernel holds exclusive ownership, mappings and the per-device mutex
     /// until this returns. The coherent source is identical to verified FRTS.
@@ -263,6 +375,28 @@ mod hw {
             return -22;
         }
         run(&mut Port(ctx), boot0, m, dma, step, s)
+            .err()
+            .unwrap_or(0)
+    }
+
+    /// # Safety
+    /// Caller holds exclusive BAR and DMA ownership under the stage lock.
+    /// All input arrays are immutable, verified, aligned and disjoint from
+    /// stats. Keep every DMA allocation pinned through confirmed shutdown.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn gcl_ga102_booter(
+        ctx: *mut c_void,
+        boot0: u32,
+        m: &Meta,
+        desc: &[[u32; 8]; 2],
+        dma: &[u64; 8],
+        action: u32,
+        stats: &mut [u32; 16],
+    ) -> i32 {
+        if ctx.is_null() || *stats != [0; 16] {
+            return -22;
+        }
+        booter::execute(&mut Port(ctx), boot0, m, desc, dma, action, stats)
             .err()
             .unwrap_or(0)
     }

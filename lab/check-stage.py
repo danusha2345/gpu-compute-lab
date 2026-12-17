@@ -3,7 +3,7 @@
 
 Each NAME.log must have a matching NAME.kernel.log from the same interval.
 --self-test also runs negative controls on in-memory copies of each valid pair.
-No device access. Only step 3 records FWSEC FRTS. GSP-RM stays offline.
+No device access. Step 3 tests FRTS, 4 shutdown, 5 a full GSP-RM handshake.
 """
 import argparse
 import hashlib
@@ -113,8 +113,8 @@ def engine_report(row, addr, report):
     channels, _, rom, falcon = report
     require(channels and falcon, f"{addr} engine run without channels or Falcon images")
     _, _, stride = falcon
-    step = int(field(row, "step", "[123]"))
-    frts = int(step == 3)
+    step = int(field(row, "step", "[12345]"))
+    frts = int(step >= 3)
     imem = int(field(rom, "imem", r"\d+"))
     sizes = [("gsp_imem", imem), ("gsp_dmem", stride - imem)]
     for kind in ("imem", "dmem"):
@@ -128,6 +128,72 @@ def engine_report(row, addr, report):
                  f"frts_ok={frts} bus_master=0 pending=0 riscv=0 rc=0")
     require(row == expected, f"{addr} unexpected engine result: {row}")
     return frts
+
+
+def validate_cycle(kernel, addr, step, stride, first, vga):
+    """Match the selected device, startup/teardown ordering and final readback."""
+    tags = ["GCL_LIVE", "GCL_LOAD", "GCL_STOP", "GCL_MMU"]
+    expected = tags if step == 5 else ["GCL_STOP"] if step == 4 else []
+    rows = []
+    for line in kernel.splitlines():
+        if re.search(r"\bGCL_(?:LIVE|LOAD|STOP|MMU)\b", line):
+            marker = f"gcl_pci {addr}: "
+            require(marker in line, "unexpected GSP device")
+            rows.append(line.split(marker)[-1])
+    require([row.split()[0] for row in rows] == expected, "incomplete GSP lifecycle")
+    if step < 4:
+        return
+    require(kernel.rfind("GCL_FALCON ") < kernel.index(rows[0]) and
+            kernel.index(rows[-1]) < kernel.index("GCL_WPR "), "GSP records out of order")
+    marker = f"gcl_pci {addr}: "
+    lifecycle = [s for s in kernel.splitlines()
+                 if re.search(r"\bGCL_(?:FLUSH|SEQ_END)\b", s)]
+    require(len(lifecycle) == (3 if step == 5 else 2) and
+            all(marker in s for s in lifecycle), "missing or foreign DMA lifecycle")
+    bind, clear = lifecycle[0], lifecycle[-1]
+    require(re.fullmatch(r"GCL_FLUSH bound=1 prior_present=[01] prior_mapped=[01] verified=1",
+                         bind.split(marker)[-1]) and
+            clear.endswith(marker + "GCL_FLUSH cleared=1 bus_master=0 pending=0"),
+            "invalid PFB flush page")
+    require(kernel.rfind("GCL_FALCON ") < kernel.index(bind) < kernel.index(rows[0]) and
+            kernel.index("GCL_WPR ") < kernel.index(clear) < kernel.index("GCL_ENGINE "),
+            "invalid DMA lifetime")
+    if step == 5:
+        seq = lifecycle[1]
+        require(seq.endswith(marker + "GCL_SEQ_END commands=417 runs=1 op=8 reg=00000000") and
+                kernel.index(bind) < kernel.index(seq) < kernel.index(rows[0]),
+                "missing cold boot program")
+    stop = one(rows, "GCL_STOP ", "")
+    used = int(field(stop, "started", "[01]"))
+    require(stop == (f"GCL_STOP action={2 if step == 5 else 4} phase=100 blocks={used*150} "
+                     f"halted={used} mbox=0 sb_blocks={stride//256} sb_halted=1 sb_mbox=0 "
+                     f"sb_status=0 wpr_hi=00000000 riscv=0 ack={int(step==5)} "
+                     f"started={used} sb_started=1 drain=0 rc=0"), "invalid firmware stop")
+    if step != 5:
+        return
+    end = vga & ~0x1ffff
+    require(first > 0 and first + (1 << 20) < end, "invalid firmware reservation")
+    lo = (first + (1 << 20)) >> 8
+    hi = (end - (1 << 17)) >> 8
+    require(rows[1] == (f"GCL_LOAD phase=100 blocks=229 halted=1 mbox=0 wpr={lo:08x},{hi:08x} "
+                        "riscv=1 started=1"), "invalid SEC2 load")
+    live = one(rows, "GCL_LIVE ", "phase=9 launch=1 init=1 config=1 unloading=1 ack=1 stopped=1 rc=0")
+    rx = int(field(live, "rx", r"[1-9]\d{0,9}"))
+    inner = int(field(live, "len", "32|40") == "40")
+    one(rows, "GCL_LIVE ", f"tx=4 cmd=4,4 last=2f result=0 seq={rx-1},{inner} detail=0")
+    field(live, "private", "0|ffffffff")
+    put, get = map(int, field(live, "msg", r"\d{1,2},\d{1,2}").split(","))
+    require(put == get < 63 and 4 <= rx < 1 << 32, "undrained response ring")
+    count = int(field(live, "usable", r"[1-9]\d?"))
+    require(count <= int(field(live, "regions", r"[1-9]\d?")) <= 16 and
+            int(field(live, "gpc", "[0-9a-f]{1,8}"), 16) and
+            int(field(live, "tpcs", r"[1-9]\d*")),
+            "missing static config or RPC traffic")
+    mmu = one(rows, "GCL_MMU ", f"regions={count} pte_checked=1 published=0 rc=0")
+    usable = int(field(mmu, "usable", r"[1-9]\d*"))
+    free = int(field(mmu, "free", r"\d+"))
+    require(usable % 4096 == 0 and free + 4096 == usable <= first,
+            "incorrect trial allocation")
 
 
 def validate(service, kernel, digest):
@@ -185,12 +251,19 @@ def validate(service, kernel, digest):
 
     engine = [s for s in service.splitlines() if re.search(r"\bGCL_ENGINE\b", s)]
     frts = 0
+    step = 0
+    require("GCL_STAGE_QUARANTINE" not in kernel and "GCL_ENGINE_QUARANTINE" not in kernel
+            and "GCL_ENGINE_FAIL" not in kernel and "RECOVERY pci=" not in service,
+            "driver required recovery")
     if engine:
         pos = indexes[-1] - 1
         require(len(engine) == 1 and lines[pos] == engine[0] and
                 not any(s.startswith(("route ", "mode=peer_owned ")) for s in lines[pos:]),
                 "duplicate or misplaced engine report")
         frts = engine_report(engine[0], devices[0], reports[devices[0]])
+        step = int(field(engine[0], "step", "[12345]"))
+    stride = reports[devices[0]][3][2] if frts else 0
+    first = vga = 0
 
     # The operation installs exactly 1 MiB at the top of usable VRAM.
     # A successful hand-back also requires a fresh read of a clear WPR2.
@@ -201,11 +274,14 @@ def validate(service, kernel, digest):
         vga = int(field(stage, "vga_start", r"[1-9][0-9]*"))
         end = vga & ~0x1ffff
         require(end > 1 << 20, "bad VGA reservation")
+        first = int(field(stage, "first_reserved", r"[1-9][0-9]*"))
+        cleanup = "normal_unload=1" if step >= 4 else "flr=0"
         expected = (f"gcl_pci {devices[0]}: GCL_WPR lo={(end - (1 << 20)) >> 8:08x} "
-                    f"hi={(end - (1 << 17)) >> 8:08x} flr=0 after=00000000")
+                    f"hi={(end - (1 << 17)) >> 8:08x} {cleanup} after=00000000")
         require(wpr[0].endswith(expected) and
                 kernel.rfind("GCL_FALCON ") < kernel.index("GCL_WPR ") < kernel.index("GCL_ENGINE "),
                 "wrong FRTS bounds, ordering or cleanup")
+    validate_cycle(kernel, devices[0], step, stride, first, vga)
     # Different PCI functions may interleave probe and remove events.
     events = {addr: [] for addr in devices}
     for line in kernel.splitlines():
@@ -239,7 +315,7 @@ def validate(service, kernel, digest):
         require(events[addr] == SEC2 + rom_events + operation + channels + [RELEASE],
                 f"{addr}: incorrect firmware, engine or release records: {events[addr]}")
         total += 9495 + n * 11
-    return len(devices), sum(item[0] for item in reports.values()), total, frts
+    return len(devices), sum(item[0] for item in reports.values()), total, frts, step
 
 
 def self_test(service, kernel, digest):
@@ -290,7 +366,7 @@ def self_test(service, kernel, digest):
         cases.append((service, re.sub(r"versions=[0-9a-f]+", "versions=0", kernel, count=1)))
     if "GCL_WPR " in kernel:
         for old, new in [("GCL_WPR ", "omitted "), ("lo=", "lo=f"), ("hi=", "hi=f"),
-                         ("flr=0", "flr=1"), ("after=00000000", "after=00000001")]:
+                         ("flr=0" if "flr=0" in kernel else "normal_unload=1", "invalid=1"), ("after=00000000", "after=00000001")]:
             line = next(s for s in kernel.splitlines() if "GCL_WPR " in s)
             cases.append((service, kernel.replace(line, line.replace(old, new, 1), 1)))
     if "GCL_ENGINE " in service:
@@ -308,7 +384,7 @@ def self_test(service, kernel, digest):
         cases.append((service, kernel.replace(row, other, 1)))
         # Matching logs must still describe a valid operation, including the first GPU's stride.
         devices = re.findall(r"BEGIN pci=(\S+)", service)
-        bad_fields = {"step": 4, "blocks": int(field(row, "blocks", r"\d+")) + 1,
+        bad_fields = {"step": 9, "blocks": int(field(row, "blocks", r"\d+")) + 1,
                       "bdf": devices[1] if len(devices) > 1 else "invalid"}
         for key in ("gsp_imem", "gsp_dmem", "sec2_imem", "sec2_dmem"):
             bad_fields[key] = 256 if key.startswith("sec2_") else 1
@@ -317,7 +393,18 @@ def self_test(service, kernel, digest):
         for key, value in bad_fields.items():
             bad = re.sub(rf"\b{key}=\S+", f"{key}={value}", row)
             cases.append((service.replace(row, bad, 1), kernel.replace(row, bad, 1)))
-    for error in ("WARNING:", "IOMMU fault", "AER:", "NVRM: Xid", "gcl_pci: timeout", "error:"):
+    for tag in ("GCL_LIVE ", "GCL_STOP ", "GCL_LOAD ", "GCL_MMU ", "GCL_FLUSH ", "GCL_SEQ_END "):
+        for line in kernel.splitlines():
+            if tag not in line:
+                continue
+            for value in ("", line + "\n" + line, line.replace(tag, "bad ")):
+                cases.append((service, kernel.replace(line, value, 1)))
+            for key in ("init", "config", "stopped", "sb_halted", "ack", "wpr_hi", "sb_status",
+                        "drain", "blocks", "riscv", "pte_checked", "free", "published",
+                        "commands", "runs", "op", "verified", "cleared", "bound"):
+                if f" {key}=" in line:
+                    cases.append((service, kernel.replace(line, line.replace(f" {key}=", f" {key}=9"), 1)))
+    for error in ("GCL_STAGE_QUARANTINE", "GCL_ENGINE_FAIL", "WARNING:", "IOMMU fault", "AMD-Vi: IO_PAGE_FAULT", "AER:", "NVRM: Xid", "gcl_pci: timeout", "error:"):
         cases.append((service, kernel + "\n" + error))
     for index, (log, journal) in enumerate(cases, 1):
         try:
@@ -342,10 +429,10 @@ def main():
                     and path.resolve() not in seen, "expected distinct service logs")
             seen.add(path.resolve())
             data = (path.read_text(), path.with_suffix(".kernel.log").read_text(), digest)
-            cards, channels, pages, frts = validate(*data)
+            cards, channels, pages, frts, step = validate(*data)
             controls = self_test(*data) if args.self_test else 0
             print(f"PASS stage log={path} sha256={digest} devices={cards} channels={channels} "
-                  f"freed={pages} fwsec_frts={frts} gsp_rm=0 negative={controls}")
+                  f"freed={pages} fwsec_frts={frts} gsp_rm={int(step==5)} negative={controls}")
         except ValueError as err:
             raise ValueError(f"{path}: {err}") from err
 

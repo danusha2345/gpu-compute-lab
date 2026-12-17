@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Offline regression checks for successful --shutdown and --gsp captures.
+
+Without arguments, exercise synthetic service/kernel pairs only. To check a
+capture, supply --module gcl_pci.ko [--shutdown | --gsp] NAME.log [NAME.log ...].
+The matching NAME.kernel.log is read beside each service log. No device access,
+external commands or writes. Synthetic results are never hardware evidence.
+"""
+import argparse
+import hashlib
+from pathlib import Path
+import re
+import runpy
+import sys
+
+stage = runpy.run_path(str(Path(__file__).with_name("check-stage.py")))
+validate = stage["validate"]
+require = stage["require"]
+
+
+def fixture(step, sec2):
+    """Fixed wire values independent of check-stage's expected value builders."""
+    addr = "0000:42:00.0"
+    digest = hashlib.sha256(b"synthetic-only").hexdigest()
+    engine = (f"GCL_ENGINE bdf={addr} step={step} gsp_imem=65536 gsp_dmem=65536 "
+              "sec2_imem=65536 sec2_dmem=65536 reset=1 blocks=222 halted=1 "
+              "frts_ok=1 bus_master=0 pending=0 riscv=0 rc=0")
+    service = f"""BEGIN pci={addr} kernel=synthetic other_devices=0
+GCL_INDEPENDENT phase=before nvidia=0 nouveau=0 gcl_direct=0 sha256={digest}
+GCL_INDEPENDENT phase=bound nvidia=0 nouveau=0 gcl_direct=0 sha256={digest}
+vendor=10de device=2206 bdf={addr} class=030000 profile=2 mem_bars=0x0b compute=0
+boot0=0x172000a1 chipset=0x172 revision=0xa1 match=ga102 reads=1 writes=0 compute=0
+bdf={addr} source=hardware fb_bytes=8589934592 vga_start=8588886016 vga_source=no_display first_reserved=8415870976 mmio_reads=262154 mmio_writes=0
+mask_bits=47 pages=9495 tables=21 payload=9288 boot=7 libos=179 verified=1 rpc_drafts=2 acpi=omitted
+bus_master=0 published=0 started=0 compute=0
+host_put=2 host_rx=0 sec2_headers=2 init_done=0 config_reply=0
+prior_riscv=0 prior_wpr_lo_set=0 prior_wpr_hi_set=0 prior_frts=0 prior_sb=0
+rom_checked=1 rom_config_writes=0 rom_images=2 fwsec_version=3 fwsec_imem=54784 fwsec_dmem=2048 frts_pages=256 fwsec_plans=2 fwsec_started=0
+sec2_copies=2 sec2_slots=0,0 sec2_revision=1 sec2_verified=1
+fwsec_copies=2 fwsec_slot=2 fwsec_revision=2 fwsec_stride=56832 fwsec_verified=1
+channels=3 channel_pages=33 channel_verified=1 gpfifo_put=0 root_installed=0
+bdf={addr} chip=ga102 reference=535.113.01
+nvidia/ga102/gsp/gsp-535.113.01.bin rc=0 bytes=38061600 format=0
+nvidia/ga102/gsp/booter_load-535.113.01.bin rc=0 bytes=59768 format=0
+nvidia/ga102/gsp/booter_unload-535.113.01.bin rc=0 bytes=39544 format=0
+nvidia/ga102/gsp/bootloader-535.113.01.bin rc=0 bytes=20588 format=0
+reference_sha256_mask=0xf reference_match=1
+mode=diagnostic start_authorized=0 vendor=10de device=2206 class=030000 owner_gcl=1 boot_display=secondary iommu_group=42
+mem_bars=0x0b bar0_bytes=16777216 bar1_bytes=268435456 headers_mask=0xf blockers=0x7f80
+headers_ok=1 authenticated=0 started=0 compute=0
+{engine}
+PASS bound pci={addr} owner=gcl_pci others_unchanged=0 compute=0
+GCL_INDEPENDENT phase=verified nvidia=0 nouveau=0 gcl_direct=0 sha256={digest}
+RESTORE pci={addr} owner=nvidia gdm=active rc=0
+Finished with result: success
+Main processes terminated with: code=exited, status=0/SUCCESS
+"""
+    rows = [
+        "GCL_SEC2 kind=1 imem=33536 dmem=25088 slots=2 signature_bytes=384 executed=0",
+        "GCL_SEC2 kind=2 imem=18688 dmem=19712 slots=2 signature_bytes=384 executed=0",
+        "GCL_ROM bytes=1048576 config_writes=0 phase=0 images=2 fwsec=3 header=1196 "
+        "imem=54784 dmem=2048 slots=3 rc=0",
+        "GCL_REVISIONS sec2=1 fwsec=2 ucode=3 versions=7 slots=3",
+        "GCL_FALCON sec2_slots=0,0 fwsec_slot=2 stride=56832 verified=4 executed=0",
+    ]
+    rows.append("GCL_FLUSH bound=1 prior_present=1 prior_mapped=0 verified=1")
+    if step == 5:
+        rows.append("GCL_SEQ_END commands=417 runs=1 op=8 reg=00000000")
+        # The second branch includes extra boot events and both accepted
+        # private-result encodings from gsp_packet::wire_len_for.
+        n = 5 if sec2 else 4
+        private = "ffffffff" if sec2 else "0"
+        rows += [
+            "GCL_LIVE phase=9 launch=1 init=1 config=1 unloading=1 ack=1 stopped=1 "
+            f"gpc=5 tpcs=5 regions=3 usable=1 tx=4 rx={n} cmd=4,4 msg={n+1},{n+1} "
+            f"last=2f len={40 if sec2 else 32} result=0 private={private} seq={n-1},{int(bool(sec2))} detail=0 rc=0",
+            "GCL_LOAD phase=100 blocks=229 halted=1 mbox=0 wpr=01f5b000,01ffee00 riscv=1 started=1",
+        ]
+    rows.append(f"GCL_STOP action={2 if step == 5 else 4} phase=100 blocks={150*sec2} "
+                f"halted={sec2} mbox=0 sb_blocks=222 sb_halted=1 sb_mbox=0 sb_status=0 "
+                f"wpr_hi=00000000 riscv=0 ack={int(step==5)} started={sec2} sb_started=1 drain=0 rc=0")
+    if step == 5:
+        rows.append("GCL_MMU regions=1 usable=8414822400 free=8414818304 pte_checked=1 published=0 rc=0")
+    rows += [
+        "GCL_WPR lo=01ffe000 hi=01ffee00 normal_unload=1 after=00000000",
+        "GCL_FLUSH cleared=1 bus_master=0 pending=0",
+        engine,
+        "GCL_CHANNEL_RELEASE channels=3 freed=33",
+        "GCL_STAGE_RELEASE pages=9495 freed=9495",
+    ]
+    return service, "".join(f"[ 1.0] gcl_pci {addr}: {row}\n" for row in rows), digest
+
+
+def live_fields(row):
+    """Additional R535 checks against kernel/gsp_live.rs and gsp_packet.rs."""
+    field = stage["field"]
+    rx = int(field(row, "rx", r"[1-9][0-9]{0,9}"))
+    require(3 <= rx < 1 << 32, "invalid response count")
+    # Two boot messages, GET_STATIC_INFO, then UNLOADING_GUEST_DRIVER.
+    inner = int(field(row, "len", "32|40") == "40")
+    stage["one"]([row], "GCL_LIVE ",
+                 f"tx=4 cmd=4,4 last=2f result=0 seq={rx-1},{inner} detail=0")
+    field(row, "private", "0|ffffffff")
+    # Ring cursors count pages. A multi-page event can advance by >1.
+    cursors = field(row, "msg", r"[0-9]{1,2},[0-9]{1,2}")
+    require(all(int(n) < 63 for n in cursors.split(",")), "invalid message ring cursor")
+    gpcs = bin(int(field(row, "gpc", "[0-9a-f]{1,8}"), 16)).count("1")
+    tpcs = int(field(row, "tpcs", r"[1-9][0-9]*"))
+    require(gpcs <= tpcs <= 32 * gpcs, "invalid TPC count for enabled GPCs")
+
+
+# Replace one field at a time with an impossible value. No reliance on
+# Python assert, which would silently disable negative controls under -O.
+INVALID = {
+    "GCL_STOP": "action=3 phase=99 blocks=1 halted=2 mbox=1 sb_blocks=0 sb_halted=0 "
+                "sb_mbox=1 sb_status=1 wpr_hi=00000001 riscv=1 ack=2 started=2 "
+                "sb_started=0 drain=-5 rc=-5",
+    "GCL_LOAD": "phase=99 blocks=228 halted=0 mbox=1 wpr=00000000,00000000 riscv=0 started=0",
+    "GCL_LIVE": "phase=8 launch=0 init=0 config=0 unloading=0 ack=0 stopped=0 gpc=0 "
+                "tpcs=0 regions=17 usable=0 tx=3 rx=2 rc=-5",
+    "GCL_MMU": "regions=0 usable=4095 free=1 pte_checked=0 published=1 rc=-5",
+}
+DIAGNOSTICS = ("tx=5 cmd=4,3 msg=63,0 msg=0,63 last=41 len=36 result=1 private=1 "
+               "seq=0,1 seq=0,0 detail=2 tpcs=1025")
+
+
+def change(row, replacement):
+    key = replacement.partition("=")[0]
+    new, n = re.subn(rf"(?<= ){key}=\S+", replacement, row)
+    require(n == 1 and new != row, f"invalid negative control {replacement}")
+    return new
+
+
+def check(service, kernel, digest, expected=None):
+    cards, channels, pages, frts, step = validate(service, kernel, digest)
+    require(step in (4, 5) and (expected is None or step == expected), "wrong engine step")
+    require(frts == 1 and channels >= cards and pages == 9495*cards + 11*channels,
+            "inconsistent release totals")
+    count = stage["self_test"](service, kernel, digest)
+    rows = kernel.splitlines()
+    addr = re.search(r"^GCL_ENGINE bdf=(\S+)", service, re.M)[1]
+    prefix = f"gcl_pci {addr}: "
+
+    def reject(lines, reason):
+        try:
+            validate(service, "\n".join(lines), digest)
+        except ValueError:
+            return
+        raise ValueError(f"check-stage accepted {reason}")
+
+    diagnostics = 0
+    for tag in INVALID:
+        if step == 4 and tag != "GCL_STOP":
+            continue
+        i = next(i for i, s in enumerate(rows) if prefix + tag + " " in s)
+        line = rows[i]
+        for value in INVALID[tag].split():
+            reject(rows[:i] + [change(line, value)] + rows[i+1:], f"{tag} {value}")
+            count += 1
+        other = "0000:00:00.0" if addr != "0000:00:00.0" else "0000:00:00.1"
+        reject(rows[:i] + [line.replace(prefix, f"gcl_pci {other}: ")] + rows[i+1:], f"{tag} foreign PCI")
+        # Move before all probe events and after all teardown events.
+        rest = rows[:i] + rows[i+1:]
+        reject([line] + rest, f"{tag} early")
+        reject(rest + [line], f"{tag} late")
+        count += 3
+        if tag == "GCL_LIVE":
+            event = line.split(prefix)[-1]
+            live_fields(event)
+            for value in DIAGNOSTICS.split():
+                bad = change(event, value)
+                try:
+                    live_fields(bad)
+                except ValueError:
+                    diagnostics += 1
+                else:
+                    raise ValueError(f"diagnostic accepted {value}")
+    return step, count, diagnostics
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--shutdown", dest="step", action="store_const", const=4)
+    modes.add_argument("--gsp", dest="step", action="store_const", const=5)
+    parser.add_argument("--module", type=Path)
+    parser.add_argument("logs", nargs="*", type=Path)
+    args = parser.parse_args()
+    if bool(args.module) != bool(args.logs):
+        parser.error("--module and at least one service log must be supplied together")
+    if not args.logs:
+        for step in (args.step,) if args.step else (4, 5):
+            for sec2 in (0, 1):
+                _, count, extra = check(*fixture(step, sec2), expected=step)
+                print(f"PASS synthetic step={step} unload_sec2={sec2} negative={count} extra={extra}")
+        return
+    digest = hashlib.sha256(args.module.read_bytes()).hexdigest()
+    seen = set()
+    for path in args.logs:
+        try:
+            require(path.suffix == ".log" and not path.name.endswith(".kernel.log")
+                    and path.resolve() not in seen, "expected distinct service logs")
+            seen.add(path.resolve())
+            data = path.read_text(encoding="utf-8"), path.with_suffix(".kernel.log").read_text(encoding="utf-8")
+            step, count, extra = check(*data, digest, args.step)
+            print(f"PASS replay log={path} step={step} sha256={digest} negative={count} extra={extra}")
+        except (ValueError, OSError) as exc:
+            raise ValueError(f"{path}: {exc}") from exc
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError) as error:
+        sys.exit(f"FAIL live log: {error}")

@@ -67,13 +67,18 @@ pub(super) fn line(packet: &Packet<'_>) -> Result<(u32, u32)> {
     Ok((head, index))
 }
 
-fn event(owner: usize, epoch: u64, p: Packet<'_>) -> Result<BootEvent<'_>> {
+// R535 on GA102 also emits a header-only INIT_DONE. The legacy four-byte
+// payload is the unused field in rpc_init_done_v17_00.
+pub(super) fn init_payload(payload: &[u8], firmware: bool) -> bool {
+    payload.len() == 4 || (firmware && payload.is_empty())
+}
+
+fn event(owner: usize, epoch: u64, p: Packet<'_>, firmware: bool) -> Result<BootEvent<'_>> {
     if p.result != 0 {
         return Err(BAD);
     }
     match p.function {
-        // The u32 payload is named not_used in rpc_init_done_v17_00.
-        INIT_DONE if p.payload.len() == 4 => Ok(BootEvent::Ready),
+        INIT_DONE if init_payload(p.payload, firmware) => Ok(BootEvent::Ready),
         LINE_INTR => {
             let (head, index) = line(&p)?;
             Ok(BootEvent::Line { head, index })
@@ -229,9 +234,10 @@ impl Session {
         }
         let owner = io.owner();
         let epoch = self.startup.epoch;
+        let firmware = io.firmware();
         let value = self
             .host
-            .receive_with(io, scratch, |p| event(owner, epoch, p))?;
+            .receive_with(io, scratch, |p| event(owner, epoch, p, firmware))?;
         match value {
             BootEvent::Sequence { token, .. } => self.startup.waiting = Some(token),
             BootEvent::Ready => self.ready = true,

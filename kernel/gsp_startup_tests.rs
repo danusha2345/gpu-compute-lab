@@ -646,6 +646,7 @@ fn early_event_chain_wraps_and_keeps_a_single_deadline() {
 fn bad_semantics_do_not_retire_a_valid_transport_frame() {
     for (op, rc, data) in [
         (INIT_DONE, 1, &[0; 4][..]),
+        (INIT_DONE, 0, &[]),
         (INIT_DONE, 0, &[0; 3]),
         (INIT_DONE, 0, &[0; 5]),
         (LINE_INTR, 0, &[4, 0, 0, 0, 1, 0, 0, 0]),

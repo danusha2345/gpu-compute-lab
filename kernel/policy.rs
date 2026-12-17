@@ -17,10 +17,11 @@ mod ga102_rom;
 mod ga102_sec2;
 pub mod ga10x;
 mod gpfifo;
-// The hardware profile currently uses only the host side of startup.
+// The physical transport shares the protocol with the isolated harness.
 #[cfg_attr(gcl_hardware, allow(dead_code))]
 mod gsp;
 mod inventory;
+mod mmu_live;
 mod nv_mmu;
 #[cfg(not(gcl_hardware))]
 mod nv_space;

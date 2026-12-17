@@ -54,10 +54,20 @@ pub(super) fn decode(data: &[u8], platform: Platform) -> Option<Info> {
 /// Strict discrete GPU lab profile. Check overlaps against the original
 /// inclusive firmware limits, even for excluded regions. Preserve wire order
 /// and never let pieces of different regions combine into one page.
+#[cfg(test)]
 pub(super) fn decode_into(
     data: &[u8],
     platform: Platform,
     regions: &mut [Range; MAX_REGIONS],
+) -> Option<Info> {
+    decode_profile(data, platform, regions, false)
+}
+
+pub(super) fn decode_profile(
+    data: &[u8],
+    platform: Platform,
+    regions: &mut [Range; MAX_REGIONS],
+    firmware: bool,
 ) -> Option<Info> {
     if data.len() != BYTES || wide(data, 1752)? != platform.fb {
         return None;
@@ -97,6 +107,9 @@ pub(super) fn decode_into(
             return None;
         }
         if wide(data, off + 16)? == 0
+            // r535_gsp_get_static_info_fb only exports compressed + ISO
+            // regions. Keep the synthetic linear-memory profile separate.
+            && (!firmware || flags.starts_with(&[1, 1]))
             && *flags.last()? == 0
             && data.get(off + 31..off + 48)?.iter().all(|&v| v == 0)
         {
@@ -126,6 +139,44 @@ pub(super) fn decode_into(
         info.usable += 1;
     }
     Some(info)
+}
+
+// Decode only boolean causes after a rejected, integrity-checked reply.
+// Keep firmware addresses, sizes and specific blacklist entries private.
+#[cfg(any(test, gcl_hardware))]
+#[cold]
+pub(super) fn failure_flags(data: &[u8], fb: u64) -> u32 {
+    let mut bits = 0;
+    if wide(data, 1752) != Some(fb) {
+        bits |= 1 << 20;
+    }
+    let active = word(data, 292).unwrap_or(0);
+    if active == 0
+        || (0..32).any(|i| active & (1 << i) != 0 && word(data, 300 + i * 8).unwrap_or(0) == 0)
+    {
+        bits |= 1 << 21;
+    }
+    let count = word(data, 840).unwrap_or(0) as usize;
+    if !(1..=MAX_REGIONS).contains(&count) {
+        return bits | (1 << 22);
+    }
+    for i in 0..count {
+        if let Some((lo, hi)) = bounds(data, i) {
+            if hi > fb {
+                bits |= 1 << 22;
+            }
+            if (0..i).any(|j| bounds(data, j).is_some_and(|(a, b)| a < hi && lo < b)) {
+                bits |= 1 << 23;
+            }
+        } else {
+            bits |= 1 << 22;
+        }
+        let f = 848 + i * 48 + 28;
+        if data.get(f..f + 3).is_none_or(|v| v.iter().any(|&v| v > 1)) {
+            bits |= 1 << 24;
+        }
+    }
+    bits
 }
 
 #[cfg(test)]

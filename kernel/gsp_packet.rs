@@ -70,7 +70,24 @@ pub(super) fn encode(
     sequence: u32,
     payload: &[u8],
 ) -> Option<usize> {
-    build(out, function, sequence, REQUEST_RESULT, payload)
+    encode_rpc(out, function, sequence, 0, payload)
+}
+
+pub(super) fn encode_rpc(
+    out: &mut [u8],
+    function: u32,
+    sequence: u32,
+    rpc_sequence: u32,
+    payload: &[u8],
+) -> Option<usize> {
+    build(
+        out,
+        function,
+        sequence,
+        rpc_sequence,
+        REQUEST_RESULT,
+        payload,
+    )
 }
 
 // Guest harness only. Real status/event variants require their own validation.
@@ -84,13 +101,14 @@ pub(super) fn encode_reply(
     if result == REQUEST_RESULT {
         return None;
     }
-    build(out, function, sequence, result, payload)
+    build(out, function, sequence, 0, result, payload)
 }
 
 fn build(
     out: &mut [u8],
     function: u32,
     sequence: u32,
+    rpc_sequence: u32,
     result: u32,
     payload: &[u8],
 ) -> Option<usize> {
@@ -104,6 +122,7 @@ fn build(
     write(head, LENGTH, (RPC_HEADER + payload.len()) as u32)?;
     write(head, FUNCTION, function)?;
     write(head, RESULT, result)?;
+    write(head, 72, rpc_sequence)?;
     if result == REQUEST_RESULT {
         write(head, PRIVATE, REQUEST_RESULT)?;
     }
@@ -130,7 +149,12 @@ fn build(
 
 /// Inspect at least the first 80 bytes, without trusting the page count
 /// independently of RPC.length. Integrity requires a subsequent full decode.
+#[cfg(test)]
 pub(super) fn wire_len(prefix: &[u8]) -> Option<usize> {
+    wire_len_for(prefix, false)
+}
+
+pub(super) fn wire_len_for(prefix: &[u8], firmware: bool) -> Option<usize> {
     let head = prefix.first_chunk::<HEADER>()?;
     let payload = (read(head, LENGTH)? as usize).checked_sub(RPC_HEADER)?;
     let bytes = encoded_len(payload)?;
@@ -142,10 +166,12 @@ pub(super) fn wire_len(prefix: &[u8]) -> Option<usize> {
     if read(head, PAGES)? as usize != bytes / PAGE
         || read(head, MQ_HEADER)? != VERSION
         || read(head, MQ_HEADER + 4)? != SIGNATURE
-        || read(head, PRIVATE)? != private
+        || (read(head, PRIVATE)? != private && !(firmware && read(head, PRIVATE)? == u32::MAX))
         || !zero(head.get(..CHECKSUM)?)
         || read(head, 44)? != 0
-        || read(head, 72)? != 0
+        // GA102 R535 returns a header-only ACK for 47 with inner seq 0.
+        // Payload-bearing acknowledgements and requests retain seq 1.
+        || read(head, 72)? != u32::from(firmware && read(head, FUNCTION)? == 47 && payload != 0)
         || read(head, 76)? != 0
     {
         return None;
@@ -156,11 +182,15 @@ pub(super) fn wire_len(prefix: &[u8]) -> Option<usize> {
 /// One complete packet, no trailing packets. Require zero unused bytes as
 /// produced by Nouveau's zeroed allocation and by the test transport.
 pub(super) fn decode(bytes: &[u8]) -> Option<Packet<'_>> {
-    if bytes.len() != wire_len(bytes)? || xor(bytes) != 0 {
+    decode_for(bytes, false)
+}
+
+pub(super) fn decode_for(bytes: &[u8], firmware: bool) -> Option<Packet<'_>> {
+    if bytes.len() != wire_len_for(bytes, firmware)? || xor(bytes) != 0 {
         return None;
     }
     let end = MQ_HEADER.checked_add(read(bytes, LENGTH)? as usize)?;
-    if !zero(bytes.get(end..)?) {
+    if !firmware && !zero(bytes.get(end..)?) {
         return None;
     }
     Some(Packet {

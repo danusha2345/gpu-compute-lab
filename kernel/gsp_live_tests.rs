@@ -1,0 +1,525 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! CPU-only peer for testing the same private workspace and volatile queue
+//! operations as PCI. No C symbols or device backends are linked here.
+use super::*;
+use crate::gsp::{INIT_DONE, RUN_SEQUENCE, cold, lab};
+use core::cell::{Cell, RefCell};
+
+const ARGS: Args = [
+    0xc0000000,
+    0xd0000000,
+    0xe0000000,
+    0x100,
+    0x800000000000,
+    24 << 30,
+    0x5_f580_0000,
+    0x20000000,
+    (1 << 40) - 1,
+    0x1_0000_1000,
+    42,
+];
+
+#[derive(PartialEq, Eq, Copy, Clone, Debug)]
+enum Mode {
+    Good,
+    EmptyEvents,
+    ShortInit,
+    EmptyConfig,
+    ShortAck,
+    WrongEmptyAckSeq,
+    Drift,
+    Dirty,
+    Failure,
+    NoInit,
+    Unknown,
+    Sequencer,
+    SequenceDelay,
+    SequenceExpired,
+    MsgCorrupt,
+    BadConfig,
+    RejectedUnread,
+    RejectedExtra,
+    RejectedExpired,
+    RejectedGeometry,
+    RejectedChecksum,
+    RejectedSeq,
+    RejectedRpcSeq,
+    RejectedResult,
+    RejectedType,
+    AckCorrupt,
+    NoHalt,
+    BadSequence,
+    Extra,
+    Unsupported,
+    BadCursor,
+}
+
+struct Peer {
+    ptr: *mut u8,
+    mode: Mode,
+    tick: Cell<u64>,
+    seq: Cell<u32>,
+    syncs: RefCell<Vec<u32>>,
+}
+
+impl Peer {
+    fn frame(&self, image: &mut [u8], function: u32, body: &[u8]) {
+        let seq = self.seq.get();
+        let put = get(image, MSG + WRITE) as usize;
+        let off = page_at(MSG, put, 0);
+        let bytes = packet::encoded_len(body.len()).unwrap();
+        let dst = &mut image[off..off + bytes];
+        assert_eq!(
+            packet::encode_reply(dst, function, seq, 0, body),
+            Some(bytes)
+        );
+        if function == UNLOAD && !matches!(self.mode, Mode::BadSequence | Mode::EmptyEvents) {
+            // Inner synchronous sequence = 1. Its XOR delta also changes
+            // the checksum, independently of the outer queue sequence.
+            dst[72] ^= 1;
+            dst[32] ^= 1;
+        }
+        if function == INIT_DONE && self.mode == Mode::MsgCorrupt {
+            dst[100] ^= 1;
+        }
+        if function == info::GET {
+            let change = match self.mode {
+                Mode::RejectedChecksum => Some(32),
+                Mode::RejectedSeq => Some(36),
+                Mode::RejectedRpcSeq => Some(72),
+                Mode::RejectedResult => Some(64),
+                Mode::RejectedType => Some(60),
+                _ => None,
+            };
+            if let Some(at) = change {
+                dst[at] ^= 1;
+                if at != 32 {
+                    dst[32] ^= 1;
+                }
+            }
+        }
+        self.seq.set(seq + 1);
+        set(image, MSG + WRITE, (put + bytes / PAGE) as u32);
+    }
+
+    fn ring(&self) {
+        // SAFETY: bus uses raw volatile accesses only after start, and
+        // does not access the allocation during this synchronous callback.
+        let image = unsafe { core::slice::from_raw_parts_mut(self.ptr, libos::BYTES) };
+        let put = get(image, CMD + WRITE);
+        assert!(matches!(put, 3 | 4));
+        let off = page_at(CMD, (put - 1) as usize, 0);
+        let req = &image[off..off + PAGE];
+        assert_eq!(get(req, 36), put - 1);
+        assert_eq!(get(req, 72), put - 3);
+        assert_eq!(get(req, 64), u32::MAX);
+        assert_eq!(get(req, 68), u32::MAX);
+        assert_eq!(
+            req.as_chunks::<4>()
+                .0
+                .iter()
+                .fold(0u32, |a, b| a ^ u32::from_le_bytes(*b)),
+            0
+        );
+        assert!(req[80..].iter().all(|&b| b == 0));
+        let function = get(req, 60);
+        let len = get(req, 56);
+        set(image, MSG + READ, put);
+        if put == 3 {
+            assert_eq!((function, len), (info::GET, 32 + info::BYTES as u32));
+            let mut cfg = [0; info::BYTES];
+            lab::static_body(
+                &mut cfg,
+                platform(&ARGS).unwrap(),
+                self.mode == Mode::BadConfig,
+            );
+            if self.mode != Mode::Unsupported {
+                cfg[924..926].fill(1);
+            }
+            if self.mode == Mode::Extra {
+                self.frame(image, 0x100f, &[1; 8]);
+            }
+            if matches!(
+                self.mode,
+                Mode::EmptyConfig
+                    | Mode::RejectedUnread
+                    | Mode::RejectedExtra
+                    | Mode::RejectedExpired
+                    | Mode::RejectedGeometry
+                    | Mode::RejectedChecksum
+                    | Mode::RejectedSeq
+                    | Mode::RejectedRpcSeq
+                    | Mode::RejectedResult
+                    | Mode::RejectedType
+            ) {
+                self.frame(image, info::GET, &[]);
+                if self.mode == Mode::RejectedUnread {
+                    set(image, MSG + READ, 2);
+                }
+                if self.mode == Mode::RejectedExtra {
+                    self.frame(image, 0x100f, &[0; 8]);
+                }
+            } else {
+                self.frame(image, info::GET, &cfg);
+            }
+        } else {
+            assert_eq!((function, len), (UNLOAD, 40));
+            let ack: &[u8] = match self.mode {
+                Mode::EmptyEvents | Mode::WrongEmptyAckSeq => &[],
+                Mode::ShortAck => &[0; 4],
+                Mode::AckCorrupt => &[1; 8],
+                _ => &[0; 8],
+            };
+            self.frame(image, UNLOAD, ack);
+        }
+    }
+}
+
+fn set(image: &mut [u8], off: usize, value: u32) {
+    image[off..off + 4].copy_from_slice(&value.to_le_bytes());
+}
+fn get(image: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(image[off..off + 4].try_into().unwrap())
+}
+
+impl Port for &Peer {
+    fn snapshot(&self, out: &mut Args) -> i32 {
+        *out = ARGS;
+        if self.mode == Mode::Drift {
+            out[3] ^= 0x100;
+        }
+        0
+    }
+
+    fn start(&mut self, lo: u32, hi: u32) -> i32 {
+        assert_eq!((lo, hi), (0x1000, 1));
+        assert_eq!(*self.syncs.borrow(), [1]);
+        if self.mode == Mode::Failure {
+            return IO;
+        }
+        // SAFETY: the CPU-validated prefix is relinquished before start.
+        let image = unsafe { core::slice::from_raw_parts_mut(self.ptr, libos::BYTES) };
+        assert_eq!(get(image, CMD + WRITE), 2);
+        for (i, f) in [72, 73].into_iter().enumerate() {
+            let off = page_at(CMD, i, 0);
+            let req = packet::decode(&image[off..off + PAGE]).unwrap();
+            assert_eq!((req.function, req.sequence), (f, i as u32));
+        }
+        image.copy_within(CMD..CMD + 32, MSG);
+        set(image, MSG + WRITE, 0);
+        set(image, MSG + READ, 2);
+        match self.mode {
+            Mode::NoInit => {}
+            Mode::EmptyEvents => {
+                // Reproduce the observed GA102 INIT_DONE header: length 32,
+                // MQ sequence 4 and RPC sequence 0 after four prior events.
+                for _ in 0..4 {
+                    self.frame(image, 0x100f, &[0; 8]);
+                }
+                self.frame(image, INIT_DONE, &[]);
+            }
+            Mode::ShortInit => self.frame(image, INIT_DONE, &[0; 3]),
+            Mode::Unknown => self.frame(image, 0x1234, &[]),
+            Mode::BadCursor => set(image, MSG + WRITE, 63),
+            Mode::Sequencer => {
+                let mut body = [0; 52];
+                set(&mut body, 0, 4);
+                set(&mut body, 4, 3);
+                set(&mut body, 44, 0x110c00);
+                set(&mut body, 48, 0xffffffff);
+                self.frame(image, RUN_SEQUENCE, &body);
+                self.frame(image, INIT_DONE, &[0; 4]);
+            }
+            Mode::SequenceDelay | Mode::SequenceExpired => {
+                // Match the observed 6256-byte RPC envelope, without
+                // replaying any real firmware command or address.
+                let mut body = vec![0; 6256 - packet::RPC_HEADER];
+                let capacity = ((body.len() - 40) / 4) as u32;
+                set(&mut body, 0, capacity);
+                set(&mut body, 4, 2);
+                set(&mut body, 40, 3);
+                set(&mut body, 44, 4);
+                self.frame(image, RUN_SEQUENCE, &body);
+                self.frame(image, INIT_DONE, &[0; 4]);
+            }
+            _ => {
+                if self.mode == Mode::Extra {
+                    self.frame(image, 0x100c, &[0; 8]);
+                }
+                self.frame(image, INIT_DONE, &[0; 4]);
+            }
+        }
+        0
+    }
+
+    fn sync(&self, op: u32) {
+        assert!(op <= 3);
+        self.syncs.borrow_mut().push(op);
+        if op == 2 {
+            self.ring();
+        }
+        if op == 3 && self.mode == Mode::SequenceExpired {
+            self.tick.set(15_000_000);
+        }
+        // Change state after staging the unload, before its publication.
+        if op == 1 && self.seq.get() == 2 {
+            match self.mode {
+                Mode::RejectedExpired => self.tick.set(5_000_000),
+                Mode::RejectedGeometry => {
+                    // SAFETY: only the emulated firmware touches this MSG header.
+                    unsafe {
+                        self.ptr.add(MSG + 12).cast::<u32>().write_volatile(62);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fn now(&self) -> u64 {
+        self.tick.get()
+    }
+    fn wait(&self, us: u32) {
+        assert!(us <= 1000);
+        self.tick.set(self.tick.get() + 1_000_000);
+    }
+    fn mailbox(&self) -> u32 {
+        if self.mode == Mode::NoHalt {
+            0x80000001
+        } else {
+            0x80000000
+        }
+    }
+}
+
+fn exercise(mode: Mode, expected: i32) -> (Report, Vec<u64>, Vec<u32>) {
+    let mut image = vec![0; libos::BYTES];
+    assert!(libos::init(&mut image, ARGS[7], ARGS[8]));
+    let mut scratch = vec![0u8; 3 * PAGE];
+    let mut report = [0; 24];
+    let mut work = vec![u64::MAX; WORK / 8];
+    // SAFETY: nonoverlapping host allocations retained throughout the test.
+    let rc = unsafe {
+        cold::gcl_gsp_host_prefix(
+            image.as_mut_ptr(),
+            image.len(),
+            ARGS[7],
+            ARGS[8],
+            ARGS.as_ptr(),
+            scratch.as_mut_ptr(),
+            scratch.len(),
+            ARGS[5],
+            ARGS[6],
+            1,
+        )
+    };
+    assert_eq!(rc, 0);
+    if mode == Mode::Dirty {
+        image[MSG + PAGE] ^= 1;
+    }
+    let ptr = image.as_mut_ptr();
+    let peer = Peer {
+        ptr,
+        mode,
+        tick: Cell::new(0),
+        seq: Cell::new(0),
+        syncs: RefCell::new(vec![]),
+    };
+    let rc = unsafe {
+        invoke(
+            &peer,
+            ptr,
+            image.len(),
+            &ARGS,
+            work.as_mut_ptr().cast(),
+            WORK,
+            &mut report,
+        )
+    };
+    assert_eq!(rc, expected, "{mode:?} {report:x?}");
+    let out = work[17 * PAGE / 8..17 * PAGE / 8 + 32].to_vec();
+    if rc != 0 {
+        assert!(out.iter().all(|w| *w == 0));
+        assert_eq!(report[10], 0);
+    }
+    (report, out, peer.syncs.into_inner())
+}
+
+#[test]
+fn rejected_get_only_submits_fixed_unload_without_claiming_ack_or_ranges() {
+    for mode in [Mode::BadConfig, Mode::EmptyConfig] {
+        let (r, ranges, ops) = exercise(mode, BAD);
+        assert_eq!(r[..7], [5, 1, 1, 0, 1, 0, 0]);
+        assert_eq!(r[7..11], [0; 4]);
+        assert_eq!(r[11..17], [3, 1, 3, 3, 2, 1]);
+        assert_eq!(r[17], info::GET);
+        let bit = if mode == Mode::EmptyConfig { 28 } else { 23 };
+        assert_eq!(r[23], 6 | (1 << bit));
+        assert_eq!(ops.iter().filter(|&&op| op == 2).count(), 2);
+        assert_eq!(ops.iter().filter(|&&op| op == 3).count(), 1);
+        assert!(ranges.iter().all(|w| *w == 0));
+    }
+}
+
+#[test]
+fn rejected_get_never_retries_corrupt_stale_unread_or_queued_replies() {
+    for mode in [
+        Mode::RejectedUnread,
+        Mode::RejectedExtra,
+        Mode::RejectedExpired,
+        Mode::RejectedGeometry,
+        Mode::RejectedChecksum,
+        Mode::RejectedSeq,
+        Mode::RejectedRpcSeq,
+        Mode::RejectedResult,
+        Mode::RejectedType,
+    ] {
+        let (r, _, ops) = exercise(mode, BAD);
+        assert_eq!(r[..7], [5, 1, 1, 0, 0, 0, 0], "{mode:?}");
+        assert_eq!(ops.iter().filter(|&&op| op == 2).count(), 1, "{mode:?}");
+        assert_eq!(ops.iter().filter(|&&op| op == 3).count(), 1, "{mode:?}");
+    }
+}
+
+#[test]
+fn live_r535_header_only_init_and_unload_keep_full_static_reply() {
+    let (r, ranges, _) = exercise(Mode::EmptyEvents, 0);
+    assert_eq!(r[..7], [9, 1, 1, 1, 1, 1, 1]);
+    assert_eq!(r[11..17], [4, 7, 4, 4, 7, 7]);
+    assert_eq!(r[17..], [UNLOAD, 32, 0, 0, 6, 0, 0]);
+    assert_eq!(ranges[..2], [1 << 20, ARGS[6]]);
+    for (mode, phase, f, len, flag) in [
+        (Mode::ShortInit, 3, INIT_DONE, 35, 28),
+        (Mode::EmptyConfig, 5, info::GET, 32, 28),
+        (Mode::ShortAck, 7, UNLOAD, 36, 28),
+        (Mode::WrongEmptyAckSeq, 7, UNLOAD, 32, 15),
+    ] {
+        let (r, _, _) = exercise(mode, BAD);
+        assert_eq!((r[0], r[17], r[18]), (phase, f, len));
+        assert_ne!(r[23] & (1 << flag), 0);
+        assert_eq!(r[16] + 1, r[15]);
+        assert_eq!(r[5], 0);
+    }
+}
+
+#[test]
+fn live_prefix_to_config_to_halt_obeys_dma_order() {
+    for mode in [Mode::Good, Mode::Extra, Mode::Unsupported] {
+        let (r, out, ops) = exercise(mode, 0);
+        assert_eq!(r[..10], [9, 1, 1, 1, 1, 1, 1, 5, 5, 3]);
+        assert_eq!(r[11], 4);
+        let received = if mode == Mode::Extra { 5 } else { 3 };
+        assert_eq!(r[12..17], [received, 4, 4, received, received]);
+        assert_eq!(r[17..], [UNLOAD, 40, 0, 0, received - 1, 1, 0]);
+        if mode == Mode::Unsupported {
+            assert_eq!(r[10], 0);
+            assert_eq!(out, [0; 32]);
+        } else {
+            assert_eq!(r[10], 1);
+            assert_eq!(out[..2], [1 << 20, ARGS[6]]);
+            assert_eq!(out[2..], [0; 30]);
+        }
+        assert_eq!(ops.iter().filter(|&&v| v == 3).count(), received as usize);
+        assert_eq!(ops.windows(2).filter(|v| *v == [1, 2]).count(), 2);
+        assert!(ops.contains(&0));
+    }
+}
+
+#[test]
+fn live_unimplemented_sequencer_callbacks_fail_closed() {
+    let peer = Peer {
+        ptr: core::ptr::null_mut(),
+        mode: Mode::Good,
+        tick: Cell::new(0),
+        seq: Cell::new(0),
+        syncs: RefCell::new(vec![]),
+    };
+    let mut port = &peer;
+    port.trace(0, 0, 0);
+    assert_eq!(port.core(5), -95);
+    assert_eq!(port.reg(0), u32::MAX);
+    assert_eq!(port.put(0, 1), -95);
+    assert!(peer.syncs.borrow().is_empty());
+}
+
+#[test]
+fn live_two_page_sequence_keeps_one_rpc_number_and_original_boot_deadline() {
+    let (r, _, _) = exercise(Mode::SequenceDelay, 0);
+    assert_eq!(r[..7], [9, 1, 1, 1, 1, 1, 1]);
+    // Four messages, five pages: sequence, INIT_DONE, config and unload.
+    assert_eq!(r[11..17], [4, 4, 4, 4, 5, 5]);
+    assert_eq!(r[23], 0);
+    let (r, _, ops) = exercise(Mode::SequenceExpired, TIMEOUT);
+    assert_eq!(r[..7], [3, 1, 0, 0, 0, 0, 0]);
+    assert_eq!(r[11..17], [2, 1, 2, 2, 3, 2]);
+    assert_eq!(r[17..19], [RUN_SEQUENCE, 6256]);
+    assert_eq!(r[23], 4);
+    assert!(!ops.contains(&2));
+}
+
+#[test]
+fn live_rejects_bad_headers_unknown_events_sequencer_and_late_shutdown() {
+    for (mode, rc, phase) in [
+        (Mode::Drift, STALE, 1),
+        (Mode::Dirty, BAD, 1),
+        (Mode::Failure, IO, 2),
+        (Mode::NoInit, TIMEOUT, 3),
+        (Mode::BadCursor, BAD, 3),
+        (Mode::Unknown, BAD, 3),
+        (Mode::Sequencer, -95, 3),
+        (Mode::MsgCorrupt, BAD, 3),
+        (Mode::BadConfig, BAD, 5),
+        (Mode::AckCorrupt, BAD, 7),
+        (Mode::BadSequence, BAD, 7),
+        (Mode::NoHalt, TIMEOUT, 8),
+    ] {
+        let (r, _, ops) = exercise(mode, rc);
+        assert_eq!(r[0], phase, "{mode:?}");
+        assert_eq!(r[1], u32::from(phase > 1));
+        assert_eq!(r[6], 0);
+        if phase <= 3 {
+            assert!(!ops.contains(&2));
+        }
+        if mode == Mode::Unknown {
+            assert_eq!(r[17], 0x1234);
+            assert_eq!(r[16], 0);
+        }
+        if mode == Mode::Sequencer {
+            assert_eq!(r[17], RUN_SEQUENCE);
+            assert_eq!(r[23], 3);
+        }
+        if mode == Mode::BadSequence {
+            assert_eq!(r[23], 2 | (1 << 15));
+        }
+        let flag = match mode {
+            Mode::BadCursor => 29,
+            Mode::Unknown => 19,
+            Mode::MsgCorrupt => 16,
+            Mode::BadConfig => 23,
+            Mode::AckCorrupt => 28,
+            _ => continue,
+        };
+        assert_ne!(r[23] & (1 << flag), 0, "{mode:?}");
+    }
+}
+
+#[test]
+fn live_workspace_rejects_short_unaligned_and_aliased_buffers() {
+    let mut bytes = vec![0u64; libos::BYTES / 8];
+    let ptr = bytes.as_mut_ptr().cast::<u8>();
+    let peer = Peer {
+        ptr,
+        mode: Mode::Good,
+        tick: Cell::new(0),
+        seq: Cell::new(0),
+        syncs: RefCell::new(vec![]),
+    };
+    let mut work = vec![0u64; WORK / 8 + 1];
+    let w = work.as_mut_ptr().cast::<u8>();
+    let mut out = [0x55; 24];
+    for (p, n) in [(ptr, WORK), (w, WORK - 1), (w.wrapping_add(1), WORK)] {
+        let rc = unsafe { invoke(&peer, ptr, libos::BYTES, &ARGS, p, n, &mut out) };
+        assert_eq!(rc, INVALID);
+    }
+    assert!(peer.syncs.borrow().is_empty());
+    assert_eq!(out, [0x55; 24]);
+}

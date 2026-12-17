@@ -90,7 +90,7 @@ fn check_image(
 ) -> Result<()> {
     let (a, b) = libos::prefix_slots(image, dma, mask, head).ok_or(BAD)?;
     check_pair(a, b, sys)?;
-    if image[REQUESTS] != encoded[..2 * PAGE] {
+    if image.get(REQUESTS).ok_or(BAD)? != encoded.get(..2 * PAGE).ok_or(BAD)? {
         return Err(BAD);
     }
     Ok(())

@@ -9,10 +9,16 @@ mod info;
 mod lab;
 #[path = "gsp_libos.rs"]
 pub(crate) mod libos;
+#[cfg(any(test, gcl_hardware))]
+#[path = "gsp_live.rs"]
+mod live;
 #[path = "gsp_packet.rs"]
 pub(crate) mod packet;
 #[path = "gsp_registry.rs"]
 mod registry;
+#[cfg(any(test, gcl_hardware))]
+#[path = "gsp_seq_live.rs"]
+mod seq_live;
 #[path = "gsp_sequencer.rs"]
 mod sequencer;
 #[path = "gsp_startup.rs"]
@@ -35,10 +41,19 @@ const SLOTS: usize = 63;
 const CAPACITY: usize = SLOTS - 1;
 const INIT_DONE: u32 = 0x1001;
 const LINE_INTR: u32 = 0x1007;
+// R535 sends an eight-byte level-0 request. nvkm_gsp_rpc_wr requires
+// no response body. Accept an exact echo as well as a header-only ACK.
+fn unload_ack(payload: &[u8]) -> bool {
+    payload.is_empty() || payload == [0; 8]
+}
 const _: () = assert!(MSG - CMD == (SLOTS + 1) * PAGE && libos::BYTES - MSG == (SLOTS + 1) * PAGE);
 
 /// Use acquire/release ordering. Access pages only while owned.
 pub(crate) trait Transport {
+    // R535 has a second sequence counter for synchronous RPCs.
+    fn firmware(&self) -> bool {
+        false
+    }
     // Local identity of the live allocation owner, never serialized on wire.
     fn owner(&self) -> usize;
     fn load(&self, offset: usize) -> u32;
@@ -105,7 +120,12 @@ impl<const HOST: bool> Endpoint<HOST> {
             if result != REQUEST_RESULT {
                 return Err(BAD);
             }
-            packet::encode(out, function, self.tx_seq, data)
+            if io.firmware() {
+                let rpc_seq = self.tx_seq.checked_sub(2).ok_or(BAD)?;
+                packet::encode_rpc(out, function, self.tx_seq, rpc_seq, data)
+            } else {
+                packet::encode(out, function, self.tx_seq, data)
+            }
         } else {
             packet::encode_reply(out, function, self.tx_seq, result, data)
         };
@@ -154,7 +174,8 @@ impl<const HOST: bool> Endpoint<HOST> {
         if let Err(e) = io.page(page_at(Self::PEER, self.tail, 0), first, false) {
             return self.stop(e);
         }
-        let Some(bytes) = packet::wire_len(first) else {
+        let firmware = HOST && io.firmware();
+        let Some(bytes) = packet::wire_len_for(first, firmware) else {
             return self.stop(BAD);
         };
         let pages = bytes / PAGE;
@@ -168,20 +189,26 @@ impl<const HOST: bool> Endpoint<HOST> {
                 return self.stop(e);
             }
         }
-        let Some(p) = packet::decode(out) else {
+        let Some(p) = packet::decode_for(out, firmware) else {
             return self.stop(BAD);
         };
         if p.sequence != self.rx_seq || (p.result == REQUEST_RESULT) == HOST {
             return self.stop(BAD);
         }
-        let value = match accept(p) {
-            Ok(v) => v,
-            Err(code) => return self.stop(code),
+        // R535 registers these as optional notifications. They cannot
+        // complete a pending call, extend a deadline or trigger host I/O.
+        let value = if firmware && p.result == 0 && matches!(p.function, 0x100c | 0x100f | 0x101b) {
+            None
+        } else {
+            match accept(p) {
+                Ok(v) => Some(v),
+                Err(code) => return self.stop(code),
+            }
         };
         self.tail = (self.tail + pages) % SLOTS;
         self.rx_seq = self.rx_seq.wrapping_add(1);
         io.publish(Self::OWN + READ, self.tail as u32);
-        Ok(value)
+        value.ok_or(AGAIN)
     }
 }
 
@@ -196,6 +223,10 @@ pub(crate) struct Session {
     regions: [crate::vram::Range; info::MAX_REGIONS],
     startup: Startup,
     pending: Option<(u32, u64)>,
+    // Set only inside the validated firmware GET reply callback. The
+    // endpoint remains faulted, including after a best-effort unload.
+    #[cfg(any(test, gcl_hardware))]
+    rejected_config: bool,
 }
 
 impl Session {
@@ -270,6 +301,7 @@ impl Session {
         }
         let mut snapshot = None;
         let platform = self.platform;
+        let firmware = io.firmware();
         let p = self.host.receive_with(io, scratch, |p| {
             if p.function == LINE_INTR {
                 line(&p)?;
@@ -279,10 +311,21 @@ impl Session {
                 if p.result != 0 {
                     return Err(BAD);
                 }
-                snapshot = Some(
-                    info::decode_into(p.payload, platform.ok_or(BAD)?, &mut self.regions)
-                        .ok_or(BAD)?,
+                snapshot = info::decode_profile(
+                    p.payload,
+                    platform.ok_or(BAD)?,
+                    &mut self.regions,
+                    firmware,
                 );
+                if snapshot.is_none() {
+                    #[cfg(any(test, gcl_hardware))]
+                    if firmware {
+                        self.rejected_config = true;
+                    }
+                    return Err(BAD);
+                }
+            } else if firmware && (function != 47 || p.result != 0 || !unload_ack(p.payload)) {
+                return Err(BAD);
             }
             Ok(p)
         })?;

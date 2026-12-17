@@ -33,4 +33,4 @@ $(obj)/gcl_policy.S: $(src)/policy.rs $(src)/bootstrap.rs $(src)/ga10x_link.rs $
 	$(call if_changed,gclrs)
 
 $(obj)/gcl_policy.o: $(obj)/gcl_policy.S
-$(obj)/gcl_policy.S: $(src)/ga102_falcon.rs $(src)/channel_stage.rs $(src)/ga102_sec2.rs $(src)/ga102_rom.rs $(src)/inventory.rs $(src)/gsp_host.rs
+$(obj)/gcl_policy.S: $(src)/ga102_falcon.rs $(src)/ga102_booter.rs $(src)/mmu_live.rs $(src)/gsp_live.rs $(src)/gsp_seq_live.rs $(src)/channel_stage.rs $(src)/ga102_sec2.rs $(src)/ga102_rom.rs $(src)/inventory.rs $(src)/gsp_host.rs

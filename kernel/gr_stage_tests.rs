@@ -3,10 +3,16 @@ use super::*;
 
 const DMA: u64 = 0x47ab_cdef_0000;
 const MASK: u64 = (1 << 47) - 1;
+const CONTEXT: u64 = DMA + EXTENDED as u64;
 const BASE: u32 = 0xffff_fffe;
 const TAG: u32 = 0x9c31_0086;
 
 fn stage(buf: &mut [u64], mode: u32, count: u32) -> i32 {
+    let context = if size_of_val(buf) == EXTENDED {
+        CONTEXT
+    } else {
+        0
+    };
     // SAFETY: the tests own this entire initialized allocation.
     unsafe {
         gcl_gr_stage(
@@ -18,6 +24,7 @@ fn stage(buf: &mut [u64], mode: u32, count: u32) -> i32 {
             count,
             BASE,
             TAG,
+            context,
         )
     }
 }
@@ -118,8 +125,8 @@ fn binds_input_identity_and_honours_the_dma_end_inclusively() {
     let last = MASK + 1 - LEN as u64;
     // SAFETY: this test uses CPU memory exclusively, with simulated IOVAs.
     unsafe {
-        assert_eq!(gcl_gr_stage(p, LEN, last, MASK, 1, 1, 0, u32::MAX), 0);
-        assert_eq!(gcl_gr_stage(p, LEN, last, MASK, 0, 1, 0, u32::MAX), 0);
+        assert_eq!(gcl_gr_stage(p, LEN, last, MASK, 1, 1, 0, u32::MAX, 0), 0);
+        assert_eq!(gcl_gr_stage(p, LEN, last, MASK, 0, 1, 0, u32::MAX, 0), 0);
         for (dma, count, base, tag) in [
             (DMA, 1, 0, u32::MAX),
             (last, 2, 0, u32::MAX),
@@ -127,7 +134,7 @@ fn binds_input_identity_and_honours_the_dma_end_inclusively() {
             (last, 1, 0, TAG),
         ] {
             assert_eq!(
-                gcl_gr_stage(p, LEN, dma, MASK, 0, count, base, tag),
+                gcl_gr_stage(p, LEN, dma, MASK, 0, count, base, tag, 0),
                 MISMATCH
             );
         }
@@ -150,16 +157,161 @@ fn invalid_calls_never_touch_the_image() {
         (p, LEN, u64::MAX - PAGE + 1, MASK, 1, 1, TAG),
         (p, LEN, DMA, MASK - 8, 1, 1, TAG),
         (p, LEN, DMA, (1 << 48) - 1, 1, 1, TAG),
-        (p, LEN, DMA, MASK, 2, 1, TAG),
+        (p, LEN, DMA, MASK, 4, 1, TAG),
         (p, LEN, DMA, MASK, 1, 0, TAG),
         (p, LEN, DMA, MASK, 1, 1025, TAG),
         (p, LEN, DMA, MASK, 1, 1, 0),
     ] {
         // SAFETY: all malformed parameters must be rejected before dereference.
         assert_eq!(
-            unsafe { gcl_gr_stage(cpu, len, dma, mask, mode, count, BASE, tag) },
+            unsafe { gcl_gr_stage(cpu, len, dma, mask, mode, count, BASE, tag, 0) },
             INVALID
         );
         assert_eq!(buf, original);
+    }
+}
+
+// CPU fixture only. Start from the inverse sentinel, replace the active
+// destination words with their expected values and issue a single release.
+fn complete(buf: &mut [u64], count: u32) {
+    buf[7 * 512] = u64::from(TAG).to_le();
+    for i in 0..count as usize {
+        buf[9 * 512 + i / 2] ^= (u64::from(u32::MAX) << (32 * (i % 2))).to_le();
+    }
+}
+
+#[test]
+fn completion_requires_a_single_word_release_correct_data_and_unmodified_tails() {
+    for len in [LEN, EXTENDED] {
+        let mut buf = vec![u64::MAX; len / 8];
+        for n in [1, 2, 127, 128, 129, 1023, 1024] {
+            assert_eq!(stage(&mut buf, 1, n), 0);
+            assert_eq!(stage(&mut buf, 2, n), MISMATCH);
+            assert_eq!(stage(&mut buf, 3, n), 7 * 4096);
+            buf[7 * 512] = u64::from(TAG).to_le();
+            assert_eq!(stage(&mut buf, 2, n), MISMATCH);
+            assert_eq!(stage(&mut buf, 3, n), 9 * 4096);
+            complete(&mut buf, n);
+            let completed = buf.clone();
+            assert_eq!(stage(&mut buf, 2, n), 0);
+            assert_eq!(stage(&mut buf, 3, n), -1);
+            assert_eq!(stage(&mut buf, 0, n), MISMATCH);
+            assert_eq!(buf, completed);
+            for byte in [
+                7 * 4096 + 3,
+                7 * 4096 + 4,
+                8 * 4096 - 1,
+                9 * 4096 - 1,
+                9 * 4096 + (n as usize * 4) - 1,
+                9 * 4096 + n as usize * 4,
+                10 * 4096 - 1,
+                10 * 4096 + 511,
+                10 * 4096 + 512,
+                12 * 4096 + 57 * 4,
+                12 * 4096 + 61 * 4 + 1,
+                len - 1,
+            ] {
+                buf[byte / 8] ^= (0x80u64 << (8 * (byte % 8))).to_le();
+                assert_eq!(stage(&mut buf, 3, n), byte as i32);
+                assert_eq!(stage(&mut buf, 2, n), MISMATCH);
+                buf[byte / 8] = completed[byte / 8];
+            }
+        }
+    }
+}
+
+#[test]
+fn diagnostic_scans_in_physical_byte_order_across_every_qword() {
+    let mut buf = vec![0u64; EXTENDED / 8];
+    assert_eq!(stage(&mut buf, 1, 129), 0);
+    complete(&mut buf, 129);
+    // Leave the last byte corrupt as well. Earlier faults must win, including
+    // an SRC tail over a DST head and byte 0 over any nonzero offset.
+    let last = buf.len() - 1;
+    buf[last] ^= (1u64 << 63).to_le();
+    for i in 0..buf.len() {
+        let old = buf[i];
+        buf[i] ^= (1u64 << (8 * (i % 8))).to_le();
+        assert_eq!(stage(&mut buf, 3, 129), (8 * i + i % 8) as i32, "word {i}");
+        buf[i] = old;
+    }
+    assert_eq!(stage(&mut buf, 3, 129), EXTENDED as i32 - 1);
+}
+
+#[test]
+fn extended_layout_preserves_guard_after_code_and_links_a_distinct_context() {
+    let mut buf = vec![u64::MAX; EXTENDED / 8];
+    assert_eq!(stage(&mut buf, 1, 1), 0);
+    assert_eq!(stage(&mut buf, 0, 1), 0);
+    let path = mmu::path(0x80_6000_0000).unwrap();
+    assert_eq!(path, [0, 2, 3, 1, 0]);
+    assert_eq!(
+        mmu::decode_pde(u64::from_le(buf[2 * 512 + path[2]])),
+        Some((CONTEXT, Sys))
+    );
+    let leaf = |slot: usize| mmu::decode_pte(u64::from_le(buf[4 * 512 + slot]));
+    for (slot, page, access) in [
+        (11, 10, Access::ReadOnly),
+        (12, 13, Access::ReadOnly),
+        (14, 11, Access::ReadOnly),
+        (16, 12, Access::ReadWrite),
+    ] {
+        assert_eq!(leaf(slot), Some((DMA + page * PAGE, Sys, access, false)));
+    }
+    for slot in [10, 13, 15, 17] {
+        assert_eq!(buf[4 * 512 + slot], 0);
+    }
+    assert!(buf[LEN / 8..].iter().all(|&q| q == 0));
+    let qmd = (u64::from_le(buf[6 * 512 + 4]) >> 32) << 8;
+    assert_eq!(qmd, WINDOW + 16 * PAGE);
+    assert_eq!(
+        u64::from_le(buf[12 * 512 + 16]) & ((1 << 40) - 1),
+        WINDOW + 14 * PAGE
+    );
+    let original = buf.clone();
+    for i in [2 * 512 + 3, 4 * 512 + 12, 4 * 512 + 13, LEN / 8] {
+        buf[i] ^= 0x40;
+        assert_eq!(stage(&mut buf, 0, 1), MISMATCH);
+        buf[i] = original[i];
+    }
+    assert_eq!(stage(&mut buf, 0, 1), 0);
+}
+
+#[test]
+fn reject_missing_intersecting_or_unrepresentable_context_before_any_write() {
+    let mut buf = vec![u64::MAX; EXTENDED / 8];
+    let ptr = buf.as_mut_ptr().cast();
+    let original = buf.clone();
+    for (len, context) in [
+        (LEN, CONTEXT),
+        (EXTENDED, 0),
+        (EXTENDED, CONTEXT + 1),
+        (EXTENDED, DMA),
+        (EXTENDED, DMA + PAGE),
+        (EXTENDED, CONTEXT - PAGE),
+        (EXTENDED, MASK + 1),
+        (EXTENDED, u64::MAX - PAGE + 1),
+    ] {
+        for mode in 0..=3 {
+            // SAFETY: all modes use the initialized backing and model IOVAs.
+            let rc = unsafe { gcl_gr_stage(ptr, len, DMA, MASK, mode, 1, BASE, TAG, context) };
+            assert_eq!(rc, INVALID);
+            assert_eq!(buf, original);
+        }
+    }
+    // SAFETY: the two separate adjacent pages lie outside our model image.
+    unsafe {
+        assert_eq!(
+            gcl_gr_stage(ptr, EXTENDED, DMA, MASK, 1, 1, BASE, TAG, DMA - PAGE),
+            0
+        );
+        assert_eq!(
+            gcl_gr_stage(ptr, EXTENDED, DMA, MASK, 0, 1, BASE, TAG, CONTEXT),
+            MISMATCH
+        );
+        assert_eq!(
+            gcl_gr_stage(ptr, EXTENDED, DMA, MASK, 1, 1, BASE, TAG, MASK + 1 - PAGE),
+            0
+        );
     }
 }

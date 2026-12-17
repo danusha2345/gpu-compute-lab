@@ -27,7 +27,7 @@ type Ranges = [[u64; 2]; info::MAX_REGIONS];
 // Four CPU-only pages beyond the RPC frame/session/region export keep
 // original VRAM bytes live even during nested ALLOC and FREE calls.
 const WORK: usize = PAGE * 22;
-const LAST_TX: usize = 22;
+const LAST_TX: usize = 32;
 const _: () = assert!(SLOTS > LAST_TX + 1);
 const REQUEST_BYTES: usize = 24 + 3212; // RM header + FIFO device table
 const UNLOAD: u32 = 47;
@@ -60,6 +60,15 @@ pub(super) trait Port {
     }
     // The full contiguous data extent, in pages across all active lanes.
     fn ce_data(&mut self, _vram: u64, _pages: u32) -> i32 {
+        -95
+    }
+    fn gr_prepare(&mut self, _pa: u64, _len: u64, _sizes: &[u32; 8], _mapped: u32) -> i32 {
+        -95
+    }
+    fn gr_event(&mut self, _phase: u32, _runlist: u32) -> i32 {
+        -95
+    }
+    fn gr_restore(&mut self) -> i32 {
         -95
     }
     fn ce_restore(&mut self) -> i32 {
@@ -738,6 +747,15 @@ mod pci {
         fn gcl_live_sync(port: *mut c_void, op: u32);
         fn gcl_vm_root(port: *mut c_void, out: *mut u64) -> i32;
         fn gcl_vm_record(port: *mut c_void, words: *const u32);
+        fn gcl_gr_prepare(
+            port: *mut c_void,
+            pa: u64,
+            len: u64,
+            sizes: *const u32,
+            mapped: u32,
+        ) -> i32;
+        fn gcl_gr_restore(port: *mut c_void) -> i32;
+        fn gcl_gr_event(port: *mut c_void, phase: u32, runlist: u32) -> i32;
         fn gcl_ce_data(port: *mut c_void, vram: u64, pages: u32) -> i32;
         fn gcl_ce_restore(port: *mut c_void) -> i32;
         fn gcl_ce_run(port: *mut c_void, runlist: u32, jobs: u32, depth: u32) -> i32;
@@ -770,8 +788,17 @@ mod pci {
         fn channel_ready(&mut self, method: &mut u64) -> i32 {
             unsafe { gcl_ce_ready(self.0, method) }
         }
+        fn gr_prepare(&mut self, pa: u64, len: u64, sizes: &[u32; 8], mapped: u32) -> i32 {
+            unsafe { gcl_gr_prepare(self.0, pa, len, sizes.as_ptr(), mapped) }
+        }
+        fn gr_event(&mut self, phase: u32, runlist: u32) -> i32 {
+            unsafe { gcl_gr_event(self.0, phase, runlist) }
+        }
         fn ce_data(&mut self, vram: u64, pages: u32) -> i32 {
             unsafe { gcl_ce_data(self.0, vram, pages) }
+        }
+        fn gr_restore(&mut self) -> i32 {
+            unsafe { gcl_gr_restore(self.0) }
         }
         fn ce_restore(&mut self) -> i32 {
             unsafe { gcl_ce_restore(self.0) }

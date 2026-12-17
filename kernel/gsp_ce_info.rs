@@ -53,6 +53,22 @@ fn word(bytes: &[u8], offset: usize) -> Option<u32> {
 // Only keep scalar identities. No register addresses or names escape the
 // decoder. At most 32 entries and 10 possible copy engines, no scratch array.
 #[inline(never)]
+pub(super) fn gr_runlist(data: &[u8]) -> Option<u32> {
+    let (head, rows) = data.get(HEADER..)?.split_first_chunk::<12>()?;
+    let entries = rows.as_chunks::<100>().0.get(..word(head, 4)? as usize)?;
+    let mut gr = None;
+    for row in entries {
+        if word(row, 8)? == 1 {
+            let id = word(row, 12)?;
+            if id > 255 || gr.is_some() || matches!(word(row, 44)?, 0 | u32::MAX) {
+                return None;
+            }
+            gr = Some(id);
+        }
+    }
+    gr
+}
+
 fn select(params: &[u8]) -> Option<[u32; 4]> {
     let (head, rows) = params.split_first_chunk::<12>()?;
     if word(head, 0)? != 0 || head[8] != 0 {

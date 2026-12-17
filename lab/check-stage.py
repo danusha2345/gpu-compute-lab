@@ -15,6 +15,7 @@ Steps 18..20 verify reuse, variable byte counts and two GPFIFO wraps.
 Steps 21..24 batch those streams and check the final partial group.
 Steps 25..29 check multi-page spans, boundary crossings and striped mappings.
 Steps 30..32 verify SYS TLB invalidation after remaps and an unpublished GR tree.
+Steps 33..41 independently exercise GR discovery, context setup and SM86 execution.
 """
 import argparse
 import hashlib
@@ -32,7 +33,7 @@ RELEASE = "GCL_STAGE_RELEASE pages=9495 freed=9495"
 FIRMWARE = {"gsp": 38061600, "booter_load": 59768,
             "booter_unload": 39544, "bootloader": 20588}
 KERNEL_BAD = re.compile(
-    r"\b(?:WARNING|BUG|Oops|AER|IOMMU|IO_PAGE_FAULT|DMAR|panic|Xid|GCL_CE_ERROR)\b|"
+    r"\b(?:WARNING|BUG|Oops|AER|IOMMU|IO_PAGE_FAULT|DMAR|panic|Xid|GCL_CE_ERROR|GCL_GR_ERROR)\b|"
     r"Call Trace:|\berror:|(?:gcl_pci|GCL_|NVRM:).*(?:\berror\b(?![= ]0\b)|"
     r"(?<!GCL_VM )failed|timeout|fault|\brc=-?[1-9])", re.I)
 SERVICE_BAD = re.compile(r"^(?:STOP:|FAIL(?:ED)?\b|ERROR\b|WARNING:)|"
@@ -40,14 +41,18 @@ SERVICE_BAD = re.compile(r"^(?:STOP:|FAIL(?:ED)?\b|ERROR\b|WARNING:)|"
 
 # Minimum step and kernel event in reporting order. The optional
 # GCL_ALLOC_DIFF diagnostic is independent of these lifecycle records.
-OP_EVENTS = (
+CE_EVENTS = (
     (7, "GCL_CE_INFO"), (7, "GCL_CE_VRAM"), (8, "GCL_PRAMIN"),
     (10, "GCL_CE_CONTEXT"), (11, "GCL_CE_CHANNEL"), (12, "GCL_CE_BIND"),
     (14, "GCL_CE_IMAGE"), (17, "GCL_CE_TRANSFER"), (18, "GCL_CE_STREAM"),
     (21, "GCL_CE_BATCH"), (25, "GCL_CE_SPAN"), (30, "GCL_CE_TLB"),
-    (30, "GCL_GR_STAGE"), (6, "GCL_ROOT_ACK"), (6, "GCL_VM"),
+    (30, "GCL_GR_STAGE"),
 )
-OP_RECORD = re.compile(r"\b(?:" + "|".join(tag for _, tag in OP_EVENTS) + r")\b")
+GR_EVENTS = ("GCL_GR_INFO", "GCL_PRAMIN", "GCL_GR_CONTEXT", "GCL_GR_RUN")
+VM_EVENTS = ("GCL_ROOT_ACK", "GCL_VM")
+OP_TAGS = tuple(dict.fromkeys(tuple(tag for _, tag in CE_EVENTS) + GR_EVENTS + VM_EVENTS))
+OP_RECORD = re.compile(r"\b(?:GCL_(?:CE|GR)_\w+|" + "|".join(OP_TAGS) + r")\b")
+GR_WORDS = {33: 0, 34: 0, 35: 0, 36: 1, 37: 127, 38: 128, 39: 129, 40: 1023, 41: 1024}
 
 
 class Stream(NamedTuple):
@@ -165,7 +170,7 @@ def engine_report(row, addr, report):
     channels, _, rom, falcon = report
     require(channels and falcon, f"{addr} engine run without channels or Falcon images")
     _, _, stride = falcon
-    step = int(field(row, "step", "[1-9]|[12][0-9]|3[0-2]"))
+    step = int(field(row, "step", "[1-9]|[123][0-9]|4[01]"))
     frts = int(step >= 3)
     imem = int(field(rom, "imem", r"\d+"))
     sizes = [("gsp_imem", imem), ("gsp_dmem", stride - imem)]
@@ -221,51 +226,8 @@ def validate_span(row, step):
             "wrong CE span width, striping or page crossings")
 
 
-def validate_cycle(kernel, addr, step, stride, first, vga):
-    """Match the selected device, startup/teardown ordering and final readback."""
-    expected = [tag for minimum, tag in OP_EVENTS if step >= minimum]
-    if step >= 5:
-        expected.extend(("GCL_LIVE", "GCL_LOAD", "GCL_STOP", "GCL_MMU"))
-    elif step == 4:
-        expected.append("GCL_STOP")
-    marker = f"gcl_pci {addr}: "
-    rows = []
-    for line in kernel.splitlines():
-        if OP_RECORD.search(line) or re.search(r"\bGCL_(?:LIVE|LOAD|STOP|MMU)\b", line):
-            event = re.search(fr"\bgcl_pci ({BDF}): (GCL_.*)$", line)
-            require(event and event[1] == addr, "unexpected GSP device")
-            rows.append(event[2])
-    require([row.partition(" ")[0] for row in rows] == expected, "incomplete GSP lifecycle")
-    if step < 4:
-        return
-    require(kernel.rfind("GCL_FALCON ") < kernel.index(rows[0]) and
-            kernel.index(rows[-1]) < kernel.index("GCL_WPR "), "GSP records out of order")
-    lifecycle = [s for s in kernel.splitlines()
-                 if re.search(r"\bGCL_(?:FLUSH|SEQ_END)\b", s)]
-    require(len(lifecycle) == (3 if step >= 5 else 2) and
-            all(marker in s for s in lifecycle), "missing or foreign DMA lifecycle")
-    bind, clear = lifecycle[0], lifecycle[-1]
-    require(re.fullmatch(r"GCL_FLUSH bound=1 prior_present=[01] prior_mapped=[01] verified=1",
-                         bind.split(marker)[-1]) and
-            clear.endswith(marker + "GCL_FLUSH cleared=1 bus_master=0 pending=0"),
-            "invalid PFB flush page")
-    require(kernel.rfind("GCL_FALCON ") < kernel.index(bind) < kernel.index(rows[0]) and
-            kernel.index("GCL_WPR ") < kernel.index(clear) < kernel.index("GCL_ENGINE "),
-            "invalid DMA lifetime")
-    if step >= 5:
-        seq = lifecycle[1]
-        require(seq.endswith(marker + "GCL_SEQ_END commands=417 runs=1 op=8 reg=00000000") and
-                kernel.index(bind) < kernel.index(seq) < kernel.index(rows[0]),
-                "missing cold boot program")
-    if step >= 7:
-        engine, methods = validate_ce(rows[0])
-    if step >= 8:
-        patterns, checked, restored = (2, 16384, 8192) if step >= 9 else (0, 0, 0)
-        flushes = 4 if step >= 10 else 3 * int(step == 9)
-        require(one(rows, "GCL_PRAMIN ", "") ==
-                (f"GCL_PRAMIN pages=2 bytes=8192 stable=1 patterns={patterns} "
-                 f"checked={checked} restored={restored} window=1 flushes={flushes} scheduled=0 rc=0"),
-                "inconsistent PRAMIN access, verification or restoration")
+def validate_ce_ops(rows, step):
+    engine, methods = validate_ce(rows[0])
     if step >= 10:
         # mapped=1 is the IOMMU mapping of the system-memory fault buffer.
         # GPU mappings are counted separately by GCL_ROOT_ACK.
@@ -327,6 +289,110 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
         require(one(rows, "GCL_GR_STAGE ", "") ==
                 "GCL_GR_STAGE pages=13 mapped=8 text=512 words=1024 checked=53248 "
                 "published=0 submitted=0 rc=0", "invalid GR staging or unexpected publication")
+    return mapped_pages, vram_pages, pinned
+
+
+def gr_layout(sizes):
+    """Reconstruct GR context backing and active mappings in 4 KiB pages."""
+    pa = va = pages = 0
+    largest = 1
+    # MAIN, PATCH, BUNDLE, PAGEPOOL, ATTRIBUTE, RTV, FECS, ACCESS_MAP.
+    # The second context needs its own access map, MAIN and PATCH.
+    for i in (0, 1, 2, 3, 4, 5, 6, 7, 7, 0, 1):
+        size = sizes[i]
+        if not size and i in (5, 6):
+            continue
+        require(0 < size < 1 << 32, "invalid GR context size")
+        n = (size + 4095) // 4096
+        if i == 0:
+            n += 64
+            size = n * 4096
+        align = 512 if size >= 2 << 20 else 16 if size >= 65536 else 1
+        va_align = 1 << (n - 1).bit_length() if i == 4 else align
+        pa = (pa + align - 1) // align * align + n
+        va = (va + va_align - 1) // va_align * va_align + n
+        largest = max(largest, align)
+        pages += n
+    reserved = (pa + largest - 1) * 4096
+    require(reserved <= 256 << 20 and va * 4096 <= 512 << 20, "oversized GR context")
+    return reserved, pages
+
+
+def validate_gr(rows, step):
+    info = re.fullmatch(
+        r"GCL_GR_INFO engine=1 runlist=(0|[1-9][0-9]{0,2}) methods=([1-9][0-9]{0,4}) "
+        r"sizes=((?:(?:0|[1-9][0-9]{0,9}),){7}(?:0|[1-9][0-9]{0,9})) "
+        r"bytes=([1-9][0-9]{0,8}) pages=([1-9][0-9]{0,4}) rc=0", rows[0])
+    require(info and int(info[1]) <= 255 and int(info[2]) <= 65536, "bad GR discovery")
+    reserved, pages = gr_layout(tuple(map(int, info[3].split(","))))
+    require((reserved, pages) == (int(info[4]), int(info[5])), "wrong GR backing or page count")
+    golden, compute = int(step >= 34), int(step >= 35)
+    require(one(rows, "GCL_GR_CONTEXT ", "") ==
+            (f"GCL_GR_CONTEXT golden={golden} compute={compute} enabled={compute} "
+             f"disabled={compute} freed={golden+compute} restored=1 rc=0"),
+            "incomplete GR context lifecycle")
+    run = one(rows, "GCL_GR_RUN ", "")
+    words = GR_WORDS[step]
+    sent = int(words > 0)
+    elapsed = int(field(run, "elapsed_ns", "0|[1-9][0-9]{0,9}"))
+    require((0 < elapsed <= 2_000_000_000 if sent else elapsed == 0) and
+            run == (f"GCL_GR_RUN words={words} put={sent} get={sent} "
+                    f"release={0x9c310086*sent:08x} checked={57344*sent} elapsed_ns={elapsed} rc=0"),
+            "wrong GR dispatch, RELEASE0, byte count or duration")
+    return 9 + pages
+
+
+def validate_cycle(kernel, addr, step, stride, first, vga):
+    """Match the selected device, startup/teardown ordering and final readback."""
+    expected = list(GR_EVENTS) if step in GR_WORDS else [
+        tag for minimum, tag in CE_EVENTS if step >= minimum]
+    if step >= 6:
+        expected.extend(VM_EVENTS)
+    if step >= 5:
+        expected.extend(("GCL_LIVE", "GCL_LOAD", "GCL_STOP", "GCL_MMU"))
+    elif step == 4:
+        expected.append("GCL_STOP")
+    marker = f"gcl_pci {addr}: "
+    rows = []
+    for line in kernel.splitlines():
+        if OP_RECORD.search(line) or re.search(r"\bGCL_(?:LIVE|LOAD|STOP|MMU)\b", line):
+            event = re.search(fr"\bgcl_pci ({BDF}): (GCL_.*)$", line)
+            require(event and event[1] == addr, "unexpected GSP device")
+            rows.append(event[2])
+    require([row.partition(" ")[0] for row in rows] == expected, "incomplete GSP lifecycle")
+    if step < 4:
+        return
+    require(kernel.rfind("GCL_FALCON ") < kernel.index(rows[0]) and
+            kernel.index(rows[-1]) < kernel.index("GCL_WPR "), "GSP records out of order")
+    lifecycle = [s for s in kernel.splitlines()
+                 if re.search(r"\bGCL_(?:FLUSH|SEQ_END)\b", s)]
+    require(len(lifecycle) == (3 if step >= 5 else 2) and
+            all(marker in s for s in lifecycle), "missing or foreign DMA lifecycle")
+    bind, clear = lifecycle[0], lifecycle[-1]
+    require(re.fullmatch(r"GCL_FLUSH bound=1 prior_present=[01] prior_mapped=[01] verified=1",
+                         bind.split(marker)[-1]) and
+            clear.endswith(marker + "GCL_FLUSH cleared=1 bus_master=0 pending=0"),
+            "invalid PFB flush page")
+    require(kernel.rfind("GCL_FALCON ") < kernel.index(bind) < kernel.index(rows[0]) and
+            kernel.index("GCL_WPR ") < kernel.index(clear) < kernel.index("GCL_ENGINE "),
+            "invalid DMA lifetime")
+    if step >= 5:
+        seq = lifecycle[1]
+        require(seq.endswith(marker + "GCL_SEQ_END commands=417 runs=1 op=8 reg=00000000") and
+                kernel.index(bind) < kernel.index(seq) < kernel.index(rows[0]),
+                "missing cold boot program")
+    if step >= 8:
+        patterns, checked, restored = (2, 16384, 8192) if step >= 9 else (0, 0, 0)
+        flushes = 4 if step >= 10 else 3 * int(step == 9)
+        require(one(rows, "GCL_PRAMIN ", "") ==
+                (f"GCL_PRAMIN pages=2 bytes=8192 stable=1 patterns={patterns} "
+                 f"checked={checked} restored={restored} window=1 flushes={flushes} scheduled=0 rc=0"),
+                "inconsistent PRAMIN access, verification or restoration")
+    mapped_pages = 0
+    if step in GR_WORDS:
+        mapped_pages = validate_gr(rows, step)
+    elif step >= 7:
+        mapped_pages, vram_pages, pinned = validate_ce_ops(rows, step)
     if step >= 6:
         # The live R535 path additionally requires complete echoed controls.
         require(one(rows, "GCL_ROOT_ACK ", "") ==
@@ -354,7 +420,10 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
     live = one(rows, "GCL_LIVE ", "phase=9 launch=1 init=1 config=1 unloading=1 ack=1 stopped=1 rc=0")
     rx = int(field(live, "rx", r"[1-9]\d{0,9}"))
     inner = int(field(live, "len", "32|40") == "40")
-    tx = 23 if step >= 15 else {5: 4, 6: 14, 11: 18, 12: 19, 13: 21, 14: 21}.get(step, 16)
+    if step in GR_WORDS:
+        tx = {33: 17, 34: 25}.get(step, 33)
+    else:
+        tx = 23 if step >= 15 else {5: 4, 6: 14, 11: 18, 12: 19, 13: 21, 14: 21}.get(step, 16)
     one(rows, "GCL_LIVE ", f"tx={tx} cmd={tx},{tx} last=2f result=0 seq={rx-1},{inner} detail=0")
     field(live, "private", "0|ffffffff")
     put, get = map(int, field(live, "msg", r"\d{1,2},\d{1,2}").split(","))
@@ -369,7 +438,7 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
     free = int(field(mmu, "free", r"\d+"))
     require(usable % 4096 == 0 and free + 4096 == usable <= first,
             "incorrect trial allocation")
-    if step >= 7:
+    if 7 <= step < 33:
         # All temporary pins must be gone before the separate one-page
         # MMU trial. Derive all three counters from that same map.
         reserved = 4096 * vram_pages
@@ -577,7 +646,7 @@ def self_test(service, kernel, digest):
         for key, value in bad_fields.items():
             bad = re.sub(rf"\b{key}=\S+", f"{key}={value}", row)
             cases.append((service.replace(row, bad, 1), kernel.replace(row, bad, 1)))
-    op_tags = tuple(tag + " " for _, tag in OP_EVENTS)
+    op_tags = tuple(tag + " " for tag in OP_TAGS)
     for tag in ("GCL_LIVE ", "GCL_STOP ", "GCL_LOAD ", "GCL_MMU ", "GCL_FLUSH ", "GCL_SEQ_END ") + op_tags:
         for line in kernel.splitlines():
             if tag not in line:
@@ -594,7 +663,8 @@ def self_test(service, kernel, digest):
                         "commands", "runs", "op", "verified", "cleared", "bound"):
                 if f" {key}=" in line:
                     cases.append((service, kernel.replace(line, line.replace(f" {key}=", f" {key}=9"), 1)))
-    for error in ("GCL_STAGE_QUARANTINE", "GCL_ENGINE_FAIL", "GCL_CE_ERROR", "WARNING:", "IOMMU fault",
+    for error in ("GCL_STAGE_QUARANTINE", "GCL_ENGINE_FAIL", "GCL_CE_ERROR", "GCL_GR_ERROR",
+                  "WARNING:", "IOMMU fault",
                   "AMD-Vi: IO_PAGE_FAULT", "AER:", "NVRM: Xid", "gcl_pci: timeout", "error:"):
         cases.append((service, kernel + "\n" + error))
     for index, (log, journal) in enumerate(cases, 1):
@@ -613,7 +683,8 @@ def add_mode_args(parser):
              "ce-roundtrip", "ce-reuse", "ce-bytes", "ce-wrap",
              "ce-pair", "ce-batch", "ce-batch-wrap", "ce-split",
              "ce-cross", "ce-edges", "ce-large", "ce-scatter", "ce-striped",
-             "ce-remap", "ce-rotate", "ce-tlb-wrap")
+             "ce-remap", "ce-rotate", "ce-tlb-wrap", "gr-info", "gr-golden", "gr-context",
+             "gr-one", "gr-127", "gr-128", "gr-129", "gr-1023", "gr-1024")
     for step, name in enumerate(names, 3):
         modes.add_argument("--" + name, dest="step", action="store_const", const=step)
 
@@ -636,19 +707,21 @@ def main():
             cards, channels, pages, frts, step = validate(*data)
             require(args.step is None or step == args.step, "wrong engine step")
             controls = self_test(*data) if args.self_test else 0
+            ce = 0 if step in GR_WORDS else step
             print(f"PASS stage log={path} sha256={digest} devices={cards} channels={channels} "
                   f"freed={pages} fwsec_frts={frts} gsp_rm={int(step>=5)} "
-                  f"vm={int(step>=6)} ce_info={int(step>=7)} pramin={int(step>=8)} "
-                  f"written={int(step>=9)} ce_context={int(step>=10)} "
-                  f"ce_channel={int(step>=11)} ce_bind={int(step>=12)} "
-                  f"ce_object={int(step>=13)} ce_mapped={int(step>=14)} ce_idle={int(step==15)} "
-                  f"ce_copy={int(step>=16)} ce_roundtrip={int(step>=17)} "
-                  f"ce_reuse={int(step>=18)} ce_bytes={int(step in (19,20,22,23,24,26,28))} "
-                  f"ce_wrap={int(step in (20,23,24,28,32))} ce_pair={int(step==21)} "
-                  f"ce_batch={int(step>=21)} ce_batch_wrap={int(step in (23,24,28,32))} "
-                  f"ce_split={int(step in (24,28))} ce_span={int(step>=25)} "
-                  f"ce_striped={int(step in (28,29))} ce_tlb={int(step>=30)} gr_stage={int(step>=30)} "
-                  f"negative={controls}")
+                  f"vm={int(step>=6)} ce_info={int(ce>=7)} pramin={int(step>=8)} "
+                  f"written={int(step>=9)} ce_context={int(ce>=10)} "
+                  f"ce_channel={int(ce>=11)} ce_bind={int(ce>=12)} "
+                  f"ce_object={int(ce>=13)} ce_mapped={int(ce>=14)} ce_idle={int(ce==15)} "
+                  f"ce_copy={int(ce>=16)} ce_roundtrip={int(ce>=17)} "
+                  f"ce_reuse={int(ce>=18)} ce_bytes={int(ce in (19,20,22,23,24,26,28))} "
+                  f"ce_wrap={int(ce in (20,23,24,28,32))} ce_pair={int(ce==21)} "
+                  f"ce_batch={int(ce>=21)} ce_batch_wrap={int(ce in (23,24,28,32))} "
+                  f"ce_split={int(ce in (24,28))} ce_span={int(ce>=25)} "
+                  f"ce_striped={int(ce in (28,29))} ce_tlb={int(ce>=30)} gr_stage={int(ce>=30)} "
+                  f"gr_info={int(step in GR_WORDS)} gr_golden={int(step>=34)} "
+                  f"gr_context={int(step>=35)} gr_words={GR_WORDS.get(step,0)} negative={controls}")
         except ValueError as err:
             raise ValueError(f"{path}: {err}") from err
 

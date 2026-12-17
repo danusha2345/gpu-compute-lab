@@ -8,7 +8,10 @@ use crate::mmu_root::{ENTRIES, FLAGS};
 const CREATE: [Op; 5] = [Client, Device, Subdevice, Va, Set];
 const RELEASE: [Op; 5] = [Unset, FreeVa, FreeSubdevice, FreeDevice, FreeClient];
 const FIRST_DATA_MODE: u64 = 11;
-const LAST_MODE: u64 = 26;
+const LAST_MODE: u64 = 35;
+const GR_MODE: u64 = 27;
+#[path = "gr_wire.rs"]
+mod gr;
 // C gcl_live.vm: [20] is placement status, [21..24] are free page
 // counts before/while pinned/after release, [24] counts rejected frees.
 // 37..43: ALLOC and FREE confirmed, response lengths, channel status,
@@ -22,6 +25,7 @@ use crate::ce_vram::Finish;
 #[derive(Copy, Clone)]
 enum Request {
     Resource(Op),
+    Gr,
     Discover(usize),
     Engine(EngineOp),
     Channel {
@@ -39,6 +43,7 @@ struct Transaction<'a> {
     jobs: u32,
     depth: u32,
     trace: Trace,
+    gr: gr::State,
     set_denied: bool,
     wire: &'a mut [u8],
     request: &'a mut [u8],
@@ -46,7 +51,7 @@ struct Transaction<'a> {
 
 impl<P: Port> Bus<'_, P> {
     // All operations are one page. No wrap or slot reuse is possible in
-    // this single cold transaction (3 packets already sent, at most 19 RM
+    // this single cold transaction (3 packets already sent, at most 29 RM
     // packets plus the final unload). Do not accept an unrelated event as
     // a completion or permit it to extend the absolute timeout.
     #[inline(never)]
@@ -62,6 +67,10 @@ impl<P: Port> Bus<'_, P> {
         }
         let handles = s.info.as_ref().ok_or(BAD)?.handles;
         let (function, len) = match op {
+            Gr if tx.root[2] >= GR_MODE => {
+                gr::encode(&tx.gr, seq, handles, tx.trace[16], tx.request).ok_or(BAD)?
+            }
+            Gr => return Err(BAD),
             Resource(op) => rm_wire::encode(op, tx.root[0], ENTRIES, tx.request).ok_or(BAD)?,
             Discover(i) => (76, ce_info::encode(i, handles, tx.request).ok_or(BAD)?),
             Engine(cmd) => {
@@ -145,6 +154,22 @@ impl<P: Port> Bus<'_, P> {
                     self.consumed(seq + 1, end)?;
                     let op = match op {
                         Resource(op) => op,
+                        Gr => {
+                            let code = gr::reply(&mut tx.gr, payload, p.payload);
+                            if p.result != 0 || code != Some(0) {
+                                tx.trace[6] = p.result;
+                                tx.trace[7] = code.unwrap_or(u32::MAX);
+                                tx.trace[8] = function;
+                                tx.trace[9] = p.payload.len() as u32;
+                                return Err(if p.result != 0 || code.is_some() {
+                                    -121
+                                } else {
+                                    BAD
+                                });
+                            }
+                            tx.gr.advance();
+                            return Ok(());
+                        }
                         Engine(cmd) => {
                             let i = match cmd {
                                 EngineOp::Bind => 51,
@@ -210,6 +235,9 @@ impl<P: Port> Bus<'_, P> {
                         Discover(i) => {
                             let fields: &mut [u32; 4] =
                                 (&mut tx.trace[13..17]).try_into().map_err(|_| BAD)?;
+                            if i == 0 && tx.root[2] >= GR_MODE && p.result == 0 {
+                                tx.gr.runlist = ce_info::gr_runlist(p.payload).ok_or(BAD)?;
+                            }
                             let status = if p.result == 0 {
                                 ce_info::decode(i, handles, p.payload, fields)
                             } else {
@@ -312,6 +340,9 @@ impl<P: Port> Bus<'_, P> {
             return Finish::Reclaim(Err(BAD));
         }
         tx.trace[42] = 1;
+        if tx.root[2] >= GR_MODE {
+            return self.gr_cycle(s, tx, pages, method);
+        }
         let alloc = Channel {
             free: false,
             pages,
@@ -431,6 +462,7 @@ impl<P: Port> Bus<'_, P> {
             24 => (4, 2, 2),
             25 => (16, 2, 2),
             26 => (1040, 2, 2),
+            GR_MODE..=LAST_MODE => (0, 1, 1),
             _ => return Err(BAD),
         };
         let pages = depth.checked_mul(width).ok_or(BAD)?;
@@ -441,6 +473,7 @@ impl<P: Port> Bus<'_, P> {
             wire,
             request,
             trace: [0; 61],
+            gr: gr::State::default(),
             set_denied: false,
         };
         tx.trace[3] = 1;
@@ -459,6 +492,15 @@ impl<P: Port> Bus<'_, P> {
                 }
             }
         }
+        if root[2] >= GR_MODE {
+            tx.trace[15] = tx.gr.runlist;
+            if let Err(e) = self.vm_call(s, &mut tx, Gr) {
+                tx.trace[0] = 30;
+                tx.trace[12] = e as u32;
+                self.port.vm_record(&tx.trace);
+                return Err(e);
+            }
+        }
         // Pin before SET and hold the arena through channel teardown and
         // directory revocation. The region snapshot never aliases the GSP
         // session, which continues handling asynchronous messages.
@@ -472,8 +514,26 @@ impl<P: Port> Bus<'_, P> {
             let device = self.args[3].checked_add(1).ok_or(BAD)?;
             let epoch = self.args[10];
             let cutoff = self.args[6];
+            let gr_size = if root[2] >= GR_MODE {
+                Some((
+                    crate::gr_context::bytes(tx.gr.sizes).ok_or(BAD)? + 261 * 4096,
+                    crate::gr_context::mapped(tx.gr.sizes).ok_or(BAD)?,
+                ))
+            } else {
+                None
+            };
             let mut probe = |a, b, data| {
-                if let Some(pa) = data
+                if let Some((bytes, mapped)) = gr_size {
+                    let Some(pa) = data else {
+                        return Finish::Retire(BAD);
+                    };
+                    tx.gr.pa = pa;
+                    tx.gr.pd = pa + bytes - 261 * 4096;
+                    if let Err(e) = status(self.port.gr_prepare(pa, bytes, &tx.gr.sizes, mapped)) {
+                        tx.trace[0] = 44;
+                        return Finish::Retire(e);
+                    }
+                } else if let Some(pa) = data
                     && let Err(e) = status(self.port.ce_data(pa, pages))
                 {
                     return Finish::Reclaim(Err(e));
@@ -489,7 +549,11 @@ impl<P: Port> Bus<'_, P> {
                     Finish::Reclaim(rc)
                 }
             };
-            let placement = if root[2] >= FIRST_DATA_MODE {
+            let placement = if let Some((bytes, _)) = gr_size {
+                crate::ce_vram::with_gr(device, epoch, cutoff, ranges, bytes, |a, b, c| {
+                    probe(a, b, Some(c))
+                })
+            } else if root[2] >= FIRST_DATA_MODE {
                 crate::ce_vram::with_data(device, epoch, epoch, cutoff, ranges, pages, |a, b, c| {
                     probe(a, b, Some(c))
                 })
@@ -514,6 +578,9 @@ impl<P: Port> Bus<'_, P> {
             }
         };
         self.port.vm_record(&tx.trace);
+        if root[2] >= GR_MODE && result.is_ok() {
+            status(self.port.gr_restore())?;
+        }
         result
     }
 

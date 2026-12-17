@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline regressions through CE remapping, TLB acknowledgments and GR staging.
+"""Offline regressions for native GSP, CE remapping, GR context and SM86 execution.
 
 Without arguments, exercise synthetic service/kernel pairs only. To check a
 capture, supply --module gcl_pci.ko NAME.log [NAME.log ...] and optionally a mode.
@@ -165,6 +165,81 @@ RESERVATIONS = {
 }
 
 
+def ce_records(step, sec2):
+    rows = []
+    if step >= 7:
+        info = ("count=10 engine=9 runlist=255 methods=65536" if sec2 else
+                "count=1 engine=0 runlist=0 methods=1")
+        rows.append(f"GCL_CE_INFO {info} scheduled=0 rc=0")
+        if step in RESERVATIONS:
+            pages, size, free, _ = RESERVATIONS[step]
+            rows.append(f"GCL_CE_VRAM pages={pages} bytes={size} free_before=8414822400 "
+                        f"free_held={free} free_after=8414822400 pinned_busy=3 written=1 rc=0")
+        elif step >= 17:
+            rows.append("GCL_CE_VRAM pages=3 bytes=12288 free_before=8414822400 "
+                        "free_held=8414810112 free_after=8414822400 pinned_busy=3 written=1 rc=0")
+        else:
+            rows.append("GCL_CE_VRAM pages=2 bytes=8192 free_before=8414822400 "
+                        f"free_held=8414814208 free_after=8414822400 pinned_busy=2 written={int(step>=9)} rc=0")
+    if step >= 8:
+        rows.append(PRAMIN[min(step, 10)])
+    if step >= 10:
+        rows.append(CONTEXT.format(methods=65536 if sec2 else 1))
+    if step >= 11:
+        if sec2:
+            rows.append("GCL_ALLOC_DIFF words=00000000,00000000,00000000,00000000 "
+                        "status=0 flags=0 cid=0 sub=0 retained=0")
+        rows.append(CHANNEL.format(bound=int(step >= 12), scheduled=int(step >= 15)))
+    if step >= 12:
+        profile = 16 if step >= 16 else min(13, step)
+        rows.append(BIND[profile].format(engine=9 if sec2 else 0))
+    if step >= 14:
+        rows.append(IMAGE[step])
+    if step >= 17:
+        rows.append(TRANSFER[step])
+    if step >= 18:
+        rows.append(STREAM[step].format(ns=5_000_000_000 if sec2 else 1))
+    if step >= 21:
+        rows.append(BATCH[step])
+    if step >= 25:
+        rows.append(SPAN[step])
+    if step >= 30:
+        rows.extend((TLB[step], GR_STAGE))
+    mapped = 6 if step >= 17 else {14: 5, 15: 5, 16: 5}.get(step, 0)
+    if step in RESERVATIONS:
+        mapped = RESERVATIONS[step][3]
+    tx = 23 if step >= 15 else {5: 4, 6: 14, 7: 16, 8: 16, 9: 16, 10: 16,
+                                11: 18, 12: 19, 13: 21, 14: 21}[step]
+    return rows, mapped, tx
+
+
+GR_CASES = {
+    # step: (words, TX count, context fields)
+    33: (0, 17, "golden=0 compute=0 enabled=0 disabled=0 freed=0"),
+    34: (0, 25, "golden=1 compute=0 enabled=0 disabled=0 freed=1"),
+    **{step: (words, 33, "golden=1 compute=1 enabled=1 disabled=1 freed=2")
+       for step, words in enumerate((0, 1, 127, 128, 129, 1023, 1024), 35)},
+}
+
+
+def gr_records(step, sec2):
+    # Two fixed layouts, with and without RTV/FECS. The first includes
+    # 64 KiB and 2 MiB alignments. Padding is reserved but unmapped.
+    if sec2:
+        info = ("runlist=255 methods=65536 sizes=1024000,65535,65536,2097152,3145728,8192,4096,4096 "
+                "bytes=10850304 pages=1961")
+        mapped = 1970
+    else:
+        info = "runlist=0 methods=1 sizes=4096,4096,4096,4096,4096,0,0,4096 bytes=659456 pages=137"
+        mapped = 146
+    words, tx, context = GR_CASES[step]
+    run = ("put=1 get=1 release=9c310086 checked=57344 elapsed_ns=" + ("2000000000" if sec2 else "1")
+           if words else "put=0 get=0 release=00000000 checked=0 elapsed_ns=0")
+    return [f"GCL_GR_INFO engine=1 {info} rc=0", PRAMIN[10],
+            f"GCL_GR_CONTEXT {context} restored=1 rc=0",
+            f"GCL_GR_RUN words={words} {run} rc=0"], mapped, tx
+
+
 def fixture(step, sec2):
     """Fixed wire values independent of check-stage's expected value builders."""
     addr = "0000:42:00.0"
@@ -214,55 +289,14 @@ Main processes terminated with: code=exited, status=0/SUCCESS
         rows.append("GCL_FLUSH bound=1 prior_present=1 prior_mapped=0 verified=1")
     if step >= 5:
         rows.append("GCL_SEQ_END commands=417 runs=1 op=8 reg=00000000")
-        if step >= 7:
-            info = ("count=10 engine=9 runlist=255 methods=65536" if sec2 else
-                    "count=1 engine=0 runlist=0 methods=1")
-            rows.append(f"GCL_CE_INFO {info} scheduled=0 rc=0")
-            if step in RESERVATIONS:
-                pages, size, free, _ = RESERVATIONS[step]
-                rows.append(f"GCL_CE_VRAM pages={pages} bytes={size} free_before=8414822400 "
-                            f"free_held={free} free_after=8414822400 pinned_busy=3 written=1 rc=0")
-            elif step >= 17:
-                rows.append("GCL_CE_VRAM pages=3 bytes=12288 free_before=8414822400 "
-                            "free_held=8414810112 free_after=8414822400 pinned_busy=3 written=1 rc=0")
-            else:
-                rows.append("GCL_CE_VRAM pages=2 bytes=8192 free_before=8414822400 "
-                            f"free_held=8414814208 free_after=8414822400 pinned_busy=2 written={int(step>=9)} rc=0")
-        if step >= 8:
-            rows.append(PRAMIN[min(step, 10)])
-        if step >= 10:
-            rows.append(CONTEXT.format(methods=65536 if sec2 else 1))
-        if step >= 11:
-            if sec2:
-                rows.append("GCL_ALLOC_DIFF words=00000000,00000000,00000000,00000000 "
-                            "status=0 flags=0 cid=0 sub=0 retained=0")
-            rows.append(CHANNEL.format(bound=int(step >= 12), scheduled=int(step >= 15)))
-        if step >= 12:
-            profile = 16 if step >= 16 else min(13, step)
-            rows.append(BIND[profile].format(engine=9 if sec2 else 0))
-        if step >= 14:
-            rows.append(IMAGE[step])
-        if step >= 17:
-            rows.append(TRANSFER[step])
-        if step >= 18:
-            rows.append(STREAM[step].format(ns=5_000_000_000 if sec2 else 1))
-        if step >= 21:
-            rows.append(BATCH[step])
-        if step >= 25:
-            rows.append(SPAN[step])
-        if step >= 30:
-            rows.extend((TLB[step], GR_STAGE))
+        ops, mapped, tx = gr_records(step, sec2) if step >= 33 else ce_records(step, sec2)
+        rows.extend(ops)
         if step >= 6:
-            mapped = 6 if step >= 17 else {14: 5, 15: 5, 16: 5}.get(step, 0)
-            if step in RESERVATIONS:
-                mapped = RESERVATIONS[step][3]
             rows.append(f"GCL_ROOT_ACK set_bytes=56 unset_bytes=32 mapped_pages={mapped}")
             rows.append("GCL_VM failed=0 sent=3ff ok=3ff checks=3 entries=4 flags=1 "
                         "rpc=0 rm=0 fn=0 len=0 seq=0,0 rc=0 post=0")
         # The second branch includes extra boot events and both accepted
         # private-result encodings from gsp_packet::wire_len_for.
-        tx = 23 if step >= 15 else {5: 4, 6: 14, 7: 16, 8: 16, 9: 16, 10: 16,
-                                    11: 18, 12: 19, 13: 21, 14: 21}[step]
         n = tx + 4 * sec2
         private = "ffffffff" if sec2 else "0"
         rows += [
@@ -297,6 +331,8 @@ def live_fields(row, step):
     # allocation/free, engine bind, object allocation/free and start/stop.
     tx = (4 + 10 * (step >= 6) + 2 * (step >= 7) +
           2 * (step >= 11) + (step >= 12) + 2 * (step >= 13) + 2 * (step >= 15))
+    if step in GR_CASES:
+        tx = 17 + 8 * (step >= 34) + 8 * (step >= 35)
     require(tx <= rx < 1 << 32, "invalid response count")
     inner = int(field(row, "len", "32|40") == "40")
     stage["one"]([row], "GCL_LIVE ",
@@ -338,6 +374,11 @@ INVALID = {
     "GCL_CE_TLB": "swaps=0 issued=0 ack=0 retired=0 active=0 active=2 scope=gpu rc=-5",
     "GCL_GR_STAGE": "pages=12 mapped=0 mapped=15 text=2048 words=1023 checked=53247 "
                     "published=1 submitted=1 rc=-5",
+    "GCL_GR_INFO": "engine=0 engine=2 runlist=256 methods=0 methods=65537 sizes=1,2,3 "
+                   "sizes=1,2,3,4,5,6,7,8,9 bytes=0 bytes=4097 bytes=268439552 pages=0 rc=-5",
+    "GCL_GR_CONTEXT": "golden=2 compute=2 enabled=2 disabled=2 freed=3 restored=0 rc=-5",
+    "GCL_GR_RUN": "words=1025 put=2 get=2 release=0 release=9c310087 checked=53248 "
+                  "elapsed_ns=01 elapsed_ns=-1 elapsed_ns=2000000001 rc=-5",
     "GCL_ROOT_ACK": "set_bytes=32 set_bytes=0 set_bytes=24 unset_bytes=56 unset_bytes=4 unset_bytes=24 mapped_pages=1",
     "GCL_VM": "failed=1 sent=3fe ok=1ff checks=2 entries=512 flags=0 rpc=1 rm=1 "
               "fn=76 len=32 seq=1,0 seq=0,1 rc=-5 post=-5",
@@ -362,7 +403,7 @@ def change(row, replacement):
 
 def check(service, kernel, digest, expected=None):
     cards, channels, pages, frts, step = validate(service, kernel, digest)
-    require(3 <= step <= 32 and (expected is None or step == expected), "wrong engine step")
+    require(3 <= step <= 41 and (expected is None or step == expected), "wrong engine step")
     require(frts == 1 and channels >= cards and pages == 9495*cards + 11*channels,
             "inconsistent release totals")
     count = stage["self_test"](service, kernel, digest)
@@ -379,6 +420,11 @@ def check(service, kernel, digest, expected=None):
 
     diagnostics = 0
     for tag in INVALID:
+        if tag.startswith("GCL_CE_") or tag == "GCL_GR_STAGE":
+            if step in GR_CASES:
+                continue
+        elif tag.startswith("GCL_GR_") and step not in GR_CASES:
+            continue
         minimum = {"GCL_STOP": 4, "GCL_ROOT_ACK": 6, "GCL_VM": 6,
                    "GCL_CE_INFO": 7, "GCL_CE_VRAM": 7, "GCL_PRAMIN": 8,
                    "GCL_CE_CONTEXT": 10, "GCL_CE_CHANNEL": 11, "GCL_CE_BIND": 12,
@@ -402,7 +448,8 @@ def check(service, kernel, digest, expected=None):
         if tag in ("GCL_VM", "GCL_CE_INFO", "GCL_CE_VRAM", "GCL_PRAMIN",
                    "GCL_CE_CONTEXT", "GCL_CE_CHANNEL", "GCL_CE_BIND", "GCL_CE_IMAGE",
                    "GCL_CE_TRANSFER", "GCL_CE_STREAM", "GCL_CE_BATCH", "GCL_CE_SPAN",
-                   "GCL_CE_TLB", "GCL_GR_STAGE", "GCL_ROOT_ACK"):
+                   "GCL_CE_TLB", "GCL_GR_STAGE", "GCL_ROOT_ACK",
+                   "GCL_GR_INFO", "GCL_GR_CONTEXT", "GCL_GR_RUN"):
             # Move one event just after its required successor, inside the
             # valid interval. Check field counts even when values agree.
             after = {"GCL_CE_INFO": "GCL_CE_VRAM",
@@ -417,11 +464,61 @@ def check(service, kernel, digest, expected=None):
                      "GCL_CE_BATCH": "GCL_CE_SPAN" if step >= 25 else "GCL_ROOT_ACK",
                      "GCL_CE_SPAN": "GCL_CE_TLB" if step >= 30 else "GCL_ROOT_ACK",
                      "GCL_CE_TLB": "GCL_GR_STAGE", "GCL_GR_STAGE": "GCL_ROOT_ACK",
+                     "GCL_GR_INFO": "GCL_PRAMIN", "GCL_GR_CONTEXT": "GCL_GR_RUN",
+                     "GCL_GR_RUN": "GCL_ROOT_ACK",
                      "GCL_ROOT_ACK": "GCL_VM", "GCL_VM": "GCL_LIVE"}[tag]
+            if tag == "GCL_PRAMIN" and step in GR_CASES:
+                after = "GCL_GR_CONTEXT"
             j = next(j for j, s in enumerate(rest) if prefix + after + " " in s)
             reject(rest[:j+1] + [line] + rest[j+1:], f"{tag} after {after}")
             reject(rows[:i] + [line + " " + line.split()[-1]] + rows[i+1:], f"{tag} duplicate field")
             count += 2
+        if tag == "GCL_GR_INFO":
+            sizes = stage["field"](line, "sizes", "[0-9,]+").split(",")
+            for idx in (0, 1, 2, 3, 4, 7):
+                bad = sizes.copy()
+                bad[idx] = "0"
+                reject(rows[:i] + [change(line, "sizes=" + ",".join(bad))] + rows[i+1:],
+                       "missing required context buffer")
+                count += 1
+            size = int(stage["field"](line, "bytes", "[0-9]+"))
+            pages = int(stage["field"](line, "pages", "[0-9]+"))
+            for value in (f"bytes={size-4096}", f"bytes={size+4096}", f"pages={pages+1}",
+                          f"pages={size//4096+1}"):
+                reject(rows[:i] + [change(line, value)] + rows[i+1:], "wrong GR layout")
+                count += 1
+            # A matching root count cannot excuse a missing context page.
+            bad = [change(s, f"mapped_pages={pages+8}") if prefix + "GCL_ROOT_ACK " in s
+                   else s for s in rows]
+            bad[i] = change(line, f"pages={pages-1}")
+            reject(bad, "incomplete GR mapping and matching root count")
+            count += 1
+            for extra in (GR_STAGE, IMAGE[32], "GCL_CE_INFO count=1 engine=0 runlist=0 methods=1 scheduled=0 rc=0"):
+                reject(rows[:i+1] + [prefix + extra] + rows[i+1:], "CE records in GR mode")
+                count += 1
+        if tag in ("GCL_GR_CONTEXT", "GCL_GR_RUN"):
+            keys = ("golden", "compute", "enabled", "disabled") if tag == "GCL_GR_CONTEXT" else ("put", "get")
+            for key in keys:
+                wrong = 1 - int(stage["field"](line, key, "[01]"))
+                reject(rows[:i] + [change(line, f"{key}={wrong}")] + rows[i+1:], f"wrong GR {key}")
+                count += 1
+            words = GR_CASES[step][0]
+            if tag == "GCL_GR_CONTEXT":
+                freed = int(stage["field"](line, "freed", "[012]"))
+                values = (f"freed={(freed + 1) % 3}",)
+            elif words:
+                values = ("words=0", "release=00000000", "checked=0", "elapsed_ns=0")
+            else:
+                values = ("words=1", "release=9c310086", "checked=57344", "elapsed_ns=1")
+            for value in values:
+                reject(rows[:i] + [change(line, value)] + rows[i+1:], f"unexpected GR {value}")
+                count += 1
+            for other, (n, _, ctx) in GR_CASES.items():
+                if ((tag == "GCL_GR_CONTEXT" and ctx != GR_CASES[step][2])
+                        or (tag == "GCL_GR_RUN" and n != words)):
+                    record = gr_records(other, 0)[0][2 if tag == "GCL_GR_CONTEXT" else 3]
+                    reject(rows[:i] + [prefix + record] + rows[i+1:], f"{tag} for step {other}")
+                    count += 1
         if tag == "GCL_CE_VRAM":
             # Internally valid accounting from a different map.
             actual = int(stage["field"](line, "free_before", "[0-9]+"))
@@ -625,8 +722,18 @@ def check(service, kernel, digest, expected=None):
                     reject(rows[:i] + [prefix + tlb] + rows[i+1:], f"TLB report for step {other}")
                     count += 1
         if tag == "GCL_ROOT_ACK":
+            if step in GR_CASES:
+                mapped = int(stage["field"](line, "mapped_pages", "[0-9]+"))
+                for n in (mapped-9, mapped-1, mapped+1):
+                    reject(rows[:i] + [change(line, f"mapped_pages={n}")] + rows[i+1:],
+                           "incorrect GR root accounting")
+                    count += 1
+            elif step == 32:
+                for extra in gr_records(33, 0)[0]:
+                    reject(rows[:i] + [prefix + extra] + rows[i:], "GR lifecycle in CE mode")
+                    count += 1
             for pages in (0, 5, 6, 8, 9, 15, 23, 24, 27, 147, 195):
-                if f"mapped_pages={pages}" not in line:
+                if f"mapped_pages={pages}" not in line.split():
                     bad = change(line, f"mapped_pages={pages}")
                     reject(rows[:i] + [bad] + rows[i+1:], "wrong number of GPU mappings")
                     count += 1
@@ -638,7 +745,13 @@ def check(service, kernel, digest, expected=None):
             short = change(change(line, f"rx={tx-1}"), f"seq={tx-2},{inner}")
             reject(rows[:i] + [short] + rows[i+1:], "short RX with consistent sequence")
             count += 1
-            if step >= 11:
+            if step in GR_CASES:
+                for n in (17, 22, 23, 25, 30, 33):
+                    if n != tx:
+                        bad = change(change(line, f"tx={n}"), f"cmd={n},{n}")
+                        reject(rows[:i] + [bad] + rows[i+1:], "wrong GR RPC profile")
+                        count += 1
+            elif step >= 11:
                 previous = 21 if step >= 15 else {11: 16, 12: 18, 13: 19, 14: 19}[step]
                 cmd = f"cmd={previous},{previous}"
                 short = change(line, f"tx={previous}")
@@ -667,7 +780,7 @@ def main():
     if bool(args.module) != bool(args.logs):
         parser.error("--module and at least one service log must be supplied together")
     if not args.logs:
-        for step in (args.step,) if args.step else range(3, 33):
+        for step in (args.step,) if args.step else range(3, 42):
             for sec2 in (0,) if step == 3 else (0, 1):
                 _, count, extra = check(*fixture(step, sec2), expected=step)
                 print(f"PASS synthetic step={step} unload_sec2={sec2} negative={count} extra={extra}")

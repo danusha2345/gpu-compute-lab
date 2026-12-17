@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! R535 GR0. Private fixed profile: discovery, golden channel, client channel.
+//! See Linux v7.3 nvkm/subdev/gsp/rm/r535/{fifo,gr,engine}.c and nvrm/gr.h.
+use super::*;
+use crate::{
+    ce_channel::{self, CLIENT, HANDLE},
+    gr_context,
+};
+
+const SPLIT: u32 = 0x90f1_0001;
+const SUB: u32 = 0x5d1d_0000;
+const GOLD: u32 = 0x9700_0000;
+const COMPUTE: u32 = 0x0001_c7c0;
+const INFO: u32 = 0x2080_0a32;
+const PROMOTE: u32 = 0x2080_012b;
+
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) sizes: [u32; 8],
+    pub(super) runlist: u32,
+    pub(super) pa: u64,
+    pub(super) pd: u64,
+    pages: [u64; 2],
+    method: u64,
+    pub(super) next: u32,
+}
+
+// The ephemeral managed VASpace precedes the golden channel. Its
+// private PDB covers the server's 4 GiB aperture and the GR context
+// window only. There is no mapping to the application's push buffer.
+const ORDER: [u32; 16] = [14, 15, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13];
+impl State {
+    pub(super) fn advance(&mut self) {
+        self.next = match self.next {
+            0 => 14,
+            15 => 1,
+            5 => 16,
+            16 => 6,
+            x => x + 1,
+        };
+    }
+}
+
+/// # Safety
+/// Caller owns 261 pages of aligned RAM distinct from the sizes array.
+/// Copy them into the pinned tail of VRAM before creating the VASpace.
+/// Every level of the temporary address space is local to this GPU.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_gr_pdb(
+    out: *mut u64,
+    len: usize,
+    pd: u64,
+    pa: u64,
+    sizes: *const u32,
+) -> i32 {
+    use crate::nv_mmu::{Aperture::Vram, pde};
+    if out.is_null()
+        || !out.is_aligned()
+        || !(1 << 20..=(1 << 37) - 261 * 4096).contains(&pd)
+        || sizes.is_null()
+        || !sizes.is_aligned()
+        || len != 261 * 4096
+        || out.addr().checked_add(len).is_none()
+        || sizes.addr().checked_add(32).is_none()
+        || (out.addr() < sizes.addr() + 32 && sizes.addr() < out.addr() + len)
+        || !(pd | pa).is_multiple_of(4096)
+    {
+        return -22;
+    }
+    let Some(a) = pde(pd + 4096, Vram) else {
+        return -22;
+    };
+    let Some(b) = pde(pd + 8192, Vram) else {
+        return -22;
+    };
+    let Some(c) = pde(pd + 12288, Vram) else {
+        return -22;
+    };
+    let Some(d) = pde(pd + 4 * 4096, Vram) else {
+        return -22;
+    };
+    let raw = unsafe { sizes.cast::<[u32; 8]>().read() };
+    let tables = unsafe { core::slice::from_raw_parts_mut(out.add(2048), 257 * 512) };
+    if gr_context::golden(raw, pa, pd, tables).is_none() {
+        return -22;
+    }
+    let words = unsafe { &mut *out.cast::<[u64; 2048]>() };
+    words.fill(0);
+    words[0] = a.to_le();
+    words[512] = b.to_le();
+    words[514] = c.to_le();
+    words[3 * 512 + 3] = d.to_le();
+    0
+}
+
+fn head(out: &mut [u8], words: &[u32]) -> Option<()> {
+    for (dst, word) in out
+        .get_mut(..size_of_val(words))?
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(words)
+    {
+        *dst = word.to_le_bytes();
+    }
+    Some(())
+}
+
+fn alloc(out: &mut [u8], handle: u32, class: u32) -> Option<(u32, usize)> {
+    head(out, &[CLIENT, HANDLE, handle, class, 0, 0, 0, 0])?;
+    Some((103, 32))
+}
+fn free(out: &mut [u8], handle: u32) -> Option<(u32, usize)> {
+    head(out, &[CLIENT, 0, handle, 0])?;
+    Some((10, 16))
+}
+
+// Phase 0 uses the firmware's internal subdevice. Phase 1 starts only
+// after the private root and both the VRAM and method leases are live.
+#[inline(never)]
+pub(super) fn encode(
+    st: &State,
+    seq: u32,
+    handles: [u32; 3],
+    methods: u32,
+    out: &mut [u8],
+) -> Option<(u32, usize)> {
+    let n = st.next;
+    if n == 0 {
+        if seq != 5 || handles[0] == 0 || handles[2] == 0 || handles[0] == handles[2] {
+            return None;
+        }
+        head(out, &[handles[0], handles[2], INFO, 0, 1600, 0])?;
+        out.get_mut(24..1624)?.fill(0);
+        return Some((76, 1624));
+    }
+    if seq < 11 || ORDER.get((seq - 11) as usize) != Some(&n) || st.pa == 0 || st.method == 0 {
+        return None;
+    }
+    match n {
+        14 => {
+            head(
+                out,
+                &[CLIENT, ce_channel::DEVICE, SPLIT, 0x90f1, 0, 48, 0, 0],
+            )?;
+            out.get_mut(32..80)?.fill(0); // GPU_NEW, managed by RM
+            Some((103, 80))
+        }
+        15 => {
+            // R535 vmm.c copies the 512 MiB server range at 4 GiB.
+            if !(1 << 20..=(1 << 37) - 261 * 4096).contains(&st.pd) || !st.pd.is_multiple_of(4096) {
+                return None;
+            }
+            head(out, &[CLIENT, SPLIT, 0x90f1_0106, 0, 184, 0])?;
+            let p = out.get_mut(24..208)?;
+            p.fill(0);
+            head(p, &[0, 0, 1 << 29, 0, 0, 1, 0x1fff_ffff, 1, 3])?;
+            for (i, shift) in [47, 38, 29].iter().enumerate() {
+                let pa = st.pd + (i as u64) * 4096;
+                head(
+                    p.get_mut(40 + i * 24..)?,
+                    &[
+                        pa as u32,
+                        (pa >> 32) as u32,
+                        if i == 0 { 32 } else { 4096 },
+                        0,
+                        1,
+                        *shift,
+                    ],
+                )?;
+            }
+            Some((76, 208))
+        }
+        16 => free(out, SPLIT),
+        1 | 6 => {
+            let r = ce_channel::encode(false, st.pages, st.method, methods, 0, out)?;
+            let p = out.get_mut(32..392)?;
+            head(p.get_mut(128..)?, &[1])?; // GR0, runq 0, fixed CHID 0
+            if n == 1 {
+                // No FIFO or PUT on this temporary privileged channel.
+                head(p.get_mut(8..)?, &[0, 0, 512, (1 << 21) | (1 << 5)])?;
+                head(p.get_mut(28..)?, &[SPLIT])?;
+                head(p.get_mut(244..)?, &[0x15])?; // ADMIN, both notifiers NONE
+            }
+            Some(r)
+        }
+        2 | 8 => {
+            head(out, &[CLIENT, SUB, PROMOTE, 0, 560, 0])?;
+            gr_context::promote(st.sizes, st.pa, n == 2, out.get_mut(24..584)?)?;
+            Some((76, 584))
+        }
+        3 => alloc(out, GOLD, 0xc797),
+        4 => free(out, GOLD),
+        5 | 13 => free(out, HANDLE),
+        7 => {
+            head(out, &[CLIENT, HANDLE, 0xa06f_0104, 0, 4, 0, 1])?;
+            Some((76, 28))
+        }
+        9 => alloc(out, COMPUTE, 0xc7c0),
+        10 | 11 => ce_bind::encode(
+            if n == 10 {
+                EngineOp::Enable
+            } else {
+                EngineOp::Disable
+            },
+            0,
+            out,
+        ),
+        12 => free(out, COMPUTE),
+        _ => None,
+    }
+}
+
+// Permit just the documented C56F output words. All other replies must
+// echo our pending object, complete parameters and original byte count.
+pub(super) fn reply(st: &mut State, req: &[u8], data: &[u8]) -> Option<u32> {
+    let n = st.next;
+    let channel = matches!(n, 1 | 6);
+    let status = if channel || matches!(n, 3 | 9 | 14) {
+        16
+    } else {
+        12
+    };
+    if matches!(n, 4 | 5 | 12 | 13 | 16) && data.is_empty() {
+        return Some(0);
+    }
+    if data.len() != req.len() && !((channel || n == 14) && data.len() == 32) {
+        return None;
+    }
+    let code = u32::from_le_bytes(*data.get(status..)?.first_chunk()?);
+    if data.iter().zip(req).enumerate().any(|(i, (a, b))| {
+        a != b
+            && !(status..status + 4).contains(&i)
+            && !(channel && matches!(i,164..=167|272..=275))
+            // RM returns VASpace geometry in the allocation parameter
+            // block. Only the exact RM header is authoritative for FREE.
+            && !(n == 14 && i >= 32)
+            && !(n == 0 && i >= 24)
+    }) {
+        return None;
+    }
+    if code == 0 && n == 0 {
+        st.sizes = gr_context::sizes(data.get(24..)?)?;
+    }
+    Some(code)
+}
+
+impl<P: Port> Bus<'_, P> {
+    #[inline(never)]
+    pub(super) fn gr_cycle(
+        &mut self,
+        s: &mut Session,
+        tx: &mut Transaction<'_>,
+        pages: [u64; 2],
+        method: u64,
+    ) -> Finish {
+        tx.gr.pages = pages;
+        tx.gr.method = method;
+        let last = match tx.root[2] {
+            27 => 0,
+            28 => 8,
+            29..=35 => 16,
+            _ => return Finish::Retire(BAD),
+        };
+        let mut run_result = Ok(());
+        for &n in ORDER.iter().take(last) {
+            if n != tx.gr.next || tx.trace[2] != 0x1f {
+                return Finish::Retire(BAD);
+            }
+            if let Err(e) = self.vm_call(s, tx, Gr) {
+                tx.trace[0] = 30 + n;
+                tx.trace[41] = e as u32;
+                return Finish::Retire(e);
+            }
+            if n == 16 || n == 13 {
+                let rc = self
+                    .port
+                    .gr_event(if n == 16 { 5 } else { 13 }, tx.trace[15]);
+                if rc != 0 {
+                    tx.trace[0] = 50 + n;
+                    return Finish::Retire(rc);
+                }
+            }
+            if n == 10 {
+                run_result = status(self.port.gr_event(n, tx.trace[15]));
+            }
+            if n == 11
+                && let Err(e) = run_result
+            {
+                // A failed observation is never a release fence. Hold all
+                // mappings for global shutdown even after SCHEDULE(false).
+                tx.trace[0] = 60;
+                tx.trace[41] = e as u32;
+                return Finish::Retire(e);
+            }
+        }
+        tx.trace[42] = 0;
+        Finish::Reclaim(Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn golden_walk_is_local_and_leaves_the_server_slot_empty() {
+        let sizes = [
+            1398272, 20480, 12288, 131072, 8720896, 524288, 65536, 524288,
+        ];
+        let mut words = vec![u64::MAX; 261 * 512];
+        let pd = 0x100000 + gr_context::bytes(sizes).unwrap();
+        let mut build =
+            |len, p| unsafe { gcl_gr_pdb(words.as_mut_ptr(), len, p, 0x100000, sizes.as_ptr()) };
+        assert_eq!(build(261 * 4096 - 8, pd), -22);
+        assert_eq!(build(261 * 4096, pd + 4096), -22);
+        assert_eq!(build(261 * 4096, pd), 0);
+        use crate::nv_mmu::{Aperture::Vram, decode_pde};
+        for (i, page) in [(0, 1), (512, 2), (514, 3), (1539, 4), (2049, 5)] {
+            assert_eq!(decode_pde(words[i]), Some((pd + 4096 * page, Vram)));
+        }
+        assert!(words[1024..1536].iter().all(|&x| x == 0));
+        assert!(
+            words[2048..2560]
+                .iter()
+                .filter(|&&w| w != 0)
+                .all(|&w| matches!(decode_pde(w), Some((_, Vram))))
+        );
+        assert_eq!(words[2560..].iter().filter(|&&w| w != 0).count(), 3387);
+    }
+
+    #[test]
+    fn golden_and_compute_are_distinct() {
+        let mut st = State {
+            pa: 0x1000000,
+            pd: 0x2000000,
+            pages: [0x100000, 0x101000],
+            method: 0x1000,
+            next: 1,
+            ..Default::default()
+        };
+        let mut req = [0; 1624];
+        for (i, &n) in ORDER.iter().enumerate() {
+            if n == 2 || n == 8 {
+                continue;
+            }
+            let seq = 11 + i as u32;
+            st.next = n;
+            assert!(encode(&st, seq - 1, [1, 2, 3], 20480, &mut req).is_none());
+            let (_, len) = encode(&st, seq, [1, 2, 3], 20480, &mut req).unwrap();
+            let a = &req[..len];
+            assert_eq!(reply(&mut st, a, a), Some(0));
+            let mut r = a.to_vec();
+            r[0] ^= 1;
+            assert_eq!(reply(&mut st, a, &r), None);
+            if n == 1 || n == 6 {
+                assert_eq!(a[160], 1);
+                assert_eq!(a[52], if n == 1 { 32 } else { 64 });
+                assert_eq!(a[276], if n == 1 { 21 } else { 20 });
+                assert_eq!(a[41], if n == 1 { 0 } else { 16 });
+            }
+        }
+    }
+}

@@ -106,6 +106,31 @@ pub(crate) fn with_data(
     })
 }
 
+// Context allocation is separate from the bounded CE data profile.
+// The whole arena is single-use, even after the last channel is freed.
+#[inline(never)]
+pub(crate) fn with_gr(
+    device: u64,
+    epoch: u64,
+    cutoff: u64,
+    ranges: &[Range],
+    bytes: u64,
+    probe: impl FnOnce(u64, u64, u64) -> Finish,
+) -> Result<[u32; 4], i32> {
+    if bytes == 0 || bytes > 256 << 20 || !bytes.is_multiple_of(PAGE) {
+        return Err(INVALID);
+    }
+    lease(
+        device,
+        epoch,
+        epoch,
+        cutoff,
+        ranges,
+        [bytes, PAGE, PAGE],
+        |[c, a, b]| probe(a, b, c),
+    )
+}
+
 #[inline(never)]
 fn lease<const N: usize>(
     device: u64,

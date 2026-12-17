@@ -547,35 +547,41 @@ mod tests {
         const DMA: u64 = 0x47ab_cdef_0000;
         const MASK: u64 = (1 << 47) - 1;
         let elf = fixture();
-        let mut storage = vec![0u64; 13 * PAGE / 8];
         let word =
             |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-        for n in COUNTS {
+        for (n, pages) in COUNTS.into_iter().flat_map(|n| [(n, 13), (n, 14)]) {
+            let len = pages * PAGE;
+            let mut storage = vec![0u64; len / 8];
+            let context = if pages == 14 { DMA + len as u64 } else { 0 };
             let (upload, expected) = vectors(n).unwrap();
-            for mode in [1, 0] {
+            let stage = |storage: &mut [u64], mode| {
                 // SAFETY: this test exclusively owns the aligned storage.
                 // DMA is a model address. Mode 1 initializes all bytes.
-                let rc = unsafe {
+                unsafe {
                     gr_stage::gcl_gr_stage(
                         storage.as_mut_ptr().cast(),
-                        13 * PAGE,
+                        len,
                         DMA,
                         MASK,
                         mode,
                         n,
                         BASE,
                         TAG,
+                        context,
                     )
-                };
+                }
+            };
+            for mode in [1, 0] {
+                let rc = stage(&mut storage, mode);
                 assert_eq!(rc, 0, "n={n} mode={mode}");
             }
             // SAFETY: after successful initialization the CPU owns all pages.
-            let m = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), 13 * PAGE) };
+            let m = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), len) };
             assert_eq!(&m[10 * PAGE..10 * PAGE + 512], &elf[0x600..0x800]);
             assert_eq!(&m[8 * PAGE..9 * PAGE], &upload[SRC..SRC + PAGE]);
             assert_eq!(&m[9 * PAGE..10 * PAGE], &upload[DST..DST + PAGE]);
             let cb = &m[11 * PAGE..12 * PAGE];
-            let qmd = &m[12 * PAGE..];
+            let qmd = &m[12 * PAGE..13 * PAGE];
             assert_eq!(word(cb, 0x170), n);
             assert_eq!(word(cb, 0x174), BASE);
             assert_eq!(word(cb, 0), THREADS);
@@ -612,6 +618,16 @@ mod tests {
                 };
                 assert_eq!(word(&expected, DST + i * 4), y, "n={n} index={i}");
             }
+            // Replay the independently computed CUDA reference, not a GPU run.
+            storage[7 * 512] = u64::from(TAG).to_le();
+            for (dest, bytes) in storage[9 * 512..10 * 512]
+                .iter_mut()
+                .zip(expected[DST..DST + PAGE].chunks_exact(8))
+            {
+                *dest = u64::from_ne_bytes(bytes.try_into().unwrap());
+            }
+            assert_eq!(stage(&mut storage, 2), 0);
+            assert_eq!(stage(&mut storage, 3), -1);
         }
     }
 

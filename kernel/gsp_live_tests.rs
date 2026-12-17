@@ -53,6 +53,9 @@ enum Mode {
     WideMapError,
     WideError,
     WideStopLost,
+    Gr,
+    GrPromoteDenied,
+    GrBadResult,
     BadReadback,
     EnableDenied,
     DisableDenied,
@@ -120,6 +123,10 @@ enum Mode {
 }
 
 impl Mode {
+    fn gr(self) -> bool {
+        matches!(self, Self::Gr | Self::GrPromoteDenied | Self::GrBadResult)
+    }
+
     fn depth(self) -> u32 {
         match self {
             Self::Pair => 2,
@@ -165,14 +172,15 @@ impl Mode {
     fn pdb(self) -> u32 {
         // The populated directory must replace the empty root in both
         // SET_PAGE_DIRECTORY and RAMIN before the channel is allocated.
-        if self == Self::Mapped || self.scheduled() {
+        if self == Self::Mapped || self.scheduled() || self.gr() {
             0x1000_6000
         } else {
             0x1000_2000
         }
     }
     fn channel(self) -> bool {
-        self.scheduled()
+        self.gr()
+            || self.scheduled()
             || matches!(
                 self,
                 Self::Ch
@@ -208,6 +216,8 @@ impl Mode {
                 | Self::BatchStopLost
                 | Self::WideError
                 | Self::WideStopLost
+                | Self::GrPromoteDenied
+                | Self::GrBadResult
                 | Self::ChShortFree
         )
     }
@@ -257,9 +267,213 @@ struct Peer {
     probe: Cell<Option<u32>>,
     data: Cell<u32>,
     memory: RefCell<Vec<u8>>,
+    gr: RefCell<GrProbe>,
+}
+
+// Step 36, one active word. Independent GA102 GR0 buffer sizes and expected
+// layout for this fixture. The last four VRAM pages back the golden PDB.
+const GR_SIZES: [u32; 8] = [
+    1_398_272, 20_480, 12_288, 131_072, 8_720_896, 524_288, 65_536, 524_288,
+];
+const GR_PD: u32 = 0x0108_a000;
+const GR_RAMIN: u32 = GR_PD + 261 * 4096;
+const GR_TABLES: u64 = 0x3100_0000;
+const GR_TAG: u32 = 0x9c31_0086;
+
+#[derive(Default)]
+struct GrProbe {
+    phase: u32,
+    recorded: bool,
+    tables: Vec<u64>,
+    image: Vec<u64>,
+}
+
+impl GrProbe {
+    fn check(&mut self, pdb: u32, mode: u32) -> i32 {
+        // SAFETY: two disjoint, aligned host allocations owned by this
+        // synthetic peer. No access to hardware or to the model IOVAs.
+        unsafe {
+            assert_eq!(
+                crate::gr_context::gcl_gr_tables(
+                    self.tables.as_mut_ptr().cast(),
+                    self.tables.len() * 8,
+                    GR_TABLES,
+                    0x100000,
+                    GR_SIZES.as_ptr(),
+                    u32::from(mode == 1),
+                ),
+                0
+            );
+            crate::gr_stage::gcl_gr_stage(
+                self.image.as_mut_ptr().cast(),
+                self.image.len() * 8,
+                u64::from(pdb),
+                ARGS[8],
+                mode,
+                1,
+                0xffff_fffe,
+                GR_TAG,
+                GR_TABLES,
+            )
+        }
+    }
 }
 
 impl Peer {
+    // Check the actual request taken from the command ring, independent of
+    // gr_wire::encode. A retained session may only send UNLOAD after STOP
+    // or a rejected promotion. In particular no FREE or UNSET may follow.
+    fn gr_reply(&self, put: u32, function: u32, reply: &mut Vec<u8>) {
+        const CLIENT: u32 = 0xc1d0_0001;
+        const DEV: u32 = 0xde1d_0000;
+        const SUB: u32 = 0x5d1d_0000;
+        const USER_VA: u32 = 0x90f1_0000;
+        const GOLD_VA: u32 = 0x90f1_0001;
+        const CH: u32 = 0xf1f0_0000;
+        const GOLD: u32 = 0x9700_0000;
+        const COMPUTE: u32 = 0x1_c7c0;
+        assert_eq!(self.seq.get(), put - 2);
+        if put == 6 {
+            assert_eq!((function, reply.len()), (76, 1624));
+            assert_eq!(
+                [get(reply, 0), get(reply, 4), get(reply, 8)],
+                [1, 3, 0x2080_0a32]
+            );
+            assert_eq!(get(reply, 16), 1600);
+            assert!(reply[24..].iter().all(|&b| b == 0));
+            for (index, size) in [0, 16, 17, 13, 19, 20, 23, 24].into_iter().zip(GR_SIZES) {
+                set(reply, 24 + 8 * index, size);
+            }
+            return;
+        }
+        let (rpc, parent, object, bytes) = match put {
+            7 => (103, CLIENT, CLIENT, 140),
+            8 => (103, CLIENT, DEV, 88),
+            9 => (103, DEV, SUB, 36),
+            10 => (103, DEV, USER_VA, 80),
+            11 => (76, DEV, 0x801813, 56),
+            12 => (103, DEV, GOLD_VA, 80),
+            13 => (76, GOLD_VA, 0x90f1_0106, 208),
+            14 | 20 => (103, DEV, CH, 392),
+            15 | 22 => (76, SUB, 0x2080_012b, 584),
+            16 => (103, CH, GOLD, 32),
+            17 => (10, 0, GOLD, 16),
+            18 | 27 => (10, 0, CH, 16),
+            19 => (10, 0, GOLD_VA, 16),
+            21 => (76, CH, 0xa06f_0104, 28),
+            23 => (103, CH, COMPUTE, 32),
+            24 | 25 => (76, CH, 0xa06f_0103, 26),
+            26 => (10, 0, COMPUTE, 16),
+            28 => (76, DEV, 0x801814, 32),
+            29 => (10, 0, USER_VA, 16),
+            30 => (10, 0, SUB, 16),
+            31 => (10, 0, DEV, 16),
+            32 => (10, 0, CLIENT, 16),
+            _ => panic!("unexpected GR request {put}"),
+        };
+        assert_eq!((function, reply.len()), (rpc, bytes));
+        assert_eq!(
+            [get(reply, 0), get(reply, 4), get(reply, 8)],
+            [CLIENT, parent, object]
+        );
+        let phase = match put {
+            7..=19 => 1,
+            20..=24 => 5,
+            25..=27 => 10,
+            _ => 13,
+        };
+        assert_eq!(self.gr.borrow().phase, phase);
+        assert!(self.mode != Mode::GrPromoteDenied || put <= 22);
+        assert!(self.mode != Mode::GrBadResult || put <= 25);
+        if (12..=27).contains(&put) {
+            assert_eq!(self.access.get(), 19);
+        }
+        match put {
+            10 | 12 => {
+                assert_eq!(get(reply, 12), 0x90f1);
+                assert_eq!(get(reply, 36), if put == 10 { 8 } else { 0 });
+            }
+            11 => {
+                assert_eq!(get(reply, 24), self.mode.pdb());
+                assert_eq!(get(reply, 40), USER_VA);
+            }
+            13 => {
+                let p = &reply[24..];
+                assert_eq!(
+                    [get(p, 8), get(p, 20), get(p, 24), get(p, 28), get(p, 32)],
+                    [1 << 29, 1, 0x1fff_ffff, 1, 3]
+                );
+                for (i, shift) in [47, 38, 29].into_iter().enumerate() {
+                    let row = &p[40 + 24 * i..];
+                    assert_eq!(
+                        [
+                            get(row, 0),
+                            get(row, 4),
+                            get(row, 8),
+                            get(row, 16),
+                            get(row, 20)
+                        ],
+                        [
+                            GR_PD + i as u32 * 4096,
+                            0,
+                            if i == 0 { 32 } else { 4096 },
+                            1,
+                            shift
+                        ]
+                    );
+                }
+            }
+            14 | 20 => {
+                let golden = put == 14;
+                let mut m = self.memory.borrow_mut();
+                assert_eq!(m[7], 0);
+                assert_eq!(get(&m, 512), self.mode.pdb() | 0xc06);
+                assert!(m[PAGE..].iter().all(|&b| b == 0));
+                assert_eq!(get(reply, 12), 0xc56f);
+                assert_eq!(get(reply, 60), if golden { GOLD_VA } else { USER_VA });
+                assert_eq!(get(reply, 52), if golden { 0x200020 } else { 0x200040 });
+                assert_eq!(get(reply, 276), if golden { 0x15 } else { 0x14 });
+                assert_eq!(get(reply, 40), if golden { 0 } else { 0x4020_1000 });
+                assert_eq!(get(reply, 44), if golden { 0 } else { 0x80 });
+                assert_eq!(get(reply, 160), 1);
+                assert_eq!(
+                    [get(reply, 176), get(reply, 200)],
+                    [GR_RAMIN, GR_RAMIN + 4096]
+                );
+                assert_eq!([get(reply, 248), get(reply, 256)], [0x3000_0000, 20480]);
+                m[7] = 0xc5; // emulate an RM-owned RAMFC field
+                set(reply, 164, 0x108);
+                set(reply, 272, 0x55aa);
+            }
+            15 | 22 => {
+                let golden = put == 15;
+                let p = &reply[24..];
+                assert_eq!([get(p, 0), get(p, 12), get(p, 16)], [1, CLIENT, CH]);
+                assert_eq!(get(p, 40), if golden { 9 } else { 8 });
+                // Private MAIN and PATCH differ. The attribute pool is shared.
+                assert_eq!(get(p, 48), if golden { 0x200000 } else { 0xdf0000 });
+                assert_eq!(get(p, 80), if golden { 0x396000 } else { 0xf86000 });
+                assert_eq!(get(p, 48 + 4 * 32 + 8), 0x6100_0000);
+                assert_eq!(p[48 + 7 * 32 + 31], u8::from(golden));
+                if !golden && self.mode == Mode::GrPromoteDenied {
+                    set(reply, 12, 0x56);
+                }
+            }
+            16 => assert_eq!(get(reply, 12), 0xc797),
+            21 => assert_eq!(get(reply, 24), 1),
+            23 => assert_eq!(get(reply, 12), 0xc7c0),
+            24 | 25 => assert_eq!(&reply[24..], &[u8::from(put == 24), 0]),
+            28 => {
+                assert_eq!(get(reply, 24), USER_VA);
+                assert!(self.memory.borrow().is_empty());
+            }
+            _ => (),
+        }
+        if function == 10 {
+            reply.clear();
+        }
+    }
+
     fn frame(&self, image: &mut [u8], function: u32, body: &[u8]) {
         let seq = self.seq.get();
         let put = get(image, MSG + WRITE) as usize;
@@ -315,7 +529,10 @@ impl Peer {
         // does not access the allocation during this synchronous callback.
         let image = unsafe { core::slice::from_raw_parts_mut(self.ptr, libos::BYTES) };
         let put = get(image, CMD + WRITE);
-        assert!(matches!(put, 3 | 4) || self.mode.vm() && (5..=23).contains(&put));
+        assert!(
+            matches!(put, 3 | 4)
+                || self.mode.vm() && (5..=if self.mode.gr() { 33 } else { 23 }).contains(&put)
+        );
         let off = page_at(CMD, (put - 1) as usize, 0);
         let req = &image[off..off + PAGE];
         assert_eq!(get(req, 36), put - 1);
@@ -334,6 +551,10 @@ impl Peer {
             let mut reply = req[80..48 + get(req, 56) as usize].to_vec();
             if function == 76 && matches!(get(&reply, 8), 0x20801112 | 0x20802a08) {
                 assert_eq!((get(&reply, 0), get(&reply, 4)), (1, 3));
+                assert_eq!(
+                    get(&reply, 8),
+                    if put == 4 { 0x20801112 } else { 0x20802a08 }
+                );
                 assert!(reply[24..].iter().all(|&b| b == 0));
                 if put == 4 {
                     assert_eq!(reply.len(), 3236);
@@ -342,14 +563,29 @@ impl Peer {
                     set(&mut reply, 48, 3);
                     set(&mut reply, 80, 0x106000);
                     set(&mut reply, 116, 1);
+                    if self.mode.gr() {
+                        // GR0 has its own runlist, distinct from COPY2's.
+                        set(&mut reply, 28, 2);
+                        set(&mut reply, 144, 1);
+                        set(&mut reply, 148, 7);
+                        set(&mut reply, 180, 0x108000);
+                    }
                 } else {
                     assert_eq!((put, reply.len()), (5, 28));
                     if self.mode == Mode::CeDenied {
                         set(&mut reply, 12, 0x56);
+                    } else if self.mode.gr() {
+                        set(&mut reply, 24, 20480);
                     } else {
                         set(&mut reply, 24, 4096);
                     }
                 }
+                set(image, MSG + READ, put);
+                self.frame(image, function, &reply);
+                return;
+            }
+            if self.mode.gr() {
+                self.gr_reply(put, function, &mut reply);
                 set(image, MSG + READ, put);
                 self.frame(image, function, &reply);
                 return;
@@ -556,6 +792,61 @@ fn get(image: &[u8], off: usize) -> u32 {
 }
 
 impl Port for &Peer {
+    fn gr_restore(&mut self) -> i32 {
+        0
+    }
+    fn gr_prepare(&mut self, pa: u64, len: u64, sizes: &[u32; 8], mapped: u32) -> i32 {
+        assert!(self.mode.gr());
+        assert_eq!(self.seq.get(), 5);
+        assert_eq!(self.access.get(), 0);
+        assert_eq!(sizes, &GR_SIZES);
+        assert_eq!(
+            (pa, pa + len, mapped),
+            (0x100000, u64::from(GR_RAMIN), 3387)
+        );
+        let mut gr = self.gr.borrow_mut();
+        assert_eq!(gr.phase, 0);
+        gr.tables.resize(257 * PAGE / 8, u64::MAX);
+        gr.image.resize(14 * PAGE / 8, u64::MAX);
+        gr.phase = 1;
+        gr.check(self.mode.pdb(), 1)
+    }
+
+    fn gr_event(&mut self, phase: u32, runlist: u32) -> i32 {
+        assert!(self.mode.gr());
+        assert_eq!(runlist, 7);
+        assert_eq!(self.access.get(), 19);
+        let mut gr = self.gr.borrow_mut();
+        let mut m = self.memory.borrow_mut();
+        assert_eq!(m[7], 0xc5);
+        assert_eq!(
+            (gr.phase, self.seq.get()),
+            match phase {
+                5 => (1, 18),   // FREE golden channel and its private VASpace
+                10 => (5, 23),  // SCHEDULE(true) acknowledged
+                13 => (10, 26), // SCHEDULE(false) and both FREEs acknowledged
+                _ => panic!("unexpected callback {phase}"),
+            }
+        );
+        gr.phase = phase;
+        if phase == 5 {
+            m[7] = 0; // reset RAMFC for the second allocation
+            return gr.check(self.mode.pdb(), 0);
+        }
+        if phase == 10 {
+            assert_ne!(self.mode, Mode::GrPromoteDenied);
+            assert_eq!(gr.check(self.mode.pdb(), 0), 0);
+            // Model a single GPU write and RELEASE0. A tag with a stale
+            // result must still cause STOP and retirement, not a FREE.
+            if self.mode != Mode::GrBadResult {
+                let dst = &mut gr.image[9 * 512];
+                *dst = (*dst & !0xffff_ffff) | 0x05b3_1af0;
+            }
+            gr.image[7 * 512] = u64::from(GR_TAG);
+        }
+        gr.check(self.mode.pdb(), 2)
+    }
+
     fn ce_data(&mut self, vram: u64, pages: u32) -> i32 {
         assert!(self.mode.roundtrip() && self.mode != Mode::WideShort);
         assert_eq!(vram, 0x102000);
@@ -629,11 +920,18 @@ impl Port for &Peer {
         0
     }
     fn pramin_open(&mut self, pages: [u64; 2], write: bool, methods: u32) -> i32 {
-        assert_eq!(pages, [0x100000, 0x101000]);
+        let a = if self.mode.gr() {
+            u64::from(GR_RAMIN)
+        } else {
+            0x100000
+        };
+        assert_eq!(pages, [a, a + 4096]);
         assert_eq!(write, self.mode != Mode::PrRead);
         assert_eq!(
             methods,
-            if self.mode.channel()
+            if self.mode.gr() {
+                20480
+            } else if self.mode.channel()
                 || matches!(
                     self.mode,
                     Mode::Context | Mode::ContextBad | Mode::ContextNoMem
@@ -731,6 +1029,7 @@ impl Port for &Peer {
                     Mode::Batch | Mode::BatchStopLost => 16,
                     Mode::BatchWrap | Mode::BatchError => 17,
                     Mode::Split => 18,
+                    mode if mode.gr() => 36 - 6,
                     Mode::Wide { step, .. } => step - 6,
                     Mode::WideShort | Mode::WideMapError | Mode::WideError | Mode::WideStopLost => {
                         23
@@ -756,6 +1055,41 @@ impl Port for &Peer {
         0
     }
     fn vm_record(&self, t: &vm::Trace) {
+        if self.mode.gr() {
+            assert_eq!(t[13..17], [1, 2, 7, 20480]);
+            assert_eq!(t[18], 56);
+            assert_eq!(t[29], 1); // closed PRAMIN window
+            assert!(self.memory.borrow().is_empty());
+            let mut gr = self.gr.borrow_mut();
+            assert!(!gr.recorded);
+            gr.recorded = true;
+            let phase = gr.phase;
+            match self.mode {
+                Mode::Gr => {
+                    let free = ((ARGS[6] - (1 << 20)) / 4096) as u32;
+                    let pinned = (GR_RAMIN - 0x100000) / 4096 + 2;
+                    assert_eq!(phase, 13);
+                    assert_eq!(t[..6], [0, 0x3ff, 0x3ff, 3, 4, 1]);
+                    assert_eq!(t[19..25], [32, 0, free, free - pinned, free, 3]);
+                    assert_eq!(t[28], 8192);
+                    assert_eq!(t[41..43], [0, 0]);
+                }
+                Mode::GrPromoteDenied | Mode::GrBadResult => {
+                    let denied = self.mode == Mode::GrPromoteDenied;
+                    let rc = if denied { -121 } else { -84 };
+                    assert_eq!(phase, if denied { 5 } else { 10 });
+                    assert_eq!(t[..6], [if denied { 38 } else { 60 }, 0x1f, 0x1f, 2, 4, 1]);
+                    if denied {
+                        assert_eq!(t[6..10], [0, 0x56, 76, 584]);
+                    }
+                    assert_eq!([t[12], t[20], t[41]], [rc as u32; 3]);
+                    assert_eq!([t[19], t[28], t[42]], [0, 0, 1]);
+                    assert_eq!(t[21..25], [0; 4]);
+                }
+                _ => unreachable!(),
+            }
+            return;
+        }
         let schedule = match self.mode {
             Mode::EnableDenied => [0, 26, 0, 0],
             Mode::DisableDenied => [1, 26, 0, 26],
@@ -1057,6 +1391,7 @@ fn exercise(mode: Mode, expected: i32) -> (Report, Vec<u64>, Vec<u32>) {
         probe: Cell::new(None),
         data: Cell::new(0),
         memory: RefCell::new(vec![]),
+        gr: RefCell::default(),
     };
     let rc = unsafe {
         invoke(
@@ -1070,12 +1405,36 @@ fn exercise(mode: Mode, expected: i32) -> (Report, Vec<u64>, Vec<u32>) {
         )
     };
     assert_eq!(rc, expected, "{mode:?} {report:x?}");
+    assert_eq!(peer.gr.borrow().recorded, mode.gr());
     let out = work[17 * PAGE / 8..17 * PAGE / 8 + 32].to_vec();
     if rc != 0 {
         assert!(out.iter().all(|w| *w == 0));
         assert_eq!(report[10], 0);
     }
     (report, out, peer.syncs.into_inner())
+}
+
+#[test]
+fn gr_step36_acknowledges_split_golden_vas_before_compute_and_unload() {
+    let (r, ranges, ops) = exercise(Mode::Gr, 0);
+    assert_eq!(r[..7], [9, 1, 1, 1, 1, 1, 1]);
+    assert_eq!(r[10..17], [1, 33, 32, 33, 33, 32, 32]);
+    assert_eq!(ranges[..2], [1 << 20, ARGS[6]]);
+    assert_eq!(ops.iter().filter(|&&op| op == 2).count(), 31);
+}
+
+#[test]
+fn gr_step36_refuses_promotion_or_bad_result_and_holds_backing_until_unload() {
+    for (mode, rc, tx) in [
+        (Mode::GrPromoteDenied, -121, 23),
+        (Mode::GrBadResult, -84, 26),
+    ] {
+        let (r, _, ops) = exercise(mode, rc);
+        assert_eq!(r[0], 12);
+        assert_eq!(r[4..7], [1, 1, 1]);
+        assert_eq!(r[10..15], [0, tx, tx - 1, tx, tx]);
+        assert_eq!(ops.iter().filter(|&&op| op == 2).count() as u32, tx - 2);
+    }
 }
 
 #[test]
@@ -1186,7 +1545,7 @@ fn invalid_multipage_requests_never_reach_set_or_create_a_channel() {
         assert_eq!(r[11..15], [6, 5, 6, 6]); // Discovery only, then unload.
     }
     let unknown = Mode::Wide {
-        step: 33,
+        step: 42,
         jobs: 128,
         depth: 4,
         pages: 64,
@@ -1320,6 +1679,7 @@ fn live_unimplemented_sequencer_callbacks_fail_closed() {
         probe: Cell::new(None),
         data: Cell::new(0),
         memory: RefCell::new(vec![]),
+        gr: RefCell::default(),
     };
     let mut port = &peer;
     port.trace(0, 0, 0);
@@ -1404,6 +1764,7 @@ fn live_workspace_rejects_short_unaligned_and_aliased_buffers() {
         probe: Cell::new(None),
         data: Cell::new(0),
         memory: RefCell::new(vec![]),
+        gr: RefCell::default(),
     };
     let mut work = vec![0u64; WORK / 8 + 1];
     let w = work.as_mut_ptr().cast::<u8>();

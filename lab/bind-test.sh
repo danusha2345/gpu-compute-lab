@@ -5,7 +5,7 @@
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 die() { echo "STOP: $*" >&2; exit 1; }
-[[ $EUID == 0 && $# -ge 3 && $# -le 7 && $1 == --idle-greeter ]] || die 'expected --idle-greeter BDF SHA256 [--hardware|--hardware-rom|--limits|--reset-falcon|--frts|--shutdown|--gsp|--vm|--ce-info|--pramin-read|--pramin|--ce-context|--ce-channel|--ce-bind|--ce-object|--ce-mapped|--ce-idle|--ce-copy|--ce-roundtrip|--ce-reuse|--ce-bytes|--ce-wrap|--ce-pair|--ce-batch|--ce-batch-wrap|--ce-split|--ce-cross|--ce-edges|--ce-large|--ce-scatter|--ce-striped|--ce-remap|--ce-rotate|--ce-tlb-wrap|--gr-info|--gr-golden|--gr-context|--gr-one|--gr-127|--gr-128|--gr-129|--gr-1023|--gr-1024|--gr-reuse|--gr-stream|--gr-wrap|--gr-pair|--gr-batch|--gr-batch-wrap|--gr-cross] [(--boot-id | --stage | --channels N) [PEER]]'
+[[ $EUID == 0 && $# -ge 3 && $# -le 7 && $1 == --idle-greeter ]] || die 'expected --idle-greeter BDF SHA256 [--hardware|--hardware-rom|--limits|--reset-falcon|--frts|--shutdown|--gsp|--vm|--ce-info|--pramin-read|--pramin|--ce-context|--ce-channel|--ce-bind|--ce-object|--ce-mapped|--ce-idle|--ce-copy|--ce-roundtrip|--ce-reuse|--ce-bytes|--ce-wrap|--ce-pair|--ce-batch|--ce-batch-wrap|--ce-split|--ce-cross|--ce-edges|--ce-large|--ce-scatter|--ce-striped|--ce-remap|--ce-rotate|--ce-tlb-wrap|--gr-info|--gr-golden|--gr-context|--gr-one|--gr-127|--gr-128|--gr-129|--gr-1023|--gr-1024|--gr-reuse|--gr-stream|--gr-wrap|--gr-pair|--gr-batch|--gr-batch-wrap|--gr-cross|--gr-program-one|--gr-program-mix|--gr-program-full] [(--boot-id | --stage | --channels N) [PEER]]'
 bdf=$2
 hash=$3
 peer=
@@ -68,6 +68,9 @@ case ${1:-} in
     --gr-batch) step=46 ;;
     --gr-batch-wrap) step=47 ;;
     --gr-cross) step=48 ;;
+    --gr-program-one) step=49 ;;
+    --gr-program-mix) step=50 ;;
+    --gr-program-full) step=51 ;;
 esac
 if (( step )); then hardware=1; rom=1; shift; fi
 if [[ ${1:-} == --hardware-rom ]]; then hardware=1; rom=1; shift; fi

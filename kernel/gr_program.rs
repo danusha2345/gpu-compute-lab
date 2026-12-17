@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! SM86 interpreter with one read-only page of bounded fixture bytecode.
+//! No caller-supplied pointers or opcodes are ever placed in a launch.
+use super::*;
+
+#[cfg(test)]
+#[path = "gr_program_tests.rs"]
+mod tests;
+
+const PROGRAM_LEN: usize = EXTENDED + 4096;
+const INTERPRETER: &[u8; 2048] = include_bytes!("interpreter.sm86");
+const OPS: u64 = WINDOW + 18 * PAGE;
+const COUNT: u32 = 129;
+const BASE: u32 = 0xffff_fffe;
+const TAG: u32 = 0x9c31_0086;
+
+// Prevent source drift even if another machine program has the same size.
+// lab/verify-transform.py separately checks the SHA and register count.
+const _: () = {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut i = 0;
+    while i < INTERPRETER.len() {
+        hash = (hash ^ INTERPRETER[i] as u64).wrapping_mul(0x100_0000_01b3);
+        i += 1;
+    }
+    assert!(hash == 0x8e14_1bc9_f6e4_41fc);
+};
+
+#[repr(C)]
+struct ProgramImage {
+    m: Image,
+    prefetch: Words,
+    ops: Words,
+}
+
+const _: () = assert!(size_of::<ProgramImage>() == PROGRAM_LEN);
+
+#[derive(Clone, Copy)]
+enum Program {
+    Identity,
+    Mix,
+    Full,
+}
+
+impl Program {
+    // All operations use the 8-byte layout in native_queue::Instruction.
+    // RETURN r0 is encoded as eight zero bytes, so length must come from
+    // the selected profile, never from a scan for nonzero bytes.
+    fn length(self) -> usize {
+        match self {
+            Self::Identity => 1,
+            Self::Mix => 8,
+            Self::Full => 256,
+        }
+    }
+
+    fn instruction(self, pc: usize) -> [u32; 2] {
+        let (fields, imm) = match (self, pc) {
+            (Self::Mix, 0) => ([1, 2, 0, 0], 0x9e37_79b1u32),
+            (Self::Mix, 1) => ([4, 3, 0, 2], 0),
+            (Self::Mix, 2) => ([2, 3, 3, 1], 0),
+            (Self::Mix, 3) => ([1, 4, 0, 0], 0x1357_9bdf),
+            (Self::Mix, 4) => ([3, 3, 3, 4], 0),
+            (Self::Mix, 5) => ([10, 5, 3, 1], 0),
+            (Self::Mix, 6) => ([5, 5, 5, 0], 0),
+            (Self::Mix, 7) => ([0, 0, 5, 0], 0),
+            (Self::Full, 0..=254) => ([2, 0, 0, 1], 0),
+            _ => ([0, 0, 0, 0], 0),
+        };
+        [u32::from_ne_bytes(fields), imm.to_le()]
+    }
+
+    // Independent closed forms. Do not execute anything read from the DMA image.
+    fn result(self, x: u32, index: u32) -> u32 {
+        match self {
+            Self::Identity => x,
+            Self::Mix => {
+                x.wrapping_mul(0x9e37_79b1)
+                    .wrapping_add(index)
+                    .wrapping_sub(0x1357_9bdf)
+                    .rotate_right(index)
+                    ^ x
+            }
+            Self::Full => x.wrapping_add(index.wrapping_mul(255)),
+        }
+    }
+
+    // Independent zlib.crc32 vectors over three full little-endian pages.
+    fn fingerprints(self, done: bool) -> (u32, u32) {
+        let (code, before, after) = match self {
+            Self::Identity => (0xc71c_0011, 0xc7a5_c0d7, 0x5a5a_ac70),
+            Self::Mix => (0xccb1_bc55, 0xa5b8_1c87, 0x3847_7020),
+            Self::Full => (0xe396_273c, 0x2d47_0cd5, 0xb0b8_6072),
+        };
+        (code, if done { after } else { before })
+    }
+}
+
+#[inline(never)]
+fn prepare(image: &mut ProgramImage, job: &Job, p: Program) -> Result<(), i32> {
+    let m = &mut image.m;
+    build(m, job)?;
+    m.tables[4][18] = mmu::pte(job.dma + 14 * PAGE, Sys, Access::ReadOnly, false)
+        .ok_or(INVALID)?
+        .to_le();
+    m.text[..INTERPRETER.len()].copy_from_slice(INTERPRETER);
+    m.cb[0x178 / 4] = (OPS as u32).to_le();
+    m.cb[0x17c / 4] = ((OPS >> 32) as u32).to_le();
+    m.qmd[20] = ((u32::from_le(m.qmd[20]) & !0xff00) | (23 << 8)).to_le();
+    for (pc, op) in image
+        .ops
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .take(p.length())
+        .enumerate()
+    {
+        *op = p.instruction(pc);
+    }
+    for (i, (&x, y)) in m
+        .src
+        .iter()
+        .zip(&mut m.dst)
+        .take(COUNT as usize)
+        .enumerate()
+    {
+        *y = (!p.result(u32::from_le(x), BASE.wrapping_add(i as u32))).to_le();
+    }
+    Ok(())
+}
+
+// Match every field independently, including the final RETURN and all
+// padding. A damaged op cannot influence addresses or expected results.
+fn expected_word(p: Program, i: usize) -> u32 {
+    const MIX: [u32; 16] = [
+        0x0000_0201,
+        0x9e37_79b1,
+        0x0200_0304,
+        0,
+        0x0103_0302,
+        0,
+        0x0000_0401,
+        0x1357_9bdf,
+        0x0403_0303,
+        0,
+        0x0103_050a,
+        0,
+        0x0005_0505,
+        0,
+        0x0005_0000,
+        0,
+    ];
+    match p {
+        Program::Mix => MIX.get(i).copied().unwrap_or(0),
+        Program::Full if i < 510 && i % 2 == 0 => 0x0100_0002,
+        _ => 0,
+    }
+}
+
+#[inline(never)]
+fn check(image: &ProgramImage, job: &Job, p: Program, done: bool) -> Check {
+    let m = &image.m;
+    mappings_for(m, job, true)?;
+    commands(m, job, done)?;
+    let source = |i: usize| (i as u64 * 0x94d0_49bb) as u32 ^ 0x81ff_23ab;
+    check_words(8, &m.src, source)?;
+    check_words(9, &m.dst, |i| {
+        let x = source(i);
+        if i >= COUNT as usize {
+            return x ^ job.tag;
+        }
+        let value = p.result(x, BASE.wrapping_add(i as u32));
+        if done { value } else { !value }
+    })?;
+    for (i, &v) in m.text.iter().enumerate() {
+        if v != INTERPRETER.get(i).copied().unwrap_or(0) {
+            return Err((10 * 4096 + i) as i32);
+        }
+    }
+    descriptors_for(m, job, true)?;
+    check_words(13, &image.prefetch, |_| 0)?;
+    check_words(14, &image.ops, |i| expected_word(p, i))?;
+    let (ops_crc, dst_crc) = p.fingerprints(done);
+    if crc32(&m.src) != 0xcef1_3743 || crc32(&m.dst) != dst_crc || crc32(&image.ops) != ops_crc {
+        return Err(MISMATCH);
+    }
+    Ok(())
+}
+
+/// Mode 1 prepares and verifies a fresh image, 0 checks the pristine image,
+/// 2 requires completed results and RELEASE0, and 3 returns the first changed
+/// byte vs completion (-1 for exact match). Only mode 1 writes to the image.
+///
+/// # Safety
+/// Caller owns a contiguous SYS image of len bytes starting at cpu and mapped
+/// at dma, with a disjoint, separately verified context tree at context_dma.
+/// Except for mode 1, all memory is initialized. No concurrent CPU accesses
+/// or DMA are permitted. Order completion checks with dma_rmb after observing
+/// GP_GET and RELEASE0, as in gcl_gr_stage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_gr_program(
+    cpu: *mut u8,
+    len: usize,
+    dma: u64,
+    mask: u64,
+    mode: u32,
+    program: u32,
+    context_dma: u64,
+) -> i32 {
+    let p = match program {
+        0 => Program::Identity,
+        1 => Program::Mix,
+        2 => Program::Full,
+        _ => return INVALID,
+    };
+    let ptr = cpu.cast::<ProgramImage>();
+    if mode > 3
+        || len != PROGRAM_LEN
+        || ptr.is_null()
+        || !ptr.is_aligned()
+        || cpu.addr().checked_add(len).is_none()
+        || dma == 0
+        || !dma.is_multiple_of(PAGE)
+        || mask >= 1 << 47
+        || mask & (mask + 1) != 0
+        || dma.checked_add(len as u64 - 1).is_none_or(|end| end > mask)
+        || context_dma == 0
+        || !context_dma.is_multiple_of(PAGE)
+        || context_dma
+            .checked_add(PAGE - 1)
+            .is_none_or(|end| end > mask)
+        || context_dma.wrapping_sub(dma) < len as u64
+    {
+        return INVALID;
+    }
+    let job = Job {
+        dma,
+        count: COUNT,
+        base: BASE,
+        tag: TAG + program,
+        extra: true,
+        context_dma,
+        seq: 0,
+    };
+    if mode == 1 {
+        // SAFETY: caller provides an exclusive buffer of the checked size.
+        unsafe { cpu.write_bytes(0, len) };
+        if let Err(rc) = prepare(unsafe { &mut *ptr }, &job, p) {
+            return rc;
+        }
+    }
+    // SAFETY: initialized and exclusively held with no pending GPU writers.
+    match check(unsafe { &*ptr }, &job, p, mode >= 2) {
+        Err(offset) if mode == 3 => offset,
+        Ok(()) if mode == 3 => -1,
+        Err(_) => MISMATCH,
+        Ok(()) => 0,
+    }
+}

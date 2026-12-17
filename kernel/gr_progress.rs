@@ -8,9 +8,12 @@ const TAG: u32 = 0x9c31_0086;
 const INVALID: i32 = -22;
 const BAD: i32 = -74;
 
-fn progress(first: u32, get: u32, releases: &[u32]) -> i32 {
+fn observe(first: u32, get: u32, bias: u32, releases: &[u32]) -> i32 {
     let count = releases.len() as u32;
-    if !(1..=8).contains(&count) || first > 519 - count {
+    if !(1..=8).contains(&count)
+        || first > 519 - count
+        || (bias != 0 && (bias > 2 || count != 1 || first != 0))
+    {
         return INVALID;
     }
     let distance = get.wrapping_sub(first) & (RING - 1);
@@ -21,7 +24,7 @@ fn progress(first: u32, get: u32, releases: &[u32]) -> i32 {
     for (i, &v) in releases.iter().enumerate() {
         if v == 0 {
             done = false;
-        } else if v != TAG + first + i as u32 {
+        } else if v != TAG + bias + first + i as u32 {
             return BAD;
         }
     }
@@ -39,13 +42,14 @@ pub unsafe extern "C" fn gcl_gr_progress(
     first: u32,
     count: u32,
     get: u32,
+    bias: u32,
     words: *const u32,
 ) -> i32 {
     if !(1..=8).contains(&count) || words.is_null() || !words.is_aligned() {
         return INVALID;
     }
     // SAFETY: count is bounded and the adapter owns the whole snapshot.
-    progress(first, get, unsafe {
+    observe(first, get, bias, unsafe {
         core::slice::from_raw_parts(words, count as usize)
     })
 }
@@ -53,6 +57,22 @@ pub unsafe extern "C" fn gcl_gr_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn progress(first: u32, get: u32, releases: &[u32]) -> i32 {
+        observe(first, get, 0, releases)
+    }
+
+    #[test]
+    fn program_tags_are_specific_to_a_single_dispatch() {
+        for bias in 0..=2 {
+            assert_eq!(observe(0, 1, bias, &[TAG + bias]), 1);
+            assert_eq!(observe(0, 1, bias, &[TAG + (bias + 1) % 3]), BAD);
+            assert_eq!(observe(0, 0, bias, &[TAG + bias]), 0);
+        }
+        assert_eq!(observe(0, 1, 3, &[TAG + 3]), INVALID);
+        assert_eq!(observe(1, 2, 1, &[TAG + 2]), INVALID);
+        assert_eq!(observe(0, 2, 1, &[TAG + 1, TAG + 2]), INVALID);
+    }
 
     #[test]
     fn every_subset_and_partial_fetch_before_at_and_after_wrap() {

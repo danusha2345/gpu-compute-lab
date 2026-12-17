@@ -9,6 +9,8 @@ use crate::{
 mod batch;
 #[path = "compute_ga10x.rs"]
 mod gpu;
+#[path = "gr_program.rs"]
+mod program_image;
 #[path = "gr_progress.rs"]
 mod progress;
 #[cfg(test)]
@@ -166,6 +168,11 @@ fn check_words(page: usize, words: &Words, expected: impl Fn(usize) -> u32) -> C
 // entries, the ring and the unused halves of dual PDEs.
 #[inline(never)]
 fn mappings(m: &Image, job: &Job) -> Check {
+    mappings_for(m, job, false)
+}
+
+#[inline(never)]
+fn mappings_for(m: &Image, job: &Job, program: bool) -> Check {
     let dma = job.dma;
     for (level, table) in m.tables.iter().chain(core::iter::once(&m.ring)).enumerate() {
         for (slot, &raw) in table.iter().enumerate() {
@@ -178,6 +185,7 @@ fn mappings(m: &Image, job: &Job) -> Check {
                         (13, false) | (14, true) => 11,
                         (15, false) | (16, true) => 12,
                         (12, true) => 13,
+                        (18, true) if program => 14,
                         _ => 0,
                     };
                     if page == 0 {
@@ -228,6 +236,11 @@ fn commands(m: &Image, job: &Job, done: bool) -> Check {
 
 #[inline(never)]
 fn descriptors(m: &Image, job: &Job) -> Check {
+    descriptors_for(m, job, false)
+}
+
+#[inline(never)]
+fn descriptors_for(m: &Image, job: &Job, program: bool) -> Check {
     let grid = 1 + (job.count - 1) / 128;
     check_words(11, &m.cb, |i| match i {
         0 => 128,
@@ -240,6 +253,8 @@ fn descriptors(m: &Image, job: &Job) -> Check {
         90 => 0x4020_9000,
         92 => job.count,
         93 => job.base,
+        94 if program => 0x4021_2000,
+        95 if program => 0x80,
         _ => 0,
     })?;
     // Keep even HW_ONLY dwords 57..61 (clc7c0qmd.h, MW 1824..1967)
@@ -253,6 +268,7 @@ fn descriptors(m: &Image, job: &Job) -> Check {
         17 => 0x3404_0000,
         18 => 0x0080_0030,
         19 => 0x0001_0001,
+        20 if program => 0x0002_1701,
         20 => 0x0002_0a01,
         24 => 0x4020_5000,
         25 => 0x4088_0080,
@@ -431,11 +447,11 @@ pub unsafe extern "C" fn gcl_gr_stream(
 ///
 /// # Safety
 /// cpu identifies the same completed, initialized extended allocation as
-/// gcl_gr_stream. The caller holds it until the digest has been returned.
+/// gcl_gr_stream or gcl_gr_program. The caller holds it until the digest has been returned.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_gr_digest(cpu: *const u8, len: usize, previous: u32) -> u32 {
     let ptr = cpu.cast::<Image>();
-    if len != EXTENDED
+    if (len != EXTENDED && len != EXTENDED + 4096)
         || ptr.is_null()
         || !ptr.is_aligned()
         || cpu.addr().checked_add(len).is_none()

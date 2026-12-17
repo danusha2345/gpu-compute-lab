@@ -18,6 +18,7 @@ Steps 30..32 verify SYS TLB invalidation after remaps and an unpublished GR tree
 Steps 33..41 independently exercise GR discovery, context setup and SM86 execution.
 Steps 42..44 reuse a single GR channel, including a GPFIFO wrap at step 44.
 Steps 45..48 submit distinct GR slots in batches, including a split across slot 511.
+Steps 49..51 execute one of three fixed bytecode programs via the SM86 interpreter.
 """
 import argparse
 import hashlib
@@ -53,15 +54,18 @@ CE_EVENTS = (
 GR_EVENTS = ("GCL_GR_INFO", "GCL_PRAMIN", "GCL_GR_CONTEXT", "GCL_GR_RUN")
 VM_EVENTS = ("GCL_ROOT_ACK", "GCL_VM")
 OP_TAGS = tuple(dict.fromkeys(tuple(tag for _, tag in CE_EVENTS) + GR_EVENTS +
-                              ("GCL_GR_STREAM", "GCL_GR_BATCH") + VM_EVENTS))
+                              ("GCL_GR_STREAM", "GCL_GR_BATCH", "GCL_GR_PROGRAM") + VM_EVENTS))
 OP_RECORD = re.compile(r"\b(?:GCL_(?:CE|GR)_\w+|" + "|".join(OP_TAGS) + r")\b")
 GR_JOBS = {42: 2, 43: 16, 44: 519, 45: 2, 46: 16, 47: 519, 48: 519}
 GR_BATCH_DEPTH = {45: 2, 46: 4, 47: 8, 48: 7}
 GR_LENGTHS = (1, 127, 128, 129, 1023, 1024, 65, 257)
 # CRC32 of all 4 KiB DST pages in submission order, including inactive tails.
 GR_DST_CRC = {2: "c77818e8", 16: "a7d30154", 519: "ce2a3de1"}
+# Step -> (program ID, instruction count, CRC32 of all 1024 DST words).
+GR_PROGRAMS = {49: (0, 1, "5a5aac70"), 50: (1, 8, "38477020"), 51: (2, 256, "b0b86072")}
 # GCL_GR_RUN reports the last command length, not the combined payload.
 GR_WORDS = {33: 0, 34: 0, 35: 0, 36: 1, 37: 127, 38: 128, 39: 129, 40: 1023, 41: 1024,
+            **{step: 129 for step in GR_PROGRAMS},
             **{step: GR_LENGTHS[(jobs-1) % len(GR_LENGTHS)] for step, jobs in GR_JOBS.items()}}
 
 
@@ -180,7 +184,7 @@ def engine_report(row, addr, report):
     channels, _, rom, falcon = report
     require(channels and falcon, f"{addr} engine run without channels or Falcon images")
     _, _, stride = falcon
-    step = int(field(row, "step", "[1-9]|[123][0-9]|4[0-8]"))
+    step = int(field(row, "step", "[1-9]|[1-4][0-9]|5[01]"))
     frts = int(step >= 3)
     imem = int(field(rom, "imem", r"\d+"))
     sizes = [("gsp_imem", imem), ("gsp_dmem", stride - imem)]
@@ -374,9 +378,17 @@ def validate_gr(rows, step):
     # Every additional slot maps its own push, signal, SRC, DST, CB0 and QMD.
     # Verify the full image on each kick, including slots unused in the tail.
     extra_pages = 6 * (depth - 1)
-    checked = (14 + extra_pages) * 4096 * kicks
     cursor = jobs % 512
     release = 0x9c310086 + jobs - 1 if jobs else 0
+    if step in GR_PROGRAMS:
+        program, instructions, crc = GR_PROGRAMS[step]
+        # A distinct mapped read-only bytecode page, even for RETURN r0.
+        extra_pages += 1
+        release += program
+        require(one(rows, "GCL_GR_PROGRAM ", "") ==
+                (f"GCL_GR_PROGRAM id={program} instructions={instructions} registers=23 "
+                 f"text=2048 cb0=384 dst_crc32={crc} rc=0"), "incorrect GR program or output")
+    checked = (14 + extra_pages) * 4096 * kicks
     elapsed = int(field(run, "elapsed_ns", "0|[1-9][0-9]{0,9}"))
     require((0 < elapsed <= 2_000_000_000 if jobs else elapsed == 0) and
             run == (f"GCL_GR_RUN words={words} put={cursor} get={cursor} "
@@ -393,6 +405,8 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
         tag for minimum, tag in CE_EVENTS if step >= minimum]
     if step in GR_JOBS:
         expected.append("GCL_GR_BATCH" if step in GR_BATCH_DEPTH else "GCL_GR_STREAM")
+    elif step in GR_PROGRAMS:
+        expected.append("GCL_GR_PROGRAM")
     if step >= 6:
         expected.extend(VM_EVENTS)
     if step >= 5:
@@ -732,7 +746,8 @@ def add_mode_args(parser):
              "ce-cross", "ce-edges", "ce-large", "ce-scatter", "ce-striped",
              "ce-remap", "ce-rotate", "ce-tlb-wrap", "gr-info", "gr-golden", "gr-context",
              "gr-one", "gr-127", "gr-128", "gr-129", "gr-1023", "gr-1024",
-             "gr-reuse", "gr-stream", "gr-wrap", "gr-pair", "gr-batch", "gr-batch-wrap", "gr-cross")
+             "gr-reuse", "gr-stream", "gr-wrap", "gr-pair", "gr-batch", "gr-batch-wrap", "gr-cross",
+             "gr-program-one", "gr-program-mix", "gr-program-full")
     for step, name in enumerate(names, 3):
         modes.add_argument("--" + name, dest="step", action="store_const", const=step)
 

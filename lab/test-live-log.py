@@ -213,13 +213,20 @@ def ce_records(step, sec2):
     return rows, mapped, tx
 
 
+# Fixed program IDs, instructions, completion payload and full-page CRCs
+# (before dispatch and after). These do not use check-stage's profile map.
+GR_PROGRAMS = {
+    49: (0, 1, "9c310086", "c7a5c0d7", "5a5aac70"),
+    50: (1, 8, "9c310087", "a5b81c87", "38477020"),
+    51: (2, 256, "9c310088", "2d470cd5", "b0b86072"),
+}
 GR_CASES = {
     # step: (words, TX count, context fields)
     33: (0, 17, "golden=0 compute=0 enabled=0 disabled=0 freed=0"),
     34: (0, 25, "golden=1 compute=0 enabled=0 disabled=0 freed=1"),
     **{step: (words, 33, "golden=1 compute=1 enabled=1 disabled=1 freed=2")
        for step, words in enumerate((0, 1, 127, 128, 129, 1023, 1024, 127, 257, 65,
-                                     127, 257, 65, 65), 35)},
+                                     127, 257, 65, 65, 129, 129, 129), 35)},
 }
 
 # Fixed counters for two, sixteen and 512+7 launches. Do not derive these
@@ -260,6 +267,14 @@ def gr_records(step, sec2):
     words, tx, context = GR_CASES[step]
     rows = [f"GCL_GR_INFO engine=1 {info} rc=0", PRAMIN[10],
             f"GCL_GR_CONTEXT {context} restored=1 rc=0"]
+    if step in GR_PROGRAMS:
+        program, instructions, release, _, crc = GR_PROGRAMS[step]
+        elapsed = 2_000_000_000 if sec2 else 1
+        rows += [f"GCL_GR_RUN words={words} put=1 get=1 release={release} checked=61440 "
+                 f"elapsed_ns={elapsed} rc=0",
+                 f"GCL_GR_PROGRAM id={program} instructions={instructions} registers=23 "
+                 f"text=2048 cb0=384 dst_crc32={crc} rc=0"]
+        return rows, mapped + 1, tx
     if step in GR_SERIES:
         run, stream, _, kicks, extra, crc = GR_SERIES[step]
         # All samples equal, or one maximum and kicks-1 samples at the minimum.
@@ -419,6 +434,8 @@ INVALID = {
     "GCL_GR_BATCH": "jobs=0 done=1 depth=0 depth=1 depth=9 kicks=0 wraps=2 split=2 tail=8 "
                     "words=0 min_ns=0 max_ns=0 min_ns=01 max_ns=-1 total_ns=0 "
                     "total_ns=2000000001 dst_crc32=00000000 rc=-5",
+    "GCL_GR_PROGRAM": "id=3 id=00 instructions=0 instructions=257 registers=10 registers=24 "
+                      "text=512 text=2047 cb0=376 cb0=383 dst_crc32=00000000 rc=-5",
     "GCL_ROOT_ACK": "set_bytes=32 set_bytes=0 set_bytes=24 unset_bytes=56 unset_bytes=4 unset_bytes=24 mapped_pages=1",
     "GCL_VM": "failed=1 sent=3fe ok=1ff checks=2 entries=512 flags=0 rpc=1 rm=1 "
               "fn=76 len=32 seq=1,0 seq=0,1 rc=-5 post=-5",
@@ -443,7 +460,7 @@ def change(row, replacement):
 
 def check(service, kernel, digest, expected=None):
     cards, channels, pages, frts, step = validate(service, kernel, digest)
-    require(3 <= step <= 48 and (expected is None or step == expected), "wrong engine step")
+    require(3 <= step <= 51 and (expected is None or step == expected), "wrong engine step")
     require(frts == 1 and channels >= cards and pages == 9495*cards + 11*channels,
             "inconsistent release totals")
     count = stage["self_test"](service, kernel, digest)
@@ -458,7 +475,11 @@ def check(service, kernel, digest, expected=None):
             return
         raise ValueError(f"check-stage accepted {reason}")
 
-    aggregate = GR_SERIES[step][1].split()[0] if step in GR_SERIES else "GCL_ROOT_ACK"
+    aggregate = "GCL_ROOT_ACK"
+    if step in GR_SERIES:
+        aggregate = GR_SERIES[step][1].split()[0]
+    elif step in GR_PROGRAMS:
+        aggregate = "GCL_GR_PROGRAM"
     diagnostics = 0
     for tag in INVALID:
         if tag.startswith("GCL_CE_") or tag == "GCL_GR_STAGE":
@@ -466,7 +487,7 @@ def check(service, kernel, digest, expected=None):
                 continue
         elif tag.startswith("GCL_GR_") and step not in GR_CASES:
             continue
-        if tag in ("GCL_GR_STREAM", "GCL_GR_BATCH") and tag != aggregate:
+        if tag in ("GCL_GR_STREAM", "GCL_GR_BATCH", "GCL_GR_PROGRAM") and tag != aggregate:
             continue
         minimum = {"GCL_STOP": 4, "GCL_ROOT_ACK": 6, "GCL_VM": 6,
                    "GCL_CE_INFO": 7, "GCL_CE_VRAM": 7, "GCL_PRAMIN": 8,
@@ -492,7 +513,8 @@ def check(service, kernel, digest, expected=None):
                    "GCL_CE_CONTEXT", "GCL_CE_CHANNEL", "GCL_CE_BIND", "GCL_CE_IMAGE",
                    "GCL_CE_TRANSFER", "GCL_CE_STREAM", "GCL_CE_BATCH", "GCL_CE_SPAN",
                    "GCL_CE_TLB", "GCL_GR_STAGE", "GCL_ROOT_ACK",
-                   "GCL_GR_INFO", "GCL_GR_CONTEXT", "GCL_GR_RUN", "GCL_GR_STREAM", "GCL_GR_BATCH"):
+                   "GCL_GR_INFO", "GCL_GR_CONTEXT", "GCL_GR_RUN", "GCL_GR_STREAM",
+                   "GCL_GR_BATCH", "GCL_GR_PROGRAM"):
             # Move one event just after its required successor, inside the
             # valid interval. Check field counts even when values agree.
             after = {"GCL_CE_INFO": "GCL_CE_VRAM",
@@ -509,7 +531,7 @@ def check(service, kernel, digest, expected=None):
                      "GCL_CE_TLB": "GCL_GR_STAGE", "GCL_GR_STAGE": "GCL_ROOT_ACK",
                      "GCL_GR_INFO": "GCL_PRAMIN", "GCL_GR_CONTEXT": "GCL_GR_RUN",
                      "GCL_GR_RUN": aggregate, "GCL_GR_STREAM": "GCL_ROOT_ACK",
-                     "GCL_GR_BATCH": "GCL_ROOT_ACK",
+                     "GCL_GR_BATCH": "GCL_ROOT_ACK", "GCL_GR_PROGRAM": "GCL_ROOT_ACK",
                      "GCL_ROOT_ACK": "GCL_VM", "GCL_VM": "GCL_LIVE"}[tag]
             if tag == "GCL_PRAMIN" and step in GR_CASES:
                 after = "GCL_GR_CONTEXT"
@@ -532,7 +554,7 @@ def check(service, kernel, digest, expected=None):
                 reject(rows[:i] + [change(line, value)] + rows[i+1:], "wrong GR layout")
                 count += 1
             # A matching root count cannot excuse a missing context page.
-            extra = GR_SERIES[step][4] if step in GR_SERIES else 0
+            extra = GR_SERIES[step][4] if step in GR_SERIES else int(step in GR_PROGRAMS)
             bad = [change(s, f"mapped_pages={pages+8+extra}") if prefix + "GCL_ROOT_ACK " in s
                    else s for s in rows]
             bad[i] = change(line, f"pages={pages-1}")
@@ -551,6 +573,10 @@ def check(service, kernel, digest, expected=None):
             if tag == "GCL_GR_CONTEXT":
                 freed = int(stage["field"](line, "freed", "[012]"))
                 values = (f"freed={(freed + 1) % 3}",)
+            elif step in GR_PROGRAMS:
+                release = int(GR_PROGRAMS[step][2], 16)
+                values = ("words=128", "words=130", "checked=57344", "checked=61439",
+                          "elapsed_ns=0", "release=00000000", f"release={release-1:08x}")
             elif step in GR_SERIES:
                 release = int(stage["field"](line, "release", "[0-9a-f]{8}"), 16)
                 values = ("words=0", "release=00000000", f"release={release-1:08x}",
@@ -563,12 +589,32 @@ def check(service, kernel, digest, expected=None):
                 reject(rows[:i] + [change(line, value)] + rows[i+1:], f"unexpected GR {value}")
                 count += 1
             for other, (n, _, ctx) in GR_CASES.items():
+                if step not in GR_PROGRAMS and other in GR_PROGRAMS:
+                    continue
                 if ((tag == "GCL_GR_CONTEXT" and ctx != GR_CASES[step][2])
                         or (tag == "GCL_GR_RUN" and other != step and
-                            (n != words or step in GR_SERIES))):
+                            (n != words or step in GR_SERIES or step in GR_PROGRAMS))):
                     record = gr_records(other, 0)[0][2 if tag == "GCL_GR_CONTEXT" else 3]
                     reject(rows[:i] + [prefix + record] + rows[i+1:], f"{tag} for step {other}")
                     count += 1
+        if tag == "GCL_GR_PROGRAM":
+            _, _, _, before, crc = GR_PROGRAMS[step]
+            for wrong in (before, "cef13743", "a4d8b021", f"{int(crc,16)^1:08x}"):
+                reject(rows[:i] + [change(line, f"dst_crc32={wrong}")] + rows[i+1:],
+                       "unmodified, copied or incorrect interpreter result")
+                count += 1
+            pos = next(j for j, s in enumerate(rows) if prefix + "GCL_GR_RUN " in s)
+            for other, (program, instructions, _, _, dst) in GR_PROGRAMS.items():
+                if step == other:
+                    continue
+                for value in (f"id={program}", f"instructions={instructions}", f"dst_crc32={dst}"):
+                    reject(rows[:i] + [change(line, value)] + rows[i+1:], "wrong program profile")
+                    count += 1
+                run, record = gr_records(other, 0)[0][-2:]
+                bad = rows.copy()
+                bad[pos], bad[i] = prefix + run, prefix + record
+                reject(bad, f"coherent program and dispatch for wrong step {other}")
+                count += 1
         if tag in ("GCL_GR_STREAM", "GCL_GR_BATCH"):
             _, _, jobs, kicks, extra, crc = GR_SERIES[step]
             pos = next(j for j, s in enumerate(rows) if prefix + "GCL_GR_RUN " in s)
@@ -874,7 +920,7 @@ def main():
     if bool(args.module) != bool(args.logs):
         parser.error("--module and at least one service log must be supplied together")
     if not args.logs:
-        for step in (args.step,) if args.step else range(3, 49):
+        for step in (args.step,) if args.step else range(3, 52):
             for sec2 in (0,) if step == 3 else (0, 1):
                 _, count, extra = check(*fixture(step, sec2), expected=step)
                 print(f"PASS synthetic step={step} unload_sec2={sec2} negative={count} extra={extra}")

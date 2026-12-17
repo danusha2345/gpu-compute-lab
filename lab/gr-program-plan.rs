@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! CPU-only candidate layout. No channel creation, CUDA, or hardware submission.
+//! CPU-only comparison of Store uploads with the three fixed GR program
+//! images. No channel creation, CUDA, or hardware submission.
 //! rustc --edition 2024 --test -D warnings lab/gr-program-plan.rs -o /tmp/gr-plan
 #[path = "../kernel/gpfifo.rs"]
 mod gpfifo;
@@ -54,8 +55,9 @@ const TEXT: &[u8; 2048] = include_bytes!("../kernel/interpreter.sm86");
 const N: u32 = 129;
 const BASE: u32 = 0xffff_fffe;
 const TAG: u32 = 0x9c31_0086;
+const CONTEXT: u64 = 0x4000_0000;
 
-fn pristine() -> Vec<u8> {
+fn pristine(tag: u32) -> Vec<u8> {
     let mut image = vec![0u64; 14 * PAGE / 8];
     for mode in [1, 0] {
         // SAFETY: private aligned host storage, simulated disjoint DMA ranges.
@@ -68,8 +70,8 @@ fn pristine() -> Vec<u8> {
                 mode,
                 N,
                 BASE,
-                TAG,
-                0x4000_0000,
+                tag,
+                CONTEXT,
             )
         };
         assert_eq!(rc, 0);
@@ -88,17 +90,18 @@ fn encode_program(m: &mut [u8]) {
 struct Plan {
     image: Vec<u8>,
     instructions: usize,
+    tag: u32,
 }
 
 impl Plan {
-    fn stage(upload: &[u8]) -> Option<Self> {
+    fn stage(upload: &[u8], tag: u32) -> Option<Self> {
         // SAFETY: Entry contains only integers and bytes. Match the zeroed
         // Scratch allocation the production Store constructor expects.
         let mut entries: [program::Entry; 1] = unsafe { std::mem::zeroed() };
         let mut store = program::Store::new(&mut entries);
         let id = store.load(1, upload).ok()?;
         let upload = store.get(id).ok()?;
-        let mut m = pristine();
+        let mut m = pristine(tag);
         let pte = nv_mmu::pte(DMA + 14 * 4096, Sys, ReadOnly, false)?;
         m[PTE..PTE + 8].copy_from_slice(&pte.to_le_bytes());
         m[10 * PAGE..10 * PAGE + TEXT.len()].copy_from_slice(TEXT);
@@ -113,6 +116,7 @@ impl Plan {
         Some(Self {
             image: m,
             instructions: upload.len() / 8,
+            tag,
         })
     }
 
@@ -137,7 +141,7 @@ impl Plan {
         }
         // Compare everything else, including both guards, all other mappings,
         // the prefetch page, the code tails and the unused destination words.
-        let mut expected = pristine();
+        let mut expected = pristine(self.tag);
         for (off, bytes) in [
             (PTE, 8),
             (10 * PAGE, 2048),
@@ -155,6 +159,58 @@ impl Plan {
         }
         (m == &expected).then_some(code)
     }
+
+    // The client-side upload has passed Store verification. Match the entire
+    // native image again before emulating stores, then signal completion last.
+    fn complete(&self, original: &[u8], native: &mut [u64]) -> Option<()> {
+        let code = self.checked(original)?;
+        let bytes = image_bytes(native);
+        if bytes != self.image {
+            return None;
+        }
+        for i in 0..N as usize {
+            let x = word(bytes, 8 * PAGE + 4 * i);
+            let y = program::run(code, x, BASE.wrapping_add(i as u32)).ok()?;
+            let at = 9 * PAGE + 4 * i;
+            bytes[at..at + 4].copy_from_slice(&y.to_le_bytes());
+        }
+        bytes[7 * PAGE..7 * PAGE + 4].copy_from_slice(&self.tag.to_le_bytes());
+        Some(())
+    }
+}
+
+// Use the public C ABI from the same binary without exposing private kernel
+// modules to the lab. Only the fixture index is passed, never client bytecode.
+unsafe extern "C" {
+    fn gcl_gr_program(
+        cpu: *mut u8,
+        len: usize,
+        dma: u64,
+        mask: u64,
+        mode: u32,
+        program: u32,
+        context_dma: u64,
+    ) -> i32;
+}
+
+fn native_call(image: &mut [u64], mode: u32, profile: u32) -> i32 {
+    // SAFETY: private aligned memory and simulated, disjoint DMA ranges.
+    unsafe {
+        gcl_gr_program(
+            image.as_mut_ptr().cast(),
+            size_of_val(image),
+            DMA,
+            (1 << 47) - 1,
+            mode,
+            profile,
+            CONTEXT,
+        )
+    }
+}
+
+fn image_bytes(image: &mut [u64]) -> &mut [u8] {
+    // SAFETY: a u64 slice has no padding and all bit patterns are valid.
+    unsafe { std::slice::from_raw_parts_mut(image.as_mut_ptr().cast(), size_of_val(image)) }
 }
 
 fn word(m: &[u8], at: usize) -> u32 {
@@ -167,8 +223,7 @@ fn encode(ops: &[Instruction]) -> Vec<u8> {
     ops.iter().flat_map(|op| op.encode().unwrap()).collect()
 }
 
-#[test]
-fn guarded_interpreter_matches_client_arithmetic() {
+fn fixtures() -> [Vec<u8>; 3] {
     use BinaryOp::*;
     let mul = [
         Imm(2, 0x9e37_79b1),
@@ -182,8 +237,13 @@ fn guarded_interpreter_matches_client_arithmetic() {
     ];
     let mut full = vec![Binary(Add, 0, 0, 1); 255];
     full.push(Return(0));
-    for upload in [encode(&mul), encode(&full), encode(&[Return(0)])] {
-        let plan = Plan::stage(&upload).unwrap();
+    [encode(&[Return(0)]), encode(&mul), encode(&full)]
+}
+
+#[test]
+fn guarded_interpreter_matches_client_arithmetic() {
+    for (profile, upload) in fixtures().into_iter().enumerate() {
+        let plan = Plan::stage(&upload, TAG + profile as u32).unwrap();
         let code = plan.checked(&upload).unwrap();
         for i in 0..N {
             let x = word(&plan.image, 8 * PAGE + 4 * i as usize);
@@ -207,9 +267,57 @@ fn guarded_interpreter_matches_client_arithmetic() {
 }
 
 #[test]
+fn client_store_and_native_profiles_match_through_completion() {
+    let mut image = vec![u64::MAX; 15 * PAGE / 8];
+    for (profile, upload) in fixtures().into_iter().enumerate() {
+        let id = profile as u32;
+        let plan = Plan::stage(&upload, TAG + id).unwrap();
+        assert_eq!(native_call(&mut image, 1, id), 0);
+        assert_eq!(native_call(&mut image, 0, id), 0);
+        assert!(image_bytes(&mut image) == plan.image);
+        assert_eq!(native_call(&mut image, 2, id), -84);
+        plan.complete(&upload, &mut image).unwrap();
+        let done = image.clone();
+        assert_eq!(native_call(&mut image, 2, id), 0);
+        assert_eq!(native_call(&mut image, 3, id), -1);
+        assert!(image == done);
+        image[7 * PAGE / 8] = u64::from(TAG + (id + 2) % 3).to_le();
+        assert_eq!(native_call(&mut image, 2, id), -84);
+        assert_eq!(native_call(&mut image, 3, id), (7 * PAGE) as i32);
+    }
+}
+
+#[test]
+fn reject_valid_but_different_store_upload_and_late_bytecode_edits() {
+    let mut image = vec![0; 15 * PAGE / 8];
+    let [_, upload, _] = fixtures();
+    let mut different = upload.clone();
+    different[4] ^= 1; // still a valid IMM, same length
+    let plan = Plan::stage(&upload, TAG + 1).unwrap();
+    let other = Plan::stage(&different, TAG + 1).unwrap();
+    assert_eq!(native_call(&mut image, 1, 1), 0);
+    assert_eq!(native_call(&mut image, 0, 1), 0);
+    let pristine = image.clone();
+    assert!(other.complete(&different, &mut image).is_none());
+    assert!(plan.complete(&different, &mut image).is_none());
+    assert!(image == pristine);
+    let at = 14 * PAGE + 4;
+    image_bytes(&mut image)[at] ^= 1;
+    let changed = image.clone();
+    assert!(plan.complete(&upload, &mut image).is_none());
+    assert_eq!(native_call(&mut image, 0, 1), -84);
+    assert!(image == changed);
+    image.copy_from_slice(&pristine);
+    plan.complete(&upload, &mut image).unwrap();
+    image_bytes(&mut image)[at] ^= 1;
+    assert_eq!(native_call(&mut image, 2, 1), -84);
+    assert_eq!(native_call(&mut image, 3, 1), at as i32);
+}
+
+#[test]
 fn reject_alias_permission_length_code_and_padding_mutations() {
     let upload = encode(&[Imm(2, 42), Return(2)]);
-    let mut plan = Plan::stage(&upload).unwrap();
+    let mut plan = Plan::stage(&upload, TAG).unwrap();
     for (at, bit) in [
         (PTE, 0x40),
         (PTE + 1, 1),
@@ -249,6 +357,6 @@ fn reject_alias_permission_length_code_and_padding_mutations() {
         &[0; 16],
         &[0; 2056],
     ] {
-        assert!(Plan::stage(bad).is_none());
+        assert!(Plan::stage(bad, TAG).is_none());
     }
 }

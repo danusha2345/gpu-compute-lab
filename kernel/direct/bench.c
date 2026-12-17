@@ -9,7 +9,10 @@
 #include "direct.h"
 
 #define WORDS (9 * 512 + 8)
-#define WARM 2
+/* Let automatic PCIe power management respond to sustained traffic.
+ * No link writes, frequency controls or discarding slow timed samples. */
+#define WARM_NS (500ULL * NSEC_PER_MSEC)
+#define WARM_LIMIT 4096
 #define TRIALS 7
 enum operation { LOCAL, PUSH, PULL, DUPLEX };
 static const char * const names[] = { "LOCAL", "PUSH", "PULL", "DUPLEX" };
@@ -220,13 +223,15 @@ static int measure(struct lane *lanes, enum operation op, const struct sweep *s)
 	struct gcl_gpu *other = op == LOCAL ? g : lanes[1].gpu;
 	struct device *d = &g->pci->dev;
 	u32 n = op == DUPLEX ? 2 : 1, i, run, gen, width, rgen, rwidth;
-	u64 t0, elapsed;
+	u64 t0, elapsed, begin;
+	u32 warm = 0, sample = 0;
 	int ret;
 
 	ret = setup(&lanes[0], other, op, s);
 	if (!ret && n == 2)
 		ret = setup(&lanes[1], g, op, s);
-	for (run = 0; run < WARM + TRIALS && !ret; run++) {
+	begin = ktime_get_ns();
+	for (run = 0; sample < TRIALS && !ret; run++) {
 		for (i = 0; i < n; i++) {
 			ret = prepare(&lanes[i], s);
 			if (ret)
@@ -254,10 +259,23 @@ static int measure(struct lane *lanes, enum operation op, const struct sweep *s)
 			if (ret)
 				goto done;
 		}
-		if (run >= WARM)
-			dev_info(d, "GCL RATE op=%s provider=%s bytes=%u reps=%u sample=%u ns=%llu tag=%08x get=%u gen=%u width=%u remote_gen=%u remote_width=%u\n",
-				 names[op], pci_name(other->pci), s->bytes, s->reps, run - WARM,
+		if (!warm) {
+			u64 dt = ktime_get_ns() - begin;
+			if (run + 1 >= 2 && dt >= WARM_NS) {
+				warm = run + 1;
+				dev_info(d, "GCL PREP op=%s bytes=%u rounds=%u ns=%llu gen=%u width=%u remote_gen=%u remote_width=%u\n",
+					 names[op], s->bytes, warm, dt, gen, width, rgen, rwidth);
+			} else if (run + 1 >= WARM_LIMIT) {
+				ret = -ETIMEDOUT;
+				goto done;
+			}
+			cond_resched();
+			continue;
+		}
+		dev_info(d, "GCL RATE op=%s provider=%s bytes=%u reps=%u sample=%u ns=%llu tag=%08x get=%u gen=%u width=%u remote_gen=%u remote_width=%u\n",
+				 names[op], pci_name(other->pci), s->bytes, s->reps, sample,
 				 elapsed, lanes[0].tag, lanes[0].queue.put, gen, width, rgen, rwidth);
+		sample++;
 	}
 done:
 	if (ret) {
@@ -273,7 +291,7 @@ done:
 	if (!ret)
 		dev_info(d, "GCL VERIFIED op=%s provider=%s bytes=%u checked=%lu warm=%u revoked=%d rc=0\n",
 			 names[op], pci_name(other->pci), s->bytes, 2 * n * (s->extent + 2 * PAGE_SIZE),
-			 WARM, op != LOCAL);
+			 warm, op != LOCAL);
 	return ret;
 }
 

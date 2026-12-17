@@ -19,12 +19,15 @@ from statistics import median
 direct = runpy.run_path(str(Path(__file__).with_name("check-direct.py")))
 require = direct["require"]
 BDF = direct["BDF"]
+SHORT_WARM = "ec85f336daac93f3f70d508407f0a3157238f04377df76232294966cb3e0ae05"
 SIZES = (4096, 131072, 1048576, 8388608)
 REQUIRED = {(op, size) for op in ("LOCAL", "PUSH", "PULL") for size in SIZES}
 DUPLEX = ("DUPLEX", SIZES[-1])
+SWEEPS = {4096: (512, 524288), 131072: (128, 1048576),
+          1048576: (32, 4194304), 8388608: (8, 8388608)}
 RATE = (rf"RATE op=(LOCAL|PUSH|PULL|DUPLEX) provider=({BDF}) bytes=(\d+) "
         r"reps=([1-9]\d*) sample=(\d+) ns=([1-9]\d*) tag=([0-9a-fA-F]{8}) "
-        r"get=\d+ gen=(\d+) width=(\d+) remote_gen=(\d+) remote_width=(\d+)")
+        r"get=(\d+) gen=(\d+) width=(\d+) remote_gen=(\d+) remote_width=(\d+)")
 FIELDS = ("initiator", "provider", "op", "bytes", "samples", "median_GBps",
           "min_GBps", "max_GBps")
 
@@ -49,16 +52,24 @@ def gsp(trace, cards, pattern):
 def read_rates(kernel, digest, cards):
     trace = direct["Trace"](kernel, digest)
     trace.rows = deque(row for row in trace.rows if row[2].startswith(
-        ("gsp_running", "shutdown", "RATE", "VERIFIED", "BENCH_DONE")))
+        ("gsp_running", "shutdown", "PREP", "RATE", "VERIFIED", "BENCH_DONE")))
     initiator, peer = cards
     gsp(trace, cards, r"gsp_running=1 riscv=1 init_done=1 ram=[1-9]\d*")
     groups = {}
     tags = defaultdict(set)
     links = set()
-    while trace.rows and trace.rows[0][2].startswith("RATE"):
+    position, previous = 0, None
+    while trace.rows and trace.rows[0][2].startswith(("PREP", "RATE")):
+        warm = 2
+        if digest != SHORT_WARM:
+            kind, length, rounds, duration = trace.take(
+                initiator, r"PREP op=(LOCAL|PUSH|PULL|DUPLEX) bytes=(\d+) rounds=(\d+) ns=(\d+) "
+                           r"gen=\d+ width=\d+ remote_gen=\d+ remote_width=\d+")
+            warm = int(rounds)
+            require(2 <= warm <= 4096 and int(duration) >= 500_000_000, "incomplete preconditioning")
         rates = []
         for sample in range(7):
-            op, provider, size, reps, index, ns, tag, gen, width, rgen, rwidth = (
+            op, provider, size, reps, index, ns, tag, get, gen, width, rgen, rwidth = (
                 trace.take(initiator, RATE))
             size, reps, ns = int(size), int(reps), int(ns)
             require(provider == (initiator if op == "LOCAL" else peer),
@@ -67,7 +78,19 @@ def read_rates(kernel, digest, cards):
                     f"invalid benchmark {op} {size}")
             require(int(index) == sample and reps < 2**32 and ns < 2**64,
                     f"{op} invalid sample, repetitions or duration")
+            require(reps == SWEEPS[size][0], "invalid batch length")
+            require(all(1 <= int(v) <= 6 for v in (gen, rgen)) and
+                    all(int(v) in (1, 2, 4, 8, 12, 16, 32) for v in (width, rwidth)),
+                    "invalid PCIe link")
+            step = 1 if sample else warm + 1
+            position = (position + step) % 1024
+            require(int(get) == position, "unexpected GPFIFO index")
+            if previous is not None:
+                require(int(tag,16) == previous + 2 * step, "unexpected completion sequence")
+            previous = int(tag,16)
             if sample == 0:
+                if digest != SHORT_WARM:
+                    require((kind, int(length)) == (op, size), "preconditioning mismatch")
                 first = (op, size, reps)
                 require((op, size) not in groups, f"duplicate series {op} {size}")
             require((op, size, reps) == first, f"series changed at sample {sample}")
@@ -79,10 +102,10 @@ def read_rates(kernel, digest, cards):
             rates.append(size * reps * (2 if op == "DUPLEX" else 1) / ns)
         checked, = trace.take(
             initiator, rf"VERIFIED op={op} provider={re.escape(provider)} bytes={size} "
-                       rf"checked=(\d+) warm=2 revoked={int(op != 'LOCAL')} rc=0")
-        require(int(checked) >= size * 2, f"{op} insufficient readback")
+                       rf"checked=(\d+) warm={warm} revoked={int(op != 'LOCAL')} rc=0")
+        require(int(checked) == (4 if op == "DUPLEX" else 2) * (SWEEPS[size][1] + 8192), f"{op} insufficient readback")
         groups[op, size] = rates
-    require(REQUIRED <= groups.keys(), f"missing benchmarks {sorted(REQUIRED - groups.keys())}")
+    require((REQUIRED | {DUPLEX}) == groups.keys(), f"missing benchmarks {sorted(REQUIRED - groups.keys())}")
     trace.take(initiator, rf"BENCH_DONE provider={re.escape(peer)} verified=1 host_fallback=0 rc=0")
     gsp(trace, cards, "shutdown gsp_running=0")
     require(not trace.rows, "unexpected trailing bench records")
@@ -158,6 +181,7 @@ def collect(paths, test):
                            f"links={','.join(links)} median_8MiB_GBps {largest}")
         except (ValueError, OSError) as exc:
             raise ValueError(f"{path}: {exc}") from exc
+    require(len({item[0] for item in routes}) == 1, "do not pool distinct module builds")
     for digest, cards, duplex in routes:
         require((digest, cards[::-1], duplex) in routes,
                 f"missing reverse run for {cards} with matching build and DUPLEX coverage")

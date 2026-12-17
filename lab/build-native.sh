@@ -12,7 +12,7 @@ esac
 tmp=$(mktemp -d /tmp/gcl-native.XXXXXXXX)
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir "$tmp/kernel"
-cp kernel/{Makefile,gcl_ffi.h} kernel/{bridge,edu,virtio}.c kernel/*.rs kernel/{transform,interpreter}.sm86 "$tmp/kernel/"
+cp kernel/{Makefile,gcl_ffi.h} kernel/{bridge,stage,edu,virtio}.c kernel/*.rs kernel/{transform,interpreter}.sm86 "$tmp/kernel/"
 rustc --edition=2024 -D warnings --test "$tmp/kernel/policy.rs" -o "$tmp/policy-tests"
 if [[ -n ${GCL_GA10X_FW_DIR:-} ]]; then
     "$tmp/policy-tests" --include-ignored -q

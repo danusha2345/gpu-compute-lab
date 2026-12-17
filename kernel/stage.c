@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Unpublished GA102 cold image. DMA handles stay private throughout the
+// lifetime of the PCI binding. No bus mastering, engine start or doorbell.
+#include <linux/dma-mapping.h>
+#include <linux/firmware.h>
+#include <linux/io.h>
+#include <linux/mutex.h>
+#include <linux/pci.h>
+#include <linux/sizes.h>
+#include <linux/slab.h>
+#include <linux/sysfs.h>
+#include <asm/processor.h>
+#include "gcl_ffi.h"
+
+#define PG 4096U
+#define BOOT_LEN (GCL_STAGE_PAGES * PG)
+#define LIB_LEN (GSP_PAGES * PG)
+#define TEMP_LEN (3 * PG)
+#define ALL_PAGES (RX_TOTAL + GCL_STAGE_PAGES + GSP_PAGES)
+static_assert(PAGE_SIZE == PG);
+static_assert(ALL_PAGES == 9495);
+static_assert(sizeof(struct gcl_wpr_request) == 32 + PG);
+extern u32 gcl_ga102_bounds(u32 mib, u32 fuse, u32 vga, u64 *out);
+extern int gcl_gsp_cold_prepare(u8 *, size_t, u64, u64, const u64 *, u8 *, size_t);
+extern int gcl_gsp_cold_check(u8 *, size_t, u64, u64, const u64 *, u8 *, size_t);
+
+struct gcl_stage {
+    struct pci_dev *pci;
+    struct mutex lock;
+    const struct firmware *image, *loader;
+    struct gcl_radix_workspace *w;
+    struct gcl_wpr_request *req;
+    void **cpu;
+    u8 *boot, *lib, *tmp;
+    dma_addr_t boot_dma, lib_dma;
+    u64 params[5], mask, first;
+    size_t off;
+    u32 fixture, vga_mode, reads, n, pages;
+};
+
+static int stopped(struct gcl_stage *s)
+{
+    struct pci_dev *p = s->pci;
+    u16 cmd;
+
+    if (pci_channel_offline(p) ||
+        pci_read_config_word(p, PCI_COMMAND, &cmd) || cmd == 0xffff)
+        return -EIO;
+    if (cmd & PCI_COMMAND_MASTER)
+        return -EBUSY;
+    if (!s->fixture && (!(cmd & PCI_COMMAND_MEMORY) || p->current_state != PCI_D0))
+        return -ENODEV;
+    return 0;
+}
+
+/* All offsets are constants fixed by the GA102 profile. Each mapping
+ * covers only the requested DWORD and is dropped before the next read. */
+static int sample(struct gcl_stage *s, unsigned int off, u32 *out)
+{
+    void __iomem *reg;
+
+    if (pci_resource_len(s->pci, 0) < (u64)off + sizeof(u32))
+        return -ERANGE;
+    reg = pci_iomap_range(s->pci, 0, off, sizeof(u32));
+    if (!reg)
+        return -ENOMEM;
+    *out = readl(reg);
+    pci_iounmap(s->pci, reg);
+    s->reads++;
+    return *out == U32_MAX || (*out >> 20) == 0xbad ? -EIO : 0;
+}
+
+static int geometry(struct gcl_stage *s)
+{
+    struct pci_dev *p = s->pci;
+    u64 bounds[2];
+    u32 mb, fuse, vga = 0;
+    int rc;
+
+    if (s->fixture) {
+        /* Intentionally different from the old EDU 24 GiB case. */
+        mb = 8188;
+        fuse = 0;
+        vga = ((mb * 4096 - 1024) | 8);
+        s->params[0] = 0xc0000000;
+        s->params[1] = 0xd0000000;
+        s->params[2] = 0xe0000000;
+    } else {
+        if (pci_domain_nr(p->bus) || !pci_resource_start(p, 1) ||
+            !pci_resource_start(p, 3) || pci_resource_len(p, 0) < 0x820c08)
+            return -ENODEV;
+        s->params[0] = pci_resource_start(p, 0);
+        s->params[1] = pci_resource_start(p, 1);
+        s->params[2] = pci_resource_start(p, 3);
+        rc = pci_request_region(p, 0, "gcl_stage");
+        if (rc)
+            return rc;
+        rc = sample(s, 0x1183a4, &mb);
+        if (!rc)
+            rc = sample(s, 0x820c04, &fuse);
+        if (!rc && !(fuse & 1))
+            rc = sample(s, 0x625f04, &vga);
+        pci_release_region(p, 0);
+        if (rc)
+            return rc;
+    }
+    s->params[3] = ((u32)p->bus->number << 8) | p->devfn;
+    s->params[4] = TASK_SIZE;
+    s->vga_mode = gcl_ga102_bounds(mb, fuse, vga, bounds);
+    if (!s->vga_mode || s->vga_mode > 4)
+        return -EINVAL;
+    s->req->fb = bounds[0];
+    s->req->vga_start = bounds[1];
+    return 0;
+}
+
+static int reserve(struct gcl_stage *s)
+{
+    struct device *dev = &s->pci->dev;
+
+    /* Honour existing platform masks. No changes to the PCI function. */
+    s->mask = min_t(u64, dma_get_mask(dev), dev->coherent_dma_mask);
+    s->mask = min_t(u64, s->mask, DMA_BIT_MASK(47));
+    if (s->mask < DMA_BIT_MASK(32) || (s->mask & (s->mask + 1)))
+        return -ERANGE;
+    s->lib = dma_alloc_coherent(dev, LIB_LEN, &s->lib_dma, GFP_KERNEL);
+    if (!s->lib)
+        return -ENOMEM;
+    s->pages += GSP_PAGES;
+    s->boot = dma_alloc_coherent(dev, BOOT_LEN, &s->boot_dma, GFP_KERNEL);
+    if (!s->boot)
+        return -ENOMEM;
+    s->pages += GCL_STAGE_PAGES;
+    for (; s->n < RX_TOTAL; s->n++) {
+        dma_addr_t addr;
+
+        if (s->fixture == 2 && s->n == 24)
+            return -ENOMEM;
+        s->cpu[s->n] = dma_alloc_coherent(dev, PG, &addr, GFP_KERNEL);
+        if (!s->cpu[s->n])
+            return -ENOMEM;
+        s->w->dma[s->n] = addr;
+        s->pages++;
+        if (!(s->n % 128))
+            cond_resched();
+    }
+    return 0;
+}
+
+static int assemble(struct gcl_stage *s)
+{
+    const struct firmware *img = s->image;
+    struct gcl_wpr_request *req = s->req;
+    unsigned int i;
+    int rc;
+
+    s->off = gcl_ga10x_radix(img->data, img->size, s->w, sizeof(*s->w), s->mask);
+    if (!s->off || img->size < RX_IMAGE * PG ||
+        s->off > img->size - RX_IMAGE * PG || s->w->signature > img->size - PG ||
+        s->loader->size != 108 + 5 * PG)
+        return -EINVAL;
+    req->staging = s->boot_dma;
+    req->mask = s->mask;
+    s->first = gcl_ga10x_wpr(s->w, req, s->loader->data, s->loader->size);
+    if (!s->first || s->first >= req->vga_start)
+        return -ERANGE;
+    for (i = 0; i < RX_TABLES; i++)
+        memcpy(s->cpu[i], s->w->tables[i], PG);
+    for (i = 0; i < RX_IMAGE; i++)
+        memcpy(s->cpu[RX_TABLES + i], img->data + s->off + i * PG, PG);
+    memcpy(s->boot, s->loader->data + 108, 5 * PG);
+    memcpy(s->boot + 5 * PG, img->data + s->w->signature, PG);
+    memcpy(s->boot + 6 * PG, req->metadata, PG);
+    rc = gcl_gsp_init(s->lib, LIB_LEN, s->lib_dma, s->mask);
+    if (rc)
+        return rc;
+    rc = gcl_gsp_cold_prepare(s->lib, LIB_LEN, s->lib_dma, s->mask,
+                              s->params, s->tmp, TEMP_LEN);
+    if (rc)
+        return rc;
+    if (s->fixture == 4)
+        ((u8 *)s->cpu[RX_TOTAL - 1])[PG - 1] ^= 1;
+    if (s->fixture == 5)
+        s->lib[LIB_LEN - 1] ^= 1;
+    dma_wmb();
+    return 0;
+}
+
+/* Validate the actual coherent bytes, not just the builder's workspace.
+ * No dereference is based on any entry read back from a table. */
+static int verify(struct gcl_stage *s)
+{
+    unsigned int i;
+    u64 lib = s->fixture == 3 ? s->boot_dma : s->lib_dma;
+    int rc = stopped(s);
+
+    if (rc)
+        return rc;
+    if (s->n != RX_TOTAL || s->pages != ALL_PAGES)
+        return -EIO;
+    dma_rmb();
+    rc = gcl_ga10x_link(s->w, s->boot_dma, lib, s->mask, s->req->metadata);
+    if (rc)
+        return rc;
+    if (memcmp(s->boot, s->loader->data + 108, 5 * PG) ||
+        memcmp(s->boot + 5 * PG, s->image->data + s->w->signature, PG) ||
+        memcmp(s->boot + 6 * PG, s->req->metadata, PG))
+        return -EILSEQ;
+    for (i = 0; i < RX_TABLES; i++)
+        if (memcmp(s->cpu[i], s->w->tables[i], PG))
+            return -EILSEQ;
+    for (i = 0; i < RX_IMAGE; i++) {
+        if (memcmp(s->cpu[i + RX_TABLES], s->image->data + s->off + i * PG, PG))
+            return -EILSEQ;
+        if (!(i % 128))
+            cond_resched();
+    }
+    rc = gcl_gsp_cold_check(s->lib, LIB_LEN, s->lib_dma, s->mask,
+                            s->params, s->tmp, TEMP_LEN);
+    return rc ? rc : stopped(s);
+}
+
+void gcl_stage_close(struct gcl_stage *s)
+{
+    struct device *dev;
+    unsigned int freed = 0;
+
+    if (!s)
+        return;
+    dev = &s->pci->dev;
+    while (s->n) {
+        unsigned int i = --s->n;
+
+        dma_free_coherent(dev, PG, s->cpu[i], s->w->dma[i]);
+        freed++;
+        if (!(i % 128))
+            cond_resched();
+    }
+    if (s->boot) {
+        dma_free_coherent(dev, BOOT_LEN, s->boot, s->boot_dma);
+        freed += GCL_STAGE_PAGES;
+    }
+    if (s->lib) {
+        dma_free_coherent(dev, LIB_LEN, s->lib, s->lib_dma);
+        freed += GSP_PAGES;
+    }
+    kvfree(s->req);
+    kvfree(s->cpu);
+    kvfree(s->w);
+    kvfree(s->tmp);
+    release_firmware(s->loader);
+    release_firmware(s->image);
+    dev_info(dev, "GCL_STAGE_RELEASE pages=%u freed=%u\n", s->pages, freed);
+    kfree(s);
+}
+
+int gcl_stage_open(struct pci_dev *p, u32 fixture, struct gcl_stage **out)
+{
+    struct gcl_stage *s = kzalloc(sizeof(*s), GFP_KERNEL);
+    int rc;
+    const char *phase = "quiesce";
+
+    *out = NULL;
+    if (!s)
+        return -ENOMEM;
+    s->pci = p;
+    s->fixture = fixture;
+    mutex_init(&s->lock);
+    rc = stopped(s);
+    if (rc)
+        goto failed;
+    phase = "firmware";
+    rc = gcl_ga10x_reference(&p->dev, &s->image, &s->loader);
+    if (rc)
+        goto failed;
+    phase = "workspace";
+    s->req = kvzalloc(sizeof(*s->req), GFP_KERNEL);
+    s->w = kvzalloc(sizeof(*s->w), GFP_KERNEL);
+    s->cpu = kvcalloc(RX_TOTAL, sizeof(*s->cpu), GFP_KERNEL);
+    s->tmp = kvzalloc(TEMP_LEN, GFP_KERNEL);
+    rc = -ENOMEM;
+    if (!s->req || !s->w || !s->cpu || !s->tmp)
+        goto failed;
+    phase = "geometry";
+    rc = geometry(s);
+    if (rc)
+        goto failed;
+    phase = "reserve";
+    rc = reserve(s);
+    if (rc)
+        goto failed;
+    phase = "assemble";
+    rc = assemble(s);
+    if (rc)
+        goto failed;
+    phase = "verify";
+    rc = verify(s);
+    if (rc)
+        goto failed;
+    *out = s;
+    return 0;
+failed:
+    dev_err(&p->dev, "GCL_STAGE_FAIL phase=%s rc=%d pages=%u\n", phase, rc, s->pages);
+    gcl_stage_close(s);
+    return rc;
+}
+
+unsigned int gcl_stage_reads(struct gcl_stage *s)
+{
+    return s ? s->reads : 0;
+}
+
+ssize_t gcl_stage_show(struct gcl_stage *s, char *buf)
+{
+    static const char * const modes[] = { "invalid", "no_display", "default", "relocated", "register" };
+    int rc;
+
+    if (!s)
+        return -ENODATA;
+    mutex_lock(&s->lock);
+    rc = verify(s);
+    if (!rc)
+        rc = sysfs_emit(buf,
+            "bdf=%s source=%s fb_bytes=%llu vga_start=%llu vga_source=%s first_reserved=%llu mmio_reads=%u mmio_writes=0\n"
+            "mask_bits=%u pages=%u tables=%u payload=%u boot=%u libos=%u verified=1 rpc_drafts=2 acpi=omitted\n"
+            "bus_master=0 published=0 started=0 compute=0\n",
+            pci_name(s->pci), s->fixture ? "fixture" : "hardware",
+            s->req->fb, s->req->vga_start, modes[s->vga_mode], s->first,
+            s->reads + !s->fixture, fls64(s->mask), s->pages, RX_TABLES, RX_IMAGE,
+            GCL_STAGE_PAGES, GSP_PAGES);
+    mutex_unlock(&s->lock);
+    return rc;
+}

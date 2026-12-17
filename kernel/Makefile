@@ -1,6 +1,6 @@
 # External x86-64 module. Use rustc from PATH, not Kbuild's kernel Rust sysroot.
 obj-m := gcl_pci.o
-gcl_pci-y := bridge.o virtio.o edu.o gcl_policy.o
+gcl_pci-y := bridge.o stage.o virtio.o edu.o gcl_policy.o
 targets += gcl_policy.S policy-raw.s
 clean-files += gcl_policy.S policy-raw.s
 

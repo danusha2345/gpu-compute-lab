@@ -15,6 +15,40 @@ const BOOT: u64 = 5 * PAGE;
 const MAGIC: u64 = 0xdc3a_ae21_371a_60b3;
 const _: () = assert!(BL_BYTES as u64 == 108 + BOOT);
 
+// Nouveau v6.14 ga102_fb_vidmem_size and tu102_gsp_vga_workspace_addr.
+// Keep the source of the lower boundary explicit. A fallback is not a
+// measured VGA base and no variant is a grant to access protected VRAM.
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_ga102_bounds(mib: u32, fuse: u32, vga: u32, out: &mut [u64; 2]) -> u32 {
+    *out = [0; 2];
+    let bad = |word: u32| word == u32::MAX || word >> 20 == 0xbad;
+    if !(1..=1 << 20).contains(&mib) || bad(fuse) || bad(vga) {
+        return 0;
+    }
+    let fb = u64::from(mib) * M;
+    let base = fb - M;
+    let (source, start) = if fuse & 1 != 0 {
+        if vga != 0 {
+            return 0;
+        }
+        (1, base)
+    } else if vga & 8 == 0 {
+        (2, base)
+    } else {
+        let candidate = u64::from(vga & 0xffff_ff00) << 8;
+        if candidate < base {
+            (3, fb - 128 * K)
+        } else {
+            (4, candidate)
+        }
+    };
+    if start >= fb || initial(fb, start, PAGE, 2 * PAGE, [6144, 2048, 0]).is_none() {
+        return 0;
+    }
+    *out = [fb, start];
+    source
+}
+
 #[repr(C)]
 pub struct Request {
     fb: u64,
@@ -160,6 +194,44 @@ mod tests {
     use super::*;
 
     const DESC: [u64; 3] = [6144, 2048, 0];
+
+    #[test]
+    fn ga102_workspace_reports_the_origin_and_retains_high_bits() {
+        let mut out = [0; 2];
+        for mb in [4092, 8188, 12288, 24576, 49152] {
+            let fb = u64::from(mb) * M;
+            let reg = ((fb - 256 * K) >> 8) as u32 | 8;
+            for (fuse, vga, mode, size) in [
+                (1, 0, 1, M),
+                (0, 0, 2, M),
+                (0, 8, 3, 128 * K),
+                (0, reg, 4, 256 * K),
+                (0, reg & !8, 2, M),
+            ] {
+                assert_eq!(gcl_ga102_bounds(mb, fuse, vga, &mut out), mode);
+                assert_eq!(out, [fb, fb - size]);
+            }
+        }
+    }
+
+    #[test]
+    fn ga102_bounds_reject_fault_words_and_impossible_placements() {
+        for (mib, fuse, vga) in [
+            (0, 0, 0),
+            (1, 0, 0),
+            (u32::MAX, 0, 0),
+            (24576, 0xbadf_5040, 0),
+            (24576, 0, u32::MAX),
+            (24576, 0, 0xbad0_1111),
+            (8192, 0, 0x0200_0008),
+            (8192, 1, 8),
+            (8192, 0, 0x0200_0108),
+        ] {
+            let mut out = [u64::MAX; 2];
+            assert_eq!(gcl_ga102_bounds(mib, fuse, vga, &mut out), 0);
+            assert_eq!(out, [0; 2]);
+        }
+    }
 
     #[test]
     fn pinned_24_gib_initial_metadata_has_exact_wire_order() {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Physical adapters are diagnostic-only. One opt-in GA10x BOOT0 read.
+// Physical adapters are diagnostic-only. Cold DMA images stay unpublished.
 #include <linux/module.h>
 #include <linux/firmware.h>
 #include <crypto/sha2.h>
@@ -40,6 +40,16 @@ MODULE_PARM_DESC(observe, "Snapshot one display function without registering a b
 static bool boot_id;
 module_param(boot_id, bool, 0444);
 MODULE_PARM_DESC(boot_id, "Read PMC_BOOT_0 once on a selected, secondary, GCL-owned GA10x");
+static bool stage;
+module_param(stage, bool, 0444);
+MODULE_PARM_DESC(stage, "Prepare a private GA102 R535 image on a stopped boot_id target");
+static unsigned int stage_test;
+module_param(stage_test, uint, 0444);
+MODULE_PARM_DESC(stage_test, "Isolated VGA only: 1 prepare, 2 allocation failure, 3 alias, 4 image, 5 LibOS fault");
+struct gcl_card {
+    u32 raw;
+    struct gcl_stage *cold;
+};
 static char bdf[16];
 module_param_string(bdf, bdf, sizeof(bdf), 0444);
 MODULE_PARM_DESC(bdf, "Exact PCI address. Without observe, use an already unbound lab GPU");
@@ -142,8 +152,8 @@ static bool gcl_pinned_digest(unsigned int kind, const struct firmware *fw)
     return !memcmp(gcl_ga10x_sha256[kind], digest, sizeof(digest));
 }
 
-/* Only used by the opt-in EDU test on a virtual PCI device. Verify all four
- * files, keeping the same immutable RM allocation for DMA preparation. */
+/* Verify all four GA102 files, keeping the same immutable RM allocation
+ * for the isolated transport or private cold preparation. */
 int gcl_ga10x_reference(struct device *dev, const struct firmware **image,
                          const struct firmware **loader)
 {
@@ -252,18 +262,26 @@ static ssize_t gcl_info_show(struct device *dev, struct device_attribute *attr, 
     int pos = gcl_info_report(pdev, buf, 0);
 
     if (boot_id) {
-        const u32 *raw = pci_get_drvdata(pdev);
+        const struct gcl_card *card = pci_get_drvdata(pdev);
         u32 chip = gcl_ga10x_chip(pdev->vendor, pdev->device, pdev->class);
 
-        if (!raw || !gcl_ga10x_boot_chip(chip, *raw))
+        if (!card || !gcl_ga10x_boot_chip(chip, card->raw))
             return -ENODEV;
         pos += sysfs_emit_at(buf, pos,
             "boot0=0x%08x chipset=0x%03x revision=0x%02x match=ga%u reads=1 writes=0 compute=0\n",
-            *raw, (*raw >> 20) & 0x1ff, *raw & 0xff, chip);
+            card->raw, (card->raw >> 20) & 0x1ff, card->raw & 0xff, chip);
     }
     return pos;
 }
 static DEVICE_ATTR_RO(gcl_info);
+
+static ssize_t stage_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct gcl_card *card = dev_get_drvdata(dev);
+
+    return card ? gcl_stage_show(card->cold, buf) : -ENODEV;
+}
+static DEVICE_ATTR(gcl_stage, 0400, stage_show, NULL);
 
 struct lab_device {
     struct mutex lock;
@@ -375,16 +393,18 @@ static bool boot_id_target(struct pci_dev *pdev)
 
     return profile(pdev) == 2 && primary && primary != pdev &&
            !(pdev->resource[PCI_ROM_RESOURCE].flags & IORESOURCE_ROM_SHADOW) &&
-           gcl_ga10x_chip(pdev->vendor, pdev->device, pdev->class);
+           gcl_ga10x_chip(pdev->vendor, pdev->device, pdev->class) &&
+           (!stage || (gcl_ga10x_chip(pdev->vendor, pdev->device, pdev->class) == 102 &&
+                       (bar_mask(pdev) & 0xb) == 0xb && !pdev->is_virtfn));
 }
 
 // Only the documented identity DWORD. Leave PCI command bits, power state,
 // engines, bus mastering and interrupts untouched. No user-defined offset.
-static int read_boot_id(struct pci_dev *pdev)
+static int read_boot_id(struct pci_dev *pdev, u32 *raw)
 {
     struct iommu_group *group;
     void __iomem *reg;
-    u32 *raw, chip;
+    u32 chip;
     u16 command;
     int rc;
 
@@ -400,9 +420,6 @@ static int read_boot_id(struct pci_dev *pdev)
     if (pci_read_config_word(pdev, PCI_COMMAND, &command) ||
         command == 0xffff || !(command & PCI_COMMAND_MEMORY))
         return -EIO;
-    raw = devm_kmalloc(&pdev->dev, sizeof(*raw), GFP_KERNEL);
-    if (!raw)
-        return -ENOMEM;
     rc = pci_request_region(pdev, 0, "gcl_boot_id");
     if (rc)
         return rc;
@@ -417,33 +434,58 @@ static int read_boot_id(struct pci_dev *pdev)
     chip = gcl_ga10x_chip(pdev->vendor, pdev->device, pdev->class);
     if (!gcl_ga10x_boot_chip(chip, *raw))
         return -ENODEV;
-    pci_set_drvdata(pdev, raw);
     return 0;
 }
 
 static int gcl_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
+    struct gcl_card *card = NULL;
     int rc;
 
     if (!profile(pdev) || !bar_mask(pdev))
         return -ENODEV;
-    if (boot_id) {
-        rc = read_boot_id(pdev);
-        if (rc)
-            return rc;
+    if (stage_test && (profile(pdev) != 1 || strcmp(pci_name(pdev), "0000:00:02.0")))
+        return -ENODEV;
+    if (boot_id || stage_test) {
+        card = devm_kzalloc(&pdev->dev, sizeof(*card), GFP_KERNEL);
+        if (!card)
+            return -ENOMEM;
+        if (boot_id) {
+            rc = read_boot_id(pdev, &card->raw);
+            if (rc)
+                return rc;
+        }
+        if (stage || stage_test) {
+            rc = gcl_stage_open(pdev, stage_test, &card->cold);
+            if (rc)
+                return rc;
+        }
+        pci_set_drvdata(pdev, card);
     }
     rc = device_create_file(&pdev->dev, &dev_attr_gcl_info);
     if (rc)
         goto failed;
-    if (profile(pdev) == 1)
+    if (card && card->cold) {
+        rc = device_create_file(&pdev->dev, &dev_attr_gcl_stage);
+        if (rc) {
+            device_remove_file(&pdev->dev, &dev_attr_gcl_info);
+            goto failed;
+        }
+    }
+    if (profile(pdev) == 1 && !stage_test)
         rc = attach_lab(pdev);
     else if (gcl_ga10x_chip(pdev->vendor, pdev->device, pdev->class))
         rc = device_create_file(&pdev->dev, &dev_attr_gcl_firmware);
-    if (rc)
+    if (rc) {
+        if (card && card->cold)
+            device_remove_file(&pdev->dev, &dev_attr_gcl_stage);
         device_remove_file(&pdev->dev, &dev_attr_gcl_info);
+    }
 failed:
-    if (rc && boot_id)
+    if (rc && card) {
+        gcl_stage_close(card->cold);
         pci_set_drvdata(pdev, NULL);
+    }
     return rc;
 }
 
@@ -453,14 +495,21 @@ static void gcl_remove(struct pci_dev *pdev)
 
     if (profile(pdev) == 2 && gcl_ga10x_chip(pdev->vendor, pdev->device, pdev->class))
         device_remove_file(&pdev->dev, &dev_attr_gcl_firmware);
-    if (profile(pdev) == 1 && ld) {
+    if (profile(pdev) == 1 && !stage_test && ld) {
         device_remove_file(&pdev->dev, &dev_attr_gcl_test);
         pci_set_drvdata(pdev, NULL);
         pci_iounmap(pdev, ld->page);
     }
     device_remove_file(&pdev->dev, &dev_attr_gcl_info);
-    if (boot_id)
+    if (boot_id || stage_test) {
+        struct gcl_card *card = pci_get_drvdata(pdev);
+
+        if (card->cold) {
+            device_remove_file(&pdev->dev, &dev_attr_gcl_stage);
+            gcl_stage_close(card->cold);
+        }
         pci_set_drvdata(pdev, NULL);
+    }
 }
 
 // No modalias autoload or forced unbinding.
@@ -604,7 +653,7 @@ static int __init peer_report(void)
     struct gcl_path *p;
     struct pci_dev *a, *b;
     int pos, rc = -ENODEV;
-    u32 path;
+    u32 path, reads = 0;
 
     p = kcalloc(2, sizeof(*p), GFP_KERNEL);
     if (!p)
@@ -627,6 +676,13 @@ static int __init peer_report(void)
                      !pci_get_drvdata(a) || !pci_get_drvdata(b) ||
                      pci_channel_offline(a) || pci_channel_offline(b)))
         goto unlock;
+    if (!observe) {
+        struct gcl_card *ca = pci_get_drvdata(a), *cb = pci_get_drvdata(b);
+
+        if (stage && (!ca->cold || !cb->cold))
+            goto unlock;
+        reads = 2 + gcl_stage_reads(ca->cold) + gcl_stage_reads(cb->cold);
+    }
     rc = peer_walk(a, &p[0]);
     if (!rc)
         rc = peer_walk(b, &p[1]);
@@ -639,7 +695,7 @@ static int __init peer_report(void)
     }
     pos = sysfs_emit(observed,
         "mode=%s bdf=%s peer_bdf=%s binding_changed=%u mmio=%u dma=0 compute=0\n",
-        observe ? "peer" : "peer_owned", bdf, peer_bdf, !observe, observe ? 0 : 2);
+        observe ? "peer" : "peer_owned", bdf, peer_bdf, !observe, reads);
     pos = peer_direction(pos, a, b, path);
     pos = peer_direction(pos, b, a, path);
     if (pos >= PAGE_SIZE - 1)
@@ -692,6 +748,11 @@ static int __init gcl_init(void)
 {
     int rc;
 
+    if (stage && (!boot_id || observe || lab || stage_test || !bdf[0]))
+        return -EINVAL;
+    if (stage_test && (stage_test > 5 || !lab || observe || boot_id ||
+                       bdf[0] || peer_bdf[0] || gcl_edu_peer_requested()))
+        return -EINVAL;
     if (!lab && gcl_edu_peer_requested())
         return -EINVAL;
     if (peer_bdf[0]) {
@@ -736,7 +797,7 @@ static int __init gcl_init(void)
             pci_unregister_driver(&gcl_driver);
         return rc;
     }
-    if (rc || !lab)
+    if (rc || !lab || stage_test)
         return rc;
     rc = gcl_virtio_register();
     if (!rc) {
@@ -752,7 +813,7 @@ static void __exit gcl_exit(void)
 {
     if (observe)
         return;
-    if (lab) {
+    if (lab && !stage_test) {
         gcl_edu_unregister();
         gcl_virtio_unregister();
     }

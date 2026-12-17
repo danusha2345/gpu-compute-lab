@@ -127,7 +127,13 @@ impl Reader<'_> {
     }
 }
 
-fn decode(mem: &[u8], dma: u64) -> Option<()> {
+/// Validate the entire unowned image except the two returned command slots.
+/// The caller must validate their contents too. Header cursors stay at zero
+/// even for a staged draft. Never trust queue offsets from the image.
+pub(super) fn cold_slots(mem: &[u8], dma: u64, mask: u64) -> Option<(&[u8; PAGE], &[u8; PAGE])> {
+    if !valid(mem.len(), dma, mask) {
+        return None;
+    }
     let mut r = Reader(mem);
     for (tag, offset, length) in [
         (*b"TINIGOL\0", 0x01000, 0x10000),
@@ -173,15 +179,19 @@ fn decode(mem: &[u8], dma: u64) -> Option<()> {
             return None;
         }
     }
-    r.zeros(0x40000 - 36)?;
-    r.zeros(0x40000)?;
-    r.0.is_empty().then_some(())
+    r.zeros(PAGE - 36)?;
+    let (one, rest) = r.0.split_first_chunk::<PAGE>()?;
+    let (two, rest) = rest.split_first_chunk::<PAGE>()?;
+    r.0 = rest;
+    r.zeros(QUEUE - 3 * PAGE)?;
+    r.zeros(QUEUE)?;
+    r.0.is_empty().then_some((one, two))
 }
 
 /// Check the pristine image before the first command or firmware access.
 /// Both logs and queue pointers may legitimately change after handoff.
 pub(super) fn verify(mem: &[u8], dma: u64, mask: u64) -> bool {
-    valid(mem.len(), dma, mask) && decode(mem, dma).is_some()
+    cold_slots(mem, dma, mask).is_some_and(|(one, two)| one.iter().chain(two).all(|&b| b == 0))
 }
 
 #[cfg(test)]

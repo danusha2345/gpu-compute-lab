@@ -5,7 +5,7 @@
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 die() { echo "STOP: $*" >&2; exit 1; }
-[[ $EUID == 0 && $# -ge 3 && $# -le 5 && $1 == --idle-greeter ]] || die 'expected --idle-greeter BDF SHA256 [--boot-id [PEER]]'
+[[ $EUID == 0 && $# -ge 3 && $# -le 5 && $1 == --idle-greeter ]] || die 'expected --idle-greeter BDF SHA256 [--boot-id|--stage [PEER]]'
 bdf=$2
 hash=$3
 peer=
@@ -13,9 +13,13 @@ targets=("$bdf")
 address_re='^[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]$'
 [[ $bdf =~ $address_re && $hash =~ ^[0-9a-f]{64}$ ]] || die 'invalid target'
 read_id=0
+stage=0
 if [[ $# -ge 4 ]]; then
-    [[ $4 == --boot-id ]] || die 'unknown mode'
-    read_id=1
+    case $4 in
+        --boot-id) read_id=1 ;;
+        --stage) read_id=1; stage=1 ;;
+        *) die 'unknown mode' ;;
+    esac
 fi
 if [[ $# == 5 ]]; then
     peer=$5
@@ -40,11 +44,44 @@ verify_module() {
     [[ ! -e /sys/module/gcl_pci && $(modinfo -F name "$ko") == gcl_pci &&
        $(modinfo -F vermagic "$ko") == "$(uname -r) "* ]] || die 'module state'
     echo "$hash  $ko" | sha256sum --check --status - || die 'module changed'
+    if (( stage )); then
+        local params
+        params=$(modinfo -F parm "$ko") || die 'cannot inspect stage parameter'
+        grep -q '^stage:' <<<"$params" || die 'stage mode unavailable'
+    fi
     if [[ -n $peer ]]; then
         grep -q '^peer_bdf:' <<<"$(modinfo -F parm "$ko")" || die 'peer mode unavailable'
     fi
 }
 verify_module
+stage_reads=0
+verify_stage() {
+    local addr=$1 file=$pci/$1/gcl_stage first again field key
+    local -a words
+    local -A values=()
+    [[ -f $file ]] || die "stage report missing: $addr"
+    first=$(cat "$file") || die "cannot read stage report: $addr"
+    again=$(cat "$file") || die "cannot reread stage report: $addr"
+    [[ -n $first && $first == "$again" ]] || die "unstable stage report: $addr"
+    printf '%s\n' "$first"
+    read -r -a words <<<"${first//$'\n'/ }"
+    for field in "${words[@]}"; do
+        case $field in
+            source=*|pages=*|verified=*|rpc_drafts=*|bus_master=*|published=*|started=*|compute=*|mmio_reads=*)
+                key=${field%%=*}
+                [[ ! ${values[$key]+present} ]] || die "duplicate stage field $key: $addr"
+                values[$key]=${field#*=}
+                ;;
+        esac
+    done
+    [[ ${values[source]:-} == hardware && ${values[pages]:-} == 9495 &&
+       ${values[verified]:-} == 1 && ${values[rpc_drafts]:-} == 2 &&
+       ${values[bus_master]:-} == 0 && ${values[published]:-} == 0 &&
+       ${values[started]:-} == 0 && ${values[compute]:-} == 0 &&
+       ${values[mmio_reads]:-} =~ ^[34]$ ]] || die "invalid stage report: $addr"
+    # The per-device count already includes the single BOOT0 read.
+    stage_reads=$((stage_reads + values[mmio_reads]))
+}
 verify_target() {
     local addr=$1 dev=$pci/$1
     [[ $(owner "$dev") == nvidia && $nv/$addr -ef $dev && $(<"$dev/vendor") == 0x10de &&
@@ -104,7 +141,8 @@ restore() {
     for addr in "${targets[@]}"; do
         dev=$pci/$addr
         [[ $(owner "$dev") == nvidia && ! -e /sys/module/gcl_pci &&
-           $(<"$dev/resource") == "${bars[$addr]}" && ! -e $dev/gcl_info && ! -e $dev/gcl_firmware ]] || rc=1
+           $(<"$dev/resource") == "${bars[$addr]}" && ! -e $dev/gcl_info &&
+           ! -e $dev/gcl_firmware && ! -e $dev/gcl_stage ]] || rc=1
     done
     for addr in "${targets[@]}"; do
         echo "RESTORE pci=$addr owner=$(owner "$pci/$addr") gdm=$(systemctl is-active gdm) rc=$rc"
@@ -137,11 +175,10 @@ for addr in "${targets[@]}"; do [[ $(owner "$pci/$addr") == none ]] || die "targ
 # Defer trapped signals until a successful insertion has been registered.
 interrupted=0
 trap 'interrupted=1' INT TERM
-if [[ -n $peer ]]; then
-    insmod "$ko" bdf="$bdf" boot_id=1 peer_bdf="$peer"
-else
-    insmod "$ko" bdf="$bdf" boot_id="$read_id"
-fi
+module_args=(bdf="$bdf" boot_id="$read_id")
+if (( stage )); then module_args+=(stage=1); fi
+if [[ -n $peer ]]; then module_args+=(peer_bdf="$peer"); fi
+insmod "$ko" "${module_args[@]}"
 loaded=yes
 trap 'exit 130' INT TERM
 (( ! interrupted )) || exit 130
@@ -157,6 +194,7 @@ for addr in "${targets[@]}"; do
         grep -Eq '^boot0=0x[0-9a-f]{8} chipset=0x17[23467] revision=0x[0-9a-f]{2} match=ga10[23467] reads=1 writes=0 compute=0$' <<<"$info"
         if grep -Fq 'gcl_boot_id' /proc/iomem; then die 'BAR0 still held after read'; fi
     fi
+    if (( stage )); then verify_stage "$addr"; fi
     if [[ -f $dev/gcl_firmware ]]; then
         fw=$(cat "$dev/gcl_firmware")
         echo "$fw"
@@ -173,7 +211,12 @@ if [[ -n $peer ]]; then
     [[ $snapshot == "$again" ]] || die 'unstable peer report'
     printf '%s\n' "$snapshot"
     mapfile -t lines <<<"$snapshot"
-    [[ ${#lines[@]} == 3 && ${lines[0]} == "mode=peer_owned bdf=$bdf peer_bdf=$peer binding_changed=1 mmio=2 dma=0 compute=0" ]] || die 'invalid peer report'
+    expected_mmio=2
+    if (( stage )); then
+        (( stage_reads >= 6 && stage_reads <= 8 )) || die 'invalid total stage read count'
+        expected_mmio=$stage_reads
+    fi
+    [[ ${#lines[@]} == 3 && ${lines[0]} == "mode=peer_owned bdf=$bdf peer_bdf=$peer binding_changed=1 mmio=$expected_mmio dma=0 compute=0" ]] || die 'invalid peer report'
     forward=0
     reverse=0
     for route in "${lines[@]:1}"; do

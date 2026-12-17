@@ -7,6 +7,33 @@
 struct device;
 struct firmware;
 struct pci_dev;
+struct gcl_stage;
+
+/* R535.113.01 GA102. Shared with Rust ga10x_boot and ga10x_wpr. */
+#define RX_TABLES 21
+#define RX_IMAGE 9288
+#define RX_TOTAL (RX_TABLES + RX_IMAGE)
+#define GCL_STAGE_PAGES 7
+#define GSP_PAGES 179
+struct gcl_radix_workspace {
+    u64 dma[RX_TOTAL];
+    __le64 tables[RX_TABLES][512];
+    u64 seen[32768];
+    size_t signature;
+};
+struct gcl_wpr_request {
+    u64 fb, vga_start, staging, mask;
+    __le64 metadata[512];
+};
+size_t gcl_ga10x_radix(const u8 *, size_t, struct gcl_radix_workspace *, size_t, u64);
+u64 gcl_ga10x_wpr(const struct gcl_radix_workspace *, struct gcl_wpr_request *,
+                   const u8 *, size_t);
+int gcl_ga10x_link(struct gcl_radix_workspace *, u64, u64, u64, const __le64 *);
+int gcl_gsp_init(u8 *, size_t, u64, u64);
+int gcl_stage_open(struct pci_dev *p, u32 fixture, struct gcl_stage **out);
+void gcl_stage_close(struct gcl_stage *s);
+ssize_t gcl_stage_show(struct gcl_stage *s, char *buf);
+unsigned int gcl_stage_reads(struct gcl_stage *s);
 
 /* C entry points shared by the module's PCI, virtio and Rust code. */
 u32 gcl_read32(void __iomem *page, u32 index);

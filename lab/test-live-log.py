@@ -218,18 +218,32 @@ GR_CASES = {
     33: (0, 17, "golden=0 compute=0 enabled=0 disabled=0 freed=0"),
     34: (0, 25, "golden=1 compute=0 enabled=0 disabled=0 freed=1"),
     **{step: (words, 33, "golden=1 compute=1 enabled=1 disabled=1 freed=2")
-       for step, words in enumerate((0, 1, 127, 128, 129, 1023, 1024, 127, 257, 65), 35)},
+       for step, words in enumerate((0, 1, 127, 128, 129, 1023, 1024, 127, 257, 65,
+                                     127, 257, 65, 65), 35)},
 }
 
 # Fixed counters for two, sixteen and 512+7 launches. Do not derive these
-# from the checker's sequence or ring arithmetic.
-GR_STREAMS = {
+# from the checker's sequence or ring arithmetic. Each record contains
+# the last dispatch, aggregate, jobs, kicks, extra mapped pages and CRC.
+GR_SERIES = {
     42: ("put=2 get=2 release=9c310087 checked=114688",
-         "jobs=2 done=2 kicks=2 wraps=0 words=128", 2, "c77818e8"),
+         "GCL_GR_STREAM jobs=2 done=2 kicks=2 wraps=0 words=128", 2, 2, 0, "c77818e8"),
     43: ("put=16 get=16 release=9c310095 checked=917504",
-         "jobs=16 done=16 kicks=16 wraps=0 words=5508", 16, "a7d30154"),
+         "GCL_GR_STREAM jobs=16 done=16 kicks=16 wraps=0 words=5508", 16, 16, 0, "a7d30154"),
     44: ("put=7 get=7 release=9c31028c checked=29761536",
-         "jobs=519 done=519 kicks=519 wraps=1 words=178753", 519, "ce2a3de1"),
+         "GCL_GR_STREAM jobs=519 done=519 kicks=519 wraps=1 words=178753", 519, 519, 0, "ce2a3de1"),
+    45: ("put=2 get=2 release=9c310087 checked=81920",
+         "GCL_GR_BATCH jobs=2 done=2 depth=2 kicks=1 wraps=0 split=0 tail=0 words=128",
+         2, 1, 6, "c77818e8"),
+    46: ("put=16 get=16 release=9c310095 checked=524288",
+         "GCL_GR_BATCH jobs=16 done=16 depth=4 kicks=4 wraps=0 split=0 tail=0 words=5508",
+         16, 4, 18, "a7d30154"),
+    47: ("put=7 get=7 release=9c31028c checked=14909440",
+         "GCL_GR_BATCH jobs=519 done=519 depth=8 kicks=65 wraps=1 split=0 tail=7 words=178753",
+         519, 65, 42, "ce2a3de1"),
+    48: ("put=7 get=7 release=9c31028c checked=15360000",
+         "GCL_GR_BATCH jobs=519 done=519 depth=7 kicks=75 wraps=1 split=1 tail=1 words=178753",
+         519, 75, 36, "ce2a3de1"),
 }
 
 
@@ -246,14 +260,15 @@ def gr_records(step, sec2):
     words, tx, context = GR_CASES[step]
     rows = [f"GCL_GR_INFO engine=1 {info} rc=0", PRAMIN[10],
             f"GCL_GR_CONTEXT {context} restored=1 rc=0"]
-    if step in GR_STREAMS:
-        run, stream, jobs, crc = GR_STREAMS[step]
-        # All samples equal, or one maximum and jobs-1 samples at the minimum.
-        elapsed = 2_000_000_000 if sec2 else jobs
+    if step in GR_SERIES:
+        run, stream, _, kicks, extra, crc = GR_SERIES[step]
+        # All samples equal, or one maximum and kicks-1 samples at the minimum.
+        elapsed = 2_000_000_000 if sec2 else kicks
+        low = elapsed if kicks == 1 else 1
         rows += [f"GCL_GR_RUN words={words} {run} elapsed_ns={elapsed} rc=0",
-                 f"GCL_GR_STREAM {stream} min_ns=1 max_ns={elapsed-jobs+1} "
+                 f"{stream} min_ns={low} max_ns={elapsed-kicks+1} "
                  f"total_ns=2000000000 dst_crc32={crc} rc=0"]
-        return rows, mapped, tx
+        return rows, mapped + extra, tx
     run = ("put=1 get=1 release=9c310086 checked=57344 elapsed_ns=" + ("2000000000" if sec2 else "1")
            if words else "put=0 get=0 release=00000000 checked=0 elapsed_ns=0")
     rows.append(f"GCL_GR_RUN words={words} {run} rc=0")
@@ -401,6 +416,9 @@ INVALID = {
                   "elapsed_ns=01 elapsed_ns=-1 elapsed_ns=2000000001 rc=-5",
     "GCL_GR_STREAM": "jobs=0 done=1 kicks=1 wraps=2 words=0 min_ns=0 max_ns=0 "
                      "min_ns=01 max_ns=-1 total_ns=0 total_ns=2000000001 dst_crc32=00000000 rc=-5",
+    "GCL_GR_BATCH": "jobs=0 done=1 depth=0 depth=1 depth=9 kicks=0 wraps=2 split=2 tail=8 "
+                    "words=0 min_ns=0 max_ns=0 min_ns=01 max_ns=-1 total_ns=0 "
+                    "total_ns=2000000001 dst_crc32=00000000 rc=-5",
     "GCL_ROOT_ACK": "set_bytes=32 set_bytes=0 set_bytes=24 unset_bytes=56 unset_bytes=4 unset_bytes=24 mapped_pages=1",
     "GCL_VM": "failed=1 sent=3fe ok=1ff checks=2 entries=512 flags=0 rpc=1 rm=1 "
               "fn=76 len=32 seq=1,0 seq=0,1 rc=-5 post=-5",
@@ -425,7 +443,7 @@ def change(row, replacement):
 
 def check(service, kernel, digest, expected=None):
     cards, channels, pages, frts, step = validate(service, kernel, digest)
-    require(3 <= step <= 44 and (expected is None or step == expected), "wrong engine step")
+    require(3 <= step <= 48 and (expected is None or step == expected), "wrong engine step")
     require(frts == 1 and channels >= cards and pages == 9495*cards + 11*channels,
             "inconsistent release totals")
     count = stage["self_test"](service, kernel, digest)
@@ -440,6 +458,7 @@ def check(service, kernel, digest, expected=None):
             return
         raise ValueError(f"check-stage accepted {reason}")
 
+    aggregate = GR_SERIES[step][1].split()[0] if step in GR_SERIES else "GCL_ROOT_ACK"
     diagnostics = 0
     for tag in INVALID:
         if tag.startswith("GCL_CE_") or tag == "GCL_GR_STAGE":
@@ -447,12 +466,14 @@ def check(service, kernel, digest, expected=None):
                 continue
         elif tag.startswith("GCL_GR_") and step not in GR_CASES:
             continue
+        if tag in ("GCL_GR_STREAM", "GCL_GR_BATCH") and tag != aggregate:
+            continue
         minimum = {"GCL_STOP": 4, "GCL_ROOT_ACK": 6, "GCL_VM": 6,
                    "GCL_CE_INFO": 7, "GCL_CE_VRAM": 7, "GCL_PRAMIN": 8,
                    "GCL_CE_CONTEXT": 10, "GCL_CE_CHANNEL": 11, "GCL_CE_BIND": 12,
                    "GCL_CE_IMAGE": 14, "GCL_CE_TRANSFER": 17, "GCL_CE_STREAM": 18,
                    "GCL_CE_BATCH": 21, "GCL_CE_SPAN": 25,
-                   "GCL_CE_TLB": 30, "GCL_GR_STAGE": 30, "GCL_GR_STREAM": 42}.get(tag, 5)
+                   "GCL_CE_TLB": 30, "GCL_GR_STAGE": 30}.get(tag, 5)
         if step < minimum:
             continue
         i = next(i for i, s in enumerate(rows) if prefix + tag + " " in s)
@@ -471,7 +492,7 @@ def check(service, kernel, digest, expected=None):
                    "GCL_CE_CONTEXT", "GCL_CE_CHANNEL", "GCL_CE_BIND", "GCL_CE_IMAGE",
                    "GCL_CE_TRANSFER", "GCL_CE_STREAM", "GCL_CE_BATCH", "GCL_CE_SPAN",
                    "GCL_CE_TLB", "GCL_GR_STAGE", "GCL_ROOT_ACK",
-                   "GCL_GR_INFO", "GCL_GR_CONTEXT", "GCL_GR_RUN", "GCL_GR_STREAM"):
+                   "GCL_GR_INFO", "GCL_GR_CONTEXT", "GCL_GR_RUN", "GCL_GR_STREAM", "GCL_GR_BATCH"):
             # Move one event just after its required successor, inside the
             # valid interval. Check field counts even when values agree.
             after = {"GCL_CE_INFO": "GCL_CE_VRAM",
@@ -487,8 +508,8 @@ def check(service, kernel, digest, expected=None):
                      "GCL_CE_SPAN": "GCL_CE_TLB" if step >= 30 else "GCL_ROOT_ACK",
                      "GCL_CE_TLB": "GCL_GR_STAGE", "GCL_GR_STAGE": "GCL_ROOT_ACK",
                      "GCL_GR_INFO": "GCL_PRAMIN", "GCL_GR_CONTEXT": "GCL_GR_RUN",
-                     "GCL_GR_RUN": "GCL_GR_STREAM" if step in GR_STREAMS else "GCL_ROOT_ACK",
-                     "GCL_GR_STREAM": "GCL_ROOT_ACK",
+                     "GCL_GR_RUN": aggregate, "GCL_GR_STREAM": "GCL_ROOT_ACK",
+                     "GCL_GR_BATCH": "GCL_ROOT_ACK",
                      "GCL_ROOT_ACK": "GCL_VM", "GCL_VM": "GCL_LIVE"}[tag]
             if tag == "GCL_PRAMIN" and step in GR_CASES:
                 after = "GCL_GR_CONTEXT"
@@ -511,7 +532,8 @@ def check(service, kernel, digest, expected=None):
                 reject(rows[:i] + [change(line, value)] + rows[i+1:], "wrong GR layout")
                 count += 1
             # A matching root count cannot excuse a missing context page.
-            bad = [change(s, f"mapped_pages={pages+8}") if prefix + "GCL_ROOT_ACK " in s
+            extra = GR_SERIES[step][4] if step in GR_SERIES else 0
+            bad = [change(s, f"mapped_pages={pages+8+extra}") if prefix + "GCL_ROOT_ACK " in s
                    else s for s in rows]
             bad[i] = change(line, f"pages={pages-1}")
             reject(bad, "incomplete GR mapping and matching root count")
@@ -529,7 +551,7 @@ def check(service, kernel, digest, expected=None):
             if tag == "GCL_GR_CONTEXT":
                 freed = int(stage["field"](line, "freed", "[012]"))
                 values = (f"freed={(freed + 1) % 3}",)
-            elif step in GR_STREAMS:
+            elif step in GR_SERIES:
                 release = int(stage["field"](line, "release", "[0-9a-f]{8}"), 16)
                 values = ("words=0", "release=00000000", f"release={release-1:08x}",
                           "checked=57344", "elapsed_ns=0")
@@ -543,30 +565,45 @@ def check(service, kernel, digest, expected=None):
             for other, (n, _, ctx) in GR_CASES.items():
                 if ((tag == "GCL_GR_CONTEXT" and ctx != GR_CASES[step][2])
                         or (tag == "GCL_GR_RUN" and other != step and
-                            (n != words or step in GR_STREAMS))):
+                            (n != words or step in GR_SERIES))):
                     record = gr_records(other, 0)[0][2 if tag == "GCL_GR_CONTEXT" else 3]
                     reject(rows[:i] + [prefix + record] + rows[i+1:], f"{tag} for step {other}")
                     count += 1
-        if tag == "GCL_GR_STREAM":
-            _, _, jobs, crc = GR_STREAMS[step]
+        if tag in ("GCL_GR_STREAM", "GCL_GR_BATCH"):
+            _, _, jobs, kicks, extra, crc = GR_SERIES[step]
             pos = next(j for j, s in enumerate(rows) if prefix + "GCL_GR_RUN " in s)
-            for value in (f"wraps={int(step != 44)}", f"done={jobs-1}", f"kicks={jobs-1}",
+            for value in (f"wraps={int(jobs < 512)}", f"done={jobs-1}", f"kicks={kicks-1}",
                           f"words={GR_CASES[step][0]}", f"dst_crc32={int(crc,16)^1:08x}"):
                 reject(rows[:i] + [change(line, value)] + rows[i+1:], f"incorrect stream {value}")
                 count += 1
-            # Test a sum inside the naive [jobs*min, jobs*max] range but
+            if tag == "GCL_GR_BATCH":
+                for key in ("depth", "split", "tail"):
+                    wrong = int(stage["field"](line, key, "[0-9]+")) ^ 1
+                    reject(rows[:i] + [change(line, f"{key}={wrong}")] + rows[i+1:], f"wrong batch {key}")
+                    count += 1
+                reject(rows[:i] + [change(line, f"kicks={jobs}")] + rows[i+1:], "kick per job")
+                reject(rows[:pos] + [change(rows[pos], f"checked={57344*jobs}")] + rows[pos+1:],
+                       "single-slot byte count for a batch")
+                count += 2
+                if step in (47, 48):
+                    checked = int(stage["field"](rows[pos], "checked", "[0-9]+"))
+                    skipped = {47: 1, 48: 6}[step] * 6 * 4096
+                    reject(rows[:pos] + [change(rows[pos], f"checked={checked-skipped}")] + rows[pos+1:],
+                           "unchecked inactive batch slots")
+                    count += 1
+            # Test a sum inside the naive [kicks*min, kicks*max] range but
             # impossible when both extrema were actually observed.
-            for low, high, elapsed, total in ((10, 20, jobs*10+9, jobs*20),
-                                              (10, 20, jobs*20-9, jobs*20),
-                                              (20, 10, jobs*15, jobs*20),
-                                              (10, 20, jobs*15, jobs*15-1)):
+            for low, high, elapsed, total in ((10, 20, kicks*10+9, kicks*20),
+                                              (10, 20, kicks*20-9, kicks*20),
+                                              (20, 10, kicks*15, kicks*20),
+                                              (15, 15, kicks*15, kicks*15-1)):
                 bad = rows.copy()
                 bad[pos] = rows[pos].partition(" elapsed_ns=")[0] + f" elapsed_ns={elapsed} rc=0"
                 bad[i] = (line.partition(" min_ns=")[0] +
                           f" min_ns={low} max_ns={high} total_ns={total} dst_crc32={crc} rc=0")
                 reject(bad, "inconsistent GR stream durations")
                 count += 1
-            for other in GR_STREAMS:
+            for other in GR_SERIES:
                 if step != other:
                     run, stream = gr_records(other, 0)[0][-2:]
                     bad = rows.copy()
@@ -778,7 +815,10 @@ def check(service, kernel, digest, expected=None):
         if tag == "GCL_ROOT_ACK":
             if step in GR_CASES:
                 mapped = int(stage["field"](line, "mapped_pages", "[0-9]+"))
-                for n in (mapped-9, mapped-1, mapped+1):
+                counts = [mapped-9, mapped-1, mapped+1]
+                if step in GR_SERIES and GR_SERIES[step][4]:
+                    counts.extend((mapped-6, mapped-GR_SERIES[step][4]))
+                for n in set(counts):
                     reject(rows[:i] + [change(line, f"mapped_pages={n}")] + rows[i+1:],
                            "incorrect GR root accounting")
                     count += 1
@@ -834,7 +874,7 @@ def main():
     if bool(args.module) != bool(args.logs):
         parser.error("--module and at least one service log must be supplied together")
     if not args.logs:
-        for step in (args.step,) if args.step else range(3, 45):
+        for step in (args.step,) if args.step else range(3, 49):
             for sec2 in (0,) if step == 3 else (0, 1):
                 _, count, extra = check(*fixture(step, sec2), expected=step)
                 print(f"PASS synthetic step={step} unload_sec2={sec2} negative={count} extra={extra}")

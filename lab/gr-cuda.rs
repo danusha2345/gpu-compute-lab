@@ -242,6 +242,52 @@ fn replay(mut input: impl Read, params: &[String]) -> Result<String> {
     ))
 }
 
+// All slots, including inactive trailing ones, are fully initialized and
+// checked on both transfers. Only active slots contribute to data CRCs.
+#[cfg(any(test, not(replay_only)))]
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn frames(depth: usize, jobs: &[Case]) -> Result<(Vec<u8>, Vec<u8>)> {
+    if !(1..=8).contains(&depth) || jobs.is_empty() || jobs.len() > depth {
+        return Err("invalid CUDA group".into());
+    }
+    let mut upload = Vec::with_capacity(depth * TOTAL);
+    let mut expected = Vec::with_capacity(depth * TOTAL);
+    for &job in jobs {
+        let (u, e) = guarded(job)?;
+        upload.extend(u);
+        expected.extend(e);
+    }
+    upload.resize(depth * TOTAL, 0xa5);
+    expected.resize(depth * TOTAL, 0xa5);
+    Ok((upload, expected))
+}
+
+#[cfg(any(test, not(replay_only)))]
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn check_frames(jobs: &[Case], actual: &[u8], expected: &[u8]) -> Result<()> {
+    if actual.len() != expected.len()
+        || !actual.len().is_multiple_of(TOTAL)
+        || actual.len() / TOTAL < jobs.len()
+    {
+        return Err("invalid transfer size".into());
+    }
+    for (i, (a, e)) in actual
+        .chunks_exact(TOTAL)
+        .zip(expected.chunks_exact(TOTAL))
+        .enumerate()
+    {
+        let n = jobs.get(i).map_or(0, |job| job.n);
+        compare(n, a, e).map_err(|error| {
+            if actual.len() == TOTAL {
+                error
+            } else {
+                format!("slot={i} {error}")
+            }
+        })?;
+    }
+    Ok(())
+}
+
 #[cfg(not(any(test, replay_only)))]
 pub(crate) mod cuda {
     use super::*;
@@ -328,21 +374,49 @@ pub(crate) mod cuda {
         Ok(ctx)
     }
 
-    fn launch(func: Handle, mem: u64, job: Case) -> Result<(Vec<u8>, u32, u64)> {
-        let n = job.n;
-        let (upload, expected) = guarded(job)?;
+    // Each slot has a distinct six-page extent. The backing buffer is also
+    // checked in inactive trailing slots when a final group is short.
+    struct Arguments {
+        src: u64,
+        dst: u64,
+        n: u32,
+        base: u32,
+    }
+
+    fn launch(func: Handle, mem: u64, depth: usize, jobs: &[Case]) -> Result<(Vec<u8>, u32, u64)> {
+        let (upload, expected) = frames(depth, jobs)?;
+        let bytes = upload.len();
         let mut actual: Vec<u8> = upload.iter().map(|b| !b).collect();
-        let mut src = mem + SRC as u64;
-        let mut dst = mem + DST as u64;
-        let mut count = n;
-        let mut base = job.base;
-        let mut params: [Handle; 4] = [
-            (&raw mut src).cast(),
-            (&raw mut dst).cast(),
-            (&raw mut count).cast(),
-            (&raw mut base).cast(),
-        ];
-        // SAFETY: the single private allocation covers both guarded pages.
+        let mut args: Vec<Arguments> = jobs
+            .iter()
+            .enumerate()
+            .map(|(i, job)| {
+                let at = mem + (i * TOTAL) as u64;
+                Arguments {
+                    src: at + SRC as u64,
+                    dst: at + DST as u64,
+                    n: job.n,
+                    base: job.base,
+                }
+            })
+            .collect();
+        // Keep args fixed until the final sync. All launch parameters and
+        // grid dimensions are prepared outside the timed interval.
+        let mut launches: Vec<(u32, [Handle; 4])> = args
+            .iter_mut()
+            .map(|a| {
+                (
+                    a.n.div_ceil(THREADS),
+                    [
+                        (&raw mut a.src).cast(),
+                        (&raw mut a.dst).cast(),
+                        (&raw mut a.n).cast(),
+                        (&raw mut a.base).cast(),
+                    ],
+                )
+            })
+            .collect();
+        // SAFETY: the single private allocation covers depth * TOTAL bytes.
         // Parameter types and order follow kernel/transform_sm86.ptx. All
         // transfers and launches use the same context and default stream.
         let before;
@@ -350,46 +424,46 @@ pub(crate) mod cuda {
         unsafe {
             check(
                 "cuMemcpyHtoD",
-                cuMemcpyHtoD_v2(mem, upload.as_ptr().cast(), TOTAL),
+                cuMemcpyHtoD_v2(mem, upload.as_ptr().cast(), bytes),
             )?;
-            // Prove the initial device state independently on each case,
-            // before a kernel can hide a missed or partial initialization.
             check(
                 "cuMemcpyDtoH (initial)",
-                cuMemcpyDtoH_v2(actual.as_mut_ptr().cast(), mem, TOTAL),
+                cuMemcpyDtoH_v2(actual.as_mut_ptr().cast(), mem, bytes),
             )?;
-            compare(n, &actual, &upload).map_err(|e| format!("upload {e}"))?;
+            check_frames(jobs, &actual, &upload).map_err(|e| format!("upload {e}"))?;
+            // The original single-job control reports this initial checksum.
             before = crc32(&actual[DST..DST + PAGE]);
             for (byte, wanted) in actual.iter_mut().zip(&expected) {
                 *byte = !wanted;
             }
-            // Wall time visible to this host thread. Neither data copies
-            // nor validation are included. Keep synchronization per launch.
             let start = std::time::Instant::now();
-            check(
-                "cuLaunchKernel",
-                cuLaunchKernel(
-                    func,
-                    n.div_ceil(THREADS),
-                    1,
-                    1,
-                    THREADS,
-                    1,
-                    1,
-                    0,
-                    null_mut(),
-                    params.as_mut_ptr(),
-                    null_mut(),
-                ),
-            )?;
+            for (slot, (grid, params)) in launches.iter_mut().enumerate() {
+                check(
+                    "cuLaunchKernel",
+                    cuLaunchKernel(
+                        func,
+                        *grid,
+                        1,
+                        1,
+                        THREADS,
+                        1,
+                        1,
+                        0,
+                        null_mut(),
+                        params.as_mut_ptr(),
+                        null_mut(),
+                    ),
+                )
+                .map_err(|e| format!("slot={slot} {e}"))?;
+            }
             check("cuCtxSynchronize", cuCtxSynchronize())?;
             elapsed = u64::try_from(start.elapsed().as_nanos()).map_err(|e| e.to_string())?;
             check(
                 "cuMemcpyDtoH",
-                cuMemcpyDtoH_v2(actual.as_mut_ptr().cast(), mem, TOTAL),
+                cuMemcpyDtoH_v2(actual.as_mut_ptr().cast(), mem, bytes),
             )?;
         }
-        compare(n, &actual, &expected)?;
+        check_frames(jobs, &actual, &expected)?;
         Ok((actual, before, elapsed))
     }
 
@@ -399,6 +473,25 @@ pub(crate) mod cuda {
         jobs: impl IntoIterator<Item = Case>,
         mut record: impl FnMut(Case, &[u8], u32, u64) -> Result<()>,
     ) -> Result<()> {
+        run_grouped(
+            pci,
+            path,
+            1,
+            jobs.into_iter().map(|job| [job]),
+            |group, actual, before, elapsed| record(group[0], actual, before, elapsed),
+        )
+    }
+
+    pub(crate) fn run_grouped<G: AsRef<[Case]>>(
+        pci: &str,
+        path: &str,
+        depth: usize,
+        groups: impl IntoIterator<Item = G>,
+        mut record: impl FnMut(&[Case], &[u8], u32, u64) -> Result<()>,
+    ) -> Result<()> {
+        if !(1..=8).contains(&depth) {
+            return Err("unsupported CUDA batch depth".into());
+        }
         let image = read_image(path)?;
         let ctx = context(pci)?;
         let mut module = null_mut();
@@ -416,11 +509,14 @@ pub(crate) mod cuda {
                     "cuModuleGetFunction",
                     cuModuleGetFunction(&mut func, module, c"gcl_transform".as_ptr()),
                 )?;
-                check("cuMemAlloc", cuMemAlloc_v2(&mut mem, TOTAL))?;
-                for (seq, job) in jobs.into_iter().enumerate() {
+                check("cuMemAlloc", cuMemAlloc_v2(&mut mem, depth * TOTAL))?;
+                let mut seq = 0;
+                for group in groups {
+                    let jobs = group.as_ref();
                     let (actual, before, elapsed) =
-                        launch(func, mem, job).map_err(|e| format!("seq={seq} {e}"))?;
-                    record(job, &actual, before, elapsed)?;
+                        launch(func, mem, depth, jobs).map_err(|e| format!("seq={seq} {e}"))?;
+                    record(jobs, &actual, before, elapsed)?;
+                    seq += jobs.len();
                 }
                 Ok::<(), String>(())
             })()

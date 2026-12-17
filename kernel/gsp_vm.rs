@@ -8,7 +8,7 @@ use crate::mmu_root::{ENTRIES, FLAGS};
 const CREATE: [Op; 5] = [Client, Device, Subdevice, Va, Set];
 const RELEASE: [Op; 5] = [Unset, FreeVa, FreeSubdevice, FreeDevice, FreeClient];
 const FIRST_DATA_MODE: u64 = 11;
-const LAST_MODE: u64 = 38;
+const LAST_MODE: u64 = 42;
 const GR_MODE: u64 = 27;
 #[path = "gr_wire.rs"]
 mod gr;

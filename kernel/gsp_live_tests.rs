@@ -1545,7 +1545,7 @@ fn invalid_multipage_requests_never_reach_set_or_create_a_channel() {
         assert_eq!(r[11..15], [6, 5, 6, 6]); // Discovery only, then unload.
     }
     let unknown = Mode::Wide {
-        step: 45,
+        step: 49,
         jobs: 128,
         depth: 4,
         pages: 64,

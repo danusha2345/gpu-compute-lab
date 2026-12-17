@@ -5,8 +5,12 @@ use crate::{
     nv_mmu::{self as mmu, Access, Aperture::Sys, PAGE},
 };
 
+#[path = "gr_batch.rs"]
+mod batch;
 #[path = "compute_ga10x.rs"]
 mod gpu;
+#[path = "gr_progress.rs"]
+mod progress;
 #[cfg(test)]
 #[path = "gr_stream_tests.rs"]
 mod stream_tests;

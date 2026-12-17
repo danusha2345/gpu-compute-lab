@@ -112,6 +112,7 @@ standalone() {
 }
 pci=/sys/bus/pci/devices
 nv=/sys/bus/pci/drivers/nvidia
+modules=/sys/module
 owner() {
     local link
     if [[ -L $1/driver ]] && link=$(readlink "$1/driver"); then
@@ -242,21 +243,46 @@ need_flr=no
 restore_base=no
 removed=()
 released=()
+recovery_stop() {
+    die "RECOVERY_FAILED pci=$bdf method=flr reason=$1 nvidia_and_gdm_restore=blocked"
+}
+recover_flr() {
+    local dev=$pci/$bdf
+    [[ ! -e $modules/gcl_pci ]] || recovery_stop module-still-loaded
+    [[ $(owner "$dev") == none ]] || recovery_stop device-not-free
+    [[ " $reset_saved " == " flr "* && $(<"$dev/reset_method") == "$reset_saved" ]] ||
+        recovery_stop reset-method-unverified
+    [[ -e $dev/reset && -w $dev/reset ]] || recovery_stop reset-unavailable
+    # Never allow a bus reset as a fallback for a failed function reset.
+    if [[ $reset_saved != flr ]]; then
+        printf 'flr\n' > "$dev/reset_method" || recovery_stop select-flr
+        [[ $(<"$dev/reset_method") == flr ]] || recovery_stop select-flr
+    fi
+    printf '1\n' > "$dev/reset" || recovery_stop reset-write
+    [[ $(owner "$dev") == none && $(<"$dev/reset_method") == flr ]] ||
+        recovery_stop reset-postcheck
+    if [[ $reset_saved != flr ]]; then
+        printf '%s\n' "$reset_saved" > "$dev/reset_method" || recovery_stop restore-methods
+        [[ $(<"$dev/reset_method") == "$reset_saved" ]] || recovery_stop restore-methods
+    fi
+    echo "RECOVERY pci=$bdf method=flr"
+}
 restore() {
     local rc=$? m addr dev neighbor
     trap - EXIT
     trap '' INT TERM
     set +e
-    if [[ $loaded == yes ]]; then rmmod gcl_pci || rc=1; fi
-    if [[ -n $reset_saved ]]; then
+    if [[ $loaded == yes ]] && ! rmmod gcl_pci; then
+        [[ $need_flr != yes ]] || recovery_stop module-unload
+        rc=1
+    fi
+    if [[ $need_flr == yes ]]; then
+        recover_flr
+    elif [[ -n $reset_saved ]]; then
         dev=$pci/$bdf
-        if [[ $need_flr == yes && $(owner "$dev") == none && $(<"$dev/reset_method") == "$reset_saved" ]]; then
-            echo 1 > "$dev/reset" || rc=1
-            echo "RECOVERY pci=$bdf method=flr"
-        fi
         [[ $(<"$dev/reset_method") == "$reset_saved" ]] || rc=1
     fi
-    if [[ $restore_base == yes && ! -d /sys/module/nvidia ]]; then
+    if [[ $restore_base == yes && ! -d $modules/nvidia ]]; then
         modprobe nvidia || rc=1
         udevadm settle --timeout=10 || rc=1
     fi
@@ -275,7 +301,7 @@ restore() {
     for neighbor in "${neighbors[@]}"; do [[ $(owner "$neighbor") == nvidia ]] || rc=1; done
     for addr in "${targets[@]}"; do
         dev=$pci/$addr
-        [[ $(owner "$dev") == nvidia && ! -e /sys/module/gcl_pci &&
+        [[ $(owner "$dev") == nvidia && ! -e $modules/gcl_pci &&
            $(<"$dev/resource") == "${bars[$addr]}" && ! -e $dev/gcl_info &&
            ! -e $dev/gcl_firmware && ! -e $dev/gcl_stage && ! -e $dev/gcl_falcon ]] || rc=1
     done
@@ -389,10 +415,10 @@ if (( step )); then
         need_flr=yes
     fi
     printf '%s' "$bdf" > "$attr" || die 'Falcon request failed'
-    need_flr=no
     outcome=$(cat "$attr") || die 'missing Falcon result'
     [[ $outcome == "$(cat "$attr")" && $outcome == "GCL_ENGINE bdf=$bdf step=$step "* &&
        $outcome == *" bus_master=0 pending=0 riscv=0 rc=0" ]] || die 'unstable or incomplete Falcon result'
+    need_flr=no
     printf '%s\n' "$outcome"
 fi
 for addr in "${targets[@]}"; do

@@ -19,7 +19,8 @@ def check_run(service, kernel, digest):
     pci = STAGE["field"](engine, "bdf", STAGE["BDF"])
     owner = f"gcl_pci {pci}: "
     rows = kernel.splitlines()
-    info = STAGE["one"]([line.partition(owner)[2] for line in rows], "GCL_GR_INFO ", "")
+    events = [line.partition(owner)[2] for line in rows if owner in line]
+    info = STAGE["one"](events, "GCL_GR_INFO ", "")
     # GR_INFO excludes the golden image in gr.bytes. gcl_live_release also
     # clears a second golden image and four scratch pages in the host backup.
     size = int(STAGE["field"](info, "bytes", r"[0-9]+")) + (261 * 2 + 4) * 4096
@@ -32,7 +33,16 @@ def check_run(service, kernel, digest):
     clear = next(i for i, row in enumerate(rows) if owner + "GCL_FLUSH cleared=1 " in row)
     result = next(i for i, row in enumerate(rows) if row.endswith(owner + engine))
     require(clear < release < result, "GR backup release outside teardown")
-    return pci, step, size
+    if STAGE["GR_WORDS"][step]:
+        # validate() enforces one RUN and the exact companion record for this step.
+        # A journal re-export can change timestamps, host names and unrelated lines.
+        tags = ("GCL_GR_RUN ", "GCL_GR_PROGRAM ", "GCL_GR_BATCH ", "GCL_GR_STREAM ")
+        evidence = tuple(event for event in events if event.startswith(tags))
+    else:
+        # Stages 34 and 35 have no timing. Legitimate runs have identical GR
+        # records, so only reject copies of the same journal for these stages.
+        evidence = hashlib.sha256("\n".join(filter(None, rows)).encode()).digest()
+    return pci, step, size, (pci, step, evidence)
 
 
 def check_series(logs, digest, read=Path.read_bytes):
@@ -57,12 +67,12 @@ def check_series(logs, digest, read=Path.read_bytes):
                 f"expected native35 service logs from one directory: {log}")
         service = data(log).decode("utf-8")
         kernel = data(log.with_suffix(".kernel.log")).decode("utf-8")
-        fingerprint = hashlib.sha256("\n".join(kernel.splitlines()).encode()).digest()
-        require(fingerprint not in kernels, f"reused kernel log: {log}")
-        kernels.add(fingerprint)
         snapshot(log.with_suffix(".mem.log"))
         try:
-            results.append((log.name, *check_run(service, kernel, digest)))
+            pci, step, size, fingerprint = check_run(service, kernel, digest)
+            require(fingerprint not in kernels, f"indistinguishable GR captures {pci} step={step}")
+            kernels.add(fingerprint)
+            results.append((log.name, pci, step, size))
         except ValueError as exc:
             raise ValueError(f"{log}: {exc}") from exc
     snapshot(directory / "memory.log")
@@ -110,7 +120,29 @@ def self_test():
             reject({path: bad})
     reject(paths=[last, last])
     reject(paths=[last.with_name("native34-2.log")])
-    reject({key: files[logs[0].with_suffix(".kernel.log")]})
+    first = logs[0]
+    original = files[first.with_suffix(".kernel.log")]
+    reject({last: files[first], key: original})
+    reject({last: files[first], key: original + b"\n\n"})
+    other = {last: files[first].replace(pci.encode(), b"0000:43:00.0"),
+             key: original.replace(pci.encode(), b"0000:43:00.0")}
+    check_series(logs, digest, {**files, **other}.__getitem__)
+    for step in (34, 35, 36, 44, 47, 49):
+        svc, raw, _ = fixture(step, 0)
+        release = f"[ 1.0] {owner}GR backup released bytes=2813952\n"
+        capture = raw.replace(marker, release + marker)
+        exported = capture.replace("[ 1.0] ", "[ 42.0] other-host kernel: ")
+        pair = {first: svc.encode(), first.with_suffix(".kernel.log"): capture.encode(),
+                last: svc.encode(), key: exported.encode()}
+        if step >= 36:
+            reject(pair)
+            # Batch/stream observations can share a RUN and differ in total time.
+            if step in (44, 47):
+                exported = exported.replace("total_ns=2000000000", "total_ns=1999999999")
+            else:
+                exported = exported.replace("elapsed_ns=1 ", "elapsed_ns=2 ")
+            pair[key] = exported.encode()
+        check_series(logs, digest, {**files, **pair}.__getitem__)
     reject(sha="0" * 64)
     print(f"PASS GR backup self-test runs={len(records)} negative={negatives}")
 

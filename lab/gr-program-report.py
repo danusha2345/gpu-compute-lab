@@ -100,7 +100,9 @@ def capture(service, kernel, digest):
     instructions = int(stage["field"](info, "instructions", "[0-9]+"))
     dst = stage["field"](info, "dst_crc32", "[0-9a-f]{8}")
     elapsed = int(stage["field"](run, "elapsed_ns", "[1-9][0-9]*"))
-    return (pci, program), (instructions, dst), elapsed, sha256(kernel.encode()).digest()
+    # Journal timestamps and host names can change when re-exporting a run.
+    # Without a run ID, identical timed records on one PCI address are ambiguous.
+    return (pci, program), (instructions, dst), elapsed, (pci, step, run, info)
 
 
 def report(samples, cuda, trials):
@@ -109,7 +111,7 @@ def report(samples, cuda, trials):
     times = defaultdict(list)
     seen = set()
     for key, observed, elapsed, fingerprint in samples:
-        require(fingerprint not in seen, "duplicate kernel log")
+        require(fingerprint not in seen, f"indistinguishable timed GR captures {key}")
         seen.add(fingerprint)
         require(key in expected and observed == expected[key], f"unmatched GCL capture {key}")
         times[key].append(elapsed)
@@ -176,6 +178,13 @@ def self_test():
     for bad in (runs[:-1], runs[:2] + runs[:1], runs + runs, repeated, multiple):
         reject(report, bad, control, 1)
     reject(report, runs + runs, control, 2)
+    for edit in (lambda k: k + "\n\n",
+                 lambda k: k.replace("[ 1.0] ", "[ 42.0] other-host kernel: ")):
+        replay = []
+        for step in (49, 50, 51):
+            service, kernel, digest = fixture(step, 0)
+            replay.append(capture(service, edit(kernel), digest))
+        reject(report, runs + replay, control, 2)
     reject(report, runs, combined, 1)
     reject(report, runs, control, 0)
     reject(report, runs, control.replace(pci, devices[1]), 1)

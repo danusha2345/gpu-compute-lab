@@ -13,6 +13,13 @@ import subprocess
 import sys
 
 PARTS = ("bridge.o", "stage.o", "virtio.o", "edu.o", "gcl_policy.o")
+HARDWARE_PARTS = ("bridge.o", "stage.o", "gcl_policy.o")
+CORE = {"gcl_ga10x_wpr", "gcl_ga10x_radix", "gcl_gsp_init", "gcl_ga10x_link"}
+HARDWARE = CORE | {"gcl_gsp_host_prefix", "gcl_ga102_sec2"}
+LAB = CORE | {"gcl_gsp_lab", "gcl_boot_lab", "gcl_gsp_exchange", "gcl_quota_pick"}
+LAB_SYMBOL = re.compile(r"gcl_(?:gsp_lab|gsp_exchange|boot_lab|edu|virtio)|"
+                        r"\b(?:virtio|virtqueue)_|__param_(?:stage_test|lab)\b")
+LAB_INPUT = {"edu.rs", "virtio.rs", "virtio_wire.rs", "gsp_lab.rs", "bootstrap.rs"}
 FINAL = ("gcl_pci.o", "gcl_pci.mod.o")
 COMMON = ".module-common.o"  # Newer Kbuild includes scripts/module-common.c.
 FORBIDDEN = re.compile(r"nvkm|nvif|nouveau|nvidia|gcl_direct|nvuvminterface|nv_kern_", re.I)
@@ -68,37 +75,53 @@ def link(root, name, command, manifest):
     return tuple(inputs)
 
 
-def symbols(table, name):
+def symbols(table, name, hardware=False):
     clean(table, name)
+    if hardware:
+        forbidden = LAB_SYMBOL.search(table)
+        if forbidden:
+            raise ValueError(f"{name}: lab symbol {forbidden[0]}")
     rows = [line.split() for line in table.splitlines() if re.match(r"\s*\d+:", line)]
     require(len(rows) > 1, f"missing symbols: {name}")
     if name == "gcl_pci.ko":
         files = {row[7] for row in rows if len(row) >= 8 and row[3] == "FILE"}
-        expected = {"bridge.c", "stage.c", "virtio.c", "edu.c", "gcl_pci.mod.c"}
+        expected = {"bridge.c", "stage.c", "gcl_pci.mod.c"}
+        if not hardware:
+            expected.update({"virtio.c", "edu.c"})
         require(expected <= files, f"missing source units: {expected - files}")
         for unit in files - expected - {"module-common.c"}:
             require(unit.startswith("policy."), f"unexpected source unit: {unit}")
+        defined = {row[7] for row in rows if len(row) >= 8 and
+                   row[3:5] == ["FUNC", "GLOBAL"] and row[6] != "UND"}
+        missing = (HARDWARE if hardware else LAB) - defined
+        require(not missing, f"missing global functions: {sorted(missing)}")
     return len(rows)
 
 
-def dependencies(info):
+def dependencies(info, hardware=False):
     matches = re.findall(r"\]\s+depends=([^\n]*)", info)
     require(len(matches) == 1 and re.search(r"\]\s+name=gcl_pci\s*$", info, re.M),
             "missing or invalid .modinfo")
     clean(matches[0], ".modinfo depends")
+    if hardware:
+        require(not re.search(r"\]\s+parm(?:type)?=(?:stage_test|lab)(?::|$)", info, re.M),
+                "lab module parameter in hardware module")
+        require(not any(dep.startswith(("virtio", "edu")) for dep in matches[0].split(",")),
+                "lab module dependency in hardware module")
     return matches[0]
 
 
-def check_records(root):
+def check_records(root, hardware=False):
+    parts = HARDWARE_PARTS if hardware else PARTS
     manifest = tuple(local(root, p) for p in (root / "gcl_pci.mod").read_text().split())
-    require(manifest == PARTS, f"unexpected module manifest: {manifest}")
+    require(manifest == parts, f"unexpected module manifest: {manifest}")
     for name in (FINAL[0], "gcl_pci.ko"):
         cmd, _ = record(root, name)
         inputs = link(root, name, cmd, manifest)
-        accepted = (PARTS,) if name == FINAL[0] else (FINAL, FINAL + (COMMON,))
+        accepted = (parts,) if name == FINAL[0] else (FINAL, FINAL + (COMMON,))
         require(inputs in accepted, f"{name}: unexpected link inputs: {inputs}")
-    objects = set(PARTS + inputs)
-    actual = {p.name for p in root.rglob("*.o")}
+    objects = set(parts + inputs)
+    actual = {str(p.relative_to(root)) for p in root.rglob("*.o")}
     require(actual == objects, f"extra or missing objects: {actual ^ objects}")
     for obj in objects - {FINAL[0]}:
         cmd, data = record(root, obj)
@@ -112,28 +135,34 @@ def check_records(root):
             require(local(root, source[0]) == expected, f"{obj}: wrong source {source[0]}")
     rust, _ = record(root, "gcl_policy.S")
     require("policy.rs" in rust and "--emit=dep-info=" in rust, "missing Rust build record")
+    cfg = re.search(r"(?:^|\s)--cfg(?:=|\s+)gcl_hardware(?:\s|$)", rust)
+    require(bool(cfg) == hardware, "wrong Rust gcl_hardware configuration")
     dep = (root / "policy.d").read_text().replace("\\\n", " ")
     clean(dep, "policy.d")
     rust_files = [local(root, p) for p in dep.splitlines()[0].partition(":")[2].split()]
     require("policy.rs" in rust_files and all(p.endswith((".rs", ".sm86")) and
             (root / p).is_file() for p in rust_files), "unexpected Rust input")
+    if hardware:
+        leaked = LAB_INPUT.intersection(rust_files)
+        require(not leaked, f"lab sources in hardware Rust graph: {sorted(leaked)}")
     for path in root.rglob("*.cmd"):
         clean(re.sub(r"\$\(wildcard include/config/[^)]*\)", "", path.read_text()), path.name)
     return objects, len(rust_files)
 
 
-def audit(root):
-    objects, rust_count = check_records(root)
+def audit(root, hardware=False):
+    objects, rust_count = check_records(root, hardware)
     def elf(arg, name):
         return subprocess.check_output(["readelf", arg, str(root / name)], text=True)
-    total = sum(symbols(elf("-Ws", name), name)
+    total = sum(symbols(elf("-Ws", name), name, hardware)
                 for name in sorted(objects | {"gcl_pci.ko"}))
     info = subprocess.check_output(["readelf", "-p", ".modinfo", str(root / "gcl_pci.ko")],
                                    text=True)
-    deps = dependencies(info)
+    deps = dependencies(info, hardware)
     digest = hashlib.sha256((root / "gcl_pci.ko").read_bytes()).hexdigest()
     print(f"PASS native-link sha256={digest} objects={','.join(sorted(objects))} "
-          f"rust_inputs={rust_count} symbols={total} depends={deps or '-'}")
+          f"rust_inputs={rust_count} symbols={total} depends={deps or '-'} "
+          f"profile={'hardware' if hardware else 'lab'}")
 
 
 def self_test():
@@ -184,17 +213,52 @@ def self_test():
             raise ValueError(f"self-test accepted {text}")
         info = "[ 0] name=gcl_pci\n[ 1] depends=virtio"
         dependencies(info)
-        try:
-            dependencies(info + ",nvidia")
-        except ValueError:
-            print("PASS native-link self-test negative=14")
-            return
-        raise ValueError("self-test accepted NVIDIA dependency")
+        count = len(cases) + 5
+
+        def reject(function, *args):
+            nonlocal count
+            try:
+                function(*args)
+            except ValueError:
+                count += 1
+                return
+            raise ValueError(f"self-test accepted {function.__name__}: {args}")
+
+        reject(dependencies, info + ",nvidia")
+        reject(check_records, root, True)
+        for obj in ("edu.o", "virtio.o"):
+            (root / obj).unlink()
+            (root / f".{obj}.cmd").unlink()
+        put("gcl_pci.mod", "\n".join(HARDWARE_PARTS))
+        reject(check_records, root, True)  # missing --cfg
+        cmd("gcl_policy.S", "rustc --cfg gcl_hardware --emit=dep-info=policy.d policy.rs")
+        check_records(root, True)
+        for source in sorted(LAB_INPUT):
+            put(source)
+            put("policy.d", f"policy-raw.s: policy.rs new.rs {source}\n")
+            reject(check_records, root, True)
+        put("policy.d", "policy-raw.s: policy.rs new.rs\n")
+        check_records(root, True)  # lab files on disk are not necessarily compiled
+        metadata = "[ 0] name=gcl_pci\n[ 1] depends=\n"
+        dependencies(metadata, True)
+        reject(dependencies, info, True)
+        for param in ("parm=lab:flag", "parmtype=stage_test:uint"):
+            reject(dependencies, metadata + "[ 2] " + param, True)
+        table = "".join(f"1: 0 0 FILE LOCAL DEFAULT ABS {unit}\n"
+                        for unit in ("bridge.c", "stage.c", "policy.hash", "gcl_pci.mod.c"))
+        table += "".join(f"2: 0 1 FUNC GLOBAL DEFAULT 2 {fn}\n" for fn in HARDWARE)
+        symbols(table, "gcl_pci.ko", True)
+        reject(symbols, table.replace("2 gcl_ga102_sec2", "UND gcl_ga102_sec2"),
+               "gcl_pci.ko", True)
+        for fn in ("gcl_gsp_lab", "gcl_boot_lab", "gcl_gsp_exchange", "virtio_dev", "gcl_edu"):
+            reject(symbols, table + f"3: 0 1 FUNC LOCAL DEFAULT 2 {fn}\n", "gcl_pci.ko", True)
+        print(f"PASS native-link self-test negative={count}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--hardware", action="store_true", help="require the hardware-only profile")
     parser.add_argument("directory", nargs="?", type=Path)
     args = parser.parse_args()
     if args.self_test == bool(args.directory):
@@ -203,6 +267,6 @@ if __name__ == "__main__":
         if args.self_test:
             self_test()
         else:
-            audit(args.directory.resolve())
+            audit(args.directory.resolve(), args.hardware)
     except (OSError, ValueError, IndexError, subprocess.CalledProcessError) as err:
         sys.exit(f"FAIL native-link: {err}")

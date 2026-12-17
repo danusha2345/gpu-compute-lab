@@ -21,6 +21,7 @@ extern u32 gcl_ga10x_start_selftest(void);
 static struct pci_driver gcl_driver;
 static u32 bar_mask(struct pci_dev *pdev);
 
+#ifndef GCL_HARDWARE
 u32 gcl_read32(void __iomem *page, u32 index)
 {
     return readl(page + index * sizeof(u32));
@@ -34,6 +35,9 @@ void gcl_write32(void __iomem *page, u32 index, u32 value)
 static bool lab;
 module_param(lab, bool, 0444);
 MODULE_PARM_DESC(lab, "Enable the isolated QEMU lab bus");
+#else
+static const bool lab;
+#endif
 static bool observe;
 module_param(observe, bool, 0444);
 MODULE_PARM_DESC(observe, "Snapshot one display function without registering a bus driver");
@@ -43,9 +47,13 @@ MODULE_PARM_DESC(boot_id, "Read PMC_BOOT_0 once on a selected, secondary, GCL-ow
 static bool stage;
 module_param(stage, bool, 0444);
 MODULE_PARM_DESC(stage, "Prepare a private GA102 R535 image on a stopped boot_id target");
+#ifdef GCL_HARDWARE
+static const unsigned int stage_test;
+#else
 static unsigned int stage_test;
 module_param(stage_test, uint, 0444);
 MODULE_PARM_DESC(stage_test, "Isolated VGA only: 1 prepare, 2 allocation failure, 3 alias, 4 image, 5 LibOS, 6 PTE, 7 partial channels, 8 prefix corruption, 9 prefilled RX");
+#endif
 static unsigned int stage_channels;
 module_param(stage_channels, uint, 0444);
 MODULE_PARM_DESC(stage_channels, "Prepare 1..32 independent unpublished SYS page trees and copy channel drafts per staged device");
@@ -296,6 +304,7 @@ static ssize_t stage_show(struct device *dev, struct device_attribute *attr, cha
 }
 static DEVICE_ATTR(gcl_stage, 0400, stage_show, NULL);
 
+#ifndef GCL_HARDWARE
 struct lab_device {
     struct mutex lock;
     void __iomem *page;
@@ -400,6 +409,7 @@ static int attach_lab(struct pci_dev *pdev)
     return rc;
 }
 
+#endif
 static bool boot_id_target(struct pci_dev *pdev)
 {
     struct pci_dev *primary = vga_default_device();
@@ -486,9 +496,12 @@ static int gcl_probe(struct pci_dev *pdev, const struct pci_device_id *id)
             goto failed;
         }
     }
+#ifndef GCL_HARDWARE
     if (profile(pdev) == 1 && !stage_test)
         rc = attach_lab(pdev);
-    else if (gcl_ga10x_chip(pdev->vendor, pdev->device, pdev->class))
+    else
+#endif
+    if (gcl_ga10x_chip(pdev->vendor, pdev->device, pdev->class))
         rc = device_create_file(&pdev->dev, &dev_attr_gcl_firmware);
     if (rc) {
         if (card && card->cold)
@@ -505,15 +518,19 @@ failed:
 
 static void gcl_remove(struct pci_dev *pdev)
 {
+#ifndef GCL_HARDWARE
     struct lab_device *ld = pci_get_drvdata(pdev);
+#endif
 
     if (profile(pdev) == 2 && gcl_ga10x_chip(pdev->vendor, pdev->device, pdev->class))
         device_remove_file(&pdev->dev, &dev_attr_gcl_firmware);
+#ifndef GCL_HARDWARE
     if (profile(pdev) == 1 && !stage_test && ld) {
         device_remove_file(&pdev->dev, &dev_attr_gcl_test);
         pci_set_drvdata(pdev, NULL);
         pci_iounmap(pdev, ld->page);
     }
+#endif
     device_remove_file(&pdev->dev, &dev_attr_gcl_info);
     if (boot_id || stage_test) {
         struct gcl_card *card = pci_get_drvdata(pdev);
@@ -542,6 +559,7 @@ static struct pci_driver gcl_driver = {
     .remove = gcl_remove,
 };
 
+#ifndef GCL_HARDWARE
 /* Fixture only. Both functions must be on the same virtual root bus.
  * The provider owns the entire VGA BAR and already mapped its last page.
  * No physical-profile GPU, caller-selected address or driver-private
@@ -589,6 +607,7 @@ out:
     return rc;
 }
 
+#endif
 // A one-shot metadata snapshot. No driver registration, device attribute,
 // PCI enable, reservation, BAR mapping or access to the owner's private data.
 static char observed[PAGE_SIZE] __aligned(PAGE_SIZE);
@@ -767,11 +786,13 @@ static int __init gcl_init(void)
     if (stage_channels > 32 || (stage_channels && !stage && !stage_test) ||
         (stage_test >= 6 && !stage_channels))
         return -EINVAL;
+#ifndef GCL_HARDWARE
     if (stage_test && (stage_test > 9 || !lab || observe || boot_id ||
                        bdf[0] || peer_bdf[0] || gcl_edu_peer_requested()))
         return -EINVAL;
     if (!lab && gcl_edu_peer_requested())
         return -EINVAL;
+#endif
     if (peer_bdf[0]) {
         if (lab || !bdf[0] || !strcmp(peer_bdf, bdf) || observe == boot_id)
             return -EINVAL;
@@ -814,6 +835,7 @@ static int __init gcl_init(void)
             pci_unregister_driver(&gcl_driver);
         return rc;
     }
+#ifndef GCL_HARDWARE
     if (rc || !lab || stage_test)
         return rc;
     rc = gcl_virtio_register();
@@ -824,19 +846,26 @@ static int __init gcl_init(void)
     }
     if (rc)
         pci_unregister_driver(&gcl_driver);
+#endif
     return rc;
 }
 static void __exit gcl_exit(void)
 {
     if (observe)
         return;
+#ifndef GCL_HARDWARE
     if (lab && !stage_test) {
         gcl_edu_unregister();
         gcl_virtio_unregister();
     }
+#endif
     pci_unregister_driver(&gcl_driver);
 }
 module_init(gcl_init);
 module_exit(gcl_exit);
 MODULE_LICENSE("GPL");
+#ifdef GCL_HARDWARE
+MODULE_DESCRIPTION("GPU Compute Lab native PCI hardware profile");
+#else
 MODULE_DESCRIPTION("GPU Compute Lab discovery, QEMU VGA and virtio GPU lab transport");
+#endif

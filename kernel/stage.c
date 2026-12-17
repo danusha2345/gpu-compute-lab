@@ -335,6 +335,12 @@ int gcl_stage_open(struct pci_dev *p, u32 fixture, u32 channels, struct gcl_stag
     *out = NULL;
     if (!s)
         return -ENOMEM;
+#ifdef GCL_HARDWARE
+    if (fixture) {
+        kfree(s);
+        return -EINVAL;
+    }
+#endif
     s->pci = p;
     s->fixture = fixture;
     mutex_init(&s->lock);

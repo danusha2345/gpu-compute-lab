@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Unpublished C56F/C7B5 drafts. One private coherent mapping per context.
-use super::{ce, expected_words};
+use super::ce;
 use crate::{
     gpfifo,
     nv_mmu::{self as mmu, Access::*, Aperture::Sys, PAGE},
@@ -25,6 +25,29 @@ const _: () = assert!(size_of::<Image>() == LEN);
 fn pattern(base: u64, slot: u32, word: usize) -> u64 {
     let key = ((base / PAGE) << 14) | (u64::from(slot) << 9) | word as u64;
     0x7142_31d5_0000_0000 ^ key.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(23)
+}
+
+// Independent of the packet builder. Both replay paths verify every word.
+pub(super) fn expected_words(src: u64, dst: u64, sem: u64, len: u32, tag: u32) -> [u32; ce::DWORDS] {
+    [
+        0x20018000,
+        0xc7b5,
+        0x20048100,
+        (src >> 32) as u32,
+        src as u32,
+        (dst >> 32) as u32,
+        dst as u32,
+        0x20018106,
+        len,
+        0x200180c0,
+        0x186,
+        0x20038090,
+        (sem >> 32) as u32,
+        sem as u32,
+        tag,
+        0x200180c0,
+        12,
+    ]
 }
 
 // Same VA in all spaces, disjoint backing. Every mapped leaf has a guard

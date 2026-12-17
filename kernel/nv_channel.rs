@@ -47,28 +47,7 @@ struct Chunk {
     words: usize,
 }
 
-// Independent of the packet builder. Both replay paths verify every word.
-fn expected_words(src: u64, dst: u64, sem: u64, len: u32, tag: u32) -> [u32; DWORDS] {
-    [
-        0x20018000,
-        0xc7b5,
-        0x20048100,
-        (src >> 32) as u32,
-        src as u32,
-        (dst >> 32) as u32,
-        dst as u32,
-        0x20018106,
-        len,
-        0x200180c0,
-        0x186,
-        0x20038090,
-        (sem >> 32) as u32,
-        sem as u32,
-        tag,
-        0x200180c0,
-        12,
-    ]
-}
+use stage::expected_words;
 
 impl Image<'_, '_> {
     fn cursors(&self) -> Result<(u32, u32)> {

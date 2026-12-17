@@ -1,6 +1,12 @@
 # External x86-64 module. Use rustc from PATH, not Kbuild's kernel Rust sysroot.
 obj-m := gcl_pci.o
+ifeq ($(GCL_HARDWARE),1)
+gcl_pci-y := bridge.o stage.o gcl_policy.o
+ccflags-y += -DGCL_HARDWARE
+gcl_rust_profile := --cfg gcl_hardware
+else
 gcl_pci-y := bridge.o stage.o virtio.o edu.o gcl_policy.o
+endif
 targets += gcl_policy.S policy-raw.s
 clean-files += gcl_policy.S policy-raw.s
 
@@ -13,7 +19,7 @@ endif
 GCL_RUSTC ?= rustc
 gcl_frame_flags := $(if $(filter y,$(CONFIG_FRAME_POINTER)),-C force-frame-pointers=yes)
 quiet_cmd_gclrs = RUST    $@
-      cmd_gclrs = $(GCL_RUSTC) --edition=2024 --target=x86_64-unknown-none --crate-type=lib \
+      cmd_gclrs = $(GCL_RUSTC) $(gcl_rust_profile) --edition=2024 --target=x86_64-unknown-none --crate-type=lib \
                   -C opt-level=2 -C panic=abort -C no-redzone=yes -C code-model=kernel -C jump-tables=no $(gcl_frame_flags) \
                   -C relocation-model=static --emit=asm -o $(obj)/policy-raw.s $< && \
                   (echo '\#include <asm/linkage.h>'; \

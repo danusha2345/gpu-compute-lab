@@ -5,7 +5,7 @@
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 die() { echo "STOP: $*" >&2; exit 1; }
-[[ $EUID == 0 && $# -ge 3 && $# -le 6 && $1 == --idle-greeter ]] || die 'expected --idle-greeter BDF SHA256 [(--boot-id | --stage | --channels N) [PEER]]'
+[[ $EUID == 0 && $# -ge 3 && $# -le 7 && $1 == --idle-greeter ]] || die 'expected --idle-greeter BDF SHA256 [--hardware] [(--boot-id | --stage | --channels N) [PEER]]'
 bdf=$2
 hash=$3
 peer=
@@ -16,6 +16,8 @@ read_id=0
 stage=0
 channels=0
 shift 3
+hardware=0
+if [[ ${1:-} == --hardware ]]; then hardware=1; shift; fi
 if (( $# )); then
     case $1 in
         --boot-id) read_id=1 ;;
@@ -39,6 +41,17 @@ if (( $# )); then
 fi
 cd "$(dirname "$0")/.."
 ko=target/native/gcl_pci.ko
+if (( hardware )); then
+    (( stage )) || die 'hardware audit requires --stage or --channels'
+    ko=target/native/hardware/gcl_pci.ko
+fi
+standalone() {
+    local m
+    for m in nvidia nvidia_modeset nvidia_drm nvidia_uvm nouveau gcl_direct; do
+        [[ ! -e /sys/module/$m ]] || die "unexpected resident module: $m"
+    done
+    echo "GCL_INDEPENDENT phase=$1 nvidia=0 nouveau=0 gcl_direct=0 sha256=$hash"
+}
 pci=/sys/bus/pci/devices
 nv=/sys/bus/pci/drivers/nvidia
 owner() {
@@ -58,6 +71,10 @@ verify_module() {
     if (( stage )); then
         local params
         params=$(modinfo -F parm "$ko") || die 'cannot inspect stage parameter'
+        if (( hardware )); then
+            [[ $(modinfo -F description "$ko") == 'GPU Compute Lab native PCI hardware profile' ]] || die 'wrong profile'
+            if grep -Eq '^(lab|stage_test|gsp_lab|boot_lab):' <<<"$params"; then die 'fixture parameters present'; fi
+        fi
         grep -q '^stage:' <<<"$params" || die 'stage mode unavailable'
         if (( channels )); then
             grep -q '^stage_channels:' <<<"$params" || die 'channel staging unavailable'
@@ -149,7 +166,14 @@ done
 for addr in "${targets[@]}"; do
     [[ ${sampled[$addr]:-no} == yes ]] || die "target not sampled: $addr"
 done
+if (( hardware )); then
+    (( ${#neighbors[@]} == 0 )) || die 'all NVIDIA devices must be included in this standalone test'
+    [[ -z $(modinfo -F depends "$ko") && ! -e /sys/module/nouveau && ! -e /sys/module/gcl_direct ]] ||
+        die 'expected standalone module with no driver dependencies'
+    modinfo nvidia >/dev/null || die 'NVIDIA module unavailable for restore'
+fi
 loaded=no
+restore_base=no
 removed=()
 released=()
 restore() {
@@ -158,6 +182,10 @@ restore() {
     trap '' INT TERM
     set +e
     if [[ $loaded == yes ]]; then rmmod gcl_pci || rc=1; fi
+    if [[ $restore_base == yes && ! -d /sys/module/nvidia ]]; then
+        modprobe nvidia || rc=1
+        udevadm settle --timeout=10 || rc=1
+    fi
     # A failed unbind can still have released the device. Only retry our
     # own attempted targets and never detach another driver's device.
     for addr in "${released[@]}"; do
@@ -205,6 +233,12 @@ for addr in "${targets[@]}"; do
     [[ $(owner "$pci/$addr") == none ]] || die "not released: $addr"
 done
 for addr in "${targets[@]}"; do [[ $(owner "$pci/$addr") == none ]] || die "target reclaimed: $addr"; done
+if (( hardware )); then
+    [[ $(</sys/module/nvidia/refcnt) == 0 ]] || die 'base module still busy'
+    restore_base=yes
+    rmmod nvidia
+    standalone before
+fi
 # Defer trapped signals until a successful insertion has been registered.
 interrupted=0
 trap 'interrupted=1' INT TERM
@@ -216,6 +250,7 @@ insmod "$ko" "${module_args[@]}"
 loaded=yes
 trap 'exit 130' INT TERM
 (( ! interrupted )) || exit 130
+if (( hardware )); then standalone bound; fi
 for neighbor in "${neighbors[@]}"; do [[ $(owner "$neighbor") == nvidia ]] || die 'unselected device changed'; done
 for addr in "${targets[@]}"; do
     dev=$pci/$addr
@@ -266,3 +301,4 @@ fi
 for addr in "${targets[@]}"; do
     echo "PASS bound pci=$addr owner=gcl_pci others_unchanged=${#neighbors[@]} compute=0"
 done
+if (( hardware )); then standalone verified; fi

@@ -1,21 +1,38 @@
 //! Freestanding PCI admission and resource policy shared with host tests.
 #![cfg_attr(not(test), no_std)]
 
+#[cfg(not(gcl_hardware))]
 mod bootstrap;
+#[cfg(not(gcl_hardware))]
 mod edu;
+#[cfg(gcl_hardware)]
+mod ce;
+#[cfg(gcl_hardware)]
+mod channel_stage;
+#[cfg(not(gcl_hardware))]
+use queue::channel::stage as channel_stage;
 mod ga102_sec2;
 pub mod ga10x;
 mod gpfifo;
+// The hardware profile currently uses only the host side of startup.
+#[cfg_attr(gcl_hardware, allow(dead_code))]
 mod gsp;
 mod nv_mmu;
+#[cfg(not(gcl_hardware))]
 mod nv_space;
 #[cfg_attr(not(test), allow(dead_code))]
 mod peer;
+#[cfg(not(gcl_hardware))]
 mod queue;
+#[cfg(not(gcl_hardware))]
 mod trace;
+#[cfg(not(gcl_hardware))]
 mod upload;
+#[cfg(not(gcl_hardware))]
 mod virtio_wire;
+#[cfg_attr(gcl_hardware, allow(dead_code))]
 mod vram;
+#[cfg(not(gcl_hardware))]
 mod vram_lab;
 
 const VGA: u32 = 0x0300;
@@ -35,6 +52,7 @@ pub extern "C" fn gcl_profile(
         return 0;
     }
     match (vendor, device, lab, selected) {
+        #[cfg(not(gcl_hardware))]
         (0x1234, 0x1111, true, false) => 1,
         (0x10de | 0x1002 | 0x8086, _, false, true) => 2,
         _ => 0,
@@ -50,6 +68,7 @@ pub extern "C" fn gcl_bar_bit(index: u32, start: u64, bytes: u64, memory: bool) 
     1 << index
 }
 
+#[cfg(not(gcl_hardware))]
 // QEMU standard VGA only. The driver owns exactly one page at the end of
 // the emulated framebuffer and cannot take an arbitrary offset from userspace.
 #[unsafe(no_mangle)]
@@ -65,10 +84,12 @@ pub extern "C" fn gcl_lab_offset(profile: u32, mask: u32, bytes: u64, id: u16) -
     bytes - 4096
 }
 
+#[cfg(not(gcl_hardware))]
 fn gcl_pattern(seed: u32, index: u32) -> u32 {
     index.wrapping_mul(0x9e37_79b9).rotate_left(7) ^ seed
 }
 
+#[cfg(not(gcl_hardware))]
 trait Aperture {
     fn load(&mut self, i: u32) -> u32;
     fn store(&mut self, i: u32, value: u32);
@@ -76,6 +97,7 @@ trait Aperture {
 
 // Each posted device write is followed by a read. Always attempt restoration,
 // even when the first comparison fails. Return the number of verified words.
+#[cfg(not(gcl_hardware))]
 fn transaction(page: &mut impl Aperture, seed: u32) -> u32 {
     for i in 0..1024 {
         let original = page.load(i);
@@ -93,7 +115,7 @@ fn transaction(page: &mut impl Aperture, seed: u32) -> u32 {
     1024
 }
 
-#[cfg(not(test))]
+#[cfg(all(not(test), not(gcl_hardware)))]
 mod mmio {
     use super::*;
     use core::ffi::c_void;

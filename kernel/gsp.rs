@@ -4,6 +4,7 @@
 mod cold;
 #[path = "gsp_static.rs"]
 mod info;
+#[cfg(not(gcl_hardware))]
 #[path = "gsp_lab.rs"]
 mod lab;
 #[path = "gsp_libos.rs"]

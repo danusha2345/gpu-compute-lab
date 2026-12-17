@@ -97,7 +97,7 @@ pub extern "C" fn gcl_ga10x_link_channels(
     bases: &[u64; 32],
     count: u32,
 ) -> i32 {
-    const N: usize = crate::queue::channel::stage::PAGES;
+    const N: usize = crate::channel_stage::PAGES;
     const _: () = assert!(PAGES + STAGING + LIBOS + 32 * N < SET / 2);
     if count == 0 || count > 32 || check(w, staging, libos, mask, metadata).is_none() {
         return -22;

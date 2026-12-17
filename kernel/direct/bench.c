@@ -222,18 +222,25 @@ static int measure(struct lane *lanes, enum operation op, const struct sweep *s)
 	struct gcl_gpu *g = lanes[0].gpu;
 	struct gcl_gpu *other = op == LOCAL ? g : lanes[1].gpu;
 	struct device *d = &g->pci->dev;
-	u32 n = op == DUPLEX ? 2 : 1, i, run, gen, width, rgen, rwidth;
+	/* During preparation only, keep the remote CE busy on private VRAM.
+	 * Drain both channels, then time exactly one for PUSH and PULL. */
+	static const struct sweep local = { SZ_1M, 64, SZ_1M };
+	bool assist = op == PUSH || op == PULL;
+	const struct sweep *work[] = { s, assist ? &local : s };
+	u32 allocated = op == LOCAL ? 1 : 2;
+	u32 n = allocated, i, run = 0, gen, width, rgen, rwidth;
 	u64 t0, elapsed, begin;
 	u32 warm = 0, sample = 0;
 	int ret;
 
 	ret = setup(&lanes[0], other, op, s);
 	if (!ret && n == 2)
-		ret = setup(&lanes[1], g, op, s);
+		ret = setup(&lanes[1], assist ? other : g,
+			    assist ? LOCAL : op, work[1]);
 	begin = ktime_get_ns();
 	for (run = 0; sample < TRIALS && !ret; run++) {
 		for (i = 0; i < n; i++) {
-			ret = prepare(&lanes[i], s);
+			ret = prepare(&lanes[i], work[i]);
 			if (ret)
 				goto done;
 		}
@@ -255,7 +262,7 @@ static int measure(struct lane *lanes, enum operation op, const struct sweep *s)
 			goto done;
 		}
 		for (i = 0; i < n; i++) {
-			ret = gcl_drain(&lanes[i].queue) ?: stamps(&lanes[i], s);
+			ret = gcl_drain(&lanes[i].queue) ?: stamps(&lanes[i], work[i]);
 			if (ret)
 				goto done;
 		}
@@ -263,8 +270,10 @@ static int measure(struct lane *lanes, enum operation op, const struct sweep *s)
 			u64 dt = ktime_get_ns() - begin;
 			if (run + 1 >= 2 && dt >= WARM_NS) {
 				warm = run + 1;
-				dev_info(d, "GCL PREP op=%s bytes=%u rounds=%u ns=%llu gen=%u width=%u remote_gen=%u remote_width=%u\n",
-					 names[op], s->bytes, warm, dt, gen, width, rgen, rwidth);
+				if (assist)
+					n = 1;
+				dev_info(d, "GCL PREP op=%s bytes=%u rounds=%u ns=%llu assist=%u gen=%u width=%u remote_gen=%u remote_width=%u\n",
+					 names[op], s->bytes, warm, dt, assist, gen, width, rgen, rwidth);
 			} else if (run + 1 >= WARM_LIMIT) {
 				ret = -ETIMEDOUT;
 				goto done;
@@ -278,20 +287,21 @@ static int measure(struct lane *lanes, enum operation op, const struct sweep *s)
 		sample++;
 	}
 done:
+	n = allocated;
 	if (ret) {
 		dev_err(d, "GCL bench op=%s bytes=%u round=%u rc=%d\n", names[op], s->bytes, run, ret);
 		for (i = 0; i < n; i++)
 			gcl_queue_close(&lanes[i].queue);
 	}
 	for (i = 0; i < n; i++) {
-		int rc = finish(&lanes[i], s, !ret);
+		int rc = finish(&lanes[i], work[i], !ret);
 		if (!ret)
 			ret = rc;
 	}
 	if (!ret)
-		dev_info(d, "GCL VERIFIED op=%s provider=%s bytes=%u checked=%lu warm=%u revoked=%d rc=0\n",
-			 names[op], pci_name(other->pci), s->bytes, 2 * n * (s->extent + 2 * PAGE_SIZE),
-			 warm, op != LOCAL);
+		dev_info(d, "GCL VERIFIED op=%s provider=%s bytes=%u checked=%lu helper=%lu warm=%u revoked=%d rc=0\n",
+			 names[op], pci_name(other->pci), s->bytes, (op == DUPLEX ? 4 : 2) * (s->extent + 2 * PAGE_SIZE),
+			 assist ? 2 * (local.extent + 2 * PAGE_SIZE) : 0UL, warm, op != LOCAL);
 	return ret;
 }
 

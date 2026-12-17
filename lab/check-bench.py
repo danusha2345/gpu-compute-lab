@@ -20,6 +20,7 @@ direct = runpy.run_path(str(Path(__file__).with_name("check-direct.py")))
 require = direct["require"]
 BDF = direct["BDF"]
 SHORT_WARM = "ec85f336daac93f3f70d508407f0a3157238f04377df76232294966cb3e0ae05"
+SINGLE_WARM = "75b238fd39613fad60827cc172c83e6cac2ac7e45b57b988d0fed9df697fe2bc"
 SIZES = (4096, 131072, 1048576, 8388608)
 REQUIRED = {(op, size) for op in ("LOCAL", "PUSH", "PULL") for size in SIZES}
 DUPLEX = ("DUPLEX", SIZES[-1])
@@ -58,13 +59,17 @@ def read_rates(kernel, digest, cards):
     groups = {}
     tags = defaultdict(set)
     links = set()
+    paired = digest not in (SHORT_WARM, SINGLE_WARM)
     position, previous = 0, None
     while trace.rows and trace.rows[0][2].startswith(("PREP", "RATE")):
         warm = 2
         if digest != SHORT_WARM:
-            kind, length, rounds, duration = trace.take(
+            prep = r"assist=([01]) " if paired else ""
+            kind, length, rounds, duration, *helper = trace.take(
                 initiator, r"PREP op=(LOCAL|PUSH|PULL|DUPLEX) bytes=(\d+) rounds=(\d+) ns=(\d+) "
-                           r"gen=\d+ width=\d+ remote_gen=\d+ remote_width=\d+")
+                           rf"{prep}gen=\d+ width=\d+ remote_gen=\d+ remote_width=\d+")
+            if paired:
+                require(helper == [str(int(kind in ("PUSH", "PULL")))], "wrong helper queue state")
             warm = int(rounds)
             require(2 <= warm <= 4096 and int(duration) >= 500_000_000, "incomplete preconditioning")
         rates = []
@@ -86,8 +91,8 @@ def read_rates(kernel, digest, cards):
             position = (position + step) % 1024
             require(int(get) == position, "unexpected GPFIFO index")
             if previous is not None:
-                require(int(tag,16) == previous + 2 * step, "unexpected completion sequence")
-            previous = int(tag,16)
+                require(int(tag, 16) == previous + 2 * step, "unexpected completion sequence")
+            previous = int(tag, 16)
             if sample == 0:
                 if digest != SHORT_WARM:
                     require((kind, int(length)) == (op, size), "preconditioning mismatch")
@@ -100,9 +105,11 @@ def read_rates(kernel, digest, cards):
                 links.add(f"Gen{gen}x{width}/Gen{rgen}x{rwidth}")
             # One byte/ns equals one decimal GB/s. Warmup traffic is excluded.
             rates.append(size * reps * (2 if op == "DUPLEX" else 1) / ns)
+        aux = 2 * (1048576 + 8192) if op in ("PUSH", "PULL") else 0
+        extra = f"helper={aux} " if paired else ""
         checked, = trace.take(
             initiator, rf"VERIFIED op={op} provider={re.escape(provider)} bytes={size} "
-                       rf"checked=(\d+) warm={warm} revoked={int(op != 'LOCAL')} rc=0")
+                       rf"checked=(\d+) {extra}warm={warm} revoked={int(op != 'LOCAL')} rc=0")
         require(int(checked) == (4 if op == "DUPLEX" else 2) * (SWEEPS[size][1] + 8192), f"{op} insufficient readback")
         groups[op, size] = rates
     require((REQUIRED | {DUPLEX}) == groups.keys(), f"missing benchmarks {sorted(REQUIRED - groups.keys())}")
@@ -149,6 +156,12 @@ def self_test(output, kernel):
     rows = [s for s in kernel.splitlines() if "GCL RATE " in s]
     tag = re.search(r"\btag=\w+", rows[0])[0]
     reject(check, kernel.replace(rows[1], re.sub(r"\btag=\w+", tag, rows[1]), 1))
+    if digest != SHORT_WARM:
+        reject(check, re.sub(r"rounds=\d+", "rounds=1", kernel, count=1))
+        reject(check, re.sub(r"(GCL PREP .*? ns=)\d+", r"\g<1>1", kernel, count=1))
+    if digest not in (SHORT_WARM, SINGLE_WARM):
+        reject(check, kernel.replace("assist=1", "assist=0", 1))
+        reject(check, kernel.replace("helper=2113536", "helper=0", 1))
     return count
 
 

@@ -33,6 +33,10 @@ enum Mode {
     Scheduled,
     Copy,
     Roundtrip,
+    Burst2,
+    Burst16,
+    Burst1040,
+    BurstError,
     BadReadback,
     EnableDenied,
     DisableDenied,
@@ -100,17 +104,27 @@ enum Mode {
 }
 
 impl Mode {
-    fn scheduled(self) -> bool {
+    fn roundtrip(self) -> bool {
         matches!(
             self,
-            Self::Scheduled
-                | Self::Copy
-                | Self::Roundtrip
+            Self::Roundtrip
+                | Self::Burst2
+                | Self::Burst16
+                | Self::Burst1040
+                | Self::BurstError
                 | Self::BadReadback
-                | Self::EnableDenied
-                | Self::DisableDenied
-                | Self::ProbeTimeout
         )
+    }
+    fn scheduled(self) -> bool {
+        self.roundtrip()
+            || matches!(
+                self,
+                Self::Scheduled
+                    | Self::Copy
+                    | Self::EnableDenied
+                    | Self::DisableDenied
+                    | Self::ProbeTimeout
+            )
     }
     fn pdb(self) -> u32 {
         // The populated directory must replace the empty root in both
@@ -153,6 +167,7 @@ impl Mode {
                 | Self::EnableDenied
                 | Self::DisableDenied
                 | Self::ProbeTimeout
+                | Self::BurstError
                 | Self::ChShortFree
         )
     }
@@ -198,7 +213,8 @@ struct Peer {
     seq: Cell<u32>,
     syncs: RefCell<Vec<u32>>,
     access: Cell<u32>,
-    probe: Cell<Option<bool>>,
+    // None before ce_run, then the number of completed jobs.
+    probe: Cell<Option<u32>>,
     data: Cell<u32>,
     memory: RefCell<Vec<u8>>,
 }
@@ -327,7 +343,7 @@ impl Peer {
                     let last = match self.mode {
                         Mode::Bind => 13,
                         Mode::Obj | Mode::Mapped => 15,
-                        Mode::Scheduled | Mode::Copy | Mode::Roundtrip | Mode::BadReadback => 17,
+                        mode if mode.scheduled() && !mode.retained() => 17,
                         _ => 12,
                     };
                     assert_eq!((put, function, reply.len()), (last, 10, 16));
@@ -396,7 +412,7 @@ impl Peer {
                     _ => panic!("unexpected child RPC"),
                 }
             } else if function == 76 && get(&reply, 8) == 0x801813 {
-                if matches!(self.mode, Mode::Roundtrip | Mode::BadReadback) {
+                if self.mode.roundtrip() {
                     assert_eq!(self.data.get(), 1);
                 }
                 assert_eq!(get(&reply, 24), self.mode.pdb());
@@ -491,42 +507,51 @@ fn get(image: &[u8], off: usize) -> u32 {
 
 impl Port for &Peer {
     fn ce_data(&mut self, vram: u64) -> i32 {
-        assert!(matches!(self.mode, Mode::Roundtrip | Mode::BadReadback));
+        assert!(self.mode.roundtrip());
         assert_eq!(vram, 0x102000);
         assert_eq!(self.seq.get(), 4);
         assert_eq!(self.data.replace(1), 0);
         0
     }
     fn ce_restore(&mut self) -> i32 {
+        assert!(self.mode.roundtrip() && !self.mode.retained());
         assert_eq!(self.seq.get(), 16);
         assert_eq!(self.access.get(), 19);
         assert_eq!(self.data.replace(2), 1);
-        assert_eq!(self.probe.get(), Some(true));
+        assert!(self.probe.get().is_some_and(|completed| completed > 0));
         if self.mode == Mode::BadReadback {
             BAD
         } else {
             0
         }
     }
-    fn ce_run(&mut self, runlist: u32, copy: bool) -> i32 {
+    fn ce_run(&mut self, runlist: u32, jobs: u32) -> i32 {
         assert!(self.mode.scheduled() && self.mode != Mode::EnableDenied);
         assert_eq!(runlist, 3);
-        assert_eq!(
-            copy,
-            matches!(
-                self.mode,
-                Mode::Copy | Mode::ProbeTimeout | Mode::Roundtrip | Mode::BadReadback
-            )
-        );
-        assert_eq!(self.probe.replace(Some(copy)), None);
+        let expected = match self.mode {
+            Mode::Scheduled | Mode::DisableDenied => 0,
+            Mode::Copy | Mode::ProbeTimeout | Mode::Roundtrip | Mode::BadReadback => 1,
+            Mode::Burst2 => 2,
+            Mode::Burst16 | Mode::BurstError => 16,
+            Mode::Burst1040 => 1040,
+            _ => panic!("unexpected CE probe"),
+        };
+        assert_eq!(jobs, expected);
+        assert_eq!(self.data.get(), u32::from(self.mode.roundtrip()));
+        assert_eq!(self.probe.replace(Some(0)), None);
         assert_eq!(self.seq.get(), 13); // INIT_DONE, GET, then 11 RM replies.
         assert_eq!(self.access.get(), 19);
         assert_eq!(self.memory.borrow()[7], 0xc5);
         if self.mode == Mode::ProbeTimeout {
-            TIMEOUT
-        } else {
-            0
+            return TIMEOUT;
         }
+        for job in 0..jobs {
+            if self.mode == Mode::BurstError && job == 8 {
+                return IO;
+            }
+            self.probe.set(Some(job + 1));
+        }
+        0
     }
     fn channel_ready(&mut self, method: &mut u64) -> i32 {
         assert!(self.mode.channel());
@@ -634,6 +659,9 @@ impl Port for &Peer {
                     Mode::Scheduled | Mode::EnableDenied | Mode::DisableDenied => 9,
                     Mode::Copy | Mode::ProbeTimeout => 10,
                     Mode::Roundtrip | Mode::BadReadback => 11,
+                    Mode::Burst2 => 12,
+                    Mode::Burst16 | Mode::BurstError => 13,
+                    Mode::Burst1040 => 14,
                     m if m.channel() => 5,
                     Mode::Context | Mode::ContextBad | Mode::ContextNoMem => 4,
                     Mode::PrRead => 2,
@@ -656,13 +684,9 @@ impl Port for &Peer {
     }
     fn vm_record(&self, t: &vm::Trace) {
         let schedule = match self.mode {
-            Mode::Scheduled
-            | Mode::Copy
-            | Mode::Roundtrip
-            | Mode::BadReadback
-            | Mode::ProbeTimeout => [1, 26, 1, 26],
             Mode::EnableDenied => [0, 26, 0, 0],
             Mode::DisableDenied => [1, 26, 0, 26],
+            mode if mode.scheduled() => [1, 26, 1, 26],
             _ => [0; 4],
         };
         assert_eq!(t[57..61], schedule);
@@ -686,10 +710,14 @@ impl Port for &Peer {
                     // A timed-out copy still has to request STOP, but its
                     // successful STOP alone cannot release either object.
                     assert_eq!(t[51..57], [1, 28, 1, 40, 0, 0]);
-                    let (status, rc) = if mode == Mode::ProbeTimeout {
-                        (0, TIMEOUT)
-                    } else {
-                        (0x40, -121)
+                    let (status, rc) = match mode {
+                        Mode::ProbeTimeout => (0, TIMEOUT),
+                        Mode::BurstError => {
+                            assert_eq!(self.probe.get(), Some(8));
+                            assert_eq!(self.data.get(), 1); // No restore after partial DMA.
+                            (0, IO)
+                        }
+                        _ => (0x40, -121),
                     };
                     assert_eq!(t[6..8], [0, status]);
                     assert_eq!([t[12], t[20], t[41]], [rc as u32; 3]);
@@ -700,7 +728,7 @@ impl Port for &Peer {
                     Mode::ObjBusy => 18,
                     Mode::EnableDenied => 19,
                     Mode::DisableDenied => 20,
-                    Mode::ProbeTimeout => 21,
+                    Mode::ProbeTimeout | Mode::BurstError => 21,
                     _ => 14 + alloc,
                 };
                 (fail, 0x1f, 0x1f, 2)
@@ -720,17 +748,17 @@ impl Port for &Peer {
             | Mode::Mapped
             | Mode::Scheduled
             | Mode::Copy
+            | Mode::Burst2
+            | Mode::Burst16
+            | Mode::Burst1040
             | Mode::Roundtrip => {
                 match self.mode {
                     mode if mode == Mode::Context || mode.channel() => {
                         if self.mode.channel() {
                             assert_eq!(t[37..43], [1, 1, 392, 16, 0, 0]);
                             let expected = match self.mode {
-                                Mode::Obj
-                                | Mode::Mapped
-                                | Mode::Scheduled
-                                | Mode::Copy
-                                | Mode::Roundtrip => [1, 28, 1, 40, 1, 16],
+                                Mode::Obj | Mode::Mapped => [1, 28, 1, 40, 1, 16],
+                                mode if mode.scheduled() => [1, 28, 1, 40, 1, 16],
                                 Mode::Bind => [1, 28, 0, 0, 0, 0],
                                 _ => [0; 6],
                             };
@@ -745,7 +773,7 @@ impl Port for &Peer {
                 }
                 assert_eq!(t[13..17], [1, 2, 3, 4096]);
                 let free = ((ARGS[6] - (1 << 20)) / 4096) as u32;
-                let n = if self.mode == Mode::Roundtrip {
+                let n = if self.mode.roundtrip() {
                     assert_eq!(self.data.get(), 2);
                     3
                 } else {
@@ -1009,6 +1037,26 @@ fn vm_lifetime_across_get_and_unload() {
         assert_eq!(r[13..15], [tx, tx]);
         assert_eq!(ops.iter().filter(|&&op| op == 2).count() as u32, tx - 2);
     }
+}
+
+#[test]
+fn vram_series_share_one_schedule_and_one_lease() {
+    for mode in [Mode::Burst2, Mode::Burst16, Mode::Burst1040] {
+        let (r, _, ops) = exercise(mode, 0);
+        assert_eq!(r[4..7], [1, 1, 1]);
+        assert_eq!(r[11..15], [23, 22, 23, 23]);
+        assert_eq!(ops.iter().filter(|&&op| op == 2).count(), 21);
+    }
+}
+
+#[test]
+fn partial_vram_series_disables_then_unloads_without_restore_or_free() {
+    let (r, _, ops) = exercise(Mode::BurstError, IO);
+    assert_eq!(r[4..7], [1, 1, 1]);
+    // STOP is the final RM request. The only remaining RPC is UNLOAD.
+    assert_eq!(r[11..15], [16, 15, 16, 16]);
+    assert_eq!(r[17], UNLOAD);
+    assert_eq!(ops.iter().filter(|&&op| op == 2).count(), 14);
 }
 
 #[test]

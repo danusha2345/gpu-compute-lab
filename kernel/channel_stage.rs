@@ -10,6 +10,10 @@ use crate::{
         PAGE,
     },
 };
+#[cfg(any(test, gcl_hardware))]
+#[path = "ce_stream.rs"]
+mod stream;
+
 const WORDS: usize = 512;
 pub(crate) const PAGES: usize = 11;
 const LEN: usize = PAGES * PAGE as usize;
@@ -121,7 +125,7 @@ fn build(m: &mut Image, probe: &Probe) -> Option<()> {
 }
 
 // Scan every word for extra mappings. Never follow a pointer from a PTE.
-fn verify(m: &Image, probe: &Probe, complete: bool) -> Option<()> {
+fn verify_tables(m: &Image, probe: &Probe) -> Option<()> {
     let base = probe.base;
     for (level, page) in m[..4].iter().enumerate() {
         let mut count = 0;
@@ -161,6 +165,11 @@ fn verify(m: &Image, probe: &Probe, complete: bool) -> Option<()> {
             return None;
         }
     }
+    Some(())
+}
+
+fn verify(m: &Image, probe: &Probe, complete: bool) -> Option<()> {
+    verify_tables(m, probe)?;
     let src = VA + 7 * PAGE;
     let dst = VA + 9 * PAGE;
     let release = VA + 5 * PAGE;
@@ -263,23 +272,27 @@ pub unsafe extern "C" fn gcl_ce_image(
     {
         return -22;
     }
-    // Bit 63 distinguishes live data from drafts. The 35-bit page and
-    // 32-bit tag cannot fit in a single key. Two shifts prevent a change
-    // of DMA base from cancelling a change of tag in both adjacent words.
-    let key = (1 << 63) | ((dma / PAGE) << 9);
-    let probe = Probe {
-        base: dma,
-        tag,
-        vram,
-        seeds: [key ^ (u64::from(tag) << 31), key ^ (u64::from(tag) << 9)],
-    };
+    let probe = live_probe(dma, tag, vram);
     // SAFETY: the caller has synchronized the entire image for CPU access.
     unsafe { image(cpu, len, mask, mode, &probe) }
 }
 
-unsafe fn image(mem: *mut u8, len: usize, mask: u64, mode: u32, probe: &Probe) -> i32 {
-    let dma = probe.base;
-    if mem.is_null()
+#[cfg(any(test, gcl_hardware))]
+fn live_probe(dma: u64, tag: u32, vram: u64) -> Probe {
+    // Bit 63 distinguishes live data from drafts. The 35-bit page and
+    // 32-bit tag cannot fit in a single key. Two shifts prevent a change
+    // of DMA base from cancelling a change of tag in both adjacent words.
+    let key = (1 << 63) | ((dma / PAGE) << 9);
+    Probe {
+        base: dma,
+        tag,
+        vram,
+        seeds: [key ^ (u64::from(tag) << 31), key ^ (u64::from(tag) << 9)],
+    }
+}
+
+fn invalid_mapping(mem: *mut u8, len: usize, mask: u64, dma: u64) -> bool {
+    mem.is_null()
         || !mem.cast::<Image>().is_aligned()
         || len != LEN
         || mem.addr().checked_add(LEN).is_none()
@@ -288,7 +301,10 @@ unsafe fn image(mem: *mut u8, len: usize, mask: u64, mode: u32, probe: &Probe) -
         || mask >= 1 << 47
         || mask & (mask + 1) != 0
         || dma.checked_add(LEN as u64 - 1).is_none_or(|end| end > mask)
-    {
+}
+
+unsafe fn image(mem: *mut u8, len: usize, mask: u64, mode: u32, probe: &Probe) -> i32 {
+    if invalid_mapping(mem, len, mask, probe.base) {
         return -22;
     }
     // SAFETY: the unique reference ends before the read-only verification.

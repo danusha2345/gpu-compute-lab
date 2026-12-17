@@ -7,8 +7,10 @@ use crate::mmu_root::{ENTRIES, FLAGS};
 
 const CREATE: [Op; 5] = [Client, Device, Subdevice, Va, Set];
 const RELEASE: [Op; 5] = [Unset, FreeVa, FreeSubdevice, FreeDevice, FreeClient];
+const FIRST_DATA_MODE: u64 = 11;
+const LAST_MODE: u64 = 14;
 // C gcl_live.vm: [20] is placement status, [21..24] are free page
-// counts before/both pinned/after release, [24] counts rejected frees.
+// counts before/while pinned/after release, [24] counts rejected frees.
 // 37..43: ALLOC and FREE confirmed, response lengths, channel status,
 // and unresolved ownership. The last flag vetoes restore and parent FREE.
 // 51..57: successful BIND, child ALLOC and child FREE plus reply lengths.
@@ -75,7 +77,7 @@ impl<P: Port> Bus<'_, P> {
                     EngineOp::Free => {
                         let ready = match tx.root[2] {
                             7 | 8 => seq == 13,
-                            9..=11 => seq == 15 && tx.trace[59] == 1,
+                            9..=LAST_MODE => seq == 15 && tx.trace[59] == 1,
                             _ => false,
                         };
                         ready && tx.trace[53] == 1 && tx.trace[55] == 0
@@ -92,11 +94,11 @@ impl<P: Port> Bus<'_, P> {
                 method,
             } => {
                 let valid = match (tx.root[2], free) {
-                    (5..=11, false) => seq == 10,
+                    (5..=LAST_MODE, false) => seq == 10,
                     (5, true) => seq == 11,
                     (6, true) => seq == 12 && tx.trace[51] == 1,
                     (7 | 8, true) => seq == 14 && tx.trace[55] == 1,
-                    (9..=11, true) => seq == 16 && tx.trace[55] == 1 && tx.trace[59] == 1,
+                    (9..=LAST_MODE, true) => seq == 16 && tx.trace[55] == 1 && tx.trace[59] == 1,
                     _ => false,
                 };
                 if !valid
@@ -307,6 +309,16 @@ impl<P: Port> Bus<'_, P> {
             tx.trace[41] = BAD as u32;
             return Finish::Reclaim(Err(BAD));
         }
+        // The entire series runs inside one ce_run callback with the same
+        // pinned pages. Increasing its length never adds another RM request.
+        let jobs = match tx.root[2] {
+            5..=9 => 0,
+            10 | 11 => 1,
+            12 => 2,
+            13 => 16,
+            14 => 1040,
+            _ => return Finish::Reclaim(Err(BAD)),
+        };
         tx.trace[42] = 1;
         let alloc = Channel {
             free: false,
@@ -331,7 +343,7 @@ impl<P: Port> Bus<'_, P> {
                 Engine(EngineOp::Free),
                 free,
             ],
-            9..=11 => &[
+            9..=LAST_MODE => &[
                 alloc,
                 Engine(EngineOp::Bind),
                 Engine(EngineOp::Create),
@@ -360,7 +372,7 @@ impl<P: Port> Bus<'_, P> {
                 return Finish::Retire(e);
             }
             if matches!(op, Engine(EngineOp::Enable)) {
-                probe = status(self.port.ce_run(tx.trace[15], tx.root[2] >= 10));
+                probe = status(self.port.ce_run(tx.trace[15], jobs));
             } else if matches!(op, Engine(EngineOp::Disable))
                 && let Err(e) = probe
             {
@@ -371,7 +383,7 @@ impl<P: Port> Bus<'_, P> {
         }
 
         tx.trace[42] = 0;
-        if tx.root[2] == 11
+        if tx.root[2] >= FIRST_DATA_MODE
             && let Err(e) = status(self.port.ce_restore())
         {
             tx.trace[0] = 22;
@@ -394,7 +406,7 @@ impl<P: Port> Bus<'_, P> {
         if root == [0; 3] {
             return Ok(());
         } // Step 5 does not request a VM.
-        if root[2] > 11
+        if root[2] > LAST_MODE
             || root[1] != u64::from(ENTRIES)
             || root[0] == 0
             || !root[0].is_multiple_of(4096)
@@ -459,7 +471,7 @@ impl<P: Port> Bus<'_, P> {
                     Finish::Reclaim(rc)
                 }
             };
-            let placement = if root[2] == 11 {
+            let placement = if root[2] >= FIRST_DATA_MODE {
                 crate::ce_vram::with_data(device, epoch, epoch, cutoff, ranges, |a, b, c| {
                     probe(a, b, Some(c))
                 })
@@ -536,7 +548,7 @@ impl<P: Port> Bus<'_, P> {
                 let target = match root[2] {
                     2 => Target::Read,
                     3 => Target::Patterns,
-                    4..=11 => Target::Context {
+                    4..=LAST_MODE => Target::Context {
                         root: root[0],
                         methods: tx.trace[16],
                     },

@@ -64,8 +64,8 @@ pub(super) trait Port {
     fn ce_restore(&mut self) -> i32 {
         -95
     }
-    // Single visit after confirmed SCHEDULE, before STOP. No arbitrary doorbells.
-    fn ce_run(&mut self, _runlist: u32, _copy: bool) -> i32 {
+    // One visit per scheduled channel, before STOP. Zero jobs checks idle.
+    fn ce_run(&mut self, _runlist: u32, _jobs: u32) -> i32 {
         -95
     }
     fn pramin_open(&mut self, _pages: [u64; 2], _write: bool, _methods: u32) -> i32 {
@@ -734,7 +734,7 @@ mod pci {
         fn gcl_vm_record(port: *mut c_void, words: *const u32);
         fn gcl_ce_data(port: *mut c_void, vram: u64) -> i32;
         fn gcl_ce_restore(port: *mut c_void) -> i32;
-        fn gcl_ce_run(port: *mut c_void, runlist: u32, copy: u32) -> i32;
+        fn gcl_ce_run(port: *mut c_void, runlist: u32, jobs: u32) -> i32;
         fn gcl_ce_ready(port: *mut c_void, method: *mut u64) -> i32;
         fn gcl_pramin_open(port: *mut c_void, a: u64, b: u64, write: u32, methods: u32) -> i32;
         fn gcl_pramin_io(port: *mut c_void, op: u32, slot: u32, data: *mut u8) -> i32;
@@ -770,8 +770,8 @@ mod pci {
         fn ce_restore(&mut self) -> i32 {
             unsafe { gcl_ce_restore(self.0) }
         }
-        fn ce_run(&mut self, runlist: u32, copy: bool) -> i32 {
-            unsafe { gcl_ce_run(self.0, runlist, u32::from(copy)) }
+        fn ce_run(&mut self, runlist: u32, jobs: u32) -> i32 {
+            unsafe { gcl_ce_run(self.0, runlist, jobs) }
         }
         fn vm_record(&self, words: &vm::Trace) {
             unsafe { gcl_vm_record(self.0, words.as_ptr()) }

@@ -11,6 +11,8 @@ Step 11 allocates and frees the channel without binding or scheduling it.
 Steps 12 and 13 bind the CE engine and optionally allocate and free its object.
 Steps 14..16 map the CE image, schedule an idle channel and verify a 4 KiB copy.
 Step 17 requires two fenced transfers, readback and restoration of 4 KiB.
+Steps 18..20 verify reuse, variable byte counts and two GPFIFO wraps,
+including the measured wait time within the total stream duration.
 """
 import argparse
 import hashlib
@@ -38,7 +40,8 @@ SERVICE_BAD = re.compile(r"^(?:STOP:|FAIL(?:ED)?\b|ERROR\b|WARNING:)|"
 OP_EVENTS = (
     (7, "GCL_CE_INFO"), (7, "GCL_CE_VRAM"), (8, "GCL_PRAMIN"),
     (10, "GCL_CE_CONTEXT"), (11, "GCL_CE_CHANNEL"), (12, "GCL_CE_BIND"),
-    (14, "GCL_CE_IMAGE"), (17, "GCL_CE_TRANSFER"), (6, "GCL_ROOT_ACK"), (6, "GCL_VM"),
+    (14, "GCL_CE_IMAGE"), (17, "GCL_CE_TRANSFER"), (18, "GCL_CE_STREAM"),
+    (6, "GCL_ROOT_ACK"), (6, "GCL_VM"),
 )
 OP_RECORD = re.compile(r"\b(?:" + "|".join(tag for _, tag in OP_EVENTS) + r")\b")
 
@@ -129,7 +132,7 @@ def engine_report(row, addr, report):
     channels, _, rom, falcon = report
     require(channels and falcon, f"{addr} engine run without channels or Falcon images")
     _, _, stride = falcon
-    step = int(field(row, "step", "[1-9]|1[0-7]"))
+    step = int(field(row, "step", "[1-9]|1[0-9]|20"))
     frts = int(step >= 3)
     imem = int(field(rom, "imem", r"\d+"))
     sizes = [("gsp_imem", imem), ("gsp_dmem", stride - imem)]
@@ -155,6 +158,24 @@ def validate_ce(row):
     require(count <= 10 and engine < 10 and runlist <= 255 and methods <= 65536,
             "out-of-range CE discovery")
     return engine, methods
+
+
+def validate_stream(row, step):
+    # Each job advances the 512-entry GPFIFO once and checks a full page,
+    # including bytes outside the requested payload.
+    jobs, payload, minimum = {
+        18: (2, 8192, 4096),
+        19: (16, 20465, 1),
+        20: (1040, 1330225, 1),
+    }[step]
+    wait = int(field(row, "wait_ns", "[1-9][0-9]{0,9}"))
+    elapsed = int(field(row, "elapsed_ns", "[1-9][0-9]{0,9}"))
+    require(wait <= elapsed <= 5_000_000_000, "invalid CE wait or total duration")
+    require(row == (f"GCL_CE_STREAM jobs={jobs} wraps={jobs//512} payload={payload} "
+                    f"checked={4096*jobs} min={minimum} max=4096 wait_ns={wait} "
+                    f"elapsed_ns={elapsed} rc=0"),
+            "wrong CE stream profile or incomplete verification")
+    return jobs
 
 
 def validate_cycle(kernel, addr, step, stride, first, vga):
@@ -210,7 +231,7 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
                  "mapped=1 submitted=0 rc=0"), "invalid CE context or unexpected submission")
     scheduled = int(step >= 15)
     submitted = int(step >= 16)
-    vram_pages = 3 if step == 17 else 2
+    vram_pages = 3 if step >= 17 else 2
     mapped_pages = vram_pages + 3 if step >= 14 else 0
     if step >= 11:
         require(one(rows, "GCL_CE_CHANNEL ", "") ==
@@ -223,15 +244,17 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
                 (f"GCL_CE_BIND engine={engine} bind_bytes=28 object={obj} alloc_bytes={40*obj} "
                  f"freed={obj} free_bytes={16*obj} submitted={submitted} rc=0"),
                 "CE binding, object allocation or release mismatch")
+    jobs = validate_stream(one(rows, "GCL_CE_STREAM ", ""), step) if step >= 18 else submitted
     if step >= 14:
+        cursor = jobs % 512
         require(one(rows, "GCL_CE_IMAGE ", "") ==
                 (f"GCL_CE_IMAGE pages={mapped_pages} guards={mapped_pages+1} root=1 "
                  f"scheduled={scheduled} stopped={scheduled} "
-                 f"put={submitted} get={submitted} fence={submitted} checked={4096*submitted} rc=0"),
+                 f"put={cursor} get={cursor} fence={submitted} checked={4096*submitted} rc=0"),
                 "CE image, scheduling, completion or byte count mismatch")
-    if step == 17:
+    if step >= 17:
         require(one(rows, "GCL_CE_TRANSFER ", "") ==
-                "GCL_CE_TRANSFER legs=2 fences=2 readback=4096 restored=4096 rc=0",
+                f"GCL_CE_TRANSFER legs={2*jobs} fences={2*jobs} readback=4096 restored=4096 rc=0",
                 "incomplete CE round trip, readback or restoration")
     if step >= 6:
         # The live R535 path additionally requires complete echoed controls.
@@ -516,7 +539,7 @@ def add_mode_args(parser):
     modes = parser.add_mutually_exclusive_group()
     names = ("frts", "shutdown", "gsp", "vm", "ce-info", "pramin-read", "pramin",
              "ce-context", "ce-channel", "ce-bind", "ce-object", "ce-mapped", "ce-idle", "ce-copy",
-             "ce-roundtrip")
+             "ce-roundtrip", "ce-reuse", "ce-bytes", "ce-wrap")
     for step, name in enumerate(names, 3):
         modes.add_argument("--" + name, dest="step", action="store_const", const=step)
 
@@ -545,7 +568,9 @@ def main():
                   f"written={int(step>=9)} ce_context={int(step>=10)} "
                   f"ce_channel={int(step>=11)} ce_bind={int(step>=12)} "
                   f"ce_object={int(step>=13)} ce_mapped={int(step>=14)} ce_idle={int(step==15)} "
-                  f"ce_copy={int(step>=16)} ce_roundtrip={int(step==17)} negative={controls}")
+                  f"ce_copy={int(step>=16)} ce_roundtrip={int(step>=17)} "
+                  f"ce_reuse={int(step>=18)} ce_bytes={int(step>=19)} ce_wrap={int(step==20)} "
+                  f"negative={controls}")
         except ValueError as err:
             raise ValueError(f"{path}: {err}") from err
 

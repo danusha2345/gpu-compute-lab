@@ -544,7 +544,8 @@ int gcl_engine_master(struct gcl_port *port, bool on)
 
 /* IMEM+DMEM DMA sources must remain valid until both PCI and the
  * individual engines are stopped. Keep CPU snapshots out of reach. */
-#define GCL_LIVE_WORK (18 * PG)
+#define GCL_LIVE_WORK (22 * PG)
+#define GCL_SAVED (18 * PG)
 struct gcl_live {
     u32 boot0, step;
     void *copy[3];
@@ -552,7 +553,7 @@ struct gcl_live {
     dma_addr_t addr[3];
     u64 dma[8], args[11], mmu[16];
     u32 start[16], stop[16], rpc[24];
-    u32 vm[37];
+    u32 vm[57];
     struct iommu_domain *domain;
     dma_addr_t frts_dma, method_dma;
     size_t frts_len;
@@ -786,8 +787,8 @@ int gcl_pramin_open(struct gcl_port *port, u64 a, u64 b, u32 write, u32 methods)
 
     lockdep_assert_held(&port->stage->lock);
     if (!gcl_seq_owned(port) || !port->installed || run->step < 8 ||
-        run->step > 10 || write != (run->step >= 9) || run->ap.used ||
-        (!!methods != (run->step == 10)) ||
+        run->step > 13 || write != (run->step >= 9) || run->ap.used ||
+        (!!methods != (run->step >= 10)) ||
         run->done || !run->root || run->vm[3] || limit > BIT_ULL(37) ||
         limit < SZ_1M + 2 * PG || min(a, b) < SZ_1M || a == b ||
         max(a, b) > limit - PG || !IS_ALIGNED(a | b, PG))
@@ -841,8 +842,8 @@ int gcl_pramin_io(struct gcl_port *port, u32 op, u32 slot, u8 *buf)
     lockdep_assert_held(&port->stage->lock);
     if (!run || !run->ap.active || op > 3 || slot > 1 ||
         (op >= 2 && (slot || buf)) ||
-        (op == 0 && buf != run->work + slot * PG && buf != run->work + 3 * PG) ||
-        (op == 1 && buf != run->work + 2 * PG) ||
+        (op == 0 && buf != run->work + GCL_SAVED + slot * PG && buf != run->work + GCL_SAVED + 3 * PG) ||
+        (op == 1 && buf != run->work + GCL_SAVED + 2 * PG) ||
         ((op == 1 || op == 2) && run->step < 9))
         return -EPERM;
     if (op == 3)
@@ -884,6 +885,32 @@ lost:
     return -EIO;
 }
 
+int gcl_ce_ready(struct gcl_port *, u64 *);
+
+/* Return the selector to its idle value before firmware can own RAMIN.
+ * The private root and method buffer stay pinned through global drain. */
+int gcl_ce_ready(struct gcl_port *port, u64 *method)
+{
+    struct gcl_live *run = port->run;
+
+    lockdep_assert_held(&port->stage->lock);
+    if (!method || !gcl_seq_owned(port) || !port->installed || run->step < 11 ||
+        !run->ap.active || run->ap.lost || run->done || run->vm[3] ||
+        readl(port->bar) != run->boot0 ||
+        readl(port->bar + GCL_WINDOW) != run->ap.current_window ||
+        gcl_vm_check(port, false) || gcl_method_check(port))
+        return -EIO;
+    writel(run->ap.saved, port->bar + GCL_WINDOW);
+    run->ap.current_window = run->ap.saved;
+    if (readl(port->bar + GCL_WINDOW) != run->ap.saved) {
+        run->ap.lost = true;
+        return -EIO;
+    }
+    dma_wmb();
+    *method = run->method_dma;
+    return 0;
+}
+
 void gcl_vm_record(struct gcl_port *port, const u32 *words)
 {
     struct gcl_live *run = port->run;
@@ -900,7 +927,8 @@ static int gcl_vm_verify(struct gcl_port *port)
     struct gcl_live *run = port->run;
     u32 *t = run->vm;
     int rc = run->done ? gcl_vm_check(port, false) : -EBUSY;
-    u32 expected = run->step >= 7 ? 16 : 14;
+    u32 expected = 14 + 2 * (run->step >= 7) + 2 * (run->step >= 11) +
+                   (run->step >= 12) + 2 * (run->step == 13);
 
     if (run->step >= 7) {
         dev_info(&port->p->dev, "GCL_CE_INFO count=%u engine=%u runlist=%u methods=%u scheduled=0 rc=%d\n",
@@ -925,17 +953,37 @@ static int gcl_vm_verify(struct gcl_port *port)
         if (!rc && (!run->ap.used || run->ap.active || run->ap.lost ||
                     !run->ap.closed || t[25] != 1 || t[26] != 2 * write ||
                     t[27] != 4 * PG * write || t[28] != 2 * PG * write ||
-                    t[29] != 1 || t[30] != 3 * write + (run->step == 10) || t[31] != write || t[32]))
+                    t[29] != 1 || t[30] != 3 * write + (run->step >= 10) || t[31] != write || t[32]))
             rc = -EIO;
     }
 
-    if (run->step == 10) {
+    if (run->step >= 10) {
         int valid = gcl_method_check(port);
         if (!rc && (valid || run->method_bytes != t[16] || t[33] != PG ||
                     t[34] != PG || t[35] != 1 || t[36] != 1))
             rc = valid ?: -EIO;
         dev_info(&port->p->dev, "GCL_CE_CONTEXT ramin=%u userd=%u pdb=%u put=%d methods=%u mapped=%u submitted=0 rc=%d\n",
                  t[33], t[34], t[35], t[36] ? 0 : -1, run->method_bytes, !valid, rc);
+    }
+
+    if (run->step >= 11) {
+        dev_info(&port->p->dev, "GCL_ALLOC_DIFF words=%08x,%08x,%08x,%08x status=%x flags=%x cid=%x sub=%x retained=%u\n",
+                 t[43], t[44], t[45], t[46], t[47], t[48], t[49], t[50], t[42]);
+        dev_info(&port->p->dev, "GCL_CE_CHANNEL class=c56f chid=0 alloc=%u freed=%u alloc_bytes=%u free_bytes=%u bound=%u scheduled=0 rc=%d\n",
+                 t[37], t[38], t[39], t[40], t[51], (int)t[41]);
+        if (!rc && (t[37] != 1 || t[38] != 1 || t[39] != 392 || t[40] != 16 ||
+                    t[41] || t[42] || t[51] != (run->step >= 12)))
+            rc = -EIO;
+    }
+
+    if (run->step >= 12) {
+        u32 child = run->step == 13;
+
+        dev_info(&port->p->dev, "GCL_CE_BIND engine=%u bind_bytes=%u object=%u alloc_bytes=%u freed=%u free_bytes=%u submitted=0 rc=%d\n",
+                 t[14], t[52], t[53], t[54], t[55], t[56], (int)t[41]);
+        if (!rc && (t[52] != 28 || t[53] != child || t[54] != child * 40 ||
+                    t[55] != child || t[56] != child * 16))
+            rc = -EIO;
     }
 
     dev_info(&port->p->dev, "GCL_ROOT_ACK set_bytes=%u unset_bytes=%u mapped_pages=0\n",
@@ -1033,7 +1081,7 @@ static void gcl_live_release(struct gcl_port *port)
     }
     kvfree(run->leaf);
     if (run->ap.used)
-        memzero_explicit(run->work, 4 * PG);
+        memzero_explicit(run->work + GCL_SAVED, 4 * PG);
     kvfree(run->work);
     kfree(run);
     port->run = NULL;
@@ -1254,8 +1302,8 @@ static int gcl_flush_unbind(struct gcl_port *port)
 }
 
 /* Step 3 transfers FRTS only. Step 4 tests shutdown with SB and unload.
- * Steps 5-10 supply R535. Steps 6-10 register and revoke an empty root.
- * Steps 8-10 access pinned VRAM via PRAMIN. Only 9 and 10 write data. */
+ * Steps 5-13 supply R535. Steps 6-13 register and revoke an empty root.
+ * Steps 8-13 use PRAMIN. Steps 11-13 own one unscheduled CE channel. */
 int gcl_stage_engine(struct gcl_stage *s, u32 boot0, u32 step)
 {
     struct pci_dev *p = s->pci;
@@ -1271,7 +1319,7 @@ int gcl_stage_engine(struct gcl_stage *s, u32 boot0, u32 step)
     int rc = -EINVAL;
 
     mutex_lock(&s->lock);
-    if (s->used || !s->rom_checked || step < 1 || step > 10 || s->fixture ||
+    if (s->used || !s->rom_checked || step < 1 || step > 13 || s->fixture ||
         s->wpr_hi || (s->rv & BIT(7)) || !bytes || bytes > SZ_1M ||
         s->fw_bytes != bytes * 2 || pci_resource_len(p, 0) < SZ_16M)
         goto out;

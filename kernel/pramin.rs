@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! Reversible CPU test on two pinned GA102 VRAM pages.
-use super::{BAD, IO, PAGE, Port, Result, status};
+use super::{BAD, Bus, IO, PAGE, Port, Result, status};
+use crate::ce_vram::Finish;
 const READ: u32 = 0;
 const WRITE: u32 = 1;
 const FLUSH: u32 = 2;
@@ -38,8 +39,9 @@ fn flush(p: &mut impl Port, t: &mut Report) -> Result<()> {
 }
 
 #[inline(never)]
-fn exercise(
-    p: &mut impl Port,
+fn exercise<'a, P: Port>(
+    bus: &mut Bus<'a, P>,
+    action: impl FnOnce(&mut Bus<'a, P>) -> Finish,
     mut original: [&mut Block; 2],
     expected: &mut Block,
     actual: &mut Block,
@@ -47,6 +49,7 @@ fn exercise(
     nonce: u32,
     t: &mut Report,
 ) -> Result<()> {
+    let p = &mut bus.port;
     // Capture both before comparing either. Reject floating-bus signatures.
     for (i, page) in original.iter_mut().enumerate() {
         transfer(p, READ, i, page)?;
@@ -112,6 +115,17 @@ fn exercise(
         Ok(())
     })();
 
+    // Invoke the RM transaction only after both context pages have been
+    // independently verified. An uncertain FREE forbids any VRAM write.
+    let tested = if tested.is_ok() && matches!(target, Target::Context { .. }) {
+        match action(bus) {
+            Finish::Reclaim(result) => result,
+            Finish::Retire(code) => return Err(code),
+        }
+    } else {
+        tested
+    };
+    let p = &mut bus.port;
     // Include a possibly partially written page. Try both restorations.
     // The adapter vetoes further writes if the selector or device was lost.
     let mut cleanup = Ok(());
@@ -133,11 +147,12 @@ fn exercise(
     tested.and(cleanup)
 }
 
-// Reuse private receive scratch after SET has been consumed and before
-// any new RM call. No data from this buffer is ever transmitted.
+// Dedicated scratch is disjoint from the RPC receive frame and from
+// all DMA objects. It survives the ALLOC and FREE exchanges.
 #[inline(never)]
-pub(super) fn probe(
-    p: &mut impl Port,
+pub(super) fn probe<'a, P: Port>(
+    bus: &mut Bus<'a, P>,
+    action: impl FnOnce(&mut Bus<'a, P>) -> Finish,
     pages: [u64; 2],
     target: Target,
     nonce: u64,
@@ -169,9 +184,13 @@ pub(super) fn probe(
         }
         _ => 0,
     };
-    status(p.pramin_open(pages, !matches!(target, Target::Read), methods))?;
+    status(
+        bus.port
+            .pramin_open(pages, !matches!(target, Target::Read), methods),
+    )?;
     let result = exercise(
-        p,
+        bus,
+        action,
         [a, b],
         expected,
         actual,
@@ -179,7 +198,7 @@ pub(super) fn probe(
         (nonce ^ (nonce >> 32)) as u32,
         t,
     );
-    let close = status(p.pramin_io(CLOSE, 0, None));
+    let close = status(bus.port.pramin_io(CLOSE, 0, None));
     if close.is_ok() {
         t[4] = 1;
     }

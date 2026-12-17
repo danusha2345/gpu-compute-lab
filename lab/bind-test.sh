@@ -5,7 +5,7 @@
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 die() { echo "STOP: $*" >&2; exit 1; }
-[[ $EUID == 0 && $# -ge 3 && $# -le 7 && $1 == --idle-greeter ]] || die 'expected --idle-greeter BDF SHA256 [--hardware|--hardware-rom|--limits|--reset-falcon|--frts|--shutdown|--gsp|--vm|--ce-info|--pramin-read|--pramin|--ce-context] [(--boot-id | --stage | --channels N) [PEER]]'
+[[ $EUID == 0 && $# -ge 3 && $# -le 7 && $1 == --idle-greeter ]] || die 'expected --idle-greeter BDF SHA256 [--hardware|--hardware-rom|--limits|--reset-falcon|--frts|--shutdown|--gsp|--vm|--ce-info|--pramin-read|--pramin|--ce-context|--ce-channel|--ce-bind|--ce-object] [(--boot-id | --stage | --channels N) [PEER]]'
 bdf=$2
 hash=$3
 peer=
@@ -30,6 +30,9 @@ case ${1:-} in
     --pramin-read) step=8 ;;
     --pramin) step=9 ;;
     --ce-context) step=10 ;;
+    --ce-channel) step=11 ;;
+    --ce-bind) step=12 ;;
+    --ce-object) step=13 ;;
 esac
 if (( step )); then hardware=1; rom=1; shift; fi
 if [[ ${1:-} == --hardware-rom ]]; then hardware=1; rom=1; shift; fi

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline regressions for FRTS, shutdown, GSP, VM, PRAMIN and CE context setup.
+"""Offline regressions for FRTS, shutdown, GSP, VM, PRAMIN and CE setup through object release.
 
 Without arguments, exercise synthetic service/kernel pairs only. To check a
 capture, supply --module gcl_pci.ko NAME.log [NAME.log ...] and optionally a mode.
@@ -27,6 +27,14 @@ PRAMIN = {
 }
 CONTEXT = ("GCL_CE_CONTEXT ramin=4096 userd=4096 pdb=1 put=0 methods={methods} "
            "mapped=1 submitted=0 rc=0")
+CHANNEL = ("GCL_CE_CHANNEL class=c56f chid=0 alloc=1 freed=1 alloc_bytes=392 "
+           "free_bytes=16 bound={bound} scheduled=0 rc=0")
+BIND = {
+    12: "GCL_CE_BIND engine={engine} bind_bytes=28 object=0 alloc_bytes=0 "
+        "freed=0 free_bytes=0 submitted=0 rc=0",
+    13: "GCL_CE_BIND engine={engine} bind_bytes=28 object=1 alloc_bytes=40 "
+        "freed=1 free_bytes=16 submitted=0 rc=0",
+}
 
 
 def fixture(step, sec2):
@@ -85,16 +93,23 @@ Main processes terminated with: code=exited, status=0/SUCCESS
             rows.append("GCL_CE_VRAM pages=2 bytes=8192 free_before=8414822400 "
                         f"free_held=8414814208 free_after=8414822400 pinned_busy=2 written={int(step>=9)} rc=0")
         if step >= 8:
-            rows.append(PRAMIN[step])
-        if step == 10:
+            rows.append(PRAMIN[min(step, 10)])
+        if step >= 10:
             rows.append(CONTEXT.format(methods=65536 if sec2 else 1))
+        if step >= 11:
+            if sec2:
+                rows.append("GCL_ALLOC_DIFF words=00000000,00000000,00000000,00000000 "
+                            "status=0 flags=0 cid=0 sub=0 retained=0")
+            rows.append(CHANNEL.format(bound=int(step >= 12)))
+        if step >= 12:
+            rows.append(BIND[step].format(engine=9 if sec2 else 0))
         if step >= 6:
             rows.append("GCL_ROOT_ACK set_bytes=56 unset_bytes=32 mapped_pages=0")
             rows.append("GCL_VM failed=0 sent=3ff ok=3ff checks=3 entries=4 flags=1 "
                         "rpc=0 rm=0 fn=0 len=0 seq=0,0 rc=0 post=0")
         # The second branch includes extra boot events and both accepted
         # private-result encodings from gsp_packet::wire_len_for.
-        tx = {5: 4, 6: 14, 7: 16, 8: 16, 9: 16, 10: 16}[step]
+        tx = {5: 4, 6: 14, 7: 16, 8: 16, 9: 16, 10: 16, 11: 18, 12: 19, 13: 21}[step]
         n = tx + 4 * sec2
         private = "ffffffff" if sec2 else "0"
         rows += [
@@ -125,9 +140,10 @@ def live_fields(row, step):
     """Additional R535 checks against kernel/gsp_live.rs and gsp_packet.rs."""
     field = stage["field"]
     rx = int(field(row, "rx", r"[1-9][0-9]{0,9}"))
-    # Two boot messages, GET_STATIC_INFO, optional CE queries and ten
-    # external VM operations, then UNLOADING_GUEST_DRIVER.
-    tx = 4 + 10 * (step >= 6) + 2 * (step >= 7)
+    # Boot, GET_STATIC_INFO and unload, plus VM, CE discovery, channel
+    # allocation/free, engine bind and optional object allocation/free.
+    tx = (4 + 10 * (step >= 6) + 2 * (step >= 7) +
+          2 * (step >= 11) + (step >= 12) + 2 * (step >= 13))
     require(tx <= rx < 1 << 32, "invalid response count")
     inner = int(field(row, "len", "32|40") == "40")
     stage["one"]([row], "GCL_LIVE ",
@@ -153,6 +169,10 @@ INVALID = {
                   "window=0 flushes=2 scheduled=1 rc=-5",
     "GCL_CE_CONTEXT": "ramin=0 userd=8192 pdb=0 put=1 methods=0 methods=65537 "
                       "mapped=0 submitted=1 rc=-5",
+    "GCL_CE_CHANNEL": "class=c56e chid=1 alloc=0 freed=0 alloc_bytes=0 alloc_bytes=391 "
+                      "alloc_bytes=393 free_bytes=0 free_bytes=4 bound=2 scheduled=1 rc=-5",
+    "GCL_CE_BIND": "engine=10 bind_bytes=0 bind_bytes=27 bind_bytes=29 object=2 "
+                   "alloc_bytes=39 freed=2 free_bytes=4 submitted=1 rc=-5",
     "GCL_ROOT_ACK": "set_bytes=32 set_bytes=0 set_bytes=24 unset_bytes=56 unset_bytes=4 unset_bytes=24 mapped_pages=1",
     "GCL_VM": "failed=1 sent=3fe ok=1ff checks=2 entries=512 flags=0 rpc=1 rm=1 "
               "fn=76 len=32 seq=1,0 seq=0,1 rc=-5 post=-5",
@@ -177,7 +197,7 @@ def change(row, replacement):
 
 def check(service, kernel, digest, expected=None):
     cards, channels, pages, frts, step = validate(service, kernel, digest)
-    require(3 <= step <= 10 and (expected is None or step == expected), "wrong engine step")
+    require(3 <= step <= 13 and (expected is None or step == expected), "wrong engine step")
     require(frts == 1 and channels >= cards and pages == 9495*cards + 11*channels,
             "inconsistent release totals")
     count = stage["self_test"](service, kernel, digest)
@@ -196,7 +216,7 @@ def check(service, kernel, digest, expected=None):
     for tag in INVALID:
         minimum = {"GCL_STOP": 4, "GCL_ROOT_ACK": 6, "GCL_VM": 6,
                    "GCL_CE_INFO": 7, "GCL_CE_VRAM": 7, "GCL_PRAMIN": 8,
-                   "GCL_CE_CONTEXT": 10}.get(tag, 5)
+                   "GCL_CE_CONTEXT": 10, "GCL_CE_CHANNEL": 11, "GCL_CE_BIND": 12}.get(tag, 5)
         if step < minimum:
             continue
         i = next(i for i, s in enumerate(rows) if prefix + tag + " " in s)
@@ -212,13 +232,15 @@ def check(service, kernel, digest, expected=None):
         reject(rest + [line], f"{tag} late")
         count += 3
         if tag in ("GCL_VM", "GCL_CE_INFO", "GCL_CE_VRAM", "GCL_PRAMIN",
-                   "GCL_CE_CONTEXT", "GCL_ROOT_ACK"):
+                   "GCL_CE_CONTEXT", "GCL_CE_CHANNEL", "GCL_CE_BIND", "GCL_ROOT_ACK"):
             # Move one event just after its required successor, inside the
             # valid interval. Check field counts even when values agree.
             after = {"GCL_CE_INFO": "GCL_CE_VRAM",
                      "GCL_CE_VRAM": "GCL_PRAMIN" if step >= 8 else "GCL_ROOT_ACK",
-                     "GCL_PRAMIN": "GCL_CE_CONTEXT" if step == 10 else "GCL_ROOT_ACK",
-                     "GCL_CE_CONTEXT": "GCL_ROOT_ACK",
+                     "GCL_PRAMIN": "GCL_CE_CONTEXT" if step >= 10 else "GCL_ROOT_ACK",
+                     "GCL_CE_CONTEXT": "GCL_CE_CHANNEL" if step >= 11 else "GCL_ROOT_ACK",
+                     "GCL_CE_CHANNEL": "GCL_CE_BIND" if step >= 12 else "GCL_ROOT_ACK",
+                     "GCL_CE_BIND": "GCL_ROOT_ACK",
                      "GCL_ROOT_ACK": "GCL_VM", "GCL_VM": "GCL_LIVE"}[tag]
             j = next(j for j, s in enumerate(rest) if prefix + after + " " in s)
             reject(rest[:j+1] + [line] + rest[j+1:], f"{tag} after {after}")
@@ -246,8 +268,8 @@ def check(service, kernel, digest, expected=None):
             reject([change(s, f"written={int(wrong == 9)}") if prefix + "GCL_CE_VRAM " in s
                     else s for s in wrong_mode], "PRAMIN and CE flags for wrong step")
             count += 2
-            if step in (9, 10):
-                bad = change(line, f"flushes={3 if step == 10 else 4}")
+            if step >= 9:
+                bad = change(line, f"flushes={3 if step >= 10 else 4}")
                 reject(rows[:i] + [bad] + rows[i+1:], "flush count for wrong CE mode")
                 count += 1
             if step == 9:
@@ -261,6 +283,29 @@ def check(service, kernel, digest, expected=None):
             bad = change(line, "methods=1" if methods != "1" else "methods=65536")
             reject(rows[:i] + [bad] + rows[i+1:], "context methods size differs from CE discovery")
             count += 1
+            if step == 10:
+                reject(rows[:i+1] + [prefix + CHANNEL.format(bound=0)] + rows[i+1:],
+                       "channel during context setup")
+                count += 1
+        if tag == "GCL_CE_CHANNEL":
+            bad = change(line, f"bound={int(step < 12)}")
+            reject(rows[:i] + [bad] + rows[i+1:], "wrong channel binding flag")
+            count += 1
+            if step == 11:
+                info = next(s for s in rows if prefix + "GCL_CE_INFO " in s)
+                extra = BIND[12].format(engine=stage["field"](info, "engine", "[0-9]+"))
+                reject(rows[:i+1] + [prefix + extra] + rows[i+1:], "binding during channel allocation")
+                count += 1
+        if tag == "GCL_CE_BIND":
+            engine = stage["field"](line, "engine", "[0-9]+")
+            bad = change(line, "engine=1" if engine == "0" else "engine=0")
+            reject(rows[:i] + [bad] + rows[i+1:], "engine differs from CE discovery")
+            other = BIND[13 if step == 12 else 12].format(engine=engine)
+            reject(rows[:i] + [prefix + other] + rows[i+1:], "object lifecycle for wrong step")
+            count += 2
+            for value in other.split()[3:7]:
+                reject(rows[:i] + [change(line, value)] + rows[i+1:], f"partial object lifecycle {value}")
+                count += 1
         if tag == "GCL_LIVE":
             event = line.split(prefix)[-1]
             live_fields(event, step)
@@ -269,6 +314,13 @@ def check(service, kernel, digest, expected=None):
             short = change(change(line, f"rx={tx-1}"), f"seq={tx-2},{inner}")
             reject(rows[:i] + [short] + rows[i+1:], "short RX with consistent sequence")
             count += 1
+            if step >= 11:
+                previous = {11: 16, 12: 18, 13: 19}[step]
+                cmd = f"cmd={previous},{previous}"
+                short = change(line, f"tx={previous}")
+                for bad in (short, change(line, cmd), change(short, cmd)):
+                    reject(rows[:i] + [bad] + rows[i+1:], "missing CE RPCs")
+                    count += 1
             for value in DIAGNOSTICS.split():
                 bad = change(event, value)
                 reject(rows[:i] + [change(line, value)] + rows[i+1:], f"{tag} {value}")
@@ -291,7 +343,7 @@ def main():
     if bool(args.module) != bool(args.logs):
         parser.error("--module and at least one service log must be supplied together")
     if not args.logs:
-        for step in (args.step,) if args.step else range(3, 11):
+        for step in (args.step,) if args.step else range(3, 14):
             for sec2 in (0,) if step == 3 else (0, 1):
                 _, count, extra = check(*fixture(step, sec2), expected=step)
                 print(f"PASS synthetic step={step} unload_sec2={sec2} negative={count} extra={extra}")

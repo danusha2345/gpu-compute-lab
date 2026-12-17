@@ -4,7 +4,7 @@
 //! has a mapped ring, BIND, SCHEDULE, copy object and doorbell token.
 //! See docs/gsp-ce.md for the prerequisites that these bytes cannot establish.
 use crate::{
-    ce_context, channel_stage, mmu_root,
+    ce_channel, ce_context, channel_stage, mmu_root,
     nv_mmu::{Aperture, PAGE},
 };
 
@@ -13,13 +13,7 @@ const METHOD_SIZE: u32 = 0x2080_2a08;
 const TABLE_BYTES: usize = 12 + 32 * 100;
 const COPY0: u32 = 9;
 const SW: u32 = 0x2c;
-const CHANNEL: u32 = 0xc56f;
 const COPY: u32 = 0xc7b5;
-const RING_VA: u64 = 0x80_4020_1000;
-const DEVICE: u32 = 0xde1d_0000;
-const VASPACE: u32 = 0x90f1_0000;
-// NVIDIA 535.113.01 alloc/alloc_channel.h:146-156, NVOS04_FLAGS.
-const DELAY_CHANNEL_SCHEDULING: u32 = 1 << 6;
 type Image = [[u64; 512]; channel_stage::PAGES];
 const _: () = assert!(size_of::<Image>() == 11 * 4096);
 
@@ -169,7 +163,7 @@ fn route(table: &[u8]) -> Result<[u32; 3], Error> {
 // R535 uses separate VIDMEM allocations for the instance and USERD.
 // RAMFC is the first 512 bytes of the instance, not a third allocation.
 fn validate(r: &Request, size: u32) -> Result<(), Error> {
-    if r.client != 0xc1d0_0001 || r.chid >= 2048 {
+    if r.client != ce_channel::CLIENT || r.chid >= 2048 {
         return Err(Error::Channel);
     }
     let vid = |p: Page| {
@@ -213,14 +207,11 @@ fn validate(r: &Request, size: u32) -> Result<(), Error> {
     Ok(())
 }
 
-fn descriptor(out: &mut [u8], base: u64, size: u64, space: u32, cache: u32) {
-    out[..8].copy_from_slice(&base.to_le_bytes());
-    out[8..16].copy_from_slice(&size.to_le_bytes());
-    out[16..20].copy_from_slice(&space.to_le_bytes());
-    out[20..24].copy_from_slice(&cache.to_le_bytes());
-}
-
-fn directory_flags(r: &Request, image: &mut Image, directory: Directory<'_>) -> Result<u32, Error> {
+fn directory_delay(
+    r: &Request,
+    image: &mut Image,
+    directory: Directory<'_>,
+) -> Result<bool, Error> {
     match directory {
         Directory::Empty(root) => {
             let cfg = [
@@ -246,7 +237,7 @@ fn directory_flags(r: &Request, image: &mut Image, directory: Directory<'_>) -> 
                 )
             };
             match rc {
-                0 => Ok(DELAY_CHANNEL_SCHEDULING),
+                0 => Ok(true),
                 -116 => Err(Error::StaleBinding),
                 -84 => Err(Error::Image),
                 _ => Err(Error::Memory),
@@ -271,7 +262,7 @@ fn directory_flags(r: &Request, image: &mut Image, directory: Directory<'_>) -> 
             if rc != 0 {
                 return Err(Error::Image);
             }
-            Ok(0)
+            Ok(false)
         }
     }
 }
@@ -292,31 +283,23 @@ fn channel(
     }
     let engine = COPY0 + index;
     let size = u32::from_le_bytes(method.params.try_into().map_err(|_| Error::Reply)?);
-    let mode_flags = directory_flags(r, image, directory)?;
+    let delay = directory_delay(r, image, directory)?;
     validate(r, size)?;
-    let handle = 0xf1f0_0000 | r.chid;
-    let mut params = [0u8; 360];
-    // NV_CHANNEL_ALLOC_PARAMS, physical channel, nonprivileged, runqueue 0.
-    // Fix the page only. Leave cid zero as in r535_chan_alloc().
-    let flags = (r.chid % 8) << 8 | (r.chid / 8) << 12 | 1 << 21 | mode_flags;
-    // In the stopped model this is deliberately unmapped. Preserve the
-    // same ring geometry without giving the empty directory access to it.
-    params[8..16].copy_from_slice(&RING_VA.to_le_bytes());
-    params[16..20].copy_from_slice(&512u32.to_le_bytes());
-    params[20..24].copy_from_slice(&flags.to_le_bytes());
-    params[28..32].copy_from_slice(&VASPACE.to_le_bytes());
-    params[128..132].copy_from_slice(&engine.to_le_bytes());
-    descriptor(&mut params[144..168], r.instance.address, PAGE, 2, 1);
-    descriptor(&mut params[168..192], r.userd.address, 512, 2, 1);
-    descriptor(&mut params[192..216], r.instance.address, 512, 2, 1);
-    descriptor(&mut params[216..240], r.method_dma, u64::from(size), 1, 0);
-    params[244] = (1 << 2) | (1 << 4); // USER, notifier NONE, ECC notifier NONE
+    let params = ce_channel::draft(
+        r.chid,
+        delay,
+        [r.instance.address, r.userd.address],
+        r.method_dma,
+        size,
+        index,
+    )
+    .ok_or(Error::Memory)?;
     let setup = ChannelDraft {
         client: r.client,
         channel: Alloc {
-            parent: DEVICE,
-            handle,
-            class: CHANNEL,
+            parent: ce_channel::DEVICE,
+            handle: ce_channel::HANDLE | r.chid,
+            class: ce_channel::CLASS,
             params,
         },
         root_dma: r.root.address,
@@ -491,6 +474,30 @@ mod tests {
                 params: &6144u32.to_le_bytes(),
             },
         )
+    }
+
+    #[test]
+    fn stopped_chid_zero_and_live_wire_share_the_allocation_payload() {
+        let (mut r, mut im, t, root) = empty_fixture();
+        r.chid = 0;
+        let draft = stopped(&r, &mut im, &t, &root).unwrap();
+        let mut payload = [0xff; 392];
+        assert_eq!(
+            ce_channel::encode(
+                false,
+                [r.instance.address, r.userd.address],
+                r.method_dma,
+                6144,
+                r.copy_index,
+                &mut payload,
+            ),
+            Some((103, 392))
+        );
+        assert_eq!(word(&payload, 0), draft.client);
+        assert_eq!(word(&payload, 4), draft.channel.parent);
+        assert_eq!(word(&payload, 8), draft.channel.handle);
+        assert_eq!(word(&payload, 12), draft.channel.class);
+        assert_eq!(&payload[32..], &draft.channel.params);
     }
 
     #[test]
@@ -672,7 +679,7 @@ mod tests {
         );
         assert_eq!(p.token, 0x0009_002b);
         // Ring VA, its DMA backing and the first push VA occupy three domains.
-        let path = crate::nv_mmu::path(RING_VA).unwrap();
+        let path = crate::nv_mmu::path(ce_channel::RING_VA).unwrap();
         assert_eq!(path, [0, 2, 2, 3, 1]);
         assert_eq!(
             crate::nv_mmu::decode_pte(u64::from_le(im[4][path[4]]))

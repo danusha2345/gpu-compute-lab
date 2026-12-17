@@ -9,12 +9,23 @@ const CREATE: [Op; 5] = [Client, Device, Subdevice, Va, Set];
 const RELEASE: [Op; 5] = [Unset, FreeVa, FreeSubdevice, FreeDevice, FreeClient];
 // C gcl_live.vm: [20] is placement status, [21..24] are free page
 // counts before/both pinned/after release, [24] counts rejected frees.
-pub(super) type Trace = [u32; 37];
+// 37..43: ALLOC and FREE confirmed, response lengths, channel status,
+// and unresolved ownership. The last flag vetoes restore and parent FREE.
+// 51..57: successful BIND, child ALLOC and child FREE plus reply lengths.
+pub(super) type Trace = [u32; 57];
+use crate::ce_bind::{self, Op as EngineOp};
+use crate::ce_vram::Finish;
 
 #[derive(Copy, Clone)]
 enum Request {
     Resource(Op),
     Discover(usize),
+    Engine(EngineOp),
+    Channel {
+        free: bool,
+        pages: [u64; 2],
+        method: u64,
+    },
 }
 use super::super::ce_info;
 use Request::*;
@@ -30,13 +41,13 @@ struct Transaction<'a> {
 
 impl<P: Port> Bus<'_, P> {
     // All operations are one page. No wrap or slot reuse is possible in
-    // this single cold transaction (3 packets already sent, at most 12 RM
+    // this single cold transaction (3 packets already sent, at most 17 RM
     // packets plus the final unload). Do not accept an unrelated event as
     // a completion or permit it to extend the absolute timeout.
     #[inline(never)]
     fn vm_call(&mut self, s: &mut Session, tx: &mut Transaction<'_>, op: Request) -> Result<()> {
         let seq = s.host.tx_seq;
-        if !(3..=14).contains(&seq)
+        if !(3..super::LAST_TX as u32).contains(&seq)
             || s.host.head != seq as usize
             || s.pending.is_some()
             || !startup::geometry(self, CMD)
@@ -48,6 +59,50 @@ impl<P: Port> Bus<'_, P> {
         let (function, len) = match op {
             Resource(op) => rm_wire::encode(op, tx.root[0], ENTRIES, tx.request).ok_or(BAD)?,
             Discover(i) => (76, ce_info::encode(i, handles, tx.request).ok_or(BAD)?),
+            Engine(cmd) => {
+                let allowed = match cmd {
+                    EngineOp::Bind => seq == 11 && tx.root[2] >= 6 && tx.trace[51] == 0,
+                    EngineOp::Create => {
+                        seq == 12 && tx.root[2] == 7 && tx.trace[51] == 1 && tx.trace[53] == 0
+                    }
+                    EngineOp::Free => {
+                        seq == 13 && tx.root[2] == 7 && tx.trace[53] == 1 && tx.trace[55] == 0
+                    }
+                };
+                if !allowed || tx.trace[37] != 1 || tx.trace[38] != 0 || tx.trace[42] != 1 {
+                    return Err(BAD);
+                }
+                ce_bind::encode(cmd, tx.trace[14], tx.request).ok_or(BAD)?
+            }
+            Channel {
+                free,
+                pages,
+                method,
+            } => {
+                let valid = match (tx.root[2], free) {
+                    (5..=7, false) => seq == 10,
+                    (5, true) => seq == 11,
+                    (6, true) => seq == 12 && tx.trace[51] == 1,
+                    (7, true) => seq == 14 && tx.trace[55] == 1,
+                    _ => false,
+                };
+                if !valid
+                    || tx.trace[2] != 0x1f
+                    || tx.trace[37] != u32::from(free)
+                    || tx.trace[38] != 0
+                {
+                    return Err(BAD);
+                }
+                crate::ce_channel::encode(
+                    free,
+                    pages,
+                    method,
+                    tx.trace[16],
+                    tx.trace[14],
+                    tx.request,
+                )
+                .ok_or(BAD)?
+            }
         };
         let payload = tx
             .request
@@ -73,6 +128,66 @@ impl<P: Port> Bus<'_, P> {
                     self.consumed(seq + 1, end)?;
                     let op = match op {
                         Resource(op) => op,
+                        Engine(cmd) => {
+                            let i = match cmd {
+                                EngineOp::Bind => 51,
+                                EngineOp::Create => 53,
+                                EngineOp::Free => 55,
+                            };
+                            tx.trace[i + 1] = p.payload.len() as u32;
+                            let result = ce_bind::reply(cmd, tx.trace[14], payload, p.payload);
+                            if p.result != 0 || result != Some(0) || p.payload.len() != len {
+                                tx.trace[6] = p.result;
+                                tx.trace[7] = result.unwrap_or(u32::MAX);
+                                return Err(if p.result != 0 || result.is_some_and(|v| v != 0) {
+                                    -121
+                                } else {
+                                    BAD
+                                });
+                            }
+                            tx.trace[i] = 1;
+                            return Ok(());
+                        }
+                        Channel { free, .. } => {
+                            let i = usize::from(free);
+                            tx.trace[39 + i] = p.payload.len() as u32;
+                            if !free && p.payload.len() == 392 {
+                                // Only changed-word positions, status and scalar
+                                // channel properties. Never log VRAM or DMA addresses.
+                                for (i, (a, b)) in payload
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .zip(p.payload.as_chunks::<4>().0)
+                                    .enumerate()
+                                {
+                                    if a != b
+                                        && let Some(mask) = tx.trace[43..47].get_mut(i / 32)
+                                    {
+                                        *mask |= 1u32 << (i % 32);
+                                    }
+                                    match i {
+                                        4 => tx.trace[47] = u32::from_le_bytes(*b),
+                                        13 => tx.trace[48] = u32::from_le_bytes(*b),
+                                        41 => tx.trace[49] = u32::from_le_bytes(*b),
+                                        42 => tx.trace[50] = u32::from_le_bytes(*b),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            let result = crate::ce_channel::reply(free, payload, p.payload);
+                            if p.result != 0 || result != Some(0) || p.payload.len() != len {
+                                tx.trace[6] = p.result;
+                                tx.trace[7] = result.unwrap_or(u32::MAX);
+                                return Err(if p.result != 0 || result.is_some_and(|v| v != 0) {
+                                    -121
+                                } else {
+                                    BAD
+                                });
+                            }
+                            tx.trace[37 + i] = 1;
+                            return Ok(());
+                        }
                         Discover(i) => {
                             let fields: &mut [u32; 4] =
                                 (&mut tx.trace[13..17]).try_into().map_err(|_| BAD)?;
@@ -151,19 +266,91 @@ impl<P: Port> Bus<'_, P> {
         }
     }
 
+    // Never retry an allocation with ambiguous ownership. The single-use
+    // session is retired, leaving the global unload as the only operation.
+    #[inline(never)]
+    fn channel_cycle(
+        &mut self,
+        s: &mut Session,
+        tx: &mut Transaction<'_>,
+        pages: [u64; 2],
+    ) -> Finish {
+        let mut method = 0u64;
+        if let Err(e) = status(self.port.channel_ready(&mut method)) {
+            tx.trace[41] = e as u32;
+            return Finish::Reclaim(Err(e));
+        }
+        let bytes = u64::from(tx.trace[16]);
+        if !(1..=65536).contains(&bytes)
+            || method == 0
+            || !method.is_multiple_of(PAGE as u64)
+            || method
+                .checked_add(bytes - 1)
+                .is_none_or(|last| last > self.args[8])
+            || method == tx.root[0]
+        {
+            tx.trace[41] = BAD as u32;
+            return Finish::Reclaim(Err(BAD));
+        }
+        tx.trace[42] = 1;
+        let alloc = Channel {
+            free: false,
+            pages,
+            method,
+        };
+        let free = Channel {
+            free: true,
+            pages,
+            method,
+        };
+        // One fixed sequence per explicitly selected step. No SCHEDULE
+        // or queue memory publication on any path, including recovery.
+        let ops: &[Request] = match tx.root[2] {
+            5 => &[alloc, free],
+            6 => &[alloc, Engine(EngineOp::Bind), free],
+            7 => &[
+                alloc,
+                Engine(EngineOp::Bind),
+                Engine(EngineOp::Create),
+                Engine(EngineOp::Free),
+                free,
+            ],
+            _ => return Finish::Retire(BAD),
+        };
+        for &op in ops {
+            if let Err(e) = self.vm_call(s, tx, op) {
+                tx.trace[0] = match op {
+                    Channel { free, .. } => 14 + u32::from(free),
+                    Engine(EngineOp::Bind) => 16,
+                    Engine(EngineOp::Create) => 17,
+                    Engine(EngineOp::Free) => 18,
+                    _ => 19,
+                };
+                tx.trace[41] = e as u32;
+                tx.trace[8] = self.report[17].min(u32::from(u16::MAX));
+                tx.trace[9] = self.report[18].min(u32::from(u16::MAX));
+                return Finish::Retire(e);
+            }
+        }
+
+        tx.trace[42] = 0;
+        Finish::Reclaim(Ok(()))
+    }
+
     #[inline(never)]
     pub(super) fn vm_cycle(
         &mut self,
         s: &mut Session,
         wire: &mut [u8],
         request: &mut [u8],
+        saved: &mut [u8],
     ) -> Result<()> {
         let mut root = [0; 3];
         status(self.port.vm_root(&mut root))?;
         if root == [0; 3] {
             return Ok(());
         } // Step 5 does not request a VM.
-        if root[2] > 4
+        if root[2] > 7
             || root[1] != u64::from(ENTRIES)
             || root[0] == 0
             || !root[0].is_multiple_of(4096)
@@ -179,7 +366,7 @@ impl<P: Port> Bus<'_, P> {
             root,
             wire,
             request,
-            trace: [0; 37],
+            trace: [0; 57],
             set_denied: false,
         };
         tx.trace[3] = 1;
@@ -213,13 +400,12 @@ impl<P: Port> Bus<'_, P> {
         }
 
         if root[2] >= 1 && result.is_ok() {
-            // Validate a live allocation between confirmed SET and UNSET.
-            // Neither handle is exposed to firmware. No second arena exists
-            // until the post-stop image check. Never skip teardown on error.
-            let placement = s
-                .info
-                .as_ref()
-                .and_then(|cfg| s.regions.get(..cfg.usable))
+            // The allocator owns an immutable snapshot, separate from the
+            // mutable session that must keep processing firmware events.
+            let regions = s.regions;
+            let usable = s.info.as_ref().map(|cfg| cfg.usable);
+            let placement = usable
+                .and_then(|n| regions.get(..n))
                 .ok_or(BAD)
                 .and_then(|ranges| {
                     let device = self.args[3].checked_add(1).ok_or(BAD)?;
@@ -239,30 +425,36 @@ impl<P: Port> Bus<'_, P> {
                     let target = match root[2] {
                         2 => Target::Read,
                         3 => Target::Patterns,
-                        4 => Target::Context {
+                        4..=7 => Target::Context {
                             root: root[0],
                             methods: tx.trace[16],
                         },
                         _ => return Err(BAD),
                     };
                     let mut report = [0; 12];
-                    let result = crate::ce_vram::with_pinned(
-                        device,
-                        epoch,
-                        epoch,
-                        cutoff,
-                        ranges,
-                        |a, b| {
-                            super::pramin::probe(
-                                &mut self.port,
+                    let result =
+                        crate::ce_vram::with_lease(device, epoch, epoch, cutoff, ranges, |a, b| {
+                            let rc = super::pramin::probe(
+                                self,
+                                |bus| {
+                                    if root[2] >= 5 {
+                                        bus.channel_cycle(s, &mut tx, [a, b])
+                                    } else {
+                                        Finish::Reclaim(Ok(()))
+                                    }
+                                },
                                 [a, b],
                                 target,
                                 epoch,
-                                tx.wire,
+                                saved,
                                 &mut report,
-                            )
-                        },
-                    );
+                            );
+                            if tx.trace[42] != 0 {
+                                Finish::Retire(rc.err().unwrap_or(BAD))
+                            } else {
+                                Finish::Reclaim(rc)
+                            }
+                        });
                     if let Err(e) = result {
                         report[7] = e as u32;
                     }
@@ -272,7 +464,9 @@ impl<P: Port> Bus<'_, P> {
             match placement {
                 Ok(words) => tx.trace[21..25].copy_from_slice(&words),
                 Err(e) => {
-                    tx.trace[0] = 13;
+                    if tx.trace[0] == 0 {
+                        tx.trace[0] = 13;
+                    }
                     tx.trace[12] = e as u32;
                     tx.trace[20] = e as u32;
                     result = Err(e);
@@ -284,7 +478,7 @@ impl<P: Port> Bus<'_, P> {
         // retain the directory through global quiescence rather than free a
         // possibly bound VA space. A failed UNSET also blocks parent FREE.
         let uncertain = tx.trace[1] & 16 != 0 && tx.trace[2] & 16 == 0 && !tx.set_denied;
-        if !uncertain && s.host.fault.is_none() && s.pending.is_none() {
+        if !uncertain && tx.trace[42] == 0 && s.host.fault.is_none() && s.pending.is_none() {
             for op in RELEASE {
                 if tx.trace[2] & (1 << (9 - op as u32)) == 0 {
                     continue;

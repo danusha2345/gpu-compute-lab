@@ -45,6 +45,27 @@ pub(crate) fn with_pinned<F>(
 where
     F: FnOnce(u64, u64) -> Result<(), i32>,
 {
+    with_lease(device, epoch, owner, cutoff, ranges, |a, b| {
+        Finish::Reclaim(probe(a, b))
+    })
+}
+
+// Retire the entire single-use arena on loss of channel ownership. The
+// caller must not create another arena for this session before quiescence.
+pub(crate) enum Finish {
+    Reclaim(Result<(), i32>),
+    Retire(i32),
+}
+
+#[inline(never)]
+pub(crate) fn with_lease(
+    device: u64,
+    epoch: u64,
+    owner: u64,
+    cutoff: u64,
+    ranges: &[Range],
+    probe: impl FnOnce(u64, u64) -> Finish,
+) -> Result<[u32; 4], i32> {
     if !(1..=1 << 32).contains(&device)
         || epoch == 0
         || owner == 0
@@ -84,7 +105,7 @@ fn probe_pair(
     owner: u64,
     cutoff: u64,
     ranges: &[Range],
-    probe: impl FnOnce(u64, u64) -> Result<(), i32>,
+    probe: impl FnOnce(u64, u64) -> Finish,
 ) -> Result<[u32; 4], i32> {
     let total = arena.free_bytes();
     let ramin = arena.alloc(owner, PAGE, PAGE)?;
@@ -114,7 +135,10 @@ fn probe_pair(
 
     // Defer propagation until both pages have been returned and the
     // accounting has been checked, including after a failed device probe.
-    let result = probe(a.start, b.start);
+    let result = match probe(a.start, b.start) {
+        Finish::Reclaim(result) => result,
+        Finish::Retire(code) => return Err(code),
+    };
     for handle in [userd, ramin] {
         let before = arena.free_bytes();
         arena.unpin(owner, handle)?;
@@ -193,12 +217,27 @@ mod tests {
         // with_pinned would start from fresh slots and mask a leaked pin.
         let mut slots = [Slot::EMPTY; 2];
         let mut arena = Arena::new(1, 2, &ranges, &[], &mut slots).unwrap();
-        let rc = probe_pair(&mut arena, 3, 258 * PAGE, &ranges, |_, _| Err(-5));
+        let rc = probe_pair(&mut arena, 3, 258 * PAGE, &ranges, |_, _| {
+            Finish::Reclaim(Err(-5))
+        });
         assert_eq!(rc, Err(-5));
         assert_eq!(arena.free_bytes(), 2 * PAGE);
         let both = arena.alloc(4, 2 * PAGE, PAGE).unwrap();
         assert_eq!(arena.resolve(4, both), Ok(ranges[0]));
         arena.free(4, both).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_free_keeps_both_pages_unavailable_to_any_owner() {
+        let ranges = [span(256, 258)];
+        let mut slots = [Slot::EMPTY; 2];
+        let mut arena = Arena::new(1, 2, &ranges, &[], &mut slots).unwrap();
+        let rc = probe_pair(&mut arena, 3, 258 * PAGE, &ranges, |_, _| {
+            Finish::Retire(-110)
+        });
+        assert_eq!(rc, Err(-110));
+        assert_eq!(arena.free_bytes(), 0);
+        assert!(arena.alloc(4, PAGE, PAGE).is_err());
     }
 
     #[test]

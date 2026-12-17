@@ -6,6 +6,10 @@ mod bootstrap;
 #[cfg(gcl_hardware)]
 mod ce;
 #[cfg(any(test, gcl_hardware))]
+mod ce_channel;
+#[cfg(any(test, gcl_hardware))]
+mod ce_bind;
+#[cfg(any(test, gcl_hardware))]
 mod ce_context;
 #[cfg(gcl_hardware)]
 mod channel_stage;

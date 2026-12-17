@@ -24,7 +24,11 @@ mod vm;
 type Args = [u64; 11];
 type Report = [u32; 24];
 type Ranges = [[u64; 2]; info::MAX_REGIONS];
-const WORK: usize = PAGE * 18;
+// Four CPU-only pages beyond the RPC frame/session/region export keep
+// original VRAM bytes live even during nested ALLOC and FREE calls.
+const WORK: usize = PAGE * 22;
+const LAST_TX: usize = 20;
+const _: () = assert!(SLOTS > LAST_TX + 1);
 const REQUEST_BYTES: usize = 24 + 3212; // RM header + FIFO device table
 const UNLOAD: u32 = 47;
 const STALE: i32 = -116;
@@ -51,6 +55,9 @@ pub(super) trait Port {
         0
     }
     fn vm_record(&self, _words: &vm::Trace) {}
+    fn channel_ready(&mut self, _method: &mut u64) -> i32 {
+        -95
+    }
     fn pramin_open(&mut self, _pages: [u64; 2], _write: bool, _methods: u32) -> i32 {
         -95
     }
@@ -207,7 +214,7 @@ impl<P: Port> Transport for Bus<'_, P> {
             .ok_or(BAD)?;
         if write {
             let (seq, function, len) = self.request.take().ok_or(BAD)?;
-            if !(2..=15).contains(&seq)
+            if !(2..=LAST_TX as u32).contains(&seq)
                 || !matches!(
                     (self.report[0], function),
                     (4, info::GET) | (6, UNLOAD) | (10, 10 | 76 | 103)
@@ -369,7 +376,7 @@ fn diagnose<P: Port>(bus: &mut Bus<'_, P>, wire: &[u8]) {
 impl<P: Port> Bus<'_, P> {
     fn write_request(&mut self, off: usize, words: &[[u8; 4]; 1024]) -> Result<()> {
         if !self.started
-            || !(page_at(CMD, 2, 0)..=page_at(CMD, 15, 0)).contains(&off)
+            || !(page_at(CMD, 2, 0)..=page_at(CMD, LAST_TX, 0)).contains(&off)
             || !off.is_multiple_of(PAGE)
         {
             return Err(BAD);
@@ -553,6 +560,7 @@ impl<P: Port> Bus<'_, P> {
         wire: &mut [u8],
         request: &mut [u8],
         ranges: &mut Ranges,
+        saved: &mut [u8],
     ) -> Result<()> {
         let a = self.args;
         let last = a[7].checked_add(libos::BYTES as u64 - 1).ok_or(INVALID)?;
@@ -572,7 +580,7 @@ impl<P: Port> Bus<'_, P> {
         self.report[7] = cfg.gpc_mask;
         self.report[8] = cfg.tpcs;
         self.report[9] = cfg.regions;
-        let vm = self.vm_cycle(s, wire, request);
+        let vm = self.vm_cycle(s, wire, request, saved);
         // Keep the VM failure, but always try orderly shutdown when the
         // existing session and its queues still admit an unload.
         // NV_VGPU_MSG_FUNCTION_UNLOADING_GUEST_DRIVER, v1F_07:
@@ -651,7 +659,7 @@ unsafe fn invoke<P: Port>(
     }
     // SAFETY: all sizes and alignments checked. First 16 pages hold the
     // maximum frame, page 16 the session and zero request, page 17 ranges.
-    let (a, report, s, wire, request, ranges) = unsafe {
+    let (a, report, s, wire, request, ranges, saved) = unsafe {
         let local = work.add(packet::MAX_WIRE).cast::<Session>();
         local.write(Session::default());
         (
@@ -661,6 +669,7 @@ unsafe fn invoke<P: Port>(
             core::slice::from_raw_parts_mut(work, packet::MAX_WIRE),
             core::slice::from_raw_parts_mut(work.add(17 * PAGE - REQUEST_BYTES), REQUEST_BYTES),
             &mut *work.add(17 * PAGE).cast::<Ranges>(),
+            core::slice::from_raw_parts_mut(work.add(18 * PAGE), 4 * PAGE),
         )
     };
     report.fill(0);
@@ -675,7 +684,7 @@ unsafe fn invoke<P: Port>(
         captured: 0,
         request: None,
     };
-    let result = bus.run(s, wire, request, ranges);
+    let result = bus.run(s, wire, request, ranges, saved);
     bus.report[11] = s.host.tx_seq;
     bus.report[12] = s.host.rx_seq;
     bus.report[13] = bus.load(CMD + WRITE);
@@ -713,6 +722,7 @@ mod pci {
         fn gcl_live_sync(port: *mut c_void, op: u32);
         fn gcl_vm_root(port: *mut c_void, out: *mut u64) -> i32;
         fn gcl_vm_record(port: *mut c_void, words: *const u32);
+        fn gcl_ce_ready(port: *mut c_void, method: *mut u64) -> i32;
         fn gcl_pramin_open(port: *mut c_void, a: u64, b: u64, write: u32, methods: u32) -> i32;
         fn gcl_pramin_io(port: *mut c_void, op: u32, slot: u32, data: *mut u8) -> i32;
         fn gcl_seq_core(port: *mut c_void, op: u32) -> i32;
@@ -737,6 +747,9 @@ mod pci {
         fn pramin_io(&mut self, op: u32, slot: u32, data: Option<&mut [u8; PAGE]>) -> i32 {
             let buf = data.map_or(core::ptr::null_mut(), |d| d.as_mut_ptr());
             unsafe { gcl_pramin_io(self.0, op, slot, buf) }
+        }
+        fn channel_ready(&mut self, method: &mut u64) -> i32 {
+            unsafe { gcl_ce_ready(self.0, method) }
         }
         fn vm_record(&self, words: &vm::Trace) {
             unsafe { gcl_vm_record(self.0, words.as_ptr()) }
@@ -778,7 +791,7 @@ mod pci {
     /// initialized buffers: 179 coherent LibOS pages (CPU-only until start),
     /// args[11] = BAR0, BAR1, BAR3, BDF, TASK_SIZE, FB, first reserved,
     /// LibOS DMA, mask, WPR metadata DMA, nonzero epoch. CPU-private work
-    /// is 18 pages, aligned to 8. Report holds 24 u32s. Keep these alive
+    /// is 22 pages, aligned to 8. Report holds 24 u32s. Keep these alive
     /// across all callbacks. The clock must advance in microseconds.
     ///
     /// report[0..7] = phase, launch attempted, INIT_DONE, config received,

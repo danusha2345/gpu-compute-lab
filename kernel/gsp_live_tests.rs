@@ -26,6 +26,18 @@ enum Mode {
     Ce,
     CeDenied,
     CeOnePage,
+    Ch,
+    Bind,
+    Obj,
+    BindDenied,
+    ObjDenied,
+    ObjBusy,
+    ChShortFree,
+    ChBadDma,
+    ChDeny,
+    ChShort,
+    ChFree,
+    ChForeign,
     Context,
     ContextBad,
     ContextNoMem,
@@ -80,7 +92,40 @@ enum Mode {
 }
 
 impl Mode {
+    fn channel(self) -> bool {
+        matches!(
+            self,
+            Self::Ch
+                | Self::Bind
+                | Self::Obj
+                | Self::BindDenied
+                | Self::ObjDenied
+                | Self::ObjBusy
+                | Self::ChShortFree
+                | Self::ChBadDma
+                | Self::ChDeny
+                | Self::ChShort
+                | Self::ChFree
+                | Self::ChForeign
+        )
+    }
+    fn retained(self) -> bool {
+        matches!(
+            self,
+            Self::ChDeny
+                | Self::ChShort
+                | Self::ChFree
+                | Self::ChForeign
+                | Self::BindDenied
+                | Self::ObjDenied
+                | Self::ObjBusy
+                | Self::ChShortFree
+        )
+    }
     fn vm(self) -> bool {
+        if self.channel() {
+            return true;
+        }
         matches!(
             self,
             Self::Vm
@@ -178,7 +223,7 @@ impl Peer {
         // does not access the allocation during this synchronous callback.
         let image = unsafe { core::slice::from_raw_parts_mut(self.ptr, libos::BYTES) };
         let put = get(image, CMD + WRITE);
-        assert!(matches!(put, 3 | 4) || self.mode.vm() && (5..=16).contains(&put));
+        assert!(matches!(put, 3 | 4) || self.mode.vm() && (5..=21).contains(&put));
         let off = page_at(CMD, (put - 1) as usize, 0);
         let req = &image[off..off + PAGE];
         assert_eq!(get(req, 36), put - 1);
@@ -219,7 +264,73 @@ impl Peer {
             }
             let client = 0xc1d0_0001;
             assert_eq!(get(&reply, 0), client);
-            if function == 76 && get(&reply, 8) == 0x801813 {
+            if self.mode.channel() && get(&reply, 8) == 0xf1f0_0000 {
+                // Both pages must still contain the staged context. Alter
+                // RAMFC like firmware would, to expose premature restoration.
+                let mut m = self.memory.borrow_mut();
+                assert_eq!(m.len(), 2 * PAGE);
+                assert_eq!(self.access.get(), 19);
+                assert_eq!(get(&m, 512), 0x1000_2c06);
+                assert!(m[PAGE..].iter().all(|&x| x == 0));
+                if function == 103 {
+                    assert_eq!((put, reply.len(), get(&reply, 12)), (11, 392, 0xc56f));
+                    assert_eq!(get(&reply, 32 + 128), 11);
+                    assert_eq!(get(&reply, 32 + 144), 0x100000);
+                    assert_eq!(get(&reply, 32 + 168), 0x101000);
+                    assert_eq!(get(&reply, 32 + 216), 0x30000000);
+                    m[7] = 0xc5;
+                    set(&mut reply, 164, 0x108);
+                    set(&mut reply, 272, 0x55AA);
+                    if self.mode == Mode::ChDeny {
+                        set(&mut reply, 16, 0x56);
+                    }
+                    if self.mode == Mode::ChShort {
+                        reply.clear();
+                    }
+                } else {
+                    let last = match self.mode {
+                        Mode::Bind => 13,
+                        Mode::Obj => 15,
+                        _ => 12,
+                    };
+                    assert_eq!((put, function, reply.len()), (last, 10, 16));
+                    assert_eq!(m[7], 0xc5);
+                    match self.mode {
+                        Mode::ChFree => set(&mut reply, 12, 0x56),
+                        Mode::ChForeign => set(&mut reply, 8, 0xf1f00001),
+                        Mode::ChShortFree => reply.clear(),
+                        _ => (),
+                    }
+                }
+            } else if self.mode.channel() && get(&reply, 8) == 0xa06f0104 {
+                assert_eq!((put, function, reply.len()), (12, 76, 28));
+                assert_eq!(get(&reply, 4), 0xf1f00000);
+                assert_eq!(get(&reply, 24), 11);
+                if self.mode == Mode::BindDenied {
+                    set(&mut reply, 12, 0x56);
+                }
+            } else if self.mode.channel() && get(&reply, 8) == 0x4c7b5 {
+                assert_eq!(self.access.get(), 19);
+                assert_eq!(self.memory.borrow()[7], 0xc5);
+                match put {
+                    13 => {
+                        assert_eq!((function, reply.len()), (103, 40));
+                        assert_eq!(get(&reply, 4), 0xf1f00000);
+                        assert_eq!(get(&reply, 12), 0xc7b5);
+                        assert_eq!((get(&reply, 32), get(&reply, 36)), (1, 11));
+                        if self.mode == Mode::ObjDenied {
+                            set(&mut reply, 16, 0x56);
+                        }
+                    }
+                    14 => {
+                        assert_eq!((function, reply.len()), (10, 16));
+                        if self.mode == Mode::ObjBusy {
+                            set(&mut reply, 12, 0x55);
+                        }
+                    }
+                    _ => panic!("unexpected child RPC"),
+                }
+            } else if function == 76 && get(&reply, 8) == 0x801813 {
                 assert_eq!(get(&reply, 24), 0x1000_2000);
                 assert_eq!(get(&reply, 32), 4);
                 assert_eq!(get(&reply, 36), 1);
@@ -311,15 +422,27 @@ fn get(image: &[u8], off: usize) -> u32 {
 }
 
 impl Port for &Peer {
+    fn channel_ready(&mut self, method: &mut u64) -> i32 {
+        assert!(self.mode.channel());
+        assert_eq!(self.access.get(), 19);
+        *method = if self.mode == Mode::ChBadDma {
+            0x1000_2000
+        } else {
+            0x30000000
+        };
+        0
+    }
     fn pramin_open(&mut self, pages: [u64; 2], write: bool, methods: u32) -> i32 {
         assert_eq!(pages, [0x100000, 0x101000]);
         assert_eq!(write, self.mode != Mode::PrRead);
         assert_eq!(
             methods,
-            if matches!(
-                self.mode,
-                Mode::Context | Mode::ContextBad | Mode::ContextNoMem
-            ) {
+            if self.mode.channel()
+                || matches!(
+                    self.mode,
+                    Mode::Context | Mode::ContextBad | Mode::ContextNoMem
+                )
+            {
                 4096
             } else {
                 0
@@ -372,7 +495,10 @@ impl Port for &Peer {
             }
             3 => {
                 assert!(data.is_none());
-                if self.mode != Mode::PrBus {
+                if self.mode.retained() {
+                    assert_eq!(n, 20);
+                    assert_eq!(m[7], 0xc5);
+                } else if self.mode != Mode::PrBus {
                     assert!(
                         m.iter()
                             .copied()
@@ -396,6 +522,9 @@ impl Port for &Peer {
                 4,
                 match self.mode {
                     Mode::Ce | Mode::CeDenied | Mode::CeOnePage => 1,
+                    Mode::Bind | Mode::BindDenied => 6,
+                    Mode::Obj | Mode::ObjDenied | Mode::ObjBusy => 7,
+                    m if m.channel() => 5,
                     Mode::Context | Mode::ContextBad | Mode::ContextNoMem => 4,
                     Mode::PrRead => 2,
                     Mode::PrWrite
@@ -417,11 +546,46 @@ impl Port for &Peer {
     }
     fn vm_record(&self, t: &vm::Trace) {
         let (failed, sent, confirmed, checks) = match self.mode {
-            Mode::Ce | Mode::PrRead | Mode::PrWrite | Mode::Context => {
+            mode if mode.retained() => {
+                let alloc = u32::from(!matches!(mode, Mode::ChDeny | Mode::ChShort));
+                assert_eq!((t[37], t[38], t[42]), (alloc, 0, 1));
+                assert_eq!(t[21..25], [0; 4]);
+                assert_eq!(t[28], 0);
+                assert_eq!(t[29], 1);
+                assert_ne!(t[41], 0);
+                let fail = match mode {
+                    Mode::BindDenied => 16,
+                    Mode::ObjDenied => 17,
+                    Mode::ObjBusy => 18,
+                    _ => 14 + alloc,
+                };
+                (fail, 0x1f, 0x1f, 2)
+            }
+            Mode::ChBadDma => {
+                assert_eq!(t[37..43], [0, 0, 0, 0, BAD as u32, 0]);
+                assert_eq!(t[28], 8192);
+                (13, 0x3ff, 0x3ff, 3)
+            }
+            Mode::Ce
+            | Mode::PrRead
+            | Mode::PrWrite
+            | Mode::Context
+            | Mode::Ch
+            | Mode::Bind
+            | Mode::Obj => {
                 match self.mode {
-                    Mode::Context => {
+                    Mode::Context | Mode::Ch | Mode::Bind | Mode::Obj => {
+                        if self.mode.channel() {
+                            assert_eq!(t[37..43], [1, 1, 392, 16, 0, 0]);
+                            let expected = match self.mode {
+                                Mode::Obj => [1, 28, 1, 40, 1, 16],
+                                Mode::Bind => [1, 28, 0, 0, 0, 0],
+                                _ => [0; 6],
+                            };
+                            assert_eq!(t[51..], expected);
+                        }
                         assert_eq!(t[25..33], [1, 2, 16384, 8192, 1, 4, 1, 0]);
-                        assert_eq!(t[33..], [4096, 4096, 1, 1]);
+                        assert_eq!(t[33..37], [4096, 4096, 1, 1]);
                     }
                     Mode::PrRead => assert_eq!(t[25..33], [1, 0, 0, 0, 1, 0, 0, 0]),
                     Mode::PrWrite => assert_eq!(t[25..33], [1, 2, 16384, 8192, 1, 3, 1, 0]),
@@ -635,6 +799,18 @@ fn exercise(mode: Mode, expected: i32) -> (Report, Vec<u64>, Vec<u32>) {
 fn vm_lifetime_across_get_and_unload() {
     for (mode, rc, tx) in [
         (Mode::Ce, 0, 16),
+        (Mode::Ch, 0, 18),
+        (Mode::ChShortFree, BAD, 13),
+        (Mode::Bind, 0, 19),
+        (Mode::Obj, 0, 21),
+        (Mode::BindDenied, -121, 13),
+        (Mode::ObjDenied, -121, 14),
+        (Mode::ObjBusy, -121, 15),
+        (Mode::ChBadDma, BAD, 16),
+        (Mode::ChShort, BAD, 12),
+        (Mode::ChDeny, -121, 12),
+        (Mode::ChFree, -121, 13),
+        (Mode::ChForeign, BAD, 13),
         (Mode::Context, 0, 16),
         (Mode::ContextBad, -84, 16),
         (Mode::ContextNoMem, -12, 16),

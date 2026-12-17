@@ -552,6 +552,9 @@ struct gcl_live {
     dma_addr_t addr[3];
     u64 dma[8], args[11], mmu[16];
     u32 start[16], stop[16], rpc[24];
+    u32 vm[25];
+    u64 *root, binding[12];
+    dma_addr_t root_dma;
     u8 *work;
     u64 *leaf;
     bool launched, done;
@@ -576,7 +579,7 @@ static bool gcl_seq_owned(struct gcl_port *port)
 {
     struct gcl_live *run = port->run;
 
-    return run && run->step == 5 && run->launched && run->start[0] == 100 &&
+    return run && run->step >= 5 && run->launched && run->start[0] == 100 &&
            port->master && !port->pending && !port->bad;
 }
 
@@ -626,6 +629,132 @@ int gcl_seq_put(struct gcl_port *port, u32 addr, u32 value)
     }
 }
 
+extern int gcl_mmu_root(const u64 *, u8 *, const u64 *, u64 *);
+int gcl_vm_root(struct gcl_port *, u64 *);
+void gcl_vm_record(struct gcl_port *, const u32 *);
+
+static int gcl_vm_check(struct gcl_port *port, bool prepare)
+{
+    struct gcl_live *run = port->run;
+    struct gcl_stage *s = port->stage;
+    u64 cfg[8] = { run->root_dma, s->channel_dma[0], s->mask, 0,
+                   s->params[3] + 1, run->args[10], run->args[10], prepare };
+
+    if (!run->root || !s->count || !run->args[10] ||
+        run->args[3] != (((u32)port->p->bus->number << 8) | port->p->devfn))
+        return -ESTALE;
+    dma_rmb();
+    return gcl_mmu_root(cfg, s->channel[0], run->root, run->binding);
+}
+
+/* No channel or application pages are installed in the new address space.
+ * All coherent objects remain pinned until UNSET and global shutdown. */
+static bool gcl_root_overlaps(dma_addr_t root, u64 base, size_t bytes)
+{
+    return base < root + PG && (base >= root || root - base < bytes);
+}
+
+static int gcl_vm_prepare(struct gcl_port *port, dma_addr_t frts, size_t bytes,
+                          struct iommu_domain *domain)
+{
+    struct gcl_live *run = port->run;
+    struct gcl_stage *s = port->stage;
+    dma_addr_t root;
+    unsigned int i;
+
+    run->root = dma_alloc_coherent(&port->p->dev, PG, &run->root_dma, GFP_KERNEL);
+    if (!run->root)
+        return -ENOMEM;
+    root = run->root_dma;
+    if (!root || !IS_ALIGNED(root, PG) || root > s->mask - (PG - 1) ||
+        !iommu_iova_to_phys(domain, root) ||
+        gcl_root_overlaps(root, port->flush_dma, PG) ||
+        gcl_root_overlaps(root, frts, bytes) ||
+        gcl_root_overlaps(root, s->lib_dma, LIB_LEN) ||
+        gcl_root_overlaps(root, s->boot_dma, BOOT_LEN))
+        return -ERANGE;
+    for (i = 0; i < s->count; i++)
+        if (gcl_root_overlaps(root, s->channel_dma[i], CH_LEN))
+            return -ERANGE;
+    for (i = 0; i < s->n; i++)
+        if (root == s->w->dma[i])
+            return -ERANGE;
+    for (i = 0; i < ARRAY_SIZE(run->copy); i++)
+        if (gcl_root_overlaps(root, run->addr[i], run->bytes[i]))
+            return -ERANGE;
+    memset(run->root, 0, PG);
+    dma_wmb();
+    return gcl_vm_check(port, true);
+}
+
+int gcl_vm_root(struct gcl_port *port, u64 *out)
+{
+    struct gcl_live *run = port->run;
+    int rc;
+
+    if (!out || !gcl_seq_owned(port))
+        return -EPERM;
+    out[0] = out[1] = out[2] = 0;
+    if (run->step == 5)
+        return 0;
+    if (run->step < 6 || !port->installed || readl(port->bar) != run->boot0)
+        return -ENODEV;
+    rc = gcl_vm_check(port, false);
+    if (!rc) {
+        out[0] = run->binding[0];
+        out[1] = run->binding[1];
+        out[2] = run->step == 7;
+        dma_wmb();
+    }
+    return rc;
+}
+
+void gcl_vm_record(struct gcl_port *port, const u32 *words)
+{
+    struct gcl_live *run = port->run;
+
+    if (!run || run->step < 6 || !words || run->vm[3]) {
+        port->bad = true;
+        return;
+    }
+    memcpy(run->vm, words, sizeof(run->vm));
+}
+
+static int gcl_vm_verify(struct gcl_port *port)
+{
+    struct gcl_live *run = port->run;
+    u32 *t = run->vm;
+    int rc = run->done ? gcl_vm_check(port, false) : -EBUSY;
+    u32 expected = run->step == 7 ? 16 : 14;
+
+    if (run->step == 7) {
+        dev_info(&port->p->dev, "GCL_CE_INFO count=%u engine=%u runlist=%u methods=%u scheduled=0 rc=%d\n",
+                 t[13], t[14], t[15], t[16], (int)t[17]);
+        if (!rc && (!t[13] || t[13] > 10 || t[14] > 9 || t[15] > 255 ||
+                    !t[16] || t[16] > SZ_64K || t[17]))
+            rc = -EIO;
+        dev_info(&port->p->dev, "GCL_CE_VRAM pages=%u bytes=%llu free_before=%llu free_held=%llu free_after=%llu pinned_busy=%u written=0 rc=%d\n",
+                 t[21] - min(t[21], t[22]), (u64)(t[21] - min(t[21], t[22])) * PG,
+                 (u64)t[21] * PG, (u64)t[22] * PG, (u64)t[23] * PG, t[24], (int)t[20]);
+        if (!rc && (t[20] || t[21] < 2 || (u64)t[21] * PG > port->stage->first ||
+                    t[21] - 2 != t[22] || t[21] != t[23] || t[24] != 2))
+            rc = -EIO;
+    }
+
+    dev_info(&port->p->dev, "GCL_ROOT_ACK set_bytes=%u unset_bytes=%u mapped_pages=0\n",
+             t[18], t[19]);
+    dev_info(&port->p->dev, "GCL_VM failed=%u sent=%x ok=%x checks=%u entries=%u flags=%u rpc=%x rm=%x fn=%u len=%u seq=%u,%u rc=%d post=%d\n",
+             t[0],t[1],t[2],t[3],t[4],t[5],t[6],t[7],t[8],t[9],t[10],t[11],(int)t[12],rc);
+    if (rc)
+        return rc;
+    if (t[0] || t[1] != 0x3ff || t[2] != 0x3ff || t[3] != 3 ||
+        t[4] != 4 || t[5] != 1 || t[6] || t[7] || t[8] || t[9] ||
+        t[10] || t[11] || t[12] || t[18] != 56 || t[19] != 32 ||
+        run->rpc[11] != expected || run->rpc[13] != expected || run->rpc[14] != expected)
+        return -EIO;
+    return 0;
+}
+
 static int gcl_live_prepare(struct gcl_port *port, u32 boot0, u32 step)
 {
     static atomic64_t epochs = ATOMIC64_INIT(0);
@@ -645,7 +774,7 @@ static int gcl_live_prepare(struct gcl_port *port, u32 boot0, u32 step)
     run->bytes[2] = s->meta[10];
     run->dma[4] = le64_to_cpu(s->req->metadata[14]);
     run->dma[5] = le64_to_cpu(s->req->metadata[21]);
-    if (step == 5) {
+    if (step >= 5) {
         /* This system-info encoder only covers PCI devices without
          * ACPI method data. Do not invent a platform description. */
         if (ACPI_HANDLE(&port->p->dev) || !s->count)
@@ -670,7 +799,7 @@ static int gcl_live_prepare(struct gcl_port *port, u32 boot0, u32 step)
         if (!run->args[10])
             return -EOVERFLOW;
     }
-    for (i = step == 5 ? 0 : 1; i < ARRAY_SIZE(cpu); i++) {
+    for (i = step >= 5 ? 0 : 1; i < ARRAY_SIZE(cpu); i++) {
         size_t bytes = run->bytes[i];
         u64 max = min_t(u64, DMA_BIT_MASK(40), s->mask);
 
@@ -696,6 +825,8 @@ static void gcl_live_release(struct gcl_port *port)
     if (!run)
         return;
     if (!port->stage->quarantine) {
+        if (run->root)
+            dma_free_coherent(&port->p->dev, PG, run->root, run->root_dma);
         for (i = 0; i < ARRAY_SIZE(run->copy); i++)
             if (run->copy[i])
                 dma_free_coherent(&port->p->dev, run->bytes[i], run->copy[i], run->addr[i]);
@@ -712,7 +843,7 @@ int gcl_live_platform(struct gcl_port *port, u64 *out)
     struct pci_dev *p = port->p;
     struct gcl_live *run = port->run;
 
-    if (!run || run->step != 5 || run->launched || stopped(s) || pci_domain_nr(p->bus) ||
+    if (!run || run->step < 5 || run->launched || stopped(s) || pci_domain_nr(p->bus) ||
         readl(port->bar) != run->boot0 || !out)
         return -ENODEV;
     out[0] = pci_resource_start(p, 0);
@@ -791,6 +922,9 @@ static int gcl_live_mmu(struct gcl_port *port)
         cfg[11] = 0;
         rc = gcl_mmu_live(cfg, ranges, s->channel[0], run->leaf, run->mmu);
     }
+    /* Cross-check the independent post-stop reconstruction. */
+    if (!rc && run->step == 7 && (u64)run->vm[23] * PG != run->mmu[0])
+        rc = -EIO;
     dev_info(&p->dev, "GCL_MMU regions=%u usable=%llu free=%llu pte_checked=%u published=0 rc=%d\n",
              run->rpc[10], run->mmu[0], run->mmu[1], !rc, rc);
     return rc;
@@ -805,7 +939,7 @@ static int gcl_live_cycle(struct gcl_port *port)
     u32 action = 4;
     int rc = 0, end;
 
-    if (r->step == 5) {
+    if (r->step >= 5) {
         rc = gcl_gsp_live(port, s->lib, LIB_LEN, r->args, r->work, GCL_LIVE_WORK, q);
         if (r->seq_count)
             dev_info(dev, "GCL_SEQ_END commands=%u runs=%u op=%u reg=%08x\n",
@@ -827,7 +961,13 @@ static int gcl_live_cycle(struct gcl_port *port)
                  readl(port->bar + 0x1fa828) || (readl(port->bar + 0x111388) & BIT(7))))
         end = -EIO;
     r->done = !end;
-    if (r->step == 5) {
+    if (r->step >= 6) {
+        int vm_rc = gcl_vm_verify(port);
+
+        if (!rc)
+            rc = vm_rc;
+    }
+    if (r->step >= 5) {
         dev_info(dev, "GCL_LIVE phase=%u launch=%u init=%u config=%u unloading=%u ack=%u stopped=%u gpc=%x tpcs=%u regions=%u usable=%u tx=%u rx=%u cmd=%u,%u msg=%u,%u last=%x len=%u result=%x private=%x seq=%u,%u detail=%x rc=%d\n",
                  q[0],q[1],q[2],q[3],q[4],q[5],q[6],q[7],q[8],q[9],q[10],q[11],
                  q[12],q[13],q[14],q[15],q[16],q[17],q[18],q[19],q[20],q[21],q[22],q[23],rc);
@@ -847,7 +987,7 @@ static int gcl_live_cycle(struct gcl_port *port)
     }
     if (z[0] != 100 || !z[6] || !z[14] || z[8] || z[10])
         return -EIO;
-    return r->step == 5 ? gcl_live_mmu(port) : 0;
+    return r->step >= 5 ? gcl_live_mmu(port) : 0;
 }
 
 /* GA102 PFB sysmem flush target. A previous driver's IOVA may not
@@ -912,7 +1052,7 @@ static int gcl_flush_unbind(struct gcl_port *port)
 }
 
 /* Step 3 transfers FRTS only. Step 4 tests shutdown with SB and unload.
- * Only step 5 supplies the actual GSP-RM images to the loader. */
+ * Steps 5-7 supply R535. Steps 6-7 register and revoke an empty root. */
 int gcl_stage_engine(struct gcl_stage *s, u32 boot0, u32 step)
 {
     struct pci_dev *p = s->pci;
@@ -928,7 +1068,7 @@ int gcl_stage_engine(struct gcl_stage *s, u32 boot0, u32 step)
     int rc = -EINVAL;
 
     mutex_lock(&s->lock);
-    if (s->used || !s->rom_checked || step < 1 || step > 5 || s->fixture ||
+    if (s->used || !s->rom_checked || step < 1 || step > 7 || s->fixture ||
         s->wpr_hi || (s->rv & BIT(7)) || !bytes || bytes > SZ_1M ||
         s->fw_bytes != bytes * 2 || pci_resource_len(p, 0) < SZ_16M)
         goto out;
@@ -977,6 +1117,8 @@ int gcl_stage_engine(struct gcl_stage *s, u32 boot0, u32 step)
         rc = -ENODEV;
     if (!rc && step >= 3)
         rc = gcl_flush_bind(&port, domain);
+    if (!rc && step >= 6)
+        rc = gcl_vm_prepare(&port, dma, bytes, domain);
     if (!rc)
         rc = gcl_ga102_falcon(&port, boot0, s->meta, dma, min(step, 3U), stats);
     if (port.master || port.pending)

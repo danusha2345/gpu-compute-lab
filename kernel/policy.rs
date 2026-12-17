@@ -20,8 +20,14 @@ mod gpfifo;
 // The physical transport shares the protocol with the isolated harness.
 #[cfg_attr(gcl_hardware, allow(dead_code))]
 mod gsp;
+#[cfg(test)]
+mod gsp_ce_plan;
 mod inventory;
 mod mmu_live;
+#[cfg(any(test, gcl_hardware))]
+mod mmu_root;
+#[cfg(any(test, gcl_hardware))]
+mod ce_vram;
 mod nv_mmu;
 #[cfg(not(gcl_hardware))]
 mod nv_space;

@@ -16,17 +16,20 @@ use core::mem::{align_of, size_of};
 #[cfg(test)]
 #[path = "gsp_live_tests.rs"]
 mod tests;
+#[path = "gsp_vm.rs"]
+mod vm;
 
 type Args = [u64; 11];
 type Report = [u32; 24];
 type Ranges = [[u64; 2]; info::MAX_REGIONS];
 const WORK: usize = PAGE * 18;
+const REQUEST_BYTES: usize = 24 + 3212; // RM header + FIFO device table
 const UNLOAD: u32 = 47;
 const STALE: i32 = -116;
 const INVALID: i32 = -22;
 const _: () = assert!(
     packet::MAX_WIRE == PAGE * 16
-        && size_of::<Session>() + info::BYTES <= PAGE
+        && size_of::<Session>() + REQUEST_BYTES <= PAGE
         && align_of::<Session>() <= 8
         && size_of::<Ranges>() <= PAGE
 );
@@ -41,6 +44,11 @@ pub(super) trait Port {
     fn now(&self) -> u64;
     fn wait(&self, us: u32);
     fn mailbox(&self) -> u32;
+    fn vm_root(&self, out: &mut [u64; 3]) -> i32 {
+        *out = [0; 3];
+        0
+    }
+    fn vm_record(&self, _words: &vm::Trace) {}
     fn core(&mut self, _op: u32) -> i32 {
         -95
     }
@@ -61,6 +69,8 @@ struct Bus<'a, P> {
     started: bool,
     // Length of the current private, unacknowledged RX snapshot only.
     captured: usize,
+    // At most one typed, one-page command may be staged at a time.
+    request: Option<(u32, u32, usize)>,
 }
 
 fn platform(a: &Args) -> Result<Platform> {
@@ -188,21 +198,23 @@ impl<P: Port> Transport for Bus<'_, P> {
             .first_chunk_mut::<1024>()
             .ok_or(BAD)?;
         if write {
-            // Only the two one-page synchronous requests can be submitted.
-            let expected = match self.report[0] {
-                4 => (2, info::GET, 0),
-                6 => (3, UNLOAD, 1),
-                _ => return Err(BAD),
-            };
-            if (
-                u32::from_le_bytes(words[9]),
-                u32::from_le_bytes(words[15]),
-                u32::from_le_bytes(words[18]),
-            ) != expected
-                || off != page_at(CMD, expected.0 as usize, 0)
+            let (seq, function, len) = self.request.take().ok_or(BAD)?;
+            if !(2..=15).contains(&seq)
+                || !matches!(
+                    (self.report[0], function),
+                    (4, info::GET) | (6, UNLOAD) | (10, 10 | 76 | 103)
+                )
+                || u32::from_le_bytes(words[9]) != seq
+                || u32::from_le_bytes(words[15]) != function
+                || u32::from_le_bytes(words[18]) != seq - 2
+                || u32::from_le_bytes(words[14]) as usize != packet::RPC_HEADER + len
+                || off != page_at(CMD, seq as usize, 0)
+                || self.load(CMD + WRITE) != seq
+                || self.load(MSG + READ) != seq
             {
                 return Err(BAD);
             }
+
             return self.write_request(off, words);
         }
         // SAFETY: the owner holds only the current host TX or acquired RX
@@ -348,11 +360,14 @@ fn diagnose<P: Port>(bus: &mut Bus<'_, P>, wire: &[u8]) {
 
 impl<P: Port> Bus<'_, P> {
     fn write_request(&mut self, off: usize, words: &[[u8; 4]; 1024]) -> Result<()> {
-        if !self.started || !(off == page_at(CMD, 2, 0) || off == page_at(CMD, 3, 0)) {
+        if !self.started
+            || !(page_at(CMD, 2, 0)..=page_at(CMD, 15, 0)).contains(&off)
+            || !off.is_multiple_of(PAGE)
+        {
             return Err(BAD);
         }
         for (i, word) in words.iter().enumerate() {
-            // SAFETY: only fixed, host-owned GET and unload pages above.
+            // SAFETY: only the checked, host-owned CMD slot above.
             unsafe {
                 self.base
                     .add(off)
@@ -500,6 +515,8 @@ impl<P: Port> Bus<'_, P> {
         let end = self.deadline(5_000_000)?;
         self.report[0] = if unload { 6 } else { 4 };
         let now = self.check(end)?;
+        let seq = s.host.tx_seq;
+        self.request = Some((seq, function, request.len()));
         s.call(self, wire, function, request, now, end)?;
         if unload {
             self.report[4] = 1;
@@ -512,7 +529,7 @@ impl<P: Port> Bus<'_, P> {
             }
             match s.poll(self, wire, now) {
                 Ok(p) if p.function == function => {
-                    self.consumed(if unload { 4 } else { 3 }, end)?;
+                    self.consumed(seq + 1, end)?;
                     return Ok(());
                 }
                 Ok(_) => {}
@@ -539,13 +556,17 @@ impl<P: Port> Bus<'_, P> {
         s.launch_prepared(self, wire, a[10], a[9], self.port.now(), end)?;
         self.report[0] = 3;
         self.init(s, wire, end)?;
-        request.fill(0);
-        self.exchange(s, wire, request, info::GET)?;
+        let get = request.get_mut(..info::BYTES).ok_or(BAD)?;
+        get.fill(0);
+        self.exchange(s, wire, get, info::GET)?;
         let cfg = s.info.as_ref().ok_or(BAD)?;
         self.report[3] = 1;
         self.report[7] = cfg.gpc_mask;
         self.report[8] = cfg.tpcs;
         self.report[9] = cfg.regions;
+        let vm = self.vm_cycle(s, wire, request);
+        // Keep the VM failure, but always try orderly shutdown when the
+        // existing session and its queues still admit an unload.
         // NV_VGPU_MSG_FUNCTION_UNLOADING_GUEST_DRIVER, v1F_07:
         // bInPMTransition=0, bGc6Entering=0, padding, newLevel=0.
         self.exchange(s, wire, &[0; 8], UNLOAD)?;
@@ -561,6 +582,10 @@ impl<P: Port> Bus<'_, P> {
             }
         }
         self.report[6] = 1;
+        if let Err(code) = vm {
+            self.report[0] = 12;
+            return Err(code);
+        }
         self.report[0] = 9;
         let cfg = s.info.as_ref().ok_or(BAD)?;
         for (out, r) in ranges.iter_mut().zip(&s.regions).take(cfg.usable) {
@@ -626,7 +651,7 @@ unsafe fn invoke<P: Port>(
             &mut *out,
             &mut *local,
             core::slice::from_raw_parts_mut(work, packet::MAX_WIRE),
-            core::slice::from_raw_parts_mut(work.add(17 * PAGE - info::BYTES), info::BYTES),
+            core::slice::from_raw_parts_mut(work.add(17 * PAGE - REQUEST_BYTES), REQUEST_BYTES),
             &mut *work.add(17 * PAGE).cast::<Ranges>(),
         )
     };
@@ -640,6 +665,7 @@ unsafe fn invoke<P: Port>(
         base: lib,
         started: false,
         captured: 0,
+        request: None,
     };
     let result = bus.run(s, wire, request, ranges);
     bus.report[11] = s.host.tx_seq;
@@ -677,6 +703,8 @@ mod pci {
         fn gcl_live_platform(port: *mut c_void, out: *mut u64) -> i32;
         fn gcl_live_launch(port: *mut c_void, low: u32, high: u32) -> i32;
         fn gcl_live_sync(port: *mut c_void, op: u32);
+        fn gcl_vm_root(port: *mut c_void, out: *mut u64) -> i32;
+        fn gcl_vm_record(port: *mut c_void, words: *const u32);
         fn gcl_seq_core(port: *mut c_void, op: u32) -> i32;
         fn gcl_seq_reg(port: *mut c_void, addr: u32) -> u32;
         fn gcl_seq_put(port: *mut c_void, addr: u32, value: u32) -> i32;
@@ -690,6 +718,12 @@ mod pci {
     // SAFETY: C owns the locked port until return. The sequencer policy
     // checks requests before dispatch and the PCI adapter gates each access.
     impl Port for Pci {
+        fn vm_root(&self, out: &mut [u64; 3]) -> i32 {
+            unsafe { gcl_vm_root(self.0, out.as_mut_ptr()) }
+        }
+        fn vm_record(&self, words: &vm::Trace) {
+            unsafe { gcl_vm_record(self.0, words.as_ptr()) }
+        }
         fn snapshot(&self, out: &mut Args) -> i32 {
             unsafe { gcl_live_platform(self.0, out.as_mut_ptr()) }
         }

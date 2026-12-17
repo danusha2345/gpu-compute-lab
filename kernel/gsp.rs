@@ -17,6 +17,12 @@ pub(crate) mod packet;
 #[path = "gsp_registry.rs"]
 mod registry;
 #[cfg(any(test, gcl_hardware))]
+#[path = "gsp_rm_wire.rs"]
+mod rm_wire;
+#[cfg(any(test, gcl_hardware))]
+#[path = "gsp_ce_info.rs"]
+mod ce_info;
+#[cfg(any(test, gcl_hardware))]
 #[path = "gsp_seq_live.rs"]
 mod seq_live;
 #[path = "gsp_sequencer.rs"]
@@ -192,6 +198,13 @@ impl<const HOST: bool> Endpoint<HOST> {
         let Some(p) = packet::decode_for(out, firmware) else {
             return self.stop(BAD);
         };
+        if firmware && matches!(p.function, 10 | 76 | 103) {
+            // An omitted inner sequence never waives outer MQ integrity.
+            let inner = packet::rpc_sequence(out).ok_or(BAD)?;
+            if self.tx_seq < 4 || !(inner == 0 || Some(inner) == self.tx_seq.checked_sub(3)) {
+                return self.stop(BAD);
+            }
+        }
         if p.sequence != self.rx_seq || (p.result == REQUEST_RESULT) == HOST {
             return self.stop(BAD);
         }
@@ -324,6 +337,8 @@ impl Session {
                     }
                     return Err(BAD);
                 }
+            } else if firmware && matches!(function, 10 | 76 | 103) {
+                // VM validates the typed RM result and owns reverse release.
             } else if firmware && (function != 47 || p.result != 0 || !unload_ack(p.payload)) {
                 return Err(BAD);
             }

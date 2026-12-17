@@ -5,7 +5,7 @@
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 die() { echo "STOP: $*" >&2; exit 1; }
-[[ $EUID == 0 && $# -ge 3 && $# -le 7 && $1 == --idle-greeter ]] || die 'expected --idle-greeter BDF SHA256 [--hardware|--hardware-rom|--limits|--reset-falcon|--frts|--shutdown|--gsp] [(--boot-id | --stage | --channels N) [PEER]]'
+[[ $EUID == 0 && $# -ge 3 && $# -le 7 && $1 == --idle-greeter ]] || die 'expected --idle-greeter BDF SHA256 [--hardware|--hardware-rom|--limits|--reset-falcon|--frts|--shutdown|--gsp|--vm|--ce-info] [(--boot-id | --stage | --channels N) [PEER]]'
 bdf=$2
 hash=$3
 peer=
@@ -25,6 +25,8 @@ case ${1:-} in
     --frts) step=3 ;;
     --shutdown) step=4 ;;
     --gsp) step=5 ;;
+    --vm) step=6 ;;
+    --ce-info) step=7 ;;
 esac
 if (( step )); then hardware=1; rom=1; shift; fi
 if [[ ${1:-} == --hardware-rom ]]; then hardware=1; rom=1; shift; fi

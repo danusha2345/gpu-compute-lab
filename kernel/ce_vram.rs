@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! CPU-only RAMIN and USERD reservation check on a temporary R535 arena.
+//! No device memory access, persistent ownership or physical address export.
+use crate::vram::{Arena, PAGE, Range, Slot};
+
+const REGIONS: usize = 16;
+const LOW_GUARD: u64 = 1 << 20;
+const INVALID: i32 = -22;
+const BUSY: i32 = -16;
+const BAD_IMAGE: i32 = -84;
+const _: () = assert!(PAGE == 4096);
+
+fn pages(bytes: u64) -> Result<u32, i32> {
+    if !bytes.is_multiple_of(PAGE) {
+        return Err(BAD_IMAGE);
+    }
+    u32::try_from(bytes / PAGE).map_err(|_| BAD_IMAGE)
+}
+
+/// Return total, free while both pages are pinned, restored and the number
+/// of rejected frees. A failed trial drops the entire private arena.
+#[inline(never)]
+pub(crate) fn reserve(
+    device: u64,
+    epoch: u64,
+    owner: u64,
+    cutoff: u64,
+    ranges: &[Range],
+) -> Result<[u32; 4], i32> {
+    if !(1..=1 << 32).contains(&device)
+        || epoch == 0
+        || owner == 0
+        || cutoff == 0
+        || cutoff > 1 << 37
+        || !cutoff.is_multiple_of(PAGE)
+        || !(1..=REGIONS).contains(&ranges.len())
+    {
+        return Err(INVALID);
+    }
+    // The exported ranges are already clipped and rounded inward. The
+    // arena checks for overlap even below the low-memory reservation.
+    let mut expected = 0u64;
+    for r in ranges {
+        if r.start >= r.end || r.end > cutoff || !(r.start | r.end).is_multiple_of(PAGE) {
+            return Err(INVALID);
+        }
+        let usable = r.end.saturating_sub(r.start.max(LOW_GUARD));
+        expected = expected.checked_add(usable).ok_or(INVALID)?;
+    }
+
+    // Up to 16 runs and one extra suffix descriptor per page allocated.
+    let mut slots = [Slot::EMPTY; REGIONS + 2];
+    let reserved = [Range {
+        start: 0,
+        end: LOW_GUARD,
+    }];
+    let mut arena = Arena::new(device, epoch, ranges, &reserved, &mut slots)?;
+    let total = arena.free_bytes();
+    if total != expected {
+        return Err(BAD_IMAGE);
+    }
+    let ramin = arena.alloc(owner, PAGE, PAGE)?;
+    let userd = arena.alloc(owner, PAGE, PAGE)?;
+    let a = arena.pin(owner, ramin)?;
+    let b = arena.pin(owner, userd)?;
+    let held = arena.free_bytes();
+    if held.checked_add(2 * PAGE) != Some(total) || (a.start < b.end && b.start < a.end) {
+        return Err(BAD_IMAGE);
+    }
+
+    let mut busy = 0u32;
+    for (handle, p) in [(ramin, a), (userd, b)] {
+        if p.start < LOW_GUARD
+            || p.end > cutoff
+            || !p.start.is_multiple_of(PAGE)
+            || p.start.checked_add(PAGE) != Some(p.end)
+            || !ranges.iter().any(|r| r.start <= p.start && p.end <= r.end)
+            || arena.free(owner, handle) != Err(BUSY)
+            || arena.free_bytes() != held
+            || arena.resolve(owner, handle) != Ok(p)
+        {
+            return Err(BAD_IMAGE);
+        }
+        busy = busy.checked_add(1).ok_or(BAD_IMAGE)?;
+    }
+
+    for handle in [userd, ramin] {
+        let before = arena.free_bytes();
+        arena.unpin(owner, handle)?;
+        arena.free(owner, handle)?;
+        if before.checked_add(PAGE) != Some(arena.free_bytes())
+            || arena.resolve(owner, handle).is_ok()
+        {
+            return Err(BAD_IMAGE);
+        }
+    }
+    let restored = arena.free_bytes();
+    if restored != total {
+        return Err(BAD_IMAGE);
+    }
+    Ok([pages(total)?, pages(held)?, pages(restored)?, busy])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn span(start: u64, end: u64) -> Range {
+        Range {
+            start: start * 4096,
+            end: end * 4096,
+        }
+    }
+
+    #[test]
+    fn guard_and_two_pins_leave_no_spare_page_or_live_handle() {
+        let ranges = [span(0, 258)];
+        for epoch in [1, 2, u64::MAX] {
+            assert_eq!(reserve(1, epoch, 3, 258 * PAGE, &ranges), Ok([2, 0, 2, 2]));
+        }
+        for end in [256, 257] {
+            assert_eq!(reserve(1, 1, 1, 258 * PAGE, &[span(0, end)]), Err(-12));
+        }
+    }
+
+    #[test]
+    fn disjoint_single_pages_do_not_charge_the_hole() {
+        let ranges = [span(4095, 4096), span(0, 32), span(255, 257)];
+        assert_eq!(reserve(2, 1, 9, 4096 * PAGE, &ranges), Ok([2, 0, 2, 2]));
+    }
+
+    #[test]
+    fn sixteen_fragmented_runs_allow_two_extra_splits() {
+        let ranges: [Range; 16] = core::array::from_fn(|i| {
+            let start = 256 + (15 - i as u64) * 4;
+            span(start, start + 3)
+        });
+        assert_eq!(reserve(7, 1, 8, 320 * PAGE, &ranges), Ok([48, 46, 48, 2]));
+    }
+
+    #[test]
+    fn upper_limits_preserve_page_counts() {
+        let end = 1 << 37;
+        let ranges = [Range { start: 0, end }];
+        assert_eq!(
+            reserve(1 << 32, 1, u64::MAX, end, &ranges),
+            Ok([33_554_176, 33_554_174, 33_554_176, 2])
+        );
+        let top = Range {
+            start: end - 2 * PAGE,
+            end,
+        };
+        assert_eq!(reserve(1, 1, 1, end, &[top]), Ok([2, 0, 2, 2]));
+    }
+
+    #[test]
+    fn malformed_snapshots_fail_before_allocation() {
+        let end = 512 * PAGE;
+        let ok = span(0, 512);
+        for (device, epoch, owner, cutoff) in [
+            (0, 1, 1, end),
+            ((1 << 32) + 1, 1, 1, end),
+            (1, 0, 1, end),
+            (1, 1, 0, end),
+            (1, 1, 1, 0),
+            (1, 1, 1, end + 1),
+            (1, 1, 1, (1 << 37) + PAGE),
+            (1, 1, 1, u64::MAX),
+        ] {
+            assert_eq!(reserve(device, epoch, owner, cutoff, &[ok]), Err(INVALID));
+        }
+        let many: [Range; 17] = core::array::from_fn(|i| span(i as u64 + 256, i as u64 + 257));
+        for ranges in [
+            &[][..],
+            &many,
+            &[span(2, 2)],
+            &[span(400, 300)],
+            &[span(256, 513)],
+            &[Range { start: 1, end }],
+            &[Range {
+                start: 0,
+                end: end - 1,
+            }],
+            &[Range {
+                start: u64::MAX - 4095,
+                end: u64::MAX,
+            }],
+            &[span(1, 3), span(2, 4), span(256, 258)],
+            &[span(256, 260), span(259, 262)],
+        ] {
+            assert_eq!(reserve(1, 1, 1, end, ranges), Err(INVALID));
+        }
+    }
+}

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Offline regression checks for successful --shutdown and --gsp captures.
+"""Offline regression checks for successful FRTS, shutdown, GSP, VM and CE discovery.
 
 Without arguments, exercise synthetic service/kernel pairs only. To check a
-capture, supply --module gcl_pci.ko [--shutdown | --gsp] NAME.log [NAME.log ...].
+capture, supply --module gcl_pci.ko NAME.log [NAME.log ...] and optionally a mode.
 The matching NAME.kernel.log is read beside each service log. No device access,
 external commands or writes. Synthetic results are never hardware evidence.
 """
@@ -63,27 +63,42 @@ Main processes terminated with: code=exited, status=0/SUCCESS
         "GCL_REVISIONS sec2=1 fwsec=2 ucode=3 versions=7 slots=3",
         "GCL_FALCON sec2_slots=0,0 fwsec_slot=2 stride=56832 verified=4 executed=0",
     ]
-    rows.append("GCL_FLUSH bound=1 prior_present=1 prior_mapped=0 verified=1")
-    if step == 5:
+    if step >= 4:
+        rows.append("GCL_FLUSH bound=1 prior_present=1 prior_mapped=0 verified=1")
+    if step >= 5:
         rows.append("GCL_SEQ_END commands=417 runs=1 op=8 reg=00000000")
+        if step == 7:
+            info = ("count=10 engine=9 runlist=255 methods=65536" if sec2 else
+                    "count=1 engine=0 runlist=0 methods=1")
+            rows.append(f"GCL_CE_INFO {info} scheduled=0 rc=0")
+            rows.append("GCL_CE_VRAM pages=2 bytes=8192 free_before=8414822400 "
+                        "free_held=8414814208 free_after=8414822400 pinned_busy=2 written=0 rc=0")
+        if step >= 6:
+            rows.append("GCL_ROOT_ACK set_bytes=56 unset_bytes=32 mapped_pages=0")
+            rows.append("GCL_VM failed=0 sent=3ff ok=3ff checks=3 entries=4 flags=1 "
+                        "rpc=0 rm=0 fn=0 len=0 seq=0,0 rc=0 post=0")
         # The second branch includes extra boot events and both accepted
         # private-result encodings from gsp_packet::wire_len_for.
-        n = 5 if sec2 else 4
+        tx = {5: 4, 6: 14, 7: 16}[step]
+        n = tx + 4 * sec2
         private = "ffffffff" if sec2 else "0"
         rows += [
             "GCL_LIVE phase=9 launch=1 init=1 config=1 unloading=1 ack=1 stopped=1 "
-            f"gpc=5 tpcs=5 regions=3 usable=1 tx=4 rx={n} cmd=4,4 msg={n+1},{n+1} "
+            f"gpc=5 tpcs=5 regions=3 usable=1 tx={tx} rx={n} cmd={tx},{tx} msg={n+1},{n+1} "
             f"last=2f len={40 if sec2 else 32} result=0 private={private} seq={n-1},{int(bool(sec2))} detail=0 rc=0",
             "GCL_LOAD phase=100 blocks=229 halted=1 mbox=0 wpr=01f5b000,01ffee00 riscv=1 started=1",
         ]
-    rows.append(f"GCL_STOP action={2 if step == 5 else 4} phase=100 blocks={150*sec2} "
-                f"halted={sec2} mbox=0 sb_blocks=222 sb_halted=1 sb_mbox=0 sb_status=0 "
-                f"wpr_hi=00000000 riscv=0 ack={int(step==5)} started={sec2} sb_started=1 drain=0 rc=0")
-    if step == 5:
+    if step >= 4:
+        rows.append(f"GCL_STOP action={2 if step >= 5 else 4} phase=100 blocks={150*sec2} "
+                    f"halted={sec2} mbox=0 sb_blocks=222 sb_halted=1 sb_mbox=0 sb_status=0 "
+                    f"wpr_hi=00000000 riscv=0 ack={int(step>=5)} started={sec2} sb_started=1 drain=0 rc=0")
+    if step >= 5:
         rows.append("GCL_MMU regions=1 usable=8414822400 free=8414818304 pte_checked=1 published=0 rc=0")
+    cleanup = "flr=0" if step == 3 else "normal_unload=1"
+    rows.append(f"GCL_WPR lo=01ffe000 hi=01ffee00 {cleanup} after=00000000")
+    if step >= 4:
+        rows.append("GCL_FLUSH cleared=1 bus_master=0 pending=0")
     rows += [
-        "GCL_WPR lo=01ffe000 hi=01ffee00 normal_unload=1 after=00000000",
-        "GCL_FLUSH cleared=1 bus_master=0 pending=0",
         engine,
         "GCL_CHANNEL_RELEASE channels=3 freed=33",
         "GCL_STAGE_RELEASE pages=9495 freed=9495",
@@ -91,19 +106,22 @@ Main processes terminated with: code=exited, status=0/SUCCESS
     return service, "".join(f"[ 1.0] gcl_pci {addr}: {row}\n" for row in rows), digest
 
 
-def live_fields(row):
+def live_fields(row, step):
     """Additional R535 checks against kernel/gsp_live.rs and gsp_packet.rs."""
     field = stage["field"]
     rx = int(field(row, "rx", r"[1-9][0-9]{0,9}"))
-    require(3 <= rx < 1 << 32, "invalid response count")
-    # Two boot messages, GET_STATIC_INFO, then UNLOADING_GUEST_DRIVER.
+    # Two boot messages, GET_STATIC_INFO, optional CE queries and ten
+    # external VM operations, then UNLOADING_GUEST_DRIVER.
+    tx = 4 + 10 * (step >= 6) + 2 * (step == 7)
+    require(tx <= rx < 1 << 32, "invalid response count")
     inner = int(field(row, "len", "32|40") == "40")
     stage["one"]([row], "GCL_LIVE ",
-                 f"tx=4 cmd=4,4 last=2f result=0 seq={rx-1},{inner} detail=0")
+                 f"tx={tx} cmd={tx},{tx} last=2f result=0 seq={rx-1},{inner} detail=0")
     field(row, "private", "0|ffffffff")
     # Ring cursors count pages. A multi-page event can advance by >1.
     cursors = field(row, "msg", r"[0-9]{1,2},[0-9]{1,2}")
-    require(all(int(n) < 63 for n in cursors.split(",")), "invalid message ring cursor")
+    put, get = map(int, cursors.split(","))
+    require(put == get < 63, "invalid message ring cursor")
     gpcs = bin(int(field(row, "gpc", "[0-9a-f]{1,8}"), 16)).count("1")
     tpcs = int(field(row, "tpcs", r"[1-9][0-9]*"))
     require(gpcs <= tpcs <= 32 * gpcs, "invalid TPC count for enabled GPCs")
@@ -112,6 +130,13 @@ def live_fields(row):
 # Replace one field at a time with an impossible value. No reliance on
 # Python assert, which would silently disable negative controls under -O.
 INVALID = {
+    "GCL_CE_INFO": "count=0 count=11 engine=10 runlist=256 methods=0 methods=65537 "
+                   "scheduled=1 rc=-5",
+    "GCL_CE_VRAM": "pages=1 bytes=4096 free_before=4096 free_held=1 free_after=0 "
+                   "pinned_busy=1 written=1 rc=-5",
+    "GCL_ROOT_ACK": "set_bytes=32 set_bytes=0 set_bytes=24 unset_bytes=56 unset_bytes=4 unset_bytes=24 mapped_pages=1",
+    "GCL_VM": "failed=1 sent=3fe ok=1ff checks=2 entries=512 flags=0 rpc=1 rm=1 "
+              "fn=76 len=32 seq=1,0 seq=0,1 rc=-5 post=-5",
     "GCL_STOP": "action=3 phase=99 blocks=1 halted=2 mbox=1 sb_blocks=0 sb_halted=0 "
                 "sb_mbox=1 sb_status=1 wpr_hi=00000001 riscv=1 ack=2 started=2 "
                 "sb_started=0 drain=-5 rc=-5",
@@ -120,7 +145,7 @@ INVALID = {
                 "tpcs=0 regions=17 usable=0 tx=3 rx=2 rc=-5",
     "GCL_MMU": "regions=0 usable=4095 free=1 pte_checked=0 published=1 rc=-5",
 }
-DIAGNOSTICS = ("tx=5 cmd=4,3 msg=63,0 msg=0,63 last=41 len=36 result=1 private=1 "
+DIAGNOSTICS = ("tx=5 cmd=4,3 msg=63,0 msg=0,63 msg=1,0 last=41 len=36 result=1 private=1 "
                "seq=0,1 seq=0,0 detail=2 tpcs=1025")
 
 
@@ -133,7 +158,7 @@ def change(row, replacement):
 
 def check(service, kernel, digest, expected=None):
     cards, channels, pages, frts, step = validate(service, kernel, digest)
-    require(step in (4, 5) and (expected is None or step == expected), "wrong engine step")
+    require(step in (3, 4, 5, 6, 7) and (expected is None or step == expected), "wrong engine step")
     require(frts == 1 and channels >= cards and pages == 9495*cards + 11*channels,
             "inconsistent release totals")
     count = stage["self_test"](service, kernel, digest)
@@ -150,7 +175,9 @@ def check(service, kernel, digest, expected=None):
 
     diagnostics = 0
     for tag in INVALID:
-        if step == 4 and tag != "GCL_STOP":
+        minimum = {"GCL_STOP": 4, "GCL_ROOT_ACK": 6, "GCL_VM": 6,
+                   "GCL_CE_INFO": 7, "GCL_CE_VRAM": 7}.get(tag, 5)
+        if step < minimum:
             continue
         i = next(i for i, s in enumerate(rows) if prefix + tag + " " in s)
         line = rows[i]
@@ -164,13 +191,37 @@ def check(service, kernel, digest, expected=None):
         reject([line] + rest, f"{tag} early")
         reject(rest + [line], f"{tag} late")
         count += 3
+        if tag in ("GCL_VM", "GCL_CE_INFO", "GCL_CE_VRAM", "GCL_ROOT_ACK"):
+            # Move one event just after its required successor, inside the
+            # valid interval. Check field counts even when values agree.
+            after = {"GCL_CE_INFO": "GCL_CE_VRAM", "GCL_CE_VRAM": "GCL_ROOT_ACK",
+                     "GCL_ROOT_ACK": "GCL_VM", "GCL_VM": "GCL_LIVE"}[tag]
+            j = next(j for j, s in enumerate(rest) if prefix + after + " " in s)
+            reject(rest[:j+1] + [line] + rest[j+1:], f"{tag} after {after}")
+            reject(rows[:i] + [line + " " + line.split()[-1]] + rows[i+1:], f"{tag} duplicate field")
+            count += 2
+        if tag == "GCL_CE_VRAM":
+            # Internally valid two-page accounting from a different map.
+            actual = int(stage["field"](line, "free_before", "[0-9]+"))
+            wrong = 8192 if actual != 8192 else 12288
+            bad = change(change(change(line, f"free_before={wrong}"),
+                                f"free_held={wrong-8192}"), f"free_after={wrong}")
+            reject(rows[:i] + [bad] + rows[i+1:], "CE and MMU capacity mismatch")
+            count += 1
         if tag == "GCL_LIVE":
             event = line.split(prefix)[-1]
-            live_fields(event)
+            live_fields(event, step)
+            tx = int(stage["field"](event, "tx", "[0-9]+"))
+            inner = event.partition(" seq=")[2].split()[0].split(",")[1]
+            short = change(change(line, f"rx={tx-1}"), f"seq={tx-2},{inner}")
+            reject(rows[:i] + [short] + rows[i+1:], "short RX with consistent sequence")
+            count += 1
             for value in DIAGNOSTICS.split():
                 bad = change(event, value)
+                reject(rows[:i] + [change(line, value)] + rows[i+1:], f"{tag} {value}")
+                count += 1
                 try:
-                    live_fields(bad)
+                    live_fields(bad, step)
                 except ValueError:
                     diagnostics += 1
                 else:
@@ -180,17 +231,15 @@ def check(service, kernel, digest, expected=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--shutdown", dest="step", action="store_const", const=4)
-    modes.add_argument("--gsp", dest="step", action="store_const", const=5)
+    stage["add_mode_args"](parser)
     parser.add_argument("--module", type=Path)
     parser.add_argument("logs", nargs="*", type=Path)
     args = parser.parse_args()
     if bool(args.module) != bool(args.logs):
         parser.error("--module and at least one service log must be supplied together")
     if not args.logs:
-        for step in (args.step,) if args.step else (4, 5):
-            for sec2 in (0, 1):
+        for step in (args.step,) if args.step else (3, 4, 5, 6, 7):
+            for sec2 in (0,) if step == 3 else (0, 1):
                 _, count, extra = check(*fixture(step, sec2), expected=step)
                 print(f"PASS synthetic step={step} unload_sec2={sec2} negative={count} extra={extra}")
         return

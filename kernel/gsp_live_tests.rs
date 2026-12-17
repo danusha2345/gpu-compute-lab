@@ -22,6 +22,19 @@ const ARGS: Args = [
 #[derive(PartialEq, Eq, Copy, Clone, Debug)]
 enum Mode {
     Good,
+    Vm,
+    Ce,
+    CeDenied,
+    CeOnePage,
+    VmDenied,
+    VmRpcError,
+    VmDrift,
+    VmForeign,
+    VmEmpty,
+    VmUnsetShort,
+    VmRevokeFailed,
+    VmWrongSeq,
+    VmCollision,
     EmptyEvents,
     ShortInit,
     EmptyConfig,
@@ -54,6 +67,27 @@ enum Mode {
     BadCursor,
 }
 
+impl Mode {
+    fn vm(self) -> bool {
+        matches!(
+            self,
+            Self::Vm
+                | Self::Ce
+                | Self::CeDenied
+                | Self::CeOnePage
+                | Self::VmDenied
+                | Self::VmRpcError
+                | Self::VmDrift
+                | Self::VmForeign
+                | Self::VmEmpty
+                | Self::VmUnsetShort
+                | Self::VmRevokeFailed
+                | Self::VmWrongSeq
+                | Self::VmCollision
+        )
+    }
+}
+
 struct Peer {
     ptr: *mut u8,
     mode: Mode,
@@ -73,11 +107,22 @@ impl Peer {
             packet::encode_reply(dst, function, seq, 0, body),
             Some(bytes)
         );
-        if function == UNLOAD && !matches!(self.mode, Mode::BadSequence | Mode::EmptyEvents) {
+        if function == UNLOAD
+            && !self.mode.vm()
+            && !matches!(self.mode, Mode::BadSequence | Mode::EmptyEvents)
+        {
             // Inner synchronous sequence = 1. Its XOR delta also changes
             // the checksum, independently of the outer queue sequence.
             dst[72] ^= 1;
             dst[32] ^= 1;
+        }
+        if function == 76 && self.mode == Mode::VmRpcError && get(body, 8) == 0x801813 {
+            dst[64] ^= 0x56;
+            dst[32] ^= 0x56;
+        }
+        if function == 103 && self.mode == Mode::VmWrongSeq {
+            dst[72] ^= 2;
+            dst[32] ^= 2;
         }
         if function == INIT_DONE && self.mode == Mode::MsgCorrupt {
             dst[100] ^= 1;
@@ -107,7 +152,7 @@ impl Peer {
         // does not access the allocation during this synchronous callback.
         let image = unsafe { core::slice::from_raw_parts_mut(self.ptr, libos::BYTES) };
         let put = get(image, CMD + WRITE);
-        assert!(matches!(put, 3 | 4));
+        assert!(matches!(put, 3 | 4) || self.mode.vm() && (5..=16).contains(&put));
         let off = page_at(CMD, (put - 1) as usize, 0);
         let req = &image[off..off + PAGE];
         assert_eq!(get(req, 36), put - 1);
@@ -121,6 +166,54 @@ impl Peer {
                 .fold(0u32, |a, b| a ^ u32::from_le_bytes(*b)),
             0
         );
+        if self.mode.vm() && matches!(get(req, 60), 10 | 76 | 103) {
+            let function = get(req, 60);
+            let mut reply = req[80..48 + get(req, 56) as usize].to_vec();
+            if function == 76 && matches!(get(&reply, 8), 0x20801112 | 0x20802a08) {
+                assert_eq!((get(&reply, 0), get(&reply, 4)), (1, 3));
+                assert!(reply[24..].iter().all(|&b| b == 0));
+                if put == 4 {
+                    assert_eq!(reply.len(), 3236);
+                    set(&mut reply, 28, 1);
+                    set(&mut reply, 44, 11);
+                    set(&mut reply, 48, 3);
+                    set(&mut reply, 80, 0x106000);
+                    set(&mut reply, 116, 1);
+                } else {
+                    assert_eq!((put, reply.len()), (5, 28));
+                    if self.mode == Mode::CeDenied {
+                        set(&mut reply, 12, 0x56);
+                    } else {
+                        set(&mut reply, 24, 4096);
+                    }
+                }
+                set(image, MSG + READ, put);
+                self.frame(image, function, &reply);
+                return;
+            }
+            let client = 0xc1d0_0001;
+            assert_eq!(get(&reply, 0), client);
+            if function == 76 && get(&reply, 8) == 0x801813 {
+                assert_eq!(get(&reply, 24), 0x1000_2000);
+                assert_eq!(get(&reply, 32), 4);
+                assert_eq!(get(&reply, 36), 1);
+                match self.mode {
+                    Mode::VmDenied => set(&mut reply, 12, 0x56),
+                    Mode::VmEmpty => reply.clear(),
+                    Mode::VmForeign => set(&mut reply, 24, 0x1000_3000),
+                    _ => {}
+                }
+            } else if function == 76 && self.mode == Mode::VmUnsetShort {
+                reply.truncate(24);
+            } else if function == 76 && self.mode == Mode::VmRevokeFailed {
+                set(&mut reply, 12, 0x56);
+            } else if function == 10 {
+                reply.clear();
+            }
+            set(image, MSG + READ, put);
+            self.frame(image, function, &reply);
+            return;
+        }
         assert!(req[80..].iter().all(|&b| b == 0));
         let function = get(req, 60);
         let len = get(req, 56);
@@ -133,6 +226,14 @@ impl Peer {
                 platform(&ARGS).unwrap(),
                 self.mode == Mode::BadConfig,
             );
+            if self.mode == Mode::CeOnePage {
+                // Leave one usable page. Even after a partial reservation
+                // the entire VM must be revoked before the normal unload.
+                cfg[904..912].copy_from_slice(&((1u64 << 20) + 4095).to_le_bytes());
+            }
+            if self.mode == Mode::VmCollision {
+                set(&mut cfg, 2152, 0xc1d0_0001);
+            }
             if self.mode != Mode::Unsupported {
                 cfg[924..926].fill(1);
             }
@@ -165,6 +266,7 @@ impl Peer {
         } else {
             assert_eq!((function, len), (UNLOAD, 40));
             let ack: &[u8] = match self.mode {
+                mode if mode.vm() => &[],
                 Mode::EmptyEvents | Mode::WrongEmptyAckSeq => &[],
                 Mode::ShortAck => &[0; 4],
                 Mode::AckCorrupt => &[1; 8],
@@ -183,6 +285,46 @@ fn get(image: &[u8], off: usize) -> u32 {
 }
 
 impl Port for &Peer {
+    fn vm_root(&self, out: &mut [u64; 3]) -> i32 {
+        if self.mode.vm() {
+            *out = [
+                0x1000_2000,
+                4,
+                u64::from(matches!(
+                    self.mode,
+                    Mode::Ce | Mode::CeDenied | Mode::CeOnePage
+                )),
+            ];
+            if self.mode == Mode::VmDrift && self.seq.get() > 2 {
+                out[0] += 4096;
+            }
+        }
+        0
+    }
+    fn vm_record(&self, t: &vm::Trace) {
+        let (failed, sent, confirmed, checks) = match self.mode {
+            Mode::Ce => {
+                assert_eq!(t[13..17], [1, 2, 3, 4096]);
+                let free = ((ARGS[6] - (1 << 20)) / 4096) as u32;
+                assert_eq!(t[20..], [0, free, free - 2, free, 2]);
+                (0, 0x3ff, 0x3ff, 3)
+            }
+            Mode::CeDenied => (12, 0, 0, 1),
+            Mode::CeOnePage => {
+                assert_eq!(t[20] as i32, -12);
+                assert_eq!(t[21..], [0; 4]);
+                (13, 0x3ff, 0x3ff, 3)
+            }
+            Mode::Vm => (0, 0x3ff, 0x3ff, 3),
+            Mode::VmDenied => (5, 0x3df, 0x3cf, 2),
+            Mode::VmDrift => (5, 0x3cf, 0x3cf, 1),
+            Mode::VmEmpty | Mode::VmForeign | Mode::VmRpcError => (5, 0x1f, 0xf, 2),
+            Mode::VmUnsetShort | Mode::VmRevokeFailed => (6, 0x3f, 0x1f, 2),
+            Mode::VmWrongSeq => (1, 1, 0, 1),
+            _ => panic!("unexpected VM record"),
+        };
+        assert_eq!(t[..6], [failed, sent, confirmed, checks, 4, 1]);
+    }
     fn snapshot(&self, out: &mut Args) -> i32 {
         *out = ARGS;
         if self.mode == Mode::Drift {
@@ -342,6 +484,37 @@ fn exercise(mode: Mode, expected: i32) -> (Report, Vec<u64>, Vec<u32>) {
         assert_eq!(report[10], 0);
     }
     (report, out, peer.syncs.into_inner())
+}
+
+#[test]
+fn vm_lifetime_across_get_and_unload() {
+    for (mode, rc, tx) in [
+        (Mode::Ce, 0, 16),
+        (Mode::CeDenied, -121, 6),
+        (Mode::CeOnePage, -12, 16),
+        (Mode::Vm, 0, 14),
+        (Mode::VmDenied, -121, 13),
+        (Mode::VmDrift, STALE, 12),
+        (Mode::VmForeign, BAD, 9),
+        (Mode::VmEmpty, BAD, 9),
+        (Mode::VmUnsetShort, BAD, 10),
+        (Mode::VmRpcError, -121, 9),
+        (Mode::VmRevokeFailed, -121, 10),
+        (Mode::VmCollision, BAD, 4),
+    ] {
+        let (r, _, ops) = exercise(mode, rc);
+        assert_eq!(r[4..7], [1, 1, 1]);
+        assert_eq!(r[11], tx);
+        assert_eq!(r[13..15], [tx, tx]);
+        assert_eq!(ops.iter().filter(|&&op| op == 2).count() as u32, tx - 2);
+    }
+}
+
+#[test]
+fn vm_wrong_inner_sequence_poisons_channel_before_reuse() {
+    let (r, _, _) = exercise(Mode::VmWrongSeq, BAD);
+    assert_eq!(r[4..7], [0, 0, 0]);
+    assert_eq!(r[11], 4);
 }
 
 #[test]

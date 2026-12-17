@@ -58,7 +58,8 @@ pub(super) trait Port {
     fn channel_ready(&mut self, _method: &mut u64) -> i32 {
         -95
     }
-    fn ce_data(&mut self, _vram: u64, _depth: u32) -> i32 {
+    // The full contiguous data extent, in pages across all active lanes.
+    fn ce_data(&mut self, _vram: u64, _pages: u32) -> i32 {
         -95
     }
     fn ce_restore(&mut self) -> i32 {
@@ -737,7 +738,7 @@ mod pci {
         fn gcl_live_sync(port: *mut c_void, op: u32);
         fn gcl_vm_root(port: *mut c_void, out: *mut u64) -> i32;
         fn gcl_vm_record(port: *mut c_void, words: *const u32);
-        fn gcl_ce_data(port: *mut c_void, vram: u64, depth: u32) -> i32;
+        fn gcl_ce_data(port: *mut c_void, vram: u64, pages: u32) -> i32;
         fn gcl_ce_restore(port: *mut c_void) -> i32;
         fn gcl_ce_run(port: *mut c_void, runlist: u32, jobs: u32, depth: u32) -> i32;
         fn gcl_ce_ready(port: *mut c_void, method: *mut u64) -> i32;
@@ -769,8 +770,8 @@ mod pci {
         fn channel_ready(&mut self, method: &mut u64) -> i32 {
             unsafe { gcl_ce_ready(self.0, method) }
         }
-        fn ce_data(&mut self, vram: u64, depth: u32) -> i32 {
-            unsafe { gcl_ce_data(self.0, vram, depth) }
+        fn ce_data(&mut self, vram: u64, pages: u32) -> i32 {
+            unsafe { gcl_ce_data(self.0, vram, pages) }
         }
         fn ce_restore(&mut self) -> i32 {
             unsafe { gcl_ce_restore(self.0) }

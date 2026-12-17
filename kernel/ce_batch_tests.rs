@@ -61,6 +61,13 @@ impl TestChannel {
                 done as u32,
                 mode,
                 shadow,
+                match (self.jobs, self.depth) {
+                    (2, 2) => 21,
+                    (16, 8) => 22,
+                    (1040, 8) => 23,
+                    (1040, 7) => 24,
+                    _ => 0,
+                },
             )
         }
     }
@@ -424,7 +431,8 @@ fn bad_profiles_counts_aliases_and_overflow_have_no_side_effects() {
     ] {
         // SAFETY: the negative alias probes are raw pointers into the
         // owned image. They must be rejected before creating any slices.
-        let rc = unsafe { gcl_ce_batch(cpu, bytes, dma, MASK, tag, pa, jobs, depth, 2, 2, ptr) };
+        let rc =
+            unsafe { gcl_ce_batch(cpu, bytes, dma, MASK, tag, pa, jobs, depth, 2, 2, ptr, 21) };
         assert_eq!(rc, -22);
         assert!(ch.image == good && ch.shadow == shadow);
     }

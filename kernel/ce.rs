@@ -19,7 +19,24 @@ pub fn packet(src: u64, dst: u64, sem: u64, len: u32, tag: u32) -> Option<[u32; 
 /// The CPU model and the direct GA102 channel use byte lengths. The release writes
 /// one aligned word. The caller checks mapping and page boundaries.
 pub fn byte_packet(src: u64, dst: u64, sem: u64, len: u32, tag: u32) -> Option<[u32; DWORDS]> {
-    if !(1..=4096).contains(&len) || sem & 3 != 0 {
+    if len > 4096 {
+        return None;
+    }
+    mapped_packet(src, dst, sem, len, tag)
+}
+
+/// A multi-page virtual transfer. The caller must attest the complete
+/// contiguous VA range and guard pages before publication. Keep the
+/// original byte_packet contract for all other clients.
+#[cfg_attr(not(any(test, gcl_hardware)), allow(dead_code))]
+pub(crate) fn mapped_packet(
+    src: u64,
+    dst: u64,
+    sem: u64,
+    len: u32,
+    tag: u32,
+) -> Option<[u32; DWORDS]> {
+    if !(1..=65536).contains(&len) || sem & 3 != 0 {
         return None;
     }
     let end = 1u64 << 40;
@@ -57,6 +74,15 @@ pub fn byte_packet(src: u64, dst: u64, sem: u64, len: u32, tag: u32) -> Option<[
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mapped_spans_keep_the_one_page_interface_and_check_full_ranges() {
+        assert!(byte_packet(0, 65536, 131072, 4097, 1).is_none());
+        assert!(mapped_packet(0, 65536, 131072, 65536, 1).is_some());
+        assert!(mapped_packet(0, 65536, 131072, 65537, 1).is_none());
+        assert!(mapped_packet(1, 65536, 131072, 65536, 1).is_none());
+        assert!(mapped_packet(0, 65536, 131068, 65536, 1).is_none());
+        assert!(mapped_packet(0, (1 << 40) - 65535, 65536, 65536, 1).is_none());
+    }
     #[test]
     fn packet_bounds_and_aliasing() {
         assert!(packet(0, 4096, 8192, 4096, 0).is_some());

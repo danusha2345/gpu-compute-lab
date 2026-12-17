@@ -27,7 +27,7 @@ struct Trial {
 impl Trial {
     fn parse(args: &[String]) -> Result<Self> {
         let [pci, step, id] = args else {
-            return Err("usage: ce-cuda dddd:bb:dd.f 18..24 trial".into());
+            return Err("usage: ce-cuda dddd:bb:dd.f 18..29 trial".into());
         };
         let pci = identity::canonical_pci(pci)?;
         let (step, jobs, depth) = match step.as_str() {
@@ -38,7 +38,12 @@ impl Trial {
             "22" => (22, 16, 8),
             "23" => (23, 1040, 8),
             "24" => (24, 1040, 7),
-            _ => return Err("expected step 18..24".into()),
+            "25" => (25, 2, 2),
+            "26" => (26, 16, 4),
+            "27" => (27, 128, 4),
+            "28" => (28, 1040, 3),
+            "29" => (29, 128, 4),
+            _ => return Err("expected step 18..29".into()),
         };
         let id = id.parse::<u32>().map_err(|_| "invalid trial number")?;
         if id == 0 {
@@ -51,6 +56,28 @@ impl Trial {
             jobs,
             depth,
         })
+    }
+
+    fn lane_bytes(&self) -> usize {
+        match self.step {
+            25 | 26 => 2 * SIZE,
+            27..=29 => 16 * SIZE,
+            _ => SIZE,
+        }
+    }
+
+    fn span(&self, seq: usize) -> Result<Span> {
+        if self.step < 25 {
+            return Ok(Span::new(self.jobs, seq));
+        }
+        let s = Span::wide(self.step as usize, seq).ok_or("missing wide span")?;
+        if s.len == 0
+            || s.len > self.lane_bytes()
+            || s.src.max(s.mid).max(s.dst) > self.lane_bytes() - s.len
+        {
+            return Err(format!("invalid wide span at job {seq}"));
+        }
+        Ok(s)
     }
 
     fn line(&self, stats: &Stats) -> String {
@@ -70,8 +97,8 @@ impl Trial {
             self.id,
             self.jobs,
             stats.payload,
-            self.jobs * SIZE,
-            self.depth * SIZE,
+            self.jobs * self.lane_bytes(),
+            self.depth * self.lane_bytes(),
             stats.wait.as_nanos(),
             stats.elapsed.as_nanos()
         )
@@ -89,11 +116,15 @@ struct Stats {
 fn pattern(tag: u32, word: usize) -> [u8; 8] {
     const KEY: u64 = (1 << 63) | ((0x1234_5670_0000u64 / 4096) << 9);
     let shift = if word & 1 == 0 { 31 } else { 9 };
-    let key = (KEY ^ (u64::from(tag) << shift)) | word as u64;
-    (0x7142_31d5_0000_0000 ^ key.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(23)).to_le_bytes()
+    // Job::source in kernel/ce_stream.rs salts each virtual page separately.
+    // Use the same arithmetic on the control path with the fixed DMA seed.
+    const MIX: u64 = 0x9e37_79b9_7f4a_7c15;
+    let key = (KEY ^ (u64::from(tag) << shift)) | (word & 511) as u64;
+    let page = ((word >> 9) as u64).wrapping_mul(MIX);
+    (0x7142_31d5_0000_0000 ^ key.wrapping_mul(MIX).rotate_left(23) ^ page).to_le_bytes()
 }
 
-fn prepare(src: &mut Page, dst: &mut Page, span: Span, tag: u32) {
+fn prepare(src: &mut [u8], dst: &mut [u8], span: Span, tag: u32) {
     for (i, chunk) in src.chunks_exact_mut(8).enumerate() {
         chunk.copy_from_slice(&pattern(tag, i));
     }
@@ -110,7 +141,7 @@ fn prepare(src: &mut Page, dst: &mut Page, span: Span, tag: u32) {
     }
 }
 
-fn verify(src: &Page, dst: &Page, span: Span, tag: u32) -> bool {
+fn verify(src: &[u8], dst: &[u8], span: Span, tag: u32) -> bool {
     let end = span.dst + span.len;
     let guarded = |from: usize, to: usize| {
         dst[from..to]
@@ -123,7 +154,7 @@ fn verify(src: &Page, dst: &Page, span: Span, tag: u32) -> bool {
         .all(|(i, data)| data == pattern(tag, i))
         && guarded(0, span.dst)
         && dst[span.dst..end] == src[span.src..span.src + span.len]
-        && guarded(end, SIZE)
+        && guarded(end, dst.len())
 }
 
 trait Engine {
@@ -174,63 +205,86 @@ fn measure(t: &Trial, src: &mut Page, dst: &mut Page, engine: &mut impl Engine) 
 
 trait BatchEngine: Engine {
     fn initialize(&mut self, bytes: usize) -> Result<()>;
-    fn batch(&mut self, src: &[Page], dst: &mut [Page], spans: &[Span]) -> Result<()>;
+    fn batch(&mut self, src: &[u8], dst: &mut [u8], spans: &[Span], width: usize) -> Result<()>;
 }
 
 // Replay the writes outside both timing windows. The expected bytes never
 // come from the host DMA buffers. Partial writes preserve earlier data,
 // including the lanes omitted from the final short group.
-fn expected_vram(t: &Trial, first_tag: u32) -> Vec<u8> {
-    let mut image = vec![INITIAL; t.depth * SIZE];
+fn expected_vram(t: &Trial, first_tag: u32) -> Result<Vec<u8>> {
+    let width = t.lane_bytes();
+    let mut image = vec![INITIAL; t.depth * width];
     for seq in 0..t.jobs {
-        let s = Span::new(t.jobs, seq);
-        let start = (seq % t.depth) * SIZE + s.mid;
+        let s = t.span(seq)?;
+        let start = (seq % t.depth) * width + s.mid;
         for (i, dst) in image[start..start + s.len].iter_mut().enumerate() {
             let offset = s.src + i;
             *dst = pattern(first_tag + seq as u32, offset / 8)[offset % 8];
         }
     }
-    image
+    Ok(image)
 }
 
 fn measure_batch(
     t: &Trial,
-    src: &mut [Page],
-    dst: &mut [Page],
+    src: &mut [u8],
+    dst: &mut [u8],
     engine: &mut impl BatchEngine,
 ) -> Result<Stats> {
     let depth = t.depth;
-    if !(2..=8).contains(&depth) || t.jobs < depth || src.len() != depth || dst.len() != depth {
+    let width = t.lane_bytes();
+    if !(2..=8).contains(&depth)
+        || t.jobs < depth
+        || src.len() != depth * width
+        || dst.len() != src.len()
+    {
         return Err("invalid batch layout".into());
     }
     let first_tag = (t.id.wrapping_mul(0x9e37_79b9) & 0x7ffe_ffff).max(1);
     let mut payload = 0;
     let mut wait = Duration::ZERO;
     let mut first = None;
-    let mut spans = vec![Span::new(t.jobs, 0); depth];
-    engine.initialize(depth * SIZE)?;
+    let mut spans = vec![t.span(0)?; depth];
+    engine.initialize(depth * width)?;
     for base in (0..t.jobs).step_by(depth) {
         let count = depth.min(t.jobs - base);
-        for lane in 0..count {
+        for (lane, slot) in spans.iter_mut().take(count).enumerate() {
             let seq = base + lane;
-            let span = Span::new(t.jobs, seq);
-            spans[lane] = span;
-            prepare(&mut src[lane], &mut dst[lane], span, first_tag + seq as u32);
+            let span = t.span(seq)?;
+            *slot = span;
+            let bytes = lane * width..(lane + 1) * width;
+            prepare(
+                &mut src[bytes.clone()],
+                &mut dst[bytes],
+                span,
+                first_tag + seq as u32,
+            );
             payload += span.len;
         }
         let start = Instant::now();
-        engine.batch(&src[..count], &mut dst[..count], &spans[..count])?;
+        engine.batch(
+            &src[..count * width],
+            &mut dst[..count * width],
+            &spans[..count],
+            width,
+        )?;
         let stop = Instant::now();
         first.get_or_insert(start);
         wait += stop.duration_since(start);
         // Also verify that inactive lanes retained their previous contents.
-        for lane in 0..depth {
+        for (lane, &span) in spans.iter().enumerate() {
             let seq = if lane < count {
                 base + lane
             } else {
                 base + lane - depth
             };
-            if !verify(&src[lane], &dst[lane], spans[lane], first_tag + seq as u32) {
+            let bytes = lane * width..(lane + 1) * width;
+            if !verify(
+                &src[bytes.clone()],
+                &dst[bytes],
+                span,
+                first_tag + seq as u32,
+            ) {
                 return Err(format!(
                     "host verification failed at job {seq}, lane {lane}"
                 ));
@@ -238,13 +292,12 @@ fn measure_batch(
         }
     }
     let elapsed = first.ok_or("empty workload")?.elapsed();
-    let expected = expected_vram(t, first_tag);
-    let bytes = dst.as_flattened_mut();
-    for (out, &byte) in bytes.iter_mut().zip(&expected) {
+    let expected = expected_vram(t, first_tag)?;
+    for (out, &byte) in dst.iter_mut().zip(&expected) {
         *out = !byte;
     }
-    engine.readback(bytes)?;
-    if bytes != expected {
+    engine.readback(dst)?;
+    if dst != expected {
         return Err("final batched VRAM readback mismatch".into());
     }
     Ok(Stats {
@@ -344,14 +397,21 @@ mod cuda {
             }
         }
 
-        fn batch(&mut self, src: &[Page], dst: &mut [Page], spans: &[Span]) -> Result<()> {
-            // SAFETY: one disjoint pinned page pair per lane, with the
-            // matching VRAM page. All references remain live through sync.
-            for (lane, ((input, output), s)) in src.iter().zip(dst).zip(spans).enumerate() {
+        fn batch(
+            &mut self,
+            src: &[u8],
+            dst: &mut [u8],
+            spans: &[Span],
+            width: usize,
+        ) -> Result<()> {
+            // SAFETY: one disjoint pinned buffer pair per lane, with a matching
+            // VRAM extent. All references remain live through the common sync.
+            let pairs = src.chunks_exact(width).zip(dst.chunks_exact_mut(width));
+            for (lane, ((input, output), s)) in pairs.zip(spans).enumerate() {
                 unsafe {
                     self.enqueue(
                         &input[s.src..s.src + s.len],
-                        lane * SIZE + s.mid,
+                        lane * width + s.mid,
                         &mut output[s.dst..s.dst + s.len],
                     )?;
                 }
@@ -401,7 +461,7 @@ mod cuda {
                     "cuStreamCreate",
                     cuStreamCreate(&mut stream.handle, CU_STREAM_NON_BLOCKING),
                 )?;
-                let bytes = SIZE * t.depth;
+                let bytes = t.lane_bytes() * t.depth;
                 check("cuMemAlloc", cuMemAlloc_v2(&mut stream.local, bytes))?;
                 for host in &mut hosts {
                     check("cuMemHostAlloc", cuMemHostAlloc(host, bytes, 0))?;
@@ -418,8 +478,8 @@ mod cuda {
                 } else {
                     measure_batch(
                         t,
-                        std::slice::from_raw_parts_mut(a.cast::<Page>(), t.depth),
-                        std::slice::from_raw_parts_mut(b.cast::<Page>(), t.depth),
+                        std::slice::from_raw_parts_mut(a.cast::<u8>(), bytes),
+                        std::slice::from_raw_parts_mut(b.cast::<u8>(), bytes),
                         &mut stream,
                     )
                 }
@@ -473,9 +533,9 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
 
-    struct Replay {
+    struct Replay<'a> {
         local: Vec<u8>,
-        jobs: usize,
+        trial: &'a Trial,
         done: usize,
         groups: Vec<usize>,
         corrupt_read: Option<usize>,
@@ -484,11 +544,11 @@ mod tests {
         omit_read: bool,
     }
 
-    impl Replay {
-        fn new(jobs: usize) -> Self {
+    impl<'a> Replay<'a> {
+        fn new(trial: &'a Trial) -> Self {
             Self {
                 local: vec![0; SIZE],
-                jobs,
+                trial,
                 done: 0,
                 groups: Vec::new(),
                 corrupt_read: None,
@@ -499,14 +559,18 @@ mod tests {
         }
     }
 
-    impl Engine for Replay {
+    impl Engine for Replay<'_> {
         fn roundtrip(&mut self, src: &[u8], mid: usize, dst: &mut [u8]) -> Result<()> {
             assert!(!self.read);
-            let span = Span::new(self.jobs, self.done);
-            let lane = self.done % (self.local.len() / SIZE);
+            let span = self.trial.span(self.done).unwrap();
+            let lane = self.done % self.trial.depth;
             assert_eq!(
                 (src.len(), mid, dst.len()),
-                (span.len, lane * SIZE + span.mid, span.len)
+                (
+                    span.len,
+                    lane * self.trial.lane_bytes() + span.mid,
+                    span.len
+                )
             );
             assert!(src.iter().zip(dst.iter()).all(|(&s, &d)| s == !d));
             self.done += 1;
@@ -520,7 +584,7 @@ mod tests {
 
         fn readback(&mut self, dst: &mut [u8]) -> Result<()> {
             assert!(!self.read);
-            assert_eq!(self.done, self.jobs);
+            assert_eq!(self.done, self.trial.jobs);
             self.read = true;
             assert_eq!(dst.len(), self.local.len());
             if !self.omit_read {
@@ -533,26 +597,38 @@ mod tests {
         }
     }
 
-    impl BatchEngine for Replay {
+    impl BatchEngine for Replay<'_> {
         fn initialize(&mut self, bytes: usize) -> Result<()> {
             assert_eq!(self.local.len(), SIZE);
+            assert_eq!(bytes, self.trial.depth * self.trial.lane_bytes());
             self.local = vec![INITIAL; bytes];
             Ok(())
         }
 
-        fn batch(&mut self, src: &[Page], dst: &mut [Page], spans: &[Span]) -> Result<()> {
-            let depth = self.local.len() / SIZE;
+        fn batch(
+            &mut self,
+            src: &[u8],
+            dst: &mut [u8],
+            spans: &[Span],
+            width: usize,
+        ) -> Result<()> {
+            assert_eq!(width, self.trial.lane_bytes());
+            let depth = self.trial.depth;
             assert!(self.done.is_multiple_of(depth));
-            let count = depth.min(self.jobs - self.done);
-            assert_eq!((src.len(), dst.len(), spans.len()), (count, count, count));
+            let count = depth.min(self.trial.jobs - self.done);
+            assert_eq!(
+                (src.len(), dst.len(), spans.len()),
+                (count * width, count * width, count)
+            );
             self.groups.push(count);
-            for lane in 0..count {
-                let s = Span::new(self.jobs, self.done);
-                assert_eq!(spans[lane], s);
+            for (lane, &span) in spans.iter().enumerate() {
+                let s = self.trial.span(self.done).unwrap();
+                assert_eq!(span, s);
+                let start = lane * width;
                 self.roundtrip(
-                    &src[lane][s.src..s.src + s.len],
-                    lane * SIZE + s.mid,
-                    &mut dst[lane][s.dst..s.dst + s.len],
+                    &src[start + s.src..start + s.src + s.len],
+                    start + s.mid,
+                    &mut dst[start + s.dst..start + s.dst + s.len],
                 )?;
             }
             Ok(())
@@ -567,7 +643,8 @@ mod tests {
     fn exact_profiles_and_report_without_cuda() {
         for (step, jobs, bytes) in [("18", 2, 8192), ("19", 16, 20465), ("20", 1040, 1330225)] {
             let t = trial(step);
-            let mut model = Replay::new(jobs);
+            let mut model = Replay::new(&t);
+            assert_eq!(t.jobs, jobs);
             let stats = measure(&t, &mut [0; SIZE], &mut [0; SIZE], &mut model).unwrap();
             assert!(model.read);
             assert!(stats.elapsed >= stats.wait);
@@ -586,34 +663,39 @@ mod tests {
     #[test]
     fn missing_single_byte_and_stale_final_page_both_fail() {
         let t = trial("19");
-        let mut model = Replay::new(16);
+        let mut model = Replay::new(&t);
         model.skip_one = true;
         assert!(measure(&t, &mut [0; SIZE], &mut [0; SIZE], &mut model).is_err());
         assert_eq!(model.done, 2);
         assert!(!model.read);
-        let mut model = Replay::new(16);
+        let mut model = Replay::new(&t);
         model.omit_read = true;
         assert!(measure(&t, &mut [0; SIZE], &mut [0; SIZE], &mut model).is_err());
         assert!(model.read);
     }
 
-    fn replay_batch(t: &Trial, model: &mut Replay) -> Result<Stats> {
-        let mut src = vec![[0; SIZE]; t.depth];
+    fn replay_batch(t: &Trial, model: &mut Replay<'_>) -> Result<Stats> {
+        let mut src = vec![0; t.depth * t.lane_bytes()];
         let mut dst = src.clone();
         measure_batch(t, &mut src, &mut dst, model)
     }
 
     #[test]
-    fn batch_sizes_readback_and_reports_match_the_four_profiles() {
-        for (step, jobs, depth, groups, last, payload) in [
-            ("21", 2, 2, 1, 2, 8192),
-            ("22", 16, 8, 2, 8, 20465),
-            ("23", 1040, 8, 130, 8, 1330225),
-            ("24", 1040, 7, 149, 4, 1330225),
+    fn batch_sizes_readback_and_reports_match_all_profiles() {
+        for (step, jobs, depth, groups, last, payload, width) in [
+            ("21", 2, 2, 1, 2, 8192, 4096),
+            ("22", 16, 8, 2, 8, 20465, 4096),
+            ("23", 1040, 8, 130, 8, 1330225, 4096),
+            ("24", 1040, 7, 149, 4, 1330225, 4096),
+            ("25", 2, 2, 1, 2, 8194, 8192),
+            ("26", 16, 4, 4, 4, 24565, 8192),
+            ("27", 128, 4, 32, 4, 8388608, 65536),
+            ("28", 1040, 3, 347, 2, 21632000, 65536),
+            ("29", 128, 4, 32, 4, 8388608, 65536),
         ] {
             let t = trial(step);
-            assert_eq!((t.jobs, t.depth), (jobs, depth));
-            let mut model = Replay::new(jobs);
+            assert_eq!((t.jobs, t.depth, t.lane_bytes()), (jobs, depth, width));
+            let mut model = Replay::new(&t);
             let stats = replay_batch(&t, &mut model).unwrap();
             assert!(model.read && stats.elapsed >= stats.wait);
             assert_eq!(model.groups.len(), groups);
@@ -623,8 +705,8 @@ mod tests {
                 t.line(&stats),
                 format!(
                     "CUDA_CE pci=0000:01:00.0 step={step} trial=1 jobs={jobs} payload={payload} checked={} depth={depth} groups={groups} readback={} wait_ns={} elapsed_ns={} rc=0",
-                    jobs * 4096,
-                    depth * 4096,
+                    jobs * width,
+                    depth * width,
                     stats.wait.as_nanos(),
                     stats.elapsed.as_nanos()
                 )
@@ -635,26 +717,67 @@ mod tests {
     #[test]
     fn batch_requires_each_byte_and_a_fresh_full_readback() {
         let t = trial("22");
-        let mut model = Replay::new(t.jobs);
+        let mut model = Replay::new(&t);
         model.skip_one = true;
         assert!(replay_batch(&t, &mut model).is_err());
         assert_eq!(model.groups, [8]);
         assert!(!model.read);
-        let mut model = Replay::new(t.jobs);
+        let mut model = Replay::new(&t);
         model.omit_read = true;
         assert!(replay_batch(&t, &mut model).is_err());
         assert!(model.read);
         // Lane one sees two short writes. Most of it must remain untouched.
         assert_eq!(model.local[SIZE], INITIAL);
         for offset in [0, SIZE, 8 * SIZE - 1] {
-            let mut model = Replay::new(t.jobs);
+            let mut model = Replay::new(&t);
             model.corrupt_read = Some(offset);
             assert!(replay_batch(&t, &mut model).is_err());
             assert!(model.read);
         }
-        let mut model = Replay::new(t.jobs);
-        assert!(measure_batch(&t, &mut [[0; SIZE]], &mut [[0; SIZE]], &mut model).is_err());
+        let mut model = Replay::new(&t);
+        assert!(measure_batch(&t, &mut [0; SIZE], &mut [0; SIZE], &mut model).is_err());
         assert_eq!(model.done, 0);
+    }
+
+    #[test]
+    fn wide_control_has_distinct_pages_and_detects_boundary_corruption() {
+        let t = trial("25");
+        let span = t.span(1).unwrap();
+        let mut src = vec![0; t.lane_bytes()];
+        let mut dst = src.clone();
+        prepare(&mut src, &mut dst, span, 45);
+        assert_ne!(src[..4096], src[4096..]);
+        dst[span.dst..span.dst + span.len].copy_from_slice(&src[span.src..span.src + span.len]);
+        assert!(verify(&src, &dst, span, 45));
+        for i in [0, 4095, 4096, 4097, 8191] {
+            dst[i] ^= 1;
+            assert!(!verify(&src, &dst, span, 45));
+            dst[i] ^= 1;
+        }
+        let mut model = Replay::new(&t);
+        model.corrupt_read = Some(2 * 8192 - 1);
+        assert!(replay_batch(&t, &mut model).is_err());
+        assert!(model.read);
+        let t = trial("26");
+        let mut model = Replay::new(&t);
+        model.skip_one = true;
+        assert!(replay_batch(&t, &mut model).is_err());
+        assert_eq!(model.groups, [4]);
+    }
+
+    #[test]
+    fn full_wide_steps_have_identical_cuda_geometry_and_spans() {
+        let a = trial("27");
+        let b = trial("29");
+        assert_eq!(
+            (a.jobs, a.depth, a.lane_bytes()),
+            (b.jobs, b.depth, b.lane_bytes())
+        );
+        for seq in 0..a.jobs {
+            assert_eq!(a.span(seq).unwrap(), b.span(seq).unwrap());
+        }
+        assert!(a.span(a.jobs).is_err());
+        assert!(b.span(b.jobs).is_err());
     }
 
     #[test]
@@ -677,7 +800,7 @@ mod tests {
     fn reject_invalid_trial_step_or_address_before_driver_init() {
         for args in [
             ["0000:01:00.0", "19", "0"],
-            ["0000:01:00.0", "25", "1"],
+            ["0000:01:00.0", "30", "1"],
             ["01:00.0", "18", "1"],
         ] {
             assert!(Trial::parse(&args.map(String::from)).is_err());

@@ -13,12 +13,14 @@ Steps 14..16 map the CE image, schedule an idle channel and verify a 4 KiB copy.
 Step 17 requires two fenced transfers, readback and restoration of 4 KiB.
 Steps 18..20 verify reuse, variable byte counts and two GPFIFO wraps.
 Steps 21..24 batch those streams and check the final partial group.
+Steps 25..29 check multi-page spans, boundary crossings and striped mappings.
 """
 import argparse
 import hashlib
 from pathlib import Path
 import re
 import sys
+from typing import NamedTuple
 
 BDF = r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]"
 SEC2 = [
@@ -41,10 +43,35 @@ OP_EVENTS = (
     (7, "GCL_CE_INFO"), (7, "GCL_CE_VRAM"), (8, "GCL_PRAMIN"),
     (10, "GCL_CE_CONTEXT"), (11, "GCL_CE_CHANNEL"), (12, "GCL_CE_BIND"),
     (14, "GCL_CE_IMAGE"), (17, "GCL_CE_TRANSFER"), (18, "GCL_CE_STREAM"),
-    (21, "GCL_CE_BATCH"), (6, "GCL_ROOT_ACK"), (6, "GCL_VM"),
+    (21, "GCL_CE_BATCH"), (25, "GCL_CE_SPAN"), (6, "GCL_ROOT_ACK"), (6, "GCL_VM"),
 )
 OP_RECORD = re.compile(r"\b(?:" + "|".join(tag for _, tag in OP_EVENTS) + r")\b")
-BATCH_DEPTH = {21: 2, 22: 8, 23: 8, 24: 7}
+
+
+class Stream(NamedTuple):
+    jobs: int
+    depth: int
+    width: int  # pages per lane
+    payload: int
+    minimum: int
+    maximum: int
+    striped: int = 0
+
+
+STREAMS = {
+    18: Stream(2, 1, 1, 8192, 4096, 4096),
+    19: Stream(16, 1, 1, 20465, 1, 4096),
+    20: Stream(1040, 1, 1, 1330225, 1, 4096),
+    21: Stream(2, 2, 1, 8192, 4096, 4096),
+    22: Stream(16, 8, 1, 20465, 1, 4096),
+    23: Stream(1040, 8, 1, 1330225, 1, 4096),
+    24: Stream(1040, 7, 1, 1330225, 1, 4096),
+    25: Stream(2, 2, 2, 8194, 4097, 4097),
+    26: Stream(16, 4, 2, 24565, 1, 8192),
+    27: Stream(128, 4, 16, 8388608, 65536, 65536),
+    28: Stream(1040, 3, 16, 21632000, 4097, 65536, 1),
+    29: Stream(128, 4, 16, 8388608, 65536, 65536, 1),
+}
 
 
 def require(ok, message):
@@ -133,7 +160,7 @@ def engine_report(row, addr, report):
     channels, _, rom, falcon = report
     require(channels and falcon, f"{addr} engine run without channels or Falcon images")
     _, _, stride = falcon
-    step = int(field(row, "step", "[1-9]|1[0-9]|2[0-4]"))
+    step = int(field(row, "step", "[1-9]|[12][0-9]"))
     frts = int(step >= 3)
     imem = int(field(rom, "imem", r"\d+"))
     sizes = [("gsp_imem", imem), ("gsp_dmem", stride - imem)]
@@ -162,18 +189,31 @@ def validate_ce(row):
 
 
 def validate_stream(row, step):
-    # Each job advances the 512-entry GPFIFO once and checks a full page,
-    # including bytes outside the requested payload.
-    jobs = {18: 2, 19: 16, 20: 1040, 21: 2, 22: 16, 23: 1040, 24: 1040}[step]
-    payload, minimum = {2: (8192, 4096), 16: (20465, 1), 1040: (1330225, 1)}[jobs]
+    # Each job advances the 512-entry GPFIFO once and checks the entire
+    # destination span, including bytes outside the requested payload.
+    jobs, _, width, payload, minimum, maximum, _ = STREAMS[step]
     wait = int(field(row, "wait_ns", "[1-9][0-9]{0,9}"))
     elapsed = int(field(row, "elapsed_ns", "[1-9][0-9]{0,9}"))
     require(wait <= elapsed <= 5_000_000_000, "invalid CE wait or total duration")
     require(row == (f"GCL_CE_STREAM jobs={jobs} wraps={jobs//512} payload={payload} "
-                    f"checked={4096*jobs} min={minimum} max=4096 wait_ns={wait} "
+                    f"checked={4096*jobs*width} min={minimum} max={maximum} wait_ns={wait} "
                     f"elapsed_ns={elapsed} rc=0"),
             "wrong CE stream profile or incomplete verification")
     return jobs
+
+
+def validate_span(row, step):
+    profile = STREAMS[step]
+    # Count commands crossing at least one boundary, not the boundaries
+    # themselves. A range ending exactly on a boundary does not cross it.
+    src = mid = dst = profile.jobs
+    if step == 26:
+        lengths = (1, 2, 3, 7, 15, 31, 63, 127, 255, 511, 1023, 2047, 4095, 4096, 4097, 8192)
+        src, mid, dst = (sum(min(start, 8192 - n) + n > 4096 for n in lengths)
+                         for start in (4095, 4094, 4093))
+    require(row == (f"GCL_CE_SPAN pages={profile.width} striped={profile.striped} "
+                    f"src_cross={src} mid_cross={mid} dst_cross={dst} rc=0"),
+            "wrong CE span width, striping or page crossings")
 
 
 def validate_cycle(kernel, addr, step, stride, first, vga):
@@ -229,13 +269,15 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
                  "mapped=1 submitted=0 rc=0"), "invalid CE context or unexpected submission")
     scheduled = int(step >= 15)
     submitted = int(step >= 16)
-    depth = BATCH_DEPTH.get(step, 1)
+    depth = STREAMS[step].depth if step >= 18 else 1
+    data_pages = depth * (STREAMS[step].width if step >= 18 else 1)
     # One pin holds all VRAM transfer pages. The two other pins are for
-    # RAMIN and USERD. Each lane needs its own SYS input and output page.
+    # RAMIN and USERD. Guards separate whole spans, not individual pages.
     pinned = 3 if step >= 17 else 2
-    vram_pages = 2 + depth if step >= 17 else 2
-    mapped_pages = 3 + 3 * depth if step >= 17 else (5 if step >= 14 else 0)
-    checked_bytes = 4096 * depth * submitted
+    vram_pages = 2 + data_pages if step >= 17 else 2
+    mapped_pages = 3 + 3 * data_pages if step >= 17 else (5 if step >= 14 else 0)
+    guards = 4 + 3 * depth if step >= 17 else 6
+    checked_bytes = 4096 * data_pages * submitted
     if step >= 11:
         require(one(rows, "GCL_CE_CHANNEL ", "") ==
                 "GCL_CE_CHANNEL class=c56f chid=0 alloc=1 freed=1 alloc_bytes=392 "
@@ -251,7 +293,7 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
     if step >= 14:
         cursor = jobs % 512
         require(one(rows, "GCL_CE_IMAGE ", "") ==
-                (f"GCL_CE_IMAGE pages={mapped_pages} guards={mapped_pages+1} root=1 "
+                (f"GCL_CE_IMAGE pages={mapped_pages} guards={guards} root=1 "
                  f"scheduled={scheduled} stopped={scheduled} "
                  f"put={cursor} get={cursor} fence={submitted} checked={checked_bytes} rc=0"),
                 "CE image, scheduling, completion or byte count mismatch")
@@ -268,6 +310,8 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
                 (f"GCL_CE_BATCH depth={depth} groups={groups} kicks={groups} "
                  f"split={split} tail={jobs%depth} rc=0"),
                 "wrong CE batch depth, kick count, split count or tail")
+    if step >= 25:
+        validate_span(one(rows, "GCL_CE_SPAN ", ""), step)
     if step >= 6:
         # The live R535 path additionally requires complete echoed controls.
         require(one(rows, "GCL_ROOT_ACK ", "") ==
@@ -552,7 +596,8 @@ def add_mode_args(parser):
     names = ("frts", "shutdown", "gsp", "vm", "ce-info", "pramin-read", "pramin",
              "ce-context", "ce-channel", "ce-bind", "ce-object", "ce-mapped", "ce-idle", "ce-copy",
              "ce-roundtrip", "ce-reuse", "ce-bytes", "ce-wrap",
-             "ce-pair", "ce-batch", "ce-batch-wrap", "ce-split")
+             "ce-pair", "ce-batch", "ce-batch-wrap", "ce-split",
+             "ce-cross", "ce-edges", "ce-large", "ce-scatter", "ce-striped")
     for step, name in enumerate(names, 3):
         modes.add_argument("--" + name, dest="step", action="store_const", const=step)
 
@@ -582,10 +627,11 @@ def main():
                   f"ce_channel={int(step>=11)} ce_bind={int(step>=12)} "
                   f"ce_object={int(step>=13)} ce_mapped={int(step>=14)} ce_idle={int(step==15)} "
                   f"ce_copy={int(step>=16)} ce_roundtrip={int(step>=17)} "
-                  f"ce_reuse={int(step>=18)} ce_bytes={int(step in (19,20,22,23,24))} "
-                  f"ce_wrap={int(step in (20,23,24))} ce_pair={int(step==21)} "
-                  f"ce_batch={int(step>=21)} ce_batch_wrap={int(step in (23,24))} "
-                  f"ce_split={int(step==24)} "
+                  f"ce_reuse={int(step>=18)} ce_bytes={int(step in (19,20,22,23,24,26,28))} "
+                  f"ce_wrap={int(step in (20,23,24,28))} ce_pair={int(step==21)} "
+                  f"ce_batch={int(step>=21)} ce_batch_wrap={int(step in (23,24,28))} "
+                  f"ce_split={int(step in (24,28))} ce_span={int(step>=25)} "
+                  f"ce_striped={int(step in (28,29))} "
                   f"negative={controls}")
         except ValueError as err:
             raise ValueError(f"{path}: {err}") from err

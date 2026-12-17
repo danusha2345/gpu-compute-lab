@@ -5,24 +5,44 @@
 use super::*;
 use stream::{Job, last_use, workload::Span};
 
-const CAP: usize = 8;
-const OUT: usize = SRC + CAP;
 const STRIDE: usize = 32; // qwords per push
-type Batch = [[u64; WORDS]; OUT + CAP];
-type Mutable = [[u64; WORDS]; OUT + CAP - RING];
-const _: () = assert!(size_of::<Batch>() == 24 * 4096 && ce::DWORDS == 17);
+type Page = [u64; WORDS];
+type Header = [Page; SRC]; // four PDE levels, PTEs, ring, push, semaphore
+#[cfg(test)]
+type Batch = [Page; 24]; // original single-page profiles
+const _: () = assert!(size_of::<Page>() == 4096 && ce::DWORDS == 17);
 
 struct Series {
     base: Probe,
     jobs: usize,
     depth: usize,
+    step: usize,
+    width: usize,
+    capacity: usize, // physical pages in each of src and dst
 }
 
 impl Series {
-    fn init(&self, m: &mut Batch) -> Option<()> {
-        for page in m.iter_mut() {
-            page.fill(0);
+    fn span(&self, seq: usize) -> Option<Span> {
+        let span = if self.width == 1 {
+            Span::new(self.jobs, seq)
+        } else {
+            Span::wide(self.step, seq)?
+        };
+        let end = span.src.max(span.mid).max(span.dst).checked_add(span.len)?;
+        (span.len != 0 && end <= self.width * PAGE as usize).then_some(span)
+    }
+
+    // Same contiguous VA layout in both tests. Interleaving the backing
+    // pages of different lanes forces a non-adjacent DMA page at every hop.
+    fn slot(&self, lane: usize, page: usize) -> usize {
+        if self.step >= 28 {
+            page * self.depth + lane
+        } else {
+            lane * self.width + page
         }
+    }
+
+    fn init(&self, m: &mut Header) -> Option<()> {
         let dma = self.base.base;
         let path = mmu::path(VA)?;
         for (i, page) in m[..4].iter_mut().enumerate() {
@@ -32,30 +52,48 @@ impl Series {
         m[4][1] = sys(RING, ReadOnly)?.to_le();
         m[4][3] = sys(PUSH, ReadOnly)?.to_le();
         m[4][5] = sys(SEM, ReadWrite)?.to_le();
+        let stride = self.width + 1;
         for lane in 0..self.depth {
-            let i = 7 + lane * 6;
-            *m[4].get_mut(i)? = sys(SRC + lane, ReadOnly)?.to_le();
-            *m[4].get_mut(i + 2)? = sys(OUT + lane, ReadWrite)?.to_le();
-            let pa = self.base.vram + lane as u64 * PAGE;
-            *m[4].get_mut(i + 4)? = mmu::pte(pa, Vram, ReadWrite, false)?.to_le();
+            for page in 0..self.width {
+                let i = 7 + 3 * lane * stride + page;
+                let slot = self.slot(lane, page);
+                *m[4].get_mut(i)? = sys(SRC + slot, ReadOnly)?.to_le();
+                *m[4].get_mut(i + stride)? = sys(SRC + self.capacity + slot, ReadWrite)?.to_le();
+                let pa = self.base.vram + slot as u64 * PAGE;
+                *m[4].get_mut(i + 2 * stride)? = mmu::pte(pa, Vram, ReadWrite, false)?.to_le();
+            }
         }
         Some(())
     }
 
-    fn verify_tables(&self, m: &Batch) -> Option<()> {
+    fn verify_tables(&self, m: &Header) -> Option<()> {
         verify_levels(&m[..4], self.base.base)?;
         let sys = |p: usize, perm| (self.base.base + p as u64 * PAGE, Sys, perm, false);
+        let stride = self.width + 1;
         for (i, &raw) in m[4].iter().enumerate() {
             let expected = match i {
                 1 => sys(RING, ReadOnly),
                 3 => sys(PUSH, ReadOnly),
                 5 => sys(SEM, ReadWrite),
-                x if x >= 7 && x < 7 + self.depth * 6 && x % 2 == 1 => {
-                    let lane = (x - 7) / 6;
-                    match (x - 7) % 6 {
-                        0 => sys(SRC + lane, ReadOnly),
-                        2 => sys(OUT + lane, ReadWrite),
-                        _ => (self.base.vram + lane as u64 * PAGE, Vram, ReadWrite, false),
+                x if x >= 7 && x < 7 + self.depth * 3 * stride => {
+                    let page = (x - 7).checked_rem(stride)?;
+                    if page == self.width {
+                        if raw != 0 {
+                            return None;
+                        }
+                        continue;
+                    }
+                    let segment = (x - 7).checked_div(stride)?;
+                    let lane = segment / 3;
+                    let j = if self.step < 28 {
+                        lane * self.width + page
+                    } else {
+                        lane + page * self.depth
+                    };
+                    match segment % 3 {
+                        0 => sys(SRC + j, ReadOnly),
+                        1 => sys(SRC + self.capacity + j, ReadWrite),
+                        _ => (self.base.vram + j as u64 * PAGE, Vram, ReadWrite, false),
                     }
                 }
                 _ if raw == 0 => continue,
@@ -69,12 +107,13 @@ impl Series {
     }
 
     fn packets(&self, seq: usize, lane: usize, check: bool) -> Option<[[u32; ce::DWORDS]; 2]> {
-        let span = Span::new(self.jobs, seq);
+        let span = self.span(seq)?;
         let tag = self.base.tag + seq as u32;
-        let va = VA + (7 + 6 * lane) as u64 * PAGE;
+        let stride = (self.width + 1) as u64 * PAGE;
+        let va = VA + 7 * PAGE + 3 * lane as u64 * stride;
         let src = va + span.src as u64;
-        let dst = va + 2 * PAGE + span.dst as u64;
-        let mid = va + 4 * PAGE + span.mid as u64;
+        let dst = va + stride + span.dst as u64;
+        let mid = va + 2 * stride + span.mid as u64;
         let sem = VA + 5 * PAGE + 16 * lane as u64;
         let n = span.len as u32;
         if check {
@@ -84,16 +123,18 @@ impl Series {
             ])
         } else {
             Some([
-                ce::byte_packet(src, mid, sem + 8, n, !tag)?,
-                ce::byte_packet(mid, dst, sem, n, tag)?,
+                ce::mapped_packet(src, mid, sem + 8, n, !tag)?,
+                ce::mapped_packet(mid, dst, sem, n, tag)?,
             ])
         }
     }
 
-    fn prepare(&self, p: &mut Mutable, first: usize) -> Option<()> {
+    fn prepare(&self, pages: &mut [Page], first: usize) -> Option<()> {
+        let (p, data) = pages.split_first_chunk_mut::<3>()?;
+        let (inputs, outputs) = data.split_at_mut_checked(self.capacity)?;
         for lane in 0..self.depth.min(self.jobs - first) {
             let seq = first + lane;
-            let job = Job::new(&self.base, self.jobs, seq);
+            let job = Job::with_span(&self.base, seq, self.span(seq)?);
             let start = lane * STRIDE;
             // Borrow the packet in place. Copying the temporary twice can
             // make LLVM emit a shared indirect memcpy in a kernel build.
@@ -107,12 +148,22 @@ impl Series {
                 *out = (u64::from(pair[0]) | u64::from(pair[1]) << 32).to_le();
             }
             p[SEM - RING].get_mut(2 * lane..2 * lane + 2)?.fill(0);
-            let (inputs, outputs) = p.split_at_mut(OUT - RING);
-            let src = inputs.get_mut(SRC - RING + lane)?;
-            let dst = outputs.get_mut(lane)?;
-            for i in 0..WORDS {
-                src[i] = pattern(&job.probe, i).to_le();
-                dst[i] = job.destination(i, false).to_le();
+            for page in 0..self.width {
+                let slot = self.slot(lane, page);
+                let src = inputs.get_mut(slot)?;
+                let dst = outputs.get_mut(slot)?;
+                let offset = page * WORDS;
+                if matches!(self.step, 27 | 29) {
+                    for i in 0..WORDS {
+                        src[i] = job.source(offset + i).to_le();
+                        dst[i] = !src[i];
+                    }
+                } else {
+                    for i in 0..WORDS {
+                        src[i] = job.source(offset + i).to_le();
+                        dst[i] = job.destination(offset + i, false).to_le();
+                    }
+                }
             }
             let addr = VA + 3 * PAGE + (8 * start) as u64;
             p[0][seq % WORDS] = gpfifo::encode(addr, 136, false)?.to_le();
@@ -120,7 +171,9 @@ impl Series {
         Some(())
     }
 
-    fn verify(&self, m: &Batch, done: usize) -> Option<()> {
+    fn verify(&self, pages: &[Page], done: usize) -> Option<()> {
+        let (m, data) = pages.split_first_chunk::<SRC>()?;
+        let (inputs, outputs) = data.split_at_checked(self.capacity)?;
         self.verify_tables(m)?;
         let last = done.max(self.depth) - 1;
         for (i, &raw) in m[RING].iter().enumerate() {
@@ -138,17 +191,15 @@ impl Series {
         if !empty(m[SEM].get(2 * self.depth..)?) || !empty(m[PUSH].get(STRIDE * self.depth..)?) {
             return None;
         }
-        for lane in 0..CAP {
-            let src = m.get(SRC + lane)?;
-            let dst = m.get(OUT + lane)?;
-            if lane >= self.depth {
-                if !empty(src) || !empty(dst) {
-                    return None;
-                }
-                continue;
+        let used = self.depth * self.width;
+        for page in inputs.get(used..)?.iter().chain(outputs.get(used..)?) {
+            if !empty(page) {
+                return None;
             }
+        }
+        for lane in 0..self.depth {
             let seq = last_use(last, lane, self.depth)?;
-            let job = Job::new(&self.base, self.jobs, seq);
+            let job = Job::with_span(&self.base, seq, self.span(seq)?);
             let tag = job.probe.tag;
             let releases = if done == 0 {
                 [0, 0]
@@ -166,11 +217,27 @@ impl Series {
                     return None;
                 }
             }
-            for i in 0..WORDS {
-                if u64::from_le(src[i]) != pattern(&job.probe, i)
-                    || u64::from_le(dst[i]) != job.destination(i, done != 0)
-                {
-                    return None;
+            for page in 0..self.width {
+                let slot = self.slot(lane, page);
+                let src = inputs.get(slot)?;
+                let dst = outputs.get(slot)?;
+                let start = page * WORDS;
+                if matches!(self.step, 27 | 29) {
+                    let flip = if done == 0 { u64::MAX } else { 0 };
+                    for i in 0..WORDS {
+                        let word = job.source(start + i).to_le();
+                        if src[i] != word || dst[i] != (word ^ flip) {
+                            return None;
+                        }
+                    }
+                } else {
+                    for i in 0..WORDS {
+                        if u64::from_le(src[i]) != job.source(start + i)
+                            || u64::from_le(dst[i]) != job.destination(start + i, done != 0)
+                        {
+                            return None;
+                        }
+                    }
                 }
             }
         }
@@ -178,19 +245,30 @@ impl Series {
     }
 
     // Only commit the expected VRAM changes after the entire group passed.
-    fn account(&self, m: &Batch, done: usize, shadow: &mut [u8]) -> Option<i32> {
+    fn account(&self, m: &[Page], done: usize, shadow: &mut [u8]) -> Option<i32> {
         let first = (done - 1).checked_div(self.depth)? * self.depth;
         let mut bytes = 0;
+        const SIZE: usize = PAGE as usize;
         for lane in 0..done - first {
-            let span = Span::new(self.jobs, first + lane);
-            let start = lane * PAGE as usize + span.mid;
-            let src = m.get(SRC + lane)?;
-            // SAFETY: a fully initialized page is a contiguous array of LE bytes.
-            let page =
-                unsafe { core::slice::from_raw_parts(src.as_ptr().cast::<u8>(), PAGE as usize) };
-            shadow
-                .get_mut(start..start + span.len)?
-                .copy_from_slice(page.get(span.src..span.src + span.len)?);
+            let span = self.span(first + lane)?;
+            let mut copied = 0;
+            // Each end can reach its next page at a different byte. Advance
+            // independently and never assume consecutive physical pages.
+            while copied < span.len {
+                let read = span.src + copied;
+                let write = span.mid + copied;
+                let n = (span.len - copied)
+                    .min(SIZE - read % SIZE)
+                    .min(SIZE - write % SIZE);
+                let src = m.get(SRC + self.slot(lane, read / SIZE))?;
+                let start = self.slot(lane, write / SIZE) * SIZE + write % SIZE;
+                // SAFETY: the initialized page is a contiguous array of LE bytes.
+                let page = unsafe { core::slice::from_raw_parts(src.as_ptr().cast::<u8>(), SIZE) };
+                shadow
+                    .get_mut(start..start + n)?
+                    .copy_from_slice(page.get(read % SIZE..read % SIZE + n)?);
+                copied += n;
+            }
             bytes += span.len;
         }
         Some(bytes as i32)
@@ -203,7 +281,7 @@ impl Series {
 /// # Safety
 /// Caller owns one coherent image, with no pending GPU writes. Mode 2
 /// requires all releases, matching cursors, dma_rmb() and a separate CPU
-/// shadow of depth pages. Publish the next group only after dma_wmb().
+/// shadow of depth * width pages. Publish the next group only after dma_wmb().
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_ce_batch(
     mem: *mut u8,
@@ -217,27 +295,42 @@ pub unsafe extern "C" fn gcl_ce_batch(
     done: u32,
     mode: u32,
     shadow: *mut u8,
+    step: u32,
 ) -> i32 {
-    if !matches!((jobs, depth), (2, 2) | (16, 8) | (1040, 7 | 8))
+    let width: usize = match (step, jobs, depth) {
+        (21, 2, 2) | (22, 16, 8) | (23, 1040, 8) | (24, 1040, 7) => 1,
+        (25, 2, 2) | (26, 16, 4) => 2,
+        (27 | 29, 128, 4) | (28, 1040, 3) => 16,
+        _ => return -22,
+    };
+    let capacity = if width == 1 {
+        8
+    } else {
+        depth as usize * width
+    };
+    let size = depth as usize * width * PAGE as usize;
+    if depth == 0
+        || len != (SRC + 2 * capacity) * PAGE as usize
         || done > jobs
-        || !(done == jobs || done.is_multiple_of(depth))
+        || !(done == jobs || done.checked_rem(depth) == Some(0))
         || !matches!((mode, done), (0 | 1, 0) | (2, 1..)) && !(mode == 3 && done == jobs)
-        || len != size_of::<Batch>()
         || invalid_mapping(mem, LEN, mask, dma)
         || mem.addr().checked_add(len).is_none()
         || dma.checked_add(len as u64 - 1).is_none_or(|end| end > mask)
         || !(1..=0x7fff_0000).contains(&tag)
         || !vram.is_multiple_of(PAGE)
-        || !(1 << 20..=(1 << 37) - u64::from(depth) * PAGE).contains(&vram)
+        || !(1 << 20..=(1 << 37) - size as u64).contains(&vram)
     {
         return -22;
     }
     let s = Series {
         base: live_probe(dma, tag, vram),
+        step: step as usize,
+        width,
+        capacity,
         jobs: jobs as usize,
         depth: depth as usize,
     };
-    let size = s.depth * PAGE as usize;
     if mode == 2
         && (shadow.is_null()
             || shadow
@@ -248,17 +341,22 @@ pub unsafe extern "C" fn gcl_ce_batch(
         return -22;
     }
     let done = done as usize;
-    let pages = mem.wrapping_add(RING * PAGE as usize).cast::<Mutable>();
+    let count = len / size_of::<Page>();
+    // SAFETY: len, allocation and exclusivity are established by the owner.
+    // Once published, a mutable slice may only cover the pages after the MMU.
+    let prepare = |first| unsafe {
+        let data = mem.cast::<Page>().add(RING);
+        s.prepare(core::slice::from_raw_parts_mut(data, count - RING), first)
+    };
     if mode == 1 {
-        // SAFETY: no active mapping before SET.
-        if s.init(unsafe { &mut *mem.cast::<Batch>() }).is_none()
-            || s.prepare(unsafe { &mut *pages }, 0).is_none()
-        {
+        // SAFETY: no active mapping before SET. End this borrow before prepare.
+        unsafe { core::ptr::write_bytes(mem, 0, len) };
+        if s.init(unsafe { &mut *mem.cast::<Header>() }).is_none() || prepare(0).is_none() {
             return -22;
         }
     }
     // SAFETY: the owner has synchronized the entire image.
-    let m = unsafe { &*mem.cast::<Batch>() };
+    let m = unsafe { core::slice::from_raw_parts(mem.cast::<Page>(), count) };
     if s.verify(m, done).is_none() {
         return -84;
     }
@@ -271,7 +369,7 @@ pub unsafe extern "C" fn gcl_ce_batch(
         return -22;
     };
     // SAFETY: the borrow above ended. Never mutate a published MMU.
-    if done < s.jobs && s.prepare(unsafe { &mut *pages }, done).is_none() {
+    if done < s.jobs && prepare(done).is_none() {
         return -22;
     }
     bytes
@@ -280,3 +378,6 @@ pub unsafe extern "C" fn gcl_ce_batch(
 #[cfg(test)]
 #[path = "ce_batch_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "ce_wide_tests.rs"]
+mod wide_tests;

@@ -22,7 +22,11 @@ pub(super) struct Job {
 impl Job {
     // All callers have already validated the complete span of tag values.
     pub(super) fn new(base: &Probe, jobs: usize, seq: usize) -> Self {
-        let workload::Span { src, dst, mid, len } = workload::Span::new(jobs, seq);
+        Self::with_span(base, seq, workload::Span::new(jobs, seq))
+    }
+
+    pub(super) fn with_span(base: &Probe, seq: usize, span: workload::Span) -> Self {
+        let workload::Span { src, dst, mid, len } = span;
         Self {
             probe: live_probe(base.base, base.tag + seq as u32, base.vram),
             seq,
@@ -59,23 +63,39 @@ impl Job {
         }
     }
 
+    // The lower nine index bits identify a word within its page. Include
+    // the logical page in the pattern to expose swaps even on a full copy.
+    #[inline]
+    pub(super) fn source(&self, i: usize) -> u64 {
+        pattern(&self.probe, i & (WORDS - 1))
+            ^ ((i / WORDS) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    }
+
     // Outside the copy, the destination retains the complement of the source
     // at that index. Inside the copy, force every initial byte to differ from
     // the expected result, including one-byte transfers at unaligned offsets.
     pub(super) fn destination(&self, i: usize, completed: bool) -> u64 {
         let at = i * 8;
-        let original = pattern(&self.probe, i);
+        let original = self.source(i);
         if at >= self.dst + self.len || at + 8 <= self.dst {
             return !original;
         }
-        if self.src == self.dst && self.dst <= at && at + 8 <= self.dst + self.len {
-            return if completed { original } else { !original };
+        if self.dst <= at && at + 8 <= self.dst + self.len {
+            let read = self.src + (at - self.dst);
+            let shift = (read & 7) * 8;
+            let lo = self.source(read / 8);
+            let value = if shift == 0 {
+                lo
+            } else {
+                (lo >> shift) | (self.source(read / 8 + 1) << (64 - shift))
+            };
+            return if completed { value } else { !value };
         }
         let mut bytes = (!original).to_le_bytes();
         for (j, b) in bytes.iter_mut().enumerate() {
             if (self.dst..self.dst + self.len).contains(&(at + j)) {
                 let read = self.src + (at + j - self.dst);
-                let value = pattern(&self.probe, read / 8).to_le_bytes()[read & 7];
+                let value = self.source(read / 8).to_le_bytes()[read & 7];
                 *b = if completed { value } else { !value };
             }
         }

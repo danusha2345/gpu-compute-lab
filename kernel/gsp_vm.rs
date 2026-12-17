@@ -8,7 +8,7 @@ use crate::mmu_root::{ENTRIES, FLAGS};
 const CREATE: [Op; 5] = [Client, Device, Subdevice, Va, Set];
 const RELEASE: [Op; 5] = [Unset, FreeVa, FreeSubdevice, FreeDevice, FreeClient];
 const FIRST_DATA_MODE: u64 = 11;
-const LAST_MODE: u64 = 18;
+const LAST_MODE: u64 = 23;
 // C gcl_live.vm: [20] is placement status, [21..24] are free page
 // counts before/while pinned/after release, [24] counts rejected frees.
 // 37..43: ALLOC and FREE confirmed, response lengths, channel status,
@@ -412,18 +412,25 @@ impl<P: Port> Bus<'_, P> {
         }
         // Select a single profile before reserving VRAM. All batches share
         // these pins and one SCHEDULE pair, including a partial final batch.
-        let (jobs, depth) = match root[2] {
-            0..=9 => (0, 1),
-            10 | 11 => (1, 1),
-            12 => (2, 1),
-            13 => (16, 1),
-            14 => (1040, 1),
-            15 => (2, 2),
-            16 => (16, 8),
-            17 => (1040, 8),
-            18 => (1040, 7),
+        // Width is in pages per lane. Only the allocation and mapping use
+        // total pages. SCHEDULE and the CE submission keep the lane count.
+        let (jobs, depth, width): (u32, u32, u32) = match root[2] {
+            0..=9 => (0, 1, 1),
+            10 | 11 => (1, 1, 1),
+            12 => (2, 1, 1),
+            13 => (16, 1, 1),
+            14 => (1040, 1, 1),
+            15 => (2, 2, 1),
+            16 => (16, 8, 1),
+            17 => (1040, 8, 1),
+            18 => (1040, 7, 1),
+            19 => (2, 2, 2),
+            20 => (16, 4, 2),
+            21 | 23 => (128, 4, 16),
+            22 => (1040, 3, 16),
             _ => return Err(BAD),
         };
+        let pages = depth.checked_mul(width).ok_or(BAD)?;
         let mut tx = Transaction {
             root,
             jobs,
@@ -464,7 +471,7 @@ impl<P: Port> Bus<'_, P> {
             let cutoff = self.args[6];
             let mut probe = |a, b, data| {
                 if let Some(pa) = data
-                    && let Err(e) = status(self.port.ce_data(pa, depth))
+                    && let Err(e) = status(self.port.ce_data(pa, pages))
                 {
                     return Finish::Reclaim(Err(e));
                 }
@@ -480,7 +487,7 @@ impl<P: Port> Bus<'_, P> {
                 }
             };
             let placement = if root[2] >= FIRST_DATA_MODE {
-                crate::ce_vram::with_data(device, epoch, epoch, cutoff, ranges, depth, |a, b, c| {
+                crate::ce_vram::with_data(device, epoch, epoch, cutoff, ranges, pages, |a, b, c| {
                     probe(a, b, Some(c))
                 })
             } else {

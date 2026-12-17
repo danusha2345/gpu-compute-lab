@@ -43,6 +43,16 @@ enum Mode {
     Split,
     BatchError,
     BatchStopLost,
+    Wide {
+        step: u64,
+        jobs: u32,
+        depth: u32,
+        pages: u32,
+    },
+    WideShort,
+    WideMapError,
+    WideError,
+    WideStopLost,
     BadReadback,
     EnableDenied,
     DisableDenied,
@@ -115,7 +125,17 @@ impl Mode {
             Self::Pair => 2,
             Self::Batch | Self::BatchWrap | Self::BatchError | Self::BatchStopLost => 8,
             Self::Split => 7,
+            Self::Wide { depth, .. } => depth,
+            Self::WideShort | Self::WideMapError | Self::WideError | Self::WideStopLost => 4,
             _ => 1,
+        }
+    }
+
+    fn data_pages(self) -> u32 {
+        match self {
+            Self::Wide { pages, .. } => pages,
+            Self::WideShort | Self::WideMapError | Self::WideError | Self::WideStopLost => 64,
+            _ => self.depth(),
         }
     }
 
@@ -186,6 +206,8 @@ impl Mode {
                 | Self::BurstError
                 | Self::BatchError
                 | Self::BatchStopLost
+                | Self::WideError
+                | Self::WideStopLost
                 | Self::ChShortFree
         )
     }
@@ -399,7 +421,7 @@ impl Peer {
                     15 => {
                         assert_eq!(&reply[24..], &[0, 0]);
                         assert!(self.probe.get().is_some());
-                        if self.mode == Mode::BatchStopLost {
+                        if matches!(self.mode, Mode::BatchStopLost | Mode::WideStopLost) {
                             // The device consumed STOP but never replied.
                             set(image, MSG + READ, put);
                             return;
@@ -475,6 +497,11 @@ impl Peer {
                 // the entire VM must be revoked before the normal unload.
                 cfg[904..912].copy_from_slice(&((1u64 << 20) + 4095).to_le_bytes());
             }
+            if self.mode == Mode::WideShort {
+                // 64 data pages and only one of the two context pages.
+                let last = (1u64 << 20) + 65 * 4096 - 1;
+                cfg[904..912].copy_from_slice(&last.to_le_bytes());
+            }
             if self.mode == Mode::VmCollision {
                 set(&mut cfg, 2152, 0xc1d0_0001);
             }
@@ -529,13 +556,17 @@ fn get(image: &[u8], off: usize) -> u32 {
 }
 
 impl Port for &Peer {
-    fn ce_data(&mut self, vram: u64, depth: u32) -> i32 {
-        assert!(self.mode.roundtrip());
+    fn ce_data(&mut self, vram: u64, pages: u32) -> i32 {
+        assert!(self.mode.roundtrip() && self.mode != Mode::WideShort);
         assert_eq!(vram, 0x102000);
-        assert_eq!(depth, self.mode.depth());
+        assert_eq!(pages, self.mode.data_pages());
         assert_eq!(self.seq.get(), 4);
         assert_eq!(self.data.replace(1), 0);
-        0
+        if self.mode == Mode::WideMapError {
+            IO
+        } else {
+            0
+        }
     }
     fn ce_restore(&mut self) -> i32 {
         assert!(self.mode.roundtrip() && !self.mode.retained());
@@ -559,6 +590,8 @@ impl Port for &Peer {
             Mode::Burst2 | Mode::Pair => 2,
             Mode::Burst16 | Mode::BurstError | Mode::Batch | Mode::BatchStopLost => 16,
             Mode::Burst1040 | Mode::BatchWrap | Mode::Split | Mode::BatchError => 1040,
+            Mode::Wide { jobs, .. } => jobs,
+            Mode::WideError | Mode::WideStopLost => 128,
             _ => panic!("unexpected CE probe"),
         };
         assert_eq!(jobs, expected);
@@ -576,6 +609,9 @@ impl Port for &Peer {
             }
             if self.mode == Mode::BatchError && job == 520 {
                 // First ring wrap completed. One more batch failed to fence.
+                return TIMEOUT;
+            }
+            if self.mode == Mode::WideError && job == 64 {
                 return TIMEOUT;
             }
             self.probe.set(Some(job + 1));
@@ -695,6 +731,10 @@ impl Port for &Peer {
                     Mode::Batch | Mode::BatchStopLost => 16,
                     Mode::BatchWrap | Mode::BatchError => 17,
                     Mode::Split => 18,
+                    Mode::Wide { step, .. } => step - 6,
+                    Mode::WideShort | Mode::WideMapError | Mode::WideError | Mode::WideStopLost => {
+                        23
+                    }
                     m if m.channel() => 5,
                     Mode::Context | Mode::ContextBad | Mode::ContextNoMem => 4,
                     Mode::PrRead => 2,
@@ -719,7 +759,8 @@ impl Port for &Peer {
         let schedule = match self.mode {
             Mode::EnableDenied => [0, 26, 0, 0],
             Mode::DisableDenied => [1, 26, 0, 26],
-            Mode::BatchStopLost => [1, 26, 0, 0],
+            Mode::BatchStopLost | Mode::WideStopLost => [1, 26, 0, 0],
+            Mode::WideShort | Mode::WideMapError => [0; 4],
             mode if mode.scheduled() => [1, 26, 1, 26],
             _ => [0; 4],
         };
@@ -744,19 +785,18 @@ impl Port for &Peer {
                     // A timed-out copy still has to request STOP, but its
                     // successful STOP alone cannot release either object.
                     assert_eq!(t[51..57], [1, 28, 1, 40, 0, 0]);
+                    let retained_data = |done, code| {
+                        assert_eq!(self.probe.get(), Some(done));
+                        assert_eq!(self.data.get(), 1); // No restore after partial DMA or lost STOP.
+                        (0, code)
+                    };
                     let (status, rc) = match mode {
                         Mode::ProbeTimeout => (0, TIMEOUT),
-                        Mode::BurstError => {
-                            assert_eq!(self.probe.get(), Some(8));
-                            assert_eq!(self.data.get(), 1); // No restore after partial DMA.
-                            (0, IO)
-                        }
-                        Mode::BatchError | Mode::BatchStopLost => {
-                            let done = if mode == Mode::BatchError { 520 } else { 16 };
-                            assert_eq!(self.probe.get(), Some(done));
-                            assert_eq!(self.data.get(), 1);
-                            (0, TIMEOUT)
-                        }
+                        Mode::BurstError => retained_data(8, IO),
+                        Mode::BatchError => retained_data(520, TIMEOUT),
+                        Mode::BatchStopLost => retained_data(16, TIMEOUT),
+                        Mode::WideError => retained_data(64, TIMEOUT),
+                        Mode::WideStopLost => retained_data(128, TIMEOUT),
                         _ => (0x40, -121),
                     };
                     assert_eq!(t[6..8], [0, status]);
@@ -767,8 +807,10 @@ impl Port for &Peer {
                     Mode::ObjDenied => 17,
                     Mode::ObjBusy => 18,
                     Mode::EnableDenied => 19,
-                    Mode::DisableDenied | Mode::BatchStopLost => 20,
-                    Mode::ProbeTimeout | Mode::BurstError | Mode::BatchError => 21,
+                    Mode::DisableDenied | Mode::BatchStopLost | Mode::WideStopLost => 20,
+                    Mode::ProbeTimeout | Mode::BurstError | Mode::BatchError | Mode::WideError => {
+                        21
+                    }
                     _ => 14 + alloc,
                 };
                 (fail, 0x1f, 0x1f, 2)
@@ -795,6 +837,7 @@ impl Port for &Peer {
             | Mode::Batch
             | Mode::BatchWrap
             | Mode::Split
+            | Mode::Wide { .. }
             | Mode::Roundtrip => {
                 match self.mode {
                     mode if mode == Mode::Context || mode.channel() => {
@@ -819,7 +862,7 @@ impl Port for &Peer {
                 let free = ((ARGS[6] - (1 << 20)) / 4096) as u32;
                 let (pinned, busy) = if self.mode.roundtrip() {
                     assert_eq!(self.data.get(), 2);
-                    (2 + self.mode.depth(), 3)
+                    (2 + self.mode.data_pages(), 3)
                 } else {
                     (2, 2)
                 };
@@ -847,6 +890,14 @@ impl Port for &Peer {
                 (13, 0x3ff, 0x3ff, 3)
             }
             Mode::CeDenied => (12, 0, 0, 1),
+            Mode::WideShort | Mode::WideMapError => {
+                let mapped = self.mode == Mode::WideMapError;
+                assert_eq!(self.data.get(), u32::from(mapped));
+                assert_eq!(self.access.get(), 0);
+                assert_eq!(t[20] as i32, if mapped { IO } else { -12 });
+                assert_eq!(t[21..25], [0; 4]);
+                (13, 0, 0, 1)
+            }
             Mode::CeOnePage => {
                 assert_eq!(t[20] as i32, -12);
                 assert_eq!(t[21..25], [0; 4]);
@@ -1102,8 +1153,52 @@ fn vram_series_share_one_schedule_and_one_lease() {
 }
 
 #[test]
+fn multipage_series_reserve_the_whole_extent_once_and_submit_by_lane() {
+    // Independent expectations for CE submission (depth) and for the
+    // contiguous VRAM extent (pages) passed to the mapping callback.
+    for (step, jobs, depth, pages) in [
+        (25, 2, 2, 4),
+        (26, 16, 4, 8),
+        (27, 128, 4, 64),
+        (28, 1040, 3, 48),
+        (29, 128, 4, 64),
+    ] {
+        let mode = Mode::Wide {
+            step,
+            jobs,
+            depth,
+            pages,
+        };
+        let (r, _, ops) = exercise(mode, 0);
+        assert_eq!(r[4..7], [1, 1, 1]);
+        assert_eq!(r[11..15], [23, 22, 23, 23]);
+        assert_eq!(ops.iter().filter(|&&op| op == 2).count(), 21);
+    }
+}
+
+#[test]
+fn invalid_multipage_requests_never_reach_set_or_create_a_channel() {
+    for (mode, code) in [(Mode::WideShort, -12), (Mode::WideMapError, IO)] {
+        let (r, _, _) = exercise(mode, code);
+        assert_eq!(r[11..15], [6, 5, 6, 6]); // Discovery only, then unload.
+    }
+    let unknown = Mode::Wide {
+        step: 30,
+        jobs: 128,
+        depth: 4,
+        pages: 64,
+    };
+    let (r, _, _) = exercise(unknown, BAD);
+    assert_eq!(r[11..15], [4, 3, 4, 4]); // No discovery or mapping.
+}
+
+#[test]
 fn partial_vram_series_disables_then_unloads_without_restore_or_free() {
-    for (mode, code) in [(Mode::BurstError, IO), (Mode::BatchError, TIMEOUT)] {
+    for (mode, code) in [
+        (Mode::BurstError, IO),
+        (Mode::BatchError, TIMEOUT),
+        (Mode::WideError, TIMEOUT),
+    ] {
         let (r, _, ops) = exercise(mode, code);
         assert_eq!(r[4..7], [1, 1, 1]);
         // STOP is the final RM request. The only remaining RPC is UNLOAD.
@@ -1115,10 +1210,12 @@ fn partial_vram_series_disables_then_unloads_without_restore_or_free() {
 
 #[test]
 fn missing_batch_stop_ack_retires_all_backing_without_another_request() {
-    let (r, _, ops) = exercise(Mode::BatchStopLost, TIMEOUT);
-    assert_eq!(r[4..7], [0, 0, 0]);
-    assert_eq!(r[11..15], [15, 13, 15, 15]);
-    assert_eq!(ops.iter().filter(|&&op| op == 2).count(), 13);
+    for mode in [Mode::BatchStopLost, Mode::WideStopLost] {
+        let (r, _, ops) = exercise(mode, TIMEOUT);
+        assert_eq!(r[4..7], [0, 0, 0]);
+        assert_eq!(r[11..15], [15, 13, 15, 15]);
+        assert_eq!(ops.iter().filter(|&&op| op == 2).count(), 13);
+    }
 }
 
 #[test]

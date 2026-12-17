@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Summarize verified CE streams from steps 18..24, grouped by GPU and step.
+"""Summarize verified CE streams from steps 18..29, grouped by GPU and step.
 
 Supply --module gcl_pci.ko and service logs. Each NAME.log is paired with
 NAME.kernel.log. Add --cuda control-cuda.log for a matched comparison.
 Use --cuda with --scaling for the change from step 20 to steps 23 and 24.
+Use --cuda with --placement to compare steps 27 and 29 per GPU.
 To create that log, use --measure-cuda path/to/ce-cuda as an ordinary
 user and redirect stdout. This mode runs one fresh process per log.
 Use --self-test alone for offline synthetic checks.
@@ -24,9 +25,9 @@ from typing import NamedTuple
 stage = runpy.run_path(str(Path(__file__).with_name("check-stage.py")))
 require = stage["require"]
 CUDA = re.compile(
-    rf"CUDA_CE pci=({stage['BDF']}) step=(1[89]|2[0-4]) trial=([1-9][0-9]{{0,9}}) "
-    r"jobs=([1-9][0-9]{0,3}) payload=([1-9][0-9]{0,6}) checked=([1-9][0-9]{0,6}) "
-    r"(?:depth=([278]) groups=([1-9][0-9]{0,2}) )?readback=([1-9][0-9]{0,4}) "
+    rf"CUDA_CE pci=({stage['BDF']}) step=(1[89]|2[0-9]) trial=([1-9][0-9]{{0,9}}) "
+    r"jobs=([1-9][0-9]{0,3}) payload=([1-9][0-9]{0,7}) checked=([1-9][0-9]{0,7}) "
+    r"(?:depth=([23478]) groups=([1-9][0-9]{0,2}) )?readback=([1-9][0-9]{0,5}) "
     r"wait_ns=([1-9][0-9]{0,9}) elapsed_ns=([1-9][0-9]{0,9}) rc=0")
 
 
@@ -52,7 +53,7 @@ def stream(service, kernel, digest):
     # check-stage validates the module, lifecycle, BDF, event order and
     # exact stream profile. Read the same in-memory snapshot it accepted.
     *_, step = stage["validate"](service, kernel, digest)
-    require(18 <= step <= 24, "expected engine step 18..24")
+    require(18 <= step <= 29, "expected engine step 18..29")
     line, = (s.strip() for s in kernel.splitlines() if ": GCL_CE_STREAM " in s)
     prefix, _, body = line.partition(": GCL_CE_STREAM ")
     bdf = prefix.rsplit("gcl_pci ", 1)[1]
@@ -105,7 +106,10 @@ def cuda_record(line, i, gcl):
     require(key in gcl, f"unexpected CUDA group {key}")
     require((depth is not None) == (int(step) >= 21), f"CUDA batch format mismatch at line {i}")
     run = Run(*map(int, (jobs, payload, checked, depth or 1, groups or jobs, wait, elapsed)))
-    require(run[:5] == gcl[key][0][:5] and int(readback) == run.depth * 4096,
+    # check-stage validates the full GCL_CE_SPAN record for wide profiles.
+    # CUDA has the same logical lane size, independent of GCL page order.
+    width = stage["STREAMS"][key[1]].width
+    require(run[:5] == gcl[key][0][:5] and int(readback) == run.depth * width * 4096,
             f"CUDA payload or batch profile mismatch at line {i}")
     require(run.wait_ns <= run.elapsed_ns <= 5_000_000_000,
             f"invalid CUDA timer interval at line {i}")
@@ -225,6 +229,33 @@ def scaling(gcl, cuda):
     return rows
 
 
+def placement(gcl, cuda):
+    def per_job(runs, window):
+        # Subtract within each run. Subtracting two medians can give a
+        # different result, especially when submission times vary.
+        return median(Decimal(window(run)) / (run.jobs * 1000) for run in runs)
+
+    windows = (("wait", lambda r: r.wait_ns),
+               ("other", lambda r: r.elapsed_ns - r.wait_ns),
+               ("elapsed", lambda r: r.elapsed_ns))
+    rows = []
+    for bdf in sorted({addr for addr, _ in gcl}):
+        a, b = (bdf, 27), (bdf, 29)
+        require(a in gcl and b in gcl, f"{bdf} requires both steps 27 and 29")
+        n = len(gcl[a])
+        require(n == len(gcl[b]), f"{bdf} steps 27 and 29 have different run counts")
+        require(gcl[a][0][:5] == gcl[b][0][:5], f"{bdf} placement workload mismatch")
+        for label, window in windows:
+            values = []
+            for driver in (gcl, cuda):
+                base = per_job(driver[a], window)
+                step29 = per_job(driver[b], window)
+                ratio = factor(step29, base) if base else "n/a"
+                values.extend((f"{base:.6f}", f"{step29:.6f}", ratio))
+            rows.append((bdf, n, label, *values))
+    return rows
+
+
 def test_measurement(records, lines):
     from unittest.mock import patch
 
@@ -313,8 +344,45 @@ def test_scaling():
             raise ValueError(f"incomplete scaling series accepted for {key}")
 
 
+def test_placement():
+    a, b = "0000:42:00.0", "0000:43:00.0"
+
+    def series(*pairs):
+        return [Run(128, 8388608, 8388608, 4, 32, w * 128000, e * 128000) for w, e in pairs]
+
+    gcl = {(b, 27): series((1, 1)), (b, 29): series((1, 2)),
+           (a, 27): series((2, 10), (4, 7), (9, 12)),
+           (a, 29): series((4, 10), (3, 9), (8, 20)),
+           (a, 18): [Run(2, 8192, 8192, 1, 2, 1000, 2000)]}
+    cuda = dict(gcl)
+    cuda[a, 27] = series((1, 3), (2, 8), (3, 6))
+    cuda[a, 29] = series((1, 2), (1, 4), (1, 5))
+    rows = placement(gcl, cuda)
+    require(len(rows) == 6 and rows[0] == (a, 3, "wait", "4.000000", "4.000000", "1.000000",
+                                           "2.000000", "1.000000", "0.500000")
+            and rows[1] == (a, 3, "other", "3.000000", "6.000000", "2.000000",
+                            "3.000000", "3.000000", "1.000000")
+            and rows[2] == (a, 3, "elapsed", "10.000000", "10.000000", "1.000000",
+                            "6.000000", "4.000000", "0.666667")
+            and rows[4][:3] == (b, 1, "other") and rows[4][5::3] == ("n/a", "n/a"),
+            "wrong placement medians, ratio or zero-time handling")
+    for step in (27, 29):
+        for missing in (True, False):
+            bad = dict(gcl)
+            if missing:
+                del bad[b, step]
+            else:
+                bad[a, step] = bad[a, step][:2]
+            try:
+                placement(bad, bad)
+            except ValueError:
+                continue
+            raise ValueError(f"incomplete placement series accepted for step {step}")
+
+
 def self_test():
     test_scaling()
+    test_placement()
     fixture = runpy.run_path(str(Path(__file__).with_name("test-live-log.py")))["fixture"]
 
     def sample(step, ns, stamp):
@@ -380,20 +448,26 @@ def self_test():
             continue
         raise ValueError("invalid CUDA control accepted")
 
-    for step, jobs, payload, depth, groups in [
-            (21, 2, 8192, 2, 1), (22, 16, 20465, 8, 2),
-            (23, 1040, 1330225, 8, 130), (24, 1040, 1330225, 7, 149)]:
+    for step, jobs, payload, depth, groups, width in [
+            (21, 2, 8192, 2, 1, 1), (22, 16, 20465, 8, 2, 1),
+            (23, 1040, 1330225, 8, 130, 1), (24, 1040, 1330225, 7, 149, 1),
+            (25, 2, 8194, 2, 1, 2), (26, 16, 24565, 4, 4, 2),
+            (27, 128, 8388608, 4, 32, 16), (28, 1040, 21632000, 3, 347, 16),
+            (29, 128, 8388608, 4, 32, 16)]:
         batched = group([stream(*sample(step, jobs * 2000, step))])
         layout = f"depth={depth} groups={groups} "
+        checked = jobs * width * 4096
+        readback = depth * width * 4096
         control = (f"CUDA_CE pci=0000:42:00.0 step={step} trial=1 jobs={jobs} payload={payload} "
-                   f"checked={jobs * 4096} {layout}readback={depth * 4096} "
+                   f"checked={checked} {layout}readback={readback} "
                    f"wait_ns={jobs * 1000} elapsed_ns={jobs * 2000} rc=0")
         controls = cuda_groups(control, batched)
         require(controls == batched and comparison(batched, controls)[0][4] == "1.000000",
                 "batched rates must use the number of jobs")
         for bad in (control.replace(layout, ""), control.replace(f"depth={depth}", "depth=1"),
                     control.replace(f"groups={groups}", f"groups={groups + 1}"),
-                    control.replace(f"readback={depth * 4096}", "readback=4096")):
+                    control.replace(f"checked={checked}", f"checked={checked - 4096}"),
+                    control.replace(f"readback={readback}", f"readback={readback - 4096}")):
             try:
                 cuda_groups(bad, batched)
             except ValueError:
@@ -415,13 +489,18 @@ def main():
     controls.add_argument("--cuda", type=Path, help="matched CUDA_CE control log")
     controls.add_argument("--measure-cuda", type=Path, metavar="BINARY",
                           help="run compiled lab/ce-cuda.rs and emit only CUDA_CE lines")
-    parser.add_argument("--scaling", action="store_true",
-                        help="compare step 20 with steps 23 and 24 for each GPU, requires --cuda")
+    views = parser.add_mutually_exclusive_group()
+    views.add_argument("--scaling", action="store_true",
+                       help="compare step 20 with steps 23 and 24 for each GPU, requires --cuda")
+    views.add_argument("--placement", action="store_true",
+                       help="compare steps 27 and 29 for each GPU, requires --cuda")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("logs", nargs="*", type=Path)
     args = parser.parse_args()
     if args.scaling and not args.cuda:
         parser.error("--scaling requires --cuda")
+    if args.placement and not args.cuda:
+        parser.error("--placement requires --cuda")
     if bool(args.module) != bool(args.logs) or (
             not args.logs and (args.cuda or args.measure_cuda or not args.self_test)):
         parser.error("supply --module and service logs, or --self-test")
@@ -442,6 +521,17 @@ def main():
             return
         if args.cuda:
             cuda = cuda_groups(args.cuda.read_text(encoding="utf-8"), groups)
+        if args.placement:
+            rows = placement(groups, cuda)
+            print(f"sha256={digest} runs={len(args.logs)}")
+            print_table("bdf runs/step window GCL27_us/job GCL29_us/job GCL_29/27 "
+                        "CUDA27_us/job CUDA29_us/job CUDA_29/27", rows)
+            print("GCL changes backing-page placement from regular (27) to striped (29).")
+            print("CUDA repeats identical commands. Only GCL controls physical page placement.")
+            print("Median amortized us/job. Wait covers submissions through synchronization.")
+            print("Other = elapsed - wait per run. Elapsed spans first submission through final check.")
+            print("29/27 below 1 means less time in step 29. A zero baseline yields n/a.")
+            return
         if args.scaling:
             rows = scaling(groups, cuda)
             header = ("bdf steps runs jobs/run depth groups/run window "
@@ -455,9 +545,15 @@ def main():
             header = ("bdf step runs jobs payload_bytes elapsed_ns median_us/job min_us/job "
                       "max_us/job payload_MB/s both_legs_MB/s wait_ns wait_us/job wait_MB/s")
         batched = any(step >= 21 for _, step in groups)
+        wide = any(step >= 25 for _, step in groups) and not args.scaling
         if batched and not args.scaling:
-            header = header.replace("step runs", "step depth groups/run runs")
-            layout = {key: (runs[0].depth, runs[0].groups) for key, runs in groups.items()}
+            extra = "pages/lane GCL_striped " if wide else ""
+            header = header.replace("step runs", f"step depth groups/run {extra}runs")
+            layout = {}
+            for key, runs in groups.items():
+                profile = stage["STREAMS"][key[1]]
+                span = (profile.width, profile.striped) if wide else ()
+                layout[key] = (runs[0].depth, runs[0].groups, *span)
             rows = [(*row[:2], *layout[row[:2]], *row[2:]) for row in rows]
         print(f"sha256={digest} runs={len(args.logs)}")
         print_table(header, rows)
@@ -469,6 +565,10 @@ def main():
             print(f"Time GCL/CUDA below 1 means lower GCL {metric}. Rates use each row's window.")
         else:
             print("both_legs_MB/s counts payload twice over elapsed time.")
+        if wide:
+            print("Each lane has 4 KiB pages. GCL_striped describes GCL backing-page order only.")
+            if args.cuda:
+                print("Steps 27 and 29 use identical contiguous CUDA buffers and transfer sizes.")
         if batched:
             print("Median of per-run us/job. Wait sums each group's submissions through one synchronization.")
         else:

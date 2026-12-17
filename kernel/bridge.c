@@ -89,7 +89,7 @@ static bool stage_rom;
 static unsigned int falcon_step;
 #ifdef GCL_HARDWARE
 module_param(falcon_step, uint, 0400);
-MODULE_PARM_DESC(falcon_step, "Enable one explicit BDF-only Falcon operation (1 limits, 2 reset, 3 FRTS, 4 shutdown, 5 GSP-RM round trip, 6 register/revoke empty VM, 7 query CE and test VM, 8 read pinned VRAM, 9 test and restore pinned VRAM, 10 stage CE context, 11 allocate/free CE channel, 12 bind CE, 13 create/free CE, 14 mapped VM, 15 schedule idle CE, 16 copy one SYS page, 17 round trip through VRAM, 18 reuse CE, 19 byte ranges, 20 wrap CE twice, 21 pair, 22 batch, 23 batched wrap, 24 split batch)");
+MODULE_PARM_DESC(falcon_step, "Enable one explicit BDF-only Falcon operation (1 limits, 2 reset, 3 FRTS, 4 shutdown, 5 GSP-RM round trip, 6 register/revoke empty VM, 7 query CE and test VM, 8 read pinned VRAM, 9 test and restore pinned VRAM, 10 stage CE context, 11 allocate/free CE channel, 12 bind CE, 13 create/free CE, 14 mapped VM, 15 schedule idle CE, 16 copy one SYS page, 17 round trip through VRAM, 18 reuse CE, 19 byte ranges, 20 wrap CE twice, 21 pair, 22 batch, 23 batched wrap, 24 split batch, 25 cross pages, 26 edge sizes, 27 large copy, 28 scattered ranges, 29 striped pages)");
 #endif
 #ifdef GCL_HARDWARE
 module_param(stage_rom, bool, 0444);
@@ -862,7 +862,7 @@ static int __init gcl_init(void)
 {
     int rc;
 
-    if (falcon_step && (falcon_step > 24 || !stage_rom || inventory))
+    if (falcon_step && (falcon_step > 29 || !stage_rom || inventory))
         return -EINVAL;
     if (inventory) {
         if (stage || stage_rom || stage_test || stage_channels || observe ||

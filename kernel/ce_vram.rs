@@ -72,8 +72,8 @@ pub(crate) fn with_lease(
     })
 }
 
-/// Pin two context pages and a single contiguous data allocation. Each
-/// outstanding job gets one page. There are always three handles to release.
+/// Pin two context pages and a single contiguous data allocation. The
+/// caller includes all pages of every lane. There are always three handles.
 /// Reclaim only after the caller has ruled out further GPU accesses.
 #[inline(never)]
 pub(crate) fn with_data(
@@ -82,16 +82,16 @@ pub(crate) fn with_data(
     owner: u64,
     cutoff: u64,
     ranges: &[Range],
-    depth: u32,
+    pages: u32,
     probe: impl FnOnce(u64, u64, u64) -> Finish,
 ) -> Result<[u32; 4], i32> {
-    if !(1..=8).contains(&depth) {
+    if !(1..=64).contains(&pages) {
         return Err(INVALID);
     }
-    let bytes = u64::from(depth) * PAGE;
+    let bytes = u64::from(pages) * PAGE;
     // On fragmented heaps reserve the large span before either context
-    // page can split the only usable extent. Preserve the depth-one layout.
-    let data_first = depth > 1 && ranges.len() > 1;
+    // page can split the only usable extent. Preserve the single-page layout.
+    let data_first = pages > 1 && ranges.len() > 1;
     let sizes = if data_first {
         [bytes, PAGE, PAGE]
     } else {
@@ -441,69 +441,82 @@ mod tests {
     }
 
     #[test]
-    fn one_extent_keeps_three_busy_handles_at_every_depth() {
-        for depth in 1..=8 {
+    fn one_extent_keeps_three_busy_handles_for_all_data_sizes() {
+        for pages in 1..=64 {
             let end = 1u64 << 37;
-            let pages = 2 + u64::from(depth);
             let r = Range {
-                start: end - pages * PAGE,
+                start: end - (2 + u64::from(pages)) * PAGE,
                 end,
             };
-            let rc = with_data(7, 2, 3, end, &[r], depth, |a, b, data| {
+            let rc = with_data(7, 2, 3, end, &[r], pages, |a, b, data| {
                 assert_eq!([a, b, data], [r.start, r.start + PAGE, r.start + 2 * PAGE]);
-                assert_eq!(data + u64::from(depth) * PAGE, end);
+                assert_eq!(data + u64::from(pages) * PAGE, end);
                 Finish::Reclaim(Ok(()))
             });
-            assert_eq!(rc, Ok([depth + 2, 0, depth + 2, 3]));
+            assert_eq!(rc, Ok([pages + 2, 0, pages + 2, 3]));
         }
     }
 
     #[test]
     fn only_long_run_is_preserved_for_data_across_small_holes() {
-        for (start, a, b) in [(256, 301, 302), (300, 256, 400), (400, 256, 300)] {
-            let ranges = [span(b, b + 1), span(start, start + 8), span(a, a + 1)];
-            let rc = with_data(1, 2, 3, 500 * PAGE, &ranges, 8, |x, y, data| {
-                assert_eq!([x, y, data], [a * PAGE, b * PAGE, start * PAGE]);
-                Finish::Reclaim(Ok(()))
-            });
-            assert_eq!(rc, Ok([10, 0, 10, 3]));
+        for pages in [8, 48, 64] {
+            for (start, a, b) in [(256, 321, 322), (300, 256, 400), (400, 256, 300)] {
+                let ranges = [
+                    span(b, b + 1),
+                    span(start, start + u64::from(pages)),
+                    span(a, a + 1),
+                ];
+                let rc = with_data(1, 2, 3, 500 * PAGE, &ranges, pages, |x, y, data| {
+                    assert_eq!([x, y, data], [a * PAGE, b * PAGE, start * PAGE]);
+                    Finish::Reclaim(Ok(()))
+                });
+                assert_eq!(rc, Ok([pages + 2, 0, pages + 2, 3]));
+            }
         }
     }
 
     #[test]
-    fn invalid_depth_fragmentation_and_cross_region_extents_fail_before_probe() {
+    fn invalid_size_fragmentation_and_cross_region_extents_fail_before_probe() {
         let no_probe = |_, _, _| panic!("unvalidated extent");
         let end = 512 * PAGE;
-        for d in [0, 9, u32::MAX] {
+        for d in [0, 65, u32::MAX] {
             assert_eq!(
                 with_data(1, 2, 3, end, &[span(256, 512)], d, no_probe),
                 Err(INVALID)
             );
         }
-        for ranges in [&[span(0, 265)][..], &[span(0, 261), span(300, 305)]] {
-            assert_eq!(with_data(1, 2, 3, end, ranges, 8, no_probe), Err(NO_MEMORY));
+        for pages in [8, 64] {
+            let n = u64::from(pages);
+            for ranges in [&[span(0, 257 + n)][..], &[span(0, 255 + n), span(400, 403)]] {
+                assert_eq!(
+                    with_data(1, 2, 3, end, ranges, pages, no_probe),
+                    Err(NO_MEMORY)
+                );
+            }
+            // Even adjacent exported runs cannot jointly cover a single extent.
+            let adjacent = [span(256, 255 + n), span(255 + n, 258 + n)];
+            assert!(with_data(1, 2, 3, end, &adjacent, pages, no_probe).is_err());
         }
-        // Even adjacent exported runs cannot jointly cover a single extent.
-        let adjacent = [span(256, 261), span(261, 266)];
-        assert!(with_data(1, 2, 3, end, &adjacent, 8, no_probe).is_err());
     }
 
     #[test]
     fn uncertain_batch_keeps_the_whole_data_extent_pinned() {
-        let ranges = [span(256, 266)];
-        let mut slots = [Slot::EMPTY; 3];
-        let mut arena = Arena::new(1, 2, &ranges, &[], &mut slots).unwrap();
-        let rc = probe_pages(
-            &mut arena,
-            3,
-            266 * PAGE,
-            &ranges,
-            [PAGE, PAGE, 8 * PAGE],
-            |_| Finish::Retire(-110),
-        );
-        assert_eq!(rc, Err(-110));
-        assert_eq!(arena.free_bytes(), 0);
-        assert_eq!(arena.alloc(4, PAGE, PAGE), Err(NO_MEMORY));
+        for pages in [8, 48, 64] {
+            let ranges = [span(256, 258 + pages)];
+            let mut slots = [Slot::EMPTY; 3];
+            let mut arena = Arena::new(1, 2, &ranges, &[], &mut slots).unwrap();
+            let rc = probe_pages(
+                &mut arena,
+                3,
+                ranges[0].end,
+                &ranges,
+                [PAGE, PAGE, pages * PAGE],
+                |_| Finish::Retire(-110),
+            );
+            assert_eq!(rc, Err(-110));
+            assert_eq!(arena.free_bytes(), 0);
+            assert_eq!(arena.alloc(4, PAGE, PAGE), Err(NO_MEMORY));
+        }
     }
 
     #[test]

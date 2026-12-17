@@ -29,6 +29,12 @@ enum Mode {
     Ch,
     Bind,
     Obj,
+    Mapped,
+    Scheduled,
+    Copy,
+    EnableDenied,
+    DisableDenied,
+    ProbeTimeout,
     BindDenied,
     ObjDenied,
     ObjBusy,
@@ -92,22 +98,43 @@ enum Mode {
 }
 
 impl Mode {
-    fn channel(self) -> bool {
+    fn scheduled(self) -> bool {
         matches!(
             self,
-            Self::Ch
-                | Self::Bind
-                | Self::Obj
-                | Self::BindDenied
-                | Self::ObjDenied
-                | Self::ObjBusy
-                | Self::ChShortFree
-                | Self::ChBadDma
-                | Self::ChDeny
-                | Self::ChShort
-                | Self::ChFree
-                | Self::ChForeign
+            Self::Scheduled
+                | Self::Copy
+                | Self::EnableDenied
+                | Self::DisableDenied
+                | Self::ProbeTimeout
         )
+    }
+    fn pdb(self) -> u32 {
+        // The populated directory must replace the empty root in both
+        // SET_PAGE_DIRECTORY and RAMIN before the channel is allocated.
+        if self == Self::Mapped || self.scheduled() {
+            0x1000_6000
+        } else {
+            0x1000_2000
+        }
+    }
+    fn channel(self) -> bool {
+        self.scheduled()
+            || matches!(
+                self,
+                Self::Ch
+                    | Self::Bind
+                    | Self::Obj
+                    | Self::Mapped
+                    | Self::BindDenied
+                    | Self::ObjDenied
+                    | Self::ObjBusy
+                    | Self::ChShortFree
+                    | Self::ChBadDma
+                    | Self::ChDeny
+                    | Self::ChShort
+                    | Self::ChFree
+                    | Self::ChForeign
+            )
     }
     fn retained(self) -> bool {
         matches!(
@@ -119,6 +146,9 @@ impl Mode {
                 | Self::BindDenied
                 | Self::ObjDenied
                 | Self::ObjBusy
+                | Self::EnableDenied
+                | Self::DisableDenied
+                | Self::ProbeTimeout
                 | Self::ChShortFree
         )
     }
@@ -164,6 +194,7 @@ struct Peer {
     seq: Cell<u32>,
     syncs: RefCell<Vec<u32>>,
     access: Cell<u32>,
+    probe: Cell<Option<bool>>,
     memory: RefCell<Vec<u8>>,
 }
 
@@ -223,7 +254,7 @@ impl Peer {
         // does not access the allocation during this synchronous callback.
         let image = unsafe { core::slice::from_raw_parts_mut(self.ptr, libos::BYTES) };
         let put = get(image, CMD + WRITE);
-        assert!(matches!(put, 3 | 4) || self.mode.vm() && (5..=21).contains(&put));
+        assert!(matches!(put, 3 | 4) || self.mode.vm() && (5..=23).contains(&put));
         let off = page_at(CMD, (put - 1) as usize, 0);
         let req = &image[off..off + PAGE];
         assert_eq!(get(req, 36), put - 1);
@@ -270,7 +301,7 @@ impl Peer {
                 let mut m = self.memory.borrow_mut();
                 assert_eq!(m.len(), 2 * PAGE);
                 assert_eq!(self.access.get(), 19);
-                assert_eq!(get(&m, 512), 0x1000_2c06);
+                assert_eq!(get(&m, 512), self.mode.pdb() | 0xc06);
                 assert!(m[PAGE..].iter().all(|&x| x == 0));
                 if function == 103 {
                     assert_eq!((put, reply.len(), get(&reply, 12)), (11, 392, 0xc56f));
@@ -290,7 +321,8 @@ impl Peer {
                 } else {
                     let last = match self.mode {
                         Mode::Bind => 13,
-                        Mode::Obj => 15,
+                        Mode::Obj | Mode::Mapped => 15,
+                        Mode::Scheduled | Mode::Copy => 17,
                         _ => 12,
                     };
                     assert_eq!((put, function, reply.len()), (last, 10, 16));
@@ -309,6 +341,32 @@ impl Peer {
                 if self.mode == Mode::BindDenied {
                     set(&mut reply, 12, 0x56);
                 }
+            } else if get(&reply, 8) == 0xa06f0103 {
+                assert!(self.mode.scheduled());
+                assert_eq!((function, reply.len()), (76, 26));
+                assert_eq!(get(&reply, 4), 0xf1f0_0000);
+                assert_eq!(
+                    (get(&reply, 12), get(&reply, 16), get(&reply, 20)),
+                    (0, 2, 0)
+                );
+                assert_eq!(self.access.get(), 19);
+                assert_eq!(self.memory.borrow()[7], 0xc5);
+                let denied = match put {
+                    14 => {
+                        assert_eq!(&reply[24..], &[1, 0]);
+                        assert_eq!(self.probe.get(), None);
+                        self.mode == Mode::EnableDenied
+                    }
+                    15 => {
+                        assert_eq!(&reply[24..], &[0, 0]);
+                        assert!(self.probe.get().is_some());
+                        self.mode == Mode::DisableDenied
+                    }
+                    _ => panic!("unexpected schedule RPC"),
+                };
+                if denied {
+                    set(&mut reply, 12, 0x40);
+                }
             } else if self.mode.channel() && get(&reply, 8) == 0x4c7b5 {
                 assert_eq!(self.access.get(), 19);
                 assert_eq!(self.memory.borrow()[7], 0xc5);
@@ -322,7 +380,9 @@ impl Peer {
                             set(&mut reply, 16, 0x56);
                         }
                     }
-                    14 => {
+                    14 | 16 => {
+                        assert_eq!(put, if self.mode.scheduled() { 16 } else { 14 });
+                        assert!(!self.mode.retained() || self.mode == Mode::ObjBusy);
                         assert_eq!((function, reply.len()), (10, 16));
                         if self.mode == Mode::ObjBusy {
                             set(&mut reply, 12, 0x55);
@@ -331,7 +391,7 @@ impl Peer {
                     _ => panic!("unexpected child RPC"),
                 }
             } else if function == 76 && get(&reply, 8) == 0x801813 {
-                assert_eq!(get(&reply, 24), 0x1000_2000);
+                assert_eq!(get(&reply, 24), self.mode.pdb());
                 assert_eq!(get(&reply, 32), 4);
                 assert_eq!(get(&reply, 36), 1);
                 match self.mode {
@@ -422,6 +482,20 @@ fn get(image: &[u8], off: usize) -> u32 {
 }
 
 impl Port for &Peer {
+    fn ce_run(&mut self, runlist: u32, copy: bool) -> i32 {
+        assert!(self.mode.scheduled() && self.mode != Mode::EnableDenied);
+        assert_eq!(runlist, 3);
+        assert_eq!(copy, matches!(self.mode, Mode::Copy | Mode::ProbeTimeout));
+        assert_eq!(self.probe.replace(Some(copy)), None);
+        assert_eq!(self.seq.get(), 13); // INIT_DONE, GET, then 11 RM replies.
+        assert_eq!(self.access.get(), 19);
+        assert_eq!(self.memory.borrow()[7], 0xc5);
+        if self.mode == Mode::ProbeTimeout {
+            TIMEOUT
+        } else {
+            0
+        }
+    }
     fn channel_ready(&mut self, method: &mut u64) -> i32 {
         assert!(self.mode.channel());
         assert_eq!(self.access.get(), 19);
@@ -518,12 +592,15 @@ impl Port for &Peer {
     fn vm_root(&self, out: &mut [u64; 3]) -> i32 {
         if self.mode.vm() {
             *out = [
-                0x1000_2000,
+                u64::from(self.mode.pdb()),
                 4,
                 match self.mode {
                     Mode::Ce | Mode::CeDenied | Mode::CeOnePage => 1,
                     Mode::Bind | Mode::BindDenied => 6,
                     Mode::Obj | Mode::ObjDenied | Mode::ObjBusy => 7,
+                    Mode::Mapped => 8,
+                    Mode::Scheduled | Mode::EnableDenied | Mode::DisableDenied => 9,
+                    Mode::Copy | Mode::ProbeTimeout => 10,
                     m if m.channel() => 5,
                     Mode::Context | Mode::ContextBad | Mode::ContextNoMem => 4,
                     Mode::PrRead => 2,
@@ -545,6 +622,14 @@ impl Port for &Peer {
         0
     }
     fn vm_record(&self, t: &vm::Trace) {
+        let schedule = match self.mode {
+            Mode::Scheduled | Mode::Copy | Mode::ProbeTimeout => [1, 26, 1, 26],
+            Mode::EnableDenied => [0, 26, 0, 0],
+            Mode::DisableDenied => [1, 26, 0, 26],
+            _ => [0; 4],
+        };
+        assert_eq!(t[57..61], schedule);
+        assert_eq!(self.probe.get().is_some(), t[57] == 1);
         let (failed, sent, confirmed, checks) = match self.mode {
             mode if mode.retained() => {
                 let alloc = u32::from(!matches!(mode, Mode::ChDeny | Mode::ChShort));
@@ -553,10 +638,25 @@ impl Port for &Peer {
                 assert_eq!(t[28], 0);
                 assert_eq!(t[29], 1);
                 assert_ne!(t[41], 0);
+                if mode.scheduled() {
+                    // A timed-out copy still has to request STOP, but its
+                    // successful STOP alone cannot release either object.
+                    assert_eq!(t[51..57], [1, 28, 1, 40, 0, 0]);
+                    let (status, rc) = if mode == Mode::ProbeTimeout {
+                        (0, TIMEOUT)
+                    } else {
+                        (0x40, -121)
+                    };
+                    assert_eq!(t[6..8], [0, status]);
+                    assert_eq!([t[12], t[20], t[41]], [rc as u32; 3]);
+                }
                 let fail = match mode {
                     Mode::BindDenied => 16,
                     Mode::ObjDenied => 17,
                     Mode::ObjBusy => 18,
+                    Mode::EnableDenied => 19,
+                    Mode::DisableDenied => 20,
+                    Mode::ProbeTimeout => 21,
                     _ => 14 + alloc,
                 };
                 (fail, 0x1f, 0x1f, 2)
@@ -572,17 +672,22 @@ impl Port for &Peer {
             | Mode::Context
             | Mode::Ch
             | Mode::Bind
-            | Mode::Obj => {
+            | Mode::Obj
+            | Mode::Mapped
+            | Mode::Scheduled
+            | Mode::Copy => {
                 match self.mode {
-                    Mode::Context | Mode::Ch | Mode::Bind | Mode::Obj => {
+                    mode if mode == Mode::Context || mode.channel() => {
                         if self.mode.channel() {
                             assert_eq!(t[37..43], [1, 1, 392, 16, 0, 0]);
                             let expected = match self.mode {
-                                Mode::Obj => [1, 28, 1, 40, 1, 16],
+                                Mode::Obj | Mode::Mapped | Mode::Scheduled | Mode::Copy => {
+                                    [1, 28, 1, 40, 1, 16]
+                                }
                                 Mode::Bind => [1, 28, 0, 0, 0, 0],
                                 _ => [0; 6],
                             };
-                            assert_eq!(t[51..], expected);
+                            assert_eq!(t[51..57], expected);
                         }
                         assert_eq!(t[25..33], [1, 2, 16384, 8192, 1, 4, 1, 0]);
                         assert_eq!(t[33..37], [4096, 4096, 1, 1]);
@@ -773,6 +878,7 @@ fn exercise(mode: Mode, expected: i32) -> (Report, Vec<u64>, Vec<u32>) {
         seq: Cell::new(0),
         syncs: RefCell::new(vec![]),
         access: Cell::new(0),
+        probe: Cell::new(None),
         memory: RefCell::new(vec![]),
     };
     let rc = unsafe {
@@ -803,6 +909,12 @@ fn vm_lifetime_across_get_and_unload() {
         (Mode::ChShortFree, BAD, 13),
         (Mode::Bind, 0, 19),
         (Mode::Obj, 0, 21),
+        (Mode::Mapped, 0, 21),
+        (Mode::Scheduled, 0, 23),
+        (Mode::Copy, 0, 23),
+        (Mode::EnableDenied, -121, 15),
+        (Mode::DisableDenied, -121, 16),
+        (Mode::ProbeTimeout, TIMEOUT, 16),
         (Mode::BindDenied, -121, 13),
         (Mode::ObjDenied, -121, 14),
         (Mode::ObjBusy, -121, 15),
@@ -939,6 +1051,7 @@ fn live_unimplemented_sequencer_callbacks_fail_closed() {
         seq: Cell::new(0),
         syncs: RefCell::new(vec![]),
         access: Cell::new(0),
+        probe: Cell::new(None),
         memory: RefCell::new(vec![]),
     };
     let mut port = &peer;
@@ -1021,6 +1134,7 @@ fn live_workspace_rejects_short_unaligned_and_aliased_buffers() {
         seq: Cell::new(0),
         syncs: RefCell::new(vec![]),
         access: Cell::new(0),
+        probe: Cell::new(None),
         memory: RefCell::new(vec![]),
     };
     let mut work = vec![0u64; WORK / 8 + 1];

@@ -9,6 +9,7 @@ read two reserved pages or to verify patterns and restore their contents.
 Step 10 also prepares the CE context without submitting work.
 Step 11 allocates and frees the channel without binding or scheduling it.
 Steps 12 and 13 bind the CE engine and optionally allocate and free its object.
+Steps 14..16 map the CE image, schedule an idle channel and verify a 4 KiB copy.
 """
 import argparse
 import hashlib
@@ -30,6 +31,15 @@ KERNEL_BAD = re.compile(
     r"(?<!GCL_VM )failed|timeout|fault|\brc=-?[1-9])", re.I)
 SERVICE_BAD = re.compile(r"^(?:STOP:|FAIL(?:ED)?\b|ERROR\b|WARNING:)|"
                          r"\b(?:rc=-?[1-9]|source=fixture|stage_test=[1-9]|lab=1)")
+
+# Minimum step and kernel event in reporting order. The optional
+# GCL_ALLOC_DIFF diagnostic is independent of these lifecycle records.
+OP_EVENTS = (
+    (7, "GCL_CE_INFO"), (7, "GCL_CE_VRAM"), (8, "GCL_PRAMIN"),
+    (10, "GCL_CE_CONTEXT"), (11, "GCL_CE_CHANNEL"), (12, "GCL_CE_BIND"),
+    (14, "GCL_CE_IMAGE"), (6, "GCL_ROOT_ACK"), (6, "GCL_VM"),
+)
+OP_RECORD = re.compile(r"\b(?:" + "|".join(tag for _, tag in OP_EVENTS) + r")\b")
 
 
 def require(ok, message):
@@ -118,7 +128,7 @@ def engine_report(row, addr, report):
     channels, _, rom, falcon = report
     require(channels and falcon, f"{addr} engine run without channels or Falcon images")
     _, _, stride = falcon
-    step = int(field(row, "step", "[1-9]|1[0-3]"))
+    step = int(field(row, "step", "[1-9]|1[0-6]"))
     frts = int(step >= 3)
     imem = int(field(rom, "imem", r"\d+"))
     sizes = [("gsp_imem", imem), ("gsp_dmem", stride - imem)]
@@ -148,19 +158,7 @@ def validate_ce(row):
 
 def validate_cycle(kernel, addr, step, stride, first, vga):
     """Match the selected device, startup/teardown ordering and final readback."""
-    expected = []
-    if step >= 7:
-        expected.extend(("GCL_CE_INFO", "GCL_CE_VRAM"))
-    if step >= 8:
-        expected.append("GCL_PRAMIN")
-    if step >= 10:
-        expected.append("GCL_CE_CONTEXT")
-    if step >= 11:
-        expected.append("GCL_CE_CHANNEL")
-    if step >= 12:
-        expected.append("GCL_CE_BIND")
-    if step >= 6:
-        expected.extend(("GCL_ROOT_ACK", "GCL_VM"))
+    expected = [tag for minimum, tag in OP_EVENTS if step >= minimum]
     if step >= 5:
         expected.extend(("GCL_LIVE", "GCL_LOAD", "GCL_STOP", "GCL_MMU"))
     elif step == 4:
@@ -168,8 +166,7 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
     marker = f"gcl_pci {addr}: "
     rows = []
     for line in kernel.splitlines():
-        if re.search(r"\bGCL_(?:CE_INFO|CE_VRAM|PRAMIN|CE_CONTEXT|CE_CHANNEL|CE_BIND|"
-                     r"ROOT_ACK|VM|LIVE|LOAD|STOP|MMU)\b", line):
+        if OP_RECORD.search(line) or re.search(r"\bGCL_(?:LIVE|LOAD|STOP|MMU)\b", line):
             event = re.search(fr"\bgcl_pci ({BDF}): (GCL_.*)$", line)
             require(event and event[1] == addr, "unexpected GSP device")
             rows.append(event[2])
@@ -206,25 +203,32 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
                 "inconsistent PRAMIN access, verification or restoration")
     if step >= 10:
         # mapped=1 is the IOMMU mapping of the system-memory fault buffer.
-        # The GPU root below must still have no mapped pages.
+        # GPU mappings are counted separately by GCL_ROOT_ACK.
         require(one(rows, "GCL_CE_CONTEXT ", "") ==
                 (f"GCL_CE_CONTEXT ramin=4096 userd=4096 pdb=1 put=0 methods={methods} "
                  "mapped=1 submitted=0 rc=0"), "invalid CE context or unexpected submission")
+    scheduled = int(step >= 15)
+    submitted = int(step == 16)
     if step >= 11:
         require(one(rows, "GCL_CE_CHANNEL ", "") ==
                 "GCL_CE_CHANNEL class=c56f chid=0 alloc=1 freed=1 alloc_bytes=392 "
-                f"free_bytes=16 bound={int(step>=12)} scheduled=0 rc=0",
+                f"free_bytes=16 bound={int(step>=12)} scheduled={scheduled} rc=0",
                 "incomplete CE channel lifecycle or unexpected binding or scheduling")
     if step >= 12:
-        obj = int(step == 13)
+        obj = int(step >= 13)
         require(one(rows, "GCL_CE_BIND ", "") ==
                 (f"GCL_CE_BIND engine={engine} bind_bytes=28 object={obj} alloc_bytes={40*obj} "
-                 f"freed={obj} free_bytes={16*obj} submitted=0 rc=0"),
+                 f"freed={obj} free_bytes={16*obj} submitted={submitted} rc=0"),
                 "CE binding, object allocation or release mismatch")
+    if step >= 14:
+        require(one(rows, "GCL_CE_IMAGE ", "") ==
+                (f"GCL_CE_IMAGE pages=5 guards=6 root=1 scheduled={scheduled} stopped={scheduled} "
+                 f"put={submitted} get={submitted} fence={submitted} checked={4096*submitted} rc=0"),
+                "CE image, scheduling, completion or byte count mismatch")
     if step >= 6:
         # The live R535 path additionally requires complete echoed controls.
         require(one(rows, "GCL_ROOT_ACK ", "") ==
-                "GCL_ROOT_ACK set_bytes=56 unset_bytes=32 mapped_pages=0",
+                f"GCL_ROOT_ACK set_bytes=56 unset_bytes=32 mapped_pages={5 if step>=14 else 0}",
                 "invalid root reply lengths or mappings")
         require(one(rows, "GCL_VM ", "") ==
                 "GCL_VM failed=0 sent=3ff ok=3ff checks=3 entries=4 flags=1 "
@@ -248,7 +252,7 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
     live = one(rows, "GCL_LIVE ", "phase=9 launch=1 init=1 config=1 unloading=1 ack=1 stopped=1 rc=0")
     rx = int(field(live, "rx", r"[1-9]\d{0,9}"))
     inner = int(field(live, "len", "32|40") == "40")
-    tx = {5: 4, 6: 14, 11: 18, 12: 19, 13: 21}.get(step, 16)
+    tx = {5: 4, 6: 14, 11: 18, 12: 19, 13: 21, 14: 21, 15: 23, 16: 23}.get(step, 16)
     one(rows, "GCL_LIVE ", f"tx={tx} cmd={tx},{tx} last=2f result=0 seq={rx-1},{inner} detail=0")
     field(live, "private", "0|ffffffff")
     put, get = map(int, field(live, "msg", r"\d{1,2},\d{1,2}").split(","))
@@ -277,8 +281,7 @@ def validate(service, kernel, digest):
     for line in lines:
         # systemd's mixed-case unit-file reload notices are not kernel warnings.
         require(not SERVICE_BAD.search(line), line)
-        require(not re.search(r"\bGCL_(?:VM|CE_INFO|CE_VRAM|PRAMIN|CE_CONTEXT|CE_CHANNEL|CE_BIND|ROOT_ACK)\b", line),
-                "kernel record in service log")
+        require(not OP_RECORD.search(line), "kernel record in service log")
     starts = [s for s in lines if s.startswith("BEGIN ")]
     require(1 <= len(starts) <= 2, "expected one or two BEGIN records")
     devices = []
@@ -470,16 +473,14 @@ def self_test(service, kernel, digest):
         for key, value in bad_fields.items():
             bad = re.sub(rf"\b{key}=\S+", f"{key}={value}", row)
             cases.append((service.replace(row, bad, 1), kernel.replace(row, bad, 1)))
-    for tag in ("GCL_LIVE ", "GCL_STOP ", "GCL_LOAD ", "GCL_MMU ", "GCL_FLUSH ",
-                "GCL_SEQ_END ", "GCL_VM ", "GCL_CE_INFO ", "GCL_CE_VRAM ", "GCL_PRAMIN ",
-                "GCL_CE_CONTEXT ", "GCL_CE_CHANNEL ", "GCL_CE_BIND ", "GCL_ROOT_ACK "):
+    op_tags = tuple(tag + " " for _, tag in OP_EVENTS)
+    for tag in ("GCL_LIVE ", "GCL_STOP ", "GCL_LOAD ", "GCL_MMU ", "GCL_FLUSH ", "GCL_SEQ_END ") + op_tags:
         for line in kernel.splitlines():
             if tag not in line:
                 continue
             for value in ("", line + "\n" + line, line.replace(tag, "bad ")):
                 cases.append((service, kernel.replace(line, value, 1)))
-            if tag in ("GCL_VM ", "GCL_CE_INFO ", "GCL_CE_VRAM ", "GCL_PRAMIN ",
-                       "GCL_CE_CONTEXT ", "GCL_CE_CHANNEL ", "GCL_CE_BIND ", "GCL_ROOT_ACK "):
+            if tag in op_tags:
                 for token in line.partition(tag)[2].split():
                     key = token.partition("=")[0]
                     bad = line.replace(" " + token, f" {key}=invalid", 1)
@@ -503,7 +504,7 @@ def self_test(service, kernel, digest):
 def add_mode_args(parser):
     modes = parser.add_mutually_exclusive_group()
     names = ("frts", "shutdown", "gsp", "vm", "ce-info", "pramin-read", "pramin",
-             "ce-context", "ce-channel", "ce-bind", "ce-object")
+             "ce-context", "ce-channel", "ce-bind", "ce-object", "ce-mapped", "ce-idle", "ce-copy")
     for step, name in enumerate(names, 3):
         modes.add_argument("--" + name, dest="step", action="store_const", const=step)
 
@@ -531,7 +532,8 @@ def main():
                   f"vm={int(step>=6)} ce_info={int(step>=7)} pramin={int(step>=8)} "
                   f"written={int(step>=9)} ce_context={int(step>=10)} "
                   f"ce_channel={int(step>=11)} ce_bind={int(step>=12)} "
-                  f"ce_object={int(step==13)} negative={controls}")
+                  f"ce_object={int(step>=13)} ce_mapped={int(step>=14)} ce_idle={int(step==15)} "
+                  f"ce_copy={int(step==16)} negative={controls}")
         except ValueError as err:
             raise ValueError(f"{path}: {err}") from err
 

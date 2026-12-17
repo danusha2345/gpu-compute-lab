@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! R535.113.01 RM bodies for one CE child of the delayed C56F channel.
 //! See Linux v7.3 nvkm/subdev/gsp/rm/r535/{fifo,ce,ctrl,alloc}.c and
-//! nvrm/{fifo,ce,ctrl,alloc}.h. No SCHEDULE command or transport access.
+//! nvrm/{fifo,ce,ctrl,alloc}.h. No transport or device access.
 use crate::ce_channel::{CLIENT, HANDLE};
 
 const COPY0: u32 = 9;
 const CLASS: u32 = 0xc7b5;
 const CHILD: u32 = (4 << 16) | CLASS;
 const BIND: u32 = 0xa06f_0104;
+const SCHEDULE: u32 = 0xa06f_0103;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Op {
     Bind,
     Create,
     Free,
+    Enable,
+    Disable,
 }
 
 fn write(function: u32, words: &[u32], out: &mut [u8]) -> Option<(u32, usize)> {
@@ -36,6 +39,14 @@ pub(crate) fn encode(op: Op, engine_index: u32, out: &mut [u8]) -> Option<(u32, 
     let engine = COPY0 + engine_index;
     match op {
         Op::Bind => write(76, &[CLIENT, HANDLE, BIND, 0, 4, 0, engine], out),
+        Op::Enable | Op::Disable => {
+            // NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS is two NvBool bytes,
+            // bEnable and bSkipSubmit. Both operations update the runlist.
+            let dst = out.get_mut(..26)?;
+            write(76, &[CLIENT, HANDLE, SCHEDULE, 0, 2, 0], dst)?;
+            dst[24..].copy_from_slice(&[u8::from(op == Op::Enable), 0]);
+            Some((76, dst.len()))
+        }
         Op::Create => write(
             103,
             &[CLIENT, HANDLE, CHILD, CLASS, 0, 8, 0, 0, 1, engine],
@@ -53,32 +64,20 @@ pub(crate) fn encode(op: Op, engine_index: u32, out: &mut [u8]) -> Option<(u32, 
 pub(crate) fn reply(op: Op, engine_index: u32, request: &[u8], data: &[u8]) -> Option<u32> {
     let mut canonical = [0; 40];
     let (_, len) = encode(op, engine_index, &mut canonical)?;
-    if request.len() != len || data.len() != len {
+    let status = match op {
+        Op::Bind | Op::Enable | Op::Disable | Op::Free => 12,
+        Op::Create => 16,
+    };
+    // Compare bytes, including the two trailing SCHEDULE fields that
+    // would be dropped by iterating over complete words.
+    if request != canonical.get(..len)?
+        || data.len() != len
+        || data.get(..status)? != request.get(..status)?
+        || data.get(status + 4..)? != request.get(status + 4..)?
+    {
         return None;
     }
-    let status_word = match op {
-        Op::Bind | Op::Free => 3,
-        Op::Create => 4,
-    };
-    let mut result = None;
-    for (i, ((sent, received), expected)) in request
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(data.as_chunks::<4>().0)
-        .zip(canonical.as_chunks::<4>().0)
-        .enumerate()
-    {
-        if sent != expected {
-            return None;
-        }
-        if i == status_word {
-            result = Some(u32::from_le_bytes(*received));
-        } else if received != expected {
-            return None;
-        }
-    }
-    result
+    Some(u32::from_le_bytes(*data.get(status..)?.first_chunk()?))
 }
 
 #[cfg(test)]
@@ -86,10 +85,12 @@ mod tests {
     use super::*;
 
     // RPC id, full payload size and byte offset of the RM status.
-    const CASES: [(Op, u32, usize, usize); 3] = [
+    const CASES: [(Op, u32, usize, usize); 5] = [
         (Op::Bind, 76, 28, 12),
         (Op::Create, 103, 40, 16),
         (Op::Free, 10, 16, 12),
+        (Op::Enable, 76, 26, 12),
+        (Op::Disable, 76, 26, 12),
     ];
 
     #[test]
@@ -104,11 +105,20 @@ mod tests {
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 11, 0, 0, 0,
         ];
         let free = [1, 0, 0xd0, 0xc1, 0, 0, 0, 0, 0xb5, 0xc7, 4, 0, 0, 0, 0, 0];
-        for ((op, rpc, len, _), expected) in
-            CASES
-                .into_iter()
-                .zip([bind.as_slice(), create.as_slice(), free.as_slice()])
-        {
+        let enable = [
+            1, 0, 0xd0, 0xc1, 0, 0, 0xf0, 0xf1, 3, 1, 0x6f, 0xa0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0,
+            0, 1, 0,
+        ];
+        let mut disable = enable;
+        disable[24] = 0;
+        for (op, rpc, len, _) in CASES {
+            let expected: &[u8] = match op {
+                Op::Bind => &bind,
+                Op::Create => &create,
+                Op::Free => &free,
+                Op::Enable => &enable,
+                Op::Disable => &disable,
+            };
             let mut out = [0xa5; 48];
             assert_eq!(encode(op, 2, &mut out), Some((rpc, len)));
             assert_eq!(&out[..len], expected);
@@ -123,7 +133,7 @@ mod tests {
                 let mut out = [0; 40];
                 let request = &mut out[..len];
                 assert_eq!(encode(op, index, request), Some((rpc, len)));
-                if op != Op::Free {
+                if matches!(op, Op::Bind | Op::Create) {
                     assert_eq!(&request[len - 4..], &(9 + index).to_le_bytes());
                     assert_eq!(reply(op, (index + 1) % 10, request, request), None);
                 }
@@ -132,6 +142,22 @@ mod tests {
                     data[status..status + 4].copy_from_slice(&code.to_le_bytes());
                     assert_eq!(reply(op, index, &out[..len], &data[..len]), Some(code));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn schedule_needs_matching_state_and_submit_even_on_rm_error() {
+        for (op, enable) in [(Op::Enable, 1), (Op::Disable, 0)] {
+            let mut request = [0; 26];
+            assert_eq!(encode(op, 0, &mut request), Some((76, 26)));
+            assert_eq!(&request[24..], &[enable, 0]);
+            let mut response = request;
+            response[12] = 0x40; // NV_ERR_INVALID_STATE
+            assert_eq!(reply(op, 0, &request, &response), Some(0x40));
+            for fields in [[enable ^ 1, 0], [enable, 1], [2, 0], [enable, 0xff]] {
+                response[24..].copy_from_slice(&fields);
+                assert_eq!(reply(op, 0, &request, &response), None);
             }
         }
     }

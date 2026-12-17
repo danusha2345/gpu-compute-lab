@@ -12,7 +12,8 @@ const RELEASE: [Op; 5] = [Unset, FreeVa, FreeSubdevice, FreeDevice, FreeClient];
 // 37..43: ALLOC and FREE confirmed, response lengths, channel status,
 // and unresolved ownership. The last flag vetoes restore and parent FREE.
 // 51..57: successful BIND, child ALLOC and child FREE plus reply lengths.
-pub(super) type Trace = [u32; 57];
+// 57..61: confirmed SCHEDULE start and stop, each with its reply length.
+pub(super) type Trace = [u32; 61];
 use crate::ce_bind::{self, Op as EngineOp};
 use crate::ce_vram::Finish;
 
@@ -41,7 +42,7 @@ struct Transaction<'a> {
 
 impl<P: Port> Bus<'_, P> {
     // All operations are one page. No wrap or slot reuse is possible in
-    // this single cold transaction (3 packets already sent, at most 17 RM
+    // this single cold transaction (3 packets already sent, at most 19 RM
     // packets plus the final unload). Do not accept an unrelated event as
     // a completion or permit it to extend the absolute timeout.
     #[inline(never)]
@@ -63,10 +64,21 @@ impl<P: Port> Bus<'_, P> {
                 let allowed = match cmd {
                     EngineOp::Bind => seq == 11 && tx.root[2] >= 6 && tx.trace[51] == 0,
                     EngineOp::Create => {
-                        seq == 12 && tx.root[2] == 7 && tx.trace[51] == 1 && tx.trace[53] == 0
+                        seq == 12 && tx.root[2] >= 7 && tx.trace[51] == 1 && tx.trace[53] == 0
+                    }
+                    EngineOp::Enable => {
+                        seq == 13 && tx.root[2] >= 9 && tx.trace[53] == 1 && tx.trace[57] == 0
+                    }
+                    EngineOp::Disable => {
+                        seq == 14 && tx.root[2] >= 9 && tx.trace[57] == 1 && tx.trace[59] == 0
                     }
                     EngineOp::Free => {
-                        seq == 13 && tx.root[2] == 7 && tx.trace[53] == 1 && tx.trace[55] == 0
+                        let ready = match tx.root[2] {
+                            7 | 8 => seq == 13,
+                            9 | 10 => seq == 15 && tx.trace[59] == 1,
+                            _ => false,
+                        };
+                        ready && tx.trace[53] == 1 && tx.trace[55] == 0
                     }
                 };
                 if !allowed || tx.trace[37] != 1 || tx.trace[38] != 0 || tx.trace[42] != 1 {
@@ -80,10 +92,11 @@ impl<P: Port> Bus<'_, P> {
                 method,
             } => {
                 let valid = match (tx.root[2], free) {
-                    (5..=7, false) => seq == 10,
+                    (5..=10, false) => seq == 10,
                     (5, true) => seq == 11,
                     (6, true) => seq == 12 && tx.trace[51] == 1,
-                    (7, true) => seq == 14 && tx.trace[55] == 1,
+                    (7 | 8, true) => seq == 14 && tx.trace[55] == 1,
+                    (9 | 10, true) => seq == 16 && tx.trace[55] == 1 && tx.trace[59] == 1,
                     _ => false,
                 };
                 if !valid
@@ -133,6 +146,8 @@ impl<P: Port> Bus<'_, P> {
                                 EngineOp::Bind => 51,
                                 EngineOp::Create => 53,
                                 EngineOp::Free => 55,
+                                EngineOp::Enable => 57,
+                                EngineOp::Disable => 59,
                             };
                             tx.trace[i + 1] = p.payload.len() as u32;
                             let result = ce_bind::reply(cmd, tx.trace[14], payload, p.payload);
@@ -303,20 +318,31 @@ impl<P: Port> Bus<'_, P> {
             pages,
             method,
         };
-        // One fixed sequence per explicitly selected step. No SCHEDULE
-        // or queue memory publication on any path, including recovery.
+        // No queue access before both the object and SCHEDULE are acknowledged.
+        // On a failed probe request STOP, but still retain all backing until
+        // global quiescence. Disabling a channel alone cannot prove DMA drained.
         let ops: &[Request] = match tx.root[2] {
             5 => &[alloc, free],
             6 => &[alloc, Engine(EngineOp::Bind), free],
-            7 => &[
+            7 | 8 => &[
                 alloc,
                 Engine(EngineOp::Bind),
                 Engine(EngineOp::Create),
                 Engine(EngineOp::Free),
                 free,
             ],
+            9 | 10 => &[
+                alloc,
+                Engine(EngineOp::Bind),
+                Engine(EngineOp::Create),
+                Engine(EngineOp::Enable),
+                Engine(EngineOp::Disable),
+                Engine(EngineOp::Free),
+                free,
+            ],
             _ => return Finish::Retire(BAD),
         };
+        let mut probe = Ok(());
         for &op in ops {
             if let Err(e) = self.vm_call(s, tx, op) {
                 tx.trace[0] = match op {
@@ -324,11 +350,22 @@ impl<P: Port> Bus<'_, P> {
                     Engine(EngineOp::Bind) => 16,
                     Engine(EngineOp::Create) => 17,
                     Engine(EngineOp::Free) => 18,
-                    _ => 19,
+                    Engine(EngineOp::Enable) => 19,
+                    Engine(EngineOp::Disable) => 20,
+                    _ => 21,
                 };
                 tx.trace[41] = e as u32;
                 tx.trace[8] = self.report[17].min(u32::from(u16::MAX));
                 tx.trace[9] = self.report[18].min(u32::from(u16::MAX));
+                return Finish::Retire(e);
+            }
+            if matches!(op, Engine(EngineOp::Enable)) {
+                probe = status(self.port.ce_run(tx.trace[15], tx.root[2] == 10));
+            } else if matches!(op, Engine(EngineOp::Disable))
+                && let Err(e) = probe
+            {
+                tx.trace[0] = 21;
+                tx.trace[41] = e as u32;
                 return Finish::Retire(e);
             }
         }
@@ -350,7 +387,7 @@ impl<P: Port> Bus<'_, P> {
         if root == [0; 3] {
             return Ok(());
         } // Step 5 does not request a VM.
-        if root[2] > 7
+        if root[2] > 10
             || root[1] != u64::from(ENTRIES)
             || root[0] == 0
             || !root[0].is_multiple_of(4096)
@@ -366,7 +403,7 @@ impl<P: Port> Bus<'_, P> {
             root,
             wire,
             request,
-            trace: [0; 57],
+            trace: [0; 61],
             set_denied: false,
         };
         tx.trace[3] = 1;
@@ -425,7 +462,7 @@ impl<P: Port> Bus<'_, P> {
                     let target = match root[2] {
                         2 => Target::Read,
                         3 => Target::Patterns,
-                        4..=7 => Target::Context {
+                        4..=10 => Target::Context {
                             root: root[0],
                             methods: tx.trace[16],
                         },

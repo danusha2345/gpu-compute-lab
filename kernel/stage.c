@@ -11,6 +11,7 @@
 #include <linux/io.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
+#include <linux/random.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/sysfs.h>
@@ -553,7 +554,7 @@ struct gcl_live {
     dma_addr_t addr[3];
     u64 dma[8], args[11], mmu[16];
     u32 start[16], stop[16], rpc[24];
-    u32 vm[57];
+    u32 vm[61];
     struct iommu_domain *domain;
     dma_addr_t frts_dma, method_dma;
     size_t frts_len;
@@ -566,6 +567,11 @@ struct gcl_live {
     } ap;
     u64 *root, binding[12];
     dma_addr_t root_dma;
+    /* Separate from all cold drafts and the empty reference root. */
+    u8 *image;
+    dma_addr_t image_dma;
+    u32 tag, put, get;
+    bool visited, submitted, fenced;
     u8 *work;
     u64 *leaf;
     bool launched, done;
@@ -644,10 +650,13 @@ extern int gcl_mmu_root(const u64 *, u8 *, const u64 *, u64 *);
 int gcl_vm_root(struct gcl_port *, u64 *);
 void gcl_vm_record(struct gcl_port *, const u32 *);
 
+extern int gcl_ce_image(u8 *, size_t, u64, u64, u32, u32);
+
 static int gcl_vm_check(struct gcl_port *port, bool prepare)
 {
     struct gcl_live *run = port->run;
     struct gcl_stage *s = port->stage;
+    int rc;
     u64 cfg[8] = { run->root_dma, s->channel_dma[0], s->mask, 0,
                    s->params[3] + 1, run->args[10], run->args[10], prepare };
 
@@ -655,10 +664,16 @@ static int gcl_vm_check(struct gcl_port *port, bool prepare)
         run->args[3] != (((u32)port->p->bus->number << 8) | port->p->devfn))
         return -ESTALE;
     dma_rmb();
-    return gcl_mmu_root(cfg, s->channel[0], run->root, run->binding);
+    rc = gcl_mmu_root(cfg, s->channel[0], run->root, run->binding);
+    if (rc || run->step < 14)
+        return rc;
+    if (!run->image || !run->tag || (run->submitted && !run->fenced))
+        return -ESTALE;
+    return gcl_ce_image(run->image, CH_LEN, run->image_dma, s->mask,
+                        prepare ? 1 : run->fenced ? 2 : 0, run->tag);
 }
 
-/* No channel or application pages are installed in the new address space.
+/* Validate each page of every private DMA extent before publication.
  * All coherent objects remain pinned until UNSET and global shutdown. */
 static bool gcl_root_overlaps(dma_addr_t root, u64 base, size_t bytes)
 {
@@ -696,6 +711,9 @@ static int gcl_vm_prepare(struct gcl_port *port, dma_addr_t frts, size_t bytes,
 {
     struct gcl_live *run = port->run;
 
+    size_t off;
+    int rc;
+
     run->domain = domain;
     run->frts_dma = frts;
     run->frts_len = bytes;
@@ -705,8 +723,22 @@ static int gcl_vm_prepare(struct gcl_port *port, dma_addr_t frts, size_t bytes,
     if (gcl_vm_page(port, run->root_dma))
         return -ERANGE;
     memset(run->root, 0, PG);
+    if (run->step >= 14) {
+        run->image = dma_alloc_coherent(&port->p->dev, CH_LEN, &run->image_dma, GFP_KERNEL);
+        if (!run->image)
+            return -ENOMEM;
+        if (run->image_dma > port->stage->mask - (CH_LEN - 1))
+            return -ERANGE;
+        for (off = 0; off < CH_LEN; off += PG) {
+            dma_addr_t page = run->image_dma + off;
+            if (page == run->root_dma || gcl_vm_page(port, page))
+                return -ERANGE;
+        }
+        run->tag = get_random_u32() ?: 1;
+    }
+    rc = gcl_vm_check(port, true);
     dma_wmb();
-    return gcl_vm_check(port, true);
+    return rc;
 }
 
 int gcl_vm_root(struct gcl_port *port, u64 *out)
@@ -723,7 +755,7 @@ int gcl_vm_root(struct gcl_port *port, u64 *out)
         return -ENODEV;
     rc = gcl_vm_check(port, false);
     if (!rc) {
-        out[0] = run->binding[0];
+        out[0] = run->step >= 14 ? run->image_dma : run->binding[0];
         out[1] = run->binding[1];
         out[2] = run->step - 6;
         dma_wmb();
@@ -748,7 +780,8 @@ static int gcl_method_check(struct gcl_port *port)
         return -EINVAL;
     for (i = 0; i < PAGE_ALIGN(run->method_bytes); i += PG) {
         dma_addr_t pa = run->method_dma + i;
-        if (pa == run->root_dma || gcl_vm_page(port, pa))
+        if (pa == run->root_dma || gcl_vm_page(port, pa) ||
+            (run->image && gcl_root_overlaps(pa, run->image_dma, CH_LEN)))
             return -ERANGE;
     }
     dma_rmb();
@@ -787,7 +820,7 @@ int gcl_pramin_open(struct gcl_port *port, u64 a, u64 b, u32 write, u32 methods)
 
     lockdep_assert_held(&port->stage->lock);
     if (!gcl_seq_owned(port) || !port->installed || run->step < 8 ||
-        run->step > 13 || write != (run->step >= 9) || run->ap.used ||
+        run->step > 16 || write != (run->step >= 9) || run->ap.used ||
         (!!methods != (run->step >= 10)) ||
         run->done || !run->root || run->vm[3] || limit > BIT_ULL(37) ||
         limit < SZ_1M + 2 * PG || min(a, b) < SZ_1M || a == b ||
@@ -911,6 +944,104 @@ int gcl_ce_ready(struct gcl_port *port, u64 *method)
     return 0;
 }
 
+/* C56F USERD GP_GET/GP_PUT, GA102 VFN USER + NV_USERMODE_NOTIFY_CHANNEL.
+ * The VRAM selector is not shared. Only a fixed zero-to-one transition is
+ * allowed on the delayed private channel, never a caller-provided pointer. */
+#define GCL_GP_GET 0x88
+#define GCL_GP_PUT 0x8c
+#define GCL_DOORBELL (0xb80000 + 0x30000 + 0x90)
+#define GCL_FENCE_OFFSET (7 * PG)
+
+int gcl_ce_run(struct gcl_port *, u32, u32);
+int gcl_ce_run(struct gcl_port *port, u32 runlist, u32 copy)
+{
+    struct gcl_live *run = port->run;
+    void __iomem *bar = port->bar;
+    void __iomem *userd;
+    const __le32 *sem;
+    u32 selector, value;
+    u64 pa, end;
+    int rc = 0;
+
+    lockdep_assert_held(&port->stage->lock);
+    if (!gcl_seq_owned(port) || !port->installed || run->visited ||
+        run->step < 15 || run->step > 16 || copy != (run->step == 16) ||
+        runlist > 255 || run->vm[3] || run->done || !run->image || !run->tag ||
+        !run->ap.active || run->ap.lost || run->ap.current_window != run->ap.saved ||
+        readl(bar) != run->boot0 || readl(bar + GCL_WINDOW) != run->ap.saved)
+        return -EPERM;
+
+    run->visited = true;
+    sem = (const __le32 *)(run->image + GCL_FENCE_OFFSET);
+    pa = run->ap.addr[1];
+    selector = (pa & ~((u64)SZ_1M - 1)) >> 16;
+    userd = bar + GCL_APERTURE + (pa & (SZ_1M - 1));
+    writel(selector, bar + GCL_WINDOW);
+    run->ap.current_window = selector;
+    if (readl(bar + GCL_WINDOW) != selector)
+        goto lost;
+    run->put = readl(userd + GCL_GP_PUT);
+    run->get = readl(userd + GCL_GP_GET);
+    if (run->put || run->get || READ_ONCE(*sem)) {
+        rc = -ESTALE;
+        goto out;
+    }
+    if (!copy) {
+        gcl_engine_wait(100);
+        run->put = readl(userd + GCL_GP_PUT);
+        run->get = readl(userd + GCL_GP_GET);
+        if (run->put || run->get || READ_ONCE(*sem))
+            rc = -EIO;
+        goto out;
+    }
+
+    /* Tree, ring, push, source and initial destination were sealed before
+     * SET. Never take a Rust reference to device-owned pages in this loop. */
+    dma_wmb();
+    run->submitted = true;
+    writel(1, userd + GCL_GP_PUT);
+    rc = gcl_pramin_flush(port);
+    if (rc)
+        goto out;
+    run->put = readl(userd + GCL_GP_PUT);
+    if (run->put != 1 || readl(bar + GCL_WINDOW) != selector ||
+        readl(bar) != run->boot0) {
+        rc = -EIO;
+        goto out;
+    }
+    wmb();
+    writel(runlist << 16, bar + GCL_DOORBELL); /* fixed channel 0 */
+    end = gcl_engine_time() + 2000000;
+    do {
+        value = le32_to_cpu(READ_ONCE(*sem));
+        if (value) {
+            if (value != run->tag) {
+                rc = -EBADMSG;
+                break;
+            }
+            dma_rmb();
+            run->fenced = true;
+            if (readl(userd + GCL_GP_GET) == 1)
+                break;
+        }
+        gcl_engine_wait(25);
+    } while (gcl_engine_time() < end);
+    run->get = readl(userd + GCL_GP_GET);
+    run->put = readl(userd + GCL_GP_PUT);
+    if (!rc && (!run->fenced || run->get != 1 || run->put != 1))
+        rc = -ETIMEDOUT;
+out:
+    if (readl(bar) != run->boot0 || readl(bar + GCL_WINDOW) != selector)
+        goto lost;
+    writel(run->ap.saved, bar + GCL_WINDOW);
+    run->ap.current_window = run->ap.saved;
+    if (readl(bar + GCL_WINDOW) == run->ap.saved)
+        return rc;
+lost:
+    run->ap.lost = true;
+    return -EIO;
+}
+
 void gcl_vm_record(struct gcl_port *port, const u32 *words)
 {
     struct gcl_live *run = port->run;
@@ -928,7 +1059,7 @@ static int gcl_vm_verify(struct gcl_port *port)
     u32 *t = run->vm;
     int rc = run->done ? gcl_vm_check(port, false) : -EBUSY;
     u32 expected = 14 + 2 * (run->step >= 7) + 2 * (run->step >= 11) +
-                   (run->step >= 12) + 2 * (run->step == 13);
+                   (run->step >= 12) + 2 * (run->step >= 13) + 2 * (run->step >= 15);
 
     if (run->step >= 7) {
         dev_info(&port->p->dev, "GCL_CE_INFO count=%u engine=%u runlist=%u methods=%u scheduled=0 rc=%d\n",
@@ -969,25 +1100,40 @@ static int gcl_vm_verify(struct gcl_port *port)
     if (run->step >= 11) {
         dev_info(&port->p->dev, "GCL_ALLOC_DIFF words=%08x,%08x,%08x,%08x status=%x flags=%x cid=%x sub=%x retained=%u\n",
                  t[43], t[44], t[45], t[46], t[47], t[48], t[49], t[50], t[42]);
-        dev_info(&port->p->dev, "GCL_CE_CHANNEL class=c56f chid=0 alloc=%u freed=%u alloc_bytes=%u free_bytes=%u bound=%u scheduled=0 rc=%d\n",
-                 t[37], t[38], t[39], t[40], t[51], (int)t[41]);
+        dev_info(&port->p->dev, "GCL_CE_CHANNEL class=c56f chid=0 alloc=%u freed=%u alloc_bytes=%u free_bytes=%u bound=%u scheduled=%u rc=%d\n",
+                 t[37], t[38], t[39], t[40], t[51], t[57], (int)t[41]);
         if (!rc && (t[37] != 1 || t[38] != 1 || t[39] != 392 || t[40] != 16 ||
                     t[41] || t[42] || t[51] != (run->step >= 12)))
             rc = -EIO;
     }
 
     if (run->step >= 12) {
-        u32 child = run->step == 13;
+        u32 child = run->step >= 13;
 
-        dev_info(&port->p->dev, "GCL_CE_BIND engine=%u bind_bytes=%u object=%u alloc_bytes=%u freed=%u free_bytes=%u submitted=0 rc=%d\n",
-                 t[14], t[52], t[53], t[54], t[55], t[56], (int)t[41]);
+        dev_info(&port->p->dev, "GCL_CE_BIND engine=%u bind_bytes=%u object=%u alloc_bytes=%u freed=%u free_bytes=%u submitted=%u rc=%d\n",
+                 t[14], t[52], t[53], t[54], t[55], t[56], run->submitted, (int)t[41]);
         if (!rc && (t[52] != 28 || t[53] != child || t[54] != child * 40 ||
                     t[55] != child || t[56] != child * 16))
             rc = -EIO;
     }
 
-    dev_info(&port->p->dev, "GCL_ROOT_ACK set_bytes=%u unset_bytes=%u mapped_pages=0\n",
-             t[18], t[19]);
+    if (run->step >= 14) {
+        u32 active = run->step >= 15, copy = run->step == 16;
+
+        if (!rc && (!run->image || t[57] != active || t[58] != 26 * active ||
+                    t[59] != active || t[60] != 26 * active || run->visited != active ||
+                    run->submitted != copy || run->fenced != copy ||
+                    run->get != copy || run->put != copy))
+            rc = -EIO;
+        dev_info(&port->p->dev, "GCL_CE_IMAGE pages=5 guards=6 root=%u scheduled=%u stopped=%u put=%u get=%u fence=%u checked=%u rc=%d\n",
+                 !!(run->image && (t[2] & BIT(4))), t[57], t[59], run->put, run->get,
+                 run->fenced, !rc && run->fenced ? PG : 0U, rc ?: (int)t[41]);
+        if (rc || t[41])
+            dev_info(&port->p->dev, "GCL_CE_ERROR enable_bytes=%u disable_bytes=%u visited=%u submitted=%u\n",
+                     t[58], t[60], run->visited, run->submitted);
+    }
+    dev_info(&port->p->dev, "GCL_ROOT_ACK set_bytes=%u unset_bytes=%u mapped_pages=%u\n",
+             t[18], t[19], run->image && (t[2] & BIT(4)) ? 5U : 0U);
     dev_info(&port->p->dev, "GCL_VM failed=%u sent=%x ok=%x checks=%u entries=%u flags=%u rpc=%x rm=%x fn=%u len=%u seq=%u,%u rc=%d post=%d\n",
              t[0],t[1],t[2],t[3],t[4],t[5],t[6],t[7],t[8],t[9],t[10],t[11],(int)t[12],rc);
     if (rc)
@@ -1073,6 +1219,8 @@ static void gcl_live_release(struct gcl_port *port)
         if (run->methods)
             dma_free_coherent(&port->p->dev, PAGE_ALIGN(run->method_bytes),
                               run->methods, run->method_dma);
+        if (run->image)
+            dma_free_coherent(&port->p->dev, CH_LEN, run->image, run->image_dma);
         if (run->root)
             dma_free_coherent(&port->p->dev, PG, run->root, run->root_dma);
         for (i = 0; i < ARRAY_SIZE(run->copy); i++)
@@ -1319,7 +1467,7 @@ int gcl_stage_engine(struct gcl_stage *s, u32 boot0, u32 step)
     int rc = -EINVAL;
 
     mutex_lock(&s->lock);
-    if (s->used || !s->rom_checked || step < 1 || step > 13 || s->fixture ||
+    if (s->used || !s->rom_checked || step < 1 || step > 16 || s->fixture ||
         s->wpr_hi || (s->rv & BIT(7)) || !bytes || bytes > SZ_1M ||
         s->fw_bytes != bytes * 2 || pci_resource_len(p, 0) < SZ_16M)
         goto out;

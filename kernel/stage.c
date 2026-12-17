@@ -926,7 +926,7 @@ int gcl_pramin_open(struct gcl_port *port, u64 a, u64 b, u32 write, u32 methods)
 static int gcl_pramin_flush(struct gcl_port *port)
 {
     u64 end = gcl_engine_time() + 2000000;
-    u32 value;
+    u32 value, polls = 0;
 
     wmb();
     writel(1, port->bar + GCL_PFLUSH);
@@ -936,7 +936,11 @@ static int gcl_pramin_flush(struct gcl_port *port)
             return -EIO;
         if (!(value & BIT(1)))
             return 0;
-        gcl_engine_wait(10);
+        /* Short drains should not incur a fixed ten-microsecond delay. */
+        if (polls++ < 4)
+            cpu_relax();
+        else
+            gcl_engine_wait(10);
     } while (gcl_engine_time() < end);
     return -ETIMEDOUT;
 }
@@ -1094,12 +1098,15 @@ static int gcl_ce_one(struct gcl_port *port, void __iomem *userd, u32 runlist,
     u32 tag = run->tag + seq;
     u32 cursor = seq % GCL_RING_ENTRIES;
     u32 next = (seq + 1) % GCL_RING_ENTRIES;
-    unsigned int polls = 0;
+    u64 spin_until;
     int rc;
 
+    /* Only the lock owner publishes to this channel. The initial zero
+     * cursors were read on entry and every later pair was read after
+     * the previous release. Never recycle based on the sequence alone. */
     if (!gcl_seq_owned(port) || !port->installed || readl(bar) != run->boot0 ||
         readl(bar + GCL_WINDOW) != selector || READ_ONCE(*sem) || READ_ONCE(sem[2]) ||
-        readl(userd + GCL_GP_PUT) != cursor || readl(userd + GCL_GP_GET) != cursor)
+        run->put != cursor || run->get != cursor || run->stream.done != seq)
         return -ESTALE;
     if (ktime_get_ns() >= deadline)
         return -ETIMEDOUT;
@@ -1115,6 +1122,7 @@ static int gcl_ce_one(struct gcl_port *port, void __iomem *userd, u32 runlist,
         return -EIO;
     wmb();
     writel(runlist << 16, bar + GCL_DOORBELL); /* fixed channel 0 */
+    spin_until = ktime_get_ns() + 32 * NSEC_PER_USEC;
     do {
         u32 value = le32_to_cpu(READ_ONCE(*sem));
 
@@ -1126,18 +1134,22 @@ static int gcl_ce_one(struct gcl_port *port, void __iomem *userd, u32 runlist,
                 return -EBADMSG;
             run->get = readl(userd + GCL_GP_GET);
             if (run->get == next) {
-                run->put = readl(userd + GCL_GP_PUT);
-                if (run->put != next || readl(bar + GCL_WINDOW) != selector ||
-                    readl(bar) != run->boot0)
-                    return -EIO;
+                /* PUT is CPU-owned and was read back after PFLUSH. On
+                 * the last entry confirm both cursors again before STOP. */
+                if (seq + 1 == gcl_ce_jobs(run->step)) {
+                    run->put = readl(userd + GCL_GP_PUT);
+                    if (run->put != next)
+                        return -EIO;
+                }
                 dma_rmb();
                 return 0;
             }
             if (run->get != cursor)
                 return -EIO;
         }
-        /* Avoid a scheduler tick on fast completions, then yield. */
-        if (polls++ < 128)
+        /* A time bound is independent of CPU frequency. Block on long
+         * waits to cap active polling, retaining the absolute deadline. */
+        if (ktime_get_ns() < spin_until)
             cpu_relax();
         else
             gcl_engine_wait(25);

@@ -3,16 +3,20 @@
 
 Supply --module gcl_pci.ko and service logs. Each NAME.log is paired with
 NAME.kernel.log. Add --cuda control-cuda.log for a matched comparison.
+To create that log, use --measure-cuda path/to/ce-cuda as an ordinary
+user and redirect stdout. This mode runs one fresh process per log.
 Use --self-test alone for offline synthetic checks.
 """
 import argparse
 from collections import defaultdict
 from decimal import Decimal
 import hashlib
+import os
 from pathlib import Path
 import re
 import runpy
 from statistics import median
+import subprocess
 import sys
 from typing import NamedTuple
 
@@ -83,27 +87,63 @@ def group(records):
     return groups
 
 
+def cuda_record(line, i, gcl):
+    match = CUDA.fullmatch(line)
+    require(match, f"invalid CUDA record at line {i}")
+    bdf, step, trial, *fields = match.groups()
+    key = bdf, int(step)
+    require(key in gcl, f"unexpected CUDA group {key}")
+    run = Run(*map(int, fields))
+    require(run[:3] == gcl[key][0][:3], f"CUDA payload profile mismatch at line {i}")
+    require(run.wait_ns <= run.elapsed_ns <= 5_000_000_000,
+            f"invalid CUDA timer interval at line {i}")
+    return key, int(trial), run
+
+
 def cuda_groups(text, gcl):
     # Match the profile of the already verified GCL run. Trial numbers
     # identify runs within one (BDF, step), independent of file order.
     trials = {key: {} for key in gcl}
     for i, line in enumerate(text.splitlines(), 1):
-        match = CUDA.fullmatch(line)
-        require(match, f"invalid CUDA record at line {i}")
-        bdf, step, trial, *fields = match.groups()
-        key = bdf, int(step)
-        number = int(trial)
-        require(key in gcl, f"unexpected CUDA group {key}")
+        key, number, run = cuda_record(line, i, gcl)
         require(number <= len(gcl[key]) and number not in trials[key],
-                f"duplicate or out-of-range CUDA trial {trial} for {key}")
-        run = Run(*map(int, fields))
-        require(run[:3] == gcl[key][0][:3], f"CUDA payload profile mismatch at line {i}")
-        require(run.wait_ns <= run.elapsed_ns <= 5_000_000_000,
-                f"invalid CUDA timer interval at line {i}")
+                f"duplicate or out-of-range CUDA trial {number} for {key}")
         trials[key][number] = run
     for key, runs in trials.items():
         require(len(runs) == len(gcl[key]), f"missing CUDA trial for {key}")
     return {key: list(runs.values()) for key, runs in trials.items()}
+
+
+def measure_cuda(binary, records, gcl):
+    # Check a caller-supplied pin against every device before starting
+    # the first job. Match src/identity.rs's four- or eight-digit domain.
+    base_env = os.environ.copy()
+    pin = base_env.get("GCL_REQUIRE_PCI")
+    if pin is not None:
+        for bdf, _ in gcl:
+            require(pin.lower() in (bdf, "0000" + bdf), f"GCL_REQUIRE_PCI conflicts with {bdf}")
+    trials = defaultdict(int)
+    lines = []
+    for i, (_, key, _) in enumerate(records, 1):
+        bdf, step = key
+        trials[key] += 1
+        trial = trials[key]
+        env = base_env.copy()
+        env.setdefault("GCL_REQUIRE_PCI", bdf)
+        name = f"CUDA {bdf} step={step} trial={trial}"
+        try:
+            proc = subprocess.run([str(binary), bdf, str(step), str(trial)], env=env,
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError(f"{name} timed out after 30s") from exc
+        require(proc.returncode == 0 and not proc.stderr,
+                f"{name} exit={proc.returncode} stderr={proc.stderr[:256]!r}")
+        line = proc.stdout.decode("ascii").removesuffix("\n").removesuffix("\r")
+        observed, number, _ = cuda_record(line, i, gcl)
+        require((observed, number) == (key, trial), f"{name} returned a different trial or GPU")
+        lines.append(line)
+    # Publish only a complete series. A late failure leaves stdout empty.
+    return lines
 
 
 def timing(runs, timer):
@@ -141,6 +181,51 @@ def comparison(gcl, cuda):
             rows.append((*key, len(runs), timer[:-3], f"{a.median_us:.6f}",
                          f"{b.median_us:.6f}", factor, f"{a.mbps:.6f}", f"{b.mbps:.6f}"))
     return rows
+
+
+def test_measurement(records, lines):
+    from unittest.mock import patch
+
+    def result(line, rc=0, stderr=b""):
+        return subprocess.CompletedProcess([], rc, (line + "\n").encode("ascii"), stderr)
+
+    def reject(inputs, stub):
+        try:
+            measure_cuda("stub", inputs, group(inputs))
+        except ValueError:
+            return
+        raise ValueError(f"invalid measurement accepted after {stub.call_count} calls")
+
+    # Interleave two cards and three steps. Only the last row is trial 2.
+    ordered = [lines[i] for i in (4, 3, 0, 2, 1)]
+    with patch.dict(os.environ, {"KEEP": "yes"}, clear=True), patch.object(subprocess, "run") as stub:
+        stub.side_effect = [result(line) for line in ordered]
+        measured = measure_cuda("stub", records, group(records))
+        require(measured == ordered and stub.call_count == len(records), "wrong CUDA process order")
+        for call, line in zip(stub.call_args_list, ordered):
+            fields = dict(token.split("=") for token in line.split()[1:])
+            require(call.args[0] == ["stub", fields["pci"], fields["step"], fields["trial"]]
+                    and call.kwargs["env"] == {"KEEP": "yes", "GCL_REQUIRE_PCI": fields["pci"]}
+                    and not call.kwargs.get("shell") and call.kwargs["timeout"] == 30,
+                    "wrong CUDA arguments, pin or timeout")
+        pin = "00000000:43:00.0"
+        os.environ["GCL_REQUIRE_PCI"] = pin
+        stub.reset_mock()
+        reject(records, stub)
+        require(not stub.called, "late pin conflict touched a device")
+        stub.side_effect = [result(ordered[0])]
+        measure_cuda("stub", records[:1], group(records[:1]))
+        require(stub.call_args.kwargs["env"]["GCL_REQUIRE_PCI"] == pin, "caller pin changed")
+        del os.environ["GCL_REQUIRE_PCI"]
+        row = ordered[0]
+        for bad in (result(row, 1), result(row, stderr=b"warning"), result(row + "\n" + row),
+                    result(row.replace("trial=1", "trial=2")), result(ordered[1]),
+                    result(row.replace("payload=8192", "payload=8191")),
+                    subprocess.TimeoutExpired("stub", 30)):
+            stub.reset_mock()
+            stub.side_effect = [bad]
+            reject(records, stub)
+            require(stub.call_count == 1, "continued after bad CUDA output")
 
 
 def self_test():
@@ -187,6 +272,7 @@ def self_test():
                          f"payload={run.payload} checked={run.checked} readback=4096 "
                          f"wait_ns={10000*(i+1)} elapsed_ns=100000 rc=0")
     text = "\n".join(lines)
+    test_measurement(records, lines)
     table = comparison(gcl, cuda_groups(text, gcl))
     require(table == comparison(gcl, cuda_groups("\n".join(reversed(lines)), gcl)),
             "CUDA row order changed results")
@@ -219,18 +305,31 @@ def print_table(header, rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--module", type=Path)
-    parser.add_argument("--cuda", type=Path, help="matched CUDA_CE control log")
+    controls = parser.add_mutually_exclusive_group()
+    controls.add_argument("--cuda", type=Path, help="matched CUDA_CE control log")
+    controls.add_argument("--measure-cuda", type=Path, metavar="BINARY",
+                          help="run compiled lab/ce-cuda.rs and emit only CUDA_CE lines")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("logs", nargs="*", type=Path)
     args = parser.parse_args()
-    if bool(args.module) != bool(args.logs) or (not args.logs and (args.cuda or not args.self_test)):
+    if bool(args.module) != bool(args.logs) or (
+            not args.logs and (args.cuda or args.measure_cuda or not args.self_test)):
         parser.error("supply --module and service logs, or --self-test")
     if args.self_test:
         self_test()
-        print("PASS synthetic CE stream report checks")
+        if not args.measure_cuda:
+            print("PASS synthetic CE stream report checks")
     if args.logs:
         digest = hashlib.sha256(args.module.read_bytes()).hexdigest()
-        groups = group(collect(args.logs, digest))
+        records = list(collect(args.logs, digest))
+        groups = group(records)
+        if args.measure_cuda:
+            require(not hasattr(os, "geteuid") or os.geteuid() != 0,
+                    "--measure-cuda requires an ordinary user")
+            binary = args.measure_cuda.resolve(strict=True)
+            require(binary.is_file() and os.access(binary, os.X_OK), f"not executable: {binary}")
+            print("\n".join(measure_cuda(binary, records, groups)))
+            return
         if args.cuda:
             cuda = cuda_groups(args.cuda.read_text(encoding="utf-8"), groups)
             rows = comparison(groups, cuda)

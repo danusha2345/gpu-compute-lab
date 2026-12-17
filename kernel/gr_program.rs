@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-//! SM86 interpreter with one read-only page of verified bytecode.
+//! SM86 interpreter with read-only pages of verified bytecode.
 //! Profiles, a single client upload, or an ordered series on one channel.
 use super::*;
 #[path = "program_code.rs"]
@@ -43,7 +43,7 @@ type Pair = [Words; 2];
 enum Data<'a> {
     Sys,
     Local(u64),
-    Chain(u64, Option<&'a Pair>),
+    Chain(u64, Option<&'a Pair>, u64, u32),
 }
 
 #[derive(Clone, Copy)]
@@ -119,9 +119,19 @@ fn prepare(image: &mut ProgramImage, job: &Job, p: Program<'_>) -> Result<(), i3
     let m = &mut image.m;
     if job.seq == 0 {
         build(m, job)?;
-        m.tables[4][18] = mmu::pte(job.dma + 14 * PAGE, Sys, Access::ReadOnly, false)
-            .ok_or(INVALID)?
-            .to_le();
+        if job.ops_count == 0 {
+            m.tables[4][18] = mmu::pte(job.dma + 14 * PAGE, Sys, Access::ReadOnly, false)
+                .ok_or(INVALID)?
+                .to_le();
+        } else {
+            for i in 0..job.ops_count {
+                let pa = job.ops_pa + u64::from(i) * PAGE;
+                *m.tables[4].get_mut(18 + 2 * i as usize).ok_or(INVALID)? =
+                    mmu::pte(pa, mmu::Aperture::Vram, Access::ReadOnly, false)
+                        .ok_or(INVALID)?
+                        .to_le();
+            }
+        }
         m.text[..INTERPRETER.len()].copy_from_slice(INTERPRETER);
         m.cb[0x178 / 4] = (OPS as u32).to_le();
         m.cb[0x17c / 4] = ((OPS >> 32) as u32).to_le();
@@ -139,6 +149,10 @@ fn prepare(image: &mut ProgramImage, job: &Job, p: Program<'_>) -> Result<(), i3
             // checked against the preceding sequence before this swap.
             m.cb.swap(88, 90);
         }
+        if job.ops_count != 0 {
+            m.cb[94] = ((OPS + 2 * PAGE * u64::from(job.seq % job.ops_count)) as u32).to_le();
+            return Ok(());
+        }
         image.ops.fill(0);
     }
     for (pc, op) in image
@@ -146,7 +160,7 @@ fn prepare(image: &mut ProgramImage, job: &Job, p: Program<'_>) -> Result<(), i3
         .as_chunks_mut::<2>()
         .0
         .iter_mut()
-        .take(p.length())
+        .take(if job.ops_count == 0 { p.length() } else { 0 })
         .enumerate()
     {
         *op = p.instruction(pc);
@@ -270,7 +284,9 @@ fn check(
         check_mirrors(&image.m, job, p, done)?;
     }
     check_descriptors(image, job)?;
-    check_words(14, &image.ops, |i| expected_word(p, i))?;
+    if job.ops_count == 0 {
+        check_words(14, &image.ops, |i| expected_word(p, i))?;
+    }
     if p.fingerprints(done).is_some_and(|(ops_crc, dst_crc)| {
         crc32(&image.m.dst) != dst_crc || crc32(&image.ops) != ops_crc
     }) {
@@ -389,15 +405,17 @@ unsafe fn process(
     {
         return INVALID;
     }
-    let (vram, chain, expected) = match data {
-        Data::Sys => (0, false, None),
-        Data::Local(pa) => (pa, false, None),
-        Data::Chain(pa, expected) => (pa, true, expected),
+    let (vram, chain, expected, ops_pa, ops_count) = match data {
+        Data::Sys => (0, false, None, 0, 0),
+        Data::Local(pa) => (pa, false, None, 0, 0),
+        Data::Chain(pa, expected, base, count) => (pa, true, expected, base, count),
     };
     let job = Job {
         dma,
         vram,
         chain,
+        ops_pa,
+        ops_count,
         count: COUNT,
         base: BASE,
         tag,
@@ -695,6 +713,8 @@ fn local_pair(vram: u64) -> bool {
 /// Reserve two local pages as for gcl_series_vram. For the last mode 2/3,
 /// expected must contain 2048 immutable native u32s from gcl_chain_reference,
 /// disjoint from both the DMA image and the bytecode. Otherwise it is ignored.
+/// For nonzero ops_count reserve disjoint pages at ops_pa, upload the exact
+/// verified series in order before submission, and keep it immutable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_series_chain(
     cpu: *mut u8,
@@ -708,7 +728,19 @@ pub unsafe extern "C" fn gcl_series_chain(
     seq: u32,
     vram: u64,
     expected: *const u32,
+    ops_pa: u64,
+    ops_count: u32,
 ) -> i32 {
+    if (ops_count == 0 && ops_pa != 0)
+        || (ops_count != 0
+            && (!(2..=8).contains(&ops_count)
+                || !local_pair(ops_pa)
+                || ops_pa + PAGE * u64::from(ops_count) > 1 << 37
+                || !local_pair(vram)
+                || (ops_pa < vram + 2 * PAGE && vram < ops_pa + PAGE * u64::from(ops_count))))
+    {
+        return INVALID;
+    }
     if seq >= SERIES_LIMIT || !local_pair(vram) {
         return INVALID;
     }
@@ -734,7 +766,7 @@ pub unsafe extern "C" fn gcl_series_chain(
             context_dma,
             seq,
             TAG + seq,
-            Data::Chain(vram, result),
+            Data::Chain(vram, result, ops_pa, ops_count),
         )
     }
 }

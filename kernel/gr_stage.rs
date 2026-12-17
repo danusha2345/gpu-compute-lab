@@ -64,6 +64,8 @@ struct Job {
     vram: u64,
     // Both local pages are destinations on alternating launches.
     chain: bool,
+    ops_pa: u64,
+    ops_count: u32,
     count: u32,
     base: u32,
     tag: u32,
@@ -196,6 +198,15 @@ fn mappings_for(m: &Image, job: &Job, program: bool) -> Check {
                 (4, 7) if job.chain => (job.vram >> 4) | 0x0600_0000_0000_0089,
                 (4, 7) if job.vram != 0 => (job.vram >> 4) | 0x0600_0000_0000_00c9,
                 (4, 9) if job.vram != 0 => ((job.vram + PAGE) >> 4) | 0x0600_0000_0000_0089,
+                (4, slot)
+                    if program
+                        && slot >= 18
+                        && slot % 2 == 0
+                        && (slot - 18) / 2 < job.ops_count as usize =>
+                {
+                    let pa = job.ops_pa + ((slot - 18) / 2) as u64 * PAGE;
+                    (pa >> 4) | 0x0600_0000_0000_00c9
+                }
                 (4, _) => {
                     let page = match (slot, job.extra) {
                         (1 | 3 | 5 | 7 | 9 | 11, _) => 5 + slot / 2,
@@ -272,6 +283,7 @@ fn descriptors_for(m: &Image, job: &Job, program: bool) -> Check {
         90 => 0x4020_9000,
         92 => job.count,
         93 => job.base,
+        94 if program && job.ops_count != 0 => 0x4021_2000 + 8192 * (job.seq % job.ops_count),
         94 if program => 0x4021_2000,
         95 if program => 0x80,
         _ => 0,
@@ -409,6 +421,8 @@ pub unsafe extern "C" fn gcl_gr_stage(
         dma,
         vram: 0,
         chain: false,
+        ops_pa: 0,
+        ops_count: 0,
         count,
         base,
         tag,
@@ -425,6 +439,8 @@ fn stream_job(dma: u64, context_dma: u64, seq: u32) -> Job {
         dma,
         vram: 0,
         chain: false,
+        ops_pa: 0,
+        ops_count: 0,
         count: [1, 127, 128, 129, 1023, 1024, 65, 257][(seq & 7) as usize],
         base: 0xffff_fffeu32.wrapping_add(seq.wrapping_mul(0x1_0001)),
         tag: 0x9c31_0086 + seq,

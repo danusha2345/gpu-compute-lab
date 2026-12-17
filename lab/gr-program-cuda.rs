@@ -379,6 +379,32 @@ pub(crate) mod cuda {
         }
 
         pub(crate) fn dispatch(&mut self, from: usize, to: usize, code: usize) -> Result<u64> {
+            self.dispatch_group(&[(from, to, code)])
+        }
+
+        // All launches use the same default stream in our private context.
+        // On early failure with_device drains outstanding work before cleanup.
+        pub(crate) fn dispatch_group(&mut self, jobs: &[(usize, usize, usize)]) -> Result<u64> {
+            if jobs.is_empty() || jobs.len() > 8 {
+                return Err("invalid CUDA group size".into());
+            }
+            let mut start = None;
+            for &(from, to, code) in jobs {
+                self.enqueue(from, to, code, &mut start)?;
+            }
+            // SAFETY: this thread retains the current context until cleanup.
+            unsafe { check("synchronize", cuCtxSynchronize())? };
+            u64::try_from(start.ok_or("empty group")?.elapsed().as_nanos())
+                .map_err(|_| "time overflow".into())
+        }
+
+        fn enqueue(
+            &mut self,
+            from: usize,
+            to: usize,
+            code: usize,
+            start: &mut Option<std::time::Instant>,
+        ) -> Result<()> {
             if !matches!((from, to), (SRC, DST) | (DST, SRC))
                 || code < OPS
                 || !code.is_multiple_of(PAGE)
@@ -398,7 +424,7 @@ pub(crate) mod cuda {
                 (&raw mut base).cast(),
                 (&raw mut ops).cast(),
             ];
-            let start = std::time::Instant::now();
+            start.get_or_insert_with(std::time::Instant::now);
             // SAFETY: all five arguments match the pinned interpreter's PTX
             // signature. The context owns all three private pages until drain.
             unsafe {
@@ -418,9 +444,8 @@ pub(crate) mod cuda {
                         null_mut(),
                     ),
                 )?;
-                check("synchronize", cuCtxSynchronize())?;
             }
-            u64::try_from(start.elapsed().as_nanos()).map_err(|_| "time overflow".into())
+            Ok(())
         }
     }
 

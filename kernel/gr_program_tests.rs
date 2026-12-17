@@ -374,6 +374,8 @@ fn chain(buf: &mut [u64], mode: u32, code: &[u8], seq: u32, expected: *const u32
             seq,
             LOCAL_A,
             expected,
+            0,
+            0,
         )
     }
 }
@@ -455,6 +457,68 @@ fn chain_swaps_cb_addresses_retains_mirrors_and_checks_both_local_pages() {
             (slot * 8 + 7) as i32
         );
         buf[slot] ^= (1u64 << 56).to_le();
+    }
+}
+
+#[test]
+fn resident_programs_preserve_guards_and_rotate_read_only_pages() {
+    let mut buf = vec![0u64; 15 * 512];
+    let programs = series_programs();
+    let pa = LOCAL_A + 2 * PAGE;
+    let invoke = |buf: &mut [u64], mode, seq: u32, base, count| {
+        let code = &programs[seq as usize % 3];
+        // SAFETY: private CPU image and independent test code, no device access.
+        unsafe {
+            gcl_series_chain(
+                buf.as_mut_ptr().cast(),
+                size_of_val(buf),
+                DMA,
+                MASK,
+                mode,
+                code.as_ptr(),
+                code.len(),
+                CONTEXT,
+                seq,
+                LOCAL_A,
+                core::ptr::null(),
+                base,
+                count,
+            )
+        }
+    };
+    for (base, count) in [
+        (pa, 0),
+        (pa, 1),
+        (pa, 9),
+        (pa + 1, 3),
+        (LOCAL_A, 2),
+        (LOCAL_A - PAGE, 3),
+        ((1 << 37) - 2 * PAGE, 3),
+    ] {
+        assert_eq!(invoke(&mut buf, 1, 0, base, count), INVALID);
+    }
+    assert_eq!(invoke(&mut buf, 1, 0, pa, 3), 0);
+    buf[14 * 512] = 123; // Unmapped scratch is independent from the programs.
+    for seq in 0..519 {
+        if seq > 0 {
+            assert_eq!(invoke(&mut buf, 4, seq, pa, 3), 0);
+        }
+        let i = (seq % 3) as usize;
+        let slot = 4 * 512 + 18 + 2 * i;
+        assert_eq!(
+            u64::from_le(buf[slot]),
+            ((pa + i as u64 * PAGE) >> 4) | 0x0600_0000_0000_00c9
+        );
+        assert_eq!(buf[slot + 1], 0);
+        assert_eq!(u64::from_le(buf[11 * 512 + 47]), OPS + 2 * PAGE * i as u64);
+        assert_eq!(buf[14 * 512], 123);
+        buf[slot] ^= 0x40;
+        assert_eq!(invoke(&mut buf, 0, seq, pa, 3), MISMATCH);
+        buf[slot] ^= 0x40;
+        buf[7 * 512] = u64::from(TAG + seq).to_le();
+        if seq != 518 {
+            assert_eq!(invoke(&mut buf, 2, seq, pa, 3), 0);
+        }
     }
 }
 

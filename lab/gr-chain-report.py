@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare step 54 VRAM chains and gr-chain-cuda using offline native40 logs.
+"""Compare VRAM chains and gr-chain-cuda using native40 or --resident native41 logs.
 
 Provide PCI addresses in the order of the a, b, ... suffixes and CUDA rows.
 Each trial is a complete 519-launch chain. Report median host time per launch.
@@ -20,14 +20,16 @@ A, B = "549fde87", "de7689c5"
 FAULT = re.compile(r"Xid|AMD-Vi|IO_PAGE_FAULT|IOMMU|BUG:|AER:|WARNING:|GCL_STAGE_QUARANTINE")
 
 
-def cuda_samples(raw, devices):
+def cuda_samples(raw, devices, batch=1):
+    extra = "" if batch == 1 else (
+        f"batch={batch} syncs={(JOBS + batch - 1) // batch} tail={JOBS % batch} ")
     require(raw.endswith(b"\n"), "truncated CUDA log")
     rows = raw[:-1].decode("ascii").split("\n")
     require(len(rows) == 2 * len(devices), "incorrect CUDA device count")
     for j, pci in enumerate(devices):
         match = re.fullmatch(
             f"CUDA_GR_CHAIN pci={re.escape(pci)} jobs=519 cycle=3,0,2 n=129 words=66951 "
-            f"last=B a_crc32={A} b_crc32={B} uploads=1 readbacks=1 checked=53248 "
+            f"last=B a_crc32={A} b_crc32={B} {extra}uploads=1 readbacks=1 checked=53248 "
             r"elapsed_ns=([1-9][0-9]{0,19}) rc=0", rows[2*j])
         require(match and rows[2*j+1] == f"PASS CUDA_GR_CHAIN pci={pci} launches=519 cleanup=ok",
                 f"incorrect CUDA result or cleanup for {pci}")
@@ -44,16 +46,19 @@ def suffix(index):
     return label
 
 
-def report(digest, directory, trials, devices, names, read=Path.read_bytes):
+def report(digest, directory, trials, devices, names, read=Path.read_bytes, resident=False):
     require(trials > 0 and devices and len(set(devices)) == len(devices) and
             all(re.fullmatch(stage["BDF"], pci) for pci in devices), "invalid run matrix")
-    stems = {f"native40-chain{i}{suffix(j)}": pci for i in range(1, trials+1)
+    prefix = "native41-resident" if resident else "native40-chain"
+    stems = {f"{prefix}{i}{suffix(j)}": pci for i in range(1, trials+1)
              for j, pci in enumerate(devices, 1)}
-    cuda = [f"cuda-{i}.log" for i in range(1, trials+1)]
+    batches = (1, 2, 4, 8) if resident else (1,)
+    cuda = {(f"cuda-{batch}-{i}.log" if resident else f"cuda-{i}.log"): batch
+            for batch in batches for i in range(1, trials+1)}
     wanted = {stem + ext for stem in stems for ext in (".log", ".kernel.log", ".mem.log", ".post")}
     wanted.update(cuda)
     actual = {name for name in names if re.fullmatch(
-        r"native40-chain[0-9]+[a-z]+(?:\.post|(?:\.mem|\.kernel)?\.log)|cuda-[0-9]+\.log", name)}
+        r"(?:native40-chain|native41-resident)[0-9]+[a-z]+(?:\.post|(?:\.mem|\.kernel)?\.log)|cuda-[0-9-]+\.log", name)}
     require(wanted == actual, f"missing={sorted(wanted-actual)} extra={sorted(actual-wanted)}")
 
     # Read each file once. All checks and extracted measurements use the same bytes.
@@ -70,10 +75,10 @@ def report(digest, directory, trials, devices, names, read=Path.read_bytes):
     logs = [directory / (stem + ".log") for stem in stems]
     rows = backup["check_series"](logs, digest, data)
     samples = {pci: [] for pci in devices}
-    controls = {pci: [] for pci in devices}
+    controls = {(pci, b): [] for pci in devices for b in batches}
     for name, pci, step, _ in rows:
         path = directory / name
-        require(step == 54 and stems[path.stem] == pci, f"wrong step or PCI in {name}")
+        require(step == (55 if resident else 54) and stems[path.stem] == pci, f"wrong step or PCI in {name}")
         require(data(path.with_suffix(".post")) == pre, f"device state drift in {name}")
         service = data(path).decode("utf-8")
         require(service.startswith(f"Running as unit: gcl-{path.stem}.service\n") and
@@ -86,20 +91,26 @@ def report(digest, directory, trials, devices, names, read=Path.read_bytes):
         chain = stage["one"](events, "GCL_GR_CHAIN ", f"src_crc32={A} dst_crc32={B}")
         samples[pci].append((int(stage["field"](run, "elapsed_ns", "[0-9]+")),
                              int(stage["field"](chain, "total_ns", "[0-9]+"))))
-    for name in cuda:
-        for pci, ns in cuda_samples(data(directory / name), devices):
-            require(ns not in controls[pci], f"indistinguishable CUDA timings for {pci}")
-            controls[pci].append(ns)
+    for name, batch in cuda.items():
+        for pci, ns in cuda_samples(data(directory / name), devices, batch):
+            require(ns not in controls[pci, batch], f"indistinguishable CUDA timings for {pci}")
+            controls[pci, batch].append(ns)
 
     lines = [f"PASS chain devices={len(devices)} trials={trials} jobs/run={JOBS} "
              f"a_crc32={A} b_crc32={B}",
              "Medians of host times per job across runs. GCL total includes preparation and checks.",
              "pci trials GCL_elapsed_ns/job GCL_total_ns/job CUDA_elapsed_ns/job GCL_elapsed/CUDA"]
     for pci in devices:
-        require(len(samples[pci]) == len(controls[pci]) == trials, f"incomplete series for {pci}")
+        require(len(samples[pci]) == len(controls[pci, 1]) == trials, f"incomplete series for {pci}")
         elapsed, total = (median(values) / JOBS for values in zip(*samples[pci]))
-        control = median(controls[pci]) / JOBS
+        control = median(controls[pci, 1]) / JOBS
         lines.append(f"{pci} {trials} {elapsed:.3f} {total:.3f} {control:.3f} {elapsed/control:.4f}")
+    if resident:
+        lines.append("pci CUDA_batch syncs tail CUDA_elapsed_ns/job")
+        for pci in devices:
+            for b in batches[1:]:
+                ns = median(controls[pci, b]) / JOBS
+                lines.append(f"{pci} {b} {(JOBS+b-1)//b} {JOBS%b} {ns:.3f}")
     return "\n".join(lines)
 
 
@@ -154,6 +165,14 @@ def self_test():
         except ValueError:
             continue
         raise AssertionError("invalid chain capture accepted")
+    block = files["cuda-1.log"].replace(b" uploads=", b" batch=8 syncs=65 tail=7 uploads=")
+    require(len(list(cuda_samples(block, devices, 8))) == 2, "batch accounting")
+    for key in (b"tail=7", b"syncs=65", b"batch=8"):
+        try:
+            list(cuda_samples(block.replace(key, key+b"0"), devices, 8))
+        except ValueError:
+            continue
+        raise AssertionError("incorrect batch accepted")
     print(f"PASS synthetic chain report trials=3 devices=2 negative={len(cases)}")
 
 
@@ -164,6 +183,7 @@ def main():
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("pci", nargs="*")
+    parser.add_argument("--resident", action="store_true")
     args = parser.parse_args()
     if args.self_test:
         self_test()
@@ -172,7 +192,7 @@ def main():
     if not (args.module and args.dir and args.pci):
         parser.error("supply --module, --dir and PCI addresses together")
     print(report(sha256(args.module.read_bytes()).hexdigest(), args.dir.resolve(), args.trials,
-                 args.pci, {p.name for p in args.dir.iterdir()}))
+                 args.pci, {p.name for p in args.dir.iterdir()}, resident=args.resident))
 
 
 if __name__ == "__main__":

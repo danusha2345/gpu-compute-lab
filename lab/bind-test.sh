@@ -5,7 +5,7 @@
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 die() { echo "STOP: $*" >&2; exit 1; }
-[[ $EUID == 0 && $# -ge 3 && $# -le 7 && $1 == --idle-greeter ]] || die 'expected --idle-greeter BDF SHA256 [--hardware|--hardware-rom|--limits|--reset-falcon|--frts|--shutdown|--gsp|--vm|--ce-info|--pramin-read|--pramin|--ce-context|--ce-channel|--ce-bind|--ce-object|--ce-mapped|--ce-idle|--ce-copy|--ce-roundtrip|--ce-reuse|--ce-bytes|--ce-wrap|--ce-pair|--ce-batch|--ce-batch-wrap|--ce-split|--ce-cross|--ce-edges|--ce-large|--ce-scatter|--ce-striped|--ce-remap|--ce-rotate|--ce-tlb-wrap|--gr-info|--gr-golden|--gr-context|--gr-one|--gr-127|--gr-128|--gr-129|--gr-1023|--gr-1024|--gr-reuse|--gr-stream|--gr-wrap|--gr-pair|--gr-batch|--gr-batch-wrap|--gr-cross|--gr-program-one|--gr-program-mix|--gr-program-full|--gr-client=HEX|--gr-series=HEX:HEX:...|--gr-chain=HEX:HEX:...] [(--boot-id | --stage | --channels N) [PEER]]'
+[[ $EUID == 0 && $# -ge 3 && $# -le 7 && $1 == --idle-greeter ]] || die 'expected --idle-greeter BDF SHA256 [--hardware|--hardware-rom|--limits|--reset-falcon|--frts|--shutdown|--gsp|--vm|--ce-info|--pramin-read|--pramin|--ce-context|--ce-channel|--ce-bind|--ce-object|--ce-mapped|--ce-idle|--ce-copy|--ce-roundtrip|--ce-reuse|--ce-bytes|--ce-wrap|--ce-pair|--ce-batch|--ce-batch-wrap|--ce-split|--ce-cross|--ce-edges|--ce-large|--ce-scatter|--ce-striped|--ce-remap|--ce-rotate|--ce-tlb-wrap|--gr-info|--gr-golden|--gr-context|--gr-one|--gr-127|--gr-128|--gr-129|--gr-1023|--gr-1024|--gr-reuse|--gr-stream|--gr-wrap|--gr-pair|--gr-batch|--gr-batch-wrap|--gr-cross|--gr-program-one|--gr-program-mix|--gr-program-full|--gr-client=HEX|--gr-series=HEX:HEX:...|--gr-chain=HEX:HEX:...|--gr-resident=HEX:HEX:...] [(--boot-id | --stage | --channels N) [PEER]]'
 bdf=$2
 hash=$3
 peer=
@@ -71,12 +71,12 @@ case ${1:-} in
     --gr-program-one) step=49 ;;
     --gr-program-mix) step=50 ;;
     --gr-program-full) step=51 ;;
-    --gr-series=*|--gr-series-fast=*|--gr-series-vram=*|--gr-chain=*)
+    --gr-series=*|--gr-series-fast=*|--gr-series-vram=*|--gr-chain=*|--gr-resident=*)
         spin=24
         vram=0
         case "$1" in
             --gr-series-fast=*) spin=80 ;;
-            --gr-series-vram=*|--gr-chain=*) spin=80; vram=1 ;;
+            --gr-series-vram=*|--gr-chain=*|--gr-resident=*) spin=80; vram=1 ;;
         esac
         series=${1#*=}
         [[ $series =~ ^[0-9a-f]+(:[0-9a-f]+)+$ ]] || die 'invalid GR series'
@@ -86,7 +86,8 @@ case ${1:-} in
             (( ${#code} <= 4096 && ${#code} % 16 == 0 )) || die 'invalid program size'
         done
         step=53
-        if [[ $1 == --gr-chain=* ]]; then step=54; fi ;;
+        if [[ $1 == --gr-chain=* ]]; then step=54; fi
+        if [[ $1 == --gr-resident=* ]]; then step=55; fi ;;
     --gr-client=*)
         client_hex=${1#*=}
         [[ $client_hex =~ ^[0-9a-f]+$ ]] && (( ${#client_hex} <= 4096 && ${#client_hex} % 16 == 0 )) ||
@@ -370,7 +371,7 @@ module_args=(bdf="$bdf" boot_id="$read_id")
 if (( stage )); then module_args+=(stage=1); fi
 if (( rom )); then module_args+=(stage_rom=1); fi
 if (( step )); then module_args+=(falcon_step="$step"); fi
-if (( step == 53 || step == 54 )); then module_args+=(gr_series="$series" gr_spin_us="$spin" gr_vram="$vram"); fi
+if (( step == 53 || step == 54 || step == 55 )); then module_args+=(gr_series="$series" gr_spin_us="$spin" gr_vram="$vram"); fi
 if (( step == 52 )); then module_args+=(gr_client="$client_hex"); fi
 if (( channels )); then module_args+=(stage_channels="$channels"); fi
 if [[ -n $peer ]]; then module_args+=(peer_bdf="$peer"); fi

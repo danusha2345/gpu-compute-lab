@@ -143,7 +143,7 @@ impl Plan {
     // Keep the golden tree at pa + reserve. Alignment slack is split
     // between the two ends of the context allocation. The tail can be
     // empty, so also try the prefix. Never use internal padding.
-    fn data_pa(&self, pa: u64, bytes: u64) -> Option<u64> {
+    fn slack(&self, pa: u64, bytes: u64) -> Option<(u64, u64, u64)> {
         if bytes != self.reserve + 261 * PAGE || bytes > LIMIT || pa > (1 << 37) - bytes {
             return None;
         }
@@ -159,10 +159,35 @@ impl Plan {
             }
             end = end.max(last);
         }
+        Some((base, end, pd))
+    }
+
+    fn data_pa(&self, pa: u64, bytes: u64) -> Option<u64> {
+        let (base, end, pd) = self.slack(pa, bytes)?;
         if pd.checked_sub(end)? >= 2 * PAGE {
             Some(pd - 2 * PAGE)
         } else if base - pa >= 2 * PAGE {
             Some(pa)
+        } else {
+            None
+        }
+    }
+
+    fn ops_pa(&self, pa: u64, bytes: u64, count: u32) -> Option<u64> {
+        if !(2..=8).contains(&count) {
+            return None;
+        }
+        let (base, end, pd) = self.slack(pa, bytes)?;
+        // Keep the address of the existing data pair independent of count.
+        // Only use a single contiguous run, even if the free space is split.
+        let data = self.data_pa(pa, bytes)?;
+        let prefix = if data == pa { pa + 2 * PAGE } else { pa };
+        let tail = if data == pa { pd } else { data };
+        let len = u64::from(count) * PAGE;
+        if tail.checked_sub(end)? >= len {
+            Some(tail - len)
+        } else if base.checked_sub(prefix)? >= len {
+            Some(prefix)
         } else {
             None
         }
@@ -177,6 +202,17 @@ pub(crate) fn mapped(sizes: Sizes) -> Option<u32> {
     Some(Plan::new(sizes)?.pages)
 }
 
+unsafe fn snapshot_plan(sizes: *const u32) -> Option<Plan> {
+    if sizes.is_null()
+        || !sizes.is_aligned()
+        || sizes.addr().checked_add(size_of::<Sizes>()).is_none()
+    {
+        return None;
+    }
+    // SAFETY: the caller holds the immutable GR0 snapshot through this call.
+    Plan::new(unsafe { sizes.cast::<Sizes>().read() })
+}
+
 /// Return the physical SRC page of a contiguous SRC/DST pair, or zero.
 /// The reservation includes the 261 pages of the golden tree.
 ///
@@ -185,15 +221,22 @@ pub(crate) fn mapped(sizes: Sizes) -> Option<u32> {
 /// pinned VRAM reservation. Keep it pinned until the VASpace is retired.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_gr_data_pa(pa: u64, bytes: u64, sizes: *const u32) -> u64 {
-    if sizes.is_null()
-        || !sizes.is_aligned()
-        || sizes.addr().checked_add(size_of::<Sizes>()).is_none()
-    {
-        return 0;
-    }
     // SAFETY: the caller holds the immutable GR0 snapshot through this call.
-    Plan::new(unsafe { sizes.cast::<Sizes>().read() })
+    unsafe { snapshot_plan(sizes) }
         .and_then(|plan| plan.data_pa(pa, bytes))
+        .unwrap_or(0)
+}
+
+/// Physical base of 2..=8 contiguous OPS pages disjoint from SRC/DST.
+/// Returns zero if the lease has no suitable run or its geometry is invalid.
+///
+/// # Safety
+/// Use the same immutable sizes and pinned lease as gcl_gr_data_pa.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_gr_ops_pa(pa: u64, bytes: u64, sizes: *const u32, count: u32) -> u64 {
+    // SAFETY: the caller holds the immutable GR0 snapshot through this call.
+    unsafe { snapshot_plan(sizes) }
+        .and_then(|plan| plan.ops_pa(pa, bytes, count))
         .unwrap_or(0)
 }
 

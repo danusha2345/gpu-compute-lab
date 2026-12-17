@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! SM86 CUDA control. One upload, alternating VRAM pages and one final readback.
 //! rustc --edition 2024 -D warnings -O lab/gr-chain-cuda.rs -o gr-chain-cuda -l cuda
-//! GCL_REQUIRE_PCI=$pci ./gr-chain-cuda "$pci" [interpreter.cubin]
+//! GCL_REQUIRE_PCI=$pci ./gr-chain-cuda [--batch 2|4|8] "$pci" [interpreter.cubin]
 //! rustc --edition 2024 -D warnings -O --cfg replay_only lab/gr-chain-cuda.rs -o reference
 //! ./reference --reference
 
@@ -97,11 +97,21 @@ fn fields([a, b]: [u32; 2]) -> String {
 }
 
 #[cfg(any(test, not(replay_only)))]
-fn execute(mut dispatch: impl FnMut(usize, usize, usize) -> Result<u64>) -> Result<u64> {
+fn execute(
+    batch: usize,
+    mut dispatch: impl FnMut(&[(usize, usize, usize)]) -> Result<u64>,
+) -> Result<u64> {
+    if !matches!(batch, 1 | 2 | 4 | 8) {
+        return Err("invalid batch".into());
+    }
     let mut elapsed = 0u64;
-    for seq in 0..JOBS {
-        let (src, dst, ops) = schedule(seq);
-        let ns = dispatch(src, dst, ops).map_err(|e| format!("seq={seq} {e}"))?;
+    let mut group = [(0, 0, 0); 8];
+    for seq in (0..JOBS).step_by(batch) {
+        let jobs = &mut group[..batch.min(JOBS - seq)];
+        for (i, job) in jobs.iter_mut().enumerate() {
+            *job = schedule(seq + i);
+        }
+        let ns = dispatch(jobs).map_err(|e| format!("seq={seq} {e}"))?;
         if ns == 0 {
             return Err(format!("seq={seq} zero duration"));
         }
@@ -111,22 +121,53 @@ fn execute(mut dispatch: impl FnMut(usize, usize, usize) -> Result<u64>) -> Resu
 }
 
 #[cfg(not(any(test, replay_only)))]
-fn measure(pci: &str, path: &str) -> Result<()> {
+fn measure(pci: &str, path: &str, batch: usize) -> Result<()> {
     let addr = program::reference::identity::canonical_pci(pci)?;
     let plan = Plan::build()?;
     let mut actual: Vec<u8> = plan.expected.iter().map(|b| !b).collect();
     let (ns, result) = program::cuda::with_device(&addr, path, LEN, |device| {
         device.upload(&plan.upload)?;
-        let ns = execute(|from, to, ops| device.dispatch(from, to, ops))?;
+        let ns = execute(batch, |jobs| device.dispatch_group(jobs))?;
         device.read(&mut actual)?;
         Ok((ns, plan.verify(&actual)?))
     })?;
+    let extra = if batch == 1 {
+        String::new()
+    } else {
+        format!(
+            " batch={batch} syncs={} tail={}",
+            JOBS.div_ceil(batch),
+            JOBS % batch
+        )
+    };
     println!(
-        "CUDA_GR_CHAIN pci={addr} {} uploads=1 readbacks=1 checked={LEN} elapsed_ns={ns} rc=0",
+        "CUDA_GR_CHAIN pci={addr} {}{extra} uploads=1 readbacks=1 checked={LEN} elapsed_ns={ns} rc=0",
         fields(result)
     );
     println!("PASS CUDA_GR_CHAIN pci={addr} launches={JOBS} cleanup=ok");
     Ok(())
+}
+
+#[cfg(any(test, not(replay_only)))]
+fn parse(args: &[String]) -> Result<(&str, &str, usize)> {
+    let (batch, rest) = match args {
+        [flag, n, rest @ ..] if flag == "--batch" => (
+            match n.as_str() {
+                "2" => 2,
+                "4" => 4,
+                "8" => 8,
+                _ => return Err("expected batch 2, 4 or 8".into()),
+            },
+            rest,
+        ),
+        _ => (1, args),
+    };
+    let default = "target/ga102-cubins/interpreter.cubin";
+    match rest {
+        [pci] if !pci.starts_with('-') => Ok((pci, default, batch)),
+        [pci, path] if !pci.starts_with('-') && !path.starts_with("--") => Ok((pci, path, batch)),
+        _ => Err("expected [--batch 2|4|8] PCI [interpreter.cubin]".into()),
+    }
 }
 
 #[cfg(not(test))]
@@ -143,9 +184,11 @@ fn run() -> Result<()> {
             Ok(())
         }
         #[cfg(not(replay_only))]
-        [pci] => measure(pci, "target/ga102-cubins/interpreter.cubin"),
-        #[cfg(not(replay_only))]
-        [pci, path] => measure(pci, path),
+        rest => {
+            let (pci, path, batch) = parse(rest)?;
+            measure(pci, path, batch)
+        }
+        #[cfg(replay_only)]
         _ => Err("expected PCI [interpreter.cubin] or --reference".into()),
     }
 }
@@ -191,9 +234,55 @@ mod tests {
     }
 
     #[test]
+    fn groups_and_tail() {
+        for (batch, syncs, tail) in [(2, 260, 1), (4, 130, 3), (8, 65, 7)] {
+            let args = [
+                "--batch".to_string(),
+                batch.to_string(),
+                "pci".to_string(),
+                "file".to_string(),
+            ];
+            assert_eq!(parse(&args).unwrap(), ("pci", "file", batch));
+            let (mut seq, mut count) = (0, 0);
+            let ns = execute(batch, |jobs| {
+                count += 1;
+                assert_eq!(jobs.len(), if count == syncs { tail } else { batch });
+                for &job in jobs {
+                    assert_eq!(job, schedule(seq));
+                    seq += 1;
+                }
+                Ok(10)
+            })
+            .unwrap();
+            assert_eq!((seq, count, ns), (519, syncs, syncs * 10));
+            let mut calls = 0;
+            assert!(
+                execute(batch, |_| {
+                    calls += 1;
+                    if calls == 2 {
+                        Err("sync".into())
+                    } else {
+                        Ok(10)
+                    }
+                })
+                .is_err()
+            );
+            assert_eq!(calls, 2);
+        }
+        assert_eq!(parse(&["pci".into()]).unwrap().2, 1);
+        for n in [0, 3, 7, 9] {
+            assert!(parse(&["--batch".into(), n.to_string(), "pci".into()]).is_err());
+            assert!(execute(n, |_| panic!()).is_err());
+        }
+        assert!(execute(8, |_| Ok(0)).is_err());
+    }
+
+    #[test]
     fn synchronous_alternation_wrap_and_stop_on_error() {
         let mut launches = 0;
-        let ns = execute(|from, to, ops| {
+        let ns = execute(1, |jobs| {
+            assert_eq!(jobs.len(), 1);
+            let (from, to, ops) = jobs[0];
             let pair = if launches % 2 == 0 {
                 (PAGE, 4 * PAGE)
             } else {
@@ -207,7 +296,7 @@ mod tests {
         .unwrap();
         assert_eq!((launches, ns), (519, 5190));
         let mut calls = 0;
-        let err = execute(|_, _, _| {
+        let err = execute(1, |_| {
             calls += 1;
             if calls == 513 {
                 Err("sync".into())
@@ -217,6 +306,6 @@ mod tests {
         });
         assert_eq!(calls, 513);
         assert_eq!(err.unwrap_err(), "seq=512 sync");
-        assert!(execute(|_, _, _| Ok(u64::MAX)).is_err());
+        assert!(execute(1, |_| Ok(u64::MAX)).is_err());
     }
 }

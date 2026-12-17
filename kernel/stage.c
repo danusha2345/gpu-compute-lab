@@ -587,6 +587,8 @@ struct gcl_live {
         dma_addr_t dma;
         bool sealed;
         u64 pa, bytes, elapsed, minimum, maximum, total;
+        u64 ops_pa;
+        u32 uploaded, verified;
         u64 data_pa, prepare_ns, submit_ns, wait_ns, check_ns, polls, sleeps;
         u32 seq, done, kicks, wraps, split, payload, digest, src_crc;
         u32 sizes[8], mapped, words, freed, release, checked;
@@ -730,7 +732,7 @@ static const struct gcl_ce_profile gcl_ce_profiles[] = {
     [30] = { 4, 2, 2, 32768, 8192, 8192 },
     [31] = { 16, 2, 2, 131072, 8192, 8192 },
     [32] = { 1040, 2, 2, 8519680, 8192, 8192 },
-    [33 ... 54] = { 0, 1, 1 }, /* GR does not use a CE job profile. */
+    [33 ... 55] = { 0, 1, 1 }, /* GR does not use a CE job profile. */
 };
 
 static const struct gcl_ce_profile *gcl_profile(u32 step)
@@ -802,17 +804,24 @@ struct gcl_gr_profile {
 
 #define GCL_SERIES 53U
 #define GCL_CHAIN 54U
+#define GCL_RESIDENT 55U
+
+static bool gcl_is_chain(u32 step)
+{
+    return step == GCL_CHAIN || step == GCL_RESIDENT;
+}
 
 static bool gcl_is_series(u32 step)
 {
-    return step == GCL_SERIES || step == GCL_CHAIN;
+    return step == GCL_SERIES || gcl_is_chain(step);
 }
 
 /* Host-only oracle, never published through GPU page tables. */
 static u32 chain_expected[2 * PG / sizeof(u32)] __ro_after_init;
 static u32 chain_src_crc __ro_after_init;
 extern int gcl_chain_reference(u32 *, const u8 *, size_t, u32);
-extern int gcl_series_chain(u8 *, size_t, u64, u64, u32, const u8 *, size_t, u64, u32, u64, const u32 *);
+extern int gcl_series_chain(u8 *, size_t, u64, u64, u32, const u8 *, size_t, u64, u32, u64, const u32 *, u64, u32);
+extern u64 gcl_gr_ops_pa(u64, u64, const u32 *, u32);
 
 static u32 gcl_chain_crc(const u8 *page)
 {
@@ -836,7 +845,7 @@ extern int gcl_series_vram(u8 *, size_t, u64, u64, u32, const u8 *, size_t, u64,
 #define GCL_SERIES_MAX 8U
 struct gcl_series_code {
     u32 len;
-    u8 ops[2048];
+    u8 ops[PG]; /* Zero-padded immutable snapshot, bytecode limited to 2048. */
 };
 
 static char series_hex[GCL_SERIES_MAX * 4097] __ro_after_init;
@@ -864,7 +873,7 @@ static int __init gcl_series_init(bool chain)
         if (series_count >= GCL_SERIES_MAX || !n || n % 16)
             return -EINVAL;
         slot = &series_code[series_count++];
-        if (n > sizeof(slot->ops) * 2 || hex2bin(slot->ops, code, n / 2))
+        if (n > 4096 || hex2bin(slot->ops, code, n / 2))
             return -EINVAL;
         slot->len = n / 2;
     }
@@ -931,10 +940,10 @@ int __init gcl_client_init(u32 step)
     if ((gr_spin_us != 24 && gr_spin_us != 80) ||
         (!gcl_is_series(step) && (gr_vram || gr_spin_us != 24)))
         return -EINVAL;
-    if (step == GCL_CHAIN && (!gr_vram || gr_spin_us != 80))
+    if (gcl_is_chain(step) && (!gr_vram || gr_spin_us != 80))
         return -EINVAL;
     if (gcl_is_series(step))
-        return n ? -EINVAL : gcl_series_init(step == GCL_CHAIN);
+        return n ? -EINVAL : gcl_series_init(gcl_is_chain(step));
     if (series_hex[0])
         return -EINVAL;
     if (step != 52)
@@ -1007,10 +1016,11 @@ static int gcl_gr_image(struct gcl_port *port, u32 mode)
         if (!p || run->gr.seq >= p->jobs || series_count < 2)
             return -EINVAL;
         slot = &series_code[run->gr.seq % series_count];
-        if (run->step == GCL_CHAIN && run->gr.data_pa)
+        if (gcl_is_chain(run->step) && run->gr.data_pa)
             return gcl_series_chain(run->image, run->image_len, run->image_dma, port->stage->mask,
                                     mode, slot->ops, slot->len, run->gr.dma, run->gr.seq,
-                                    run->gr.data_pa, chain_expected);
+                                    run->gr.data_pa, chain_expected, run->gr.ops_pa,
+                                    run->step == GCL_RESIDENT ? series_count : 0);
         if (run->gr.data_pa)
             return gcl_series_vram(run->image, run->image_len, run->image_dma, port->stage->mask,
                                    mode, slot->ops, slot->len, run->gr.dma, run->gr.seq,
@@ -1102,6 +1112,16 @@ int gcl_gr_prepare(struct gcl_port *port, u64 pa, u64 bytes, const u32 *sizes, u
             return -ERANGE;
         /* The first draft used SYS before the lease was known. Replace both
          * PTEs and verify the whole image before publishing this root. */
+        if (run->step == GCL_RESIDENT) {
+            u64 ops = gcl_gr_ops_pa(pa, bytes, sizes, series_count);
+            u64 len = (u64)series_count * PG;
+
+            if (!ops || ops < pa || !IS_ALIGNED(ops, PG) || bytes < GCL_GR_GOLD + len ||
+                ops > pa + bytes - GCL_GR_GOLD - len ||
+                (ops < data_pa + 2 * PG && data_pa < ops + len))
+                return -ERANGE;
+            run->gr.ops_pa = ops;
+        }
         run->gr.data_pa = data_pa;
         rc = gcl_gr_image(port, 1);
         if (rc)
@@ -1791,25 +1811,42 @@ static int gcl_gr_transfer(struct gcl_port *port, u32 selector, bool upload)
         !r->gr.data_pa || r->gr.data_pa != gcl_gr_data_pa(r->gr.pa, r->gr.bytes, r->gr.sizes) ||
         readl(bar + GCL_WINDOW) != selector || readl(bar) != r->boot0)
         return -ESTALE;
-    for (page = 0; page < 2; page++) {
-        u64 pa = r->gr.data_pa + (u64)page * PG;
+    if (r->step == GCL_RESIDENT && (!r->gr.ops_pa ||
+        r->gr.ops_pa != gcl_gr_ops_pa(r->gr.pa, r->gr.bytes, r->gr.sizes, series_count)))
+        return -ESTALE;
+    for (page = 0; page < 2 + (r->step == GCL_RESIDENT ? series_count : 0); page++) {
+        bool code = page >= 2;
+        u64 pa = code ? r->gr.ops_pa + (u64)(page - 2) * PG : r->gr.data_pa + (u64)page * PG;
         u32 within = pa & (SZ_1M - 1);
         u32 bank = (pa - within) >> 16;
         void __iomem *window = bar + GCL_APERTURE + within;
-        u8 *mirror = r->image + (8 + page) * PG;
+        u8 *mirror = r->image + (code ? 14 : 8 + page) * PG;
+        const u8 *source = code ? series_code[page - 2].ops : mirror;
 
         writel(bank, bar + GCL_WINDOW);
         if (readl(bar + GCL_WINDOW) != bank || readl(bar) != r->boot0)
             goto lost;
         if (upload) {
-            memcpy_toio(window, mirror, PG);
+            memcpy_toio(window, source, PG);
             if (gcl_pramin_flush(port))
                 goto lost;
-        } else {
-            memcpy_fromio(mirror, window, PG);
         }
+        if (!upload || code)
+            memcpy_fromio(mirror, window, PG);
         if (readl(bar + GCL_WINDOW) != bank || readl(bar) != r->boot0)
             goto lost;
+        if (code) {
+            if (memcmp(mirror, source, PG)) {
+                writel(selector, bar + GCL_WINDOW);
+                if (readl(bar + GCL_WINDOW) != selector || readl(bar) != r->boot0)
+                    goto lost;
+                return -EILSEQ;
+            }
+            if (upload)
+                r->gr.uploaded += PG;
+            else
+                r->gr.verified += PG;
+        }
     }
     writel(selector, bar + GCL_WINDOW);
     if (readl(bar + GCL_WINDOW) != selector || readl(bar) != r->boot0)
@@ -1863,7 +1900,7 @@ static int gcl_gr_group(struct gcl_port *port, void __iomem *userd, u32 selector
         if (gcl_gr_signal(r, lane))
             return -ESTALE;
 
-    if (gr_vram && (r->step != GCL_CHAIN || !seq)) {
+    if (gr_vram && (!gcl_is_chain(r->step) || !seq)) {
         rc = gcl_gr_transfer(port, selector, true);
         if (rc)
             return rc;
@@ -1909,7 +1946,7 @@ static int gcl_gr_group(struct gcl_port *port, void __iomem *userd, u32 selector
                 return -ETIMEDOUT;
             if (readl(userd + GCL_GP_PUT) != next || readl(bar + GCL_WINDOW) != selector)
                 return -ESTALE;
-            if (gr_vram && (r->step != GCL_CHAIN || seq + count == jobs)) {
+            if (gr_vram && (!gcl_is_chain(r->step) || seq + count == jobs)) {
                 rc = gcl_gr_transfer(port, selector, false);
                 if (rc)
                     return rc;
@@ -1920,7 +1957,7 @@ static int gcl_gr_group(struct gcl_port *port, void __iomem *userd, u32 selector
                         seq, gcl_gr_image(port, 3), rc);
                 return rc;
             }
-            if (r->step == GCL_CHAIN) {
+            if (gcl_is_chain(r->step)) {
                 if (seq + count == jobs) {
                     r->gr.src_crc = gcl_chain_crc(r->image + 8 * PG);
                     r->gr.digest = gcl_chain_crc(r->image + 9 * PG);
@@ -1937,8 +1974,8 @@ static int gcl_gr_group(struct gcl_port *port, void __iomem *userd, u32 selector
                 r->gr.minimum = ns;
             r->gr.maximum = max(r->gr.maximum, ns);
             r->gr.elapsed += ns;
-            r->gr.checked += r->image_len;
-            if (r->step == GCL_CHAIN && seq + count < jobs)
+            r->gr.checked += r->image_len - (r->step == GCL_RESIDENT ? PG : 0);
+            if (gcl_is_chain(r->step) && seq + count < jobs)
                 r->gr.checked -= 2 * PG;
             for (lane = 0; lane < count; lane++)
                 r->gr.payload += p && !gcl_is_series(r->step) ? gcl_gr_words(seq + lane) : r->gr.words;
@@ -2438,6 +2475,8 @@ static int gcl_vm_verify(struct gcl_port *port)
         u32 release = jobs ? GCL_GR_TAG + gcl_gr_bias(run->step) + jobs - 1 : 0;
         expected = 17 + 8 * golden + 8 * compute;
         mapped = 9 + (prog || gcl_is_series(run->step)) + 6 * (depth - 1) + run->gr.mapped;
+        if (run->step == GCL_RESIDENT)
+            mapped += series_count - 1;
         if (!rc && (gcl_method_check(port) || run->method_bytes != t[16] || t[33] != PG ||
                     t[34] != PG || t[35] != 1 || t[36] != 1 || t[41] || t[42] ||
                     !run->gr.restored || run->gr.freed != golden + compute ||
@@ -2448,8 +2487,11 @@ static int gcl_vm_verify(struct gcl_port *port)
                     run->gr.wraps != jobs / GCL_RING_ENTRIES ||
                     (prog && (run->gr.payload != 129 || run->gr.digest != prog->digest)) ||
                     (p && (run->gr.payload != p->words || run->gr.digest != p->digest)) ||
-                    run->gr.checked != kicks * gcl_gr_bytes(run->step) -
-                        (run->step == GCL_CHAIN ? (kicks - 1) * 2 * PG : 0) || !!run->gr.elapsed != submit))
+                    (run->step == GCL_RESIDENT && (run->gr.uploaded != series_count * PG ||
+                     run->gr.verified != series_count * PG)) ||
+                    run->gr.checked != kicks * (gcl_gr_bytes(run->step) -
+                        (run->step == GCL_RESIDENT ? PG : 0)) -
+                        (gcl_is_chain(run->step) ? (kicks - 1) * 2 * PG : 0) || !!run->gr.elapsed != submit))
             rc = -EIO;
         dev_info(&port->p->dev, "GCL_GR_CONTEXT golden=%u compute=%u enabled=%u disabled=%u freed=%u restored=%u rc=%d\n",
                  !!run->gr.freed, run->gr.freed == 2, run->gr.enabled, run->gr.disabled,
@@ -2457,7 +2499,7 @@ static int gcl_vm_verify(struct gcl_port *port)
         dev_info(&port->p->dev, "GCL_GR_RUN words=%u put=%u get=%u release=%08x checked=%u elapsed_ns=%llu rc=%d\n",
                  run->gr.words, run->put, run->get, run->gr.release, run->gr.checked, run->gr.elapsed, rc);
         if (gcl_is_series(run->step)) {
-            if (run->step == GCL_CHAIN)
+            if (gcl_is_chain(run->step))
                 dev_info(&port->p->dev, "GCL_GR_CHAIN jobs=%u done=%u programs=%u kicks=%u wraps=%u words=%u min_ns=%llu max_ns=%llu total_ns=%llu src_crc32=%08x dst_crc32=%08x rc=%d\n",
                          jobs, run->gr.done, series_count, run->gr.kicks, run->gr.wraps, run->gr.payload,
                          run->gr.minimum, run->gr.maximum, run->gr.total, run->gr.src_crc, run->gr.digest, rc);
@@ -2468,6 +2510,9 @@ static int gcl_vm_verify(struct gcl_port *port)
             dev_info(&port->p->dev, "GCL_GR_TIMING vram=%u spin_us=%u prepare_ns=%llu submit_ns=%llu wait_ns=%llu check_ns=%llu polls=%llu sleeps=%llu rc=%d\n",
                      !!run->gr.data_pa, gr_spin_us, run->gr.prepare_ns, run->gr.submit_ns,
                      run->gr.wait_ns, run->gr.check_ns, run->gr.polls, run->gr.sleeps, rc);
+            if (run->step == GCL_RESIDENT)
+                dev_info(&port->p->dev, "GCL_GR_RESIDENT pages=%u uploaded=%u verified=%u rc=%d\n",
+                         series_count, run->gr.uploaded, run->gr.verified, rc);
         } else if (prog)
             dev_info(&port->p->dev, "GCL_GR_PROGRAM id=%u instructions=%u registers=23 text=2048 cb0=384 dst_crc32=%08x rc=%d\n",
                      prog->id, prog->instructions, run->gr.digest, rc);

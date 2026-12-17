@@ -50,6 +50,60 @@ fn data_pair_fits_outside_every_context_and_golden_page_at_all_base_offsets() {
 }
 
 #[test]
+fn ops_pages_fit_exactly_when_either_outer_gap_has_room_after_data() {
+    let mut large = RAW;
+    large[4] = 2 << 20;
+    for (raw, alignment, occupied) in [(RAW, 16, 146), (large, 512, 1106)] {
+        let total = (occupied + alignment - 1 + 261) * PAGE;
+        for offset in 0..alignment {
+            let pa = (1 << 32) + offset * PAGE;
+            let pd = pa + total - 261 * PAGE;
+            let first = pa + ((alignment - offset) % alignment) * PAGE;
+            let last = first + occupied * PAGE;
+            let pair = unsafe { gcl_gr_data_pa(pa, total, raw.as_ptr()) };
+            for count in 2..=8 {
+                let ops = unsafe { gcl_gr_ops_pa(pa, total, raw.as_ptr(), count) };
+                let len = u64::from(count) * PAGE;
+                let fits = |a| {
+                    a >= pa
+                        && a + len <= pd
+                        && (a + len <= first || a >= last)
+                        && (a + len <= pair || a >= pair + 2 * PAGE)
+                };
+                if ops == 0 {
+                    assert!(!(pa..pd).step_by(PAGE as usize).any(fits));
+                } else {
+                    assert!(ops.is_multiple_of(PAGE) && fits(ops));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn ops_reject_invalid_lease_count_and_snapshot() {
+    let total = (161 + 261) * PAGE;
+    let query = |pa, len, ptr, n| unsafe { gcl_gr_ops_pa(pa, len, ptr, n) };
+    for n in [0, 1, 9, u32::MAX] {
+        assert_eq!(query(PA, total, RAW.as_ptr(), n), 0);
+    }
+    for pa in [0, PA + 1, (1 << 37) - total + PAGE, u64::MAX] {
+        assert_eq!(query(pa, total, RAW.as_ptr(), 3), 0);
+    }
+    for len in [0, total - PAGE, total + PAGE, u64::MAX] {
+        assert_eq!(query(PA, len, RAW.as_ptr(), 3), 0);
+    }
+    for ptr in [
+        core::ptr::null(),
+        RAW.as_ptr().cast::<u8>().wrapping_add(1).cast(),
+        core::ptr::without_provenance(usize::MAX - 3),
+    ] {
+        assert_eq!(query(PA, total, ptr, 3), 0);
+    }
+    assert_eq!(query(PA, total, [0; 8].as_ptr(), 3), 0);
+}
+
+#[test]
 fn data_pair_rejects_bad_geometry_and_truncated_or_oversized_reservations() {
     let total = (161 + 261) * PAGE;
     let max = (1 << 37) - total;

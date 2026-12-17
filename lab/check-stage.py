@@ -22,6 +22,7 @@ Steps 49..51 execute one of three fixed bytecode programs via the SM86 interpret
 Step 52 checks a seven-instruction client program using the same interpreter.
 Step 53 rotates three bytecode programs over 519 submissions on one channel.
 Step 54 chains their results between two resident VRAM pages and reads both back once.
+Step 55 also keeps the three bytecode pages in VRAM for the whole chain.
 """
 import argparse
 import hashlib
@@ -61,7 +62,7 @@ OP_TAGS = tuple(dict.fromkeys(tuple(tag for _, tag in CE_EVENTS) + GR_EVENTS +
                                "GCL_GR_CHAIN")
                               + VM_EVENTS))
 OP_RECORD = re.compile(r"\b(?:GCL_(?:CE|GR)_\w+|" + "|".join(OP_TAGS) + r")\b")
-GR_JOBS = {42: 2, 43: 16, 44: 519, 45: 2, 46: 16, 47: 519, 48: 519, 53: 519, 54: 519}
+GR_JOBS = {42: 2, 43: 16, 44: 519, 45: 2, 46: 16, 47: 519, 48: 519, 53: 519, 54: 519, 55: 519}
 GR_BATCH_DEPTH = {45: 2, 46: 4, 47: 8, 48: 7}
 GR_LENGTHS = (1, 127, 128, 129, 1023, 1024, 65, 257)
 # CRC32 of all 4 KiB DST pages in submission order, including inactive tails.
@@ -71,8 +72,9 @@ GR_PROGRAMS = {49: (0, 1, "5a5aac70"), 50: (1, 8, "38477020"),
                51: (2, 256, "b0b86072"), 52: (3, 7, "72eadef3")}
 # Step -> (programs, words per launch, destination CRC32). The chain reports
 # final A and B pages, while step 53 covers all destination pages in sequence.
-GR_CLIENT_SERIES = {53: (3, 129, "2221315e"), 54: (3, 129, "de7689c5")}
-GR_CHAIN_SRC = {54: "549fde87"}
+GR_CLIENT_SERIES = {53: (3, 129, "2221315e"), 54: (3, 129, "de7689c5"),
+                    55: (3, 129, "de7689c5")}
+GR_CHAIN_SRC = {54: "549fde87", 55: "549fde87"}
 # GCL_GR_RUN reports the last command length, not the combined payload.
 GR_WORDS = {33: 0, 34: 0, 35: 0, 36: 1, 37: 127, 38: 128, 39: 129, 40: 1023, 41: 1024,
             **{step: 129 for step in GR_PROGRAMS},
@@ -196,7 +198,7 @@ def engine_report(row, addr, report):
     channels, _, rom, falcon = report
     require(channels and falcon, f"{addr} engine run without channels or Falcon images")
     _, _, stride = falcon
-    step = int(field(row, "step", "[1-9]|[1-4][0-9]|5[0-4]"))
+    step = int(field(row, "step", "[1-9]|[1-4][0-9]|5[0-5]"))
     frts = int(step >= 3)
     imem = int(field(rom, "imem", r"\d+"))
     sizes = [("gsp_imem", imem), ("gsp_dmem", stride - imem)]
@@ -423,6 +425,13 @@ def validate_gr(rows, step):
         # A and B stay on the GPU between submissions. Only the final kick
         # includes their two complete pages in the host verification count.
         checked -= (kicks - 1) * 2 * 4096
+    if step == 55:
+        # Count resident OPS separately, once per program rather than per kick.
+        checked -= kicks * 4096
+        extra_pages += 2
+        require(one(rows, "GCL_GR_RESIDENT ", "") ==
+                "GCL_GR_RESIDENT pages=3 uploaded=12288 verified=12288 rc=0",
+                "wrong resident bytecode page count or readback")
     elapsed = int(field(run, "elapsed_ns", "0|[1-9][0-9]{0,9}"))
     require((0 < elapsed <= 2_000_000_000 if jobs else elapsed == 0) and
             run == (f"GCL_GR_RUN words={words} put={cursor} get={cursor} "
@@ -454,6 +463,8 @@ def validate_cycle(kernel, addr, step, stride, first, vga):
         expected.append(gr_stream_tag(step))
         if step in GR_CHAIN_SRC or (step == 53 and "GCL_GR_TIMING " in kernel):
             expected.append("GCL_GR_TIMING")
+        if step == 55:
+            expected.append("GCL_GR_RESIDENT")
     elif step in GR_PROGRAMS:
         expected.append("GCL_GR_PROGRAM")
     if step >= 6:
@@ -758,7 +769,7 @@ def self_test(service, kernel, digest):
             cases.append((service.replace(row, bad, 1), kernel.replace(row, bad, 1)))
     op_tags = tuple(tag + " " for tag in OP_TAGS)
     if "GCL_GR_CHAIN " in kernel:
-        op_tags += ("GCL_GR_TIMING ",)
+        op_tags += ("GCL_GR_TIMING ", "GCL_GR_RESIDENT ")
     for tag in ("GCL_LIVE ", "GCL_STOP ", "GCL_LOAD ", "GCL_MMU ", "GCL_FLUSH ", "GCL_SEQ_END ") + op_tags:
         for line in kernel.splitlines():
             if tag not in line:
@@ -799,7 +810,7 @@ def add_mode_args(parser):
              "gr-one", "gr-127", "gr-128", "gr-129", "gr-1023", "gr-1024",
              "gr-reuse", "gr-stream", "gr-wrap", "gr-pair", "gr-batch", "gr-batch-wrap", "gr-cross",
              "gr-program-one", "gr-program-mix", "gr-program-full", "gr-client", "gr-series",
-             "gr-chain")
+             "gr-chain", "gr-resident")
     for step, name in enumerate(names, 3):
         modes.add_argument("--" + name, dest="step", action="store_const", const=step)
 

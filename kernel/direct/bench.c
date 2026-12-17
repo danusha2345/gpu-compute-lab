@@ -222,11 +222,11 @@ static int measure(struct lane *lanes, enum operation op, const struct sweep *s)
 	struct gcl_gpu *g = lanes[0].gpu;
 	struct gcl_gpu *other = op == LOCAL ? g : lanes[1].gpu;
 	struct device *d = &g->pci->dev;
-	/* During preparation only, keep the remote CE busy on private VRAM.
+	/* During preparation only, run the reverse transfer in disjoint windows.
 	 * Drain both channels, then time exactly one for PUSH and PULL. */
-	static const struct sweep local = { SZ_1M, 64, SZ_1M };
+	static const struct sweep probe = { SZ_1M, 64, SZ_1M };
 	bool assist = op == PUSH || op == PULL;
-	const struct sweep *work[] = { s, assist ? &local : s };
+	const struct sweep *work[] = { s, assist ? &probe : s };
 	u32 allocated = op == LOCAL ? 1 : 2;
 	u32 n = allocated, i, run = 0, gen, width, rgen, rwidth;
 	u64 t0, elapsed, begin;
@@ -235,8 +235,7 @@ static int measure(struct lane *lanes, enum operation op, const struct sweep *s)
 
 	ret = setup(&lanes[0], other, op, s);
 	if (!ret && n == 2)
-		ret = setup(&lanes[1], assist ? other : g,
-			    assist ? LOCAL : op, work[1]);
+		ret = setup(&lanes[1], g, op, work[1]);
 	begin = ktime_get_ns();
 	for (run = 0; sample < TRIALS && !ret; run++) {
 		for (i = 0; i < n; i++) {
@@ -273,7 +272,7 @@ static int measure(struct lane *lanes, enum operation op, const struct sweep *s)
 				if (assist)
 					n = 1;
 				dev_info(d, "GCL PREP op=%s bytes=%u rounds=%u ns=%llu assist=%u gen=%u width=%u remote_gen=%u remote_width=%u\n",
-					 names[op], s->bytes, warm, dt, assist, gen, width, rgen, rwidth);
+					 names[op], s->bytes, warm, dt, assist ? 2 : 0, gen, width, rgen, rwidth);
 			} else if (run + 1 >= WARM_LIMIT) {
 				ret = -ETIMEDOUT;
 				goto done;
@@ -301,7 +300,7 @@ done:
 	if (!ret)
 		dev_info(d, "GCL VERIFIED op=%s provider=%s bytes=%u checked=%lu helper=%lu warm=%u revoked=%d rc=0\n",
 			 names[op], pci_name(other->pci), s->bytes, (op == DUPLEX ? 4 : 2) * (s->extent + 2 * PAGE_SIZE),
-			 assist ? 2 * (local.extent + 2 * PAGE_SIZE) : 0UL, warm, op != LOCAL);
+			 assist ? 2 * (probe.extent + 2 * PAGE_SIZE) : 0UL, warm, op != LOCAL);
 	return ret;
 }
 

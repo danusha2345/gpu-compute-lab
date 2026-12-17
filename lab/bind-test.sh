@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# Offline test host only. Run as a transient systemd service so SSH loss
+# cannot strand a card. Requires an idle NVIDIA stack and an independent fb.
+# No PCI reset, driver_override, forced unload or persistent configuration.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+die() { echo "STOP: $*" >&2; exit 1; }
+[[ $EUID == 0 && $# -ge 3 && $# -le 5 && $1 == --idle-greeter ]] || die 'expected --idle-greeter BDF SHA256 [--boot-id [PEER]]'
+bdf=$2
+hash=$3
+peer=
+targets=("$bdf")
+address_re='^[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]$'
+[[ $bdf =~ $address_re && $hash =~ ^[0-9a-f]{64}$ ]] || die 'invalid target'
+read_id=0
+if [[ $# -ge 4 ]]; then
+    [[ $4 == --boot-id ]] || die 'unknown mode'
+    read_id=1
+fi
+if [[ $# == 5 ]]; then
+    peer=$5
+    [[ $peer =~ $address_re && $peer != "$bdf" ]] || die 'expected a distinct peer PCI address'
+    targets+=("$peer")
+fi
+cd "$(dirname "$0")/.."
+ko=target/native/gcl_pci.ko
+pci=/sys/bus/pci/devices
+nv=/sys/bus/pci/drivers/nvidia
+owner() {
+    local link
+    if [[ -L $1/driver ]] && link=$(readlink "$1/driver"); then
+        echo "${link##*/}"
+    elif [[ -d $1 && ! -L $1/driver && ! -e $1/driver ]]; then
+        echo none
+    else
+        echo unknown
+    fi
+}
+verify_module() {
+    [[ ! -e /sys/module/gcl_pci && $(modinfo -F name "$ko") == gcl_pci &&
+       $(modinfo -F vermagic "$ko") == "$(uname -r) "* ]] || die 'module state'
+    echo "$hash  $ko" | sha256sum --check --status - || die 'module changed'
+    if [[ -n $peer ]]; then
+        grep -q '^peer_bdf:' <<<"$(modinfo -F parm "$ko")" || die 'peer mode unavailable'
+    fi
+}
+verify_module
+verify_target() {
+    local addr=$1 dev=$pci/$1
+    [[ $(owner "$dev") == nvidia && $nv/$addr -ef $dev && $(<"$dev/vendor") == 0x10de &&
+       $(<"$dev/boot_vga") == 0 && $(<"$dev/driver_override") == '(null)' ]] || die "not a secondary NVIDIA device: $addr"
+    [[ -L $dev/iommu_group && -e $nv/bind && -e $nv/unbind ]] || die "missing PCI prerequisites: $addr"
+}
+declare -A bars=()
+for addr in "${targets[@]}"; do
+    verify_target "$addr"
+    bars[$addr]=$(<"$pci/$addr/resource")
+    [[ -n ${bars[$addr]} ]] || die "missing BAR snapshot: $addr"
+done
+[[ $(cat /sys/class/graphics/fb*/name) == astdrmfb ]] || die 'expected independent ASPEED framebuffer'
+seat=$(loginctl show-seat seat0 -p Sessions --value)
+[[ $seat =~ ^[a-zA-Z0-9]+$ && $(loginctl show-session "$seat" -p Class --value) == greeter ]] || die 'seat is not at the login screen'
+active=$(systemctl is-active gdm.service)
+[[ $active == active ]] || die 'GDM not active'
+persist=no
+if systemctl is-active --quiet nvidia-persistenced; then persist=yes; fi
+neighbors=()
+declare -A sampled=()
+for gpu in "$nv"/????:??:??.?; do
+    [[ -L $gpu ]] || die 'missing NVIDIA device'
+    addr=${gpu##*/}
+    [[ $addr == "$bdf" || $addr == "$peer" ]] || neighbors+=("$pci/$addr")
+    sample=$(nvidia-smi --id="${gpu##*/}" --format=csv,noheader,nounits --query-gpu=display_active,utilization.gpu,utilization.encoder,utilization.decoder,encoder.stats.sessionCount,memory.used)
+    [[ $sample =~ ^Disabled,\ 0,\ 0,\ 0,\ 0,\ ([0-9]+)$ && ${BASH_REMATCH[1]} -le 32 ]] || die "busy: $sample"
+    jobs=$(nvidia-smi --id="${gpu##*/}" --format=csv,noheader,nounits --query-compute-apps=pid)
+    [[ -z $jobs ]] || die 'compute clients active'
+    sampled[$addr]=yes
+done
+for addr in "${targets[@]}"; do
+    [[ ${sampled[$addr]:-no} == yes ]] || die "target not sampled: $addr"
+done
+loaded=no
+removed=()
+released=()
+restore() {
+    local rc=$? m addr dev neighbor
+    trap - EXIT
+    trap '' INT TERM
+    set +e
+    if [[ $loaded == yes ]]; then rmmod gcl_pci || rc=1; fi
+    # A failed unbind can still have released the device. Only retry our
+    # own attempted targets and never detach another driver's device.
+    for addr in "${released[@]}"; do
+        case $(owner "$pci/$addr") in
+            none) printf '%s' "$addr" > "$nv/bind" || rc=1 ;;
+            nvidia) ;;
+            *) rc=1 ;;
+        esac
+    done
+    for m in "${removed[@]}"; do modprobe "$m" || rc=1; done
+    if [[ $persist == yes ]]; then systemctl start nvidia-persistenced || rc=1; fi
+    systemctl start gdm.service || rc=1
+    for neighbor in "${neighbors[@]}"; do [[ $(owner "$neighbor") == nvidia ]] || rc=1; done
+    for addr in "${targets[@]}"; do
+        dev=$pci/$addr
+        [[ $(owner "$dev") == nvidia && ! -e /sys/module/gcl_pci &&
+           $(<"$dev/resource") == "${bars[$addr]}" && ! -e $dev/gcl_info && ! -e $dev/gcl_firmware ]] || rc=1
+    done
+    for addr in "${targets[@]}"; do
+        echo "RESTORE pci=$addr owner=$(owner "$pci/$addr") gdm=$(systemctl is-active gdm) rc=$rc"
+    done
+    exit "$rc"
+}
+trap restore EXIT
+trap 'exit 130' INT TERM
+for addr in "${targets[@]}"; do echo "BEGIN pci=$addr kernel=$(uname -r) other_devices=${#neighbors[@]}"; done
+systemctl stop gdm.service
+if [[ $persist == yes ]]; then systemctl stop nvidia-persistenced; fi
+udevadm settle --timeout=10
+for m in nvidia_drm nvidia_modeset nvidia_uvm; do
+    [[ -d /sys/module/$m ]] || continue
+    [[ $(</sys/module/"$m"/refcnt) == 0 ]] || die "$m still in use"
+    modinfo "$m" >/dev/null
+    rmmod "$m"
+    removed=("$m" "${removed[@]}")
+done
+[[ $(</sys/module/nvidia/refcnt) == 0 ]] || die 'NVIDIA still in use'
+verify_module
+for addr in "${targets[@]}"; do verify_target "$addr"; done
+for addr in "${targets[@]}"; do
+    [[ $(owner "$pci/$addr") == nvidia && $(</sys/module/nvidia/refcnt) == 0 ]] || die "NVIDIA no longer available: $addr"
+    released+=("$addr")
+    printf '%s' "$addr" > "$nv/unbind"
+    [[ $(owner "$pci/$addr") == none ]] || die "not released: $addr"
+done
+for addr in "${targets[@]}"; do [[ $(owner "$pci/$addr") == none ]] || die "target reclaimed: $addr"; done
+# Defer trapped signals until a successful insertion has been registered.
+interrupted=0
+trap 'interrupted=1' INT TERM
+if [[ -n $peer ]]; then
+    insmod "$ko" bdf="$bdf" boot_id=1 peer_bdf="$peer"
+else
+    insmod "$ko" bdf="$bdf" boot_id="$read_id"
+fi
+loaded=yes
+trap 'exit 130' INT TERM
+(( ! interrupted )) || exit 130
+for neighbor in "${neighbors[@]}"; do [[ $(owner "$neighbor") == nvidia ]] || die 'unselected device changed'; done
+for addr in "${targets[@]}"; do
+    dev=$pci/$addr
+    [[ $(owner "$dev") == gcl_pci && ! -e $dev/gcl_test ]] || die "wrong profile: $addr"
+    info=$(cat "$dev/gcl_info")
+    echo "$info"
+    [[ $info == *"bdf=$addr "* && $info == *' profile=2 '* && $info == *' compute=0' ]] || die 'PCI diagnostic failed'
+    if (( read_id )); then
+        [[ $info == "$(cat "$dev/gcl_info")" && -f $dev/gcl_firmware ]] || die 'no stable GA10x snapshot'
+        grep -Eq '^boot0=0x[0-9a-f]{8} chipset=0x17[23467] revision=0x[0-9a-f]{2} match=ga10[23467] reads=1 writes=0 compute=0$' <<<"$info"
+        if grep -Fq 'gcl_boot_id' /proc/iomem; then die 'BAR0 still held after read'; fi
+    fi
+    if [[ -f $dev/gcl_firmware ]]; then
+        fw=$(cat "$dev/gcl_firmware")
+        echo "$fw"
+        grep -Fxq 'reference_sha256_mask=0xf reference_match=1' <<<"$fw"
+        grep -Eq '^mode=diagnostic start_authorized=0 .* owner_gcl=1 boot_display=secondary iommu_group=[0-9]+$' <<<"$fw"
+        grep -Eq ' headers_mask=0xf blockers=0x7f80$' <<<"$fw"
+        grep -Fxq 'headers_ok=1 authenticated=0 started=0 compute=0' <<<"$fw"
+    fi
+done
+if [[ -n $peer ]]; then
+    report=/sys/module/gcl_pci/parameters/report
+    snapshot=$(cat "$report")
+    again=$(cat "$report")
+    [[ $snapshot == "$again" ]] || die 'unstable peer report'
+    printf '%s\n' "$snapshot"
+    mapfile -t lines <<<"$snapshot"
+    [[ ${#lines[@]} == 3 && ${lines[0]} == "mode=peer_owned bdf=$bdf peer_bdf=$peer binding_changed=1 mmio=2 dma=0 compute=0" ]] || die 'invalid peer report'
+    forward=0
+    reverse=0
+    for route in "${lines[@]:1}"; do
+        [[ $route == *' transfer=NOT_RUN' && ${route% transfer=NOT_RUN} != *' transfer='* ]] || die 'unexpected transfer'
+        case $route in
+            "route requester=$bdf provider=$peer "*) forward=1 ;;
+            "route requester=$peer provider=$bdf "*) reverse=1 ;;
+            *) die 'unexpected peer route' ;;
+        esac
+    done
+    (( forward && reverse )) || die 'missing peer direction'
+fi
+for addr in "${targets[@]}"; do
+    echo "PASS bound pci=$addr owner=gcl_pci others_unchanged=${#neighbors[@]} compute=0"
+done

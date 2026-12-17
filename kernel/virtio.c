@@ -23,8 +23,16 @@
 #include <linux/virtio.h>
 #include <linux/virtio_config.h>
 #include <linux/virtio_ids.h>
+#include <linux/vmalloc.h>
 #include <linux/workqueue.h>
 #include <uapi/linux/virtio_gpu.h>
+#include "gcl_ffi.h"
+
+/* Use the public allocator even where vzalloc is a profiling macro. */
+void *gcl_vzalloc(size_t bytes)
+{
+    return vzalloc(bytes);
+}
 
 #define GCL_DEPTH 8
 #define GCL_APP_HEADER 64
@@ -1295,8 +1303,15 @@ static void gcl_vq_release(struct virtio_device *vdev)
 
 static int gcl_vq_probe(struct virtio_device *vdev)
 {
+#ifdef GCL_HAS_VIRTQUEUE_INFO
+    struct virtqueue_info info[] = {
+        { .name = "control" },
+        { .name = "cursor" },
+    };
+#else
     static const char * const names[] = { "control", "cursor" };
     vq_callback_t *callbacks[] = { NULL, NULL };
+#endif
     struct virtqueue *vqs[2];
     struct pci_dev *pdev;
     struct gcl_vq *q;
@@ -1348,7 +1363,11 @@ static int gcl_vq_probe(struct virtio_device *vdev)
         }
         memset(page_address(q->pool[i]), 0x31 + i, PAGE_SIZE);
     }
+#ifdef GCL_HAS_VIRTQUEUE_INFO
+    rc = virtio_find_vqs(vdev, ARRAY_SIZE(vqs), vqs, info, NULL);
+#else
     rc = virtio_find_vqs(vdev, ARRAY_SIZE(vqs), vqs, callbacks, names, NULL);
+#endif
     if (rc)
         goto fail;
     q->control = vqs[0];

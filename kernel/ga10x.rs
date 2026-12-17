@@ -7,6 +7,34 @@
 mod boot;
 #[path = "ga10x_start.rs"]
 mod start;
+pub use start::{Board, Snapshot, gcl_ga10x_blockers};
+
+// Decode the reference manifest at compile time. The Linux bridge and
+// userspace inspection tool consume the same bytes and ordering.
+const fn digest(hex: &[u8; 64]) -> [u8; 32] {
+    const fn nibble(c: u8) -> u8 {
+        match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            _ => panic!("invalid reference digest"),
+        }
+    }
+    let mut result = [0; 32];
+    let mut i = 0;
+    while i < 32 {
+        result[i] = nibble(hex[2 * i]) << 4 | nibble(hex[2 * i + 1]);
+        i += 1;
+    }
+    result
+}
+
+#[unsafe(no_mangle)]
+pub static gcl_ga10x_sha256: [[u8; 32]; 4] = [
+    digest(b"e30231ec0d317021770e16c81ae2c0553f728d0344248827582f78132c9447d4"),
+    digest(b"3ab46bf4c70d72e8fc89d98e6bdc9b83a61954a586629d26b8b5653a620237e0"),
+    digest(b"09240c83595856a0fe70d2ab3ec7325455cd8adfc48ec7b47f6fced1e5431beb"),
+    digest(b"076d2a0675131ad8a8de215c611ce4271289adcc03e2cf39995f9b29079e2136"),
+];
 
 const MISSING: u32 = 1;
 const UNSUPPORTED: u32 = 2;
@@ -65,10 +93,27 @@ pub extern "C" fn gcl_ga10x_chip(vendor: u16, device: u16, class: u32) -> u32 {
     }
 }
 
+/// Nouveau nvkm/engine/device/base.c (Linux v6.14): PMC_BOOT_0[28:20].
+/// Never derive an MMIO offset from PCI IDs or user input. A zero return
+/// rejects both unsupported silicon and a disagreement with PCI discovery.
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_ga10x_boot_chip(pci_chip: u32, boot0: u32) -> u32 {
+    let chip = match (boot0 >> 20) & 0x1ff {
+        0x172 => 102,
+        0x173 => 103,
+        0x174 => 104,
+        0x176 => 106,
+        0x177 => 107,
+        _ => return 0,
+    };
+    if pci_chip == chip { chip } else { 0 }
+}
+
 const RM_BYTES: usize = 38_061_600;
 const LOAD_BYTES: usize = 59_768;
 const UNLOAD_BYTES: usize = 39_544;
 const BL_BYTES: usize = 20_588;
+pub const IMAGE_BYTES: [usize; 4] = [RM_BYTES, LOAD_BYTES, UNLOAD_BYTES, BL_BYTES];
 
 // No packed references, unchecked offset arithmetic or indexing. These
 // helpers also work when the firmware starts at an odd address.
@@ -253,12 +298,8 @@ pub unsafe extern "C" fn gcl_ga10x_fw(chip: u32, kind: u32, data: *const u8, len
     if !matches!(chip, 102 | 103 | 104 | 106 | 107) {
         return UNSUPPORTED;
     }
-    let size = match kind {
-        0 => RM_BYTES,
-        1 => LOAD_BYTES,
-        2 => UNLOAD_BYTES,
-        3 => BL_BYTES,
-        _ => return UNSUPPORTED,
+    let Some(&size) = IMAGE_BYTES.get(kind as usize) else {
+        return UNSUPPORTED;
     };
     if data.is_null() && len == 0 {
         return MISSING;
@@ -296,6 +337,26 @@ mod tests {
         for (n, x) in fields.iter().enumerate() {
             let offset = start + 4 * n;
             data[offset..offset + 4].copy_from_slice(&x.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn boot_register_must_agree_with_the_pci_family() {
+        for (code, chip) in [
+            (0x172, 102),
+            (0x173, 103),
+            (0x174, 104),
+            (0x176, 106),
+            (0x177, 107),
+        ] {
+            let boot = (code << 20) | 0x00a1;
+            assert_eq!(gcl_ga10x_boot_chip(chip, boot), chip);
+            assert_eq!(gcl_ga10x_boot_chip(chip, boot | 0x8000_0000), chip);
+            assert_eq!(gcl_ga10x_boot_chip(chip + 1, boot), 0);
+            assert_eq!(gcl_ga10x_boot_chip(0, boot), 0);
+        }
+        for raw in [0, u32::MAX, 0x1750_00a1, 0x0720_00a1] {
+            assert_eq!(gcl_ga10x_boot_chip(102, raw), 0);
         }
     }
 

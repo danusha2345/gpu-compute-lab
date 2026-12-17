@@ -381,6 +381,8 @@ fn preflight(image: &mut [u64]) -> Result<u32> {
 
 #[cfg(not(test))]
 unsafe extern "C" {
+    // Let the C headers expand the kernel's allocation accounting wrapper.
+    #[link_name = "gcl_vzalloc"]
     fn vzalloc(bytes: usize) -> *mut u8;
     fn vfree(p: *mut u8);
 }

@@ -14,6 +14,11 @@
 #include <linux/slab.h>
 #include <linux/sizes.h>
 #include <linux/uaccess.h>
+#include "gcl_ffi.h"
+
+#ifndef PCI_IRQ_INTX
+#define PCI_IRQ_INTX PCI_IRQ_LEGACY
+#endif
 
 #define BLOCK 4096
 #define GUARD 128
@@ -119,8 +124,6 @@ struct gcl_wpr_request {
     __le64 metadata[512];
 };
 extern size_t gcl_ga10x_radix(const u8 *, size_t, struct gcl_radix_workspace *, size_t, u64);
-extern int gcl_ga10x_reference(struct device *, const struct firmware **,
-                               const struct firmware **);
 extern u64 gcl_ga10x_wpr(const struct gcl_radix_workspace *, struct gcl_wpr_request *,
                          const u8 *, size_t);
 
@@ -894,7 +897,7 @@ static int edu_probe(struct pci_dev *p, const struct pci_device_id *id)
     d->rx.cpu = dma_alloc_coherent(&p->dev, ALLOC, &d->rx.dma, GFP_KERNEL);
     if (!d->rx.cpu)
         goto tx;
-    rc = pci_alloc_irq_vectors(p, 1, 1, PCI_IRQ_MSI | PCI_IRQ_LEGACY);
+    rc = pci_alloc_irq_vectors(p, 1, 1, PCI_IRQ_MSI | PCI_IRQ_INTX);
     if (rc < 0)
         goto rx;
     rc = request_irq(pci_irq_vector(p, 0), edu_irq, p->msi_enabled ? 0 : IRQF_SHARED,

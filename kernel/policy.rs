@@ -3,7 +3,7 @@
 
 mod bootstrap;
 mod edu;
-mod ga10x;
+pub mod ga10x;
 mod gpfifo;
 mod gsp;
 mod nv_mmu;

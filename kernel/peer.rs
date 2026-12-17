@@ -320,9 +320,80 @@ impl Pair {
     }
 }
 
+// PCI paths start at the function and end at its highest PCI ancestor.
+// The host bridge is implicit. Each entry is domain:bus:devfn packed in u32.
+// Count links up both branches, excluding their shared suffix. Equal distances
+// alone do not distinguish a switch from a path passing through the host.
+const SHARED: u32 = 1 << 16;
+
+fn path_distance(a: &[u32], b: &[u32]) -> u32 {
+    if a.is_empty() || b.is_empty() || a.len() > 256 || b.len() > 256 || a[0] == b[0] {
+        return 0;
+    }
+    let shared = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    if shared == a.len().min(b.len()) {
+        return 0; // A display endpoint cannot be its peer's bridge.
+    }
+    let distance = (a.len() + b.len() - 2 * shared) as u32;
+    distance | if shared != 0 { SHARED } else { 0 }
+}
+
+/// # Safety
+/// Both paths must point to initialized u32 arrays of the supplied lengths
+/// held by the PCI bridge for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_peer_path(a: *const u32, n: u32, b: *const u32, m: u32) -> u32 {
+    if a.is_null() || b.is_null() || !(1..=256).contains(&n) || !(1..=256).contains(&m) {
+        return 0;
+    }
+    unsafe {
+        path_distance(
+            core::slice::from_raw_parts(a, n as usize),
+            core::slice::from_raw_parts(b, m as usize),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Endpoint::*, Error::*, *};
+
+    #[test]
+    fn peer_paths_count_links_in_both_directions() {
+        for (a, b, expected) in [
+            (&[0x100, 9][..], &[0x2100, 0x2009][..], 4),
+            (&[0x100, 9], &[0x10100, 0x10009], 4),
+            (&[2], &[3], 2),
+            (&[2, 9], &[3, 9], SHARED | 2),
+            (&[1, 2, 3, 4], &[5, 6, 3, 4], SHARED | 4),
+            (&[1, 2, 3, 4], &[5, 4], SHARED | 4),
+        ] {
+            assert_eq!(path_distance(a, b), expected);
+            assert_eq!(path_distance(b, a), expected);
+            assert_eq!(
+                unsafe { gcl_peer_path(a.as_ptr(), a.len() as u32, b.as_ptr(), b.len() as u32) },
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn peer_path_rejects_self_missing_and_non_leaf() {
+        assert_eq!(path_distance(&[], &[1]), 0);
+        assert_eq!(path_distance(&[0, 1], &[0, 1]), 0);
+        assert_eq!(path_distance(&[1, 2], &[2]), 0);
+        assert_eq!(path_distance(&[7; 257], &[8]), 0);
+        let p = &[1u32];
+        assert_eq!(
+            unsafe { gcl_peer_path(core::ptr::null(), 1, p.as_ptr(), 1) },
+            0
+        );
+    }
 
     fn fixture() -> (Pair, Resource, Resource, Grant) {
         let mut p = Pair::new();

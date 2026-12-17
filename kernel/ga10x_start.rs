@@ -5,26 +5,26 @@ use super::gcl_ga10x_chip;
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Board {
-    bdf: u32, // domain:16, bus:8, devfn:8
-    class: u32,
-    revision: u32,
-    vendor: u16,
-    device: u16,
-    subvendor: u16,
-    subdevice: u16,
+pub struct Board {
+    pub bdf: u32, // domain:16, bus:8, devfn:8
+    pub class: u32,
+    pub revision: u32,
+    pub vendor: u16,
+    pub device: u16,
+    pub subvendor: u16,
+    pub subdevice: u16,
 }
 
 // Keep in sync with struct gcl_ga10x_snapshot in bridge.c.
 #[repr(C)]
 pub struct Snapshot {
-    board: Board,
-    profile: u32,
-    owner: u32,
-    display: u32, // 0 unknown, 1 primary, 2 secondary
-    bars: u32,
-    iommu_group: i32,
-    headers: u32,
+    pub board: Board,
+    pub profile: u32,
+    pub owner: u32,
+    pub display: u32, // 0 unknown, 1 primary, 2 secondary
+    pub bars: u32,
+    pub iommu_group: i32,
+    pub headers: u32,
 }
 const _: () = assert!(size_of::<Snapshot>() == 44);
 

@@ -23,8 +23,8 @@ static_assert(PAGE_SIZE == PG);
 static_assert(ALL_PAGES == 9495);
 static_assert(sizeof(struct gcl_wpr_request) == 32 + PG);
 extern u32 gcl_ga102_bounds(u32 mib, u32 fuse, u32 vga, u64 *out);
-extern int gcl_gsp_cold_prepare(u8 *, size_t, u64, u64, const u64 *, u8 *, size_t);
-extern int gcl_gsp_cold_check(u8 *, size_t, u64, u64, const u64 *, u8 *, size_t);
+extern int gcl_gsp_host_prefix(u8 *, size_t, u64, u64, const u64 *, u8 *, size_t,
+                               u64, u64, u32);
 extern int gcl_channel_stage(u8 *, size_t, u64, u64, u32, u32);
 extern int gcl_ga10x_link_channels(struct gcl_radix_workspace *, u64, u64, u64,
                                    const __le64 *, const u64 *, u32);
@@ -44,6 +44,7 @@ struct gcl_stage {
     u8 *channel[32];
     u64 channel_dma[32];
     u32 count;
+    u32 rv, wpr_lo, wpr_hi, frts, sb;
 };
 
 static int stopped(struct gcl_stage *s)
@@ -108,6 +109,18 @@ static int geometry(struct gcl_stage *s)
             rc = sample(s, 0x820c04, &fuse);
         if (!rc && !(fuse & 1))
             rc = sample(s, 0x625f04, &vga);
+        /* Snapshot the previous owner's state. These fields cannot establish
+         * readiness, acknowledge a launch, or prove PCI DMA quiescence. */
+        if (!rc)
+            rc = sample(s, 0x111388, &s->rv);
+        if (!rc)
+            rc = sample(s, 0x1fa824, &s->wpr_lo);
+        if (!rc)
+            rc = sample(s, 0x1fa828, &s->wpr_hi);
+        if (!rc)
+            rc = sample(s, 0x001438, &s->frts);
+        if (!rc)
+            rc = sample(s, 0x001454, &s->sb);
         pci_release_region(p, 0);
         if (rc)
             return rc;
@@ -182,10 +195,15 @@ static int assemble(struct gcl_stage *s)
     rc = gcl_gsp_init(s->lib, LIB_LEN, s->lib_dma, s->mask);
     if (rc)
         return rc;
-    rc = gcl_gsp_cold_prepare(s->lib, LIB_LEN, s->lib_dma, s->mask,
-                              s->params, s->tmp, TEMP_LEN);
+    /* A committed host prefix in private memory is not a GPU handoff. */
+    if (s->fixture == 9)
+        s->lib[0x73000 + 16] = 1;
+    rc = gcl_gsp_host_prefix(s->lib, LIB_LEN, s->lib_dma, s->mask,
+                             s->params, s->tmp, TEMP_LEN, req->fb, s->first, 1);
     if (rc)
         return rc;
+    if (s->fixture == 8)
+        s->lib[0x33000 + 16] = 1;
     if (s->fixture == 4)
         ((u8 *)s->cpu[RX_TOTAL - 1])[PG - 1] ^= 1;
     if (s->fixture == 5)
@@ -259,8 +277,8 @@ static int verify(struct gcl_stage *s)
         if (!(i % 128))
             cond_resched();
     }
-    rc = gcl_gsp_cold_check(s->lib, LIB_LEN, s->lib_dma, s->mask,
-                            s->params, s->tmp, TEMP_LEN);
+    rc = gcl_gsp_host_prefix(s->lib, LIB_LEN, s->lib_dma, s->mask,
+                             s->params, s->tmp, TEMP_LEN, s->req->fb, s->first, 0);
     return rc ? rc : stopped(s);
 }
 
@@ -388,6 +406,13 @@ ssize_t gcl_stage_show(struct gcl_stage *s, char *buf)
             s->req->fb, s->req->vga_start, modes[s->vga_mode], s->first,
             s->reads + !s->fixture, fls64(s->mask), s->pages, RX_TABLES, RX_IMAGE,
             GCL_STAGE_PAGES, GSP_PAGES);
+    if (rc > 0)
+        rc += sysfs_emit_at(buf, rc,
+            "host_put=2 host_rx=0 sec2_headers=2 init_done=0 config_reply=0\n");
+    if (rc > 0 && !s->fixture)
+        rc += sysfs_emit_at(buf, rc,
+            "prior_riscv=%u prior_wpr_lo_set=%u prior_wpr_hi_set=%u prior_frts=%u prior_sb=%u\n",
+            !!(s->rv & BIT(7)), !!s->wpr_lo, !!s->wpr_hi, s->frts >> 16, s->sb & 0xffff);
     if (rc > 0 && s->count)
         rc += sysfs_emit_at(buf, rc,
             "channels=%u channel_pages=%u channel_verified=1 gpfifo_put=0 root_installed=0\n",

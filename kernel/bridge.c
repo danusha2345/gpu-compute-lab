@@ -45,7 +45,7 @@ module_param(stage, bool, 0444);
 MODULE_PARM_DESC(stage, "Prepare a private GA102 R535 image on a stopped boot_id target");
 static unsigned int stage_test;
 module_param(stage_test, uint, 0444);
-MODULE_PARM_DESC(stage_test, "Isolated VGA only: 1 prepare, 2 allocation failure, 3 alias, 4 image, 5 LibOS, 6 PTE, 7 partial channels");
+MODULE_PARM_DESC(stage_test, "Isolated VGA only: 1 prepare, 2 allocation failure, 3 alias, 4 image, 5 LibOS, 6 PTE, 7 partial channels, 8 prefix corruption, 9 prefilled RX");
 static unsigned int stage_channels;
 module_param(stage_channels, uint, 0444);
 MODULE_PARM_DESC(stage_channels, "Prepare 1..32 independent unpublished SYS page trees and copy channel drafts per staged device");
@@ -155,6 +155,8 @@ static bool gcl_pinned_digest(unsigned int kind, const struct firmware *fw)
     return !memcmp(gcl_ga10x_sha256[kind], digest, sizeof(digest));
 }
 
+extern int gcl_ga102_sec2(u32 kind, const u8 *bytes, size_t len, u32 *out);
+
 /* Verify all four GA102 files, keeping the same immutable RM allocation
  * for the isolated transport or private cold preparation. */
 int gcl_ga10x_reference(struct device *dev, const struct firmware **image,
@@ -182,6 +184,14 @@ int gcl_ga10x_reference(struct device *dev, const struct firmware **image,
             rc = -EINVAL;
         else if (!gcl_pinned_digest(i, fw))
             rc = -EBADMSG;
+        else if (i == 1 || i == 2) {
+            u32 desc[4];
+
+            rc = gcl_ga102_sec2(i, fw->data, fw->size, desc);
+            if (!rc)
+                dev_info(dev, "GCL_SEC2 kind=%u imem=%u dmem=%u slots=%u signature_bytes=%u executed=0\n",
+                         i, desc[0], desc[1], desc[2], desc[3]);
+        }
         if (rc) {
             release_firmware(fw);
             release_firmware(*image);
@@ -757,7 +767,7 @@ static int __init gcl_init(void)
     if (stage_channels > 32 || (stage_channels && !stage && !stage_test) ||
         (stage_test >= 6 && !stage_channels))
         return -EINVAL;
-    if (stage_test && (stage_test > 7 || !lab || observe || boot_id ||
+    if (stage_test && (stage_test > 9 || !lab || observe || boot_id ||
                        bdf[0] || peer_bdf[0] || gcl_edu_peer_requested()))
         return -EINVAL;
     if (!lab && gcl_edu_peer_requested())

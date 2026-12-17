@@ -3,6 +3,7 @@
 
 mod bootstrap;
 mod edu;
+mod ga102_sec2;
 pub mod ga10x;
 mod gpfifo;
 mod gsp;

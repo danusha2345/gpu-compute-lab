@@ -2,10 +2,13 @@
 //! Pre-boot R535 requests are asynchronous. No other producer or firmware
 //! can own the queue until both messages and the platform snapshot agree.
 use super::{
-    BAD, CMD, MSG, PAGE, READ, Result, SIZE, Session, WRITE, libos, packet, registry,
-    startup::Loader, system,
+    BAD, CMD, MSG, PAGE, READ, Result, SIZE, Session, Transport, WRITE, libos, packet, registry,
+    system,
 };
 use registry::{Entry, Value};
+
+#[path = "gsp_host.rs"]
+mod host;
 
 pub(super) const SYSTEM: u32 = 72;
 pub(super) const REGISTRY: u32 = 73;
@@ -62,7 +65,7 @@ fn check_pair(first: &[u8; PAGE], second: &[u8; PAGE], params: system::System) -
 }
 
 impl Session {
-    fn empty_cmd(&mut self, io: &impl Loader) -> Result<()> {
+    fn empty_cmd(&mut self, io: &impl Transport) -> Result<()> {
         self.check_owner(io)?;
         self.host.check(io)?;
         if self.host.head != 0
@@ -77,9 +80,14 @@ impl Session {
         Ok(())
     }
 
-    pub(super) fn preload(&mut self, io: &mut impl Loader, scratch: &mut [u8]) -> Result<()> {
+    pub(super) fn preload<T: Transport>(
+        &mut self,
+        io: &mut T,
+        scratch: &mut [u8],
+        snapshot: impl Fn(&T) -> Result<Platform>,
+    ) -> Result<()> {
         self.empty_cmd(io)?;
-        let platform = io.platform()?;
+        let platform = snapshot(io)?;
         if platform.first_reserved == 0
             || platform.first_reserved >= platform.fb
             || !(platform.fb | platform.first_reserved).is_multiple_of(PAGE as u64)
@@ -89,7 +97,7 @@ impl Session {
         let (first, second) = encode_pair(scratch, platform.system)?;
         io.page(CMD + PAGE, first, true)?;
         io.page(CMD + 2 * PAGE, second, true)?;
-        if io.platform()? != platform {
+        if snapshot(io)? != platform {
             return Err(-116);
         }
         self.empty_cmd(io)?;
@@ -129,6 +137,10 @@ impl Draft {
     // SAFETY: See the two exported functions below. The check path never
     // creates a mutable reference to the image, even for the command slots.
     unsafe fn process(self, prepare: bool) -> Result<()> {
+        unsafe { self.process_with(prepare, None) }
+    }
+
+    unsafe fn process_with(self, prepare: bool, limits: Option<(u64, u64)>) -> Result<()> {
         let Self {
             mem,
             len,
@@ -161,8 +173,33 @@ impl Draft {
             max_user_va,
         };
         let work = unsafe { core::slice::from_raw_parts_mut(scratch, SCRATCH) };
+        if let Some((fb, first_reserved)) = limits {
+            if !mem.addr().is_multiple_of(4)
+                || !mask.wrapping_add(1).is_power_of_two()
+                || mask >= (1 << 47)
+            {
+                return Err(-22);
+            }
+            if prepare {
+                // All buffers below are CPU-private until the PCI owner performs
+                // the later DMA barrier and a separate hardware handoff.
+                let image = unsafe { core::slice::from_raw_parts_mut(mem, len) };
+                if !libos::verify(image, dma, mask) {
+                    return Err(BAD);
+                }
+                host::prime(
+                    image,
+                    work,
+                    Platform {
+                        system: sys,
+                        fb,
+                        first_reserved,
+                    },
+                )?;
+            }
+        }
         let (first, second) = encode_pair(work, sys)?;
-        if prepare {
+        if prepare && limits.is_none() {
             // Validate both requests before writing either one. Never repair
             // a partially staged image or reset a published queue.
             check_pair(first, second, sys)?;
@@ -178,7 +215,8 @@ impl Draft {
         // SAFETY: Any mutable borrow above ended. No device or other writer
         // can access the image during either call.
         let image = unsafe { core::slice::from_raw_parts(mem, len) };
-        let (a, b) = libos::cold_slots(image, dma, mask).ok_or(BAD)?;
+        let head = if limits.is_some() { 2 } else { 0 };
+        let (a, b) = libos::prefix_slots(image, dma, mask, head).ok_or(BAD)?;
         check_pair(a, b, sys)?;
         if image[REQUESTS] != work[..2 * PAGE] {
             return Err(BAD);

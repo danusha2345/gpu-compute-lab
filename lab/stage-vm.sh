@@ -39,7 +39,7 @@ v=/sys/bus/pci/devices/0000:00:02.0
 attr=$v/gcl_stage
 [ "$(busybox cat "$v/vendor")" = 0x1234 ] &&
     [ "$(busybox cat "$v/device")" = 0x1111 ] && [ ! -L "$v/driver" ] || fail vga
-for fault in 6 7 1; do
+for fault in 6 7 8 9 1; do
     busybox dmesg -c >/dev/null || fail clear
     busybox insmod /gcl_pci.ko lab=1 stage_test="$fault" stage_channels=3 || fail load
     case $fault in
@@ -48,11 +48,17 @@ for fault in 6 7 1; do
             [ "$report" = "$(busybox cat "$attr")" ] || fail reread
             echo "$report"
             for expected in 'source=fixture' 'pages=9495' 'verified=1 rpc_drafts=2' \
+                'host_put=2 host_rx=0 sec2_headers=2 init_done=0 config_reply=0' \
                 'bus_master=0 published=0 started=0 compute=0' \
                 'channels=3 channel_pages=33 channel_verified=1 gpfifo_put=0 root_installed=0'; do
                 echo "$report" | busybox grep -Fq "$expected" || fail verify
             done
             freed='channels=3 freed=33' ;;
+        8|9)
+            [ ! -e "$attr" ] && [ ! -L "$v/driver" ] || fail corruption
+            if [ "$fault" = 8 ]; then phase=verify; freed='channels=3 freed=33'
+            else phase=assemble; freed=; fi
+            busybox dmesg | busybox grep -F "GCL_STAGE_FAIL phase=$phase rc=-74" || fail prefix ;;
         6)
             [ ! -e "$attr" ] && [ ! -L "$v/driver" ] || fail corrupt
             busybox dmesg | busybox grep -F 'GCL_STAGE_FAIL phase=verify rc=-84' || fail pte
@@ -64,7 +70,10 @@ for fault in 6 7 1; do
     esac
     busybox rmmod gcl_pci || fail unload
     [ ! -L "$v/driver" ] && [ ! -e "$attr" ] && [ ! -d /sys/module/gcl_pci ] || fail restore
-    busybox dmesg | busybox grep -F "GCL_CHANNEL_RELEASE $freed" || fail channels
+    if [ -n "$freed" ]; then
+        busybox dmesg | busybox grep -F "GCL_CHANNEL_RELEASE $freed" || fail channels
+    elif busybox dmesg | busybox grep -q GCL_CHANNEL_RELEASE; then fail unexpected_channels
+    fi
     busybox dmesg | busybox grep -F 'GCL_STAGE_RELEASE pages=9495 freed=9495' || fail pages
     echo "GCL_STAGE_VM_PASS mode=$fault"
 done
@@ -80,5 +89,5 @@ timeout 120s "$qemu" "${opts[@]}" -nodefaults -no-user-config -no-reboot \
     -machine pc -accel tcg -cpu max -smp 2 -m 768M -display none -monitor none \
     -nic none -serial stdio -device VGA,addr=0x2 -kernel "$kernel" -initrd "$tmp/guest.gz" \
     -append 'console=ttyS0 quiet panic=-1 oops=panic' | tr -d '\r' | tee "$tmp/run.log"
-for mode in 6 7 1; do grep -Fxq "GCL_STAGE_VM_PASS mode=$mode" "$tmp/run.log"; done
+for mode in 6 7 8 9 1; do grep -Fxq "GCL_STAGE_VM_PASS mode=$mode" "$tmp/run.log"; done
 if grep -Eq 'GCL_STAGE_VM_FAIL|BUG:|WARNING:|Kernel panic|Oops:' "$tmp/run.log"; then exit 1; fi

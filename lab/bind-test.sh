@@ -83,6 +83,8 @@ verify_stage() {
         case $field in
             bdf=*|source=*|pages=*|tables=*|payload=*|boot=*|libos=*|verified=*|rpc_drafts=*|\
             bus_master=*|published=*|started=*|compute=*|mmio_reads=*|mmio_writes=*|\
+            host_put=*|host_rx=*|init_done=*|config_reply=*|sec2_headers=*|\
+            prior_riscv=*|prior_wpr_lo_set=*|prior_wpr_hi_set=*|prior_frts=*|prior_sb=*|\
             channels=*|channel_pages=*|channel_verified=*|gpfifo_put=*|root_installed=*)
                 key=${field%%=*}
                 [[ ! ${values[$key]+present} ]] || die "duplicate stage field $key: $addr"
@@ -96,7 +98,11 @@ verify_stage() {
        ${values[verified]:-} == 1 && ${values[rpc_drafts]:-} == 2 &&
        ${values[bus_master]:-} == 0 && ${values[published]:-} == 0 &&
        ${values[started]:-} == 0 && ${values[compute]:-} == 0 &&
-       ${values[mmio_reads]:-} =~ ^[34]$ ]] || die "invalid stage report: $addr"
+       ${values[host_put]:-} == 2 && ${values[host_rx]:-} == 0 &&
+       ${values[init_done]:-} == 0 && ${values[config_reply]:-} == 0 && ${values[sec2_headers]:-} == 2 &&
+       ${values[prior_riscv]:-} =~ ^[01]$ && ${values[prior_wpr_lo_set]:-} =~ ^[01]$ &&
+       ${values[prior_wpr_hi_set]:-} =~ ^[01]$ && ${values[prior_frts]:-} =~ ^[0-9]+$ &&
+       ${values[prior_sb]:-} =~ ^[0-9]+$ && ${values[mmio_reads]:-} =~ ^[89]$ ]] || die "invalid stage report: $addr"
     if (( channels )); then
         [[ ${values[channels]:-} == "$channels" && ${values[channel_pages]:-} == "$((11 * channels))" &&
            ${values[channel_verified]:-} == 1 && ${values[gpfifo_put]:-} == 0 &&
@@ -241,7 +247,7 @@ if [[ -n $peer ]]; then
     mapfile -t lines <<<"$snapshot"
     expected_mmio=2
     if (( stage )); then
-        (( stage_reads >= 6 && stage_reads <= 8 )) || die 'invalid total stage read count'
+        (( stage_reads >= 16 && stage_reads <= 18 )) || die 'invalid total stage read count'
         expected_mmio=$stage_reads
     fi
     [[ ${#lines[@]} == 3 && ${lines[0]} == "mode=peer_owned bdf=$bdf peer_bdf=$peer binding_changed=1 mmio=$expected_mmio dma=0 compute=0" ]] || die 'invalid peer report'

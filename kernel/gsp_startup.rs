@@ -127,7 +127,7 @@ impl Session {
         self.startup.owner = Some(io.owner());
         self.startup.epoch = epoch;
         self.startup.deadline = Some(deadline);
-        if let Err(code) = self.preload(io, scratch) {
+        if let Err(code) = self.preload(io, scratch, |io| io.platform()) {
             return self.host.stop(code);
         }
         if let Err(code) = io.launch(metadata as u32, (metadata >> 32) as u32) {

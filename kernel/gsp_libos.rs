@@ -131,7 +131,18 @@ impl Reader<'_> {
 /// The caller must validate their contents too. Header cursors stay at zero
 /// even for a staged draft. Never trust queue offsets from the image.
 pub(super) fn cold_slots(mem: &[u8], dma: u64, mask: u64) -> Option<(&[u8; PAGE], &[u8; PAGE])> {
-    if !valid(mem.len(), dma, mask) {
+    prefix_slots(mem, dma, mask, 0)
+}
+
+/// Check a CPU-owned image with either an unpublished draft or a complete
+/// two-command prefix. No acknowledgement or firmware-owned data allowed.
+pub(super) fn prefix_slots(
+    mem: &[u8],
+    dma: u64,
+    mask: u64,
+    head: u32,
+) -> Option<(&[u8; PAGE], &[u8; PAGE])> {
+    if !matches!(head, 0 | 2) || !valid(mem.len(), dma, mask) {
         return None;
     }
     let mut r = Reader(mem);
@@ -174,7 +185,7 @@ pub(super) fn cold_slots(mem: &[u8], dma: u64, mask: u64) -> Option<(&[u8; PAGE]
         }
     }
     r.zeros(4096 - 129 * 8)?;
-    for expected in [0, 0x40000, 4096, 63, 0, 1, 32, 4096, 0] {
+    for expected in [0, 0x40000, 4096, 63, head, 1, 32, 4096, 0] {
         if r.u32()? != expected {
             return None;
         }

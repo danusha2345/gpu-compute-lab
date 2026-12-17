@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Offline test host only. Run as a transient systemd service so SSH loss
 # cannot strand a card. Requires an idle NVIDIA stack and an independent fb.
-# No PCI reset, driver_override, forced unload or persistent configuration.
+# Optional GA102 Falcon action runs after all read-only snapshots, on bdf only.
 set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 die() { echo "STOP: $*" >&2; exit 1; }
-[[ $EUID == 0 && $# -ge 3 && $# -le 7 && $1 == --idle-greeter ]] || die 'expected --idle-greeter BDF SHA256 [--hardware|--hardware-rom] [(--boot-id | --stage | --channels N) [PEER]]'
+[[ $EUID == 0 && $# -ge 3 && $# -le 7 && $1 == --idle-greeter ]] || die 'expected --idle-greeter BDF SHA256 [--hardware|--hardware-rom|--limits|--reset-falcon|--frts] [(--boot-id | --stage | --channels N) [PEER]]'
 bdf=$2
 hash=$3
 peer=
@@ -18,6 +18,13 @@ channels=0
 shift 3
 hardware=0
 rom=0
+step=0
+case ${1:-} in
+    --limits) step=1 ;;
+    --reset-falcon) step=2 ;;
+    --frts) step=3 ;;
+esac
+if (( step )); then hardware=1; rom=1; shift; fi
 if [[ ${1:-} == --hardware-rom ]]; then hardware=1; rom=1; shift; fi
 if [[ ${1:-} == --hardware ]]; then hardware=1; shift; fi
 if (( $# )); then
@@ -45,6 +52,7 @@ cd "$(dirname "$0")/.."
 ko=target/native/gcl_pci.ko
 if (( hardware )); then
     (( stage )) || die 'hardware audit requires --stage or --channels'
+    (( !step || channels )) || die 'Falcon tests require --channels'
     ko=target/native/hardware/gcl_pci.ko
 fi
 standalone() {
@@ -181,6 +189,8 @@ if (( hardware )); then
     modinfo nvidia >/dev/null || die 'NVIDIA module unavailable for restore'
 fi
 loaded=no
+reset_saved=
+need_flr=no
 restore_base=no
 removed=()
 released=()
@@ -190,6 +200,14 @@ restore() {
     trap '' INT TERM
     set +e
     if [[ $loaded == yes ]]; then rmmod gcl_pci || rc=1; fi
+    if [[ -n $reset_saved ]]; then
+        dev=$pci/$bdf
+        if [[ $need_flr == yes && $(owner "$dev") == none && $(<"$dev/reset_method") == "$reset_saved" ]]; then
+            echo 1 > "$dev/reset" || rc=1
+            echo "RECOVERY pci=$bdf method=flr"
+        fi
+        [[ $(<"$dev/reset_method") == "$reset_saved" ]] || rc=1
+    fi
     if [[ $restore_base == yes && ! -d /sys/module/nvidia ]]; then
         modprobe nvidia || rc=1
         udevadm settle --timeout=10 || rc=1
@@ -211,9 +229,12 @@ restore() {
         dev=$pci/$addr
         [[ $(owner "$dev") == nvidia && ! -e /sys/module/gcl_pci &&
            $(<"$dev/resource") == "${bars[$addr]}" && ! -e $dev/gcl_info &&
-           ! -e $dev/gcl_firmware && ! -e $dev/gcl_stage ]] || rc=1
+           ! -e $dev/gcl_firmware && ! -e $dev/gcl_stage && ! -e $dev/gcl_falcon ]] || rc=1
     done
     for addr in "${targets[@]}"; do
+        if (( step )); then
+            [[ $(nvidia-smi --id="$addr" --query-gpu=gsp.mode.current --format=csv,noheader) == Enabled ]] || rc=1
+        fi
         echo "RESTORE pci=$addr owner=$(owner "$pci/$addr") gdm=$(systemctl is-active gdm) rc=$rc"
     done
     exit "$rc"
@@ -253,6 +274,7 @@ trap 'interrupted=1' INT TERM
 module_args=(bdf="$bdf" boot_id="$read_id")
 if (( stage )); then module_args+=(stage=1); fi
 if (( rom )); then module_args+=(stage_rom=1); fi
+if (( step )); then module_args+=(falcon_step="$step"); fi
 if (( channels )); then module_args+=(stage_channels="$channels"); fi
 if [[ -n $peer ]]; then module_args+=(peer_bdf="$peer"); fi
 insmod "$ko" "${module_args[@]}"
@@ -306,6 +328,24 @@ if [[ -n $peer ]]; then
         esac
     done
     (( forward && reverse )) || die 'missing peer direction'
+fi
+if (( step )); then
+    attr=$pci/$bdf/gcl_falcon
+    [[ -f $attr && $(owner "$pci/$bdf") == gcl_pci ]] || die 'no Falcon control'
+    if [[ -n $peer && -e $pci/$peer/gcl_falcon ]]; then die 'unexpected peer control'; fi
+    if (( step == 3 )); then
+        dev=$pci/$bdf
+        [[ -w $dev/reset && -r $dev/reset_method ]] || die 'no function reset'
+        reset_saved=$(<"$dev/reset_method")
+        [[ " $reset_saved " == " flr "* ]] || die 'FLR is not the first reset method'
+        need_flr=yes
+    fi
+    printf '%s' "$bdf" > "$attr" || die 'Falcon request failed'
+    need_flr=no
+    outcome=$(cat "$attr") || die 'missing Falcon result'
+    [[ $outcome == "$(cat "$attr")" && $outcome == "GCL_ENGINE bdf=$bdf step=$step "* &&
+       $outcome == *" bus_master=0 pending=0 riscv=0 rc=0" ]] || die 'unstable or incomplete Falcon result'
+    printf '%s\n' "$outcome"
 fi
 for addr in "${targets[@]}"; do
     echo "PASS bound pci=$addr owner=gcl_pci others_unchanged=${#neighbors[@]} compute=0"

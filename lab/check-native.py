@@ -16,7 +16,7 @@ PARTS = ("bridge.o", "stage.o", "virtio.o", "edu.o", "gcl_policy.o")
 HARDWARE_PARTS = ("bridge.o", "stage.o", "gcl_policy.o")
 CORE = {"gcl_ga10x_wpr", "gcl_ga10x_radix", "gcl_gsp_init", "gcl_ga10x_link"}
 HARDWARE = CORE | {"gcl_gsp_host_prefix", "gcl_ga102_sec2", "gcl_ga102_sec2_prepare",
-                   "gcl_ga102_sec2_verify", "gcl_fwsec_info", "gcl_fwsec_images"}
+                   "gcl_ga102_sec2_verify", "gcl_fwsec_info", "gcl_fwsec_images", "gcl_ga102_falcon"}
 LAB = CORE | {"gcl_gsp_lab", "gcl_boot_lab", "gcl_gsp_exchange", "gcl_quota_pick"}
 LAB_SYMBOL = re.compile(r"gcl_(?:gsp_lab|gsp_exchange|boot_lab|edu|virtio)|"
                         r"\b(?:virtio|virtqueue)_|__param_(?:stage_test|lab)\b")

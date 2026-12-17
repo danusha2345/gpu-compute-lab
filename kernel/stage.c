@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Unpublished GA102 cold image. DMA handles stay private throughout the
-// lifetime of the PCI binding. No bus mastering, engine start or doorbell.
+// Unpublished GA102 RM, channel and boot images. A separate, explicit
+// hardware-only operation can load one verified FRTS image into Falcon.
+#include <linux/delay.h>
+#include <linux/iommu.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/io.h>
@@ -51,6 +53,8 @@ struct gcl_stage {
     u8 *bios, *sec2[2], *fw_pair;
     u32 desc[2][8], meta[16], sec2_rev, fwsec_rev;
     size_t fw_bytes;
+    bool used;
+    char result[256];
 };
 
 static int stopped(struct gcl_stage *s)
@@ -431,6 +435,225 @@ static int verify(struct gcl_stage *s)
     return rc ? rc : stopped(s);
 }
 
+#ifdef GCL_HARDWARE
+/* Only this short-lived mapping reaches the Rust GA102 sequencer.
+ * The application cannot supply registers, images or addresses. */
+struct gcl_port {
+    struct pci_dev *p;
+    void __iomem *bar;
+    bool master, pending, bad;
+    unsigned int reads, writes;
+};
+extern int gcl_ga102_falcon(struct gcl_port *, u32, const u32 *, u64, u32, u32 *);
+u32 gcl_engine_read(struct gcl_port *, u32);
+void gcl_engine_write(struct gcl_port *, u32, u32);
+int gcl_engine_master(struct gcl_port *, bool);
+u64 gcl_engine_time(void);
+void gcl_engine_wait(u32);
+
+u32 gcl_engine_read(struct gcl_port *port, u32 reg)
+{
+    if (port->bad || (reg & 3) || (reg > 0x1668 && reg != 0x730108 && reg != 0xea828))
+        return U32_MAX;
+    port->reads++;
+    return readl(port->bar + 0x110000 + reg);
+}
+
+void gcl_engine_write(struct gcl_port *port, u32 reg, u32 value)
+{
+    if (port->bad)
+        return;
+    switch (reg) {
+    case 0x014: case 0x040: case 0x048: case 0x084: case 0x100:
+    case 0x104: case 0x10c: case 0x110: case 0x114: case 0x118:
+    case 0x11c: case 0x128: case 0x3c0: case 0x600: case 0x624:
+    case 0x1180: case 0x1198: case 0x119c: case 0x1210: case 0x1668:
+        port->writes++;
+        writel(value, port->bar + 0x110000 + reg);
+        return;
+    default:
+        port->bad = true;
+    }
+}
+
+u64 gcl_engine_time(void)
+{
+    return ktime_to_us(ktime_get());
+}
+
+void gcl_engine_wait(u32 us)
+{
+    if (us <= 10)
+        udelay(us);
+    else
+        usleep_range(us, us + 20);
+}
+
+int gcl_engine_master(struct gcl_port *port, bool on)
+{
+    u16 cmd;
+    struct pci_dev *p = port->p;
+
+    if (on) {
+        if (port->bad || port->master || pci_channel_offline(p))
+            return -EIO;
+        dma_wmb();
+        port->master = true;
+        pci_set_master(p);
+    } else {
+        pci_clear_master(p);
+    }
+    if (pci_read_config_word(p, PCI_COMMAND, &cmd) || cmd == 0xffff ||
+        !!(cmd & PCI_COMMAND_MASTER) != on)
+        return -EIO;
+    if (!on) {
+        port->master = false;
+        port->pending = !pci_wait_for_pending_transaction(p);
+        if (port->pending)
+            return -ETIMEDOUT;
+    }
+    return 0;
+}
+
+/* Invoked once on a named secondary card after verifying its complete
+ * private image. In step 3 only the FRTS copy receives a hardware address.
+ * SEC2, LibOS, WPR metadata and the SB image are never handed to the GPU. */
+int gcl_stage_engine(struct gcl_stage *s, u32 boot0, u32 step)
+{
+    struct pci_dev *p = s->pci;
+    struct gcl_port port = { .p = p };
+    u32 stats[12] = {}, rv = U32_MAX, frts = U32_MAX, hi = U32_MAX;
+    struct iommu_domain *domain;
+    dma_addr_t dma = 0;
+    void *copy = NULL;
+    size_t bytes = s->meta[10];
+    u32 lo = U32_MAX, clean = U32_MAX;
+    bool enabled = false;
+    int reset_rc = -ENODEV;
+    int rc = -EINVAL;
+
+    mutex_lock(&s->lock);
+    if (s->used || !s->rom_checked || step < 1 || step > 3 || s->fixture ||
+        s->wpr_hi || (s->rv & BIT(7)) || !bytes || bytes > SZ_1M ||
+        s->fw_bytes != bytes * 2 || pci_resource_len(p, 0) < SZ_16M)
+        goto out;
+    s->used = true;
+    rc = verify(s);
+    if (rc)
+        goto out;
+    if (step == 3) {
+        domain = iommu_get_domain_for_dev(&p->dev);
+        rc = -ENODEV;
+        if (!domain || !iommu_is_dma_domain(domain) || pcie_reset_flr(p, true))
+            goto out;
+        rc = pci_enable_device_mem(p);
+        if (rc)
+            goto out;
+        enabled = true;
+        rc = stopped(s);
+        if (rc)
+            goto out;
+        copy = dma_alloc_coherent(&p->dev, bytes, &dma, GFP_KERNEL);
+        rc = -ENOMEM;
+        if (!copy)
+            goto out;
+        memcpy(copy, s->fw_pair, bytes);
+        dma_wmb();
+        if (memcmp(copy, s->fw_pair, bytes)) {
+            rc = -EILSEQ;
+            goto out;
+        }
+    }
+    rc = pci_request_region(p, 0, "gcl_falcon");
+    if (rc)
+        goto out;
+    port.bar = pci_iomap_range(p, 0, 0, SZ_16M);
+    if (!port.bar) {
+        rc = -ENOMEM;
+        goto release;
+    }
+    rc = stopped(s);
+    if (!rc && readl(port.bar) != boot0)
+        rc = -ENODEV;
+    if (!rc)
+        rc = gcl_ga102_falcon(&port, boot0, s->meta, dma, step, stats);
+    if (port.master || port.pending)
+        rc = gcl_engine_master(&port, false) ?: (rc ?: -EIO);
+    if (!rc && (port.bad || port.master || port.pending))
+        rc = -EIO;
+    if (!rc)
+        rc = stopped(s);
+    if (!rc) {
+        rv = readl(port.bar + 0x111388);
+        frts = readl(port.bar + 0x1438) >> 16;
+        lo = readl(port.bar + 0x1fa824);
+        hi = readl(port.bar + 0x1fa828);
+        if ((rv & BIT(7)) || rv >> 20 == 0xbad ||
+            (step != 3 && hi) || (step == 3 &&
+            (frts || !stats[6] || stats[8] != 5 ||
+             ((u64)lo << 8) != le64_to_cpu(s->req->metadata[19]) ||
+             ((u64)hi << 8) + SZ_128K != le64_to_cpu(s->req->metadata[21]))))
+            rc = -EIO;
+    }
+    /* FRTS deliberately installs WPR2. Its limit is the last 128 KiB
+     * block, not zero. This isolated FWSEC test has no running GSP-RM
+     * to unload. Reset only this function, even on an execution error.
+     * The runner checks that FLR is first before arming this step. */
+    if (step == 3 && port.writes) {
+        reset_rc = pci_try_reset_function(p);
+        if (!reset_rc)
+            reset_rc = stopped(s);
+        if (!reset_rc && readl(port.bar) != boot0)
+            reset_rc = -ENODEV;
+        if (!reset_rc) {
+            clean = readl(port.bar + 0x1fa828);
+            rv = readl(port.bar + 0x111388);
+            if (clean || (rv & BIT(7)) || rv >> 20 == 0xbad)
+                reset_rc = -EIO;
+        }
+        dev_info(&p->dev, "GCL_WPR lo=%08x hi=%08x flr=%d after=%08x\n",
+                 lo, hi, reset_rc, clean);
+        if (reset_rc)
+            rc = reset_rc;
+    }
+    pci_iounmap(p, port.bar);
+release:
+    pci_release_region(p, 0);
+out:
+    if (copy && !port.master && !port.pending)
+        dma_free_coherent(&p->dev, bytes, copy, dma);
+    else if (copy)
+        dev_err(&p->dev, "GCL_ENGINE_QUARANTINE bytes=%zu\n", bytes);
+    if (enabled)
+        pci_disable_device(p);
+    if (!rc)
+        rc = stopped(s);
+    if (rc) {
+        dev_err(&p->dev, "GCL_ENGINE_FAIL step=%u phase=%u gsp=%u,%u sec2=%u,%u reset=%u blocks=%u halted=%u mbox=%x frts=%x hi=%x master=%u pending=%u reads=%u writes=%u rc=%d\n",
+                step, stats[8], stats[0], stats[1], stats[2], stats[3], stats[4], stats[5],
+                stats[6], stats[9], frts, hi, port.master, port.pending, port.reads, port.writes, rc);
+    } else {
+        scnprintf(s->result, sizeof(s->result),
+                  "GCL_ENGINE bdf=%s step=%u gsp_imem=%u gsp_dmem=%u sec2_imem=%u sec2_dmem=%u reset=%u blocks=%u halted=%u frts_ok=%u bus_master=%u pending=%u riscv=%u rc=0",
+                  pci_name(p), step, stats[0], stats[1], stats[2], stats[3], stats[4], stats[5],
+                  stats[6], step == 3 && !frts, port.master, port.pending, !!(rv & BIT(7)));
+        dev_info(&p->dev, "%s\n", s->result);
+    }
+    mutex_unlock(&s->lock);
+    return rc;
+}
+
+ssize_t gcl_stage_result(struct gcl_stage *s, char *buf)
+{
+    ssize_t rc;
+
+    mutex_lock(&s->lock);
+    rc = s->result[0] ? sysfs_emit(buf, "%s\n", s->result) : -ENODATA;
+    mutex_unlock(&s->lock);
+    return rc;
+}
+#endif
+
 void gcl_stage_close(struct gcl_stage *s)
 {
     struct device *dev;
@@ -578,7 +801,7 @@ ssize_t gcl_stage_show(struct gcl_stage *s, char *buf)
     if (!s)
         return -ENODATA;
     mutex_lock(&s->lock);
-    rc = verify(s);
+    rc = s->used ? -EALREADY : verify(s);
     if (!rc)
         rc = sysfs_emit(buf,
             "bdf=%s source=%s fb_bytes=%llu vga_start=%llu vga_source=%s first_reserved=%llu mmio_reads=%u mmio_writes=0\n"

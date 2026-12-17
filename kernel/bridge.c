@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-// Physical adapters are diagnostic-only. Cold DMA images stay unpublished.
+// Exclusive diagnostic binding. Optional one-shot GA102 FWSEC test.
 #include <linux/module.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
@@ -86,6 +86,11 @@ module_param(stage_test, uint, 0444);
 MODULE_PARM_DESC(stage_test, "Isolated VGA only: 1 prepare, 2 allocation failure, 3 alias, 4 image, 5 LibOS, 6 PTE, 7 partial channels, 8 prefix corruption, 9 prefilled RX, 10 damaged booter, 11 wrong revision");
 #endif
 static bool stage_rom;
+static unsigned int falcon_step;
+#ifdef GCL_HARDWARE
+module_param(falcon_step, uint, 0400);
+MODULE_PARM_DESC(falcon_step, "Enable one explicit BDF-only Falcon operation (1 limits, 2 reset, 3 signed FWSEC FRTS)");
+#endif
 #ifdef GCL_HARDWARE
 module_param(stage_rom, bool, 0444);
 MODULE_PARM_DESC(stage_rom, "Read the GA102 PROM aperture, never execute FWSEC");
@@ -499,6 +504,33 @@ static int read_boot_id(struct pci_dev *pdev, u32 *raw)
     return 0;
 }
 
+#ifdef GCL_HARDWARE
+static ssize_t falcon_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    struct gcl_card *card = dev_get_drvdata(dev);
+
+    return gcl_stage_result(card->cold, buf);
+}
+
+static ssize_t falcon_store(struct device *dev, struct device_attribute *attr,
+                            const char *buf, size_t count)
+{
+    struct gcl_card *card = dev_get_drvdata(dev);
+    struct pci_dev *pdev = to_pci_dev(dev);
+    int rc;
+
+    if (!capable(CAP_SYS_RAWIO) || !boot_id_target(pdev) ||
+        pdev->driver != &gcl_driver || strcmp(bdf, pci_name(pdev)) ||
+        count != strlen(bdf) || memcmp(buf, bdf, count))
+        return -EPERM;
+    rc = gcl_stage_engine(card->cold, card->raw, falcon_step);
+    return rc ? rc : count;
+}
+
+static struct device_attribute dev_attr_gcl_falcon =
+    __ATTR(gcl_falcon, 0600, falcon_show, falcon_store);
+#endif
+
 static int gcl_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
     struct gcl_card *card = NULL;
@@ -541,6 +573,13 @@ static int gcl_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 #endif
     if (gcl_ga10x_chip(pdev->vendor, pdev->device, pdev->class))
         rc = device_create_file(&pdev->dev, &dev_attr_gcl_firmware);
+#ifdef GCL_HARDWARE
+    if (!rc && falcon_step && !strcmp(bdf, pci_name(pdev))) {
+        rc = device_create_file(&pdev->dev, &dev_attr_gcl_falcon);
+        if (rc)
+            device_remove_file(&pdev->dev, &dev_attr_gcl_firmware);
+    }
+#endif
     if (rc) {
         if (card && card->cold)
             device_remove_file(&pdev->dev, &dev_attr_gcl_stage);
@@ -560,6 +599,10 @@ static void gcl_remove(struct pci_dev *pdev)
     struct lab_device *ld = pci_get_drvdata(pdev);
 #endif
 
+#ifdef GCL_HARDWARE
+    if (falcon_step && !strcmp(bdf, pci_name(pdev)))
+        device_remove_file(&pdev->dev, &dev_attr_gcl_falcon);
+#endif
     if (profile(pdev) == 2 && gcl_ga10x_chip(pdev->vendor, pdev->device, pdev->class))
         device_remove_file(&pdev->dev, &dev_attr_gcl_firmware);
 #ifndef GCL_HARDWARE
@@ -819,6 +862,8 @@ static int __init gcl_init(void)
 {
     int rc;
 
+    if (falcon_step && (falcon_step > 3 || !stage_rom || inventory))
+        return -EINVAL;
     if (inventory) {
         if (stage || stage_rom || stage_test || stage_channels || observe ||
             lab || boot_id || bdf[0] || peer_bdf[0])

@@ -32,6 +32,10 @@ int gcl_ga10x_link(struct gcl_radix_workspace *, u64, u64, u64, const __le64 *);
 int gcl_gsp_init(u8 *, size_t, u64, u64);
 int gcl_stage_open(struct pci_dev *p, u32 fixture, u32 channels, bool rom, struct gcl_stage **out);
 void gcl_stage_close(struct gcl_stage *s);
+#ifdef GCL_HARDWARE
+int gcl_stage_engine(struct gcl_stage *s, u32 boot0, u32 step);
+ssize_t gcl_stage_result(struct gcl_stage *s, char *buf);
+#endif
 ssize_t gcl_stage_show(struct gcl_stage *s, char *buf);
 unsigned int gcl_stage_reads(struct gcl_stage *s);
 

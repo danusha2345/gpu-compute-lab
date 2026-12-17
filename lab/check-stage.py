@@ -3,7 +3,7 @@
 
 Each NAME.log must have a matching NAME.kernel.log from the same interval.
 --self-test also runs negative controls on in-memory copies of each valid pair.
-No device access. Passing shows host staging and cleanup, not GPU execution.
+No device access. Only step 3 records FWSEC FRTS. GSP-RM stays offline.
 """
 import argparse
 import hashlib
@@ -109,6 +109,27 @@ def device(block, addr):
     return channels, reads, rom, falcon
 
 
+def engine_report(row, addr, report):
+    channels, _, rom, falcon = report
+    require(channels and falcon, f"{addr} engine run without channels or Falcon images")
+    _, _, stride = falcon
+    step = int(field(row, "step", "[123]"))
+    frts = int(step == 3)
+    imem = int(field(rom, "imem", r"\d+"))
+    sizes = [("gsp_imem", imem), ("gsp_dmem", stride - imem)]
+    for kind in ("imem", "dmem"):
+        sizes.append(("sec2_" + kind, max(int(field(s, kind, r"\d+")) for s in SEC2)))
+    expected = f"GCL_ENGINE bdf={addr} step={step}"
+    for key, minimum in sizes:
+        size = int(field(row, key, r"[1-9][0-9]{0,6}"))
+        require(size >= minimum and size % 256 == 0, f"{addr} invalid {key} capacity")
+        expected += f" {key}={size}"
+    expected += (f" reset={int(step >= 2)} blocks={frts * (stride // 256)} halted={frts} "
+                 f"frts_ok={frts} bus_master=0 pending=0 riscv=0 rc=0")
+    require(row == expected, f"{addr} unexpected engine result: {row}")
+    return frts
+
+
 def validate(service, kernel, digest):
     lines = [s.strip() for s in service.splitlines()]
     for line in lines:
@@ -162,13 +183,39 @@ def validate(service, kernel, digest):
             one(routes, f"route requester={a} ", f"provider={b} peer_memory=0 "
                 "host_fallback=0 transfer=NOT_RUN")
 
+    engine = [s for s in service.splitlines() if re.search(r"\bGCL_ENGINE\b", s)]
+    frts = 0
+    if engine:
+        pos = indexes[-1] - 1
+        require(len(engine) == 1 and lines[pos] == engine[0] and
+                not any(s.startswith(("route ", "mode=peer_owned ")) for s in lines[pos:]),
+                "duplicate or misplaced engine report")
+        frts = engine_report(engine[0], devices[0], reports[devices[0]])
+
+    # The operation installs exactly 1 MiB at the top of usable VRAM.
+    # A successful hand-back also requires a fresh read of a clear WPR2.
+    wpr = [s for s in kernel.splitlines() if "GCL_WPR " in s]
+    require(len(wpr) == frts, "missing or unexpected WPR readback")
+    if frts:
+        stage = one(lines, f"bdf={devices[0]} source=hardware ", "")
+        vga = int(field(stage, "vga_start", r"[1-9][0-9]*"))
+        end = vga & ~0x1ffff
+        require(end > 1 << 20, "bad VGA reservation")
+        expected = (f"gcl_pci {devices[0]}: GCL_WPR lo={(end - (1 << 20)) >> 8:08x} "
+                    f"hi={(end - (1 << 17)) >> 8:08x} flr=0 after=00000000")
+        require(wpr[0].endswith(expected) and
+                kernel.rfind("GCL_FALCON ") < kernel.index("GCL_WPR ") < kernel.index("GCL_ENGINE "),
+                "wrong FRTS bounds, ordering or cleanup")
     # Different PCI functions may interleave probe and remove events.
     events = {addr: [] for addr in devices}
     for line in kernel.splitlines():
         require(not KERNEL_BAD.search(line), line)
-        if re.search(r"\bGCL_(?:SEC2|ROM|REVISIONS|FALCON|STAGE_RELEASE|CHANNEL_RELEASE)\b", line):
+        if re.search(r"\bGCL_(?:SEC2|ROM|REVISIONS|FALCON|ENGINE|STAGE_RELEASE|CHANNEL_RELEASE)\b", line):
             event = re.search(fr"\bgcl_pci ({BDF}): (GCL_.*)$", line)
             require(event and event[1] in events, f"unmatched PCI event: {line}")
+            if event[2].startswith("GCL_ENGINE "):
+                require(all(rows and rows[-1].startswith("GCL_FALCON ") for rows in events.values()),
+                        "engine operation outside the live snapshot interval")
             events[event[1]].append(event[2])
     total = 0
     for addr, (n, _, rom, falcon) in reports.items():
@@ -188,10 +235,11 @@ def validate(service, kernel, digest):
                            f"GCL_FALCON sec2_slots=0,0 fwsec_slot={slot} stride={stride} "
                            "verified=4 executed=0"]
         channels = [f"GCL_CHANNEL_RELEASE channels={n} freed={n * 11}"] if n else []
-        require(events[addr] == SEC2 + rom_events + channels + [RELEASE],
-                f"{addr}: incorrect SEC2, ROM, Falcon or release records: {events[addr]}")
+        operation = engine if addr == devices[0] else []
+        require(events[addr] == SEC2 + rom_events + operation + channels + [RELEASE],
+                f"{addr}: incorrect firmware, engine or release records: {events[addr]}")
         total += 9495 + n * 11
-    return len(devices), sum(item[0] for item in reports.values()), total
+    return len(devices), sum(item[0] for item in reports.values()), total, frts
 
 
 def self_test(service, kernel, digest):
@@ -240,6 +288,35 @@ def self_test(service, kernel, digest):
         cases.append(tuple(re.sub(r"fwsec_slot=\d+", f"fwsec_slot={bad_slot}", log, count=1)
                            for log in (service, kernel)))
         cases.append((service, re.sub(r"versions=[0-9a-f]+", "versions=0", kernel, count=1)))
+    if "GCL_WPR " in kernel:
+        for old, new in [("GCL_WPR ", "omitted "), ("lo=", "lo=f"), ("hi=", "hi=f"),
+                         ("flr=0", "flr=1"), ("after=00000000", "after=00000001")]:
+            line = next(s for s in kernel.splitlines() if "GCL_WPR " in s)
+            cases.append((service, kernel.replace(line, line.replace(old, new, 1), 1)))
+    if "GCL_ENGINE " in service:
+        row = next(s for s in service.splitlines() if s.startswith("GCL_ENGINE "))
+        event = next(s for s in kernel.splitlines() if "GCL_ENGINE " in s)
+        for bad in ("", row + "\n" + row):
+            cases.append((service.replace(row, bad, 1), kernel))
+        for bad in ("", event + "\n" + event):
+            cases.append((service, kernel.replace(event, bad, 1)))
+        cases.append((row + "\n" + service.replace(row, "", 1), kernel))
+        cases.append((service, event + "\n" + kernel.replace(event, "", 1)))
+        cases.append((service, kernel.replace(event, "", 1) + "\n" + event))
+        capacity = int(field(row, "gsp_imem", r"\d+"))
+        other = row.replace(f"gsp_imem={capacity}", f"gsp_imem={capacity + 256}")
+        cases.append((service, kernel.replace(row, other, 1)))
+        # Matching logs must still describe a valid operation, including the first GPU's stride.
+        devices = re.findall(r"BEGIN pci=(\S+)", service)
+        bad_fields = {"step": 4, "blocks": int(field(row, "blocks", r"\d+")) + 1,
+                      "bdf": devices[1] if len(devices) > 1 else "invalid"}
+        for key in ("gsp_imem", "gsp_dmem", "sec2_imem", "sec2_dmem"):
+            bad_fields[key] = 256 if key.startswith("sec2_") else 1
+        for key in ("reset", "halted", "frts_ok", "bus_master", "pending", "riscv", "rc"):
+            bad_fields[key] = 1 - int(field(row, key, "[01]"))
+        for key, value in bad_fields.items():
+            bad = re.sub(rf"\b{key}=\S+", f"{key}={value}", row)
+            cases.append((service.replace(row, bad, 1), kernel.replace(row, bad, 1)))
     for error in ("WARNING:", "IOMMU fault", "AER:", "NVRM: Xid", "gcl_pci: timeout", "error:"):
         cases.append((service, kernel + "\n" + error))
     for index, (log, journal) in enumerate(cases, 1):
@@ -265,10 +342,10 @@ def main():
                     and path.resolve() not in seen, "expected distinct service logs")
             seen.add(path.resolve())
             data = (path.read_text(), path.with_suffix(".kernel.log").read_text(), digest)
-            cards, channels, pages = validate(*data)
+            cards, channels, pages, frts = validate(*data)
             controls = self_test(*data) if args.self_test else 0
             print(f"PASS stage log={path} sha256={digest} devices={cards} channels={channels} "
-                  f"freed={pages} executed=0 negative={controls}")
+                  f"freed={pages} fwsec_frts={frts} gsp_rm=0 negative={controls}")
         except ValueError as err:
             raise ValueError(f"{path}: {err}") from err
 

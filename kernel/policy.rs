@@ -11,6 +11,8 @@ mod channel_stage;
 mod edu;
 #[cfg(not(gcl_hardware))]
 use queue::channel::stage as channel_stage;
+#[cfg(any(test, gcl_hardware))]
+mod ga102_falcon;
 mod ga102_rom;
 mod ga102_sec2;
 pub mod ga10x;

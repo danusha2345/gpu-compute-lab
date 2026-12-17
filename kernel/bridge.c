@@ -479,6 +479,53 @@ static struct pci_driver gcl_driver = {
     .remove = gcl_remove,
 };
 
+/* Fixture only. Both functions must be on the same virtual root bus.
+ * The provider owns the entire VGA BAR and already mapped its last page.
+ * No physical-profile GPU, caller-selected address or driver-private
+ * pointer from outside this module can reach the EDU requester. */
+int gcl_lab_peer(struct pci_dev *edu_dev, void *ctx)
+{
+    struct pci_dev *vga;
+    struct lab_device *ld;
+    u64 offset, phys;
+    int rc = -ENODEV;
+
+    if (!lab || bdf[0] || peer_bdf[0] || observe || boot_id ||
+        edu_dev->vendor != 0x1234 || edu_dev->device != 0x11e8 ||
+        strcmp(pci_name(edu_dev), "0000:00:05.0") ||
+        device_iommu_mapped(&edu_dev->dev))
+        return -ENODEV;
+    vga = pci_get_domain_bus_and_slot(0, 0, PCI_DEVFN(2, 0));
+    if (!vga)
+        return -ENODEV;
+    if (!device_trylock(&vga->dev)) {
+        pci_dev_put(vga);
+        return -EBUSY;
+    }
+    if (vga->driver != &gcl_driver || vga->bus != edu_dev->bus ||
+        !pci_is_root_bus(vga->bus) || profile(vga) != 1 ||
+        pci_channel_offline(vga) || pci_channel_offline(edu_dev) ||
+        pci_resource_start(vga, 0) != pci_bus_address(vga, 0))
+        goto out;
+    ld = pci_get_drvdata(vga);
+    if (!ld || !ld->page)
+        goto out;
+    mutex_lock(&ld->lock);
+    offset = gcl_lab_offset(1, bar_mask(vga), pci_resource_len(vga, 0), ld->dispi);
+    phys = pci_resource_start(vga, 0) + offset;
+    if (!ld->failed && offset && phys >= SZ_256M && phys <= U32_MAX - 4095 &&
+        IS_ALIGNED(phys, 4096) && pci_resource_end(vga, 0) == phys + 4095) {
+        rc = gcl_edu_peer_test(edu_dev, ctx, ld->page, phys);
+        if (rc)
+            ld->failed = true;
+    }
+    mutex_unlock(&ld->lock);
+out:
+    device_unlock(&vga->dev);
+    pci_dev_put(vga);
+    return rc;
+}
+
 // A one-shot metadata snapshot. No driver registration, device attribute,
 // PCI enable, reservation, BAR mapping or access to the owner's private data.
 static char observed[PAGE_SIZE] __aligned(PAGE_SIZE);
@@ -645,6 +692,8 @@ static int __init gcl_init(void)
 {
     int rc;
 
+    if (!lab && gcl_edu_peer_requested())
+        return -EINVAL;
     if (peer_bdf[0]) {
         if (lab || !bdf[0] || !strcmp(peer_bdf, bdf) || observe == boot_id)
             return -EINVAL;

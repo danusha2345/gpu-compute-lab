@@ -11,6 +11,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
+#include <linux/random.h>
 #include <linux/slab.h>
 #include <linux/sizes.h>
 #include <linux/uaccess.h>
@@ -33,6 +34,13 @@ static unsigned int gsp_lab;
 module_param(gsp_lab, uint, 0444);
 MODULE_PARM_DESC(gsp_lab, "EDU guest only: 1 exchange, 2 checksum fault, 3 late reply");
 static bool edu, edu_timeout, radix_lab, radix_partial;
+static bool edu_peer;
+module_param(edu_peer, bool, 0444);
+MODULE_PARM_DESC(edu_peer, "QEMU only: VGA BAR0 -> EDU local memory -> disjoint VGA BAR0");
+bool gcl_edu_peer_requested(void)
+{
+    return edu_peer;
+}
 module_param(radix_lab, bool, 0444);
 module_param(radix_partial, bool, 0444);
 MODULE_PARM_DESC(radix_lab, "Read back pinned GSP pages as inert data on the virtual EDU device");
@@ -105,6 +113,98 @@ int gcl_edu_transfer(void *ctx, u64 src, u64 dst, u64 bytes, u32 cmd)
         return -EIO;
     dma_rmb();
     return 0;
+}
+
+extern int gcl_edu_peer_span(u32 which, u64 *out);
+extern int gcl_edu_peer_submit(void *ctx, u64 page, u32 which);
+
+/* The EDU default 28-bit address mask silently aliases high addresses.
+ * Before any outbound peer write, prove that a high-address read sees a
+ * fresh challenge. The scratch destination of this separate probe is below
+ * 256 MiB even with the smaller mask. Never accept a remapped VGA address.
+ * During the actual paired commands only the two devices carry the data. */
+int gcl_edu_peer_test(struct pci_dev *p, void *ctx, void __iomem *page, u64 phys)
+{
+    struct edu_device *d = ctx;
+    u8 *saved, *want = d->tx.cpu + GUARD, *got = d->rx.cpu + GUARD;
+    dma_addr_t scratch = d->rx.dma + GUARD, addr;
+    unsigned int i, j;
+    u32 busy;
+    u64 total = 0;
+    int rc = -EIO;
+
+    if (scratch > SZ_256M - 64)
+        return -ERANGE;
+    saved = kmalloc(BLOCK, GFP_KERNEL);
+    if (!saved)
+        return -ENOMEM;
+    addr = dma_map_resource(&p->dev, phys, BLOCK, DMA_BIDIRECTIONAL, 0);
+    if (dma_mapping_error(&p->dev, addr))
+        goto free;
+    if (addr != phys)
+        goto unmap;
+    memcpy_fromio(saved, page, BLOCK);
+    get_random_bytes(want, 64);
+    memset(got, 0, 64);
+    memcpy_toio(page, want, 64);
+    readl(page);
+    rc = gcl_edu_transfer(ctx, addr, 0x40000, 64, 5);
+    if (!rc)
+        rc = gcl_edu_transfer(ctx, 0x40000, scratch, 64, 7);
+    if (rc)
+        goto restore;
+    if (memcmp(want, got, 64)) {
+        dev_err(&p->dev, "GCL_EDU_PEER_REJECT address_probe peer_writes=0\n");
+        rc = -ERANGE;
+        goto restore;
+    }
+    for (i = 0; i < 4; i++) {
+        u64 span[4];
+
+        rc = gcl_edu_peer_span(i, span);
+        if (rc)
+            goto restore;
+        /* Poison the destination with the inverse of every source byte.
+         * Check both payloads and every untouched byte after each pair. */
+        get_random_bytes(want, BLOCK);
+        for (j = 0; j < span[3]; j++)
+            want[span[2] + j] = ~want[span[0] + j];
+        memcpy_toio(page, want, BLOCK);
+        readl(page);
+        rc = gcl_edu_peer_submit(ctx, addr, i);
+        if (rc)
+            goto restore;
+        memcpy_fromio(got, page, BLOCK);
+        memcpy(want + span[2], want + span[0], span[3]);
+        if (memcmp(got, want, BLOCK)) {
+            rc = -EIO;
+            goto restore;
+        }
+        total += span[3];
+    }
+restore:
+    if (rc) {
+        pci_clear_master(p);
+        if (readl_poll_timeout(d->bar + RUN, busy, !(busy & 1), 500, 2000000)) {
+            dev_err(&p->dev, "GCL_EDU_PEER_STALLED discard virtual machine\n");
+            kfree(saved);
+            return -ETIMEDOUT;
+        }
+    }
+    memcpy_toio(page, saved, BLOCK);
+    memcpy_fromio(got, page, BLOCK);
+    if (memcmp(saved, got, BLOCK))
+        rc = -EIO;
+    if (!rc) {
+        d->verified = total;
+        dev_info(&p->dev, "GCL_EDU_PEER_OK cases=4 bytes=%llu descriptors=%llu restored=1 host_staging=0\n",
+                 total, d->issued - 2);
+    }
+unmap:
+    dma_unmap_resource(&p->dev, addr, BLOCK, DMA_BIDIRECTIONAL, 0);
+free:
+    kfree(saved);
+    return rc;
 }
 
 /* Test real Linux DMA mappings with a virtual device. The opaque GSP file
@@ -913,7 +1013,11 @@ static int edu_probe(struct pci_dev *p, const struct pci_device_id *id)
     if (rc)
         goto irq;
     pci_set_master(p);
-    if (boot_lab)
+    if (edu_peer) {
+        rc = gcl_lab_peer(p, d);
+        if (rc == -ETIMEDOUT)
+            quarantine = true;
+    } else if (boot_lab)
         rc = edu_boot_lab(p, d, &quarantine);
     else if (gsp_lab)
         rc = edu_gsp(p, d, &quarantine);
@@ -982,6 +1086,8 @@ static struct pci_driver edu_driver = {
 
 int gcl_edu_register(void)
 {
+    if (edu_peer && (!edu || boot_lab || gsp_lab || edu_timeout || radix_lab || radix_partial))
+        return -EINVAL;
     if (boot_lab && (!edu || gsp_lab || edu_timeout || radix_lab || radix_partial))
         return -EINVAL;
     if (gsp_lab && (!edu || gsp_lab > 3 || edu_timeout || radix_lab || radix_partial))

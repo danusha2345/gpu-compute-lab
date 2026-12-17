@@ -6,6 +6,7 @@
 
 struct device;
 struct firmware;
+struct pci_dev;
 
 /* C entry points shared by the module's PCI, virtio and Rust code. */
 u32 gcl_read32(void __iomem *page, u32 index);
@@ -27,6 +28,9 @@ int gcl_virtio_register(void);
 void gcl_virtio_unregister(void);
 
 int gcl_edu_transfer(void *ctx, u64 src, u64 dst, u64 bytes, u32 cmd);
+int gcl_lab_peer(struct pci_dev *edu_dev, void *ctx);
+int gcl_edu_peer_test(struct pci_dev *p, void *ctx, void __iomem *page, u64 phys);
+bool gcl_edu_peer_requested(void);
 u32 gcl_gsp_load(void *ctx, size_t pos);
 void gcl_gsp_publish(void *ctx, size_t pos, u32 value);
 u64 gcl_gsp_time(void);

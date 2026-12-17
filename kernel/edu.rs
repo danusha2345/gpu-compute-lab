@@ -8,6 +8,47 @@ const LOCAL: u64 = 0x40000;
 const PAGE: u64 = 4096;
 const HEADER: usize = 32;
 
+// Only used by the private QEMU fixture. Distinct non-overlapping spans
+// in the VGA page, a different local offset, and a 32-byte end guard.
+fn peer_span(case: u32) -> Option<(u64, u64, u64, u64)> {
+    let bytes = *[1, 17, 257, 1991].get(case as usize)?;
+    Some((17, LOCAL + 11, 2065, bytes))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_edu_peer_span(case: u32, out: &mut [u64; 4]) -> i32 {
+    let Some((from, local, to, bytes)) = peer_span(case) else {
+        return -22;
+    };
+    *out = [from, local, to, bytes];
+    0
+}
+
+/// # Safety
+/// The lab holds the VGA page, its DMA mapping and both device locks
+/// until the two commands complete or the requester is stopped.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_edu_peer_submit(
+    ctx: *mut core::ffi::c_void,
+    page: u64,
+    case: u32,
+) -> i32 {
+    let Some((from, local, to, bytes)) = peer_span(case) else {
+        return -22;
+    };
+    if page == 0 || page & (PAGE - 1) != 0 || page > (1 << 32) - PAGE {
+        return -22;
+    }
+    // Both PCI addresses are offsets within one owned display BAR. No
+    // coherent host payload, user address or CPU copy between descriptors.
+    let rc = unsafe { gcl_edu_transfer(ctx, page + from, local, bytes, 5) };
+    if rc != 0 {
+        return rc;
+    }
+    unsafe { gcl_edu_transfer(ctx, local, page + to, bytes, 7) }
+}
+
 fn plan(header: [u64; 4], len: usize, previous: u64) -> Option<[u64; 4]> {
     let [op, id, offset, bytes] = header;
     if op != PUT
@@ -71,6 +112,25 @@ pub unsafe extern "C" fn gcl_edu_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_spans_are_disjoint_guarded_and_bounded() {
+        let mut total = 0;
+        for i in 0..4 {
+            let mut out = [0; 4];
+            assert_eq!(gcl_edu_peer_span(i, &mut out), 0);
+            let [from, local, to, bytes] = out;
+            assert!(from > 0 && bytes > 0 && from + bytes < to && to + bytes + 32 <= PAGE);
+            assert!(local >= LOCAL && local + bytes <= LOCAL + PAGE);
+            total += bytes;
+        }
+        assert_eq!(total, 2266);
+        for i in [4, u32::MAX] {
+            let mut out = [42; 4];
+            assert_eq!(gcl_edu_peer_span(i, &mut out), -22);
+            assert_eq!(out, [42; 4]);
+        }
+    }
 
     #[test]
     fn every_aligned_edu_range_fits_and_replay_is_rejected() {

@@ -50,6 +50,8 @@ typedef struct _GCL6_PROG {
     PUCHAR Code;
     ULONG TextLen;
     ULONG C2Len;
+    ULONGLONG CodeVa;
+    ULONGLONG Cb2Va;
 } GCL6_PROG;
 
 static volatile LONG g_GclDevIdx = -1;
@@ -83,6 +85,7 @@ typedef struct _GCL6_DEV_EXT {
     UCHAR Cb4[GCL_CB4_MAX_BYTES];
     BOOLEAN HasCb4;
     GCL6_LAUNCH_EX FastLex;
+    GCL6_LAUNCH_EX BatchItems[GCL_BATCH_SLOTS];
     ULONGLONG VramBytes;
     ULONGLONG VramPoolOff;
     ULONG Seq;
@@ -432,7 +435,14 @@ NTSTATUS Gcl6WdmIoctlPreprocess(_In_ WDFDEVICE Device, _Inout_ PIRP Irp)
                     ULONG cb2Bytes = ext->Progs[lex->prog_id - 1].C2Len;
                     ext->Seq++;
                     if (codePtr && codeBytes > 0) {
-                        if (ext->Hw.Qmd0Init && ext->Hw.PushInit && !ext->Hw.DataDirty &&
+                        if (ext->Progs[lex->prog_id - 1].CodeVa != 0ULL) {
+                            GCL_BATCH_META m;
+                            m.CodeVa = ext->Progs[lex->prog_id - 1].CodeVa;
+                            m.Cb2Va = ext->Progs[lex->prog_id - 1].Cb2Va;
+                            m.Cb2Bytes = cb2Bytes;
+                            m.Pad = 0U;
+                            status = GclHwSubmitBatchMeta(&ext->Hw, lex, &m, 1U);
+                        } else if (ext->Hw.Qmd0Init && ext->Hw.PushInit && !ext->Hw.DataDirty &&
                             !cb2Bytes && !lex->shared_bytes &&
                             codePtr == ext->Hw.LastCodePtr && codeBytes == ext->Hw.LastCodeBytes) {
                             status = GclHwFastLaunch(&ext->Hw, lex, codePtr, codeBytes);
@@ -709,6 +719,10 @@ VOID Gcl6EvtIoDeviceControl(
                                 if (NT_SUCCESS(status)) {
                                     ULONG slot;
                                     PUCHAR oldCode = NULL;
+                                    ULONGLONG codeVa = 0ULL, cb2Va = 0ULL;
+                                    if (ext->Hw.HwReady) {
+                                        GclHwArenaAlloc(&ext->Hw, kcode, putLen - c2Len, c2Len, &codeVa, &cb2Va);
+                                    }
                                     WdfSpinLockAcquire(ext->HwLock);
                                     slot = ext->NextProgSlot % GCL6_MAX_PROGS;
                                     ext->NextProgSlot++;
@@ -716,6 +730,8 @@ VOID Gcl6EvtIoDeviceControl(
                                     ext->Progs[slot].Code = kcode;
                                     ext->Progs[slot].TextLen = putLen - c2Len;
                                     ext->Progs[slot].C2Len = c2Len;
+                                    ext->Progs[slot].CodeVa = codeVa;
+                                    ext->Progs[slot].Cb2Va = cb2Va;
                                     ext->Progs[slot].Native = (hdr[2] == 1ULL);
                                     ext->Progs[slot].Used = TRUE;
                                     WdfSpinLockRelease(ext->HwLock);
@@ -733,8 +749,13 @@ VOID Gcl6EvtIoDeviceControl(
                     } else if (hdr[1] == GCL6_OP_UNLOAD) {
                         ULONG i;
                         WdfSpinLockAcquire(ext->HwLock);
-                        for (i = 0; i < GCL6_MAX_PROGS; i++) ext->Progs[i].Used = FALSE;
+                        for (i = 0; i < GCL6_MAX_PROGS; i++) {
+                            ext->Progs[i].Used = FALSE;
+                            ext->Progs[i].CodeVa = 0ULL;
+                            ext->Progs[i].Cb2Va = 0ULL;
+                        }
                         WdfSpinLockRelease(ext->HwLock);
+                        GclHwArenaReset(&ext->Hw);
                         rep[2] = 0ULL;
                     } else if (hdr[1] == GCL6_OP_SET_CB3 && req->put_ptr && req->put_bytes > 0 && req->put_bytes <= GCL_CB3_MAX_BYTES) {
                         __try {
@@ -958,11 +979,8 @@ VOID Gcl6EvtIoDeviceControl(
             if (b->magic == GCL6_MAGIC && b->count >= 1 && b->count <= GCL_BATCH_SLOTS) {
                 BOOLEAN hwReady = ext->Hw.HwReady;
                 if (hwReady && b->items_ptr) {
-                    GCL6_LAUNCH_EX *items = (GCL6_LAUNCH_EX *)ExAllocatePool2(
-                        POOL_FLAG_NON_PAGED, (SIZE_T)b->count * sizeof(GCL6_LAUNCH_EX), 'bLlG');
-                    if (!items) {
-                        status = STATUS_INSUFFICIENT_RESOURCES;
-                    } else {
+                    GCL6_LAUNCH_EX *items = ext->BatchItems;
+                    {
                         __try {
                             ProbeForRead((PVOID)(ULONG_PTR)b->items_ptr, (SIZE_T)b->count * sizeof(GCL6_LAUNCH_EX), 1);
                             RtlCopyMemory(items, (PVOID)(ULONG_PTR)b->items_ptr, (SIZE_T)b->count * sizeof(GCL6_LAUNCH_EX));
@@ -972,31 +990,52 @@ VOID Gcl6EvtIoDeviceControl(
                         }
                         if (NT_SUCCESS(status)) {
                             ULONG idx = 0;
+                            GCL_BATCH_META meta[GCL_BATCH_SLOTS];
                             while (idx < b->count && NT_SUCCESS(status)) {
                                 ULONG pid = items[idx].prog_id;
-                                ULONG run = 1U;
-                                PUCHAR codePtr = NULL;
-                                ULONG codeBytes = 0, cb2Bytes = 0;
                                 if (pid < 1 || pid > GCL6_MAX_PROGS || !ext->Progs[pid - 1].Used) {
                                     status = STATUS_INVALID_PARAMETER;
                                     break;
                                 }
-                                while (idx + run < b->count && items[idx + run].prog_id == pid) run++;
-                                ext->Seq += run;
-                                codePtr = ext->Progs[pid - 1].Code;
-                                codeBytes = ext->Progs[pid - 1].TextLen;
-                                cb2Bytes = ext->Progs[pid - 1].C2Len;
-                                if (codePtr && codeBytes > 0) {
-                                    status = GclHwSubmitBatch(&ext->Hw, &items[idx], run, codePtr, codeBytes,
-                                                              cb2Bytes ? (codePtr + codeBytes) : NULL, cb2Bytes);
+                                if (ext->Progs[pid - 1].CodeVa != 0ULL) {
+                                    /* Hardware DEPENDENT_QMD0 chain: up to 64 heterogeneous kernels
+                                     * with 1 pushbuffer launch + 1 doorbell + 1 semaphore wait! */
+                                    ULONG run = 0U;
+                                    while (idx + run < b->count && run < GCL_BATCH_SLOTS) {
+                                        ULONG npid = items[idx + run].prog_id;
+                                        if (npid < 1 || npid > GCL6_MAX_PROGS || !ext->Progs[npid - 1].Used) {
+                                            status = STATUS_INVALID_PARAMETER;
+                                            break;
+                                        }
+                                        if (ext->Progs[npid - 1].CodeVa == 0ULL) break;
+                                        meta[run].CodeVa = ext->Progs[npid - 1].CodeVa;
+                                        meta[run].Cb2Va = ext->Progs[npid - 1].Cb2Va;
+                                        meta[run].Cb2Bytes = ext->Progs[npid - 1].C2Len;
+                                        meta[run].Pad = 0U;
+                                        run++;
+                                    }
+                                    if (!NT_SUCCESS(status)) break;
+                                    ext->Seq += run;
+                                    status = GclHwSubmitBatchMeta(&ext->Hw, &items[idx], meta, run);
+                                    idx += run;
+                                } else {
+                                    ULONG run = 1U;
+                                    PUCHAR codePtr = ext->Progs[pid - 1].Code;
+                                    ULONG codeBytes = ext->Progs[pid - 1].TextLen;
+                                    ULONG cb2Bytes = ext->Progs[pid - 1].C2Len;
+                                    while (idx + run < b->count && items[idx + run].prog_id == pid) run++;
+                                    ext->Seq += run;
+                                    if (codePtr && codeBytes > 0) {
+                                        status = GclHwSubmitBatch(&ext->Hw, &items[idx], run, codePtr, codeBytes,
+                                                                  cb2Bytes ? (codePtr + codeBytes) : NULL, cb2Bytes);
+                                    }
+                                    idx += run;
                                 }
-                                idx += run;
                             }
                             b->rep[0] = 1ULL;
                             b->rep[1] = ext->Seq;
                             b->rep[2] = (b->pad & GCL6_LAUNCH_BATCH_SYNC) ? 1ULL : 0ULL;
                         }
-                        ExFreePoolWithTag(items, 'bLlG');
                     }
                     info = sizeof(GCL6_LAUNCH_BATCH);
                 } else {

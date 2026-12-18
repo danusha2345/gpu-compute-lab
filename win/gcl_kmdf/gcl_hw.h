@@ -57,7 +57,7 @@
 #define GCL_STAGING_VA_BASE (GCL_USER_VA_BASE + (ULONGLONG)GCL_STAGING_PT_START * 512ULL * GCL_PG)
 #define GCL_USER_VA_BASE 0x8040400000ULL
 #define GCL_CTRL_VA_BASE GCL_USER_VA_BASE
-#define GCL_CTRL_EXT_VA_BASE 0xBF80000000ULL /* PDE1[508]: 4 MiB code + 64 KiB CB2 + 64 KiB CB3 + 64 KiB CB4 */
+#define GCL_CTRL_EXT_VA_BASE 0xBF80000000ULL /* PDE1[508]: 4 MiB code + CB2/3/4 + 32 MiB resident code arena */
 #define GCL_CTRL_EXT_PDE1 508U
 #define GCL_USER_POOL_START_PAGE ((GCL_STAGING_PT_START + GCL_STAGING_PT_COUNT) * 512U) /* PT[9] */
 #define GCL_MAX_USER_PAGES (GCL_MAX_USER_PTS * 512U)
@@ -73,6 +73,9 @@
 #define GCL_CB2_EXT_VA  (GCL_CTRL_EXT_VA_BASE + 0x400000ULL)
 #define GCL_CB3_EXT_VA  (GCL_CTRL_EXT_VA_BASE + 0x410000ULL)
 #define GCL_CB4_EXT_VA  (GCL_CTRL_EXT_VA_BASE + 0x420000ULL)
+#define GCL_CODE_ARENA_CHUNKS 16U
+#define GCL_CODE_ARENA_CHUNK_BYTES (2U * 1024U * 1024U) /* 2 MiB per chunk = 32 MiB total */
+#define GCL_CODE_ARENA_VA_BASE (GCL_CTRL_EXT_VA_BASE + 0x600000ULL) /* PDE0[3..18] */
 #define GCL_MAX_VA_SPANS 8192U
 #define GCL_MAX_VRAM_SPANS 8192U
 
@@ -109,6 +112,13 @@ typedef struct _GCL_WPR_REQUEST {
     ULONGLONG Mask;
     ULONGLONG Metadata[512];
 } GCL_WPR_REQUEST;
+
+typedef struct _GCL_BATCH_META {
+    ULONGLONG CodeVa;
+    ULONGLONG Cb2Va;
+    ULONG Cb2Bytes;
+    ULONG Pad;
+} GCL_BATCH_META;
 
 typedef struct _GCL_HW_CTX {
     WDFDEVICE Device;
@@ -183,6 +193,10 @@ typedef struct _GCL_HW_CTX {
     GCL_DMA_BUF KernelCb4Buf;
     GCL_DMA_BUF CtrlExtPde0;
     GCL_DMA_BUF CtrlExtPts[3]; /* PT[0..1]: 4 MiB code, PT[2]: 64 KiB CB2 + 64 KiB CB3 + 64 KiB CB4 */
+    GCL_DMA_BUF CodeArenaBuf[GCL_CODE_ARENA_CHUNKS];
+    GCL_DMA_BUF CodeArenaPts[GCL_CODE_ARENA_CHUNKS];
+    ULONG CodeArenaChunk;
+    ULONG CodeArenaOff;
     ULONG Cb3Bytes;              /* CB3 (.nv.constant3) */
     ULONG Cb4Bytes;              /* CB4 (.nv.constant4) */
     GCL_DMA_BUF KernelQmdBuf;              /* 64 x 4 KiB QMDV03_00 batch ring */
@@ -285,6 +299,7 @@ typedef struct _GCL_HW_CTX {
     volatile BOOLEAN HasPendingWork;
     const GCL6_LAUNCH_EX *PendingLaunch;
     ULONG PendingBatchCount;
+    const GCL_BATCH_META *PendingMeta;
     const UCHAR *PendingCode;
     ULONG PendingCodeBytes;
     const UCHAR *PendingCb2;
@@ -352,6 +367,19 @@ NTSTATUS GclHwFastLaunch(
     _In_ const GCL6_LAUNCH_EX *Launch,
     _In_reads_bytes_(CodeBytes) const UCHAR *Code,
     _In_ ULONG CodeBytes);
+BOOLEAN GclHwArenaAlloc(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_reads_bytes_(TextLen + C2Len) const UCHAR *Code,
+    _In_ ULONG TextLen,
+    _In_ ULONG C2Len,
+    _Out_ ULONGLONG *OutCodeVa,
+    _Out_ ULONGLONG *OutCb2Va);
+VOID GclHwArenaReset(_Inout_ GCL_HW_CTX *Hw);
+NTSTATUS GclHwSubmitBatchMeta(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_reads_(Count) const GCL6_LAUNCH_EX *Items,
+    _In_reads_(Count) const GCL_BATCH_META *Meta,
+    _In_ ULONG Count);
 NTSTATUS GclHwSubmitBatch(
     _Inout_ GCL_HW_CTX *Hw,
     _In_reads_(Count) const GCL6_LAUNCH_EX *Items,

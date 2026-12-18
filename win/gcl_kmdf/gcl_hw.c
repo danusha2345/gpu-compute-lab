@@ -289,6 +289,16 @@ static int GclInstallUserVaspace(_In_ GCL_HW_CTX *Hw)
         for (i = 0; i < GCL_CB4_PAGES; i++) {
             ept2[32U + i] = GclMakePteSys(Hw->KernelCb4Buf.Pa + (u64)i * GCL_PG);
         }
+        for (i = 0; i < GCL_CODE_ARENA_CHUNKS; i++) {
+            if (Hw->CodeArenaBuf[i].Pa && Hw->CodeArenaPts[i].Cpu) {
+                u64 *apt = (u64 *)Hw->CodeArenaPts[i].Cpu;
+                ULONG p;
+                epde0[(3U + i) * 2U + 1U] = GclMakePdeSys(Hw->CodeArenaPts[i].Pa);
+                for (p = 0; p < 512U; p++) {
+                    apt[p] = GclMakePteSys(Hw->CodeArenaBuf[i].Pa + (u64)p * GCL_PG);
+                }
+            }
+        }
     }
 
     /* Install PT[1..8] for zero-copy MDL DMA window (16 MiB) */
@@ -373,26 +383,31 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
 
     if (!tag) tag = ++Hw->NextTag;
     if (count > GCL_BATCH_SLOTS) count = GCL_BATCH_SLOTS;
-    if (!Hw->PendingLaunch || !Hw->PendingCode || Hw->PendingCodeBytes == 0 || Hw->PendingCodeBytes > GCL_CODE_MAX_BYTES) {
+    BOOLEAN useMeta = (Hw->PendingMeta != NULL);
+    BOOLEAN codeChanged = FALSE;
+    if (!Hw->PendingLaunch) {
         return -22;
     }
-
-    BOOLEAN codeChanged = (Hw->PendingCode != Hw->LastCodePtr || Hw->PendingCodeBytes != Hw->LastCodeBytes);
-    if (codeChanged) {
-        RtlCopyMemory(Hw->KernelCodeBuf.Cpu, Hw->PendingCode, Hw->PendingCodeBytes);
-        if (Hw->PendingCodeBytes < Hw->LastCodeBytes) {
-            RtlZeroMemory(Hw->KernelCodeBuf.Cpu + Hw->PendingCodeBytes, Hw->LastCodeBytes - Hw->PendingCodeBytes);
+    if (!useMeta) {
+        if (!Hw->PendingCode || Hw->PendingCodeBytes == 0 || Hw->PendingCodeBytes > GCL_CODE_MAX_BYTES) {
+            return -22;
         }
-        Hw->LastCodePtr = Hw->PendingCode;
-        Hw->LastCodeBytes = Hw->PendingCodeBytes;
-    }
-
-    if (Hw->PendingCb2 && Hw->PendingCb2Bytes > 0 && Hw->PendingCb2Bytes <= GCL_CB2_MAX_BYTES) {
-        if (Hw->PendingCb2 != Hw->LastCb2Ptr || Hw->PendingCb2Bytes != Hw->LastCb2Bytes) {
-            RtlZeroMemory(Hw->KernelCb2Buf.Cpu, GCL_CB2_MAX_BYTES);
-            RtlCopyMemory(Hw->KernelCb2Buf.Cpu, Hw->PendingCb2, Hw->PendingCb2Bytes);
-            Hw->LastCb2Ptr = Hw->PendingCb2;
-            Hw->LastCb2Bytes = Hw->PendingCb2Bytes;
+        codeChanged = (Hw->PendingCode != Hw->LastCodePtr || Hw->PendingCodeBytes != Hw->LastCodeBytes);
+        if (codeChanged) {
+            RtlCopyMemory(Hw->KernelCodeBuf.Cpu, Hw->PendingCode, Hw->PendingCodeBytes);
+            if (Hw->PendingCodeBytes < Hw->LastCodeBytes) {
+                RtlZeroMemory(Hw->KernelCodeBuf.Cpu + Hw->PendingCodeBytes, Hw->LastCodeBytes - Hw->PendingCodeBytes);
+            }
+            Hw->LastCodePtr = Hw->PendingCode;
+            Hw->LastCodeBytes = Hw->PendingCodeBytes;
+        }
+        if (Hw->PendingCb2 && Hw->PendingCb2Bytes > 0 && Hw->PendingCb2Bytes <= GCL_CB2_MAX_BYTES) {
+            if (Hw->PendingCb2 != Hw->LastCb2Ptr || Hw->PendingCb2Bytes != Hw->LastCb2Bytes) {
+                RtlZeroMemory(Hw->KernelCb2Buf.Cpu, GCL_CB2_MAX_BYTES);
+                RtlCopyMemory(Hw->KernelCb2Buf.Cpu, Hw->PendingCb2, Hw->PendingCb2Bytes);
+                Hw->LastCb2Ptr = Hw->PendingCb2;
+                Hw->LastCb2Bytes = Hw->PendingCb2Bytes;
+            }
         }
     }
 
@@ -407,7 +422,7 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
          * QMDV03_00 encodes SM_CONFIG_SHARED_MEM_SIZE as 1 + (KiB / 4): 1, 3, 5, 9, 17, 26. */
         u32 smemAligned = (l->shared_bytes + 255U) & ~255U;
         u32 smemCfg = 1U;
-        BOOLEAN fastQmd0 = (count == 1U && s == 0U && Hw->Qmd0Init);
+        BOOLEAN fastQmd0 = (!useMeta && count == 1U && s == 0U && Hw->Qmd0Init);
         if (smemAligned > 65536U)      smemCfg = 26U;
         else if (smemAligned > 32768U) smemCfg = 17U;
         else if (smemAligned > 16384U) smemCfg = 9U;
@@ -440,11 +455,19 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
             }
             qmd[32] = (u32)vaCb;
             qmd[33] = (u32)(vaCb >> 32) | (1U << 18) | (((0x160U + 4096U) / 16U) << 19);
-            qmd[48] = (u32)vaCode;
-            qmd[49] = (u32)(vaCode >> 32);
+            u64 sCodeVa = useMeta ? Hw->PendingMeta[s].CodeVa : vaCode;
+            qmd[48] = (u32)sCodeVa;
+            qmd[49] = (u32)(sCodeVa >> 32);
             qmd[51] = 0x86U << 24;
         }
-        qmd[5] = Hw->DataDirty ? (0x3fU << 26) : (codeChanged ? (0x1fU << 26) : 0U);
+        qmd[5] = (s == 0 && Hw->DataDirty) ? (0x3fU << 26)
+               : (useMeta ? (s == 0 ? (0x28U << 26) : (0x08U << 26))
+               : (codeChanged ? (0x3fU << 26) : 0U));
+        if (s + 1U < count) {
+            u64 nextVaQmd = GCL_CTRL_VA_BASE + (144ULL + (u64)(s + 1U)) * GCL_PG;
+            qmd[15] = (u32)(nextVaQmd >> 8);
+            qmd[16] = 1U | (1U << 1) | (1U << 4); /* DEPENDENT_QMD0: ENABLE | ACTION_SCHEDULE | PREFETCH */
+        }
         qmd[12] = cb[3];
         qmd[13] = cb[4];
         qmd[14] = cb[5];
@@ -455,7 +478,15 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
         if (s + 1U == count) {
             qmd[26] = tag;
         }
-        if (Hw->PendingCb2 && Hw->PendingCb2Bytes > 0 && Hw->PendingCb2Bytes <= GCL_CB2_MAX_BYTES) {
+        if (useMeta) {
+            if (Hw->PendingMeta[s].Cb2Va && Hw->PendingMeta[s].Cb2Bytes > 0 && Hw->PendingMeta[s].Cb2Bytes <= GCL_CB2_MAX_BYTES) {
+                u64 sCb2Va = Hw->PendingMeta[s].Cb2Va;
+                u32 c2Units = (Hw->PendingMeta[s].Cb2Bytes + 15U) / 16U;
+                qmd[20] |= (1U << 2); /* CB2 valid */
+                qmd[36] = (u32)sCb2Va;
+                qmd[37] = (u32)(sCb2Va >> 32) | (1U << 18) | (c2Units << 19);
+            }
+        } else if (Hw->PendingCb2 && Hw->PendingCb2Bytes > 0 && Hw->PendingCb2Bytes <= GCL_CB2_MAX_BYTES) {
             u32 c2Units = (Hw->PendingCb2Bytes + 15U) / 16U;
             qmd[20] |= (1U << 2); /* CB2 valid */
             qmd[36] = (u32)vaCb2;
@@ -492,17 +523,14 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
             push[11] = 3U;
             Hw->PushInit = TRUE;
         } else if (s > 0U) {
-            push[8U  + s * 4U + 0U] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2b4U >> 2);
-            push[8U  + s * 4U + 1U] = (u32)(vaQmd >> 8);
-            push[8U  + s * 4U + 2U] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2c0U >> 2);
-            push[8U  + s * 4U + 3U] = 3U;
+            /* Chained via DEPENDENT_QMD0_POINTER; no pushbuffer launch needed for s > 0 */
         }
     }
-    Hw->Qmd0Init = (count == 1U);
+    Hw->Qmd0Init = (!useMeta && count == 1U);
 
     {
         u64 vaPush0 = GCL_CTRL_VA_BASE + 208ULL * GCL_PG;
-        u64 totalWords = 8ULL + (u64)count * 4ULL;
+        u64 totalWords = 12ULL; /* Hardware chains qmd[0]->qmd[1]->...->qmd[count-1] via DEPENDENT_QMD0 */
         ring[nextPut] = vaPush0 | (totalWords << 42);
         nextPut = (nextPut + 1U) % 512U;
     }
@@ -988,6 +1016,10 @@ static VOID GclHwWorkerThread(_In_ PVOID Context)
     if (!GclAllocDma(Hw, GCL_PG, &Hw->CtrlExtPts[0])) goto fail;
     if (!GclAllocDma(Hw, GCL_PG, &Hw->CtrlExtPts[1])) goto fail;
     if (!GclAllocDma(Hw, GCL_PG, &Hw->CtrlExtPts[2])) goto fail;
+    for (i = 0; i < GCL_CODE_ARENA_CHUNKS; i++) {
+        if (!GclAllocDma(Hw, GCL_CODE_ARENA_CHUNK_BYTES, &Hw->CodeArenaBuf[i])) break;
+        if (!GclAllocDma(Hw, GCL_PG, &Hw->CodeArenaPts[i])) { GclFreeDma(&Hw->CodeArenaBuf[i]); break; }
+    }
     if (!GclAllocDma(Hw, (SIZE_T)GCL_BATCH_SLOTS * GCL_PG, &Hw->KernelQmdBuf)) goto fail;
     if (!GclAllocDma(Hw, (SIZE_T)GCL_BATCH_SLOTS * GCL_PG, &Hw->KernelPushBuf)) goto fail;
     if (!GclAllocDma(Hw, GCL_PG, &Hw->KernelSemBuf)) goto fail;
@@ -1871,6 +1903,78 @@ NTSTATUS GclHwCopyD2D(
     }
 }
 
+BOOLEAN GclHwArenaAlloc(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_reads_bytes_(TextLen + C2Len) const UCHAR *Code,
+    _In_ ULONG TextLen,
+    _In_ ULONG C2Len,
+    _Out_ ULONGLONG *OutCodeVa,
+    _Out_ ULONGLONG *OutCb2Va)
+{
+    ULONG textAligned = (TextLen + 255U) & ~255U;
+    ULONG c2Aligned = (C2Len + 255U) & ~255U;
+    ULONG need = textAligned + c2Aligned;
+    *OutCodeVa = 0ULL;
+    *OutCb2Va = 0ULL;
+    if (!Code || TextLen == 0 || need > GCL_CODE_ARENA_CHUNK_BYTES) return FALSE;
+    while (Hw->CodeArenaChunk < GCL_CODE_ARENA_CHUNKS) {
+        ULONG c = Hw->CodeArenaChunk;
+        if (!Hw->CodeArenaBuf[c].Cpu || !Hw->CodeArenaPts[c].Cpu) return FALSE;
+        if (Hw->CodeArenaOff + need <= GCL_CODE_ARENA_CHUNK_BYTES) {
+            ULONG off = Hw->CodeArenaOff;
+            ULONGLONG baseVa = GCL_CODE_ARENA_VA_BASE + (ULONGLONG)c * GCL_CODE_ARENA_CHUNK_BYTES;
+            RtlCopyMemory(Hw->CodeArenaBuf[c].Cpu + off, Code, TextLen);
+            if (textAligned > TextLen) {
+                RtlZeroMemory(Hw->CodeArenaBuf[c].Cpu + off + TextLen, textAligned - TextLen);
+            }
+            *OutCodeVa = baseVa + off;
+            if (C2Len > 0) {
+                RtlCopyMemory(Hw->CodeArenaBuf[c].Cpu + off + textAligned, Code + TextLen, C2Len);
+                if (c2Aligned > C2Len) {
+                    RtlZeroMemory(Hw->CodeArenaBuf[c].Cpu + off + textAligned + C2Len, c2Aligned - C2Len);
+                }
+                *OutCb2Va = baseVa + off + textAligned;
+            }
+            Hw->CodeArenaOff = off + need;
+            Hw->DataDirty = TRUE;
+            KeMemoryBarrier();
+            return TRUE;
+        }
+        Hw->CodeArenaChunk++;
+        Hw->CodeArenaOff = 0U;
+    }
+    return FALSE;
+}
+
+VOID GclHwArenaReset(_Inout_ GCL_HW_CTX *Hw)
+{
+    Hw->CodeArenaChunk = 0U;
+    Hw->CodeArenaOff = 0U;
+    Hw->DataDirty = TRUE;
+}
+
+NTSTATUS GclHwSubmitBatchMeta(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_reads_(Count) const GCL6_LAUNCH_EX *Items,
+    _In_reads_(Count) const GCL_BATCH_META *Meta,
+    _In_ ULONG Count)
+{
+    LONG rc;
+    if (!Hw->HwReady) return STATUS_DEVICE_NOT_READY;
+    if (!Items || !Meta || Count == 0 || Count > GCL_BATCH_SLOTS) return STATUS_INVALID_PARAMETER;
+    Hw->PendingLaunch = Items;
+    Hw->PendingMeta = Meta;
+    Hw->PendingBatchCount = Count;
+    Hw->PendingCode = NULL;
+    Hw->PendingCodeBytes = 0;
+    Hw->PendingCb2 = NULL;
+    Hw->PendingCb2Bytes = 0;
+    rc = GclExecutePendingKernel(Hw);
+    Hw->PendingMeta = NULL;
+    Hw->PendingRc = rc;
+    return (rc == 0) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
+
 NTSTATUS GclHwSubmitBatch(
     _Inout_ GCL_HW_CTX *Hw,
     _In_reads_(Count) const GCL6_LAUNCH_EX *Items,
@@ -1887,6 +1991,7 @@ NTSTATUS GclHwSubmitBatch(
     /* WdfIoQueueDispatchSequential serializes all IOCTLs on this device; no FastMutex
      * IRQL raise/lower needed on the hot launch path. */
     Hw->PendingLaunch = Items;
+    Hw->PendingMeta = NULL;
     Hw->PendingBatchCount = Count;
     Hw->PendingCode = Code;
     Hw->PendingCodeBytes = CodeBytes;
@@ -2025,6 +2130,10 @@ VOID GclHwStop(_Inout_ GCL_HW_CTX *Hw)
     GclFreeDma(&Hw->CtrlExtPde0);
     GclFreeDma(&Hw->CtrlExtPts[0]);
     GclFreeDma(&Hw->CtrlExtPts[1]);
+    for (i = 0; i < GCL_CODE_ARENA_CHUNKS; i++) {
+        GclFreeDma(&Hw->CodeArenaBuf[i]);
+        GclFreeDma(&Hw->CodeArenaPts[i]);
+    }
     GclFreeDma(&Hw->CtrlExtPts[2]);
     GclFreeDma(&Hw->KernelQmdBuf);
     GclFreeDma(&Hw->KernelPushBuf);

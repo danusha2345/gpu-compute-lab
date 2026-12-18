@@ -232,11 +232,14 @@ typedef struct _GCL_HW_CTX {
     UINT32 NextTag;
 
     /* Dynamic multi-PDE1 VASpace: up to 64 PDE1 entries x 512 MiB = 32 GiB virtual space
-     * in addition to PDE1[2] (ctrl + 16 MiB MDL staging window).
-     * Each PDE0 is allocated lazily; each PT is allocated lazily on demand. */
-    GCL_DMA_BUF *UserPde0s[64];
-    ULONGLONG BigVaBase;
-    ULONGLONG BigVaNextPage;
+     * under PDE1[4..67] (0x80_8000_0000 .. 0x88_7fff_ffff), in addition to PDE1[2]
+     * (ctrl + 16 MiB MDL staging window). Each PDE0 & PT is allocated lazily on demand. */
+#define GCL_BIG_PDE1_START 4U
+#define GCL_BIG_PDE1_COUNT 64U
+#define GCL_BIG_VA_BASE    0x8080000000ULL
+#define GCL_BIG_MAX_PAGES  ((ULONGLONG)GCL_BIG_PDE1_COUNT * 256ULL * 512ULL) /* 32 GiB */
+    GCL_DMA_BUF BigPde0[GCL_BIG_PDE1_COUNT];
+    GCL_DMA_BUF *BigPts[GCL_BIG_PDE1_COUNT]; /* Each points to array of 256 GCL_DMA_BUF */
     GCL_VRAM_SPAN BigVaSpans[GCL_MAX_VA_SPANS];
     GCL_VRAM_SPAN VramSpans[GCL_MAX_VRAM_SPANS];
     ULONGLONG VramFreeBase;

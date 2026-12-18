@@ -1,5 +1,6 @@
 #include <cuda_runtime.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -116,6 +117,24 @@ int main(void) {
     cudaFree(d_a); cudaFree(d_b);
     if (large_err > 1e-5f) return 22;
 
+    /* 3b. Multi-PDE1 VASpace test: 2 GiB single VRAM allocation (> 4x old 490 MiB cap!) */
+    const size_t sz_2g = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+    uint8_t *d_2g = NULL;
+    if (cudaMalloc(&d_2g, sz_2g) != cudaSuccess) return 28;
+    if (cudaMemset(d_2g, 0x3c, 16ULL * 1024ULL * 1024ULL) != cudaSuccess) return 29;
+    /* Touch the very last 4 KiB page of the 2 GiB allocation (proves PDE1[4..7] all work!) */
+    uint8_t *h_tail = (uint8_t *)malloc(4096);
+    if (!h_tail) return 30;
+    for (int i = 0; i < 4096; ++i) h_tail[i] = (uint8_t)(i & 0xff);
+    if (cudaMemcpy(d_2g + sz_2g - 4096, h_tail, 4096, cudaMemcpyHostToDevice) != cudaSuccess) return 31;
+    for (int i = 0; i < 4096; ++i) h_tail[i] = 0;
+    if (cudaMemcpy(h_tail, d_2g + sz_2g - 4096, 4096, cudaMemcpyDeviceToHost) != cudaSuccess) return 32;
+    int tail_err = 0;
+    for (int i = 0; i < 4096; ++i) if (h_tail[i] != (uint8_t)(i & 0xff)) tail_err++;
+    free(h_tail);
+    cudaFree(d_2g);
+    if (tail_err) return 33;
+
     /* 4. Shared-memory block reduction (256 blocks x 256 threads = 65536 floats) */
     const int n2 = 256 * 256;
     const int blocks2 = 256;
@@ -147,8 +166,8 @@ int main(void) {
     cudaFree(d_in); cudaFree(d_sum);
     if (red_err > 1e-3f) return 14;
 
-    printf("WIN_C12_PASS dev='%s' vram_gb=%.1f saxpy_err=%g d2d_err=%g large128mb_err=%g reuse=%d reduce_err=%g\n",
+    printf("WIN_C14_PASS dev='%s' vram_gb=%.1f saxpy_err=%g d2d_err=%g large128mb_err=%g vram2gb_tail_err=%d reuse=%d reduce_err=%g\n",
            prop.name, (double)totalB / (1024.0 * 1024.0 * 1024.0),
-           (double)saxpy_err, (double)d2d_err, (double)large_err, reused_same_va, (double)red_err);
+           (double)saxpy_err, (double)d2d_err, (double)large_err, tail_err, reused_same_va, (double)red_err);
     return 0;
 }

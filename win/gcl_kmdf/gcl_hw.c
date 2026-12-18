@@ -299,6 +299,12 @@ static int GclInstallUserVaspace(_In_ GCL_HW_CTX *Hw)
         }
     }
 
+    /* Initialize 32 GiB multi-PDE1 VASpace free-list (PDE1[4..67]) */
+    RtlZeroMemory(Hw->BigVaSpans, sizeof(Hw->BigVaSpans));
+    Hw->BigVaSpans[0].StartPage = 0ULL;
+    Hw->BigVaSpans[0].CountPages = GCL_BIG_MAX_PAGES;
+    Hw->BigVaSpans[0].Used = TRUE;
+
     /* Initialize free-list with the entire dynamic user VA range */
     RtlZeroMemory(Hw->FreeSpans, sizeof(Hw->FreeSpans));
     Hw->FreeSpans[0].Start = GCL_USER_POOL_START_PAGE;
@@ -1165,6 +1171,149 @@ NTSTATUS GclHwMapPages(
     return GclHwMapPagesInternal(Hw, PagePas, 0ULL, PageCount, GpuVaOut);
 }
 
+static NTSTATUS GclHwMapBigVram(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG VidBasePa,
+    _In_ ULONG PageCount,
+    _Out_ ULONGLONG *GpuVaOut)
+{
+    ULONGLONG startPage = 0, bestStart = ~0ULL;
+    ULONG i, bestIdx = GCL_MAX_VA_SPANS;
+    u64 *pde1 = (u64 *)(Hw->ImageBuf.Cpu + 2U * GCL_PG);
+
+    ExAcquireFastMutex(&Hw->SubmitLock);
+    for (i = 0; i < GCL_MAX_VA_SPANS; i++) {
+        if (Hw->BigVaSpans[i].Used && Hw->BigVaSpans[i].CountPages >= PageCount &&
+            Hw->BigVaSpans[i].StartPage < bestStart) {
+            bestStart = Hw->BigVaSpans[i].StartPage;
+            bestIdx = i;
+        }
+    }
+    if (bestIdx >= GCL_MAX_VA_SPANS) {
+        ExReleaseFastMutex(&Hw->SubmitLock);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    startPage = Hw->BigVaSpans[bestIdx].StartPage;
+    Hw->BigVaSpans[bestIdx].StartPage += PageCount;
+    Hw->BigVaSpans[bestIdx].CountPages -= PageCount;
+    if (Hw->BigVaSpans[bestIdx].CountPages == 0) Hw->BigVaSpans[bestIdx].Used = FALSE;
+    ExReleaseFastMutex(&Hw->SubmitLock);
+
+    /* Lazily allocate PDE0 and PT pages at PASSIVE_LEVEL */
+    {
+        ULONGLONG endPage = startPage + PageCount;
+        ULONGLONG firstPtAbs = startPage / 512ULL;
+        ULONGLONG lastPtAbs = (endPage - 1ULL) / 512ULL;
+        ULONGLONG ptAbs;
+        for (ptAbs = firstPtAbs; ptAbs <= lastPtAbs; ptAbs++) {
+            ULONG p1 = (ULONG)(ptAbs / 256ULL);
+            ULONG p0 = (ULONG)(ptAbs % 256ULL);
+            if (p1 >= GCL_BIG_PDE1_COUNT) return STATUS_INSUFFICIENT_RESOURCES;
+            if (!Hw->BigPde0[p1].Cpu) {
+                GCL_DMA_BUF newPde0;
+                GCL_DMA_BUF *ptArr = (GCL_DMA_BUF *)ExAllocatePool2(
+                    POOL_FLAG_NON_PAGED, 256ULL * sizeof(GCL_DMA_BUF), 'tPgB');
+                if (!ptArr) return STATUS_INSUFFICIENT_RESOURCES;
+                if (!GclAllocDma(Hw, GCL_PG, &newPde0)) {
+                    ExFreePoolWithTag(ptArr, 'tPgB');
+                    return STATUS_INSUFFICIENT_RESOURCES;
+                }
+                ExAcquireFastMutex(&Hw->SubmitLock);
+                if (!Hw->BigPde0[p1].Cpu) {
+                    Hw->BigPde0[p1] = newPde0;
+                    Hw->BigPts[p1] = ptArr;
+                    pde1[GCL_BIG_PDE1_START + p1] = GclMakePdeSys(newPde0.Pa);
+                    newPde0.Handle = NULL;
+                    ptArr = NULL;
+                }
+                ExReleaseFastMutex(&Hw->SubmitLock);
+                if (newPde0.Handle) GclFreeDma(&newPde0);
+                if (ptArr) ExFreePoolWithTag(ptArr, 'tPgB');
+            }
+            if (!Hw->BigPts[p1][p0].Cpu) {
+                GCL_DMA_BUF newPt;
+                if (!GclAllocDma(Hw, GCL_PG, &newPt)) return STATUS_INSUFFICIENT_RESOURCES;
+                ExAcquireFastMutex(&Hw->SubmitLock);
+                if (!Hw->BigPts[p1][p0].Cpu) {
+                    Hw->BigPts[p1][p0] = newPt;
+                    ((u64 *)Hw->BigPde0[p1].Cpu)[p0 * 2U + 1U] = GclMakePdeSys(newPt.Pa);
+                    newPt.Handle = NULL;
+                }
+                ExReleaseFastMutex(&Hw->SubmitLock);
+                if (newPt.Handle) GclFreeDma(&newPt);
+            }
+        }
+    }
+
+    ExAcquireFastMutex(&Hw->SubmitLock);
+    for (i = 0; i < PageCount; i++) {
+        ULONGLONG slot = startPage + i;
+        ULONGLONG ptAbs = slot / 512ULL;
+        ULONG p1 = (ULONG)(ptAbs / 256ULL);
+        ULONG p0 = (ULONG)(ptAbs % 256ULL);
+        ((u64 *)Hw->BigPts[p1][p0].Cpu)[(ULONG)(slot % 512ULL)] =
+            GclMakePteVid(VidBasePa + (ULONGLONG)i * GCL_PG);
+    }
+    KeMemoryBarrier();
+    GclTlbInvalidate(Hw);
+    ExReleaseFastMutex(&Hw->SubmitLock);
+
+    *GpuVaOut = GCL_BIG_VA_BASE + startPage * GCL_PG;
+    return STATUS_SUCCESS;
+}
+
+static VOID GclHwUnmapBigVram(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG GpuVa,
+    _In_ ULONG PageCount)
+{
+    ULONGLONG startPage, endPage;
+    ULONG i;
+    BOOLEAN merged = FALSE;
+
+    if (!PageCount || GpuVa < GCL_BIG_VA_BASE) return;
+    startPage = (GpuVa - GCL_BIG_VA_BASE) / GCL_PG;
+    endPage = startPage + PageCount;
+
+    ExAcquireFastMutex(&Hw->SubmitLock);
+    for (i = 0; i < PageCount; i++) {
+        ULONGLONG slot = startPage + i;
+        ULONGLONG ptAbs = slot / 512ULL;
+        ULONG p1 = (ULONG)(ptAbs / 256ULL);
+        ULONG p0 = (ULONG)(ptAbs % 256ULL);
+        if (p1 < GCL_BIG_PDE1_COUNT && Hw->BigPts[p1] && Hw->BigPts[p1][p0].Cpu) {
+            ((u64 *)Hw->BigPts[p1][p0].Cpu)[(ULONG)(slot % 512ULL)] = 0ULL;
+        }
+    }
+    KeMemoryBarrier();
+    GclTlbInvalidate(Hw);
+
+    for (i = 0; i < GCL_MAX_VA_SPANS; i++) {
+        if (!Hw->BigVaSpans[i].Used) continue;
+        if (Hw->BigVaSpans[i].StartPage + Hw->BigVaSpans[i].CountPages == startPage) {
+            Hw->BigVaSpans[i].CountPages += PageCount;
+            merged = TRUE;
+            break;
+        } else if (endPage == Hw->BigVaSpans[i].StartPage) {
+            Hw->BigVaSpans[i].StartPage = startPage;
+            Hw->BigVaSpans[i].CountPages += PageCount;
+            merged = TRUE;
+            break;
+        }
+    }
+    if (!merged) {
+        for (i = 0; i < GCL_MAX_VA_SPANS; i++) {
+            if (!Hw->BigVaSpans[i].Used) {
+                Hw->BigVaSpans[i].StartPage = startPage;
+                Hw->BigVaSpans[i].CountPages = PageCount;
+                Hw->BigVaSpans[i].Used = TRUE;
+                break;
+            }
+        }
+    }
+    ExReleaseFastMutex(&Hw->SubmitLock);
+}
+
 NTSTATUS GclHwAllocVram(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG SizeBytes,
@@ -1177,7 +1326,7 @@ NTSTATUS GclHwAllocVram(
     ULONG i, bestIdx = GCL_MAX_VRAM_SPANS;
     NTSTATUS st;
 
-    if (!Hw->HwReady || !Hw->VramReady || !Hw->StagingVa || needPages == 0 || needPages > GCL_MAX_USER_PAGES) {
+    if (!Hw->HwReady || !Hw->VramReady || !Hw->StagingVa || needPages == 0 || needPages > GCL_BIG_MAX_PAGES) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -1199,7 +1348,15 @@ NTSTATUS GclHwAllocVram(
     if (Hw->VramSpans[bestIdx].CountPages == 0) Hw->VramSpans[bestIdx].Used = FALSE;
     ExReleaseFastMutex(&Hw->SubmitLock);
 
-    st = GclHwMapPagesInternal(Hw, NULL, startPage * GCL_PG, (ULONG)needPages, GpuVaOut);
+    /* Route large allocations (> 16 MiB) into 32 GiB multi-PDE1 VASpace (PDE1[4..67]) */
+    if (needPages > 4096ULL) {
+        st = GclHwMapBigVram(Hw, startPage * GCL_PG, (ULONG)needPages, GpuVaOut);
+    } else {
+        st = GclHwMapPagesInternal(Hw, NULL, startPage * GCL_PG, (ULONG)needPages, GpuVaOut);
+        if (!NT_SUCCESS(st)) {
+            st = GclHwMapBigVram(Hw, startPage * GCL_PG, (ULONG)needPages, GpuVaOut);
+        }
+    }
     if (!NT_SUCCESS(st)) {
         ExAcquireFastMutex(&Hw->SubmitLock);
         for (i = 0; i < GCL_MAX_VRAM_SPANS; i++) {
@@ -1229,7 +1386,11 @@ VOID GclHwFreeVram(
     ULONG i;
     BOOLEAN merged = FALSE;
 
-    GclHwUnmapPages(Hw, GpuVa, PageCount);
+    if (GpuVa >= GCL_BIG_VA_BASE) {
+        GclHwUnmapBigVram(Hw, GpuVa, PageCount);
+    } else {
+        GclHwUnmapPages(Hw, GpuVa, PageCount);
+    }
 
     ExAcquireFastMutex(&Hw->SubmitLock);
     for (i = 0; i < GCL_MAX_VRAM_SPANS; i++) {
@@ -1502,6 +1663,15 @@ VOID GclHwStop(_Inout_ GCL_HW_CTX *Hw)
         KeWaitForSingleObject(Hw->WorkerThread, Executive, KernelMode, FALSE, NULL);
         ObDereferenceObject(Hw->WorkerThread);
         Hw->WorkerThread = NULL;
+    }
+    for (i = 0; i < GCL_BIG_PDE1_COUNT; i++) {
+        if (Hw->BigPts[i]) {
+            ULONG j;
+            for (j = 0; j < 256U; j++) GclFreeDma(&Hw->BigPts[i][j]);
+            ExFreePoolWithTag(Hw->BigPts[i], 'tPgB');
+            Hw->BigPts[i] = NULL;
+        }
+        GclFreeDma(&Hw->BigPde0[i]);
     }
     for (i = 0; i < Hw->RxChunkCount; i++) GclFreeDma(&Hw->RxChunks[i]);
     for (i = 0; i < GCL_MAX_USER_PTS; i++) GclFreeDma(&Hw->UserPts[i]);

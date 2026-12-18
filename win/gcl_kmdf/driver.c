@@ -320,7 +320,8 @@ VOID Gcl6EvtIoDeviceControl(
                         BOOLEAN isGpuVram = FALSE;
                         ULONG i;
 
-                        if (ext->Hw.HwReady && ext->Hw.VramReady && alen > 0 && alen <= ((ULONGLONG)GCL_MAX_USER_PAGES * 4096ULL)) {
+                        if (ext->Hw.HwReady && ext->Hw.VramReady && alen > 0 &&
+                            alen <= (ext->Hw.VramFreeLimit - ext->Hw.VramFreeBase)) {
                             if (NT_SUCCESS(GclHwAllocVram(&ext->Hw, alen, &gpuVa, &vramPa, &vramPages))) {
                                 mapped = TRUE;
                                 isGpuVram = TRUE;

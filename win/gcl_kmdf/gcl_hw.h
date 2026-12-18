@@ -44,24 +44,36 @@
  *   PT[0] slot 16..79  : CB0 batch ring (64 x 4 KiB)
  *   PT[0] slot 80..143 : QMDV03_00 batch ring (64 x 4 KiB)
  *   PT[0] slot 144..207: Pushbuffer batch ring (64 x 4 KiB)
- *   PT[0] slot 256..   : Dynamic user pages up to 254 PTs (508 MiB in PDE1[2])
+ *   PT[1..8]           : Cached sysmem staging buffer (16 MiB, always mapped for GPU copy DMA)
+ *   PT[9..253]         : Dynamic user VRAM pages (490 MiB in PDE1[2]; expanded in Cycle 10)
  */
 #define GCL_MAX_USER_PTS 254U
 #define GCL_BATCH_SLOTS 64U
+#define GCL_STAGING_PT_START 1U
+#define GCL_STAGING_PT_COUNT 8U
+#define GCL_STAGING_BYTES (GCL_STAGING_PT_COUNT * 512ULL * GCL_PG) /* 16 MiB */
+#define GCL_STAGING_VA_BASE (GCL_USER_VA_BASE + (ULONGLONG)GCL_STAGING_PT_START * 512ULL * GCL_PG)
 #define GCL_USER_VA_BASE 0x8040400000ULL
 #define GCL_CTRL_VA_BASE GCL_USER_VA_BASE
-#define GCL_USER_POOL_START_PAGE 256U
+#define GCL_USER_POOL_START_PAGE ((GCL_STAGING_PT_START + GCL_STAGING_PT_COUNT) * 512U) /* PT[9] */
 #define GCL_MAX_USER_PAGES (GCL_MAX_USER_PTS * 512U)
 #define GCL_CODE_PAGES 8U
 #define GCL_CODE_MAX_BYTES (GCL_CODE_PAGES * GCL_PG)
 
 #define GCL_MAX_VA_SPANS 1024U
+#define GCL_MAX_VRAM_SPANS 1024U
 
 typedef struct _GCL_VA_SPAN {
     ULONG Start;
     ULONG Count;
     BOOLEAN Used;
 } GCL_VA_SPAN;
+
+typedef struct _GCL_VRAM_SPAN {
+    ULONGLONG StartPage;
+    ULONGLONG CountPages;
+    BOOLEAN Used;
+} GCL_VRAM_SPAN;
 
 typedef struct _GCL_DMA_BUF {
     WDFCOMMONBUFFER Handle;
@@ -219,6 +231,23 @@ typedef struct _GCL_HW_CTX {
     ULONG TotalMappedPages;
     UINT32 NextTag;
 
+    /* Real GDDR6X VRAM physical allocator (64-bit page spans, GPU-agnostic) */
+    GCL_VRAM_SPAN VramSpans[GCL_MAX_VRAM_SPANS];
+    ULONGLONG VramFreeBase;
+    ULONGLONG VramFreeLimit;
+    BOOLEAN VramReady;
+
+    /* Cached coherent host staging buffer for GPU copy kernel H2D/D2H DMA */
+    PUCHAR StagingCpu;
+    ULONGLONG StagingBytes;
+    ULONGLONG StagingVa;
+
+    /* Last loaded kernel cache (skip redundant 32 KiB zero+copy on repeated launches) */
+    const UCHAR *LastCodePtr;
+    ULONG LastCodeBytes;
+    const UCHAR *LastCb2Ptr;
+    ULONG LastCb2Bytes;
+
     /* Pending kernel submission (1..GCL_BATCH_SLOTS sharing Code/Cb2) */
     volatile BOOLEAN HasPendingWork;
     const GCL6_LAUNCH_EX *PendingLaunch;
@@ -243,6 +272,24 @@ VOID GclHwUnmapPages(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG GpuVa,
     _In_ ULONG PageCount);
+NTSTATUS GclHwAllocVram(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG SizeBytes,
+    _Out_ ULONGLONG *GpuVaOut,
+    _Out_ ULONGLONG *PhysBaseOut,
+    _Out_ ULONG *PageCountOut);
+VOID GclHwFreeVram(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG GpuVa,
+    _In_ ULONGLONG PhysBase,
+    _In_ ULONG PageCount);
+NTSTATUS GclHwCopyVram(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG GpuVa,
+    _In_ ULONGLONG Offset,
+    _In_ PVOID UserBuf,
+    _In_ ULONGLONG Bytes,
+    _In_ BOOLEAN IsWrite);
 NTSTATUS GclHwSubmitKernel(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ const GCL6_LAUNCH_EX *Launch,

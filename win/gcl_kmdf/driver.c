@@ -24,6 +24,9 @@ typedef struct _GCL6_BUF {
     PUCHAR *ChunkCpu;
     ULONG ChunkCount;
     BOOLEAN MappedInGpu;
+    BOOLEAN IsGpuVram;
+    ULONGLONG VramPa;
+    ULONG VramPages;
 } GCL6_BUF;
 
 typedef struct _GCL6_PROG {
@@ -286,10 +289,19 @@ VOID Gcl6EvtIoDeviceControl(
                         PUCHAR *chunkCpu = NULL;
                         ULONG chunkCount = 0;
                         ULONGLONG gpuVa = 0;
+                        ULONGLONG vramPa = 0;
+                        ULONG vramPages = 0;
                         BOOLEAN mapped = FALSE;
+                        BOOLEAN isGpuVram = FALSE;
                         ULONG i;
 
-                        if (ext->Hw.HwReady && ext->DmaEnabler && alen > 0 && alen <= ((ULONGLONG)GCL_MAX_USER_PAGES * 4096ULL)) {
+                        if (ext->Hw.HwReady && ext->Hw.VramReady && alen > 0 && alen <= ((ULONGLONG)GCL_MAX_USER_PAGES * 4096ULL)) {
+                            if (NT_SUCCESS(GclHwAllocVram(&ext->Hw, alen, &gpuVa, &vramPa, &vramPages))) {
+                                mapped = TRUE;
+                                isGpuVram = TRUE;
+                            }
+                        }
+                        if (!isGpuVram && ext->Hw.HwReady && ext->DmaEnabler && alen > 0 && alen <= ((ULONGLONG)GCL_MAX_USER_PAGES * 4096ULL)) {
                             ULONG nPages = (ULONG)(alen / 4096ULL);
                             ULONG nChunks = (ULONG)((alen + GCL6_DMA_CHUNK_BYTES - 1ULL) / GCL6_DMA_CHUNK_BYTES);
                             ULONGLONG *pas = (ULONGLONG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, nPages * sizeof(ULONGLONG), 'pAlG');
@@ -346,6 +358,9 @@ VOID Gcl6EvtIoDeviceControl(
                                 ext->Bufs[i].ChunkCpu = chunkCpu;
                                 ext->Bufs[i].ChunkCount = chunkCount;
                                 ext->Bufs[i].MappedInGpu = mapped;
+                                ext->Bufs[i].IsGpuVram = isGpuVram;
+                                ext->Bufs[i].VramPa = vramPa;
+                                ext->Bufs[i].VramPages = vramPages;
                                 ext->VramPoolOff += alen;
                                 chunks = NULL;
                                 chunkCpu = NULL;
@@ -364,8 +379,9 @@ VOID Gcl6EvtIoDeviceControl(
                         WDFCOMMONBUFFER *oldChunks = NULL;
                         PUCHAR *oldCpu = NULL;
                         ULONG oldCnt = 0;
-                        ULONGLONG oldVa = 0, oldLen = 0;
-                        BOOLEAN wasMapped = FALSE;
+                        ULONGLONG oldVa = 0, oldLen = 0, oldVramPa = 0;
+                        ULONG oldVramPages = 0;
+                        BOOLEAN wasMapped = FALSE, wasGpuVram = FALSE;
                         WdfSpinLockAcquire(ext->HwLock);
                         if (ext->Bufs[hdr[2] - 1].Used) {
                             oldChunks = ext->Bufs[hdr[2] - 1].Chunks;
@@ -373,18 +389,26 @@ VOID Gcl6EvtIoDeviceControl(
                             oldCnt = ext->Bufs[hdr[2] - 1].ChunkCount;
                             oldVa = ext->Bufs[hdr[2] - 1].Va;
                             oldLen = ext->Bufs[hdr[2] - 1].Len;
+                            oldVramPa = ext->Bufs[hdr[2] - 1].VramPa;
+                            oldVramPages = ext->Bufs[hdr[2] - 1].VramPages;
                             wasMapped = ext->Bufs[hdr[2] - 1].MappedInGpu;
+                            wasGpuVram = ext->Bufs[hdr[2] - 1].IsGpuVram;
                             if (ext->VramPoolOff >= oldLen) ext->VramPoolOff -= oldLen;
                             ext->Bufs[hdr[2] - 1].Chunks = NULL;
                             ext->Bufs[hdr[2] - 1].ChunkCpu = NULL;
                             ext->Bufs[hdr[2] - 1].ChunkCount = 0;
                             ext->Bufs[hdr[2] - 1].MappedInGpu = FALSE;
+                            ext->Bufs[hdr[2] - 1].IsGpuVram = FALSE;
+                            ext->Bufs[hdr[2] - 1].VramPa = 0;
+                            ext->Bufs[hdr[2] - 1].VramPages = 0;
                             ext->Bufs[hdr[2] - 1].Used = FALSE;
                             ext->Bufs[hdr[2] - 1].Len = 0;
                             ext->Bufs[hdr[2] - 1].Va = 0;
                         }
                         WdfSpinLockRelease(ext->HwLock);
-                        if (wasMapped && oldVa && oldLen) {
+                        if (wasMapped && wasGpuVram && oldVa && oldVramPages) {
+                            GclHwFreeVram(&ext->Hw, oldVa, oldVramPa, oldVramPages);
+                        } else if (wasMapped && oldVa && oldLen) {
                             GclHwUnmapPages(&ext->Hw, oldVa, (ULONG)(oldLen / 4096ULL));
                         }
                         if (oldChunks) {
@@ -633,7 +657,12 @@ VOID Gcl6EvtIoDeviceControl(
                 ULONGLONG done = 0;
                 GCL6_BUF *binfo = (xf->buf_id >= 1 && xf->buf_id <= GCL6_MAX_BUFS) ? &ext->Bufs[xf->buf_id - 1] : NULL;
                 BOOLEAN isWrite = (xf->is_write == 1U || (xf->is_write & ~GCL6_XFER_STAGE_WAIT_OTHER) == GCL6_XFER_STAGE_H2D);
-                if (xf->user_ptr && xf->len && xf->is_write != GCL6_XFER_STAGE_WAIT && binfo && binfo->ChunkCpu && binfo->ChunkCount) {
+                if (xf->user_ptr && xf->len && xf->is_write != GCL6_XFER_STAGE_WAIT && binfo && binfo->IsGpuVram) {
+                    ULONGLONG maxLen = (binfo->Len > xf->offset) ? (binfo->Len - xf->offset) : 0ULL;
+                    ULONGLONG total = (xf->len < maxLen) ? xf->len : maxLen;
+                    status = GclHwCopyVram(&ext->Hw, binfo->Va, xf->offset, (PVOID)(ULONG_PTR)xf->user_ptr, total, isWrite);
+                    if (NT_SUCCESS(status)) done = total;
+                } else if (xf->user_ptr && xf->len && xf->is_write != GCL6_XFER_STAGE_WAIT && binfo && binfo->ChunkCpu && binfo->ChunkCount) {
                     ULONGLONG maxLen = (binfo->Len > xf->offset) ? (binfo->Len - xf->offset) : 0ULL;
                     ULONGLONG total = (xf->len < maxLen) ? xf->len : maxLen;
                     ULONGLONG curOff = xf->offset;

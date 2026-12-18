@@ -101,6 +101,9 @@ static CRITICAL_SECTION g_cs;
 static int g_cs_init = 0;
 static int g_inited = 0;
 static int g_nvcuda_log = -1;
+static int g_any_batch = 0;
+static LARGE_INTEGER g_qpc_freq = { 0 };
+static gcl_drv_buf *g_last_buf = NULL;
 static gcl_drv_dev g_devs[GCL_MAX_DEVS];
 static int g_ndevs = 0;
 static int g_cur_dev = 0;
@@ -118,6 +121,8 @@ static CUresult flush_dev_batch(int dev) {
     uint32_t n = dc->nbatch;
     if (!n) return CUDA_SUCCESS;
     dc->nbatch = 0;
+    g_any_batch -= (int)n;
+    if (g_any_batch < 0) g_any_batch = 0;
     DWORD ret = 0;
     if (n == 1) {
         return DeviceIoControl(dc->h, IOCTL_GCL6_LAUNCH_EX,
@@ -154,6 +159,7 @@ static CUresult flush_dev_batch(int dev) {
 }
 
 static CUresult flush_all_batches(void) {
+    if (!g_any_batch) return CUDA_SUCCESS;
     CUresult rc = CUDA_SUCCESS;
     for (int i = 0; i < g_ndevs; i++) {
         if (g_devs[i].nbatch) {
@@ -189,9 +195,15 @@ static int drv_req(HANDLE h, uint64_t op, uint64_t a0, uint64_t a1,
 }
 
 static gcl_drv_buf *find_buf_dev(uint64_t va, int dev, uint64_t *off) {
+    gcl_drv_buf *lb = g_last_buf;
+    if (lb && lb->used && (dev < 0 || lb->dev == dev) && va >= lb->va && va < lb->va + lb->len) {
+        if (off) *off = va - lb->va;
+        return lb;
+    }
     for (int i = 0; i < GCL_MAX_BUFS; i++) {
         if (g_bufs[i].used && (dev < 0 || g_bufs[i].dev == dev) &&
             va >= g_bufs[i].va && va < g_bufs[i].va + g_bufs[i].len) {
+            g_last_buf = &g_bufs[i];
             if (off) *off = va - g_bufs[i].va;
             return &g_bufs[i];
         }
@@ -518,6 +530,7 @@ DLLEXPORT CUresult cuMemFree_v2(CUdeviceptr dptr) {
     if (b && off == 0) {
         if (g_devs[b->dev].nbatch) flush_dev_batch(b->dev);
         drv_req(g_devs[b->dev].h, GCL6_OP_FREE, b->id, 0, NULL, 0, NULL, NULL);
+        if (g_last_buf == b) g_last_buf = NULL;
         b->used = 0;
     }
     LeaveCriticalSection(&g_cs);
@@ -753,7 +766,6 @@ DLLEXPORT CUresult cuLaunchKernel(
         if (r != CUDA_SUCCESS) return r;
     }
     GCL6_LAUNCH_EX *ex = &dc->batch[dc->nbatch];
-    memset(ex, 0, sizeof(*ex));
     ex->magic = GCL6_MAGIC;
     ex->grid[0] = gx; ex->grid[1] = gy; ex->grid[2] = gz;
     ex->block[0] = bx; ex->block[1] = by; ex->block[2] = bz;
@@ -761,6 +773,7 @@ DLLEXPORT CUresult cuLaunchKernel(
     ex->regs = fn->regs;
     ex->lmem_bytes = fn->lmem;
     ex->prog_id = fn->prog_id;
+    ex->buf_count = 0;
     ex->param_bytes = fn->param_bytes;
     if (kernelParams) {
         for (int i = 0; i < fn->nparams; ++i) {
@@ -783,6 +796,7 @@ DLLEXPORT CUresult cuLaunchKernel(
         }
     }
     dc->nbatch++;
+    g_any_batch++;
     NLOG("[nvcuda] cuLaunchKernel(%s, %u,%u,%u, %u,%u,%u) queued=%u\n",
          fn->name, gx, gy, gz, bx, by, bz, dc->nbatch);
     {
@@ -823,8 +837,8 @@ DLLEXPORT CUresult cuEventSynchronize(CUevent hEvent) { (void)hEvent; return flu
 DLLEXPORT CUresult cuEventQuery(CUevent hEvent) { (void)hEvent; return flush_all_batches(); }
 DLLEXPORT CUresult cuEventElapsedTime(float *pMilliseconds, CUevent hStart, CUevent hEnd) {
     if (!pMilliseconds || !hStart || !hEnd) return CUDA_ERROR_INVALID_VALUE;
-    LARGE_INTEGER f; QueryPerformanceFrequency(&f);
-    *pMilliseconds = (float)((double)(((gcl_drv_event *)hEnd)->ts.QuadPart - ((gcl_drv_event *)hStart)->ts.QuadPart) * 1000.0 / (double)f.QuadPart);
+    if (!g_qpc_freq.QuadPart) QueryPerformanceFrequency(&g_qpc_freq);
+    *pMilliseconds = (float)((double)(((gcl_drv_event *)hEnd)->ts.QuadPart - ((gcl_drv_event *)hStart)->ts.QuadPart) * 1000.0 / (double)g_qpc_freq.QuadPart);
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuDeviceCanAccessPeer(int *canAccessPeer, CUdevice dev, CUdevice peerDev) {

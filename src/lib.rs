@@ -20,6 +20,7 @@ pub mod persistent;
 pub mod pipe;
 pub mod scheduler;
 mod transfer;
+pub mod vendor_hal;
 pub mod vulkan;
 
 /// One upload, ordered in-place dispatches, one completed readback.

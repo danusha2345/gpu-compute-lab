@@ -342,7 +342,8 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
         return -22;
     }
 
-    if (Hw->PendingCode != Hw->LastCodePtr || Hw->PendingCodeBytes != Hw->LastCodeBytes) {
+    BOOLEAN codeChanged = (Hw->PendingCode != Hw->LastCodePtr || Hw->PendingCodeBytes != Hw->LastCodeBytes);
+    if (codeChanged) {
         RtlCopyMemory(Hw->KernelCodeBuf.Cpu, Hw->PendingCode, Hw->PendingCodeBytes);
         if (Hw->PendingCodeBytes < Hw->LastCodeBytes) {
             RtlZeroMemory(Hw->KernelCodeBuf.Cpu + Hw->PendingCodeBytes, Hw->LastCodeBytes - Hw->PendingCodeBytes);
@@ -395,7 +396,9 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
 
         RtlZeroMemory(qmd, 64 * sizeof(u32));
         qmd[4] = 1U << 6;
-        qmd[5] = 0x3fU << 26;
+        /* Invalidate all shader caches only on first launch of a batch when code changed
+         * (or on s==0 always for data coherency across H2D); skip redundant flushes for s > 0. */
+        qmd[5] = (s == 0) ? (codeChanged ? (0x3fU << 26) : (0x1fU << 26)) : 0U;
         qmd[11] = (1U << 16) | (1U << 26);
         qmd[12] = cb[3];
         qmd[13] = cb[4];

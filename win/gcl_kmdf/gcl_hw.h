@@ -35,9 +35,32 @@
 #define GCL_INV_UPPER 0xb830a4U
 #define GCL_INV_CMD 0xb830b0U
 
-#define GCL_USER_PT_COUNT 16U
+/*
+ * Dynamic GPU VASpace layout (under PDE1[2] = 0x80_4000_0000..0x80_5fff_ffff,
+ * leaving PDE1[3] = 0x80_6000_0000 untouched for GR context tables):
+ *   PT[0] slot 0..7  : Kernel code (32 KiB)
+ *   PT[0] slot 8     : CB0 (constants + launch params)
+ *   PT[0] slot 9     : CB2 (.nv.constant2)
+ *   PT[0] slot 10    : QMDV03_00
+ *   PT[0] slot 11    : Pushbuffer (C7C0)
+ *   PT[0] slot 12    : Release semaphore
+ *   PT[0] slot 16..  : Dynamic user pages up to 254 PTs (508 MiB in PDE1[2])
+ */
+#define GCL_MAX_USER_PTS 254U
 #define GCL_USER_VA_BASE 0x8040400000ULL
-#define GCL_USER_VA_STRIDE (2ULL * 1024ULL * 1024ULL)
+#define GCL_CTRL_VA_BASE GCL_USER_VA_BASE
+#define GCL_USER_POOL_START_PAGE 16U
+#define GCL_MAX_USER_PAGES (GCL_MAX_USER_PTS * 512U)
+#define GCL_CODE_PAGES 8U
+#define GCL_CODE_MAX_BYTES (GCL_CODE_PAGES * GCL_PG)
+
+#define GCL_MAX_VA_SPANS 1024U
+
+typedef struct _GCL_VA_SPAN {
+    ULONG Start;
+    ULONG Count;
+    BOOLEAN Used;
+} GCL_VA_SPAN;
 
 typedef struct _GCL_DMA_BUF {
     WDFCOMMONBUFFER Handle;
@@ -73,6 +96,8 @@ typedef struct _GCL_HW_CTX {
     ULONGLONG Bar1Pa;
     ULONGLONG Bar3Pa;
     ULONG PciBdf;
+    UINT32 BoardId;       /* ((DeviceId << 16) | VendorId) read from PCI config */
+    ULONGLONG VramBytes;  /* Detected VRAM size from GPU bounds register */
 
     KEVENT ReadyEvent;
     KEVENT WorkEvent;
@@ -124,12 +149,13 @@ typedef struct _GCL_HW_CTX {
     GCL_DMA_BUF GrBuf;
     GCL_DMA_BUF ChannelBuf;
     GCL_DMA_BUF MethodBuf;
-    GCL_DMA_BUF UserPts[GCL_USER_PT_COUNT];
-    GCL_DMA_BUF KernelCodeBuf;
-    GCL_DMA_BUF KernelCbBuf;
-    GCL_DMA_BUF KernelQmdBuf;
-    GCL_DMA_BUF KernelPushBuf;
-    GCL_DMA_BUF KernelSemBuf;
+    GCL_DMA_BUF UserPts[GCL_MAX_USER_PTS]; /* Allocated lazily on demand */
+    GCL_DMA_BUF KernelCodeBuf;             /* 32 KiB = 8 pages */
+    GCL_DMA_BUF KernelCbBuf;               /* 4 KiB CB0 */
+    GCL_DMA_BUF KernelCb2Buf;              /* 4 KiB CB2 (.nv.constant2) */
+    GCL_DMA_BUF KernelQmdBuf;              /* 4 KiB QMDV03_00 */
+    GCL_DMA_BUF KernelPushBuf;             /* 4 KiB pushbuffer */
+    GCL_DMA_BUF KernelSemBuf;              /* 4 KiB release semaphore */
 
     PUCHAR WorkCpu;
     PUCHAR LeafCpu;
@@ -186,13 +212,19 @@ typedef struct _GCL_HW_CTX {
     BOOLEAN GrEnabled;
     BOOLEAN GrDisabled;
 
-    /* User VA allocator & pending work */
-    ULONG NextUserPage;
+    /* Dynamic VA allocator with free-list & coalescing */
+    GCL_VA_SPAN FreeSpans[GCL_MAX_VA_SPANS];
+    ULONG FreeSpanCount;
+    ULONG TotalMappedPages;
     UINT32 NextTag;
+
+    /* Pending kernel submission */
     volatile BOOLEAN HasPendingWork;
     const GCL6_LAUNCH_EX *PendingLaunch;
     const UCHAR *PendingCode;
     ULONG PendingCodeBytes;
+    const UCHAR *PendingCb2;
+    ULONG PendingCb2Bytes;
     LONG PendingRc;
     ULONGLONG PendingSemVal;
 } GCL_HW_CTX;
@@ -205,10 +237,16 @@ NTSTATUS GclHwMapPages(
     _In_reads_(PageCount) const ULONGLONG *PagePas,
     _In_ ULONG PageCount,
     _Out_ ULONGLONG *GpuVaOut);
+VOID GclHwUnmapPages(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG GpuVa,
+    _In_ ULONG PageCount);
 NTSTATUS GclHwSubmitKernel(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ const GCL6_LAUNCH_EX *Launch,
     _In_reads_bytes_(CodeBytes) const UCHAR *Code,
-    _In_ ULONG CodeBytes);
+    _In_ ULONG CodeBytes,
+    _In_reads_bytes_opt_(Cb2Bytes) const UCHAR *Cb2,
+    _In_ ULONG Cb2Bytes);
 
 #endif

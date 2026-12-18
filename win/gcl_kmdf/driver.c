@@ -12,6 +12,7 @@ static const GUID GCL_BUS_IF_GUID = { 0x496B8280L, 0x6F25, 0x11D0, { 0xBE, 0xAF,
 #define GCL6_PIN_VA       0x804c800000ULL
 #define GCL6_XFER_BYTES   (4ULL * 1024ULL * 1024ULL)
 #define GCL6_RING_BYTES   (512ULL * 1024ULL)
+#define GCL6_DMA_CHUNK_BYTES (2ULL * 1024ULL * 1024ULL)
 
 typedef struct _GCL6_BUF {
     BOOLEAN Used;
@@ -19,9 +20,10 @@ typedef struct _GCL6_BUF {
     ULONGLONG Va;
     ULONGLONG Off;
     ULONGLONG Len;
-    WDFCOMMONBUFFER DmaCb;
-    PUCHAR DmaCpu;
-    ULONGLONG DmaPa;
+    WDFCOMMONBUFFER *Chunks;
+    PUCHAR *ChunkCpu;
+    ULONG ChunkCount;
+    BOOLEAN MappedInGpu;
 } GCL6_BUF;
 
 typedef struct _GCL6_PROG {
@@ -161,7 +163,12 @@ NTSTATUS Gcl6EvtPrepareHardware(
         }
         if (NT_SUCCESS(WdfFdoQueryForInterface(Device, &GCL_BUS_IF_GUID,
                                                (PINTERFACE)&ext->Hw.BusIf, sizeof(BUS_INTERFACE_STANDARD), 1, NULL))) {
+            UINT32 id = 0;
             ext->Hw.HasBusIf = TRUE;
+            if (ext->Hw.BusIf.GetBusData(ext->Hw.BusIf.Context, PCI_WHICHSPACE_CONFIG, &id, 0, sizeof(id)) == sizeof(id) &&
+                id != 0 && id != 0xFFFFFFFFU) {
+                ext->Hw.BoardId = id;
+            }
         }
     }
     return STATUS_SUCCESS;
@@ -178,10 +185,16 @@ NTSTATUS Gcl6EvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resourc
         ext->Hw.HasBusIf = FALSE;
     }
     for (i = 0; i < GCL6_MAX_BUFS; i++) {
-        if (ext->Bufs[i].DmaCb) {
-            WdfObjectDelete(ext->Bufs[i].DmaCb);
-            ext->Bufs[i].DmaCb = NULL;
-            ext->Bufs[i].DmaCpu = NULL;
+        if (ext->Bufs[i].Chunks) {
+            ULONG c;
+            for (c = 0; c < ext->Bufs[i].ChunkCount; c++) {
+                if (ext->Bufs[i].Chunks[c]) WdfObjectDelete(ext->Bufs[i].Chunks[c]);
+            }
+            ExFreePoolWithTag(ext->Bufs[i].Chunks, 'cBlG');
+            if (ext->Bufs[i].ChunkCpu) ExFreePoolWithTag(ext->Bufs[i].ChunkCpu, 'cPlG');
+            ext->Bufs[i].Chunks = NULL;
+            ext->Bufs[i].ChunkCpu = NULL;
+            ext->Bufs[i].ChunkCount = 0;
         }
     }
     Gcl6UnpinUserLocked(ext);
@@ -269,64 +282,121 @@ VOID Gcl6EvtIoDeviceControl(
                     rep[1] = hdr[1];
                     if (hdr[1] == GCL6_OP_ALLOC_VRAM) {
                         ULONGLONG alen = (hdr[2] + 4095ULL) & ~4095ULL;
-                        WDFCOMMONBUFFER dmaCb = NULL;
-                        PUCHAR dmaCpu = NULL;
-                        ULONGLONG dmaPa = 0, gpuVa = 0;
+                        WDFCOMMONBUFFER *chunks = NULL;
+                        PUCHAR *chunkCpu = NULL;
+                        ULONG chunkCount = 0;
+                        ULONGLONG gpuVa = 0;
+                        BOOLEAN mapped = FALSE;
                         ULONG i;
 
-                        if (ext->Hw.HwReady && ext->DmaEnabler && alen > 0 && alen <= (16ULL << 20)) {
-                            if (NT_SUCCESS(WdfCommonBufferCreate(ext->DmaEnabler, (SIZE_T)alen, WDF_NO_OBJECT_ATTRIBUTES, &dmaCb))) {
-                                PHYSICAL_ADDRESS la = WdfCommonBufferGetAlignedLogicalAddress(dmaCb);
-                                ULONG nPages = (ULONG)(alen / 4096ULL);
-                                ULONGLONG *pas = (ULONGLONG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, nPages * sizeof(ULONGLONG), 'pAlG');
-                                dmaCpu = (PUCHAR)WdfCommonBufferGetAlignedVirtualAddress(dmaCb);
-                                dmaPa = (ULONGLONG)la.QuadPart;
-                                RtlZeroMemory(dmaCpu, (SIZE_T)alen);
-                                if (pas) {
-                                    ULONG p;
-                                    for (p = 0; p < nPages; p++) pas[p] = dmaPa + (ULONGLONG)p * 4096ULL;
-                                    if (!NT_SUCCESS(GclHwMapPages(&ext->Hw, pas, nPages, &gpuVa))) {
-                                        WdfObjectDelete(dmaCb);
-                                        dmaCb = NULL; dmaCpu = NULL; dmaPa = 0; gpuVa = 0;
+                        if (ext->Hw.HwReady && ext->DmaEnabler && alen > 0 && alen <= ((ULONGLONG)GCL_MAX_USER_PAGES * 4096ULL)) {
+                            ULONG nPages = (ULONG)(alen / 4096ULL);
+                            ULONG nChunks = (ULONG)((alen + GCL6_DMA_CHUNK_BYTES - 1ULL) / GCL6_DMA_CHUNK_BYTES);
+                            ULONGLONG *pas = (ULONGLONG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, nPages * sizeof(ULONGLONG), 'pAlG');
+                            chunks = (WDFCOMMONBUFFER *)ExAllocatePool2(POOL_FLAG_NON_PAGED, nChunks * sizeof(WDFCOMMONBUFFER), 'cBlG');
+                            chunkCpu = (PUCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, nChunks * sizeof(PUCHAR), 'cPlG');
+                            if (pas && chunks && chunkCpu) {
+                                ULONG c, pageCur = 0;
+                                BOOLEAN ok = TRUE;
+                                ULONGLONG rem = alen;
+                                for (c = 0; c < nChunks; c++) {
+                                    SIZE_T csz = (SIZE_T)((rem < GCL6_DMA_CHUNK_BYTES) ? rem : GCL6_DMA_CHUNK_BYTES);
+                                    if (!NT_SUCCESS(WdfCommonBufferCreate(ext->DmaEnabler, csz, WDF_NO_OBJECT_ATTRIBUTES, &chunks[c]))) {
+                                        ok = FALSE;
+                                        break;
                                     }
-                                    ExFreePoolWithTag(pas, 'pAlG');
+                                    chunkCount++;
+                                    chunkCpu[c] = (PUCHAR)WdfCommonBufferGetAlignedVirtualAddress(chunks[c]);
+                                    RtlZeroMemory(chunkCpu[c], csz);
+                                    {
+                                        PHYSICAL_ADDRESS la = WdfCommonBufferGetAlignedLogicalAddress(chunks[c]);
+                                        ULONG cp = (ULONG)(csz / 4096ULL), p;
+                                        for (p = 0; p < cp; p++) pas[pageCur++] = (ULONGLONG)la.QuadPart + (ULONGLONG)p * 4096ULL;
+                                    }
+                                    rem -= csz;
                                 }
+                                if (ok && NT_SUCCESS(GclHwMapPages(&ext->Hw, pas, nPages, &gpuVa))) {
+                                    mapped = TRUE;
+                                } else {
+                                    for (c = 0; c < chunkCount; c++) {
+                                        if (chunks[c]) WdfObjectDelete(chunks[c]);
+                                    }
+                                    chunkCount = 0;
+                                    gpuVa = 0;
+                                    ExFreePoolWithTag(chunks, 'cBlG'); chunks = NULL;
+                                    ExFreePoolWithTag(chunkCpu, 'cPlG'); chunkCpu = NULL;
+                                }
+                            } else {
+                                if (chunks) { ExFreePoolWithTag(chunks, 'cBlG'); chunks = NULL; }
+                                if (chunkCpu) { ExFreePoolWithTag(chunkCpu, 'cPlG'); chunkCpu = NULL; }
                             }
+                            if (pas) ExFreePoolWithTag(pas, 'pAlG');
                         }
 
                         WdfSpinLockAcquire(ext->HwLock);
                         for (i = 0; i < GCL6_MAX_BUFS; i++) {
-                            if (!ext->Bufs[i].Used && ext->VramPoolOff + alen <= ext->VramBytes) {
+                            ULONGLONG totalVram = ext->Hw.VramBytes ? ext->Hw.VramBytes : ext->VramBytes;
+                            if (!ext->Bufs[i].Used && ext->VramPoolOff + alen <= totalVram) {
                                 ext->Bufs[i].Used = TRUE;
                                 ext->Bufs[i].IsVram = TRUE;
                                 ext->Bufs[i].Off = ext->VramPoolOff;
                                 ext->Bufs[i].Va = gpuVa ? gpuVa : (GCL6_VRAM_POOL_VA + ext->VramPoolOff);
                                 ext->Bufs[i].Len = alen;
-                                ext->Bufs[i].DmaCb = dmaCb;
-                                ext->Bufs[i].DmaCpu = dmaCpu;
-                                ext->Bufs[i].DmaPa = dmaPa;
+                                ext->Bufs[i].Chunks = chunks;
+                                ext->Bufs[i].ChunkCpu = chunkCpu;
+                                ext->Bufs[i].ChunkCount = chunkCount;
+                                ext->Bufs[i].MappedInGpu = mapped;
                                 ext->VramPoolOff += alen;
-                                dmaCb = NULL;
+                                chunks = NULL;
+                                chunkCpu = NULL;
                                 rep[2] = (ULONGLONG)(i + 1);
                                 break;
                             }
                         }
                         WdfSpinLockRelease(ext->HwLock);
-                        if (dmaCb) WdfObjectDelete(dmaCb);
+                        if (chunks) {
+                            ULONG c;
+                            for (c = 0; c < chunkCount; c++) if (chunks[c]) WdfObjectDelete(chunks[c]);
+                            ExFreePoolWithTag(chunks, 'cBlG');
+                        }
+                        if (chunkCpu) ExFreePoolWithTag(chunkCpu, 'cPlG');
                     } else if (hdr[1] == GCL6_OP_FREE && hdr[2] >= 1 && hdr[2] <= GCL6_MAX_BUFS) {
-                        WDFCOMMONBUFFER oldCb = NULL;
+                        WDFCOMMONBUFFER *oldChunks = NULL;
+                        PUCHAR *oldCpu = NULL;
+                        ULONG oldCnt = 0;
+                        ULONGLONG oldVa = 0, oldLen = 0;
+                        BOOLEAN wasMapped = FALSE;
                         WdfSpinLockAcquire(ext->HwLock);
-                        oldCb = ext->Bufs[hdr[2] - 1].DmaCb;
-                        ext->Bufs[hdr[2] - 1].DmaCb = NULL;
-                        ext->Bufs[hdr[2] - 1].DmaCpu = NULL;
-                        ext->Bufs[hdr[2] - 1].Used = FALSE;
-                        ext->Bufs[hdr[2] - 1].Len = 0;
+                        if (ext->Bufs[hdr[2] - 1].Used) {
+                            oldChunks = ext->Bufs[hdr[2] - 1].Chunks;
+                            oldCpu = ext->Bufs[hdr[2] - 1].ChunkCpu;
+                            oldCnt = ext->Bufs[hdr[2] - 1].ChunkCount;
+                            oldVa = ext->Bufs[hdr[2] - 1].Va;
+                            oldLen = ext->Bufs[hdr[2] - 1].Len;
+                            wasMapped = ext->Bufs[hdr[2] - 1].MappedInGpu;
+                            if (ext->VramPoolOff >= oldLen) ext->VramPoolOff -= oldLen;
+                            ext->Bufs[hdr[2] - 1].Chunks = NULL;
+                            ext->Bufs[hdr[2] - 1].ChunkCpu = NULL;
+                            ext->Bufs[hdr[2] - 1].ChunkCount = 0;
+                            ext->Bufs[hdr[2] - 1].MappedInGpu = FALSE;
+                            ext->Bufs[hdr[2] - 1].Used = FALSE;
+                            ext->Bufs[hdr[2] - 1].Len = 0;
+                            ext->Bufs[hdr[2] - 1].Va = 0;
+                        }
                         WdfSpinLockRelease(ext->HwLock);
-                        if (oldCb) WdfObjectDelete(oldCb);
+                        if (wasMapped && oldVa && oldLen) {
+                            GclHwUnmapPages(&ext->Hw, oldVa, (ULONG)(oldLen / 4096ULL));
+                        }
+                        if (oldChunks) {
+                            ULONG c;
+                            for (c = 0; c < oldCnt; c++) if (oldChunks[c]) WdfObjectDelete(oldChunks[c]);
+                            ExFreePoolWithTag(oldChunks, 'cBlG');
+                        }
+                        if (oldCpu) ExFreePoolWithTag(oldCpu, 'cPlG');
                     } else if (hdr[1] == GCL6_OP_BUF_VA && hdr[2] >= 1 && hdr[2] <= GCL6_MAX_BUFS) {
                         rep[2] = ext->Bufs[hdr[2] - 1].Va;
                     } else if (hdr[1] == GCL6_OP_MEM_INFO) {
-                        rep[2] = ext->VramBytes;
+                        rep[2] = ext->Hw.VramBytes ? ext->Hw.VramBytes : ext->VramBytes;
                         rep[3] = (rep[2] > ext->VramPoolOff) ? (rep[2] - ext->VramPoolOff) : 0ULL;
                     } else if (hdr[1] == GCL6_OP_LOAD) {
                         ULONG c2Len = (ULONG)hdr[3];
@@ -432,7 +502,8 @@ VOID Gcl6EvtIoDeviceControl(
                         rep[3] = (ULONGLONG)(UINT32)ext->Hw.PendingRc;
                         rep[4] = ext->Hw.PendingSemVal;
                         rep[5] = ((ULONGLONG)ext->Hw.Put) | ((ULONGLONG)ext->Hw.Runlist << 32);
-                        rep[6] = ((ULONGLONG)ext->Hw.PendingCodeBytes) | ((ULONGLONG)ext->Hw.NextTag << 32);
+                        rep[6] = ((ULONGLONG)ext->Hw.SeqDiag[0]) | ((ULONGLONG)ext->Hw.SeqDiag[1] << 32);
+                        rep[7] = ((ULONGLONG)ext->Hw.SeqDiag[2]) | ((ULONGLONG)ext->Hw.SeqDiag[3] << 32);
                     } else if (hdr[1] == GCL6_OP_INIT || hdr[1] == GCL6_OP_ALLOC_PINNED || hdr[1] == GCL6_OP_SYNC) {
                         rep[2] = 0ULL;
                     }
@@ -459,7 +530,7 @@ VOID Gcl6EvtIoDeviceControl(
             if (ex->magic == GCL6_MAGIC && ex->prog_id >= 1 && ex->prog_id <= GCL6_MAX_PROGS &&
                 ext->Progs[ex->prog_id - 1].Used) {
                 PUCHAR codePtr = NULL;
-                ULONG codeBytes = 0;
+                ULONG codeBytes = 0, cb2Bytes = 0;
                 BOOLEAN hwReady = ext->Hw.HwReady;
 
                 WdfSpinLockAcquire(ext->HwLock);
@@ -468,10 +539,12 @@ VOID Gcl6EvtIoDeviceControl(
                 ex->rep[1] = ext->Seq;
                 codePtr = ext->Progs[ex->prog_id - 1].Code;
                 codeBytes = ext->Progs[ex->prog_id - 1].TextLen;
+                cb2Bytes = ext->Progs[ex->prog_id - 1].C2Len;
                 WdfSpinLockRelease(ext->HwLock);
 
                 if (hwReady && codePtr && codeBytes > 0) {
-                    NTSTATUS kst = GclHwSubmitKernel(&ext->Hw, ex, codePtr, codeBytes);
+                    NTSTATUS kst = GclHwSubmitKernel(&ext->Hw, ex, codePtr, codeBytes,
+                                                     cb2Bytes ? (codePtr + 0x7000U) : NULL, cb2Bytes);
                     ex->rep[2] = ext->Hw.PendingSemVal;
                     ex->rep[3] = ((ULONGLONG)(UINT32)ext->Hw.PendingRc) | ((ULONGLONG)ext->Hw.Put << 32);
                     if (!NT_SUCCESS(kst)) {
@@ -511,19 +584,40 @@ VOID Gcl6EvtIoDeviceControl(
             if (xf->magic == GCL6_MAGIC && (xf->is_write == GCL6_XFER_STAGE_WAIT ||
                 (xf->buf_id >= 1 && xf->buf_id <= GCL6_MAX_BUFS && ext->Bufs[xf->buf_id - 1].Used))) {
                 ULONGLONG done = 0;
-                PUCHAR dmaCpu = (xf->buf_id >= 1 && xf->buf_id <= GCL6_MAX_BUFS) ? ext->Bufs[xf->buf_id - 1].DmaCpu : NULL;
-                ULONGLONG dmaLen = (xf->buf_id >= 1 && xf->buf_id <= GCL6_MAX_BUFS) ? ext->Bufs[xf->buf_id - 1].Len : 0;
-                if (xf->user_ptr && xf->len && (dmaCpu || ext->XferCpu) && xf->is_write != GCL6_XFER_STAGE_WAIT) {
-                    PUCHAR kdst = dmaCpu ? (dmaCpu + xf->offset) : ext->XferCpu;
-                    ULONGLONG maxLen = dmaCpu ? (dmaLen > xf->offset ? dmaLen - xf->offset : 0) : GCL6_XFER_BYTES;
-                    ULONGLONG chunk = xf->len < maxLen ? xf->len : maxLen;
+                GCL6_BUF *binfo = (xf->buf_id >= 1 && xf->buf_id <= GCL6_MAX_BUFS) ? &ext->Bufs[xf->buf_id - 1] : NULL;
+                BOOLEAN isWrite = (xf->is_write == 1U || (xf->is_write & ~GCL6_XFER_STAGE_WAIT_OTHER) == GCL6_XFER_STAGE_H2D);
+                if (xf->user_ptr && xf->len && xf->is_write != GCL6_XFER_STAGE_WAIT && binfo && binfo->ChunkCpu && binfo->ChunkCount) {
+                    ULONGLONG maxLen = (binfo->Len > xf->offset) ? (binfo->Len - xf->offset) : 0ULL;
+                    ULONGLONG total = (xf->len < maxLen) ? xf->len : maxLen;
+                    ULONGLONG curOff = xf->offset;
+                    ULONGLONG copied = 0;
                     __try {
-                        if (xf->is_write == 1U || (xf->is_write & ~GCL6_XFER_STAGE_WAIT_OTHER) == GCL6_XFER_STAGE_H2D) {
+                        if (isWrite) ProbeForRead((PVOID)(ULONG_PTR)xf->user_ptr, (SIZE_T)total, 1);
+                        else         ProbeForWrite((PVOID)(ULONG_PTR)xf->user_ptr, (SIZE_T)total, 1);
+                        while (copied < total) {
+                            ULONG cIdx = (ULONG)(curOff / GCL6_DMA_CHUNK_BYTES);
+                            SIZE_T cOff = (SIZE_T)(curOff % GCL6_DMA_CHUNK_BYTES);
+                            SIZE_T cAvail = (SIZE_T)(GCL6_DMA_CHUNK_BYTES - cOff);
+                            SIZE_T step = (SIZE_T)((total - copied) < cAvail ? (total - copied) : cAvail);
+                            if (cIdx >= binfo->ChunkCount || !binfo->ChunkCpu[cIdx]) break;
+                            if (isWrite) RtlCopyMemory(binfo->ChunkCpu[cIdx] + cOff, (PUCHAR)(ULONG_PTR)xf->user_ptr + copied, step);
+                            else         RtlCopyMemory((PUCHAR)(ULONG_PTR)xf->user_ptr + copied, binfo->ChunkCpu[cIdx] + cOff, step);
+                            curOff += step;
+                            copied += step;
+                        }
+                        done = copied;
+                    } __except (EXCEPTION_EXECUTE_HANDLER) {
+                        status = STATUS_ACCESS_VIOLATION;
+                    }
+                } else if (xf->user_ptr && xf->len && ext->XferCpu && xf->is_write != GCL6_XFER_STAGE_WAIT) {
+                    ULONGLONG chunk = xf->len < GCL6_XFER_BYTES ? xf->len : GCL6_XFER_BYTES;
+                    __try {
+                        if (isWrite) {
                             ProbeForRead((PVOID)(ULONG_PTR)xf->user_ptr, (SIZE_T)chunk, 1);
-                            RtlCopyMemory(kdst, (PVOID)(ULONG_PTR)xf->user_ptr, (SIZE_T)chunk);
+                            RtlCopyMemory(ext->XferCpu, (PVOID)(ULONG_PTR)xf->user_ptr, (SIZE_T)chunk);
                         } else {
                             ProbeForWrite((PVOID)(ULONG_PTR)xf->user_ptr, (SIZE_T)chunk, 1);
-                            RtlCopyMemory((PVOID)(ULONG_PTR)xf->user_ptr, kdst, (SIZE_T)chunk);
+                            RtlCopyMemory((PVOID)(ULONG_PTR)xf->user_ptr, ext->XferCpu, (SIZE_T)chunk);
                         }
                         done = chunk;
                     } __except (EXCEPTION_EXECUTE_HANDLER) {

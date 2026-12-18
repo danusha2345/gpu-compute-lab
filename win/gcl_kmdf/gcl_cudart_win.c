@@ -184,10 +184,11 @@ static int gcl_flush_stream(struct gcl_stream *st) {
                 GCL6_REQ_PKT pkt = { (uint64_t)(uintptr_t)hdr, 64, 0, (uint64_t)(uintptr_t)rep, 64, 0, 0, 0, 0 };
                 DWORD r2 = 0;
                 DeviceIoControl(g_h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &r2, NULL);
-                fprintf(stderr, "[gcl_cudart] launch_ex fail ready=%llu rc=%d sem=%llu put=%u rl=%u code=%u tag=%u\n",
+                fprintf(stderr, "[gcl_cudart] launch_ex fail ready=%llu rc=%d sem=%llu put=%u rl=%u exc=%08x st=%08x addr=%08x data=%08x\n",
                         (unsigned long long)rep[2], (int32_t)(uint32_t)rep[3],
                         (unsigned long long)rep[4], (uint32_t)rep[5], (uint32_t)(rep[5] >> 32),
-                        (uint32_t)rep[6], (uint32_t)(rep[6] >> 32));
+                        (uint32_t)rep[6], (uint32_t)(rep[6] >> 32),
+                        (uint32_t)rep[7], (uint32_t)(rep[7] >> 32));
                 return -1;
             }
         }

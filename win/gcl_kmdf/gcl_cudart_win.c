@@ -600,7 +600,7 @@ DLLEXPORT cudaError_t cudaMemcpy(void *dst, const void *src, size_t count, int k
     if (bd && !bs) {
         size_t done = 0;
         while (done < count) {
-            size_t ch = (count - done) > (4ULL << 20) ? (4ULL << 20) : (count - done);
+            size_t ch = (count - done) > (64ULL << 20) ? (64ULL << 20) : (count - done);
             GCL6_VRAM_XFER xf = { GCL6_MAGIC, bd->id, GCL6_XFER_STAGE_H2D, od + done, ch, (uint64_t)(uintptr_t)((const uint8_t *)src + done), 0 };
             DWORD ret = 0;
             if (!DeviceIoControl(g_h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL)) return cudaErrorInvalidValue;
@@ -611,7 +611,7 @@ DLLEXPORT cudaError_t cudaMemcpy(void *dst, const void *src, size_t count, int k
     if (bs && !bd) {
         size_t done = 0;
         while (done < count) {
-            size_t ch = (count - done) > (4ULL << 20) ? (4ULL << 20) : (count - done);
+            size_t ch = (count - done) > (64ULL << 20) ? (64ULL << 20) : (count - done);
             GCL6_VRAM_XFER xf = { GCL6_MAGIC, bs->id, GCL6_XFER_STAGE_D2H, os + done, ch, (uint64_t)(uintptr_t)((uint8_t *)dst + done), 0 };
             DWORD ret = 0;
             if (!DeviceIoControl(g_h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL)) return cudaErrorInvalidValue;

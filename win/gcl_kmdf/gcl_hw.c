@@ -284,9 +284,16 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
     volatile u32 *sem = (volatile u32 *)Hw->KernelSemBuf.Cpu;
     u64 *ring = (u64 *)(Hw->ImageBuf.Cpu + 5U * GCL_PG);
     u32 regs = (l->regs < 16U) ? 16U : (l->regs > 255U ? 255U : l->regs);
+    /* SM86/GA102 valid shared memory carveouts (KiB): 0, 8, 16, 32, 64, 100.
+     * QMDV03_00 encodes SM_CONFIG_SHARED_MEM_SIZE as 1 + (KiB / 4): 1, 3, 5, 9, 17, 26.
+     * Value 2 (4 KiB) is invalid on SM86 and stalls the GPU. */
     u32 smemAligned = (l->shared_bytes + 255U) & ~255U;
-    u32 smemKib = smemAligned ? ((smemAligned + 1023U) / 1024U) : 0U;
-    u32 smemCfg = 1U + ((smemKib + 3U) / 4U);
+    u32 smemCfg = 1U;
+    if (smemAligned > 65536U)      smemCfg = 26U;
+    else if (smemAligned > 32768U) smemCfg = 17U;
+    else if (smemAligned > 16384U) smemCfg = 9U;
+    else if (smemAligned > 8192U)  smemCfg = 5U;
+    else if (smemAligned > 0U)     smemCfg = 3U;
     u32 tag = ++Hw->NextTag;
     u32 nextPut;
     u64 paUserd = Hw->ApAddr[1];
@@ -333,7 +340,7 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
     qmd[18] = (3U << 4) | (cb[0] << 16);
     qmd[19] = cb[1] | (cb[2] << 16);
     qmd[20] = 1U | (regs << 8) | (smemCfg << 17);
-    qmd[23] = l->shared_bytes ? (1U << 27) : 0U; /* NVC7C0_QMDV03_00_BARRIER_COUNT MW(767:763) */
+    qmd[23] = (1U << 27); /* NVC7C0_QMDV03_00_BARRIER_COUNT MW(767:763): 1 barrier preserves max 16 CTAs/SM */
     qmd[24] = (u32)vaSem;
     qmd[25] = (u32)(vaSem >> 32) | (1U << 19) | (1U << 23) | (1U << 30);
     qmd[26] = tag;

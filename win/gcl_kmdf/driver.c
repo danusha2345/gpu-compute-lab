@@ -588,14 +588,12 @@ VOID Gcl6EvtIoDeviceControl(
                 ULONG codeBytes = 0, cb2Bytes = 0;
                 BOOLEAN hwReady = ext->Hw.HwReady;
 
-                WdfSpinLockAcquire(ext->HwLock);
                 ext->Seq++;
                 ex->rep[0] = 1ULL;
                 ex->rep[1] = ext->Seq;
                 codePtr = ext->Progs[ex->prog_id - 1].Code;
                 codeBytes = ext->Progs[ex->prog_id - 1].TextLen;
                 cb2Bytes = ext->Progs[ex->prog_id - 1].C2Len;
-                WdfSpinLockRelease(ext->HwLock);
 
                 if (hwReady && codePtr && codeBytes > 0) {
                     NTSTATUS kst = GclHwSubmitKernel(&ext->Hw, ex, codePtr, codeBytes,
@@ -646,12 +644,10 @@ VOID Gcl6EvtIoDeviceControl(
                                     break;
                                 }
                                 while (idx + run < b->count && items[idx + run].prog_id == pid) run++;
-                                WdfSpinLockAcquire(ext->HwLock);
                                 ext->Seq += run;
                                 codePtr = ext->Progs[pid - 1].Code;
                                 codeBytes = ext->Progs[pid - 1].TextLen;
                                 cb2Bytes = ext->Progs[pid - 1].C2Len;
-                                WdfSpinLockRelease(ext->HwLock);
                                 if (codePtr && codeBytes > 0) {
                                     status = GclHwSubmitBatch(&ext->Hw, &items[idx], run, codePtr, codeBytes,
                                                               cb2Bytes ? (codePtr + 0x7000U) : NULL, cb2Bytes);

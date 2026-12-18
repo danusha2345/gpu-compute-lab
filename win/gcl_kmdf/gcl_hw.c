@@ -473,7 +473,7 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
     Hw->DataDirty = FALSE;
     deadline = 0ULL;
     while (*sem != tag) {
-        if ((++spins & 255U) == 0U) {
+        if ((++spins & 511U) == 0U) {
             u64 now = (u64)KeQueryPerformanceCounter(NULL).QuadPart;
             if (!deadline) deadline = now + (qpcFreq * 3ULL);
             else if (now >= deadline) {

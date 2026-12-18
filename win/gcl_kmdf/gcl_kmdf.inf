@@ -1,0 +1,53 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%ManufacturerName%
+CatalogFile=gcl_kmdf.cat
+DriverVer=12/18/2026,1.0.0.1
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+gcl_kmdf.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName%=Standard,NTamd64
+
+[Standard.NTamd64]
+%DeviceDesc%=GclKmdf_Device, Root\GclKmdf
+%DeviceDesc%=GclKmdf_Device, PCI\VEN_10DE&DEV_2204&SUBSYS_87B51043&REV_A1
+
+[GclKmdf_Device.NT]
+CopyFiles=Drivers_Dir
+
+[Drivers_Dir]
+gcl_kmdf.sys
+
+[GclKmdf_Device.NT.Services]
+AddService = gcl_kmdf,%SPSVCINST_ASSOCSERVICE%, GclKmdf_Service_Inst
+
+[GclKmdf_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 3               ; SERVICE_DEMAND_START
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\gcl_kmdf.sys
+
+[GclKmdf_Device.NT.Wdf]
+KmdfService = gcl_kmdf, GclKmdf_wdfsect
+
+[GclKmdf_wdfsect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE= 0x00000002
+ManufacturerName="GCL6 Project"
+DiskName="GCL6 KMDF Installation Disk"
+DeviceDesc="GCL6 Compute KMDF Device"
+ServiceDesc="GCL6 Compute KMDF Service"

@@ -1,0 +1,89 @@
+#ifndef GCL6_UAPI_H
+#define GCL6_UAPI_H
+
+#ifdef _KERNEL_MODE
+#include <ntddk.h>
+typedef UCHAR __u8;
+typedef ULONG __u32;
+typedef ULONGLONG __u64;
+#else
+#include <windows.h>
+#include <winioctl.h>
+#include <stdint.h>
+typedef uint8_t __u8;
+typedef uint32_t __u32;
+typedef uint64_t __u64;
+#endif
+
+#define GCL6_MAGIC 0x59504f43364c4347ULL
+
+#define GCL6_OP_INIT            1ULL
+#define GCL6_OP_FREE            3ULL
+#define GCL6_OP_LOAD            13ULL
+#define GCL6_OP_ALLOC_VRAM      22ULL
+#define GCL6_OP_BUF_VA          23ULL
+#define GCL6_OP_VRAM_COPY       24ULL
+#define GCL6_OP_SET_CB3         25ULL
+#define GCL6_OP_MEM_INFO        26ULL
+#define GCL6_OP_ALLOC_PINNED    27ULL
+#define GCL6_OP_SYNC            28ULL
+#define GCL6_OP_PIN_USER        29ULL
+#define GCL6_OP_UNPIN_USER      30ULL
+#define GCL6_OP_HW_INFO         31ULL
+#define GCL6_OP_READ_BOOT0      32ULL
+
+#define GCL6_LAUNCH_BATCH_SYNC  1U
+#define GCL6_XFER_STAGE_D2H     2U
+#define GCL6_XFER_STAGE_H2D     3U
+#define GCL6_XFER_STAGE_WAIT    4U
+#define GCL6_XFER_STAGE_WAIT_OTHER 8U
+
+#define IOCTL_GCL6_REQ          CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_GCL6_LAUNCH_EX    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_GCL6_LAUNCH_BATCH CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_GCL6_VRAM_XFER    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x805, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+typedef struct _GCL6_REQ_PKT {
+    __u64 hdr_ptr;
+    __u32 hdr_bytes;
+    __u32 pad0;
+    __u64 rep_ptr;
+    __u32 rep_bytes;
+    __u32 pad1;
+} GCL6_REQ_PKT;
+
+typedef struct _GCL6_LAUNCH_EX {
+    __u64 magic;
+    __u32 grid[3];
+    __u32 block[3];
+    __u32 shared_bytes;
+    __u32 regs;
+    __u32 lmem_bytes;
+    __u32 prog_id;
+    __u32 buf_count;
+    __u32 param_bytes;
+    __u32 buf_ids[8];
+    __u64 buf_offs[8];
+    __u8  params[384];
+    __u64 rep[4];
+} GCL6_LAUNCH_EX;
+
+typedef struct _GCL6_LAUNCH_BATCH {
+    __u64 magic;
+    __u32 count;
+    __u32 pad;
+    __u64 items_ptr;
+    __u64 rep[4];
+} GCL6_LAUNCH_BATCH;
+
+typedef struct _GCL6_VRAM_XFER {
+    __u64 magic;
+    __u32 buf_id;
+    __u32 is_write;
+    __u64 offset;
+    __u64 len;
+    __u64 user_ptr;
+    __u64 rep;
+} GCL6_VRAM_XFER;
+
+#endif

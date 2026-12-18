@@ -18,8 +18,10 @@ typedef uint64_t __u64;
 #define GCL6_MAGIC 0x59504f43364c4347ULL
 
 #define GCL6_OP_INIT            1ULL
+#define GCL6_OP_ALLOC_SYS       2ULL
 #define GCL6_OP_FREE            3ULL
 #define GCL6_OP_LOAD            13ULL
+#define GCL6_OP_UNLOAD          14ULL
 #define GCL6_OP_ALLOC_VRAM      22ULL
 #define GCL6_OP_BUF_VA          23ULL
 #define GCL6_OP_VRAM_COPY       24ULL
@@ -50,6 +52,9 @@ typedef struct _GCL6_REQ_PKT {
     __u64 rep_ptr;
     __u32 rep_bytes;
     __u32 pad1;
+    __u64 put_ptr;
+    __u32 put_bytes;
+    __u32 pad2;
 } GCL6_REQ_PKT;
 
 typedef struct _GCL6_LAUNCH_EX {

@@ -90,6 +90,8 @@ typedef struct { uint16_t ord, off, sz; } gcl_kparam;
 typedef struct {
     gcl_drv_mod *mod;
     char name[512];
+    const uint8_t *text, *c2;
+    size_t text_sz, c2_sz;
     uint32_t prog_id;
     uint32_t regs, shmem, lmem, param_bytes;
     int nparams;
@@ -816,7 +818,7 @@ DLLEXPORT CUresult cuModuleLoadDataEx(CUmodule *m, const void *img, unsigned int
     return cuModuleLoadData(m, img);
 }
 DLLEXPORT CUresult cuModuleLoadFatBinary(CUmodule *m, const void *fatCubin) { return cuModuleLoadData(m, fatCubin); }
-#define GCL_MAX_FN_CACHE 128
+#define GCL_MAX_FN_CACHE 4096
 static gcl_drv_func *g_fn_cache[GCL_MAX_FN_CACHE];
 static int g_fn_cache_n = 0;
 
@@ -826,7 +828,9 @@ DLLEXPORT CUresult cuModuleUnload(CUmodule hmod) {
     gcl_drv_mod *m = (gcl_drv_mod *)hmod;
     for (int i = 0; i < g_fn_cache_n; ) {
         if (g_fn_cache[i] && g_fn_cache[i]->mod == m) {
-            drv_req(g_devs[g_fn_cache[i]->dev].h, GCL6_OP_UNLOAD, g_fn_cache[i]->prog_id, 0, NULL, 0, NULL, NULL);
+            if (g_fn_cache[i]->prog_id) {
+                drv_req(g_devs[g_fn_cache[i]->dev].h, GCL6_OP_UNLOAD, g_fn_cache[i]->prog_id, 0, NULL, 0, NULL, NULL);
+            }
             free(g_fn_cache[i]);
             g_fn_cache[i] = g_fn_cache[--g_fn_cache_n];
         } else {
@@ -896,24 +900,39 @@ DLLEXPORT CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const c
         }
     }
     if (!text) { free(fn); return CUDA_ERROR_NOT_FOUND; }
-    uint64_t slot = 0;
-    int rc;
-    if (c2 && c2_sz > 0 && c2_sz <= 4096 && text_sz <= 28672) {
-        uint8_t *tmp = (uint8_t *)malloc(text_sz + c2_sz);
-        if (!tmp) { free(fn); return CUDA_ERROR_OUT_OF_MEMORY; }
-        memcpy(tmp, text, text_sz);
-        memcpy(tmp + text_sz, c2, c2_sz);
-        rc = drv_req(g_devs[fn->dev].h, GCL6_OP_LOAD, 1, c2_sz, tmp, (uint32_t)(text_sz + c2_sz), &slot, NULL);
-        free(tmp);
-    } else {
-        rc = drv_req(g_devs[fn->dev].h, GCL6_OP_LOAD, 1, 0, text, (uint32_t)text_sz, &slot, NULL);
-    }
-    if (rc != 0 || !slot) { free(fn); return CUDA_ERROR_UNKNOWN; }
-    fn->prog_id = (uint32_t)slot;
+    fn->text = text;
+    fn->text_sz = text_sz;
+    fn->c2 = c2;
+    fn->c2_sz = c2_sz;
+    fn->prog_id = 0; /* Lazy-loaded into gcl_kmdf.sys on first launch */
     if (g_fn_cache_n < GCL_MAX_FN_CACHE) {
         g_fn_cache[g_fn_cache_n++] = fn;
     }
     *hfunc = fn;
+    return CUDA_SUCCESS;
+}
+
+static CUresult ensure_prog_loaded(gcl_drv_func *fn) {
+    if (fn->prog_id) return CUDA_SUCCESS;
+    uint64_t slot = 0;
+    int rc;
+    if (fn->c2 && fn->c2_sz > 0 && fn->c2_sz <= 4096 && fn->text_sz <= 28672) {
+        uint8_t *tmp = (uint8_t *)malloc(fn->text_sz + fn->c2_sz);
+        if (!tmp) return CUDA_ERROR_OUT_OF_MEMORY;
+        memcpy(tmp, fn->text, fn->text_sz);
+        memcpy(tmp + fn->text_sz, fn->c2, fn->c2_sz);
+        rc = drv_req(g_devs[fn->dev].h, GCL6_OP_LOAD, 1, fn->c2_sz, tmp, (uint32_t)(fn->text_sz + fn->c2_sz), &slot, NULL);
+        free(tmp);
+    } else {
+        rc = drv_req(g_devs[fn->dev].h, GCL6_OP_LOAD, 1, 0, fn->text, (uint32_t)fn->text_sz, &slot, NULL);
+    }
+    if (rc != 0 || !slot) {
+        fprintf(stderr, "[nvcuda] OP_LOAD fail fn=%s text=%zu c2=%zu rc=%d\n",
+                fn->name, fn->text_sz, fn->c2_sz, rc);
+        fflush(stderr);
+        return CUDA_ERROR_UNKNOWN;
+    }
+    fn->prog_id = (uint32_t)slot;
     return CUDA_SUCCESS;
 }
 
@@ -927,6 +946,8 @@ DLLEXPORT CUresult cuLaunchKernel(
     (void)hStream;
     if (!f) return CUDA_ERROR_INVALID_VALUE;
     gcl_drv_func *fn = (gcl_drv_func *)f;
+    CUresult lrc = ensure_prog_loaded(fn);
+    if (lrc != CUDA_SUCCESS) return lrc;
     gcl_drv_dev *dc = &g_devs[fn->dev];
     if (dc->nbatch >= GCL_MAX_BATCH) {
         CUresult r = flush_dev_batch(fn->dev);
@@ -1598,6 +1619,8 @@ DLLEXPORT CUresult cuGraphAddKernelNode(CUgraphNode *phGraphNode, CUgraph hGraph
     } const *p = nodeParams;
     if (!p->func) return CUDA_ERROR_INVALID_VALUE;
     gcl_drv_func *fn = (gcl_drv_func *)p->func;
+    CUresult lrc = ensure_prog_loaded(fn);
+    if (lrc != CUDA_SUCCESS) return lrc;
     GCL6_LAUNCH_EX *ex = &g->nodes[g->count];
     memset(ex, 0, sizeof(*ex));
     ex->magic = GCL6_MAGIC;
@@ -1693,6 +1716,58 @@ DLLEXPORT CUresult cuStreamAttachMemAsync(CUstream hStream, CUdeviceptr dptr, si
     return CUDA_SUCCESS;
 }
 
+DLLEXPORT CUresult cuCtxResetPersistingL2Cache(void) { return CUDA_SUCCESS; }
+DLLEXPORT CUresult cuStreamGetFlags(CUstream hStream, unsigned int *flags) { (void)hStream; if (flags) *flags = 0; return CUDA_SUCCESS; }
+DLLEXPORT CUresult cuStreamGetPriority(CUstream hStream, int *priority) { (void)hStream; if (priority) *priority = 0; return CUDA_SUCCESS; }
+DLLEXPORT CUresult cuStreamGetCtx(CUstream hStream, CUcontext *pctx) { (void)hStream; return cuCtxGetCurrent(pctx); }
+DLLEXPORT CUresult cuStreamGetId(CUstream hStream, unsigned long long *streamId) {
+    if (streamId) *streamId = (unsigned long long)(uintptr_t)hStream;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuStreamGetAttribute(CUstream hStream, int attr, void *value_out) {
+    (void)hStream; (void)attr;
+    if (value_out) memset(value_out, 0, 16);
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuStreamSetAttribute(CUstream hStream, int attr, const void *value) {
+    (void)hStream; (void)attr; (void)value;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuStreamCopyAttributes(CUstream dst, CUstream src) {
+    (void)dst; (void)src;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuMemPoolSetAccess(CUmemoryPool pool, const void *map, size_t count) {
+    (void)pool; (void)map; (void)count;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuMemPoolGetAccess(int *flags, CUmemoryPool memPool, void *location) {
+    (void)memPool; (void)location;
+    if (flags) *flags = 2; /* CU_MEM_ACCESS_FLAGS_PROT_READWRITE */
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuModuleGetGlobal_v2(CUdeviceptr *dptr, size_t *bytes, CUmodule hmod, const char *name) {
+    (void)hmod; (void)name;
+    if (dptr) *dptr = 0;
+    if (bytes) *bytes = 0;
+    return CUDA_ERROR_NOT_FOUND;
+}
+DLLEXPORT CUresult cuFuncGetName(const char **name, CUfunction hfunc) {
+    if (!name || !hfunc) return CUDA_ERROR_INVALID_VALUE;
+    *name = ((gcl_drv_func *)hfunc)->name;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuKernelGetName(const char **name, CUfunction hfunc) {
+    return cuFuncGetName(name, hfunc);
+}
+DLLEXPORT CUresult cuPointerGetAttributes(unsigned int numAttributes, int *attributes, void **data, CUdeviceptr ptr) {
+    if (!attributes || !data) return CUDA_ERROR_INVALID_VALUE;
+    for (unsigned int i = 0; i < numAttributes; i++) {
+        cuPointerGetAttribute(data[i], attributes[i], ptr);
+    }
+    return CUDA_SUCCESS;
+}
+
 /* ===== Dynamic symbol lookup for CUDA 11.3-12.8 ===== */
 DLLEXPORT CUresult cuGetProcAddress(const char *symbol, void **pfn, int cudaVersion, uint64_t flags);
 DLLEXPORT CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion, uint64_t flags, int *symbolStatus);
@@ -1724,6 +1799,22 @@ static const struct gcl_sym g_syms[] = {
     { "cuStreamIsCapturing", (void *)cuStreamIsCapturing },
     { "cuStreamWaitEvent", (void *)cuStreamWaitEvent },
     { "cuStreamAttachMemAsync", (void *)cuStreamAttachMemAsync },
+    { "cuCtxGetLimit", (void *)cuCtxGetLimit },
+    { "cuCtxSetLimit", (void *)cuCtxSetLimit },
+    { "cuCtxResetPersistingL2Cache", (void *)cuCtxResetPersistingL2Cache },
+    { "cuStreamGetFlags", (void *)cuStreamGetFlags },
+    { "cuStreamGetPriority", (void *)cuStreamGetPriority },
+    { "cuStreamGetCtx", (void *)cuStreamGetCtx },
+    { "cuStreamGetId", (void *)cuStreamGetId },
+    { "cuStreamGetAttribute", (void *)cuStreamGetAttribute },
+    { "cuStreamSetAttribute", (void *)cuStreamSetAttribute },
+    { "cuStreamCopyAttributes", (void *)cuStreamCopyAttributes },
+    { "cuMemPoolSetAccess", (void *)cuMemPoolSetAccess },
+    { "cuMemPoolGetAccess", (void *)cuMemPoolGetAccess },
+    { "cuModuleGetGlobal", (void *)cuModuleGetGlobal_v2 },
+    { "cuFuncGetName", (void *)cuFuncGetName },
+    { "cuKernelGetName", (void *)cuKernelGetName },
+    { "cuPointerGetAttributes", (void *)cuPointerGetAttributes },
     { "cuGetProcAddress", (void *)cuGetProcAddress },
     { "cuGetProcAddress_v2", (void *)cuGetProcAddress_v2 },
     { "cuGetExportTable", (void *)cuGetExportTable },

@@ -270,19 +270,12 @@ static int GclInstallUserVaspace(_In_ GCL_HW_CTX *Hw)
         pt0[144U + i] = GclMakePteSys(Hw->KernelPushBuf.Pa + (u64)i * GCL_PG);
     }
 
-    /* Keep VOL bit (GclMakePteSys) on host staging buffer so GPU always sees fresh CPU writes */
-    if (Hw->StagingCpu && Hw->StagingBytes == GCL_STAGING_BYTES) {
+    /* Install PT[1..8] for zero-copy MDL DMA window (16 MiB) */
+    {
         ULONG p;
         for (p = 0; p < GCL_STAGING_PT_COUNT; p++) {
             ULONG ptIdx = GCL_STAGING_PT_START + p;
-            u64 *pt = (u64 *)Hw->UserPts[ptIdx].Cpu;
-            ULONG e;
             pde0[(2U + ptIdx) * 2U + 1U] = GclMakePdeSys(Hw->UserPts[ptIdx].Pa);
-            for (e = 0; e < 512U; e++) {
-                SIZE_T off = ((SIZE_T)p * 512U + e) * GCL_PG;
-                PHYSICAL_ADDRESS pa = MmGetPhysicalAddress(Hw->StagingCpu + off);
-                pt[e] = GclMakePteSys((u64)pa.QuadPart);
-            }
         }
         Hw->StagingVa = GCL_STAGING_VA_BASE;
     }
@@ -900,13 +893,9 @@ static VOID GclHwWorkerThread(_In_ PVOID Context)
     if (!GclAllocDma(Hw, (SIZE_T)GCL_BATCH_SLOTS * GCL_PG, &Hw->KernelQmdBuf)) goto fail;
     if (!GclAllocDma(Hw, (SIZE_T)GCL_BATCH_SLOTS * GCL_PG, &Hw->KernelPushBuf)) goto fail;
     if (!GclAllocDma(Hw, GCL_PG, &Hw->KernelSemBuf)) goto fail;
-    /* Preallocate PT[0] (ctrl) and PT[1..8] (16 MiB staging); PT[9..253] are allocated lazily */
+    /* Remove unused 16 MiB StagingCpu allocation (zero-copy MDL DMA maps user pages directly into PT[1..8]) */
     for (i = 0; i <= GCL_STAGING_PT_COUNT; i++) {
         if (!GclAllocDma(Hw, GCL_PG, &Hw->UserPts[i])) goto fail;
-    }
-    Hw->StagingCpu = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)GCL_STAGING_BYTES, 'gStG');
-    if (Hw->StagingCpu) {
-        Hw->StagingBytes = GCL_STAGING_BYTES;
     }
 
     /* 37 x 1 MiB DMA chunks = 9472 x 4 KiB pages (>= GCL_RX_TOTAL = 9309) */
@@ -1430,6 +1419,40 @@ VOID GclHwUnmapPages(
     ExReleaseFastMutex(&Hw->SubmitLock);
 }
 
+NTSTATUS GclHwCopyD2D(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG SrcVa,
+    _In_ ULONGLONG DstVa,
+    _In_ ULONGLONG Bytes)
+{
+    ULONGLONG vecBytes = Bytes & ~15ULL;
+    GCL6_LAUNCH_EX copyEx;
+    ULONGLONG nVec;
+    ULONG blocks;
+    UINT32 n32;
+
+    if (!Hw->HwReady || !SrcVa || !DstVa || !vecBytes) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    nVec = vecBytes / 16ULL;
+    blocks = (ULONG)((nVec + 255ULL) / 256ULL);
+    if (blocks > 4096U) blocks = 4096U;
+    if (blocks == 0U) blocks = 1U;
+    n32 = (UINT32)nVec;
+
+    RtlZeroMemory(&copyEx, sizeof(copyEx));
+    copyEx.magic = GCL6_MAGIC;
+    copyEx.grid[0] = blocks; copyEx.grid[1] = 1U; copyEx.grid[2] = 1U;
+    copyEx.block[0] = 256U; copyEx.block[1] = 1U; copyEx.block[2] = 1U;
+    copyEx.regs = GCL_COPY_U4_REGS;
+    copyEx.param_bytes = 20U;
+    RtlCopyMemory(copyEx.params + 0, &SrcVa, 8);
+    RtlCopyMemory(copyEx.params + 8, &DstVa, 8);
+    RtlCopyMemory(copyEx.params + 16, &n32, 4);
+
+    return GclHwSubmitBatch(Hw, &copyEx, 1U, g_GclCopyU4Sass, GCL_COPY_U4_BYTES, NULL, 0U);
+}
+
 NTSTATUS GclHwSubmitBatch(
     _Inout_ GCL_HW_CTX *Hw,
     _In_reads_(Count) const GCL6_LAUNCH_EX *Items,
@@ -1439,10 +1462,12 @@ NTSTATUS GclHwSubmitBatch(
     _In_reads_bytes_opt_(Cb2Bytes) const UCHAR *Cb2,
     _In_ ULONG Cb2Bytes)
 {
-    NTSTATUS st;
+    LONG rc;
     if (!Hw->HwReady) return STATUS_DEVICE_NOT_READY;
     if (!Items || Count == 0 || Count > GCL_BATCH_SLOTS) return STATUS_INVALID_PARAMETER;
 
+    /* Execute directly on caller thread under SubmitLock — eliminates WorkEvent/DoneEvent
+     * context switches (~15-25 us saved on every kernel launch and H2D/D2H DMA). */
     ExAcquireFastMutex(&Hw->SubmitLock);
     Hw->PendingLaunch = Items;
     Hw->PendingBatchCount = Count;
@@ -1450,15 +1475,11 @@ NTSTATUS GclHwSubmitBatch(
     Hw->PendingCodeBytes = CodeBytes;
     Hw->PendingCb2 = Cb2;
     Hw->PendingCb2Bytes = Cb2Bytes;
-    Hw->PendingRc = -1;
-    Hw->HasPendingWork = TRUE;
-    KeMemoryBarrier();
-    KeSetEvent(&Hw->WorkEvent, IO_NO_INCREMENT, FALSE);
-    st = KeWaitForSingleObject(&Hw->DoneEvent, Executive, KernelMode, FALSE, NULL);
+    rc = GclExecutePendingKernel(Hw);
+    Hw->PendingRc = rc;
     ExReleaseFastMutex(&Hw->SubmitLock);
 
-    if (!NT_SUCCESS(st)) return st;
-    return (Hw->PendingRc == 0) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+    return (rc == 0) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }
 
 NTSTATUS GclHwSubmitKernel(

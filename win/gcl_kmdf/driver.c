@@ -657,7 +657,11 @@ VOID Gcl6EvtIoDeviceControl(
                 ULONGLONG done = 0;
                 GCL6_BUF *binfo = (xf->buf_id >= 1 && xf->buf_id <= GCL6_MAX_BUFS) ? &ext->Bufs[xf->buf_id - 1] : NULL;
                 BOOLEAN isWrite = (xf->is_write == 1U || (xf->is_write & ~GCL6_XFER_STAGE_WAIT_OTHER) == GCL6_XFER_STAGE_H2D);
-                if (xf->user_ptr && xf->len && xf->is_write != GCL6_XFER_STAGE_WAIT && binfo && binfo->IsGpuVram) {
+                if (xf->is_write == 5U && binfo && binfo->IsGpuVram && xf->user_ptr && xf->len) {
+                    /* Device-to-Device GPU copy: buf_id+offset -> user_ptr (dst GPU VA) */
+                    status = GclHwCopyD2D(&ext->Hw, binfo->Va + xf->offset, xf->user_ptr, xf->len);
+                    if (NT_SUCCESS(status)) done = xf->len;
+                } else if (xf->user_ptr && xf->len && xf->is_write != GCL6_XFER_STAGE_WAIT && binfo && binfo->IsGpuVram) {
                     ULONGLONG maxLen = (binfo->Len > xf->offset) ? (binfo->Len - xf->offset) : 0ULL;
                     ULONGLONG total = (xf->len < maxLen) ? xf->len : maxLen;
                     status = GclHwCopyVram(&ext->Hw, binfo->Va, xf->offset, (PVOID)(ULONG_PTR)xf->user_ptr, total, isWrite);

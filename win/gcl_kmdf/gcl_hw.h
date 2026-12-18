@@ -231,7 +231,13 @@ typedef struct _GCL_HW_CTX {
     ULONG TotalMappedPages;
     UINT32 NextTag;
 
-    /* Real GDDR6X VRAM physical allocator (64-bit page spans, GPU-agnostic) */
+    /* Dynamic multi-PDE1 VASpace: up to 64 PDE1 entries x 512 MiB = 32 GiB virtual space
+     * in addition to PDE1[2] (ctrl + 16 MiB MDL staging window).
+     * Each PDE0 is allocated lazily; each PT is allocated lazily on demand. */
+    GCL_DMA_BUF *UserPde0s[64];
+    ULONGLONG BigVaBase;
+    ULONGLONG BigVaNextPage;
+    GCL_VRAM_SPAN BigVaSpans[GCL_MAX_VA_SPANS];
     GCL_VRAM_SPAN VramSpans[GCL_MAX_VRAM_SPANS];
     ULONGLONG VramFreeBase;
     ULONGLONG VramFreeLimit;
@@ -272,6 +278,11 @@ VOID GclHwUnmapPages(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG GpuVa,
     _In_ ULONG PageCount);
+NTSTATUS GclHwCopyD2D(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG SrcVa,
+    _In_ ULONGLONG DstVa,
+    _In_ ULONGLONG Bytes);
 NTSTATUS GclHwAllocVram(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG SizeBytes,

@@ -629,6 +629,13 @@ DLLEXPORT cudaError_t cudaMemcpy(void *dst, const void *src, size_t count, int k
         }
         return cudaSuccess;
     }
+    if (bs && bd && g_hw_ready) {
+        GCL6_VRAM_XFER xf = { GCL6_MAGIC, bs->id, 5U, os, count, (uint64_t)(uintptr_t)dst, 0 };
+        DWORD ret = 0;
+        if (!DeviceIoControl(g_h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL))
+            return cudaErrorInvalidValue;
+        return cudaSuccess;
+    }
     memcpy(dst, src, count);
     return cudaSuccess;
 }

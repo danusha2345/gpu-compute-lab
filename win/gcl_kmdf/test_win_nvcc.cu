@@ -70,6 +70,24 @@ int main(void) {
     int reused_same_va = (d_reuse == orig_dx) ? 1 : 0;
     cudaFree(d_reuse);
 
+    /* 2b. Device-to-Device GPU copy check (4 MiB -> 4 MiB inside GDDR6X VRAM) */
+    float *d_d2d_src = NULL, *d_d2d_dst = NULL;
+    float *h_d2d = (float *)malloc(sz1);
+    if (!h_d2d || cudaMalloc(&d_d2d_src, sz1) != cudaSuccess || cudaMalloc(&d_d2d_dst, sz1) != cudaSuccess) return 23;
+    for (int i = 0; i < n1; ++i) h_d2d[i] = (float)((i % 251) + 0.25f);
+    if (cudaMemcpy(d_d2d_src, h_d2d, sz1, cudaMemcpyHostToDevice) != cudaSuccess) return 24;
+    if (cudaMemcpy(d_d2d_dst, d_d2d_src, sz1, cudaMemcpyDeviceToDevice) != cudaSuccess) return 25;
+    for (int i = 0; i < n1; ++i) h_d2d[i] = 0.0f;
+    if (cudaMemcpy(h_d2d, d_d2d_dst, sz1, cudaMemcpyDeviceToHost) != cudaSuccess) return 26;
+    float d2d_err = 0.0f;
+    for (int i = 0; i < n1; ++i) {
+        float err = fabsf(h_d2d[i] - (float)((i % 251) + 0.25f));
+        if (err > d2d_err) d2d_err = err;
+    }
+    free(h_d2d);
+    cudaFree(d_d2d_src); cudaFree(d_d2d_dst);
+    if (d2d_err > 1e-5f) return 27;
+
     /* 3. Large dynamic VASpace test: 64 MiB + 64 MiB = 128 MiB live (> old 32 MiB cap) */
     const int n3 = 16 * 1024 * 1024;
     size_t sz3 = (size_t)n3 * sizeof(float);
@@ -129,8 +147,8 @@ int main(void) {
     cudaFree(d_in); cudaFree(d_sum);
     if (red_err > 1e-3f) return 14;
 
-    printf("WIN_C6_PASS dev='%s' vram_gb=%.1f saxpy_err=%g large128mb_err=%g reuse=%d reduce_err=%g\n",
+    printf("WIN_C12_PASS dev='%s' vram_gb=%.1f saxpy_err=%g d2d_err=%g large128mb_err=%g reuse=%d reduce_err=%g\n",
            prop.name, (double)totalB / (1024.0 * 1024.0 * 1024.0),
-           (double)saxpy_err, (double)large_err, reused_same_va, (double)red_err);
+           (double)saxpy_err, (double)d2d_err, (double)large_err, reused_same_va, (double)red_err);
     return 0;
 }

@@ -22,6 +22,7 @@ gcl_kmdf.sys = 1,,
 [Standard.NTamd64]
 %DeviceDesc%=GclKmdf_Device, Root\GclKmdf
 %DeviceDesc%=GclKmdf_Device, PCI\VEN_10DE&DEV_2204&SUBSYS_87B51043&REV_A1
+%DeviceDesc%=GclKmdf_Device, PCI\VEN_10DE&DEV_2204&SUBSYS_22041569&REV_A1
 
 [GclKmdf_Device.NT]
 CopyFiles=Drivers_Dir

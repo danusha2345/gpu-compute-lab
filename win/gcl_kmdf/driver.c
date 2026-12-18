@@ -37,8 +37,12 @@ typedef struct _GCL6_PROG {
     ULONG C2Len;
 } GCL6_PROG;
 
+static volatile LONG g_GclDevIdx = -1;
+
 typedef struct _GCL6_DEV_EXT {
     WDFSPINLOCK HwLock;
+    ULONG DevIdx;
+    BOOLEAN HasLegacyLink;
     PUCHAR Bar0;
     SIZE_T Bar0Len;
     PUCHAR Bar1;
@@ -208,6 +212,11 @@ NTSTATUS Gcl6EvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resourc
         }
         ext->Progs[i].Used = FALSE;
     }
+    if (ext->HasLegacyLink) {
+        DECLARE_CONST_UNICODE_STRING(legacyDos, L"\\DosDevices\\GclKmdf");
+        IoDeleteSymbolicLink((PUNICODE_STRING)&legacyDos);
+        ext->HasLegacyLink = FALSE;
+    }
     if (ext->Bar0) { MmUnmapIoSpace(ext->Bar0, ext->Bar0Len); ext->Bar0 = NULL; ext->Bar0Len = 0; }
     if (ext->Bar1) { MmUnmapIoSpace(ext->Bar1, ext->Bar1Len); ext->Bar1 = NULL; ext->Bar1Len = 0; }
     if (ext->XferIsPool && ext->XferCpu) { ExFreePoolWithTag(ext->XferCpu, '6LCG'); ext->XferCpu = NULL; }
@@ -223,9 +232,17 @@ NTSTATUS Gcl6EvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
     WDFDEVICE dev;
     WDF_IO_QUEUE_CONFIG qcfg;
     GCL6_DEV_EXT *ext;
-    DECLARE_CONST_UNICODE_STRING(ntName, L"\\Device\\GclKmdf");
-    DECLARE_CONST_UNICODE_STRING(dosName, L"\\DosDevices\\GclKmdf");
+    ULONG devIdx = (ULONG)InterlockedIncrement(&g_GclDevIdx);
+    WCHAR ntBuf[]  = L"\\Device\\GclKmdf0";
+    WCHAR dosBuf[] = L"\\DosDevices\\GclKmdf0";
+    UNICODE_STRING ntName, dosName;
     UNREFERENCED_PARAMETER(Driver);
+
+    if (devIdx > 9U) return STATUS_INSUFFICIENT_RESOURCES;
+    ntBuf[15] = (WCHAR)(L'0' + devIdx);
+    dosBuf[19] = (WCHAR)(L'0' + devIdx);
+    RtlInitUnicodeString(&ntName, ntBuf);
+    RtlInitUnicodeString(&dosName, dosBuf);
 
     st = WdfDeviceInitAssignName(DeviceInit, &ntName);
     if (!NT_SUCCESS(st)) return st;
@@ -241,12 +258,20 @@ NTSTATUS Gcl6EvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
 
     ext = Gcl6GetDevExt(dev);
     RtlZeroMemory(ext, sizeof(*ext));
+    ext->DevIdx = devIdx;
     ext->VramBytes = 24ULL * 1024ULL * 1024ULL * 1024ULL;
     st = WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ext->HwLock);
     if (!NT_SUCCESS(st)) return st;
 
     st = WdfDeviceCreateSymbolicLink(dev, &dosName);
     if (!NT_SUCCESS(st)) return st;
+
+    if (devIdx == 0U) {
+        DECLARE_CONST_UNICODE_STRING(legacyDos, L"\\DosDevices\\GclKmdf");
+        if (NT_SUCCESS(IoCreateSymbolicLink((PUNICODE_STRING)&legacyDos, &ntName))) {
+            ext->HasLegacyLink = TRUE;
+        }
+    }
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qcfg, WdfIoQueueDispatchSequential);
     qcfg.EvtIoDeviceControl = Gcl6EvtIoDeviceControl;
@@ -511,6 +536,9 @@ VOID Gcl6EvtIoDeviceControl(
                         rep[2] = (ULONGLONG)ext->Bar0Len;
                         rep[3] = ext->XferPa;
                         rep[4] = ext->RingPa;
+                        rep[5] = ext->Hw.Bar1Pa;
+                        rep[6] = (ULONGLONG)ext->Bar1Len;
+                        rep[7] = (ULONGLONG)ext->Hw.PciBdf;
                     } else if (hdr[1] == GCL6_OP_READ_BOOT0) {
                         rep[2] = ext->Bar0 ? (ULONGLONG)READ_REGISTER_ULONG((volatile ULONG *)ext->Bar0) : 0ULL;
                     } else if (hdr[1] == GCL6_OP_HW_BOOT) {

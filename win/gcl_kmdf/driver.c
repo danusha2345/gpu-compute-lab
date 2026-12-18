@@ -40,6 +40,7 @@ typedef struct _GCL6_PROG {
 static volatile LONG g_GclDevIdx = -1;
 
 typedef struct _GCL6_DEV_EXT {
+    volatile LONG FastActive;
     WDFSPINLOCK HwLock;
     ULONG DevIdx;
     BOOLEAN HasLegacyLink;
@@ -75,6 +76,7 @@ EVT_WDF_DRIVER_DEVICE_ADD Gcl6EvtDeviceAdd;
 EVT_WDF_DEVICE_PREPARE_HARDWARE Gcl6EvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE Gcl6EvtReleaseHardware;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL Gcl6EvtIoDeviceControl;
+EVT_WDFDEVICE_WDM_IRP_PREPROCESS Gcl6WdmIoctlPreprocess;
 
 static VOID Gcl6UnpinUserLocked(_Inout_ GCL6_DEV_EXT *ext)
 {
@@ -251,6 +253,7 @@ NTSTATUS Gcl6EvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
     pnp.EvtDevicePrepareHardware = Gcl6EvtPrepareHardware;
     pnp.EvtDeviceReleaseHardware = Gcl6EvtReleaseHardware;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
+    WdfDeviceInitAssignWdmIrpPreprocessCallback(DeviceInit, Gcl6WdmIoctlPreprocess, IRP_MJ_DEVICE_CONTROL, NULL, 0);
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, GCL6_DEV_EXT);
     st = WdfDeviceCreate(&DeviceInit, &attrs, &dev);
@@ -278,6 +281,58 @@ NTSTATUS Gcl6EvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
     return WdfIoQueueCreate(dev, &qcfg, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
 }
 
+NTSTATUS Gcl6WdmIoctlPreprocess(_In_ WDFDEVICE Device, _Inout_ PIRP Irp)
+{
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+    if (sp->Parameters.DeviceIoControl.IoControlCode == IOCTL_GCL6_LAUNCH_FAST &&
+        sp->Parameters.DeviceIoControl.InputBufferLength >= sizeof(GCL6_LAUNCH_EX)) {
+        GCL6_DEV_EXT *ext = Gcl6GetDevExt(Device);
+        PVOID ubuf = sp->Parameters.DeviceIoControl.Type3InputBuffer;
+        if (ubuf && ext->Hw.HwReady && InterlockedCompareExchange(&ext->FastActive, 1, 0) == 0) {
+            NTSTATUS status = STATUS_INVALID_PARAMETER;
+            GCL6_LAUNCH_EX lex;
+            __try {
+                ProbeForRead(ubuf, sizeof(GCL6_LAUNCH_EX), 1);
+                RtlCopyMemory(&lex, ubuf, FIELD_OFFSET(GCL6_LAUNCH_EX, params));
+                if (lex.param_bytes && lex.param_bytes <= sizeof(lex.params)) {
+                    RtlCopyMemory(lex.params, (PUCHAR)ubuf + FIELD_OFFSET(GCL6_LAUNCH_EX, params), lex.param_bytes);
+                }
+                status = STATUS_SUCCESS;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                status = STATUS_ACCESS_VIOLATION;
+            }
+            if (NT_SUCCESS(status)) {
+                if (lex.magic == GCL6_MAGIC && lex.prog_id >= 1 && lex.prog_id <= GCL6_MAX_PROGS &&
+                    ext->Progs[lex.prog_id - 1].Used) {
+                    PUCHAR codePtr = ext->Progs[lex.prog_id - 1].Code;
+                    ULONG codeBytes = ext->Progs[lex.prog_id - 1].TextLen;
+                    ULONG cb2Bytes = ext->Progs[lex.prog_id - 1].C2Len;
+                    ext->Seq++;
+                    if (codePtr && codeBytes > 0) {
+                        if (ext->Hw.Qmd0Init && ext->Hw.PushInit && !ext->Hw.DataDirty &&
+                            !cb2Bytes && !lex.shared_bytes &&
+                            codePtr == ext->Hw.LastCodePtr && codeBytes == ext->Hw.LastCodeBytes) {
+                            status = GclHwFastLaunch(&ext->Hw, &lex, codePtr, codeBytes);
+                        } else {
+                            status = GclHwSubmitKernel(&ext->Hw, &lex, codePtr, codeBytes,
+                                                       cb2Bytes ? (codePtr + 0x7000U) : NULL, cb2Bytes);
+                        }
+                    }
+                } else {
+                    status = STATUS_INVALID_PARAMETER;
+                }
+            }
+            InterlockedExchange(&ext->FastActive, 0);
+            Irp->IoStatus.Status = status;
+            Irp->IoStatus.Information = 0;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return status;
+        }
+    }
+    IoSkipCurrentIrpStackLocation(Irp);
+    return WdfDeviceWdmDispatchPreprocessedIrp(Device, Irp);
+}
+
 VOID Gcl6EvtIoDeviceControl(
     _In_ WDFQUEUE Queue,
     _In_ WDFREQUEST Request,
@@ -291,6 +346,8 @@ VOID Gcl6EvtIoDeviceControl(
     ULONG_PTR info = 0;
     PVOID buf = NULL;
     UNREFERENCED_PARAMETER(OutputBufferLength);
+
+    while (InterlockedCompareExchange(&ext->FastActive, 1, 0) != 0) YieldProcessor();
 
     if (IoControlCode == IOCTL_GCL6_REQ && InputBufferLength >= sizeof(GCL6_REQ_PKT)) {
         status = WdfRequestRetrieveInputBuffer(Request, sizeof(GCL6_REQ_PKT), &buf, NULL);
@@ -608,7 +665,7 @@ VOID Gcl6EvtIoDeviceControl(
                 } else {
                     status = STATUS_SUCCESS;
                 }
-                info = sizeof(GCL6_LAUNCH_EX);
+                info = (OutputBufferLength >= sizeof(GCL6_LAUNCH_EX)) ? sizeof(GCL6_LAUNCH_EX) : 0;
             } else {
                 status = STATUS_INVALID_PARAMETER;
             }
@@ -749,5 +806,6 @@ VOID Gcl6EvtIoDeviceControl(
             }
         }
     }
+    InterlockedExchange(&ext->FastActive, 0);
     WdfRequestCompleteWithInformation(Request, status, info);
 }

@@ -108,6 +108,10 @@ pub struct DeviceCaps {
     pub shared_mem_per_cu: u32,
     pub max_batch_slots: u32,
     pub supports_zero_copy_mdl: bool,
+    pub supports_graphs: bool,
+    pub supports_vmm: bool,
+    pub arch_major: u16,
+    pub arch_minor: u16,
 }
 
 impl DeviceCaps {
@@ -157,7 +161,35 @@ impl DeviceCaps {
             shared_mem_per_cu,
             max_batch_slots,
             supports_zero_copy_mdl: true,
+            supports_graphs: matches!(vendor, GpuVendor::Nvidia | GpuVendor::Amd | GpuVendor::Intel),
+            supports_vmm: matches!(vendor, GpuVendor::Nvidia | GpuVendor::Amd | GpuVendor::Intel),
+            arch_major: match vendor {
+                GpuVendor::Nvidia => 8,
+                GpuVendor::Amd => 11,
+                GpuVendor::Intel => 12,
+                GpuVendor::Unknown(_) => 0,
+            },
+            arch_minor: match vendor {
+                GpuVendor::Nvidia => 6,
+                _ => 0,
+            },
         }
+    }
+
+    /// Concise `doctor`-style capability summary for multi-vendor diagnostics.
+    pub fn doctor_line(&self) -> String {
+        format!(
+            "{} dev=0x{:04x} vram={}MiB bar1={}MiB rebar={} queue={:?} batch={} graphs={} vmm={}",
+            self.vendor.name(),
+            self.device_id,
+            self.vram_bytes >> 20,
+            self.bar1_bytes >> 20,
+            self.rebar_enabled(),
+            self.vendor.queue_model(),
+            self.max_batch_slots,
+            self.supports_graphs,
+            self.supports_vmm
+        )
     }
 }
 
@@ -203,5 +235,7 @@ mod tests {
         assert_eq!(nv_rebar.select_p2p_route(false, &nv_rebar, 128 << 20), P2pRoute::DirectBar1);
         assert_eq!(amd_rdna3.select_p2p_route(false, &intel_arc, 64 << 20), P2pRoute::DirectBar1);
         assert_eq!(intel_arc.max_batch_slots, 32);
+        let line = nv_no_rebar.doctor_line();
+        assert!(line.contains("NVIDIA") && line.contains("graphs=true") && line.contains("rebar=false"));
     }
 }

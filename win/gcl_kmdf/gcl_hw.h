@@ -258,6 +258,8 @@ typedef struct _GCL_HW_CTX {
     ULONG LastCb2Bytes;
     UINT32 LastWindow;
     BOOLEAN DataDirty;
+    BOOLEAN PushInit;
+    BOOLEAN Qmd0Init;
     LONGLONG QpcFreq;
 
     /* Pending kernel submission (1..GCL_BATCH_SLOTS sharing Code/Cb2) */
@@ -315,6 +317,12 @@ NTSTATUS GclHwSubmitKernel(
     _In_ ULONG CodeBytes,
     _In_reads_bytes_opt_(Cb2Bytes) const UCHAR *Cb2,
     _In_ ULONG Cb2Bytes);
+
+NTSTATUS GclHwFastLaunch(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ const GCL6_LAUNCH_EX *Launch,
+    _In_reads_bytes_(CodeBytes) const UCHAR *Code,
+    _In_ ULONG CodeBytes);
 NTSTATUS GclHwSubmitBatch(
     _Inout_ GCL_HW_CTX *Hw,
     _In_reads_(Count) const GCL6_LAUNCH_EX *Items,

@@ -379,6 +379,7 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
          * QMDV03_00 encodes SM_CONFIG_SHARED_MEM_SIZE as 1 + (KiB / 4): 1, 3, 5, 9, 17, 26. */
         u32 smemAligned = (l->shared_bytes + 255U) & ~255U;
         u32 smemCfg = 1U;
+        BOOLEAN fastQmd0 = (count == 1U && s == 0U && Hw->Qmd0Init);
         if (smemAligned > 65536U)      smemCfg = 26U;
         else if (smemAligned > 32768U) smemCfg = 17U;
         else if (smemAligned > 16384U) smemCfg = 9U;
@@ -399,14 +400,27 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
             RtlCopyMemory((PUCHAR)cb + 0x160, l->params, l->param_bytes);
         }
 
-        RtlZeroMemory(qmd, 64 * sizeof(u32));
-        qmd[4] = 1U << 6;
+        if (!fastQmd0) {
+            RtlZeroMemory(qmd, 64 * sizeof(u32));
+            qmd[4] = 1U << 6;
+            qmd[11] = (1U << 16) | (1U << 26);
+            qmd[23] = (1U << 27); /* NVC7C0_QMDV03_00_BARRIER_COUNT MW(767:763): 1 barrier preserves max 16 CTAs/SM */
+            if (s + 1U == count) {
+                /* Release semaphore on the final QMD in the batch */
+                qmd[24] = (u32)vaSem;
+                qmd[25] = (u32)(vaSem >> 32) | (1U << 19) | (1U << 23) | (1U << 30);
+            }
+            qmd[32] = (u32)vaCb;
+            qmd[33] = (u32)(vaCb >> 32) | (1U << 18) | (((0x180U + 256U) / 16U) << 19);
+            qmd[48] = (u32)vaCode;
+            qmd[49] = (u32)(vaCode >> 32);
+            qmd[51] = 0x86U << 24;
+        }
         /* Invalidate caches only when code or host-written data changed;
          * eliminates redundant shader cache flushes on hot single & batch launches. */
         qmd[5] = (s == 0 && (codeChanged || Hw->DataDirty))
             ? (codeChanged ? (0x3fU << 26) : (0x1fU << 26))
             : 0U;
-        qmd[11] = (1U << 16) | (1U << 26);
         qmd[12] = cb[3];
         qmd[13] = cb[4];
         qmd[14] = cb[5];
@@ -414,26 +428,17 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
         qmd[18] = (3U << 4) | (cb[0] << 16);
         qmd[19] = cb[1] | (cb[2] << 16);
         qmd[20] = 1U | (regs << 8) | (smemCfg << 17);
-        qmd[23] = (1U << 27); /* NVC7C0_QMDV03_00_BARRIER_COUNT MW(767:763): 1 barrier preserves max 16 CTAs/SM */
         if (s + 1U == count) {
-            /* Release semaphore on the final QMD in the batch */
-            qmd[24] = (u32)vaSem;
-            qmd[25] = (u32)(vaSem >> 32) | (1U << 19) | (1U << 23) | (1U << 30);
             qmd[26] = tag;
         }
-        qmd[32] = (u32)vaCb;
-        qmd[33] = (u32)(vaCb >> 32) | (1U << 18) | (((0x180U + 256U) / 16U) << 19);
         if (Hw->PendingCb2 && Hw->PendingCb2Bytes > 0 && Hw->PendingCb2Bytes <= GCL_PG) {
             u32 c2Units = (Hw->PendingCb2Bytes + 15U) / 16U;
             qmd[20] |= (1U << 2); /* CB2 valid */
             qmd[36] = (u32)vaCb2;
             qmd[37] = (u32)(vaCb2 >> 32) | (1U << 18) | (c2Units << 19);
         }
-        qmd[48] = (u32)vaCode;
-        qmd[49] = (u32)(vaCode >> 32);
-        qmd[51] = 0x86U << 24;
 
-        if (s == 0U) {
+        if (s == 0U && !Hw->PushInit) {
             push = (u32 *)Hw->KernelPushBuf.Cpu;
             push[0]  = (1U << 29) | (1U << 16) | (1U << 13) | (0x000U >> 2);
             push[1]  = 0xc7c0U;
@@ -443,12 +448,19 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
             push[5]  = (1U << 29) | (2U << 16) | (1U << 13) | (0x7b0U >> 2);
             push[6]  = 0U;
             push[7]  = 0xff000000U;
+            push[8]  = (1U << 29) | (1U << 16) | (1U << 13) | (0x2b4U >> 2);
+            push[9]  = (u32)(vaQmd >> 8);
+            push[10] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2c0U >> 2);
+            push[11] = 3U;
+            Hw->PushInit = TRUE;
+        } else if (s > 0U) {
+            push[8U  + s * 4U + 0U] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2b4U >> 2);
+            push[8U  + s * 4U + 1U] = (u32)(vaQmd >> 8);
+            push[8U  + s * 4U + 2U] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2c0U >> 2);
+            push[8U  + s * 4U + 3U] = 3U;
         }
-        push[8U  + s * 4U + 0U] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2b4U >> 2);
-        push[8U  + s * 4U + 1U] = (u32)(vaQmd >> 8);
-        push[8U  + s * 4U + 2U] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2c0U >> 2);
-        push[8U  + s * 4U + 3U] = 3U;
     }
+    Hw->Qmd0Init = (count == 1U);
 
     {
         u64 vaPush0 = GCL_CTRL_VA_BASE + 144ULL * GCL_PG;
@@ -457,7 +469,7 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
         nextPut = (nextPut + 1U) % 512U;
     }
 
-    *sem = 0;
+    if (tag == 1U) *sem = 0;
     KeMemoryBarrier();
 
     if (Hw->LastWindow != selUserd) {
@@ -466,7 +478,7 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
         Hw->LastWindow = selUserd;
     }
     MmioW32(Hw, offUserd + GCL_GP_PUT, nextPut);
-    KeMemoryBarrier();
+    _ReadWriteBarrier();
     MmioW32(Hw, GCL_DOORBELL, Hw->Runlist << 16);
     Hw->Put = nextPut;
 
@@ -488,8 +500,8 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
                 Hw->SeqDiag[3] = MmioR32(Hw, 0x400708U); /* PGRAPH_TRAPPED_DATA_LO */
                 return -110;
             }
+            if (spins >= 512U) YieldProcessor();
         }
-        YieldProcessor();
     }
     Hw->PendingSemVal = *sem;
     return 0;
@@ -1703,9 +1715,8 @@ NTSTATUS GclHwSubmitBatch(
     if (!Hw->HwReady) return STATUS_DEVICE_NOT_READY;
     if (!Items || Count == 0 || Count > GCL_BATCH_SLOTS) return STATUS_INVALID_PARAMETER;
 
-    /* Execute directly on caller thread under SubmitLock — eliminates WorkEvent/DoneEvent
-     * context switches (~15-25 us saved on every kernel launch and H2D/D2H DMA). */
-    ExAcquireFastMutex(&Hw->SubmitLock);
+    /* WdfIoQueueDispatchSequential serializes all IOCTLs on this device; no FastMutex
+     * IRQL raise/lower needed on the hot launch path. */
     Hw->PendingLaunch = Items;
     Hw->PendingBatchCount = Count;
     Hw->PendingCode = Code;
@@ -1714,9 +1725,80 @@ NTSTATUS GclHwSubmitBatch(
     Hw->PendingCb2Bytes = Cb2Bytes;
     rc = GclExecutePendingKernel(Hw);
     Hw->PendingRc = rc;
-    ExReleaseFastMutex(&Hw->SubmitLock);
 
     return (rc == 0) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
+
+NTSTATUS GclHwFastLaunch(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ const GCL6_LAUNCH_EX *Launch,
+    _In_reads_bytes_(CodeBytes) const UCHAR *Code,
+    _In_ ULONG CodeBytes)
+{
+    u32 *cb  = (u32 *)Hw->KernelCbBuf.Cpu;
+    u32 *qmd = (u32 *)Hw->KernelQmdBuf.Cpu;
+    volatile u32 *sem = (volatile u32 *)Hw->KernelSemBuf.Cpu;
+    u64 *ring = (u64 *)(Hw->ImageBuf.Cpu + 5U * GCL_PG);
+    u32 tag = ++Hw->NextTag;
+    u32 nextPut = Hw->Put;
+    u64 paUserd = Hw->ApAddr[1];
+    u32 selUserd = (u32)((paUserd & ~(u64)(1048576ULL - 1ULL)) >> 16);
+    u32 offUserd = GCL_APERTURE + (u32)(paUserd & (1048576ULL - 1ULL));
+    u32 gx = Launch->grid[0] ? Launch->grid[0] : 1U;
+    u32 gy = Launch->grid[1] ? Launch->grid[1] : 1U;
+    u32 gz = Launch->grid[2] ? Launch->grid[2] : 1U;
+    u32 bx = Launch->block[0] ? Launch->block[0] : 1U;
+    u32 by = Launch->block[1] ? Launch->block[1] : 1U;
+    u32 bz = Launch->block[2] ? Launch->block[2] : 1U;
+    u32 regs = (Launch->regs < 16U) ? 16U : (Launch->regs > 255U ? 255U : Launch->regs);
+    u32 pb = Launch->param_bytes;
+    u64 deadline = 0ULL;
+    u64 qpcFreq = Hw->QpcFreq ? (u64)Hw->QpcFreq : 10000000ULL;
+    ULONG spins = 0U;
+
+    if (!tag) { tag = ++Hw->NextTag; *sem = 0; }
+    if (cb[0] != bx || cb[1] != by || cb[2] != bz) {
+        cb[0] = bx; cb[1] = by; cb[2] = bz;
+        qmd[18] = (3U << 4) | (bx << 16);
+        qmd[19] = by | (bz << 16);
+    }
+    if (cb[3] != gx || cb[4] != gy || cb[5] != gz) {
+        cb[3] = gx; cb[4] = gy; cb[5] = gz;
+        qmd[12] = gx; qmd[13] = gy; qmd[14] = gz;
+    }
+    qmd[5]  = 0U;
+    qmd[17] = (1U << 18) | (26U << 25);
+    qmd[20] = 1U | (regs << 8) | (1U << 17);
+    qmd[26] = tag;
+    if (pb && pb <= sizeof(Launch->params)) {
+        RtlCopyMemory((PUCHAR)cb + 0x160, Launch->params, pb);
+    }
+    (void)Code; (void)CodeBytes;
+
+    ring[nextPut] = (GCL_CTRL_VA_BASE + 144ULL * GCL_PG) | (12ULL << 42);
+    nextPut = (nextPut + 1U) & 511U;
+
+    KeMemoryBarrier();
+    if (Hw->LastWindow != selUserd) {
+        MmioW32(Hw, GCL_WINDOW, selUserd);
+        Hw->LastWindow = selUserd;
+    }
+    MmioW32(Hw, offUserd + GCL_GP_PUT, nextPut);
+    _ReadWriteBarrier();
+    MmioW32(Hw, GCL_DOORBELL, Hw->Runlist << 16);
+    Hw->Put = nextPut;
+
+    while (*sem != tag) {
+        if ((++spins & 511U) == 0U) {
+            u64 now = (u64)KeQueryPerformanceCounter(NULL).QuadPart;
+            if (!deadline) deadline = now + (qpcFreq * 3ULL);
+            else if (now >= deadline) { Hw->PendingRc = -110; return STATUS_UNSUCCESSFUL; }
+            if (spins >= 512U) YieldProcessor();
+        }
+    }
+    Hw->PendingSemVal = tag;
+    Hw->PendingRc = 0;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS GclHwSubmitKernel(

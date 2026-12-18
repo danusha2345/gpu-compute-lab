@@ -125,10 +125,15 @@ static CUresult flush_dev_batch(int dev) {
     if (g_any_batch < 0) g_any_batch = 0;
     DWORD ret = 0;
     if (n == 1) {
-        return DeviceIoControl(dc->h, IOCTL_GCL6_LAUNCH_EX,
-                               &dc->batch[0], sizeof(GCL6_LAUNCH_EX),
-                               &dc->batch[0], sizeof(GCL6_LAUNCH_EX), &ret, NULL)
-            ? CUDA_SUCCESS : CUDA_ERROR_UNKNOWN;
+        if (!DeviceIoControl(dc->h, IOCTL_GCL6_LAUNCH_FAST,
+                             &dc->batch[0], sizeof(GCL6_LAUNCH_EX),
+                             NULL, 0, &ret, NULL)) {
+            fprintf(stderr, "[nvcuda] LAUNCH_FAST fail gle=%lu pid=%u\n",
+                    (unsigned long)GetLastError(), dc->batch[0].prog_id);
+            fflush(stderr);
+            return CUDA_ERROR_UNKNOWN;
+        }
+        return CUDA_SUCCESS;
     }
     GCL6_LAUNCH_BATCH b;
     memset(&b, 0, sizeof(b));
@@ -838,6 +843,9 @@ DLLEXPORT CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const c
     return CUDA_SUCCESS;
 }
 
+static int g_capturing = 0;
+static void gcl_capture_push(const GCL6_LAUNCH_EX *ex, int dev);
+
 DLLEXPORT CUresult cuLaunchKernel(
     CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz,
     unsigned int bx, unsigned int by, unsigned int bz,
@@ -879,6 +887,10 @@ DLLEXPORT CUresult cuLaunchKernel(
             memcpy(ex->params, buf, sz);
             ex->param_bytes = (uint32_t)sz;
         }
+    }
+    if (g_capturing) {
+        gcl_capture_push(ex, fn->dev);
+        return CUDA_SUCCESS;
     }
     dc->nbatch++;
     g_any_batch++;
@@ -1378,11 +1390,266 @@ DLLEXPORT CUresult cuPointerGetAttribute(void *data, int attrib, CUdeviceptr ptr
     return CUDA_SUCCESS;
 }
 
+/* ===== basalt-inspired Memory Pools & Async Alloc ===== */
+typedef void *CUmemoryPool;
+typedef void *CUgraph;
+typedef void *CUgraphExec;
+typedef void *CUgraphNode;
+
+typedef struct {
+    int dev;
+    uint64_t release_threshold;
+    uint64_t reserved_cur;
+    uint64_t used_cur;
+} gcl_mem_pool;
+
+static gcl_mem_pool g_default_pools[GCL_MAX_DEVS];
+static gcl_mem_pool *g_cur_pools[GCL_MAX_DEVS] = { NULL };
+
+static gcl_mem_pool *ensure_default_pool(int dev) {
+    gcl_mem_pool *p = &g_default_pools[dev];
+    p->dev = dev;
+    if (!g_cur_pools[dev]) g_cur_pools[dev] = p;
+    return p;
+}
+
+DLLEXPORT CUresult cuDeviceGetDefaultMemPool(CUmemoryPool *pool_out, CUdevice dev) {
+    if (!pool_out || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
+    *pool_out = ensure_default_pool(dev);
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuDeviceGetMemPool(CUmemoryPool *pool_out, CUdevice dev) {
+    if (!pool_out || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
+    ensure_default_pool(dev);
+    *pool_out = g_cur_pools[dev];
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuDeviceSetMemPool(CUdevice dev, CUmemoryPool pool) {
+    if (dev < 0 || dev >= g_ndevs || !pool) return CUDA_ERROR_INVALID_VALUE;
+    g_cur_pools[dev] = (gcl_mem_pool *)pool;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuMemPoolCreate(CUmemoryPool *pool_out, const void *poolProps) {
+    (void)poolProps;
+    if (!pool_out) return CUDA_ERROR_INVALID_VALUE;
+    gcl_mem_pool *p = (gcl_mem_pool *)calloc(1, sizeof(*p));
+    if (!p) return CUDA_ERROR_OUT_OF_MEMORY;
+    p->dev = g_cur_dev;
+    *pool_out = p;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuMemPoolDestroy(CUmemoryPool pool) {
+    if (!pool) return CUDA_ERROR_INVALID_VALUE;
+    for (int i = 0; i < GCL_MAX_DEVS; i++) {
+        if (pool == &g_default_pools[i]) return CUDA_SUCCESS;
+    }
+    free(pool);
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuMemPoolTrimTo(CUmemoryPool pool, size_t minBytesToKeep) {
+    (void)pool; (void)minBytesToKeep;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuMemPoolSetAttribute(CUmemoryPool pool, int attr, void *value) {
+    if (!pool || !value) return CUDA_ERROR_INVALID_VALUE;
+    if (attr == 4) ((gcl_mem_pool *)pool)->release_threshold = *(uint64_t *)value;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuMemPoolGetAttribute(CUmemoryPool pool, int attr, void *value) {
+    if (!pool || !value) return CUDA_ERROR_INVALID_VALUE;
+    gcl_mem_pool *p = (gcl_mem_pool *)pool;
+    if (attr == 4) *(uint64_t *)value = p->release_threshold;
+    else if (attr == 5 || attr == 6) *(uint64_t *)value = p->reserved_cur;
+    else if (attr == 7 || attr == 8) *(uint64_t *)value = p->used_cur;
+    else *(uint64_t *)value = 0;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuMemAllocAsync(CUdeviceptr *dptr, size_t bytesize, CUstream hStream) {
+    (void)hStream;
+    return cuMemAlloc_v2(dptr, bytesize);
+}
+DLLEXPORT CUresult cuMemAllocFromPoolAsync(CUdeviceptr *dptr, size_t bytesize, CUmemoryPool pool, CUstream hStream) {
+    (void)pool; (void)hStream;
+    return cuMemAlloc_v2(dptr, bytesize);
+}
+DLLEXPORT CUresult cuMemFreeAsync(CUdeviceptr dptr, CUstream hStream) {
+    (void)hStream;
+    return cuMemFree_v2(dptr);
+}
+
+/* ===== basalt-inspired CUDA Graphs (coalesced single-GPFIFO batch replay) ===== */
+#define GCL_MAX_GRAPH_NODES 64
+typedef struct {
+    int dev;
+    uint32_t count;
+    GCL6_LAUNCH_EX nodes[GCL_MAX_GRAPH_NODES];
+} gcl_graph;
+
+static gcl_graph *g_cap_graph = NULL;
+
+static void gcl_capture_push(const GCL6_LAUNCH_EX *ex, int dev) {
+    if (!g_cap_graph || g_cap_graph->count >= GCL_MAX_GRAPH_NODES) return;
+    g_cap_graph->dev = dev;
+    g_cap_graph->nodes[g_cap_graph->count++] = *ex;
+}
+
+DLLEXPORT CUresult cuGraphCreate(CUgraph *phGraph, unsigned int flags) {
+    (void)flags;
+    if (!phGraph) return CUDA_ERROR_INVALID_VALUE;
+    gcl_graph *g = (gcl_graph *)calloc(1, sizeof(*g));
+    if (!g) return CUDA_ERROR_OUT_OF_MEMORY;
+    g->dev = g_cur_dev;
+    *phGraph = g;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphDestroy(CUgraph hGraph) { free(hGraph); return CUDA_SUCCESS; }
+DLLEXPORT CUresult cuGraphAddEmptyNode(CUgraphNode *phGraphNode, CUgraph hGraph, const CUgraphNode *deps, size_t ndeps) {
+    (void)hGraph; (void)deps; (void)ndeps;
+    if (phGraphNode) *phGraphNode = (CUgraphNode)(uintptr_t)1;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphAddKernelNode(CUgraphNode *phGraphNode, CUgraph hGraph, const CUgraphNode *deps, size_t ndeps, const void *nodeParams) {
+    (void)deps; (void)ndeps;
+    if (!hGraph || !nodeParams) return CUDA_ERROR_INVALID_VALUE;
+    gcl_graph *g = (gcl_graph *)hGraph;
+    if (g->count >= GCL_MAX_GRAPH_NODES) return CUDA_ERROR_OUT_OF_MEMORY;
+    /* CUDA_KERNEL_NODE_PARAMS layout */
+    struct {
+        CUfunction func;
+        unsigned int gridDimX, gridDimY, gridDimZ;
+        unsigned int blockDimX, blockDimY, blockDimZ;
+        unsigned int sharedMemBytes;
+        void **kernelParams;
+        void **extra;
+    } const *p = nodeParams;
+    if (!p->func) return CUDA_ERROR_INVALID_VALUE;
+    gcl_drv_func *fn = (gcl_drv_func *)p->func;
+    GCL6_LAUNCH_EX *ex = &g->nodes[g->count];
+    memset(ex, 0, sizeof(*ex));
+    ex->magic = GCL6_MAGIC;
+    ex->grid[0] = p->gridDimX; ex->grid[1] = p->gridDimY; ex->grid[2] = p->gridDimZ;
+    ex->block[0] = p->blockDimX; ex->block[1] = p->blockDimY; ex->block[2] = p->blockDimZ;
+    ex->shared_bytes = p->sharedMemBytes ? p->sharedMemBytes : fn->shmem;
+    ex->regs = fn->regs;
+    ex->lmem_bytes = fn->lmem;
+    ex->prog_id = fn->prog_id;
+    ex->param_bytes = fn->param_bytes;
+    if (p->kernelParams) {
+        for (int i = 0; i < fn->nparams; ++i) {
+            if (fn->kp[i].off + fn->kp[i].sz <= 384 && p->kernelParams[fn->kp[i].ord]) {
+                memcpy(ex->params + fn->kp[i].off, p->kernelParams[fn->kp[i].ord], fn->kp[i].sz);
+            }
+        }
+    }
+    g->dev = fn->dev;
+    g->count++;
+    if (phGraphNode) *phGraphNode = (CUgraphNode)(uintptr_t)g->count;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, unsigned long long flags) {
+    (void)flags;
+    if (!phGraphExec || !hGraph) return CUDA_ERROR_INVALID_VALUE;
+    gcl_graph *src = (gcl_graph *)hGraph;
+    gcl_graph *ex = (gcl_graph *)malloc(sizeof(*ex));
+    if (!ex) return CUDA_ERROR_OUT_OF_MEMORY;
+    *ex = *src;
+    *phGraphExec = ex;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphInstantiate_v2(CUgraphExec *phGraphExec, CUgraph hGraph, CUgraphNode *phErrorNode, char *logBuffer, size_t bufferSize) {
+    (void)phErrorNode; (void)logBuffer; (void)bufferSize;
+    return cuGraphInstantiate(phGraphExec, hGraph, 0);
+}
+DLLEXPORT CUresult cuGraphInstantiateWithFlags(CUgraphExec *phGraphExec, CUgraph hGraph, unsigned long long flags) {
+    return cuGraphInstantiate(phGraphExec, hGraph, flags);
+}
+DLLEXPORT CUresult cuGraphExecDestroy(CUgraphExec hGraphExec) { free(hGraphExec); return CUDA_SUCCESS; }
+DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
+    (void)hStream;
+    if (!hGraphExec) return CUDA_ERROR_INVALID_VALUE;
+    gcl_graph *g = (gcl_graph *)hGraphExec;
+    if (!g->count) return CUDA_SUCCESS;
+    gcl_drv_dev *dc = &g_devs[g->dev];
+    if (dc->nbatch) flush_dev_batch(g->dev);
+    DWORD ret = 0;
+    if (g->count == 1) {
+        return DeviceIoControl(dc->h, IOCTL_GCL6_LAUNCH_FAST,
+                               &g->nodes[0], sizeof(GCL6_LAUNCH_EX),
+                               NULL, 0, &ret, NULL)
+            ? CUDA_SUCCESS : CUDA_ERROR_UNKNOWN;
+    }
+    GCL6_LAUNCH_BATCH b;
+    memset(&b, 0, sizeof(b));
+    b.magic = GCL6_MAGIC;
+    b.count = g->count;
+    b.pad = GCL6_LAUNCH_BATCH_SYNC;
+    b.items_ptr = (uint64_t)(uintptr_t)g->nodes;
+    return DeviceIoControl(dc->h, IOCTL_GCL6_LAUNCH_BATCH, &b, sizeof(b), &b, sizeof(b), &ret, NULL)
+        ? CUDA_SUCCESS : CUDA_ERROR_UNKNOWN;
+}
+DLLEXPORT CUresult cuStreamBeginCapture_v2(CUstream hStream, int mode) {
+    (void)hStream; (void)mode;
+    g_capturing = 1;
+    if (g_cap_graph) free(g_cap_graph);
+    g_cap_graph = (gcl_graph *)calloc(1, sizeof(gcl_graph));
+    if (!g_cap_graph) { g_capturing = 0; return CUDA_ERROR_OUT_OF_MEMORY; }
+    g_cap_graph->dev = g_cur_dev;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuStreamBeginCapture(CUstream hStream, int mode) { return cuStreamBeginCapture_v2(hStream, mode); }
+DLLEXPORT CUresult cuStreamEndCapture(CUstream hStream, CUgraph *phGraph) {
+    (void)hStream;
+    if (!phGraph || !g_capturing || !g_cap_graph) return CUDA_ERROR_INVALID_VALUE;
+    *phGraph = g_cap_graph;
+    g_cap_graph = NULL;
+    g_capturing = 0;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuStreamIsCapturing(CUstream hStream, int *captureStatus) {
+    (void)hStream;
+    if (captureStatus) *captureStatus = g_capturing ? 1 : 0;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int Flags) {
+    (void)hStream; (void)hEvent; (void)Flags;
+    return flush_all_batches();
+}
+DLLEXPORT CUresult cuStreamAttachMemAsync(CUstream hStream, CUdeviceptr dptr, size_t length, unsigned int flags) {
+    (void)hStream; (void)dptr; (void)length; (void)flags;
+    return CUDA_SUCCESS;
+}
+
 /* ===== Dynamic symbol lookup for CUDA 11.3-12.8 ===== */
 DLLEXPORT CUresult cuGetProcAddress(const char *symbol, void **pfn, int cudaVersion, uint64_t flags);
 DLLEXPORT CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion, uint64_t flags, int *symbolStatus);
 struct gcl_sym { const char *name; void *fn; };
 static const struct gcl_sym g_syms[] = {
+    { "cuDeviceGetDefaultMemPool", (void *)cuDeviceGetDefaultMemPool },
+    { "cuDeviceGetMemPool", (void *)cuDeviceGetMemPool },
+    { "cuDeviceSetMemPool", (void *)cuDeviceSetMemPool },
+    { "cuMemPoolCreate", (void *)cuMemPoolCreate },
+    { "cuMemPoolDestroy", (void *)cuMemPoolDestroy },
+    { "cuMemPoolTrimTo", (void *)cuMemPoolTrimTo },
+    { "cuMemPoolSetAttribute", (void *)cuMemPoolSetAttribute },
+    { "cuMemPoolGetAttribute", (void *)cuMemPoolGetAttribute },
+    { "cuMemAllocAsync", (void *)cuMemAllocAsync },
+    { "cuMemAllocFromPoolAsync", (void *)cuMemAllocFromPoolAsync },
+    { "cuMemFreeAsync", (void *)cuMemFreeAsync },
+    { "cuGraphCreate", (void *)cuGraphCreate },
+    { "cuGraphDestroy", (void *)cuGraphDestroy },
+    { "cuGraphAddEmptyNode", (void *)cuGraphAddEmptyNode },
+    { "cuGraphAddKernelNode", (void *)cuGraphAddKernelNode },
+    { "cuGraphInstantiate", (void *)cuGraphInstantiate },
+    { "cuGraphInstantiate_v2", (void *)cuGraphInstantiate_v2 },
+    { "cuGraphInstantiateWithFlags", (void *)cuGraphInstantiateWithFlags },
+    { "cuGraphExecDestroy", (void *)cuGraphExecDestroy },
+    { "cuGraphLaunch", (void *)cuGraphLaunch },
+    { "cuStreamBeginCapture", (void *)cuStreamBeginCapture },
+    { "cuStreamBeginCapture_v2", (void *)cuStreamBeginCapture_v2 },
+    { "cuStreamEndCapture", (void *)cuStreamEndCapture },
+    { "cuStreamIsCapturing", (void *)cuStreamIsCapturing },
+    { "cuStreamWaitEvent", (void *)cuStreamWaitEvent },
+    { "cuStreamAttachMemAsync", (void *)cuStreamAttachMemAsync },
     { "cuGetProcAddress", (void *)cuGetProcAddress },
     { "cuGetProcAddress_v2", (void *)cuGetProcAddress_v2 },
     { "cuGetExportTable", (void *)cuGetExportTable },

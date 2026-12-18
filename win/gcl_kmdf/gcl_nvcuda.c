@@ -4,6 +4,7 @@
  * without recompilation.
  */
 #include <windows.h>
+#include <intrin.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -64,6 +65,10 @@ typedef struct {
     int ctx_marker;
     uint32_t nbatch;
     GCL6_LAUNCH_EX batch[GCL_MAX_BATCH];
+    GCL6_UM_DOORBELL um;
+    int um_ready;
+    uint32_t um_last_pid;
+    int um_dirty;
 } gcl_drv_dev;
 
 typedef struct {
@@ -125,13 +130,70 @@ static CUresult flush_dev_batch(int dev) {
     if (g_any_batch < 0) g_any_batch = 0;
     DWORD ret = 0;
     if (n == 1) {
+        GCL6_LAUNCH_EX *ex = &dc->batch[0];
+        if (dc->um_ready && !dc->um_dirty && !ex->shared_bytes &&
+            ex->prog_id != 0 && ex->prog_id == dc->um_last_pid) {
+            volatile uint32_t *um_state = (volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x100);
+            if (um_state[3] == dc->um.userd_sel) {
+                uint32_t *cb = (uint32_t *)(uintptr_t)dc->um.cb0_va;
+                uint32_t *qmd = (uint32_t *)(uintptr_t)dc->um.qmd0_va;
+                volatile uint32_t *sem = (volatile uint32_t *)(uintptr_t)dc->um.sem_va;
+                uint64_t *ring = (uint64_t *)(uintptr_t)dc->um.ring_va;
+                volatile uint32_t *gp_put = (volatile uint32_t *)(uintptr_t)(dc->um.userd_va + dc->um.gp_put_off);
+                volatile uint32_t *doorbell = (volatile uint32_t *)(uintptr_t)(dc->um.doorbell_va + dc->um.doorbell_off);
+                uint32_t tag = um_state[0] + 1U;
+                uint32_t next_put = um_state[1];
+                uint32_t gx = ex->grid[0] ? ex->grid[0] : 1U;
+                uint32_t gy = ex->grid[1] ? ex->grid[1] : 1U;
+                uint32_t gz = ex->grid[2] ? ex->grid[2] : 1U;
+                uint32_t bx = ex->block[0] ? ex->block[0] : 1U;
+                uint32_t by = ex->block[1] ? ex->block[1] : 1U;
+                uint32_t bz = ex->block[2] ? ex->block[2] : 1U;
+                uint32_t regs = (ex->regs < 16U) ? 16U : (ex->regs > 255U ? 255U : ex->regs);
+                if (!tag) { tag = 1U; *sem = 0U; }
+                if (cb[0] != bx || cb[1] != by || cb[2] != bz) {
+                    cb[0] = bx; cb[1] = by; cb[2] = bz;
+                    qmd[18] = (3U << 4) | (bx << 16);
+                    qmd[19] = by | (bz << 16);
+                }
+                if (cb[3] != gx || cb[4] != gy || cb[5] != gz) {
+                    cb[3] = gx; cb[4] = gy; cb[5] = gz;
+                    qmd[12] = gx; qmd[13] = gy; qmd[14] = gz;
+                }
+                qmd[5] = 0U;
+                qmd[17] = (1U << 18) | (26U << 25);
+                qmd[20] = 1U | (regs << 8) | (1U << 17);
+                qmd[26] = tag;
+                if (ex->param_bytes && ex->param_bytes <= sizeof(ex->params)) {
+                    memcpy((uint8_t *)cb + 0x160, ex->params, ex->param_bytes);
+                }
+                ring[next_put] = (0x8040400000ULL + 144ULL * 4096ULL) | (12ULL << 42);
+                next_put = (next_put + 1U) & 511U;
+                um_state[0] = tag;
+                um_state[1] = next_put;
+                um_state[2] = 1U;
+                _mm_sfence();
+                *gp_put = next_put;
+                _ReadWriteBarrier();
+                *doorbell = dc->um.runlist << 16;
+                uint32_t spins = 0U;
+                while (*sem != tag) {
+                    if ((++spins & 1023U) == 0U && spins >= 4096U) _mm_pause();
+                }
+                return CUDA_SUCCESS;
+            }
+        }
         if (!DeviceIoControl(dc->h, IOCTL_GCL6_LAUNCH_FAST,
-                             &dc->batch[0], sizeof(GCL6_LAUNCH_EX),
+                             ex, sizeof(GCL6_LAUNCH_EX),
                              NULL, 0, &ret, NULL)) {
             fprintf(stderr, "[nvcuda] LAUNCH_FAST fail gle=%lu pid=%u\n",
-                    (unsigned long)GetLastError(), dc->batch[0].prog_id);
+                    (unsigned long)GetLastError(), ex->prog_id);
             fflush(stderr);
             return CUDA_ERROR_UNKNOWN;
+        }
+        if (dc->um_ready) {
+            dc->um_last_pid = ex->prog_id;
+            dc->um_dirty = 0;
         }
         return CUDA_SUCCESS;
     }
@@ -160,6 +222,7 @@ static CUresult flush_dev_batch(int dev) {
         fflush(stderr);
         return CUDA_ERROR_UNKNOWN;
     }
+    dc->um_dirty = 1;
     return CUDA_SUCCESS;
 }
 
@@ -364,6 +427,15 @@ DLLEXPORT CUresult cuInit(unsigned int Flags) {
                     dc->bdf = rep[7];
                 }
             }
+            if (dc->hw_ready && !getenv("GCL6_NO_UM_DOORBELL")) {
+                DWORD um_ret = 0;
+                if (DeviceIoControl(h, IOCTL_GCL6_MAP_DOORBELL, NULL, 0,
+                                    &dc->um, sizeof(dc->um), &um_ret, NULL) &&
+                    dc->um.magic == GCL6_MAGIC && dc->um.status == 1U) {
+                    dc->um_ready = 1;
+                    NLOG("[nvcuda] dev=%d zero-syscall UM doorbell ready rl=%u\n", g_ndevs, dc->um.runlist);
+                }
+            }
             g_ndevs++;
         }
         g_inited = 1;
@@ -548,6 +620,7 @@ DLLEXPORT CUresult cuMemFree_v2(CUdeviceptr dptr) {
     if (b && off == 0) {
         if (g_devs[b->dev].nbatch) flush_dev_batch(b->dev);
         drv_req(g_devs[b->dev].h, GCL6_OP_FREE, b->id, 0, NULL, 0, NULL, NULL);
+        g_devs[b->dev].um_dirty = 1;
         if (g_last_buf == b) g_last_buf = NULL;
         b->used = 0;
     }
@@ -560,6 +633,7 @@ DLLEXPORT CUresult cuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost, s
     gcl_drv_buf *b = find_buf_cur_first(dstDevice, &off);
     if (!b) return CUDA_ERROR_INVALID_VALUE;
     if (g_devs[b->dev].nbatch) flush_dev_batch(b->dev);
+    g_devs[b->dev].um_dirty = 1;
     GCL6_VRAM_XFER xf = { GCL6_MAGIC, b->id, GCL6_XFER_STAGE_H2D, off, ByteCount, (uint64_t)(uintptr_t)srcHost, 0 };
     DWORD ret = 0;
     return DeviceIoControl(g_devs[b->dev].h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL)

@@ -47,6 +47,23 @@ typedef uint64_t __u64;
 #define IOCTL_GCL6_LAUNCH_BATCH CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_GCL6_VRAM_XFER    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x805, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_GCL6_LAUNCH_FAST  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x806, METHOD_NEITHER,  FILE_ANY_ACCESS)
+#define IOCTL_GCL6_MAP_DOORBELL CTL_CODE(FILE_DEVICE_UNKNOWN, 0x807, METHOD_BUFFERED, FILE_ANY_ACCESS)
+
+typedef struct _GCL6_UM_DOORBELL {
+    __u64 magic;
+    __u64 cb0_va;
+    __u64 qmd0_va;
+    __u64 sem_va;
+    __u64 ring_va;
+    __u64 userd_va;
+    __u64 doorbell_va;
+    __u32 userd_sel;
+    __u32 gp_put_off;
+    __u32 doorbell_off;
+    __u32 runlist;
+    __u32 last_window;
+    __u32 status;
+} GCL6_UM_DOORBELL;
 
 typedef struct _GCL6_REQ_PKT {
     __u64 hdr_ptr;

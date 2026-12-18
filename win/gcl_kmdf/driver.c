@@ -42,6 +42,10 @@ static volatile LONG g_GclDevIdx = -1;
 typedef struct _GCL6_DEV_EXT {
     volatile LONG FastActive;
     WDFSPINLOCK HwLock;
+    PMDL UmMdls[6];
+    PVOID UmVas[6];
+    BOOLEAN UmMapped;
+    WDFFILEOBJECT UmOwner;
     ULONG DevIdx;
     BOOLEAN HasLegacyLink;
     PUCHAR Bar0;
@@ -77,6 +81,56 @@ EVT_WDF_DEVICE_PREPARE_HARDWARE Gcl6EvtPrepareHardware;
 EVT_WDF_DEVICE_RELEASE_HARDWARE Gcl6EvtReleaseHardware;
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL Gcl6EvtIoDeviceControl;
 EVT_WDFDEVICE_WDM_IRP_PREPROCESS Gcl6WdmIoctlPreprocess;
+EVT_WDF_FILE_CLEANUP Gcl6EvtFileCleanup;
+
+static VOID Gcl6UnmapUmDoorbell(_Inout_ GCL6_DEV_EXT *ext)
+{
+    ULONG i;
+    if (!ext->UmMapped) return;
+    for (i = 0; i < 6U; i++) {
+        if (ext->UmVas[i] && ext->UmMdls[i]) {
+            MmUnmapLockedPages(ext->UmVas[i], ext->UmMdls[i]);
+        }
+        if (ext->UmMdls[i]) {
+            IoFreeMdl(ext->UmMdls[i]);
+        }
+        ext->UmVas[i] = NULL;
+        ext->UmMdls[i] = NULL;
+    }
+    ext->UmMapped = FALSE;
+    ext->UmOwner = NULL;
+}
+
+static PVOID Gcl6MapOnePage(_In_ PVOID Kva, _In_ MEMORY_CACHING_TYPE CacheType, _Out_ PMDL *MdlOut)
+{
+    PMDL mdl;
+    PVOID uva = NULL;
+    *MdlOut = NULL;
+    if (!Kva) return NULL;
+    mdl = IoAllocateMdl(Kva, PAGE_SIZE, FALSE, FALSE, NULL);
+    if (!mdl) return NULL;
+    MmBuildMdlForNonPagedPool(mdl);
+    __try {
+        uva = MmMapLockedPagesSpecifyCache(mdl, UserMode, CacheType, NULL, FALSE, NormalPagePriority);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        uva = NULL;
+    }
+    if (!uva) {
+        IoFreeMdl(mdl);
+        return NULL;
+    }
+    *MdlOut = mdl;
+    return uva;
+}
+
+VOID Gcl6EvtFileCleanup(_In_ WDFFILEOBJECT FileObject)
+{
+    WDFDEVICE dev = WdfFileObjectGetDevice(FileObject);
+    GCL6_DEV_EXT *ext = Gcl6GetDevExt(dev);
+    if (ext->UmMapped && ext->UmOwner == FileObject) {
+        Gcl6UnmapUmDoorbell(ext);
+    }
+}
 
 static VOID Gcl6UnpinUserLocked(_Inout_ GCL6_DEV_EXT *ext)
 {
@@ -188,6 +242,7 @@ NTSTATUS Gcl6EvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resourc
     GCL6_DEV_EXT *ext = Gcl6GetDevExt(Device);
     ULONG i;
     UNREFERENCED_PARAMETER(ResourcesTranslated);
+    Gcl6UnmapUmDoorbell(ext);
     GclHwStop(&ext->Hw);
     if (ext->Hw.HasBusIf && ext->Hw.BusIf.InterfaceDereference) {
         ext->Hw.BusIf.InterfaceDereference(ext->Hw.BusIf.Context);
@@ -254,6 +309,11 @@ NTSTATUS Gcl6EvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
     pnp.EvtDeviceReleaseHardware = Gcl6EvtReleaseHardware;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
     WdfDeviceInitAssignWdmIrpPreprocessCallback(DeviceInit, Gcl6WdmIoctlPreprocess, IRP_MJ_DEVICE_CONTROL, NULL, 0);
+    {
+        WDF_FILEOBJECT_CONFIG fcfg;
+        WDF_FILEOBJECT_CONFIG_INIT(&fcfg, NULL, NULL, Gcl6EvtFileCleanup);
+        WdfDeviceInitSetFileObjectConfig(DeviceInit, &fcfg, WDF_NO_OBJECT_ATTRIBUTES);
+    }
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, GCL6_DEV_EXT);
     st = WdfDeviceCreate(&DeviceInit, &attrs, &dev);
@@ -348,6 +408,69 @@ VOID Gcl6EvtIoDeviceControl(
     UNREFERENCED_PARAMETER(OutputBufferLength);
 
     while (InterlockedCompareExchange(&ext->FastActive, 1, 0) != 0) YieldProcessor();
+
+    if (IoControlCode == IOCTL_GCL6_MAP_DOORBELL && OutputBufferLength >= sizeof(GCL6_UM_DOORBELL)) {
+        GCL6_UM_DOORBELL *um = NULL;
+        status = WdfRequestRetrieveOutputBuffer(Request, sizeof(GCL6_UM_DOORBELL), (PVOID *)&um, NULL);
+        if (NT_SUCCESS(status) && ext->Hw.HwReady && ext->Bar0 && !ext->UmMapped) {
+            ULONGLONG paUserd = ext->Hw.ApAddr[1];
+            ULONG selUserd = (ULONG)((paUserd & ~(ULONGLONG)(1048576ULL - 1ULL)) >> 16);
+            ULONG userdPageOff = GCL_APERTURE + (ULONG)(paUserd & (1048576ULL - 1ULL) & ~0xFFFULL);
+            ULONG gpPutOff = (ULONG)(paUserd & 0xFFFULL) + GCL_GP_PUT;
+            ULONG dbPageOff = GCL_DOORBELL & ~0xFFFULL;
+            ULONG dbOff = GCL_DOORBELL & 0xFFFULL;
+            PVOID kvas[6];
+            MEMORY_CACHING_TYPE cts[6];
+            ULONG i;
+            BOOLEAN ok = TRUE;
+            kvas[0] = ext->Hw.KernelCbBuf.Cpu;
+            kvas[1] = ext->Hw.KernelQmdBuf.Cpu;
+            kvas[2] = ext->Hw.KernelSemBuf.Cpu;
+            kvas[3] = ext->Hw.ImageBuf.Cpu + 5U * GCL_PG;
+            kvas[4] = ext->Bar0 + userdPageOff;
+            kvas[5] = ext->Bar0 + dbPageOff;
+            cts[0] = MmCached; cts[1] = MmCached; cts[2] = MmCached; cts[3] = MmCached;
+            cts[4] = MmNonCached; cts[5] = MmNonCached;
+            for (i = 0; i < 6U; i++) {
+                ext->UmVas[i] = Gcl6MapOnePage(kvas[i], cts[i], &ext->UmMdls[i]);
+                if (!ext->UmVas[i]) { ok = FALSE; break; }
+            }
+            if (ok) {
+                volatile ULONG *umState = (volatile ULONG *)(ext->Hw.KernelSemBuf.Cpu + 0x100);
+                umState[0] = ext->Hw.NextTag;
+                umState[1] = ext->Hw.Put;
+                umState[2] = 0U;
+                umState[3] = ext->Hw.LastWindow;
+                ext->UmMapped = TRUE;
+                ext->UmOwner = WdfRequestGetFileObject(Request);
+                RtlZeroMemory(um, sizeof(*um));
+                um->magic = GCL6_MAGIC;
+                um->cb0_va = (ULONGLONG)(ULONG_PTR)ext->UmVas[0];
+                um->qmd0_va = (ULONGLONG)(ULONG_PTR)ext->UmVas[1];
+                um->sem_va = (ULONGLONG)(ULONG_PTR)ext->UmVas[2];
+                um->ring_va = (ULONGLONG)(ULONG_PTR)ext->UmVas[3];
+                um->userd_va = (ULONGLONG)(ULONG_PTR)ext->UmVas[4];
+                um->doorbell_va = (ULONGLONG)(ULONG_PTR)ext->UmVas[5];
+                um->userd_sel = selUserd;
+                um->gp_put_off = gpPutOff;
+                um->doorbell_off = dbOff;
+                um->runlist = ext->Hw.Runlist;
+                um->last_window = ext->Hw.LastWindow;
+                um->status = 1U;
+                info = sizeof(GCL6_UM_DOORBELL);
+                status = STATUS_SUCCESS;
+            } else {
+                ext->UmMapped = TRUE;
+                Gcl6UnmapUmDoorbell(ext);
+                status = STATUS_INSUFFICIENT_RESOURCES;
+            }
+        } else if (NT_SUCCESS(status)) {
+            status = STATUS_DEVICE_NOT_READY;
+        }
+        InterlockedExchange(&ext->FastActive, 0);
+        WdfRequestCompleteWithInformation(Request, status, info);
+        return;
+    }
 
     if (IoControlCode == IOCTL_GCL6_REQ && InputBufferLength >= sizeof(GCL6_REQ_PKT)) {
         status = WdfRequestRetrieveInputBuffer(Request, sizeof(GCL6_REQ_PKT), &buf, NULL);

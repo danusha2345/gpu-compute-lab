@@ -333,8 +333,15 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
     u64 vaSem  = GCL_CTRL_VA_BASE + 12ULL  * GCL_PG;
     volatile u32 *sem = (volatile u32 *)Hw->KernelSemBuf.Cpu;
     u64 *ring = (u64 *)(Hw->ImageBuf.Cpu + 5U * GCL_PG);
-    u32 tag = ++Hw->NextTag;
-    u32 nextPut = Hw->Put;
+    u32 tag;
+    u32 nextPut;
+    if (Hw->KernelSemBuf.Cpu) {
+        volatile u32 *umState = (volatile u32 *)(Hw->KernelSemBuf.Cpu + 0x100);
+        if (umState[0] > Hw->NextTag) Hw->NextTag = umState[0];
+        if (umState[2] == 1U) { Hw->Put = umState[1]; umState[2] = 0U; }
+    }
+    tag = ++Hw->NextTag;
+    nextPut = Hw->Put;
     u64 paUserd = Hw->ApAddr[1];
     u32 selUserd = (u32)((paUserd & ~(u64)(1048576ULL - 1ULL)) >> 16);
     u32 offUserd = GCL_APERTURE + (u32)(paUserd & (1048576ULL - 1ULL));
@@ -504,6 +511,13 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
         }
     }
     Hw->PendingSemVal = *sem;
+    if (Hw->KernelSemBuf.Cpu) {
+        volatile u32 *umState = (volatile u32 *)(Hw->KernelSemBuf.Cpu + 0x100);
+        umState[0] = Hw->NextTag;
+        umState[1] = Hw->Put;
+        umState[2] = 0U;
+        umState[3] = Hw->LastWindow;
+    }
     return 0;
 }
 
@@ -1739,8 +1753,15 @@ NTSTATUS GclHwFastLaunch(
     u32 *qmd = (u32 *)Hw->KernelQmdBuf.Cpu;
     volatile u32 *sem = (volatile u32 *)Hw->KernelSemBuf.Cpu;
     u64 *ring = (u64 *)(Hw->ImageBuf.Cpu + 5U * GCL_PG);
-    u32 tag = ++Hw->NextTag;
-    u32 nextPut = Hw->Put;
+    u32 tag;
+    u32 nextPut;
+    if (Hw->KernelSemBuf.Cpu) {
+        volatile u32 *umState = (volatile u32 *)(Hw->KernelSemBuf.Cpu + 0x100);
+        if (umState[0] > Hw->NextTag) Hw->NextTag = umState[0];
+        if (umState[2] == 1U) { Hw->Put = umState[1]; umState[2] = 0U; }
+    }
+    tag = ++Hw->NextTag;
+    nextPut = Hw->Put;
     u64 paUserd = Hw->ApAddr[1];
     u32 selUserd = (u32)((paUserd & ~(u64)(1048576ULL - 1ULL)) >> 16);
     u32 offUserd = GCL_APERTURE + (u32)(paUserd & (1048576ULL - 1ULL));
@@ -1798,6 +1819,13 @@ NTSTATUS GclHwFastLaunch(
     }
     Hw->PendingSemVal = tag;
     Hw->PendingRc = 0;
+    if (Hw->KernelSemBuf.Cpu) {
+        volatile u32 *umState = (volatile u32 *)(Hw->KernelSemBuf.Cpu + 0x100);
+        umState[0] = Hw->NextTag;
+        umState[1] = Hw->Put;
+        umState[2] = 0U;
+        umState[3] = Hw->LastWindow;
+    }
     return STATUS_SUCCESS;
 }
 

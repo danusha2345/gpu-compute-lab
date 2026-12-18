@@ -253,21 +253,42 @@ static int GclInstallUserVaspace(_In_ GCL_HW_CTX *Hw)
     pde0[2U * 2U + 1U] = GclMakePdeSys(Hw->UserPts[0].Pa);
 
     /* Map static control pages in PT[0]:
-     *   0..7    : Kernel code (32 KiB)
-     *   9       : CB2 (.nv.constant2)
-     *   12      : Release semaphore
-     *   16..79  : CB0 batch ring (64 x 4 KiB)
-     *   80..143 : QMDV03_00 batch ring (64 x 4 KiB)
-     *   144..207: Pushbuffer batch ring (64 x 4 KiB) */
-    for (i = 0; i < GCL_CODE_PAGES; i++) {
-        pt0[i] = GclMakePteSys(Hw->KernelCodeBuf.Pa + (u64)i * GCL_PG);
-    }
-    pt0[9]  = GclMakePteSys(Hw->KernelCb2Buf.Pa);
+     *   12       : Release semaphore
+     *   16..143  : CB0 batch ring (64 x 8 KiB = full 4096B CUDA param bank)
+     *   144..207 : QMDV03_00 batch ring (64 x 4 KiB)
+     *   208..271 : Pushbuffer batch ring (64 x 4 KiB)
+     * Map extended control pages at GCL_CTRL_EXT_VA_BASE (PDE1[508]):
+     *   PT[0..1] : Kernel code (4 MiB = 1024 x 4 KiB)
+     *   PT[2]    : CB2 (64 KiB) + CB3 (64 KiB) */
     pt0[12] = GclMakePteSys(Hw->KernelSemBuf.Pa);
     for (i = 0; i < GCL_BATCH_SLOTS; i++) {
-        pt0[16U  + i] = GclMakePteSys(Hw->KernelCbBuf.Pa   + (u64)i * GCL_PG);
-        pt0[80U  + i] = GclMakePteSys(Hw->KernelQmdBuf.Pa  + (u64)i * GCL_PG);
-        pt0[144U + i] = GclMakePteSys(Hw->KernelPushBuf.Pa + (u64)i * GCL_PG);
+        pt0[16U  + i * 2U]      = GclMakePteSys(Hw->KernelCbBuf.Pa + (u64)(i * 2U) * GCL_PG);
+        pt0[16U  + i * 2U + 1U] = GclMakePteSys(Hw->KernelCbBuf.Pa + (u64)(i * 2U + 1U) * GCL_PG);
+        pt0[144U + i]           = GclMakePteSys(Hw->KernelQmdBuf.Pa  + (u64)i * GCL_PG);
+        pt0[208U + i]           = GclMakePteSys(Hw->KernelPushBuf.Pa + (u64)i * GCL_PG);
+    }
+    {
+        u64 *epde0 = (u64 *)Hw->CtrlExtPde0.Cpu;
+        u64 *ept0  = (u64 *)Hw->CtrlExtPts[0].Cpu;
+        u64 *ept1  = (u64 *)Hw->CtrlExtPts[1].Cpu;
+        u64 *ept2  = (u64 *)Hw->CtrlExtPts[2].Cpu;
+        pde1[GCL_CTRL_EXT_PDE1] = GclMakePdeSys(Hw->CtrlExtPde0.Pa);
+        epde0[0U * 2U + 1U] = GclMakePdeSys(Hw->CtrlExtPts[0].Pa);
+        epde0[1U * 2U + 1U] = GclMakePdeSys(Hw->CtrlExtPts[1].Pa);
+        epde0[2U * 2U + 1U] = GclMakePdeSys(Hw->CtrlExtPts[2].Pa);
+        for (i = 0; i < 512U; i++) {
+            ept0[i] = GclMakePteSys(Hw->KernelCodeBuf.Pa + (u64)i * GCL_PG);
+            ept1[i] = GclMakePteSys(Hw->KernelCodeBuf.Pa + (u64)(512U + i) * GCL_PG);
+        }
+        for (i = 0; i < GCL_CB2_PAGES; i++) {
+            ept2[i] = GclMakePteSys(Hw->KernelCb2Buf.Pa + (u64)i * GCL_PG);
+        }
+        for (i = 0; i < GCL_CB3_PAGES; i++) {
+            ept2[16U + i] = GclMakePteSys(Hw->KernelCb3Buf.Pa + (u64)i * GCL_PG);
+        }
+        for (i = 0; i < GCL_CB4_PAGES; i++) {
+            ept2[32U + i] = GclMakePteSys(Hw->KernelCb4Buf.Pa + (u64)i * GCL_PG);
+        }
     }
 
     /* Install PT[1..8] for zero-copy MDL DMA window (16 MiB) */
@@ -328,9 +349,9 @@ static int GclInstallUserVaspace(_In_ GCL_HW_CTX *Hw)
 static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
 {
     ULONG count = Hw->PendingBatchCount ? Hw->PendingBatchCount : 1U;
-    u64 vaCode = GCL_CTRL_VA_BASE + 0ULL   * GCL_PG;
-    u64 vaCb2  = GCL_CTRL_VA_BASE + 9ULL   * GCL_PG;
-    u64 vaSem  = GCL_CTRL_VA_BASE + 12ULL  * GCL_PG;
+    u64 vaCode = GCL_CODE_EXT_VA;
+    u64 vaCb2  = GCL_CB2_EXT_VA;
+    u64 vaSem  = GCL_CTRL_VA_BASE + 12ULL * GCL_PG;
     volatile u32 *sem = (volatile u32 *)Hw->KernelSemBuf.Cpu;
     u64 *ring = (u64 *)(Hw->ImageBuf.Cpu + 5U * GCL_PG);
     u32 tag;
@@ -366,9 +387,9 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
         Hw->LastCodeBytes = Hw->PendingCodeBytes;
     }
 
-    if (Hw->PendingCb2 && Hw->PendingCb2Bytes > 0 && Hw->PendingCb2Bytes <= GCL_PG) {
+    if (Hw->PendingCb2 && Hw->PendingCb2Bytes > 0 && Hw->PendingCb2Bytes <= GCL_CB2_MAX_BYTES) {
         if (Hw->PendingCb2 != Hw->LastCb2Ptr || Hw->PendingCb2Bytes != Hw->LastCb2Bytes) {
-            RtlZeroMemory(Hw->KernelCb2Buf.Cpu, GCL_PG);
+            RtlZeroMemory(Hw->KernelCb2Buf.Cpu, GCL_CB2_MAX_BYTES);
             RtlCopyMemory(Hw->KernelCb2Buf.Cpu, Hw->PendingCb2, Hw->PendingCb2Bytes);
             Hw->LastCb2Ptr = Hw->PendingCb2;
             Hw->LastCb2Bytes = Hw->PendingCb2Bytes;
@@ -377,9 +398,9 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
 
     for (s = 0; s < count; s++) {
         const GCL6_LAUNCH_EX *l = &Hw->PendingLaunch[s];
-        u64 vaCb   = GCL_CTRL_VA_BASE + (16ULL  + s) * GCL_PG;
-        u64 vaQmd  = GCL_CTRL_VA_BASE + (80ULL  + s) * GCL_PG;
-        u32 *cb   = (u32 *)(Hw->KernelCbBuf.Cpu   + (SIZE_T)s * GCL_PG);
+        u64 vaCb   = GCL_CTRL_VA_BASE + (16ULL  + (u64)s * GCL_CB_SLOT_PAGES) * GCL_PG;
+        u64 vaQmd  = GCL_CTRL_VA_BASE + (144ULL + s) * GCL_PG;
+        u32 *cb   = (u32 *)(Hw->KernelCbBuf.Cpu   + (SIZE_T)s * GCL_CB_SLOT_BYTES);
         u32 *qmd  = (u32 *)(Hw->KernelQmdBuf.Cpu  + (SIZE_T)s * GCL_PG);
         u32 regs = (l->regs < 16U) ? 16U : (l->regs > 255U ? 255U : l->regs);
         /* SM86/GA102 valid shared memory carveouts (KiB): 0, 8, 16, 32, 64, 100.
@@ -418,16 +439,12 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
                 qmd[25] = (u32)(vaSem >> 32) | (1U << 19) | (1U << 23) | (1U << 30);
             }
             qmd[32] = (u32)vaCb;
-            qmd[33] = (u32)(vaCb >> 32) | (1U << 18) | (((0x180U + 256U) / 16U) << 19);
+            qmd[33] = (u32)(vaCb >> 32) | (1U << 18) | (((0x160U + 4096U) / 16U) << 19);
             qmd[48] = (u32)vaCode;
             qmd[49] = (u32)(vaCode >> 32);
             qmd[51] = 0x86U << 24;
         }
-        /* Invalidate caches only when code or host-written data changed;
-         * eliminates redundant shader cache flushes on hot single & batch launches. */
-        qmd[5] = (s == 0 && (codeChanged || Hw->DataDirty))
-            ? (codeChanged ? (0x3fU << 26) : (0x1fU << 26))
-            : 0U;
+        qmd[5] = Hw->DataDirty ? (0x3fU << 26) : (codeChanged ? (0x1fU << 26) : 0U);
         qmd[12] = cb[3];
         qmd[13] = cb[4];
         qmd[14] = cb[5];
@@ -438,11 +455,25 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
         if (s + 1U == count) {
             qmd[26] = tag;
         }
-        if (Hw->PendingCb2 && Hw->PendingCb2Bytes > 0 && Hw->PendingCb2Bytes <= GCL_PG) {
+        if (Hw->PendingCb2 && Hw->PendingCb2Bytes > 0 && Hw->PendingCb2Bytes <= GCL_CB2_MAX_BYTES) {
             u32 c2Units = (Hw->PendingCb2Bytes + 15U) / 16U;
             qmd[20] |= (1U << 2); /* CB2 valid */
             qmd[36] = (u32)vaCb2;
             qmd[37] = (u32)(vaCb2 >> 32) | (1U << 18) | (c2Units << 19);
+        }
+        if (Hw->Cb3Bytes > 0 && Hw->Cb3Bytes <= GCL_CB3_MAX_BYTES) {
+            u64 vaCb3 = GCL_CB3_EXT_VA;
+            u32 c3Units = (Hw->Cb3Bytes + 15U) / 16U;
+            qmd[20] |= (1U << 3); /* CB3 valid */
+            qmd[38] = (u32)vaCb3;
+            qmd[39] = (u32)(vaCb3 >> 32) | (1U << 18) | (c3Units << 19);
+        }
+        if (Hw->Cb4Bytes > 0 && Hw->Cb4Bytes <= GCL_CB4_MAX_BYTES) {
+            u64 vaCb4 = GCL_CB4_EXT_VA;
+            u32 c4Units = (Hw->Cb4Bytes + 15U) / 16U;
+            qmd[20] |= (1U << 4); /* CB4 valid */
+            qmd[40] = (u32)vaCb4;
+            qmd[41] = (u32)(vaCb4 >> 32) | (1U << 18) | (c4Units << 19);
         }
 
         if (s == 0U && !Hw->PushInit) {
@@ -470,13 +501,14 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
     Hw->Qmd0Init = (count == 1U);
 
     {
-        u64 vaPush0 = GCL_CTRL_VA_BASE + 144ULL * GCL_PG;
+        u64 vaPush0 = GCL_CTRL_VA_BASE + 208ULL * GCL_PG;
         u64 totalWords = 8ULL + (u64)count * 4ULL;
         ring[nextPut] = vaPush0 | (totalWords << 42);
         nextPut = (nextPut + 1U) % 512U;
     }
 
     if (tag == 1U) *sem = 0;
+    if (Hw->DataDirty) GclTlbInvalidate(Hw);
     KeMemoryBarrier();
 
     if (Hw->LastWindow != selUserd) {
@@ -948,8 +980,14 @@ static VOID GclHwWorkerThread(_In_ PVOID Context)
     if (!GclAllocDma(Hw, 38656, &Hw->CopyBuf[1])) goto fail;
     if (!GclAllocDma(Hw, Hw->Meta[10], &Hw->CopyBuf[2])) goto fail;
     if (!GclAllocDma(Hw, GCL_CODE_MAX_BYTES, &Hw->KernelCodeBuf)) goto fail;
-    if (!GclAllocDma(Hw, (SIZE_T)GCL_BATCH_SLOTS * GCL_PG, &Hw->KernelCbBuf)) goto fail;
-    if (!GclAllocDma(Hw, GCL_PG, &Hw->KernelCb2Buf)) goto fail;
+    if (!GclAllocDma(Hw, (SIZE_T)GCL_BATCH_SLOTS * GCL_CB_SLOT_BYTES, &Hw->KernelCbBuf)) goto fail;
+    if (!GclAllocDma(Hw, GCL_CB2_MAX_BYTES, &Hw->KernelCb2Buf)) goto fail;
+    if (!GclAllocDma(Hw, GCL_CB3_MAX_BYTES, &Hw->KernelCb3Buf)) goto fail;
+    if (!GclAllocDma(Hw, GCL_CB4_MAX_BYTES, &Hw->KernelCb4Buf)) goto fail;
+    if (!GclAllocDma(Hw, GCL_PG, &Hw->CtrlExtPde0)) goto fail;
+    if (!GclAllocDma(Hw, GCL_PG, &Hw->CtrlExtPts[0])) goto fail;
+    if (!GclAllocDma(Hw, GCL_PG, &Hw->CtrlExtPts[1])) goto fail;
+    if (!GclAllocDma(Hw, GCL_PG, &Hw->CtrlExtPts[2])) goto fail;
     if (!GclAllocDma(Hw, (SIZE_T)GCL_BATCH_SLOTS * GCL_PG, &Hw->KernelQmdBuf)) goto fail;
     if (!GclAllocDma(Hw, (SIZE_T)GCL_BATCH_SLOTS * GCL_PG, &Hw->KernelPushBuf)) goto fail;
     if (!GclAllocDma(Hw, GCL_PG, &Hw->KernelSemBuf)) goto fail;
@@ -1330,6 +1368,115 @@ static NTSTATUS GclHwMapBigVram(
     return STATUS_SUCCESS;
 }
 
+NTSTATUS GclHwMapBigSys(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_reads_(MdlCount) PMDL *Mdls,
+    _In_ ULONG MdlCount,
+    _In_ ULONG TotalPages,
+    _Out_ ULONGLONG *GpuVaOut)
+{
+    ULONGLONG startPage = 0, bestStart = ~0ULL;
+    ULONG i, m, bestIdx = GCL_MAX_VA_SPANS;
+    u64 *pde1 = (u64 *)(Hw->ImageBuf.Cpu + 2U * GCL_PG);
+
+    if (!Hw->HwReady || !TotalPages || !MdlCount || !Mdls || !GpuVaOut) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    ExAcquireFastMutex(&Hw->SubmitLock);
+    for (i = 0; i < GCL_MAX_VA_SPANS; i++) {
+        if (Hw->BigVaSpans[i].Used && Hw->BigVaSpans[i].CountPages >= TotalPages &&
+            Hw->BigVaSpans[i].StartPage < bestStart) {
+            bestStart = Hw->BigVaSpans[i].StartPage;
+            bestIdx = i;
+        }
+    }
+    if (bestIdx >= GCL_MAX_VA_SPANS) {
+        ExReleaseFastMutex(&Hw->SubmitLock);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    startPage = Hw->BigVaSpans[bestIdx].StartPage;
+    Hw->BigVaSpans[bestIdx].StartPage += TotalPages;
+    Hw->BigVaSpans[bestIdx].CountPages -= TotalPages;
+    if (Hw->BigVaSpans[bestIdx].CountPages == 0) Hw->BigVaSpans[bestIdx].Used = FALSE;
+    ExReleaseFastMutex(&Hw->SubmitLock);
+
+    {
+        ULONGLONG endPage = startPage + TotalPages;
+        ULONGLONG firstPtAbs = startPage / 512ULL;
+        ULONGLONG lastPtAbs = (endPage - 1ULL) / 512ULL;
+        ULONGLONG ptAbs;
+        for (ptAbs = firstPtAbs; ptAbs <= lastPtAbs; ptAbs++) {
+            ULONG p1 = (ULONG)(ptAbs / 256ULL);
+            ULONG p0 = (ULONG)(ptAbs % 256ULL);
+            if (p1 >= GCL_BIG_PDE1_COUNT) return STATUS_INSUFFICIENT_RESOURCES;
+            if (!Hw->BigPde0[p1].Cpu) {
+                GCL_DMA_BUF newPde0;
+                GCL_DMA_BUF *ptArr = (GCL_DMA_BUF *)ExAllocatePool2(
+                    POOL_FLAG_NON_PAGED, 256ULL * sizeof(GCL_DMA_BUF), 'tPgB');
+                if (!ptArr) return STATUS_INSUFFICIENT_RESOURCES;
+                if (!GclAllocDma(Hw, GCL_PG, &newPde0)) {
+                    ExFreePoolWithTag(ptArr, 'tPgB');
+                    return STATUS_INSUFFICIENT_RESOURCES;
+                }
+                ExAcquireFastMutex(&Hw->SubmitLock);
+                if (!Hw->BigPde0[p1].Cpu) {
+                    Hw->BigPde0[p1] = newPde0;
+                    Hw->BigPts[p1] = ptArr;
+                    pde1[GCL_BIG_PDE1_START + p1] = GclMakePdeSys(newPde0.Pa);
+                    newPde0.Handle = NULL;
+                    ptArr = NULL;
+                }
+                ExReleaseFastMutex(&Hw->SubmitLock);
+                if (newPde0.Handle) GclFreeDma(&newPde0);
+                if (ptArr) ExFreePoolWithTag(ptArr, 'tPgB');
+            }
+            if (!Hw->BigPts[p1][p0].Cpu) {
+                GCL_DMA_BUF newPt;
+                if (!GclAllocDma(Hw, GCL_PG, &newPt)) return STATUS_INSUFFICIENT_RESOURCES;
+                ExAcquireFastMutex(&Hw->SubmitLock);
+                if (!Hw->BigPts[p1][p0].Cpu) {
+                    Hw->BigPts[p1][p0] = newPt;
+                    ((u64 *)Hw->BigPde0[p1].Cpu)[p0 * 2U + 1U] = GclMakePdeSys(newPt.Pa);
+                    newPt.Handle = NULL;
+                }
+                ExReleaseFastMutex(&Hw->SubmitLock);
+                if (newPt.Handle) GclFreeDma(&newPt);
+            }
+        }
+    }
+
+    ExAcquireFastMutex(&Hw->SubmitLock);
+    {
+        ULONGLONG slot = startPage;
+        for (m = 0; m < MdlCount; m++) {
+            PMDL mdl = Mdls[m];
+            ULONG nPfn = ADDRESS_AND_SIZE_TO_SPAN_PAGES(MmGetMdlVirtualAddress(mdl), MmGetMdlByteCount(mdl));
+            PPFN_NUMBER pfns = MmGetMdlPfnArray(mdl);
+            for (i = 0; i < nPfn && (slot - startPage) < TotalPages; i++, slot++) {
+                ULONGLONG ptAbs = slot / 512ULL;
+                ULONG p1 = (ULONG)(ptAbs / 256ULL);
+                ULONG p0 = (ULONG)(ptAbs % 256ULL);
+                ((u64 *)Hw->BigPts[p1][p0].Cpu)[(ULONG)(slot % 512ULL)] =
+                    GclMakePteSys((u64)pfns[i] << 12);
+            }
+        }
+    }
+    Hw->LastWindow = 0xFFFFFFFFU;
+    Hw->DataDirty = TRUE;
+    {
+        LARGE_INTEGER fq;
+        KeQueryPerformanceCounter(&fq);
+        Hw->QpcFreq = fq.QuadPart ? fq.QuadPart : 10000000LL;
+    }
+    KeMemoryBarrier();
+    GclTlbInvalidate(Hw);
+    ExReleaseFastMutex(&Hw->SubmitLock);
+
+    *GpuVaOut = GCL_BIG_VA_BASE + startPage * GCL_PG;
+    return STATUS_SUCCESS;
+}
+
 static VOID GclHwUnmapBigVram(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG GpuVa,
@@ -1387,6 +1534,14 @@ static VOID GclHwUnmapBigVram(
         }
     }
     ExReleaseFastMutex(&Hw->SubmitLock);
+}
+
+VOID GclHwUnmapBigSys(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG GpuVa,
+    _In_ ULONG PageCount)
+{
+    GclHwUnmapBigVram(Hw, GpuVa, PageCount);
 }
 
 NTSTATUS GclHwAllocVram(
@@ -1789,14 +1944,14 @@ NTSTATUS GclHwFastLaunch(
     }
     qmd[5]  = 0U;
     qmd[17] = (1U << 18) | (26U << 25);
-    qmd[20] = 1U | (regs << 8) | (1U << 17);
+    qmd[20] = 1U | (regs << 8) | (1U << 17) | (Hw->Cb3Bytes ? (1U << 3) : 0U) | (Hw->Cb4Bytes ? (1U << 4) : 0U);
     qmd[26] = tag;
     if (pb && pb <= sizeof(Launch->params)) {
         RtlCopyMemory((PUCHAR)cb + 0x160, Launch->params, pb);
     }
     (void)Code; (void)CodeBytes;
 
-    ring[nextPut] = (GCL_CTRL_VA_BASE + 144ULL * GCL_PG) | (12ULL << 42);
+    ring[nextPut] = (GCL_CTRL_VA_BASE + 208ULL * GCL_PG) | (12ULL << 42);
     nextPut = (nextPut + 1U) & 511U;
 
     KeMemoryBarrier();
@@ -1865,6 +2020,12 @@ VOID GclHwStop(_Inout_ GCL_HW_CTX *Hw)
     GclFreeDma(&Hw->KernelCodeBuf);
     GclFreeDma(&Hw->KernelCbBuf);
     GclFreeDma(&Hw->KernelCb2Buf);
+    GclFreeDma(&Hw->KernelCb3Buf);
+    GclFreeDma(&Hw->KernelCb4Buf);
+    GclFreeDma(&Hw->CtrlExtPde0);
+    GclFreeDma(&Hw->CtrlExtPts[0]);
+    GclFreeDma(&Hw->CtrlExtPts[1]);
+    GclFreeDma(&Hw->CtrlExtPts[2]);
     GclFreeDma(&Hw->KernelQmdBuf);
     GclFreeDma(&Hw->KernelPushBuf);
     GclFreeDma(&Hw->KernelSemBuf);

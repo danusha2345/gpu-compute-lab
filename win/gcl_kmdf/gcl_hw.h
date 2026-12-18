@@ -49,19 +49,32 @@
  */
 #define GCL_MAX_USER_PTS 254U
 #define GCL_BATCH_SLOTS 64U
+#define GCL_CB_SLOT_PAGES 2U
+#define GCL_CB_SLOT_BYTES (GCL_CB_SLOT_PAGES * GCL_PG) /* 8 KiB: full 4096B CUDA param bank */
 #define GCL_STAGING_PT_START 1U
 #define GCL_STAGING_PT_COUNT 8U
 #define GCL_STAGING_BYTES (GCL_STAGING_PT_COUNT * 512ULL * GCL_PG) /* 16 MiB */
 #define GCL_STAGING_VA_BASE (GCL_USER_VA_BASE + (ULONGLONG)GCL_STAGING_PT_START * 512ULL * GCL_PG)
 #define GCL_USER_VA_BASE 0x8040400000ULL
 #define GCL_CTRL_VA_BASE GCL_USER_VA_BASE
+#define GCL_CTRL_EXT_VA_BASE 0xBF80000000ULL /* PDE1[508]: 4 MiB code + 64 KiB CB2 + 64 KiB CB3 + 64 KiB CB4 */
+#define GCL_CTRL_EXT_PDE1 508U
 #define GCL_USER_POOL_START_PAGE ((GCL_STAGING_PT_START + GCL_STAGING_PT_COUNT) * 512U) /* PT[9] */
 #define GCL_MAX_USER_PAGES (GCL_MAX_USER_PTS * 512U)
-#define GCL_CODE_PAGES 8U
-#define GCL_CODE_MAX_BYTES (GCL_CODE_PAGES * GCL_PG)
-
-#define GCL_MAX_VA_SPANS 1024U
-#define GCL_MAX_VRAM_SPANS 1024U
+#define GCL_CODE_PAGES 1024U
+#define GCL_CODE_MAX_BYTES (GCL_CODE_PAGES * GCL_PG) /* 4 MiB */
+#define GCL_CB2_PAGES 16U
+#define GCL_CB2_MAX_BYTES (GCL_CB2_PAGES * GCL_PG)   /* 64 KiB (CUDA hw max) */
+#define GCL_CB3_PAGES 16U
+#define GCL_CB3_MAX_BYTES (GCL_CB3_PAGES * GCL_PG)   /* 64 KiB (CUDA hw max) */
+#define GCL_CB4_PAGES 16U
+#define GCL_CB4_MAX_BYTES (GCL_CB4_PAGES * GCL_PG)   /* 64 KiB (CUDA hw max) */
+#define GCL_CODE_EXT_VA GCL_CTRL_EXT_VA_BASE
+#define GCL_CB2_EXT_VA  (GCL_CTRL_EXT_VA_BASE + 0x400000ULL)
+#define GCL_CB3_EXT_VA  (GCL_CTRL_EXT_VA_BASE + 0x410000ULL)
+#define GCL_CB4_EXT_VA  (GCL_CTRL_EXT_VA_BASE + 0x420000ULL)
+#define GCL_MAX_VA_SPANS 8192U
+#define GCL_MAX_VRAM_SPANS 8192U
 
 typedef struct _GCL_VA_SPAN {
     ULONG Start;
@@ -165,7 +178,13 @@ typedef struct _GCL_HW_CTX {
     GCL_DMA_BUF UserPts[GCL_MAX_USER_PTS]; /* Allocated lazily on demand */
     GCL_DMA_BUF KernelCodeBuf;             /* 32 KiB = 8 pages */
     GCL_DMA_BUF KernelCbBuf;               /* 64 x 4 KiB CB0 batch ring */
-    GCL_DMA_BUF KernelCb2Buf;              /* 4 KiB CB2 (.nv.constant2) */
+    GCL_DMA_BUF KernelCb2Buf;
+    GCL_DMA_BUF KernelCb3Buf;
+    GCL_DMA_BUF KernelCb4Buf;
+    GCL_DMA_BUF CtrlExtPde0;
+    GCL_DMA_BUF CtrlExtPts[3]; /* PT[0..1]: 4 MiB code, PT[2]: 64 KiB CB2 + 64 KiB CB3 + 64 KiB CB4 */
+    ULONG Cb3Bytes;              /* CB3 (.nv.constant3) */
+    ULONG Cb4Bytes;              /* CB4 (.nv.constant4) */
     GCL_DMA_BUF KernelQmdBuf;              /* 64 x 4 KiB QMDV03_00 batch ring */
     GCL_DMA_BUF KernelPushBuf;             /* 64 x 4 KiB pushbuffer batch ring */
     GCL_DMA_BUF KernelSemBuf;              /* 4 KiB release semaphore */
@@ -235,9 +254,9 @@ typedef struct _GCL_HW_CTX {
      * under PDE1[4..67] (0x80_8000_0000 .. 0x88_7fff_ffff), in addition to PDE1[2]
      * (ctrl + 16 MiB MDL staging window). Each PDE0 & PT is allocated lazily on demand. */
 #define GCL_BIG_PDE1_START 4U
-#define GCL_BIG_PDE1_COUNT 64U
+#define GCL_BIG_PDE1_COUNT 504U
 #define GCL_BIG_VA_BASE    0x8080000000ULL
-#define GCL_BIG_MAX_PAGES  ((ULONGLONG)GCL_BIG_PDE1_COUNT * 256ULL * 512ULL) /* 32 GiB */
+#define GCL_BIG_MAX_PAGES  ((ULONGLONG)GCL_BIG_PDE1_COUNT * 256ULL * 512ULL) /* 252 GiB */
     GCL_DMA_BUF BigPde0[GCL_BIG_PDE1_COUNT];
     GCL_DMA_BUF *BigPts[GCL_BIG_PDE1_COUNT]; /* Each points to array of 256 GCL_DMA_BUF */
     GCL_VRAM_SPAN BigVaSpans[GCL_MAX_VA_SPANS];
@@ -283,6 +302,16 @@ NTSTATUS GclHwMapPages(
     _In_ ULONG PageCount,
     _Out_ ULONGLONG *GpuVaOut);
 VOID GclHwUnmapPages(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG GpuVa,
+    _In_ ULONG PageCount);
+NTSTATUS GclHwMapBigSys(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_reads_(MdlCount) PMDL *Mdls,
+    _In_ ULONG MdlCount,
+    _In_ ULONG TotalPages,
+    _Out_ ULONGLONG *GpuVaOut);
+VOID GclHwUnmapBigSys(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG GpuVa,
     _In_ ULONG PageCount);

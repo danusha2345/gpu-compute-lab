@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <intrin.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -16,8 +17,12 @@ static int is_nvcuda_w(const wchar_t *s) {
 }
 
 typedef HMODULE (WINAPI *fn_LLEW)(LPCWSTR, HANDLE, DWORD);
+typedef FARPROC (WINAPI *fn_GPA)(HMODULE, LPCSTR);
 static uint8_t g_orig_llew[12];
+static uint8_t g_orig_gpa[12];
 static void *g_p_llew = NULL;
+static void *g_p_gpa = NULL;
+static __declspec(thread) int g_in_gpa = 0;
 
 static void patch_12(void *target, void *detour, uint8_t *saved) {
     DWORD old = 0;
@@ -49,7 +54,15 @@ static HMODULE WINAPI hook_LLEW(LPCWSTR name, HANDLE h, DWORD f) {
             g_in_hook = 0;
         }
         if (getenv("GCL6_NVCUDA_LOG")) {
-            fprintf(stderr, "[redir] nvcuda.dll -> GCL6 (%p)\n", g_gcl_nvcuda);
+            uintptr_t ra = (uintptr_t)_ReturnAddress();
+            HMODULE cm = NULL;
+            char cname[MAX_PATH] = "?";
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   (LPCSTR)ra, &cm) && cm) {
+                GetModuleFileNameA(cm, cname, sizeof(cname));
+            }
+            fprintf(stderr, "[redir] nvcuda.dll -> GCL6 (%p) from %s+0x%llx\n",
+                    g_gcl_nvcuda, cname, (unsigned long long)(cm ? (ra - (uintptr_t)cm) : 0));
             fflush(stderr);
         }
         return g_gcl_nvcuda;
@@ -91,16 +104,32 @@ static LONG CALLBACK gcl_veh(PEXCEPTION_POINTERS ep) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+static FARPROC WINAPI hook_GPA(HMODULE hm, LPCSTR name) {
+    g_in_gpa = 1;
+    restore_12(g_p_gpa, g_orig_gpa);
+    FARPROC r = ((fn_GPA)g_p_gpa)(hm, name);
+    patch_12(g_p_gpa, hook_GPA, NULL);
+    g_in_gpa = 0;
+    if (hm && hm == g_gcl_nvcuda && ((uintptr_t)name > 0x10000ULL)) {
+        fprintf(stderr, "[redir] GPA nvcuda!%s -> %p\n", name, r);
+        fflush(stderr);
+    }
+    return r;
+}
+
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     (void)hinst; (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
-        if (getenv("GCL6_NVCUDA_LOG")) {
+        int log = getenv("GCL6_NVCUDA_LOG") ? 1 : 0;
+        if (log) {
             AddVectoredExceptionHandler(1, gcl_veh);
         }
         HMODULE kb = GetModuleHandleA("kernelbase.dll");
         if (!kb) kb = GetModuleHandleA("kernel32.dll");
         g_p_llew = (void *)GetProcAddress(kb, "LoadLibraryExW");
+        if (log) g_p_gpa = (void *)GetProcAddress(kb, "GetProcAddress");
         if (g_p_llew) patch_12(g_p_llew, hook_LLEW, g_orig_llew);
+        if (log && g_p_gpa) patch_12(g_p_gpa, hook_GPA, g_orig_gpa);
     }
     return TRUE;
 }

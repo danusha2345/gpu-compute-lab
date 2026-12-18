@@ -62,9 +62,41 @@ static HMODULE WINAPI hook_LLEW(LPCWSTR name, HANDLE h, DWORD f) {
     return r;
 }
 
+static LONG CALLBACK gcl_veh(PEXCEPTION_POINTERS ep) {
+    if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_ILLEGAL_INSTRUCTION) {
+        uintptr_t rip = (uintptr_t)ep->ExceptionRecord->ExceptionAddress;
+        HMODULE mod = NULL;
+        char modname[MAX_PATH] = "?";
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCSTR)rip, &mod) && mod) {
+            GetModuleFileNameA(mod, modname, sizeof(modname));
+        }
+        fprintf(stderr, "[veh] code=0x%08lx rip=0x%llx (%s + 0x%llx) av_rw=%llu av_addr=0x%llx\n",
+                (unsigned long)code, (unsigned long long)rip, modname,
+                (unsigned long long)(mod ? (rip - (uintptr_t)mod) : 0),
+                (unsigned long long)(ep->ExceptionRecord->NumberParameters > 0 ? ep->ExceptionRecord->ExceptionInformation[0] : 0),
+                (unsigned long long)(ep->ExceptionRecord->NumberParameters > 1 ? ep->ExceptionRecord->ExceptionInformation[1] : 0));
+        if (ep->ContextRecord) {
+            PCONTEXT c = ep->ContextRecord;
+            fprintf(stderr, "[veh] rax=%llx rbx=%llx rcx=%llx rdx=%llx rsi=%llx rdi=%llx r8=%llx r9=%llx\n",
+                    (unsigned long long)c->Rax, (unsigned long long)c->Rbx,
+                    (unsigned long long)c->Rcx, (unsigned long long)c->Rdx,
+                    (unsigned long long)c->Rsi, (unsigned long long)c->Rdi,
+                    (unsigned long long)c->R8,  (unsigned long long)c->R9);
+        }
+        fflush(stderr);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     (void)hinst; (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
+        if (getenv("GCL6_NVCUDA_LOG")) {
+            AddVectoredExceptionHandler(1, gcl_veh);
+        }
         HMODULE kb = GetModuleHandleA("kernelbase.dll");
         if (!kb) kb = GetModuleHandleA("kernel32.dll");
         g_p_llew = (void *)GetProcAddress(kb, "LoadLibraryExW");

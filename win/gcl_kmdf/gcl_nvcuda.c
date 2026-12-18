@@ -168,10 +168,21 @@ static int gcl_lz4_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, 
 static const uint8_t *extract_cubin_from_fatbin(const uint8_t *fb, size_t *out_len, int *out_owned) {
     *out_owned = 0;
     if (!fb) return NULL;
+    if (*(const uint32_t *)fb == 0x466243b1U) {
+        fb = *(const uint8_t *const *)(fb + 8);
+        if (!fb) return NULL;
+    }
     if (memcmp(fb, "\x7f""ELF", 4) == 0) {
         return fb;
     }
-    if (*(const uint32_t *)fb != 0xba55ed50U) return NULL;
+    if (*(const uint32_t *)fb != 0xba55ed50U) {
+        if (getenv("GCL6_NVCUDA_LOG")) {
+            const uint32_t *w = (const uint32_t *)fb;
+            fprintf(stderr, "[nvcuda] fatbin bad magic: %08x %08x %08x %08x\n", w[0], w[1], w[2], w[3]);
+            fflush(stderr);
+        }
+        return NULL;
+    }
     uint16_t hsz = *(const uint16_t *)(fb + 6);
     uint64_t fsz = *(const uint64_t *)(fb + 8);
     const uint8_t *cur = fb + hsz, *end = cur + fsz;
@@ -193,7 +204,13 @@ static const uint8_t *extract_cubin_from_fatbin(const uint8_t *fb, size_t *out_l
         }
         cur += ehsz + psz;
     }
-    if (!best) return NULL;
+    if (!best) {
+        if (getenv("GCL6_NVCUDA_LOG")) {
+            fprintf(stderr, "[nvcuda] fatbin no sm<=86 cubin (fsz=%llu hsz=%u)\n", (unsigned long long)fsz, hsz);
+            fflush(stderr);
+        }
+        return NULL;
+    }
     const uint8_t *payload = best + best_ehsz;
     if (best_uncomp > 0 && memcmp(payload, "\x7f""ELF", 4) != 0) {
         uint8_t *dec = (uint8_t *)malloc(best_uncomp);
@@ -202,6 +219,10 @@ static const uint8_t *extract_cubin_from_fatbin(const uint8_t *fb, size_t *out_l
             *out_len = best_uncomp;
             *out_owned = 1;
             return dec;
+        }
+        if (getenv("GCL6_NVCUDA_LOG")) {
+            fprintf(stderr, "[nvcuda] fatbin lz4 fail arch=%u psz=%zu uncomp=%zu\n", best_sm, best_psz, best_uncomp);
+            fflush(stderr);
         }
         free(dec);
         return NULL;
@@ -268,13 +289,20 @@ DLLEXPORT CUresult cuDeviceGetCount(int *count) {
     if (!count) return CUDA_ERROR_INVALID_VALUE;
     if (!g_inited) cuInit(0);
     *count = g_ndevs;
+    if (getenv("GCL6_NVCUDA_LOG")) {
+        fprintf(stderr, "[nvcuda] cuDeviceGetCount -> %d\n", *count);
+        fflush(stderr);
+    }
     return CUDA_SUCCESS;
 }
+#define NLOG(...) do { if (getenv("GCL6_NVCUDA_LOG")) { fprintf(stderr, __VA_ARGS__); fflush(stderr); } } while (0)
+
 DLLEXPORT CUresult cuDeviceGet(CUdevice *device, int ordinal) {
     if (!device) return CUDA_ERROR_INVALID_VALUE;
     if (!g_inited) cuInit(0);
     if (ordinal < 0 || ordinal >= g_ndevs) return CUDA_ERROR_INVALID_DEVICE;
     *device = ordinal;
+    NLOG("[nvcuda] cuDeviceGet(%d)\n", ordinal);
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuDeviceGetName(char *name, int len, CUdevice dev) {
@@ -309,10 +337,13 @@ DLLEXPORT CUresult cuDeviceGetAttribute(int *pi, int attrib, CUdevice dev) {
         case 12: *pi = 65536; break;  /* MAX_REGISTERS_PER_BLOCK */
         case 13: *pi = 1700000; break;/* CLOCK_RATE */
         case 16: *pi = 82; break;     /* MULTIPROCESSOR_COUNT */
+        case 33: *pi = (int)((g_devs[dev].bdf >> 8) & 0xff); break; /* PCI_BUS_ID */
+        case 34: *pi = (int)((g_devs[dev].bdf >> 3) & 0x1f); break; /* PCI_DEVICE_ID */
         case 36: *pi = 1395000; break;
         case 37: *pi = 384; break;
         case 38: *pi = 6291456; break;/* L2_CACHE_SIZE */
         case 39: *pi = 1536; break;   /* MAX_THREADS_PER_MULTIPROCESSOR */
+        case 50: *pi = 0; break;      /* PCI_DOMAIN_ID */
         case 75: *pi = 8; break;      /* COMPUTE_CAPABILITY_MAJOR */
         case 76: *pi = 6; break;      /* COMPUTE_CAPABILITY_MINOR */
         case 81: *pi = 102400; break; /* MAX_SHARED_MEMORY_PER_MULTIPROCESSOR */
@@ -340,6 +371,7 @@ DLLEXPORT CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
     if (!pctx || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_DEVICE;
     *pctx = &g_devs[dev].ctx_marker;
     g_cur_dev = dev;
+    NLOG("[nvcuda] cuDevicePrimaryCtxRetain(dev=%d) -> %p\n", dev, *pctx);
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuDevicePrimaryCtxRelease(CUdevice dev) { (void)dev; return CUDA_SUCCESS; }
@@ -413,6 +445,7 @@ DLLEXPORT CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
             g_bufs[i] = (gcl_drv_buf){ (uint32_t)bid, va, bytesize, g_cur_dev, 1 };
             *dptr = va;
             LeaveCriticalSection(&g_cs);
+            NLOG("[nvcuda] cuMemAlloc(%zu) -> 0x%llx\n", bytesize, (unsigned long long)va);
             return CUDA_SUCCESS;
         }
     }
@@ -528,6 +561,7 @@ DLLEXPORT CUresult cuModuleLoadData(CUmodule *module, const void *image) {
     if (!module || !image) return CUDA_ERROR_INVALID_VALUE;
     size_t clen = 0; int owned = 0;
     const uint8_t *cubin = extract_cubin_from_fatbin((const uint8_t *)image, &clen, &owned);
+    NLOG("[nvcuda] cuModuleLoadData(%p) -> cubin=%p len=%zu\n", image, cubin, clen);
     if (!cubin) return CUDA_ERROR_INVALID_IMAGE;
     gcl_drv_mod *m = (gcl_drv_mod *)calloc(1, sizeof(*m));
     if (!m) { if (owned) free((void *)cubin); return CUDA_ERROR_OUT_OF_MEMORY; }
@@ -551,6 +585,7 @@ DLLEXPORT CUresult cuModuleUnload(CUmodule hmod) {
 }
 
 DLLEXPORT CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name) {
+    NLOG("[nvcuda] cuModuleGetFunction(%s)\n", name ? name : "?");
     if (!hfunc || !hmod || !name || !g_ndevs) return CUDA_ERROR_INVALID_VALUE;
     gcl_drv_mod *m = (gcl_drv_mod *)hmod;
     const uint8_t *b = m->cubin;
@@ -625,6 +660,7 @@ DLLEXPORT CUresult cuLaunchKernel(
     (void)hStream; (void)extra;
     if (!f) return CUDA_ERROR_INVALID_VALUE;
     gcl_drv_func *fn = (gcl_drv_func *)f;
+    NLOG("[nvcuda] cuLaunchKernel(%s, %u,%u,%u, %u,%u,%u)\n", fn->name, gx, gy, gz, bx, by, bz);
     GCL6_LAUNCH_EX ex;
     memset(&ex, 0, sizeof(ex));
     ex.magic = GCL6_MAGIC;
@@ -681,12 +717,276 @@ DLLEXPORT CUresult cuCtxEnablePeerAccess(CUcontext peerCtx, unsigned int Flags) 
 DLLEXPORT CUresult cuCtxDisablePeerAccess(CUcontext peerCtx) { (void)peerCtx; return CUDA_SUCCESS; }
 DLLEXPORT CUresult cuGetErrorName(CUresult error, const char **pStr) { if (pStr) *pStr = error == 0 ? "CUDA_SUCCESS" : "CUDA_ERROR"; return CUDA_SUCCESS; }
 DLLEXPORT CUresult cuGetErrorString(CUresult error, const char **pStr) { if (pStr) *pStr = error == 0 ? "no error" : "GCL6-nvcuda error"; return CUDA_SUCCESS; }
+static int et_stub_log(int slot, uint64_t a0, uint64_t a1, uint64_t a2) {
+    if (getenv("GCL6_NVCUDA_LOG")) {
+        uintptr_t ra = (uintptr_t)_ReturnAddress();
+        HMODULE exe = GetModuleHandleA(NULL);
+        fprintf(stderr, "[et] slot=%d ra=exe+0x%llx a0=0x%llx a1=0x%llx a2=0x%llx\n",
+                slot, (unsigned long long)(ra - (uintptr_t)exe),
+                (unsigned long long)a0, (unsigned long long)a1, (unsigned long long)a2);
+        fflush(stderr);
+    }
+    return 0;
+}
+static uint64_t g_et_ctx_store[64] = { 0 };
+static uint8_t g_et_s6_buf[4096] = { 0 };
+#include <intrin.h>
+
+static const void *g_et_6bd5[25];
+static int et_s2_impl(uint64_t a0, uint64_t a1, uint64_t a2) {
+    if (getenv("GCL6_NVCUDA_LOG")) {
+        uint64_t v0 = a0 ? *(const uint64_t *)(uintptr_t)a0 : 0;
+        uint64_t v1 = a1 ? *(const uint64_t *)(uintptr_t)a1 : 0;
+        uintptr_t ra = (uintptr_t)_ReturnAddress();
+        HMODULE exe = GetModuleHandleA(NULL);
+        fprintf(stderr, "[et] slot=2 ra=exe+0x%llx a0=0x%llx(*=0x%llx) a1=0x%llx(*=0x%llx) a2=0x%llx\n",
+                (unsigned long long)(ra - (uintptr_t)exe),
+                (unsigned long long)a0, (unsigned long long)v0,
+                (unsigned long long)a1, (unsigned long long)v1,
+                (unsigned long long)a2);
+        if (a2 > 0x10000ULL) {
+            const uint32_t *w = (const uint32_t *)(uintptr_t)a2;
+            fprintf(stderr, "[et] *a2: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+                    w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+        }
+        fflush(stderr);
+    }
+    if (a0 && !a1) {
+        if (a2 == (uint64_t)(uintptr_t)g_et_6bd5) {
+            /* Call 1 (ra=0x4fe8): fresh handle with initialized CS at +0x28 */
+            uint8_t *buf = (uint8_t *)calloc(1, 4096);
+            if (buf) InitializeCriticalSection((CRITICAL_SECTION *)(buf + 0x28));
+            *(uint64_t *)(uintptr_t)a0 = (uint64_t)(uintptr_t)buf;
+            return 0;
+        }
+        /* Call 3 (ra=0x15120): lookup-only context storage entry */
+        *(uint64_t *)(uintptr_t)a0 = 0;
+        return CUDA_ERROR_NOT_FOUND;
+    }
+    if (a0 && a1) {
+        /* Call 2 (ra=0x11eed): out_tbl + out_version (>= 0x1E7) */
+        *(uint64_t *)(uintptr_t)a0 = (uint64_t)(uintptr_t)g_et_ctx_store;
+        *(uint64_t *)(uintptr_t)a1 = 0x200ULL;
+        return 0;
+    }
+    return 0;
+}
+static int et_s6_impl(uint64_t a0, uint64_t a1, uint64_t a2) {
+    if (getenv("GCL6_NVCUDA_LOG")) {
+        uintptr_t ra = (uintptr_t)_ReturnAddress();
+        HMODULE exe = GetModuleHandleA(NULL);
+        fprintf(stderr, "[et] slot=6 ra=exe+0x%llx a0=0x%llx a1=0x%llx a2=0x%llx store=0x%llx\n",
+                (unsigned long long)(ra - (uintptr_t)exe),
+                (unsigned long long)a0, (unsigned long long)a1, (unsigned long long)a2,
+                (unsigned long long)(uintptr_t)&g_et_ctx_store[12]);
+        fflush(stderr);
+    }
+    if (a0) *(uint64_t *)(uintptr_t)a0 = (uint64_t)(uintptr_t)g_et_s6_buf;
+    if (a1) *(uint64_t *)(uintptr_t)a1 = 0x20ULL; /* >= 0x0E */
+    return 0;
+}
+
+static const uint8_t g_md2_s[256] = {
+    41,46,67,201,162,216,124,1,61,54,84,161,236,240,6,19,
+    98,167,5,243,192,199,115,140,152,147,43,217,188,76,130,202,
+    30,155,87,60,253,212,224,22,103,66,111,24,138,23,229,18,
+    190,78,196,214,218,158,222,73,160,251,245,142,187,47,238,122,
+    169,104,121,145,21,178,7,63,148,194,16,137,11,34,95,33,
+    128,127,93,154,90,144,50,39,53,62,204,231,191,247,151,3,
+    255,25,48,179,72,165,181,209,215,94,146,42,172,86,170,198,
+    79,184,56,210,150,164,125,182,118,252,107,226,156,116,4,241,
+    69,157,112,89,100,113,135,32,134,91,207,101,230,45,168,2,
+    27,96,37,173,174,176,185,246,28,70,97,105,52,64,126,15,
+    85,71,163,35,221,81,175,58,195,92,249,206,186,197,234,38,
+    44,83,13,110,133,40,132,9,211,223,205,244,65,129,77,82,
+    106,220,55,200,108,193,171,250,36,225,123,8,12,189,177,74,
+    120,136,149,139,227,99,232,109,233,203,213,254,59,0,29,57,
+    242,239,183,14,102,88,208,228,166,119,114,248,235,117,75,10,
+    49,68,80,180,143,237,31,26,219,153,141,51,159,17,131,20
+};
+typedef struct { uint8_t X[48], C[16], pos, L; } gcl_md2_ctx;
+static void gcl_md2_init(gcl_md2_ctx *c) { memset(c, 0, sizeof(*c)); }
+static void gcl_md2_update(gcl_md2_ctx *c, const uint8_t *data, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        uint8_t b = data[i];
+        c->X[16 + c->pos] = b;
+        c->X[32 + c->pos] = (uint8_t)(b ^ c->X[c->pos]);
+        c->L = (uint8_t)(c->C[c->pos] ^ g_md2_s[b ^ c->L]);
+        c->C[c->pos] = c->L;
+        c->pos = (uint8_t)((c->pos + 1) & 15);
+        if (c->pos == 0) {
+            uint8_t t = 0;
+            for (int r = 0; r < 18; r++) {
+                for (int j = 0; j < 48; j++) {
+                    c->X[j] = (uint8_t)(c->X[j] ^ g_md2_s[t]);
+                    t = c->X[j];
+                }
+                t = (uint8_t)(t + r);
+            }
+        }
+    }
+}
+static void gcl_md2_final(gcl_md2_ctx *c, uint8_t out[16]) {
+    uint8_t pad = (uint8_t)(16 - c->pos);
+    for (uint8_t i = 0; i < pad; i++) gcl_md2_update(c, &pad, 1);
+    uint8_t chk[16];
+    memcpy(chk, c->C, 16);
+    gcl_md2_update(c, chk, 16);
+    memcpy(out, c->X, 16);
+}
+
+static HMODULE g_self_hmod = NULL;
+static const void *g_et_6bd5[25];
+static const void *g_et_d408[25];
+static int et_d408_s1(uint64_t a0, uint64_t a1, uint64_t a2) {
+    static const uint8_t ktbl[64] = {
+        0x6B,0xCF,0x32,0x0F,0xA4,0x49,0xD3,0xA8,0x33,0xF8,0xD0,0x8E,0x12,0x4E,0xA8,0x00,
+        0xEB,0x94,0x2C,0x8F,0x34,0x49,0xDE,0xF6,0xBF,0x29,0x91,0x20,0xC7,0x65,0xF6,0xBA,
+        0x78,0x5C,0x66,0x27,0xA7,0xB2,0x73,0x92,0xDB,0x22,0x1E,0x20,0x14,0x6F,0x87,0xFF,
+        0xA5,0xC3,0x18,0x01,0x66,0x64,0xA5,0x0E,0x70,0x51,0x52,0xA7,0x80,0x4B,0xDF,0xEF
+    };
+    if (!a2) return 0;
+    uint8_t key[16] = { 0 };
+    uint8_t idx = 0x0D, st = 0x8B;
+    do {
+        uint8_t a = ktbl[idx], b = ktbl[idx + 16], c = ktbl[idx + 32], d = ktbl[idx + 48];
+        uint8_t dl = (uint8_t)(b ^ a ^ st);
+        uint8_t r9 = (uint8_t)(d ^ c ^ b);
+        st = (uint8_t)~(st ^ r9);
+        key[dl >> 4] = r9;
+        idx = (uint8_t)(dl & 0x0F);
+    } while (idx != 0x0D);
+
+    uint8_t hdr[48];
+    uint32_t dver = 12080U, rver = (uint32_t)a0;
+    uint32_t pid = GetCurrentProcessId(), tid = GetCurrentThreadId();
+    uint64_t mod = (uint64_t)(uintptr_t)g_et_6bd5;
+    uint64_t etp = (uint64_t)(uintptr_t)g_et_d408;
+    uint64_t fn1 = (uint64_t)(uintptr_t)et_d408_s1;
+    memcpy(hdr + 0x00, &dver, 4);
+    memcpy(hdr + 0x04, &rver, 4);
+    memcpy(hdr + 0x08, &pid, 4);
+    memcpy(hdr + 0x0C, &tid, 4);
+    memcpy(hdr + 0x10, &mod, 8);
+    memcpy(hdr + 0x18, &etp, 8);
+    memcpy(hdr + 0x20, &fn1, 8);
+    memcpy(hdr + 0x28, &a1, 8);
+
+    gcl_md2_ctx mc;
+    gcl_md2_init(&mc);
+    uint8_t ipad[16], opad[16], inner[16];
+    for (int i = 0; i < 16; i++) { ipad[i] = (uint8_t)(key[i] ^ 0x36); opad[i] = (uint8_t)(key[i] ^ 0x5C); }
+    gcl_md2_update(&mc, ipad, 16);
+    gcl_md2_update(&mc, hdr, 48);
+    for (int d = 0; d < g_ndevs; d++) {
+        uint8_t devblk[28] = { 0 };
+        cuDeviceGetUuid(devblk, d);
+        uint32_t dom = 0, bus = (uint32_t)((g_devs[d].bdf >> 8) & 0xff), dev = (uint32_t)((g_devs[d].bdf >> 3) & 0x1f);
+        memcpy(devblk + 16, &dom, 4);
+        memcpy(devblk + 20, &bus, 4);
+        memcpy(devblk + 24, &dev, 4);
+        gcl_md2_update(&mc, devblk, 28);
+    }
+    gcl_md2_final(&mc, inner);
+    gcl_md2_init(&mc);
+    gcl_md2_update(&mc, opad, 16);
+    gcl_md2_update(&mc, inner, 16);
+    gcl_md2_final(&mc, (uint8_t *)(uintptr_t)a2);
+    NLOG("[et] d408 slot=1 ver=0x%x devs=%d\n", rver, g_ndevs);
+    return 0;
+}
+
+BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
+    (void)reserved;
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_self_hmod = hinst;
+        InitializeCriticalSection((CRITICAL_SECTION *)(g_et_s6_buf + 0x28));
+        if (getenv("GCL6_NVCUDA_LOG")) {
+            fprintf(stderr, "[nvcuda] ATTACH base=0x%llx\n", (unsigned long long)(uintptr_t)hinst);
+            fflush(stderr);
+        }
+    } else if (reason == DLL_PROCESS_DETACH) {
+        if (getenv("GCL6_NVCUDA_LOG")) {
+            fprintf(stderr, "[nvcuda] DETACH reserved=%p\n", reserved);
+            fflush(stderr);
+        }
+    }
+    return TRUE;
+}
+#define ET_STUB(N) static int et_s##N(uint64_t a0, uint64_t a1, uint64_t a2) { return et_stub_log(N, a0, a1, a2); }
+ET_STUB(0) ET_STUB(1)              ET_STUB(3)  ET_STUB(4)  ET_STUB(5)              ET_STUB(7)  ET_STUB(8)
+ET_STUB(9)  ET_STUB(10) ET_STUB(11) ET_STUB(12) ET_STUB(13) ET_STUB(14) ET_STUB(15) ET_STUB(16)
+ET_STUB(17) ET_STUB(18) ET_STUB(19) ET_STUB(20) ET_STUB(21) ET_STUB(22) ET_STUB(23) ET_STUB(24)
+ET_STUB(2) ET_STUB(6)
+
+static int et_misc_s2(uint64_t a0, uint64_t a1, uint64_t a2) {
+    if (getenv("GCL6_NVCUDA_LOG")) {
+        uintptr_t ra = (uintptr_t)_ReturnAddress();
+        HMODULE exe = GetModuleHandleA(NULL);
+        fprintf(stderr, "[et] misc slot=2 ra=exe+0x%llx a0=0x%llx a1=0x%llx a2=0x%llx\n",
+                (unsigned long long)(ra - (uintptr_t)exe),
+                (unsigned long long)a0, (unsigned long long)a1, (unsigned long long)a2);
+        fflush(stderr);
+    }
+    if (a0 && !a1) {
+        *(uint64_t *)(uintptr_t)a0 = 0;
+        return CUDA_ERROR_NOT_FOUND;
+    }
+    return 0;
+}
+
+static const void *g_et_6bd5[25] = {
+    (const void *)(uintptr_t)sizeof(g_et_6bd5),
+    (const void *)et_s1,  (const void *)et_s2_impl, (const void *)et_s3,  (const void *)et_s4,
+    (const void *)et_s5,  (const void *)et_s6_impl, (const void *)et_s7,  (const void *)et_s8,
+    (const void *)et_s9,  (const void *)et_s10,     (const void *)et_s11, (const void *)et_s12,
+    (const void *)et_s13, (const void *)et_s14,     (const void *)et_s15, (const void *)et_s16,
+    (const void *)et_s17, (const void *)et_s18,     (const void *)et_s19, (const void *)et_s20,
+    (const void *)et_s21, (const void *)et_s22,     (const void *)et_s23, (const void *)et_s24
+};
+static const void *g_et_misc[25] = {
+    (const void *)et_s0,  (const void *)et_s1,  (const void *)et_misc_s2, (const void *)et_s3,  (const void *)et_s4,
+    (const void *)et_s5,  (const void *)et_s6,  (const void *)et_s7,  (const void *)et_s8,
+    (const void *)et_s9,  (const void *)et_s10, (const void *)et_s11, (const void *)et_s12,
+    (const void *)et_s13, (const void *)et_s14, (const void *)et_s15, (const void *)et_s16,
+    (const void *)et_s17, (const void *)et_s18, (const void *)et_s19, (const void *)et_s20,
+    (const void *)et_s21, (const void *)et_s22, (const void *)et_s23, (const void *)et_s24
+};
+
+static const void *g_et_d408[25] = {
+    (const void *)(uintptr_t)sizeof(g_et_d408),
+    (const void *)et_d408_s1, (const void *)et_s2,  (const void *)et_s3,  (const void *)et_s4,
+    (const void *)et_s5,     (const void *)et_s6,  (const void *)et_s7,  (const void *)et_s8,
+    (const void *)et_s9,     (const void *)et_s10, (const void *)et_s11, (const void *)et_s12,
+    (const void *)et_s13,    (const void *)et_s14, (const void *)et_s15, (const void *)et_s16,
+    (const void *)et_s17,    (const void *)et_s18, (const void *)et_s19, (const void *)et_s20,
+    (const void *)et_s21,    (const void *)et_s22, (const void *)et_s23, (const void *)et_s24
+};
+
 DLLEXPORT CUresult cuGetExportTable(const void **ppExportTable, const void *pExportTableId) {
-    if (getenv("GCL6_NVCUDA_LOG") && pExportTableId) {
+    static const uint8_t uuid_d408[16] = {
+        0xd4,0x08,0x20,0x55,0xbd,0xe6,0x70,0x4b,0x8d,0x34,0xba,0x12,0x3c,0x66,0xe1,0xf2
+    };
+    static const uint8_t uuid_6bd5[16] = {
+        0x6b,0xd5,0xfb,0x6c,0x5b,0xf4,0xe7,0x4a,0x89,0x87,0xd9,0x39,0x12,0xfd,0x9d,0xf9
+    };
+    static const uint8_t uuid_a094[16] = {
+        0xa0,0x94,0x79,0x8c,0x2e,0x74,0x2e,0x74,0x93,0xf2,0x08,0x00,0x20,0x0c,0x0a,0x66
+    };
+    if (pExportTableId && getenv("GCL6_NVCUDA_LOG")) {
         const uint8_t *u = (const uint8_t *)pExportTableId;
         fprintf(stderr, "[nvcuda] cuGetExportTable uuid=%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x\n",
                 u[0],u[1],u[2],u[3],u[4],u[5],u[6],u[7],u[8],u[9],u[10],u[11],u[12],u[13],u[14],u[15]);
         fflush(stderr);
+    }
+    if (ppExportTable && pExportTableId) {
+        if (memcmp(pExportTableId, uuid_d408, 16) == 0)
+            *ppExportTable = g_et_d408;
+        else if (memcmp(pExportTableId, uuid_6bd5, 16) == 0 || memcmp(pExportTableId, uuid_a094, 16) == 0)
+            *ppExportTable = g_et_6bd5;
+        else
+            *ppExportTable = g_et_misc;
+        return CUDA_SUCCESS;
     }
     if (ppExportTable) *ppExportTable = NULL;
     return CUDA_ERROR_NOT_FOUND;

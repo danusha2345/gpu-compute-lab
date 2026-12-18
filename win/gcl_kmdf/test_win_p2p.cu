@@ -13,7 +13,7 @@ int main(void) {
 
     /* 1. Test cudaMemset + cudaEvent timing on dev 0 */
     if (cudaSetDevice(0) != cudaSuccess) return 2;
-    const size_t sz = 16ULL * 1024ULL * 1024ULL;
+    const size_t sz = 64ULL * 1024ULL * 1024ULL;
     uint8_t *d0 = NULL, *h = (uint8_t *)malloc(sz);
     if (!h || cudaMalloc(&d0, sz) != cudaSuccess) return 3;
 

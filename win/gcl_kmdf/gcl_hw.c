@@ -313,6 +313,7 @@ static int GclInstallUserVaspace(_In_ GCL_HW_CTX *Hw)
     Hw->FreeSpanCount = 1;
     Hw->TotalMappedPages = 0;
 
+    Hw->LastWindow = 0xFFFFFFFFU;
     KeMemoryBarrier();
     GclTlbInvalidate(Hw);
     return 0;
@@ -378,7 +379,6 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
         else if (smemAligned > 8192U)  smemCfg = 5U;
         else if (smemAligned > 0U)     smemCfg = 3U;
 
-        RtlZeroMemory(cb, 0x160);
         cb[0] = l->block[0] ? l->block[0] : 1U;
         cb[1] = l->block[1] ? l->block[1] : 1U;
         cb[2] = l->block[2] ? l->block[2] : 1U;
@@ -386,7 +386,9 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
         cb[4] = l->grid[1] ? l->grid[1] : 1U;
         cb[5] = l->grid[2] ? l->grid[2] : 1U;
         cb[6] = 0xfe000000U;
+        cb[7] = 0U;
         cb[8] = 0xff000000U;
+        cb[9] = 0U;
         if (l->param_bytes && l->param_bytes <= sizeof(l->params)) {
             RtlCopyMemory((PUCHAR)cb + 0x160, l->params, l->param_bytes);
         }
@@ -441,8 +443,11 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
     *sem = 0;
     KeMemoryBarrier();
 
-    MmioW32(Hw, GCL_WINDOW, selUserd);
-    if (MmioR32(Hw, GCL_WINDOW) != selUserd) return -5;
+    if (Hw->LastWindow != selUserd) {
+        MmioW32(Hw, GCL_WINDOW, selUserd);
+        if (MmioR32(Hw, GCL_WINDOW) != selUserd) return -5;
+        Hw->LastWindow = selUserd;
+    }
     MmioW32(Hw, offUserd + GCL_GP_PUT, nextPut);
     if (GclPraminFlush(Hw) != 0) return -5;
     Hw->Put = nextPut;
@@ -453,7 +458,10 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
     deadline = (u64)KeQueryPerformanceCounter(NULL).QuadPart + (u64)(freq.QuadPart * 3LL);
     while (*sem != tag) {
         if ((u64)KeQueryPerformanceCounter(NULL).QuadPart >= deadline) {
-            MmioW32(Hw, GCL_WINDOW, selUserd);
+            if (Hw->LastWindow != selUserd) {
+                MmioW32(Hw, GCL_WINDOW, selUserd);
+                Hw->LastWindow = selUserd;
+            }
             Hw->PendingSemVal = ((u64)MmioR32(Hw, offUserd + GCL_GP_GET) << 32) | *sem;
             Hw->SeqDiag[0] = MmioR32(Hw, 0x400108U); /* PGRAPH_EXCEPTION */
             Hw->SeqDiag[1] = MmioR32(Hw, 0x400700U); /* PGRAPH_STATUS */
@@ -1155,6 +1163,7 @@ static NTSTATUS GclHwMapPagesInternal(
             PagePas ? GclMakePteSys(PagePas[i]) : GclMakePteVid(VidBasePa + (ULONGLONG)i * GCL_PG);
     }
     Hw->TotalMappedPages += PageCount;
+    Hw->LastWindow = 0xFFFFFFFFU;
     KeMemoryBarrier();
     GclTlbInvalidate(Hw);
     ExReleaseFastMutex(&Hw->SubmitLock);
@@ -1254,6 +1263,7 @@ static NTSTATUS GclHwMapBigVram(
         ((u64 *)Hw->BigPts[p1][p0].Cpu)[(ULONG)(slot % 512ULL)] =
             GclMakePteVid(VidBasePa + (ULONGLONG)i * GCL_PG);
     }
+    Hw->LastWindow = 0xFFFFFFFFU;
     KeMemoryBarrier();
     GclTlbInvalidate(Hw);
     ExReleaseFastMutex(&Hw->SubmitLock);
@@ -1285,6 +1295,7 @@ static VOID GclHwUnmapBigVram(
             ((u64 *)Hw->BigPts[p1][p0].Cpu)[(ULONG)(slot % 512ULL)] = 0ULL;
         }
     }
+    Hw->LastWindow = 0xFFFFFFFFU;
     KeMemoryBarrier();
     GclTlbInvalidate(Hw);
 
@@ -1547,6 +1558,7 @@ VOID GclHwUnmapPages(
         }
     }
     if (Hw->TotalMappedPages >= PageCount) Hw->TotalMappedPages -= PageCount;
+    Hw->LastWindow = 0xFFFFFFFFU;
     KeMemoryBarrier();
     GclTlbInvalidate(Hw);
 

@@ -256,6 +256,7 @@ typedef struct _GCL_HW_CTX {
     ULONG LastCodeBytes;
     const UCHAR *LastCb2Ptr;
     ULONG LastCb2Bytes;
+    UINT32 LastWindow;
 
     /* Pending kernel submission (1..GCL_BATCH_SLOTS sharing Code/Cb2) */
     volatile BOOLEAN HasPendingWork;

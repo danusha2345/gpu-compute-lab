@@ -732,6 +732,23 @@ DLLEXPORT cudaError_t cudaDeviceDisablePeerAccess(int peerDevice) {
     g_devs[g_cur_dev].peer_enabled[peerDevice] = 0;
     return cudaSuccess;
 }
+struct p2p_worker_arg {
+    HANDLE hDst;
+    uint32_t dstId;
+    uint64_t dstOff;
+    uint8_t *buf;
+    size_t len;
+    int ok;
+};
+
+static DWORD WINAPI p2p_h2d_proc(LPVOID p) {
+    struct p2p_worker_arg *a = (struct p2p_worker_arg *)p;
+    GCL6_VRAM_XFER xh = { GCL6_MAGIC, a->dstId, GCL6_XFER_STAGE_H2D, a->dstOff, a->len, (uint64_t)(uintptr_t)a->buf, 0 };
+    DWORD r = 0;
+    a->ok = DeviceIoControl(a->hDst, IOCTL_GCL6_VRAM_XFER, &xh, sizeof(xh), &xh, sizeof(xh), &r, NULL) ? 1 : 0;
+    return 0;
+}
+
 DLLEXPORT cudaError_t cudaMemcpyPeer(void *dst, int dstDevice, const void *src, int srcDevice, size_t count) {
     if (!count || ensure_open() != 0) return count ? cudaErrorInvalidValue : cudaSuccess;
     if (srcDevice < 0 || srcDevice >= g_ndevs || dstDevice < 0 || dstDevice >= g_ndevs) return cudaErrorInvalidValue;
@@ -746,26 +763,67 @@ DLLEXPORT cudaError_t cudaMemcpyPeer(void *dst, int dstDevice, const void *src, 
         return DeviceIoControl(g_devs[srcDevice].h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL)
             ? cudaSuccess : cudaErrorInvalidValue;
     }
-    /* High-speed zero-copy MDL host-staged P2P (works for any VRAM size & BAR1 config) */
+    /* Double-buffered overlapped zero-copy MDL P2P: overlaps GPU src D2H(i+1) with GPU dst H2D(i) */
     const size_t chunkCap = (15ULL << 20);
     size_t bufSz = (count < chunkCap) ? count : chunkCap;
-    uint8_t *stg = (uint8_t *)_aligned_malloc((bufSz + 4095) & ~(size_t)4095, 4096);
-    if (!stg) return cudaErrorMemoryAllocation;
-    size_t done = 0;
+    size_t allocSz = (bufSz + 4095) & ~(size_t)4095;
+    uint8_t *stg[2];
+    stg[0] = (uint8_t *)_aligned_malloc(allocSz, 4096);
+    stg[1] = (count > bufSz) ? (uint8_t *)_aligned_malloc(allocSz, 4096) : NULL;
+    if (!stg[0] || (count > bufSz && !stg[1])) {
+        _aligned_free(stg[0]); _aligned_free(stg[1]);
+        return cudaErrorMemoryAllocation;
+    }
     cudaError_t rc = cudaSuccess;
-    while (done < count) {
-        size_t ch = ((count - done) > bufSz) ? bufSz : (count - done);
-        GCL6_VRAM_XFER xd = { GCL6_MAGIC, bs->id, GCL6_XFER_STAGE_D2H, os + done, ch, (uint64_t)(uintptr_t)stg, 0 };
-        GCL6_VRAM_XFER xh = { GCL6_MAGIC, bd->id, GCL6_XFER_STAGE_H2D, od + done, ch, (uint64_t)(uintptr_t)stg, 0 };
+    if (!stg[1]) {
+        GCL6_VRAM_XFER xd = { GCL6_MAGIC, bs->id, GCL6_XFER_STAGE_D2H, os, count, (uint64_t)(uintptr_t)stg[0], 0 };
+        GCL6_VRAM_XFER xh = { GCL6_MAGIC, bd->id, GCL6_XFER_STAGE_H2D, od, count, (uint64_t)(uintptr_t)stg[0], 0 };
         DWORD r1 = 0, r2 = 0;
         if (!DeviceIoControl(g_devs[srcDevice].h, IOCTL_GCL6_VRAM_XFER, &xd, sizeof(xd), &xd, sizeof(xd), &r1, NULL) ||
             !DeviceIoControl(g_devs[dstDevice].h, IOCTL_GCL6_VRAM_XFER, &xh, sizeof(xh), &xh, sizeof(xh), &r2, NULL)) {
             rc = cudaErrorInvalidValue;
-            break;
         }
-        done += ch;
+    } else {
+        size_t done = 0;
+        int cur = 0;
+        HANDLE prevTh = NULL;
+        struct p2p_worker_arg wa = { 0 };
+        while (done < count) {
+            size_t ch = ((count - done) > bufSz) ? bufSz : (count - done);
+            GCL6_VRAM_XFER xd = { GCL6_MAGIC, bs->id, GCL6_XFER_STAGE_D2H, os + done, ch, (uint64_t)(uintptr_t)stg[cur], 0 };
+            DWORD r1 = 0;
+            if (!DeviceIoControl(g_devs[srcDevice].h, IOCTL_GCL6_VRAM_XFER, &xd, sizeof(xd), &xd, sizeof(xd), &r1, NULL)) {
+                rc = cudaErrorInvalidValue;
+                break;
+            }
+            if (prevTh) {
+                WaitForSingleObject(prevTh, INFINITE);
+                CloseHandle(prevTh);
+                prevTh = NULL;
+                if (!wa.ok) { rc = cudaErrorInvalidValue; break; }
+            }
+            wa.hDst = g_devs[dstDevice].h;
+            wa.dstId = bd->id;
+            wa.dstOff = od + done;
+            wa.buf = stg[cur];
+            wa.len = ch;
+            wa.ok = 0;
+            prevTh = CreateThread(NULL, 0, p2p_h2d_proc, &wa, 0, NULL);
+            if (!prevTh) {
+                p2p_h2d_proc(&wa);
+                if (!wa.ok) { rc = cudaErrorInvalidValue; break; }
+            }
+            done += ch;
+            cur ^= 1;
+        }
+        if (prevTh) {
+            WaitForSingleObject(prevTh, INFINITE);
+            CloseHandle(prevTh);
+            if (!wa.ok) rc = cudaErrorInvalidValue;
+        }
     }
-    _aligned_free(stg);
+    _aligned_free(stg[0]);
+    _aligned_free(stg[1]);
     return rc;
 }
 DLLEXPORT cudaError_t cudaMemcpyPeerAsync(void *dst, int dstDevice, const void *src, int srcDevice, size_t count, void *stream) {

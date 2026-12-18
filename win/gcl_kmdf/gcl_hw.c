@@ -1,0 +1,1049 @@
+#include "gcl_hw.h"
+
+typedef UINT8  u8;
+typedef UINT32 u32;
+typedef UINT64 u64;
+
+/* External Rust policy entry points in gcl_policy.obj */
+extern int  gcl_ga102_rom(const u8 *rom, size_t len, u32 board_id, u32 *out);
+extern int  gcl_fwsec_info(const u8 *rom, size_t len, u32 board_id, u32 *meta);
+extern int  gcl_ga102_sec2_prepare(u32 kind, const u8 *fw, size_t len, u32 rev, u8 *out, size_t out_len, u32 *desc);
+extern int  gcl_fwsec_images(const u8 *rom, size_t len, u32 board_id, const u64 *meta64, u32 rev, u8 *out, size_t out_len, u32 *meta, u32 build);
+extern int  gcl_fwsec_plan(const u32 *rom, const u64 *meta64, u32 *fwsec, u32 check);
+extern size_t gcl_ga10x_radix(const u8 *img, size_t len, GCL_RADIX_WORKSPACE *ws, size_t ws_len, u64 mask);
+extern u64  gcl_ga10x_wpr(const GCL_RADIX_WORKSPACE *ws, GCL_WPR_REQUEST *req, const u8 *loader, size_t loader_len);
+extern int  gcl_gsp_init(u8 *lib, size_t len, u64 dma, u64 mask);
+extern int  gcl_gsp_host_prefix(u8 *lib, size_t len, u64 dma, u64 mask, const u64 *params, u8 *tmp, size_t tmp_len, u64 fb, u64 first, u32 check);
+extern u32  gcl_ga102_bounds(u32 mib, u32 fuse, u32 vga, u64 *out);
+extern int  gcl_ga102_falcon(void *port, u32 boot0, const u32 *meta, u64 dma, u32 step, u32 *stats);
+extern int  gcl_gsp_live(void *port, u8 *lib, size_t len, const u64 *args, u8 *work, size_t work_len, u32 *rpc);
+extern int  gcl_ga102_booter(void *port, u32 boot0, const u32 *meta, const u32 (*desc)[8], const u64 *dma, u32 action, u32 *out);
+extern int  gcl_ga102_seq_core(void *port, u32 op, u32 boot0, u64 lib_dma, u32 loader_ver);
+extern int  gcl_gr_tables(u8 *gr_cpu, size_t gr_len, u64 gr_dma, u64 pa, const u32 *sizes, u32 mode);
+extern int  gcl_gr_pdb(u64 *staging, size_t len, u64 pd, u64 pa, const u32 *sizes);
+extern int  gcl_gr_tlb_plan(u64 dma, size_t len, u64 *plan);
+
+static __inline u32 MmioR32(_In_ const GCL_HW_CTX *Hw, _In_ u32 Off)
+{
+    return READ_REGISTER_ULONG((volatile ULONG *)(Hw->Bar0 + Off));
+}
+
+static __inline VOID MmioW32(_In_ const GCL_HW_CTX *Hw, _In_ u32 Off, _In_ u32 Val)
+{
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Hw->Bar0 + Off), Val);
+}
+
+static BOOLEAN GclAllocDma(_In_ GCL_HW_CTX *Hw, _In_ SIZE_T Bytes, _Out_ GCL_DMA_BUF *Out)
+{
+    NTSTATUS st;
+    PHYSICAL_ADDRESS la;
+    RtlZeroMemory(Out, sizeof(*Out));
+    st = WdfCommonBufferCreate(Hw->DmaEnabler, Bytes, WDF_NO_OBJECT_ATTRIBUTES, &Out->Handle);
+    if (!NT_SUCCESS(st)) return FALSE;
+    Out->Cpu = (PUCHAR)WdfCommonBufferGetAlignedVirtualAddress(Out->Handle);
+    la = WdfCommonBufferGetAlignedLogicalAddress(Out->Handle);
+    Out->Pa = (ULONGLONG)la.QuadPart;
+    Out->Bytes = Bytes;
+    RtlZeroMemory(Out->Cpu, Bytes);
+    return TRUE;
+}
+
+static VOID GclFreeDma(_Inout_ GCL_DMA_BUF *Buf)
+{
+    if (Buf->Handle) {
+        WdfObjectDelete(Buf->Handle);
+    }
+    RtlZeroMemory(Buf, sizeof(*Buf));
+}
+
+static BOOLEAN GclLoadFile(_In_ PCWSTR NtPath, _Out_ PUCHAR *DataOut, _Out_ SIZE_T *LenOut)
+{
+    UNICODE_STRING us;
+    OBJECT_ATTRIBUTES oa;
+    IO_STATUS_BLOCK iosb;
+    FILE_STANDARD_INFORMATION fsi;
+    HANDLE h = NULL;
+    NTSTATUS st;
+    PUCHAR buf = NULL;
+    SIZE_T len;
+
+    *DataOut = NULL;
+    *LenOut = 0;
+    RtlInitUnicodeString(&us, NtPath);
+    InitializeObjectAttributes(&oa, &us, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    st = ZwCreateFile(&h, GENERIC_READ, &oa, &iosb, NULL, FILE_ATTRIBUTE_NORMAL,
+                      FILE_SHARE_READ, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NULL, 0);
+    if (!NT_SUCCESS(st)) return FALSE;
+
+    st = ZwQueryInformationFile(h, &iosb, &fsi, sizeof(fsi), FileStandardInformation);
+    if (!NT_SUCCESS(st) || fsi.EndOfFile.QuadPart <= 0 || fsi.EndOfFile.QuadPart > (64LL * 1024LL * 1024LL)) {
+        ZwClose(h);
+        return FALSE;
+    }
+    len = (SIZE_T)fsi.EndOfFile.QuadPart;
+    buf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, len, 'wFlG');
+    if (!buf) {
+        ZwClose(h);
+        return FALSE;
+    }
+    st = ZwReadFile(h, NULL, NULL, NULL, &iosb, buf, (ULONG)len, NULL, NULL);
+    ZwClose(h);
+    if (!NT_SUCCESS(st) || iosb.Information != len) {
+        ExFreePoolWithTag(buf, 'wFlG');
+        return FALSE;
+    }
+    *DataOut = buf;
+    *LenOut = len;
+    return TRUE;
+}
+
+static VOID GclPciFlr(_In_ GCL_HW_CTX *Hw)
+{
+    u32 cfg[16] = {0};
+    u8 cap = 0, next = 0;
+    USHORT status = 0, devctl = 0;
+    u32 i;
+    LARGE_INTEGER dt;
+
+    if (!Hw->HasBusIf) return;
+    Hw->BusIf.GetBusData(Hw->BusIf.Context, PCI_WHICHSPACE_CONFIG, &status, 6, sizeof(status));
+    if (!(status & 0x0010U)) return;
+    Hw->BusIf.GetBusData(Hw->BusIf.Context, PCI_WHICHSPACE_CONFIG, &cap, 0x34, 1);
+    cap &= 0xFCU;
+    for (i = 0; i < 48U && cap >= 0x40U; i++) {
+        u8 hdr[2] = {0, 0};
+        Hw->BusIf.GetBusData(Hw->BusIf.Context, PCI_WHICHSPACE_CONFIG, hdr, cap, 2);
+        if (hdr[0] == 0x10U) break;
+        next = hdr[1] & 0xFCU;
+        if (next == cap) { cap = 0; break; }
+        cap = next;
+    }
+    if (cap < 0x40U) return;
+
+    for (i = 0; i < 16U; i++) {
+        Hw->BusIf.GetBusData(Hw->BusIf.Context, PCI_WHICHSPACE_CONFIG, &cfg[i], i * 4U, 4);
+    }
+    Hw->BusIf.GetBusData(Hw->BusIf.Context, PCI_WHICHSPACE_CONFIG, &devctl, cap + 8U, sizeof(devctl));
+    devctl |= 0x8000U;
+    Hw->BusIf.SetBusData(Hw->BusIf.Context, PCI_WHICHSPACE_CONFIG, &devctl, cap + 8U, sizeof(devctl));
+
+    dt.QuadPart = -2500000LL; /* 250 ms */
+    KeDelayExecutionThread(KernelMode, FALSE, &dt);
+
+    for (i = 4U; i <= 9U; i++) {
+        Hw->BusIf.SetBusData(Hw->BusIf.Context, PCI_WHICHSPACE_CONFIG, &cfg[i], i * 4U, 4);
+    }
+    Hw->BusIf.SetBusData(Hw->BusIf.Context, PCI_WHICHSPACE_CONFIG, &cfg[15], 15U * 4U, 4);
+    Hw->BusIf.SetBusData(Hw->BusIf.Context, PCI_WHICHSPACE_CONFIG, &cfg[1], 4U, 4);
+
+    for (i = 0; i < 40U; i++) {
+        u32 b0 = MmioR32(Hw, 0x0);
+        u32 mb = MmioR32(Hw, 0x1183a4U);
+        if (b0 == Hw->Boot0 && (mb >> 20) != 0xbadU && mb != 0) break;
+        dt.QuadPart = -250000LL; /* 25 ms */
+        KeDelayExecutionThread(KernelMode, FALSE, &dt);
+    }
+}
+
+static BOOLEAN GclPraminValid(_In_ u32 V)
+{
+    return V != 0xFFFFFFFFu && ((V >> 20) != 0xbadU);
+}
+
+static int GclPraminFlush(_In_ GCL_HW_CTX *Hw)
+{
+    u64 end = (u64)KeQueryPerformanceCounter(NULL).QuadPart;
+    LARGE_INTEGER freq;
+    u64 deadline;
+    u32 val, polls = 0;
+
+    KeQueryPerformanceCounter(&freq);
+    deadline = end + (u64)(freq.QuadPart * 2LL);
+    KeMemoryBarrier();
+    MmioW32(Hw, GCL_PFLUSH, 1);
+    do {
+        val = MmioR32(Hw, GCL_PFLUSH);
+        if (!GclPraminValid(val)) return -5;
+        if (!(val & 2U)) return 0;
+        if (polls++ < 4) {
+            YieldProcessor();
+        } else {
+            KeStallExecutionProcessor(10);
+        }
+    } while ((u64)KeQueryPerformanceCounter(NULL).QuadPart < deadline);
+    return -110;
+}
+
+static u64 GclMakePteSys(_In_ u64 Pa)
+{
+    return (6ULL << 56) | ((Pa >> 4) | 4ULL) | (1ULL << 3) | 1ULL;
+}
+
+static u64 GclMakePdeSys(_In_ u64 Pa)
+{
+    return (Pa >> 4) | (1ULL << 3) | 4ULL;
+}
+
+static VOID GclTlbInvalidate(_In_ GCL_HW_CTX *Hw)
+{
+    u64 plan[3] = {0, 0, 0};
+    u32 i;
+    if (gcl_gr_tlb_plan(Hw->ImageBuf.Pa, Hw->ImageBuf.Bytes, plan) != 0) {
+        return;
+    }
+    for (i = 0; i < 100000; i++) {
+        if ((MmioR32(Hw, GCL_INV_CMD) & 1U) == 0) break;
+        YieldProcessor();
+    }
+    KeMemoryBarrier();
+    MmioW32(Hw, GCL_INV_PDB, (u32)plan[0]);
+    MmioW32(Hw, GCL_INV_UPPER, (u32)plan[1]);
+    MmioW32(Hw, GCL_INV_CMD, (u32)plan[2]);
+    for (i = 0; i < 100000; i++) {
+        if ((MmioR32(Hw, GCL_INV_CMD) & 1U) == 0) break;
+        YieldProcessor();
+    }
+    KeMemoryBarrier();
+}
+
+static int GclInstallUserVaspace(_In_ GCL_HW_CTX *Hw)
+{
+    u64 va = 0x8040200000ULL; /* WINDOW */
+    u32 p0 = (u32)(va >> 47);
+    u32 p1 = (u32)((va >> 38) & 511ULL);
+    u32 p2 = (u32)((va >> 29) & 511ULL);
+    u64 *pde3 = (u64 *)(Hw->ImageBuf.Cpu + 0U * GCL_PG);
+    u64 *pde2 = (u64 *)(Hw->ImageBuf.Cpu + 1U * GCL_PG);
+    u64 *pde1 = (u64 *)(Hw->ImageBuf.Cpu + 2U * GCL_PG);
+    u64 *pde0 = (u64 *)(Hw->ImageBuf.Cpu + 3U * GCL_PG);
+    u64 *ptw  = (u64 *)(Hw->ImageBuf.Cpu + 4U * GCL_PG);
+    u64 *pt0  = (u64 *)Hw->UserPts[0].Cpu;
+    u32 i;
+
+    RtlZeroMemory(Hw->ImageBuf.Cpu, GCL_GR_IMAGE);
+    pde3[p0] = GclMakePdeSys(Hw->ImageBuf.Pa + 1ULL * GCL_PG);
+    pde2[p1] = GclMakePdeSys(Hw->ImageBuf.Pa + 2ULL * GCL_PG);
+    pde1[p2] = GclMakePdeSys(Hw->ImageBuf.Pa + 3ULL * GCL_PG);
+    /* Link GR context tables (GCL_GR_TABLES) at 0x80_6000_0000 */
+    pde1[(u32)((0x8060000000ULL >> 29) & 511ULL)] = GclMakePdeSys(Hw->GrBuf.Pa);
+
+    /* WINDOW (0x8040200000): slot 1 -> GPFIFO ring at ImageBuf + 5*PG */
+    pde0[1U * 2U + 1U] = GclMakePdeSys(Hw->ImageBuf.Pa + 4ULL * GCL_PG);
+    ptw[1] = GclMakePteSys(Hw->ImageBuf.Pa + 5ULL * GCL_PG);
+
+    /* User VASpace (0x8040400000 .. 0x8042400000): 16 x 2 MiB = 32 MiB */
+    for (i = 0; i < GCL_USER_PT_COUNT; i++) {
+        u32 idx = (2U + i) * 2U + 1U;
+        pde0[idx] = GclMakePdeSys(Hw->UserPts[i].Pa);
+    }
+
+    /* Map 5 static control pages at slots 0..4 of UserPts[0] */
+    pt0[0] = GclMakePteSys(Hw->KernelCodeBuf.Pa);
+    pt0[1] = GclMakePteSys(Hw->KernelCbBuf.Pa);
+    pt0[2] = GclMakePteSys(Hw->KernelQmdBuf.Pa);
+    pt0[3] = GclMakePteSys(Hw->KernelPushBuf.Pa);
+    pt0[4] = GclMakePteSys(Hw->KernelSemBuf.Pa);
+    Hw->NextUserPage = 8;
+
+    KeMemoryBarrier();
+    GclTlbInvalidate(Hw);
+    return 0;
+}
+
+static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
+{
+    const GCL6_LAUNCH_EX *l = Hw->PendingLaunch;
+    u64 vaCode = GCL_USER_VA_BASE + 0ULL * GCL_PG;
+    u64 vaCb   = GCL_USER_VA_BASE + 1ULL * GCL_PG;
+    u64 vaQmd  = GCL_USER_VA_BASE + 2ULL * GCL_PG;
+    u64 vaPush = GCL_USER_VA_BASE + 3ULL * GCL_PG;
+    u64 vaSem  = GCL_USER_VA_BASE + 4ULL * GCL_PG;
+    u32 *cb = (u32 *)Hw->KernelCbBuf.Cpu;
+    u32 *qmd = (u32 *)Hw->KernelQmdBuf.Cpu;
+    u32 *push = (u32 *)Hw->KernelPushBuf.Cpu;
+    volatile u32 *sem = (volatile u32 *)Hw->KernelSemBuf.Cpu;
+    u64 *ring = (u64 *)(Hw->ImageBuf.Cpu + 5U * GCL_PG);
+    u32 regs = (l->regs < 16U) ? 16U : l->regs;
+    u32 tag = ++Hw->NextTag;
+    u32 nextPut;
+    u64 paUserd = Hw->ApAddr[1];
+    u32 selUserd = (u32)((paUserd & ~(u64)(1048576ULL - 1ULL)) >> 16);
+    u32 offUserd = GCL_APERTURE + (u32)(paUserd & (1048576ULL - 1ULL));
+    u64 deadline;
+    LARGE_INTEGER freq;
+
+    if (!tag) tag = ++Hw->NextTag;
+    if (!Hw->PendingCode || Hw->PendingCodeBytes == 0 || Hw->PendingCodeBytes > GCL_PG) {
+        return -22;
+    }
+
+    RtlZeroMemory(Hw->KernelCodeBuf.Cpu, GCL_PG);
+    RtlCopyMemory(Hw->KernelCodeBuf.Cpu, Hw->PendingCode, Hw->PendingCodeBytes);
+
+    RtlZeroMemory(cb, 0x180 + 512);
+    cb[0] = l->block[0] ? l->block[0] : 1U;
+    cb[1] = l->block[1] ? l->block[1] : 1U;
+    cb[2] = l->block[2] ? l->block[2] : 1U;
+    cb[3] = l->grid[0] ? l->grid[0] : 1U;
+    cb[4] = l->grid[1] ? l->grid[1] : 1U;
+    cb[5] = l->grid[2] ? l->grid[2] : 1U;
+    cb[6] = 0xfe000000U;
+    cb[8] = 0xff000000U;
+    if (l->param_bytes && l->param_bytes <= sizeof(l->params)) {
+        RtlCopyMemory((PUCHAR)cb + 0x160, l->params, l->param_bytes);
+    }
+
+    RtlZeroMemory(qmd, 64 * sizeof(u32));
+    qmd[4] = 1U << 6;
+    qmd[5] = 0x3fU << 26;
+    qmd[11] = (1U << 16) | (1U << 26);
+    qmd[12] = cb[3];
+    qmd[13] = cb[4];
+    qmd[14] = cb[5];
+    qmd[17] = (1U << 18) | (26U << 25);
+    qmd[18] = (3U << 4) | (cb[0] << 16);
+    qmd[19] = cb[1] | (cb[2] << 16);
+    qmd[20] = 1U | (regs << 8) | (1U << 17);
+    qmd[24] = (u32)vaSem;
+    qmd[25] = (u32)(vaSem >> 32) | (1U << 19) | (1U << 23) | (1U << 30);
+    qmd[26] = tag;
+    qmd[32] = (u32)vaCb;
+    qmd[33] = (u32)(vaCb >> 32) | (1U << 18) | (((0x180U + 256U) / 16U) << 19);
+    qmd[48] = (u32)vaCode;
+    qmd[49] = (u32)(vaCode >> 32);
+    qmd[51] = 0x86U << 24;
+
+    push[0]  = (1U << 29) | (1U << 16) | (1U << 13) | (0x000U >> 2);
+    push[1]  = 0xc7c0U;
+    push[2]  = (1U << 29) | (2U << 16) | (1U << 13) | (0x2a0U >> 2);
+    push[3]  = 0U;
+    push[4]  = 0xfe000000U;
+    push[5]  = (1U << 29) | (2U << 16) | (1U << 13) | (0x7b0U >> 2);
+    push[6]  = 0U;
+    push[7]  = 0xff000000U;
+    push[8]  = (1U << 29) | (1U << 16) | (1U << 13) | (0x2b4U >> 2);
+    push[9]  = (u32)(vaQmd >> 8);
+    push[10] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2c0U >> 2);
+    push[11] = 3U;
+
+    *sem = 0;
+    KeMemoryBarrier();
+
+    ring[Hw->Put] = vaPush | (12ULL << 42);
+    nextPut = (Hw->Put + 1U) % 512U;
+    KeMemoryBarrier();
+
+    MmioW32(Hw, GCL_WINDOW, selUserd);
+    if (MmioR32(Hw, GCL_WINDOW) != selUserd) return -5;
+    MmioW32(Hw, offUserd + GCL_GP_PUT, nextPut);
+    if (GclPraminFlush(Hw) != 0) return -5;
+    Hw->Put = nextPut;
+    KeMemoryBarrier();
+    MmioW32(Hw, GCL_DOORBELL, Hw->Runlist << 16);
+
+    KeQueryPerformanceCounter(&freq);
+    deadline = (u64)KeQueryPerformanceCounter(NULL).QuadPart + (u64)(freq.QuadPart * 3LL);
+    while (*sem != tag) {
+        if ((u64)KeQueryPerformanceCounter(NULL).QuadPart >= deadline) {
+            MmioW32(Hw, GCL_WINDOW, selUserd);
+            Hw->PendingSemVal = ((u64)MmioR32(Hw, offUserd + GCL_GP_GET) << 32) | *sem;
+            return -110;
+        }
+        YieldProcessor();
+    }
+    Hw->PendingSemVal = *sem;
+    return 0;
+}
+
+/* ===== 23 C callbacks for gcl_policy.obj ===== */
+
+u32 GclWinEngineRead(void *p, u32 reg)
+{
+    GCL_HW_CTX *Hw = (GCL_HW_CTX *)p;
+    if (Hw->Bad || (reg & 3U)) return 0xFFFFFFFFu;
+    if (reg == 0xffef1454U) {
+        Hw->Reads++;
+        return MmioR32(Hw, 0x1454U);
+    }
+    Hw->Reads++;
+    return MmioR32(Hw, 0x110000U + reg);
+}
+
+void GclWinEngineWrite(void *p, u32 reg, u32 value)
+{
+    GCL_HW_CTX *Hw = (GCL_HW_CTX *)p;
+    if (Hw->Bad) return;
+    Hw->Writes++;
+    MmioW32(Hw, 0x110000U + reg, value);
+}
+
+int GclWinEngineMaster(void *p, UCHAR on)
+{
+    GCL_HW_CTX *Hw = (GCL_HW_CTX *)p;
+    USHORT cmd = 0;
+    ULONG rw;
+
+    if (!Hw->HasBusIf) return -5;
+    if (on) {
+        KeMemoryBarrier();
+        Hw->Master = TRUE;
+    }
+    rw = Hw->BusIf.GetBusData(Hw->BusIf.Context, PCI_WHICHSPACE_CONFIG, &cmd, 4, sizeof(cmd));
+    if (rw != sizeof(cmd) || cmd == 0xFFFFU) return -5;
+    if (on) cmd |= 0x0004U;
+    else    cmd &= (USHORT)~0x0004U;
+    rw = Hw->BusIf.SetBusData(Hw->BusIf.Context, PCI_WHICHSPACE_CONFIG, &cmd, 4, sizeof(cmd));
+    if (rw != sizeof(cmd)) return -5;
+    if (!on) {
+        Hw->Master = FALSE;
+        KeStallExecutionProcessor(50);
+    }
+    return 0;
+}
+
+u64 GclWinEngineTime(void)
+{
+    LARGE_INTEGER freq, cnt;
+    u64 q, f;
+    cnt = KeQueryPerformanceCounter(&freq);
+    q = (u64)cnt.QuadPart;
+    f = (u64)freq.QuadPart;
+    return (q / f) * 1000000ULL + ((q % f) * 1000000ULL) / f;
+}
+
+void GclWinEngineWait(u32 us)
+{
+    if (us <= 2000) {
+        KeStallExecutionProcessor(us);
+    } else {
+        LARGE_INTEGER dt;
+        dt.QuadPart = -10LL * (LONGLONG)us;
+        KeDelayExecutionThread(KernelMode, FALSE, &dt);
+    }
+}
+
+int GclWinLivePlatform(void *p, u64 *out)
+{
+    GCL_HW_CTX *Hw = (GCL_HW_CTX *)p;
+    if (!out) return -19;
+    RtlCopyMemory(out, Hw->Args, sizeof(Hw->Args));
+    return 0;
+}
+
+int GclWinLiveLaunch(void *p, u32 lo, u32 hi)
+{
+    GCL_HW_CTX *Hw = (GCL_HW_CTX *)p;
+    u64 metadata = ((u64)hi << 32) | lo;
+    if (metadata != Hw->Dma[3] || Hw->Bad || Hw->Master) return -5;
+    Hw->Launched = TRUE;
+    KeMemoryBarrier();
+    return gcl_ga102_booter(Hw, Hw->Boot0, Hw->Meta, (const u32 (*)[8])Hw->Desc, Hw->Dma, 1, Hw->StartStats);
+}
+
+void GclWinLiveSync(void *p, u32 op)
+{
+    GCL_HW_CTX *Hw = (GCL_HW_CTX *)p;
+    if (op == 2) {
+        KeMemoryBarrier();
+        MmioW32(Hw, 0x110c00U, 0);
+        Hw->Writes++;
+    } else {
+        KeMemoryBarrier();
+    }
+}
+
+void GclWinSeqTrace(void *p, u32 index, u32 op, u32 addr)
+{
+    GCL_HW_CTX *Hw = (GCL_HW_CTX *)p;
+    if (!index) { Hw->SeqRuns++; Hw->SeqT0 = GclWinEngineTime(); }
+    Hw->SeqT1 = GclWinEngineTime();
+    Hw->SeqOp = op;
+    Hw->SeqAddr = addr;
+    Hw->SeqCount = index + 1;
+}
+
+int GclWinSeqCore(void *p, u32 op)
+{
+    GCL_HW_CTX *Hw = (GCL_HW_CTX *)p;
+    int rc;
+    if (op < 5 || op > 8) return -1;
+    rc = gcl_ga102_seq_core(Hw, op, Hw->Boot0, Hw->Dma[6], (u32)Hw->Dma[7]);
+    if (rc != 0) {
+        Hw->SeqDiag[0] = MmioR32(Hw, 0x840100U); /* SEC2 CPUCTL */
+        Hw->SeqDiag[1] = MmioR32(Hw, 0x840040U); /* SEC2 MBOX0 */
+        Hw->SeqDiag[2] = MmioR32(Hw, 0x111388U); /* GSP RISCV */
+        Hw->SeqDiag[3] = MmioR32(Hw, 0x110040U); /* GSP MBOX0 */
+    }
+    return rc;
+}
+
+u32 GclWinSeqReg(void *p, u32 addr)
+{
+    GCL_HW_CTX *Hw = (GCL_HW_CTX *)p;
+    if (addr != 0x110040U && addr != 0x110118U) return 0xFFFFFFFFu;
+    return GclWinEngineRead(Hw, addr - 0x110000U);
+}
+
+int GclWinSeqPut(void *p, u32 addr, u32 value)
+{
+    GCL_HW_CTX *Hw = (GCL_HW_CTX *)p;
+    GclWinEngineWrite(Hw, addr - 0x110000U, value);
+    return Hw->Bad ? -5 : 0;
+}
+
+int GclWinVmRoot(void *p, u64 *out)
+{
+    GCL_HW_CTX *Hw = (GCL_HW_CTX *)p;
+    if (!out) return -1;
+    out[0] = Hw->ImageBuf.Pa;
+    out[1] = 4ULL;
+    out[2] = GCL_GR_STEP - 6U;
+    KeMemoryBarrier();
+    return 0;
+}
+
+void GclWinVmRecord(void *p, const u32 *words)
+{
+    GCL_HW_CTX *Hw = (GCL_HW_CTX *)p;
+    if (words) RtlCopyMemory(Hw->VmWords, words, sizeof(Hw->VmWords));
+}
+
+int GclWinPraminOpen(void *p, u64 a, u64 b, u32 write, u32 methods)
+{
+    GCL_HW_CTX *Hw = (GCL_HW_CTX *)p;
+    UNREFERENCED_PARAMETER(write);
+    UNREFERENCED_PARAMETER(methods);
+    Hw->ApSaved = MmioR32(Hw, GCL_WINDOW);
+    if (!GclPraminValid(Hw->ApSaved)) return -19;
+    Hw->ApCurWin = Hw->ApSaved;
+    Hw->ApAddr[0] = a;
+    Hw->ApAddr[1] = b;
+    Hw->ApUsed = TRUE;
+    Hw->ApActive = TRUE;
+    return 0;
+}
+
+int GclWinPraminIo(void *p, u32 op, u32 slot, u8 *buf)
+{
+    GCL_HW_CTX *Hw = (GCL_HW_CTX *)p;
+    u64 pa;
+    u32 sel, off, i;
+
+    if (!Hw->ApActive || op > 3 || slot > 2) return -1;
+    if (op == 3) {
+        Hw->ApActive = FALSE;
+        MmioW32(Hw, GCL_WINDOW, Hw->ApSaved);
+        Hw->ApClosed = (MmioR32(Hw, GCL_WINDOW) == Hw->ApSaved);
+        return Hw->ApClosed ? 0 : -5;
+    }
+    if (op == 2) return GclPraminFlush(Hw);
+    pa = Hw->ApAddr[slot];
+    sel = (u32)((pa & ~(u64)(1048576ULL - 1ULL)) >> 16);
+    off = GCL_APERTURE + (u32)(pa & (1048576ULL - 1ULL));
+    MmioW32(Hw, GCL_WINDOW, sel);
+    Hw->ApCurWin = sel;
+    if (MmioR32(Hw, GCL_WINDOW) != sel) return -5;
+    for (i = 0; i < GCL_PG; i += 4U) {
+        if (op) MmioW32(Hw, off + i, *(const u32 *)(buf + i));
+        else    *(u32 *)(buf + i) = MmioR32(Hw, off + i);
+    }
+    return 0;
+}
+
+int GclWinGrPrepare(void *p, u64 pa, u64 bytes, const u32 *sizes, u32 mapped)
+{
+    GCL_HW_CTX *Hw = (GCL_HW_CTX *)p;
+    int rc;
+    Hw->GrPa = pa;
+    Hw->GrBytes = bytes;
+    Hw->GrMapped = mapped;
+    RtlCopyMemory(Hw->GrSizes, sizes, sizeof(Hw->GrSizes));
+    rc = gcl_gr_tables(Hw->GrBuf.Cpu, GCL_GR_TABLES, Hw->GrBuf.Pa, pa, sizes, 1);
+    if (rc == 0) Hw->GrSealed = TRUE;
+    return rc;
+}
+
+static int GclGrVram(_In_ GCL_HW_CTX *Hw, _In_ BOOLEAN Restore)
+{
+    u32 orig = MmioR32(Hw, GCL_WINDOW), sel;
+    size_t off, chunk;
+
+    if (!Hw->GrSealed || !Hw->GrBytes) return -5;
+    if (!Restore && !Hw->GrSaved) {
+        Hw->GrSaved = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)(Hw->GrBytes + 4 * GCL_PG + GCL_GR_GOLD), 'rGlG');
+        if (!Hw->GrSaved) return -12;
+    }
+    for (off = 0; off < (size_t)Hw->GrBytes; off += chunk) {
+        u64 pa = Hw->GrPa + off;
+        u32 within = (u32)(pa & (1048576ULL - 1ULL));
+        u32 i;
+        chunk = (size_t)(1048576ULL - within);
+        if (chunk > (size_t)Hw->GrBytes - off) chunk = (size_t)Hw->GrBytes - off;
+        sel = (u32)((pa - within) >> 16);
+        MmioW32(Hw, GCL_WINDOW, sel);
+        if (MmioR32(Hw, GCL_WINDOW) != sel) return -5;
+        for (i = 0; i < (u32)chunk; i += 4U) {
+            if (!Restore) *(u32 *)(Hw->GrSaved + off + i) = MmioR32(Hw, GCL_APERTURE + within + i);
+            else          MmioW32(Hw, GCL_APERTURE + within + i, *(const u32 *)(Hw->GrSaved + off + i));
+        }
+        if (Restore && GclPraminFlush(Hw) != 0) return -5;
+    }
+    if (!Restore) {
+        Hw->GrBacked = TRUE;
+        for (off = 0; off < (size_t)Hw->GrBytes; off += chunk) {
+            u64 pa = Hw->GrPa + off;
+            u32 within = (u32)(pa & (1048576ULL - 1ULL));
+            u32 i;
+            chunk = (size_t)(1048576ULL - within);
+            if (chunk > (size_t)Hw->GrBytes - off) chunk = (size_t)Hw->GrBytes - off;
+            sel = (u32)((pa - within) >> 16);
+            MmioW32(Hw, GCL_WINDOW, sel);
+            for (i = 0; i < (u32)chunk; i += 4U) MmioW32(Hw, GCL_APERTURE + within + i, 0);
+            if (GclPraminFlush(Hw) != 0) return -5;
+        }
+    } else {
+        Hw->GrRestored = TRUE;
+    }
+    MmioW32(Hw, GCL_WINDOW, orig);
+    return 0;
+}
+
+static int GclGrBootstrap(_In_ GCL_HW_CTX *Hw, _In_ BOOLEAN Restore)
+{
+    PUCHAR saved = Hw->GrSaved + Hw->GrBytes;
+    u32 i, j;
+
+    if (!Restore) {
+        u64 pd = Hw->GrPa + Hw->GrBytes - GCL_GR_GOLD;
+        PUCHAR staging = saved + 4 * GCL_PG;
+        if (gcl_gr_pdb((u64 *)staging, GCL_GR_GOLD, pd, Hw->GrPa, Hw->GrSizes) != 0) return -22;
+        for (i = 0; i < GCL_GR_GOLD / GCL_PG; i++) {
+            u64 pa = pd + (u64)i * GCL_PG;
+            u32 sel = (u32)((pa & ~(u64)(1048576ULL - 1ULL)) >> 16);
+            u32 off = GCL_APERTURE + (u32)(pa & (1048576ULL - 1ULL));
+            MmioW32(Hw, GCL_WINDOW, sel);
+            for (j = 0; j < GCL_PG; j += 4U) {
+                MmioW32(Hw, off + j, *(const u32 *)(staging + (size_t)i * GCL_PG + j));
+            }
+            if (GclPraminFlush(Hw) != 0) return -5;
+        }
+    }
+    for (i = 0; i < 2; i++) {
+        u64 pa = Hw->ApAddr[i];
+        u32 sel = (u32)((pa & ~(u64)(1048576ULL - 1ULL)) >> 16);
+        u32 off = GCL_APERTURE + (u32)(pa & (1048576ULL - 1ULL));
+        MmioW32(Hw, GCL_WINDOW, sel);
+        for (j = 0; j < GCL_PG; j += 4U) {
+            if (Restore) MmioW32(Hw, off + j, *(const u32 *)(saved + (size_t)i * GCL_PG + j));
+            else         *(u32 *)(saved + (size_t)i * GCL_PG + j) = MmioR32(Hw, off + j);
+        }
+        if (Restore && GclPraminFlush(Hw) != 0) return -5;
+        if (!Restore) {
+            for (j = 0; j < GCL_PG; j += 4U) MmioW32(Hw, off + j, 0);
+            if (GclPraminFlush(Hw) != 0) return -5;
+        }
+    }
+    MmioW32(Hw, GCL_WINDOW, Hw->ApSaved);
+    return 0;
+}
+
+int GclWinGrRestore(void *p) { return GclGrVram((GCL_HW_CTX *)p, TRUE); }
+int GclWinCeData(void *p, u64 pa, u32 pg) { UNREFERENCED_PARAMETER(p); UNREFERENCED_PARAMETER(pa); UNREFERENCED_PARAMETER(pg); return 0; }
+int GclWinCeRun(void *p, u32 rl, u32 j, u32 d) { UNREFERENCED_PARAMETER(p); UNREFERENCED_PARAMETER(rl); UNREFERENCED_PARAMETER(j); UNREFERENCED_PARAMETER(d); return 0; }
+int GclWinCeRestore(void *p) { UNREFERENCED_PARAMETER(p); return 0; }
+
+int GclWinCeReady(void *p, u64 *method)
+{
+    GCL_HW_CTX *Hw = (GCL_HW_CTX *)p;
+    int rc;
+    if (!method || !Hw->MethodBuf.Pa) return -22;
+    rc = GclGrVram(Hw, FALSE);
+    if (rc == 0) rc = GclGrBootstrap(Hw, FALSE);
+    if (rc == 0) {
+        KeMemoryBarrier();
+        *method = Hw->MethodBuf.Pa;
+    }
+    return rc;
+}
+
+int GclWinGrEvent(void *p, u32 phase, u32 runlist)
+{
+    GCL_HW_CTX *Hw = (GCL_HW_CTX *)p;
+    if (phase == 5) {
+        Hw->GrFreed = 1;
+        return GclGrBootstrap(Hw, TRUE);
+    }
+    if (phase == 10) {
+        PVOID events[2] = { &Hw->WorkEvent, &Hw->StopEvent };
+        int rc;
+
+        Hw->GrEnabled = TRUE;
+        Hw->Runlist = runlist;
+        rc = GclInstallUserVaspace(Hw);
+        if (rc != 0) return rc;
+
+        Hw->HwReady = TRUE;
+        KeSetEvent(&Hw->ReadyEvent, IO_NO_INCREMENT, FALSE);
+
+        for (;;) {
+            NTSTATUS wst = KeWaitForMultipleObjects(2, events, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
+            if (wst == STATUS_WAIT_1 || Hw->StopRequested) {
+                Hw->HwReady = FALSE;
+                break;
+            }
+            if (Hw->HasPendingWork) {
+                Hw->PendingRc = GclExecutePendingKernel(Hw);
+                Hw->HasPendingWork = FALSE;
+                KeSetEvent(&Hw->DoneEvent, IO_NO_INCREMENT, FALSE);
+            }
+        }
+        return 0;
+    }
+    if (phase == 13) {
+        Hw->GrDisabled = TRUE;
+        Hw->GrFreed = 2;
+        return 0;
+    }
+    return -5;
+}
+
+/* ===== Worker thread: full GA102 FWSEC -> Booter -> GSP -> GR boot ===== */
+
+static VOID GclHwWorkerThread(_In_ PVOID Context)
+{
+    GCL_HW_CTX *Hw = (GCL_HW_CTX *)Context;
+    u64 bounds[2] = {0, 0};
+    u32 mb, fuse, vga = 0;
+    u32 i;
+    int rc = -19;
+    size_t off;
+    u32 rxPage = 0, chunkIdx;
+    u32 action = 4;
+
+    Hw->Boot0 = MmioR32(Hw, 0x0);
+    GclPciFlr(Hw);
+    mb = MmioR32(Hw, 0x1183a4U);
+    fuse = MmioR32(Hw, 0x820c04U);
+    if (!(fuse & 1U)) vga = MmioR32(Hw, 0x625f04U);
+    if (!gcl_ga102_bounds(mb, fuse, vga, bounds)) goto fail;
+
+    Hw->Bios = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, 1048576ULL, 'sBoG');
+    if (!Hw->Bios) goto fail;
+    for (i = 0; i < 1048576U / 4U; i++) {
+        ((u32 *)Hw->Bios)[i] = MmioR32(Hw, 0x300000U + i * 4U);
+    }
+
+    if (!GclLoadFile(L"\\??\\E:\\gpu-compute-lab\\win\\gcl_kmdf\\fw\\gsp-535.113.01.bin", &Hw->FwGsp, &Hw->FwGspLen)) goto fail;
+    if (!GclLoadFile(L"\\??\\E:\\gpu-compute-lab\\win\\gcl_kmdf\\fw\\bootloader-535.113.01.bin", &Hw->FwLoader, &Hw->FwLoaderLen)) goto fail;
+    if (!GclLoadFile(L"\\??\\E:\\gpu-compute-lab\\win\\gcl_kmdf\\fw\\booter_load-535.113.01.bin", &Hw->FwBooter[0], &Hw->FwBooterLen[0])) goto fail;
+    if (!GclLoadFile(L"\\??\\E:\\gpu-compute-lab\\win\\gcl_kmdf\\fw\\booter_unload-535.113.01.bin", &Hw->FwBooter[1], &Hw->FwBooterLen[1])) goto fail;
+
+    Hw->BootStage = 1;
+    rc = gcl_ga102_rom(Hw->Bios, 1048576ULL, 0x220410deU, Hw->RomInfo);
+    if (rc != 0) goto fail;
+    Hw->BootStage = 2;
+    rc = gcl_fwsec_info(Hw->Bios, 1048576ULL, 0x220410deU, Hw->Meta);
+    if (rc != 0) goto fail;
+    Hw->Sec2Rev = MmioR32(Hw, 0x824148U);
+    Hw->FwsecRev = MmioR32(Hw, Hw->Meta[0]);
+
+    Hw->WprReq = (GCL_WPR_REQUEST *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(GCL_WPR_REQUEST), 'wRpW');
+    Hw->RxWs = (GCL_RADIX_WORKSPACE *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(GCL_RADIX_WORKSPACE), 'wRxG');
+    Hw->Sec2[0] = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, 58880, 's2G0');
+    Hw->Sec2[1] = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, 38656, 's2G1');
+    Hw->FwPairLen = (SIZE_T)Hw->Meta[10] * 2U;
+    Hw->FwPair = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, Hw->FwPairLen, 'wFpG');
+    Hw->WorkCpu = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, GCL_LIVE_WORK, 'wLkG');
+    Hw->LeafCpu = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, GCL_PG, 'fLkG');
+    Hw->TmpCpu = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, GCL_TEMP_LEN, 'tMpG');
+    if (!Hw->WprReq || !Hw->RxWs || !Hw->Sec2[0] || !Hw->Sec2[1] || !Hw->FwPair ||
+        !Hw->WorkCpu || !Hw->LeafCpu || !Hw->TmpCpu) goto fail;
+
+    Hw->BootStage = 3;
+    rc = gcl_ga102_sec2_prepare(1, Hw->FwBooter[0], Hw->FwBooterLen[0], Hw->Sec2Rev, Hw->Sec2[0], 58880, Hw->Desc[0]);
+    if (rc != 0) goto fail;
+    Hw->BootStage = 4;
+    rc = gcl_ga102_sec2_prepare(2, Hw->FwBooter[1], Hw->FwBooterLen[1], Hw->Sec2Rev, Hw->Sec2[1], 38656, Hw->Desc[1]);
+    if (rc != 0) goto fail;
+
+    Hw->Mask = (1ULL << 40) - 1ULL;
+    if (!GclAllocDma(Hw, GCL_LIB_LEN, &Hw->LibBuf)) goto fail;
+    if (!GclAllocDma(Hw, GCL_BOOT_LEN, &Hw->BootBuf)) goto fail;
+    if (!GclAllocDma(Hw, GCL_PG, &Hw->FlushBuf)) goto fail;
+    if (!GclAllocDma(Hw, Hw->Meta[10], &Hw->FrtsBuf)) goto fail;
+    if (!GclAllocDma(Hw, GCL_PG, &Hw->RootBuf)) goto fail;
+    if (!GclAllocDma(Hw, GCL_GR_IMAGE, &Hw->ImageBuf)) goto fail;
+    if (!GclAllocDma(Hw, GCL_GR_TABLES, &Hw->GrBuf)) goto fail;
+    if (!GclAllocDma(Hw, GCL_PG, &Hw->ChannelBuf)) goto fail;
+    if (!GclAllocDma(Hw, 65536ULL, &Hw->MethodBuf)) goto fail;
+    if (!GclAllocDma(Hw, 58880, &Hw->CopyBuf[0])) goto fail;
+    if (!GclAllocDma(Hw, 38656, &Hw->CopyBuf[1])) goto fail;
+    if (!GclAllocDma(Hw, Hw->Meta[10], &Hw->CopyBuf[2])) goto fail;
+    if (!GclAllocDma(Hw, GCL_PG, &Hw->KernelCodeBuf)) goto fail;
+    if (!GclAllocDma(Hw, GCL_PG, &Hw->KernelCbBuf)) goto fail;
+    if (!GclAllocDma(Hw, GCL_PG, &Hw->KernelQmdBuf)) goto fail;
+    if (!GclAllocDma(Hw, GCL_PG, &Hw->KernelPushBuf)) goto fail;
+    if (!GclAllocDma(Hw, GCL_PG, &Hw->KernelSemBuf)) goto fail;
+    for (i = 0; i < GCL_USER_PT_COUNT; i++) {
+        if (!GclAllocDma(Hw, GCL_PG, &Hw->UserPts[i])) goto fail;
+    }
+
+    /* 37 x 1 MiB DMA chunks = 9472 x 4 KiB pages (>= GCL_RX_TOTAL = 9309) */
+    for (chunkIdx = 0; chunkIdx < 37U && rxPage < GCL_RX_TOTAL; chunkIdx++) {
+        u32 p;
+        if (!GclAllocDma(Hw, 1048576ULL, &Hw->RxChunks[chunkIdx])) goto fail;
+        Hw->RxChunkCount++;
+        for (p = 0; p < 256U && rxPage < GCL_RX_TOTAL; p++) {
+            Hw->RxWs->Dma[rxPage++] = Hw->RxChunks[chunkIdx].Pa + (u64)p * GCL_PG;
+        }
+    }
+
+    Hw->BootStage = 6;
+    off = gcl_ga10x_radix(Hw->FwGsp, Hw->FwGspLen, Hw->RxWs, sizeof(*Hw->RxWs), Hw->Mask);
+    if (!off) { rc = -22; goto fail; }
+
+    Hw->WprReq->Fb = bounds[0];
+    Hw->WprReq->VgaStart = bounds[1];
+    Hw->WprReq->Staging = Hw->BootBuf.Pa;
+    Hw->WprReq->Mask = Hw->Mask;
+    Hw->BootStage = 7;
+    Hw->First = gcl_ga10x_wpr(Hw->RxWs, Hw->WprReq, Hw->FwLoader, Hw->FwLoaderLen);
+    if (!Hw->First || Hw->First >= Hw->WprReq->VgaStart) { rc = -34; goto fail; }
+
+    Hw->BootStage = 8;
+    rc = gcl_fwsec_plan(Hw->RomInfo, Hw->WprReq->Metadata, Hw->FwsecPlan, 1);
+    if (rc != 0) goto fail;
+    Hw->BootStage = 5;
+    rc = gcl_fwsec_images(Hw->Bios, 1048576ULL, 0x220410deU, Hw->WprReq->Metadata, Hw->FwsecRev, Hw->FwPair, Hw->FwPairLen, Hw->Meta, 1);
+    if (rc != 0) goto fail;
+
+    /* Populate RX_TABLES + RX_IMAGE DMA pages */
+    rxPage = 0;
+    for (chunkIdx = 0; chunkIdx < Hw->RxChunkCount && rxPage < GCL_RX_TOTAL; chunkIdx++) {
+        u32 p;
+        for (p = 0; p < 256U && rxPage < GCL_RX_TOTAL; p++) {
+            PUCHAR dst = Hw->RxChunks[chunkIdx].Cpu + (size_t)p * GCL_PG;
+            if (rxPage < GCL_RX_TABLES) {
+                RtlCopyMemory(dst, Hw->RxWs->Tables[rxPage], GCL_PG);
+            } else {
+                RtlCopyMemory(dst, Hw->FwGsp + off + (size_t)(rxPage - GCL_RX_TABLES) * GCL_PG, GCL_PG);
+            }
+            rxPage++;
+        }
+    }
+
+    RtlCopyMemory(Hw->BootBuf.Cpu, Hw->FwLoader + 108, 5 * GCL_PG);
+    RtlCopyMemory(Hw->BootBuf.Cpu + 5 * GCL_PG, Hw->FwGsp + Hw->RxWs->Signature, GCL_PG);
+    RtlCopyMemory(Hw->BootBuf.Cpu + 6 * GCL_PG, Hw->WprReq->Metadata, GCL_PG);
+
+    Hw->Params[0] = Hw->Bar0Pa;
+    Hw->Params[1] = Hw->Bar1Pa;
+    Hw->Params[2] = Hw->Bar3Pa;
+    Hw->Params[3] = Hw->PciBdf;
+    Hw->Params[4] = 0x00007ffffffff000ULL;
+
+    Hw->BootStage = 9;
+    rc = gcl_gsp_init(Hw->LibBuf.Cpu, GCL_LIB_LEN, Hw->LibBuf.Pa, Hw->Mask);
+    if (rc != 0) goto fail;
+    Hw->BootStage = 10;
+    rc = gcl_gsp_host_prefix(Hw->LibBuf.Cpu, GCL_LIB_LEN, Hw->LibBuf.Pa, Hw->Mask,
+                             Hw->Params, Hw->TmpCpu, GCL_TEMP_LEN, Hw->WprReq->Fb, Hw->First, 1);
+    if (rc != 0) goto fail;
+
+    RtlCopyMemory(Hw->FrtsBuf.Cpu, Hw->FwPair, Hw->Meta[10]);
+    RtlCopyMemory(Hw->CopyBuf[0].Cpu, Hw->Sec2[0], 58880);
+    RtlCopyMemory(Hw->CopyBuf[1].Cpu, Hw->Sec2[1], 38656);
+    RtlCopyMemory(Hw->CopyBuf[2].Cpu, Hw->FwPair + Hw->Meta[10], Hw->Meta[10]);
+
+    Hw->Dma[0] = Hw->CopyBuf[0].Pa;
+    Hw->Dma[1] = Hw->CopyBuf[1].Pa;
+    Hw->Dma[2] = Hw->CopyBuf[2].Pa;
+    Hw->Dma[3] = Hw->BootBuf.Pa + 6ULL * GCL_PG;
+    Hw->Dma[4] = Hw->WprReq->Metadata[14];
+    Hw->Dma[5] = Hw->WprReq->Metadata[21];
+    Hw->Dma[6] = Hw->LibBuf.Pa;
+    Hw->Dma[7] = *(const u32 *)(Hw->FwLoader + 52);
+
+    RtlCopyMemory(Hw->Args, Hw->Params, sizeof(Hw->Params));
+    Hw->Args[5] = Hw->WprReq->Fb;
+    Hw->Args[6] = Hw->First;
+    Hw->Args[7] = Hw->LibBuf.Pa;
+    Hw->Args[8] = Hw->Mask;
+    Hw->Args[9] = Hw->Dma[3];
+    Hw->Args[10] = 1ULL;
+    Hw->Tag = 0x12345678U;
+
+    /* Bind PFB sysmem flush page */
+    Hw->Installed = TRUE;
+    MmioW32(Hw, GCL_FLUSH_HI, (u32)(Hw->FlushBuf.Pa >> 40));
+    MmioW32(Hw, GCL_FLUSH_LO, (u32)(Hw->FlushBuf.Pa >> 8));
+    KeMemoryBarrier();
+
+    /* Step 1: FWSEC -> WPR2 */
+    Hw->BootStage = 11;
+    {
+        u32 fstats[16] = {0};
+        rc = gcl_ga102_falcon(Hw, Hw->Boot0, Hw->Meta, Hw->FrtsBuf.Pa, 3U, fstats);
+        RtlCopyMemory(Hw->StartStats, fstats, sizeof(fstats));
+    }
+    if (Hw->Master) GclWinEngineMaster(Hw, FALSE);
+    if (rc != 0) goto fail;
+
+    /* Step 2: GSP-RM live boot + GR channel + work loop inside GclWinGrEvent(10) */
+    RtlZeroMemory(Hw->StartStats, sizeof(Hw->StartStats));
+    Hw->BootStage = 12;
+    rc = gcl_gsp_live(Hw, Hw->LibBuf.Cpu, GCL_LIB_LEN, Hw->Args, Hw->WorkCpu, GCL_LIVE_WORK, Hw->Rpc);
+    Hw->SeqDiag[0] = MmioR32(Hw, 0x110040U);
+    Hw->SeqDiag[1] = MmioR32(Hw, 0x110044U);
+    Hw->SeqDiag[2] = MmioR32(Hw, 0x111388U);
+    Hw->SeqDiag[3] = MmioR32(Hw, 0x110100U);
+    if (Hw->Launched) {
+        action = (rc != 0) ? ((Hw->Rpc[4] && Hw->Rpc[2]) ? 5U : 3U) : 2U;
+    }
+    gcl_ga102_booter(Hw, Hw->Boot0, Hw->Meta, (const u32 (*)[8])Hw->Desc, Hw->Dma, action, Hw->StopStats);
+    if (Hw->Master) GclWinEngineMaster(Hw, FALSE);
+    if (MmioR32(Hw, 0x1fa828U) != 0) GclPciFlr(Hw);
+
+    Hw->LastRc = rc;
+    KeSetEvent(&Hw->ReadyEvent, IO_NO_INCREMENT, FALSE);
+    PsTerminateSystemThread(STATUS_SUCCESS);
+    return;
+
+fail:
+    if (Hw->Master) GclWinEngineMaster(Hw, FALSE);
+    if (Hw->Bar0 && MmioR32(Hw, 0x1fa828U) != 0) GclPciFlr(Hw);
+    Hw->LastRc = rc;
+    Hw->HwFailed = TRUE;
+    KeSetEvent(&Hw->ReadyEvent, IO_NO_INCREMENT, FALSE);
+    PsTerminateSystemThread(STATUS_UNSUCCESSFUL);
+}
+
+NTSTATUS GclHwStart(_Inout_ GCL_HW_CTX *Hw)
+{
+    HANDLE th = NULL;
+    NTSTATUS st;
+
+    if (Hw->BootStarted) return STATUS_SUCCESS;
+    Hw->BootStarted = TRUE;
+    KeInitializeEvent(&Hw->ReadyEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&Hw->WorkEvent, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&Hw->DoneEvent, SynchronizationEvent, FALSE);
+    KeInitializeEvent(&Hw->StopEvent, NotificationEvent, FALSE);
+    ExInitializeFastMutex(&Hw->SubmitLock);
+
+    st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, GclHwWorkerThread, Hw);
+    if (!NT_SUCCESS(st)) {
+        Hw->BootStarted = FALSE;
+        return st;
+    }
+    ObReferenceObjectByHandle(th, THREAD_ALL_ACCESS, NULL, KernelMode, (PVOID *)&Hw->WorkerThread, NULL);
+    ZwClose(th);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS GclHwWaitReady(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG TimeoutMs)
+{
+    LARGE_INTEGER to;
+    NTSTATUS st;
+    if (!Hw->BootStarted) {
+        st = GclHwStart(Hw);
+        if (!NT_SUCCESS(st)) return st;
+    }
+    to.QuadPart = -10000LL * (LONGLONG)TimeoutMs;
+    st = KeWaitForSingleObject(&Hw->ReadyEvent, Executive, KernelMode, FALSE, &to);
+    if (st == STATUS_TIMEOUT) return STATUS_IO_TIMEOUT;
+    return Hw->HwReady ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
+
+NTSTATUS GclHwMapPages(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_reads_(PageCount) const ULONGLONG *PagePas,
+    _In_ ULONG PageCount,
+    _Out_ ULONGLONG *GpuVaOut)
+{
+    ULONG startPage, i;
+    ExAcquireFastMutex(&Hw->SubmitLock);
+    startPage = Hw->NextUserPage;
+    if (!Hw->HwReady || startPage + PageCount > GCL_USER_PT_COUNT * 512U) {
+        ExReleaseFastMutex(&Hw->SubmitLock);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    for (i = 0; i < PageCount; i++) {
+        ULONG slot = startPage + i;
+        u64 *pt = (u64 *)Hw->UserPts[slot / 512U].Cpu;
+        pt[slot % 512U] = GclMakePteSys(PagePas[i]);
+    }
+    Hw->NextUserPage = startPage + PageCount;
+    GclTlbInvalidate(Hw);
+    ExReleaseFastMutex(&Hw->SubmitLock);
+    *GpuVaOut = GCL_USER_VA_BASE + (ULONGLONG)startPage * GCL_PG;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS GclHwSubmitKernel(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ const GCL6_LAUNCH_EX *Launch,
+    _In_reads_bytes_(CodeBytes) const UCHAR *Code,
+    _In_ ULONG CodeBytes)
+{
+    NTSTATUS st;
+    if (!Hw->HwReady) return STATUS_DEVICE_NOT_READY;
+
+    ExAcquireFastMutex(&Hw->SubmitLock);
+    Hw->PendingLaunch = Launch;
+    Hw->PendingCode = Code;
+    Hw->PendingCodeBytes = CodeBytes;
+    Hw->PendingRc = -1;
+    Hw->HasPendingWork = TRUE;
+    KeMemoryBarrier();
+    KeSetEvent(&Hw->WorkEvent, IO_NO_INCREMENT, FALSE);
+    st = KeWaitForSingleObject(&Hw->DoneEvent, Executive, KernelMode, FALSE, NULL);
+    ExReleaseFastMutex(&Hw->SubmitLock);
+
+    if (!NT_SUCCESS(st)) return st;
+    return (Hw->PendingRc == 0) ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
+
+VOID GclHwStop(_Inout_ GCL_HW_CTX *Hw)
+{
+    ULONG i;
+    if (Hw->BootStarted && Hw->WorkerThread) {
+        Hw->StopRequested = TRUE;
+        KeSetEvent(&Hw->StopEvent, IO_NO_INCREMENT, FALSE);
+        KeWaitForSingleObject(Hw->WorkerThread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(Hw->WorkerThread);
+        Hw->WorkerThread = NULL;
+    }
+    for (i = 0; i < Hw->RxChunkCount; i++) GclFreeDma(&Hw->RxChunks[i]);
+    for (i = 0; i < GCL_USER_PT_COUNT; i++) GclFreeDma(&Hw->UserPts[i]);
+    for (i = 0; i < 3; i++) GclFreeDma(&Hw->CopyBuf[i]);
+    GclFreeDma(&Hw->KernelCodeBuf);
+    GclFreeDma(&Hw->KernelCbBuf);
+    GclFreeDma(&Hw->KernelQmdBuf);
+    GclFreeDma(&Hw->KernelPushBuf);
+    GclFreeDma(&Hw->KernelSemBuf);
+    GclFreeDma(&Hw->ChannelBuf);
+    GclFreeDma(&Hw->MethodBuf);
+    GclFreeDma(&Hw->GrBuf);
+    GclFreeDma(&Hw->ImageBuf);
+    GclFreeDma(&Hw->RootBuf);
+    GclFreeDma(&Hw->FrtsBuf);
+    GclFreeDma(&Hw->FlushBuf);
+    GclFreeDma(&Hw->BootBuf);
+    GclFreeDma(&Hw->LibBuf);
+
+    if (Hw->GrSaved)  ExFreePoolWithTag(Hw->GrSaved, 'rGlG');
+    if (Hw->TmpCpu)   ExFreePoolWithTag(Hw->TmpCpu, 'tMpG');
+    if (Hw->LeafCpu)  ExFreePoolWithTag(Hw->LeafCpu, 'fLkG');
+    if (Hw->WorkCpu)  ExFreePoolWithTag(Hw->WorkCpu, 'wLkG');
+    if (Hw->FwPair)   ExFreePoolWithTag(Hw->FwPair, 'wFpG');
+    if (Hw->Sec2[1])  ExFreePoolWithTag(Hw->Sec2[1], 's2G1');
+    if (Hw->Sec2[0])  ExFreePoolWithTag(Hw->Sec2[0], 's2G0');
+    if (Hw->RxWs)     ExFreePoolWithTag(Hw->RxWs, 'wRxG');
+    if (Hw->WprReq)   ExFreePoolWithTag(Hw->WprReq, 'wRpW');
+    if (Hw->FwBooter[1]) ExFreePoolWithTag(Hw->FwBooter[1], 'wFlG');
+    if (Hw->FwBooter[0]) ExFreePoolWithTag(Hw->FwBooter[0], 'wFlG');
+    if (Hw->FwLoader) ExFreePoolWithTag(Hw->FwLoader, 'wFlG');
+    if (Hw->FwGsp)    ExFreePoolWithTag(Hw->FwGsp, 'wFlG');
+    if (Hw->Bios)     ExFreePoolWithTag(Hw->Bios, 'sBoG');
+}

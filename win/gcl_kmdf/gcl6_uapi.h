@@ -33,6 +33,8 @@ typedef uint64_t __u64;
 #define GCL6_OP_UNPIN_USER      30ULL
 #define GCL6_OP_HW_INFO         31ULL
 #define GCL6_OP_READ_BOOT0      32ULL
+#define GCL6_OP_HW_BOOT         33ULL
+#define GCL6_OP_HW_STATUS       34ULL
 
 #define GCL6_LAUNCH_BATCH_SYNC  1U
 #define GCL6_XFER_STAGE_D2H     2U

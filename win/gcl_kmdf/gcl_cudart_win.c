@@ -95,6 +95,7 @@ struct gcl_graph {
 };
 
 static HANDLE g_h = INVALID_HANDLE_VALUE;
+static uint64_t g_hw_ready = 0;
 static CRITICAL_SECTION g_cs;
 static int g_cs_init = 0;
 static struct gcl_win_buf g_bufs[GCL_MAX_BUFS];
@@ -140,7 +141,23 @@ static int ensure_open(void) {
     EnterCriticalSection(&g_cs);
     if (g_h == INVALID_HANDLE_VALUE) {
         g_h = CreateFileA("\\\\.\\GclKmdf", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
-        if (g_h != INVALID_HANDLE_VALUE) win_req(GCL6_OP_INIT, 65536, NULL, NULL);
+        if (g_h != INVALID_HANDLE_VALUE) {
+            win_req(GCL6_OP_INIT, 65536, NULL, NULL);
+            const char *noboot = getenv("GCL6_NO_HW_BOOT");
+            if (!noboot || noboot[0] != '1') {
+                uint64_t hdr[8] = { GCL6_MAGIC, GCL6_OP_HW_BOOT, 0, 0, 0, 0, 0, 0 };
+                uint64_t rep[8] = { 0 };
+                GCL6_REQ_PKT pkt = { (uint64_t)(uintptr_t)hdr, 64, 0, (uint64_t)(uintptr_t)rep, 64, 0, 0, 0, 0 };
+                DWORD ret = 0;
+                if (DeviceIoControl(g_h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &ret, NULL)) {
+                    g_hw_ready = rep[2];
+                    if (getenv("GCL6_HW_DEBUG")) {
+                        fprintf(stderr, "[gcl_cudart] hw_boot ready=%llu stage=%llu rc=%lld\n",
+                                (unsigned long long)g_hw_ready, (unsigned long long)(rep[3] >> 32), (long long)(int32_t)(uint32_t)rep[3]);
+                    }
+                }
+            }
+        }
     }
     LeaveCriticalSection(&g_cs);
     return g_h != INVALID_HANDLE_VALUE ? 0 : -1;
@@ -155,6 +172,27 @@ static struct gcl_stream *get_stream(void *s) {
 
 static int gcl_flush_stream(struct gcl_stream *st) {
     if (!st || !st->nbatch) return 0;
+    if (g_hw_ready) {
+        uint32_t n = st->nbatch;
+        st->nbatch = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            DWORD ret = 0;
+            if (!DeviceIoControl(g_h, IOCTL_GCL6_LAUNCH_EX, &st->batch[i], sizeof(st->batch[i]),
+                                 &st->batch[i], sizeof(st->batch[i]), &ret, NULL)) {
+                uint64_t hdr[8] = { GCL6_MAGIC, GCL6_OP_HW_STATUS, 0, 0, 0, 0, 0, 0 };
+                uint64_t rep[8] = { 0 };
+                GCL6_REQ_PKT pkt = { (uint64_t)(uintptr_t)hdr, 64, 0, (uint64_t)(uintptr_t)rep, 64, 0, 0, 0, 0 };
+                DWORD r2 = 0;
+                DeviceIoControl(g_h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &r2, NULL);
+                fprintf(stderr, "[gcl_cudart] launch_ex fail ready=%llu rc=%d sem=%llu put=%u rl=%u code=%u tag=%u\n",
+                        (unsigned long long)rep[2], (int32_t)(uint32_t)rep[3],
+                        (unsigned long long)rep[4], (uint32_t)rep[5], (uint32_t)(rep[5] >> 32),
+                        (uint32_t)rep[6], (uint32_t)(rep[6] >> 32));
+                return -1;
+            }
+        }
+        return 0;
+    }
     GCL6_LAUNCH_BATCH b;
     memset(&b, 0, sizeof(b));
     b.magic = GCL6_MAGIC;

@@ -682,12 +682,117 @@ DLLEXPORT CUresult cuCtxDisablePeerAccess(CUcontext peerCtx) { (void)peerCtx; re
 DLLEXPORT CUresult cuGetErrorName(CUresult error, const char **pStr) { if (pStr) *pStr = error == 0 ? "CUDA_SUCCESS" : "CUDA_ERROR"; return CUDA_SUCCESS; }
 DLLEXPORT CUresult cuGetErrorString(CUresult error, const char **pStr) { if (pStr) *pStr = error == 0 ? "no error" : "GCL6-nvcuda error"; return CUDA_SUCCESS; }
 DLLEXPORT CUresult cuGetExportTable(const void **ppExportTable, const void *pExportTableId) {
-    (void)ppExportTable; (void)pExportTableId;
-    if (getenv("GCL6_NVCUDA_LOG")) {
-        fprintf(stderr, "[nvcuda] cuGetExportTable MISS\n");
+    if (getenv("GCL6_NVCUDA_LOG") && pExportTableId) {
+        const uint8_t *u = (const uint8_t *)pExportTableId;
+        fprintf(stderr, "[nvcuda] cuGetExportTable uuid=%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x\n",
+                u[0],u[1],u[2],u[3],u[4],u[5],u[6],u[7],u[8],u[9],u[10],u[11],u[12],u[13],u[14],u[15]);
         fflush(stderr);
     }
+    if (ppExportTable) *ppExportTable = NULL;
     return CUDA_ERROR_NOT_FOUND;
+}
+
+/* ===== CUDA 12 Library / Kernel wrappers (forward to cuModule* / cuModuleGetFunction) ===== */
+DLLEXPORT CUresult cuLibraryLoadData(CUmodule *lib, const void *code, void *jitOpts, void *jitVals, unsigned int nJit, void *libOpts, void *libVals, unsigned int nLib) {
+    (void)jitOpts; (void)jitVals; (void)nJit; (void)libOpts; (void)libVals; (void)nLib;
+    return cuModuleLoadData(lib, code);
+}
+DLLEXPORT CUresult cuLibraryUnload(CUmodule lib) { return cuModuleUnload(lib); }
+DLLEXPORT CUresult cuLibraryGetKernel(CUfunction *pKernel, CUmodule lib, const char *name) {
+    return cuModuleGetFunction(pKernel, lib, name);
+}
+DLLEXPORT CUresult cuLibraryGetModule(CUmodule *pMod, CUmodule lib) {
+    if (!pMod || !lib) return CUDA_ERROR_INVALID_VALUE;
+    *pMod = lib;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuKernelGetFunction(CUfunction *pFunc, CUfunction kernel) {
+    if (!pFunc || !kernel) return CUDA_ERROR_INVALID_VALUE;
+    *pFunc = kernel;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuKernelGetAttribute(int *pi, int attrib, CUfunction kernel, CUdevice dev) {
+    (void)attrib; (void)kernel; (void)dev;
+    if (pi) *pi = 0;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuKernelSetAttribute(int attrib, int val, CUfunction kernel, CUdevice dev) {
+    (void)attrib; (void)val; (void)kernel; (void)dev;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuKernelSetCacheConfig(CUfunction kernel, int config, CUdevice dev) {
+    (void)kernel; (void)config; (void)dev;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuModuleGetLoadingMode(int *mode) {
+    if (mode) *mode = 1; /* CU_MODULE_EAGER_LOADING */
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuCtxGetFlags(unsigned int *flags) { if (flags) *flags = 0; return CUDA_SUCCESS; }
+DLLEXPORT CUresult cuCtxGetCacheConfig(int *cfg) { if (cfg) *cfg = 0; return CUDA_SUCCESS; }
+DLLEXPORT CUresult cuCtxSetCacheConfig(int cfg) { (void)cfg; return CUDA_SUCCESS; }
+DLLEXPORT CUresult cuCtxGetSharedMemConfig(int *cfg) { if (cfg) *cfg = 0; return CUDA_SUCCESS; }
+DLLEXPORT CUresult cuCtxSetSharedMemConfig(int cfg) { (void)cfg; return CUDA_SUCCESS; }
+DLLEXPORT CUresult cuCtxGetStreamPriorityRange(int *least, int *greatest) {
+    if (least) *least = 0;
+    if (greatest) *greatest = 0;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuDeviceGetLuid(char *luid, unsigned int *nodeMask, CUdevice dev) {
+    if (!luid || !nodeMask || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
+    memset(luid, 0, 8);
+    luid[0] = (char)(dev + 1);
+    *nodeMask = 1U;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuDeviceGetByPCIBusId(CUdevice *dev, const char *pciBusId) {
+    (void)pciBusId;
+    if (!dev || !g_ndevs) return CUDA_ERROR_INVALID_DEVICE;
+    *dev = 0;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuDeviceGetP2PAttribute(int *value, int attrib, CUdevice src, CUdevice dst) {
+    (void)attrib;
+    if (!value) return CUDA_ERROR_INVALID_VALUE;
+    *value = (src != dst) ? 1 : 0;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuMemcpy(CUdeviceptr dst, CUdeviceptr src, size_t n) {
+    uint64_t os = 0, od = 0;
+    gcl_drv_buf *bs = find_buf_dev(src, -1, &os);
+    gcl_drv_buf *bd = find_buf_dev(dst, -1, &od);
+    if (bs && bd) return cuMemcpyDtoD_v2(dst, src, n);
+    if (bd && !bs) return cuMemcpyHtoD_v2(dst, (const void *)(uintptr_t)src, n);
+    if (bs && !bd) return cuMemcpyDtoH_v2((void *)(uintptr_t)dst, src, n);
+    memcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, n);
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuMemcpyAsync(CUdeviceptr dst, CUdeviceptr src, size_t n, CUstream st) {
+    (void)st;
+    return cuMemcpy(dst, src, n);
+}
+DLLEXPORT CUresult cuPointerGetAttribute(void *data, int attrib, CUdeviceptr ptr) {
+    if (!data) return CUDA_ERROR_INVALID_VALUE;
+    uint64_t off = 0;
+    gcl_drv_buf *b = find_buf_dev(ptr, -1, &off);
+    switch (attrib) {
+        case 2: /* MEMORY_TYPE: 2=DEVICE, 1=HOST */
+            *(int *)data = b ? 2 : 1;
+            break;
+        case 3: /* DEVICE_POINTER */
+            *(CUdeviceptr *)data = ptr;
+            break;
+        case 4: /* HOST_POINTER */
+            *(void **)data = b ? NULL : (void *)(uintptr_t)ptr;
+            break;
+        case 8: /* DEVICE_ORDINAL */
+            *(int *)data = b ? b->dev : g_cur_dev;
+            break;
+        default:
+            *(uint64_t *)data = 0;
+            break;
+    }
+    return CUDA_SUCCESS;
 }
 
 /* ===== Dynamic symbol lookup for CUDA 11.3-12.8 ===== */
@@ -698,6 +803,27 @@ static const struct gcl_sym g_syms[] = {
     { "cuGetProcAddress", (void *)cuGetProcAddress },
     { "cuGetProcAddress_v2", (void *)cuGetProcAddress_v2 },
     { "cuGetExportTable", (void *)cuGetExportTable },
+    { "cuLibraryLoadData", (void *)cuLibraryLoadData },
+    { "cuLibraryUnload", (void *)cuLibraryUnload },
+    { "cuLibraryGetKernel", (void *)cuLibraryGetKernel },
+    { "cuLibraryGetModule", (void *)cuLibraryGetModule },
+    { "cuKernelGetFunction", (void *)cuKernelGetFunction },
+    { "cuKernelGetAttribute", (void *)cuKernelGetAttribute },
+    { "cuKernelSetAttribute", (void *)cuKernelSetAttribute },
+    { "cuKernelSetCacheConfig", (void *)cuKernelSetCacheConfig },
+    { "cuModuleGetLoadingMode", (void *)cuModuleGetLoadingMode },
+    { "cuCtxGetFlags", (void *)cuCtxGetFlags },
+    { "cuCtxGetCacheConfig", (void *)cuCtxGetCacheConfig },
+    { "cuCtxSetCacheConfig", (void *)cuCtxSetCacheConfig },
+    { "cuCtxGetSharedMemConfig", (void *)cuCtxGetSharedMemConfig },
+    { "cuCtxSetSharedMemConfig", (void *)cuCtxSetSharedMemConfig },
+    { "cuCtxGetStreamPriorityRange", (void *)cuCtxGetStreamPriorityRange },
+    { "cuDeviceGetLuid", (void *)cuDeviceGetLuid },
+    { "cuDeviceGetByPCIBusId", (void *)cuDeviceGetByPCIBusId },
+    { "cuDeviceGetP2PAttribute", (void *)cuDeviceGetP2PAttribute },
+    { "cuMemcpy", (void *)cuMemcpy },
+    { "cuMemcpyAsync", (void *)cuMemcpyAsync },
+    { "cuPointerGetAttribute", (void *)cuPointerGetAttribute },
     { "cuInit", (void *)cuInit },
     { "cuDriverGetVersion", (void *)cuDriverGetVersion },
     { "cuDeviceGetCount", (void *)cuDeviceGetCount },

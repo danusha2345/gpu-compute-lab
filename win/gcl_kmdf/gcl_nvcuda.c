@@ -217,6 +217,10 @@ static const uint8_t *extract_cubin_from_fatbin(const uint8_t *fb, size_t *out_l
 
 DLLEXPORT CUresult cuInit(unsigned int Flags) {
     (void)Flags;
+    if (getenv("GCL6_NVCUDA_LOG")) {
+        fprintf(stderr, "[nvcuda] cuInit called\n");
+        fflush(stderr);
+    }
     ensure_cs();
     EnterCriticalSection(&g_cs);
     if (!g_inited) {
@@ -679,6 +683,10 @@ DLLEXPORT CUresult cuGetErrorName(CUresult error, const char **pStr) { if (pStr)
 DLLEXPORT CUresult cuGetErrorString(CUresult error, const char **pStr) { if (pStr) *pStr = error == 0 ? "no error" : "GCL6-nvcuda error"; return CUDA_SUCCESS; }
 DLLEXPORT CUresult cuGetExportTable(const void **ppExportTable, const void *pExportTableId) {
     (void)ppExportTable; (void)pExportTableId;
+    if (getenv("GCL6_NVCUDA_LOG")) {
+        fprintf(stderr, "[nvcuda] cuGetExportTable MISS\n");
+        fflush(stderr);
+    }
     return CUDA_ERROR_NOT_FOUND;
 }
 
@@ -756,6 +764,11 @@ DLLEXPORT CUresult cuGetProcAddress(const char *symbol, void **pfn, int cudaVers
             *pfn = g_syms[i].fn;
             return CUDA_SUCCESS;
         }
+    }
+    if (getenv("GCL6_NVCUDA_LOG")) {
+        fprintf(stderr, "[nvcuda] MISS sym=%s ver=%d flags=0x%llx\n",
+                symbol, cudaVersion, (unsigned long long)flags);
+        fflush(stderr);
     }
     *pfn = NULL;
     return CUDA_ERROR_NOT_FOUND;

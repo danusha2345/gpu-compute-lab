@@ -172,25 +172,22 @@ static struct gcl_stream *get_stream(void *s) {
 
 static int gcl_flush_stream(struct gcl_stream *st) {
     if (!st || !st->nbatch) return 0;
-    if (g_hw_ready) {
-        uint32_t n = st->nbatch;
+    if (g_hw_ready && st->nbatch == 1) {
+        DWORD ret = 0;
         st->nbatch = 0;
-        for (uint32_t i = 0; i < n; i++) {
-            DWORD ret = 0;
-            if (!DeviceIoControl(g_h, IOCTL_GCL6_LAUNCH_EX, &st->batch[i], sizeof(st->batch[i]),
-                                 &st->batch[i], sizeof(st->batch[i]), &ret, NULL)) {
-                uint64_t hdr[8] = { GCL6_MAGIC, GCL6_OP_HW_STATUS, 0, 0, 0, 0, 0, 0 };
-                uint64_t rep[8] = { 0 };
-                GCL6_REQ_PKT pkt = { (uint64_t)(uintptr_t)hdr, 64, 0, (uint64_t)(uintptr_t)rep, 64, 0, 0, 0, 0 };
-                DWORD r2 = 0;
-                DeviceIoControl(g_h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &r2, NULL);
-                fprintf(stderr, "[gcl_cudart] launch_ex fail ready=%llu rc=%d sem=%llu put=%u rl=%u exc=%08x st=%08x addr=%08x data=%08x\n",
-                        (unsigned long long)rep[2], (int32_t)(uint32_t)rep[3],
-                        (unsigned long long)rep[4], (uint32_t)rep[5], (uint32_t)(rep[5] >> 32),
-                        (uint32_t)rep[6], (uint32_t)(rep[6] >> 32),
-                        (uint32_t)rep[7], (uint32_t)(rep[7] >> 32));
-                return -1;
-            }
+        if (!DeviceIoControl(g_h, IOCTL_GCL6_LAUNCH_EX, &st->batch[0], sizeof(st->batch[0]),
+                             &st->batch[0], sizeof(st->batch[0]), &ret, NULL)) {
+            uint64_t hdr[8] = { GCL6_MAGIC, GCL6_OP_HW_STATUS, 0, 0, 0, 0, 0, 0 };
+            uint64_t rep[8] = { 0 };
+            GCL6_REQ_PKT pkt = { (uint64_t)(uintptr_t)hdr, 64, 0, (uint64_t)(uintptr_t)rep, 64, 0, 0, 0, 0 };
+            DWORD r2 = 0;
+            DeviceIoControl(g_h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &r2, NULL);
+            fprintf(stderr, "[gcl_cudart] launch_ex fail ready=%llu rc=%d sem=%llu put=%u rl=%u exc=%08x st=%08x addr=%08x data=%08x\n",
+                    (unsigned long long)rep[2], (int32_t)(uint32_t)rep[3],
+                    (unsigned long long)rep[4], (uint32_t)rep[5], (uint32_t)(rep[5] >> 32),
+                    (uint32_t)rep[6], (uint32_t)(rep[6] >> 32),
+                    (uint32_t)rep[7], (uint32_t)(rep[7] >> 32));
+            return -1;
         }
         return 0;
     }
@@ -202,8 +199,21 @@ static int gcl_flush_stream(struct gcl_stream *st) {
     b.items_ptr = (uint64_t)(uintptr_t)st->batch;
     DWORD ret = 0;
     st->nbatch = 0;
-    if (!DeviceIoControl(g_h, IOCTL_GCL6_LAUNCH_BATCH, &b, sizeof(b), &b, sizeof(b), &ret, NULL))
+    if (!DeviceIoControl(g_h, IOCTL_GCL6_LAUNCH_BATCH, &b, sizeof(b), &b, sizeof(b), &ret, NULL)) {
+        if (g_hw_ready) {
+            uint64_t hdr[8] = { GCL6_MAGIC, GCL6_OP_HW_STATUS, 0, 0, 0, 0, 0, 0 };
+            uint64_t rep[8] = { 0 };
+            GCL6_REQ_PKT pkt = { (uint64_t)(uintptr_t)hdr, 64, 0, (uint64_t)(uintptr_t)rep, 64, 0, 0, 0, 0 };
+            DWORD r2 = 0;
+            DeviceIoControl(g_h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &r2, NULL);
+            fprintf(stderr, "[gcl_cudart] launch_batch fail count=%u ready=%llu rc=%d sem=%llu put=%u rl=%u exc=%08x st=%08x addr=%08x data=%08x\n",
+                    b.count, (unsigned long long)rep[2], (int32_t)(uint32_t)rep[3],
+                    (unsigned long long)rep[4], (uint32_t)rep[5], (uint32_t)(rep[5] >> 32),
+                    (uint32_t)rep[6], (uint32_t)(rep[6] >> 32),
+                    (uint32_t)rep[7], (uint32_t)(rep[7] >> 32));
+        }
         return -1;
+    }
     return 0;
 }
 

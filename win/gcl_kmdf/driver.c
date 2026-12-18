@@ -564,15 +564,62 @@ VOID Gcl6EvtIoDeviceControl(
         status = WdfRequestRetrieveInputBuffer(Request, sizeof(GCL6_LAUNCH_BATCH), &buf, NULL);
         if (NT_SUCCESS(status)) {
             GCL6_LAUNCH_BATCH *b = (GCL6_LAUNCH_BATCH *)buf;
-            if (b->magic == GCL6_MAGIC && b->count >= 1 && b->count <= 64) {
-                WdfSpinLockAcquire(ext->HwLock);
-                ext->Seq += b->count;
-                b->rep[0] = 1ULL;
-                b->rep[1] = ext->Seq;
-                b->rep[2] = (b->pad & GCL6_LAUNCH_BATCH_SYNC) ? 1ULL : 0ULL;
-                WdfSpinLockRelease(ext->HwLock);
-                info = sizeof(GCL6_LAUNCH_BATCH);
-                status = STATUS_SUCCESS;
+            if (b->magic == GCL6_MAGIC && b->count >= 1 && b->count <= GCL_BATCH_SLOTS) {
+                BOOLEAN hwReady = ext->Hw.HwReady;
+                if (hwReady && b->items_ptr) {
+                    GCL6_LAUNCH_EX *items = (GCL6_LAUNCH_EX *)ExAllocatePool2(
+                        POOL_FLAG_NON_PAGED, (SIZE_T)b->count * sizeof(GCL6_LAUNCH_EX), 'bLlG');
+                    if (!items) {
+                        status = STATUS_INSUFFICIENT_RESOURCES;
+                    } else {
+                        __try {
+                            ProbeForRead((PVOID)(ULONG_PTR)b->items_ptr, (SIZE_T)b->count * sizeof(GCL6_LAUNCH_EX), 1);
+                            RtlCopyMemory(items, (PVOID)(ULONG_PTR)b->items_ptr, (SIZE_T)b->count * sizeof(GCL6_LAUNCH_EX));
+                            status = STATUS_SUCCESS;
+                        } __except (EXCEPTION_EXECUTE_HANDLER) {
+                            status = STATUS_ACCESS_VIOLATION;
+                        }
+                        if (NT_SUCCESS(status)) {
+                            ULONG idx = 0;
+                            while (idx < b->count && NT_SUCCESS(status)) {
+                                ULONG pid = items[idx].prog_id;
+                                ULONG run = 1U;
+                                PUCHAR codePtr = NULL;
+                                ULONG codeBytes = 0, cb2Bytes = 0;
+                                if (pid < 1 || pid > GCL6_MAX_PROGS || !ext->Progs[pid - 1].Used) {
+                                    status = STATUS_INVALID_PARAMETER;
+                                    break;
+                                }
+                                while (idx + run < b->count && items[idx + run].prog_id == pid) run++;
+                                WdfSpinLockAcquire(ext->HwLock);
+                                ext->Seq += run;
+                                codePtr = ext->Progs[pid - 1].Code;
+                                codeBytes = ext->Progs[pid - 1].TextLen;
+                                cb2Bytes = ext->Progs[pid - 1].C2Len;
+                                WdfSpinLockRelease(ext->HwLock);
+                                if (codePtr && codeBytes > 0) {
+                                    status = GclHwSubmitBatch(&ext->Hw, &items[idx], run, codePtr, codeBytes,
+                                                              cb2Bytes ? (codePtr + 0x7000U) : NULL, cb2Bytes);
+                                }
+                                idx += run;
+                            }
+                            b->rep[0] = 1ULL;
+                            b->rep[1] = ext->Seq;
+                            b->rep[2] = (b->pad & GCL6_LAUNCH_BATCH_SYNC) ? 1ULL : 0ULL;
+                        }
+                        ExFreePoolWithTag(items, 'bLlG');
+                    }
+                    info = sizeof(GCL6_LAUNCH_BATCH);
+                } else {
+                    WdfSpinLockAcquire(ext->HwLock);
+                    ext->Seq += b->count;
+                    b->rep[0] = 1ULL;
+                    b->rep[1] = ext->Seq;
+                    b->rep[2] = (b->pad & GCL6_LAUNCH_BATCH_SYNC) ? 1ULL : 0ULL;
+                    WdfSpinLockRelease(ext->HwLock);
+                    info = sizeof(GCL6_LAUNCH_BATCH);
+                    status = STATUS_SUCCESS;
+                }
             } else {
                 status = STATUS_INVALID_PARAMETER;
             }

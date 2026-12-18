@@ -38,18 +38,19 @@
 /*
  * Dynamic GPU VASpace layout (under PDE1[2] = 0x80_4000_0000..0x80_5fff_ffff,
  * leaving PDE1[3] = 0x80_6000_0000 untouched for GR context tables):
- *   PT[0] slot 0..7  : Kernel code (32 KiB)
- *   PT[0] slot 8     : CB0 (constants + launch params)
- *   PT[0] slot 9     : CB2 (.nv.constant2)
- *   PT[0] slot 10    : QMDV03_00
- *   PT[0] slot 11    : Pushbuffer (C7C0)
- *   PT[0] slot 12    : Release semaphore
- *   PT[0] slot 16..  : Dynamic user pages up to 254 PTs (508 MiB in PDE1[2])
+ *   PT[0] slot 0..7    : Kernel code (32 KiB)
+ *   PT[0] slot 9       : CB2 (.nv.constant2)
+ *   PT[0] slot 12      : Release semaphore
+ *   PT[0] slot 16..79  : CB0 batch ring (64 x 4 KiB)
+ *   PT[0] slot 80..143 : QMDV03_00 batch ring (64 x 4 KiB)
+ *   PT[0] slot 144..207: Pushbuffer batch ring (64 x 4 KiB)
+ *   PT[0] slot 256..   : Dynamic user pages up to 254 PTs (508 MiB in PDE1[2])
  */
 #define GCL_MAX_USER_PTS 254U
+#define GCL_BATCH_SLOTS 64U
 #define GCL_USER_VA_BASE 0x8040400000ULL
 #define GCL_CTRL_VA_BASE GCL_USER_VA_BASE
-#define GCL_USER_POOL_START_PAGE 16U
+#define GCL_USER_POOL_START_PAGE 256U
 #define GCL_MAX_USER_PAGES (GCL_MAX_USER_PTS * 512U)
 #define GCL_CODE_PAGES 8U
 #define GCL_CODE_MAX_BYTES (GCL_CODE_PAGES * GCL_PG)
@@ -151,10 +152,10 @@ typedef struct _GCL_HW_CTX {
     GCL_DMA_BUF MethodBuf;
     GCL_DMA_BUF UserPts[GCL_MAX_USER_PTS]; /* Allocated lazily on demand */
     GCL_DMA_BUF KernelCodeBuf;             /* 32 KiB = 8 pages */
-    GCL_DMA_BUF KernelCbBuf;               /* 4 KiB CB0 */
+    GCL_DMA_BUF KernelCbBuf;               /* 64 x 4 KiB CB0 batch ring */
     GCL_DMA_BUF KernelCb2Buf;              /* 4 KiB CB2 (.nv.constant2) */
-    GCL_DMA_BUF KernelQmdBuf;              /* 4 KiB QMDV03_00 */
-    GCL_DMA_BUF KernelPushBuf;             /* 4 KiB pushbuffer */
+    GCL_DMA_BUF KernelQmdBuf;              /* 64 x 4 KiB QMDV03_00 batch ring */
+    GCL_DMA_BUF KernelPushBuf;             /* 64 x 4 KiB pushbuffer batch ring */
     GCL_DMA_BUF KernelSemBuf;              /* 4 KiB release semaphore */
 
     PUCHAR WorkCpu;
@@ -218,9 +219,10 @@ typedef struct _GCL_HW_CTX {
     ULONG TotalMappedPages;
     UINT32 NextTag;
 
-    /* Pending kernel submission */
+    /* Pending kernel submission (1..GCL_BATCH_SLOTS sharing Code/Cb2) */
     volatile BOOLEAN HasPendingWork;
     const GCL6_LAUNCH_EX *PendingLaunch;
+    ULONG PendingBatchCount;
     const UCHAR *PendingCode;
     ULONG PendingCodeBytes;
     const UCHAR *PendingCb2;
@@ -244,6 +246,14 @@ VOID GclHwUnmapPages(
 NTSTATUS GclHwSubmitKernel(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ const GCL6_LAUNCH_EX *Launch,
+    _In_reads_bytes_(CodeBytes) const UCHAR *Code,
+    _In_ ULONG CodeBytes,
+    _In_reads_bytes_opt_(Cb2Bytes) const UCHAR *Cb2,
+    _In_ ULONG Cb2Bytes);
+NTSTATUS GclHwSubmitBatch(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_reads_(Count) const GCL6_LAUNCH_EX *Items,
+    _In_ ULONG Count,
     _In_reads_bytes_(CodeBytes) const UCHAR *Code,
     _In_ ULONG CodeBytes,
     _In_reads_bytes_opt_(Cb2Bytes) const UCHAR *Cb2,

@@ -691,8 +691,13 @@ DLLEXPORT CUresult cuGetExportTable(const void **ppExportTable, const void *pExp
 }
 
 /* ===== Dynamic symbol lookup for CUDA 11.3-12.8 ===== */
+DLLEXPORT CUresult cuGetProcAddress(const char *symbol, void **pfn, int cudaVersion, uint64_t flags);
+DLLEXPORT CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion, uint64_t flags, int *symbolStatus);
 struct gcl_sym { const char *name; void *fn; };
 static const struct gcl_sym g_syms[] = {
+    { "cuGetProcAddress", (void *)cuGetProcAddress },
+    { "cuGetProcAddress_v2", (void *)cuGetProcAddress_v2 },
+    { "cuGetExportTable", (void *)cuGetExportTable },
     { "cuInit", (void *)cuInit },
     { "cuDriverGetVersion", (void *)cuDriverGetVersion },
     { "cuDeviceGetCount", (void *)cuDeviceGetCount },

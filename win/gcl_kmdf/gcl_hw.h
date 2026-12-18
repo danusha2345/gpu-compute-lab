@@ -257,6 +257,8 @@ typedef struct _GCL_HW_CTX {
     const UCHAR *LastCb2Ptr;
     ULONG LastCb2Bytes;
     UINT32 LastWindow;
+    BOOLEAN DataDirty;
+    LONGLONG QpcFreq;
 
     /* Pending kernel submission (1..GCL_BATCH_SLOTS sharing Code/Cb2) */
     volatile BOOLEAN HasPendingWork;
@@ -282,6 +284,7 @@ VOID GclHwUnmapPages(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG GpuVa,
     _In_ ULONG PageCount);
+ULONGLONG GclHwQueryFreeVram(_Inout_ GCL_HW_CTX *Hw);
 NTSTATUS GclHwCopyD2D(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG SrcVa,

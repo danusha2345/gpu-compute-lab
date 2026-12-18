@@ -153,13 +153,10 @@ static BOOLEAN GclPraminValid(_In_ u32 V)
 
 static int GclPraminFlush(_In_ GCL_HW_CTX *Hw)
 {
-    u64 end = (u64)KeQueryPerformanceCounter(NULL).QuadPart;
-    LARGE_INTEGER freq;
-    u64 deadline;
+    u64 freq = Hw->QpcFreq ? (u64)Hw->QpcFreq : 10000000ULL;
+    u64 deadline = (u64)KeQueryPerformanceCounter(NULL).QuadPart + (freq * 2ULL);
     u32 val, polls = 0;
 
-    KeQueryPerformanceCounter(&freq);
-    deadline = end + (u64)(freq.QuadPart * 2LL);
     KeMemoryBarrier();
     MmioW32(Hw, GCL_PFLUSH, 1);
     do {
@@ -314,6 +311,12 @@ static int GclInstallUserVaspace(_In_ GCL_HW_CTX *Hw)
     Hw->TotalMappedPages = 0;
 
     Hw->LastWindow = 0xFFFFFFFFU;
+    Hw->DataDirty = TRUE;
+    {
+        LARGE_INTEGER fq;
+        KeQueryPerformanceCounter(&fq);
+        Hw->QpcFreq = fq.QuadPart ? fq.QuadPart : 10000000LL;
+    }
     KeMemoryBarrier();
     GclTlbInvalidate(Hw);
     return 0;
@@ -333,7 +336,7 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
     u32 selUserd = (u32)((paUserd & ~(u64)(1048576ULL - 1ULL)) >> 16);
     u32 offUserd = GCL_APERTURE + (u32)(paUserd & (1048576ULL - 1ULL));
     u64 deadline;
-    LARGE_INTEGER freq;
+    u64 qpcFreq = Hw->QpcFreq ? (u64)Hw->QpcFreq : 10000000ULL;
     ULONG s;
 
     if (!tag) tag = ++Hw->NextTag;
@@ -396,9 +399,11 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
 
         RtlZeroMemory(qmd, 64 * sizeof(u32));
         qmd[4] = 1U << 6;
-        /* Invalidate all shader caches only on first launch of a batch when code changed
-         * (or on s==0 always for data coherency across H2D); skip redundant flushes for s > 0. */
-        qmd[5] = (s == 0) ? (codeChanged ? (0x3fU << 26) : (0x1fU << 26)) : 0U;
+        /* Invalidate caches only when code or host-written data changed;
+         * eliminates redundant shader cache flushes on hot single & batch launches. */
+        qmd[5] = (s == 0 && (codeChanged || Hw->DataDirty))
+            ? (codeChanged ? (0x3fU << 26) : (0x1fU << 26))
+            : 0U;
         qmd[11] = (1U << 16) | (1U << 26);
         qmd[12] = cb[3];
         qmd[13] = cb[4];
@@ -457,8 +462,8 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
     KeMemoryBarrier();
     MmioW32(Hw, GCL_DOORBELL, Hw->Runlist << 16);
 
-    KeQueryPerformanceCounter(&freq);
-    deadline = (u64)KeQueryPerformanceCounter(NULL).QuadPart + (u64)(freq.QuadPart * 3LL);
+    Hw->DataDirty = FALSE;
+    deadline = (u64)KeQueryPerformanceCounter(NULL).QuadPart + (qpcFreq * 3ULL);
     while (*sem != tag) {
         if ((u64)KeQueryPerformanceCounter(NULL).QuadPart >= deadline) {
             if (Hw->LastWindow != selUserd) {
@@ -1167,6 +1172,12 @@ static NTSTATUS GclHwMapPagesInternal(
     }
     Hw->TotalMappedPages += PageCount;
     Hw->LastWindow = 0xFFFFFFFFU;
+    Hw->DataDirty = TRUE;
+    {
+        LARGE_INTEGER fq;
+        KeQueryPerformanceCounter(&fq);
+        Hw->QpcFreq = fq.QuadPart ? fq.QuadPart : 10000000LL;
+    }
     KeMemoryBarrier();
     GclTlbInvalidate(Hw);
     ExReleaseFastMutex(&Hw->SubmitLock);
@@ -1267,6 +1278,12 @@ static NTSTATUS GclHwMapBigVram(
             GclMakePteVid(VidBasePa + (ULONGLONG)i * GCL_PG);
     }
     Hw->LastWindow = 0xFFFFFFFFU;
+    Hw->DataDirty = TRUE;
+    {
+        LARGE_INTEGER fq;
+        KeQueryPerformanceCounter(&fq);
+        Hw->QpcFreq = fq.QuadPart ? fq.QuadPart : 10000000LL;
+    }
     KeMemoryBarrier();
     GclTlbInvalidate(Hw);
     ExReleaseFastMutex(&Hw->SubmitLock);
@@ -1299,6 +1316,12 @@ static VOID GclHwUnmapBigVram(
         }
     }
     Hw->LastWindow = 0xFFFFFFFFU;
+    Hw->DataDirty = TRUE;
+    {
+        LARGE_INTEGER fq;
+        KeQueryPerformanceCounter(&fq);
+        Hw->QpcFreq = fq.QuadPart ? fq.QuadPart : 10000000LL;
+    }
     KeMemoryBarrier();
     GclTlbInvalidate(Hw);
 
@@ -1522,14 +1545,10 @@ NTSTATUS GclHwCopyVram(
 
         if (locked) MmUnlockPages(mdl);
         IoFreeMdl(mdl);
-        t4 = KeQueryPerformanceCounter(NULL);
-        Hw->SeqDiag[0] = (UINT32)(((t1.QuadPart - t0.QuadPart) * 1000000LL) / freq.QuadPart); /* lock_us */
-        Hw->SeqDiag[1] = (UINT32)(((t2.QuadPart - t1.QuadPart) * 1000000LL) / freq.QuadPart); /* map_us */
-        Hw->SeqDiag[2] = (UINT32)(((t3.QuadPart - t2.QuadPart) * 1000000LL) / freq.QuadPart); /* gpu_us */
-        Hw->SeqDiag[3] = (UINT32)(((t4.QuadPart - t3.QuadPart) * 1000000LL) / freq.QuadPart); /* unlock_us */
         if (!NT_SUCCESS(st)) return st;
         done += vecBytes;
     }
+    if (IsWrite) Hw->DataDirty = TRUE;
     return STATUS_SUCCESS;
 }
 
@@ -1562,6 +1581,12 @@ VOID GclHwUnmapPages(
     }
     if (Hw->TotalMappedPages >= PageCount) Hw->TotalMappedPages -= PageCount;
     Hw->LastWindow = 0xFFFFFFFFU;
+    Hw->DataDirty = TRUE;
+    {
+        LARGE_INTEGER fq;
+        KeQueryPerformanceCounter(&fq);
+        Hw->QpcFreq = fq.QuadPart ? fq.QuadPart : 10000000LL;
+    }
     KeMemoryBarrier();
     GclTlbInvalidate(Hw);
 
@@ -1595,6 +1620,19 @@ VOID GclHwUnmapPages(
     ExReleaseFastMutex(&Hw->SubmitLock);
 }
 
+ULONGLONG GclHwQueryFreeVram(_Inout_ GCL_HW_CTX *Hw)
+{
+    ULONGLONG pages = 0;
+    ULONG i;
+    if (!Hw->VramReady) return 0ULL;
+    ExAcquireFastMutex(&Hw->SubmitLock);
+    for (i = 0; i < GCL_MAX_VRAM_SPANS; i++) {
+        if (Hw->VramSpans[i].Used) pages += Hw->VramSpans[i].CountPages;
+    }
+    ExReleaseFastMutex(&Hw->SubmitLock);
+    return pages * GCL_PG;
+}
+
 NTSTATUS GclHwCopyD2D(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG SrcVa,
@@ -1626,7 +1664,11 @@ NTSTATUS GclHwCopyD2D(
     RtlCopyMemory(copyEx.params + 8, &DstVa, 8);
     RtlCopyMemory(copyEx.params + 16, &n32, 4);
 
-    return GclHwSubmitBatch(Hw, &copyEx, 1U, g_GclCopyU4Sass, GCL_COPY_U4_BYTES, NULL, 0U);
+    {
+        NTSTATUS st = GclHwSubmitBatch(Hw, &copyEx, 1U, g_GclCopyU4Sass, GCL_COPY_U4_BYTES, NULL, 0U);
+        Hw->DataDirty = TRUE;
+        return st;
+    }
 }
 
 NTSTATUS GclHwSubmitBatch(

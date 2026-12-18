@@ -711,6 +711,22 @@ DLLEXPORT cudaError_t cudaMemcpyAsync(void *dst, const void *src, size_t count, 
     return cudaMemcpy(dst, src, count, kind);
 }
 DLLEXPORT cudaError_t cudaGetLastError(void) { return cudaSuccess; }
+DLLEXPORT cudaError_t cudaPeekAtLastError(void) { return cudaSuccess; }
+DLLEXPORT cudaError_t cudaDeviceReset(void) { return cudaDeviceSynchronize(); }
+DLLEXPORT cudaError_t cudaDeviceGetAttribute(int *value, int attr, int device) {
+    (void)device;
+    if (!value) return cudaErrorInvalidValue;
+    switch (attr) {
+        case 1:  *value = 1024; break;  /* maxThreadsPerBlock */
+        case 10: *value = 32; break;    /* warpSize */
+        case 16: *value = 82; break;    /* multiProcessorCount (RTX 3090 fallback) */
+        case 75: *value = 8; break;     /* computeCapabilityMajor */
+        case 76: *value = 6; break;     /* computeCapabilityMinor */
+        case 8:  *value = 49152; break; /* maxSharedMemoryPerBlock */
+        default: *value = 0; break;
+    }
+    return cudaSuccess;
+}
 DLLEXPORT const char *cudaGetErrorString(cudaError_t err) { return err == 0 ? "no error" : "GCL6-Win error"; }
 
 /* ===== Multi-GPU P2P API ===== */

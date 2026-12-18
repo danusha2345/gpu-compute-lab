@@ -447,7 +447,9 @@ VOID Gcl6EvtIoDeviceControl(
                         rep[2] = ext->Bufs[hdr[2] - 1].Va;
                     } else if (hdr[1] == GCL6_OP_MEM_INFO) {
                         rep[2] = ext->Hw.VramBytes ? ext->Hw.VramBytes : ext->VramBytes;
-                        rep[3] = (rep[2] > ext->VramPoolOff) ? (rep[2] - ext->VramPoolOff) : 0ULL;
+                        rep[3] = ext->Hw.VramReady
+                            ? GclHwQueryFreeVram(&ext->Hw)
+                            : ((rep[2] > ext->VramPoolOff) ? (rep[2] - ext->VramPoolOff) : 0ULL);
                     } else if (hdr[1] == GCL6_OP_LOAD) {
                         ULONG c2Len = (ULONG)hdr[3];
                         ULONG putLen = req->put_bytes;

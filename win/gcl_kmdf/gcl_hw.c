@@ -153,22 +153,25 @@ static BOOLEAN GclPraminValid(_In_ u32 V)
 
 static int GclPraminFlush(_In_ GCL_HW_CTX *Hw)
 {
-    u64 freq = Hw->QpcFreq ? (u64)Hw->QpcFreq : 10000000ULL;
-    u64 deadline = (u64)KeQueryPerformanceCounter(NULL).QuadPart + (freq * 2ULL);
     u32 val, polls = 0;
 
     KeMemoryBarrier();
     MmioW32(Hw, GCL_PFLUSH, 1);
-    do {
-        val = MmioR32(Hw, GCL_PFLUSH);
-        if (!GclPraminValid(val)) return -5;
-        if (!(val & 2U)) return 0;
-        if (polls++ < 4) {
-            YieldProcessor();
-        } else {
-            KeStallExecutionProcessor(10);
-        }
-    } while ((u64)KeQueryPerformanceCounter(NULL).QuadPart < deadline);
+    val = MmioR32(Hw, GCL_PFLUSH);
+    if (!GclPraminValid(val)) return -5;
+    if (!(val & 2U)) return 0;
+
+    {
+        u64 freq = Hw->QpcFreq ? (u64)Hw->QpcFreq : 10000000ULL;
+        u64 deadline = (u64)KeQueryPerformanceCounter(NULL).QuadPart + (freq * 2ULL);
+        do {
+            val = MmioR32(Hw, GCL_PFLUSH);
+            if (!GclPraminValid(val)) return -5;
+            if (!(val & 2U)) return 0;
+            if (polls++ < 16) YieldProcessor();
+            else KeStallExecutionProcessor(1);
+        } while ((u64)KeQueryPerformanceCounter(NULL).QuadPart < deadline);
+    }
     return -110;
 }
 
@@ -337,7 +340,8 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
     u32 offUserd = GCL_APERTURE + (u32)(paUserd & (1048576ULL - 1ULL));
     u64 deadline;
     u64 qpcFreq = Hw->QpcFreq ? (u64)Hw->QpcFreq : 10000000ULL;
-    ULONG s;
+    ULONG s, spins = 0U;
+    u32 *push = (u32 *)Hw->KernelPushBuf.Cpu;
 
     if (!tag) tag = ++Hw->NextTag;
     if (count > GCL_BATCH_SLOTS) count = GCL_BATCH_SLOTS;
@@ -368,10 +372,8 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
         const GCL6_LAUNCH_EX *l = &Hw->PendingLaunch[s];
         u64 vaCb   = GCL_CTRL_VA_BASE + (16ULL  + s) * GCL_PG;
         u64 vaQmd  = GCL_CTRL_VA_BASE + (80ULL  + s) * GCL_PG;
-        u64 vaPush = GCL_CTRL_VA_BASE + (144ULL + s) * GCL_PG;
         u32 *cb   = (u32 *)(Hw->KernelCbBuf.Cpu   + (SIZE_T)s * GCL_PG);
         u32 *qmd  = (u32 *)(Hw->KernelQmdBuf.Cpu  + (SIZE_T)s * GCL_PG);
-        u32 *push = (u32 *)(Hw->KernelPushBuf.Cpu + (SIZE_T)s * GCL_PG);
         u32 regs = (l->regs < 16U) ? 16U : (l->regs > 255U ? 255U : l->regs);
         /* SM86/GA102 valid shared memory carveouts (KiB): 0, 8, 16, 32, 64, 100.
          * QMDV03_00 encodes SM_CONFIG_SHARED_MEM_SIZE as 1 + (KiB / 4): 1, 3, 5, 9, 17, 26. */
@@ -431,20 +433,27 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
         qmd[49] = (u32)(vaCode >> 32);
         qmd[51] = 0x86U << 24;
 
-        push[0]  = (1U << 29) | (1U << 16) | (1U << 13) | (0x000U >> 2);
-        push[1]  = 0xc7c0U;
-        push[2]  = (1U << 29) | (2U << 16) | (1U << 13) | (0x2a0U >> 2);
-        push[3]  = 0U;
-        push[4]  = 0xfe000000U;
-        push[5]  = (1U << 29) | (2U << 16) | (1U << 13) | (0x7b0U >> 2);
-        push[6]  = 0U;
-        push[7]  = 0xff000000U;
-        push[8]  = (1U << 29) | (1U << 16) | (1U << 13) | (0x2b4U >> 2);
-        push[9]  = (u32)(vaQmd >> 8);
-        push[10] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2c0U >> 2);
-        push[11] = 3U;
+        if (s == 0U) {
+            push = (u32 *)Hw->KernelPushBuf.Cpu;
+            push[0]  = (1U << 29) | (1U << 16) | (1U << 13) | (0x000U >> 2);
+            push[1]  = 0xc7c0U;
+            push[2]  = (1U << 29) | (2U << 16) | (1U << 13) | (0x2a0U >> 2);
+            push[3]  = 0U;
+            push[4]  = 0xfe000000U;
+            push[5]  = (1U << 29) | (2U << 16) | (1U << 13) | (0x7b0U >> 2);
+            push[6]  = 0U;
+            push[7]  = 0xff000000U;
+        }
+        push[8U  + s * 4U + 0U] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2b4U >> 2);
+        push[8U  + s * 4U + 1U] = (u32)(vaQmd >> 8);
+        push[8U  + s * 4U + 2U] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2c0U >> 2);
+        push[8U  + s * 4U + 3U] = 3U;
+    }
 
-        ring[nextPut] = vaPush | (12ULL << 42);
+    {
+        u64 vaPush0 = GCL_CTRL_VA_BASE + 144ULL * GCL_PG;
+        u64 totalWords = 8ULL + (u64)count * 4ULL;
+        ring[nextPut] = vaPush0 | (totalWords << 42);
         nextPut = (nextPut + 1U) % 512U;
     }
 
@@ -465,7 +474,7 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
     Hw->DataDirty = FALSE;
     deadline = (u64)KeQueryPerformanceCounter(NULL).QuadPart + (qpcFreq * 3ULL);
     while (*sem != tag) {
-        if ((u64)KeQueryPerformanceCounter(NULL).QuadPart >= deadline) {
+        if ((++spins & 255U) == 0U && (u64)KeQueryPerformanceCounter(NULL).QuadPart >= deadline) {
             if (Hw->LastWindow != selUserd) {
                 MmioW32(Hw, GCL_WINDOW, selUserd);
                 Hw->LastWindow = selUserd;
@@ -1466,8 +1475,11 @@ NTSTATUS GclHwCopyVram(
 {
     ULONGLONG done = 0;
     NTSTATUS st = STATUS_SUCCESS;
-    /* Cap chunk to 15 MiB so an unaligned user pointer still fits inside 16 MiB PT[1..8] */
-    const ULONGLONG maxChunk = (GCL_STAGING_BYTES - GCL_PG);
+    /* Alternate two disjoint 8 MiB halves (PT[1..4] vs PT[5..8]) so consecutive chunks never
+     * share a GPU VA and cannot observe a stale TLB entry from the previous chunk. */
+    const ULONGLONG halfPages = (GCL_STAGING_PT_COUNT * 512U) / 2U; /* 2048 pages = 8 MiB */
+    const ULONGLONG maxChunk = (halfPages - 1ULL) * GCL_PG;
+    ULONG half = 0U;
 
     if (!Hw->HwReady || !Hw->StagingVa || !UserBuf || !Bytes) {
         return STATUS_INVALID_PARAMETER;
@@ -1485,14 +1497,14 @@ NTSTATUS GclHwCopyVram(
         PMDL mdl = NULL;
         BOOLEAN locked = FALSE;
 
-        if (vecBytes == 0 || nPages > (GCL_STAGING_PT_COUNT * 512U)) {
+        if (vecBytes == 0 || nPages > halfPages) {
             return STATUS_INVALID_PARAMETER;
         }
 
         mdl = IoAllocateMdl(uptr, (ULONG)vecBytes, FALSE, FALSE, NULL);
         if (!mdl) return STATUS_INSUFFICIENT_RESOURCES;
 
-        LARGE_INTEGER freq, t0, t1, t2, t3, t4;
+        LARGE_INTEGER freq, t0, t1, t2, t3;
         KeQueryPerformanceCounter(&freq);
         t0 = KeQueryPerformanceCounter(NULL);
 
@@ -1511,7 +1523,8 @@ NTSTATUS GclHwCopyVram(
             GCL6_LAUNCH_EX copyEx;
             ULONGLONG nVec = vecBytes / 16ULL;
             ULONG blocks = (ULONG)((nVec + 255ULL) / 256ULL);
-            ULONGLONG hostVa = GCL_STAGING_VA_BASE + (ULONGLONG)pageOff;
+            ULONGLONG baseSlot = (ULONGLONG)half * halfPages;
+            ULONGLONG hostVa = GCL_STAGING_VA_BASE + baseSlot * GCL_PG + (ULONGLONG)pageOff;
             ULONGLONG srcVa = IsWrite ? hostVa : (GpuVa + Offset + done);
             ULONGLONG dstVa = IsWrite ? (GpuVa + Offset + done) : hostVa;
             UINT32 n32 = (UINT32)nVec;
@@ -1521,12 +1534,15 @@ NTSTATUS GclHwCopyVram(
 
             ExAcquireFastMutex(&Hw->SubmitLock);
             for (i = 0; i < nPages; i++) {
-                ULONG ptIdx = GCL_STAGING_PT_START + (i / 512U);
-                ((u64 *)Hw->UserPts[ptIdx].Cpu)[i % 512U] = GclMakePteSys((u64)pfns[i] << 12);
+                ULONG slot = (ULONG)baseSlot + i;
+                ULONG ptIdx = GCL_STAGING_PT_START + (slot / 512U);
+                ((u64 *)Hw->UserPts[ptIdx].Cpu)[slot % 512U] = GclMakePteSys((u64)pfns[i] << 12);
             }
+            Hw->DataDirty = TRUE;
             KeMemoryBarrier();
             GclTlbInvalidate(Hw);
             ExReleaseFastMutex(&Hw->SubmitLock);
+            half ^= 1U;
             t2 = KeQueryPerformanceCounter(NULL);
 
             RtlZeroMemory(&copyEx, sizeof(copyEx));

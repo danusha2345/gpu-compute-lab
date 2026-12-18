@@ -466,25 +466,28 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
         Hw->LastWindow = selUserd;
     }
     MmioW32(Hw, offUserd + GCL_GP_PUT, nextPut);
-    if (GclPraminFlush(Hw) != 0) return -5;
-    Hw->Put = nextPut;
     KeMemoryBarrier();
     MmioW32(Hw, GCL_DOORBELL, Hw->Runlist << 16);
+    Hw->Put = nextPut;
 
     Hw->DataDirty = FALSE;
-    deadline = (u64)KeQueryPerformanceCounter(NULL).QuadPart + (qpcFreq * 3ULL);
+    deadline = 0ULL;
     while (*sem != tag) {
-        if ((++spins & 255U) == 0U && (u64)KeQueryPerformanceCounter(NULL).QuadPart >= deadline) {
-            if (Hw->LastWindow != selUserd) {
-                MmioW32(Hw, GCL_WINDOW, selUserd);
-                Hw->LastWindow = selUserd;
+        if ((++spins & 255U) == 0U) {
+            u64 now = (u64)KeQueryPerformanceCounter(NULL).QuadPart;
+            if (!deadline) deadline = now + (qpcFreq * 3ULL);
+            else if (now >= deadline) {
+                if (Hw->LastWindow != selUserd) {
+                    MmioW32(Hw, GCL_WINDOW, selUserd);
+                    Hw->LastWindow = selUserd;
+                }
+                Hw->PendingSemVal = ((u64)MmioR32(Hw, offUserd + GCL_GP_GET) << 32) | *sem;
+                Hw->SeqDiag[0] = MmioR32(Hw, 0x400108U); /* PGRAPH_EXCEPTION */
+                Hw->SeqDiag[1] = MmioR32(Hw, 0x400700U); /* PGRAPH_STATUS */
+                Hw->SeqDiag[2] = MmioR32(Hw, 0x400704U); /* PGRAPH_TRAPPED_ADDR */
+                Hw->SeqDiag[3] = MmioR32(Hw, 0x400708U); /* PGRAPH_TRAPPED_DATA_LO */
+                return -110;
             }
-            Hw->PendingSemVal = ((u64)MmioR32(Hw, offUserd + GCL_GP_GET) << 32) | *sem;
-            Hw->SeqDiag[0] = MmioR32(Hw, 0x400108U); /* PGRAPH_EXCEPTION */
-            Hw->SeqDiag[1] = MmioR32(Hw, 0x400700U); /* PGRAPH_STATUS */
-            Hw->SeqDiag[2] = MmioR32(Hw, 0x400704U); /* PGRAPH_TRAPPED_ADDR */
-            Hw->SeqDiag[3] = MmioR32(Hw, 0x400708U); /* PGRAPH_TRAPPED_DATA_LO */
-            return -110;
         }
         YieldProcessor();
     }

@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <tlhelp32.h>
 #include <intrin.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -78,8 +79,53 @@ static void restore_12(void *target, const uint8_t *saved) {
     VirtualProtect(target, 16, old, &old);
 }
 
+static void rebind_iat(HMODULE mod, const char *dll_name, HMODULE repl) {
+    if (!mod || !repl || mod == repl) return;
+    uint8_t *base = (uint8_t *)mod;
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    IMAGE_NT_HEADERS64 *nt = (IMAGE_NT_HEADERS64 *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    IMAGE_DATA_DIRECTORY *dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir->VirtualAddress || !dir->Size) return;
+    IMAGE_IMPORT_DESCRIPTOR *imp = (IMAGE_IMPORT_DESCRIPTOR *)(base + dir->VirtualAddress);
+    for (; imp->Name; imp++) {
+        const char *name = (const char *)(base + imp->Name);
+        if (_stricmp(name, dll_name) != 0) continue;
+        IMAGE_THUNK_DATA64 *orig = (IMAGE_THUNK_DATA64 *)(base + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
+        IMAGE_THUNK_DATA64 *iat  = (IMAGE_THUNK_DATA64 *)(base + imp->FirstThunk);
+        for (; orig->u1.AddressOfData; orig++, iat++) {
+            if (IMAGE_SNAP_BY_ORDINAL64(orig->u1.Ordinal)) continue;
+            IMAGE_IMPORT_BY_NAME *ibn = (IMAGE_IMPORT_BY_NAME *)(base + orig->u1.AddressOfData);
+            FARPROC fn = GetProcAddress(repl, (LPCSTR)ibn->Name);
+            if (fn && (void *)(uintptr_t)iat->u1.Function != (void *)fn) {
+                DWORD old = 0;
+                if (VirtualProtect(&iat->u1.Function, sizeof(iat->u1.Function), PAGE_READWRITE, &old)) {
+                    iat->u1.Function = (ULONGLONG)(uintptr_t)fn;
+                    VirtualProtect(&iat->u1.Function, sizeof(iat->u1.Function), old, &old);
+                }
+            }
+        }
+    }
+}
+
+static void rebind_all_modules(const char *dll_name, HMODULE repl) {
+    if (!repl) return;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
+    if (snap == INVALID_HANDLE_VALUE) return;
+    MODULEENTRY32W me;
+    me.dwSize = sizeof(me);
+    if (Module32FirstW(snap, &me)) {
+        do {
+            if (me.hModule && me.hModule != repl) rebind_iat(me.hModule, dll_name, repl);
+        } while (Module32NextW(snap, &me));
+    }
+    CloseHandle(snap);
+}
+
 static HMODULE WINAPI hook_LLEW(LPCWSTR name, HANDLE h, DWORD f);
 static HMODULE load_redir(HMODULE *slot, const wchar_t *path) {
+    int loaded_now = 0;
     if (!*slot && path && path[0]) {
         g_in_hook = 1;
         if (g_cs_ready) EnterCriticalSection(&g_hook_cs);
@@ -87,9 +133,14 @@ static HMODULE load_redir(HMODULE *slot, const wchar_t *path) {
             restore_12(g_p_llew, g_orig_llew);
             *slot = ((fn_LLEW)g_p_llew)(path, NULL, 0);
             patch_12(g_p_llew, hook_LLEW, NULL);
+            loaded_now = (*slot != NULL);
         }
         if (g_cs_ready) LeaveCriticalSection(&g_hook_cs);
         g_in_hook = 0;
+    }
+    if (loaded_now) {
+        if (slot == &g_gcl_nvcuda) rebind_all_modules("nvcuda.dll", *slot);
+        else if (slot == &g_gcl_nvml) rebind_all_modules("nvml.dll", *slot);
     }
     return *slot;
 }
@@ -104,6 +155,9 @@ static HMODULE WINAPI hook_LLEW(LPCWSTR name, HANDLE h, DWORD f) {
             return load_redir(&g_gcl_nvcuvid, g_path_nvcuvid);
         if (match_dll_w(name, L"nvml.dll", L"nvml"))
             return load_redir(&g_gcl_nvml, g_path_nvml);
+        /* Pre-load our nvcuda.dll before any dynamic DLL load so its static IAT binds to us instead of System32 */
+        if (!g_gcl_nvcuda && g_path_nvcuda[0] && !(f & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE)))
+            load_redir(&g_gcl_nvcuda, g_path_nvcuda);
     }
     g_in_hook = 1;
     if (g_cs_ready) EnterCriticalSection(&g_hook_cs);
@@ -112,6 +166,16 @@ static HMODULE WINAPI hook_LLEW(LPCWSTR name, HANDLE h, DWORD f) {
     patch_12(g_p_llew, hook_LLEW, NULL);
     if (g_cs_ready) LeaveCriticalSection(&g_hook_cs);
     g_in_hook = 0;
+    if (r && !(f & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE))) {
+        if (g_gcl_nvcuda) rebind_iat(r, "nvcuda.dll", g_gcl_nvcuda);
+        if (g_gcl_nvml)   rebind_iat(r, "nvml.dll",   g_gcl_nvml);
+    }
+    if (!r && getenv("GCL6_REDIR_LOG")) {
+        DWORD e = GetLastError();
+        fprintf(stderr, "[redir] LLEW FAIL name='%ls' f=0x%lx gle=%lu\n", name ? name : L"(null)", (unsigned long)f, (unsigned long)e);
+        fflush(stderr);
+        SetLastError(e);
+    }
     return r;
 }
 
@@ -133,21 +197,31 @@ static HMODULE WINAPI hook_LLEA(LPCSTR name, HANDLE h, DWORD f) {
     patch_12(g_p_llea, hook_LLEA, NULL);
     if (g_cs_ready) LeaveCriticalSection(&g_hook_cs);
     g_in_hook = 0;
+    if (!r && getenv("GCL6_REDIR_LOG")) {
+        DWORD e = GetLastError();
+        fprintf(stderr, "[redir] LLEA FAIL name='%s' f=0x%lx gle=%lu\n", name ? name : "(null)", (unsigned long)f, (unsigned long)e);
+        fflush(stderr);
+        SetLastError(e);
+    }
     return r;
 }
 
 typedef BOOL (WINAPI *fn_CPW)(LPCWSTR, LPWSTR, LPSECURITY_ATTRIBUTES, LPSECURITY_ATTRIBUTES, BOOL, DWORD, LPVOID, LPCWSTR, LPSTARTUPINFOW, LPPROCESS_INFORMATION);
 static uint8_t g_orig_cpw[12];
 static void *g_p_cpw = NULL;
-static void inject_redir(HANDLE hProc) {
-    if (!g_self_path[0]) return;
-    size_t dbytes = (wcslen(g_self_path) + 1) * sizeof(wchar_t);
+static void inject_dll_w(HANDLE hProc, const wchar_t *path) {
+    if (!path || !path[0]) return;
+    size_t dbytes = (wcslen(path) + 1) * sizeof(wchar_t);
     void *rem = VirtualAllocEx(hProc, NULL, dbytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (rem && WriteProcessMemory(hProc, rem, g_self_path, dbytes, NULL)) {
+    if (rem && WriteProcessMemory(hProc, rem, path, dbytes, NULL)) {
         LPTHREAD_START_ROUTINE ll = (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleA("kernel32.dll"), "LoadLibraryW");
         HANDLE th = CreateRemoteThread(hProc, NULL, 0, ll, rem, 0, NULL);
         if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
     }
+}
+static void inject_redir(HANDLE hProc) {
+    /* Inject gcl_redirect.dll into child process so hooks + IAT rebinding cover static & dynamic imports */
+    inject_dll_w(hProc, g_self_path);
 }
 static BOOL WINAPI hook_CPW(LPCWSTR app, LPWSTR cmd, LPSECURITY_ATTRIBUTES pa, LPSECURITY_ATTRIBUTES ta,
                             BOOL inh, DWORD flags, LPVOID env, LPCWSTR cwd, LPSTARTUPINFOW si, LPPROCESS_INFORMATION pi) {

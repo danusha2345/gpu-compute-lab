@@ -30,6 +30,7 @@ typedef void *CUevent;
 #define CUDA_ERROR_NO_DEVICE 100
 #define CUDA_ERROR_INVALID_DEVICE 101
 #define CUDA_ERROR_INVALID_IMAGE 200
+#define CUDA_ERROR_FILE_NOT_FOUND 301
 #define CUDA_ERROR_INVALID_CONTEXT 201
 #define CUDA_ERROR_NOT_FOUND 500
 #define CUDA_ERROR_NOT_READY 600
@@ -532,6 +533,7 @@ DLLEXPORT CUresult cuInit(unsigned int Flags) {
     ensure_cs();
     EnterCriticalSection(&g_cs);
     if (!g_inited) {
+        if (getenv("GCL6_AFTER_LOG")) g_after_glob = 1;
         const char *noboot = getenv("GCL6_NO_HW_BOOT");
         for (int i = 0; i < GCL_MAX_DEVS; i++) {
             char path[32];
@@ -792,6 +794,7 @@ DLLEXPORT CUresult cuDeviceGetPCIBusId(char *pciBusId, int len, CUdevice dev) {
     if (!pciBusId || len <= 0 || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
     uint32_t bdf = (uint32_t)g_devs[dev].bdf;
     snprintf(pciBusId, (size_t)len, "0000:%02X:%02X.%X", (bdf >> 8) & 0xff, (bdf >> 3) & 0x1f, bdf & 7);
+    NLOG("[nvcuda] cuDeviceGetPCIBusId(%d) -> '%s'\n", dev, pciBusId);
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuDeviceGetUuid(uint8_t *uuid, CUdevice dev) {
@@ -1360,6 +1363,7 @@ DLLEXPORT CUresult cuMemFreeHost(void *p) {
 /* ===== Module / Function / Launch API ===== */
 DLLEXPORT CUresult cuModuleLoadData(CUmodule *module, const void *image) {
     if (!module || !image) return CUDA_ERROR_INVALID_VALUE;
+    NLOG("[nvcuda] cuModuleLoadData(img=%p, magic=0x%08x)\n", image, *(const uint32_t *)image);
     size_t clen = 0; int owned = 0;
     const uint8_t *cubin = extract_cubin_from_fatbin((const uint8_t *)image, &clen, &owned);
     NLOG("[nvcuda] cuModuleLoadData(%p) -> cubin=%p len=%zu\n", image, cubin, clen);
@@ -1388,6 +1392,24 @@ DLLEXPORT CUresult cuModuleLoadData(CUmodule *module, const void *image) {
 DLLEXPORT CUresult cuModuleLoadDataEx(CUmodule *m, const void *img, unsigned int numOpt, void *opt, void **optVal) {
     (void)numOpt; (void)opt; (void)optVal;
     return cuModuleLoadData(m, img);
+}
+DLLEXPORT CUresult cuModuleLoad(CUmodule *module, const char *fname) {
+    if (!module || !fname || !fname[0]) return CUDA_ERROR_INVALID_VALUE;
+    FILE *fp = fopen(fname, "rb");
+    if (!fp) { NLOG("[nvcuda] cuModuleLoad('%s') -> FILE_NOT_FOUND\n", fname); return CUDA_ERROR_FILE_NOT_FOUND; }
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return CUDA_ERROR_UNKNOWN; }
+    long sz = ftell(fp);
+    if (sz <= 0 || fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return CUDA_ERROR_INVALID_IMAGE; }
+    void *buf = malloc((size_t)sz + 1);
+    if (!buf) { fclose(fp); return CUDA_ERROR_OUT_OF_MEMORY; }
+    size_t nr = fread(buf, 1, (size_t)sz, fp);
+    fclose(fp);
+    if (nr != (size_t)sz) { free(buf); return CUDA_ERROR_UNKNOWN; }
+    ((char *)buf)[sz] = 0;
+    CUresult r = cuModuleLoadData(module, buf);
+    free(buf);
+    NLOG("[nvcuda] cuModuleLoad('%s', sz=%ld) -> %d\n", fname, sz, (int)r);
+    return r;
 }
 DLLEXPORT CUresult cuModuleLoadFatBinary(CUmodule *m, const void *fatCubin) { return cuModuleLoadData(m, fatCubin); }
 static uint64_t fnv1a64(const char *s) {
@@ -2610,9 +2632,9 @@ DLLEXPORT CUresult cuDeviceGetLuid(char *luid, unsigned int *nodeMask, CUdevice 
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuDeviceGetByPCIBusId(CUdevice *dev, const char *pciBusId) {
-    (void)pciBusId;
     if (!dev || !g_ndevs) return CUDA_ERROR_INVALID_DEVICE;
     *dev = 0;
+    NLOG("[nvcuda] cuDeviceGetByPCIBusId('%s') -> 0\n", pciBusId ? pciBusId : "(null)");
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuDeviceGetP2PAttribute(int *value, int attrib, CUdevice src, CUdevice dst) {
@@ -2654,7 +2676,7 @@ typedef struct {
     int dev;
     int used;
 } gcl_uva_pin;
-#define GCL_MAX_UVA_PINS 256
+#define GCL_MAX_UVA_PINS 1024
 static gcl_uva_pin g_uva[GCL_MAX_UVA_PINS];
 
 static uint64_t find_uva_va(const void *p, size_t len, int dev) {
@@ -5103,6 +5125,7 @@ static const struct gcl_sym g_syms[] = {
     { "cuMemAllocHost", (void *)cuMemAllocHost_v2 },
     { "cuMemAllocHost_v2", (void *)cuMemAllocHost_v2 },
     { "cuMemFreeHost", (void *)cuMemFreeHost },
+    { "cuModuleLoad", (void *)cuModuleLoad },
     { "cuModuleLoadData", (void *)cuModuleLoadData },
     { "cuModuleLoadDataEx", (void *)cuModuleLoadDataEx },
     { "cuModuleLoadFatBinary", (void *)cuModuleLoadFatBinary },

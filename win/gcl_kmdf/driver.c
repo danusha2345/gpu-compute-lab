@@ -189,6 +189,12 @@ VOID Gcl6EvtFileCleanup(_In_ WDFFILEOBJECT FileObject)
     for (i = 0; i < GCL6_MAX_BUFS; i++) {
         GCL6_BUF *b = &ext->Bufs[i];
         if (!b->Used || b->Owner != FileObject) continue;
+        if (b->IsVram && !b->IsVmm) {
+            WdfSpinLockAcquire(ext->HwLock);
+            if (ext->VramPoolOff >= b->Len) ext->VramPoolOff -= b->Len;
+            else ext->VramPoolOff = 0ULL;
+            WdfSpinLockRelease(ext->HwLock);
+        }
         if (b->IsVmm) {
             GclHwVmmFreeVa(&ext->Hw, b->Va, b->VramPages);
         } else if (b->IsGpuVram) {

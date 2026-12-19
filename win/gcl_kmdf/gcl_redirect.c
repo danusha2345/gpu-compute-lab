@@ -252,6 +252,20 @@ static LONG CALLBACK gcl_veh(PEXCEPTION_POINTERS ep) {
         fprintf(stderr, "[veh] code=0x%08lx rip=0x%llx (%s + 0x%llx)\n",
                 (unsigned long)code, (unsigned long long)rip, modname,
                 (unsigned long long)(mod ? (rip - (uintptr_t)mod) : 0));
+        if (ep->ContextRecord && ep->ContextRecord->Rsp) {
+            uintptr_t ret = *(uintptr_t *)(uintptr_t)ep->ContextRecord->Rsp;
+            HMODULE rmod = NULL;
+            char rname[MAX_PATH] = "?";
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   (LPCSTR)ret, &rmod) && rmod) {
+                GetModuleFileNameA(rmod, rname, sizeof(rname));
+            }
+            fprintf(stderr, "[veh] caller=0x%llx (%s + 0x%llx) rax=0x%llx rcx=0x%llx rdx=0x%llx\n",
+                    (unsigned long long)ret, rname, (unsigned long long)(rmod ? (ret - (uintptr_t)rmod) : 0),
+                    (unsigned long long)ep->ContextRecord->Rax,
+                    (unsigned long long)ep->ContextRecord->Rcx,
+                    (unsigned long long)ep->ContextRecord->Rdx);
+        }
         fflush(stderr);
     }
     return EXCEPTION_CONTINUE_SEARCH;

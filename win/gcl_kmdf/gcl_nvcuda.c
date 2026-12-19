@@ -160,6 +160,7 @@ typedef struct {
 typedef struct {
     LARGE_INTEGER ts;
     int recorded;
+    int32_t cap_node_plus1;
 } gcl_drv_event;
 
 static CRITICAL_SECTION g_cs;
@@ -1828,7 +1829,25 @@ static CUresult ensure_prog_loaded(gcl_drv_func *fn) {
 }
 
 /* static int g_capturing defined earlier */
-static void gcl_capture_push(const GCL6_LAUNCH_EX *ex, gcl_drv_func *fn, unsigned int dyn_shmem, int dev);
+static uint32_t g_cap_ev_rec = 0, g_cap_ev_wait = 0;
+static uintptr_t g_cap_streams[32];
+static int32_t g_cap_stream_last[32];
+static int32_t g_cap_stream_xdep[32];
+static uint32_t g_cap_nstreams = 0;
+static uint8_t g_cap_node_sidx[4096];
+static uint8_t gcl_cap_track_stream(CUstream h) {
+    uintptr_t v = (uintptr_t)h;
+    for (uint32_t i = 0; i < g_cap_nstreams; ++i) if (g_cap_streams[i] == v) return (uint8_t)i;
+    if (g_cap_nstreams < 32) {
+        uint32_t idx = g_cap_nstreams++;
+        g_cap_streams[idx] = v;
+        g_cap_stream_last[idx] = -1;
+        g_cap_stream_xdep[idx] = -1;
+        return (uint8_t)idx;
+    }
+    return 31;
+}
+static void gcl_capture_push(const GCL6_LAUNCH_EX *ex, gcl_drv_func *fn, unsigned int dyn_shmem, int dev, CUstream hStream);
 
 DLLEXPORT CUresult cuLaunchKernel(
     CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz,
@@ -1877,7 +1896,7 @@ DLLEXPORT CUresult cuLaunchKernel(
         }
     }
     if (g_capturing) {
-        gcl_capture_push(ex, fn, sharedMemBytes, fn->dev);
+        gcl_capture_push(ex, fn, sharedMemBytes, fn->dev, hStream);
         return CUDA_SUCCESS;
     }
     dc->nbatch++;
@@ -1967,8 +1986,16 @@ DLLEXPORT CUresult cuEventCreate(CUevent *phEvent, unsigned int Flags) {
 }
 DLLEXPORT CUresult cuEventDestroy_v2(CUevent hEvent) { free(hEvent); return CUDA_SUCCESS; }
 DLLEXPORT CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
-    (void)hStream;
     if (!hEvent) return CUDA_ERROR_INVALID_VALUE;
+    if (g_capturing) {
+        uint8_t si = gcl_cap_track_stream(hStream);
+        int32_t last = g_cap_stream_last[si];
+        if (g_cap_stream_xdep[si] > last) last = g_cap_stream_xdep[si];
+        ((gcl_drv_event *)hEvent)->cap_node_plus1 = (last >= 0) ? (last + 1) : 0;
+        g_cap_ev_rec++;
+        return CUDA_SUCCESS;
+    }
+    (void)hStream;
     flush_queued_batches_only();
     QueryPerformanceCounter(&((gcl_drv_event *)hEvent)->ts);
     ((gcl_drv_event *)hEvent)->recorded = 1;
@@ -2514,14 +2541,26 @@ static int et_2131_s4(uint64_t a0, uint64_t a1, uint64_t a2) {
     return 0;
 }
 
-static const void *g_et_2131[25] = {
+static int et_2131_unsupported(void) { return CUDA_ERROR_NOT_SUPPORTED; }
+
+static const void *g_et_2131[64] = {
     (const void *)(uintptr_t)sizeof(g_et_2131),
     (const void *)et_s1,  (const void *)et_s2,  (const void *)et_s3,  (const void *)et_2131_s4,
     (const void *)et_s5,  (const void *)et_s6,  (const void *)et_s7,  (const void *)et_s8,
     (const void *)et_s9,  (const void *)et_s10, (const void *)et_s11, (const void *)et_s12,
     (const void *)et_s13, (const void *)et_s14, (const void *)et_s15, (const void *)et_s16,
     (const void *)et_s17, (const void *)et_s18, (const void *)et_s19, (const void *)et_s20,
-    (const void *)et_s21, (const void *)et_s22, (const void *)et_s23, (const void *)et_s24
+    (const void *)et_s21, (const void *)et_s22, (const void *)et_s23, (const void *)et_s24,
+    (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported,
+    (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported,
+    (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported,
+    (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported,
+    (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported,
+    (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported,
+    (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported,
+    (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported,
+    (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported,
+    (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported
 };
 
 DLLEXPORT CUresult cuGetExportTable(const void **ppExportTable, const void *pExportTableId) {
@@ -3282,6 +3321,8 @@ typedef struct gcl_graph_s {
     unsigned int node_dyn_shmem[GCL_MAX_GRAPH_NODES];
     void *node_param_ptrs[GCL_MAX_GRAPH_NODES][64];
     uint32_t node_seg_start[GCL_MAX_GRAPH_NODES];
+    uint8_t node_stream[GCL_MAX_GRAPH_NODES];
+    int32_t node_max_xdep[GCL_MAX_GRAPH_NODES];
     uint8_t seg_dirty[GCL_MAX_GRAPH_NODES];
     gcl_graph_aux aux[GCL_MAX_GRAPH_NODES];
     uint32_t seg_handle[GCL_MAX_GRAPH_NODES];
@@ -3291,15 +3332,21 @@ typedef struct gcl_graph_s {
 
 static gcl_graph *g_cap_graph = NULL;
 
-static void gcl_capture_push(const GCL6_LAUNCH_EX *ex, gcl_drv_func *fn, unsigned int dyn_shmem, int dev) {
+static void gcl_capture_push(const GCL6_LAUNCH_EX *ex, gcl_drv_func *fn, unsigned int dyn_shmem, int dev, CUstream hStream) {
     if (!g_cap_graph || g_cap_graph->count >= GCL_MAX_GRAPH_NODES) return;
     uint32_t idx = g_cap_graph->count++;
+    uint8_t si = gcl_cap_track_stream(hStream);
+    if (idx < 4096) g_cap_node_sidx[idx] = si;
     g_cap_graph->dev = dev;
     g_cap_graph->aux[idx].kind = 0;
     g_cap_graph->nodes[idx] = *ex;
     g_cap_graph->node_fn[idx] = fn;
     g_cap_graph->node_dyn_shmem[idx] = dyn_shmem;
     g_cap_graph->node_seg_start[idx] = 0xFFFFFFFFU;
+    g_cap_graph->node_stream[idx] = si;
+    g_cap_graph->node_max_xdep[idx] = g_cap_stream_xdep[si];
+    g_cap_stream_last[si] = (int32_t)idx;
+    g_cap_stream_xdep[si] = -1;
     if (g_cap_graph->meta) {
         g_cap_graph->meta->refs[idx] = (gcl_gnode_ref){ GCL_GNODE_MAGIC, idx, g_cap_graph };
     }
@@ -3682,6 +3729,9 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
 DLLEXPORT CUresult cuStreamBeginCapture_v2(CUstream hStream, int mode) {
     (void)hStream; (void)mode;
     g_capturing = 1;
+    g_cap_ev_rec = 0; g_cap_ev_wait = 0; g_cap_nstreams = 0;
+    for (int i = 0; i < 32; ++i) { g_cap_stream_last[i] = -1; g_cap_stream_xdep[i] = -1; }
+    gcl_cap_track_stream(hStream);
     if (g_cap_graph) {
         if (g_cap_graph->meta && InterlockedDecrement(&g_cap_graph->meta->refcnt) == 0) free(g_cap_graph->meta);
         free(g_cap_graph);
@@ -3699,6 +3749,30 @@ DLLEXPORT CUresult cuStreamBeginCapture(CUstream hStream, int mode) { return cuS
 DLLEXPORT CUresult cuStreamEndCapture(CUstream hStream, CUgraph *phGraph) {
     (void)hStream;
     if (!phGraph || !g_capturing || !g_cap_graph) return CUDA_ERROR_INVALID_VALUE;
+    if (getenv("GCL6_GRAPH_PROF") && g_cap_graph->count >= 16) {
+        uint32_t max_smem = 0, max_lmem = 0, max_regs = 0;
+        for (uint32_t i = 0; i < g_cap_graph->count; ++i) {
+            if (g_cap_graph->aux[i].kind != 0) continue;
+            if (g_cap_graph->nodes[i].shared_bytes > max_smem) max_smem = g_cap_graph->nodes[i].shared_bytes;
+            if (g_cap_graph->nodes[i].lmem_bytes > max_lmem) max_lmem = g_cap_graph->nodes[i].lmem_bytes;
+            if (g_cap_graph->nodes[i].regs > max_regs) max_regs = g_cap_graph->nodes[i].regs;
+        }
+        fprintf(stderr, "[GCL-CAP] nodes=%u streams=%u ev_rec=%u ev_wait=%u max_smem=%u max_lmem=%u max_regs=%u\n",
+                g_cap_graph->count, g_cap_nstreams, g_cap_ev_rec, g_cap_ev_wait, max_smem, max_lmem, max_regs);
+        uint32_t show = g_cap_graph->count < 40 ? g_cap_graph->count : 40;
+        for (uint32_t i = 0; i < show; ++i) {
+            if (g_cap_graph->aux[i].kind != 0) {
+                fprintf(stderr, "  [%u] AUX kind=%u len=%llu\n", i, g_cap_graph->aux[i].kind, (unsigned long long)g_cap_graph->aux[i].len);
+            } else {
+                const GCL6_LAUNCH_EX *n = &g_cap_graph->nodes[i];
+                const char *nm = g_cap_graph->node_fn[i] ? g_cap_graph->node_fn[i]->name : "?";
+                fprintf(stderr, "  [%u] s=%u %s grid=(%u,%u,%u) blk=(%u,%u,%u) smem=%u lmem=%u regs=%u\n",
+                        i, g_cap_node_sidx[i], nm, n->grid[0], n->grid[1], n->grid[2], n->block[0], n->block[1], n->block[2],
+                        n->shared_bytes, n->lmem_bytes, n->regs);
+            }
+        }
+        fflush(stderr);
+    }
     *phGraph = g_cap_graph;
     g_cap_graph = NULL;
     g_capturing = 0;
@@ -3710,7 +3784,15 @@ DLLEXPORT CUresult cuStreamIsCapturing(CUstream hStream, int *captureStatus) {
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int Flags) {
-    (void)hStream; (void)hEvent; (void)Flags;
+    (void)Flags;
+    if (g_capturing) {
+        uint8_t si = gcl_cap_track_stream(hStream);
+        int32_t evn = hEvent ? (((gcl_drv_event *)hEvent)->cap_node_plus1 - 1) : -1;
+        if (evn >= 0 && evn > g_cap_stream_xdep[si]) g_cap_stream_xdep[si] = evn;
+        g_cap_ev_wait++;
+        return CUDA_SUCCESS;
+    }
+    (void)hStream; (void)hEvent;
     return flush_all_batches();
 }
 DLLEXPORT CUresult cuStreamAttachMemAsync(CUstream hStream, CUdeviceptr dptr, size_t length, unsigned int flags) {

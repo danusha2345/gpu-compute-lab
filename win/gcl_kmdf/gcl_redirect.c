@@ -5,15 +5,19 @@
 #include <string.h>
 
 static HMODULE g_gcl_nvcuda = NULL;
-static const wchar_t *GCL_NVCUDA_PATH = L"E:\\gpu-compute-lab\\win\\gcl_kmdf\\nvcuda.dll";
+static HMODULE g_gcl_nvenc  = NULL;
+static HMODULE g_gcl_nvcuvid = NULL;
+static const wchar_t *GCL_NVCUDA_PATH  = L"E:\\gpu-compute-lab\\win\\gcl_kmdf\\nvcuda.dll";
+static const wchar_t *GCL_NVENC_PATH   = L"E:\\gpu-compute-lab\\win\\gcl_kmdf\\nvEncodeAPI64.dll";
+static const wchar_t *GCL_NVCUVID_PATH = L"E:\\gpu-compute-lab\\win\\gcl_kmdf\\nvcuvid.dll";
 static __declspec(thread) int g_in_hook = 0;
 
-static int is_nvcuda_w(const wchar_t *s) {
+static int match_dll_w(const wchar_t *s, const wchar_t *a, const wchar_t *b) {
     if (!s) return 0;
     const wchar_t *base = wcsrchr(s, L'\\');
     if (!base) base = wcsrchr(s, L'/');
     base = base ? base + 1 : s;
-    return _wcsicmp(base, L"nvcuda.dll") == 0 || _wcsicmp(base, L"nvcuda") == 0;
+    return _wcsicmp(base, a) == 0 || _wcsicmp(base, b) == 0;
 }
 
 typedef HMODULE (WINAPI *fn_LLEW)(LPCWSTR, HANDLE, DWORD);
@@ -44,28 +48,26 @@ static void restore_12(void *target, const uint8_t *saved) {
     VirtualProtect(target, 16, old, &old);
 }
 
+static HMODULE WINAPI hook_LLEW(LPCWSTR name, HANDLE h, DWORD f);
+static HMODULE load_redir(HMODULE *slot, const wchar_t *path) {
+    if (!*slot) {
+        g_in_hook = 1;
+        restore_12(g_p_llew, g_orig_llew);
+        *slot = ((fn_LLEW)g_p_llew)(path, NULL, 0);
+        patch_12(g_p_llew, hook_LLEW, NULL);
+        g_in_hook = 0;
+    }
+    return *slot;
+}
+
 static HMODULE WINAPI hook_LLEW(LPCWSTR name, HANDLE h, DWORD f) {
-    if (!g_in_hook && is_nvcuda_w(name)) {
-        if (!g_gcl_nvcuda) {
-            g_in_hook = 1;
-            restore_12(g_p_llew, g_orig_llew);
-            g_gcl_nvcuda = ((fn_LLEW)g_p_llew)(GCL_NVCUDA_PATH, NULL, 0);
-            patch_12(g_p_llew, hook_LLEW, NULL);
-            g_in_hook = 0;
-        }
-        if (getenv("GCL6_NVCUDA_LOG")) {
-            uintptr_t ra = (uintptr_t)_ReturnAddress();
-            HMODULE cm = NULL;
-            char cname[MAX_PATH] = "?";
-            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                   (LPCSTR)ra, &cm) && cm) {
-                GetModuleFileNameA(cm, cname, sizeof(cname));
-            }
-            fprintf(stderr, "[redir] nvcuda.dll -> GCL6 (%p) from %s+0x%llx\n",
-                    g_gcl_nvcuda, cname, (unsigned long long)(cm ? (ra - (uintptr_t)cm) : 0));
-            fflush(stderr);
-        }
-        return g_gcl_nvcuda;
+    if (!g_in_hook) {
+        if (match_dll_w(name, L"nvcuda.dll", L"nvcuda"))
+            return load_redir(&g_gcl_nvcuda, GCL_NVCUDA_PATH);
+        if (match_dll_w(name, L"nvEncodeAPI64.dll", L"nvEncodeAPI64"))
+            return load_redir(&g_gcl_nvenc, GCL_NVENC_PATH);
+        if (match_dll_w(name, L"nvcuvid.dll", L"nvcuvid"))
+            return load_redir(&g_gcl_nvcuvid, GCL_NVCUVID_PATH);
     }
     g_in_hook = 1;
     restore_12(g_p_llew, g_orig_llew);
@@ -86,19 +88,9 @@ static LONG CALLBACK gcl_veh(PEXCEPTION_POINTERS ep) {
                                (LPCSTR)rip, &mod) && mod) {
             GetModuleFileNameA(mod, modname, sizeof(modname));
         }
-        fprintf(stderr, "[veh] code=0x%08lx rip=0x%llx (%s + 0x%llx) av_rw=%llu av_addr=0x%llx\n",
+        fprintf(stderr, "[veh] code=0x%08lx rip=0x%llx (%s + 0x%llx)\n",
                 (unsigned long)code, (unsigned long long)rip, modname,
-                (unsigned long long)(mod ? (rip - (uintptr_t)mod) : 0),
-                (unsigned long long)(ep->ExceptionRecord->NumberParameters > 0 ? ep->ExceptionRecord->ExceptionInformation[0] : 0),
-                (unsigned long long)(ep->ExceptionRecord->NumberParameters > 1 ? ep->ExceptionRecord->ExceptionInformation[1] : 0));
-        if (ep->ContextRecord) {
-            PCONTEXT c = ep->ContextRecord;
-            fprintf(stderr, "[veh] rax=%llx rbx=%llx rcx=%llx rdx=%llx rsi=%llx rdi=%llx r8=%llx r9=%llx\n",
-                    (unsigned long long)c->Rax, (unsigned long long)c->Rbx,
-                    (unsigned long long)c->Rcx, (unsigned long long)c->Rdx,
-                    (unsigned long long)c->Rsi, (unsigned long long)c->Rdi,
-                    (unsigned long long)c->R8,  (unsigned long long)c->R9);
-        }
+                (unsigned long long)(mod ? (rip - (uintptr_t)mod) : 0));
         fflush(stderr);
     }
     return EXCEPTION_CONTINUE_SEARCH;
@@ -121,9 +113,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     (void)hinst; (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
         int log = getenv("GCL6_NVCUDA_LOG") ? 1 : 0;
-        if (log) {
-            AddVectoredExceptionHandler(1, gcl_veh);
-        }
+        if (log) AddVectoredExceptionHandler(1, gcl_veh);
         HMODULE kb = GetModuleHandleA("kernelbase.dll");
         if (!kb) kb = GetModuleHandleA("kernel32.dll");
         g_p_llew = (void *)GetProcAddress(kb, "LoadLibraryExW");

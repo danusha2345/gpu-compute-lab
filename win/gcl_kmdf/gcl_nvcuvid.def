@@ -1,0 +1,17 @@
+EXPORTS
+    cuvidGetDecoderCaps
+    cuvidCreateVideoParser
+    cuvidParseVideoData
+    cuvidDestroyVideoParser
+    cuvidCreateDecoder
+    cuvidDestroyDecoder
+    cuvidDecodePicture
+    cuvidGetDecodeStatus
+    cuvidMapVideoFrame64
+    cuvidUnmapVideoFrame64
+    cuvidMapVideoFrame
+    cuvidUnmapVideoFrame
+    cuvidCtxLockCreate
+    cuvidCtxLockDestroy
+    cuvidCtxLock
+    cuvidCtxUnlock

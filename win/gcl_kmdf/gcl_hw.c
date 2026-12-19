@@ -524,7 +524,6 @@ static NTSTATUS GclHwEnsureLocalMem(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG MaxLmemBy
     Hw->PushInit = FALSE;
     Hw->Qmd0Init = FALSE;
     Hw->LastGraphHandle = 0U;
-    Hw->TexPoolGen++;
     Hw->DataDirty = TRUE;
     GclPublishUmState(Hw);
     return STATUS_SUCCESS;
@@ -1238,7 +1237,7 @@ static int GclGrBootstrap(_In_ GCL_HW_CTX *Hw, _In_ BOOLEAN Restore)
         }
     }
     if (!Restore && Hw->ApAddr[1] != 0ULL) {
-        for (i = 1U; i <= 6U; i++) {
+        for (i = 1U; i <= 7U; i++) {
             u64 pa = Hw->ApAddr[1] + (u64)i * GCL_PG;
             u32 sel = (u32)((pa & ~(u64)(1048576ULL - 1ULL)) >> 16);
             u32 off = GCL_APERTURE + (u32)(pa & (1048576ULL - 1ULL));
@@ -2723,7 +2722,6 @@ static NTSTATUS GclHwCeCopyEx(
             if (useCe2) Hw->Ce2RingTag[ceSlot] = 0U; else Hw->CeRingTag[ceSlot] = 0U;
         }
     }
-    Hw->TexPoolGen++;
     Hw->DataDirty = TRUE;
     GclPublishUmState(Hw);
     ExReleaseFastMutex(&Hw->SubmitLock);
@@ -2825,97 +2823,160 @@ NTSTATUS GclHwCopyVram(
         }
     }
 
-    /* Zero-copy MDL -> PT[1..16] -> NVC7B5 CE DMA (or gcl_copy_u4_k fallback) straight to/from VRAM! */
-    while (done < Bytes) {
-        ULONGLONG rem = Bytes - done;
-        ULONGLONG chunk = (rem > maxChunk) ? maxChunk : rem;
-        BOOLEAN useCe = (Hw->CeReady && !Hw->CeDisabled);
-        ULONGLONG xferBytes = useCe ? chunk : (chunk & ~15ULL);
-        PUCHAR uptr = (PUCHAR)UserBuf + done;
-        ULONG pageOff = (ULONG)((ULONG_PTR)uptr & (GCL_PG - 1ULL));
-        ULONG nPages = (ULONG)((pageOff + xferBytes + GCL_PG - 1ULL) / GCL_PG);
-        PMDL mdl = NULL;
-        BOOLEAN locked = FALSE;
+    /* Double-buffered pipelined MDL -> PT[1..16] -> Async Ce2 DMA staging!
+     * Overlaps OS MmProbeAndLockPages/MmUnlockPages + PTE mapping of chunk k+1
+     * directly behind PCIe Gen4 DMA of chunk k using alternating 16 MiB ring halves. */
+    {
+        BOOLEAN useCePipe = (Hw->Ce2Ready && !Hw->Ce2Disabled && Hw->Ce2RingBuf.Cpu != NULL && Hw->Ce2UserdPa != 0ULL && Bytes > maxChunk);
+        PMDL prevMdl = NULL;
+        ULONG prevTag = 0U;
+        ULONGLONG halfIdx = 0ULL;
+        const ULONGLONG pipeChunk = (Bytes >= (16ULL * 1024ULL * 1024ULL) && useCePipe) ? (8ULL * 1024ULL * 1024ULL) : maxChunk;
+        (void)pipeChunk;
 
-        if (xferBytes == 0 || nPages > halfPages) {
-            return STATUS_INVALID_PARAMETER;
-        }
+        while (done < Bytes) {
+            ULONGLONG rem = Bytes - done;
+            const ULONGLONG effMax = useCePipe ? (8ULL * 1024ULL * 1024ULL) : maxChunk; ULONGLONG chunk = (rem > effMax) ? effMax : rem;
+            BOOLEAN useCe = (Hw->CeReady && !Hw->CeDisabled);
+            ULONGLONG xferBytes = useCe ? chunk : (chunk & ~15ULL);
+            PUCHAR uptr = (PUCHAR)UserBuf + done;
+            ULONG pageOff = (ULONG)((ULONG_PTR)uptr & (GCL_PG - 1ULL));
+            ULONG nPages = (ULONG)((pageOff + xferBytes + GCL_PG - 1ULL) / GCL_PG);
+            PMDL mdl = NULL;
+            BOOLEAN locked = FALSE;
 
-        mdl = IoAllocateMdl(uptr, (ULONG)xferBytes, FALSE, FALSE, NULL);
-        if (!mdl) return STATUS_INSUFFICIENT_RESOURCES;
-
-        __try {
-            MmProbeAndLockPages(mdl, UserMode, IsWrite ? IoReadAccess : IoWriteAccess);
-            locked = TRUE;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            IoFreeMdl(mdl);
-            return STATUS_ACCESS_VIOLATION;
-        }
-
-        {
-            PPFN_NUMBER pfns = MmGetMdlPfnArray(mdl);
-            ULONG i;
-            ULONGLONG baseSlot;
-            ULONGLONG hostVa;
-            ULONGLONG srcVa;
-            ULONGLONG dstVa;
-
-            ExAcquireFastMutex(&Hw->SubmitLock);
-            if (Hw->StagingCursor + nPages > totalPages) {
-                Hw->StagingCursor = 0U;
+            if (xferBytes == 0 || nPages > halfPages) {
+                st = STATUS_INVALID_PARAMETER;
+                break;
             }
-            baseSlot = Hw->StagingCursor;
-            Hw->StagingCursor += nPages;
-            for (i = 0; i < nPages; i++) {
-                ULONG slot = (ULONG)baseSlot + i;
-                ULONG ptIdx = GCL_STAGING_PT_START + (slot / 512U);
-                ((u64 *)Hw->UserPts[ptIdx].Cpu)[slot % 512U] = GclMakePteSys((u64)pfns[i] << 12);
-            }
-            Hw->DataDirty = TRUE;
-            Hw->TlbDirty = TRUE;
-            GclPublishUmState(Hw);
-            KeMemoryBarrier();
-            ExReleaseFastMutex(&Hw->SubmitLock);
 
-            hostVa = GCL_STAGING_VA_BASE + baseSlot * GCL_PG + (ULONGLONG)pageOff;
-            srcVa = IsWrite ? hostVa : (GpuVa + Offset + done);
-            dstVa = IsWrite ? (GpuVa + Offset + done) : hostVa;
+            mdl = IoAllocateMdl(uptr, (ULONG)xferBytes, FALSE, FALSE, NULL);
+            if (!mdl) { st = STATUS_INSUFFICIENT_RESOURCES; break; }
 
-            if (useCe) {
-                st = GclHwCeCopy(Hw, srcVa, dstVa, xferBytes);
-                if (!NT_SUCCESS(st)) {
-                    useCe = FALSE;
-                    xferBytes = chunk & ~15ULL;
-                }
+            __try {
+                MmProbeAndLockPages(mdl, UserMode, IsWrite ? IoReadAccess : IoWriteAccess);
+                locked = TRUE;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                IoFreeMdl(mdl);
+                st = STATUS_ACCESS_VIOLATION;
+                break;
             }
-            if (!useCe) {
-                GCL6_LAUNCH_EX copyEx;
-                ULONGLONG nVec = xferBytes / 16ULL;
-                ULONG blocks = (ULONG)((nVec + 255ULL) / 256ULL);
-                UINT32 n32 = (UINT32)nVec;
-                if (xferBytes == 0ULL) {
-                    st = STATUS_INVALID_PARAMETER;
+
+            {
+                PPFN_NUMBER pfns = MmGetMdlPfnArray(mdl);
+                ULONG i;
+                ULONGLONG baseSlot;
+                ULONGLONG hostVa;
+                ULONGLONG srcVa;
+                ULONGLONG dstVa;
+
+                ExAcquireFastMutex(&Hw->SubmitLock);
+                if (useCePipe) {
+                    /* Alternate strictly between lower half (0..halfPages) and upper half (halfPages..totalPages)
+                     * so chunk k+1 never aliases chunk k's in-flight GPU VA. */
+                    baseSlot = (halfIdx & 1ULL) * halfPages;
+                    halfIdx++;
                 } else {
-                    if (blocks > 656U) blocks = 656U;
-                    if (blocks == 0U) blocks = 1U;
-                    RtlZeroMemory(&copyEx, sizeof(copyEx));
-                    copyEx.magic = GCL6_MAGIC;
-                    copyEx.grid[0] = blocks; copyEx.grid[1] = 1U; copyEx.grid[2] = 1U;
-                    copyEx.block[0] = 256U; copyEx.block[1] = 1U; copyEx.block[2] = 1U;
-                    copyEx.regs = GCL_COPY_U4_REGS;
-                    copyEx.param_bytes = 20U;
-                    RtlCopyMemory(copyEx.params + 0, &srcVa, 8);
-                    RtlCopyMemory(copyEx.params + 8, &dstVa, 8);
-                    RtlCopyMemory(copyEx.params + 16, &n32, 4);
-                    st = GclLaunchCopyKernel(Hw, &copyEx);
+                    if (Hw->StagingCursor + nPages > totalPages) {
+                        Hw->StagingCursor = 0U;
+                    }
+                    baseSlot = Hw->StagingCursor;
+                    Hw->StagingCursor += nPages;
+                }
+                for (i = 0; i < nPages; i++) {
+                    ULONG slot = (ULONG)baseSlot + i;
+                    ULONG ptIdx = GCL_STAGING_PT_START + (slot / 512U);
+                    ((u64 *)Hw->UserPts[ptIdx].Cpu)[slot % 512U] = GclMakePteSys((u64)pfns[i] << 12);
+                }
+                Hw->DataDirty = TRUE;
+                Hw->TlbDirty = TRUE;
+                KeMemoryBarrier();
+                ExReleaseFastMutex(&Hw->SubmitLock);
+
+                hostVa = GCL_STAGING_VA_BASE + baseSlot * GCL_PG + (ULONGLONG)pageOff;
+                srcVa = IsWrite ? hostVa : (GpuVa + Offset + done);
+                dstVa = IsWrite ? (GpuVa + Offset + done) : hostVa;
+
+                if (useCePipe && useCe) {
+                    /*Wait for previous chunk ONLY after we already locked & mapped the next chunk!*/
+                    if (prevMdl && prevTag) {
+                        ExAcquireFastMutex(&Hw->SubmitLock);
+                        st = GclWaitCe2TagLocked(Hw, prevTag);
+                        ExReleaseFastMutex(&Hw->SubmitLock);
+                        MmUnlockPages(prevMdl);
+                        IoFreeMdl(prevMdl);
+                        prevMdl = NULL;
+                        prevTag = 0U;
+                        if (!NT_SUCCESS(st)) {
+                            MmUnlockPages(mdl);
+                            IoFreeMdl(mdl);
+                            break;
+                        }
+                    }
+                    {
+                        ULONG curTag = 0U;
+                        st = GclHwCeCopyEx(Hw, srcVa, dstVa, xferBytes, TRUE, &curTag);
+                        if (NT_SUCCESS(st) && curTag != 0U) {
+                            prevMdl = mdl;
+                            prevTag = curTag;
+                            done += xferBytes;
+                            continue;
+                        }
+                        /* Fallback to synchronous CE if async kick failed */
+                        useCePipe = FALSE;
+                    }
+                }
+
+                if (useCe) {
+                    st = GclHwCeCopy(Hw, srcVa, dstVa, xferBytes);
+                    if (!NT_SUCCESS(st)) {
+                        useCe = FALSE;
+                        xferBytes = chunk & ~15ULL;
+                    }
+                }
+                if (!useCe) {
+                    GCL6_LAUNCH_EX copyEx;
+                    ULONGLONG nVec = xferBytes / 16ULL;
+                    ULONG blocks = (ULONG)((nVec + 255ULL) / 256ULL);
+                    UINT32 n32 = (UINT32)nVec;
+                    if (xferBytes == 0ULL) {
+                        st = STATUS_INVALID_PARAMETER;
+                    } else {
+                        if (blocks > 656U) blocks = 656U;
+                        if (blocks == 0U) blocks = 1U;
+                        RtlZeroMemory(&copyEx, sizeof(copyEx));
+                        copyEx.magic = GCL6_MAGIC;
+                        copyEx.grid[0] = blocks; copyEx.grid[1] = 1U; copyEx.grid[2] = 1U;
+                        copyEx.block[0] = 256U; copyEx.block[1] = 1U; copyEx.block[2] = 1U;
+                        copyEx.regs = GCL_COPY_U4_REGS;
+                        copyEx.param_bytes = 20U;
+                        RtlCopyMemory(copyEx.params + 0, &srcVa, 8);
+                        RtlCopyMemory(copyEx.params + 8, &dstVa, 8);
+                        RtlCopyMemory(copyEx.params + 16, &n32, 4);
+                        st = GclLaunchCopyKernel(Hw, &copyEx);
+                    }
                 }
             }
+
+            if (locked) MmUnlockPages(mdl);
+            IoFreeMdl(mdl);
+            if (!NT_SUCCESS(st)) break;
+            done += xferBytes;
         }
 
-        if (locked) MmUnlockPages(mdl);
-        IoFreeMdl(mdl);
+        /* Guaranteed drain + unlock for last in-flight pipelined chunk (even on error path!) */
+        if (prevMdl) {
+            NTSTATUS wst = STATUS_SUCCESS;
+            if (prevTag) {
+                ExAcquireFastMutex(&Hw->SubmitLock);
+                wst = GclWaitCe2TagLocked(Hw, prevTag);
+                ExReleaseFastMutex(&Hw->SubmitLock);
+            }
+            MmUnlockPages(prevMdl);
+            IoFreeMdl(prevMdl);
+            if (NT_SUCCESS(st) && !NT_SUCCESS(wst)) st = wst;
+        }
         if (!NT_SUCCESS(st)) return st;
-        done += xferBytes;
     }
     if (IsWrite) {
         Hw->DataDirty = TRUE;
@@ -3647,7 +3708,6 @@ NTSTATUS GclHwGraphBuild(
     Hw->Graphs[slot].DagSemVa = dagSemBase;
     Hw->Graphs[slot].PushWords = isDag ? pushWords : 0U;
     if (curOff == Hw->GraphArenaOff) Hw->GraphArenaOff = curOff + totalBytes;
-    Hw->TexPoolGen++;
     Hw->DataDirty = TRUE;
     GclPublishUmState(Hw);
     *OutHandle = slot + 1U;
@@ -3842,7 +3902,6 @@ NTSTATUS GclHwGraphUpdate(
         Hw->GraphArenaOff = curOff + totalBytes;
     }
     g->StartQmdVa = baseVa + (ULONGLONG)nodeQmdOff[0];
-    Hw->TexPoolGen++;
     Hw->DataDirty = TRUE;
     GclPublishUmState(Hw);
     (void)i;
@@ -4008,7 +4067,6 @@ NTSTATUS GclHwSetConstBuf(
     }
     if (Slot == 3U) Hw->Cb3Bytes = Bytes;
     else Hw->Cb4Bytes = Bytes;
-    Hw->TexPoolGen++;
     Hw->DataDirty = TRUE;
     GclPublishUmState(Hw);
     KeMemoryBarrier();
@@ -4229,6 +4287,122 @@ VOID GclHwReadTelemetry(_Inout_ GCL_HW_CTX *Hw, _Out_writes_(6) ULONGLONG Out[6]
     Out[3] = (ULONGLONG)powerMw;
     Out[4] = (ULONGLONG)rawTsens | ((ULONGLONG)rawGpcPll << 32);
     Out[5] = (ULONGLONG)rawPgraph | ((ULONGLONG)Hw->VmWords[44] << 32);
+}
+
+NTSTATUS GclHwMediaPing(_Inout_ GCL_HW_CTX *Hw, _In_ BOOLEAN IsEnc, _Out_opt_ ULONG *OutTag, _Out_opt_ ULONG *OutDb)
+{
+    BOOLEAN ready = IsEnc ? Hw->NvencReady : Hw->NvdecReady;
+    u32 rl = IsEnc ? Hw->NvencRunlist : Hw->NvdecRunlist;
+    u32 cls = IsEnc ? (Hw->NvencClass ? Hw->NvencClass : 0xc7b7U) : (Hw->NvdecClass ? Hw->NvdecClass : 0xc7b0U);
+    u32 *dbPtr = IsEnc ? &Hw->NvencDb : &Hw->NvdecDb;
+    u32 *putPtr = IsEnc ? &Hw->NvencPut : &Hw->NvdecPut;
+    u32 *tagPtr = IsEnc ? &Hw->NvencNextTag : &Hw->NvdecNextTag;
+    u64 *userdPtr = IsEnc ? &Hw->NvencUserdPa : &Hw->NvdecUserdPa;
+    GCL_DMA_BUF *ringBuf = IsEnc ? &Hw->NvencRingBuf : &Hw->NvdecRingBuf;
+    ULONG semOff = IsEnc ? 0x3e0U : 0x3c0U;
+    ULONG pushOff = IsEnc ? (21U * GCL_PG) : (20U * GCL_PG);
+    u64 vaPush = GCL_CTRL_VA_BASE + (IsEnc ? 229ULL : 228ULL) * GCL_PG;
+    u64 vaSem = GCL_CTRL_VA_BASE + 12ULL * GCL_PG + (u64)semOff;
+    volatile u32 *sem;
+    u64 *ring;
+    u32 *push;
+    u32 nw = 0U, tag, nextPut;
+    u64 paUserd;
+    u32 selUserd, offUserd;
+
+    if (!Hw || !Hw->HwReady || !ready || !ringBuf->Cpu || !Hw->KernelSemBuf.Cpu || !Hw->KernelPushBuf.Cpu) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (OutTag) *OutTag = 0U;
+    if (OutDb) *OutDb = 0U;
+    ExAcquireFastMutex(&Hw->SubmitLock);
+    if (*userdPtr == 0ULL) {
+        *userdPtr = Hw->ApAddr[1] + (IsEnc ? 24576ULL : 16384ULL);
+    }
+    paUserd = *userdPtr;
+    selUserd = (u32)((paUserd & ~(u64)(1048576ULL - 1ULL)) >> 16);
+    offUserd = GCL_APERTURE + (u32)(paUserd & (1048576ULL - 1ULL));
+    sem = (volatile u32 *)(Hw->KernelSemBuf.Cpu + semOff);
+    ring = (u64 *)ringBuf->Cpu;
+    push = (u32 *)(Hw->KernelPushBuf.Cpu + pushOff);
+    tag = ++(*tagPtr);
+    if (!tag) { tag = ++(*tagPtr); *sem = 0U; }
+    nextPut = *putPtr;
+
+    (void)cls;
+    /* Pure C56F host SEM_EXECUTE RELEASE | WFI_EN (works on any channel/runlist) */
+    push[nw++] = (1U << 29) | (5U << 16) | (0U << 13) | (0x05cU >> 2);
+    push[nw++] = (u32)(vaSem & 0xFFFFFFFFULL);
+    push[nw++] = (u32)((vaSem >> 32) & 0xFFULL);
+    push[nw++] = tag;
+    push[nw++] = 0U;
+    push[nw++] = 0x00100001U; /* OPERATION_RELEASE | RELEASE_WFI_EN */
+
+    ring[nextPut] = vaPush | ((u64)nw << 42);
+    nextPut = (nextPut + 1U) % 512U;
+    if (Hw->TlbDirty) { GclTlbInvalidate(Hw); Hw->TlbDirty = FALSE; }
+    KeMemoryBarrier();
+    if (Hw->LastWindow != selUserd) {
+        MmioW32(Hw, GCL_WINDOW, selUserd);
+        Hw->LastWindow = selUserd;
+    }
+
+    if ((*dbPtr & 0x80000000U) == 0U) {
+        u32 uoffs[2] = { 0U, 512U };
+        u32 ui, ci, found = 0U;
+        GclTlbInvalidate(Hw);
+        for (ui = 0U; ui < 2U && !found; ui++) {
+            u32 uo = uoffs[ui];
+            MmioW32(Hw, offUserd + uo + GCL_GP_PUT, nextPut);
+            (void)MmioR32(Hw, offUserd + uo + GCL_GP_PUT);
+            _ReadWriteBarrier();
+            for (ci = 0U; ci < 8U && !found; ci++) {
+                u32 tok = (rl << 16) | ci;
+                u32 sp;
+                MmioW32(Hw, GCL_DOORBELL, tok);
+                for (sp = 0U; sp < 1500U; sp++) {
+                    if ((INT32)(*sem - tag) >= 0) {
+                        *userdPtr += (u64)uo;
+                        *dbPtr = 0x80000000U | tok;
+                        found = 1U;
+                        break;
+                    }
+                    KeStallExecutionProcessor(5U);
+                }
+            }
+            if (!found) {
+                /* Pack gpGet/gpPut/rl into OutDb for instant hardware diagnostics */
+                u32 gget = MmioR32(Hw, offUserd + uo + GCL_GP_GET);
+                u32 gput = MmioR32(Hw, offUserd + uo + GCL_GP_PUT);
+                if (OutDb && ui == 0U) *OutDb = ((rl & 0xffU) << 24) | ((gput & 0xffU) << 16) | ((gget & 0xffU) << 8) | (*sem & 0xffU);
+                MmioW32(Hw, offUserd + uo + GCL_GP_PUT, 0U);
+            }
+        }
+        *putPtr = nextPut;
+        if (OutTag) *OutTag = *sem;
+        if (found && OutDb) *OutDb = *dbPtr;
+        ExReleaseFastMutex(&Hw->SubmitLock);
+        return found ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
+    } else {
+        u32 sp;
+        MmioW32(Hw, offUserd + GCL_GP_PUT, nextPut);
+        _ReadWriteBarrier();
+        MmioW32(Hw, GCL_DOORBELL, *dbPtr & 0x7FFFFFFFU);
+        *putPtr = nextPut;
+        for (sp = 0U; sp < 50000U; sp++) {
+            if ((INT32)(*sem - tag) >= 0) {
+                if (OutTag) *OutTag = *sem;
+                if (OutDb) *OutDb = *dbPtr;
+                ExReleaseFastMutex(&Hw->SubmitLock);
+                return STATUS_SUCCESS;
+            }
+            KeStallExecutionProcessor(5U);
+        }
+        if (OutTag) *OutTag = *sem;
+        if (OutDb) *OutDb = *dbPtr;
+        ExReleaseFastMutex(&Hw->SubmitLock);
+        return STATUS_IO_TIMEOUT;
+    }
 }
 
 NTSTATUS GclHwSetTexEntry(

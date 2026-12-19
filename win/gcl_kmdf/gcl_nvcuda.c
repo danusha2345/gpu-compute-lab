@@ -6712,6 +6712,27 @@ DLLEXPORT CUresult cuTexObjectCreate(unsigned long long *pTexObject, const void 
         tic[2] = (uint32_t)((devPtr >> 32) & 0xFFFFULL);
         tic[3] = (w_m1 >> 16) & 0xFFFFU;
         tic[4] = (w_m1 & 0xFFFFU) | (6U << 23);
+        } else if (resType == 0U) { /* CU_RESOURCE_TYPE_ARRAY (2D & 3D) */
+        typedef struct { size_t w, h, d; int fmt; unsigned int chans, flags; CUdeviceptr dptr; } _gcl_arr_view;
+        const _gcl_arr_view *arr = *(const _gcl_arr_view *const *)(rd + 8);
+        if (arr && arr->dptr) {
+            uint32_t comp = 0, dt = 7, eb = 4;
+            gcl_map_tex_format((uint32_t)arr->fmt, arr->chans, !readAsInt, &comp, &dt, &eb);
+            uint32_t oneSrc = (dt == 7U || dt == 1U || dt == 2U) ? 7U : 6U;
+            size_t width = arr->w ? arr->w : 1, height = arr->h ? arr->h : 1, depth = arr->d ? arr->d : 1;
+            size_t pitch = width * (size_t)eb;
+            tic[0] = (comp & 0x7FU) | (dt << 7) | (dt << 10) | (dt << 13) | (dt << 16)
+                   | (2U << 19)
+                   | ((arr->chans >= 2U ? 3U : 0U) << 22)
+                   | ((arr->chans >= 3U ? 4U : 0U) << 25)
+                   | ((arr->chans >= 4U ? 5U : oneSrc) << 28);
+            tic[1] = (uint32_t)(arr->dptr & 0xFFFFFFE0ULL);
+            tic[2] = (uint32_t)((arr->dptr >> 32) & 0xFFFFULL) | (2U << 21); /* SELECT_PITCH */
+            tic[3] = (uint32_t)((pitch >> 5) & 0xFFFFU);
+            uint32_t texType = (depth > 1) ? 2U /* THREE_D */ : 7U /* TWO_D_NO_MIPMAP */;
+            tic[4] = ((uint32_t)(width - 1) & 0xFFFFU) | (texType << 23) | (7U << 29);
+            tic[5] = ((uint32_t)(height - 1) & 0xFFFFU) | (((uint32_t)(depth - 1) & 0x3FFFU) << 16) | (normCoords ? (1U << 31) : 0U);
+        }
     } else if (resType == 3U) {
         uint64_t devPtr = *(const uint64_t *)(rd + 8);
         uint32_t fmt = *(const uint32_t *)(rd + 16);
@@ -6734,7 +6755,7 @@ DLLEXPORT CUresult cuTexObjectCreate(unsigned long long *pTexObject, const void 
         tic[5] = ((uint32_t)(height > 0 ? height - 1 : 0) & 0xFFFFU) | (normCoords ? (1U << 31) : 0U);
     }
 
-    if (d >= 0 && d < g_ndevs && g_devs[d].h != INVALID_HANDLE_VALUE && (resType == 2U || resType == 3U)) {
+    if (d >= 0 && d < g_ndevs && g_devs[d].h != INVALID_HANDLE_VALUE && (resType == 0U || resType == 2U || resType == 3U)) {
         uint32_t blob[16];
         memcpy(blob, tic, 32);
         memcpy(blob + 8, tsc, 32);
@@ -6744,16 +6765,67 @@ DLLEXPORT CUresult cuTexObjectCreate(unsigned long long *pTexObject, const void 
     *pTexObject = ((unsigned long long)s->tic_idx & 0xFFFFFULL) | (((unsigned long long)s->tsc_idx & 0xFFFULL) << 20);
     return CUDA_SUCCESS;
 }
-typedef struct { uint8_t res_desc[80]; } gcl_surf_obj;
+typedef struct { uint8_t res_desc[80]; uint32_t gcl_surf_tic_idx; int in_use; } gcl_surf_obj;
 DLLEXPORT CUresult cuSurfObjectCreate(unsigned long long *pSurfObject, const void *pResDesc) {
     if (!pSurfObject || !pResDesc) return CUDA_ERROR_INVALID_VALUE;
+    ensure_cs();
+    int d = g_cur_dev;
     gcl_surf_obj *s = (gcl_surf_obj *)calloc(1, sizeof(*s));
     if (!s) return CUDA_ERROR_OUT_OF_MEMORY;
     memcpy(s->res_desc, pResDesc, sizeof(s->res_desc));
+    /* Allocate a real hardware TIC slot (shared table) for bindless surface descriptors */
+    uint32_t tic_idx = 0U;
+    EnterCriticalSection(&g_um_cs);
+    for (uint32_t i = 512U; i < 1024U; i++) {
+        if (!g_hw_tex_slots[i].in_use) {
+            g_hw_tex_slots[i].in_use = 1;
+            g_hw_tex_slots[i].dev_idx = d;
+            g_hw_tex_slots[i].tic_idx = i;
+            memcpy(g_hw_tex_slots[i].res_desc, pResDesc, sizeof(g_hw_tex_slots[i].res_desc));
+            tic_idx = i;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_um_cs);
+    if (tic_idx && d >= 0 && d < g_ndevs && g_devs[d].h != INVALID_HANDLE_VALUE) {
+        const uint8_t *rd = (const uint8_t *)pResDesc;
+        uint32_t resType = *(const uint32_t *)(rd + 0);
+        uint32_t tic[8] = {0}, tsc[8] = {0};
+        if (resType == 0U) {
+            typedef struct { size_t w, h, d; int fmt; unsigned int chans, flags; CUdeviceptr dptr; } _gcl_sarr;
+            const _gcl_sarr *arr = *(const _gcl_sarr *const *)(rd + 8);
+            if (arr && arr->dptr) {
+                uint32_t comp = 0, dt = 7, eb = 4;
+                gcl_map_tex_format((uint32_t)arr->fmt, arr->chans, 1, &comp, &dt, &eb);
+                size_t pitch = (arr->w ? arr->w : 1) * (size_t)eb;
+                tic[0] = (comp & 0x7FU) | (dt << 7) | (dt << 10) | (dt << 13) | (dt << 16) | (2U << 19) | (3U << 22) | (4U << 25) | (5U << 28);
+                tic[1] = (uint32_t)(arr->dptr & 0xFFFFFFE0ULL);
+                tic[2] = (uint32_t)((arr->dptr >> 32) & 0xFFFFULL) | (2U << 21);
+                tic[3] = (uint32_t)((pitch >> 5) & 0xFFFFU);
+                tic[4] = ((uint32_t)(arr->w > 0 ? arr->w - 1 : 0) & 0xFFFFU) | ((arr->d > 1 ? 2U : 7U) << 23) | (7U << 29);
+                tic[5] = ((uint32_t)(arr->h > 0 ? arr->h - 1 : 0) & 0xFFFFU);
+                uint32_t blob[16]; memcpy(blob, tic, 32); memcpy(blob + 8, tsc, 32);
+                drv_req(g_devs[d].h, GCL6_OP_TEX_SET, tic_idx, 0U, blob, 64, NULL, NULL);
+            }
+        }
+    }
+    s->gcl_surf_tic_idx = tic_idx;
+    s->in_use = 1;
     *pSurfObject = (unsigned long long)(uintptr_t)s;
     return CUDA_SUCCESS;
 }
-DLLEXPORT CUresult cuSurfObjectDestroy(unsigned long long surfObject) { free((void *)(uintptr_t)surfObject); return CUDA_SUCCESS; }
+DLLEXPORT CUresult cuSurfObjectDestroy(unsigned long long surfObject) {
+    gcl_surf_obj *s = (gcl_surf_obj *)(uintptr_t)surfObject;
+    if (s) {
+        if (s->gcl_surf_tic_idx >= 512U && s->gcl_surf_tic_idx < 1024U) {
+            EnterCriticalSection(&g_um_cs);
+            g_hw_tex_slots[s->gcl_surf_tic_idx].in_use = 0;
+            LeaveCriticalSection(&g_um_cs);
+        }
+        free(s);
+    }
+    return CUDA_SUCCESS;
+}
 DLLEXPORT CUresult cuSurfObjectGetResourceDesc(void *pResDesc, unsigned long long surfObject) {
     gcl_surf_obj *s = (gcl_surf_obj *)(uintptr_t)surfObject;
     if (!s || !pResDesc) return CUDA_ERROR_INVALID_VALUE;

@@ -313,6 +313,12 @@ typedef struct _GCL_HW_CTX {
     ULONG             NvencInst;
     ULONG             NvencClass;
     ULONG             NvencDb;
+    ULONG             NvdecPut;
+    ULONG             NvdecNextTag;
+    ULONGLONG         NvdecUserdPa;
+    ULONG             NvencPut;
+    ULONG             NvencNextTag;
+    ULONGLONG         NvencUserdPa;
     BOOLEAN Ce2Disabled;
     ULONG Ce2Runlist;
     ULONG Ce2EngineIdx; ULONG Ce2Chid; ULONG Ce2Doorbell; ULONG ComputeClass;
@@ -392,6 +398,7 @@ typedef struct _GCL_HW_CTX {
 NTSTATUS GclHwStart(_Inout_ GCL_HW_CTX *Hw);
 VOID GclHwStop(_Inout_ GCL_HW_CTX *Hw);
 VOID GclHwReadTelemetry(_Inout_ GCL_HW_CTX *Hw, _Out_writes_(6) ULONGLONG Out[6]);
+NTSTATUS GclHwMediaPing(_Inout_ GCL_HW_CTX *Hw, _In_ BOOLEAN IsEnc, _Out_opt_ ULONG *OutTag, _Out_opt_ ULONG *OutDb);
 NTSTATUS GclHwResetChannel(_Inout_ GCL_HW_CTX *Hw);
 NTSTATUS GclHwWaitReady(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG TimeoutMs);
 NTSTATUS GclHwMapPages(

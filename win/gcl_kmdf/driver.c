@@ -965,7 +965,10 @@ VOID Gcl6EvtIoDeviceControl(
                         rep[5] = ((ULONGLONG)ext->Hw.Put) | ((ULONGLONG)ext->Hw.Runlist << 32);
                         rep[6] = ((ULONGLONG)ext->Hw.SeqDiag[0]) | ((ULONGLONG)ext->Hw.SeqDiag[1] << 32);
                         rep[7] = ((ULONGLONG)ext->Hw.SeqDiag[2]) | ((ULONGLONG)ext->Hw.SeqDiag[3] << 32);
-                    } else if (hdr[1] == GCL6_OP_INIT || hdr[1] == GCL6_OP_ALLOC_PINNED || hdr[1] == GCL6_OP_SYNC) {
+                    } else if (hdr[1] == GCL6_OP_SYNC) {
+                        status = GclHwWaitPending(&ext->Hw);
+                        rep[2] = 0ULL;
+                    } else if (hdr[1] == GCL6_OP_INIT || hdr[1] == GCL6_OP_ALLOC_PINNED) {
                         rep[2] = 0ULL;
                     }
                     if (NT_SUCCESS(status)) {

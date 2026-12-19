@@ -283,6 +283,8 @@ typedef struct _GCL_HW_CTX {
     ULONG FreeSpanCount;
     ULONG TotalMappedPages;
     UINT32 NextTag;
+    UINT32 PendingTag;
+    ULONG LastGraphHandle;
 
     /* Dynamic multi-PDE1 VASpace: up to 64 PDE1 entries x 512 MiB = 32 GiB virtual space
      * under PDE1[4..67] (0x80_8000_0000 .. 0x88_7fff_ffff), in addition to PDE1[2]
@@ -403,6 +405,7 @@ NTSTATUS GclHwSetConstBuf(
     _In_ ULONG Bytes);
 NTSTATUS GclHwEnsureCopyCode(_Inout_ GCL_HW_CTX *Hw);
 ULONG GclHwCopyRegs(VOID);
+NTSTATUS GclHwWaitPending(_Inout_ GCL_HW_CTX *Hw);
 VOID GclHwGraphsReset(_Inout_ GCL_HW_CTX *Hw);
 NTSTATUS GclHwGraphBuild(
     _Inout_ GCL_HW_CTX *Hw,

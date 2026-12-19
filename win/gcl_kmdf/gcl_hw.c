@@ -428,6 +428,11 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
     u64 *ring = (u64 *)(Hw->ImageBuf.Cpu + 5U * GCL_PG);
     u32 tag;
     u32 nextPut;
+    if (Hw->PendingTag) {
+        NTSTATUS wst = GclHwWaitPending(Hw);
+        if (!NT_SUCCESS(wst)) return -110;
+    }
+    Hw->LastGraphHandle = 0U;
     if (Hw->KernelSemBuf.Cpu) {
         volatile u32 *umState = (volatile u32 *)(Hw->KernelSemBuf.Cpu + 0x100);
         if (umState[0] > Hw->NextTag) Hw->NextTag = umState[0];
@@ -1447,6 +1452,7 @@ static NTSTATUS GclHwMapBigVram(
         }
     }
 
+    GclHwWaitPending(Hw);
     ExAcquireFastMutex(&Hw->SubmitLock);
     for (i = 0; i < PageCount; i++) {
         ULONGLONG slot = startPage + i;
@@ -1595,6 +1601,7 @@ static VOID GclHwUnmapBigVram(
     startPage = (GpuVa - GCL_BIG_VA_BASE) / GCL_PG;
     endPage = startPage + PageCount;
 
+    GclHwWaitPending(Hw);
     ExAcquireFastMutex(&Hw->SubmitLock);
     for (i = 0; i < PageCount; i++) {
         ULONGLONG slot = startPage + i;
@@ -1774,6 +1781,8 @@ NTSTATUS GclHwCopyVram(
     if (!Hw->HwReady || !Hw->StagingVa || !UserBuf || !Bytes) {
         return STATUS_INVALID_PARAMETER;
     }
+    st = GclHwWaitPending(Hw);
+    if (!NT_SUCCESS(st)) return st;
 
     /* Fast zero-MDL / zero-TLB-invalidate path for small copies (<= 64 KiB) via permanently mapped
      * PDE0[19] (GCL_CODE_ARENA_STAGE_VA -> Hw->CodeArenaBuf[0]). Eliminates ~1 ms MDL + double-TLB stall! */
@@ -1912,6 +1921,7 @@ VOID GclHwUnmapPages(
     if (startPage < GCL_USER_POOL_START_PAGE || startPage + PageCount > GCL_MAX_USER_PAGES) return;
     endPage = startPage + PageCount;
 
+    GclHwWaitPending(Hw);
     ExAcquireFastMutex(&Hw->SubmitLock);
     if (!Hw->HwReady) {
         ExReleaseFastMutex(&Hw->SubmitLock);
@@ -2043,6 +2053,10 @@ NTSTATUS GclHwCopyD2D(
     if (!Hw->HwReady || !SrcVa || !DstVa || !vecBytes) {
         return STATUS_INVALID_PARAMETER;
     }
+    {
+        NTSTATUS wst = GclHwWaitPending(Hw);
+        if (!NT_SUCCESS(wst)) return wst;
+    }
     nVec = vecBytes / 16ULL;
     blocks = (ULONG)((nVec + 255ULL) / 256ULL);
     if (blocks > 4096U) blocks = 4096U;
@@ -2134,10 +2148,58 @@ BOOLEAN GclHwArenaAlloc(
     return FALSE;
 }
 
+static NTSTATUS GclWaitPendingLocked(_Inout_ GCL_HW_CTX *Hw)
+{
+    volatile u32 *sem;
+    u64 qpcFreq = Hw->QpcFreq ? (u64)Hw->QpcFreq : 10000000ULL;
+    u64 deadline = 0ULL;
+    u32 spins = 0U;
+    u32 waitTag = Hw->PendingTag;
+
+    if (!waitTag) return STATUS_SUCCESS;
+    sem = (volatile u32 *)Hw->KernelSemBuf.Cpu;
+    if (!sem) {
+        Hw->PendingTag = 0U;
+        return STATUS_SUCCESS;
+    }
+    while (*sem != waitTag) {
+        if ((++spins & 511U) == 0U) {
+            u64 now = (u64)KeQueryPerformanceCounter(NULL).QuadPart;
+            if (!deadline) deadline = now + (qpcFreq * 3ULL);
+            else if (now >= deadline) {
+                Hw->SeqDiag[0] = MmioR32(Hw, 0x400108U);
+                Hw->SeqDiag[1] = MmioR32(Hw, 0x400700U);
+                Hw->SeqDiag[2] = MmioR32(Hw, 0x400704U);
+                Hw->SeqDiag[3] = MmioR32(Hw, 0x400708U);
+                Hw->PendingTag = 0U;
+                Hw->PendingRc = -110;
+                return STATUS_IO_TIMEOUT;
+            }
+            YieldProcessor();
+        }
+    }
+    Hw->PendingSemVal = waitTag;
+    Hw->PendingTag = 0U;
+    Hw->PendingRc = 0;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS GclHwWaitPending(_Inout_ GCL_HW_CTX *Hw)
+{
+    NTSTATUS st;
+    if (!Hw->PendingTag) return STATUS_SUCCESS;
+    ExAcquireFastMutex(&Hw->SubmitLock);
+    st = GclWaitPendingLocked(Hw);
+    ExReleaseFastMutex(&Hw->SubmitLock);
+    return st;
+}
+
 VOID GclHwGraphsReset(_Inout_ GCL_HW_CTX *Hw)
 {
+    GclHwWaitPending(Hw);
     RtlZeroMemory(Hw->Graphs, sizeof(Hw->Graphs));
     Hw->GraphArenaOff = 0U;
+    Hw->LastGraphHandle = 0U;
 }
 
 NTSTATUS GclHwGraphBuild(
@@ -2169,6 +2231,9 @@ NTSTATUS GclHwGraphBuild(
     if (!NT_SUCCESS(GclHwEnsureCopyCode(Hw))) {
         return STATUS_NOT_SUPPORTED;
     }
+    status = GclHwWaitPending(Hw);
+    if (!NT_SUCCESS(status)) return status;
+    Hw->LastGraphHandle = 0U;
     if (!Items || !Metas || Count < 2U || Count > 2048U) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -2344,6 +2409,13 @@ NTSTATUS GclHwGraphExec(
     if (!g->Valid || !g->StartQmdVa) return STATUS_INVALID_PARAMETER;
 
     ExAcquireFastMutex(&Hw->SubmitLock);
+    if (Hw->PendingTag) {
+        NTSTATUS wst = GclWaitPendingLocked(Hw);
+        if (!NT_SUCCESS(wst)) {
+            ExReleaseFastMutex(&Hw->SubmitLock);
+            return wst;
+        }
+    }
     if (Hw->KernelSemBuf.Cpu) {
         volatile u32 *umState = (volatile u32 *)(Hw->KernelSemBuf.Cpu + 0x100);
         if (umState[0] > Hw->NextTag) Hw->NextTag = umState[0];
@@ -2353,7 +2425,10 @@ NTSTATUS GclHwGraphExec(
     if (!tag) tag = ++Hw->NextTag;
     nextPut = Hw->Put;
 
-    RtlCopyMemory(tail, g->TailQmd, sizeof(g->TailQmd));
+    if (Hw->LastGraphHandle != Handle) {
+        RtlCopyMemory(tail, g->TailQmd, sizeof(g->TailQmd));
+        Hw->LastGraphHandle = Handle;
+    }
     tail[26] = tag;
     Hw->Qmd0Init = FALSE;
 
@@ -2388,30 +2463,18 @@ NTSTATUS GclHwGraphExec(
     MmioW32(Hw, GCL_DOORBELL, Hw->Runlist << 16);
     Hw->Put = nextPut;
     Hw->DataDirty = FALSE;
-
-    while (*sem != tag) {
-        if ((++spins & 511U) == 0U) {
-            u64 now = (u64)KeQueryPerformanceCounter(NULL).QuadPart;
-            if (!deadline) deadline = now + (qpcFreq * 3ULL);
-            else if (now >= deadline) {
-                Hw->SeqDiag[0] = MmioR32(Hw, 0x400108U);
-                Hw->SeqDiag[1] = MmioR32(Hw, 0x400700U);
-                Hw->SeqDiag[2] = MmioR32(Hw, 0x400704U);
-                Hw->SeqDiag[3] = MmioR32(Hw, 0x400708U);
-                ExReleaseFastMutex(&Hw->SubmitLock);
-                return STATUS_IO_TIMEOUT;
-            }
-            YieldProcessor();
-        }
-    }
+    Hw->PendingTag = tag;
     ExReleaseFastMutex(&Hw->SubmitLock);
+    (void)qpcFreq; (void)deadline; (void)spins;
     return STATUS_SUCCESS;
 }
 
 VOID GclHwArenaReset(_Inout_ GCL_HW_CTX *Hw)
 {
+    GclHwWaitPending(Hw);
     Hw->CodeArenaChunk = 0U;
     Hw->CodeArenaOff = 0U;
+    Hw->LastGraphHandle = 0U;
     Hw->DataDirty = TRUE;
 }
 
@@ -2425,6 +2488,10 @@ NTSTATUS GclHwSetConstBuf(
     ULONGLONG dstVa = (Slot == 3U) ? GCL_CB3_EXT_VA : GCL_CB4_EXT_VA;
     PUCHAR sysCpu = (Slot == 3U) ? Hw->KernelCb3Buf.Cpu : Hw->KernelCb4Buf.Cpu;
     if (!Data || Bytes == 0U || Bytes > maxBytes) return STATUS_INVALID_PARAMETER;
+    {
+        NTSTATUS wst = GclHwWaitPending(Hw);
+        if (!NT_SUCCESS(wst)) return wst;
+    }
     if (Hw->CodeArenaVidPa && Hw->HwReady && Hw->CodeArenaBuf[0].Cpu && Hw->CodeArenaStagePt.Cpu) {
         PUCHAR dst = Hw->CodeArenaBuf[0].Cpu;
         NTSTATUS cst = GclHwEnsureCopyCode(Hw);
@@ -2456,6 +2523,11 @@ NTSTATUS GclHwSubmitBatchMeta(
     LONG rc;
     if (!Hw->HwReady) return STATUS_DEVICE_NOT_READY;
     if (!Items || !Meta || Count == 0 || Count > GCL_BATCH_SLOTS) return STATUS_INVALID_PARAMETER;
+    {
+        NTSTATUS wst = GclHwWaitPending(Hw);
+        if (!NT_SUCCESS(wst)) return wst;
+    }
+    Hw->LastGraphHandle = 0U;
     Hw->PendingLaunch = Items;
     Hw->PendingMeta = Meta;
     Hw->PendingBatchCount = Count;
@@ -2481,6 +2553,11 @@ NTSTATUS GclHwSubmitBatch(
     LONG rc;
     if (!Hw->HwReady) return STATUS_DEVICE_NOT_READY;
     if (!Items || Count == 0 || Count > GCL_BATCH_SLOTS) return STATUS_INVALID_PARAMETER;
+    {
+        NTSTATUS wst = GclHwWaitPending(Hw);
+        if (!NT_SUCCESS(wst)) return wst;
+    }
+    Hw->LastGraphHandle = 0U;
 
     /* WdfIoQueueDispatchSequential serializes all IOCTLs on this device; no FastMutex
      * IRQL raise/lower needed on the hot launch path. */
@@ -2509,6 +2586,11 @@ NTSTATUS GclHwFastLaunch(
     u64 *ring = (u64 *)(Hw->ImageBuf.Cpu + 5U * GCL_PG);
     u32 tag;
     u32 nextPut;
+    if (Hw->PendingTag) {
+        NTSTATUS wst = GclHwWaitPending(Hw);
+        if (!NT_SUCCESS(wst)) return wst;
+    }
+    Hw->LastGraphHandle = 0U;
     if (Hw->KernelSemBuf.Cpu) {
         volatile u32 *umState = (volatile u32 *)(Hw->KernelSemBuf.Cpu + 0x100);
         if (umState[0] > Hw->NextTag) Hw->NextTag = umState[0];
@@ -2597,6 +2679,7 @@ NTSTATUS GclHwSubmitKernel(
 VOID GclHwStop(_Inout_ GCL_HW_CTX *Hw)
 {
     ULONG i;
+    GclHwWaitPending(Hw);
     if (Hw->BootStarted && Hw->WorkerThread) {
         Hw->StopRequested = TRUE;
         KeSetEvent(&Hw->StopEvent, IO_NO_INCREMENT, FALSE);

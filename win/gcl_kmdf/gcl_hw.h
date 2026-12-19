@@ -311,6 +311,8 @@ typedef struct _GCL_HW_CTX {
     ULONG LastCodeBytes;
     const UCHAR *LastCb2Ptr;
     ULONG LastCb2Bytes;
+    ULONGLONG LastCodeVa;
+    ULONG StagingCursor;
     UINT32 LastWindow;
     BOOLEAN DataDirty;
     BOOLEAN TlbDirty;

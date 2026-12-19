@@ -489,7 +489,10 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
          * QMDV03_00 encodes SM_CONFIG_SHARED_MEM_SIZE as 1 + (KiB / 4): 1, 3, 5, 9, 17, 26. */
         u32 smemAligned = (l->shared_bytes + 255U) & ~255U;
         u32 smemCfg = 1U;
-        BOOLEAN fastQmd0 = (!useMeta && count == 1U && s == 0U && Hw->Qmd0Init);
+        BOOLEAN fastQmd0 = (count == 1U && s == 0U && Hw->Qmd0Init &&
+            (!useMeta ? !codeChanged
+                      : (Hw->PendingMeta[0].Cb2Va == 0ULL && Hw->LastCb2Bytes == 0U &&
+                         Hw->LastCodeVa != 0ULL && Hw->LastCodeVa == Hw->PendingMeta[0].CodeVa)));
         if (smemAligned > 65536U)      smemCfg = 26U;
         else if (smemAligned > 32768U) smemCfg = 17U;
         else if (smemAligned > 16384U) smemCfg = 9U;
@@ -597,7 +600,13 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
             /* Chained via DEPENDENT_QMD0_POINTER; no pushbuffer launch needed for s > 0 */
         }
     }
-    Hw->Qmd0Init = (!useMeta && count == 1U);
+    Hw->Qmd0Init = (count == 1U && (!useMeta ? (Hw->PendingCb2Bytes == 0U) : (Hw->PendingMeta[0].Cb2Va == 0ULL)));
+    if (Hw->Qmd0Init) {
+        Hw->LastCodeVa = useMeta ? Hw->PendingMeta[0].CodeVa : vaCode;
+        Hw->LastCb2Bytes = 0U;
+    } else {
+        Hw->LastCodeVa = 0ULL;
+    }
 
     {
         u64 vaPush0 = GCL_CTRL_VA_BASE + 208ULL * GCL_PG;
@@ -1240,6 +1249,8 @@ NTSTATUS GclHwStart(_Inout_ GCL_HW_CTX *Hw)
 
     if (Hw->BootStarted) return STATUS_SUCCESS;
     Hw->BootStarted = TRUE;
+    Hw->StagingCursor = GCL_STAGING_PT_COUNT * 512U;
+    Hw->LastCodeVa = 0ULL;
     KeInitializeEvent(&Hw->ReadyEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&Hw->WorkEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&Hw->DoneEvent, SynchronizationEvent, FALSE);
@@ -1774,11 +1785,11 @@ NTSTATUS GclHwCopyVram(
 {
     ULONGLONG done = 0;
     NTSTATUS st = STATUS_SUCCESS;
-    /* Alternate two disjoint 8 MiB halves (PT[1..4] vs PT[5..8]) so consecutive chunks never
-     * share a GPU VA and cannot observe a stale TLB entry from the previous chunk. */
-    const ULONGLONG halfPages = (GCL_STAGING_PT_COUNT * 512U) / 2U; /* 2048 pages = 8 MiB */
+    /* Alternate across a circular 32 MiB staging ring (PT[1..16]) so consecutive chunks never
+     * share a GPU VA until wraparound, eliminating ~13x redundant GPU MMU TLB flushes. */
+    const ULONG totalPages = GCL_STAGING_PT_COUNT * 512U;
+    const ULONGLONG halfPages = totalPages / 2U;
     const ULONGLONG maxChunk = (halfPages - 1ULL) * GCL_PG;
-    ULONG half = 0U;
 
     if (!Hw->HwReady || !Hw->StagingVa || !UserBuf || !Bytes) {
         return STATUS_INVALID_PARAMETER;
@@ -1846,10 +1857,6 @@ NTSTATUS GclHwCopyVram(
         mdl = IoAllocateMdl(uptr, (ULONG)vecBytes, FALSE, FALSE, NULL);
         if (!mdl) return STATUS_INSUFFICIENT_RESOURCES;
 
-        LARGE_INTEGER freq, t0, t1, t2, t3;
-        KeQueryPerformanceCounter(&freq);
-        t0 = KeQueryPerformanceCounter(NULL);
-
         __try {
             MmProbeAndLockPages(mdl, UserMode, IsWrite ? IoReadAccess : IoWriteAccess);
             locked = TRUE;
@@ -1857,7 +1864,6 @@ NTSTATUS GclHwCopyVram(
             IoFreeMdl(mdl);
             return STATUS_ACCESS_VIOLATION;
         }
-        t1 = KeQueryPerformanceCounter(NULL);
 
         {
             PPFN_NUMBER pfns = MmGetMdlPfnArray(mdl);
@@ -1865,16 +1871,21 @@ NTSTATUS GclHwCopyVram(
             GCL6_LAUNCH_EX copyEx;
             ULONGLONG nVec = vecBytes / 16ULL;
             ULONG blocks = (ULONG)((nVec + 255ULL) / 256ULL);
-            ULONGLONG baseSlot = (ULONGLONG)half * halfPages;
-            ULONGLONG hostVa = GCL_STAGING_VA_BASE + baseSlot * GCL_PG + (ULONGLONG)pageOff;
-            ULONGLONG srcVa = IsWrite ? hostVa : (GpuVa + Offset + done);
-            ULONGLONG dstVa = IsWrite ? (GpuVa + Offset + done) : hostVa;
+            ULONGLONG baseSlot;
+            ULONGLONG hostVa;
+            ULONGLONG srcVa;
+            ULONGLONG dstVa;
             UINT32 n32 = (UINT32)nVec;
 
-            if (blocks > 4096U) blocks = 4096U;
+            if (blocks > 656U) blocks = 656U;
             if (blocks == 0U) blocks = 1U;
 
             ExAcquireFastMutex(&Hw->SubmitLock);
+            if (Hw->StagingCursor + nPages > totalPages) {
+                Hw->StagingCursor = 0U;
+            }
+            baseSlot = Hw->StagingCursor;
+            Hw->StagingCursor += nPages;
             for (i = 0; i < nPages; i++) {
                 ULONG slot = (ULONG)baseSlot + i;
                 ULONG ptIdx = GCL_STAGING_PT_START + (slot / 512U);
@@ -1884,8 +1895,10 @@ NTSTATUS GclHwCopyVram(
             Hw->TlbDirty = TRUE;
             KeMemoryBarrier();
             ExReleaseFastMutex(&Hw->SubmitLock);
-            half ^= 1U;
-            t2 = KeQueryPerformanceCounter(NULL);
+
+            hostVa = GCL_STAGING_VA_BASE + baseSlot * GCL_PG + (ULONGLONG)pageOff;
+            srcVa = IsWrite ? hostVa : (GpuVa + Offset + done);
+            dstVa = IsWrite ? (GpuVa + Offset + done) : hostVa;
 
             RtlZeroMemory(&copyEx, sizeof(copyEx));
             copyEx.magic = GCL6_MAGIC;
@@ -1898,7 +1911,6 @@ NTSTATUS GclHwCopyVram(
             RtlCopyMemory(copyEx.params + 16, &n32, 4);
 
             st = GclLaunchCopyKernel(Hw, &copyEx);
-            t3 = KeQueryPerformanceCounter(NULL);
         }
 
         if (locked) MmUnlockPages(mdl);
@@ -2061,7 +2073,7 @@ NTSTATUS GclHwCopyD2D(
     }
     nVec = vecBytes / 16ULL;
     blocks = (ULONG)((nVec + 255ULL) / 256ULL);
-    if (blocks > 4096U) blocks = 4096U;
+    if (blocks > 656U) blocks = 656U;
     if (blocks == 0U) blocks = 1U;
     n32 = (UINT32)nVec;
 
@@ -2433,6 +2445,7 @@ NTSTATUS GclHwGraphExec(
     }
     tail[26] = tag;
     Hw->Qmd0Init = FALSE;
+    Hw->LastCodeVa = 0ULL;
 
     if (!Hw->PushInit) {
         push[0]  = (1U << 29) | (1U << 16) | (1U << 13) | (0x000U >> 2);
@@ -2477,6 +2490,7 @@ VOID GclHwArenaReset(_Inout_ GCL_HW_CTX *Hw)
     Hw->CodeArenaChunk = 0U;
     Hw->CodeArenaOff = 0U;
     Hw->LastGraphHandle = 0U;
+    Hw->LastCodeVa = 0ULL;
     Hw->DataDirty = TRUE;
 }
 

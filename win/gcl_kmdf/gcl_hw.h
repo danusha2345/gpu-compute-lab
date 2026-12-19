@@ -123,6 +123,10 @@ typedef struct _GCL_BATCH_META {
     ULONGLONG CodeVa;
     ULONGLONG Cb2Va;
     ULONG Cb2Bytes;
+    ULONG Cb3Bytes;
+    ULONGLONG Cb3Va;
+    ULONGLONG Cb4Va;
+    ULONG Cb4Bytes;
     ULONG Pad;
 } GCL_BATCH_META;
 
@@ -204,6 +208,7 @@ typedef struct _GCL_HW_CTX {
     GCL_DMA_BUF ImageBuf;
     GCL_DMA_BUF GrBuf;
     GCL_DMA_BUF ChannelBuf;
+    GCL_DMA_BUF Ce2RingBuf;
     GCL_DMA_BUF MethodBuf;
     GCL_DMA_BUF UserPts[GCL_MAX_USER_PTS]; /* Allocated lazily on demand */
     GCL_DMA_BUF KernelCodeBuf;             /* 32 KiB = 8 pages */
@@ -289,6 +294,17 @@ typedef struct _GCL_HW_CTX {
     ULONG CeIndex;
     ULONG CeRingIdx;
     ULONG CeRingTag[256];
+    BOOLEAN Ce2Ready;
+    BOOLEAN Ce2Disabled;
+    ULONG Ce2Runlist;
+    ULONG Ce2EngineIdx; ULONG Ce2Chid; ULONG Ce2Doorbell; ULONG ComputeClass;
+    ULONGLONG Ce2UserdPa;
+    UINT32 Ce2Put;
+    UINT32 Ce2NextTag;
+    UINT32 Ce2PendingTag;
+    UINT32 Ce2SyncedOnGrTag;
+    ULONG Ce2RingIdx;
+    ULONG Ce2RingTag[256];
 
     /* Dynamic VA allocator with free-list & coalescing */
     GCL_VA_SPAN FreeSpans[GCL_MAX_VA_SPANS];
@@ -357,6 +373,8 @@ typedef struct _GCL_HW_CTX {
 
 NTSTATUS GclHwStart(_Inout_ GCL_HW_CTX *Hw);
 VOID GclHwStop(_Inout_ GCL_HW_CTX *Hw);
+VOID GclHwReadTelemetry(_Inout_ GCL_HW_CTX *Hw, _Out_writes_(6) ULONGLONG Out[6]);
+NTSTATUS GclHwResetChannel(_Inout_ GCL_HW_CTX *Hw);
 NTSTATUS GclHwWaitReady(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG TimeoutMs);
 NTSTATUS GclHwMapPages(
     _Inout_ GCL_HW_CTX *Hw,

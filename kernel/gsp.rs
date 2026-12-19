@@ -210,7 +210,7 @@ impl<const HOST: bool> Endpoint<HOST> {
         }
         // R535 registers these as optional notifications. They cannot
         // complete a pending call, extend a deadline or trigger host I/O.
-        let value = if firmware && p.result == 0 && matches!(p.function, 0x100c | 0x100f | 0x101b) {
+        let value = if firmware && p.function >= 0x1000 && !matches!(p.function, INIT_DONE | RUN_SEQUENCE | LINE_INTR) {
             None
         } else {
             match accept(p) {

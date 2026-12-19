@@ -42,9 +42,23 @@ typedef struct _GCL6_BUF {
     BOOLEAN IsGpuVram;
     BOOLEAN IsVmm;
     BOOLEAN IsPeerBar1;
+    BOOLEAN IsIpcImport;
+    ULONG IpcSlot;
     ULONGLONG VramPa;
     ULONG VramPages;
 } GCL6_BUF;
+
+#define GCL6_MAX_IPC 128
+typedef struct _GCL6_IPC_ENTRY {
+    BOOLEAN Used;
+    BOOLEAN OwnerFreed;
+    ULONGLONG Token;
+    ULONGLONG Va;
+    ULONGLONG Len;
+    ULONGLONG VramPa;
+    ULONG VramPages;
+    ULONG RefCount;
+} GCL6_IPC_ENTRY;
 
 #define GCL6_MAX_VMM_PHYS 4096
 typedef struct _GCL6_VMM_PHYS {
@@ -63,6 +77,10 @@ typedef struct _GCL6_PROG {
     ULONG C2Len;
     ULONGLONG CodeVa;
     ULONGLONG Cb2Va;
+    ULONGLONG Cb3Va;
+    ULONG Cb3Bytes;
+    ULONGLONG Cb4Va;
+    ULONG Cb4Bytes;
 } GCL6_PROG;
 
 static volatile LONG g_GclDevIdx = -1;
@@ -106,6 +124,8 @@ typedef struct _GCL6_DEV_EXT {
     GCL6_BUF Bufs[GCL6_MAX_BUFS];
     GCL6_VMM_PHYS VmmPhys[GCL6_MAX_VMM_PHYS];
     GCL6_UVA_PIN UvaPins[GCL6_MAX_UVA_PINS];
+    ULONGLONG NextIpcToken;
+    GCL6_IPC_ENTRY IpcTable[GCL6_MAX_IPC];
     GCL_HW_CTX Hw;
 } GCL6_DEV_EXT;
 
@@ -204,7 +224,39 @@ VOID Gcl6EvtFileCleanup(_In_ WDFFILEOBJECT FileObject)
         } else if (b->IsVmm) {
             GclHwVmmFreeVa(&ext->Hw, b->Va, b->VramPages);
         } else if (b->IsGpuVram) {
-            GclHwFreeVram(&ext->Hw, b->Va, b->VramPa, b->VramPages);
+            BOOLEAN doFree = TRUE;
+            ULONGLONG fVa = b->Va, fPa = b->VramPa;
+            ULONG fPg = b->VramPages;
+            if (b->IpcSlot >= 1U && b->IpcSlot <= GCL6_MAX_IPC) {
+                GCL6_IPC_ENTRY *ie = &ext->IpcTable[b->IpcSlot - 1U];
+                WdfSpinLockAcquire(ext->HwLock);
+                if (ie->Used) {
+                    if (b->IsIpcImport) {
+                        if (ie->RefCount > 0U) ie->RefCount--;
+                        if (ie->OwnerFreed && ie->RefCount == 0U) {
+                            fVa = ie->Va; fPa = ie->VramPa; fPg = ie->VramPages;
+                            RtlZeroMemory(ie, sizeof(*ie));
+                            doFree = TRUE;
+                        } else {
+                            doFree = FALSE;
+                        }
+                    } else {
+                        if (ie->RefCount > 0U) {
+                            ie->OwnerFreed = TRUE;
+                            doFree = FALSE;
+                        } else {
+                            RtlZeroMemory(ie, sizeof(*ie));
+                            doFree = TRUE;
+                        }
+                    }
+                } else if (b->IsIpcImport) {
+                    doFree = FALSE;
+                }
+                WdfSpinLockRelease(ext->HwLock);
+            }
+            if (doFree) {
+                GclHwFreeVram(&ext->Hw, fVa, fPa, fPg);
+            }
         } else {
             if (b->MappedInGpu) {
                 GclHwUnmapPages(&ext->Hw, b->Va, (ULONG)(b->Len / 4096ULL));
@@ -495,10 +547,14 @@ NTSTATUS Gcl6WdmIoctlPreprocess(_In_ WDFDEVICE Device, _Inout_ PIRP Irp)
                     if (codePtr && codeBytes > 0) {
                         if (ext->Progs[lex->prog_id - 1].CodeVa != 0ULL) {
                             GCL_BATCH_META m;
+                            RtlZeroMemory(&m, sizeof(m));
                             m.CodeVa = ext->Progs[lex->prog_id - 1].CodeVa;
                             m.Cb2Va = ext->Progs[lex->prog_id - 1].Cb2Va;
                             m.Cb2Bytes = cb2Bytes;
-                            m.Pad = 0U;
+                            m.Cb3Va = ext->Progs[lex->prog_id - 1].Cb3Va;
+                            m.Cb3Bytes = ext->Progs[lex->prog_id - 1].Cb3Bytes;
+                            m.Cb4Va = ext->Progs[lex->prog_id - 1].Cb4Va;
+                            m.Cb4Bytes = ext->Progs[lex->prog_id - 1].Cb4Bytes;
                             status = GclHwSubmitBatchMeta(&ext->Hw, lex, &m, 1U);
                         } else if (ext->Hw.Qmd0Init && ext->Hw.PushInit && !ext->Hw.DataDirty &&
                             !cb2Bytes && !lex->shared_bytes && !lex->lmem_bytes &&
@@ -594,6 +650,10 @@ VOID Gcl6EvtIoDeviceControl(
                 umState[13] = (ULONG)(ext->Hw.LocalMemVa >> 32);
                 umState[14] = (ULONG)ext->Hw.LocalMemPerTpc;
                 umState[15] = (ULONG)(ext->Hw.LocalMemPerTpc >> 32);
+                umState[16] = ext->Hw.LocalMemPerThread;
+                umState[17] = ext->Hw.Ce2PendingTag;
+                umState[18] = ext->Hw.Ce2SyncedOnGrTag;
+                umState[19] = (ext->Hw.Ce2Ready && !ext->Hw.Ce2Disabled) ? (1U | (ext->Hw.Ce2Runlist << 8)) : 0U;
                 ext->UmMapped = TRUE;
                 ext->UmOwner = WdfRequestGetFileObject(Request);
                 RtlZeroMemory(um, sizeof(*um));
@@ -761,6 +821,35 @@ VOID Gcl6EvtIoDeviceControl(
                             oldVramPages = ext->Bufs[hdr[2] - 1].VramPages;
                             wasMapped = ext->Bufs[hdr[2] - 1].MappedInGpu;
                             wasGpuVram = ext->Bufs[hdr[2] - 1].IsGpuVram;
+                            {
+                                ULONG islot = ext->Bufs[hdr[2] - 1].IpcSlot;
+                                BOOLEAN isImp = ext->Bufs[hdr[2] - 1].IsIpcImport;
+                                if (islot >= 1U && islot <= GCL6_MAX_IPC) {
+                                    GCL6_IPC_ENTRY *ie = &ext->IpcTable[islot - 1U];
+                                    if (ie->Used) {
+                                        if (isImp) {
+                                            if (ie->RefCount > 0U) ie->RefCount--;
+                                            if (ie->OwnerFreed && ie->RefCount == 0U) {
+                                                oldVa = ie->Va; oldVramPa = ie->VramPa; oldVramPages = ie->VramPages;
+                                                RtlZeroMemory(ie, sizeof(*ie));
+                                            } else {
+                                                wasMapped = FALSE;
+                                            }
+                                        } else {
+                                            if (ie->RefCount > 0U) {
+                                                ie->OwnerFreed = TRUE;
+                                                wasMapped = FALSE;
+                                            } else {
+                                                RtlZeroMemory(ie, sizeof(*ie));
+                                            }
+                                        }
+                                    } else if (isImp) {
+                                        wasMapped = FALSE;
+                                    }
+                                }
+                                ext->Bufs[hdr[2] - 1].IpcSlot = 0U;
+                                ext->Bufs[hdr[2] - 1].IsIpcImport = FALSE;
+                            }
                             if (ext->VramPoolOff >= oldLen) ext->VramPoolOff -= oldLen;
                             ext->Bufs[hdr[2] - 1].Chunks = NULL;
                             ext->Bufs[hdr[2] - 1].ChunkCpu = NULL;
@@ -820,6 +909,10 @@ VOID Gcl6EvtIoDeviceControl(
                                     ext->Progs[slot].C2Len = c2Len;
                                     ext->Progs[slot].CodeVa = codeVa;
                                     ext->Progs[slot].Cb2Va = cb2Va;
+                                    ext->Progs[slot].Cb3Va = hdr[4];
+                                    ext->Progs[slot].Cb3Bytes = (hdr[5] <= GCL_CB3_MAX_BYTES) ? (ULONG)hdr[5] : 0U;
+                                    ext->Progs[slot].Cb4Va = hdr[6];
+                                    ext->Progs[slot].Cb4Bytes = (hdr[7] <= GCL_CB4_MAX_BYTES) ? (ULONG)hdr[7] : 0U;
                                     ext->Progs[slot].Native = (hdr[2] == 1ULL);
                                     ext->Progs[slot].Owner = WdfRequestGetFileObject(Request);
                                     ext->Progs[slot].Used = TRUE;
@@ -887,6 +980,10 @@ VOID Gcl6EvtIoDeviceControl(
                                         ext->Progs[slot].C2Len = c2Len;
                                         ext->Progs[slot].CodeVa = codeVa;
                                         ext->Progs[slot].Cb2Va = cb2Va;
+                                        ext->Progs[slot].Cb3Va = hdr[4];
+                                        ext->Progs[slot].Cb3Bytes = (hdr[5] <= GCL_CB3_MAX_BYTES) ? (ULONG)hdr[5] : 0U;
+                                        ext->Progs[slot].Cb4Va = hdr[6];
+                                        ext->Progs[slot].Cb4Bytes = (hdr[7] <= GCL_CB4_MAX_BYTES) ? (ULONG)hdr[7] : 0U;
                                         ext->Progs[slot].Native = TRUE;
                                         ext->Progs[slot].Owner = owner;
                                         ext->Progs[slot].Used = TRUE;
@@ -1024,20 +1121,22 @@ VOID Gcl6EvtIoDeviceControl(
                                             WdfSpinLockAcquire(ext->HwLock);
                                             if (!NT_SUCCESS(status)) break;
                                             items[k].regs = GclHwCopyRegs();
+                                            RtlZeroMemory(&metas[k], sizeof(metas[k]));
                                             metas[k].CodeVa = GCL_COPY_EXT_VA;
-                                            metas[k].Cb2Va = 0ULL;
-                                            metas[k].Cb2Bytes = 0U;
-                                            metas[k].Pad = 0U;
                                             continue;
                                         }
                                         if (pid == 0U || pid > GCL6_MAX_PROGS || !ext->Progs[pid - 1U].Used || !ext->Progs[pid - 1U].CodeVa) {
                                             status = STATUS_INVALID_PARAMETER;
                                             break;
                                         }
+                                        RtlZeroMemory(&metas[k], sizeof(metas[k]));
                                         metas[k].CodeVa = ext->Progs[pid - 1U].CodeVa;
                                         metas[k].Cb2Va = ext->Progs[pid - 1U].Cb2Va;
                                         metas[k].Cb2Bytes = ext->Progs[pid - 1U].C2Len;
-                                        metas[k].Pad = 0U;
+                                        metas[k].Cb3Va = ext->Progs[pid - 1U].Cb3Va;
+                                        metas[k].Cb3Bytes = ext->Progs[pid - 1U].Cb3Bytes;
+                                        metas[k].Cb4Va = ext->Progs[pid - 1U].Cb4Va;
+                                        metas[k].Cb4Bytes = ext->Progs[pid - 1U].Cb4Bytes;
                                     }
                                     WdfSpinLockRelease(ext->HwLock);
                                 }
@@ -1341,12 +1440,125 @@ VOID Gcl6EvtIoDeviceControl(
                         rep[5] = ext->Hw.HwReady ? (ULONGLONG)(LONG)bst : ((ULONGLONG)ext->Hw.Rpc[2] | ((ULONGLONG)ext->Hw.Rpc[3] << 32));
                         rep[6] = ((ULONGLONG)ext->Hw.VmWords[33] | ((ULONGLONG)ext->Hw.VmWords[34] << 32));
                         rep[7] = ((ULONGLONG)(ext->Hw.GrBacked | (ext->Hw.GrFreed << 4) | (ext->Hw.GrEnabled << 8)) | ((ULONGLONG)ext->Hw.VmWords[37] << 32));
+                    } else if (hdr[1] == GCL6_OP_RESET_CHANNEL) {
+                        status = GclHwResetChannel(&ext->Hw);
+                        rep[2] = NT_SUCCESS(status) ? 1ULL : 0ULL;
+                    } else if (hdr[1] == GCL6_OP_IPC_EXPORT && hdr[2] >= 1 && hdr[2] <= GCL6_MAX_BUFS) {
+                        WdfSpinLockAcquire(ext->HwLock);
+                        {
+                            GCL6_BUF *b = &ext->Bufs[hdr[2] - 1];
+                            if (b->Used && b->IsGpuVram && b->Va && b->VramPages) {
+                                ULONG slot = b->IpcSlot;
+                                if (slot >= 1U && slot <= GCL6_MAX_IPC && ext->IpcTable[slot - 1U].Used) {
+                                    GCL6_IPC_ENTRY *ie = &ext->IpcTable[slot - 1U];
+                                    rep[2] = ie->Token; rep[3] = ie->Va; rep[4] = ie->Len; rep[5] = ie->VramPa;
+                                    status = STATUS_SUCCESS;
+                                } else {
+                                    ULONG s;
+                                    status = STATUS_INSUFFICIENT_RESOURCES;
+                                    for (s = 0U; s < GCL6_MAX_IPC; s++) {
+                                        if (!ext->IpcTable[s].Used) {
+                                            GCL6_IPC_ENTRY *ie = &ext->IpcTable[s];
+                                            ext->NextIpcToken++;
+                                            ie->Used = TRUE;
+                                            ie->OwnerFreed = FALSE;
+                                            ie->Token = (0x47434C49ULL << 32) | (ext->NextIpcToken & 0xffffffffULL);
+                                            ie->Va = b->Va;
+                                            ie->Len = b->Len;
+                                            ie->VramPa = b->VramPa;
+                                            ie->VramPages = b->VramPages;
+                                            ie->RefCount = 0U;
+                                            b->IpcSlot = s + 1U;
+                                            rep[2] = ie->Token; rep[3] = ie->Va; rep[4] = ie->Len; rep[5] = ie->VramPa;
+                                            status = STATUS_SUCCESS;
+                                            break;
+                                        }
+                                    }
+                                }
+                            } else {
+                                status = STATUS_INVALID_PARAMETER;
+                            }
+                        }
+                        WdfSpinLockRelease(ext->HwLock);
+                    } else if (hdr[1] == GCL6_OP_IPC_IMPORT && hdr[2] != 0ULL) {
+                        WdfSpinLockAcquire(ext->HwLock);
+                        {
+                            ULONG s, bidx;
+                            status = STATUS_NOT_FOUND;
+                            for (s = 0U; s < GCL6_MAX_IPC; s++) {
+                                GCL6_IPC_ENTRY *ie = &ext->IpcTable[s];
+                                if (ie->Used && ie->Token == hdr[2]) {
+                                    status = STATUS_INSUFFICIENT_RESOURCES;
+                                    for (bidx = 0U; bidx < GCL6_MAX_BUFS; bidx++) {
+                                        if (!ext->Bufs[bidx].Used) {
+                                            GCL6_BUF *nb = &ext->Bufs[bidx];
+                                            RtlZeroMemory(nb, sizeof(*nb));
+                                            nb->Used = TRUE;
+                                            nb->IsVram = TRUE;
+                                            nb->IsGpuVram = TRUE;
+                                            nb->MappedInGpu = TRUE;
+                                            nb->IsIpcImport = TRUE;
+                                            nb->IpcSlot = s + 1U;
+                                            nb->Owner = WdfRequestGetFileObject(Request);
+                                            nb->Va = ie->Va;
+                                            nb->Len = ie->Len;
+                                            nb->VramPa = ie->VramPa;
+                                            nb->VramPages = ie->VramPages;
+                                            ie->RefCount++;
+                                            rep[2] = (ULONGLONG)(bidx + 1U);
+                                            rep[3] = ie->Va;
+                                            rep[4] = ie->Len;
+                                            rep[5] = ie->VramPa;
+                                            status = STATUS_SUCCESS;
+                                            break;
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        WdfSpinLockRelease(ext->HwLock);
+                    } else if (hdr[1] == GCL6_OP_IPC_CLOSE && hdr[2] >= 1 && hdr[2] <= GCL6_MAX_BUFS) {
+                        BOOLEAN doFree = FALSE;
+                        ULONGLONG fVa = 0, fPa = 0;
+                        ULONG fPg = 0;
+                        WdfSpinLockAcquire(ext->HwLock);
+                        {
+                            GCL6_BUF *b = &ext->Bufs[hdr[2] - 1];
+                            if (b->Used && b->IsIpcImport) {
+                                ULONG islot = b->IpcSlot;
+                                if (islot >= 1U && islot <= GCL6_MAX_IPC) {
+                                    GCL6_IPC_ENTRY *ie = &ext->IpcTable[islot - 1U];
+                                    if (ie->Used) {
+                                        if (ie->RefCount > 0U) ie->RefCount--;
+                                        if (ie->OwnerFreed && ie->RefCount == 0U) {
+                                            fVa = ie->Va; fPa = ie->VramPa; fPg = ie->VramPages;
+                                            RtlZeroMemory(ie, sizeof(*ie));
+                                            doFree = TRUE;
+                                        }
+                                    }
+                                }
+                                RtlZeroMemory(b, sizeof(*b));
+                                rep[2] = 1ULL;
+                                status = STATUS_SUCCESS;
+                            } else {
+                                status = STATUS_INVALID_PARAMETER;
+                            }
+                        }
+                        WdfSpinLockRelease(ext->HwLock);
+                        if (doFree && fVa && fPg) {
+                            GclHwFreeVram(&ext->Hw, fVa, fPa, fPg);
+                        }
+                    } else if (hdr[1] == GCL6_OP_TELEMETRY) {
+                        GclHwReadTelemetry(&ext->Hw, &rep[2]);
                     } else if (hdr[1] == GCL6_OP_HW_STATUS) {
-                        rep[2] = (ext->Hw.HwReady ? 1ULL : 0ULL) | (GclHwIsPending(&ext->Hw) ? 2ULL : 0ULL);
+                        rep[2] = (ext->Hw.HwReady ? 1ULL : 0ULL) | (GclHwIsPending(&ext->Hw) ? 2ULL : 0ULL) |
+                                 (ext->Hw.Ce2Ready ? 4ULL : 0ULL) | ((ULONGLONG)ext->Hw.Ce2Runlist << 8) |
+                                 ((ULONGLONG)ext->Hw.Ce2EngineIdx << 16) | ((ULONGLONG)ext->Hw.VmWords[45] << 32);
                         rep[3] = (ULONGLONG)(UINT32)ext->Hw.PendingRc;
                         rep[4] = ext->Hw.PendingSemVal;
                         rep[5] = ((ULONGLONG)ext->Hw.Put) | ((ULONGLONG)ext->Hw.Runlist << 32);
-                        rep[6] = ((ULONGLONG)ext->Hw.SeqDiag[0]) | ((ULONGLONG)ext->Hw.SeqDiag[1] << 32);
+                        rep[6] = (hdr[2] == 1ULL) ? (((ULONGLONG)ext->Hw.Ce2Chid) | ((ULONGLONG)ext->Hw.Ce2Doorbell << 32)) : (((ULONGLONG)ext->Hw.SeqDiag[0]) | ((ULONGLONG)ext->Hw.SeqDiag[1] << 32));
                         rep[7] = ((ULONGLONG)ext->Hw.SeqDiag[2]) | ((ULONGLONG)ext->Hw.SeqDiag[3] << 32);
                     } else if (hdr[1] == GCL6_OP_SYNC) {
                         status = GclHwWaitPending(&ext->Hw);
@@ -1439,10 +1651,8 @@ VOID Gcl6EvtIoDeviceControl(
                                         if (npid == 0xFFFFU) {
                                             if (!NT_SUCCESS(GclHwEnsureCopyCode(&ext->Hw))) { status = STATUS_NOT_SUPPORTED; break; }
                                             items[idx + run].regs = GclHwCopyRegs();
+                                            RtlZeroMemory(&meta[run], sizeof(meta[run]));
                                             meta[run].CodeVa = GCL_COPY_EXT_VA;
-                                            meta[run].Cb2Va = 0ULL;
-                                            meta[run].Cb2Bytes = 0U;
-                                            meta[run].Pad = 0U;
                                             run++;
                                             continue;
                                         }
@@ -1451,10 +1661,14 @@ VOID Gcl6EvtIoDeviceControl(
                                             break;
                                         }
                                         if (ext->Progs[npid - 1].CodeVa == 0ULL) break;
+                                        RtlZeroMemory(&meta[run], sizeof(meta[run]));
                                         meta[run].CodeVa = ext->Progs[npid - 1].CodeVa;
                                         meta[run].Cb2Va = ext->Progs[npid - 1].Cb2Va;
                                         meta[run].Cb2Bytes = ext->Progs[npid - 1].C2Len;
-                                        meta[run].Pad = 0U;
+                                        meta[run].Cb3Va = ext->Progs[npid - 1].Cb3Va;
+                                        meta[run].Cb3Bytes = ext->Progs[npid - 1].Cb3Bytes;
+                                        meta[run].Cb4Va = ext->Progs[npid - 1].Cb4Va;
+                                        meta[run].Cb4Bytes = ext->Progs[npid - 1].Cb4Bytes;
                                         run++;
                                     }
                                     if (!NT_SUCCESS(status)) break;

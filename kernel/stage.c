@@ -2175,6 +2175,8 @@ int gcl_gr_event(struct gcl_port *port, u32 phase, u32 runlist)
     struct gcl_live *r = port->run;
 
     lockdep_assert_held(&port->stage->lock);
+    if (phase >= 17 && phase <= 22)
+        return 0; /* GRCE, P0 Boost, and dedicated Async LCE (Ce2) telemetry/setup notifications */
     if (!gcl_seq_owned(port) || !port->installed || r->step < 34 || runlist > 255 ||
         !r->ap.active || r->ap.lost || !r->gr.sealed || !r->gr.backed || r->done ||
         r->ap.current_window != r->ap.saved || readl(port->bar + GCL_WINDOW) != r->ap.saved ||

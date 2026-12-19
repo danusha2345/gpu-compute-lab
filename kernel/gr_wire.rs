@@ -20,10 +20,15 @@ pub(super) struct State {
     pub(super) runlist: u32,
     pub(super) ce_index: Option<u32>,
     pub(super) ce_ready: bool,
+    pub(super) ce2_ready: bool,
+    pub(super) ce2_stage: u32,
+    pub(super) ce2_runlist: u32,
+    pub(super) ce2_cid: u32,
+    pub(super) ce2_db: u32,
     pub(super) pa: u64,
     pub(super) pd: u64,
-    pages: [u64; 2],
-    method: u64,
+    pub(super) pages: [u64; 2],
+    pub(super) method: u64,
     pub(super) next: u32,
 }
 
@@ -300,10 +305,48 @@ impl<P: Port> Bus<'_, P> {
                 let _ = self.port.gr_event(17, ce_idx);
             }
             if n == 10 {
+                let _ = self.vm_call(s, tx, Resource(PowerAc));
                 let _ = self.vm_call(s, tx, Resource(Boost));
+                let _ = self.port.gr_event(18, tx.trace[43]);
+                let _ = self.port.gr_event(19, tx.trace[44]);
+                // Bring up dedicated 2nd hardware Async Copy Engine (LCE) on its own non-GR runlist!
+                if tx.trace[13] > 0 && tx.trace[14] < 10 && tx.gr.ce2_runlist != tx.gr.runlist {
+                    let mut ok = true;
+                    for op in 0u32..4u32 {
+                        match self.vm_call(s, tx, Ce2(op)) {
+                            Ok(()) => tx.gr.ce2_stage = op + 1,
+                            Err(e) => {
+                                ok = false;
+                                let _ = self.port.gr_event(21, 0x8000_0000 | (op << 24) | ((tx.trace[45] & 0xffff) << 8) | ((e.wrapping_neg() as u32) & 0xff));
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        match self.vm_call(s, tx, Ce2(7)) {
+                            Ok(()) => { let _ = self.port.gr_event(22, tx.gr.ce2_db | 0x4000_0000); }
+                            Err(e) => { let _ = self.port.gr_event(22, 0xE000_0000 | ((tx.trace[45] & 0xffff) << 8) | ((e.wrapping_neg() as u32) & 0xff)); }
+                        }
+                        tx.gr.ce2_ready = true;
+                        let _ = self.port.gr_event(20, (tx.gr.ce2_runlist & 0xff) | ((tx.trace[14] & 0xff) << 8) | ((tx.gr.ce2_cid & 0xffff) << 16));
+                    } else {
+                        if tx.gr.ce2_stage >= 3 { let _ = self.vm_call(s, tx, Ce2(5)); }
+                        if tx.gr.ce2_stage >= 1 { let _ = self.vm_call(s, tx, Ce2(6)); }
+                        tx.gr.ce2_stage = 0;
+                    }
+                } else {
+                    let _ = self.port.gr_event(21, 0xF000_0000 | ((tx.trace[13] & 0xff) << 16) | ((tx.trace[14] & 0xff) << 8) | (tx.gr.ce2_runlist & 0xff));
+                }
                 run_result = status(self.port.gr_event(n, tx.trace[15]));
             }
             if n == 11 {
+                if tx.gr.ce2_ready {
+                    let _ = self.vm_call(s, tx, Ce2(4));
+                    let _ = self.vm_call(s, tx, Ce2(5));
+                    let _ = self.vm_call(s, tx, Ce2(6));
+                    tx.gr.ce2_ready = false;
+                    tx.gr.ce2_stage = 0;
+                }
                 if let Err(e) = run_result {
                     // A failed observation is never a release fence. Hold all
                     // mappings for global shutdown even after SCHEDULE(false).

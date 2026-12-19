@@ -86,6 +86,50 @@ pub const fn classify_intel_xe(device_id: u16) -> IntelXeArch {
     }
 }
 
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AmdGfxArch {
+    /// RDNA2 (Navi 21/22/23/24, GFX10.3)
+    Rdna2,
+    /// RDNA3 (Navi 31/32/33, GFX11)
+    Rdna3,
+    /// RDNA4 (Navi 44/48, GFX12)
+    Rdna4,
+    /// CDNA2 / CDNA3 (MI200 / MI300, GFX90A / GFX942)
+    Cdna,
+    Unknown(u16),
+}
+
+pub const fn classify_amd_gfx(device_id: u16) -> AmdGfxArch {
+    match device_id {
+        0x73a0..=0x73ff => AmdGfxArch::Rdna2,
+        0x7440..=0x748f => AmdGfxArch::Rdna3,
+        0x7550..=0x759f => AmdGfxArch::Rdna4,
+        0x7408..=0x743f | 0x74a0..=0x74bf => AmdGfxArch::Cdna,
+        other => AmdGfxArch::Unknown(other),
+    }
+}
+
+/// Runtime NVIDIA compute class dispatch from PMC_BOOT_0 (Turing through Blackwell).
+pub const fn nvidia_compute_class(boot0: u32) -> u32 {
+    let arch = (boot0 >> 20) & 0x1ff;
+    if arch >= 0x1b0 {
+        0xcdc0 // Blackwell
+    } else if arch >= 0x190 {
+        0xc9c0 // Ada Lovelace
+    } else if arch >= 0x180 {
+        0xcbc0 // Hopper
+    } else if arch == 0x170 {
+        0xc6c0 // Ampere GA100
+    } else if arch >= 0x171 {
+        0xc7c0 // Ampere GA10x
+    } else if arch >= 0x160 {
+        0xc5c0 // Turing
+    } else {
+        0xc7c0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum P2pRoute {
     /// Direct GPU-to-GPU BAR1 write when Resizable BAR covers the allocation.

@@ -18,6 +18,8 @@ const FREE: u32 = 10;
 const SET: u32 = 0x0080_1813;
 const UNSET: u32 = 0x0080_1814;
 const BOOST: u32 = 0x2080_200a;
+const RATED_TDP: u32 = 0x2080_206f;
+const POWER_AC: u32 = 0x2080_205b;
 
 // vmmtu102.c refers to gp100_vmm_desc_16[4], a two-bit top level.
 // The stage supplies a coherent SYS page instead of NVKM's VIDMEM PD.
@@ -36,6 +38,8 @@ pub(super) enum Op {
     FreeDevice,
     FreeClient,
     Boost,
+    RatedTdp,
+    PowerAc,
 }
 
 // Lengths include ABI padding within the C structs, never transport padding.
@@ -46,6 +50,8 @@ fn header(op: Op) -> (u32, &'static [u32], usize) {
         Op::Device => (ALLOC, &[CLIENT, CLIENT, DEVICE, 0x80, 0, 56, 0, 0], 56),
         Op::Subdevice => (ALLOC, &[CLIENT, DEVICE, SUBDEVICE, 0x2080, 0, 4, 0, 0], 4),
         Op::Boost => (CONTROL, &[CLIENT, SUBDEVICE, BOOST, 0, 8, 0], 8),
+        Op::RatedTdp => (CONTROL, &[CLIENT, SUBDEVICE, RATED_TDP, 0, 12, 0], 12),
+        Op::PowerAc => (CONTROL, &[CLIENT, SUBDEVICE, POWER_AC, 0, 4, 0], 4),
         Op::Va => (ALLOC, &[CLIENT, DEVICE, VA, 0x90f1, 0, 48, 0, 0], 48),
         Op::Set => (CONTROL, &[CLIENT, DEVICE, SET, 0, 32, 0], 32),
         Op::Unset => (CONTROL, &[CLIENT, DEVICE, UNSET, 0, 8, 0], 8),
@@ -78,7 +84,9 @@ pub(super) fn encode(op: Op, root: u64, entries: u32, dst: &mut [u8]) -> Option<
         Op::Device => args[1] = CLIENT, // hClientShare
         Op::Va => args[1] = 1 << 3,     // GPU_NEW, IS_EXTERNALLY_OWNED
         Op::Set => args = [root as u32, (root >> 32) as u32, entries, FLAGS, VA],
-        Op::Boost => { args[0] = 0x0000_0052; args[1] = u32::MAX; }
+        Op::Boost => { args[0] = 0x0000_0002; args[1] = u32::MAX; }
+        Op::RatedTdp => { args[0] = 2; args[1] = 1; args[2] = 1; }
+        Op::PowerAc => { args[0] = 0; }
         Op::Unset => args[0] = VA,
         _ => (),
     }
@@ -111,6 +119,9 @@ pub(super) fn reply(op: Op, data: &[u8]) -> Option<u32> {
         return None;
     }
     let (fields, args) = words.split_at_checked(head.len())?;
+    if matches!(op, Op::RatedTdp | Op::PowerAc) {
+        return Some(u32::from_le_bytes(*fields.get(status)?));
+    }
     for (i, (&field, &expected)) in fields.iter().zip(head).enumerate() {
         let value = u32::from_le_bytes(field);
         if i != status && value != 0 && value != expected {
@@ -119,7 +130,7 @@ pub(super) fn reply(op: Op, data: &[u8]) -> Option<u32> {
     }
     // SET and UNSET have no output fields. Check any returned input
     // parameters without treating them as a source of DMA addresses.
-    if !args.is_empty() && function == CONTROL && op != Op::Boost {
+    if !args.is_empty() && function == CONTROL && !matches!(op, Op::Boost | Op::RatedTdp | Op::PowerAc) {
         let mut read = args.iter().copied().map(u32::from_le_bytes);
         if op == Op::Set {
             let addr = u64::from(read.next()?) | (u64::from(read.next()?) << 32);

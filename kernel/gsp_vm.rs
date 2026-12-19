@@ -30,6 +30,7 @@ enum Request {
         free: bool,
         index: u32,
     },
+    Ce2(u32),
     Discover(usize),
     Engine(EngineOp),
     Channel {
@@ -67,7 +68,8 @@ impl<P: Port> Bus<'_, P> {
             || !startup::geometry(self, CMD)
             || !startup::geometry(self, MSG)
         {
-            return Err(BAD);
+            tx.trace[45] = ((seq & 0xff) << 8) | ((s.host.head as u32) & 0xff);
+            return Err(-71);
         }
         let handles = s.info.as_ref().ok_or(BAD)?.handles;
         let (function, len) = match op {
@@ -85,7 +87,67 @@ impl<P: Port> Bus<'_, P> {
                 tx.request,
             )
             .ok_or(BAD)?,
-            Resource(op) => rm_wire::encode(op, tx.root[0], ENTRIES, tx.request).ok_or(BAD)?,
+            Ce2(step) => {
+                const CE2_HANDLE: u32 = 0xf1f0_0001;
+                const CE2_CHILD: u32 = (5 << 16) | 0xc7b5;
+                const CE2_RING_LO: u32 = 0x4020_2000;
+                let idx = tx.trace[14];
+                let eng = 9u32 + idx;
+                match step {
+                    0 => {
+                        let ce2_pages = [tx.gr.pages[1] + 4096, tx.gr.pages[1] + 8192];
+                        let ce2_method = tx.gr.method + 32768;
+                        let r = crate::ce_channel::encode(false, ce2_pages, ce2_method, tx.trace[16], idx, tx.request).ok_or(-72)?;
+                        if let Some(h) = tx.request.get_mut(8..12) { h.copy_from_slice(&CE2_HANDLE.to_le_bytes()); }
+                        if let Some(rv) = tx.request.get_mut(40..44) { rv.copy_from_slice(&CE2_RING_LO.to_le_bytes()); }
+                        if let Some(fl) = tx.request.get_mut(52..56) { fl.copy_from_slice(&((1u32 << 21) | (1u32 << 8) | (1u32 << 6)).to_le_bytes()); }
+                        r
+                    }
+                    1 => {
+                        let words = [crate::ce_channel::CLIENT, CE2_HANDLE, 0xa06f_0104, 0, 4, 0, eng];
+                        let dst = tx.request.get_mut(..28).ok_or(BAD)?;
+                        for (d, w) in dst.as_chunks_mut::<4>().0.iter_mut().zip(words) { *d = w.to_le_bytes(); }
+                        (76, 28)
+                    }
+                    2 => {
+                        let words = [crate::ce_channel::CLIENT, CE2_HANDLE, CE2_CHILD, 0xc7b5, 0, 8, 0, 0, 1, eng];
+                        let dst = tx.request.get_mut(..40).ok_or(BAD)?;
+                        for (d, w) in dst.as_chunks_mut::<4>().0.iter_mut().zip(words) { *d = w.to_le_bytes(); }
+                        (103, 40)
+                    }
+                    3 | 4 => {
+                        let words = [crate::ce_channel::CLIENT, CE2_HANDLE, 0xa06f_0103, 0, 2, 0];
+                        let dst = tx.request.get_mut(..26).ok_or(BAD)?;
+                        for (d, w) in dst.as_chunks_mut::<4>().0.iter_mut().zip(words) { *d = w.to_le_bytes(); }
+                        if let Some(tail) = dst.get_mut(24..26) { tail.copy_from_slice(&[u8::from(step == 3), 0]); }
+                        (76, 26)
+                    }
+                    5 | 6 => {
+                        let h = if step == 5 { CE2_CHILD } else { CE2_HANDLE };
+                        let words = [crate::ce_channel::CLIENT, 0, h, 0];
+                        let dst = tx.request.get_mut(..16).ok_or(BAD)?;
+                        for (d, w) in dst.as_chunks_mut::<4>().0.iter_mut().zip(words) { *d = w.to_le_bytes(); }
+                        (10, 16)
+                    }
+                    7 => {
+                        let words = [crate::ce_channel::CLIENT, CE2_HANDLE, 0xc36f_0108, 0, 4, 0, 0];
+                        let dst = tx.request.get_mut(..28).ok_or(BAD)?;
+                        for (d, w) in dst.as_chunks_mut::<4>().0.iter_mut().zip(words) { *d = w.to_le_bytes(); }
+                        (76, 28)
+                    }
+                    _ => return Err(BAD),
+                }
+            }
+            Resource(op) => {
+                let (func, len) = rm_wire::encode(op, tx.root[0], ENTRIES, tx.request).ok_or(BAD)?;
+                if matches!(op, RatedTdp | PowerAc) && handles[0] != 0 && handles[2] != 0 {
+                    if let Some((a, b)) = tx.request.get_mut(..8).and_then(|s| s.split_at_mut_checked(4)) {
+                        a.copy_from_slice(&handles[0].to_le_bytes());
+                        b.copy_from_slice(&handles[2].to_le_bytes());
+                    }
+                }
+                (func, len)
+            }
             Discover(i) => (76, ce_info::encode(i, handles, tx.request).ok_or(BAD)?),
             Engine(cmd) => {
                 let allowed = match cmd {
@@ -153,7 +215,10 @@ impl<P: Port> Bus<'_, P> {
         let now = self.check(end)?;
         self.report[0] = 10;
         self.request = Some((seq, function, len));
-        s.call(self, tx.wire, function, payload, now, end)?;
+        if let Err(e) = s.call(self, tx.wire, function, payload, now, end) {
+            tx.trace[45] = ((seq & 0xff) << 8) | (e.wrapping_neg() as u32 & 0xff);
+            return Err(-73);
+        }
         self.report[0] = 11;
         if let Resource(id) = op {
             tx.trace[1] |= 1 << (id as u32);
@@ -161,11 +226,15 @@ impl<P: Port> Bus<'_, P> {
         loop {
             let now = self.check(end)?;
             if !startup::geometry(self, CMD) || !startup::geometry(self, MSG) {
+                tx.trace[45] = 0x1000;
                 return Err(BAD);
             }
             match s.poll(self, tx.wire, now) {
                 Ok(p) if p.function == function => {
-                    self.consumed(seq + 1, end)?;
+                    if let Err(e) = self.consumed(seq + 1, end) {
+                        tx.trace[45] = 0x2000 | ((seq + 1) & 0xff);
+                        return Err(e);
+                    }
                     let op = match op {
                         Resource(op) => op,
                         Gr => {
@@ -182,6 +251,29 @@ impl<P: Port> Bus<'_, P> {
                                 });
                             }
                             tx.gr.advance();
+                            return Ok(());
+                        }
+                        Ce2(step) => {
+                            let st_off = if matches!(step, 0 | 2) { 16 } else { 12 };
+                            let rm_st = if matches!(step, 5 | 6) && p.payload.is_empty() {
+                                Some(0u32)
+                            } else {
+                                p.payload.get(st_off..st_off + 4)
+                                    .and_then(|b| b.first_chunk::<4>())
+                                    .map(|c| u32::from_le_bytes(*c))
+                            };
+                            if p.result != 0 || rm_st != Some(0) {
+                                tx.trace[45] = ((p.result & 0xff) << 8) | (rm_st.unwrap_or(0xfe) & 0xff);
+                                return Err(-121);
+                            }
+                            if step == 0 {
+                                let cid = p.payload.get(164..168).and_then(|b| b.first_chunk::<4>()).map(|c| u32::from_le_bytes(*c)).unwrap_or(0xee);
+                                tx.gr.ce2_cid = ((p.payload.len() as u32 & 0x3ff) << 16) | (cid & 0xffff);
+                            } else if step == 7 {
+                                if let Some(tok) = p.payload.get(24..28).and_then(|b| b.first_chunk::<4>()) {
+                                    tx.gr.ce2_db = u32::from_le_bytes(*tok);
+                                }
+                            }
                             return Ok(());
                         }
                         GrCe { free, index } => {
@@ -302,7 +394,12 @@ impl<P: Port> Bus<'_, P> {
                     } else if op == Unset {
                         tx.trace[19] = p.payload.len() as u32;
                     }
-                    if op != Boost && (p.result != 0 || result != Some(0) || !matches) {
+                    if op == Boost {
+                        tx.trace[43] = (p.result & 0xffff) | ((result.unwrap_or(0xffff) & 0xffff) << 16) | 0x8000_0000;
+                    } else if op == RatedTdp {
+                        tx.trace[44] = (p.result & 0xffff) | ((result.unwrap_or(0xffff) & 0xffff) << 16) | 0x8000_0000;
+                    }
+                    if !matches!(op, Boost | RatedTdp | PowerAc) && (p.result != 0 || result != Some(0) || !matches) {
                         if tx.trace[0] == 0 {
                             tx.trace[6] = p.result;
                             tx.trace[7] = result.unwrap_or(u32::MAX);
@@ -318,7 +415,26 @@ impl<P: Port> Bus<'_, P> {
                 }
                 Ok(_) => {}
                 Err(AGAIN) => self.port.wait(25),
-                Err(e) => return Err(e),
+                Err(e) => {
+                    let w = |o: usize| tx.wire.get(o..o+4).and_then(|b| b.first_chunk::<4>()).map(|c| u32::from_le_bytes(*c)).unwrap_or(0);
+                    let mut m = 0u32;
+                    let plen = w(56).checked_sub(32);
+                    let epg = plen.map(|l| (80 + l as usize).div_ceil(4096) as u32);
+                    if plen.is_none() || plen.unwrap_or(0) > 65456 { m |= 1 << 0; }
+                    if epg != Some(w(40)) { m |= 1 << 1; }
+                    if w(48) != 0x0300_0000 { m |= 1 << 2; }
+                    if w(52) != u32::from_le_bytes(*b"VRPC") { m |= 1 << 3; }
+                    if w(68) != 0 && w(68) != u32::MAX { m |= 1 << 4; }
+                    if tx.wire.get(..32).is_some_and(|s| s.iter().any(|&b| b != 0)) { m |= 1 << 5; }
+                    if w(44) != 0 { m |= 1 << 6; }
+                    if w(76) != 0 { m |= 1 << 7; }
+                    if w(36) != s.host.rx_seq { m |= 1 << 8; }
+                    if w(64) == u32::MAX { m |= 1 << 9; }
+                    if w(64) != 0 { m |= 1 << 10; }
+                    if w(60) != function { m |= 1 << 11; }
+                    tx.trace[45] = 0x4000 | (m & 0xfff);
+                    return Err(e);
+                }
             }
         }
     }
@@ -524,6 +640,7 @@ impl<P: Port> Bus<'_, P> {
             }
         }
         if root[2] >= GR_MODE {
+            tx.gr.ce2_runlist = tx.trace[15];
             tx.trace[15] = tx.gr.runlist;
             if let Err(e) = self.vm_call(s, &mut tx, Gr) {
                 tx.trace[0] = 30;

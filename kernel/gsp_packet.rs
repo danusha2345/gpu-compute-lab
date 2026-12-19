@@ -170,12 +170,12 @@ pub(super) fn wire_len_for(prefix: &[u8], firmware: bool) -> Option<usize> {
     if read(head, PAGES)? as usize != bytes / PAGE
         || read(head, MQ_HEADER)? != VERSION
         || read(head, MQ_HEADER + 4)? != SIGNATURE
-        || (read(head, PRIVATE)? != private && !(firmware && read(head, PRIVATE)? == u32::MAX))
+        || (!firmware && read(head, PRIVATE)? != private)
         || !zero(head.get(..CHECKSUM)?)
         || read(head, 44)? != 0
         // GA102 R535 returns a header-only ACK for 47 with inner seq 0.
         // Payload-bearing acknowledgements and requests retain seq 1.
-        || (!(firmware && matches!(read(head, FUNCTION)?, 10 | 76 | 103))
+        || (!(firmware && (matches!(read(head, FUNCTION)?, 10 | 76 | 103) || read(head, FUNCTION)? >= 0x1000))
             && read(head, 72)? != u32::from(firmware && read(head, FUNCTION)? == 47 && payload != 0))
         || read(head, 76)? != 0
     {

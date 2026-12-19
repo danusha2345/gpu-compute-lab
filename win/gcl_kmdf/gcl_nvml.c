@@ -51,6 +51,7 @@ typedef int (*pfn_cuDeviceGetAttribute)(int *, int, int);
 typedef int (*pfn_cuDevicePrimaryCtxRetain)(void **, int);
 typedef int (*pfn_cuCtxSetCurrent)(void *);
 typedef int (*pfn_cuCtxGetCurrent)(void **);
+typedef int (*pfn_gclQueryTelemetry)(int, uint64_t[6]);
 
 static int g_inited = 0;
 static pfn_cuInit f_init;
@@ -64,6 +65,7 @@ static pfn_cuDeviceGetAttribute f_attr;
 static pfn_cuDevicePrimaryCtxRetain f_retain;
 static pfn_cuCtxSetCurrent f_setctx;
 static pfn_cuCtxGetCurrent f_getctx;
+static pfn_gclQueryTelemetry f_telem;
 
 static void ensure_cu_loaded(void) {
     if (f_init) return;
@@ -81,6 +83,7 @@ static void ensure_cu_loaded(void) {
     f_retain = (pfn_cuDevicePrimaryCtxRetain)GetProcAddress(h, "cuDevicePrimaryCtxRetain");
     f_setctx = (pfn_cuCtxSetCurrent)GetProcAddress(h, "cuCtxSetCurrent");
     f_getctx = (pfn_cuCtxGetCurrent)GetProcAddress(h, "cuCtxGetCurrent");
+    f_telem  = (pfn_gclQueryTelemetry)GetProcAddress(h, "gclQueryTelemetry");
 }
 
 static int dev_from_handle(nvmlDevice_t d) {
@@ -276,20 +279,64 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetCudaComputeCapability(nvmlDevice
 }
 
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetTemperature(nvmlDevice_t dev, int sensor, unsigned int *temp) {
-    (void)dev; (void)sensor;
-    if (!temp) return NVML_ERROR_INVALID_ARGUMENT;
+    int idx = dev_from_handle(dev);
+    (void)sensor;
+    if (idx < 0 || !temp) return NVML_ERROR_INVALID_ARGUMENT;
+    ensure_cu_loaded();
+    uint64_t t[6] = { 0 };
+    if (f_telem && f_telem(idx, t) == 0 && (t[0] & 0xffffU) > 0U) {
+        *temp = (unsigned int)(t[0] & 0xffffU);
+        return NVML_SUCCESS;
+    }
     *temp = 45U;
     return NVML_SUCCESS;
 }
+__declspec(dllexport) nvmlReturn_t nvmlDeviceGetFanSpeed(nvmlDevice_t dev, unsigned int *speed) {
+    int idx = dev_from_handle(dev);
+    if (idx < 0 || !speed) return NVML_ERROR_INVALID_ARGUMENT;
+    ensure_cu_loaded();
+    uint64_t t[6] = { 0 };
+    if (f_telem && f_telem(idx, t) == 0) {
+        *speed = (unsigned int)((t[0] >> 16) & 0xffffU);
+        return NVML_SUCCESS;
+    }
+    *speed = 0U;
+    return NVML_SUCCESS;
+}
+__declspec(dllexport) nvmlReturn_t nvmlDeviceGetPerformanceState(nvmlDevice_t dev, unsigned int *pState) {
+    int idx = dev_from_handle(dev);
+    if (idx < 0 || !pState) return NVML_ERROR_INVALID_ARGUMENT;
+    ensure_cu_loaded();
+    uint64_t t[6] = { 0 };
+    if (f_telem && f_telem(idx, t) == 0 && (uint32_t)(t[1] & 0xffffffffU) >= 1200U) {
+        *pState = 0U;
+        return NVML_SUCCESS;
+    }
+    *pState = 0U;
+    return NVML_SUCCESS;
+}
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetPowerUsage(nvmlDevice_t dev, unsigned int *power) {
-    (void)dev;
-    if (!power) return NVML_ERROR_INVALID_ARGUMENT;
+    int idx = dev_from_handle(dev);
+    if (idx < 0 || !power) return NVML_ERROR_INVALID_ARGUMENT;
+    ensure_cu_loaded();
+    uint64_t t[6] = { 0 };
+    if (f_telem && f_telem(idx, t) == 0 && t[3] > 0ULL) {
+        *power = (unsigned int)t[3];
+        return NVML_SUCCESS;
+    }
     *power = 120000U;
     return NVML_SUCCESS;
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetUtilizationRates(nvmlDevice_t dev, nvmlUtilization_t *util) {
-    (void)dev;
-    if (!util) return NVML_ERROR_INVALID_ARGUMENT;
+    int idx = dev_from_handle(dev);
+    if (idx < 0 || !util) return NVML_ERROR_INVALID_ARGUMENT;
+    ensure_cu_loaded();
+    uint64_t t[6] = { 0 };
+    if (f_telem && f_telem(idx, t) == 0) {
+        util->gpu = (unsigned int)(t[2] & 0xffffffffU);
+        util->memory = (unsigned int)(t[2] >> 32);
+        return NVML_SUCCESS;
+    }
     util->gpu = 0; util->memory = 0;
     return NVML_SUCCESS;
 }
@@ -302,6 +349,13 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetClockInfo(nvmlDevice_t dev, int 
     int idx = dev_from_handle(dev);
     if (idx < 0 || !clockMHz) return NVML_ERROR_INVALID_ARGUMENT;
     ensure_cu_loaded();
+    uint64_t t[6] = { 0 };
+    if (f_telem && f_telem(idx, t) == 0) {
+        unsigned int gpc = (unsigned int)(t[1] & 0xffffffffU);
+        unsigned int mem = (unsigned int)(t[1] >> 32);
+        if ((type == 0 || type == 1 || type == 3) && gpc > 0U) { *clockMHz = gpc; return NVML_SUCCESS; }
+        if (type == 2 && mem > 0U) { *clockMHz = mem; return NVML_SUCCESS; }
+    }
     int khz = 0;
     if (f_attr) {
         if (type == 0 /* GRAPHICS */ || type == 1 /* SM */ || type == 3 /* VIDEO */) {
@@ -340,12 +394,6 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetPowerManagementLimitConstraints(
     *maxLimit = 450000U;
     return NVML_SUCCESS;
 }
-__declspec(dllexport) nvmlReturn_t nvmlDeviceGetPerformanceState(nvmlDevice_t dev, int *pState) {
-    int idx = dev_from_handle(dev);
-    if (idx < 0 || !pState) return NVML_ERROR_INVALID_ARGUMENT;
-    *pState = 0; /* NVML_PSTATE_0 */
-    return NVML_SUCCESS;
-}
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetCurrentClocksThrottleReasons(nvmlDevice_t dev, unsigned long long *reasons) {
     int idx = dev_from_handle(dev);
     if (idx < 0 || !reasons) return NVML_ERROR_INVALID_ARGUMENT;
@@ -354,12 +402,6 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetCurrentClocksThrottleReasons(nvm
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetCurrentClocksEventReasons(nvmlDevice_t dev, unsigned long long *reasons) {
     return nvmlDeviceGetCurrentClocksThrottleReasons(dev, reasons);
-}
-__declspec(dllexport) nvmlReturn_t nvmlDeviceGetFanSpeed(nvmlDevice_t dev, unsigned int *speed) {
-    int idx = dev_from_handle(dev);
-    if (idx < 0 || !speed) return NVML_ERROR_INVALID_ARGUMENT;
-    *speed = 50U;
-    return NVML_SUCCESS;
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetFanSpeed_v2(nvmlDevice_t dev, unsigned int fan, unsigned int *speed) {
     (void)fan;

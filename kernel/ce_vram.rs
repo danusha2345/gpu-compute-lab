@@ -126,7 +126,7 @@ pub(crate) fn with_gr(
         epoch,
         cutoff,
         ranges,
-        [bytes, PAGE, PAGE],
+        [bytes, PAGE, PAGE * 3],
         |[c, a, b]| probe(a, b, c),
     )
 }

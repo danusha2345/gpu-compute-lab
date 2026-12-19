@@ -290,6 +290,8 @@ typedef struct _GCL_HW_CTX {
     ULONG TotalMappedPages;
     UINT32 NextTag;
     UINT32 PendingTag;
+    UINT32 BankTag[2];
+    ULONG NextBank;
     BOOLEAN PendingAsync;
     ULONG LastGraphHandle;
 

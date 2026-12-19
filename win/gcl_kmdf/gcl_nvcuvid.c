@@ -171,10 +171,11 @@ typedef struct {
     CUmodule mod;
     CUfunction fn_idct;
 
-    CUdeviceptr d_y_q, d_uv_q, d_y_pred, d_uv_pred;
+    CUdeviceptr d_y_q, d_uv_q, d_y_pred, d_uv_pred, d_mb_skip;
     int16_t *h_y_q, *h_uv_q;
-    uint8_t *h_y_pred, *h_uv_pred;
-    size_t y_q_sz, uv_q_sz, y_pred_sz, uv_pred_sz;
+    uint8_t *h_y_pred, *h_uv_pred, *h_mb_skip;
+    size_t y_q_sz, uv_q_sz, y_pred_sz, uv_pred_sz, mb_skip_sz;
+    int last_surf_idx;
 } gcl_dec_t;
 
 typedef struct {
@@ -209,10 +210,13 @@ static DWORD WINAPI gcl_dec_worker(LPVOID arg) {
         /* Skip Annex-B start code + NAL header byte */
         const uint8_t *p = j->bitstream + off;
         size_t len = end - off;
-        if (len >= 4 && p[0] == 0 && p[1] == 0 && p[2] == 1) { p += 4; len -= 4; }
-        else if (len >= 5 && p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 1) { p += 5; len -= 5; }
+        uint8_t nal_hdr = 0x65;
+        if (len >= 4 && p[0] == 0 && p[1] == 0 && p[2] == 1) { nal_hdr = p[3]; p += 4; len -= 4; }
+        else if (len >= 5 && p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 1) { nal_hdr = p[4]; p += 5; len -= 5; }
         if (len > 0) {
-            int rqp = gcl_h264_decode_slice(p, len, rbsp, d->h_y_q, d->h_uv_q, d->h_y_pred, d->h_uv_pred, d->mb_w, d->mb_h, 26);
+            int is_idr = ((nal_hdr & 0x1FU) == 5U) ? 1 : 0;
+            int rqp = gcl_h264_decode_slice(p, len, rbsp, d->h_y_q, d->h_uv_q, d->h_y_pred, d->h_uv_pred,
+                                            d->h_mb_skip, is_idr, d->mb_w, d->mb_h, 26);
             if (rqp >= 0) qp = rqp;
         }
     }
@@ -257,7 +261,7 @@ __declspec(dllexport) CUresult CUDAAPI cuvidDestroyVideoParser(void *obj) {
     return CUDA_SUCCESS;
 }
 
-static void parser_flush_frame(gcl_parser_t *ps, const uint8_t *buf, uint32_t end_off, uint32_t *slice_offs, uint32_t n_slices, int64_t ts) {
+static void parser_flush_frame(gcl_parser_t *ps, const uint8_t *buf, uint32_t end_off, uint32_t *slice_offs, uint32_t n_slices, int is_intra, int64_t ts) {
     if (n_slices == 0 || ps->width <= 0 || ps->height <= 0) return;
     slice_offs[n_slices] = end_off;
     GCL_CUVIDPICPARAMS pp;
@@ -269,7 +273,7 @@ static void parser_flush_frame(gcl_parser_t *ps, const uint8_t *buf, uint32_t en
     pp.pBitstreamData = buf;
     pp.nNumSlices = n_slices;
     pp.pSliceDataOffsets = slice_offs;
-    pp.intra_pic_flag = 1;
+    pp.intra_pic_flag = is_intra;
     pp.ref_pic_flag = 1;
     if (ps->params.pfnDecodePicture) ps->params.pfnDecodePicture(ps->params.pUserData, &pp);
     if (ps->params.pfnDisplayPicture) {
@@ -297,6 +301,7 @@ __declspec(dllexport) CUresult CUDAAPI cuvidParseVideoData(void *obj, GCL_CUVIDS
     if (!slice_offs) return CUDA_ERROR_OUT_OF_MEMORY;
 
     size_t i = 0;
+    int cur_is_intra = 1;
     while (i + 4 <= len) {
         size_t sc_len = 0;
         if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1) sc_len = 3;
@@ -312,7 +317,7 @@ __declspec(dllexport) CUresult CUDAAPI cuvidParseVideoData(void *obj, GCL_CUVIDS
         uint8_t nal_type = buf[nal_start] & 0x1F;
         if (nal_type == 7 /* SPS */) {
             if (n_slices > 0) {
-                parser_flush_frame(ps, buf, (uint32_t)i, slice_offs, n_slices, pkt->timestamp);
+                parser_flush_frame(ps, buf, (uint32_t)i, slice_offs, n_slices, cur_is_intra, pkt->timestamp);
                 n_slices = 0;
             }
             int w = 0, h = 0;
@@ -336,13 +341,19 @@ __declspec(dllexport) CUresult CUDAAPI cuvidParseVideoData(void *obj, GCL_CUVIDS
                 }
             }
         } else if ((nal_type == 5 || nal_type == 1) && n_slices < 511) {
+            /* Detect new picture when first_mb_in_slice == 0 (MSB of payload byte is 1 in Exp-Golomb!) */
+            if (n_slices > 0 && (nal_start + 1) < next && (buf[nal_start + 1] & 0x80U)) {
+                parser_flush_frame(ps, buf, (uint32_t)i, slice_offs, n_slices, cur_is_intra, pkt->timestamp);
+                n_slices = 0;
+            }
+            if (n_slices == 0) cur_is_intra = (nal_type == 5) ? 1 : 0;
             slice_offs[n_slices++] = (uint32_t)i;
         }
         i = next;
     }
 
     if (n_slices > 0) {
-        parser_flush_frame(ps, buf, (uint32_t)len, slice_offs, n_slices, pkt->timestamp);
+        parser_flush_frame(ps, buf, (uint32_t)len, slice_offs, n_slices, cur_is_intra, pkt->timestamp);
     }
     if ((pkt->flags & 0x1UL /* CUVID_PKT_ENDOFSTREAM */) && ps->params.pfnDisplayPicture) {
         ps->params.pfnDisplayPicture(ps->params.pUserData, NULL);
@@ -360,10 +371,12 @@ static void dec_free_buffers(gcl_dec_t *d) {
     if (d->d_uv_q)    { d->mem_free(d->d_uv_q); d->d_uv_q = 0; }
     if (d->d_y_pred)  { d->mem_free(d->d_y_pred); d->d_y_pred = 0; }
     if (d->d_uv_pred) { d->mem_free(d->d_uv_pred); d->d_uv_pred = 0; }
+    if (d->d_mb_skip) { d->mem_free(d->d_mb_skip); d->d_mb_skip = 0; }
     if (d->h_y_q)     { d->host_free(d->h_y_q); d->h_y_q = NULL; }
     if (d->h_uv_q)    { d->host_free(d->h_uv_q); d->h_uv_q = NULL; }
     if (d->h_y_pred)  { d->host_free(d->h_y_pred); d->h_y_pred = NULL; }
     if (d->h_uv_pred) { d->host_free(d->h_uv_pred); d->h_uv_pred = NULL; }
+    if (d->h_mb_skip) { d->host_free(d->h_mb_skip); d->h_mb_skip = NULL; }
 }
 
 static CUresult dec_alloc_buffers(gcl_dec_t *d, unsigned long coded_w, unsigned long coded_h,
@@ -386,16 +399,21 @@ static CUresult dec_alloc_buffers(gcl_dec_t *d, unsigned long coded_w, unsigned 
     d->uv_q_sz    = (size_t)d->total_mbs * 128 * sizeof(int16_t);
     d->y_pred_sz  = ((size_t)d->total_mbs + 15) & ~(size_t)15;
     d->uv_pred_sz = ((size_t)d->total_mbs * 4 + 15) & ~(size_t)15;
+    d->mb_skip_sz = ((size_t)d->total_mbs + 15) & ~(size_t)15;
+    d->last_surf_idx = -1;
     if (d->mem_alloc(&d->d_y_q, d->y_q_sz) != 0 ||
         d->mem_alloc(&d->d_uv_q, d->uv_q_sz) != 0 ||
         d->mem_alloc(&d->d_y_pred, d->y_pred_sz) != 0 ||
         d->mem_alloc(&d->d_uv_pred, d->uv_pred_sz) != 0 ||
+        d->mem_alloc(&d->d_mb_skip, d->mb_skip_sz) != 0 ||
         d->host_alloc((void **)&d->h_y_q, d->y_q_sz) != 0 ||
         d->host_alloc((void **)&d->h_uv_q, d->uv_q_sz) != 0 ||
         d->host_alloc((void **)&d->h_y_pred, d->y_pred_sz) != 0 ||
-        d->host_alloc((void **)&d->h_uv_pred, d->uv_pred_sz) != 0) {
+        d->host_alloc((void **)&d->h_uv_pred, d->uv_pred_sz) != 0 ||
+        d->host_alloc((void **)&d->h_mb_skip, d->mb_skip_sz) != 0) {
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
+    memset(d->h_mb_skip, 0, d->mb_skip_sz);
     return CUDA_SUCCESS;
 }
 
@@ -501,13 +519,18 @@ __declspec(dllexport) CUresult CUDAAPI cuvidDecodePicture(void *hDecoder, GCL_CU
     d->h2d(d->d_uv_q, d->h_uv_q, d->uv_q_sz);
     d->h2d(d->d_y_pred, d->h_y_pred, d->y_pred_sz);
     d->h2d(d->d_uv_pred, d->h_uv_pred, d->uv_pred_sz);
+    d->h2d(d->d_mb_skip, d->h_mb_skip, d->mb_skip_sz);
 
     int si = pPic->curr_pic_idx % d->num_surfaces;
     CUdeviceptr out_y = d->d_surf[si];
     CUdeviceptr out_uv = out_y + (size_t)d->pitch * d->height;
+    int ref_idx = (d->last_surf_idx >= 0) ? d->last_surf_idx : si;
+    CUdeviceptr ref_y = d->d_surf[ref_idx];
+    CUdeviceptr ref_uv = ref_y + (size_t)d->pitch * d->height;
     int uv_pitch = d->pitch;
     void *args[] = {
         &d->d_y_q, &d->d_uv_q, &d->d_y_pred, &d->d_uv_pred,
+        &d->d_mb_skip, &ref_y, &d->pitch, &ref_uv, &uv_pitch,
         &out_y, &d->pitch, &out_uv, &uv_pitch,
         &d->mb_w, &d->mb_h, &d->width, &d->height, &d->qp
     };
@@ -516,6 +539,7 @@ __declspec(dllexport) CUresult CUDAAPI cuvidDecodePicture(void *hDecoder, GCL_CU
         return CUDA_ERROR_INVALID_VALUE;
     }
     d->sync();
+    d->last_surf_idx = si;
     d->surf_status[si] = 2; /* cuvidDecodeStatus_Success */
     return CUDA_SUCCESS;
 }

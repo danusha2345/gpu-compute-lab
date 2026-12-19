@@ -970,6 +970,7 @@ VOID Gcl6EvtIoDeviceControl(
                         ULONG handle = (ULONG)hdr[2];
                         status = GclHwGraphExec(&ext->Hw, handle);
                         rep[2] = NT_SUCCESS(status) ? 0ULL : (ULONGLONG)(ULONG)status;
+                        rep[3] = NT_SUCCESS(status) ? (ULONGLONG)ext->Hw.PendingTag : 0ULL;
                     } else if (hdr[1] == GCL6_OP_PIN_USER) {
                         ULONGLONG uaddr = hdr[2];
                         ULONGLONG len = hdr[3];
@@ -1283,6 +1284,7 @@ VOID Gcl6EvtIoDeviceControl(
                             b->rep[0] = 1ULL;
                             b->rep[1] = ext->Seq;
                             b->rep[2] = (b->pad & GCL6_LAUNCH_BATCH_SYNC) ? 1ULL : 0ULL;
+                            b->rep[3] = (ULONGLONG)ext->Hw.PendingTag;
                         }
                     }
                     info = sizeof(GCL6_LAUNCH_BATCH);

@@ -170,16 +170,116 @@ extern "C" __global__ void k_enc_mb_dct_quant(
     }
 }
 
+/* One CTA per macroblock (32 threads): compute 16x16 Y + 8x8 UV SAD against reference NV12 in VRAM.
+ * Marks out_skip[mb_idx] = 1 when SAD <= threshold; otherwise copies current MB into ref in-place. */
+extern "C" __global__ void k_enc_mb_sad_skip(
+    const uint8_t *__restrict__ cur_y,
+    int cur_y_pitch,
+    const uint8_t *__restrict__ cur_uv,
+    int cur_uv_pitch,
+    uint8_t *__restrict__ ref_y,
+    int ref_y_pitch,
+    uint8_t *__restrict__ ref_uv,
+    int ref_uv_pitch,
+    uint8_t *__restrict__ out_skip,
+    int mb_w,
+    int mb_h,
+    int w,
+    int h,
+    int thr_y,
+    int thr_uv) {
+    int mb_idx = (int)blockIdx.x;
+    if (mb_idx >= mb_w * mb_h) return;
+    int t = (int)threadIdx.x;
+    int mb_x = mb_idx % mb_w;
+    int mb_y = mb_idx / mb_w;
+
+    __shared__ int s_sad_y[32];
+    __shared__ int s_sad_uv[32];
+
+    int sy_acc = 0;
+    if (t < 16) {
+        int by = mb_y * 16 + t;
+        int cy = by < h ? by : (h - 1);
+        const uint8_t *crow = cur_y + cy * cur_y_pitch;
+        const uint8_t *rrow = ref_y + cy * ref_y_pitch;
+        int bx = mb_x * 16;
+        for (int c = 0; c < 16; c++) {
+            int cx = bx + c;
+            if (cx >= w) cx = w - 1;
+            int d = (int)crow[cx] - (int)rrow[cx];
+            sy_acc += (d < 0 ? -d : d);
+        }
+    }
+    int suv_acc = 0;
+    if (t < 8) {
+        int cw = w >> 1, ch = h >> 1;
+        int by = mb_y * 8 + t;
+        int cy = by < ch ? by : (ch - 1);
+        const uint8_t *crow = cur_uv + cy * cur_uv_pitch;
+        const uint8_t *rrow = ref_uv + cy * ref_uv_pitch;
+        int bx = mb_x * 8;
+        for (int c = 0; c < 8; c++) {
+            int cx = bx + c;
+            if (cx >= cw) cx = cw - 1;
+            int du = (int)crow[cx * 2] - (int)rrow[cx * 2];
+            int dv = (int)crow[cx * 2 + 1] - (int)rrow[cx * 2 + 1];
+            suv_acc += (du < 0 ? -du : du) + (dv < 0 ? -dv : dv);
+        }
+    }
+    s_sad_y[t] = sy_acc;
+    s_sad_uv[t] = suv_acc;
+    __syncthreads();
+
+    if (t == 0) {
+        int ty = 0, tuv = 0;
+        for (int i = 0; i < 16; i++) ty += s_sad_y[i];
+        for (int i = 0; i < 8; i++) tuv += s_sad_uv[i];
+        int is_skip = (ty <= thr_y && tuv <= thr_uv) ? 1 : 0;
+        s_sad_y[0] = is_skip;
+        out_skip[mb_idx] = (uint8_t)is_skip;
+    }
+    __syncthreads();
+
+    if (s_sad_y[0] == 0) {
+        if (t < 16) {
+            int by = mb_y * 16 + t;
+            if (by < h) {
+                const uint8_t *crow = cur_y + by * cur_y_pitch;
+                uint8_t *rrow = ref_y + by * ref_y_pitch;
+                int bx = mb_x * 16;
+                for (int c = 0; c < 16 && (bx + c) < w; c++) rrow[bx + c] = crow[bx + c];
+            }
+        }
+        if (t < 8) {
+            int cw = w >> 1, ch = h >> 1;
+            int by = mb_y * 8 + t;
+            if (by < ch) {
+                const uint8_t *crow = cur_uv + by * cur_uv_pitch;
+                uint8_t *rrow = ref_uv + by * ref_uv_pitch;
+                int bx = mb_x * 8;
+                for (int c = 0; c < 8 && (bx + c) < cw; c++) {
+                    rrow[(bx + c) * 2]     = crow[(bx + c) * 2];
+                    rrow[(bx + c) * 2 + 1] = crow[(bx + c) * 2 + 1];
+                }
+            }
+        }
+    }
+}
+
 /* Decoder GPU kernel: inverse scale AC (already dequantized DC placed at slot 0 by CPU Hadamard),
  * 4x4 inverse integer IDCT, add Intra_16x16 DC pred, clip [0,255], write NV12 directly in VRAM.
- * Layout: in_y_q[mb*256 + blk*16 + k] holds zigzag-ordered quantized AC (k=1..15) and
- * pre-scaled DC (k=0, ready for IDCT). Same for in_uv_q[mb*128 + (t-16)*16 + k].
- * If in_y_pred[mb*16 + t] == 0xFFFF (flag via in_flags[mb]==1), copies I_PCM from in_pcm. */
+ * For P_Skip macroblocks (in_skip[mb_idx] != 0), copies directly from (ref_y, ref_uv) in VRAM. */
 extern "C" __global__ void k_dec_mb_idct_recon(
     const int16_t *__restrict__ in_y_q,
     const int16_t *__restrict__ in_uv_q,
     const uint8_t *__restrict__ in_y_pred,
     const uint8_t *__restrict__ in_uv_pred,
+    const uint8_t *__restrict__ in_skip,
+    const uint8_t *__restrict__ ref_y,
+    int ref_y_pitch,
+    const uint8_t *__restrict__ ref_uv,
+    int ref_uv_pitch,
     uint8_t *__restrict__ out_y,
     int y_pitch,
     uint8_t *__restrict__ out_uv,
@@ -196,6 +296,36 @@ extern "C" __global__ void k_dec_mb_idct_recon(
 
     int mb_x = mb_idx % mb_w;
     int mb_y = mb_idx / mb_w;
+
+    if (in_skip && ref_y && ref_uv && in_skip[mb_idx] != 0) {
+        if (t < 16) {
+            int bx = mb_x * 16 + (int)c_blk_x[t];
+            int by = mb_y * 16 + (int)c_blk_y[t];
+            for (int r = 0; r < 4; r++) {
+                int sy = by + r;
+                if (sy < h) {
+                    const uint8_t *sr = ref_y + sy * ref_y_pitch;
+                    uint8_t *dr = out_y + sy * y_pitch;
+                    for (int c = 0; c < 4 && (bx + c) < w; c++) dr[bx + c] = sr[bx + c];
+                }
+            }
+        } else {
+            int is_v = (t >= 20) ? 1 : 0;
+            int cb = (t - 16) & 3;
+            int bx = mb_x * 8 + ((cb & 1) * 4);
+            int by = mb_y * 8 + ((cb >> 1) * 4);
+            int cw = w >> 1, ch = h >> 1;
+            for (int r = 0; r < 4; r++) {
+                int sy = by + r;
+                if (sy < ch) {
+                    const uint8_t *sr = ref_uv + sy * ref_uv_pitch;
+                    uint8_t *dr = out_uv + sy * uv_pitch;
+                    for (int c = 0; c < 4 && (bx + c) < cw; c++) dr[(bx + c) * 2 + is_v] = sr[(bx + c) * 2 + is_v];
+                }
+            }
+        }
+        return;
+    }
 
     int use_qp = (t < 16) ? qp : (int)c_qpc[qp < 0 ? 0 : (qp > 51 ? 51 : qp)];
     int qp_mod = use_qp % 6;

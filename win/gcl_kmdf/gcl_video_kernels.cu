@@ -300,3 +300,56 @@ extern "C" __global__ void k_rgba_to_nv12_v(
         uv_plane[(y >> 1) * uv_pitch + x + 1] = (uint8_t)gcl_clip255((int)(V + 0.5f));
     }
 }
+
+extern "C" __global__ void k_bgra_to_nv12_v(
+    const uchar4 *__restrict__ bgra,
+    int bgra_pitch,
+    uint8_t *__restrict__ y_plane,
+    int y_pitch,
+    uint8_t *__restrict__ uv_plane,
+    int uv_pitch,
+    int w,
+    int h) {
+    int x = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    int y = (int)blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h) return;
+    uchar4 p = *(const uchar4 *)((const uint8_t *)bgra + y * bgra_pitch + x * 4);
+    float B = (float)p.x, G = (float)p.y, R = (float)p.z;
+    float Y = 0.257f * R + 0.504f * G + 0.098f * B + 16.0f;
+    y_plane[y * y_pitch + x] = (uint8_t)gcl_clip255((int)(Y + 0.5f));
+    if (((x | y) & 1) == 0) {
+        float U = -0.148f * R - 0.291f * G + 0.439f * B + 128.0f;
+        float V =  0.439f * R - 0.368f * G - 0.071f * B + 128.0f;
+        uv_plane[(y >> 1) * uv_pitch + x]     = (uint8_t)gcl_clip255((int)(U + 0.5f));
+        uv_plane[(y >> 1) * uv_pitch + x + 1] = (uint8_t)gcl_clip255((int)(V + 0.5f));
+    }
+}
+
+extern "C" __global__ void k_iyuv_to_nv12_v(
+    const uint8_t *__restrict__ src,
+    int src_pitch,
+    uint8_t *__restrict__ y_plane,
+    int y_pitch,
+    uint8_t *__restrict__ uv_plane,
+    int uv_pitch,
+    int w,
+    int h,
+    int swap_uv) {
+    int x = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    int y = (int)blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h) return;
+    y_plane[y * y_pitch + x] = src[y * src_pitch + x];
+    if (((x | y) & 1) == 0) {
+        int cw = w >> 1, ch = h >> 1;
+        int c_pitch = src_pitch >> 1;
+        int cx = x >> 1, cy = y >> 1;
+        const uint8_t *p1 = src + (size_t)src_pitch * h;
+        const uint8_t *p2 = p1 + (size_t)c_pitch * ch;
+        uint8_t u = (swap_uv ? p2 : p1)[cy * c_pitch + cx];
+        uint8_t v = (swap_uv ? p1 : p2)[cy * c_pitch + cx];
+        if (cx < cw && cy < ch) {
+            uv_plane[cy * uv_pitch + x]     = u;
+            uv_plane[cy * uv_pitch + x + 1] = v;
+        }
+    }
+}

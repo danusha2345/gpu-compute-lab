@@ -4,6 +4,7 @@ EXPORTS
     cuvidParseVideoData
     cuvidDestroyVideoParser
     cuvidCreateDecoder
+    cuvidReconfigureDecoder
     cuvidDestroyDecoder
     cuvidDecodePicture
     cuvidGetDecodeStatus

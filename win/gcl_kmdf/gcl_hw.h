@@ -128,10 +128,14 @@ typedef struct _GCL_BATCH_META {
 
 typedef struct _GCL_PREBUILT_GRAPH {
     BOOLEAN Valid;
+    BOOLEAN IsDag;
     ULONG Count;
     ULONG ArenaOff;
     ULONG ArenaBytes;
     ULONGLONG StartQmdVa;
+    ULONGLONG PushVa;
+    ULONGLONG DagSemVa;
+    ULONG PushWords;
     ULONG TailQmd[64];
 } GCL_PREBUILT_GRAPH;
 

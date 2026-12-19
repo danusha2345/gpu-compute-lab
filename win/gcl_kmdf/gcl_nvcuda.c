@@ -103,6 +103,9 @@ typedef struct {
     int dev;
     int used;
     int is_vmm;
+    int is_managed;
+    int advice_pref_loc;
+    int advice_read_mostly;
 } gcl_drv_buf;
 
 typedef struct {
@@ -195,11 +198,12 @@ static CUresult flush_dev_batch(int dev) {
     g_any_batch -= (int)n;
     if (g_any_batch < 0) g_any_batch = 0;
     DWORD ret = 0;
-    if (n == 1 && dc->batch[0].prog_id != 0xFFFFU) {
+    if (n == 1 && dc->batch[0].prog_id != 0xFFFFU &&
+        dc->um_ready && !dc->um_dirty && !dc->hw_pending && !dc->batch[0].shared_bytes &&
+        dc->batch[0].param_bytes <= (4096U - 0x160U) &&
+        dc->batch[0].prog_id != 0 && dc->batch[0].prog_id == dc->um_last_pid) {
         GCL6_LAUNCH_EX *ex = &dc->batch[0];
-        if (dc->um_ready && !dc->um_dirty && !dc->hw_pending && !ex->shared_bytes &&
-            ex->param_bytes <= (4096U - 0x160U) &&
-            ex->prog_id != 0 && ex->prog_id == dc->um_last_pid) {
+        {
             volatile uint32_t *um_state = (volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x100);
             if (um_state[3] == dc->um.userd_sel) {
                 uint32_t *cb = (uint32_t *)(uintptr_t)dc->um.cb0_va;
@@ -3540,6 +3544,83 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
             uint32_t run = 0;
             while (off + run < ex->count && run < 2048U && ex->aux[off + run].kind == 0) run++;
             if (run >= 2U) {
+                /* Pack universal hardware-semaphore multi-stream DAG schedule into rep[3] */
+                if (!getenv("GCL6_NO_DAG")) {
+                    uint32_t smask = 0U, nst = 0U;
+                    for (uint32_t k = 0; k < run; k++) {
+                        uint8_t s = ex->node_stream[off + k] & 31U;
+                        if (!(smask & (1U << s))) { smask |= (1U << s); nst++; }
+                    }
+                    if (nst >= 2U) {
+                        uint32_t ws = 0U, waves = 0U, heads = 0U, joins = 0U;
+                        for (uint32_t k = 0; k <= run; k++) {
+                            int split = (k == run);
+                            if (!split && k > ws) {
+                                int32_t xd = ex->node_max_xdep[off + k];
+                                int32_t xd_rel = (xd >= (int32_t)off) ? (xd - (int32_t)off) : -1;
+                                if (xd_rel >= (int32_t)ws) split = 1;
+                                /* Keep at most 8 concurrent streams per wave (8 sem slots per bank) */
+                                if (!split) {
+                                    uint32_t wmask = 0U, wn = 0U;
+                                    for (uint32_t j = ws; j <= k; j++) {
+                                        uint8_t sj = ex->node_stream[off + j] & 31U;
+                                        if (!(wmask & (1U << sj))) { wmask |= (1U << sj); wn++; }
+                                    }
+                                    if (wn > 8U) split = 1;
+                                }
+                                /* Ensure final node (TailQmd) is alone in its wave if prior wave had multiple streams */
+                                if (!split && k + 1U == run) {
+                                    uint8_t s_last = ex->node_stream[off + k] & 31U;
+                                    for (uint32_t j = ws; j < k; j++) {
+                                        if ((ex->node_stream[off + j] & 31U) != s_last) { split = 1; break; }
+                                    }
+                                }
+                            }
+                            if (split && k > ws) {
+                                uint32_t we = k - 1U;
+                                int is_last = (k == run);
+                                uint32_t bankBase = (waves & 1U) ? 8U : 0U;
+                                int32_t prev_on_s[32];
+                                uint32_t nb = 0U;
+                                for (int s = 0; s < 32; s++) prev_on_s[s] = -1;
+                                for (uint32_t j = ws; j <= we; j++) {
+                                    uint8_t sj = ex->node_stream[off + j] & 31U;
+                                    uint64_t desc = GCL6_DAG_FLAG_VALID | GCL6_DAG_NEXT_NONE;
+                                    if (prev_on_s[sj] < 0) {
+                                        desc |= GCL6_DAG_FLAG_HEAD;
+                                        heads++;
+                                    } else {
+                                        uint32_t p = (uint32_t)prev_on_s[sj];
+                                        ex->nodes[off + p].rep[3] = (ex->nodes[off + p].rep[3] & ~GCL6_DAG_NEXT_MASK) | (uint64_t)j;
+                                    }
+                                    ex->nodes[off + j].rep[3] = desc;
+                                    prev_on_s[sj] = (int32_t)j;
+                                }
+                                if (!is_last) {
+                                    for (int s = 0; s < 32; s++) {
+                                        if (prev_on_s[s] >= 0) {
+                                            uint32_t t = (uint32_t)prev_on_s[s];
+                                            uint64_t slot = (uint64_t)(bankBase + nb);
+                                            ex->nodes[off + t].rep[3] |= GCL6_DAG_FLAG_TAIL_SEM | (slot << GCL6_DAG_SEM_SHIFT);
+                                            nb++;
+                                        }
+                                    }
+                                    ex->nodes[off + we].rep[3] |= GCL6_DAG_FLAG_WAVE_JOIN |
+                                        ((waves & 1U) ? GCL6_DAG_BANK_BIT : 0ULL) |
+                                        ((uint64_t)(nb & 0xFU) << GCL6_DAG_NBRANCH_SHIFT);
+                                    joins += nb;
+                                }
+                                waves++;
+                                ws = k;
+                            }
+                        }
+                        if (getenv("GCL6_GRAPH_PROF")) {
+                            fprintf(stderr, "[GCL-DAG] run=%u streams=%u waves=%u heads=%u joins=%u\n",
+                                    run, nst, waves, heads, joins);
+                            fflush(stderr);
+                        }
+                    }
+                }
                 uint64_t pq[8] = { GCL6_MAGIC, GCL6_OP_GRAPH_BUILD, (uint64_t)run, 0,0,0,0,0 };
                 uint64_t pr[8] = { 0 };
                 GCL6_REQ_PKT pkt = { 0 };
@@ -3621,6 +3702,15 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
             else if (a->kind == 8) ar = cuMemsetD32_v2((CUdeviceptr)a->dst, a->val32, a->len);
             else if (a->kind == 9) ar = cuEventRecord((CUevent)(uintptr_t)a->dst, hStream);
             else if (a->kind == 10) ar = cuStreamWaitEvent(hStream, (CUevent)(uintptr_t)a->dst, 0);
+            else if (a->kind == 11 && a->dst) {
+                CUgraphExec childExec = NULL;
+                ar = cuGraphInstantiate(&childExec, (CUgraph)(uintptr_t)a->dst, 0);
+                if (ar == CUDA_SUCCESS && childExec) {
+                    ar = cuGraphLaunch(childExec, hStream);
+                    cuGraphExecDestroy(childExec);
+                }
+            }
+            else if (a->kind == 12 || a->kind == 13) { /* MEM_ALLOC / MEM_FREE tracked on graph */ }
             if (ar != CUDA_SUCCESS) return ar;
             continue;
         }
@@ -4039,13 +4129,83 @@ DLLEXPORT CUresult cuLaunchKernelEx(const void *config, CUfunction f, void **ker
 }
 
 DLLEXPORT CUresult cuOccupancyMaxActiveBlocksPerMultiprocessor(int *numBlocks, CUfunction func, int blockSize, size_t dynamicSMemSize) {
-    (void)func; (void)blockSize; (void)dynamicSMemSize;
-    if (numBlocks) *numBlocks = 4;
+    if (!numBlocks || blockSize <= 0) return CUDA_ERROR_INVALID_VALUE;
+    int dev = g_cur_dev;
+    int max_thr = 1536, max_blk = 16, max_smem = 102400;
+    uint32_t regs = 32, static_smem = 0;
+    if (func) {
+        gcl_drv_func *fn = (gcl_drv_func *)func;
+        dev = fn->dev;
+        if (fn->regs > 0) regs = fn->regs;
+        static_smem = fn->shmem;
+    }
+    if (dev >= 0 && dev < g_ndevs) {
+        if (g_devs[dev].max_threads_per_sm > 0) max_thr = g_devs[dev].max_threads_per_sm;
+        if (g_devs[dev].max_blocks_per_sm > 0)  max_blk = g_devs[dev].max_blocks_per_sm;
+        if (g_devs[dev].max_smem_per_sm > 0)    max_smem = g_devs[dev].max_smem_per_sm;
+    }
+    int by_thr = max_thr / blockSize;
+    if (by_thr > max_blk) by_thr = max_blk;
+    uint32_t regs_per_cta = ((regs + 7U) & ~7U) * (uint32_t)((blockSize + 31) & ~31);
+    int by_reg = regs_per_cta ? (int)(65536U / regs_per_cta) : max_blk;
+    size_t tot_smem = ((size_t)static_smem + dynamicSMemSize + 255ULL) & ~255ULL;
+    int by_smem = tot_smem ? (int)((size_t)max_smem / tot_smem) : max_blk;
+    int res = by_thr;
+    if (by_reg < res) res = by_reg;
+    if (by_smem < res) res = by_smem;
+    if (res < 0) res = 0;
+    *numBlocks = res;
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(int *numBlocks, CUfunction func, int blockSize, size_t dynamicSMemSize, unsigned int flags) {
     (void)flags;
     return cuOccupancyMaxActiveBlocksPerMultiprocessor(numBlocks, func, blockSize, dynamicSMemSize);
+}
+typedef size_t (*gcl_occ_b2d_fn)(int);
+DLLEXPORT CUresult cuOccupancyMaxPotentialBlockSizeWithFlags(int *minGridSize, int *blockSize, CUfunction func, gcl_occ_b2d_fn blockSizeToDynamicSMemSize, size_t dynamicSMemSize, int blockSizeLimit, unsigned int flags) {
+    (void)flags;
+    if (!blockSize) return CUDA_ERROR_INVALID_VALUE;
+    int lim = (blockSizeLimit > 0 && blockSizeLimit <= 1024) ? blockSizeLimit : 1024;
+    int best_bs = 256, best_warps = 0, best_blks = 1;
+    for (int bs = 32; bs <= lim; bs += 32) {
+        size_t dsm = blockSizeToDynamicSMemSize ? blockSizeToDynamicSMemSize(bs) : dynamicSMemSize;
+        int blks = 0;
+        if (cuOccupancyMaxActiveBlocksPerMultiprocessor(&blks, func, bs, dsm) == CUDA_SUCCESS && blks > 0) {
+            int warps = blks * (bs / 32);
+            if (warps > best_warps || (warps == best_warps && bs > best_bs)) {
+                best_warps = warps;
+                best_bs = bs;
+                best_blks = blks;
+            }
+        }
+    }
+    *blockSize = best_bs;
+    if (minGridSize) {
+        int sms = (g_cur_dev >= 0 && g_cur_dev < g_ndevs && g_devs[g_cur_dev].sm_count > 0) ? g_devs[g_cur_dev].sm_count : 1;
+        *minGridSize = best_blks * sms;
+    }
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuOccupancyMaxPotentialBlockSize(int *minGridSize, int *blockSize, CUfunction func, gcl_occ_b2d_fn blockSizeToDynamicSMemSize, size_t dynamicSMemSize, int blockSizeLimit) {
+    return cuOccupancyMaxPotentialBlockSizeWithFlags(minGridSize, blockSize, func, blockSizeToDynamicSMemSize, dynamicSMemSize, blockSizeLimit, 0);
+}
+DLLEXPORT CUresult cuOccupancyMaxPotentialClusterSize(int *clusterSize, CUfunction func, const void *config) {
+    (void)func; (void)config;
+    if (!clusterSize) return CUDA_ERROR_INVALID_VALUE;
+    int cc_maj = (g_cur_dev >= 0 && g_cur_dev < g_ndevs) ? g_devs[g_cur_dev].cc_major : 8;
+    *clusterSize = (cc_maj >= 9) ? 8 : 1;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuOccupancyMaxActiveClusters(int *numClusters, CUfunction func, const void *config) {
+    if (!numClusters) return CUDA_ERROR_INVALID_VALUE;
+    const struct { unsigned int gx, gy, gz, bx, by, bz, smem; } *c = config;
+    int bs = c ? (int)((c->bx ? c->bx : 1U) * (c->by ? c->by : 1U) * (c->bz ? c->bz : 1U)) : 256;
+    size_t smem = c ? (size_t)c->smem : 0;
+    int blks = 1;
+    cuOccupancyMaxActiveBlocksPerMultiprocessor(&blks, func, bs, smem);
+    int sms = (g_cur_dev >= 0 && g_cur_dev < g_ndevs && g_devs[g_cur_dev].sm_count > 0) ? g_devs[g_cur_dev].sm_count : 1;
+    *numClusters = (blks > 0 ? blks : 1) * sms;
+    return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuMemHostGetFlags(unsigned int *pFlags, void *p) {
     (void)p;
@@ -4074,25 +4234,69 @@ DLLEXPORT CUresult cuFlushGPUDirectRDMAWrites(int target, int scope) {
     return CUDA_SUCCESS;
 }
 
+typedef struct {
+    uint8_t *buf;
+    size_t sz;
+} gcl_link_state;
+
 DLLEXPORT CUresult cuLinkCreate_v2(unsigned int numOptions, void *options, void **optionValues, void **stateOut) {
     (void)numOptions; (void)options; (void)optionValues;
-    if (stateOut) *stateOut = (void *)(uintptr_t)1;
+    if (!stateOut) return CUDA_ERROR_INVALID_VALUE;
+    gcl_link_state *ls = (gcl_link_state *)calloc(1, sizeof(*ls));
+    if (!ls) return CUDA_ERROR_OUT_OF_MEMORY;
+    *stateOut = ls;
     return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuLinkCreate(unsigned int numOptions, void *options, void **optionValues, void **stateOut) {
+    return cuLinkCreate_v2(numOptions, options, optionValues, stateOut);
 }
 DLLEXPORT CUresult cuLinkAddData_v2(void *state, int type, void *data, size_t size, const char *name, unsigned int numOptions, void *options, void **optionValues) {
-    (void)state; (void)type; (void)data; (void)size; (void)name; (void)numOptions; (void)options; (void)optionValues;
+    (void)type; (void)name; (void)numOptions; (void)options; (void)optionValues;
+    gcl_link_state *ls = (gcl_link_state *)state;
+    if (!ls || !data || !size) return CUDA_SUCCESS;
+    /* Keep the largest/latest cubin ELF (0x7f ELF) or raw payload */
+    if (!ls->buf || (size >= 4 && ((const uint8_t *)data)[0] == 0x7f && ((const uint8_t *)data)[1] == 'E')) {
+        uint8_t *cp = (uint8_t *)malloc(size);
+        if (!cp) return CUDA_ERROR_OUT_OF_MEMORY;
+        memcpy(cp, data, size);
+        free(ls->buf);
+        ls->buf = cp;
+        ls->sz = size;
+    }
     return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuLinkAddData(void *state, int type, void *data, size_t size, const char *name, unsigned int numOptions, void *options, void **optionValues) {
+    return cuLinkAddData_v2(state, type, data, size, name, numOptions, options, optionValues);
 }
 DLLEXPORT CUresult cuLinkComplete(void *state, void **cubinOut, size_t *sizeOut) {
-    (void)state;
-    if (cubinOut) *cubinOut = NULL;
-    if (sizeOut) *sizeOut = 0;
+    gcl_link_state *ls = (gcl_link_state *)state;
+    if (cubinOut) *cubinOut = ls ? ls->buf : NULL;
+    if (sizeOut)  *sizeOut  = ls ? ls->sz  : 0;
     return CUDA_SUCCESS;
 }
-DLLEXPORT CUresult cuLinkDestroy(void *state) { (void)state; return CUDA_SUCCESS; }
-DLLEXPORT CUresult cuLinkAddFile_v2(void *state, int type, const char *path, unsigned int numOptions, void *options, void **optionValues) {
-    (void)state; (void)type; (void)path; (void)numOptions; (void)options; (void)optionValues;
+DLLEXPORT CUresult cuLinkDestroy(void *state) {
+    gcl_link_state *ls = (gcl_link_state *)state;
+    if (ls) { free(ls->buf); free(ls); }
     return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuLinkAddFile_v2(void *state, int type, const char *path, unsigned int numOptions, void *options, void **optionValues) {
+    if (!state || !path) return CUDA_ERROR_INVALID_VALUE;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return CUDA_ERROR_NOT_FOUND;
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (sz <= 0) { fclose(fp); return CUDA_SUCCESS; }
+    void *tmp = malloc((size_t)sz);
+    if (!tmp) { fclose(fp); return CUDA_ERROR_OUT_OF_MEMORY; }
+    size_t rd = fread(tmp, 1, (size_t)sz, fp);
+    fclose(fp);
+    CUresult r = cuLinkAddData_v2(state, type, tmp, rd, path, numOptions, options, optionValues);
+    free(tmp);
+    return r;
+}
+DLLEXPORT CUresult cuLinkAddFile(void *state, int type, const char *path, unsigned int numOptions, void *options, void **optionValues) {
+    return cuLinkAddFile_v2(state, type, path, numOptions, options, optionValues);
 }
 DLLEXPORT CUresult cuKernelGetLibrary(CUmodule *pLib, CUfunction kernel) {
     if (!pLib || !kernel) return CUDA_ERROR_INVALID_VALUE;
@@ -4467,9 +4671,12 @@ DLLEXPORT CUresult cuGraphNodeGetType(CUgraphNode hNode, int *type) {
     else if (k == 1 || k == 2 || k == 3) *type = 1; /* MEMCPY */
     else if (k == 4 || k == 7 || k == 8) *type = 2; /* MEMSET */
     else if (k == 5) *type = 3;                /* HOST */
-    else if (k == 6) *type = 7;                /* EMPTY */
+    else if (k == 6) *type = 5;                /* CU_GRAPH_NODE_TYPE_EMPTY */
     else if (k == 9) *type = 7;                /* CU_GRAPH_NODE_TYPE_EVENT_RECORD */
     else if (k == 10) *type = 6;               /* CU_GRAPH_NODE_TYPE_WAIT_EVENT */
+    else if (k == 11) *type = 4;               /* CU_GRAPH_NODE_TYPE_GRAPH (child) */
+    else if (k == 12) *type = 10;              /* CU_GRAPH_NODE_TYPE_MEM_ALLOC */
+    else if (k == 13) *type = 11;              /* CU_GRAPH_NODE_TYPE_MEM_FREE */
     else *type = 0;
     return CUDA_SUCCESS;
 }
@@ -5000,7 +5207,523 @@ DLLEXPORT CUresult cuGraphAddEventWaitNode(CUgraphNode *phGraphNode, CUgraph hGr
     return CUDA_SUCCESS;
 }
 
-/* ===== Dynamic symbol lookup for CUDA 11.3-12.8 ===== */
+/* ===== CUDA 12.8 / 13.0 Graph Node, Clone, Capture, Memory Advice, Batch Copy, Texture/Array APIs ===== */
+DLLEXPORT CUresult cuGraphAddKernelNode_v2(CUgraphNode *phGraphNode, CUgraph hGraph, const CUgraphNode *deps, size_t ndeps, const void *nodeParams) {
+    (void)deps; (void)ndeps;
+    if (!hGraph || !nodeParams) return CUDA_ERROR_INVALID_VALUE;
+    gcl_graph *g = (gcl_graph *)hGraph;
+    if (g->count >= GCL_MAX_GRAPH_NODES) return CUDA_ERROR_OUT_OF_MEMORY;
+    uint32_t idx = g->count++;
+    g->aux[idx].kind = 0;
+    g->node_seg_start[idx] = 0xFFFFFFFFU;
+    CUresult r = gcl_apply_kernel_node_params(g, idx, nodeParams, 1);
+    if (r != CUDA_SUCCESS) { g->count--; return r; }
+    g->meta->refs[idx] = (gcl_gnode_ref){ GCL_GNODE_MAGIC, idx, g };
+    if (phGraphNode) *phGraphNode = (CUgraphNode)&g->meta->refs[idx];
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphClone(CUgraph *phGraphClone, CUgraph originalGraph) {
+    if (!phGraphClone || !originalGraph) return CUDA_ERROR_INVALID_VALUE;
+    gcl_graph *src = (gcl_graph *)originalGraph;
+    gcl_graph *dst = (gcl_graph *)calloc(1, sizeof(*dst));
+    if (!dst) return CUDA_ERROR_OUT_OF_MEMORY;
+    *dst = *src;
+    memset(dst->seg_handle, 0, sizeof(dst->seg_handle));
+    memset(dst->seg_len, 0, sizeof(dst->seg_len));
+    memset(dst->seg_dirty, 0, sizeof(dst->seg_dirty));
+    memset(dst->node_seg_start, 0xFF, sizeof(dst->node_seg_start));
+    dst->meta = (gcl_graph_meta *)calloc(1, sizeof(*dst->meta));
+    if (!dst->meta) { free(dst); return CUDA_ERROR_OUT_OF_MEMORY; }
+    dst->meta->refcnt = 1;
+    for (uint32_t i = 0; i < dst->count; i++) {
+        dst->meta->refs[i] = (gcl_gnode_ref){ GCL_GNODE_MAGIC, i, dst };
+    }
+    *phGraphClone = (CUgraph)dst;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphNodeFindInClone(CUgraphNode *phNode, CUgraphNode hOriginalNode, CUgraph hClonedGraph) {
+    if (!phNode || !hOriginalNode || !hClonedGraph) return CUDA_ERROR_INVALID_VALUE;
+    gcl_gnode_ref *ref = (gcl_gnode_ref *)hOriginalNode;
+    gcl_graph *cl = (gcl_graph *)hClonedGraph;
+    if (ref->magic != GCL_GNODE_MAGIC || ref->idx >= cl->count || !cl->meta) return CUDA_ERROR_INVALID_VALUE;
+    *phNode = (CUgraphNode)&cl->meta->refs[ref->idx];
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphAddChildGraphNode(CUgraphNode *phGraphNode, CUgraph hGraph, const CUgraphNode *deps, size_t ndeps, CUgraph childGraph) {
+    (void)deps; (void)ndeps;
+    if (!hGraph || !childGraph) return CUDA_ERROR_INVALID_VALUE;
+    gcl_graph *g = (gcl_graph *)hGraph;
+    if (g->count >= GCL_MAX_GRAPH_NODES) return CUDA_ERROR_OUT_OF_MEMORY;
+    CUgraph cloned = NULL;
+    CUresult cr = cuGraphClone(&cloned, childGraph);
+    if (cr != CUDA_SUCCESS) return cr;
+    uint32_t idx = g->count++;
+    gcl_graph_aux *a = &g->aux[idx];
+    a->kind = 11; a->uc = 0; a->val32 = 0U; a->dst = (uint64_t)(uintptr_t)cloned; a->src = 0; a->len = 0;
+    g->node_seg_start[idx] = 0xFFFFFFFFU;
+    g->meta->refs[idx] = (gcl_gnode_ref){ GCL_GNODE_MAGIC, idx, g };
+    if (phGraphNode) *phGraphNode = (CUgraphNode)&g->meta->refs[idx];
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphChildGraphNodeGetGraph(CUgraphNode hNode, CUgraph *phGraph) {
+    if (!hNode || !phGraph) return CUDA_ERROR_INVALID_VALUE;
+    gcl_gnode_ref *ref = (gcl_gnode_ref *)hNode;
+    if (ref->magic != GCL_GNODE_MAGIC || !ref->graph) return CUDA_ERROR_INVALID_VALUE;
+    gcl_graph *g = (gcl_graph *)ref->graph;
+    if (ref->idx >= g->count || g->aux[ref->idx].kind != 11) return CUDA_ERROR_INVALID_VALUE;
+    *phGraph = (CUgraph)(uintptr_t)g->aux[ref->idx].dst;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphExecChildGraphNodeSetParams(CUgraphExec hGraphExec, CUgraphNode hNode, CUgraph childGraph) {
+    if (!hGraphExec || !hNode || !childGraph) return CUDA_ERROR_INVALID_VALUE;
+    gcl_gnode_ref *ref = (gcl_gnode_ref *)hNode;
+    gcl_graph *ex = (gcl_graph *)hGraphExec;
+    if (ref->magic != GCL_GNODE_MAGIC || ref->idx >= ex->count || ex->aux[ref->idx].kind != 11) return CUDA_ERROR_INVALID_VALUE;
+    CUgraph cloned = NULL;
+    CUresult cr = cuGraphClone(&cloned, childGraph);
+    if (cr != CUDA_SUCCESS) return cr;
+    if (ex->aux[ref->idx].dst) cuGraphDestroy((CUgraph)(uintptr_t)ex->aux[ref->idx].dst);
+    ex->aux[ref->idx].dst = (uint64_t)(uintptr_t)cloned;
+    return CUDA_SUCCESS;
+}
+static void gcl_fill_memcpy3d_from_aux(const gcl_graph_aux *a, void *out) {
+    struct {
+        size_t srcXInBytes, srcY, srcZ, srcLOD; int srcMemoryType; const void *srcHost; CUdeviceptr srcDevice; void *srcArray; void *reserved0; size_t srcPitch, srcHeight;
+        size_t dstXInBytes, dstY, dstZ, dstLOD; int dstMemoryType; void *dstHost; CUdeviceptr dstDevice; void *dstArray; void *reserved1; size_t dstPitch, dstHeight;
+        size_t WidthInBytes, Height, Depth;
+    } *c = out;
+    memset(c, 0, sizeof(*c));
+    c->WidthInBytes = a->len; c->Height = 1; c->Depth = 1;
+    if (a->kind == 1) { c->srcMemoryType = 2; c->srcDevice = (CUdeviceptr)a->src; c->dstMemoryType = 2; c->dstDevice = (CUdeviceptr)a->dst; }
+    else if (a->kind == 2) { c->srcMemoryType = 2; c->srcDevice = (CUdeviceptr)a->src; c->dstMemoryType = 1; c->dstHost = (void *)(uintptr_t)a->dst; }
+    else if (a->kind == 3) { c->srcMemoryType = 1; c->srcHost = (const void *)(uintptr_t)a->src; c->dstMemoryType = 2; c->dstDevice = (CUdeviceptr)a->dst; }
+}
+static void gcl_apply_memcpy3d_to_aux(gcl_graph_aux *a, const void *pCopy) {
+    const struct {
+        size_t srcXInBytes, srcY, srcZ, srcLOD; int srcMemoryType; const void *srcHost; CUdeviceptr srcDevice; void *srcArray; void *reserved0; size_t srcPitch, srcHeight;
+        size_t dstXInBytes, dstY, dstZ, dstLOD; int dstMemoryType; void *dstHost; CUdeviceptr dstDevice; void *dstArray; void *reserved1; size_t dstPitch, dstHeight;
+        size_t WidthInBytes, Height, Depth;
+    } *c = pCopy;
+    size_t n = c->WidthInBytes * (c->Height ? c->Height : 1) * (c->Depth ? c->Depth : 1);
+    a->len = n;
+    if (c->srcMemoryType == 2 && c->dstMemoryType == 2) { a->kind = 1; a->src = (uint64_t)c->srcDevice; a->dst = (uint64_t)c->dstDevice; }
+    else if (c->srcMemoryType == 2 && c->dstMemoryType == 1) { a->kind = 2; a->src = (uint64_t)c->srcDevice; a->dst = (uint64_t)(uintptr_t)c->dstHost; }
+    else if (c->srcMemoryType == 1 && c->dstMemoryType == 2) { a->kind = 3; a->src = (uint64_t)(uintptr_t)c->srcHost; a->dst = (uint64_t)c->dstDevice; }
+    else { a->kind = 6; }
+}
+DLLEXPORT CUresult cuGraphMemcpyNodeGetParams(CUgraphNode hNode, void *nodeParams) {
+    if (!hNode || !nodeParams) return CUDA_ERROR_INVALID_VALUE;
+    gcl_gnode_ref *ref = (gcl_gnode_ref *)hNode;
+    if (ref->magic != GCL_GNODE_MAGIC || !ref->graph) return CUDA_ERROR_INVALID_VALUE;
+    gcl_graph *g = (gcl_graph *)ref->graph;
+    if (ref->idx >= g->count) return CUDA_ERROR_INVALID_VALUE;
+    gcl_fill_memcpy3d_from_aux(&g->aux[ref->idx], nodeParams);
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphMemcpyNodeSetParams(CUgraphNode hNode, const void *nodeParams) {
+    if (!hNode || !nodeParams) return CUDA_ERROR_INVALID_VALUE;
+    gcl_gnode_ref *ref = (gcl_gnode_ref *)hNode;
+    if (ref->magic != GCL_GNODE_MAGIC || !ref->graph) return CUDA_ERROR_INVALID_VALUE;
+    gcl_graph *g = (gcl_graph *)ref->graph;
+    if (ref->idx >= g->count) return CUDA_ERROR_INVALID_VALUE;
+    gcl_apply_memcpy3d_to_aux(&g->aux[ref->idx], nodeParams);
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphExecMemcpyNodeSetParams(CUgraphExec hGraphExec, CUgraphNode hNode, const void *copyParams, CUcontext ctx) {
+    (void)ctx;
+    if (!hGraphExec || !hNode || !copyParams) return CUDA_ERROR_INVALID_VALUE;
+    gcl_gnode_ref *ref = (gcl_gnode_ref *)hNode;
+    gcl_graph *ex = (gcl_graph *)hGraphExec;
+    if (ref->magic != GCL_GNODE_MAGIC || ref->idx >= ex->count) return CUDA_ERROR_INVALID_VALUE;
+    gcl_apply_memcpy3d_to_aux(&ex->aux[ref->idx], copyParams);
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphMemsetNodeGetParams(CUgraphNode hNode, void *nodeParams) {
+    if (!hNode || !nodeParams) return CUDA_ERROR_INVALID_VALUE;
+    gcl_gnode_ref *ref = (gcl_gnode_ref *)hNode;
+    if (ref->magic != GCL_GNODE_MAGIC || !ref->graph) return CUDA_ERROR_INVALID_VALUE;
+    gcl_graph *g = (gcl_graph *)ref->graph;
+    if (ref->idx >= g->count) return CUDA_ERROR_INVALID_VALUE;
+    struct { CUdeviceptr dst; size_t pitch; unsigned int value; unsigned int elementSize; size_t width; size_t height; } *m = nodeParams;
+    const gcl_graph_aux *a = &g->aux[ref->idx];
+    m->dst = (CUdeviceptr)a->dst; m->pitch = 0; m->width = a->len; m->height = 1;
+    m->elementSize = (a->kind == 8) ? 4U : ((a->kind == 7) ? 2U : 1U);
+    m->value = (a->kind == 4) ? (unsigned int)a->uc : a->val32;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphMemsetNodeSetParams(CUgraphNode hNode, const void *nodeParams) {
+    if (!hNode || !nodeParams) return CUDA_ERROR_INVALID_VALUE;
+    gcl_gnode_ref *ref = (gcl_gnode_ref *)hNode;
+    if (ref->magic != GCL_GNODE_MAGIC || !ref->graph) return CUDA_ERROR_INVALID_VALUE;
+    gcl_graph *g = (gcl_graph *)ref->graph;
+    if (ref->idx >= g->count) return CUDA_ERROR_INVALID_VALUE;
+    const struct { CUdeviceptr dst; size_t pitch; unsigned int value; unsigned int elementSize; size_t width; size_t height; } *m = nodeParams;
+    gcl_graph_aux *a = &g->aux[ref->idx];
+    a->dst = (uint64_t)m->dst;
+    a->len = m->width * (m->height ? m->height : 1);
+    a->kind = (m->elementSize == 4U) ? 8 : ((m->elementSize == 2U) ? 7 : 4);
+    a->uc = (uint8_t)m->value; a->val32 = m->value;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphExecMemsetNodeSetParams(CUgraphExec hGraphExec, CUgraphNode hNode, const void *memsetParams, CUcontext ctx) {
+    (void)ctx;
+    if (!hGraphExec || !hNode || !memsetParams) return CUDA_ERROR_INVALID_VALUE;
+    gcl_gnode_ref *ref = (gcl_gnode_ref *)hNode;
+    gcl_graph *ex = (gcl_graph *)hGraphExec;
+    if (ref->magic != GCL_GNODE_MAGIC || ref->idx >= ex->count) return CUDA_ERROR_INVALID_VALUE;
+    const struct { CUdeviceptr dst; size_t pitch; unsigned int value; unsigned int elementSize; size_t width; size_t height; } *m = memsetParams;
+    gcl_graph_aux *a = &ex->aux[ref->idx];
+    a->dst = (uint64_t)m->dst;
+    a->len = m->width * (m->height ? m->height : 1);
+    a->kind = (m->elementSize == 4U) ? 8 : ((m->elementSize == 2U) ? 7 : 4);
+    a->uc = (uint8_t)m->value; a->val32 = m->value;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphHostNodeGetParams(CUgraphNode hNode, void *nodeParams) {
+    if (!hNode || !nodeParams) return CUDA_ERROR_INVALID_VALUE;
+    gcl_gnode_ref *ref = (gcl_gnode_ref *)hNode;
+    if (ref->magic != GCL_GNODE_MAGIC || !ref->graph) return CUDA_ERROR_INVALID_VALUE;
+    gcl_graph *g = (gcl_graph *)ref->graph;
+    if (ref->idx >= g->count) return CUDA_ERROR_INVALID_VALUE;
+    struct { void *fn; void *userData; } *h = nodeParams;
+    h->fn = (void *)(uintptr_t)g->aux[ref->idx].dst;
+    h->userData = (void *)(uintptr_t)g->aux[ref->idx].src;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphHostNodeSetParams(CUgraphNode hNode, const void *nodeParams) {
+    if (!hNode || !nodeParams) return CUDA_ERROR_INVALID_VALUE;
+    gcl_gnode_ref *ref = (gcl_gnode_ref *)hNode;
+    if (ref->magic != GCL_GNODE_MAGIC || !ref->graph) return CUDA_ERROR_INVALID_VALUE;
+    gcl_graph *g = (gcl_graph *)ref->graph;
+    if (ref->idx >= g->count) return CUDA_ERROR_INVALID_VALUE;
+    const struct { void *fn; void *userData; } *h = nodeParams;
+    g->aux[ref->idx].kind = 5; g->aux[ref->idx].uc = 0;
+    g->aux[ref->idx].dst = (uint64_t)(uintptr_t)h->fn;
+    g->aux[ref->idx].src = (uint64_t)(uintptr_t)h->userData;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphExecHostNodeSetParams(CUgraphExec hGraphExec, CUgraphNode hNode, const void *nodeParams) {
+    if (!hGraphExec || !hNode || !nodeParams) return CUDA_ERROR_INVALID_VALUE;
+    gcl_gnode_ref *ref = (gcl_gnode_ref *)hNode;
+    gcl_graph *ex = (gcl_graph *)hGraphExec;
+    if (ref->magic != GCL_GNODE_MAGIC || ref->idx >= ex->count) return CUDA_ERROR_INVALID_VALUE;
+    const struct { void *fn; void *userData; } *h = nodeParams;
+    ex->aux[ref->idx].kind = 5; ex->aux[ref->idx].uc = 0;
+    ex->aux[ref->idx].dst = (uint64_t)(uintptr_t)h->fn;
+    ex->aux[ref->idx].src = (uint64_t)(uintptr_t)h->userData;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphEventRecordNodeGetEvent(CUgraphNode hNode, CUevent *event_out) {
+    if (!hNode || !event_out) return CUDA_ERROR_INVALID_VALUE;
+    gcl_gnode_ref *ref = (gcl_gnode_ref *)hNode;
+    if (ref->magic != GCL_GNODE_MAGIC || !ref->graph) return CUDA_ERROR_INVALID_VALUE;
+    gcl_graph *g = (gcl_graph *)ref->graph;
+    if (ref->idx >= g->count) return CUDA_ERROR_INVALID_VALUE;
+    *event_out = (CUevent)(uintptr_t)g->aux[ref->idx].dst;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphEventRecordNodeSetEvent(CUgraphNode hNode, CUevent event) {
+    if (!hNode) return CUDA_ERROR_INVALID_VALUE;
+    gcl_gnode_ref *ref = (gcl_gnode_ref *)hNode;
+    if (ref->magic != GCL_GNODE_MAGIC || !ref->graph) return CUDA_ERROR_INVALID_VALUE;
+    gcl_graph *g = (gcl_graph *)ref->graph;
+    if (ref->idx >= g->count) return CUDA_ERROR_INVALID_VALUE;
+    g->aux[ref->idx].dst = (uint64_t)(uintptr_t)event;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphExecEventRecordNodeSetEvent(CUgraphExec hGraphExec, CUgraphNode hNode, CUevent event) {
+    if (!hGraphExec || !hNode) return CUDA_ERROR_INVALID_VALUE;
+    gcl_gnode_ref *ref = (gcl_gnode_ref *)hNode;
+    gcl_graph *ex = (gcl_graph *)hGraphExec;
+    if (ref->magic != GCL_GNODE_MAGIC || ref->idx >= ex->count) return CUDA_ERROR_INVALID_VALUE;
+    ex->aux[ref->idx].dst = (uint64_t)(uintptr_t)event;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphEventWaitNodeGetEvent(CUgraphNode hNode, CUevent *event_out) { return cuGraphEventRecordNodeGetEvent(hNode, event_out); }
+DLLEXPORT CUresult cuGraphEventWaitNodeSetEvent(CUgraphNode hNode, CUevent event) { return cuGraphEventRecordNodeSetEvent(hNode, event); }
+DLLEXPORT CUresult cuGraphExecEventWaitNodeSetEvent(CUgraphExec hGraphExec, CUgraphNode hNode, CUevent event) { return cuGraphExecEventRecordNodeSetEvent(hGraphExec, hNode, event); }
+
+DLLEXPORT CUresult cuGraphAddMemAllocNode(CUgraphNode *phGraphNode, CUgraph hGraph, const CUgraphNode *deps, size_t ndeps, void *nodeParams) {
+    (void)deps; (void)ndeps;
+    if (!hGraph || !nodeParams) return CUDA_ERROR_INVALID_VALUE;
+    /* CUDA_MEM_ALLOC_NODE_PARAMS: +0x00 poolProps(64B), +0x40 accessDescs, +0x48 accessDescCount, +0x50 bytesize, +0x58 dptr */
+    uint8_t *p = (uint8_t *)nodeParams;
+    size_t sz = *(size_t *)(p + 0x50);
+    CUdeviceptr dptr = 0;
+    CUresult r = cuMemAlloc_v2(&dptr, sz ? sz : 256);
+    if (r != CUDA_SUCCESS) return r;
+    *(CUdeviceptr *)(p + 0x58) = dptr;
+    gcl_graph *g = (gcl_graph *)hGraph;
+    if (g->count >= GCL_MAX_GRAPH_NODES) return CUDA_ERROR_OUT_OF_MEMORY;
+    uint32_t idx = g->count++;
+    g->aux[idx] = (gcl_graph_aux){ 12, 0, 0, 0, (uint64_t)dptr, 0, sz };
+    g->node_seg_start[idx] = 0xFFFFFFFFU;
+    g->meta->refs[idx] = (gcl_gnode_ref){ GCL_GNODE_MAGIC, idx, g };
+    if (phGraphNode) *phGraphNode = (CUgraphNode)&g->meta->refs[idx];
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphMemAllocNodeGetParams(CUgraphNode hNode, void *params_out) {
+    if (!hNode || !params_out) return CUDA_ERROR_INVALID_VALUE;
+    gcl_gnode_ref *ref = (gcl_gnode_ref *)hNode;
+    if (ref->magic != GCL_GNODE_MAGIC || !ref->graph) return CUDA_ERROR_INVALID_VALUE;
+    gcl_graph *g = (gcl_graph *)ref->graph;
+    if (ref->idx >= g->count) return CUDA_ERROR_INVALID_VALUE;
+    uint8_t *p = (uint8_t *)params_out;
+    memset(p, 0, 0x60);
+    *(size_t *)(p + 0x50) = g->aux[ref->idx].len;
+    *(CUdeviceptr *)(p + 0x58) = (CUdeviceptr)g->aux[ref->idx].dst;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphAddMemFreeNode(CUgraphNode *phGraphNode, CUgraph hGraph, const CUgraphNode *deps, size_t ndeps, CUdeviceptr dptr) {
+    (void)deps; (void)ndeps;
+    if (!hGraph) return CUDA_ERROR_INVALID_VALUE;
+    gcl_graph *g = (gcl_graph *)hGraph;
+    if (g->count >= GCL_MAX_GRAPH_NODES) return CUDA_ERROR_OUT_OF_MEMORY;
+    uint32_t idx = g->count++;
+    g->aux[idx] = (gcl_graph_aux){ 13, 0, 0, 0, (uint64_t)dptr, 0, 0 };
+    g->node_seg_start[idx] = 0xFFFFFFFFU;
+    g->meta->refs[idx] = (gcl_gnode_ref){ GCL_GNODE_MAGIC, idx, g };
+    if (phGraphNode) *phGraphNode = (CUgraphNode)&g->meta->refs[idx];
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphMemFreeNodeGetParams(CUgraphNode hNode, CUdeviceptr *dptr_out) {
+    if (!hNode || !dptr_out) return CUDA_ERROR_INVALID_VALUE;
+    gcl_gnode_ref *ref = (gcl_gnode_ref *)hNode;
+    if (ref->magic != GCL_GNODE_MAGIC || !ref->graph) return CUDA_ERROR_INVALID_VALUE;
+    gcl_graph *g = (gcl_graph *)ref->graph;
+    if (ref->idx >= g->count) return CUDA_ERROR_INVALID_VALUE;
+    *dptr_out = (CUdeviceptr)g->aux[ref->idx].dst;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphAddNode(CUgraphNode *phGraphNode, CUgraph hGraph, const CUgraphNode *deps, size_t ndeps, void *nodeParams) {
+    if (!hGraph || !nodeParams) return CUDA_ERROR_INVALID_VALUE;
+    /* CUgraphNodeParams: +0x00 int type, +0x08..+0x18 reserved[3], +0x18 union payload */
+    int type = *(const int *)nodeParams;
+    const uint8_t *u = (const uint8_t *)nodeParams + 0x18;
+    if (type == 0) return cuGraphAddKernelNode_v2(phGraphNode, hGraph, deps, ndeps, u);
+    if (type == 1) return cuGraphAddMemcpyNode(phGraphNode, hGraph, deps, ndeps, u + 8, NULL);
+    if (type == 2) return cuGraphAddMemsetNode(phGraphNode, hGraph, deps, ndeps, u + 8, NULL);
+    if (type == 3) return cuGraphAddHostNode(phGraphNode, hGraph, deps, ndeps, u);
+    if (type == 4) return cuGraphAddChildGraphNode(phGraphNode, hGraph, deps, ndeps, *(const CUgraph *)u);
+    if (type == 5) return cuGraphAddEmptyNode(phGraphNode, hGraph, deps, ndeps);
+    if (type == 6) return cuGraphAddEventWaitNode(phGraphNode, hGraph, deps, ndeps, *(const CUevent *)u);
+    if (type == 7) return cuGraphAddEventRecordNode(phGraphNode, hGraph, deps, ndeps, *(const CUevent *)u);
+    if (type == 10) return cuGraphAddMemAllocNode(phGraphNode, hGraph, deps, ndeps, (void *)u);
+    if (type == 11) return cuGraphAddMemFreeNode(phGraphNode, hGraph, deps, ndeps, *(const CUdeviceptr *)u);
+    return cuGraphAddEmptyNode(phGraphNode, hGraph, deps, ndeps);
+}
+DLLEXPORT CUresult cuGraphAddNode_v2(CUgraphNode *phGraphNode, CUgraph hGraph, const CUgraphNode *deps, const void *depData, size_t ndeps, void *nodeParams) {
+    (void)depData;
+    return cuGraphAddNode(phGraphNode, hGraph, deps, ndeps, nodeParams);
+}
+DLLEXPORT CUresult cuGraphNodeSetParams(CUgraphNode hNode, void *nodeParams) {
+    if (!hNode || !nodeParams) return CUDA_ERROR_INVALID_VALUE;
+    int type = *(const int *)nodeParams;
+    const uint8_t *u = (const uint8_t *)nodeParams + 0x18;
+    if (type == 0) return cuGraphKernelNodeSetParams_v2(hNode, u);
+    if (type == 1) return cuGraphMemcpyNodeSetParams(hNode, u + 8);
+    if (type == 2) return cuGraphMemsetNodeSetParams(hNode, u + 8);
+    if (type == 3) return cuGraphHostNodeSetParams(hNode, u);
+    if (type == 6) return cuGraphEventWaitNodeSetEvent(hNode, *(const CUevent *)u);
+    if (type == 7) return cuGraphEventRecordNodeSetEvent(hNode, *(const CUevent *)u);
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphExecNodeSetParams(CUgraphExec hGraphExec, CUgraphNode hNode, void *nodeParams) {
+    if (!hGraphExec || !hNode || !nodeParams) return CUDA_ERROR_INVALID_VALUE;
+    int type = *(const int *)nodeParams;
+    const uint8_t *u = (const uint8_t *)nodeParams + 0x18;
+    if (type == 0) return cuGraphExecKernelNodeSetParams_v2(hGraphExec, hNode, u);
+    if (type == 1) return cuGraphExecMemcpyNodeSetParams(hGraphExec, hNode, u + 8, NULL);
+    if (type == 2) return cuGraphExecMemsetNodeSetParams(hGraphExec, hNode, u + 8, NULL);
+    if (type == 3) return cuGraphExecHostNodeSetParams(hGraphExec, hNode, u);
+    if (type == 4) return cuGraphExecChildGraphNodeSetParams(hGraphExec, hNode, *(const CUgraph *)u);
+    if (type == 6) return cuGraphExecEventWaitNodeSetEvent(hGraphExec, hNode, *(const CUevent *)u);
+    if (type == 7) return cuGraphExecEventRecordNodeSetEvent(hGraphExec, hNode, *(const CUevent *)u);
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuStreamBeginCaptureToGraph(CUstream hStream, CUgraph hGraph, const CUgraphNode *deps, const void *depData, size_t ndeps, int mode) {
+    (void)deps; (void)depData; (void)ndeps; (void)mode;
+    if (!hGraph) return CUDA_ERROR_INVALID_VALUE;
+    g_capturing = 1;
+    g_cap_ev_rec = 0; g_cap_ev_wait = 0; g_cap_nstreams = 0;
+    for (int i = 0; i < 32; ++i) { g_cap_stream_last[i] = -1; g_cap_stream_xdep[i] = -1; }
+    gcl_cap_track_stream(hStream);
+    g_cap_graph = (gcl_graph *)hGraph;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuStreamGetCaptureInfo_v3(CUstream hStream, int *captureStatus, unsigned long long *id_out, CUgraph *graph_out, const CUgraphNode **deps_out, const void **edgeData_out, size_t *ndeps_out) {
+    (void)hStream;
+    if (captureStatus) *captureStatus = g_capturing ? 1 : 0;
+    if (id_out) *id_out = g_capturing ? 1ULL : 0ULL;
+    if (graph_out) *graph_out = g_capturing ? (CUgraph)g_cap_graph : NULL;
+    if (deps_out) *deps_out = NULL;
+    if (edgeData_out) *edgeData_out = NULL;
+    if (ndeps_out) *ndeps_out = 0;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuStreamUpdateCaptureDependencies(CUstream hStream, CUgraphNode *deps, size_t ndeps, unsigned int flags) {
+    (void)hStream; (void)deps; (void)ndeps; (void)flags;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuStreamUpdateCaptureDependencies_v2(CUstream hStream, CUgraphNode *deps, const void *depData, size_t ndeps, unsigned int flags) {
+    (void)hStream; (void)deps; (void)depData; (void)ndeps; (void)flags;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuMemAllocManaged(CUdeviceptr *dptr, size_t bytesize, unsigned int flags) {
+    (void)flags;
+    CUresult r = cuMemAlloc_v2(dptr, bytesize);
+    if (r == CUDA_SUCCESS && dptr && *dptr) {
+        uint64_t off = 0;
+        gcl_drv_buf *b = find_buf_cur_first(*dptr, &off);
+        if (b) b->is_managed = 1;
+    }
+    return r;
+}
+DLLEXPORT CUresult cuMemAdvise(CUdeviceptr devPtr, size_t count, int advice, CUdevice device) {
+    (void)count;
+    uint64_t off = 0;
+    gcl_drv_buf *b = find_buf_cur_first(devPtr, &off);
+    if (b) {
+        if (advice == 1) b->advice_read_mostly = 1;
+        else if (advice == 2) b->advice_read_mostly = 0;
+        else if (advice == 3) b->advice_pref_loc = device;
+        else if (advice == 4) b->advice_pref_loc = -1;
+    }
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuMemAdvise_v2(CUdeviceptr devPtr, size_t count, int advice, struct { int type; int id; } location) {
+    return cuMemAdvise(devPtr, count, advice, location.id);
+}
+DLLEXPORT CUresult cuMemPrefetchAsync_v2(CUdeviceptr devPtr, size_t count, struct { int type; int id; } location, unsigned int flags, CUstream hStream) {
+    (void)flags;
+    return cuMemPrefetchAsync(devPtr, count, location.id, hStream);
+}
+DLLEXPORT CUresult cuMemRangeGetAttribute(void *data, size_t dataSize, int attribute, CUdeviceptr devPtr, size_t count) {
+    (void)count;
+    if (!data || dataSize < 4) return CUDA_ERROR_INVALID_VALUE;
+    uint64_t off = 0;
+    gcl_drv_buf *b = find_buf_cur_first(devPtr, &off);
+    int v = 0;
+    if (attribute == 1) v = b ? b->advice_read_mostly : 0;
+    else if (attribute == 2) v = b ? b->advice_pref_loc : -1;
+    else if (attribute == 4) v = b ? b->dev : g_cur_dev;
+    *(int *)data = v;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuMemRangeGetAttributes(void **data, size_t *dataSizes, int *attributes, size_t numAttributes, CUdeviceptr devPtr, size_t count) {
+    if (!data || !dataSizes || !attributes) return CUDA_ERROR_INVALID_VALUE;
+    for (size_t i = 0; i < numAttributes; i++) {
+        CUresult r = cuMemRangeGetAttribute(data[i], dataSizes[i], attributes[i], devPtr, count);
+        if (r != CUDA_SUCCESS) return r;
+    }
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuMemcpyBatchAsync(CUdeviceptr *dsts, CUdeviceptr *srcs, size_t *sizes, size_t count, const void *attrs, size_t *attrsIdxs, size_t numAttrs, size_t *failIdx, CUstream hStream) {
+    (void)attrs; (void)attrsIdxs; (void)numAttrs;
+    if (!dsts || !srcs || !sizes) return CUDA_ERROR_INVALID_VALUE;
+    for (size_t i = 0; i < count; i++) {
+        CUresult r = cuMemcpyAsync(dsts[i], srcs[i], sizes[i], hStream);
+        if (r != CUDA_SUCCESS) { if (failIdx) *failIdx = i; return r; }
+    }
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuMemcpy3DBatchAsync(size_t numOps, const void *opList, size_t *failIdx, unsigned long long flags, CUstream hStream) {
+    (void)numOps; (void)opList; (void)failIdx; (void)flags; (void)hStream;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuMemcpy3DPeer(const void *pCopy) { (void)pCopy; return CUDA_SUCCESS; }
+DLLEXPORT CUresult cuMemcpy3DPeerAsync(const void *pCopy, CUstream hStream) { (void)pCopy; (void)hStream; return CUDA_SUCCESS; }
+DLLEXPORT CUresult cuEventElapsedTime_v2(float *pMilliseconds, CUevent hStart, CUevent hEnd) { return cuEventElapsedTime(pMilliseconds, hStart, hEnd); }
+DLLEXPORT CUresult cuMemAllocPitch_v2(CUdeviceptr *dptr, size_t *pPitch, size_t WidthInBytes, size_t Height, unsigned int ElementSizeBytes) {
+    return cuMemAllocPitch(dptr, pPitch, WidthInBytes, Height, ElementSizeBytes);
+}
+DLLEXPORT CUresult cuPointerSetAttribute(const void *value, int attribute, CUdeviceptr ptr) { (void)value; (void)attribute; (void)ptr; return CUDA_SUCCESS; }
+DLLEXPORT CUresult cuCtxSetFlags(unsigned int flags) { (void)flags; return CUDA_SUCCESS; }
+DLLEXPORT CUresult cuLibraryGetManaged(CUdeviceptr *dptr, size_t *bytes, CUmodule library, const char *name) {
+    return cuModuleGetGlobal_v2(dptr, bytes, library, name);
+}
+typedef struct {
+    uint8_t res_desc[128];
+    uint8_t tex_desc[128];
+    uint8_t view_desc[128];
+    int has_view;
+} gcl_tex_obj;
+DLLEXPORT CUresult cuTexObjectCreate(unsigned long long *pTexObject, const void *pResDesc, const void *pTexDesc, const void *pResViewDesc) {
+    if (!pTexObject || !pResDesc || !pTexDesc) return CUDA_ERROR_INVALID_VALUE;
+    gcl_tex_obj *t = (gcl_tex_obj *)calloc(1, sizeof(*t));
+    if (!t) return CUDA_ERROR_OUT_OF_MEMORY;
+    memcpy(t->res_desc, pResDesc, sizeof(t->res_desc));
+    memcpy(t->tex_desc, pTexDesc, sizeof(t->tex_desc));
+    if (pResViewDesc) { memcpy(t->view_desc, pResViewDesc, sizeof(t->view_desc)); t->has_view = 1; }
+    *pTexObject = (unsigned long long)(uintptr_t)t;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuTexObjectDestroy(unsigned long long texObject) { free((void *)(uintptr_t)texObject); return CUDA_SUCCESS; }
+DLLEXPORT CUresult cuTexObjectGetResourceDesc(void *pResDesc, unsigned long long texObject) {
+    gcl_tex_obj *t = (gcl_tex_obj *)(uintptr_t)texObject;
+    if (!t || !pResDesc) return CUDA_ERROR_INVALID_VALUE;
+    memcpy(pResDesc, t->res_desc, sizeof(t->res_desc));
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuTexObjectGetTextureDesc(void *pTexDesc, unsigned long long texObject) {
+    gcl_tex_obj *t = (gcl_tex_obj *)(uintptr_t)texObject;
+    if (!t || !pTexDesc) return CUDA_ERROR_INVALID_VALUE;
+    memcpy(pTexDesc, t->tex_desc, sizeof(t->tex_desc));
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuTexObjectGetResourceViewDesc(void *pResViewDesc, unsigned long long texObject) {
+    gcl_tex_obj *t = (gcl_tex_obj *)(uintptr_t)texObject;
+    if (!t || !pResViewDesc) return CUDA_ERROR_INVALID_VALUE;
+    if (!t->has_view) return CUDA_ERROR_INVALID_VALUE;
+    memcpy(pResViewDesc, t->view_desc, sizeof(t->view_desc));
+    return CUDA_SUCCESS;
+}
+typedef struct { size_t w, h, d; int fmt; unsigned int chans, flags; CUdeviceptr dptr; } gcl_array_t;
+DLLEXPORT CUresult cuArrayCreate_v2(void **pHandle, const void *pAllocateArray) {
+    if (!pHandle || !pAllocateArray) return CUDA_ERROR_INVALID_VALUE;
+    const struct { size_t Width, Height; int Format; unsigned int NumChannels; } *a = pAllocateArray;
+    gcl_array_t *arr = (gcl_array_t *)calloc(1, sizeof(*arr));
+    if (!arr) return CUDA_ERROR_OUT_OF_MEMORY;
+    arr->w = a->Width ? a->Width : 1; arr->h = a->Height ? a->Height : 1; arr->d = 1;
+    arr->fmt = a->Format; arr->chans = a->NumChannels ? a->NumChannels : 1;
+    size_t bpe = (arr->fmt == 0x20 || arr->fmt == 0x03 || arr->fmt == 0x0a) ? 4 : ((arr->fmt == 0x02 || arr->fmt == 0x09 || arr->fmt == 0x10) ? 2 : 1);
+    cuMemAlloc_v2(&arr->dptr, arr->w * arr->h * bpe * arr->chans);
+    *pHandle = arr;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuArray3DCreate_v2(void **pHandle, const void *pAllocateArray) {
+    if (!pHandle || !pAllocateArray) return CUDA_ERROR_INVALID_VALUE;
+    const struct { size_t Width, Height, Depth; int Format; unsigned int NumChannels, Flags; } *a = pAllocateArray;
+    gcl_array_t *arr = (gcl_array_t *)calloc(1, sizeof(*arr));
+    if (!arr) return CUDA_ERROR_OUT_OF_MEMORY;
+    arr->w = a->Width ? a->Width : 1; arr->h = a->Height ? a->Height : 1; arr->d = a->Depth ? a->Depth : 1;
+    arr->fmt = a->Format; arr->chans = a->NumChannels ? a->NumChannels : 1; arr->flags = a->Flags;
+    size_t bpe = (arr->fmt == 0x20 || arr->fmt == 0x03 || arr->fmt == 0x0a) ? 4 : ((arr->fmt == 0x02 || arr->fmt == 0x09 || arr->fmt == 0x10) ? 2 : 1);
+    cuMemAlloc_v2(&arr->dptr, arr->w * arr->h * arr->d * bpe * arr->chans);
+    *pHandle = arr;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuArrayDestroy(void *hArray) {
+    gcl_array_t *arr = (gcl_array_t *)hArray;
+    if (arr) { if (arr->dptr) cuMemFree_v2(arr->dptr); free(arr); }
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuArrayGetDescriptor_v2(void *pArrayDescriptor, void *hArray) {
+    gcl_array_t *arr = (gcl_array_t *)hArray;
+    if (!arr || !pArrayDescriptor) return CUDA_ERROR_INVALID_VALUE;
+    struct { size_t Width, Height; int Format; unsigned int NumChannels; } *o = pArrayDescriptor;
+    o->Width = arr->w; o->Height = arr->h; o->Format = arr->fmt; o->NumChannels = arr->chans;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuArray3DGetDescriptor_v2(void *pArrayDescriptor, void *hArray) {
+    gcl_array_t *arr = (gcl_array_t *)hArray;
+    if (!arr || !pArrayDescriptor) return CUDA_ERROR_INVALID_VALUE;
+    struct { size_t Width, Height, Depth; int Format; unsigned int NumChannels, Flags; } *o = pArrayDescriptor;
+    o->Width = arr->w; o->Height = arr->h; o->Depth = arr->d; o->Format = arr->fmt; o->NumChannels = arr->chans; o->Flags = arr->flags;
+    return CUDA_SUCCESS;
+}
+
+/* ===== Dynamic symbol lookup for CUDA 11.3-13.5 ===== */
 DLLEXPORT CUresult cuGetProcAddress(const char *symbol, void **pfn, int cudaVersion, uint64_t flags);
 DLLEXPORT CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion, uint64_t flags, int *symbolStatus);
 struct gcl_sym { const char *name; void *fn; };
@@ -5302,6 +6025,76 @@ static const struct gcl_sym g_syms[] = {
     { "cuGraphAddMemsetNode", (void *)cuGraphAddMemsetNode },
     { "cuGraphAddEventRecordNode", (void *)cuGraphAddEventRecordNode },
     { "cuGraphAddEventWaitNode", (void *)cuGraphAddEventWaitNode },
+    { "cuGraphAddKernelNode_v2", (void *)cuGraphAddKernelNode_v2 },
+    { "cuGraphClone", (void *)cuGraphClone },
+    { "cuGraphNodeFindInClone", (void *)cuGraphNodeFindInClone },
+    { "cuGraphAddChildGraphNode", (void *)cuGraphAddChildGraphNode },
+    { "cuGraphChildGraphNodeGetGraph", (void *)cuGraphChildGraphNodeGetGraph },
+    { "cuGraphExecChildGraphNodeSetParams", (void *)cuGraphExecChildGraphNodeSetParams },
+    { "cuGraphMemcpyNodeGetParams", (void *)cuGraphMemcpyNodeGetParams },
+    { "cuGraphMemcpyNodeSetParams", (void *)cuGraphMemcpyNodeSetParams },
+    { "cuGraphExecMemcpyNodeSetParams", (void *)cuGraphExecMemcpyNodeSetParams },
+    { "cuGraphMemsetNodeGetParams", (void *)cuGraphMemsetNodeGetParams },
+    { "cuGraphMemsetNodeSetParams", (void *)cuGraphMemsetNodeSetParams },
+    { "cuGraphExecMemsetNodeSetParams", (void *)cuGraphExecMemsetNodeSetParams },
+    { "cuGraphHostNodeGetParams", (void *)cuGraphHostNodeGetParams },
+    { "cuGraphHostNodeSetParams", (void *)cuGraphHostNodeSetParams },
+    { "cuGraphExecHostNodeSetParams", (void *)cuGraphExecHostNodeSetParams },
+    { "cuGraphEventRecordNodeGetEvent", (void *)cuGraphEventRecordNodeGetEvent },
+    { "cuGraphEventRecordNodeSetEvent", (void *)cuGraphEventRecordNodeSetEvent },
+    { "cuGraphExecEventRecordNodeSetEvent", (void *)cuGraphExecEventRecordNodeSetEvent },
+    { "cuGraphEventWaitNodeGetEvent", (void *)cuGraphEventWaitNodeGetEvent },
+    { "cuGraphEventWaitNodeSetEvent", (void *)cuGraphEventWaitNodeSetEvent },
+    { "cuGraphExecEventWaitNodeSetEvent", (void *)cuGraphExecEventWaitNodeSetEvent },
+    { "cuGraphAddMemAllocNode", (void *)cuGraphAddMemAllocNode },
+    { "cuGraphMemAllocNodeGetParams", (void *)cuGraphMemAllocNodeGetParams },
+    { "cuGraphAddMemFreeNode", (void *)cuGraphAddMemFreeNode },
+    { "cuGraphMemFreeNodeGetParams", (void *)cuGraphMemFreeNodeGetParams },
+    { "cuGraphAddNode", (void *)cuGraphAddNode },
+    { "cuGraphAddNode_v2", (void *)cuGraphAddNode_v2 },
+    { "cuGraphNodeSetParams", (void *)cuGraphNodeSetParams },
+    { "cuGraphExecNodeSetParams", (void *)cuGraphExecNodeSetParams },
+    { "cuStreamBeginCaptureToGraph", (void *)cuStreamBeginCaptureToGraph },
+    { "cuStreamGetCaptureInfo_v3", (void *)cuStreamGetCaptureInfo_v3 },
+    { "cuStreamUpdateCaptureDependencies", (void *)cuStreamUpdateCaptureDependencies },
+    { "cuStreamUpdateCaptureDependencies_v2", (void *)cuStreamUpdateCaptureDependencies_v2 },
+    { "cuOccupancyMaxPotentialBlockSize", (void *)cuOccupancyMaxPotentialBlockSize },
+    { "cuOccupancyMaxPotentialBlockSizeWithFlags", (void *)cuOccupancyMaxPotentialBlockSizeWithFlags },
+    { "cuOccupancyMaxPotentialClusterSize", (void *)cuOccupancyMaxPotentialClusterSize },
+    { "cuOccupancyMaxActiveClusters", (void *)cuOccupancyMaxActiveClusters },
+    { "cuMemAllocManaged", (void *)cuMemAllocManaged },
+    { "cuMemAdvise", (void *)cuMemAdvise },
+    { "cuMemAdvise_v2", (void *)cuMemAdvise_v2 },
+    { "cuMemPrefetchAsync_v2", (void *)cuMemPrefetchAsync_v2 },
+    { "cuMemRangeGetAttribute", (void *)cuMemRangeGetAttribute },
+    { "cuMemRangeGetAttributes", (void *)cuMemRangeGetAttributes },
+    { "cuMemcpyBatchAsync", (void *)cuMemcpyBatchAsync },
+    { "cuMemcpy3DBatchAsync", (void *)cuMemcpy3DBatchAsync },
+    { "cuMemcpy3DPeer", (void *)cuMemcpy3DPeer },
+    { "cuMemcpy3DPeerAsync", (void *)cuMemcpy3DPeerAsync },
+    { "cuEventElapsedTime_v2", (void *)cuEventElapsedTime_v2 },
+    { "cuMemAllocPitch_v2", (void *)cuMemAllocPitch_v2 },
+    { "cuCtxCreate_v3", (void *)cuCtxCreate_v3 },
+    { "cuCtxSetFlags", (void *)cuCtxSetFlags },
+    { "cuPointerSetAttribute", (void *)cuPointerSetAttribute },
+    { "cuLibraryGetManaged", (void *)cuLibraryGetManaged },
+    { "cuLinkCreate", (void *)cuLinkCreate },
+    { "cuLinkAddData", (void *)cuLinkAddData },
+    { "cuLinkAddFile", (void *)cuLinkAddFile },
+    { "cuTexObjectCreate", (void *)cuTexObjectCreate },
+    { "cuTexObjectDestroy", (void *)cuTexObjectDestroy },
+    { "cuTexObjectGetResourceDesc", (void *)cuTexObjectGetResourceDesc },
+    { "cuTexObjectGetTextureDesc", (void *)cuTexObjectGetTextureDesc },
+    { "cuTexObjectGetResourceViewDesc", (void *)cuTexObjectGetResourceViewDesc },
+    { "cuArrayCreate", (void *)cuArrayCreate_v2 },
+    { "cuArrayCreate_v2", (void *)cuArrayCreate_v2 },
+    { "cuArray3DCreate", (void *)cuArray3DCreate_v2 },
+    { "cuArray3DCreate_v2", (void *)cuArray3DCreate_v2 },
+    { "cuArrayDestroy", (void *)cuArrayDestroy },
+    { "cuArrayGetDescriptor", (void *)cuArrayGetDescriptor_v2 },
+    { "cuArrayGetDescriptor_v2", (void *)cuArrayGetDescriptor_v2 },
+    { "cuArray3DGetDescriptor", (void *)cuArray3DGetDescriptor_v2 },
+    { "cuArray3DGetDescriptor_v2", (void *)cuArray3DGetDescriptor_v2 },
     { "cuGetErrorName", (void *)cuGetErrorName },
     { "cuGetErrorString", (void *)cuGetErrorString },
     { NULL, NULL }

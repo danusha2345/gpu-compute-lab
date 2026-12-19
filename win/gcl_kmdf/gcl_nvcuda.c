@@ -65,6 +65,20 @@ typedef struct {
     uint64_t bar1_pa;
     uint64_t bar1_len;
     uint64_t bdf;
+    uint32_t boot0;
+    uint32_t pci_id;
+    int cc_major;
+    int cc_minor;
+    int sm_count;
+    int l2_bytes;
+    int bus_width;
+    int clk_khz;
+    int mclk_khz;
+    int max_threads_per_sm;
+    int max_smem_per_sm;
+    int max_smem_optin;
+    int max_blocks_per_sm;
+    char dev_name[96];
     int ctx_marker;
     uint32_t nbatch;
     GCL6_LAUNCH_EX batch[GCL_MAX_BATCH];
@@ -557,6 +571,86 @@ DLLEXPORT CUresult cuInit(unsigned int Flags) {
                     dc->bdf = rep[7];
                 }
             }
+            {
+                uint64_t hdr[8] = { GCL6_MAGIC, GCL6_OP_READ_BOOT0, 0, 0, 0, 0, 0, 0 }, rep[8] = { 0 };
+                GCL6_REQ_PKT pkt = { (uint64_t)(uintptr_t)hdr, 64, 0, (uint64_t)(uintptr_t)rep, 64, 0, 0, 0, 0 };
+                DWORD ret = 0;
+                if (DeviceIoControl(h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &ret, NULL)) {
+                    dc->boot0 = (uint32_t)rep[2];
+                    dc->pci_id = (uint32_t)rep[3];
+                    dc->sm_count = (int)(uint32_t)rep[4];
+                    dc->l2_bytes = (int)(uint32_t)rep[5];
+                    dc->bus_width = (int)(uint32_t)rep[6];
+                }
+                uint32_t chip = (dc->boot0 >> 20) & 0x1FFU;
+                uint16_t vid = (uint16_t)(dc->pci_id & 0xFFFFU);
+                uint16_t did = (uint16_t)((dc->pci_id >> 16) & 0xFFFFU);
+                /* Compute capability & SM microarchitecture limits from PMC_BOOT_0 */
+                if (chip == 0x170U) {
+                    dc->cc_major = 8; dc->cc_minor = 0;
+                    dc->max_threads_per_sm = 2048; dc->max_smem_per_sm = 167936; dc->max_smem_optin = 166912; dc->max_blocks_per_sm = 32;
+                } else if (chip >= 0x172U && chip <= 0x177U) {
+                    dc->cc_major = 8; dc->cc_minor = 6;
+                    dc->max_threads_per_sm = 1536; dc->max_smem_per_sm = 102400; dc->max_smem_optin = 101376; dc->max_blocks_per_sm = 16;
+                } else if (chip >= 0x192U && chip <= 0x197U) {
+                    dc->cc_major = 8; dc->cc_minor = 9;
+                    dc->max_threads_per_sm = 1536; dc->max_smem_per_sm = 102400; dc->max_smem_optin = 101376; dc->max_blocks_per_sm = 24;
+                } else if (chip >= 0x180U && chip <= 0x18FU) {
+                    dc->cc_major = 9; dc->cc_minor = 0;
+                    dc->max_threads_per_sm = 2048; dc->max_smem_per_sm = 233472; dc->max_smem_optin = 232448; dc->max_blocks_per_sm = 32;
+                } else if (chip >= 0x1B0U && chip <= 0x1BFU) {
+                    dc->cc_major = 12; dc->cc_minor = 0;
+                    dc->max_threads_per_sm = 1536; dc->max_smem_per_sm = 102400; dc->max_smem_optin = 101376; dc->max_blocks_per_sm = 24;
+                } else if (chip >= 0x160U && chip <= 0x16FU) {
+                    dc->cc_major = 7; dc->cc_minor = 5;
+                    dc->max_threads_per_sm = 1024; dc->max_smem_per_sm = 65536; dc->max_smem_optin = 65536; dc->max_blocks_per_sm = 16;
+                } else {
+                    dc->cc_major = 8; dc->cc_minor = 6;
+                    dc->max_threads_per_sm = 1536; dc->max_smem_per_sm = 102400; dc->max_smem_optin = 101376; dc->max_blocks_per_sm = 16;
+                }
+                /* PCI Vendor/Device table (universal fallback for any unseen GPU) */
+                const char *model = NULL;
+                int def_clk = 1700000, def_mclk = 9500000;
+                if (vid == 0x10DEU) {
+                    switch (did) {
+                        case 0x2204: model = "NVIDIA GeForce RTX 3090"; def_clk = 1695000; def_mclk = 9751000; break;
+                        case 0x2203: model = "NVIDIA GeForce RTX 3090 Ti"; def_clk = 1860000; def_mclk = 10501000; break;
+                        case 0x2208: model = "NVIDIA GeForce RTX 3080 Ti"; def_clk = 1665000; def_mclk = 9501000; break;
+                        case 0x2206: case 0x2216: model = "NVIDIA GeForce RTX 3080"; def_clk = 1710000; def_mclk = 9501000; break;
+                        case 0x220A: model = "NVIDIA GeForce RTX 3080 12GB"; def_clk = 1710000; def_mclk = 9501000; break;
+                        case 0x2482: model = "NVIDIA GeForce RTX 3070 Ti"; def_clk = 1770000; def_mclk = 9501000; break;
+                        case 0x2484: case 0x2488: model = "NVIDIA GeForce RTX 3070"; def_clk = 1725000; def_mclk = 7000000; break;
+                        case 0x2486: case 0x2489: model = "NVIDIA GeForce RTX 3060 Ti"; def_clk = 1665000; def_mclk = 7000000; break;
+                        case 0x2503: case 0x2504: model = "NVIDIA GeForce RTX 3060"; def_clk = 1777000; def_mclk = 7500000; break;
+                        case 0x2230: model = "NVIDIA RTX A6000"; def_clk = 1800000; def_mclk = 8000000; break;
+                        case 0x2231: model = "NVIDIA RTX A5000"; def_clk = 1695000; def_mclk = 8000000; break;
+                        case 0x2235: model = "NVIDIA A40"; def_clk = 1740000; def_mclk = 7250000; break;
+                        case 0x20B0: case 0x20B2: model = "NVIDIA A100"; def_clk = 1410000; def_mclk = 1593000; break;
+                        case 0x2684: model = "NVIDIA GeForce RTX 4090"; def_clk = 2520000; def_mclk = 10501000; break;
+                        case 0x2704: model = "NVIDIA GeForce RTX 4080"; def_clk = 2505000; def_mclk = 11200000; break;
+                        case 0x2702: model = "NVIDIA GeForce RTX 4080 SUPER"; def_clk = 2550000; def_mclk = 11500000; break;
+                        case 0x2782: model = "NVIDIA GeForce RTX 4070 Ti"; def_clk = 2610000; def_mclk = 10501000; break;
+                        case 0x2786: model = "NVIDIA GeForce RTX 4070"; def_clk = 2475000; def_mclk = 10501000; break;
+                        case 0x2B85: model = "NVIDIA GeForce RTX 5090"; def_clk = 2407000; def_mclk = 14000000; break;
+                        case 0x2C02: model = "NVIDIA GeForce RTX 5080"; def_clk = 2617000; def_mclk = 15000000; break;
+                        case 0x1E04: case 0x1E07: model = "NVIDIA GeForce RTX 2080 Ti"; def_clk = 1545000; def_mclk = 7000000; break;
+                        default: break;
+                    }
+                }
+                if (model) snprintf(dc->dev_name, sizeof(dc->dev_name), "%s", model);
+                else if (vid == 0x1002U) snprintf(dc->dev_name, sizeof(dc->dev_name), "AMD GPU (PCI %04X:%04X)", vid, did);
+                else if (vid == 0x8086U) snprintf(dc->dev_name, sizeof(dc->dev_name), "Intel GPU (PCI %04X:%04X)", vid, did);
+                else snprintf(dc->dev_name, sizeof(dc->dev_name), "NVIDIA GPU (PCI %04X:%04X)", vid, did);
+                dc->clk_khz = def_clk;
+                dc->mclk_khz = def_mclk;
+                if (dc->sm_count <= 0) dc->sm_count = 68;
+                if (dc->l2_bytes <= 0) dc->l2_bytes = 4194304;
+                if (dc->bus_width <= 0) dc->bus_width = 256;
+                NLOG("[nvcuda] dev=%d '%s' boot0=0x%08x pci=%04x:%04x cc=%d.%d sm=%d l2=%dKiB bus=%dbit vram=%lluMiB\n",
+                     g_ndevs, dc->dev_name, dc->boot0, vid, did, dc->cc_major, dc->cc_minor,
+                     dc->sm_count, dc->l2_bytes / 1024, dc->bus_width,
+                     (unsigned long long)(dc->vram_bytes >> 20));
+            }
             if (dc->hw_ready && !getenv("GCL6_NO_UM_DOORBELL")) {
                 DWORD um_ret = 0;
                 if (DeviceIoControl(h, IOCTL_GCL6_MAP_DOORBELL, NULL, 0,
@@ -598,7 +692,7 @@ DLLEXPORT CUresult cuDeviceGet(CUdevice *device, int ordinal) {
 }
 DLLEXPORT CUresult cuDeviceGetName(char *name, int len, CUdevice dev) {
     if (!name || len <= 0 || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
-    snprintf(name, (size_t)len, "NVIDIA GeForce RTX 3090");
+    snprintf(name, (size_t)len, "%s", g_devs[dev].dev_name[0] ? g_devs[dev].dev_name : "NVIDIA GPU");
     ALOG("[after] cuDeviceGetName(%d)\n", dev);
     return CUDA_SUCCESS;
 }
@@ -611,9 +705,9 @@ DLLEXPORT CUresult cuDeviceTotalMem_v2(size_t *bytes, CUdevice dev) {
 DLLEXPORT CUresult cuDeviceTotalMem(size_t *bytes, CUdevice dev) { return cuDeviceTotalMem_v2(bytes, dev); }
 DLLEXPORT CUresult cuDeviceComputeCapability(int *major, int *minor, CUdevice dev) {
     if (dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
-    if (major) *major = 8;
-    if (minor) *minor = 6;
-    ALOG("[after] cuDeviceComputeCapability(%d) -> 8.6\n", dev);
+    if (major) *major = g_devs[dev].cc_major;
+    if (minor) *minor = g_devs[dev].cc_minor;
+    ALOG("[after] cuDeviceComputeCapability(%d) -> %d.%d\n", dev, g_devs[dev].cc_major, g_devs[dev].cc_minor);
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuDeviceGetAttribute(int *pi, int attrib, CUdevice dev) {
@@ -632,9 +726,9 @@ DLLEXPORT CUresult cuDeviceGetAttribute(int *pi, int attrib, CUdevice dev) {
         case 10: *pi = 32; break;     /* WARP_SIZE */
         case 11: *pi = 2147483647; break; /* MAX_PITCH */
         case 12: *pi = 65536; break;  /* MAX_REGISTERS_PER_BLOCK */
-        case 13: *pi = 1700000; break;/* CLOCK_RATE */
+        case 13: *pi = g_devs[dev].clk_khz; break; /* CLOCK_RATE */
         case 14: *pi = 512; break;    /* TEXTURE_ALIGNMENT */
-        case 16: *pi = 82; break;     /* MULTIPROCESSOR_COUNT */
+        case 16: *pi = g_devs[dev].sm_count; break; /* MULTIPROCESSOR_COUNT */
         case 17: *pi = 0; break;      /* KERNEL_EXEC_TIMEOUT */
         case 18: *pi = 0; break;      /* INTEGRATED */
         case 19: *pi = 1; break;      /* CAN_MAP_HOST_MEMORY */
@@ -645,19 +739,19 @@ DLLEXPORT CUresult cuDeviceGetAttribute(int *pi, int attrib, CUdevice dev) {
         case 33: *pi = (int)((g_devs[dev].bdf >> 8) & 0xff); break; /* PCI_BUS_ID */
         case 34: *pi = (int)((g_devs[dev].bdf >> 3) & 0x1f); break; /* PCI_DEVICE_ID */
         case 35: *pi = 0; break;      /* TCC_DRIVER */
-        case 36: *pi = 9751000; break;/* MEMORY_CLOCK_RATE (RTX 3090 GDDR6X kHz) */
-        case 37: *pi = 384; break;    /* GLOBAL_MEMORY_BUS_WIDTH */
-        case 38: *pi = 6291456; break;/* L2_CACHE_SIZE */
-        case 39: *pi = 1536; break;   /* MAX_THREADS_PER_MULTIPROCESSOR */
+        case 36: *pi = g_devs[dev].mclk_khz; break;/* MEMORY_CLOCK_RATE */
+        case 37: *pi = g_devs[dev].bus_width; break;/* GLOBAL_MEMORY_BUS_WIDTH */
+        case 38: *pi = g_devs[dev].l2_bytes; break;/* L2_CACHE_SIZE */
+        case 39: *pi = g_devs[dev].max_threads_per_sm; break; /* MAX_THREADS_PER_MULTIPROCESSOR */
         case 40: *pi = 2; break;      /* ASYNC_ENGINE_COUNT */
         case 41: *pi = 1; break;      /* UNIFIED_ADDRESSING */
         case 43: *pi = 0; break;      /* MULTI_GPU_BOARD */
         case 47: *pi = 0; break;      /* MULTI_GPU_BOARD_GROUP_ID */
         case 50: *pi = 0; break;      /* PCI_DOMAIN_ID */
-        case 75: *pi = 8; break;      /* COMPUTE_CAPABILITY_MAJOR */
-        case 76: *pi = 6; break;      /* COMPUTE_CAPABILITY_MINOR */
+        case 75: *pi = g_devs[dev].cc_major; break; /* COMPUTE_CAPABILITY_MAJOR */
+        case 76: *pi = g_devs[dev].cc_minor; break; /* COMPUTE_CAPABILITY_MINOR */
         case 78: *pi = 1; break;      /* STREAM_PRIORITIES_SUPPORTED */
-        case 81: *pi = 102400; break; /* MAX_SHARED_MEMORY_PER_MULTIPROCESSOR */
+        case 81: *pi = g_devs[dev].max_smem_per_sm; break; /* MAX_SHARED_MEMORY_PER_MULTIPROCESSOR */
         case 82: *pi = 65536; break;  /* MAX_REGISTERS_PER_MULTIPROCESSOR */
         case 83: *pi = 1; break;      /* MANAGED_MEMORY */
         case 84: *pi = 1; break;      /* COMPUTE_PREEMPTION_SUPPORTED */
@@ -670,14 +764,14 @@ DLLEXPORT CUresult cuDeviceGetAttribute(int *pi, int attrib, CUdevice dev) {
         case 94: *pi = 1; break;      /* CAN_USE_STREAM_WAIT_VALUE_NOR_V1 */
         case 95: *pi = 1; break;      /* COOPERATIVE_LAUNCH */
         case 96: *pi = 1; break;      /* COOPERATIVE_MULTI_DEVICE_LAUNCH */
-        case 97: *pi = 101376; break; /* MAX_SHARED_MEMORY_PER_BLOCK_OPTIN */
+        case 97: *pi = g_devs[dev].max_smem_optin; break; /* MAX_SHARED_MEMORY_PER_BLOCK_OPTIN */
         case 98: *pi = 1; break;      /* CAN_FLUSH_REMOTE_WRITES */
         case 99: *pi = 1; break;      /* HOST_REGISTER_SUPPORTED */
         case 100: *pi = 49152; break; /* MAX_SHARED_MEMORY_PER_BLOCK_STATIC */
         case 101: *pi = 0; break;     /* DIRECT_MANAGED_MEM_ACCESS_FROM_HOST */
         case 102: *pi = 1; break;     /* VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED */
-        case 106: *pi = 16; break;    /* MAX_BLOCKS_PER_MULTIPROCESSOR */
-        case 108: *pi = 3145728; break;  /* MAX_PERSISTING_L2_CACHE_SIZE */
+        case 106: *pi = g_devs[dev].max_blocks_per_sm; break; /* MAX_BLOCKS_PER_MULTIPROCESSOR */
+        case 108: *pi = g_devs[dev].l2_bytes / 2; break;  /* MAX_PERSISTING_L2_CACHE_SIZE */
         case 109: *pi = 134217728; break;/* MAX_ACCESS_POLICY_WINDOW_SIZE */
         case 111: *pi = 1024; break;     /* RESERVED_SHARED_MEMORY_PER_BLOCK */
         case 113: *pi = 1; break;        /* READ_ONLY_HOST_REGISTER_SUPPORTED */
@@ -1145,14 +1239,56 @@ DLLEXPORT CUresult cuMemcpyDtoD_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice,
 }
 static int g_capturing = 0;
 static void gcl_capture_push_aux(uint8_t kind, uint8_t uc, uint64_t dst, uint64_t src, size_t len, int dev);
+static CUresult gcl_queue_d2d_batch(int dev, uint64_t sVa, uint64_t dVa, size_t ByteCount) {
+    gcl_drv_dev *dc = &g_devs[dev];
+    if (dc->nbatch >= GCL_MAX_BATCH) {
+        CUresult r = flush_dev_batch(dev);
+        if (r != CUDA_SUCCESS) return r;
+    }
+    GCL6_LAUNCH_EX *ex = &dc->batch[dc->nbatch++];
+    uint64_t nVec = ByteCount / 16ULL;
+    uint32_t blocks = (uint32_t)((nVec + 255ULL) / 256ULL);
+    uint32_t n32 = (uint32_t)nVec;
+    if (blocks > 4096U) blocks = 4096U;
+    if (blocks == 0U) blocks = 1U;
+    memset(ex, 0, sizeof(*ex));
+    ex->magic = GCL6_MAGIC;
+    ex->grid[0] = blocks; ex->grid[1] = 1U; ex->grid[2] = 1U;
+    ex->block[0] = 256U; ex->block[1] = 1U; ex->block[2] = 1U;
+    ex->prog_id = 0xFFFFU;
+    ex->param_bytes = 20U;
+    memcpy(ex->params + 0, &sVa, 8);
+    memcpy(ex->params + 8, &dVa, 8);
+    memcpy(ex->params + 16, &n32, 4);
+    dc->um_dirty = 1;
+    g_any_batch++;
+    return CUDA_SUCCESS;
+}
+
 DLLEXPORT CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr d, const void *s, size_t n, CUstream st) {
     (void)st;
     if (g_capturing) { gcl_capture_push_aux(3, 0, (uint64_t)d, (uint64_t)(uintptr_t)s, n, g_cur_dev); return CUDA_SUCCESS; }
+    if (n >= 16 && (((uint64_t)d | (uintptr_t)s | n) & 15) == 0 && (n / 16ULL) <= 0xFFFFFFFFULL) {
+        uint64_t off = 0;
+        gcl_drv_buf *b = find_buf_cur_first(d, &off);
+        if (b) {
+            uint64_t uva = find_uva_va(s, n, b->dev);
+            if (uva) return gcl_queue_d2d_batch(b->dev, uva, (uint64_t)d, n);
+        }
+    }
     return cuMemcpyHtoD_v2(d, s, n);
 }
 DLLEXPORT CUresult cuMemcpyDtoHAsync_v2(void *d, CUdeviceptr s, size_t n, CUstream st) {
     (void)st;
     if (g_capturing) { gcl_capture_push_aux(2, 0, (uint64_t)(uintptr_t)d, (uint64_t)s, n, g_cur_dev); return CUDA_SUCCESS; }
+    if (n >= 16 && (((uintptr_t)d | (uint64_t)s | n) & 15) == 0 && (n / 16ULL) <= 0xFFFFFFFFULL) {
+        uint64_t off = 0;
+        gcl_drv_buf *b = find_buf_cur_first(s, &off);
+        if (b) {
+            uint64_t uva = find_uva_va(d, n, b->dev);
+            if (uva) return gcl_queue_d2d_batch(b->dev, (uint64_t)s, uva, n);
+        }
+    }
     return cuMemcpyDtoH_v2(d, s, n);
 }
 DLLEXPORT CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st) {

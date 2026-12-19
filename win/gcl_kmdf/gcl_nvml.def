@@ -25,6 +25,24 @@ EXPORTS
     nvmlDeviceGetTemperature
     nvmlDeviceGetPowerUsage
     nvmlDeviceGetClockInfo
+    nvmlDeviceGetMaxClockInfo
+    nvmlDeviceGetApplicationsClock
+    nvmlDeviceGetDefaultApplicationsClock
+    nvmlDeviceGetPowerManagementLimit
+    nvmlDeviceGetPowerManagementDefaultLimit
+    nvmlDeviceGetEnforcedPowerLimit
+    nvmlDeviceGetPowerManagementLimitConstraints
+    nvmlDeviceGetPerformanceState
+    nvmlDeviceGetCurrentClocksThrottleReasons
+    nvmlDeviceGetCurrentClocksEventReasons
+    nvmlDeviceGetFanSpeed
+    nvmlDeviceGetFanSpeed_v2
+    nvmlDeviceGetNumFans
+    nvmlDeviceGetGpcClkVfOffset
+    nvmlDeviceGetMemClkVfOffset
+    nvmlDeviceGetIndex
+    nvmlDeviceGetPciInfo
+    nvmlDeviceGetPciInfo_v2
     nvmlDeviceGetTotalEnergyConsumption
     nvmlDeviceGetUtilizationRates
     nvmlSystemGetDriverVersion

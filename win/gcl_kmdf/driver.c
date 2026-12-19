@@ -1080,7 +1080,50 @@ VOID Gcl6EvtIoDeviceControl(
                         rep[6] = (ULONGLONG)ext->Bar1Len;
                         rep[7] = (ULONGLONG)ext->Hw.PciBdf;
                     } else if (hdr[1] == GCL6_OP_READ_BOOT0) {
-                        rep[2] = ext->Bar0 ? (ULONGLONG)READ_REGISTER_ULONG((volatile ULONG *)ext->Bar0) : 0ULL;
+                        UINT32 boot0 = ext->Bar0 ? READ_REGISTER_ULONG((volatile ULONG *)ext->Bar0) : 0U;
+                        UINT32 smCount = 0U, busBits = 0U;
+                        ULONGLONG l2Bytes = 0ULL;
+                        UINT32 activeGpcs = 0U, activeTpcs = 0U, activeFbps = 0U, activeLtcs = 0U;
+                        if (ext->Bar0 && ext->Bar0Len >= 0x100000U) {
+                            UINT32 chip = (boot0 >> 20) & 0x1FFU;
+                            UINT32 fuseBase = (chip >= 0x170U && ext->Bar0Len >= 0x830000U) ? 0x820c00U : 0x021c00U;
+                            UINT32 numGpcs = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ext->Bar0 + 0x022430U)) & 0x1FU;
+                            UINT32 tpcPerGpc = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ext->Bar0 + 0x022434U)) & 0x1FU;
+                            UINT32 numFbps = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ext->Bar0 + 0x022438U)) & 0x1FU;
+                            UINT32 ltcPerFbp = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ext->Bar0 + 0x022450U)) & 0x1FU;
+                            UINT32 gpcDis = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ext->Bar0 + fuseBase + 0x1cU));
+                            UINT32 fbpDis = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ext->Bar0 + fuseBase + 0x14U));
+                            UINT32 smPerTpc = (chip >= 0x160U) ? 2U : 1U;
+                            UINT32 g;
+                            if (numGpcs > 0U && numGpcs <= 16U && tpcPerGpc > 0U && tpcPerGpc <= 16U) {
+                                for (g = 0; g < numGpcs; g++) {
+                                    UINT32 tpcDis, t;
+                                    if (gpcDis & (1U << g)) continue;
+                                    activeGpcs++;
+                                    tpcDis = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ext->Bar0 + fuseBase + 0x38U + g * 4U));
+                                    for (t = 0; t < tpcPerGpc; t++) {
+                                        if (!(tpcDis & (1U << t))) activeTpcs++;
+                                    }
+                                }
+                                smCount = activeTpcs * smPerTpc;
+                            }
+                            if (numFbps > 0U && numFbps <= 16U) {
+                                for (g = 0; g < numFbps; g++) {
+                                    if (!(fbpDis & (1U << g))) activeFbps++;
+                                }
+                                busBits = activeFbps * 64U;
+                                if (ltcPerFbp == 0U || ltcPerFbp > 8U) ltcPerFbp = 2U;
+                                activeLtcs = activeFbps * ltcPerFbp;
+                                l2Bytes = (ULONGLONG)activeLtcs * ((chip >= 0x190U) ? (4ULL * 1024ULL * 1024ULL) : (512ULL * 1024ULL));
+                            }
+                        }
+                        rep[2] = (ULONGLONG)boot0;
+                        rep[3] = (ULONGLONG)ext->Hw.BoardId;
+                        rep[4] = (ULONGLONG)smCount;
+                        rep[5] = l2Bytes;
+                        rep[6] = (ULONGLONG)busBits;
+                        rep[7] = (ULONGLONG)activeGpcs | ((ULONGLONG)activeTpcs << 16) |
+                                 ((ULONGLONG)activeFbps << 32) | ((ULONGLONG)activeLtcs << 48);
                     } else if (hdr[1] == GCL6_OP_HW_BOOT) {
                         NTSTATUS bst = GclHwWaitReady(&ext->Hw, 25000U);
                         rep[2] = ext->Hw.HwReady ? 1ULL : 0ULL;

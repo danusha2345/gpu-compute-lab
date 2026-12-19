@@ -8,11 +8,28 @@ static HMODULE g_gcl_nvcuda = NULL;
 static HMODULE g_gcl_nvenc  = NULL;
 static HMODULE g_gcl_nvcuvid = NULL;
 static HMODULE g_gcl_nvml   = NULL;
-static const wchar_t *GCL_NVCUDA_PATH  = L"E:\\gpu-compute-lab\\win\\gcl_kmdf\\nvcuda.dll";
-static const wchar_t *GCL_NVENC_PATH   = L"E:\\gpu-compute-lab\\win\\gcl_kmdf\\nvEncodeAPI64.dll";
-static const wchar_t *GCL_NVCUVID_PATH = L"E:\\gpu-compute-lab\\win\\gcl_kmdf\\nvcuvid.dll";
-static const wchar_t *GCL_NVML_PATH    = L"E:\\gpu-compute-lab\\win\\gcl_kmdf\\nvml.dll";
+static wchar_t g_self_path[MAX_PATH] = L"";
+static wchar_t g_path_nvcuda[MAX_PATH] = L"";
+static wchar_t g_path_nvenc[MAX_PATH] = L"";
+static wchar_t g_path_nvcuvid[MAX_PATH] = L"";
+static wchar_t g_path_nvml[MAX_PATH] = L"";
+static CRITICAL_SECTION g_hook_cs;
+static int g_cs_ready = 0;
 static __declspec(thread) int g_in_hook = 0;
+
+static void init_self_paths(HINSTANCE hinst) {
+    DWORD n = GetModuleFileNameW(hinst, g_self_path, MAX_PATH);
+    if (!n || n >= MAX_PATH) return;
+    wchar_t dir[MAX_PATH];
+    wcsncpy(dir, g_self_path, MAX_PATH - 1);
+    dir[MAX_PATH - 1] = 0;
+    wchar_t *sep = wcsrchr(dir, L'\\');
+    if (sep) sep[1] = 0;
+    _snwprintf(g_path_nvcuda,  MAX_PATH, L"%snvcuda.dll", dir);
+    _snwprintf(g_path_nvenc,   MAX_PATH, L"%snvEncodeAPI64.dll", dir);
+    _snwprintf(g_path_nvcuvid, MAX_PATH, L"%snvcuvid.dll", dir);
+    _snwprintf(g_path_nvml,    MAX_PATH, L"%snvml.dll", dir);
+}
 
 static int match_dll_w(const wchar_t *s, const wchar_t *a, const wchar_t *b) {
     if (!s) return 0;
@@ -63,11 +80,15 @@ static void restore_12(void *target, const uint8_t *saved) {
 
 static HMODULE WINAPI hook_LLEW(LPCWSTR name, HANDLE h, DWORD f);
 static HMODULE load_redir(HMODULE *slot, const wchar_t *path) {
-    if (!*slot) {
+    if (!*slot && path && path[0]) {
         g_in_hook = 1;
-        restore_12(g_p_llew, g_orig_llew);
-        *slot = ((fn_LLEW)g_p_llew)(path, NULL, 0);
-        patch_12(g_p_llew, hook_LLEW, NULL);
+        if (g_cs_ready) EnterCriticalSection(&g_hook_cs);
+        if (!*slot) {
+            restore_12(g_p_llew, g_orig_llew);
+            *slot = ((fn_LLEW)g_p_llew)(path, NULL, 0);
+            patch_12(g_p_llew, hook_LLEW, NULL);
+        }
+        if (g_cs_ready) LeaveCriticalSection(&g_hook_cs);
         g_in_hook = 0;
     }
     return *slot;
@@ -76,18 +97,20 @@ static HMODULE load_redir(HMODULE *slot, const wchar_t *path) {
 static HMODULE WINAPI hook_LLEW(LPCWSTR name, HANDLE h, DWORD f) {
     if (!g_in_hook) {
         if (match_dll_w(name, L"nvcuda.dll", L"nvcuda"))
-            return load_redir(&g_gcl_nvcuda, GCL_NVCUDA_PATH);
+            return load_redir(&g_gcl_nvcuda, g_path_nvcuda);
         if (match_dll_w(name, L"nvEncodeAPI64.dll", L"nvEncodeAPI64"))
-            return load_redir(&g_gcl_nvenc, GCL_NVENC_PATH);
+            return load_redir(&g_gcl_nvenc, g_path_nvenc);
         if (match_dll_w(name, L"nvcuvid.dll", L"nvcuvid"))
-            return load_redir(&g_gcl_nvcuvid, GCL_NVCUVID_PATH);
+            return load_redir(&g_gcl_nvcuvid, g_path_nvcuvid);
         if (match_dll_w(name, L"nvml.dll", L"nvml"))
-            return load_redir(&g_gcl_nvml, GCL_NVML_PATH);
+            return load_redir(&g_gcl_nvml, g_path_nvml);
     }
     g_in_hook = 1;
+    if (g_cs_ready) EnterCriticalSection(&g_hook_cs);
     restore_12(g_p_llew, g_orig_llew);
     HMODULE r = ((fn_LLEW)g_p_llew)(name, h, f);
     patch_12(g_p_llew, hook_LLEW, NULL);
+    if (g_cs_ready) LeaveCriticalSection(&g_hook_cs);
     g_in_hook = 0;
     return r;
 }
@@ -95,18 +118,20 @@ static HMODULE WINAPI hook_LLEW(LPCWSTR name, HANDLE h, DWORD f) {
 static HMODULE WINAPI hook_LLEA(LPCSTR name, HANDLE h, DWORD f) {
     if (!g_in_hook) {
         if (match_dll_a(name, "nvcuda.dll", "nvcuda"))
-            return load_redir(&g_gcl_nvcuda, GCL_NVCUDA_PATH);
+            return load_redir(&g_gcl_nvcuda, g_path_nvcuda);
         if (match_dll_a(name, "nvEncodeAPI64.dll", "nvEncodeAPI64"))
-            return load_redir(&g_gcl_nvenc, GCL_NVENC_PATH);
+            return load_redir(&g_gcl_nvenc, g_path_nvenc);
         if (match_dll_a(name, "nvcuvid.dll", "nvcuvid"))
-            return load_redir(&g_gcl_nvcuvid, GCL_NVCUVID_PATH);
+            return load_redir(&g_gcl_nvcuvid, g_path_nvcuvid);
         if (match_dll_a(name, "nvml.dll", "nvml"))
-            return load_redir(&g_gcl_nvml, GCL_NVML_PATH);
+            return load_redir(&g_gcl_nvml, g_path_nvml);
     }
     g_in_hook = 1;
+    if (g_cs_ready) EnterCriticalSection(&g_hook_cs);
     restore_12(g_p_llea, g_orig_llea);
     HMODULE r = ((fn_LLEA)g_p_llea)(name, h, f);
     patch_12(g_p_llea, hook_LLEA, NULL);
+    if (g_cs_ready) LeaveCriticalSection(&g_hook_cs);
     g_in_hook = 0;
     return r;
 }
@@ -115,11 +140,11 @@ typedef BOOL (WINAPI *fn_CPW)(LPCWSTR, LPWSTR, LPSECURITY_ATTRIBUTES, LPSECURITY
 static uint8_t g_orig_cpw[12];
 static void *g_p_cpw = NULL;
 static void inject_redir(HANDLE hProc) {
-    const char *dll = "E:\\gpu-compute-lab\\win\\gcl_kmdf\\gcl_redirect.dll";
-    size_t dlen = strlen(dll) + 1;
-    void *rem = VirtualAllocEx(hProc, NULL, dlen, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (rem && WriteProcessMemory(hProc, rem, dll, dlen, NULL)) {
-        LPTHREAD_START_ROUTINE ll = (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleA("kernel32.dll"), "LoadLibraryA");
+    if (!g_self_path[0]) return;
+    size_t dbytes = (wcslen(g_self_path) + 1) * sizeof(wchar_t);
+    void *rem = VirtualAllocEx(hProc, NULL, dbytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (rem && WriteProcessMemory(hProc, rem, g_self_path, dbytes, NULL)) {
+        LPTHREAD_START_ROUTINE ll = (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleA("kernel32.dll"), "LoadLibraryW");
         HANDLE th = CreateRemoteThread(hProc, NULL, 0, ll, rem, 0, NULL);
         if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
     }
@@ -127,9 +152,11 @@ static void inject_redir(HANDLE hProc) {
 static BOOL WINAPI hook_CPW(LPCWSTR app, LPWSTR cmd, LPSECURITY_ATTRIBUTES pa, LPSECURITY_ATTRIBUTES ta,
                             BOOL inh, DWORD flags, LPVOID env, LPCWSTR cwd, LPSTARTUPINFOW si, LPPROCESS_INFORMATION pi) {
     int orig_susp = (flags & CREATE_SUSPENDED) != 0;
+    if (g_cs_ready) EnterCriticalSection(&g_hook_cs);
     restore_12(g_p_cpw, g_orig_cpw);
     BOOL ok = ((fn_CPW)g_p_cpw)(app, cmd, pa, ta, inh, flags | CREATE_SUSPENDED, env, cwd, si, pi);
     patch_12(g_p_cpw, hook_CPW, NULL);
+    if (g_cs_ready) LeaveCriticalSection(&g_hook_cs);
     if (ok && pi && pi->hProcess) {
         inject_redir(pi->hProcess);
         if (!orig_susp && pi->hThread) ResumeThread(pi->hThread);
@@ -170,8 +197,11 @@ static FARPROC WINAPI hook_GPA(HMODULE hm, LPCSTR name) {
 }
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
-    (void)hinst; (void)reserved;
+    (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
+        InitializeCriticalSection(&g_hook_cs);
+        g_cs_ready = 1;
+        init_self_paths(hinst);
         int log = getenv("GCL6_NVCUDA_LOG") ? 1 : 0;
         if (log) AddVectoredExceptionHandler(1, gcl_veh);
         HMODULE kb = GetModuleHandleA("kernelbase.dll");

@@ -581,8 +581,7 @@ VOID Gcl6EvtIoDeviceControl(
                 umState[2] = 0U;
                 umState[3] = ext->Hw.LastWindow;
                 umState[4] = (ext->Hw.TlbDirty ? 1U : 0U) |
-                             (ext->Hw.DataDirty ? 2U : 0U) |
-                             (ext->Hw.LocalMemVa != 0ULL ? 4U : 0U);
+                             (ext->Hw.DataDirty ? 2U : 0U);
                 umState[5] = ext->Hw.NextBank & 1U;
                 umState[6] = ext->Hw.BankTag[0];
                 umState[7] = ext->Hw.BankTag[1];
@@ -590,6 +589,10 @@ VOID Gcl6EvtIoDeviceControl(
                 umState[9] = ext->Hw.Cb3Bytes;
                 umState[10] = ext->Hw.Cb4Bytes;
                 umState[11] = (ext->Hw.CeReady && !ext->Hw.CeDisabled) ? 1U : 0U;
+                umState[12] = (ULONG)ext->Hw.LocalMemVa;
+                umState[13] = (ULONG)(ext->Hw.LocalMemVa >> 32);
+                umState[14] = (ULONG)ext->Hw.LocalMemPerTpc;
+                umState[15] = (ULONG)(ext->Hw.LocalMemPerTpc >> 32);
                 ext->UmMapped = TRUE;
                 ext->UmOwner = WdfRequestGetFileObject(Request);
                 RtlZeroMemory(um, sizeof(*um));

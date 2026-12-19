@@ -2088,7 +2088,8 @@ BOOLEAN GclHwArenaAlloc(
             ULONGLONG baseVa = GCL_CODE_ARENA_VA_BASE + (ULONGLONG)c * GCL_CODE_ARENA_CHUNK_BYTES;
             if (Hw->CodeArenaVidPa && Hw->HwReady && Hw->CodeArenaBuf[0].Cpu && Hw->CodeArenaStagePt.Cpu) {
                 PUCHAR dst = Hw->CodeArenaBuf[0].Cpu;
-                NTSTATUS cst;
+                NTSTATUS cst = GclHwEnsureCopyCode(Hw);
+                if (!NT_SUCCESS(cst)) return FALSE;
                 RtlCopyMemory(dst, Code, TextLen);
                 if (textAligned > TextLen) {
                     RtlZeroMemory(dst + TextLen, textAligned - TextLen);
@@ -2163,6 +2164,9 @@ NTSTATUS GclHwGraphBuild(
 
     *OutHandle = 0U;
     if (!Hw->HwReady || !Hw->GraphArenaVidPa || !stage || !Hw->CodeArenaStagePt.Cpu) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (!NT_SUCCESS(GclHwEnsureCopyCode(Hw))) {
         return STATUS_NOT_SUPPORTED;
     }
     if (!Items || !Metas || Count < 2U || Count > 2048U) {
@@ -2423,7 +2427,8 @@ NTSTATUS GclHwSetConstBuf(
     if (!Data || Bytes == 0U || Bytes > maxBytes) return STATUS_INVALID_PARAMETER;
     if (Hw->CodeArenaVidPa && Hw->HwReady && Hw->CodeArenaBuf[0].Cpu && Hw->CodeArenaStagePt.Cpu) {
         PUCHAR dst = Hw->CodeArenaBuf[0].Cpu;
-        NTSTATUS cst;
+        NTSTATUS cst = GclHwEnsureCopyCode(Hw);
+        if (!NT_SUCCESS(cst)) return cst;
         RtlZeroMemory(dst, maxBytes);
         RtlCopyMemory(dst, Data, Bytes);
         KeMemoryBarrier();

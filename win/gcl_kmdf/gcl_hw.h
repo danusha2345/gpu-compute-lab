@@ -76,6 +76,7 @@
 #define GCL_CODE_ARENA_CHUNKS 16U
 #define GCL_CODE_ARENA_CHUNK_BYTES (2U * 1024U * 1024U) /* 2 MiB per chunk = 32 MiB total */
 #define GCL_CODE_ARENA_VA_BASE (GCL_CTRL_EXT_VA_BASE + 0x600000ULL) /* PDE0[3..18] */
+#define GCL_CODE_ARENA_STAGE_VA (GCL_CTRL_EXT_VA_BASE + 0x2600000ULL) /* PDE0[19] sysmem staging -> VRAM copy */
 #define GCL_MAX_VA_SPANS 8192U
 #define GCL_MAX_VRAM_SPANS 8192U
 
@@ -195,6 +196,8 @@ typedef struct _GCL_HW_CTX {
     GCL_DMA_BUF CtrlExtPts[3]; /* PT[0..1]: 4 MiB code, PT[2]: 64 KiB CB2 + 64 KiB CB3 + 64 KiB CB4 */
     GCL_DMA_BUF CodeArenaBuf[GCL_CODE_ARENA_CHUNKS];
     GCL_DMA_BUF CodeArenaPts[GCL_CODE_ARENA_CHUNKS];
+    GCL_DMA_BUF CodeArenaStagePt;
+    ULONGLONG CodeArenaVidPa;
     ULONG CodeArenaChunk;
     ULONG CodeArenaOff;
     ULONG Cb3Bytes;              /* CB3 (.nv.constant3) */
@@ -375,6 +378,11 @@ BOOLEAN GclHwArenaAlloc(
     _Out_ ULONGLONG *OutCodeVa,
     _Out_ ULONGLONG *OutCb2Va);
 VOID GclHwArenaReset(_Inout_ GCL_HW_CTX *Hw);
+NTSTATUS GclHwSetConstBuf(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONG Slot,
+    _In_reads_bytes_(Bytes) const VOID *Data,
+    _In_ ULONG Bytes);
 NTSTATUS GclHwSubmitBatchMeta(
     _Inout_ GCL_HW_CTX *Hw,
     _In_reads_(Count) const GCL6_LAUNCH_EX *Items,

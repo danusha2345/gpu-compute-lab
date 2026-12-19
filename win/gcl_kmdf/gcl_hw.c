@@ -320,12 +320,48 @@ static int GclInstallUserVaspace(_In_ GCL_HW_CTX *Hw)
     /* Initialize GDDR6X VRAM physical free-list dynamically from GPU bounds & WPR2 top */
     RtlZeroMemory(Hw->VramSpans, sizeof(Hw->VramSpans));
     Hw->VramReady = FALSE;
+    Hw->CodeArenaVidPa = 0ULL;
     if (Hw->First > (256ULL << 20)) {
         ULONGLONG align2m = (2ULL << 20);
         ULONGLONG base = (256ULL << 20);
         ULONGLONG grEnd = (Hw->GrPa + Hw->GrBytes + (64ULL << 20) + (align2m - 1ULL)) & ~(align2m - 1ULL);
         ULONGLONG limit = (Hw->First & ~(align2m - 1ULL)) - (64ULL << 20);
+        const ULONGLONG arenaBytes = (ULONGLONG)GCL_CODE_ARENA_CHUNKS * (ULONGLONG)GCL_CODE_ARENA_CHUNK_BYTES;
+        const ULONGLONG cbConstBytes = (2ULL << 20); /* 2 MiB VRAM chunk for CB3 + CB4 */
         if (grEnd > base && grEnd < limit) base = grEnd;
+        if (limit > base + arenaBytes + cbConstBytes + (16ULL << 20) && Hw->CtrlExtPde0.Cpu && Hw->CodeArenaStagePt.Cpu && Hw->CodeArenaBuf[0].Pa) {
+            u64 *epde0 = (u64 *)Hw->CtrlExtPde0.Cpu;
+            u64 *spt = (u64 *)Hw->CodeArenaStagePt.Cpu;
+            u64 cbVidPa;
+            ULONG ci, cp;
+            Hw->CodeArenaVidPa = base;
+            base += arenaBytes;
+            cbVidPa = base;
+            base += cbConstBytes;
+            epde0[19U * 2U + 1U] = GclMakePdeSys(Hw->CodeArenaStagePt.Pa);
+            for (cp = 0; cp < 512U; cp++) {
+                spt[cp] = GclMakePteSys(Hw->CodeArenaBuf[0].Pa + (u64)cp * GCL_PG);
+            }
+            for (ci = 0; ci < GCL_CODE_ARENA_CHUNKS; ci++) {
+                if (Hw->CodeArenaPts[ci].Cpu) {
+                    u64 *apt = (u64 *)Hw->CodeArenaPts[ci].Cpu;
+                    u64 chunkPa = Hw->CodeArenaVidPa + (u64)ci * (u64)GCL_CODE_ARENA_CHUNK_BYTES;
+                    epde0[(3U + ci) * 2U + 1U] = GclMakePdeSys(Hw->CodeArenaPts[ci].Pa);
+                    for (cp = 0; cp < 512U; cp++) {
+                        apt[cp] = GclMakePteVid(chunkPa + (u64)cp * GCL_PG);
+                    }
+                }
+            }
+            if (Hw->CtrlExtPts[2].Cpu) {
+                u64 *ept2 = (u64 *)Hw->CtrlExtPts[2].Cpu;
+                for (cp = 0; cp < GCL_CB3_PAGES; cp++) {
+                    ept2[16U + cp] = GclMakePteVid(cbVidPa + (u64)cp * GCL_PG);
+                }
+                for (cp = 0; cp < GCL_CB4_PAGES; cp++) {
+                    ept2[32U + cp] = GclMakePteVid(cbVidPa + (u64)(GCL_CB3_MAX_BYTES) + (u64)cp * GCL_PG);
+                }
+            }
+        }
         if (limit > base + (16ULL << 20)) {
             Hw->VramFreeBase = base;
             Hw->VramFreeLimit = limit;
@@ -1027,6 +1063,7 @@ static VOID GclHwWorkerThread(_In_ PVOID Context)
         if (!GclAllocDma(Hw, GCL_CODE_ARENA_CHUNK_BYTES, &Hw->CodeArenaBuf[i])) break;
         if (!GclAllocDma(Hw, GCL_PG, &Hw->CodeArenaPts[i])) { GclFreeDma(&Hw->CodeArenaBuf[i]); break; }
     }
+    if (!GclAllocDma(Hw, GCL_PG, &Hw->CodeArenaStagePt)) goto fail;
     if (!GclAllocDma(Hw, (SIZE_T)GCL_BATCH_SLOTS * GCL_PG, &Hw->KernelQmdBuf)) goto fail;
     if (!GclAllocDma(Hw, (SIZE_T)GCL_BATCH_SLOTS * GCL_PG, &Hw->KernelPushBuf)) goto fail;
     if (!GclAllocDma(Hw, GCL_PG, &Hw->KernelSemBuf)) goto fail;
@@ -1708,6 +1745,47 @@ NTSTATUS GclHwCopyVram(
         return STATUS_INVALID_PARAMETER;
     }
 
+    /* Fast zero-MDL / zero-TLB-invalidate path for small copies (<= 64 KiB) via permanently mapped
+     * PDE0[19] (GCL_CODE_ARENA_STAGE_VA -> Hw->CodeArenaBuf[0]). Eliminates ~1 ms MDL + double-TLB stall! */
+    if (Bytes <= (64ULL * 1024ULL) && Hw->CodeArenaVidPa && Hw->CodeArenaBuf[0].Cpu && Hw->CodeArenaStagePt.Cpu) {
+        ULONGLONG vecBytes = Bytes & ~15ULL;
+        if (vecBytes == 0ULL) return STATUS_INVALID_PARAMETER;
+        {
+            GCL6_LAUNCH_EX copyEx;
+            ULONGLONG nVec = vecBytes / 16ULL;
+            ULONG blocks = (ULONG)((nVec + 255ULL) / 256ULL);
+            ULONGLONG srcVa = IsWrite ? GCL_CODE_ARENA_STAGE_VA : (GpuVa + Offset);
+            ULONGLONG dstVa = IsWrite ? (GpuVa + Offset) : GCL_CODE_ARENA_STAGE_VA;
+            UINT32 n32 = (UINT32)nVec;
+            if (blocks == 0U) blocks = 1U;
+            if (blocks > 4096U) blocks = 4096U;
+            if (IsWrite) {
+                RtlCopyMemory(Hw->CodeArenaBuf[0].Cpu, UserBuf, (SIZE_T)vecBytes);
+                KeMemoryBarrier();
+            }
+            RtlZeroMemory(&copyEx, sizeof(copyEx));
+            copyEx.magic = GCL6_MAGIC;
+            copyEx.grid[0] = blocks; copyEx.grid[1] = 1U; copyEx.grid[2] = 1U;
+            copyEx.block[0] = 256U; copyEx.block[1] = 1U; copyEx.block[2] = 1U;
+            copyEx.regs = GCL_COPY_U4_REGS;
+            copyEx.param_bytes = 20U;
+            RtlCopyMemory(copyEx.params + 0, &srcVa, 8);
+            RtlCopyMemory(copyEx.params + 8, &dstVa, 8);
+            RtlCopyMemory(copyEx.params + 16, &n32, 4);
+            Hw->DataDirty = TRUE;
+            KeMemoryBarrier();
+            st = GclHwSubmitBatch(Hw, &copyEx, 1U, g_GclCopyU4Sass, GCL_COPY_U4_BYTES, NULL, 0U);
+            if (!NT_SUCCESS(st)) return st;
+            if (!IsWrite) {
+                KeMemoryBarrier();
+                RtlCopyMemory(UserBuf, Hw->CodeArenaBuf[0].Cpu, (SIZE_T)vecBytes);
+            } else {
+                Hw->DataDirty = TRUE;
+            }
+            return STATUS_SUCCESS;
+        }
+    }
+
     /* Zero-copy MDL -> PT[1..8] -> gcl_copy_u4_k GPU DMA straight to/from GDDR6X VRAM!
      * Eliminates the ~4 GB/s CPU RtlCopyMemory bottleneck and runs at PCIe Gen4 line rate (~20-25 GB/s). */
     while (done < Bytes) {
@@ -1763,7 +1841,6 @@ NTSTATUS GclHwCopyVram(
             }
             Hw->DataDirty = TRUE;
             KeMemoryBarrier();
-            GclTlbInvalidate(Hw);
             ExReleaseFastMutex(&Hw->SubmitLock);
             half ^= 1U;
             t2 = KeQueryPerformanceCounter(NULL);
@@ -1926,10 +2003,34 @@ BOOLEAN GclHwArenaAlloc(
     if (!Code || TextLen == 0 || need > GCL_CODE_ARENA_CHUNK_BYTES) return FALSE;
     while (Hw->CodeArenaChunk < GCL_CODE_ARENA_CHUNKS) {
         ULONG c = Hw->CodeArenaChunk;
-        if (!Hw->CodeArenaBuf[c].Cpu || !Hw->CodeArenaPts[c].Cpu) return FALSE;
+        if (!Hw->CodeArenaPts[c].Cpu) return FALSE;
         if (Hw->CodeArenaOff + need <= GCL_CODE_ARENA_CHUNK_BYTES) {
             ULONG off = Hw->CodeArenaOff;
             ULONGLONG baseVa = GCL_CODE_ARENA_VA_BASE + (ULONGLONG)c * GCL_CODE_ARENA_CHUNK_BYTES;
+            if (Hw->CodeArenaVidPa && Hw->HwReady && Hw->CodeArenaBuf[0].Cpu && Hw->CodeArenaStagePt.Cpu) {
+                PUCHAR dst = Hw->CodeArenaBuf[0].Cpu;
+                NTSTATUS cst;
+                RtlCopyMemory(dst, Code, TextLen);
+                if (textAligned > TextLen) {
+                    RtlZeroMemory(dst + TextLen, textAligned - TextLen);
+                }
+                if (C2Len > 0) {
+                    RtlCopyMemory(dst + textAligned, Code + TextLen, C2Len);
+                    if (c2Aligned > C2Len) {
+                        RtlZeroMemory(dst + textAligned + C2Len, c2Aligned - C2Len);
+                    }
+                }
+                KeMemoryBarrier();
+                cst = GclHwCopyD2D(Hw, GCL_CODE_ARENA_STAGE_VA, baseVa + off, need);
+                if (!NT_SUCCESS(cst)) return FALSE;
+                *OutCodeVa = baseVa + off;
+                if (C2Len > 0) *OutCb2Va = baseVa + off + textAligned;
+                Hw->CodeArenaOff = off + need;
+                Hw->DataDirty = TRUE;
+                KeMemoryBarrier();
+                return TRUE;
+            }
+            if (!Hw->CodeArenaBuf[c].Cpu) return FALSE;
             RtlCopyMemory(Hw->CodeArenaBuf[c].Cpu + off, Code, TextLen);
             if (textAligned > TextLen) {
                 RtlZeroMemory(Hw->CodeArenaBuf[c].Cpu + off + TextLen, textAligned - TextLen);
@@ -1958,6 +2059,37 @@ VOID GclHwArenaReset(_Inout_ GCL_HW_CTX *Hw)
     Hw->CodeArenaChunk = 0U;
     Hw->CodeArenaOff = 0U;
     Hw->DataDirty = TRUE;
+}
+
+NTSTATUS GclHwSetConstBuf(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONG Slot,
+    _In_reads_bytes_(Bytes) const VOID *Data,
+    _In_ ULONG Bytes)
+{
+    ULONG maxBytes = (Slot == 3U) ? GCL_CB3_MAX_BYTES : GCL_CB4_MAX_BYTES;
+    ULONGLONG dstVa = (Slot == 3U) ? GCL_CB3_EXT_VA : GCL_CB4_EXT_VA;
+    PUCHAR sysCpu = (Slot == 3U) ? Hw->KernelCb3Buf.Cpu : Hw->KernelCb4Buf.Cpu;
+    if (!Data || Bytes == 0U || Bytes > maxBytes) return STATUS_INVALID_PARAMETER;
+    if (Hw->CodeArenaVidPa && Hw->HwReady && Hw->CodeArenaBuf[0].Cpu && Hw->CodeArenaStagePt.Cpu) {
+        PUCHAR dst = Hw->CodeArenaBuf[0].Cpu;
+        NTSTATUS cst;
+        RtlZeroMemory(dst, maxBytes);
+        RtlCopyMemory(dst, Data, Bytes);
+        KeMemoryBarrier();
+        cst = GclHwCopyD2D(Hw, GCL_CODE_ARENA_STAGE_VA, dstVa, maxBytes);
+        if (!NT_SUCCESS(cst)) return cst;
+    } else if (sysCpu) {
+        RtlZeroMemory(sysCpu, maxBytes);
+        RtlCopyMemory(sysCpu, Data, Bytes);
+    } else {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    if (Slot == 3U) Hw->Cb3Bytes = Bytes;
+    else Hw->Cb4Bytes = Bytes;
+    Hw->DataDirty = TRUE;
+    KeMemoryBarrier();
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS GclHwSubmitBatchMeta(
@@ -2141,6 +2273,7 @@ VOID GclHwStop(_Inout_ GCL_HW_CTX *Hw)
         GclFreeDma(&Hw->CodeArenaBuf[i]);
         GclFreeDma(&Hw->CodeArenaPts[i]);
     }
+    GclFreeDma(&Hw->CodeArenaStagePt);
     GclFreeDma(&Hw->CtrlExtPts[2]);
     GclFreeDma(&Hw->KernelQmdBuf);
     GclFreeDma(&Hw->KernelPushBuf);

@@ -762,13 +762,8 @@ VOID Gcl6EvtIoDeviceControl(
                             ProbeForRead((PVOID)(ULONG_PTR)req->put_ptr, req->put_bytes, 1);
                             RtlCopyMemory(ext->Cb3, (PVOID)(ULONG_PTR)req->put_ptr, req->put_bytes);
                             ext->HasCb3 = TRUE;
-                            if (ext->Hw.KernelCb3Buf.Cpu) {
-                                RtlZeroMemory(ext->Hw.KernelCb3Buf.Cpu, GCL_CB3_MAX_BYTES);
-                                RtlCopyMemory(ext->Hw.KernelCb3Buf.Cpu, ext->Cb3, req->put_bytes);
-                                ext->Hw.Cb3Bytes = req->put_bytes;
-                                ext->Hw.DataDirty = TRUE;
-                            }
-                            rep[2] = req->put_bytes;
+                            status = GclHwSetConstBuf(&ext->Hw, 3U, ext->Cb3, req->put_bytes);
+                            rep[2] = NT_SUCCESS(status) ? req->put_bytes : 0ULL;
                         } __except (EXCEPTION_EXECUTE_HANDLER) {
                             status = STATUS_ACCESS_VIOLATION;
                         }
@@ -777,13 +772,8 @@ VOID Gcl6EvtIoDeviceControl(
                             ProbeForRead((PVOID)(ULONG_PTR)req->put_ptr, req->put_bytes, 1);
                             RtlCopyMemory(ext->Cb4, (PVOID)(ULONG_PTR)req->put_ptr, req->put_bytes);
                             ext->HasCb4 = TRUE;
-                            if (ext->Hw.KernelCb4Buf.Cpu) {
-                                RtlZeroMemory(ext->Hw.KernelCb4Buf.Cpu, GCL_CB4_MAX_BYTES);
-                                RtlCopyMemory(ext->Hw.KernelCb4Buf.Cpu, ext->Cb4, req->put_bytes);
-                                ext->Hw.Cb4Bytes = req->put_bytes;
-                                ext->Hw.DataDirty = TRUE;
-                            }
-                            rep[2] = req->put_bytes;
+                            status = GclHwSetConstBuf(&ext->Hw, 4U, ext->Cb4, req->put_bytes);
+                            rep[2] = NT_SUCCESS(status) ? req->put_bytes : 0ULL;
                         } __except (EXCEPTION_EXECUTE_HANDLER) {
                             status = STATUS_ACCESS_VIOLATION;
                         }

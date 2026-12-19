@@ -1730,10 +1730,16 @@ DLLEXPORT CUresult cuStreamDestroy_v2(CUstream hStream) {
     }
     return CUDA_SUCCESS;
 }
+static volatile LONG64 g_gp_last_end = 0;
+static volatile LONG64 g_gp_qcalls = 0;
+static volatile LONG64 g_gp_sync_ms = 0;
+static volatile LONG64 g_gp_h2d_calls = 0;
+static volatile LONG64 g_gp_d2h_calls = 0;
 static CUresult gcl_query_hw_pending(int dev) {
     if (dev < 0 || dev >= g_ndevs) return CUDA_SUCCESS;
     gcl_drv_dev *dc = &g_devs[dev];
     if (!dc->hw_pending) return CUDA_SUCCESS;
+    InterlockedIncrement64(&g_gp_qcalls);
     uint64_t hdr[8] = { GCL6_MAGIC, GCL6_OP_HW_STATUS, 0, 0, 0, 0, 0, 0 }, rep[8] = { 0 };
     GCL6_REQ_PKT pkt = { (uint64_t)(uintptr_t)hdr, 64, 0, (uint64_t)(uintptr_t)rep, 64, 0, 0, 0, 0 };
     DWORD r2 = 0;
@@ -1747,7 +1753,11 @@ DLLEXPORT CUresult cuStreamSynchronize(CUstream hStream) {
     (void)hStream;
     CUresult r = flush_all_batches();
     if (r != CUDA_SUCCESS) return r;
-    if (g_ndevs > 0 && g_devs[g_cur_dev].hw_pending) sync_dev_hw(g_cur_dev);
+    if (g_ndevs > 0 && g_devs[g_cur_dev].hw_pending) {
+        ULONGLONG t0 = GetTickCount64();
+        sync_dev_hw(g_cur_dev);
+        InterlockedAdd64(&g_gp_sync_ms, (LONG64)(GetTickCount64() - t0));
+    }
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuStreamQuery(CUstream hStream) {
@@ -3460,8 +3470,14 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
         gp_kb++;
     }
     if (gprof) {
-        fprintf(stderr, "[gprof] count=%u seg=%u aux=%u k1=%u kb=%u launch_ms=%llu\n",
-                g->count, gp_seg, gp_aux, gp_k1, gp_kb, (unsigned long long)(GetTickCount64() - gp_t0));
+        ULONGLONG now = GetTickCount64();
+        LONG64 prev = InterlockedExchange64(&g_gp_last_end, (LONG64)now);
+        LONG64 qc = InterlockedExchange64(&g_gp_qcalls, 0);
+        LONG64 sm = InterlockedExchange64(&g_gp_sync_ms, 0);
+        fprintf(stderr, "[gprof] count=%u seg=%u aux=%u k1=%u kb=%u launch_ms=%llu gap_ms=%lld q=%lld sync_ms=%lld\n",
+                g->count, gp_seg, gp_aux, gp_k1, gp_kb,
+                (unsigned long long)(now - gp_t0),
+                prev ? ((LONG64)gp_t0 - prev) : 0LL, qc, sm);
         fflush(stderr);
     }
     return CUDA_SUCCESS;

@@ -23,12 +23,23 @@ static int match_dll_w(const wchar_t *s, const wchar_t *a, const wchar_t *b) {
 }
 
 typedef HMODULE (WINAPI *fn_LLEW)(LPCWSTR, HANDLE, DWORD);
+typedef HMODULE (WINAPI *fn_LLEA)(LPCSTR, HANDLE, DWORD);
 typedef FARPROC (WINAPI *fn_GPA)(HMODULE, LPCSTR);
 static uint8_t g_orig_llew[12];
+static uint8_t g_orig_llea[12];
 static uint8_t g_orig_gpa[12];
 static void *g_p_llew = NULL;
+static void *g_p_llea = NULL;
 static void *g_p_gpa = NULL;
 static __declspec(thread) int g_in_gpa = 0;
+
+static int match_dll_a(const char *s, const char *a, const char *b) {
+    if (!s) return 0;
+    const char *base = strrchr(s, '\\');
+    if (!base) base = strrchr(s, '/');
+    base = base ? base + 1 : s;
+    return _stricmp(base, a) == 0 || _stricmp(base, b) == 0;
+}
 
 static void patch_12(void *target, void *detour, uint8_t *saved) {
     DWORD old = 0;
@@ -81,6 +92,25 @@ static HMODULE WINAPI hook_LLEW(LPCWSTR name, HANDLE h, DWORD f) {
     return r;
 }
 
+static HMODULE WINAPI hook_LLEA(LPCSTR name, HANDLE h, DWORD f) {
+    if (!g_in_hook) {
+        if (match_dll_a(name, "nvcuda.dll", "nvcuda"))
+            return load_redir(&g_gcl_nvcuda, GCL_NVCUDA_PATH);
+        if (match_dll_a(name, "nvEncodeAPI64.dll", "nvEncodeAPI64"))
+            return load_redir(&g_gcl_nvenc, GCL_NVENC_PATH);
+        if (match_dll_a(name, "nvcuvid.dll", "nvcuvid"))
+            return load_redir(&g_gcl_nvcuvid, GCL_NVCUVID_PATH);
+        if (match_dll_a(name, "nvml.dll", "nvml"))
+            return load_redir(&g_gcl_nvml, GCL_NVML_PATH);
+    }
+    g_in_hook = 1;
+    restore_12(g_p_llea, g_orig_llea);
+    HMODULE r = ((fn_LLEA)g_p_llea)(name, h, f);
+    patch_12(g_p_llea, hook_LLEA, NULL);
+    g_in_hook = 0;
+    return r;
+}
+
 static LONG CALLBACK gcl_veh(PEXCEPTION_POINTERS ep) {
     if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
     DWORD code = ep->ExceptionRecord->ExceptionCode;
@@ -121,8 +151,10 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
         HMODULE kb = GetModuleHandleA("kernelbase.dll");
         if (!kb) kb = GetModuleHandleA("kernel32.dll");
         g_p_llew = (void *)GetProcAddress(kb, "LoadLibraryExW");
+        g_p_llea = (void *)GetProcAddress(kb, "LoadLibraryExA");
         if (log) g_p_gpa = (void *)GetProcAddress(kb, "GetProcAddress");
         if (g_p_llew) patch_12(g_p_llew, hook_LLEW, g_orig_llew);
+        if (g_p_llea) patch_12(g_p_llea, hook_LLEA, g_orig_llea);
         if (log && g_p_gpa) patch_12(g_p_gpa, hook_GPA, g_orig_gpa);
     }
     return TRUE;

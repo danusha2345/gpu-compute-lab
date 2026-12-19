@@ -781,6 +781,7 @@ DLLEXPORT CUresult cuMemFree_v2(CUdeviceptr dptr) {
     LeaveCriticalSection(&g_cs);
     return CUDA_SUCCESS;
 }
+static uint64_t find_uva_va(const void *p, size_t len, int dev);
 DLLEXPORT CUresult cuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost, size_t ByteCount) {
     if (!ByteCount) return CUDA_SUCCESS;
     uint64_t off = 0;
@@ -788,6 +789,18 @@ DLLEXPORT CUresult cuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost, s
     if (!b) return CUDA_ERROR_INVALID_VALUE;
     if (g_devs[b->dev].nbatch) flush_dev_batch(b->dev);
     g_devs[b->dev].um_dirty = 1;
+    if (ByteCount >= 16 && (((off | (uintptr_t)srcHost | ByteCount) & 15) == 0)) {
+        uint64_t uva = find_uva_va(srcHost, ByteCount, b->dev);
+        if (uva) {
+            GCL6_VRAM_XFER xf = { GCL6_MAGIC, b->id, 6U, off, ByteCount, uva, 0 };
+            DWORD ret = 0;
+            if (DeviceIoControl(g_devs[b->dev].h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL) &&
+                xf.rep == ByteCount) {
+                g_devs[b->dev].hw_pending = 0;
+                return CUDA_SUCCESS;
+            }
+        }
+    }
     __declspec(align(16)) uint8_t pad16[16];
     const void *src = srcHost;
     size_t send = ByteCount;
@@ -874,6 +887,18 @@ DLLEXPORT CUresult cuMemcpyDtoH_v2(void *dstHost, CUdeviceptr srcDevice, size_t 
     gcl_drv_buf *b = find_buf_cur_first(srcDevice, &off);
     if (!b) return CUDA_ERROR_INVALID_VALUE;
     if (g_devs[b->dev].nbatch) flush_dev_batch(b->dev);
+    if (ByteCount >= 16 && (((off | (uintptr_t)dstHost | ByteCount) & 15) == 0)) {
+        uint64_t uva = find_uva_va(dstHost, ByteCount, b->dev);
+        if (uva) {
+            GCL6_VRAM_XFER xf = { GCL6_MAGIC, b->id, 5U, off, ByteCount, uva, 0 };
+            DWORD ret = 0;
+            if (DeviceIoControl(g_devs[b->dev].h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL) &&
+                xf.rep == ByteCount) {
+                g_devs[b->dev].hw_pending = 0;
+                return CUDA_SUCCESS;
+            }
+        }
+    }
     __declspec(align(16)) uint8_t pad16[16];
     void *dst = dstHost;
     size_t send = ByteCount;
@@ -1093,14 +1118,17 @@ DLLEXPORT CUresult cuMemsetD8Async(CUdeviceptr d, unsigned char uc, size_t N, CU
     if (g_capturing) { gcl_capture_push_aux(4, uc, (uint64_t)d, 0, N, g_cur_dev); return CUDA_SUCCESS; }
     return cuMemsetD8_v2(d, uc, N);
 }
+DLLEXPORT CUresult cuMemHostRegister_v2(void *p, size_t bytesize, unsigned int flags);
 DLLEXPORT CUresult cuMemAllocHost_v2(void **pp, size_t bytesize) {
     if (!pp) return CUDA_ERROR_INVALID_VALUE;
     *pp = _aligned_malloc((bytesize ? bytesize : 4096), 4096);
+    if (*pp && bytesize >= 65536 && g_ndevs > 0) {
+        (void)cuMemHostRegister_v2(*pp, bytesize, 0);
+    }
     NLOG("[nvcuda] cuMemAllocHost(%zu) -> %p\n", bytesize, *pp);
     if (bytesize >= 1048576) MLOG("[ms] hostalloc %zu MiB -> %p\n", bytesize >> 20, *pp);
     return *pp ? CUDA_SUCCESS : CUDA_ERROR_OUT_OF_MEMORY;
 }
-DLLEXPORT CUresult cuMemHostRegister_v2(void *p, size_t bytesize, unsigned int flags);
 DLLEXPORT CUresult cuMemHostUnregister(void *p);
 DLLEXPORT CUresult cuMemFreeHost(void *p) {
     cuMemHostUnregister(p);
@@ -2075,18 +2103,36 @@ typedef struct {
 #define GCL_MAX_UVA_PINS 256
 static gcl_uva_pin g_uva[GCL_MAX_UVA_PINS];
 
+static uint64_t find_uva_va(const void *p, size_t len, int dev) {
+    if (!p || !len) return 0;
+    uintptr_t u = (uintptr_t)p;
+    for (int i = 0; i < GCL_MAX_UVA_PINS; i++) {
+        if (g_uva[i].used && g_uva[i].dev == dev) {
+            uintptr_t b = (uintptr_t)g_uva[i].host;
+            if (u >= b && u + len <= b + g_uva[i].len && u + len >= u) {
+                return (uint64_t)(g_uva[i].gpu_va + (u - b));
+            }
+        }
+    }
+    return 0;
+}
+
 DLLEXPORT CUresult cuMemHostRegister_v2(void *p, size_t bytesize, unsigned int flags) {
-    (void)flags;
     if (!p || !bytesize || !g_ndevs) return CUDA_ERROR_INVALID_VALUE;
     uint64_t gpu_va = 0;
+    uint64_t cached = ((flags & 0x08U) != 0 || bytesize >= (512ULL << 20)) ? (1ULL << 63) : 0ULL;
     int dev = g_cur_dev;
     EnterCriticalSection(&g_cs);
+    if (find_uva_va(p, bytesize, dev)) {
+        LeaveCriticalSection(&g_cs);
+        return CUDA_SUCCESS;
+    }
     int slot = -1;
     for (int i = 0; i < GCL_MAX_UVA_PINS; i++) {
         if (!g_uva[i].used) { slot = i; break; }
     }
     if (slot < 0) { LeaveCriticalSection(&g_cs); return CUDA_ERROR_OUT_OF_MEMORY; }
-    int rc = drv_req(g_devs[dev].h, GCL6_OP_PIN_UVA, (uint64_t)(uintptr_t)p, (uint64_t)bytesize, NULL, 0, &gpu_va, NULL);
+    int rc = drv_req(g_devs[dev].h, GCL6_OP_PIN_UVA, (uint64_t)(uintptr_t)p, (uint64_t)bytesize | cached, NULL, 0, &gpu_va, NULL);
     if (rc != 0 || !gpu_va) {
         LeaveCriticalSection(&g_cs);
         fprintf(stderr, "[nvcuda] PIN_UVA fail p=%p len=%zu rc=%d\n", p, bytesize, rc);

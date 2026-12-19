@@ -1483,6 +1483,7 @@ NTSTATUS GclHwMapBigSys(
     _In_reads_(MdlCount) PMDL *Mdls,
     _In_ ULONG MdlCount,
     _In_ ULONG TotalPages,
+    _In_ BOOLEAN Cached,
     _Out_ ULONGLONG *GpuVaOut)
 {
     ULONGLONG startPage = 0, bestStart = ~0ULL;
@@ -1568,7 +1569,8 @@ NTSTATUS GclHwMapBigSys(
                 ULONG p1 = (ULONG)(ptAbs / 256ULL);
                 ULONG p0 = (ULONG)(ptAbs % 256ULL);
                 ((u64 *)Hw->BigPts[p1][p0].Cpu)[(ULONG)(slot % 512ULL)] =
-                    GclMakePteSysCached((u64)pfns[i] << 12);
+                    Cached ? GclMakePteSysCached((u64)pfns[i] << 12)
+                           : GclMakePteSys((u64)pfns[i] << 12);
             }
         }
     }

@@ -869,7 +869,8 @@ VOID Gcl6EvtIoDeviceControl(
                         rep[2] = 0ULL;
                     } else if (hdr[1] == GCL6_OP_PIN_UVA) {
                         ULONGLONG uaddr = hdr[2];
-                        ULONGLONG len = hdr[3];
+                        BOOLEAN cachedPin = ((hdr[3] & (1ULL << 63)) != 0ULL);
+                        ULONGLONG len = hdr[3] & ~(1ULL << 63);
                         ULONGLONG base = uaddr & ~(ULONGLONG)(GCL_PG - 1ULL);
                         ULONGLONG pageOff = uaddr - base;
                         ULONGLONG totalBytes = (pageOff + len + GCL_PG - 1ULL) & ~(ULONGLONG)(GCL_PG - 1ULL);
@@ -908,7 +909,7 @@ VOID Gcl6EvtIoDeviceControl(
                             }
                             if (NT_SUCCESS(pinSt) && mapped == totalBytes) {
                                 ULONGLONG gpuVa = 0;
-                                pinSt = GclHwMapBigSys(&ext->Hw, p->Mdls, p->MdlCount, (ULONG)totalPages, &gpuVa);
+                                pinSt = GclHwMapBigSys(&ext->Hw, p->Mdls, p->MdlCount, (ULONG)totalPages, cachedPin, &gpuVa);
                                 if (NT_SUCCESS(pinSt)) {
                                     p->Used = TRUE;
                                     p->Owner = WdfRequestGetFileObject(Request);
@@ -1122,8 +1123,12 @@ VOID Gcl6EvtIoDeviceControl(
                 GCL6_BUF *binfo = (xf->buf_id >= 1 && xf->buf_id <= GCL6_MAX_BUFS) ? &ext->Bufs[xf->buf_id - 1] : NULL;
                 BOOLEAN isWrite = (xf->is_write == 1U || (xf->is_write & ~GCL6_XFER_STAGE_WAIT_OTHER) == GCL6_XFER_STAGE_H2D);
                 if (xf->is_write == 5U && binfo && binfo->IsGpuVram && xf->user_ptr && xf->len) {
-                    /* Device-to-Device GPU copy: buf_id+offset -> user_ptr (dst GPU VA) */
+                    /* Device-to-Device / VRAM-to-UVA GPU copy: buf_id+offset -> user_ptr (dst GPU VA) */
                     status = GclHwCopyD2D(&ext->Hw, binfo->Va + xf->offset, xf->user_ptr, xf->len);
+                    if (NT_SUCCESS(status)) done = xf->len;
+                } else if (xf->is_write == 6U && binfo && binfo->IsGpuVram && xf->user_ptr && xf->len) {
+                    /* UVA-to-VRAM zero-MDL GPU copy: user_ptr (src GPU VA) -> buf_id+offset */
+                    status = GclHwCopyD2D(&ext->Hw, xf->user_ptr, binfo->Va + xf->offset, xf->len);
                     if (NT_SUCCESS(status)) done = xf->len;
                 } else if (xf->user_ptr && xf->len && xf->is_write != GCL6_XFER_STAGE_WAIT && binfo && binfo->IsGpuVram) {
                     ULONGLONG maxLen = (binfo->Len > xf->offset) ? (binfo->Len - xf->offset) : 0ULL;

@@ -181,6 +181,7 @@ VOID Gcl6EvtFileCleanup(_In_ WDFFILEOBJECT FileObject)
     WDFDEVICE dev = WdfFileObjectGetDevice(FileObject);
     GCL6_DEV_EXT *ext = Gcl6GetDevExt(dev);
     ULONG i;
+    (void)GclHwWaitPending(&ext->Hw);
     if (ext->UmMapped && ext->UmOwner == FileObject) {
         Gcl6UnmapUmDoorbell(ext);
     }
@@ -743,6 +744,7 @@ VOID Gcl6EvtIoDeviceControl(
                         if (chunkCpu) ExFreePoolWithTag(chunkCpu, 'cPlG');
                     } else if (hdr[1] == GCL6_OP_FREE && hdr[2] >= 1 && hdr[2] <= GCL6_MAX_BUFS) {
                         WDFCOMMONBUFFER *oldChunks = NULL;
+                        (void)GclHwWaitPending(&ext->Hw);
                         PUCHAR *oldCpu = NULL;
                         ULONG oldCnt = 0;
                         ULONGLONG oldVa = 0, oldLen = 0, oldVramPa = 0;
@@ -1162,6 +1164,7 @@ VOID Gcl6EvtIoDeviceControl(
                         rep[2] = NT_SUCCESS(status) ? 1ULL : 0ULL;
                     } else if (hdr[1] == GCL6_OP_VMM_UNMAP) {
                         ULONG pages = (ULONG)((hdr[3] + 4095ULL) / 4096ULL);
+                        (void)GclHwWaitPending(&ext->Hw);
                         GclHwVmmUnmap(&ext->Hw, hdr[2], pages);
                         rep[2] = 1ULL;
                     } else if (hdr[1] == GCL6_OP_GRAPH_EXEC) {
@@ -1268,6 +1271,7 @@ VOID Gcl6EvtIoDeviceControl(
                         }
                     } else if (hdr[1] == GCL6_OP_UNPIN_UVA) {
                         ULONGLONG gpuVa = hdr[2];
+                        (void)GclHwWaitPending(&ext->Hw);
                         ULONG k;
                         for (k = 0; k < GCL6_MAX_UVA_PINS; k++) {
                             if (ext->UvaPins[k].Used && gpuVa >= ext->UvaPins[k].GpuVaBase &&
@@ -1508,7 +1512,7 @@ VOID Gcl6EvtIoDeviceControl(
                 (xf->buf_id >= 1 && xf->buf_id <= GCL6_MAX_BUFS && ext->Bufs[xf->buf_id - 1].Used))) {
                 ULONGLONG done = 0;
                 GCL6_BUF *binfo = (xf->buf_id >= 1 && xf->buf_id <= GCL6_MAX_BUFS) ? &ext->Bufs[xf->buf_id - 1] : NULL;
-                if (ext->Hw.PendingTag) (void)GclHwWaitPending(&ext->Hw);
+                if (ext->Hw.PendingTag && xf->is_write != 7U && xf->is_write != 8U) (void)GclHwWaitPending(&ext->Hw);
                 BOOLEAN isWrite = (xf->is_write == 1U || (xf->is_write & ~GCL6_XFER_STAGE_WAIT_OTHER) == GCL6_XFER_STAGE_H2D);
                 if (xf->is_write == 5U && binfo && binfo->IsGpuVram && xf->user_ptr && xf->len) {
                     /* Device-to-Device / VRAM-to-UVA GPU copy: buf_id+offset -> user_ptr (dst GPU VA) */
@@ -1527,12 +1531,22 @@ VOID Gcl6EvtIoDeviceControl(
                     /* UVA-to-VRAM zero-MDL GPU copy via hardware CE DMA: user_ptr (src GPU VA) -> buf_id+offset */
                     status = GclHwCopyD2DEx(&ext->Hw, xf->user_ptr, binfo->Va + xf->offset, xf->len, TRUE);
                     if (NT_SUCCESS(status)) done = xf->len;
-                } else if (xf->user_ptr && xf->len && xf->is_write != GCL6_XFER_STAGE_WAIT && binfo && binfo->IsGpuVram) {
+                } else if (xf->is_write == 7U && binfo && binfo->IsGpuVram && xf->user_ptr && xf->len) {
+                    /* Async UVA-to-VRAM hardware CE DMA (zero CPU wait; returns tag in xf->offset) */
+                    ULONG ceTag = 0U;
+                    status = GclHwCeCopyAsync(&ext->Hw, xf->user_ptr, binfo->Va + xf->offset, xf->len, &ceTag);
+                    if (NT_SUCCESS(status)) { done = xf->len; xf->offset = (ULONGLONG)ceTag; }
+                } else if (xf->is_write == 8U && binfo && binfo->IsGpuVram && xf->user_ptr && xf->len) {
+                    /* Async VRAM-to-UVA hardware CE DMA (zero CPU wait; returns tag in xf->offset) */
+                    ULONG ceTag = 0U;
+                    status = GclHwCeCopyAsync(&ext->Hw, binfo->Va + xf->offset, xf->user_ptr, xf->len, &ceTag);
+                    if (NT_SUCCESS(status)) { done = xf->len; xf->offset = (ULONGLONG)ceTag; }
+                } else if (xf->user_ptr && xf->len && (xf->is_write == 0U || xf->is_write == 1U || (xf->is_write & ~GCL6_XFER_STAGE_WAIT_OTHER) == GCL6_XFER_STAGE_H2D || (xf->is_write & ~GCL6_XFER_STAGE_WAIT_OTHER) == GCL6_XFER_STAGE_D2H) && binfo && binfo->IsGpuVram) {
                     ULONGLONG maxLen = (binfo->Len > xf->offset) ? (binfo->Len - xf->offset) : 0ULL;
                     ULONGLONG total = (xf->len < maxLen) ? xf->len : maxLen;
                     status = GclHwCopyVram(&ext->Hw, binfo->Va, xf->offset, (PVOID)(ULONG_PTR)xf->user_ptr, total, isWrite);
                     if (NT_SUCCESS(status)) done = total;
-                } else if (xf->user_ptr && xf->len && xf->is_write != GCL6_XFER_STAGE_WAIT && binfo && binfo->ChunkCpu && binfo->ChunkCount) {
+                } else if (xf->user_ptr && xf->len && (xf->is_write == 0U || xf->is_write == 1U || (xf->is_write & ~GCL6_XFER_STAGE_WAIT_OTHER) == GCL6_XFER_STAGE_H2D || (xf->is_write & ~GCL6_XFER_STAGE_WAIT_OTHER) == GCL6_XFER_STAGE_D2H) && binfo && binfo->ChunkCpu && binfo->ChunkCount) {
                     ULONGLONG maxLen = (binfo->Len > xf->offset) ? (binfo->Len - xf->offset) : 0ULL;
                     ULONGLONG total = (xf->len < maxLen) ? xf->len : maxLen;
                     ULONGLONG curOff = xf->offset;

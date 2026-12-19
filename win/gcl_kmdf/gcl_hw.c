@@ -2354,14 +2354,17 @@ NTSTATUS GclHwVmmMap(
 
 /* Hardware Copy Engine (NVC7B5 / GRCE subchannel 4) direct 1-byte granular DMA.
  * Zero SM occupancy, full PCIe Gen4 line rate, automatic fallback if CE unavailable. */
-static NTSTATUS GclHwCeCopy(
+static NTSTATUS GclHwCeCopyEx(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG SrcVa,
     _In_ ULONGLONG DstVa,
-    _In_ ULONGLONG Bytes)
+    _In_ ULONGLONG Bytes,
+    _In_ BOOLEAN Async,
+    _Out_opt_ ULONG *OutTag)
 {
     volatile u32 *sem = (volatile u32 *)Hw->KernelSemBuf.Cpu;
     u64 *ring = (u64 *)(Hw->ImageBuf.Cpu + 5U * GCL_PG);
+    ULONG ceSlot = 0U;
     u32 *push = (u32 *)(Hw->KernelPushBuf.Cpu + 2U * GCL_PG);
     u64 vaPush = GCL_CTRL_VA_BASE + 210ULL * GCL_PG;
     u64 vaSem = GCL_CTRL_VA_BASE + 12ULL * GCL_PG;
@@ -2375,9 +2378,10 @@ static NTSTATUS GclHwCeCopy(
         return STATUS_NOT_SUPPORTED;
     }
 
+    if (OutTag) *OutTag = 0U;
     ExAcquireFastMutex(&Hw->SubmitLock);
     GclSyncFromUmState(Hw);
-    if (Hw->PendingTag) {
+    if (!Async && Hw->PendingTag) {
         st = GclWaitPendingLocked(Hw);
         if (!NT_SUCCESS(st)) {
             ExReleaseFastMutex(&Hw->SubmitLock);
@@ -2385,11 +2389,30 @@ static NTSTATUS GclHwCeCopy(
         }
     }
 
-    /* Emit up to 64 MiB per NVC7B5 transfer chunk, up to ~250 chunks per 4 KiB pushbuf */
+    /* Emit up to 64 MiB per NVC7B5 transfer chunk across 256-slot sub-page CE ring (pages 210..225, 256B/slot) */
+    if (Async && Bytes > (64ULL * 1024ULL * 1024ULL)) Async = FALSE;
     while (done < Bytes) {
         ULONG nw = 0U;
-        u32 tag = ++Hw->NextTag;
-        u32 nextPut = Hw->Put;
+        u32 tag;
+        u32 nextPut;
+        if (Async) {
+            ceSlot = Hw->CeRingIdx & 255U;
+            Hw->CeRingIdx = (ceSlot + 1U) & 255U;
+            if (Hw->CeRingTag[ceSlot]) {
+                st = GclWaitTagLocked(Hw, Hw->CeRingTag[ceSlot]);
+                if (!NT_SUCCESS(st)) {
+                    ExReleaseFastMutex(&Hw->SubmitLock);
+                    return st;
+                }
+            }
+            push = (u32 *)(Hw->KernelPushBuf.Cpu + 2U * GCL_PG + (SIZE_T)ceSlot * 256U);
+            vaPush = GCL_CTRL_VA_BASE + 210ULL * GCL_PG + (u64)ceSlot * 256ULL;
+        } else {
+            push = (u32 *)(Hw->KernelPushBuf.Cpu + 18U * GCL_PG);
+            vaPush = GCL_CTRL_VA_BASE + 226ULL * GCL_PG;
+        }
+        tag = ++Hw->NextTag;
+        nextPut = Hw->Put;
         if (!tag) { tag = ++Hw->NextTag; *sem = 0U; }
 
         /* Subchannel 4 SET_OBJECT = 0xc7b5 (AMPERE_DMA_COPY_B) */
@@ -2423,6 +2446,11 @@ static NTSTATUS GclHwCeCopy(
         push[nw++] = tag;
         push[nw++] = (1U << 29) | (1U << 16) | (4U << 13) | (0x300U >> 2);
         push[nw++] = 4U | 8U;
+        if (Async) {
+            /* NVC56F_WFI (0x0078, SCOPE_ALL=1): hardware orders subsequent compute behind this async CE DMA! */
+            push[nw++] = (1U << 29) | (1U << 16) | (0U << 13) | (0x78U >> 2);
+            push[nw++] = 1U;
+        }
 
         ring[nextPut] = vaPush | ((u64)nw << 42);
         nextPut = (nextPut + 1U) % 512U;
@@ -2445,6 +2473,15 @@ static NTSTATUS GclHwCeCopy(
         MmioW32(Hw, GCL_DOORBELL, Hw->Runlist << 16);
         Hw->Put = nextPut;
 
+        if (Async) Hw->CeRingTag[ceSlot] = tag;
+        if (Async && done >= Bytes) {
+            Hw->PendingTag = tag;
+            Hw->DataDirty = TRUE;
+            if (OutTag) *OutTag = tag;
+            GclPublishUmState(Hw);
+            ExReleaseFastMutex(&Hw->SubmitLock);
+            return STATUS_SUCCESS;
+        }
         st = GclWaitTagLocked(Hw, tag);
         if (!NT_SUCCESS(st)) {
             Hw->CeDisabled = TRUE;
@@ -2453,10 +2490,21 @@ static NTSTATUS GclHwCeCopy(
             ExReleaseFastMutex(&Hw->SubmitLock);
             return st;
         }
+        if (Async) Hw->CeRingTag[ceSlot] = 0U;
     }
     GclPublishUmState(Hw);
     ExReleaseFastMutex(&Hw->SubmitLock);
     return STATUS_SUCCESS;
+}
+
+static NTSTATUS GclHwCeCopy(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG SrcVa, _In_ ULONGLONG DstVa, _In_ ULONGLONG Bytes)
+{
+    return GclHwCeCopyEx(Hw, SrcVa, DstVa, Bytes, FALSE, NULL);
+}
+
+NTSTATUS GclHwCeCopyAsync(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG SrcVa, _In_ ULONGLONG DstVa, _In_ ULONGLONG Bytes, _Out_opt_ ULONG *OutTag)
+{
+    return GclHwCeCopyEx(Hw, SrcVa, DstVa, Bytes, TRUE, OutTag);
 }
 
 NTSTATUS GclHwCopyVram(
@@ -2491,7 +2539,12 @@ NTSTATUS GclHwCopyVram(
             ULONGLONG srcVa = IsWrite ? GCL_CODE_ARENA_STAGE_VA : (GpuVa + Offset);
             ULONGLONG dstVa = IsWrite ? (GpuVa + Offset) : GCL_CODE_ARENA_STAGE_VA;
             if (IsWrite) {
-                RtlCopyMemory(Hw->CodeArenaBuf[0].Cpu, UserBuf, (SIZE_T)copyLen);
+                __try {
+                    ProbeForRead(UserBuf, (SIZE_T)copyLen, 1);
+                    RtlCopyMemory(Hw->CodeArenaBuf[0].Cpu, UserBuf, (SIZE_T)copyLen);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    return STATUS_ACCESS_VIOLATION;
+                }
                 KeMemoryBarrier();
             }
             if (useCe) {
@@ -2526,7 +2579,12 @@ NTSTATUS GclHwCopyVram(
             }
             if (!IsWrite) {
                 KeMemoryBarrier();
-                RtlCopyMemory(UserBuf, Hw->CodeArenaBuf[0].Cpu, (SIZE_T)copyLen);
+                __try {
+                    ProbeForWrite(UserBuf, (SIZE_T)copyLen, 1);
+                    RtlCopyMemory(UserBuf, Hw->CodeArenaBuf[0].Cpu, (SIZE_T)copyLen);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    return STATUS_ACCESS_VIOLATION;
+                }
             } else {
                 Hw->DataDirty = TRUE;
                 GclPublishUmState(Hw);
@@ -2991,7 +3049,11 @@ BOOLEAN GclHwIsPending(_Inout_ GCL_HW_CTX *Hw)
 
 VOID GclHwGraphsReset(_Inout_ GCL_HW_CTX *Hw)
 {
+    ULONG i;
     GclHwWaitPending(Hw);
+    for (i = 0; i < GCL_MAX_GRAPHS; i++) {
+        if (Hw->Graphs[i].PushCpu) { ExFreePoolWithTag(Hw->Graphs[i].PushCpu, 'g6DP'); Hw->Graphs[i].PushCpu = NULL; }
+    }
     RtlZeroMemory(Hw->Graphs, sizeof(Hw->Graphs));
     Hw->GraphArenaOff = 0U;
     Hw->LastGraphHandle = 0U;
@@ -3162,7 +3224,7 @@ NTSTATUS GclHwGraphBuild(
         }
         RtlZeroMemory(qmd, 64 * sizeof(u32));
         qmd[4] = 1U << 6;
-        qmd[5] = (s == 0U) ? (0x28U << 26) : (0x08U << 26);
+        qmd[5] = (s == 0U) ? (0x3fU << 26) : (0x08U << 26);
         {
             BOOLEAN hasTailSem = (isDag && (s + 1U < Count) && ((l->rep[3] & GCL6_DAG_FLAG_TAIL_SEM) != 0ULL)) ? TRUE : FALSE;
             qmd[11] = ((s + 1U == Count) ? (1U << 16) : 0U) | (1U << 26);
@@ -3193,7 +3255,7 @@ NTSTATUS GclHwGraphBuild(
                 ULONG semSlot = (ULONG)((l->rep[3] >> GCL6_DAG_SEM_SHIFT) & GCL6_DAG_SEM_MASK);
                 u64 vaDagSem = dagSemBase + (u64)(semSlot & 15U) * 16ULL;
                 qmd[24] = (u32)vaDagSem;
-                qmd[25] = (u32)(vaDagSem >> 32) | (1U << 23) | (1U << 30); /* VRAM L2-local RELEASE0 (no PCIe sysmembar) */
+                qmd[25] = (u32)(vaDagSem >> 32) | (1U << 23) | (1U << 30);
                 qmd[26] = 1U;
             }
         }
@@ -3306,6 +3368,14 @@ NTSTATUS GclHwGraphBuild(
             }
         }
         pushWords = nw;
+        if (nw > 0U) {
+            ULONG *pc = (ULONG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)nw * sizeof(ULONG), 'g6DP');
+            if (pc) {
+                RtlCopyMemory(pc, pb, (SIZE_T)nw * sizeof(ULONG));
+                if (Hw->Graphs[slot].PushCpu) ExFreePoolWithTag(Hw->Graphs[slot].PushCpu, 'g6DP');
+                Hw->Graphs[slot].PushCpu = pc;
+            }
+        }
         chunkUsed += pushBytes + 256U;
     }
 
@@ -3326,6 +3396,7 @@ NTSTATUS GclHwGraphBuild(
     Hw->Graphs[slot].PushWords = isDag ? pushWords : 0U;
     if (curOff == Hw->GraphArenaOff) Hw->GraphArenaOff = curOff + totalBytes;
     Hw->DataDirty = TRUE;
+    GclPublishUmState(Hw);
     *OutHandle = slot + 1U;
 out:
     if (nodeCbOff) ExFreePoolWithTag(nodeCbOff, 'g6LG');
@@ -3440,7 +3511,7 @@ NTSTATUS GclHwGraphUpdate(
         else qmd = g->TailQmd;
         RtlZeroMemory(qmd, 64 * sizeof(u32));
         qmd[4] = 1U << 6;
-        qmd[5] = (s == 0U) ? (0x28U << 26) : (0x08U << 26);
+        qmd[5] = (s == 0U) ? (0x3fU << 26) : (0x08U << 26);
         {
             BOOLEAN hasTailSem = (g->IsDag && (s + 1U < Count) && ((l->rep[3] & GCL6_DAG_FLAG_TAIL_SEM) != 0ULL)) ? TRUE : FALSE;
             qmd[11] = ((s + 1U == Count) ? (1U << 16) : 0U) | (1U << 26);
@@ -3511,6 +3582,7 @@ NTSTATUS GclHwGraphUpdate(
     }
     g->StartQmdVa = baseVa + (ULONGLONG)nodeQmdOff[0];
     Hw->DataDirty = TRUE;
+    GclPublishUmState(Hw);
     (void)i;
 out:
     if (nodeCbOff) ExFreePoolWithTag(nodeCbOff, 'g6GU');
@@ -3523,6 +3595,7 @@ VOID GclHwGraphDestroy(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG Handle)
     BOOLEAN anyValid = FALSE;
     if (Handle == 0U || Handle > GCL_MAX_GRAPHS) return;
     GclHwWaitPending(Hw);
+    if (Hw->Graphs[Handle - 1U].PushCpu) { ExFreePoolWithTag(Hw->Graphs[Handle - 1U].PushCpu, 'g6DP'); Hw->Graphs[Handle - 1U].PushCpu = NULL; }
     Hw->Graphs[Handle - 1U].Valid = FALSE;
     if (Hw->LastGraphHandle == Handle) Hw->LastGraphHandle = 0U;
     for (i = 0; i < GCL_MAX_GRAPHS; i++) {
@@ -3556,12 +3629,14 @@ NTSTATUS GclHwGraphExec(
 
     ExAcquireFastMutex(&Hw->SubmitLock);
     GclSyncFromUmState(Hw);
-    if (Hw->PendingTag) {
-        NTSTATUS wst = GclWaitPendingLocked(Hw);
+    if (Hw->BankTag[0]) {
+        NTSTATUS wst = GclWaitTagLocked(Hw, Hw->BankTag[0]);
         if (!NT_SUCCESS(wst)) {
             ExReleaseFastMutex(&Hw->SubmitLock);
             return wst;
         }
+        Hw->BankTag[0] = 0U;
+        if (Hw->PendingTag && (INT32)(*sem - Hw->PendingTag) >= 0) Hw->PendingTag = 0U;
     }
     tag = ++Hw->NextTag;
     if (!tag) tag = ++Hw->NextTag;
@@ -3569,13 +3644,19 @@ NTSTATUS GclHwGraphExec(
 
     if (Hw->LastGraphHandle != Handle) {
         RtlCopyMemory(tail, g->TailQmd, sizeof(g->TailQmd));
+        if (g->IsDag && g->PushCpu && g->PushWords > 0U && g->PushWords <= (30U * 1024U)) {
+            RtlZeroMemory(Hw->KernelSemBuf.Cpu + 0x200, 256);
+            RtlCopyMemory(Hw->KernelPushBuf.Cpu + 34U * GCL_PG, g->PushCpu, (SIZE_T)g->PushWords * sizeof(ULONG));
+        }
         Hw->LastGraphHandle = Handle;
     }
     tail[26] = tag;
     Hw->Qmd0Init = FALSE;
     Hw->LastCodeVa = 0ULL;
 
-    if (g->IsDag && g->PushVa && g->PushWords) {
+    if (g->IsDag && g->PushCpu && g->PushWords > 0U && g->PushWords <= (30U * 1024U)) {
+        ring[nextPut] = (GCL_CTRL_VA_BASE + 242ULL * GCL_PG) | ((u64)g->PushWords << 42);
+    } else if (g->IsDag && g->PushVa && g->PushWords) {
         ring[nextPut] = g->PushVa | ((u64)g->PushWords << 42);
     } else {
         if (!Hw->PushInit) {
@@ -3866,6 +3947,9 @@ VOID GclHwStop(_Inout_ GCL_HW_CTX *Hw)
     GclFreeDma(&Hw->BootBuf);
     GclFreeDma(&Hw->LibBuf);
 
+    for (i = 0; i < GCL_MAX_GRAPHS; i++) {
+        if (Hw->Graphs[i].PushCpu) { ExFreePoolWithTag(Hw->Graphs[i].PushCpu, 'g6DP'); Hw->Graphs[i].PushCpu = NULL; }
+    }
     if (Hw->StagingCpu) { ExFreePoolWithTag(Hw->StagingCpu, 'gStG'); Hw->StagingCpu = NULL; }
     if (Hw->GrSaved)  ExFreePoolWithTag(Hw->GrSaved, 'rGlG');
     if (Hw->TmpCpu)   ExFreePoolWithTag(Hw->TmpCpu, 'tMpG');

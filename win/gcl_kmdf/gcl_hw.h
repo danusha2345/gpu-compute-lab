@@ -136,6 +136,7 @@ typedef struct _GCL_PREBUILT_GRAPH {
     ULONGLONG PushVa;
     ULONGLONG DagSemVa;
     ULONG PushWords;
+    ULONG *PushCpu;
     ULONG TailQmd[64];
 } GCL_PREBUILT_GRAPH;
 
@@ -286,6 +287,8 @@ typedef struct _GCL_HW_CTX {
     BOOLEAN CeReady;
     BOOLEAN CeDisabled;
     ULONG CeIndex;
+    ULONG CeRingIdx;
+    ULONG CeRingTag[256];
 
     /* Dynamic VA allocator with free-list & coalescing */
     GCL_VA_SPAN FreeSpans[GCL_MAX_VA_SPANS];
@@ -381,6 +384,8 @@ NTSTATUS GclHwCopyD2D(
     _In_ ULONGLONG SrcVa,
     _In_ ULONGLONG DstVa,
     _In_ ULONGLONG Bytes);
+NTSTATUS GclHwCeCopyAsync(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG SrcVa, _In_ ULONGLONG DstVa, _In_ ULONGLONG Bytes, _Out_opt_ ULONG *OutTag);
+
 NTSTATUS GclHwCopyD2DEx(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG SrcVa,

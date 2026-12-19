@@ -171,6 +171,7 @@ typedef struct {
 typedef struct {
     LARGE_INTEGER ts;
     int recorded;
+    int ts_pending;
     int32_t cap_node_plus1;
     unsigned int flags;
     int dev;
@@ -247,7 +248,7 @@ static CUresult flush_dev_batch(int dev) {
      * PushBuf directly in userspace mapped DMA memory, then rings the GPU doorbell with
      * ZERO kernel transitions! Falls back seamlessly to IOCTL_GCL6_LAUNCH_BATCH whenever
      * TLB/Data/LMEM is dirty or any kernel is not resident in CodeArena. */
-    if (n <= (GCL_MAX_BATCH / 2U) && dc->um_ready &&
+    if (!getenv("GCL6_NO_UM_GPFIFO") && n <= (GCL_MAX_BATCH / 2U) && dc->um_ready &&
         dc->um.push_va != 0ULL && dc->um.cb_bytes >= (64U * 8192U) && dc->um.qmd_bytes >= (64U * 4096U)) {
         volatile uint32_t *um_state = (volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x100);
         if (um_state[3] == dc->um.userd_sel && (um_state[4] & 1U) == 0U) {
@@ -405,7 +406,6 @@ static CUresult flush_dev_batch(int dev) {
                     *gp_put = next_put;
                     _ReadWriteBarrier();
                     *doorbell = dc->um.runlist << 16;
-
                     dc->hw_pending = 1;
                     dc->pending_tag = tag;
                     if (g_cs_init) LeaveCriticalSection(&g_um_cs);
@@ -1569,9 +1569,11 @@ DLLEXPORT CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr d, const void *s, size_t n, 
                 /* Route large >= 64 KiB pinned UVA H2D through Hardware Copy Engine (NVC7B5) for full PCIe Gen4 speed */
                 if (n >= 65536) {
                     if (g_devs[b->dev].nbatch) flush_dev_batch(b->dev);
-                    GCL6_VRAM_XFER xf = { GCL6_MAGIC, b->id, 6U, off, n, uva, 0 };
+                    GCL6_VRAM_XFER xf = { GCL6_MAGIC, b->id, 7U, off, n, uva, 0 };
                     DWORD ret = 0;
-                    if (gcl_ioctl(g_devs[b->dev].h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL)) {
+                    if (gcl_ioctl(g_devs[b->dev].h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL) && xf.rep == n) {
+                        g_devs[b->dev].hw_pending = 1;
+                        g_devs[b->dev].pending_tag = (uint32_t)xf.offset;
                         return CUDA_SUCCESS;
                     }
                 }
@@ -1596,7 +1598,7 @@ DLLEXPORT CUresult cuMemcpyDtoHAsync_v2(void *d, CUdeviceptr s, size_t n, CUstre
                     if (g_devs[b->dev].nbatch) flush_dev_batch(b->dev);
                     GCL6_VRAM_XFER xf = { GCL6_MAGIC, b->id, 5U, off, n, uva, 0 };
                     DWORD ret = 0;
-                    if (gcl_ioctl(g_devs[b->dev].h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL)) {
+                    if (gcl_ioctl(g_devs[b->dev].h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL) && xf.rep == n) {
                         return CUDA_SUCCESS;
                     }
                 }
@@ -2383,7 +2385,11 @@ DLLEXPORT CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
     (void)hStream;
     ev->dev = g_cur_dev;
     flush_queued_batches_only();
-    if (!(ev->flags & 0x2U)) QueryPerformanceCounter(&ev->ts);
+    if (!(ev->flags & 0x2U)) {
+        if (g_ndevs > 0 && g_devs[ev->dev].hw_pending) sync_dev_hw(ev->dev);
+        QueryPerformanceCounter(&ev->ts);
+        ev->ts_pending = 0;
+    }
     ev->recorded = 1;
     return CUDA_SUCCESS;
 }
@@ -2392,6 +2398,10 @@ DLLEXPORT CUresult cuEventSynchronize(CUevent hEvent) {
     CUresult r = flush_all_batches();
     if (r != CUDA_SUCCESS) return r;
     if (g_ndevs > 0 && g_devs[g_cur_dev].hw_pending) sync_dev_hw(g_cur_dev);
+    if (hEvent && ((gcl_drv_event *)hEvent)->ts_pending) {
+        QueryPerformanceCounter(&((gcl_drv_event *)hEvent)->ts);
+        ((gcl_drv_event *)hEvent)->ts_pending = 0;
+    }
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuEventQuery(CUevent hEvent) {
@@ -2403,6 +2413,11 @@ DLLEXPORT CUresult cuEventQuery(CUevent hEvent) {
 DLLEXPORT CUresult cuEventElapsedTime(float *pMilliseconds, CUevent hStart, CUevent hEnd) {
     if (!pMilliseconds || !hStart || !hEnd) return CUDA_ERROR_INVALID_VALUE;
     if (!g_qpc_freq.QuadPart) QueryPerformanceFrequency(&g_qpc_freq);
+    if (((gcl_drv_event *)hEnd)->ts_pending) {
+        if (g_ndevs > 0 && g_devs[g_cur_dev].hw_pending) sync_dev_hw(g_cur_dev);
+        QueryPerformanceCounter(&((gcl_drv_event *)hEnd)->ts);
+        ((gcl_drv_event *)hEnd)->ts_pending = 0;
+    }
     *pMilliseconds = (float)((double)(((gcl_drv_event *)hEnd)->ts.QuadPart - ((gcl_drv_event *)hStart)->ts.QuadPart) * 1000.0 / (double)g_qpc_freq.QuadPart);
     return CUDA_SUCCESS;
 }
@@ -3806,6 +3821,7 @@ static CUresult gcl_apply_kernel_node_params(gcl_graph *g, uint32_t idx, const v
             tmp.param_bytes = (uint32_t)sz;
         }
     }
+    tmp.rep[3] = g->nodes[idx].rep[3];
     g->nodes[idx] = tmp;
     g->node_fn[idx] = fn;
     g->node_dyn_shmem[idx] = p->sharedMemBytes;

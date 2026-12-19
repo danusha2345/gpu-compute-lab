@@ -24,6 +24,8 @@ EXPORTS
     nvmlDeviceGetCudaComputeCapability
     nvmlDeviceGetTemperature
     nvmlDeviceGetPowerUsage
+    nvmlDeviceGetClockInfo
+    nvmlDeviceGetTotalEnergyConsumption
     nvmlDeviceGetUtilizationRates
     nvmlSystemGetDriverVersion
     nvmlSystemGetCudaDriverVersion_v2

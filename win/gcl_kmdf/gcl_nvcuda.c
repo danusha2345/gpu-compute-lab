@@ -3345,9 +3345,13 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
     DWORD ret = 0;
     uint32_t gcap = GCL_MAX_BATCH;
     { const char *ev = getenv("GCL6_GRAPH_CAP"); if (ev && atoi(ev) > 0) gcap = (uint32_t)atoi(ev); }
+    int gprof = getenv("GCL6_GRAPH_PROF") ? 1 : 0;
+    ULONGLONG gp_t0 = gprof ? GetTickCount64() : 0;
+    uint32_t gp_seg = 0, gp_aux = 0, gp_k1 = 0, gp_kb = 0;
     uint32_t off = 0;
     while (off < g->count) {
         if (g->aux[off].kind != 0) {
+            gp_aux++;
             const gcl_graph_aux *a = &g->aux[off++];
             CUresult ar = CUDA_SUCCESS;
             if (a->kind == 1)      ar = cuMemcpyDtoD_v2((CUdeviceptr)a->dst, (CUdeviceptr)a->src, a->len);
@@ -3399,12 +3403,14 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
                 return CUDA_ERROR_UNKNOWN;
             }
             dc->hw_pending = 1;
+            gp_seg++;
             off += g->seg_len[off];
             continue;
         }
         uint32_t chunk = 0;
         while (off + chunk < g->count && chunk < gcap && g->aux[off + chunk].kind == 0) chunk++;
         if (chunk == 1) {
+            gp_k1++;
             if (!DeviceIoControl(dc->h, IOCTL_GCL6_LAUNCH_FAST,
                                  &g->nodes[off], sizeof(GCL6_LAUNCH_EX),
                                  NULL, 0, &ret, NULL)) {
@@ -3451,6 +3457,12 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
             }
         }
         off += chunk;
+        gp_kb++;
+    }
+    if (gprof) {
+        fprintf(stderr, "[gprof] count=%u seg=%u aux=%u k1=%u kb=%u launch_ms=%llu\n",
+                g->count, gp_seg, gp_aux, gp_k1, gp_kb, (unsigned long long)(GetTickCount64() - gp_t0));
+        fflush(stderr);
     }
     return CUDA_SUCCESS;
 }

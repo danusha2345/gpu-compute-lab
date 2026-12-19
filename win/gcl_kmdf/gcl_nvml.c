@@ -298,6 +298,26 @@ __declspec(dllexport) nvmlReturn_t nvmlSystemGetDriverVersion(char *ver, unsigne
     snprintf(ver, len, "590.00-gcl6");
     return NVML_SUCCESS;
 }
+__declspec(dllexport) nvmlReturn_t nvmlDeviceGetClockInfo(nvmlDevice_t dev, int type, unsigned int *clockMHz) {
+    int idx = dev_from_handle(dev);
+    if (idx < 0 || !clockMHz) return NVML_ERROR_INVALID_ARGUMENT;
+    ensure_cu_loaded();
+    int khz = 0;
+    if (f_attr) {
+        if (type == 0 /* GRAPHICS */ || type == 1 /* SM */) {
+            if (f_attr(&khz, 13 /* CLOCK_RATE */, idx) == 0 && khz > 0) { *clockMHz = (unsigned int)(khz / 1000); return NVML_SUCCESS; }
+        } else if (type == 2 /* MEM */) {
+            if (f_attr(&khz, 36 /* MEMORY_CLOCK_RATE */, idx) == 0 && khz > 0) { *clockMHz = (unsigned int)(khz / 1000); return NVML_SUCCESS; }
+        }
+    }
+    return 3 /* NVML_ERROR_NOT_SUPPORTED */;
+}
+__declspec(dllexport) nvmlReturn_t nvmlDeviceGetTotalEnergyConsumption(nvmlDevice_t dev, unsigned long long *energy) {
+    int idx = dev_from_handle(dev);
+    if (idx < 0 || !energy) return NVML_ERROR_INVALID_ARGUMENT;
+    *energy = 0ULL;
+    return 3 /* NVML_ERROR_NOT_SUPPORTED */;
+}
 __declspec(dllexport) nvmlReturn_t nvmlSystemGetCudaDriverVersion_v2(int *ver) {
     if (!ver) return NVML_ERROR_INVALID_ARGUMENT;
     *ver = 13050;

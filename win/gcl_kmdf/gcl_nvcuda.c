@@ -2084,6 +2084,8 @@ typedef struct {
     int dev;
     uint32_t count;
     gcl_graph_aux aux[GCL_MAX_GRAPH_NODES];
+    uint32_t seg_handle[GCL_MAX_GRAPH_NODES];
+    uint32_t seg_len[GCL_MAX_GRAPH_NODES];
     GCL6_LAUNCH_EX nodes[GCL_MAX_GRAPH_NODES];
 } gcl_graph;
 
@@ -2164,6 +2166,34 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
     gcl_graph *ex = (gcl_graph *)malloc(sizeof(*ex));
     if (!ex) return CUDA_ERROR_OUT_OF_MEMORY;
     *ex = *src;
+    memset(ex->seg_handle, 0, sizeof(ex->seg_handle));
+    memset(ex->seg_len, 0, sizeof(ex->seg_len));
+    if (!getenv("GCL6_NO_VRAM_GRAPH") && ex->count >= 2 && ex->dev >= 0 && ex->dev < g_ndevs && g_devs[ex->dev].hw_ready) {
+        gcl_drv_dev *dc = &g_devs[ex->dev];
+        uint32_t off = 0;
+        while (off < ex->count) {
+            if (ex->aux[off].kind != 0) { off++; continue; }
+            uint32_t run = 0;
+            while (off + run < ex->count && run < 2048U && ex->aux[off + run].kind == 0) run++;
+            if (run >= 2U) {
+                uint64_t pq[8] = { GCL6_MAGIC, GCL6_OP_GRAPH_BUILD, (uint64_t)run, 0,0,0,0,0 };
+                uint64_t pr[8] = { 0 };
+                GCL6_REQ_PKT pkt = { 0 };
+                DWORD pret = 0;
+                pkt.hdr_ptr = (uint64_t)(uintptr_t)pq;
+                pkt.hdr_bytes = sizeof(pq);
+                pkt.rep_ptr = (uint64_t)(uintptr_t)pr;
+                pkt.rep_bytes = sizeof(pr);
+                pkt.put_ptr = (uint64_t)(uintptr_t)&ex->nodes[off];
+                pkt.put_bytes = (uint32_t)((size_t)run * sizeof(GCL6_LAUNCH_EX));
+                if (DeviceIoControl(dc->h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &pret, NULL) && pr[2] != 0) {
+                    ex->seg_handle[off] = (uint32_t)pr[2];
+                    ex->seg_len[off] = run;
+                }
+            }
+            off += run;
+        }
+    }
     *phGraphExec = ex;
     return CUDA_SUCCESS;
 }
@@ -2195,6 +2225,24 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
             else if (a->kind == 3) ar = cuMemcpyHtoD_v2((CUdeviceptr)a->dst, (const void *)(uintptr_t)a->src, a->len);
             else if (a->kind == 4) ar = cuMemsetD8_v2((CUdeviceptr)a->dst, a->uc, a->len);
             if (ar != CUDA_SUCCESS) return ar;
+            continue;
+        }
+        if (g->seg_handle[off] != 0 && g->seg_len[off] >= 2U) {
+            uint64_t pq[8] = { GCL6_MAGIC, GCL6_OP_GRAPH_EXEC, (uint64_t)g->seg_handle[off], 0,0,0,0,0 };
+            uint64_t pr[8] = { 0 };
+            GCL6_REQ_PKT pkt = { 0 };
+            DWORD pret = 0;
+            pkt.hdr_ptr = (uint64_t)(uintptr_t)pq;
+            pkt.hdr_bytes = sizeof(pq);
+            pkt.rep_ptr = (uint64_t)(uintptr_t)pr;
+            pkt.rep_bytes = sizeof(pr);
+            if (!DeviceIoControl(dc->h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &pret, NULL)) {
+                fprintf(stderr, "[nvcuda] graphExec fail h=%u off=%u/%u gle=%lu\n",
+                        g->seg_handle[off], off, g->count, (unsigned long)GetLastError());
+                fflush(stderr);
+                return CUDA_ERROR_UNKNOWN;
+            }
+            off += g->seg_len[off];
             continue;
         }
         uint32_t chunk = 0;

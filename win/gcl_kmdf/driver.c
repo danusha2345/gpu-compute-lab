@@ -756,6 +756,7 @@ VOID Gcl6EvtIoDeviceControl(
                         }
                         WdfSpinLockRelease(ext->HwLock);
                         GclHwArenaReset(&ext->Hw);
+                        GclHwGraphsReset(&ext->Hw);
                         rep[2] = 0ULL;
                     } else if (hdr[1] == GCL6_OP_SET_CB3 && req->put_ptr && req->put_bytes > 0 && req->put_bytes <= GCL_CB3_MAX_BYTES) {
                         __try {
@@ -777,6 +778,50 @@ VOID Gcl6EvtIoDeviceControl(
                         } __except (EXCEPTION_EXECUTE_HANDLER) {
                             status = STATUS_ACCESS_VIOLATION;
                         }
+                    } else if (hdr[1] == GCL6_OP_GRAPH_BUILD && req->put_ptr) {
+                        ULONG count = (ULONG)hdr[2];
+                        if (count < 2U || count > 2048U || req->put_bytes < (ULONGLONG)count * sizeof(GCL6_LAUNCH_EX)) {
+                            status = STATUS_INVALID_PARAMETER;
+                        } else {
+                            GCL6_LAUNCH_EX *items = (GCL6_LAUNCH_EX *)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)count * sizeof(GCL6_LAUNCH_EX), 'g6GB');
+                            GCL_BATCH_META *metas = (GCL_BATCH_META *)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)count * sizeof(GCL_BATCH_META), 'g6GM');
+                            if (!items || !metas) {
+                                status = STATUS_INSUFFICIENT_RESOURCES;
+                            } else {
+                                ULONG k, handle = 0U;
+                                __try {
+                                    ProbeForRead((PVOID)(ULONG_PTR)req->put_ptr, (SIZE_T)count * sizeof(GCL6_LAUNCH_EX), 1);
+                                    RtlCopyMemory(items, (PVOID)(ULONG_PTR)req->put_ptr, (SIZE_T)count * sizeof(GCL6_LAUNCH_EX));
+                                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                                    status = STATUS_ACCESS_VIOLATION;
+                                }
+                                if (NT_SUCCESS(status)) {
+                                    WdfSpinLockAcquire(ext->HwLock);
+                                    for (k = 0; k < count; k++) {
+                                        ULONG pid = items[k].prog_id;
+                                        if (pid == 0U || pid > GCL6_MAX_PROGS || !ext->Progs[pid - 1U].Used || !ext->Progs[pid - 1U].CodeVa) {
+                                            status = STATUS_INVALID_PARAMETER;
+                                            break;
+                                        }
+                                        metas[k].CodeVa = ext->Progs[pid - 1U].CodeVa;
+                                        metas[k].Cb2Va = ext->Progs[pid - 1U].Cb2Va;
+                                        metas[k].Cb2Bytes = ext->Progs[pid - 1U].C2Len;
+                                        metas[k].Pad = 0U;
+                                    }
+                                    WdfSpinLockRelease(ext->HwLock);
+                                }
+                                if (NT_SUCCESS(status)) {
+                                    status = GclHwGraphBuild(&ext->Hw, items, metas, count, &handle);
+                                    if (NT_SUCCESS(status)) rep[2] = (ULONGLONG)handle;
+                                }
+                            }
+                            if (metas) ExFreePoolWithTag(metas, 'g6GM');
+                            if (items) ExFreePoolWithTag(items, 'g6GB');
+                        }
+                    } else if (hdr[1] == GCL6_OP_GRAPH_EXEC) {
+                        ULONG handle = (ULONG)hdr[2];
+                        status = GclHwGraphExec(&ext->Hw, handle);
+                        rep[2] = NT_SUCCESS(status) ? 0ULL : (ULONGLONG)(ULONG)status;
                     } else if (hdr[1] == GCL6_OP_PIN_USER) {
                         ULONGLONG uaddr = hdr[2];
                         ULONGLONG len = hdr[3];

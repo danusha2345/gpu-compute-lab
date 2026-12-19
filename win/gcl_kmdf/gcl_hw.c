@@ -328,8 +328,9 @@ static int GclInstallUserVaspace(_In_ GCL_HW_CTX *Hw)
         ULONGLONG limit = (Hw->First & ~(align2m - 1ULL)) - (64ULL << 20);
         const ULONGLONG arenaBytes = (ULONGLONG)GCL_CODE_ARENA_CHUNKS * (ULONGLONG)GCL_CODE_ARENA_CHUNK_BYTES;
         const ULONGLONG cbConstBytes = (2ULL << 20); /* 2 MiB VRAM chunk for CB3 + CB4 */
+        const ULONGLONG graphBytes = (ULONGLONG)GCL_GRAPH_ARENA_BYTES; /* 8 MiB VRAM prebuilt QMD+CB0 */
         if (grEnd > base && grEnd < limit) base = grEnd;
-        if (limit > base + arenaBytes + cbConstBytes + (16ULL << 20) && Hw->CtrlExtPde0.Cpu && Hw->CodeArenaStagePt.Cpu && Hw->CodeArenaBuf[0].Pa) {
+        if (limit > base + arenaBytes + cbConstBytes + graphBytes + (16ULL << 20) && Hw->CtrlExtPde0.Cpu && Hw->CodeArenaStagePt.Cpu && Hw->CodeArenaBuf[0].Pa) {
             u64 *epde0 = (u64 *)Hw->CtrlExtPde0.Cpu;
             u64 *spt = (u64 *)Hw->CodeArenaStagePt.Cpu;
             u64 cbVidPa;
@@ -338,6 +339,9 @@ static int GclInstallUserVaspace(_In_ GCL_HW_CTX *Hw)
             base += arenaBytes;
             cbVidPa = base;
             base += cbConstBytes;
+            Hw->GraphArenaVidPa = base;
+            base += graphBytes;
+            Hw->GraphArenaOff = 0U;
             epde0[19U * 2U + 1U] = GclMakePdeSys(Hw->CodeArenaStagePt.Pa);
             for (cp = 0; cp < 512U; cp++) {
                 spt[cp] = GclMakePteSys(Hw->CodeArenaBuf[0].Pa + (u64)cp * GCL_PG);
@@ -349,6 +353,16 @@ static int GclInstallUserVaspace(_In_ GCL_HW_CTX *Hw)
                     epde0[(3U + ci) * 2U + 1U] = GclMakePdeSys(Hw->CodeArenaPts[ci].Pa);
                     for (cp = 0; cp < 512U; cp++) {
                         apt[cp] = GclMakePteVid(chunkPa + (u64)cp * GCL_PG);
+                    }
+                }
+            }
+            for (ci = 0; ci < GCL_GRAPH_ARENA_CHUNKS; ci++) {
+                if (Hw->GraphArenaPts[ci].Cpu) {
+                    u64 *gpt = (u64 *)Hw->GraphArenaPts[ci].Cpu;
+                    u64 chunkPa = Hw->GraphArenaVidPa + (u64)ci * (2ULL * 1024ULL * 1024ULL);
+                    epde0[(20U + ci) * 2U + 1U] = GclMakePdeSys(Hw->GraphArenaPts[ci].Pa);
+                    for (cp = 0; cp < 512U; cp++) {
+                        gpt[cp] = GclMakePteVid(chunkPa + (u64)cp * GCL_PG);
                     }
                 }
             }
@@ -565,6 +579,9 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
             push[10] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2c0U >> 2);
             push[11] = 3U;
             Hw->PushInit = TRUE;
+        } else if (s == 0U && Hw->PushInit) {
+            push = (u32 *)Hw->KernelPushBuf.Cpu;
+            push[9] = (u32)(vaQmd >> 8);
         } else if (s > 0U) {
             /* Chained via DEPENDENT_QMD0_POINTER; no pushbuffer launch needed for s > 0 */
         }
@@ -1064,6 +1081,9 @@ static VOID GclHwWorkerThread(_In_ PVOID Context)
         if (!GclAllocDma(Hw, GCL_PG, &Hw->CodeArenaPts[i])) { GclFreeDma(&Hw->CodeArenaBuf[i]); break; }
     }
     if (!GclAllocDma(Hw, GCL_PG, &Hw->CodeArenaStagePt)) goto fail;
+    for (i = 0; i < GCL_GRAPH_ARENA_CHUNKS; i++) {
+        if (!GclAllocDma(Hw, GCL_PG, &Hw->GraphArenaPts[i])) goto fail;
+    }
     if (!GclAllocDma(Hw, (SIZE_T)GCL_BATCH_SLOTS * GCL_PG, &Hw->KernelQmdBuf)) goto fail;
     if (!GclAllocDma(Hw, (SIZE_T)GCL_BATCH_SLOTS * GCL_PG, &Hw->KernelPushBuf)) goto fail;
     if (!GclAllocDma(Hw, GCL_PG, &Hw->KernelSemBuf)) goto fail;
@@ -2054,6 +2074,277 @@ BOOLEAN GclHwArenaAlloc(
     return FALSE;
 }
 
+VOID GclHwGraphsReset(_Inout_ GCL_HW_CTX *Hw)
+{
+    RtlZeroMemory(Hw->Graphs, sizeof(Hw->Graphs));
+    Hw->GraphArenaOff = 0U;
+}
+
+NTSTATUS GclHwGraphBuild(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_reads_(Count) const GCL6_LAUNCH_EX *Items,
+    _In_reads_(Count) const GCL_BATCH_META *Metas,
+    _In_ ULONG Count,
+    _Out_ ULONG *OutHandle)
+{
+    ULONG slot = GCL_MAX_GRAPHS;
+    ULONG i, s;
+    ULONG curOff;
+    ULONG totalBytes = 0U;
+    ULONG *nodeCbOff = NULL;
+    ULONG *nodeCbSize = NULL;
+    ULONG *nodeQmdOff = NULL;
+    u64 vaSem = GCL_CTRL_VA_BASE + 12ULL * GCL_PG;
+    u64 vaTailQmd = GCL_CTRL_VA_BASE + 144ULL * GCL_PG;
+    u64 baseVa;
+    PUCHAR stage = Hw->CodeArenaBuf[0].Cpu;
+    ULONG chunkStartOff = 0U;
+    ULONG chunkUsed = 0U;
+    NTSTATUS status = STATUS_SUCCESS;
+
+    *OutHandle = 0U;
+    if (!Hw->HwReady || !Hw->GraphArenaVidPa || !stage || !Hw->CodeArenaStagePt.Cpu) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    if (!Items || !Metas || Count < 2U || Count > 2048U) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    for (i = 0; i < GCL_MAX_GRAPHS; i++) {
+        if (!Hw->Graphs[i].Valid) { slot = i; break; }
+    }
+    if (slot == GCL_MAX_GRAPHS) return STATUS_INSUFFICIENT_RESOURCES;
+
+    nodeCbOff = (ULONG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)Count * 3U * sizeof(ULONG), 'g6LG');
+    if (!nodeCbOff) return STATUS_INSUFFICIENT_RESOURCES;
+    nodeCbSize = nodeCbOff + Count;
+    nodeQmdOff = nodeCbSize + Count;
+
+    for (s = 0; s < Count; s++) {
+        ULONG pbytes = (Items[s].param_bytes <= sizeof(Items[s].params)) ? Items[s].param_bytes : 0U;
+        ULONG cbSz = (0x160U + pbytes + 255U) & ~255U;
+        if (cbSz > (0x160U + 4096U)) { status = STATUS_INVALID_PARAMETER; goto out; }
+        nodeCbOff[s] = totalBytes;
+        nodeCbSize[s] = cbSz;
+        totalBytes += cbSz;
+        if (s + 1U < Count) {
+            nodeQmdOff[s] = totalBytes;
+            totalBytes += 256U;
+        } else {
+            nodeQmdOff[s] = 0U;
+        }
+    }
+    if (Hw->GraphArenaOff + totalBytes > GCL_GRAPH_ARENA_BYTES) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        goto out;
+    }
+
+    curOff = Hw->GraphArenaOff;
+    baseVa = GCL_GRAPH_ARENA_VA_BASE + (ULONGLONG)curOff;
+    chunkStartOff = 0U;
+    chunkUsed = 0U;
+
+    for (s = 0; s < Count; s++) {
+        const GCL6_LAUNCH_EX *l = &Items[s];
+        const GCL_BATCH_META *m = &Metas[s];
+        ULONG cbSz = nodeCbSize[s];
+        ULONG need = cbSz + ((s + 1U < Count) ? 256U : 0U);
+        u32 regs = (l->regs < 16U) ? 16U : (l->regs > 255U ? 255U : l->regs);
+        u32 smemAligned = (l->shared_bytes + 255U) & ~255U;
+        u32 smemCfg = 1U;
+        u32 *cb;
+        u32 *qmd;
+        u64 vaCb = baseVa + (ULONGLONG)nodeCbOff[s];
+        u64 sCodeVa = m->CodeVa;
+
+        if (!sCodeVa) { status = STATUS_INVALID_PARAMETER; goto out; }
+        if (chunkUsed + need > GCL_CODE_ARENA_CHUNK_BYTES) {
+            KeMemoryBarrier();
+            status = GclHwCopyD2D(Hw, GCL_CODE_ARENA_STAGE_VA, baseVa + (ULONGLONG)chunkStartOff, chunkUsed);
+            if (!NT_SUCCESS(status)) goto out;
+            chunkStartOff += chunkUsed;
+            chunkUsed = 0U;
+        }
+
+        if (smemAligned > 65536U)      smemCfg = 26U;
+        else if (smemAligned > 32768U) smemCfg = 17U;
+        else if (smemAligned > 16384U) smemCfg = 9U;
+        else if (smemAligned > 8192U)  smemCfg = 5U;
+        else if (smemAligned > 0U)     smemCfg = 3U;
+
+        cb = (u32 *)(stage + chunkUsed);
+        RtlZeroMemory(cb, cbSz);
+        cb[0] = l->block[0] ? l->block[0] : 1U;
+        cb[1] = l->block[1] ? l->block[1] : 1U;
+        cb[2] = l->block[2] ? l->block[2] : 1U;
+        cb[3] = l->grid[0] ? l->grid[0] : 1U;
+        cb[4] = l->grid[1] ? l->grid[1] : 1U;
+        cb[5] = l->grid[2] ? l->grid[2] : 1U;
+        cb[6] = 0xfe000000U;
+        cb[7] = 0U;
+        cb[8] = 0xff000000U;
+        cb[9] = 0U;
+        if (l->param_bytes && l->param_bytes <= sizeof(l->params)) {
+            RtlCopyMemory((PUCHAR)cb + 0x160, l->params, l->param_bytes);
+        }
+        chunkUsed += cbSz;
+
+        if (s + 1U < Count) {
+            qmd = (u32 *)(stage + chunkUsed);
+            chunkUsed += 256U;
+        } else {
+            qmd = Hw->Graphs[slot].TailQmd;
+        }
+        RtlZeroMemory(qmd, 64 * sizeof(u32));
+        qmd[4] = 1U << 6;
+        qmd[5] = (s == 0U) ? (0x28U << 26) : (0x08U << 26);
+        qmd[11] = ((s + 1U == Count) ? (1U << 16) : 0U) | (1U << 26);
+        qmd[12] = cb[3];
+        qmd[13] = cb[4];
+        qmd[14] = cb[5];
+        if (s + 1U < Count) {
+            u64 nextVa = (s + 2U < Count) ? (baseVa + (ULONGLONG)nodeQmdOff[s + 1U]) : vaTailQmd;
+            qmd[15] = (u32)(nextVa >> 8);
+            qmd[16] = 1U | (1U << 1) | (1U << 4); /* DEPENDENT_QMD0: ENABLE | ACTION_SCHEDULE | PREFETCH */
+        }
+        qmd[17] = (smemAligned & 0x3ffffU) | (smemCfg << 18) | (26U << 25);
+        qmd[18] = (3U << 4) | (cb[0] << 16);
+        qmd[19] = cb[1] | (cb[2] << 16);
+        qmd[20] = 1U | (regs << 8) | (smemCfg << 17);
+        qmd[23] = (1U << 27);
+        if (s + 1U == Count) {
+            qmd[24] = (u32)vaSem;
+            qmd[25] = (u32)(vaSem >> 32) | (1U << 19) | (1U << 23) | (1U << 30);
+        }
+        qmd[32] = (u32)vaCb;
+        qmd[33] = (u32)(vaCb >> 32) | (1U << 18) | ((cbSz / 16U) << 19);
+        if (m->Cb2Va && m->Cb2Bytes > 0U && m->Cb2Bytes <= GCL_CB2_MAX_BYTES) {
+            u32 c2Units = (m->Cb2Bytes + 15U) / 16U;
+            qmd[20] |= (1U << 2);
+            qmd[36] = (u32)m->Cb2Va;
+            qmd[37] = (u32)(m->Cb2Va >> 32) | (1U << 18) | (c2Units << 19);
+        }
+        if (Hw->Cb3Bytes > 0U && Hw->Cb3Bytes <= GCL_CB3_MAX_BYTES) {
+            u32 c3Units = (Hw->Cb3Bytes + 15U) / 16U;
+            qmd[20] |= (1U << 3);
+            qmd[38] = (u32)GCL_CB3_EXT_VA;
+            qmd[39] = (u32)(GCL_CB3_EXT_VA >> 32) | (1U << 18) | (c3Units << 19);
+        }
+        if (Hw->Cb4Bytes > 0U && Hw->Cb4Bytes <= GCL_CB4_MAX_BYTES) {
+            u32 c4Units = (Hw->Cb4Bytes + 15U) / 16U;
+            qmd[20] |= (1U << 4);
+            qmd[40] = (u32)GCL_CB4_EXT_VA;
+            qmd[41] = (u32)(GCL_CB4_EXT_VA >> 32) | (1U << 18) | (c4Units << 19);
+        }
+        qmd[48] = (u32)sCodeVa;
+        qmd[49] = (u32)(sCodeVa >> 32);
+        qmd[51] = 0x86U << 24;
+    }
+
+    if (chunkUsed > 0U) {
+        KeMemoryBarrier();
+        status = GclHwCopyD2D(Hw, GCL_CODE_ARENA_STAGE_VA, baseVa + (ULONGLONG)chunkStartOff, chunkUsed);
+        if (!NT_SUCCESS(status)) goto out;
+    }
+
+    Hw->Graphs[slot].Valid = TRUE;
+    Hw->Graphs[slot].Count = Count;
+    Hw->Graphs[slot].StartQmdVa = baseVa + (ULONGLONG)nodeQmdOff[0];
+    Hw->GraphArenaOff = curOff + totalBytes;
+    Hw->DataDirty = TRUE;
+    *OutHandle = slot + 1U;
+out:
+    if (nodeCbOff) ExFreePoolWithTag(nodeCbOff, 'g6LG');
+    return status;
+}
+
+NTSTATUS GclHwGraphExec(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONG Handle)
+{
+    GCL_PREBUILT_GRAPH *g;
+    volatile u32 *sem = (volatile u32 *)Hw->KernelSemBuf.Cpu;
+    u64 *ring = (u64 *)(Hw->ImageBuf.Cpu + 5U * GCL_PG);
+    u32 *push = (u32 *)Hw->KernelPushBuf.Cpu;
+    u32 *tail = (u32 *)Hw->KernelQmdBuf.Cpu;
+    u64 paUserd = Hw->ApAddr[1];
+    u32 selUserd = (u32)((paUserd & ~(u64)(1048576ULL - 1ULL)) >> 16);
+    u32 offUserd = GCL_APERTURE + (u32)(paUserd & (1048576ULL - 1ULL));
+    u32 nextPut;
+    u32 tag;
+    u64 vaPush0 = GCL_CTRL_VA_BASE + 208ULL * GCL_PG;
+    u64 qpcFreq = Hw->QpcFreq ? (u64)Hw->QpcFreq : 10000000ULL;
+    u64 deadline = 0ULL;
+    u32 spins = 0U;
+
+    if (!Hw->HwReady || Handle == 0U || Handle > GCL_MAX_GRAPHS) return STATUS_INVALID_PARAMETER;
+    g = &Hw->Graphs[Handle - 1U];
+    if (!g->Valid || !g->StartQmdVa) return STATUS_INVALID_PARAMETER;
+
+    ExAcquireFastMutex(&Hw->SubmitLock);
+    if (Hw->KernelSemBuf.Cpu) {
+        volatile u32 *umState = (volatile u32 *)(Hw->KernelSemBuf.Cpu + 0x100);
+        if (umState[0] > Hw->NextTag) Hw->NextTag = umState[0];
+        if (umState[2] == 1U) { Hw->Put = umState[1]; umState[2] = 0U; }
+    }
+    tag = ++Hw->NextTag;
+    if (!tag) tag = ++Hw->NextTag;
+    nextPut = Hw->Put;
+
+    RtlCopyMemory(tail, g->TailQmd, sizeof(g->TailQmd));
+    tail[26] = tag;
+    Hw->Qmd0Init = FALSE;
+
+    if (!Hw->PushInit) {
+        push[0]  = (1U << 29) | (1U << 16) | (1U << 13) | (0x000U >> 2);
+        push[1]  = 0xc7c0U;
+        push[2]  = (1U << 29) | (2U << 16) | (1U << 13) | (0x2a0U >> 2);
+        push[3]  = 0U;
+        push[4]  = 0xfe000000U;
+        push[5]  = (1U << 29) | (2U << 16) | (1U << 13) | (0x7b0U >> 2);
+        push[6]  = 0U;
+        push[7]  = 0xff000000U;
+        push[8]  = (1U << 29) | (1U << 16) | (1U << 13) | (0x2b4U >> 2);
+        push[10] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2c0U >> 2);
+        push[11] = 3U;
+        Hw->PushInit = TRUE;
+    }
+    push[9] = (u32)(g->StartQmdVa >> 8);
+    ring[nextPut] = vaPush0 | (12ULL << 42);
+    nextPut = (nextPut + 1U) % 512U;
+
+    if (tag == 1U) *sem = 0;
+    if (Hw->DataDirty) GclTlbInvalidate(Hw);
+    KeMemoryBarrier();
+    if (Hw->LastWindow != selUserd) {
+        MmioW32(Hw, GCL_WINDOW, selUserd);
+        if (MmioR32(Hw, GCL_WINDOW) != selUserd) { ExReleaseFastMutex(&Hw->SubmitLock); return STATUS_DEVICE_HARDWARE_ERROR; }
+        Hw->LastWindow = selUserd;
+    }
+    MmioW32(Hw, offUserd + GCL_GP_PUT, nextPut);
+    _ReadWriteBarrier();
+    MmioW32(Hw, GCL_DOORBELL, Hw->Runlist << 16);
+    Hw->Put = nextPut;
+    Hw->DataDirty = FALSE;
+
+    while (*sem != tag) {
+        if ((++spins & 511U) == 0U) {
+            u64 now = (u64)KeQueryPerformanceCounter(NULL).QuadPart;
+            if (!deadline) deadline = now + (qpcFreq * 3ULL);
+            else if (now >= deadline) {
+                Hw->SeqDiag[0] = MmioR32(Hw, 0x400108U);
+                Hw->SeqDiag[1] = MmioR32(Hw, 0x400700U);
+                Hw->SeqDiag[2] = MmioR32(Hw, 0x400704U);
+                Hw->SeqDiag[3] = MmioR32(Hw, 0x400708U);
+                ExReleaseFastMutex(&Hw->SubmitLock);
+                return STATUS_IO_TIMEOUT;
+            }
+            YieldProcessor();
+        }
+    }
+    ExReleaseFastMutex(&Hw->SubmitLock);
+    return STATUS_SUCCESS;
+}
+
 VOID GclHwArenaReset(_Inout_ GCL_HW_CTX *Hw)
 {
     Hw->CodeArenaChunk = 0U;
@@ -2274,6 +2565,9 @@ VOID GclHwStop(_Inout_ GCL_HW_CTX *Hw)
         GclFreeDma(&Hw->CodeArenaPts[i]);
     }
     GclFreeDma(&Hw->CodeArenaStagePt);
+    for (i = 0; i < GCL_GRAPH_ARENA_CHUNKS; i++) {
+        GclFreeDma(&Hw->GraphArenaPts[i]);
+    }
     GclFreeDma(&Hw->CtrlExtPts[2]);
     GclFreeDma(&Hw->KernelQmdBuf);
     GclFreeDma(&Hw->KernelPushBuf);

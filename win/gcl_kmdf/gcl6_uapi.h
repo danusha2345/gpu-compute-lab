@@ -38,6 +38,8 @@ typedef uint64_t __u64;
 #define GCL6_OP_PIN_UVA         35ULL
 #define GCL6_OP_UNPIN_UVA       36ULL
 #define GCL6_OP_SET_CB4         37ULL
+#define GCL6_OP_GRAPH_BUILD     38ULL
+#define GCL6_OP_GRAPH_EXEC      39ULL
 
 #define GCL6_LAUNCH_BATCH_SYNC  1U
 #define GCL6_XFER_STAGE_D2H     2U

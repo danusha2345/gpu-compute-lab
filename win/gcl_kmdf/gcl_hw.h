@@ -77,6 +77,10 @@
 #define GCL_CODE_ARENA_CHUNK_BYTES (2U * 1024U * 1024U) /* 2 MiB per chunk = 32 MiB total */
 #define GCL_CODE_ARENA_VA_BASE (GCL_CTRL_EXT_VA_BASE + 0x600000ULL) /* PDE0[3..18] */
 #define GCL_CODE_ARENA_STAGE_VA (GCL_CTRL_EXT_VA_BASE + 0x2600000ULL) /* PDE0[19] sysmem staging -> VRAM copy */
+#define GCL_GRAPH_ARENA_CHUNKS 16U
+#define GCL_GRAPH_ARENA_BYTES (GCL_GRAPH_ARENA_CHUNKS * 2U * 1024U * 1024U) /* 32 MiB VRAM prebuilt QMD+CB0 */
+#define GCL_GRAPH_ARENA_VA_BASE (GCL_CTRL_EXT_VA_BASE + 0x2800000ULL) /* PDE0[20..35] */
+#define GCL_MAX_GRAPHS 128U
 #define GCL_MAX_VA_SPANS 8192U
 #define GCL_MAX_VRAM_SPANS 8192U
 
@@ -120,6 +124,13 @@ typedef struct _GCL_BATCH_META {
     ULONG Cb2Bytes;
     ULONG Pad;
 } GCL_BATCH_META;
+
+typedef struct _GCL_PREBUILT_GRAPH {
+    BOOLEAN Valid;
+    ULONG Count;
+    ULONGLONG StartQmdVa;
+    ULONG TailQmd[64];
+} GCL_PREBUILT_GRAPH;
 
 typedef struct _GCL_HW_CTX {
     WDFDEVICE Device;
@@ -198,6 +209,10 @@ typedef struct _GCL_HW_CTX {
     GCL_DMA_BUF CodeArenaPts[GCL_CODE_ARENA_CHUNKS];
     GCL_DMA_BUF CodeArenaStagePt;
     ULONGLONG CodeArenaVidPa;
+    GCL_DMA_BUF GraphArenaPts[GCL_GRAPH_ARENA_CHUNKS];
+    ULONGLONG GraphArenaVidPa;
+    ULONG GraphArenaOff;
+    GCL_PREBUILT_GRAPH Graphs[GCL_MAX_GRAPHS];
     ULONG CodeArenaChunk;
     ULONG CodeArenaOff;
     ULONG Cb3Bytes;              /* CB3 (.nv.constant3) */
@@ -383,6 +398,16 @@ NTSTATUS GclHwSetConstBuf(
     _In_ ULONG Slot,
     _In_reads_bytes_(Bytes) const VOID *Data,
     _In_ ULONG Bytes);
+VOID GclHwGraphsReset(_Inout_ GCL_HW_CTX *Hw);
+NTSTATUS GclHwGraphBuild(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_reads_(Count) const GCL6_LAUNCH_EX *Items,
+    _In_reads_(Count) const GCL_BATCH_META *Metas,
+    _In_ ULONG Count,
+    _Out_ ULONG *OutHandle);
+NTSTATUS GclHwGraphExec(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONG Handle);
 NTSTATUS GclHwSubmitBatchMeta(
     _Inout_ GCL_HW_CTX *Hw,
     _In_reads_(Count) const GCL6_LAUNCH_EX *Items,

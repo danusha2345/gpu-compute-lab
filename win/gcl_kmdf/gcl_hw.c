@@ -458,7 +458,9 @@ static NTSTATUS GclHwEnsureLocalMem(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG MaxLmemBy
     perTpc = (perWarp * 48ULL * 2ULL + 0x7fffULL) & ~0x7fffULL;
 
     for (ti = 0; ti < 2U; ti++) {
-        ULONGLONG totalBytes = perTpc * tpcTry[ti];
+        ULONGLONG totalBytes = (perTpc * tpcTry[ti] + 0x1fffffULL) & ~0x1fffffULL;
+        /* Keep LocalMemVa 2 MiB aligned via GclHwMapBigVram (needPages > 4096). */
+        if (totalBytes < 0x01200000ULL) totalBytes = 0x01200000ULL;
         newVa = 0ULL;
         newPhys = 0ULL;
         newPages = 0U;
@@ -737,10 +739,10 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
                     Hw->LastWindow = selUserd;
                 }
                 Hw->PendingSemVal = ((u64)MmioR32(Hw, offUserd + GCL_GP_GET) << 32) | *sem;
-                Hw->SeqDiag[0] = MmioR32(Hw, 0x400108U); /* PGRAPH_EXCEPTION */
-                Hw->SeqDiag[1] = MmioR32(Hw, 0x400700U); /* PGRAPH_STATUS */
-                Hw->SeqDiag[2] = MmioR32(Hw, 0x400704U); /* PGRAPH_TRAPPED_ADDR */
-                Hw->SeqDiag[3] = MmioR32(Hw, 0x400708U); /* PGRAPH_TRAPPED_DATA_LO */
+                Hw->SeqDiag[0] = MmioR32(Hw, 0x400100U); /* PGRAPH_INTR */
+                Hw->SeqDiag[1] = MmioR32(Hw, 0x400108U); /* PGRAPH_EXCEPTION */
+                Hw->SeqDiag[2] = MmioR32(Hw, 0x400700U); /* PGRAPH_STATUS */
+                Hw->SeqDiag[3] = MmioR32(Hw, 0x400704U); /* PGRAPH_TRAPPED_ADDR */
                 Hw->PushInit = FALSE;
                 Hw->Qmd0Init = FALSE;
                 Hw->LastGraphHandle = 0U;

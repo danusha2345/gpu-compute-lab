@@ -242,11 +242,12 @@ static CUresult flush_dev_batch(int dev) {
             GCL6_REQ_PKT pkt = { (uint64_t)(uintptr_t)hdr, 64, 0, (uint64_t)(uintptr_t)rep, 64, 0, 0, 0, 0 };
             DWORD r2 = 0;
             DeviceIoControl(dc->h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &r2, NULL);
-            fprintf(stderr, "[nvcuda] LAUNCH_FAST fail gle=%lu pid=%u g=%u,%u,%u b=%u,%u,%u regs=%u sh=%u pb=%u ready=%llu rc=%d sem=%llu exc=%08x st=%08x\n",
+            fprintf(stderr, "[nvcuda] LAUNCH_FAST fail gle=%lu pid=%u g=%u,%u,%u b=%u,%u,%u regs=%u sh=%u lm=%u pb=%u ready=%llu rc=%d sem=%llu exc=%08x st=%08x addr=%08x data=%08x\n",
                     (unsigned long)gle, ex->prog_id, ex->grid[0], ex->grid[1], ex->grid[2],
-                    ex->block[0], ex->block[1], ex->block[2], ex->regs, ex->shared_bytes, ex->param_bytes,
+                    ex->block[0], ex->block[1], ex->block[2], ex->regs, ex->shared_bytes, ex->lmem_bytes, ex->param_bytes,
                     (unsigned long long)rep[2], (int32_t)(uint32_t)rep[3],
-                    (unsigned long long)rep[4], (uint32_t)rep[6], (uint32_t)(rep[6] >> 32));
+                    (unsigned long long)rep[4], (uint32_t)rep[6], (uint32_t)(rep[6] >> 32),
+                    (uint32_t)rep[7], (uint32_t)(rep[7] >> 32));
             fflush(stderr);
             return CUDA_ERROR_UNKNOWN;
         }
@@ -1363,6 +1364,11 @@ DLLEXPORT CUresult cuModuleUnload(CUmodule hmod) {
     return CUDA_SUCCESS;
 }
 
+typedef struct {
+    uint32_t st_name; uint8_t st_info, st_other; uint16_t st_shndx;
+    uint64_t st_value, st_size;
+} gcl_elf64_sym_t;
+
 DLLEXPORT CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name) {
     NLOG("[nvcuda] cuModuleGetFunction(%s)\n", name ? name : "?");
     if (!hfunc || !hmod || !name || !g_ndevs) return CUDA_ERROR_INVALID_VALUE;
@@ -1447,6 +1453,43 @@ DLLEXPORT CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const c
             if (fmt == 4) p += asz;
         }
     }
+    /* NVIDIA nvcc stores EIATTR_FRAME_SIZE (0x11) and EIATTR_MIN_STACK_SIZE (0x12)
+     * in the module-wide .nv.info section keyed by STT_FUNC symbol index.
+     * Note: a single .text.<name> section may have multiple STT_FUNC symbols
+     * (weak aliases/helpers before the real STB_GLOBAL entry at sh_info & 0x00FFFFFF),
+     * so match every STT_FUNC symbol belonging to section ti. */
+    {
+        int mi = mod_find_sh(m, sh, shstr, ".nv.info");
+        int symi = -1;
+        for (int s = 0; s < eh->e_shnum; s++) {
+            if (sh[s].sh_type == 2 /* SHT_SYMTAB */) { symi = s; break; }
+        }
+        if (mi >= 0 && symi >= 0 && sh[symi].sh_entsize >= sizeof(gcl_elf64_sym_t)) {
+            const uint8_t *symbase = b + sh[symi].sh_offset;
+            size_t esz = (size_t)sh[symi].sh_entsize;
+            size_t nsyms = (size_t)(sh[symi].sh_size / esz);
+            const uint8_t *d = b + sh[mi].sh_offset;
+            size_t p = 0;
+            while (p + 4 <= sh[mi].sh_size) {
+                uint8_t fmt = d[p], attr = d[p + 1];
+                uint16_t asz = *(const uint16_t *)(d + p + 2);
+                p += 4;
+                if (fmt == 4 && p + asz > sh[mi].sh_size) break;
+                if (fmt == 4 && (attr == 0x11 || attr == 0x12) && asz >= 8) {
+                    uint32_t sym_idx = *(const uint32_t *)(d + p);
+                    uint32_t v = *(const uint32_t *)(d + p + 4);
+                    if (sym_idx < nsyms) {
+                        const gcl_elf64_sym_t *sym = (const gcl_elf64_sym_t *)(symbase + (size_t)sym_idx * esz);
+                        if (sym->st_shndx == (uint16_t)ti && (sym->st_info & 0x0F) == 2 /* STT_FUNC */) {
+                            if (attr == 0x11 && v > frame_sz) frame_sz = v;
+                            if (attr == 0x12 && v > stack_sz) stack_sz = v;
+                        }
+                    }
+                }
+                if (fmt == 4) p += asz;
+            }
+        }
+    }
     {
         uint32_t max_lmem = local_sz;
         if (frame_sz > max_lmem) max_lmem = frame_sz;
@@ -1467,10 +1510,6 @@ DLLEXPORT CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const c
 }
 
 DLLEXPORT CUresult cuModuleGetGlobal_v2(CUdeviceptr *dptr, size_t *bytes, CUmodule hmod, const char *name);
-typedef struct {
-    uint32_t st_name; uint8_t st_info, st_other; uint16_t st_shndx;
-    uint64_t st_value, st_size;
-} gcl_elf64_sym_t;
 static CUresult ensure_prog_loaded(gcl_drv_func *fn) {
     if (fn->mod && fn->mod->cubin && g_ndevs > 0) {
         static gcl_drv_mod *g_last_cb3_mod[GCL_MAX_DEVS] = { 0 };

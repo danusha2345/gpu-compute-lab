@@ -309,6 +309,7 @@ typedef struct _GCL_HW_CTX {
     ULONG LastCb2Bytes;
     UINT32 LastWindow;
     BOOLEAN DataDirty;
+    BOOLEAN TlbDirty;
     BOOLEAN PushInit;
     BOOLEAN Qmd0Init;
     LONGLONG QpcFreq;

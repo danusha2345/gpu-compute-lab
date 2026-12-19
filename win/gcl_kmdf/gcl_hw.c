@@ -402,6 +402,7 @@ static int GclInstallUserVaspace(_In_ GCL_HW_CTX *Hw)
 
     Hw->LastWindow = 0xFFFFFFFFU;
     Hw->DataDirty = TRUE;
+    Hw->TlbDirty = TRUE;
     {
         LARGE_INTEGER fq;
         KeQueryPerformanceCounter(&fq);
@@ -596,7 +597,7 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
     }
 
     if (tag == 1U) *sem = 0;
-    if (Hw->DataDirty) GclTlbInvalidate(Hw);
+    if (Hw->TlbDirty) { GclTlbInvalidate(Hw); Hw->TlbDirty = FALSE; }
     KeMemoryBarrier();
 
     if (Hw->LastWindow != selUserd) {
@@ -1345,6 +1346,7 @@ static NTSTATUS GclHwMapPagesInternal(
     Hw->TotalMappedPages += PageCount;
     Hw->LastWindow = 0xFFFFFFFFU;
     Hw->DataDirty = TRUE;
+    Hw->TlbDirty = TRUE;
     {
         LARGE_INTEGER fq;
         KeQueryPerformanceCounter(&fq);
@@ -1451,6 +1453,7 @@ static NTSTATUS GclHwMapBigVram(
     }
     Hw->LastWindow = 0xFFFFFFFFU;
     Hw->DataDirty = TRUE;
+    Hw->TlbDirty = TRUE;
     {
         LARGE_INTEGER fq;
         KeQueryPerformanceCounter(&fq);
@@ -1560,6 +1563,7 @@ NTSTATUS GclHwMapBigSys(
     }
     Hw->LastWindow = 0xFFFFFFFFU;
     Hw->DataDirty = TRUE;
+    Hw->TlbDirty = TRUE;
     {
         LARGE_INTEGER fq;
         KeQueryPerformanceCounter(&fq);
@@ -1598,6 +1602,7 @@ static VOID GclHwUnmapBigVram(
     }
     Hw->LastWindow = 0xFFFFFFFFU;
     Hw->DataDirty = TRUE;
+    Hw->TlbDirty = TRUE;
     {
         LARGE_INTEGER fq;
         KeQueryPerformanceCounter(&fq);
@@ -1860,6 +1865,7 @@ NTSTATUS GclHwCopyVram(
                 ((u64 *)Hw->UserPts[ptIdx].Cpu)[slot % 512U] = GclMakePteSys((u64)pfns[i] << 12);
             }
             Hw->DataDirty = TRUE;
+            Hw->TlbDirty = TRUE;
             KeMemoryBarrier();
             ExReleaseFastMutex(&Hw->SubmitLock);
             half ^= 1U;
@@ -1918,6 +1924,7 @@ VOID GclHwUnmapPages(
     if (Hw->TotalMappedPages >= PageCount) Hw->TotalMappedPages -= PageCount;
     Hw->LastWindow = 0xFFFFFFFFU;
     Hw->DataDirty = TRUE;
+    Hw->TlbDirty = TRUE;
     {
         LARGE_INTEGER fq;
         KeQueryPerformanceCounter(&fq);
@@ -2313,7 +2320,7 @@ NTSTATUS GclHwGraphExec(
     nextPut = (nextPut + 1U) % 512U;
 
     if (tag == 1U) *sem = 0;
-    if (Hw->DataDirty) GclTlbInvalidate(Hw);
+    if (Hw->TlbDirty) { GclTlbInvalidate(Hw); Hw->TlbDirty = FALSE; }
     KeMemoryBarrier();
     if (Hw->LastWindow != selUserd) {
         MmioW32(Hw, GCL_WINDOW, selUserd);

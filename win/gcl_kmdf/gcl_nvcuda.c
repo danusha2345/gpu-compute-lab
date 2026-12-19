@@ -1161,7 +1161,13 @@ DLLEXPORT CUresult cuMemsetD8_v2(CUdeviceptr dstDevice, unsigned char uc, size_t
     while (filled < N) {
         size_t step = ((N - filled) < filled) ? (N - filled) : filled;
         step &= ~(size_t)15;
-        if (!step) break;
+        if (!step) {
+            uint8_t tail[16];
+            memset(tail, uc, N - filled);
+            r = cuMemcpyHtoD_v2(dstDevice + filled, tail, N - filled);
+            if (r != CUDA_SUCCESS) return r;
+            break;
+        }
         r = cuMemcpyDtoD_v2(dstDevice + filled, dstDevice, step);
         if (r != CUDA_SUCCESS) return r;
         filled += step;
@@ -1700,10 +1706,56 @@ DLLEXPORT CUresult cuLaunchKernel(
 }
 
 /* ===== Streams / Events / Peer / Errors ===== */
-DLLEXPORT CUresult cuStreamCreate(CUstream *phStream, unsigned int Flags) { (void)Flags; if (phStream) *phStream = NULL; return CUDA_SUCCESS; }
-DLLEXPORT CUresult cuStreamDestroy_v2(CUstream hStream) { (void)hStream; return CUDA_SUCCESS; }
-DLLEXPORT CUresult cuStreamSynchronize(CUstream hStream) { (void)hStream; return flush_all_batches(); }
-DLLEXPORT CUresult cuStreamQuery(CUstream hStream) { (void)hStream; return flush_all_batches(); }
+#define GCL_STREAM_MAGIC 0x5354524DU
+typedef struct {
+    uint32_t magic;
+    uint32_t flags;
+    int priority;
+    int dev;
+    unsigned long long id;
+} gcl_drv_stream;
+static volatile LONG64 g_next_stream_id = 100;
+static int gcl_is_stream(CUstream h) {
+    return ((uintptr_t)h > 4096U) && (((const gcl_drv_stream *)h)->magic == GCL_STREAM_MAGIC);
+}
+DLLEXPORT CUresult cuStreamCreateWithPriority(CUstream *phStream, unsigned int flags, int priority);
+DLLEXPORT CUresult cuStreamCreate(CUstream *phStream, unsigned int Flags) {
+    return cuStreamCreateWithPriority(phStream, Flags, 0);
+}
+DLLEXPORT CUresult cuStreamDestroy_v2(CUstream hStream) {
+    if (gcl_is_stream(hStream)) {
+        gcl_drv_stream *s = (gcl_drv_stream *)hStream;
+        s->magic = 0U;
+        free(s);
+    }
+    return CUDA_SUCCESS;
+}
+static CUresult gcl_query_hw_pending(int dev) {
+    if (dev < 0 || dev >= g_ndevs) return CUDA_SUCCESS;
+    gcl_drv_dev *dc = &g_devs[dev];
+    if (!dc->hw_pending) return CUDA_SUCCESS;
+    uint64_t hdr[8] = { GCL6_MAGIC, GCL6_OP_HW_STATUS, 0, 0, 0, 0, 0, 0 }, rep[8] = { 0 };
+    GCL6_REQ_PKT pkt = { (uint64_t)(uintptr_t)hdr, 64, 0, (uint64_t)(uintptr_t)rep, 64, 0, 0, 0, 0 };
+    DWORD r2 = 0;
+    if (DeviceIoControl(dc->h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &r2, NULL)) {
+        if (rep[2] & 2ULL) return CUDA_ERROR_NOT_READY;
+    }
+    dc->hw_pending = 0;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuStreamSynchronize(CUstream hStream) {
+    (void)hStream;
+    CUresult r = flush_all_batches();
+    if (r != CUDA_SUCCESS) return r;
+    if (g_ndevs > 0 && g_devs[g_cur_dev].hw_pending) sync_dev_hw(g_cur_dev);
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuStreamQuery(CUstream hStream) {
+    (void)hStream;
+    CUresult r = flush_all_batches();
+    if (r != CUDA_SUCCESS) return r;
+    return gcl_query_hw_pending(g_cur_dev);
+}
 DLLEXPORT CUresult cuEventCreate(CUevent *phEvent, unsigned int Flags) {
     (void)Flags;
     if (!phEvent) return CUDA_ERROR_INVALID_VALUE;
@@ -1719,8 +1771,19 @@ DLLEXPORT CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
     ((gcl_drv_event *)hEvent)->recorded = 1;
     return CUDA_SUCCESS;
 }
-DLLEXPORT CUresult cuEventSynchronize(CUevent hEvent) { (void)hEvent; return flush_all_batches(); }
-DLLEXPORT CUresult cuEventQuery(CUevent hEvent) { (void)hEvent; return flush_all_batches(); }
+DLLEXPORT CUresult cuEventSynchronize(CUevent hEvent) {
+    (void)hEvent;
+    CUresult r = flush_all_batches();
+    if (r != CUDA_SUCCESS) return r;
+    if (g_ndevs > 0 && g_devs[g_cur_dev].hw_pending) sync_dev_hw(g_cur_dev);
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuEventQuery(CUevent hEvent) {
+    (void)hEvent;
+    CUresult r = flush_all_batches();
+    if (r != CUDA_SUCCESS) return r;
+    return gcl_query_hw_pending(g_cur_dev);
+}
 DLLEXPORT CUresult cuEventElapsedTime(float *pMilliseconds, CUevent hStart, CUevent hEnd) {
     if (!pMilliseconds || !hStart || !hEnd) return CUDA_ERROR_INVALID_VALUE;
     if (!g_qpc_freq.QuadPart) QueryPerformanceFrequency(&g_qpc_freq);
@@ -3431,11 +3494,17 @@ DLLEXPORT CUresult cuStreamAttachMemAsync(CUstream hStream, CUdeviceptr dptr, si
 }
 
 DLLEXPORT CUresult cuCtxResetPersistingL2Cache(void) { return CUDA_SUCCESS; }
-DLLEXPORT CUresult cuStreamGetFlags(CUstream hStream, unsigned int *flags) { (void)hStream; if (flags) *flags = 0; return CUDA_SUCCESS; }
-DLLEXPORT CUresult cuStreamGetPriority(CUstream hStream, int *priority) { (void)hStream; if (priority) *priority = 0; return CUDA_SUCCESS; }
+DLLEXPORT CUresult cuStreamGetFlags(CUstream hStream, unsigned int *flags) {
+    if (flags) *flags = gcl_is_stream(hStream) ? ((const gcl_drv_stream *)hStream)->flags : 0U;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuStreamGetPriority(CUstream hStream, int *priority) {
+    if (priority) *priority = gcl_is_stream(hStream) ? ((const gcl_drv_stream *)hStream)->priority : 0;
+    return CUDA_SUCCESS;
+}
 DLLEXPORT CUresult cuStreamGetCtx(CUstream hStream, CUcontext *pctx) { (void)hStream; return cuCtxGetCurrent(pctx); }
 DLLEXPORT CUresult cuStreamGetId(CUstream hStream, unsigned long long *streamId) {
-    if (streamId) *streamId = (unsigned long long)(uintptr_t)hStream;
+    if (streamId) *streamId = gcl_is_stream(hStream) ? ((const gcl_drv_stream *)hStream)->id : (unsigned long long)(uintptr_t)hStream;
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuStreamGetAttribute(CUstream hStream, int attr, void *value_out) {
@@ -3599,11 +3668,22 @@ DLLEXPORT CUresult cuPointerGetAttributes(unsigned int numAttributes, int *attri
 }
 
 DLLEXPORT CUresult cuStreamCreateWithPriority(CUstream *phStream, unsigned int flags, int priority) {
-    (void)flags; (void)priority;
-    return cuStreamCreate(phStream, flags);
+    if (!phStream) return CUDA_ERROR_INVALID_VALUE;
+    gcl_drv_stream *s = (gcl_drv_stream *)calloc(1, sizeof(*s));
+    if (!s) return CUDA_ERROR_OUT_OF_MEMORY;
+    s->magic = GCL_STREAM_MAGIC;
+    s->flags = flags;
+    s->priority = priority;
+    s->dev = g_cur_dev;
+    s->id = (unsigned long long)InterlockedIncrement64(&g_next_stream_id);
+    *phStream = (CUstream)s;
+    return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuStreamGetDevice(CUstream hStream, CUdevice *device) {
-    (void)hStream;
+    if (gcl_is_stream(hStream) && device) {
+        *device = ((const gcl_drv_stream *)hStream)->dev;
+        return CUDA_SUCCESS;
+    }
     return cuCtxGetDevice(device);
 }
 DLLEXPORT CUresult cuEventRecordWithFlags(CUevent hEvent, CUstream hStream, unsigned int flags) {

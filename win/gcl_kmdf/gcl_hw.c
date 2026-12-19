@@ -2536,6 +2536,23 @@ NTSTATUS GclHwWaitPending(_Inout_ GCL_HW_CTX *Hw)
     return st;
 }
 
+BOOLEAN GclHwIsPending(_Inout_ GCL_HW_CTX *Hw)
+{
+    u32 waitTag = Hw->PendingTag;
+    if (!waitTag) return FALSE;
+    if (!Hw->KernelSemBuf.Cpu) {
+        Hw->PendingTag = 0U;
+        return FALSE;
+    }
+    if (*(volatile u32 *)Hw->KernelSemBuf.Cpu == waitTag) {
+        Hw->PendingSemVal = waitTag;
+        Hw->PendingTag = 0U;
+        Hw->PendingRc = 0;
+        return FALSE;
+    }
+    return TRUE;
+}
+
 VOID GclHwGraphsReset(_Inout_ GCL_HW_CTX *Hw)
 {
     GclHwWaitPending(Hw);

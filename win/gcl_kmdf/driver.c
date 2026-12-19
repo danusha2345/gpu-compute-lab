@@ -1090,7 +1090,7 @@ VOID Gcl6EvtIoDeviceControl(
                         rep[6] = ((ULONGLONG)ext->Hw.VmWords[33] | ((ULONGLONG)ext->Hw.VmWords[34] << 32));
                         rep[7] = ((ULONGLONG)(ext->Hw.GrBacked | (ext->Hw.GrFreed << 4) | (ext->Hw.GrEnabled << 8)) | ((ULONGLONG)ext->Hw.VmWords[37] << 32));
                     } else if (hdr[1] == GCL6_OP_HW_STATUS) {
-                        rep[2] = ext->Hw.HwReady ? 1ULL : 0ULL;
+                        rep[2] = (ext->Hw.HwReady ? 1ULL : 0ULL) | (GclHwIsPending(&ext->Hw) ? 2ULL : 0ULL);
                         rep[3] = (ULONGLONG)(UINT32)ext->Hw.PendingRc;
                         rep[4] = ext->Hw.PendingSemVal;
                         rep[5] = ((ULONGLONG)ext->Hw.Put) | ((ULONGLONG)ext->Hw.Runlist << 32);

@@ -445,6 +445,7 @@ NTSTATUS GclHwSetConstBuf(
 NTSTATUS GclHwEnsureCopyCode(_Inout_ GCL_HW_CTX *Hw);
 ULONG GclHwCopyRegs(VOID);
 NTSTATUS GclHwWaitPending(_Inout_ GCL_HW_CTX *Hw);
+BOOLEAN GclHwIsPending(_Inout_ GCL_HW_CTX *Hw);
 VOID GclHwGraphsReset(_Inout_ GCL_HW_CTX *Hw);
 NTSTATUS GclHwGraphBuild(
     _Inout_ GCL_HW_CTX *Hw,

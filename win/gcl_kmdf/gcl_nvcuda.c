@@ -940,6 +940,11 @@ DLLEXPORT CUresult cuMemFree_v2(CUdeviceptr dptr) {
     LeaveCriticalSection(&g_cs);
     return CUDA_SUCCESS;
 }
+static volatile LONG64 g_gp_h2d_uva = 0;
+static volatile LONG64 g_gp_h2d_mdl = 0;
+static volatile LONG64 g_gp_h2d_batch = 0;
+static volatile LONG64 g_gp_h2d_ms = 0;
+static volatile LONG64 g_gp_d2h_cnt = 0;
 static uint64_t find_uva_va(const void *p, size_t len, int dev);
 DLLEXPORT CUresult cuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost, size_t ByteCount) {
     if (!ByteCount) return CUDA_SUCCESS;
@@ -951,10 +956,13 @@ DLLEXPORT CUresult cuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost, s
     if (ByteCount >= 16 && (((off | (uintptr_t)srcHost | ByteCount) & 15) == 0)) {
         uint64_t uva = find_uva_va(srcHost, ByteCount, b->dev);
         if (uva) {
+            ULONGLONG tu0 = GetTickCount64();
             GCL6_VRAM_XFER xf = { GCL6_MAGIC, b->id, 6U, off, ByteCount, uva, 0 };
             DWORD ret = 0;
             if (DeviceIoControl(g_devs[b->dev].h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL) &&
                 xf.rep == ByteCount) {
+                InterlockedIncrement64(&g_gp_h2d_uva);
+                InterlockedAdd64(&g_gp_h2d_ms, (LONG64)(GetTickCount64() - tu0));
                 g_devs[b->dev].hw_pending = 0;
                 return CUDA_SUCCESS;
             }
@@ -1024,6 +1032,8 @@ DLLEXPORT CUresult cuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost, s
     DWORD ret = 0;
     ULONGLONG t_h2d0 = GetTickCount64();
     BOOL ok = DeviceIoControl(g_devs[b->dev].h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL);
+    InterlockedIncrement64(&g_gp_h2d_mdl);
+    InterlockedAdd64(&g_gp_h2d_ms, (LONG64)(GetTickCount64() - t_h2d0));
     if (getenv("GCL6_GRAPH_PROF")) {
         ULONGLONG dt = GetTickCount64() - t_h2d0;
         if (dt >= 50ULL) {
@@ -1092,6 +1102,7 @@ DLLEXPORT CUresult cuMemcpyDtoH_v2(void *dstHost, CUdeviceptr srcDevice, size_t 
     DWORD ret = 0;
     ULONGLONG dt0 = getenv("GCL6_GRAPH_PROF") ? GetTickCount64() : 0;
     BOOL ok = DeviceIoControl(g_devs[b->dev].h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL);
+    InterlockedIncrement64(&g_gp_d2h_cnt);
     if (dt0) {
         ULONGLONG dt = GetTickCount64() - dt0;
         if (dt >= 50ULL) {
@@ -1276,7 +1287,7 @@ DLLEXPORT CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr d, const void *s, size_t n, 
         gcl_drv_buf *b = find_buf_cur_first(d, &off);
         if (b) {
             uint64_t uva = find_uva_va(s, n, b->dev);
-            if (uva) return gcl_queue_d2d_batch(b->dev, uva, (uint64_t)d, n);
+            if (uva) { InterlockedIncrement64(&g_gp_h2d_batch); return gcl_queue_d2d_batch(b->dev, uva, (uint64_t)d, n); }
         }
     }
     return cuMemcpyHtoD_v2(d, s, n);
@@ -3656,10 +3667,14 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
         LONG64 prev = InterlockedExchange64(&g_gp_last_end, (LONG64)now);
         LONG64 qc = InterlockedExchange64(&g_gp_qcalls, 0);
         LONG64 sm = InterlockedExchange64(&g_gp_sync_ms, 0);
-        fprintf(stderr, "[gprof] count=%u seg=%u aux=%u k1=%u kb=%u launch_ms=%llu gap_ms=%lld q=%lld sync_ms=%lld\n",
+        fprintf(stderr, "[gprof] count=%u seg=%u aux=%u k1=%u kb=%u launch_ms=%llu gap_ms=%lld q=%lld sync_ms=%lld h2d=(uva=%lld,mdl=%lld,bat=%lld,%lldms)\n",
                 g->count, gp_seg, gp_aux, gp_k1, gp_kb,
                 (unsigned long long)(now - gp_t0),
-                prev ? ((LONG64)gp_t0 - prev) : 0LL, qc, sm);
+                prev ? ((LONG64)gp_t0 - prev) : 0LL, qc, sm,
+                InterlockedExchange64(&g_gp_h2d_uva, 0),
+                InterlockedExchange64(&g_gp_h2d_mdl, 0),
+                InterlockedExchange64(&g_gp_h2d_batch, 0),
+                InterlockedExchange64(&g_gp_h2d_ms, 0));
         fflush(stderr);
     }
     return CUDA_SUCCESS;

@@ -286,6 +286,7 @@ typedef struct _GCL_HW_CTX {
     ULONG TotalMappedPages;
     UINT32 NextTag;
     UINT32 PendingTag;
+    BOOLEAN PendingAsync;
     ULONG LastGraphHandle;
 
     /* Dynamic multi-PDE1 VASpace: up to 64 PDE1 entries x 512 MiB = 32 GiB virtual space

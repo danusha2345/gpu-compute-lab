@@ -1256,7 +1256,11 @@ VOID Gcl6EvtIoDeviceControl(
                                     }
                                     if (!NT_SUCCESS(status)) break;
                                     ext->Seq += run;
+                                    if (!(b->pad & GCL6_LAUNCH_BATCH_SYNC) && (idx + run == b->count)) {
+                                        ext->Hw.PendingAsync = TRUE;
+                                    }
                                     status = GclHwSubmitBatchMeta(&ext->Hw, &items[idx], meta, run);
+                                    ext->Hw.PendingAsync = FALSE;
                                     idx += run;
                                 } else {
                                     ULONG run = 1U;
@@ -1266,8 +1270,12 @@ VOID Gcl6EvtIoDeviceControl(
                                     while (idx + run < b->count && items[idx + run].prog_id == pid) run++;
                                     ext->Seq += run;
                                     if (codePtr && codeBytes > 0) {
+                                        if (!(b->pad & GCL6_LAUNCH_BATCH_SYNC) && (idx + run == b->count)) {
+                                            ext->Hw.PendingAsync = TRUE;
+                                        }
                                         status = GclHwSubmitBatch(&ext->Hw, &items[idx], run, codePtr, codeBytes,
                                                                   cb2Bytes ? (codePtr + codeBytes) : NULL, cb2Bytes);
+                                        ext->Hw.PendingAsync = FALSE;
                                     }
                                     idx += run;
                                 }
@@ -1300,6 +1308,7 @@ VOID Gcl6EvtIoDeviceControl(
                 (xf->buf_id >= 1 && xf->buf_id <= GCL6_MAX_BUFS && ext->Bufs[xf->buf_id - 1].Used))) {
                 ULONGLONG done = 0;
                 GCL6_BUF *binfo = (xf->buf_id >= 1 && xf->buf_id <= GCL6_MAX_BUFS) ? &ext->Bufs[xf->buf_id - 1] : NULL;
+                if (ext->Hw.PendingTag) (void)GclHwWaitPending(&ext->Hw);
                 BOOLEAN isWrite = (xf->is_write == 1U || (xf->is_write & ~GCL6_XFER_STAGE_WAIT_OTHER) == GCL6_XFER_STAGE_H2D);
                 if (xf->is_write == 5U && binfo && binfo->IsGpuVram && xf->user_ptr && xf->len) {
                     /* Device-to-Device / VRAM-to-UVA GPU copy: buf_id+offset -> user_ptr (dst GPU VA) */

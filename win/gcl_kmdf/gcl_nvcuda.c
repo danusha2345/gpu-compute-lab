@@ -278,7 +278,7 @@ static CUresult flush_dev_batch(int dev) {
     memset(&b, 0, sizeof(b));
     b.magic = GCL6_MAGIC;
     b.count = n;
-    b.pad = GCL6_LAUNCH_BATCH_SYNC;
+    b.pad = 0U; /* Async GPU submission: overlaps GPU execution with CPU threads */
     b.items_ptr = (uint64_t)(uintptr_t)dc->batch;
     if (!DeviceIoControl(dc->h, IOCTL_GCL6_LAUNCH_BATCH, &b, sizeof(b), &b, sizeof(b), &ret, NULL)) {
         uint64_t hdr[8] = { GCL6_MAGIC, GCL6_OP_HW_STATUS, 0, 0, 0, 0, 0, 0 }, rep[8] = { 0 };
@@ -300,7 +300,7 @@ static CUresult flush_dev_batch(int dev) {
         return CUDA_ERROR_UNKNOWN;
     }
     dc->um_dirty = 1;
-    dc->hw_pending = 0;
+    dc->hw_pending = 1;
     return CUDA_SUCCESS;
 }
 
@@ -933,6 +933,7 @@ DLLEXPORT CUresult cuMemFree_v2(CUdeviceptr dptr) {
     gcl_drv_buf *b = find_buf_cur_first(dptr, &off);
     if (b && off == 0 && !b->is_vmm) {
         if (g_devs[b->dev].nbatch) flush_dev_batch(b->dev);
+        if (g_devs[b->dev].hw_pending) sync_dev_hw(b->dev);
         drv_req(g_devs[b->dev].h, GCL6_OP_FREE, b->id, 0, NULL, 0, NULL, NULL);
         g_devs[b->dev].um_dirty = 1;
         if (g_last_buf == b) g_last_buf = NULL;

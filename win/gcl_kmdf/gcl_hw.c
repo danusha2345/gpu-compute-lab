@@ -425,6 +425,34 @@ static __inline u32 GclLmemHighSize(_In_ ULONG LmemBytes)
     return ((LmemBytes + GCL_LMEM_STACK_HEADROOM + 31U) & ~31U);
 }
 
+static __inline u32 GclSmemCfgForBytes(_In_ u32 Bytes)
+{
+    if (Bytes > 65536U) return 26U; /* 100 KiB */
+    if (Bytes > 32768U) return 17U; /* 64 KiB */
+    if (Bytes > 16384U) return 9U;  /* 32 KiB */
+    if (Bytes > 8192U)  return 5U;  /* 16 KiB */
+    if (Bytes > 0U)     return 3U;  /* 8 KiB */
+    return 1U;                      /* 0 KiB */
+}
+
+static __inline u32 GclCalcSmemTargetCfg(_In_ u32 SmemAligned, _In_ u32 Regs, _In_ u32 Bx, _In_ u32 By, _In_ u32 Bz)
+{
+    u32 threads, ctasByThr, regsPerCta, ctasByReg, maxCtas, wantBytes;
+    if (SmemAligned == 0U) return 1U;
+    threads = (Bx ? Bx : 1U) * (By ? By : 1U) * (Bz ? Bz : 1U);
+    if (threads == 0U) threads = 1U;
+    ctasByThr = 1536U / threads;
+    if (ctasByThr < 1U) ctasByThr = 1U;
+    if (ctasByThr > 16U) ctasByThr = 16U;
+    regsPerCta = ((Regs + 7U) & ~7U) * ((threads + 31U) & ~31U);
+    ctasByReg = regsPerCta ? (65536U / regsPerCta) : 16U;
+    if (ctasByReg < 1U) ctasByReg = 1U;
+    maxCtas = (ctasByThr < ctasByReg) ? ctasByThr : ctasByReg;
+    wantBytes = SmemAligned * maxCtas;
+    if (wantBytes > 102400U) wantBytes = 102400U;
+    return GclSmemCfgForBytes(wantBytes);
+}
+
 static NTSTATUS GclHwEnsureLocalMem(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG MaxLmemBytes)
 {
     ULONG perThread;
@@ -599,17 +627,13 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
          * QMDV03_00 encodes SM_CONFIG_SHARED_MEM_SIZE as 1 + (KiB / 4): 1, 3, 5, 9, 17, 26. */
         u32 smemAligned = (l->shared_bytes + 255U) & ~255U;
         u32 lmemAligned = GclLmemHighSize(l->lmem_bytes);
-        u32 smemCfg = 1U;
+        u32 smemCfg = GclSmemCfgForBytes(smemAligned);
+        u32 targetSmemCfg = GclCalcSmemTargetCfg(smemAligned, regs, l->block[0], l->block[1], l->block[2]);
         BOOLEAN fastQmd0 = (count == 1U && s == 0U && Hw->Qmd0Init &&
             l->lmem_bytes == 0U &&
             (!useMeta ? !codeChanged
                       : (Hw->PendingMeta[0].Cb2Va == 0ULL && Hw->LastCb2Bytes == 0U &&
                          Hw->LastCodeVa != 0ULL && Hw->LastCodeVa == Hw->PendingMeta[0].CodeVa)));
-        if (smemAligned > 65536U)      smemCfg = 26U;
-        else if (smemAligned > 32768U) smemCfg = 17U;
-        else if (smemAligned > 16384U) smemCfg = 9U;
-        else if (smemAligned > 8192U)  smemCfg = 5U;
-        else if (smemAligned > 0U)     smemCfg = 3U;
 
         cb[0] = l->block[0] ? l->block[0] : 1U;
         cb[1] = l->block[1] ? l->block[1] : 1U;
@@ -659,7 +683,7 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
         qmd[17] = (smemAligned & 0x3ffffU) | (smemCfg << 18) | (26U << 25);
         qmd[18] = (3U << 4) | (cb[0] << 16);
         qmd[19] = cb[1] | (cb[2] << 16);
-        qmd[20] = 1U | (regs << 8) | (smemCfg << 17);
+        qmd[20] = 1U | (regs << 8) | (targetSmemCfg << 17);
         qmd[50] = lmemAligned & 0x00ffffffU; /* NVC6C0_QMDV03_00_SHADER_LOCAL_MEMORY_HIGH_SIZE */
         if (s + 1U == count) {
             qmd[26] = tag;
@@ -735,6 +759,11 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
     Hw->Put = nextPut;
 
     Hw->DataDirty = FALSE;
+    if (Hw->PendingAsync) {
+        Hw->PendingAsync = FALSE;
+        Hw->PendingTag = tag;
+        return 0;
+    }
     deadline = 0ULL;
     while (*sem != tag) {
         if ((++spins & 511U) == 0U) {
@@ -2648,7 +2677,8 @@ NTSTATUS GclHwGraphBuild(
         u32 regs = (l->regs < 16U) ? 16U : (l->regs > 255U ? 255U : l->regs);
         u32 smemAligned = (l->shared_bytes + 255U) & ~255U;
         u32 lmemAligned = GclLmemHighSize(l->lmem_bytes);
-        u32 smemCfg = 1U;
+        u32 smemCfg = GclSmemCfgForBytes(smemAligned);
+        u32 targetSmemCfg = GclCalcSmemTargetCfg(smemAligned, regs, l->block[0], l->block[1], l->block[2]);
         u32 *cb;
         u32 *qmd;
         u64 vaCb = baseVa + (ULONGLONG)nodeCbOff[s];
@@ -2662,12 +2692,6 @@ NTSTATUS GclHwGraphBuild(
             chunkStartOff += chunkUsed;
             chunkUsed = 0U;
         }
-
-        if (smemAligned > 65536U)      smemCfg = 26U;
-        else if (smemAligned > 32768U) smemCfg = 17U;
-        else if (smemAligned > 16384U) smemCfg = 9U;
-        else if (smemAligned > 8192U)  smemCfg = 5U;
-        else if (smemAligned > 0U)     smemCfg = 3U;
 
         cb = (u32 *)(stage + chunkUsed);
         RtlZeroMemory(cb, cbSz);
@@ -2709,7 +2733,7 @@ NTSTATUS GclHwGraphBuild(
         qmd[17] = (smemAligned & 0x3ffffU) | (smemCfg << 18) | (26U << 25);
         qmd[18] = (3U << 4) | (cb[0] << 16);
         qmd[19] = cb[1] | (cb[2] << 16);
-        qmd[20] = 1U | (regs << 8) | (smemCfg << 17);
+        qmd[20] = 1U | (regs << 8) | (targetSmemCfg << 17);
         qmd[23] = (1U << 27);
         if (s + 1U == Count) {
             qmd[24] = (u32)vaSem;
@@ -2835,7 +2859,8 @@ NTSTATUS GclHwGraphUpdate(
         u32 regs = (l->regs < 16U) ? 16U : (l->regs > 255U ? 255U : l->regs);
         u32 smemAligned = (l->shared_bytes + 255U) & ~255U;
         u32 lmemAligned = GclLmemHighSize(l->lmem_bytes);
-        u32 smemCfg = 1U;
+        u32 smemCfg = GclSmemCfgForBytes(smemAligned);
+        u32 targetSmemCfg = GclCalcSmemTargetCfg(smemAligned, regs, l->block[0], l->block[1], l->block[2]);
         u32 *cb, *qmd;
         u64 vaCb = baseVa + (ULONGLONG)nodeCbOff[s];
         u64 sCodeVa = m->CodeVa;
@@ -2847,11 +2872,6 @@ NTSTATUS GclHwGraphUpdate(
             chunkStartOff += chunkUsed;
             chunkUsed = 0U;
         }
-        if (smemAligned > 65536U)      smemCfg = 26U;
-        else if (smemAligned > 32768U) smemCfg = 17U;
-        else if (smemAligned > 16384U) smemCfg = 9U;
-        else if (smemAligned > 8192U)  smemCfg = 5U;
-        else if (smemAligned > 0U)     smemCfg = 3U;
 
         cb = (u32 *)(stage + chunkUsed);
         RtlZeroMemory(cb, cbSz);
@@ -2883,7 +2903,7 @@ NTSTATUS GclHwGraphUpdate(
         qmd[17] = (smemAligned & 0x3ffffU) | (smemCfg << 18) | (26U << 25);
         qmd[18] = (3U << 4) | (cb[0] << 16);
         qmd[19] = cb[1] | (cb[2] << 16);
-        qmd[20] = 1U | (regs << 8) | (smemCfg << 17);
+        qmd[20] = 1U | (regs << 8) | (targetSmemCfg << 17);
         qmd[23] = (1U << 27);
         if (s + 1U == Count) {
             qmd[24] = (u32)vaSem;

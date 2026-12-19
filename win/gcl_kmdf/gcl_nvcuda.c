@@ -300,13 +300,20 @@ static CUresult sync_dev_hw(int dev) {
     return CUDA_SUCCESS;
 }
 
-static CUresult flush_all_batches(void) {
+static CUresult flush_queued_batches_only(void) {
     CUresult rc = CUDA_SUCCESS;
     for (int i = 0; i < g_ndevs; i++) {
         if (g_devs[i].nbatch) {
             CUresult r = flush_dev_batch(i);
             if (r != CUDA_SUCCESS) rc = r;
         }
+    }
+    return rc;
+}
+
+static CUresult flush_all_batches(void) {
+    CUresult rc = flush_queued_batches_only();
+    for (int i = 0; i < g_ndevs; i++) {
         if (g_devs[i].hw_pending) {
             CUresult r = sync_dev_hw(i);
             if (r != CUDA_SUCCESS) rc = r;
@@ -591,7 +598,7 @@ DLLEXPORT CUresult cuDeviceGet(CUdevice *device, int ordinal) {
 }
 DLLEXPORT CUresult cuDeviceGetName(char *name, int len, CUdevice dev) {
     if (!name || len <= 0 || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
-    snprintf(name, (size_t)len, "NVIDIA GeForce RTX 3090 (GCL6-nvcuda)");
+    snprintf(name, (size_t)len, "NVIDIA GeForce RTX 3090");
     ALOG("[after] cuDeviceGetName(%d)\n", dev);
     return CUDA_SUCCESS;
 }
@@ -920,6 +927,14 @@ DLLEXPORT CUresult cuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost, s
     DWORD ret = 0;
     ULONGLONG t_h2d0 = GetTickCount64();
     BOOL ok = DeviceIoControl(g_devs[b->dev].h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL);
+    if (getenv("GCL6_GRAPH_PROF")) {
+        ULONGLONG dt = GetTickCount64() - t_h2d0;
+        if (dt >= 50ULL) {
+            fprintf(stderr, "[gprof] H2D va=0x%llx len=%zu ok=%d dt=%llums\n",
+                    (unsigned long long)dstDevice, send, (int)ok, (unsigned long long)dt);
+            fflush(stderr);
+        }
+    }
     if (aligned_tmp) _aligned_free(aligned_tmp);
     if (!ok || xf.rep != send) {
         uint64_t hdr[8] = { GCL6_MAGIC, GCL6_OP_HW_STATUS, 0, 0, 0, 0, 0, 0 }, rep[8] = { 0 };
@@ -978,7 +993,16 @@ DLLEXPORT CUresult cuMemcpyDtoH_v2(void *dstHost, CUdeviceptr srcDevice, size_t 
     }
     GCL6_VRAM_XFER xf = { GCL6_MAGIC, b->id, GCL6_XFER_STAGE_D2H, xoff, send, (uint64_t)(uintptr_t)dst, 0 };
     DWORD ret = 0;
+    ULONGLONG dt0 = getenv("GCL6_GRAPH_PROF") ? GetTickCount64() : 0;
     BOOL ok = DeviceIoControl(g_devs[b->dev].h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL);
+    if (dt0) {
+        ULONGLONG dt = GetTickCount64() - dt0;
+        if (dt >= 50ULL) {
+            fprintf(stderr, "[gprof] D2H va=0x%llx len=%zu ok=%d dt=%llums\n",
+                    (unsigned long long)srcDevice, send, (int)ok, (unsigned long long)dt);
+            fflush(stderr);
+        }
+    }
     if (ok && (dst == pad16 || aligned_tmp)) memcpy(dstHost, (uint8_t *)dst + lead, ByteCount);
     if (aligned_tmp) _aligned_free(aligned_tmp);
     if (!ok) {
@@ -1762,7 +1786,7 @@ DLLEXPORT CUresult cuStreamSynchronize(CUstream hStream) {
 }
 DLLEXPORT CUresult cuStreamQuery(CUstream hStream) {
     (void)hStream;
-    CUresult r = flush_all_batches();
+    CUresult r = flush_queued_batches_only();
     if (r != CUDA_SUCCESS) return r;
     return gcl_query_hw_pending(g_cur_dev);
 }
@@ -1776,7 +1800,7 @@ DLLEXPORT CUresult cuEventDestroy_v2(CUevent hEvent) { free(hEvent); return CUDA
 DLLEXPORT CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
     (void)hStream;
     if (!hEvent) return CUDA_ERROR_INVALID_VALUE;
-    flush_all_batches();
+    flush_queued_batches_only();
     QueryPerformanceCounter(&((gcl_drv_event *)hEvent)->ts);
     ((gcl_drv_event *)hEvent)->recorded = 1;
     return CUDA_SUCCESS;
@@ -1790,7 +1814,7 @@ DLLEXPORT CUresult cuEventSynchronize(CUevent hEvent) {
 }
 DLLEXPORT CUresult cuEventQuery(CUevent hEvent) {
     (void)hEvent;
-    CUresult r = flush_all_batches();
+    CUresult r = flush_queued_batches_only();
     if (r != CUDA_SUCCESS) return r;
     return gcl_query_hw_pending(g_cur_dev);
 }

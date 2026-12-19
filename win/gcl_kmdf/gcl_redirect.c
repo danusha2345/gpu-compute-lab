@@ -111,6 +111,32 @@ static HMODULE WINAPI hook_LLEA(LPCSTR name, HANDLE h, DWORD f) {
     return r;
 }
 
+typedef BOOL (WINAPI *fn_CPW)(LPCWSTR, LPWSTR, LPSECURITY_ATTRIBUTES, LPSECURITY_ATTRIBUTES, BOOL, DWORD, LPVOID, LPCWSTR, LPSTARTUPINFOW, LPPROCESS_INFORMATION);
+static uint8_t g_orig_cpw[12];
+static void *g_p_cpw = NULL;
+static void inject_redir(HANDLE hProc) {
+    const char *dll = "E:\\gpu-compute-lab\\win\\gcl_kmdf\\gcl_redirect.dll";
+    size_t dlen = strlen(dll) + 1;
+    void *rem = VirtualAllocEx(hProc, NULL, dlen, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (rem && WriteProcessMemory(hProc, rem, dll, dlen, NULL)) {
+        LPTHREAD_START_ROUTINE ll = (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleA("kernel32.dll"), "LoadLibraryA");
+        HANDLE th = CreateRemoteThread(hProc, NULL, 0, ll, rem, 0, NULL);
+        if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
+    }
+}
+static BOOL WINAPI hook_CPW(LPCWSTR app, LPWSTR cmd, LPSECURITY_ATTRIBUTES pa, LPSECURITY_ATTRIBUTES ta,
+                            BOOL inh, DWORD flags, LPVOID env, LPCWSTR cwd, LPSTARTUPINFOW si, LPPROCESS_INFORMATION pi) {
+    int orig_susp = (flags & CREATE_SUSPENDED) != 0;
+    restore_12(g_p_cpw, g_orig_cpw);
+    BOOL ok = ((fn_CPW)g_p_cpw)(app, cmd, pa, ta, inh, flags | CREATE_SUSPENDED, env, cwd, si, pi);
+    patch_12(g_p_cpw, hook_CPW, NULL);
+    if (ok && pi && pi->hProcess) {
+        inject_redir(pi->hProcess);
+        if (!orig_susp && pi->hThread) ResumeThread(pi->hThread);
+    }
+    return ok;
+}
+
 static LONG CALLBACK gcl_veh(PEXCEPTION_POINTERS ep) {
     if (!ep || !ep->ExceptionRecord) return EXCEPTION_CONTINUE_SEARCH;
     DWORD code = ep->ExceptionRecord->ExceptionCode;
@@ -152,9 +178,11 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
         if (!kb) kb = GetModuleHandleA("kernel32.dll");
         g_p_llew = (void *)GetProcAddress(kb, "LoadLibraryExW");
         g_p_llea = (void *)GetProcAddress(kb, "LoadLibraryExA");
+        g_p_cpw  = (void *)GetProcAddress(kb, "CreateProcessW");
         if (log) g_p_gpa = (void *)GetProcAddress(kb, "GetProcAddress");
         if (g_p_llew) patch_12(g_p_llew, hook_LLEW, g_orig_llew);
         if (g_p_llea) patch_12(g_p_llea, hook_LLEA, g_orig_llea);
+        if (g_p_cpw)  patch_12(g_p_cpw,  hook_CPW,  g_orig_cpw);
         if (log && g_p_gpa) patch_12(g_p_gpa, hook_GPA, g_orig_gpa);
     }
     return TRUE;

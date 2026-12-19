@@ -282,6 +282,7 @@ impl<P: Port> Bus<'_, P> {
                 }
             }
             if n == 10 {
+                let _ = self.vm_call(s, tx, Resource(Boost));
                 run_result = status(self.port.gr_event(n, tx.trace[15]));
             }
             if n == 11

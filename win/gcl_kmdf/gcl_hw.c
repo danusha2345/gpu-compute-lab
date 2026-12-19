@@ -180,6 +180,12 @@ static u64 GclMakePteSys(_In_ u64 Pa)
     return (6ULL << 56) | ((Pa >> 4) | 4ULL) | (1ULL << 3) | 1ULL;
 }
 
+static u64 GclMakePteSysCached(_In_ u64 Pa)
+{
+    /* L2-cached sysmem (no VOL bit 3) for read-only CodeArena & UVA model/expert tables */
+    return (6ULL << 56) | ((Pa >> 4) | 4ULL) | 1ULL;
+}
+
 static u64 GclMakePteVid(_In_ u64 Pa)
 {
     /* GA102 MMU v2 local VRAM leaf (matches kernel/nv_mmu.rs::pte):
@@ -446,7 +452,8 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
         if (!fastQmd0) {
             RtlZeroMemory(qmd, 64 * sizeof(u32));
             qmd[4] = 1U << 6;
-            qmd[11] = (1U << 16) | (1U << 26);
+            /* Only issue expensive L1_SYSMEMBAR on the final QMD before semaphore release */
+            qmd[11] = ((s + 1U == count) ? (1U << 16) : 0U) | (1U << 26);
             qmd[23] = (1U << 27); /* NVC7C0_QMDV03_00_BARRIER_COUNT MW(767:763): 1 barrier preserves max 16 CTAs/SM */
             if (s + 1U == count) {
                 /* Release semaphore on the final QMD in the batch */
@@ -1490,7 +1497,7 @@ NTSTATUS GclHwMapBigSys(
                 ULONG p1 = (ULONG)(ptAbs / 256ULL);
                 ULONG p0 = (ULONG)(ptAbs % 256ULL);
                 ((u64 *)Hw->BigPts[p1][p0].Cpu)[(ULONG)(slot % 512ULL)] =
-                    GclMakePteSys((u64)pfns[i] << 12);
+                    GclMakePteSysCached((u64)pfns[i] << 12);
             }
         }
     }

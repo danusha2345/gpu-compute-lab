@@ -271,7 +271,7 @@ impl<P: Port> Bus<'_, P> {
                     } else if op == Unset {
                         tx.trace[19] = p.payload.len() as u32;
                     }
-                    if p.result != 0 || result != Some(0) || !matches {
+                    if op != Boost && (p.result != 0 || result != Some(0) || !matches) {
                         if tx.trace[0] == 0 {
                             tx.trace[6] = p.result;
                             tx.trace[7] = result.unwrap_or(u32::MAX);

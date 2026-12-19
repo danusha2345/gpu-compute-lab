@@ -7,9 +7,11 @@
 static HMODULE g_gcl_nvcuda = NULL;
 static HMODULE g_gcl_nvenc  = NULL;
 static HMODULE g_gcl_nvcuvid = NULL;
+static HMODULE g_gcl_nvml   = NULL;
 static const wchar_t *GCL_NVCUDA_PATH  = L"E:\\gpu-compute-lab\\win\\gcl_kmdf\\nvcuda.dll";
 static const wchar_t *GCL_NVENC_PATH   = L"E:\\gpu-compute-lab\\win\\gcl_kmdf\\nvEncodeAPI64.dll";
 static const wchar_t *GCL_NVCUVID_PATH = L"E:\\gpu-compute-lab\\win\\gcl_kmdf\\nvcuvid.dll";
+static const wchar_t *GCL_NVML_PATH    = L"E:\\gpu-compute-lab\\win\\gcl_kmdf\\nvml.dll";
 static __declspec(thread) int g_in_hook = 0;
 
 static int match_dll_w(const wchar_t *s, const wchar_t *a, const wchar_t *b) {
@@ -68,6 +70,8 @@ static HMODULE WINAPI hook_LLEW(LPCWSTR name, HANDLE h, DWORD f) {
             return load_redir(&g_gcl_nvenc, GCL_NVENC_PATH);
         if (match_dll_w(name, L"nvcuvid.dll", L"nvcuvid"))
             return load_redir(&g_gcl_nvcuvid, GCL_NVCUVID_PATH);
+        if (match_dll_w(name, L"nvml.dll", L"nvml"))
+            return load_redir(&g_gcl_nvml, GCL_NVML_PATH);
     }
     g_in_hook = 1;
     restore_12(g_p_llew, g_orig_llew);

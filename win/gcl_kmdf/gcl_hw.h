@@ -129,6 +129,8 @@ typedef struct _GCL_BATCH_META {
 typedef struct _GCL_PREBUILT_GRAPH {
     BOOLEAN Valid;
     ULONG Count;
+    ULONG ArenaOff;
+    ULONG ArenaBytes;
     ULONGLONG StartQmdVa;
     ULONG TailQmd[64];
 } GCL_PREBUILT_GRAPH;
@@ -306,6 +308,13 @@ typedef struct _GCL_HW_CTX {
     ULONGLONG StagingBytes;
     ULONGLONG StagingVa;
 
+    /* Lazy-allocated Shader Local Memory (SLM / stack spill backing in VRAM) */
+    ULONGLONG LocalMemVa;
+    ULONGLONG LocalMemPhys;
+    ULONG LocalMemPages;
+    ULONGLONG LocalMemPerTpc;
+    ULONG LocalMemPerThread;
+
     /* Last loaded kernel cache (skip redundant 32 KiB zero+copy on repeated launches) */
     const UCHAR *LastCodePtr;
     ULONG LastCodeBytes;
@@ -373,6 +382,33 @@ VOID GclHwFreeVram(
     _In_ ULONGLONG GpuVa,
     _In_ ULONGLONG PhysBase,
     _In_ ULONG PageCount);
+NTSTATUS GclHwVmmReserveVa(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG SizeBytes,
+    _Out_ ULONGLONG *GpuVaOut,
+    _Out_ ULONG *PagesOut);
+VOID GclHwVmmFreeVa(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG GpuVa,
+    _In_ ULONG PageCount);
+NTSTATUS GclHwVmmAllocPhys(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG SizeBytes,
+    _Out_ ULONGLONG *PhysBaseOut,
+    _Out_ ULONG *PagesOut);
+VOID GclHwVmmFreePhys(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG PhysBase,
+    _In_ ULONG PageCount);
+NTSTATUS GclHwVmmMap(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG GpuVa,
+    _In_ ULONGLONG PhysBase,
+    _In_ ULONG PageCount);
+VOID GclHwVmmUnmap(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG GpuVa,
+    _In_ ULONG PageCount);
 NTSTATUS GclHwCopyVram(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG GpuVa,
@@ -417,6 +453,15 @@ NTSTATUS GclHwGraphBuild(
     _In_ ULONG Count,
     _Out_ ULONG *OutHandle);
 NTSTATUS GclHwGraphExec(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONG Handle);
+NTSTATUS GclHwGraphUpdate(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONG Handle,
+    _In_reads_(Count) const GCL6_LAUNCH_EX *Items,
+    _In_reads_(Count) const GCL_BATCH_META *Metas,
+    _In_ ULONG Count);
+VOID GclHwGraphDestroy(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONG Handle);
 NTSTATUS GclHwSubmitBatchMeta(

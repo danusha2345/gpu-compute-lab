@@ -893,9 +893,36 @@ static CUresult gcl_memcpy_peer_devs(CUdeviceptr dstDevice, int dstDev, CUdevice
     gcl_drv_buf *bs = (srcDev >= 0) ? find_buf_dev(srcDevice, srcDev, &os) : find_buf_cur_first(srcDevice, &os);
     gcl_drv_buf *bd = (dstDev >= 0) ? find_buf_dev(dstDevice, dstDev, &od) : find_buf_cur_first(dstDevice, &od);
     if (!bs || !bd) return CUDA_ERROR_INVALID_VALUE;
-    if (g_devs[bs->dev].nbatch) flush_dev_batch(bs->dev);
-    if (bd->dev != bs->dev && g_devs[bd->dev].nbatch) flush_dev_batch(bd->dev);
+    if (bs->dev != bd->dev || ByteCount < 16 || (ByteCount & 15) != 0 || (srcDevice & 15) != 0 || (dstDevice & 15) != 0) {
+        if (g_devs[bs->dev].nbatch) flush_dev_batch(bs->dev);
+        if (bd->dev != bs->dev && g_devs[bd->dev].nbatch) flush_dev_batch(bd->dev);
+    }
     if (bs->dev == bd->dev) {
+        if (ByteCount >= 16 && (ByteCount & 15) == 0 && (srcDevice & 15) == 0 && (dstDevice & 15) == 0) {
+            gcl_drv_dev *dc = &g_devs[bs->dev];
+            if (dc->nbatch >= GCL_MAX_BATCH) {
+                CUresult r = flush_dev_batch(bs->dev);
+                if (r != CUDA_SUCCESS) return r;
+            }
+            GCL6_LAUNCH_EX *ex = &dc->batch[dc->nbatch++];
+            uint64_t nVec = ByteCount / 16ULL;
+            uint32_t blocks = (uint32_t)((nVec + 255ULL) / 256ULL);
+            uint32_t n32 = (uint32_t)nVec;
+            uint64_t sVa = (uint64_t)srcDevice, dVa = (uint64_t)dstDevice;
+            if (blocks > 4096U) blocks = 4096U;
+            if (blocks == 0U) blocks = 1U;
+            memset(ex, 0, sizeof(*ex));
+            ex->magic = GCL6_MAGIC;
+            ex->grid[0] = blocks; ex->grid[1] = 1U; ex->grid[2] = 1U;
+            ex->block[0] = 256U; ex->block[1] = 1U; ex->block[2] = 1U;
+            ex->prog_id = 0xFFFFU;
+            ex->param_bytes = 20U;
+            memcpy(ex->params + 0, &sVa, 8);
+            memcpy(ex->params + 8, &dVa, 8);
+            memcpy(ex->params + 16, &n32, 4);
+            g_any_batch++;
+            return CUDA_SUCCESS;
+        }
         GCL6_VRAM_XFER xf = { GCL6_MAGIC, bs->id, 5U, os, ByteCount, dstDevice, 0 };
         DWORD ret = 0;
         return DeviceIoControl(g_devs[bs->dev].h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL)
@@ -2170,6 +2197,29 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
     memset(ex->seg_len, 0, sizeof(ex->seg_len));
     if (!getenv("GCL6_NO_VRAM_GRAPH") && ex->count >= 2 && ex->dev >= 0 && ex->dev < g_ndevs && g_devs[ex->dev].hw_ready) {
         gcl_drv_dev *dc = &g_devs[ex->dev];
+        /* Fuse 16-byte-aligned same-device D2D aux nodes directly into the VRAM graph! */
+        for (uint32_t i = 0; i < ex->count; i++) {
+            if (ex->aux[i].kind == 1 && ex->aux[i].len >= 16 &&
+                (ex->aux[i].len & 15) == 0 && (ex->aux[i].src & 15) == 0 && (ex->aux[i].dst & 15) == 0) {
+                GCL6_LAUNCH_EX *nx = &ex->nodes[i];
+                uint64_t nVec = ex->aux[i].len / 16ULL;
+                uint32_t blocks = (uint32_t)((nVec + 255ULL) / 256ULL);
+                uint32_t n32 = (uint32_t)nVec;
+                uint64_t sVa = ex->aux[i].src, dVa = ex->aux[i].dst;
+                if (blocks > 4096U) blocks = 4096U;
+                if (blocks == 0U) blocks = 1U;
+                memset(nx, 0, sizeof(*nx));
+                nx->magic = GCL6_MAGIC;
+                nx->grid[0] = blocks; nx->grid[1] = 1U; nx->grid[2] = 1U;
+                nx->block[0] = 256U; nx->block[1] = 1U; nx->block[2] = 1U;
+                nx->prog_id = 0xFFFFU;
+                nx->param_bytes = 20U;
+                memcpy(nx->params + 0, &sVa, 8);
+                memcpy(nx->params + 8, &dVa, 8);
+                memcpy(nx->params + 16, &n32, 4);
+                ex->aux[i].kind = 0;
+            }
+        }
         uint32_t off = 0;
         while (off < ex->count) {
             if (ex->aux[off].kind != 0) { off++; continue; }

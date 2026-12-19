@@ -200,6 +200,7 @@ static u64 GclMakePdeSys(_In_ u64 Pa)
     return (Pa >> 4) | (1ULL << 3) | 4ULL;
 }
 
+static NTSTATUS GclLaunchCopyKernel(_Inout_ GCL_HW_CTX *Hw, _In_ const GCL6_LAUNCH_EX *CopyEx);
 static VOID GclTlbInvalidate(_In_ GCL_HW_CTX *Hw)
 {
     /* GA102 VFN invalidate: one PDB, all VAs (matches ce_tlb.rs::sys_invalidate).
@@ -374,6 +375,10 @@ static int GclInstallUserVaspace(_In_ GCL_HW_CTX *Hw)
                 for (cp = 0; cp < GCL_CB4_PAGES; cp++) {
                     ept2[32U + cp] = GclMakePteVid(cbVidPa + (u64)(GCL_CB3_MAX_BYTES) + (u64)cp * GCL_PG);
                 }
+                for (cp = 0; cp < 16U; cp++) {
+                    ept2[48U + cp] = GclMakePteVid(cbVidPa + (u64)(GCL_CB3_MAX_BYTES + GCL_CB4_MAX_BYTES) + (u64)cp * GCL_PG);
+                }
+                Hw->CopyCodeReady = FALSE;
             }
         }
         if (limit > base + (16ULL << 20)) {
@@ -1799,7 +1804,7 @@ NTSTATUS GclHwCopyVram(
             RtlCopyMemory(copyEx.params + 16, &n32, 4);
             Hw->DataDirty = TRUE;
             KeMemoryBarrier();
-            st = GclHwSubmitBatch(Hw, &copyEx, 1U, g_GclCopyU4Sass, GCL_COPY_U4_BYTES, NULL, 0U);
+            st = GclLaunchCopyKernel(Hw, &copyEx);
             if (!NT_SUCCESS(st)) return st;
             if (!IsWrite) {
                 KeMemoryBarrier();
@@ -1881,7 +1886,7 @@ NTSTATUS GclHwCopyVram(
             RtlCopyMemory(copyEx.params + 8, &dstVa, 8);
             RtlCopyMemory(copyEx.params + 16, &n32, 4);
 
-            st = GclHwSubmitBatch(Hw, &copyEx, 1U, g_GclCopyU4Sass, GCL_COPY_U4_BYTES, NULL, 0U);
+            st = GclLaunchCopyKernel(Hw, &copyEx);
             t3 = KeQueryPerformanceCounter(NULL);
         }
 
@@ -1976,6 +1981,53 @@ ULONGLONG GclHwQueryFreeVram(_Inout_ GCL_HW_CTX *Hw)
     return pages * GCL_PG;
 }
 
+NTSTATUS GclHwEnsureCopyCode(_Inout_ GCL_HW_CTX *Hw)
+{
+    GCL6_LAUNCH_EX copyEx;
+    ULONGLONG srcVa = GCL_CODE_ARENA_STAGE_VA;
+    ULONGLONG dstVa = GCL_COPY_EXT_VA;
+    ULONG aligned = (GCL_COPY_U4_BYTES + 255U) & ~255U;
+    UINT32 nVec = (UINT32)(aligned / 16U);
+    NTSTATUS st;
+    if (Hw->CopyCodeReady) return STATUS_SUCCESS;
+    if (!Hw->CodeArenaVidPa || !Hw->CodeArenaBuf[0].Cpu || !Hw->CodeArenaStagePt.Cpu || aligned > 65536U) {
+        return STATUS_NOT_SUPPORTED;
+    }
+    RtlZeroMemory(Hw->CodeArenaBuf[0].Cpu, aligned);
+    RtlCopyMemory(Hw->CodeArenaBuf[0].Cpu, g_GclCopyU4Sass, GCL_COPY_U4_BYTES);
+    KeMemoryBarrier();
+    RtlZeroMemory(&copyEx, sizeof(copyEx));
+    copyEx.magic = GCL6_MAGIC;
+    copyEx.grid[0] = (ULONG)((nVec + 255U) / 256U);
+    if (!copyEx.grid[0]) copyEx.grid[0] = 1U;
+    copyEx.grid[1] = 1U; copyEx.grid[2] = 1U;
+    copyEx.block[0] = 256U; copyEx.block[1] = 1U; copyEx.block[2] = 1U;
+    copyEx.regs = GCL_COPY_U4_REGS;
+    copyEx.param_bytes = 20U;
+    RtlCopyMemory(copyEx.params + 0, &srcVa, 8);
+    RtlCopyMemory(copyEx.params + 8, &dstVa, 8);
+    RtlCopyMemory(copyEx.params + 16, &nVec, 4);
+    st = GclHwSubmitBatch(Hw, &copyEx, 1U, g_GclCopyU4Sass, GCL_COPY_U4_BYTES, NULL, 0U);
+    if (NT_SUCCESS(st)) {
+        Hw->CopyCodeReady = TRUE;
+        Hw->DataDirty = TRUE;
+    }
+    return st;
+}
+
+ULONG GclHwCopyRegs(VOID) { return GCL_COPY_U4_REGS; }
+
+static NTSTATUS GclLaunchCopyKernel(_Inout_ GCL_HW_CTX *Hw, _In_ const GCL6_LAUNCH_EX *CopyEx)
+{
+    if (Hw->CodeArenaVidPa && NT_SUCCESS(GclHwEnsureCopyCode(Hw))) {
+        GCL_BATCH_META m;
+        RtlZeroMemory(&m, sizeof(m));
+        m.CodeVa = GCL_COPY_EXT_VA;
+        return GclHwSubmitBatchMeta(Hw, CopyEx, &m, 1U);
+    }
+    return GclHwSubmitBatch(Hw, CopyEx, 1U, g_GclCopyU4Sass, GCL_COPY_U4_BYTES, NULL, 0U);
+}
+
 NTSTATUS GclHwCopyD2D(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG SrcVa,
@@ -2008,7 +2060,7 @@ NTSTATUS GclHwCopyD2D(
     RtlCopyMemory(copyEx.params + 16, &n32, 4);
 
     {
-        NTSTATUS st = GclHwSubmitBatch(Hw, &copyEx, 1U, g_GclCopyU4Sass, GCL_COPY_U4_BYTES, NULL, 0U);
+        NTSTATUS st = GclLaunchCopyKernel(Hw, &copyEx);
         Hw->DataDirty = TRUE;
         return st;
     }

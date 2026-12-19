@@ -73,6 +73,7 @@
 #define GCL_CB2_EXT_VA  (GCL_CTRL_EXT_VA_BASE + 0x400000ULL)
 #define GCL_CB3_EXT_VA  (GCL_CTRL_EXT_VA_BASE + 0x410000ULL)
 #define GCL_CB4_EXT_VA  (GCL_CTRL_EXT_VA_BASE + 0x420000ULL)
+#define GCL_COPY_EXT_VA (GCL_CTRL_EXT_VA_BASE + 0x430000ULL) /* 64 KiB permanent VRAM slot for g_GclCopyU4Sass */
 #define GCL_CODE_ARENA_CHUNKS 16U
 #define GCL_CODE_ARENA_CHUNK_BYTES (2U * 1024U * 1024U) /* 2 MiB per chunk = 32 MiB total */
 #define GCL_CODE_ARENA_VA_BASE (GCL_CTRL_EXT_VA_BASE + 0x600000ULL) /* PDE0[3..18] */
@@ -209,6 +210,7 @@ typedef struct _GCL_HW_CTX {
     GCL_DMA_BUF CodeArenaPts[GCL_CODE_ARENA_CHUNKS];
     GCL_DMA_BUF CodeArenaStagePt;
     ULONGLONG CodeArenaVidPa;
+    BOOLEAN CopyCodeReady;
     GCL_DMA_BUF GraphArenaPts[GCL_GRAPH_ARENA_CHUNKS];
     ULONGLONG GraphArenaVidPa;
     ULONG GraphArenaOff;
@@ -399,6 +401,8 @@ NTSTATUS GclHwSetConstBuf(
     _In_ ULONG Slot,
     _In_reads_bytes_(Bytes) const VOID *Data,
     _In_ ULONG Bytes);
+NTSTATUS GclHwEnsureCopyCode(_Inout_ GCL_HW_CTX *Hw);
+ULONG GclHwCopyRegs(VOID);
 VOID GclHwGraphsReset(_Inout_ GCL_HW_CTX *Hw);
 NTSTATUS GclHwGraphBuild(
     _Inout_ GCL_HW_CTX *Hw,

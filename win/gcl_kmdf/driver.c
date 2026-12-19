@@ -799,6 +799,18 @@ VOID Gcl6EvtIoDeviceControl(
                                     WdfSpinLockAcquire(ext->HwLock);
                                     for (k = 0; k < count; k++) {
                                         ULONG pid = items[k].prog_id;
+                                        if (pid == 0xFFFFU) {
+                                            WdfSpinLockRelease(ext->HwLock);
+                                            status = GclHwEnsureCopyCode(&ext->Hw);
+                                            WdfSpinLockAcquire(ext->HwLock);
+                                            if (!NT_SUCCESS(status)) break;
+                                            items[k].regs = GclHwCopyRegs();
+                                            metas[k].CodeVa = GCL_COPY_EXT_VA;
+                                            metas[k].Cb2Va = 0ULL;
+                                            metas[k].Cb2Bytes = 0U;
+                                            metas[k].Pad = 0U;
+                                            continue;
+                                        }
                                         if (pid == 0U || pid > GCL6_MAX_PROGS || !ext->Progs[pid - 1U].Used || !ext->Progs[pid - 1U].CodeVa) {
                                             status = STATUS_INVALID_PARAMETER;
                                             break;
@@ -1028,16 +1040,26 @@ VOID Gcl6EvtIoDeviceControl(
                             GCL_BATCH_META meta[GCL_BATCH_SLOTS];
                             while (idx < b->count && NT_SUCCESS(status)) {
                                 ULONG pid = items[idx].prog_id;
-                                if (pid < 1 || pid > GCL6_MAX_PROGS || !ext->Progs[pid - 1].Used) {
+                                if (pid != 0xFFFFU && (pid < 1 || pid > GCL6_MAX_PROGS || !ext->Progs[pid - 1].Used)) {
                                     status = STATUS_INVALID_PARAMETER;
                                     break;
                                 }
-                                if (ext->Progs[pid - 1].CodeVa != 0ULL) {
+                                if (pid == 0xFFFFU || ext->Progs[pid - 1].CodeVa != 0ULL) {
                                     /* Hardware DEPENDENT_QMD0 chain: up to 64 heterogeneous kernels
                                      * with 1 pushbuffer launch + 1 doorbell + 1 semaphore wait! */
                                     ULONG run = 0U;
                                     while (idx + run < b->count && run < GCL_BATCH_SLOTS) {
                                         ULONG npid = items[idx + run].prog_id;
+                                        if (npid == 0xFFFFU) {
+                                            if (!NT_SUCCESS(GclHwEnsureCopyCode(&ext->Hw))) { status = STATUS_NOT_SUPPORTED; break; }
+                                            items[idx + run].regs = GclHwCopyRegs();
+                                            meta[run].CodeVa = GCL_COPY_EXT_VA;
+                                            meta[run].Cb2Va = 0ULL;
+                                            meta[run].Cb2Bytes = 0U;
+                                            meta[run].Pad = 0U;
+                                            run++;
+                                            continue;
+                                        }
                                         if (npid < 1 || npid > GCL6_MAX_PROGS || !ext->Progs[npid - 1].Used) {
                                             status = STATUS_INVALID_PARAMETER;
                                             break;

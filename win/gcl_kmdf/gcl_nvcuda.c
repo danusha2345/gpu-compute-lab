@@ -179,7 +179,7 @@ static CUresult flush_dev_batch(int dev) {
     g_any_batch -= (int)n;
     if (g_any_batch < 0) g_any_batch = 0;
     DWORD ret = 0;
-    if (n == 1) {
+    if (n == 1 && dc->batch[0].prog_id != 0xFFFFU) {
         GCL6_LAUNCH_EX *ex = &dc->batch[0];
         if (dc->um_ready && !dc->um_dirty && !dc->hw_pending && !ex->shared_bytes &&
             ex->param_bytes <= (4096U - 0x160U) &&

@@ -418,6 +418,13 @@ static int GclInstallUserVaspace(_In_ GCL_HW_CTX *Hw)
     return 0;
 }
 
+#define GCL_LMEM_STACK_HEADROOM 0x240U /* cb[10] = 0x00fffdc0 = 0x01000000 - 0x240 */
+static __inline u32 GclLmemHighSize(_In_ ULONG LmemBytes)
+{
+    if (LmemBytes == 0U) return 0U;
+    return ((LmemBytes + GCL_LMEM_STACK_HEADROOM + 31U) & ~31U);
+}
+
 static NTSTATUS GclHwEnsureLocalMem(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG MaxLmemBytes)
 {
     ULONG perThread;
@@ -429,8 +436,8 @@ static NTSTATUS GclHwEnsureLocalMem(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG MaxLmemBy
     ULONG ti;
 
     if (MaxLmemBytes == 0U) return STATUS_SUCCESS;
-    if (MaxLmemBytes > 0x00ffffe0U) return STATUS_INVALID_PARAMETER;
-    perThread = (MaxLmemBytes + 31U) & ~31U;
+    if (MaxLmemBytes > 0x00fffda0U) return STATUS_INVALID_PARAMETER;
+    perThread = GclLmemHighSize(MaxLmemBytes);
     if (Hw->LocalMemVa != 0ULL && Hw->LocalMemPerThread >= perThread) {
         return STATUS_SUCCESS;
     }
@@ -591,7 +598,7 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
         /* SM86/GA102 valid shared memory carveouts (KiB): 0, 8, 16, 32, 64, 100.
          * QMDV03_00 encodes SM_CONFIG_SHARED_MEM_SIZE as 1 + (KiB / 4): 1, 3, 5, 9, 17, 26. */
         u32 smemAligned = (l->shared_bytes + 255U) & ~255U;
-        u32 lmemAligned = l->lmem_bytes ? ((l->lmem_bytes + 31U) & ~31U) : 0U;
+        u32 lmemAligned = GclLmemHighSize(l->lmem_bytes);
         u32 smemCfg = 1U;
         BOOLEAN fastQmd0 = (count == 1U && s == 0U && Hw->Qmd0Init &&
             l->lmem_bytes == 0U &&
@@ -2623,7 +2630,7 @@ NTSTATUS GclHwGraphBuild(
         ULONG need = cbSz + ((s + 1U < Count) ? 256U : 0U);
         u32 regs = (l->regs < 16U) ? 16U : (l->regs > 255U ? 255U : l->regs);
         u32 smemAligned = (l->shared_bytes + 255U) & ~255U;
-        u32 lmemAligned = l->lmem_bytes ? ((l->lmem_bytes + 31U) & ~31U) : 0U;
+        u32 lmemAligned = GclLmemHighSize(l->lmem_bytes);
         u32 smemCfg = 1U;
         u32 *cb;
         u32 *qmd;
@@ -2810,7 +2817,7 @@ NTSTATUS GclHwGraphUpdate(
         ULONG need = cbSz + ((s + 1U < Count) ? 256U : 0U);
         u32 regs = (l->regs < 16U) ? 16U : (l->regs > 255U ? 255U : l->regs);
         u32 smemAligned = (l->shared_bytes + 255U) & ~255U;
-        u32 lmemAligned = l->lmem_bytes ? ((l->lmem_bytes + 31U) & ~31U) : 0U;
+        u32 lmemAligned = GclLmemHighSize(l->lmem_bytes);
         u32 smemCfg = 1U;
         u32 *cb, *qmd;
         u64 vaCb = baseVa + (ULONGLONG)nodeCbOff[s];

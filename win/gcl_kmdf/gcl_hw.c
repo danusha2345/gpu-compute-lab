@@ -261,6 +261,12 @@ static int GclInstallUserVaspace(_In_ GCL_HW_CTX *Hw)
     if (Hw->Ce2RingBuf.Pa) {
         ptw[2] = GclMakePteSys(Hw->Ce2RingBuf.Pa);
     }
+    if (Hw->NvdecRingBuf.Pa) {
+        ptw[3] = GclMakePteSys(Hw->NvdecRingBuf.Pa);
+    }
+    if (Hw->NvencRingBuf.Pa) {
+        ptw[4] = GclMakePteSys(Hw->NvencRingBuf.Pa);
+    }
 
     /* Install PT[0] (PT[1..253] allocated lazily on demand in GclHwMapPages) */
     pde0[2U * 2U + 1U] = GclMakePdeSys(Hw->UserPts[0].Pa);
@@ -301,6 +307,11 @@ static int GclInstallUserVaspace(_In_ GCL_HW_CTX *Hw)
         }
         for (i = 0; i < GCL_CB4_PAGES; i++) {
             ept2[32U + i] = GclMakePteSys(Hw->KernelCb4Buf.Pa + (u64)i * GCL_PG);
+        }
+        if (Hw->TexPoolBuf.Pa) {
+            for (i = 0; i < GCL_TEX_POOL_PAGES; i++) {
+                ept2[64U + i] = GclMakePteSys(Hw->TexPoolBuf.Pa + (u64)i * GCL_PG);
+            }
         }
         for (i = 0; i < GCL_CODE_ARENA_CHUNKS; i++) {
             if (Hw->CodeArenaBuf[i].Pa && Hw->CodeArenaPts[i].Cpu) {
@@ -513,6 +524,7 @@ static NTSTATUS GclHwEnsureLocalMem(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG MaxLmemBy
     Hw->PushInit = FALSE;
     Hw->Qmd0Init = FALSE;
     Hw->LastGraphHandle = 0U;
+    Hw->TexPoolGen++;
     Hw->DataDirty = TRUE;
     GclPublishUmState(Hw);
     return STATUS_SUCCESS;
@@ -551,7 +563,7 @@ static VOID GclEmitCe2Acquire(_Inout_ GCL_HW_CTX *Hw, _Inout_ u32 *Push, _Inout_
     }
 }
 
-static ULONG GclEmitComputePush(_Inout_ GCL_HW_CTX *Hw, _Out_writes_(32) u32 *Push, _In_ u64 VaQmd)
+static ULONG GclEmitComputePush(_Inout_ GCL_HW_CTX *Hw, _Out_writes_(64) u32 *Push, _In_ u64 VaQmd)
 {
     ULONG nw = 0U;
     GclEmitCe2Acquire(Hw, Push, &nw);
@@ -571,6 +583,21 @@ static ULONG GclEmitComputePush(_Inout_ GCL_HW_CTX *Hw, _Out_writes_(32) u32 *Pu
         Push[nw++] = (u32)(Hw->LocalMemPerTpc >> 32) & 0xffU;
         Push[nw++] = (u32)Hw->LocalMemPerTpc;
         Push[nw++] = 0xffU;
+    }
+    if (Hw->TexPoolBuf.Pa) {
+        /* NVC7C0_SET_TEX_SAMPLER_POOL_A (0x155c) & NVC7C0_SET_TEX_HEADER_POOL_A (0x1574) */
+        Push[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x155cU >> 2);
+        Push[nw++] = (u32)(GCL_TSC_VA >> 32);
+        Push[nw++] = (u32)GCL_TSC_VA;
+        Push[nw++] = 255U;
+        Push[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x1574U >> 2);
+        Push[nw++] = (u32)(GCL_TIC_VA >> 32);
+        Push[nw++] = (u32)GCL_TIC_VA;
+        Push[nw++] = 1023U;
+        Push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x0244U >> 2);
+        Push[nw++] = 0U;
+        Push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x1424U >> 2);
+        Push[nw++] = 0U;
     }
     Push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2b4U >> 2);
     Push[nw++] = (u32)(VaQmd >> 8);
@@ -606,6 +633,14 @@ static VOID GclPublishUmState(_Inout_ GCL_HW_CTX *Hw)
         umState[18] = Hw->Ce2SyncedOnGrTag;
         umState[19] = (Hw->Ce2Ready && !Hw->Ce2Disabled) ? (1U | (Hw->Ce2Runlist << 8)) : 0U;
         umState[20] = Hw->ComputeClass ? Hw->ComputeClass : 0xc7c0U;
+        umState[21] = Hw->CopyCodeReady ? GclHwCopyRegs() : 0U;
+        umState[22] = (u32)GCL_COPY_EXT_VA;
+        umState[23] = (u32)(GCL_COPY_EXT_VA >> 32);
+        umState[24] = Hw->TexPoolBuf.Pa ? (1U | (Hw->TexPoolGen << 1)) : 0U;
+        umState[25] = Hw->NvdecReady ? (1U | ((Hw->NvdecRunlist & 0xffU) << 8) | ((Hw->NvdecClass & 0xffffU) << 16)) : 0U;
+        umState[26] = Hw->NvdecDb;
+        umState[27] = Hw->NvencReady ? (1U | ((Hw->NvencRunlist & 0xffU) << 8) | ((Hw->NvencClass & 0xffffU) << 16)) : 0U;
+        umState[28] = Hw->NvencDb;
         _WriteBarrier();
         umState[2] = 0U;
     }
@@ -1203,7 +1238,7 @@ static int GclGrBootstrap(_In_ GCL_HW_CTX *Hw, _In_ BOOLEAN Restore)
         }
     }
     if (!Restore && Hw->ApAddr[1] != 0ULL) {
-        for (i = 1U; i <= 2U; i++) {
+        for (i = 1U; i <= 6U; i++) {
             u64 pa = Hw->ApAddr[1] + (u64)i * GCL_PG;
             u32 sel = (u32)((pa & ~(u64)(1048576ULL - 1ULL)) >> 16);
             u32 off = GCL_APERTURE + (u32)(pa & (1048576ULL - 1ULL));
@@ -1244,6 +1279,28 @@ int GclWinGrEvent(void *p, u32 phase, u32 runlist)
     }
     if (phase == 18) { Hw->VmWords[43] = runlist; return 0; }
     if (phase == 19) { Hw->VmWords[44] = runlist; return 0; }
+        if (phase == 23) {
+        Hw->NvdecRunlist = runlist & 0xffU;
+        Hw->NvdecInst = (runlist >> 8) & 0xffU;
+        Hw->NvdecClass = (runlist >> 16) & 0xffffU;
+        Hw->NvdecReady = TRUE;
+        return 0;
+    }
+    if (phase == 24) {
+        Hw->NvdecDb = runlist;
+        return 0;
+    }
+    if (phase == 25) {
+        Hw->NvencRunlist = runlist & 0xffU;
+        Hw->NvencInst = (runlist >> 8) & 0xffU;
+        Hw->NvencClass = (runlist >> 16) & 0xffffU;
+        Hw->NvencReady = TRUE;
+        return 0;
+    }
+    if (phase == 26) {
+        Hw->NvencDb = runlist;
+        return 0;
+    }
     if (phase == 20) {
         Hw->Ce2Runlist = runlist & 0xffU;
         Hw->Ce2EngineIdx = (runlist >> 8) & 0xffU;
@@ -1373,7 +1430,9 @@ static VOID GclHwWorkerThread(_In_ PVOID Context)
     if (!GclAllocDma(Hw, GCL_GR_TABLES, &Hw->GrBuf)) goto fail;
     if (!GclAllocDma(Hw, GCL_PG, &Hw->ChannelBuf)) goto fail;
     if (!GclAllocDma(Hw, GCL_PG, &Hw->Ce2RingBuf)) goto fail;
-    if (!GclAllocDma(Hw, 65536ULL, &Hw->MethodBuf)) goto fail;
+    if (!GclAllocDma(Hw, GCL_PG, &Hw->NvdecRingBuf)) goto fail;
+    if (!GclAllocDma(Hw, GCL_PG, &Hw->NvencRingBuf)) goto fail;
+    if (!GclAllocDma(Hw, 131072ULL, &Hw->MethodBuf)) goto fail;
     if (!GclAllocDma(Hw, 58880, &Hw->CopyBuf[0])) goto fail;
     if (!GclAllocDma(Hw, 38656, &Hw->CopyBuf[1])) goto fail;
     if (!GclAllocDma(Hw, Hw->Meta[10], &Hw->CopyBuf[2])) goto fail;
@@ -1382,6 +1441,7 @@ static VOID GclHwWorkerThread(_In_ PVOID Context)
     if (!GclAllocDma(Hw, GCL_CB2_MAX_BYTES, &Hw->KernelCb2Buf)) goto fail;
     if (!GclAllocDma(Hw, GCL_CB3_MAX_BYTES, &Hw->KernelCb3Buf)) goto fail;
     if (!GclAllocDma(Hw, GCL_CB4_MAX_BYTES, &Hw->KernelCb4Buf)) goto fail;
+    if (!GclAllocDma(Hw, GCL_TEX_POOL_PAGES * GCL_PG, &Hw->TexPoolBuf)) goto fail;
     if (!GclAllocDma(Hw, GCL_PG, &Hw->CtrlExtPde0)) goto fail;
     if (!GclAllocDma(Hw, GCL_PG, &Hw->CtrlExtPts[0])) goto fail;
     if (!GclAllocDma(Hw, GCL_PG, &Hw->CtrlExtPts[1])) goto fail;
@@ -2663,6 +2723,7 @@ static NTSTATUS GclHwCeCopyEx(
             if (useCe2) Hw->Ce2RingTag[ceSlot] = 0U; else Hw->CeRingTag[ceSlot] = 0U;
         }
     }
+    Hw->TexPoolGen++;
     Hw->DataDirty = TRUE;
     GclPublishUmState(Hw);
     ExReleaseFastMutex(&Hw->SubmitLock);
@@ -3586,6 +3647,7 @@ NTSTATUS GclHwGraphBuild(
     Hw->Graphs[slot].DagSemVa = dagSemBase;
     Hw->Graphs[slot].PushWords = isDag ? pushWords : 0U;
     if (curOff == Hw->GraphArenaOff) Hw->GraphArenaOff = curOff + totalBytes;
+    Hw->TexPoolGen++;
     Hw->DataDirty = TRUE;
     GclPublishUmState(Hw);
     *OutHandle = slot + 1U;
@@ -3780,6 +3842,7 @@ NTSTATUS GclHwGraphUpdate(
         Hw->GraphArenaOff = curOff + totalBytes;
     }
     g->StartQmdVa = baseVa + (ULONGLONG)nodeQmdOff[0];
+    Hw->TexPoolGen++;
     Hw->DataDirty = TRUE;
     GclPublishUmState(Hw);
     (void)i;
@@ -3945,6 +4008,7 @@ NTSTATUS GclHwSetConstBuf(
     }
     if (Slot == 3U) Hw->Cb3Bytes = Bytes;
     else Hw->Cb4Bytes = Bytes;
+    Hw->TexPoolGen++;
     Hw->DataDirty = TRUE;
     GclPublishUmState(Hw);
     KeMemoryBarrier();
@@ -4167,6 +4231,24 @@ VOID GclHwReadTelemetry(_Inout_ GCL_HW_CTX *Hw, _Out_writes_(6) ULONGLONG Out[6]
     Out[5] = (ULONGLONG)rawPgraph | ((ULONGLONG)Hw->VmWords[44] << 32);
 }
 
+NTSTATUS GclHwSetTexEntry(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONG TicIdx,
+    _In_ ULONG TscIdx,
+    _In_reads_bytes_(32) const VOID *Tic,
+    _In_reads_bytes_(32) const VOID *Tsc)
+{
+    if (!Hw || !Hw->TexPoolBuf.Cpu || TicIdx >= 1024U || TscIdx >= 256U) return STATUS_INVALID_PARAMETER;
+    ExAcquireFastMutex(&Hw->SubmitLock);
+    if (Tic) RtlCopyMemory(Hw->TexPoolBuf.Cpu + (SIZE_T)TicIdx * 32U, Tic, 32U);
+    if (Tsc) RtlCopyMemory(Hw->TexPoolBuf.Cpu + 0x8000U + (SIZE_T)TscIdx * 32U, Tsc, 32U);
+    KeMemoryBarrier();
+    Hw->TexPoolGen++;
+    Hw->DataDirty = TRUE;
+    GclPublishUmState(Hw);
+    ExReleaseFastMutex(&Hw->SubmitLock);
+    return STATUS_SUCCESS;
+}
 NTSTATUS GclHwResetChannel(_Inout_ GCL_HW_CTX *Hw)
 {
     BOOLEAN needFullRestart = FALSE;
@@ -4248,6 +4330,7 @@ VOID GclHwStop(_Inout_ GCL_HW_CTX *Hw)
     GclFreeDma(&Hw->KernelCb2Buf);
     GclFreeDma(&Hw->KernelCb3Buf);
     GclFreeDma(&Hw->KernelCb4Buf);
+    GclFreeDma(&Hw->TexPoolBuf);
     GclFreeDma(&Hw->CtrlExtPde0);
     GclFreeDma(&Hw->CtrlExtPts[0]);
     GclFreeDma(&Hw->CtrlExtPts[1]);
@@ -4263,6 +4346,8 @@ VOID GclHwStop(_Inout_ GCL_HW_CTX *Hw)
     GclFreeDma(&Hw->KernelQmdBuf);
     GclFreeDma(&Hw->KernelPushBuf);
     GclFreeDma(&Hw->KernelSemBuf);
+    GclFreeDma(&Hw->NvencRingBuf);
+    GclFreeDma(&Hw->NvdecRingBuf);
     GclFreeDma(&Hw->Ce2RingBuf);
     GclFreeDma(&Hw->ChannelBuf);
     GclFreeDma(&Hw->MethodBuf);

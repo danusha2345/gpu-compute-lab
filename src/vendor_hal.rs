@@ -237,6 +237,192 @@ impl DeviceCaps {
     }
 }
 
+
+/* ==================== Cross-Vendor Bare-Metal Command Builders ==================== */
+
+/// NVIDIA Blackwell (NVCDC0, sm_100/sm_120) 512-byte QMDV05_00 compute launch descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NvidiaQmdV5 {
+    pub words: [u32; 128],
+}
+
+impl NvidiaQmdV5 {
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(
+        code_va: u64,
+        grid: [u32; 3],
+        block: [u32; 3],
+        regs: u32,
+        smem_bytes: u32,
+        cb0_va: u64,
+        cb0_bytes: u32,
+        sem_va: u64,
+        sem_tag: u32,
+    ) -> Self {
+        let mut w = [0u32; 128];
+        w[4] = 2u32 << 23;  // NVCDC0_QMDV05_00_QMD_TYPE_GRID_CTA
+        w[14] = 5u32 << 20; // NVCDC0_QMDV05_00_QMD_MAJOR_VERSION = 5
+        if sem_va != 0 {
+            w[9] = 1u32 | (1u32 << 1) | (1u32 << 3); // ENABLE | ONE_WORD | FE_SYSMEMBAR
+            w[15] = sem_va as u32;
+            w[16] = ((sem_va >> 32) as u32) & 0x01ff_ffff;
+            w[17] = sem_tag;
+        }
+        w[32] = (code_va >> 4) as u32;
+        w[33] = ((code_va >> 36) as u32) & 0x001f_ffff;
+        w[34] = (block[0] & 0xffff) | ((block[1] & 0xffff) << 16);
+        w[35] = (block[2] & 0xff) | ((regs & 0x1ff) << 8) | (1u32 << 17);
+        w[36] = (smem_bytes.saturating_add(127) >> 7) & 0x7ff;
+        w[39] = grid[0].max(1);
+        w[40] = grid[1].max(1) & 0xffff;
+        w[41] = grid[2].max(1) & 0xffff;
+        if cb0_va != 0 && cb0_bytes != 0 {
+            w[42] = (cb0_va >> 6) as u32;
+            w[43] = (((cb0_va >> 38) as u32) & 0x7_ffff)
+                | (((cb0_bytes.saturating_add(15) >> 4) & 0x1fff) << 19);
+            w[58] = 1u32; // CONSTANT_BUFFER_VALID(0)
+        }
+        Self { words: w }
+    }
+}
+
+/// AMD HSA/AQL 64-byte Kernel Dispatch Packet (RDNA2/3/4 & CDNA2/3 user-mode AQL ring).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmdAqlKernelDispatch {
+    pub header: u16,
+    pub setup: u16,
+    pub workgroup_size_x: u16,
+    pub workgroup_size_y: u16,
+    pub workgroup_size_z: u16,
+    pub reserved0: u16,
+    pub grid_size_x: u32,
+    pub grid_size_y: u32,
+    pub grid_size_z: u32,
+    pub private_segment_size: u32,
+    pub group_segment_size: u32,
+    pub kernel_object: u64,
+    pub kernarg_address: u64,
+    pub reserved2: u64,
+    pub completion_signal: u64,
+}
+
+impl AmdAqlKernelDispatch {
+    pub const PACKET_TYPE_KERNEL_DISPATCH: u16 = 2;
+    pub const FENCE_SCOPE_SYSTEM: u16 = 2;
+
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new(
+        dims: u16,
+        workgroup: [u16; 3],
+        grid_threads: [u32; 3],
+        lds_bytes: u32,
+        scratch_bytes: u32,
+        kernel_object: u64,
+        kernarg_address: u64,
+        completion_signal: u64,
+    ) -> Self {
+        // Header: [7:0]=type(2), [8]=barrier(1), [10:9]=acquire(2), [12:11]=release(2)
+        let header = Self::PACKET_TYPE_KERNEL_DISPATCH
+            | (1u16 << 8)
+            | (Self::FENCE_SCOPE_SYSTEM << 9)
+            | (Self::FENCE_SCOPE_SYSTEM << 11);
+        Self {
+            header,
+            setup: dims & 3,
+            workgroup_size_x: workgroup[0],
+            workgroup_size_y: workgroup[1],
+            workgroup_size_z: workgroup[2],
+            reserved0: 0,
+            grid_size_x: grid_threads[0],
+            grid_size_y: grid_threads[1],
+            grid_size_z: grid_threads[2],
+            private_segment_size: scratch_bytes,
+            group_segment_size: lds_bytes,
+            kernel_object,
+            kernarg_address,
+            reserved2: 0,
+            completion_signal,
+        }
+    }
+}
+
+/// AMD PM4 TYPE-3 packet helper (MEC compute rings) & SDMA v5/v6 linear DMA packet.
+pub mod amd_packets {
+    pub const PM4_TYPE3: u32 = 3 << 30;
+    pub const IT_DISPATCH_DIRECT: u32 = 0x15;
+    pub const IT_RELEASE_MEM: u32 = 0x49;
+    pub const IT_SET_SH_REG: u32 = 0x76;
+    pub const SDMA_OP_COPY: u32 = 0x01;
+
+    pub const fn pm4_type3_header(opcode: u32, body_dwords: u32) -> u32 {
+        PM4_TYPE3 | (((body_dwords.saturating_sub(1)) & 0x3fff) << 16) | ((opcode & 0xff) << 8)
+    }
+
+    pub const fn dispatch_direct(gx: u32, gy: u32, gz: u32, initiator: u32) -> [u32; 5] {
+        [pm4_type3_header(IT_DISPATCH_DIRECT, 4), gx, gy, gz, initiator]
+    }
+
+    /// 7-dword SDMA linear copy packet (RDNA2/3/4 & CDNA2/3 async DMA engine).
+    pub const fn sdma_copy_linear(src_va: u64, dst_va: u64, bytes: u32) -> [u32; 7] {
+        let count_m1 = bytes.saturating_sub(1);
+        [
+            SDMA_OP_COPY, // opcode=COPY(1), sub_op=LINEAR(0)
+            count_m1,
+            0, // parameter
+            src_va as u32,
+            (src_va >> 32) as u32,
+            dst_va as u32,
+            (dst_va >> 32) as u32,
+        ]
+    }
+}
+
+/// Intel Xe / Arc (Alchemist, Battlemage, Xe-LPG) GuC Command Streamer & Blitter packets.
+pub mod intel_xe_packets {
+    pub const MI_BATCH_BUFFER_END: u32 = 0x0a << 23;
+    pub const MI_BATCH_BUFFER_START_2ND: u32 = (0x31 << 23) | (1 << 8) | 1; // 3 dwords (len-2 = 1)
+    pub const PIPE_CONTROL_HDR: u32 = (0x3 << 29) | (0x3 << 27) | (0x2 << 24) | 4; // 6 dwords
+    pub const MEM_COPY_HDR: u32 = (0x2 << 29) | (0x42 << 22) | 8; // BCS linear MEM_COPY (10 dwords)
+
+    pub const fn mi_batch_buffer_start(batch_gpu_va: u64) -> [u32; 3] {
+        [
+            MI_BATCH_BUFFER_START_2ND,
+            (batch_gpu_va as u32) & !3u32,
+            (batch_gpu_va >> 32) as u32,
+        ]
+    }
+
+    /// Intel Xe PIPE_CONTROL with CS_STALL + DC_FLUSH + Post-Sync immediate 64-bit write.
+    pub const fn pipe_control_signal(sem_gpu_va: u64, value: u64) -> [u32; 6] {
+        // Bit 20 = CS_STALL, Bit 14 = Post-Sync Write Immediate Data (1 << 14), Bit 5 = DC_FLUSH
+        let flags = (1u32 << 20) | (1u32 << 14) | (1u32 << 5);
+        [
+            PIPE_CONTROL_HDR,
+            flags,
+            (sem_gpu_va as u32) & !7u32,
+            (sem_gpu_va >> 32) as u32,
+            value as u32,
+            (value >> 32) as u32,
+        ]
+    }
+
+    /// Intel Xe BCS (Blitter Copy Engine) linear MEM_COPY packet (10 dwords).
+    pub const fn bcs_mem_copy(src_va: u64, dst_va: u64, bytes: u32) -> [u32; 10] {
+        [
+            MEM_COPY_HDR,
+            bytes.saturating_sub(1), // width in bytes - 1
+            0,                       // height - 1 = 0 (1D linear)
+            0,                       // src/dst pitch
+            src_va as u32,
+            (src_va >> 32) as u32,
+            dst_va as u32,
+            (dst_va >> 32) as u32,
+            0, // MOCS
+            0,
+        ]
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,5 +467,67 @@ mod tests {
         assert_eq!(intel_arc.max_batch_slots, 32);
         let line = nv_no_rebar.doctor_line();
         assert!(line.contains("NVIDIA") && line.contains("graphs=true") && line.contains("rebar=false"));
+    }
+
+    #[test]
+    fn nvidia_blackwell_qmd_v5_bitfields_match_spec() {
+        let q = NvidiaQmdV5::build(
+            0x80_0000_1000,
+            [128, 4, 2],
+            [256, 2, 1],
+            64,
+            16384,
+            0x80_0001_0000,
+            1024,
+            0x80_0002_0000,
+            42,
+        );
+        assert_eq!(q.words[4] >> 23, 2); // GRID_CTA
+        assert_eq!((q.words[14] >> 20) & 0xf, 5); // QMD_MAJOR_VERSION = 5
+        assert_eq!(q.words[17], 42); // RELEASE_SEMAPHORE0_PAYLOAD
+        assert_eq!(q.words[32], (0x80_0000_1000u64 >> 4) as u32);
+        assert_eq!(q.words[34], 256 | (2 << 16));
+        assert_eq!(q.words[36], 16384 >> 7);
+        assert_eq!(q.words[39], 128);
+        assert_eq!(q.words[58], 1);
+    }
+
+    #[test]
+    fn amd_aql_pm4_and_sdma_packets_encode_cleanly() {
+        assert_eq!(core::mem::size_of::<AmdAqlKernelDispatch>(), 64);
+        let aql = AmdAqlKernelDispatch::new(
+            1,
+            [256, 1, 1],
+            [65536, 1, 1],
+            8192,
+            0,
+            0xdead_beef_0000,
+            0xfeed_face_0000,
+            0x1234_5678,
+        );
+        assert_eq!(aql.header & 0xff, 2); // HSA_PACKET_TYPE_KERNEL_DISPATCH
+        assert_eq!(aql.group_segment_size, 8192);
+        let pm4 = amd_packets::dispatch_direct(256, 1, 1, 1);
+        assert_eq!(pm4[0], (3u32 << 30) | (3u32 << 16) | (0x15u32 << 8));
+        let sdma = amd_packets::sdma_copy_linear(0x1_0000_0000, 0x2_0000_0000, 4096);
+        assert_eq!(sdma[0], 0x01);
+        assert_eq!(sdma[1], 4095);
+        assert_eq!(sdma[4], 1);
+        assert_eq!(sdma[6], 2);
+    }
+
+    #[test]
+    fn intel_xe_cs_and_bcs_packets_encode_cleanly() {
+        let bb = intel_xe_packets::mi_batch_buffer_start(0x1_2345_6000);
+        assert_eq!(bb[0] >> 23, 0x31);
+        assert_eq!(bb[1], 0x2345_6000);
+        assert_eq!(bb[2], 1);
+        let pc = intel_xe_packets::pipe_control_signal(0x0_8000_1000, 99);
+        assert_eq!(pc[4], 99);
+        assert_ne!(pc[1] & (1 << 20), 0); // CS_STALL
+        let cp = intel_xe_packets::bcs_mem_copy(0x1000_0000, 0x2000_0000, 65536);
+        assert_eq!(cp[1], 65535);
+        assert_eq!(cp[4], 0x1000_0000);
+        assert_eq!(cp[6], 0x2000_0000);
     }
 }

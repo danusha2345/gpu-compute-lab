@@ -31,6 +31,7 @@ enum Request {
         index: u32,
     },
     Ce2(u32),
+    Media { enc: bool, step: u32 },
     Discover(usize),
     Engine(EngineOp),
     Channel {
@@ -87,6 +88,62 @@ impl<P: Port> Bus<'_, P> {
                 tx.request,
             )
             .ok_or(BAD)?,
+                        Media { enc, step } => {
+                let handle: u32 = if enc { 0xf1f0_0003 } else { 0xf1f0_0002 };
+                let cls: u32 = if enc { 0xc7b7 } else { 0xc7b0 };
+                let child: u32 = ((if enc { 7u32 } else { 6u32 }) << 16) | cls;
+                let ring_lo: u32 = if enc { 0x4020_4000 } else { 0x4020_3000 };
+                let chid: u32 = if enc { 3u32 } else { 2u32 };
+                let inst: u32 = if enc { tx.gr.nvenc_inst } else { tx.gr.nvdec_inst };
+                let eng: u32 = (if enc { 0x1bu32 } else { 0x13u32 }) + inst;
+                match step {
+                    0 => {
+                        let pg_off: u64 = if enc { 20480 } else { 12288 };
+                        let m_pages = [tx.gr.pages[1] + pg_off, tx.gr.pages[1] + pg_off + 4096];
+                        let m_method = tx.gr.method + if enc { 98304 } else { 65536 };
+                        let r = crate::ce_channel::encode(false, m_pages, m_method, tx.trace[16], 0, tx.request).ok_or(-72)?;
+                        if let Some(h) = tx.request.get_mut(8..12) { h.copy_from_slice(&handle.to_le_bytes()); }
+                        if let Some(rv) = tx.request.get_mut(40..44) { rv.copy_from_slice(&ring_lo.to_le_bytes()); }
+                        if let Some(fl) = tx.request.get_mut(52..56) { fl.copy_from_slice(&((1u32 << 21) | (chid << 8) | (1u32 << 6)).to_le_bytes()); }
+                        if let Some(et) = tx.request.get_mut(128..132) { et.copy_from_slice(&eng.to_le_bytes()); }
+                        r
+                    }
+                    1 => {
+                        let words = [crate::ce_channel::CLIENT, handle, 0xa06f_0104, 0, 4, 0, eng];
+                        let dst = tx.request.get_mut(..28).ok_or(BAD)?;
+                        for (d, w) in dst.as_chunks_mut::<4>().0.iter_mut().zip(words) { *d = w.to_le_bytes(); }
+                        (76, 28)
+                    }
+                    2 => {
+                        /* NV_BSP_ALLOCATION_PARAMETERS / NV_MSENC_ALLOCATION_PARAMETERS (12 bytes): { size=12, prohibit=0, engineInstance=inst } */
+                        let words = [crate::ce_channel::CLIENT, handle, child, cls, 0, 12, 0, 0, 12, 0, inst];
+                        let dst = tx.request.get_mut(..44).ok_or(BAD)?;
+                        for (d, w) in dst.as_chunks_mut::<4>().0.iter_mut().zip(words) { *d = w.to_le_bytes(); }
+                        (103, 44)
+                    }
+                    3 | 4 => {
+                        let words = [crate::ce_channel::CLIENT, handle, 0xa06f_0103, 0, 2, 0];
+                        let dst = tx.request.get_mut(..26).ok_or(BAD)?;
+                        for (d, w) in dst.as_chunks_mut::<4>().0.iter_mut().zip(words) { *d = w.to_le_bytes(); }
+                        if let Some(tail) = dst.get_mut(24..26) { tail.copy_from_slice(&[u8::from(step == 3), 0]); }
+                        (76, 26)
+                    }
+                    5 | 6 => {
+                        let h = if step == 5 { child } else { handle };
+                        let words = [crate::ce_channel::CLIENT, 0, h, 0];
+                        let dst = tx.request.get_mut(..16).ok_or(BAD)?;
+                        for (d, w) in dst.as_chunks_mut::<4>().0.iter_mut().zip(words) { *d = w.to_le_bytes(); }
+                        (10, 16)
+                    }
+                    7 => {
+                        let words = [crate::ce_channel::CLIENT, handle, 0xc36f_0108, 0, 4, 0, 0];
+                        let dst = tx.request.get_mut(..28).ok_or(BAD)?;
+                        for (d, w) in dst.as_chunks_mut::<4>().0.iter_mut().zip(words) { *d = w.to_le_bytes(); }
+                        (76, 28)
+                    }
+                    _ => return Err(BAD),
+                }
+            }
             Ce2(step) => {
                 const CE2_HANDLE: u32 = 0xf1f0_0001;
                 const CE2_CHILD: u32 = (5 << 16) | 0xc7b5;
@@ -253,6 +310,27 @@ impl<P: Port> Bus<'_, P> {
                             tx.gr.advance();
                             return Ok(());
                         }
+                                    Media { enc, step } => {
+                            let st_off = if matches!(step, 0 | 2) { 16 } else { 12 };
+                            let rm_st = if matches!(step, 4 | 5 | 6) && p.payload.is_empty() {
+                                Some(0)
+                            } else {
+                                p.payload.get(st_off..st_off + 4)
+                                    .and_then(|b| b.first_chunk::<4>())
+                                    .map(|c| u32::from_le_bytes(*c))
+                            };
+                            if p.result != 0 || rm_st != Some(0) {
+                                tx.trace[45] = ((p.result & 0xff) << 8) | (rm_st.unwrap_or(0xfe) & 0xff);
+                                return Err(-121);
+                            }
+                            if step == 7 {
+                                if let Some(tok) = p.payload.get(24..28).and_then(|b| b.first_chunk::<4>()) {
+                                    let v = u32::from_le_bytes(*tok);
+                                    if enc { tx.gr.nvenc_db = v; } else { tx.gr.nvdec_db = v; }
+                                }
+                            }
+                            return Ok(());
+                        }
                         Ce2(step) => {
                             let st_off = if matches!(step, 0 | 2) { 16 } else { 12 };
                             let rm_st = if matches!(step, 5 | 6) && p.payload.is_empty() {
@@ -358,8 +436,19 @@ impl<P: Port> Bus<'_, P> {
                             let fields: &mut [u32; 4] =
                                 (&mut tx.trace[13..17]).try_into().map_err(|_| BAD)?;
                             if i == 0 && tx.root[2] >= GR_MODE && p.result == 0 {
-                                tx.gr.runlist = ce_info::gr_runlist(p.payload).ok_or(BAD)?;
+                                                                tx.gr.runlist = ce_info::gr_runlist(p.payload).ok_or(BAD)?;
                                 tx.gr.ce_index = ce_info::gr_ce(p.payload, tx.gr.runlist);
+                                let (nd, ne) = ce_info::media_engines(p.payload);
+                                if let Some((inst, rl)) = nd {
+                                    tx.gr.nvdec_found = true;
+                                    tx.gr.nvdec_inst = inst;
+                                    tx.gr.nvdec_runlist = rl;
+                                }
+                                if let Some((inst, rl)) = ne {
+                                    tx.gr.nvenc_found = true;
+                                    tx.gr.nvenc_inst = inst;
+                                    tx.gr.nvenc_runlist = rl;
+                                }
                             }
                             let status = if p.result == 0 {
                                 ce_info::decode(i, handles, p.payload, fields)

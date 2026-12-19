@@ -82,6 +82,40 @@ pub(super) fn gr_ce(data: &[u8], gr_rl: u32) -> Option<u32> {
     None
 }
 
+#[inline(never)]
+pub(super) fn media_engines(data: &[u8]) -> (Option<(u32, u32)>, Option<(u32, u32)>) {
+    const RM_NVDEC0: u32 = 0x1d;
+    const RM_NVDEC7: u32 = 0x24;
+    const RM_NVENC0: u32 = 0x25;
+    const RM_NVENC2: u32 = 0x27;
+    let Some((head, rows)) = data.get(HEADER..).and_then(|s| s.split_first_chunk::<12>()) else {
+        return (None, None);
+    };
+    let Some(n) = word(head, 4) else { return (None, None); };
+    let Some(entries) = rows.as_chunks::<100>().0.get(..n as usize) else {
+        return (None, None);
+    };
+    let mut nvdec: Option<(u32, u32)> = None;
+    let mut nvenc: Option<(u32, u32)> = None;
+    for row in entries {
+        let Some(kind) = word(row, 8) else { continue };
+        let Some(rl) = word(row, 12) else { continue };
+        let Some(pri) = word(row, 44) else { continue };
+        if rl > 255 || matches!(pri, 0 | u32::MAX) { continue; }
+        if (RM_NVDEC0..=RM_NVDEC7).contains(&kind) {
+            let inst = kind - RM_NVDEC0;
+            if nvdec.map_or(true, |(best_i, _)| inst < best_i) {
+                nvdec = Some((inst, rl));
+            }
+        } else if (RM_NVENC0..=RM_NVENC2).contains(&kind) {
+            let inst = kind - RM_NVENC0;
+            if nvenc.map_or(true, |(best_i, _)| inst < best_i) {
+                nvenc = Some((inst, rl));
+            }
+        }
+    }
+    (nvdec, nvenc)
+}
 fn select(params: &[u8]) -> Option<[u32; 4]> {
     let (head, rows) = params.split_first_chunk::<12>()?;
     if word(head, 0)? != 0 || head[8] != 0 {

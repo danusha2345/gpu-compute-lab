@@ -25,6 +25,18 @@ pub(super) struct State {
     pub(super) ce2_runlist: u32,
     pub(super) ce2_cid: u32,
     pub(super) ce2_db: u32,
+    pub(super) nvdec_found: bool,
+    pub(super) nvdec_inst: u32,
+    pub(super) nvdec_runlist: u32,
+    pub(super) nvdec_ready: bool,
+    pub(super) nvdec_stage: u32,
+    pub(super) nvdec_db: u32,
+    pub(super) nvenc_found: bool,
+    pub(super) nvenc_inst: u32,
+    pub(super) nvenc_runlist: u32,
+    pub(super) nvenc_ready: bool,
+    pub(super) nvenc_stage: u32,
+    pub(super) nvenc_db: u32,
     pub(super) pa: u64,
     pub(super) pd: u64,
     pub(super) pages: [u64; 2],
@@ -337,9 +349,67 @@ impl<P: Port> Bus<'_, P> {
                 } else {
                     let _ = self.port.gr_event(21, 0xF000_0000 | ((tx.trace[13] & 0xff) << 16) | ((tx.trace[14] & 0xff) << 8) | (tx.gr.ce2_runlist & 0xff));
                 }
+                                // Bring up hardware NVDEC (0xc7b0) and NVENC (0xc7b7) channels dynamically if present in 0x2080_1112!
+                for enc in [false, true] {
+                    let (found, inst, rl) = if enc {
+                        (tx.gr.nvenc_found, tx.gr.nvenc_inst, tx.gr.nvenc_runlist)
+                    } else {
+                        (tx.gr.nvdec_found, tx.gr.nvdec_inst, tx.gr.nvdec_runlist)
+                    };
+                    let ev_info = if enc { 25u32 } else { 23u32 };
+                    let ev_db   = if enc { 26u32 } else { 24u32 };
+                    if !found {
+                        let _ = self.port.gr_event(ev_db, 0xF000_0000);
+                        continue;
+                    }
+                    let mut mok = true;
+                    let mut mstage = 0u32;
+                    for op in 0u32..4u32 {
+                        match self.vm_call(s, tx, Media { enc, step: op }) {
+                            Ok(()) => mstage = op + 1,
+                            Err(e) => {
+                                mok = false;
+                                let _ = self.port.gr_event(ev_db, 0x8000_0000 | (op << 24) | ((tx.trace[45] & 0xffff) << 8) | ((e.wrapping_neg() as u32) & 0xff));
+                                break;
+                            }
+                        }
+                    }
+                    if mok {
+                        match self.vm_call(s, tx, Media { enc, step: 7 }) {
+                            Ok(()) => {
+                                let db = if enc { tx.gr.nvenc_db } else { tx.gr.nvdec_db };
+                                let _ = self.port.gr_event(ev_db, db | 0x4000_0000);
+                            }
+                            Err(e) => {
+                                let _ = self.port.gr_event(ev_db, 0xE000_0000 | ((tx.trace[45] & 0xffff) << 8) | ((e.wrapping_neg() as u32) & 0xff));
+                            }
+                        }
+                        if enc { tx.gr.nvenc_ready = true; tx.gr.nvenc_stage = mstage; }
+                        else   { tx.gr.nvdec_ready = true; tx.gr.nvdec_stage = mstage; }
+                        let cls = if enc { 0xc7b7u32 } else { 0xc7b0u32 };
+                        let _ = self.port.gr_event(ev_info, (rl & 0xff) | ((inst & 0xff) << 8) | (cls << 16));
+                    } else {
+                        if mstage >= 3 { let _ = self.vm_call(s, tx, Media { enc, step: 5 }); }
+                        if mstage >= 1 { let _ = self.vm_call(s, tx, Media { enc, step: 6 }); }
+                    }
+                }
                 run_result = status(self.port.gr_event(n, tx.trace[15]));
             }
             if n == 11 {
+                                if tx.gr.nvenc_ready {
+                    let _ = self.vm_call(s, tx, Media { enc: true, step: 4 });
+                    let _ = self.vm_call(s, tx, Media { enc: true, step: 5 });
+                    let _ = self.vm_call(s, tx, Media { enc: true, step: 6 });
+                    tx.gr.nvenc_ready = false;
+                    tx.gr.nvenc_stage = 0;
+                }
+                if tx.gr.nvdec_ready {
+                    let _ = self.vm_call(s, tx, Media { enc: false, step: 4 });
+                    let _ = self.vm_call(s, tx, Media { enc: false, step: 5 });
+                    let _ = self.vm_call(s, tx, Media { enc: false, step: 6 });
+                    tx.gr.nvdec_ready = false;
+                    tx.gr.nvdec_stage = 0;
+                }
                 if tx.gr.ce2_ready {
                     let _ = self.vm_call(s, tx, Ce2(4));
                     let _ = self.vm_call(s, tx, Ce2(5));

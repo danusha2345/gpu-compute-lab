@@ -600,6 +600,7 @@ VOID Gcl6EvtIoDeviceControl(
         GCL6_UM_DOORBELL *um = NULL;
         status = WdfRequestRetrieveOutputBuffer(Request, sizeof(GCL6_UM_DOORBELL), (PVOID *)&um, NULL);
         if (NT_SUCCESS(status) && ext->Hw.HwReady && ext->Bar0 && !ext->UmMapped) {
+            (void)GclHwEnsureCopyCode(&ext->Hw);
             ULONGLONG paUserd = ext->Hw.ApAddr[1];
             ULONG selUserd = (ULONG)((paUserd & ~(ULONGLONG)(1048576ULL - 1ULL)) >> 16);
             ULONG userdPageOff = GCL_APERTURE + (ULONG)(paUserd & (1048576ULL - 1ULL) & ~0xFFFULL);
@@ -642,6 +643,11 @@ VOID Gcl6EvtIoDeviceControl(
                 umState[5] = ext->Hw.NextBank & 1U;
                 umState[6] = ext->Hw.BankTag[0];
                 umState[7] = ext->Hw.BankTag[1];
+                umState[20] = ext->Hw.ComputeClass ? ext->Hw.ComputeClass : 0xc7c0U;
+                umState[21] = ext->Hw.CopyCodeReady ? GclHwCopyRegs() : 0U;
+                umState[22] = (ULONG)GCL_COPY_EXT_VA;
+                umState[23] = (ULONG)(GCL_COPY_EXT_VA >> 32);
+                umState[24] = ext->Hw.TexPoolBuf.Pa ? 1U : 0U;
                 umState[8] = ext->Hw.PendingTag;
                 umState[9] = ext->Hw.Cb3Bytes;
                 umState[10] = ext->Hw.Cb4Bytes;
@@ -1440,6 +1446,19 @@ VOID Gcl6EvtIoDeviceControl(
                         rep[5] = ext->Hw.HwReady ? (ULONGLONG)(LONG)bst : ((ULONGLONG)ext->Hw.Rpc[2] | ((ULONGLONG)ext->Hw.Rpc[3] << 32));
                         rep[6] = ((ULONGLONG)ext->Hw.VmWords[33] | ((ULONGLONG)ext->Hw.VmWords[34] << 32));
                         rep[7] = ((ULONGLONG)(ext->Hw.GrBacked | (ext->Hw.GrFreed << 4) | (ext->Hw.GrEnabled << 8)) | ((ULONGLONG)ext->Hw.VmWords[37] << 32));
+                    } else if (hdr[1] == GCL6_OP_TEX_SET && req->put_ptr && req->put_bytes >= 64) {
+                        UCHAR tmpTex[64];
+                        __try {
+                            ProbeForRead((PVOID)(ULONG_PTR)req->put_ptr, 64, 1);
+                            RtlCopyMemory(tmpTex, (PVOID)(ULONG_PTR)req->put_ptr, 64);
+                            status = STATUS_SUCCESS;
+                        } __except (EXCEPTION_EXECUTE_HANDLER) {
+                            status = STATUS_ACCESS_VIOLATION;
+                        }
+                        if (NT_SUCCESS(status)) {
+                            status = GclHwSetTexEntry(&ext->Hw, (ULONG)hdr[2], (ULONG)hdr[3], tmpTex, tmpTex + 32);
+                            rep[2] = NT_SUCCESS(status) ? 1ULL : 0ULL;
+                        }
                     } else if (hdr[1] == GCL6_OP_RESET_CHANNEL) {
                         status = GclHwResetChannel(&ext->Hw);
                         rep[2] = NT_SUCCESS(status) ? 1ULL : 0ULL;

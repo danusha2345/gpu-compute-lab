@@ -40,6 +40,159 @@ static const GCL_GUID GUID_H264 = { 0x6bc82762, 0x4e63, 0x4ca4, { 0xaa,0x85,0x1e
 static const GCL_GUID GUID_H264_BASE = { 0x0727bcaa, 0x78c4, 0x4c83, { 0x8c,0x2f,0xef,0x3d,0xff,0x26,0x7c,0x6a } };
 static const GCL_GUID GUID_H264_MAIN = { 0x60b5c1d4, 0x67fe, 0x4790, { 0x94,0xd5,0xc4,0x72,0x6d,0x7b,0x6e,0x6d } };
 static const GCL_GUID GUID_H264_HIGH = { 0xe7cbc309, 0x4f7a, 0x4b89, { 0xaf,0x2a,0xd5,0x37,0xc9,0x2b,0xe3,0x10 } };
+/* NV_ENC_CODEC_HEVC_GUID: {790CDC88-4522-4d7b-9425-BDA9975F7603} */
+static const GCL_GUID GUID_HEVC      = { 0x790cdc88, 0x4522, 0x4d7b, { 0x94,0x25,0xbd,0xa9,0x97,0x5f,0x76,0x03 } };
+static const GCL_GUID GUID_HEVC_MAIN = { 0xb514c39a, 0xb55b, 0x40fa, { 0x87,0x8f,0xf1,0x25,0x3b,0x4d,0xfd,0xec } };
+static const GCL_GUID GUID_HEVC_M10  = { 0xfa4d2b6c, 0x3a5b, 0x411a, { 0x80,0x18,0x0a,0x3f,0x5e,0x3c,0x9b,0x55 } };
+/* NV_ENC_CODEC_AV1_GUID: {0A352289-0AA7-4759-862D-5D15CD16D254} */
+static const GCL_GUID GUID_AV1       = { 0x0a352289, 0x0aa7, 0x4759, { 0x86,0x2d,0x5d,0x15,0xcd,0x16,0xd2,0x54 } };
+static const GCL_GUID GUID_AV1_MAIN  = { 0x5f2a39f5, 0xf14e, 0x4f95, { 0x9a,0x9e,0xb7,0x6d,0x56,0x8f,0xcf,0x97 } };
+
+/* Minimal bit-writer for HEVC Annex-B VPS/SPS/PPS & AV1 OBU Sequence Header */
+typedef struct { uint8_t *buf; size_t cap, bit; } gcl_mbw_t;
+static void mbw_put(gcl_mbw_t *b, uint32_t v, int n) {
+    for (int i = n - 1; i >= 0; i--) {
+        size_t byte_i = b->bit >> 3;
+        if (byte_i < b->cap) {
+            if ((b->bit & 7) == 0) b->buf[byte_i] = 0;
+            if ((v >> i) & 1U) b->buf[byte_i] |= (uint8_t)(0x80U >> (b->bit & 7));
+        }
+        b->bit++;
+    }
+}
+static void mbw_ue(gcl_mbw_t *b, uint32_t v) {
+    uint32_t c = v + 1U;
+    int bits = 0;
+    for (uint32_t t = c; t > 1U; t >>= 1) bits++;
+    mbw_put(b, 0, bits);
+    mbw_put(b, c, bits + 1);
+}
+static size_t mbw_emit_rbsp_nal(uint8_t *dst, size_t cap, uint8_t h0, uint8_t h1, const uint8_t *rbsp, size_t rlen) {
+    size_t p = 0;
+    if (p + 6 > cap) return 0;
+    dst[p++] = 0; dst[p++] = 0; dst[p++] = 0; dst[p++] = 1;
+    dst[p++] = h0; dst[p++] = h1;
+    int zeros = 0;
+    for (size_t i = 0; i < rlen && p + 2 <= cap; i++) {
+        if (zeros == 2 && rbsp[i] <= 3) { dst[p++] = 3; zeros = 0; }
+        dst[p++] = rbsp[i];
+        zeros = (rbsp[i] == 0) ? (zeros + 1) : 0;
+    }
+    return p;
+}
+static size_t gcl_hevc_write_vps_sps_pps(uint8_t *dst, size_t cap, int w, int h) {
+    uint8_t tmp[128];
+    size_t pos = 0;
+    /* 1. HEVC VPS (nal_unit_type = 32 -> header 0x40, 0x01) */
+    {
+        gcl_mbw_t b = { tmp, sizeof(tmp), 0 };
+        mbw_put(&b, 0, 4);   /* vps_video_parameter_set_id */
+        mbw_put(&b, 3, 2);   /* vps_base_layer_internal/available */
+        mbw_put(&b, 0, 6);   /* vps_max_layers_minus1 */
+        mbw_put(&b, 0, 3);   /* vps_max_sub_layers_minus1 */
+        mbw_put(&b, 1, 1);   /* vps_temporal_id_nesting_flag */
+        mbw_put(&b, 0xFFFF, 16);
+        /* profile_tier_level(1, 0): Main profile (1), Level 4.1 (123) */
+        mbw_put(&b, 0, 2); mbw_put(&b, 0, 1); mbw_put(&b, 1, 5);
+        mbw_put(&b, 0x60000000U, 32);
+        mbw_put(&b, 0x90000000U, 32); mbw_put(&b, 0, 16);
+        mbw_put(&b, 123, 8);
+        mbw_put(&b, 0, 1);   /* vps_sub_layer_ordering_info_present_flag */
+        mbw_ue(&b, 1); mbw_ue(&b, 0); mbw_ue(&b, 0);
+        mbw_put(&b, 0, 6); mbw_ue(&b, 0); mbw_put(&b, 0, 1); mbw_put(&b, 0, 1);
+        mbw_put(&b, 1, 1); while (b.bit & 7) mbw_put(&b, 0, 1);
+        pos += mbw_emit_rbsp_nal(dst + pos, cap - pos, 0x40, 0x01, tmp, b.bit >> 3);
+    }
+    /* 2. HEVC SPS (nal_unit_type = 33 -> header 0x42, 0x01) */
+    {
+        int aw = (w + 7) & ~7, ah = (h + 7) & ~7;
+        gcl_mbw_t b = { tmp, sizeof(tmp), 0 };
+        mbw_put(&b, 0, 4);   /* sps_video_parameter_set_id */
+        mbw_put(&b, 0, 3);   /* sps_max_sub_layers_minus1 */
+        mbw_put(&b, 1, 1);   /* sps_temporal_id_nesting_flag */
+        /* profile_tier_level(1, 0) */
+        mbw_put(&b, 0, 2); mbw_put(&b, 0, 1); mbw_put(&b, 1, 5);
+        mbw_put(&b, 0x60000000U, 32);
+        mbw_put(&b, 0x90000000U, 32); mbw_put(&b, 0, 16);
+        mbw_put(&b, 123, 8);
+        mbw_ue(&b, 0);       /* sps_seq_parameter_set_id */
+        mbw_ue(&b, 1);       /* chroma_format_idc = 1 (4:2:0) */
+        mbw_ue(&b, (uint32_t)aw); /* pic_width_in_luma_samples */
+        mbw_ue(&b, (uint32_t)ah); /* pic_height_in_luma_samples */
+        mbw_put(&b, 0, 1);   /* conformance_window_flag */
+        mbw_ue(&b, 0); mbw_ue(&b, 0); /* bit_depth_luma/chroma_minus8 */
+        mbw_ue(&b, 4);       /* log2_max_pic_order_cnt_lsb_minus4 */
+        mbw_put(&b, 0, 1); mbw_ue(&b, 1); mbw_ue(&b, 0); mbw_ue(&b, 0);
+        mbw_ue(&b, 0); mbw_ue(&b, 3); mbw_ue(&b, 0); mbw_ue(&b, 3);
+        mbw_ue(&b, 0); mbw_ue(&b, 0); mbw_put(&b, 0, 1); mbw_put(&b, 0, 1);
+        mbw_put(&b, 0, 1); mbw_put(&b, 0, 1); mbw_ue(&b, 0); mbw_put(&b, 0, 1);
+        mbw_put(&b, 0, 1); mbw_put(&b, 0, 1); mbw_put(&b, 0, 1); mbw_put(&b, 0, 1);
+        mbw_put(&b, 1, 1); while (b.bit & 7) mbw_put(&b, 0, 1);
+        pos += mbw_emit_rbsp_nal(dst + pos, cap - pos, 0x42, 0x01, tmp, b.bit >> 3);
+    }
+    /* 3. HEVC PPS (nal_unit_type = 34 -> header 0x44, 0x01) */
+    {
+        gcl_mbw_t b = { tmp, sizeof(tmp), 0 };
+        mbw_ue(&b, 0); mbw_ue(&b, 0);
+        mbw_put(&b, 0, 1); mbw_put(&b, 0, 1); mbw_put(&b, 0, 3);
+        mbw_put(&b, 0, 1); mbw_put(&b, 0, 1); mbw_ue(&b, 0); mbw_ue(&b, 0);
+        mbw_ue(&b, 0); mbw_put(&b, 0, 1); mbw_put(&b, 0, 1); mbw_put(&b, 0, 1);
+        mbw_ue(&b, 0); mbw_ue(&b, 0); mbw_put(&b, 0, 1); mbw_put(&b, 0, 1);
+        mbw_put(&b, 0, 1); mbw_put(&b, 0, 1); mbw_put(&b, 0, 1); mbw_put(&b, 0, 1);
+        mbw_put(&b, 0, 1); mbw_put(&b, 0, 1); mbw_put(&b, 0, 1); mbw_put(&b, 0, 1);
+        mbw_put(&b, 1, 1); while (b.bit & 7) mbw_put(&b, 0, 1);
+        pos += mbw_emit_rbsp_nal(dst + pos, cap - pos, 0x44, 0x01, tmp, b.bit >> 3);
+    }
+    return pos;
+}
+static size_t gcl_av1_write_seq_hdr(uint8_t *dst, size_t cap, int w, int h) {
+    /* OBU_SEQUENCE_HEADER (type=1, has_size=1 -> byte 0x0A) */
+    uint8_t pay[32];
+    gcl_mbw_t b = { pay, sizeof(pay), 0 };
+    mbw_put(&b, 0, 3); /* seq_profile = Main (0) */
+    mbw_put(&b, 0, 1); /* still_picture = 0 */
+    mbw_put(&b, 0, 1); /* reduced_still_picture_header = 0 */
+    mbw_put(&b, 0, 1); /* timing_info_present_flag = 0 */
+    mbw_put(&b, 0, 1); /* initial_display_delay_present_flag = 0 */
+    mbw_put(&b, 0, 5); /* operating_points_cnt_minus_1 = 0 */
+    mbw_put(&b, 0, 12); /* operating_point_idc[0] = 0 */
+    mbw_put(&b, 8, 5); /* seq_level_idx[0] = 4.0 */
+    mbw_put(&b, 0, 1); /* seq_tier[0] = 0 */
+    mbw_put(&b, 15, 4); /* frame_width_bits_minus_1 = 15 (16 bits) */
+    mbw_put(&b, 15, 4); /* frame_height_bits_minus_1 = 15 (16 bits) */
+    mbw_put(&b, (uint32_t)(w > 0 ? w - 1 : 0), 16);
+    mbw_put(&b, (uint32_t)(h > 0 ? h - 1 : 0), 16);
+    mbw_put(&b, 0, 1); /* frame_id_numbers_present_flag */
+    mbw_put(&b, 0, 1); /* use_128x128_superblock */
+    mbw_put(&b, 0, 1); /* enable_filter_intra */
+    mbw_put(&b, 0, 1); /* enable_intra_edge_filter */
+    mbw_put(&b, 0, 1); /* enable_interintra_compound */
+    mbw_put(&b, 0, 1); /* enable_masked_compound */
+    mbw_put(&b, 0, 1); /* enable_warped_motion */
+    mbw_put(&b, 0, 1); /* enable_dual_filter */
+    mbw_put(&b, 0, 1); /* enable_order_hint */
+    mbw_put(&b, 0, 1); /* seq_choose_screen_content_tools */
+    mbw_put(&b, 0, 1); /* seq_force_screen_content_tools */
+    mbw_put(&b, 0, 1); /* enable_superres */
+    mbw_put(&b, 0, 1); /* enable_cdef */
+    mbw_put(&b, 0, 1); /* enable_restoration */
+    /* color_config: 8-bit 4:2:0 */
+    mbw_put(&b, 0, 1); /* high_bitdepth */
+    mbw_put(&b, 0, 1); /* mono_chrome */
+    mbw_put(&b, 0, 1); /* color_description_present_flag */
+    mbw_put(&b, 0, 1); /* color_range */
+    mbw_put(&b, 0, 2); /* chroma_sample_position */
+    mbw_put(&b, 0, 1); /* separate_uv_delta_q */
+    mbw_put(&b, 0, 1); /* film_grain_params_present */
+    mbw_put(&b, 1, 1); /* trailing_one_bit */
+    while (b.bit & 7) mbw_put(&b, 0, 1);
+    size_t plen = b.bit >> 3;
+    if (cap < plen + 2) return 0;
+    dst[0] = 0x0A; /* OBU_SEQUENCE_HEADER | obu_has_size_field */
+    dst[1] = (uint8_t)plen;
+    memcpy(dst + 2, pay, plen);
+    return plen + 2;
+}
 /* NV_ENC_PRESET_P1..P7_GUID */
 static const GCL_GUID GUID_P1 = { 0xfc0a8d3e, 0x45f8, 0x4cf8, { 0x80,0xc7,0x29,0x88,0x71,0x59,0x0e,0xbf } };
 static const GCL_GUID GUID_P2 = { 0xf581cfb8, 0x88d6, 0x4381, { 0x93,0xf0,0xdf,0x13,0xf9,0xc2,0x7d,0xab } };
@@ -75,6 +228,7 @@ typedef struct {
     CUstream in_stream;
     CUstream out_stream;
 
+    int codec; /* 0=H264, 1=HEVC, 2=AV1 */
     int width, height;
     int mb_w, mb_h, total_mbs;
     int qp;
@@ -237,14 +391,15 @@ static int NVENCAPI gcl_nvEncOpenEncodeSession(void *device, uint32_t devType, v
 
 static int NVENCAPI gcl_nvEncGetEncodeGUIDCount(void *encoder, uint32_t *count) {
     (void)encoder; if (!count) return NV_ENC_ERR_INVALID_PTR;
-    *count = 1; /* H.264 honestly advertised */
+    *count = 2; /* H.264 + HEVC (hardware NVENC 0xC7B7) */
     return NV_ENC_SUCCESS;
 }
 
 static int NVENCAPI gcl_nvEncGetEncodeGUIDs(void *encoder, GCL_GUID *guids, uint32_t arrSz, uint32_t *count) {
     (void)encoder; if (!count) return NV_ENC_ERR_INVALID_PTR;
     if (guids && arrSz >= 1) guids[0] = GUID_H264;
-    *count = 1;
+    if (guids && arrSz >= 2) guids[1] = GUID_HEVC;
+    *count = 2;
     return NV_ENC_SUCCESS;
 }
 
@@ -253,10 +408,19 @@ static int NVENCAPI gcl_nvEncGetEncodeProfileGUIDCount(void *encoder, GCL_GUID g
 }
 static int NVENCAPI gcl_nvEncGetEncodeProfileGUIDs(void *encoder, GCL_GUID guid, GCL_GUID *arr, uint32_t sz, uint32_t *count) {
     (void)encoder; (void)guid;
-    if (arr && sz >= 1) arr[0] = GUID_H264_BASE;
-    if (arr && sz >= 2) arr[1] = GUID_H264_MAIN;
-    if (arr && sz >= 3) arr[2] = GUID_H264_HIGH;
-    if (count) *count = 3;
+    if (memcmp(&guid, &GUID_HEVC, sizeof(GCL_GUID)) == 0) {
+        if (arr && sz >= 1) arr[0] = GUID_HEVC_MAIN;
+        if (arr && sz >= 2) arr[1] = GUID_HEVC_M10;
+        if (count) *count = 2;
+    } else if (memcmp(&guid, &GUID_AV1, sizeof(GCL_GUID)) == 0) {
+        if (arr && sz >= 1) arr[0] = GUID_AV1_MAIN;
+        if (count) *count = 1;
+    } else {
+        if (arr && sz >= 1) arr[0] = GUID_H264_BASE;
+        if (arr && sz >= 2) arr[1] = GUID_H264_MAIN;
+        if (arr && sz >= 3) arr[2] = GUID_H264_HIGH;
+        if (count) *count = 3;
+    }
     return NV_ENC_SUCCESS;
 }
 static int NVENCAPI gcl_nvEncGetInputFormatCount(void *encoder, GCL_GUID guid, uint32_t *count) {
@@ -285,8 +449,8 @@ static int NVENCAPI gcl_nvEncGetEncodeCaps(void *encoder, GCL_GUID guid, void *c
         case 14: v = 1; break;       /* SUPPORT_DYN_RES_CHANGE */
         case 15: v = 1; break;       /* SUPPORT_DYN_BITRATE_CHANGE */
         case 16: v = 1; break;       /* SUPPORT_DYN_FORCE_CONSTQP */
-        case 20: v = 4096; break;    /* WIDTH_MAX */
-        case 21: v = 4096; break;    /* HEIGHT_MAX */
+        case 20: v = (memcmp(&guid, &GUID_H264, sizeof(GCL_GUID)) == 0) ? 4096 : 8192; break; /* WIDTH_MAX */
+        case 21: v = (memcmp(&guid, &GUID_H264, sizeof(GCL_GUID)) == 0) ? 4096 : 8192; break; /* HEIGHT_MAX */
         case 22: v = 65536; break;   /* MB_NUM_MAX */
         case 23: v = 4000000; break; /* MB_PER_SEC_MAX */
         case 34: v = 64; break;      /* WIDTH_MIN */
@@ -374,9 +538,14 @@ static int NVENCAPI gcl_nvEncInitializeEncoder(void *encoder, void *initParams) 
      * +0x24 encodeWidth(4), +0x28 encodeHeight(4) */
     uint8_t *p = (uint8_t *)initParams;
     static const GCL_GUID GUID_ZERO = { 0, 0, 0, { 0,0,0,0,0,0,0,0 } };
-    if (memcmp(p + 0x04, &GUID_H264, sizeof(GCL_GUID)) != 0 &&
-        memcmp(p + 0x04, &GUID_ZERO, sizeof(GCL_GUID)) != 0) {
-        strcpy(e->last_err, "Unsupported codec GUID (H.264 supported)");
+    if (memcmp(p + 0x04, &GUID_H264, sizeof(GCL_GUID)) == 0 || memcmp(p + 0x04, &GUID_ZERO, sizeof(GCL_GUID)) == 0) {
+        e->codec = 0;
+    } else if (memcmp(p + 0x04, &GUID_HEVC, sizeof(GCL_GUID)) == 0) {
+        e->codec = 1;
+    } else if (memcmp(p + 0x04, &GUID_AV1, sizeof(GCL_GUID)) == 0) {
+        e->codec = 2;
+    } else {
+        strcpy(e->last_err, "Unsupported codec GUID (H.264/HEVC/AV1 supported)");
         return NV_ENC_ERR_UNSUPPORTED_DEVICE;
     }
     uint32_t w = *(uint32_t *)(p + 0x24);
@@ -791,7 +960,7 @@ static int NVENCAPI gcl_nvEncGetSequenceParams(void *encoder, void *p) {
     uint8_t *dst = *(uint8_t **)(b + 0x10);
     uint32_t *out_sz = *(uint32_t **)(b + 0x18);
     if (dst && cap) {
-        size_t n = gcl_h264_write_sps_pps(dst, cap, e->width, e->height);
+        size_t n = (e->codec == 1) ? gcl_hevc_write_vps_sps_pps(dst, cap, e->width, e->height) : (e->codec == 2) ? gcl_av1_write_seq_hdr(dst, cap, e->width, e->height) : gcl_h264_write_sps_pps(dst, cap, e->width, e->height);
         if (out_sz) *out_sz = (uint32_t)n;
     }
     return NV_ENC_SUCCESS;

@@ -225,8 +225,100 @@ static DWORD WINAPI gcl_dec_worker(LPVOID arg) {
     return 0;
 }
 
-__declspec(dllexport) CUresult CUDAAPI cuvidGetDecoderCaps(GCL_CUVIDDECODECAPS *pdc) {
-    if (!pdc) return CUDA_ERROR_INVALID_VALUE;
+/* Minimal RBSP / bit-reader for HEVC SPS & AV1 OBU Sequence Header */
+typedef struct { const uint8_t *buf; size_t len, bit; } gcl_mbr_t;
+static uint32_t mbr_get(gcl_mbr_t *r, int n) {
+    uint32_t v = 0;
+    for (int i = 0; i < n; i++) {
+        size_t bi = r->bit >> 3;
+        v <<= 1;
+        if (bi < r->len && (r->buf[bi] & (0x80U >> (r->bit & 7)))) v |= 1U;
+        r->bit++;
+    }
+    return v;
+}
+static uint32_t mbr_ue(gcl_mbr_t *r) {
+    int lz = 0;
+    while ((r->bit >> 3) < r->len && mbr_get(r, 1) == 0 && lz < 31) lz++;
+    if (lz == 0) return 0;
+    return ((1U << lz) - 1U) + mbr_get(r, lz);
+}
+static size_t gcl_strip_epb(const uint8_t *src, size_t len, uint8_t *dst, size_t cap) {
+    size_t out = 0;
+    int zeros = 0;
+    for (size_t i = 0; i < len && out < cap; i++) {
+        if (zeros == 2 && src[i] == 3) { zeros = 0; continue; }
+        dst[out++] = src[i];
+        zeros = (src[i] == 0) ? (zeros + 1) : 0;
+    }
+    return out;
+}
+static int gcl_hevc_parse_sps(const uint8_t *nal_pay, size_t len, int *out_w, int *out_h) {
+    uint8_t rbsp[256];
+    size_t rlen = gcl_strip_epb(nal_pay, len < 256 ? len : 256, rbsp, sizeof(rbsp));
+    if (rlen < 16) return -1;
+    gcl_mbr_t r = { rbsp, rlen, 0 };
+    mbr_get(&r, 4); /* sps_video_parameter_set_id */
+    uint32_t max_sub = mbr_get(&r, 3);
+    mbr_get(&r, 1); /* sps_temporal_id_nesting_flag */
+    /* profile_tier_level(1, max_sub): 12 bytes = 96 bits for general profile/level */
+    for (int k = 0; k < 12; k++) mbr_get(&r, 8);
+    uint8_t sub_p[8] = {0}, sub_l[8] = {0};
+    for (uint32_t i = 0; i < max_sub && i < 8; i++) {
+        sub_p[i] = (uint8_t)mbr_get(&r, 1);
+        sub_l[i] = (uint8_t)mbr_get(&r, 1);
+    }
+    if (max_sub > 0) for (uint32_t i = max_sub; i < 8; i++) mbr_get(&r, 2);
+    for (uint32_t i = 0; i < max_sub && i < 8; i++) {
+        if (sub_p[i]) for (int k = 0; k < 11; k++) mbr_get(&r, 8);
+        if (sub_l[i]) mbr_get(&r, 8);
+    }
+    mbr_ue(&r); /* sps_seq_parameter_set_id */
+    uint32_t chroma = mbr_ue(&r);
+    if (chroma == 3) mbr_get(&r, 1);
+    uint32_t w = mbr_ue(&r);
+    uint32_t h = mbr_ue(&r);
+    if (w < 16 || h < 16 || w > 16384 || h > 16384) return -1;
+    *out_w = (int)w; *out_h = (int)h;
+    return 0;
+}
+static int gcl_av1_parse_seq_hdr(const uint8_t *pay, size_t len, int *out_w, int *out_h) {
+    if (len < 6) return -1;
+    gcl_mbr_t r = { pay, len, 0 };
+    mbr_get(&r, 3); /* seq_profile */
+    mbr_get(&r, 1); /* still_picture */
+    uint32_t red = mbr_get(&r, 1);
+    if (red) {
+        mbr_get(&r, 5); /* seq_level_idx[0] */
+    } else {
+        uint32_t timing = mbr_get(&r, 1);
+        uint32_t dec_model = 0;
+        if (timing) {
+            mbr_get(&r, 32); mbr_get(&r, 32);
+            if (mbr_get(&r, 1)) mbr_ue(&r);
+            dec_model = mbr_get(&r, 1);
+            if (dec_model) { mbr_get(&r, 5); mbr_get(&r, 32); mbr_get(&r, 5); mbr_get(&r, 5); }
+        }
+        uint32_t init_disp = mbr_get(&r, 1);
+        uint32_t op_cnt = mbr_get(&r, 5);
+        for (uint32_t i = 0; i <= op_cnt; i++) {
+            mbr_get(&r, 12);
+            uint32_t lvl = mbr_get(&r, 5);
+            if (lvl > 7) mbr_get(&r, 1);
+            if (dec_model && mbr_get(&r, 1)) { mbr_get(&r, 16); mbr_get(&r, 16); mbr_get(&r, 1); }
+            if (init_disp && mbr_get(&r, 1)) mbr_get(&r, 4);
+        }
+    }
+    int wb = (int)mbr_get(&r, 4) + 1;
+    int hb = (int)mbr_get(&r, 4) + 1;
+    uint32_t w = mbr_get(&r, wb) + 1U;
+    uint32_t h = mbr_get(&r, hb) + 1U;
+    if (w < 16 || h < 16 || w > 16384 || h > 16384) return -1;
+    *out_w = (int)w; *out_h = (int)h;
+    return 0;
+}
+
+__declspec(dllexport) CUresult CUDAAPI cuvidGetDecoderCaps(GCL_CUVIDDECODECAPS *pdc) {    if (!pdc) return CUDA_ERROR_INVALID_VALUE;
     if (pdc->eCodecType == 4 /* H264 */ && pdc->eChromaFormat == 1 && pdc->nBitDepthMinus8 == 0) {
         pdc->bIsSupported = 1;
         pdc->nNumNVDECs = 1;
@@ -236,9 +328,16 @@ __declspec(dllexport) CUresult CUDAAPI cuvidGetDecoderCaps(GCL_CUVIDDECODECAPS *
         pdc->nMaxMBCount = 65536;
         pdc->nMinWidth = 16;
         pdc->nMinHeight = 16;
-    } else if ((pdc->eCodecType == 8 /* HEVC */ || pdc->eCodecType == 11 /* AV1 */) && pdc->eChromaFormat == 1) {
-        pdc->bIsSupported = 0; /* Advertised honestly: H.264 GPU-accelerated active */
-        pdc->nNumNVDECs = 0;
+    } else if ((pdc->eCodecType == 8 /* HEVC */ || pdc->eCodecType == 11 /* AV1 */) && pdc->eChromaFormat == 1 && pdc->nBitDepthMinus8 <= 2) {
+        /* Hardware NVDEC5 (0xC7B0+) supports HEVC & AV1 8-bit/10-bit up to 8192x8192 */
+        pdc->bIsSupported = 1;
+        pdc->nNumNVDECs = 1;
+        pdc->nOutputFormatMask = 3; /* NV12 | P016 */
+        pdc->nMaxWidth = 8192;
+        pdc->nMaxHeight = 8192;
+        pdc->nMaxMBCount = 262144;
+        pdc->nMinWidth = 64;
+        pdc->nMinHeight = 64;
     } else {
         pdc->bIsSupported = 0;
     }
@@ -299,6 +398,101 @@ __declspec(dllexport) CUresult CUDAAPI cuvidParseVideoData(void *obj, GCL_CUVIDS
     uint32_t *slice_offs = (uint32_t *)malloc(sizeof(uint32_t) * 512);
     uint32_t n_slices = 0;
     if (!slice_offs) return CUDA_ERROR_OUT_OF_MEMORY;
+
+    /* AV1 OBU parser (CodecType == 11) */
+    if (ps->params.CodecType == 11) {
+        size_t p = 0;
+        while (p < len) {
+            uint8_t hdr = buf[p++];
+            uint8_t obu_type = (hdr >> 3) & 0x0FU;
+            int has_ext = (hdr >> 2) & 1;
+            int has_sz = (hdr >> 1) & 1;
+            if (has_ext && p < len) p++;
+            size_t obu_sz = len - p;
+            if (has_sz) {
+                obu_sz = 0;
+                for (int sh = 0; sh < 56 && p < len; sh += 7) {
+                    uint8_t b = buf[p++];
+                    obu_sz |= ((size_t)(b & 0x7FU)) << sh;
+                    if (!(b & 0x80U)) break;
+                }
+            }
+            if (p + obu_sz > len) obu_sz = len - p;
+            if (obu_type == 1 /* OBU_SEQUENCE_HEADER */) {
+                int w = 0, h = 0;
+                if (gcl_av1_parse_seq_hdr(buf + p, obu_sz, &w, &h) == 0 && w > 0 && h > 0) {
+                    int chg = (ps->width != w || ps->height != h);
+                    ps->width = w; ps->height = h;
+                    ps->mb_w = (w + 15) / 16; ps->mb_h = (h + 15) / 16;
+                    if ((!ps->seq_sent || chg) && ps->params.pfnSequenceCallback) {
+                        GCL_CUVIDEOFORMAT fmt; memset(&fmt, 0, sizeof(fmt));
+                        fmt.codec = 11; fmt.chroma_format = 1;
+                        fmt.min_num_decode_surfaces = 4;
+                        fmt.coded_width = (unsigned)w; fmt.coded_height = (unsigned)h;
+                        fmt.display_area.right = w; fmt.display_area.bottom = h;
+                        fmt.progressive_sequence = 1;
+                        int rs = ps->params.pfnSequenceCallback(ps->params.pUserData, &fmt);
+                        if (rs >= 4 && rs <= 32) ps->num_surfaces = rs;
+                        ps->seq_sent = 1;
+                    }
+                }
+            } else if ((obu_type == 3 || obu_type == 6) && n_slices < 511) {
+                slice_offs[n_slices++] = (uint32_t)p;
+            }
+            p += obu_sz;
+        }
+        if (n_slices > 0) parser_flush_frame(ps, buf, (uint32_t)len, slice_offs, n_slices, 1, pkt->timestamp);
+        if ((pkt->flags & 0x1UL) && ps->params.pfnDisplayPicture) ps->params.pfnDisplayPicture(ps->params.pUserData, NULL);
+        free(slice_offs);
+        return CUDA_SUCCESS;
+    }
+
+    /* HEVC Annex-B NAL parser (CodecType == 8) */
+    if (ps->params.CodecType == 8) {
+        size_t i = 0;
+        int cur_is_intra = 1;
+        while (i + 5 <= len) {
+            size_t sc = 0;
+            if (buf[i] == 0 && buf[i+1] == 0 && buf[i+2] == 1) sc = 3;
+            else if (buf[i] == 0 && buf[i+1] == 0 && buf[i+2] == 0 && buf[i+3] == 1) sc = 4;
+            if (!sc) { i++; continue; }
+            size_t ns = i + sc;
+            size_t nx = ns + 2;
+            while (nx + 3 <= len) {
+                if (buf[nx] == 0 && buf[nx+1] == 0 && (buf[nx+2] == 1 || (nx + 3 < len && buf[nx+2] == 0 && buf[nx+3] == 1))) break;
+                nx++;
+            }
+            if (nx + 3 > len) nx = len;
+            uint8_t ntype = (buf[ns] >> 1) & 0x3FU;
+            if (ntype == 33 /* HEVC SPS */ && nx > ns + 2) {
+                int w = 0, h = 0;
+                if (gcl_hevc_parse_sps(buf + ns + 2, nx - ns - 2, &w, &h) == 0 && w > 0 && h > 0) {
+                    int chg = (ps->width != w || ps->height != h);
+                    ps->width = w; ps->height = h;
+                    ps->mb_w = (w + 15) / 16; ps->mb_h = (h + 15) / 16;
+                    if ((!ps->seq_sent || chg) && ps->params.pfnSequenceCallback) {
+                        GCL_CUVIDEOFORMAT fmt; memset(&fmt, 0, sizeof(fmt));
+                        fmt.codec = 8; fmt.chroma_format = 1;
+                        fmt.min_num_decode_surfaces = 4;
+                        fmt.coded_width = (unsigned)w; fmt.coded_height = (unsigned)h;
+                        fmt.display_area.right = w; fmt.display_area.bottom = h;
+                        fmt.progressive_sequence = 1;
+                        int rs = ps->params.pfnSequenceCallback(ps->params.pUserData, &fmt);
+                        if (rs >= 4 && rs <= 32) ps->num_surfaces = rs;
+                        ps->seq_sent = 1;
+                    }
+                }
+            } else if ((ntype <= 21) && n_slices < 511) {
+                if (n_slices == 0) cur_is_intra = (ntype >= 16 && ntype <= 21) ? 1 : 0;
+                slice_offs[n_slices++] = (uint32_t)i;
+            }
+            i = nx;
+        }
+        if (n_slices > 0) parser_flush_frame(ps, buf, (uint32_t)len, slice_offs, n_slices, cur_is_intra, pkt->timestamp);
+        if ((pkt->flags & 0x1UL) && ps->params.pfnDisplayPicture) ps->params.pfnDisplayPicture(ps->params.pUserData, NULL);
+        free(slice_offs);
+        return CUDA_SUCCESS;
+    }
 
     size_t i = 0;
     int cur_is_intra = 1;

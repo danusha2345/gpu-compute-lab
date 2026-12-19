@@ -84,7 +84,7 @@ pub(super) fn encode(op: Op, root: u64, entries: u32, dst: &mut [u8]) -> Option<
         Op::Device => args[1] = CLIENT, // hClientShare
         Op::Va => args[1] = 1 << 3,     // GPU_NEW, IS_EXTERNALLY_OWNED
         Op::Set => args = [root as u32, (root >> 32) as u32, entries, FLAGS, VA],
-        Op::Boost => { args[0] = 0x0000_0002; args[1] = u32::MAX; }
+        Op::Boost => { args[0] = 0x0000_0042; args[1] = u32::MAX; }
         Op::RatedTdp => { args[0] = 2; args[1] = 1; args[2] = 1; }
         Op::PowerAc => { args[0] = 0; }
         Op::Unset => args[0] = VA,

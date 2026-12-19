@@ -74,6 +74,10 @@
 #define GCL_CB3_EXT_VA  (GCL_CTRL_EXT_VA_BASE + 0x410000ULL)
 #define GCL_CB4_EXT_VA  (GCL_CTRL_EXT_VA_BASE + 0x420000ULL)
 #define GCL_COPY_EXT_VA (GCL_CTRL_EXT_VA_BASE + 0x430000ULL) /* 64 KiB permanent VRAM slot for g_GclCopyU4Sass */
+#define GCL_TEX_POOL_PAGES 16U
+#define GCL_TEX_POOL_VA (GCL_CTRL_EXT_VA_BASE + 0x440000ULL) /* 64 KiB: 1024 TIC (32 KiB) + 256 TSC (8 KiB) */
+#define GCL_TIC_VA      (GCL_TEX_POOL_VA)
+#define GCL_TSC_VA      (GCL_TEX_POOL_VA + 0x8000ULL)
 #define GCL_CODE_ARENA_CHUNKS 16U
 #define GCL_CODE_ARENA_CHUNK_BYTES (2U * 1024U * 1024U) /* 2 MiB per chunk = 32 MiB total */
 #define GCL_CODE_ARENA_VA_BASE (GCL_CTRL_EXT_VA_BASE + 0x600000ULL) /* PDE0[3..18] */
@@ -208,7 +212,9 @@ typedef struct _GCL_HW_CTX {
     GCL_DMA_BUF ImageBuf;
     GCL_DMA_BUF GrBuf;
     GCL_DMA_BUF ChannelBuf;
-    GCL_DMA_BUF Ce2RingBuf;
+    GCL_DMA_BUF     Ce2RingBuf;
+    GCL_DMA_BUF     NvdecRingBuf;
+    GCL_DMA_BUF     NvencRingBuf;
     GCL_DMA_BUF MethodBuf;
     GCL_DMA_BUF UserPts[GCL_MAX_USER_PTS]; /* Allocated lazily on demand */
     GCL_DMA_BUF KernelCodeBuf;             /* 32 KiB = 8 pages */
@@ -216,6 +222,8 @@ typedef struct _GCL_HW_CTX {
     GCL_DMA_BUF KernelCb2Buf;
     GCL_DMA_BUF KernelCb3Buf;
     GCL_DMA_BUF KernelCb4Buf;
+    GCL_DMA_BUF     TexPoolBuf;
+    ULONG           TexPoolGen;
     GCL_DMA_BUF CtrlExtPde0;
     GCL_DMA_BUF CtrlExtPts[3]; /* PT[0..1]: 4 MiB code, PT[2]: 64 KiB CB2 + 64 KiB CB3 + 64 KiB CB4 */
     GCL_DMA_BUF CodeArenaBuf[GCL_CODE_ARENA_CHUNKS];
@@ -294,7 +302,17 @@ typedef struct _GCL_HW_CTX {
     ULONG CeIndex;
     ULONG CeRingIdx;
     ULONG CeRingTag[256];
-    BOOLEAN Ce2Ready;
+    BOOLEAN         Ce2Ready;
+    BOOLEAN         NvdecReady;
+    ULONG             NvdecRunlist;
+    ULONG             NvdecInst;
+    ULONG             NvdecClass;
+    ULONG             NvdecDb;
+    BOOLEAN         NvencReady;
+    ULONG             NvencRunlist;
+    ULONG             NvencInst;
+    ULONG             NvencClass;
+    ULONG             NvencDb;
     BOOLEAN Ce2Disabled;
     ULONG Ce2Runlist;
     ULONG Ce2EngineIdx; ULONG Ce2Chid; ULONG Ce2Doorbell; ULONG ComputeClass;
@@ -493,6 +511,7 @@ NTSTATUS GclHwSetConstBuf(
     _In_ ULONG Bytes);
 NTSTATUS GclHwEnsureCopyCode(_Inout_ GCL_HW_CTX *Hw);
 ULONG GclHwCopyRegs(VOID);
+NTSTATUS GclHwSetTexEntry(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG TicIdx, _In_ ULONG TscIdx, _In_reads_bytes_(32) const VOID *Tic, _In_reads_bytes_(32) const VOID *Tsc);
 NTSTATUS GclHwWaitPending(_Inout_ GCL_HW_CTX *Hw);
 BOOLEAN GclHwIsPending(_Inout_ GCL_HW_CTX *Hw);
 VOID GclHwGraphsReset(_Inout_ GCL_HW_CTX *Hw);

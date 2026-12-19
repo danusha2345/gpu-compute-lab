@@ -88,7 +88,7 @@ static void ensure_cu_loaded(void) {
 
 static int dev_from_handle(nvmlDevice_t d) {
     uintptr_t v = (uintptr_t)d;
-    return (v >= 1 && v <= 16) ? (int)(v - 1) : -1;
+    return (v >= 1 && v <= 64) ? (int)(v - 1) : -1;
 }
 
 __declspec(dllexport) nvmlReturn_t nvmlInit_v2(void) {
@@ -446,5 +446,20 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetTotalEnergyConsumption(nvmlDevic
 __declspec(dllexport) nvmlReturn_t nvmlSystemGetCudaDriverVersion_v2(int *ver) {
     if (!ver) return NVML_ERROR_INVALID_ARGUMENT;
     *ver = 13050;
+    return NVML_SUCCESS;
+}
+
+__declspec(dllexport) nvmlReturn_t nvmlDeviceGetTopologyCommonAncestor(nvmlDevice_t dev1, nvmlDevice_t dev2, int *pathInfo) {
+    int d1 = dev_from_handle(dev1), d2 = dev_from_handle(dev2);
+    if (d1 < 0 || d2 < 0 || !pathInfo) return NVML_ERROR_INVALID_ARGUMENT;
+    *pathInfo = (d1 == d2) ? 0 /* INTERNAL */ : 20 /* PHB/PCIE */;
+    return NVML_SUCCESS;
+}
+
+__declspec(dllexport) nvmlReturn_t nvmlDeviceGetP2PStatus(nvmlDevice_t dev1, nvmlDevice_t dev2, int p2pIndex, int *p2pStatus) {
+    (void)p2pIndex;
+    int d1 = dev_from_handle(dev1), d2 = dev_from_handle(dev2);
+    if (d1 < 0 || d2 < 0 || !p2pStatus) return NVML_ERROR_INVALID_ARGUMENT;
+    *p2pStatus = 0; /* NVML_P2P_STATUS_OK */
     return NVML_SUCCESS;
 }

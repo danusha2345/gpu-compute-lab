@@ -18,6 +18,8 @@ const PROMOTE: u32 = 0x2080_012b;
 pub(super) struct State {
     pub(super) sizes: [u32; 8],
     pub(super) runlist: u32,
+    pub(super) ce_index: Option<u32>,
+    pub(super) ce_ready: bool,
     pub(super) pa: u64,
     pub(super) pd: u64,
     pages: [u64; 2],
@@ -134,7 +136,7 @@ pub(super) fn encode(
         out.get_mut(24..1624)?.fill(0);
         return Some((76, 1624));
     }
-    if seq < 11 || ORDER.get((seq - 11) as usize) != Some(&n) || st.pa == 0 || st.method == 0 {
+    if seq < 11 || !ORDER.contains(&n) || st.pa == 0 || st.method == 0 {
         return None;
     }
     match n {
@@ -281,18 +283,47 @@ impl<P: Port> Bus<'_, P> {
                     return Finish::Retire(rc);
                 }
             }
+            if n == 9
+                && let Some(ce_idx) = tx.gr.ce_index
+                && self
+                    .vm_call(
+                        s,
+                        tx,
+                        GrCe {
+                            free: false,
+                            index: ce_idx,
+                        },
+                    )
+                    .is_ok()
+            {
+                tx.gr.ce_ready = true;
+                let _ = self.port.gr_event(17, ce_idx);
+            }
             if n == 10 {
                 let _ = self.vm_call(s, tx, Resource(Boost));
                 run_result = status(self.port.gr_event(n, tx.trace[15]));
             }
-            if n == 11
-                && let Err(e) = run_result
-            {
-                // A failed observation is never a release fence. Hold all
-                // mappings for global shutdown even after SCHEDULE(false).
-                tx.trace[0] = 60;
-                tx.trace[41] = e as u32;
-                return Finish::Retire(e);
+            if n == 11 {
+                if let Err(e) = run_result {
+                    // A failed observation is never a release fence. Hold all
+                    // mappings for global shutdown even after SCHEDULE(false).
+                    tx.trace[0] = 60;
+                    tx.trace[41] = e as u32;
+                    return Finish::Retire(e);
+                }
+                if tx.gr.ce_ready
+                    && let Some(ce_idx) = tx.gr.ce_index
+                {
+                    let _ = self.vm_call(
+                        s,
+                        tx,
+                        GrCe {
+                            free: true,
+                            index: ce_idx,
+                        },
+                    );
+                    tx.gr.ce_ready = false;
+                }
             }
         }
         tx.trace[42] = 0;

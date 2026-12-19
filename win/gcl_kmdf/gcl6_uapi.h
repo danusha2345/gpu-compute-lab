@@ -48,6 +48,9 @@ typedef uint64_t __u64;
 #define GCL6_OP_VMM_UNMAP       45ULL
 #define GCL6_OP_GRAPH_UPDATE    46ULL
 #define GCL6_OP_GRAPH_DESTROY   47ULL
+#define GCL6_OP_LOAD_BATCH      48ULL
+#define GCL6_OP_MAP_PEER_BAR1   49ULL
+#define GCL6_OP_UNMAP_PEER_BAR1 50ULL
 
 #define GCL6_LAUNCH_BATCH_SYNC  1U
 #define GCL6_XFER_STAGE_D2H     2U
@@ -89,7 +92,24 @@ typedef struct _GCL6_UM_DOORBELL {
     __u32 runlist;
     __u32 last_window;
     __u32 status;
+    /* v2 zero-syscall multi-kernel GPFIFO fields */
+    __u64 push_va;
+    __u32 cb_bytes;
+    __u32 qmd_bytes;
+    __u32 push_bytes;
+    __u32 ce_ready;
 } GCL6_UM_DOORBELL;
+
+typedef struct _GCL6_LOAD_BATCH_ITEM {
+    __u32 text_off;
+    __u32 text_len;
+    __u32 c2_off;
+    __u32 c2_len;
+    __u32 prog_id;
+    __u32 pad;
+    __u64 code_va;
+    __u64 cb2_va;
+} GCL6_LOAD_BATCH_ITEM;
 
 typedef struct _GCL6_REQ_PKT {
     __u64 hdr_ptr;

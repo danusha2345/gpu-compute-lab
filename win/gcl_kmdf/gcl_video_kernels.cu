@@ -92,6 +92,61 @@ __device__ __forceinline__ void gcl_fdct4x4_quant(
     }
 }
 
+/* Full 16-coeff 4x4 FDCT + Inter quantization (includes DC at zz[0], Inter rounding f = (1<<qbits)/6) */
+__device__ __forceinline__ void gcl_fdct4x4_quant_inter(
+    const int x[16],
+    int16_t out_zz[16],
+    int16_t *out_dc_raw,
+    int qp_mod,
+    int qbits,
+    int f_rnd,
+    int quant_dc) {
+    int t[16];
+    for (int r = 0; r < 4; r++) {
+        int i = r * 4;
+        int s0 = x[i + 0] + x[i + 3];
+        int s1 = x[i + 1] + x[i + 2];
+        int s2 = x[i + 1] - x[i + 2];
+        int s3 = x[i + 0] - x[i + 3];
+        t[i + 0] = s0 + s1;
+        t[i + 1] = (s3 << 1) + s2;
+        t[i + 2] = s0 - s1;
+        t[i + 3] = s3 - (s2 << 1);
+    }
+    int w[16];
+    for (int c = 0; c < 4; c++) {
+        int s0 = t[0 + c] + t[12 + c];
+        int s1 = t[4 + c] + t[8 + c];
+        int s2 = t[4 + c] - t[8 + c];
+        int s3 = t[0 + c] - t[12 + c];
+        w[0 + c]  = s0 + s1;
+        w[4 + c]  = (s3 << 1) + s2;
+        w[8 + c]  = s0 - s1;
+        w[12 + c] = s3 - (s2 << 1);
+    }
+    if (out_dc_raw) *out_dc_raw = (int16_t)w[0];
+    if (quant_dc) {
+        int v = w[0];
+        int av = v < 0 ? -v : v;
+        int q = (av * c_MF[qp_mod][0] + f_rnd) >> qbits;
+        out_zz[0] = (int16_t)(v < 0 ? -q : q);
+    } else {
+        out_zz[0] = 0;
+    }
+    for (int k = 1; k < 16; k++) {
+        int rc = c_zz4[k];
+        int r = rc >> 2, c = rc & 3;
+        int v = w[rc];
+        int av = v < 0 ? -v : v;
+        int q = (av * c_MF[qp_mod][gcl_pos_cls(r, c)] + f_rnd) >> qbits;
+        out_zz[k] = (int16_t)(v < 0 ? -q : q);
+    }
+}
+
+__device__ __forceinline__ int gcl_clamp_i(int v, int hi) {
+    return v < 0 ? 0 : (v > hi ? hi : v);
+}
+
 /* One CTA per macroblock, 24 threads (0..15 = 16 Luma 4x4, 16..19 = 4 U 4x4, 20..23 = 4 V 4x4).
  * Computes raw DC sum (invariant up to -16*pred) + exact quantized AC in zigzag order. */
 extern "C" __global__ void k_enc_mb_dct_quant(
@@ -237,7 +292,7 @@ extern "C" __global__ void k_enc_mb_sad_skip(
         for (int i = 0; i < 8; i++) tuv += s_sad_uv[i];
         int is_skip = (ty <= thr_y && tuv <= thr_uv) ? 1 : 0;
         s_sad_y[0] = is_skip;
-        out_skip[mb_idx] = (uint8_t)is_skip;
+        if (out_skip) out_skip[mb_idx] = (uint8_t)is_skip;
     }
     __syncthreads();
 
@@ -267,15 +322,269 @@ extern "C" __global__ void k_enc_mb_sad_skip(
     }
 }
 
-/* Decoder GPU kernel: inverse scale AC (already dequantized DC placed at slot 0 by CPU Hadamard),
- * 4x4 inverse integer IDCT, add Intra_16x16 DC pred, clip [0,255], write NV12 directly in VRAM.
- * For P_Skip macroblocks (in_skip[mb_idx] != 0), copies directly from (ref_y, ref_uv) in VRAM. */
+/* Phase 4: GPU 3-step Motion Estimation + Inter/Intra Mode Decision + 4x4 Residual FDCT/Quant.
+ * One CTA per MB (32 threads). Searches even full-pel offsets in [-16..+16] (quarter-pel MV
+ * divisible by 8 -> exact integer pixel offsets in BOTH Y and 4:2:0 UV, zero sub-pel drift!).
+ * Outputs:
+ *   out_mode[mb_idx]: 0 = I_16x16, 1 = P_Skip candidate (mv=0,0), 2 = P_L0_16x16 (with residual)
+ *   out_mv[2*mb_idx + 0..1]: (mvx, mvy) in quarter-pel units
+ *   out_y_ac / out_y_dc / out_uv_ac / out_uv_dc: exact quantized coeffs for chosen mode! */
+extern "C" __global__ void k_enc_me_p16x16(
+    const uint8_t *__restrict__ cur_y,
+    int cur_y_pitch,
+    const uint8_t *__restrict__ cur_uv,
+    int cur_uv_pitch,
+    const uint8_t *__restrict__ ref_y,
+    int ref_y_pitch,
+    const uint8_t *__restrict__ ref_uv,
+    int ref_uv_pitch,
+    int16_t *__restrict__ out_y_ac,
+    int16_t *__restrict__ out_y_dc,
+    int16_t *__restrict__ out_uv_ac,
+    int16_t *__restrict__ out_uv_dc,
+    uint8_t *__restrict__ out_mode,
+    int16_t *__restrict__ out_mv,
+    int mb_w,
+    int mb_h,
+    int w,
+    int h,
+    int qp,
+    int thr_skip_y,
+    int thr_skip_uv) {
+    int mb_idx = (int)blockIdx.x;
+    if (mb_idx >= mb_w * mb_h) return;
+    int t = (int)threadIdx.x;
+    int mb_x = mb_idx % mb_w;
+    int mb_y = mb_idx / mb_w;
+    int bx0 = mb_x * 16;
+    int by0 = mb_y * 16;
+    int cw = w >> 1, ch = h >> 1;
+
+    __shared__ uint8_t s_cur[16][16];
+    __shared__ int s_tmp[32];
+    __shared__ int s_best_dx, s_best_dy, s_best_sad, s_mode;
+
+    /* Load 16x16 current luma MB into shared memory */
+    if (t < 16) {
+        int sy = gcl_clamp_i(by0 + t, h - 1);
+        const uint8_t *row = cur_y + sy * cur_y_pitch;
+        for (int c = 0; c < 16; c++) {
+            s_cur[t][c] = row[gcl_clamp_i(bx0 + c, w - 1)];
+        }
+    }
+    __syncthreads();
+
+    /* Step 0: compute zero-MV SAD (Y + UV) and intra mean/SAD */
+    int z_y = 0, z_uv = 0, sum_y = 0;
+    if (t < 16) {
+        int sy = gcl_clamp_i(by0 + t, h - 1);
+        const uint8_t *rrow = ref_y + sy * ref_y_pitch;
+        for (int c = 0; c < 16; c++) {
+            int cv = (int)s_cur[t][c];
+            int rv = (int)rrow[gcl_clamp_i(bx0 + c, w - 1)];
+            int d = cv - rv;
+            z_y += (d < 0 ? -d : d);
+            sum_y += cv;
+        }
+    }
+    if (t < 8) {
+        int sy = gcl_clamp_i(mb_y * 8 + t, ch - 1);
+        const uint8_t *crow = cur_uv + sy * cur_uv_pitch;
+        const uint8_t *rrow = ref_uv + sy * ref_uv_pitch;
+        for (int c = 0; c < 8; c++) {
+            int cx = gcl_clamp_i(mb_x * 8 + c, cw - 1);
+            int du = (int)crow[cx * 2] - (int)rrow[cx * 2];
+            int dv = (int)crow[cx * 2 + 1] - (int)rrow[cx * 2 + 1];
+            z_uv += (du < 0 ? -du : du) + (dv < 0 ? -dv : dv);
+        }
+    }
+    s_tmp[t] = z_y;
+    __syncthreads();
+    int total_zy = 0;
+    if (t == 0) {
+        for (int i = 0; i < 16; i++) total_zy += s_tmp[i];
+        s_best_sad = total_zy;
+        s_best_dx = 0;
+        s_best_dy = 0;
+    }
+    __syncthreads();
+    s_tmp[t] = z_uv;
+    __syncthreads();
+    if (t == 0) {
+        int total_zuv = 0;
+        for (int i = 0; i < 8; i++) total_zuv += s_tmp[i];
+        s_mode = (s_best_sad <= thr_skip_y && total_zuv <= thr_skip_uv) ? 1 : 2;
+    }
+    __syncthreads();
+
+    if (s_mode == 1) {
+        if (t == 0) {
+            out_mode[mb_idx] = 1;
+            out_mv[mb_idx * 2 + 0] = 0;
+            out_mv[mb_idx * 2 + 1] = 0;
+        }
+        return;
+    }
+
+    /* Compute Intra DC variance estimate (SAD vs MB mean) to decide Inter vs Intra */
+    s_tmp[t] = sum_y;
+    __syncthreads();
+    int mean_y = 128;
+    if (t == 0) {
+        int acc = 0;
+        for (int i = 0; i < 16; i++) acc += s_tmp[i];
+        s_tmp[31] = (acc + 128) >> 8;
+    }
+    __syncthreads();
+    mean_y = s_tmp[31];
+    int intra_sad_row = 0;
+    if (t < 16) {
+        for (int c = 0; c < 16; c++) {
+            int d = (int)s_cur[t][c] - mean_y;
+            intra_sad_row += (d < 0 ? -d : d);
+        }
+    }
+    s_tmp[t] = intra_sad_row;
+    __syncthreads();
+    int intra_sad = 0;
+    if (t == 0) {
+        for (int i = 0; i < 16; i++) intra_sad += s_tmp[i];
+        s_tmp[30] = intra_sad;
+    }
+    __syncthreads();
+    intra_sad = s_tmp[30];
+
+    /* 3-step even-pel Motion Estimation: step = 8, 4, 2 (27 candidates in [-14..+14], plus (0,0))
+     * Threads 0..8 evaluate the 9 candidates of each step in parallel! */
+    const int d_offs[9][2] = {
+        { 0, 0 }, { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 },
+        { -1, -1 }, { 1, -1 }, { -1, 1 }, { 1, 1 }
+    };
+    for (int step = 8; step >= 2; step >>= 1) {
+        int cand_sad = 0x3fffffff;
+        int cdx = s_best_dx, cdy = s_best_dy;
+        if (t < 9) {
+            cdx = s_best_dx + d_offs[t][0] * step;
+            cdy = s_best_dy + d_offs[t][1] * step;
+            if (cdx >= -16 && cdx <= 16 && cdy >= -16 && cdy <= 16) {
+                int sad = (cdx != 0 || cdy != 0) ? (8 + ((cdx < 0 ? -cdx : cdx) + (cdy < 0 ? -cdy : cdy))) : 0;
+                for (int r = 0; r < 16; r++) {
+                    int sy = gcl_clamp_i(by0 + cdy + r, h - 1);
+                    const uint8_t *rrow = ref_y + sy * ref_y_pitch;
+                    for (int c = 0; c < 16; c++) {
+                        int d = (int)s_cur[r][c] - (int)rrow[gcl_clamp_i(bx0 + cdx + c, w - 1)];
+                        sad += (d < 0 ? -d : d);
+                    }
+                }
+                cand_sad = sad;
+            }
+        }
+        s_tmp[t] = cand_sad;
+        __syncthreads();
+        if (t == 0) {
+            int bi = -1, bs = s_best_sad;
+            for (int i = 0; i < 9; i++) {
+                if (s_tmp[i] < bs) { bs = s_tmp[i]; bi = i; }
+            }
+            if (bi >= 0) {
+                s_best_sad = bs;
+                s_best_dx += d_offs[bi][0] * step;
+                s_best_dy += d_offs[bi][1] * step;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (t == 0) {
+        /* Choose P_L0_16x16 (mode=2) if motion-compensated SAD beats Intra DC SAD (with bias for Inter) */
+        if (s_best_sad <= intra_sad + 128) {
+            s_mode = 2;
+            out_mode[mb_idx] = 2;
+            out_mv[mb_idx * 2 + 0] = (int16_t)(s_best_dx << 2); /* quarter-pel */
+            out_mv[mb_idx * 2 + 1] = (int16_t)(s_best_dy << 2);
+        } else {
+            s_mode = 0;
+            out_mode[mb_idx] = 0;
+            out_mv[mb_idx * 2 + 0] = 0;
+            out_mv[mb_idx * 2 + 1] = 0;
+        }
+    }
+    __syncthreads();
+
+    if (t >= 24) return;
+    int dx = s_best_dx, dy = s_best_dy;
+    int is_inter = (s_mode == 2);
+
+    if (t < 16) {
+        int qp_mod = qp % 6;
+        int qbits = 15 + (qp / 6);
+        int f_rnd = is_inter ? ((1 << qbits) / 6) : ((1 << qbits) / 3);
+        int bx = bx0 + (int)c_blk_x[t];
+        int by = by0 + (int)c_blk_y[t];
+        int x[16];
+        for (int r = 0; r < 4; r++) {
+            int sy = gcl_clamp_i(by + r, h - 1);
+            int rsy = gcl_clamp_i(by + dy + r, h - 1);
+            const uint8_t *crow = cur_y + sy * cur_y_pitch;
+            const uint8_t *rrow = ref_y + rsy * ref_y_pitch;
+            for (int c = 0; c < 4; c++) {
+                int cv = (int)crow[gcl_clamp_i(bx + c, w - 1)];
+                int pv = is_inter ? (int)rrow[gcl_clamp_i(bx + dx + c, w - 1)] : 0;
+                x[r * 4 + c] = cv - pv;
+            }
+        }
+        int16_t zz[16];
+        int16_t dc_raw = 0;
+        if (is_inter) {
+            gcl_fdct4x4_quant_inter(x, zz, &dc_raw, qp_mod, qbits, f_rnd, 1);
+        } else {
+            gcl_fdct4x4_quant(x, zz, &dc_raw, qp_mod, qbits, f_rnd);
+        }
+        out_y_dc[mb_idx * 16 + t] = dc_raw;
+        int16_t *dst = out_y_ac + (size_t)mb_idx * 256 + t * 16;
+        for (int k = 0; k < 16; k++) dst[k] = zz[k];
+    } else {
+        int qpc = (int)c_qpc[qp < 0 ? 0 : (qp > 51 ? 51 : qp)];
+        int qp_mod = qpc % 6;
+        int qbits = 15 + (qpc / 6);
+        int f_rnd = is_inter ? ((1 << qbits) / 6) : ((1 << qbits) / 3);
+        int is_v = (t >= 20) ? 1 : 0;
+        int cb = (t - 16) & 3;
+        int bx = mb_x * 8 + ((cb & 1) * 4);
+        int by = mb_y * 8 + ((cb >> 1) * 4);
+        int cdx = dx >> 1, cdy = dy >> 1; /* Exact integer UV offset because dx, dy are even! */
+        int x[16];
+        for (int r = 0; r < 4; r++) {
+            int sy = gcl_clamp_i(by + r, ch - 1);
+            int rsy = gcl_clamp_i(by + cdy + r, ch - 1);
+            const uint8_t *crow = cur_uv + sy * cur_uv_pitch;
+            const uint8_t *rrow = ref_uv + rsy * ref_uv_pitch;
+            for (int c = 0; c < 4; c++) {
+                int cv = (int)crow[gcl_clamp_i(bx + c, cw - 1) * 2 + is_v];
+                int pv = is_inter ? (int)rrow[gcl_clamp_i(bx + cdx + c, cw - 1) * 2 + is_v] : 0;
+                x[r * 4 + c] = cv - pv;
+            }
+        }
+        int16_t zz[16];
+        int16_t dc_raw = 0;
+        gcl_fdct4x4_quant_inter(x, zz, &dc_raw, qp_mod, qbits, f_rnd, 0);
+        out_uv_dc[mb_idx * 8 + (t - 16)] = dc_raw;
+        int16_t *dst = out_uv_ac + (size_t)mb_idx * 128 + (t - 16) * 16;
+        for (int k = 0; k < 16; k++) dst[k] = zz[k];
+    }
+}
+
+/* Decoder GPU kernel: supports all 3 MB modes in VRAM:
+ *   in_mode[mb_idx] == 0: I_16x16 (Intra DC pred + 4x4 IDCT)
+ *   in_mode[mb_idx] == 1: P_Skip (MV-shifted copy from ref_y/ref_uv)
+ *   in_mode[mb_idx] == 2: P_L0_16x16 (MV-shifted ref_y/ref_uv + 4x4 residual IDCT) */
 extern "C" __global__ void k_dec_mb_idct_recon(
     const int16_t *__restrict__ in_y_q,
     const int16_t *__restrict__ in_uv_q,
     const uint8_t *__restrict__ in_y_pred,
     const uint8_t *__restrict__ in_uv_pred,
-    const uint8_t *__restrict__ in_skip,
+    const uint8_t *__restrict__ in_mode,
+    const int16_t *__restrict__ in_mv,
     const uint8_t *__restrict__ ref_y,
     int ref_y_pitch,
     const uint8_t *__restrict__ ref_uv,
@@ -296,17 +605,25 @@ extern "C" __global__ void k_dec_mb_idct_recon(
 
     int mb_x = mb_idx % mb_w;
     int mb_y = mb_idx / mb_w;
+    int mode = in_mode ? (int)in_mode[mb_idx] : 0;
+    int mvx = (in_mv && mode != 0) ? (int)in_mv[mb_idx * 2 + 0] : 0;
+    int mvy = (in_mv && mode != 0) ? (int)in_mv[mb_idx * 2 + 1] : 0;
+    int dx_y = mvx >> 2, dy_y = mvy >> 2;
+    int dx_c = mvx >> 3, dy_c = mvy >> 3;
 
-    if (in_skip && ref_y && ref_uv && in_skip[mb_idx] != 0) {
+    if (mode == 1 && ref_y && ref_uv) {
         if (t < 16) {
             int bx = mb_x * 16 + (int)c_blk_x[t];
             int by = mb_y * 16 + (int)c_blk_y[t];
             for (int r = 0; r < 4; r++) {
                 int sy = by + r;
                 if (sy < h) {
-                    const uint8_t *sr = ref_y + sy * ref_y_pitch;
+                    int rsy = gcl_clamp_i(sy + dy_y, h - 1);
+                    const uint8_t *sr = ref_y + rsy * ref_y_pitch;
                     uint8_t *dr = out_y + sy * y_pitch;
-                    for (int c = 0; c < 4 && (bx + c) < w; c++) dr[bx + c] = sr[bx + c];
+                    for (int c = 0; c < 4 && (bx + c) < w; c++) {
+                        dr[bx + c] = sr[gcl_clamp_i(bx + c + dx_y, w - 1)];
+                    }
                 }
             }
         } else {
@@ -318,9 +635,12 @@ extern "C" __global__ void k_dec_mb_idct_recon(
             for (int r = 0; r < 4; r++) {
                 int sy = by + r;
                 if (sy < ch) {
-                    const uint8_t *sr = ref_uv + sy * ref_uv_pitch;
+                    int rsy = gcl_clamp_i(sy + dy_c, ch - 1);
+                    const uint8_t *sr = ref_uv + rsy * ref_uv_pitch;
                     uint8_t *dr = out_uv + sy * uv_pitch;
-                    for (int c = 0; c < 4 && (bx + c) < cw; c++) dr[(bx + c) * 2 + is_v] = sr[(bx + c) * 2 + is_v];
+                    for (int c = 0; c < 4 && (bx + c) < cw; c++) {
+                        dr[(bx + c) * 2 + is_v] = sr[gcl_clamp_i(bx + c + dx_c, cw - 1) * 2 + is_v];
+                    }
                 }
             }
         }
@@ -336,7 +656,7 @@ extern "C" __global__ void k_dec_mb_idct_recon(
         : (in_uv_q + (size_t)mb_idx * 128 + (t - 16) * 16);
 
     int d[16];
-    d[0] = (int)src_q[0]; /* Already inverse-Hadamard + scaled by CPU */
+    d[0] = (int)src_q[0]; /* Already scaled by CPU (Hadamard or Inter 4x4 DC) */
     for (int i = 1; i < 16; i++) d[i] = 0;
     for (int k = 1; k < 16; k++) {
         int rc = c_zz4[k];
@@ -359,7 +679,7 @@ extern "C" __global__ void k_dec_mb_idct_recon(
     }
 
     if (t < 16) {
-        int pred = (int)in_y_pred[mb_idx];
+        int pred_dc = (int)in_y_pred[mb_idx];
         int bx = mb_x * 16 + (int)c_blk_x[t];
         int by = mb_y * 16 + (int)c_blk_y[t];
         for (int c = 0; c < 4; c++) {
@@ -367,23 +687,30 @@ extern "C" __global__ void k_dec_mb_idct_recon(
             int e1 = tmp[0 + c] - tmp[8 + c];
             int e2 = (tmp[4 + c] >> 1) - tmp[12 + c];
             int e3 = tmp[4 + c] + (tmp[12 + c] >> 1);
-            int res[4];
-            res[0] = gcl_clip255(pred + ((e0 + e3 + 32) >> 6));
-            res[1] = gcl_clip255(pred + ((e1 + e2 + 32) >> 6));
-            res[2] = gcl_clip255(pred + ((e1 - e2 + 32) >> 6));
-            res[3] = gcl_clip255(pred + ((e0 - e3 + 32) >> 6));
+            int delta[4] = {
+                (e0 + e3 + 32) >> 6,
+                (e1 + e2 + 32) >> 6,
+                (e1 - e2 + 32) >> 6,
+                (e0 - e3 + 32) >> 6
+            };
             int sx = bx + c;
             if (sx < w) {
+                int rsx = gcl_clamp_i(sx + dx_y, w - 1);
                 for (int r = 0; r < 4; r++) {
                     int sy = by + r;
-                    if (sy < h) out_y[sy * y_pitch + sx] = (uint8_t)res[r];
+                    if (sy < h) {
+                        int pval = (mode == 2 && ref_y)
+                            ? (int)ref_y[gcl_clamp_i(sy + dy_y, h - 1) * ref_y_pitch + rsx]
+                            : pred_dc;
+                        out_y[sy * y_pitch + sx] = (uint8_t)gcl_clip255(pval + delta[r]);
+                    }
                 }
             }
         }
     } else {
         int is_v = (t >= 20) ? 1 : 0;
         int cb = (t - 16) & 3;
-        int pred = (int)in_uv_pred[mb_idx * 4 + is_v * 2 + (cb >> 1)];
+        int pred_dc = (int)in_uv_pred[mb_idx * 4 + is_v * 2 + (cb >> 1)];
         int bx = mb_x * 8 + ((cb & 1) * 4);
         int by = mb_y * 8 + ((cb >> 1) * 4);
         int cw = w >> 1, ch = h >> 1;
@@ -392,16 +719,23 @@ extern "C" __global__ void k_dec_mb_idct_recon(
             int e1 = tmp[0 + c] - tmp[8 + c];
             int e2 = (tmp[4 + c] >> 1) - tmp[12 + c];
             int e3 = tmp[4 + c] + (tmp[12 + c] >> 1);
-            int res[4];
-            res[0] = gcl_clip255(pred + ((e0 + e3 + 32) >> 6));
-            res[1] = gcl_clip255(pred + ((e1 + e2 + 32) >> 6));
-            res[2] = gcl_clip255(pred + ((e1 - e2 + 32) >> 6));
-            res[3] = gcl_clip255(pred + ((e0 - e3 + 32) >> 6));
+            int delta[4] = {
+                (e0 + e3 + 32) >> 6,
+                (e1 + e2 + 32) >> 6,
+                (e1 - e2 + 32) >> 6,
+                (e0 - e3 + 32) >> 6
+            };
             int sx = bx + c;
             if (sx < cw) {
+                int rsx = gcl_clamp_i(sx + dx_c, cw - 1);
                 for (int r = 0; r < 4; r++) {
                     int sy = by + r;
-                    if (sy < ch) out_uv[sy * uv_pitch + sx * 2 + is_v] = (uint8_t)res[r];
+                    if (sy < ch) {
+                        int pval = (mode == 2 && ref_uv)
+                            ? (int)ref_uv[gcl_clamp_i(sy + dy_c, ch - 1) * ref_uv_pitch + rsx * 2 + is_v]
+                            : pred_dc;
+                        out_uv[sy * uv_pitch + sx * 2 + is_v] = (uint8_t)gcl_clip255(pval + delta[r]);
+                    }
                 }
             }
         }

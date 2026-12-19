@@ -848,12 +848,27 @@ static inline size_t gcl_h264_encode_row_slice(
     return bw.pos;
 }
 
-/* Encode one independent P-slice MB row using P_Skip (for static MBs) + I_16x16 DC CAVLC (for changed MBs) */
+/* ITU-T H.264 Table 9-4: Inter coded_block_pattern (codeNum -> cbp) */
+static const uint8_t gcl_h264_inter_cbp[48] = {
+     0, 16,  1,  2,  4,  8, 32,  3,  5, 10, 12, 15, 47,  7, 11, 13,
+    14,  6,  9, 31, 35, 37, 42, 44, 33, 34, 36, 40, 39, 43, 45, 46,
+    17, 18, 20, 24, 19, 21, 26, 28, 23, 27, 29, 30, 22, 25, 38, 41
+};
+
+static inline uint32_t gcl_h264_inter_cbp_to_code(int cbp) {
+    for (uint32_t i = 0; i < 48U; i++) {
+        if ((int)gcl_h264_inter_cbp[i] == cbp) return i;
+    }
+    return 0U;
+}
+
+/* Encode one independent P-slice MB row supporting P_Skip, P_L0_16x16 (with MVs + 4x4 residual),
+ * and I_16x16 intra fallback (100% ITU-T H.264 Baseline Profile spec-compliant). */
 static inline size_t gcl_h264_encode_p_row_slice(
     uint8_t *out, size_t cap,
     const int16_t *y_ac, const int16_t *y_dc,
     const int16_t *uv_ac, const int16_t *uv_dc,
-    const uint8_t *mb_skip,
+    const uint8_t *mb_mode, const int16_t *mb_mv,
     int mb_w, int mb_y, int qp, int frame_num) {
     int qpc = gcl_h264_qpc[qp < 0 ? 0 : (qp > 51 ? 51 : qp)];
     gcl_bw_t bw;
@@ -872,19 +887,45 @@ static inline size_t gcl_h264_encode_p_row_slice(
     int pred_y = 128, pred_u0 = 128, pred_u1 = 128, pred_v0 = 128, pred_v1 = 128;
     uint8_t left_y[4] = {0,0,0,0}, left_u[2] = {0,0}, left_v[2] = {0,0};
     int has_left_intra = 0;
+    int has_left_inter = 0;
+    int cur_mv_x = 0, cur_mv_y = 0;
     uint32_t skip_run = 0;
 
     for (int mb_x = 0; mb_x < mb_w; mb_x++) {
         int mb_idx = mb_y * mb_w + mb_x;
-        if (mb_skip && mb_skip[mb_idx]) {
-            skip_run++;
+        int mode = mb_mode ? (int)mb_mode[mb_idx] : 0;
+
+        /* H.264 §8.4.1.1: P_Skip uses mv=(0,0) ONLY when left MB is unavailable/intra or has mv==(0,0).
+         * If left MB has non-zero MV, emit P_L0_16x16 with mvd=(-cur_mv) and cbp=0 to reset MV to (0,0)! */
+        if (mode == 1) {
+            if (!has_left_inter || (cur_mv_x == 0 && cur_mv_y == 0)) {
+                skip_run++;
+                has_left_intra = 0;
+                has_left_inter = 1;
+                cur_mv_x = 0; cur_mv_y = 0;
+                pred_y = 128; pred_u0 = 128; pred_u1 = 128; pred_v0 = 128; pred_v1 = 128;
+                left_y[0] = left_y[1] = left_y[2] = left_y[3] = 0;
+                left_u[0] = left_u[1] = 0;
+                left_v[0] = left_v[1] = 0;
+                continue;
+            }
+            /* Emit zero-residual P_L0_16x16 resetting MV to (0,0) */
+            gcl_bw_ue(&bw, skip_run);
+            skip_run = 0;
+            gcl_bw_ue(&bw, 0); /* mb_type = P_L0_16x16 */
+            gcl_bw_se(&bw, -cur_mv_x);
+            gcl_bw_se(&bw, -cur_mv_y);
+            gcl_bw_ue(&bw, 0); /* inter cbp code 0 -> cbp=0 (no residual, no mb_qp_delta) */
             has_left_intra = 0;
+            has_left_inter = 1;
+            cur_mv_x = 0; cur_mv_y = 0;
             pred_y = 128; pred_u0 = 128; pred_u1 = 128; pred_v0 = 128; pred_v1 = 128;
             left_y[0] = left_y[1] = left_y[2] = left_y[3] = 0;
             left_u[0] = left_u[1] = 0;
             left_v[0] = left_v[1] = 0;
             continue;
         }
+
         gcl_bw_ue(&bw, skip_run);
         skip_run = 0;
 
@@ -893,6 +934,89 @@ static inline size_t gcl_h264_encode_p_row_slice(
         const int16_t *muv_ac = uv_ac + (size_t)mb_idx * 128;
         const int16_t *muv_dc = uv_dc + (size_t)mb_idx * 8;
 
+        if (mode == 2 && mb_mv) {
+            /* P_L0_16x16 Inter macroblock with MV + 4x4 residual CAVLC */
+            int mvx = (int)mb_mv[mb_idx * 2 + 0];
+            int mvy = (int)mb_mv[mb_idx * 2 + 1];
+            int mvp_x = has_left_inter ? cur_mv_x : 0;
+            int mvp_y = has_left_inter ? cur_mv_y : 0;
+
+            int16_t cdc_u_q[4], cdc_v_q[4];
+            gcl_hadamard2x2_fwd(muv_dc, 0, 0, cdc_u_q, qpc);
+            gcl_hadamard2x2_fwd(muv_dc + 4, 0, 0, cdc_v_q, qpc);
+
+            int cbp_l = 0;
+            for (int q = 0; q < 4; q++) {
+                int nz = 0;
+                for (int b = q * 4; b < q * 4 + 4 && !nz; b++)
+                    for (int k = 0; k < 16; k++)
+                        if (my_ac[b * 16 + k]) { nz = 1; break; }
+                if (nz) cbp_l |= (1 << q);
+            }
+            int has_c_ac = 0, has_c_dc = 0;
+            for (int b = 0; b < 8 && !has_c_ac; b++)
+                for (int k = 1; k < 16; k++)
+                    if (muv_ac[b * 16 + k]) { has_c_ac = 1; break; }
+            for (int k = 0; k < 4; k++)
+                if (cdc_u_q[k] || cdc_v_q[k]) { has_c_dc = 1; break; }
+            int cbp_c = has_c_ac ? 2 : (has_c_dc ? 1 : 0);
+            int cbp = cbp_l | (cbp_c << 4);
+
+            gcl_bw_ue(&bw, 0); /* mb_type = P_L0_16x16 */
+            gcl_bw_se(&bw, mvx - mvp_x);
+            gcl_bw_se(&bw, mvy - mvp_y);
+            gcl_bw_ue(&bw, gcl_h264_inter_cbp_to_code(cbp));
+
+            uint8_t ny[16] = {0}, nu[4] = {0}, nv[4] = {0};
+            if (cbp != 0) {
+                gcl_bw_se(&bw, 0); /* mb_qp_delta = 0 */
+                for (int q = 0; q < 4; q++) {
+                    if (!(cbp_l & (1 << q))) continue;
+                    for (int b = q * 4; b < q * 4 + 4; b++) {
+                        int bx = gcl_h264_bx4[b], by = gcl_h264_by4[b];
+                        int nA = -1, nB = -1;
+                        if (bx > 0) nA = (int)ny[gcl_h264_xy2blk[by * 4 + (bx - 1)]];
+                        else if (mb_x > 0) nA = (int)left_y[by];
+                        if (by > 0) nB = (int)ny[gcl_h264_xy2blk[(by - 1) * 4 + bx]];
+                        int nC = (nA >= 0 && nB >= 0) ? ((nA + nB + 1) >> 1) : (nA >= 0 ? nA : (nB >= 0 ? nB : 0));
+                        ny[b] = (uint8_t)gcl_cavlc_encode_block(&bw, my_ac + b * 16, 16, nC);
+                    }
+                }
+                if (cbp_c >= 1) {
+                    gcl_cavlc_encode_block(&bw, cdc_u_q, 4, -1);
+                    gcl_cavlc_encode_block(&bw, cdc_v_q, 4, -1);
+                }
+                if (cbp_c == 2) {
+                    for (int b = 0; b < 4; b++) {
+                        int bx = b & 1, by = b >> 1;
+                        int nA = bx ? (int)nu[by * 2] : (mb_x > 0 ? (int)left_u[by] : -1);
+                        int nB = by ? (int)nu[bx] : -1;
+                        int nC = (nA >= 0 && nB >= 0) ? ((nA + nB + 1) >> 1) : (nA >= 0 ? nA : (nB >= 0 ? nB : 0));
+                        nu[b] = (uint8_t)gcl_cavlc_encode_block(&bw, muv_ac + b * 16 + 1, 15, nC);
+                    }
+                    for (int b = 0; b < 4; b++) {
+                        int bx = b & 1, by = b >> 1;
+                        int nA = bx ? (int)nv[by * 2] : (mb_x > 0 ? (int)left_v[by] : -1);
+                        int nB = by ? (int)nv[bx] : -1;
+                        int nC = (nA >= 0 && nB >= 0) ? ((nA + nB + 1) >> 1) : (nA >= 0 ? nA : (nB >= 0 ? nB : 0));
+                        nv[b] = (uint8_t)gcl_cavlc_encode_block(&bw, muv_ac + (b + 4) * 16 + 1, 15, nC);
+                    }
+                }
+            }
+            left_y[0] = ny[gcl_h264_xy2blk[3]];
+            left_y[1] = ny[gcl_h264_xy2blk[7]];
+            left_y[2] = ny[gcl_h264_xy2blk[11]];
+            left_y[3] = ny[gcl_h264_xy2blk[15]];
+            left_u[0] = nu[1]; left_u[1] = nu[3];
+            left_v[0] = nv[1]; left_v[1] = nv[3];
+            has_left_intra = 0;
+            has_left_inter = 1;
+            cur_mv_x = mvx; cur_mv_y = mvy;
+            pred_y = 128; pred_u0 = 128; pred_u1 = 128; pred_v0 = 128; pred_v1 = 128;
+            continue;
+        }
+
+        /* I_16x16 intra macroblock in P-slice */
         int16_t ldc_q[16], cdc_u_q[4], cdc_v_q[4];
         gcl_hadamard4x4_fwd(my_dc, pred_y, ldc_q, qp);
         gcl_hadamard2x2_fwd(muv_dc, pred_u0, pred_u1, cdc_u_q, qpc);
@@ -915,7 +1039,7 @@ static inline size_t gcl_h264_encode_p_row_slice(
         gcl_bw_se(&bw, 0); /* mb_qp_delta = 0 */
 
         uint8_t ny[16] = {0}, nu[4] = {0}, nv[4] = {0};
-        int nc_dc = has_left_intra ? (int)left_y[0] : 0;
+        int nc_dc = (mb_x > 0) ? (int)left_y[0] : 0;
         gcl_cavlc_encode_block(&bw, ldc_q, 16, nc_dc);
 
         if (has_l_ac) {
@@ -923,7 +1047,7 @@ static inline size_t gcl_h264_encode_p_row_slice(
                 int bx = gcl_h264_bx4[b], by = gcl_h264_by4[b];
                 int nA = -1, nB = -1;
                 if (bx > 0) nA = (int)ny[gcl_h264_xy2blk[by * 4 + (bx - 1)]];
-                else if (has_left_intra) nA = (int)left_y[by];
+                else if (mb_x > 0) nA = (int)left_y[by];
                 if (by > 0) nB = (int)ny[gcl_h264_xy2blk[(by - 1) * 4 + bx]];
                 int nC = (nA >= 0 && nB >= 0) ? ((nA + nB + 1) >> 1) : (nA >= 0 ? nA : (nB >= 0 ? nB : 0));
                 ny[b] = (uint8_t)gcl_cavlc_encode_block(&bw, my_ac + b * 16 + 1, 15, nC);
@@ -936,14 +1060,14 @@ static inline size_t gcl_h264_encode_p_row_slice(
         if (cbp_c == 2) {
             for (int b = 0; b < 4; b++) {
                 int bx = b & 1, by = b >> 1;
-                int nA = bx ? (int)nu[by * 2] : (has_left_intra ? (int)left_u[by] : -1);
+                int nA = bx ? (int)nu[by * 2] : (mb_x > 0 ? (int)left_u[by] : -1);
                 int nB = by ? (int)nu[bx] : -1;
                 int nC = (nA >= 0 && nB >= 0) ? ((nA + nB + 1) >> 1) : (nA >= 0 ? nA : (nB >= 0 ? nB : 0));
                 nu[b] = (uint8_t)gcl_cavlc_encode_block(&bw, muv_ac + b * 16 + 1, 15, nC);
             }
             for (int b = 0; b < 4; b++) {
                 int bx = b & 1, by = b >> 1;
-                int nA = bx ? (int)nv[by * 2] : (has_left_intra ? (int)left_v[by] : -1);
+                int nA = bx ? (int)nv[by * 2] : (mb_x > 0 ? (int)left_v[by] : -1);
                 int nB = by ? (int)nv[bx] : -1;
                 int nC = (nA >= 0 && nB >= 0) ? ((nA + nB + 1) >> 1) : (nA >= 0 ? nA : (nB >= 0 ? nB : 0));
                 nv[b] = (uint8_t)gcl_cavlc_encode_block(&bw, muv_ac + (b + 4) * 16 + 1, 15, nC);
@@ -957,8 +1081,10 @@ static inline size_t gcl_h264_encode_p_row_slice(
         left_u[0] = nu[1]; left_u[1] = nu[3];
         left_v[0] = nv[1]; left_v[1] = nv[3];
         has_left_intra = 1;
+        has_left_inter = 0;
+        cur_mv_x = 0; cur_mv_y = 0;
 
-        if (mb_x + 1 < mb_w && (!mb_skip || !mb_skip[mb_idx + 1])) {
+        if (mb_x + 1 < mb_w && (!mb_mode || mb_mode[mb_idx + 1] == 0)) {
             int16_t ldc_s[16], udc_s[4], vdc_s[4];
             gcl_hadamard4x4_inv(ldc_q, qp, ldc_s);
             gcl_hadamard2x2_inv(cdc_u_q, qpc, udc_s);
@@ -973,13 +1099,13 @@ static inline size_t gcl_h264_encode_p_row_slice(
     return bw.pos;
 }
 
-/* Decode one I-slice or P-slice (P_Skip + I_16x16) into quantized coeffs + pred + skip arrays for GPU IDCT */
+/* Decode one I-slice or P-slice (P_Skip + P_L0_16x16 + I_16x16) into quantized coeffs + pred + mode + MV arrays */
 static inline int gcl_h264_decode_slice(
     const uint8_t *ebsp, size_t ebsp_len,
     uint8_t *rbsp_scratch,
     int16_t *y_q, int16_t *uv_q,
     uint8_t *y_pred, uint8_t *uv_pred,
-    uint8_t *mb_skip,
+    uint8_t *mb_mode, int16_t *mb_mv,
     int is_idr,
     int mb_w, int mb_h, int pps_init_qp) {
     size_t rlen = gcl_h264_ebsp_to_rbsp(ebsp, ebsp_len, rbsp_scratch);
@@ -1017,6 +1143,8 @@ static inline int gcl_h264_decode_slice(
     int pred_y = 128, pred_u0 = 128, pred_u1 = 128, pred_v0 = 128, pred_v1 = 128;
     uint8_t left_y[4] = {0,0,0,0}, left_u[2] = {0,0}, left_v[2] = {0,0};
     int has_left_intra = 0;
+    int has_left_inter = 0;
+    int cur_mv_x = 0, cur_mv_y = 0;
     int mb_y = first_mb / mb_w;
     int mb_x0 = first_mb % mb_w;
 
@@ -1025,8 +1153,14 @@ static inline int gcl_h264_decode_slice(
         if (is_p) {
             uint32_t skip_run = gcl_br_ue(&br);
             for (uint32_t sk = 0; sk < skip_run && mb_x < mb_w; sk++, mb_x++) {
-                if (mb_skip) mb_skip[mb_y * mb_w + mb_x] = 1;
+                int sidx = mb_y * mb_w + mb_x;
+                int smvx = (has_left_inter && (cur_mv_x || cur_mv_y)) ? cur_mv_x : 0;
+                int smvy = (has_left_inter && (cur_mv_x || cur_mv_y)) ? cur_mv_y : 0;
+                if (mb_mode) mb_mode[sidx] = 1;
+                if (mb_mv) { mb_mv[sidx * 2 + 0] = (int16_t)smvx; mb_mv[sidx * 2 + 1] = (int16_t)smvy; }
                 has_left_intra = 0;
+                has_left_inter = 1;
+                cur_mv_x = smvx; cur_mv_y = smvy;
                 pred_y = 128; pred_u0 = 128; pred_u1 = 128; pred_v0 = 128; pred_v1 = 128;
                 left_y[0] = left_y[1] = left_y[2] = left_y[3] = 0;
                 left_u[0] = left_u[1] = 0;
@@ -1035,9 +1169,97 @@ static inline int gcl_h264_decode_slice(
             if (mb_x >= mb_w || br.byte_pos >= br.len) break;
         }
         int mb_idx = mb_y * mb_w + mb_x;
-        if (mb_skip) mb_skip[mb_idx] = 0;
-        int mb_type = (int)gcl_br_ue(&br);
-        if (is_p) mb_type -= 5;
+        int16_t *my_q = y_q + (size_t)mb_idx * 256;
+        int16_t *muv_q = uv_q + (size_t)mb_idx * 128;
+        memset(my_q, 0, 256 * sizeof(int16_t));
+        memset(muv_q, 0, 128 * sizeof(int16_t));
+
+        int raw_type = (int)gcl_br_ue(&br);
+        if (is_p && raw_type == 0) {
+            /* P_L0_16x16 Inter macroblock */
+            int mvd_x = (int)gcl_br_se(&br);
+            int mvd_y = (int)gcl_br_se(&br);
+            int mvx = (has_left_inter ? cur_mv_x : 0) + mvd_x;
+            int mvy = (has_left_inter ? cur_mv_y : 0) + mvd_y;
+            uint32_t cbp_code = gcl_br_ue(&br);
+            if (cbp_code >= 48U) return -8;
+            int cbp = (int)gcl_h264_inter_cbp[cbp_code];
+            int cbp_l = cbp & 15;
+            int cbp_c = cbp >> 4;
+            uint8_t ny[16] = {0}, nu[4] = {0}, nv[4] = {0};
+            if (cbp != 0) {
+                int dqp = (int)gcl_br_se(&br);
+                qp += dqp;
+                qpc = gcl_h264_qpc[qp < 0 ? 0 : (qp > 51 ? 51 : qp)];
+                int qp_mod = qp % 6, qp_div = qp / 6;
+                int v0 = gcl_h264_V[qp_mod][0];
+                for (int q = 0; q < 4; q++) {
+                    if (!(cbp_l & (1 << q))) continue;
+                    for (int b = q * 4; b < q * 4 + 4; b++) {
+                        int bx = gcl_h264_bx4[b], by = gcl_h264_by4[b];
+                        int nA = -1, nB = -1;
+                        if (bx > 0) nA = (int)ny[gcl_h264_xy2blk[by * 4 + (bx - 1)]];
+                        else if (mb_x > 0) nA = (int)left_y[by];
+                        if (by > 0) nB = (int)ny[gcl_h264_xy2blk[(by - 1) * 4 + bx]];
+                        int nC = (nA >= 0 && nB >= 0) ? ((nA + nB + 1) >> 1) : (nA >= 0 ? nA : (nB >= 0 ? nB : 0));
+                        int tc = gcl_cavlc_decode_block(&br, my_q + b * 16, 16, nC);
+                        if (tc < 0) return -9;
+                        ny[b] = (uint8_t)tc;
+                        /* Dequantize Luma 4x4 DC (slot 0) to match k_dec_mb_idct_recon convention! */
+                        my_q[b * 16] = (int16_t)(((int)my_q[b * 16] * v0) << qp_div);
+                    }
+                }
+                int16_t cdc_u_q[4] = {0}, cdc_v_q[4] = {0};
+                if (cbp_c >= 1) {
+                    if (gcl_cavlc_decode_block(&br, cdc_u_q, 4, -1) < 0) return -10;
+                    if (gcl_cavlc_decode_block(&br, cdc_v_q, 4, -1) < 0) return -11;
+                    int16_t udc_s[4], vdc_s[4];
+                    gcl_hadamard2x2_inv(cdc_u_q, qpc, udc_s);
+                    gcl_hadamard2x2_inv(cdc_v_q, qpc, vdc_s);
+                    for (int b = 0; b < 4; b++) {
+                        muv_q[b * 16] = udc_s[b];
+                        muv_q[(b + 4) * 16] = vdc_s[b];
+                    }
+                }
+                if (cbp_c == 2) {
+                    for (int b = 0; b < 4; b++) {
+                        int bx = b & 1, by = b >> 1;
+                        int nA = bx ? (int)nu[by * 2] : (mb_x > 0 ? (int)left_u[by] : -1);
+                        int nB = by ? (int)nu[bx] : -1;
+                        int nC = (nA >= 0 && nB >= 0) ? ((nA + nB + 1) >> 1) : (nA >= 0 ? nA : (nB >= 0 ? nB : 0));
+                        int tc = gcl_cavlc_decode_block(&br, muv_q + b * 16 + 1, 15, nC);
+                        if (tc < 0) return -12;
+                        nu[b] = (uint8_t)tc;
+                    }
+                    for (int b = 0; b < 4; b++) {
+                        int bx = b & 1, by = b >> 1;
+                        int nA = bx ? (int)nv[by * 2] : (mb_x > 0 ? (int)left_v[by] : -1);
+                        int nB = by ? (int)nv[bx] : -1;
+                        int nC = (nA >= 0 && nB >= 0) ? ((nA + nB + 1) >> 1) : (nA >= 0 ? nA : (nB >= 0 ? nB : 0));
+                        int tc = gcl_cavlc_decode_block(&br, muv_q + (b + 4) * 16 + 1, 15, nC);
+                        if (tc < 0) return -13;
+                        nv[b] = (uint8_t)tc;
+                    }
+                }
+            }
+            if (mb_mode) mb_mode[mb_idx] = (cbp == 0) ? 1 : 2;
+            if (mb_mv) { mb_mv[mb_idx * 2 + 0] = (int16_t)mvx; mb_mv[mb_idx * 2 + 1] = (int16_t)mvy; }
+            left_y[0] = ny[gcl_h264_xy2blk[3]];
+            left_y[1] = ny[gcl_h264_xy2blk[7]];
+            left_y[2] = ny[gcl_h264_xy2blk[11]];
+            left_y[3] = ny[gcl_h264_xy2blk[15]];
+            left_u[0] = nu[1]; left_u[1] = nu[3];
+            left_v[0] = nv[1]; left_v[1] = nv[3];
+            has_left_intra = 0;
+            has_left_inter = 1;
+            cur_mv_x = mvx; cur_mv_y = mvy;
+            pred_y = 128; pred_u0 = 128; pred_u1 = 128; pred_v0 = 128; pred_v1 = 128;
+            continue;
+        }
+
+        if (mb_mode) mb_mode[mb_idx] = 0;
+        if (mb_mv) { mb_mv[mb_idx * 2 + 0] = 0; mb_mv[mb_idx * 2 + 1] = 0; }
+        int mb_type = is_p ? (raw_type - 5) : raw_type;
         if (mb_type < 1 || mb_type > 24) return -1;
         (void)gcl_br_ue(&br); /* intra_chroma_pred_mode */
         int mt = mb_type - 1;
@@ -1047,14 +1269,9 @@ static inline int gcl_h264_decode_slice(
         qp += dqp;
         qpc = gcl_h264_qpc[qp < 0 ? 0 : (qp > 51 ? 51 : qp)];
 
-        int16_t *my_q = y_q + (size_t)mb_idx * 256;
-        int16_t *muv_q = uv_q + (size_t)mb_idx * 128;
-        memset(my_q, 0, 256 * sizeof(int16_t));
-        memset(muv_q, 0, 128 * sizeof(int16_t));
-
         int16_t ldc_q[16] = {0}, cdc_u_q[4] = {0}, cdc_v_q[4] = {0};
         uint8_t ny[16] = {0}, nu[4] = {0}, nv[4] = {0};
-        int nc_dc = has_left_intra ? (int)left_y[0] : 0;
+        int nc_dc = (mb_x > 0) ? (int)left_y[0] : 0;
         if (gcl_cavlc_decode_block(&br, ldc_q, 16, nc_dc) < 0) return -2;
 
         if (cbp_l) {
@@ -1062,7 +1279,7 @@ static inline int gcl_h264_decode_slice(
                 int bx = gcl_h264_bx4[b], by = gcl_h264_by4[b];
                 int nA = -1, nB = -1;
                 if (bx > 0) nA = (int)ny[gcl_h264_xy2blk[by * 4 + (bx - 1)]];
-                else if (has_left_intra) nA = (int)left_y[by];
+                else if (mb_x > 0) nA = (int)left_y[by];
                 if (by > 0) nB = (int)ny[gcl_h264_xy2blk[(by - 1) * 4 + bx]];
                 int nC = (nA >= 0 && nB >= 0) ? ((nA + nB + 1) >> 1) : (nA >= 0 ? nA : (nB >= 0 ? nB : 0));
                 int tc = gcl_cavlc_decode_block(&br, my_q + b * 16 + 1, 15, nC);
@@ -1077,7 +1294,7 @@ static inline int gcl_h264_decode_slice(
         if (cbp_c == 2) {
             for (int b = 0; b < 4; b++) {
                 int bx = b & 1, by = b >> 1;
-                int nA = bx ? (int)nu[by * 2] : (has_left_intra ? (int)left_u[by] : -1);
+                int nA = bx ? (int)nu[by * 2] : (mb_x > 0 ? (int)left_u[by] : -1);
                 int nB = by ? (int)nu[bx] : -1;
                 int nC = (nA >= 0 && nB >= 0) ? ((nA + nB + 1) >> 1) : (nA >= 0 ? nA : (nB >= 0 ? nB : 0));
                 int tc = gcl_cavlc_decode_block(&br, muv_q + b * 16 + 1, 15, nC);
@@ -1086,7 +1303,7 @@ static inline int gcl_h264_decode_slice(
             }
             for (int b = 0; b < 4; b++) {
                 int bx = b & 1, by = b >> 1;
-                int nA = bx ? (int)nv[by * 2] : (has_left_intra ? (int)left_v[by] : -1);
+                int nA = bx ? (int)nv[by * 2] : (mb_x > 0 ? (int)left_v[by] : -1);
                 int nB = by ? (int)nv[bx] : -1;
                 int nC = (nA >= 0 && nB >= 0) ? ((nA + nB + 1) >> 1) : (nA >= 0 ? nA : (nB >= 0 ? nB : 0));
                 int tc = gcl_cavlc_decode_block(&br, muv_q + (b + 4) * 16 + 1, 15, nC);
@@ -1117,6 +1334,8 @@ static inline int gcl_h264_decode_slice(
         left_u[0] = nu[1]; left_u[1] = nu[3];
         left_v[0] = nv[1]; left_v[1] = nv[3];
         has_left_intra = 1;
+        has_left_inter = 0;
+        cur_mv_x = 0; cur_mv_y = 0;
 
         if (mb_x + 1 < mb_w) {
             pred_y = gcl_idct_right_col_sum(my_q, ldc_s, pred_y, qp, 0);

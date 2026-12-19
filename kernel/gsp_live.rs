@@ -27,7 +27,7 @@ type Ranges = [[u64; 2]; info::MAX_REGIONS];
 // Four CPU-only pages beyond the RPC frame/session/region export keep
 // original VRAM bytes live even during nested ALLOC and FREE calls.
 const WORK: usize = PAGE * 22;
-const LAST_TX: usize = 32;
+const LAST_TX: usize = 36;
 const _: () = assert!(SLOTS > LAST_TX + 1);
 const REQUEST_BYTES: usize = 24 + 3212; // RM header + FIFO device table
 const UNLOAD: u32 = 47;

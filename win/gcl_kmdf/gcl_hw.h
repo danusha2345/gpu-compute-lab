@@ -283,6 +283,9 @@ typedef struct _GCL_HW_CTX {
     UINT32 GrFreed;
     BOOLEAN GrEnabled;
     BOOLEAN GrDisabled;
+    BOOLEAN CeReady;
+    BOOLEAN CeDisabled;
+    ULONG CeIndex;
 
     /* Dynamic VA allocator with free-list & coalescing */
     GCL_VA_SPAN FreeSpans[GCL_MAX_VA_SPANS];
@@ -378,6 +381,22 @@ NTSTATUS GclHwCopyD2D(
     _In_ ULONGLONG SrcVa,
     _In_ ULONGLONG DstVa,
     _In_ ULONGLONG Bytes);
+NTSTATUS GclHwCopyD2DEx(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG SrcVa,
+    _In_ ULONGLONG DstVa,
+    _In_ ULONGLONG Bytes,
+    _In_ BOOLEAN PreferCe);
+NTSTATUS GclHwMapPeerBar1(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG PeerBar1Pa,
+    _In_ ULONGLONG SizeBytes,
+    _Out_ ULONGLONG *GpuVaOut,
+    _Out_ ULONG *PagesOut);
+VOID GclHwUnmapPeerBar1(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG GpuVa,
+    _In_ ULONG PageCount);
 NTSTATUS GclHwAllocVram(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG SizeBytes,

@@ -41,6 +41,7 @@ typedef struct _GCL6_BUF {
     BOOLEAN MappedInGpu;
     BOOLEAN IsGpuVram;
     BOOLEAN IsVmm;
+    BOOLEAN IsPeerBar1;
     ULONGLONG VramPa;
     ULONG VramPages;
 } GCL6_BUF;
@@ -56,6 +57,7 @@ typedef struct _GCL6_VMM_PHYS {
 typedef struct _GCL6_PROG {
     BOOLEAN Used;
     BOOLEAN Native;
+    WDFFILEOBJECT Owner;
     PUCHAR Code;
     ULONG TextLen;
     ULONG C2Len;
@@ -68,10 +70,11 @@ static volatile LONG g_GclDevIdx = -1;
 typedef struct _GCL6_DEV_EXT {
     volatile LONG FastActive;
     WDFSPINLOCK HwLock;
-    PMDL UmMdls[6];
-    PVOID UmVas[6];
+    PMDL UmMdls[7];
+    PVOID UmVas[7];
     BOOLEAN UmMapped;
     WDFFILEOBJECT UmOwner;
+    WDFFILEOBJECT GraphOwners[GCL_MAX_GRAPHS];
     ULONG DevIdx;
     BOOLEAN HasLegacyLink;
     PUCHAR Bar0;
@@ -119,7 +122,7 @@ static VOID Gcl6UnmapUmDoorbell(_Inout_ GCL6_DEV_EXT *ext)
 {
     ULONG i;
     if (!ext->UmMapped) return;
-    for (i = 0; i < 6U; i++) {
+    for (i = 0; i < 7U; i++) {
         if (ext->UmVas[i] && ext->UmMdls[i]) {
             MmUnmapLockedPages(ext->UmVas[i], ext->UmMdls[i]);
         }
@@ -133,13 +136,13 @@ static VOID Gcl6UnmapUmDoorbell(_Inout_ GCL6_DEV_EXT *ext)
     ext->UmOwner = NULL;
 }
 
-static PVOID Gcl6MapOnePage(_In_ PVOID Kva, _In_ MEMORY_CACHING_TYPE CacheType, _Out_ PMDL *MdlOut)
+static PVOID Gcl6MapRegion(_In_ PVOID Kva, _In_ SIZE_T Bytes, _In_ MEMORY_CACHING_TYPE CacheType, _Out_ PMDL *MdlOut)
 {
     PMDL mdl;
     PVOID uva = NULL;
     *MdlOut = NULL;
-    if (!Kva) return NULL;
-    mdl = IoAllocateMdl(Kva, PAGE_SIZE, FALSE, FALSE, NULL);
+    if (!Kva || !Bytes) return NULL;
+    mdl = IoAllocateMdl(Kva, (ULONG)Bytes, FALSE, FALSE, NULL);
     if (!mdl) return NULL;
     MmBuildMdlForNonPagedPool(mdl);
     __try {
@@ -195,7 +198,9 @@ VOID Gcl6EvtFileCleanup(_In_ WDFFILEOBJECT FileObject)
             else ext->VramPoolOff = 0ULL;
             WdfSpinLockRelease(ext->HwLock);
         }
-        if (b->IsVmm) {
+        if (b->IsPeerBar1) {
+            GclHwUnmapPeerBar1(&ext->Hw, b->Va, b->VramPages);
+        } else if (b->IsVmm) {
             GclHwVmmFreeVa(&ext->Hw, b->Va, b->VramPages);
         } else if (b->IsGpuVram) {
             GclHwFreeVram(&ext->Hw, b->Va, b->VramPa, b->VramPages);
@@ -219,6 +224,34 @@ VOID Gcl6EvtFileCleanup(_In_ WDFFILEOBJECT FileObject)
         if (!vp->Used || vp->Owner != FileObject) continue;
         GclHwVmmFreePhys(&ext->Hw, vp->PhysPa, vp->Pages);
         RtlZeroMemory(vp, sizeof(*vp));
+    }
+    for (i = 0; i < GCL_MAX_GRAPHS; i++) {
+        if (ext->GraphOwners[i] == FileObject) {
+            GclHwGraphDestroy(&ext->Hw, i + 1U);
+            ext->GraphOwners[i] = NULL;
+        }
+    }
+    {
+        BOOLEAN anyProgLeft = FALSE;
+        BOOLEAN freedAnyProg = FALSE;
+        for (i = 0; i < GCL6_MAX_PROGS; i++) {
+            PUCHAR oldCode = NULL;
+            WdfSpinLockAcquire(ext->HwLock);
+            if (ext->Progs[i].Used) {
+                if (ext->Progs[i].Owner == FileObject) {
+                    oldCode = ext->Progs[i].Code;
+                    RtlZeroMemory(&ext->Progs[i], sizeof(ext->Progs[i]));
+                    freedAnyProg = TRUE;
+                } else {
+                    anyProgLeft = TRUE;
+                }
+            }
+            WdfSpinLockRelease(ext->HwLock);
+            if (oldCode) ExFreePoolWithTag(oldCode, '6LCG');
+        }
+        if (freedAnyProg && !anyProgLeft) {
+            GclHwArenaReset(&ext->Hw);
+        }
     }
 }
 
@@ -516,8 +549,9 @@ VOID Gcl6EvtIoDeviceControl(
             ULONG gpPutOff = (ULONG)(paUserd & 0xFFFULL) + GCL_GP_PUT;
             ULONG dbPageOff = GCL_DOORBELL & ~0xFFFULL;
             ULONG dbOff = GCL_DOORBELL & 0xFFFULL;
-            PVOID kvas[6];
-            MEMORY_CACHING_TYPE cts[6];
+            PVOID kvas[7];
+            SIZE_T lens[7];
+            MEMORY_CACHING_TYPE cts[7];
             ULONG i;
             BOOLEAN ok = TRUE;
             kvas[0] = ext->Hw.KernelCbBuf.Cpu;
@@ -526,10 +560,18 @@ VOID Gcl6EvtIoDeviceControl(
             kvas[3] = ext->Hw.ImageBuf.Cpu + 5U * GCL_PG;
             kvas[4] = ext->Bar0 + userdPageOff;
             kvas[5] = ext->Bar0 + dbPageOff;
+            kvas[6] = ext->Hw.KernelPushBuf.Cpu;
+            lens[0] = (SIZE_T)GCL_BATCH_SLOTS * GCL_CB_SLOT_BYTES; /* 512 KiB: all 64 CB0 slots */
+            lens[1] = (SIZE_T)GCL_BATCH_SLOTS * GCL_PG;            /* 256 KiB: all 64 QMD slots */
+            lens[2] = PAGE_SIZE;
+            lens[3] = PAGE_SIZE;
+            lens[4] = PAGE_SIZE;
+            lens[5] = PAGE_SIZE;
+            lens[6] = 2U * PAGE_SIZE;                              /* 8 KiB: PushBuf Bank 0 & 1 */
             cts[0] = MmCached; cts[1] = MmCached; cts[2] = MmCached; cts[3] = MmCached;
-            cts[4] = MmNonCached; cts[5] = MmNonCached;
-            for (i = 0; i < 6U; i++) {
-                ext->UmVas[i] = Gcl6MapOnePage(kvas[i], cts[i], &ext->UmMdls[i]);
+            cts[4] = MmNonCached; cts[5] = MmNonCached; cts[6] = MmCached;
+            for (i = 0; i < 7U; i++) {
+                ext->UmVas[i] = Gcl6MapRegion(kvas[i], lens[i], cts[i], &ext->UmMdls[i]);
                 if (!ext->UmVas[i]) { ok = FALSE; break; }
             }
             if (ok) {
@@ -538,6 +580,16 @@ VOID Gcl6EvtIoDeviceControl(
                 umState[1] = ext->Hw.Put;
                 umState[2] = 0U;
                 umState[3] = ext->Hw.LastWindow;
+                umState[4] = (ext->Hw.TlbDirty ? 1U : 0U) |
+                             (ext->Hw.DataDirty ? 2U : 0U) |
+                             (ext->Hw.LocalMemVa != 0ULL ? 4U : 0U);
+                umState[5] = ext->Hw.NextBank & 1U;
+                umState[6] = ext->Hw.BankTag[0];
+                umState[7] = ext->Hw.BankTag[1];
+                umState[8] = ext->Hw.PendingTag;
+                umState[9] = ext->Hw.Cb3Bytes;
+                umState[10] = ext->Hw.Cb4Bytes;
+                umState[11] = (ext->Hw.CeReady && !ext->Hw.CeDisabled) ? 1U : 0U;
                 ext->UmMapped = TRUE;
                 ext->UmOwner = WdfRequestGetFileObject(Request);
                 RtlZeroMemory(um, sizeof(*um));
@@ -554,6 +606,11 @@ VOID Gcl6EvtIoDeviceControl(
                 um->runlist = ext->Hw.Runlist;
                 um->last_window = ext->Hw.LastWindow;
                 um->status = 1U;
+                um->push_va = (ULONGLONG)(ULONG_PTR)ext->UmVas[6];
+                um->cb_bytes = (ULONG)lens[0];
+                um->qmd_bytes = (ULONG)lens[1];
+                um->push_bytes = (ULONG)lens[6];
+                um->ce_ready = (ext->Hw.CeReady && !ext->Hw.CeDisabled) ? 1U : 0U;
                 info = sizeof(GCL6_UM_DOORBELL);
                 status = STATUS_SUCCESS;
             } else {
@@ -669,6 +726,8 @@ VOID Gcl6EvtIoDeviceControl(
                                 chunks = NULL;
                                 chunkCpu = NULL;
                                 rep[2] = (ULONGLONG)(i + 1);
+                                rep[3] = ext->Bufs[i].Va;
+                                rep[4] = vramPa;
                                 break;
                             }
                         }
@@ -757,15 +816,144 @@ VOID Gcl6EvtIoDeviceControl(
                                     ext->Progs[slot].CodeVa = codeVa;
                                     ext->Progs[slot].Cb2Va = cb2Va;
                                     ext->Progs[slot].Native = (hdr[2] == 1ULL);
+                                    ext->Progs[slot].Owner = WdfRequestGetFileObject(Request);
                                     ext->Progs[slot].Used = TRUE;
                                     WdfSpinLockRelease(ext->HwLock);
                                     if (oldCode) ExFreePoolWithTag(oldCode, '6LCG');
                                     rep[2] = (ULONGLONG)(slot + 1U);
+                                    rep[3] = codeVa;
+                                    rep[4] = cb2Va;
                                 } else {
                                     ExFreePoolWithTag(kcode, '6LCG');
                                 }
                             } else {
                                 status = STATUS_INSUFFICIENT_RESOURCES;
+                            }
+                        } else {
+                            status = STATUS_INVALID_PARAMETER;
+                        }
+                    } else if (hdr[1] == GCL6_OP_LOAD_BATCH) {
+                        ULONG count = (ULONG)hdr[2];
+                        ULONG tableBytes = count * (ULONG)sizeof(GCL6_LOAD_BATCH_ITEM);
+                        if (count >= 1U && count <= 64U && req->put_ptr && req->put_bytes > tableBytes &&
+                            req->put_bytes <= (32U << 20)) {
+                            PUCHAR blob = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, req->put_bytes, 'b6LG');
+                            if (!blob) {
+                                status = STATUS_INSUFFICIENT_RESOURCES;
+                            } else {
+                                __try {
+                                    ProbeForRead((PVOID)(ULONG_PTR)req->put_ptr, req->put_bytes, 1);
+                                    RtlCopyMemory(blob, (PVOID)(ULONG_PTR)req->put_ptr, req->put_bytes);
+                                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                                    status = STATUS_ACCESS_VIOLATION;
+                                }
+                                if (NT_SUCCESS(status)) {
+                                    GCL6_LOAD_BATCH_ITEM *items = (GCL6_LOAD_BATCH_ITEM *)blob;
+                                    ULONG k, loaded = 0U;
+                                    WDFFILEOBJECT owner = WdfRequestGetFileObject(Request);
+                                    for (k = 0; k < count; k++) {
+                                        ULONG tOff = items[k].text_off;
+                                        ULONG tLen = items[k].text_len;
+                                        ULONG c2Off = items[k].c2_off;
+                                        ULONG c2Len = items[k].c2_len;
+                                        PUCHAR kcode;
+                                        ULONGLONG codeVa = 0ULL, cb2Va = 0ULL;
+                                        ULONG slot;
+                                        PUCHAR oldCode = NULL;
+                                        if (tLen == 0U || tLen > GCL_CODE_MAX_BYTES || c2Len > GCL_CB2_MAX_BYTES ||
+                                            (ULONGLONG)tOff + tLen > req->put_bytes ||
+                                            (c2Len > 0U && (ULONGLONG)c2Off + c2Len > req->put_bytes)) {
+                                            status = STATUS_INVALID_PARAMETER;
+                                            break;
+                                        }
+                                        kcode = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)tLen + c2Len, '6LCG');
+                                        if (!kcode) { status = STATUS_INSUFFICIENT_RESOURCES; break; }
+                                        RtlCopyMemory(kcode, blob + tOff, tLen);
+                                        if (c2Len > 0U) RtlCopyMemory(kcode + tLen, blob + c2Off, c2Len);
+                                        if (ext->Hw.HwReady) {
+                                            GclHwArenaAlloc(&ext->Hw, kcode, tLen, c2Len, &codeVa, &cb2Va);
+                                        }
+                                        WdfSpinLockAcquire(ext->HwLock);
+                                        slot = ext->NextProgSlot % GCL6_MAX_PROGS;
+                                        ext->NextProgSlot++;
+                                        oldCode = ext->Progs[slot].Code;
+                                        ext->Progs[slot].Code = kcode;
+                                        ext->Progs[slot].TextLen = tLen;
+                                        ext->Progs[slot].C2Len = c2Len;
+                                        ext->Progs[slot].CodeVa = codeVa;
+                                        ext->Progs[slot].Cb2Va = cb2Va;
+                                        ext->Progs[slot].Native = TRUE;
+                                        ext->Progs[slot].Owner = owner;
+                                        ext->Progs[slot].Used = TRUE;
+                                        WdfSpinLockRelease(ext->HwLock);
+                                        if (oldCode) ExFreePoolWithTag(oldCode, '6LCG');
+                                        items[k].prog_id = slot + 1U;
+                                        items[k].code_va = codeVa;
+                                        items[k].cb2_va = cb2Va;
+                                        loaded++;
+                                    }
+                                    if (NT_SUCCESS(status)) {
+                                        /* Write populated item table back to caller's put_ptr header! */
+                                        __try {
+                                            ProbeForWrite((PVOID)(ULONG_PTR)req->put_ptr, tableBytes, 1);
+                                            RtlCopyMemory((PVOID)(ULONG_PTR)req->put_ptr, items, tableBytes);
+                                        } __except (EXCEPTION_EXECUTE_HANDLER) {
+                                            status = STATUS_ACCESS_VIOLATION;
+                                        }
+                                        rep[2] = (ULONGLONG)loaded;
+                                    }
+                                }
+                                ExFreePoolWithTag(blob, 'b6LG');
+                            }
+                        } else {
+                            status = STATUS_INVALID_PARAMETER;
+                        }
+                    } else if (hdr[1] == GCL6_OP_MAP_PEER_BAR1) {
+                        ULONGLONG peerPa = hdr[2];
+                        ULONGLONG sizeBytes = hdr[3];
+                        ULONGLONG gpuVa = 0ULL;
+                        ULONG pages = 0U, bi, slot = GCL6_MAX_BUFS;
+                        status = GclHwMapPeerBar1(&ext->Hw, peerPa, sizeBytes, &gpuVa, &pages);
+                        if (NT_SUCCESS(status)) {
+                            WdfSpinLockAcquire(ext->HwLock);
+                            for (bi = 0; bi < GCL6_MAX_BUFS; bi++) {
+                                if (!ext->Bufs[bi].Used) {
+                                    ext->Bufs[bi].Used = TRUE;
+                                    ext->Bufs[bi].IsPeerBar1 = TRUE;
+                                    ext->Bufs[bi].MappedInGpu = TRUE;
+                                    ext->Bufs[bi].Owner = WdfRequestGetFileObject(Request);
+                                    ext->Bufs[bi].Va = gpuVa;
+                                    ext->Bufs[bi].Len = (ULONGLONG)pages * 4096ULL;
+                                    ext->Bufs[bi].VramPa = peerPa;
+                                    ext->Bufs[bi].VramPages = pages;
+                                    slot = bi;
+                                    break;
+                                }
+                            }
+                            WdfSpinLockRelease(ext->HwLock);
+                            if (slot < GCL6_MAX_BUFS) {
+                                rep[2] = gpuVa;
+                                rep[3] = (ULONGLONG)(slot + 1U);
+                            } else {
+                                GclHwUnmapPeerBar1(&ext->Hw, gpuVa, pages);
+                                status = STATUS_INSUFFICIENT_RESOURCES;
+                            }
+                        }
+                    } else if (hdr[1] == GCL6_OP_UNMAP_PEER_BAR1) {
+                        ULONGLONG bid = hdr[2];
+                        ULONGLONG va = 0ULL;
+                        ULONG pages = 0U;
+                        if (bid >= 1ULL && bid <= GCL6_MAX_BUFS) {
+                            WdfSpinLockAcquire(ext->HwLock);
+                            if (ext->Bufs[bid - 1ULL].Used && ext->Bufs[bid - 1ULL].IsPeerBar1) {
+                                va = ext->Bufs[bid - 1ULL].Va;
+                                pages = ext->Bufs[bid - 1ULL].VramPages;
+                                RtlZeroMemory(&ext->Bufs[bid - 1ULL], sizeof(GCL6_BUF));
+                            }
+                            WdfSpinLockRelease(ext->HwLock);
+                            if (va && pages) {
+                                GclHwUnmapPeerBar1(&ext->Hw, va, pages);
+                                rep[2] = 1ULL;
                             }
                         } else {
                             status = STATUS_INVALID_PARAMETER;
@@ -854,7 +1042,12 @@ VOID Gcl6EvtIoDeviceControl(
                                         if (NT_SUCCESS(status)) rep[2] = 1ULL;
                                     } else {
                                         status = GclHwGraphBuild(&ext->Hw, items, metas, count, &handle);
-                                        if (NT_SUCCESS(status)) rep[2] = (ULONGLONG)handle;
+                                        if (NT_SUCCESS(status)) {
+                                            if (handle >= 1U && handle <= GCL_MAX_GRAPHS) {
+                                                ext->GraphOwners[handle - 1U] = WdfRequestGetFileObject(Request);
+                                            }
+                                            rep[2] = (ULONGLONG)handle;
+                                        }
                                     }
                                 }
                             }
@@ -862,7 +1055,9 @@ VOID Gcl6EvtIoDeviceControl(
                             if (items) ExFreePoolWithTag(items, 'g6GB');
                         }
                     } else if (hdr[1] == GCL6_OP_GRAPH_DESTROY) {
-                        GclHwGraphDestroy(&ext->Hw, (ULONG)hdr[2]);
+                        ULONG gh = (ULONG)hdr[2];
+                        if (gh >= 1U && gh <= GCL_MAX_GRAPHS) ext->GraphOwners[gh - 1U] = NULL;
+                        GclHwGraphDestroy(&ext->Hw, gh);
                         rep[2] = 1ULL;
                     } else if (hdr[1] == GCL6_OP_VMM_RESERVE_VA) {
                         ULONGLONG gpuVa = 0ULL;
@@ -1314,11 +1509,20 @@ VOID Gcl6EvtIoDeviceControl(
                 BOOLEAN isWrite = (xf->is_write == 1U || (xf->is_write & ~GCL6_XFER_STAGE_WAIT_OTHER) == GCL6_XFER_STAGE_H2D);
                 if (xf->is_write == 5U && binfo && binfo->IsGpuVram && xf->user_ptr && xf->len) {
                     /* Device-to-Device / VRAM-to-UVA GPU copy: buf_id+offset -> user_ptr (dst GPU VA) */
-                    status = GclHwCopyD2D(&ext->Hw, binfo->Va + xf->offset, xf->user_ptr, xf->len);
+                    BOOLEAN dstIsSys = FALSE;
+                    ULONG ui;
+                    for (ui = 0; ui < GCL6_MAX_UVA_PINS; ui++) {
+                        if (ext->UvaPins[ui].Used && xf->user_ptr >= ext->UvaPins[ui].GpuVaBase &&
+                            xf->user_ptr < ext->UvaPins[ui].GpuVaBase + ext->UvaPins[ui].PageCount * GCL_PG) {
+                            dstIsSys = TRUE;
+                            break;
+                        }
+                    }
+                    status = GclHwCopyD2DEx(&ext->Hw, binfo->Va + xf->offset, xf->user_ptr, xf->len, dstIsSys);
                     if (NT_SUCCESS(status)) done = xf->len;
                 } else if (xf->is_write == 6U && binfo && binfo->IsGpuVram && xf->user_ptr && xf->len) {
-                    /* UVA-to-VRAM zero-MDL GPU copy: user_ptr (src GPU VA) -> buf_id+offset */
-                    status = GclHwCopyD2D(&ext->Hw, xf->user_ptr, binfo->Va + xf->offset, xf->len);
+                    /* UVA-to-VRAM zero-MDL GPU copy via hardware CE DMA: user_ptr (src GPU VA) -> buf_id+offset */
+                    status = GclHwCopyD2DEx(&ext->Hw, xf->user_ptr, binfo->Va + xf->offset, xf->len, TRUE);
                     if (NT_SUCCESS(status)) done = xf->len;
                 } else if (xf->user_ptr && xf->len && xf->is_write != GCL6_XFER_STAGE_WAIT && binfo && binfo->IsGpuVram) {
                     ULONGLONG maxLen = (binfo->Len > xf->offset) ? (binfo->Len - xf->offset) : 0ULL;

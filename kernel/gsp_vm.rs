@@ -26,6 +26,10 @@ use crate::ce_vram::Finish;
 enum Request {
     Resource(Op),
     Gr,
+    GrCe {
+        free: bool,
+        index: u32,
+    },
     Discover(usize),
     Engine(EngineOp),
     Channel {
@@ -71,6 +75,16 @@ impl<P: Port> Bus<'_, P> {
                 gr::encode(&tx.gr, seq, handles, tx.trace[16], tx.request).ok_or(BAD)?
             }
             Gr => return Err(BAD),
+            GrCe { free, index } => ce_bind::encode(
+                if free {
+                    EngineOp::Free
+                } else {
+                    EngineOp::Create
+                },
+                index,
+                tx.request,
+            )
+            .ok_or(BAD)?,
             Resource(op) => rm_wire::encode(op, tx.root[0], ENTRIES, tx.request).ok_or(BAD)?,
             Discover(i) => (76, ce_info::encode(i, handles, tx.request).ok_or(BAD)?),
             Engine(cmd) => {
@@ -170,6 +184,22 @@ impl<P: Port> Bus<'_, P> {
                             tx.gr.advance();
                             return Ok(());
                         }
+                        GrCe { free, index } => {
+                            let cmd = if free {
+                                EngineOp::Free
+                            } else {
+                                EngineOp::Create
+                            };
+                            let result = if free && p.payload.is_empty() {
+                                Some(0)
+                            } else {
+                                ce_bind::reply(cmd, index, payload, p.payload)
+                            };
+                            if p.result != 0 || result != Some(0) {
+                                return Err(-121);
+                            }
+                            return Ok(());
+                        }
                         Engine(cmd) => {
                             let i = match cmd {
                                 EngineOp::Bind => 51,
@@ -237,6 +267,7 @@ impl<P: Port> Bus<'_, P> {
                                 (&mut tx.trace[13..17]).try_into().map_err(|_| BAD)?;
                             if i == 0 && tx.root[2] >= GR_MODE && p.result == 0 {
                                 tx.gr.runlist = ce_info::gr_runlist(p.payload).ok_or(BAD)?;
+                                tx.gr.ce_index = ce_info::gr_ce(p.payload, tx.gr.runlist);
                             }
                             let status = if p.result == 0 {
                                 ce_info::decode(i, handles, p.payload, fields)

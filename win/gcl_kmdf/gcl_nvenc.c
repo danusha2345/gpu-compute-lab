@@ -68,6 +68,7 @@ typedef struct {
     CUmodule mod;
     CUfunction fn_dct;
     CUfunction fn_sad;
+    CUfunction fn_me;
     CUfunction fn_rgba;
     CUfunction fn_bgra;
     CUfunction fn_iyuv;
@@ -95,11 +96,11 @@ typedef struct {
     size_t d_nv12_sz;
     CUdeviceptr d_raw;
     size_t d_raw_sz;
-    CUdeviceptr d_y_ac, d_y_dc, d_uv_ac, d_uv_dc, d_mb_skip;
+    CUdeviceptr d_y_ac, d_y_dc, d_uv_ac, d_uv_dc, d_mb_skip, d_mb_mv;
     /* Pinned host readback buffers */
-    int16_t *h_y_ac, *h_y_dc, *h_uv_ac, *h_uv_dc;
+    int16_t *h_y_ac, *h_y_dc, *h_uv_ac, *h_uv_dc, *h_mb_mv;
     uint8_t *h_mb_skip;
-    size_t y_ac_sz, y_dc_sz, uv_ac_sz, uv_dc_sz, mb_skip_sz;
+    size_t y_ac_sz, y_dc_sz, uv_ac_sz, uv_dc_sz, mb_skip_sz, mb_mv_sz;
     /* Per-row slice output buffers */
     uint8_t **row_bufs;
     size_t *row_lens;
@@ -137,7 +138,7 @@ static DWORD WINAPI gcl_enc_worker(LPVOID arg) {
             e->row_lens[r] = gcl_h264_encode_p_row_slice(
                 e->row_bufs[r], e->row_cap,
                 e->h_y_ac, e->h_y_dc, e->h_uv_ac, e->h_uv_dc,
-                e->h_mb_skip, e->mb_w, r, e->qp, e->frame_num);
+                e->h_mb_skip, e->h_mb_mv, e->mb_w, r, e->qp, e->frame_num);
         } else {
             e->row_lens[r] = gcl_h264_encode_row_slice(
                 e->row_bufs[r], e->row_cap,
@@ -172,6 +173,7 @@ static int enc_load_cuda(gcl_enc_t *e) {
     if (e->mod_fn(&e->fn_dct, e->mod, "k_enc_mb_dct_quant") != 0) return -4;
     if (e->mod_fn(&e->fn_rgba, e->mod, "k_rgba_to_nv12_v") != 0) return -5;
     (void)e->mod_fn(&e->fn_sad, e->mod, "k_enc_mb_sad_skip");
+    (void)e->mod_fn(&e->fn_me, e->mod, "k_enc_me_p16x16");
     (void)e->mod_fn(&e->fn_bgra, e->mod, "k_bgra_to_nv12_v");
     (void)e->mod_fn(&e->fn_iyuv, e->mod, "k_iyuv_to_nv12_v");
     return 0;
@@ -186,11 +188,13 @@ static void enc_free_work(gcl_enc_t *e) {
     if (e->d_uv_ac)    { e->mem_free(e->d_uv_ac); e->d_uv_ac = 0; }
     if (e->d_uv_dc)    { e->mem_free(e->d_uv_dc); e->d_uv_dc = 0; }
     if (e->d_mb_skip)  { e->mem_free(e->d_mb_skip); e->d_mb_skip = 0; }
+    if (e->d_mb_mv)    { e->mem_free(e->d_mb_mv); e->d_mb_mv = 0; }
     if (e->h_y_ac)     { e->host_free(e->h_y_ac); e->h_y_ac = NULL; }
     if (e->h_y_dc)     { e->host_free(e->h_y_dc); e->h_y_dc = NULL; }
     if (e->h_uv_ac)    { e->host_free(e->h_uv_ac); e->h_uv_ac = NULL; }
     if (e->h_uv_dc)    { e->host_free(e->h_uv_dc); e->h_uv_dc = NULL; }
     if (e->h_mb_skip)  { e->host_free(e->h_mb_skip); e->h_mb_skip = NULL; }
+    if (e->h_mb_mv)    { e->host_free(e->h_mb_mv); e->h_mb_mv = NULL; }
     if (e->row_bufs) {
         for (int r = 0; r < e->mb_h; r++) free(e->row_bufs[r]);
         free(e->row_bufs);
@@ -401,6 +405,7 @@ static int NVENCAPI gcl_nvEncInitializeEncoder(void *encoder, void *initParams) 
     e->uv_ac_sz   = (size_t)e->total_mbs * 128 * sizeof(int16_t);
     e->uv_dc_sz   = (size_t)e->total_mbs * 8   * sizeof(int16_t);
     e->mb_skip_sz = ((size_t)e->total_mbs + 15) & ~(size_t)15;
+    e->mb_mv_sz   = (((size_t)e->total_mbs * 2 * sizeof(int16_t)) + 15) & ~(size_t)15;
 
     if (e->mem_alloc(&e->d_nv12, e->d_nv12_sz) != 0 ||
         e->mem_alloc(&e->d_ref_nv12, e->d_nv12_sz) != 0 ||
@@ -408,13 +413,15 @@ static int NVENCAPI gcl_nvEncInitializeEncoder(void *encoder, void *initParams) 
         e->mem_alloc(&e->d_y_dc, e->y_dc_sz) != 0 ||
         e->mem_alloc(&e->d_uv_ac, e->uv_ac_sz) != 0 ||
         e->mem_alloc(&e->d_uv_dc, e->uv_dc_sz) != 0 ||
-        e->mem_alloc(&e->d_mb_skip, e->mb_skip_sz) != 0) return NV_ENC_ERR_OUT_OF_MEMORY;
+        e->mem_alloc(&e->d_mb_skip, e->mb_skip_sz) != 0 ||
+        e->mem_alloc(&e->d_mb_mv, e->mb_mv_sz) != 0) return NV_ENC_ERR_OUT_OF_MEMORY;
 
     if (e->host_alloc((void **)&e->h_y_ac, e->y_ac_sz) != 0 ||
         e->host_alloc((void **)&e->h_y_dc, e->y_dc_sz) != 0 ||
         e->host_alloc((void **)&e->h_uv_ac, e->uv_ac_sz) != 0 ||
         e->host_alloc((void **)&e->h_uv_dc, e->uv_dc_sz) != 0 ||
-        e->host_alloc((void **)&e->h_mb_skip, e->mb_skip_sz) != 0) return NV_ENC_ERR_OUT_OF_MEMORY;
+        e->host_alloc((void **)&e->h_mb_skip, e->mb_skip_sz) != 0 ||
+        e->host_alloc((void **)&e->h_mb_mv, e->mb_mv_sz) != 0) return NV_ENC_ERR_OUT_OF_MEMORY;
 
     e->row_cap = (size_t)e->mb_w * 1024 + 256;
     e->row_bufs = (uint8_t **)calloc((size_t)e->mb_h, sizeof(uint8_t *));
@@ -607,7 +614,7 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
     }
 
     int force_idr = ((picFlags & 0x5U) != 0U) || !e->has_ref || (e->gop_len <= 1U) || (e->frame_in_gop >= e->gop_len);
-    e->cur_is_p = (!force_idr && e->fn_sad != NULL) ? 1 : 0;
+    e->cur_is_p = (!force_idr && (e->fn_me != NULL || e->fn_sad != NULL)) ? 1 : 0;
     if (!e->cur_is_p) {
         e->frame_in_gop = 0;
         e->frame_num = 0;
@@ -616,46 +623,81 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
     }
 
     int uv_pitch = y_pitch;
-    if (e->cur_is_p) {
+    if (e->cur_is_p && e->fn_me) {
+        /* Phase 4: Single-pass GPU 3-step Motion Estimation + Skip/P_L0_16x16/I_16x16 + 4x4 FDCT/Quant! */
         CUdeviceptr ref_y = e->d_ref_nv12;
         CUdeviceptr ref_uv = e->d_ref_nv12 + (size_t)e->width * e->height;
         int ref_p = e->width;
         int thr_y = (e->qp <= 16) ? 128 : (e->qp <= 24) ? 512 : (e->qp <= 32) ? 1024 : 2048;
         int thr_uv = thr_y >> 1;
-        void *sargs[] = {
+        void *margs[] = {
             &y_va, &y_pitch, &uv_va, &uv_pitch,
             &ref_y, &ref_p, &ref_uv, &ref_p,
-            &e->d_mb_skip, &e->mb_w, &e->mb_h, &e->width, &e->height,
+            &e->d_y_ac, &e->d_y_dc, &e->d_uv_ac, &e->d_uv_dc,
+            &e->d_mb_skip, &e->d_mb_mv,
+            &e->mb_w, &e->mb_h, &e->width, &e->height, &e->qp,
             &thr_y, &thr_uv
         };
-        e->launch(e->fn_sad, (unsigned)e->total_mbs, 1, 1, 32, 1, 1, 0, NULL, sargs, NULL);
-    } else if (e->d_ref_nv12 && e->d2d && y_pitch == e->width) {
-        e->d2d(e->d_ref_nv12, y_va, e->d_nv12_sz);
-        e->has_ref = 1;
-    } else if (e->fn_sad && e->d_ref_nv12) {
-        /* Copy strided NV12 into d_ref_nv12 via thr=-1 (forces non-skip copy) */
-        CUdeviceptr ref_y = e->d_ref_nv12;
-        CUdeviceptr ref_uv = e->d_ref_nv12 + (size_t)e->width * e->height;
-        int ref_p = e->width, neg = -1;
-        void *sargs[] = {
+        if (e->launch(e->fn_me, (unsigned)e->total_mbs, 1, 1, 32, 1, 1, 0, NULL, margs, NULL) != 0) {
+            return NV_ENC_ERR_INVALID_PARAM;
+        }
+        /* Update reference frame AFTER ME finishes (read-only ref during ME prevents cross-MB race!) */
+        if (e->d_ref_nv12 && e->d2d && y_pitch == e->width) {
+            e->d2d(e->d_ref_nv12, y_va, e->d_nv12_sz);
+        } else if (e->fn_sad && e->d_ref_nv12) {
+            CUdeviceptr null_skip = 0;
+            int neg = -1;
+            void *sargs[] = {
+                &y_va, &y_pitch, &uv_va, &uv_pitch,
+                &ref_y, &ref_p, &ref_uv, &ref_p,
+                &null_skip, &e->mb_w, &e->mb_h, &e->width, &e->height,
+                &neg, &neg
+            };
+            e->launch(e->fn_sad, (unsigned)e->total_mbs, 1, 1, 32, 1, 1, 0, NULL, sargs, NULL);
+        }
+        e->d2h(e->h_mb_skip, e->d_mb_skip, e->mb_skip_sz);
+        e->d2h(e->h_mb_mv, e->d_mb_mv, e->mb_mv_sz);
+    } else {
+        if (e->cur_is_p) {
+            CUdeviceptr ref_y = e->d_ref_nv12;
+            CUdeviceptr ref_uv = e->d_ref_nv12 + (size_t)e->width * e->height;
+            int ref_p = e->width;
+            int thr_y = (e->qp <= 16) ? 128 : (e->qp <= 24) ? 512 : (e->qp <= 32) ? 1024 : 2048;
+            int thr_uv = thr_y >> 1;
+            void *sargs[] = {
+                &y_va, &y_pitch, &uv_va, &uv_pitch,
+                &ref_y, &ref_p, &ref_uv, &ref_p,
+                &e->d_mb_skip, &e->mb_w, &e->mb_h, &e->width, &e->height,
+                &thr_y, &thr_uv
+            };
+            e->launch(e->fn_sad, (unsigned)e->total_mbs, 1, 1, 32, 1, 1, 0, NULL, sargs, NULL);
+            memset(e->h_mb_mv, 0, e->mb_mv_sz);
+        } else if (e->d_ref_nv12 && e->d2d && y_pitch == e->width) {
+            e->d2d(e->d_ref_nv12, y_va, e->d_nv12_sz);
+            e->has_ref = 1;
+        } else if (e->fn_sad && e->d_ref_nv12) {
+            CUdeviceptr ref_y = e->d_ref_nv12;
+            CUdeviceptr ref_uv = e->d_ref_nv12 + (size_t)e->width * e->height;
+            int ref_p = e->width, neg = -1;
+            void *sargs[] = {
+                &y_va, &y_pitch, &uv_va, &uv_pitch,
+                &ref_y, &ref_p, &ref_uv, &ref_p,
+                &e->d_mb_skip, &e->mb_w, &e->mb_h, &e->width, &e->height,
+                &neg, &neg
+            };
+            e->launch(e->fn_sad, (unsigned)e->total_mbs, 1, 1, 32, 1, 1, 0, NULL, sargs, NULL);
+            e->has_ref = 1;
+        }
+        void *args[] = {
             &y_va, &y_pitch, &uv_va, &uv_pitch,
-            &ref_y, &ref_p, &ref_uv, &ref_p,
-            &e->d_mb_skip, &e->mb_w, &e->mb_h, &e->width, &e->height,
-            &neg, &neg
+            &e->d_y_ac, &e->d_y_dc, &e->d_uv_ac, &e->d_uv_dc,
+            &e->mb_w, &e->mb_h, &e->width, &e->height, &e->qp
         };
-        e->launch(e->fn_sad, (unsigned)e->total_mbs, 1, 1, 32, 1, 1, 0, NULL, sargs, NULL);
-        e->has_ref = 1;
+        if (e->launch(e->fn_dct, (unsigned)e->total_mbs, 1, 1, 32, 1, 1, 0, NULL, args, NULL) != 0) {
+            return NV_ENC_ERR_INVALID_PARAM;
+        }
+        if (e->cur_is_p) e->d2h(e->h_mb_skip, e->d_mb_skip, e->mb_skip_sz);
     }
-
-    void *args[] = {
-        &y_va, &y_pitch, &uv_va, &uv_pitch,
-        &e->d_y_ac, &e->d_y_dc, &e->d_uv_ac, &e->d_uv_dc,
-        &e->mb_w, &e->mb_h, &e->width, &e->height, &e->qp
-    };
-    if (e->launch(e->fn_dct, (unsigned)e->total_mbs, 1, 1, 32, 1, 1, 0, NULL, args, NULL) != 0) {
-        return NV_ENC_ERR_INVALID_PARAM;
-    }
-    if (e->cur_is_p) e->d2h(e->h_mb_skip, e->d_mb_skip, e->mb_skip_sz);
     e->d2h(e->h_y_ac, e->d_y_ac, e->y_ac_sz);
     e->d2h(e->h_y_dc, e->d_y_dc, e->y_dc_sz);
     e->d2h(e->h_uv_ac, e->d_uv_ac, e->uv_ac_sz);

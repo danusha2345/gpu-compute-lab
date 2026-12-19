@@ -69,6 +69,19 @@ pub(super) fn gr_runlist(data: &[u8]) -> Option<u32> {
     gr
 }
 
+#[inline(never)]
+pub(super) fn gr_ce(data: &[u8], gr_rl: u32) -> Option<u32> {
+    let (head, rows) = data.get(HEADER..)?.split_first_chunk::<12>()?;
+    let entries = rows.as_chunks::<100>().0.get(..word(head, 4)? as usize)?;
+    for row in entries {
+        let kind = word(row, 8)?;
+        if (COPY0..=COPY9).contains(&kind) && word(row, 12)? == gr_rl {
+            return Some(kind - COPY0);
+        }
+    }
+    None
+}
+
 fn select(params: &[u8]) -> Option<[u32; 4]> {
     let (head, rows) = params.split_first_chunk::<12>()?;
     if word(head, 0)? != 0 || head[8] != 0 {

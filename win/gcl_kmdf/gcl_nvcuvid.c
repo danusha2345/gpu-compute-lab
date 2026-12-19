@@ -171,10 +171,10 @@ typedef struct {
     CUmodule mod;
     CUfunction fn_idct;
 
-    CUdeviceptr d_y_q, d_uv_q, d_y_pred, d_uv_pred, d_mb_skip;
-    int16_t *h_y_q, *h_uv_q;
+    CUdeviceptr d_y_q, d_uv_q, d_y_pred, d_uv_pred, d_mb_skip, d_mb_mv;
+    int16_t *h_y_q, *h_uv_q, *h_mb_mv;
     uint8_t *h_y_pred, *h_uv_pred, *h_mb_skip;
-    size_t y_q_sz, uv_q_sz, y_pred_sz, uv_pred_sz, mb_skip_sz;
+    size_t y_q_sz, uv_q_sz, y_pred_sz, uv_pred_sz, mb_skip_sz, mb_mv_sz;
     int last_surf_idx;
 } gcl_dec_t;
 
@@ -216,7 +216,7 @@ static DWORD WINAPI gcl_dec_worker(LPVOID arg) {
         if (len > 0) {
             int is_idr = ((nal_hdr & 0x1FU) == 5U) ? 1 : 0;
             int rqp = gcl_h264_decode_slice(p, len, rbsp, d->h_y_q, d->h_uv_q, d->h_y_pred, d->h_uv_pred,
-                                            d->h_mb_skip, is_idr, d->mb_w, d->mb_h, 26);
+                                            d->h_mb_skip, d->h_mb_mv, is_idr, d->mb_w, d->mb_h, 26);
             if (rqp >= 0) qp = rqp;
         }
     }
@@ -372,11 +372,13 @@ static void dec_free_buffers(gcl_dec_t *d) {
     if (d->d_y_pred)  { d->mem_free(d->d_y_pred); d->d_y_pred = 0; }
     if (d->d_uv_pred) { d->mem_free(d->d_uv_pred); d->d_uv_pred = 0; }
     if (d->d_mb_skip) { d->mem_free(d->d_mb_skip); d->d_mb_skip = 0; }
+    if (d->d_mb_mv)   { d->mem_free(d->d_mb_mv); d->d_mb_mv = 0; }
     if (d->h_y_q)     { d->host_free(d->h_y_q); d->h_y_q = NULL; }
     if (d->h_uv_q)    { d->host_free(d->h_uv_q); d->h_uv_q = NULL; }
     if (d->h_y_pred)  { d->host_free(d->h_y_pred); d->h_y_pred = NULL; }
     if (d->h_uv_pred) { d->host_free(d->h_uv_pred); d->h_uv_pred = NULL; }
     if (d->h_mb_skip) { d->host_free(d->h_mb_skip); d->h_mb_skip = NULL; }
+    if (d->h_mb_mv)   { d->host_free(d->h_mb_mv); d->h_mb_mv = NULL; }
 }
 
 static CUresult dec_alloc_buffers(gcl_dec_t *d, unsigned long coded_w, unsigned long coded_h,
@@ -400,20 +402,24 @@ static CUresult dec_alloc_buffers(gcl_dec_t *d, unsigned long coded_w, unsigned 
     d->y_pred_sz  = ((size_t)d->total_mbs + 15) & ~(size_t)15;
     d->uv_pred_sz = ((size_t)d->total_mbs * 4 + 15) & ~(size_t)15;
     d->mb_skip_sz = ((size_t)d->total_mbs + 15) & ~(size_t)15;
+    d->mb_mv_sz   = (((size_t)d->total_mbs * 2 * sizeof(int16_t)) + 15) & ~(size_t)15;
     d->last_surf_idx = -1;
     if (d->mem_alloc(&d->d_y_q, d->y_q_sz) != 0 ||
         d->mem_alloc(&d->d_uv_q, d->uv_q_sz) != 0 ||
         d->mem_alloc(&d->d_y_pred, d->y_pred_sz) != 0 ||
         d->mem_alloc(&d->d_uv_pred, d->uv_pred_sz) != 0 ||
         d->mem_alloc(&d->d_mb_skip, d->mb_skip_sz) != 0 ||
+        d->mem_alloc(&d->d_mb_mv, d->mb_mv_sz) != 0 ||
         d->host_alloc((void **)&d->h_y_q, d->y_q_sz) != 0 ||
         d->host_alloc((void **)&d->h_uv_q, d->uv_q_sz) != 0 ||
         d->host_alloc((void **)&d->h_y_pred, d->y_pred_sz) != 0 ||
         d->host_alloc((void **)&d->h_uv_pred, d->uv_pred_sz) != 0 ||
-        d->host_alloc((void **)&d->h_mb_skip, d->mb_skip_sz) != 0) {
+        d->host_alloc((void **)&d->h_mb_skip, d->mb_skip_sz) != 0 ||
+        d->host_alloc((void **)&d->h_mb_mv, d->mb_mv_sz) != 0) {
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
     memset(d->h_mb_skip, 0, d->mb_skip_sz);
+    memset(d->h_mb_mv, 0, d->mb_mv_sz);
     return CUDA_SUCCESS;
 }
 
@@ -520,6 +526,7 @@ __declspec(dllexport) CUresult CUDAAPI cuvidDecodePicture(void *hDecoder, GCL_CU
     d->h2d(d->d_y_pred, d->h_y_pred, d->y_pred_sz);
     d->h2d(d->d_uv_pred, d->h_uv_pred, d->uv_pred_sz);
     d->h2d(d->d_mb_skip, d->h_mb_skip, d->mb_skip_sz);
+    d->h2d(d->d_mb_mv, d->h_mb_mv, d->mb_mv_sz);
 
     int si = pPic->curr_pic_idx % d->num_surfaces;
     CUdeviceptr out_y = d->d_surf[si];
@@ -530,7 +537,7 @@ __declspec(dllexport) CUresult CUDAAPI cuvidDecodePicture(void *hDecoder, GCL_CU
     int uv_pitch = d->pitch;
     void *args[] = {
         &d->d_y_q, &d->d_uv_q, &d->d_y_pred, &d->d_uv_pred,
-        &d->d_mb_skip, &ref_y, &d->pitch, &ref_uv, &uv_pitch,
+        &d->d_mb_skip, &d->d_mb_mv, &ref_y, &d->pitch, &ref_uv, &uv_pitch,
         &out_y, &d->pitch, &out_uv, &uv_pitch,
         &d->mb_w, &d->mb_h, &d->width, &d->height, &d->qp
     };

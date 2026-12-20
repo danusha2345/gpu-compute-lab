@@ -435,31 +435,72 @@ static __inline u32 GclLmemHighSize(_In_ ULONG LmemBytes)
     return ((LmemBytes + GCL_LMEM_STACK_HEADROOM + 31U) & ~31U);
 }
 
-static __inline u32 GclSmemCfgForBytes(_In_ u32 Bytes)
+static __inline u32 GclMaxSmemBytesForBoot0(_In_ u32 Boot0)
 {
-    if (Bytes > 65536U) return 26U; /* 100 KiB */
-    if (Bytes > 32768U) return 17U; /* 64 KiB */
-    if (Bytes > 16384U) return 9U;  /* 32 KiB */
-    if (Bytes > 8192U)  return 5U;  /* 16 KiB */
-    if (Bytes > 0U)     return 3U;  /* 8 KiB */
-    return 1U;                      /* 0 KiB */
+    u32 chip = (Boot0 >> 20) & 0x1FFU;
+    if (chip == 0x170U) return 167936U;                     /* GA100 (sm_80): 164 KiB */
+    if (chip >= 0x180U && chip <= 0x18FU) return 233472U;   /* Hopper (sm_90): 228 KiB */
+    if (chip >= 0x160U && chip <= 0x16FU) return 65536U;    /* Turing (sm_75): 64 KiB */
+    return 102400U;                                         /* Ampere/Ada/Blackwell: 100 KiB */
 }
 
-static __inline u32 GclCalcSmemTargetCfg(_In_ u32 SmemAligned, _In_ u32 Regs, _In_ u32 Bx, _In_ u32 By, _In_ u32 Bz)
+static __inline u32 GclSmemCfgForBytes(_In_ u32 Bytes)
 {
-    u32 threads, ctasByThr, regsPerCta, ctasByReg, maxCtas, wantBytes;
+    if (Bytes > 167936U) return 58U; /* 228 KiB (Hopper) */
+    if (Bytes > 102400U) return 42U; /* 164 KiB (GA100) */
+    if (Bytes > 65536U)  return 26U; /* 100 KiB */
+    if (Bytes > 32768U)  return 17U; /* 64 KiB */
+    if (Bytes > 16384U)  return 9U;  /* 32 KiB */
+    if (Bytes > 8192U)   return 5U;  /* 16 KiB */
+    if (Bytes > 0U)      return 3U;  /* 8 KiB */
+    return 1U;                       /* 0 KiB */
+}
+
+static __inline u32 GclUnpackRegs(_In_ u32 Packed, _Out_ u32 *OutBarriers, _Out_ u32 *OutCarveHint)
+{
+    u32 r = Packed & 0xFFU;
+    u32 bar = (Packed >> 8) & 0x1FU;
+    if (r < 16U) r = 16U;
+    if (bar == 0U) bar = 1U;
+    if (bar > 16U) bar = 16U;
+    if (OutBarriers) *OutBarriers = bar;
+    if (OutCarveHint) *OutCarveHint = (Packed >> 13) & 0x7U;
+    return r;
+}
+
+static __inline u32 GclCalcSmemTargetCfgEx(_In_ u32 Boot0, _In_ u32 SmemAligned, _In_ u32 Regs, _In_ u32 Bx, _In_ u32 By, _In_ u32 Bz, _In_ u32 CarveHint)
+{
+    u32 chip = (Boot0 >> 20) & 0x1FFU;
+    u32 maxSmem = GclMaxSmemBytesForBoot0(Boot0);
+    u32 maxThr = 1536U, maxBlk = 16U;
+    u32 threads, ctasByThr, regsPerCta, ctasByReg, maxCtas, wantBytes, minCfg, hintCfg;
+    if (chip == 0x170U || (chip >= 0x180U && chip <= 0x18FU)) { maxThr = 2048U; maxBlk = 32U; }
+    else if ((chip >= 0x192U && chip <= 0x197U) || (chip >= 0x1B0U && chip <= 0x1BFU)) { maxThr = 1536U; maxBlk = 24U; }
+    else if (chip >= 0x160U && chip <= 0x16FU) { maxThr = 1024U; maxBlk = 16U; }
+    minCfg = GclSmemCfgForBytes(SmemAligned);
+    if (CarveHint >= 1U && CarveHint <= 6U) {
+        switch (CarveHint) {
+            case 1U: hintCfg = 1U; break;
+            case 2U: hintCfg = 3U; break;
+            case 3U: hintCfg = 5U; break;
+            case 4U: hintCfg = 9U; break;
+            case 5U: hintCfg = 17U; break;
+            default: hintCfg = GclSmemCfgForBytes(maxSmem); break;
+        }
+        return (hintCfg >= minCfg) ? hintCfg : minCfg;
+    }
     if (SmemAligned == 0U) return 1U;
     threads = (Bx ? Bx : 1U) * (By ? By : 1U) * (Bz ? Bz : 1U);
     if (threads == 0U) threads = 1U;
-    ctasByThr = 1536U / threads;
+    ctasByThr = maxThr / threads;
     if (ctasByThr < 1U) ctasByThr = 1U;
-    if (ctasByThr > 16U) ctasByThr = 16U;
+    if (ctasByThr > maxBlk) ctasByThr = maxBlk;
     regsPerCta = ((Regs + 7U) & ~7U) * ((threads + 31U) & ~31U);
-    ctasByReg = regsPerCta ? (65536U / regsPerCta) : 16U;
+    ctasByReg = regsPerCta ? (65536U / regsPerCta) : maxBlk;
     if (ctasByReg < 1U) ctasByReg = 1U;
     maxCtas = (ctasByThr < ctasByReg) ? ctasByThr : ctasByReg;
     wantBytes = SmemAligned * maxCtas;
-    if (wantBytes > 102400U) wantBytes = 102400U;
+    if (wantBytes > maxSmem) wantBytes = maxSmem;
     return GclSmemCfgForBytes(wantBytes);
 }
 
@@ -640,6 +681,7 @@ static VOID GclPublishUmState(_Inout_ GCL_HW_CTX *Hw)
         umState[26] = Hw->NvdecDb;
         umState[27] = Hw->NvencReady ? (1U | ((Hw->NvencRunlist & 0xffU) << 8) | ((Hw->NvencClass & 0xffffU) << 16)) : 0U;
         umState[28] = Hw->NvencDb;
+        umState[29] = GclMaxSmemBytesForBoot0(Hw->Boot0);
         _WriteBarrier();
         umState[2] = 0U;
     }
@@ -766,13 +808,13 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
         u64 vaQmd  = GCL_CTRL_VA_BASE + (144ULL + (u64)slot) * GCL_PG;
         u32 *cb   = (u32 *)(Hw->KernelCbBuf.Cpu   + (SIZE_T)slot * GCL_CB_SLOT_BYTES);
         u32 *qmd  = (u32 *)(Hw->KernelQmdBuf.Cpu  + (SIZE_T)slot * GCL_PG);
-        u32 regs = (l->regs < 16U) ? 16U : (l->regs > 255U ? 255U : l->regs);
-        /* SM86/GA102 valid shared memory carveouts (KiB): 0, 8, 16, 32, 64, 100.
-         * QMDV03_00 encodes SM_CONFIG_SHARED_MEM_SIZE as 1 + (KiB / 4): 1, 3, 5, 9, 17, 26. */
+        u32 barriers = 1U, carveHint = 0U;
+        u32 regs = GclUnpackRegs(l->regs, &barriers, &carveHint);
+        u32 maxSmemCfg = GclSmemCfgForBytes(GclMaxSmemBytesForBoot0(Hw->Boot0));
         u32 smemAligned = (l->shared_bytes + 255U) & ~255U;
         u32 lmemAligned = GclLmemHighSize(l->lmem_bytes);
         u32 smemCfg = GclSmemCfgForBytes(smemAligned);
-        u32 targetSmemCfg = GclCalcSmemTargetCfg(smemAligned, regs, l->block[0], l->block[1], l->block[2]);
+        u32 targetSmemCfg = GclCalcSmemTargetCfgEx(Hw->Boot0, smemAligned, regs, l->block[0], l->block[1], l->block[2], carveHint);
         BOOLEAN fastQmd0 = (bank == 0U && count == 1U && s == 0U && Hw->Qmd0Init &&
             l->lmem_bytes == 0U &&
             (!useMeta ? !codeChanged
@@ -800,7 +842,7 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
             qmd[4] = 1U << 6;
             /* Only issue expensive L1_SYSMEMBAR on the final QMD before semaphore release */
             qmd[11] = ((s + 1U == count) ? (1U << 16) : 0U) | (1U << 26);
-            qmd[23] = (1U << 27); /* NVC7C0_QMDV03_00_BARRIER_COUNT MW(767:763): 1 barrier preserves max 16 CTAs/SM */
+            qmd[23] = (barriers << 27); /* NVC7C0_QMDV03_00_BARRIER_COUNT MW(767:763) from EIATTR_NUM_BARRIERS */
             if (s + 1U == count) {
                 /* Release semaphore on the final QMD in the batch */
                 qmd[24] = (u32)vaSem;
@@ -824,7 +866,7 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
         qmd[12] = cb[3];
         qmd[13] = cb[4];
         qmd[14] = cb[5];
-        qmd[17] = (smemAligned & 0x3ffffU) | (smemCfg << 18) | (26U << 25);
+        qmd[17] = (smemAligned & 0x3ffffU) | (smemCfg << 18) | (maxSmemCfg << 25);
         qmd[18] = (3U << 4) | (cb[0] << 16);
         qmd[19] = cb[1] | (cb[2] << 16);
         qmd[20] = 1U | (regs << 8) | (targetSmemCfg << 17);
@@ -3495,11 +3537,13 @@ NTSTATUS GclHwGraphBuild(
         const GCL_BATCH_META *m = &Metas[s];
         ULONG cbSz = nodeCbSize[s];
         ULONG need = cbSz + ((s + 1U < Count) ? 256U : 0U);
-        u32 regs = (l->regs < 16U) ? 16U : (l->regs > 255U ? 255U : l->regs);
+        u32 barriers = 1U, carveHint = 0U;
+        u32 regs = GclUnpackRegs(l->regs, &barriers, &carveHint);
+        u32 maxSmemCfg = GclSmemCfgForBytes(GclMaxSmemBytesForBoot0(Hw->Boot0));
         u32 smemAligned = (l->shared_bytes + 255U) & ~255U;
         u32 lmemAligned = GclLmemHighSize(l->lmem_bytes);
         u32 smemCfg = GclSmemCfgForBytes(smemAligned);
-        u32 targetSmemCfg = GclCalcSmemTargetCfg(smemAligned, regs, l->block[0], l->block[1], l->block[2]);
+        u32 targetSmemCfg = GclCalcSmemTargetCfgEx(Hw->Boot0, smemAligned, regs, l->block[0], l->block[1], l->block[2], carveHint);
         u32 *cb;
         u32 *qmd;
         u64 vaCb = baseVa + (ULONGLONG)nodeCbOff[s];
@@ -3560,11 +3604,11 @@ NTSTATUS GclHwGraphBuild(
                 qmd[15] = (u32)(nextVa >> 8);
                 qmd[16] = 1U | (1U << 1) | (1U << 4); /* DEPENDENT_QMD0: ENABLE | ACTION_SCHEDULE | PREFETCH */
             }
-            qmd[17] = (smemAligned & 0x3ffffU) | (smemCfg << 18) | (26U << 25);
+            qmd[17] = (smemAligned & 0x3ffffU) | (smemCfg << 18) | (maxSmemCfg << 25);
             qmd[18] = (3U << 4) | (cb[0] << 16);
             qmd[19] = cb[1] | (cb[2] << 16);
             qmd[20] = 1U | (regs << 8) | (targetSmemCfg << 17);
-            qmd[23] = (1U << 27);
+            qmd[23] = (barriers << 27);
             if (s + 1U == Count) {
                 qmd[24] = (u32)vaSem;
                 qmd[25] = (u32)(vaSem >> 32) | (1U << 19) | (1U << 23) | (1U << 30);
@@ -3800,11 +3844,13 @@ NTSTATUS GclHwGraphUpdate(
         const GCL_BATCH_META *m = &Metas[s];
         ULONG cbSz = nodeCbSize[s];
         ULONG need = cbSz + ((s + 1U < Count) ? 256U : 0U);
-        u32 regs = (l->regs < 16U) ? 16U : (l->regs > 255U ? 255U : l->regs);
+        u32 barriers = 1U, carveHint = 0U;
+        u32 regs = GclUnpackRegs(l->regs, &barriers, &carveHint);
+        u32 maxSmemCfg = GclSmemCfgForBytes(GclMaxSmemBytesForBoot0(Hw->Boot0));
         u32 smemAligned = (l->shared_bytes + 255U) & ~255U;
         u32 lmemAligned = GclLmemHighSize(l->lmem_bytes);
         u32 smemCfg = GclSmemCfgForBytes(smemAligned);
-        u32 targetSmemCfg = GclCalcSmemTargetCfg(smemAligned, regs, l->block[0], l->block[1], l->block[2]);
+        u32 targetSmemCfg = GclCalcSmemTargetCfgEx(Hw->Boot0, smemAligned, regs, l->block[0], l->block[1], l->block[2], carveHint);
         u32 *cb, *qmd;
         u64 vaCb = baseVa + (ULONGLONG)nodeCbOff[s];
         u64 sCodeVa = m->CodeVa;
@@ -3853,11 +3899,11 @@ NTSTATUS GclHwGraphUpdate(
                 qmd[15] = (u32)(nextVa >> 8);
                 qmd[16] = 1U | (1U << 1) | (1U << 4);
             }
-            qmd[17] = (smemAligned & 0x3ffffU) | (smemCfg << 18) | (26U << 25);
+            qmd[17] = (smemAligned & 0x3ffffU) | (smemCfg << 18) | (maxSmemCfg << 25);
             qmd[18] = (3U << 4) | (cb[0] << 16);
             qmd[19] = cb[1] | (cb[2] << 16);
             qmd[20] = 1U | (regs << 8) | (targetSmemCfg << 17);
-            qmd[23] = (1U << 27);
+            qmd[23] = (barriers << 27);
             if (s + 1U == Count) {
                 qmd[24] = (u32)vaSem;
                 qmd[25] = (u32)(vaSem >> 32) | (1U << 19) | (1U << 23) | (1U << 30);
@@ -4170,7 +4216,8 @@ NTSTATUS GclHwFastLaunch(
     u32 bx = Launch->block[0] ? Launch->block[0] : 1U;
     u32 by = Launch->block[1] ? Launch->block[1] : 1U;
     u32 bz = Launch->block[2] ? Launch->block[2] : 1U;
-    u32 regs = (Launch->regs < 16U) ? 16U : (Launch->regs > 255U ? 255U : Launch->regs);
+    u32 barriers = 1U, carveHint = 0U;
+    u32 regs = GclUnpackRegs(Launch->regs, &barriers, &carveHint);
     u32 pb = Launch->param_bytes;
     u64 deadline = 0ULL;
     u64 qpcFreq = Hw->QpcFreq ? (u64)Hw->QpcFreq : 10000000ULL;
@@ -4187,7 +4234,8 @@ NTSTATUS GclHwFastLaunch(
         qmd[12] = gx; qmd[13] = gy; qmd[14] = gz;
     }
     qmd[5]  = 0U;
-    qmd[17] = (1U << 18) | (26U << 25);
+    qmd[17] = (1U << 18) | (GclSmemCfgForBytes(GclMaxSmemBytesForBoot0(Hw->Boot0)) << 25);
+    qmd[23] = (barriers << 27);
     qmd[20] = 1U | (regs << 8) | (1U << 17) | (Hw->Cb3Bytes ? (1U << 3) : 0U) | (Hw->Cb4Bytes ? (1U << 4) : 0U);
     qmd[26] = tag;
     if (pb && pb <= sizeof(Launch->params)) {

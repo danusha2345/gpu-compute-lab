@@ -1772,7 +1772,7 @@ VOID Gcl6EvtIoDeviceControl(
                 (xf->buf_id >= 1 && xf->buf_id <= GCL6_MAX_BUFS && ext->Bufs[xf->buf_id - 1].Used))) {
                 ULONGLONG done = 0;
                 GCL6_BUF *binfo = (xf->buf_id >= 1 && xf->buf_id <= GCL6_MAX_BUFS) ? &ext->Bufs[xf->buf_id - 1] : NULL;
-                if (ext->Hw.PendingTag && xf->is_write != 7U && xf->is_write != 8U) (void)GclHwWaitPending(&ext->Hw);
+                if (ext->Hw.PendingTag && xf->is_write != 7U) (void)GclHwWaitPending(&ext->Hw);
                 BOOLEAN isWrite = (xf->is_write == 1U || (xf->is_write & ~GCL6_XFER_STAGE_WAIT_OTHER) == GCL6_XFER_STAGE_H2D);
                 if (xf->is_write == 5U && binfo && binfo->IsGpuVram && xf->user_ptr && xf->len) {
                     /* Device-to-Device / VRAM-to-UVA GPU copy: buf_id+offset -> user_ptr (dst GPU VA) */

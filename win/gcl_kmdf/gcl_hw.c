@@ -4516,10 +4516,23 @@ NTSTATUS GclHwMediaSubmit(_Inout_ GCL_HW_CTX *Hw, _In_ BOOLEAN IsEnc, _In_reads_
                 }
             }
         }
-        OutDiag[0] = ((u64)gpGet << 32) | (u64)gpPut;
-        OutDiag[1] = ((u64)pmcEn << 32) | (u64)pmcDev;
-        OutDiag[2] = ((u64)flcMbox0 << 32) | (u64)flcBootv;
-        OutDiag[3] = ((u64)flcCpu << 32) | (u64)decProbe;
+        if (mediaMode == 2ULL && Hw->LibBuf.Cpu) {
+            const u8 *msgQ = Hw->LibBuf.Cpu + (115U * GCL_PG);
+            u32 msgW = *(const volatile u32 *)(msgQ + 16U);
+            u32 msgR = *(const volatile u32 *)(msgQ + 32U);
+            u32 last = (msgW + 62U) % 63U;
+            const u32 *sl = (const u32 *)(msgQ + ((1U + last) * GCL_PG));
+            /* Dump last unread VRPC event: sl[15]=fn, sl[14]=len, sl[19..24]=payload */
+            OutDiag[0] = ((u64)msgW << 32) | (u64)msgR;
+            OutDiag[1] = ((u64)sl[14] << 32) | (u64)sl[15];
+            OutDiag[2] = ((u64)sl[20] << 32) | (u64)sl[21];
+            OutDiag[3] = ((u64)sl[22] << 32) | (u64)sl[23];
+        } else {
+            OutDiag[0] = ((u64)gpGet << 32) | (u64)gpPut;
+            OutDiag[1] = ((u64)pmcEn << 32) | (u64)pmcDev;
+            OutDiag[2] = ((u64)flcMbox0 << 32) | (u64)flcBootv;
+            OutDiag[3] = ((u64)flcCpu << 32) | (u64)decProbe;
+        }
     }
     ExReleaseFastMutex(&Hw->SubmitLock);
     return STATUS_IO_TIMEOUT;

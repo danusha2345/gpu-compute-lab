@@ -223,6 +223,70 @@ impl<const HOST: bool> Endpoint<HOST> {
         io.publish(Self::OWN + READ, self.tail as u32);
         value.ok_or(AGAIN)
     }
+    /// Safely drain pending GSP-RM async notification events (function >= 0x1000)
+    /// while idle (no RPC pending). Never consumes or discards RPC replies (< 0x1000).
+    #[cfg(any(test, gcl_hardware))]
+    fn drain_events(
+        &mut self,
+        io: &mut impl Transport,
+        scratch: &mut [u8],
+        mut on_ev: impl FnMut(u32, u32, u32),
+    ) -> usize {
+        let mut count = 0usize;
+        for _ in 0..SLOTS {
+            if self.check(io).is_err() {
+                break;
+            }
+            let peer = io.load(Self::PEER + WRITE) as usize;
+            if peer >= SLOTS
+                || distance(self.seen_head, peer) > CAPACITY - distance(self.tail, self.seen_head)
+            {
+                break;
+            }
+            self.seen_head = peer;
+            let used = distance(self.tail, peer);
+            if used == 0 {
+                break;
+            }
+            let Some(first) = scratch.first_chunk_mut::<PAGE>() else { break };
+            if io.page(page_at(Self::PEER, self.tail, 0), first, false).is_err() {
+                break;
+            }
+            let firmware = HOST && io.firmware();
+            let Some(bytes) = packet::wire_len_for(first, firmware) else { break };
+            let pages = bytes / PAGE;
+            if pages > used {
+                break;
+            }
+            let Some(out) = scratch.get_mut(..bytes) else { break };
+            let mut ok = true;
+            for (i, page) in out.as_chunks_mut::<PAGE>().0.iter_mut().enumerate().skip(1) {
+                if io.page(page_at(Self::PEER, self.tail, i), page, false).is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+            let Some(pkt) = packet::decode_for(out, firmware) else { break };
+            if pkt.sequence != self.rx_seq || (pkt.result == REQUEST_RESULT) == HOST {
+                break;
+            }
+            // Only drain async event notifications (>= 0x1000); never drop RPC replies.
+            if !(firmware && pkt.function >= 0x1000 && !matches!(pkt.function, INIT_DONE | RUN_SEQUENCE | LINE_INTR)) {
+                break;
+            }
+            let ch = pkt.payload.get(4..8).and_then(|b| b.first_chunk::<4>()).map_or(0, |c| u32::from_le_bytes(*c));
+            let xid = pkt.payload.get(8..12).and_then(|b| b.first_chunk::<4>()).map_or(0, |c| u32::from_le_bytes(*c));
+            on_ev(pkt.function, ch, xid);
+            self.tail = (self.tail + pages) % SLOTS;
+            self.rx_seq = self.rx_seq.wrapping_add(1);
+            io.publish(Self::OWN + READ, self.tail as u32);
+            count += 1;
+        }
+        count
+    }
 }
 
 /// One synchronous RPC at a time. Notifications advance RX, never
@@ -352,6 +416,20 @@ impl Session {
         }
         Ok(p)
     }
+
+    #[cfg(any(test, gcl_hardware))]
+    pub(crate) fn drain_events(
+        &mut self,
+        io: &mut impl Transport,
+        scratch: &mut [u8],
+        on_ev: impl FnMut(u32, u32, u32),
+    ) -> usize {
+        if self.pending.is_some() || self.host.fault.is_some() {
+            return 0;
+        }
+        self.host.drain_events(io, scratch, on_ev)
+    }
+
 }
 
 /// # Safety

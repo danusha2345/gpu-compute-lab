@@ -1318,31 +1318,43 @@ int GclWinGrEvent(void *p, u32 phase, u32 runlist)
     }
     if (phase == 21) { Hw->VmWords[45] = runlist; return 0; }
     if (phase == 22) { Hw->Ce2Doorbell = runlist; return 0; }
-    if (phase == 10) {
+    if (phase == 27) {
+        Hw->VmWords[46]++;
+        Hw->VmWords[47] = runlist;
+        return 0;
+    }
+    if (phase == 28) {
+        Hw->VmWords[48]++;
+        Hw->VmWords[49] = runlist & 0xffffU;
+        Hw->VmWords[50] = (runlist >> 16) & 0xffffU;
+        return 0;
+    }
+    if (phase == 29) {
         PVOID events[2] = { &Hw->WorkEvent, &Hw->StopEvent };
+        LARGE_INTEGER to;
+        NTSTATUS wst;
+        to.QuadPart = -2000000LL; /* 200 ms idle poll for GSP-RM async event drain */
+        wst = KeWaitForMultipleObjects(2, events, WaitAny, Executive, KernelMode, FALSE, &to, NULL);
+        if (wst == STATUS_WAIT_1 || Hw->StopRequested) {
+            Hw->HwReady = FALSE;
+            return 0;
+        }
+        if (Hw->HasPendingWork) {
+            Hw->PendingRc = GclExecutePendingKernel(Hw);
+            Hw->HasPendingWork = FALSE;
+            KeSetEvent(&Hw->DoneEvent, IO_NO_INCREMENT, FALSE);
+        }
+        return 2; /* Re-drain GSP-RM MSG queue and continue waiting */
+    }
+    if (phase == 10) {
         int rc;
-
         Hw->GrEnabled = TRUE;
         Hw->Runlist = runlist;
         rc = GclInstallUserVaspace(Hw);
         if (rc != 0) return rc;
-
         Hw->HwReady = TRUE;
         KeSetEvent(&Hw->ReadyEvent, IO_NO_INCREMENT, FALSE);
-
-        for (;;) {
-            NTSTATUS wst = KeWaitForMultipleObjects(2, events, WaitAny, Executive, KernelMode, FALSE, NULL, NULL);
-            if (wst == STATUS_WAIT_1 || Hw->StopRequested) {
-                Hw->HwReady = FALSE;
-                break;
-            }
-            if (Hw->HasPendingWork) {
-                Hw->PendingRc = GclExecutePendingKernel(Hw);
-                Hw->HasPendingWork = FALSE;
-                KeSetEvent(&Hw->DoneEvent, IO_NO_INCREMENT, FALSE);
-            }
-        }
-        return 0;
+        return 0; /* Enter Rust drain + phase 29 wait loop */
     }
     if (phase == 17) {
         Hw->CeIndex = runlist;
@@ -4516,7 +4528,15 @@ NTSTATUS GclHwMediaSubmit(_Inout_ GCL_HW_CTX *Hw, _In_ BOOLEAN IsEnc, _In_reads_
                 }
             }
         }
-        if (mediaMode == 2ULL && Hw->LibBuf.Cpu) {
+        if (mediaMode == 3ULL && Hw->LibBuf.Cpu) {
+            const u8 *msgQ = Hw->LibBuf.Cpu + (115U * GCL_PG);
+            u32 msgW = *(const volatile u32 *)(msgQ + 16U);
+            u32 msgR = *(const volatile u32 *)(msgQ + 32U);
+            OutDiag[0] = ((u64)msgW << 32) | (u64)msgR;
+            OutDiag[1] = ((u64)Hw->VmWords[47] << 32) | (u64)Hw->VmWords[46]; /* lastFn | asyncCnt */
+            OutDiag[2] = ((u64)Hw->VmWords[49] << 32) | (u64)Hw->VmWords[48]; /* lastXid | rcCnt */
+            OutDiag[3] = (u64)Hw->VmWords[50];                                /* lastChid */
+        } else if (mediaMode == 2ULL && Hw->LibBuf.Cpu) {
             const u8 *msgQ = Hw->LibBuf.Cpu + (115U * GCL_PG);
             u32 msgW = *(const volatile u32 *)(msgQ + 16U);
             u32 msgR = *(const volatile u32 *)(msgQ + 32U);

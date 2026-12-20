@@ -1446,7 +1446,23 @@ VOID Gcl6EvtIoDeviceControl(
                         rep[5] = ext->Hw.HwReady ? (ULONGLONG)(LONG)bst : ((ULONGLONG)ext->Hw.Rpc[2] | ((ULONGLONG)ext->Hw.Rpc[3] << 32));
                         rep[6] = ((ULONGLONG)ext->Hw.VmWords[33] | ((ULONGLONG)ext->Hw.VmWords[34] << 32));
                         rep[7] = ((ULONGLONG)(ext->Hw.GrBacked | (ext->Hw.GrFreed << 4) | (ext->Hw.GrEnabled << 8)) | ((ULONGLONG)ext->Hw.VmWords[37] << 32));
-                                        } else if (hdr[1] == GCL6_OP_MEDIA_PING) {
+                                                            } else if (hdr[1] == GCL6_OP_MEDIA_SUBMIT && req->put_ptr && req->put_bytes >= 4 && req->put_bytes <= 2048 && (req->put_bytes & 3U) == 0U) {
+                        ULONG words[512];
+                        ULONG wc = (ULONG)(req->put_bytes >> 2);
+                        ULONG mTag = 0U;
+                        __try {
+                            ProbeForRead((PVOID)(ULONG_PTR)req->put_ptr, req->put_bytes, 4);
+                            RtlCopyMemory(words, (PVOID)(ULONG_PTR)req->put_ptr, req->put_bytes);
+                            status = STATUS_SUCCESS;
+                        } __except (EXCEPTION_EXECUTE_HANDLER) {
+                            status = STATUS_ACCESS_VIOLATION;
+                        }
+                        if (NT_SUCCESS(status)) {
+                            status = GclHwMediaSubmit(&ext->Hw, hdr[2] != 0ULL, words, wc, &mTag);
+                            rep[2] = NT_SUCCESS(status) ? 1ULL : 0ULL;
+                            rep[3] = (ULONGLONG)mTag;
+                        }
+                    } else if (hdr[1] == GCL6_OP_MEDIA_PING) {
                         ULONG mTag = 0U, mDb = 0U;
                         status = GclHwMediaPing(&ext->Hw, hdr[2] != 0ULL, &mTag, &mDb);
                         rep[2] = NT_SUCCESS(status) ? 1ULL : 0ULL;

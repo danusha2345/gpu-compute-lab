@@ -4405,6 +4405,81 @@ NTSTATUS GclHwMediaPing(_Inout_ GCL_HW_CTX *Hw, _In_ BOOLEAN IsEnc, _Out_opt_ UL
     }
 }
 
+NTSTATUS GclHwMediaSubmit(_Inout_ GCL_HW_CTX *Hw, _In_ BOOLEAN IsEnc, _In_reads_(WordCount) const ULONG *Words, _In_ ULONG WordCount, _Out_opt_ ULONG *OutTag)
+{
+    BOOLEAN ready = IsEnc ? Hw->NvencReady : Hw->NvdecReady;
+    u32 *dbPtr = IsEnc ? &Hw->NvencDb : &Hw->NvdecDb;
+    u32 *putPtr = IsEnc ? &Hw->NvencPut : &Hw->NvdecPut;
+    u32 *tagPtr = IsEnc ? &Hw->NvencNextTag : &Hw->NvdecNextTag;
+    u64 *userdPtr = IsEnc ? &Hw->NvencUserdPa : &Hw->NvdecUserdPa;
+    GCL_DMA_BUF *ringBuf = IsEnc ? &Hw->NvencRingBuf : &Hw->NvdecRingBuf;
+    ULONG semOff = IsEnc ? 0x3e0U : 0x3c0U;
+    ULONG pushOff = IsEnc ? (21U * GCL_PG) : (20U * GCL_PG);
+    u64 vaPush = GCL_CTRL_VA_BASE + (IsEnc ? 229ULL : 228ULL) * GCL_PG;
+    u64 vaSem = GCL_CTRL_VA_BASE + 12ULL * GCL_PG + (u64)semOff;
+    volatile u32 *sem;
+    u64 *ring;
+    u32 *push;
+    u32 nw = 0U, tag, nextPut, sp;
+    u64 paUserd;
+    u32 selUserd, offUserd;
+
+    if (!Hw || !Hw->HwReady || !ready || !Words || WordCount == 0U || WordCount > 512U || !ringBuf->Cpu || !Hw->KernelSemBuf.Cpu || !Hw->KernelPushBuf.Cpu) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    /* Ensure doorbell is calibrated first using proven C56F host ping */
+    if ((*dbPtr & 0x80000000U) == 0U) {
+        NTSTATUS pst = GclHwMediaPing(Hw, IsEnc, NULL, NULL);
+        if (!NT_SUCCESS(pst)) return pst;
+    }
+    if (OutTag) *OutTag = 0U;
+    ExAcquireFastMutex(&Hw->SubmitLock);
+    paUserd = *userdPtr;
+    selUserd = (u32)((paUserd & ~(u64)(1048576ULL - 1ULL)) >> 16);
+    offUserd = GCL_APERTURE + (u32)(paUserd & (1048576ULL - 1ULL));
+    sem = (volatile u32 *)(Hw->KernelSemBuf.Cpu + semOff);
+    ring = (u64 *)ringBuf->Cpu;
+    push = (u32 *)(Hw->KernelPushBuf.Cpu + pushOff);
+    tag = ++(*tagPtr);
+    if (!tag) { tag = ++(*tagPtr); *sem = 0U; }
+    nextPut = *putPtr;
+
+    RtlCopyMemory(push, Words, (SIZE_T)WordCount * sizeof(ULONG));
+    nw = WordCount;
+    /* Append guaranteed host-coherent C56F_SEM_EXECUTE completion release */
+    push[nw++] = (1U << 29) | (5U << 16) | (0U << 13) | (0x05cU >> 2);
+    push[nw++] = (u32)(vaSem & 0xFFFFFFFFULL);
+    push[nw++] = (u32)((vaSem >> 32) & 0xFFULL);
+    push[nw++] = tag;
+    push[nw++] = 0U;
+    push[nw++] = 0x00100001U;
+
+    ring[nextPut] = vaPush | ((u64)nw << 42);
+    nextPut = (nextPut + 1U) % 512U;
+    if (Hw->TlbDirty) { GclTlbInvalidate(Hw); Hw->TlbDirty = FALSE; }
+    KeMemoryBarrier();
+    if (Hw->LastWindow != selUserd) {
+        MmioW32(Hw, GCL_WINDOW, selUserd);
+        Hw->LastWindow = selUserd;
+    }
+    MmioW32(Hw, offUserd + GCL_GP_PUT, nextPut);
+    _ReadWriteBarrier();
+    MmioW32(Hw, GCL_DOORBELL, *dbPtr & 0x7FFFFFFFU);
+    *putPtr = nextPut;
+
+    for (sp = 0U; sp < 100000U; sp++) {
+        if ((INT32)(*sem - tag) >= 0) {
+            if (OutTag) *OutTag = *sem;
+            ExReleaseFastMutex(&Hw->SubmitLock);
+            return STATUS_SUCCESS;
+        }
+        KeStallExecutionProcessor(5U);
+    }
+    if (OutTag) *OutTag = *sem;
+    ExReleaseFastMutex(&Hw->SubmitLock);
+    return STATUS_IO_TIMEOUT;
+}
+
 NTSTATUS GclHwSetTexEntry(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONG TicIdx,

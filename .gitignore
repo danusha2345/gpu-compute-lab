@@ -11,3 +11,5 @@
 /kernel/policy-raw.s
 /kernel/modules.order
 /kernel/Module.symvers
+win/gcl_kmdf/*.cubin
+win/gcl_kmdf/*.h264

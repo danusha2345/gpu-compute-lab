@@ -423,6 +423,144 @@ pub mod intel_xe_packets {
         ]
     }
 }
+
+/// Vendor-neutral hardware video codec identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoCodec {
+    H264,
+    Hevc,
+    Av1,
+    Vp9,
+    Vp8,
+}
+
+/// Official NVIDIA NVDEC (NVC5B0..NVCBB0) & NVENC (NVC7B7/NVC9B7) pushbuffer method builders.
+/// Accepts dynamic `class_id` discovered from GSP-RM/Boot0 - zero GPU-generation hardcodes.
+pub mod nvidia_media_packets {
+    use super::VideoCodec;
+
+    pub const SET_OBJECT: u32 = 0x0000;
+    pub const SET_APPLICATION_ID: u32 = 0x0200;
+    pub const SEMAPHORE_A: u32 = 0x0240;
+    pub const EXECUTE: u32 = 0x0300;
+    pub const NVDEC_SET_CONTROL_PARAMS: u32 = 0x0400;
+    pub const NVENC_SET_CONTROL_PARAMS: u32 = 0x0700;
+
+    #[inline]
+    pub const fn method_hdr(subch: u32, method_off: u32, count: u32) -> u32 {
+        (1u32 << 29) | ((count & 0x1fff) << 16) | ((subch & 7) << 13) | ((method_off >> 2) & 0xfff)
+    }
+
+    pub const fn nvdec_app_id(codec: VideoCodec) -> u32 {
+        match codec {
+            VideoCodec::H264 => 0x03,
+            VideoCodec::Vp8 => 0x05,
+            VideoCodec::Hevc => 0x07,
+            VideoCodec::Vp9 => 0x09,
+            VideoCodec::Av1 => 0x12, // AVD / AV1 unified decode ID on NVC7B0+
+        }
+    }
+
+    pub const fn nvdec_codec_type(codec: VideoCodec) -> u32 {
+        match codec {
+            VideoCodec::H264 => 0x03,
+            VideoCodec::Vp8 => 0x05,
+            VideoCodec::Hevc => 0x07,
+            VideoCodec::Vp9 => 0x09,
+            VideoCodec::Av1 => 0x0a,
+        }
+    }
+
+    pub const fn nvenc_app_id(codec: VideoCodec) -> u32 {
+        match codec {
+            VideoCodec::H264 => 0x01,
+            VideoCodec::Vp8 => 0x02,
+            VideoCodec::Hevc => 0x03,
+            VideoCodec::Vp9 => 0x04,
+            VideoCodec::Av1 => 0x07, // AV1 on Ada+ (NVC9B7+)
+        }
+    }
+
+    /// Encode SET_OBJECT + SET_APPLICATION_ID + SET_CONTROL_PARAMS for NVDEC/NVENC.
+    pub const fn setup_push(is_enc: bool, subch: u32, class_id: u32, codec: VideoCodec) -> [u32; 6] {
+        let app = if is_enc { nvenc_app_id(codec) } else { nvdec_app_id(codec) };
+        let ctrl_off = if is_enc { NVENC_SET_CONTROL_PARAMS } else { NVDEC_SET_CONTROL_PARAMS };
+        let ctrl_val = if is_enc { 0x03 } else { nvdec_codec_type(codec) };
+        [
+            method_hdr(subch, SET_OBJECT, 1),
+            class_id,
+            method_hdr(subch, SET_APPLICATION_ID, 1),
+            app,
+            method_hdr(subch, ctrl_off, 1),
+            ctrl_val,
+        ]
+    }
+
+    /// Encode EXECUTE(NOTIFY_ENABLE | AWAKEN_ENABLE) + host-coherent semaphore release words.
+    pub const fn execute_and_release(subch: u32, sem_va: u64, tag: u32) -> [u32; 6] {
+        [
+            method_hdr(subch, EXECUTE, 1),
+            0x0101, // NOTIFY_ENABLE (bit 0) | AWAKEN_ENABLE (bit 8)
+            method_hdr(subch, SEMAPHORE_A, 3),
+            ((sem_va >> 32) as u32) & 0xff,
+            sem_va as u32,
+            tag,
+        ]
+    }
+}
+
+/// AMD VCN (Video Core Next, RDNA2/3/4) unified ring IB packet builders.
+pub mod amd_vcn_packets {
+    use super::VideoCodec;
+
+    pub const VCN_CMD_SESSION_INFO: u32 = 0x0000_0001;
+    pub const VCN_CMD_DECODE_IB: u32 = 0x0000_0003;
+    pub const VCN_CMD_ENCODE_IB: u32 = 0x0000_0004;
+    pub const VCN_CMD_CODEC_H264: u32 = 0x00;
+    pub const VCN_CMD_CODEC_HEVC: u32 = 0x01;
+    pub const VCN_CMD_CODEC_AV1: u32 = 0x02;
+    pub const VCN_CMD_CODEC_VP9: u32 = 0x03;
+
+    pub const fn codec_id(codec: VideoCodec) -> u32 {
+        match codec {
+            VideoCodec::H264 => VCN_CMD_CODEC_H264,
+            VideoCodec::Hevc => VCN_CMD_CODEC_HEVC,
+            VideoCodec::Av1 => VCN_CMD_CODEC_AV1,
+            VideoCodec::Vp9 | VideoCodec::Vp8 => VCN_CMD_CODEC_VP9,
+        }
+    }
+
+    /// 6-dword AMD VCN unified queue command header (length, cmd_id, codec, session_va lo/hi, flags).
+    pub const fn unified_ib_cmd(is_enc: bool, codec: VideoCodec, session_va: u64, payload_bytes: u32) -> [u32; 6] {
+        [
+            payload_bytes,
+            if is_enc { VCN_CMD_ENCODE_IB } else { VCN_CMD_DECODE_IB },
+            codec_id(codec),
+            session_va as u32,
+            (session_va >> 32) as u32,
+            VCN_CMD_SESSION_INFO,
+        ]
+    }
+}
+
+/// Intel Xe VDBox (MFX / HCP / AVP) hardware media pipe mode headers.
+pub mod intel_vdbox_packets {
+    use super::VideoCodec;
+
+    pub const MFX_PIPE_MODE_SELECT: u32 = (0x3 << 29) | (0x3 << 27) | (0x0 << 24) | 3; // H.264/VP8 (5 dwords)
+    pub const HCP_PIPE_MODE_SELECT: u32 = (0x3 << 29) | (0x3 << 27) | (0x7 << 24) | 4; // HEVC/VP9 (6 dwords)
+    pub const AVP_PIPE_MODE_SELECT: u32 = (0x3 << 29) | (0x3 << 27) | (0x8 << 24) | 4; // AV1 (6 dwords)
+
+    pub const fn pipe_mode_select(is_enc: bool, codec: VideoCodec) -> [u32; 2] {
+        let hdr = match codec {
+            VideoCodec::H264 | VideoCodec::Vp8 => MFX_PIPE_MODE_SELECT,
+            VideoCodec::Hevc | VideoCodec::Vp9 => HCP_PIPE_MODE_SELECT,
+            VideoCodec::Av1 => AVP_PIPE_MODE_SELECT,
+        };
+        let mode = if is_enc { 1u32 } else { 0u32 };
+        [hdr, mode]
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,5 +667,29 @@ mod tests {
         assert_eq!(cp[1], 65535);
         assert_eq!(cp[4], 0x1000_0000);
         assert_eq!(cp[6], 0x2000_0000);
+    }
+
+    #[test]
+    fn universal_media_packets_nv_amd_intel_encode_cleanly() {
+        let nv = nvidia_media_packets::setup_push(false, 0, 0xc7b0, VideoCodec::Hevc);
+        assert_eq!(nv[1], 0xc7b0);
+        assert_eq!(nv[3], 0x07); // NVC7B0_SET_APPLICATION_ID_ID_HEVC
+        assert_eq!(nv[5], 0x07); // NVC7B0_SET_CONTROL_PARAMS_CODEC_TYPE_HEVC
+        let ex = nvidia_media_packets::execute_and_release(0, 0x80_0000_13c0, 7);
+        assert_eq!(ex[1], 0x0101); // NOTIFY | AWAKEN
+        assert_eq!(ex[5], 7);
+
+        let amd = amd_vcn_packets::unified_ib_cmd(true, VideoCodec::Av1, 0x2_0000_4000, 4096);
+        assert_eq!(amd[0], 4096);
+        assert_eq!(amd[1], amd_vcn_packets::VCN_CMD_ENCODE_IB);
+        assert_eq!(amd[2], amd_vcn_packets::VCN_CMD_CODEC_AV1);
+        assert_eq!(amd[4], 2);
+
+        let xe_h = intel_vdbox_packets::pipe_mode_select(false, VideoCodec::Hevc);
+        assert_eq!(xe_h[0], intel_vdbox_packets::HCP_PIPE_MODE_SELECT);
+        assert_eq!(xe_h[1], 0);
+        let xe_a = intel_vdbox_packets::pipe_mode_select(true, VideoCodec::Av1);
+        assert_eq!(xe_a[0], intel_vdbox_packets::AVP_PIPE_MODE_SELECT);
+        assert_eq!(xe_a[1], 1);
     }
 }

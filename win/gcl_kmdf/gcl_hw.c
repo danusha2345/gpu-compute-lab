@@ -4405,7 +4405,7 @@ NTSTATUS GclHwMediaPing(_Inout_ GCL_HW_CTX *Hw, _In_ BOOLEAN IsEnc, _Out_opt_ UL
     }
 }
 
-NTSTATUS GclHwMediaSubmit(_Inout_ GCL_HW_CTX *Hw, _In_ BOOLEAN IsEnc, _In_reads_(WordCount) const ULONG *Words, _In_ ULONG WordCount, _Out_opt_ ULONG *OutTag)
+NTSTATUS GclHwMediaSubmit(_Inout_ GCL_HW_CTX *Hw, _In_ BOOLEAN IsEnc, _In_reads_(WordCount) const ULONG *Words, _In_ ULONG WordCount, _Out_opt_ ULONG *OutTag, _Out_writes_opt_(4) ULONGLONG *OutDiag)
 {
     BOOLEAN ready = IsEnc ? Hw->NvencReady : Hw->NvdecReady;
     u32 *dbPtr = IsEnc ? &Hw->NvencDb : &Hw->NvdecDb;
@@ -4433,6 +4433,8 @@ NTSTATUS GclHwMediaSubmit(_Inout_ GCL_HW_CTX *Hw, _In_ BOOLEAN IsEnc, _In_reads_
         if (!NT_SUCCESS(pst)) return pst;
     }
     if (OutTag) *OutTag = 0U;
+    u64 mediaMode = OutDiag ? OutDiag[0] : 0ULL;
+    if (OutDiag) { OutDiag[0] = 0ULL; OutDiag[1] = 0ULL; OutDiag[2] = 0ULL; OutDiag[3] = 0ULL; }
     ExAcquireFastMutex(&Hw->SubmitLock);
     paUserd = *userdPtr;
     selUserd = (u32)((paUserd & ~(u64)(1048576ULL - 1ULL)) >> 16);
@@ -4452,7 +4454,7 @@ NTSTATUS GclHwMediaSubmit(_Inout_ GCL_HW_CTX *Hw, _In_ BOOLEAN IsEnc, _In_reads_
     push[nw++] = (u32)((vaSem >> 32) & 0xFFULL);
     push[nw++] = tag;
     push[nw++] = 0U;
-    push[nw++] = 0x00100001U;
+    push[nw++] = (mediaMode == 1ULL) ? 0x00000001U : 0x00100001U;
 
     ring[nextPut] = vaPush | ((u64)nw << 42);
     nextPut = (nextPut + 1U) % 512U;
@@ -4470,12 +4472,55 @@ NTSTATUS GclHwMediaSubmit(_Inout_ GCL_HW_CTX *Hw, _In_ BOOLEAN IsEnc, _In_reads_
     for (sp = 0U; sp < 100000U; sp++) {
         if ((INT32)(*sem - tag) >= 0) {
             if (OutTag) *OutTag = *sem;
+            if (OutDiag && mediaMode == 1ULL) {
+                u32 flcBase = IsEnc ? 0x1c8000U : 0x848000U;
+                KeStallExecutionProcessor(5000U);
+                OutDiag[0] = ((u64)MmioR32(Hw, offUserd + GCL_GP_GET) << 32) | (u64)MmioR32(Hw, offUserd + GCL_GP_PUT);
+                OutDiag[1] = ((u64)MmioR32(Hw, 0x000200U) << 32) | (u64)MmioR32(Hw, 0x000600U);
+                OutDiag[2] = ((u64)MmioR32(Hw, flcBase + 0x040U) << 32) | (u64)MmioR32(Hw, flcBase + 0x104U);
+                OutDiag[3] = ((u64)MmioR32(Hw, flcBase + 0x100U) << 32) | (u64)MmioR32(Hw, flcBase + 0x008U);
+            }
             ExReleaseFastMutex(&Hw->SubmitLock);
             return STATUS_SUCCESS;
         }
         KeStallExecutionProcessor(5U);
     }
     if (OutTag) *OutTag = *sem;
+    if (OutDiag) {
+        u32 gpGet = MmioR32(Hw, offUserd + GCL_GP_GET);
+        u32 gpPut = MmioR32(Hw, offUserd + GCL_GP_PUT);
+        u32 dPut  = MmioR32(Hw, offUserd + 0x40U);
+        u32 dGet  = MmioR32(Hw, offUserd + 0x44U);
+        u32 pfifo = MmioR32(Hw, 0x002100U);
+        u32 pbdma = 0U;
+        u32 pi;
+        u32 flcBase = IsEnc ? 0x1c8000U : 0x848000U;
+        u32 flcCpu = MmioR32(Hw, flcBase + 0x100U);
+        u32 flcMbox0 = MmioR32(Hw, flcBase + 0x040U);
+        u32 flcBootv = MmioR32(Hw, flcBase + 0x104U);
+        u32 pmcEn = MmioR32(Hw, 0x000200U);
+        u32 pmcDev = MmioR32(Hw, 0x000600U);
+        u32 decProbe = 0U;
+        (void)pi; (void)dPut; (void)dGet; (void)pfifo; (void)pbdma;
+        if (!IsEnc) {
+            static const u32 bases[6] = { 0x848000U, 0x84c000U, 0x838000U, 0x820000U, 0x1c0000U, 0x1c4000U };
+            u32 bi;
+            for (bi = 0U; bi < 6U; bi++) {
+                u32 v = MmioR32(Hw, bases[bi] + 0x100U);
+                if ((v & 0xffff0000U) != 0xbadf0000U) {
+                    decProbe = (bases[bi] & 0x00fff000U) | (v & 0x00000fffU);
+                    flcCpu = v;
+                    flcMbox0 = MmioR32(Hw, bases[bi] + 0x040U);
+                    flcBootv = MmioR32(Hw, bases[bi] + 0x104U);
+                    break;
+                }
+            }
+        }
+        OutDiag[0] = ((u64)gpGet << 32) | (u64)gpPut;
+        OutDiag[1] = ((u64)pmcEn << 32) | (u64)pmcDev;
+        OutDiag[2] = ((u64)flcMbox0 << 32) | (u64)flcBootv;
+        OutDiag[3] = ((u64)flcCpu << 32) | (u64)decProbe;
+    }
     ExReleaseFastMutex(&Hw->SubmitLock);
     return STATUS_IO_TIMEOUT;
 }

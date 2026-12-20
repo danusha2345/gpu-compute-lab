@@ -1458,9 +1458,15 @@ VOID Gcl6EvtIoDeviceControl(
                             status = STATUS_ACCESS_VIOLATION;
                         }
                         if (NT_SUCCESS(status)) {
-                            status = GclHwMediaSubmit(&ext->Hw, hdr[2] != 0ULL, words, wc, &mTag);
+                            ULONGLONG mDiag[4] = { hdr[3], 0ULL, 0ULL, 0ULL };
+                            status = GclHwMediaSubmit(&ext->Hw, hdr[2] != 0ULL, words, wc, &mTag, mDiag);
                             rep[2] = NT_SUCCESS(status) ? 1ULL : 0ULL;
-                            rep[3] = (ULONGLONG)mTag;
+                            rep[3] = ((ULONGLONG)(ULONG)status << 32) | (ULONGLONG)mTag;
+                            rep[4] = mDiag[0];
+                            rep[5] = mDiag[1];
+                            rep[6] = mDiag[2];
+                            rep[7] = mDiag[3];
+                            if (status == STATUS_IO_TIMEOUT) status = STATUS_SUCCESS;
                         }
                     } else if (hdr[1] == GCL6_OP_MEDIA_PING) {
                         ULONG mTag = 0U, mDb = 0U;

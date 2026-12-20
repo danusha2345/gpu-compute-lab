@@ -439,6 +439,8 @@ pub enum VideoCodec {
 pub mod nvidia_media_packets {
     use super::VideoCodec;
 
+    /// Default free subchannel for NVDEC/NVENC on NVC56F+ (slots 0..4 are fixed 3D/GR/I2M/2D/CE).
+    pub const MEDIA_SUBCH: u32 = 5;
     pub const SET_OBJECT: u32 = 0x0000;
     pub const SET_APPLICATION_ID: u32 = 0x0200;
     pub const SEMAPHORE_A: u32 = 0x0240;
@@ -671,7 +673,8 @@ mod tests {
 
     #[test]
     fn universal_media_packets_nv_amd_intel_encode_cleanly() {
-        let nv = nvidia_media_packets::setup_push(false, 0, 0xc7b0, VideoCodec::Hevc);
+        let nv = nvidia_media_packets::setup_push(false, nvidia_media_packets::MEDIA_SUBCH, 0xc7b0, VideoCodec::Hevc);
+        assert_eq!((nv[0] >> 13) & 7, nvidia_media_packets::MEDIA_SUBCH);
         assert_eq!(nv[1], 0xc7b0);
         assert_eq!(nv[3], 0x07); // NVC7B0_SET_APPLICATION_ID_ID_HEVC
         assert_eq!(nv[5], 0x07); // NVC7B0_SET_CONTROL_PARAMS_CODEC_TYPE_HEVC

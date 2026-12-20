@@ -215,8 +215,10 @@ VOID Gcl6EvtFileCleanup(_In_ WDFFILEOBJECT FileObject)
         if (!b->Used || b->Owner != FileObject) continue;
         if (b->IsVram && !b->IsVmm) {
             WdfSpinLockAcquire(ext->HwLock);
-            if (ext->VramPoolOff >= b->Len) ext->VramPoolOff -= b->Len;
-            else ext->VramPoolOff = 0ULL;
+            if (!b->IsGpuVram) {
+                if (ext->VramPoolOff >= b->Len) ext->VramPoolOff -= b->Len;
+                else ext->VramPoolOff = 0ULL;
+            }
             WdfSpinLockRelease(ext->HwLock);
         }
         if (b->IsPeerBar1) {
@@ -277,6 +279,17 @@ VOID Gcl6EvtFileCleanup(_In_ WDFFILEOBJECT FileObject)
         if (!vp->Used || vp->Owner != FileObject) continue;
         GclHwVmmFreePhys(&ext->Hw, vp->PhysPa, vp->Pages);
         RtlZeroMemory(vp, sizeof(*vp));
+    }
+    {
+        BOOLEAN anyUsed = FALSE;
+        WdfSpinLockAcquire(ext->HwLock);
+        for (i = 0; i < GCL6_MAX_BUFS; i++) {
+            if (ext->Bufs[i].Used) { anyUsed = TRUE; break; }
+        }
+        WdfSpinLockRelease(ext->HwLock);
+        if (!anyUsed) {
+            GclHwReleaseLocalMem(&ext->Hw);
+        }
     }
     for (i = 0; i < GCL_MAX_GRAPHS; i++) {
         if (ext->GraphOwners[i] == FileObject) {
@@ -775,33 +788,36 @@ VOID Gcl6EvtIoDeviceControl(
                             if (pas) ExFreePoolWithTag(pas, 'pAlG');
                         }
 
-                        WdfSpinLockAcquire(ext->HwLock);
-                        for (i = 0; i < GCL6_MAX_BUFS; i++) {
-                            ULONGLONG totalVram = ext->Hw.VramBytes ? ext->Hw.VramBytes : ext->VramBytes;
-                            if (!ext->Bufs[i].Used && ext->VramPoolOff + alen <= totalVram) {
-                                ext->Bufs[i].Used = TRUE;
-                                ext->Bufs[i].IsVram = TRUE;
-                                ext->Bufs[i].Owner = WdfRequestGetFileObject(Request);
-                                ext->Bufs[i].Off = ext->VramPoolOff;
-                                ext->Bufs[i].Va = gpuVa ? gpuVa : (GCL6_VRAM_POOL_VA + ext->VramPoolOff);
-                                ext->Bufs[i].Len = alen;
-                                ext->Bufs[i].Chunks = chunks;
-                                ext->Bufs[i].ChunkCpu = chunkCpu;
-                                ext->Bufs[i].ChunkCount = chunkCount;
-                                ext->Bufs[i].MappedInGpu = mapped;
-                                ext->Bufs[i].IsGpuVram = isGpuVram;
-                                ext->Bufs[i].VramPa = vramPa;
-                                ext->Bufs[i].VramPages = vramPages;
-                                ext->VramPoolOff += alen;
-                                chunks = NULL;
-                                chunkCpu = NULL;
-                                rep[2] = (ULONGLONG)(i + 1);
-                                rep[3] = ext->Bufs[i].Va;
-                                rep[4] = vramPa;
-                                break;
+                        if (!ext->Hw.HwReady || isGpuVram || chunkCount > 0) {
+                            WdfSpinLockAcquire(ext->HwLock);
+                            for (i = 0; i < GCL6_MAX_BUFS; i++) {
+                                ULONGLONG totalVram = ext->Hw.VramBytes ? ext->Hw.VramBytes : ext->VramBytes;
+                                BOOLEAN fits = isGpuVram ? TRUE : (ext->VramPoolOff + alen <= totalVram);
+                                if (!ext->Bufs[i].Used && fits) {
+                                    ext->Bufs[i].Used = TRUE;
+                                    ext->Bufs[i].IsVram = TRUE;
+                                    ext->Bufs[i].Owner = WdfRequestGetFileObject(Request);
+                                    ext->Bufs[i].Off = isGpuVram ? 0ULL : ext->VramPoolOff;
+                                    ext->Bufs[i].Va = gpuVa ? gpuVa : (GCL6_VRAM_POOL_VA + ext->VramPoolOff);
+                                    ext->Bufs[i].Len = alen;
+                                    ext->Bufs[i].Chunks = chunks;
+                                    ext->Bufs[i].ChunkCpu = chunkCpu;
+                                    ext->Bufs[i].ChunkCount = chunkCount;
+                                    ext->Bufs[i].MappedInGpu = mapped;
+                                    ext->Bufs[i].IsGpuVram = isGpuVram;
+                                    ext->Bufs[i].VramPa = vramPa;
+                                    ext->Bufs[i].VramPages = vramPages;
+                                    if (!isGpuVram) ext->VramPoolOff += alen;
+                                    chunks = NULL;
+                                    chunkCpu = NULL;
+                                    rep[2] = (ULONGLONG)(i + 1);
+                                    rep[3] = ext->Bufs[i].Va;
+                                    rep[4] = vramPa;
+                                    break;
+                                }
                             }
+                            WdfSpinLockRelease(ext->HwLock);
                         }
-                        WdfSpinLockRelease(ext->HwLock);
                         if (chunks) {
                             ULONG c;
                             for (c = 0; c < chunkCount; c++) if (chunks[c]) WdfObjectDelete(chunks[c]);
@@ -856,7 +872,7 @@ VOID Gcl6EvtIoDeviceControl(
                                 ext->Bufs[hdr[2] - 1].IpcSlot = 0U;
                                 ext->Bufs[hdr[2] - 1].IsIpcImport = FALSE;
                             }
-                            if (ext->VramPoolOff >= oldLen) ext->VramPoolOff -= oldLen;
+                            if (!wasGpuVram) { if (ext->VramPoolOff >= oldLen) ext->VramPoolOff -= oldLen; else ext->VramPoolOff = 0ULL; }
                             ext->Bufs[hdr[2] - 1].Chunks = NULL;
                             ext->Bufs[hdr[2] - 1].ChunkCpu = NULL;
                             ext->Bufs[hdr[2] - 1].ChunkCount = 0;

@@ -504,6 +504,29 @@ static __inline u32 GclCalcSmemTargetCfgEx(_In_ u32 Boot0, _In_ u32 SmemAligned,
     return GclSmemCfgForBytes(wantBytes);
 }
 
+static NTSTATUS GclHwAllocVramTop(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG SizeBytes,
+    _Out_ ULONGLONG *GpuVaOut,
+    _Out_ ULONGLONG *PhysBaseOut,
+    _Out_ ULONG *PageCountOut);
+
+VOID GclHwReleaseLocalMem(_Inout_ GCL_HW_CTX *Hw)
+{
+    if (!Hw || !Hw->HwReady || Hw->LocalMemVa == 0ULL || Hw->LocalMemPages == 0U) return;
+    if (Hw->PendingTag) (void)GclHwWaitPending(Hw);
+    GclHwFreeVram(Hw, Hw->LocalMemVa, Hw->LocalMemPhys, Hw->LocalMemPages);
+    Hw->LocalMemVa = 0ULL;
+    Hw->LocalMemPhys = 0ULL;
+    Hw->LocalMemPages = 0U;
+    Hw->LocalMemPerTpc = 0ULL;
+    Hw->LocalMemPerThread = 0U;
+    Hw->PushInit = FALSE;
+    Hw->Qmd0Init = FALSE;
+    Hw->LastGraphHandle = 0U;
+    GclPublishUmState(Hw);
+}
+
 static NTSTATUS GclHwEnsureLocalMem(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG MaxLmemBytes)
 {
     ULONG perThread;
@@ -550,7 +573,7 @@ static NTSTATUS GclHwEnsureLocalMem(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG MaxLmemBy
         newVa = 0ULL;
         newPhys = 0ULL;
         newPages = 0U;
-        st = GclHwAllocVram(Hw, totalBytes, &newVa, &newPhys, &newPages);
+        st = GclHwAllocVramTop(Hw, totalBytes, &newVa, &newPhys, &newPages);
         if (NT_SUCCESS(st)) break;
     }
     if (!NT_SUCCESS(st)) {
@@ -2272,6 +2295,63 @@ NTSTATUS GclHwAllocVram(
                 break;
             }
         }
+        ExReleaseFastMutex(&Hw->SubmitLock);
+        return st;
+    }
+    *PhysBaseOut = startPage * GCL_PG;
+    *PageCountOut = (ULONG)needPages;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS GclHwAllocVramTop(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG SizeBytes,
+    _Out_ ULONGLONG *GpuVaOut,
+    _Out_ ULONGLONG *PhysBaseOut,
+    _Out_ ULONG *PageCountOut)
+{
+    ULONGLONG needPages = (SizeBytes + GCL_PG - 1ULL) / GCL_PG;
+    ULONGLONG startPage = 0, bestStart = 0;
+    ULONG i, bestIdx = GCL_MAX_VRAM_SPANS;
+    NTSTATUS st;
+
+    if (!Hw->HwReady || !Hw->VramReady || !Hw->StagingVa || needPages == 0 || needPages > GCL_BIG_MAX_PAGES) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    ExAcquireFastMutex(&Hw->SubmitLock);
+    for (i = 0; i < GCL_MAX_VRAM_SPANS; i++) {
+        ULONGLONG sStart, sEnd, cand;
+        if (!Hw->VramSpans[i].Used || Hw->VramSpans[i].CountPages < needPages) continue;
+        sStart = Hw->VramSpans[i].StartPage;
+        sEnd = sStart + Hw->VramSpans[i].CountPages;
+        cand = (sEnd - needPages) & ~511ULL;
+        if (cand >= sStart && (sEnd - cand) >= needPages && (bestIdx >= GCL_MAX_VRAM_SPANS || cand > bestStart)) {
+            bestStart = cand;
+            bestIdx = i;
+        }
+    }
+    if (bestIdx >= GCL_MAX_VRAM_SPANS) {
+        ExReleaseFastMutex(&Hw->SubmitLock);
+        return GclHwAllocVram(Hw, SizeBytes, GpuVaOut, PhysBaseOut, PageCountOut);
+    }
+    {
+        ULONGLONG sStart = Hw->VramSpans[bestIdx].StartPage;
+        ULONGLONG sEnd = sStart + Hw->VramSpans[bestIdx].CountPages;
+        ULONGLONG tail = sEnd - (bestStart + needPages);
+        startPage = bestStart;
+        Hw->VramSpans[bestIdx].CountPages = bestStart - sStart;
+        if (Hw->VramSpans[bestIdx].CountPages == 0ULL) Hw->VramSpans[bestIdx].Used = FALSE;
+        if (tail > 0ULL) {
+            GclReturnSpanCoalesced(Hw->VramSpans, GCL_MAX_VRAM_SPANS, bestStart + needPages, tail);
+        }
+    }
+    ExReleaseFastMutex(&Hw->SubmitLock);
+
+    st = GclHwMapBigVram(Hw, startPage * GCL_PG, (ULONG)needPages, GpuVaOut);
+    if (!NT_SUCCESS(st)) {
+        ExAcquireFastMutex(&Hw->SubmitLock);
+        GclReturnSpanCoalesced(Hw->VramSpans, GCL_MAX_VRAM_SPANS, startPage, needPages);
         ExReleaseFastMutex(&Hw->SubmitLock);
         return st;
     }

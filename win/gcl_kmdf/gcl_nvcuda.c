@@ -1074,6 +1074,10 @@ DLLEXPORT CUresult cuInit(unsigned int Flags) {
                     NLOG("[nvcuda] dev=%d zero-syscall UM doorbell ready rl=%u\n", g_ndevs, dc->um.runlist);
                 }
             }
+            if (!dc->dev_cs_init) {
+                InitializeCriticalSection(&dc->dev_cs);
+                dc->dev_cs_init = 1;
+            }
             g_ndevs++;
         }
         g_inited = 1;
@@ -2998,6 +3002,25 @@ DLLEXPORT CUresult cuLaunchKernel(
     NLOG("[nvcuda] cuLaunchKernel(%s, dev=%d, %u,%u,%u, %u,%u,%u) queued=%u\n",
          fn->name, ldev, gx, gy, gz, bx, by, bz, dc->nbatch);
     {
+        static int g_kprof = -1;
+        if (g_kprof < 0) g_kprof = getenv("GCL6_KPROF") ? 1 : 0;
+        if (g_kprof) {
+            LARGE_INTEGER f0, t0, t1;
+            QueryPerformanceFrequency(&f0);
+            QueryPerformanceCounter(&t0);
+            CUresult kr = flush_dev_batch(ldev);
+            if (kr == CUDA_SUCCESS) kr = sync_dev_hw(ldev);
+            QueryPerformanceCounter(&t1);
+            double ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)f0.QuadPart;
+            if (ms >= 2.0 || kr != CUDA_SUCCESS) {
+                fprintf(stderr, "[kprof] %.2f ms rc=%d %s g=(%u,%u,%u) b=(%u,%u,%u) smem=%u+%u regs=%u lmem=%u bar=%u\n",
+                        ms, (int)kr, fn->name, gx, gy, gz, bx, by, bz, fn->shmem, sharedMemBytes, fn->regs, fn->lmem, fn->barriers);
+                fflush(stderr);
+            }
+            return kr;
+        }
+    }
+    {
         static uint32_t g_cap = 0;
         if (!g_cap) {
             const char *ev = getenv("GCL6_BATCH_CAP");
@@ -3389,7 +3412,7 @@ static int et_misc_s2(uint64_t a0, uint64_t a1, uint64_t a2) {
                 (unsigned long long)a0, (unsigned long long)a1, (unsigned long long)a2);
         fflush(stderr);
     }
-    if (a0 && !a1) {
+    if (a0 > 0x10000ULL && !a1) {
         *(uint64_t *)(uintptr_t)a0 = 0;
         return CUDA_ERROR_NOT_FOUND;
     }
@@ -5080,7 +5103,21 @@ DLLEXPORT CUresult cuStreamGetPriority(CUstream hStream, int *priority) {
     if (priority) *priority = gcl_is_stream(hStream) ? ((const gcl_drv_stream *)hStream)->priority : 0;
     return CUDA_SUCCESS;
 }
-DLLEXPORT CUresult cuStreamGetCtx(CUstream hStream, CUcontext *pctx) { (void)hStream; return cuCtxGetCurrent(pctx); }
+DLLEXPORT CUresult cuStreamGetCtx(CUstream hStream, CUcontext *pctx) {
+    if (gcl_is_stream(hStream)) {
+        int d = ((const gcl_drv_stream *)hStream)->dev;
+        if (pctx && d >= 0 && d < g_ndevs) {
+            void *ec = get_et_primary_ctx(d);
+            *pctx = ec ? (CUcontext)ec : (CUcontext)&g_devs[d].ctx_marker;
+            return CUDA_SUCCESS;
+        }
+    }
+    return cuCtxGetCurrent(pctx);
+}
+DLLEXPORT CUresult cuStreamGetCtx_v2(CUstream hStream, CUcontext *pctx, void **pgctx) {
+    if (pgctx) *pgctx = NULL;
+    return cuStreamGetCtx(hStream, pctx);
+}
 DLLEXPORT CUresult cuStreamGetId(CUstream hStream, unsigned long long *streamId) {
     if (streamId) *streamId = gcl_is_stream(hStream) ? ((const gcl_drv_stream *)hStream)->id : (unsigned long long)(uintptr_t)hStream;
     return CUDA_SUCCESS;
@@ -5923,10 +5960,28 @@ DLLEXPORT CUresult cuTensorMapReplaceAddress(void *tm, void *ga) {
     (void)tm;(void)ga;
     return CUDA_ERROR_NOT_SUPPORTED;
 }
-/* CUDA 12.4-13.x Green Contexts (honest NOT_SUPPORTED so runtimes fall back cleanly to normal streams) */
-DLLEXPORT CUresult cuDeviceGetDevResource(CUdevice dev, void *res, int type) { (void)dev;(void)res;(void)type; return CUDA_ERROR_NOT_SUPPORTED; }
-DLLEXPORT CUresult cuCtxGetDevResource(CUcontext ctx, void *res, int type) { (void)ctx;(void)res;(void)type; return CUDA_ERROR_NOT_SUPPORTED; }
-DLLEXPORT CUresult cuGreenCtxGetDevResource(void *gctx, void *res, int type) { (void)gctx;(void)res;(void)type; return CUDA_ERROR_NOT_SUPPORTED; }
+/* CUDA 12.4-13.x Green Contexts & Device Resources (universal SM resource query for cuBLAS 13.x+) */
+static CUresult gcl_fill_dev_resource(int dev, void *res, int type) {
+    if (!res || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
+    if (type == 1 /* CU_DEV_RESOURCE_TYPE_SM */) {
+        uint8_t *p = (uint8_t *)res;
+        memset(p, 0, 120);
+        *(uint32_t *)(p + 0) = 1U; /* CU_DEV_RESOURCE_TYPE_SM */
+        /* CUdevResource_st: type(4) + _internal_padding[92] -> CUdevSmResource at offset 96 */
+        uint32_t sm = (g_devs[dev].sm_count > 0) ? (uint32_t)g_devs[dev].sm_count : 16U;
+        *(uint32_t *)(p + 96)  = sm; /* smCount */
+        *(uint32_t *)(p + 100) = 2U; /* minSmPartitionSize */
+        *(uint32_t *)(p + 104) = 2U; /* smCoscheduledAlignment */
+        *(uint32_t *)(p + 108) = 0U; /* flags */
+        *(uint32_t *)(p + 112) = 0U; /* localityDomainId */
+        return CUDA_SUCCESS;
+    }
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+DLLEXPORT CUresult cuDeviceGetDevResource(CUdevice dev, void *res, int type) { return gcl_fill_dev_resource(dev, res, type); }
+DLLEXPORT CUresult cuCtxGetDevResource(CUcontext ctx, void *res, int type) { return gcl_fill_dev_resource(ctx_to_dev(ctx), res, type); }
+DLLEXPORT CUresult cuGreenCtxGetDevResource(void *gctx, void *res, int type) { (void)gctx; return gcl_fill_dev_resource(g_cur_dev, res, type); }
+DLLEXPORT CUresult cuGreenCtxGetId(void *gctx, unsigned long long *id) { (void)gctx; if (id) *id = 0ULL; return CUDA_SUCCESS; }
 DLLEXPORT CUresult cuDevSmResourceSplitByCount(void *out, unsigned int *nb, const void *in, void *rem, unsigned int flags, unsigned int minCnt) { (void)out;(void)nb;(void)in;(void)rem;(void)flags;(void)minCnt; return CUDA_ERROR_NOT_SUPPORTED; }
 DLLEXPORT CUresult cuDevResourceGenerateDesc(void *phDesc, void *res, unsigned int nb) { (void)phDesc;(void)res;(void)nb; return CUDA_ERROR_NOT_SUPPORTED; }
 DLLEXPORT CUresult cuGreenCtxCreate(void **phCtx, void *desc, CUdevice dev, unsigned int flags) { (void)phCtx;(void)desc;(void)dev;(void)flags; return CUDA_ERROR_NOT_SUPPORTED; }
@@ -5936,12 +5991,17 @@ DLLEXPORT CUresult cuGreenCtxWaitEvent(void *hCtx, CUevent hEvent) { (void)hCtx;
 DLLEXPORT CUresult cuGreenCtxStreamCreate(CUstream *phStream, void *gctx, unsigned int flags, int priority) { (void)phStream;(void)gctx;(void)flags;(void)priority; return CUDA_ERROR_NOT_SUPPORTED; }
 DLLEXPORT CUresult cuCtxFromGreenCtx(CUcontext *pCtx, void *hCtx) {
     (void)hCtx;
-    if (!pCtx || !g_ndevs) return CUDA_ERROR_INVALID_VALUE;
-    *pCtx = &g_devs[g_cur_dev].ctx_marker;
+    return cuCtxGetCurrent(pCtx);
+}
+DLLEXPORT CUresult cuStreamGetGreenCtx(CUstream hStream, void **phCtx) {
+    (void)hStream;
+    if (phCtx) *phCtx = NULL;
     return CUDA_SUCCESS;
 }
-DLLEXPORT CUresult cuStreamGetGreenCtx(CUstream hStream, void **phCtx) { (void)hStream; if (phCtx) *phCtx = NULL; return CUDA_ERROR_NOT_SUPPORTED; }
-DLLEXPORT CUresult cuStreamGetDevResource(CUstream hStream, void *res, int type) { (void)hStream;(void)res;(void)type; return CUDA_ERROR_NOT_SUPPORTED; }
+DLLEXPORT CUresult cuStreamGetDevResource(CUstream hStream, void *res, int type) {
+    int d = gcl_is_stream(hStream) ? ((const gcl_drv_stream *)hStream)->dev : g_cur_dev;
+    return gcl_fill_dev_resource(d, res, type);
+}
 DLLEXPORT CUresult cuMemPrefetchAsync(CUdeviceptr devPtr, size_t count, CUdevice dstDevice, CUstream hStream) {
     (void)devPtr; (void)count; (void)dstDevice; (void)hStream;
     return CUDA_SUCCESS;
@@ -7381,6 +7441,8 @@ static const struct gcl_sym g_syms[] = {
     { "cuStreamGetFlags", (void *)cuStreamGetFlags },
     { "cuStreamGetPriority", (void *)cuStreamGetPriority },
     { "cuStreamGetCtx", (void *)cuStreamGetCtx },
+    { "cuStreamGetCtx_v2", (void *)cuStreamGetCtx_v2 },
+    { "cuGreenCtxGetId", (void *)cuGreenCtxGetId },
     { "cuStreamGetId", (void *)cuStreamGetId },
     { "cuStreamGetAttribute", (void *)cuStreamGetAttribute },
     { "cuStreamSetAttribute", (void *)cuStreamSetAttribute },
@@ -7736,8 +7798,12 @@ static const struct gcl_sym g_syms[] = {
 };
 
 DLLEXPORT CUresult cuGetProcAddress(const char *symbol, void **pfn, int cudaVersion, uint64_t flags) {
-    (void)cudaVersion; (void)flags;
+    (void)flags;
     if (!symbol || !pfn) return CUDA_ERROR_INVALID_VALUE;
+    if (cudaVersion >= 12050 && strcmp(symbol, "cuStreamGetCtx") == 0) {
+        *pfn = (void *)cuStreamGetCtx_v2;
+        return CUDA_SUCCESS;
+    }
     if (nlog_enabled() && g_after_glob) {
         fprintf(stderr, "[after] cuGetProcAddress(%s)\n", symbol);
         fflush(stderr);

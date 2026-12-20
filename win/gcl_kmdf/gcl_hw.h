@@ -452,6 +452,7 @@ NTSTATUS GclHwAllocVram(
     _Out_ ULONGLONG *GpuVaOut,
     _Out_ ULONGLONG *PhysBaseOut,
     _Out_ ULONG *PageCountOut);
+VOID GclHwReleaseLocalMem(_Inout_ GCL_HW_CTX *Hw);
 VOID GclHwFreeVram(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG GpuVa,

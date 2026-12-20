@@ -46,4 +46,25 @@ EXPORTS
     nvmlDeviceGetTotalEnergyConsumption
     nvmlDeviceGetUtilizationRates
     nvmlSystemGetDriverVersion
+    nvmlSystemGetCudaDriverVersion
     nvmlSystemGetCudaDriverVersion_v2
+    nvmlDeviceGetTopologyCommonAncestor
+    nvmlDeviceGetP2PStatus
+    nvmlDeviceGetFieldValues
+    nvmlDeviceGetTotalEccErrors
+    nvmlDeviceGetRemappedRows
+    nvmlDeviceGetGpcClkMinMaxVfOffset
+    nvmlDeviceGetMemClkMinMaxVfOffset
+    nvmlDeviceSetPersistenceMode
+    nvmlDeviceResetGpuLockedClocks
+    nvmlDeviceResetMemoryLockedClocks
+    nvmlDeviceSetGpuLockedClocks
+    nvmlDeviceSetMemoryLockedClocks
+    nvmlDeviceSetPowerManagementLimit
+    nvmlDeviceSetFanControlPolicy
+    nvmlDeviceSetFanSpeed_v2
+    nvmlDeviceSetDefaultFanSpeed_v2
+    nvmlDeviceSetGpcClkVfOffset
+    nvmlDeviceSetMemClkVfOffset
+    nvmlDeviceSetClockOffsets
+    nvmlInternalGetExportTable

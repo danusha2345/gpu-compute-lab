@@ -277,9 +277,26 @@ impl<const HOST: bool> Endpoint<HOST> {
             if !(firmware && pkt.function >= 0x1000 && !matches!(pkt.function, INIT_DONE | RUN_SEQUENCE | LINE_INTR)) {
                 break;
             }
-            let ch = pkt.payload.get(4..8).and_then(|b| b.first_chunk::<4>()).map_or(0, |c| u32::from_le_bytes(*c));
-            let xid = pkt.payload.get(8..12).and_then(|b| b.first_chunk::<4>()).map_or(0, |c| u32::from_le_bytes(*c));
+            let rd = |off: usize| -> u32 {
+                pkt.payload.get(off..off + 4).and_then(|b| b.first_chunk::<4>()).map_or(0, |c| u32::from_le_bytes(*c))
+            };
+            let ch = rd(4);
+            let xid = rd(8);
             on_ev(pkt.function, ch, xid);
+            if pkt.function == 0x1004 {
+                on_ev(0xF000, rd(0), rd(12));
+                on_ev(0xF001, rd(16), rd(20));
+            } else if pkt.function == 0x1005 {
+                on_ev(0xF002, rd(0), rd(4));
+                on_ev(0xF003, rd(8), rd(12));
+                on_ev(0xF004, rd(16), rd(20));
+                on_ev(0xF005, rd(24), rd(28));
+            } else if pkt.function == 0x1006 {
+                on_ev(0xF002, rd(0), rd(4));
+                on_ev(0xF003, rd(8), rd(12));
+                on_ev(0xF004, rd(16), rd(20));
+                on_ev(0xF005, rd(24), rd(28));
+            }
             self.tail = (self.tail + pages) % SLOTS;
             self.rx_seq = self.rx_seq.wrapping_add(1);
             io.publish(Self::OWN + READ, self.tail as u32);

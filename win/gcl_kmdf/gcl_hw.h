@@ -73,7 +73,8 @@
 #define GCL_CB2_EXT_VA  (GCL_CTRL_EXT_VA_BASE + 0x400000ULL)
 #define GCL_CB3_EXT_VA  (GCL_CTRL_EXT_VA_BASE + 0x410000ULL)
 #define GCL_CB4_EXT_VA  (GCL_CTRL_EXT_VA_BASE + 0x420000ULL)
-#define GCL_COPY_EXT_VA (GCL_CTRL_EXT_VA_BASE + 0x430000ULL) /* 64 KiB permanent VRAM slot for g_GclCopyU4Sass */
+#define GCL_COPY_EXT_VA (GCL_CTRL_EXT_VA_BASE + 0x430000ULL) /* 64 KiB permanent VRAM slot for g_GclCopyU4Sass + g_GclCopy2DSass */
+#define GCL_COPY2D_EXT_VA (GCL_COPY_EXT_VA + 0x8000ULL)
 #define GCL_TEX_POOL_PAGES 16U
 #define GCL_TEX_POOL_VA (GCL_CTRL_EXT_VA_BASE + 0x440000ULL) /* 64 KiB: 1024 TIC (32 KiB) + 256 TSC (8 KiB) */
 #define GCL_TIC_VA      (GCL_TEX_POOL_VA)
@@ -82,10 +83,10 @@
 #define GCL_CODE_ARENA_CHUNK_BYTES (2U * 1024U * 1024U) /* 2 MiB per chunk = 32 MiB total */
 #define GCL_CODE_ARENA_VA_BASE (GCL_CTRL_EXT_VA_BASE + 0x600000ULL) /* PDE0[3..18] */
 #define GCL_CODE_ARENA_STAGE_VA (GCL_CTRL_EXT_VA_BASE + 0x2600000ULL) /* PDE0[19] sysmem staging -> VRAM copy */
-#define GCL_GRAPH_ARENA_CHUNKS 16U
-#define GCL_GRAPH_ARENA_BYTES (GCL_GRAPH_ARENA_CHUNKS * 2U * 1024U * 1024U) /* 32 MiB VRAM prebuilt QMD+CB0 */
-#define GCL_GRAPH_ARENA_VA_BASE (GCL_CTRL_EXT_VA_BASE + 0x2800000ULL) /* PDE0[20..35] */
-#define GCL_MAX_GRAPHS 128U
+#define GCL_GRAPH_ARENA_CHUNKS 32U
+#define GCL_GRAPH_ARENA_BYTES (GCL_GRAPH_ARENA_CHUNKS * 2U * 1024U * 1024U) /* 64 MiB VRAM prebuilt QMD+CB0 */
+#define GCL_GRAPH_ARENA_VA_BASE (GCL_CTRL_EXT_VA_BASE + 0x2800000ULL) /* PDE0[20..51] */
+#define GCL_MAX_GRAPHS 1024U
 #define GCL_MAX_VA_SPANS 8192U
 #define GCL_MAX_VRAM_SPANS 8192U
 
@@ -145,6 +146,7 @@ typedef struct _GCL_PREBUILT_GRAPH {
     ULONGLONG DagSemVa;
     ULONG PushWords;
     ULONG *PushCpu;
+    ULONG LmemPatchOff;
     ULONG TailQmd[64];
 } GCL_PREBUILT_GRAPH;
 
@@ -273,6 +275,10 @@ typedef struct _GCL_HW_CTX {
     UINT32 SeqOp;
     UINT32 SeqAddr;
     UINT32 SeqDiag[4];
+    UINT32 HangDiag[16];
+    UINT32 HangMmu[24];
+    ULONGLONG HangRing[3];
+    UINT32 HangPush[8];
     ULONGLONG SeqT0;
     ULONGLONG SeqT1;
     BOOLEAN Launched;
@@ -321,7 +327,7 @@ typedef struct _GCL_HW_CTX {
     ULONGLONG         NvencUserdPa;
     BOOLEAN Ce2Disabled;
     ULONG Ce2Runlist;
-    ULONG Ce2EngineIdx; ULONG Ce2Chid; ULONG Ce2Doorbell; ULONG ComputeClass;
+    ULONG Ce2EngineIdx; ULONG Ce2Chid; ULONG Ce2Doorbell; ULONG ComputeClass; ULONG CopyClass;
     ULONGLONG Ce2UserdPa;
     UINT32 Ce2Put;
     UINT32 Ce2NextTag;
@@ -407,7 +413,7 @@ NTSTATUS GclHwMapPages(
     _In_reads_(PageCount) const ULONGLONG *PagePas,
     _In_ ULONG PageCount,
     _Out_ ULONGLONG *GpuVaOut);
-VOID GclHwUnmapPages(
+NTSTATUS GclHwUnmapPages(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG GpuVa,
     _In_ ULONG PageCount);
@@ -418,10 +424,11 @@ NTSTATUS GclHwMapBigSys(
     _In_ ULONG TotalPages,
     _In_ BOOLEAN Cached,
     _Out_ ULONGLONG *GpuVaOut);
-VOID GclHwUnmapBigSys(
+NTSTATUS GclHwUnmapBigSys(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG GpuVa,
     _In_ ULONG PageCount);
+VOID GclHwPublishUmState(_Inout_ GCL_HW_CTX *Hw);
 ULONGLONG GclHwQueryFreeVram(_Inout_ GCL_HW_CTX *Hw);
 NTSTATUS GclHwCopyD2D(
     _Inout_ GCL_HW_CTX *Hw,
@@ -430,6 +437,28 @@ NTSTATUS GclHwCopyD2D(
     _In_ ULONGLONG Bytes);
 NTSTATUS GclHwCeCopyAsync(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG SrcVa, _In_ ULONGLONG DstVa, _In_ ULONGLONG Bytes, _Out_opt_ ULONG *OutTag);
 
+typedef struct _GCL6_D2D_ITEM {
+    ULONGLONG SrcVa;
+    ULONGLONG DstVa;
+    ULONG Len;
+    ULONG Pad;
+} GCL6_D2D_ITEM;
+NTSTATUS GclHwCeCopyBatch(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_reads_(Count) const GCL6_D2D_ITEM *Items,
+    _In_ ULONG Count);
+typedef struct _GCL6_D2D_2D {
+    ULONGLONG SrcVa;
+    ULONGLONG DstVa;
+    ULONG SrcPitch;
+    ULONG DstPitch;
+    ULONG WidthInBytes;
+    ULONG Height;
+} GCL6_D2D_2D;
+NTSTATUS GclHwCeCopy2D(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ const GCL6_D2D_2D *Desc,
+    _In_ BOOLEAN Async);
 NTSTATUS GclHwCopyD2DEx(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG SrcVa,
@@ -520,6 +549,7 @@ NTSTATUS GclHwSetConstBuf(
     _In_ ULONG Bytes);
 NTSTATUS GclHwEnsureCopyCode(_Inout_ GCL_HW_CTX *Hw);
 ULONG GclHwCopyRegs(VOID);
+ULONG GclHwCopy2DRegs(VOID);
 NTSTATUS GclHwSetTexEntry(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG TicIdx, _In_ ULONG TscIdx, _In_reads_bytes_(32) const VOID *Tic, _In_reads_bytes_(32) const VOID *Tsc);
 NTSTATUS GclHwWaitPending(_Inout_ GCL_HW_CTX *Hw);
 BOOLEAN GclHwIsPending(_Inout_ GCL_HW_CTX *Hw);

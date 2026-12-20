@@ -125,24 +125,29 @@ static void rebind_all_modules(const char *dll_name, HMODULE repl) {
 
 static HMODULE WINAPI hook_LLEW(LPCWSTR name, HANDLE h, DWORD f);
 static HMODULE load_redir(HMODULE *slot, const wchar_t *path) {
-    int loaded_now = 0;
-    if (!*slot && path && path[0]) {
+    HMODULE cur = (HMODULE)InterlockedCompareExchangePointer((PVOID volatile *)slot, NULL, NULL);
+    if (!cur && path && path[0]) {
+        HMODULE loaded = NULL;
         g_in_hook = 1;
         if (g_cs_ready) EnterCriticalSection(&g_hook_cs);
-        if (!*slot) {
-            restore_12(g_p_llew, g_orig_llew);
-            *slot = ((fn_LLEW)g_p_llew)(path, NULL, 0);
-            patch_12(g_p_llew, hook_LLEW, NULL);
-            loaded_now = (*slot != NULL);
+        restore_12(g_p_llew, g_orig_llew);
+        loaded = ((fn_LLEW)g_p_llew)(path, NULL, 0);
+        if (loaded) {
+            HMODULE pinned = NULL;
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                               (LPCWSTR)loaded, &pinned);
         }
+        patch_12(g_p_llew, hook_LLEW, NULL);
         if (g_cs_ready) LeaveCriticalSection(&g_hook_cs);
         g_in_hook = 0;
+        if (loaded) {
+            if (slot == &g_gcl_nvcuda) rebind_all_modules("nvcuda.dll", loaded);
+            else if (slot == &g_gcl_nvml) rebind_all_modules("nvml.dll", loaded);
+            HMODULE prev = (HMODULE)InterlockedCompareExchangePointer((PVOID volatile *)slot, loaded, NULL);
+            cur = prev ? prev : loaded;
+        }
     }
-    if (loaded_now) {
-        if (slot == &g_gcl_nvcuda) rebind_all_modules("nvcuda.dll", *slot);
-        else if (slot == &g_gcl_nvml) rebind_all_modules("nvml.dll", *slot);
-    }
-    return *slot;
+    return cur ? cur : (HMODULE)InterlockedCompareExchangePointer((PVOID volatile *)slot, NULL, NULL);
 }
 
 static HMODULE WINAPI hook_LLEW(LPCWSTR name, HANDLE h, DWORD f) {
@@ -197,6 +202,10 @@ static HMODULE WINAPI hook_LLEA(LPCSTR name, HANDLE h, DWORD f) {
     patch_12(g_p_llea, hook_LLEA, NULL);
     if (g_cs_ready) LeaveCriticalSection(&g_hook_cs);
     g_in_hook = 0;
+    if (r && !(f & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE))) {
+        if (g_gcl_nvcuda) rebind_iat(r, "nvcuda.dll", g_gcl_nvcuda);
+        if (g_gcl_nvml)   rebind_iat(r, "nvml.dll",   g_gcl_nvml);
+    }
     if (!r && getenv("GCL6_REDIR_LOG")) {
         DWORD e = GetLastError();
         fprintf(stderr, "[redir] LLEA FAIL name='%s' f=0x%lx gle=%lu\n", name ? name : "(null)", (unsigned long)f, (unsigned long)e);
@@ -207,21 +216,90 @@ static HMODULE WINAPI hook_LLEA(LPCSTR name, HANDLE h, DWORD f) {
 }
 
 typedef BOOL (WINAPI *fn_CPW)(LPCWSTR, LPWSTR, LPSECURITY_ATTRIBUTES, LPSECURITY_ATTRIBUTES, BOOL, DWORD, LPVOID, LPCWSTR, LPSTARTUPINFOW, LPPROCESS_INFORMATION);
+typedef BOOL (WINAPI *fn_CPA)(LPCSTR, LPSTR, LPSECURITY_ATTRIBUTES, LPSECURITY_ATTRIBUTES, BOOL, DWORD, LPVOID, LPCSTR, LPSTARTUPINFOA, LPPROCESS_INFORMATION);
 static uint8_t g_orig_cpw[12];
+static uint8_t g_orig_cpa[12];
 static void *g_p_cpw = NULL;
-static void inject_dll_w(HANDLE hProc, const wchar_t *path) {
+static void *g_p_cpa = NULL;
+static void inject_dll_w(HANDLE hProc, HANDLE hThread, const wchar_t *path) {
     if (!path || !path[0]) return;
+    int rlog = getenv("GCL6_REDIR_LOG") ? 1 : 0;
+    BOOL isWow64 = FALSE;
+    if (IsWow64Process(hProc, &isWow64) && isWow64) {
+        if (rlog) { fprintf(stderr, "[redir] inject skip WOW64 child\n"); fflush(stderr); }
+        return;
+    }
     size_t dbytes = (wcslen(path) + 1) * sizeof(wchar_t);
     void *rem = VirtualAllocEx(hProc, NULL, dbytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (rem && WriteProcessMemory(hProc, rem, path, dbytes, NULL)) {
-        LPTHREAD_START_ROUTINE ll = (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleA("kernel32.dll"), "LoadLibraryW");
-        HANDLE th = CreateRemoteThread(hProc, NULL, 0, ll, rem, 0, NULL);
-        if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
+    if (!rem) {
+        if (rlog) {
+            DWORD e = GetLastError();
+            fprintf(stderr, "[redir] inject VirtualAllocEx fail gle=%lu\n", (unsigned long)e);
+            fflush(stderr);
+        }
+        return;
+    }
+    if (!WriteProcessMemory(hProc, rem, path, dbytes, NULL)) {
+        if (rlog) {
+            DWORD e = GetLastError();
+            fprintf(stderr, "[redir] inject WriteProcessMemory fail gle=%lu\n", (unsigned long)e);
+            fflush(stderr);
+        }
+        VirtualFreeEx(hProc, rem, 0, MEM_RELEASE);
+        return;
+    }
+    LPTHREAD_START_ROUTINE ll = (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleA("kernel32.dll"), "LoadLibraryW");
+    if (!ll) {
+        VirtualFreeEx(hProc, rem, 0, MEM_RELEASE);
+        return;
+    }
+    /* Primary thread was created with CREATE_SUSPENDED: QueueUserAPC runs LoadLibraryW
+     * cleanly during LdrInitializeThunk->NtTestAlert after loader init completes. */
+    if (hThread && QueueUserAPC((PAPCFUNC)ll, hThread, (ULONG_PTR)rem)) {
+        if (rlog) {
+            fprintf(stderr, "[redir] inject QueueUserAPC ok '%ls'\n", path);
+            fflush(stderr);
+        }
+        return;
+    }
+    DWORD apc_gle = GetLastError();
+    if (rlog) {
+        fprintf(stderr, "[redir] inject QueueUserAPC fail gle=%lu, falling back to CreateRemoteThread\n",
+                (unsigned long)apc_gle);
+        fflush(stderr);
+    }
+    HANDLE th = CreateRemoteThread(hProc, NULL, 0, ll, rem, 0, NULL);
+    if (th) {
+        SetLastError(0);
+        DWORD wr = WaitForSingleObject(th, 5000);
+        DWORD ec = 0;
+        if (wr == WAIT_OBJECT_0) {
+            GetExitCodeThread(th, &ec);
+            VirtualFreeEx(hProc, rem, 0, MEM_RELEASE);
+        } else if (rlog) {
+            DWORD we = (wr == WAIT_FAILED) ? GetLastError() : 0;
+            fprintf(stderr, "[redir] inject WaitForSingleObject=%lu gle=%lu (skipping VirtualFreeEx)\n",
+                    (unsigned long)wr, (unsigned long)we);
+            fflush(stderr);
+        }
+        if (rlog) {
+            fprintf(stderr, "[redir] inject '%ls' wr=%lu mod_lo=0x%lx\n",
+                    path, (unsigned long)wr, (unsigned long)ec);
+            fflush(stderr);
+        }
+        CloseHandle(th);
+    } else {
+        if (rlog) {
+            DWORD e = GetLastError();
+            fprintf(stderr, "[redir] inject CreateRemoteThread fail gle=%lu\n", (unsigned long)e);
+            fflush(stderr);
+        }
+        VirtualFreeEx(hProc, rem, 0, MEM_RELEASE);
     }
 }
-static void inject_redir(HANDLE hProc) {
+static void inject_redir(HANDLE hProc, HANDLE hThread) {
     /* Inject gcl_redirect.dll into child process so hooks + IAT rebinding cover static & dynamic imports */
-    inject_dll_w(hProc, g_self_path);
+    inject_dll_w(hProc, hThread, g_self_path);
 }
 static BOOL WINAPI hook_CPW(LPCWSTR app, LPWSTR cmd, LPSECURITY_ATTRIBUTES pa, LPSECURITY_ATTRIBUTES ta,
                             BOOL inh, DWORD flags, LPVOID env, LPCWSTR cwd, LPSTARTUPINFOW si, LPPROCESS_INFORMATION pi) {
@@ -229,11 +307,45 @@ static BOOL WINAPI hook_CPW(LPCWSTR app, LPWSTR cmd, LPSECURITY_ATTRIBUTES pa, L
     if (g_cs_ready) EnterCriticalSection(&g_hook_cs);
     restore_12(g_p_cpw, g_orig_cpw);
     BOOL ok = ((fn_CPW)g_p_cpw)(app, cmd, pa, ta, inh, flags | CREATE_SUSPENDED, env, cwd, si, pi);
+    DWORD gle = ok ? 0 : GetLastError();
     patch_12(g_p_cpw, hook_CPW, NULL);
     if (g_cs_ready) LeaveCriticalSection(&g_hook_cs);
+    if (getenv("GCL6_REDIR_LOG")) {
+        fprintf(stderr, "[redir] CPW ok=%d pid=%lu flags=0x%lx gle=%lu app='%ls' cmd='%ls'\n",
+                (int)ok, (unsigned long)((ok && pi) ? pi->dwProcessId : 0),
+                (unsigned long)flags, (unsigned long)gle,
+                app ? app : L"(null)", cmd ? cmd : L"(null)");
+        fflush(stderr);
+    }
     if (ok && pi && pi->hProcess) {
-        inject_redir(pi->hProcess);
+        inject_redir(pi->hProcess, pi->hThread);
         if (!orig_susp && pi->hThread) ResumeThread(pi->hThread);
+    } else if (!ok) {
+        SetLastError(gle);
+    }
+    return ok;
+}
+static BOOL WINAPI hook_CPA(LPCSTR app, LPSTR cmd, LPSECURITY_ATTRIBUTES pa, LPSECURITY_ATTRIBUTES ta,
+                            BOOL inh, DWORD flags, LPVOID env, LPCSTR cwd, LPSTARTUPINFOA si, LPPROCESS_INFORMATION pi) {
+    int orig_susp = (flags & CREATE_SUSPENDED) != 0;
+    if (g_cs_ready) EnterCriticalSection(&g_hook_cs);
+    restore_12(g_p_cpa, g_orig_cpa);
+    BOOL ok = ((fn_CPA)g_p_cpa)(app, cmd, pa, ta, inh, flags | CREATE_SUSPENDED, env, cwd, si, pi);
+    DWORD gle = ok ? 0 : GetLastError();
+    patch_12(g_p_cpa, hook_CPA, NULL);
+    if (g_cs_ready) LeaveCriticalSection(&g_hook_cs);
+    if (getenv("GCL6_REDIR_LOG")) {
+        fprintf(stderr, "[redir] CPA ok=%d pid=%lu flags=0x%lx gle=%lu app='%s' cmd='%s'\n",
+                (int)ok, (unsigned long)((ok && pi) ? pi->dwProcessId : 0),
+                (unsigned long)flags, (unsigned long)gle,
+                app ? app : "(null)", cmd ? cmd : "(null)");
+        fflush(stderr);
+    }
+    if (ok && pi && pi->hProcess) {
+        inject_redir(pi->hProcess, pi->hThread);
+        if (!orig_susp && pi->hThread) ResumeThread(pi->hThread);
+    } else if (!ok) {
+        SetLastError(gle);
     }
     return ok;
 }
@@ -272,14 +384,24 @@ static LONG CALLBACK gcl_veh(PEXCEPTION_POINTERS ep) {
 }
 
 static FARPROC WINAPI hook_GPA(HMODULE hm, LPCSTR name) {
+    if (g_in_gpa) {
+        return ((fn_GPA)g_p_gpa)(hm, name);
+    }
     g_in_gpa = 1;
+    if (g_cs_ready) EnterCriticalSection(&g_hook_cs);
     restore_12(g_p_gpa, g_orig_gpa);
     FARPROC r = ((fn_GPA)g_p_gpa)(hm, name);
     patch_12(g_p_gpa, hook_GPA, NULL);
+    if (g_cs_ready) LeaveCriticalSection(&g_hook_cs);
     g_in_gpa = 0;
-    if (hm && hm == g_gcl_nvcuda && ((uintptr_t)name > 0x10000ULL)) {
-        fprintf(stderr, "[redir] GPA nvcuda!%s -> %p\n", name, r);
-        fflush(stderr);
+    if (hm && ((uintptr_t)name > 0x10000ULL)) {
+        if (hm == g_gcl_nvcuda) {
+            fprintf(stderr, "[redir] GPA nvcuda!%s -> %p%s\n", name, r, r ? "" : " MISS");
+            fflush(stderr);
+        } else if (hm == g_gcl_nvml) {
+            fprintf(stderr, "[redir] GPA nvml!%s -> %p%s\n", name, r, r ? "" : " MISS");
+            fflush(stderr);
+        }
     }
     return r;
 }
@@ -297,10 +419,12 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
         g_p_llew = (void *)GetProcAddress(kb, "LoadLibraryExW");
         g_p_llea = (void *)GetProcAddress(kb, "LoadLibraryExA");
         g_p_cpw  = (void *)GetProcAddress(kb, "CreateProcessW");
+        g_p_cpa  = (void *)GetProcAddress(kb, "CreateProcessA");
         if (log) g_p_gpa = (void *)GetProcAddress(kb, "GetProcAddress");
         if (g_p_llew) patch_12(g_p_llew, hook_LLEW, g_orig_llew);
         if (g_p_llea) patch_12(g_p_llea, hook_LLEA, g_orig_llea);
         if (g_p_cpw)  patch_12(g_p_cpw,  hook_CPW,  g_orig_cpw);
+        if (g_p_cpa)  patch_12(g_p_cpa,  hook_CPA,  g_orig_cpa);
         if (log && g_p_gpa) patch_12(g_p_gpa, hook_GPA, g_orig_gpa);
     }
     return TRUE;

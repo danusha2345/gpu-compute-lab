@@ -52,6 +52,7 @@ typedef int (*pfn_cuDevicePrimaryCtxRetain)(void **, int);
 typedef int (*pfn_cuCtxSetCurrent)(void *);
 typedef int (*pfn_cuCtxGetCurrent)(void **);
 typedef int (*pfn_gclQueryTelemetry)(int, uint64_t[6]);
+typedef int (*pfn_gclQueryPciIds)(int, uint32_t *, uint32_t *);
 
 static int g_inited = 0;
 static pfn_cuInit f_init;
@@ -66,6 +67,13 @@ static pfn_cuDevicePrimaryCtxRetain f_retain;
 static pfn_cuCtxSetCurrent f_setctx;
 static pfn_cuCtxGetCurrent f_getctx;
 static pfn_gclQueryTelemetry f_telem;
+static pfn_gclQueryPciIds f_pciids;
+
+static int nvml_log_on(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("GCL6_NVCUDA_LOG") ? 1 : 0;
+    return v;
+}
 
 static void ensure_cu_loaded(void) {
     if (f_init) return;
@@ -84,7 +92,17 @@ static void ensure_cu_loaded(void) {
     f_setctx = (pfn_cuCtxSetCurrent)GetProcAddress(h, "cuCtxSetCurrent");
     f_getctx = (pfn_cuCtxGetCurrent)GetProcAddress(h, "cuCtxGetCurrent");
     f_telem  = (pfn_gclQueryTelemetry)GetProcAddress(h, "gclQueryTelemetry");
+    f_pciids = (pfn_gclQueryPciIds)GetProcAddress(h, "gclQueryPciIds");
 }
+
+static nvmlReturn_t nvml_inv(const char *fn, unsigned long long a, unsigned long long b) {
+    if (nvml_log_on()) {
+        fprintf(stderr, "[nvml] INVALID_ARG in %s (a=0x%llx b=0x%llx)\n", fn, a, b);
+        fflush(stderr);
+    }
+    return NVML_ERROR_INVALID_ARGUMENT;
+}
+#define RET_INV(a,b) return nvml_inv(__FUNCTION__, (unsigned long long)(uintptr_t)(a), (unsigned long long)(uintptr_t)(b))
 
 static int dev_from_handle(nvmlDevice_t d) {
     uintptr_t v = (uintptr_t)d;
@@ -123,10 +141,10 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *count) {
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetCount(unsigned int *count) { return nvmlDeviceGetCount_v2(count); }
 
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetHandleByIndex_v2(unsigned int idx, nvmlDevice_t *dev) {
-    if (!dev) return NVML_ERROR_INVALID_ARGUMENT;
+    if (!dev) RET_INV(idx, 0);
     unsigned int c = 0;
     nvmlDeviceGetCount_v2(&c);
-    if (idx >= c) return NVML_ERROR_INVALID_ARGUMENT;
+    if (idx >= c) RET_INV(idx, c);
     *dev = (nvmlDevice_t)(uintptr_t)(idx + 1);
     return NVML_SUCCESS;
 }
@@ -136,23 +154,37 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetHandleByIndex(unsigned int idx, 
 
 static int parse_bdf_tail(const char *s, unsigned int *dom, unsigned int *bus, unsigned int *devfn_d, unsigned int *devfn_f) {
     if (!s) return -1;
+    while (*s == ' ' || *s == '\t') s++;
     unsigned int d = 0, b = 0, dv = 0, fn = 0;
     if (sscanf(s, "%x:%x:%x.%x", &d, &b, &dv, &fn) == 4) {
         *dom = d; *bus = b; *devfn_d = dv; *devfn_f = fn; return 0;
     }
+    if (sscanf(s, "%x:%x:%x", &d, &b, &dv) == 3) {
+        *dom = d; *bus = b; *devfn_d = dv; *devfn_f = 0; return 0;
+    }
     if (sscanf(s, "%x:%x.%x", &b, &dv, &fn) == 3) {
         *dom = 0; *bus = b; *devfn_d = dv; *devfn_f = fn; return 0;
+    }
+    if (sscanf(s, "%x:%x", &b, &dv) == 2) {
+        *dom = 0; *bus = b; *devfn_d = dv; *devfn_f = 0; return 0;
     }
     return -1;
 }
 
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetHandleByPciBusId_v2(const char *pciBusId, nvmlDevice_t *dev) {
-    if (!pciBusId || !dev) return NVML_ERROR_INVALID_ARGUMENT;
+    if (!pciBusId || !dev) RET_INV(pciBusId, dev);
+    if (nvml_log_on()) {
+        fprintf(stderr, "[nvml] getHandleByPciBusId('%s')\n", pciBusId);
+        fflush(stderr);
+    }
     ensure_cu_loaded();
     unsigned int c = 0;
     nvmlDeviceGetCount_v2(&c);
     unsigned int td = 0, tb = 0, tv = 0, tf = 0;
-    if (parse_bdf_tail(pciBusId, &td, &tb, &tv, &tf) != 0) return NVML_ERROR_INVALID_ARGUMENT;
+    if (parse_bdf_tail(pciBusId, &td, &tb, &tv, &tf) != 0) {
+        if (nvml_log_on()) { fprintf(stderr, "[nvml] parse_bdf_tail FAIL '%s'\n", pciBusId); fflush(stderr); }
+        RET_INV(pciBusId, 0);
+    }
     for (unsigned int i = 0; i < c; i++) {
         char buf[64] = {0};
         if (f_pci && f_pci(buf, sizeof(buf), (int)i) == 0) {
@@ -236,7 +268,7 @@ __declspec(dllexport) nvmlReturn_t nvmlSystemGetProcessName(unsigned int pid, ch
 
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetName(nvmlDevice_t dev, char *name, unsigned int len) {
     int idx = dev_from_handle(dev);
-    if (idx < 0 || !name || !len) return NVML_ERROR_INVALID_ARGUMENT;
+    if (idx < 0 || !name || !len) RET_INV(idx, len);
     ensure_cu_loaded();
     if (f_name && f_name(name, (int)len, idx) == 0) return NVML_SUCCESS;
     return NVML_ERROR_UNINITIALIZED;
@@ -244,7 +276,7 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetName(nvmlDevice_t dev, char *nam
 
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetUUID(nvmlDevice_t dev, char *uuid, unsigned int len) {
     int idx = dev_from_handle(dev);
-    if (idx < 0 || !uuid || len < 41) return NVML_ERROR_INVALID_ARGUMENT;
+    if (idx < 0 || !uuid || len < 41) RET_INV(idx, len);
     ensure_cu_loaded();
     uint8_t u[16] = {0};
     if (f_uuid) f_uuid(u, idx);
@@ -255,7 +287,7 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetUUID(nvmlDevice_t dev, char *uui
 
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetPciInfo_v3(nvmlDevice_t dev, nvmlPciInfo_t *pci) {
     int idx = dev_from_handle(dev);
-    if (idx < 0 || !pci) return NVML_ERROR_INVALID_ARGUMENT;
+    if (idx < 0 || !pci) RET_INV(idx, pci);
     memset(pci, 0, sizeof(*pci));
     ensure_cu_loaded();
     char buf[64] = {0};
@@ -266,12 +298,23 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetPciInfo_v3(nvmlDevice_t dev, nvm
         snprintf(pci->busIdLegacy, sizeof(pci->busIdLegacy), "%04X:%02X:%02X.%X", d, b, dv, fn);
         snprintf(pci->busId, sizeof(pci->busId), "%08X:%02X:%02X.%X", d, b, dv, fn);
     }
+    if (f_pciids) {
+        uint32_t did = 0, sub = 0;
+        if (f_pciids(idx, &did, &sub) == 0) {
+            pci->pciDeviceId = did;
+            pci->pciSubSystemId = sub;
+        }
+    }
+    if (nvml_log_on()) {
+        fprintf(stderr, "[nvml] getPciInfo(%d) busId='%s' did=0x%08x\n", idx, pci->busId, pci->pciDeviceId);
+        fflush(stderr);
+    }
     return NVML_SUCCESS;
 }
 
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetCudaComputeCapability(nvmlDevice_t dev, int *major, int *minor) {
     int idx = dev_from_handle(dev);
-    if (idx < 0 || !major || !minor) return NVML_ERROR_INVALID_ARGUMENT;
+    if (idx < 0 || !major || !minor) RET_INV(idx, major);
     ensure_cu_loaded();
     if (f_attr) { f_attr(major, 75, idx); f_attr(minor, 76, idx); return NVML_SUCCESS; }
     *major = 8; *minor = 6;
@@ -342,7 +385,7 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetUtilizationRates(nvmlDevice_t de
 }
 __declspec(dllexport) nvmlReturn_t nvmlSystemGetDriverVersion(char *ver, unsigned int len) {
     if (!ver || !len) return NVML_ERROR_INVALID_ARGUMENT;
-    snprintf(ver, len, "590.00-gcl6");
+    snprintf(ver, len, "590.00");
     return NVML_SUCCESS;
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetClockInfo(nvmlDevice_t dev, int type, unsigned int *clockMHz) {
@@ -441,11 +484,167 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetTotalEnergyConsumption(nvmlDevic
     int idx = dev_from_handle(dev);
     if (idx < 0 || !energy) return NVML_ERROR_INVALID_ARGUMENT;
     *energy = 0ULL;
-    return 3 /* NVML_ERROR_NOT_SUPPORTED */;
+    return NVML_SUCCESS;
 }
 __declspec(dllexport) nvmlReturn_t nvmlSystemGetCudaDriverVersion_v2(int *ver) {
     if (!ver) return NVML_ERROR_INVALID_ARGUMENT;
     *ver = 13050;
+    return NVML_SUCCESS;
+}
+__declspec(dllexport) nvmlReturn_t nvmlSystemGetCudaDriverVersion(int *ver) {
+    return nvmlSystemGetCudaDriverVersion_v2(ver);
+}
+
+typedef struct {
+    unsigned int fieldId;
+    unsigned int scopeId;
+    long long timestamp;
+    int valueType;
+    nvmlReturn_t nvmlReturn;
+    unsigned long long value;
+} nvmlFieldValue_t;
+
+__declspec(dllexport) nvmlReturn_t nvmlDeviceGetFieldValues(nvmlDevice_t dev, int valuesCount, nvmlFieldValue_t *values) {
+    int idx = dev_from_handle(dev);
+    if (idx < 0 || valuesCount < 0 || (valuesCount > 0 && !values)) RET_INV(idx, valuesCount);
+    for (int i = 0; i < valuesCount; i++) {
+        values[i].timestamp = 0;
+        values[i].valueType = 1; /* NVML_VALUE_TYPE_UNSIGNED_INT */
+        values[i].value = 0ULL;
+        values[i].nvmlReturn = NVML_ERROR_NOT_SUPPORTED;
+    }
+    return NVML_SUCCESS;
+}
+__declspec(dllexport) nvmlReturn_t nvmlDeviceGetTotalEccErrors(nvmlDevice_t dev, int errorType, int counterType, unsigned long long *eccCount) {
+    (void)errorType; (void)counterType;
+    int idx = dev_from_handle(dev);
+    if (idx < 0 || !eccCount) return NVML_ERROR_INVALID_ARGUMENT;
+    *eccCount = 0ULL;
+    return NVML_SUCCESS;
+}
+__declspec(dllexport) nvmlReturn_t nvmlDeviceGetRemappedRows(nvmlDevice_t dev, unsigned int *corrRows, unsigned int *uncRows, unsigned int *isPending, unsigned int *failureOccurred) {
+    int idx = dev_from_handle(dev);
+    if (idx < 0) return NVML_ERROR_INVALID_ARGUMENT;
+    if (corrRows) *corrRows = 0U;
+    if (uncRows) *uncRows = 0U;
+    if (isPending) *isPending = 0U;
+    if (failureOccurred) *failureOccurred = 0U;
+    return NVML_SUCCESS;
+}
+__declspec(dllexport) nvmlReturn_t nvmlDeviceGetGpcClkMinMaxVfOffset(nvmlDevice_t dev, int *minOffset, int *maxOffset) {
+    int idx = dev_from_handle(dev);
+    if (idx < 0 || !minOffset || !maxOffset) return NVML_ERROR_INVALID_ARGUMENT;
+    *minOffset = 0; *maxOffset = 0;
+    return NVML_SUCCESS;
+}
+__declspec(dllexport) nvmlReturn_t nvmlDeviceGetMemClkMinMaxVfOffset(nvmlDevice_t dev, int *minOffset, int *maxOffset) {
+    int idx = dev_from_handle(dev);
+    if (idx < 0 || !minOffset || !maxOffset) return NVML_ERROR_INVALID_ARGUMENT;
+    *minOffset = 0; *maxOffset = 0;
+    return NVML_SUCCESS;
+}
+__declspec(dllexport) nvmlReturn_t nvmlDeviceSetPersistenceMode(nvmlDevice_t dev, int mode) {
+    (void)mode;
+    return dev_from_handle(dev) < 0 ? NVML_ERROR_INVALID_ARGUMENT : NVML_SUCCESS;
+}
+__declspec(dllexport) nvmlReturn_t nvmlDeviceResetGpuLockedClocks(nvmlDevice_t dev) {
+    return dev_from_handle(dev) < 0 ? NVML_ERROR_INVALID_ARGUMENT : NVML_SUCCESS;
+}
+__declspec(dllexport) nvmlReturn_t nvmlDeviceResetMemoryLockedClocks(nvmlDevice_t dev) {
+    return dev_from_handle(dev) < 0 ? NVML_ERROR_INVALID_ARGUMENT : NVML_SUCCESS;
+}
+__declspec(dllexport) nvmlReturn_t nvmlDeviceSetGpuLockedClocks(nvmlDevice_t dev, unsigned int minGpuClockMHz, unsigned int maxGpuClockMHz) {
+    (void)minGpuClockMHz; (void)maxGpuClockMHz;
+    return dev_from_handle(dev) < 0 ? NVML_ERROR_INVALID_ARGUMENT : NVML_ERROR_NOT_SUPPORTED;
+}
+__declspec(dllexport) nvmlReturn_t nvmlDeviceSetMemoryLockedClocks(nvmlDevice_t dev, unsigned int minMemClockMHz, unsigned int maxMemClockMHz) {
+    (void)minMemClockMHz; (void)maxMemClockMHz;
+    return dev_from_handle(dev) < 0 ? NVML_ERROR_INVALID_ARGUMENT : NVML_ERROR_NOT_SUPPORTED;
+}
+__declspec(dllexport) nvmlReturn_t nvmlDeviceSetPowerManagementLimit(nvmlDevice_t dev, unsigned int limit) {
+    (void)limit;
+    return dev_from_handle(dev) < 0 ? NVML_ERROR_INVALID_ARGUMENT : NVML_ERROR_NOT_SUPPORTED;
+}
+__declspec(dllexport) nvmlReturn_t nvmlDeviceSetFanControlPolicy(nvmlDevice_t dev, unsigned int fan, unsigned int policy) {
+    (void)fan; (void)policy;
+    return dev_from_handle(dev) < 0 ? NVML_ERROR_INVALID_ARGUMENT : NVML_ERROR_NOT_SUPPORTED;
+}
+__declspec(dllexport) nvmlReturn_t nvmlDeviceSetFanSpeed_v2(nvmlDevice_t dev, unsigned int fan, unsigned int speed) {
+    (void)fan; (void)speed;
+    return dev_from_handle(dev) < 0 ? NVML_ERROR_INVALID_ARGUMENT : NVML_ERROR_NOT_SUPPORTED;
+}
+__declspec(dllexport) nvmlReturn_t nvmlDeviceSetDefaultFanSpeed_v2(nvmlDevice_t dev, unsigned int fan) {
+    (void)fan;
+    return dev_from_handle(dev) < 0 ? NVML_ERROR_INVALID_ARGUMENT : NVML_SUCCESS;
+}
+__declspec(dllexport) nvmlReturn_t nvmlDeviceSetGpcClkVfOffset(nvmlDevice_t dev, int offset) {
+    (void)offset;
+    return dev_from_handle(dev) < 0 ? NVML_ERROR_INVALID_ARGUMENT : NVML_ERROR_NOT_SUPPORTED;
+}
+__declspec(dllexport) nvmlReturn_t nvmlDeviceSetMemClkVfOffset(nvmlDevice_t dev, int offset) {
+    (void)offset;
+    return dev_from_handle(dev) < 0 ? NVML_ERROR_INVALID_ARGUMENT : NVML_ERROR_NOT_SUPPORTED;
+}
+__declspec(dllexport) nvmlReturn_t nvmlDeviceSetClockOffsets(nvmlDevice_t dev, void *info) {
+    (void)info;
+    return dev_from_handle(dev) < 0 ? NVML_ERROR_INVALID_ARGUMENT : NVML_ERROR_NOT_SUPPORTED;
+}
+static nvmlReturn_t nvml_et_stub_generic(int slot) {
+    if (nvml_log_on()) {
+        fprintf(stderr, "[nvml] et_slot[%d] called -> NOT_SUPPORTED\n", slot);
+        fflush(stderr);
+    }
+    return NVML_ERROR_NOT_SUPPORTED;
+}
+#define ET_DEF(n) static nvmlReturn_t nvml_et_s##n(void) { return nvml_et_stub_generic(n); }
+#define ET_DEF10(p) ET_DEF(p##0) ET_DEF(p##1) ET_DEF(p##2) ET_DEF(p##3) ET_DEF(p##4) ET_DEF(p##5) ET_DEF(p##6) ET_DEF(p##7) ET_DEF(p##8) ET_DEF(p##9)
+static nvmlReturn_t nvml_et_s0(void) { return nvml_et_stub_generic(0); }
+static nvmlReturn_t nvml_et_s1(void) { return nvml_et_stub_generic(1); }
+static nvmlReturn_t nvml_et_s2(void) { return nvml_et_stub_generic(2); }
+static nvmlReturn_t nvml_et_s3(void) { return nvml_et_stub_generic(3); }
+static nvmlReturn_t nvml_et_s4(void) { return nvml_et_stub_generic(4); }
+static nvmlReturn_t nvml_et_s5(void) { return nvml_et_stub_generic(5); }
+static nvmlReturn_t nvml_et_s6(void) { return nvml_et_stub_generic(6); }
+static nvmlReturn_t nvml_et_s7(void) { return nvml_et_stub_generic(7); }
+static nvmlReturn_t nvml_et_s8(void) { return nvml_et_stub_generic(8); }
+static nvmlReturn_t nvml_et_s9(void) { return nvml_et_stub_generic(9); }
+ET_DEF10(1) ET_DEF10(2) ET_DEF10(3) ET_DEF10(4) ET_DEF10(5) ET_DEF10(6) ET_DEF10(7) ET_DEF10(8) ET_DEF10(9)
+static nvmlReturn_t nvml_et_def(void) { return nvml_et_stub_generic(-1); }
+
+static void *g_nvml_et_table[311];
+static int g_nvml_et_init = 0;
+
+static void init_nvml_et_table(void) {
+    if (g_nvml_et_init) return;
+    g_nvml_et_init = 1;
+    g_nvml_et_table[0] = (void *)(uintptr_t)sizeof(g_nvml_et_table);
+    g_nvml_et_table[1] = NULL;
+    g_nvml_et_table[2] = NULL;
+    void *s[100] = {
+        nvml_et_s0,nvml_et_s1,nvml_et_s2,nvml_et_s3,nvml_et_s4,nvml_et_s5,nvml_et_s6,nvml_et_s7,nvml_et_s8,nvml_et_s9,
+        nvml_et_s10,nvml_et_s11,nvml_et_s12,nvml_et_s13,nvml_et_s14,nvml_et_s15,nvml_et_s16,nvml_et_s17,nvml_et_s18,nvml_et_s19,
+        nvml_et_s20,nvml_et_s21,nvml_et_s22,nvml_et_s23,nvml_et_s24,nvml_et_s25,nvml_et_s26,nvml_et_s27,nvml_et_s28,nvml_et_s29,
+        nvml_et_s30,nvml_et_s31,nvml_et_s32,nvml_et_s33,nvml_et_s34,nvml_et_s35,nvml_et_s36,nvml_et_s37,nvml_et_s38,nvml_et_s39,
+        nvml_et_s40,nvml_et_s41,nvml_et_s42,nvml_et_s43,nvml_et_s44,nvml_et_s45,nvml_et_s46,nvml_et_s47,nvml_et_s48,nvml_et_s49,
+        nvml_et_s50,nvml_et_s51,nvml_et_s52,nvml_et_s53,nvml_et_s54,nvml_et_s55,nvml_et_s56,nvml_et_s57,nvml_et_s58,nvml_et_s59,
+        nvml_et_s60,nvml_et_s61,nvml_et_s62,nvml_et_s63,nvml_et_s64,nvml_et_s65,nvml_et_s66,nvml_et_s67,nvml_et_s68,nvml_et_s69,
+        nvml_et_s70,nvml_et_s71,nvml_et_s72,nvml_et_s73,nvml_et_s74,nvml_et_s75,nvml_et_s76,nvml_et_s77,nvml_et_s78,nvml_et_s79,
+        nvml_et_s80,nvml_et_s81,nvml_et_s82,nvml_et_s83,nvml_et_s84,nvml_et_s85,nvml_et_s86,nvml_et_s87,nvml_et_s88,nvml_et_s89,
+        nvml_et_s90,nvml_et_s91,nvml_et_s92,nvml_et_s93,nvml_et_s94,nvml_et_s95,nvml_et_s96,nvml_et_s97,nvml_et_s98,nvml_et_s99
+    };
+    for (int i = 3; i < 311; i++) g_nvml_et_table[i] = (i < 100) ? s[i] : (void *)nvml_et_def;
+}
+
+__declspec(dllexport) nvmlReturn_t nvmlInternalGetExportTable(const void **ppExportTable, const void *pExportTableId) {
+    if (nvml_log_on() && pExportTableId) {
+        const unsigned char *g = (const unsigned char *)pExportTableId;
+        fprintf(stderr, "[nvml] InternalGetExportTable GUID=%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x\n",
+                g[3],g[2],g[1],g[0], g[5],g[4], g[7],g[6], g[8],g[9], g[10],g[11],g[12],g[13],g[14],g[15]);
+        fflush(stderr);
+    }
+    if (!ppExportTable || !pExportTableId) RET_INV(ppExportTable, pExportTableId);
+    init_nvml_et_table();
+    *ppExportTable = g_nvml_et_table;
     return NVML_SUCCESS;
 }
 

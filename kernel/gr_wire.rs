@@ -396,7 +396,7 @@ impl<P: Port> Bus<'_, P> {
                 run_result = status(self.port.gr_event(n, tx.trace[15]));
                 if run_result.is_ok() {
                     loop {
-                        let mut evs = [(0u32, 0u32, 0u32); 8];
+                        let mut evs = [(0u32, 0u32, 0u32); 24];
                         let mut en = 0usize;
                         let _ = s.drain_events(self, tx.wire, |fn_id, ch, xid| {
                             if en < evs.len() {
@@ -404,10 +404,18 @@ impl<P: Port> Bus<'_, P> {
                                 en += 1;
                             }
                         });
-                        for &(fn_id, ch, xid) in &evs[..en] {
-                            let _ = self.port.gr_event(27, fn_id);
-                            if fn_id == 0x1004 {
-                                let _ = self.port.gr_event(28, ((ch & 0xffff) << 16) | (xid & 0xffff));
+                        for &(fn_id, ch, xid) in evs.iter().take(en) {
+                            if (0xF000..=0xF005).contains(&fn_id) {
+                                let base = 30u32 + (fn_id - 0xF000) * 2u32;
+                                let _ = self.port.gr_event(base, ch);
+                                let _ = self.port.gr_event(base + 1, xid);
+                            } else {
+                                let _ = self.port.gr_event(27, fn_id);
+                                if fn_id == 0x1004 {
+                                    let _ = self.port.gr_event(28, ((ch & 0xffff) << 16) | (xid & 0xffff));
+                                } else {
+                                    let _ = self.port.gr_event(42, fn_id);
+                                }
                             }
                         }
                         if self.port.gr_event(29, 0) != 2 {

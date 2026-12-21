@@ -165,6 +165,7 @@ extern int gcl_nvml_rs_get_fan_rpm(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint3
 extern int gcl_nvml_rs_get_fan_policy(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, uint32_t fan_mask, uint32_t fan_idx, uint32_t *out_policy);
 extern int gcl_nvml_rs_encode_fan_ctrl(uint8_t *buf, uint32_t len, uint32_t slot, int set_manual, int set_speed, uint32_t speed_pct, const uint8_t *saved_entry, uint32_t saved_len);
 extern int gcl_nvml_rs_rigel_fan_slot8(int dev, uint32_t num_fans, uint64_t min_pct, uint64_t max_pct, uint64_t mode, gcl_rs_fan_fn set_fan);
+extern int gcl_nvml_rs_rigel_rm_slot32(int dev, gcl_rs_rm_fn rm, uint8_t *scratch, uint32_t cap, uint32_t rm_cmd, uint8_t *user_buf, uint32_t user_sz, uint32_t cached_therm_mask);
 static int rs_rm_cb(int dev, uint32_t cmd, uint8_t *buf, uint32_t len, uint32_t *out_nv) {
     if (!f_rmctrl) return -1;
     return f_rmctrl(dev, cmd, buf, len, out_nv);
@@ -1245,6 +1246,23 @@ static nvmlReturn_t nvml_et_stub_generic(int slot, unsigned long long a0, unsign
                     fflush(stderr);
                 }
                 return r;
+            }
+        }
+    }
+    if (slot == 32 && a2 > 0x10000ULL && a3 > 0 && a3 <= 4096) {
+        int idx = dev_from_handle((nvmlDevice_t)(uintptr_t)a0);
+        uint32_t rm_cmd = (uint32_t)a1;
+        if (idx >= 0 && (rm_cmd == RM_CMD_THERM_CH_INFO || rm_cmd == RM_CMD_THERM_CH_STATUS)) {
+            gcl_nvml_caps *c = nvml_get_caps(idx);
+            if (c && f_rmctrl) {
+                EnterCriticalSection(&g_rm_cs);
+                int r = gcl_nvml_rs_rigel_rm_slot32(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf), rm_cmd, (uint8_t *)(uintptr_t)a2, (uint32_t)a3, c->therm_mask);
+                LeaveCriticalSection(&g_rm_cs);
+                if (nvml_log_on()) {
+                    fprintf(stderr, "[nvml] et_slot[32] bridge dev=%d cmd=0x%08x sz=%llu -> %d\n", idx, rm_cmd, a3, r);
+                    fflush(stderr);
+                }
+                if (r == NVML_SUCCESS) return NVML_SUCCESS;
             }
         }
     }

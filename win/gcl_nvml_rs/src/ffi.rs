@@ -351,3 +351,68 @@ pub extern "C" fn gcl_nvml_rs_rigel_fan_slot8(
     };
     dispatch_fan_slot8(dev, num_fans, min_pct, max_pct, mode, cb)
 }
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_nvml_rs_rigel_rm_slot32(
+    dev: i32,
+    rm: Option<RmControlFn>,
+    scratch: *mut u8,
+    cap: u32,
+    rm_cmd: u32,
+    user_buf: *mut u8,
+    user_sz: u32,
+    cached_therm_mask: u32,
+) -> i32 {
+    use crate::rigel_bridge::{
+        SZ_THERM_CH_STATUS_R580, translate_therm_ch_info_r535_to_r580,
+        translate_therm_ch_status_r535_to_r580,
+    };
+    use crate::rm_wire::{
+        CMD_THERM_CH_INFO, CMD_THERM_CH_STATUS, SZ_THERM_CH_INFO_R535, SZ_THERM_CH_INFO_R580,
+        SZ_THERM_CH_STATUS_R535, rd32,
+    };
+    let Some(rm) = rm else {
+        return NVML_ERROR_NOT_SUPPORTED;
+    };
+    if user_buf.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    let Some(sc) = (unsafe { slice_mut(scratch, cap) }) else {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    };
+    let ub = unsafe { core::slice::from_raw_parts_mut(user_buf, user_sz as usize) };
+    if rm_cmd == CMD_THERM_CH_INFO && (user_sz as usize) == SZ_THERM_CH_INFO_R580 {
+        let Some(req) = sc.get_mut(..SZ_THERM_CH_INFO_R535) else {
+            return NVML_ERROR_INVALID_ARGUMENT;
+        };
+        req.fill(0);
+        if !call_rm(rm, dev, CMD_THERM_CH_INFO, req) {
+            return NVML_ERROR_NOT_SUPPORTED;
+        }
+        return if translate_therm_ch_info_r535_to_r580(req, ub) {
+            NVML_SUCCESS
+        } else {
+            NVML_ERROR_NOT_SUPPORTED
+        };
+    }
+    if rm_cmd == CMD_THERM_CH_STATUS && (user_sz as usize) == SZ_THERM_CH_STATUS_R580 {
+        let Some(req) = sc.get_mut(..SZ_THERM_CH_STATUS_R535) else {
+            return NVML_ERROR_INVALID_ARGUMENT;
+        };
+        let req_mask = rd32(ub, 4).filter(|&m| m != 0).unwrap_or(cached_therm_mask);
+        if req_mask == 0 {
+            return NVML_ERROR_NOT_SUPPORTED;
+        }
+        req.fill(0);
+        wr32(req, 0, 1);
+        wr32(req, 4, req_mask);
+        if !call_rm(rm, dev, CMD_THERM_CH_STATUS, req) {
+            return NVML_ERROR_NOT_SUPPORTED;
+        }
+        return if translate_therm_ch_status_r535_to_r580(req, ub) {
+            NVML_SUCCESS
+        } else {
+            NVML_ERROR_NOT_SUPPORTED
+        };
+    }
+    NVML_ERROR_NOT_SUPPORTED
+}

@@ -63,6 +63,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gcl_cuda_rs"
+version = "0.1.0"
+
+[[package]]
+name = "gcl_nvml_rs"
+version = "0.1.0"
+
+[[package]]
 name = "gpu-compute-lab"
 version = "0.1.0"
 dependencies = [

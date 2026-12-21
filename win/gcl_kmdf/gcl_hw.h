@@ -89,12 +89,12 @@
 #define GCL_CODE_ARENA_CHUNK_BYTES (2U * 1024U * 1024U) /* 2 MiB per chunk = 32 MiB total */
 #define GCL_CODE_ARENA_VA_BASE (GCL_CTRL_EXT_VA_BASE + 0x600000ULL) /* PDE0[3..18] */
 #define GCL_CODE_ARENA_STAGE_VA (GCL_CTRL_EXT_VA_BASE + 0x2600000ULL) /* PDE0[19] sysmem staging -> VRAM copy */
-#define GCL_GRAPH_ARENA_CHUNKS 64U
-#if (20U + GCL_GRAPH_ARENA_CHUNKS) > (GCL_PG / 16U)
+#define GCL_GRAPH_ARENA_MAX_CHUNKS 160U
+#if (20U + GCL_GRAPH_ARENA_MAX_CHUNKS) > (GCL_PG / 16U)
 #error Graph arena exceeds CtrlExtPde0
 #endif
-#define GCL_GRAPH_ARENA_BYTES (GCL_GRAPH_ARENA_CHUNKS * 2U * 1024U * 1024U) /* 128 MiB VRAM prebuilt QMD+CB0 */
-#define GCL_GRAPH_ARENA_VA_BASE (GCL_CTRL_EXT_VA_BASE + 0x2800000ULL) /* PDE0[20..83] */
+#define GCL_GRAPH_ARENA_MAX_BYTES (GCL_GRAPH_ARENA_MAX_CHUNKS * 2U * 1024U * 1024U) /* up to 320 MiB VRAM prebuilt QMD+CB0 */
+#define GCL_GRAPH_ARENA_VA_BASE (GCL_CTRL_EXT_VA_BASE + 0x2800000ULL) /* PDE0[20..179] */
 #define GCL_MAX_GRAPHS 16384U
 #define GCL_MAX_VA_SPANS 8192U
 #define GCL_MAX_VRAM_SPANS 8192U
@@ -243,11 +243,12 @@ typedef struct _GCL_HW_CTX {
     GCL_DMA_BUF CodeArenaStagePt;
     ULONGLONG CodeArenaVidPa;
     BOOLEAN CopyCodeReady;
-    GCL_DMA_BUF GraphArenaPts[GCL_GRAPH_ARENA_CHUNKS];
     ULONGLONG GraphArenaVidPa;
+    ULONG GraphArenaChunks;
+    ULONG GraphArenaBytes;
     ULONG GraphArenaUsed;
     ULONG GraphArenaHint;
-    ULONG GraphArenaBits[GCL_GRAPH_ARENA_BYTES / 256U / 32U];
+    ULONG GraphArenaBits[GCL_GRAPH_ARENA_MAX_BYTES / 256U / 32U];
     GCL_PREBUILT_GRAPH Graphs[GCL_MAX_GRAPHS];
     ULONG CodeArenaChunk;
     ULONG CodeArenaOff;

@@ -137,8 +137,42 @@ mod tests {
         assert_eq!(dispatch_fan_slot8(0, 2, 0, 0, 0, rec), NVML_SUCCESS);
         assert_eq!(*CALLS.lock().unwrap(), vec![(0, 0, 0, 0), (0, 1, 0, 0)]);
         assert_eq!(
+            dispatch_fan_slot8(0, 2, 55, 818_308_705_768, 0, rec),
+            NVML_SUCCESS
+        );
+        assert_eq!(
             dispatch_fan_slot8(0, 2, 150, 50, 0, rec),
             NVML_ERROR_INVALID_ARGUMENT
         );
+    }
+
+    #[test]
+    fn rigel_therm_r535_to_r580_translation() {
+        use super::rigel_bridge::{
+            SZ_THERM_CH_STATUS_R580, translate_therm_ch_info_r535_to_r580,
+            translate_therm_ch_status_r535_to_r580,
+        };
+        let mut r535_info = vec![0u8; SZ_THERM_CH_INFO_R535];
+        let mask = (1u32 << 0) | (1u32 << 1) | (1u32 << 28);
+        wr32(&mut r535_info, 4, mask);
+        r535_info[8] = 0;  // GPU_AVG
+        r535_info[9] = 1;  // GPU_MAX
+        r535_info[10] = 0xff;
+        r535_info[11] = 28; // MEMORY
+        let mut r580_info = vec![0u8; SZ_THERM_CH_INFO_R580];
+        assert!(translate_therm_ch_info_r535_to_r580(&r535_info, &mut r580_info));
+        assert_eq!(rd32(&r580_info, 0x004), Some(mask));
+        assert_eq!(rd32(&r580_info, 0x024), Some(0x1cff_0100));
+        assert_eq!(rd32(&r580_info, 0x30 + 28 * 0x2c), Some(0x0001_0301));
+
+        let mut r535_st = vec![0u8; SZ_THERM_CH_STATUS_R535];
+        wr32(&mut r535_st, 4, mask);
+        wr32(&mut r535_st, 8 + 0 * 8 + 4, 52 << 8);
+        wr32(&mut r535_st, 8 + 28 * 8 + 4, 68 << 8);
+        let mut r580_st = vec![0u8; SZ_THERM_CH_STATUS_R580];
+        assert!(translate_therm_ch_status_r535_to_r580(&r535_st, &mut r580_st));
+        assert_eq!(rd32(&r580_st, 0x04), Some(mask));
+        assert_eq!(rd32(&r580_st, 0x28 + 4), Some(52 << 8));
+        assert_eq!(rd32(&r580_st, 0x28 + 28 * 0x38 + 4), Some(68 << 8));
     }
 }

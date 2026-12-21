@@ -57,7 +57,9 @@ mod tests {
         assert_eq!(rd32(&buf, 0), Some(1));
         assert_eq!(rd32(&buf, 8), Some(PERF_LIMIT_LOCKED_MAX));
         assert_eq!(rd32(&buf, 8 + 4), Some(PERF_INPUT_VOLTAGE));
-        assert_eq!(rd32(&buf, 8 + 0x0c), Some(850_000));
+        assert_eq!(rd32(&buf, 8 + 0x0c), Some(1));
+        assert_eq!(rd32(&buf, 8 + 0x10), Some(1));
+        assert_eq!(rd32(&buf, 8 + 0x14), Some(850_000));
         assert!(encode_voltage_cap_req(&mut buf, 0).is_ok());
         assert_eq!(rd32(&buf, 8 + 4), Some(PERF_INPUT_DISABLED));
         assert_eq!(
@@ -118,6 +120,16 @@ mod tests {
         assert_eq!(rd32(&ctrl, 8 + 0x24), Some(1));
         let fxp = rd32(&ctrl, 8 + 0x28).unwrap();
         assert!((36_040..=36_050).contains(&fxp));
+    }
+
+    #[test]
+    fn fan_pwm_calibration_range() {
+        // 30%..100% range (0x4ccd..0x10000), target 55% -> ~35.7% normalized PWM
+        let cal = map_fan_pct_to_pwm_fxp(55, 0x4ccd, 0x1_0000);
+        assert!((23_350..=23_460).contains(&cal));
+        // Below min clamps to 0; invalid range falls back to linear 55%
+        assert_eq!(map_fan_pct_to_pwm_fxp(10, 0x4ccd, 0x1_0000), 0);
+        assert!((36_040..=36_050).contains(&map_fan_pct_to_pwm_fxp(55, 0, 0)));
     }
 
     #[test]

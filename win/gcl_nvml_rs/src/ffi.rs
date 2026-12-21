@@ -6,7 +6,7 @@ use crate::rm_wire::{
     CMD_PERF_GET_CUR_PSTATE_IDX, CMD_PERF_LIMITS_SET_STATUS_V2, CMD_THERM_EVENT_TEMP,
     CMD_VOLT_RAILS_STATUS, NVML_ERROR_INVALID_ARGUMENT, NVML_ERROR_NOT_SUPPORTED, NVML_SUCCESS,
     SZ_FAN_CTRL, SZ_FAN_STATUS, SZ_PERF_GET_CUR_PSTATE_IDX, SZ_PERF_LIMITS_SET_STATUS_V2,
-    SZ_THERM_EVENT_TEMP, SZ_VOLT_RAILS_STATUS_R535, apply_fan_ctrl_override, bit_nth,
+    SZ_THERM_EVENT_TEMP, SZ_VOLT_RAILS_STATUS_R535, apply_fan_ctrl_override, apply_fan_ctrl_override_calibrated, bit_nth,
     decode_fan_policy, decode_fan_status, decode_pstate_index, decode_therm_event_c,
     decode_volt_rails_info, decode_volt_rails_status_mv, encode_locked_clocks_req,
     encode_therm_event_req, encode_volt_rails_status_req, encode_voltage_cap_req,
@@ -331,6 +331,40 @@ pub extern "C" fn gcl_nvml_rs_encode_fan_ctrl(
         None
     };
     if apply_fan_ctrl_override(b, slot as usize, manual, spd, sv) {
+        NVML_SUCCESS
+    } else {
+        NVML_ERROR_INVALID_ARGUMENT
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_nvml_rs_encode_fan_ctrl_cal(
+    buf: *mut u8,
+    len: u32,
+    slot: u32,
+    set_manual: i32,
+    set_speed: i32,
+    speed_pct: u32,
+    saved_entry: *const u8,
+    saved_len: u32,
+    min_fxp: u32,
+    max_fxp: u32,
+) -> i32 {
+    let Some(b) = (unsafe { slice_mut(buf, len) }) else {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    };
+    let manual = match set_manual {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    };
+    let spd = if set_speed != 0 { Some(speed_pct) } else { None };
+    let sv = if !saved_entry.is_null() && saved_len > 0 {
+        Some(unsafe { core::slice::from_raw_parts(saved_entry, saved_len as usize) })
+    } else {
+        None
+    };
+    if apply_fan_ctrl_override_calibrated(b, slot as usize, manual, spd, sv, min_fxp, max_fxp) {
         NVML_SUCCESS
     } else {
         NVML_ERROR_INVALID_ARGUMENT

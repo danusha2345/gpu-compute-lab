@@ -76,6 +76,7 @@ static pfn_cuCtxGetCurrent f_getctx;
 static pfn_gclQueryTelemetry f_telem;
 static pfn_gclQueryPciIds f_pciids;
 static pfn_gclRmControl f_rmctrl;
+static int (*f_pcielink)(int, uint32_t *, uint32_t *);
 static void ensure_cu_loaded(void);
 
 /* Universal per-device GSP-RM capabilities (dynamically discovered, zero GPU hardcodes). */
@@ -164,6 +165,7 @@ extern int gcl_nvml_rs_get_temp_threshold(int dev, gcl_rs_rm_fn rm, uint8_t *buf
 extern int gcl_nvml_rs_get_fan_rpm(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, uint32_t fan_mask, uint32_t fan_idx, uint32_t *out_rpm);
 extern int gcl_nvml_rs_get_fan_policy(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, uint32_t fan_mask, uint32_t fan_idx, uint32_t *out_policy);
 extern int gcl_nvml_rs_encode_fan_ctrl(uint8_t *buf, uint32_t len, uint32_t slot, int set_manual, int set_speed, uint32_t speed_pct, const uint8_t *saved_entry, uint32_t saved_len);
+extern int gcl_nvml_rs_encode_fan_ctrl_cal(uint8_t *buf, uint32_t len, uint32_t slot, int set_manual, int set_speed, uint32_t speed_pct, const uint8_t *saved_entry, uint32_t saved_len, uint32_t min_fxp, uint32_t max_fxp);
 extern int gcl_nvml_rs_rigel_fan_slot8(int dev, uint32_t num_fans, uint64_t min_pct, uint64_t max_pct, uint64_t mode, gcl_rs_fan_fn set_fan);
 extern int gcl_nvml_rs_rigel_rm_slot32(int dev, gcl_rs_rm_fn rm, uint8_t *scratch, uint32_t cap, uint32_t rm_cmd, uint8_t *user_buf, uint32_t user_sz, uint32_t cached_therm_mask);
 static int rs_rm_cb(int dev, uint32_t cmd, uint8_t *buf, uint32_t len, uint32_t *out_nv) {
@@ -349,6 +351,7 @@ static BOOL CALLBACK resolve_cuda(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     f_telem  = (pfn_gclQueryTelemetry)GetProcAddress(h, "gclQueryTelemetry");
     f_pciids = (pfn_gclQueryPciIds)GetProcAddress(h, "gclQueryPciIds");
     f_rmctrl = (pfn_gclRmControl)GetProcAddress(h, "gclRmControl");
+    f_pcielink = (int (*)(int, uint32_t *, uint32_t *))GetProcAddress(h, "gclQueryPcieLink");
     f_release = (int (*)(int))GetProcAddress(h, "cuDevicePrimaryCtxRelease_v2");
     if (!f_release) f_release = (int (*)(int))GetProcAddress(h, "cuDevicePrimaryCtxRelease");
     f_peer = (int (*)(int *,int,int))GetProcAddress(h, "cuDeviceCanAccessPeer");
@@ -962,6 +965,7 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetMemClkVfOffset(nvmlDevice_t dev,
     if (!c || !c->has_clk_dom) return NVML_ERROR_NOT_SUPPORTED;
     nvmlReturn_t r = rm_get_vf_offset_khz(idx, c->mem_idx, c->clk_prog_mask, &khz);
     if (r == NVML_SUCCESS) *offset = khz / 500; /* effective MHz = 2x real MCLK */
+    if (nvml_log_on()) { fprintf(stderr, "[nvml] GetMemClkVfOffset(dev=%d) -> rc=%d val=%d\n", idx, r, *offset); fflush(stderr); }
     return r;
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetIndex(nvmlDevice_t dev, unsigned int *index) {
@@ -1126,6 +1130,17 @@ static nvmlReturn_t rm_fan_apply(int idx, unsigned int fan, int set_manual, int 
     int slot = rm_bit_nth(c->fan_mask, fan);
     if (slot < 0) return NVML_ERROR_NOT_SUPPORTED;
     EnterCriticalSection(&g_rm_cs);
+    uint32_t min_fxp = 0U, max_fxp = 65536U;
+    if (set_speed) {
+        memset(g_rm_buf, 0, RM_SZ_FAN_STATUS);
+        rm_wr32(g_rm_buf, 4, c->fan_mask);
+        if (rm_call_locked(idx, RM_CMD_FAN_STATUS, RM_SZ_FAN_STATUS, NULL) == 0) {
+            size_t se = 8U + (size_t)slot * 0x30U;
+            uint32_t mn = rm_rd32(g_rm_buf, se + 0x08U);
+            uint32_t mx = rm_rd32(g_rm_buf, se + 0x0cU);
+            if (mx > mn && mx <= 65536U) { min_fxp = mn; max_fxp = mx; }
+        }
+    }
     memset(g_rm_buf, 0, RM_SZ_FAN_CTRL);
     rm_wr32(g_rm_buf, 4, c->fan_mask);
     int ok = rm_call_locked(idx, RM_CMD_FAN_GET_CTRL, RM_SZ_FAN_CTRL, NULL);
@@ -1133,7 +1148,7 @@ static nvmlReturn_t rm_fan_apply(int idx, unsigned int fan, int set_manual, int 
         if (!c->has_fan_saved) { memcpy(c->fan_saved_ctrl, g_rm_buf, RM_SZ_FAN_CTRL); c->has_fan_saved = 1; }
         size_t e = 8U + (size_t)slot * 0x38U;
         const uint8_t *sv = c->has_fan_saved ? (c->fan_saved_ctrl + e) : NULL;
-        if (gcl_nvml_rs_encode_fan_ctrl(g_rm_buf, RM_SZ_FAN_CTRL, (uint32_t)slot, set_manual, set_speed, speed, sv, sv ? 0x38U : 0U) == NVML_SUCCESS) {
+        if (gcl_nvml_rs_encode_fan_ctrl_cal(g_rm_buf, RM_SZ_FAN_CTRL, (uint32_t)slot, set_manual, set_speed, speed, sv, sv ? 0x38U : 0U, min_fxp, max_fxp) == NVML_SUCCESS) {
             ok = rm_call_locked(idx, RM_CMD_FAN_SET_CTRL, RM_SZ_FAN_CTRL, NULL);
         } else {
             ok = -1;
@@ -1187,7 +1202,9 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceSetMemClkVfOffset(nvmlDevice_t dev,
     if (!c || !c->has_clk_dom) return NVML_ERROR_NOT_SUPPORTED;
     int64_t khz = (int64_t)offset * 500LL;
     if (khz < (int64_t)c->mem_min_khz || khz > (int64_t)c->mem_max_khz) return NVML_ERROR_INVALID_ARGUMENT;
-    return rm_set_vf_offset_khz(idx, c->mem_idx, c->clk_prog_mask, c->mem_min_khz, c->mem_max_khz, (int32_t)khz);
+    nvmlReturn_t r = rm_set_vf_offset_khz(idx, c->mem_idx, c->clk_prog_mask, c->mem_min_khz, c->mem_max_khz, (int32_t)khz);
+    if (nvml_log_on()) { fprintf(stderr, "[nvml] SetMemClkVfOffset(dev=%d, %d) -> rc=%d\n", idx, offset, r); fflush(stderr); }
+    return r;
 }
 typedef struct {
     unsigned int version;
@@ -1227,9 +1244,11 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetClockOffsets(nvmlDevice_t dev, v
 __declspec(dllexport) nvmlReturn_t nvmlDeviceSetClockOffsets(nvmlDevice_t dev, void *info) {
     if (!info) return NVML_ERROR_INVALID_ARGUMENT;
     const gcl_nvml_clock_offset_t *o = (const gcl_nvml_clock_offset_t *)info;
-    if (o->type == 0 || o->type == 1) return nvmlDeviceSetGpcClkVfOffset(dev, o->clockOffsetMHz);
-    if (o->type == 2) return nvmlDeviceSetMemClkVfOffset(dev, o->clockOffsetMHz);
-    return NVML_ERROR_NOT_SUPPORTED;
+    nvmlReturn_t r = NVML_ERROR_NOT_SUPPORTED;
+    if (o->type == 0 || o->type == 1) r = nvmlDeviceSetGpcClkVfOffset(dev, o->clockOffsetMHz);
+    else if (o->type == 2) r = nvmlDeviceSetMemClkVfOffset(dev, o->clockOffsetMHz);
+    if (nvml_log_on()) { fprintf(stderr, "[nvml] SetClockOffsets(ver=0x%x type=%d pstate=%d off=%d) -> rc=%d\n", o->version, o->type, o->pstate, o->clockOffsetMHz, r); fflush(stderr); }
+    return r;
 }
 static int rs_set_fan_cb(int dev, uint32_t fan, int manual, uint32_t speed_pct) {
     return rm_fan_apply(dev, fan, manual, manual == 1 ? 1 : 0, speed_pct);
@@ -1322,6 +1341,24 @@ __declspec(dllexport) nvmlReturn_t nvmlInternalGetExportTable(const void **ppExp
     return NVML_SUCCESS;
 }
 
+__declspec(dllexport) nvmlReturn_t nvmlDeviceGetCurrPcieLinkGeneration(nvmlDevice_t dev, unsigned int *currLinkGen) {
+    int idx = dev_from_handle(dev);
+    if (idx < 0 || !currLinkGen) return NVML_ERROR_INVALID_ARGUMENT;
+    ensure_cu_loaded();
+    uint32_t gen = 0U, width = 0U;
+    if (!f_pcielink || f_pcielink(idx, &gen, &width) != 0 || gen == 0U) return NVML_ERROR_NOT_SUPPORTED;
+    *currLinkGen = gen;
+    return NVML_SUCCESS;
+}
+__declspec(dllexport) nvmlReturn_t nvmlDeviceGetCurrPcieLinkWidth(nvmlDevice_t dev, unsigned int *currLinkWidth) {
+    int idx = dev_from_handle(dev);
+    if (idx < 0 || !currLinkWidth) return NVML_ERROR_INVALID_ARGUMENT;
+    ensure_cu_loaded();
+    uint32_t gen = 0U, width = 0U;
+    if (!f_pcielink || f_pcielink(idx, &gen, &width) != 0 || width == 0U) return NVML_ERROR_NOT_SUPPORTED;
+    *currLinkWidth = width;
+    return NVML_SUCCESS;
+}
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetTopologyCommonAncestor(nvmlDevice_t dev1, nvmlDevice_t dev2, int *pathInfo) {
     int d1 = dev_from_handle(dev1), d2 = dev_from_handle(dev2);
     if (d1 < 0 || d2 < 0 || !pathInfo) return NVML_ERROR_INVALID_ARGUMENT;

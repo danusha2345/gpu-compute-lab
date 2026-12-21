@@ -1963,6 +1963,16 @@ VOID Gcl6EvtIoDeviceControl(
                             rep[5] = ((ULONGLONG)ext->Hw.HangMmu[18]) | ((ULONGLONG)ext->Hw.HangMmu[19] << 32);
                             rep[6] = ((ULONGLONG)ext->Hw.HangMmu[20]) | ((ULONGLONG)ext->Hw.HangMmu[21] << 32);
                             rep[7] = ((ULONGLONG)ext->Hw.HangMmu[22]) | ((ULONGLONG)ext->Hw.HangMmu[23] << 32);
+                        } else if (hdr[2] == 9ULL) {
+                            ULONG lnksta = 0U, lnkcap = 0U;
+                            if (ext->Bar0 && ext->Bar0Len >= 0x89000U) {
+                                lnksta = READ_REGISTER_ULONG((volatile ULONG *)(ext->Bar0 + 0x88088U)) >> 16;
+                                lnkcap = READ_REGISTER_ULONG((volatile ULONG *)(ext->Bar0 + 0x88084U));
+                            }
+                            rep[2] = (ULONGLONG)(lnksta & 0xFU);
+                            rep[3] = (ULONGLONG)((lnksta >> 4) & 0x3FU);
+                            rep[4] = (ULONGLONG)(lnkcap & 0xFU);
+                            rep[5] = (ULONGLONG)((lnkcap >> 4) & 0x3FU);
                         } else {
                             rep[2] = (ext->Hw.HwReady ? 1ULL : 0ULL) | (GclHwIsPending(&ext->Hw) ? 2ULL : 0ULL) |
                                      (ext->Hw.Ce2Ready ? 4ULL : 0ULL) | ((ULONGLONG)ext->Hw.Ce2Runlist << 8) |

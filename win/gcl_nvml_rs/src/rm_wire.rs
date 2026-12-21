@@ -12,7 +12,7 @@ pub const PERF_LIMIT_LOCKED_MAX: u32 = 0x76;
 pub const PERF_LIMIT_LOCKED_MIN: u32 = 0x79;
 pub const PERF_INPUT_DISABLED: u32 = 0;
 pub const PERF_INPUT_FREQ: u32 = 2;
-pub const PERF_INPUT_VOLTAGE: u32 = 4;
+pub const PERF_INPUT_VOLTAGE: u32 = 5;
 pub const CLK_DOMAIN_GPC: u32 = 0x0000_0001;
 pub const CLK_DOMAIN_MCLK: u32 = 0x0000_0010;
 
@@ -133,7 +133,9 @@ pub fn encode_voltage_cap_req(buf: &mut [u8], volt_uv: u32) -> Result<(), i32> {
         wr32(dst, off + 4, PERF_INPUT_DISABLED);
     } else {
         wr32(dst, off + 4, PERF_INPUT_VOLTAGE);
-        wr32(dst, off + 0x0c, volt_uv);
+        wr32(dst, off + 0x0c, 1);       // numElements = 1
+        wr32(dst, off + 0x10, 1);       // elements[0].type = LOGICAL (1)
+        wr32(dst, off + 0x14, volt_uv); // elements[0].data.logical.voltageuV
     }
     Ok(())
 }
@@ -252,12 +254,28 @@ pub fn decode_fan_policy(buf: &[u8], slot: usize) -> Option<u32> {
 
 /// Applies manual/auto policy and/or duty override inside a fetched `0x20808530` buffer.
 /// Uses verified R535 `ACTIVE_PWM` manual override: `e+0x24 = 1`, `e+0x28 = UFXP16_16(speed_pct)`.
-pub fn apply_fan_ctrl_override(
+/// Maps target fan percentage `[0..=100]` to normalized PWM `[0..=65536]` using live
+/// `FAN_COOLER_GET_STATUS` `[min_fxp, max_fxp]` range (`level = min + pwm * (max - min)`).
+#[inline]
+pub fn map_fan_pct_to_pwm_fxp(pct: u32, min_fxp: u32, max_fxp: u32) -> u32 {
+    let target_fxp = ((u64::from(pct.min(100)) * 65_536 + 50) / 100) as u32;
+    if max_fxp > min_fxp && max_fxp <= 65_536 {
+        let span = u64::from(max_fxp - min_fxp);
+        let rel = u64::from(target_fxp.saturating_sub(min_fxp));
+        ((rel * 65_536 + span / 2) / span).min(65_536) as u32
+    } else {
+        target_fxp
+    }
+}
+
+pub fn apply_fan_ctrl_override_calibrated(
     buf: &mut [u8],
     slot: usize,
     set_manual: Option<bool>,
     speed_pct: Option<u32>,
     saved_entry: Option<&[u8]>,
+    min_fxp: u32,
+    max_fxp: u32,
 ) -> bool {
     if buf.len() < SZ_FAN_CTRL || slot >= 16 {
         return false;
@@ -289,9 +307,19 @@ pub fn apply_fan_ctrl_override(
         if pct > 100 {
             return false;
         }
-        let fxp = ((u64::from(pct) * 65_536 + 50) / 100) as u32;
+        let fxp = map_fan_pct_to_pwm_fxp(pct, min_fxp, max_fxp);
         wr32(buf, e + 0x24, 1);
         wr32(buf, e + 0x28, fxp);
     }
     true
+}
+
+pub fn apply_fan_ctrl_override(
+    buf: &mut [u8],
+    slot: usize,
+    set_manual: Option<bool>,
+    speed_pct: Option<u32>,
+    saved_entry: Option<&[u8]>,
+) -> bool {
+    apply_fan_ctrl_override_calibrated(buf, slot, set_manual, speed_pct, saved_entry, 0, 65_536)
 }

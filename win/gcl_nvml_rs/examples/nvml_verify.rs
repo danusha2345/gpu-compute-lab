@@ -155,6 +155,7 @@ fn main() {
         }
         if nf > 0 {
             let rs1 = set_fan(dev, 0, 55);
+            std::thread::sleep(std::time::Duration::from_millis(1500));
             let mut sp2 = 0u32;
             let mut pol2 = 0u32;
             let _ = get_fan(dev, 0, &mut sp2);
@@ -163,9 +164,81 @@ fn main() {
             println!("Fan0 set(55%) rc={rs1} rb={sp2}% pol={pol2} restore_rc={rs2}");
         }
 
+        let set_clk_off: extern "C" fn(*mut c_void, *mut ClockOffset) -> i32 = sym(h, b"nvmlDeviceSetClockOffsets\0");
+        let get_gpc_vf: extern "C" fn(*mut c_void, *mut i32) -> i32 = sym(h, b"nvmlDeviceGetGpcClkVfOffset\0");
+        let get_mem_vf: extern "C" fn(*mut c_void, *mut i32) -> i32 = sym(h, b"nvmlDeviceGetMemClkVfOffset\0");
+        let set_mem_vf: extern "C" fn(*mut c_void, i32) -> i32 = sym(h, b"nvmlDeviceSetMemClkVfOffset\0");
+        let get_gpc_mm: extern "C" fn(*mut c_void, *mut i32, *mut i32) -> i32 = sym(h, b"nvmlDeviceGetGpcClkMinMaxVfOffset\0");
+        let get_mem_mm: extern "C" fn(*mut c_void, *mut i32, *mut i32) -> i32 = sym(h, b"nvmlDeviceGetMemClkMinMaxVfOffset\0");
+        let get_max_clk: extern "C" fn(*mut c_void, i32, *mut u32) -> i32 = sym(h, b"nvmlDeviceGetMaxClockInfo\0");
+        let get_mem_info: extern "C" fn(*mut c_void, *mut [u64; 3]) -> i32 = sym(h, b"nvmlDeviceGetMemoryInfo\0");
+        let get_util: extern "C" fn(*mut c_void, *mut [u32; 2]) -> i32 = sym(h, b"nvmlDeviceGetUtilizationRates\0");
+
+        let (mut mxg, mut mxm) = (0u32, 0u32);
+        println!("MaxClkGPC rc={} {mxg}MHz | MaxClkMEM rc={} {mxm}MHz",
+            get_max_clk(dev, 0, &mut mxg), get_max_clk(dev, 2, &mut mxm));
+        let mut mi = [0u64; 3];
+        println!("MemInfo rc={} total={}MiB free={}MiB used={}MiB",
+            get_mem_info(dev, &mut mi), mi[0] >> 20, mi[1] >> 20, mi[2] >> 20);
+        let mut ut = [0u32; 2];
+        println!("Util rc={} gpu={}% mem={}%", get_util(dev, &mut ut), ut[0], ut[1]);
+
+        for &(sym_name, lbl) in &[
+            (b"nvmlDeviceGetCurrPcieLinkGeneration\0".as_slice(), "PcieLinkGen"),
+            (b"nvmlDeviceGetCurrPcieLinkWidth\0".as_slice(), "PcieLinkWidth"),
+        ] {
+            let p = GetProcAddress(h, sym_name.as_ptr());
+            if p.is_null() {
+                println!("{lbl} MISSING_EXPORT");
+            } else {
+                let f: extern "C" fn(*mut c_void, *mut u32) -> i32 = core::mem::transmute_copy(&p);
+                let mut v = 0u32;
+                println!("{lbl} rc={} val={v}", f(dev, &mut v));
+            }
+        }
+
+        let set_vcap_p = GetProcAddress(h, b"gclNvmlSetVoltageCapUv\0".as_ptr());
+        if !set_vcap_p.is_null() {
+            let set_vcap: extern "C" fn(*mut c_void, u32) -> i32 = core::mem::transmute_copy(&set_vcap_p);
+            let r1 = set_vcap(dev, 950_000);
+            let r2 = set_vcap(dev, 0);
+            println!("VoltageCap(950mV->0) rc_set={r1} rc_rst={r2}");
+        }
+
+        let (mut gv, mut gmn, mut gmx) = (0i32, 0i32, 0i32);
+        println!("GpcVfOffset rc={} cur={gv}MHz bounds_rc={} [{gmn}, {gmx}]",
+            get_gpc_vf(dev, &mut gv), get_gpc_mm(dev, &mut gmn, &mut gmx));
+        let (mut mv, mut mmn, mut mmx) = (0i32, 0i32, 0i32);
+        println!("MemVfOffset rc={} cur={mv}MHz bounds_rc={} [{mmn}, {mmx}]",
+            get_mem_vf(dev, &mut mv), get_mem_mm(dev, &mut mmn, &mut mmx));
+        let rm0 = set_mem_vf(dev, 0);
+        let rm100 = set_mem_vf(dev, 100);
+        let mut mrb = -999i32;
+        let _ = get_mem_vf(dev, &mut mrb);
+        let rmr = set_mem_vf(dev, 0);
+        println!("MemVfOffsetSet(0,+100->0) rc0={rm0} rc100={rm100} rb={mrb}MHz rcr={rmr}");
+
         let mut co = ClockOffset { version: (1 << 24) | 24, kind: 1, pstate: 0, ..Default::default() };
-        println!("ClockOffsets(GPC) rc={} cur={} [{}, {}]",
-            get_clk_off(dev, &mut co), co.offset_mhz, co.min_offset_mhz, co.max_offset_mhz);
+        let rg = get_clk_off(dev, &mut co);
+        println!("ClockOffsets(GPC) rc={rg} cur={} [{}, {}]", co.offset_mhz, co.min_offset_mhz, co.max_offset_mhz);
+        let mut co_gset = ClockOffset { version: (1 << 24) | 24, kind: 1, pstate: 0, offset_mhz: 15, ..Default::default() };
+        let rg_s = set_clk_off(dev, &mut co_gset);
+        let mut co_grb = ClockOffset { version: (1 << 24) | 24, kind: 1, pstate: 0, ..Default::default() };
+        let _ = get_clk_off(dev, &mut co_grb);
+        let mut co_grst = ClockOffset { version: (1 << 24) | 24, kind: 1, pstate: 0, offset_mhz: 0, ..Default::default() };
+        let rg_r = set_clk_off(dev, &mut co_grst);
+        println!("ClockOffsets(GPC set +15->0) rc_set={rg_s} rb={}MHz rc_rst={rg_r}", co_grb.offset_mhz);
+
+        let mut com = ClockOffset { version: (1 << 24) | 24, kind: 2, pstate: 0, ..Default::default() };
+        let rm_g = get_clk_off(dev, &mut com);
+        println!("ClockOffsets(MEM) rc={rm_g} cur={} [{}, {}]", com.offset_mhz, com.min_offset_mhz, com.max_offset_mhz);
+        let mut com_s = ClockOffset { version: (1 << 24) | 24, kind: 2, pstate: 0, offset_mhz: 100, ..Default::default() };
+        let rm_s = set_clk_off(dev, &mut com_s);
+        let mut com_rb = ClockOffset { version: (1 << 24) | 24, kind: 2, pstate: 0, ..Default::default() };
+        let _ = get_clk_off(dev, &mut com_rb);
+        let mut com_r = ClockOffset { version: (1 << 24) | 24, kind: 2, pstate: 0, offset_mhz: 0, ..Default::default() };
+        let rm_rst = set_clk_off(dev, &mut com_r);
+        println!("ClockOffsets(MEM set +100->0) rc_set={rm_s} rb={}MHz rc_rst={rm_rst}", com_rb.offset_mhz);
 
         let _ = shutdown();
     }

@@ -1352,6 +1352,14 @@ DLLEXPORT int gclQueryTelemetry(int dev, uint64_t out[6]) {
     memcpy(out, &rep[2], 6 * sizeof(uint64_t));
     return 0;
 }
+DLLEXPORT int gclQueryPcieLink(int dev, uint32_t *gen, uint32_t *width) {
+    if (dev < 0 || dev >= g_ndevs) return -1;
+    uint64_t rep[8] = { 0 };
+    if (drv_req_full(g_devs[dev].h, GCL6_OP_HW_STATUS, 9ULL, 0, NULL, 0, rep) != 0) return -1;
+    if (gen) *gen = (uint32_t)(rep[2] & 0xFFFFFFFFU);
+    if (width) *width = (uint32_t)(rep[3] & 0xFFFFFFFFU);
+    return 0;
+}
 DLLEXPORT int gclRmControlEx(int dev, uint32_t cmd, void *params, uint32_t param_bytes, uint32_t *nv_status, uint32_t *out_len) {
     if (dev < 0 || dev >= g_ndevs) return -1;
     if (param_bytes > GCL6_RM_MAX_PARAMS || (param_bytes > 0U && !params)) return -2;

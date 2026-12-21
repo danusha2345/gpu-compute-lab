@@ -75,3 +75,5 @@ EXPORTS
     nvmlDeviceGetTemperatureThreshold
     gclNvmlGetCoreVoltageMv
     gclNvmlSetVoltageCapUv
+    nvmlDeviceGetCurrPcieLinkGeneration
+    nvmlDeviceGetCurrPcieLinkWidth

@@ -75,7 +75,7 @@ static inline void gcl_bw_put(gcl_bw_t *w, uint32_t val, int n) {
         int take = (n > (32 - w->bits)) ? (32 - w->bits) : n;
         int shift = n - take;
         uint32_t mask = (take == 32) ? 0xFFFFFFFFU : ((1U << take) - 1U);
-        w->acc = (w->acc << take) | ((val >> shift) & mask);
+        w->acc = (take == 32 ? 0U : w->acc << take) | ((val >> shift) & mask);
         w->bits += take;
         n -= take;
         while (w->bits >= 8) {
@@ -683,7 +683,7 @@ static inline int gcl_idct_right_col_sum(const int16_t *mb_ac_256, const int16_t
 }
 
 /* Write H.264 Baseline Profile SPS + PPS (Annex-B) */
-static inline size_t gcl_h264_write_sps_pps(uint8_t *out, size_t cap, int w, int h) {
+static inline size_t gcl_h264_write_sps_pps(uint8_t *out, size_t cap, int w, int h, uint32_t fps_num, uint32_t fps_den) {
     int mb_w = (w + 15) / 16;
     int mb_h = (h + 15) / 16;
     int crop_r = (mb_w * 16 - w) / 2;
@@ -714,7 +714,19 @@ static inline size_t gcl_h264_write_sps_pps(uint8_t *out, size_t cap, int w, int
     } else {
         gcl_bw_put(&bw, 0, 1);
     }
-    gcl_bw_put(&bw, 0, 1);    /* vui_parameters_present_flag = 0 */
+    /* Progressive video: one frame spans two VUI clock ticks. */
+    int timed = fps_num && fps_den && fps_num <= 0x7FFFFFFFU;
+    gcl_bw_put(&bw, 1, 1);    /* vui_parameters_present_flag */
+    gcl_bw_put(&bw, 1, 1);    /* aspect_ratio_info_present_flag */
+    gcl_bw_put(&bw, 1, 8);    /* square pixels */
+    gcl_bw_put(&bw, 0, 3);    /* no overscan, video signal, chroma location */
+    gcl_bw_put(&bw, timed, 1);
+    if (timed) {
+        gcl_bw_put(&bw, fps_den, 32);
+        gcl_bw_put(&bw, fps_num * 2U, 32);
+        gcl_bw_put(&bw, 1, 1); /* fixed_frame_rate_flag */
+    }
+    gcl_bw_put(&bw, 0, 4);    /* no HRD, pic_struct, bitstream restriction */
     gcl_bw_rbsp_trailing(&bw);
 
     /* PPS (NAL type 8, nal_ref_idc 3 -> 0x68) */
@@ -741,8 +753,9 @@ static inline size_t gcl_h264_write_sps_pps(uint8_t *out, size_t cap, int w, int
 /* Encode one independent MB row slice (first_mb_in_slice = mb_y * mb_w) using I_16x16 DC + CAVLC */
 static inline size_t gcl_h264_encode_row_slice(
     uint8_t *out, size_t cap,
-    const int16_t *y_ac, const int16_t *y_dc,
-    const int16_t *uv_ac, const int16_t *uv_dc,
+    int16_t *y_ac, const int16_t *y_dc,
+    int16_t *uv_ac, const int16_t *uv_dc,
+    uint8_t *recon_y, uint8_t *recon_uv,
     int mb_w, int mb_y, int qp, int idr_pic_id) {
     int qpc = gcl_h264_qpc[qp < 0 ? 0 : (qp > 51 ? 51 : qp)];
     gcl_bw_t bw;
@@ -834,11 +847,25 @@ static inline size_t gcl_h264_encode_row_slice(
         left_u[0] = nu[1]; left_u[1] = nu[3];
         left_v[0] = nv[1]; left_v[1] = nv[3];
 
-        if (mb_x + 1 < mb_w) {
+        if (recon_y || mb_x + 1 < mb_w) {
             int16_t ldc_s[16], udc_s[4], vdc_s[4];
             gcl_hadamard4x4_inv(ldc_q, qp, ldc_s);
             gcl_hadamard2x2_inv(cdc_u_q, qpc, udc_s);
             gcl_hadamard2x2_inv(cdc_v_q, qpc, vdc_s);
+            /* Entropy coding has consumed this MB. Prepare the IDCT input
+             * in-place using the same decoded DC values as the receiver. */
+            if (recon_y) {
+                recon_y[mb_idx] = (uint8_t)pred_y;
+                recon_uv[4*mb_idx] = (uint8_t)pred_u0;
+                recon_uv[4*mb_idx+1] = (uint8_t)pred_u1;
+                recon_uv[4*mb_idx+2] = (uint8_t)pred_v0;
+                recon_uv[4*mb_idx+3] = (uint8_t)pred_v1;
+                for (int b = 0; b < 16; ++b) y_ac[mb_idx*256+b*16] = ldc_s[b];
+                for (int b = 0; b < 4; ++b) {
+                    uv_ac[mb_idx*128+b*16] = udc_s[b];
+                    uv_ac[mb_idx*128+64+b*16] = vdc_s[b];
+                }
+            }
             pred_y = gcl_idct_right_col_sum(my_ac, ldc_s, pred_y, qp, 0);
             gcl_idct_right_col_chroma(muv_ac, udc_s, pred_u0, pred_u1, qpc, &pred_u0, &pred_u1);
             gcl_idct_right_col_chroma(muv_ac + 64, vdc_s, pred_v0, pred_v1, qpc, &pred_v0, &pred_v1);
@@ -866,8 +893,9 @@ static inline uint32_t gcl_h264_inter_cbp_to_code(int cbp) {
  * and I_16x16 intra fallback (100% ITU-T H.264 Baseline Profile spec-compliant). */
 static inline size_t gcl_h264_encode_p_row_slice(
     uint8_t *out, size_t cap,
-    const int16_t *y_ac, const int16_t *y_dc,
-    const int16_t *uv_ac, const int16_t *uv_dc,
+    int16_t *y_ac, const int16_t *y_dc,
+    int16_t *uv_ac, const int16_t *uv_dc,
+    uint8_t *recon_y, uint8_t *recon_uv,
     const uint8_t *mb_mode, const int16_t *mb_mv,
     int mb_w, int mb_y, int qp, int frame_num) {
     int qpc = gcl_h264_qpc[qp < 0 ? 0 : (qp > 51 ? 51 : qp)];
@@ -1012,6 +1040,20 @@ static inline size_t gcl_h264_encode_p_row_slice(
             has_left_intra = 0;
             has_left_inter = 1;
             cur_mv_x = mvx; cur_mv_y = mvy;
+            if (recon_y) {
+                int16_t udc[4], vdc[4];
+                gcl_hadamard2x2_inv(cdc_u_q, qpc, udc);
+                gcl_hadamard2x2_inv(cdc_v_q, qpc, vdc);
+                int scale = gcl_h264_V[qp % 6][0] * (1 << (qp / 6));
+                for (int b = 0; b < 16; ++b) {
+                    int k = mb_idx*256+b*16;
+                    y_ac[k] = (int16_t)((int64_t)y_ac[k] * scale);
+                }
+                for (int b = 0; b < 4; ++b) {
+                    uv_ac[mb_idx*128+b*16] = udc[b];
+                    uv_ac[mb_idx*128+64+b*16] = vdc[b];
+                }
+            }
             pred_y = 128; pred_u0 = 128; pred_u1 = 128; pred_v0 = 128; pred_v1 = 128;
             continue;
         }
@@ -1084,11 +1126,25 @@ static inline size_t gcl_h264_encode_p_row_slice(
         has_left_inter = 0;
         cur_mv_x = 0; cur_mv_y = 0;
 
-        if (mb_x + 1 < mb_w && (!mb_mode || mb_mode[mb_idx + 1] == 0)) {
+        if (recon_y || (mb_x + 1 < mb_w && (!mb_mode || mb_mode[mb_idx + 1] == 0))) {
             int16_t ldc_s[16], udc_s[4], vdc_s[4];
             gcl_hadamard4x4_inv(ldc_q, qp, ldc_s);
             gcl_hadamard2x2_inv(cdc_u_q, qpc, udc_s);
             gcl_hadamard2x2_inv(cdc_v_q, qpc, vdc_s);
+            /* Entropy coding has consumed this MB. Prepare the IDCT input
+             * in-place using the same decoded DC values as the receiver. */
+            if (recon_y) {
+                recon_y[mb_idx] = (uint8_t)pred_y;
+                recon_uv[4*mb_idx] = (uint8_t)pred_u0;
+                recon_uv[4*mb_idx+1] = (uint8_t)pred_u1;
+                recon_uv[4*mb_idx+2] = (uint8_t)pred_v0;
+                recon_uv[4*mb_idx+3] = (uint8_t)pred_v1;
+                for (int b = 0; b < 16; ++b) y_ac[mb_idx*256+b*16] = ldc_s[b];
+                for (int b = 0; b < 4; ++b) {
+                    uv_ac[mb_idx*128+b*16] = udc_s[b];
+                    uv_ac[mb_idx*128+64+b*16] = vdc_s[b];
+                }
+            }
             pred_y = gcl_idct_right_col_sum(my_ac, ldc_s, pred_y, qp, 0);
             gcl_idct_right_col_chroma(muv_ac, udc_s, pred_u0, pred_u1, qpc, &pred_u0, &pred_u1);
             gcl_idct_right_col_chroma(muv_ac + 64, vdc_s, pred_v0, pred_v1, qpc, &pred_v0, &pred_v1);
@@ -1346,7 +1402,7 @@ static inline int gcl_h264_decode_slice(
     return qp;
 }
 
-static inline int gcl_h264_parse_sps(const uint8_t *ebsp, size_t ebsp_len, int *out_w, int *out_h) {
+static inline int gcl_h264_parse_sps(const uint8_t *ebsp, size_t ebsp_len, int *out_w, int *out_h, uint32_t *fps_n, uint32_t *fps_d, int *square) {
     uint8_t rbsp[256];
     if (ebsp_len > sizeof(rbsp)) ebsp_len = sizeof(rbsp);
     size_t rlen = gcl_h264_ebsp_to_rbsp(ebsp, ebsp_len, rbsp);
@@ -1374,7 +1430,7 @@ static inline int gcl_h264_parse_sps(const uint8_t *ebsp, size_t ebsp_len, int *
     (void)gcl_br_get1(&br); /* gaps */
     int mb_w = (int)gcl_br_ue(&br) + 1;
     int mb_h = (int)gcl_br_ue(&br) + 1;
-    (void)gcl_br_get1(&br); /* frame_mbs_only */
+    if (!gcl_br_get1(&br)) return -1; /* progressive only */
     (void)gcl_br_get1(&br); /* direct_8x8 */
     int w = mb_w * 16, h = mb_h * 16;
     if (gcl_br_get1(&br)) { /* frame_cropping_flag */
@@ -1382,6 +1438,29 @@ static inline int gcl_h264_parse_sps(const uint8_t *ebsp, size_t ebsp_len, int *
         int ct = (int)gcl_br_ue(&br), cb = (int)gcl_br_ue(&br);
         w -= 2 * (cl + cr);
         h -= 2 * (ct + cb);
+    }
+    *fps_n = *fps_d = 0;
+    *square = 0;
+    if (gcl_br_get1(&br)) {
+        if (gcl_br_get1(&br)) {
+            uint32_t sar = gcl_br_get(&br,8);
+            *square = sar == 1;
+            if (sar == 255) (void)gcl_br_get(&br,32);
+        }
+        if (gcl_br_get1(&br)) (void)gcl_br_get1(&br);
+        if (gcl_br_get1(&br)) {
+            (void)gcl_br_get(&br,4);
+            if (gcl_br_get1(&br)) (void)gcl_br_get(&br,24);
+        }
+        if (gcl_br_get1(&br)) { (void)gcl_br_ue(&br); (void)gcl_br_ue(&br); }
+        if (gcl_br_get1(&br)) {
+            uint32_t tick = gcl_br_get(&br,32);
+            uint32_t scale = gcl_br_get(&br,32);
+            if (tick && scale && (!(scale & 1) || tick <= 0x7FFFFFFFU)) {
+                *fps_n = (scale & 1) ? scale : scale / 2;
+                *fps_d = (scale & 1) ? tick * 2 : tick;
+            }
+        }
     }
     *out_w = w; *out_h = h;
     return 0;

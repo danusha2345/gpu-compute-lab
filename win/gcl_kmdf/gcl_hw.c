@@ -339,6 +339,7 @@ static int GclInstallUserVaspace(_In_ GCL_HW_CTX *Hw)
     RtlZeroMemory(Hw->VramSpans, sizeof(Hw->VramSpans));
     Hw->VramReady = FALSE;
     Hw->CodeArenaVidPa = 0ULL;
+    Hw->GraphArenaVidPa = 0ULL;
     if (Hw->First > (256ULL << 20)) {
         ULONGLONG align2m = (2ULL << 20);
         ULONGLONG base = (256ULL << 20);
@@ -346,7 +347,7 @@ static int GclInstallUserVaspace(_In_ GCL_HW_CTX *Hw)
         ULONGLONG limit = (Hw->First & ~(align2m - 1ULL)) - (64ULL << 20);
         const ULONGLONG arenaBytes = (ULONGLONG)GCL_CODE_ARENA_CHUNKS * (ULONGLONG)GCL_CODE_ARENA_CHUNK_BYTES;
         const ULONGLONG cbConstBytes = (2ULL << 20); /* 2 MiB VRAM chunk for CB3 + CB4 */
-        const ULONGLONG graphBytes = (ULONGLONG)GCL_GRAPH_ARENA_BYTES; /* 8 MiB VRAM prebuilt QMD+CB0 */
+        const ULONGLONG graphBytes = (ULONGLONG)GCL_GRAPH_ARENA_BYTES; /* prebuilt QMD+CB0 */
         if (grEnd > base && grEnd < limit) base = grEnd;
         if (limit > base + arenaBytes + cbConstBytes + graphBytes + (16ULL << 20) && Hw->CtrlExtPde0.Cpu && Hw->CodeArenaStagePt.Cpu && Hw->CodeArenaBuf[0].Pa) {
             u64 *epde0 = (u64 *)Hw->CtrlExtPde0.Cpu;
@@ -359,7 +360,8 @@ static int GclInstallUserVaspace(_In_ GCL_HW_CTX *Hw)
             base += cbConstBytes;
             Hw->GraphArenaVidPa = base;
             base += graphBytes;
-            Hw->GraphArenaOff = 0U;
+            Hw->GraphArenaHint = Hw->GraphArenaUsed = 0U;
+            RtlZeroMemory(Hw->GraphArenaBits, sizeof(Hw->GraphArenaBits));
             epde0[19U * 2U + 1U] = GclMakePdeSys(Hw->CodeArenaStagePt.Pa);
             for (cp = 0; cp < 512U; cp++) {
                 spt[cp] = GclMakePteSys(Hw->CodeArenaBuf[0].Pa + (u64)cp * GCL_PG);
@@ -400,16 +402,28 @@ static int GclInstallUserVaspace(_In_ GCL_HW_CTX *Hw)
         }
     }
 
-    /* Initialize 32 GiB multi-PDE1 VASpace free-list (PDE1[4..67]) */
+    /* Split dynamic VA only, leaving physical VRAM and fixed control VAs
+       unchanged. Use absolute page numbers in both allocators. Each
+       boundary is a whole PDE1 (big) or PT (small). This reserves space
+       for peer imports but does not establish a remote mapping. */
+    {
+    const ULONG slot = Hw->VaOrdinal % GCL_VA_PARTITIONS;
+    const ULONG firstPt = GCL_USER_POOL_START_PAGE / 512U;
+    const ULONG pts = GCL_MAX_USER_PTS - firstPt;
+    const ULONG loPt = firstPt + pts * slot / GCL_VA_PARTITIONS;
+    const ULONG hiPt = firstPt + pts * (slot + 1U) / GCL_VA_PARTITIONS;
+    const ULONGLONG loBig = GCL_BIG_PDE1_COUNT * slot / GCL_VA_PARTITIONS;
+    const ULONGLONG hiBig = GCL_BIG_PDE1_COUNT * (slot + 1U) / GCL_VA_PARTITIONS;
     RtlZeroMemory(Hw->BigVaSpans, sizeof(Hw->BigVaSpans));
-    Hw->BigVaSpans[0].StartPage = 0ULL;
-    Hw->BigVaSpans[0].CountPages = GCL_BIG_MAX_PAGES;
+    Hw->BigVaSpans[0].StartPage = loBig * 256ULL * 512ULL;
+    Hw->BigVaSpans[0].CountPages = (hiBig - loBig) * 256ULL * 512ULL;
     Hw->BigVaSpans[0].Used = TRUE;
 
-    /* Initialize free-list with the entire dynamic user VA range */
+    /* Dynamic small-page range for this GPU. */
     RtlZeroMemory(Hw->FreeSpans, sizeof(Hw->FreeSpans));
-    Hw->FreeSpans[0].Start = GCL_USER_POOL_START_PAGE;
-    Hw->FreeSpans[0].Count = GCL_MAX_USER_PAGES - GCL_USER_POOL_START_PAGE;
+    Hw->FreeSpans[0].Start = loPt * 512U;
+    Hw->FreeSpans[0].Count = (hiPt - loPt) * 512U;
+    }
     Hw->FreeSpans[0].Used  = TRUE;
     Hw->FreeSpanCount = 1;
     Hw->TotalMappedPages = 0;
@@ -4250,13 +4264,50 @@ out:
 VOID GclHwGraphsReset(_Inout_ GCL_HW_CTX *Hw)
 {
     ULONG i;
-    GclHwWaitPending(Hw);
+    if (!NT_SUCCESS(GclHwWaitPending(Hw))) return;
     for (i = 0; i < GCL_MAX_GRAPHS; i++) {
         if (Hw->Graphs[i].PushCpu) { ExFreePoolWithTag(Hw->Graphs[i].PushCpu, 'g6DP'); Hw->Graphs[i].PushCpu = NULL; }
     }
     RtlZeroMemory(Hw->Graphs, sizeof(Hw->Graphs));
-    Hw->GraphArenaOff = 0U;
+    Hw->GraphArenaHint = Hw->GraphArenaUsed = 0U;
+    RtlZeroMemory(Hw->GraphArenaBits, sizeof(Hw->GraphArenaBits));
     Hw->LastGraphHandle = 0U;
+}
+
+/* Per-device sequential queue. Graph entries are 256-byte aligned.
+ * Only commit after successful upload, so a failed relocation keeps the
+ * previous allocation live and a failed build consumes no arena space. */
+static BOOLEAN GclGraphFindSpace(GCL_HW_CTX *Hw, ULONG bytes, ULONG *off)
+{
+    RTL_BITMAP map;
+    ULONG index;
+    if (!bytes || (bytes & 255U) || bytes > GCL_GRAPH_ARENA_BYTES - Hw->GraphArenaUsed)
+        return FALSE;
+    RtlInitializeBitMap(&map, Hw->GraphArenaBits, GCL_GRAPH_ARENA_BYTES / 256U);
+    index = RtlFindClearBits(&map, bytes / 256U, Hw->GraphArenaHint);
+    if (index == MAXULONG && Hw->GraphArenaHint)
+        index = RtlFindClearBits(&map, bytes / 256U, 0U);
+    if (index == MAXULONG) return FALSE;
+    *off = index * 256U;
+    return TRUE;
+}
+
+static VOID GclGraphCommitSpace(GCL_HW_CTX *Hw, ULONG off, ULONG bytes)
+{
+    RTL_BITMAP map;
+    RtlInitializeBitMap(&map, Hw->GraphArenaBits, GCL_GRAPH_ARENA_BYTES / 256U);
+    RtlSetBits(&map, off / 256U, bytes / 256U);
+    Hw->GraphArenaUsed += bytes;
+    Hw->GraphArenaHint = (off + bytes == GCL_GRAPH_ARENA_BYTES) ? 0U : (off + bytes) / 256U;
+}
+
+static VOID GclGraphFreeSpace(GCL_HW_CTX *Hw, ULONG off, ULONG bytes)
+{
+    RTL_BITMAP map;
+    RtlInitializeBitMap(&map, Hw->GraphArenaBits, GCL_GRAPH_ARENA_BYTES / 256U);
+    RtlClearBits(&map, off / 256U, bytes / 256U);
+    Hw->GraphArenaUsed -= bytes;
+    Hw->GraphArenaHint = Hw->GraphArenaUsed ? off / 256U : 0U;
 }
 
 NTSTATUS GclHwGraphBuild(
@@ -4266,6 +4317,7 @@ NTSTATUS GclHwGraphBuild(
     _In_ ULONG Count,
     _Out_ ULONG *OutHandle)
 {
+    ULONG *pendingPush = NULL;
     ULONG slot = GCL_MAX_GRAPHS;
     ULONG i, s;
     ULONG curOff;
@@ -4364,12 +4416,11 @@ NTSTATUS GclHwGraphBuild(
             }
         }
     }
-    if (Hw->GraphArenaOff + totalBytes > GCL_GRAPH_ARENA_BYTES) {
+    if (!GclGraphFindSpace(Hw, totalBytes, &curOff)) {
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto out;
     }
 
-    curOff = Hw->GraphArenaOff;
     baseVa = GCL_GRAPH_ARENA_VA_BASE + (ULONGLONG)curOff;
     /* Place DAG semaphores in VOL sysmem (KernelSemBuf + 0x200) matching GclHwGraphExec zeroing */
     dagSemBase = isDag ? (GCL_CTRL_VA_BASE + 12ULL * GCL_PG + 0x200ULL) : 0ULL;
@@ -4601,12 +4652,13 @@ NTSTATUS GclHwGraphBuild(
         }
         pushWords = nw;
         if (nw > 0U) {
-            ULONG *pc = (ULONG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)nw * sizeof(ULONG), 'g6DP');
-            if (pc) {
-                RtlCopyMemory(pc, pb, (SIZE_T)nw * sizeof(ULONG));
-                if (Hw->Graphs[slot].PushCpu) ExFreePoolWithTag(Hw->Graphs[slot].PushCpu, 'g6DP');
-                Hw->Graphs[slot].PushCpu = pc;
+            if (nw > 30U * 1024U || nw > pushBytes / sizeof(ULONG)) {
+                status = STATUS_INVALID_PARAMETER;
+                goto out;
             }
+            pendingPush = (ULONG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)nw * sizeof(ULONG), 'g6DP');
+            if (!pendingPush) { status = STATUS_INSUFFICIENT_RESOURCES; goto out; }
+            RtlCopyMemory(pendingPush, pb, (SIZE_T)nw * sizeof(ULONG));
         }
         chunkUsed += pushBytes + 256U;
     }
@@ -4617,6 +4669,8 @@ NTSTATUS GclHwGraphBuild(
         if (!NT_SUCCESS(status)) goto out;
     }
 
+    Hw->Graphs[slot].PushCpu = pendingPush;
+    pendingPush = NULL;
     Hw->Graphs[slot].Valid = TRUE;
     Hw->Graphs[slot].IsDag = isDag;
     Hw->Graphs[slot].Count = Count;
@@ -4626,11 +4680,12 @@ NTSTATUS GclHwGraphBuild(
     Hw->Graphs[slot].PushVa = isDag ? (baseVa + (ULONGLONG)pushOff) : 0ULL;
     Hw->Graphs[slot].DagSemVa = dagSemBase;
     Hw->Graphs[slot].PushWords = isDag ? pushWords : 0U;
-    if (curOff == Hw->GraphArenaOff) Hw->GraphArenaOff = curOff + totalBytes;
+    GclGraphCommitSpace(Hw, curOff, totalBytes);
     Hw->DataDirty = TRUE;
     GclPublishUmState(Hw);
     *OutHandle = slot + 1U;
 out:
+    if (pendingPush) ExFreePoolWithTag(pendingPush, 'g6DP');
     if (nodeCbOff) ExFreePoolWithTag(nodeCbOff, 'g6LG');
     return status;
 }
@@ -4643,6 +4698,7 @@ NTSTATUS GclHwGraphUpdate(
     _In_ ULONG Count)
 {
     GCL_PREBUILT_GRAPH *g;
+    u32 pendingTail[64];
     ULONG slot, i, s, curOff, totalBytes = 0U;
     ULONG *nodeCbOff = NULL, *nodeCbSize = NULL, *nodeQmdOff = NULL;
     u64 vaSem = GCL_CTRL_VA_BASE + 12ULL * GCL_PG;
@@ -4696,9 +4752,7 @@ NTSTATUS GclHwGraphUpdate(
 
     if (totalBytes <= g->ArenaBytes) {
         curOff = g->ArenaOff; /* Rewrite IN-PLACE: zero arena leak! */
-    } else if (Hw->GraphArenaOff + totalBytes <= GCL_GRAPH_ARENA_BYTES) {
-        curOff = Hw->GraphArenaOff;
-    } else {
+    } else if (!GclGraphFindSpace(Hw, totalBytes, &curOff)) {
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto out;
     }
@@ -4745,7 +4799,7 @@ NTSTATUS GclHwGraphUpdate(
         chunkUsed += cbSz;
 
         if (s + 1U < Count) { qmd = (u32 *)(stage + chunkUsed); chunkUsed += 256U; }
-        else qmd = g->TailQmd;
+        else qmd = pendingTail;
         RtlZeroMemory(qmd, 64 * sizeof(u32));
         qmd[4] = 1U << 6;
         qmd[5] = (s == 0U) ? (0x3fU << 26) : (0x08U << 26);
@@ -4819,12 +4873,16 @@ NTSTATUS GclHwGraphUpdate(
         status = GclHwCopyD2DEx(Hw, GCL_CODE_ARENA_STAGE_VA, baseVa + (ULONGLONG)chunkStartOff, chunkUsed, TRUE);
         if (!NT_SUCCESS(status)) goto out;
     }
+    RtlCopyMemory(g->TailQmd, pendingTail, sizeof(pendingTail));
     g->Count = Count;
     if (curOff != g->ArenaOff) {
+        GclGraphCommitSpace(Hw, curOff, totalBytes);
+        GclGraphFreeSpace(Hw, g->ArenaOff, g->ArenaBytes);
         g->ArenaOff = curOff;
-        g->ArenaBytes = totalBytes;
-        Hw->GraphArenaOff = curOff + totalBytes;
+    } else if (totalBytes < g->ArenaBytes) {
+        GclGraphFreeSpace(Hw, curOff + totalBytes, g->ArenaBytes - totalBytes);
     }
+    g->ArenaBytes = totalBytes;
     g->StartQmdVa = baseVa + (ULONGLONG)nodeQmdOff[0];
     Hw->DataDirty = TRUE;
     GclPublishUmState(Hw);
@@ -4834,19 +4892,20 @@ out:
     return status;
 }
 
-VOID GclHwGraphDestroy(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG Handle)
+NTSTATUS GclHwGraphDestroy(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG Handle)
 {
-    ULONG i;
-    BOOLEAN anyValid = FALSE;
-    if (Handle == 0U || Handle > GCL_MAX_GRAPHS) return;
-    GclHwWaitPending(Hw);
+    GCL_PREBUILT_GRAPH *g;
+    NTSTATUS st;
+    if (Handle == 0U || Handle > GCL_MAX_GRAPHS) return STATUS_INVALID_PARAMETER;
+    g = &Hw->Graphs[Handle - 1U];
+    if (!g->Valid) return STATUS_INVALID_PARAMETER;
+    st = GclHwWaitPending(Hw);
+    if (!NT_SUCCESS(st)) return st;
+    GclGraphFreeSpace(Hw, g->ArenaOff, g->ArenaBytes);
     if (Hw->Graphs[Handle - 1U].PushCpu) { ExFreePoolWithTag(Hw->Graphs[Handle - 1U].PushCpu, 'g6DP'); Hw->Graphs[Handle - 1U].PushCpu = NULL; }
     Hw->Graphs[Handle - 1U].Valid = FALSE;
     if (Hw->LastGraphHandle == Handle) Hw->LastGraphHandle = 0U;
-    for (i = 0; i < GCL_MAX_GRAPHS; i++) {
-        if (Hw->Graphs[i].Valid) { anyValid = TRUE; break; }
-    }
-    if (!anyValid) Hw->GraphArenaOff = 0U;
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS GclHwGraphExec(
@@ -4980,7 +5039,7 @@ NTSTATUS GclHwGraphExec(
 
 VOID GclHwArenaReset(_Inout_ GCL_HW_CTX *Hw)
 {
-    GclHwWaitPending(Hw);
+    if (!NT_SUCCESS(GclHwWaitPending(Hw))) return;
     Hw->CodeArenaChunk = 0U;
     Hw->CodeArenaOff = 0U;
     Hw->LastGraphHandle = 0U;

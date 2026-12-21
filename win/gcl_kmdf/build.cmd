@@ -17,6 +17,7 @@ if "%GCL_NO_RUSTC%"=="" (
 )
 
 set "SHIM_FLAGS="
+if "%1"=="pair" set "SHIM_FLAGS=/DGCL_VA_PARTITIONS=2"
 if "%1"=="stub" set "SHIM_FLAGS=/DGCL_STUB_CALLBACKS"
 
 pushd "%DIR%" || exit /b 1

@@ -574,6 +574,12 @@ extern "C" __global__ void k_enc_me_p16x16(
     }
 }
 
+/* Decoder GPU kernel: keep the complete coded UV plane after the visible
+ * Y rows, then store the remaining coded Y rows in the unused tail. */
+__device__ __forceinline__ int gcl_dec_y_row(int y, int display_h, int coded_h) {
+    return y < display_h ? y : y + (coded_h >> 1);
+}
+
 /* Decoder GPU kernel: supports all 3 MB modes in VRAM:
  *   in_mode[mb_idx] == 0: I_16x16 (Intra DC pred + 4x4 IDCT)
  *   in_mode[mb_idx] == 1: P_Skip (MV-shifted copy from ref_y/ref_uv)
@@ -595,9 +601,14 @@ extern "C" __global__ void k_dec_mb_idct_recon(
     int uv_pitch,
     int mb_w,
     int mb_h,
-    int w,
-    int h,
+    int display_w,
+    int display_h,
     int qp) {
+    // H.264 prediction uses the coded picture, including the cropped border.
+    // NV12's UV plane still starts immediately after display_h visible Y rows.
+    const int w = mb_w * 16;
+    const int h = mb_h * 16;
+    (void)display_w;
     int mb_idx = (int)blockIdx.x;
     if (mb_idx >= mb_w * mb_h) return;
     int t = (int)threadIdx.x;
@@ -619,8 +630,8 @@ extern "C" __global__ void k_dec_mb_idct_recon(
                 int sy = by + r;
                 if (sy < h) {
                     int rsy = gcl_clamp_i(sy + dy_y, h - 1);
-                    const uint8_t *sr = ref_y + rsy * ref_y_pitch;
-                    uint8_t *dr = out_y + sy * y_pitch;
+                    const uint8_t *sr = ref_y + gcl_dec_y_row(rsy, display_h, h) * ref_y_pitch;
+                    uint8_t *dr = out_y + gcl_dec_y_row(sy, display_h, h) * y_pitch;
                     for (int c = 0; c < 4 && (bx + c) < w; c++) {
                         dr[bx + c] = sr[gcl_clamp_i(bx + c + dx_y, w - 1)];
                     }
@@ -700,9 +711,9 @@ extern "C" __global__ void k_dec_mb_idct_recon(
                     int sy = by + r;
                     if (sy < h) {
                         int pval = (mode == 2 && ref_y)
-                            ? (int)ref_y[gcl_clamp_i(sy + dy_y, h - 1) * ref_y_pitch + rsx]
+                            ? (int)ref_y[gcl_dec_y_row(gcl_clamp_i(sy + dy_y, h - 1), display_h, h) * ref_y_pitch + rsx]
                             : pred_dc;
-                        out_y[sy * y_pitch + sx] = (uint8_t)gcl_clip255(pval + delta[r]);
+                        out_y[gcl_dec_y_row(sy, display_h, h) * y_pitch + sx] = (uint8_t)gcl_clip255(pval + delta[r]);
                     }
                 }
             }

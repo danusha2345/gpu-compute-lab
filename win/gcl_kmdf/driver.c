@@ -83,7 +83,26 @@ typedef struct _GCL6_PROG {
     ULONG Cb4Bytes;
 } GCL6_PROG;
 
-static volatile LONG g_GclDevIdx = -1;
+/* Keep a device's number across prepare/release cycles. A new
+ * device may reuse the number only after the old object has gone. */
+#if GCL_VA_PARTITIONS > 1
+#define GCL_SLOT_COUNT GCL_VA_PARTITIONS
+#else
+#define GCL_SLOT_COUNT 10U
+#endif
+static volatile LONG g_GclSlots[GCL_SLOT_COUNT];
+static ULONG GclClaimSlot(VOID)
+{
+    ULONG slot;
+    for (slot = 0; slot < GCL_SLOT_COUNT; ++slot) {
+        if (InterlockedCompareExchange(&g_GclSlots[slot], 1, 0) == 0) break;
+    }
+    return slot;
+}
+static VOID GclReleaseSlot(ULONG slot)
+{
+    if (slot < GCL_SLOT_COUNT) InterlockedExchange(&g_GclSlots[slot], 0);
+}
 
 typedef struct _GCL6_DEV_EXT {
     volatile LONG FastActive;
@@ -96,6 +115,7 @@ typedef struct _GCL6_DEV_EXT {
     WDFFILEOBJECT UmOwner;
     WDFFILEOBJECT GraphOwners[GCL_MAX_GRAPHS];
     ULONG DevIdx;
+    BOOLEAN OwnsSlot;
     BOOLEAN HasLegacyLink;
     PUCHAR Bar0;
     SIZE_T Bar0Len;
@@ -305,13 +325,29 @@ static VOID Gcl6FreeUvaPin(_Inout_ GCL6_DEV_EXT *ext, _In_ ULONG idx)
     RtlZeroMemory(p, sizeof(*p));
 }
 
+/* Serialize cleanup with both dispatch paths. The WDM fast path already
+ * falls back to the sequential queue while FastActive is occupied. */
+static BOOLEAN Gcl6EnterDevice(GCL6_DEV_EXT *ext)
+{
+    LARGE_INTEGER delay;
+    delay.QuadPart = -10000LL;
+    while (InterlockedCompareExchange(&ext->FastActive, 1, 0) != 0) {
+        if (KeGetCurrentIrql() <= APC_LEVEL) KeDelayExecutionThread(KernelMode, FALSE, &delay);
+        else return FALSE;
+    }
+    return TRUE;
+}
+
 VOID Gcl6EvtFileCleanup(_In_ WDFFILEOBJECT FileObject)
 {
     WDFDEVICE dev = WdfFileObjectGetDevice(FileObject);
     GCL6_DEV_EXT *ext = Gcl6GetDevExt(dev);
     ULONG i;
     BOOLEAN dmaQuiesced = TRUE;
-    NTSTATUS wst = GclHwWaitPending(&ext->Hw);
+    NTSTATUS wst;
+    /* File cleanup runs at PASSIVE_LEVEL. */
+    if (!Gcl6EnterDevice(ext)) return;
+    wst = GclHwWaitPending(&ext->Hw);
     if (!NT_SUCCESS(wst)) {
         ULONG prevGrTag = ext->Hw.PendingTag;
         ULONG prevCe2Tag = ext->Hw.Ce2PendingTag;
@@ -440,10 +476,11 @@ VOID Gcl6EvtFileCleanup(_In_ WDFFILEOBJECT FileObject)
         }
     }
     for (i = 0; i < GCL_MAX_GRAPHS; i++) {
+        /* Leave an unsynchronized graph reserved until device restart.
+         * Its file object must never be dereferenced once cleanup returns. */
         if (ext->GraphOwners[i] == FileObject) {
-            if (dmaQuiesced) {
-                GclHwGraphDestroy(&ext->Hw, i + 1U);
-            }
+            if (dmaQuiesced && !NT_SUCCESS(GclHwGraphDestroy(&ext->Hw, i + 1U)))
+                dmaQuiesced = FALSE;
             ext->GraphOwners[i] = NULL;
         }
     }
@@ -470,10 +507,11 @@ VOID Gcl6EvtFileCleanup(_In_ WDFFILEOBJECT FileObject)
             WdfSpinLockRelease(ext->HwLock);
             if (oldCode) ExFreePoolWithTag(oldCode, '6LCG');
         }
-        if (dmaQuiesced && freedAnyProg && !anyProgLeft) {
+        if (dmaQuiesced && freedAnyProg && !anyProgLeft && !ext->Hw.GraphArenaUsed) {
             GclHwArenaReset(&ext->Hw);
         }
     }
+    InterlockedExchange(&ext->FastActive, 0);
 }
 
 static VOID Gcl6UnpinUserLocked(_Inout_ GCL6_DEV_EXT *ext)
@@ -578,6 +616,14 @@ NTSTATUS Gcl6EvtPrepareHardware(
             }
         }
     }
+    if (ext->DevIdx == 0U && !ext->HasLegacyLink) {
+        DECLARE_CONST_UNICODE_STRING(legacyNt, L"\\Device\\GclKmdf0");
+        DECLARE_CONST_UNICODE_STRING(legacyDos, L"\\DosDevices\\GclKmdf");
+        if (NT_SUCCESS(IoCreateSymbolicLink((PUNICODE_STRING)&legacyDos, (PUNICODE_STRING)&legacyNt))) {
+            ext->HasLegacyLink = TRUE;
+        }
+    }
+
     return STATUS_SUCCESS;
 }
 
@@ -625,6 +671,16 @@ NTSTATUS Gcl6EvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resourc
     return STATUS_SUCCESS;
 }
 
+static EVT_WDF_OBJECT_CONTEXT_DESTROY Gcl6DestroyDevice;
+static VOID Gcl6DestroyDevice(_In_ WDFOBJECT Object)
+{
+    GCL6_DEV_EXT *ext = Gcl6GetDevExt(Object);
+    if (ext && ext->OwnsSlot) {
+        ext->OwnsSlot = FALSE;
+        GclReleaseSlot(ext->DevIdx);
+    }
+}
+
 NTSTATUS Gcl6EvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceInit)
 {
     NTSTATUS st;
@@ -633,26 +689,27 @@ NTSTATUS Gcl6EvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
     WDFDEVICE dev;
     WDF_IO_QUEUE_CONFIG qcfg;
     GCL6_DEV_EXT *ext;
-    ULONG devIdx = (ULONG)InterlockedIncrement(&g_GclDevIdx);
+    ULONG devIdx = GclClaimSlot();
     WCHAR ntBuf[]  = L"\\Device\\GclKmdf0";
     WCHAR dosBuf[] = L"\\DosDevices\\GclKmdf0";
     UNICODE_STRING ntName, dosName;
     UNREFERENCED_PARAMETER(Driver);
 
-    if (devIdx > 9U) return STATUS_INSUFFICIENT_RESOURCES;
+    if (devIdx >= GCL_SLOT_COUNT) return STATUS_INSUFFICIENT_RESOURCES;
     ntBuf[15] = (WCHAR)(L'0' + devIdx);
     dosBuf[19] = (WCHAR)(L'0' + devIdx);
     RtlInitUnicodeString(&ntName, ntBuf);
     RtlInitUnicodeString(&dosName, dosBuf);
 
     st = WdfDeviceInitAssignName(DeviceInit, &ntName);
-    if (!NT_SUCCESS(st)) return st;
+    if (!NT_SUCCESS(st)) { GclReleaseSlot(devIdx); return st; }
 
     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnp);
     pnp.EvtDevicePrepareHardware = Gcl6EvtPrepareHardware;
     pnp.EvtDeviceReleaseHardware = Gcl6EvtReleaseHardware;
     WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnp);
-    WdfDeviceInitAssignWdmIrpPreprocessCallback(DeviceInit, Gcl6WdmIoctlPreprocess, IRP_MJ_DEVICE_CONTROL, NULL, 0);
+    st = WdfDeviceInitAssignWdmIrpPreprocessCallback(DeviceInit, Gcl6WdmIoctlPreprocess, IRP_MJ_DEVICE_CONTROL, NULL, 0);
+    if (!NT_SUCCESS(st)) { GclReleaseSlot(devIdx); return st; }
     {
         WDF_FILEOBJECT_CONFIG fcfg;
         WDF_FILEOBJECT_CONFIG_INIT(&fcfg, NULL, NULL, Gcl6EvtFileCleanup);
@@ -660,25 +717,23 @@ NTSTATUS Gcl6EvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
     }
 
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attrs, GCL6_DEV_EXT);
+    attrs.EvtDestroyCallback = Gcl6DestroyDevice;
     st = WdfDeviceCreate(&DeviceInit, &attrs, &dev);
-    if (!NT_SUCCESS(st)) return st;
+    if (!NT_SUCCESS(st)) { GclReleaseSlot(devIdx); return st; }
 
     ext = Gcl6GetDevExt(dev);
     RtlZeroMemory(ext, sizeof(*ext));
     ext->DevIdx = devIdx;
+    ext->OwnsSlot = TRUE;
+    ext->Hw.VaOrdinal = devIdx;
     ext->VramBytes = 24ULL * 1024ULL * 1024ULL * 1024ULL;
-    st = WdfSpinLockCreate(WDF_NO_OBJECT_ATTRIBUTES, &ext->HwLock);
+    WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+    attrs.ParentObject = dev;
+    st = WdfSpinLockCreate(&attrs, &ext->HwLock);
     if (!NT_SUCCESS(st)) return st;
 
     st = WdfDeviceCreateSymbolicLink(dev, &dosName);
     if (!NT_SUCCESS(st)) return st;
-
-    if (devIdx == 0U) {
-        DECLARE_CONST_UNICODE_STRING(legacyDos, L"\\DosDevices\\GclKmdf");
-        if (NT_SUCCESS(IoCreateSymbolicLink((PUNICODE_STRING)&legacyDos, &ntName))) {
-            ext->HasLegacyLink = TRUE;
-        }
-    }
 
     WDF_IO_QUEUE_CONFIG_INIT_DEFAULT_QUEUE(&qcfg, WdfIoQueueDispatchSequential);
     qcfg.EvtIoDeviceControl = Gcl6EvtIoDeviceControl;
@@ -762,7 +817,10 @@ VOID Gcl6EvtIoDeviceControl(
     PVOID buf = NULL;
     UNREFERENCED_PARAMETER(OutputBufferLength);
 
-    while (InterlockedCompareExchange(&ext->FastActive, 1, 0) != 0) YieldProcessor();
+    if (!Gcl6EnterDevice(ext)) {
+        WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_BUSY, 0);
+        return;
+    }
 
     if (IoControlCode == IOCTL_GCL6_MAP_DOORBELL && OutputBufferLength >= sizeof(GCL6_UM_DOORBELL)) {
         GCL6_UM_DOORBELL *um = NULL;
@@ -1240,17 +1298,30 @@ VOID Gcl6EvtIoDeviceControl(
                             status = STATUS_INVALID_PARAMETER;
                         }
                     } else if (hdr[1] == GCL6_OP_UNLOAD) {
-                        ULONG i;
-                        WdfSpinLockAcquire(ext->HwLock);
-                        for (i = 0; i < GCL6_MAX_PROGS; i++) {
-                            ext->Progs[i].Used = FALSE;
-                            ext->Progs[i].CodeVa = 0ULL;
-                            ext->Progs[i].Cb2Va = 0ULL;
+                        /* Each request names one program, not all modules. */
+                        ULONG id = (ULONG)hdr[2];
+                        PUCHAR old = NULL;
+                        if (!id || id > GCL6_MAX_PROGS || id != hdr[2] ||
+                            !ext->Progs[id - 1U].Used ||
+                            ext->Progs[id - 1U].Owner != WdfRequestGetFileObject(Request)) {
+                            status = STATUS_INVALID_PARAMETER;
+                        } else if (NT_SUCCESS(status = GclHwWaitPending(&ext->Hw))) {
+                            ULONG i;
+                            old = ext->Progs[id - 1U].Code;
+                            RtlZeroMemory(&ext->Progs[id - 1U], sizeof(ext->Progs[0]));
+                            if (ext->Hw.LastCodePtr == old) {
+                                ext->Hw.LastCodePtr = NULL;
+                                ext->Hw.LastCodeBytes = 0U;
+                                ext->Hw.Qmd0Init = FALSE;
+                                ext->Hw.PushInit = FALSE;
+                            }
+                            if (old) ExFreePoolWithTag(old, '6LCG');
+                            if (!ext->Hw.GraphArenaUsed) {
+                                for (i = 0; i < GCL6_MAX_PROGS && !ext->Progs[i].Used; ++i) {}
+                                if (i == GCL6_MAX_PROGS) GclHwArenaReset(&ext->Hw);
+                            }
+                            rep[2] = 0ULL;
                         }
-                        WdfSpinLockRelease(ext->HwLock);
-                        GclHwArenaReset(&ext->Hw);
-                        GclHwGraphsReset(&ext->Hw);
-                        rep[2] = 0ULL;
                     } else if (hdr[1] == GCL6_OP_SET_CB3 && req->put_ptr && req->put_bytes > 0 && req->put_bytes <= GCL_CB3_MAX_BYTES) {
                         __try {
                             ProbeForRead((PVOID)(ULONG_PTR)req->put_ptr, req->put_bytes, 1);
@@ -1328,6 +1399,9 @@ VOID Gcl6EvtIoDeviceControl(
                                         if (NT_SUCCESS(status)) {
                                             if (handle >= 1U && handle <= GCL_MAX_GRAPHS) {
                                                 ext->GraphOwners[handle - 1U] = WdfRequestGetFileObject(Request);
+                                                rep[3] = ext->Hw.GraphArenaUsed;
+                                                rep[4] = ext->Hw.Graphs[handle - 1U].ArenaOff;
+                                                rep[5] = ext->Hw.Graphs[handle - 1U].ArenaBytes;
                                             }
                                             rep[2] = (ULONGLONG)handle;
                                         }
@@ -1339,9 +1413,16 @@ VOID Gcl6EvtIoDeviceControl(
                         }
                     } else if (hdr[1] == GCL6_OP_GRAPH_DESTROY) {
                         ULONG gh = (ULONG)hdr[2];
-                        if (gh >= 1U && gh <= GCL_MAX_GRAPHS) ext->GraphOwners[gh - 1U] = NULL;
-                        GclHwGraphDestroy(&ext->Hw, gh);
-                        rep[2] = 1ULL;
+                        if (!gh || gh > GCL_MAX_GRAPHS || gh != hdr[2] ||
+                            ext->GraphOwners[gh - 1U] != WdfRequestGetFileObject(Request)) {
+                            status = STATUS_INVALID_PARAMETER;
+                        } else {
+                            status = GclHwGraphDestroy(&ext->Hw, gh);
+                            if (NT_SUCCESS(status)) {
+                                ext->GraphOwners[gh - 1U] = NULL;
+                                rep[2] = 1ULL;
+                            }
+                        }
                     } else if (hdr[1] == GCL6_OP_VMM_RESERVE_VA) {
                         ULONGLONG gpuVa = 0ULL;
                         ULONG pages = 0U, bi;

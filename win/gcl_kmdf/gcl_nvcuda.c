@@ -4,6 +4,7 @@
  * without recompilation.
  */
 #include <windows.h>
+#include <stddef.h>
 #include <intrin.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -32,6 +33,7 @@ typedef void *CUevent;
 #define CUDA_ERROR_INVALID_IMAGE 200
 #define CUDA_ERROR_FILE_NOT_FOUND 301
 #define CUDA_ERROR_INVALID_CONTEXT 201
+#define CUDA_ERROR_INVALID_HANDLE 400
 #define CUDA_ERROR_NOT_FOUND 500
 #define CUDA_ERROR_NOT_READY 600
 #define CUDA_ERROR_NOT_SUPPORTED 801
@@ -81,6 +83,7 @@ typedef struct {
     int max_blocks_per_sm;
     char dev_name[96];
     int ctx_marker;
+    uintptr_t d2h_first, d2h_end; /* conservative union of pending pinned writes */
     uint32_t nbatch;
     GCL6_LAUNCH_EX batch[GCL_MAX_BATCH];
     uint64_t batch_code_va[GCL_MAX_BATCH];
@@ -95,6 +98,7 @@ typedef struct {
     uint64_t peer_enabled_mask;
     GCL6_UM_DOORBELL um;
     int um_ready;
+    uint64_t um_epoch;
     uint32_t um_last_pid;
     int um_dirty;
     int hw_pending;
@@ -109,8 +113,14 @@ typedef struct {
     int dev_cs_init;
     uint64_t last_gr_stream;
     int gr_multi_stream;
+    uint32_t nb_graph_tag;
+    uint64_t nb_graph_epoch, nb_graph_stream;
+    uint64_t ce_upload_stream;
+    uint32_t ce_upload_tag;
     int gr_all_nonblocking;
     uint32_t h2d_ring_ce2_tag[2];
+    uint8_t *graph_read_host;
+    uint64_t graph_read_va;
     uint8_t *h2d_ring_host;
     uint64_t h2d_ring_va;
     uint32_t h2d_ring_bank;
@@ -168,16 +178,17 @@ typedef struct {
     size_t comp_sz;
     size_t uncomp_len;
     int comp_is_zstd;
-    const uint8_t *cb3;
-    size_t cb3_sz;
-    uint64_t cb3_va;
-    int cb3_dev;
-    int cb3_checked;
-    uint8_t *cb4;
-    size_t cb4_sz;
-    uint64_t cb4_va;
-    int cb4_dev;
-    int cb4_checked;
+    /* CB4 relocations contain device-local global addresses. */
+    struct {
+        const uint8_t *cb3;
+        size_t cb3_sz;
+        uint64_t cb3_va;
+        int cb3_checked;
+        uint8_t *cb4;
+        size_t cb4_sz;
+        uint64_t cb4_va;
+        int cb4_checked;
+    } constants[GCL_MAX_DEVS];
     uint64_t text_bloom[2];
     const char *single_text_name;
     uint32_t text_cnt;
@@ -212,7 +223,11 @@ typedef struct {
 typedef struct {
     LARGE_INTEGER ts;
     int recorded;
-    int ts_pending;
+    int complete;
+    uint32_t gr_tag, ce_tag;
+    uint64_t generation;
+    uint64_t um_epoch;
+    uint64_t capture_id;
     int32_t cap_node_plus1;
     unsigned int flags;
     int dev;
@@ -235,6 +250,18 @@ static int g_nvcuda_log = -1;
 static void ensure_um_doorbell(int dev);
 static inline int gcl_stream_is_nb_raw(CUstream h) {
     return ((uintptr_t)h > 4096U) && (((const uint32_t *)h)[0] == 0x5354524DU) && ((((const uint32_t *)h)[1] & 1U) != 0U);
+}
+/* Under dev_cs, prove only the last nonblocking graph is outstanding on
+ * GR. Earlier work from the upload stream must be complete before CE2
+ * can proceed. Never retire the graph's fence when only CE2 completes. */
+static int gcl_independent_graph(gcl_drv_dev *dc, CUstream stream) {
+    if (!dc->hw_pending || dc->nbatch || dc->d2d_q_cnt || dc->w32_cnt ||
+        !dc->um_ready || !dc->um.sem_va || dc->um_epoch != dc->nb_graph_epoch ||
+        !dc->nb_graph_tag || dc->pending_tag != dc->nb_graph_tag ||
+        dc->nb_graph_stream == (uint64_t)(uintptr_t)stream ||
+        !gcl_stream_is_nb_raw(stream)) return 0;
+    volatile uint32_t *sem=(volatile uint32_t *)(uintptr_t)dc->um.sem_va;
+    return (sem[0x100/4+19]&1U) && (int32_t)(*sem-(dc->nb_graph_tag-1U))>=0;
 }
 static inline CUresult gcl_wait_ce2_tag(gcl_drv_dev *dc, uint32_t tag) {
     if (!tag || !dc->um_ready) return CUDA_SUCCESS;
@@ -418,7 +445,11 @@ static CUresult flush_dev_w32_why(int dev, int why) {
         g_w32_init = 1;
     }
     if (g_no_um_gpfifo < 0) g_no_um_gpfifo = getenv("GCL6_NO_UM_GPFIFO") ? 1 : 0;
-    if (!g_no_um_gpfifo && dc->um_ready && dc->um.push_va != 0ULL && cnt <= 128U) {
+    if (!g_no_um_gpfifo && dc->um_ready && dc->um.push_va != 0ULL && dc->um.push_bytes >= 8192U && cnt <= 128U) {
+        /* Any regular IOCTL can republish PUT, bank tags and CE state.
+         * Serialize its snapshot with UM through doorbell publication.
+         * Lock order: dev_cs, then g_um_cs. P2P already uses dev_cs. */
+        if (g_cs_init) EnterCriticalSection(&g_um_cs);
         volatile uint32_t *um_state = (volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x100);
         if (um_state[3] == dc->um.userd_sel && (um_state[4] & 1U) == 0U) {
             volatile uint32_t *sem = (volatile uint32_t *)(uintptr_t)dc->um.sem_va;
@@ -491,14 +522,16 @@ static CUresult flush_dev_w32_why(int dev, int why) {
                 MemoryBarrier();
                 um_state[2] = 1U;
                 *gp_put = next_put;
-                _ReadWriteBarrier();
+                _mm_sfence();
                 *doorbell = dc->um.runlist << 16;
                 dc->hw_pending = 1;
                 dc->pending_tag = tag;
+                if (g_cs_init) LeaveCriticalSection(&g_um_cs);
                 if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
                 return CUDA_SUCCESS;
             }
         }
+        if (g_cs_init) LeaveCriticalSection(&g_um_cs);
     }
     uint64_t local_va[128];
     uint32_t local_val[128];
@@ -554,6 +587,10 @@ static CUresult flush_dev_batch(int dev) {
     }
     if (!getenv("GCL6_NO_UM_GPFIFO") && n <= (GCL_MAX_BATCH / 2U) && dc->um_ready &&
         dc->um.push_va != 0ULL && dc->um.push_bytes >= 8192U && dc->um.cb_bytes >= (64U * 8192U) && dc->um.qmd_bytes >= (64U * 4096U)) {
+        /* Any regular IOCTL can republish PUT, bank tags and CE state.
+         * Serialize its snapshot with UM through doorbell publication.
+         * Lock order: dev_cs, then g_um_cs. P2P already uses dev_cs. */
+        if (g_cs_init) EnterCriticalSection(&g_um_cs);
         volatile uint32_t *um_state = (volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x100);
         if (um_state[3] == dc->um.userd_sel && (um_state[4] & 1U) == 0U) {
             uint64_t lmem_va = ((uint64_t)um_state[13] << 32) | (uint64_t)um_state[12];
@@ -783,16 +820,18 @@ static CUresult flush_dev_batch(int dev) {
                     MemoryBarrier();
                     um_state[2] = 1U;
                     *gp_put = next_put;
-                    _ReadWriteBarrier();
+                    _mm_sfence();
                     *doorbell = dc->um.runlist << 16;
                     dc->hw_pending = 1;
                     dc->pending_tag = tag;
+                    if (g_cs_init) LeaveCriticalSection(&g_um_cs);
                     if (g_um_stats) InterlockedIncrement64(&g_st_um);
                     if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
                     return CUDA_SUCCESS;
                 }
             }
         }
+        if (g_cs_init) LeaveCriticalSection(&g_um_cs);
     }
 
     if (n == 1 && dc->batch[0].prog_id != 0xFFFFU &&
@@ -954,13 +993,15 @@ static CUresult sync_dev_hw(int dev) {
             return CUDA_SUCCESS;
         }
     }
+    /* Keep pending visible until the blocking sync actually returns. */
+    uint64_t r = 0;
+    int failed = drv_req(dc->h, GCL6_OP_SYNC, 0, 0, NULL, 0, &r, NULL) != 0;
     dc->hw_pending = 0;
     dc->pending_tag = 0;
     dc->gr_multi_stream = 0;
     dc->gr_all_nonblocking = 1;
     dc->last_gr_stream = 0ULL;
-    uint64_t r = 0;
-    if (drv_req(dc->h, GCL6_OP_SYNC, 0, 0, NULL, 0, &r, NULL) != 0) {
+    if (failed) {
         uint64_t hdr[8] = { GCL6_MAGIC, GCL6_OP_HW_STATUS, 0, 0, 0, 0, 0, 0 }, rep[8] = { 0 };
         GCL6_REQ_PKT pkt = { (uint64_t)(uintptr_t)hdr, 64, 0, (uint64_t)(uintptr_t)rep, 64, 0, 0, 0, 0 };
         DWORD r2 = 0;
@@ -974,8 +1015,10 @@ static CUresult sync_dev_hw(int dev) {
             fflush(stderr);
             dump_hang_diag(dc->h, "SYNC");
         }
+        /* Invalidate the old fence namespace even if reset itself fails. */
+        ++dc->um_epoch;
+        dc->um_ready = 0;
         if (drv_req(dc->h, GCL6_OP_RESET_CHANNEL, 0, 0, NULL, 0, NULL, NULL) == 0) {
-            dc->um_ready = 0;
             if (!dc->dev_cs_init) { InitializeCriticalSection(&dc->dev_cs); dc->dev_cs_init = 1; }
             dc->um_dirty = 1;
         }
@@ -1085,12 +1128,18 @@ static gcl_drv_buf *find_buf_dev(uint64_t va, int dev, uint64_t *off) {
 static void *g_et_primary_ctx[GCL_MAX_DEVS] = { 0 };
 static void *get_et_primary_ctx(int dev);
 
-static int ctx_to_dev(CUcontext ctx) {
-    if (!ctx) return g_cur_dev;
+/* Explicit peer endpoints must never fall back to the current GPU:
+ * different devices can own identical numerical VAs. */
+static int gcl_context_ordinal(CUcontext ctx) {
+    if (!ctx) return -1;
     for (int i = 0; i < g_ndevs; i++) {
         if (ctx == &g_devs[i].ctx_marker || (g_et_primary_ctx[i] && ctx == g_et_primary_ctx[i])) return i;
     }
-    return g_cur_dev;
+    return -1;
+}
+static int ctx_to_dev(CUcontext ctx) {
+    int dev = gcl_context_ordinal(ctx);
+    return dev < 0 ? g_cur_dev : dev;
 }
 
 static gcl_drv_buf *find_buf_cur_first(uint64_t va, uint64_t *off) {
@@ -1300,6 +1349,41 @@ DLLEXPORT int gclQueryPciIds(int dev, uint32_t *pciDeviceId, uint32_t *pciSubsys
     return 0;
 }
 
+/* CUELF parameter records may describe both pointers and 64-bit scalars as
+ * 8-byte CBANK values. Accept explicit symbol@ordinal annotations only.
+ * An annotation identifies a pointer, never a particular host allocation. */
+static char g_host_args[4096];
+static int g_probe_device = -1;
+static CUresult gcl_query_hw_pending_locked(int dev);
+static int gcl_host_arg_selected(const char *name, unsigned ordinal) {
+    size_t n = strlen(name);
+    const char *s = g_host_args;
+    while (*s) {
+        const char *end = strchr(s,';');
+        if (!end) end = s + strlen(s);
+        if ((size_t)(end-s) >= n+2 && !memcmp(s,name,n) && s[n]=='@') {
+            const char *p=s+n+1;
+            unsigned v=0;
+            while (p<end && *p>='0' && *p<='9' && v<256) v=v*10+(unsigned)(*p++-'0');
+            if (p==end && v==ordinal && v<256) return 1;
+        }
+        if (!*end) break;
+        s=end+1;
+    }
+    return 0;
+}
+static CUresult gcl_resolve_host_args(int dev, const gcl_drv_func *fn, GCL6_LAUNCH_EX *ex);
+
+/* KMDF publishes GclKmdf0..9 in arrival order. Select the physical
+ * handle before INIT or HW_BOOT, so independent processes using different
+ * boards never open or clean up the other board. CUDA ordinal becomes 0.
+ * A launcher should verify the PCI address after each driver rebind. */
+static int gcl_kmdf_index(const char *value) {
+    if (!value) return -1;
+    if (value[0] < '0' || value[0] > '9' || value[1]) return -2;
+    return value[0] - '0';
+}
+
 DLLEXPORT CUresult cuInit(unsigned int Flags) {
     (void)Flags;
     if (nlog_enabled()) {
@@ -1310,15 +1394,30 @@ DLLEXPORT CUresult cuInit(unsigned int Flags) {
     EnterCriticalSection(&g_cs);
     if (!g_inited) {
         if (getenv("GCL6_AFTER_LOG")) g_after_glob = 1;
+        const char *probe=getenv("GCL6_PROBE_DEVICE");
+        if (probe && probe[0]>='0' && probe[0]<='9' && !probe[1]) g_probe_device=probe[0]-'0';
+        DWORD host_n=GetEnvironmentVariableA("GCL6_HOST_POINTER_ARGS",g_host_args,sizeof(g_host_args));
+        if (!host_n || host_n>=sizeof(g_host_args)) g_host_args[0]=0;
         const char *noboot = getenv("GCL6_NO_HW_BOOT");
-        for (int i = 0; i < GCL_MAX_DEVS; i++) {
+        int selected = gcl_kmdf_index(getenv("GCL6_KMDF_INDEX"));
+        if (selected == -2) {
+            LeaveCriticalSection(&g_cs);
+            return CUDA_ERROR_INVALID_DEVICE;
+        }
+        int end = selected < 0 ? 10 : selected + 1;
+        for (int i = selected < 0 ? 0 : selected; i < end; i++) {
             char path[32];
             snprintf(path, sizeof(path), "\\\\.\\GclKmdf%d", i);
             HANDLE h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
-            if (h == INVALID_HANDLE_VALUE && i == 0) {
+            DWORD open_error = h == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+            if (i == 0 && selected < 0 && (open_error == ERROR_FILE_NOT_FOUND || open_error == ERROR_PATH_NOT_FOUND)) {
                 h = CreateFileA("\\\\.\\GclKmdf", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
             }
-            if (h == INVALID_HANDLE_VALUE) break;
+            if (h == INVALID_HANDLE_VALUE) {
+                if (selected < 0 && (open_error == ERROR_FILE_NOT_FOUND || open_error == ERROR_PATH_NOT_FOUND)) continue;
+                NLOG("[nvcuda] cannot open KMDF device %d error=%lu\n",i,open_error);
+                break;
+            }
             gcl_drv_dev *dc = &g_devs[g_ndevs];
             memset(dc, 0, sizeof(*dc));
             dc->h = h;
@@ -1328,14 +1427,22 @@ DLLEXPORT CUresult cuInit(unsigned int Flags) {
                 uint64_t boot_hdr[8] = { GCL6_MAGIC, GCL6_OP_HW_BOOT, 0, 0, 0, 0, 0, 0 };
                 GCL6_REQ_PKT bpkt = { (uint64_t)(uintptr_t)boot_hdr, 64, 0, (uint64_t)(uintptr_t)boot_rep, 64, 0, 0, 0, 0 };
                 DWORD br = 0;
-                gcl_ioctl(h, IOCTL_GCL6_REQ, &bpkt, sizeof(bpkt), &bpkt, sizeof(bpkt), &br, NULL);
-                dc->hw_ready = boot_rep[2];
+                BOOL boot_ok = gcl_ioctl(h, IOCTL_GCL6_REQ, &bpkt, sizeof(bpkt), &bpkt, sizeof(bpkt), &br, NULL);
+                DWORD boot_err = boot_ok ? ERROR_SUCCESS : GetLastError();
+                dc->hw_ready = boot_ok && boot_rep[2];
                 if (!dc->hw_ready) {
+                    fprintf(stderr, "[nvcuda] KMDF index=%d boot ioctl=%d gle=%lu\n", i, (int)boot_ok, (unsigned long)boot_err);
                     fprintf(stderr, "[nvcuda] HW_BOOT fail ready=0 stage=%u rc=%d r4=0x%llx r5=0x%llx r6=0x%llx r7=0x%llx\n",
                             (uint32_t)(boot_rep[3] >> 32), (int32_t)(uint32_t)boot_rep[3],
                             (unsigned long long)boot_rep[4], (unsigned long long)boot_rep[5],
                             (unsigned long long)boot_rep[6], (unsigned long long)boot_rep[7]);
                     fflush(stderr);
+                    if (selected >= 0) {
+                        CloseHandle(h);
+                        dc->h = NULL;
+                        LeaveCriticalSection(&g_cs);
+                        return CUDA_ERROR_NO_DEVICE;
+                    }
                 }
             }
             drv_req(h, GCL6_OP_MEM_INFO, 0, 0, NULL, 0, &dc->vram_bytes, NULL);
@@ -1436,7 +1543,7 @@ DLLEXPORT CUresult cuInit(unsigned int Flags) {
             }
             g_ndevs++;
         }
-        g_inited = 1;
+        g_inited = g_ndevs > 0;
     }
     LeaveCriticalSection(&g_cs);
     return g_ndevs > 0 ? CUDA_SUCCESS : CUDA_ERROR_NO_DEVICE;
@@ -1450,7 +1557,10 @@ DLLEXPORT CUresult cuDriverGetVersion(int *driverVersion) {
 }
 DLLEXPORT CUresult cuDeviceGetCount(int *count) {
     if (!count) return CUDA_ERROR_INVALID_VALUE;
-    if (!g_inited) cuInit(0);
+    if (!g_inited) {
+        CUresult rc = cuInit(0);
+        if (rc != CUDA_SUCCESS) return rc;
+    }
     *count = g_ndevs;
     NLOG("[nvcuda] cuDeviceGetCount -> %d\n", *count);
     return CUDA_SUCCESS;
@@ -1458,7 +1568,10 @@ DLLEXPORT CUresult cuDeviceGetCount(int *count) {
 
 DLLEXPORT CUresult cuDeviceGet(CUdevice *device, int ordinal) {
     if (!device) return CUDA_ERROR_INVALID_VALUE;
-    if (!g_inited) cuInit(0);
+    if (!g_inited) {
+        CUresult rc = cuInit(0);
+        if (rc != CUDA_SUCCESS) return rc;
+    }
     if (ordinal < 0 || ordinal >= g_ndevs) return CUDA_ERROR_INVALID_DEVICE;
     *device = ordinal;
     NLOG("[nvcuda] cuDeviceGet(%d)\n", ordinal);
@@ -1507,7 +1620,8 @@ DLLEXPORT CUresult cuDeviceGetAttribute(int *pi, int attrib, CUdevice dev) {
         case 18: *pi = 0; break;      /* INTEGRATED */
         case 19: *pi = 1; break;      /* CAN_MAP_HOST_MEMORY */
         case 20: *pi = 0; break;      /* COMPUTE_MODE = DEFAULT */
-        case 30: *pi = 1; break;      /* GPU_OVERLAP */
+        case 15: *pi = 1; break;      /* GPU_OVERLAP (legacy) */
+        case 30: *pi = 512; break;    /* SURFACE_ALIGNMENT */
         case 31: *pi = 1; break;      /* CONCURRENT_KERNELS */
         case 32: *pi = 0; break;      /* ECC_ENABLED */
         case 33: *pi = (int)((g_devs[dev].bdf >> 8) & 0xff); break; /* PCI_BUS_ID */
@@ -1539,9 +1653,9 @@ DLLEXPORT CUresult cuDeviceGetAttribute(int *pi, int attrib, CUdevice dev) {
         case 95: *pi = 1; break;      /* COOPERATIVE_LAUNCH */
         case 96: *pi = 1; break;      /* COOPERATIVE_MULTI_DEVICE_LAUNCH */
         case 97: *pi = g_devs[dev].max_smem_optin; break; /* MAX_SHARED_MEMORY_PER_BLOCK_OPTIN */
-        case 98: *pi = 1; break;      /* CAN_FLUSH_REMOTE_WRITES */
+        case 98: *pi = 0; break;      /* CAN_FLUSH_REMOTE_WRITES */
         case 99: *pi = 1; break;      /* HOST_REGISTER_SUPPORTED */
-        case 100: *pi = 49152; break; /* MAX_SHARED_MEMORY_PER_BLOCK_STATIC */
+        case 100: *pi = 0; break;     /* PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES */
         case 101: *pi = 0; break;     /* DIRECT_MANAGED_MEM_ACCESS_FROM_HOST */
         case 102: *pi = 1; break;     /* VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED */
         case 106: *pi = g_devs[dev].max_blocks_per_sm; break; /* MAX_BLOCKS_PER_MULTIPROCESSOR */
@@ -1573,7 +1687,11 @@ DLLEXPORT CUresult cuDeviceGetUuid(uint8_t *uuid, CUdevice dev) {
     if (!uuid || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
     memset(uuid, 0, 16);
     memcpy(uuid, "GCL6WIN-", 8);
-    uuid[15] = (uint8_t)dev;
+    /* GCL6 slot identity, PCI domain 0. KMDF indices and CUDA ordinals
+       can change across rebinds and single-board enumeration. */
+    uint32_t bdf = (uint32_t)g_devs[dev].bdf;
+    uuid[14] = (uint8_t)(bdf >> 8);
+    uuid[15] = (uint8_t)bdf;
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuDeviceGetUuid_v2(uint8_t *uuid, CUdevice dev) { return cuDeviceGetUuid(uuid, dev); }
@@ -1707,6 +1825,7 @@ static void ensure_um_doorbell(int dev) {
         if (gcl_ioctl(dc->h, IOCTL_GCL6_MAP_DOORBELL, NULL, 0,
                       &dc->um, sizeof(dc->um), &um_ret, NULL) &&
             dc->um.magic == GCL6_MAGIC && dc->um.status == 1U) {
+            ++dc->um_epoch;
             dc->um_ready = 1;
             NLOG("[nvcuda] dev=%d zero-syscall UM doorbell ready rl=%u\n", dev, dc->um.runlist);
         } else {
@@ -2119,7 +2238,7 @@ typedef struct {
     HANDLE hDst;
     int dstDev;
     uint32_t dstId;
-    uint64_t dstOff;
+    uint64_t dstOff, dstBase;
     uint8_t *buf;
     uint64_t dstUva;
     size_t len;
@@ -2128,8 +2247,18 @@ typedef struct {
 } gcl_p2p_arg;
 static uint8_t *g_p2p_stg[2] = { NULL, NULL };
 static int g_p2p_pinned = 0;
-static HANDLE g_p2p_go = NULL, g_p2p_done = NULL, g_p2p_th = NULL;
+#pragma comment(lib, "Synchronization.lib")
+static HANDLE g_p2p_th = NULL;
+/* One producer under the peer SRW lock and one consumer. The state
+ * publishes the request and its result. -1/2 mark parked waiters.
+ * Idle workers sleep, including after the last block of a transfer. */
+static __declspec(align(64)) volatile LONG g_p2p_state;
+static void gcl_p2p_signal(LONG next, LONG parked) {
+    if (InterlockedExchange(&g_p2p_state, next) == parked)
+        WakeByAddressSingle((void *)&g_p2p_state);
+}
 static gcl_p2p_arg g_p2p_arg;
+static SRWLOCK gcl_peer_transfer = SRWLOCK_INIT;
 DLLEXPORT CUresult cuMemHostRegister_v2(void *p, size_t bytesize, unsigned int flags);
 
 static BOOL gcl_p2p_dev_ioctl(int dev, HANDLE h, GCL6_VRAM_XFER *xf) {
@@ -2143,21 +2272,54 @@ static BOOL gcl_p2p_dev_ioctl(int dev, HANDLE h, GCL6_VRAM_XFER *xf) {
     return gcl_ioctl(h, IOCTL_GCL6_VRAM_XFER, xf, sizeof(*xf), xf, sizeof(*xf), &r, NULL);
 }
 
+/* Choose the transfer for each leg of each chunk independently. XFER 5/6
+ * can fall back to a vec4 kernel. Use byte-addressed CE for odd tails
+ * and offsets, keeping the same pinned buffers throughout the pipeline. */
+static int gcl_p2p_leg(int dev, HANDLE h, uint32_t id, uint64_t base, uint64_t off,
+                       size_t len, uint64_t uva, uint8_t *buf, int write) {
+    if (uva && (len < 16 || ((off | len) & 15))) {
+        struct { uint64_t src, dst; uint32_t len, pad; } item = {
+            write ? uva : base + off, write ? base + off : uva, (uint32_t)len, 0
+        };
+        GCL6_VRAM_XFER x = {GCL6_MAGIC, id, 9U, 0, 1, (uint64_t)(uintptr_t)&item, 0};
+        return gcl_p2p_dev_ioctl(dev, h, &x) && x.rep == 1;
+    }
+    uint32_t op = uva ? (write ? 6U : 5U) :
+                        (write ? GCL6_XFER_STAGE_H2D : GCL6_XFER_STAGE_D2H);
+    GCL6_VRAM_XFER x = {GCL6_MAGIC, id, op, off, len, uva ? uva : (uint64_t)(uintptr_t)buf, 0};
+    return gcl_p2p_dev_ioctl(dev, h, &x) && x.rep == len;
+}
+
 static DWORD WINAPI gcl_p2p_worker(LPVOID p) {
     gcl_p2p_arg *a = (gcl_p2p_arg *)p;
     for (;;) {
-        WaitForSingleObject(g_p2p_go, INFINITE);
-        if (a->stop) break;
-        if (a->dstUva && a->len >= 16 && ((a->dstOff | a->len) & 15) == 0) {
-            GCL6_VRAM_XFER xh = { GCL6_MAGIC, a->dstId, 6U, a->dstOff, a->len, a->dstUva, 0 };
-            a->ok = (gcl_p2p_dev_ioctl(a->dstDev, a->hDst, &xh) && xh.rep == a->len) ? 1 : 0;
-        } else {
-            GCL6_VRAM_XFER xh = { GCL6_MAGIC, a->dstId, GCL6_XFER_STAGE_H2D, a->dstOff, a->len, (uint64_t)(uintptr_t)a->buf, 0 };
-            a->ok = gcl_p2p_dev_ioctl(a->dstDev, a->hDst, &xh) ? 1 : 0;
+        for (unsigned spin=0; spin<2048 && g_p2p_state==0; ++spin) YieldProcessor();
+        for (;;) {
+            LONG prior = InterlockedCompareExchange(&g_p2p_state, -1, 0);
+            if (prior > 0) break;
+            LONG waiting = -1;
+            if (!WaitOnAddress(&g_p2p_state, &waiting, sizeof(waiting), INFINITE)) Sleep(1);
         }
-        SetEvent(g_p2p_done);
+        if (a->stop) break;
+        a->ok = gcl_p2p_leg(a->dstDev, a->hDst, a->dstId, a->dstBase, a->dstOff,
+                            a->len, a->dstUva, a->buf, 1);
+        gcl_p2p_signal(0, 2);
     }
     return 0;
+}
+
+static int gcl_p2p_finish(void) {
+    for (unsigned spin=0; spin<4096 && g_p2p_state>0; ++spin) YieldProcessor();
+    for (;;) {
+        LONG prior = InterlockedCompareExchange(&g_p2p_state, 2, 1);
+        if (prior <= 0) return g_p2p_arg.ok;
+        LONG waiting = 2;
+        if (!WaitOnAddress(&g_p2p_state, &waiting, sizeof(waiting), 100)) {
+            DWORD err=GetLastError();
+            if (WaitForSingleObject(g_p2p_th, 0) == WAIT_OBJECT_0) return 0;
+            if (err!=ERROR_TIMEOUT) Sleep(1);
+        }
+    }
 }
 
 static int gcl_p2p_ensure(void) {
@@ -2174,9 +2336,6 @@ static int gcl_p2p_ensure(void) {
         }
         g_cur_dev = old_d;
     }
-    if (!g_p2p_go) g_p2p_go = CreateEventA(NULL, FALSE, FALSE, NULL);
-    if (!g_p2p_done) g_p2p_done = CreateEventA(NULL, FALSE, FALSE, NULL);
-    if (!g_p2p_go || !g_p2p_done) return -1;
     if (!g_p2p_th) {
         g_p2p_arg.stop = 0;
         g_p2p_th = CreateThread(NULL, 0, gcl_p2p_worker, &g_p2p_arg, 0, NULL);
@@ -2185,13 +2344,148 @@ static int gcl_p2p_ensure(void) {
     return 0;
 }
 
+/* Report only completed transfers, separately for each direction and path. */
+static void gcl_peer_stat(int path, int src, int dst, size_t len) {
+    static uint64_t calls[3][2][2], bytes[3][2][2];
+    if (src > 1 || dst > 1 || !getenv("GCL6_PEER_STATS")) return;
+    uint64_t n = ++calls[path][src][dst];
+    bytes[path][src][dst] += len;
+    if (n <= 3 || !(n & (n-1))) {
+        fprintf(stderr, "[peer] %d->%d %s calls=%llu bytes=%llu\n", src, dst,
+            path == 0 ? "BAR1" : path == 1 ? "host-UVA" : "host-stage",
+            (unsigned long long)n, (unsigned long long)bytes[path][src][dst]);
+    }
+}
+/* Absorb tiny tails into the last pinned chunk. The physical staging
+ * allocation stays 8 MiB even when the pipeline stride is smaller. */
+static size_t gcl_peer_chunk(size_t remaining, size_t stride, int pinned) {
+    if (remaining <= stride) return remaining;
+    if (pinned && remaining <= GCL_P2P_CHUNK && remaining - stride <= 4096U)
+        return remaining;
+    return stride;
+}
+static CUresult gcl_cross_copy(gcl_drv_buf *bs, gcl_drv_buf *bd, uint64_t os, uint64_t od, size_t ByteCount) {
+    CUresult r = flush_dev_batch(bs->dev);
+    if (r == CUDA_SUCCESS) r = flush_dev_batch(bd->dev);
+    if (r == CUDA_SUCCESS && g_devs[bs->dev].hw_pending) r = sync_dev_hw(bs->dev);
+    if (r == CUDA_SUCCESS && g_devs[bd->dev].hw_pending) r = sync_dev_hw(bd->dev);
+    if (r != CUDA_SUCCESS) return r;
+    /* Phase 5: Direct BAR1 P2P (GPUDirect) single-hop GPU-to-GPU PCIe DMA when peer BAR1 covers dst VRAM!
+     * Falls back seamlessly to double-buffered host staging if BAR1 aperture is smaller (e.g. non-ReBAR) or unmappable. */
+    if (((os | od | ByteCount) & 15) == 0 && !getenv("GCL6_NO_PEER_BAR1") &&
+        g_devs[bd->dev].bar1_pa != 0ULL && g_devs[bd->dev].bar1_len >= (16ULL << 20) &&
+        bd->vram_pa != 0ULL && (bd->vram_pa + od + ByteCount) <= g_devs[bd->dev].bar1_len) {
+        gcl_drv_dev *sd = &g_devs[bs->dev];
+        if (!sd->peer_bar1_va[bd->dev]) {
+            uint64_t map_len = g_devs[bd->dev].bar1_len;
+            if (g_devs[bd->dev].vram_bytes && map_len > g_devs[bd->dev].vram_bytes) map_len = g_devs[bd->dev].vram_bytes;
+            uint64_t pva = 0ULL, pbid = 0ULL;
+            if (drv_req(sd->h, GCL6_OP_MAP_PEER_BAR1, g_devs[bd->dev].bar1_pa, map_len, NULL, 0, &pva, &pbid) == 0 && pva) {
+                sd->peer_bar1_va[bd->dev] = pva;
+                sd->peer_bar1_bid[bd->dev] = (uint32_t)pbid;
+                NLOG("[nvcuda] Direct BAR1 P2P dev%d->dev%d mapped 0x%llx (%llu MiB)\n",
+                     bs->dev, bd->dev, (unsigned long long)pva, (unsigned long long)(map_len >> 20));
+            }
+        }
+        if (sd->peer_bar1_va[bd->dev]) {
+            uint64_t peer_dst_va = sd->peer_bar1_va[bd->dev] + bd->vram_pa + od;
+            GCL6_VRAM_XFER xp = { GCL6_MAGIC, bs->id, 5U, os, ByteCount, peer_dst_va, 0 };
+            DWORD rp = 0;
+            if (gcl_ioctl(sd->h, IOCTL_GCL6_VRAM_XFER, &xp, sizeof(xp), &xp, sizeof(xp), &rp, NULL)) {
+                if (xp.rep != ByteCount) return CUDA_ERROR_UNKNOWN;
+                gcl_peer_stat(0, bs->dev, bd->dev, ByteCount);
+                g_devs[bs->dev].hw_pending = 0;
+                g_devs[bs->dev].pending_tag = 0;
+                g_devs[bd->dev].um_dirty = 1;
+                if (g_devs[bd->dev].um_ready) {
+                    volatile uint32_t *dust = (volatile uint32_t *)(uintptr_t)(g_devs[bd->dev].um.sem_va + 0x100);
+                    InterlockedOr((volatile LONG *)&dust[4], 2); /* Invalidate dst GPU L1/L2 after peer BAR1 write */
+                }
+                return CUDA_SUCCESS;
+            }
+        }
+    }
+    if (gcl_p2p_ensure() != 0) return CUDA_ERROR_OUT_OF_MEMORY;
+    CUresult rc = CUDA_SUCCESS;
+    uint64_t src_uva0 = find_uva_va(g_p2p_stg[0], GCL_P2P_CHUNK, bs->dev);
+    uint64_t dst_uva0 = find_uva_va(g_p2p_stg[0], GCL_P2P_CHUNK, bd->dev);
+    uint64_t src_uva1 = find_uva_va(g_p2p_stg[1], GCL_P2P_CHUNK, bs->dev);
+    uint64_t dst_uva1 = find_uva_va(g_p2p_stg[1], GCL_P2P_CHUNK, bd->dev);
+    /* Overlap the two DMA legs earlier without increasing the registered
+     * footprint. Keep the original staging size for unpinned transfers. */
+    size_t chunk = GCL_P2P_CHUNK;
+    if (src_uva0 && dst_uva0 && src_uva1 && dst_uva1)
+        /* Below the measured crossover the second DMA is too short
+         * to hide waking the worker. Use one pinned transfer per leg. */
+        chunk = ByteCount <= (1792ULL << 10) ? (2ULL << 20) :
+                ByteCount <= (12ULL << 20) ? (1ULL << 20) :
+                ByteCount <= (24ULL << 20) ? (2ULL << 20) : (4ULL << 20);
+    int use_uva = src_uva0 && dst_uva0 &&
+                  (ByteCount <= chunk || (src_uva1 && dst_uva1));
+    if (ByteCount <= chunk) {
+        if (!gcl_p2p_leg(bs->dev, g_devs[bs->dev].h, bs->id, bs->va, os, ByteCount,
+                         use_uva ? src_uva0 : 0, g_p2p_stg[0], 0) ||
+            !gcl_p2p_leg(bd->dev, g_devs[bd->dev].h, bd->id, bd->va, od, ByteCount,
+                         use_uva ? dst_uva0 : 0, g_p2p_stg[0], 1))
+            return CUDA_ERROR_UNKNOWN;
+        gcl_peer_stat(use_uva ? 1 : 2, bs->dev, bd->dev, ByteCount);
+        return CUDA_SUCCESS;
+    }
+    size_t done = 0;
+    int cur = 0, inflight = 0;
+    while (done < ByteCount) {
+        size_t ch = gcl_peer_chunk(ByteCount - done, chunk, use_uva);
+        uint64_t su = cur ? src_uva1 : src_uva0;
+        uint64_t du = cur ? dst_uva1 : dst_uva0;
+        if (!gcl_p2p_leg(bs->dev, g_devs[bs->dev].h, bs->id, bs->va, os + done, ch,
+                         use_uva ? su : 0, g_p2p_stg[cur], 0)) {
+            rc = CUDA_ERROR_UNKNOWN; break;
+        }
+        if (inflight) {
+            inflight = 0;
+            if (!gcl_p2p_finish()) { rc = CUDA_ERROR_UNKNOWN; break; }
+        }
+        /* No next read to overlap with the last write. Avoid handing
+         * this block to the worker only to wait for it immediately. */
+        if (ch == ByteCount - done) {
+            if (!gcl_p2p_leg(bd->dev, g_devs[bd->dev].h, bd->id, bd->va, od + done, ch,
+                             use_uva ? du : 0, g_p2p_stg[cur], 1))
+                rc = CUDA_ERROR_UNKNOWN;
+            break;
+        }
+        g_p2p_arg.hDst = g_devs[bd->dev].h;
+        g_p2p_arg.dstDev = bd->dev;
+        g_p2p_arg.dstId = bd->id;
+        g_p2p_arg.dstBase = bd->va;
+        g_p2p_arg.dstOff = od + done;
+        g_p2p_arg.buf = g_p2p_stg[cur];
+        g_p2p_arg.dstUva = use_uva ? du : 0ULL;
+        g_p2p_arg.len = ch;
+        g_p2p_arg.ok = 0;
+        gcl_p2p_signal(1, -1);
+        inflight = 1;
+        done += ch;
+        cur ^= 1;
+    }
+    if (inflight && !gcl_p2p_finish()) rc = CUDA_ERROR_UNKNOWN;
+    if (rc == CUDA_SUCCESS) gcl_peer_stat(use_uva ? 1 : 2, bs->dev, bd->dev, ByteCount);
+    return rc;
+}
 static CUresult gcl_memcpy_peer_devs(CUdeviceptr dstDevice, int dstDev, CUdeviceptr srcDevice, int srcDev, size_t ByteCount) {
     if (!ByteCount) return CUDA_SUCCESS;
     uint64_t os = 0, od = 0;
     gcl_drv_buf *bs = (srcDev >= 0) ? find_buf_dev(srcDevice, srcDev, &os) : find_buf_cur_first(srcDevice, &os);
     gcl_drv_buf *bd = (dstDev >= 0) ? find_buf_dev(dstDevice, dstDev, &od) : find_buf_cur_first(dstDevice, &od);
-    if (!bs || !bd) return CUDA_ERROR_INVALID_VALUE;
-    if (bs->dev != bd->dev || ByteCount < 16 || (ByteCount & 15) != 0 || (srcDevice & 15) != 0 || (dstDevice & 15) != 0) {
+    if (!bs || !bd || os > bs->len || od > bd->len ||
+        ByteCount > bs->len - os || ByteCount > bd->len - od) return CUDA_ERROR_INVALID_VALUE;
+    if (bs->dev != bd->dev) {
+        /* Both staging buffers, events and the worker request are process-wide. */
+        AcquireSRWLockExclusive(&gcl_peer_transfer);
+        CUresult r = gcl_cross_copy(bs, bd, os, od, ByteCount);
+        ReleaseSRWLockExclusive(&gcl_peer_transfer);
+        return r;
+    }
+    if (ByteCount < 16 || (ByteCount & 15) != 0 || (srcDevice & 15) != 0 || (dstDevice & 15) != 0) {
         if (g_devs[bs->dev].nbatch) flush_dev_batch(bs->dev);
         if (bd->dev != bs->dev && g_devs[bd->dev].nbatch) flush_dev_batch(bd->dev);
     }
@@ -2237,17 +2531,24 @@ static CUresult gcl_memcpy_peer_devs(CUdeviceptr dstDevice, int dstDev, CUdevice
         /* Universal unaligned or <16-byte same-device D2D via batched NVC7B5 CE DMA (zero CPU bounce!) */
         if (ByteCount <= 0xFFFFFFFFULL && !getenv("GCL6_NO_D2D_Q")) {
             gcl_drv_dev *dc = &g_devs[bs->dev];
-            if (dc->nbatch) { CUresult r = flush_dev_batch(bs->dev); if (r != CUDA_SUCCESS) return r; }
-            if (dc->w32_cnt) { CUresult r = flush_dev_w32_why(bs->dev, 2); if (r != CUDA_SUCCESS) return r; }
-            if (dc->d2d_q_cnt >= 512U) { CUresult r = flush_dev_d2d_q(bs->dev); if (r != CUDA_SUCCESS) return r; }
-            dc->d2d_q_bid = bs->id;
-            dc->d2d_q[dc->d2d_q_cnt].src_va = (uint64_t)srcDevice;
-            dc->d2d_q[dc->d2d_q_cnt].dst_va = (uint64_t)dstDevice;
-            dc->d2d_q[dc->d2d_q_cnt].len = (uint32_t)ByteCount;
-            dc->d2d_q[dc->d2d_q_cnt].pad = 0U;
-            dc->d2d_q_cnt++;
-            if (dc->d2d_q_cnt >= 512U) return flush_dev_d2d_q(bs->dev);
-            return CUDA_SUCCESS;
+            CRITICAL_SECTION *cs = dc->dev_cs_init ? &dc->dev_cs : &g_um_cs;
+            EnterCriticalSection(cs);
+            CUresult r = CUDA_SUCCESS;
+            if (dc->nbatch) r = flush_dev_batch(bs->dev);
+            if (r == CUDA_SUCCESS && dc->w32_cnt) r = flush_dev_w32_why(bs->dev, 2);
+            if (r == CUDA_SUCCESS && dc->d2d_q_cnt >= 512U) r = flush_dev_d2d_q(bs->dev);
+            if (r == CUDA_SUCCESS) {
+                uint32_t idx = dc->d2d_q_cnt;
+                dc->d2d_q_bid = bs->id;
+                dc->d2d_q[idx].src_va = (uint64_t)srcDevice;
+                dc->d2d_q[idx].dst_va = (uint64_t)dstDevice;
+                dc->d2d_q[idx].len = (uint32_t)ByteCount;
+                dc->d2d_q[idx].pad = 0U;
+                dc->d2d_q_cnt = idx + 1U;
+                if (dc->d2d_q_cnt >= 512U) r = flush_dev_d2d_q(bs->dev);
+            }
+            LeaveCriticalSection(cs);
+            return r;
         }
         {
             uint8_t stg[4096];
@@ -2263,108 +2564,7 @@ static CUresult gcl_memcpy_peer_devs(CUdeviceptr dstDevice, int dstDev, CUdevice
             return CUDA_SUCCESS;
         }
     }
-    /* Phase 5: Direct BAR1 P2P (GPUDirect) single-hop GPU-to-GPU PCIe DMA when peer BAR1 covers dst VRAM!
-     * Falls back seamlessly to double-buffered host staging if BAR1 aperture is smaller (e.g. non-ReBAR) or unmappable. */
-    if (!getenv("GCL6_NO_PEER_BAR1") &&
-        g_devs[bd->dev].bar1_pa != 0ULL && g_devs[bd->dev].bar1_len >= (16ULL << 20) &&
-        bd->vram_pa != 0ULL && (bd->vram_pa + od + ByteCount) <= g_devs[bd->dev].bar1_len) {
-        gcl_drv_dev *sd = &g_devs[bs->dev];
-        if (!sd->peer_bar1_va[bd->dev]) {
-            uint64_t map_len = g_devs[bd->dev].bar1_len;
-            if (g_devs[bd->dev].vram_bytes && map_len > g_devs[bd->dev].vram_bytes) map_len = g_devs[bd->dev].vram_bytes;
-            uint64_t pva = 0ULL, pbid = 0ULL;
-            if (drv_req(sd->h, GCL6_OP_MAP_PEER_BAR1, g_devs[bd->dev].bar1_pa, map_len, NULL, 0, &pva, &pbid) == 0 && pva) {
-                sd->peer_bar1_va[bd->dev] = pva;
-                sd->peer_bar1_bid[bd->dev] = (uint32_t)pbid;
-                NLOG("[nvcuda] Direct BAR1 P2P dev%d->dev%d mapped 0x%llx (%llu MiB)\n",
-                     bs->dev, bd->dev, (unsigned long long)pva, (unsigned long long)(map_len >> 20));
-            }
-        }
-        if (sd->peer_bar1_va[bd->dev]) {
-            if (g_devs[bs->dev].hw_pending) sync_dev_hw(bs->dev);
-            if (g_devs[bd->dev].hw_pending) sync_dev_hw(bd->dev);
-            uint64_t peer_dst_va = sd->peer_bar1_va[bd->dev] + bd->vram_pa + od;
-            GCL6_VRAM_XFER xp = { GCL6_MAGIC, bs->id, 5U, os, ByteCount, peer_dst_va, 0 };
-            DWORD rp = 0;
-            if (gcl_ioctl(sd->h, IOCTL_GCL6_VRAM_XFER, &xp, sizeof(xp), &xp, sizeof(xp), &rp, NULL)) {
-                g_devs[bs->dev].hw_pending = 0;
-                g_devs[bs->dev].pending_tag = 0;
-                g_devs[bd->dev].um_dirty = 1;
-                if (g_devs[bd->dev].um_ready) {
-                    volatile uint32_t *dust = (volatile uint32_t *)(uintptr_t)(g_devs[bd->dev].um.sem_va + 0x100);
-                    InterlockedOr((volatile LONG *)&dust[4], 2); /* Invalidate dst GPU L1/L2 after peer BAR1 write */
-                }
-                return CUDA_SUCCESS;
-            }
-        }
-    }
-    if (g_devs[bs->dev].hw_pending) sync_dev_hw(bs->dev);
-    if (g_devs[bd->dev].hw_pending) sync_dev_hw(bd->dev);
-    if (gcl_p2p_ensure() != 0) return CUDA_ERROR_OUT_OF_MEMORY;
-    CUresult rc = CUDA_SUCCESS;
-    uint64_t src_uva0 = find_uva_va(g_p2p_stg[0], GCL_P2P_CHUNK, bs->dev);
-    uint64_t dst_uva0 = find_uva_va(g_p2p_stg[0], GCL_P2P_CHUNK, bd->dev);
-    uint64_t src_uva1 = find_uva_va(g_p2p_stg[1], GCL_P2P_CHUNK, bs->dev);
-    uint64_t dst_uva1 = find_uva_va(g_p2p_stg[1], GCL_P2P_CHUNK, bd->dev);
-    int use_uva = (src_uva0 && dst_uva0 && src_uva1 && dst_uva1 && ByteCount >= 16 && ((os | od | ByteCount) & 15) == 0);
-    if (ByteCount <= GCL_P2P_CHUNK) {
-        if (use_uva) {
-            GCL6_VRAM_XFER xd = { GCL6_MAGIC, bs->id, 5U, os, ByteCount, src_uva0, 0 };
-            GCL6_VRAM_XFER xh = { GCL6_MAGIC, bd->id, 6U, od, ByteCount, dst_uva0, 0 };
-            if (!gcl_p2p_dev_ioctl(bs->dev, g_devs[bs->dev].h, &xd) || xd.rep != ByteCount ||
-                !gcl_p2p_dev_ioctl(bd->dev, g_devs[bd->dev].h, &xh) || xh.rep != ByteCount) {
-                rc = CUDA_ERROR_UNKNOWN;
-            }
-            return rc;
-        }
-        GCL6_VRAM_XFER xd = { GCL6_MAGIC, bs->id, GCL6_XFER_STAGE_D2H, os, ByteCount, (uint64_t)(uintptr_t)g_p2p_stg[0], 0 };
-        GCL6_VRAM_XFER xh = { GCL6_MAGIC, bd->id, GCL6_XFER_STAGE_H2D, od, ByteCount, (uint64_t)(uintptr_t)g_p2p_stg[0], 0 };
-        if (!gcl_p2p_dev_ioctl(bs->dev, g_devs[bs->dev].h, &xd) ||
-            !gcl_p2p_dev_ioctl(bd->dev, g_devs[bd->dev].h, &xh)) {
-            rc = CUDA_ERROR_UNKNOWN;
-        }
-        return rc;
-    }
-    size_t done = 0;
-    int cur = 0, inflight = 0;
-    while (done < ByteCount) {
-        size_t ch = ((ByteCount - done) > GCL_P2P_CHUNK) ? GCL_P2P_CHUNK : (ByteCount - done);
-        uint64_t su = cur ? src_uva1 : src_uva0;
-        uint64_t du = cur ? dst_uva1 : dst_uva0;
-        if (use_uva && ch >= 16 && ((os + done) & 15) == 0 && (ch & 15) == 0) {
-            GCL6_VRAM_XFER xd = { GCL6_MAGIC, bs->id, 5U, os + done, ch, su, 0 };
-            if (!gcl_p2p_dev_ioctl(bs->dev, g_devs[bs->dev].h, &xd) || xd.rep != ch) {
-                rc = CUDA_ERROR_UNKNOWN; break;
-            }
-        } else {
-            GCL6_VRAM_XFER xd = { GCL6_MAGIC, bs->id, GCL6_XFER_STAGE_D2H, os + done, ch, (uint64_t)(uintptr_t)g_p2p_stg[cur], 0 };
-            if (!gcl_p2p_dev_ioctl(bs->dev, g_devs[bs->dev].h, &xd)) {
-                rc = CUDA_ERROR_UNKNOWN; break;
-            }
-        }
-        if (inflight) {
-            WaitForSingleObject(g_p2p_done, INFINITE);
-            inflight = 0;
-            if (!g_p2p_arg.ok) { rc = CUDA_ERROR_UNKNOWN; break; }
-        }
-        g_p2p_arg.hDst = g_devs[bd->dev].h;
-        g_p2p_arg.dstDev = bd->dev;
-        g_p2p_arg.dstId = bd->id;
-        g_p2p_arg.dstOff = od + done;
-        g_p2p_arg.buf = g_p2p_stg[cur];
-        g_p2p_arg.dstUva = use_uva ? du : 0ULL;
-        g_p2p_arg.len = ch;
-        g_p2p_arg.ok = 0;
-        SetEvent(g_p2p_go);
-        inflight = 1;
-        done += ch;
-        cur ^= 1;
-    }
-    if (inflight) {
-        WaitForSingleObject(g_p2p_done, INFINITE);
-        if (!g_p2p_arg.ok) rc = CUDA_ERROR_UNKNOWN;
-    }
-    return rc;
+    return CUDA_ERROR_INVALID_VALUE;
 }
 DLLEXPORT CUresult cuMemcpyDtoD_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t ByteCount) {
     watch_va_init();
@@ -2373,9 +2573,13 @@ DLLEXPORT CUresult cuMemcpyDtoD_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice,
         fprintf(stderr, "[WVA D2D] dst=%llx src=%llx n=%zu\n", (unsigned long long)dstDevice, (unsigned long long)srcDevice, ByteCount);
         fflush(stderr);
     }
-    return gcl_memcpy_peer_devs(dstDevice, g_cur_dev, srcDevice, g_cur_dev, ByteCount);
+    return gcl_memcpy_peer_devs(dstDevice, -1, srcDevice, -1, ByteCount);
 }
 static __declspec(thread) int g_capturing = 0;
+static volatile LONG64 g_capture_seq = 0;
+static __declspec(thread) uint64_t g_capture_id;
+static CUresult gcl_capture_peer(CUdeviceptr d, int dst, CUdeviceptr s, int src, size_t n, CUstream stream);
+static int gcl_is_capturing(CUstream stream);
 static void gcl_capture_push_aux(uint8_t kind, uint8_t uc, uint64_t dst, uint64_t src, size_t len, int dev, CUstream hStream);
 static void gcl_capture_push_aux32(uint8_t kind, uint32_t val32, uint64_t dst, uint64_t src, size_t len, int dev, CUstream hStream);
 static void gcl_capture_push_memset2d(uint8_t kind, uint32_t val32, uint64_t dst, size_t pitch, size_t width, size_t height, int dev, CUstream hStream);
@@ -2501,9 +2705,35 @@ static CUresult gcl_queue_d2d_batch(int dev, uint64_t sVa, uint64_t dVa, size_t 
     return CUDA_SUCCESS;
 }
 
+static CUresult gcl_wait_owner(int dev);
+static void gcl_note_host_write(gcl_drv_dev *dc, void *ptr, size_t n) {
+    uintptr_t lo=(uintptr_t)ptr, hi=lo+n;
+    if (!dc->d2h_end || lo<dc->d2h_first) dc->d2h_first=lo;
+    if (hi>dc->d2h_end) dc->d2h_end=hi;
+}
+/* A CPU snapshot cannot read the result of a queued device write yet.
+ * Include subranges, and keep disjoint host transfers asynchronous. */
+static CUresult gcl_wait_host_source(int dev,const void *ptr,size_t n) {
+    gcl_drv_dev *dc=&g_devs[dev];
+    CRITICAL_SECTION *cs=dc->dev_cs_init ? &dc->dev_cs : (g_cs_init ? &g_um_cs : NULL);
+    if (cs) EnterCriticalSection(cs);
+    uintptr_t lo=(uintptr_t)ptr;
+    CUresult rc=CUDA_SUCCESS;
+    if (lo<dc->d2h_end && (lo>=dc->d2h_first || n>dc->d2h_first-lo))
+        rc=gcl_wait_owner(dev);
+    if (cs) LeaveCriticalSection(cs);
+    return rc;
+}
 DLLEXPORT CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr d, const void *s, size_t n, CUstream st) {
     watch_va_xfer("H2DA", (uint64_t)d, s, n);
-    if (g_capturing) return gcl_capture_push_h2d_snapshot((uint64_t)d, s, n, g_cur_dev, st);
+    if (gcl_is_capturing(st)) return gcl_capture_push_h2d_snapshot((uint64_t)d, s, n, g_cur_dev, st);
+    if (n && g_ndevs>0) {
+        gcl_drv_buf *target=find_buf_cur_first(d,NULL);
+        if (target) {
+            CUresult wait_rc=gcl_wait_host_source(target->dev,s,n);
+            if (wait_rc!=CUDA_SUCCESS) return wait_rc;
+        }
+    }
     if ((n == 4 || n == 8) && (((uint64_t)d & 3ULL) == 0ULL) && !getenv("GCL6_NO_W32")) {
         uint64_t off = 0;
         gcl_drv_buf *b = find_buf_cur_first(d, &off);
@@ -2538,11 +2768,25 @@ DLLEXPORT CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr d, const void *s, size_t n, 
                     gcl_drv_dev *dc = &g_devs[b->dev];
                     int use_dev_cs = dc->dev_cs_init;
                     if (use_dev_cs) EnterCriticalSection(&dc->dev_cs); else if (g_cs_init) EnterCriticalSection(&g_um_cs);
-                    if (dc->d2d_q_cnt) flush_dev_d2d_q(b->dev);
-                    if (dc->w32_cnt) flush_dev_w32_why(b->dev, 3);
-                    if (dc->nbatch) flush_dev_batch(b->dev);
+                    /* Do not submit a DMA past a failed prerequisite. */
+                    CUresult prior = CUDA_SUCCESS;
+                    if (dc->d2d_q_cnt) prior = flush_dev_d2d_q(b->dev);
+                    if (prior == CUDA_SUCCESS && dc->w32_cnt) prior = flush_dev_w32_why(b->dev, 3);
+                    if (prior == CUDA_SUCCESS && dc->nbatch) prior = flush_dev_batch(b->dev);
+                    if (prior != CUDA_SUCCESS) {
+                        if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs);
+                        else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
+                        return prior;
+                    }
                     /* Same-stream, default-stream, or multi-stream pending GR0 must wait before async CE2 H2D. */
-                    if (dc->hw_pending && (dc->gr_multi_stream || st == NULL || dc->last_gr_stream == 0ULL || dc->last_gr_stream == (uint64_t)(uintptr_t)st)) sync_dev_hw(b->dev);
+                    int independent=gcl_independent_graph(dc,st);
+                    if (dc->hw_pending && !independent && (dc->gr_multi_stream || st == NULL || dc->last_gr_stream == 0ULL || dc->last_gr_stream == (uint64_t)(uintptr_t)st)) {
+                        CUresult wait_rc = sync_dev_hw(b->dev);
+                        if (wait_rc != CUDA_SUCCESS) {
+                            if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
+                            return wait_rc;
+                        }
+                    }
                     GCL6_VRAM_XFER xf = { GCL6_MAGIC, b->id, 7U, off, n, uva, 0 };
                     DWORD ret = 0;
                     if (gcl_ioctl(dc->h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL) && xf.rep == n) {
@@ -2553,6 +2797,19 @@ DLLEXPORT CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr d, const void *s, size_t n, 
                             if (ust[19] & 1U) using_ce2 = 1;
                         }
                         if (!using_ce2) dc->pending_tag = (uint32_t)xf.offset;
+                        if (independent && using_ce2 && xf.offset) {
+                            dc->ce_upload_stream=(uint64_t)(uintptr_t)st;
+                            dc->ce_upload_tag=(uint32_t)xf.offset;
+                            /* Publish only completed host uploads when the compute
+                             * stream may be waiting on an application flag. */
+                            CUresult status=gcl_wait_ce2_tag(dc,dc->ce_upload_tag);
+                            if (status!=CUDA_SUCCESS) {
+                                if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs);
+                                else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
+                                return status;
+                            }
+                            MemoryBarrier();
+                        }
                         if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
                         return CUDA_SUCCESS;
                     }
@@ -2565,7 +2822,7 @@ DLLEXPORT CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr d, const void *s, size_t n, 
                     if (use_dev_cs) EnterCriticalSection(&dc->dev_cs); else if (g_cs_init) EnterCriticalSection(&g_um_cs);
                     int ce2_live = (dc->um_ready && ((((volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x100))[19] & 1U) != 0U));
                     int diff_stream = (st != NULL && dc->last_gr_stream != 0ULL && (uint64_t)(uintptr_t)st != dc->last_gr_stream);
-                    if (dc->hw_pending && ce2_live && (diff_stream || dc->gr_all_nonblocking) && n <= GCL_H2D_RING_BANK) {
+                    if (dc->hw_pending && ce2_live && diff_stream && !dc->gr_multi_stream && n <= GCL_H2D_RING_BANK) {
                         uint32_t used_bank = 0xFFFFFFFFU;
                         uint64_t snap_va = gcl_h2d_ring_snapshot_bank(b->dev, s, n, &used_bank);
                         if (snap_va) {
@@ -2606,7 +2863,7 @@ DLLEXPORT CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr d, const void *s, size_t n, 
     return cuMemcpyHtoD_v2(d, s, n);
 }
 DLLEXPORT CUresult cuMemcpyDtoHAsync_v2(void *d, CUdeviceptr s, size_t n, CUstream st) {
-    if (g_capturing) { gcl_capture_push_aux(2, 0, (uint64_t)(uintptr_t)d, (uint64_t)s, n, g_cur_dev, st); return CUDA_SUCCESS; }
+    if (gcl_is_capturing(st)) { gcl_capture_push_aux(2, 0, (uint64_t)(uintptr_t)d, (uint64_t)s, n, g_cur_dev, st); return CUDA_SUCCESS; }
     if (n >= 16 && (((uintptr_t)d | (uint64_t)s | n) & 15) == 0 && (n / 16ULL) <= 0xFFFFFFFFULL) {
         uint64_t off = 0;
         gcl_drv_buf *b = find_buf_cur_first(s, &off);
@@ -2618,14 +2875,15 @@ DLLEXPORT CUresult cuMemcpyDtoHAsync_v2(void *d, CUdeviceptr s, size_t n, CUstre
                     gcl_drv_dev *dc = &g_devs[b->dev];
                     int use_dev_cs = dc->dev_cs_init;
                     if (use_dev_cs) EnterCriticalSection(&dc->dev_cs); else if (g_cs_init) EnterCriticalSection(&g_um_cs);
-                    if (dc->d2d_q_cnt) flush_dev_d2d_q(b->dev);
-                    if (dc->w32_cnt) flush_dev_w32_why(b->dev, 4);
-                    if (dc->nbatch) flush_dev_batch(b->dev);
-                    /* Ce2 D2H must wait for prior GR0 writes even on non-default streams */
-                    if (dc->hw_pending) sync_dev_hw(b->dev);
+                    CUresult prior=gcl_wait_owner(b->dev);
+                    if (prior!=CUDA_SUCCESS) {
+                        if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
+                        return prior;
+                    }
                     GCL6_VRAM_XFER xf = { GCL6_MAGIC, b->id, 8U, off, n, uva, 0 };
                     DWORD ret = 0;
                     if (gcl_ioctl(dc->h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL) && xf.rep == n) {
+                        gcl_note_host_write(dc,d,n);
                         dc->hw_pending = 1;
                         int using_ce2 = 0;
                         if (dc->um_ready) {
@@ -2638,13 +2896,14 @@ DLLEXPORT CUresult cuMemcpyDtoHAsync_v2(void *d, CUdeviceptr s, size_t n, CUstre
                     }
                     if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
                 }
-                {
-                    gcl_drv_dev *dc = &g_devs[b->dev];
-                    if (dc->d2d_q_cnt) { CUresult r = flush_dev_d2d_q(b->dev); if (r != CUDA_SUCCESS) return r; }
-                    if (dc->w32_cnt) { CUresult r = flush_dev_w32_why(b->dev, 4); if (r != CUDA_SUCCESS) return r; }
-                    if (dc->nbatch) { CUresult r = flush_dev_batch(b->dev); if (r != CUDA_SUCCESS) return r; }
-                }
-                return gcl_queue_d2d_batch(b->dev, (uint64_t)s, uva, n);
+                gcl_drv_dev *dc=&g_devs[b->dev];
+                CRITICAL_SECTION *cs=dc->dev_cs_init ? &dc->dev_cs : (g_cs_init ? &g_um_cs : NULL);
+                if (cs) EnterCriticalSection(cs);
+                CUresult qr=flush_dev_batch(b->dev);
+                if (qr==CUDA_SUCCESS) qr=gcl_queue_d2d_batch(b->dev,(uint64_t)s,uva,n);
+                if (qr==CUDA_SUCCESS) gcl_note_host_write(dc,d,n);
+                if (cs) LeaveCriticalSection(cs);
+                return qr;
             }
         }
     }
@@ -2657,7 +2916,13 @@ DLLEXPORT CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr d, CUdeviceptr s, size_t n, 
         fprintf(stderr, "[WVA D2DA] cap=%d dst=%llx src=%llx n=%zu\n", g_capturing, (unsigned long long)d, (unsigned long long)s, n);
         fflush(stderr);
     }
-    if (g_capturing) { gcl_capture_push_aux(1, 0, (uint64_t)d, (uint64_t)s, n, g_cur_dev, st); return CUDA_SUCCESS; }
+    if (gcl_is_capturing(st)) {
+        uint64_t off;
+        gcl_drv_buf *sb = find_buf_cur_first(s, &off), *db = find_buf_cur_first(d, &off);
+        if (sb && db && sb->dev != db->dev) return gcl_capture_peer(d, db->dev, s, sb->dev, n, st);
+        gcl_capture_push_aux(1, 0, d, s, n, g_cur_dev, st);
+        return CUDA_SUCCESS;
+    }
     if (n >= 16 && (((uint64_t)d | (uint64_t)s | n) & 15) == 0 && (n / 16ULL) <= 0xFFFFFFFFULL) {
         uint64_t doff = 0, soff = 0;
         gcl_drv_buf *db = find_buf_cur_first(d, &doff);
@@ -2669,14 +2934,32 @@ DLLEXPORT CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr d, CUdeviceptr s, size_t n, 
     return cuMemcpyDtoD_v2(d, s, n);
 }
 DLLEXPORT CUresult cuMemcpyPeer(CUdeviceptr d, CUcontext dc, CUdeviceptr s, CUcontext sc, size_t n) {
-    return gcl_memcpy_peer_devs(d, ctx_to_dev(dc), s, ctx_to_dev(sc), n);
+    int dst = gcl_context_ordinal(dc), src = gcl_context_ordinal(sc);
+    if (dst < 0 || src < 0) return CUDA_ERROR_INVALID_CONTEXT;
+    return gcl_memcpy_peer_devs(d, dst, s, src, n);
 }
 DLLEXPORT CUresult cuMemcpyPeerAsync(CUdeviceptr d, CUcontext dc, CUdeviceptr s, CUcontext sc, size_t n, CUstream st) {
-    if (g_capturing) { gcl_capture_push_aux(1, 0, (uint64_t)d, (uint64_t)s, n, ctx_to_dev(dc), st); return CUDA_SUCCESS; }
-    return cuMemcpyPeer(d, dc, s, sc, n);
+    int dst = gcl_context_ordinal(dc), src = gcl_context_ordinal(sc);
+    if (dst < 0 || src < 0) return CUDA_ERROR_INVALID_CONTEXT;
+    if (gcl_is_capturing(st)) return gcl_capture_peer(d, dst, s, src, n, st);
+    return gcl_memcpy_peer_devs(d, dst, s, src, n);
+}
+/* Memset is implemented as an H2D seed and doubling D2D copies.
+ * A nonblocking stream can still depend on earlier work in that stream.
+ * The synchronous seed has no stream argument, so drain the owning device
+ * before it can enter the independent CE2 path. */
+static CUresult gcl_prepare_fill(CUdeviceptr dst, size_t count, size_t width) {
+    uint64_t off = 0;
+    gcl_drv_buf *b = find_buf_cur_first(dst, &off);
+    if (!b || off >= b->len || count > (b->len - off) / width)
+        return CUDA_ERROR_INVALID_VALUE;
+    CUresult rc = flush_dev_batch(b->dev);
+    return rc == CUDA_SUCCESS ? sync_dev_hw(b->dev) : rc;
 }
 DLLEXPORT CUresult cuMemsetD8_v2(CUdeviceptr dstDevice, unsigned char uc, size_t N) {
     if (!N) return CUDA_SUCCESS;
+    CUresult prep = gcl_prepare_fill(dstDevice, N, 1);
+    if (prep != CUDA_SUCCESS) return prep;
     size_t seed = (N < 4096) ? (N & ~(size_t)15) : 4096;
     if (!seed) {
         uint8_t *tmp = (uint8_t *)malloc(N);
@@ -2710,12 +2993,13 @@ DLLEXPORT CUresult cuMemsetD8_v2(CUdeviceptr dstDevice, unsigned char uc, size_t
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuMemsetD8Async(CUdeviceptr d, unsigned char uc, size_t N, CUstream st) {
-    if (g_capturing) { gcl_capture_push_aux(4, uc, (uint64_t)d, 0, N, g_cur_dev, st); return CUDA_SUCCESS; }
+    if (gcl_is_capturing(st)) { gcl_capture_push_aux(4, uc, (uint64_t)d, 0, N, g_cur_dev, st); return CUDA_SUCCESS; }
     return cuMemsetD8_v2(d, uc, N);
 }
 DLLEXPORT CUresult cuMemHostRegister_v2(void *p, size_t bytesize, unsigned int flags);
 DLLEXPORT CUresult cuMemAllocHost_v2(void **pp, size_t bytesize) {
     if (!pp) return CUDA_ERROR_INVALID_VALUE;
+    if (bytesize > SIZE_MAX - 4095U) return CUDA_ERROR_INVALID_VALUE;
     size_t alloc_sz = bytesize ? ((bytesize + 4095U) & ~(size_t)4095U) : 4096U;
     *pp = _aligned_malloc(alloc_sz, 4096);
     if (*pp && bytesize > 0 && alloc_sz <= (512ULL << 20) && g_ndevs > 0) {
@@ -2731,7 +3015,8 @@ DLLEXPORT CUresult cuMemAllocHost_v2(void **pp, size_t bytesize) {
 }
 DLLEXPORT CUresult cuMemHostUnregister(void *p);
 DLLEXPORT CUresult cuMemFreeHost(void *p) {
-    cuMemHostUnregister(p);
+    CUresult rc = cuMemHostUnregister(p);
+    if (rc != CUDA_SUCCESS) return rc;
     _aligned_free(p);
     return CUDA_SUCCESS;
 }
@@ -3191,15 +3476,37 @@ static void mod_fn_ht_put(gcl_drv_mod *m, gcl_drv_func *fn) {
 static gcl_drv_func *g_fn_cache[GCL_MAX_FN_CACHE];
 static int g_fn_cache_n = 0;
 
+#define GCL_MAX_GLOB_CACHE 4096
+typedef struct {
+    gcl_drv_mod *mod;
+    int dev;
+    char name[256];
+    CUdeviceptr va;
+    size_t sz;
+} gcl_drv_glob;
+static gcl_drv_glob g_glob_cache[GCL_MAX_GLOB_CACHE];
+static int g_glob_cache_n = 0;
+
 DLLEXPORT CUresult cuModuleUnload(CUmodule hmod) {
     if (!hmod) return CUDA_SUCCESS;
     flush_all_batches();
     gcl_drv_mod *m = (gcl_drv_mod *)hmod;
+    int saved_device = g_cur_dev;
+    for (int d=0; d<GCL_MAX_DEVS; ++d) {
+        g_cur_dev=d;
+        if (m->constants[d].cb3_va) cuMemFree_v2(m->constants[d].cb3_va);
+        if (m->constants[d].cb4_va) cuMemFree_v2(m->constants[d].cb4_va);
+        free(m->constants[d].cb4);
+    }
+    for (int i=0; i<g_glob_cache_n;) {
+        if (g_glob_cache[i].mod != m) { ++i; continue; }
+        g_cur_dev=g_glob_cache[i].dev;
+        cuMemFree_v2(g_glob_cache[i].va);
+        g_glob_cache[i]=g_glob_cache[--g_glob_cache_n];
+    }
+    g_cur_dev=saved_device;
     if (!m->cubin) {
         if (m->comp_buf) free(m->comp_buf);
-        if (m->cb3_va) cuMemFree_v2((CUdeviceptr)m->cb3_va);
-        if (m->cb4_va) cuMemFree_v2((CUdeviceptr)m->cb4_va);
-        if (m->cb4) free(m->cb4);
         free(m);
         return CUDA_SUCCESS;
     }
@@ -3214,9 +3521,6 @@ DLLEXPORT CUresult cuModuleUnload(CUmodule hmod) {
             i++;
         }
     }
-    if (m->cb3_va) { cuMemFree_v2((CUdeviceptr)m->cb3_va); m->cb3_va = 0ULL; }
-    if (m->cb4_va) { cuMemFree_v2((CUdeviceptr)m->cb4_va); m->cb4_va = 0ULL; }
-    if (m->cb4) { free(m->cb4); m->cb4 = NULL; }
     if (m->comp_buf) { free(m->comp_buf); m->comp_buf = NULL; }
     if (m->sh_ht) free(m->sh_ht);
     if (m->fn_ht) free(m->fn_ht);
@@ -3463,7 +3767,7 @@ static void mod_prewarm_batch(gcl_drv_mod *m, int dev) {
     }
     uint64_t lbhdr[8] = {
         GCL6_MAGIC, GCL6_OP_LOAD_BATCH, (uint64_t)nf, 0ULL,
-        m->cb3_va, (uint64_t)m->cb3_sz, m->cb4_va, (uint64_t)m->cb4_sz
+        m->constants[dev].cb3_va, (uint64_t)m->constants[dev].cb3_sz, m->constants[dev].cb4_va, (uint64_t)m->constants[dev].cb4_sz
     };
     uint64_t lbrep[8] = { 0 };
     if (drv_req_hdr(g_devs[dev].h, lbhdr, blob, total_bytes, lbrep) == 0 && lbrep[2] == nf) {
@@ -3478,26 +3782,25 @@ static void mod_prewarm_batch(gcl_drv_mod *m, int dev) {
 }
 
 DLLEXPORT CUresult cuModuleGetGlobal_v2(CUdeviceptr *dptr, size_t *bytes, CUmodule hmod, const char *name);
-static void mod_ensure_cb34(gcl_drv_mod *m, int dev) {
+static void mod_ensure_cb3(gcl_drv_mod *m, int dev) {
     if (!m || !m->cubin || dev < 0 || dev >= g_ndevs) return;
-    if (!m->cb3_checked) {
-        m->cb3_checked = 1;
+    if (!m->constants[dev].cb3_checked) {
+        m->constants[dev].cb3_checked = 1;
         const uint8_t *b = m->cubin;
         const Elf64_Ehdr *eh = (const Elf64_Ehdr *)b;
         const Elf64_Shdr *sh = (const Elf64_Shdr *)(b + eh->e_shoff);
         const char *shstr = (const char *)(b + sh[eh->e_shstrndx].sh_offset);
         int c3i = mod_find_sh(m, sh, shstr, ".nv.constant3");
         if (c3i >= 0 && sh[c3i].sh_size > 0 && sh[c3i].sh_size <= 65536) {
-            m->cb3 = b + sh[c3i].sh_offset;
-            m->cb3_sz = (size_t)sh[c3i].sh_size;
+            m->constants[dev].cb3 = b + sh[c3i].sh_offset;
+            m->constants[dev].cb3_sz = (size_t)sh[c3i].sh_size;
             int old_dev = g_cur_dev;
             g_cur_dev = dev;
             CUdeviceptr dcb = 0;
-            size_t alloc_sz = (m->cb3_sz + 255U) & ~(size_t)255U;
+            size_t alloc_sz = (m->constants[dev].cb3_sz + 255U) & ~(size_t)255U;
             if (cuMemAlloc_v2(&dcb, alloc_sz) == CUDA_SUCCESS && dcb) {
-                if (cuMemcpyHtoD_v2(dcb, m->cb3, m->cb3_sz) == CUDA_SUCCESS) {
-                    m->cb3_va = (uint64_t)dcb;
-                    m->cb3_dev = dev;
+                if (cuMemcpyHtoD_v2(dcb, m->constants[dev].cb3, m->constants[dev].cb3_sz) == CUDA_SUCCESS) {
+                    m->constants[dev].cb3_va = (uint64_t)dcb;
                 } else {
                     cuMemFree_v2(dcb);
                 }
@@ -3505,8 +3808,14 @@ static void mod_ensure_cb34(gcl_drv_mod *m, int dev) {
             g_cur_dev = old_dev;
         }
     }
-    if (!m->cb4_checked) {
-        m->cb4_checked = 1;
+}
+
+/* Resolving a CB4 relocation can itself request a constant symbol. */
+static void mod_ensure_cb34(gcl_drv_mod *m, int dev) {
+    if (!m || !m->cubin || dev < 0 || dev >= g_ndevs) return;
+    mod_ensure_cb3(m, dev);
+    if (!m->constants[dev].cb4_checked) {
+        m->constants[dev].cb4_checked = 1;
         const uint8_t *b = m->cubin;
         const Elf64_Ehdr *eh = (const Elf64_Ehdr *)b;
         const Elf64_Shdr *sh = (const Elf64_Shdr *)(b + eh->e_shoff);
@@ -3562,22 +3871,21 @@ static void mod_ensure_cb34(gcl_drv_mod *m, int dev) {
                         }
                     }
                 }
-                m->cb4 = buf;
-                m->cb4_sz = (size_t)sh[c4i].sh_size;
+                m->constants[dev].cb4 = buf;
+                m->constants[dev].cb4_sz = (size_t)sh[c4i].sh_size;
                 {
                     CUdeviceptr dcb = 0;
-                    size_t alloc_sz = (m->cb4_sz + 255U) & ~(size_t)255U;
+                    size_t alloc_sz = (m->constants[dev].cb4_sz + 255U) & ~(size_t)255U;
                     if (cuMemAlloc_v2(&dcb, alloc_sz) == CUDA_SUCCESS && dcb) {
-                        if (cuMemcpyHtoD_v2(dcb, m->cb4, m->cb4_sz) == CUDA_SUCCESS) {
-                            m->cb4_va = (uint64_t)dcb;
-                            m->cb4_dev = dev;
+                        if (cuMemcpyHtoD_v2(dcb, m->constants[dev].cb4, m->constants[dev].cb4_sz) == CUDA_SUCCESS) {
+                            m->constants[dev].cb4_va = (uint64_t)dcb;
                         } else {
                             cuMemFree_v2(dcb);
                         }
                     }
                 }
                 g_cur_dev = old_dev;
-                NLOG("[nvcuda] CB4 per-mod VRAM va=0x%llx sz=%zu relocs=%d\n", (unsigned long long)m->cb4_va, m->cb4_sz, nrel_ok);
+                NLOG("[nvcuda] CB4 per-mod VRAM va=0x%llx sz=%zu relocs=%d\n", (unsigned long long)m->constants[dev].cb4_va, m->constants[dev].cb4_sz, nrel_ok);
             }
         }
     }
@@ -3588,20 +3896,20 @@ static CUresult ensure_prog_loaded_dev(gcl_drv_func *fn, int dev) {
     gcl_drv_mod *m = fn->mod;
     if (m && m->cubin && g_ndevs > 0) {
         mod_ensure_cb34(m, dev);
-        if (m->cb3 && (!m->cb3_va || m->cb3_dev != dev)) {
+        if (m->constants[dev].cb3 && !m->constants[dev].cb3_va) {
             static gcl_drv_mod *g_last_cb3_mod[GCL_MAX_DEVS] = { 0 };
             if (g_last_cb3_mod[dev] != m) {
                 if (g_devs[dev].nbatch) flush_dev_batch(dev);
-                drv_req(g_devs[dev].h, GCL6_OP_SET_CB3, 0, 0, m->cb3, (uint32_t)m->cb3_sz, NULL, NULL);
+                drv_req(g_devs[dev].h, GCL6_OP_SET_CB3, 0, 0, m->constants[dev].cb3, (uint32_t)m->constants[dev].cb3_sz, NULL, NULL);
                 g_last_cb3_mod[dev] = m;
                 g_devs[dev].um_dirty = 1;
             }
         }
-        if (m->cb4 && (!m->cb4_va || m->cb4_dev != dev)) {
+        if (m->constants[dev].cb4 && !m->constants[dev].cb4_va) {
             static gcl_drv_mod *g_last_cb4_mod[GCL_MAX_DEVS] = { 0 };
             if (g_last_cb4_mod[dev] != m) {
                 if (g_devs[dev].nbatch) flush_dev_batch(dev);
-                drv_req(g_devs[dev].h, GCL6_OP_SET_CB4, 0, 0, m->cb4, (uint32_t)m->cb4_sz, NULL, NULL);
+                drv_req(g_devs[dev].h, GCL6_OP_SET_CB4, 0, 0, m->constants[dev].cb4, (uint32_t)m->constants[dev].cb4_sz, NULL, NULL);
                 g_last_cb4_mod[dev] = m;
                 g_devs[dev].um_dirty = 1;
             }
@@ -3615,8 +3923,8 @@ static CUresult ensure_prog_loaded_dev(gcl_drv_func *fn, int dev) {
         return CUDA_SUCCESS;
     }
     uint64_t load_rep[8] = { 0 };
-    uint64_t c3va = (m && m->cb3_va && m->cb3_dev == dev) ? m->cb3_va : 0ULL, c3sz = c3va ? (uint64_t)m->cb3_sz : 0ULL;
-    uint64_t c4va = (m && m->cb4_va && m->cb4_dev == dev) ? m->cb4_va : 0ULL, c4sz = c4va ? (uint64_t)m->cb4_sz : 0ULL;
+    uint64_t c3va = (m && m->constants[dev].cb3_va) ? m->constants[dev].cb3_va : 0ULL, c3sz = c3va ? (uint64_t)m->constants[dev].cb3_sz : 0ULL;
+    uint64_t c4va = (m && m->constants[dev].cb4_va) ? m->constants[dev].cb4_va : 0ULL, c4sz = c4va ? (uint64_t)m->constants[dev].cb4_sz : 0ULL;
     int rc;
     if (fn->c2 && fn->c2_sz > 0 && fn->c2_sz <= 65536 && fn->text_sz <= 4194304) {
         uint8_t *tmp = (uint8_t *)malloc(fn->text_sz + fn->c2_sz);
@@ -3657,6 +3965,13 @@ static __declspec(thread) int32_t g_cap_stream_last[32];
 static __declspec(thread) int32_t g_cap_stream_xdep[32];
 static __declspec(thread) uint32_t g_cap_nstreams = 0;
 static __declspec(thread) uint8_t g_cap_node_sidx[4096];
+static int gcl_is_capturing(CUstream stream) {
+    if (g_capturing) {
+        for (uint32_t i = 0; i < g_cap_nstreams; ++i)
+            if (g_cap_streams[i] == (uintptr_t)stream) return 1;
+    }
+    return 0;
+}
 static uint8_t gcl_cap_track_stream(CUstream h) {
     uintptr_t v = (uintptr_t)h;
     for (uint32_t i = 0; i < g_cap_nstreams; ++i) if (g_cap_streams[i] == v) return (uint8_t)i;
@@ -3671,20 +3986,50 @@ static uint8_t gcl_cap_track_stream(CUstream h) {
 }
 static void gcl_capture_push(const GCL6_LAUNCH_EX *ex, gcl_drv_func *fn, unsigned int dyn_shmem, int dev, CUstream hStream);
 
-DLLEXPORT CUresult cuLaunchKernel(
-    CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz,
+/* Keep the selected slot private until all launch descriptors are complete.
+ * flush_dev_batch resets nbatch before consuming the array. */
+/* Optional one-shot check for a routing table with the explicitly selected
+ * kernel ABI: pointer array followed by three int32 index arrays. */
+static void gcl_probe_routing(int dev,const gcl_drv_func *fn,const GCL6_LAUNCH_EX *ex) {
+    static volatile LONG sampled;
+    const char *selected=getenv("GCL6_PROBE_ROUTING");
+    if (!selected || strcmp(selected,fn->name) || ex->param_bytes<32 ||
+        InterlockedCompareExchange(&sampled,1,0)) return;
+    if (dev!=g_cur_dev || g_devs[dev].hw_pending || g_devs[dev].nbatch) {
+        fprintf(stderr,"[route] skipped busy device\n");
+        return;
+    }
+    for (unsigned j=0;j<4;++j) {
+        uint64_t va,offset=0;
+        memcpy(&va,ex->params+8*j,8);
+        gcl_drv_buf *b=find_buf_dev(va,dev,&offset);
+        if (!b || offset>=b->len || b->len-offset<64) continue;
+        __declspec(align(16)) uint32_t v[16]={0};
+        CUresult rc=cuMemcpyDtoH_v2(v,va,sizeof(v));
+        fprintf(stderr,"[route] dev=%d arg=%u id=%u off=%llu len=%zu rc=%d",dev,j,b->id,
+                (unsigned long long)offset,b->len,(int)rc);
+        if (!rc) {
+            if (j) {
+                for (int k=0;k<16;k++) fprintf(stderr," %d",(int32_t)v[k]);
+            } else {
+                for (int k=0;k<8;k++) {
+                    uint64_t addr=0,ofs=0;
+                    memcpy(&addr,v+2*k,8);
+                    gcl_drv_buf *p=find_buf_dev(addr,dev,&ofs);
+                    fprintf(stderr," %llx:%u+%llx",(unsigned long long)addr,p?p->id:0,(unsigned long long)ofs);
+                }
+            }
+        }
+        fputc('\n',stderr);
+    }
+    fflush(stderr);
+}
+
+static void gcl_trace_args(int dev, CUstream stream, const char *name, const GCL6_LAUNCH_EX *ex);
+static CUresult gcl_enqueue_kernel_locked(gcl_drv_dev *dc, int ldev, gcl_drv_func *fn,
+    unsigned int gx, unsigned int gy, unsigned int gz,
     unsigned int bx, unsigned int by, unsigned int bz,
     unsigned int sharedMemBytes, CUstream hStream, void **kernelParams, void **extra) {
-    (void)hStream;
-    if (!f) return CUDA_ERROR_INVALID_VALUE;
-    gcl_drv_func *fn = (gcl_drv_func *)f;
-    { static int g_lc = 0; if (g_lc < 15) { g_lc++; MLOG("[ms] launch#%d %s g=%u,%u,%u b=%u,%u,%u sh=%u\n", g_lc, fn->name, gx, gy, gz, bx, by, bz, sharedMemBytes ? sharedMemBytes : fn->shmem); } }
-    ALOG("[after] cuLaunchKernel(%s, %u,%u,%u, %u,%u,%u)\n", fn->name, gx, gy, gz, bx, by, bz);
-    int ldev = (g_cur_dev >= 0 && g_cur_dev < g_ndevs) ? g_cur_dev : fn->dev;
-    if (ldev < 0 || ldev >= g_ndevs) ldev = 0;
-    CUresult lrc = ensure_prog_loaded_dev(fn, ldev);
-    if (lrc != CUDA_SUCCESS) return lrc;
-    gcl_drv_dev *dc = &g_devs[ldev];
     if (dc->d2d_q_cnt) { CUresult dr = flush_dev_d2d_q(ldev); if (dr != CUDA_SUCCESS) return dr; }
     if (dc->w32_cnt) { CUresult wr = flush_dev_w32_why(ldev, 6); if (wr != CUDA_SUCCESS) return wr; }
     if (dc->nbatch >= (GCL_MAX_BATCH / 2U)) {
@@ -3721,7 +4066,11 @@ DLLEXPORT CUresult cuLaunchKernel(
             ex->param_bytes = (uint32_t)sz;
         }
     }
-    if (g_capturing) {
+    if (g_host_args[0]) {
+        CUresult map_rc=gcl_resolve_host_args(ldev,fn,ex);
+        if (map_rc!=CUDA_SUCCESS) return map_rc;
+    }
+    if (gcl_is_capturing(hStream)) {
         ex->rep[0] = 0ULL;
         ex->rep[1] = 0ULL;
         ex->rep[2] = 0ULL;
@@ -3748,10 +4097,10 @@ DLLEXPORT CUresult cuLaunchKernel(
     dc->batch_code_va[dc->nbatch] = fn->code_va_dev[ldev];
     dc->batch_cb2_va[dc->nbatch] = fn->cb2_va_dev[ldev];
     dc->batch_cb2_sz[dc->nbatch] = (uint32_t)fn->c2_sz;
-    dc->batch_cb3_va[dc->nbatch] = (fn->mod && fn->mod->cb3_va && fn->mod->cb3_dev == ldev) ? fn->mod->cb3_va : 0ULL;
-    dc->batch_cb3_sz[dc->nbatch] = dc->batch_cb3_va[dc->nbatch] ? (uint32_t)fn->mod->cb3_sz : 0U;
-    dc->batch_cb4_va[dc->nbatch] = (fn->mod && fn->mod->cb4_va && fn->mod->cb4_dev == ldev) ? fn->mod->cb4_va : 0ULL;
-    dc->batch_cb4_sz[dc->nbatch] = dc->batch_cb4_va[dc->nbatch] ? (uint32_t)fn->mod->cb4_sz : 0U;
+    dc->batch_cb3_va[dc->nbatch] = (fn->mod && fn->mod->constants[ldev].cb3_va) ? fn->mod->constants[ldev].cb3_va : 0ULL;
+    dc->batch_cb3_sz[dc->nbatch] = dc->batch_cb3_va[dc->nbatch] ? (uint32_t)fn->mod->constants[ldev].cb3_sz : 0U;
+    dc->batch_cb4_va[dc->nbatch] = (fn->mod && fn->mod->constants[ldev].cb4_va) ? fn->mod->constants[ldev].cb4_va : 0ULL;
+    dc->batch_cb4_sz[dc->nbatch] = dc->batch_cb4_va[dc->nbatch] ? (uint32_t)fn->mod->constants[ldev].cb4_sz : 0U;
     {
         uint64_t cur_st = (uint64_t)(uintptr_t)hStream;
         int cur_nb = gcl_stream_is_nb_raw(hStream);
@@ -3760,6 +4109,8 @@ DLLEXPORT CUresult cuLaunchKernel(
         if (dc->last_gr_stream != 0ULL && cur_st != dc->last_gr_stream) dc->gr_multi_stream = 1;
         dc->last_gr_stream = cur_st;
     }
+    if (g_probe_device == ldev) gcl_probe_routing(ldev,fn,ex);
+    if (wf_on() && ldev != 0) gcl_trace_args(ldev,hStream,fn->name,ex);
     snprintf(dc->last_kern, sizeof(dc->last_kern), "%s", fn->name);
     {
         static int g_log_kern = -1;
@@ -3804,6 +4155,26 @@ DLLEXPORT CUresult cuLaunchKernel(
     InterlockedIncrement(&g_any_batch);
     NLOG("[nvcuda] cuLaunchKernel(%s, dev=%d, %u,%u,%u, %u,%u,%u) queued=%u\n",
          fn->name, ldev, gx, gy, gz, bx, by, bz, dc->nbatch);
+    /* Diagnostic only. Sample the completion of individual launches on
+     * the selected peer, without resetting a live channel on a slow poll. */
+    if (g_probe_device == ldev) {
+        CUresult submitted = flush_dev_batch(ldev);
+        if (submitted) return submitted;
+        const uint32_t target = dc->pending_tag;
+        ULONGLONG start = GetTickCount64();
+        CUresult status;
+        do {
+            status = gcl_query_hw_pending_locked(ldev);
+            if (status != CUDA_ERROR_NOT_READY) break;
+            _mm_pause();
+        } while (GetTickCount64()-start < 250);
+        fprintf(stderr,"[fence] gpu=%d tag=%u status=%d ms=%llu kernel=%s\n",
+                ldev,target,(int)status,(unsigned long long)(GetTickCount64()-start),fn->name);
+        fflush(stderr);
+        /* NOT_READY remains pending for the normal stream query/sync. */
+        return status == CUDA_ERROR_NOT_READY ? CUDA_SUCCESS : status;
+    }
+
     {
         static int g_kprof = -1;
         if (g_kprof < 0) g_kprof = getenv("GCL6_KPROF") ? 1 : 0;
@@ -3837,6 +4208,28 @@ DLLEXPORT CUresult cuLaunchKernel(
     return CUDA_SUCCESS;
 }
 
+DLLEXPORT CUresult cuLaunchKernel(
+    CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz,
+    unsigned int bx, unsigned int by, unsigned int bz,
+    unsigned int sharedMemBytes, CUstream hStream, void **kernelParams, void **extra) {
+    (void)hStream;
+    if (!f) return CUDA_ERROR_INVALID_VALUE;
+    gcl_drv_func *fn = (gcl_drv_func *)f;
+    { static int g_lc = 0; if (g_lc < 15) { g_lc++; MLOG("[ms] launch#%d %s g=%u,%u,%u b=%u,%u,%u sh=%u\n", g_lc, fn->name, gx, gy, gz, bx, by, bz, sharedMemBytes ? sharedMemBytes : fn->shmem); } }
+    ALOG("[after] cuLaunchKernel(%s, %u,%u,%u, %u,%u,%u)\n", fn->name, gx, gy, gz, bx, by, bz);
+    int ldev = (g_cur_dev >= 0 && g_cur_dev < g_ndevs) ? g_cur_dev : fn->dev;
+    if (ldev < 0 || ldev >= g_ndevs) ldev = 0;
+    CUresult lrc = ensure_prog_loaded_dev(fn, ldev);
+    if (lrc != CUDA_SUCCESS) return lrc;
+    gcl_drv_dev *dc = &g_devs[ldev];
+    CRITICAL_SECTION *cs = dc->dev_cs_init ? &dc->dev_cs : &g_um_cs;
+    EnterCriticalSection(cs);
+    CUresult rc = gcl_enqueue_kernel_locked(dc, ldev, fn, gx, gy, gz, bx, by, bz,
+                                            sharedMemBytes, hStream, kernelParams, extra);
+    LeaveCriticalSection(cs);
+    return rc;
+}
+
 /* ===== Streams / Events / Peer / Errors ===== */
 #define GCL_STREAM_MAGIC 0x5354524DU
 typedef struct {
@@ -3867,7 +4260,7 @@ static volatile LONG64 g_gp_qcalls = 0;
 static volatile LONG64 g_gp_sync_ms = 0;
 static volatile LONG64 g_gp_h2d_calls = 0;
 static volatile LONG64 g_gp_d2h_calls = 0;
-static CUresult gcl_query_hw_pending(int dev) {
+static CUresult gcl_query_hw_pending_locked(int dev) {
     if (dev < 0 || dev >= g_ndevs) return CUDA_SUCCESS;
     gcl_drv_dev *dc = &g_devs[dev];
     if (!dc->hw_pending) return CUDA_SUCCESS;
@@ -3887,38 +4280,69 @@ static CUresult gcl_query_hw_pending(int dev) {
     uint64_t hdr[8] = { GCL6_MAGIC, GCL6_OP_HW_STATUS, 0, 0, 0, 0, 0, 0 }, rep[8] = { 0 };
     GCL6_REQ_PKT pkt = { (uint64_t)(uintptr_t)hdr, 64, 0, (uint64_t)(uintptr_t)rep, 64, 0, 0, 0, 0 };
     DWORD r2 = 0;
-    if (gcl_ioctl(dc->h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &r2, NULL)) {
-        if (rep[2] & 2ULL) return CUDA_ERROR_NOT_READY;
-    }
+    if (!gcl_ioctl(dc->h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &r2, NULL) ||
+        !(rep[2] & 1ULL)) return CUDA_ERROR_UNKNOWN;
+    if (rep[2] & 2ULL) return CUDA_ERROR_NOT_READY;
     dc->hw_pending = 0;
     dc->pending_tag = 0;
     return CUDA_SUCCESS;
 }
-DLLEXPORT CUresult cuStreamSynchronize(CUstream hStream) {
-    int dev = (gcl_is_stream(hStream) && ((const gcl_drv_stream *)hStream)->dev >= 0 && ((const gcl_drv_stream *)hStream)->dev < g_ndevs)
-        ? ((const gcl_drv_stream *)hStream)->dev
-        : ((g_cur_dev >= 0 && g_cur_dev < g_ndevs) ? g_cur_dev : 0);
-    if (dev < g_ndevs) {
-        if (g_devs[dev].d2d_q_cnt) { CUresult r = flush_dev_d2d_q(dev); if (r != CUDA_SUCCESS) return r; }
-        if (g_devs[dev].w32_cnt) { CUresult r = flush_dev_w32_why(dev, 1); if (r != CUDA_SUCCESS) return r; }
-        if (g_devs[dev].nbatch) { CUresult r = flush_dev_batch(dev); if (r != CUDA_SUCCESS) return r; }
-        if (g_devs[dev].hw_pending) {
-            ULONGLONG t0 = GetTickCount64();
-            int rc = (int)sync_dev_hw(dev);
-            InterlockedAdd64(&g_gp_sync_ms, (LONG64)(GetTickCount64() - t0));
-            return rc ? CUDA_ERROR_UNKNOWN : CUDA_SUCCESS;
-        }
+static CUresult gcl_query_hw_pending(int dev) {
+    if (dev < 0 || dev >= g_ndevs) return CUDA_SUCCESS;
+    gcl_drv_dev *dc = &g_devs[dev];
+    CRITICAL_SECTION *cs = dc->dev_cs_init ? &dc->dev_cs : (g_cs_init ? &g_um_cs : NULL);
+    if (cs) EnterCriticalSection(cs);
+    CUresult rc = gcl_query_hw_pending_locked(dev);
+    if (cs) LeaveCriticalSection(cs);
+    return rc;
+}
+/* Both submission and completion must be serialized with the owner.
+ * Sampling hw_pending without its lock can miss a concurrent DMA submit. */
+static CUresult gcl_wait_owner(int dev) {
+    if (dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_DEVICE;
+    gcl_drv_dev *dc=&g_devs[dev];
+    CRITICAL_SECTION *cs=dc->dev_cs_init ? &dc->dev_cs : (g_cs_init ? &g_um_cs : NULL);
+    if (cs) EnterCriticalSection(cs);
+    CUresult rc=flush_dev_batch(dev);
+    if (rc==CUDA_SUCCESS && dc->hw_pending) {
+        ULONGLONG t0=GetTickCount64();
+        rc=sync_dev_hw(dev);
+        InterlockedAdd64(&g_gp_sync_ms,(LONG64)(GetTickCount64()-t0));
     }
-    return CUDA_SUCCESS;
+    if (rc==CUDA_SUCCESS) dc->d2h_first=dc->d2h_end=0;
+    if (cs) LeaveCriticalSection(cs);
+    return rc;
+}
+DLLEXPORT CUresult cuStreamSynchronize(CUstream hStream) {
+    int dev=gcl_is_stream(hStream) ? ((const gcl_drv_stream*)hStream)->dev : g_cur_dev;
+    if (dev>=0 && dev<g_ndevs && hStream && g_devs[dev].dev_cs_init) {
+        gcl_drv_dev *dc=&g_devs[dev];
+        EnterCriticalSection(&dc->dev_cs);
+        if (dc->ce_upload_stream==(uint64_t)(uintptr_t)hStream &&
+            gcl_independent_graph(dc,hStream)) {
+            /* A later upload can share this CE queue. Include the current
+             * tail, but keep the pending GR fence intact. */
+            volatile uint32_t *state=(volatile uint32_t *)(uintptr_t)(dc->um.sem_va+0x100);
+            uint32_t tail=state[17];
+            uint32_t tag=dc->ce_upload_tag;
+            if (tail && (int32_t)(tail-tag)>0) tag=tail;
+            CUresult r=gcl_wait_ce2_tag(dc,tag);
+            LeaveCriticalSection(&dc->dev_cs);
+            return r;
+        }
+        LeaveCriticalSection(&dc->dev_cs);
+    }
+    return gcl_wait_owner(dev);
 }
 DLLEXPORT CUresult cuStreamQuery(CUstream hStream) {
-    (void)hStream;
-    CUresult r = flush_queued_batches_only();
+    int dev = gcl_is_stream(hStream) ? ((gcl_drv_stream *)hStream)->dev : g_cur_dev;
+    CUresult r = flush_dev_batch(dev);
     if (r != CUDA_SUCCESS) return r;
-    return gcl_query_hw_pending(g_cur_dev);
+    return gcl_query_hw_pending(dev);
 }
 DLLEXPORT CUresult cuEventCreate(CUevent *phEvent, unsigned int Flags) {
-    if (!phEvent) return CUDA_ERROR_INVALID_VALUE;
+    if (!phEvent || (Flags & ~7U) || ((Flags & 4U) && !(Flags & 2U)))
+        return CUDA_ERROR_INVALID_VALUE;
     gcl_drv_event *ev = (gcl_drv_event *)calloc(1, sizeof(gcl_drv_event));
     if (!ev) return CUDA_ERROR_OUT_OF_MEMORY;
     ev->flags = Flags;
@@ -3930,82 +4354,135 @@ DLLEXPORT CUresult cuEventDestroy_v2(CUevent hEvent) { if (hEvent) { gcl_drv_eve
 DLLEXPORT CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
     if (!hEvent) return CUDA_ERROR_INVALID_VALUE;
     gcl_drv_event *ev = (gcl_drv_event *)hEvent;
-    if (g_capturing) {
+    int dev = gcl_is_stream(hStream) ? ((const gcl_drv_stream *)hStream)->dev : g_cur_dev;
+    if (ev->dev != dev) return CUDA_ERROR_INVALID_HANDLE;
+    if (dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_CONTEXT;
+    if (gcl_is_capturing(hStream)) {
         uint8_t si = gcl_cap_track_stream(hStream);
         int32_t last = g_cap_stream_last[si];
         if (g_cap_stream_xdep[si] > last) last = g_cap_stream_xdep[si];
+        ev->capture_id = g_capture_id;
         ev->cap_node_plus1 = (last >= 0) ? (last + 1) : 0;
         g_cap_ev_rec++;
         return CUDA_SUCCESS;
     }
-    (void)hStream;
-    ev->dev = g_cur_dev;
-    ev->stream = (uint64_t)(uintptr_t)hStream;
-    flush_queued_batches_only();
-    if (!(ev->flags & 0x2U)) {
-        if (g_ndevs > 0 && g_devs[ev->dev].hw_pending) sync_dev_hw(ev->dev);
-        QueryPerformanceCounter(&ev->ts);
-        ev->ts_pending = 0;
+    gcl_drv_dev *dc = &g_devs[dev];
+    CRITICAL_SECTION *cs = dc->dev_cs_init ? &dc->dev_cs : (g_cs_init ? &g_um_cs : NULL);
+    if (cs) EnterCriticalSection(cs);
+    CUresult rc = flush_dev_batch(dev);
+    /* IPC publication must be safe even if the handle is exported after
+       recording. Without an observable fence finish the producer here. */
+    if (rc == CUDA_SUCCESS && (!(ev->flags & 2U) || (ev->flags & 4U) ||
+        (dc->hw_pending && (!dc->um_ready || !dc->pending_tag))))
+        rc = sync_dev_hw(dev);
+    if (rc == CUDA_SUCCESS) {
+        /* Snapshot the producer's fences. Later work on this device must
+           not make an already completed generation pending again. */
+        ++ev->generation;
+        ev->um_epoch = dc->um_epoch;
+        ev->complete = !dc->hw_pending;
+        ev->gr_tag = ev->ce_tag = 0;
+        if (dc->hw_pending && dc->um_ready && dc->pending_tag) {
+            volatile uint32_t *u = (volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x100);
+            ev->gr_tag = dc->pending_tag;
+            ev->ce_tag = u[17];
+        }
+        ev->capture_id = 0;
+        ev->stream = (uint64_t)(uintptr_t)hStream;
+        if (!(ev->flags & 2U)) QueryPerformanceCounter(&ev->ts);
+        ev->recorded = 1;
+        if (ev->ipc_ev) SetEvent(ev->ipc_ev);
     }
-    if (ev->ipc_ev) SetEvent(ev->ipc_ev);
-    ev->recorded = 1;
-    return CUDA_SUCCESS;
+    if (cs) LeaveCriticalSection(cs);
+    return rc;
+}
+/* Inspect only the recorded work, never clear pending state for a later
+   submission. Unmapped and untagged work keeps the device fallback. */
+static CUresult gcl_event_status(gcl_drv_event *ev, int wait) {
+    int dev = ev->dev;
+    if (dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_CONTEXT;
+    gcl_drv_dev *dc = &g_devs[dev];
+    CRITICAL_SECTION *cs = dc->dev_cs_init ? &dc->dev_cs : (g_cs_init ? &g_um_cs : NULL);
+    if (cs) EnterCriticalSection(cs);
+    if (!ev->recorded || ev->complete) {
+        if (cs) LeaveCriticalSection(cs);
+        return CUDA_SUCCESS;
+    }
+    const uint64_t generation = ev->generation;
+    const uint32_t gr = ev->gr_tag, ce = ev->ce_tag;
+    const uint64_t epoch = ev->um_epoch;
+    if (cs) LeaveCriticalSection(cs);
+    if (!cs || !gr) return CUDA_ERROR_UNKNOWN;
+    ULONGLONG start = wait ? GetTickCount64() : 0;
+    unsigned spins = 0;
+    for (;;) {
+        /* Do not keep a user mapping across unlock. A reset can replace the
+           channel and reuse both a previous address and its tag values. */
+        EnterCriticalSection(cs);
+        if (!dc->um_ready || dc->um_epoch != epoch || !dc->um.sem_va) {
+            LeaveCriticalSection(cs);
+            return 719; /* CUDA_ERROR_LAUNCH_FAILED */
+        }
+        volatile uint32_t *sem = (volatile uint32_t *)(uintptr_t)dc->um.sem_va;
+        if ((int32_t)(*sem - gr) >= 0 &&
+            (!ce || (int32_t)(sem[0x380/4] - ce) >= 0)) {
+            MemoryBarrier();
+            if (generation == ev->generation) ev->complete = 1;
+            LeaveCriticalSection(cs);
+            return CUDA_SUCCESS;
+        }
+        LeaveCriticalSection(cs);
+        if (!wait) return CUDA_ERROR_NOT_READY;
+        if ((++spins & 4095U) == 0U) {
+            if (GetTickCount64() - start >= 5000ULL) return 719;
+            SwitchToThread();
+        }
+        _mm_pause();
+    }
 }
 DLLEXPORT CUresult cuEventSynchronize(CUevent hEvent) {
-    (void)hEvent;
-    CUresult r = flush_all_batches();
-    if (r != CUDA_SUCCESS) return r;
-    if (g_ndevs > 0 && g_devs[g_cur_dev].hw_pending) sync_dev_hw(g_cur_dev);
-    if (hEvent && ((gcl_drv_event *)hEvent)->ipc_ev) { WaitForSingleObject(((gcl_drv_event *)hEvent)->ipc_ev, 5000); }
-    if (hEvent && ((gcl_drv_event *)hEvent)->ts_pending) {
-        QueryPerformanceCounter(&((gcl_drv_event *)hEvent)->ts);
-        ((gcl_drv_event *)hEvent)->ts_pending = 0;
+    if (!hEvent) return CUDA_ERROR_INVALID_VALUE;
+    gcl_drv_event *ev = (gcl_drv_event *)hEvent;
+    if (ev->ipc_ev) {
+        DWORD w = WaitForSingleObject(ev->ipc_ev,5000);
+        if (w!=WAIT_OBJECT_0) return w==WAIT_TIMEOUT ? CUDA_ERROR_NOT_READY : CUDA_ERROR_UNKNOWN;
+        return CUDA_SUCCESS;
     }
-    return CUDA_SUCCESS;
+    return gcl_event_status(ev,1);
 }
 DLLEXPORT CUresult cuEventQuery(CUevent hEvent) {
-    (void)hEvent;
-    CUresult r = flush_queued_batches_only();
-    if (r != CUDA_SUCCESS) return r;
-    return gcl_query_hw_pending(g_cur_dev);
+    if (!hEvent) return CUDA_ERROR_INVALID_VALUE;
+    gcl_drv_event *ev = (gcl_drv_event *)hEvent;
+    if (ev->ipc_ev) {
+        DWORD w = WaitForSingleObject(ev->ipc_ev,0);
+        return w==WAIT_OBJECT_0 ? CUDA_SUCCESS : (w==WAIT_TIMEOUT ? CUDA_ERROR_NOT_READY : CUDA_ERROR_UNKNOWN);
+    }
+    return gcl_event_status(ev,0);
 }
 DLLEXPORT CUresult cuEventElapsedTime(float *pMilliseconds, CUevent hStart, CUevent hEnd) {
     if (!pMilliseconds || !hStart || !hEnd) return CUDA_ERROR_INVALID_VALUE;
+    const gcl_drv_event *a=(const gcl_drv_event *)hStart,*b=(const gcl_drv_event *)hEnd;
+    if (a->dev != b->dev || !a->recorded || !b->recorded || ((a->flags | b->flags) & 2U))
+        return CUDA_ERROR_INVALID_HANDLE;
     if (!g_qpc_freq.QuadPart) QueryPerformanceFrequency(&g_qpc_freq);
-    if (((gcl_drv_event *)hEnd)->ts_pending) {
-        if (g_ndevs > 0 && g_devs[g_cur_dev].hw_pending) sync_dev_hw(g_cur_dev);
-        QueryPerformanceCounter(&((gcl_drv_event *)hEnd)->ts);
-        ((gcl_drv_event *)hEnd)->ts_pending = 0;
-    }
-    *pMilliseconds = (float)((double)(((gcl_drv_event *)hEnd)->ts.QuadPart - ((gcl_drv_event *)hStart)->ts.QuadPart) * 1000.0 / (double)g_qpc_freq.QuadPart);
+    *pMilliseconds = (float)((double)(b->ts.QuadPart-a->ts.QuadPart)*1000.0/(double)g_qpc_freq.QuadPart);
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuDeviceCanAccessPeer(int *canAccessPeer, CUdevice dev, CUdevice peerDev) {
     if (!canAccessPeer || dev < 0 || dev >= g_ndevs || peerDev < 0 || peerDev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
-    *canAccessPeer = (dev != peerDev) ? 1 : 0;
+    /* MAP_PEER_BAR1 creates a separate copy aperture. It does not import
+     * remote allocations at their original VA for arbitrary kernel loads. */
+    *canAccessPeer = 0;
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuCtxEnablePeerAccess(CUcontext peerCtx, unsigned int Flags) {
-    (void)Flags;
-    int pdev = ctx_to_dev(peerCtx);
-    int cdev = g_cur_dev;
-    if (cdev < 0 || cdev >= g_ndevs || pdev < 0 || pdev >= g_ndevs) return CUDA_ERROR_INVALID_DEVICE;
-    if (cdev == pdev) return CUDA_ERROR_INVALID_VALUE;
-    gcl_drv_dev *sd = &g_devs[cdev];
-    sd->peer_enabled_mask |= (1ULL << (unsigned)pdev);
-    if (!getenv("GCL6_NO_PEER_BAR1") && !sd->peer_bar1_va[pdev] &&
-        g_devs[pdev].bar1_pa != 0ULL && g_devs[pdev].bar1_len >= (16ULL << 20)) {
-        uint64_t map_len = g_devs[pdev].bar1_len;
-        if (g_devs[pdev].vram_bytes && map_len > g_devs[pdev].vram_bytes) map_len = g_devs[pdev].vram_bytes;
-        uint64_t pva = 0ULL, pbid = 0ULL;
-        if (drv_req(sd->h, GCL6_OP_MAP_PEER_BAR1, g_devs[pdev].bar1_pa, map_len, NULL, 0, &pva, &pbid) == 0 && pva) {
-            sd->peer_bar1_va[pdev] = pva;
-            sd->peer_bar1_bid[pdev] = (uint32_t)pbid;
-        }
-    }
-    return CUDA_SUCCESS;
+    if (!peerCtx || Flags || ctx_to_dev(peerCtx) == g_cur_dev) return CUDA_ERROR_INVALID_VALUE;
+    return (CUresult)217; /* CUDA_ERROR_PEER_ACCESS_UNSUPPORTED */
 }
-DLLEXPORT CUresult cuCtxDisablePeerAccess(CUcontext peerCtx) { (void)peerCtx; return CUDA_SUCCESS; }
+DLLEXPORT CUresult cuCtxDisablePeerAccess(CUcontext peerCtx) {
+    if (!peerCtx || ctx_to_dev(peerCtx) == g_cur_dev) return CUDA_ERROR_INVALID_VALUE;
+    return (CUresult)705; /* CUDA_ERROR_PEER_ACCESS_NOT_ENABLED */
+}
 DLLEXPORT CUresult cuGetErrorName(CUresult error, const char **pStr) { if (pStr) *pStr = error == 0 ? "CUDA_SUCCESS" : "CUDA_ERROR"; return CUDA_SUCCESS; }
 DLLEXPORT CUresult cuGetErrorString(CUresult error, const char **pStr) { if (pStr) *pStr = error == 0 ? "no error" : "GCL6-nvcuda error"; return CUDA_SUCCESS; }
 static int et_stub_log(int slot, uint64_t a0, uint64_t a1, uint64_t a2) {
@@ -4520,6 +4997,49 @@ static int et_2131_s4(uint64_t a0, uint64_t a1, uint64_t a2) {
     return 0;
 }
 
+/* cuBLAS 13 resolves a stream before looking up its workspace. The
+ * opaque result stays inside the 2131 resolve/query pair. Use the same
+ * monotonic ID namespace as cuStreamGetId, even for default streams. */
+static volatile LONG64 g_legacy_ids[GCL_MAX_DEVS];
+static __declspec(thread) LONG64 g_ptds_ids[GCL_MAX_DEVS];
+
+static int gcl_resolve_id_slot(int dev, CUstream stream, int per_thread, const unsigned long long **out) {
+    if (!out) return CUDA_ERROR_INVALID_VALUE;
+    if (dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_CONTEXT;
+    if ((uintptr_t)stream <= 2U) {
+        if ((uintptr_t)stream == 2U || (!stream && per_thread)) {
+            if (!g_ptds_ids[dev]) g_ptds_ids[dev] = InterlockedIncrement64(&g_next_stream_id);
+            *out = (const unsigned long long *)&g_ptds_ids[dev];
+        } else {
+            if (!InterlockedCompareExchange64(&g_legacy_ids[dev], 0, 0)) {
+                LONG64 id = InterlockedIncrement64(&g_next_stream_id);
+                InterlockedCompareExchange64(&g_legacy_ids[dev], id, 0);
+            }
+            *out = (const unsigned long long *)&g_legacy_ids[dev];
+        }
+    } else {
+        const gcl_drv_stream *s = (const gcl_drv_stream *)stream;
+        if (!gcl_is_stream(stream) || s->dev != dev) return CUDA_ERROR_INVALID_VALUE;
+        *out = &s->id;
+    }
+    return CUDA_SUCCESS;
+}
+static int et_2131_s51(CUcontext ctx, CUstream stream, const unsigned long long **out, unsigned char per_thread) {
+    return gcl_resolve_id_slot(gcl_context_ordinal(ctx), stream, per_thread, out);
+}
+static int et_2131_s39(CUcontext ctx, const unsigned long long *slot, unsigned long long *out) {
+    int dev = gcl_context_ordinal(ctx);
+    if (dev < 0) return CUDA_ERROR_INVALID_CONTEXT;
+    if (!slot || !out) return CUDA_ERROR_INVALID_VALUE;
+    if (slot != (const unsigned long long *)&g_legacy_ids[dev] &&
+        slot != (const unsigned long long *)&g_ptds_ids[dev]) {
+        const gcl_drv_stream *s = CONTAINING_RECORD(slot, gcl_drv_stream, id);
+        if (!gcl_is_stream((CUstream)s) || s->dev != dev) return CUDA_ERROR_INVALID_VALUE;
+    }
+    *out = *slot;
+    return CUDA_SUCCESS;
+}
+
 static int et_2131_unsupported(void) { return CUDA_ERROR_NOT_SUPPORTED; }
 
 static const void *g_et_2131[64] = {
@@ -4533,10 +5053,10 @@ static const void *g_et_2131[64] = {
     (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported,
     (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported,
     (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported,
+    (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_s39, (const void *)et_2131_unsupported,
     (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported,
     (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported,
-    (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported,
-    (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported,
+    (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_s51, (const void *)et_2131_unsupported,
     (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported,
     (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported,
     (const void *)et_2131_unsupported, (const void *)et_2131_unsupported, (const void *)et_2131_unsupported
@@ -4667,6 +5187,7 @@ DLLEXPORT CUresult cuDeviceGetByPCIBusId(CUdevice *dev, const char *pciBusId) {
     if (sscanf(pciBusId, "%x:%x:%x.%x", &d, &b, &dv, &fn) == 4) ok = 1;
     else if (sscanf(pciBusId, "%x:%x.%x", &b, &dv, &fn) == 3) { d = 0; ok = 1; }
     if (!ok) return CUDA_ERROR_INVALID_VALUE;
+    if (d != 0) return CUDA_ERROR_INVALID_DEVICE;
     for (int i = 0; i < g_ndevs; i++) {
         unsigned int cb = (unsigned int)((g_devs[i].bdf >> 8) & 0xffU);
         unsigned int cd = (unsigned int)((g_devs[i].bdf >> 3) & 0x1fU);
@@ -4683,26 +5204,14 @@ DLLEXPORT CUresult cuDeviceGetByPCIBusId(CUdevice *dev, const char *pciBusId) {
 DLLEXPORT CUresult cuDeviceGetP2PAttribute(int *value, int attrib, CUdevice src, CUdevice dst) {
     if (!value || src < 0 || src >= g_ndevs || dst < 0 || dst >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
     if (src == dst) { *value = 0; return CUDA_SUCCESS; }
-    int rebar = (g_devs[dst].vram_bytes > 0 && g_devs[dst].bar1_len >= g_devs[dst].vram_bytes);
-    switch (attrib) {
-        case 1: /* PERFORMANCE_RANK (lower is better; 0=direct BAR1/NVLink, 1=staged host) */
-            *value = rebar ? 0 : 1;
-            break;
-        case 2: /* ACCESS_SUPPORTED */
-            *value = 1;
-            break;
-        case 3: /* NATIVE_ATOMIC_SUPPORTED */
-            *value = rebar ? 1 : 0;
-            break;
-        default:
-            *value = 0;
-            break;
-    }
+    if (attrib == 1) *value = 1; /* staged transfer */
+    else if (attrib == 2 || attrib == 3 || attrib == 4) *value = 0;
+    else return CUDA_ERROR_INVALID_VALUE;
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuMemHostAlloc(void **pp, size_t bytesize, unsigned int flags) {
     CUresult r = cuMemAllocHost_v2(pp, bytesize);
-    if (r == CUDA_SUCCESS && (flags & 0x02U /* CU_MEMHOSTALLOC_DEVICEMAP */) && pp && *pp && bytesize) {
+    if (r == CUDA_SUCCESS && (flags & 0x03U /* PORTABLE or DEVICEMAP */) && pp && *pp && bytesize) {
         CUresult pr = cuMemHostRegister_v2(*pp, bytesize, flags);
         if (pr != CUDA_SUCCESS) {
             cuMemFreeHost(*pp);
@@ -4722,6 +5231,7 @@ typedef struct {
     CUdeviceptr gpu_va;
     int dev;
     int used;
+    unsigned int flags;
 } gcl_uva_pin;
 #define GCL_MAX_UVA_PINS 1024
 static gcl_uva_pin g_uva[GCL_MAX_UVA_PINS];
@@ -4738,6 +5248,42 @@ static uint64_t find_uva_va(const void *p, size_t len, int dev) {
         }
     }
     return 0;
+}
+
+static void *gcl_uva_for_device(CUdeviceptr va, size_t width, int dev) {
+    for (int i = 0; i < GCL_MAX_UVA_PINS; ++i) {
+        const gcl_uva_pin *p = &g_uva[i];
+        if (!p->used || p->dev != dev || va < p->gpu_va) continue;
+        uint64_t off = va - p->gpu_va;
+        if (off < p->len && width <= p->len - off) return (uint8_t *)p->host + off;
+    }
+    return NULL;
+}
+/* Optional diagnostic only. A 64-bit parameter can be a scalar.
+ * Never rewrite arguments or dereference unknown GPU addresses. */
+static void gcl_trace_args(int dev, CUstream stream, const char *name, const GCL6_LAUNCH_EX *ex) {
+    static volatile LONG traced[GCL_MAX_DEVS];
+    if (dev < 0 || dev >= g_ndevs || InterlockedIncrement(&traced[dev]) > 64) return;
+    fprintf(stderr,"[arg] gpu=%d bus=%02x stream=%p owner=%d n=%u %s\n",dev,
+        (unsigned)((g_devs[dev].bdf>>8)&255),stream,
+        gcl_is_stream(stream) ? ((gcl_drv_stream *)stream)->dev : g_cur_dev,ex->param_bytes,name);
+    for (uint32_t off=0; off+8<=ex->param_bytes && off<256; off+=8) {
+        uint64_t va;
+        memcpy(&va,ex->params+off,8);
+        if (va < 0x100000000ULL || va >= 0x1000000000000ULL) continue;
+        fprintf(stderr,"[arg] gpu=%d off=%u va=%llx",dev,off,(unsigned long long)va);
+        for (int j=0; j<g_ndevs; ++j) {
+            void *host=gcl_uva_for_device(va,1,j);
+            if (host) fprintf(stderr," uva%d=%p",j,host);
+            else {
+                uint64_t ofs=0;
+                gcl_drv_buf *b=find_buf_dev(va,j,&ofs);
+                if (b) fprintf(stderr," vram%d=%u+%llx",j,b->id,(unsigned long long)ofs);
+            }
+        }
+        fprintf(stderr,"\n");
+    }
+    fflush(stderr);
 }
 
 static void *find_uva_host_ptr(CUdeviceptr gpu_va) {
@@ -4779,8 +5325,6 @@ typedef struct {
     size_t size;
     size_t phys_off;
     unsigned int access_flags;
-    uint64_t rw_mask;
-    uint64_t ro_mask;
 } gcl_vmm_map;
 
 static gcl_vmm_phys g_vmm_phys[GCL_MAX_VMM_PHYS];
@@ -4916,116 +5460,134 @@ DLLEXPORT CUresult cuMemRelease(uint64_t handle) {
 }
 
 DLLEXPORT CUresult cuMemMap(CUdeviceptr ptr, size_t size, size_t offset, uint64_t handle, unsigned long long flags) {
-    (void)flags;
-    if (!ptr || !size || !handle || handle > GCL_MAX_VMM_PHYS) return CUDA_ERROR_INVALID_VALUE;
+    if (!ptr || !size || ptr + size < ptr || flags || !handle || handle > GCL_MAX_VMM_PHYS ||
+        ((ptr | size | offset) & (GCL_VMM_GRAN-1))) return CUDA_ERROR_INVALID_VALUE;
     EnterCriticalSection(&g_cs);
     int ps = (int)(handle - 1);
-    if (!g_vmm_phys[ps].used || offset + size > g_vmm_phys[ps].size || offset + size < offset) {
-        LeaveCriticalSection(&g_cs);
+    gcl_vmm_phys *phys = &g_vmm_phys[ps];
+    CUresult rc = CUDA_ERROR_INVALID_VALUE;
+    int slot = -1, reserved = 0;
+    if (!phys->used || size > phys->size || offset > phys->size - size) goto done;
+    for (int i = 0; i < GCL_MAX_BUFS; ++i) {
+        const gcl_drv_buf *buf = &g_bufs[i];
+        if (buf->used && buf->is_vmm && buf->dev == phys->dev && ptr >= buf->va &&
+            buf->len >= size && ptr - buf->va <= buf->len - size) { reserved = 1; break; }
+    }
+    if (!reserved) goto done;
+    for (int i = 0; i < GCL_MAX_VMM_MAPS; ++i) {
+        const gcl_vmm_map *m = &g_vmm_maps[i];
+        if (!m->used) { if (slot < 0) slot = i; continue; }
+        if (m->va < ptr+size && m->va+m->size > ptr) goto done;
+    }
+    if (slot < 0) { rc = CUDA_ERROR_OUT_OF_MEMORY; goto done; }
+    /* A fresh mapping grants no access. Keep the allocation alive, but
+       defer the page-table update until the owner actually requests RW. */
+    ++phys->refcount;
+    g_vmm_maps[slot] = (gcl_vmm_map){1, phys->dev, ps, ptr, size, offset, 0U};
+    rc = CUDA_SUCCESS;
+done:
+    LeaveCriticalSection(&g_cs);
+    return rc;
+}
+
+/* g_cs held. The KMDF map operation installs RW pages only. */
+static CUresult vmm_apply_owner(gcl_vmm_map *m, unsigned access) {
+    if (m->access_flags == access) return CUDA_SUCCESS;
+    int dev = m->dev;
+    gcl_drv_dev *dc = &g_devs[dev];
+    uint64_t hdr[8] = {GCL6_MAGIC, GCL6_OP_VMM_UNMAP, m->va, m->size};
+    uint64_t rep[8] = {0};
+    GCL6_REQ_PKT pkt = {0};
+    DWORD ret = 0;
+    if (access) {
+        hdr[1] = GCL6_OP_VMM_MAP;
+        hdr[3] = g_vmm_phys[m->phys_slot].phys_pa + m->phys_off;
+        hdr[4] = m->size;
+    }
+    pkt.hdr_ptr = (uint64_t)(uintptr_t)hdr; pkt.hdr_bytes = sizeof(hdr);
+    pkt.rep_ptr = (uint64_t)(uintptr_t)rep; pkt.rep_bytes = sizeof(rep);
+    EnterCriticalSection(&dc->dev_cs);
+    CUresult rc = flush_dev_batch(dev);
+    if (rc == CUDA_SUCCESS && dc->hw_pending) rc = sync_dev_hw(dev);
+    if (rc == CUDA_SUCCESS) {
+        if (!gcl_ioctl(dc->h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &ret, NULL) || !rep[2]) {
+            rc = CUDA_ERROR_UNKNOWN;
+        } else {
+            dc->um_dirty = 1;
+            m->access_flags = access;
+        }
+    }
+    LeaveCriticalSection(&dc->dev_cs);
+    return rc;
+}
+
+/* Only complete contiguous mappings may be updated. Check every descriptor
+   and the full interval before changing even one page. */
+static CUresult vmm_update(CUdeviceptr ptr, size_t size, const void *desc, size_t count, int unmap) {
+    if (!ptr || !size || ptr+size < ptr || (!unmap && (!desc || !count || count > (size_t)g_ndevs)))
         return CUDA_ERROR_INVALID_VALUE;
+    uint64_t seen = 0, rw = 0;
+    for (size_t k = 0; k < count; ++k) {
+        uint32_t d[3];
+        memcpy(d,(const char *)desc+k*sizeof(d),sizeof(d));
+        if (d[0]!=1 || d[1]>=(uint32_t)g_ndevs || d[1]>=64) return CUDA_ERROR_INVALID_DEVICE;
+        uint64_t bit = 1ULL << d[1];
+        if (seen & bit) return CUDA_ERROR_INVALID_VALUE;
+        if (d[2]==1) return CUDA_ERROR_NOT_SUPPORTED;
+        if (d[2]!=0 && d[2]!=3) return CUDA_ERROR_INVALID_VALUE;
+        seen |= bit;
+        if (d[2]) rw |= bit;
     }
-    int ms = -1;
-    for (int i = 0; i < GCL_MAX_VMM_MAPS; i++) {
-        if (!g_vmm_maps[i].used) { ms = i; break; }
+    CUresult rc = CUDA_ERROR_INVALID_VALUE;
+    uint64_t covered = 0;
+    EnterCriticalSection(&g_cs);
+    for (int i = 0; i < GCL_MAX_VMM_MAPS; ++i) {
+        gcl_vmm_map *m = &g_vmm_maps[i];
+        if (!m->used || m->va >= ptr+size || m->va+m->size <= ptr) continue;
+        if (m->va < ptr || m->va+m->size > ptr+size) goto done;
+        if (rw & ~(1ULL << m->dev)) { rc = CUDA_ERROR_INVALID_DEVICE; goto done; }
+        covered += m->size;
     }
-    if (ms < 0) { LeaveCriticalSection(&g_cs); return CUDA_ERROR_OUT_OF_MEMORY; }
-    int dev = g_vmm_phys[ps].dev;
-    if (g_devs[dev].nbatch) flush_dev_batch(dev);
-    uint64_t hdr[8] = { GCL6_MAGIC, GCL6_OP_VMM_MAP, (uint64_t)ptr, g_vmm_phys[ps].phys_pa + (uint64_t)offset, (uint64_t)size, 0,0,0 };
-    uint64_t rep[8] = {0};
-    GCL6_REQ_PKT pkt = {0};
-    DWORD ret = 0;
-    pkt.hdr_ptr = (uint64_t)(uintptr_t)hdr; pkt.hdr_bytes = sizeof(hdr);
-    pkt.rep_ptr = (uint64_t)(uintptr_t)rep; pkt.rep_bytes = sizeof(rep);
-    if (!gcl_ioctl(g_devs[dev].h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &ret, NULL) || !rep[2]) {
-        LeaveCriticalSection(&g_cs);
-        return CUDA_ERROR_UNKNOWN;
+    if (covered != size) goto done;
+    rc = CUDA_SUCCESS;
+    for (int i = 0; i < GCL_MAX_VMM_MAPS; ++i) {
+        gcl_vmm_map *m = &g_vmm_maps[i];
+        if (!m->used || m->va < ptr || m->va >= ptr+size) continue;
+        if (!unmap && !(seen & (1ULL << m->dev))) continue;
+        rc = vmm_apply_owner(m,rw ? 3U : 0U);
+        if (rc != CUDA_SUCCESS) goto done;
+        if (unmap) {
+            m->used = 0;
+            vmm_release_phys_locked(m->phys_slot);
+        }
     }
-    g_vmm_phys[ps].refcount++;
-    g_vmm_maps[ms] = (gcl_vmm_map){ 1, dev, ps, (uint64_t)ptr, size, offset, 3U, (dev >= 0 && dev < 64) ? (1ULL << dev) : 1ULL, 0ULL };
-    g_devs[dev].um_dirty = 1;
+done:
     LeaveCriticalSection(&g_cs);
-    return CUDA_SUCCESS;
+    return rc;
 }
-
 DLLEXPORT CUresult cuMemUnmap(CUdeviceptr ptr, size_t size) {
-    if (!ptr || !size) return CUDA_ERROR_INVALID_VALUE;
-    EnterCriticalSection(&g_cs);
-    int dev = g_cur_dev;
-    for (int i = 0; i < GCL_MAX_VMM_MAPS; i++) {
-        if (g_vmm_maps[i].used && g_vmm_maps[i].va < (uint64_t)ptr + size &&
-            g_vmm_maps[i].va + g_vmm_maps[i].size > (uint64_t)ptr) {
-            dev = g_vmm_maps[i].dev;
-            break;
-        }
-    }
-    if (g_devs[dev].nbatch) flush_dev_batch(dev);
-    uint64_t hdr[8] = { GCL6_MAGIC, GCL6_OP_VMM_UNMAP, (uint64_t)ptr, (uint64_t)size, 0,0,0,0 };
-    uint64_t rep[8] = {0};
-    GCL6_REQ_PKT pkt = {0};
-    DWORD ret = 0;
-    pkt.hdr_ptr = (uint64_t)(uintptr_t)hdr; pkt.hdr_bytes = sizeof(hdr);
-    pkt.rep_ptr = (uint64_t)(uintptr_t)rep; pkt.rep_bytes = sizeof(rep);
-    gcl_ioctl(g_devs[dev].h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &ret, NULL);
-    for (int i = 0; i < GCL_MAX_VMM_MAPS; i++) {
-        if (g_vmm_maps[i].used && g_vmm_maps[i].va < (uint64_t)ptr + size &&
-            g_vmm_maps[i].va + g_vmm_maps[i].size > (uint64_t)ptr) {
-            int ps = g_vmm_maps[i].phys_slot;
-            g_vmm_maps[i].used = 0;
-            vmm_release_phys_locked(ps);
-        }
-    }
-    g_devs[dev].um_dirty = 1;
-    LeaveCriticalSection(&g_cs);
-    return CUDA_SUCCESS;
+    return vmm_update(ptr,size,NULL,0,1);
 }
-
 DLLEXPORT CUresult cuMemSetAccess(CUdeviceptr ptr, size_t size, const void *desc, size_t count) {
-    if (!ptr || !size || (count && !desc)) return CUDA_ERROR_INVALID_VALUE;
-    EnterCriticalSection(&g_cs);
-    for (int i = 0; i < GCL_MAX_VMM_MAPS; i++) {
-        if (g_vmm_maps[i].used && g_vmm_maps[i].va < (uint64_t)ptr + size &&
-            g_vmm_maps[i].va + g_vmm_maps[i].size > (uint64_t)ptr) {
-            for (size_t k = 0; k < count; k++) {
-                const uint32_t *d = (const uint32_t *)desc + k * 3U;
-                int dev_id = (int)d[1];
-                unsigned int fl = d[2];
-                if (dev_id >= 0 && dev_id < 64) {
-                    uint64_t bit = 1ULL << (unsigned)dev_id;
-                    g_vmm_maps[i].rw_mask &= ~bit;
-                    g_vmm_maps[i].ro_mask &= ~bit;
-                    if (fl == 3U) g_vmm_maps[i].rw_mask |= bit;
-                    else if (fl == 1U) g_vmm_maps[i].ro_mask |= bit;
-                    if (dev_id == g_vmm_maps[i].dev) g_vmm_maps[i].access_flags = fl;
-                }
-            }
-        }
-    }
-    LeaveCriticalSection(&g_cs);
-    return CUDA_SUCCESS;
+    return vmm_update(ptr,size,desc,count,0);
 }
-
 DLLEXPORT CUresult cuMemGetAccess(unsigned long long *flags, const void *location, CUdeviceptr ptr) {
-    if (!flags) return CUDA_ERROR_INVALID_VALUE;
-    *flags = 0;
-    int loc_dev = location ? (int)((const uint32_t *)location)[1] : g_cur_dev;
+    if (!flags || !location || !ptr) return CUDA_ERROR_INVALID_VALUE;
+    int loc[2];
+    memcpy(loc,location,sizeof(loc));
+    if (loc[0]!=1 || loc[1]<0 || loc[1]>=g_ndevs) return CUDA_ERROR_INVALID_DEVICE;
+    CUresult rc = CUDA_ERROR_INVALID_VALUE;
     EnterCriticalSection(&g_cs);
-    for (int i = 0; i < GCL_MAX_VMM_MAPS; i++) {
-        if (g_vmm_maps[i].used && (uint64_t)ptr >= g_vmm_maps[i].va &&
-            (uint64_t)ptr < g_vmm_maps[i].va + g_vmm_maps[i].size) {
-            if (loc_dev >= 0 && loc_dev < 64) {
-                uint64_t bit = 1ULL << (unsigned)loc_dev;
-                if (g_vmm_maps[i].rw_mask & bit) *flags = 3ULL;
-                else if (g_vmm_maps[i].ro_mask & bit) *flags = 1ULL;
-                else *flags = 0ULL;
-            } else {
-                *flags = g_vmm_maps[i].access_flags;
-            }
+    for (int i = 0; i < GCL_MAX_VMM_MAPS; ++i) {
+        const gcl_vmm_map *m = &g_vmm_maps[i];
+        if (m->used && ptr >= m->va && ptr-m->va < m->size) {
+            *flags = loc[1] == m->dev ? m->access_flags : 0;
+            rc = CUDA_SUCCESS;
             break;
         }
     }
     LeaveCriticalSection(&g_cs);
-    return CUDA_SUCCESS;
+    return rc;
 }
 
 DLLEXPORT CUresult cuMemRetainAllocationHandle(uint64_t *handle, void *addr) {
@@ -5066,7 +5628,19 @@ DLLEXPORT CUresult cuMemHostRegister_v2(void *p, size_t bytesize, unsigned int f
     uint64_t cached = ((flags & 0x08U) != 0) ? (1ULL << 63) : 0ULL;
     int dev = g_cur_dev;
     EnterCriticalSection(&g_cs);
+    if (dev < 0 || dev >= g_ndevs || bytesize > UINTPTR_MAX - (uintptr_t)p) {
+        LeaveCriticalSection(&g_cs);
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     if (find_uva_va(p, bytesize, dev)) {
+        /* cuMemAllocHost may already have pinned the rounded allocation. */
+        for (int i = 0; i < GCL_MAX_UVA_PINS; ++i) {
+            gcl_uva_pin *entry = &g_uva[i];
+            if (entry->used && entry->dev == dev && entry->host == p && bytesize <= entry->len) {
+                entry->flags |= flags & 3U;
+                break;
+            }
+        }
         LeaveCriticalSection(&g_cs);
         return CUDA_SUCCESS;
     }
@@ -5082,10 +5656,10 @@ DLLEXPORT CUresult cuMemHostRegister_v2(void *p, size_t bytesize, unsigned int f
         fflush(stderr);
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
-    g_uva[slot] = (gcl_uva_pin){ p, bytesize, gpu_va, dev, 1 };
+    g_uva[slot] = (gcl_uva_pin){ p, bytesize, gpu_va, dev, 1, flags };
     LeaveCriticalSection(&g_cs);
     if (getenv("GCL6_LOG_UVA")) {
-        fprintf(stderr, "[UVA-REG] slot=%d p=%p len=%zu flags=0x%x -> 0x%llx\n", slot, p, bytesize, flags, (unsigned long long)gpu_va);
+        fprintf(stderr, "[UVA-REG] dev=%d slot=%d p=%p len=%zu flags=0x%x -> 0x%llx\n", dev, slot, p, bytesize, flags, (unsigned long long)gpu_va);
         fflush(stderr);
     }
     NLOG("[nvcuda] PIN_UVA ok p=%p len=%zu MiB -> 0x%llx\n",
@@ -5094,44 +5668,87 @@ DLLEXPORT CUresult cuMemHostRegister_v2(void *p, size_t bytesize, unsigned int f
 }
 DLLEXPORT CUresult cuMemHostUnregister(void *p) {
     if (!p) return CUDA_SUCCESS;
+    /* A portable allocation may have a separate mapping on every device.
+     * Drain queued user-mode work before KMD waits on submitted work.
+     * Never hold g_cs while acquiring a per-device submission lock. */
+    ensure_cs();
+    CUresult rc = flush_all_batches();
+    if (rc != CUDA_SUCCESS) return rc;
     EnterCriticalSection(&g_cs);
     for (int i = 0; i < GCL_MAX_UVA_PINS; i++) {
-        if (g_uva[i].used && g_uva[i].host == p) {
-            drv_req(g_devs[g_uva[i].dev].h, GCL6_OP_UNPIN_UVA, g_uva[i].gpu_va, 0, NULL, 0, NULL, NULL);
-            g_uva[i].used = 0;
+        if (!g_uva[i].used || g_uva[i].host != p) continue;
+        int dev = g_uva[i].dev;
+        if (dev < 0 || dev >= g_ndevs ||
+            drv_req(g_devs[dev].h, GCL6_OP_UNPIN_UVA, g_uva[i].gpu_va, 0, NULL, 0, NULL, NULL) != 0) {
+            rc = CUDA_ERROR_UNKNOWN;
+            continue; /* Leave this mapping registered for a retry. */
+        }
+        g_uva[i].used = 0;
+    }
+    LeaveCriticalSection(&g_cs);
+    return rc;
+}
+DLLEXPORT CUresult cuMemHostGetDevicePointer_v2(CUdeviceptr *pdptr, void *p, unsigned int flags) {
+    if (!pdptr || !p || flags) return CUDA_ERROR_INVALID_VALUE;
+    ensure_cs();
+    EnterCriticalSection(&g_cs);
+    uint64_t va = find_uva_va(p, 1, g_cur_dev);
+    /* Each device has its own page table. Lazily map the same host range
+     * only when PORTABLE was requested. Keep the original base for unpin.
+     * g_cs is recursive and serializes lookup against unregister. */
+    if (!va) {
+        for (int i = 0; i < GCL_MAX_UVA_PINS; ++i) {
+            const gcl_uva_pin *entry = &g_uva[i];
+            if (!entry->used || !(entry->flags & 1U) || entry->dev == g_cur_dev ||
+                (uintptr_t)p < (uintptr_t)entry->host ||
+                (uintptr_t)p - (uintptr_t)entry->host >= entry->len) continue;
+            CUresult mapped = cuMemHostRegister_v2(entry->host, entry->len, entry->flags);
+            if (mapped != CUDA_SUCCESS) {
+                LeaveCriticalSection(&g_cs);
+                return mapped;
+            }
+            va = find_uva_va(p, 1, g_cur_dev);
             break;
         }
     }
     LeaveCriticalSection(&g_cs);
+    if (!va) return CUDA_ERROR_INVALID_VALUE;
+    *pdptr = (CUdeviceptr)va;
     return CUDA_SUCCESS;
 }
-DLLEXPORT CUresult cuMemHostGetDevicePointer_v2(CUdeviceptr *pdptr, void *p, unsigned int flags) {
-    (void)flags;
-    if (!pdptr) return CUDA_ERROR_INVALID_VALUE;
-    if (!p) { *pdptr = 0; return CUDA_SUCCESS; }
-    uintptr_t u = (uintptr_t)p;
-    EnterCriticalSection(&g_cs);
-    for (int i = 0; i < GCL_MAX_UVA_PINS; i++) {
-        if (g_uva[i].used) {
-            uintptr_t b = (uintptr_t)g_uva[i].host;
-            if (u >= b && u < b + g_uva[i].len) {
-                *pdptr = g_uva[i].gpu_va + (u - b);
-                LeaveCriticalSection(&g_cs);
-                return CUDA_SUCCESS;
-            }
+static CUresult gcl_resolve_host_args(int dev, const gcl_drv_func *fn, GCL6_LAUNCH_EX *ex) {
+    if (dev<0 || dev>=g_ndevs || dev!=g_cur_dev) return CUDA_ERROR_INVALID_DEVICE;
+    for (int k=0; k<fn->nparams; ++k) {
+        const gcl_kparam *a=&fn->kp[k];
+        if (a->sz!=8 || !gcl_host_arg_selected(fn->name,a->ord)) continue;
+        if ((size_t)a->off+8 > ex->param_bytes || (size_t)a->off+8 > sizeof(ex->params))
+            return CUDA_ERROR_INVALID_VALUE;
+        CUdeviceptr raw=0, mapped=0;
+        memcpy(&raw,ex->params+a->off,8);
+        if (!raw || find_buf_dev(raw,dev,NULL) || gcl_uva_for_device(raw,1,dev)) continue;
+        EnterCriticalSection(&g_cs);
+        int eligible=0;
+        for (int j=0; j<GCL_MAX_UVA_PINS; ++j) {
+            const gcl_uva_pin *p=&g_uva[j];
+            if (!p->used || (p->flags&3U)!=3U) continue;
+            uint64_t base=(uintptr_t)p->host;
+            if (raw>=base && raw-base<p->len) { eligible=1; break; }
+        }
+        CUresult rc=eligible ? cuMemHostGetDevicePointer_v2(&mapped,(void *)(uintptr_t)raw,0) : CUDA_SUCCESS;
+        LeaveCriticalSection(&g_cs);
+        if (rc!=CUDA_SUCCESS) return rc;
+        if (eligible) {
+            memcpy(ex->params+a->off,&mapped,8);
+            if (wf_on()) fprintf(stderr,"[host-arg] dev=%d ordinal=%u host=%llx va=%llx\n",
+                dev,a->ord,(unsigned long long)raw,(unsigned long long)mapped);
         }
     }
-    LeaveCriticalSection(&g_cs);
-    if (getenv("GCL6_LOG_UVA")) {
-        fprintf(stderr, "[UVA-GDP-MISS] p=%p flags=0x%x\n", p, flags);
-        fflush(stderr);
-    }
-    *pdptr = (CUdeviceptr)u;
     return CUDA_SUCCESS;
 }
+
 DLLEXPORT CUresult cuMemGetAddressRange_v2(CUdeviceptr *pbase, size_t *psize, CUdeviceptr dptr) {
     uint64_t off = 0;
-    gcl_drv_buf *b = find_buf_dev(dptr, -1, &off);
+    gcl_drv_buf *b = find_buf_cur_first(dptr, &off);
     if (!b) return CUDA_ERROR_NOT_FOUND;
     if (pbase) *pbase = b->va;
     if (psize) *psize = b->len;
@@ -5194,21 +5811,22 @@ DLLEXPORT CUresult cuFuncSetSharedMemConfig(CUfunction hfunc, int config) {
 }
 DLLEXPORT CUresult cuMemcpy(CUdeviceptr dst, CUdeviceptr src, size_t n) {
     uint64_t os = 0, od = 0;
-    gcl_drv_buf *bs = find_buf_dev(src, -1, &os);
-    gcl_drv_buf *bd = find_buf_dev(dst, -1, &od);
-    if (bs && bd) return cuMemcpyDtoD_v2(dst, src, n);
+    gcl_drv_buf *bs = find_buf_cur_first(src, &os);
+    gcl_drv_buf *bd = find_buf_cur_first(dst, &od);
+    if (bs && bd) return gcl_memcpy_peer_devs(dst, bd->dev, src, bs->dev, n);
     if (bd && !bs) return cuMemcpyHtoD_v2(dst, (const void *)(uintptr_t)src, n);
     if (bs && !bd) return cuMemcpyDtoH_v2((void *)(uintptr_t)dst, src, n);
     memcpy((void *)(uintptr_t)dst, (const void *)(uintptr_t)src, n);
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuMemcpyAsync(CUdeviceptr dst, CUdeviceptr src, size_t n, CUstream st) {
-    if (g_capturing) {
+    if (gcl_is_capturing(st)) {
         if (!n) return CUDA_SUCCESS;
         uint64_t os = 0, od = 0;
-        gcl_drv_buf *bs = find_buf_dev(src, -1, &os);
-        gcl_drv_buf *bd = find_buf_dev(dst, -1, &od);
+        gcl_drv_buf *bs = find_buf_cur_first(src, &os);
+        gcl_drv_buf *bd = find_buf_cur_first(dst, &od);
         if (bs && bd) {
+            if (bs->dev != bd->dev) return gcl_capture_peer(dst, bd->dev, src, bs->dev, n, st);
             gcl_capture_push_aux(1, 0, (uint64_t)dst, (uint64_t)src, n, bd->dev, st);
             return CUDA_SUCCESS;
         }
@@ -5228,7 +5846,7 @@ DLLEXPORT CUresult cuMemcpyAsync(CUdeviceptr dst, CUdeviceptr src, size_t n, CUs
 DLLEXPORT CUresult cuPointerGetAttribute(void *data, int attrib, CUdeviceptr ptr) {
     if (!data) return CUDA_ERROR_INVALID_VALUE;
     uint64_t off = 0;
-    gcl_drv_buf *b = find_buf_dev(ptr, -1, &off);
+    gcl_drv_buf *b = find_buf_cur_first(ptr, &off);
     switch (attrib) {
         case 2: /* MEMORY_TYPE: 2=DEVICE, 1=HOST */
             *(int *)data = b ? 2 : 1;
@@ -5239,7 +5857,10 @@ DLLEXPORT CUresult cuPointerGetAttribute(void *data, int attrib, CUdeviceptr ptr
         case 4: /* HOST_POINTER */
             *(void **)data = b ? NULL : (void *)(uintptr_t)ptr;
             break;
-        case 8: /* DEVICE_ORDINAL */
+        case 8: /* IS_MANAGED */
+            *(int *)data = b && b->is_managed;
+            break;
+        case 9: /* DEVICE_ORDINAL */
             *(int *)data = b ? b->dev : g_cur_dev;
             break;
         default:
@@ -5255,81 +5876,141 @@ typedef void *CUgraph;
 typedef void *CUgraphExec;
 typedef void *CUgraphNode;
 
-typedef struct {
+typedef struct gcl_mem_pool {
     int dev;
+    int reuse_off[3];
     uint64_t release_threshold;
-    uint64_t reserved_cur;
-    uint64_t used_cur;
+    struct gcl_mem_pool *next;
 } gcl_mem_pool;
 
 static gcl_mem_pool g_default_pools[GCL_MAX_DEVS];
-static gcl_mem_pool *g_cur_pools[GCL_MAX_DEVS] = { NULL };
+static gcl_mem_pool *g_cur_pools[GCL_MAX_DEVS];
+static gcl_mem_pool *g_custom_pools;
+static SRWLOCK pool_lock = SRWLOCK_INIT;
 
-static gcl_mem_pool *ensure_default_pool(int dev) {
-    gcl_mem_pool *p = &g_default_pools[dev];
-    p->dev = dev;
-    if (!g_cur_pools[dev]) g_cur_pools[dev] = p;
-    return p;
+/* Caller holds pool_lock. Never dereference a caller-provided handle directly. */
+static gcl_mem_pool *pool_lookup(CUmemoryPool pool) {
+    for (int i = 0; i < g_ndevs; ++i)
+        if (pool == &g_default_pools[i]) return &g_default_pools[i];
+    for (gcl_mem_pool *p = g_custom_pools; p; p = p->next)
+        if (pool == p) return p;
+    return NULL;
 }
-
-DLLEXPORT CUresult cuDeviceGetDefaultMemPool(CUmemoryPool *pool_out, CUdevice dev) {
-    if (!pool_out || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
-    *pool_out = ensure_default_pool(dev);
+static int pool_owner(CUmemoryPool pool) {
+    AcquireSRWLockShared(&pool_lock);
+    gcl_mem_pool *p = pool_lookup(pool);
+    int dev = p ? p->dev : -1;
+    ReleaseSRWLockShared(&pool_lock);
+    return dev;
+}
+static CUresult pool_get(CUmemoryPool *out, int dev, int current) {
+    if (!out || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
+    AcquireSRWLockExclusive(&pool_lock);
+    g_default_pools[dev].dev = dev;
+    *out = current && g_cur_pools[dev] ? g_cur_pools[dev] : &g_default_pools[dev];
+    ReleaseSRWLockExclusive(&pool_lock);
     return CUDA_SUCCESS;
 }
-DLLEXPORT CUresult cuDeviceGetMemPool(CUmemoryPool *pool_out, CUdevice dev) {
-    if (!pool_out || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
-    ensure_default_pool(dev);
-    *pool_out = g_cur_pools[dev];
-    return CUDA_SUCCESS;
+DLLEXPORT CUresult cuDeviceGetDefaultMemPool(CUmemoryPool *out, CUdevice dev) {
+    return pool_get(out, dev, 0);
+}
+DLLEXPORT CUresult cuDeviceGetMemPool(CUmemoryPool *out, CUdevice dev) {
+    return pool_get(out, dev, 1);
 }
 DLLEXPORT CUresult cuDeviceSetMemPool(CUdevice dev, CUmemoryPool pool) {
-    if (dev < 0 || dev >= g_ndevs || !pool) return CUDA_ERROR_INVALID_VALUE;
-    g_cur_pools[dev] = (gcl_mem_pool *)pool;
-    return CUDA_SUCCESS;
+    AcquireSRWLockExclusive(&pool_lock);
+    gcl_mem_pool *p = pool_lookup(pool);
+    int ok = p && p->dev == dev;
+    if (ok) g_cur_pools[dev] = p;
+    ReleaseSRWLockExclusive(&pool_lock);
+    return ok ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
 }
-DLLEXPORT CUresult cuMemPoolCreate(CUmemoryPool *pool_out, const void *poolProps) {
-    (void)poolProps;
-    if (!pool_out) return CUDA_ERROR_INVALID_VALUE;
+DLLEXPORT CUresult cuMemPoolCreate(CUmemoryPool *out, const void *props) {
+    /* CUmemPoolProps prefix: allocation type, handles, CUmemLocation. */
+    int v[4];
+    if (!out || !props) return CUDA_ERROR_INVALID_VALUE;
+    memcpy(v, props, sizeof(v));
+    if (v[0] != 1 || v[2] != 1 || v[3] < 0 || v[3] >= g_ndevs)
+        return CUDA_ERROR_INVALID_VALUE;
+    if (v[1]) return CUDA_ERROR_NOT_SUPPORTED;
     gcl_mem_pool *p = (gcl_mem_pool *)calloc(1, sizeof(*p));
     if (!p) return CUDA_ERROR_OUT_OF_MEMORY;
-    p->dev = g_cur_dev;
-    *pool_out = p;
+    p->dev = v[3];
+    AcquireSRWLockExclusive(&pool_lock);
+    p->next = g_custom_pools;
+    g_custom_pools = p;
+    *out = p;
+    ReleaseSRWLockExclusive(&pool_lock);
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuMemPoolDestroy(CUmemoryPool pool) {
-    if (!pool) return CUDA_ERROR_INVALID_VALUE;
-    for (int i = 0; i < GCL_MAX_DEVS; i++) {
-        if (pool == &g_default_pools[i]) return CUDA_SUCCESS;
+    AcquireSRWLockExclusive(&pool_lock);
+    gcl_mem_pool **it = &g_custom_pools;
+    while (*it && *it != pool) it = &(*it)->next;
+    gcl_mem_pool *p = *it;
+    if (p) {
+        *it = p->next;
+        if (g_cur_pools[p->dev] == p) g_cur_pools[p->dev] = NULL;
     }
-    free(pool);
+    ReleaseSRWLockExclusive(&pool_lock);
+    if (!p) return CUDA_ERROR_INVALID_VALUE;
+    free(p);
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuMemPoolTrimTo(CUmemoryPool pool, size_t minBytesToKeep) {
-    (void)pool; (void)minBytesToKeep;
-    return CUDA_SUCCESS;
+    (void)minBytesToKeep;
+    return pool_owner(pool) < 0 ? CUDA_ERROR_INVALID_VALUE : CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuMemPoolSetAttribute(CUmemoryPool pool, int attr, void *value) {
-    if (!pool || !value) return CUDA_ERROR_INVALID_VALUE;
-    if (attr == 4) ((gcl_mem_pool *)pool)->release_threshold = *(uint64_t *)value;
-    return CUDA_SUCCESS;
+    if (!value) return CUDA_ERROR_INVALID_VALUE;
+    AcquireSRWLockExclusive(&pool_lock);
+    gcl_mem_pool *p = pool_lookup(pool);
+    CUresult rc = CUDA_ERROR_INVALID_VALUE;
+    if (p) {
+        if (attr >= 1 && attr <= 3) {
+            int v;
+            memcpy(&v, value, sizeof(v));
+            if (v == 0 || v == 1) { p->reuse_off[attr-1] = !v; rc = CUDA_SUCCESS; }
+        } else if (attr == 4) {
+            memcpy(&p->release_threshold, value, sizeof(uint64_t));
+            rc = CUDA_SUCCESS;
+        } else if (attr == 6 || attr == 8) {
+            uint64_t v;
+            memcpy(&v, value, sizeof(v));
+            if (!v) rc = CUDA_SUCCESS;
+        }
+    }
+    ReleaseSRWLockExclusive(&pool_lock);
+    return rc;
 }
 DLLEXPORT CUresult cuMemPoolGetAttribute(CUmemoryPool pool, int attr, void *value) {
-    if (!pool || !value) return CUDA_ERROR_INVALID_VALUE;
-    gcl_mem_pool *p = (gcl_mem_pool *)pool;
-    if (attr == 4) *(uint64_t *)value = p->release_threshold;
-    else if (attr == 5 || attr == 6) *(uint64_t *)value = p->reserved_cur;
-    else if (attr == 7 || attr == 8) *(uint64_t *)value = p->used_cur;
-    else *(uint64_t *)value = 0;
-    return CUDA_SUCCESS;
+    if (!value || attr < 1 || attr > 8) return CUDA_ERROR_INVALID_VALUE;
+    AcquireSRWLockShared(&pool_lock);
+    gcl_mem_pool *p = pool_lookup(pool);
+    int ok = p != NULL;
+    if (p && attr <= 3) {
+        int v = !p->reuse_off[attr-1];
+        memcpy(value, &v, sizeof(v));
+    } else if (p) {
+        uint64_t v = attr == 4 ? p->release_threshold : 0;
+        memcpy(value, &v, sizeof(v));
+    }
+    ReleaseSRWLockShared(&pool_lock);
+    return ok ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
 }
 DLLEXPORT CUresult cuMemAllocAsync(CUdeviceptr *dptr, size_t bytesize, CUstream hStream) {
     (void)hStream;
     return cuMemAlloc_v2(dptr, bytesize);
 }
 DLLEXPORT CUresult cuMemAllocFromPoolAsync(CUdeviceptr *dptr, size_t bytesize, CUmemoryPool pool, CUstream hStream) {
-    (void)pool; (void)hStream;
-    return cuMemAlloc_v2(dptr, bytesize);
+    (void)hStream;
+    int owner = pool_owner(pool);
+    if (owner < 0) return CUDA_ERROR_INVALID_VALUE;
+    int saved = g_cur_dev;
+    g_cur_dev = owner;
+    CUresult rc = cuMemAlloc_v2(dptr, bytesize);
+    g_cur_dev = saved;
+    return rc;
 }
 DLLEXPORT CUresult cuMemFreeAsync(CUdeviceptr dptr, CUstream hStream) {
     (void)hStream;
@@ -5349,33 +6030,108 @@ typedef struct {
     gcl_gnode_ref refs[GCL_MAX_GRAPH_NODES];
 } gcl_graph_meta;
 typedef struct {
-    uint8_t kind; /* 0=kernel, 1=D2D, 2=D2H, 3=H2D, 4=MEMSET_D8, 5=HOST_FUNC (uc=1:stream cb), 6=EMPTY, 7=MEMSET_D16, 8=MEMSET_D32, 9=EVENT_RECORD, 10=EVENT_WAIT, 14=MEMCPY_2D */
+    uint8_t kind; /* 0=kernel, 1=D2D, 2=D2H, 3=H2D, 4=MEMSET_D8, 5=HOST_FUNC (uc=1:stream cb), 6=EMPTY, 7=MEMSET_D16, 8=MEMSET_D32, 9=EVENT_RECORD, 10=EVENT_WAIT, 14=MEMCPY_2D, 15=PEER (sp/dp are device IDs), 16=BATCH_MEM_OP, 17=PEER_3D */
     uint8_t uc;
     uint8_t flags;     /* bit 0: owned heap buffer at src (free on destroy/overwrite) */
-    uint8_t orig_kind; /* non-zero if fused/elided from original aux kind (1 or 14) */
+    uint8_t orig_kind; /* non-zero if fused/elided from original aux kind (1, 2 or 14) */
     uint32_t val32;
     uint64_t dst;
     uint64_t src;
     size_t len;
     uint32_t sp, dp, w, h;
 } gcl_graph_aux;
+static CUresult gcl_peer3d(const void *p, CUstream stream, int capture);
 #define GCL_AUX_FLAG_OWNED_SRC 0x01U
+#define GCL_EDGE_LIMIT (4U * GCL_MAX_GRAPH_NODES)
 typedef struct gcl_graph_s {
+    uint32_t edge_count, explicit_order;
+    uint32_t edges[GCL_EDGE_LIMIT];
     int dev;
     uint32_t count;
     gcl_graph_meta *meta;
     gcl_drv_func *node_fn[GCL_MAX_GRAPH_NODES];
     unsigned int node_dyn_shmem[GCL_MAX_GRAPH_NODES];
-    void *node_param_ptrs[GCL_MAX_GRAPH_NODES][64];
+    void *(*node_param_ptrs)[64];
     uint32_t node_seg_start[GCL_MAX_GRAPH_NODES];
     uint8_t node_stream[GCL_MAX_GRAPH_NODES];
     int32_t node_max_xdep[GCL_MAX_GRAPH_NODES];
+    uint8_t disabled[GCL_MAX_GRAPH_NODES];
     uint8_t seg_dirty[GCL_MAX_GRAPH_NODES];
     gcl_graph_aux aux[GCL_MAX_GRAPH_NODES];
     uint32_t seg_handle[GCL_MAX_GRAPH_NODES];
     uint32_t seg_len[GCL_MAX_GRAPH_NODES];
-    GCL6_LAUNCH_EX nodes[GCL_MAX_GRAPH_NODES];
+    GCL6_LAUNCH_EX *nodes;
 } gcl_graph;
+
+/* Mutable captures/clones must accept further nodes. An instantiated
+ * executable has immutable topology, including across exec updates.
+ * Keep node data and parameter scratch in the same allocation. */
+static gcl_graph *gcl_graph_storage(const gcl_graph *src, int executable) {
+    uint32_t used = src ? src->count : 0U;
+    if (used > GCL_MAX_GRAPH_NODES) return NULL;
+    uint32_t capacity = executable ? used : GCL_MAX_GRAPH_NODES;
+    size_t bytes = sizeof(gcl_graph) + (size_t)capacity *
+        (sizeof(GCL6_LAUNCH_EX) + 64U * sizeof(void *));
+    gcl_graph *g = (gcl_graph *)calloc(1, bytes);
+    if (!g) return NULL;
+    if (src) *g = *src;
+    g->nodes = (GCL6_LAUNCH_EX *)(g + 1);
+    g->node_param_ptrs = (void *(*)[64])(g->nodes + capacity);
+    if (used) memcpy(g->nodes, src->nodes, (size_t)used * sizeof(*g->nodes));
+    return g;
+}
+
+/* The command builder consumes nodes in insertion order. Do not silently
+ * accept a dependency requiring the opposite order. Keys are sorted by
+ * destination, then source. Indices survive cloning and instantiation. */
+static int gcl_edge_ref(gcl_graph *g, CUgraphNode h) {
+    if (!g || !g->meta || !h) return -1;
+    uintptr_t delta = (uintptr_t)h - (uintptr_t)g->meta->refs;
+    if (delta % sizeof(gcl_gnode_ref) || delta / sizeof(gcl_gnode_ref) >= g->count) return -1;
+    gcl_gnode_ref *ref = (gcl_gnode_ref *)h;
+    if (ref->magic != GCL_GNODE_MAGIC || ref->graph != g || ref->idx != delta / sizeof(*ref)) return -1;
+    return (int)ref->idx;
+}
+static CUresult gcl_edge_data(const void *p, size_t n) {
+    /* CUgraphEdgeData is eight bytes; only full dependencies are supported. */
+    if (n > GCL_EDGE_LIMIT) return CUDA_ERROR_INVALID_VALUE;
+    if (p) for (size_t i = 0; i < n * 8; ++i)
+        if (((const uint8_t *)p)[i]) return CUDA_ERROR_NOT_SUPPORTED;
+    return CUDA_SUCCESS;
+}
+static int gcl_edge_cmp(const void *a, const void *b) {
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return (x > y) - (x < y);
+}
+static CUresult gcl_check_parents(gcl_graph *g, const CUgraphNode *deps, size_t n) {
+    if (!g || !g->meta || n > g->count || (n && !deps)) return CUDA_ERROR_INVALID_VALUE;
+    if (g->count >= GCL_MAX_GRAPH_NODES) return CUDA_ERROR_OUT_OF_MEMORY;
+    if (!n) return CUDA_SUCCESS;
+    /* Reserve two implicit predecessors per future capture node. */
+    if (g->edge_count + n + 2 * (GCL_MAX_GRAPH_NODES - g->count - 1) > GCL_EDGE_LIMIT)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    uint8_t seen[GCL_MAX_GRAPH_NODES] = {0};
+    for (size_t i = 0; i < n; ++i) {
+        int src = gcl_edge_ref(g, deps[i]);
+        if (src < 0 || seen[src]) return CUDA_ERROR_INVALID_VALUE;
+        seen[src] = 1;
+    }
+    return CUDA_SUCCESS;
+}
+static void gcl_record_parents(gcl_graph *g, uint32_t idx, const CUgraphNode *deps, size_t n) {
+    if (!n) return;
+    uint32_t *p = g->edges + g->edge_count;
+    for (size_t i = 0; i < n; ++i) p[i] = (idx << 16) | ((gcl_gnode_ref *)deps[i])->idx;
+    if (n > 1) qsort(p, n, sizeof(*p), gcl_edge_cmp);
+    g->edge_count += (uint32_t)n;
+    g->explicit_order = 1;
+}
+static void gcl_capture_parents(gcl_graph *g, uint32_t dst, int32_t a, int32_t b) {
+    if (a > b) { int32_t t = a; a = b; b = t; }
+    if (a >= 0 && a != b && (uint32_t)a < dst) g->edges[g->edge_count++] = (dst << 16) | (uint32_t)a;
+    if (b >= 0 && (uint32_t)b < dst) g->edges[g->edge_count++] = (dst << 16) | (uint32_t)b;
+}
+
 
 static __declspec(thread) gcl_graph *g_cap_graph = NULL;
 static __declspec(thread) int g_cap_owns_graph = 0;
@@ -5415,12 +6171,12 @@ static void gcl_graph_free_aux_owned(gcl_graph *g) {
     for (uint32_t i = 0; i < g->count; i++) gcl_aux_free_owned(&g->aux[i]);
 }
 
-static void gcl_exec_invalidate_seg(gcl_graph *ex, uint32_t idx) {
-    if (!ex || idx >= ex->count) return;
+static int gcl_exec_invalidate_seg(gcl_graph *ex, uint32_t idx) {
+    if (!ex || idx >= ex->count) return -1;
     uint32_t ss = ex->node_seg_start[idx];
     if (ss != 0xFFFFFFFFU && ss < ex->count) {
         if (ex->seg_handle[ss] && ex->dev >= 0 && ex->dev < g_ndevs) {
-            drv_req(g_devs[ex->dev].h, GCL6_OP_GRAPH_DESTROY, (uint64_t)ex->seg_handle[ss], 0, NULL, 0, NULL, NULL);
+            if (drv_req(g_devs[ex->dev].h, GCL6_OP_GRAPH_DESTROY, (uint64_t)ex->seg_handle[ss], 0, NULL, 0, NULL, NULL)) return -1;
         }
         uint32_t slen = ex->seg_len[ss];
         ex->seg_handle[ss] = 0U;
@@ -5435,12 +6191,14 @@ static void gcl_exec_invalidate_seg(gcl_graph *ex, uint32_t idx) {
             }
         }
     }
+    return 0;
 }
 
 static void gcl_cap_record_stream_node(uint32_t idx, CUstream hStream) {
     uint8_t si = gcl_cap_track_stream(hStream);
     if (idx < 4096) g_cap_node_sidx[idx] = si;
     g_cap_graph->node_seg_start[idx] = 0xFFFFFFFFU;
+    gcl_capture_parents(g_cap_graph, idx, g_cap_stream_last[si], g_cap_stream_xdep[si]);
     g_cap_graph->node_stream[idx] = si;
     g_cap_graph->node_max_xdep[idx] = g_cap_stream_xdep[si];
     g_cap_stream_last[si] = (int32_t)idx;
@@ -5472,6 +6230,18 @@ static void gcl_capture_push_aux(uint8_t kind, uint8_t uc, uint64_t dst, uint64_
         g_cap_graph->meta->refs[idx] = (gcl_gnode_ref){ GCL_GNODE_MAGIC, idx, g_cap_graph };
     }
 }
+/* Peer virtual addresses may overlap. Never lower this node to a local
+ * copy kernel, and keep the graph on its original execution device. */
+static CUresult gcl_capture_peer(CUdeviceptr d, int dst, CUdeviceptr s, int src, size_t n, CUstream stream) {
+    if (!n) return CUDA_SUCCESS;
+    if (src < 0 || src >= g_ndevs || dst < 0 || dst >= g_ndevs) return CUDA_ERROR_INVALID_DEVICE;
+    if (!g_cap_graph || g_cap_graph->count >= GCL_MAX_GRAPH_NODES) return CUDA_ERROR_OUT_OF_MEMORY;
+    uint32_t idx = g_cap_graph->count;
+    gcl_capture_push_aux(15, 0, d, s, n, g_cap_graph->dev, stream);
+    g_cap_graph->aux[idx].sp = (uint32_t)src;
+    g_cap_graph->aux[idx].dp = (uint32_t)dst;
+    return CUDA_SUCCESS;
+}
 static void gcl_capture_push_aux32(uint8_t kind, uint32_t val32, uint64_t dst, uint64_t src, size_t len, int dev, CUstream hStream) {
     if (!g_cap_graph || g_cap_graph->count >= GCL_MAX_GRAPH_NODES) return;
     uint32_t idx = g_cap_graph->count++;
@@ -5498,11 +6268,24 @@ static void gcl_capture_push_memset2d(uint8_t kind, uint32_t val32, uint64_t dst
         g_cap_graph->meta->refs[idx] = (gcl_gnode_ref){ GCL_GNODE_MAGIC, idx, g_cap_graph };
     }
 }
+/* Pinned input belongs to the caller. A graph may be replayed after its
+ * contents change. Keep the pitch and pointer, never take ownership. */
+static int gcl_graph_pinned_src(uint64_t src, size_t pitch, size_t w, size_t h, int dev) {
+    if (!src || !w || !h || (h > 1 && (pitch < w || pitch > (SIZE_MAX-w)/(h-1)))) return 0;
+    size_t span = (h-1)*pitch+w;
+    if (span > UINTPTR_MAX-src) return 0;
+    if (!g_cs_init) return 0;
+    EnterCriticalSection(&g_cs);
+    int pinned = find_uva_va((const void *)(uintptr_t)src,span,dev) != 0;
+    LeaveCriticalSection(&g_cs);
+    return pinned;
+}
 static CUresult gcl_capture_push_h2d_snapshot(uint64_t dst, const void *src, size_t len, int dev, CUstream hStream) {
     if (!g_cap_graph || g_cap_graph->count >= GCL_MAX_GRAPH_NODES) return CUDA_ERROR_OUT_OF_MEMORY;
     uint64_t src_val = (uint64_t)(uintptr_t)src;
     uint8_t flags = 0U;
-    if (src && len > 0 && len <= (64ULL * 1024ULL * 1024ULL)) {
+    if (src && len > 0 && len <= (64ULL * 1024ULL * 1024ULL) &&
+        !gcl_graph_pinned_src(src_val, len, len, 1, dev)) {
         void *snap = malloc(len);
         if (!snap) return CUDA_ERROR_OUT_OF_MEMORY;
         memcpy(snap, src, len);
@@ -5515,8 +6298,23 @@ static CUresult gcl_capture_push_h2d_snapshot(uint64_t dst, const void *src, siz
     return CUDA_SUCCESS;
 }
 
+/* A replay segment keeps its own DAG semaphore in the final reply word.
+ * An identical descriptor must neither trigger an upload nor clear a
+ * pending update from a different node in the same segment. */
+static void gcl_replace_launch(gcl_graph *g, uint32_t idx, const GCL6_LAUNCH_EX *src) {
+    GCL6_LAUNCH_EX *dst = &g->nodes[idx];
+    uint32_t seg = g->node_seg_start[idx];
+    const size_t bytes = offsetof(GCL6_LAUNCH_EX, rep[3]);
+    if (seg != 0xFFFFFFFFU && !g->seg_dirty[seg]) {
+        if (memcmp(dst, src, bytes) == 0) return;
+        g->seg_dirty[seg] = 1;
+    }
+    if (dst != src) memcpy(dst, src, bytes);
+}
+
 static CUresult gcl_apply_kernel_node_params(gcl_graph *g, uint32_t idx, const void *nodeParams, int is_v2) {
     if (!g || idx >= g->count || !nodeParams) return CUDA_ERROR_INVALID_VALUE;
+    if (g->aux[idx].kind || g->aux[idx].orig_kind) return CUDA_ERROR_INVALID_VALUE;
     struct {
         CUfunction func;
         unsigned int gridDimX, gridDimY, gridDimZ;
@@ -5563,21 +6361,17 @@ static CUresult gcl_apply_kernel_node_params(gcl_graph *g, uint32_t idx, const v
             tmp.param_bytes = (uint32_t)sz;
         }
     }
-    tmp.rep[3] = g->nodes[idx].rep[3];
-    g->nodes[idx] = tmp;
+    gcl_replace_launch(g, idx, &tmp);
     g->node_fn[idx] = fn;
     g->node_dyn_shmem[idx] = p->sharedMemBytes;
     g->aux[idx].kind = 0;
-    if (g->node_seg_start[idx] != 0xFFFFFFFFU) {
-        g->seg_dirty[g->node_seg_start[idx]] = 1;
-    }
     return CUDA_SUCCESS;
 }
 
 DLLEXPORT CUresult cuGraphCreate(CUgraph *phGraph, unsigned int flags) {
     (void)flags;
     if (!phGraph) return CUDA_ERROR_INVALID_VALUE;
-    gcl_graph *g = (gcl_graph *)calloc(1, sizeof(*g));
+    gcl_graph *g = gcl_graph_storage(NULL, 0);
     if (!g) return CUDA_ERROR_OUT_OF_MEMORY;
     g->meta = (gcl_graph_meta *)calloc(1, sizeof(*g->meta));
     if (!g->meta) { free(g); return CUDA_ERROR_OUT_OF_MEMORY; }
@@ -5601,19 +6395,22 @@ DLLEXPORT CUresult cuGraphDestroy(CUgraph hGraph) {
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuGraphAddEmptyNode(CUgraphNode *phGraphNode, CUgraph hGraph, const CUgraphNode *deps, size_t ndeps) {
-    (void)deps; (void)ndeps;
+    CUresult edge_rc = gcl_check_parents((gcl_graph *)hGraph, deps, ndeps);
+    if (edge_rc != CUDA_SUCCESS) return edge_rc;
     if (!hGraph) return CUDA_ERROR_INVALID_VALUE;
     gcl_graph *g = (gcl_graph *)hGraph;
     if (g->count >= GCL_MAX_GRAPH_NODES) return CUDA_ERROR_OUT_OF_MEMORY;
     uint32_t idx = g->count++;
     g->aux[idx].kind = 6;
     g->node_seg_start[idx] = 0xFFFFFFFFU;
+    gcl_record_parents(g, idx, deps, ndeps);
     g->meta->refs[idx] = (gcl_gnode_ref){ GCL_GNODE_MAGIC, idx, g };
     if (phGraphNode) *phGraphNode = (CUgraphNode)&g->meta->refs[idx];
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuGraphAddHostNode(CUgraphNode *phGraphNode, CUgraph hGraph, const CUgraphNode *deps, size_t ndeps, const void *nodeParams) {
-    (void)deps; (void)ndeps;
+    CUresult edge_rc = gcl_check_parents((gcl_graph *)hGraph, deps, ndeps);
+    if (edge_rc != CUDA_SUCCESS) return edge_rc;
     if (!hGraph || !nodeParams) return CUDA_ERROR_INVALID_VALUE;
     gcl_graph *g = (gcl_graph *)hGraph;
     if (g->count >= GCL_MAX_GRAPH_NODES) return CUDA_ERROR_OUT_OF_MEMORY;
@@ -5623,12 +6420,14 @@ DLLEXPORT CUresult cuGraphAddHostNode(CUgraphNode *phGraphNode, CUgraph hGraph, 
     g->aux[idx].dst = (uint64_t)(uintptr_t)p->fn;
     g->aux[idx].src = (uint64_t)(uintptr_t)p->userData;
     g->node_seg_start[idx] = 0xFFFFFFFFU;
+    gcl_record_parents(g, idx, deps, ndeps);
     g->meta->refs[idx] = (gcl_gnode_ref){ GCL_GNODE_MAGIC, idx, g };
     if (phGraphNode) *phGraphNode = (CUgraphNode)&g->meta->refs[idx];
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuGraphAddKernelNode(CUgraphNode *phGraphNode, CUgraph hGraph, const CUgraphNode *deps, size_t ndeps, const void *nodeParams) {
-    (void)deps; (void)ndeps;
+    CUresult edge_rc = gcl_check_parents((gcl_graph *)hGraph, deps, ndeps);
+    if (edge_rc != CUDA_SUCCESS) return edge_rc;
     if (!hGraph || !nodeParams) return CUDA_ERROR_INVALID_VALUE;
     gcl_graph *g = (gcl_graph *)hGraph;
     if (g->count >= GCL_MAX_GRAPH_NODES) return CUDA_ERROR_OUT_OF_MEMORY;
@@ -5637,17 +6436,88 @@ DLLEXPORT CUresult cuGraphAddKernelNode(CUgraphNode *phGraphNode, CUgraph hGraph
     CUresult r = gcl_apply_kernel_node_params(g, idx, nodeParams, 0);
     if (r != CUDA_SUCCESS) { g->count--; return r; }
     g->dev = g->node_fn[idx]->dev;
+    gcl_record_parents(g, idx, deps, ndeps);
     g->meta->refs[idx] = (gcl_gnode_ref){ GCL_GNODE_MAGIC, idx, g };
     if (phGraphNode) *phGraphNode = (CUgraphNode)&g->meta->refs[idx];
     return CUDA_SUCCESS;
+}
+/* Keep one driver-owned, registered readback slot per device. It is
+ * never exposed to callers. Graph execution owns dev_cs until the
+ * completion semaphore is observed and the result has been copied. */
+#define GCL_GRAPH_READ_MAX 65536U
+static int gcl_graph_read_slot(int dev) {
+    if (dev != g_cur_dev) return 0;
+    gcl_drv_dev *dc = &g_devs[dev];
+    EnterCriticalSection(&g_cs);
+    if (!dc->graph_read_host) {
+        void *mem = NULL;
+        if (cuMemAllocHost_v2(&mem, GCL_GRAPH_READ_MAX) == CUDA_SUCCESS) {
+            uint64_t va = find_uva_va(mem, GCL_GRAPH_READ_MAX, dev);
+            if (va) {
+                dc->graph_read_host = (uint8_t *)mem;
+                dc->graph_read_va = va;
+            } else {
+                _aligned_free(mem); /* registration failed */
+            }
+        }
+    }
+    int ok = dc->graph_read_va != 0;
+    LeaveCriticalSection(&g_cs);
+    return ok;
+}
+static void gcl_graph_fuse_read(gcl_graph *g) {
+    if (g->count < 2 || g->count > 2048U || getenv("GCL6_NO_GRAPH_READ")) return;
+    uint32_t last = g->count - 1;
+    gcl_graph_aux *a = &g->aux[last];
+    if (a->kind != 2 || !a->dst || !a->len || a->len > GCL_GRAPH_READ_MAX ||
+        g->disabled[last]) return;
+    for (uint32_t j=0; j<last; ++j)
+        if (g->disabled[j] || g->aux[j].kind || g->node_stream[j] != g->node_stream[last]) return;
+    uint64_t off = 0;
+    gcl_drv_buf *b = find_buf_dev(a->src, g->dev, &off);
+    if (!b || off > b->len || a->len > b->len-off || !gcl_graph_read_slot(g->dev)) return;
+    GCL6_LAUNCH_EX *nx = &g->nodes[last];
+    uint32_t width = (uint32_t)a->len;
+    uint64_t bits = a->src | g_devs[g->dev].graph_read_va | width;
+    uint32_t vec = (bits & 15U) == 0 ? width/16 : ((bits & 3U) == 0 ? width/4 : width);
+    memset(nx,0,sizeof(*nx));
+    nx->magic=GCL6_MAGIC;
+    nx->grid[0]=(vec+255U)/256U; nx->grid[1]=nx->grid[2]=1U;
+    nx->block[0]=256U; nx->block[1]=nx->block[2]=1U;
+    nx->prog_id=0xFFFFU; nx->param_bytes=20U;
+    memcpy(nx->params,&a->src,8);
+    memcpy(nx->params+8,&g_devs[g->dev].graph_read_va,8);
+    if ((bits & 15U) == 0) {
+        memcpy(nx->params+16,&vec,4);
+    } else {
+        /* One byte-exact row. Never widen a tail into the next allocation. */
+        uint32_t rows=1;
+        nx->prog_id=0xFFFEU; nx->param_bytes=32U;
+        memcpy(nx->params+16,&width,4);
+        memcpy(nx->params+20,&width,4);
+        memcpy(nx->params+24,&width,4);
+        memcpy(nx->params+28,&rows,4);
+    }
+    a->orig_kind=2;
+    a->kind=0;
+}
+/* Restore software dispatch for a run with no prebuilt segment.
+ * Keep private copies of owned host buffers, never alias src->aux. */
+static void gcl_graph_restore_node(gcl_graph *g, uint32_t i, const gcl_graph *src) {
+    gcl_graph_aux *a = &g->aux[i];
+    if (a->orig_kind) {
+        a->kind = a->orig_kind;
+        a->orig_kind = 0;
+    }
+    if (src) g->nodes[i] = src->nodes[i];
+    else g->nodes[i].rep[3] = 0;
 }
 DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, unsigned long long flags) {
     (void)flags;
     if (!phGraphExec || !hGraph) return CUDA_ERROR_INVALID_VALUE;
     gcl_graph *src = (gcl_graph *)hGraph;
-    gcl_graph *ex = (gcl_graph *)malloc(sizeof(*ex));
+    gcl_graph *ex = gcl_graph_storage(src, 1);
     if (!ex) return CUDA_ERROR_OUT_OF_MEMORY;
-    *ex = *src;
     if (ex->meta) InterlockedIncrement(&ex->meta->refcnt);
     for (uint32_t i = 0; i < ex->count; i++) {
         if (gcl_aux_dup_src(&ex->aux[i], &src->aux[i]) != 0) {
@@ -5661,20 +6531,9 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
     memset(ex->seg_len, 0, sizeof(ex->seg_len));
     memset(ex->seg_dirty, 0, sizeof(ex->seg_dirty));
     memset(ex->node_seg_start, 0xFF, sizeof(ex->node_seg_start));
-    {
-        const char *tc = getenv("GCL6_TRUNC_COUNT");
-        if (tc) {
-            uint32_t match_c = 0, lim_c = 0;
-            if (sscanf(tc, "%u:%u", &match_c, &lim_c) == 2 && ex->count == match_c && lim_c < ex->count) {
-                fprintf(stderr, "[TRUNC] count %u -> %u\n", ex->count, lim_c);
-                fflush(stderr);
-                for (uint32_t j = lim_c; j < ex->count; j++) gcl_aux_free_owned(&ex->aux[j]);
-                ex->count = lim_c;
-            }
-        }
-    }
     if (!getenv("GCL6_NO_VRAM_GRAPH") && ex->count >= 2 && ex->dev >= 0 && ex->dev < g_ndevs && g_devs[ex->dev].hw_ready) {
         gcl_drv_dev *dc = &g_devs[ex->dev];
+        gcl_graph_fuse_read(ex);
         /* Fuse 16-byte-aligned same-device D2D aux nodes directly into the VRAM graph! */
         for (uint32_t i = 0; i < ex->count; i++) {
             if (ex->aux[i].kind == 1 && ex->aux[i].len >= 16 &&
@@ -5768,7 +6627,7 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
             while (off + run < ex->count && run < 2048U && ex->aux[off + run].kind == 0) run++;
             if (run >= 2U) {
                 /* Pack universal hardware-semaphore multi-stream DAG schedule into rep[3] */
-                if (!getenv("GCL6_NO_DAG")) {
+                if (!ex->explicit_order && !getenv("GCL6_NO_DAG")) {
                     uint32_t smask = 0U, nst = 0U;
                     for (uint32_t k = 0; k < run; k++) {
                         uint8_t s = ex->node_stream[off + k] & 31U;
@@ -5856,11 +6715,17 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
                 pkt.put_bytes = (uint32_t)((size_t)run * sizeof(GCL6_LAUNCH_EX));
                 if (gcl_ioctl(dc->h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &pret, NULL) && pr[2] != 0) {
                     ex->seg_handle[off] = (uint32_t)pr[2];
+                    if (!(pr[2] & 511ULL) && getenv("GCL6_GRAPH_STATS"))
+                        fprintf(stderr, "[GCL-SEGMENT] dev=%d handle=%llu nodes=%u used=%llu off=%llu bytes=%llu\n",
+                                ex->dev, (unsigned long long)pr[2], run,
+                                (unsigned long long)pr[3], (unsigned long long)pr[4], (unsigned long long)pr[5]);
                     ex->seg_len[off] = run;
                     for (uint32_t k = 0; k < run; k++) ex->node_seg_start[off + k] = off;
                 } else {
                     DWORD gle = GetLastError();
-                    dump_hang_diag(dc->h, "GBUILD");
+                    fprintf(stderr, "[GCL-GBUILD-REJECT] dev=%d off=%u run=%u gle=%lu\n",
+                            ex->dev, off, run, (unsigned long)gle);
+                    if (getenv("GCL6_GRAPH_DIAG")) dump_hang_diag(dc->h, "GBUILD");
                     if (getenv("GCL6_GRAPH_PROF")) {
                         fprintf(stderr, "[GCL-GBUILD-FAIL] off=%u run=%u pr2=%llu gle=%lu\n",
                                 off, run, (unsigned long long)pr[2], (unsigned long)gle);
@@ -5870,6 +6735,11 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
             }
             off += run;
         }
+        for (uint32_t k = 0; k < ex->count; ++k)
+            if (ex->node_seg_start[k] == 0xFFFFFFFFU)
+                gcl_graph_restore_node(ex, k, src);
+        if (ex->seg_handle[0] && ex->aux[ex->count-1].orig_kind==2 && getenv("GCL6_GRAPH_PROF"))
+            fprintf(stderr,"[graph-read] dev=%d count=%u bytes=%zu\n",ex->dev,ex->count,ex->aux[ex->count-1].len);
     }
     *phGraphExec = ex;
     return CUDA_SUCCESS;
@@ -5887,7 +6757,9 @@ DLLEXPORT CUresult cuGraphExecDestroy(CUgraphExec hGraphExec) {
     if (g->dev >= 0 && g->dev < g_ndevs) {
         for (uint32_t i = 0; i < g->count; i++) {
             if (g->seg_handle[i]) {
-                drv_req(g_devs[g->dev].h, GCL6_OP_GRAPH_DESTROY, (uint64_t)g->seg_handle[i], 0, NULL, 0, NULL, NULL);
+                if (drv_req(g_devs[g->dev].h, GCL6_OP_GRAPH_DESTROY, (uint64_t)g->seg_handle[i], 0, NULL, 0, NULL, NULL))
+                    return CUDA_ERROR_UNKNOWN;
+                g->seg_handle[i] = 0U;
             }
         }
     }
@@ -5911,6 +6783,7 @@ static void watch_va_kern(const char *ctx, const char *name, const GCL6_LAUNCH_E
         }
     }
 }
+static CUresult gcl_replay_mem_batch(const gcl_graph_aux *a, int dev);
 DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
     (void)hStream;
     if (!hGraphExec) return CUDA_ERROR_INVALID_VALUE;
@@ -5918,9 +6791,10 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
     if (!g->count) return CUDA_SUCCESS;
     gcl_drv_dev *dc = &g_devs[g->dev];
     ensure_um_doorbell(g->dev);
-    if (dc->d2d_q_cnt) flush_dev_d2d_q(g->dev);
-    if (dc->w32_cnt) flush_dev_w32_why(g->dev, 7);
-    if (dc->nbatch) flush_dev_batch(g->dev);
+    if (dc->d2d_q_cnt || dc->w32_cnt || dc->nbatch) {
+        CUresult rc = flush_dev_batch(g->dev);
+        if (rc != CUDA_SUCCESS) return rc;
+    }
     {
         uint64_t cur_st = (uint64_t)(uintptr_t)hStream;
         int cur_nb = gcl_stream_is_nb_raw(hStream);
@@ -5931,17 +6805,21 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
     }
     DWORD ret = 0;
     uint32_t gcap = GCL_MAX_BATCH;
-    { const char *ev = getenv("GCL6_GRAPH_CAP"); if (ev && atoi(ev) > 0) gcap = (uint32_t)atoi(ev); }
+    { const char *ev = getenv("GCL6_GRAPH_CAP"); if (ev && atoi(ev) > 0 && atoi(ev) <= GCL_MAX_BATCH) gcap = (uint32_t)atoi(ev); }
     int gprof = getenv("GCL6_GRAPH_PROF") ? 1 : 0;
     ULONGLONG gp_t0 = gprof ? GetTickCount64() : 0;
     uint32_t gp_seg = 0, gp_aux = 0, gp_k1 = 0, gp_kb = 0;
     uint32_t off = 0;
     while (off < g->count) {
+        if (g->disabled[off]) { ++off; continue; }
         if (g->aux[off].kind != 0) {
             gp_aux++;
             const gcl_graph_aux *a = &g->aux[off++];
             CUresult ar = CUDA_SUCCESS;
             if (a->kind == 1)      ar = cuMemcpyDtoD_v2((CUdeviceptr)a->dst, (CUdeviceptr)a->src, a->len);
+            else if (a->kind == 17) ar = gcl_peer3d((const void *)(uintptr_t)a->src, NULL, 0);
+            else if (a->kind == 16) ar = gcl_replay_mem_batch(a,g->dev);
+            else if (a->kind == 15) ar = gcl_memcpy_peer_devs(a->dst, (int)a->dp, a->src, (int)a->sp, a->len);
             else if (a->kind == 2) ar = cuMemcpyDtoH_v2((void *)(uintptr_t)a->dst, (CUdeviceptr)a->src, a->len);
             else if (a->kind == 3) ar = cuMemcpyHtoD_v2((CUdeviceptr)a->dst, (const void *)(uintptr_t)a->src, a->len);
             else if (a->kind == 4) {
@@ -5955,7 +6833,8 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
                 }
             }
             else if (a->kind == 5) {
-                sync_dev_hw(g->dev);
+                ar = sync_dev_hw(g->dev);
+                if (ar != CUDA_SUCCESS) return ar;
                 if (a->dst) {
                     if (a->uc == 1) ((void (*)(CUstream, CUresult, void *))(uintptr_t)a->dst)(hStream, CUDA_SUCCESS, (void *)(uintptr_t)a->src);
                     else ((void (*)(void *))(uintptr_t)a->dst)((void *)(uintptr_t)a->src);
@@ -6034,7 +6913,10 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
                     DWORD gle = GetLastError();
                     uint32_t old_h = g->seg_handle[off];
                     uint32_t run = g->seg_len[off];
-                    drv_req(dc->h, GCL6_OP_GRAPH_DESTROY, (uint64_t)old_h, 0, NULL, 0, NULL, NULL);
+                    if (drv_req(dc->h, GCL6_OP_GRAPH_DESTROY, (uint64_t)old_h, 0, NULL, 0, NULL, NULL)) {
+                        if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
+                        return CUDA_ERROR_UNKNOWN;
+                    }
                     g->seg_handle[off] = 0U;
                     uint64_t bq[8] = { GCL6_MAGIC, GCL6_OP_GRAPH_BUILD, (uint64_t)run, 0,0,0,0,0 };
                     uint64_t br[8] = { 0 };
@@ -6058,6 +6940,8 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
                                 old_h, off, run, (unsigned long long)ur[2], (unsigned long)gle,
                                 (unsigned long long)br[2], (unsigned long)bgle);
                         fflush(stderr);
+                        for (uint32_t k = 0; k < run && off + k < g->count; ++k)
+                            gcl_graph_restore_node(g, off + k, NULL);
                         g->seg_len[off] = 0U;
                         g->seg_dirty[off] = 0U;
                         for (uint32_t k = 0; k < run && off + k < g->count; k++) g->node_seg_start[off + k] = 0xFFFFFFFFU;
@@ -6145,7 +7029,7 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
                 }
             }
             if (wf_on()) {
-                for (uint32_t wi = 0; wi < g->count; wi++) {
+                for (uint32_t wi = off; wi < off + g->seg_len[off] && wi < g->count; wi++) {
                     if (g->node_fn[wi] && strstr(g->node_fn[wi]->name, "wait_flag_ge")) {
                         uint64_t fv = 0; uint32_t fw = 0;
                         if (g->nodes[wi].param_bytes >= 12) {
@@ -6153,9 +7037,9 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
                             memcpy(&fw, g->nodes[wi].params + 8, 4);
                         }
                         g_wf_flag = fv; g_wf_want = fw;
-                        void *fp = fv ? find_uva_host_ptr((CUdeviceptr)fv) : NULL;
-                        fprintf(stderr, "[WF-GL] h=%u idx=%u flag=%llx want=%u hp=%p cur=%u\n",
-                                g->seg_handle[off], wi, (unsigned long long)fv, fw, fp, fp ? *(volatile uint32_t *)fp : 0xDEADU);
+                        void *fp = fv ? gcl_uva_for_device((CUdeviceptr)fv,4,g->dev) : NULL;
+                        fprintf(stderr, "[WF-GL] gpu=%d h=%u idx=%u flag=%llx want=%u hp=%p cur=%u\n",
+                                g->dev, g->seg_handle[off], wi, (unsigned long long)fv, fw, fp, fp ? *(volatile uint32_t *)fp : 0xDEADU);
                         fflush(stderr);
                     }
                 }
@@ -6168,7 +7052,7 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
             pkt.hdr_bytes = sizeof(pq);
             pkt.rep_ptr = (uint64_t)(uintptr_t)pr;
             pkt.rep_bytes = sizeof(pr);
-            if (!gcl_ioctl(dc->h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &pret, NULL)) {
+            if (!gcl_ioctl(dc->h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &pret, NULL) || pr[2] != 0) {
                 DWORD gle = GetLastError();
                 dump_hang_diag(dc->h, "GEXEC");
                 fprintf(stderr, "[nvcuda] graphExec fail h=%u prev_h=%u off=%u/%u gle=%lu\n",
@@ -6179,17 +7063,38 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
             }
             dc->hw_pending = 1;
             dc->pending_tag = (uint32_t)pr[3];
+            dc->nb_graph_tag = gcl_stream_is_nb_raw(hStream) ? dc->pending_tag : 0U;
+            dc->nb_graph_stream = (uint64_t)(uintptr_t)hStream;
+            dc->nb_graph_epoch = dc->um_epoch;
+            dc->ce_upload_stream = 0;
+            const gcl_graph_aux *tail = &g->aux[g->count-1];
+            if (tail->orig_kind == 2 && off + g->seg_len[off] == g->count) {
+                CUresult read_rc = sync_dev_hw(g->dev);
+                if (read_rc == CUDA_SUCCESS) {
+                    MemoryBarrier();
+                    __try { memcpy((void *)(uintptr_t)tail->dst,dc->graph_read_host,tail->len); }
+                    __except(EXCEPTION_EXECUTE_HANDLER) { read_rc=CUDA_ERROR_INVALID_VALUE; }
+                }
+                if (read_rc != CUDA_SUCCESS) {
+                    if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
+                    return read_rc;
+                }
+            }
             if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
             gp_seg++;
             off += g->seg_len[off];
             continue;
         }
         uint32_t chunk = 0;
-        while (off + chunk < g->count && chunk < gcap && g->aux[off + chunk].kind == 0) chunk++;
+        while (off + chunk < g->count && chunk < gcap && !g->disabled[off + chunk] && !g->seg_handle[off + chunk] && g->aux[off + chunk].kind == 0) chunk++;
         snprintf(dc->last_kern, sizeof(dc->last_kern), "%s", g->node_fn[off] ? g->node_fn[off]->name : "?");
         int use_dev_cs = dc->dev_cs_init;
         if (use_dev_cs) EnterCriticalSection(&dc->dev_cs); else if (g_cs_init) EnterCriticalSection(&g_um_cs);
-        if (chunk == 1) {
+        /* The host may have to signal a running kernel after GraphLaunch
+         * returns. FAST blocks until completion. Use a tagged asynchronous
+         * submission for the final run, even for one kernel. */
+        int async_tail = off + chunk == g->count;
+        if (chunk == 1 && !async_tail) {
             gp_k1++;
             if (!gcl_ioctl(dc->h, IOCTL_GCL6_LAUNCH_FAST,
                                  &g->nodes[off], sizeof(GCL6_LAUNCH_EX),
@@ -6261,7 +7166,7 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
             memset(&b, 0, sizeof(b));
             b.magic = GCL6_MAGIC;
             b.count = chunk;
-            b.pad = GCL6_LAUNCH_BATCH_SYNC;
+            b.pad = async_tail ? 0U : GCL6_LAUNCH_BATCH_SYNC;
             b.items_ptr = (uint64_t)(uintptr_t)&g->nodes[off];
             if (!gcl_ioctl(dc->h, IOCTL_GCL6_LAUNCH_BATCH, &b, sizeof(b), &b, sizeof(b), &ret, NULL)) {
                 if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
@@ -6285,6 +7190,11 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
                 }
                 fflush(stderr);
                 return CUDA_ERROR_UNKNOWN;
+            }
+            if (async_tail) {
+                dc->um_dirty = 1;
+                dc->hw_pending = 1;
+                dc->pending_tag = (uint32_t)b.rep[3];
             }
         }
         if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
@@ -6311,6 +7221,7 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
 DLLEXPORT CUresult cuStreamBeginCapture_v2(CUstream hStream, int mode) {
     (void)mode;
     if (g_capturing) return (CUresult)900 /* CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED */;
+    g_capture_id = InterlockedIncrement64(&g_capture_seq);
     g_capturing = 1;
     g_cap_ev_rec = 0; g_cap_ev_wait = 0; g_cap_nstreams = 0;
     for (int i = 0; i < 32; ++i) { g_cap_stream_last[i] = -1; g_cap_stream_xdep[i] = -1; }
@@ -6321,7 +7232,7 @@ DLLEXPORT CUresult cuStreamBeginCapture_v2(CUstream hStream, int mode) {
         free(g_cap_graph);
     }
     g_cap_owns_graph = 0;
-    g_cap_graph = (gcl_graph *)calloc(1, sizeof(gcl_graph));
+    g_cap_graph = gcl_graph_storage(NULL, 0);
     if (!g_cap_graph) { g_capturing = 0; return CUDA_ERROR_OUT_OF_MEMORY; }
     g_cap_graph->meta = (gcl_graph_meta *)calloc(1, sizeof(*g_cap_graph->meta));
     if (!g_cap_graph->meta) { free(g_cap_graph); g_cap_graph = NULL; g_capturing = 0; return CUDA_ERROR_OUT_OF_MEMORY; }
@@ -6335,6 +7246,7 @@ DLLEXPORT CUresult cuStreamBeginCapture(CUstream hStream, int mode) { return cuS
 DLLEXPORT CUresult cuStreamEndCapture(CUstream hStream, CUgraph *phGraph) {
     (void)hStream;
     if (!phGraph || !g_capturing || !g_cap_graph) return CUDA_ERROR_INVALID_VALUE;
+    if (!g_cap_nstreams || (uintptr_t)hStream != g_cap_streams[0]) return (CUresult)903;
     if (getenv("GCL6_GRAPH_PROF") && g_cap_graph->count >= 16) {
         uint32_t max_smem = 0, max_lmem = 0, max_regs = 0;
         for (uint32_t i = 0; i < g_cap_graph->count; ++i) {
@@ -6369,35 +7281,24 @@ DLLEXPORT CUresult cuStreamEndCapture(CUstream hStream, CUgraph *phGraph) {
 }
 DLLEXPORT CUresult cuStreamIsCapturing(CUstream hStream, int *captureStatus) {
     (void)hStream;
-    if (captureStatus) *captureStatus = g_capturing ? 1 : 0;
+    if (captureStatus) *captureStatus = gcl_is_capturing(hStream);
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int Flags) {
-    (void)Flags;
-    if (g_capturing) {
+    if (Flags & ~1U) return CUDA_ERROR_INVALID_VALUE;
+    if (g_capturing && hEvent && ((gcl_drv_event *)hEvent)->capture_id == g_capture_id) {
+        if (g_cap_nstreams >= 32 && !gcl_is_capturing(hStream)) return CUDA_ERROR_NOT_SUPPORTED;
         uint8_t si = gcl_cap_track_stream(hStream);
         int32_t evn = hEvent ? (((gcl_drv_event *)hEvent)->cap_node_plus1 - 1) : -1;
         if (evn >= 0 && evn > g_cap_stream_xdep[si]) g_cap_stream_xdep[si] = evn;
         g_cap_ev_wait++;
         return CUDA_SUCCESS;
     }
-    if (hEvent && g_ndevs > 0) {
-        const gcl_drv_event *ev = (const gcl_drv_event *)hEvent;
-        int ev_dev = ev->dev;
-        if (ev_dev >= 0 && ev_dev < g_ndevs) {
-            /* Cross-device or cross-stream event wait must flush & sync prior GR0/CE2 work */
-            if (ev_dev != g_cur_dev || ev->stream != (uint64_t)(uintptr_t)hStream) {
-                if (g_devs[ev_dev].nbatch) {
-                    CUresult fr = flush_dev_batch(ev_dev);
-                    if (fr != CUDA_SUCCESS) return fr;
-                }
-                if (g_devs[ev_dev].hw_pending) {
-                    CUresult sr = sync_dev_hw(ev_dev);
-                    if (sr != CUDA_SUCCESS) return sr;
-                }
-            }
-        }
-    }
+    if (!hEvent) return CUDA_ERROR_INVALID_VALUE;
+    const gcl_drv_event *ev=(const gcl_drv_event*)hEvent;
+    int dev=gcl_is_stream(hStream) ? ((const gcl_drv_stream*)hStream)->dev : g_cur_dev;
+    if (ev->ipc_ev || (ev->recorded && (ev->dev!=dev || ev->stream!=(uint64_t)(uintptr_t)hStream)))
+        return cuEventSynchronize(hEvent);
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuStreamAttachMemAsync(CUstream hStream, CUdeviceptr dptr, size_t length, unsigned int flags) {
@@ -6430,7 +7331,12 @@ DLLEXPORT CUresult cuStreamGetCtx_v2(CUstream hStream, CUcontext *pctx, void **p
     return cuStreamGetCtx(hStream, pctx);
 }
 DLLEXPORT CUresult cuStreamGetId(CUstream hStream, unsigned long long *streamId) {
-    if (streamId) *streamId = gcl_is_stream(hStream) ? ((const gcl_drv_stream *)hStream)->id : (unsigned long long)(uintptr_t)hStream;
+    const unsigned long long *slot = NULL;
+    int dev = gcl_is_stream(hStream) ? ((const gcl_drv_stream *)hStream)->dev : g_cur_dev;
+    if (!streamId) return CUDA_ERROR_INVALID_VALUE;
+    CUresult rc = gcl_resolve_id_slot(dev, hStream, 0, &slot);
+    if (rc != CUDA_SUCCESS) return rc;
+    *streamId = *slot;
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuStreamGetAttribute(CUstream hStream, int attr, void *value_out) {
@@ -6462,12 +7368,29 @@ DLLEXPORT CUresult cuStreamCopyAttributes(CUstream dst, CUstream src) {
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuMemPoolSetAccess(CUmemoryPool pool, const void *map, size_t count) {
-    (void)pool; (void)map; (void)count;
+    int owner = pool_owner(pool);
+    if (owner < 0 || !map || !count || count > (size_t)g_ndevs) return CUDA_ERROR_INVALID_VALUE;
+    uint64_t seen = 0;
+    for (size_t i = 0; i < count; ++i) {
+        int d[3];
+        memcpy(d, (const char *)map + i*sizeof(d), sizeof(d));
+        if (d[0] != 1 || d[1] < 0 || d[1] >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
+        uint64_t bit = 1ULL << d[1];
+        if (d[2] == 1) return CUDA_ERROR_NOT_SUPPORTED; /* read-only pools */
+        if ((seen & bit) || (d[2] != 0 && d[2] != 3)) return CUDA_ERROR_INVALID_VALUE;
+        seen |= bit;
+        /* Copies via host UVA do not grant remote kernel access. */
+        if (owner == d[1] && !d[2]) return CUDA_ERROR_INVALID_DEVICE;
+        if (owner != d[1] && d[2]) return 217; /* CUDA_ERROR_PEER_ACCESS_UNSUPPORTED */
+    }
     return CUDA_SUCCESS;
 }
-DLLEXPORT CUresult cuMemPoolGetAccess(int *flags, CUmemoryPool memPool, void *location) {
-    (void)memPool; (void)location;
-    if (flags) *flags = 2; /* CU_MEM_ACCESS_FLAGS_PROT_READWRITE */
+DLLEXPORT CUresult cuMemPoolGetAccess(int *flags, CUmemoryPool pool, void *location) {
+    int owner = pool_owner(pool), loc[2];
+    if (!flags || !location || owner < 0) return CUDA_ERROR_INVALID_VALUE;
+    memcpy(loc, location, sizeof(loc));
+    if (loc[0] != 1 || loc[1] < 0 || loc[1] >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
+    *flags = loc[1] == owner ? 3 : 0;
     return CUDA_SUCCESS;
 }
 typedef struct {
@@ -6479,17 +7402,30 @@ typedef struct {
     uint64_t st_size;
 } Elf64_Sym;
 
-#define GCL_MAX_GLOB_CACHE 4096
-typedef struct {
-    gcl_drv_mod *mod;
-    int dev;
-    char name[256];
-    CUdeviceptr va;
-    size_t sz;
-} gcl_drv_glob;
-static gcl_drv_glob g_glob_cache[GCL_MAX_GLOB_CACHE];
-static int g_glob_cache_n = 0;
-
+/* FFmpeg resolves graphics interop even for a CPU input frame.
+ * No GL/D3D resource may be treated as registered or mapped. */
+DLLEXPORT CUresult cuGLGetDevices_v2(unsigned *count, CUdevice *dev, unsigned max, int list) { return CUDA_ERROR_NOT_SUPPORTED; }
+DLLEXPORT CUresult cuGraphicsGLRegisterImage(void **res, unsigned image, unsigned target, unsigned flags) { return CUDA_ERROR_NOT_SUPPORTED; }
+DLLEXPORT CUresult cuGraphicsMapResources(unsigned n, void **res, CUstream stream) { return CUDA_ERROR_NOT_SUPPORTED; }
+DLLEXPORT CUresult cuGraphicsUnmapResources(unsigned n, void **res, CUstream stream) { return CUDA_ERROR_NOT_SUPPORTED; }
+DLLEXPORT CUresult cuGraphicsResourceGetMappedPointer_v2(CUdeviceptr *ptr, size_t *size, void *res) { return CUDA_ERROR_NOT_SUPPORTED; }
+DLLEXPORT CUresult cuGraphicsSubResourceGetMappedArray(void **array, void *res, unsigned index, unsigned mip) { return CUDA_ERROR_NOT_SUPPORTED; }
+DLLEXPORT CUresult cuGraphicsUnregisterResource(void *res) { return CUDA_ERROR_NOT_SUPPORTED; }
+DLLEXPORT CUresult cuD3D11GetDevice(CUdevice *dev, void *adapter) { return CUDA_ERROR_NOT_SUPPORTED; }
+DLLEXPORT CUresult cuD3D11GetDevices(unsigned *count, CUdevice *dev, unsigned max, void *d3d, int list) { return CUDA_ERROR_NOT_SUPPORTED; }
+DLLEXPORT CUresult cuGraphicsD3D11RegisterResource(void **res, void *resource, unsigned flags) { return CUDA_ERROR_NOT_SUPPORTED; }
+/* CUDA 1.x exports use 32-bit outputs, even on win64. Never truncate VA. */
+DLLEXPORT CUresult cuModuleGetGlobal(uint32_t *dptr, uint32_t *bytes, CUmodule mod, const char *name) {
+    CUdeviceptr va = 0;
+    size_t sz = 0;
+    CUresult rc = cuModuleGetGlobal_v2(&va, &sz, mod, name);
+    if (rc != CUDA_SUCCESS) return rc;
+    if ((dptr && va > UINT32_MAX) || (bytes && sz > UINT32_MAX))
+        return CUDA_ERROR_NOT_SUPPORTED;
+    if (dptr) *dptr = (uint32_t)va;
+    if (bytes) *bytes = (uint32_t)sz;
+    return CUDA_SUCCESS;
+}
 DLLEXPORT CUresult cuModuleGetGlobal_v2(CUdeviceptr *dptr, size_t *bytes, CUmodule hmod, const char *name) {
     if (!hmod || !name) return CUDA_ERROR_INVALID_VALUE;
     gcl_drv_mod *m = (gcl_drv_mod *)hmod;
@@ -6547,6 +7483,26 @@ DLLEXPORT CUresult cuModuleGetGlobal_v2(CUdeviceptr *dptr, size_t *bytes, CUmodu
             const Elf64_Sym *sym = (const Elf64_Sym *)(symbase + k * sh[s].sh_entsize);
             const char *sname = strtab + sym->st_name;
             if (strcmp(sname, name) == 0) {
+                /* A constant symbol aliases the context's QMD CB3 storage.
+                   The module owns that allocation, never the global cache. */
+                if (sym->st_shndx < eh->e_shnum && eh->e_shstrndx < eh->e_shnum &&
+                    sym->st_size && (sym->st_info & 15U) == 1U) {
+                    const char *names = (const char *)(b + sh[eh->e_shstrndx].sh_offset);
+                    if (sym->st_shndx == mod_find_sh(m, sh, names, ".nv.constant3")) {
+                        int dev = g_cur_dev;
+                        if (dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
+                        uint64_t len = sh[sym->st_shndx].sh_size;
+                        if (sym->st_value > len || sym->st_size > len - sym->st_value ||
+                            len > 65536U || len > m->cubin_len ||
+                            sh[sym->st_shndx].sh_offset > m->cubin_len - len)
+                            return CUDA_ERROR_INVALID_VALUE;
+                        mod_ensure_cb3(m, dev);
+                        if (!m->constants[dev].cb3_va) return CUDA_ERROR_OUT_OF_MEMORY;
+                        if (dptr) *dptr = m->constants[dev].cb3_va + sym->st_value;
+                        if (bytes) *bytes = (size_t)sym->st_size;
+                        return CUDA_SUCCESS;
+                    }
+                }
                 size_t sz = (size_t)(sym->st_size ? sym->st_size : 16);
                 CUdeviceptr va = 0;
                 CUresult r = cuMemAlloc_v2(&va, sz);
@@ -6614,7 +7570,7 @@ DLLEXPORT CUresult cuStreamGetDevice(CUstream hStream, CUdevice *device) {
     return cuCtxGetDevice(device);
 }
 DLLEXPORT CUresult cuEventRecordWithFlags(CUevent hEvent, CUstream hStream, unsigned int flags) {
-    (void)flags;
+    if (flags & ~1U) return CUDA_ERROR_INVALID_VALUE;
     return cuEventRecord(hEvent, hStream);
 }
 DLLEXPORT CUresult cuThreadExchangeStreamCaptureMode(int *mode) {
@@ -6623,15 +7579,15 @@ DLLEXPORT CUresult cuThreadExchangeStreamCaptureMode(int *mode) {
 }
 DLLEXPORT CUresult cuStreamGetCaptureInfo(CUstream hStream, int *captureStatus, unsigned long long *id) {
     (void)hStream;
-    if (captureStatus) *captureStatus = g_capturing ? 1 : 0;
-    if (id) *id = 0;
+    if (captureStatus) *captureStatus = gcl_is_capturing(hStream);
+    if (id) *id = gcl_is_capturing(hStream) ? g_capture_id : 0;
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuStreamGetCaptureInfo_v2(CUstream hStream, int *captureStatus, unsigned long long *id, CUgraph *graph, const CUgraphNode **deps, size_t *numDeps) {
     (void)hStream;
-    if (captureStatus) *captureStatus = g_capturing ? 1 : 0;
-    if (id) *id = g_capturing ? 1ULL : 0ULL;
-    if (graph) *graph = g_cap_graph;
+    if (captureStatus) *captureStatus = gcl_is_capturing(hStream);
+    if (id) *id = gcl_is_capturing(hStream) ? g_capture_id : 0;
+    if (graph) *graph = gcl_is_capturing(hStream) ? g_cap_graph : NULL;
     if (deps) *deps = NULL;
     if (numDeps) *numDeps = 0;
     watch_va_init();
@@ -6844,6 +7800,8 @@ DLLEXPORT CUresult cuCtxCreate_v4(CUcontext *pctx, void *ctxCreateParams, unsign
 }
 DLLEXPORT CUresult cuMemsetD16_v2(CUdeviceptr dstDevice, unsigned short us, size_t N) {
     if (!N) return CUDA_SUCCESS;
+    CUresult prep = gcl_prepare_fill(dstDevice, N, 2);
+    if (prep != CUDA_SUCCESS) return prep;
     size_t bytes = N * 2;
     size_t seedN = (N < 2048) ? N : 2048;
     size_t seedB = (seedN * 2) & ~(size_t)15;
@@ -6877,11 +7835,13 @@ DLLEXPORT CUresult cuMemsetD16_v2(CUdeviceptr dstDevice, unsigned short us, size
     return r;
 }
 DLLEXPORT CUresult cuMemsetD16Async(CUdeviceptr d, unsigned short us, size_t N, CUstream st) {
-    if (g_capturing) { gcl_capture_push_aux32(7, (uint32_t)us, (uint64_t)d, 0, N, g_cur_dev, st); return CUDA_SUCCESS; }
+    if (gcl_is_capturing(st)) { gcl_capture_push_aux32(7, (uint32_t)us, (uint64_t)d, 0, N, g_cur_dev, st); return CUDA_SUCCESS; }
     return cuMemsetD16_v2(d, us, N);
 }
 DLLEXPORT CUresult cuMemsetD32_v2(CUdeviceptr dstDevice, unsigned int ui, size_t N) {
     if (!N) return CUDA_SUCCESS;
+    CUresult prep = gcl_prepare_fill(dstDevice, N, 4);
+    if (prep != CUDA_SUCCESS) return prep;
     size_t bytes = N * 4;
     size_t seedN = (N < 1024) ? N : 1024;
     size_t seedB = (seedN * 4) & ~(size_t)15;
@@ -6914,12 +7874,12 @@ DLLEXPORT CUresult cuMemsetD32_v2(CUdeviceptr dstDevice, unsigned int ui, size_t
     return r;
 }
 DLLEXPORT CUresult cuMemsetD32Async(CUdeviceptr d, unsigned int ui, size_t N, CUstream st) {
-    if (g_capturing) { gcl_capture_push_aux32(8, ui, (uint64_t)d, 0, N, g_cur_dev, st); return CUDA_SUCCESS; }
+    if (gcl_is_capturing(st)) { gcl_capture_push_aux32(8, ui, (uint64_t)d, 0, N, g_cur_dev, st); return CUDA_SUCCESS; }
     return cuMemsetD32_v2(d, ui, N);
 }
 DLLEXPORT CUresult cuLaunchHostFunc(CUstream hStream, void (*fn)(void *), void *userData) {
     if (!fn) return CUDA_ERROR_INVALID_VALUE;
-    if (g_capturing) {
+    if (gcl_is_capturing(hStream)) {
         gcl_capture_push_aux(5, 0, (uint64_t)(uintptr_t)fn, (uint64_t)(uintptr_t)userData, 0, g_cur_dev, hStream);
         return CUDA_SUCCESS;
     }
@@ -6937,20 +7897,68 @@ static int check_wait_cond32(uint32_t cur, uint32_t val, unsigned int flags) {
         default: return (cur == val);
     }
 }
+/* Stream memory operations use the stream's address space even when a
+ * different context is current. Do not resolve identical VAs on a peer. */
+static CUresult gcl_stream_flag_lookup(CUstream stream, CUdeviceptr addr, size_t width,
+                                       int *dev, void **hp) {
+    *dev = gcl_is_stream(stream) ? ((gcl_drv_stream *)stream)->dev : g_cur_dev;
+    *hp = NULL;
+    if (*dev < 0 || *dev >= g_ndevs || !addr || (addr & (width - 1)))
+        return CUDA_ERROR_INVALID_VALUE;
+    for (int pass = 0; pass < 2 && !*hp; ++pass) {
+        for (int i = 0; i < GCL_MAX_UVA_PINS; ++i) {
+            const gcl_uva_pin *pin = &g_uva[i];
+            if (!pin->used || pin->dev != *dev) continue;
+            uint64_t base = pass ? (uintptr_t)pin->host : pin->gpu_va;
+            if (addr < base || addr - base >= pin->len) continue;
+            size_t off = (size_t)(addr - base);
+            if (width > pin->len - off) return CUDA_ERROR_INVALID_VALUE;
+            *hp = (uint8_t *)pin->host + off;
+            break;
+        }
+    }
+    if (!*hp) {
+        uint64_t off = 0;
+        gcl_drv_buf *b = find_buf_dev(addr, *dev, &off);
+        if (!b || off >= b->len || width > b->len - off) return CUDA_ERROR_INVALID_VALUE;
+    }
+    return CUDA_SUCCESS;
+}
+static CUresult gcl_stream_flag_target(CUstream stream, CUdeviceptr addr, size_t width,
+                                       int *dev, void **hp) {
+    CUresult rc = gcl_stream_flag_lookup(stream,addr,width,dev,hp);
+    if (rc) return rc;
+    rc = flush_dev_batch(*dev);
+    return rc == CUDA_SUCCESS ? sync_dev_hw(*dev) : rc;
+}
+static CUresult gcl_stream_flag_copy(int dev, CUdeviceptr addr, void *val, size_t width, int write) {
+    int saved = g_cur_dev;
+    g_cur_dev = dev;
+    CUresult rc = write ? cuMemcpyHtoD_v2(addr, val, width) : cuMemcpyDtoH_v2(val, addr, width);
+    g_cur_dev = saved;
+    return rc;
+}
+static CUresult gcl_batch_mem(CUstream stream, unsigned count, const void *params, unsigned flags, int v2);
+static CUresult gcl_capture_flag(CUstream stream, unsigned op, CUdeviceptr addr, uint64_t value, unsigned flags) {
+    uint64_t params[6] = {op,addr,value,flags,0,0};
+    return gcl_batch_mem(stream,1,params,0,1);
+}
+
 DLLEXPORT CUresult cuStreamWaitValue32(CUstream stream, CUdeviceptr addr, unsigned int value, unsigned int flags) {
-    (void)stream;
-    if (!addr) return CUDA_ERROR_INVALID_VALUE;
-    CUresult r = flush_all_batches();
+    if (flags & ~0x40000003U) return CUDA_ERROR_INVALID_VALUE;
+    if (flags & 0x40000000U) return CUDA_ERROR_NOT_SUPPORTED;
+    if (gcl_is_capturing(stream)) return gcl_capture_flag(stream,1,addr,value,flags);
+    int dev;
+    void *hp;
+    CUresult r = gcl_stream_flag_target(stream, addr, 4, &dev, &hp);
     if (r != CUDA_SUCCESS) return r;
-    sync_dev_hw(g_cur_dev);
-    void *hp = find_uva_host_ptr(addr);
     ULONGLONG t0 = GetTickCount64();
     for (;;) {
         uint32_t cur = 0;
         if (hp) {
             cur = *(volatile uint32_t *)hp;
         } else {
-            CUresult dr = cuMemcpyDtoH_v2(&cur, addr, 4);
+            CUresult dr = gcl_stream_flag_copy(dev, addr, &cur, 4, 0);
             if (dr != CUDA_SUCCESS) return dr;
         }
         if (check_wait_cond32(cur, value, flags)) return CUDA_SUCCESS;
@@ -6963,21 +7971,24 @@ DLLEXPORT CUresult cuStreamWaitValue32_v2(CUstream stream, CUdeviceptr addr, uns
     return cuStreamWaitValue32(stream, addr, value, flags);
 }
 DLLEXPORT CUresult cuStreamWriteValue32(CUstream stream, CUdeviceptr addr, unsigned int value, unsigned int flags) {
-    (void)stream; (void)flags;
+    if (flags > 1) return CUDA_ERROR_INVALID_VALUE;
+    if (gcl_is_capturing(stream)) return gcl_capture_flag(stream,2,addr,value,flags);
+    (void)flags;
     if (!addr) return CUDA_ERROR_INVALID_VALUE;
     if (wf_on()) {
         fprintf(stderr, "[WF-WR32] st=%p addr=%llx val=%u\n", (void *)stream, (unsigned long long)addr, value);
         fflush(stderr);
     }
-    flush_all_batches();
-    sync_dev_hw(g_cur_dev);
-    void *hp = find_uva_host_ptr(addr);
+    int dev;
+    void *hp;
+    CUresult r = gcl_stream_flag_target(stream, addr, 4, &dev, &hp);
+    if (r != CUDA_SUCCESS) return r;
     if (hp) {
         *(volatile uint32_t *)hp = value;
         _mm_sfence();
         return CUDA_SUCCESS;
     }
-    return cuMemcpyHtoD_v2(addr, &value, 4);
+    return gcl_stream_flag_copy(dev, addr, &value, 4, 1);
 }
 DLLEXPORT CUresult cuStreamWriteValue32_v2(CUstream stream, CUdeviceptr addr, unsigned int value, unsigned int flags) {
     return cuStreamWriteValue32(stream, addr, value, flags);
@@ -6993,19 +8004,20 @@ static int check_wait_cond64(uint64_t cur, uint64_t val, unsigned int flags) {
     }
 }
 DLLEXPORT CUresult cuStreamWaitValue64(CUstream stream, CUdeviceptr addr, uint64_t value, unsigned int flags) {
-    (void)stream;
-    if (!addr) return CUDA_ERROR_INVALID_VALUE;
-    CUresult r = flush_all_batches();
+    if (flags & ~0x40000003U) return CUDA_ERROR_INVALID_VALUE;
+    if (flags & 0x40000000U) return CUDA_ERROR_NOT_SUPPORTED;
+    if (gcl_is_capturing(stream)) return gcl_capture_flag(stream,4,addr,value,flags);
+    int dev;
+    void *hp;
+    CUresult r = gcl_stream_flag_target(stream, addr, 8, &dev, &hp);
     if (r != CUDA_SUCCESS) return r;
-    sync_dev_hw(g_cur_dev);
-    void *hp = find_uva_host_ptr(addr);
     ULONGLONG t0 = GetTickCount64();
     for (;;) {
         uint64_t cur = 0;
         if (hp) {
             cur = *(volatile uint64_t *)hp;
         } else {
-            CUresult dr = cuMemcpyDtoH_v2(&cur, addr, 8);
+            CUresult dr = gcl_stream_flag_copy(dev, addr, &cur, 8, 0);
             if (dr != CUDA_SUCCESS) return dr;
         }
         if (check_wait_cond64(cur, value, flags)) return CUDA_SUCCESS;
@@ -7018,17 +8030,20 @@ DLLEXPORT CUresult cuStreamWaitValue64_v2(CUstream stream, CUdeviceptr addr, uin
     return cuStreamWaitValue64(stream, addr, value, flags);
 }
 DLLEXPORT CUresult cuStreamWriteValue64(CUstream stream, CUdeviceptr addr, uint64_t value, unsigned int flags) {
-    (void)stream; (void)flags;
+    if (flags > 1) return CUDA_ERROR_INVALID_VALUE;
+    if (gcl_is_capturing(stream)) return gcl_capture_flag(stream,5,addr,value,flags);
+    (void)flags;
     if (!addr) return CUDA_ERROR_INVALID_VALUE;
-    flush_all_batches();
-    sync_dev_hw(g_cur_dev);
-    void *hp = find_uva_host_ptr(addr);
+    int dev;
+    void *hp;
+    CUresult r = gcl_stream_flag_target(stream, addr, 8, &dev, &hp);
+    if (r != CUDA_SUCCESS) return r;
     if (hp) {
         *(volatile uint64_t *)hp = value;
         _mm_sfence();
         return CUDA_SUCCESS;
     }
-    return cuMemcpyHtoD_v2(addr, &value, 8);
+    return gcl_stream_flag_copy(dev, addr, &value, 8, 1);
 }
 DLLEXPORT CUresult cuStreamWriteValue64_v2(CUstream stream, CUdeviceptr addr, uint64_t value, unsigned int flags) {
     return cuStreamWriteValue64(stream, addr, value, flags);
@@ -7037,7 +8052,7 @@ typedef void (*CUstreamCallback)(CUstream hStream, CUresult status, void *userDa
 DLLEXPORT CUresult cuStreamAddCallback(CUstream hStream, CUstreamCallback callback, void *userData, unsigned int flags) {
     (void)flags;
     if (!callback) return CUDA_ERROR_INVALID_VALUE;
-    if (g_capturing) {
+    if (gcl_is_capturing(hStream)) {
         gcl_capture_push_aux(5, 1, (uint64_t)(uintptr_t)callback, (uint64_t)(uintptr_t)userData, 0, g_cur_dev, hStream);
         return CUDA_SUCCESS;
     }
@@ -7047,30 +8062,83 @@ DLLEXPORT CUresult cuStreamAddCallback(CUstream hStream, CUstreamCallback callba
     callback(hStream, CUDA_SUCCESS, userData);
     return CUDA_SUCCESS;
 }
-DLLEXPORT CUresult cuStreamBatchMemOp(CUstream stream, unsigned int count, void *paramArray, unsigned int flags) {
-    (void)flags;
-    if (count && !paramArray) return CUDA_ERROR_INVALID_VALUE;
-    const uint8_t *base = (const uint8_t *)paramArray;
-    for (unsigned int i = 0; i < count; i++) {
-        /* CUstreamBatchMemOpParams union size = 48 bytes */
-        const uint8_t *e = base + (size_t)i * 48;
-        uint32_t op = *(const uint32_t *)(e + 0);
-        uint64_t addr = *(const uint64_t *)(e + 8);
-        uint32_t val = *(const uint32_t *)(e + 16);
-        uint64_t val64 = *(const uint64_t *)(e + 16);
-        uint32_t op_flags = *(const uint32_t *)(e + 24);
-        CUresult r = CUDA_SUCCESS;
-        if (op == 1U) r = cuStreamWaitValue32(stream, (CUdeviceptr)addr, val, op_flags);
-        else if (op == 2U) r = cuStreamWriteValue32(stream, (CUdeviceptr)addr, val, op_flags);
-        else if (op == 4U) r = cuStreamWaitValue64(stream, (CUdeviceptr)addr, val64, op_flags);
-        else if (op == 5U) r = cuStreamWriteValue64(stream, (CUdeviceptr)addr, val64, op_flags);
-        else if (op == 3U || op == 6U) { flush_all_batches(); r = sync_dev_hw(g_cur_dev); }
-        if (r != CUDA_SUCCESS) return r;
+/* Win64 CUstreamBatchMemOpParams. Capture owns a copy of the descriptors,
+ * never the flag storage. Validate the entire list before issuing any write. */
+static CUresult gcl_batch_mem(CUstream stream, unsigned count, const void *params, unsigned flags, int v2) {
+    if (flags || count >= 256 || (count && !params)) return CUDA_ERROR_INVALID_VALUE;
+    if (!count) return CUDA_SUCCESS;
+    int dev = gcl_is_stream(stream) ? ((gcl_drv_stream *)stream)->dev : g_cur_dev;
+    if (dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
+    const uint8_t *base = (const uint8_t *)params;
+    for (unsigned i = 0; i < count; ++i) {
+        const uint8_t *e = base + 48U*i;
+        uint32_t op, f;
+        memcpy(&op,e,4);
+        if (op == 6 || op == 3) {
+            memcpy(&f,e+4,4);
+            if (op == 6 && v2 && f <= 1) continue;
+            if (op == 3 && !f) return CUDA_ERROR_NOT_SUPPORTED;
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+        if (op != 1 && op != 2 && op != 4 && op != 5) return CUDA_ERROR_INVALID_VALUE;
+        memcpy(&f,e+24,4);
+        if (op == 1 || op == 4) {
+            if (f & ~0x40000003U) return CUDA_ERROR_INVALID_VALUE;
+            if (f & 0x40000000U) return CUDA_ERROR_NOT_SUPPORTED;
+        } else if (f > 1) return CUDA_ERROR_INVALID_VALUE;
+        uint64_t addr;
+        memcpy(&addr,e+8,8);
+        void *hp;
+        CUresult rc = gcl_stream_flag_lookup(stream,addr,op <= 2 ? 4 : 8,&dev,&hp);
+        if (rc != CUDA_SUCCESS) return rc;
+    }
+    if (gcl_is_capturing(stream)) {
+        if (!g_cap_graph || g_cap_graph->dev != dev) return CUDA_ERROR_INVALID_VALUE;
+        if (g_cap_graph->count >= GCL_MAX_GRAPH_NODES) return CUDA_ERROR_OUT_OF_MEMORY;
+        size_t bytes = 48U*count;
+        void *copy = malloc(bytes);
+        if (!copy) return CUDA_ERROR_OUT_OF_MEMORY;
+        memcpy(copy,params,bytes);
+        uint32_t idx = g_cap_graph->count;
+        gcl_capture_push_aux(16,(uint8_t)v2,0,(uintptr_t)copy,bytes,dev,stream);
+        g_cap_graph->aux[idx].flags |= GCL_AUX_FLAG_OWNED_SRC;
+        return CUDA_SUCCESS;
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        const uint8_t *e = base + 48U*i;
+        uint32_t op,f;
+        uint64_t addr,val;
+        memcpy(&op,e,4);
+        CUresult rc;
+        if (op == 6) {
+            rc = flush_dev_batch(dev);
+            if (!rc) rc = sync_dev_hw(dev);
+            if (!rc) MemoryBarrier();
+        } else {
+            memcpy(&addr,e+8,8);
+            memcpy(&val,e+16,8);
+            memcpy(&f,e+24,4);
+            if (op == 1) rc = cuStreamWaitValue32(stream,addr,(uint32_t)val,f);
+            else if (op == 2) rc = cuStreamWriteValue32(stream,addr,(uint32_t)val,f);
+            else if (op == 4) rc = cuStreamWaitValue64(stream,addr,val,f);
+            else if (op == 5) rc = cuStreamWriteValue64(stream,addr,val,f);
+            else return CUDA_ERROR_INVALID_VALUE;
+        }
+        if (rc) return rc;
     }
     return CUDA_SUCCESS;
 }
+static CUresult gcl_replay_mem_batch(const gcl_graph_aux *a, int dev) {
+    gcl_drv_stream owner = {0};
+    owner.magic = GCL_STREAM_MAGIC;
+    owner.dev = dev;
+    return gcl_batch_mem((CUstream)&owner,(unsigned)(a->len/48),(const void *)(uintptr_t)a->src,0,a->uc);
+}
+DLLEXPORT CUresult cuStreamBatchMemOp(CUstream stream, unsigned int count, void *paramArray, unsigned int flags) {
+    return gcl_batch_mem(stream,count,paramArray,flags,0);
+}
 DLLEXPORT CUresult cuStreamBatchMemOp_v2(CUstream stream, unsigned int count, void *paramArray, unsigned int flags) {
-    return cuStreamBatchMemOp(stream, count, paramArray, flags);
+    return gcl_batch_mem(stream,count,paramArray,flags,1);
 }
 DLLEXPORT CUresult cuGraphKernelNodeGetParams(CUgraphNode hNode, void *nodeParams) {
     if (!hNode || !nodeParams) return CUDA_ERROR_INVALID_VALUE;
@@ -7137,35 +8205,41 @@ DLLEXPORT CUresult cuGraphKernelNodeSetParams_v2(CUgraphNode hNode, const void *
 DLLEXPORT CUresult cuGraphExecKernelNodeSetParams(CUgraphExec hGraphExec, CUgraphNode hNode, const void *nodeParams) {
     if (!hGraphExec || !hNode || !nodeParams) return CUDA_ERROR_INVALID_VALUE;
     gcl_gnode_ref *ref = (gcl_gnode_ref *)hNode;
-    if (ref->magic != GCL_GNODE_MAGIC) return CUDA_ERROR_INVALID_VALUE;
-    return gcl_apply_kernel_node_params((gcl_graph *)hGraphExec, ref->idx, nodeParams, 0);
+    gcl_graph *ex = (gcl_graph *)hGraphExec;
+    if (ref->magic != GCL_GNODE_MAGIC || !ex->meta || ref->idx >= ex->count ||
+        &ex->meta->refs[ref->idx] != ref) return CUDA_ERROR_INVALID_VALUE;
+    return gcl_apply_kernel_node_params(ex, ref->idx, nodeParams, 0);
 }
 DLLEXPORT CUresult cuGraphExecKernelNodeSetParams_v2(CUgraphExec hGraphExec, CUgraphNode hNode, const void *nodeParams) {
     if (!hGraphExec || !hNode || !nodeParams) return CUDA_ERROR_INVALID_VALUE;
     gcl_gnode_ref *ref = (gcl_gnode_ref *)hNode;
-    if (ref->magic != GCL_GNODE_MAGIC) return CUDA_ERROR_INVALID_VALUE;
-    return gcl_apply_kernel_node_params((gcl_graph *)hGraphExec, ref->idx, nodeParams, 1);
+    gcl_graph *ex = (gcl_graph *)hGraphExec;
+    if (ref->magic != GCL_GNODE_MAGIC || !ex->meta || ref->idx >= ex->count ||
+        &ex->meta->refs[ref->idx] != ref) return CUDA_ERROR_INVALID_VALUE;
+    return gcl_apply_kernel_node_params(ex, ref->idx, nodeParams, 1);
 }
 DLLEXPORT CUresult cuGraphExecUpdate(CUgraphExec hGraphExec, CUgraph hGraph, CUgraphNode *hErrorNode_out, int *updateResult_out) {
     if (!hGraphExec || !hGraph) return CUDA_ERROR_INVALID_VALUE;
     gcl_graph *ex = (gcl_graph *)hGraphExec;
     gcl_graph *src = (gcl_graph *)hGraph;
-    if (ex->count != src->count) {
+    if (getenv("GCL6_GRAPH_PROF")) fprintf(stderr, "[update] %u -> %u\n", ex->count, src->count);
+    if (ex->count != src->count || ex->edge_count != src->edge_count ||
+        memcmp(ex->edges, src->edges, ex->edge_count * sizeof(ex->edges[0]))) {
         if (updateResult_out) *updateResult_out = 2; /* TOPOLOGY_CHANGED */
         if (hErrorNode_out) *hErrorNode_out = NULL;
-        return CUDA_SUCCESS;
+        return (CUresult)910; /* CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE */
     }
     for (uint32_t i = 0; i < ex->count; i++) {
         uint8_t ex_kind = ex->aux[i].orig_kind ? ex->aux[i].orig_kind : ex->aux[i].kind;
         if (ex_kind != src->aux[i].kind) {
             if (updateResult_out) *updateResult_out = 3; /* NODE_TYPE_CHANGED */
             if (hErrorNode_out) *hErrorNode_out = src->meta ? (CUgraphNode)&src->meta->refs[i] : NULL;
-            return CUDA_SUCCESS;
+            return (CUresult)910; /* CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE */
         }
         if (ex->node_stream[i] != src->node_stream[i] || ex->node_max_xdep[i] != src->node_max_xdep[i]) {
             if (updateResult_out) *updateResult_out = 2; /* TOPOLOGY_CHANGED */
             if (hErrorNode_out) *hErrorNode_out = src->meta ? (CUgraphNode)&src->meta->refs[i] : NULL;
-            return CUDA_SUCCESS;
+            return (CUresult)910; /* CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE */
         }
     }
     for (uint32_t i = 0; i < ex->count; i++) {
@@ -7185,7 +8259,7 @@ DLLEXPORT CUresult cuGraphExecUpdate(CUgraphExec hGraphExec, CUgraph hGraph, CUg
                         ex->aux[i].w == new_aux.w &&
                         ex->aux[i].h == new_aux.h);
             if (!same) {
-                gcl_exec_invalidate_seg(ex, i);
+                if (gcl_exec_invalidate_seg(ex, i)) { gcl_aux_free_owned(&new_aux); return CUDA_ERROR_UNKNOWN; }
                 gcl_aux_free_owned(&ex->aux[i]);
                 ex->aux[i] = new_aux;
             } else {
@@ -7196,14 +8270,11 @@ DLLEXPORT CUresult cuGraphExecUpdate(CUgraphExec hGraphExec, CUgraph hGraph, CUg
         gcl_aux_free_owned(&ex->aux[i]);
         ex->aux[i] = new_aux;
         if (src->aux[i].kind == 0) {
-            uint64_t saved_dag = ex->nodes[i].rep[3];
-            ex->nodes[i] = src->nodes[i];
-            ex->nodes[i].rep[3] = saved_dag;
+            gcl_replace_launch(ex, i, &src->nodes[i]);
             ex->node_fn[i] = src->node_fn[i];
             ex->node_dyn_shmem[i] = src->node_dyn_shmem[i];
-            if (ex->node_seg_start[i] != 0xFFFFFFFFU) ex->seg_dirty[ex->node_seg_start[i]] = 1;
         } else if (ex->node_seg_start[i] != 0xFFFFFFFFU) {
-            gcl_exec_invalidate_seg(ex, i);
+            if (gcl_exec_invalidate_seg(ex, i)) return CUDA_ERROR_UNKNOWN;
         }
     }
     watch_va_init();
@@ -7239,7 +8310,7 @@ DLLEXPORT CUresult cuGraphNodeGetType(CUgraphNode hNode, int *type) {
     if (ref->idx >= g->count) return CUDA_ERROR_INVALID_VALUE;
     uint8_t k = g->aux[ref->idx].orig_kind ? g->aux[ref->idx].orig_kind : g->aux[ref->idx].kind;
     if (k == 0) *type = 0;                     /* KERNEL */
-    else if (k == 1 || k == 2 || k == 3 || k == 14) *type = 1; /* MEMCPY */
+    else if (k == 1 || k == 2 || k == 3 || k == 14 || k == 15 || k == 17) *type = 1; /* MEMCPY */
     else if (k == 4 || k == 7 || k == 8) *type = 2; /* MEMSET */
     else if (k == 5) *type = 3;                /* HOST */
     else if (k == 6) *type = 5;                /* CU_GRAPH_NODE_TYPE_EMPTY */
@@ -7247,6 +8318,7 @@ DLLEXPORT CUresult cuGraphNodeGetType(CUgraphNode hNode, int *type) {
     else if (k == 10) *type = 6;               /* CU_GRAPH_NODE_TYPE_WAIT_EVENT */
     else if (k == 11) *type = 4;               /* CU_GRAPH_NODE_TYPE_GRAPH (child) */
     else if (k == 12) *type = 10;              /* CU_GRAPH_NODE_TYPE_MEM_ALLOC */
+    else if (k == 16) *type = 12; /* BATCH_MEM_OP */
     else if (k == 13) *type = 11;              /* CU_GRAPH_NODE_TYPE_MEM_FREE */
     else *type = 0;
     return CUDA_SUCCESS;
@@ -7383,7 +8455,7 @@ DLLEXPORT CUresult cuMemcpy2D_v2(const void *pCopy) {
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuMemcpy2DAsync_v2(const void *pCopy, CUstream hStream) {
-    if (g_capturing && pCopy) {
+    if (gcl_is_capturing(hStream) && pCopy) {
         if (!g_cap_graph || g_cap_graph->count >= GCL_MAX_GRAPH_NODES) return CUDA_ERROR_OUT_OF_MEMORY;
         const struct {
             size_t srcXInBytes, srcY; int srcMemoryType; const void *srcHost; CUdeviceptr srcDevice; void *srcArray; size_t srcPitch;
@@ -7430,7 +8502,8 @@ DLLEXPORT CUresult cuMemcpy2DAsync_v2(const void *pCopy, CUstream hStream) {
             a->uc = (uint8_t)((st & 0xFU) | ((dt & 0xFU) << 4));
             a->dst = dst; a->src = src; a->len = c->WidthInBytes * c->Height;
             a->sp = (uint32_t)sp; a->dp = (uint32_t)dp; a->w = (uint32_t)c->WidthInBytes; a->h = (uint32_t)c->Height;
-            if (st == 1 && dt == 2 && src && a->len > 0 && a->len <= (64ULL * 1024ULL * 1024ULL)) {
+            if (st == 1 && dt == 2 && src && a->len > 0 && a->len <= (64ULL * 1024ULL * 1024ULL) &&
+                !gcl_graph_pinned_src(a->src, a->sp, a->w, a->h, g_cur_dev)) {
                 uint8_t *snap = (uint8_t *)malloc(a->len);
                 if (!snap) { g_cap_graph->count--; return CUDA_ERROR_OUT_OF_MEMORY; }
                 for (uint32_t y = 0; y < a->h; y++) {
@@ -7641,7 +8714,7 @@ DLLEXPORT CUresult cuMemsetD2D8(CUdeviceptr dstDevice, size_t dstPitch, unsigned
     return cuMemsetD2D8_v2(dstDevice, dstPitch, uc, Width, Height);
 }
 DLLEXPORT CUresult cuMemsetD2D8Async(CUdeviceptr dstDevice, size_t dstPitch, unsigned char uc, size_t Width, size_t Height, CUstream hStream) {
-    if (g_capturing) {
+    if (gcl_is_capturing(hStream)) {
         if (!Width || !Height) return CUDA_SUCCESS;
         if (Height == 1 || dstPitch == Width) gcl_capture_push_aux(4, uc, (uint64_t)dstDevice, 0, Width * Height, g_cur_dev, hStream);
         else gcl_capture_push_memset2d(4, (uint32_t)uc, (uint64_t)dstDevice, dstPitch, Width, Height, g_cur_dev, hStream);
@@ -7665,7 +8738,7 @@ DLLEXPORT CUresult cuMemsetD2D16(CUdeviceptr dstDevice, size_t dstPitch, unsigne
     return cuMemsetD2D16_v2(dstDevice, dstPitch, us, Width, Height);
 }
 DLLEXPORT CUresult cuMemsetD2D16Async(CUdeviceptr dstDevice, size_t dstPitch, unsigned short us, size_t Width, size_t Height, CUstream hStream) {
-    if (g_capturing) {
+    if (gcl_is_capturing(hStream)) {
         if (!Width || !Height) return CUDA_SUCCESS;
         if (Height == 1 || dstPitch == Width * 2) gcl_capture_push_aux32(7, (uint32_t)us, (uint64_t)dstDevice, 0, Width * Height, g_cur_dev, hStream);
         else gcl_capture_push_memset2d(7, (uint32_t)us, (uint64_t)dstDevice, dstPitch, Width, Height, g_cur_dev, hStream);
@@ -7689,7 +8762,7 @@ DLLEXPORT CUresult cuMemsetD2D32(CUdeviceptr dstDevice, size_t dstPitch, unsigne
     return cuMemsetD2D32_v2(dstDevice, dstPitch, ui, Width, Height);
 }
 DLLEXPORT CUresult cuMemsetD2D32Async(CUdeviceptr dstDevice, size_t dstPitch, unsigned int ui, size_t Width, size_t Height, CUstream hStream) {
-    if (g_capturing) {
+    if (gcl_is_capturing(hStream)) {
         if (!Width || !Height) return CUDA_SUCCESS;
         if (Height == 1 || dstPitch == Width * 4) gcl_capture_push_aux32(8, ui, (uint64_t)dstDevice, 0, Width * Height, g_cur_dev, hStream);
         else gcl_capture_push_memset2d(8, ui, (uint64_t)dstDevice, dstPitch, Width, Height, g_cur_dev, hStream);
@@ -7764,7 +8837,7 @@ DLLEXPORT CUresult cuMemcpy3D(const void *pCopy) {
 }
 static CUresult gcl_apply_memcpy3d_to_aux(gcl_graph_aux *a, const void *pCopy, int snapshot_h2d);
 DLLEXPORT CUresult cuMemcpy3DAsync_v2(const void *pCopy, CUstream hStream) {
-    if (g_capturing) {
+    if (gcl_is_capturing(hStream)) {
         if (!pCopy) return CUDA_ERROR_INVALID_VALUE;
         const gcl_cuda_memcpy3d *c = (const gcl_cuda_memcpy3d *)pCopy;
         if (!c->WidthInBytes || !c->Height || !c->Depth) return CUDA_SUCCESS;
@@ -7796,6 +8869,9 @@ DLLEXPORT CUresult cuMemcpy3DAsync_v2(const void *pCopy, CUstream hStream) {
                     memset(&g_cap_graph->aux[k], 0, sizeof(g_cap_graph->aux[k]));
                     if (g_cap_graph->meta) memset(&g_cap_graph->meta->refs[k], 0, sizeof(g_cap_graph->meta->refs[k]));
                 }
+                while (g_cap_graph->edge_count &&
+                       (g_cap_graph->edges[g_cap_graph->edge_count - 1] >> 16) >= start_count)
+                    --g_cap_graph->edge_count;
                 g_cap_graph->count = start_count;
                 g_cap_graph->dev = prev_dev;
                 g_cap_stream_last[si] = prev_last;
@@ -7852,70 +8928,121 @@ DLLEXPORT CUresult cuDeviceGraphMemTrim(CUdevice device) {
     if (device < 0 || device >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
     return CUDA_SUCCESS;
 }
+
+static CUresult gcl_edit_edges(gcl_graph *g, const CUgraphNode *from, const CUgraphNode *to,
+                                const void *data, size_t n, int remove_edges) {
+    if (!g || !g->meta || (n && (!from || !to))) return CUDA_ERROR_INVALID_VALUE;
+    if (!n) return CUDA_SUCCESS;
+    CUresult r = gcl_edge_data(data, n);
+    if (r != CUDA_SUCCESS) return r;
+    if (remove_edges && n > g->edge_count) return CUDA_ERROR_INVALID_VALUE;
+    if (!remove_edges && g->edge_count + n + 2 * (GCL_MAX_GRAPH_NODES - g->count) > GCL_EDGE_LIMIT)
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    /* Prepare the entire edit before committing, including duplicate checks. */
+    uint32_t *delta = (uint32_t *)malloc(n * sizeof(*delta));
+    if (!delta) return CUDA_ERROR_OUT_OF_MEMORY;
+    for (size_t i = 0; i < n; ++i) {
+        int a = gcl_edge_ref(g, from[i]), b = gcl_edge_ref(g, to[i]);
+        if (a < 0 || b < 0 || a == b) { free(delta); return CUDA_ERROR_INVALID_VALUE; }
+        if (a > b) { free(delta); return CUDA_ERROR_NOT_SUPPORTED; }
+        delta[i] = ((uint32_t)b << 16) | (uint32_t)a;
+    }
+    qsort(delta, n, sizeof(*delta), gcl_edge_cmp);
+    for (size_t i = 0; i < n; ++i) {
+        int present = bsearch(delta + i, g->edges, g->edge_count, sizeof(*delta), gcl_edge_cmp) != NULL;
+        if ((i && delta[i] == delta[i-1]) || present != remove_edges) {
+            free(delta); return CUDA_ERROR_INVALID_VALUE;
+        }
+    }
+    if (remove_edges) {
+        uint32_t w = 0, j = 0;
+        for (uint32_t i = 0; i < g->edge_count; ++i) {
+            if (j < n && g->edges[i] == delta[j]) ++j;
+            else g->edges[w++] = g->edges[i];
+        }
+        g->edge_count = w;
+    } else {
+        memcpy(g->edges + g->edge_count, delta, n * sizeof(*delta));
+        g->edge_count += (uint32_t)n;
+        qsort(g->edges, g->edge_count, sizeof(*delta), gcl_edge_cmp);
+    }
+    free(delta);
+    g->explicit_order = 1;
+    return CUDA_SUCCESS;
+}
+static CUresult gcl_list_edges(gcl_graph *g, CUgraphNode *from, CUgraphNode *to, void *data, size_t *n) {
+    if (!g || !g->meta || !n || (!!from != !!to)) return CUDA_ERROR_INVALID_VALUE;
+    if (!from) { *n = g->edge_count; return CUDA_SUCCESS; }
+    if (*n > SIZE_MAX / 8) return CUDA_ERROR_INVALID_VALUE;
+    if (data) memset(data, 0, *n * 8);
+    for (size_t i = 0; i < *n; ++i) {
+        from[i] = i < g->edge_count ? (CUgraphNode)&g->meta->refs[g->edges[i] & 65535U] : NULL;
+        to[i] = i < g->edge_count ? (CUgraphNode)&g->meta->refs[g->edges[i] >> 16] : NULL;
+    }
+    if (*n > g->edge_count) *n = g->edge_count;
+    return CUDA_SUCCESS;
+}
+static CUresult gcl_neighbors(CUgraphNode h, CUgraphNode *out, void *data, size_t *n, int outgoing) {
+    if (!h || !n) return CUDA_ERROR_INVALID_VALUE;
+    gcl_graph *g = (gcl_graph *)((gcl_gnode_ref *)h)->graph;
+    int index = gcl_edge_ref(g, h);
+    if (index < 0) return CUDA_ERROR_INVALID_VALUE;
+    size_t cap = out ? *n : 0, count = 0;
+    if (cap > SIZE_MAX / 8) return CUDA_ERROR_INVALID_VALUE;
+    if (data && cap) memset(data, 0, cap * 8);
+    for (uint32_t i = 0; i < g->edge_count; ++i) {
+        uint32_t src = g->edges[i] & 65535U, dst = g->edges[i] >> 16;
+        if ((outgoing ? src : dst) != (uint32_t)index) continue;
+        if (count < cap) out[count] = (CUgraphNode)&g->meta->refs[outgoing ? dst : src];
+        ++count;
+    }
+    for (size_t i = count; i < cap; ++i) out[i] = NULL;
+    *n = (!out || count < cap) ? count : cap;
+    return CUDA_SUCCESS;
+}
 DLLEXPORT CUresult cuGraphAddDependencies(CUgraph hGraph, const CUgraphNode *from, const CUgraphNode *to, size_t numDependencies) {
-    (void)from; (void)to; (void)numDependencies;
-    return hGraph ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
+    return gcl_edit_edges((gcl_graph *)hGraph, from, to, NULL, numDependencies, 0);
 }
 DLLEXPORT CUresult cuGraphAddDependencies_v2(CUgraph hGraph, const CUgraphNode *from, const CUgraphNode *to, const void *edgeData, size_t numDependencies) {
-    (void)from; (void)to; (void)edgeData; (void)numDependencies;
-    return hGraph ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
+    return gcl_edit_edges((gcl_graph *)hGraph, from, to, edgeData, numDependencies, 0);
 }
 DLLEXPORT CUresult cuGraphRemoveDependencies(CUgraph hGraph, const CUgraphNode *from, const CUgraphNode *to, size_t numDependencies) {
-    (void)from; (void)to; (void)numDependencies;
-    return hGraph ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
+    return gcl_edit_edges((gcl_graph *)hGraph, from, to, NULL, numDependencies, 1);
 }
 DLLEXPORT CUresult cuGraphRemoveDependencies_v2(CUgraph hGraph, const CUgraphNode *from, const CUgraphNode *to, const void *edgeData, size_t numDependencies) {
-    (void)from; (void)to; (void)edgeData; (void)numDependencies;
-    return hGraph ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
+    return gcl_edit_edges((gcl_graph *)hGraph, from, to, edgeData, numDependencies, 1);
 }
 DLLEXPORT CUresult cuGraphGetEdges(CUgraph hGraph, CUgraphNode *from, CUgraphNode *to, size_t *numEdges) {
-    (void)from; (void)to;
-    if (!hGraph || !numEdges) return CUDA_ERROR_INVALID_VALUE;
-    *numEdges = 0;
-    return CUDA_SUCCESS;
+    return gcl_list_edges((gcl_graph *)hGraph, from, to, NULL, numEdges);
 }
 DLLEXPORT CUresult cuGraphGetEdges_v2(CUgraph hGraph, CUgraphNode *from, CUgraphNode *to, void *edgeData, size_t *numEdges) {
-    (void)from; (void)to; (void)edgeData;
-    if (!hGraph || !numEdges) return CUDA_ERROR_INVALID_VALUE;
-    *numEdges = 0;
-    return CUDA_SUCCESS;
+    return gcl_list_edges((gcl_graph *)hGraph, from, to, edgeData, numEdges);
 }
 DLLEXPORT CUresult cuGraphGetRootNodes(CUgraph hGraph, CUgraphNode *rootNodes, size_t *numRootNodes) {
     if (!hGraph || !numRootNodes) return CUDA_ERROR_INVALID_VALUE;
     gcl_graph *g = (gcl_graph *)hGraph;
-    if (g->count == 0) {
-        *numRootNodes = 0;
-        return CUDA_SUCCESS;
+    size_t cap = rootNodes ? *numRootNodes : 0, count = 0;
+    uint8_t child[GCL_MAX_GRAPH_NODES] = {0};
+    for (uint32_t i = 0; i < g->edge_count; ++i) child[g->edges[i] >> 16] = 1;
+    for (uint32_t i = 0; i < g->count; ++i) if (!child[i]) {
+        if (count < cap) rootNodes[count] = (CUgraphNode)&g->meta->refs[i];
+        ++count;
     }
-    if (rootNodes && *numRootNodes > 0) {
-        rootNodes[0] = (CUgraphNode)&g->meta->refs[0];
-    }
-    *numRootNodes = 1;
+    for (size_t i = count; i < cap; ++i) rootNodes[i] = NULL;
+    *numRootNodes = (!rootNodes || count < cap) ? count : cap;
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuGraphNodeGetDependencies(CUgraphNode hNode, CUgraphNode *dependencies, size_t *numDependencies) {
-    (void)dependencies;
-    if (!hNode || !numDependencies) return CUDA_ERROR_INVALID_VALUE;
-    *numDependencies = 0;
-    return CUDA_SUCCESS;
+    return gcl_neighbors(hNode, dependencies, NULL, numDependencies, 0);
 }
 DLLEXPORT CUresult cuGraphNodeGetDependencies_v2(CUgraphNode hNode, CUgraphNode *dependencies, void *edgeData, size_t *numDependencies) {
-    (void)dependencies; (void)edgeData;
-    if (!hNode || !numDependencies) return CUDA_ERROR_INVALID_VALUE;
-    *numDependencies = 0;
-    return CUDA_SUCCESS;
+    return gcl_neighbors(hNode, dependencies, edgeData, numDependencies, 0);
 }
 DLLEXPORT CUresult cuGraphNodeGetDependentNodes(CUgraphNode hNode, CUgraphNode *dependentNodes, size_t *numDependentNodes) {
-    (void)dependentNodes;
-    if (!hNode || !numDependentNodes) return CUDA_ERROR_INVALID_VALUE;
-    *numDependentNodes = 0;
-    return CUDA_SUCCESS;
+    return gcl_neighbors(hNode, dependentNodes, NULL, numDependentNodes, 1);
 }
 DLLEXPORT CUresult cuGraphNodeGetDependentNodes_v2(CUgraphNode hNode, CUgraphNode *dependentNodes, void *edgeData, size_t *numDependentNodes) {
-    (void)dependentNodes; (void)edgeData;
-    if (!hNode || !numDependentNodes) return CUDA_ERROR_INVALID_VALUE;
-    *numDependentNodes = 0;
-    return CUDA_SUCCESS;
+    return gcl_neighbors(hNode, dependentNodes, edgeData, numDependentNodes, 1);
 }
 DLLEXPORT CUresult cuGraphUpload(CUgraphExec hGraphExec, CUstream hStream) {
     (void)hStream;
@@ -7930,15 +9057,28 @@ DLLEXPORT CUresult cuGraphExecGetFlags(CUgraphExec hGraphExec, unsigned long lon
     *flags = 0ULL;
     return CUDA_SUCCESS;
 }
+static int gcl_switchable_node(gcl_graph *ex, gcl_gnode_ref *ref) {
+    if (!ex || !ref || ref->magic != GCL_GNODE_MAGIC || !ex->meta ||
+        ref->idx >= ex->count || &ex->meta->refs[ref->idx] != ref) return 0;
+    const gcl_graph_aux *a = &ex->aux[ref->idx];
+    uint8_t kind = a->orig_kind ? a->orig_kind : a->kind;
+    return kind <= 4 || kind == 7 || kind == 8 || kind == 14 || kind == 15 || kind == 17;
+}
 DLLEXPORT CUresult cuGraphNodeSetEnabled(CUgraphExec hGraphExec, CUgraphNode hNode, unsigned int isEnabled) {
-    watch_va_init();
-    if (g_watch_va) { fprintf(stderr, "[WVA API] cuGraphNodeSetEnabled en=%u\n", isEnabled); fflush(stderr); }
-    if (!hGraphExec || !hNode) return CUDA_ERROR_INVALID_VALUE;
+    gcl_graph *ex = (gcl_graph *)hGraphExec;
+    gcl_gnode_ref *ref = (gcl_gnode_ref *)hNode;
+    if (isEnabled > 1 || !gcl_switchable_node(ex, ref)) return CUDA_ERROR_INVALID_VALUE;
+    if (ex->disabled[ref->idx] != !isEnabled) {
+        if (gcl_exec_invalidate_seg(ex, ref->idx)) return CUDA_ERROR_UNKNOWN;
+        ex->disabled[ref->idx] = (uint8_t)!isEnabled;
+    }
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuGraphNodeGetEnabled(CUgraphExec hGraphExec, CUgraphNode hNode, unsigned int *isEnabled) {
-    if (!hGraphExec || !hNode || !isEnabled) return CUDA_ERROR_INVALID_VALUE;
-    *isEnabled = 1U;
+    gcl_graph *ex = (gcl_graph *)hGraphExec;
+    gcl_gnode_ref *ref = (gcl_gnode_ref *)hNode;
+    if (!isEnabled || !gcl_switchable_node(ex, ref)) return CUDA_ERROR_INVALID_VALUE;
+    *isEnabled = !ex->disabled[ref->idx];
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuGraphDestroyNode(CUgraphNode hNode) {
@@ -7947,7 +9087,8 @@ DLLEXPORT CUresult cuGraphDestroyNode(CUgraphNode hNode) {
 }
 static CUresult gcl_apply_memcpy3d_to_aux(gcl_graph_aux *a, const void *pCopy, int snapshot_h2d);
 DLLEXPORT CUresult cuGraphAddMemcpyNode(CUgraphNode *phGraphNode, CUgraph hGraph, const CUgraphNode *deps, size_t ndeps, const void *copyParams, CUcontext ctx) {
-    (void)deps; (void)ndeps; (void)ctx;
+    CUresult edge_rc = gcl_check_parents((gcl_graph *)hGraph, deps, ndeps);
+    if (edge_rc != CUDA_SUCCESS) return edge_rc; (void)ctx;
     if (!hGraph || !copyParams) return CUDA_ERROR_INVALID_VALUE;
     gcl_graph *g = (gcl_graph *)hGraph;
     if (g->count >= GCL_MAX_GRAPH_NODES) return CUDA_ERROR_OUT_OF_MEMORY;
@@ -7966,12 +9107,14 @@ DLLEXPORT CUresult cuGraphAddMemcpyNode(CUgraphNode *phGraphNode, CUgraph hGraph
         if (bs) g->dev = bs->dev;
     }
     g->node_seg_start[idx] = 0xFFFFFFFFU;
+    gcl_record_parents(g, idx, deps, ndeps);
     g->meta->refs[idx] = (gcl_gnode_ref){ GCL_GNODE_MAGIC, idx, g };
     if (phGraphNode) *phGraphNode = (CUgraphNode)&g->meta->refs[idx];
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuGraphAddMemsetNode(CUgraphNode *phGraphNode, CUgraph hGraph, const CUgraphNode *deps, size_t ndeps, const void *memsetParams, CUcontext ctx) {
-    (void)deps; (void)ndeps; (void)ctx;
+    CUresult edge_rc = gcl_check_parents((gcl_graph *)hGraph, deps, ndeps);
+    if (edge_rc != CUDA_SUCCESS) return edge_rc; (void)ctx;
     if (!hGraph || !memsetParams) return CUDA_ERROR_INVALID_VALUE;
     gcl_graph *g = (gcl_graph *)hGraph;
     if (g->count >= GCL_MAX_GRAPH_NODES) return CUDA_ERROR_OUT_OF_MEMORY;
@@ -7992,12 +9135,14 @@ DLLEXPORT CUresult cuGraphAddMemsetNode(CUgraphNode *phGraphNode, CUgraph hGraph
     a->kind = kind; a->uc = (uint8_t)m->value; a->val32 = m->value; a->dst = (uint64_t)m->dst; a->src = 0; a->len = len;
     a->sp = (uint32_t)m->pitch; a->dp = (uint32_t)m->pitch; a->w = (uint32_t)m->width; a->h = (uint32_t)h;
     g->node_seg_start[idx] = 0xFFFFFFFFU;
+    gcl_record_parents(g, idx, deps, ndeps);
     g->meta->refs[idx] = (gcl_gnode_ref){ GCL_GNODE_MAGIC, idx, g };
     if (phGraphNode) *phGraphNode = (CUgraphNode)&g->meta->refs[idx];
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuGraphAddEventRecordNode(CUgraphNode *phGraphNode, CUgraph hGraph, const CUgraphNode *deps, size_t ndeps, CUevent event) {
-    (void)deps; (void)ndeps;
+    CUresult edge_rc = gcl_check_parents((gcl_graph *)hGraph, deps, ndeps);
+    if (edge_rc != CUDA_SUCCESS) return edge_rc;
     if (!hGraph) return CUDA_ERROR_INVALID_VALUE;
     gcl_graph *g = (gcl_graph *)hGraph;
     if (g->count >= GCL_MAX_GRAPH_NODES) return CUDA_ERROR_OUT_OF_MEMORY;
@@ -8005,12 +9150,14 @@ DLLEXPORT CUresult cuGraphAddEventRecordNode(CUgraphNode *phGraphNode, CUgraph h
     gcl_graph_aux *a = &g->aux[idx];
     a->kind = 9; a->uc = 0; a->val32 = 0U; a->dst = (uint64_t)(uintptr_t)event; a->src = 0; a->len = 0;
     g->node_seg_start[idx] = 0xFFFFFFFFU;
+    gcl_record_parents(g, idx, deps, ndeps);
     g->meta->refs[idx] = (gcl_gnode_ref){ GCL_GNODE_MAGIC, idx, g };
     if (phGraphNode) *phGraphNode = (CUgraphNode)&g->meta->refs[idx];
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuGraphAddEventWaitNode(CUgraphNode *phGraphNode, CUgraph hGraph, const CUgraphNode *deps, size_t ndeps, CUevent event) {
-    (void)deps; (void)ndeps;
+    CUresult edge_rc = gcl_check_parents((gcl_graph *)hGraph, deps, ndeps);
+    if (edge_rc != CUDA_SUCCESS) return edge_rc;
     if (!hGraph) return CUDA_ERROR_INVALID_VALUE;
     gcl_graph *g = (gcl_graph *)hGraph;
     if (g->count >= GCL_MAX_GRAPH_NODES) return CUDA_ERROR_OUT_OF_MEMORY;
@@ -8018,6 +9165,7 @@ DLLEXPORT CUresult cuGraphAddEventWaitNode(CUgraphNode *phGraphNode, CUgraph hGr
     gcl_graph_aux *a = &g->aux[idx];
     a->kind = 10; a->uc = 0; a->val32 = 0U; a->dst = (uint64_t)(uintptr_t)event; a->src = 0; a->len = 0;
     g->node_seg_start[idx] = 0xFFFFFFFFU;
+    gcl_record_parents(g, idx, deps, ndeps);
     g->meta->refs[idx] = (gcl_gnode_ref){ GCL_GNODE_MAGIC, idx, g };
     if (phGraphNode) *phGraphNode = (CUgraphNode)&g->meta->refs[idx];
     return CUDA_SUCCESS;
@@ -8025,7 +9173,8 @@ DLLEXPORT CUresult cuGraphAddEventWaitNode(CUgraphNode *phGraphNode, CUgraph hGr
 
 /* ===== CUDA 12.8 / 13.0 Graph Node, Clone, Capture, Memory Advice, Batch Copy, Texture/Array APIs ===== */
 DLLEXPORT CUresult cuGraphAddKernelNode_v2(CUgraphNode *phGraphNode, CUgraph hGraph, const CUgraphNode *deps, size_t ndeps, const void *nodeParams) {
-    (void)deps; (void)ndeps;
+    CUresult edge_rc = gcl_check_parents((gcl_graph *)hGraph, deps, ndeps);
+    if (edge_rc != CUDA_SUCCESS) return edge_rc;
     if (!hGraph || !nodeParams) return CUDA_ERROR_INVALID_VALUE;
     gcl_graph *g = (gcl_graph *)hGraph;
     if (g->count >= GCL_MAX_GRAPH_NODES) return CUDA_ERROR_OUT_OF_MEMORY;
@@ -8034,6 +9183,7 @@ DLLEXPORT CUresult cuGraphAddKernelNode_v2(CUgraphNode *phGraphNode, CUgraph hGr
     g->node_seg_start[idx] = 0xFFFFFFFFU;
     CUresult r = gcl_apply_kernel_node_params(g, idx, nodeParams, 1);
     if (r != CUDA_SUCCESS) { g->count--; return r; }
+    gcl_record_parents(g, idx, deps, ndeps);
     g->meta->refs[idx] = (gcl_gnode_ref){ GCL_GNODE_MAGIC, idx, g };
     if (phGraphNode) *phGraphNode = (CUgraphNode)&g->meta->refs[idx];
     return CUDA_SUCCESS;
@@ -8041,9 +9191,8 @@ DLLEXPORT CUresult cuGraphAddKernelNode_v2(CUgraphNode *phGraphNode, CUgraph hGr
 DLLEXPORT CUresult cuGraphClone(CUgraph *phGraphClone, CUgraph originalGraph) {
     if (!phGraphClone || !originalGraph) return CUDA_ERROR_INVALID_VALUE;
     gcl_graph *src = (gcl_graph *)originalGraph;
-    gcl_graph *dst = (gcl_graph *)calloc(1, sizeof(*dst));
+    gcl_graph *dst = gcl_graph_storage(src, 0);
     if (!dst) return CUDA_ERROR_OUT_OF_MEMORY;
-    *dst = *src;
     for (uint32_t i = 0; i < dst->count; i++) {
         if (gcl_aux_dup_src(&dst->aux[i], &src->aux[i]) != 0) {
             for (uint32_t j = 0; j < i; j++) gcl_aux_free_owned(&dst->aux[j]);
@@ -8073,7 +9222,8 @@ DLLEXPORT CUresult cuGraphNodeFindInClone(CUgraphNode *phNode, CUgraphNode hOrig
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuGraphAddChildGraphNode(CUgraphNode *phGraphNode, CUgraph hGraph, const CUgraphNode *deps, size_t ndeps, CUgraph childGraph) {
-    (void)deps; (void)ndeps;
+    CUresult edge_rc = gcl_check_parents((gcl_graph *)hGraph, deps, ndeps);
+    if (edge_rc != CUDA_SUCCESS) return edge_rc;
     if (!hGraph || !childGraph) return CUDA_ERROR_INVALID_VALUE;
     gcl_graph *g = (gcl_graph *)hGraph;
     if (g->count >= GCL_MAX_GRAPH_NODES) return CUDA_ERROR_OUT_OF_MEMORY;
@@ -8084,6 +9234,7 @@ DLLEXPORT CUresult cuGraphAddChildGraphNode(CUgraphNode *phGraphNode, CUgraph hG
     gcl_graph_aux *a = &g->aux[idx];
     a->kind = 11; a->uc = 0; a->val32 = 0U; a->dst = (uint64_t)(uintptr_t)cloned; a->src = 0; a->len = 0;
     g->node_seg_start[idx] = 0xFFFFFFFFU;
+    gcl_record_parents(g, idx, deps, ndeps);
     g->meta->refs[idx] = (gcl_gnode_ref){ GCL_GNODE_MAGIC, idx, g };
     if (phGraphNode) *phGraphNode = (CUgraphNode)&g->meta->refs[idx];
     return CUDA_SUCCESS;
@@ -8123,7 +9274,7 @@ static void gcl_fill_memcpy3d_from_aux(const gcl_graph_aux *a, void *out) {
         if (st == 1) c->srcHost = (const void *)(uintptr_t)a->src; else c->srcDevice = (CUdeviceptr)a->src;
         if (dt == 1) c->dstHost = (void *)(uintptr_t)a->dst; else c->dstDevice = (CUdeviceptr)a->dst;
         c->srcPitch = a->sp; c->dstPitch = a->dp; c->WidthInBytes = a->w; c->Height = a->h; c->Depth = 1;
-    } else if (a->kind == 1) { c->srcMemoryType = 2; c->srcDevice = (CUdeviceptr)a->src; c->dstMemoryType = 2; c->dstDevice = (CUdeviceptr)a->dst; }
+    } else if (a->kind == 1 || a->kind == 15) { c->srcMemoryType = 2; c->srcDevice = (CUdeviceptr)a->src; c->dstMemoryType = 2; c->dstDevice = (CUdeviceptr)a->dst; }
     else if (a->kind == 2) { c->srcMemoryType = 2; c->srcDevice = (CUdeviceptr)a->src; c->dstMemoryType = 1; c->dstHost = (void *)(uintptr_t)a->dst; }
     else if (a->kind == 3) { c->srcMemoryType = 1; c->srcHost = (const void *)(uintptr_t)a->src; c->dstMemoryType = 2; c->dstDevice = (CUdeviceptr)a->dst; }
 }
@@ -8163,7 +9314,8 @@ static CUresult gcl_apply_memcpy3d_to_aux(gcl_graph_aux *a, const void *pCopy, i
         a->uc = (uint8_t)((st & 0xFU) | ((dt & 0xFU) << 4));
         a->src = src; a->dst = dst;
         a->sp = (uint32_t)sp; a->dp = (uint32_t)dp; a->w = (uint32_t)c->WidthInBytes; a->h = (uint32_t)h;
-        if (snapshot_h2d && st == 1 && dt == 2 && a->src && a->len > 0 && a->len <= (64ULL * 1024ULL * 1024ULL)) {
+        if (snapshot_h2d && st == 1 && dt == 2 && a->src && a->len > 0 && a->len <= (64ULL * 1024ULL * 1024ULL) &&
+                !gcl_graph_pinned_src(a->src, a->sp, a->w, a->h, g_cur_dev)) {
             uint8_t *snap = (uint8_t *)malloc(a->len);
             if (!snap) return CUDA_ERROR_OUT_OF_MEMORY;
             for (uint32_t y = 0; y < a->h; y++) {
@@ -8177,7 +9329,8 @@ static CUresult gcl_apply_memcpy3d_to_aux(gcl_graph_aux *a, const void *pCopy, i
     else if (st == 2 && dt == 1) { a->kind = 2; a->src = src; a->dst = dst; }
     else {
         a->kind = 3; a->src = src; a->dst = dst;
-        if (snapshot_h2d && a->src && a->len > 0 && a->len <= (64ULL * 1024ULL * 1024ULL)) {
+        if (snapshot_h2d && a->src && a->len > 0 && a->len <= (64ULL * 1024ULL * 1024ULL) &&
+                !gcl_graph_pinned_src(a->src, a->len, a->len, 1, g_cur_dev)) {
             void *snap = malloc(a->len);
             if (!snap) return CUDA_ERROR_OUT_OF_MEMORY;
             memcpy(snap, (const void *)(uintptr_t)a->src, a->len);
@@ -8193,6 +9346,13 @@ DLLEXPORT CUresult cuGraphMemcpyNodeGetParams(CUgraphNode hNode, void *nodeParam
     if (ref->magic != GCL_GNODE_MAGIC || !ref->graph) return CUDA_ERROR_INVALID_VALUE;
     gcl_graph *g = (gcl_graph *)ref->graph;
     if (ref->idx >= g->count) return CUDA_ERROR_INVALID_VALUE;
+    if (g->aux[ref->idx].kind == 17) {
+        gcl_cuda_memcpy3d desc;
+        memcpy(&desc, (const void *)(uintptr_t)g->aux[ref->idx].src, sizeof(desc));
+        desc.reserved0 = desc.reserved1 = NULL;
+        memcpy(nodeParams, &desc, sizeof(desc));
+        return CUDA_SUCCESS;
+    }
     gcl_fill_memcpy3d_from_aux(&g->aux[ref->idx], nodeParams);
     return CUDA_SUCCESS;
 }
@@ -8202,6 +9362,7 @@ DLLEXPORT CUresult cuGraphMemcpyNodeSetParams(CUgraphNode hNode, const void *nod
     if (ref->magic != GCL_GNODE_MAGIC || !ref->graph) return CUDA_ERROR_INVALID_VALUE;
     gcl_graph *g = (gcl_graph *)ref->graph;
     if (ref->idx >= g->count) return CUDA_ERROR_INVALID_VALUE;
+    if (g->aux[ref->idx].kind == 15 || g->aux[ref->idx].kind == 17) return CUDA_ERROR_NOT_SUPPORTED;
     gcl_graph_aux tmp_a;
     CUresult ar = gcl_apply_memcpy3d_to_aux(&tmp_a, nodeParams, 1);
     if (ar != CUDA_SUCCESS) return ar;
@@ -8223,7 +9384,7 @@ DLLEXPORT CUresult cuGraphExecMemcpyNodeSetParams(CUgraphExec hGraphExec, CUgrap
     gcl_graph_aux tmp_a;
     CUresult ar = gcl_apply_memcpy3d_to_aux(&tmp_a, copyParams, 1);
     if (ar != CUDA_SUCCESS) return ar;
-    gcl_exec_invalidate_seg(ex, ref->idx);
+    if (gcl_exec_invalidate_seg(ex, ref->idx)) { gcl_aux_free_owned(&tmp_a); return CUDA_ERROR_UNKNOWN; }
     gcl_aux_free_owned(&ex->aux[ref->idx]);
     ex->aux[ref->idx] = tmp_a;
     return CUDA_SUCCESS;
@@ -8273,7 +9434,7 @@ DLLEXPORT CUresult cuGraphExecMemsetNodeSetParams(CUgraphExec hGraphExec, CUgrap
         uint8_t k = ex->aux[ref->idx].orig_kind ? ex->aux[ref->idx].orig_kind : ex->aux[ref->idx].kind;
         if (k != 4 && k != 7 && k != 8) return CUDA_ERROR_INVALID_VALUE;
     }
-    gcl_exec_invalidate_seg(ex, ref->idx);
+    if (gcl_exec_invalidate_seg(ex, ref->idx)) return CUDA_ERROR_UNKNOWN;
     const struct { CUdeviceptr dst; size_t pitch; unsigned int value; unsigned int elementSize; size_t width; size_t height; } *m = memsetParams;
     gcl_graph_aux *a = &ex->aux[ref->idx];
     gcl_aux_free_owned(a);
@@ -8363,7 +9524,8 @@ DLLEXPORT CUresult cuGraphEventWaitNodeSetEvent(CUgraphNode hNode, CUevent event
 DLLEXPORT CUresult cuGraphExecEventWaitNodeSetEvent(CUgraphExec hGraphExec, CUgraphNode hNode, CUevent event) { return cuGraphExecEventRecordNodeSetEvent(hGraphExec, hNode, event); }
 
 DLLEXPORT CUresult cuGraphAddMemAllocNode(CUgraphNode *phGraphNode, CUgraph hGraph, const CUgraphNode *deps, size_t ndeps, void *nodeParams) {
-    (void)deps; (void)ndeps;
+    CUresult edge_rc = gcl_check_parents((gcl_graph *)hGraph, deps, ndeps);
+    if (edge_rc != CUDA_SUCCESS) return edge_rc;
     if (!hGraph || !nodeParams) return CUDA_ERROR_INVALID_VALUE;
     /* CUDA_MEM_ALLOC_NODE_PARAMS: +0x00 poolProps(64B), +0x40 accessDescs, +0x48 accessDescCount, +0x50 bytesize, +0x58 dptr */
     uint8_t *p = (uint8_t *)nodeParams;
@@ -8380,6 +9542,7 @@ DLLEXPORT CUresult cuGraphAddMemAllocNode(CUgraphNode *phGraphNode, CUgraph hGra
     g->aux[idx].dst = (uint64_t)dptr;
     g->aux[idx].len = sz;
     g->node_seg_start[idx] = 0xFFFFFFFFU;
+    gcl_record_parents(g, idx, deps, ndeps);
     g->meta->refs[idx] = (gcl_gnode_ref){ GCL_GNODE_MAGIC, idx, g };
     if (phGraphNode) *phGraphNode = (CUgraphNode)&g->meta->refs[idx];
     return CUDA_SUCCESS;
@@ -8397,7 +9560,8 @@ DLLEXPORT CUresult cuGraphMemAllocNodeGetParams(CUgraphNode hNode, void *params_
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuGraphAddMemFreeNode(CUgraphNode *phGraphNode, CUgraph hGraph, const CUgraphNode *deps, size_t ndeps, CUdeviceptr dptr) {
-    (void)deps; (void)ndeps;
+    CUresult edge_rc = gcl_check_parents((gcl_graph *)hGraph, deps, ndeps);
+    if (edge_rc != CUDA_SUCCESS) return edge_rc;
     if (!hGraph) return CUDA_ERROR_INVALID_VALUE;
     gcl_graph *g = (gcl_graph *)hGraph;
     if (g->count >= GCL_MAX_GRAPH_NODES) return CUDA_ERROR_OUT_OF_MEMORY;
@@ -8406,6 +9570,7 @@ DLLEXPORT CUresult cuGraphAddMemFreeNode(CUgraphNode *phGraphNode, CUgraph hGrap
     g->aux[idx].kind = 13;
     g->aux[idx].dst = (uint64_t)dptr;
     g->node_seg_start[idx] = 0xFFFFFFFFU;
+    gcl_record_parents(g, idx, deps, ndeps);
     g->meta->refs[idx] = (gcl_gnode_ref){ GCL_GNODE_MAGIC, idx, g };
     if (phGraphNode) *phGraphNode = (CUgraphNode)&g->meta->refs[idx];
     return CUDA_SUCCESS;
@@ -8421,12 +9586,12 @@ DLLEXPORT CUresult cuGraphMemFreeNodeGetParams(CUgraphNode hNode, CUdeviceptr *d
 }
 DLLEXPORT CUresult cuGraphAddNode(CUgraphNode *phGraphNode, CUgraph hGraph, const CUgraphNode *deps, size_t ndeps, void *nodeParams) {
     if (!hGraph || !nodeParams) return CUDA_ERROR_INVALID_VALUE;
-    /* CUgraphNodeParams: +0x00 int type, +0x08..+0x18 reserved[3], +0x18 union payload */
+    /* CUgraphNodeParams: +0x00 int type, +0x04 reserved[3], +0x10 union payload */
     int type = *(const int *)nodeParams;
-    const uint8_t *u = (const uint8_t *)nodeParams + 0x18;
+    const uint8_t *u = (const uint8_t *)nodeParams + 0x10;
     if (type == 0) return cuGraphAddKernelNode_v2(phGraphNode, hGraph, deps, ndeps, u);
-    if (type == 1) return cuGraphAddMemcpyNode(phGraphNode, hGraph, deps, ndeps, u + 8, NULL);
-    if (type == 2) return cuGraphAddMemsetNode(phGraphNode, hGraph, deps, ndeps, u + 8, NULL);
+    if (type == 1) return cuGraphAddMemcpyNode(phGraphNode, hGraph, deps, ndeps, u + 16, NULL);
+    if (type == 2) return cuGraphAddMemsetNode(phGraphNode, hGraph, deps, ndeps, u, NULL);
     if (type == 3) return cuGraphAddHostNode(phGraphNode, hGraph, deps, ndeps, u);
     if (type == 4) return cuGraphAddChildGraphNode(phGraphNode, hGraph, deps, ndeps, *(const CUgraph *)u);
     if (type == 5) return cuGraphAddEmptyNode(phGraphNode, hGraph, deps, ndeps);
@@ -8434,41 +9599,43 @@ DLLEXPORT CUresult cuGraphAddNode(CUgraphNode *phGraphNode, CUgraph hGraph, cons
     if (type == 7) return cuGraphAddEventRecordNode(phGraphNode, hGraph, deps, ndeps, *(const CUevent *)u);
     if (type == 10) return cuGraphAddMemAllocNode(phGraphNode, hGraph, deps, ndeps, (void *)u);
     if (type == 11) return cuGraphAddMemFreeNode(phGraphNode, hGraph, deps, ndeps, *(const CUdeviceptr *)u);
-    return cuGraphAddEmptyNode(phGraphNode, hGraph, deps, ndeps);
+    return CUDA_ERROR_NOT_SUPPORTED;
 }
 DLLEXPORT CUresult cuGraphAddNode_v2(CUgraphNode *phGraphNode, CUgraph hGraph, const CUgraphNode *deps, const void *depData, size_t ndeps, void *nodeParams) {
-    (void)depData;
+    CUresult edge_rc = gcl_edge_data(depData, ndeps);
+    if (edge_rc != CUDA_SUCCESS) return edge_rc;
     return cuGraphAddNode(phGraphNode, hGraph, deps, ndeps, nodeParams);
 }
 DLLEXPORT CUresult cuGraphNodeSetParams(CUgraphNode hNode, void *nodeParams) {
     if (!hNode || !nodeParams) return CUDA_ERROR_INVALID_VALUE;
     int type = *(const int *)nodeParams;
-    const uint8_t *u = (const uint8_t *)nodeParams + 0x18;
+    const uint8_t *u = (const uint8_t *)nodeParams + 0x10;
     if (type == 0) return cuGraphKernelNodeSetParams_v2(hNode, u);
-    if (type == 1) return cuGraphMemcpyNodeSetParams(hNode, u + 8);
-    if (type == 2) return cuGraphMemsetNodeSetParams(hNode, u + 8);
+    if (type == 1) return cuGraphMemcpyNodeSetParams(hNode, u + 16);
+    if (type == 2) return cuGraphMemsetNodeSetParams(hNode, u);
     if (type == 3) return cuGraphHostNodeSetParams(hNode, u);
     if (type == 6) return cuGraphEventWaitNodeSetEvent(hNode, *(const CUevent *)u);
     if (type == 7) return cuGraphEventRecordNodeSetEvent(hNode, *(const CUevent *)u);
-    return CUDA_SUCCESS;
+    return CUDA_ERROR_NOT_SUPPORTED;
 }
 DLLEXPORT CUresult cuGraphExecNodeSetParams(CUgraphExec hGraphExec, CUgraphNode hNode, void *nodeParams) {
     if (!hGraphExec || !hNode || !nodeParams) return CUDA_ERROR_INVALID_VALUE;
     int type = *(const int *)nodeParams;
-    const uint8_t *u = (const uint8_t *)nodeParams + 0x18;
+    const uint8_t *u = (const uint8_t *)nodeParams + 0x10;
     if (type == 0) return cuGraphExecKernelNodeSetParams_v2(hGraphExec, hNode, u);
-    if (type == 1) return cuGraphExecMemcpyNodeSetParams(hGraphExec, hNode, u + 8, NULL);
-    if (type == 2) return cuGraphExecMemsetNodeSetParams(hGraphExec, hNode, u + 8, NULL);
+    if (type == 1) return cuGraphExecMemcpyNodeSetParams(hGraphExec, hNode, u + 16, NULL);
+    if (type == 2) return cuGraphExecMemsetNodeSetParams(hGraphExec, hNode, u, NULL);
     if (type == 3) return cuGraphExecHostNodeSetParams(hGraphExec, hNode, u);
     if (type == 4) return cuGraphExecChildGraphNodeSetParams(hGraphExec, hNode, *(const CUgraph *)u);
     if (type == 6) return cuGraphExecEventWaitNodeSetEvent(hGraphExec, hNode, *(const CUevent *)u);
     if (type == 7) return cuGraphExecEventRecordNodeSetEvent(hGraphExec, hNode, *(const CUevent *)u);
-    return CUDA_SUCCESS;
+    return CUDA_ERROR_NOT_SUPPORTED;
 }
 DLLEXPORT CUresult cuStreamBeginCaptureToGraph(CUstream hStream, CUgraph hGraph, const CUgraphNode *deps, const void *depData, size_t ndeps, int mode) {
     (void)deps; (void)depData; (void)ndeps; (void)mode;
     if (!hGraph) return CUDA_ERROR_INVALID_VALUE;
     if (g_capturing) return (CUresult)900 /* CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED */;
+    g_capture_id = InterlockedIncrement64(&g_capture_seq);
     g_capturing = 1;
     g_cap_ev_rec = 0; g_cap_ev_wait = 0; g_cap_nstreams = 0;
     for (int i = 0; i < 32; ++i) { g_cap_stream_last[i] = -1; g_cap_stream_xdep[i] = -1; }
@@ -8484,9 +9651,9 @@ DLLEXPORT CUresult cuStreamBeginCaptureToGraph(CUstream hStream, CUgraph hGraph,
 }
 DLLEXPORT CUresult cuStreamGetCaptureInfo_v3(CUstream hStream, int *captureStatus, unsigned long long *id_out, CUgraph *graph_out, const CUgraphNode **deps_out, const void **edgeData_out, size_t *ndeps_out) {
     (void)hStream;
-    if (captureStatus) *captureStatus = g_capturing ? 1 : 0;
-    if (id_out) *id_out = g_capturing ? 1ULL : 0ULL;
-    if (graph_out) *graph_out = g_capturing ? (CUgraph)g_cap_graph : NULL;
+    if (captureStatus) *captureStatus = gcl_is_capturing(hStream);
+    if (id_out) *id_out = gcl_is_capturing(hStream) ? g_capture_id : 0;
+    if (graph_out) *graph_out = gcl_is_capturing(hStream) ? (CUgraph)g_cap_graph : NULL;
     if (deps_out) *deps_out = NULL;
     if (edgeData_out) *edgeData_out = NULL;
     if (ndeps_out) *ndeps_out = 0;
@@ -8558,14 +9725,204 @@ DLLEXPORT CUresult cuMemcpyBatchAsync(CUdeviceptr *dsts, CUdeviceptr *srcs, size
     }
     return CUDA_SUCCESS;
 }
-DLLEXPORT CUresult cuMemcpy3DBatchAsync(size_t numOps, const void *opList, size_t *failIdx, unsigned long long flags, CUstream hStream) {
-    (void)opList; (void)failIdx; (void)flags; (void)hStream;
-    watch_va_init();
-    if (g_watch_va) { fprintf(stderr, "[WVA API] cuMemcpy3DBatchAsync numOps=%zu\n", numOps); fflush(stderr); }
+/* CUDA 12.8/13 pointer operands. The array arm occupies the same 32 bytes. */
+typedef struct {
+    uint32_t type, pad;
+    CUdeviceptr ptr;
+    size_t pitch, rows;
+    uint64_t location;
+} gcl_batch_operand;
+typedef struct {
+    gcl_batch_operand src, dst;
+    size_t width, height, depth;
+    uint32_t order, flags;
+} gcl_batch_op;
+static CUresult gcl_batch_operand_check(const gcl_batch_operand *a, const gcl_batch_op *op) {
+    if (a->type != 1) return CUDA_ERROR_NOT_SUPPORTED;
+    size_t pitch = a->pitch ? a->pitch : op->width;
+    size_t rows = a->rows ? a->rows : op->height;
+    if (!a->ptr || pitch < op->width || rows < op->height ||
+        pitch > SIZE_MAX / rows || pitch * rows > SIZE_MAX / op->depth)
+        return CUDA_ERROR_INVALID_VALUE;
+    size_t span = ((op->depth - 1) * rows + op->height - 1) * pitch + op->width;
+    if (a->ptr > UINT64_MAX - span) return CUDA_ERROR_INVALID_VALUE;
+    uint64_t off = 0;
+    gcl_drv_buf *buf = find_buf_cur_first(a->ptr, &off);
+    if (buf && (off > buf->len || span > buf->len - off)) return CUDA_ERROR_INVALID_VALUE;
     return CUDA_SUCCESS;
 }
-DLLEXPORT CUresult cuMemcpy3DPeer(const void *pCopy) { (void)pCopy; return CUDA_SUCCESS; }
-DLLEXPORT CUresult cuMemcpy3DPeerAsync(const void *pCopy, CUstream hStream) { (void)pCopy; (void)hStream; return CUDA_SUCCESS; }
+DLLEXPORT CUresult cuMemcpy3DBatchAsync(size_t numOps, const void *opList, size_t *failIdx, unsigned long long flags, CUstream hStream) {
+    if (!numOps || !opList || flags || numOps > SIZE_MAX / sizeof(gcl_batch_op)) return CUDA_ERROR_INVALID_VALUE;
+    const gcl_batch_op *ops = (const gcl_batch_op *)opList;
+    size_t i;
+    CUresult rc = CUDA_SUCCESS;
+    for (i = 0; i < numOps; ++i) {
+        const gcl_batch_op *op = &ops[i];
+        if (!op->width || !op->height || !op->depth || op->order < 1 || op->order > 3) {
+            rc = CUDA_ERROR_INVALID_VALUE; goto fail;
+        }
+        if (op->flags) { rc = CUDA_ERROR_NOT_SUPPORTED; goto fail; }
+        rc = gcl_batch_operand_check(&op->src, op);
+        if (rc != CUDA_SUCCESS) goto fail;
+        rc = gcl_batch_operand_check(&op->dst, op);
+        if (rc != CUDA_SUCCESS) goto fail;
+    }
+    for (i = 0; i < numOps; ++i) {
+        const gcl_batch_op *op = &ops[i];
+        gcl_cuda_memcpy3d m = {0};
+        m.srcMemoryType = m.dstMemoryType = 4;
+        m.srcDevice = op->src.ptr; m.dstDevice = op->dst.ptr;
+        m.srcPitch = op->src.pitch; m.srcHeight = op->src.rows;
+        m.dstPitch = op->dst.pitch; m.dstHeight = op->dst.rows;
+        m.WidthInBytes = op->width; m.Height = op->height; m.Depth = op->depth;
+        rc = cuMemcpy3DAsync_v2(&m, hStream);
+        if (rc != CUDA_SUCCESS) goto fail;
+    }
+    return CUDA_SUCCESS;
+fail:
+    if (failIdx) *failIdx = i;
+    return rc;
+}
+DLLEXPORT CUresult cuMemcpy3DBatchAsync_v2(size_t n, const void *ops, unsigned long long flags, CUstream stream) {
+    return cuMemcpy3DBatchAsync(n, ops, NULL, flags, stream);
+}
+/* Pack pitched rows via two CE 2D transfers per tile. Both device mappings refer to the
+ * same pinned storage. Never include a padding byte in either transfer. */
+static CUresult gcl_peer_rows(int src, int dst, CUdeviceptr from, CUdeviceptr to,
+                              size_t sp, size_t dp, size_t ss, size_t ds,
+                              size_t lines, size_t depth, size_t bytes, int *used) {
+    *used = 0;
+    if (src == dst || bytes > GCL_P2P_CHUNK / 2 || (lines == 1 && depth == 1))
+        return CUDA_SUCCESS;
+    CUresult rc = flush_dev_batch(src);
+    if (rc == CUDA_SUCCESS) rc = flush_dev_batch(dst);
+    if (rc == CUDA_SUCCESS && g_devs[src].hw_pending) rc = sync_dev_hw(src);
+    if (rc == CUDA_SUCCESS && g_devs[dst].hw_pending) rc = sync_dev_hw(dst);
+    if (rc != CUDA_SUCCESS) return rc;
+    if (gcl_p2p_ensure() != 0) return CUDA_ERROR_OUT_OF_MEMORY;
+    uint64_t su = find_uva_va(g_p2p_stg[0], GCL_P2P_CHUNK, src);
+    uint64_t du = find_uva_va(g_p2p_stg[0], GCL_P2P_CHUNK, dst);
+    if (!su || !du) return CUDA_SUCCESS;
+    /* Dense planes with gaps between slices become one 2D transfer.
+     * Also flatten slices when both pitches continue across boundaries. */
+    if (lines == 1) {
+        lines = depth; depth = 1;
+        sp = ss; dp = ds;
+    } else if (sp * lines == ss && dp * lines == ds) {
+        lines *= depth; depth = 1;
+    }
+    if (sp > INT32_MAX || dp > INT32_MAX) return CUDA_SUCCESS;
+    *used = 1;
+    size_t limit = GCL_P2P_CHUNK / bytes;
+    if (limit > 65535U) limit = 65535U;
+    for (size_t z = 0; z < depth; ++z) {
+        for (size_t y = 0; y < lines; ) {
+            size_t n = lines - y;
+            if (n > limit) n = limit;
+            struct { uint64_t src, dst; uint32_t sp, dp, width, height; }
+                read2d = {from + z * ss + y * sp, su, (uint32_t)sp, (uint32_t)bytes,
+                          (uint32_t)bytes, (uint32_t)n},
+                write2d = {du, to + z * ds + y * dp, (uint32_t)bytes, (uint32_t)dp,
+                           (uint32_t)bytes, (uint32_t)n};
+            GCL6_VRAM_XFER rd = {GCL6_MAGIC, 0, 10U, 0, sizeof(read2d), (uintptr_t)&read2d, 0};
+            GCL6_VRAM_XFER wr = {GCL6_MAGIC, 0, 10U, 0, sizeof(write2d), (uintptr_t)&write2d, 0};
+            if (!gcl_p2p_dev_ioctl(src, g_devs[src].h, &rd) || rd.rep != sizeof(read2d) ||
+                !gcl_p2p_dev_ioctl(dst, g_devs[dst].h, &wr) || wr.rep != sizeof(write2d))
+                return CUDA_ERROR_UNKNOWN;
+            gcl_peer_stat(1, src, dst, n * bytes);
+            y += n;
+        }
+    }
+    return CUDA_SUCCESS;
+}
+
+/* CUDA_MEMCPY3D_PEER has the CUDA_MEMCPY3D layout with the context
+ * handles in the two reserved pointer slots. Check both volumes before
+ * issuing any transfer, including on replay after allocation changes. */
+static int gcl_peer_volume(CUdeviceptr base, int dev, size_t x, size_t y, size_t z,
+                           size_t pitch, size_t rows, size_t w, size_t h, size_t depth,
+                           CUdeviceptr *first, size_t *stride) {
+    if (pitch < w || x > pitch - w || y > SIZE_MAX - h) return 0;
+    if (!rows && depth == 1 && !z) rows = y + h;
+    if (rows < y + h || rows > SIZE_MAX / pitch) return 0;
+    *stride = pitch * rows;
+    uint64_t off = 0;
+    gcl_drv_buf *buf = find_buf_dev(base, dev, &off);
+    if (!buf || off >= buf->len) return 0;
+    size_t available = buf->len - off;
+    /* The in-slice end is bounded by the validated pitch * rows. */
+    size_t end = (y + h - 1) * pitch + x + w;
+    if (available < end || available - 1 > UINT64_MAX - base) return 0;
+    size_t last = (available - end) / *stride;
+    if (z > last || depth - 1 > last - z) return 0;
+    *first = base + z * *stride + y * pitch + x;
+    return 1;
+}
+
+static CUresult gcl_peer3d(const void *p, CUstream stream, int capture) {
+    if (!p) return CUDA_ERROR_INVALID_VALUE;
+    gcl_cuda_memcpy3d desc;
+    memcpy(&desc, p, sizeof(desc));
+    const gcl_cuda_memcpy3d *c = &desc;
+    size_t w = c->WidthInBytes, h = c->Height, depth = c->Depth;
+    if (!w || !h || !depth) return CUDA_SUCCESS;
+    if (c->srcLOD || c->dstLOD) return CUDA_ERROR_INVALID_VALUE;
+    if (c->srcMemoryType != 2 || c->dstMemoryType != 2) return CUDA_ERROR_NOT_SUPPORTED;
+    int src = gcl_context_ordinal((CUcontext)c->reserved0);
+    int dst = gcl_context_ordinal((CUcontext)c->reserved1);
+    if (src < 0 || dst < 0) return CUDA_ERROR_INVALID_CONTEXT;
+    CUdeviceptr from, to;
+    size_t ss, ds;
+    if (!gcl_peer_volume(c->srcDevice, src, c->srcXInBytes, c->srcY, c->srcZ,
+                         c->srcPitch, c->srcHeight, w, h, depth, &from, &ss) ||
+        !gcl_peer_volume(c->dstDevice, dst, c->dstXInBytes, c->dstY, c->dstZ,
+                         c->dstPitch, c->dstHeight, w, h, depth, &to, &ds))
+        return CUDA_ERROR_INVALID_VALUE;
+    if (capture) {
+        if (!g_cap_graph || g_cap_graph->count >= GCL_MAX_GRAPH_NODES)
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        /* One graph node even when the volume has thousands of rows.
+         * The descriptor is owned, the device data is read at launch. */
+        void *copy = malloc(sizeof(desc));
+        if (!copy) return CUDA_ERROR_OUT_OF_MEMORY;
+        memcpy(copy, c, sizeof(desc));
+        uint32_t idx = g_cap_graph->count;
+        gcl_capture_push_aux(17, 0, 0, (uintptr_t)copy, sizeof(desc), g_cap_graph->dev, stream);
+        g_cap_graph->aux[idx].flags |= GCL_AUX_FLAG_OWNED_SRC;
+        return CUDA_SUCCESS;
+    }
+    /* Coalesce only when neither side includes padding in the copy. */
+    size_t lines = h, bytes = w;
+    if (c->srcPitch == w && c->dstPitch == w) {
+        lines = 1;
+        bytes = h * w;
+        if (ss == bytes && ds == bytes)
+            return gcl_memcpy_peer_devs(to, dst, from, src, bytes * depth);
+    }
+    if (src != dst) {
+        int used;
+        AcquireSRWLockExclusive(&gcl_peer_transfer);
+        CUresult rc = gcl_peer_rows(src, dst, from, to, c->srcPitch, c->dstPitch,
+                                    ss, ds, lines, depth, bytes, &used);
+        ReleaseSRWLockExclusive(&gcl_peer_transfer);
+        if (used || rc != CUDA_SUCCESS) return rc;
+    }
+    for (size_t z = 0; z < depth; ++z) {
+        for (size_t y = 0; y < lines; ++y) {
+            CUresult r = gcl_memcpy_peer_devs(to + z * ds + y * c->dstPitch, dst,
+                                              from + z * ss + y * c->srcPitch, src, bytes);
+            if (r != CUDA_SUCCESS) return r;
+        }
+    }
+    return CUDA_SUCCESS;
+}
+
+DLLEXPORT CUresult cuMemcpy3DPeer(const void *pCopy) {
+    return gcl_peer3d(pCopy, NULL, 0);
+}
+DLLEXPORT CUresult cuMemcpy3DPeerAsync(const void *pCopy, CUstream hStream) {
+    return gcl_peer3d(pCopy, hStream, gcl_is_capturing(hStream));
+}
 DLLEXPORT CUresult cuEventElapsedTime_v2(float *pMilliseconds, CUevent hStart, CUevent hEnd) { return cuEventElapsedTime(pMilliseconds, hStart, hEnd); }
 DLLEXPORT CUresult cuMemAllocPitch_v2(CUdeviceptr *dptr, size_t *pPitch, size_t WidthInBytes, size_t Height, unsigned int ElementSizeBytes) {
     return cuMemAllocPitch(dptr, pPitch, WidthInBytes, Height, ElementSizeBytes);
@@ -9049,10 +10406,11 @@ DLLEXPORT CUresult cuIpcCloseMemHandle(CUdeviceptr dptr) {
 DLLEXPORT CUresult cuIpcGetEventHandle(void *pHandle, CUevent event) {
     if (!pHandle || !event) return CUDA_ERROR_INVALID_VALUE;
     gcl_drv_event *ev = (gcl_drv_event *)event;
+    if (!(ev->flags & 4U)) return CUDA_ERROR_INVALID_HANDLE;
     if (!ev->ipc_ev) {
         LONG seq = InterlockedIncrement(&g_ipc_ev_seq);
         snprintf(ev->ipc_name, sizeof(ev->ipc_name), "Local\\GclIpcEv_%lu_%ld", (unsigned long)GetCurrentProcessId(), (long)seq);
-        ev->ipc_ev = CreateEventA(NULL, TRUE, ev->recorded ? TRUE : FALSE, ev->ipc_name);
+        ev->ipc_ev = CreateEventA(NULL, TRUE, TRUE, ev->ipc_name);
         if (!ev->ipc_ev) return CUDA_ERROR_OUT_OF_MEMORY;
     }
     gcl_ipc_ev_wire w;
@@ -9442,6 +10800,7 @@ static const struct gcl_sym g_syms[] = {
     { "cuMemRangeGetAttribute", (void *)cuMemRangeGetAttribute },
     { "cuMemRangeGetAttributes", (void *)cuMemRangeGetAttributes },
     { "cuMemcpyBatchAsync", (void *)cuMemcpyBatchAsync },
+    { "cuMemcpy3DBatchAsync_v2", (void *)cuMemcpy3DBatchAsync_v2 },
     { "cuMemcpy3DBatchAsync", (void *)cuMemcpy3DBatchAsync },
     { "cuMemcpy3DPeer", (void *)cuMemcpy3DPeer },
     { "cuMemcpy3DPeerAsync", (void *)cuMemcpy3DPeerAsync },
@@ -9490,6 +10849,27 @@ static const struct gcl_sym g_syms[] = {
 DLLEXPORT CUresult cuGetProcAddress(const char *symbol, void **pfn, int cudaVersion, uint64_t flags) {
     (void)flags;
     if (!symbol || !pfn) return CUDA_ERROR_INVALID_VALUE;
+    /* cudaTypedefs.h: CUDA 12.3 adds the edge-data parameter. */
+    if (cudaVersion >= 12030) {
+        if (!strcmp(symbol, "cuGraphAddNode")) { *pfn = (void *)cuGraphAddNode_v2; return CUDA_SUCCESS; }
+        if (!strcmp(symbol, "cuGraphAddDependencies")) { *pfn = (void *)cuGraphAddDependencies_v2; return CUDA_SUCCESS; }
+        if (!strcmp(symbol, "cuGraphRemoveDependencies")) { *pfn = (void *)cuGraphRemoveDependencies_v2; return CUDA_SUCCESS; }
+        if (!strcmp(symbol, "cuGraphGetEdges")) { *pfn = (void *)cuGraphGetEdges_v2; return CUDA_SUCCESS; }
+        if (!strcmp(symbol, "cuGraphNodeGetDependencies")) { *pfn = (void *)cuGraphNodeGetDependencies_v2; return CUDA_SUCCESS; }
+        if (!strcmp(symbol, "cuGraphNodeGetDependentNodes")) { *pfn = (void *)cuGraphNodeGetDependentNodes_v2; return CUDA_SUCCESS; }
+    }
+    if (cudaVersion >= 11030 && (!strcmp(symbol, "cuStreamGetCaptureInfo") || !strcmp(symbol, "cuStreamGetCaptureInfo_ptsz"))) {
+        *pfn = cudaVersion >= 12030 ? (void *)cuStreamGetCaptureInfo_v3 : (void *)cuStreamGetCaptureInfo_v2;
+        return CUDA_SUCCESS;
+    }
+    if (cudaVersion >= 13000 && (!strcmp(symbol, "cuMemcpy3DBatchAsync") || !strcmp(symbol, "cuMemcpy3DBatchAsync_ptsz"))) {
+        *pfn = (void *)cuMemcpy3DBatchAsync_v2;
+        return CUDA_SUCCESS;
+    }
+    if (cudaVersion >= 12000 && strcmp(symbol, "cuGraphExecUpdate") == 0) {
+        *pfn = (void *)cuGraphExecUpdate_v2;
+        return CUDA_SUCCESS;
+    }
     if (cudaVersion >= 12050 && strcmp(symbol, "cuStreamGetCtx") == 0) {
         *pfn = (void *)cuStreamGetCtx_v2;
         return CUDA_SUCCESS;

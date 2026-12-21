@@ -47,6 +47,12 @@
  *   PT[1..8]           : Cached sysmem staging buffer (16 MiB, always mapped for GPU copy DMA)
  *   PT[9..253]         : Dynamic user VRAM pages (490 MiB in PDE1[2]; expanded in Cycle 10)
  */
+#ifndef GCL_VA_PARTITIONS
+#define GCL_VA_PARTITIONS 1
+#endif
+#if GCL_VA_PARTITIONS < 1 || GCL_VA_PARTITIONS > 10
+#error Invalid GCL_VA_PARTITIONS
+#endif
 #define GCL_MAX_USER_PTS 254U
 #define GCL_BATCH_SLOTS 64U
 #define GCL_CB_SLOT_PAGES 2U
@@ -83,10 +89,13 @@
 #define GCL_CODE_ARENA_CHUNK_BYTES (2U * 1024U * 1024U) /* 2 MiB per chunk = 32 MiB total */
 #define GCL_CODE_ARENA_VA_BASE (GCL_CTRL_EXT_VA_BASE + 0x600000ULL) /* PDE0[3..18] */
 #define GCL_CODE_ARENA_STAGE_VA (GCL_CTRL_EXT_VA_BASE + 0x2600000ULL) /* PDE0[19] sysmem staging -> VRAM copy */
-#define GCL_GRAPH_ARENA_CHUNKS 32U
-#define GCL_GRAPH_ARENA_BYTES (GCL_GRAPH_ARENA_CHUNKS * 2U * 1024U * 1024U) /* 64 MiB VRAM prebuilt QMD+CB0 */
-#define GCL_GRAPH_ARENA_VA_BASE (GCL_CTRL_EXT_VA_BASE + 0x2800000ULL) /* PDE0[20..51] */
-#define GCL_MAX_GRAPHS 1024U
+#define GCL_GRAPH_ARENA_CHUNKS 64U
+#if (20U + GCL_GRAPH_ARENA_CHUNKS) > (GCL_PG / 16U)
+#error Graph arena exceeds CtrlExtPde0
+#endif
+#define GCL_GRAPH_ARENA_BYTES (GCL_GRAPH_ARENA_CHUNKS * 2U * 1024U * 1024U) /* 128 MiB VRAM prebuilt QMD+CB0 */
+#define GCL_GRAPH_ARENA_VA_BASE (GCL_CTRL_EXT_VA_BASE + 0x2800000ULL) /* PDE0[20..83] */
+#define GCL_MAX_GRAPHS 16384U
 #define GCL_MAX_VA_SPANS 8192U
 #define GCL_MAX_VRAM_SPANS 8192U
 
@@ -162,6 +171,7 @@ typedef struct _GCL_HW_CTX {
     ULONGLONG Bar1Pa;
     ULONGLONG Bar3Pa;
     ULONG PciBdf;
+    ULONG VaOrdinal;
     UINT32 BoardId;       /* ((DeviceId << 16) | VendorId) read from PCI config */
     ULONGLONG VramBytes;  /* Detected VRAM size from GPU bounds register */
 
@@ -235,7 +245,9 @@ typedef struct _GCL_HW_CTX {
     BOOLEAN CopyCodeReady;
     GCL_DMA_BUF GraphArenaPts[GCL_GRAPH_ARENA_CHUNKS];
     ULONGLONG GraphArenaVidPa;
-    ULONG GraphArenaOff;
+    ULONG GraphArenaUsed;
+    ULONG GraphArenaHint;
+    ULONG GraphArenaBits[GCL_GRAPH_ARENA_BYTES / 256U / 32U];
     GCL_PREBUILT_GRAPH Graphs[GCL_MAX_GRAPHS];
     ULONG CodeArenaChunk;
     ULONG CodeArenaOff;
@@ -569,7 +581,7 @@ NTSTATUS GclHwGraphUpdate(
     _In_reads_(Count) const GCL6_LAUNCH_EX *Items,
     _In_reads_(Count) const GCL_BATCH_META *Metas,
     _In_ ULONG Count);
-VOID GclHwGraphDestroy(
+NTSTATUS GclHwGraphDestroy(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONG Handle);
 NTSTATUS GclHwSubmitBatchMeta(

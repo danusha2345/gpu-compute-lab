@@ -20,6 +20,7 @@ EXPORTS
     nvmlSystemGetProcessName
     nvmlDeviceGetName
     nvmlDeviceGetUUID
+    nvmlDeviceGetHandleByUUID
     nvmlDeviceGetPciInfo_v3
     nvmlDeviceGetCudaComputeCapability
     nvmlDeviceGetTemperature

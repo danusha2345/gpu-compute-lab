@@ -16,3 +16,10 @@ EXPORTS
     cuvidCtxLockDestroy
     cuvidCtxLock
     cuvidCtxUnlock
+    cuvidCreateVideoSource
+    cuvidCreateVideoSourceW
+    cuvidDestroyVideoSource
+    cuvidSetVideoSourceState
+    cuvidGetVideoSourceState
+    cuvidGetSourceVideoFormat
+    cuvidGetSourceAudioFormat

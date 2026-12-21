@@ -1,5 +1,14 @@
 # GPU Compute Lab
 
+## Архитектура и язык разработки (Rust-first)
+
+**Драйвер `gpu-compute-lab` пишется на Rust.**
+
+- **Ядро (kernel-mode):** `no_std`-ядро в `kernel/` (компилируется через `rustc` в `gcl_policy.obj` для Windows KMDF и в объектный файл для Linux).
+- **User-mode и вспомогательные крейты:** Rust-модули в `src/`, `compat/`, `win/gcl_nvml_rs` (динамический NVML, телеметрия, лимиты, частоты, вентиляторы, напряжение, мост Rigel) и `win/gcl_cuda_rs` (условные графы и состояние CUDA-рантайма), линкуемые как `staticlib`/`rlib`.
+- **Граница C:** C используется только как тонкая FFI-прослойка к Windows KMDF/WDF API (`win/gcl_kmdf/driver.c`, `policy_shim.c`), минимальные DLL-обёртки и существующие legacy-файлы (`gcl_hw.c`, `gcl_nvcuda.c`, `gcl_nvml.c`), которые поэтапно переносятся на Rust.
+- **Универсальность:** ноль хардкодов под RTX 3090 / GA102 — возможности и лимиты определяются динамически для любых архитектур (Turing/Ampere/Ada/Hopper/Blackwell, `4..80+ GiB` VRAM). Подробнее см. [AGENTS.md](AGENTS.md) и [win/gcl_kmdf/README.md](win/gcl_kmdf/README.md).
+
 **[Сброс трансляций GR перед первым PUT](docs/native-gr-invalidate.md).** 18 запусков на двух GA102, 55 338 команд без повторения ошибки IOMMU. [IRQ](docs/native-gr-irq.md) и [постоянные очереди](docs/native-persistent.md) проверены в гостевой Linux на виртуальных устройствах.
 
 **[Ожидание GR и цепочки до 4 096 команд](docs/native-gr-wait.md).** Гибридное ожидание сократило затраты CPU на 33–34% на двух GA102. Из 25 запусков итоговой сборки один остановился в первой группе с ошибкой IOMMU. Автовосстановление и повтор прошли успешно.

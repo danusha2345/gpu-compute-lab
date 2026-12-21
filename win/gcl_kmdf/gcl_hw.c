@@ -5380,7 +5380,7 @@ NTSTATUS GclHwRmControl(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG Cmd, _Inout_updates_b
     if (ParamBytes > 0U) RtlCopyMemory(Hw->RmReqBuf + 24U, Params, ParamBytes);
     KeMemoryBarrier();
     KeSetEvent(&Hw->WorkEvent, IO_NO_INCREMENT, FALSE);
-    to.QuadPart = -50000000LL; /* 5s timeout */
+    to.QuadPart = -70000000LL; /* 7s wait > 4s kernel RM deadline */
     wst = KeWaitForSingleObject(&Hw->RmDoneEvent, Executive, KernelMode, FALSE, &to);
     if (wst != STATUS_SUCCESS) {
         if (InterlockedCompareExchange(&Hw->RmPending, 0, 1) == 1) {
@@ -5389,9 +5389,9 @@ NTSTATUS GclHwRmControl(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG Cmd, _Inout_updates_b
         wst = KeWaitForSingleObject(&Hw->RmDoneEvent, Executive, KernelMode, FALSE, &to);
         if (wst != STATUS_SUCCESS) return STATUS_IO_TIMEOUT;
     }
-    if (Hw->RmRc != 0) return (Hw->RmRc == -110) ? STATUS_IO_TIMEOUT : STATUS_UNSUCCESSFUL;
     if (OutNvStatus) *OutNvStatus = Hw->RmNvStatus;
     if (OutLen) *OutLen = Hw->RmOutLen;
+    if (Hw->RmRc != 0) return (Hw->RmRc == -110) ? STATUS_IO_TIMEOUT : STATUS_UNSUCCESSFUL;
     if (ParamBytes > 0U && Hw->RmOutLen > 0U) {
         ULONG cp = (Hw->RmOutLen < ParamBytes) ? Hw->RmOutLen : ParamBytes;
         RtlCopyMemory(Params, Hw->RmReqBuf + 24U, cp);

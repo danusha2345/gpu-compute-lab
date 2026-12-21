@@ -26,7 +26,7 @@ type Report = [u32; 24];
 type Ranges = [[u64; 2]; info::MAX_REGIONS];
 // Four CPU-only pages beyond the RPC frame/session/region export keep
 // original VRAM bytes live even during nested ALLOC and FREE calls.
-const WORK: usize = PAGE * 30;
+const WORK: usize = PAGE * 22;
 const LAST_TX: usize = 61;
 const _: () = assert!(SLOTS > LAST_TX + 1);
 const REQUEST_BYTES: usize = 24 + 3212; // RM header + FIFO device table
@@ -34,7 +34,7 @@ const UNLOAD: u32 = 47;
 const STALE: i32 = -116;
 const INVALID: i32 = -22;
 const _: () = assert!(
-    packet::MAX_WIRE == PAGE * 24
+    packet::MAX_WIRE == PAGE * 16
         && size_of::<Session>() + REQUEST_BYTES <= PAGE
         && align_of::<Session>() <= 8
         && size_of::<Ranges>() <= PAGE
@@ -240,7 +240,7 @@ impl<P: Port> Transport for Bus<'_, P> {
             let (seq, function, len, start_head, page_idx, total_pages) = self.request.take().ok_or(BAD)?;
             let phase_ok = matches!(
                 (self.report[0], function),
-                (4, info::GET) | (6, UNLOAD) | (10 | 11, 10 | 76 | 103)
+                (4, info::GET) | (6, UNLOAD) | (10 | 11, 10 | 71 | 76 | 103)
             );
             let hdr_ok = if page_idx == 0 {
                 u32::from_le_bytes(words[9]) == seq
@@ -705,9 +705,9 @@ unsafe fn invoke<P: Port>(
             &mut *out,
             &mut *local,
             core::slice::from_raw_parts_mut(work, packet::MAX_WIRE),
-            core::slice::from_raw_parts_mut(work.add(25 * PAGE - REQUEST_BYTES), REQUEST_BYTES),
-            &mut *work.add(25 * PAGE).cast::<Ranges>(),
-            core::slice::from_raw_parts_mut(work.add(26 * PAGE), 4 * PAGE),
+            core::slice::from_raw_parts_mut(work.add(17 * PAGE - REQUEST_BYTES), REQUEST_BYTES),
+            &mut *work.add(17 * PAGE).cast::<Ranges>(),
+            core::slice::from_raw_parts_mut(work.add(18 * PAGE), 4 * PAGE),
         )
     };
     report.fill(0);

@@ -1,0 +1,21 @@
+[package]
+name = "gcl_nvml_rs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "gcl_nvml_rs"
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = []
+std = []
+
+[[example]]
+name = "rm_probe"
+required-features = ["std"]
+
+[[example]]
+name = "nvml_verify"
+required-features = ["std"]

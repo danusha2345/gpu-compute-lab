@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [workspace]
-members = ["compat"]
+members = ["compat", "win/gcl_nvml_rs"]
 default-members = ["."]
 resolver = "3"
 

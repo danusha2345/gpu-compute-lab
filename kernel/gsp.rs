@@ -128,7 +128,11 @@ impl<const HOST: bool> Endpoint<HOST> {
             }
             if io.firmware() {
                 let rpc_seq = self.tx_seq.checked_sub(2).ok_or(BAD)?;
-                packet::encode_rpc(out, function, self.tx_seq, rpc_seq, data)
+                if function == packet::CONTINUATION {
+                    packet::encode_continuation(out, self.tx_seq, rpc_seq, data)
+                } else {
+                    packet::encode_rpc(out, function, self.tx_seq, rpc_seq, data)
+                }
             } else {
                 packet::encode(out, function, self.tx_seq, data)
             }
@@ -198,10 +202,10 @@ impl<const HOST: bool> Endpoint<HOST> {
         let Some(p) = packet::decode_for(out, firmware) else {
             return self.stop(BAD);
         };
-        if firmware && matches!(p.function, 10 | 76 | 103) {
+        if firmware && matches!(p.function, 10 | 71 | 76 | 103) {
             // An omitted inner sequence never waives outer MQ integrity.
             let inner = packet::rpc_sequence(out).ok_or(BAD)?;
-            if self.tx_seq < 4 || !(inner == 0 || Some(inner) == self.tx_seq.checked_sub(3)) {
+            if self.tx_seq < 4 || !(inner == 0 || inner <= self.tx_seq.wrapping_sub(3)) {
                 return self.stop(BAD);
             }
         }
@@ -340,6 +344,34 @@ impl Session {
         }
     }
 
+    #[cfg(any(test, gcl_hardware))]
+    pub(crate) fn call_no_wait(
+        &mut self,
+        io: &mut impl Transport,
+        scratch: &mut [u8],
+        function: u32,
+        payload: &[u8],
+        now: u64,
+        deadline: u64,
+    ) -> Result<()> {
+        self.check_owner(io)?;
+        if let Some(code) = self.host.fault {
+            return Err(code);
+        }
+        if !self.ready || self.pending.is_some() {
+            return Err(-16);
+        }
+        if now >= deadline {
+            return Err(TIMEOUT);
+        }
+        self.host.send(io, scratch, function, REQUEST_RESULT, payload)
+    }
+
+    #[cfg(any(test, gcl_hardware))]
+    pub(crate) fn expect_reply(&mut self, function: u32, deadline: u64) {
+        self.pending = Some((function, deadline));
+    }
+
     pub(crate) fn call(
         &mut self,
         io: &mut impl Transport,
@@ -418,7 +450,7 @@ impl Session {
                     }
                     return Err(BAD);
                 }
-            } else if firmware && matches!(function, 10 | 76 | 103) {
+            } else if firmware && matches!(function, 10 | 71 | 76 | 103) {
                 // VM validates the typed RM result and owns reverse release.
             } else if firmware && (function != 47 || p.result != 0 || !unload_ack(p.payload)) {
                 return Err(BAD);

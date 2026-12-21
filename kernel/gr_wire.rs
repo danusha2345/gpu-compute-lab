@@ -496,9 +496,13 @@ impl<P: Port> Bus<'_, P> {
         buf_ptr: *mut u8,
         param_len: usize,
     ) -> (i32, u32, u32) {
-        let max_params = super::super::packet::MAX_PAYLOAD.saturating_sub(24);
-        if buf_ptr.is_null() || param_len > max_params {
+        use super::super::{READ, WRITE, Transport};
+        const MAX_RM_PARAMS: usize = 90_112;
+        if buf_ptr.is_null() || param_len > MAX_RM_PARAMS {
             return (-22, 0, 0);
+        }
+        if s.pending.is_none() && s.host.fault.is_none() {
+            s.drain_events(self, wire, |_, _, _| {});
         }
         if s.pending.is_some() || s.host.fault.is_some() {
             return (-16, 0, 0);
@@ -517,10 +521,13 @@ impl<P: Port> Bus<'_, P> {
             param_len as u32,
             0,
         ];
-        for (dst, w) in req[..24].as_chunks_mut::<4>().0.iter_mut().zip(hdr) {
+        let Some(req_hdr) = req.get_mut(..24) else {
+            return (-22, 0, 0);
+        };
+        for (dst, w) in req_hdr.as_chunks_mut::<4>().0.iter_mut().zip(hdr) {
             *dst = w.to_le_bytes();
         }
-        let end = match self.deadline(5_000_000) {
+        let end = match self.deadline(4_000_000) {
             Ok(t) => t,
             Err(e) => return (e, 0, 0),
         };
@@ -528,40 +535,124 @@ impl<P: Port> Bus<'_, P> {
             Ok(t) => t,
             Err(e) => return (e, 0, 0),
         };
-        let seq = s.host.tx_seq;
-        let tp = (super::super::packet::HEADER + total).div_ceil(PAGE);
+        use super::super::packet;
         self.report[0] = 11;
-        self.request = Some((seq, 76, total, s.host.head, 0, tp));
-        if let Err(e) = s.call(self, wire, 76, req, now, end) {
-            self.request = None;
-            return (e, 0, 0);
+        let max_chunk = packet::MAX_SINGLE_PAYLOAD;
+        if total <= max_chunk {
+            let seq = s.host.tx_seq;
+            let tp = (packet::HEADER + total).div_ceil(PAGE);
+            self.request = Some((seq, 76, total, s.host.head, 0, tp));
+            if let Err(e) = s.call(self, wire, 76, req, now, end) {
+                self.request = None;
+                return (e, 0, 0);
+            }
+        } else {
+            // Split oversized RPC per Nouveau r535_gsp_rpc_push:
+            // frame 0 carries func=76, subsequent frames carry CONTINUATION_RECORD (71).
+            let mut sent = 0usize;
+            while sent < total {
+                let is_first = sent == 0;
+                let func = if is_first { 76u32 } else { packet::CONTINUATION };
+                let chunk = (total - sent).min(max_chunk);
+                let now = match self.check(end) {
+                    Ok(t) => t,
+                    Err(e) => return (e, 0, 0),
+                };
+                if !startup::geometry(self, CMD) || !startup::geometry(self, MSG) {
+                    return (BAD, 0, 0);
+                }
+                let seq = s.host.tx_seq;
+                let tp = (packet::HEADER + chunk).div_ceil(PAGE);
+                self.request = Some((seq, func, chunk, s.host.head, 0, tp));
+                let Some(part) = req.get(sent..sent + chunk) else {
+                    self.request = None;
+                    return (BAD, self.report[17], 0);
+                };
+                match s.call_no_wait(self, wire, func, part, now, end) {
+                    Ok(()) => { sent += chunk; }
+                    Err(AGAIN) => {
+                        self.request = None;
+                        self.port.wait(25);
+                    }
+                    Err(e) => {
+                        self.request = None;
+                        let dq = (self.load(CMD + READ) & 0xFF)
+                            | ((self.load(CMD + WRITE) & 0xFF) << 8)
+                            | ((self.load(MSG + READ) & 0xFF) << 16)
+                            | ((self.load(MSG + WRITE) & 0xFF) << 24);
+                        return (e, self.report[17], dq);
+                    }
+                }
+            }
+            s.expect_reply(76, end);
         }
+        let mut nv_st = 0u32;
+        let mut copied = 0usize;
+        let mut waiting_fn = 76u32;
         loop {
             let now = match self.check(end) {
                 Ok(t) => t,
-                Err(e) => return (e, 0, 0),
+                Err(e) => {
+                    let dq = (self.load(CMD + READ) & 0xFF)
+                        | ((self.load(CMD + WRITE) & 0xFF) << 8)
+                        | ((self.load(MSG + READ) & 0xFF) << 16)
+                        | ((self.load(MSG + WRITE) & 0xFF) << 24);
+                    return (e, self.report[17], dq);
+                }
             };
             if !startup::geometry(self, CMD) || !startup::geometry(self, MSG) {
-                return (BAD, 0, 0);
+                return (BAD, self.report[17], 0);
             }
             match s.poll(self, wire, now) {
-                Ok(p) if p.function == 76 => {
-                    let nv_st = if p.payload.len() >= 16 {
-                        u32::from_le_bytes([p.payload[12], p.payload[13], p.payload[14], p.payload[15]])
+                Ok(p) if p.function == waiting_fn => {
+                    let plen = p.payload.len();
+                    if waiting_fn == 76 {
+                        nv_st = match p.payload.get(12..16).and_then(|b| b.first_chunk::<4>()) {
+                            Some(c) => u32::from_le_bytes(*c),
+                            None => p.result,
+                        };
+                        if plen > 24 && param_len > 0 {
+                            let n = (plen - 24).min(param_len);
+                            if let (Some(dst), Some(src)) = (
+                                req.get_mut(24..24 + n),
+                                p.payload.get(24..24 + n),
+                            ) {
+                                dst.copy_from_slice(src);
+                                copied = n;
+                            }
+                        }
+                        if plen == max_chunk && copied < param_len {
+                            waiting_fn = packet::CONTINUATION;
+                            s.expect_reply(waiting_fn, end);
+                            continue;
+                        }
                     } else {
-                        p.result
-                    };
-                    let mut out_len = 0usize;
-                    if p.payload.len() > 24 && param_len > 0 {
-                        out_len = (p.payload.len() - 24).min(param_len);
-                        // SAFETY: disjoint from wire buffer; length bounded by param_len.
-                        req[24..24 + out_len].copy_from_slice(&p.payload[24..24 + out_len]);
+                        if plen > 0 && copied < param_len {
+                            let n = plen.min(param_len - copied);
+                            if let (Some(dst), Some(src)) = (
+                                req.get_mut(24 + copied..24 + copied + n),
+                                p.payload.get(..n),
+                            ) {
+                                dst.copy_from_slice(src);
+                                copied += n;
+                            }
+                        }
+                        if plen == max_chunk && copied < param_len {
+                            s.expect_reply(packet::CONTINUATION, end);
+                            continue;
+                        }
                     }
-                    return (0, nv_st, out_len as u32);
+                    return (0, nv_st, copied as u32);
                 }
                 Ok(_) => {}
                 Err(AGAIN) => self.port.wait(25),
-                Err(e) => return (e, 0, 0),
+                Err(e) => {
+                    let dq = (self.load(CMD + READ) & 0xFF)
+                        | ((self.load(CMD + WRITE) & 0xFF) << 8)
+                        | ((self.load(MSG + READ) & 0xFF) << 16)
+                        | ((self.load(MSG + WRITE) & 0xFF) << 24);
+                    return (e, self.report[17], dq);
+                }
             }
         }
     }

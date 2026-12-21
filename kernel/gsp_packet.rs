@@ -5,12 +5,16 @@
 //! to the caller. No continuation records are generated or reassembled.
 
 pub(super) const PAGE: usize = 4096;
-pub(super) const MAX_PAGES: usize = 24;
+pub(super) const MAX_PAGES: usize = 16;
 pub(super) const MQ_HEADER: usize = 48;
 pub(super) const RPC_HEADER: usize = 32;
 pub(super) const HEADER: usize = MQ_HEADER + RPC_HEADER;
 pub(super) const MAX_WIRE: usize = MAX_PAGES * PAGE;
 pub(super) const MAX_PAYLOAD: usize = MAX_WIRE - HEADER;
+pub(super) const CONTINUATION: u32 = 71;
+pub(super) const MAX_SINGLE_PAGES: usize = 16;
+pub(super) const MAX_SINGLE_WIRE: usize = MAX_SINGLE_PAGES * PAGE;
+pub(super) const MAX_SINGLE_PAYLOAD: usize = MAX_SINGLE_WIRE - HEADER;
 pub(super) const REQUEST_RESULT: u32 = u32::MAX;
 
 const VERSION: u32 = 0x0300_0000;
@@ -88,6 +92,17 @@ pub(super) fn encode_rpc(
         REQUEST_RESULT,
         payload,
     )
+}
+
+/// Continuation frame for oversized RPCs (`_issueRpcLarge`): zeroed `rpc_result`
+/// and `rpc_result_private` (unlike primary requests which carry `u32::MAX`).
+pub(super) fn encode_continuation(
+    out: &mut [u8],
+    sequence: u32,
+    rpc_sequence: u32,
+    payload: &[u8],
+) -> Option<usize> {
+    build(out, CONTINUATION, sequence, rpc_sequence, 0, payload)
 }
 
 // Guest harness only. Real status/event variants require their own validation.
@@ -175,7 +190,7 @@ pub(super) fn wire_len_for(prefix: &[u8], firmware: bool) -> Option<usize> {
         || read(head, 44)? != 0
         // GA102 R535 returns a header-only ACK for 47 with inner seq 0.
         // Payload-bearing acknowledgements and requests retain seq 1.
-        || (!(firmware && (matches!(read(head, FUNCTION)?, 10 | 76 | 103) || read(head, FUNCTION)? >= 0x1000))
+        || (!(firmware && (matches!(read(head, FUNCTION)?, 10 | 71 | 76 | 103) || read(head, FUNCTION)? >= 0x1000))
             && read(head, 72)? != u32::from(firmware && read(head, FUNCTION)? == 47 && payload != 0))
         || read(head, 76)? != 0
     {
@@ -357,6 +372,30 @@ mod tests {
             write(&mut bad, 32, checksum).unwrap();
             assert!(decode(&bad).is_none(), "field {off} value {value}");
         }
+    }
+
+    #[test]
+    fn continuation_split_and_reassembly_roundtrip() {
+        let total = 24 + 80_904; // exact RM_CONTROL header + PERF_LIMITS_SET_STATUS_V2
+        let src: Vec<u8> = (0..total).map(|i| ((i * 31) ^ (i >> 3)) as u8).collect();
+        let mut f0 = vec![0u8; MAX_SINGLE_WIRE];
+        let mut f1 = vec![0u8; MAX_SINGLE_WIRE];
+        let n0 = encode_rpc(&mut f0, 76, 10, 8, &src[..MAX_SINGLE_PAYLOAD]).unwrap();
+        assert_eq!(n0, MAX_SINGLE_WIRE);
+        let rem = &src[MAX_SINGLE_PAYLOAD..];
+        let n1 = encode_continuation(&mut f1, 11, 9, rem).unwrap();
+        assert!(n1 < MAX_SINGLE_WIRE);
+        assert_eq!(&f1[64..72], &[0u8; 8]);
+        let p0 = decode_for(&f0[..n0], true).unwrap();
+        let p1 = decode_for(&f1[..n1], true).unwrap();
+        assert_eq!(p0.function, 76);
+        assert_eq!(p1.function, CONTINUATION);
+        assert_eq!(p1.result, 0);
+        assert_eq!(p0.payload.len() + p1.payload.len(), total);
+        let mut joined = Vec::with_capacity(total);
+        joined.extend_from_slice(p0.payload);
+        joined.extend_from_slice(p1.payload);
+        assert_eq!(joined, src);
     }
 
     #[test]

@@ -1345,13 +1345,17 @@ DLLEXPORT int gclQueryTelemetry(int dev, uint64_t out[6]) {
     memcpy(out, &rep[2], 6 * sizeof(uint64_t));
     return 0;
 }
-DLLEXPORT int gclRmControl(int dev, uint32_t cmd, void *params, uint32_t param_bytes, uint32_t *nv_status) {
+DLLEXPORT int gclRmControlEx(int dev, uint32_t cmd, void *params, uint32_t param_bytes, uint32_t *nv_status, uint32_t *out_len) {
     if (dev < 0 || dev >= g_ndevs) return -1;
     if (param_bytes > GCL6_RM_MAX_PARAMS || (param_bytes > 0U && !params)) return -2;
     uint64_t rep[8] = { 0 };
     if (drv_req_full(g_devs[dev].h, GCL6_OP_RM_CONTROL, (uint64_t)cmd, (uint64_t)param_bytes, params, param_bytes, rep) != 0) return -3;
     if (nv_status) *nv_status = (uint32_t)(rep[3] & 0xFFFFFFFFU);
+    if (out_len) *out_len = (uint32_t)(rep[4] & 0xFFFFFFFFU);
     return (rep[2] == 1ULL) ? 0 : (int32_t)(uint32_t)(rep[3] >> 32);
+}
+DLLEXPORT int gclRmControl(int dev, uint32_t cmd, void *params, uint32_t param_bytes, uint32_t *nv_status) {
+    return gclRmControlEx(dev, cmd, params, param_bytes, nv_status, NULL);
 }
 DLLEXPORT int gclQueryPciIds(int dev, uint32_t *pciDeviceId, uint32_t *pciSubsysId) {
     if (dev < 0 || dev >= g_ndevs) return -1;

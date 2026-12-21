@@ -70,3 +70,8 @@ EXPORTS
     nvmlDeviceGetClockOffsets
     nvmlDeviceSetClockOffsets
     nvmlInternalGetExportTable
+    nvmlDeviceGetFanSpeedRPM
+    nvmlDeviceGetFanControlPolicy_v2
+    nvmlDeviceGetTemperatureThreshold
+    gclNvmlGetCoreVoltageMv
+    gclNvmlSetVoltageCapUv

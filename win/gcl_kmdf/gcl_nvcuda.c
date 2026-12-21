@@ -707,7 +707,7 @@ static CUresult flush_dev_batch(int dev) {
                         if (s + 1U < n) {
                             uint64_t next_va_qmd = 0x8040400000ULL + (144ULL + (uint64_t)(slot + 1U)) * 4096ULL;
                             qmd[15] = (uint32_t)(next_va_qmd >> 8);
-                            qmd[16] = 1U | (1U << 1) | (1U << 4); /* DEPENDENT_QMD0: ENABLE | SCHEDULE | PREFETCH */
+                            qmd[16] = 1U | (1U << 1); /* DEPENDENT_QMD0: ENABLE | SCHEDULE (no PREFETCH) */
                         }
                         qmd[17] = (smem_aligned & 0x3ffffU) | (smem_cfg << 18) | (max_smem_cfg << 25);
                         qmd[18] = (3U << 4) | (cb[0] << 16);
@@ -824,6 +824,7 @@ static CUresult flush_dev_batch(int dev) {
                     *doorbell = dc->um.runlist << 16;
                     dc->hw_pending = 1;
                     dc->pending_tag = tag;
+                    dc->um_dirty = 1;
                     if (g_cs_init) LeaveCriticalSection(&g_um_cs);
                     if (g_um_stats) InterlockedIncrement64(&g_st_um);
                     if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
@@ -986,6 +987,7 @@ static CUresult sync_dev_hw(int dev) {
         if ((int32_t)(*sem - target) >= 0 && (ce2_t == 0U || (int32_t)(*ce2_sem - ce2_t) >= 0)) {
             dc->hw_pending = 0;
             dc->pending_tag = 0;
+            dc->d2h_first = dc->d2h_end = 0;
             dc->gr_multi_stream = 0;
             dc->gr_all_nonblocking = 1;
             dc->last_gr_stream = 0ULL;
@@ -998,6 +1000,7 @@ static CUresult sync_dev_hw(int dev) {
     int failed = drv_req(dc->h, GCL6_OP_SYNC, 0, 0, NULL, 0, &r, NULL) != 0;
     dc->hw_pending = 0;
     dc->pending_tag = 0;
+    if (!failed) dc->d2h_first = dc->d2h_end = 0;
     dc->gr_multi_stream = 0;
     dc->gr_all_nonblocking = 1;
     dc->last_gr_stream = 0ULL;
@@ -1940,7 +1943,7 @@ DLLEXPORT CUresult cuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost, s
     if (!b) return CUDA_ERROR_INVALID_VALUE;
     ensure_um_doorbell(b->dev);
     if (!g_in_w32_fb && (ByteCount == 4 || ByteCount == 8) && (((uint64_t)dstDevice & 3ULL) == 0ULL) &&
-        g_devs[b->dev].um_ready && g_devs[b->dev].um.push_va != 0ULL && !getenv("GCL6_NO_W32")) {
+        g_devs[b->dev].um_ready && g_devs[b->dev].um.push_va != 0ULL && getenv("GCL6_ENABLE_W32")) {
         gcl_drv_dev *dc = &g_devs[b->dev];
         int use_dev_cs = dc->dev_cs_init;
         if (use_dev_cs) EnterCriticalSection(&dc->dev_cs); else if (g_cs_init) EnterCriticalSection(&g_um_cs);
@@ -2719,8 +2722,11 @@ static CUresult gcl_wait_host_source(int dev,const void *ptr,size_t n) {
     if (cs) EnterCriticalSection(cs);
     uintptr_t lo=(uintptr_t)ptr;
     CUresult rc=CUDA_SUCCESS;
-    if (lo<dc->d2h_end && (lo>=dc->d2h_first || n>dc->d2h_first-lo))
+    if (lo<dc->d2h_end && (lo>=dc->d2h_first || n>dc->d2h_first-lo) &&
+        (dc->hw_pending || dc->nbatch || dc->d2d_q_cnt))
         rc=gcl_wait_owner(dev);
+    else if (!dc->hw_pending && !dc->nbatch && !dc->d2d_q_cnt)
+        dc->d2h_first=dc->d2h_end=0;
     if (cs) LeaveCriticalSection(cs);
     return rc;
 }
@@ -2734,7 +2740,7 @@ DLLEXPORT CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr d, const void *s, size_t n, 
             if (wait_rc!=CUDA_SUCCESS) return wait_rc;
         }
     }
-    if ((n == 4 || n == 8) && (((uint64_t)d & 3ULL) == 0ULL) && !getenv("GCL6_NO_W32")) {
+    if ((n == 4 || n == 8) && (((uint64_t)d & 3ULL) == 0ULL) && getenv("GCL6_ENABLE_W32")) {
         uint64_t off = 0;
         gcl_drv_buf *b = find_buf_cur_first(d, &off);
         if (b && g_devs[b->dev].um_ready && g_devs[b->dev].um.push_va != 0ULL) {
@@ -2822,7 +2828,7 @@ DLLEXPORT CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr d, const void *s, size_t n, 
                     if (use_dev_cs) EnterCriticalSection(&dc->dev_cs); else if (g_cs_init) EnterCriticalSection(&g_um_cs);
                     int ce2_live = (dc->um_ready && ((((volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x100))[19] & 1U) != 0U));
                     int diff_stream = (st != NULL && dc->last_gr_stream != 0ULL && (uint64_t)(uintptr_t)st != dc->last_gr_stream);
-                    if (dc->hw_pending && ce2_live && diff_stream && !dc->gr_multi_stream && n <= GCL_H2D_RING_BANK) {
+                    if (dc->hw_pending && ce2_live && ((diff_stream && !dc->gr_multi_stream) || dc->gr_all_nonblocking) && n <= GCL_H2D_RING_BANK) {
                         uint32_t used_bank = 0xFFFFFFFFU;
                         uint64_t snap_va = gcl_h2d_ring_snapshot_bank(b->dev, s, n, &used_bank);
                         if (snap_va) {
@@ -2830,6 +2836,10 @@ DLLEXPORT CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr d, const void *s, size_t n, 
                             DWORD ret = 0;
                             if (gcl_ioctl(dc->h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL) && xf.rep == n) {
                                 if (used_bank < 2U) dc->h2d_ring_ce2_tag[used_bank] = (uint32_t)xf.offset;
+                                if (gcl_independent_graph(dc, st) && xf.offset) {
+                                    dc->ce_upload_stream = (uint64_t)(uintptr_t)st;
+                                    dc->ce_upload_tag = (uint32_t)xf.offset;
+                                }
                                 if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
                                 return CUDA_SUCCESS;
                             }
@@ -2953,8 +2963,9 @@ static CUresult gcl_prepare_fill(CUdeviceptr dst, size_t count, size_t width) {
     gcl_drv_buf *b = find_buf_cur_first(dst, &off);
     if (!b || off >= b->len || count > (b->len - off) / width)
         return CUDA_ERROR_INVALID_VALUE;
+    gcl_drv_dev *dc = &g_devs[b->dev];
     CUresult rc = flush_dev_batch(b->dev);
-    return rc == CUDA_SUCCESS ? sync_dev_hw(b->dev) : rc;
+    return (rc == CUDA_SUCCESS && dc->hw_pending && !dc->gr_all_nonblocking) ? sync_dev_hw(b->dev) : rc;
 }
 DLLEXPORT CUresult cuMemsetD8_v2(CUdeviceptr dstDevice, unsigned char uc, size_t N) {
     if (!N) return CUDA_SUCCESS;
@@ -4273,6 +4284,7 @@ static CUresult gcl_query_hw_pending_locked(int dev) {
         if ((int32_t)(*sem - dc->pending_tag) >= 0 && (ce2_t == 0U || (int32_t)(*ce2_sem - ce2_t) >= 0)) {
             dc->hw_pending = 0;
             dc->pending_tag = 0;
+            dc->d2h_first = dc->d2h_end = 0;
             return CUDA_SUCCESS;
         }
         return CUDA_ERROR_NOT_READY;
@@ -4285,6 +4297,7 @@ static CUresult gcl_query_hw_pending_locked(int dev) {
     if (rep[2] & 2ULL) return CUDA_ERROR_NOT_READY;
     dc->hw_pending = 0;
     dc->pending_tag = 0;
+    dc->d2h_first = dc->d2h_end = 0;
     return CUDA_SUCCESS;
 }
 static CUresult gcl_query_hw_pending(int dev) {

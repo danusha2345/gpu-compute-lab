@@ -1016,7 +1016,7 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
         if (s + 1U < count) {
             u64 nextVaQmd = GCL_CTRL_VA_BASE + (144ULL + (u64)(slot + 1U)) * GCL_PG;
             qmd[15] = (u32)(nextVaQmd >> 8);
-            qmd[16] = 1U | (1U << 1) | (1U << 4); /* DEPENDENT_QMD0: ENABLE | ACTION_SCHEDULE | PREFETCH */
+            qmd[16] = 1U | (1U << 1); /* DEPENDENT_QMD0: ENABLE | ACTION_SCHEDULE | PREFETCH */
         }
         qmd[12] = cb[3];
         qmd[13] = cb[4];
@@ -4139,6 +4139,7 @@ BOOLEAN GclHwArenaAlloc(
             Hw->CodeArenaOff = off + need;
             Hw->DataDirty = TRUE;
             KeMemoryBarrier();
+            GclPublishUmState(Hw);
             return TRUE;
         }
         Hw->CodeArenaChunk++;
@@ -4495,12 +4496,12 @@ NTSTATUS GclHwGraphBuild(
                 if (nextIdx < Count && nextIdx != s) {
                     u64 nextVa = (nextIdx + 1U < Count) ? (baseVa + (ULONGLONG)nodeQmdOff[nextIdx]) : vaTailQmd;
                     qmd[15] = (u32)(nextVa >> 8);
-                    qmd[16] = 1U | (1U << 1) | (1U << 4);
+                    qmd[16] = 1U | (1U << 1);
                 }
             } else if (s + 1U < Count) {
                 u64 nextVa = (s + 2U < Count) ? (baseVa + (ULONGLONG)nodeQmdOff[s + 1U]) : vaTailQmd;
                 qmd[15] = (u32)(nextVa >> 8);
-                qmd[16] = 1U | (1U << 1) | (1U << 4); /* DEPENDENT_QMD0: ENABLE | ACTION_SCHEDULE | PREFETCH */
+                qmd[16] = 1U | (1U << 1); /* DEPENDENT_QMD0: ENABLE | ACTION_SCHEDULE | PREFETCH */
             }
             qmd[17] = (smemAligned & 0x3ffffU) | (smemCfg << 18) | (maxSmemCfg << 25);
             qmd[18] = (3U << 4) | (cb[0] << 16);
@@ -4812,12 +4813,12 @@ NTSTATUS GclHwGraphUpdate(
                 if (nextIdx < Count && nextIdx != s) {
                     u64 nextVa = (nextIdx + 1U < Count) ? (baseVa + (ULONGLONG)nodeQmdOff[nextIdx]) : vaTailQmd;
                     qmd[15] = (u32)(nextVa >> 8);
-                    qmd[16] = 1U | (1U << 1) | (1U << 4);
+                    qmd[16] = 1U | (1U << 1);
                 }
             } else if (s + 1U < Count) {
                 u64 nextVa = (s + 2U < Count) ? (baseVa + (ULONGLONG)nodeQmdOff[s + 1U]) : vaTailQmd;
                 qmd[15] = (u32)(nextVa >> 8);
-                qmd[16] = 1U | (1U << 1) | (1U << 4);
+                qmd[16] = 1U | (1U << 1);
             }
             qmd[17] = (smemAligned & 0x3ffffU) | (smemCfg << 18) | (maxSmemCfg << 25);
             qmd[18] = (3U << 4) | (cb[0] << 16);

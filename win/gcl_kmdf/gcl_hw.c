@@ -1542,6 +1542,12 @@ int GclWinGrEvent(void *p, u32 phase, u32 runlist)
         wst = KeWaitForMultipleObjects(2, events, WaitAny, Executive, KernelMode, FALSE, &to, NULL);
         if (wst == STATUS_WAIT_1 || Hw->StopRequested) {
             Hw->HwReady = FALSE;
+            if (InterlockedCompareExchange(&Hw->RmPending, 0, 1) == 1) {
+                Hw->RmRc = -19;
+                Hw->RmNvStatus = 0U;
+                Hw->RmOutLen = 0U;
+                KeSetEvent(&Hw->RmDoneEvent, IO_NO_INCREMENT, FALSE);
+            }
             return 0;
         }
         if (Hw->HasPendingWork) {
@@ -1627,8 +1633,9 @@ static VOID GclHwWorkerThread(_In_ PVOID Context)
     Hw->WorkCpu = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, GCL_LIVE_WORK, 'wLkG');
     Hw->LeafCpu = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, GCL_PG, 'fLkG');
     Hw->TmpCpu = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, GCL_TEMP_LEN, 'tMpG');
+    Hw->RmReqBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, 24U + GCL6_RM_MAX_PARAMS, 'mRmG');
     if (!Hw->WprReq || !Hw->RxWs || !Hw->Sec2[0] || !Hw->Sec2[1] || !Hw->FwPair ||
-        !Hw->WorkCpu || !Hw->LeafCpu || !Hw->TmpCpu) goto fail;
+        !Hw->WorkCpu || !Hw->LeafCpu || !Hw->TmpCpu || !Hw->RmReqBuf) goto fail;
 
     Hw->BootStage = 3;
     rc = gcl_ga102_sec2_prepare(1, Hw->FwBooter[0], Hw->FwBooterLen[0], Hw->Sec2Rev, Hw->Sec2[0], 58880, Hw->Desc[0]);
@@ -1822,6 +1829,7 @@ NTSTATUS GclHwStart(_Inout_ GCL_HW_CTX *Hw)
     KeInitializeEvent(&Hw->WorkEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&Hw->DoneEvent, SynchronizationEvent, FALSE);
     KeInitializeEvent(&Hw->StopEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&Hw->RmDoneEvent, SynchronizationEvent, FALSE);
     ExInitializeFastMutex(&Hw->SubmitLock);
 
     st = PsCreateSystemThread(&th, THREAD_ALL_ACCESS, NULL, NULL, NULL, GclHwWorkerThread, Hw);
@@ -5330,6 +5338,67 @@ VOID GclHwReadTelemetry(_Inout_ GCL_HW_CTX *Hw, _Out_writes_(6) ULONGLONG Out[6]
     Out[5] = (ULONGLONG)rawPgraph | ((ULONGLONG)Hw->VmWords[44] << 32);
 }
 
+int GclWinRmTake(void *port, u32 *cmd, u8 **buf, u32 *len)
+{
+    GCL_HW_CTX *Hw = (GCL_HW_CTX *)port;
+    if (!Hw || !Hw->RmReqBuf || Hw->StopRequested) return 0;
+    if (InterlockedCompareExchange(&Hw->RmPending, 2, 1) != 1) return 0;
+    if (cmd) *cmd = Hw->RmCmd;
+    if (buf) *buf = Hw->RmReqBuf;
+    if (len) *len = Hw->RmLen;
+    return 1;
+}
+
+void GclWinRmDone(void *port, INT32 rc, u32 nv_status, u32 out_len)
+{
+    GCL_HW_CTX *Hw = (GCL_HW_CTX *)port;
+    if (!Hw) return;
+    Hw->RmRc = rc;
+    Hw->RmNvStatus = nv_status;
+    Hw->RmOutLen = out_len;
+    KeMemoryBarrier();
+    InterlockedExchange(&Hw->RmPending, 0);
+    KeSetEvent(&Hw->RmDoneEvent, IO_NO_INCREMENT, FALSE);
+}
+
+NTSTATUS GclHwRmControl(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG Cmd, _Inout_updates_bytes_opt_(ParamBytes) PVOID Params, _In_ ULONG ParamBytes, _Out_ ULONG *OutNvStatus, _Out_opt_ ULONG *OutLen)
+{
+    LARGE_INTEGER to;
+    NTSTATUS wst;
+    if (OutNvStatus) *OutNvStatus = 0U;
+    if (OutLen) *OutLen = 0U;
+    if (!Hw || !Hw->HwReady || Hw->StopRequested || !Hw->RmReqBuf) return STATUS_DEVICE_NOT_READY;
+    if (ParamBytes > GCL6_RM_MAX_PARAMS) return STATUS_INVALID_PARAMETER;
+    if (ParamBytes > 0U && !Params) return STATUS_INVALID_PARAMETER;
+    if (InterlockedCompareExchange(&Hw->RmPending, 1, 0) != 0) return STATUS_DEVICE_BUSY;
+    KeClearEvent(&Hw->RmDoneEvent);
+    Hw->RmCmd = Cmd;
+    Hw->RmLen = ParamBytes;
+    Hw->RmOutLen = 0U;
+    Hw->RmNvStatus = 0U;
+    Hw->RmRc = 0;
+    if (ParamBytes > 0U) RtlCopyMemory(Hw->RmReqBuf + 24U, Params, ParamBytes);
+    KeMemoryBarrier();
+    KeSetEvent(&Hw->WorkEvent, IO_NO_INCREMENT, FALSE);
+    to.QuadPart = -50000000LL; /* 5s timeout */
+    wst = KeWaitForSingleObject(&Hw->RmDoneEvent, Executive, KernelMode, FALSE, &to);
+    if (wst != STATUS_SUCCESS) {
+        if (InterlockedCompareExchange(&Hw->RmPending, 0, 1) == 1) {
+            return STATUS_IO_TIMEOUT;
+        }
+        wst = KeWaitForSingleObject(&Hw->RmDoneEvent, Executive, KernelMode, FALSE, &to);
+        if (wst != STATUS_SUCCESS) return STATUS_IO_TIMEOUT;
+    }
+    if (Hw->RmRc != 0) return (Hw->RmRc == -110) ? STATUS_IO_TIMEOUT : STATUS_UNSUCCESSFUL;
+    if (OutNvStatus) *OutNvStatus = Hw->RmNvStatus;
+    if (OutLen) *OutLen = Hw->RmOutLen;
+    if (ParamBytes > 0U && Hw->RmOutLen > 0U) {
+        ULONG cp = (Hw->RmOutLen < ParamBytes) ? Hw->RmOutLen : ParamBytes;
+        RtlCopyMemory(Params, Hw->RmReqBuf + 24U, cp);
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS GclHwMediaPing(_Inout_ GCL_HW_CTX *Hw, _In_ BOOLEAN IsEnc, _Out_opt_ ULONG *OutTag, _Out_opt_ ULONG *OutDb)
 {
     BOOLEAN ready = IsEnc ? Hw->NvencReady : Hw->NvdecReady;
@@ -5722,6 +5791,7 @@ VOID GclHwStop(_Inout_ GCL_HW_CTX *Hw)
     }
     if (Hw->StagingCpu) { ExFreePoolWithTag(Hw->StagingCpu, 'gStG'); Hw->StagingCpu = NULL; }
     if (Hw->GrSaved)  ExFreePoolWithTag(Hw->GrSaved, 'rGlG');
+    if (Hw->RmReqBuf) { ExFreePoolWithTag(Hw->RmReqBuf, 'mRmG'); Hw->RmReqBuf = NULL; }
     if (Hw->TmpCpu)   ExFreePoolWithTag(Hw->TmpCpu, 'tMpG');
     if (Hw->LeafCpu)  ExFreePoolWithTag(Hw->LeafCpu, 'fLkG');
     if (Hw->WorkCpu)  ExFreePoolWithTag(Hw->WorkCpu, 'wLkG');

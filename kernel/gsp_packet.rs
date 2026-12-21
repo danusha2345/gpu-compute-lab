@@ -5,7 +5,7 @@
 //! to the caller. No continuation records are generated or reassembled.
 
 pub(super) const PAGE: usize = 4096;
-pub(super) const MAX_PAGES: usize = 16;
+pub(super) const MAX_PAGES: usize = 24;
 pub(super) const MQ_HEADER: usize = 48;
 pub(super) const RPC_HEADER: usize = 32;
 pub(super) const HEADER: usize = MQ_HEADER + RPC_HEADER;

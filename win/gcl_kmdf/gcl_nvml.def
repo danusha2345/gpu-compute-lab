@@ -67,5 +67,6 @@ EXPORTS
     nvmlDeviceSetDefaultFanSpeed_v2
     nvmlDeviceSetGpcClkVfOffset
     nvmlDeviceSetMemClkVfOffset
+    nvmlDeviceGetClockOffsets
     nvmlDeviceSetClockOffsets
     nvmlInternalGetExportTable

@@ -271,7 +271,8 @@ impl<P: Port> Bus<'_, P> {
         let end = self.deadline(3_000_000)?;
         let now = self.check(end)?;
         self.report[0] = 10;
-        self.request = Some((seq, function, len));
+        let tp = (super::packet::HEADER + len).div_ceil(PAGE);
+        self.request = Some((seq, function, len, s.host.head, 0, tp));
         if let Err(e) = s.call(self, tx.wire, function, payload, now, end) {
             tx.trace[45] = ((seq & 0xff) << 8) | (e.wrapping_neg() as u32 & 0xff);
             return Err(-73);

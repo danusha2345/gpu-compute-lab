@@ -418,6 +418,21 @@ impl<P: Port> Bus<'_, P> {
                                 }
                             }
                         }
+                        {
+                            let mut rm_cmd = 0u32;
+                            let mut rm_ptr: *mut u8 = core::ptr::null_mut();
+                            let mut rm_len = 0u32;
+                            while self.port.rm_take(&mut rm_cmd, &mut rm_ptr, &mut rm_len) != 0 {
+                                let (rc, nv_st, out_len) = self.rm_control_live(s, tx.wire, rm_cmd, rm_ptr, rm_len as usize);
+                                self.port.rm_done(rc, nv_st, out_len);
+                                if s.host.fault.is_some() {
+                                    break;
+                                }
+                            }
+                            if s.host.fault.is_some() {
+                                break;
+                            }
+                        }
                         if self.port.gr_event(29, 0) != 2 {
                             break;
                         }
@@ -470,6 +485,85 @@ impl<P: Port> Bus<'_, P> {
         }
         tx.trace[42] = 0;
         Finish::Reclaim(Ok(()))
+    }
+
+    #[inline(never)]
+    fn rm_control_live(
+        &mut self,
+        s: &mut Session,
+        wire: &mut [u8],
+        cmd: u32,
+        buf_ptr: *mut u8,
+        param_len: usize,
+    ) -> (i32, u32, u32) {
+        let max_params = super::super::packet::MAX_PAYLOAD.saturating_sub(24);
+        if buf_ptr.is_null() || param_len > max_params {
+            return (-22, 0, 0);
+        }
+        if s.pending.is_some() || s.host.fault.is_some() {
+            return (-16, 0, 0);
+        }
+        if !startup::geometry(self, CMD) || !startup::geometry(self, MSG) {
+            return (BAD, 0, 0);
+        }
+        let total = 24 + param_len;
+        // SAFETY: C owns RmReqBuf exclusively while RmPending is active.
+        let req = unsafe { core::slice::from_raw_parts_mut(buf_ptr, total) };
+        let hdr: [u32; 6] = [
+            rm_wire::CLIENT,
+            rm_wire::SUBDEVICE,
+            cmd,
+            0,
+            param_len as u32,
+            0,
+        ];
+        for (dst, w) in req[..24].as_chunks_mut::<4>().0.iter_mut().zip(hdr) {
+            *dst = w.to_le_bytes();
+        }
+        let end = match self.deadline(5_000_000) {
+            Ok(t) => t,
+            Err(e) => return (e, 0, 0),
+        };
+        let now = match self.check(end) {
+            Ok(t) => t,
+            Err(e) => return (e, 0, 0),
+        };
+        let seq = s.host.tx_seq;
+        let tp = (super::super::packet::HEADER + total).div_ceil(PAGE);
+        self.report[0] = 11;
+        self.request = Some((seq, 76, total, s.host.head, 0, tp));
+        if let Err(e) = s.call(self, wire, 76, req, now, end) {
+            self.request = None;
+            return (e, 0, 0);
+        }
+        loop {
+            let now = match self.check(end) {
+                Ok(t) => t,
+                Err(e) => return (e, 0, 0),
+            };
+            if !startup::geometry(self, CMD) || !startup::geometry(self, MSG) {
+                return (BAD, 0, 0);
+            }
+            match s.poll(self, wire, now) {
+                Ok(p) if p.function == 76 => {
+                    let nv_st = if p.payload.len() >= 16 {
+                        u32::from_le_bytes([p.payload[12], p.payload[13], p.payload[14], p.payload[15]])
+                    } else {
+                        p.result
+                    };
+                    let mut out_len = 0usize;
+                    if p.payload.len() > 24 && param_len > 0 {
+                        out_len = (p.payload.len() - 24).min(param_len);
+                        // SAFETY: disjoint from wire buffer; length bounded by param_len.
+                        req[24..24 + out_len].copy_from_slice(&p.payload[24..24 + out_len]);
+                    }
+                    return (0, nv_st, out_len as u32);
+                }
+                Ok(_) => {}
+                Err(AGAIN) => self.port.wait(25),
+                Err(e) => return (e, 0, 0),
+            }
+        }
     }
 }
 

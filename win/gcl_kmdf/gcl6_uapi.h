@@ -59,6 +59,8 @@ typedef uint64_t __u64;
 #define GCL6_OP_TEX_SET         56ULL
 #define GCL6_OP_MEDIA_PING      57ULL
 #define GCL6_OP_MEDIA_SUBMIT    58ULL
+#define GCL6_OP_RM_CONTROL      59ULL
+#define GCL6_RM_MAX_PARAMS      65400U
 
 #define GCL6_LAUNCH_BATCH_SYNC  1U
 #define GCL6_XFER_STAGE_D2H     2U

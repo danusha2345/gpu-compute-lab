@@ -10,7 +10,7 @@ use crate::mmu_root::{ENTRIES, FLAGS};
 // GET_GSP_STATIC_INFO.hInternalClient before issuing the first request.
 pub(super) const CLIENT: u32 = 0xc1d0_0001;
 const DEVICE: u32 = 0xde1d_0000;
-const SUBDEVICE: u32 = 0x5d1d_0000;
+pub(super) const SUBDEVICE: u32 = 0x5d1d_0000;
 const VA: u32 = 0x90f1_0000;
 const ALLOC: u32 = 103;
 const CONTROL: u32 = 76;

@@ -58,6 +58,8 @@ int  GclWinCeData(void *port, u64 pa, u32 pages);
 int  GclWinCeReady(void *port, u64 *method);
 int  GclWinCeRun(void *port, u32 runlist, u32 jobs, u32 depth);
 int  GclWinCeRestore(void *port);
+int  GclWinRmTake(void *port, u32 *cmd, u8 **buf, u32 *len);
+void GclWinRmDone(void *port, s32 rc, u32 nv_status, u32 out_len);
 
 u32  gcl_engine_read(void *port, u32 reg) { return GclWinEngineRead(port, reg); }
 void gcl_engine_write(void *port, u32 reg, u32 value) { GclWinEngineWrite(port, reg, value); }
@@ -82,6 +84,8 @@ int  gcl_ce_data(void *port, u64 pa, u32 pages) { return GclWinCeData(port, pa, 
 int  gcl_ce_ready(void *port, u64 *method) { return GclWinCeReady(port, method); }
 int  gcl_ce_run(void *port, u32 runlist, u32 jobs, u32 depth) { return GclWinCeRun(port, runlist, jobs, depth); }
 int  gcl_ce_restore(void *port) { return GclWinCeRestore(port); }
+int  gcl_rm_take(void *port, u32 *cmd, u8 **buf, u32 *len) { return GclWinRmTake(port, cmd, buf, len); }
+void gcl_rm_done(void *port, s32 rc, u32 nv_status, u32 out_len) { GclWinRmDone(port, rc, nv_status, out_len); }
 
 /* Temporary stubs until driver.c implements them */
 #ifdef GCL_STUB_CALLBACKS
@@ -108,4 +112,6 @@ int  GclWinCeData(void *p, u64 pa, u32 pg) { UNREFERENCED_PARAMETER(p); UNREFERE
 int  GclWinCeReady(void *p, u64 *m) { UNREFERENCED_PARAMETER(p); UNREFERENCED_PARAMETER(m); return -19; }
 int  GclWinCeRun(void *p, u32 rl, u32 j, u32 d) { UNREFERENCED_PARAMETER(p); UNREFERENCED_PARAMETER(rl); UNREFERENCED_PARAMETER(j); UNREFERENCED_PARAMETER(d); return -19; }
 int  GclWinCeRestore(void *p) { UNREFERENCED_PARAMETER(p); return -19; }
+int  GclWinRmTake(void *p, u32 *c, u8 **b, u32 *l) { UNREFERENCED_PARAMETER(p); UNREFERENCED_PARAMETER(c); UNREFERENCED_PARAMETER(b); UNREFERENCED_PARAMETER(l); return 0; }
+void GclWinRmDone(void *p, s32 r, u32 s, u32 o) { UNREFERENCED_PARAMETER(p); UNREFERENCED_PARAMETER(r); UNREFERENCED_PARAMETER(s); UNREFERENCED_PARAMETER(o); }
 #endif

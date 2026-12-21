@@ -15,8 +15,8 @@
 #define GCL_BOOT_LEN (GCL_STAGE_PAGES * GCL_PG)
 #define GCL_LIB_LEN (GCL_GSP_PAGES * GCL_PG)
 #define GCL_TEMP_LEN (3U * GCL_PG)
-#define GCL_LIVE_WORK (22U * GCL_PG)
-#define GCL_SAVED_OFF (18U * GCL_PG)
+#define GCL_LIVE_WORK (30U * GCL_PG)
+#define GCL_SAVED_OFF (26U * GCL_PG)
 #define GCL_GR_TABLES (257U * GCL_PG)
 #define GCL_GR_GOLD (261U * GCL_PG)
 #define GCL_GR_IMAGE (14U * GCL_PG)
@@ -411,11 +411,22 @@ typedef struct _GCL_HW_CTX {
     ULONG PendingCb2Bytes;
     LONG PendingRc;
     ULONGLONG PendingSemVal;
+
+    /* Synchronous GSP-RM control RPC slot (dispatched on GSP worker thread) */
+    KEVENT RmDoneEvent;
+    volatile LONG RmPending;
+    ULONG RmCmd;
+    ULONG RmLen;
+    ULONG RmOutLen;
+    ULONG RmNvStatus;
+    LONG RmRc;
+    PUCHAR RmReqBuf;
 } GCL_HW_CTX;
 
 NTSTATUS GclHwStart(_Inout_ GCL_HW_CTX *Hw);
 VOID GclHwStop(_Inout_ GCL_HW_CTX *Hw);
 VOID GclHwReadTelemetry(_Inout_ GCL_HW_CTX *Hw, _Out_writes_(6) ULONGLONG Out[6]);
+NTSTATUS GclHwRmControl(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG Cmd, _Inout_updates_bytes_opt_(ParamBytes) PVOID Params, _In_ ULONG ParamBytes, _Out_ ULONG *OutNvStatus, _Out_opt_ ULONG *OutLen);
 NTSTATUS GclHwMediaPing(_Inout_ GCL_HW_CTX *Hw, _In_ BOOLEAN IsEnc, _Out_opt_ ULONG *OutTag, _Out_opt_ ULONG *OutDb);
 NTSTATUS GclHwMediaSubmit(_Inout_ GCL_HW_CTX *Hw, _In_ BOOLEAN IsEnc, _In_reads_(WordCount) const ULONG *Words, _In_ ULONG WordCount, _Out_opt_ ULONG *OutTag, _Out_writes_opt_(4) ULONGLONG *OutDiag);
 NTSTATUS GclHwResetChannel(_Inout_ GCL_HW_CTX *Hw);

@@ -26,7 +26,7 @@ type Report = [u32; 24];
 type Ranges = [[u64; 2]; info::MAX_REGIONS];
 // Four CPU-only pages beyond the RPC frame/session/region export keep
 // original VRAM bytes live even during nested ALLOC and FREE calls.
-const WORK: usize = PAGE * 22;
+const WORK: usize = PAGE * 30;
 const LAST_TX: usize = 61;
 const _: () = assert!(SLOTS > LAST_TX + 1);
 const REQUEST_BYTES: usize = 24 + 3212; // RM header + FIFO device table
@@ -34,7 +34,7 @@ const UNLOAD: u32 = 47;
 const STALE: i32 = -116;
 const INVALID: i32 = -22;
 const _: () = assert!(
-    packet::MAX_WIRE == PAGE * 16
+    packet::MAX_WIRE == PAGE * 24
         && size_of::<Session>() + REQUEST_BYTES <= PAGE
         && align_of::<Session>() <= 8
         && size_of::<Ranges>() <= PAGE
@@ -94,6 +94,10 @@ pub(super) trait Port {
         -95
     }
     fn trace(&self, _index: u32, _op: u32, _addr: u32) {}
+    fn rm_take(&mut self, _cmd: &mut u32, _buf: &mut *mut u8, _len: &mut u32) -> i32 {
+        0
+    }
+    fn rm_done(&mut self, _rc: i32, _nv_status: u32, _out_len: u32) {}
 }
 
 struct Bus<'a, P> {
@@ -105,7 +109,7 @@ struct Bus<'a, P> {
     // Length of the current private, unacknowledged RX snapshot only.
     captured: usize,
     // At most one typed, one-page command may be staged at a time.
-    request: Option<(u32, u32, usize)>,
+    request: Option<(u32, u32, usize, usize, usize, usize)>,
 }
 
 fn platform(a: &Args) -> Result<Platform> {
@@ -233,23 +237,31 @@ impl<P: Port> Transport for Bus<'_, P> {
             .first_chunk_mut::<1024>()
             .ok_or(BAD)?;
         if write {
-            let (seq, function, len) = self.request.take().ok_or(BAD)?;
-            if !(2..=LAST_TX as u32).contains(&seq)
-                || !matches!(
-                    (self.report[0], function),
-                    (4, info::GET) | (6, UNLOAD) | (10, 10 | 76 | 103)
-                )
-                || u32::from_le_bytes(words[9]) != seq
-                || u32::from_le_bytes(words[15]) != function
-                || u32::from_le_bytes(words[18]) != seq - 2
-                || u32::from_le_bytes(words[14]) as usize != packet::RPC_HEADER + len
-                || off != page_at(CMD, seq as usize, 0)
-                || self.load(CMD + WRITE) != seq
-                || self.load(MSG + READ) != seq
+            let (seq, function, len, start_head, page_idx, total_pages) = self.request.take().ok_or(BAD)?;
+            let phase_ok = matches!(
+                (self.report[0], function),
+                (4, info::GET) | (6, UNLOAD) | (10 | 11, 10 | 76 | 103)
+            );
+            let hdr_ok = if page_idx == 0 {
+                u32::from_le_bytes(words[9]) == seq
+                    && u32::from_le_bytes(words[15]) == function
+                    && u32::from_le_bytes(words[18]) == seq.wrapping_sub(2)
+                    && u32::from_le_bytes(words[14]) as usize == packet::RPC_HEADER + len
+            } else {
+                true
+            };
+            if seq < 2
+                || !phase_ok
+                || !hdr_ok
+                || off != page_at(CMD, start_head, page_idx)
+                || self.load(CMD + WRITE) != start_head as u32
+                || self.load(MSG + READ) >= SLOTS as u32
             {
                 return Err(BAD);
             }
-
+            if page_idx + 1 < total_pages {
+                self.request = Some((seq, function, len, start_head, page_idx + 1, total_pages));
+            }
             return self.write_request(off, words);
         }
         // SAFETY: the owner holds only the current host TX or acquired RX
@@ -260,7 +272,7 @@ impl<P: Port> Transport for Bus<'_, P> {
                 *word = ptr.read_volatile().to_ne_bytes();
             }
         }
-        if off == page_at(MSG, self.load(CMD + READ) as usize, 0) {
+        if self.captured == 0 {
             self.captured = PAGE;
             // Retain only public wire header fields, even for an unknown RPC.
             let r = &mut self.report;
@@ -396,7 +408,7 @@ fn diagnose<P: Port>(bus: &mut Bus<'_, P>, wire: &[u8]) {
 impl<P: Port> Bus<'_, P> {
     fn write_request(&mut self, off: usize, words: &[[u8; 4]; 1024]) -> Result<()> {
         if !self.started
-            || !(page_at(CMD, 2, 0)..=page_at(CMD, LAST_TX, 0)).contains(&off)
+            || !(CMD + PAGE..=CMD + SLOTS * PAGE).contains(&off)
             || !off.is_multiple_of(PAGE)
         {
             return Err(BAD);
@@ -551,7 +563,8 @@ impl<P: Port> Bus<'_, P> {
         self.report[0] = if unload { 6 } else { 4 };
         let now = self.check(end)?;
         let seq = s.host.tx_seq;
-        self.request = Some((seq, function, request.len()));
+        let tp = (packet::HEADER + request.len()).div_ceil(PAGE);
+        self.request = Some((seq, function, request.len(), s.host.head, 0, tp));
         s.call(self, wire, function, request, now, end)?;
         if unload {
             self.report[4] = 1;
@@ -692,9 +705,9 @@ unsafe fn invoke<P: Port>(
             &mut *out,
             &mut *local,
             core::slice::from_raw_parts_mut(work, packet::MAX_WIRE),
-            core::slice::from_raw_parts_mut(work.add(17 * PAGE - REQUEST_BYTES), REQUEST_BYTES),
-            &mut *work.add(17 * PAGE).cast::<Ranges>(),
-            core::slice::from_raw_parts_mut(work.add(18 * PAGE), 4 * PAGE),
+            core::slice::from_raw_parts_mut(work.add(25 * PAGE - REQUEST_BYTES), REQUEST_BYTES),
+            &mut *work.add(25 * PAGE).cast::<Ranges>(),
+            core::slice::from_raw_parts_mut(work.add(26 * PAGE), 4 * PAGE),
         )
     };
     report.fill(0);
@@ -767,6 +780,8 @@ mod pci {
         fn gcl_seq_put(port: *mut c_void, addr: u32, value: u32) -> i32;
         fn gcl_seq_trace(port: *mut c_void, index: u32, op: u32, addr: u32);
         fn gcl_engine_read(port: *mut c_void, offset: u32) -> u32;
+        fn gcl_rm_take(port: *mut c_void, cmd: *mut u32, buf: *mut *mut u8, len: *mut u32) -> i32;
+        fn gcl_rm_done(port: *mut c_void, rc: i32, nv_status: u32, out_len: u32);
         fn gcl_engine_time() -> u64;
         fn gcl_engine_wait(us: u32);
     }
@@ -838,6 +853,12 @@ mod pci {
         }
         fn trace(&self, index: u32, op: u32, addr: u32) {
             unsafe { gcl_seq_trace(self.0, index, op, addr) }
+        }
+        fn rm_take(&mut self, cmd: &mut u32, buf: &mut *mut u8, len: &mut u32) -> i32 {
+            unsafe { gcl_rm_take(self.0, cmd, buf, len) }
+        }
+        fn rm_done(&mut self, rc: i32, nv_status: u32, out_len: u32) {
+            unsafe { gcl_rm_done(self.0, rc, nv_status, out_len) }
         }
     }
 

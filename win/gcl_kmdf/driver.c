@@ -1874,6 +1874,45 @@ VOID Gcl6EvtIoDeviceControl(
                         }
                     } else if (hdr[1] == GCL6_OP_TELEMETRY) {
                         GclHwReadTelemetry(&ext->Hw, &rep[2]);
+                    } else if (hdr[1] == GCL6_OP_RM_CONTROL) {
+                        ULONG rmCmd = (ULONG)hdr[2];
+                        ULONG rmBytes = (ULONG)hdr[3];
+                        if (rmBytes > GCL6_RM_MAX_PARAMS || (rmBytes > 0U && (!req->put_ptr || req->put_bytes < rmBytes))) {
+                            status = STATUS_INVALID_PARAMETER;
+                        } else {
+                            PUCHAR kbuf = NULL;
+                            if (rmBytes > 0U) {
+                                kbuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, rmBytes, 'rMcG');
+                                if (!kbuf) status = STATUS_INSUFFICIENT_RESOURCES;
+                                else {
+                                    __try {
+                                        ProbeForRead((PVOID)(ULONG_PTR)req->put_ptr, rmBytes, 1);
+                                        RtlCopyMemory(kbuf, (PVOID)(ULONG_PTR)req->put_ptr, rmBytes);
+                                        status = STATUS_SUCCESS;
+                                    } __except (EXCEPTION_EXECUTE_HANDLER) {
+                                        status = STATUS_ACCESS_VIOLATION;
+                                    }
+                                }
+                            }
+                            if (NT_SUCCESS(status)) {
+                                ULONG nvSt = 0U, outLen = 0U;
+                                NTSTATUS rSt = GclHwRmControl(&ext->Hw, rmCmd, kbuf, rmBytes, &nvSt, &outLen);
+                                if (NT_SUCCESS(rSt) && rmBytes > 0U && outLen > 0U) {
+                                    ULONG cp = (outLen < rmBytes) ? outLen : rmBytes;
+                                    __try {
+                                        ProbeForWrite((PVOID)(ULONG_PTR)req->put_ptr, cp, 1);
+                                        RtlCopyMemory((PVOID)(ULONG_PTR)req->put_ptr, kbuf, cp);
+                                    } __except (EXCEPTION_EXECUTE_HANDLER) {
+                                        rSt = STATUS_ACCESS_VIOLATION;
+                                    }
+                                }
+                                rep[2] = NT_SUCCESS(rSt) ? 1ULL : 0ULL;
+                                rep[3] = ((ULONGLONG)(ULONG)rSt << 32) | (ULONGLONG)nvSt;
+                                rep[4] = (ULONGLONG)outLen;
+                                status = STATUS_SUCCESS;
+                            }
+                            if (kbuf) ExFreePoolWithTag(kbuf, 'rMcG');
+                        }
                     } else if (hdr[1] == GCL6_OP_HW_STATUS) {
                         if (hdr[2] == 2ULL) {
                             rep[2] = ((ULONGLONG)ext->Hw.HangDiag[0]) | ((ULONGLONG)ext->Hw.HangDiag[1] << 32);

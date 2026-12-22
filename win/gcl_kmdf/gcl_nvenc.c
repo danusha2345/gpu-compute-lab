@@ -6,6 +6,19 @@
 #include "gcl_h264_cavlc.h"
 #include "gcl_video_cubin.h"
 
+typedef struct {
+    uint32_t gop_len;
+    uint32_t rc_mode;
+    uint32_t avg_bitrate;
+    int32_t qp_intra;
+    int32_t qp_inter_p;
+    int32_t qp;
+} gcl_enc_cfg_out_t;
+extern int32_t gcl_enc_skip_sad_y_rs(int32_t qp, uint32_t rc_mode);
+extern int32_t gcl_enc_validate_init_dims_rs(uint32_t width, uint32_t height, int32_t codec);
+extern int32_t gcl_enc_parse_config_rs(const uint8_t *cfg, size_t cfg_len, uint32_t fps_num, uint32_t fps_den, int32_t width, int32_t height, gcl_enc_cfg_out_t *state);
+extern int32_t gcl_enc_fill_preset_config_rs(uint8_t *cfg_body, size_t cfg_len, const uint8_t *profile_guid);
+
 typedef int CUresult;
 typedef uint64_t CUdeviceptr;
 typedef void *CUcontext, *CUmodule, *CUfunction, *CUstream;
@@ -460,17 +473,7 @@ static int NVENCAPI gcl_nvEncGetEncodePresetGUIDs(void *encoder, GCL_GUID guid, 
 }
 static void enc_fill_preset_config(void *presetCfg,int codec) {
     if (!presetCfg) return;
-    /* NV_ENC_PRESET_CONFIG: +0x00 version(4), +0x08 NV_ENC_CONFIG presetCfg */
-    /* NV_ENC_CONFIG: +0x00 ver, +0x04 profileGUID(16), +0x14 gopLength(4), +0x18 frameIntervalP(4),
-     * +0x28 rcParams: +0x00 version, +0x04 rateControlMode, +0x08 constQP(3*4), +0x14 averageBitRate */
-    uint8_t *c = (uint8_t *)presetCfg + 0x08;
-    memcpy(c + 0x04, enc_profile(codec), sizeof(GCL_GUID));
-    *(uint32_t *)(c + 0x14) = 1U;  /* gopLength */
-    *(int32_t *)(c + 0x18)  = 1;   /* frameIntervalP */
-    *(uint32_t *)(c + 0x2c) = 0U;  /* CONSTQP */
-    *(uint32_t *)(c + 0x30) = 24U; /* constQP.qpInterP */
-    *(uint32_t *)(c + 0x34) = 24U; /* constQP.qpInterB */
-    *(uint32_t *)(c + 0x38) = 24U; /* constQP.qpIntra */
+    gcl_enc_fill_preset_config_rs((uint8_t *)presetCfg + 0x08, 0x3C, (const uint8_t *)enc_profile(codec));
 }
 static int NVENCAPI gcl_nvEncGetEncodePresetConfig(void *encoder, GCL_GUID guid, GCL_GUID preset, void *cfg) {
     int codec=enc_codec(encoder,guid);
@@ -487,28 +490,21 @@ static int NVENCAPI gcl_nvEncGetEncodePresetConfigEx(void *encoder, GCL_GUID gui
     return NV_ENC_SUCCESS;
 }
 static void enc_apply_config(gcl_enc_t *e, const uint8_t *cfg) {
+    gcl_enc_cfg_out_t st;
     if (!e || !cfg) return;
-    uint32_t gopLen = *(const uint32_t *)(cfg + 0x14);
-    if (gopLen == 0xFFFFFFFFU) e->gop_len = 30U;
-    else if (gopLen >= 1U) e->gop_len = gopLen;
-    uint32_t rcMode = *(const uint32_t *)(cfg + 0x2c);
-    uint32_t qpInterP = *(const uint32_t *)(cfg + 0x30);
-    uint32_t qpIntra = *(const uint32_t *)(cfg + 0x38);
-    uint32_t avgBr = *(const uint32_t *)(cfg + 0x3c);
-    e->rc_mode = rcMode;
-    e->avg_bitrate = avgBr;
-    if (rcMode == 0) {
-        /* FFmpeg's -qp sets the P quantizer and may scale I separately.
-         * Old in-tree fixtures construct an unversioned partial config. */
-        int versioned = (*(const uint32_t *)cfg != 0);
-        if (qpIntra <= 51 && (versioned || qpIntra)) e->qp_intra = (int)qpIntra;
-        if (qpInterP <= 51 && (versioned || qpInterP)) e->qp_inter_p = (int)qpInterP;
-    } else if ((rcMode == 1 || rcMode == 2) && avgBr > 0) {
-        /* Pick sensible initial QP from bits-per-pixel */
-        double fps = (e->fps_den > 0 && e->fps_num > 0) ? ((double)e->fps_num / (double)e->fps_den) : 30.0;
-        double bpp = (double)avgBr / (fps * (double)(e->width * e->height > 0 ? e->width * e->height : 1));
-        int init_qp = (bpp >= 0.4) ? 18 : (bpp >= 0.15) ? 24 : (bpp >= 0.06) ? 30 : 36;
-        e->qp = init_qp;
+    st.gop_len = e->gop_len;
+    st.rc_mode = e->rc_mode;
+    st.avg_bitrate = e->avg_bitrate;
+    st.qp_intra = e->qp_intra;
+    st.qp_inter_p = e->qp_inter_p;
+    st.qp = e->qp;
+    if (gcl_enc_parse_config_rs(cfg, 0x40, e->fps_num, e->fps_den, e->width, e->height, &st)) {
+        e->gop_len = st.gop_len;
+        e->rc_mode = st.rc_mode;
+        e->avg_bitrate = st.avg_bitrate;
+        e->qp_intra = st.qp_intra;
+        e->qp_inter_p = st.qp_inter_p;
+        e->qp = st.qp;
     }
 }
 
@@ -526,7 +522,7 @@ static int NVENCAPI gcl_nvEncInitializeEncoder(void *encoder, void *initParams) 
     if (codec<0) return NV_ENC_ERR_UNSUPPORTED_DEVICE;
     uint32_t w = *(uint32_t *)(p + 0x24);
     uint32_t h = *(uint32_t *)(p + 0x28);
-    if (!w || !h || ((w | h) & 1U) || w > 4096 || h > 4096) return NV_ENC_ERR_INVALID_PARAM;
+    if (!gcl_enc_validate_init_dims_rs(w, h, 0)) return NV_ENC_ERR_INVALID_PARAM;
     uint32_t fn = *(uint32_t *)(p + 0x34);
     uint32_t fd = *(uint32_t *)(p + 0x38);
     e->fps_num = fn ? fn : 30U;
@@ -550,7 +546,7 @@ static int NVENCAPI gcl_nvEncInitializeEncoder(void *encoder, void *initParams) 
         static const GCL_GUID auto_profile={0xbfd6f8e7,0x233c,0x4341,{0x8b,0x3e,0x48,0x18,0x52,0x38,0x03,0xf4}};
         if(encCfg && memcmp(encCfg+4,&GUID_ZERO,16) && memcmp(encCfg+4,&auto_profile,16)
            && memcmp(encCfg+4,enc_profile(codec),16)) return NV_ENC_ERR_INVALID_PARAM;
-        if(w<64 || h<64 || (codec==1 && ((w|h)&7U)) ||
+        if(!gcl_enc_validate_init_dims_rs(w, h, codec) ||
            e->fps_num>INT_MAX || e->fps_den>INT_MAX || e->gop_len>INT_MAX ||
            (encCfg && *(int32_t *)(encCfg+0x18)>1) || e->rc_mode>1 ||
            (e->rc_mode==1 && (!e->avg_bitrate || e->avg_bitrate>INT_MAX))) {
@@ -724,11 +720,7 @@ static int NVENCAPI gcl_nvEncUnmapInputResource(void *encoder, void *buf) {
  * QP 30, then grow it by half a level per pixel per step. Preserve the
  * existing rate control feedback for bitrate-constrained sessions. */
 static int gcl_enc_skip_sad_y(int qp, uint32_t rc_mode) {
-    if (qp <= 16) return 128;
-    if (rc_mode != 0U) return qp <= 24 ? 512 : (qp <= 32 ? 1024 : 2048);
-    if (qp <= 30) return 512;
-    if (qp >= 42) return 2048;
-    return 512 + 128 * (qp - 30);
+    return gcl_enc_skip_sad_y_rs(qp, rc_mode);
 }
 
 static int enc_cpu_packet(gcl_enc_t *e,gcl_enc_buf_t *bs,const uint8_t *host,

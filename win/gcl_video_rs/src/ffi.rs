@@ -298,3 +298,51 @@ pub unsafe extern "C" fn gcl_h264_check_row_slice_hdr(
     let slice = unsafe { slice::from_raw_parts(ebsp, len) };
     i32::from(crate::nal::check_row_slice_hdr(slice, nal_hdr, expected_first_mb))
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_enc_skip_sad_y_rs(qp: i32, rc_mode: u32) -> i32 {
+    crate::rc::skip_sad_y(qp, rc_mode)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_enc_validate_init_dims_rs(width: u32, height: u32, codec: i32) -> i32 {
+    i32::from(crate::rc::validate_init_dims(width, height, codec))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_enc_parse_config_rs(
+    cfg: *const u8,
+    cfg_len: usize,
+    fps_num: u32,
+    fps_den: u32,
+    width: i32,
+    height: i32,
+    state: *mut crate::rc::EncCfgOut,
+) -> i32 {
+    if cfg.is_null() || state.is_null() {
+        return 0;
+    }
+    let s = unsafe { slice::from_raw_parts(cfg, cfg_len) };
+    i32::from(crate::rc::parse_enc_config(
+        s,
+        fps_num,
+        fps_den,
+        width,
+        height,
+        unsafe { &mut *state },
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_enc_fill_preset_config_rs(
+    cfg_body: *mut u8,
+    cfg_len: usize,
+    profile_guid: *const u8,
+) -> i32 {
+    if cfg_body.is_null() || profile_guid.is_null() {
+        return 0;
+    }
+    let dst = unsafe { slice::from_raw_parts_mut(cfg_body, cfg_len) };
+    let guid = unsafe { &*(profile_guid as *const [u8; 16]) };
+    i32::from(crate::rc::fill_preset_config_body(dst, guid))
+}

@@ -100,6 +100,9 @@ typedef struct {
     int um_ready;
     uint64_t um_epoch;
     uint32_t um_last_pid;
+    uint32_t um_gr_ring_next;
+    uint32_t um_gr_ring_tag[16];
+    uint64_t um_gr_ring_epoch;
     int um_dirty;
     int hw_pending;
     uint32_t pending_tag;
@@ -797,38 +800,41 @@ static CUresult flush_dev_batch(int dev) {
                         }
                         if (!ce2_synced || (int32_t)(ce2_pend - ce2_synced) > 0) um_state[18] = ce2_pend;
                     }
-                    push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x000U >> 2);
-                    push[nw++] = um_state[20] ? um_state[20] : 0xc7c0U;
-                    push[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x2a0U >> 2);
-                    push[nw++] = 0U;
-                    push[nw++] = 0xfe000000U;
-                    push[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x7b0U >> 2);
-                    push[nw++] = 0U;
-                    push[nw++] = 0xff000000U;
-                    if (lmem_va != 0ULL) {
-                        push[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x790U >> 2);
-                        push[nw++] = (uint32_t)(lmem_va >> 32) & 0x1ffffU;
-                        push[nw++] = (uint32_t)lmem_va;
-                        push[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x2e4U >> 2);
-                        push[nw++] = (uint32_t)(lmem_tpc >> 32) & 0xffU;
-                        push[nw++] = (uint32_t)lmem_tpc;
-                        push[nw++] = 0xffU;
-                    }
-                    if (um_state[24] & 1U) {
-                        const uint64_t va_tsc = 0xBF80448000ULL;
-                        const uint64_t va_tic = 0xBF80440000ULL;
-                        push[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x155cU >> 2);
-                        push[nw++] = (uint32_t)(va_tsc >> 32);
-                        push[nw++] = (uint32_t)va_tsc;
-                        push[nw++] = 255U;
-                        push[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x1574U >> 2);
-                        push[nw++] = (uint32_t)(va_tic >> 32);
-                        push[nw++] = (uint32_t)va_tic;
-                        push[nw++] = 1023U;
-                        push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x0244U >> 2);
+                    if (um_state[30] == 0U) {
+                        push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x000U >> 2);
+                        push[nw++] = um_state[20] ? um_state[20] : 0xc7c0U;
+                        push[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x2a0U >> 2);
                         push[nw++] = 0U;
-                        push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x1424U >> 2);
+                        push[nw++] = 0xfe000000U;
+                        push[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x7b0U >> 2);
                         push[nw++] = 0U;
+                        push[nw++] = 0xff000000U;
+                        if (lmem_va != 0ULL) {
+                            push[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x790U >> 2);
+                            push[nw++] = (uint32_t)(lmem_va >> 32) & 0x1ffffU;
+                            push[nw++] = (uint32_t)lmem_va;
+                            push[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x2e4U >> 2);
+                            push[nw++] = (uint32_t)(lmem_tpc >> 32) & 0xffU;
+                            push[nw++] = (uint32_t)lmem_tpc;
+                            push[nw++] = 0xffU;
+                        }
+                        if (um_state[24] & 1U) {
+                            const uint64_t va_tsc = 0xBF80448000ULL;
+                            const uint64_t va_tic = 0xBF80440000ULL;
+                            push[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x155cU >> 2);
+                            push[nw++] = (uint32_t)(va_tsc >> 32);
+                            push[nw++] = (uint32_t)va_tsc;
+                            push[nw++] = 255U;
+                            push[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x1574U >> 2);
+                            push[nw++] = (uint32_t)(va_tic >> 32);
+                            push[nw++] = (uint32_t)va_tic;
+                            push[nw++] = 1023U;
+                            push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x0244U >> 2);
+                            push[nw++] = 0U;
+                            push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x1424U >> 2);
+                            push[nw++] = 0U;
+                        }
+                        um_state[30] = 1U;
                     }
                     push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2b4U >> 2);
                     push[nw++] = (uint32_t)(va_qmd_head >> 8);
@@ -6389,6 +6395,9 @@ typedef struct gcl_graph_s {
     gcl_graph_aux aux[GCL_MAX_GRAPH_NODES];
     uint32_t seg_handle[GCL_MAX_GRAPH_NODES];
     uint32_t seg_len[GCL_MAX_GRAPH_NODES];
+    uint64_t seg_start_qmd_va[GCL_MAX_GRAPH_NODES];
+    uint32_t seg_last_tag[GCL_MAX_GRAPH_NODES];
+    uint64_t seg_last_epoch[GCL_MAX_GRAPH_NODES];
     GCL6_LAUNCH_EX *nodes;
 } gcl_graph;
 
@@ -7128,6 +7137,9 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
                 pkt.put_bytes = (uint32_t)((size_t)run * sizeof(GCL6_LAUNCH_EX));
                 if (gcl_ioctl(dc->h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &pret, NULL) && pr[2] != 0) {
                     ex->seg_handle[off] = (uint32_t)pr[2];
+                    ex->seg_start_qmd_va[off] = pr[6];
+                    ex->seg_last_tag[off] = 0U;
+                    ex->seg_last_epoch[off] = 0ULL;
                     if (!(pr[2] & 511ULL) && getenv("GCL6_GRAPH_STATS"))
                         fprintf(stderr, "[GCL-SEGMENT] dev=%d handle=%llu nodes=%u used=%llu off=%llu bytes=%llu\n",
                                 ex->dev, (unsigned long long)pr[2], run,
@@ -7392,6 +7404,9 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
                     bpkt.put_bytes = (uint32_t)((size_t)run * sizeof(GCL6_LAUNCH_EX));
                     if (gcl_ioctl(dc->h, IOCTL_GCL6_REQ, &bpkt, sizeof(bpkt), &bpkt, sizeof(bpkt), &bret, NULL) && br[2] != 0) {
                         g->seg_handle[off] = (uint32_t)br[2];
+                        g->seg_start_qmd_va[off] = br[6];
+                        g->seg_last_tag[off] = 0U;
+                        g->seg_last_epoch[off] = 0ULL;
                         g->seg_dirty[off] = 0;
                         if (getenv("GCL6_GRAPH_PROF")) {
                             fprintf(stderr, "[nvcuda] graphUpdate fallback rebuild ok old_h=%u new_h=%u off=%u len=%u (gle=%lu)\n",
@@ -7413,6 +7428,7 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
                         return CUDA_ERROR_UNKNOWN;
                     }
                 } else {
+                    g->seg_start_qmd_va[off] = ur[6];
                     g->seg_dirty[off] = 0;
                 }
             }
@@ -7508,25 +7524,136 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
                     }
                 }
             }
-            uint64_t pq[8] = { GCL6_MAGIC, GCL6_OP_GRAPH_EXEC, (uint64_t)g->seg_handle[off], 0,0,0,0,0 };
-            uint64_t pr[8] = { 0 };
-            GCL6_REQ_PKT pkt = { 0 };
-            DWORD pret = 0;
-            pkt.hdr_ptr = (uint64_t)(uintptr_t)pq;
-            pkt.hdr_bytes = sizeof(pq);
-            pkt.rep_ptr = (uint64_t)(uintptr_t)pr;
-            pkt.rep_bytes = sizeof(pr);
-            if (!gcl_ioctl(dc->h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &pret, NULL) || pr[2] != 0) {
-                DWORD gle = GetLastError();
-                dump_hang_diag(dc->h, "GEXEC");
-                fprintf(stderr, "[nvcuda] graphExec fail h=%u prev_h=%u off=%u/%u gle=%lu\n",
-                        g->seg_handle[off], prev_seg_handle, off, g->count, (unsigned long)gle);
-                fflush(stderr);
-                if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
-                return CUDA_ERROR_UNKNOWN;
+            int um_gr_done = 0;
+            uint32_t um_gr_tag = 0U;
+            static int g_no_um_graph = -1;
+            if (g_no_um_graph < 0) g_no_um_graph = (getenv("GCL6_NO_UM_GPFIFO") || getenv("GCL6_NO_UM_GRAPH")) ? 1 : 0;
+            if (!g_no_um_graph && dc->um_ready && g->seg_start_qmd_va[off] != 0ULL &&
+                dc->um.push_va != 0ULL && dc->um.push_bytes >= (24U * 4096U) &&
+                dc->um.sem_va != 0ULL && dc->um.ring_va != 0ULL &&
+                dc->um.userd_va != 0ULL && dc->um.doorbell_va != 0ULL) {
+                if (g_cs_init) EnterCriticalSection(&g_um_cs);
+                volatile uint32_t *um_state = (volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x100);
+                if (um_state[3] == dc->um.userd_sel && (um_state[4] & 1U) == 0U && um_state[30] == 1U) {
+                    volatile uint32_t *sem = (volatile uint32_t *)(uintptr_t)dc->um.sem_va;
+                    uint64_t *ring = (uint64_t *)(uintptr_t)dc->um.ring_va;
+                    volatile uint32_t *gp_put = (volatile uint32_t *)(uintptr_t)(dc->um.userd_va + dc->um.gp_put_off);
+                    volatile uint32_t *doorbell = (volatile uint32_t *)(uintptr_t)(dc->um.doorbell_va + dc->um.doorbell_off);
+                    if (dc->um_gr_ring_epoch != dc->um_epoch) {
+                        memset(dc->um_gr_ring_tag, 0, sizeof(dc->um_gr_ring_tag));
+                        dc->um_gr_ring_next = 0U;
+                        dc->um_gr_ring_epoch = dc->um_epoch;
+                    }
+                    uint32_t rslot = dc->um_gr_ring_next & 15U;
+                    int slot_ok = 1;
+                    if (g->seg_last_epoch[off] == dc->um_epoch && g->seg_last_tag[off] != 0U) {
+                        uint32_t wt = g->seg_last_tag[off], sp = 0U;
+                        while ((int32_t)(*sem - wt) < 0) {
+                            if ((++sp & 1023U) == 0U) {
+                                if (sp >= 4000000U) { slot_ok = 0; break; }
+                                _mm_pause();
+                            }
+                        }
+                    }
+                    if (slot_ok && dc->um_gr_ring_tag[rslot] != 0U) {
+                        uint32_t wt = dc->um_gr_ring_tag[rslot], sp = 0U;
+                        while ((int32_t)(*sem - wt) < 0) {
+                            if ((++sp & 1023U) == 0U) {
+                                if (sp >= 4000000U) { slot_ok = 0; break; }
+                                _mm_pause();
+                            }
+                        }
+                    }
+                    if (slot_ok) {
+                        uint32_t ce2_pend = um_state[17];
+                        uint32_t ce2_synced = um_state[18];
+                        int ce2_need = (ce2_pend != 0U && (int32_t)(ce2_pend - ce2_synced) > 0);
+                        uint32_t prev_tag = um_state[0];
+                        uint32_t tag = prev_tag + 1U;
+                        uint32_t next_put = um_state[1] & 511U;
+                        const uint64_t va_sem = 0x8040400000ULL + 12ULL * 4096ULL;
+                        if (!tag) {
+                            tag = 1U;
+                            *sem = 0U;
+                            memset(dc->um_gr_ring_tag, 0, sizeof(dc->um_gr_ring_tag));
+                        }
+                        uint32_t *gslot = (uint32_t *)((uint8_t *)(uintptr_t)dc->um.push_va + 23U * 4096U + (size_t)rslot * 256U);
+                        uint64_t va_slot = 0x8040400000ULL + (208ULL + 23ULL) * 4096ULL + (uint64_t)rslot * 256ULL;
+                        uint32_t gnw = 0U;
+                        if (prev_tag != 0U && tag != 1U && (int32_t)(*sem - prev_tag) < 0) {
+                            gslot[gnw++] = (1U << 29) | (5U << 16) | (0U << 13) | (0x5cU >> 2);
+                            gslot[gnw++] = (uint32_t)va_sem;
+                            gslot[gnw++] = (uint32_t)(va_sem >> 32) & 0xFFU;
+                            gslot[gnw++] = prev_tag;
+                            gslot[gnw++] = 0U;
+                            gslot[gnw++] = 0x00000003U; /* ACQ_CIRC_GEQ (same-channel va_sem) */
+                        }
+                        if (ce2_need && (int32_t)(*(volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x380) - ce2_pend) < 0) {
+                            uint64_t va_ce2_sem = va_sem + 0x380ULL;
+                            gslot[gnw++] = (1U << 29) | (5U << 16) | (0U << 13) | (0x5cU >> 2);
+                            gslot[gnw++] = (uint32_t)va_ce2_sem;
+                            gslot[gnw++] = (uint32_t)(va_ce2_sem >> 32) & 0xFFU;
+                            gslot[gnw++] = ce2_pend;
+                            gslot[gnw++] = 0U;
+                            gslot[gnw++] = 0x00001003U; /* ACQ_CIRC_GEQ | SWITCH_EN (cross-channel CE2) */
+                            um_state[18] = ce2_pend;
+                        } else if (ce2_need) {
+                            um_state[18] = ce2_pend;
+                        }
+                        gslot[gnw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2b4U >> 2);
+                        gslot[gnw++] = (uint32_t)(g->seg_start_qmd_va[off] >> 8);
+                        gslot[gnw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2c0U >> 2);
+                        gslot[gnw++] = 3U;
+                        gslot[gnw++] = (1U << 29) | (5U << 16) | (0U << 13) | (0x5cU >> 2);
+                        gslot[gnw++] = (uint32_t)va_sem;
+                        gslot[gnw++] = (uint32_t)(va_sem >> 32) & 0xFFU;
+                        gslot[gnw++] = tag;
+                        gslot[gnw++] = 0U;
+                        gslot[gnw++] = 0x00100001U; /* OPERATION_RELEASE | RELEASE_WFI_EN */
+                        ring[next_put] = va_slot | ((uint64_t)gnw << 42);
+                        next_put = (next_put + 1U) & 511U;
+                        um_state[0] = tag;
+                        um_state[1] = next_put;
+                        um_state[8] = tag;
+                        _mm_sfence();
+                        MemoryBarrier();
+                        um_state[2] = 1U;
+                        *gp_put = next_put;
+                        _mm_sfence();
+                        *doorbell = dc->um.runlist << 16;
+                        g->seg_last_tag[off] = tag;
+                        g->seg_last_epoch[off] = dc->um_epoch;
+                        dc->um_gr_ring_tag[rslot] = tag;
+                        dc->um_gr_ring_next = (rslot + 1U) & 15U;
+                        dc->um_dirty = 1;
+                        um_gr_tag = tag;
+                        um_gr_done = 1;
+                    }
+                }
+                if (g_cs_init) LeaveCriticalSection(&g_um_cs);
+            }
+            if (!um_gr_done) {
+                uint64_t pq[8] = { GCL6_MAGIC, GCL6_OP_GRAPH_EXEC, (uint64_t)g->seg_handle[off], 0,0,0,0,0 };
+                uint64_t pr[8] = { 0 };
+                GCL6_REQ_PKT pkt = { 0 };
+                DWORD pret = 0;
+                pkt.hdr_ptr = (uint64_t)(uintptr_t)pq;
+                pkt.hdr_bytes = sizeof(pq);
+                pkt.rep_ptr = (uint64_t)(uintptr_t)pr;
+                pkt.rep_bytes = sizeof(pr);
+                if (!gcl_ioctl(dc->h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &pret, NULL) || pr[2] != 0) {
+                    DWORD gle = GetLastError();
+                    dump_hang_diag(dc->h, "GEXEC");
+                    fprintf(stderr, "[nvcuda] graphExec fail h=%u prev_h=%u off=%u/%u gle=%lu\n",
+                            g->seg_handle[off], prev_seg_handle, off, g->count, (unsigned long)gle);
+                    fflush(stderr);
+                    if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
+                    return CUDA_ERROR_UNKNOWN;
+                }
+                um_gr_tag = (uint32_t)pr[3];
             }
             dc->hw_pending = 1;
-            dc->pending_tag = (uint32_t)pr[3];
+            dc->pending_tag = um_gr_tag;
             dc->nb_graph_tag = gcl_stream_is_nb_raw(hStream) ? dc->pending_tag : 0U;
             dc->nb_graph_stream = (uint64_t)(uintptr_t)hStream;
             dc->nb_graph_epoch = dc->um_epoch;

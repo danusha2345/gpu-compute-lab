@@ -851,7 +851,7 @@ VOID Gcl6EvtIoDeviceControl(
             lens[3] = PAGE_SIZE;
             lens[4] = PAGE_SIZE;
             lens[5] = PAGE_SIZE;
-            lens[6] = 2U * PAGE_SIZE;                              /* 8 KiB: PushBuf Bank 0 & 1 */
+            lens[6] = 24U * PAGE_SIZE;                             /* 96 KiB: PushBuf Bank 0..1 + UM graph ring page 23 */
             cts[0] = MmCached; cts[1] = MmCached; cts[2] = MmCached; cts[3] = MmCached;
             cts[4] = MmNonCached; cts[5] = MmNonCached; cts[6] = MmCached;
             if (ext->UmProcess) {
@@ -1393,7 +1393,12 @@ VOID Gcl6EvtIoDeviceControl(
                                 if (NT_SUCCESS(status)) {
                                     if (isUpd) {
                                         status = GclHwGraphUpdate(&ext->Hw, inHandle, items, metas, count);
-                                        if (NT_SUCCESS(status)) rep[2] = 1ULL;
+                                        if (NT_SUCCESS(status)) {
+                                            rep[2] = 1ULL;
+                                            if (inHandle >= 1U && inHandle <= GCL_MAX_GRAPHS && !ext->Hw.Graphs[inHandle - 1U].IsDag) {
+                                                rep[6] = ext->Hw.Graphs[inHandle - 1U].StartQmdVa;
+                                            }
+                                        }
                                     } else {
                                         status = GclHwGraphBuild(&ext->Hw, items, metas, count, &handle);
                                         if (NT_SUCCESS(status)) {
@@ -1402,6 +1407,7 @@ VOID Gcl6EvtIoDeviceControl(
                                                 rep[3] = ext->Hw.GraphArenaUsed;
                                                 rep[4] = ext->Hw.Graphs[handle - 1U].ArenaOff;
                                                 rep[5] = ext->Hw.Graphs[handle - 1U].ArenaBytes;
+                                                rep[6] = (!ext->Hw.Graphs[handle - 1U].IsDag) ? ext->Hw.Graphs[handle - 1U].StartQmdVa : 0ULL;
                                             }
                                             rep[2] = (ULONGLONG)handle;
                                         }

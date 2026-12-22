@@ -170,7 +170,13 @@ extern int gcl_nvml_rs_rigel_fan_slot8(int dev, uint32_t num_fans, uint64_t min_
 extern int gcl_nvml_rs_rigel_rm_slot32(int dev, gcl_rs_rm_fn rm, uint8_t *scratch, uint32_t cap, uint32_t rm_cmd, uint8_t *user_buf, uint32_t user_sz, uint32_t cached_therm_mask);
 static int rs_rm_cb(int dev, uint32_t cmd, uint8_t *buf, uint32_t len, uint32_t *out_nv) {
     if (!f_rmctrl) return -1;
-    return f_rmctrl(dev, cmd, buf, len, out_nv);
+    int rc = f_rmctrl(dev, cmd, buf, len, out_nv);
+    if ((rc != 0 || (out_nv && *out_nv != 0U)) && nvml_log_on()) {
+        fprintf(stderr, "[nvml] rs_rm_cb FAIL dev=%d cmd=0x%08x len=%u rc=%d nv=0x%08x\n",
+                dev, cmd, len, rc, out_nv ? *out_nv : 0xFFFFFFFFU);
+        fflush(stderr);
+    }
+    return rc;
 }
 
 static BOOL CALLBACK init_rm_cs(PINIT_ONCE o, PVOID p, PVOID *c) {
@@ -199,6 +205,10 @@ static int rm_call_locked(int dev, uint32_t cmd, uint32_t len, uint32_t *out_nv)
     uint32_t nv = 0xFFFFFFFFU;
     int rc = f_rmctrl(dev, cmd, g_rm_buf, len, &nv);
     if (out_nv) *out_nv = nv;
+    if ((rc != 0 || nv != 0U) && nvml_log_on()) {
+        fprintf(stderr, "[nvml] rm_call FAIL dev=%d cmd=0x%08x len=%u rc=%d nv=0x%08x\n", dev, cmd, len, rc, nv);
+        fflush(stderr);
+    }
     return (rc == 0 && nv == 0U) ? 0 : -1;
 }
 static gcl_nvml_caps *nvml_get_caps(int idx) {
@@ -1090,6 +1100,7 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceSetGpuLockedClocks(nvmlDevice_t dev
     EnterCriticalSection(&g_rm_cs);
     int r = gcl_nvml_rs_set_gpu_locked_clocks(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf), minGpuClockMHz, maxGpuClockMHz);
     LeaveCriticalSection(&g_rm_cs);
+    if (nvml_log_on()) { fprintf(stderr, "[nvml] SetGpuLockedClocks(dev=%d, %u, %u) -> rc=%d\n", idx, minGpuClockMHz, maxGpuClockMHz, r); fflush(stderr); }
     return r;
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceResetGpuLockedClocks(nvmlDevice_t dev) {

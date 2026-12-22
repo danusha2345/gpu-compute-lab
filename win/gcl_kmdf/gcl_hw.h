@@ -159,6 +159,7 @@ typedef struct _GCL_PREBUILT_GRAPH {
     ULONG LmemPatchOff;
     ULONGLONG BuiltLocalMemVa;
     ULONGLONG BuiltLocalMemPerTpc;
+    ULONG BuiltTexGen;
     ULONG LastTag;
     ULONG TailQmd[64];
 } GCL_PREBUILT_GRAPH;
@@ -405,6 +406,10 @@ typedef struct _GCL_HW_CTX {
     BOOLEAN TlbDirty;
     BOOLEAN PushInit;
     BOOLEAN Qmd0Init;
+    BOOLEAN ChannelStateInit;
+    ULONGLONG ChannelStateLmemVa;
+    ULONGLONG ChannelStateLmemTpc;
+    ULONG ChannelStateTexGen;
     LONGLONG QpcFreq;
 
     /* Pending kernel submission (1..GCL_BATCH_SLOTS sharing Code/Cb2) */

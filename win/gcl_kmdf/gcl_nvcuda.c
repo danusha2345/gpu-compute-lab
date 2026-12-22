@@ -2089,6 +2089,26 @@ static int gcl_graph_prof_on(void) {
     if (cached < 0) cached = getenv("GCL6_GRAPH_PROF") ? 1 : 0;
     return cached;
 }
+static size_t gcl_h2d_unpin_cap(void) {
+    static size_t cached = (size_t)-1;
+    if (cached == (size_t)-1) {
+        const char *ev = getenv("GCL6_H2D_UNPIN_CAP_MB");
+        long long mb = (ev && ev[0]) ? _atoi64(ev) : 4LL;
+        if (mb < 0) mb = 0;
+        cached = (size_t)mb << 20;
+    }
+    return cached;
+}
+static size_t gcl_d2h_unpin_cap(void) {
+    static size_t cached = (size_t)-1;
+    if (cached == (size_t)-1) {
+        const char *ev = getenv("GCL6_D2H_UNPIN_CAP_MB");
+        long long mb = (ev && ev[0]) ? _atoi64(ev) : 4LL;
+        if (mb < 0) mb = 0;
+        cached = (size_t)mb << 20;
+    }
+    return cached;
+}
 static uint64_t gcl_h2d_ring_snapshot_bank(int dev, const void *src, size_t n, uint32_t *out_bank);
 static uint64_t gcl_h2d_ring_snapshot(int dev, const void *src, size_t n);
 static void gcl_h2d_ring_ensure(int dev);
@@ -2142,7 +2162,7 @@ static CUresult cuMemcpyHtoD_v2_impl(CUdeviceptr dstDevice, const void *srcHost,
         gcl_drv_dev *dc = &g_devs[b->dev];
         uint64_t uva = ((((uintptr_t)srcHost) & 15) == 0 || (uva_in && (uva_in & 15) == 0)) ? uva_in : 0ULL;
         int ce2_live = (dc->um_ready && ((((volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x100))[19] & 1U) != 0U));
-        if (!uva && ByteCount <= (4U << 20) && !dc->sticky_err) gcl_h2d_ring_ensure(b->dev);
+        if (!uva && ByteCount <= gcl_h2d_unpin_cap() && !dc->sticky_err) gcl_h2d_ring_ensure(b->dev);
         int use_dev_cs = dc->dev_cs_init;
         if (use_dev_cs) EnterCriticalSection(&dc->dev_cs); else if (g_cs_init) EnterCriticalSection(&g_um_cs);
         if (dc->hw_pending && dc->gr_all_nonblocking && dc->nb_graph_tag != 0U && ce2_live && (uva || ByteCount <= GCL_H2D_RING_BANK)) {
@@ -2196,7 +2216,7 @@ static CUresult cuMemcpyHtoD_v2_impl(CUdeviceptr dstDevice, const void *srcHost,
                 return CUDA_SUCCESS;
             }
         }
-        if (!uva && ByteCount <= (4U << 20) && !dc->sticky_err && dc->h2d_ring_host && dc->h2d_ring_va) {
+        if (!uva && ByteCount <= gcl_h2d_unpin_cap() && !dc->sticky_err && dc->h2d_ring_host && dc->h2d_ring_va) {
             if (dc->h2d_ring_ce2_tag[0] != 0U && dc->um_ready) {
                 if (gcl_wait_ce2_tag(dc, dc->h2d_ring_ce2_tag[0]) == CUDA_SUCCESS)
                     dc->h2d_ring_ce2_tag[0] = 0U;
@@ -2429,7 +2449,7 @@ static CUresult cuMemcpyDtoH_v2_impl(void *dstHost, CUdeviceptr srcDevice, size_
             if (ok_u) return CUDA_SUCCESS;
         }
     }
-    if (!uva_in && ByteCount >= 16 && ByteCount <= (4U << 20) && (((off | ByteCount) & 15) == 0) && !g_devs[b->dev].sticky_err) {
+    if (!uva_in && ByteCount >= 16 && ByteCount <= gcl_d2h_unpin_cap() && (((off | ByteCount) & 15) == 0) && !g_devs[b->dev].sticky_err) {
         gcl_drv_dev *dc = &g_devs[b->dev];
         gcl_d2h_stg_ensure(b->dev);
         int d2h_dev_cs = dc->dev_cs_init;

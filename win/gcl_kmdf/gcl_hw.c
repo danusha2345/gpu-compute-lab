@@ -477,6 +477,18 @@ static __inline u32 GclMaxSmemBytesForBoot0(_In_ u32 Boot0)
     return 102400U;                                         /* Ampere/Ada/Blackwell: 100 KiB */
 }
 
+static __inline u32 GclSassVersionForBoot0(_In_ u32 Boot0)
+{
+    u32 chip = (Boot0 >> 20) & 0x1FFU;
+    if (chip >= 0x160U && chip <= 0x16FU) return 0x75U; /* Turing */
+    if (chip == 0x170U) return 0x80U;                   /* GA100 */
+    if (chip >= 0x172U && chip <= 0x17FU) return 0x86U; /* Ampere GA10x */
+    if (chip >= 0x180U && chip <= 0x18FU) return 0x90U; /* Hopper */
+    if (chip >= 0x190U && chip <= 0x19FU) return 0x89U; /* Ada Lovelace */
+    if (chip >= 0x1B0U && chip <= 0x1BFU) return 0xC0U; /* Blackwell */
+    return 0x86U;
+}
+
 static __inline u32 GclSmemCfgForBytes(_In_ u32 Bytes)
 {
     if (Bytes > 167936U) return 58U; /* 228 KiB (Hopper) */
@@ -596,14 +608,15 @@ static NTSTATUS GclHwEnsureLocalMem(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG MaxLmemBy
 
     if (MaxLmemBytes == 0U) return STATUS_SUCCESS;
     if (MaxLmemBytes > 0x00fffda0U) return STATUS_INVALID_PARAMETER;
-    perThread = GclLmemHighSize(MaxLmemBytes);
-    /* Pre-size initial SLM pool to >=1536 B/thread (~189 MiB on 42 TPCs, < old 64-TPC
-     * 1024 B pool of 192 MiB) so subsequent larger-frame kernels stay on async UM GPFIFO
-     * instead of stalling live non-blocking spin-wait graphs during reallocation. */
-    if (perThread < 1536U) perThread = 1536U;
-    if (Hw->LocalMemVa != 0ULL && Hw->LocalMemPerThread >= perThread) {
+    ULONG minPerThread = GclLmemHighSize(MaxLmemBytes);
+    if (Hw->LocalMemVa != 0ULL && Hw->LocalMemPerThread >= minPerThread) {
         return STATUS_SUCCESS;
     }
+    /* Pre-size initial SLM pool to >=1536 B/thread (~189 MiB on 42 TPCs, < old 64-TPC
+     * 1024 B pool of 192 MiB) so subsequent larger-frame kernels stay on async UM GPFIFO
+     * instead of stalling live non-blocking spin-wait graphs during reallocation.
+     * Under tight VRAM pressure, fall back to exact minPerThread (>=2 MiB aligned). */
+    perThread = (minPerThread < 1536U) ? 1536U : minPerThread;
     if (!Hw->HwReady || !Hw->VramReady) {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -612,33 +625,41 @@ static NTSTATUS GclHwEnsureLocalMem(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG MaxLmemBy
 
     /* 32 threads/warp (512B aligned), arch warps/SM, 2 SM/TPC (1 on Turing), 32 KiB aligned */
     warpsPerSm = GclMaxWarpsPerSmForBoot0(Hw->Boot0);
-    {
+    hwTpcs = GclQueryTotalTpcs(Hw);
+    needTpcs = hwTpcs ? (ULONGLONG)hwTpcs : 64ULL;
+    for (;;) {
         u32 chip = (Hw->Boot0 >> 20) & 0x1ffU;
         ULONGLONG smPerTpc = (chip >= 0x160U) ? 2ULL : 1ULL;
         perWarp = ((ULONGLONG)perThread * 32ULL + 0x1ffULL) & ~0x1ffULL;
         perTpc = (perWarp * warpsPerSm * smPerTpc + 0x7fffULL) & ~0x7fffULL;
-    }
-    hwTpcs = GclQueryTotalTpcs(Hw);
-    needTpcs = hwTpcs ? (ULONGLONG)hwTpcs : 64ULL;
-    totalBytes = (perTpc * needTpcs + 0x1fffffULL) & ~0x1fffffULL;
-    /* Keep LocalMemVa 2 MiB aligned via GclHwMapBigVram (needPages > 4096). */
-    if (totalBytes < 0x01200000ULL) totalBytes = 0x01200000ULL;
-
-    /* Allocate new backing BEFORE freeing old so failure preserves existing LocalMemVa. */
-    st = GclHwAllocVramTop(Hw, totalBytes, &newVa, &newPhys, &newPages);
-    if (!NT_SUCCESS(st) && Hw->LocalMemVa != 0ULL && Hw->LocalMemPages != 0U) {
-        GclHwFreeVram(Hw, Hw->LocalMemVa, Hw->LocalMemPhys, Hw->LocalMemPages);
-        Hw->LocalMemVa = 0ULL;
-        Hw->LocalMemPhys = 0ULL;
-        Hw->LocalMemPages = 0U;
-        Hw->LocalMemPerTpc = 0ULL;
-        Hw->LocalMemPerThread = 0U;
-        Hw->PushInit = FALSE;
-        Hw->Qmd0Init = FALSE;
-        Hw->ChannelStateInit = FALSE; Hw->LastReleaseWfi = FALSE;
-        Hw->LastGraphHandle = 0U;
-        freedOld = TRUE;
+        totalBytes = (perTpc * needTpcs + 0x1fffffULL) & ~0x1fffffULL;
+        /* Keep LocalMemVa 2 MiB aligned; use 18 MiB minimum for pre-sized pool, 2 MiB under tight VRAM. */
+        if (perThread > minPerThread) {
+            if (totalBytes < 0x01200000ULL) totalBytes = 0x01200000ULL;
+        } else {
+            if (totalBytes < 0x00200000ULL) totalBytes = 0x00200000ULL;
+        }
+        /* Allocate new backing BEFORE freeing old so failure preserves existing LocalMemVa. */
         st = GclHwAllocVramTop(Hw, totalBytes, &newVa, &newPhys, &newPages);
+        if (!NT_SUCCESS(st) && perThread > minPerThread) {
+            perThread = minPerThread;
+            continue;
+        }
+        if (!NT_SUCCESS(st) && Hw->LocalMemVa != 0ULL && Hw->LocalMemPages != 0U && !freedOld) {
+            GclHwFreeVram(Hw, Hw->LocalMemVa, Hw->LocalMemPhys, Hw->LocalMemPages);
+            Hw->LocalMemVa = 0ULL;
+            Hw->LocalMemPhys = 0ULL;
+            Hw->LocalMemPages = 0U;
+            Hw->LocalMemPerTpc = 0ULL;
+            Hw->LocalMemPerThread = 0U;
+            Hw->PushInit = FALSE;
+            Hw->Qmd0Init = FALSE;
+            Hw->ChannelStateInit = FALSE; Hw->LastReleaseWfi = FALSE;
+            Hw->LastGraphHandle = 0U;
+            freedOld = TRUE;
+            st = GclHwAllocVramTop(Hw, totalBytes, &newVa, &newPhys, &newPages);
+        }
+        break;
     }
     if (!NT_SUCCESS(st)) {
         if (freedOld) GclPublishUmState(Hw);
@@ -756,6 +777,47 @@ static ULONG GclEmitComputePush(_Inout_ GCL_HW_CTX *Hw, _Out_writes_(64) u32 *Pu
     Push[nw++] = (u32)(VaQmd >> 8);
     Push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2c0U >> 2);
     Push[nw++] = 3U;
+    return nw;
+}
+
+static ULONG GclEmitChannelState(_Inout_ GCL_HW_CTX *Hw, _Out_writes_(32) u32 *Push)
+{
+    ULONG nw = 0U;
+    Push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x000U >> 2);
+    Push[nw++] = Hw->ComputeClass ? Hw->ComputeClass : 0xc7c0U;
+    Push[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x2a0U >> 2);
+    Push[nw++] = 0U;
+    Push[nw++] = 0xfe000000U;
+    Push[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x7b0U >> 2);
+    Push[nw++] = 0U;
+    Push[nw++] = 0xff000000U;
+    if (Hw->LocalMemVa != 0ULL) {
+        Push[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x790U >> 2);
+        Push[nw++] = (u32)(Hw->LocalMemVa >> 32) & 0x1ffffU;
+        Push[nw++] = (u32)Hw->LocalMemVa;
+        Push[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x2e4U >> 2);
+        Push[nw++] = (u32)(Hw->LocalMemPerTpc >> 32) & 0xffU;
+        Push[nw++] = (u32)Hw->LocalMemPerTpc;
+        Push[nw++] = 0xffU;
+    }
+    if (Hw->TexPoolBuf.Pa) {
+        Push[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x155cU >> 2);
+        Push[nw++] = (u32)(GCL_TSC_VA >> 32);
+        Push[nw++] = (u32)GCL_TSC_VA;
+        Push[nw++] = 255U;
+        Push[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x1574U >> 2);
+        Push[nw++] = (u32)(GCL_TIC_VA >> 32);
+        Push[nw++] = (u32)GCL_TIC_VA;
+        Push[nw++] = 1023U;
+        Push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x0244U >> 2);
+        Push[nw++] = 0U;
+        Push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x1424U >> 2);
+        Push[nw++] = 0U;
+    }
+    Hw->ChannelStateInit = TRUE;
+    Hw->ChannelStateLmemVa = Hw->LocalMemVa;
+    Hw->ChannelStateLmemTpc = Hw->LocalMemPerTpc;
+    Hw->ChannelStateTexGen = Hw->TexPoolGen;
     return nw;
 }
 
@@ -1057,7 +1119,7 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
             u64 sCodeVa = useMeta ? Hw->PendingMeta[s].CodeVa : vaCode;
             qmd[48] = (u32)sCodeVa;
             qmd[49] = (u32)(sCodeVa >> 32);
-            qmd[51] = 0x86U << 24;
+            qmd[51] = GclSassVersionForBoot0(Hw->Boot0) << 24;
         }
         qmd[23] = (barriers << 27); /* NVC7C0_QMDV03_00_BARRIER_COUNT MW(767:763) from EIATTR_NUM_BARRIERS */
         qmd[5] = (s == 0 && Hw->DataDirty) ? (0x3fU << 26)
@@ -4461,10 +4523,17 @@ NTSTATUS GclHwGraphBuild(
         totalBytes += 256U;
     }
     if (isDag) {
-        ULONG numHeads = 0U, numJoins = 0U;
-        ULONG hdrWords = 8U + (Hw->LocalMemVa != 0ULL ? 7U : 0U) + (Hw->TexPoolBuf.Pa != 0ULL ? (Hw->TexPoolGen ? 12U : 8U) : 0U);
+        ULONG numHeads = 0U, numJoins = 0U, depResetNodes = 0U;
+        BOOLEAN emitDagState = (!Hw->ChannelStateInit ||
+                                Hw->ChannelStateLmemVa != Hw->LocalMemVa ||
+                                Hw->ChannelStateLmemTpc != Hw->LocalMemPerTpc ||
+                                Hw->ChannelStateTexGen != Hw->TexPoolGen) ? TRUE : FALSE;
+        ULONG hdrWords = emitDagState
+            ? (8U + (Hw->LocalMemVa != 0ULL ? 7U : 0U) + (Hw->TexPoolBuf.Pa != 0ULL ? (Hw->TexPoolGen ? 12U : 8U) : 0U))
+            : 0U;
         for (s = 0; s < Count; s++) {
             if (Items[s].rep[3] & GCL6_DAG_FLAG_HEAD) numHeads++;
+            if (((Items[s].rep[3] >> GCL6_DAG_DEP_CNT_SHIFT) & GCL6_DAG_DEP_CNT_MASK) > 0ULL) depResetNodes++;
             if (s + 1U < Count && (Items[s].rep[3] & GCL6_DAG_FLAG_TAIL_SEM)) {
                 ULONG semSlot = (ULONG)((Items[s].rep[3] >> GCL6_DAG_SEM_SHIFT) & GCL6_DAG_SEM_MASK);
                 usedSemMask |= (1U << (semSlot & 15U));
@@ -4486,7 +4555,7 @@ NTSTATUS GclHwGraphBuild(
         if (numHeads == 0U) {
             isDag = FALSE;
         } else {
-            pushWords = hdrWords + 6U * numUsedSems + 4U * numHeads + 6U * numJoins;
+            pushWords = hdrWords + 4U * depResetNodes + 6U * numUsedSems + 4U * numHeads + 6U * numJoins;
             pushBytes = (pushWords * 4U + 255U) & ~255U;
             if (pushBytes + 256U > GCL_CODE_ARENA_CHUNK_BYTES) {
                 isDag = FALSE;
@@ -4512,6 +4581,7 @@ NTSTATUS GclHwGraphBuild(
     chunkUsed = 0U;
 
     ULONG waveIdx = 0U;
+    u64 prevCb2Va = 0ULL, prevCb3Va = 0ULL, prevCb4Va = 0ULL;
     for (s = 0; s < Count; s++) {
         const GCL6_LAUNCH_EX *l = &Items[s];
         const GCL_BATCH_META *m = &Metas[s];
@@ -4562,7 +4632,8 @@ NTSTATUS GclHwGraphBuild(
         qmd = (u32 *)(stage + chunkUsed);
         chunkUsed += 256U;
         RtlZeroMemory(qmd, 64 * sizeof(u32));
-        qmd[4] = 1U << 6;
+        ULONG depCnt = isDag ? (ULONG)((l->rep[3] >> GCL6_DAG_DEP_CNT_SHIFT) & GCL6_DAG_DEP_CNT_MASK) : 0U;
+        qmd[4] = (1U << 6) | ((depCnt & 0xFFFFU) << 14);
         qmd[5] = (s == 0U) ? (0x28U << 26) : (0x08U << 26);
         {
             BOOLEAN hasTailSem = (isDag && (s + 1U < Count) && ((l->rep[3] & GCL6_DAG_FLAG_TAIL_SEM) != 0ULL)) ? TRUE : FALSE;
@@ -4574,8 +4645,9 @@ NTSTATUS GclHwGraphBuild(
                 ULONG nextIdx = (ULONG)(l->rep[3] & GCL6_DAG_NEXT_MASK);
                 if (nextIdx < Count && nextIdx != s) {
                     u64 nextVa = baseVa + (ULONGLONG)nodeQmdOff[nextIdx];
+                    u32 depAction = ((l->rep[3] & GCL6_DAG_FLAG_DEP_DECR) != 0ULL) ? 4U : 1U;
                     qmd[15] = (u32)(nextVa >> 8);
-                    qmd[16] = 1U | (1U << 1) | (1U << 4);
+                    qmd[16] = (depAction == 4U) ? (1U | (4U << 1)) : (1U | (1U << 1) | (1U << 4));
                 }
             } else if (s + 1U < Count) {
                 u64 nextVa = baseVa + (ULONGLONG)nodeQmdOff[s + 1U];
@@ -4596,21 +4668,25 @@ NTSTATUS GclHwGraphBuild(
             }
         }
         qmd[32] = (u32)vaCb;
-        qmd[33] = (u32)(vaCb >> 32) | (1U << 18) | ((cbSz / 16U) << 19);
+        qmd[33] = (u32)(vaCb >> 32) | (1U << 17) | (1U << 18) | ((cbSz / 16U) << 19);
         if (m->Cb2Va && m->Cb2Bytes > 0U && m->Cb2Bytes <= GCL_CB2_MAX_BYTES) {
             u32 c2Units = (m->Cb2Bytes + 15U) / 16U;
+            u32 cb2Flags = (s == 0U || m->Cb2Va != prevCb2Va) ? ((1U << 17) | (1U << 18)) : 0U;
             qmd[20] |= (1U << 2);
             qmd[36] = (u32)m->Cb2Va;
-            qmd[37] = (u32)(m->Cb2Va >> 32) | (1U << 18) | (c2Units << 19);
+            qmd[37] = (u32)(m->Cb2Va >> 32) | cb2Flags | (c2Units << 19);
+            prevCb2Va = m->Cb2Va;
         }
         {
             u64 vaCb3 = (m->Cb3Va && m->Cb3Bytes) ? m->Cb3Va : GCL_CB3_EXT_VA;
             u32 lenCb3 = (m->Cb3Va && m->Cb3Bytes) ? m->Cb3Bytes : Hw->Cb3Bytes;
             if (lenCb3 > 0U && lenCb3 <= GCL_CB3_MAX_BYTES) {
                 u32 c3Units = (lenCb3 + 15U) / 16U;
+                u32 cb3Flags = (s == 0U || vaCb3 != prevCb3Va) ? ((1U << 17) | (1U << 18)) : 0U;
                 qmd[20] |= (1U << 3);
                 qmd[38] = (u32)vaCb3;
-                qmd[39] = (u32)(vaCb3 >> 32) | (1U << 18) | (c3Units << 19);
+                qmd[39] = (u32)(vaCb3 >> 32) | cb3Flags | (c3Units << 19);
+                prevCb3Va = vaCb3;
             }
         }
         {
@@ -4618,15 +4694,17 @@ NTSTATUS GclHwGraphBuild(
             u32 lenCb4 = (m->Cb4Va && m->Cb4Bytes) ? m->Cb4Bytes : Hw->Cb4Bytes;
             if (lenCb4 > 0U && lenCb4 <= GCL_CB4_MAX_BYTES) {
                 u32 c4Units = (lenCb4 + 15U) / 16U;
+                u32 cb4Flags = (s == 0U || vaCb4 != prevCb4Va) ? ((1U << 17) | (1U << 18)) : 0U;
                 qmd[20] |= (1U << 4);
                 qmd[40] = (u32)vaCb4;
-                qmd[41] = (u32)(vaCb4 >> 32) | (1U << 18) | (c4Units << 19);
+                qmd[41] = (u32)(vaCb4 >> 32) | cb4Flags | (c4Units << 19);
+                prevCb4Va = vaCb4;
             }
         }
         qmd[48] = (u32)sCodeVa;
         qmd[49] = (u32)(sCodeVa >> 32);
         qmd[50] = lmemAligned & 0x00ffffffU;
-        qmd[51] = 0x86U << 24;
+        qmd[51] = GclSassVersionForBoot0(Hw->Boot0) << 24;
         if (isDag && (l->rep[3] & GCL6_DAG_FLAG_WAVE_JOIN)) waveIdx++;
     }
 
@@ -4642,43 +4720,48 @@ NTSTATUS GclHwGraphBuild(
         }
         pb = (u32 *)(stage + chunkUsed);
         RtlZeroMemory(pb, pushBytes + 256U);
-        pb[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x000U >> 2);
-        pb[nw++] = Hw->ComputeClass ? Hw->ComputeClass : 0xc7c0U;
-        pb[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x2a0U >> 2);
-        pb[nw++] = 0U;
-        pb[nw++] = 0xfe000000U;
-        pb[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x7b0U >> 2);
-        pb[nw++] = 0U;
-        pb[nw++] = 0xff000000U;
         Hw->Graphs[slot].LmemPatchOff = 0U;
-        if (Hw->LocalMemVa != 0ULL) {
-            Hw->Graphs[slot].LmemPatchOff = nw;
-            pb[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x790U >> 2);
-            pb[nw++] = (u32)(Hw->LocalMemVa >> 32) & 0x1ffffU;
-            pb[nw++] = (u32)Hw->LocalMemVa;
-            pb[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x2e4U >> 2);
-            pb[nw++] = (u32)(Hw->LocalMemPerTpc >> 32) & 0xffU;
-            pb[nw++] = (u32)Hw->LocalMemPerTpc;
-            pb[nw++] = 0xffU;
-        }
-        if (Hw->TexPoolBuf.Pa) {
-            pb[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x155cU >> 2);
-            pb[nw++] = (u32)(GCL_TSC_VA >> 32);
-            pb[nw++] = (u32)GCL_TSC_VA;
-            pb[nw++] = 255U;
-            pb[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x1574U >> 2);
-            pb[nw++] = (u32)(GCL_TIC_VA >> 32);
-            pb[nw++] = (u32)GCL_TIC_VA;
-            pb[nw++] = 1023U;
-            if (Hw->TexPoolGen) {
-                pb[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x0244U >> 2);
-                pb[nw++] = 0U;
-                pb[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x1424U >> 2);
-                pb[nw++] = 0U;
+        if (!Hw->ChannelStateInit ||
+            Hw->ChannelStateLmemVa != Hw->LocalMemVa ||
+            Hw->ChannelStateLmemTpc != Hw->LocalMemPerTpc ||
+            Hw->ChannelStateTexGen != Hw->TexPoolGen) {
+            pb[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x000U >> 2);
+            pb[nw++] = Hw->ComputeClass ? Hw->ComputeClass : 0xc7c0U;
+            pb[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x2a0U >> 2);
+            pb[nw++] = 0U;
+            pb[nw++] = 0xfe000000U;
+            pb[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x7b0U >> 2);
+            pb[nw++] = 0U;
+            pb[nw++] = 0xff000000U;
+            if (Hw->LocalMemVa != 0ULL) {
+                Hw->Graphs[slot].LmemPatchOff = nw;
+                pb[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x790U >> 2);
+                pb[nw++] = (u32)(Hw->LocalMemVa >> 32) & 0x1ffffU;
+                pb[nw++] = (u32)Hw->LocalMemVa;
+                pb[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x2e4U >> 2);
+                pb[nw++] = (u32)(Hw->LocalMemPerTpc >> 32) & 0xffU;
+                pb[nw++] = (u32)Hw->LocalMemPerTpc;
+                pb[nw++] = 0xffU;
+            }
+            if (Hw->TexPoolBuf.Pa) {
+                pb[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x155cU >> 2);
+                pb[nw++] = (u32)(GCL_TSC_VA >> 32);
+                pb[nw++] = (u32)GCL_TSC_VA;
+                pb[nw++] = 255U;
+                pb[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x1574U >> 2);
+                pb[nw++] = (u32)(GCL_TIC_VA >> 32);
+                pb[nw++] = (u32)GCL_TIC_VA;
+                pb[nw++] = 1023U;
+                if (Hw->TexPoolGen) {
+                    pb[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x0244U >> 2);
+                    pb[nw++] = 0U;
+                    pb[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x1424U >> 2);
+                    pb[nw++] = 0U;
+                }
             }
         }
         {
-            ULONG sb;
+            ULONG sb, lastDepPrelaunch = 0xFFFFFFFFU;
             ULONG pbWaveIdx = 0U;
             for (sb = 0U; sb < 16U; sb++) {
                 u64 vaDagSem;
@@ -4694,6 +4777,23 @@ NTSTATUS GclHwGraphBuild(
             for (s = 0; s < Count; s++) {
                 u64 d = Items[s].rep[3];
                 if (d & GCL6_DAG_FLAG_HEAD) {
+                    ULONG j;
+                    for (j = s; j < Count; j++) {
+                        u64 dj = Items[j].rep[3];
+                        if (dj & GCL6_DAG_FLAG_DEP_DECR) {
+                            ULONG tgt = (ULONG)(dj & GCL6_DAG_NEXT_MASK);
+                            if (tgt < Count && tgt != lastDepPrelaunch) {
+                                u64 tva = baseVa + (ULONGLONG)nodeQmdOff[tgt];
+                                pb[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2b4U >> 2);
+                                pb[nw++] = (u32)(tva >> 8);
+                                pb[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2c0U >> 2);
+                                pb[nw++] = 3U; /* Pre-register DEPENDENCE_COUNTER QMD in SKED */
+                                lastDepPrelaunch = tgt;
+                            }
+                            break;
+                        }
+                        if (dj & GCL6_DAG_FLAG_WAVE_JOIN) break;
+                    }
                     u64 qva = baseVa + (ULONGLONG)nodeQmdOff[s];
                     pb[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2b4U >> 2);
                     pb[nw++] = (u32)(qva >> 8);
@@ -4832,6 +4932,7 @@ NTSTATUS GclHwGraphUpdate(
 
     baseVa = GCL_GRAPH_ARENA_VA_BASE + (ULONGLONG)curOff;
     ULONG waveIdx = 0U;
+    u64 prevCb2Va = 0ULL, prevCb3Va = 0ULL, prevCb4Va = 0ULL;
     for (s = 0; s < Count; s++) {
         const GCL6_LAUNCH_EX *l = &Items[s];
         const GCL_BATCH_META *m = &Metas[s];
@@ -4907,21 +5008,25 @@ NTSTATUS GclHwGraphUpdate(
             }
         }
         qmd[32] = (u32)vaCb;
-        qmd[33] = (u32)(vaCb >> 32) | (1U << 18) | ((cbSz / 16U) << 19);
+        qmd[33] = (u32)(vaCb >> 32) | (1U << 17) | (1U << 18) | ((cbSz / 16U) << 19);
         if (m->Cb2Va && m->Cb2Bytes > 0U && m->Cb2Bytes <= GCL_CB2_MAX_BYTES) {
             u32 c2Units = (m->Cb2Bytes + 15U) / 16U;
+            u32 cb2Flags = (s == 0U || m->Cb2Va != prevCb2Va) ? ((1U << 17) | (1U << 18)) : 0U;
             qmd[20] |= (1U << 2);
             qmd[36] = (u32)m->Cb2Va;
-            qmd[37] = (u32)(m->Cb2Va >> 32) | (1U << 18) | (c2Units << 19);
+            qmd[37] = (u32)(m->Cb2Va >> 32) | cb2Flags | (c2Units << 19);
+            prevCb2Va = m->Cb2Va;
         }
         {
             u64 vaCb3 = (m->Cb3Va && m->Cb3Bytes) ? m->Cb3Va : GCL_CB3_EXT_VA;
             u32 lenCb3 = (m->Cb3Va && m->Cb3Bytes) ? m->Cb3Bytes : Hw->Cb3Bytes;
             if (lenCb3 > 0U && lenCb3 <= GCL_CB3_MAX_BYTES) {
                 u32 c3Units = (lenCb3 + 15U) / 16U;
+                u32 cb3Flags = (s == 0U || vaCb3 != prevCb3Va) ? ((1U << 17) | (1U << 18)) : 0U;
                 qmd[20] |= (1U << 3);
                 qmd[38] = (u32)vaCb3;
-                qmd[39] = (u32)(vaCb3 >> 32) | (1U << 18) | (c3Units << 19);
+                qmd[39] = (u32)(vaCb3 >> 32) | cb3Flags | (c3Units << 19);
+                prevCb3Va = vaCb3;
             }
         }
         {
@@ -4929,15 +5034,17 @@ NTSTATUS GclHwGraphUpdate(
             u32 lenCb4 = (m->Cb4Va && m->Cb4Bytes) ? m->Cb4Bytes : Hw->Cb4Bytes;
             if (lenCb4 > 0U && lenCb4 <= GCL_CB4_MAX_BYTES) {
                 u32 c4Units = (lenCb4 + 15U) / 16U;
+                u32 cb4Flags = (s == 0U || vaCb4 != prevCb4Va) ? ((1U << 17) | (1U << 18)) : 0U;
                 qmd[20] |= (1U << 4);
                 qmd[40] = (u32)vaCb4;
-                qmd[41] = (u32)(vaCb4 >> 32) | (1U << 18) | (c4Units << 19);
+                qmd[41] = (u32)(vaCb4 >> 32) | cb4Flags | (c4Units << 19);
+                prevCb4Va = vaCb4;
             }
         }
         qmd[48] = (u32)sCodeVa;
         qmd[49] = (u32)(sCodeVa >> 32);
         qmd[50] = lmemAligned & 0x00ffffffU;
-        qmd[51] = 0x86U << 24;
+        qmd[51] = GclSassVersionForBoot0(Hw->Boot0) << 24;
         if (g->IsDag && (l->rep[3] & GCL6_DAG_FLAG_WAVE_JOIN)) waveIdx++;
     }
     if (chunkUsed > 0U) {
@@ -5128,6 +5235,16 @@ NTSTATUS GclHwGraphExec(
                 ring[nextPut] = vaSlot | (6ULL << 42);
                 nextPut = (nextPut + 1U) % 512U;
                 Hw->Ce2SyncedOnGrTag = Hw->Ce2PendingTag;
+            }
+        }
+        if (useVramPush && (!Hw->ChannelStateInit ||
+                            Hw->ChannelStateLmemVa != Hw->LocalMemVa ||
+                            Hw->ChannelStateLmemTpc != Hw->LocalMemPerTpc ||
+                            Hw->ChannelStateTexGen != Hw->TexPoolGen)) {
+            ULONG snw = GclEmitChannelState(Hw, gslot + 24);
+            if (snw > 0U) {
+                ring[nextPut] = (vaSlot + 96ULL) | ((u64)snw << 42);
+                nextPut = (nextPut + 1U) % 512U;
             }
         }
         if (useVramPush) {

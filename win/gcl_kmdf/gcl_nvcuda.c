@@ -6397,6 +6397,8 @@ typedef struct gcl_graph_s {
     uint32_t seg_handle[GCL_MAX_GRAPH_NODES];
     uint32_t seg_len[GCL_MAX_GRAPH_NODES];
     uint64_t seg_start_qmd_va[GCL_MAX_GRAPH_NODES];
+    uint64_t seg_dag_push_va[GCL_MAX_GRAPH_NODES];
+    uint32_t seg_dag_push_words[GCL_MAX_GRAPH_NODES];
     uint32_t seg_last_tag[GCL_MAX_GRAPH_NODES];
     uint64_t seg_last_epoch[GCL_MAX_GRAPH_NODES];
     GCL6_LAUNCH_EX *nodes;
@@ -6917,6 +6919,9 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
     memset(ex->seg_handle, 0, sizeof(ex->seg_handle));
     memset(ex->seg_len, 0, sizeof(ex->seg_len));
     memset(ex->seg_dirty, 0, sizeof(ex->seg_dirty));
+    memset(ex->seg_start_qmd_va, 0, sizeof(ex->seg_start_qmd_va));
+    memset(ex->seg_dag_push_va, 0, sizeof(ex->seg_dag_push_va));
+    memset(ex->seg_dag_push_words, 0, sizeof(ex->seg_dag_push_words));
     memset(ex->node_seg_start, 0xFF, sizeof(ex->node_seg_start));
     if (!getenv("GCL6_NO_VRAM_GRAPH") && ex->count >= 2 && ex->dev >= 0 && ex->dev < g_ndevs && g_devs[ex->dev].hw_ready) {
         gcl_drv_dev *dc = &g_devs[ex->dev];
@@ -7058,8 +7063,11 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
                     }
                     if (nst >= 2U) {
                         uint32_t ws = 0U, waves = 0U, emitted_joins = 0U, heads = 0U, joins = 0U;
-                        uint32_t fused11 = 0U, nb1 = 0U, nb2 = 0U, nb3p = 0U;
+                        uint32_t fused11 = 0U, fusedN1 = 0U, nb1 = 0U, nb2 = 0U, nb3p = 0U;
                         uint32_t prev_nb = 0U, prev_tail = 0U, prev_we = 0U;
+                        uint32_t prev_tails[32];
+                        static int g_dag_dep_join = -1;
+                        if (g_dag_dep_join < 0) g_dag_dep_join = getenv("GCL6_DAG_DEP_JOIN") ? 1 : 0;
                         for (uint32_t k = 0; k <= run; k++) {
                             int split = (k == run);
                             if (!split && k > ws) {
@@ -7122,6 +7130,24 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
                                     joins--;
                                     emitted_joins--;
                                     fused11++;
+                                } else if (g_dag_dep_join && prev_nb >= 2U && prev_nb <= 16U && cur_nb == 1U) {
+                                    /* Fuse N->1 wave join directly via CWD DEPENDENCE_COUNTER */
+                                    uint64_t clr_sem = GCL6_DAG_NEXT_MASK | GCL6_DAG_FLAG_TAIL_SEM |
+                                                       ((uint64_t)GCL6_DAG_SEM_MASK << GCL6_DAG_SEM_SHIFT);
+                                    uint64_t clr_join = GCL6_DAG_FLAG_WAVE_JOIN | GCL6_DAG_BANK_BIT |
+                                                        ((uint64_t)GCL6_DAG_NBRANCH_MASK << GCL6_DAG_NBRANCH_SHIFT);
+                                    for (uint32_t b = 0U; b < prev_nb; b++) {
+                                        uint32_t t = prev_tails[b];
+                                        ex->nodes[off + t].rep[3] =
+                                            (ex->nodes[off + t].rep[3] & ~clr_sem) | (uint64_t)ws | GCL6_DAG_FLAG_DEP_DECR;
+                                    }
+                                    ex->nodes[off + prev_we].rep[3] &= ~clr_join;
+                                    ex->nodes[off + ws].rep[3] &= ~GCL6_DAG_FLAG_HEAD;
+                                    ex->nodes[off + ws].rep[3] |= ((uint64_t)(prev_nb & GCL6_DAG_DEP_CNT_MASK) << GCL6_DAG_DEP_CNT_SHIFT);
+                                    heads--;
+                                    joins -= prev_nb;
+                                    emitted_joins--;
+                                    fusedN1++;
                                 }
                                 if (!is_last) {
                                     uint32_t bankBase = (emitted_joins & 1U) ? 8U : 0U;
@@ -7131,6 +7157,7 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
                                             uint32_t t = (uint32_t)prev_on_s[s];
                                             uint64_t slot = (uint64_t)(bankBase + nb);
                                             ex->nodes[off + t].rep[3] |= GCL6_DAG_FLAG_TAIL_SEM | (slot << GCL6_DAG_SEM_SHIFT);
+                                            prev_tails[nb] = t;
                                             nb++;
                                         }
                                     }
@@ -7150,8 +7177,8 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
                             }
                         }
                         if (getenv("GCL6_GRAPH_PROF")) {
-                            fprintf(stderr, "[GCL-DAG] run=%u streams=%u waves=%u heads=%u joins=%u fused11=%u nb1=%u nb2=%u nb3p=%u\n",
-                                    run, nst, waves, heads, joins, fused11, nb1, nb2, nb3p);
+                            fprintf(stderr, "[GCL-DAG] run=%u streams=%u waves=%u heads=%u joins=%u fused11=%u fusedN1=%u nb1=%u nb2=%u nb3p=%u\n",
+                                    run, nst, waves, heads, joins, fused11, fusedN1, nb1, nb2, nb3p);
                             fflush(stderr);
                         }
                     }
@@ -7168,7 +7195,15 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
                 pkt.put_bytes = (uint32_t)((size_t)run * sizeof(GCL6_LAUNCH_EX));
                 if (gcl_ioctl(dc->h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &pret, NULL) && pr[2] != 0) {
                     ex->seg_handle[off] = (uint32_t)pr[2];
-                    ex->seg_start_qmd_va[off] = pr[6];
+                    if (pr[7] > 0ULL) {
+                        ex->seg_start_qmd_va[off] = 0ULL;
+                        ex->seg_dag_push_va[off] = pr[6];
+                        ex->seg_dag_push_words[off] = (uint32_t)pr[7];
+                    } else {
+                        ex->seg_start_qmd_va[off] = pr[6];
+                        ex->seg_dag_push_va[off] = 0ULL;
+                        ex->seg_dag_push_words[off] = 0U;
+                    }
                     ex->seg_last_tag[off] = 0U;
                     ex->seg_last_epoch[off] = 0ULL;
                     if (!(pr[2] & 511ULL) && getenv("GCL6_GRAPH_STATS"))
@@ -7435,7 +7470,15 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
                     bpkt.put_bytes = (uint32_t)((size_t)run * sizeof(GCL6_LAUNCH_EX));
                     if (gcl_ioctl(dc->h, IOCTL_GCL6_REQ, &bpkt, sizeof(bpkt), &bpkt, sizeof(bpkt), &bret, NULL) && br[2] != 0) {
                         g->seg_handle[off] = (uint32_t)br[2];
-                        g->seg_start_qmd_va[off] = br[6];
+                        if (br[7] > 0ULL) {
+                            g->seg_start_qmd_va[off] = 0ULL;
+                            g->seg_dag_push_va[off] = br[6];
+                            g->seg_dag_push_words[off] = (uint32_t)br[7];
+                        } else {
+                            g->seg_start_qmd_va[off] = br[6];
+                            g->seg_dag_push_va[off] = 0ULL;
+                            g->seg_dag_push_words[off] = 0U;
+                        }
                         g->seg_last_tag[off] = 0U;
                         g->seg_last_epoch[off] = 0ULL;
                         g->seg_dirty[off] = 0;
@@ -7453,6 +7496,9 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
                         for (uint32_t k = 0; k < run && off + k < g->count; ++k)
                             gcl_graph_restore_node(g, off + k, NULL);
                         g->seg_len[off] = 0U;
+                        g->seg_start_qmd_va[off] = 0ULL;
+                        g->seg_dag_push_va[off] = 0ULL;
+                        g->seg_dag_push_words[off] = 0U;
                         g->seg_dirty[off] = 0U;
                         for (uint32_t k = 0; k < run && off + k < g->count; k++) g->node_seg_start[off + k] = 0xFFFFFFFFU;
                         if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
@@ -7460,6 +7506,8 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
                     }
                 } else {
                     g->seg_start_qmd_va[off] = ur[6];
+                    g->seg_dag_push_va[off] = 0ULL;
+                    g->seg_dag_push_words[off] = 0U;
                     g->seg_dirty[off] = 0;
                 }
             }
@@ -7559,7 +7607,8 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
             uint32_t um_gr_tag = 0U;
             static int g_no_um_graph = -1;
             if (g_no_um_graph < 0) g_no_um_graph = (getenv("GCL6_NO_UM_GPFIFO") || getenv("GCL6_NO_UM_GRAPH")) ? 1 : 0;
-            if (!g_no_um_graph && dc->um_ready && g->seg_start_qmd_va[off] != 0ULL &&
+            int is_um_dag = (g->seg_dag_push_va[off] != 0ULL && g->seg_dag_push_words[off] > 0U);
+            if (!g_no_um_graph && dc->um_ready && (g->seg_start_qmd_va[off] != 0ULL || is_um_dag) &&
                 dc->um.push_va != 0ULL && dc->um.push_bytes >= (24U * 4096U) &&
                 dc->um.sem_va != 0ULL && dc->um.ring_va != 0ULL &&
                 dc->um.userd_va != 0ULL && dc->um.doorbell_va != 0ULL) {
@@ -7631,18 +7680,35 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
                         } else if (ce2_need) {
                             um_state[18] = ce2_pend;
                         }
-                        gslot[gnw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2b4U >> 2);
-                        gslot[gnw++] = (uint32_t)(g->seg_start_qmd_va[off] >> 8);
-                        gslot[gnw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2c0U >> 2);
-                        gslot[gnw++] = 3U;
-                        gslot[gnw++] = (1U << 29) | (5U << 16) | (0U << 13) | (0x5cU >> 2);
-                        gslot[gnw++] = (uint32_t)va_sem;
-                        gslot[gnw++] = (uint32_t)(va_sem >> 32) & 0xFFU;
-                        gslot[gnw++] = tag;
-                        gslot[gnw++] = 0U;
-                        gslot[gnw++] = 0x00100001U; /* OPERATION_RELEASE | RELEASE_WFI_EN */
-                        ring[next_put] = va_slot | ((uint64_t)gnw << 42);
-                        next_put = (next_put + 1U) & 511U;
+                        if (is_um_dag) {
+                            if (gnw > 0U) {
+                                ring[next_put] = va_slot | ((uint64_t)gnw << 42);
+                                next_put = (next_put + 1U) & 511U;
+                            }
+                            ring[next_put] = g->seg_dag_push_va[off] | ((uint64_t)g->seg_dag_push_words[off] << 42);
+                            next_put = (next_put + 1U) & 511U;
+                            gslot[16] = (1U << 29) | (5U << 16) | (0U << 13) | (0x5cU >> 2);
+                            gslot[17] = (uint32_t)va_sem;
+                            gslot[18] = (uint32_t)(va_sem >> 32) & 0xFFU;
+                            gslot[19] = tag;
+                            gslot[20] = 0U;
+                            gslot[21] = 0x00100001U; /* OPERATION_RELEASE | RELEASE_WFI_EN */
+                            ring[next_put] = (va_slot + 64ULL) | (6ULL << 42);
+                            next_put = (next_put + 1U) & 511U;
+                        } else {
+                            gslot[gnw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2b4U >> 2);
+                            gslot[gnw++] = (uint32_t)(g->seg_start_qmd_va[off] >> 8);
+                            gslot[gnw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2c0U >> 2);
+                            gslot[gnw++] = 3U;
+                            gslot[gnw++] = (1U << 29) | (5U << 16) | (0U << 13) | (0x5cU >> 2);
+                            gslot[gnw++] = (uint32_t)va_sem;
+                            gslot[gnw++] = (uint32_t)(va_sem >> 32) & 0xFFU;
+                            gslot[gnw++] = tag;
+                            gslot[gnw++] = 0U;
+                            gslot[gnw++] = 0x00100001U; /* OPERATION_RELEASE | RELEASE_WFI_EN */
+                            ring[next_put] = va_slot | ((uint64_t)gnw << 42);
+                            next_put = (next_put + 1U) & 511U;
+                        }
                         um_state[0] = tag;
                         um_state[1] = next_put;
                         um_state[8] = tag;
@@ -9873,6 +9939,9 @@ DLLEXPORT CUresult cuGraphClone(CUgraph *phGraphClone, CUgraph originalGraph) {
     memset(dst->seg_handle, 0, sizeof(dst->seg_handle));
     memset(dst->seg_len, 0, sizeof(dst->seg_len));
     memset(dst->seg_dirty, 0, sizeof(dst->seg_dirty));
+    memset(dst->seg_start_qmd_va, 0, sizeof(dst->seg_start_qmd_va));
+    memset(dst->seg_dag_push_va, 0, sizeof(dst->seg_dag_push_va));
+    memset(dst->seg_dag_push_words, 0, sizeof(dst->seg_dag_push_words));
     memset(dst->node_seg_start, 0xFF, sizeof(dst->node_seg_start));
     dst->meta = (gcl_graph_meta *)calloc(1, sizeof(*dst->meta));
     if (!dst->meta) { gcl_graph_free_aux_owned(dst); free(dst); return CUDA_ERROR_OUT_OF_MEMORY; }

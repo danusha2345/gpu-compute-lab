@@ -1397,6 +1397,7 @@ VOID Gcl6EvtIoDeviceControl(
                                             rep[2] = 1ULL;
                                             if (inHandle >= 1U && inHandle <= GCL_MAX_GRAPHS && !ext->Hw.Graphs[inHandle - 1U].IsDag) {
                                                 rep[6] = ext->Hw.Graphs[inHandle - 1U].StartQmdVa;
+                                                rep[7] = 0ULL;
                                             }
                                         }
                                     } else {
@@ -1407,7 +1408,22 @@ VOID Gcl6EvtIoDeviceControl(
                                                 rep[3] = ext->Hw.GraphArenaUsed;
                                                 rep[4] = ext->Hw.Graphs[handle - 1U].ArenaOff;
                                                 rep[5] = ext->Hw.Graphs[handle - 1U].ArenaBytes;
-                                                rep[6] = (!ext->Hw.Graphs[handle - 1U].IsDag) ? ext->Hw.Graphs[handle - 1U].StartQmdVa : 0ULL;
+                                                {
+                                                    GCL_PREBUILT_GRAPH *bg = &ext->Hw.Graphs[handle - 1U];
+                                                    if (!bg->IsDag) {
+                                                        rep[6] = bg->StartQmdVa;
+                                                        rep[7] = 0ULL;
+                                                    } else if (bg->PushVa != 0ULL && bg->PushWords > 0U &&
+                                                               (bg->LmemPatchOff == 0U ||
+                                                                (bg->BuiltLocalMemVa == ext->Hw.LocalMemVa && bg->BuiltLocalMemPerTpc == ext->Hw.LocalMemPerTpc)) &&
+                                                               bg->BuiltTexGen == ext->Hw.TexPoolGen) {
+                                                        rep[6] = bg->PushVa;
+                                                        rep[7] = (ULONGLONG)bg->PushWords;
+                                                    } else {
+                                                        rep[6] = 0ULL;
+                                                        rep[7] = 0ULL;
+                                                    }
+                                                }
                                             }
                                             rep[2] = (ULONGLONG)handle;
                                         }

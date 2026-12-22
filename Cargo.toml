@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [workspace]
-members = ["compat", "win/gcl_nvml_rs", "win/gcl_cuda_rs"]
+members = ["compat", "win/gcl_nvml_rs", "win/gcl_cuda_rs", "win/gcl_video_rs"]
 default-members = ["."]
 resolver = "3"
 

@@ -1,0 +1,15 @@
+#![cfg_attr(not(any(test, feature = "std")), no_std)]
+
+pub mod bitstream;
+pub mod cavlc;
+pub mod ffi;
+pub mod h264;
+pub mod tables;
+
+#[cfg(not(any(test, feature = "std")))]
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}

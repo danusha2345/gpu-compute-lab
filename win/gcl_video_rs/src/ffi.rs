@@ -1,0 +1,225 @@
+//! `extern "C"` FFI exports matching `win/gcl_kmdf/gcl_h264_cavlc.h` exactly.
+
+use core::slice;
+
+use crate::bitstream::ebsp_to_rbsp;
+use crate::h264::{decode_slice, encode_p_row_slice, encode_row_slice, parse_sps, write_sps_pps};
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_h264_ebsp_to_rbsp(
+    src: *const u8,
+    src_len: usize,
+    dst: *mut u8,
+) -> usize {
+    if src.is_null() || dst.is_null() || src_len == 0 {
+        return 0;
+    }
+    let s = unsafe { slice::from_raw_parts(src, src_len) };
+    let d = unsafe { slice::from_raw_parts_mut(dst, src_len) };
+    ebsp_to_rbsp(s, d)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_h264_write_sps_pps(
+    out: *mut u8,
+    cap: usize,
+    w: i32,
+    h: i32,
+    fps_num: u32,
+    fps_den: u32,
+) -> usize {
+    if out.is_null() || cap == 0 {
+        return 0;
+    }
+    let buf = unsafe { slice::from_raw_parts_mut(out, cap) };
+    write_sps_pps(buf, w, h, fps_num, fps_den)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_h264_parse_sps(
+    ebsp: *const u8,
+    ebsp_len: usize,
+    out_w: *mut i32,
+    out_h: *mut i32,
+    fps_n: *mut u32,
+    fps_d: *mut u32,
+    square: *mut i32,
+) -> i32 {
+    if ebsp.is_null()
+        || out_w.is_null()
+        || out_h.is_null()
+        || fps_n.is_null()
+        || fps_d.is_null()
+        || square.is_null()
+    {
+        return -1;
+    }
+    let s = unsafe { slice::from_raw_parts(ebsp, ebsp_len) };
+    match parse_sps(s) {
+        Some((w, h, n, d, sq)) => {
+            unsafe {
+                *out_w = w;
+                *out_h = h;
+                *fps_n = n;
+                *fps_d = d;
+                *square = sq;
+            }
+            0
+        }
+        None => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_h264_encode_row_slice(
+    out: *mut u8,
+    cap: usize,
+    y_ac: *mut i16,
+    y_dc: *const i16,
+    uv_ac: *mut i16,
+    uv_dc: *const i16,
+    recon_y: *mut u8,
+    recon_uv: *mut u8,
+    mb_w: i32,
+    mb_y: i32,
+    qp: i32,
+    idr_pic_id: i32,
+) -> usize {
+    if out.is_null() || y_ac.is_null() || y_dc.is_null() || uv_ac.is_null() || uv_dc.is_null() {
+        return 0;
+    }
+    if mb_w <= 0 || mb_y < 0 {
+        return 0;
+    }
+    let n_mbs = ((mb_y as usize) + 1) * (mb_w as usize);
+    let out_s = unsafe { slice::from_raw_parts_mut(out, cap) };
+    let yac = unsafe { slice::from_raw_parts_mut(y_ac, n_mbs * 256) };
+    let ydc = unsafe { slice::from_raw_parts(y_dc, n_mbs * 16) };
+    let uvac = unsafe { slice::from_raw_parts_mut(uv_ac, n_mbs * 128) };
+    let uvdc = unsafe { slice::from_raw_parts(uv_dc, n_mbs * 8) };
+    let ry = if recon_y.is_null() {
+        None
+    } else {
+        Some(unsafe { slice::from_raw_parts_mut(recon_y, n_mbs) })
+    };
+    let ruv = if recon_uv.is_null() {
+        None
+    } else {
+        Some(unsafe { slice::from_raw_parts_mut(recon_uv, n_mbs * 4) })
+    };
+    encode_row_slice(out_s, yac, ydc, uvac, uvdc, ry, ruv, mb_w, mb_y, qp, idr_pic_id)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_h264_encode_p_row_slice(
+    out: *mut u8,
+    cap: usize,
+    y_ac: *mut i16,
+    y_dc: *const i16,
+    uv_ac: *mut i16,
+    uv_dc: *const i16,
+    recon_y: *mut u8,
+    recon_uv: *mut u8,
+    mb_mode: *const u8,
+    mb_mv: *const i16,
+    mb_w: i32,
+    mb_y: i32,
+    qp: i32,
+    frame_num: i32,
+) -> usize {
+    if out.is_null() || y_ac.is_null() || y_dc.is_null() || uv_ac.is_null() || uv_dc.is_null() {
+        return 0;
+    }
+    if mb_w <= 0 || mb_y < 0 {
+        return 0;
+    }
+    let n_mbs = ((mb_y as usize) + 1) * (mb_w as usize);
+    let out_s = unsafe { slice::from_raw_parts_mut(out, cap) };
+    let yac = unsafe { slice::from_raw_parts_mut(y_ac, n_mbs * 256) };
+    let ydc = unsafe { slice::from_raw_parts(y_dc, n_mbs * 16) };
+    let uvac = unsafe { slice::from_raw_parts_mut(uv_ac, n_mbs * 128) };
+    let uvdc = unsafe { slice::from_raw_parts(uv_dc, n_mbs * 8) };
+    let ry = if recon_y.is_null() {
+        None
+    } else {
+        Some(unsafe { slice::from_raw_parts_mut(recon_y, n_mbs) })
+    };
+    let ruv = if recon_uv.is_null() {
+        None
+    } else {
+        Some(unsafe { slice::from_raw_parts_mut(recon_uv, n_mbs * 4) })
+    };
+    let mode = if mb_mode.is_null() {
+        None
+    } else {
+        Some(unsafe { slice::from_raw_parts(mb_mode, n_mbs) })
+    };
+    let mv = if mb_mv.is_null() {
+        None
+    } else {
+        Some(unsafe { slice::from_raw_parts(mb_mv, n_mbs * 2) })
+    };
+    encode_p_row_slice(
+        out_s, yac, ydc, uvac, uvdc, ry, ruv, mode, mv, mb_w, mb_y, qp, frame_num,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_h264_decode_slice(
+    ebsp: *const u8,
+    ebsp_len: usize,
+    rbsp_scratch: *mut u8,
+    y_q: *mut i16,
+    uv_q: *mut i16,
+    y_pred: *mut u8,
+    uv_pred: *mut u8,
+    mb_mode: *mut u8,
+    mb_mv: *mut i16,
+    is_idr: i32,
+    mb_w: i32,
+    mb_h: i32,
+    pps_init_qp: i32,
+) -> i32 {
+    if ebsp.is_null()
+        || rbsp_scratch.is_null()
+        || y_q.is_null()
+        || uv_q.is_null()
+        || y_pred.is_null()
+        || uv_pred.is_null()
+        || mb_w <= 0
+        || mb_h <= 0
+    {
+        return -1;
+    }
+    let n_mbs = (mb_w as usize) * (mb_h as usize);
+    let ebsp_s = unsafe { slice::from_raw_parts(ebsp, ebsp_len) };
+    let rbsp_s = unsafe { slice::from_raw_parts_mut(rbsp_scratch, ebsp_len) };
+    let yq = unsafe { slice::from_raw_parts_mut(y_q, n_mbs * 256) };
+    let uvq = unsafe { slice::from_raw_parts_mut(uv_q, n_mbs * 128) };
+    let yp = unsafe { slice::from_raw_parts_mut(y_pred, n_mbs) };
+    let uvp = unsafe { slice::from_raw_parts_mut(uv_pred, n_mbs * 4) };
+    let mode = if mb_mode.is_null() {
+        None
+    } else {
+        Some(unsafe { slice::from_raw_parts_mut(mb_mode, n_mbs) })
+    };
+    let mv = if mb_mv.is_null() {
+        None
+    } else {
+        Some(unsafe { slice::from_raw_parts_mut(mb_mv, n_mbs * 2) })
+    };
+    decode_slice(
+        ebsp_s,
+        rbsp_s,
+        yq,
+        uvq,
+        yp,
+        uvp,
+        mode,
+        mv,
+        is_idr != 0,
+        mb_w,
+        mb_h,
+        pps_init_qp,
+    )
+}

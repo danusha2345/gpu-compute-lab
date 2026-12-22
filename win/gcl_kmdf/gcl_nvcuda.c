@@ -2093,7 +2093,7 @@ static size_t gcl_h2d_unpin_cap(void) {
     static size_t cached = (size_t)-1;
     if (cached == (size_t)-1) {
         const char *ev = getenv("GCL6_H2D_UNPIN_CAP_MB");
-        long long mb = (ev && ev[0]) ? _atoi64(ev) : 4LL;
+        long long mb = (ev && ev[0]) ? _atoi64(ev) : 256LL;
         if (mb < 0) mb = 0;
         cached = (size_t)mb << 20;
     }
@@ -2103,7 +2103,7 @@ static size_t gcl_d2h_unpin_cap(void) {
     static size_t cached = (size_t)-1;
     if (cached == (size_t)-1) {
         const char *ev = getenv("GCL6_D2H_UNPIN_CAP_MB");
-        long long mb = (ev && ev[0]) ? _atoi64(ev) : 4LL;
+        long long mb = (ev && ev[0]) ? _atoi64(ev) : 0LL;
         if (mb < 0) mb = 0;
         cached = (size_t)mb << 20;
     }
@@ -2217,39 +2217,90 @@ static CUresult cuMemcpyHtoD_v2_impl(CUdeviceptr dstDevice, const void *srcHost,
             }
         }
         if (!uva && ByteCount <= gcl_h2d_unpin_cap() && !dc->sticky_err && dc->h2d_ring_host && dc->h2d_ring_va) {
-            if (dc->h2d_ring_ce2_tag[0] != 0U && dc->um_ready) {
-                if (gcl_wait_ce2_tag(dc, dc->h2d_ring_ce2_tag[0]) == CUDA_SUCCESS)
-                    dc->h2d_ring_ce2_tag[0] = 0U;
-            }
-            if (dc->h2d_ring_gr_tag[0] != 0U) {
-                int gr_done = 0;
-                if (dc->um_ready && dc->um.sem_va) {
-                    volatile uint32_t *sem = (volatile uint32_t *)(uintptr_t)dc->um.sem_va;
-                    if ((int32_t)(*sem - dc->h2d_ring_gr_tag[0]) >= 0) gr_done = 1;
+            int use_pp = (ce2_live && ByteCount > GCL_H2D_RING_BANK);
+            int max_bk = use_pp ? 2 : 1;
+            for (int bk = 0; bk < max_bk; bk++) {
+                if (dc->h2d_ring_ce2_tag[bk] != 0U && dc->um_ready) {
+                    if (gcl_wait_ce2_tag(dc, dc->h2d_ring_ce2_tag[bk]) == CUDA_SUCCESS)
+                        dc->h2d_ring_ce2_tag[bk] = 0U;
                 }
-                if (!gr_done && dc->hw_pending) { g_sync_why = "h2d_sync_bank0"; sync_dev_hw(b->dev); }
-                if (!dc->hw_pending || gr_done) dc->h2d_ring_gr_tag[0] = 0U;
-            } else if (dc->hw_pending) {
-                g_sync_why = "h2d_sync_bank0";
-                sync_dev_hw(b->dev);
             }
-            if (!dc->sticky_err && dc->h2d_ring_ce2_tag[0] == 0U && dc->h2d_ring_gr_tag[0] == 0U && !dc->hw_pending) {
+            int any_gr = 0;
+            for (int bk = 0; bk < max_bk; bk++) {
+                if (dc->h2d_ring_gr_tag[bk] != 0U) {
+                    int gr_done = 0;
+                    if (dc->um_ready && dc->um.sem_va) {
+                        volatile uint32_t *sem = (volatile uint32_t *)(uintptr_t)dc->um.sem_va;
+                        if ((int32_t)(*sem - dc->h2d_ring_gr_tag[bk]) >= 0) gr_done = 1;
+                    }
+                    if (!gr_done) any_gr = 1;
+                    else dc->h2d_ring_gr_tag[bk] = 0U;
+                }
+            }
+            if ((any_gr || dc->hw_pending) && dc->hw_pending) {
+                g_sync_why = use_pp ? "h2d_sync_pp" : "h2d_sync_bank0";
+                sync_dev_hw(b->dev);
+                if (!dc->hw_pending) {
+                    for (int bk = 0; bk < max_bk; bk++) dc->h2d_ring_gr_tag[bk] = 0U;
+                }
+            }
+            int banks_idle = (!dc->sticky_err && !dc->hw_pending);
+            for (int bk = 0; bk < max_bk && banks_idle; bk++) {
+                if (dc->h2d_ring_ce2_tag[bk] != 0U || dc->h2d_ring_gr_tag[bk] != 0U) banks_idle = 0;
+            }
+            if (banks_idle) {
                 ULONGLONG tu0 = GetTickCount64();
                 size_t done = 0;
                 int ok_all = 1;
-                while (done < ByteCount) {
-                    size_t ch = ByteCount - done;
-                    if (ch > GCL_H2D_RING_BANK) ch = GCL_H2D_RING_BANK;
-                    memcpy(dc->h2d_ring_host, (const uint8_t *)srcHost + done, ch);
-                    _mm_sfence();
-                    GCL6_VRAM_XFER xf = { GCL6_MAGIC, b->id, 6U, off + done, ch, dc->h2d_ring_va, 0 };
-                    DWORD ret = 0;
-                    if (!gcl_ioctl(dc->h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL) ||
-                        xf.rep != ch) {
-                        ok_all = 0;
-                        break;
+                if (use_pp) {
+                    uint32_t bank = 0U;
+                    uint32_t inflight_tag[2] = { 0U, 0U };
+                    while (done < ByteCount) {
+                        size_t ch = ByteCount - done;
+                        if (ch > GCL_H2D_RING_BANK) ch = GCL_H2D_RING_BANK;
+                        if (inflight_tag[bank] != 0U) {
+                            if (gcl_wait_ce2_tag(dc, inflight_tag[bank]) != CUDA_SUCCESS) {
+                                ok_all = 0;
+                                break;
+                            }
+                            inflight_tag[bank] = 0U;
+                        }
+                        uint8_t *dst_p = dc->h2d_ring_host + (size_t)bank * GCL_H2D_RING_BANK;
+                        uint64_t src_v = dc->h2d_ring_va + (uint64_t)bank * GCL_H2D_RING_BANK;
+                        memcpy(dst_p, (const uint8_t *)srcHost + done, ch);
+                        _mm_sfence();
+                        GCL6_VRAM_XFER xf = { GCL6_MAGIC, b->id, 7U, off + done, ch, src_v, 0 };
+                        DWORD ret = 0;
+                        if (!gcl_ioctl(dc->h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL) ||
+                            xf.rep != ch) {
+                            ok_all = 0;
+                            break;
+                        }
+                        inflight_tag[bank] = (uint32_t)xf.offset;
+                        done += ch;
+                        bank ^= 1U;
                     }
-                    done += ch;
+                    for (int bk = 0; bk < 2; bk++) {
+                        if (inflight_tag[bk] != 0U) {
+                            if (gcl_wait_ce2_tag(dc, inflight_tag[bk]) != CUDA_SUCCESS) ok_all = 0;
+                            inflight_tag[bk] = 0U;
+                        }
+                    }
+                } else {
+                    while (done < ByteCount) {
+                        size_t ch = ByteCount - done;
+                        if (ch > GCL_H2D_RING_BANK) ch = GCL_H2D_RING_BANK;
+                        memcpy(dc->h2d_ring_host, (const uint8_t *)srcHost + done, ch);
+                        _mm_sfence();
+                        GCL6_VRAM_XFER xf = { GCL6_MAGIC, b->id, 6U, off + done, ch, dc->h2d_ring_va, 0 };
+                        DWORD ret = 0;
+                        if (!gcl_ioctl(dc->h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL) ||
+                            xf.rep != ch) {
+                            ok_all = 0;
+                            break;
+                        }
+                        done += ch;
+                    }
                 }
                 if (done > 0) {
                     dc->hw_pending = 0;
@@ -2257,7 +2308,8 @@ static CUresult cuMemcpyHtoD_v2_impl(CUdeviceptr dstDevice, const void *srcHost,
                     dc->gr_multi_stream = 0;
                     dc->gr_all_nonblocking = 1;
                     dc->last_gr_stream = 0ULL;
-                    if (dc->h2d_ring_bank == 0U) dc->h2d_ring_off = 0U;
+                    if (use_pp) { dc->h2d_ring_bank = 0U; dc->h2d_ring_off = 0U; }
+                    else if (dc->h2d_ring_bank == 0U) dc->h2d_ring_off = 0U;
                 }
                 if (ok_all) {
                     InterlockedIncrement64(&g_gp_h2d_uva);

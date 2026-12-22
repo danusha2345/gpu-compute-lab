@@ -300,6 +300,7 @@ static void *find_uva_host_ptr(CUdeviceptr dptr);
 static LARGE_INTEGER g_qpc_freq = { 0 };
 
 /* ===== W32 Default Toggle & Opt-in Microsecond QPC Profiler ===== */
+extern int32_t gcl_cuda_rs_qmd_apply_prefetch(uint32_t *qmd, size_t qmd_words, uint64_t code_va, uint32_t code_bytes);
 static int g_w32_enabled = -1;
 static inline int gcl_w32_on(void) {
     if (g_w32_enabled < 0) {
@@ -911,12 +912,7 @@ static CUresult flush_dev_batch_impl(int dev) {
                         qmd[51] = 0x86U << 24;
                         {
                             uint32_t s_code_bytes = (l->prog_id == 0xFFFFU) ? 0U : dc->batch_code_bytes[s];
-                            if (s_code_va != 0ULL && s_code_bytes > 0U) {
-                                uint32_t pf_u = (s_code_bytes + 255U) >> 8;
-                                if (pf_u > 0x1FFU) pf_u = 0x1FFU;
-                                qmd[8] = (uint32_t)(s_code_va >> 8);
-                                qmd[51] |= ((uint32_t)(s_code_va >> 40) & 0x1FFU) | ((pf_u & 0x1FFU) << 9);
-                            }
+                            gcl_cuda_rs_qmd_apply_prefetch(qmd, 64, s_code_va, s_code_bytes);
                         }
                     }
 
@@ -4068,6 +4064,9 @@ typedef struct {
     uint64_t st_value, st_size;
 } gcl_elf64_sym_t;
 
+typedef struct { uint32_t param_bytes, nparams, frame_sz, stack_sz, max_stack_sz, crs_sz, barriers, lmem_bytes; } gcl_rs_elf_info_summary;
+extern int32_t gcl_cuda_rs_elf_info_parse_fn(const uint8_t *data, size_t len, uint32_t local_sz, gcl_kparam *out_params, uint32_t max_params, gcl_rs_elf_info_summary *out_summary);
+extern int32_t gcl_cuda_rs_elf_info_apply_mod(const uint8_t *nv_info_data, size_t nv_info_len, const uint8_t *symtab_data, size_t symtab_len, size_t sym_entsize, uint16_t target_shndx, uint32_t local_sz, gcl_rs_elf_info_summary *summary);
 DLLEXPORT CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name) {
     NLOG("[nvcuda] cuModuleGetFunction(%s)\n", name ? name : "?");
     if (!hfunc || !hmod || !name || !g_ndevs) return CUDA_ERROR_INVALID_VALUE;
@@ -4140,51 +4139,11 @@ DLLEXPORT CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const c
     int c2i = mod_find_sh(m, sh, shstr, c2name);
     if (c2i >= 0) { c2 = b + sh[c2i].sh_offset; c2_sz = (size_t)sh[c2i].sh_size; }
     int ii = mod_find_sh(m, sh, shstr, iname);
+    gcl_rs_elf_info_summary ei_sum = { 0 };
+    ei_sum.barriers = 1U;
     if (ii >= 0) {
-        const uint8_t *d = b + sh[ii].sh_offset;
-        size_t p = 0;
-        while (p + 4 <= sh[ii].sh_size) {
-            uint8_t fmt = d[p], attr = d[p + 1];
-            uint16_t asz = *(const uint16_t *)(d + p + 2);
-            p += 4;
-            if (fmt == 4 && p + asz > sh[ii].sh_size) break;
-            if (fmt == 4 && attr == 0x17 && asz == 12 && fn->nparams < 256) {
-                uint16_t ord = *(const uint16_t *)(d + p + 4);
-                uint16_t off = *(const uint16_t *)(d + p + 6);
-                uint32_t flags = *(const uint32_t *)(d + p + 8);
-                uint16_t psz = (uint16_t)(flags >> 18);
-                fn->kp[fn->nparams++] = (gcl_kparam){ ord, off, psz };
-                if (off + psz > fn->param_bytes) fn->param_bytes = off + psz;
-            } else if (fmt == 4 && attr == 0x11 && asz >= 8) { /* EIATTR_FRAME_SIZE */
-                uint32_t v = *(const uint32_t *)(d + p + 4);
-                if (v > frame_sz) frame_sz = v;
-            } else if (fmt == 4 && attr == 0x12 && asz >= 8) { /* EIATTR_MIN_STACK_SIZE */
-                uint32_t v = *(const uint32_t *)(d + p + 4);
-                if (v > stack_sz) stack_sz = v;
-            } else if (fmt == 4 && attr == 0x23 && asz >= 8) { /* EIATTR_MAX_STACK_SIZE */
-                uint32_t v = *(const uint32_t *)(d + p + 4);
-                if (v > max_stack_sz) max_stack_sz = v;
-            } else if ((fmt == 4 || fmt == 3) && attr == 0x1E) { /* EIATTR_CRS_STACK_SIZE */
-                uint32_t v = (fmt == 4 && asz >= 8) ? *(const uint32_t *)(d + p + 4)
-                           : ((fmt == 4 && asz >= 4) ? *(const uint32_t *)(d + p) : (uint32_t)asz);
-                if (v > crs_sz) crs_sz = v;
-            } else if ((fmt == 2 || fmt == 1) && attr == 0x4C) { /* EIATTR_NUM_BARRIERS */
-                uint32_t nb = (fmt == 1) ? (uint32_t)(asz & 0xFFU) : (uint32_t)asz;
-                if (nb >= 1U && nb <= 16U) fn->barriers = nb;
-            }
-            if (log_ei && attr != 0x17) {
-                uint32_t ev = (fmt == 4 && asz >= 8) ? *(const uint32_t *)(d + p + 4)
-                            : ((fmt == 4 && asz >= 4) ? *(const uint32_t *)(d + p) : (uint32_t)asz);
-                fprintf(stderr, "[EI-FN] %s fmt=%u attr=0x%02x asz=%u val=%u\n", name, fmt, attr, asz, ev);
-            }
-            if (fmt == 4) p += asz;
-        }
+        gcl_cuda_rs_elf_info_parse_fn(b + sh[ii].sh_offset, (size_t)sh[ii].sh_size, local_sz, fn->kp, 256U, &ei_sum);
     }
-    /* NVIDIA nvcc stores EIATTR_FRAME_SIZE (0x11) and EIATTR_MIN_STACK_SIZE (0x12)
-     * in the module-wide .nv.info section keyed by STT_FUNC symbol index.
-     * Note: a single .text.<name> section may have multiple STT_FUNC symbols
-     * (weak aliases/helpers before the real STB_GLOBAL entry at sh_info & 0x00FFFFFF),
-     * so match every STT_FUNC symbol belonging to section ti. */
     {
         int mi = mod_find_sh(m, sh, shstr, ".nv.info");
         int symi = -1;
@@ -4192,49 +4151,27 @@ DLLEXPORT CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const c
             if (sh[s].sh_type == 2 /* SHT_SYMTAB */) { symi = s; break; }
         }
         if (mi >= 0 && symi >= 0 && sh[symi].sh_entsize >= sizeof(gcl_elf64_sym_t)) {
-            const uint8_t *symbase = b + sh[symi].sh_offset;
-            size_t esz = (size_t)sh[symi].sh_entsize;
-            size_t nsyms = (size_t)(sh[symi].sh_size / esz);
-            const uint8_t *d = b + sh[mi].sh_offset;
-            size_t p = 0;
-            while (p + 4 <= sh[mi].sh_size) {
-                uint8_t fmt = d[p], attr = d[p + 1];
-                uint16_t asz = *(const uint16_t *)(d + p + 2);
-                p += 4;
-                if (fmt == 4 && p + asz > sh[mi].sh_size) break;
-                if (fmt == 4 && (attr == 0x11 || attr == 0x12 || attr == 0x23 || attr == 0x1E) && asz >= 8) {
-                    uint32_t sym_idx = *(const uint32_t *)(d + p);
-                    uint32_t v = *(const uint32_t *)(d + p + 4);
-                    if (sym_idx < nsyms) {
-                        const gcl_elf64_sym_t *sym = (const gcl_elf64_sym_t *)(symbase + (size_t)sym_idx * esz);
-                        if (sym->st_shndx == (uint16_t)ti && (sym->st_info & 0x0F) == 2 /* STT_FUNC */) {
-                            if (attr == 0x11 && v > frame_sz) frame_sz = v;
-                            if (attr == 0x12 && v > stack_sz) stack_sz = v;
-                            if (attr == 0x23 && v > max_stack_sz) max_stack_sz = v;
-                            if (attr == 0x1E && v > crs_sz) crs_sz = v;
-                            if (log_ei) {
-                                fprintf(stderr, "[EI-MOD] %s attr=0x%02x val=%u\n", name, attr, v);
-                            }
-                        }
-                    }
-                }
-                if (fmt == 4) p += asz;
-            }
+            gcl_cuda_rs_elf_info_apply_mod(b + sh[mi].sh_offset, (size_t)sh[mi].sh_size,
+                                           b + sh[symi].sh_offset, (size_t)sh[symi].sh_size,
+                                           (size_t)sh[symi].sh_entsize, (uint16_t)ti, local_sz, &ei_sum);
         }
     }
-    {
-        uint64_t max_lmem = local_sz;
-        uint64_t eff_fr = frame_sz;
-        if (stack_sz > eff_fr) eff_fr = stack_sz;
-        if (max_stack_sz != 0xFFFFFFFFU && max_stack_sz > eff_fr) eff_fr = max_stack_sz;
-        uint64_t total_lmem = max_lmem + eff_fr + (uint64_t)crs_sz;
-        if (total_lmem > 0x00fffda0ULL) total_lmem = 0x00fffda0ULL;
-        fn->lmem = total_lmem ? (((uint32_t)total_lmem + 31U) & ~31U) : 0U;
-        if (log_ei) {
-            fprintf(stderr, "[EI-SUM] %s loc=%u fr=%u min=%u max=%u crs=%u -> lmem=%u sh=%u c2=%zu regs=%u bar=%u\n",
-                    name, local_sz, frame_sz, stack_sz, max_stack_sz, crs_sz, fn->lmem, fn->shmem, c2_sz, fn->regs, fn->barriers);
-            fflush(stderr);
-        }
+    fn->nparams = (int)ei_sum.nparams;
+    fn->param_bytes = (uint32_t)ei_sum.param_bytes;
+    fn->barriers = ei_sum.barriers ? ei_sum.barriers : 1U;
+    fn->lmem = ei_sum.lmem_bytes;
+    frame_sz = ei_sum.frame_sz;
+    stack_sz = ei_sum.stack_sz;
+    max_stack_sz = ei_sum.max_stack_sz;
+    crs_sz = ei_sum.crs_sz;
+    if (ii < 0 && local_sz > 0U && fn->lmem == 0U) {
+        uint64_t tl = (local_sz > 0x00fffda0U) ? 0x00fffda0U : local_sz;
+        fn->lmem = (uint32_t)((tl + 31ULL) & ~31ULL);
+    }
+    if (log_ei) {
+        fprintf(stderr, "[EI-SUM] %s loc=%u fr=%u min=%u max=%u crs=%u -> lmem=%u sh=%u c2=%zu regs=%u bar=%u\n",
+                name, local_sz, frame_sz, stack_sz, max_stack_sz, crs_sz, fn->lmem, fn->shmem, c2_sz, fn->regs, fn->barriers);
+        fflush(stderr);
     }
     fn->text = text;
     fn->text_sz = text_sz;

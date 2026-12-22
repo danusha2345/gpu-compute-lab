@@ -17,7 +17,7 @@ const CONTROL: u32 = 76;
 const FREE: u32 = 10;
 const SET: u32 = 0x0080_1813;
 const UNSET: u32 = 0x0080_1814;
-const BOOST: u32 = 0x2080_200a;
+const BOOST: u32 = 0x2080_0a9a;
 const RATED_TDP: u32 = 0x2080_206f;
 const POWER_AC: u32 = 0x2080_205b;
 
@@ -329,5 +329,15 @@ mod tests {
         assert_eq!(reply(Op::FreeVa, &data[..16]), None);
         encode(Op::Client, 0, 0, &mut data).unwrap();
         assert_eq!(reply(Op::Device, &data[..32]), None);
+    }
+
+    #[test]
+    fn boost_uses_gsp_internal_2x_control() {
+        let mut out = [0u8; 32];
+        assert_eq!(encode(Op::Boost, 0, 0, &mut out), Some((76, 32)));
+        let w = |o: usize| u32::from_le_bytes(out[o..o + 4].try_into().unwrap());
+        assert_eq!(w(8), 0x2080_0a9a);
+        assert_eq!(w(24), 0x0000_0042);
+        assert_eq!(w(28), u32::MAX);
     }
 }

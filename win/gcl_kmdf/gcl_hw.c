@@ -4506,6 +4506,7 @@ BOOLEAN GclHwIsPending(_Inout_ GCL_HW_CTX *Hw)
     u32 waitTag;
     BOOLEAN locked = FALSE;
     BOOLEAN res = FALSE;
+    if (!Hw || !Hw->HwReady) return FALSE;
     if (KeGetCurrentIrql() <= APC_LEVEL) {
         ExAcquireFastMutex(&Hw->SubmitLock);
         locked = TRUE;

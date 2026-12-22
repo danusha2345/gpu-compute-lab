@@ -450,3 +450,227 @@ pub extern "C" fn gcl_nvml_rs_rigel_rm_slot32(
     }
     NVML_ERROR_NOT_SUPPORTED
 }
+// --- caps / BDF / therm / VF offset FFI ---
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_nvml_rs_bit_nth(mask: u32, nth: u32) -> i32 {
+    bit_nth(mask, nth).map_or(-1, |v| v as i32)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_nvml_rs_popcount(mask: u32) -> u32 {
+    crate::caps::popcount(mask)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_parse_bdf_tail(
+    s: *const u8,
+    len: usize,
+    out_dom: *mut u32,
+    out_bus: *mut u32,
+    out_dev: *mut u32,
+    out_fn: *mut u32,
+) -> i32 {
+    if s.is_null() || out_dom.is_null() || out_bus.is_null() || out_dev.is_null() || out_fn.is_null() {
+        return -1;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(s, len) };
+    match crate::caps::parse_bdf_tail(slice) {
+        Some((d, b, dv, f)) => {
+            unsafe {
+                *out_dom = d;
+                *out_bus = b;
+                *out_dev = dv;
+                *out_fn = f;
+            }
+            0
+        }
+        None => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_decode_therm_ch_info(
+    buf: *const u8,
+    len: usize,
+    out_mask: *mut u32,
+    out_core_ch: *mut u8,
+    out_mem_ch: *mut u8,
+) -> i32 {
+    if buf.is_null() || out_mask.is_null() || out_core_ch.is_null() || out_mem_ch.is_null() {
+        return -1;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(buf, len) };
+    match crate::caps::decode_therm_ch_info(slice) {
+        Some((m, core_ch, mem_ch)) => {
+            unsafe {
+                *out_mask = m;
+                *out_core_ch = core_ch;
+                *out_mem_ch = mem_ch;
+            }
+            0
+        }
+        None => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_decode_fan_info(
+    buf: *const u8,
+    len: usize,
+    out_mask: *mut u32,
+    out_num_fans: *mut u32,
+) -> i32 {
+    if buf.is_null() || out_mask.is_null() || out_num_fans.is_null() {
+        return -1;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(buf, len) };
+    match crate::caps::decode_fan_info(slice) {
+        Some((m, n)) => {
+            unsafe {
+                *out_mask = m;
+                *out_num_fans = n;
+            }
+            0
+        }
+        None => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_decode_pwr_mon_info(
+    buf: *const u8,
+    len: usize,
+    out_mask: *mut u32,
+) -> i32 {
+    if buf.is_null() || out_mask.is_null() {
+        return -1;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(buf, len) };
+    match crate::caps::decode_pwr_mon_info(slice) {
+        Some(m) => {
+            unsafe { *out_mask = m; }
+            0
+        }
+        None => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_decode_pwr_pol_limits(
+    saved: *const u8,
+    len: usize,
+    active_mw: u32,
+    out_min: *mut u32,
+    out_def: *mut u32,
+    out_max: *mut u32,
+) -> i32 {
+    if saved.is_null() || out_min.is_null() || out_def.is_null() || out_max.is_null() {
+        return -1;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(saved, len) };
+    let (mn, df, mx) = crate::caps::decode_pwr_pol_limits(slice, active_mw);
+    unsafe {
+        *out_min = mn;
+        *out_def = df;
+        *out_max = mx;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_decode_clk_dom_info(
+    buf: *const u8,
+    len: usize,
+    out_prog_mask: *mut u32,
+    out_gpc_idx: *mut i32,
+    out_gpc_min_khz: *mut i32,
+    out_gpc_max_khz: *mut i32,
+    out_mem_idx: *mut i32,
+    out_mem_min_khz: *mut i32,
+    out_mem_max_khz: *mut i32,
+) -> i32 {
+    if buf.is_null()
+        || out_prog_mask.is_null()
+        || out_gpc_idx.is_null()
+        || out_gpc_min_khz.is_null()
+        || out_gpc_max_khz.is_null()
+        || out_mem_idx.is_null()
+        || out_mem_min_khz.is_null()
+        || out_mem_max_khz.is_null()
+    {
+        return -1;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(buf, len) };
+    match crate::caps::decode_clk_dom_info(slice) {
+        Some(c) => {
+            unsafe {
+                *out_prog_mask = c.prog_mask;
+                *out_gpc_idx = c.gpc_idx;
+                *out_gpc_min_khz = c.gpc_min_khz;
+                *out_gpc_max_khz = c.gpc_max_khz;
+                *out_mem_idx = c.mem_idx;
+                *out_mem_min_khz = c.mem_min_khz;
+                *out_mem_max_khz = c.mem_max_khz;
+            }
+            0
+        }
+        None => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_decode_therm_channel_temp(
+    buf: *const u8,
+    len: usize,
+    ch: u8,
+    out_temp_c: *mut u32,
+) -> i32 {
+    if buf.is_null() || out_temp_c.is_null() {
+        return -1;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(buf, len) };
+    match crate::caps::decode_therm_channel_temp(slice, ch) {
+        Some(deg) => {
+            unsafe { *out_temp_c = deg; }
+            0
+        }
+        None => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_decode_vf_offset_khz(
+    buf: *const u8,
+    len: usize,
+    dom_idx: i32,
+    out_khz: *mut i32,
+) -> i32 {
+    if buf.is_null() || out_khz.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(buf, len) };
+    match crate::caps::decode_vf_offset_khz(slice, dom_idx) {
+        Ok(v) => {
+            unsafe { *out_khz = v; }
+            NVML_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_encode_vf_offset_khz(
+    buf: *mut u8,
+    len: usize,
+    dom_idx: i32,
+    min_khz: i32,
+    max_khz: i32,
+    target_khz: i32,
+) -> i32 {
+    if buf.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf, len) };
+    crate::caps::encode_vf_offset_khz(slice, dom_idx, min_khz, max_khz, target_khz)
+}

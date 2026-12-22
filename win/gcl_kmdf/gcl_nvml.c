@@ -190,16 +190,19 @@ static inline uint32_t rm_rd32(const uint8_t *b, size_t off) {
 static inline void rm_wr32(uint8_t *b, size_t off, uint32_t v) {
     memcpy(b + off, &v, 4);
 }
-static unsigned int rm_popcount(uint32_t x) {
-    unsigned int n = 0; while (x) { n += x & 1U; x >>= 1; } return n;
-}
-static int rm_bit_nth(uint32_t mask, unsigned int nth) {
-    unsigned int seen = 0;
-    for (int i = 0; i < 32; i++) {
-        if (mask & (1U << i)) { if (seen == nth) return i; seen++; }
-    }
-    return -1;
-}
+extern int gcl_nvml_rs_bit_nth(uint32_t mask, uint32_t nth);
+extern uint32_t gcl_nvml_rs_popcount(uint32_t mask);
+extern int gcl_nvml_rs_parse_bdf_tail(const uint8_t *s, size_t len, uint32_t *out_dom, uint32_t *out_bus, uint32_t *out_dev, uint32_t *out_fn);
+extern int gcl_nvml_rs_decode_therm_ch_info(const uint8_t *buf, size_t len, uint32_t *out_mask, uint8_t *out_core_ch, uint8_t *out_mem_ch);
+extern int gcl_nvml_rs_decode_fan_info(const uint8_t *buf, size_t len, uint32_t *out_mask, uint32_t *out_num_fans);
+extern int gcl_nvml_rs_decode_pwr_mon_info(const uint8_t *buf, size_t len, uint32_t *out_mask);
+extern int gcl_nvml_rs_decode_pwr_pol_limits(const uint8_t *saved, size_t len, uint32_t active_mw, uint32_t *out_min, uint32_t *out_def, uint32_t *out_max);
+extern int gcl_nvml_rs_decode_clk_dom_info(const uint8_t *buf, size_t len, uint32_t *out_prog_mask, int32_t *out_gpc_idx, int32_t *out_gpc_min_khz, int32_t *out_gpc_max_khz, int32_t *out_mem_idx, int32_t *out_mem_min_khz, int32_t *out_mem_max_khz);
+extern int gcl_nvml_rs_decode_therm_channel_temp(const uint8_t *buf, size_t len, uint8_t ch, uint32_t *out_temp_c);
+extern int gcl_nvml_rs_decode_vf_offset_khz(const uint8_t *buf, size_t len, int32_t dom_idx, int32_t *out_khz);
+extern int gcl_nvml_rs_encode_vf_offset_khz(uint8_t *buf, size_t len, int32_t dom_idx, int32_t min_khz, int32_t max_khz, int32_t target_khz);
+static unsigned int rm_popcount(uint32_t x) { return gcl_nvml_rs_popcount(x); }
+static int rm_bit_nth(uint32_t mask, unsigned int nth) { return gcl_nvml_rs_bit_nth(mask, nth); }
 static int rm_call_locked(int dev, uint32_t cmd, uint32_t len, uint32_t *out_nv) {
     if (!f_rmctrl || len > sizeof(g_rm_buf)) return -1;
     uint32_t nv = 0xFFFFFFFFU;
@@ -231,30 +234,26 @@ static gcl_nvml_caps *nvml_get_caps(int idx) {
             therm_rc = rm_call_locked(idx, RM_CMD_THERM_CH_INFO, RM_SZ_THERM_CH_INFO, &nv);
         }
         if (therm_rc == 0) {
-            uint32_t mask = rm_rd32(g_rm_buf, 4);
-            if (mask) {
-                c->has_therm = 1;
-                c->therm_mask = mask;
-                uint8_t ch0 = g_rm_buf[8];
-                uint8_t ch_mem = g_rm_buf[11];
-                c->therm_core_ch = (ch0 < 32 && (mask & (1U << ch0))) ? ch0 : (uint8_t)rm_bit_nth(mask, 0);
-                c->therm_mem_ch = (ch_mem < 32 && (mask & (1U << ch_mem))) ? ch_mem : 0xFFU;
+            uint32_t mask = 0; uint8_t core_ch = 0xFFU, mem_ch = 0xFFU;
+            if (gcl_nvml_rs_decode_therm_ch_info(g_rm_buf, RM_SZ_THERM_CH_INFO, &mask, &core_ch, &mem_ch) == 0) {
+                c->has_therm = 1; c->therm_mask = mask; c->therm_core_ch = core_ch; c->therm_mem_ch = mem_ch;
             }
         }
         /* 2. Fan coolers (0..N dynamically discovered; 0 on passive/datacenter boards) */
         memset(g_rm_buf, 0, RM_SZ_FAN_INFO);
         if (rm_call_locked(idx, RM_CMD_FAN_INFO, RM_SZ_FAN_INFO, &nv) == 0) {
-            uint32_t fmask = rm_rd32(g_rm_buf, 8);
-            c->has_fan = 1;
-            c->fan_mask = fmask;
-            c->num_fans = rm_popcount(fmask);
+            uint32_t fmask = 0, nfans = 0;
+            if (gcl_nvml_rs_decode_fan_info(g_rm_buf, RM_SZ_FAN_INFO, &fmask, &nfans) == 0) {
+                c->has_fan = 1; c->fan_mask = fmask; c->num_fans = nfans;
+            }
         }
         /* 3. Power monitor channels */
         memset(g_rm_buf, 0, RM_SZ_PWR_MON_INFO);
         if (rm_call_locked(idx, RM_CMD_PWR_MON_INFO, RM_SZ_PWR_MON_INFO, &nv) == 0) {
-            uint32_t pm = rm_rd32(g_rm_buf, 8);
-            if (!pm) pm = rm_rd32(g_rm_buf, 4);
-            if (pm) { c->has_pwr_mon = 1; c->pwr_mon_mask = pm; }
+            uint32_t pm = 0;
+            if (gcl_nvml_rs_decode_pwr_mon_info(g_rm_buf, RM_SZ_PWR_MON_INFO, &pm) == 0) {
+                c->has_pwr_mon = 1; c->pwr_mon_mask = pm;
+            }
         }
         /* 4. Power policy limits (dynamic min/default/max mW matching active policy) */
         memset(g_rm_buf, 0, RM_SZ_PWR_POL_INFO);
@@ -271,48 +270,20 @@ static gcl_nvml_caps *nvml_get_caps(int idx) {
                     active_mw = rm_rd32(g_rm_buf, 4);
                 }
                 uint32_t mn = 0, df = 0, mx = 0;
-                /* Pass 1: exact match where def_mw == active_mw and preceded by 0x30 entry tag */
-                for (uint32_t off = 0x30; off + 12 <= RM_SZ_PWR_POL_INFO; off += 4) {
-                    uint32_t a = rm_rd32(saved, off), b = rm_rd32(saved, off + 4), d = rm_rd32(saved, off + 8);
-                    if (active_mw > 0 && b == active_mw && a >= 1000U && a <= b && b <= d && d <= 2000000U &&
-                        rm_rd32(saved, off - 8) == 0x30U) {
-                        mn = a; df = b; mx = d; break;
-                    }
-                }
-                /* Pass 2: fallback without strict 0x30 header match */
-                if (!mx && active_mw > 0) {
-                    for (uint32_t off = 0x30; off + 12 <= RM_SZ_PWR_POL_INFO; off += 4) {
-                        uint32_t a = rm_rd32(saved, off), b = rm_rd32(saved, off + 4), d = rm_rd32(saved, off + 8);
-                        if (b == active_mw && a >= 1000U && a <= b && b <= d && d <= 2000000U) {
-                            mn = a; df = b; mx = d; break;
-                        }
-                    }
-                }
-                c->has_pwr_pol = 1;
-                c->pwr_pol_idx = pol_idx;
-                c->pwr_min_mw = mn ? mn : active_mw;
-                c->pwr_def_mw = df ? df : active_mw;
-                c->pwr_max_mw = mx ? mx : active_mw;
+                gcl_nvml_rs_decode_pwr_pol_limits(saved, RM_SZ_PWR_POL_INFO, active_mw, &mn, &df, &mx);
+                c->has_pwr_pol = 1; c->pwr_pol_idx = pol_idx;
+                c->pwr_min_mw = mn; c->pwr_def_mw = df; c->pwr_max_mw = mx;
             }
         }
         /* 5. Programmable clock domains & VBIOS VF offset ranges */
         c->gpc_idx = -1; c->mem_idx = -1;
         memset(g_rm_buf, 0, RM_SZ_CLK_DOM_INFO);
         if (rm_call_locked(idx, RM_CMD_CLK_DOM_INFO, RM_SZ_CLK_DOM_INFO, &nv) == 0) {
-            uint32_t obj = rm_rd32(g_rm_buf, 0);
-            uint32_t pm = rm_rd32(g_rm_buf, 4) & obj;
-            c->has_clk_dom = 1;
-            c->clk_prog_mask = pm;
-            for (int i = 0; i < 32; i++) {
-                if (!(pm & (1U << i))) continue;
-                size_t b = 8 + (size_t)i * 28;
-                uint32_t dom = rm_rd32(g_rm_buf, b + 4);
-                int32_t mx = (int32_t)rm_rd32(g_rm_buf, b + 0x10);
-                int32_t mn = (int32_t)rm_rd32(g_rm_buf, b + 0x14);
-                if (mn <= mx) {
-                    if (dom == 0x01U && c->gpc_idx < 0) { c->gpc_idx = i; c->gpc_min_khz = mn; c->gpc_max_khz = mx; }
-                    else if (dom == 0x10U && c->mem_idx < 0) { c->mem_idx = i; c->mem_min_khz = mn; c->mem_max_khz = mx; }
-                }
+            uint32_t pm = 0;
+            if (gcl_nvml_rs_decode_clk_dom_info(g_rm_buf, RM_SZ_CLK_DOM_INFO, &pm,
+                    &c->gpc_idx, &c->gpc_min_khz, &c->gpc_max_khz,
+                    &c->mem_idx, &c->mem_min_khz, &c->mem_max_khz) == 0) {
+                c->has_clk_dom = 1; c->clk_prog_mask = pm;
             }
         }
         /* 6. Voltage rails */
@@ -436,21 +407,7 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetHandleByIndex(unsigned int idx, 
 
 static int parse_bdf_tail(const char *s, unsigned int *dom, unsigned int *bus, unsigned int *devfn_d, unsigned int *devfn_f) {
     if (!s) return -1;
-    while (*s == ' ' || *s == '\t') s++;
-    unsigned int d = 0, b = 0, dv = 0, fn = 0;
-    if (sscanf(s, "%x:%x:%x.%x", &d, &b, &dv, &fn) == 4) {
-        *dom = d; *bus = b; *devfn_d = dv; *devfn_f = fn; return 0;
-    }
-    if (sscanf(s, "%x:%x:%x", &d, &b, &dv) == 3) {
-        *dom = d; *bus = b; *devfn_d = dv; *devfn_f = 0; return 0;
-    }
-    if (sscanf(s, "%x:%x.%x", &b, &dv, &fn) == 3) {
-        *dom = 0; *bus = b; *devfn_d = dv; *devfn_f = fn; return 0;
-    }
-    if (sscanf(s, "%x:%x", &b, &dv) == 2) {
-        *dom = 0; *bus = b; *devfn_d = dv; *devfn_f = 0; return 0;
-    }
-    return -1;
+    return gcl_nvml_rs_parse_bdf_tail((const uint8_t *)s, strlen(s), dom, bus, devfn_d, devfn_f);
 }
 
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetHandleByPciBusId_v2(const char *pciBusId, nvmlDevice_t *dev) {
@@ -657,13 +614,9 @@ static int rm_read_therm_ch(int idx, uint8_t ch, unsigned int *out_c) {
     rm_wr32(g_rm_buf, 0, 1U);
     rm_wr32(g_rm_buf, 4, c->therm_mask);
     int ok = rm_call_locked(idx, RM_CMD_THERM_CH_STATUS, RM_SZ_THERM_CH_STATUS, NULL);
-    int32_t raw = (ok == 0) ? (int32_t)rm_rd32(g_rm_buf, 8U + (size_t)ch * 8U + 4U) : 0;
+    int rc = (ok == 0) ? gcl_nvml_rs_decode_therm_channel_temp(g_rm_buf, RM_SZ_THERM_CH_STATUS, ch, out_c) : -1;
     LeaveCriticalSection(&g_rm_cs);
-    if (ok != 0) return -1;
-    int deg = raw >> 8;
-    if (deg <= 0 || deg > 150) return -1;
-    *out_c = (unsigned int)deg;
-    return 0;
+    return rc;
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetTemperature(nvmlDevice_t dev, int sensor, unsigned int *temp) {
     int idx = dev_from_handle(dev);
@@ -956,11 +909,9 @@ static nvmlReturn_t rm_get_vf_offset_khz(int idx, int dom_idx, uint32_t prog_mas
     memset(g_rm_buf, 0, RM_SZ_CLK_DOM_CTRL);
     rm_wr32(g_rm_buf, 4, prog_mask);
     int ok = rm_call_locked(idx, RM_CMD_CLK_DOM_GET_CTRL, RM_SZ_CLK_DOM_CTRL, NULL);
-    int32_t khz = (ok == 0) ? (int32_t)rm_rd32(g_rm_buf, 8U + (size_t)dom_idx * 0x20U + 0x08U) : 0;
+    nvmlReturn_t rc = (ok == 0) ? (nvmlReturn_t)gcl_nvml_rs_decode_vf_offset_khz(g_rm_buf, RM_SZ_CLK_DOM_CTRL, dom_idx, out_khz) : NVML_ERROR_NOT_SUPPORTED;
     LeaveCriticalSection(&g_rm_cs);
-    if (ok != 0) return NVML_ERROR_NOT_SUPPORTED;
-    *out_khz = khz;
-    return NVML_SUCCESS;
+    return rc;
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetGpcClkVfOffset(nvmlDevice_t dev, int *offset) {
     int idx = dev_from_handle(dev);
@@ -1200,9 +1151,10 @@ static nvmlReturn_t rm_set_vf_offset_khz(int idx, int dom_idx, uint32_t prog_mas
     memset(g_rm_buf, 0, RM_SZ_CLK_DOM_CTRL);
     rm_wr32(g_rm_buf, 4, prog_mask);
     int ok = rm_call_locked(idx, RM_CMD_CLK_DOM_GET_CTRL, RM_SZ_CLK_DOM_CTRL, NULL);
-    if (ok == 0) {
-        rm_wr32(g_rm_buf, 8U + (size_t)dom_idx * 0x20U + 0x08U, (uint32_t)target_khz);
+    if (ok == 0 && gcl_nvml_rs_encode_vf_offset_khz(g_rm_buf, RM_SZ_CLK_DOM_CTRL, dom_idx, min_khz, max_khz, target_khz) == NVML_SUCCESS) {
         ok = rm_call_locked(idx, RM_CMD_CLK_DOM_SET_CTRL, RM_SZ_CLK_DOM_CTRL, NULL);
+    } else {
+        ok = -1;
     }
     LeaveCriticalSection(&g_rm_cs);
     return (ok == 0) ? NVML_SUCCESS : NVML_ERROR_NOT_SUPPORTED;

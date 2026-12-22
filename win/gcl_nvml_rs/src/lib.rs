@@ -1,5 +1,6 @@
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 
+pub mod caps;
 pub mod ffi;
 pub mod rigel_bridge;
 pub mod rm_wire;

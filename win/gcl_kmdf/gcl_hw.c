@@ -3178,7 +3178,7 @@ NTSTATUS GclHwCopyVram(
      * Overlaps OS MmProbeAndLockPages/MmUnlockPages + PTE mapping of chunk k+1
      * directly behind PCIe Gen4 DMA of chunk k using alternating 16 MiB ring halves. */
     {
-        BOOLEAN useCePipe = (Hw->Ce2Ready && !Hw->Ce2Disabled && Hw->Ce2RingBuf.Cpu != NULL && Hw->Ce2UserdPa != 0ULL && Bytes > maxChunk);
+        BOOLEAN useCePipe = (Hw->Ce2Ready && !Hw->Ce2Disabled && Hw->Ce2RingBuf.Cpu != NULL && Hw->Ce2UserdPa != 0ULL && Bytes >= (2ULL * 1024ULL * 1024ULL));
         PMDL prevMdl = NULL;
         ULONG prevTag = 0U;
         ULONGLONG halfIdx = 0ULL;
@@ -3187,7 +3187,7 @@ NTSTATUS GclHwCopyVram(
 
         while (done < Bytes) {
             ULONGLONG rem = Bytes - done;
-            const ULONGLONG effMax = useCePipe ? (8ULL * 1024ULL * 1024ULL) : maxChunk; ULONGLONG chunk = (rem > effMax) ? effMax : rem;
+            const ULONGLONG effMax = useCePipe ? ((done == 0ULL) ? ((Bytes <= (8ULL * 1024ULL * 1024ULL)) ? (524288ULL) : (1048576ULL)) : (4194304ULL)) : maxChunk; ULONGLONG chunk = (rem > effMax) ? effMax : rem;
             BOOLEAN useCe = (Hw->CeReady && !Hw->CeDisabled);
             ULONGLONG xferBytes = useCe ? chunk : (chunk & ~15ULL);
             PUCHAR uptr = (PUCHAR)UserBuf + done;
@@ -3239,7 +3239,7 @@ NTSTATUS GclHwCopyVram(
                     ULONG ptIdx = GCL_STAGING_PT_START + (slot / 512U);
                     ((u64 *)Hw->UserPts[ptIdx].Cpu)[slot % 512U] = GclMakePteSys((u64)pfns[i] << 12);
                 }
-                Hw->DataDirty = TRUE;
+                if (IsWrite) Hw->DataDirty = TRUE;
                 GclTlbInvalidate(Hw);
                 Hw->TlbDirty = FALSE;
                 GclPublishUmState(Hw);
@@ -3250,8 +3250,10 @@ NTSTATUS GclHwCopyVram(
                 srcVa = IsWrite ? hostVa : (GpuVa + Offset + done);
                 dstVa = IsWrite ? (GpuVa + Offset + done) : hostVa;
 
+                PMDL unlockMdl = NULL;
                 if (prevMdl && prevTag && (useCePipe && useCe)) {
-                    /*Wait for previous chunk ONLY after we already locked & mapped the next chunk!*/
+                    /* Wait for previous chunk after locking & mapping next chunk, and defer unlock
+                     * until after kicking next chunk's async DMA so MmUnlockPages overlaps PCIe! */
                     ExAcquireFastMutex(&Hw->SubmitLock);
                     st = GclWaitCe2TagLocked(Hw, prevTag);
                     if (NT_SUCCESS(st) && Hw->Ce2PendingTag && (INT32)(prevTag - Hw->Ce2PendingTag) >= 0) {
@@ -3259,11 +3261,12 @@ NTSTATUS GclHwCopyVram(
                         Hw->Ce2PendingTag = 0U;
                     }
                     ExReleaseFastMutex(&Hw->SubmitLock);
-                    MmUnlockPages(prevMdl);
-                    IoFreeMdl(prevMdl);
+                    unlockMdl = prevMdl;
                     prevMdl = NULL;
                     prevTag = 0U;
                     if (!NT_SUCCESS(st)) {
+                        MmUnlockPages(unlockMdl);
+                        IoFreeMdl(unlockMdl);
                         MmUnlockPages(mdl);
                         IoFreeMdl(mdl);
                         break;
@@ -3281,6 +3284,11 @@ NTSTATUS GclHwCopyVram(
                     {
                         ULONG curTag = 0U;
                         st = GclHwCeCopyEx(Hw, srcVa, dstVa, xferBytes, TRUE, &curTag);
+                        if (unlockMdl) {
+                            MmUnlockPages(unlockMdl);
+                            IoFreeMdl(unlockMdl);
+                            unlockMdl = NULL;
+                        }
                         if (NT_SUCCESS(st) && curTag != 0U) {
                             prevMdl = mdl;
                             prevTag = curTag;
@@ -3290,6 +3298,11 @@ NTSTATUS GclHwCopyVram(
                         /* Fallback to synchronous CE if async kick failed */
                         useCePipe = FALSE;
                     }
+                }
+                if (unlockMdl) {
+                    MmUnlockPages(unlockMdl);
+                    IoFreeMdl(unlockMdl);
+                    unlockMdl = NULL;
                 }
 
                 if (useCe) {

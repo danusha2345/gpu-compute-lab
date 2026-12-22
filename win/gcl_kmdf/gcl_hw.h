@@ -89,7 +89,7 @@
 #define GCL_CODE_ARENA_CHUNK_BYTES (2U * 1024U * 1024U) /* 2 MiB per chunk = 32 MiB total */
 #define GCL_CODE_ARENA_VA_BASE (GCL_CTRL_EXT_VA_BASE + 0x600000ULL) /* PDE0[3..18] */
 #define GCL_CODE_ARENA_STAGE_VA (GCL_CTRL_EXT_VA_BASE + 0x2600000ULL) /* PDE0[19] sysmem staging -> VRAM copy */
-#define GCL_GRAPH_ARENA_MAX_CHUNKS 160U
+#define GCL_GRAPH_ARENA_MAX_CHUNKS 64U
 #if (20U + GCL_GRAPH_ARENA_MAX_CHUNKS) > (GCL_PG / 16U)
 #error Graph arena exceeds CtrlExtPde0
 #endif
@@ -253,6 +253,7 @@ typedef struct _GCL_HW_CTX {
     ULONG GraphArenaBytes;
     ULONG GraphArenaUsed;
     ULONG GraphArenaHint;
+    ULONGLONG GraphBuildDiag[4];
     ULONG GraphArenaBits[GCL_GRAPH_ARENA_MAX_BYTES / 256U / 32U];
     GCL_PREBUILT_GRAPH Graphs[GCL_MAX_GRAPHS];
     ULONG GraphRingTag[16];

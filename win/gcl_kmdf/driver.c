@@ -1487,6 +1487,14 @@ VOID Gcl6EvtIoDeviceControl(
                                                 }
                                             }
                                             rep[2] = (ULONGLONG)handle;
+                                        } else {
+                                            rep[2] = 0ULL;
+                                            rep[3] = (ULONGLONG)(ULONG)status;
+                                            rep[4] = ext->Hw.GraphBuildDiag[0];
+                                            rep[5] = ext->Hw.GraphBuildDiag[1];
+                                            rep[6] = ext->Hw.GraphBuildDiag[2];
+                                            rep[7] = ext->Hw.GraphBuildDiag[3];
+                                            status = STATUS_SUCCESS;
                                         }
                                     }
                                 }

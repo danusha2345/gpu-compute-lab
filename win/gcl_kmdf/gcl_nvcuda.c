@@ -362,21 +362,30 @@ static uint32_t gcl_um_calc_smem_target_cfg(const gcl_drv_dev *dc, uint32_t max_
         }
         return (h >= min_cfg) ? h : min_cfg;
     }
-    if (smem_aligned == 0U) return 1U;
-    uint32_t max_thr = (dc->max_threads_per_sm > 0) ? (uint32_t)dc->max_threads_per_sm : 1536U;
-    uint32_t max_blk = (dc->max_blocks_per_sm > 0) ? (uint32_t)dc->max_blocks_per_sm : 16U;
-    uint32_t threads = (bx ? bx : 1U) * (by ? by : 1U) * (bz ? bz : 1U);
-    if (!threads) threads = 1U;
-    uint32_t ctas_thr = max_thr / threads;
-    if (ctas_thr < 1U) ctas_thr = 1U;
-    if (ctas_thr > max_blk) ctas_thr = max_blk;
-    uint32_t regs_per_cta = ((regs + 7U) & ~7U) * ((threads + 31U) & ~31U);
-    uint32_t ctas_reg = regs_per_cta ? (65536U / regs_per_cta) : max_blk;
-    if (ctas_reg < 1U) ctas_reg = 1U;
-    uint32_t max_ctas = (ctas_thr < ctas_reg) ? ctas_thr : ctas_reg;
-    uint32_t want = smem_aligned * max_ctas;
-    if (want > max_smem) want = max_smem;
-    return gcl_um_smem_cfg_for_bytes(want);
+    uint32_t floor_cfg = (max_smem >= 102400U) ? 17U : ((max_smem >= 65536U) ? 9U : 1U);
+    uint32_t max_cfg = gcl_um_smem_cfg_for_bytes(max_smem);
+    uint32_t res_cfg;
+    if (smem_aligned == 0U) {
+        res_cfg = floor_cfg;
+    } else {
+        uint32_t max_thr = (dc->max_threads_per_sm > 0) ? (uint32_t)dc->max_threads_per_sm : 1536U;
+        uint32_t max_blk = (dc->max_blocks_per_sm > 0) ? (uint32_t)dc->max_blocks_per_sm : 16U;
+        uint32_t threads = (bx ? bx : 1U) * (by ? by : 1U) * (bz ? bz : 1U);
+        if (!threads) threads = 1U;
+        uint32_t ctas_thr = max_thr / threads;
+        if (ctas_thr < 1U) ctas_thr = 1U;
+        if (ctas_thr > max_blk) ctas_thr = max_blk;
+        uint32_t regs_per_cta = ((regs + 7U) & ~7U) * ((threads + 31U) & ~31U);
+        uint32_t ctas_reg = regs_per_cta ? (65536U / regs_per_cta) : max_blk;
+        if (ctas_reg < 1U) ctas_reg = 1U;
+        uint32_t max_ctas = (ctas_thr < ctas_reg) ? ctas_thr : ctas_reg;
+        uint32_t want = smem_aligned * max_ctas;
+        if (want > max_smem) want = max_smem;
+        res_cfg = gcl_um_smem_cfg_for_bytes(want);
+    }
+    if (res_cfg < floor_cfg) res_cfg = floor_cfg;
+    if (res_cfg > max_cfg) res_cfg = max_cfg;
+    return res_cfg;
 }
 
 static __declspec(thread) int g_in_w32_fb = 0;
@@ -7257,8 +7266,11 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
                     for (uint32_t k = 0; k < run; k++) ex->node_seg_start[off + k] = off;
                 } else {
                     DWORD gle = GetLastError();
-                    fprintf(stderr, "[GCL-GBUILD-REJECT] dev=%d off=%u run=%u gle=%lu\n",
-                            ex->dev, off, run, (unsigned long)gle);
+                    fprintf(stderr, "[GCL-GBUILD-REJECT] dev=%d off=%u run=%u gle=%lu st=0x%llx maxLmem=%llu freeVram=%llu arenaUsed=%llu failStage=%llu\n",
+                            ex->dev, off, run, (unsigned long)gle,
+                            (unsigned long long)pr[3], (unsigned long long)pr[4],
+                            (unsigned long long)pr[5], (unsigned long long)pr[6],
+                            (unsigned long long)pr[7]);
                     if (getenv("GCL6_GRAPH_DIAG")) dump_hang_diag(dc->h, "GBUILD");
                     if (getenv("GCL6_GRAPH_PROF")) {
                         fprintf(stderr, "[GCL-GBUILD-FAIL] off=%u run=%u pr2=%llu gle=%lu\n",
@@ -7350,7 +7362,9 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
     DWORD ret = 0;
     uint32_t gcap = GCL_MAX_BATCH;
     { const char *ev = getenv("GCL6_GRAPH_CAP"); if (ev && atoi(ev) > 0 && atoi(ev) <= GCL_MAX_BATCH) gcap = (uint32_t)atoi(ev); }
-    int gprof = getenv("GCL6_GRAPH_PROF") ? 1 : 0;
+    static int g_gprof_cached = -1;
+    if (g_gprof_cached < 0) g_gprof_cached = getenv("GCL6_GRAPH_PROF") ? 1 : 0;
+    int gprof = g_gprof_cached;
     ULONGLONG gp_t0 = gprof ? GetTickCount64() : 0;
     uint32_t gp_seg = 0, gp_aux = 0, gp_k1 = 0, gp_kb = 0;
     uint32_t off = 0;
@@ -7606,7 +7620,10 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
                     }
                 }
                 {
-                    const char *dk = getenv("GCL6_DUMP_KERN");
+                    static int g_dk_init = 0;
+                    static const char *g_dk = NULL;
+                    if (!g_dk_init) { g_dk = getenv("GCL6_DUMP_KERN"); g_dk_init = 1; }
+                    const char *dk = g_dk;
                     if (dk && dk[0]) {
                         for (uint32_t di = off; di < off + g->seg_len[off] && di < g->count; di++) {
                             if (g->node_fn[di] && strstr(g->node_fn[di]->name, dk)) {

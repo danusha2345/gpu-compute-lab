@@ -207,10 +207,10 @@ static VOID GclPublishUmState(_Inout_ GCL_HW_CTX *Hw);
 static ULONG GclGraphArenaChunksForVram(ULONGLONG vramBytes)
 {
     ULONGLONG gib = vramBytes >> 30;
-    if (gib <= 6ULL) return 32U;
-    if (gib <= 12ULL) return 64U;
-    if (gib <= 20ULL) return 96U;
-    return GCL_GRAPH_ARENA_MAX_CHUNKS;
+    if (gib <= 6ULL) return 24U;
+    if (gib <= 12ULL) return 32U;
+    if (gib <= 20ULL) return 48U;
+    return GCL_GRAPH_ARENA_MAX_CHUNKS; /* 64U = 128 MiB */
 }
 static VOID GclTlbInvalidate(_In_ GCL_HW_CTX *Hw)
 {
@@ -534,19 +534,30 @@ static __inline u32 GclCalcSmemTargetCfgEx(_In_ u32 Boot0, _In_ u32 SmemAligned,
         }
         return (hintCfg >= minCfg) ? hintCfg : minCfg;
     }
-    if (SmemAligned == 0U) return 1U;
-    threads = (Bx ? Bx : 1U) * (By ? By : 1U) * (Bz ? Bz : 1U);
-    if (threads == 0U) threads = 1U;
-    ctasByThr = maxThr / threads;
-    if (ctasByThr < 1U) ctasByThr = 1U;
-    if (ctasByThr > maxBlk) ctasByThr = maxBlk;
-    regsPerCta = ((Regs + 7U) & ~7U) * ((threads + 31U) & ~31U);
-    ctasByReg = regsPerCta ? (65536U / regsPerCta) : maxBlk;
-    if (ctasByReg < 1U) ctasByReg = 1U;
-    maxCtas = (ctasByThr < ctasByReg) ? ctasByThr : ctasByReg;
-    wantBytes = SmemAligned * maxCtas;
-    if (wantBytes > maxSmem) wantBytes = maxSmem;
-    return GclSmemCfgForBytes(wantBytes);
+    {
+        u32 floorCfg = (maxSmem >= 102400U) ? 17U : ((maxSmem >= 65536U) ? 9U : 1U);
+        u32 maxCfg = GclSmemCfgForBytes(maxSmem);
+        u32 resCfg;
+        if (SmemAligned == 0U) {
+            resCfg = floorCfg;
+        } else {
+            threads = (Bx ? Bx : 1U) * (By ? By : 1U) * (Bz ? Bz : 1U);
+            if (threads == 0U) threads = 1U;
+            ctasByThr = maxThr / threads;
+            if (ctasByThr < 1U) ctasByThr = 1U;
+            if (ctasByThr > maxBlk) ctasByThr = maxBlk;
+            regsPerCta = ((Regs + 7U) & ~7U) * ((threads + 31U) & ~31U);
+            ctasByReg = regsPerCta ? (65536U / regsPerCta) : maxBlk;
+            if (ctasByReg < 1U) ctasByReg = 1U;
+            maxCtas = (ctasByThr < ctasByReg) ? ctasByThr : ctasByReg;
+            wantBytes = SmemAligned * maxCtas;
+            if (wantBytes > maxSmem) wantBytes = maxSmem;
+            resCfg = GclSmemCfgForBytes(wantBytes);
+        }
+        if (resCfg < floorCfg) resCfg = floorCfg;
+        if (resCfg > maxCfg) resCfg = maxCfg;
+        return resCfg;
+    }
 }
 
 static NTSTATUS GclHwAllocVramTop(
@@ -644,6 +655,14 @@ static NTSTATUS GclHwEnsureLocalMem(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG MaxLmemBy
         if (!NT_SUCCESS(st) && perThread > minPerThread) {
             perThread = minPerThread;
             continue;
+        }
+        {
+            ULONG exactPerThread = (MaxLmemBytes + 255U) & ~255U;
+            if (exactPerThread < 256U) exactPerThread = 256U;
+            if (!NT_SUCCESS(st) && perThread > exactPerThread) {
+                perThread = exactPerThread;
+                continue;
+            }
         }
         if (!NT_SUCCESS(st) && Hw->LocalMemVa != 0ULL && Hw->LocalMemPages != 0U && !freedOld) {
             GclHwFreeVram(Hw, Hw->LocalMemVa, Hw->LocalMemPhys, Hw->LocalMemPages);
@@ -4495,16 +4514,22 @@ NTSTATUS GclHwGraphBuild(
     NTSTATUS status = STATUS_SUCCESS;
 
     *OutHandle = 0U;
+    RtlZeroMemory(Hw->GraphBuildDiag, sizeof(Hw->GraphBuildDiag));
+    Hw->GraphBuildDiag[1] = GclHwQueryFreeVram(Hw);
+    Hw->GraphBuildDiag[2] = (ULONGLONG)Hw->GraphArenaUsed;
     if (!Hw->HwReady || !Hw->GraphArenaVidPa || !Hw->GraphArenaBytes || !stage || !Hw->CodeArenaStagePt.Cpu) {
+        Hw->GraphBuildDiag[3] = 10ULL;
         return STATUS_NOT_SUPPORTED;
     }
     if (!NT_SUCCESS(GclHwEnsureCopyCode(Hw))) {
+        Hw->GraphBuildDiag[3] = 11ULL;
         return STATUS_NOT_SUPPORTED;
     }
     status = GclHwWaitPending(Hw);
-    if (!NT_SUCCESS(status)) return status;
+    if (!NT_SUCCESS(status)) { Hw->GraphBuildDiag[3] = 12ULL; return status; }
     Hw->LastGraphHandle = 0U;
     if (!Items || !Metas || Count < 2U || Count > 2048U) {
+        Hw->GraphBuildDiag[3] = 13ULL;
         return STATUS_INVALID_PARAMETER;
     }
     {
@@ -4512,18 +4537,19 @@ NTSTATUS GclHwGraphBuild(
         for (s = 0; s < Count; s++) {
             if (Items[s].lmem_bytes > maxLmem) maxLmem = Items[s].lmem_bytes;
         }
+        Hw->GraphBuildDiag[0] = (ULONGLONG)maxLmem;
         if (maxLmem > 0U) {
             status = GclHwEnsureLocalMem(Hw, maxLmem);
-            if (!NT_SUCCESS(status)) return status;
+            if (!NT_SUCCESS(status)) { Hw->GraphBuildDiag[3] = 1ULL; return status; }
         }
     }
     for (i = 0; i < GCL_MAX_GRAPHS; i++) {
         if (!Hw->Graphs[i].Valid) { slot = i; break; }
     }
-    if (slot == GCL_MAX_GRAPHS) return STATUS_INSUFFICIENT_RESOURCES;
+    if (slot == GCL_MAX_GRAPHS) { Hw->GraphBuildDiag[3] = 2ULL; return STATUS_INSUFFICIENT_RESOURCES; }
 
     nodeCbOff = (ULONG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)Count * 3U * sizeof(ULONG), 'g6LG');
-    if (!nodeCbOff) return STATUS_INSUFFICIENT_RESOURCES;
+    if (!nodeCbOff) { Hw->GraphBuildDiag[3] = 3ULL; return STATUS_INSUFFICIENT_RESOURCES; }
     nodeCbSize = nodeCbOff + Count;
     nodeQmdOff = nodeCbSize + Count;
 
@@ -4587,6 +4613,8 @@ NTSTATUS GclHwGraphBuild(
         }
     }
     if (!GclGraphFindSpace(Hw, totalBytes, &curOff)) {
+        Hw->GraphBuildDiag[2] = (ULONGLONG)Hw->GraphArenaUsed;
+        Hw->GraphBuildDiag[3] = 4ULL;
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto out;
     }
@@ -4616,11 +4644,11 @@ NTSTATUS GclHwGraphBuild(
         u64 vaCb = baseVa + (ULONGLONG)nodeCbOff[s];
         u64 sCodeVa = m->CodeVa;
 
-        if (!sCodeVa) { status = STATUS_INVALID_PARAMETER; goto out; }
+        if (!sCodeVa) { Hw->GraphBuildDiag[3] = 14ULL; status = STATUS_INVALID_PARAMETER; goto out; }
         if (chunkUsed + need > GCL_CODE_ARENA_CHUNK_BYTES) {
             KeMemoryBarrier();
             status = GclHwCopyD2DEx(Hw, GCL_CODE_ARENA_STAGE_VA, baseVa + (ULONGLONG)chunkStartOff, chunkUsed, TRUE);
-            if (!NT_SUCCESS(status)) goto out;
+            if (!NT_SUCCESS(status)) { Hw->GraphBuildDiag[3] = 5ULL; goto out; }
             chunkStartOff += chunkUsed;
             chunkUsed = 0U;
         }

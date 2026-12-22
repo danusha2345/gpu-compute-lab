@@ -164,6 +164,52 @@ pub const fn calc_smem_target_cfg(
     res_cfg
 }
 
+/// Packs registers, barrier count (clamped 1..=16), and shared-memory carveout hint.
+/// Matches `gcl_pack_launch_regs` in `gcl_nvcuda.c` bit-for-bit.
+pub const fn pack_launch_regs(
+    regs: u32,
+    barriers: u32,
+    smem_carveout: i32,
+    max_smem: u32,
+    smem_bytes: u32,
+) -> u32 {
+    let r = regs & 0xff;
+    let bar = if barriers == 0 {
+        1
+    } else if barriers > 16 {
+        16
+    } else {
+        barriers
+    };
+    let mut carve = 0u32;
+    if smem_carveout >= 0 {
+        let cap = if max_smem > 0 { max_smem } else { 102_400 };
+        let mut want = if smem_carveout == 0 {
+            0u32
+        } else {
+            (((cap as u64).saturating_mul(smem_carveout as u64).saturating_add(99)) / 100) as u32
+        };
+        let align_s = smem_bytes.saturating_add(255) & !255u32;
+        if want < align_s {
+            want = align_s;
+        }
+        carve = if want == 0 {
+            1
+        } else if want <= 8192 {
+            2
+        } else if want <= 16384 {
+            3
+        } else if want <= 32768 {
+            4
+        } else if want <= 65536 {
+            5
+        } else {
+            6
+        };
+    }
+    r | (bar << 8) | (carve << 13)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,5 +294,14 @@ mod tests {
         assert_eq!(calc_smem_target_cfg(boot0(0x192), 16_384, 64, 256, 1, 1, 0), 17);
         assert_eq!(calc_smem_target_cfg(boot0(0x180), 32_768, 32, 256, 1, 1, 0), 58);
         assert_eq!(calc_smem_target_cfg(boot0(0x1B0), 4096, 0, 0, 0, 0, 0), 26);
+    }
+
+    #[test]
+    fn pack_launch_regs_matches_c() {
+        assert_eq!(pack_launch_regs(64, 0, -1, 102_400, 0), 64 | (1 << 8));
+        assert_eq!(pack_launch_regs(0x1ff, 25, -1, 102_400, 0), 0xff | (16 << 8));
+        assert_eq!(pack_launch_regs(32, 2, 0, 102_400, 0), 32 | (2 << 8) | (1 << 13));
+        assert_eq!(pack_launch_regs(32, 2, 0, 102_400, 12_000), 32 | (2 << 8) | (3 << 13));
+        assert_eq!(pack_launch_regs(48, 4, 100, 102_400, 0), 48 | (4 << 8) | (6 << 13));
     }
 }

@@ -14,7 +14,8 @@ use crate::pushbuf::{
     emit_pcas2_launch, emit_sem_execute, emit_w32_batch, gpfifo_entry, method_hdr,
 };
 use crate::qmd_v3::{
-    apply_qmd_prefetch, calc_smem_target_cfg, max_smem_bytes_for_boot0, sass_version_for_boot0,
+    apply_qmd_prefetch, calc_smem_target_cfg, max_smem_bytes_for_boot0, pack_launch_regs,
+    sass_version_for_boot0,
     smem_cfg_for_bytes,
 };
 use crate::fatbin::{
@@ -528,4 +529,29 @@ pub extern "C" fn gcl_cuda_rs_dag_schedule_run(
         }
         None => 0,
     }
+}
+
+// --- lz4 + qmd pack_launch_regs FFI ---
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_lz4_decompress(
+    src: *const u8,
+    src_len: usize,
+    dst: *mut u8,
+    dst_len: usize,
+) -> i32 {
+    let Some(s) = (unsafe { slice_from_raw(src, src_len) }) else { return -1; };
+    let Some(d) = (unsafe { slice_from_raw_mut(dst, dst_len) }) else { return -1; };
+    crate::lz4::decompress_block(s, d)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_qmd_pack_launch_regs(
+    regs: u32,
+    barriers: u32,
+    smem_carveout: i32,
+    max_smem: u32,
+    smem_bytes: u32,
+) -> u32 {
+    pack_launch_regs(regs, barriers, smem_carveout, max_smem, smem_bytes)
 }

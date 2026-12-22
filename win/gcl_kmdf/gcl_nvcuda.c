@@ -1,5 +1,5 @@
 /*
- * gcl_nvcuda.c Р В Р’В Р В РІР‚В Р В Р’В Р Р†Р вЂљРЎв„ўР В Р вЂ Р В РІР‚С™Р РЋРЎС™ Drop-in Windows CUDA Driver API (nvcuda.dll) backed directly by GCL6 KMDF (gcl_kmdf.sys).
+ * gcl_nvcuda.c Р В Р’В Р вЂ™Р’В Р В Р’В Р Р†Р вЂљР’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р РЋРІвЂћСћР В Р’В Р В РІР‚В Р В Р’В Р Р†Р вЂљРЎв„ўР В Р Р‹Р РЋРЎв„ў Drop-in Windows CUDA Driver API (nvcuda.dll) backed directly by GCL6 KMDF (gcl_kmdf.sys).
  * Enables unmodified CUDA Driver API & statically-linked cudart applications to run on bare-metal GCL6
  * without recompilation.
  */
@@ -303,6 +303,8 @@ static LARGE_INTEGER g_qpc_freq = { 0 };
 extern int32_t gcl_cuda_rs_qmd_apply_prefetch(uint32_t *qmd, size_t qmd_words, uint64_t code_va, uint32_t code_bytes);
 extern uint32_t gcl_cuda_rs_qmd_smem_cfg_for_bytes(uint32_t bytes);
 extern uint32_t gcl_cuda_rs_qmd_calc_smem_target_cfg(uint32_t boot0, uint32_t smem_aligned, uint32_t regs, uint32_t bx, uint32_t by, uint32_t bz, uint32_t carve_hint);
+extern uint32_t gcl_cuda_rs_qmd_pack_launch_regs(uint32_t regs, uint32_t barriers, int32_t smem_carveout, uint32_t max_smem, uint32_t smem_bytes);
+extern int32_t gcl_cuda_rs_lz4_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_len);
 extern uint64_t gcl_cuda_rs_fatbin_fnv1a64_cstr(const uint8_t *data, size_t max_len);
 extern uint64_t gcl_cuda_rs_fatbin_fnv1a64(const uint8_t *data, size_t len, uint64_t seed);
 typedef struct { uint64_t fat_size; uint32_t magic; uint16_t version; uint16_t header_size; } gcl_rs_fatbin_hdr;
@@ -453,64 +455,14 @@ static int g_after_glob = 0;
 static uint32_t gcl_um_smem_cfg_for_bytes(uint32_t bytes) { return gcl_cuda_rs_qmd_smem_cfg_for_bytes(bytes); }
 
 static uint32_t gcl_pack_launch_regs(const gcl_drv_func *fn, uint32_t smem_bytes) {
-    uint32_t r = fn->regs & 0xFFU;
-    uint32_t bar = fn->barriers ? fn->barriers : 1U;
-    uint32_t carve = 0U;
-    if (bar > 16U) bar = 16U;
-    if (fn->smem_carveout >= 0) {
-        int dev = (fn->dev >= 0 && fn->dev < g_ndevs) ? fn->dev : 0;
-        uint32_t max_smem = (g_devs[dev].max_smem_per_sm > 0) ? (uint32_t)g_devs[dev].max_smem_per_sm : 102400U;
-        uint32_t want = (fn->smem_carveout == 0) ? 0U : (uint32_t)(((uint64_t)max_smem * (uint64_t)fn->smem_carveout + 99ULL) / 100ULL);
-        uint32_t align_s = (smem_bytes + 255U) & ~255U;
-        if (want < align_s) want = align_s;
-        if (want == 0U) carve = 1U;
-        else if (want <= 8192U) carve = 2U;
-        else if (want <= 16384U) carve = 3U;
-        else if (want <= 32768U) carve = 4U;
-        else if (want <= 65536U) carve = 5U;
-        else carve = 6U;
-    }
-    return r | (bar << 8) | (carve << 13);
+    int dev = (fn->dev >= 0 && fn->dev < g_ndevs) ? fn->dev : 0;
+    uint32_t max_smem = (g_devs[dev].max_smem_per_sm > 0) ? (uint32_t)g_devs[dev].max_smem_per_sm : 102400U;
+    return gcl_cuda_rs_qmd_pack_launch_regs(fn->regs, fn->barriers, fn->smem_carveout, max_smem, smem_bytes);
 }
 
 static uint32_t gcl_um_calc_smem_target_cfg(const gcl_drv_dev *dc, uint32_t max_smem, uint32_t smem_aligned, uint32_t regs, uint32_t bx, uint32_t by, uint32_t bz, uint32_t carve_hint) {
-    uint32_t min_cfg = gcl_um_smem_cfg_for_bytes(smem_aligned);
-    if (carve_hint >= 1U && carve_hint <= 6U) {
-        uint32_t h;
-        switch (carve_hint) {
-            case 1U: h = 1U; break;
-            case 2U: h = 3U; break;
-            case 3U: h = 5U; break;
-            case 4U: h = 9U; break;
-            case 5U: h = 17U; break;
-            default: h = gcl_um_smem_cfg_for_bytes(max_smem); break;
-        }
-        return (h >= min_cfg) ? h : min_cfg;
-    }
-    uint32_t floor_cfg = (max_smem >= 102400U) ? 17U : ((max_smem >= 65536U) ? 9U : 1U);
-    uint32_t max_cfg = gcl_um_smem_cfg_for_bytes(max_smem);
-    uint32_t res_cfg;
-    if (smem_aligned == 0U) {
-        res_cfg = floor_cfg;
-    } else {
-        uint32_t max_thr = (dc->max_threads_per_sm > 0) ? (uint32_t)dc->max_threads_per_sm : 1536U;
-        uint32_t max_blk = (dc->max_blocks_per_sm > 0) ? (uint32_t)dc->max_blocks_per_sm : 16U;
-        uint32_t threads = (bx ? bx : 1U) * (by ? by : 1U) * (bz ? bz : 1U);
-        if (!threads) threads = 1U;
-        uint32_t ctas_thr = max_thr / threads;
-        if (ctas_thr < 1U) ctas_thr = 1U;
-        if (ctas_thr > max_blk) ctas_thr = max_blk;
-        uint32_t regs_per_cta = ((regs + 7U) & ~7U) * ((threads + 31U) & ~31U);
-        uint32_t ctas_reg = regs_per_cta ? (65536U / regs_per_cta) : max_blk;
-        if (ctas_reg < 1U) ctas_reg = 1U;
-        uint32_t max_ctas = (ctas_thr < ctas_reg) ? ctas_thr : ctas_reg;
-        uint32_t want = smem_aligned * max_ctas;
-        if (want > max_smem) want = max_smem;
-        res_cfg = gcl_um_smem_cfg_for_bytes(want);
-    }
-    if (res_cfg < floor_cfg) res_cfg = floor_cfg;
-    if (res_cfg > max_cfg) res_cfg = max_cfg;
-    return res_cfg;
+    (void)max_smem;
+    return gcl_cuda_rs_qmd_calc_smem_target_cfg(dc->boot0, smem_aligned, regs, bx, by, bz, carve_hint);
 }
 
 static __declspec(thread) int g_in_w32_fb = 0;
@@ -1409,55 +1361,7 @@ static gcl_drv_buf *find_buf_cur_first(uint64_t va, uint64_t *off) {
 }
 
 static int gcl_lz4_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_len) {
-    const uint8_t *ip = src, *iend = src + src_len;
-    uint8_t *op = dst, *oend = dst + dst_len;
-    while (ip < iend) {
-        uint8_t tok = *ip++;
-        size_t lit = tok >> 4;
-        if (lit == 15) {
-            uint8_t b;
-            do { if (ip >= iend) return -1; b = *ip++; lit += b; } while (b == 255);
-        }
-        if ((size_t)(iend - ip) < lit || (size_t)(oend - op) < lit) return -1;
-        if (lit) {
-            if (lit <= 16 && (size_t)(iend - ip) >= 16 && (size_t)(oend - op) >= 16) {
-                memcpy(op, ip, 16);
-            } else {
-                memcpy(op, ip, lit);
-            }
-            ip += lit; op += lit;
-        }
-        if (op == oend || ip >= iend) break;
-        if ((size_t)(iend - ip) < 2) return -1;
-        uint32_t off = (uint32_t)ip[0] | ((uint32_t)ip[1] << 8);
-        ip += 2;
-        if (off == 0 || off > (size_t)(op - dst)) return -1;
-        size_t mlen = (tok & 0x0fU) + 4U;
-        if ((tok & 0x0fU) == 15U) {
-            uint8_t b;
-            do { if (ip >= iend) return -1; b = *ip++; mlen += b; } while (b == 255);
-        }
-        if ((size_t)(oend - op) < mlen) return -1;
-        uint8_t *ref = op - off;
-        if (off >= mlen) {
-            memcpy(op, ref, mlen);
-            op += mlen;
-        } else if (off >= 8) {
-            size_t rem = mlen;
-            while (rem >= 8) {
-                memcpy(op, ref, 8);
-                op += 8; ref += 8; rem -= 8;
-            }
-            while (rem--) *op++ = *ref++;
-        } else if (off == 1) {
-            memset(op, *ref, mlen);
-            op += mlen;
-        } else {
-            uint8_t *end_m = op + mlen;
-            while (op < end_m) *op++ = *ref++;
-        }
-    }
-    return op == oend ? 0 : -1;
+    return gcl_cuda_rs_lz4_decompress(src, src_len, dst, dst_len);
 }
 
 static void mod_ensure_cubin(gcl_drv_mod *m) {

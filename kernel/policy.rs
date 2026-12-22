@@ -58,6 +58,10 @@ mod vram_lab;
 #[cfg(any(test, gcl_hardware))]
 mod qmd_v3;
 #[cfg(any(test, gcl_hardware))]
+mod ce_pushbuf;
+#[cfg(any(test, gcl_hardware))]
+mod mmu_pte;
+#[cfg(any(test, gcl_hardware))]
 mod span_alloc;
 
 const VGA: u32 = 0x0300;

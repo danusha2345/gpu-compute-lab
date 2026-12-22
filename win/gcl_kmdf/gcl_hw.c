@@ -24,6 +24,18 @@ extern u32  gcl_rs_qmd_max_smem_for_boot0(u32 boot0);
 extern u32  gcl_rs_qmd_sass_ver_for_boot0(u32 boot0);
 extern u32  gcl_rs_qmd_lmem_high_size(u32 lmem_bytes);
 extern u32  gcl_rs_qmd_unpack_regs(u32 packed, u32 *out_barriers, u32 *out_carve_hint);
+extern u64  gcl_mmu_pte_sys(u64 pa);
+extern u64  gcl_mmu_pte_sys_cached(u64 pa);
+extern u64  gcl_mmu_pte_vid(u64 pa);
+extern u64  gcl_mmu_pde_sys(u64 pa);
+extern void gcl_mmu_fill_split_pt(u64 *pt, u64 leaf_pte);
+extern u32  gcl_hw_graph_arena_chunks(u64 vram_bytes);
+extern u64  gcl_hw_max_warps_per_sm(u32 boot0);
+extern u32  gcl_hw_emit_channel_state(u32 *out, size_t cap, u32 compute_class, u64 lmem_va, u64 lmem_per_tpc, u32 has_tex_pool, u64 tsc_va, u64 tic_va);
+extern u32  gcl_hw_emit_compute_push(u32 *out, size_t cap, u32 need_ce2_acq, u64 va_ce2_sem, u32 ce2_tag, u32 need_state, u32 compute_class, u64 lmem_va, u64 lmem_per_tpc, u32 has_tex_pool, u64 tsc_va, u64 tic_va, u64 va_qmd);
+extern u32  gcl_hw_emit_ce_linear(u32 *out, size_t cap, u32 copy_class, u64 src_va, u64 dst_va, u64 total_bytes, u64 start_done, u32 max_words, u64 va_sem, u32 tag, u32 emit_gr_wfi, u64 *out_done);
+extern u32  gcl_hw_emit_ce_copy2d(u32 *out, size_t cap, u32 copy_class, u64 src_va, u64 dst_va, u32 src_pitch, u32 dst_pitch, u32 width, u32 height, u64 va_sem, u32 tag);
+extern u32  gcl_hw_emit_ce_batch(u32 *out, size_t cap, u32 copy_class, const GCL6_D2D_ITEM *items, u32 count, u32 start_idx, u32 max_words, u64 va_sem, u32 tag, u32 *out_next_idx);
 extern u64  gcl_ga10x_wpr(const GCL_RADIX_WORKSPACE *ws, GCL_WPR_REQUEST *req, const u8 *loader, size_t loader_len);
 extern int  gcl_gsp_init(u8 *lib, size_t len, u64 dma, u64 mask);
 extern int  gcl_gsp_host_prefix(u8 *lib, size_t len, u64 dma, u64 mask, const u64 *params, u8 *tmp, size_t tmp_len, u64 fb, u64 first, u32 check);
@@ -187,41 +199,17 @@ static int GclPraminFlush(_In_ GCL_HW_CTX *Hw)
     return -110;
 }
 
-static u64 GclMakePteSys(_In_ u64 Pa)
-{
-    return (6ULL << 56) | ((Pa >> 4) | 4ULL) | (1ULL << 3) | 1ULL;
-}
-
-static u64 GclMakePteSysCached(_In_ u64 Pa)
-{
-    /* L2-cached sysmem (no VOL bit 3) for read-only CodeArena & UVA model/expert tables */
-    return (6ULL << 56) | ((Pa >> 4) | 4ULL) | 1ULL;
-}
-
-static u64 GclMakePteVid(_In_ u64 Pa)
-{
-    /* GA102 MMU v2 local VRAM leaf (matches kernel/nv_mmu.rs::pte):
-     * GENERIC_MEMORY (6<<56), Aperture::Vram, Access::Atomic, L2-cached (no VOL), valid */
-    const u64 vidMask = ((1ULL << 25) - 1ULL) << 8;
-    u64 loc = ((Pa >> 4) & vidMask) | ((Pa >> 37) << 36);
-    return (6ULL << 56) | loc | 1ULL;
-}
-
-static u64 GclMakePdeSys(_In_ u64 Pa)
-{
-    return (Pa >> 4) | (1ULL << 3) | 4ULL;
-}
+static u64 GclMakePteSys(_In_ u64 Pa) { return gcl_mmu_pte_sys(Pa); }
+static u64 GclMakePteSysCached(_In_ u64 Pa) { return gcl_mmu_pte_sys_cached(Pa); }
+static u64 GclMakePteVid(_In_ u64 Pa) { return gcl_mmu_pte_vid(Pa); }
+static u64 GclMakePdeSys(_In_ u64 Pa) { return gcl_mmu_pde_sys(Pa); }
 
 static NTSTATUS GclLaunchCopyKernel(_Inout_ GCL_HW_CTX *Hw, _In_ const GCL6_LAUNCH_EX *CopyEx);
 static VOID GclSyncFromUmState(_Inout_ GCL_HW_CTX *Hw);
 static VOID GclPublishUmState(_Inout_ GCL_HW_CTX *Hw);
 static ULONG GclGraphArenaChunksForVram(ULONGLONG vramBytes)
 {
-    ULONGLONG gib = vramBytes >> 30;
-    if (gib <= 6ULL) return 24U;
-    if (gib <= 12ULL) return 32U;
-    if (gib <= 20ULL) return 48U;
-    return GCL_GRAPH_ARENA_MAX_CHUNKS; /* 64U = 128 MiB */
+    return (ULONG)gcl_hw_graph_arena_chunks(vramBytes);
 }
 static VOID GclTlbInvalidate(_In_ GCL_HW_CTX *Hw)
 {
@@ -524,10 +512,7 @@ static ULONG GclQueryTotalTpcs(_In_ const GCL_HW_CTX *Hw)
 
 static ULONGLONG GclMaxWarpsPerSmForBoot0(_In_ u32 Boot0)
 {
-    u32 chip = (Boot0 >> 20) & 0x1ffU;
-    if (chip == 0x170U || (chip >= 0x180U && chip <= 0x18fU)) return 64ULL; /* GA100 / Hopper: 2048 thr */
-    if (chip >= 0x160U && chip <= 0x16fU) return 32ULL;                    /* Turing: 1024 thr */
-    return 48ULL;                                                          /* Ampere GA10x / Ada / Blackwell: 1536 thr */
+    return gcl_hw_max_warps_per_sm(Boot0);
 }
 
 static NTSTATUS GclHwEnsureLocalMem(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG MaxLmemBytes)
@@ -672,91 +657,40 @@ static VOID GclEmitCe2Acquire(_Inout_ GCL_HW_CTX *Hw, _Inout_ u32 *Push, _Inout_
 
 static ULONG GclEmitComputePush(_Inout_ GCL_HW_CTX *Hw, _Out_writes_(64) u32 *Push, _In_ u64 VaQmd)
 {
-    ULONG nw = 0U;
     BOOLEAN needState = (!Hw->ChannelStateInit ||
                          Hw->ChannelStateLmemVa != Hw->LocalMemVa ||
                          Hw->ChannelStateLmemTpc != Hw->LocalMemPerTpc ||
                          Hw->ChannelStateTexGen != Hw->TexPoolGen) ? TRUE : FALSE;
-    GclEmitCe2Acquire(Hw, Push, &nw);
+    u32 needCe2 = 0U, ce2Tag = 0U;
+    if (Hw->Ce2Ready && Hw->Ce2PendingTag != 0U && (INT32)(Hw->Ce2PendingTag - Hw->Ce2SyncedOnGrTag) > 0 && Hw->KernelSemBuf.Cpu) {
+        volatile u32 *ce2Sem = (volatile u32 *)(Hw->KernelSemBuf.Cpu + 0x380);
+        if ((INT32)(*ce2Sem - Hw->Ce2PendingTag) >= 0) {
+            Hw->Ce2SyncedOnGrTag = Hw->Ce2PendingTag;
+            Hw->Ce2PendingTag = 0U;
+        } else {
+            needCe2 = 1U;
+            ce2Tag = Hw->Ce2PendingTag;
+            Hw->Ce2SyncedOnGrTag = Hw->Ce2PendingTag;
+        }
+    }
+    ULONG nw = (ULONG)gcl_hw_emit_compute_push(
+        Push, 64U, needCe2, GCL_CTRL_VA_BASE + 12ULL * GCL_PG + 0x380ULL, ce2Tag,
+        needState ? 1U : 0U, Hw->ComputeClass, Hw->LocalMemVa, Hw->LocalMemPerTpc,
+        Hw->TexPoolBuf.Pa ? 1U : 0U, GCL_TSC_VA, GCL_TIC_VA, VaQmd);
     if (needState) {
-        Push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x000U >> 2);
-        Push[nw++] = Hw->ComputeClass ? Hw->ComputeClass : 0xc7c0U;
-        Push[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x2a0U >> 2);
-        Push[nw++] = 0U;
-        Push[nw++] = 0xfe000000U;
-        Push[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x7b0U >> 2);
-        Push[nw++] = 0U;
-        Push[nw++] = 0xff000000U;
-        if (Hw->LocalMemVa != 0ULL) {
-            Push[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x790U >> 2);
-            Push[nw++] = (u32)(Hw->LocalMemVa >> 32) & 0x1ffffU;
-            Push[nw++] = (u32)Hw->LocalMemVa;
-            Push[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x2e4U >> 2);
-            Push[nw++] = (u32)(Hw->LocalMemPerTpc >> 32) & 0xffU;
-            Push[nw++] = (u32)Hw->LocalMemPerTpc;
-            Push[nw++] = 0xffU;
-        }
-        if (Hw->TexPoolBuf.Pa) {
-            /* NVC7C0_SET_TEX_SAMPLER_POOL_A (0x155c) & NVC7C0_SET_TEX_HEADER_POOL_A (0x1574) */
-            Push[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x155cU >> 2);
-            Push[nw++] = (u32)(GCL_TSC_VA >> 32);
-            Push[nw++] = (u32)GCL_TSC_VA;
-            Push[nw++] = 255U;
-            Push[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x1574U >> 2);
-            Push[nw++] = (u32)(GCL_TIC_VA >> 32);
-            Push[nw++] = (u32)GCL_TIC_VA;
-            Push[nw++] = 1023U;
-            Push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x0244U >> 2);
-            Push[nw++] = 0U;
-            Push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x1424U >> 2);
-            Push[nw++] = 0U;
-        }
         Hw->ChannelStateInit = TRUE;
         Hw->ChannelStateLmemVa = Hw->LocalMemVa;
         Hw->ChannelStateLmemTpc = Hw->LocalMemPerTpc;
         Hw->ChannelStateTexGen = Hw->TexPoolGen;
     }
-    Push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2b4U >> 2);
-    Push[nw++] = (u32)(VaQmd >> 8);
-    Push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2c0U >> 2);
-    Push[nw++] = 3U;
     return nw;
 }
 
 static ULONG GclEmitChannelState(_Inout_ GCL_HW_CTX *Hw, _Out_writes_(32) u32 *Push)
 {
-    ULONG nw = 0U;
-    Push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x000U >> 2);
-    Push[nw++] = Hw->ComputeClass ? Hw->ComputeClass : 0xc7c0U;
-    Push[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x2a0U >> 2);
-    Push[nw++] = 0U;
-    Push[nw++] = 0xfe000000U;
-    Push[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x7b0U >> 2);
-    Push[nw++] = 0U;
-    Push[nw++] = 0xff000000U;
-    if (Hw->LocalMemVa != 0ULL) {
-        Push[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x790U >> 2);
-        Push[nw++] = (u32)(Hw->LocalMemVa >> 32) & 0x1ffffU;
-        Push[nw++] = (u32)Hw->LocalMemVa;
-        Push[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x2e4U >> 2);
-        Push[nw++] = (u32)(Hw->LocalMemPerTpc >> 32) & 0xffU;
-        Push[nw++] = (u32)Hw->LocalMemPerTpc;
-        Push[nw++] = 0xffU;
-    }
-    if (Hw->TexPoolBuf.Pa) {
-        Push[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x155cU >> 2);
-        Push[nw++] = (u32)(GCL_TSC_VA >> 32);
-        Push[nw++] = (u32)GCL_TSC_VA;
-        Push[nw++] = 255U;
-        Push[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x1574U >> 2);
-        Push[nw++] = (u32)(GCL_TIC_VA >> 32);
-        Push[nw++] = (u32)GCL_TIC_VA;
-        Push[nw++] = 1023U;
-        Push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x0244U >> 2);
-        Push[nw++] = 0U;
-        Push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x1424U >> 2);
-        Push[nw++] = 0U;
-    }
+    ULONG nw = (ULONG)gcl_hw_emit_channel_state(
+        Push, 32U, Hw->ComputeClass, Hw->LocalMemVa, Hw->LocalMemPerTpc,
+        Hw->TexPoolBuf.Pa ? 1U : 0U, GCL_TSC_VA, GCL_TIC_VA);
     Hw->ChannelStateInit = TRUE;
     Hw->ChannelStateLmemVa = Hw->LocalMemVa;
     Hw->ChannelStateLmemTpc = Hw->LocalMemPerTpc;
@@ -2229,11 +2163,7 @@ static VOID GclReturnBigVaSpanLocked(
  * exact PA and all flag bits (aperture/vol/cache/kind/RO/atomic/priv) for untouched entries. */
 static VOID GclFillSplitPt(_Out_writes_(512) u64 *Pt, _In_ u64 LeafPte)
 {
-    u64 basePte = LeafPte & ~(0x1FFULL << 8);
-    ULONG k;
-    for (k = 0; k < 512U; k++) {
-        Pt[k] = basePte | ((u64)k << 8);
-    }
+    gcl_mmu_fill_split_pt(Pt, LeafPte);
 }
 
 /* Split a 2 MiB PDE0 leaf into 512 x 4 KiB PTEs at PASSIVE_LEVEL (must NOT hold SubmitLock). */
@@ -3070,38 +3000,13 @@ static NTSTATUS GclHwCeCopyEx(
             if (!tag) { tag = ++Hw->NextTag; *sem = 0U; }
         }
 
-        push[nw++] = (1U << 29) | (1U << 16) | (4U << 13) | (0x000U >> 2);
-        push[nw++] = Hw->CopyClass ? Hw->CopyClass : 0xc7b5U;
-
         {
             ULONG maxWords = Async ? 64U : 1020U;
-            while (done < Bytes && nw + 16U < maxWords) {
-            u64 rem = Bytes - done;
-            u32 chunk = (rem > (64ULL << 20)) ? (64U << 20) : (u32)rem;
-            u64 sVa = SrcVa + done;
-            u64 dVa = DstVa + done;
-            push[nw++] = (1U << 29) | (4U << 16) | (4U << 13) | (0x400U >> 2);
-            push[nw++] = (u32)(sVa >> 32);
-            push[nw++] = (u32)sVa;
-            push[nw++] = (u32)(dVa >> 32);
-            push[nw++] = (u32)dVa;
-            push[nw++] = (1U << 29) | (1U << 16) | (4U << 13) | (0x418U >> 2);
-            push[nw++] = chunk;
-            push[nw++] = (1U << 29) | (1U << 16) | (4U << 13) | (0x300U >> 2);
-            push[nw++] = 2U | 4U | (1U << 7) | (1U << 8);
-            done += (u64)chunk;
-        }
-        }
-
-        push[nw++] = (1U << 29) | (3U << 16) | (4U << 13) | (0x240U >> 2);
-        push[nw++] = (u32)(vaSem >> 32);
-        push[nw++] = (u32)vaSem;
-        push[nw++] = tag;
-        push[nw++] = (1U << 29) | (1U << 16) | (4U << 13) | (0x300U >> 2);
-        push[nw++] = 4U | 8U;
-        if (Async && !useCe2) {
-            push[nw++] = (1U << 29) | (1U << 16) | (0U << 13) | (0x78U >> 2);
-            push[nw++] = 1U;
+            u64 nextDone = done;
+            nw = (ULONG)gcl_hw_emit_ce_linear(
+                push, Async ? 64U : 1024U, Hw->CopyClass, SrcVa, DstVa, Bytes, done,
+                maxWords, vaSem, tag, (Async && !useCe2) ? 1U : 0U, &nextDone);
+            done = nextDone;
         }
 
         ring[nextPut] = vaPush | ((u64)nw << 42);
@@ -3761,31 +3666,12 @@ NTSTATUS GclHwCeCopyBatch(
             nextPut = Hw->Put;
             if (!tag) { tag = ++Hw->NextTag; *sem = 0U; }
         }
-        push[nw++] = (1U << 29) | (1U << 16) | (4U << 13) | (0x000U >> 2);
-        push[nw++] = Hw->CopyClass ? Hw->CopyClass : 0xc7b5U;
-        while (idx < Count && nw + 16U < 1020U) {
-            u64 sVa = Items[idx].SrcVa;
-            u64 dVa = Items[idx].DstVa;
-            u32 len = Items[idx].Len;
-            if (sVa && dVa && len) {
-                push[nw++] = (1U << 29) | (4U << 16) | (4U << 13) | (0x400U >> 2);
-                push[nw++] = (u32)(sVa >> 32);
-                push[nw++] = (u32)sVa;
-                push[nw++] = (u32)(dVa >> 32);
-                push[nw++] = (u32)dVa;
-                push[nw++] = (1U << 29) | (1U << 16) | (4U << 13) | (0x418U >> 2);
-                push[nw++] = len;
-                push[nw++] = (1U << 29) | (1U << 16) | (4U << 13) | (0x300U >> 2);
-                push[nw++] = 2U | 4U | (1U << 7) | (1U << 8);
-            }
-            idx++;
+        {
+            u32 nextIdx = idx;
+            nw = (ULONG)gcl_hw_emit_ce_batch(
+                push, 1024U, Hw->CopyClass, Items, Count, idx, 1020U, vaSem, tag, &nextIdx);
+            idx = (ULONG)nextIdx;
         }
-        push[nw++] = (1U << 29) | (3U << 16) | (4U << 13) | (0x240U >> 2);
-        push[nw++] = (u32)(vaSem >> 32);
-        push[nw++] = (u32)vaSem;
-        push[nw++] = tag;
-        push[nw++] = (1U << 29) | (1U << 16) | (4U << 13) | (0x300U >> 2);
-        push[nw++] = 4U | 8U;
         ring[nextPut] = vaPush | ((u64)nw << 42);
         nextPut = (nextPut + 1U) % 512U;
         if (tag == 1U) *sem = 0U;
@@ -3941,27 +3827,9 @@ NTSTATUS GclHwCeCopy2D(
         nextPut = Hw->Put;
         if (!tag) { tag = ++Hw->NextTag; *sem = 0U; }
     }
-    push[nw++] = (1U << 29) | (1U << 16) | (4U << 13) | (0x000U >> 2);
-    push[nw++] = Hw->CopyClass ? Hw->CopyClass : 0xc7b5U;
-    push[nw++] = (1U << 29) | (4U << 16) | (4U << 13) | (0x400U >> 2);
-    push[nw++] = (u32)(d.SrcVa >> 32);
-    push[nw++] = (u32)d.SrcVa;
-    push[nw++] = (u32)(d.DstVa >> 32);
-    push[nw++] = (u32)d.DstVa;
-    push[nw++] = (1U << 29) | (4U << 16) | (4U << 13) | (0x410U >> 2);
-    push[nw++] = d.SrcPitch;
-    push[nw++] = d.DstPitch;
-    push[nw++] = d.WidthInBytes;
-    push[nw++] = d.Height;
-    push[nw++] = (1U << 29) | (1U << 16) | (4U << 13) | (0x300U >> 2);
-    /* NON_PIPELINED(2) | FLUSH_ENABLE(4) | SRC_PITCH(1<<7) | DST_PITCH(1<<8) | MULTI_LINE_ENABLE(1<<9) */
-    push[nw++] = 2U | 4U | (1U << 7) | (1U << 8) | (1U << 9);
-    push[nw++] = (1U << 29) | (3U << 16) | (4U << 13) | (0x240U >> 2);
-    push[nw++] = (u32)(vaSem >> 32);
-    push[nw++] = (u32)vaSem;
-    push[nw++] = tag;
-    push[nw++] = (1U << 29) | (1U << 16) | (4U << 13) | (0x300U >> 2);
-    push[nw++] = 4U | 8U;
+    nw = (ULONG)gcl_hw_emit_ce_copy2d(
+        push, 64U, Hw->CopyClass, d.SrcVa, d.DstVa, d.SrcPitch, d.DstPitch,
+        d.WidthInBytes, d.Height, vaSem, tag);
     ring[nextPut] = vaPush | ((u64)nw << 42);
     nextPut = (nextPut + 1U) % 512U;
     if (tag == 1U) *sem = 0U;

@@ -1,5 +1,5 @@
 /*
- * gcl_nvcuda.c — Drop-in Windows CUDA Driver API (nvcuda.dll) backed directly by GCL6 KMDF (gcl_kmdf.sys).
+ * gcl_nvcuda.c Р В Р’В Р В РІР‚В Р В Р’В Р Р†Р вЂљРЎв„ўР В Р вЂ Р В РІР‚С™Р РЋРЎС™ Drop-in Windows CUDA Driver API (nvcuda.dll) backed directly by GCL6 KMDF (gcl_kmdf.sys).
  * Enables unmodified CUDA Driver API & statically-linked cudart applications to run on bare-metal GCL6
  * without recompilation.
  */
@@ -304,6 +304,20 @@ extern int32_t gcl_cuda_rs_qmd_apply_prefetch(uint32_t *qmd, size_t qmd_words, u
 extern uint32_t gcl_cuda_rs_qmd_smem_cfg_for_bytes(uint32_t bytes);
 extern uint32_t gcl_cuda_rs_qmd_calc_smem_target_cfg(uint32_t boot0, uint32_t smem_aligned, uint32_t regs, uint32_t bx, uint32_t by, uint32_t bz, uint32_t carve_hint);
 extern uint64_t gcl_cuda_rs_fatbin_fnv1a64_cstr(const uint8_t *data, size_t max_len);
+extern uint64_t gcl_cuda_rs_fatbin_fnv1a64(const uint8_t *data, size_t len, uint64_t seed);
+typedef struct { uint64_t fat_size; uint32_t magic; uint16_t version; uint16_t header_size; } gcl_rs_fatbin_hdr;
+typedef struct { uint64_t payload_offset; uint64_t payload_size; uint64_t uncompressed_size; uint32_t header_size; uint32_t compressed_size; uint32_t arch; uint16_t kind; uint8_t compression; uint8_t has_elf_magic; } gcl_rs_fatbin_rec;
+typedef struct { uint32_t scheduled, streams, waves, heads, joins, fused_1_to_1, fused_n_to_1, nb1, nb2, nb3p; } gcl_rs_dag_stats;
+extern uint32_t gcl_cuda_rs_fatbin_detect(const uint8_t *data, size_t len);
+extern int32_t gcl_cuda_rs_fatbin_wrapper_target(const uint8_t *data, size_t len, uint64_t *out_ptr);
+extern int32_t gcl_cuda_rs_fatbin_parse_header(const uint8_t *data, size_t len, gcl_rs_fatbin_hdr *out_hdr);
+extern int32_t gcl_cuda_rs_fatbin_select_cubin(const uint8_t *data, size_t len, uint32_t max_arch, gcl_rs_fatbin_rec *out_rec);
+extern int32_t gcl_cuda_rs_fatbin_probe_lazy(const uint8_t *data, size_t len, uint32_t max_arch, gcl_rs_fatbin_rec *out_rec);
+extern int32_t gcl_cuda_rs_dag_schedule_run(const uint8_t *streams, const int32_t *max_xdep, uint64_t *out_descs, size_t run_len, uint32_t base_off, int32_t dep_join, gcl_rs_dag_stats *out_stats);
+extern uint64_t gcl_cuda_rs_pb_gpfifo_entry(uint64_t va, uint32_t words);
+extern size_t gcl_cuda_rs_pb_emit_sem_execute(uint32_t *out, size_t out_cap, uint64_t va, uint32_t payload, uint32_t flags);
+extern size_t gcl_cuda_rs_pb_emit_w32_batch(uint32_t *out, size_t out_cap, const uint64_t *vas, const uint32_t *vals, size_t count, uint32_t flags, uint64_t fence_va, uint32_t fence_tag);
+extern size_t gcl_cuda_rs_pb_emit_pcas2_launch(uint32_t *out, size_t out_cap, uint64_t qmd_va, uint64_t sem_va, uint32_t tag, uint32_t flags);
 static int g_w32_enabled = -1;
 static inline int gcl_w32_on(void) {
     if (g_w32_enabled < 0) {
@@ -624,24 +638,10 @@ static CUresult flush_dev_w32_why(int dev, int why) {
                         um_state[18] = ce2_pend;
                     }
                 }
-                for (uint32_t i = 0; i < cnt; i++) {
-                    uint64_t va = dc->w32_va[i];
-                    push[nw++] = (1U << 29) | (5U << 16) | (0U << 13) | (0x5cU >> 2);
-                    push[nw++] = (uint32_t)va;
-                    push[nw++] = (uint32_t)(va >> 32) & 0xFFU;
-                    push[nw++] = dc->w32_val[i];
-                    push[nw++] = 0U;
-                    push[nw++] = (i == 0U) ? 0x00100001U : g_w32_flags;
-                }
-                /* Final fence release to kernel semaphore so host tracks completion & bank reuse safely */
-                push[nw++] = (1U << 29) | (5U << 16) | (0U << 13) | (0x5cU >> 2);
-                push[nw++] = (uint32_t)va_sem;
-                push[nw++] = (uint32_t)(va_sem >> 32) & 0xFFU;
-                push[nw++] = tag;
-                push[nw++] = 0U;
-                push[nw++] = 0x00100001U;
+                nw += (uint32_t)gcl_cuda_rs_pb_emit_w32_batch(
+                    push + nw, 1024U - nw, dc->w32_va, dc->w32_val, cnt, g_w32_flags, va_sem, tag);
                 uint64_t va_push = 0x8040400000ULL + (208ULL + (uint64_t)bank) * 4096ULL;
-                ring[next_put] = va_push | ((uint64_t)nw << 42);
+                ring[next_put] = gcl_cuda_rs_pb_gpfifo_entry(va_push, nw);
                 next_put = (next_put + 1U) & 511U;
                 um_state[0] = tag;
                 um_state[1] = next_put;
@@ -976,7 +976,7 @@ static CUresult flush_dev_batch_impl(int dev) {
                     push[nw++] = 3U;
 
                     uint64_t va_push = 0x8040400000ULL + (208ULL + (uint64_t)bank) * 4096ULL;
-                    ring[next_put] = va_push | ((uint64_t)nw << 42);
+                    ring[next_put] = gcl_cuda_rs_pb_gpfifo_entry(va_push, nw);
                     next_put = (next_put + 1U) & 511U;
 
                     um_state[0] = tag;
@@ -1493,17 +1493,35 @@ static void mod_ensure_cubin(gcl_drv_mod *m) {
     m->comp_buf = NULL;
 }
 
+static uint32_t gcl_cur_max_arch(void) {
+    if (g_cur_dev >= 0 && g_cur_dev < g_ndevs && g_devs[g_cur_dev].cc_major >= 7) {
+        return (uint32_t)(g_devs[g_cur_dev].cc_major * 10 + g_devs[g_cur_dev].cc_minor);
+    }
+    return 86U;
+}
+static size_t gcl_fatbin_span_len(const uint8_t *fb) {
+    uint16_t hsz = 0; uint64_t fsz = 0;
+    memcpy(&hsz, fb + 6, 2);
+    memcpy(&fsz, fb + 8, 8);
+    if (hsz < 16U || fsz > (uint64_t)SIZE_MAX - (uint64_t)hsz) return 0;
+    return (size_t)hsz + (size_t)fsz;
+}
 static const uint8_t *extract_cubin_from_fatbin(const uint8_t *fb, size_t *out_len, int *out_owned) {
     *out_owned = 0;
     if (!fb) return NULL;
-    if (*(const uint32_t *)fb == 0x466243b1U) {
-        fb = *(const uint8_t *const *)(fb + 8);
-        if (!fb) return NULL;
+    uint32_t fmt = gcl_cuda_rs_fatbin_detect(fb, 16U);
+    if (fmt == 3U) {
+        uint64_t target = 0ULL;
+        if (!gcl_cuda_rs_fatbin_wrapper_target(fb, 16U, &target) || !target) return NULL;
+        fb = (const uint8_t *)(uintptr_t)target;
+        fmt = gcl_cuda_rs_fatbin_detect(fb, 16U);
     }
-    if (memcmp(fb, "\x7f""ELF", 4) == 0) {
+    if (fmt == 1U) {
         return fb;
     }
-    if (*(const uint32_t *)fb != 0xba55ed50U) {
+    gcl_rs_fatbin_hdr hdr;
+    size_t span_len = (fmt == 2U) ? gcl_fatbin_span_len(fb) : 0;
+    if (fmt != 2U || !span_len || !gcl_cuda_rs_fatbin_parse_header(fb, span_len, &hdr)) {
         if (nlog_enabled()) {
             const uint32_t *w = (const uint32_t *)fb;
             fprintf(stderr, "[nvcuda] fatbin bad magic: %08x %08x %08x %08x\n", w[0], w[1], w[2], w[3]);
@@ -1511,41 +1529,24 @@ static const uint8_t *extract_cubin_from_fatbin(const uint8_t *fb, size_t *out_l
         }
         return NULL;
     }
-    uint16_t hsz = *(const uint16_t *)(fb + 6);
-    uint64_t fsz = *(const uint64_t *)(fb + 8);
-    const uint8_t *cur = fb + hsz, *end = cur + fsz;
-    const uint8_t *best = NULL;
-    uint32_t best_ehsz = 0, best_sm = 0;
-    size_t best_psz = 0, best_comp_sz = 0, best_uncomp = 0;
-    while (cur + 64 <= end) {
-        uint16_t kind = *(const uint16_t *)cur;
-        uint32_t ehsz = *(const uint32_t *)(cur + 4);
-        uint64_t psz = *(const uint64_t *)(cur + 8);
-        if (!ehsz) break;
-        if (kind == 2 && cur + ehsz + psz <= end && psz >= 64) {
-            uint32_t comp_sz = *(const uint32_t *)(cur + 16);
-            uint32_t arch = *(const uint32_t *)(cur + 28);
-            uint64_t uncomp = *(const uint64_t *)(cur + 56);
-            if (arch <= 86U && arch >= best_sm) {
-                best_sm = arch; best = cur; best_ehsz = ehsz;
-                best_psz = (size_t)psz; best_comp_sz = (size_t)comp_sz; best_uncomp = (size_t)uncomp;
-            }
-        }
-        cur += ehsz + psz;
-    }
-    if (!best) {
+    uint32_t max_arch = gcl_cur_max_arch();
+    size_t total_len = (size_t)hdr.header_size + (size_t)hdr.fat_size;
+    gcl_rs_fatbin_rec rec;
+    if (!gcl_cuda_rs_fatbin_select_cubin(fb, total_len, max_arch, &rec)) {
         if (nlog_enabled()) {
-            fprintf(stderr, "[nvcuda] fatbin no sm<=86 cubin (fsz=%llu hsz=%u)\n", (unsigned long long)fsz, hsz);
+            fprintf(stderr, "[nvcuda] fatbin no sm<=%u cubin (fsz=%llu hsz=%u)\n", max_arch, (unsigned long long)hdr.fat_size, hdr.header_size);
             fflush(stderr);
         }
         return NULL;
     }
-    const uint8_t *payload = best + best_ehsz;
-    if (best_uncomp > 0 && memcmp(payload, "\x7f""ELF", 4) != 0) {
+    const uint8_t *payload = fb + rec.payload_offset;
+    size_t best_psz = (size_t)rec.payload_size;
+    size_t best_comp_sz = (size_t)rec.compressed_size;
+    size_t best_uncomp = (size_t)rec.uncompressed_size;
+    if (best_uncomp > 0 && !rec.has_elf_magic) {
         uint8_t *dec = (uint8_t *)malloc(best_uncomp);
         if (!dec) return NULL;
-        if (best_psz >= 4 && payload[0] == 0x28 && payload[1] == 0xB5 &&
-            payload[2] == 0x2F && payload[3] == 0xFD) {
+        if (rec.compression == 2U) {
             size_t csz = (best_comp_sz > 0 && best_comp_sz <= best_psz) ? best_comp_sz : best_psz;
             size_t zr = ZSTD_decompress(dec, best_uncomp, payload, csz);
             if (ZSTD_isError(zr)) {
@@ -1561,7 +1562,7 @@ static const uint8_t *extract_cubin_from_fatbin(const uint8_t *fb, size_t *out_l
             }
             if (nlog_enabled()) {
                 fprintf(stderr, "[nvcuda] fatbin zstd fail arch=%u psz=%zu csz=%zu uncomp=%zu zr=0x%zx\n",
-                        best_sm, best_psz, csz, best_uncomp, zr);
+                        rec.arch, best_psz, csz, best_uncomp, zr);
                 fflush(stderr);
             }
             free(dec);
@@ -1581,13 +1582,13 @@ static const uint8_t *extract_cubin_from_fatbin(const uint8_t *fb, size_t *out_l
             return dec;
         }
         if (nlog_enabled()) {
-            fprintf(stderr, "[nvcuda] fatbin lz4 fail arch=%u psz=%zu uncomp=%zu\n", best_sm, best_psz, best_uncomp);
+            fprintf(stderr, "[nvcuda] fatbin lz4 fail arch=%u psz=%zu uncomp=%zu\n", rec.arch, best_psz, best_uncomp);
             fflush(stderr);
         }
         free(dec);
         return NULL;
     }
-    if (memcmp(payload, "\x7f""ELF", 4) == 0) {
+    if (rec.has_elf_magic) {
         *out_len = best_psz;
         return payload;
     }
@@ -3148,7 +3149,7 @@ static CUresult cuMemcpyHtoDAsync_v2_impl(CUdeviceptr d, const void *s, size_t n
                             return wait_rc;
                         }
                     }
-                    GCL6_VRAM_XFER xf = { GCL6_MAGIC, b->id, 7U, off, n, uva, 0 };
+                                    GCL6_VRAM_XFER xf = { GCL6_MAGIC, b->id, 7U, off, n, uva, 0 };
                     DWORD ret = 0;
                     if (gcl_ioctl(dc->h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL) && xf.rep == n) {
                         dc->hw_pending = 1;
@@ -3189,7 +3190,7 @@ static CUresult cuMemcpyHtoDAsync_v2_impl(CUdeviceptr d, const void *s, size_t n
                         uint32_t used_bank = 0xFFFFFFFFU;
                         uint64_t snap_va = gcl_h2d_ring_snapshot_bank(b->dev, s, n, &used_bank);
                         if (snap_va) {
-                            GCL6_VRAM_XFER xf = { GCL6_MAGIC, b->id, 7U, off, n, snap_va, 0 };
+                                                    GCL6_VRAM_XFER xf = { GCL6_MAGIC, b->id, 7U, off, n, snap_va, 0 };
                             DWORD ret = 0;
                             if (gcl_ioctl(dc->h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL) && xf.rep == n) {
                                 if (used_bank < 2U) dc->h2d_ring_ce2_tag[used_bank] = (uint32_t)xf.offset;
@@ -3266,7 +3267,7 @@ static CUresult cuMemcpyDtoHAsync_v2_impl(void *d, CUdeviceptr s, size_t n, CUst
                         if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
                         return prior;
                     }
-                    GCL6_VRAM_XFER xf = { GCL6_MAGIC, b->id, 8U, off, n, uva, 0 };
+                                    GCL6_VRAM_XFER xf = { GCL6_MAGIC, b->id, 8U, off, n, uva, 0 };
                     DWORD ret = 0;
                     if (gcl_ioctl(dc->h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL) && xf.rep == n) {
                         gcl_note_host_write(dc,d,n);
@@ -3538,41 +3539,23 @@ static void mod_prewarm_batch(gcl_drv_mod *m, int dev);
 /* ===== Module / Function / Launch API ===== */
 static int probe_lazy_fatbin(const uint8_t *fb, const uint8_t **out_pay, size_t *out_psz, size_t *out_csz, size_t *out_uncomp, int *out_zstd) {
     if (!fb) return 0;
-    if (*(const uint32_t *)fb == 0x466243b1U) {
-        fb = *(const uint8_t *const *)(fb + 8);
-        if (!fb) return 0;
+    uint32_t fmt = gcl_cuda_rs_fatbin_detect(fb, 16U);
+    if (fmt == 3U) {
+        uint64_t target = 0ULL;
+        if (!gcl_cuda_rs_fatbin_wrapper_target(fb, 16U, &target) || !target) return 0;
+        fb = (const uint8_t *)(uintptr_t)target;
+        fmt = gcl_cuda_rs_fatbin_detect(fb, 16U);
     }
-    if (*(const uint32_t *)fb != 0xba55ed50U) return 0;
-    uint16_t hsz = *(const uint16_t *)(fb + 6);
-    uint64_t fsz = *(const uint64_t *)(fb + 8);
-    const uint8_t *cur = fb + hsz, *end = cur + fsz;
-    const uint8_t *best = NULL;
-    uint32_t best_ehsz = 0, best_sm = 0;
-    size_t best_psz = 0, best_comp_sz = 0, best_uncomp = 0;
-    while (cur + 64 <= end) {
-        uint16_t kind = *(const uint16_t *)cur;
-        uint32_t ehsz = *(const uint32_t *)(cur + 4);
-        uint64_t psz = *(const uint64_t *)(cur + 8);
-        if (!ehsz) break;
-        if (kind == 2 && cur + ehsz + psz <= end && psz >= 64) {
-            uint32_t comp_sz = *(const uint32_t *)(cur + 16);
-            uint32_t arch = *(const uint32_t *)(cur + 28);
-            uint64_t uncomp = *(const uint64_t *)(cur + 56);
-            if (arch <= 86U && arch >= best_sm) {
-                best_sm = arch; best = cur; best_ehsz = ehsz;
-                best_psz = (size_t)psz; best_comp_sz = (size_t)comp_sz; best_uncomp = (size_t)uncomp;
-            }
-        }
-        cur += ehsz + psz;
-    }
-    if (!best || best_uncomp < (1U << 20)) return 0;
-    const uint8_t *payload = best + best_ehsz;
-    if (memcmp(payload, "\x7f""ELF", 4) == 0) return 0;
-    *out_pay = payload;
-    *out_psz = best_psz;
-    *out_csz = best_comp_sz;
-    *out_uncomp = best_uncomp;
-    *out_zstd = (best_psz >= 4 && payload[0] == 0x28 && payload[1] == 0xB5 && payload[2] == 0x2F && payload[3] == 0xFD) ? 1 : 0;
+    gcl_rs_fatbin_hdr hdr;
+    size_t span_len = (fmt == 2U) ? gcl_fatbin_span_len(fb) : 0;
+    if (fmt != 2U || !span_len || !gcl_cuda_rs_fatbin_parse_header(fb, span_len, &hdr)) return 0;
+    gcl_rs_fatbin_rec rec;
+    if (!gcl_cuda_rs_fatbin_probe_lazy(fb, (size_t)hdr.header_size + (size_t)hdr.fat_size, gcl_cur_max_arch(), &rec)) return 0;
+    *out_pay = fb + rec.payload_offset;
+    *out_psz = (size_t)rec.payload_size;
+    *out_csz = (size_t)rec.compressed_size;
+    *out_uncomp = (size_t)rec.uncompressed_size;
+    *out_zstd = (rec.compression == 2U) ? 1 : 0;
     return 1;
 }
 
@@ -3591,9 +3574,7 @@ static char g_ptxas_path[MAX_PATH] = {0};
 static int g_ptxas_checked = 0;
 
 static uint64_t gcl_fnv1a64(const uint8_t *p, size_t n, uint64_t seed) {
-    uint64_t h = 14695981039346656037ULL ^ seed;
-    for (size_t i = 0; i < n; i++) { h ^= (uint64_t)p[i]; h *= 1099511628211ULL; }
-    return h;
+    return gcl_cuda_rs_fatbin_fnv1a64(p, n, seed);
 }
 
 static const char *gcl_find_ptxas(void) {
@@ -7266,132 +7247,21 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
             if (run >= 2U) {
                 /* Pack universal hardware-semaphore multi-stream DAG schedule into rep[3] */
                 if (!ex->explicit_order && !getenv("GCL6_NO_DAG")) {
-                    uint32_t smask = 0U, nst = 0U;
-                    for (uint32_t k = 0; k < run; k++) {
-                        uint8_t s = ex->node_stream[off + k] & 31U;
-                        if (!(smask & (1U << s))) { smask |= (1U << s); nst++; }
-                    }
-                    if (nst >= 2U) {
-                        uint32_t ws = 0U, waves = 0U, emitted_joins = 0U, heads = 0U, joins = 0U;
-                        uint32_t fused11 = 0U, fusedN1 = 0U, nb1 = 0U, nb2 = 0U, nb3p = 0U;
-                        uint32_t prev_nb = 0U, prev_tail = 0U, prev_we = 0U;
-                        uint32_t prev_tails[32];
-                        static int g_dag_dep_join = -1;
-                        if (g_dag_dep_join < 0) g_dag_dep_join = getenv("GCL6_DAG_DEP_JOIN") ? 1 : 0;
-                        for (uint32_t k = 0; k <= run; k++) {
-                            int split = (k == run);
-                            if (!split && k > ws) {
-                                int32_t xd = ex->node_max_xdep[off + k];
-                                int32_t xd_rel = (xd >= (int32_t)off) ? (xd - (int32_t)off) : -1;
-                                if (xd_rel >= (int32_t)ws) split = 1;
-                                /* Keep at most 8 concurrent streams per wave (8 sem slots per bank) */
-                                if (!split) {
-                                    uint32_t wmask = 0U, wn = 0U;
-                                    for (uint32_t j = ws; j <= k; j++) {
-                                        uint8_t sj = ex->node_stream[off + j] & 31U;
-                                        if (!(wmask & (1U << sj))) { wmask |= (1U << sj); wn++; }
-                                    }
-                                    if (wn > 8U) split = 1;
-                                }
-                                /* Ensure final node (TailQmd) is alone in its wave if prior wave had multiple streams */
-                                if (!split && k + 1U == run) {
-                                    uint8_t s_last = ex->node_stream[off + k] & 31U;
-                                    for (uint32_t j = ws; j < k; j++) {
-                                        if ((ex->node_stream[off + j] & 31U) != s_last) { split = 1; break; }
-                                    }
-                                }
-                            }
-                            if (split && k > ws) {
-                                uint32_t we = k - 1U;
-                                int is_last = (k == run);
-                                int32_t prev_on_s[32];
-                                uint32_t cur_nb = 0U, cur_tail = 0U;
-                                for (int s = 0; s < 32; s++) prev_on_s[s] = -1;
-                                for (uint32_t j = ws; j <= we; j++) {
-                                    uint8_t sj = ex->node_stream[off + j] & 31U;
-                                    uint64_t desc = GCL6_DAG_FLAG_VALID | GCL6_DAG_NEXT_NONE;
-                                    if (prev_on_s[sj] < 0) {
-                                        desc |= GCL6_DAG_FLAG_HEAD;
-                                        heads++;
-                                    } else {
-                                        uint32_t p = (uint32_t)prev_on_s[sj];
-                                        ex->nodes[off + p].rep[3] = (ex->nodes[off + p].rep[3] & ~GCL6_DAG_NEXT_MASK) | (uint64_t)j;
-                                    }
-                                    ex->nodes[off + j].rep[3] = desc;
-                                    prev_on_s[sj] = (int32_t)j;
-                                }
-                                for (int s = 0; s < 32; s++) {
-                                    if (prev_on_s[s] >= 0) { cur_tail = (uint32_t)prev_on_s[s]; cur_nb++; }
-                                }
-                                if (cur_nb == 1U) nb1++;
-                                else if (cur_nb == 2U) nb2++;
-                                else if (cur_nb >= 3U) nb3p++;
-                                /* Fuse 1->1 wave transition directly via CWD DEPENDENT_QMD0 */
-                                if (prev_nb == 1U && cur_nb == 1U) {
-                                    uint64_t clr_sem = GCL6_DAG_NEXT_MASK | GCL6_DAG_FLAG_TAIL_SEM |
-                                                       ((uint64_t)GCL6_DAG_SEM_MASK << GCL6_DAG_SEM_SHIFT);
-                                    uint64_t clr_join = GCL6_DAG_FLAG_WAVE_JOIN | GCL6_DAG_BANK_BIT |
-                                                        ((uint64_t)GCL6_DAG_NBRANCH_MASK << GCL6_DAG_NBRANCH_SHIFT);
-                                    ex->nodes[off + prev_tail].rep[3] =
-                                        (ex->nodes[off + prev_tail].rep[3] & ~clr_sem) | (uint64_t)ws;
-                                    ex->nodes[off + prev_we].rep[3] &= ~clr_join;
-                                    ex->nodes[off + ws].rep[3] &= ~GCL6_DAG_FLAG_HEAD;
-                                    heads--;
-                                    joins--;
-                                    emitted_joins--;
-                                    fused11++;
-                                } else if (g_dag_dep_join && prev_nb >= 2U && prev_nb <= 16U && cur_nb == 1U) {
-                                    /* Fuse N->1 wave join directly via CWD DEPENDENCE_COUNTER */
-                                    uint64_t clr_sem = GCL6_DAG_NEXT_MASK | GCL6_DAG_FLAG_TAIL_SEM |
-                                                       ((uint64_t)GCL6_DAG_SEM_MASK << GCL6_DAG_SEM_SHIFT);
-                                    uint64_t clr_join = GCL6_DAG_FLAG_WAVE_JOIN | GCL6_DAG_BANK_BIT |
-                                                        ((uint64_t)GCL6_DAG_NBRANCH_MASK << GCL6_DAG_NBRANCH_SHIFT);
-                                    for (uint32_t b = 0U; b < prev_nb; b++) {
-                                        uint32_t t = prev_tails[b];
-                                        ex->nodes[off + t].rep[3] =
-                                            (ex->nodes[off + t].rep[3] & ~clr_sem) | (uint64_t)ws | GCL6_DAG_FLAG_DEP_DECR;
-                                    }
-                                    ex->nodes[off + prev_we].rep[3] &= ~clr_join;
-                                    ex->nodes[off + ws].rep[3] &= ~GCL6_DAG_FLAG_HEAD;
-                                    ex->nodes[off + ws].rep[3] |= ((uint64_t)(prev_nb & GCL6_DAG_DEP_CNT_MASK) << GCL6_DAG_DEP_CNT_SHIFT);
-                                    heads--;
-                                    joins -= prev_nb;
-                                    emitted_joins--;
-                                    fusedN1++;
-                                }
-                                if (!is_last) {
-                                    uint32_t bankBase = (emitted_joins & 1U) ? 8U : 0U;
-                                    uint32_t nb = 0U;
-                                    for (int s = 0; s < 32; s++) {
-                                        if (prev_on_s[s] >= 0) {
-                                            uint32_t t = (uint32_t)prev_on_s[s];
-                                            uint64_t slot = (uint64_t)(bankBase + nb);
-                                            ex->nodes[off + t].rep[3] |= GCL6_DAG_FLAG_TAIL_SEM | (slot << GCL6_DAG_SEM_SHIFT);
-                                            prev_tails[nb] = t;
-                                            nb++;
-                                        }
-                                    }
-                                    ex->nodes[off + we].rep[3] |= GCL6_DAG_FLAG_WAVE_JOIN |
-                                        ((emitted_joins & 1U) ? GCL6_DAG_BANK_BIT : 0ULL) |
-                                        ((uint64_t)(nb & 0xFU) << GCL6_DAG_NBRANCH_SHIFT);
-                                    joins += nb;
-                                    emitted_joins++;
-                                    prev_nb = nb;
-                                    prev_tail = cur_tail;
-                                    prev_we = we;
-                                } else {
-                                    prev_nb = 0U;
-                                }
-                                waves++;
-                                ws = k;
-                            }
-                        }
+                    static int g_dag_dep_join = -1;
+                    if (g_dag_dep_join < 0) g_dag_dep_join = getenv("GCL6_DAG_DEP_JOIN") ? 1 : 0;
+                    uint64_t dag_stack[256];
+                    uint64_t *dag_out = (run <= 256U) ? dag_stack : (uint64_t *)malloc((size_t)run * sizeof(uint64_t));
+                    gcl_rs_dag_stats dst;
+                    memset(&dst, 0, sizeof(dst));
+                    if (dag_out && gcl_cuda_rs_dag_schedule_run(&ex->node_stream[off], &ex->node_max_xdep[off], dag_out, (size_t)run, off, g_dag_dep_join, &dst) && dst.scheduled) {
+                        for (uint32_t k = 0; k < run; k++) ex->nodes[off + k].rep[3] = dag_out[k];
                         if (getenv("GCL6_GRAPH_PROF")) {
                             fprintf(stderr, "[GCL-DAG] run=%u streams=%u waves=%u heads=%u joins=%u fused11=%u fusedN1=%u nb1=%u nb2=%u nb3p=%u\n",
-                                    run, nst, waves, heads, joins, fused11, fusedN1, nb1, nb2, nb3p);
+                                    run, dst.streams, dst.waves, dst.heads, dst.joins, dst.fused_1_to_1, dst.fused_n_to_1, dst.nb1, dst.nb2, dst.nb3p);
                             fflush(stderr);
                         }
                     }
+                    if (dag_out && dag_out != dag_stack) free(dag_out);
                 }
                 uint64_t pq[8] = { GCL6_MAGIC, GCL6_OP_GRAPH_BUILD, (uint64_t)run, 0, 0, 0,0,0 };
                 uint64_t pr[8] = { 0 };
@@ -7684,7 +7554,7 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
             int use_dev_cs = dc->dev_cs_init;
             if (use_dev_cs) EnterCriticalSection(&dc->dev_cs); else if (g_cs_init) EnterCriticalSection(&g_um_cs);
             if (g->seg_dirty[off]) {
-                LONG64 qp_ut0 = qpc_prof_on() ? qp_now() : 0;
+                            LONG64 qp_ut0 = qpc_prof_on() ? qp_now() : 0;
                 uint64_t uq[8] = { GCL6_MAGIC, GCL6_OP_GRAPH_UPDATE, (uint64_t)g->seg_handle[off], (uint64_t)g->seg_len[off], 0, 0,0,0 };
                 uint64_t ur[8] = { 0 };
                 GCL6_REQ_PKT upkt = { 0 };
@@ -7910,52 +7780,27 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                         uint64_t va_slot = 0x8040400000ULL + (208ULL + 23ULL) * 4096ULL + (uint64_t)rslot * 256ULL;
                         uint32_t gnw = 0U;
                         if (um_state[31] == 0U && prev_tag != 0U && tag != 1U && (int32_t)(*sem - prev_tag) < 0) {
-                            gslot[gnw++] = (1U << 29) | (5U << 16) | (0U << 13) | (0x5cU >> 2);
-                            gslot[gnw++] = (uint32_t)va_sem;
-                            gslot[gnw++] = (uint32_t)(va_sem >> 32) & 0xFFU;
-                            gslot[gnw++] = prev_tag;
-                            gslot[gnw++] = 0U;
-                            gslot[gnw++] = 0x00000003U; /* ACQ_CIRC_GEQ (same-channel va_sem) */
+                            gnw += (uint32_t)gcl_cuda_rs_pb_emit_sem_execute(gslot + gnw, 64U - gnw, va_sem, prev_tag, 0x00000003U);
                         }
                         if (ce2_need && (int32_t)(*(volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x380) - ce2_pend) < 0) {
-                            uint64_t va_ce2_sem = va_sem + 0x380ULL;
-                            gslot[gnw++] = (1U << 29) | (5U << 16) | (0U << 13) | (0x5cU >> 2);
-                            gslot[gnw++] = (uint32_t)va_ce2_sem;
-                            gslot[gnw++] = (uint32_t)(va_ce2_sem >> 32) & 0xFFU;
-                            gslot[gnw++] = ce2_pend;
-                            gslot[gnw++] = 0U;
-                            gslot[gnw++] = 0x00001003U; /* ACQ_CIRC_GEQ | SWITCH_EN (cross-channel CE2) */
+                            gnw += (uint32_t)gcl_cuda_rs_pb_emit_sem_execute(gslot + gnw, 64U - gnw, va_sem + 0x380ULL, ce2_pend, 0x00001003U);
                             um_state[18] = ce2_pend;
                         } else if (ce2_need) {
                             um_state[18] = ce2_pend;
                         }
                         if (is_um_dag) {
                             if (gnw > 0U) {
-                                ring[next_put] = va_slot | ((uint64_t)gnw << 42);
+                                ring[next_put] = gcl_cuda_rs_pb_gpfifo_entry(va_slot, gnw);
                                 next_put = (next_put + 1U) & 511U;
                             }
-                            ring[next_put] = g->seg_dag_push_va[off] | ((uint64_t)g->seg_dag_push_words[off] << 42);
+                            ring[next_put] = gcl_cuda_rs_pb_gpfifo_entry(g->seg_dag_push_va[off], g->seg_dag_push_words[off]);
                             next_put = (next_put + 1U) & 511U;
-                            gslot[16] = (1U << 29) | (5U << 16) | (0U << 13) | (0x5cU >> 2);
-                            gslot[17] = (uint32_t)va_sem;
-                            gslot[18] = (uint32_t)(va_sem >> 32) & 0xFFU;
-                            gslot[19] = tag;
-                            gslot[20] = 0U;
-                            gslot[21] = 0x00100001U; /* OPERATION_RELEASE | RELEASE_WFI_EN */
-                            ring[next_put] = (va_slot + 64ULL) | (6ULL << 42);
+                            gcl_cuda_rs_pb_emit_sem_execute(gslot + 16, 48U, va_sem, tag, 0x00100001U);
+                            ring[next_put] = gcl_cuda_rs_pb_gpfifo_entry(va_slot + 64ULL, 6U);
                             next_put = (next_put + 1U) & 511U;
                         } else {
-                            gslot[gnw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2b4U >> 2);
-                            gslot[gnw++] = (uint32_t)(g->seg_start_qmd_va[off] >> 8);
-                            gslot[gnw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2c0U >> 2);
-                            gslot[gnw++] = 3U;
-                            gslot[gnw++] = (1U << 29) | (5U << 16) | (0U << 13) | (0x5cU >> 2);
-                            gslot[gnw++] = (uint32_t)va_sem;
-                            gslot[gnw++] = (uint32_t)(va_sem >> 32) & 0xFFU;
-                            gslot[gnw++] = tag;
-                            gslot[gnw++] = 0U;
-                            gslot[gnw++] = 0x00100001U; /* OPERATION_RELEASE | RELEASE_WFI_EN */
-                            ring[next_put] = va_slot | ((uint64_t)gnw << 42);
+                            gnw += (uint32_t)gcl_cuda_rs_pb_emit_pcas2_launch(gslot + gnw, 64U - gnw, g->seg_start_qmd_va[off], va_sem, tag, 0x00100001U);
+                            ring[next_put] = gcl_cuda_rs_pb_gpfifo_entry(va_slot, gnw);
                             next_put = (next_put + 1U) & 511U;
                         }
                         um_state[0] = tag;
@@ -7981,7 +7826,7 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                 if (g_cs_init) LeaveCriticalSection(&g_um_cs);
             }
             if (!um_gr_done) {
-                uint64_t pq[8] = { GCL6_MAGIC, GCL6_OP_GRAPH_EXEC, (uint64_t)g->seg_handle[off], 0, 0,0,0,0 };
+                            uint64_t pq[8] = { GCL6_MAGIC, GCL6_OP_GRAPH_EXEC, (uint64_t)g->seg_handle[off], 0, 0,0,0,0 };
                 uint64_t pr[8] = { 0 };
                 GCL6_REQ_PKT pkt = { 0 };
                 DWORD pret = 0;
@@ -8108,7 +7953,7 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                 return CUDA_ERROR_UNKNOWN;
             }
         } else {
-            GCL6_LAUNCH_BATCH b;
+                    GCL6_LAUNCH_BATCH b;
             memset(&b, 0, sizeof(b));
             b.magic = GCL6_MAGIC;
             b.count = chunk;
@@ -9419,7 +9264,7 @@ DLLEXPORT CUresult cuMemcpy2D_v2(const void *pCopy) {
                     (uint64_t)sd, (uint64_t)dd, (uint32_t)sp, (uint32_t)dp,
                     (uint32_t)c->WidthInBytes, (uint32_t)c->Height
                 };
-                GCL6_VRAM_XFER xf = { GCL6_MAGIC, bs->id, 10U, 1ULL /* async */, sizeof(d2d), (uint64_t)(uintptr_t)&d2d, 0ULL };
+                            GCL6_VRAM_XFER xf = { GCL6_MAGIC, bs->id, 10U, 1ULL /* async */, sizeof(d2d), (uint64_t)(uintptr_t)&d2d, 0ULL };
                 DWORD ret = 0;
                 if (gcl_ioctl(dc->h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL) && xf.rep == sizeof(d2d)) {
                     dc->hw_pending = 1;

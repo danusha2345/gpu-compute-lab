@@ -191,9 +191,18 @@ pub fn decode_volt_rails_status_mv(buf: &[u8], rail_idx: u8) -> Option<u32> {
 }
 
 /// Decodes current P-state index (`0..=15`) from `0x2080a009` (4 B).
+///
+/// Hardware returns a `NV2080_CTRL_PERF_PSTATES_P*` bitmask
+/// (`0x1 = P0`, `0x4 = P2`, `0x100 = P8`, `0x8000 = P15`);
+/// `0`, non-power-of-two, or `> 0x8000` returns `None`.
 pub fn decode_pstate_index(buf: &[u8]) -> Option<u32> {
-    let idx = rd32(buf, 0)?;
-    (idx <= 15).then_some(idx)
+    let val = rd32(buf, 0)?;
+    if val != 0 && val.is_power_of_two() {
+        let idx = val.trailing_zeros();
+        (idx <= 15).then_some(idx)
+    } else {
+        None
+    }
 }
 
 /// Maps `nvmlTemperatureThresholds_t` to R535 `0x20808546` event ID.

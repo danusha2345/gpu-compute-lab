@@ -88,10 +88,13 @@ mod tests {
 
     #[test]
     fn pstate_and_therm_codecs() {
-        let ps = 4u32.to_le_bytes();
-        assert_eq!(decode_pstate_index(&ps), Some(4));
-        let bad = 16u32.to_le_bytes();
-        assert_eq!(decode_pstate_index(&bad), None);
+        assert_eq!(decode_pstate_index(&0x1u32.to_le_bytes()), Some(0));
+        assert_eq!(decode_pstate_index(&0x4u32.to_le_bytes()), Some(2));
+        assert_eq!(decode_pstate_index(&0x100u32.to_le_bytes()), Some(8));
+        assert_eq!(decode_pstate_index(&0x8000u32.to_le_bytes()), Some(15));
+        assert_eq!(decode_pstate_index(&0u32.to_le_bytes()), None);
+        assert_eq!(decode_pstate_index(&3u32.to_le_bytes()), None);
+        assert_eq!(decode_pstate_index(&0x10000u32.to_le_bytes()), None);
 
         assert_eq!(therm_event_for_threshold(0), Some(0x0a));
         assert_eq!(therm_event_for_threshold(1), Some(0x0d));

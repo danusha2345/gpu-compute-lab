@@ -17,6 +17,15 @@ use crate::qmd_v3::{
     apply_qmd_prefetch, calc_smem_target_cfg, max_smem_bytes_for_boot0, sass_version_for_boot0,
     smem_cfg_for_bytes,
 };
+use crate::fatbin::{
+    Elf64SectionInfo, FatbinHeader, FatbinRecordInfo, detect_fatbin_format,
+    find_elf64_section_by_name, fnv1a64_cstr, fnv1a64_seeded, parse_fatbin_header,
+    probe_lazy_fatbin, read_wrapper_target_ptr, select_best_cubin,
+};
+use crate::graph_dag::{
+    DagNodeDesc, DagScheduleStats, pack_dag_desc, schedule_dag_run, unpack_dag_desc,
+    validate_dag_desc, validate_dag_raw,
+};
 
 #[inline]
 unsafe fn slice_from_raw<'a, T>(ptr: *const T, len: usize) -> Option<&'a [T]> {
@@ -290,4 +299,233 @@ pub extern "C" fn gcl_cuda_rs_pb_emit_pcas2_launch(
         return 0;
     };
     emit_pcas2_launch(buf, qmd_va, sem_va, tag, flags).unwrap_or(0)
+}
+
+// --- fatbin / fnv1a64 / elf64 FFI ---
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_fatbin_detect(data: *const u8, len: usize) -> u32 {
+    let Some(bytes) = (unsafe { slice_from_raw(data, len) }) else {
+        return 0;
+    };
+    detect_fatbin_format(bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_fatbin_wrapper_target(
+    data: *const u8,
+    len: usize,
+    out_ptr: *mut u64,
+) -> i32 {
+    if out_ptr.is_null() || !out_ptr.is_aligned() {
+        return 0;
+    }
+    let Some(bytes) = (unsafe { slice_from_raw(data, len) }) else {
+        return 0;
+    };
+    match read_wrapper_target_ptr(bytes) {
+        Some(ptr_val) => {
+            unsafe {
+                *out_ptr = ptr_val;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_fatbin_parse_header(
+    data: *const u8,
+    len: usize,
+    out_hdr: *mut FatbinHeader,
+) -> i32 {
+    if out_hdr.is_null() || !out_hdr.is_aligned() {
+        return 0;
+    }
+    let Some(bytes) = (unsafe { slice_from_raw(data, len) }) else {
+        return 0;
+    };
+    match parse_fatbin_header(bytes) {
+        Some(hdr) => {
+            unsafe {
+                *out_hdr = hdr;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_fatbin_select_cubin(
+    data: *const u8,
+    len: usize,
+    max_arch: u32,
+    out_rec: *mut FatbinRecordInfo,
+) -> i32 {
+    if out_rec.is_null() || !out_rec.is_aligned() {
+        return 0;
+    }
+    let Some(bytes) = (unsafe { slice_from_raw(data, len) }) else {
+        return 0;
+    };
+    match select_best_cubin(bytes, max_arch) {
+        Some(rec) => {
+            unsafe {
+                *out_rec = rec;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_fatbin_probe_lazy(
+    data: *const u8,
+    len: usize,
+    max_arch: u32,
+    out_rec: *mut FatbinRecordInfo,
+) -> i32 {
+    if out_rec.is_null() || !out_rec.is_aligned() {
+        return 0;
+    }
+    let Some(bytes) = (unsafe { slice_from_raw(data, len) }) else {
+        return 0;
+    };
+    match probe_lazy_fatbin(bytes, max_arch) {
+        Some(rec) => {
+            unsafe {
+                *out_rec = rec;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_fatbin_fnv1a64(data: *const u8, len: usize, seed: u64) -> u64 {
+    let Some(bytes) = (unsafe { slice_from_raw(data, len) }) else {
+        return 0;
+    };
+    fnv1a64_seeded(bytes, seed)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_fatbin_fnv1a64_cstr(data: *const u8, max_len: usize) -> u64 {
+    let Some(bytes) = (unsafe { slice_from_raw(data, max_len) }) else {
+        return 0;
+    };
+    fnv1a64_cstr(bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_elf64_find_section(
+    elf: *const u8,
+    elf_len: usize,
+    name: *const u8,
+    name_len: usize,
+    out_info: *mut Elf64SectionInfo,
+) -> i32 {
+    if out_info.is_null() || !out_info.is_aligned() {
+        return 0;
+    }
+    let Some(elf_bytes) = (unsafe { slice_from_raw(elf, elf_len) }) else {
+        return 0;
+    };
+    let Some(name_bytes) = (unsafe { slice_from_raw(name, name_len) }) else {
+        return 0;
+    };
+    match find_elf64_section_by_name(elf_bytes, name_bytes) {
+        Some(info) => {
+            unsafe {
+                *out_info = info;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+// --- graph_dag FFI ---
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_dag_pack(desc: *const DagNodeDesc, out_raw: *mut u64) -> i32 {
+    if desc.is_null() || !desc.is_aligned() || out_raw.is_null() || !out_raw.is_aligned() {
+        return 0;
+    }
+    let d = unsafe { &*desc };
+    match pack_dag_desc(d) {
+        Some(raw) => {
+            unsafe {
+                *out_raw = raw;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_dag_unpack(raw: u64, out_desc: *mut DagNodeDesc) -> i32 {
+    if out_desc.is_null() || !out_desc.is_aligned() {
+        return 0;
+    }
+    match unpack_dag_desc(raw) {
+        Some(d) => {
+            unsafe {
+                *out_desc = d;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_dag_validate(desc: *const DagNodeDesc) -> i32 {
+    if desc.is_null() || !desc.is_aligned() {
+        return 0;
+    }
+    i32::from(validate_dag_desc(unsafe { &*desc }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_dag_validate_raw(raw: u64) -> i32 {
+    i32::from(validate_dag_raw(raw))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_dag_schedule_run(
+    streams: *const u8,
+    max_xdep: *const i32,
+    out_descs: *mut u64,
+    run_len: usize,
+    base_off: u32,
+    dep_join: i32,
+    out_stats: *mut DagScheduleStats,
+) -> i32 {
+    if out_stats.is_null() || !out_stats.is_aligned() {
+        return 0;
+    }
+    let Some(s) = (unsafe { slice_from_raw(streams, run_len) }) else {
+        return 0;
+    };
+    let Some(xd) = (unsafe { slice_from_raw(max_xdep, run_len) }) else {
+        return 0;
+    };
+    let Some(out) = (unsafe { slice_from_raw_mut(out_descs, run_len) }) else {
+        return 0;
+    };
+    match schedule_dag_run(s, xd, out, base_off, dep_join != 0) {
+        Some(st) => {
+            unsafe {
+                *out_stats = st;
+            }
+            1
+        }
+        None => 0,
+    }
 }

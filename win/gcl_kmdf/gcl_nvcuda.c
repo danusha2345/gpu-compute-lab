@@ -301,6 +301,9 @@ static LARGE_INTEGER g_qpc_freq = { 0 };
 
 /* ===== W32 Default Toggle & Opt-in Microsecond QPC Profiler ===== */
 extern int32_t gcl_cuda_rs_qmd_apply_prefetch(uint32_t *qmd, size_t qmd_words, uint64_t code_va, uint32_t code_bytes);
+extern uint32_t gcl_cuda_rs_qmd_smem_cfg_for_bytes(uint32_t bytes);
+extern uint32_t gcl_cuda_rs_qmd_calc_smem_target_cfg(uint32_t boot0, uint32_t smem_aligned, uint32_t regs, uint32_t bx, uint32_t by, uint32_t bz, uint32_t carve_hint);
+extern uint64_t gcl_cuda_rs_fatbin_fnv1a64_cstr(const uint8_t *data, size_t max_len);
 static int g_w32_enabled = -1;
 static inline int gcl_w32_on(void) {
     if (g_w32_enabled < 0) {
@@ -433,16 +436,7 @@ static int nlog_enabled(void) {
 static int g_after_glob = 0;
 #define ALOG(...) do { if (g_after_glob && nlog_enabled()) { fprintf(stderr, __VA_ARGS__); fflush(stderr); } } while (0)
 
-static uint32_t gcl_um_smem_cfg_for_bytes(uint32_t bytes) {
-    if (bytes > 167936U) return 58U;
-    if (bytes > 102400U) return 42U;
-    if (bytes > 65536U)  return 26U;
-    if (bytes > 32768U)  return 17U;
-    if (bytes > 16384U)  return 9U;
-    if (bytes > 8192U)   return 5U;
-    if (bytes > 0U)      return 3U;
-    return 1U;
-}
+static uint32_t gcl_um_smem_cfg_for_bytes(uint32_t bytes) { return gcl_cuda_rs_qmd_smem_cfg_for_bytes(bytes); }
 
 static uint32_t gcl_pack_launch_regs(const gcl_drv_func *fn, uint32_t smem_bytes) {
     uint32_t r = fn->regs & 0xFFU;
@@ -3880,11 +3874,7 @@ DLLEXPORT CUresult cuModuleLoad(CUmodule *module, const char *fname) {
     return r;
 }
 DLLEXPORT CUresult cuModuleLoadFatBinary(CUmodule *m, const void *fatCubin) { return cuModuleLoadData(m, fatCubin); }
-static uint64_t fnv1a64(const char *s) {
-    uint64_t h = 14695981039346656037ULL;
-    while (*s) { h ^= (uint8_t)*s++; h *= 1099511628211ULL; }
-    return h ? h : 1;
-}
+static uint64_t fnv1a64(const char *s) { return gcl_cuda_rs_fatbin_fnv1a64_cstr((const uint8_t *)s, 4096U); }
 
 static void gcl_bloom_add(uint64_t b[2], uint64_t h) {
     b[0] |= (1ULL << (h & 63U)) | (1ULL << ((h >> 6) & 63U));

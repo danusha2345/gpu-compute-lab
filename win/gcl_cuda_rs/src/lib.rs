@@ -2,7 +2,9 @@
 
 pub mod cond_graph;
 pub mod elf_info;
+pub mod fatbin;
 pub mod ffi;
+pub mod graph_dag;
 pub mod pushbuf;
 pub mod qmd_v3;
 
@@ -144,6 +146,98 @@ mod tests {
         );
         assert_eq!(
             gcl_cuda_rs_pb_emit_pcas2_launch(ptr::null_mut(), 10, 0x1000, 0x2000, 1, 1),
+            0
+        );
+
+        use super::fatbin::{Elf64SectionInfo, FatbinHeader, FatbinRecordInfo};
+        use super::graph_dag::{DagNodeDesc, DagScheduleStats};
+
+        assert_eq!(gcl_cuda_rs_fatbin_detect(ptr::null(), 4), 0);
+        let mut target_ptr = 0u64;
+        assert_eq!(
+            gcl_cuda_rs_fatbin_wrapper_target(ptr::null(), 16, &mut target_ptr),
+            0
+        );
+        assert_eq!(
+            gcl_cuda_rs_fatbin_wrapper_target(ptr::null(), 0, ptr::null_mut()),
+            0
+        );
+        let mut fb_hdr = FatbinHeader::default();
+        assert_eq!(gcl_cuda_rs_fatbin_parse_header(ptr::null(), 16, &mut fb_hdr), 0);
+        assert_eq!(
+            gcl_cuda_rs_fatbin_parse_header(ptr::null(), 0, ptr::null_mut()),
+            0
+        );
+        let mut fb_rec = FatbinRecordInfo::default();
+        assert_eq!(
+            gcl_cuda_rs_fatbin_select_cubin(ptr::null(), 16, 86, &mut fb_rec),
+            0
+        );
+        assert_eq!(
+            gcl_cuda_rs_fatbin_select_cubin(ptr::null(), 0, 86, ptr::null_mut()),
+            0
+        );
+        assert_eq!(
+            gcl_cuda_rs_fatbin_probe_lazy(ptr::null(), 16, 86, &mut fb_rec),
+            0
+        );
+        assert_eq!(
+            gcl_cuda_rs_fatbin_probe_lazy(ptr::null(), 0, 86, ptr::null_mut()),
+            0
+        );
+        assert_eq!(gcl_cuda_rs_fatbin_fnv1a64(ptr::null(), 4, 0), 0);
+        assert_eq!(gcl_cuda_rs_fatbin_fnv1a64_cstr(ptr::null(), 4), 0);
+
+        let mut sec = Elf64SectionInfo::default();
+        assert_eq!(
+            gcl_cuda_rs_elf64_find_section(ptr::null(), 64, b".text".as_ptr(), 5, &mut sec),
+            0
+        );
+        assert_eq!(
+            gcl_cuda_rs_elf64_find_section(b"x".as_ptr(), 1, ptr::null(), 5, &mut sec),
+            0
+        );
+        assert_eq!(
+            gcl_cuda_rs_elf64_find_section(ptr::null(), 0, ptr::null(), 0, ptr::null_mut()),
+            0
+        );
+
+        let mut raw_dag = 0u64;
+        let mut dag_desc = DagNodeDesc::new_valid();
+        assert_eq!(gcl_cuda_rs_dag_pack(ptr::null(), &mut raw_dag), 0);
+        assert_eq!(gcl_cuda_rs_dag_pack(&dag_desc, ptr::null_mut()), 0);
+        assert_eq!(gcl_cuda_rs_dag_pack(&dag_desc, &mut raw_dag), 1);
+        assert_eq!(gcl_cuda_rs_dag_unpack(raw_dag, ptr::null_mut()), 0);
+        assert_eq!(gcl_cuda_rs_dag_validate(ptr::null()), 0);
+        assert_eq!(gcl_cuda_rs_dag_validate(&dag_desc), 1);
+        assert_eq!(gcl_cuda_rs_dag_validate_raw(raw_dag), 1);
+        assert_eq!(gcl_cuda_rs_dag_validate_raw(1u64 << 60), 0);
+        dag_desc.sem_slot = 16;
+        assert_eq!(gcl_cuda_rs_dag_pack(&dag_desc, &mut raw_dag), 0);
+
+        let mut stats = DagScheduleStats::default();
+        assert_eq!(
+            gcl_cuda_rs_dag_schedule_run(
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                2,
+                0,
+                0,
+                &mut stats
+            ),
+            0
+        );
+        assert_eq!(
+            gcl_cuda_rs_dag_schedule_run(
+                ptr::null(),
+                ptr::null(),
+                ptr::null_mut(),
+                0,
+                0,
+                0,
+                ptr::null_mut()
+            ),
             0
         );
     }

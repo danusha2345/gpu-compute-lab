@@ -13,6 +13,17 @@ extern int  gcl_ga102_sec2_prepare(u32 kind, const u8 *fw, size_t len, u32 rev, 
 extern int  gcl_fwsec_images(const u8 *rom, size_t len, u32 board_id, const u64 *meta64, u32 rev, u8 *out, size_t out_len, u32 *meta, u32 build);
 extern int  gcl_fwsec_plan(const u32 *rom, const u64 *meta64, u32 *fwsec, u32 check);
 extern size_t gcl_ga10x_radix(const u8 *img, size_t len, GCL_RADIX_WORKSPACE *ws, size_t ws_len, u64 mask);
+C_ASSERT(sizeof(GCL_VRAM_SPAN) == 24);
+C_ASSERT(FIELD_OFFSET(GCL_VRAM_SPAN, Used) == 16);
+extern u8   gcl_rs_span_alloc(GCL_VRAM_SPAN *spans, u32 max_spans, u64 need_pages, u64 align_2m_threshold, u8 allow_unaligned_fallback, u64 *out_start_page);
+extern void gcl_rs_span_return_coalesced(GCL_VRAM_SPAN *spans, u32 max_spans, u64 start_page, u64 page_count);
+extern void gcl_rs_qmd_apply_prefetch(u32 *qmd, u32 qmd_words, u64 code_va, u32 code_bytes);
+extern u32  gcl_rs_qmd_calc_smem_target_cfg(u32 boot0, u32 smem_aligned, u32 regs, u32 bx, u32 by, u32 bz, u32 carve_hint);
+extern u32  gcl_rs_qmd_smem_cfg_for_bytes(u32 bytes);
+extern u32  gcl_rs_qmd_max_smem_for_boot0(u32 boot0);
+extern u32  gcl_rs_qmd_sass_ver_for_boot0(u32 boot0);
+extern u32  gcl_rs_qmd_lmem_high_size(u32 lmem_bytes);
+extern u32  gcl_rs_qmd_unpack_regs(u32 packed, u32 *out_barriers, u32 *out_carve_hint);
 extern u64  gcl_ga10x_wpr(const GCL_RADIX_WORKSPACE *ws, GCL_WPR_REQUEST *req, const u8 *loader, size_t loader_len);
 extern int  gcl_gsp_init(u8 *lib, size_t len, u64 dma, u64 mask);
 extern int  gcl_gsp_host_prefix(u8 *lib, size_t len, u64 dma, u64 mask, const u64 *params, u8 *tmp, size_t tmp_len, u64 fb, u64 first, u32 check);
@@ -462,115 +473,16 @@ static int GclInstallUserVaspace(_In_ GCL_HW_CTX *Hw)
 }
 
 #define GCL_LMEM_STACK_HEADROOM 0x240U /* cb[10] = 0x00fffdc0 = 0x01000000 - 0x240 */
-static __inline u32 GclLmemHighSize(_In_ ULONG LmemBytes)
-{
-    if (LmemBytes == 0U) return 0U;
-    return ((LmemBytes + GCL_LMEM_STACK_HEADROOM + 31U) & ~31U);
-}
-
-static __inline u32 GclMaxSmemBytesForBoot0(_In_ u32 Boot0)
-{
-    u32 chip = (Boot0 >> 20) & 0x1FFU;
-    if (chip == 0x170U) return 167936U;                     /* GA100 (sm_80): 164 KiB */
-    if (chip >= 0x180U && chip <= 0x18FU) return 233472U;   /* Hopper (sm_90): 228 KiB */
-    if (chip >= 0x160U && chip <= 0x16FU) return 65536U;    /* Turing (sm_75): 64 KiB */
-    return 102400U;                                         /* Ampere/Ada/Blackwell: 100 KiB */
-}
-
-static __inline u32 GclSassVersionForBoot0(_In_ u32 Boot0)
-{
-    u32 chip = (Boot0 >> 20) & 0x1FFU;
-    if (chip >= 0x160U && chip <= 0x16FU) return 0x75U; /* Turing */
-    if (chip == 0x170U) return 0x80U;                   /* GA100 */
-    if (chip >= 0x172U && chip <= 0x17FU) return 0x86U; /* Ampere GA10x */
-    if (chip >= 0x180U && chip <= 0x18FU) return 0x90U; /* Hopper */
-    if (chip >= 0x190U && chip <= 0x19FU) return 0x89U; /* Ada Lovelace */
-    if (chip >= 0x1B0U && chip <= 0x1BFU) return 0xC0U; /* Blackwell */
-    return 0x86U;
-}
-
-static __inline u32 GclSmemCfgForBytes(_In_ u32 Bytes)
-{
-    if (Bytes > 167936U) return 58U; /* 228 KiB (Hopper) */
-    if (Bytes > 102400U) return 42U; /* 164 KiB (GA100) */
-    if (Bytes > 65536U)  return 26U; /* 100 KiB */
-    if (Bytes > 32768U)  return 17U; /* 64 KiB */
-    if (Bytes > 16384U)  return 9U;  /* 32 KiB */
-    if (Bytes > 8192U)   return 5U;  /* 16 KiB */
-    if (Bytes > 0U)      return 3U;  /* 8 KiB */
-    return 1U;                       /* 0 KiB */
-}
-
+static __inline u32 GclLmemHighSize(_In_ ULONG LmemBytes) { return gcl_rs_qmd_lmem_high_size(LmemBytes); }
+static __inline u32 GclMaxSmemBytesForBoot0(_In_ u32 Boot0) { return gcl_rs_qmd_max_smem_for_boot0(Boot0); }
+static __inline u32 GclSassVersionForBoot0(_In_ u32 Boot0) { return gcl_rs_qmd_sass_ver_for_boot0(Boot0); }
+static __inline u32 GclSmemCfgForBytes(_In_ u32 Bytes) { return gcl_rs_qmd_smem_cfg_for_bytes(Bytes); }
 static __inline u32 GclUnpackRegs(_In_ u32 Packed, _Out_ u32 *OutBarriers, _Out_ u32 *OutCarveHint)
-{
-    u32 r = Packed & 0xFFU;
-    u32 bar = (Packed >> 8) & 0x1FU;
-    if (r < 16U) r = 16U;
-    if (bar == 0U) bar = 1U;
-    if (bar > 16U) bar = 16U;
-    if (OutBarriers) *OutBarriers = bar;
-    if (OutCarveHint) *OutCarveHint = (Packed >> 13) & 0x7U;
-    return r;
-}
-
+{ return gcl_rs_qmd_unpack_regs(Packed, OutBarriers, OutCarveHint); }
 static __inline void GclApplyQmdPrefetch(_Inout_ u32 *Qmd, _In_ u64 CodeVa, _In_ u32 CodeBytes)
-{
-    if (CodeVa != 0ULL && CodeBytes > 0U) {
-        u32 pfUnits = (CodeBytes + 255U) >> 8;
-        if (pfUnits > 0x1FFU) pfUnits = 0x1FFU;
-        Qmd[8] = (u32)(CodeVa >> 8);              /* PROGRAM_PREFETCH_ADDR_LOWER_SHIFTED (287:256) */
-        Qmd[51] |= ((u32)(CodeVa >> 40) & 0x1FFU) /* PROGRAM_PREFETCH_ADDR_UPPER_SHIFTED (1640:1632) */
-                | ((pfUnits & 0x1FFU) << 9);      /* PROGRAM_PREFETCH_SIZE (1649:1641), TYPE=0 LAUNCH */
-    }
-}
-
-
+{ gcl_rs_qmd_apply_prefetch(Qmd, 64U, CodeVa, CodeBytes); }
 static __inline u32 GclCalcSmemTargetCfgEx(_In_ u32 Boot0, _In_ u32 SmemAligned, _In_ u32 Regs, _In_ u32 Bx, _In_ u32 By, _In_ u32 Bz, _In_ u32 CarveHint)
-{
-    u32 chip = (Boot0 >> 20) & 0x1FFU;
-    u32 maxSmem = GclMaxSmemBytesForBoot0(Boot0);
-    u32 maxThr = 1536U, maxBlk = 16U;
-    u32 threads, ctasByThr, regsPerCta, ctasByReg, maxCtas, wantBytes, minCfg, hintCfg;
-    if (chip == 0x170U || (chip >= 0x180U && chip <= 0x18FU)) { maxThr = 2048U; maxBlk = 32U; }
-    else if ((chip >= 0x192U && chip <= 0x197U) || (chip >= 0x1B0U && chip <= 0x1BFU)) { maxThr = 1536U; maxBlk = 24U; }
-    else if (chip >= 0x160U && chip <= 0x16FU) { maxThr = 1024U; maxBlk = 16U; }
-    minCfg = GclSmemCfgForBytes(SmemAligned);
-    if (CarveHint >= 1U && CarveHint <= 6U) {
-        switch (CarveHint) {
-            case 1U: hintCfg = 1U; break;
-            case 2U: hintCfg = 3U; break;
-            case 3U: hintCfg = 5U; break;
-            case 4U: hintCfg = 9U; break;
-            case 5U: hintCfg = 17U; break;
-            default: hintCfg = GclSmemCfgForBytes(maxSmem); break;
-        }
-        return (hintCfg >= minCfg) ? hintCfg : minCfg;
-    }
-    {
-        u32 floorCfg = (maxSmem >= 102400U) ? 17U : ((maxSmem >= 65536U) ? 9U : 1U);
-        u32 maxCfg = GclSmemCfgForBytes(maxSmem);
-        u32 resCfg;
-        if (SmemAligned == 0U) {
-            resCfg = floorCfg;
-        } else {
-            threads = (Bx ? Bx : 1U) * (By ? By : 1U) * (Bz ? Bz : 1U);
-            if (threads == 0U) threads = 1U;
-            ctasByThr = maxThr / threads;
-            if (ctasByThr < 1U) ctasByThr = 1U;
-            if (ctasByThr > maxBlk) ctasByThr = maxBlk;
-            regsPerCta = ((Regs + 7U) & ~7U) * ((threads + 31U) & ~31U);
-            ctasByReg = regsPerCta ? (65536U / regsPerCta) : maxBlk;
-            if (ctasByReg < 1U) ctasByReg = 1U;
-            maxCtas = (ctasByThr < ctasByReg) ? ctasByThr : ctasByReg;
-            wantBytes = SmemAligned * maxCtas;
-            if (wantBytes > maxSmem) wantBytes = maxSmem;
-            resCfg = GclSmemCfgForBytes(wantBytes);
-        }
-        if (resCfg < floorCfg) resCfg = floorCfg;
-        if (resCfg > maxCfg) resCfg = maxCfg;
-        return resCfg;
-    }
-}
+{ return gcl_rs_qmd_calc_smem_target_cfg(Boot0, SmemAligned, Regs, Bx, By, Bz, CarveHint); }
 
 static NTSTATUS GclHwAllocVramTop(
     _Inout_ GCL_HW_CTX *Hw,
@@ -2129,51 +2041,9 @@ static NTSTATUS GclHwMapBigContig(
     u64 *pde1 = (u64 *)(Hw->ImageBuf.Cpu + 2U * GCL_PG);
 
     ExAcquireFastMutex(&Hw->SubmitLock);
-    for (i = 0; i < GCL_MAX_VA_SPANS; i++) {
-        ULONGLONG sStart, sEnd, cand;
-        if (!Hw->BigVaSpans[i].Used || Hw->BigVaSpans[i].CountPages < PageCount) continue;
-        sStart = Hw->BigVaSpans[i].StartPage;
-        sEnd = sStart + Hw->BigVaSpans[i].CountPages;
-        cand = (PageCount >= 512U) ? ((sStart + 511ULL) & ~511ULL) : sStart;
-        if (cand < sEnd && (sEnd - cand) >= PageCount && cand < bestCand) {
-            bestCand = cand;
-            bestIdx = i;
-        }
-    }
-    if (bestIdx >= GCL_MAX_VA_SPANS && PageCount >= 512U) {
-        /* Fallback: unaligned VA if no 2 MiB-aligned span is free */
-        for (i = 0; i < GCL_MAX_VA_SPANS; i++) {
-            if (Hw->BigVaSpans[i].Used && Hw->BigVaSpans[i].CountPages >= PageCount &&
-                Hw->BigVaSpans[i].StartPage < bestCand) {
-                bestCand = Hw->BigVaSpans[i].StartPage;
-                bestIdx = i;
-            }
-        }
-    }
-    if (bestIdx >= GCL_MAX_VA_SPANS) {
+    if (!gcl_rs_span_alloc(Hw->BigVaSpans, GCL_MAX_VA_SPANS, (u64)PageCount, 512ULL, 1U, &startPage)) {
         ExReleaseFastMutex(&Hw->SubmitLock);
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    {
-        ULONGLONG sStart = Hw->BigVaSpans[bestIdx].StartPage;
-        ULONGLONG sEnd = sStart + Hw->BigVaSpans[bestIdx].CountPages;
-        if (bestCand > sStart) {
-            ULONG freeSlot = GCL_MAX_VA_SPANS;
-            for (i = 0; i < GCL_MAX_VA_SPANS; i++) {
-                if (!Hw->BigVaSpans[i].Used) { freeSlot = i; break; }
-            }
-            if (freeSlot < GCL_MAX_VA_SPANS) {
-                Hw->BigVaSpans[freeSlot].StartPage = sStart;
-                Hw->BigVaSpans[freeSlot].CountPages = bestCand - sStart;
-                Hw->BigVaSpans[freeSlot].Used = TRUE;
-            } else {
-                bestCand = sStart;
-            }
-        }
-        startPage = bestCand;
-        Hw->BigVaSpans[bestIdx].StartPage = bestCand + PageCount;
-        Hw->BigVaSpans[bestIdx].CountPages = sEnd - (bestCand + PageCount);
-        if (Hw->BigVaSpans[bestIdx].CountPages == 0ULL) Hw->BigVaSpans[bestIdx].Used = FALSE;
     }
     ExReleaseFastMutex(&Hw->SubmitLock);
 
@@ -2569,34 +2439,7 @@ static VOID GclReturnSpanCoalesced(
     _In_ ULONGLONG StartPage,
     _In_ ULONGLONG PageCount)
 {
-    ULONG i, leftIdx = MaxSpans, rightIdx = MaxSpans;
-    ULONGLONG endPage = StartPage + PageCount;
-    if (!PageCount) return;
-    for (i = 0; i < MaxSpans; i++) {
-        if (!Spans[i].Used) continue;
-        if (Spans[i].StartPage + Spans[i].CountPages == StartPage) leftIdx = i;
-        else if (endPage == Spans[i].StartPage) rightIdx = i;
-    }
-    if (leftIdx < MaxSpans && rightIdx < MaxSpans && leftIdx != rightIdx) {
-        Spans[leftIdx].CountPages += PageCount + Spans[rightIdx].CountPages;
-        Spans[rightIdx].Used = FALSE;
-        Spans[rightIdx].StartPage = 0ULL;
-        Spans[rightIdx].CountPages = 0ULL;
-    } else if (leftIdx < MaxSpans) {
-        Spans[leftIdx].CountPages += PageCount;
-    } else if (rightIdx < MaxSpans) {
-        Spans[rightIdx].StartPage = StartPage;
-        Spans[rightIdx].CountPages += PageCount;
-    } else {
-        for (i = 0; i < MaxSpans; i++) {
-            if (!Spans[i].Used) {
-                Spans[i].StartPage = StartPage;
-                Spans[i].CountPages = PageCount;
-                Spans[i].Used = TRUE;
-                break;
-            }
-        }
-    }
+    gcl_rs_span_return_coalesced(Spans, MaxSpans, StartPage, PageCount);
 }
 
 static NTSTATUS GclHwUnmapBigVramEx(
@@ -2712,50 +2555,9 @@ NTSTATUS GclHwAllocVram(
     }
 
     ExAcquireFastMutex(&Hw->SubmitLock);
-    for (i = 0; i < GCL_MAX_VRAM_SPANS; i++) {
-        ULONGLONG sStart, sEnd, cand;
-        if (!Hw->VramSpans[i].Used || Hw->VramSpans[i].CountPages < needPages) continue;
-        sStart = Hw->VramSpans[i].StartPage;
-        sEnd = sStart + Hw->VramSpans[i].CountPages;
-        cand = (needPages >= 512ULL) ? ((sStart + 511ULL) & ~511ULL) : sStart;
-        if (cand < sEnd && (sEnd - cand) >= needPages && cand < bestStart) {
-            bestStart = cand;
-            bestIdx = i;
-        }
-    }
-    if (bestIdx >= GCL_MAX_VRAM_SPANS && needPages >= 512ULL) {
-        for (i = 0; i < GCL_MAX_VRAM_SPANS; i++) {
-            if (Hw->VramSpans[i].Used && Hw->VramSpans[i].CountPages >= needPages &&
-                Hw->VramSpans[i].StartPage < bestStart) {
-                bestStart = Hw->VramSpans[i].StartPage;
-                bestIdx = i;
-            }
-        }
-    }
-    if (bestIdx >= GCL_MAX_VRAM_SPANS) {
+    if (!gcl_rs_span_alloc(Hw->VramSpans, GCL_MAX_VRAM_SPANS, needPages, 512ULL, 1U, &startPage)) {
         ExReleaseFastMutex(&Hw->SubmitLock);
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    {
-        ULONGLONG sStart = Hw->VramSpans[bestIdx].StartPage;
-        ULONGLONG sEnd = sStart + Hw->VramSpans[bestIdx].CountPages;
-        if (bestStart > sStart) {
-            ULONG freeSlot = GCL_MAX_VRAM_SPANS;
-            for (i = 0; i < GCL_MAX_VRAM_SPANS; i++) {
-                if (!Hw->VramSpans[i].Used) { freeSlot = i; break; }
-            }
-            if (freeSlot < GCL_MAX_VRAM_SPANS) {
-                Hw->VramSpans[freeSlot].StartPage = sStart;
-                Hw->VramSpans[freeSlot].CountPages = bestStart - sStart;
-                Hw->VramSpans[freeSlot].Used = TRUE;
-            } else {
-                bestStart = sStart;
-            }
-        }
-        startPage = bestStart;
-        Hw->VramSpans[bestIdx].StartPage = bestStart + needPages;
-        Hw->VramSpans[bestIdx].CountPages = sEnd - (bestStart + needPages);
-        if (Hw->VramSpans[bestIdx].CountPages == 0) Hw->VramSpans[bestIdx].Used = FALSE;
     }
     ExReleaseFastMutex(&Hw->SubmitLock);
 
@@ -2879,40 +2681,9 @@ NTSTATUS GclHwVmmReserveVa(
     }
 
     ExAcquireFastMutex(&Hw->SubmitLock);
-    for (i = 0; i < GCL_MAX_VA_SPANS; i++) {
-        ULONGLONG sStart, sEnd, cand;
-        if (!Hw->BigVaSpans[i].Used || Hw->BigVaSpans[i].CountPages < needPages) continue;
-        sStart = Hw->BigVaSpans[i].StartPage;
-        sEnd = sStart + Hw->BigVaSpans[i].CountPages;
-        cand = (needPages >= 512ULL) ? ((sStart + 511ULL) & ~511ULL) : sStart;
-        if (cand < sEnd && (sEnd - cand) >= needPages && cand < bestCand) {
-            bestCand = cand;
-            bestIdx = i;
-        }
-    }
-    if (bestIdx >= GCL_MAX_VA_SPANS) {
+    if (!gcl_rs_span_alloc(Hw->BigVaSpans, GCL_MAX_VA_SPANS, needPages, 512ULL, 0U, &bestCand)) {
         ExReleaseFastMutex(&Hw->SubmitLock);
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    {
-        ULONGLONG sStart = Hw->BigVaSpans[bestIdx].StartPage;
-        ULONGLONG sEnd = sStart + Hw->BigVaSpans[bestIdx].CountPages;
-        if (bestCand > sStart) {
-            ULONG freeSlot = GCL_MAX_VA_SPANS;
-            for (i = 0; i < GCL_MAX_VA_SPANS; i++) {
-                if (!Hw->BigVaSpans[i].Used) { freeSlot = i; break; }
-            }
-            if (freeSlot >= GCL_MAX_VA_SPANS) {
-                ExReleaseFastMutex(&Hw->SubmitLock);
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-            Hw->BigVaSpans[freeSlot].StartPage = sStart;
-            Hw->BigVaSpans[freeSlot].CountPages = bestCand - sStart;
-            Hw->BigVaSpans[freeSlot].Used = TRUE;
-        }
-        Hw->BigVaSpans[bestIdx].StartPage = bestCand + needPages;
-        Hw->BigVaSpans[bestIdx].CountPages = sEnd - (bestCand + needPages);
-        if (Hw->BigVaSpans[bestIdx].CountPages == 0ULL) Hw->BigVaSpans[bestIdx].Used = FALSE;
     }
     ExReleaseFastMutex(&Hw->SubmitLock);
 
@@ -3011,50 +2782,9 @@ NTSTATUS GclHwVmmAllocPhys(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     ExAcquireFastMutex(&Hw->SubmitLock);
-    for (i = 0; i < GCL_MAX_VRAM_SPANS; i++) {
-        ULONGLONG sStart, sEnd, cand;
-        if (!Hw->VramSpans[i].Used || Hw->VramSpans[i].CountPages < needPages) continue;
-        sStart = Hw->VramSpans[i].StartPage;
-        sEnd = sStart + Hw->VramSpans[i].CountPages;
-        cand = (needPages >= 512ULL) ? ((sStart + 511ULL) & ~511ULL) : sStart;
-        if (cand < sEnd && (sEnd - cand) >= needPages && cand < bestStart) {
-            bestStart = cand;
-            bestIdx = i;
-        }
-    }
-    if (bestIdx >= GCL_MAX_VRAM_SPANS && needPages >= 512ULL) {
-        for (i = 0; i < GCL_MAX_VRAM_SPANS; i++) {
-            if (Hw->VramSpans[i].Used && Hw->VramSpans[i].CountPages >= needPages &&
-                Hw->VramSpans[i].StartPage < bestStart) {
-                bestStart = Hw->VramSpans[i].StartPage;
-                bestIdx = i;
-            }
-        }
-    }
-    if (bestIdx >= GCL_MAX_VRAM_SPANS) {
+    if (!gcl_rs_span_alloc(Hw->VramSpans, GCL_MAX_VRAM_SPANS, needPages, 512ULL, 1U, &startPage)) {
         ExReleaseFastMutex(&Hw->SubmitLock);
         return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    {
-        ULONGLONG sStart = Hw->VramSpans[bestIdx].StartPage;
-        ULONGLONG sEnd = sStart + Hw->VramSpans[bestIdx].CountPages;
-        if (bestStart > sStart) {
-            ULONG freeSlot = GCL_MAX_VRAM_SPANS;
-            for (i = 0; i < GCL_MAX_VRAM_SPANS; i++) {
-                if (!Hw->VramSpans[i].Used) { freeSlot = i; break; }
-            }
-            if (freeSlot < GCL_MAX_VRAM_SPANS) {
-                Hw->VramSpans[freeSlot].StartPage = sStart;
-                Hw->VramSpans[freeSlot].CountPages = bestStart - sStart;
-                Hw->VramSpans[freeSlot].Used = TRUE;
-            } else {
-                bestStart = sStart;
-            }
-        }
-        startPage = bestStart;
-        Hw->VramSpans[bestIdx].StartPage = bestStart + needPages;
-        Hw->VramSpans[bestIdx].CountPages = sEnd - (bestStart + needPages);
-        if (Hw->VramSpans[bestIdx].CountPages == 0ULL) Hw->VramSpans[bestIdx].Used = FALSE;
     }
     ExReleaseFastMutex(&Hw->SubmitLock);
 
@@ -4823,10 +4553,10 @@ NTSTATUS GclHwGraphBuild(
             }
         }
         qmd[32] = (u32)vaCb;
-        qmd[33] = (u32)(vaCb >> 32) | (1U << 17) | (1U << 18) | ((cbSz / 16U) << 19);
+        qmd[33] = (u32)(vaCb >> 32) | (1U << 18) | ((cbSz / 16U) << 19);
         if (m->Cb2Va && m->Cb2Bytes > 0U && m->Cb2Bytes <= GCL_CB2_MAX_BYTES) {
             u32 c2Units = (m->Cb2Bytes + 15U) / 16U;
-            u32 cb2Flags = (s == 0U || m->Cb2Va != prevCb2Va) ? ((1U << 17) | (1U << 18)) : 0U;
+            u32 cb2Flags = (s == 0U || m->Cb2Va != prevCb2Va) ? (1U << 18) : 0U;
             qmd[20] |= (1U << 2);
             qmd[36] = (u32)m->Cb2Va;
             qmd[37] = (u32)(m->Cb2Va >> 32) | cb2Flags | (c2Units << 19);
@@ -4837,7 +4567,7 @@ NTSTATUS GclHwGraphBuild(
             u32 lenCb3 = (m->Cb3Va && m->Cb3Bytes) ? m->Cb3Bytes : Hw->Cb3Bytes;
             if (lenCb3 > 0U && lenCb3 <= GCL_CB3_MAX_BYTES) {
                 u32 c3Units = (lenCb3 + 15U) / 16U;
-                u32 cb3Flags = (s == 0U || vaCb3 != prevCb3Va) ? ((1U << 17) | (1U << 18)) : 0U;
+                u32 cb3Flags = (s == 0U || vaCb3 != prevCb3Va) ? (1U << 18) : 0U;
                 qmd[20] |= (1U << 3);
                 qmd[38] = (u32)vaCb3;
                 qmd[39] = (u32)(vaCb3 >> 32) | cb3Flags | (c3Units << 19);
@@ -4849,7 +4579,7 @@ NTSTATUS GclHwGraphBuild(
             u32 lenCb4 = (m->Cb4Va && m->Cb4Bytes) ? m->Cb4Bytes : Hw->Cb4Bytes;
             if (lenCb4 > 0U && lenCb4 <= GCL_CB4_MAX_BYTES) {
                 u32 c4Units = (lenCb4 + 15U) / 16U;
-                u32 cb4Flags = (s == 0U || vaCb4 != prevCb4Va) ? ((1U << 17) | (1U << 18)) : 0U;
+                u32 cb4Flags = (s == 0U || vaCb4 != prevCb4Va) ? (1U << 18) : 0U;
                 qmd[20] |= (1U << 4);
                 qmd[40] = (u32)vaCb4;
                 qmd[41] = (u32)(vaCb4 >> 32) | cb4Flags | (c4Units << 19);
@@ -5164,10 +4894,10 @@ NTSTATUS GclHwGraphUpdate(
             }
         }
         qmd[32] = (u32)vaCb;
-        qmd[33] = (u32)(vaCb >> 32) | (1U << 17) | (1U << 18) | ((cbSz / 16U) << 19);
+        qmd[33] = (u32)(vaCb >> 32) | (1U << 18) | ((cbSz / 16U) << 19);
         if (m->Cb2Va && m->Cb2Bytes > 0U && m->Cb2Bytes <= GCL_CB2_MAX_BYTES) {
             u32 c2Units = (m->Cb2Bytes + 15U) / 16U;
-            u32 cb2Flags = (s == 0U || m->Cb2Va != prevCb2Va) ? ((1U << 17) | (1U << 18)) : 0U;
+            u32 cb2Flags = (s == 0U || m->Cb2Va != prevCb2Va) ? (1U << 18) : 0U;
             qmd[20] |= (1U << 2);
             qmd[36] = (u32)m->Cb2Va;
             qmd[37] = (u32)(m->Cb2Va >> 32) | cb2Flags | (c2Units << 19);
@@ -5178,7 +4908,7 @@ NTSTATUS GclHwGraphUpdate(
             u32 lenCb3 = (m->Cb3Va && m->Cb3Bytes) ? m->Cb3Bytes : Hw->Cb3Bytes;
             if (lenCb3 > 0U && lenCb3 <= GCL_CB3_MAX_BYTES) {
                 u32 c3Units = (lenCb3 + 15U) / 16U;
-                u32 cb3Flags = (s == 0U || vaCb3 != prevCb3Va) ? ((1U << 17) | (1U << 18)) : 0U;
+                u32 cb3Flags = (s == 0U || vaCb3 != prevCb3Va) ? (1U << 18) : 0U;
                 qmd[20] |= (1U << 3);
                 qmd[38] = (u32)vaCb3;
                 qmd[39] = (u32)(vaCb3 >> 32) | cb3Flags | (c3Units << 19);
@@ -5190,7 +4920,7 @@ NTSTATUS GclHwGraphUpdate(
             u32 lenCb4 = (m->Cb4Va && m->Cb4Bytes) ? m->Cb4Bytes : Hw->Cb4Bytes;
             if (lenCb4 > 0U && lenCb4 <= GCL_CB4_MAX_BYTES) {
                 u32 c4Units = (lenCb4 + 15U) / 16U;
-                u32 cb4Flags = (s == 0U || vaCb4 != prevCb4Va) ? ((1U << 17) | (1U << 18)) : 0U;
+                u32 cb4Flags = (s == 0U || vaCb4 != prevCb4Va) ? (1U << 18) : 0U;
                 qmd[20] |= (1U << 4);
                 qmd[40] = (u32)vaCb4;
                 qmd[41] = (u32)(vaCb4 >> 32) | cb4Flags | (c4Units << 19);

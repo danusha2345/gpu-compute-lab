@@ -111,6 +111,7 @@ typedef struct {
     int shmem_cfg;
     int limits_init;
     size_t limits[16];
+    unsigned int ctx_flags;
     uint8_t stream_attr_apw[32];
     int stream_sync_policy;
     CRITICAL_SECTION dev_cs;
@@ -163,6 +164,7 @@ typedef struct {
     int advice_pref_loc;
     int advice_read_mostly;
     uint64_t vram_pa;
+    void *pool;
 } gcl_drv_buf;
 
 typedef struct {
@@ -246,6 +248,7 @@ typedef struct {
     HANDLE ipc_ev;
     char ipc_name[48];
     uint64_t stream;
+    volatile LONG *host_pending_ptr;
 } gcl_drv_event;
 
 static CRITICAL_SECTION g_cs;
@@ -1747,10 +1750,14 @@ DLLEXPORT CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
 }
 DLLEXPORT CUresult cuDevicePrimaryCtxRelease(CUdevice dev) { (void)dev; return CUDA_SUCCESS; }
 DLLEXPORT CUresult cuDevicePrimaryCtxReset(CUdevice dev) { (void)dev; return CUDA_SUCCESS; }
-DLLEXPORT CUresult cuDevicePrimaryCtxSetFlags(CUdevice dev, unsigned int flags) { (void)dev; (void)flags; return CUDA_SUCCESS; }
+DLLEXPORT CUresult cuDevicePrimaryCtxSetFlags(CUdevice dev, unsigned int flags) {
+    if (dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_DEVICE;
+    g_devs[dev].ctx_flags = flags;
+    return CUDA_SUCCESS;
+}
 DLLEXPORT CUresult cuDevicePrimaryCtxGetState(CUdevice dev, unsigned int *flags, int *active) {
-    (void)dev;
-    if (flags) *flags = 0;
+    if (dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_DEVICE;
+    if (flags) *flags = g_devs[dev].ctx_flags;
     if (active) *active = 1;
     return CUDA_SUCCESS;
 }
@@ -1807,7 +1814,16 @@ DLLEXPORT CUresult cuCtxGetApiVersion(CUcontext ctx, unsigned int *version) {
     if (version) *version = 3020;
     return CUDA_SUCCESS;
 }
-DLLEXPORT CUresult cuCtxSynchronize(void) { g_sync_why = "ctx_sync"; return flush_all_batches(); }
+static volatile LONG g_default_host_pending = 0;
+static void gcl_wait_host_pending(volatile LONG *p) {
+    while (InterlockedCompareExchange(p, 0, 0) > 0) Sleep(1);
+}
+DLLEXPORT CUresult cuCtxSynchronize(void) {
+    g_sync_why = "ctx_sync";
+    CUresult r = flush_all_batches();
+    gcl_wait_host_pending(&g_default_host_pending);
+    return r;
+}
 static void gcl_init_dev_limits(gcl_drv_dev *dc) {
     if (dc->limits_init) return;
     dc->limits_init = 1;
@@ -1954,12 +1970,15 @@ DLLEXPORT CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
     LeaveCriticalSection(&g_cs);
     return CUDA_ERROR_OUT_OF_MEMORY;
 }
+static void gcl_pool_account_free(void *pool, uint64_t bytes);
 DLLEXPORT CUresult cuMemFree_v2(CUdeviceptr dptr) {
     if (!dptr) return CUDA_SUCCESS;
     EnterCriticalSection(&g_cs);
     uint64_t off = 0;
     gcl_drv_buf *b = find_buf_cur_first(dptr, &off);
     if (b && off == 0 && !b->is_vmm) {
+        void *b_pool = b->pool;
+        size_t b_len = b->len;
         gcl_drv_dev *free_dc = &g_devs[b->dev];
         int free_dev_cs = free_dc->dev_cs_init;
         if (free_dev_cs) EnterCriticalSection(&free_dc->dev_cs);
@@ -1969,7 +1988,13 @@ DLLEXPORT CUresult cuMemFree_v2(CUdeviceptr dptr) {
         free_dc->um_dirty = 1;
         if (free_dev_cs) LeaveCriticalSection(&free_dc->dev_cs);
         if (g_last_buf == b) g_last_buf = NULL;
+        b->pool = NULL;
         b->used = 0;
+        LeaveCriticalSection(&g_cs);
+        if (b_pool) {
+            gcl_pool_account_free(b_pool, (uint64_t)b_len);
+        }
+        return CUDA_SUCCESS;
     }
     LeaveCriticalSection(&g_cs);
     return CUDA_SUCCESS;
@@ -4492,7 +4517,10 @@ typedef struct {
     int priority;
     int dev;
     unsigned long long id;
+    volatile LONG *host_pending_ptr;
+    volatile LONG *wait_host_pending;
 } gcl_drv_stream;
+static volatile LONG g_stream_hp_pool[256] = { 0 };
 static volatile LONG64 g_next_stream_id = 100;
 static int gcl_is_stream(CUstream h) {
     return ((uintptr_t)h > 4096U) && (((const gcl_drv_stream *)h)->magic == GCL_STREAM_MAGIC);
@@ -4504,6 +4532,8 @@ DLLEXPORT CUresult cuStreamCreate(CUstream *phStream, unsigned int Flags) {
 DLLEXPORT CUresult cuStreamDestroy_v2(CUstream hStream) {
     if (gcl_is_stream(hStream)) {
         gcl_drv_stream *s = (gcl_drv_stream *)hStream;
+        if (s->host_pending_ptr) gcl_wait_host_pending(s->host_pending_ptr);
+        if (s->wait_host_pending) { gcl_wait_host_pending(s->wait_host_pending); s->wait_host_pending = NULL; }
         s->magic = 0U;
         free(s);
     }
@@ -4589,9 +4619,27 @@ DLLEXPORT CUresult cuStreamSynchronize(CUstream hStream) {
         }
         LeaveCriticalSection(&dc->dev_cs);
     }
-    return gcl_wait_owner(dev);
+    CUresult sync_rc = gcl_wait_owner(dev);
+    if (gcl_is_stream(hStream)) {
+        gcl_drv_stream *s = (gcl_drv_stream *)hStream;
+        if (s->host_pending_ptr) gcl_wait_host_pending(s->host_pending_ptr);
+        if (s->wait_host_pending) { gcl_wait_host_pending(s->wait_host_pending); s->wait_host_pending = NULL; }
+    } else {
+        gcl_wait_host_pending(&g_default_host_pending);
+    }
+    return sync_rc;
 }
 DLLEXPORT CUresult cuStreamQuery(CUstream hStream) {
+    if (gcl_is_stream(hStream)) {
+        gcl_drv_stream *s = (gcl_drv_stream *)hStream;
+        if (s->host_pending_ptr && InterlockedCompareExchange(s->host_pending_ptr, 0, 0) > 0) return CUDA_ERROR_NOT_READY;
+        if (s->wait_host_pending) {
+            if (InterlockedCompareExchange(s->wait_host_pending, 0, 0) > 0) return CUDA_ERROR_NOT_READY;
+            s->wait_host_pending = NULL;
+        }
+    } else {
+        if (InterlockedCompareExchange(&g_default_host_pending, 0, 0) > 0) return CUDA_ERROR_NOT_READY;
+    }
     int dev = gcl_is_stream(hStream) ? ((gcl_drv_stream *)hStream)->dev : g_cur_dev;
     CUresult r = flush_dev_batch(dev);
     if (r != CUDA_SUCCESS) return r;
@@ -4646,6 +4694,18 @@ DLLEXPORT CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
         }
         ev->capture_id = 0;
         ev->stream = (uint64_t)(uintptr_t)hStream;
+        ev->host_pending_ptr = NULL;
+        if (gcl_is_stream(hStream)) {
+            gcl_drv_stream *s = (gcl_drv_stream *)hStream;
+            volatile LONG *hp = s->host_pending_ptr;
+            if (hp && InterlockedCompareExchange(hp, 0, 0) > 0) {
+                ev->host_pending_ptr = hp;
+                ev->complete = 0;
+            } else if (s->wait_host_pending && InterlockedCompareExchange(s->wait_host_pending, 0, 0) > 0) {
+                ev->host_pending_ptr = s->wait_host_pending;
+                ev->complete = 0;
+            }
+        }
         if (!(ev->flags & 2U)) QueryPerformanceCounter(&ev->ts);
         ev->recorded = 1;
         if (ev->ipc_ev) SetEvent(ev->ipc_ev);
@@ -4661,6 +4721,20 @@ static CUresult gcl_event_status(gcl_drv_event *ev, int wait) {
     gcl_drv_dev *dc = &g_devs[dev];
     CRITICAL_SECTION *cs = dc->dev_cs_init ? &dc->dev_cs : (g_cs_init ? &g_um_cs : NULL);
     if (cs) EnterCriticalSection(cs);
+    if (ev->host_pending_ptr) {
+        volatile LONG *hp = ev->host_pending_ptr;
+        if (InterlockedCompareExchange(hp, 0, 0) > 0) {
+            if (!wait) {
+                if (cs) LeaveCriticalSection(cs);
+                return CUDA_ERROR_NOT_READY;
+            }
+            if (cs) LeaveCriticalSection(cs);
+            gcl_wait_host_pending(hp);
+            if (cs) EnterCriticalSection(cs);
+        }
+        ev->host_pending_ptr = NULL;
+        if (!ev->gr_tag) ev->complete = 1;
+    }
     if (!ev->recorded || ev->complete) {
         if (cs) LeaveCriticalSection(cs);
         return CUDA_SUCCESS;
@@ -5409,7 +5483,12 @@ DLLEXPORT CUresult cuModuleGetLoadingMode(int *mode) {
     if (mode) *mode = 2; /* CU_MODULE_LAZY_LOADING */
     return CUDA_SUCCESS;
 }
-DLLEXPORT CUresult cuCtxGetFlags(unsigned int *flags) { if (flags) *flags = 0; return CUDA_SUCCESS; }
+DLLEXPORT CUresult cuCtxGetFlags(unsigned int *flags) {
+    if (!flags) return CUDA_ERROR_INVALID_VALUE;
+    if (!g_ndevs || g_cur_dev < 0 || g_cur_dev >= g_ndevs) { *flags = 0; return CUDA_SUCCESS; }
+    *flags = g_devs[g_cur_dev].ctx_flags;
+    return CUDA_SUCCESS;
+}
 DLLEXPORT CUresult cuCtxGetCacheConfig(int *cfg) {
     if (!cfg || !g_ndevs) return CUDA_ERROR_INVALID_VALUE;
     *cfg = g_devs[g_cur_dev].cache_cfg;
@@ -6211,6 +6290,10 @@ typedef struct gcl_mem_pool {
     int dev;
     int reuse_off[3];
     uint64_t release_threshold;
+    uint64_t reserved_cur;
+    uint64_t reserved_high;
+    uint64_t used_cur;
+    uint64_t used_high;
     struct gcl_mem_pool *next;
 } gcl_mem_pool;
 
@@ -6308,7 +6391,11 @@ DLLEXPORT CUresult cuMemPoolSetAttribute(CUmemoryPool pool, int attr, void *valu
         } else if (attr == 6 || attr == 8) {
             uint64_t v;
             memcpy(&v, value, sizeof(v));
-            if (!v) rc = CUDA_SUCCESS;
+            if (!v) {
+                if (attr == 6) p->reserved_high = p->reserved_cur;
+                else p->used_high = p->used_cur;
+                rc = CUDA_SUCCESS;
+            }
         }
     }
     ReleaseSRWLockExclusive(&pool_lock);
@@ -6323,15 +6410,37 @@ DLLEXPORT CUresult cuMemPoolGetAttribute(CUmemoryPool pool, int attr, void *valu
         int v = !p->reuse_off[attr-1];
         memcpy(value, &v, sizeof(v));
     } else if (p) {
-        uint64_t v = attr == 4 ? p->release_threshold : 0;
+        uint64_t v = 0;
+        if (attr == 4) v = p->release_threshold;
+        else if (attr == 5) v = p->reserved_cur;
+        else if (attr == 6) v = p->reserved_high;
+        else if (attr == 7) v = p->used_cur;
+        else if (attr == 8) v = p->used_high;
         memcpy(value, &v, sizeof(v));
     }
     ReleaseSRWLockShared(&pool_lock);
     return ok ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
 }
-DLLEXPORT CUresult cuMemAllocAsync(CUdeviceptr *dptr, size_t bytesize, CUstream hStream) {
-    (void)hStream;
-    return cuMemAlloc_v2(dptr, bytesize);
+static void gcl_pool_account_alloc(gcl_mem_pool *p, uint64_t bytes) {
+    if (!p || !bytes) return;
+    AcquireSRWLockExclusive(&pool_lock);
+    if (pool_lookup(p)) {
+        p->used_cur += bytes;
+        if (p->used_cur > p->used_high) p->used_high = p->used_cur;
+        p->reserved_cur += bytes;
+        if (p->reserved_cur > p->reserved_high) p->reserved_high = p->reserved_cur;
+    }
+    ReleaseSRWLockExclusive(&pool_lock);
+}
+static void gcl_pool_account_free(void *pool, uint64_t bytes) {
+    if (!pool || !bytes) return;
+    AcquireSRWLockExclusive(&pool_lock);
+    gcl_mem_pool *p = pool_lookup((CUmemoryPool)pool);
+    if (p) {
+        p->used_cur = (p->used_cur >= bytes) ? (p->used_cur - bytes) : 0ULL;
+        p->reserved_cur = (p->reserved_cur >= bytes) ? (p->reserved_cur - bytes) : 0ULL;
+    }
+    ReleaseSRWLockExclusive(&pool_lock);
 }
 DLLEXPORT CUresult cuMemAllocFromPoolAsync(CUdeviceptr *dptr, size_t bytesize, CUmemoryPool pool, CUstream hStream) {
     (void)hStream;
@@ -6341,7 +6450,27 @@ DLLEXPORT CUresult cuMemAllocFromPoolAsync(CUdeviceptr *dptr, size_t bytesize, C
     g_cur_dev = owner;
     CUresult rc = cuMemAlloc_v2(dptr, bytesize);
     g_cur_dev = saved;
+    if (rc == CUDA_SUCCESS && dptr && *dptr) {
+        size_t acct = 0;
+        EnterCriticalSection(&g_cs);
+        uint64_t off = 0;
+        gcl_drv_buf *b = find_buf_dev(*dptr, owner, &off);
+        if (b && off == 0) {
+            b->pool = pool;
+            acct = b->len;
+        }
+        LeaveCriticalSection(&g_cs);
+        if (acct) gcl_pool_account_alloc((gcl_mem_pool *)pool, (uint64_t)acct);
+    }
     return rc;
+}
+DLLEXPORT CUresult cuMemAllocAsync(CUdeviceptr *dptr, size_t bytesize, CUstream hStream) {
+    int dev = gcl_is_stream(hStream) ? ((gcl_drv_stream *)hStream)->dev : g_cur_dev;
+    CUmemoryPool pool = NULL;
+    if (pool_get(&pool, dev, 1) == CUDA_SUCCESS && pool) {
+        return cuMemAllocFromPoolAsync(dptr, bytesize, pool, hStream);
+    }
+    return cuMemAlloc_v2(dptr, bytesize);
 }
 DLLEXPORT CUresult cuMemFreeAsync(CUdeviceptr dptr, CUstream hStream) {
     (void)hStream;
@@ -7852,6 +7981,14 @@ DLLEXPORT CUresult cuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned 
     if (!hEvent) return CUDA_ERROR_INVALID_VALUE;
     const gcl_drv_event *ev=(const gcl_drv_event*)hEvent;
     int dev=gcl_is_stream(hStream) ? ((const gcl_drv_stream*)hStream)->dev : g_cur_dev;
+    if (!ev->ipc_ev && ev->recorded && ev->dev == dev && ev->host_pending_ptr &&
+        InterlockedCompareExchange(ev->host_pending_ptr, 0, 0) > 0) {
+        if (gcl_is_stream(hStream)) {
+            ((gcl_drv_stream *)hStream)->wait_host_pending = ev->host_pending_ptr;
+            return CUDA_SUCCESS;
+        }
+        return cuEventSynchronize(hEvent);
+    }
     if (ev->ipc_ev || (ev->recorded && (ev->dev!=dev || ev->stream!=(uint64_t)(uintptr_t)hStream)))
         return cuEventSynchronize(hEvent);
     return CUDA_SUCCESS;
@@ -8084,9 +8221,13 @@ DLLEXPORT CUresult cuStreamCreateWithPriority(CUstream *phStream, unsigned int f
     if (!s) return CUDA_ERROR_OUT_OF_MEMORY;
     s->magic = GCL_STREAM_MAGIC;
     s->flags = flags;
+    if (priority < -5) priority = -5;
+    if (priority > 0) priority = 0;
     s->priority = priority;
     s->dev = g_cur_dev;
     s->id = (unsigned long long)InterlockedIncrement64(&g_next_stream_id);
+    s->host_pending_ptr = &g_stream_hp_pool[(uint32_t)(s->id & 255ULL)];
+    s->wait_host_pending = NULL;
     *phStream = (CUstream)s;
     return CUDA_SUCCESS;
 }
@@ -8424,14 +8565,51 @@ DLLEXPORT CUresult cuMemsetD32Async(CUdeviceptr d, unsigned int ui, size_t N, CU
     if (gcl_is_capturing(st)) { gcl_capture_push_aux32(8, ui, (uint64_t)d, 0, N, g_cur_dev, st); return CUDA_SUCCESS; }
     return cuMemsetD32_impl(d, ui, N, st, 1);
 }
+typedef struct {
+    int dev;
+    void (*fn)(void *);
+    void *userData;
+    volatile LONG *pending;
+} gcl_host_func_arg;
+static DWORD WINAPI gcl_host_func_worker(LPVOID lp) {
+    gcl_host_func_arg *a = (gcl_host_func_arg *)lp;
+    sync_dev_hw(a->dev);
+    a->fn(a->userData);
+    InterlockedDecrement(a->pending);
+    free(a);
+    return 0;
+}
 DLLEXPORT CUresult cuLaunchHostFunc(CUstream hStream, void (*fn)(void *), void *userData) {
     if (!fn) return CUDA_ERROR_INVALID_VALUE;
     if (gcl_is_capturing(hStream)) {
         gcl_capture_push_aux(5, 0, (uint64_t)(uintptr_t)fn, (uint64_t)(uintptr_t)userData, 0, g_cur_dev, hStream);
         return CUDA_SUCCESS;
     }
+    int dev = gcl_is_stream(hStream) ? ((gcl_drv_stream *)hStream)->dev : g_cur_dev;
+    if (!gcl_is_stream(hStream)) {
+        flush_all_batches();
+        sync_dev_hw(dev);
+        fn(userData);
+        return CUDA_SUCCESS;
+    }
+    volatile LONG *pend = ((gcl_drv_stream *)hStream)->host_pending_ptr;
     flush_all_batches();
-    sync_dev_hw(g_cur_dev);
+    gcl_host_func_arg *a = (gcl_host_func_arg *)malloc(sizeof(*a));
+    if (a && pend) {
+        a->dev = dev;
+        a->fn = fn;
+        a->userData = userData;
+        a->pending = pend;
+        InterlockedIncrement(pend);
+        HANDLE th = CreateThread(NULL, 0, gcl_host_func_worker, a, 0, NULL);
+        if (th) {
+            CloseHandle(th);
+            return CUDA_SUCCESS;
+        }
+        InterlockedDecrement(pend);
+        free(a);
+    }
+    sync_dev_hw(dev);
     fn(userData);
     return CUDA_SUCCESS;
 }
@@ -10577,7 +10755,11 @@ DLLEXPORT CUresult cuMemAllocPitch_v2(CUdeviceptr *dptr, size_t *pPitch, size_t 
     return cuMemAllocPitch(dptr, pPitch, WidthInBytes, Height, ElementSizeBytes);
 }
 DLLEXPORT CUresult cuPointerSetAttribute(const void *value, int attribute, CUdeviceptr ptr) { (void)value; (void)attribute; (void)ptr; return CUDA_SUCCESS; }
-DLLEXPORT CUresult cuCtxSetFlags(unsigned int flags) { (void)flags; return CUDA_SUCCESS; }
+DLLEXPORT CUresult cuCtxSetFlags(unsigned int flags) {
+    if (!g_ndevs || g_cur_dev < 0 || g_cur_dev >= g_ndevs) return CUDA_ERROR_INVALID_CONTEXT;
+    g_devs[g_cur_dev].ctx_flags = flags;
+    return CUDA_SUCCESS;
+}
 DLLEXPORT CUresult cuLibraryGetManaged(CUdeviceptr *dptr, size_t *bytes, CUmodule library, const char *name) {
     return cuModuleGetGlobal_v2(dptr, bytes, library, name);
 }

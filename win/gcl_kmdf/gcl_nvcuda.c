@@ -112,6 +112,7 @@ typedef struct {
     int limits_init;
     size_t limits[16];
     unsigned int ctx_flags;
+    int sticky_err;
     uint8_t stream_attr_apw[32];
     int stream_sync_policy;
     CRITICAL_SECTION dev_cs;
@@ -1006,8 +1007,10 @@ static CUresult flush_dev_batch_impl(int dev) {
                     it->block[0], it->block[1], it->block[2], it->regs, it->shared_bytes, it->param_bytes);
         }
         fflush(stderr);
+        int is_hw_fault = ((rep[2] & 1ULL) != 0ULL) && ((int32_t)(uint32_t)rep[3] != 0);
+        if (is_hw_fault) dc->sticky_err = 719;
         if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
-        return CUDA_ERROR_UNKNOWN;
+        return is_hw_fault ? (CUresult)719 : CUDA_ERROR_UNKNOWN;
     }
     if (getenv("GCL6_HIST_BATCH")) {
         gcl_hist_batch_t *hb = &g_hist_batch[g_hist_idx++ & 3U];
@@ -1205,6 +1208,7 @@ static CUresult sync_dev_hw_impl(int dev, int *out_via_um) {
             if (!dc->dev_cs_init) { InitializeCriticalSection(&dc->dev_cs); dc->dev_cs_init = 1; }
             dc->um_dirty = 1;
         }
+        dc->sticky_err = 719;
         g_sync_why = "?";
         if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
         return 719 /* CUDA_ERROR_LAUNCH_FAILED */;
@@ -1819,9 +1823,13 @@ static void gcl_wait_host_pending(volatile LONG *p) {
     while (InterlockedCompareExchange(p, 0, 0) > 0) Sleep(1);
 }
 DLLEXPORT CUresult cuCtxSynchronize(void) {
+    if (g_ndevs > 0 && g_cur_dev >= 0 && g_cur_dev < g_ndevs && g_devs[g_cur_dev].sticky_err)
+        return (CUresult)g_devs[g_cur_dev].sticky_err;
     g_sync_why = "ctx_sync";
     CUresult r = flush_all_batches();
     gcl_wait_host_pending(&g_default_host_pending);
+    if (r == CUDA_SUCCESS && g_ndevs > 0 && g_cur_dev >= 0 && g_cur_dev < g_ndevs && g_devs[g_cur_dev].sticky_err)
+        return (CUresult)g_devs[g_cur_dev].sticky_err;
     return r;
 }
 static void gcl_init_dev_limits(gcl_drv_dev *dc) {
@@ -4498,6 +4506,7 @@ static CUresult cuLaunchKernel_impl(
     ALOG("[after] cuLaunchKernel(%s, %u,%u,%u, %u,%u,%u)\n", fn->name, gx, gy, gz, bx, by, bz);
     int ldev = (g_cur_dev >= 0 && g_cur_dev < g_ndevs) ? g_cur_dev : fn->dev;
     if (ldev < 0 || ldev >= g_ndevs) ldev = 0;
+    if (g_devs[ldev].sticky_err) return (CUresult)g_devs[ldev].sticky_err;
     CUresult lrc = ensure_prog_loaded_dev(fn, ldev);
     if (lrc != CUDA_SUCCESS) return lrc;
     gcl_drv_dev *dc = &g_devs[ldev];
@@ -4550,6 +4559,7 @@ static volatile LONG64 g_gp_d2h_calls = 0;
 static CUresult gcl_query_hw_pending_locked(int dev) {
     if (dev < 0 || dev >= g_ndevs) return CUDA_SUCCESS;
     gcl_drv_dev *dc = &g_devs[dev];
+    if (dc->sticky_err) return (CUresult)dc->sticky_err;
     if (!dc->hw_pending) return CUDA_SUCCESS;
     InterlockedIncrement64(&g_gp_qcalls);
     if (dc->um_ready && dc->pending_tag) {
@@ -4579,6 +4589,7 @@ static CUresult gcl_query_hw_pending_locked(int dev) {
 static CUresult gcl_query_hw_pending(int dev) {
     if (dev < 0 || dev >= g_ndevs) return CUDA_SUCCESS;
     gcl_drv_dev *dc = &g_devs[dev];
+    if (dc->sticky_err) return (CUresult)dc->sticky_err;
     CRITICAL_SECTION *cs = dc->dev_cs_init ? &dc->dev_cs : (g_cs_init ? &g_um_cs : NULL);
     if (cs) EnterCriticalSection(cs);
     CUresult rc = gcl_query_hw_pending_locked(dev);
@@ -4605,6 +4616,7 @@ static CUresult gcl_wait_owner(int dev) {
 DLLEXPORT CUresult cuStreamSynchronize(CUstream hStream) {
     g_sync_why = "stream_sync";
     int dev=gcl_is_stream(hStream) ? ((const gcl_drv_stream*)hStream)->dev : g_cur_dev;
+    if (dev>=0 && dev<g_ndevs && g_devs[dev].sticky_err) return (CUresult)g_devs[dev].sticky_err;
     if (dev>=0 && dev<g_ndevs && hStream && g_devs[dev].dev_cs_init) {
         gcl_drv_dev *dc=&g_devs[dev];
         EnterCriticalSection(&dc->dev_cs);
@@ -4634,6 +4646,8 @@ DLLEXPORT CUresult cuStreamSynchronize(CUstream hStream) {
     return sync_rc;
 }
 DLLEXPORT CUresult cuStreamQuery(CUstream hStream) {
+    int dev = gcl_is_stream(hStream) ? ((gcl_drv_stream *)hStream)->dev : g_cur_dev;
+    if (dev >= 0 && dev < g_ndevs && g_devs[dev].sticky_err) return (CUresult)g_devs[dev].sticky_err;
     if (gcl_is_stream(hStream)) {
         gcl_drv_stream *s = (gcl_drv_stream *)hStream;
         if (s->host_pending_ptr && InterlockedCompareExchange(s->host_pending_ptr, 0, 0) > 0) return CUDA_ERROR_NOT_READY;
@@ -4645,7 +4659,6 @@ DLLEXPORT CUresult cuStreamQuery(CUstream hStream) {
     } else {
         if (InterlockedCompareExchange(&g_default_host_pending, 0, 0) > 0) return CUDA_ERROR_NOT_READY;
     }
-    int dev = gcl_is_stream(hStream) ? ((gcl_drv_stream *)hStream)->dev : g_cur_dev;
     CUresult r = flush_dev_batch(dev);
     if (r != CUDA_SUCCESS) return r;
     return gcl_query_hw_pending(dev);
@@ -4677,6 +4690,7 @@ DLLEXPORT CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
         return CUDA_SUCCESS;
     }
     gcl_drv_dev *dc = &g_devs[dev];
+    if (dc->sticky_err) return (CUresult)dc->sticky_err;
     CRITICAL_SECTION *cs = dc->dev_cs_init ? &dc->dev_cs : (g_cs_init ? &g_um_cs : NULL);
     if (cs) EnterCriticalSection(cs);
     CUresult rc = flush_dev_batch(dev);
@@ -4724,6 +4738,7 @@ static CUresult gcl_event_status(gcl_drv_event *ev, int wait) {
     int dev = ev->dev;
     if (dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_CONTEXT;
     gcl_drv_dev *dc = &g_devs[dev];
+    if (dc->sticky_err) return (CUresult)dc->sticky_err;
     CRITICAL_SECTION *cs = dc->dev_cs_init ? &dc->dev_cs : (g_cs_init ? &g_um_cs : NULL);
     if (cs) EnterCriticalSection(cs);
     if (ev->host_pending_ptr) {
@@ -6051,10 +6066,21 @@ DLLEXPORT CUresult cuMemHostRegister_v2(void *p, size_t bytesize, unsigned int f
     if (slot < 0) { LeaveCriticalSection(&g_cs); return CUDA_ERROR_OUT_OF_MEMORY; }
     int rc = drv_req(g_devs[dev].h, GCL6_OP_PIN_UVA, (uint64_t)(uintptr_t)p, (uint64_t)bytesize | cached, NULL, 0, &gpu_va, NULL);
     if (rc != 0 || !gpu_va) {
+        int is_hw_fault = 0;
+        if (rc != 0) {
+            uint64_t hdr[8] = { GCL6_MAGIC, GCL6_OP_HW_STATUS, 0, 0, 0, 0, 0, 0 }, rep[8] = { 0 };
+            GCL6_REQ_PKT pkt = { (uint64_t)(uintptr_t)hdr, 64, 0, (uint64_t)(uintptr_t)rep, 64, 0, 0, 0, 0 };
+            DWORD r2 = 0;
+            if (gcl_ioctl(g_devs[dev].h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &r2, NULL) &&
+                (rep[2] & 1ULL) && (int32_t)(uint32_t)rep[3] == -110) {
+                g_devs[dev].sticky_err = 719;
+                is_hw_fault = 1;
+            }
+        }
         LeaveCriticalSection(&g_cs);
-        fprintf(stderr, "[nvcuda] PIN_UVA fail p=%p len=%zu rc=%d\n", p, bytesize, rc);
+        fprintf(stderr, "[nvcuda] PIN_UVA fail p=%p len=%zu rc=%d%s\n", p, bytesize, rc, is_hw_fault ? " (HW_FAULT)" : "");
         fflush(stderr);
-        return CUDA_ERROR_OUT_OF_MEMORY;
+        return is_hw_fault ? (CUresult)719 : CUDA_ERROR_OUT_OF_MEMORY;
     }
     gcl_uva_pin new_pin = { p, bytesize, gpu_va, dev, 1, flags };
     EnterCriticalSection(&g_uva_cs);
@@ -8579,8 +8605,12 @@ typedef struct {
 } gcl_host_func_arg;
 static DWORD WINAPI gcl_host_func_worker(LPVOID lp) {
     gcl_host_func_arg *a = (gcl_host_func_arg *)lp;
-    sync_dev_hw(a->dev);
-    a->fn(a->userData);
+    CUresult sr = sync_dev_hw(a->dev);
+    if (sr == CUDA_SUCCESS) {
+        a->fn(a->userData);
+    } else if (a->dev >= 0 && a->dev < g_ndevs && !g_devs[a->dev].sticky_err) {
+        g_devs[a->dev].sticky_err = (int)sr;
+    }
     InterlockedDecrement(a->pending);
     free(a);
     return 0;
@@ -8592,14 +8622,19 @@ DLLEXPORT CUresult cuLaunchHostFunc(CUstream hStream, void (*fn)(void *), void *
         return CUDA_SUCCESS;
     }
     int dev = gcl_is_stream(hStream) ? ((gcl_drv_stream *)hStream)->dev : g_cur_dev;
+    if (dev >= 0 && dev < g_ndevs && g_devs[dev].sticky_err)
+        return (CUresult)g_devs[dev].sticky_err;
     if (!gcl_is_stream(hStream)) {
         flush_all_batches();
-        sync_dev_hw(dev);
+        CUresult sr = sync_dev_hw(dev);
+        if (sr != CUDA_SUCCESS) return sr;
         fn(userData);
         return CUDA_SUCCESS;
     }
     volatile LONG *pend = ((gcl_drv_stream *)hStream)->host_pending_ptr;
     flush_all_batches();
+    if (dev >= 0 && dev < g_ndevs && g_devs[dev].sticky_err)
+        return (CUresult)g_devs[dev].sticky_err;
     gcl_host_func_arg *a = (gcl_host_func_arg *)malloc(sizeof(*a));
     if (a && pend) {
         a->dev = dev;
@@ -8615,7 +8650,8 @@ DLLEXPORT CUresult cuLaunchHostFunc(CUstream hStream, void (*fn)(void *), void *
         InterlockedDecrement(pend);
         free(a);
     }
-    sync_dev_hw(dev);
+    CUresult sr = sync_dev_hw(dev);
+    if (sr != CUDA_SUCCESS) return sr;
     fn(userData);
     return CUDA_SUCCESS;
 }
@@ -8704,9 +8740,13 @@ typedef struct {
 static DWORD WINAPI gcl_write_val32_worker(LPVOID lp) {
     gcl_write_val32_arg *a = (gcl_write_val32_arg *)lp;
     if (a->wait_pending) gcl_wait_host_pending(a->wait_pending);
-    sync_dev_hw(a->dev);
-    *(volatile uint32_t *)a->hp = a->value;
-    _mm_sfence();
+    CUresult sr = sync_dev_hw(a->dev);
+    if (sr == CUDA_SUCCESS) {
+        *(volatile uint32_t *)a->hp = a->value;
+        _mm_sfence();
+    } else if (a->dev >= 0 && a->dev < g_ndevs) {
+        g_devs[a->dev].sticky_err = (int)sr;
+    }
     InterlockedDecrement(a->write_pending);
     free(a);
     return 0;
@@ -8769,16 +8809,26 @@ DLLEXPORT CUresult cuStreamWriteValue32(CUstream stream, CUdeviceptr addr, unsig
     void *hp;
     CUresult r = gcl_stream_flag_target(stream, addr, 4, &dev, &hp);
     if (r != CUDA_SUCCESS) return r;
+    if (dev >= 0 && dev < g_ndevs && g_devs[dev].sticky_err) return (CUresult)g_devs[dev].sticky_err;
     if (hp) {
         if (gcl_is_stream(stream)) {
             gcl_drv_stream *s = (gcl_drv_stream *)stream;
-            if (s->host_pending_ptr && InterlockedCompareExchange(s->host_pending_ptr, 0, 0) > 0 && s->write_pending_ptr) {
+            int has_hp = (s->host_pending_ptr && InterlockedCompareExchange(s->host_pending_ptr, 0, 0) > 0);
+            int has_gpu = (dev >= 0 && dev < g_ndevs && (g_devs[dev].hw_pending || g_devs[dev].nbatch > 0));
+            if ((has_hp || has_gpu) && s->write_pending_ptr) {
+                if (dev >= 0 && dev < g_ndevs && g_devs[dev].nbatch > 0) {
+                    CUresult fr = flush_dev_batch(dev);
+                    if (fr != CUDA_SUCCESS) {
+                        if (g_devs[dev].sticky_err) return (CUresult)g_devs[dev].sticky_err;
+                        return fr;
+                    }
+                }
                 gcl_write_val32_arg *a = (gcl_write_val32_arg *)malloc(sizeof(*a));
                 if (a) {
                     a->dev = dev;
                     a->hp = hp;
                     a->value = value;
-                    a->wait_pending = s->host_pending_ptr;
+                    a->wait_pending = has_hp ? s->host_pending_ptr : NULL;
                     a->write_pending = s->write_pending_ptr;
                     InterlockedIncrement(s->write_pending_ptr);
                     HANDLE th = CreateThread(NULL, 0, gcl_write_val32_worker, a, 0, NULL);

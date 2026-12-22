@@ -1,6 +1,10 @@
 //! Thin `extern "C"` FFI surface for linking `gcl_nvml_rs.lib` into `nvml.dll`.
 
-use crate::rigel_bridge::{SetFanCb, dispatch_fan_slot8};
+use crate::rigel_bridge::{
+    GetOffsetCb, SetFanCb, SetLockedCb, SetOffsetCb, dispatch_fan_slot8, dispatch_fan_slot9,
+    translate_clk_offset_get, translate_clk_offset_set, translate_locked_clocks_get,
+    translate_locked_clocks_set,
+};
 use crate::rm_wire::{
     CLK_DOMAIN_GPC, CLK_DOMAIN_MCLK, CMD_FAN_GET_CTRL, CMD_FAN_STATUS,
     CMD_PERF_GET_CUR_PSTATE_IDX, CMD_PERF_LIMITS_SET_STATUS_V2, CMD_THERM_EVENT_TEMP,
@@ -450,6 +454,18 @@ pub extern "C" fn gcl_nvml_rs_rigel_rm_slot32(
     }
     NVML_ERROR_NOT_SUPPORTED
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_rigel_clk_public_domain_info(
+    entries: *mut u8,
+    entries_bytes: usize,
+    count: u32,
+) -> i32 {
+    let Some(buf) = (unsafe { slice_mut(entries, entries_bytes as u32) }) else {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    };
+    crate::rigel_bridge::translate_clk_public_domain_info(buf, count as usize)
+}
 // --- caps / BDF / therm / VF offset FFI ---
 
 #[unsafe(no_mangle)]
@@ -783,4 +799,95 @@ pub unsafe extern "C" fn gcl_nvml_rs_decode_clk_info_v2(
         *out_gpc_mhz = g;
         *out_mem_mhz = m;
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_nvml_rs_rigel_fan_slot9(
+    dev: i32,
+    num_fans: u32,
+    set_fan: Option<SetFanCb>,
+) -> i32 {
+    let Some(set_fan) = set_fan else {
+        return NVML_ERROR_NOT_SUPPORTED;
+    };
+    dispatch_fan_slot9(dev, num_fans, set_fan)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_rigel_clk_offset_get(
+    dev: i32,
+    clocks_buf: *mut u8,
+    clocks_len: usize,
+    get_gpc: Option<GetOffsetCb>,
+    get_mem: Option<GetOffsetCb>,
+) -> i32 {
+    let (Some(get_gpc), Some(get_mem)) = (get_gpc, get_mem) else {
+        return NVML_ERROR_NOT_SUPPORTED;
+    };
+    if clocks_buf.is_null() || clocks_len < 0x24 {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    let slice = unsafe { core::slice::from_raw_parts_mut(clocks_buf, clocks_len) };
+    translate_clk_offset_get(slice, get_gpc, get_mem, dev)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_rigel_clk_offset_set(
+    dev: i32,
+    clocks_buf: *const u8,
+    clocks_len: usize,
+    set_gpc: Option<SetOffsetCb>,
+    set_mem: Option<SetOffsetCb>,
+) -> i32 {
+    let (Some(set_gpc), Some(set_mem)) = (set_gpc, set_mem) else {
+        return NVML_ERROR_NOT_SUPPORTED;
+    };
+    if clocks_buf.is_null() || clocks_len < 0x24 {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(clocks_buf, clocks_len) };
+    translate_clk_offset_set(slice, set_gpc, set_mem, dev)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_rigel_locked_clocks_get(
+    entries: *mut u8,
+    entries_len: usize,
+    count: u32,
+    gpc_min_mhz: u32,
+    gpc_max_mhz: u32,
+    mem_min_mhz: u32,
+    mem_max_mhz: u32,
+) -> i32 {
+    if entries.is_null() || entries_len == 0 {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    let slice = unsafe { core::slice::from_raw_parts_mut(entries, entries_len) };
+    translate_locked_clocks_get(
+        slice,
+        count as usize,
+        gpc_min_mhz,
+        gpc_max_mhz,
+        mem_min_mhz,
+        mem_max_mhz,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_rigel_locked_clocks_set(
+    dev: i32,
+    entries: *const u8,
+    entries_len: usize,
+    count: u32,
+    set_gpc: Option<SetLockedCb>,
+    set_mem: Option<SetLockedCb>,
+) -> i32 {
+    let (Some(set_gpc), Some(set_mem)) = (set_gpc, set_mem) else {
+        return NVML_ERROR_NOT_SUPPORTED;
+    };
+    if entries.is_null() || entries_len == 0 {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(entries, entries_len) };
+    translate_locked_clocks_set(slice, count as usize, dev, set_gpc, set_mem)
 }

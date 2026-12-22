@@ -625,6 +625,38 @@ pub extern "C" fn gcl_cuda_rs_peer_chunk(
     crate::um_qmd::peer_chunk(remaining, stride, pinned != 0, max_chunk)
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_translate_uva_host_params(
+    params: *mut u8,
+    param_bytes: usize,
+    kparams: *const GclKernelParam,
+    nparams: u32,
+    pins: *const crate::um_qmd::GclUvaPin,
+    pin_len: usize,
+    dev: i32,
+    host_lo: u64,
+    host_hi: u64,
+) -> i32 {
+    if pin_len == 0 || param_bytes < 8 || host_lo >= host_hi {
+        return 0;
+    }
+    let Some(p_slice) = (unsafe { slice_from_raw_mut(params, param_bytes) }) else {
+        return 0;
+    };
+    let Some(pin_slice) = (unsafe { slice_from_raw(pins, pin_len) }) else {
+        return 0;
+    };
+    let kp_slice = if nparams == 0 || kparams.is_null() {
+        &[]
+    } else {
+        let Some(k) = (unsafe { slice_from_raw(kparams, nparams as usize) }) else {
+            return 0;
+        };
+        k
+    };
+    crate::um_qmd::translate_uva_host_params(p_slice, kp_slice, pin_slice, dev, host_lo, host_hi)
+}
+
 // --- dev_arch FFI ---
 
 #[unsafe(no_mangle)]

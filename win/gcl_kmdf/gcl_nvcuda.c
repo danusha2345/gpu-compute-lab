@@ -250,6 +250,7 @@ typedef struct {
 
 static CRITICAL_SECTION g_cs;
 static CRITICAL_SECTION g_um_cs;
+static CRITICAL_SECTION g_uva_cs; /* Leaf lock for automatic UVA host-ptr translation table */
 static int g_cs_init = 0;
 static BOOL gcl_ioctl(HANDLE h, DWORD code, void *in_b, DWORD in_sz, void *out_b, DWORD out_sz, DWORD *ret, LPOVERLAPPED ov) {
     if (g_cs_init) EnterCriticalSection(&g_um_cs);
@@ -370,6 +371,8 @@ extern int32_t gcl_cuda_rs_calc_occupancy_blocks(int32_t max_thr, int32_t max_bl
 extern uint32_t gcl_cuda_rs_elf64_populate_sym_bloom(const uint8_t *elf, size_t elf_len, uint64_t *bloom2);
 extern int32_t gcl_cuda_rs_elf64_find_symbol(const uint8_t *elf, size_t elf_len, const uint8_t *name, size_t name_len, gcl_rs_elf64_sym *out_sym);
 extern void gcl_cuda_rs_pack_launch_params(uint8_t *out_params, size_t out_cap, const gcl_kparam *kparams, uint32_t nparams, const void *const *kernel_params, const void *const *extra, uint32_t *io_param_bytes);
+extern int32_t gcl_cuda_rs_translate_uva_host_params(uint8_t *params, size_t param_bytes, const gcl_kparam *kparams, uint32_t nparams, const void *pins, size_t pin_len, int32_t dev, uint64_t host_lo, uint64_t host_hi);
+static int gcl_auto_translate_uva_params(int dev, const gcl_drv_func *fn, GCL6_LAUNCH_EX *ex);
 extern int32_t gcl_cuda_rs_graph_edit_edges(uint32_t *edges, size_t edges_cap, uint32_t *io_edge_count, uint32_t *delta, size_t delta_len, int32_t remove_edges);
 extern void gcl_cuda_rs_tex_map_format(uint32_t fmt, uint32_t ch, int32_t norm_float, uint32_t *out_comp, uint32_t *out_dt, uint32_t *out_ebytes);
 extern int32_t gcl_cuda_rs_tex_encode_tsc(uint32_t addr_u, uint32_t addr_v, uint32_t addr_p, uint32_t filter_mode, int32_t norm_coords, uint32_t *out_tsc8);
@@ -1242,6 +1245,7 @@ static void ensure_cs(void) {
     if (!g_cs_init) {
         InitializeCriticalSection(&g_cs);
         InitializeCriticalSection(&g_um_cs);
+        InitializeCriticalSection(&g_uva_cs);
         g_cs_init = 1;
     }
 }
@@ -1881,6 +1885,14 @@ static void ensure_um_doorbell(int dev) {
     }
     if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs);
 }
+static int gcl_zero_small_alloc_on(void) {
+    static int g_z = -1;
+    if (g_z < 0) {
+        const char *v = getenv("GCL6_NO_ZERO_ALLOC");
+        g_z = (v && v[0] && v[0] != '0') ? 0 : 1;
+    }
+    return g_z;
+}
 DLLEXPORT CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
     if (!dptr || !g_ndevs) return CUDA_ERROR_INVALID_VALUE;
     ensure_um_doorbell(g_cur_dev);
@@ -1910,9 +1922,30 @@ DLLEXPORT CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
     }
     for (int i = 0; i < GCL_MAX_BUFS; i++) {
         if (!g_bufs[i].used) {
-            g_bufs[i] = (gcl_drv_buf){ (uint32_t)bid, va, alloc_bytes, g_cur_dev, 1, 0, 0, 0, 0, 0, vram_pa };
+            int alloc_dev = g_cur_dev;
+            g_bufs[i] = (gcl_drv_buf){ (uint32_t)bid, va, alloc_bytes, alloc_dev, 1, 0, 0, 0, 0, 0, vram_pa };
             *dptr = va;
             LeaveCriticalSection(&g_cs);
+            if (alloc_bytes <= 4096U && gcl_zero_small_alloc_on()) {
+                static __declspec(align(16)) const uint8_t z4k[4096] = { 0 };
+                if (alloc_dev_cs) EnterCriticalSection(&alloc_dc->dev_cs); else if (g_cs_init) EnterCriticalSection(&g_um_cs);
+                if (!(alloc_dc->hw_pending && alloc_dc->nb_graph_tag != 0U && alloc_dc->pending_tag == alloc_dc->nb_graph_tag)) {
+                    if (alloc_dc->nbatch) (void)flush_dev_batch(alloc_dev);
+                    if (alloc_dc->d2d_q_cnt) (void)flush_dev_d2d_q(alloc_dev);
+                    if (alloc_dc->w32_cnt) (void)flush_dev_w32_why(alloc_dev, 3);
+                    GCL6_VRAM_XFER zxf = { GCL6_MAGIC, (uint32_t)bid, GCL6_XFER_STAGE_H2D, 0ULL, alloc_bytes, (uint64_t)(uintptr_t)z4k, 0ULL };
+                    DWORD zret = 0;
+                    if (gcl_ioctl(h, IOCTL_GCL6_VRAM_XFER, &zxf, sizeof(zxf), &zxf, sizeof(zxf), &zret, NULL)) {
+                        alloc_dc->hw_pending = 0;
+                        alloc_dc->pending_tag = 0;
+                        alloc_dc->gr_multi_stream = 0;
+                        alloc_dc->gr_all_nonblocking = 1;
+                        alloc_dc->last_gr_stream = 0ULL;
+                    }
+                    alloc_dc->um_dirty = 1;
+                }
+                if (alloc_dev_cs) LeaveCriticalSection(&alloc_dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
+            }
             NLOG("[nvcuda] cuMemAlloc(%zu) -> 0x%llx\n", bytesize, (unsigned long long)va);
             if (bytesize >= 1048576) MLOG("[ms] alloc %zu MiB -> 0x%llx\n", bytesize >> 20, (unsigned long long)va);
             return CUDA_SUCCESS;
@@ -3269,6 +3302,7 @@ DLLEXPORT CUresult cuMemAllocHost_v2(void **pp, size_t bytesize) {
     if (bytesize > SIZE_MAX - 4095U) return CUDA_ERROR_INVALID_VALUE;
     size_t alloc_sz = bytesize ? ((bytesize + 4095U) & ~(size_t)4095U) : 4096U;
     *pp = _aligned_malloc(alloc_sz, 4096);
+    if (*pp) memset(*pp, 0, alloc_sz);
     if (*pp && bytesize > 0 && alloc_sz <= (512ULL << 20) && g_ndevs > 0) {
         (void)cuMemHostRegister_v2(*pp, alloc_sz, 0);
     }
@@ -4272,6 +4306,7 @@ static CUresult gcl_enqueue_kernel_locked(gcl_drv_dev *dc, int ldev, gcl_drv_fun
     ex->param_bytes = fn->param_bytes;
     gcl_cuda_rs_pack_launch_params(ex->params, sizeof(ex->params), fn->kp, (uint32_t)fn->nparams,
                                    (const void *const *)kernelParams, (const void *const *)extra, &ex->param_bytes);
+    gcl_auto_translate_uva_params(ldev, fn, ex);
     if (g_host_args[0]) {
         CUresult map_rc=gcl_resolve_host_args(ldev,fn,ex);
         if (map_rc!=CUDA_SUCCESS) return map_rc;
@@ -5456,8 +5491,45 @@ typedef struct {
     int used;
     unsigned int flags;
 } gcl_uva_pin;
+typedef char gcl_uva_pin_size_check[(sizeof(gcl_uva_pin) == 40) ? 1 : -1];
 #define GCL_MAX_UVA_PINS 1024
 static gcl_uva_pin g_uva[GCL_MAX_UVA_PINS];
+static volatile LONG g_uva_hi_idx = 0;
+static uint64_t g_uva_host_lo = UINT64_MAX;
+static uint64_t g_uva_host_hi = 0ULL;
+
+static void gcl_uva_refresh_bounds_locked(void) {
+    LONG hi = 0;
+    uint64_t lo_va = UINT64_MAX, hi_va = 0ULL;
+    for (int i = 0; i < GCL_MAX_UVA_PINS; i++) {
+        if (!g_uva[i].used || !g_uva[i].host || !g_uva[i].len) continue;
+        hi = i + 1;
+        uint64_t b = (uint64_t)(uintptr_t)g_uva[i].host;
+        uint64_t e = (g_uva[i].len <= UINT64_MAX - b) ? (b + g_uva[i].len) : UINT64_MAX;
+        if (b < lo_va) lo_va = b;
+        if (e > hi_va) hi_va = e;
+    }
+    g_uva_host_lo = lo_va;
+    g_uva_host_hi = hi_va;
+    InterlockedExchange(&g_uva_hi_idx, hi);
+}
+
+static int gcl_auto_translate_uva_params(int dev, const gcl_drv_func *fn, GCL6_LAUNCH_EX *ex) {
+    static int g_no_auto = -1;
+    if (g_no_auto < 0) {
+        const char *ev = getenv("GCL6_NO_AUTO_UVA_ARGS");
+        g_no_auto = (ev && ev[0] && ev[0] != '0') ? 1 : 0;
+    }
+    if (g_no_auto || !fn || !ex || ex->param_bytes < 8U) return 0;
+    LONG hi = InterlockedCompareExchange(&g_uva_hi_idx, 0, 0);
+    if (hi <= 0 || !g_cs_init) return 0;
+    EnterCriticalSection(&g_uva_cs);
+    int r = gcl_cuda_rs_translate_uva_host_params(
+        ex->params, ex->param_bytes, fn->kp, (uint32_t)fn->nparams,
+        g_uva, (size_t)g_uva_hi_idx, dev, g_uva_host_lo, g_uva_host_hi);
+    LeaveCriticalSection(&g_uva_cs);
+    return r;
+}
 
 static uint64_t find_uva_va(const void *p, size_t len, int dev) {
     if (!p || !len) return 0;
@@ -5879,7 +5951,9 @@ DLLEXPORT CUresult cuMemHostRegister_v2(void *p, size_t bytesize, unsigned int f
         for (int i = 0; i < GCL_MAX_UVA_PINS; ++i) {
             gcl_uva_pin *entry = &g_uva[i];
             if (entry->used && entry->dev == dev && entry->host == p && bytesize <= entry->len) {
+                EnterCriticalSection(&g_uva_cs);
                 entry->flags |= flags & 3U;
+                LeaveCriticalSection(&g_uva_cs);
                 break;
             }
         }
@@ -5898,7 +5972,11 @@ DLLEXPORT CUresult cuMemHostRegister_v2(void *p, size_t bytesize, unsigned int f
         fflush(stderr);
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
-    g_uva[slot] = (gcl_uva_pin){ p, bytesize, gpu_va, dev, 1, flags };
+    gcl_uva_pin new_pin = { p, bytesize, gpu_va, dev, 1, flags };
+    EnterCriticalSection(&g_uva_cs);
+    g_uva[slot] = new_pin;
+    gcl_uva_refresh_bounds_locked();
+    LeaveCriticalSection(&g_uva_cs);
     LeaveCriticalSection(&g_cs);
     if (getenv("GCL6_LOG_UVA")) {
         fprintf(stderr, "[UVA-REG] dev=%d slot=%d p=%p len=%zu flags=0x%x -> 0x%llx\n", dev, slot, p, bytesize, flags, (unsigned long long)gpu_va);
@@ -5925,7 +6003,10 @@ DLLEXPORT CUresult cuMemHostUnregister(void *p) {
             rc = CUDA_ERROR_UNKNOWN;
             continue; /* Leave this mapping registered for a retry. */
         }
+        EnterCriticalSection(&g_uva_cs);
         g_uva[i].used = 0;
+        gcl_uva_refresh_bounds_locked();
+        LeaveCriticalSection(&g_uva_cs);
     }
     LeaveCriticalSection(&g_cs);
     return rc;
@@ -6657,6 +6738,7 @@ static CUresult gcl_apply_kernel_node_params(gcl_graph *g, uint32_t idx, const v
     tmp.param_bytes = fn->param_bytes;
     gcl_cuda_rs_pack_launch_params(tmp.params, sizeof(tmp.params), fn->kp, (uint32_t)fn->nparams,
                                    (const void *const *)p->kernelParams, (const void *const *)p->extra, &tmp.param_bytes);
+    gcl_auto_translate_uva_params(dev, fn, &tmp);
     gcl_replace_launch(g, idx, &tmp);
     g->node_fn[idx] = fn;
     g->node_dyn_shmem[idx] = p->sharedMemBytes;

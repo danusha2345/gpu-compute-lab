@@ -145,6 +145,10 @@ typedef struct {
     int has_volt;
     uint32_t volt_mask;
     uint8_t volt_rail_idx;
+    uint32_t gpc_lock_min;
+    uint32_t gpc_lock_max;
+    uint32_t mem_lock_min;
+    uint32_t mem_lock_max;
 } gcl_nvml_caps;
 
 static gcl_nvml_caps g_caps[GCL_NVML_MAX_DEVS];
@@ -155,6 +159,9 @@ static uint8_t g_rm_buf[90112];
 /* Rust-first implementation linked from win/gcl_nvml_rs (gcl_nvml_rs.lib) */
 typedef int (*gcl_rs_rm_fn)(int, uint32_t, uint8_t *, uint32_t, uint32_t *);
 typedef int (*gcl_rs_fan_fn)(int, uint32_t, int, uint32_t);
+typedef int (*gcl_rs_get_off_fn)(int, int32_t *);
+typedef int (*gcl_rs_set_off_fn)(int, int32_t);
+typedef int (*gcl_rs_set_lock_fn)(int, uint32_t, uint32_t);
 extern int gcl_nvml_rs_set_gpu_locked_clocks(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, uint32_t min_mhz, uint32_t max_mhz);
 extern int gcl_nvml_rs_set_mem_locked_clocks(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, uint32_t min_mhz, uint32_t max_mhz);
 extern int gcl_nvml_rs_set_voltage_cap_uv(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, uint32_t volt_uv);
@@ -168,6 +175,12 @@ extern int gcl_nvml_rs_encode_fan_ctrl(uint8_t *buf, uint32_t len, uint32_t slot
 extern int gcl_nvml_rs_encode_fan_ctrl_cal(uint8_t *buf, uint32_t len, uint32_t slot, int set_manual, int set_speed, uint32_t speed_pct, const uint8_t *saved_entry, uint32_t saved_len, uint32_t min_fxp, uint32_t max_fxp);
 extern int gcl_nvml_rs_rigel_fan_slot8(int dev, uint32_t num_fans, uint64_t min_pct, uint64_t max_pct, uint64_t mode, gcl_rs_fan_fn set_fan);
 extern int gcl_nvml_rs_rigel_rm_slot32(int dev, gcl_rs_rm_fn rm, uint8_t *scratch, uint32_t cap, uint32_t rm_cmd, uint8_t *user_buf, uint32_t user_sz, uint32_t cached_therm_mask);
+extern int gcl_nvml_rs_rigel_clk_public_domain_info(uint8_t *entries, size_t entries_bytes, uint32_t count);
+extern int gcl_nvml_rs_rigel_fan_slot9(int dev, uint32_t num_fans, gcl_rs_fan_fn set_fan);
+extern int gcl_nvml_rs_rigel_clk_offset_get(int dev, uint8_t *clocks_buf, size_t clocks_len, gcl_rs_get_off_fn get_gpc, gcl_rs_get_off_fn get_mem);
+extern int gcl_nvml_rs_rigel_clk_offset_set(int dev, const uint8_t *clocks_buf, size_t clocks_len, gcl_rs_set_off_fn set_gpc, gcl_rs_set_off_fn set_mem);
+extern int gcl_nvml_rs_rigel_locked_clocks_get(uint8_t *entries, size_t entries_len, uint32_t count, uint32_t gpc_min, uint32_t gpc_max, uint32_t mem_min, uint32_t mem_max);
+extern int gcl_nvml_rs_rigel_locked_clocks_set(int dev, const uint8_t *entries, size_t entries_len, uint32_t count, gcl_rs_set_lock_fn set_gpc, gcl_rs_set_lock_fn set_mem);
 static int rs_rm_cb(int dev, uint32_t cmd, uint8_t *buf, uint32_t len, uint32_t *out_nv) {
     if (!f_rmctrl) return -1;
     int rc = f_rmctrl(dev, cmd, buf, len, out_nv);
@@ -1039,6 +1052,7 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceSetGpuLockedClocks(nvmlDevice_t dev
     EnterCriticalSection(&g_rm_cs);
     int r = gcl_nvml_rs_set_gpu_locked_clocks(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf), minGpuClockMHz, maxGpuClockMHz);
     LeaveCriticalSection(&g_rm_cs);
+    if (r == NVML_SUCCESS) { c->gpc_lock_min = minGpuClockMHz; c->gpc_lock_max = maxGpuClockMHz; }
     if (nvml_log_on()) { fprintf(stderr, "[nvml] SetGpuLockedClocks(dev=%d, %u, %u) -> rc=%d\n", idx, minGpuClockMHz, maxGpuClockMHz, r); fflush(stderr); }
     return r;
 }
@@ -1054,6 +1068,7 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceSetMemoryLockedClocks(nvmlDevice_t 
     EnterCriticalSection(&g_rm_cs);
     int r = gcl_nvml_rs_set_mem_locked_clocks(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf), minMemClockMHz, maxMemClockMHz);
     LeaveCriticalSection(&g_rm_cs);
+    if (r == NVML_SUCCESS) { c->mem_lock_min = minMemClockMHz; c->mem_lock_max = maxMemClockMHz; }
     if (nvml_log_on()) { fprintf(stderr, "[nvml] SetMemoryLockedClocks(dev=%d, %u, %u) -> rc=%d\n", idx, minMemClockMHz, maxMemClockMHz, r); fflush(stderr); }
     return r;
 }
@@ -1209,6 +1224,30 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceSetClockOffsets(nvmlDevice_t dev, v
 static int rs_set_fan_cb(int dev, uint32_t fan, int manual, uint32_t speed_pct) {
     return rm_fan_apply(dev, fan, manual, manual == 1 ? 1 : 0, speed_pct);
 }
+static int rs_get_gpc_off_cb(int dev, int32_t *out_mhz) {
+    int v = 0;
+    nvmlReturn_t r = nvmlDeviceGetGpcClkVfOffset((nvmlDevice_t)(uintptr_t)(dev + 1), &v);
+    if (r == NVML_SUCCESS && out_mhz) *out_mhz = (int32_t)v;
+    return (int)r;
+}
+static int rs_get_mem_off_cb(int dev, int32_t *out_mhz) {
+    int v = 0;
+    nvmlReturn_t r = nvmlDeviceGetMemClkVfOffset((nvmlDevice_t)(uintptr_t)(dev + 1), &v);
+    if (r == NVML_SUCCESS && out_mhz) *out_mhz = (int32_t)v;
+    return (int)r;
+}
+static int rs_set_gpc_off_cb(int dev, int32_t mhz) {
+    return (int)nvmlDeviceSetGpcClkVfOffset((nvmlDevice_t)(uintptr_t)(dev + 1), (int)mhz);
+}
+static int rs_set_mem_off_cb(int dev, int32_t mhz) {
+    return (int)nvmlDeviceSetMemClkVfOffset((nvmlDevice_t)(uintptr_t)(dev + 1), (int)mhz);
+}
+static int rs_set_gpc_lock_cb(int dev, uint32_t min_mhz, uint32_t max_mhz) {
+    return (int)nvmlDeviceSetGpuLockedClocks((nvmlDevice_t)(uintptr_t)(dev + 1), min_mhz, max_mhz);
+}
+static int rs_set_mem_lock_cb(int dev, uint32_t min_mhz, uint32_t max_mhz) {
+    return (int)nvmlDeviceSetMemoryLockedClocks((nvmlDevice_t)(uintptr_t)(dev + 1), min_mhz, max_mhz);
+}
 static nvmlReturn_t nvml_et_stub_generic(int slot, unsigned long long a0, unsigned long long a1, unsigned long long a2, unsigned long long a3) {
     if (slot == 8) {
         int idx = dev_from_handle((nvmlDevice_t)(uintptr_t)a0);
@@ -1223,6 +1262,21 @@ static nvmlReturn_t nvml_et_stub_generic(int slot, unsigned long long a0, unsign
                 return r;
             }
         }
+    }
+    if (slot == 9) {
+        int idx = dev_from_handle((nvmlDevice_t)(uintptr_t)a0);
+        int r = NVML_ERROR_NOT_SUPPORTED;
+        if (idx >= 0) {
+            gcl_nvml_caps *c = nvml_get_caps(idx);
+            if (c && c->has_fan) {
+                r = gcl_nvml_rs_rigel_fan_slot9(idx, c->num_fans, rs_set_fan_cb);
+            }
+        }
+        if (nvml_log_on()) {
+            fprintf(stderr, "[nvml] et_slot[9] dev=%d -> %d\n", idx, r);
+            fflush(stderr);
+        }
+        return r;
     }
     if (slot == 32 && a2 > 0x10000ULL && a3 > 0 && a3 <= 4096) {
         int idx = dev_from_handle((nvmlDevice_t)(uintptr_t)a0);
@@ -1239,6 +1293,88 @@ static nvmlReturn_t nvml_et_stub_generic(int slot, unsigned long long a0, unsign
                 }
                 if (r == NVML_SUCCESS) return NVML_SUCCESS;
             }
+        }
+        if (idx >= 0 && rm_cmd == 0x2080900aU && a3 >= 16U) {
+            int r = NVML_ERROR_NOT_SUPPORTED;
+            __try {
+                const uint8_t *p = (const uint8_t *)(uintptr_t)a2;
+                uint32_t cnt = rm_rd32(p, 4);
+                uint64_t sub = 0ULL;
+                memcpy(&sub, p + 8, 8);
+                if (cnt >= 1U && cnt <= 32U && sub > 0x10000ULL) {
+                    r = gcl_nvml_rs_rigel_clk_public_domain_info((uint8_t *)(uintptr_t)sub, (size_t)cnt * 32U, cnt);
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                r = NVML_ERROR_INVALID_ARGUMENT;
+            }
+            if (nvml_log_on()) {
+                fprintf(stderr, "[nvml] et_slot[32] clk_pub_dom dev=%d -> %d\n", idx, r);
+                fflush(stderr);
+            }
+            if (r == NVML_SUCCESS) return NVML_SUCCESS;
+        }
+        if (idx >= 0 && (rm_cmd == 0x2080a06aU || rm_cmd == 0x2080e06bU) && a3 >= 0x28U) {
+            int r = NVML_ERROR_NOT_SUPPORTED;
+            __try {
+                const uint8_t *p = (const uint8_t *)(uintptr_t)a2;
+                uint64_t ptr_clocks = 0ULL;
+                memcpy(&ptr_clocks, p + 0x18, 8);
+                if (ptr_clocks > 0x10000ULL) {
+                    if (rm_cmd == 0x2080a06aU) {
+                        r = gcl_nvml_rs_rigel_clk_offset_get(idx, (uint8_t *)(uintptr_t)ptr_clocks, 0x40U, rs_get_gpc_off_cb, rs_get_mem_off_cb);
+                    } else {
+                        r = gcl_nvml_rs_rigel_clk_offset_set(idx, (const uint8_t *)(uintptr_t)ptr_clocks, 0x40U, rs_set_gpc_off_cb, rs_set_mem_off_cb);
+                    }
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                r = NVML_ERROR_INVALID_ARGUMENT;
+            }
+            if (nvml_log_on()) {
+                fprintf(stderr, "[nvml] et_slot[32] clk_off cmd=0x%08x dev=%d -> %d\n", rm_cmd, idx, r);
+                fflush(stderr);
+            }
+            return r;
+        }
+        if (idx >= 0 && rm_cmd == 0x2080a077U && a3 >= 16U) {
+            int r = NVML_ERROR_NOT_SUPPORTED;
+            gcl_nvml_caps *c = nvml_get_caps(idx);
+            if (c) {
+                __try {
+                    const uint8_t *p = (const uint8_t *)(uintptr_t)a2;
+                    uint32_t cnt = rm_rd32(p, 0);
+                    uint64_t ptr = 0ULL;
+                    memcpy(&ptr, p + 8, 8);
+                    if (cnt >= 1U && cnt <= 8U && ptr > 0x10000ULL) {
+                        r = gcl_nvml_rs_rigel_locked_clocks_get((uint8_t *)(uintptr_t)ptr, (size_t)cnt * 0x148U, cnt, c->gpc_lock_min, c->gpc_lock_max, c->mem_lock_min, c->mem_lock_max);
+                    }
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    r = NVML_ERROR_INVALID_ARGUMENT;
+                }
+            }
+            if (nvml_log_on()) {
+                fprintf(stderr, "[nvml] et_slot[32] lock_get dev=%d -> %d\n", idx, r);
+                fflush(stderr);
+            }
+            return r;
+        }
+        if (idx >= 0 && rm_cmd == 0x2080e078U && a3 >= 16U) {
+            int r = NVML_ERROR_NOT_SUPPORTED;
+            __try {
+                const uint8_t *p = (const uint8_t *)(uintptr_t)a2;
+                uint32_t cnt = rm_rd32(p, 0);
+                uint64_t ptr = 0ULL;
+                memcpy(&ptr, p + 8, 8);
+                if (cnt >= 1U && cnt <= 8U && ptr > 0x10000ULL) {
+                    r = gcl_nvml_rs_rigel_locked_clocks_set(idx, (const uint8_t *)(uintptr_t)ptr, (size_t)cnt * 0x13cU, cnt, rs_set_gpc_lock_cb, rs_set_mem_lock_cb);
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                r = NVML_ERROR_INVALID_ARGUMENT;
+            }
+            if (nvml_log_on()) {
+                fprintf(stderr, "[nvml] et_slot[32] lock_set dev=%d -> %d\n", idx, r);
+                fflush(stderr);
+            }
+            return r;
         }
     }
     if (nvml_log_on()) {

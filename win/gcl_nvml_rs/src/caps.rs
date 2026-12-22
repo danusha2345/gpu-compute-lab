@@ -108,13 +108,16 @@ pub fn decode_pwr_mon_info(buf: &[u8]) -> Option<u32> {
     if pm != 0 { Some(pm) } else { None }
 }
 
-/// Two-pass dynamic discovery of power policy min/default/max mW from `RM_CMD_PWR_POL_INFO`.
+/// Multi-pass dynamic discovery of power policy min/default/max mW from `RM_CMD_PWR_POL_INFO`.
+/// Handles both default PL (exact `b == active_mw`) and lowered/raised PL (range containment,
+/// preferring the widest `max_mw` board TGP policy over narrower sub-rails).
 pub fn decode_pwr_pol_limits(saved: &[u8], active_mw: u32) -> (u32, u32, u32) {
     let mut mn = 0u32;
     let mut df = 0u32;
     let mut mx = 0u32;
 
     if active_mw > 0 {
+        // Pass 1: exact default match with tag == 0x30
         let mut off = 0x30usize;
         while off + 12 <= saved.len() {
             if let (Some(a), Some(b), Some(d), Some(tag)) = (
@@ -136,6 +139,33 @@ pub fn decode_pwr_pol_limits(saved: &[u8], active_mw: u32) -> (u32, u32, u32) {
             }
             off += 4;
         }
+        // Pass 2: range match with tag == 0x30, selecting the largest max_mw (d)
+        if mx == 0 {
+            let mut off = 0x30usize;
+            while off + 12 <= saved.len() {
+                if let (Some(a), Some(b), Some(d), Some(tag)) = (
+                    rd32(saved, off),
+                    rd32(saved, off + 4),
+                    rd32(saved, off + 8),
+                    rd32(saved, off - 8),
+                ) && tag == 0x30
+                    && a >= 1000
+                    && a < d
+                    && a <= b
+                    && b <= d
+                    && d <= 2_000_000
+                    && active_mw >= a
+                    && active_mw <= d
+                    && d > mx
+                {
+                    mn = a;
+                    df = b;
+                    mx = d;
+                }
+                off += 4;
+            }
+        }
+        // Pass 3: exact default match without tag
         if mx == 0 {
             let mut off = 0x30usize;
             while off + 12 <= saved.len() {
@@ -153,6 +183,30 @@ pub fn decode_pwr_pol_limits(saved: &[u8], active_mw: u32) -> (u32, u32, u32) {
                     df = b;
                     mx = d;
                     break;
+                }
+                off += 4;
+            }
+        }
+        // Pass 4: range match without tag, selecting the largest max_mw (d)
+        if mx == 0 {
+            let mut off = 0x30usize;
+            while off + 12 <= saved.len() {
+                if let (Some(a), Some(b), Some(d)) = (
+                    rd32(saved, off),
+                    rd32(saved, off + 4),
+                    rd32(saved, off + 8),
+                ) && a >= 10_000
+                    && a < d
+                    && a <= b
+                    && b <= d
+                    && d <= 1_000_000
+                    && active_mw >= a
+                    && active_mw <= d
+                    && d > mx
+                {
+                    mn = a;
+                    df = b;
+                    mx = d;
                 }
                 off += 4;
             }
@@ -515,22 +569,33 @@ mod tests {
 
     #[test]
     fn pwr_pol_limits_two_pass() {
-        let mut saved = [0u8; 0x80];
-        // Pass 2 candidate earlier at 0x34 (no 0x30 tag)
+        let mut saved = [0u8; 0x90];
+        // Pass 3/4 candidate earlier at 0x34 (no 0x30 tag)
         wr32(&mut saved, 0x34, 150_000);
         wr32(&mut saved, 0x38, 350_000);
         wr32(&mut saved, 0x3c, 360_000);
-        // Pass 1 exact candidate at 0x50 with tag 0x30 at 0x48
+        // Pass 1/2 exact candidate at 0x50 with tag 0x30 at 0x48
         wr32(&mut saved, 0x48, 0x30);
         wr32(&mut saved, 0x50, 100_000);
         wr32(&mut saved, 0x54, 350_000);
         wr32(&mut saved, 0x58, 375_000);
+        // Exact default match
         assert_eq!(decode_pwr_pol_limits(&saved, 350_000), (100_000, 350_000, 375_000));
-        // Without tag -> falls back to pass 2
+        // Lowered active PL -> still resolves static VBIOS TGP bounds
+        assert_eq!(decode_pwr_pol_limits(&saved, 300_000), (100_000, 350_000, 375_000));
+        // Smaller tag=0x30 sub-rail alongside main TGP -> picks largest max_mw
+        wr32(&mut saved, 0x68, 0x30);
+        wr32(&mut saved, 0x70, 50_000);
+        wr32(&mut saved, 0x74, 150_000);
+        wr32(&mut saved, 0x78, 150_000);
+        assert_eq!(decode_pwr_pol_limits(&saved, 120_000), (100_000, 350_000, 375_000));
+        // Without tag -> falls back to pass 3 (exact: first match 0x34) and pass 4 (range: largest max_mw 0x50)
         wr32(&mut saved, 0x48, 0);
+        wr32(&mut saved, 0x68, 0);
         assert_eq!(decode_pwr_pol_limits(&saved, 350_000), (150_000, 350_000, 360_000));
-        // Active mW missing -> defaults to active_mw
-        assert_eq!(decode_pwr_pol_limits(&saved, 250_000), (250_000, 250_000, 250_000));
+        assert_eq!(decode_pwr_pol_limits(&saved, 300_000), (100_000, 350_000, 375_000));
+        // Out of range (no entry contains 40_000) -> defaults to active_mw
+        assert_eq!(decode_pwr_pol_limits(&saved, 40_000), (40_000, 40_000, 40_000));
     }
 
     #[test]

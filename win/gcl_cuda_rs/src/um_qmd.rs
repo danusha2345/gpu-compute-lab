@@ -204,6 +204,125 @@ pub const fn peer_chunk(remaining: usize, stride: usize, pinned: bool, max_chunk
     }
 }
 
+/// ABI mirror of `gcl_uva_pin` in `win/gcl_kmdf/gcl_nvcuda.c` (40 bytes on x64).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GclUvaPin {
+    pub host: u64,
+    pub len: u64,
+    pub gpu_va: u64,
+    pub dev: i32,
+    pub used: i32,
+    pub flags: u32,
+    pub _pad: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<GclUvaPin>() == 40);
+};
+
+#[inline]
+fn try_map_uva_slot(
+    params: &mut [u8],
+    off: usize,
+    pins: &[GclUvaPin],
+    dev: i32,
+    host_lo: u64,
+    host_hi: u64,
+) -> i32 {
+    let Some(slot) = params.get_mut(off..off + 8) else {
+        return 0;
+    };
+    let mut b = [0u8; 8];
+    b.copy_from_slice(slot);
+    let raw = u64::from_le_bytes(b);
+    if raw < host_lo || raw >= host_hi {
+        return 0;
+    }
+    // Never double-translate a pointer that is already a GPU VA on this device.
+    for pin in pins {
+        if pin.used != 0
+            && pin.dev == dev
+            && raw >= pin.gpu_va
+            && raw.wrapping_sub(pin.gpu_va) < pin.len
+        {
+            return 0;
+        }
+    }
+    // Pass 1: same-device registered host mapping (`cuMemAllocHost` / `cuMemHostRegister`).
+    for pin in pins {
+        if pin.used != 0
+            && pin.dev == dev
+            && raw >= pin.host
+            && raw.wrapping_sub(pin.host) < pin.len
+        {
+            let mapped = pin.gpu_va.wrapping_add(raw.wrapping_sub(pin.host));
+            slot.copy_from_slice(&mapped.to_le_bytes());
+            return 1;
+        }
+    }
+    // Pass 2: cross-device portable mapping (`CU_MEMHOSTREGISTER_PORTABLE = 1`).
+    for pin in pins {
+        if pin.used != 0
+            && pin.dev != dev
+            && (pin.flags & 1) != 0
+            && raw >= pin.host
+            && raw.wrapping_sub(pin.host) < pin.len
+        {
+            return -1;
+        }
+    }
+    0
+}
+
+/// Automatically translates 8-byte kernel parameters holding pinned host VAs
+/// (`cuMemAllocHost` / `cuMemHostRegister`) into their per-device GPU VAs.
+/// Returns the number of translated slots, or `-1` if a cross-device portable
+/// host pointer needs lazy mapping on `dev`.
+pub fn translate_uva_host_params(
+    params: &mut [u8],
+    kparams: &[crate::elf_info::GclKernelParam],
+    pins: &[GclUvaPin],
+    dev: i32,
+    host_lo: u64,
+    host_hi: u64,
+) -> i32 {
+    if pins.is_empty() || host_lo >= host_hi || params.len() < 8 {
+        return 0;
+    }
+    let mut translated = 0i32;
+    if !kparams.is_empty() {
+        for kp in kparams {
+            if kp.sz != 8 {
+                continue;
+            }
+            let off = kp.off as usize;
+            let Some(end) = off.checked_add(8) else {
+                continue;
+            };
+            if end > params.len() {
+                continue;
+            }
+            let r = try_map_uva_slot(params, off, pins, dev, host_lo, host_hi);
+            if r < 0 {
+                return -1;
+            }
+            translated = translated.saturating_add(r);
+        }
+    } else {
+        let mut off = 0usize;
+        while off + 8 <= params.len() {
+            let r = try_map_uva_slot(params, off, pins, dev, host_lo, host_hi);
+            if r < 0 {
+                return -1;
+            }
+            translated = translated.saturating_add(r);
+            off += 8;
+        }
+    }
+    translated
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,5 +409,79 @@ mod tests {
         assert_eq!(peer_chunk(1024 * 1024 + 4096, 1024 * 1024, true, max_c), 1024 * 1024 + 4096);
         assert_eq!(peer_chunk(1024 * 1024 + 4097, 1024 * 1024, true, max_c), 1024 * 1024);
         assert_eq!(peer_chunk(1024 * 1024 + 100, 1024 * 1024, false, max_c), 1024 * 1024);
+    }
+
+    #[test]
+    fn translate_uva_host_params_semantics() {
+        use crate::elf_info::GclKernelParam;
+        let pins = [
+            // Same-device flags=0 pin (cuMemAllocHost)
+            GclUvaPin {
+                host: 0x0080_08EC_C000,
+                len: 4096,
+                gpu_va: 0x0080_8021_0000,
+                dev: 0,
+                used: 1,
+                flags: 0,
+                _pad: 0,
+            },
+            // Other-device non-portable pin (must NOT match dev=0)
+            GclUvaPin {
+                host: 0x0080_0900_0000,
+                len: 4096,
+                gpu_va: 0x0080_9000_0000,
+                dev: 1,
+                used: 1,
+                flags: 0,
+                _pad: 0,
+            },
+            // Other-device portable pin (returns -1 signal)
+            GclUvaPin {
+                host: 0x0080_0A00_0000,
+                len: 4096,
+                gpu_va: 0x0080_A000_0000,
+                dev: 1,
+                used: 1,
+                flags: 1,
+                _pad: 0,
+            },
+        ];
+        let lo = 0x0080_08EC_C000u64;
+        let hi = 0x0080_0A00_1000u64;
+        let kps = [
+            GclKernelParam { ord: 0, off: 0, sz: 8 },
+            GclKernelParam { ord: 1, off: 8, sz: 4 },
+            GclKernelParam { ord: 2, off: 16, sz: 8 },
+            GclKernelParam { ord: 3, off: 24, sz: 8 },
+        ];
+
+        // 1. Same-dev with +0x40 offset translates; 4-byte scalar & other-dev non-portable untouched.
+        let mut p = [0u8; 32];
+        p[0..8].copy_from_slice(&0x0080_08EC_C040u64.to_le_bytes());
+        p[8..12].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        p[16..24].copy_from_slice(&0x0080_0900_0010u64.to_le_bytes());
+        p[24..32].copy_from_slice(&0x0000_0019_0000_0000u64.to_le_bytes());
+        assert_eq!(translate_uva_host_params(&mut p, &kps, &pins, 0, lo, hi), 1);
+        assert_eq!(u64::from_le_bytes(p[0..8].try_into().unwrap()), 0x0080_8021_0040);
+        assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 0x1234_5678);
+        assert_eq!(u64::from_le_bytes(p[16..24].try_into().unwrap()), 0x0080_0900_0010);
+        assert_eq!(u64::from_le_bytes(p[24..32].try_into().unwrap()), 0x0000_0019_0000_0000);
+
+        // 2. Re-running on already-translated GPU VA is a no-op (never double-translates).
+        assert_eq!(translate_uva_host_params(&mut p, &kps, &pins, 0, 0, u64::MAX), 0);
+        assert_eq!(u64::from_le_bytes(p[0..8].try_into().unwrap()), 0x0080_8021_0040);
+
+        // 3. Fast reject when outside [lo, hi).
+        assert_eq!(translate_uva_host_params(&mut p, &kps, &pins, 0, 0x1000, 0x2000), 0);
+
+        // 4. Cross-device portable pin returns -1.
+        p[0..8].copy_from_slice(&0x0080_0A00_0020u64.to_le_bytes());
+        assert_eq!(translate_uva_host_params(&mut p, &kps, &pins, 0, lo, hi), -1);
+
+        // 5. Fallback scan when kparams is empty (extra-only launch).
+        let mut p_extra = [0u8; 16];
+        p_extra[8..16].copy_from_slice(&0x0080_08EC_C008u64.to_le_bytes());
+        assert_eq!(translate_uva_host_params(&mut p_extra, &[], &pins, 0, lo, hi), 1);
+        assert_eq!(u64::from_le_bytes(p_extra[8..16].try_into().unwrap()), 0x0080_8021_0008);
     }
 }

@@ -223,3 +223,78 @@ pub unsafe extern "C" fn gcl_h264_decode_slice(
         pps_init_qp,
     )
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_h264_find_next_nal(
+    buf: *const u8,
+    len: usize,
+    start: usize,
+    out_sc_pos: *mut usize,
+    out_nal_start: *mut usize,
+    out_next_pos: *mut usize,
+    out_nal_type: *mut u8,
+) -> i32 {
+    if buf.is_null()
+        || out_sc_pos.is_null()
+        || out_nal_start.is_null()
+        || out_next_pos.is_null()
+        || out_nal_type.is_null()
+    {
+        return 0;
+    }
+    let slice = unsafe { slice::from_raw_parts(buf, len) };
+    match crate::nal::find_next_nal(slice, start) {
+        Some((sc, ns, nx, nt)) => {
+            unsafe {
+                *out_sc_pos = sc;
+                *out_nal_start = ns;
+                *out_next_pos = nx;
+                *out_nal_type = nt;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_h264_is_row_sps(nal_bytes: *const u8, len: usize) -> i32 {
+    if nal_bytes.is_null() {
+        return 0;
+    }
+    let slice = unsafe { slice::from_raw_parts(nal_bytes, len) };
+    i32::from(crate::nal::is_row_sps(slice))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_h264_parse_pps_info(
+    nal_bytes: *const u8,
+    len: usize,
+    out_cabac: *mut i32,
+    out_row_pps: *mut i32,
+) -> i32 {
+    if nal_bytes.is_null() || out_cabac.is_null() || out_row_pps.is_null() {
+        return -1;
+    }
+    let slice = unsafe { slice::from_raw_parts(nal_bytes, len) };
+    let (cabac, row_pps) = crate::nal::parse_pps_info(slice);
+    unsafe {
+        *out_cabac = i32::from(cabac);
+        *out_row_pps = i32::from(row_pps);
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_h264_check_row_slice_hdr(
+    ebsp: *const u8,
+    len: usize,
+    nal_hdr: u8,
+    expected_first_mb: u32,
+) -> i32 {
+    if ebsp.is_null() {
+        return 0;
+    }
+    let slice = unsafe { slice::from_raw_parts(ebsp, len) };
+    i32::from(crate::nal::check_row_slice_hdr(slice, nal_hdr, expected_first_mb))
+}

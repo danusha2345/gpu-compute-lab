@@ -337,16 +337,7 @@ static int gcl_row_frame(const gcl_parser_t *ps, const uint8_t *buf, uint32_t en
         if (limit>end || pos>=limit || limit-pos<6) return 0;
         pos += buf[pos+2]==1 ? 3 : 4;
         uint8_t hdr=buf[pos++];
-        if (hdr!=0x65 && hdr!=0x41) return 0;
-        uint8_t rbsp[16];
-        size_t n=limit-pos;
-        if (n>sizeof(rbsp)) n=sizeof(rbsp);
-        n=gcl_h264_ebsp_to_rbsp(buf+pos,n,rbsp);
-        gcl_br_t br;
-        gcl_br_init(&br,rbsp,n);
-        if (gcl_br_ue(&br)!=r*(uint32_t)ps->mb_w) return 0;
-        uint32_t type=gcl_br_ue(&br);
-        if ((hdr==0x65 ? (type!=2 && type!=7) : (type!=0 && type!=5)) || gcl_br_ue(&br)!=0) return 0;
+        if (!gcl_h264_check_row_slice_hdr(buf+pos, limit-pos, hdr, r*(uint32_t)ps->mb_w)) return 0;
     }
     return 1;
 }
@@ -434,19 +425,9 @@ __declspec(dllexport) CUresult CUDAAPI cuvidParseVideoData(void *obj, GCL_CUVIDS
 
     size_t i = 0;
     int cur_is_intra = 1;
-    while (i + 4 <= len) {
-        size_t sc_len = 0;
-        if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1) sc_len = 3;
-        else if (i + 4 < len && buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 0 && buf[i + 3] == 1) sc_len = 4;
-        if (!sc_len) { i++; continue; }
-        size_t nal_start = i + sc_len;
-        size_t next = nal_start + 1;
-        while (next + 3 <= len) {
-            if (buf[next] == 0 && buf[next + 1] == 0 && (buf[next + 2] == 1 || (next + 3 < len && buf[next + 2] == 0 && buf[next + 3] == 1))) break;
-            next++;
-        }
-        if (next + 3 > len) next = len;
-        uint8_t nal_type = buf[nal_start] & 0x1F;
+    size_t nal_start = 0, next = 0;
+    uint8_t nal_type = 0;
+    while (gcl_h264_find_next_nal(buf, len, i, &i, &nal_start, &next, &nal_type)) {
         if (nal_type == 7 || nal_type == 8) {
             if (n_slices > 0) {
                 if (n_slices && parser_flush_frame(ps, buf, (uint32_t)i, slice_offs, n_slices, cur_is_intra, pkt->timestamp) != CUDA_SUCCESS) { free(slice_offs); return CUDA_ERROR_INVALID_VALUE; }
@@ -457,11 +438,7 @@ __declspec(dllexport) CUresult CUDAAPI cuvidParseVideoData(void *obj, GCL_CUVIDS
             if (nal_type == 7) {
                 ps->headers_size=0;
                 ps->row_sps=ps->row_pps=ps->cabac=ps->route=0;
-                /* Baseline, constraints, level 5.1, SPS id and POC mode
-                 * shared by the legacy and timed GCL bitstreams. */
-                static const uint8_t prefix[]={0x67,0x42,0xc0,0x33,0xda};
-                ps->row_sps=next-nal_start>=sizeof(prefix) &&
-                    !memcmp(buf+nal_start,prefix,sizeof(prefix));
+                ps->row_sps=gcl_h264_is_row_sps(buf+nal_start, next-nal_start);
             }
             if (n > 65536U - ps->headers_size) {free(slice_offs); return CUDA_ERROR_INVALID_VALUE;}
             uint8_t *tmp = (uint8_t *)realloc(ps->headers, ps->headers_size + n);
@@ -470,15 +447,10 @@ __declspec(dllexport) CUresult CUDAAPI cuvidParseVideoData(void *obj, GCL_CUVIDS
             memcpy(tmp + ps->headers_size, buf+i, n);
             ps->headers_size += n;
             if (nal_type == 8) {
-                uint8_t rbsp[64];
-                size_t size = next - nal_start - 1;
-                size_t rd = gcl_h264_ebsp_to_rbsp(buf+nal_start+1, size < sizeof(rbsp) ? size : sizeof(rbsp), rbsp);
-                gcl_br_t br;
-                gcl_br_init(&br, rbsp, rd);
-                (void)gcl_br_ue(&br); (void)gcl_br_ue(&br);
-                ps->cabac = gcl_br_get1(&br) != 0;
-                static const uint8_t pps[]={0x68,0xce,0x3e,0x80};
-                ps->row_pps=next-nal_start==sizeof(pps) && !memcmp(buf+nal_start,pps,sizeof(pps));
+                int cabac = 0, row_pps = 0;
+                gcl_h264_parse_pps_info(buf+nal_start, next-nal_start, &cabac, &row_pps);
+                ps->cabac = cabac;
+                ps->row_pps = row_pps;
                 ps->route=0;
                 i = next;
                 continue;

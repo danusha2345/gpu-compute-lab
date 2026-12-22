@@ -4,6 +4,7 @@ pub mod bitstream;
 pub mod cavlc;
 pub mod ffi;
 pub mod h264;
+pub mod nal;
 pub mod tables;
 
 #[cfg(not(any(test, feature = "std")))]

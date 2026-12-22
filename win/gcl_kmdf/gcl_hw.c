@@ -2536,10 +2536,11 @@ static VOID GclReturnSpanCoalesced(
     }
 }
 
-static NTSTATUS GclHwUnmapBigVram(
+static NTSTATUS GclHwUnmapBigVramEx(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG GpuVa,
-    _In_ ULONG PageCount)
+    _In_ ULONG PageCount,
+    _In_ BOOLEAN Force)
 {
     ULONGLONG startPage, endPage, firstPtAbs, lastPtAbs, ptAbs;
     ULONG i;
@@ -2551,7 +2552,7 @@ static NTSTATUS GclHwUnmapBigVram(
     endPage = startPage + PageCount;
 
     wst = GclHwWaitPending(Hw);
-    if (!NT_SUCCESS(wst)) return wst;
+    if (!NT_SUCCESS(wst) && !Force) return wst;
 
     /* Split any partially covered 2 MiB PDE0 leaves at PASSIVE_LEVEL before acquiring SubmitLock. */
     firstPtAbs = startPage / 512ULL;
@@ -2564,7 +2565,7 @@ static NTSTATUS GclHwUnmapBigVram(
             ULONG p0 = (ULONG)(ptAbs % 256ULL);
             if (p1 < GCL_BIG_PDE1_COUNT) {
                 NTSTATUS sst = GclSplitBigLeafPt(Hw, p1, p0);
-                if (!NT_SUCCESS(sst)) return sst;
+                if (!NT_SUCCESS(sst) && !Force) return sst;
             }
         }
     }
@@ -2607,12 +2608,28 @@ static NTSTATUS GclHwUnmapBigVram(
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS GclHwUnmapBigVram(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG GpuVa,
+    _In_ ULONG PageCount)
+{
+    return GclHwUnmapBigVramEx(Hw, GpuVa, PageCount, FALSE);
+}
+
 NTSTATUS GclHwUnmapBigSys(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG GpuVa,
     _In_ ULONG PageCount)
 {
-    return GclHwUnmapBigVram(Hw, GpuVa, PageCount);
+    return GclHwUnmapBigVramEx(Hw, GpuVa, PageCount, FALSE);
+}
+
+NTSTATUS GclHwForceUnmapBigSys(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG GpuVa,
+    _In_ ULONG PageCount)
+{
+    return GclHwUnmapBigVramEx(Hw, GpuVa, PageCount, TRUE);
 }
 
 NTSTATUS GclHwAllocVram(

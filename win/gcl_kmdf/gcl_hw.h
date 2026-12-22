@@ -464,6 +464,10 @@ NTSTATUS GclHwUnmapBigSys(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG GpuVa,
     _In_ ULONG PageCount);
+NTSTATUS GclHwForceUnmapBigSys(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG GpuVa,
+    _In_ ULONG PageCount);
 VOID GclHwPublishUmState(_Inout_ GCL_HW_CTX *Hw);
 ULONGLONG GclHwQueryFreeVram(_Inout_ GCL_HW_CTX *Hw);
 NTSTATUS GclHwCopyD2D(

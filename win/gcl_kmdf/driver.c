@@ -130,6 +130,7 @@ typedef struct _GCL6_DEV_EXT {
     ULONGLONG XferPa;
     BOOLEAN XferIsPool;
     PMDL PinMdl;
+    WDFFILEOBJECT PinOwner;
     ULONGLONG PinUaddr;
     ULONGLONG PinLen;
     UCHAR Cb3[GCL_CB3_MAX_BYTES];
@@ -306,14 +307,18 @@ static PVOID Gcl6MapRegion(_In_ PVOID Kva, _In_ SIZE_T Bytes, _In_ MEMORY_CACHIN
     return uva;
 }
 
-static VOID Gcl6FreeUvaPin(_Inout_ GCL6_DEV_EXT *ext, _In_ ULONG idx)
+static VOID Gcl6FreeUvaPin(_Inout_ GCL6_DEV_EXT *ext, _In_ ULONG idx, _In_ BOOLEAN ForceUnlock)
 {
     ULONG m;
     GCL6_UVA_PIN *p = &ext->UvaPins[idx];
     if (!p->Used) return;
     if (p->GpuVaBase && p->PageCount) {
-        NTSTATUS ust = GclHwUnmapBigSys(&ext->Hw, p->GpuVaBase, (ULONG)p->PageCount);
-        if (!NT_SUCCESS(ust)) return;
+        if (ForceUnlock) {
+            GclHwForceUnmapBigSys(&ext->Hw, p->GpuVaBase, (ULONG)p->PageCount);
+        } else {
+            NTSTATUS ust = GclHwUnmapBigSys(&ext->Hw, p->GpuVaBase, (ULONG)p->PageCount);
+            if (!NT_SUCCESS(ust)) return;
+        }
     }
     for (m = 0; m < p->MdlCount; m++) {
         if (p->Mdls[m]) {
@@ -347,6 +352,41 @@ VOID Gcl6EvtFileCleanup(_In_ WDFFILEOBJECT FileObject)
     NTSTATUS wst;
     /* File cleanup runs at PASSIVE_LEVEL. */
     if (!Gcl6EnterDevice(ext)) return;
+    {
+        BOOLEAN ownsCompute = FALSE;
+        if ((ext->UmMapped && ext->UmOwner == FileObject) || (ext->PinMdl && ext->PinOwner == FileObject)) {
+            ownsCompute = TRUE;
+        }
+        if (!ownsCompute) {
+            for (i = 0; i < GCL6_MAX_UVA_PINS; i++) {
+                if (ext->UvaPins[i].Used && ext->UvaPins[i].Owner == FileObject) { ownsCompute = TRUE; break; }
+            }
+        }
+        if (!ownsCompute) {
+            for (i = 0; i < GCL6_MAX_BUFS; i++) {
+                if (ext->Bufs[i].Used && ext->Bufs[i].Owner == FileObject) { ownsCompute = TRUE; break; }
+            }
+        }
+        if (!ownsCompute) {
+            for (i = 0; i < GCL6_MAX_VMM_PHYS; i++) {
+                if (ext->VmmPhys[i].Used && ext->VmmPhys[i].Owner == FileObject) { ownsCompute = TRUE; break; }
+            }
+        }
+        if (!ownsCompute) {
+            for (i = 0; i < GCL_MAX_GRAPHS; i++) {
+                if (ext->GraphOwners[i] == FileObject) { ownsCompute = TRUE; break; }
+            }
+        }
+        if (!ownsCompute) {
+            for (i = 0; i < GCL6_MAX_PROGS; i++) {
+                if (ext->Progs[i].Used && ext->Progs[i].Owner == FileObject) { ownsCompute = TRUE; break; }
+            }
+        }
+        if (!ownsCompute) {
+            InterlockedExchange(&ext->FastActive, 0);
+            return;
+        }
+    }
     wst = GclHwWaitPending(&ext->Hw);
     if (!NT_SUCCESS(wst)) {
         ULONG prevGrTag = ext->Hw.PendingTag;
@@ -374,12 +414,23 @@ VOID Gcl6EvtFileCleanup(_In_ WDFFILEOBJECT FileObject)
     }
     for (i = 0; i < GCL6_MAX_UVA_PINS; i++) {
         if (ext->UvaPins[i].Used && ext->UvaPins[i].Owner == FileObject) {
-            if (dmaQuiesced) {
-                Gcl6FreeUvaPin(ext, i);
-            } else {
-                /* Quarantine active pin rather than calling MmUnlockPages on live DMA. */
-                ext->UvaPins[i].Owner = NULL;
-            }
+            Gcl6FreeUvaPin(ext, i, !dmaQuiesced);
+        }
+    }
+    {
+        PMDL pinMdl = NULL;
+        WdfSpinLockAcquire(ext->HwLock);
+        if (ext->PinMdl && ext->PinOwner == FileObject) {
+            pinMdl = ext->PinMdl;
+            ext->PinMdl = NULL;
+            ext->PinOwner = NULL;
+            ext->PinUaddr = 0;
+            ext->PinLen = 0;
+        }
+        WdfSpinLockRelease(ext->HwLock);
+        if (pinMdl) {
+            MmUnlockPages(pinMdl);
+            IoFreeMdl(pinMdl);
         }
     }
     for (i = 0; i < GCL6_MAX_BUFS; i++) {
@@ -521,6 +572,7 @@ static VOID Gcl6UnpinUserLocked(_Inout_ GCL6_DEV_EXT *ext)
         IoFreeMdl(ext->PinMdl);
         ext->PinMdl = NULL;
     }
+    ext->PinOwner = NULL;
     ext->PinUaddr = 0;
     ext->PinLen = 0;
 }
@@ -821,6 +873,13 @@ VOID Gcl6EvtIoDeviceControl(
         WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_BUSY, 0);
         return;
     }
+    PEPROCESS reqProc = IoGetRequestorProcess(WdfRequestWdmGetIrp(Request));
+    BOOLEAN attached = FALSE;
+    KAPC_STATE apcState;
+    if (reqProc && reqProc != PsGetCurrentProcess() && KeGetCurrentIrql() < DISPATCH_LEVEL) {
+        KeStackAttachProcess(reqProc, &apcState);
+        attached = TRUE;
+    }
 
     if (IoControlCode == IOCTL_GCL6_MAP_DOORBELL && OutputBufferLength >= sizeof(GCL6_UM_DOORBELL)) {
         GCL6_UM_DOORBELL *um = NULL;
@@ -909,8 +968,10 @@ VOID Gcl6EvtIoDeviceControl(
                 status = STATUS_INSUFFICIENT_RESOURCES;
             }
         } else if (NT_SUCCESS(status)) {
-            status = STATUS_DEVICE_NOT_READY;
+            status = (ext->UmMapped && ext->UmOwner != NULL && ext->UmOwner != WdfRequestGetFileObject(Request))
+                ? STATUS_DEVICE_BUSY : STATUS_DEVICE_NOT_READY;
         }
+        if (attached) KeUnstackDetachProcess(&apcState);
         InterlockedExchange(&ext->FastActive, 0);
         WdfRequestCompleteWithInformation(Request, status, info);
         return;
@@ -1575,6 +1636,7 @@ VOID Gcl6EvtIoDeviceControl(
                                     WdfSpinLockAcquire(ext->HwLock);
                                     Gcl6UnpinUserLocked(ext);
                                     ext->PinMdl = mdl;
+                                    ext->PinOwner = WdfRequestGetFileObject(Request);
                                     ext->PinUaddr = uaddr;
                                     ext->PinLen = len;
                                     WdfSpinLockRelease(ext->HwLock);
@@ -1679,7 +1741,7 @@ VOID Gcl6EvtIoDeviceControl(
                             for (k = 0; k < GCL6_MAX_UVA_PINS; k++) {
                                 if (ext->UvaPins[k].Used && gpuVa >= ext->UvaPins[k].GpuVaBase &&
                                     gpuVa < ext->UvaPins[k].GpuVaBase + ext->UvaPins[k].PageCount * GCL_PG) {
-                                    Gcl6FreeUvaPin(ext, k);
+                                    Gcl6FreeUvaPin(ext, k, FALSE);
                                     break;
                                 }
                             }
@@ -2303,6 +2365,7 @@ VOID Gcl6EvtIoDeviceControl(
             }
         }
     }
+    if (attached) KeUnstackDetachProcess(&apcState);
     InterlockedExchange(&ext->FastActive, 0);
     WdfRequestCompleteWithInformation(Request, status, info);
 }

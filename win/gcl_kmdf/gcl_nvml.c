@@ -221,11 +221,16 @@ static gcl_nvml_caps *nvml_get_caps(int idx) {
     EnterCriticalSection(&g_rm_cs);
     if (!c->probed) {
         uint32_t nv = 0;
-        /* Ensure a CUDA primary context is active so GSP-RM is booted */
-        if (f_retain) { void *ctx = NULL; f_retain(&ctx, idx); }
-        /* 1. Thermal channels */
+        /* 1. Thermal channels (defer primary ctx retain so telemetry-only monitors avoid grabbing MAP_DOORBELL) */
         memset(g_rm_buf, 0, RM_SZ_THERM_CH_INFO);
-        if (rm_call_locked(idx, RM_CMD_THERM_CH_INFO, RM_SZ_THERM_CH_INFO, &nv) == 0) {
+        int therm_rc = rm_call_locked(idx, RM_CMD_THERM_CH_INFO, RM_SZ_THERM_CH_INFO, &nv);
+        if (therm_rc != 0 && f_retain) {
+            void *ctx = NULL;
+            f_retain(&ctx, idx);
+            memset(g_rm_buf, 0, RM_SZ_THERM_CH_INFO);
+            therm_rc = rm_call_locked(idx, RM_CMD_THERM_CH_INFO, RM_SZ_THERM_CH_INFO, &nv);
+        }
+        if (therm_rc == 0) {
             uint32_t mask = rm_rd32(g_rm_buf, 4);
             if (mask) {
                 c->has_therm = 1;

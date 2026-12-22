@@ -2024,6 +2024,7 @@ static volatile LONG64 g_gp_h2d_ms = 0;
 static volatile LONG64 g_gp_d2h_cnt = 0;
 static uint64_t find_uva_va(const void *p, size_t len, int dev);
 static void *find_uva_host_ptr(CUdeviceptr gpu_va);
+static uint64_t find_uva_any(const void *p, size_t len, int dev, void **out_host);
 static uint64_t g_watch_va = 0ULL;
 static int g_watch_init = 0;
 static inline void watch_va_init(void) {
@@ -2060,6 +2061,9 @@ DLLEXPORT CUresult cuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost, s
     uint64_t off = 0;
     gcl_drv_buf *b = find_buf_cur_first(dstDevice, &off);
     if (!b) return CUDA_ERROR_INVALID_VALUE;
+    void *real_src = (void *)srcHost;
+    uint64_t uva_in = find_uva_any(srcHost, ByteCount, b->dev, &real_src);
+    if (real_src != srcHost) srcHost = real_src;
     ensure_um_doorbell(b->dev);
     if (!g_in_w32_fb && (ByteCount == 4 || ByteCount == 8) && (((uint64_t)dstDevice & 3ULL) == 0ULL) &&
         g_devs[b->dev].um_ready && g_devs[b->dev].um.push_va != 0ULL && getenv("GCL6_ENABLE_W32")) {
@@ -2087,7 +2091,7 @@ DLLEXPORT CUresult cuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost, s
     g_devs[b->dev].um_dirty = 1;
     if (ByteCount >= 16 && (((off | ByteCount) & 15) == 0)) {
         gcl_drv_dev *dc = &g_devs[b->dev];
-        uint64_t uva = (((uintptr_t)srcHost) & 15) == 0 ? find_uva_va(srcHost, ByteCount, b->dev) : 0ULL;
+        uint64_t uva = ((((uintptr_t)srcHost) & 15) == 0 || (uva_in && (uva_in & 15) == 0)) ? uva_in : 0ULL;
         int ce2_live = (dc->um_ready && ((((volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x100))[19] & 1U) != 0U));
         if (!uva && ce2_live && ByteCount <= GCL_H2D_RING_BANK) gcl_h2d_ring_ensure(b->dev);
         int use_dev_cs = dc->dev_cs_init;
@@ -2285,12 +2289,16 @@ DLLEXPORT CUresult cuMemcpyDtoH_v2(void *dstHost, CUdeviceptr srcDevice, size_t 
     uint64_t off = 0;
     gcl_drv_buf *b = find_buf_cur_first(srcDevice, &off);
     if (!b) return CUDA_ERROR_INVALID_VALUE;
+    void *in_dst = dstHost;
+    void *real_dst = dstHost;
+    uint64_t uva_in = find_uva_any(dstHost, ByteCount, b->dev, &real_dst);
+    if (real_dst != dstHost) dstHost = real_dst;
     ensure_um_doorbell(b->dev);
     if (g_devs[b->dev].nbatch) flush_dev_batch(b->dev);
     if (g_devs[b->dev].d2d_q_cnt) flush_dev_d2d_q(b->dev);
     if (g_devs[b->dev].w32_cnt) flush_dev_w32_why(b->dev, 4);
-    if (ByteCount >= 16 && (((off | (uintptr_t)dstHost | ByteCount) & 15) == 0)) {
-        uint64_t uva = find_uva_va(dstHost, ByteCount, b->dev);
+    if (ByteCount >= 16 && (((off | (uintptr_t)dstHost | ByteCount) & 15) == 0 || (uva_in && ((off | uva_in | ByteCount) & 15) == 0))) {
+        uint64_t uva = uva_in;
         if (uva) {
             int d2h_dev_cs = g_devs[b->dev].dev_cs_init;
             if (d2h_dev_cs) EnterCriticalSection(&g_devs[b->dev].dev_cs); else if (g_cs_init) EnterCriticalSection(&g_um_cs);
@@ -2347,8 +2355,8 @@ DLLEXPORT CUresult cuMemcpyDtoH_v2(void *dstHost, CUdeviceptr srcDevice, size_t 
     if (ok && (dst == pad4k || aligned_tmp)) memcpy(dstHost, (uint8_t *)dst + lead, ByteCount);
     if (aligned_tmp) _aligned_free(aligned_tmp);
     if (!ok) {
-        fprintf(stderr, "[nvcuda] D2H FAIL va=0x%llx off=%llu len=%zu gle=%lu\n",
-                (unsigned long long)srcDevice, (unsigned long long)off, send, (unsigned long)GetLastError());
+        fprintf(stderr, "[nvcuda] D2H FAIL dst=%p in_dst=%p in_uva=0x%llx va=0x%llx off=%llu len=%zu gle=%lu\n",
+                dstHost, in_dst, (unsigned long long)uva_in, (unsigned long long)srcDevice, (unsigned long long)off, send, (unsigned long)GetLastError());
         fflush(stderr);
         return CUDA_ERROR_UNKNOWN;
     }
@@ -2871,6 +2879,11 @@ static CUresult gcl_wait_host_source(int dev,const void *ptr,size_t n) {
 DLLEXPORT CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr d, const void *s, size_t n, CUstream st) {
     watch_va_xfer("H2DA", (uint64_t)d, s, n);
     if (gcl_is_capturing(st)) return gcl_capture_push_h2d_snapshot((uint64_t)d, s, n, g_cur_dev, st);
+    if (n) {
+        void *real_s = (void *)s;
+        (void)find_uva_any(s, n, g_cur_dev, &real_s);
+        if (real_s != s) s = real_s;
+    }
     if (n && g_ndevs>0) {
         gcl_drv_buf *target=find_buf_cur_first(d,NULL);
         if (target) {
@@ -2905,7 +2918,7 @@ DLLEXPORT CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr d, const void *s, size_t n, 
         uint64_t off = 0;
         gcl_drv_buf *b = find_buf_cur_first(d, &off);
         if (b) {
-            uint64_t uva = find_uva_va(s, n, b->dev);
+            uint64_t uva = find_uva_any(s, n, b->dev, NULL);
             if (uva) {
                 /* Route large >= 64 KiB pinned UVA H2D through Hardware Copy Engine (NVC7B5) for full PCIe Gen4 speed */
                 if (n >= 65536) {
@@ -3018,11 +3031,16 @@ DLLEXPORT CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr d, const void *s, size_t n, 
 }
 DLLEXPORT CUresult cuMemcpyDtoHAsync_v2(void *d, CUdeviceptr s, size_t n, CUstream st) {
     if (gcl_is_capturing(st)) { gcl_capture_push_aux(2, 0, (uint64_t)(uintptr_t)d, (uint64_t)s, n, g_cur_dev, st); return CUDA_SUCCESS; }
+    if (n) {
+        void *real_d = d;
+        (void)find_uva_any(d, n, g_cur_dev, &real_d);
+        if (real_d != d) d = real_d;
+    }
     if (n >= 16 && (((uintptr_t)d | (uint64_t)s | n) & 15) == 0 && (n / 16ULL) <= 0xFFFFFFFFULL) {
         uint64_t off = 0;
         gcl_drv_buf *b = find_buf_cur_first(s, &off);
         if (b) {
-            uint64_t uva = find_uva_va(d, n, b->dev);
+            uint64_t uva = find_uva_any(d, n, b->dev, NULL);
             if (uva) {
                 /* Route large >= 64 KiB pinned UVA D2H through Hardware Copy Engine (NVC7B5) for full PCIe Gen4 speed */
                 if (n >= 65536) {
@@ -5627,6 +5645,25 @@ static void *find_uva_host_ptr(CUdeviceptr gpu_va) {
     return NULL;
 }
 
+static uint64_t find_uva_any(const void *p, size_t len, int dev, void **out_host) {
+    if (out_host) *out_host = (void *)p;
+    uint64_t va = find_uva_va(p, len, dev);
+    if (va) return va;
+    uint64_t gp = (uint64_t)(uintptr_t)p;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < GCL_MAX_UVA_PINS; i++) {
+            if (!g_uva[i].used) continue;
+            if (pass == 0 && dev >= 0 && g_uva[i].dev != dev) continue;
+            if (gp >= g_uva[i].gpu_va && gp < g_uva[i].gpu_va + g_uva[i].len &&
+                len <= (size_t)((g_uva[i].gpu_va + g_uva[i].len) - gp)) {
+                if (out_host) *out_host = (void *)((uint8_t *)g_uva[i].host + (gp - g_uva[i].gpu_va));
+                return gp;
+            }
+        }
+    }
+    return 0ULL;
+}
+
 /* ===== CUDA Virtual Memory Management (VMM) API (universal 2 MiB granularity) ===== */
 #define GCL_VMM_GRAN (2ULL * 1024ULL * 1024ULL)
 #define GCL_MAX_VMM_PHYS 4096
@@ -6173,15 +6210,21 @@ DLLEXPORT CUresult cuPointerGetAttribute(void *data, int attrib, CUdeviceptr ptr
     if (!data) return CUDA_ERROR_INVALID_VALUE;
     uint64_t off = 0;
     gcl_drv_buf *b = find_buf_cur_first(ptr, &off);
+    void *uh = b ? NULL : find_uva_host_ptr(ptr);
     switch (attrib) {
         case 2: /* MEMORY_TYPE: 2=DEVICE, 1=HOST */
             *(int *)data = b ? 2 : 1;
             break;
         case 3: /* DEVICE_POINTER */
-            *(CUdeviceptr *)data = ptr;
+            if (!b && uh) {
+                uint64_t uva = find_uva_va(uh, 1, g_cur_dev);
+                *(CUdeviceptr *)data = uva ? (CUdeviceptr)uva : ptr;
+            } else {
+                *(CUdeviceptr *)data = ptr;
+            }
             break;
         case 4: /* HOST_POINTER */
-            *(void **)data = b ? NULL : (void *)(uintptr_t)ptr;
+            *(void **)data = b ? NULL : (uh ? uh : (void *)(uintptr_t)ptr);
             break;
         case 8: /* IS_MANAGED */
             *(int *)data = b && b->is_managed;
@@ -9065,18 +9108,22 @@ DLLEXPORT CUresult cuMemcpy2D_v2(const void *pCopy) {
     int dt = c->dstMemoryType;
     const void *s_raw_host = c->srcHost;
     void *d_raw_host = c->dstHost;
+    CUdeviceptr s_raw_dev = c->srcDevice;
+    CUdeviceptr d_raw_dev = c->dstDevice;
     if (st == 4) {
-        if (find_buf_cur_first(c->srcDevice, &(uint64_t){0})) st = 2;
-        else { st = 1; s_raw_host = (const void *)(uintptr_t)c->srcDevice; }
+        uint64_t s_any = c->srcDevice ? (uint64_t)c->srcDevice : (uint64_t)(uintptr_t)c->srcHost;
+        if (s_any && find_buf_cur_first((CUdeviceptr)s_any, &(uint64_t){0})) { st = 2; s_raw_dev = (CUdeviceptr)s_any; }
+        else { st = 1; s_raw_host = (const void *)(uintptr_t)s_any; }
     }
     if (dt == 4) {
-        if (find_buf_cur_first(c->dstDevice, &(uint64_t){0})) dt = 2;
-        else { dt = 1; d_raw_host = (void *)(uintptr_t)c->dstDevice; }
+        uint64_t d_any = c->dstDevice ? (uint64_t)c->dstDevice : (uint64_t)(uintptr_t)c->dstHost;
+        if (d_any && find_buf_cur_first((CUdeviceptr)d_any, &(uint64_t){0})) { dt = 2; d_raw_dev = (CUdeviceptr)d_any; }
+        else { dt = 1; d_raw_host = (void *)(uintptr_t)d_any; }
     }
     const uint8_t *sh = (const uint8_t *)s_raw_host + c->srcY * sp + c->srcXInBytes;
     uint8_t *dh = (uint8_t *)d_raw_host + c->dstY * dp + c->dstXInBytes;
-    CUdeviceptr sd = c->srcDevice + c->srcY * sp + c->srcXInBytes;
-    CUdeviceptr dd = c->dstDevice + c->dstY * dp + c->dstXInBytes;
+    CUdeviceptr sd = s_raw_dev + c->srcY * sp + c->srcXInBytes;
+    CUdeviceptr dd = d_raw_dev + c->dstY * dp + c->dstXInBytes;
     if (dt == 2) {
         size_t d_span = (c->Height - 1U) * dp + c->WidthInBytes;
         watch_va_xfer("2D", (uint64_t)dd, (st == 1) ? sh : NULL, d_span);
@@ -9186,19 +9233,23 @@ DLLEXPORT CUresult cuMemcpy2DAsync_v2(const void *pCopy, CUstream hStream) {
         int st = c->srcMemoryType, dt = c->dstMemoryType;
         const void *s_raw_host = c->srcHost;
         void *d_raw_host = c->dstHost;
+        CUdeviceptr s_raw_dev = c->srcDevice;
+        CUdeviceptr d_raw_dev = c->dstDevice;
         if (st == 4) {
-            if (find_buf_cur_first(c->srcDevice, &(uint64_t){0})) st = 2;
-            else { st = 1; s_raw_host = (const void *)(uintptr_t)c->srcDevice; }
+            uint64_t s_any = c->srcDevice ? (uint64_t)c->srcDevice : (uint64_t)(uintptr_t)c->srcHost;
+            if (s_any && find_buf_cur_first((CUdeviceptr)s_any, &(uint64_t){0})) { st = 2; s_raw_dev = (CUdeviceptr)s_any; }
+            else { st = 1; s_raw_host = (const void *)(uintptr_t)s_any; }
         }
         if (dt == 4) {
-            if (find_buf_cur_first(c->dstDevice, &(uint64_t){0})) dt = 2;
-            else { dt = 1; d_raw_host = (void *)(uintptr_t)c->dstDevice; }
+            uint64_t d_any = c->dstDevice ? (uint64_t)c->dstDevice : (uint64_t)(uintptr_t)c->dstHost;
+            if (d_any && find_buf_cur_first((CUdeviceptr)d_any, &(uint64_t){0})) { dt = 2; d_raw_dev = (CUdeviceptr)d_any; }
+            else { dt = 1; d_raw_host = (void *)(uintptr_t)d_any; }
         }
         if ((st != 1 && st != 2) || (dt != 1 && dt != 2)) return CUDA_ERROR_NOT_SUPPORTED;
         uint64_t src = (st == 1) ? (uint64_t)(uintptr_t)((const uint8_t *)s_raw_host + c->srcY * sp + c->srcXInBytes)
-                                 : (uint64_t)(c->srcDevice + c->srcY * sp + c->srcXInBytes);
+                                 : (uint64_t)(s_raw_dev + c->srcY * sp + c->srcXInBytes);
         uint64_t dst = (dt == 1) ? (uint64_t)(uintptr_t)((uint8_t *)d_raw_host + c->dstY * dp + c->dstXInBytes)
-                                 : (uint64_t)(c->dstDevice + c->dstY * dp + c->dstXInBytes);
+                                 : (uint64_t)(d_raw_dev + c->dstY * dp + c->dstXInBytes);
         if (dt == 2) {
             size_t d_span = (c->Height - 1U) * dp + c->WidthInBytes;
             watch_va_xfer("2DA", dst, (st == 1) ? (const void *)(uintptr_t)src : NULL, d_span);

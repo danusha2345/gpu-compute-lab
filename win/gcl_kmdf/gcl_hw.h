@@ -142,7 +142,7 @@ typedef struct _GCL_BATCH_META {
     ULONGLONG Cb3Va;
     ULONGLONG Cb4Va;
     ULONG Cb4Bytes;
-    ULONG Pad;
+    ULONG CodeBytes;
 } GCL_BATCH_META;
 
 typedef struct _GCL_PREBUILT_GRAPH {

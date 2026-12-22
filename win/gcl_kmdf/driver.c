@@ -824,6 +824,7 @@ NTSTATUS Gcl6WdmIoctlPreprocess(_In_ WDFDEVICE Device, _Inout_ PIRP Irp)
                             GCL_BATCH_META m;
                             RtlZeroMemory(&m, sizeof(m));
                             m.CodeVa = ext->Progs[lex->prog_id - 1].CodeVa;
+                            m.CodeBytes = codeBytes;
                             m.Cb2Va = ext->Progs[lex->prog_id - 1].Cb2Va;
                             m.Cb2Bytes = cb2Bytes;
                             m.Cb3Va = ext->Progs[lex->prog_id - 1].Cb3Va;
@@ -1442,6 +1443,7 @@ VOID Gcl6EvtIoDeviceControl(
                                         }
                                         RtlZeroMemory(&metas[k], sizeof(metas[k]));
                                         metas[k].CodeVa = ext->Progs[pid - 1U].CodeVa;
+                                        metas[k].CodeBytes = ext->Progs[pid - 1U].TextLen;
                                         metas[k].Cb2Va = ext->Progs[pid - 1U].Cb2Va;
                                         metas[k].Cb2Bytes = ext->Progs[pid - 1U].C2Len;
                                         metas[k].Cb3Va = ext->Progs[pid - 1U].Cb3Va;
@@ -2178,6 +2180,7 @@ VOID Gcl6EvtIoDeviceControl(
                                         if (ext->Progs[npid - 1].CodeVa == 0ULL) break;
                                         RtlZeroMemory(&meta[run], sizeof(meta[run]));
                                         meta[run].CodeVa = ext->Progs[npid - 1].CodeVa;
+                                        meta[run].CodeBytes = ext->Progs[npid - 1].TextLen;
                                         meta[run].Cb2Va = ext->Progs[npid - 1].Cb2Va;
                                         meta[run].Cb2Bytes = ext->Progs[npid - 1].C2Len;
                                         meta[run].Cb3Va = ext->Progs[npid - 1].Cb3Va;

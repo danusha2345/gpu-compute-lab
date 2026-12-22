@@ -555,3 +555,72 @@ pub extern "C" fn gcl_cuda_rs_qmd_pack_launch_regs(
 ) -> u32 {
     pack_launch_regs(regs, barriers, smem_carveout, max_smem, smem_bytes)
 }
+
+// --- um_qmd / bloom / peer_chunk FFI ---
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_um_cb0_fill(
+    cb_bytes: *mut u8,
+    cb_len: usize,
+    block: *const u32,
+    grid: *const u32,
+    va_cb: u64,
+    params: *const u8,
+    param_bytes: usize,
+) -> i32 {
+    let Some(cb) = (unsafe { slice_from_raw_mut(cb_bytes, cb_len) }) else { return 0; };
+    let Some(bs) = (unsafe { slice_from_raw(block, 3) }) else { return 0; };
+    let Some(gs) = (unsafe { slice_from_raw(grid, 3) }) else { return 0; };
+    let ps = if param_bytes == 0 {
+        &[]
+    } else {
+        let Some(p) = (unsafe { slice_from_raw(params, param_bytes) }) else { return 0; };
+        p
+    };
+    i32::from(crate::um_qmd::fill_um_cb0(
+        cb,
+        [bs[0], bs[1], bs[2]],
+        [gs[0], gs[1], gs[2]],
+        va_cb,
+        ps,
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_um_qmd_build_node(
+    qmd: *mut u32,
+    qmd_words: usize,
+    spec: *const crate::um_qmd::UmQmdNodeSpec,
+) -> i32 {
+    if qmd_words < 64 || spec.is_null() || !spec.is_aligned() {
+        return 0;
+    }
+    let Some(slice) = (unsafe { slice_from_raw_mut(qmd, 64) }) else { return 0; };
+    let Ok(arr): Result<&mut [u32; 64], _> = slice.try_into() else { return 0; };
+    crate::um_qmd::build_um_qmd_node(arr, unsafe { &*spec });
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_bloom_add(bloom: *mut u64, h: u64) {
+    let Some(b) = (unsafe { slice_from_raw_mut(bloom, 2) }) else { return; };
+    let Ok(arr): Result<&mut [u64; 2], _> = b.try_into() else { return; };
+    crate::um_qmd::bloom_add(arr, h);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_bloom_may_have(bloom: *const u64, h: u64) -> i32 {
+    let Some(b) = (unsafe { slice_from_raw(bloom, 2) }) else { return 0; };
+    let Ok(arr): Result<&[u64; 2], _> = b.try_into() else { return 0; };
+    i32::from(crate::um_qmd::bloom_may_have(arr, h))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_peer_chunk(
+    remaining: usize,
+    stride: usize,
+    pinned: i32,
+    max_chunk: usize,
+) -> usize {
+    crate::um_qmd::peer_chunk(remaining, stride, pinned != 0, max_chunk)
+}

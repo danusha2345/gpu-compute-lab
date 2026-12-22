@@ -4,6 +4,8 @@
 #include <time.h>
 #include "gcl6_uapi.h"
 
+extern int32_t gcl_cuda_rs_lz4_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_len);
+
 #define DLLEXPORT __declspec(dllexport)
 typedef int cudaError_t;
 #define cudaSuccess 0
@@ -298,31 +300,7 @@ static struct gcl_win_buf *find_buf(const void *p, uint64_t *off) {
 }
 
 static int gcl_lz4_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_len) {
-    size_t sp = 0, dp = 0;
-    while (sp < src_len) {
-        uint8_t tok = src[sp++];
-        size_t lit = tok >> 4;
-        if (lit == 15) {
-            uint8_t b;
-            do { if (sp >= src_len) return -1; b = src[sp++]; lit += b; } while (b == 255);
-        }
-        if (sp + lit > src_len || dp + lit > dst_len) return -1;
-        if (lit) { memcpy(dst + dp, src + sp, lit); sp += lit; dp += lit; }
-        if (dp == dst_len || sp >= src_len) break;
-        if (sp + 2 > src_len) return -1;
-        uint32_t off = (uint32_t)src[sp] | ((uint32_t)src[sp + 1] << 8);
-        sp += 2;
-        if (off == 0 || off > dp) return -1;
-        size_t mlen = (tok & 0x0fU) + 4U;
-        if ((tok & 0x0fU) == 15U) {
-            uint8_t b;
-            do { if (sp >= src_len) return -1; b = src[sp++]; mlen += b; } while (b == 255);
-        }
-        if (dp + mlen > dst_len) return -1;
-        for (size_t i = 0; i < mlen; ++i) dst[dp + i] = dst[dp - off + i];
-        dp += mlen;
-    }
-    return dp == dst_len ? 0 : -1;
+    return gcl_cuda_rs_lz4_decompress(src, src_len, dst, dst_len);
 }
 
 static int load_kern(struct gcl_kern *k) {

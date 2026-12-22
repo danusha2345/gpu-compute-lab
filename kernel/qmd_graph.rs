@@ -1,0 +1,992 @@
+// SPDX-License-Identifier: GPL-2.0-only
+//! Panic-free `no_std` QMDv3/CB0 graph node builder, DAG pushbuffer encoder,
+//! and BAR0 telemetry decoder for `gcl_kmdf.sys`.
+//!
+//! Exclusively uses `.get()` / `.get_mut()` and checked/saturating arithmetic
+//! so `rustc --cfg gcl_hardware -C panic=abort` emits zero panic symbols.
+
+use crate::qmd_v3::{
+    apply_qmd_prefetch, calc_smem_target_cfg, lmem_high_size, max_smem_bytes_for_boot0,
+    sass_version_for_boot0, smem_cfg_for_bytes, unpack_regs,
+};
+
+const SUBCH_HOST: u32 = 0;
+const SUBCH_COMPUTE: u32 = 1;
+const GCL_CB_MAX_BYTES: u32 = 65_536;
+
+pub const DAG_NEXT_MASK: u64 = 0xFFFF;
+pub const DAG_SEM_SHIFT: u32 = 16;
+pub const DAG_SEM_MASK: u64 = 0x1F;
+pub const DAG_BANK_BIT: u64 = 1u64 << 21;
+pub const DAG_NBRANCH_SHIFT: u32 = 22;
+pub const DAG_NBRANCH_MASK: u64 = 0xF;
+pub const DAG_FLAG_HEAD: u64 = 1u64 << 32;
+pub const DAG_FLAG_TAIL_SEM: u64 = 1u64 << 33;
+pub const DAG_FLAG_WAVE_JOIN: u64 = 1u64 << 34;
+pub const DAG_FLAG_DEP_DECR: u64 = 1u64 << 35;
+pub const DAG_DEP_CNT_SHIFT: u32 = 36;
+pub const DAG_DEP_CNT_MASK: u64 = 0xFF;
+
+#[inline]
+const fn method_hdr(subch: u32, inc: u32, count: u32, byte_off: u32) -> u32 {
+    ((inc & 0x7) << 29)
+        | ((count & 0x1FFF) << 16)
+        | ((subch & 0x7) << 13)
+        | ((byte_off >> 2) & 0x1FFF)
+}
+
+#[inline]
+const fn nz1(v: u32) -> u32 {
+    if v != 0 { v } else { 1 }
+}
+
+#[inline]
+fn set_u32(buf: &mut [u32], idx: usize, val: u32) {
+    if let Some(slot) = buf.get_mut(idx) {
+        *slot = val;
+    }
+}
+
+#[inline]
+fn get_u32(buf: &[u32], idx: usize) -> u32 {
+    buf.get(idx).copied().unwrap_or(0)
+}
+
+#[inline]
+fn get_u64(buf: &[u64], idx: usize) -> u64 {
+    buf.get(idx).copied().unwrap_or(0)
+}
+
+struct PushWriter<'a> {
+    buf: &'a mut [u32],
+    nw: usize,
+    overflow: bool,
+}
+
+impl<'a> PushWriter<'a> {
+    #[inline]
+    fn new(buf: &'a mut [u32]) -> Self {
+        Self {
+            buf,
+            nw: 0,
+            overflow: false,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, word: u32) {
+        if let Some(slot) = self.buf.get_mut(self.nw) {
+            *slot = word;
+            self.nw = self.nw.saturating_add(1);
+        } else {
+            self.overflow = true;
+        }
+    }
+}
+
+/// Complete universal description of one QMDv3 launch node.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct QmdNodeSpec {
+    pub block: [u32; 3],
+    pub grid: [u32; 3],
+    pub shared_bytes: u32,
+    pub regs_packed: u32,
+    pub lmem_bytes: u32,
+    pub boot0: u32,
+    pub cb0_va: u64,
+    pub cb0_size: u32,
+    pub qmd5: u32,
+    pub code_va: u64,
+    pub code_bytes: u32,
+    pub is_last_batch: u32,
+    pub dep_cnt: u32,
+    pub dep_action: u32,
+    pub next_qmd_va: u64,
+    pub sem_va: u64,
+    pub sem_val: u32,
+    pub sem_release_wfi: u32,
+    pub cb2_va: u64,
+    pub cb2_bytes: u32,
+    pub cb2_inv: u32,
+    pub cb3_va: u64,
+    pub cb3_bytes: u32,
+    pub cb3_inv: u32,
+    pub cb4_va: u64,
+    pub cb4_bytes: u32,
+    pub cb4_inv: u32,
+    pub pad: u32,
+}
+
+/// Zeroes the entire `cb` slice and writes the standard CUDA CB0 header (`cb[0..17]`).
+pub fn fill_cb0_header(cb: &mut [u32], block: [u32; 3], grid: [u32; 3], va_cb: u64) -> bool {
+    let hdr_words = 0x160usize / 4;
+    if cb.len() < hdr_words {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < cb.len() {
+        set_u32(cb, i, 0);
+        i += 1;
+    }
+    set_u32(cb, 0, nz1(block[0]));
+    set_u32(cb, 1, nz1(block[1]));
+    set_u32(cb, 2, nz1(block[2]));
+    set_u32(cb, 3, nz1(grid[0]));
+    set_u32(cb, 4, nz1(grid[1]));
+    set_u32(cb, 5, nz1(grid[2]));
+    set_u32(cb, 6, 0xFE00_0000);
+    set_u32(cb, 8, 0xFF00_0000);
+    set_u32(cb, 10, 0x00FF_FDC0);
+    set_u32(cb, 16, va_cb as u32);
+    set_u32(cb, 17, (va_cb >> 32) as u32);
+    true
+}
+
+/// Builds a complete 64-word QMDv3 descriptor in `qmd` from `spec`.
+pub fn build_qmd_node(qmd: &mut [u32], spec: &QmdNodeSpec) -> bool {
+    if qmd.len() < 64 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < 64 {
+        set_u32(qmd, i, 0);
+        i += 1;
+    }
+
+    let bx = nz1(spec.block[0]);
+    let by = nz1(spec.block[1]);
+    let bz = nz1(spec.block[2]);
+    let gx = nz1(spec.grid[0]);
+    let gy = nz1(spec.grid[1]);
+    let gz = nz1(spec.grid[2]);
+
+    let (regs, barriers, carve_hint) = unpack_regs(spec.regs_packed);
+    let max_smem_cfg = smem_cfg_for_bytes(max_smem_bytes_for_boot0(spec.boot0));
+    let smem_aligned = spec.shared_bytes.saturating_add(255) & !255;
+    let lmem_aligned = lmem_high_size(spec.lmem_bytes);
+    let smem_cfg = smem_cfg_for_bytes(smem_aligned);
+    let target_smem_cfg =
+        calc_smem_target_cfg(spec.boot0, smem_aligned, regs, spec.block[0], spec.block[1], spec.block[2], carve_hint);
+
+    set_u32(qmd, 4, (1u32 << 6) | ((spec.dep_cnt & 0xFFFF) << 14));
+    set_u32(qmd, 5, spec.qmd5);
+    let qmd11 = (if spec.is_last_batch != 0 { 1u32 << 16 } else { 0 }) | (1u32 << 26);
+    set_u32(qmd, 11, qmd11);
+    set_u32(qmd, 12, gx);
+    set_u32(qmd, 13, gy);
+    set_u32(qmd, 14, gz);
+
+    if spec.next_qmd_va != 0 && spec.dep_action != 0 {
+        set_u32(qmd, 15, (spec.next_qmd_va >> 8) as u32);
+        let qmd16 = if spec.dep_action == 4 {
+            1u32 | (4u32 << 1)
+        } else {
+            1u32 | (1u32 << 1) | (1u32 << 4)
+        };
+        set_u32(qmd, 16, qmd16);
+    }
+
+    set_u32(
+        qmd,
+        17,
+        (smem_aligned & 0x3_FFFF) | (smem_cfg << 18) | (max_smem_cfg << 25),
+    );
+    set_u32(qmd, 18, (3u32 << 4) | (bx << 16));
+    set_u32(qmd, 19, by | (bz << 16));
+
+    let mut qmd20 = 1u32 | (regs << 8) | (target_smem_cfg << 17);
+    set_u32(qmd, 23, barriers << 27);
+
+    if spec.sem_va != 0 {
+        set_u32(qmd, 24, spec.sem_va as u32);
+        let wfi_bit = if spec.sem_release_wfi != 0 {
+            1u32 << 19
+        } else {
+            0
+        };
+        set_u32(
+            qmd,
+            25,
+            ((spec.sem_va >> 32) as u32) | wfi_bit | (1u32 << 23) | (1u32 << 30),
+        );
+        set_u32(qmd, 26, spec.sem_val);
+    }
+
+    set_u32(qmd, 32, spec.cb0_va as u32);
+    set_u32(
+        qmd,
+        33,
+        ((spec.cb0_va >> 32) as u32) | (1u32 << 18) | ((spec.cb0_size / 16) << 19),
+    );
+
+    if spec.cb2_va != 0 && spec.cb2_bytes > 0 && spec.cb2_bytes <= GCL_CB_MAX_BYTES {
+        let units = spec.cb2_bytes.saturating_add(15) / 16;
+        let inv = if spec.cb2_inv != 0 { 1u32 << 18 } else { 0 };
+        qmd20 |= 1u32 << 2;
+        set_u32(qmd, 36, spec.cb2_va as u32);
+        set_u32(qmd, 37, ((spec.cb2_va >> 32) as u32) | inv | (units << 19));
+    }
+    if spec.cb3_va != 0 && spec.cb3_bytes > 0 && spec.cb3_bytes <= GCL_CB_MAX_BYTES {
+        let units = spec.cb3_bytes.saturating_add(15) / 16;
+        let inv = if spec.cb3_inv != 0 { 1u32 << 18 } else { 0 };
+        qmd20 |= 1u32 << 3;
+        set_u32(qmd, 38, spec.cb3_va as u32);
+        set_u32(qmd, 39, ((spec.cb3_va >> 32) as u32) | inv | (units << 19));
+    }
+    if spec.cb4_va != 0 && spec.cb4_bytes > 0 && spec.cb4_bytes <= GCL_CB_MAX_BYTES {
+        let units = spec.cb4_bytes.saturating_add(15) / 16;
+        let inv = if spec.cb4_inv != 0 { 1u32 << 18 } else { 0 };
+        qmd20 |= 1u32 << 4;
+        set_u32(qmd, 40, spec.cb4_va as u32);
+        set_u32(qmd, 41, ((spec.cb4_va >> 32) as u32) | inv | (units << 19));
+    }
+
+    set_u32(qmd, 20, qmd20);
+    set_u32(qmd, 48, spec.code_va as u32);
+    set_u32(qmd, 49, (spec.code_va >> 32) as u32);
+    set_u32(qmd, 50, lmem_aligned & 0x00FF_FFFF);
+    set_u32(qmd, 51, sass_version_for_boot0(spec.boot0) << 24);
+    apply_qmd_prefetch(qmd, spec.code_va, spec.code_bytes);
+    true
+}
+
+/// Patches the persistent CB0 and QMDv3 slot in-place for `GclHwFastLaunch`.
+pub fn patch_fast_launch(
+    cb: &mut [u32],
+    qmd: &mut [u32],
+    block: [u32; 3],
+    grid: [u32; 3],
+    va_cb: u64,
+    boot0: u32,
+    regs_packed: u32,
+    cb3_bytes: u32,
+    cb4_bytes: u32,
+    tag: u32,
+) -> bool {
+    if cb.len() < 18 || qmd.len() < 27 {
+        return false;
+    }
+    let bx = nz1(block[0]);
+    let by = nz1(block[1]);
+    let bz = nz1(block[2]);
+    let gx = nz1(grid[0]);
+    let gy = nz1(grid[1]);
+    let gz = nz1(grid[2]);
+    let (regs, barriers, _) = unpack_regs(regs_packed);
+
+    if get_u32(cb, 0) != bx || get_u32(cb, 1) != by || get_u32(cb, 2) != bz {
+        set_u32(cb, 0, bx);
+        set_u32(cb, 1, by);
+        set_u32(cb, 2, bz);
+        set_u32(qmd, 18, (3u32 << 4) | (bx << 16));
+        set_u32(qmd, 19, by | (bz << 16));
+    }
+    if get_u32(cb, 3) != gx || get_u32(cb, 4) != gy || get_u32(cb, 5) != gz {
+        set_u32(cb, 3, gx);
+        set_u32(cb, 4, gy);
+        set_u32(cb, 5, gz);
+        set_u32(qmd, 12, gx);
+        set_u32(qmd, 13, gy);
+        set_u32(qmd, 14, gz);
+    }
+    let va_lo = va_cb as u32;
+    let va_hi = (va_cb >> 32) as u32;
+    if get_u32(cb, 16) != va_lo || get_u32(cb, 17) != va_hi {
+        set_u32(cb, 16, va_lo);
+        set_u32(cb, 17, va_hi);
+    }
+    set_u32(qmd, 5, 0);
+    set_u32(
+        qmd,
+        17,
+        (1u32 << 18) | (smem_cfg_for_bytes(max_smem_bytes_for_boot0(boot0)) << 25),
+    );
+    set_u32(qmd, 23, barriers << 27);
+    let qmd20 = 1u32
+        | (regs << 8)
+        | (1u32 << 17)
+        | (if cb3_bytes != 0 { 1u32 << 3 } else { 0 })
+        | (if cb4_bytes != 0 { 1u32 << 4 } else { 0 });
+    set_u32(qmd, 20, qmd20);
+    set_u32(qmd, 26, tag);
+    true
+}
+
+/// Scans DAG descriptors to compute used semaphore mask and pushbuffer sizing.
+///
+/// Returns `Some((used_sem_mask, push_words, push_bytes))` for a valid DAG,
+/// or `None` when the caller should fall back to sequential execution.
+pub fn scan_dag_header(
+    rep3: &[u64],
+    emit_state: bool,
+    has_lmem: bool,
+    has_tex: bool,
+    tex_gen: u32,
+    max_chunk_bytes: u32,
+) -> Option<(u32, u32, u32)> {
+    let count = rep3.len();
+    if count < 2 {
+        return None;
+    }
+    let hdr_words: u32 = if emit_state {
+        8u32.saturating_add(if has_lmem { 7 } else { 0 })
+            .saturating_add(if has_tex {
+                if tex_gen != 0 { 12 } else { 8 }
+            } else {
+                0
+            })
+    } else {
+        0
+    };
+    let mut num_heads = 0u32;
+    let mut num_joins = 0u32;
+    let mut dep_reset_nodes = 0u32;
+    let mut used_sem_mask = 0u32;
+
+    let mut s = 0usize;
+    while s < count {
+        let d = get_u64(rep3, s);
+        if (d & DAG_FLAG_HEAD) != 0 {
+            num_heads = num_heads.saturating_add(1);
+        }
+        if ((d >> DAG_DEP_CNT_SHIFT) & DAG_DEP_CNT_MASK) > 0 {
+            dep_reset_nodes = dep_reset_nodes.saturating_add(1);
+        }
+        if s.saturating_add(1) < count && (d & DAG_FLAG_TAIL_SEM) != 0 {
+            let sem_slot = ((d >> DAG_SEM_SHIFT) & DAG_SEM_MASK) as u32;
+            used_sem_mask |= 1u32 << (sem_slot & 15);
+        }
+        if (d & DAG_FLAG_WAVE_JOIN) != 0 {
+            let bank_base = if (d & DAG_BANK_BIT) != 0 { 8u32 } else { 0u32 };
+            let nb = ((d >> DAG_NBRANCH_SHIFT) & DAG_NBRANCH_MASK) as u32;
+            if nb > 8 {
+                return None;
+            }
+            let mut b = 0u32;
+            while b < nb && b < 8 {
+                used_sem_mask |= 1u32 << (bank_base.wrapping_add(b) & 15);
+                b += 1;
+            }
+            num_joins = num_joins.saturating_add(nb);
+        }
+        s += 1;
+    }
+
+    if num_heads == 0 {
+        return None;
+    }
+    let num_used_sems = used_sem_mask.count_ones();
+    let push_words = hdr_words
+        .saturating_add(4u32.saturating_mul(dep_reset_nodes))
+        .saturating_add(6u32.saturating_mul(num_used_sems))
+        .saturating_add(4u32.saturating_mul(num_heads))
+        .saturating_add(6u32.saturating_mul(num_joins));
+    let push_bytes = push_words.saturating_mul(4).saturating_add(255) & !255;
+    if push_bytes.saturating_add(256) > max_chunk_bytes {
+        return None;
+    }
+    Some((used_sem_mask, push_words, push_bytes))
+}
+
+/// Emits the complete DAG pushbuffer (`GclHwGraphBuild` lines 4477–4575).
+///
+/// Returns `Some((words_written, lmem_patch_off))` or `None` on overflow.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_dag_pushbuf(
+    out: &mut [u32],
+    rep3: &[u64],
+    node_qmd_off: &[u32],
+    base_va: u64,
+    dag_sem_base: u64,
+    used_sem_mask: u32,
+    emit_state: bool,
+    compute_class: u32,
+    lmem_va: u64,
+    lmem_per_tpc: u64,
+    has_tex: bool,
+    tex_gen: u32,
+    tsc_va: u64,
+    tic_va: u64,
+) -> Option<(u32, u32)> {
+    let count = rep3.len();
+    if count != node_qmd_off.len() {
+        return None;
+    }
+    let mut w = PushWriter::new(out);
+    let mut lmem_patch_off = 0u32;
+
+    if emit_state {
+        let cls = if compute_class != 0 {
+            compute_class
+        } else {
+            0xC7C0
+        };
+        w.push(method_hdr(SUBCH_COMPUTE, 1, 1, 0x000));
+        w.push(cls);
+        w.push(method_hdr(SUBCH_COMPUTE, 1, 2, 0x2A0));
+        w.push(0);
+        w.push(0xFE00_0000);
+        w.push(method_hdr(SUBCH_COMPUTE, 1, 2, 0x7B0));
+        w.push(0);
+        w.push(0xFF00_0000);
+        if lmem_va != 0 {
+            lmem_patch_off = w.nw as u32;
+            w.push(method_hdr(SUBCH_COMPUTE, 1, 2, 0x790));
+            w.push(((lmem_va >> 32) as u32) & 0x1_FFFF);
+            w.push(lmem_va as u32);
+            w.push(method_hdr(SUBCH_COMPUTE, 1, 3, 0x2E4));
+            w.push(((lmem_per_tpc >> 32) as u32) & 0xFF);
+            w.push(lmem_per_tpc as u32);
+            w.push(0xFF);
+        }
+        if has_tex {
+            w.push(method_hdr(SUBCH_COMPUTE, 1, 3, 0x155C));
+            w.push((tsc_va >> 32) as u32);
+            w.push(tsc_va as u32);
+            w.push(255);
+            w.push(method_hdr(SUBCH_COMPUTE, 1, 3, 0x1574));
+            w.push((tic_va >> 32) as u32);
+            w.push(tic_va as u32);
+            w.push(1023);
+            if tex_gen != 0 {
+                w.push(method_hdr(SUBCH_COMPUTE, 1, 1, 0x0244));
+                w.push(0);
+                w.push(method_hdr(SUBCH_COMPUTE, 1, 1, 0x1424));
+                w.push(0);
+            }
+        }
+    }
+
+    // Zero all used DAG semaphores in L2-local VRAM before wave 0.
+    let mut sb = 0u32;
+    while sb < 16 {
+        if (used_sem_mask & (1u32 << sb)) != 0 {
+            let va_sem = dag_sem_base.wrapping_add((sb as u64).wrapping_mul(16));
+            w.push(method_hdr(SUBCH_HOST, 1, 5, 0x5C));
+            w.push(va_sem as u32);
+            w.push(((va_sem >> 32) as u32) & 0xFF);
+            w.push(0);
+            w.push(0);
+            w.push(0x0000_0001);
+        }
+        sb += 1;
+    }
+
+    let mut last_dep_prelaunch = u32::MAX;
+    let mut pb_wave_idx = 0u32;
+    let mut s = 0usize;
+    while s < count {
+        let d = get_u64(rep3, s);
+        if (d & DAG_FLAG_HEAD) != 0 {
+            let mut j = s;
+            while j < count {
+                let dj = get_u64(rep3, j);
+                if (dj & DAG_FLAG_DEP_DECR) != 0 {
+                    let tgt = (dj & DAG_NEXT_MASK) as usize;
+                    if tgt < count && (tgt as u32) != last_dep_prelaunch {
+                        let tva = base_va.wrapping_add(get_u32(node_qmd_off, tgt) as u64);
+                        w.push(method_hdr(SUBCH_COMPUTE, 1, 1, 0x2B4));
+                        w.push((tva >> 8) as u32);
+                        w.push(method_hdr(SUBCH_COMPUTE, 1, 1, 0x2C0));
+                        w.push(3);
+                        last_dep_prelaunch = tgt as u32;
+                    }
+                    break;
+                }
+                if (dj & DAG_FLAG_WAVE_JOIN) != 0 {
+                    break;
+                }
+                j += 1;
+            }
+            let qva = base_va.wrapping_add(get_u32(node_qmd_off, s) as u64);
+            w.push(method_hdr(SUBCH_COMPUTE, 1, 1, 0x2B4));
+            w.push((qva >> 8) as u32);
+            w.push(method_hdr(SUBCH_COMPUTE, 1, 1, 0x2C0));
+            w.push(3);
+        }
+        if (d & DAG_FLAG_WAVE_JOIN) != 0 {
+            let bank_base = if (d & DAG_BANK_BIT) != 0 { 8u32 } else { 0u32 };
+            let nb = ((d >> DAG_NBRANCH_SHIFT) & DAG_NBRANCH_MASK) as u32;
+            let wave_val = (pb_wave_idx >> 1).wrapping_add(1);
+            let mut b = 0u32;
+            while b < nb && b < 8 {
+                let va_sem = dag_sem_base
+                    .wrapping_add((bank_base.wrapping_add(b) as u64).wrapping_mul(16));
+                w.push(method_hdr(SUBCH_HOST, 1, 5, 0x5C));
+                w.push(va_sem as u32);
+                w.push(((va_sem >> 32) as u32) & 0xFF);
+                w.push(wave_val);
+                w.push(0);
+                w.push(0x0000_0003);
+                b += 1;
+            }
+            pb_wave_idx = pb_wave_idx.wrapping_add(1);
+        }
+        s += 1;
+    }
+
+    if w.overflow {
+        None
+    } else {
+        Some((w.nw as u32, lmem_patch_off))
+    }
+}
+
+/// Decodes raw BAR0 telemetry registers into the 6-`u64` ioctl reply array.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_telemetry(
+    raw_tsens: u32,
+    raw_t0: u32,
+    pwm_div: u32,
+    pwm_act: u32,
+    raw_gpc_pll: u32,
+    raw_mpll: u32,
+    raw_pgraph: u32,
+    pending: bool,
+    boost_word: u32,
+    vm_word44: u32,
+    out: &mut [u64; 6],
+) {
+    let temp_c = if (raw_tsens & 0x2000_0000) != 0 {
+        (raw_tsens & 0x0001_FFF8) >> 8
+    } else {
+        let t0 = raw_t0 & 0xFF;
+        if t0 > 0 && t0 < 125 { t0 } else { 0 }
+    };
+
+    let pd = pwm_div & 0xFFFF;
+    let pa = pwm_act & 0xFFFF;
+    let fan_pct = if pd > 0 && pa <= pd {
+        pa.saturating_mul(100) / pd
+    } else {
+        0
+    };
+
+    let gpc_mhz = decode_pll_mhz(raw_gpc_pll, 200, 3500, true);
+    let mem_mhz = decode_pll_mhz(raw_mpll, 400, 15000, false);
+
+    let (gpu_util, mem_util) = if raw_pgraph != 0 {
+        (100u32, 75u32)
+    } else if pending {
+        (50u32, 25u32)
+    } else {
+        (0u32, 0u32)
+    };
+    let thermal_add = if temp_c > 40 {
+        temp_c.saturating_sub(40).saturating_mul(1500)
+    } else {
+        0
+    };
+    let power_mw = 30_000u32
+        .saturating_add(gpu_util.saturating_mul(2500))
+        .saturating_add(thermal_add);
+
+    out[0] = ((temp_c & 0xFFFF) as u64)
+        | (((fan_pct & 0xFFFF) as u64) << 16)
+        | ((boost_word as u64) << 32);
+    out[1] = (gpc_mhz as u64) | ((mem_mhz as u64) << 32);
+    out[2] = (gpu_util as u64) | ((mem_util as u64) << 32);
+    out[3] = power_mw as u64;
+    out[4] = (raw_tsens as u64) | ((raw_gpc_pll as u64) << 32);
+    out[5] = (raw_pgraph as u64) | ((vm_word44 as u64) << 32);
+}
+
+#[inline]
+const fn decode_pll_mhz(coeff: u32, min_mhz: u32, max_mhz: u32, skip_864: bool) -> u32 {
+    let mdiv = coeff & 0xFF;
+    let ndiv = (coeff >> 8) & 0xFF;
+    let mut pldiv = (coeff >> 16) & 0x3F;
+    if pldiv == 0 {
+        pldiv = 1;
+    }
+    if mdiv > 0 && ndiv >= 10 {
+        let denom = mdiv * pldiv;
+        if denom > 0 {
+            let mhz = (27 * ndiv) / denom;
+            if mhz >= min_mhz && mhz <= max_mhz && (!skip_864 || mhz != 864) {
+                return mhz;
+            }
+        }
+    }
+    0
+}
+
+// --- C ABI wrappers ---
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_rs_cb0_fill_header(
+    cb: *mut u32,
+    cb_words: u32,
+    block: *const u32,
+    grid: *const u32,
+    va_cb: u64,
+) -> u32 {
+    if cb.is_null() || !cb.is_aligned() || block.is_null() || !block.is_aligned()
+        || grid.is_null() || !grid.is_aligned() || cb_words < 88
+    {
+        return 0;
+    }
+    let bs = unsafe { core::slice::from_raw_parts(block, 3) };
+    let gs = unsafe { core::slice::from_raw_parts(grid, 3) };
+    let b = [get_u32(bs, 0), get_u32(bs, 1), get_u32(bs, 2)];
+    let g = [get_u32(gs, 0), get_u32(gs, 1), get_u32(gs, 2)];
+    let slice = unsafe { core::slice::from_raw_parts_mut(cb, cb_words as usize) };
+    u32::from(fill_cb0_header(slice, b, g, va_cb))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_rs_qmd_build_node(
+    qmd: *mut u32,
+    qmd_words: u32,
+    spec: *const QmdNodeSpec,
+) -> u32 {
+    if qmd.is_null() || !qmd.is_aligned() || spec.is_null() || !spec.is_aligned() || qmd_words < 64 {
+        return 0;
+    }
+    let slice = unsafe { core::slice::from_raw_parts_mut(qmd, qmd_words as usize) };
+    let s = unsafe { &*spec };
+    u32::from(build_qmd_node(slice, s))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_rs_qmd_patch_fast(
+    cb: *mut u32,
+    cb_words: u32,
+    qmd: *mut u32,
+    qmd_words: u32,
+    block: *const u32,
+    grid: *const u32,
+    va_cb: u64,
+    boot0: u32,
+    regs_packed: u32,
+    cb3_bytes: u32,
+    cb4_bytes: u32,
+    tag: u32,
+) -> u32 {
+    if cb.is_null() || !cb.is_aligned() || qmd.is_null() || !qmd.is_aligned()
+        || block.is_null() || !block.is_aligned() || grid.is_null() || !grid.is_aligned()
+        || cb_words < 18 || qmd_words < 27
+    {
+        return 0;
+    }
+    let bs = unsafe { core::slice::from_raw_parts(block, 3) };
+    let gs = unsafe { core::slice::from_raw_parts(grid, 3) };
+    let b = [get_u32(bs, 0), get_u32(bs, 1), get_u32(bs, 2)];
+    let g = [get_u32(gs, 0), get_u32(gs, 1), get_u32(gs, 2)];
+    let cb_s = unsafe { core::slice::from_raw_parts_mut(cb, cb_words as usize) };
+    let qmd_s = unsafe { core::slice::from_raw_parts_mut(qmd, qmd_words as usize) };
+    u32::from(patch_fast_launch(
+        cb_s, qmd_s, b, g, va_cb, boot0, regs_packed, cb3_bytes, cb4_bytes, tag,
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_rs_dag_scan_header(
+    rep3: *const u64,
+    count: u32,
+    emit_state: u32,
+    has_lmem: u32,
+    has_tex: u32,
+    tex_gen: u32,
+    max_chunk_bytes: u32,
+    out_used_sem_mask: *mut u32,
+    out_push_words: *mut u32,
+    out_push_bytes: *mut u32,
+) -> u32 {
+    if rep3.is_null() || !rep3.is_aligned() || count < 2
+        || out_used_sem_mask.is_null() || !out_used_sem_mask.is_aligned()
+        || out_push_words.is_null() || !out_push_words.is_aligned()
+        || out_push_bytes.is_null() || !out_push_bytes.is_aligned()
+    {
+        return 0;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(rep3, count as usize) };
+    match scan_dag_header(
+        slice,
+        emit_state != 0,
+        has_lmem != 0,
+        has_tex != 0,
+        tex_gen,
+        max_chunk_bytes,
+    ) {
+        Some((mask, words, bytes)) => {
+            unsafe {
+                out_used_sem_mask.write(mask);
+                out_push_words.write(words);
+                out_push_bytes.write(bytes);
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_rs_dag_emit_pushbuf(
+    out: *mut u32,
+    out_cap_words: u32,
+    rep3: *const u64,
+    node_qmd_off: *const u32,
+    count: u32,
+    base_va: u64,
+    dag_sem_base: u64,
+    used_sem_mask: u32,
+    emit_state: u32,
+    compute_class: u32,
+    lmem_va: u64,
+    lmem_per_tpc: u64,
+    has_tex: u32,
+    tex_gen: u32,
+    tsc_va: u64,
+    tic_va: u64,
+    out_lmem_patch_off: *mut u32,
+) -> u32 {
+    if out.is_null() || !out.is_aligned() || rep3.is_null() || !rep3.is_aligned()
+        || node_qmd_off.is_null() || !node_qmd_off.is_aligned() || out_cap_words == 0
+    {
+        return 0;
+    }
+    let out_s = unsafe { core::slice::from_raw_parts_mut(out, out_cap_words as usize) };
+    let r_s = unsafe { core::slice::from_raw_parts(rep3, count as usize) };
+    let q_s = unsafe { core::slice::from_raw_parts(node_qmd_off, count as usize) };
+    match emit_dag_pushbuf(
+        out_s,
+        r_s,
+        q_s,
+        base_va,
+        dag_sem_base,
+        used_sem_mask,
+        emit_state != 0,
+        compute_class,
+        lmem_va,
+        lmem_per_tpc,
+        has_tex != 0,
+        tex_gen,
+        tsc_va,
+        tic_va,
+    ) {
+        Some((nw, patch_off)) => {
+            if !out_lmem_patch_off.is_null() && out_lmem_patch_off.is_aligned() {
+                unsafe {
+                    out_lmem_patch_off.write(patch_off);
+                }
+            }
+            nw
+        }
+        None => 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_rs_hw_decode_telemetry(
+    raw_tsens: u32,
+    raw_t0: u32,
+    pwm_div: u32,
+    pwm_act: u32,
+    raw_gpc_pll: u32,
+    raw_mpll: u32,
+    raw_pgraph: u32,
+    pending: u32,
+    boost_word: u32,
+    vm_word44: u32,
+    out6: *mut u64,
+) {
+    if out6.is_null() || !out6.is_aligned() {
+        return;
+    }
+    let mut tmp = [0u64; 6];
+    decode_telemetry(
+        raw_tsens,
+        raw_t0,
+        pwm_div,
+        pwm_act,
+        raw_gpc_pll,
+        raw_mpll,
+        raw_pgraph,
+        pending != 0,
+        boost_word,
+        vm_word44,
+        &mut tmp,
+    );
+    let dst = unsafe { core::slice::from_raw_parts_mut(out6, 6) };
+    let mut i = 0usize;
+    while i < 6 {
+        if let (Some(slot), Some(&val)) = (dst.get_mut(i), tmp.get(i)) {
+            *slot = val;
+        }
+        i += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BOOT0_GA102: u32 = 0x1720_00A1;
+
+    #[test]
+    fn cb0_header_defaults_and_va() {
+        let mut cb = [0xDEAD_BEEFu32; 96];
+        assert!(fill_cb0_header(&mut cb[..88], [0, 64, 0], [8, 0, 2], 0x80_4041_0000));
+        assert_eq!(&cb[0..6], &[1, 64, 1, 8, 1, 2]);
+        assert_eq!(cb[6], 0xFE00_0000);
+        assert_eq!(cb[8], 0xFF00_0000);
+        assert_eq!(cb[10], 0x00FF_FDC0);
+        assert_eq!(cb[16], 0x4041_0000);
+        assert_eq!(cb[17], 0x80);
+        assert_eq!(cb[87], 0);
+        assert_eq!(cb[88], 0xDEAD_BEEF);
+
+        assert!(fill_cb0_header(&mut cb, [1, 1, 1], [1, 1, 1], 0x80_4041_0000));
+        assert_eq!(cb[88], 0);
+        assert_eq!(cb[95], 0);
+    }
+
+    #[test]
+    fn qmd_build_node_matches_graph_and_batch_semantics() {
+        let spec = QmdNodeSpec {
+            block: [256, 1, 1],
+            grid: [128, 2, 1],
+            shared_bytes: 16_384,
+            regs_packed: 48 | (3 << 8),
+            lmem_bytes: 128,
+            boot0: BOOT0_GA102,
+            cb0_va: 0xBF82_8000_00,
+            cb0_size: 0x200,
+            qmd5: 0x28 << 26,
+            code_va: 0xBF80_6000_00,
+            code_bytes: 1024,
+            is_last_batch: 1,
+            dep_cnt: 2,
+            dep_action: 4,
+            next_qmd_va: 0xBF82_8003_00,
+            sem_va: 0x80_4040_C000,
+            sem_val: 77,
+            sem_release_wfi: 1,
+            cb2_va: 0xBF80_4000_00,
+            cb2_bytes: 33,
+            cb2_inv: 1,
+            cb3_va: 0xBF80_4100_00,
+            cb3_bytes: 64,
+            cb3_inv: 0,
+            cb4_va: 0xBF80_4200_00,
+            cb4_bytes: 16,
+            cb4_inv: 1,
+            pad: 0,
+        };
+        let mut qmd = [0xFFFF_FFFFu32; 64];
+        assert!(build_qmd_node(&mut qmd, &spec));
+        assert_eq!(qmd[4], (1 << 6) | (2 << 14));
+        assert_eq!(qmd[5], 0x28 << 26);
+        assert_eq!(qmd[11], (1 << 16) | (1 << 26));
+        assert_eq!(&qmd[12..15], &[128, 2, 1]);
+        assert_eq!(qmd[15], (spec.next_qmd_va >> 8) as u32);
+        assert_eq!(qmd[16], 1 | (4 << 1));
+        assert_eq!(qmd[20] & ((1 << 2) | (1 << 3) | (1 << 4)), 0x1C);
+        assert_eq!(qmd[23], 3 << 27);
+        assert_eq!(qmd[24], 0x4040_C000);
+        assert_eq!(qmd[25], 0x80 | (1 << 19) | (1 << 23) | (1 << 30));
+        assert_eq!(qmd[26], 77);
+        assert_eq!(qmd[33], 0xBF | (1 << 18) | ((0x200 / 16) << 19));
+        assert_eq!(qmd[37], 0xBF | (1 << 18) | (3 << 19));
+        assert_eq!(qmd[39], 0xBF | (4 << 19));
+        assert_eq!(qmd[41], 0xBF | (1 << 18) | (1 << 19));
+        assert_eq!(qmd[50], lmem_high_size(128));
+        assert_eq!(qmd[51] >> 24, 0x86);
+        assert_eq!((qmd[51] >> 9) & 0x1FF, 4);
+    }
+
+    #[test]
+    fn fast_launch_patches_deltas_only() {
+        let mut cb = [0u32; 20];
+        let mut qmd = [0u32; 64];
+        assert!(patch_fast_launch(
+            &mut cb,
+            &mut qmd,
+            [128, 1, 1],
+            [4, 2, 1],
+            0x80_4041_0000,
+            BOOT0_GA102,
+            32 | (2 << 8),
+            64,
+            0,
+            99
+        ));
+        assert_eq!(&cb[0..6], &[128, 1, 1, 4, 2, 1]);
+        assert_eq!(qmd[18], (3 << 4) | (128 << 16));
+        assert_eq!(qmd[19], 1 | (1 << 16));
+        assert_eq!(&qmd[12..15], &[4, 2, 1]);
+        assert_eq!(qmd[20], 1 | (32 << 8) | (1 << 17) | (1 << 3));
+        assert_eq!(qmd[23], 2 << 27);
+        assert_eq!(qmd[26], 99);
+    }
+
+    #[test]
+    fn dag_scan_and_emit_roundtrip() {
+        let rep3 = [
+            DAG_FLAG_HEAD | DAG_FLAG_TAIL_SEM | DAG_FLAG_DEP_DECR | 2u64 | (0u64 << DAG_SEM_SHIFT),
+            DAG_FLAG_HEAD | DAG_FLAG_TAIL_SEM | (1u64 << DAG_SEM_SHIFT) | DAG_FLAG_WAVE_JOIN | (2u64 << DAG_NBRANCH_SHIFT),
+            DAG_FLAG_HEAD | (2u64 << DAG_DEP_CNT_SHIFT),
+        ];
+        let qmd_offs = [0x200u32, 0x500u32, 0x800u32];
+        let (mask, words, bytes) =
+            scan_dag_header(&rep3, true, true, true, 1, 2 * 1024 * 1024).unwrap();
+        assert_eq!(mask, 0b11);
+        assert_eq!(words, (8 + 7 + 12) + 4 + 6 * 2 + 4 * 3 + 6 * 2);
+        assert_eq!(bytes, ((words * 4) + 255) & !255);
+
+        let mut pb = [0u32; 128];
+        let (nw, lmem_off) = emit_dag_pushbuf(
+            &mut pb,
+            &rep3,
+            &qmd_offs,
+            0xBF82_8000_00,
+            0xBF82_8010_00,
+            mask,
+            true,
+            0xC7C0,
+            0x80_9000_0000,
+            0x20000,
+            true,
+            1,
+            0xBF80_4480_00,
+            0xBF80_4400_00,
+        )
+        .unwrap();
+        assert_eq!(nw, words);
+        assert_eq!(lmem_off, 8);
+        assert_eq!(pb[1], 0xC7C0);
+        // Verify tail overflow check
+        let mut tiny = [0u32; 4];
+        assert!(emit_dag_pushbuf(
+            &mut tiny, &rep3, &qmd_offs, 0, 0, mask, true, 0xC7C0, 0, 0, false, 0, 0, 0
+        ).is_none());
+    }
+
+    #[test]
+    fn telemetry_decode_all_paths() {
+        let mut out = [0u64; 6];
+        // Valid TEMPENC (65C), fan 50%, GPC 1890 MHz (ndiv=70, m=1, p=1), MEM 1080 MHz, busy
+        let gpc_pll = 1 | (70 << 8) | (1 << 16);
+        let mpll = 1 | (40 << 8) | (1 << 16);
+        decode_telemetry(0x2000_0000 | (65 << 8), 0, 1000, 500, gpc_pll, mpll, 1, false, 0xAA, 0xBB, &mut out);
+        assert_eq!(out[0] & 0xFFFF, 65);
+        assert_eq!((out[0] >> 16) & 0xFFFF, 50);
+        assert_eq!(out[0] >> 32, 0xAA);
+        assert_eq!(out[1] & 0xFFFF_FFFF, 1890);
+        assert_eq!(out[1] >> 32, 1080);
+        assert_eq!(out[2] & 0xFFFF_FFFF, 100);
+        assert_eq!(out[2] >> 32, 75);
+        assert_eq!(out[3], 30_000 + 250_000 + 25 * 1500);
+        assert_eq!(out[5] >> 32, 0xBB);
+
+        // Fallback t0 + pending only
+        decode_telemetry(0, 42, 0, 0, 1 | (32 << 8) | (1 << 16), 0, 0, true, 0, 0, &mut out);
+        assert_eq!(out[0] & 0xFFFF, 42);
+        assert_eq!(out[1] & 0xFFFF_FFFF, 0); // 864 MHz filtered
+        assert_eq!(out[2] & 0xFFFF_FFFF, 50);
+    }
+}

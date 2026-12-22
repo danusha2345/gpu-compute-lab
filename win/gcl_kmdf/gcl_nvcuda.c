@@ -320,6 +320,38 @@ extern uint64_t gcl_cuda_rs_pb_gpfifo_entry(uint64_t va, uint32_t words);
 extern size_t gcl_cuda_rs_pb_emit_sem_execute(uint32_t *out, size_t out_cap, uint64_t va, uint32_t payload, uint32_t flags);
 extern size_t gcl_cuda_rs_pb_emit_w32_batch(uint32_t *out, size_t out_cap, const uint64_t *vas, const uint32_t *vals, size_t count, uint32_t flags, uint64_t fence_va, uint32_t fence_tag);
 extern size_t gcl_cuda_rs_pb_emit_pcas2_launch(uint32_t *out, size_t out_cap, uint64_t qmd_va, uint64_t sem_va, uint32_t tag, uint32_t flags);
+typedef struct {
+    uint32_t block[3];
+    uint32_t grid[3];
+    uint32_t shared_bytes;
+    uint32_t regs_packed;
+    uint32_t lmem_bytes;
+    uint32_t max_smem;
+    uint32_t target_smem_cfg;
+    uint32_t data_dirty;
+    uint32_t is_first;
+    uint32_t is_last;
+    uint32_t sass_ver;
+    uint64_t cb0_va;
+    uint64_t next_qmd_va;
+    uint64_t sem_va;
+    uint32_t sem_tag;
+    uint32_t code_bytes;
+    uint64_t code_va;
+    uint64_t cb2_va;
+    uint32_t cb2_bytes;
+    uint32_t cb3_bytes;
+    uint64_t cb3_va;
+    uint64_t cb4_va;
+    uint32_t cb4_bytes;
+    uint32_t pad;
+} gcl_rs_um_qmd_spec;
+typedef char gcl_rs_um_qmd_spec_size_check[(sizeof(gcl_rs_um_qmd_spec) == 144) ? 1 : -1];
+extern int32_t gcl_cuda_rs_um_cb0_fill(uint8_t *cb_bytes, size_t cb_len, const uint32_t *block, const uint32_t *grid, uint64_t va_cb, const uint8_t *params, size_t param_bytes);
+extern int32_t gcl_cuda_rs_um_qmd_build_node(uint32_t *qmd, size_t qmd_words, const gcl_rs_um_qmd_spec *spec);
+extern void gcl_cuda_rs_bloom_add(uint64_t *bloom, uint64_t h);
+extern int32_t gcl_cuda_rs_bloom_may_have(const uint64_t *bloom, uint64_t h);
+extern size_t gcl_cuda_rs_peer_chunk(size_t remaining, size_t stride, int32_t pinned, size_t max_chunk);
 static int g_w32_enabled = -1;
 static inline int gcl_w32_on(void) {
     if (g_w32_enabled < 0) {
@@ -784,82 +816,34 @@ static CUresult flush_dev_batch_impl(int dev) {
                         uint64_t s_cb2_va = dc->batch_cb2_va[s];
                         uint32_t s_cb2_sz = dc->batch_cb2_sz[s];
 
-                        memset(cb, 0, 0x160);
-                        cb[0] = l->block[0] ? l->block[0] : 1U;
-                        cb[1] = l->block[1] ? l->block[1] : 1U;
-                        cb[2] = l->block[2] ? l->block[2] : 1U;
-                        cb[3] = l->grid[0] ? l->grid[0] : 1U;
-                        cb[4] = l->grid[1] ? l->grid[1] : 1U;
-                        cb[5] = l->grid[2] ? l->grid[2] : 1U;
-                        cb[6] = 0xfe000000U; cb[7] = 0U;
-                        cb[8] = 0xff000000U; cb[9] = 0U;
-                        cb[10] = 0x00fffdc0U; cb[11] = 0U;
-                        cb[16] = (uint32_t)va_cb; cb[17] = (uint32_t)(va_cb >> 32);
-                        if (l->param_bytes && l->param_bytes <= 4096U) {
-                            memcpy((uint8_t *)cb + 0x160, l->params, l->param_bytes);
-                            uint32_t pad_end = (l->param_bytes + 255U) & ~255U;
-                            if (pad_end > 4096U) pad_end = 4096U;
-                            if (pad_end > l->param_bytes) memset((uint8_t *)cb + 0x160 + l->param_bytes, 0, pad_end - l->param_bytes);
-                        }
-
-                        memset(qmd, 0, 64U * sizeof(uint32_t));
-                        qmd[4] = 1U << 6;
-                        qmd[5] = (s == 0U) ? (data_dirty ? (0x3fU << 26) : (0x28U << 26)) : (0x08U << 26);
-                        qmd[11] = ((s + 1U == n) ? (1U << 16) : 0U) | (1U << 26);
-                        qmd[12] = cb[3];
-                        qmd[13] = cb[4];
-                        qmd[14] = cb[5];
-                        if (s + 1U < n) {
-                            uint64_t next_va_qmd = 0x8040400000ULL + (144ULL + (uint64_t)(slot + 1U)) * 4096ULL;
-                            qmd[15] = (uint32_t)(next_va_qmd >> 8);
-                            qmd[16] = 1U | (1U << 1) | (1U << 4); /* DEPENDENT_QMD0: ENABLE | SCHEDULE | PREFETCH */
-                        }
-                        qmd[17] = (smem_aligned & 0x3ffffU) | (smem_cfg << 18) | (max_smem_cfg << 25);
-                        qmd[18] = (3U << 4) | (cb[0] << 16);
-                        qmd[19] = cb[1] | (cb[2] << 16);
-                        qmd[20] = 1U | (regs << 8) | (target_smem_cfg << 17);
-                        qmd[23] = (barriers << 27);
-                        if (s + 1U == n) {
-                            qmd[24] = (uint32_t)va_sem;
-                            qmd[25] = (uint32_t)(va_sem >> 32) | (1U << 19) | (1U << 23) | (1U << 30);
-                            qmd[26] = tag;
-                        }
-                        qmd[32] = (uint32_t)va_cb;
-                        qmd[33] = (uint32_t)(va_cb >> 32) | (1U << 18) | (((0x160U + 4096U) / 16U) << 19);
-                        if (s_cb2_va && s_cb2_sz > 0U && s_cb2_sz <= 65536U) {
-                            uint32_t c2u = (s_cb2_sz + 15U) / 16U;
-                            qmd[20] |= (1U << 2);
-                            qmd[36] = (uint32_t)s_cb2_va;
-                            qmd[37] = (uint32_t)(s_cb2_va >> 32) | (1U << 18) | (c2u << 19);
-                        }
-                        {
-                            uint64_t s_cb3_va = (dc->batch_cb3_va[s] && dc->batch_cb3_sz[s]) ? dc->batch_cb3_va[s] : va_cb3;
-                            uint32_t s_cb3_sz = (dc->batch_cb3_va[s] && dc->batch_cb3_sz[s]) ? dc->batch_cb3_sz[s] : cb3_bytes;
-                            if (s_cb3_sz > 0U && s_cb3_sz <= 65536U) {
-                                uint32_t c3u = (s_cb3_sz + 15U) / 16U;
-                                qmd[20] |= (1U << 3);
-                                qmd[38] = (uint32_t)s_cb3_va;
-                                qmd[39] = (uint32_t)(s_cb3_va >> 32) | (1U << 18) | (c3u << 19);
-                            }
-                        }
-                        {
-                            uint64_t s_cb4_va = (dc->batch_cb4_va[s] && dc->batch_cb4_sz[s]) ? dc->batch_cb4_va[s] : va_cb4;
-                            uint32_t s_cb4_sz = (dc->batch_cb4_va[s] && dc->batch_cb4_sz[s]) ? dc->batch_cb4_sz[s] : cb4_bytes;
-                            if (s_cb4_sz > 0U && s_cb4_sz <= 65536U) {
-                                uint32_t c4u = (s_cb4_sz + 15U) / 16U;
-                                qmd[20] |= (1U << 4);
-                                qmd[40] = (uint32_t)s_cb4_va;
-                                qmd[41] = (uint32_t)(s_cb4_va >> 32) | (1U << 18) | (c4u << 19);
-                            }
-                        }
-                        qmd[48] = (uint32_t)s_code_va;
-                        qmd[49] = (uint32_t)(s_code_va >> 32);
-                        qmd[50] = l->lmem_bytes ? (((l->lmem_bytes + 0x240U + 31U) & ~31U) & 0x00ffffffU) : 0U;
-                        qmd[51] = 0x86U << 24;
-                        {
-                            uint32_t s_code_bytes = (l->prog_id == 0xFFFFU) ? 0U : dc->batch_code_bytes[s];
-                            gcl_cuda_rs_qmd_apply_prefetch(qmd, 64, s_code_va, s_code_bytes);
-                        }
+                        gcl_rs_um_qmd_spec spec = {0};
+                        gcl_cuda_rs_um_cb0_fill((uint8_t *)cb, 0x160U + 4096U, l->block, l->grid, va_cb,
+                            l->params, (l->param_bytes && l->param_bytes <= 4096U) ? l->param_bytes : 0U);
+                        spec.block[0] = l->block[0]; spec.block[1] = l->block[1]; spec.block[2] = l->block[2];
+                        spec.grid[0] = l->grid[0]; spec.grid[1] = l->grid[1]; spec.grid[2] = l->grid[2];
+                        spec.shared_bytes = l->shared_bytes;
+                        spec.regs_packed = raw_packed;
+                        spec.lmem_bytes = l->lmem_bytes;
+                        spec.max_smem = max_smem;
+                        spec.target_smem_cfg = target_smem_cfg;
+                        spec.data_dirty = data_dirty ? 1U : 0U;
+                        spec.is_first = (s == 0U) ? 1U : 0U;
+                        spec.is_last = (s + 1U == n) ? 1U : 0U;
+                        spec.sass_ver = 0x86U;
+                        spec.cb0_va = va_cb;
+                        spec.next_qmd_va = (s + 1U < n) ? (0x8040400000ULL + (144ULL + (uint64_t)(slot + 1U)) * 4096ULL) : 0ULL;
+                        spec.sem_va = va_sem;
+                        spec.sem_tag = tag;
+                        spec.code_bytes = (l->prog_id == 0xFFFFU) ? 0U : dc->batch_code_bytes[s];
+                        spec.code_va = s_code_va;
+                        spec.cb2_va = s_cb2_va;
+                        spec.cb2_bytes = s_cb2_sz;
+                        spec.cb3_va = (dc->batch_cb3_va[s] && dc->batch_cb3_sz[s]) ? dc->batch_cb3_va[s] : va_cb3;
+                        spec.cb3_bytes = (dc->batch_cb3_va[s] && dc->batch_cb3_sz[s]) ? dc->batch_cb3_sz[s] : cb3_bytes;
+                        spec.cb4_va = (dc->batch_cb4_va[s] && dc->batch_cb4_sz[s]) ? dc->batch_cb4_va[s] : va_cb4;
+                        spec.cb4_bytes = (dc->batch_cb4_va[s] && dc->batch_cb4_sz[s]) ? dc->batch_cb4_sz[s] : cb4_bytes;
+                        gcl_cuda_rs_um_qmd_build_node(qmd, 64U, &spec);
+                        (void)max_smem_cfg; (void)smem_aligned; (void)smem_cfg; (void)barriers;
                     }
 
                     uint64_t va_qmd_head = 0x8040400000ULL + (144ULL + (uint64_t)slot_base) * 4096ULL;
@@ -2585,10 +2569,7 @@ static void gcl_peer_stat(int path, int src, int dst, size_t len) {
 /* Absorb tiny tails into the last pinned chunk. The physical staging
  * allocation stays 8 MiB even when the pipeline stride is smaller. */
 static size_t gcl_peer_chunk(size_t remaining, size_t stride, int pinned) {
-    if (remaining <= stride) return remaining;
-    if (pinned && remaining <= GCL_P2P_CHUNK && remaining - stride <= 4096U)
-        return remaining;
-    return stride;
+    return gcl_cuda_rs_peer_chunk(remaining, stride, pinned, GCL_P2P_CHUNK);
 }
 static CUresult gcl_cross_copy(gcl_drv_buf *bs, gcl_drv_buf *bd, uint64_t os, uint64_t od, size_t ByteCount) {
     CUresult r = flush_dev_batch(bs->dev);
@@ -3762,14 +3743,11 @@ DLLEXPORT CUresult cuModuleLoadFatBinary(CUmodule *m, const void *fatCubin) { re
 static uint64_t fnv1a64(const char *s) { return gcl_cuda_rs_fatbin_fnv1a64_cstr((const uint8_t *)s, 4096U); }
 
 static void gcl_bloom_add(uint64_t b[2], uint64_t h) {
-    b[0] |= (1ULL << (h & 63U)) | (1ULL << ((h >> 6) & 63U));
-    b[1] |= (1ULL << ((h >> 12) & 63U)) | (1ULL << ((h >> 18) & 63U));
+    gcl_cuda_rs_bloom_add(b, h);
 }
 
 static int gcl_bloom_may_have(const uint64_t b[2], uint64_t h) {
-    uint64_t m0 = (1ULL << (h & 63U)) | (1ULL << ((h >> 6) & 63U));
-    uint64_t m1 = (1ULL << ((h >> 12) & 63U)) | (1ULL << ((h >> 18) & 63U));
-    return ((b[0] & m0) == m0) && ((b[1] & m1) == m1);
+    return gcl_cuda_rs_bloom_may_have(b, h);
 }
 
 static void mod_build_sh_ht(gcl_drv_mod *m) {

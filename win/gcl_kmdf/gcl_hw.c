@@ -24,6 +24,43 @@ extern u32  gcl_rs_qmd_max_smem_for_boot0(u32 boot0);
 extern u32  gcl_rs_qmd_sass_ver_for_boot0(u32 boot0);
 extern u32  gcl_rs_qmd_lmem_high_size(u32 lmem_bytes);
 extern u32  gcl_rs_qmd_unpack_regs(u32 packed, u32 *out_barriers, u32 *out_carve_hint);
+typedef struct _GCL_RS_QMD_SPEC {
+    u32 block[3];
+    u32 grid[3];
+    u32 shared_bytes;
+    u32 regs_packed;
+    u32 lmem_bytes;
+    u32 boot0;
+    u64 cb0_va;
+    u32 cb0_size;
+    u32 qmd5;
+    u64 code_va;
+    u32 code_bytes;
+    u32 is_last_batch;
+    u32 dep_cnt;
+    u32 dep_action;
+    u64 next_qmd_va;
+    u64 sem_va;
+    u32 sem_val;
+    u32 sem_release_wfi;
+    u64 cb2_va;
+    u32 cb2_bytes;
+    u32 cb2_inv;
+    u64 cb3_va;
+    u32 cb3_bytes;
+    u32 cb3_inv;
+    u64 cb4_va;
+    u32 cb4_bytes;
+    u32 cb4_inv;
+    u32 pad;
+} GCL_RS_QMD_SPEC;
+C_ASSERT(sizeof(GCL_RS_QMD_SPEC) == 160);
+extern u32  gcl_rs_cb0_fill_header(u32 *cb, u32 cb_words, const u32 *block, const u32 *grid, u64 va_cb);
+extern u32  gcl_rs_qmd_build_node(u32 *qmd, u32 qmd_words, const GCL_RS_QMD_SPEC *spec);
+extern u32  gcl_rs_qmd_patch_fast(u32 *cb, u32 cb_words, u32 *qmd, u32 qmd_words, const u32 *block, const u32 *grid, u64 va_cb, u32 boot0, u32 regs_packed, u32 cb3_bytes, u32 cb4_bytes, u32 tag);
+extern u32  gcl_rs_dag_scan_header(const u64 *rep3, u32 count, u32 emit_state, u32 has_lmem, u32 has_tex, u32 tex_gen, u32 max_chunk_bytes, u32 *out_used_sem_mask, u32 *out_push_words, u32 *out_push_bytes);
+extern u32  gcl_rs_dag_emit_pushbuf(u32 *out, u32 out_cap_words, const u64 *rep3, const u32 *node_qmd_off, u32 count, u64 base_va, u64 dag_sem_base, u32 used_sem_mask, u32 emit_state, u32 compute_class, u64 lmem_va, u64 lmem_per_tpc, u32 has_tex, u32 tex_gen, u64 tsc_va, u64 tic_va, u32 *out_lmem_patch_off);
+extern void gcl_rs_hw_decode_telemetry(u32 raw_tsens, u32 raw_t0, u32 pwm_div, u32 pwm_act, u32 raw_gpc_pll, u32 raw_mpll, u32 raw_pgraph, u32 pending, u32 boost_word, u32 vm_word44, u64 *out6);
 extern u64  gcl_mmu_pte_sys(u64 pa);
 extern u64  gcl_mmu_pte_sys_cached(u64 pa);
 extern u64  gcl_mmu_pte_vid(u64 pa);
@@ -962,95 +999,82 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
                       : (Hw->PendingMeta[0].Cb2Va == 0ULL && Hw->LastCb2Bytes == 0U &&
                          Hw->LastCodeVa != 0ULL && Hw->LastCodeVa == Hw->PendingMeta[0].CodeVa)));
 
-        RtlZeroMemory(cb, 0x160);
-        cb[0] = l->block[0] ? l->block[0] : 1U;
-        cb[1] = l->block[1] ? l->block[1] : 1U;
-        cb[2] = l->block[2] ? l->block[2] : 1U;
-        cb[3] = l->grid[0] ? l->grid[0] : 1U;
-        cb[4] = l->grid[1] ? l->grid[1] : 1U;
-        cb[5] = l->grid[2] ? l->grid[2] : 1U;
-        cb[6] = 0xfe000000U;
-        cb[7] = 0U;
-        cb[8] = 0xff000000U;
-        cb[9] = 0U;
-        cb[10] = 0x00fffdc0U;
-        cb[11] = 0U;
-        cb[16] = (u32)vaCb;
-        cb[17] = (u32)(vaCb >> 32);
+        gcl_rs_cb0_fill_header(cb, 0x160U / 4U, l->block, l->grid, vaCb);
         if (l->param_bytes && l->param_bytes <= sizeof(l->params)) {
             RtlCopyMemory((PUCHAR)cb + 0x160, l->params, l->param_bytes);
         }
 
         if (!fastQmd0) {
-            RtlZeroMemory(qmd, 64 * sizeof(u32));
-            qmd[4] = 1U << 6;
-            /* Only issue expensive L1_SYSMEMBAR on the final QMD before semaphore release */
-            qmd[11] = ((s + 1U == count) ? (1U << 16) : 0U) | (1U << 26);
+            GCL_RS_QMD_SPEC spec;
+            RtlZeroMemory(&spec, sizeof(spec));
+            spec.block[0] = l->block[0]; spec.block[1] = l->block[1]; spec.block[2] = l->block[2];
+            spec.grid[0] = l->grid[0]; spec.grid[1] = l->grid[1]; spec.grid[2] = l->grid[2];
+            spec.shared_bytes = l->shared_bytes;
+            spec.regs_packed = l->regs;
+            spec.lmem_bytes = l->lmem_bytes;
+            spec.boot0 = Hw->Boot0;
+            spec.cb0_va = vaCb;
+            spec.cb0_size = 0x160U + 4096U;
+            spec.qmd5 = (s == 0 && Hw->DataDirty) ? (0x3fU << 26)
+                      : (useMeta ? (s == 0 ? (0x28U << 26) : (0x08U << 26))
+                      : (codeChanged ? (0x3fU << 26) : 0U));
+            spec.code_va = useMeta ? Hw->PendingMeta[s].CodeVa : vaCode;
+            spec.code_bytes = useMeta ? Hw->PendingMeta[s].CodeBytes : Hw->PendingCodeBytes;
+            spec.is_last_batch = (s + 1U == count) ? 1U : 0U;
+            if (s + 1U < count) {
+                spec.next_qmd_va = GCL_CTRL_VA_BASE + (144ULL + (u64)(slot + 1U)) * GCL_PG;
+                spec.dep_action = 1U;
+            }
             if (s + 1U == count) {
-                /* Release semaphore on the final QMD in the batch */
-                qmd[24] = (u32)vaSem;
-                qmd[25] = (u32)(vaSem >> 32) | (1U << 19) | (1U << 23) | (1U << 30);
+                spec.sem_va = vaSem;
+                spec.sem_val = tag;
+                spec.sem_release_wfi = 1U;
             }
-            qmd[32] = (u32)vaCb;
-            qmd[33] = (u32)(vaCb >> 32) | (1U << 18) | (((0x160U + 4096U) / 16U) << 19);
-            u64 sCodeVa = useMeta ? Hw->PendingMeta[s].CodeVa : vaCode;
-            qmd[48] = (u32)sCodeVa;
-            qmd[49] = (u32)(sCodeVa >> 32);
-            qmd[51] = GclSassVersionForBoot0(Hw->Boot0) << 24;
-            GclApplyQmdPrefetch(qmd, sCodeVa, useMeta ? Hw->PendingMeta[s].CodeBytes : Hw->PendingCodeBytes);
-        }
-        qmd[23] = (barriers << 27); /* NVC7C0_QMDV03_00_BARRIER_COUNT MW(767:763) from EIATTR_NUM_BARRIERS */
-        qmd[5] = (s == 0 && Hw->DataDirty) ? (0x3fU << 26)
-               : (useMeta ? (s == 0 ? (0x28U << 26) : (0x08U << 26))
-               : (codeChanged ? (0x3fU << 26) : 0U));
-        if (s + 1U < count) {
-            u64 nextVaQmd = GCL_CTRL_VA_BASE + (144ULL + (u64)(slot + 1U)) * GCL_PG;
-            qmd[15] = (u32)(nextVaQmd >> 8);
-            qmd[16] = 1U | (1U << 1) | (1U << 4); /* DEPENDENT_QMD0: ENABLE | ACTION_SCHEDULE | PREFETCH */
-        }
-        qmd[12] = cb[3];
-        qmd[13] = cb[4];
-        qmd[14] = cb[5];
-        qmd[17] = (smemAligned & 0x3ffffU) | (smemCfg << 18) | (maxSmemCfg << 25);
-        qmd[18] = (3U << 4) | (cb[0] << 16);
-        qmd[19] = cb[1] | (cb[2] << 16);
-        qmd[20] = 1U | (regs << 8) | (targetSmemCfg << 17);
-        qmd[50] = lmemAligned & 0x00ffffffU; /* NVC6C0_QMDV03_00_SHADER_LOCAL_MEMORY_HIGH_SIZE */
-        if (s + 1U == count) {
+            if (useMeta && Hw->PendingMeta[s].Cb2Va && Hw->PendingMeta[s].Cb2Bytes > 0U && Hw->PendingMeta[s].Cb2Bytes <= GCL_CB2_MAX_BYTES) {
+                spec.cb2_va = Hw->PendingMeta[s].Cb2Va; spec.cb2_bytes = Hw->PendingMeta[s].Cb2Bytes; spec.cb2_inv = 1U;
+            } else if (!useMeta && Hw->PendingCb2 && Hw->PendingCb2Bytes > 0U && Hw->PendingCb2Bytes <= GCL_CB2_MAX_BYTES) {
+                spec.cb2_va = vaCb2; spec.cb2_bytes = Hw->PendingCb2Bytes; spec.cb2_inv = 1U;
+            }
+            spec.cb3_va = (useMeta && Hw->PendingMeta[s].Cb3Va && Hw->PendingMeta[s].Cb3Bytes) ? Hw->PendingMeta[s].Cb3Va : GCL_CB3_EXT_VA;
+            spec.cb3_bytes = (useMeta && Hw->PendingMeta[s].Cb3Va && Hw->PendingMeta[s].Cb3Bytes) ? Hw->PendingMeta[s].Cb3Bytes : Hw->Cb3Bytes;
+            spec.cb3_inv = 1U;
+            spec.cb4_va = (useMeta && Hw->PendingMeta[s].Cb4Va && Hw->PendingMeta[s].Cb4Bytes) ? Hw->PendingMeta[s].Cb4Va : GCL_CB4_EXT_VA;
+            spec.cb4_bytes = (useMeta && Hw->PendingMeta[s].Cb4Va && Hw->PendingMeta[s].Cb4Bytes) ? Hw->PendingMeta[s].Cb4Bytes : Hw->Cb4Bytes;
+            spec.cb4_inv = 1U;
+            gcl_rs_qmd_build_node(qmd, 64U, &spec);
+        } else {
+            qmd[23] = (barriers << 27);
+            qmd[5] = (s == 0 && Hw->DataDirty) ? (0x3fU << 26)
+                   : (useMeta ? (s == 0 ? (0x28U << 26) : (0x08U << 26))
+                   : (codeChanged ? (0x3fU << 26) : 0U));
+            qmd[12] = cb[3];
+            qmd[13] = cb[4];
+            qmd[14] = cb[5];
+            qmd[17] = (smemAligned & 0x3ffffU) | (smemCfg << 18) | (maxSmemCfg << 25);
+            qmd[18] = (3U << 4) | (cb[0] << 16);
+            qmd[19] = cb[1] | (cb[2] << 16);
+            qmd[20] = 1U | (regs << 8) | (targetSmemCfg << 17);
+            qmd[50] = lmemAligned & 0x00ffffffU;
             qmd[26] = tag;
-        }
-        if (useMeta) {
-            if (Hw->PendingMeta[s].Cb2Va && Hw->PendingMeta[s].Cb2Bytes > 0 && Hw->PendingMeta[s].Cb2Bytes <= GCL_CB2_MAX_BYTES) {
-                u64 sCb2Va = Hw->PendingMeta[s].Cb2Va;
-                u32 c2Units = (Hw->PendingMeta[s].Cb2Bytes + 15U) / 16U;
-                qmd[20] |= (1U << 2); /* CB2 valid */
-                qmd[36] = (u32)sCb2Va;
-                qmd[37] = (u32)(sCb2Va >> 32) | (1U << 18) | (c2Units << 19);
+            {
+                u64 vaCb3 = (useMeta && Hw->PendingMeta[s].Cb3Va && Hw->PendingMeta[s].Cb3Bytes) ? Hw->PendingMeta[s].Cb3Va : GCL_CB3_EXT_VA;
+                u32 lenCb3 = (useMeta && Hw->PendingMeta[s].Cb3Va && Hw->PendingMeta[s].Cb3Bytes) ? Hw->PendingMeta[s].Cb3Bytes : Hw->Cb3Bytes;
+                if (lenCb3 > 0 && lenCb3 <= GCL_CB3_MAX_BYTES) {
+                    u32 c3Units = (lenCb3 + 15U) / 16U;
+                    qmd[20] |= (1U << 3);
+                    qmd[38] = (u32)vaCb3;
+                    qmd[39] = (u32)(vaCb3 >> 32) | (1U << 18) | (c3Units << 19);
+                }
             }
-        } else if (Hw->PendingCb2 && Hw->PendingCb2Bytes > 0 && Hw->PendingCb2Bytes <= GCL_CB2_MAX_BYTES) {
-            u32 c2Units = (Hw->PendingCb2Bytes + 15U) / 16U;
-            qmd[20] |= (1U << 2); /* CB2 valid */
-            qmd[36] = (u32)vaCb2;
-            qmd[37] = (u32)(vaCb2 >> 32) | (1U << 18) | (c2Units << 19);
-        }
-        {
-            u64 vaCb3 = (useMeta && Hw->PendingMeta[s].Cb3Va && Hw->PendingMeta[s].Cb3Bytes) ? Hw->PendingMeta[s].Cb3Va : GCL_CB3_EXT_VA;
-            u32 lenCb3 = (useMeta && Hw->PendingMeta[s].Cb3Va && Hw->PendingMeta[s].Cb3Bytes) ? Hw->PendingMeta[s].Cb3Bytes : Hw->Cb3Bytes;
-            if (lenCb3 > 0 && lenCb3 <= GCL_CB3_MAX_BYTES) {
-                u32 c3Units = (lenCb3 + 15U) / 16U;
-                qmd[20] |= (1U << 3); /* CB3 valid */
-                qmd[38] = (u32)vaCb3;
-                qmd[39] = (u32)(vaCb3 >> 32) | (1U << 18) | (c3Units << 19);
-            }
-        }
-        {
-            u64 vaCb4 = (useMeta && Hw->PendingMeta[s].Cb4Va && Hw->PendingMeta[s].Cb4Bytes) ? Hw->PendingMeta[s].Cb4Va : GCL_CB4_EXT_VA;
-            u32 lenCb4 = (useMeta && Hw->PendingMeta[s].Cb4Va && Hw->PendingMeta[s].Cb4Bytes) ? Hw->PendingMeta[s].Cb4Bytes : Hw->Cb4Bytes;
-            if (lenCb4 > 0 && lenCb4 <= GCL_CB4_MAX_BYTES) {
-                u32 c4Units = (lenCb4 + 15U) / 16U;
-                qmd[20] |= (1U << 4); /* CB4 valid */
-                qmd[40] = (u32)vaCb4;
-                qmd[41] = (u32)(vaCb4 >> 32) | (1U << 18) | (c4Units << 19);
+            {
+                u64 vaCb4 = (useMeta && Hw->PendingMeta[s].Cb4Va && Hw->PendingMeta[s].Cb4Bytes) ? Hw->PendingMeta[s].Cb4Va : GCL_CB4_EXT_VA;
+                u32 lenCb4 = (useMeta && Hw->PendingMeta[s].Cb4Va && Hw->PendingMeta[s].Cb4Bytes) ? Hw->PendingMeta[s].Cb4Bytes : Hw->Cb4Bytes;
+                if (lenCb4 > 0 && lenCb4 <= GCL_CB4_MAX_BYTES) {
+                    u32 c4Units = (lenCb4 + 15U) / 16U;
+                    qmd[20] |= (1U << 4);
+                    qmd[40] = (u32)vaCb4;
+                    qmd[41] = (u32)(vaCb4 >> 32) | (1U << 18) | (c4Units << 19);
+                }
             }
         }
 
@@ -4205,6 +4229,7 @@ NTSTATUS GclHwGraphBuild(
     ULONG *nodeCbOff = NULL;
     ULONG *nodeCbSize = NULL;
     ULONG *nodeQmdOff = NULL;
+    u64 *rep3Arr = NULL;
     u64 vaSem = GCL_CTRL_VA_BASE + 12ULL * GCL_PG;
     u64 vaTailQmd = GCL_CTRL_VA_BASE + 144ULL * GCL_PG;
     u64 baseVa;
@@ -4218,6 +4243,7 @@ NTSTATUS GclHwGraphBuild(
     ULONG pushBytes = 0U;
     ULONG usedSemMask = 0U;
     ULONG numUsedSems = 0U;
+    BOOLEAN emitDagState = FALSE;
     u64 dagSemBase = 0ULL;
     NTSTATUS status = STATUS_SUCCESS;
 
@@ -4256,10 +4282,12 @@ NTSTATUS GclHwGraphBuild(
     }
     if (slot == GCL_MAX_GRAPHS) { Hw->GraphBuildDiag[3] = 2ULL; return STATUS_INSUFFICIENT_RESOURCES; }
 
-    nodeCbOff = (ULONG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)Count * 3U * sizeof(ULONG), 'g6LG');
-    if (!nodeCbOff) { Hw->GraphBuildDiag[3] = 3ULL; return STATUS_INSUFFICIENT_RESOURCES; }
+    rep3Arr = (u64 *)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)Count * (sizeof(u64) + 3U * sizeof(ULONG)), 'g6LG');
+    if (!rep3Arr) { Hw->GraphBuildDiag[3] = 3ULL; return STATUS_INSUFFICIENT_RESOURCES; }
+    nodeCbOff = (ULONG *)(rep3Arr + Count);
     nodeCbSize = nodeCbOff + Count;
     nodeQmdOff = nodeCbSize + Count;
+    for (s = 0; s < Count; s++) rep3Arr[s] = Items[s].rep[3];
 
     isDag = (Count >= 2U && (Items[0].rep[3] & GCL6_DAG_FLAG_VALID) != 0ULL) ? TRUE : FALSE;
     for (s = 0; s < Count; s++) {
@@ -4274,51 +4302,24 @@ NTSTATUS GclHwGraphBuild(
         totalBytes += 256U;
     }
     if (isDag) {
-        ULONG numHeads = 0U, numJoins = 0U, depResetNodes = 0U;
-        BOOLEAN emitDagState = (!Hw->ChannelStateInit ||
-                                Hw->ChannelStateLmemVa != Hw->LocalMemVa ||
-                                Hw->ChannelStateLmemTpc != Hw->LocalMemPerTpc ||
-                                Hw->ChannelStateTexGen != Hw->TexPoolGen) ? TRUE : FALSE;
-        ULONG hdrWords = emitDagState
-            ? (8U + (Hw->LocalMemVa != 0ULL ? 7U : 0U) + (Hw->TexPoolBuf.Pa != 0ULL ? (Hw->TexPoolGen ? 12U : 8U) : 0U))
-            : 0U;
-        for (s = 0; s < Count; s++) {
-            if (Items[s].rep[3] & GCL6_DAG_FLAG_HEAD) numHeads++;
-            if (((Items[s].rep[3] >> GCL6_DAG_DEP_CNT_SHIFT) & GCL6_DAG_DEP_CNT_MASK) > 0ULL) depResetNodes++;
-            if (s + 1U < Count && (Items[s].rep[3] & GCL6_DAG_FLAG_TAIL_SEM)) {
-                ULONG semSlot = (ULONG)((Items[s].rep[3] >> GCL6_DAG_SEM_SHIFT) & GCL6_DAG_SEM_MASK);
-                usedSemMask |= (1U << (semSlot & 15U));
-            }
-            if (Items[s].rep[3] & GCL6_DAG_FLAG_WAVE_JOIN) {
-                ULONG bankBase = (Items[s].rep[3] & GCL6_DAG_BANK_BIT) ? 8U : 0U;
-                ULONG nb = (ULONG)((Items[s].rep[3] >> GCL6_DAG_NBRANCH_SHIFT) & GCL6_DAG_NBRANCH_MASK);
-                ULONG b;
-                if (nb > 8U) { isDag = FALSE; break; }
-                for (b = 0U; b < nb && b < 8U; b++) {
-                    usedSemMask |= (1U << ((bankBase + b) & 15U));
-                }
-                numJoins += nb;
-            }
-        }
-        for (s = 0U; s < 16U; s++) {
-            if (usedSemMask & (1U << s)) numUsedSems++;
-        }
-        if (numHeads == 0U) {
+        emitDagState = (!Hw->ChannelStateInit ||
+                        Hw->ChannelStateLmemVa != Hw->LocalMemVa ||
+                        Hw->ChannelStateLmemTpc != Hw->LocalMemPerTpc ||
+                        Hw->ChannelStateTexGen != Hw->TexPoolGen) ? TRUE : FALSE;
+        if (!gcl_rs_dag_scan_header(rep3Arr, Count, emitDagState ? 1U : 0U,
+                Hw->LocalMemVa != 0ULL ? 1U : 0U, Hw->TexPoolBuf.Pa != 0ULL ? 1U : 0U,
+                Hw->TexPoolGen, GCL_CODE_ARENA_CHUNK_BYTES,
+                &usedSemMask, &pushWords, &pushBytes)) {
             isDag = FALSE;
+            pushWords = 0U;
+            pushBytes = 0U;
         } else {
-            pushWords = hdrWords + 4U * depResetNodes + 6U * numUsedSems + 4U * numHeads + 6U * numJoins;
-            pushBytes = (pushWords * 4U + 255U) & ~255U;
-            if (pushBytes + 256U > GCL_CODE_ARENA_CHUNK_BYTES) {
-                isDag = FALSE;
-                pushWords = 0U;
-                pushBytes = 0U;
-            } else {
-                pushOff = totalBytes;
-                totalBytes += pushBytes;
-                dagSemOff = totalBytes;
-                totalBytes += 256U;
-            }
+            pushOff = totalBytes;
+            totalBytes += pushBytes;
+            dagSemOff = totalBytes;
+            totalBytes += 256U;
         }
+        (void)numUsedSems;
     }
     if (!GclGraphFindSpace(Hw, totalBytes, &curOff)) {
         Hw->GraphBuildDiag[2] = (ULONGLONG)Hw->GraphArenaUsed;
@@ -4340,17 +4341,11 @@ NTSTATUS GclHwGraphBuild(
         const GCL_BATCH_META *m = &Metas[s];
         ULONG cbSz = nodeCbSize[s];
         ULONG need = cbSz + 256U;
-        u32 barriers = 1U, carveHint = 0U;
-        u32 regs = GclUnpackRegs(l->regs, &barriers, &carveHint);
-        u32 maxSmemCfg = GclSmemCfgForBytes(GclMaxSmemBytesForBoot0(Hw->Boot0));
-        u32 smemAligned = (l->shared_bytes + 255U) & ~255U;
-        u32 lmemAligned = GclLmemHighSize(l->lmem_bytes);
-        u32 smemCfg = GclSmemCfgForBytes(smemAligned);
-        u32 targetSmemCfg = GclCalcSmemTargetCfgEx(Hw->Boot0, smemAligned, regs, l->block[0], l->block[1], l->block[2], carveHint);
         u32 *cb;
         u32 *qmd;
         u64 vaCb = baseVa + (ULONGLONG)nodeCbOff[s];
         u64 sCodeVa = m->CodeVa;
+        GCL_RS_QMD_SPEC spec;
 
         if (!sCodeVa) { Hw->GraphBuildDiag[3] = 14ULL; status = STATUS_INVALID_PARAMETER; goto out; }
         if (chunkUsed + need > GCL_CODE_ARENA_CHUNK_BYTES) {
@@ -4362,21 +4357,7 @@ NTSTATUS GclHwGraphBuild(
         }
 
         cb = (u32 *)(stage + chunkUsed);
-        RtlZeroMemory(cb, cbSz);
-        cb[0] = l->block[0] ? l->block[0] : 1U;
-        cb[1] = l->block[1] ? l->block[1] : 1U;
-        cb[2] = l->block[2] ? l->block[2] : 1U;
-        cb[3] = l->grid[0] ? l->grid[0] : 1U;
-        cb[4] = l->grid[1] ? l->grid[1] : 1U;
-        cb[5] = l->grid[2] ? l->grid[2] : 1U;
-        cb[6] = 0xfe000000U;
-        cb[7] = 0U;
-        cb[8] = 0xff000000U;
-        cb[9] = 0U;
-        cb[10] = 0x00fffdc0U;
-        cb[11] = 0U;
-        cb[16] = (u32)vaCb;
-        cb[17] = (u32)(vaCb >> 32);
+        gcl_rs_cb0_fill_header(cb, cbSz / 4U, l->block, l->grid, vaCb);
         if (l->param_bytes && l->param_bytes <= sizeof(l->params)) {
             RtlCopyMemory((PUCHAR)cb + 0x160, l->params, l->param_bytes);
         }
@@ -4384,61 +4365,48 @@ NTSTATUS GclHwGraphBuild(
 
         qmd = (u32 *)(stage + chunkUsed);
         chunkUsed += 256U;
-        RtlZeroMemory(qmd, 64 * sizeof(u32));
-        ULONG depCnt = isDag ? (ULONG)((l->rep[3] >> GCL6_DAG_DEP_CNT_SHIFT) & GCL6_DAG_DEP_CNT_MASK) : 0U;
-        qmd[4] = (1U << 6) | ((depCnt & 0xFFFFU) << 14);
-        qmd[5] = (s == 0U) ? (0x28U << 26) : (0x08U << 26);
-        {
-            BOOLEAN hasTailSem = (isDag && (s + 1U < Count) && ((l->rep[3] & GCL6_DAG_FLAG_TAIL_SEM) != 0ULL)) ? TRUE : FALSE;
-            qmd[11] = ((s + 1U == Count) ? (1U << 16) : 0U) | (1U << 26);
-            qmd[12] = cb[3];
-            qmd[13] = cb[4];
-            qmd[14] = cb[5];
-            if (isDag) {
-                ULONG nextIdx = (ULONG)(l->rep[3] & GCL6_DAG_NEXT_MASK);
-                if (nextIdx < Count && nextIdx != s) {
-                    u64 nextVa = baseVa + (ULONGLONG)nodeQmdOff[nextIdx];
-                    u32 depAction = ((l->rep[3] & GCL6_DAG_FLAG_DEP_DECR) != 0ULL) ? 4U : 1U;
-                    qmd[15] = (u32)(nextVa >> 8);
-                    qmd[16] = (depAction == 4U) ? (1U | (4U << 1)) : (1U | (1U << 1) | (1U << 4));
-                }
-            } else if (s + 1U < Count) {
-                u64 nextVa = baseVa + (ULONGLONG)nodeQmdOff[s + 1U];
-                qmd[15] = (u32)(nextVa >> 8);
-                qmd[16] = 1U | (1U << 1) | (1U << 4);
+        RtlZeroMemory(&spec, sizeof(spec));
+        spec.block[0] = l->block[0]; spec.block[1] = l->block[1]; spec.block[2] = l->block[2];
+        spec.grid[0] = l->grid[0]; spec.grid[1] = l->grid[1]; spec.grid[2] = l->grid[2];
+        spec.shared_bytes = l->shared_bytes;
+        spec.regs_packed = l->regs;
+        spec.lmem_bytes = l->lmem_bytes;
+        spec.boot0 = Hw->Boot0;
+        spec.cb0_va = vaCb;
+        spec.cb0_size = cbSz;
+        spec.qmd5 = (s == 0U) ? (0x28U << 26) : (0x08U << 26);
+        spec.code_va = sCodeVa;
+        spec.code_bytes = m->CodeBytes;
+        spec.is_last_batch = (s + 1U == Count) ? 1U : 0U;
+        spec.dep_cnt = isDag ? (ULONG)((l->rep[3] >> GCL6_DAG_DEP_CNT_SHIFT) & GCL6_DAG_DEP_CNT_MASK) : 0U;
+        if (isDag) {
+            ULONG nextIdx = (ULONG)(l->rep[3] & GCL6_DAG_NEXT_MASK);
+            if (nextIdx < Count && nextIdx != s) {
+                spec.next_qmd_va = baseVa + (ULONGLONG)nodeQmdOff[nextIdx];
+                spec.dep_action = ((l->rep[3] & GCL6_DAG_FLAG_DEP_DECR) != 0ULL) ? 4U : 1U;
             }
-            qmd[17] = (smemAligned & 0x3ffffU) | (smemCfg << 18) | (maxSmemCfg << 25);
-            qmd[18] = (3U << 4) | (cb[0] << 16);
-            qmd[19] = cb[1] | (cb[2] << 16);
-            qmd[20] = 1U | (regs << 8) | (targetSmemCfg << 17);
-            qmd[23] = (barriers << 27);
-            if (hasTailSem) {
+            if ((s + 1U < Count) && ((l->rep[3] & GCL6_DAG_FLAG_TAIL_SEM) != 0ULL)) {
                 ULONG semSlot = (ULONG)((l->rep[3] >> GCL6_DAG_SEM_SHIFT) & GCL6_DAG_SEM_MASK);
-                u64 vaDagSem = dagSemBase + (u64)(semSlot & 15U) * 16ULL;
-                qmd[24] = (u32)vaDagSem;
-                qmd[25] = (u32)(vaDagSem >> 32) | (1U << 23) | (1U << 30);
-                qmd[26] = (waveIdx >> 1) + 1U;
+                spec.sem_va = dagSemBase + (u64)(semSlot & 15U) * 16ULL;
+                spec.sem_val = (waveIdx >> 1) + 1U;
             }
+        } else if (s + 1U < Count) {
+            spec.next_qmd_va = baseVa + (ULONGLONG)nodeQmdOff[s + 1U];
+            spec.dep_action = 1U;
         }
-        qmd[32] = (u32)vaCb;
-        qmd[33] = (u32)(vaCb >> 32) | (1U << 18) | ((cbSz / 16U) << 19);
         if (m->Cb2Va && m->Cb2Bytes > 0U && m->Cb2Bytes <= GCL_CB2_MAX_BYTES) {
-            u32 c2Units = (m->Cb2Bytes + 15U) / 16U;
-            u32 cb2Flags = (s == 0U || m->Cb2Va != prevCb2Va) ? (1U << 18) : 0U;
-            qmd[20] |= (1U << 2);
-            qmd[36] = (u32)m->Cb2Va;
-            qmd[37] = (u32)(m->Cb2Va >> 32) | cb2Flags | (c2Units << 19);
+            spec.cb2_va = m->Cb2Va;
+            spec.cb2_bytes = m->Cb2Bytes;
+            spec.cb2_inv = (s == 0U || m->Cb2Va != prevCb2Va) ? 1U : 0U;
             prevCb2Va = m->Cb2Va;
         }
         {
             u64 vaCb3 = (m->Cb3Va && m->Cb3Bytes) ? m->Cb3Va : GCL_CB3_EXT_VA;
             u32 lenCb3 = (m->Cb3Va && m->Cb3Bytes) ? m->Cb3Bytes : Hw->Cb3Bytes;
             if (lenCb3 > 0U && lenCb3 <= GCL_CB3_MAX_BYTES) {
-                u32 c3Units = (lenCb3 + 15U) / 16U;
-                u32 cb3Flags = (s == 0U || vaCb3 != prevCb3Va) ? (1U << 18) : 0U;
-                qmd[20] |= (1U << 3);
-                qmd[38] = (u32)vaCb3;
-                qmd[39] = (u32)(vaCb3 >> 32) | cb3Flags | (c3Units << 19);
+                spec.cb3_va = vaCb3;
+                spec.cb3_bytes = lenCb3;
+                spec.cb3_inv = (s == 0U || vaCb3 != prevCb3Va) ? 1U : 0U;
                 prevCb3Va = vaCb3;
             }
         }
@@ -4446,19 +4414,13 @@ NTSTATUS GclHwGraphBuild(
             u64 vaCb4 = (m->Cb4Va && m->Cb4Bytes) ? m->Cb4Va : GCL_CB4_EXT_VA;
             u32 lenCb4 = (m->Cb4Va && m->Cb4Bytes) ? m->Cb4Bytes : Hw->Cb4Bytes;
             if (lenCb4 > 0U && lenCb4 <= GCL_CB4_MAX_BYTES) {
-                u32 c4Units = (lenCb4 + 15U) / 16U;
-                u32 cb4Flags = (s == 0U || vaCb4 != prevCb4Va) ? (1U << 18) : 0U;
-                qmd[20] |= (1U << 4);
-                qmd[40] = (u32)vaCb4;
-                qmd[41] = (u32)(vaCb4 >> 32) | cb4Flags | (c4Units << 19);
+                spec.cb4_va = vaCb4;
+                spec.cb4_bytes = lenCb4;
+                spec.cb4_inv = (s == 0U || vaCb4 != prevCb4Va) ? 1U : 0U;
                 prevCb4Va = vaCb4;
             }
         }
-        qmd[48] = (u32)sCodeVa;
-        qmd[49] = (u32)(sCodeVa >> 32);
-        qmd[50] = lmemAligned & 0x00ffffffU;
-        qmd[51] = GclSassVersionForBoot0(Hw->Boot0) << 24;
-        GclApplyQmdPrefetch(qmd, sCodeVa, m->CodeBytes);
+        gcl_rs_qmd_build_node(qmd, 64U, &spec);
         if (isDag && (l->rep[3] & GCL6_DAG_FLAG_WAVE_JOIN)) waveIdx++;
     }
 
@@ -4475,103 +4437,12 @@ NTSTATUS GclHwGraphBuild(
         pb = (u32 *)(stage + chunkUsed);
         RtlZeroMemory(pb, pushBytes + 256U);
         Hw->Graphs[slot].LmemPatchOff = 0U;
-        if (!Hw->ChannelStateInit ||
-            Hw->ChannelStateLmemVa != Hw->LocalMemVa ||
-            Hw->ChannelStateLmemTpc != Hw->LocalMemPerTpc ||
-            Hw->ChannelStateTexGen != Hw->TexPoolGen) {
-            pb[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x000U >> 2);
-            pb[nw++] = Hw->ComputeClass ? Hw->ComputeClass : 0xc7c0U;
-            pb[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x2a0U >> 2);
-            pb[nw++] = 0U;
-            pb[nw++] = 0xfe000000U;
-            pb[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x7b0U >> 2);
-            pb[nw++] = 0U;
-            pb[nw++] = 0xff000000U;
-            if (Hw->LocalMemVa != 0ULL) {
-                Hw->Graphs[slot].LmemPatchOff = nw;
-                pb[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x790U >> 2);
-                pb[nw++] = (u32)(Hw->LocalMemVa >> 32) & 0x1ffffU;
-                pb[nw++] = (u32)Hw->LocalMemVa;
-                pb[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x2e4U >> 2);
-                pb[nw++] = (u32)(Hw->LocalMemPerTpc >> 32) & 0xffU;
-                pb[nw++] = (u32)Hw->LocalMemPerTpc;
-                pb[nw++] = 0xffU;
-            }
-            if (Hw->TexPoolBuf.Pa) {
-                pb[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x155cU >> 2);
-                pb[nw++] = (u32)(GCL_TSC_VA >> 32);
-                pb[nw++] = (u32)GCL_TSC_VA;
-                pb[nw++] = 255U;
-                pb[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x1574U >> 2);
-                pb[nw++] = (u32)(GCL_TIC_VA >> 32);
-                pb[nw++] = (u32)GCL_TIC_VA;
-                pb[nw++] = 1023U;
-                if (Hw->TexPoolGen) {
-                    pb[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x0244U >> 2);
-                    pb[nw++] = 0U;
-                    pb[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x1424U >> 2);
-                    pb[nw++] = 0U;
-                }
-            }
-        }
-        {
-            ULONG sb, lastDepPrelaunch = 0xFFFFFFFFU;
-            ULONG pbWaveIdx = 0U;
-            for (sb = 0U; sb < 16U; sb++) {
-                u64 vaDagSem;
-                if (!(usedSemMask & (1U << sb))) continue;
-                vaDagSem = dagSemBase + (u64)sb * 16ULL;
-                pb[nw++] = (1U << 29) | (5U << 16) | (0U << 13) | (0x5cU >> 2);
-                pb[nw++] = (u32)vaDagSem;
-                pb[nw++] = (u32)(vaDagSem >> 32) & 0xFFU;
-                pb[nw++] = 0U;
-                pb[nw++] = 0U;
-                pb[nw++] = 0x00000001U; /* OP_RELEASE | ONE_WORD (zero VRAM sem before wave 0) */
-            }
-            for (s = 0; s < Count; s++) {
-                u64 d = Items[s].rep[3];
-                if (d & GCL6_DAG_FLAG_HEAD) {
-                    ULONG j;
-                    for (j = s; j < Count; j++) {
-                        u64 dj = Items[j].rep[3];
-                        if (dj & GCL6_DAG_FLAG_DEP_DECR) {
-                            ULONG tgt = (ULONG)(dj & GCL6_DAG_NEXT_MASK);
-                            if (tgt < Count && tgt != lastDepPrelaunch) {
-                                u64 tva = baseVa + (ULONGLONG)nodeQmdOff[tgt];
-                                pb[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2b4U >> 2);
-                                pb[nw++] = (u32)(tva >> 8);
-                                pb[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2c0U >> 2);
-                                pb[nw++] = 3U; /* Pre-register DEPENDENCE_COUNTER QMD in SKED */
-                                lastDepPrelaunch = tgt;
-                            }
-                            break;
-                        }
-                        if (dj & GCL6_DAG_FLAG_WAVE_JOIN) break;
-                    }
-                    u64 qva = baseVa + (ULONGLONG)nodeQmdOff[s];
-                    pb[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2b4U >> 2);
-                    pb[nw++] = (u32)(qva >> 8);
-                    pb[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2c0U >> 2);
-                    pb[nw++] = 3U;
-                }
-                if (d & GCL6_DAG_FLAG_WAVE_JOIN) {
-                    ULONG bankBase = (d & GCL6_DAG_BANK_BIT) ? 8U : 0U;
-                    ULONG nb = (ULONG)((d >> GCL6_DAG_NBRANCH_SHIFT) & GCL6_DAG_NBRANCH_MASK);
-                    u32 waveVal = (pbWaveIdx >> 1) + 1U;
-                    ULONG b;
-                    for (b = 0; b < nb && b < 8U; b++) {
-                        u64 vaDagSem = dagSemBase + (u64)(bankBase + b) * 16ULL;
-                        pb[nw++] = (1U << 29) | (5U << 16) | (0U << 13) | (0x5cU >> 2);
-                        pb[nw++] = (u32)vaDagSem;
-                        pb[nw++] = (u32)(vaDagSem >> 32) & 0xFFU;
-                        pb[nw++] = waveVal;
-                        pb[nw++] = 0U;
-                        pb[nw++] = 0x00000003U; /* ACQ_CIRC_GEQ (L2-local VRAM DAG join, no TSG yield) */
-                    }
-                    pbWaveIdx++;
-                }
-            }
-        }
+        nw = gcl_rs_dag_emit_pushbuf(
+            pb, pushBytes / sizeof(u32), rep3Arr, nodeQmdOff, Count,
+            baseVa, dagSemBase, usedSemMask, emitDagState ? 1U : 0U,
+            Hw->ComputeClass, Hw->LocalMemVa, Hw->LocalMemPerTpc,
+            Hw->TexPoolBuf.Pa != 0ULL ? 1U : 0U, Hw->TexPoolGen,
+            GCL_TSC_VA, GCL_TIC_VA, &Hw->Graphs[slot].LmemPatchOff);
         pushWords = nw;
         if (nw > 0U) {
             if (nw > 30U * 1024U || nw > pushBytes / sizeof(ULONG)) {
@@ -4613,7 +4484,7 @@ NTSTATUS GclHwGraphBuild(
     *OutHandle = slot + 1U;
 out:
     if (pendingPush) ExFreePoolWithTag(pendingPush, 'g6DP');
-    if (nodeCbOff) ExFreePoolWithTag(nodeCbOff, 'g6LG');
+    if (rep3Arr) ExFreePoolWithTag(rep3Arr, 'g6LG');
     return status;
 }
 
@@ -4692,16 +4563,10 @@ NTSTATUS GclHwGraphUpdate(
         const GCL_BATCH_META *m = &Metas[s];
         ULONG cbSz = nodeCbSize[s];
         ULONG need = cbSz + 256U;
-        u32 barriers = 1U, carveHint = 0U;
-        u32 regs = GclUnpackRegs(l->regs, &barriers, &carveHint);
-        u32 maxSmemCfg = GclSmemCfgForBytes(GclMaxSmemBytesForBoot0(Hw->Boot0));
-        u32 smemAligned = (l->shared_bytes + 255U) & ~255U;
-        u32 lmemAligned = GclLmemHighSize(l->lmem_bytes);
-        u32 smemCfg = GclSmemCfgForBytes(smemAligned);
-        u32 targetSmemCfg = GclCalcSmemTargetCfgEx(Hw->Boot0, smemAligned, regs, l->block[0], l->block[1], l->block[2], carveHint);
         u32 *cb, *qmd;
         u64 vaCb = baseVa + (ULONGLONG)nodeCbOff[s];
         u64 sCodeVa = m->CodeVa;
+        GCL_RS_QMD_SPEC spec;
         if (!sCodeVa) { status = STATUS_INVALID_PARAMETER; goto out; }
         if (chunkUsed + need > GCL_CODE_ARENA_CHUNK_BYTES) {
             KeMemoryBarrier();
@@ -4712,16 +4577,7 @@ NTSTATUS GclHwGraphUpdate(
         }
 
         cb = (u32 *)(stage + chunkUsed);
-        RtlZeroMemory(cb, cbSz);
-        cb[0] = l->block[0] ? l->block[0] : 1U;
-        cb[1] = l->block[1] ? l->block[1] : 1U;
-        cb[2] = l->block[2] ? l->block[2] : 1U;
-        cb[3] = l->grid[0] ? l->grid[0] : 1U;
-        cb[4] = l->grid[1] ? l->grid[1] : 1U;
-        cb[5] = l->grid[2] ? l->grid[2] : 1U;
-        cb[6] = 0xfe000000U; cb[7] = 0U; cb[8] = 0xff000000U; cb[9] = 0U;
-        cb[10] = 0x00fffdc0U; cb[11] = 0U;
-        cb[16] = (u32)vaCb; cb[17] = (u32)(vaCb >> 32);
+        gcl_rs_cb0_fill_header(cb, cbSz / 4U, l->block, l->grid, vaCb);
         if (l->param_bytes && l->param_bytes <= sizeof(l->params)) {
             RtlCopyMemory((PUCHAR)cb + 0x160, l->params, l->param_bytes);
         }
@@ -4729,57 +4585,47 @@ NTSTATUS GclHwGraphUpdate(
 
         qmd = (u32 *)(stage + chunkUsed);
         chunkUsed += 256U;
-        RtlZeroMemory(qmd, 64 * sizeof(u32));
-        qmd[4] = 1U << 6;
-        qmd[5] = (s == 0U) ? (0x28U << 26) : (0x08U << 26);
-        {
-            BOOLEAN hasTailSem = (g->IsDag && (s + 1U < Count) && ((l->rep[3] & GCL6_DAG_FLAG_TAIL_SEM) != 0ULL)) ? TRUE : FALSE;
-            qmd[11] = ((s + 1U == Count) ? (1U << 16) : 0U) | (1U << 26);
-            qmd[12] = cb[3]; qmd[13] = cb[4]; qmd[14] = cb[5];
-            if (g->IsDag) {
-                ULONG nextIdx = (ULONG)(l->rep[3] & GCL6_DAG_NEXT_MASK);
-                if (nextIdx < Count && nextIdx != s) {
-                    u64 nextVa = baseVa + (ULONGLONG)nodeQmdOff[nextIdx];
-                    qmd[15] = (u32)(nextVa >> 8);
-                    qmd[16] = 1U | (1U << 1) | (1U << 4);
-                }
-            } else if (s + 1U < Count) {
-                u64 nextVa = baseVa + (ULONGLONG)nodeQmdOff[s + 1U];
-                qmd[15] = (u32)(nextVa >> 8);
-                qmd[16] = 1U | (1U << 1) | (1U << 4);
+        RtlZeroMemory(&spec, sizeof(spec));
+        spec.block[0] = l->block[0]; spec.block[1] = l->block[1]; spec.block[2] = l->block[2];
+        spec.grid[0] = l->grid[0]; spec.grid[1] = l->grid[1]; spec.grid[2] = l->grid[2];
+        spec.shared_bytes = l->shared_bytes;
+        spec.regs_packed = l->regs;
+        spec.lmem_bytes = l->lmem_bytes;
+        spec.boot0 = Hw->Boot0;
+        spec.cb0_va = vaCb;
+        spec.cb0_size = cbSz;
+        spec.qmd5 = (s == 0U) ? (0x28U << 26) : (0x08U << 26);
+        spec.code_va = sCodeVa;
+        spec.code_bytes = m->CodeBytes;
+        spec.is_last_batch = (s + 1U == Count) ? 1U : 0U;
+        if (g->IsDag) {
+            ULONG nextIdx = (ULONG)(l->rep[3] & GCL6_DAG_NEXT_MASK);
+            if (nextIdx < Count && nextIdx != s) {
+                spec.next_qmd_va = baseVa + (ULONGLONG)nodeQmdOff[nextIdx];
+                spec.dep_action = 1U;
             }
-            qmd[17] = (smemAligned & 0x3ffffU) | (smemCfg << 18) | (maxSmemCfg << 25);
-            qmd[18] = (3U << 4) | (cb[0] << 16);
-            qmd[19] = cb[1] | (cb[2] << 16);
-            qmd[20] = 1U | (regs << 8) | (targetSmemCfg << 17);
-            qmd[23] = (barriers << 27);
-            if (hasTailSem) {
+            if ((s + 1U < Count) && ((l->rep[3] & GCL6_DAG_FLAG_TAIL_SEM) != 0ULL)) {
                 ULONG semSlot = (ULONG)((l->rep[3] >> GCL6_DAG_SEM_SHIFT) & GCL6_DAG_SEM_MASK);
-                u64 vaDagSem = g->DagSemVa + (u64)(semSlot & 15U) * 16ULL;
-                qmd[24] = (u32)vaDagSem;
-                qmd[25] = (u32)(vaDagSem >> 32) | (1U << 23) | (1U << 30);
-                qmd[26] = (waveIdx >> 1) + 1U;
+                spec.sem_va = g->DagSemVa + (u64)(semSlot & 15U) * 16ULL;
+                spec.sem_val = (waveIdx >> 1) + 1U;
             }
+        } else if (s + 1U < Count) {
+            spec.next_qmd_va = baseVa + (ULONGLONG)nodeQmdOff[s + 1U];
+            spec.dep_action = 1U;
         }
-        qmd[32] = (u32)vaCb;
-        qmd[33] = (u32)(vaCb >> 32) | (1U << 18) | ((cbSz / 16U) << 19);
         if (m->Cb2Va && m->Cb2Bytes > 0U && m->Cb2Bytes <= GCL_CB2_MAX_BYTES) {
-            u32 c2Units = (m->Cb2Bytes + 15U) / 16U;
-            u32 cb2Flags = (s == 0U || m->Cb2Va != prevCb2Va) ? (1U << 18) : 0U;
-            qmd[20] |= (1U << 2);
-            qmd[36] = (u32)m->Cb2Va;
-            qmd[37] = (u32)(m->Cb2Va >> 32) | cb2Flags | (c2Units << 19);
+            spec.cb2_va = m->Cb2Va;
+            spec.cb2_bytes = m->Cb2Bytes;
+            spec.cb2_inv = (s == 0U || m->Cb2Va != prevCb2Va) ? 1U : 0U;
             prevCb2Va = m->Cb2Va;
         }
         {
             u64 vaCb3 = (m->Cb3Va && m->Cb3Bytes) ? m->Cb3Va : GCL_CB3_EXT_VA;
             u32 lenCb3 = (m->Cb3Va && m->Cb3Bytes) ? m->Cb3Bytes : Hw->Cb3Bytes;
             if (lenCb3 > 0U && lenCb3 <= GCL_CB3_MAX_BYTES) {
-                u32 c3Units = (lenCb3 + 15U) / 16U;
-                u32 cb3Flags = (s == 0U || vaCb3 != prevCb3Va) ? (1U << 18) : 0U;
-                qmd[20] |= (1U << 3);
-                qmd[38] = (u32)vaCb3;
-                qmd[39] = (u32)(vaCb3 >> 32) | cb3Flags | (c3Units << 19);
+                spec.cb3_va = vaCb3;
+                spec.cb3_bytes = lenCb3;
+                spec.cb3_inv = (s == 0U || vaCb3 != prevCb3Va) ? 1U : 0U;
                 prevCb3Va = vaCb3;
             }
         }
@@ -4787,19 +4633,13 @@ NTSTATUS GclHwGraphUpdate(
             u64 vaCb4 = (m->Cb4Va && m->Cb4Bytes) ? m->Cb4Va : GCL_CB4_EXT_VA;
             u32 lenCb4 = (m->Cb4Va && m->Cb4Bytes) ? m->Cb4Bytes : Hw->Cb4Bytes;
             if (lenCb4 > 0U && lenCb4 <= GCL_CB4_MAX_BYTES) {
-                u32 c4Units = (lenCb4 + 15U) / 16U;
-                u32 cb4Flags = (s == 0U || vaCb4 != prevCb4Va) ? (1U << 18) : 0U;
-                qmd[20] |= (1U << 4);
-                qmd[40] = (u32)vaCb4;
-                qmd[41] = (u32)(vaCb4 >> 32) | cb4Flags | (c4Units << 19);
+                spec.cb4_va = vaCb4;
+                spec.cb4_bytes = lenCb4;
+                spec.cb4_inv = (s == 0U || vaCb4 != prevCb4Va) ? 1U : 0U;
                 prevCb4Va = vaCb4;
             }
         }
-        qmd[48] = (u32)sCodeVa;
-        qmd[49] = (u32)(sCodeVa >> 32);
-        qmd[50] = lmemAligned & 0x00ffffffU;
-        qmd[51] = GclSassVersionForBoot0(Hw->Boot0) << 24;
-        GclApplyQmdPrefetch(qmd, sCodeVa, m->CodeBytes);
+        gcl_rs_qmd_build_node(qmd, 64U, &spec);
         if (g->IsDag && (l->rep[3] & GCL6_DAG_FLAG_WAVE_JOIN)) waveIdx++;
     }
     if (chunkUsed > 0U) {
@@ -5193,27 +5033,11 @@ NTSTATUS GclHwFastLaunch(
     ULONG spins = 0U;
 
     if (!tag) { tag = ++Hw->NextTag; *sem = 0; }
-    if (cb[0] != bx || cb[1] != by || cb[2] != bz) {
-        cb[0] = bx; cb[1] = by; cb[2] = bz;
-        qmd[18] = (3U << 4) | (bx << 16);
-        qmd[19] = by | (bz << 16);
-    }
-    if (cb[3] != gx || cb[4] != gy || cb[5] != gz) {
-        cb[3] = gx; cb[4] = gy; cb[5] = gz;
-        qmd[12] = gx; qmd[13] = gy; qmd[14] = gz;
-    }
-    {
-        u64 vaCb = GCL_CTRL_VA_BASE + 16ULL * GCL_PG;
-        if (cb[16] != (u32)vaCb || cb[17] != (u32)(vaCb >> 32)) {
-            cb[16] = (u32)vaCb;
-            cb[17] = (u32)(vaCb >> 32);
-        }
-    }
-    qmd[5]  = 0U;
-    qmd[17] = (1U << 18) | (GclSmemCfgForBytes(GclMaxSmemBytesForBoot0(Hw->Boot0)) << 25);
-    qmd[23] = (barriers << 27);
-    qmd[20] = 1U | (regs << 8) | (1U << 17) | (Hw->Cb3Bytes ? (1U << 3) : 0U) | (Hw->Cb4Bytes ? (1U << 4) : 0U);
-    qmd[26] = tag;
+    gcl_rs_qmd_patch_fast(
+        cb, 20U, qmd, 64U, Launch->block, Launch->grid,
+        GCL_CTRL_VA_BASE + 16ULL * GCL_PG, Hw->Boot0, Launch->regs,
+        Hw->Cb3Bytes, Hw->Cb4Bytes, tag);
+    (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz; (void)barriers; (void)carveHint; (void)regs;
     if (pb && pb <= sizeof(Launch->params)) {
         RtlCopyMemory((PUCHAR)cb + 0x160, Launch->params, pb);
     }
@@ -5276,70 +5100,25 @@ NTSTATUS GclHwSubmitKernel(
 
 VOID GclHwReadTelemetry(_Inout_ GCL_HW_CTX *Hw, _Out_writes_(6) ULONGLONG Out[6])
 {
-    ULONG tempC = 0U, fanPct = 0U, gpcMhz = 0U, memMhz = 0U, gpuUtil = 0U, memUtil = 0U, powerMw = 0U;
-    ULONG rawTsens = 0U, rawGpcPll = 0U, rawPgraph = 0U, rawPwm = 0U;
-    ULONG boostWord = Hw->VmWords[43];
+    ULONG rawTsens = 0U, rawT0 = 0U, pwmDiv = 0U, pwmAct = 0U, rawGpcPll = 0U, rawMpll = 0U, rawPgraph = 0U;
+    BOOLEAN pending = FALSE;
     RtlZeroMemory(Out, 6U * sizeof(ULONGLONG));
     if (Hw->Bar0 && Hw->Bar0Len >= 0x410000U) {
-        /* 1. Die Temperature: NV_THERM_TEMPENC (0x020460, Pascal/Turing/Ampere/Ada/Blackwell) + fallback 0x020400 */
-        rawTsens = READ_REGISTER_ULONG((volatile ULONG *)(Hw->Bar0 + 0x020460U));
-        if ((rawTsens & 0x20000000U) != 0U) {
-            tempC = (rawTsens & 0x0001fff8U) >> 8;
-        } else {
-            ULONG t0 = READ_REGISTER_ULONG((volatile ULONG *)(Hw->Bar0 + 0x020400U));
-            if ((t0 & 0xffU) > 0U && (t0 & 0xffU) < 125U) tempC = t0 & 0xffU;
-        }
-        /* 2. Fan PWM duty cycle (NV_THERM_PWM0/1 at 0x0200d8 / 0x0200dc) */
-        {
-            ULONG pwmDiv = READ_REGISTER_ULONG((volatile ULONG *)(Hw->Bar0 + 0x0200d8U)) & 0x0000ffffU;
-            ULONG pwmAct = READ_REGISTER_ULONG((volatile ULONG *)(Hw->Bar0 + 0x0200dcU)) & 0x0000ffffU;
-            rawPwm = (pwmDiv & 0xffffU) | ((pwmAct & 0xffffU) << 16);
-            if (pwmDiv > 0U && pwmAct <= pwmDiv) {
-                fanPct = (pwmAct * 100U) / pwmDiv;
-            }
-        }
-        /* 3. Live GPC/SM Clock from NV_PTRIM_SYS_GPCPLL_COEFF (0x00137004) */
+        rawTsens  = READ_REGISTER_ULONG((volatile ULONG *)(Hw->Bar0 + 0x020460U));
+        rawT0     = READ_REGISTER_ULONG((volatile ULONG *)(Hw->Bar0 + 0x020400U));
+        pwmDiv    = READ_REGISTER_ULONG((volatile ULONG *)(Hw->Bar0 + 0x0200d8U));
+        pwmAct    = READ_REGISTER_ULONG((volatile ULONG *)(Hw->Bar0 + 0x0200dcU));
         rawGpcPll = READ_REGISTER_ULONG((volatile ULONG *)(Hw->Bar0 + 0x00137004U));
-        {
-            ULONG mdiv = rawGpcPll & 0xffU;
-            ULONG ndiv = (rawGpcPll >> 8) & 0xffU;
-            ULONG pldiv = (rawGpcPll >> 16) & 0x3fU;
-            if (pldiv == 0U) pldiv = 1U;
-            if (mdiv > 0U && ndiv >= 10U) {
-                ULONG mhz = (27U * ndiv) / (mdiv * pldiv);
-                if (mhz >= 200U && mhz <= 3500U && (mhz != 864U)) gpcMhz = mhz;
-            }
-        }
-        /* 4. Live Memory Clock from NV_PTRIM_SYS_MPLL_COEFF (0x00132004) */
-        {
-            ULONG mpll = READ_REGISTER_ULONG((volatile ULONG *)(Hw->Bar0 + 0x00132004U));
-            ULONG mdiv = mpll & 0xffU;
-            ULONG ndiv = (mpll >> 8) & 0xffU;
-            ULONG pldiv = (mpll >> 16) & 0x3fU;
-            if (pldiv == 0U) pldiv = 1U;
-            if (mdiv > 0U && ndiv >= 10U) {
-                ULONG mhz = (27U * ndiv) / (mdiv * pldiv);
-                if (mhz >= 400U && mhz <= 15000U) memMhz = mhz;
-            }
-        }
-        /* 5. Live GPU busy state via NV_PGRAPH_STATUS (0x00400700) + pending hardware work */
+        rawMpll   = READ_REGISTER_ULONG((volatile ULONG *)(Hw->Bar0 + 0x00132004U));
         rawPgraph = READ_REGISTER_ULONG((volatile ULONG *)(Hw->Bar0 + 0x00400700U));
-        {
-            BOOLEAN pending = GclHwIsPending(Hw);
-            if (rawPgraph != 0U || pending) {
-                gpuUtil = (rawPgraph != 0U) ? 100U : 50U;
-                memUtil = (rawPgraph != 0U) ? 75U : 25U;
-            }
-        }
-        /* Estimate power from live thermal/clock/load if board sensor isn't directly exposed */
-        powerMw = 30000U + (gpuUtil * 2500U) + (tempC > 40U ? (tempC - 40U) * 1500U : 0U);
+        pending   = GclHwIsPending(Hw);
+        gcl_rs_hw_decode_telemetry(
+            rawTsens, rawT0, pwmDiv, pwmAct, rawGpcPll, rawMpll, rawPgraph,
+            pending ? 1U : 0U, Hw->VmWords[43], Hw->VmWords[44], Out);
+    } else {
+        Out[0] = ((ULONGLONG)Hw->VmWords[43] << 32);
+        Out[5] = ((ULONGLONG)Hw->VmWords[44] << 32);
     }
-    Out[0] = (ULONGLONG)(tempC & 0xffffU) | ((ULONGLONG)(fanPct & 0xffffU) << 16) | ((ULONGLONG)boostWord << 32);
-    Out[1] = (ULONGLONG)gpcMhz | ((ULONGLONG)memMhz << 32);
-    Out[2] = (ULONGLONG)gpuUtil | ((ULONGLONG)memUtil << 32);
-    Out[3] = (ULONGLONG)powerMw;
-    Out[4] = (ULONGLONG)rawTsens | ((ULONGLONG)rawGpcPll << 32);
-    Out[5] = (ULONGLONG)rawPgraph | ((ULONGLONG)Hw->VmWords[44] << 32);
 }
 
 int GclWinRmTake(void *port, u32 *cmd, u8 **buf, u32 *len)

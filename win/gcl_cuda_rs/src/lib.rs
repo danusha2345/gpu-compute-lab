@@ -8,6 +8,7 @@ pub mod graph_dag;
 pub mod lz4;
 pub mod pushbuf;
 pub mod qmd_v3;
+pub mod um_qmd;
 
 #[cfg(not(any(test, feature = "std")))]
 #[panic_handler]

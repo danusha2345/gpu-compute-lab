@@ -95,6 +95,7 @@
 #endif
 #define GCL_GRAPH_ARENA_MAX_BYTES (GCL_GRAPH_ARENA_MAX_CHUNKS * 2U * 1024U * 1024U) /* up to 320 MiB VRAM prebuilt QMD+CB0 */
 #define GCL_GRAPH_ARENA_VA_BASE (GCL_CTRL_EXT_VA_BASE + 0x2800000ULL) /* PDE0[20..179] */
+#define GCL_GRAPH_RING_PAGE 22U /* 16 x 256 B slots in unused KernelPushBuf page 22 */
 #define GCL_MAX_GRAPHS 16384U
 #define GCL_MAX_VA_SPANS 8192U
 #define GCL_MAX_VRAM_SPANS 8192U
@@ -156,6 +157,9 @@ typedef struct _GCL_PREBUILT_GRAPH {
     ULONG PushWords;
     ULONG *PushCpu;
     ULONG LmemPatchOff;
+    ULONGLONG BuiltLocalMemVa;
+    ULONGLONG BuiltLocalMemPerTpc;
+    ULONG LastTag;
     ULONG TailQmd[64];
 } GCL_PREBUILT_GRAPH;
 
@@ -250,6 +254,8 @@ typedef struct _GCL_HW_CTX {
     ULONG GraphArenaHint;
     ULONG GraphArenaBits[GCL_GRAPH_ARENA_MAX_BYTES / 256U / 32U];
     GCL_PREBUILT_GRAPH Graphs[GCL_MAX_GRAPHS];
+    ULONG GraphRingTag[16];
+    ULONG GraphRingNext;
     ULONG CodeArenaChunk;
     ULONG CodeArenaOff;
     ULONG Cb3Bytes;              /* CB3 (.nv.constant3) */

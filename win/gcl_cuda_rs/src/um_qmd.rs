@@ -43,6 +43,10 @@ pub struct UmQmdNodeSpec {
     pub pad: u32,
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<UmQmdNodeSpec>() == 144);
+};
+
 /// Writes the CB0 header (`cb[0..17]`), zeroes the header + trailing 256B padding after `params`.
 pub fn fill_um_cb0(
     cb_bytes: &mut [u8],

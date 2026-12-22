@@ -331,15 +331,7 @@ __declspec(dllexport) CUresult CUDAAPI cuvidDestroyVideoParser(void *obj) {
  * sets and the row layout before selecting it on a fresh sequence. */
 static int gcl_row_frame(const gcl_parser_t *ps, const uint8_t *buf, uint32_t end,
                          const uint32_t *offs, uint32_t count) {
-    if (!ps->row_sps || !ps->row_pps || ps->cabac || count != (uint32_t)ps->mb_h) return 0;
-    for (uint32_t r=0; r<count; ++r) {
-        uint32_t pos=offs[r], limit=r+1<count ? offs[r+1] : end;
-        if (limit>end || pos>=limit || limit-pos<6) return 0;
-        pos += buf[pos+2]==1 ? 3 : 4;
-        uint8_t hdr=buf[pos++];
-        if (!gcl_h264_check_row_slice_hdr(buf+pos, limit-pos, hdr, r*(uint32_t)ps->mb_w)) return 0;
-    }
-    return 1;
+    return gcl_h264_validate_row_frame(ps->row_sps, ps->row_pps, ps->cabac, ps->mb_w, ps->mb_h, buf, end, end, offs, count);
 }
 
 static CUresult parser_flush_frame(gcl_parser_t *ps, const uint8_t *buf, uint32_t end_off, uint32_t *slice_offs, uint32_t n_slices, int is_intra, int64_t ts) {
@@ -457,7 +449,8 @@ __declspec(dllexport) CUresult CUDAAPI cuvidParseVideoData(void *obj, GCL_CUVIDS
             }
             uint32_t fps_n=0, fps_d=0;
             int square=0;
-            if (gcl_h264_parse_sps(buf + nal_start + 1, next - nal_start - 1, &w, &h, &fps_n, &fps_d, &square) == 0 && w > 0 && h > 0) {
+            if (next > nal_start + 1 &&
+                gcl_h264_parse_sps(buf + nal_start + 1, next - nal_start - 1, &w, &h, &fps_n, &fps_d, &square) == 0 && w > 0 && h > 0) {
                 int dim_changed = (ps->width != w || ps->height != h);
                 if (dim_changed && ps->mf) {
                     if (gcl_mf_packet(ps,NULL,0,0)) { free(slice_offs); return CUDA_ERROR_INVALID_VALUE; }

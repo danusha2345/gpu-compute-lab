@@ -188,6 +188,98 @@ pub struct DagScheduleStats {
     pub nb3p: u32,
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<DagNodeDesc>() == 12);
+    assert!(core::mem::size_of::<DagScheduleStats>() == 40);
+};
+
+fn sort_u32_in_place(a: &mut [u32]) {
+    let n = a.len();
+    let mut gap = n / 2;
+    while gap > 0 {
+        for i in gap..n {
+            let tmp = a[i];
+            let mut j = i;
+            while j >= gap && a[j - gap] > tmp {
+                a[j] = a[j - gap];
+                j -= gap;
+            }
+            a[j] = tmp;
+        }
+        gap /= 2;
+    }
+}
+
+/// Atomically validates and applies an edge addition (`remove == false`) or removal (`remove == true`)
+/// over a sorted `edges[..*edge_count]` array of packed `(dst << 16) | src` values (`gcl_edit_edges`).
+///
+/// Rejects duplicate entries in `delta`, missing edges on removal, existing edges on addition,
+/// or insufficient capacity in `edges`, without mutating `edges[..*edge_count]`.
+pub fn edit_sorted_edges(
+    edges: &mut [u32],
+    edge_count: &mut u32,
+    delta: &mut [u32],
+    remove: bool,
+) -> bool {
+    let cnt = *edge_count as usize;
+    let n = delta.len();
+    if cnt > edges.len() {
+        return false;
+    }
+    if n == 0 {
+        return true;
+    }
+    if remove {
+        if n > cnt {
+            return false;
+        }
+    } else if cnt.checked_add(n).is_none_or(|tot| tot > edges.len()) {
+        return false;
+    }
+
+    sort_u32_in_place(delta);
+    for i in 0..n {
+        if i > 0 && delta[i] == delta[i - 1] {
+            return false;
+        }
+        let present = edges[..cnt].binary_search(&delta[i]).is_ok();
+        if present != remove {
+            return false;
+        }
+    }
+
+    if remove {
+        let mut w = 0usize;
+        let mut j = 0usize;
+        for i in 0..cnt {
+            if j < n && edges[i] == delta[j] {
+                j += 1;
+            } else {
+                edges[w] = edges[i];
+                w += 1;
+            }
+        }
+        *edge_count = w as u32;
+    } else {
+        let new_cnt = cnt + n;
+        let mut ie = cnt;
+        let mut id = n;
+        let mut out = new_cnt;
+        while id > 0 {
+            out -= 1;
+            if ie > 0 && edges[ie - 1] > delta[id - 1] {
+                ie -= 1;
+                edges[out] = edges[ie];
+            } else {
+                id -= 1;
+                edges[out] = delta[id];
+            }
+        }
+        *edge_count = new_cnt as u32;
+    }
+    true
+}
+
 /// Pure `no_std` port of the multi-stream wave DAG scheduler in `gcl_nvcuda.c:7278-7398`.
 ///
 /// Writes packed `GCL6_DAG_*` descriptors into `out_descs[..run]`. Returns `None` if slice
@@ -586,5 +678,35 @@ mod tests {
         assert_eq!(st.scheduled, 0);
         assert_eq!(descs, [0, 0, 0]);
         assert!(schedule_dag_run(&[0, 1], &[-1], &mut descs, 0, false).is_none());
+    }
+
+    #[test]
+    fn edit_sorted_edges_add_remove_and_reject_dups() {
+        let mut edges = [0u32; 8];
+        let mut cnt = 0u32;
+        let mut add1 = [(2u32 << 16) | 0, (1u32 << 16) | 0, (3u32 << 16) | 1];
+        assert!(edit_sorted_edges(&mut edges, &mut cnt, &mut add1, false));
+        assert_eq!(cnt, 3);
+        assert_eq!(&edges[..3], &[(1 << 16) | 0, (2 << 16) | 0, (3 << 16) | 1]);
+
+        // Duplicate add rejected without mutation
+        let mut dup = [(2u32 << 16) | 0];
+        assert!(!edit_sorted_edges(&mut edges, &mut cnt, &mut dup, false));
+        assert_eq!(cnt, 3);
+
+        // Duplicate within delta rejected
+        let mut self_dup = [(4u32 << 16) | 2, (4u32 << 16) | 2];
+        assert!(!edit_sorted_edges(&mut edges, &mut cnt, &mut self_dup, false));
+
+        // Remove subset
+        let mut rem = [(3u32 << 16) | 1, (1u32 << 16) | 0];
+        assert!(edit_sorted_edges(&mut edges, &mut cnt, &mut rem, true));
+        assert_eq!(cnt, 1);
+        assert_eq!(edges[0], (2 << 16) | 0);
+
+        // Removing missing edge rejected
+        let mut rem_miss = [(1u32 << 16) | 0];
+        assert!(!edit_sorted_edges(&mut edges, &mut cnt, &mut rem_miss, true));
+        assert_eq!(cnt, 1);
     }
 }

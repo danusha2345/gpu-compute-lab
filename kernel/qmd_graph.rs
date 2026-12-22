@@ -118,6 +118,10 @@ pub struct QmdNodeSpec {
     pub pad: u32,
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<QmdNodeSpec>() == 160);
+};
+
 /// Zeroes the entire `cb` slice and writes the standard CUDA CB0 header (`cb[0..17]`).
 pub fn fill_cb0_header(cb: &mut [u32], block: [u32; 3], grid: [u32; 3], va_cb: u64) -> bool {
     let hdr_words = 0x160usize / 4;

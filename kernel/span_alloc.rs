@@ -31,6 +31,23 @@ const _: () = {
     assert!(offset_of!(GclSpan, used) == 16);
 };
 
+/// Byte-exact Rust equivalent of Windows kernel 32-bit `GCL_VA_SPAN`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GclVaSpan {
+    pub start: u32,
+    pub count: u32,
+    pub used: u8,
+}
+
+const _: () = {
+    assert!(size_of::<GclVaSpan>() == 12);
+    assert!(align_of::<GclVaSpan>() == 4);
+    assert!(offset_of!(GclVaSpan, start) == 0);
+    assert!(offset_of!(GclVaSpan, count) == 4);
+    assert!(offset_of!(GclVaSpan, used) == 8);
+};
+
 /// Allocate `need_pages` contiguous pages from `spans`, picking the lowest
 /// fitting start page.
 ///
@@ -225,6 +242,140 @@ unsafe fn mut_slice_checked<'a, T>(ptr: *mut T, count: u32) -> Option<&'a mut [T
     Some(unsafe { slice::from_raw_parts_mut(ptr, len) })
 }
 
+unsafe fn ref_slice_checked<'a, T>(ptr: *const T, count: u32) -> Option<&'a [T]> {
+    let len = count as usize;
+    if len == 0 || ptr.is_null() || !ptr.is_aligned() {
+        return None;
+    }
+    let bytes = size_of::<T>().checked_mul(len)?;
+    if bytes > isize::MAX as usize {
+        return None;
+    }
+    Some(unsafe { slice::from_raw_parts(ptr, len) })
+}
+
+/// Sum all free pages across `spans` (`GclHwQueryFreeVram`).
+pub fn span_total_free_pages(spans: &[GclSpan]) -> u64 {
+    let mut total = 0u64;
+    for span in spans {
+        if span.used != 0 {
+            total = total.saturating_add(span.count_pages);
+        }
+    }
+    total
+}
+
+/// Lowest-address fitting allocation from 32-bit low-VA `GclVaSpan` free table (`GclHwMapPagesInternal`).
+pub fn va_span_alloc(spans: &mut [GclVaSpan], need_pages: u32) -> Option<u32> {
+    if need_pages == 0 || spans.is_empty() {
+        return None;
+    }
+    let mut best: Option<(usize, u32)> = None;
+    for (i, span) in spans.iter().enumerate() {
+        if span.used == 0 || span.count < need_pages {
+            continue;
+        }
+        if span.start.checked_add(span.count).is_none() {
+            continue;
+        }
+        match best {
+            None => best = Some((i, span.start)),
+            Some((_, best_start)) if span.start < best_start => best = Some((i, span.start)),
+            Some(_) => {}
+        }
+    }
+    let (best_idx, start_page) = best?;
+    let slot = spans.get_mut(best_idx)?;
+    let new_start = slot.start.checked_add(need_pages)?;
+    let rem = slot.count.checked_sub(need_pages)?;
+    if rem == 0 {
+        *slot = GclVaSpan::default();
+    } else {
+        slot.start = new_start;
+        slot.count = rem;
+    }
+    Some(start_page)
+}
+
+/// Return `[start_page, start_page + page_count)` into 32-bit `GclVaSpan` table with full
+/// 3-way (`left + freed + right`) coalescing (`GclHwUnmapPages`).
+pub fn va_span_return_coalesced(spans: &mut [GclVaSpan], start_page: u32, page_count: u32) {
+    if page_count == 0 || spans.is_empty() {
+        return;
+    }
+    let Some(end_page) = start_page.checked_add(page_count) else {
+        return;
+    };
+
+    let mut left_idx: Option<usize> = None;
+    let mut right_idx: Option<usize> = None;
+    let mut empty_idx: Option<usize> = None;
+
+    for (i, span) in spans.iter().enumerate() {
+        if span.used == 0 {
+            if empty_idx.is_none() {
+                empty_idx = Some(i);
+            }
+            continue;
+        }
+        if span.count == 0 {
+            continue;
+        }
+        let Some(s_end) = span.start.checked_add(span.count) else {
+            continue;
+        };
+        if start_page < s_end && span.start < end_page {
+            return;
+        }
+        if s_end == start_page {
+            left_idx = Some(i);
+        } else if end_page == span.start {
+            right_idx = Some(i);
+        }
+    }
+
+    match (left_idx, right_idx) {
+        (Some(l), Some(r)) if l != r => {
+            let (Some(ls), Some(rs)) = (spans.get(l).copied(), spans.get(r).copied()) else {
+                return;
+            };
+            let Some(merged) = ls
+                .count
+                .checked_add(page_count)
+                .and_then(|v| v.checked_add(rs.count))
+            else {
+                return;
+            };
+            if let Some(lm) = spans.get_mut(l) {
+                lm.count = merged;
+            }
+            if let Some(rm) = spans.get_mut(r) {
+                *rm = GclVaSpan::default();
+            }
+        }
+        (Some(l), _) => {
+            let Some(lm) = spans.get_mut(l) else { return };
+            let Some(merged) = lm.count.checked_add(page_count) else { return };
+            lm.count = merged;
+        }
+        (None, Some(r)) => {
+            let Some(rm) = spans.get_mut(r) else { return };
+            let Some(merged) = rm.count.checked_add(page_count) else { return };
+            rm.start = start_page;
+            rm.count = merged;
+        }
+        (None, None) => {
+            if let Some(slot) = empty_idx.and_then(|idx| spans.get_mut(idx)) {
+                *slot = GclVaSpan {
+                    start: start_page,
+                    count: page_count,
+                    used: 1,
+                };
+            }
+        }
+    }
+}
+
 /// C-callable wrapper for `span_alloc_aligned`.
 ///
 /// Returns `1` on success (writing the allocated start page to `*out_start_page`)
@@ -369,6 +520,54 @@ pub unsafe extern "C" fn gcl_rs_span_return_coalesced(
         return;
     };
     span_return_coalesced(table, start_page, page_count);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_rs_span_total_free_pages(
+    spans: *const GclSpan,
+    max_spans: u32,
+) -> u64 {
+    let Some(table) = (unsafe { ref_slice_checked(spans, max_spans) }) else {
+        return 0;
+    };
+    span_total_free_pages(table)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_rs_va_span_alloc(
+    spans: *mut GclVaSpan,
+    max_spans: u32,
+    need_pages: u32,
+    out_start_page: *mut u32,
+) -> u8 {
+    if out_start_page.is_null() || !out_start_page.is_aligned() {
+        return 0;
+    }
+    let Some(table) = (unsafe { mut_slice_checked(spans, max_spans) }) else {
+        return 0;
+    };
+    match va_span_alloc(table, need_pages) {
+        Some(start) => {
+            unsafe {
+                out_start_page.write(start);
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_rs_va_span_return_coalesced(
+    spans: *mut GclVaSpan,
+    max_spans: u32,
+    start_page: u32,
+    page_count: u32,
+) {
+    let Some(table) = (unsafe { mut_slice_checked(spans, max_spans) }) else {
+        return;
+    };
+    va_span_return_coalesced(table, start_page, page_count);
 }
 
 #[cfg(test)]
@@ -688,6 +887,44 @@ mod tests {
             // Null/unaligned safety.
             assert_eq!(gcl_rs_span_alloc_top(core::ptr::null_mut(), 8, 512, &mut out), 0);
             assert_eq!(gcl_rs_span_alloc_top(spans.as_mut_ptr(), 8, 512, core::ptr::null_mut()), 0);
+            assert_eq!(gcl_rs_span_total_free_pages(spans.as_ptr(), 8), 7000);
+            assert_eq!(gcl_rs_span_total_free_pages(core::ptr::null(), 8), 0);
+        }
+    }
+
+    #[test]
+    fn va_span_32bit_lowest_fit_and_three_way_coalesce() {
+        assert_eq!(size_of::<GclVaSpan>(), 12);
+        assert_eq!(align_of::<GclVaSpan>(), 4);
+        assert_eq!(offset_of!(GclVaSpan, used), 8);
+
+        let mut va = [GclVaSpan::default(); 8];
+        va[0] = GclVaSpan { start: 8704, count: 1000, used: 1 };
+        let mut s0 = 0u32;
+        let mut s1 = 0u32;
+        let mut s2 = 0u32;
+        unsafe {
+            assert_eq!(gcl_rs_va_span_alloc(va.as_mut_ptr(), 8, 100, &mut s0), 1);
+            assert_eq!(gcl_rs_va_span_alloc(va.as_mut_ptr(), 8, 200, &mut s1), 1);
+            assert_eq!(gcl_rs_va_span_alloc(va.as_mut_ptr(), 8, 150, &mut s2), 1);
+            assert_eq!((s0, s1, s2), (8704, 8804, 9004));
+
+            // Free s0 (left) and s2 (right falls into tail [9154..9704]), leaving gap s1 [8804..9004)
+            gcl_rs_va_span_return_coalesced(va.as_mut_ptr(), 8, s0, 100);
+            gcl_rs_va_span_return_coalesced(va.as_mut_ptr(), 8, s2, 150);
+            assert_eq!(va.iter().filter(|x| x.used != 0).count(), 2);
+
+            // Free middle s1 -> MUST 3-way merge [8704..8804) + [8804..9004) + [9004..9704) into 1 span!
+            gcl_rs_va_span_return_coalesced(va.as_mut_ptr(), 8, s1, 200);
+            assert_eq!(va.iter().filter(|x| x.used != 0).count(), 1);
+            assert!(va.contains(&GclVaSpan { start: 8704, count: 1000, used: 1 }));
+
+            // Reject overlap, overflow, and null pointers cleanly.
+            gcl_rs_va_span_return_coalesced(va.as_mut_ptr(), 8, 8800, 50);
+            gcl_rs_va_span_return_coalesced(va.as_mut_ptr(), 8, u32::MAX - 4, 10);
+            assert!(va.contains(&GclVaSpan { start: 8704, count: 1000, used: 1 }));
+            assert_eq!(gcl_rs_va_span_alloc(core::ptr::null_mut(), 8, 10, &mut s0), 0);
+            assert_eq!(gcl_rs_va_span_alloc(va.as_mut_ptr(), 8, 10, core::ptr::null_mut()), 0);
         }
     }
 }

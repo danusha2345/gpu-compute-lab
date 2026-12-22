@@ -272,6 +272,200 @@ pub fn encode_vf_offset_khz(
     }
 }
 
+const HEX_LOWER: [u8; 16] = *b"0123456789abcdef";
+const HEX_UPPER: [u8; 16] = *b"0123456789ABCDEF";
+
+/// Formats a 16-byte raw GPU UUID into `"GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx\0"` (41 B).
+pub fn format_gpu_uuid(raw: &[u8; 16], out: &mut [u8]) -> bool {
+    if out.len() < 41 {
+        return false;
+    }
+    let prefix = b"GPU-";
+    out[..4].copy_from_slice(prefix);
+    let mut pos = 4usize;
+    for (idx, &byte) in raw.iter().enumerate() {
+        if idx == 4 || idx == 6 || idx == 8 || idx == 10 {
+            out[pos] = b'-';
+            pos += 1;
+        }
+        out[pos] = HEX_LOWER[(byte >> 4) as usize];
+        out[pos + 1] = HEX_LOWER[(byte & 0x0f) as usize];
+        pos += 2;
+    }
+    out[pos] = 0;
+    true
+}
+
+/// Case-insensitive comparison of two NUL-terminated ASCII byte slices (matching `_stricmp == 0`).
+pub fn ascii_eq_ignore_case_cstr(a: &[u8], b: &[u8]) -> bool {
+    let alen = a.iter().position(|&c| c == 0).unwrap_or(a.len());
+    let blen = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    a[..alen].eq_ignore_ascii_case(&b[..blen])
+}
+
+fn push_hex_min(out: &mut [u8], pos: &mut usize, val: u32, min_digits: u32) {
+    if out.is_empty() {
+        return;
+    }
+    let max_write = out.len() - 1;
+    let used_bits = 32u32.saturating_sub(val.leading_zeros());
+    let actual_digits = used_bits.div_ceil(4).max(1);
+    let digits = actual_digits.max(min_digits);
+    let mut d = digits;
+    while d > 0 {
+        d -= 1;
+        let nib = if d >= 8 { 0 } else { ((val >> (d * 4)) & 0x0f) as usize };
+        if *pos < max_write {
+            out[*pos] = HEX_UPPER[nib];
+            *pos += 1;
+        }
+    }
+}
+
+fn push_byte(out: &mut [u8], pos: &mut usize, b: u8) {
+    if !out.is_empty() && *pos < out.len() - 1 {
+        out[*pos] = b;
+        *pos += 1;
+    }
+}
+
+/// Formats both legacy (`"%04X:%02X:%02X.%X"`, 16 B) and v3 (`"%08X:%02X:%02X.%X"`, 32 B) PCI bus IDs.
+pub fn format_pci_bus_ids(
+    dom: u32,
+    bus: u32,
+    dev: u32,
+    func: u32,
+    out_legacy: &mut [u8],
+    out_v3: &mut [u8],
+) -> bool {
+    if out_legacy.len() < 16 || out_v3.len() < 32 {
+        return false;
+    }
+    let mut p = 0usize;
+    push_hex_min(out_legacy, &mut p, dom, 4);
+    push_byte(out_legacy, &mut p, b':');
+    push_hex_min(out_legacy, &mut p, bus, 2);
+    push_byte(out_legacy, &mut p, b':');
+    push_hex_min(out_legacy, &mut p, dev, 2);
+    push_byte(out_legacy, &mut p, b'.');
+    push_hex_min(out_legacy, &mut p, func, 1);
+    out_legacy[p] = 0;
+
+    let mut q = 0usize;
+    push_hex_min(out_v3, &mut q, dom, 8);
+    push_byte(out_v3, &mut q, b':');
+    push_hex_min(out_v3, &mut q, bus, 2);
+    push_byte(out_v3, &mut q, b':');
+    push_hex_min(out_v3, &mut q, dev, 2);
+    push_byte(out_v3, &mut q, b'.');
+    push_hex_min(out_v3, &mut q, func, 1);
+    out_v3[q] = 0;
+    true
+}
+
+fn match_wide_ascii_ci(wide: &[u16], pos: &mut usize, lit: &[u8]) -> bool {
+    if wide.len().saturating_sub(*pos) < lit.len() {
+        return false;
+    }
+    for (i, &expected) in lit.iter().enumerate() {
+        let ch = wide[*pos + i];
+        if ch > 0x7f || !(ch as u8).eq_ignore_ascii_case(&expected) {
+            return false;
+        }
+    }
+    *pos += lit.len();
+    true
+}
+
+fn parse_wide_hex_max(wide: &[u16], pos: &mut usize, max_digits: usize) -> Option<u32> {
+    let start = *pos;
+    let mut val = 0u32;
+    let mut count = 0usize;
+    while count < max_digits {
+        let Some(&ch) = wide.get(*pos) else { break };
+        if ch == 0 || ch > 0x7f {
+            break;
+        }
+        let Some(d) = hex_val(ch as u8) else { break };
+        val = (val << 4) | d;
+        *pos += 1;
+        count += 1;
+    }
+    if *pos == start { None } else { Some(val) }
+}
+
+/// Parses a Windows UTF-16 PCI Device Instance ID (`PCI\VEN_xxxx&DEV_xxxx&SUBSYS_xxxxxxxx...`)
+/// and returns `Some(subsys_id)` when `((dev << 16) | ven) == expected_did`.
+pub fn parse_pci_instance_subsys(wide_id: &[u16], expected_did: u32) -> Option<u32> {
+    if expected_did == 0 {
+        return None;
+    }
+    let len = wide_id.iter().position(|&c| c == 0).unwrap_or(wide_id.len());
+    let s = &wide_id[..len];
+    let mut pos = 0usize;
+    if !match_wide_ascii_ci(s, &mut pos, b"PCI\\VEN_") {
+        return None;
+    }
+    let ven = parse_wide_hex_max(s, &mut pos, 4)?;
+    if !match_wide_ascii_ci(s, &mut pos, b"&DEV_") {
+        return None;
+    }
+    let dev = parse_wide_hex_max(s, &mut pos, 4)?;
+    if !match_wide_ascii_ci(s, &mut pos, b"&SUBSYS_") {
+        return None;
+    }
+    let sub = parse_wide_hex_max(s, &mut pos, 8)?;
+    if ((dev << 16) | ven) == expected_did {
+        Some(sub)
+    } else {
+        None
+    }
+}
+
+/// Decodes `RM_CMD_PERF_UTIL_V2` (`0x2080a097`, 1168 B) -> `Some((gpu_pct, mem_pct))`.
+pub fn decode_perf_util_v2(buf: &[u8]) -> Option<(u32, u32)> {
+    let ts0 = rd32(buf, 0x488)?;
+    let ts1 = rd32(buf, 0x48c)?;
+    if ts0 == 0 && ts1 == 0 {
+        return None;
+    }
+    let n = rd32(buf, 0)?.min(32);
+    let mut g = 0u32;
+    let mut m = 0u32;
+    for i in 0..n as usize {
+        let dom = rd32(buf, 4 + i * 16)?;
+        let pct = rd32(buf, 8 + i * 16)?.min(100);
+        if dom == 1 {
+            g = pct;
+        } else if dom == 0x10 {
+            m = pct;
+        }
+    }
+    Some((g, m))
+}
+
+/// Decodes `RM_CMD_CLK_INFO_V2` (`0x20809004`, 1544 B) -> `(gpc_mhz, mem_mhz)`.
+pub fn decode_clk_info_v2(buf: &[u8]) -> (u32, u32) {
+    let Some(cnt_raw) = rd32(buf, 4) else {
+        return (0, 0);
+    };
+    let cnt = cnt_raw.min(32) as usize;
+    let mut gpc = 0u32;
+    let mut mem = 0u32;
+    for i in 0..cnt {
+        let base = 8 + i * 48;
+        let (Some(dom), Some(khz)) = (rd32(buf, base + 4), rd32(buf, base + 8)) else {
+            break;
+        };
+        if dom == 0x01 && khz > 0 {
+            gpc = khz / 1000;
+        } else if dom == 0x10 && khz > 0 {
+            mem = khz / 1000;
+        }
+    }
+    (gpc, mem)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,5 +558,53 @@ mod tests {
         assert_eq!(encode_vf_offset_khz(&mut ctrl, 0, -1_000_000, 1_000_000, 2_000_000), NVML_ERROR_INVALID_ARGUMENT);
         assert_eq!(encode_vf_offset_khz(&mut ctrl, -1, -1_000_000, 1_000_000, 0), NVML_ERROR_NOT_SUPPORTED);
         assert_eq!(decode_vf_offset_khz(&ctrl, 32), Err(NVML_ERROR_NOT_SUPPORTED));
+    }
+
+    #[test]
+    fn uuid_pci_bus_ids_and_wide_subsys_codecs() {
+        let raw: [u8; 16] = [
+            0x47, 0x43, 0x4c, 0x36, 0x57, 0x49, 0x4e, 0x2d,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x00,
+        ];
+        let mut short = [0u8; 40];
+        assert!(!format_gpu_uuid(&raw, &mut short));
+        let mut ubuf = [0xffu8; 41];
+        assert!(format_gpu_uuid(&raw, &mut ubuf));
+        assert_eq!(&ubuf, b"GPU-47434c36-5749-4e2d-0000-000000002100\0");
+        assert!(ascii_eq_ignore_case_cstr(&ubuf, b"gpu-47434C36-5749-4E2D-0000-000000002100\0"));
+        assert!(!ascii_eq_ignore_case_cstr(&ubuf, b"GPU-00000000-0000-0000-0000-000000000000\0"));
+
+        let mut leg = [0u8; 16];
+        let mut v3 = [0u8; 32];
+        assert!(format_pci_bus_ids(0, 0x21, 0, 0, &mut leg, &mut v3));
+        assert!(leg.starts_with(b"0000:21:00.0\0"));
+        assert!(v3.starts_with(b"00000000:21:00.0\0"));
+
+        let wide: Vec<u16> = "PCI\\VEN_10DE&DEV_2204&SUBSYS_87B51043&REV_A1\\4&1234\0"
+            .encode_utf16()
+            .collect();
+        assert_eq!(parse_pci_instance_subsys(&wide, 0x2204_10DE), Some(0x87B5_1043));
+        assert_eq!(parse_pci_instance_subsys(&wide, 0x2684_10DE), None);
+    }
+
+    #[test]
+    fn perf_util_and_clk_info_v2_decoders() {
+        let mut ubuf = [0u8; 1168];
+        assert_eq!(decode_perf_util_v2(&ubuf), None);
+        wr32(&mut ubuf, 0x488, 12345);
+        wr32(&mut ubuf, 0, 2);
+        wr32(&mut ubuf, 4, 1);
+        wr32(&mut ubuf, 8, 97);
+        wr32(&mut ubuf, 20, 0x10);
+        wr32(&mut ubuf, 24, 140); // clamped to 100
+        assert_eq!(decode_perf_util_v2(&ubuf), Some((97, 100)));
+
+        let mut cbuf = [0u8; 256];
+        wr32(&mut cbuf, 4, 2);
+        wr32(&mut cbuf, 12, 0x01);
+        wr32(&mut cbuf, 16, 1_950_000);
+        wr32(&mut cbuf, 60, 0x10);
+        wr32(&mut cbuf, 64, 9_751_000);
+        assert_eq!(decode_clk_info_v2(&cbuf), (1950, 9751));
     }
 }

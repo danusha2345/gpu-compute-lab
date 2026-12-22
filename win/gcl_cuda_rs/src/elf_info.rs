@@ -41,6 +41,11 @@ pub struct GclElfInfoSummary {
     pub lmem_bytes: u32,
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<GclKernelParam>() == 6);
+    assert!(core::mem::size_of::<GclElfInfoSummary>() == 32);
+};
+
 #[inline]
 fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
     let end = off.checked_add(2)?;

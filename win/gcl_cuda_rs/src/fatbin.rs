@@ -308,9 +308,31 @@ pub struct Elf64SectionInfo {
     pub _pad: u32,
 }
 
-/// Finds an ELF64 little-endian section by exact name, strictly validating the ELF header,
-/// section header table bounds, `e_shstrndx`, string table bounds, and NUL termination.
-pub fn find_elf64_section_by_name(elf: &[u8], name: &[u8]) -> Option<Elf64SectionInfo> {
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Elf64SymbolInfo {
+    pub st_value: u64,
+    pub st_size: u64,
+    pub sec_offset: u64,
+    pub sec_size: u64,
+    pub sec_type: u32,
+    pub st_shndx: u16,
+    pub st_info: u8,
+    pub is_constant3: u8,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<FatbinHeader>() == 16);
+    assert!(core::mem::size_of::<FatbinRecordInfo>() == 40);
+    assert!(core::mem::size_of::<Elf64SectionInfo>() == 72);
+    assert!(core::mem::size_of::<Elf64SymbolInfo>() == 40);
+};
+
+const SHT_SYMTAB: u32 = 2;
+const SHT_NOBITS: u32 = 8;
+const ELF64_SYM_MIN_SIZE: usize = 24;
+
+fn validate_elf64_sh_table(elf: &[u8]) -> Option<(usize, usize, usize, &[u8])> {
     if elf.len() < ELF64_EHDR_SIZE {
         return None;
     }
@@ -334,34 +356,203 @@ pub fn find_elf64_section_by_name(elf: &[u8], name: &[u8]) -> Option<Elf64Sectio
     if sh_table_end > elf.len() {
         return None;
     }
-
     let shstr_hdr_off = e_shoff.checked_add(e_shstrndx.checked_mul(e_shentsize)?)?;
     let shstr_off = usize::try_from(read_u64_le(elf, shstr_hdr_off.checked_add(24)?)?).ok()?;
     let shstr_size = usize::try_from(read_u64_le(elf, shstr_hdr_off.checked_add(32)?)?).ok()?;
     let shstr_end = shstr_off.checked_add(shstr_size)?;
     let shstr = elf.get(shstr_off..shstr_end)?;
+    Some((e_shoff, e_shentsize, e_shnum, shstr))
+}
+
+#[inline]
+fn cstr_at(strtab: &[u8], off: usize) -> Option<&[u8]> {
+    let tail = strtab.get(off..)?;
+    let nul_pos = tail.iter().position(|&b| b == 0)?;
+    Some(&tail[..nul_pos])
+}
+
+/// Finds an ELF64 little-endian section by exact name, strictly validating the ELF header,
+/// section header table bounds, `e_shstrndx`, string table bounds, and NUL termination.
+pub fn find_elf64_section_by_name(elf: &[u8], name: &[u8]) -> Option<Elf64SectionInfo> {
+    let (e_shoff, e_shentsize, e_shnum, shstr) = validate_elf64_sh_table(elf)?;
 
     for i in 0..e_shnum {
         let off = e_shoff.checked_add(i.checked_mul(e_shentsize)?)?;
         let sh_name = read_u32_le(elf, off)?;
-        let name_off = sh_name as usize;
-        let tail = shstr.get(name_off..)?;
-        let nul_pos = tail.iter().position(|&b| b == 0)?;
-        let sec_name = &tail[..nul_pos];
+        let sec_name = cstr_at(shstr, sh_name as usize)?;
         if sec_name == name {
+            let sh_type = read_u32_le(elf, off.checked_add(4)?)?;
+            let sh_offset = read_u64_le(elf, off.checked_add(24)?)?;
+            let sh_size = read_u64_le(elf, off.checked_add(32)?)?;
+            if sh_type != SHT_NOBITS {
+                let data_off = usize::try_from(sh_offset).ok()?;
+                let data_sz = usize::try_from(sh_size).ok()?;
+                let data_end = data_off.checked_add(data_sz)?;
+                if data_end > elf.len() {
+                    return None;
+                }
+            }
             return Some(Elf64SectionInfo {
                 sh_flags: read_u64_le(elf, off.checked_add(8)?)?,
                 sh_addr: read_u64_le(elf, off.checked_add(16)?)?,
-                sh_offset: read_u64_le(elf, off.checked_add(24)?)?,
-                sh_size: read_u64_le(elf, off.checked_add(32)?)?,
+                sh_offset,
+                sh_size,
                 sh_addralign: read_u64_le(elf, off.checked_add(48)?)?,
                 sh_entsize: read_u64_le(elf, off.checked_add(56)?)?,
                 sh_name,
-                sh_type: read_u32_le(elf, off.checked_add(4)?)?,
+                sh_type,
                 sh_link: read_u32_le(elf, off.checked_add(40)?)?,
                 sh_info: read_u32_le(elf, off.checked_add(44)?)?,
                 index: i as u32,
                 _pad: 0,
+            });
+        }
+    }
+    None
+}
+
+/// Scans all `SHT_SYMTAB` sections in an ELF64 image, populating `bloom` with non-empty symbol
+/// name hashes and returning the count of non-empty symbols (`cuModuleGetGlobal_v2`).
+pub fn elf64_populate_sym_bloom(elf: &[u8], bloom: &mut [u64; 2]) -> u32 {
+    let Some((e_shoff, e_shentsize, e_shnum, _shstr)) = validate_elf64_sh_table(elf) else {
+        return 0;
+    };
+    let mut count = 0u32;
+    for s in 0..e_shnum {
+        let Some(off) = e_shoff.checked_add(s.checked_mul(e_shentsize).unwrap_or(usize::MAX)) else {
+            continue;
+        };
+        if read_u32_le(elf, off + 4) != Some(SHT_SYMTAB) {
+            continue;
+        }
+        let Some(entsz) = read_u64_le(elf, off + 56).and_then(|v| usize::try_from(v).ok()) else {
+            continue;
+        };
+        let Some(link) = read_u32_le(elf, off + 40).map(|v| v as usize) else {
+            continue;
+        };
+        if entsz < ELF64_SYM_MIN_SIZE || link >= e_shnum {
+            continue;
+        }
+        let (Some(sym_off), Some(sym_sz)) = (
+            read_u64_le(elf, off + 24).and_then(|v| usize::try_from(v).ok()),
+            read_u64_le(elf, off + 32).and_then(|v| usize::try_from(v).ok()),
+        ) else {
+            continue;
+        };
+        let Some(symtab) = sym_off.checked_add(sym_sz).and_then(|e| elf.get(sym_off..e)) else {
+            continue;
+        };
+        let str_hdr = e_shoff + link * e_shentsize;
+        let (Some(str_off), Some(str_sz)) = (
+            read_u64_le(elf, str_hdr + 24).and_then(|v| usize::try_from(v).ok()),
+            read_u64_le(elf, str_hdr + 32).and_then(|v| usize::try_from(v).ok()),
+        ) else {
+            continue;
+        };
+        let Some(strtab) = str_off.checked_add(str_sz).and_then(|e| elf.get(str_off..e)) else {
+            continue;
+        };
+        let nsyms = symtab.len() / entsz;
+        for k in 0..nsyms {
+            let soff = k * entsz;
+            let Some(st_name) = read_u32_le(symtab, soff) else {
+                continue;
+            };
+            if let Some(sname) = cstr_at(strtab, st_name as usize)
+                && !sname.is_empty()
+            {
+                crate::um_qmd::bloom_add(bloom, fnv1a64_cstr(sname));
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    count
+}
+
+/// Finds an exact symbol in any `SHT_SYMTAB` section of an ELF64 cubin with full bounds validation.
+pub fn elf64_find_symbol(elf: &[u8], name: &[u8]) -> Option<Elf64SymbolInfo> {
+    let (e_shoff, e_shentsize, e_shnum, shstr) = validate_elf64_sh_table(elf)?;
+    for s in 0..e_shnum {
+        let off = e_shoff.checked_add(s.checked_mul(e_shentsize)?)?;
+        if read_u32_le(elf, off + 4) != Some(SHT_SYMTAB) {
+            continue;
+        }
+        let Some(entsz) = read_u64_le(elf, off + 56).and_then(|v| usize::try_from(v).ok()) else {
+            continue;
+        };
+        let Some(link) = read_u32_le(elf, off + 40).map(|v| v as usize) else {
+            continue;
+        };
+        if entsz < ELF64_SYM_MIN_SIZE || link >= e_shnum {
+            continue;
+        }
+        let (Some(sym_off), Some(sym_sz)) = (
+            read_u64_le(elf, off + 24).and_then(|v| usize::try_from(v).ok()),
+            read_u64_le(elf, off + 32).and_then(|v| usize::try_from(v).ok()),
+        ) else {
+            continue;
+        };
+        let Some(symtab) = sym_off.checked_add(sym_sz).and_then(|e| elf.get(sym_off..e)) else {
+            continue;
+        };
+        let str_hdr = e_shoff + link * e_shentsize;
+        let (Some(str_off), Some(str_sz)) = (
+            read_u64_le(elf, str_hdr + 24).and_then(|v| usize::try_from(v).ok()),
+            read_u64_le(elf, str_hdr + 32).and_then(|v| usize::try_from(v).ok()),
+        ) else {
+            continue;
+        };
+        let Some(strtab) = str_off.checked_add(str_sz).and_then(|e| elf.get(str_off..e)) else {
+            continue;
+        };
+        let nsyms = symtab.len() / entsz;
+        for k in 0..nsyms {
+            let soff = k * entsz;
+            let Some(st_name) = read_u32_le(symtab, soff) else {
+                continue;
+            };
+            let Some(sname) = cstr_at(strtab, st_name as usize) else {
+                continue;
+            };
+            if sname != name {
+                continue;
+            }
+            let st_info = *symtab.get(soff + 4)?;
+            let st_shndx = read_u16_le(symtab, soff + 6)?;
+            let st_value = read_u64_le(symtab, soff + 8)?;
+            let st_size = read_u64_le(symtab, soff + 16)?;
+
+            let mut sec_type = 0u32;
+            let mut sec_offset = 0u64;
+            let mut sec_size = 0u64;
+            let mut is_constant3 = 0u8;
+            if (st_shndx as usize) < e_shnum {
+                let thdr = e_shoff + (st_shndx as usize) * e_shentsize;
+                let t_name = read_u32_le(elf, thdr)?;
+                sec_type = read_u32_le(elf, thdr + 4)?;
+                sec_offset = read_u64_le(elf, thdr + 24)?;
+                sec_size = read_u64_le(elf, thdr + 32)?;
+                if sec_type != SHT_NOBITS {
+                    let doff = usize::try_from(sec_offset).ok()?;
+                    let dsz = usize::try_from(sec_size).ok()?;
+                    if doff.checked_add(dsz).is_none_or(|e| e > elf.len()) {
+                        return None;
+                    }
+                }
+                if cstr_at(shstr, t_name as usize) == Some(b".nv.constant3") {
+                    is_constant3 = 1;
+                }
+            }
+            return Some(Elf64SymbolInfo {
+                st_value,
+                st_size,
+                sec_offset,
+                sec_size,
+                sec_type,
+                st_shndx,
+                st_info,
+                is_constant3,
             });
         }
     }
@@ -457,6 +648,10 @@ mod tests {
         sh[24..32].copy_from_slice(&shstr_off.to_le_bytes());
         sh[32..40].copy_from_slice(&shstr_sz.to_le_bytes());
         out.extend_from_slice(&sh);
+        // Ensure backing file bytes cover test section ranges up to 0x400
+        if out.len() < 0x400 {
+            out.resize(0x400, 0);
+        }
         out
     }
 
@@ -638,5 +833,56 @@ mod tests {
         // Unterminated string table entry
         let bad_term = build_elf64(&[(b".text.foo", 1, 6, 0, 0x100, 0x200)], false);
         assert!(find_elf64_section_by_name(&bad_term, b".text.foo").is_none());
+
+        // Non-NOBITS section whose sh_offset + sh_size exceeds elf.len() is rejected,
+        // while SHT_NOBITS (8, e.g. .nv.shared.*) is allowed.
+        let oob_elf = build_elf64(
+            &[
+                (b".text.oob", 1, 6, 0, 0x100, 0x10_000),
+                (b".nv.shared.ok", 8, 3, 0, 0x99999, 0x4000),
+            ],
+            true,
+        );
+        assert!(find_elf64_section_by_name(&oob_elf, b".text.oob").is_none());
+        assert_eq!(find_elf64_section_by_name(&oob_elf, b".nv.shared.ok").unwrap().sh_size, 0x4000);
+    }
+
+    #[test]
+    fn elf64_sym_bloom_and_symbol_lookup() {
+        let mut elf = build_elf64(
+            &[
+                (b".nv.constant3", 1, 2, 0, 0x300, 64),
+                (b".strtab", 3, 0, 0, 0x340, 32),
+                (b".symtab", 2, 0, 0, 0x360, 48),
+            ],
+            true,
+        );
+        // Patch .symtab sh_link = 2 (.strtab) and sh_entsize = 24
+        // Layout in build_elf64: ehdr(64) + shstrtab + sh[0] + sh[1](.nv.constant3) + sh[2](.strtab) + sh[3](.symtab)
+        let e_shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+        let sym_sh = e_shoff + 3 * 64;
+        elf[sym_sh + 40..sym_sh + 44].copy_from_slice(&2u32.to_le_bytes());
+        elf[sym_sh + 56..sym_sh + 64].copy_from_slice(&24u64.to_le_bytes());
+        // Populate .strtab at 0x340: "\0c_table\0"
+        elf[0x341..0x349].copy_from_slice(b"c_table\0");
+        // Populate sym[1] at 0x360 + 24: st_name=1, st_info=0x11 (STB_GLOBAL|STT_OBJECT), st_shndx=1, st_value=16, st_size=32
+        let s1 = 0x360 + 24;
+        elf[s1..s1 + 4].copy_from_slice(&1u32.to_le_bytes());
+        elf[s1 + 4] = 0x11;
+        elf[s1 + 6..s1 + 8].copy_from_slice(&1u16.to_le_bytes());
+        elf[s1 + 8..s1 + 16].copy_from_slice(&16u64.to_le_bytes());
+        elf[s1 + 16..s1 + 24].copy_from_slice(&32u64.to_le_bytes());
+
+        let mut bloom = [0u64; 2];
+        assert_eq!(elf64_populate_sym_bloom(&elf, &mut bloom), 1);
+        assert!(crate::um_qmd::bloom_may_have(&bloom, fnv1a64_cstr(b"c_table\0")));
+
+        let sym = elf64_find_symbol(&elf, b"c_table").unwrap();
+        assert_eq!(sym.is_constant3, 1);
+        assert_eq!(sym.st_value, 16);
+        assert_eq!(sym.st_size, 32);
+        assert_eq!(sym.sec_offset, 0x300);
+        assert_eq!(sym.sec_size, 64);
+        assert!(elf64_find_symbol(&elf, b"missing").is_none());
     }
 }

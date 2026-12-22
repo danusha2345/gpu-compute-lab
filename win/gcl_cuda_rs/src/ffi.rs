@@ -860,3 +860,266 @@ pub extern "C" fn gcl_cuda_rs_fuse_zero_memset(
     unsafe { out_plan.write(plan); }
     i32::from(plan.action != crate::graph_fuse::FUSE_NONE)
 }
+
+// --- Wave 4: occupancy, ELF64 symbol lookup, launch param packing, sorted graph edges ---
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_calc_occupancy_blocks(
+    max_thr: i32,
+    max_blk: i32,
+    max_smem: i32,
+    regs: u32,
+    static_smem: u32,
+    block_size: i32,
+    dynamic_smem: u64,
+) -> i32 {
+    crate::dev_arch::calc_max_active_blocks_per_sm(
+        max_thr,
+        max_blk,
+        max_smem,
+        regs,
+        static_smem,
+        block_size,
+        dynamic_smem,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_elf64_populate_sym_bloom(
+    elf: *const u8,
+    elf_len: usize,
+    bloom2: *mut u64,
+) -> u32 {
+    let Some(elf_bytes) = (unsafe { slice_from_raw(elf, elf_len) }) else {
+        return 0;
+    };
+    let Some(b) = (unsafe { slice_from_raw_mut(bloom2, 2) }) else {
+        return 0;
+    };
+    let Ok(arr): Result<&mut [u64; 2], _> = b.try_into() else {
+        return 0;
+    };
+    crate::fatbin::elf64_populate_sym_bloom(elf_bytes, arr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_elf64_find_symbol(
+    elf: *const u8,
+    elf_len: usize,
+    name: *const u8,
+    name_len: usize,
+    out_sym: *mut crate::fatbin::Elf64SymbolInfo,
+) -> i32 {
+    if out_sym.is_null() || !out_sym.is_aligned() {
+        return 0;
+    }
+    let Some(elf_bytes) = (unsafe { slice_from_raw(elf, elf_len) }) else {
+        return 0;
+    };
+    let Some(name_bytes) = (unsafe { slice_from_raw(name, name_len) }) else {
+        return 0;
+    };
+    match crate::fatbin::elf64_find_symbol(elf_bytes, name_bytes) {
+        Some(info) => {
+            unsafe {
+                out_sym.write(info);
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+/// Safely packs CUDA `kernelParams` or `extra` (`CU_LAUNCH_PARAM_BUFFER_POINTER`/`SIZE`/`END`)
+/// into `out_params[..out_cap]`, preventing OOB tag walks or NULL size dereferences.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_pack_launch_params(
+    out_params: *mut u8,
+    out_cap: usize,
+    kparams: *const GclKernelParam,
+    nparams: u32,
+    kernel_params: *const *const u8,
+    extra: *const *const u8,
+    io_param_bytes: *mut u32,
+) {
+    let Some(dst) = (unsafe { slice_from_raw_mut(out_params, out_cap) }) else {
+        return;
+    };
+    if !kernel_params.is_null() {
+        if !kernel_params.is_aligned() || nparams == 0 {
+            return;
+        }
+        let Some(kps) = (unsafe { slice_from_raw(kparams, nparams as usize) }) else {
+            return;
+        };
+        for kp in kps {
+            let off = kp.off as usize;
+            let sz = kp.sz as usize;
+            let Some(end) = off.checked_add(sz) else {
+                continue;
+            };
+            if sz == 0 || end > dst.len() {
+                continue;
+            }
+            let arg_ptr = unsafe { *kernel_params.add(kp.ord as usize) };
+            if !arg_ptr.is_null() {
+                let src = unsafe { slice::from_raw_parts(arg_ptr, sz) };
+                dst[off..end].copy_from_slice(src);
+            }
+        }
+    } else if !extra.is_null() && extra.is_aligned() {
+        let mut buf_ptr: *const u8 = core::ptr::null();
+        let mut buf_sz: usize = 0;
+        let mut i = 0usize;
+        while i < 64 {
+            let tag_ptr = unsafe { *extra.add(i) };
+            if tag_ptr.is_null() {
+                break; // CU_LAUNCH_PARAM_END
+            }
+            let tag = tag_ptr as usize;
+            if tag == 1 {
+                // CU_LAUNCH_PARAM_BUFFER_POINTER
+                let val_ptr = unsafe { *extra.add(i + 1) };
+                if val_ptr.is_null() {
+                    buf_ptr = core::ptr::null();
+                    break;
+                }
+                buf_ptr = val_ptr;
+                i += 2;
+            } else if tag == 2 {
+                // CU_LAUNCH_PARAM_BUFFER_SIZE
+                let val_ptr = unsafe { *extra.add(i + 1) };
+                if val_ptr.is_null() {
+                    break;
+                }
+                buf_sz = unsafe { (val_ptr as *const usize).read_unaligned() };
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        if !buf_ptr.is_null() && buf_sz > 0 {
+            let copy_len = buf_sz.min(dst.len());
+            let src = unsafe { slice::from_raw_parts(buf_ptr, copy_len) };
+            dst[..copy_len].copy_from_slice(src);
+            if !io_param_bytes.is_null() && io_param_bytes.is_aligned() {
+                unsafe {
+                    io_param_bytes.write(copy_len as u32);
+                }
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_graph_edit_edges(
+    edges: *mut u32,
+    edges_cap: usize,
+    io_edge_count: *mut u32,
+    delta: *mut u32,
+    delta_len: usize,
+    remove_edges: i32,
+) -> i32 {
+    if io_edge_count.is_null() || !io_edge_count.is_aligned() {
+        return 0;
+    }
+    let Some(e_slice) = (unsafe { slice_from_raw_mut(edges, edges_cap) }) else {
+        return 0;
+    };
+    let Some(d_slice) = (unsafe { slice_from_raw_mut(delta, delta_len) }) else {
+        return 0;
+    };
+    let mut cnt = unsafe { io_edge_count.read() };
+    if crate::graph_dag::edit_sorted_edges(e_slice, &mut cnt, d_slice, remove_edges != 0) {
+        unsafe {
+            io_edge_count.write(cnt);
+        }
+        1
+    } else {
+        0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_launch_params_handles_kernel_params_valid_extra_and_malformed_extra() {
+        let kps = [
+            GclKernelParam { ord: 0, off: 0, sz: 8 },
+            GclKernelParam { ord: 1, off: 8, sz: 4 },
+        ];
+        let a0: u64 = 0x1122_3344_5566_7788;
+        let a1: u32 = 0xAABB_CCDD;
+        let ptrs: [*const u8; 2] = [(&a0 as *const u64) as *const u8, (&a1 as *const u32) as *const u8];
+        let mut out = [0u8; 32];
+        let mut pb = 12u32;
+        unsafe {
+            gcl_cuda_rs_pack_launch_params(
+                out.as_mut_ptr(),
+                out.len(),
+                kps.as_ptr(),
+                2,
+                ptrs.as_ptr(),
+                core::ptr::null(),
+                &mut pb,
+            );
+        }
+        assert_eq!(&out[0..8], &a0.to_le_bytes());
+        assert_eq!(&out[8..12], &a1.to_le_bytes());
+
+        // Valid extra tag list (BUFFER_SIZE before BUFFER_POINTER)
+        let raw_buf = [9u8, 8, 7, 6, 5, 4];
+        let raw_sz: usize = raw_buf.len();
+        let extra_ok: [*const u8; 5] = [
+            2usize as *const u8,
+            (&raw_sz as *const usize) as *const u8,
+            1usize as *const u8,
+            raw_buf.as_ptr(),
+            core::ptr::null(),
+        ];
+        let mut out2 = [0u8; 16];
+        let mut pb2 = 0u32;
+        unsafe {
+            gcl_cuda_rs_pack_launch_params(
+                out2.as_mut_ptr(),
+                out2.len(),
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+                extra_ok.as_ptr(),
+                &mut pb2,
+            );
+        }
+        assert_eq!(pb2, 6);
+        assert_eq!(&out2[..6], &raw_buf);
+
+        // Malformed extra { 1, NULL, GARBAGE } and { 2, NULL, GARBAGE } never step past NULL or crash!
+        let bad1: [*const u8; 3] = [1usize as *const u8, core::ptr::null(), 0xDEADusize as *const u8];
+        let bad2: [*const u8; 3] = [2usize as *const u8, core::ptr::null(), 0xDEADusize as *const u8];
+        let mut out3 = [0u8; 16];
+        let mut pb3 = 0u32;
+        unsafe {
+            gcl_cuda_rs_pack_launch_params(
+                out3.as_mut_ptr(),
+                out3.len(),
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+                bad1.as_ptr(),
+                &mut pb3,
+            );
+            gcl_cuda_rs_pack_launch_params(
+                out3.as_mut_ptr(),
+                out3.len(),
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+                bad2.as_ptr(),
+                &mut pb3,
+            );
+        }
+        assert_eq!(pb3, 0);
+    }
+}

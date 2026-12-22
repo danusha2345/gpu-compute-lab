@@ -201,6 +201,12 @@ extern int gcl_nvml_rs_decode_clk_dom_info(const uint8_t *buf, size_t len, uint3
 extern int gcl_nvml_rs_decode_therm_channel_temp(const uint8_t *buf, size_t len, uint8_t ch, uint32_t *out_temp_c);
 extern int gcl_nvml_rs_decode_vf_offset_khz(const uint8_t *buf, size_t len, int32_t dom_idx, int32_t *out_khz);
 extern int gcl_nvml_rs_encode_vf_offset_khz(uint8_t *buf, size_t len, int32_t dom_idx, int32_t min_khz, int32_t max_khz, int32_t target_khz);
+extern int gcl_nvml_rs_format_uuid(const uint8_t *raw16, uint8_t *out_buf, size_t out_len);
+extern int gcl_nvml_rs_uuid_eq_ci(const uint8_t *a, size_t a_max, const uint8_t *b, size_t b_max);
+extern int gcl_nvml_rs_format_pci_bus_ids(uint32_t dom, uint32_t bus, uint32_t dev, uint32_t func, uint8_t *out_legacy, size_t legacy_cap, uint8_t *out_v3, size_t v3_cap);
+extern uint32_t gcl_nvml_rs_parse_pci_instance_subsys(const wchar_t *wide_id, size_t max_wchars, uint32_t expected_did);
+extern int gcl_nvml_rs_decode_perf_util_v2(const uint8_t *buf, size_t len, uint32_t *out_gpu, uint32_t *out_mem);
+extern void gcl_nvml_rs_decode_clk_info_v2(const uint8_t *buf, size_t len, uint32_t *out_gpc_mhz, uint32_t *out_mem_mhz);
 static unsigned int rm_popcount(uint32_t x) { return gcl_nvml_rs_popcount(x); }
 static int rm_bit_nth(uint32_t mask, unsigned int nth) { return gcl_nvml_rs_bit_nth(mask, nth); }
 static int rm_call_locked(int dev, uint32_t cmd, uint32_t len, uint32_t *out_nv) {
@@ -517,13 +523,12 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetUUID(nvmlDevice_t dev, char *uui
     uint8_t u[16] = {0};
     if (!f_uuid) return NVML_ERROR_NOT_SUPPORTED;
     if (f_uuid(u, idx) != 0) return NVML_ERROR_INVALID_ARGUMENT;
-    snprintf(uuid, len, "GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-             u[0],u[1],u[2],u[3],u[4],u[5],u[6],u[7],u[8],u[9],u[10],u[11],u[12],u[13],u[14],u[15]);
-    return NVML_SUCCESS;
+    return gcl_nvml_rs_format_uuid(u, (uint8_t *)uuid, (size_t)len);
 }
 
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetHandleByUUID(const char *uuid, nvmlDevice_t *dev) {
     if (!uuid || !*uuid || !dev) return NVML_ERROR_INVALID_ARGUMENT;
+    size_t ulen = strlen(uuid) + 1U;
     unsigned int count = 0;
     nvmlReturn_t rc = nvmlDeviceGetCount_v2(&count);
     if (rc != NVML_SUCCESS) return rc;
@@ -532,7 +537,7 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetHandleByUUID(const char *uuid, n
         char id[41];
         rc = nvmlDeviceGetUUID(candidate, id, sizeof(id));
         if (rc != NVML_SUCCESS) return rc;
-        if (_stricmp(id, uuid) == 0) {
+        if (gcl_nvml_rs_uuid_eq_ci((const uint8_t *)id, sizeof(id), (const uint8_t *)uuid, ulen)) {
             *dev = candidate;
             return NVML_SUCCESS;
         }
@@ -557,9 +562,8 @@ static unsigned pci_subsystem(unsigned domain, unsigned bus, unsigned slot, unsi
                 (BYTE *)&addr,sizeof(addr),NULL) || type!=REG_DWORD ||
                 (addr>>16)!=slot || (addr&65535U)!=fn) continue;
         if (!SetupDiGetDeviceInstanceIdW(devices,&info,id,MAX_DEVICE_ID_LEN,NULL)) continue;
-        unsigned ven=0,device=0,sub=0;
-        if (swscanf_s(id,L"PCI\\VEN_%4x&DEV_%4x&SUBSYS_%8x",&ven,&device,&sub)==3 &&
-            ((device<<16)|ven)==did) {result=sub;break;}
+        uint32_t sub = gcl_nvml_rs_parse_pci_instance_subsys(id, MAX_DEVICE_ID_LEN, did);
+        if (sub) { result = sub; break; }
     }
     SetupDiDestroyDeviceInfoList(devices);
     return result;
@@ -575,8 +579,7 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetPciInfo_v3(nvmlDevice_t dev, nvm
         unsigned int d = 0, b = 0, dv = 0, fn = 0;
         if (parse_bdf_tail(buf, &d, &b, &dv, &fn)) return NVML_ERROR_NOT_FOUND;
         pci->domain = d; pci->bus = b; pci->device = dv;
-        snprintf(pci->busIdLegacy, sizeof(pci->busIdLegacy), "%04X:%02X:%02X.%X", d, b, dv, fn);
-        snprintf(pci->busId, sizeof(pci->busId), "%08X:%02X:%02X.%X", d, b, dv, fn);
+        gcl_nvml_rs_format_pci_bus_ids(d, b, dv, fn, (uint8_t *)pci->busIdLegacy, sizeof(pci->busIdLegacy), (uint8_t *)pci->busId, sizeof(pci->busId));
     } else return NVML_ERROR_NOT_FOUND;
     if (f_pciids) {
         uint32_t did = 0, sub = 0;
@@ -601,8 +604,8 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetCudaComputeCapability(nvmlDevice
     int idx = dev_from_handle(dev);
     if (idx < 0 || !major || !minor) RET_INV(idx, major);
     ensure_cu_loaded();
-    if (f_attr) { f_attr(major, 75, idx); f_attr(minor, 76, idx); return NVML_SUCCESS; }
-    *major = 8; *minor = 6;
+    if (!f_attr) return NVML_ERROR_UNINITIALIZED;
+    if (f_attr(major, 75, idx) != 0 || f_attr(minor, 76, idx) != 0) RET_INV(idx, 0);
     return NVML_SUCCESS;
 }
 
@@ -714,18 +717,7 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetUtilizationRates(nvmlDevice_t de
         rm_wr32(g_rm_buf, 0x14, 0x10U);
         int ok = rm_call_locked(idx, RM_CMD_PERF_UTIL_V2, RM_SZ_PERF_UTIL_V2, NULL);
         uint32_t g = 0, m = 0;
-        int valid = (ok == 0 && (rm_rd32(g_rm_buf, 0x488) != 0U || rm_rd32(g_rm_buf, 0x48c) != 0U));
-        if (valid) {
-            uint32_t n = rm_rd32(g_rm_buf, 0);
-            if (n > 32) n = 32;
-            for (uint32_t i = 0; i < n; i++) {
-                uint32_t dom = rm_rd32(g_rm_buf, 4 + i * 16);
-                uint32_t pct = rm_rd32(g_rm_buf, 8 + i * 16);
-                if (pct > 100) pct = 100;
-                if (dom == 1U) g = pct;
-                else if (dom == 0x10U) m = pct;
-            }
-        }
+        int valid = (ok == 0 && gcl_nvml_rs_decode_perf_util_v2(g_rm_buf, RM_SZ_PERF_UTIL_V2, &g, &m) == 0);
         LeaveCriticalSection(&g_rm_cs);
         if (valid) { util->gpu = g; util->memory = m; return NVML_SUCCESS; }
     }
@@ -755,17 +747,8 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetClockInfo(nvmlDevice_t dev, int 
         rm_wr32(g_rm_buf, 12, 0x01U);
         rm_wr32(g_rm_buf, 60, 0x10U);
         int ok = rm_call_locked(idx, RM_CMD_CLK_INFO_V2, RM_SZ_CLK_INFO_V2, NULL);
-        unsigned int gpc = 0, mem = 0;
-        if (ok == 0) {
-            uint32_t cnt = rm_rd32(g_rm_buf, 4);
-            if (cnt > 32) cnt = 32;
-            for (uint32_t i = 0; i < cnt; i++) {
-                uint32_t dom = rm_rd32(g_rm_buf, 8 + i * 48 + 4);
-                uint32_t khz = rm_rd32(g_rm_buf, 8 + i * 48 + 8);
-                if (dom == 0x01U && khz > 0) gpc = khz / 1000U;
-                else if (dom == 0x10U && khz > 0) mem = khz / 1000U;
-            }
-        }
+        uint32_t gpc = 0, mem = 0;
+        if (ok == 0) gcl_nvml_rs_decode_clk_info_v2(g_rm_buf, RM_SZ_CLK_INFO_V2, &gpc, &mem);
         LeaveCriticalSection(&g_rm_cs);
         if ((type == 0 || type == 1 || type == 3) && gpc > 0U) { *clockMHz = gpc; return NVML_SUCCESS; }
         if (type == 2 && mem > 0U) { *clockMHz = mem; return NVML_SUCCESS; }

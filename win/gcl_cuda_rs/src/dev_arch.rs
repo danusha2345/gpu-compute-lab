@@ -33,6 +33,11 @@ pub struct DeviceAttrInfo {
     pub bdf: u32,
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<ArchProfile>() == 24);
+    assert!(core::mem::size_of::<DeviceAttrInfo>() == 48);
+};
+
 /// Derives compute capability and SM occupancy limits from `NV_PMC_BOOT_0`.
 pub const fn arch_profile_for_boot0(boot0: u32) -> ArchProfile {
     let chip = (boot0 >> 20) & 0x1FF;
@@ -258,6 +263,52 @@ pub const fn device_get_attribute(info: &DeviceAttrInfo, attrib: i32) -> i32 {
     }
 }
 
+/// Computes `cuOccupancyMaxActiveBlocksPerMultiprocessor` across all SM architectures
+/// using overflow-safe `u64` shared-memory arithmetic.
+pub const fn calc_max_active_blocks_per_sm(
+    max_thr: i32,
+    max_blk: i32,
+    max_smem: i32,
+    regs: u32,
+    static_smem: u32,
+    block_size: i32,
+    dynamic_smem: u64,
+) -> i32 {
+    if block_size <= 0 {
+        return 0;
+    }
+    let mt = if max_thr > 0 { max_thr as u64 } else { 1536 };
+    let mb = if max_blk > 0 { max_blk as u64 } else { 16 };
+    let ms = if max_smem > 0 { max_smem as u64 } else { 102_400 };
+    let bs = block_size as u64;
+    let r = if regs > 0 { regs as u64 } else { 32 };
+
+    let mut by_thr = mt / bs;
+    if by_thr > mb {
+        by_thr = mb;
+    }
+    let regs_per_cta = ((r + 7) & !7).saturating_mul((bs + 31) & !31);
+    let by_reg = if regs_per_cta != 0 {
+        65_536 / regs_per_cta
+    } else {
+        mb
+    };
+    let tot_smem = (static_smem as u64)
+        .saturating_add(dynamic_smem)
+        .saturating_add(255)
+        & !255;
+    let by_smem = if tot_smem != 0 { ms / tot_smem } else { mb };
+
+    let mut res = by_thr;
+    if by_reg < res {
+        res = by_reg;
+    }
+    if by_smem < res {
+        res = by_smem;
+    }
+    res as i32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,5 +369,11 @@ mod tests {
         assert_eq!(device_get_attribute(&info, 97), 101_376);
         assert_eq!(device_get_attribute(&info, 108), 3_145_728);
         assert_eq!(device_get_attribute(&info, 999), 0);
+
+        assert_eq!(calc_max_active_blocks_per_sm(1536, 16, 102_400, 32, 0, 256, 0), 6);
+        assert_eq!(calc_max_active_blocks_per_sm(1536, 16, 102_400, 128, 0, 256, 0), 2);
+        assert_eq!(calc_max_active_blocks_per_sm(1536, 16, 102_400, 32, 32_768, 256, 32_768), 1);
+        assert_eq!(calc_max_active_blocks_per_sm(1536, 16, 102_400, 32, 0, 256, u64::MAX), 0);
+        assert_eq!(calc_max_active_blocks_per_sm(1536, 16, 102_400, 32, 0, 0, 0), 0);
     }
 }

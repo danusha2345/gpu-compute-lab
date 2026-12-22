@@ -19,6 +19,10 @@ pub struct GclFusePlan {
     pub params: [u8; 32],
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<GclFusePlan>() == 56);
+};
+
 /// Plans fusion of a 16-byte-aligned same-device D2D 1D copy (`kind == 1`).
 pub fn plan_fuse_d2d_1d(src_va: u64, dst_va: u64, len: u64) -> GclFusePlan {
     if len < 16 || ((src_va | dst_va | len) & 15) != 0 {

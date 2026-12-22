@@ -120,10 +120,16 @@ pub fn apply_qmd_prefetch(qmd: &mut [u32], code_va: u64, code_bytes: u32) {
         pf_units = QMD_PREFETCH_MAX_UNITS;
     }
     // PROGRAM_PREFETCH_ADDR_LOWER_SHIFTED (bits 287:256)
-    qmd[8] = (code_va >> 8) as u32;
+    if let Some(w8) = qmd.get_mut(8) {
+        *w8 = (code_va >> 8) as u32;
+    }
     // PROGRAM_PREFETCH_ADDR_UPPER_SHIFTED (bits 1640:1632) |
     // PROGRAM_PREFETCH_SIZE (bits 1649:1641), TYPE=0 LAUNCH
-    qmd[51] |= (((code_va >> 40) as u32) & 0x1FF) | ((pf_units & 0x1FF) << 9);
+    if let Some(w51) = qmd.get_mut(51) {
+        *w51 = (*w51 & !0x3_FFFF)
+            | (((code_va >> 40) as u32) & 0x1FF)
+            | ((pf_units & 0x1FF) << 9);
+    }
 }
 
 /// Compute target SMEM carveout config for a kernel launch.
@@ -380,6 +386,9 @@ mod tests {
         assert_eq!(qmd[8], (va >> 8) as u32);
         let expected_upper = ((va >> 40) as u32) & 0x1FF;
         assert_eq!(qmd[51], 0x8000_0000 | expected_upper | (3 << 9));
+        // Re-applying prefetch overwrites old bits [17:0] cleanly while preserving bits [31:18].
+        apply_qmd_prefetch(&mut qmd, 0x0000_0080_0000_1000, 256);
+        assert_eq!(qmd[51], 0x8000_0000 | (1 << 9));
 
         let mut qmd2 = [0u32; 64];
         apply_qmd_prefetch(&mut qmd2, 0x0001_0000_0000_0100, u32::MAX);

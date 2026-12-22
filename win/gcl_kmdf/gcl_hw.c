@@ -15,9 +15,15 @@ extern int  gcl_fwsec_plan(const u32 *rom, const u64 *meta64, u32 *fwsec, u32 ch
 extern size_t gcl_ga10x_radix(const u8 *img, size_t len, GCL_RADIX_WORKSPACE *ws, size_t ws_len, u64 mask);
 C_ASSERT(sizeof(GCL_VRAM_SPAN) == 24);
 C_ASSERT(FIELD_OFFSET(GCL_VRAM_SPAN, Used) == 16);
+C_ASSERT(sizeof(GCL_VA_SPAN) == 12);
+C_ASSERT(FIELD_OFFSET(GCL_VA_SPAN, Used) == 8);
+C_ASSERT(sizeof(GCL6_D2D_ITEM) == 24);
 extern u8   gcl_rs_span_alloc(GCL_VRAM_SPAN *spans, u32 max_spans, u64 need_pages, u64 align_2m_threshold, u8 allow_unaligned_fallback, u64 *out_start_page);
 extern u8   gcl_rs_span_alloc_top(GCL_VRAM_SPAN *spans, u32 max_spans, u64 need_pages, u64 *out_start_page);
 extern void gcl_rs_span_return_coalesced(GCL_VRAM_SPAN *spans, u32 max_spans, u64 start_page, u64 page_count);
+extern u64  gcl_rs_span_total_free_pages(const GCL_VRAM_SPAN *spans, u32 max_spans);
+extern u8   gcl_rs_va_span_alloc(GCL_VA_SPAN *spans, u32 max_spans, u32 need_pages, ULONG *out_start_page);
+extern void gcl_rs_va_span_return_coalesced(GCL_VA_SPAN *spans, u32 max_spans, u32 start_page, u32 page_count);
 extern void gcl_rs_qmd_apply_prefetch(u32 *qmd, u32 qmd_words, u64 code_va, u32 code_bytes);
 extern u32  gcl_rs_qmd_calc_smem_target_cfg(u32 boot0, u32 smem_aligned, u32 regs, u32 bx, u32 by, u32 bz, u32 carve_hint);
 extern u32  gcl_rs_qmd_smem_cfg_for_bytes(u32 bytes);
@@ -1861,7 +1867,6 @@ static NTSTATUS GclHwMapPagesInternal(
     _Out_ ULONGLONG *GpuVaOut)
 {
     ULONG i, startPage = 0;
-    BOOLEAN found = FALSE;
     u64 *pde0 = (u64 *)(Hw->ImageBuf.Cpu + 3U * GCL_PG);
 
     if (!PageCount || !GpuVaOut || (!PagePas && !VidBasePa)) return STATUS_INVALID_PARAMETER;
@@ -1873,27 +1878,7 @@ static NTSTATUS GclHwMapPagesInternal(
     }
 
     /* Lowest-address first-fit scan over free VA spans (prevents fragmentation, reuses freed low VA) */
-    {
-        ULONG bestIdx = GCL_MAX_VA_SPANS;
-        ULONG bestStart = 0xFFFFFFFFU;
-        for (i = 0; i < GCL_MAX_VA_SPANS; i++) {
-            if (Hw->FreeSpans[i].Used && Hw->FreeSpans[i].Count >= PageCount &&
-                Hw->FreeSpans[i].Start < bestStart) {
-                bestStart = Hw->FreeSpans[i].Start;
-                bestIdx = i;
-            }
-        }
-        if (bestIdx < GCL_MAX_VA_SPANS) {
-            startPage = Hw->FreeSpans[bestIdx].Start;
-            Hw->FreeSpans[bestIdx].Start += PageCount;
-            Hw->FreeSpans[bestIdx].Count -= PageCount;
-            if (Hw->FreeSpans[bestIdx].Count == 0) {
-                Hw->FreeSpans[bestIdx].Used = FALSE;
-            }
-            found = TRUE;
-        }
-    }
-    if (!found) {
+    if (!gcl_rs_va_span_alloc(Hw->FreeSpans, GCL_MAX_VA_SPANS, PageCount, &startPage)) {
         ExReleaseFastMutex(&Hw->SubmitLock);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -1904,6 +1889,7 @@ static NTSTATUS GclHwMapPagesInternal(
         ULONG lastPt = (startPage + PageCount - 1U) / 512U;
         ULONG p;
         if (lastPt >= GCL_MAX_USER_PTS) {
+            gcl_rs_va_span_return_coalesced(Hw->FreeSpans, GCL_MAX_VA_SPANS, startPage, PageCount);
             ExReleaseFastMutex(&Hw->SubmitLock);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
@@ -1912,6 +1898,9 @@ static NTSTATUS GclHwMapPagesInternal(
             if (!Hw->UserPts[p].Cpu) {
                 GCL_DMA_BUF newPt;
                 if (!GclAllocDma(Hw, GCL_PG, &newPt)) {
+                    ExAcquireFastMutex(&Hw->SubmitLock);
+                    gcl_rs_va_span_return_coalesced(Hw->FreeSpans, GCL_MAX_VA_SPANS, startPage, PageCount);
+                    ExReleaseFastMutex(&Hw->SubmitLock);
                     return STATUS_INSUFFICIENT_RESOURCES;
                 }
                 ExAcquireFastMutex(&Hw->SubmitLock);
@@ -3370,14 +3359,13 @@ NTSTATUS GclHwUnmapPages(
     _In_ ULONGLONG GpuVa,
     _In_ ULONG PageCount)
 {
-    ULONG startPage, endPage, i;
-    BOOLEAN merged = FALSE;
+    ULONG startPage, i;
     NTSTATUS wst;
 
     if (!PageCount || GpuVa < GCL_USER_VA_BASE) return STATUS_SUCCESS;
     startPage = (ULONG)((GpuVa - GCL_USER_VA_BASE) / GCL_PG);
-    if (startPage < GCL_USER_POOL_START_PAGE || startPage + PageCount > GCL_MAX_USER_PAGES) return STATUS_INVALID_PARAMETER;
-    endPage = startPage + PageCount;
+    if (startPage < GCL_USER_POOL_START_PAGE || PageCount > GCL_MAX_USER_PAGES ||
+        startPage > GCL_MAX_USER_PAGES - PageCount) return STATUS_INVALID_PARAMETER;
 
     wst = GclHwWaitPending(Hw);
     if (!NT_SUCCESS(wst)) return wst;
@@ -3410,46 +3398,18 @@ NTSTATUS GclHwUnmapPages(
     Hw->TlbDirty = FALSE;
     GclPublishUmState(Hw);
 
-    /* Insert back into free-list with neighbor coalescing */
-    for (i = 0; i < GCL_MAX_VA_SPANS; i++) {
-        if (!Hw->FreeSpans[i].Used) continue;
-        if (Hw->FreeSpans[i].Start + Hw->FreeSpans[i].Count == startPage) {
-            Hw->FreeSpans[i].Count += PageCount;
-            startPage = Hw->FreeSpans[i].Start;
-            endPage = startPage + Hw->FreeSpans[i].Count;
-            merged = TRUE;
-            break;
-        } else if (endPage == Hw->FreeSpans[i].Start) {
-            Hw->FreeSpans[i].Start = startPage;
-            Hw->FreeSpans[i].Count += PageCount;
-            endPage = startPage + Hw->FreeSpans[i].Count;
-            merged = TRUE;
-            break;
-        }
-    }
-    if (!merged) {
-        for (i = 0; i < GCL_MAX_VA_SPANS; i++) {
-            if (!Hw->FreeSpans[i].Used) {
-                Hw->FreeSpans[i].Start = startPage;
-                Hw->FreeSpans[i].Count = PageCount;
-                Hw->FreeSpans[i].Used = TRUE;
-                break;
-            }
-        }
-    }
+    /* Insert back into free-list with full 3-way left/right neighbor coalescing */
+    gcl_rs_va_span_return_coalesced(Hw->FreeSpans, GCL_MAX_VA_SPANS, startPage, PageCount);
     ExReleaseFastMutex(&Hw->SubmitLock);
     return STATUS_SUCCESS;
 }
 
 ULONGLONG GclHwQueryFreeVram(_Inout_ GCL_HW_CTX *Hw)
 {
-    ULONGLONG pages = 0;
-    ULONG i;
+    ULONGLONG pages;
     if (!Hw->VramReady) return 0ULL;
     ExAcquireFastMutex(&Hw->SubmitLock);
-    for (i = 0; i < GCL_MAX_VRAM_SPANS; i++) {
-        if (Hw->VramSpans[i].Used) pages += Hw->VramSpans[i].CountPages;
-    }
+    pages = gcl_rs_span_total_free_pages(Hw->VramSpans, GCL_MAX_VRAM_SPANS);
     ExReleaseFastMutex(&Hw->SubmitLock);
     return pages * GCL_PG;
 }
@@ -5105,9 +5065,9 @@ NTSTATUS GclHwMediaPing(_Inout_ GCL_HW_CTX *Hw, _In_ BOOLEAN IsEnc, _Out_opt_ UL
     BOOLEAN ready = IsEnc ? Hw->NvencReady : Hw->NvdecReady;
     u32 rl = IsEnc ? Hw->NvencRunlist : Hw->NvdecRunlist;
     u32 cls = IsEnc ? (Hw->NvencClass ? Hw->NvencClass : 0xc7b7U) : (Hw->NvdecClass ? Hw->NvdecClass : 0xc7b0U);
-    u32 *dbPtr = IsEnc ? &Hw->NvencDb : &Hw->NvdecDb;
-    u32 *putPtr = IsEnc ? &Hw->NvencPut : &Hw->NvdecPut;
-    u32 *tagPtr = IsEnc ? &Hw->NvencNextTag : &Hw->NvdecNextTag;
+    ULONG *dbPtr = IsEnc ? &Hw->NvencDb : &Hw->NvdecDb;
+    ULONG *putPtr = IsEnc ? &Hw->NvencPut : &Hw->NvdecPut;
+    ULONG *tagPtr = IsEnc ? &Hw->NvencNextTag : &Hw->NvdecNextTag;
     u64 *userdPtr = IsEnc ? &Hw->NvencUserdPa : &Hw->NvdecUserdPa;
     GCL_DMA_BUF *ringBuf = IsEnc ? &Hw->NvencRingBuf : &Hw->NvdecRingBuf;
     ULONG semOff = IsEnc ? 0x3e0U : 0x3c0U;
@@ -5214,9 +5174,9 @@ NTSTATUS GclHwMediaPing(_Inout_ GCL_HW_CTX *Hw, _In_ BOOLEAN IsEnc, _Out_opt_ UL
 NTSTATUS GclHwMediaSubmit(_Inout_ GCL_HW_CTX *Hw, _In_ BOOLEAN IsEnc, _In_reads_(WordCount) const ULONG *Words, _In_ ULONG WordCount, _Out_opt_ ULONG *OutTag, _Out_writes_opt_(4) ULONGLONG *OutDiag)
 {
     BOOLEAN ready = IsEnc ? Hw->NvencReady : Hw->NvdecReady;
-    u32 *dbPtr = IsEnc ? &Hw->NvencDb : &Hw->NvdecDb;
-    u32 *putPtr = IsEnc ? &Hw->NvencPut : &Hw->NvdecPut;
-    u32 *tagPtr = IsEnc ? &Hw->NvencNextTag : &Hw->NvdecNextTag;
+    ULONG *dbPtr = IsEnc ? &Hw->NvencDb : &Hw->NvdecDb;
+    ULONG *putPtr = IsEnc ? &Hw->NvencPut : &Hw->NvdecPut;
+    ULONG *tagPtr = IsEnc ? &Hw->NvencNextTag : &Hw->NvdecNextTag;
     u64 *userdPtr = IsEnc ? &Hw->NvencUserdPa : &Hw->NvdecUserdPa;
     GCL_DMA_BUF *ringBuf = IsEnc ? &Hw->NvencRingBuf : &Hw->NvdecRingBuf;
     ULONG semOff = IsEnc ? 0x3e0U : 0x3c0U;

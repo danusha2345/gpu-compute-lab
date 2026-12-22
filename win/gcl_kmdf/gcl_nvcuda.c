@@ -356,10 +356,21 @@ extern size_t gcl_cuda_rs_peer_chunk(size_t remaining, size_t stride, int32_t pi
 typedef struct { int32_t cc_major, cc_minor, max_threads_per_sm, max_smem_per_sm, max_smem_optin, max_blocks_per_sm; } gcl_rs_arch_profile;
 typedef struct { int32_t clk_khz, mclk_khz, sm_count, bus_width, l2_bytes, max_threads_per_sm, max_smem_per_sm, max_smem_optin, max_blocks_per_sm, cc_major, cc_minor; uint32_t bdf; } gcl_rs_dev_attr_info;
 typedef struct { uint32_t action, prog_id, grid_x, block_x, param_bytes, pad; uint8_t params[32]; } gcl_rs_fuse_plan;
+typedef struct { uint64_t st_value, st_size, sec_offset, sec_size; uint32_t sec_type; uint16_t st_shndx; uint8_t st_info, is_constant3; } gcl_rs_elf64_sym;
+typedef char gcl_rs_kparam_size_check[(sizeof(gcl_kparam) == 6) ? 1 : -1];
+typedef char gcl_rs_arch_profile_size_check[(sizeof(gcl_rs_arch_profile) == 24) ? 1 : -1];
+typedef char gcl_rs_dev_attr_info_size_check[(sizeof(gcl_rs_dev_attr_info) == 48) ? 1 : -1];
+typedef char gcl_rs_fuse_plan_size_check[(sizeof(gcl_rs_fuse_plan) == 56) ? 1 : -1];
+typedef char gcl_rs_elf64_sym_size_check[(sizeof(gcl_rs_elf64_sym) == 40) ? 1 : -1];
 extern int32_t gcl_cuda_rs_arch_profile_for_boot0(uint32_t boot0, gcl_rs_arch_profile *out_prof);
 extern int32_t gcl_cuda_rs_format_gpu_name(uint16_t vid, uint16_t did, uint8_t *out_buf, size_t out_cap, int32_t *out_clk_khz, int32_t *out_mclk_khz);
 extern int32_t gcl_cuda_rs_format_pci_bus_id(uint32_t bdf, uint8_t *out_buf, size_t out_cap);
 extern int32_t gcl_cuda_rs_device_get_attribute(const gcl_rs_dev_attr_info *info, int32_t attrib);
+extern int32_t gcl_cuda_rs_calc_occupancy_blocks(int32_t max_thr, int32_t max_blk, int32_t max_smem, uint32_t regs, uint32_t static_smem, int32_t block_size, uint64_t dynamic_smem);
+extern uint32_t gcl_cuda_rs_elf64_populate_sym_bloom(const uint8_t *elf, size_t elf_len, uint64_t *bloom2);
+extern int32_t gcl_cuda_rs_elf64_find_symbol(const uint8_t *elf, size_t elf_len, const uint8_t *name, size_t name_len, gcl_rs_elf64_sym *out_sym);
+extern void gcl_cuda_rs_pack_launch_params(uint8_t *out_params, size_t out_cap, const gcl_kparam *kparams, uint32_t nparams, const void *const *kernel_params, const void *const *extra, uint32_t *io_param_bytes);
+extern int32_t gcl_cuda_rs_graph_edit_edges(uint32_t *edges, size_t edges_cap, uint32_t *io_edge_count, uint32_t *delta, size_t delta_len, int32_t remove_edges);
 extern void gcl_cuda_rs_tex_map_format(uint32_t fmt, uint32_t ch, int32_t norm_float, uint32_t *out_comp, uint32_t *out_dt, uint32_t *out_ebytes);
 extern int32_t gcl_cuda_rs_tex_encode_tsc(uint32_t addr_u, uint32_t addr_v, uint32_t addr_p, uint32_t filter_mode, int32_t norm_coords, uint32_t *out_tsc8);
 extern int32_t gcl_cuda_rs_tex_encode_tic_linear(uint64_t dev_ptr, uint32_t fmt, uint32_t ch, uint64_t size_bytes, int32_t norm_float, uint32_t *out_tic8);
@@ -4259,26 +4270,8 @@ static CUresult gcl_enqueue_kernel_locked(gcl_drv_dev *dc, int ldev, gcl_drv_fun
     ex->prog_id = fn->prog_id_dev[ldev];
     ex->buf_count = 0;
     ex->param_bytes = fn->param_bytes;
-    if (kernelParams) {
-        for (int i = 0; i < fn->nparams; ++i) {
-            if (fn->kp[i].off + fn->kp[i].sz <= 4096 && kernelParams[fn->kp[i].ord]) {
-                memcpy(ex->params + fn->kp[i].off, kernelParams[fn->kp[i].ord], fn->kp[i].sz);
-            }
-        }
-    } else if (extra) {
-        void *buf = NULL;
-        size_t sz = 0;
-        for (int i = 0; extra[i] != NULL; ++i) {
-            uintptr_t tag = (uintptr_t)extra[i];
-            if (tag == 1) { buf = extra[++i]; }
-            else if (tag == 2) { sz = *(size_t *)extra[++i]; }
-        }
-        if (buf && sz > 0) {
-            if (sz > 4096) sz = 4096;
-            memcpy(ex->params, buf, sz);
-            ex->param_bytes = (uint32_t)sz;
-        }
-    }
+    gcl_cuda_rs_pack_launch_params(ex->params, sizeof(ex->params), fn->kp, (uint32_t)fn->nparams,
+                                   (const void *const *)kernelParams, (const void *const *)extra, &ex->param_bytes);
     if (g_host_args[0]) {
         CUresult map_rc=gcl_resolve_host_args(ldev,fn,ex);
         if (map_rc!=CUDA_SUCCESS) return map_rc;
@@ -6662,25 +6655,8 @@ static CUresult gcl_apply_kernel_node_params(gcl_graph *g, uint32_t idx, const v
     tmp.lmem_bytes = fn->lmem;
     tmp.prog_id = fn->prog_id_dev[dev];
     tmp.param_bytes = fn->param_bytes;
-    if (p->kernelParams) {
-        for (int i = 0; i < fn->nparams; ++i) {
-            if (fn->kp[i].off + fn->kp[i].sz <= 4096 && p->kernelParams[fn->kp[i].ord]) {
-                memcpy(tmp.params + fn->kp[i].off, p->kernelParams[fn->kp[i].ord], fn->kp[i].sz);
-            }
-        }
-    } else if (p->extra) {
-        void *buf = NULL; size_t sz = 0;
-        for (int i = 0; p->extra[i] != NULL; ++i) {
-            uintptr_t tag = (uintptr_t)p->extra[i];
-            if (tag == 1) buf = p->extra[++i];
-            else if (tag == 2) sz = *(size_t *)p->extra[++i];
-        }
-        if (buf && sz > 0) {
-            if (sz > 4096) sz = 4096;
-            memcpy(tmp.params, buf, sz);
-            tmp.param_bytes = (uint32_t)sz;
-        }
-    }
+    gcl_cuda_rs_pack_launch_params(tmp.params, sizeof(tmp.params), fn->kp, (uint32_t)fn->nparams,
+                                   (const void *const *)p->kernelParams, (const void *const *)p->extra, &tmp.param_bytes);
     gcl_replace_launch(g, idx, &tmp);
     g->node_fn[idx] = fn;
     g->node_dyn_shmem[idx] = p->sharedMemBytes;
@@ -7939,25 +7915,7 @@ DLLEXPORT CUresult cuModuleGetGlobal_v2(CUdeviceptr *dptr, size_t *bytes, CUmodu
 
     if (!m->sym_checked) {
         m->sym_checked = 1;
-        const uint8_t *b0 = m->cubin;
-        const Elf64_Ehdr *eh0 = (const Elf64_Ehdr *)b0;
-        const Elf64_Shdr *sh0 = (const Elf64_Shdr *)(b0 + eh0->e_shoff);
-        uint32_t sc = 0;
-        for (int s = 0; s < eh0->e_shnum; s++) {
-            if (sh0[s].sh_type != 2 /* SHT_SYMTAB */ || sh0[s].sh_entsize < sizeof(Elf64_Sym)) continue;
-            if (sh0[s].sh_link >= eh0->e_shnum) continue;
-            const char *strtab = (const char *)(b0 + sh0[sh0[s].sh_link].sh_offset);
-            size_t nsyms = (size_t)(sh0[s].sh_size / sh0[s].sh_entsize);
-            const uint8_t *symbase = b0 + sh0[s].sh_offset;
-            for (size_t k = 0; k < nsyms; k++) {
-                const Elf64_Sym *sym = (const Elf64_Sym *)(symbase + k * sh0[s].sh_entsize);
-                const char *sname = strtab + sym->st_name;
-                if (sname[0]) {
-                    gcl_bloom_add(m->sym_bloom, fnv1a64(sname));
-                    sc++;
-                }
-            }
-        }
+        uint32_t sc = gcl_cuda_rs_elf64_populate_sym_bloom(m->cubin, m->cubin_len, m->sym_bloom);
         m->has_syms = sc ? 1U : 0U;
     }
     if (!m->has_syms || !gcl_bloom_may_have(m->sym_bloom, fnv1a64(name))) {
@@ -7975,64 +7933,47 @@ DLLEXPORT CUresult cuModuleGetGlobal_v2(CUdeviceptr *dptr, size_t *bytes, CUmodu
         }
     }
 
-    const uint8_t *b = m->cubin;
-    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)b;
-    const Elf64_Shdr *sh = (const Elf64_Shdr *)(b + eh->e_shoff);
-    for (int s = 0; s < eh->e_shnum; s++) {
-        if (sh[s].sh_type != 2 /* SHT_SYMTAB */ || sh[s].sh_entsize < sizeof(Elf64_Sym)) continue;
-        if (sh[s].sh_link >= eh->e_shnum) continue;
-        const char *strtab = (const char *)(b + sh[sh[s].sh_link].sh_offset);
-        size_t nsyms = (size_t)(sh[s].sh_size / sh[s].sh_entsize);
-        const uint8_t *symbase = b + sh[s].sh_offset;
-        for (size_t k = 0; k < nsyms; k++) {
-            const Elf64_Sym *sym = (const Elf64_Sym *)(symbase + k * sh[s].sh_entsize);
-            const char *sname = strtab + sym->st_name;
-            if (strcmp(sname, name) == 0) {
-                /* A constant symbol aliases the context's QMD CB3 storage.
-                   The module owns that allocation, never the global cache. */
-                if (sym->st_shndx < eh->e_shnum && eh->e_shstrndx < eh->e_shnum &&
-                    sym->st_size && (sym->st_info & 15U) == 1U) {
-                    const char *names = (const char *)(b + sh[eh->e_shstrndx].sh_offset);
-                    if (sym->st_shndx == mod_find_sh(m, sh, names, ".nv.constant3")) {
-                        int dev = g_cur_dev;
-                        if (dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
-                        uint64_t len = sh[sym->st_shndx].sh_size;
-                        if (sym->st_value > len || sym->st_size > len - sym->st_value ||
-                            len > 65536U || len > m->cubin_len ||
-                            sh[sym->st_shndx].sh_offset > m->cubin_len - len)
-                            return CUDA_ERROR_INVALID_VALUE;
-                        mod_ensure_cb3(m, dev);
-                        if (!m->constants[dev].cb3_va) return CUDA_ERROR_OUT_OF_MEMORY;
-                        if (dptr) *dptr = m->constants[dev].cb3_va + sym->st_value;
-                        if (bytes) *bytes = (size_t)sym->st_size;
-                        return CUDA_SUCCESS;
-                    }
-                }
-                size_t sz = (size_t)(sym->st_size ? sym->st_size : 16);
-                CUdeviceptr va = 0;
-                CUresult r = cuMemAlloc_v2(&va, sz);
-                if (r != CUDA_SUCCESS) return r;
-                if (sym->st_shndx < eh->e_shnum && sh[sym->st_shndx].sh_type != 8 /* SHT_NOBITS */ &&
-                    sym->st_value + sym->st_size <= sh[sym->st_shndx].sh_size && sym->st_size > 0) {
-                    const uint8_t *init = b + sh[sym->st_shndx].sh_offset + sym->st_value;
-                    cuMemcpyHtoD_v2(va, init, (size_t)sym->st_size);
-                }
-                if (g_glob_cache_n < GCL_MAX_GLOB_CACHE) {
-                    gcl_drv_glob *g = &g_glob_cache[g_glob_cache_n++];
-                    g->mod = m;
-                    g->dev = g_cur_dev;
-                    snprintf(g->name, sizeof(g->name), "%s", name);
-                    g->va = va;
-                    g->sz = sz;
-                }
-                if (dptr) *dptr = va;
-                if (bytes) *bytes = sz;
-                NLOG("[nvcuda] cuModuleGetGlobal(%s) -> va=0x%llx sz=%zu\n",
-                     name, (unsigned long long)va, sz);
-                if (strstr(name, "deviceConstants")) g_after_glob = 1;
-                return CUDA_SUCCESS;
-            }
+    gcl_rs_elf64_sym sym = {0};
+    if (gcl_cuda_rs_elf64_find_symbol(m->cubin, m->cubin_len, (const uint8_t *)name, strlen(name), &sym)) {
+        /* A constant symbol aliases the context's QMD CB3 storage.
+           The module owns that allocation, never the global cache. */
+        if (sym.is_constant3 && sym.st_size && (sym.st_info & 15U) == 1U) {
+            int dev = g_cur_dev;
+            if (dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
+            uint64_t len = sym.sec_size;
+            if (sym.st_value > len || sym.st_size > len - sym.st_value ||
+                len > 65536U || len > m->cubin_len ||
+                sym.sec_offset > m->cubin_len - len)
+                return CUDA_ERROR_INVALID_VALUE;
+            mod_ensure_cb3(m, dev);
+            if (!m->constants[dev].cb3_va) return CUDA_ERROR_OUT_OF_MEMORY;
+            if (dptr) *dptr = m->constants[dev].cb3_va + sym.st_value;
+            if (bytes) *bytes = (size_t)sym.st_size;
+            return CUDA_SUCCESS;
         }
+        size_t sz = (size_t)(sym.st_size ? sym.st_size : 16);
+        CUdeviceptr va = 0;
+        CUresult r = cuMemAlloc_v2(&va, sz);
+        if (r != CUDA_SUCCESS) return r;
+        if (sym.sec_size > 0 && sym.sec_type != 8 /* SHT_NOBITS */ &&
+            sym.st_size > 0 && sym.st_value <= sym.sec_size && sym.st_size <= sym.sec_size - sym.st_value) {
+            const uint8_t *init = m->cubin + sym.sec_offset + sym.st_value;
+            cuMemcpyHtoD_v2(va, init, (size_t)sym.st_size);
+        }
+        if (g_glob_cache_n < GCL_MAX_GLOB_CACHE) {
+            gcl_drv_glob *g = &g_glob_cache[g_glob_cache_n++];
+            g->mod = m;
+            g->dev = g_cur_dev;
+            snprintf(g->name, sizeof(g->name), "%s", name);
+            g->va = va;
+            g->sz = sz;
+        }
+        if (dptr) *dptr = va;
+        if (bytes) *bytes = sz;
+        NLOG("[nvcuda] cuModuleGetGlobal(%s) -> va=0x%llx sz=%zu\n",
+             name, (unsigned long long)va, sz);
+        if (strstr(name, "deviceConstants")) g_after_glob = 1;
+        return CUDA_SUCCESS;
     }
     NLOG("[nvcuda] cuModuleGetGlobal(%s) NOT_FOUND\n", name);
     if (dptr) *dptr = 0;
@@ -8136,17 +8077,7 @@ DLLEXPORT CUresult cuOccupancyMaxActiveBlocksPerMultiprocessor(int *numBlocks, C
         if (g_devs[dev].max_blocks_per_sm > 0)  max_blk = g_devs[dev].max_blocks_per_sm;
         if (g_devs[dev].max_smem_per_sm > 0)    max_smem = g_devs[dev].max_smem_per_sm;
     }
-    int by_thr = max_thr / blockSize;
-    if (by_thr > max_blk) by_thr = max_blk;
-    uint32_t regs_per_cta = ((regs + 7U) & ~7U) * (uint32_t)((blockSize + 31) & ~31);
-    int by_reg = regs_per_cta ? (int)(65536U / regs_per_cta) : max_blk;
-    size_t tot_smem = ((size_t)static_smem + dynamicSMemSize + 255ULL) & ~255ULL;
-    int by_smem = tot_smem ? (int)((size_t)max_smem / tot_smem) : max_blk;
-    int res = by_thr;
-    if (by_reg < res) res = by_reg;
-    if (by_smem < res) res = by_smem;
-    if (res < 0) res = 0;
-    *numBlocks = res;
+    *numBlocks = gcl_cuda_rs_calc_occupancy_blocks(max_thr, max_blk, max_smem, regs, static_smem, blockSize, (uint64_t)dynamicSMemSize);
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(int *numBlocks, CUfunction func, int blockSize, size_t dynamicSMemSize, unsigned int flags) {
@@ -9507,24 +9438,9 @@ static CUresult gcl_edit_edges(gcl_graph *g, const CUgraphNode *from, const CUgr
         if (a > b) { free(delta); return CUDA_ERROR_NOT_SUPPORTED; }
         delta[i] = ((uint32_t)b << 16) | (uint32_t)a;
     }
-    qsort(delta, n, sizeof(*delta), gcl_edge_cmp);
-    for (size_t i = 0; i < n; ++i) {
-        int present = bsearch(delta + i, g->edges, g->edge_count, sizeof(*delta), gcl_edge_cmp) != NULL;
-        if ((i && delta[i] == delta[i-1]) || present != remove_edges) {
-            free(delta); return CUDA_ERROR_INVALID_VALUE;
-        }
-    }
-    if (remove_edges) {
-        uint32_t w = 0, j = 0;
-        for (uint32_t i = 0; i < g->edge_count; ++i) {
-            if (j < n && g->edges[i] == delta[j]) ++j;
-            else g->edges[w++] = g->edges[i];
-        }
-        g->edge_count = w;
-    } else {
-        memcpy(g->edges + g->edge_count, delta, n * sizeof(*delta));
-        g->edge_count += (uint32_t)n;
-        qsort(g->edges, g->edge_count, sizeof(*delta), gcl_edge_cmp);
+    if (!gcl_cuda_rs_graph_edit_edges(g->edges, GCL_EDGE_LIMIT, &g->edge_count, delta, n, remove_edges)) {
+        free(delta);
+        return CUDA_ERROR_INVALID_VALUE;
     }
     free(delta);
     g->explicit_order = 1;

@@ -14,10 +14,15 @@ typedef struct {
     int32_t qp_inter_p;
     int32_t qp;
 } gcl_enc_cfg_out_t;
+typedef char gcl_enc_cfg_out_size_check[(sizeof(gcl_enc_cfg_out_t) == 24) ? 1 : -1];
 extern int32_t gcl_enc_skip_sad_y_rs(int32_t qp, uint32_t rc_mode);
 extern int32_t gcl_enc_validate_init_dims_rs(uint32_t width, uint32_t height, int32_t codec);
 extern int32_t gcl_enc_parse_config_rs(const uint8_t *cfg, size_t cfg_len, uint32_t fps_num, uint32_t fps_den, int32_t width, int32_t height, gcl_enc_cfg_out_t *state);
 extern int32_t gcl_enc_fill_preset_config_rs(uint8_t *cfg_body, size_t cfg_len, const uint8_t *profile_guid);
+extern int32_t gcl_enc_classify_codec_rs(const uint8_t *guid, int32_t has_encoder, int32_t av_mask);
+extern int32_t gcl_enc_query_caps_rs(int32_t codec, uint32_t cap_id);
+extern uint32_t gcl_enc_fill_input_formats_rs(int32_t *out_fmts, uint32_t cap);
+extern int32_t gcl_enc_adjust_frame_qp_rs(int32_t qp, uint32_t rc_mode, uint32_t avg_bitrate, uint32_t fps_num, uint32_t fps_den, size_t frame_bytes);
 
 typedef int CUresult;
 typedef uint64_t CUdeviceptr;
@@ -345,12 +350,8 @@ static int NVENCAPI gcl_nvEncOpenEncodeSession(void *device, uint32_t devType, v
 }
 
 static int enc_codec(void *encoder, GCL_GUID guid) {
-    const gcl_enc_t *e=(const gcl_enc_t *)encoder;
-    if (!memcmp(&guid,&GUID_H264,sizeof(guid))) return 0;
-    if (!e) return -1;
-    if ((e->av.mask&2) && !memcmp(&guid,&GUID_HEVC,sizeof(guid))) return 1;
-    if ((e->av.mask&4) && !memcmp(&guid,&GUID_AV1,sizeof(guid))) return 2;
-    return -1;
+    const gcl_enc_t *e = (const gcl_enc_t *)encoder;
+    return gcl_enc_classify_codec_rs((const uint8_t *)&guid, e != NULL ? 1 : 0, e ? e->av.mask : 0);
 }
 static const GCL_GUID *enc_profile(int codec) {
     return codec==1 ? &GUID_HEVC_MAIN : codec==2 ? &GUID_AV1_MAIN : &GUID_H264_BASE;
@@ -395,55 +396,17 @@ static int NVENCAPI gcl_nvEncGetInputFormatCount(void *encoder, GCL_GUID guid, u
 static int NVENCAPI gcl_nvEncGetInputFormats(void *encoder, GCL_GUID guid, int *fmts, uint32_t sz, uint32_t *count) {
     int codec=enc_codec(encoder,guid);
     if (codec<0) return NV_ENC_ERR_UNSUPPORTED_DEVICE;
-    (void)encoder; (void)guid;
-    if (fmts && sz >= 1) fmts[0] = 0x1;        /* NV_ENC_BUFFER_FORMAT_NV12 */
-    if (fmts && sz >= 2) fmts[1] = 0x10;       /* NV_ENC_BUFFER_FORMAT_YV12 */
-    if (fmts && sz >= 3) fmts[2] = 0x100;      /* NV_ENC_BUFFER_FORMAT_IYUV */
-    if (fmts && sz >= 4) fmts[3] = 0x01000000; /* NV_ENC_BUFFER_FORMAT_ARGB (BGRA LE) */
-    if (fmts && sz >= 5) fmts[4] = 0x10000000; /* NV_ENC_BUFFER_FORMAT_ABGR (RGBA LE) */
-    if (count) *count = 5;
+    uint32_t n = gcl_enc_fill_input_formats_rs(fmts, sz);
+    if (count) *count = n;
     return NV_ENC_SUCCESS;
 }
 static int NVENCAPI gcl_nvEncGetEncodeCaps(void *encoder, GCL_GUID guid, void *capsParam, int *capsVal) {
     int codec=enc_codec(encoder,guid);
     if (codec<0) return NV_ENC_ERR_UNSUPPORTED_DEVICE;
-    (void)encoder; (void)guid;
     if (!capsParam || !capsVal) return NV_ENC_ERR_INVALID_PTR;
     /* NV_ENC_CAPS_PARAM: +0x00 version, +0x04 capsToQuery */
     uint32_t q = *(uint32_t *)((uint8_t *)capsParam + 0x04);
-    int v = 0;
-    /* NV_ENC_CAPS values from nv-codec-headers 12.2. */
-    if (codec) {
-        switch(q) {
-        case 1: v=1; break; /* VBR */
-        case 16: case 17: v=4096; break;
-        case 45: case 46: v=64; break;
-        case 31: v=65536; break;
-        default: break;
-        }
-        *capsVal=v;
-        return NV_ENC_SUCCESS;
-    }
-    switch (q) {
-        case 0:  v = 0; break;       /* NUM_MAX_BFRAMES */
-        case 1:  v = 0x03; break;    /* SUPPORTED_RATECONTROL_MODES (CONSTQP|VBR|CBR) */
-        case 5:  v = 1; break;       /* SUPPORT_QPELMV */
-        case 19: v = 1; break;       /* SUPPORT_DYN_RES_CHANGE */
-        case 20: v = 1; break;       /* SUPPORT_DYN_BITRATE_CHANGE */
-        case 21: v = 1; break;       /* SUPPORT_DYN_FORCE_CONSTQP */
-        case 16: v = (memcmp(&guid, &GUID_H264, sizeof(GCL_GUID)) == 0) ? 4096 : 8192; break; /* WIDTH_MAX */
-        case 17: v = (memcmp(&guid, &GUID_H264, sizeof(GCL_GUID)) == 0) ? 4096 : 8192; break; /* HEIGHT_MAX */
-        case 31: v = 65536; break;   /* MB_NUM_MAX */
-        case 32: v = 4000000; break; /* MB_PER_SEC_MAX */
-        case 45: v = 64; break;      /* WIDTH_MIN */
-        case 46: v = 64; break;      /* HEIGHT_MIN */
-        case 30: v = 1; break;       /* ASYNC_ENCODE_SUPPORT */
-        case 26: v = 1; break;       /* SUPPORT_CUSTOM_VBV_BUF_SIZE */
-        case 27: v = 1; break;       /* SUPPORT_DYNAMIC_SLICE_MODE */
-        case 24: v = 1; break;       /* SUPPORT_CONSTRAINED_ENCODING */
-        default: v = 0; break;
-    }
-    *capsVal = v;
+    *capsVal = gcl_enc_query_caps_rs(codec, q);
     return NV_ENC_SUCCESS;
 }
 static int NVENCAPI gcl_nvEncGetEncodePresetCount(void *encoder, GCL_GUID guid, uint32_t *count) {
@@ -969,12 +932,7 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
     bs->avg_qp = (uint32_t)e->qp;
     bs->pic_type = e->cur_is_p ? 0x0U /* NV_ENC_PIC_TYPE_P */ : 0x3U /* NV_ENC_PIC_TYPE_IDR */;
     /* Frame-level CBR/VBR QP feedback controller */
-    if ((e->rc_mode == 1U || e->rc_mode == 2U) && e->avg_bitrate > 0U) {
-        double fps = (e->fps_den > 0U && e->fps_num > 0U) ? ((double)e->fps_num / (double)e->fps_den) : 30.0;
-        double target_bytes = (double)e->avg_bitrate / (8.0 * fps);
-        if ((double)pos > target_bytes * 1.15 && e->qp < 48) e->qp++;
-        else if ((double)pos < target_bytes * 0.85 && e->qp > 12) e->qp--;
-    }
+    e->qp = gcl_enc_adjust_frame_qp_rs(e->qp, e->rc_mode, e->avg_bitrate, e->fps_num, e->fps_den, pos);
     if (!e->cur_is_p) e->idr_id++;
     e->frame_in_gop++;
     if (compEv) SetEvent(compEv);

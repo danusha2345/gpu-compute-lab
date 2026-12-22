@@ -674,3 +674,113 @@ pub unsafe extern "C" fn gcl_nvml_rs_encode_vf_offset_khz(
     let slice = unsafe { core::slice::from_raw_parts_mut(buf, len) };
     crate::caps::encode_vf_offset_khz(slice, dom_idx, min_khz, max_khz, target_khz)
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_format_uuid(
+    raw16: *const u8,
+    out_buf: *mut u8,
+    out_len: usize,
+) -> i32 {
+    if raw16.is_null() || out_buf.is_null() || out_len < 41 {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    let raw = unsafe { &*(raw16 as *const [u8; 16]) };
+    let dst = unsafe { core::slice::from_raw_parts_mut(out_buf, out_len) };
+    if crate::caps::format_gpu_uuid(raw, dst) {
+        NVML_SUCCESS
+    } else {
+        NVML_ERROR_INVALID_ARGUMENT
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_uuid_eq_ci(
+    a: *const u8,
+    a_max: usize,
+    b: *const u8,
+    b_max: usize,
+) -> i32 {
+    if a.is_null() || b.is_null() || a_max == 0 || b_max == 0 {
+        return 0;
+    }
+    let sa = unsafe { core::slice::from_raw_parts(a, a_max) };
+    let sb = unsafe { core::slice::from_raw_parts(b, b_max) };
+    i32::from(crate::caps::ascii_eq_ignore_case_cstr(sa, sb))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_format_pci_bus_ids(
+    dom: u32,
+    bus: u32,
+    dev: u32,
+    func: u32,
+    out_legacy: *mut u8,
+    legacy_cap: usize,
+    out_v3: *mut u8,
+    v3_cap: usize,
+) -> i32 {
+    if out_legacy.is_null() || out_v3.is_null() || legacy_cap < 16 || v3_cap < 32 {
+        return -1;
+    }
+    let leg = unsafe { core::slice::from_raw_parts_mut(out_legacy, legacy_cap) };
+    let v3 = unsafe { core::slice::from_raw_parts_mut(out_v3, v3_cap) };
+    if crate::caps::format_pci_bus_ids(dom, bus, dev, func, leg, v3) {
+        0
+    } else {
+        -1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_parse_pci_instance_subsys(
+    wide_id: *const u16,
+    max_wchars: usize,
+    expected_did: u32,
+) -> u32 {
+    if wide_id.is_null() || !wide_id.is_aligned() || max_wchars == 0 {
+        return 0;
+    }
+    let s = unsafe { core::slice::from_raw_parts(wide_id, max_wchars) };
+    crate::caps::parse_pci_instance_subsys(s, expected_did).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_decode_perf_util_v2(
+    buf: *const u8,
+    len: usize,
+    out_gpu: *mut u32,
+    out_mem: *mut u32,
+) -> i32 {
+    if buf.is_null() || out_gpu.is_null() || out_mem.is_null() {
+        return -1;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(buf, len) };
+    match crate::caps::decode_perf_util_v2(slice) {
+        Some((g, m)) => {
+            unsafe {
+                *out_gpu = g;
+                *out_mem = m;
+            }
+            0
+        }
+        None => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_decode_clk_info_v2(
+    buf: *const u8,
+    len: usize,
+    out_gpc_mhz: *mut u32,
+    out_mem_mhz: *mut u32,
+) {
+    if buf.is_null() || out_gpc_mhz.is_null() || out_mem_mhz.is_null() {
+        return;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(buf, len) };
+    let (g, m) = crate::caps::decode_clk_info_v2(slice);
+    unsafe {
+        *out_gpc_mhz = g;
+        *out_mem_mhz = m;
+    }
+}

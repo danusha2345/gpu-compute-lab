@@ -9,11 +9,17 @@ typedef struct { uint64_t fat_size; uint32_t magic; uint16_t version; uint16_t h
 typedef struct { uint64_t payload_offset; uint64_t payload_size; uint64_t uncompressed_size; uint32_t header_size; uint32_t compressed_size; uint32_t arch; uint16_t kind; uint8_t compression; uint8_t has_elf_magic; } gcl_rs_fatbin_rec;
 typedef struct { uint64_t sh_flags, sh_addr, sh_offset, sh_size, sh_addralign, sh_entsize; uint32_t sh_name, sh_type, sh_link, sh_info, index, _pad; } gcl_rs_elf64_sec;
 typedef struct { uint32_t param_bytes, nparams, frame_sz, stack_sz, max_stack_sz, crs_sz, barriers, lmem_bytes; } gcl_rs_elf_info_summary;
+typedef struct { int32_t cc_major, cc_minor, max_threads_per_sm, max_smem_per_sm, max_smem_optin, max_blocks_per_sm; } gcl_rs_arch_profile;
+typedef struct { int32_t clk_khz, mclk_khz, sm_count, bus_width, l2_bytes, max_threads_per_sm, max_smem_per_sm, max_smem_optin, max_blocks_per_sm, cc_major, cc_minor; uint32_t bdf; } gcl_rs_dev_attr_info;
 extern int32_t gcl_cuda_rs_fatbin_wrapper_target(const uint8_t *data, size_t len, uint64_t *out_ptr);
 extern int32_t gcl_cuda_rs_fatbin_parse_header(const uint8_t *data, size_t len, gcl_rs_fatbin_hdr *out_hdr);
 extern int32_t gcl_cuda_rs_fatbin_select_cubin(const uint8_t *data, size_t len, uint32_t max_arch, gcl_rs_fatbin_rec *out_rec);
 extern int32_t gcl_cuda_rs_elf64_find_section(const uint8_t *elf, size_t elf_len, const uint8_t *name, size_t name_len, gcl_rs_elf64_sec *out_info);
 extern int32_t gcl_cuda_rs_elf_info_parse_fn(const uint8_t *data, size_t len, uint32_t local_sz, void *out_params, uint32_t max_params, gcl_rs_elf_info_summary *out_summary);
+extern int32_t gcl_cuda_rs_arch_profile_for_boot0(uint32_t boot0, gcl_rs_arch_profile *out_prof);
+extern int32_t gcl_cuda_rs_format_gpu_name(uint16_t vid, uint16_t did, uint8_t *out_buf, size_t out_cap, int32_t *out_clk_khz, int32_t *out_mclk_khz);
+extern int32_t gcl_cuda_rs_device_get_attribute(const gcl_rs_dev_attr_info *info, int32_t attrib);
+extern void gcl_cuda_rs_pack_launch_params(uint8_t *out_params, size_t out_cap, const void *kparams, uint32_t nparams, const void *const *kernel_params, const void *const *extra, uint32_t *io_param_bytes);
 
 #define DLLEXPORT __declspec(dllexport)
 typedef int cudaError_t;
@@ -22,38 +28,6 @@ typedef int cudaError_t;
 #define cudaErrorMemoryAllocation 2
 
 typedef struct { unsigned int x, y, z; } dim3;
-
-#pragma pack(push, 1)
-typedef struct {
-    uint8_t  e_ident[16];
-    uint16_t e_type;
-    uint16_t e_machine;
-    uint32_t e_version;
-    uint64_t e_entry;
-    uint64_t e_phoff;
-    uint64_t e_shoff;
-    uint32_t e_flags;
-    uint16_t e_ehsize;
-    uint16_t e_phentsize;
-    uint16_t e_phnum;
-    uint16_t e_shentsize;
-    uint16_t e_shnum;
-    uint16_t e_shstrndx;
-} Elf64_Ehdr;
-
-typedef struct {
-    uint32_t sh_name;
-    uint32_t sh_type;
-    uint64_t sh_flags;
-    uint64_t sh_addr;
-    uint64_t sh_offset;
-    uint64_t sh_size;
-    uint32_t sh_link;
-    uint32_t sh_info;
-    uint64_t sh_addralign;
-    uint64_t sh_entsize;
-} Elf64_Shdr;
-#pragma pack(pop)
 
 struct cudaDeviceProp_min {
     char name[256];
@@ -88,6 +62,20 @@ struct gcl_dev_ctx {
     uint64_t bar1_pa;
     uint64_t bar1_len;
     uint64_t bdf;
+    uint32_t boot0;
+    uint32_t pci_id;
+    int sm_count;
+    int l2_bytes;
+    int bus_width;
+    int clk_khz;
+    int mclk_khz;
+    int cc_major;
+    int cc_minor;
+    int max_threads_per_sm;
+    int max_smem_per_sm;
+    int max_smem_optin;
+    int max_blocks_per_sm;
+    char dev_name[256];
     int peer_enabled[GCL_MAX_DEVS];
 };
 struct gcl_event {
@@ -95,17 +83,27 @@ struct gcl_event {
     int recorded;
 };
 struct kparam { uint16_t ord, off, sz; };
+typedef char gcl_rt_kparam_size_check[(sizeof(struct kparam) == 6) ? 1 : -1];
+struct fatbin_rec {
+    const uint8_t *fb;
+    size_t fb_span;
+    const uint8_t *cubin;
+    size_t len;
+    uint32_t resolved_arch;
+    int owns_cubin;
+};
 struct gcl_kern {
     const void *host_fun;
     char dev_name[512];
+    struct fatbin_rec *frec;
     const uint8_t *cubin;
     size_t cubin_len;
     uint32_t prog_id, regs, shmem, lmem, param_bytes;
     int nparams;
     struct kparam kp[64];
     int loaded;
+    uint32_t loaded_arch;
 };
-struct fatbin_rec { const uint8_t *cubin; size_t len; };
 struct call_cfg { dim3 grid, block; size_t shmem; void *stream; };
 struct gcl_stream {
     int used;
@@ -130,7 +128,7 @@ static struct gcl_kern g_kerns[2048];
 static int g_nkerns = 0;
 static struct gcl_kern *g_slot_owner[GCL_MAX_PROGS];
 static uint32_t g_next_slot = 0;
-static struct fatbin_rec g_fatbins[128];
+static struct fatbin_rec *g_fatbins[128];
 static int g_nfatbins = 0;
 static struct gcl_stream g_streams[GCL_MAX_STREAMS];
 static struct gcl_stream *g_default_stream = &g_streams[0];
@@ -215,6 +213,35 @@ static int ensure_open(void) {
                     dc->bar1_len = rep[6];
                     dc->bdf = rep[7];
                 }
+            }
+            {
+                uint64_t hdr[8] = { GCL6_MAGIC, GCL6_OP_READ_BOOT0, 0, 0, 0, 0, 0, 0 }, rep[8] = { 0 };
+                GCL6_REQ_PKT pkt = { (uint64_t)(uintptr_t)hdr, 64, 0, (uint64_t)(uintptr_t)rep, 64, 0, 0, 0, 0 };
+                DWORD ret = 0;
+                if (DeviceIoControl(h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &ret, NULL)) {
+                    dc->boot0 = (uint32_t)rep[2];
+                    dc->pci_id = (uint32_t)rep[3];
+                    dc->sm_count = (int)(uint32_t)rep[4];
+                    dc->l2_bytes = (int)(uint32_t)rep[5];
+                    dc->bus_width = (int)(uint32_t)rep[6];
+                }
+                gcl_rs_arch_profile ap = {0};
+                gcl_cuda_rs_arch_profile_for_boot0(dc->boot0, &ap);
+                dc->cc_major = ap.cc_major;
+                dc->cc_minor = ap.cc_minor;
+                dc->max_threads_per_sm = ap.max_threads_per_sm;
+                dc->max_smem_per_sm = ap.max_smem_per_sm;
+                dc->max_smem_optin = ap.max_smem_optin;
+                dc->max_blocks_per_sm = ap.max_blocks_per_sm;
+                uint16_t vid = (uint16_t)(dc->pci_id & 0xFFFFU);
+                uint16_t did = (uint16_t)((dc->pci_id >> 16) & 0xFFFFU);
+                int def_clk = 1700000, def_mclk = 9500000;
+                gcl_cuda_rs_format_gpu_name(vid, did, (uint8_t *)dc->dev_name, sizeof(dc->dev_name), &def_clk, &def_mclk);
+                dc->clk_khz = def_clk;
+                dc->mclk_khz = def_mclk;
+                if (dc->sm_count <= 0) dc->sm_count = 68;
+                if (dc->l2_bytes <= 0) dc->l2_bytes = 4194304;
+                if (dc->bus_width <= 0) dc->bus_width = 256;
             }
             g_ndevs++;
         }
@@ -312,8 +339,55 @@ static int gcl_lz4_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, 
     return gcl_cuda_rs_lz4_decompress(src, src_len, dst, dst_len);
 }
 
+static uint32_t gcl_rt_cur_max_arch(void) {
+    if (g_cur_dev >= 0 && g_cur_dev < g_ndevs && g_devs[g_cur_dev].cc_major > 0) {
+        return (uint32_t)(g_devs[g_cur_dev].cc_major * 10 + g_devs[g_cur_dev].cc_minor);
+    }
+    return 86U;
+}
+
+static void resolve_fatbin_for_arch(struct fatbin_rec *rec, uint32_t max_arch) {
+    if (!rec || !rec->fb || rec->fb_span < 16U) return;
+    if (rec->cubin && rec->resolved_arch == max_arch) return;
+    if (rec->owns_cubin && rec->cubin) {
+        free((void *)rec->cubin);
+    }
+    rec->cubin = NULL;
+    rec->len = 0;
+    rec->owns_cubin = 0;
+    rec->resolved_arch = max_arch;
+
+    gcl_rs_fatbin_rec r = {0};
+    if (!gcl_cuda_rs_fatbin_select_cubin(rec->fb, rec->fb_span, max_arch, &r)) return;
+    const uint8_t *payload = rec->fb + (size_t)r.payload_offset;
+    size_t psz = (size_t)r.payload_size;
+    size_t uncomp = (size_t)r.uncompressed_size;
+    if (r.has_elf_magic) {
+        rec->cubin = payload;
+        rec->len = psz;
+    } else if (r.compression == 1U && uncomp > 0) {
+        uint8_t *dec = (uint8_t *)malloc(uncomp);
+        if (dec && gcl_lz4_decompress(payload, psz, dec, uncomp) == 0 &&
+            uncomp >= 4 && memcmp(dec, "\x7f""ELF", 4) == 0) {
+            rec->cubin = dec;
+            rec->len = uncomp;
+            rec->owns_cubin = 1;
+        } else {
+            free(dec);
+        }
+    }
+}
+
 static int load_kern(struct gcl_kern *k) {
-    if (ensure_open() != 0 || !k->cubin || k->cubin_len < 64) return -1;
+    if (ensure_open() != 0) return -1;
+    uint32_t max_arch = gcl_rt_cur_max_arch();
+    if (k->frec) {
+        resolve_fatbin_for_arch(k->frec, max_arch);
+        k->cubin = k->frec->cubin;
+        k->cubin_len = k->frec->len;
+    }
+    if (!k->cubin || k->cubin_len < 64) return -1;
+    k->regs = 0; k->shmem = 0; k->lmem = 0; k->nparams = 0; k->param_bytes = 0;
     const uint8_t *b = k->cubin;
     size_t blen = k->cubin_len;
     char tname[540], sname[540], iname[540], c2name[540];
@@ -360,13 +434,15 @@ static int load_kern(struct gcl_kern *k) {
     }
     k->prog_id = (uint32_t)slot;
     k->loaded = 1;
+    k->loaded_arch = max_arch;
     if (k->prog_id >= 1 && k->prog_id <= GCL_MAX_PROGS) g_slot_owner[k->prog_id - 1] = k;
     g_next_slot++;
     return 0;
 }
 
 static int ensure_kern_slot(struct gcl_kern *k) {
-    if (k->loaded && k->prog_id >= 1 && k->prog_id <= GCL_MAX_PROGS && g_slot_owner[k->prog_id - 1] == k)
+    uint32_t cur_arch = gcl_rt_cur_max_arch();
+    if (k->loaded && k->loaded_arch == cur_arch && k->prog_id >= 1 && k->prog_id <= GCL_MAX_PROGS && g_slot_owner[k->prog_id - 1] == k)
         return 0;
     uint32_t target_id = (g_next_slot % GCL_MAX_PROGS) + 1U;
     for (int s = 0; s < GCL_MAX_STREAMS; ++s) {
@@ -383,46 +459,34 @@ static int ensure_kern_slot(struct gcl_kern *k) {
 
 DLLEXPORT void **__cudaRegisterFatBinary(void *fatCubin) {
     struct fatbin_rec *rec = (struct fatbin_rec *)calloc(1, sizeof(*rec));
-    const uint8_t *best_cubin = NULL;
-    size_t best_len = 0;
     uint64_t fb_addr = 0;
-    if (fatCubin && gcl_cuda_rs_fatbin_wrapper_target((const uint8_t *)fatCubin, 16U, &fb_addr) && fb_addr) {
+    if (rec && fatCubin && gcl_cuda_rs_fatbin_wrapper_target((const uint8_t *)fatCubin, 16U, &fb_addr) && fb_addr) {
         const uint8_t *fb = (const uint8_t *)(uintptr_t)fb_addr;
         uint16_t hsz = (*(const uint32_t *)fb == 0xba55ed50U) ? *(const uint16_t *)(fb + 6) : 0U;
         uint64_t fsz = (hsz >= 16U) ? *(const uint64_t *)(fb + 8) : 0ULL;
         size_t span = (hsz >= 16U && fsz <= (size_t)-1 - hsz) ? ((size_t)hsz + (size_t)fsz) : 0U;
         gcl_rs_fatbin_hdr hdr = {0};
-        gcl_rs_fatbin_rec r = {0};
-        if (span >= 16U && gcl_cuda_rs_fatbin_parse_header(fb, span, &hdr) &&
-            gcl_cuda_rs_fatbin_select_cubin(fb, span, 120U, &r)) {
-            const uint8_t *payload = fb + (size_t)r.payload_offset;
-            size_t psz = (size_t)r.payload_size;
-            size_t uncomp = (size_t)r.uncompressed_size;
-            if (r.has_elf_magic) {
-                best_cubin = payload;
-                best_len = psz;
-            } else if (r.compression == 1U && uncomp > 0) {
-                uint8_t *dec = (uint8_t *)malloc(uncomp);
-                if (dec && gcl_lz4_decompress(payload, psz, dec, uncomp) == 0 &&
-                    uncomp >= 4 && memcmp(dec, "\x7f""ELF", 4) == 0) {
-                    best_cubin = dec;
-                    best_len = uncomp;
-                } else {
-                    free(dec);
-                }
+        if (span >= 16U && gcl_cuda_rs_fatbin_parse_header(fb, span, &hdr)) {
+            rec->fb = fb;
+            rec->fb_span = span;
+            if (g_nfatbins < 128) {
+                g_fatbins[g_nfatbins++] = rec;
             }
         }
     }
-    if (best_cubin && g_nfatbins < 128) {
-        g_fatbins[g_nfatbins].cubin = best_cubin;
-        g_fatbins[g_nfatbins].len = best_len;
-        g_nfatbins++;
-    }
-    if (rec) { rec->cubin = best_cubin; rec->len = best_len; }
     return (void **)rec;
 }
 DLLEXPORT void __cudaRegisterFatBinaryEnd(void **h) { (void)h; }
-DLLEXPORT void __cudaUnregisterFatBinary(void **h) { free(h); }
+DLLEXPORT void __cudaUnregisterFatBinary(void **h) {
+    struct fatbin_rec *rec = (struct fatbin_rec *)h;
+    if (rec) {
+        for (int i = 0; i < g_nfatbins; ++i) {
+            if (g_fatbins[i] == rec) g_fatbins[i] = NULL;
+        }
+        if (rec->owns_cubin && rec->cubin) free((void *)rec->cubin);
+        free(rec);
+    }
+}
 DLLEXPORT void __cudaRegisterFunction(void **h, const char *hostFun, char *deviceFun, const char *deviceName,
                                       int thread_limit, void *tid, void *bid, void *bDim, void *gDim, int *wSize) {
     (void)deviceFun; (void)thread_limit; (void)tid; (void)bid; (void)bDim; (void)gDim; (void)wSize;
@@ -432,8 +496,8 @@ DLLEXPORT void __cudaRegisterFunction(void **h, const char *hostFun, char *devic
         k->host_fun = hostFun;
         snprintf(k->dev_name, sizeof(k->dev_name), "%s", deviceName);
         struct fatbin_rec *rec = (struct fatbin_rec *)h;
-        if (rec && rec->cubin) { k->cubin = rec->cubin; k->cubin_len = rec->len; }
-        else if (g_nfatbins > 0) { k->cubin = g_fatbins[g_nfatbins - 1].cubin; k->cubin_len = g_fatbins[g_nfatbins - 1].len; }
+        if (rec && rec->fb) { k->frec = rec; }
+        else if (g_nfatbins > 0) { k->frec = g_fatbins[g_nfatbins - 1]; }
     }
 }
 DLLEXPORT void __cudaRegisterVar(void **h, char *hostVar, char *deviceAddress, const char *deviceName,
@@ -475,10 +539,7 @@ DLLEXPORT cudaError_t cudaLaunchKernel(const void *func, dim3 gridDim, dim3 bloc
         ex->block[0] = blockDim.x; ex->block[1] = blockDim.y; ex->block[2] = blockDim.z;
         ex->shared_bytes = sharedMem ? (uint32_t)sharedMem : k->shmem;
         ex->regs = k->regs; ex->lmem_bytes = k->lmem; ex->prog_id = k->prog_id; ex->param_bytes = k->param_bytes;
-        for (int i = 0; i < k->nparams; ++i) {
-            if (k->kp[i].off + k->kp[i].sz <= 384 && args && args[k->kp[i].ord])
-                memcpy(ex->params + k->kp[i].off, args[k->kp[i].ord], k->kp[i].sz);
-        }
+        gcl_cuda_rs_pack_launch_params(ex->params, 384U, k->kp, (uint32_t)k->nparams, (const void *const *)args, NULL, &ex->param_bytes);
         LeaveCriticalSection(&g_cs);
         return cudaSuccess;
     }
@@ -490,10 +551,7 @@ DLLEXPORT cudaError_t cudaLaunchKernel(const void *func, dim3 gridDim, dim3 bloc
     ex->block[0] = blockDim.x; ex->block[1] = blockDim.y; ex->block[2] = blockDim.z;
     ex->shared_bytes = sharedMem ? (uint32_t)sharedMem : k->shmem;
     ex->regs = k->regs; ex->lmem_bytes = k->lmem; ex->prog_id = k->prog_id; ex->param_bytes = k->param_bytes;
-    for (int i = 0; i < k->nparams; ++i) {
-        if (k->kp[i].off + k->kp[i].sz <= 384 && args && args[k->kp[i].ord])
-            memcpy(ex->params + k->kp[i].off, args[k->kp[i].ord], k->kp[i].sz);
-    }
+    gcl_cuda_rs_pack_launch_params(ex->params, 384U, k->kp, (uint32_t)k->nparams, (const void *const *)args, NULL, &ex->param_bytes);
     int rc = (st->nbatch == GCL_MAX_BATCH) ? gcl_flush_stream(st) : 0;
     LeaveCriticalSection(&g_cs);
     return rc == 0 ? cudaSuccess : cudaErrorInvalidValue;
@@ -549,18 +607,27 @@ DLLEXPORT cudaError_t cudaMemGetInfo(size_t *freeB, size_t *totalB) {
     return cudaSuccess;
 }
 DLLEXPORT cudaError_t cudaGetDeviceProperties(struct cudaDeviceProp_min *prop, int dev) {
-    (void)dev;
-    if (!prop || ensure_open() != 0) return cudaErrorInvalidValue;
+    if (!prop || ensure_open() != 0 || dev < 0 || dev >= g_ndevs) return cudaErrorInvalidValue;
+    const struct gcl_dev_ctx *d = &g_devs[dev];
     memset(prop, 0, sizeof(*prop));
-    snprintf(prop->name, sizeof(prop->name), "NVIDIA GeForce RTX 3090 (GCL6-Win)");
+    snprintf(prop->name, sizeof(prop->name), "%s", d->dev_name[0] ? d->dev_name : "NVIDIA GPU");
     uint64_t tot = 0, fre = 0;
+    EnterCriticalSection(&g_cs);
+    int prev = g_cur_dev;
+    select_dev_unlocked(dev);
     win_req(GCL6_OP_MEM_INFO, 0, &tot, &fre);
+    select_dev_unlocked(prev);
+    LeaveCriticalSection(&g_cs);
     prop->totalGlobalMem = (size_t)tot;
     prop->sharedMemPerBlock = 49152; prop->regsPerBlock = 65536; prop->warpSize = 32;
+    prop->memPitch = 0x7fffffff;
     prop->maxThreadsPerBlock = 1024;
     prop->maxThreadsDim[0] = 1024; prop->maxThreadsDim[1] = 1024; prop->maxThreadsDim[2] = 64;
     prop->maxGridSize[0] = 0x7fffffff; prop->maxGridSize[1] = 65535; prop->maxGridSize[2] = 65535;
-    prop->totalConstMem = 65536; prop->major = 8; prop->minor = 6;
+    prop->clockRate = d->clk_khz;
+    prop->totalConstMem = 65536;
+    prop->major = d->cc_major ? d->cc_major : 8;
+    prop->minor = d->cc_major ? d->cc_minor : 6;
     return cudaSuccess;
 }
 DLLEXPORT cudaError_t cudaGetDeviceProperties_v2(struct cudaDeviceProp_min *prop, int dev) {
@@ -669,17 +736,14 @@ DLLEXPORT cudaError_t cudaGetLastError(void) { return cudaSuccess; }
 DLLEXPORT cudaError_t cudaPeekAtLastError(void) { return cudaSuccess; }
 DLLEXPORT cudaError_t cudaDeviceReset(void) { return cudaDeviceSynchronize(); }
 DLLEXPORT cudaError_t cudaDeviceGetAttribute(int *value, int attr, int device) {
-    (void)device;
-    if (!value) return cudaErrorInvalidValue;
-    switch (attr) {
-        case 1:  *value = 1024; break;  /* maxThreadsPerBlock */
-        case 10: *value = 32; break;    /* warpSize */
-        case 16: *value = 82; break;    /* multiProcessorCount (RTX 3090 fallback) */
-        case 75: *value = 8; break;     /* computeCapabilityMajor */
-        case 76: *value = 6; break;     /* computeCapabilityMinor */
-        case 8:  *value = 49152; break; /* maxSharedMemoryPerBlock */
-        default: *value = 0; break;
-    }
+    if (!value || ensure_open() != 0 || device < 0 || device >= g_ndevs) return cudaErrorInvalidValue;
+    const struct gcl_dev_ctx *d = &g_devs[device];
+    gcl_rs_dev_attr_info info = {
+        d->clk_khz, d->mclk_khz, d->sm_count, d->bus_width, d->l2_bytes,
+        d->max_threads_per_sm, d->max_smem_per_sm, d->max_smem_optin, d->max_blocks_per_sm,
+        d->cc_major, d->cc_minor, (uint32_t)d->bdf
+    };
+    *value = gcl_cuda_rs_device_get_attribute(&info, attr);
     return cudaSuccess;
 }
 DLLEXPORT const char *cudaGetErrorString(cudaError_t err) { return err == 0 ? "no error" : "GCL6-Win error"; }

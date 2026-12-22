@@ -26,6 +26,11 @@ int gcl_h264_parse_pps_info(
 int gcl_h264_check_row_slice_hdr(
     const uint8_t *ebsp, size_t len, uint8_t nal_hdr, uint32_t expected_first_mb);
 
+int gcl_h264_validate_row_frame(
+    int row_sps, int row_pps, int cabac, int mb_w, int mb_h,
+    const uint8_t *buf, size_t buf_len, uint32_t end,
+    const uint32_t *offs, uint32_t count);
+
 size_t gcl_h264_write_sps_pps(
     uint8_t *out, size_t cap, int w, int h, uint32_t fps_num, uint32_t fps_den);
 

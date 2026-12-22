@@ -16,6 +16,10 @@ pub struct CeBatchItem {
     pub pad: u32,
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<CeBatchItem>() == 24);
+};
+
 #[inline]
 const fn hdr(subch: u32, inc: u32, count: u32, byte_off: u32) -> u32 {
     ((inc & 0x7) << 29)

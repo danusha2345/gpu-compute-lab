@@ -94,6 +94,42 @@ pub fn check_row_slice_hdr(ebsp: &[u8], nal_hdr: u8, expected_first_mb: u32) -> 
     type_ok && br.ue() == 0
 }
 
+/// Validates an entire GCL multi-row H.264 frame (`gcl_nvcuvid.c::gcl_row_frame`).
+#[allow(clippy::too_many_arguments)]
+pub fn validate_row_frame(
+    row_sps: bool,
+    row_pps: bool,
+    cabac: bool,
+    mb_w: i32,
+    mb_h: i32,
+    buf: &[u8],
+    end: u32,
+    offs: &[u32],
+) -> bool {
+    if !row_sps || !row_pps || cabac || mb_w <= 0 || mb_h <= 0 || offs.len() != mb_h as usize {
+        return false;
+    }
+    if (end as usize) > buf.len() {
+        return false;
+    }
+    for (r, &off) in offs.iter().enumerate() {
+        let limit = if r + 1 < offs.len() { offs[r + 1] } else { end };
+        if limit > end || off >= limit || limit - off < 6 {
+            return false;
+        }
+        let mut pos = off as usize;
+        let lim = limit as usize;
+        pos += if buf[pos + 2] == 1 { 3 } else { 4 };
+        let hdr = buf[pos];
+        pos += 1;
+        let expected_mb = (r as u32).saturating_mul(mb_w as u32);
+        if !check_row_slice_hdr(&buf[pos..lim], hdr, expected_mb) {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,10 +174,10 @@ mod tests {
 
     #[test]
     fn row_slice_hdr_validation_i_and_p() {
-        let mut y_ac = [0i16; 2 * 256];
-        let y_dc = [2048i16; 2 * 16];
-        let mut uv_ac = [0i16; 2 * 128];
-        let uv_dc = [2048i16; 2 * 8];
+        let mut y_ac = [0i16; 4 * 256];
+        let y_dc = [2048i16; 4 * 16];
+        let mut uv_ac = [0i16; 4 * 128];
+        let uv_dc = [2048i16; 4 * 8];
         let mut ibs = [0u8; 256];
         let in_ = encode_row_slice(
             &mut ibs,
@@ -180,5 +216,27 @@ mod tests {
         assert!(check_row_slice_hdr(&pbs[5..pn], pbs[4], 0));
         assert!(!check_row_slice_hdr(&pbs[5..pn], 0x65, 0));
         assert!(!check_row_slice_hdr(&[], 0x01, 0));
+
+        // Full 2-row frame validation
+        let mut frame = [0u8; 512];
+        frame[..in_].copy_from_slice(&ibs[..in_]);
+        let r1 = encode_row_slice(
+            &mut frame[in_..],
+            &mut y_ac,
+            &y_dc,
+            &mut uv_ac,
+            &uv_dc,
+            None,
+            None,
+            2,
+            1,
+            24,
+            1,
+        );
+        let offs = [0u32, in_ as u32];
+        let end = (in_ + r1) as u32;
+        assert!(validate_row_frame(true, true, false, 2, 2, &frame[..end as usize], end, &offs));
+        assert!(!validate_row_frame(true, true, true, 2, 2, &frame[..end as usize], end, &offs));
+        assert!(!validate_row_frame(true, true, false, 2, 3, &frame[..end as usize], end, &offs));
     }
 }

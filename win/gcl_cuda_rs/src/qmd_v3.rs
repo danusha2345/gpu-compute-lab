@@ -11,7 +11,9 @@ pub fn apply_qmd_prefetch(qmd: &mut [u32; 64], code_va: u64, code_bytes: u32) {
             pf_units = 0x1FF;
         }
         qmd[8] = (code_va >> 8) as u32;
-        qmd[51] |= (((code_va >> 40) as u32) & 0x1FF) | ((pf_units & 0x1FF) << 9);
+        qmd[51] = (qmd[51] & !0x3_FFFF)
+            | (((code_va >> 40) as u32) & 0x1FF)
+            | ((pf_units & 0x1FF) << 9);
     }
 }
 
@@ -231,6 +233,8 @@ mod tests {
         apply_qmd_prefetch(&mut qmd, va, 513);
         assert_eq!(qmd[8], 0x8012_3456);
         assert_eq!(qmd[51], 0x8000_0000 | 0x1AB | (3 << 9));
+        apply_qmd_prefetch(&mut qmd, 0x0000_0080_0000_1000, 256);
+        assert_eq!(qmd[51], 0x8000_0000 | (1 << 9));
 
         let mut qmd2 = [0u32; 64];
         apply_qmd_prefetch(&mut qmd2, 0x0000_0080_4000_0100, 10 * 1024 * 1024);

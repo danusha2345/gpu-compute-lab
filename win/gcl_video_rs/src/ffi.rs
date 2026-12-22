@@ -299,6 +299,37 @@ pub unsafe extern "C" fn gcl_h264_check_row_slice_hdr(
     i32::from(crate::nal::check_row_slice_hdr(slice, nal_hdr, expected_first_mb))
 }
 
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_h264_validate_row_frame(
+    row_sps: i32,
+    row_pps: i32,
+    cabac: i32,
+    mb_w: i32,
+    mb_h: i32,
+    buf: *const u8,
+    buf_len: usize,
+    end: u32,
+    offs: *const u32,
+    count: u32,
+) -> i32 {
+    if buf.is_null() || offs.is_null() || !offs.is_aligned() {
+        return 0;
+    }
+    let b = unsafe { slice::from_raw_parts(buf, buf_len) };
+    let o = unsafe { slice::from_raw_parts(offs, count as usize) };
+    i32::from(crate::nal::validate_row_frame(
+        row_sps != 0,
+        row_pps != 0,
+        cabac != 0,
+        mb_w,
+        mb_h,
+        b,
+        end,
+        o,
+    ))
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn gcl_enc_skip_sad_y_rs(qp: i32, rc_mode: u32) -> i32 {
     crate::rc::skip_sad_y(qp, rc_mode)
@@ -345,4 +376,43 @@ pub unsafe extern "C" fn gcl_enc_fill_preset_config_rs(
     let dst = unsafe { slice::from_raw_parts_mut(cfg_body, cfg_len) };
     let guid = unsafe { &*(profile_guid as *const [u8; 16]) };
     i32::from(crate::rc::fill_preset_config_body(dst, guid))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_enc_classify_codec_rs(
+    guid: *const u8,
+    has_encoder: i32,
+    av_mask: i32,
+) -> i32 {
+    if guid.is_null() {
+        return -1;
+    }
+    let g = unsafe { &*(guid as *const [u8; 16]) };
+    crate::rc::classify_codec_guid(g, has_encoder != 0, av_mask)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_enc_query_caps_rs(codec: i32, cap_id: u32) -> i32 {
+    crate::rc::query_encode_caps(codec, cap_id)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_enc_fill_input_formats_rs(out_fmts: *mut i32, cap: u32) -> u32 {
+    if out_fmts.is_null() || !out_fmts.is_aligned() || cap == 0 {
+        return crate::rc::INPUT_FORMATS.len() as u32;
+    }
+    let dst = unsafe { slice::from_raw_parts_mut(out_fmts, cap as usize) };
+    crate::rc::fill_input_formats(dst)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_enc_adjust_frame_qp_rs(
+    qp: i32,
+    rc_mode: u32,
+    avg_bitrate: u32,
+    fps_num: u32,
+    fps_den: u32,
+    frame_bytes: usize,
+) -> i32 {
+    crate::rc::adjust_frame_qp(qp, rc_mode, avg_bitrate, fps_num, fps_den, frame_bytes)
 }

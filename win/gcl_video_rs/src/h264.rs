@@ -938,6 +938,9 @@ pub fn decode_slice(
 }
 
 pub fn parse_sps(ebsp: &[u8]) -> Option<(i32, i32, u32, u32, i32)> {
+    if ebsp.is_empty() {
+        return None;
+    }
     let mut rbsp = [0u8; 256];
     let src = if ebsp.len() > 256 { &ebsp[..256] } else { ebsp };
     let rlen = ebsp_to_rbsp(src, &mut rbsp);

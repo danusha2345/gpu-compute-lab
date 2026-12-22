@@ -14,6 +14,124 @@ pub struct EncCfgOut {
     pub qp: i32,
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<EncCfgOut>() == 24);
+};
+
+const fn guid_bytes(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
+    let b1 = d1.to_le_bytes();
+    let b2 = d2.to_le_bytes();
+    let b3 = d3.to_le_bytes();
+    [
+        b1[0], b1[1], b1[2], b1[3], b2[0], b2[1], b3[0], b3[1], d4[0], d4[1], d4[2], d4[3], d4[4],
+        d4[5], d4[6], d4[7],
+    ]
+}
+
+pub const GUID_H264: [u8; 16] =
+    guid_bytes(0x6bc8_2762, 0x4e63, 0x4ca4, [0xaa, 0x85, 0x1e, 0x50, 0xf3, 0x21, 0xf6, 0xbf]);
+pub const GUID_H264_BASE: [u8; 16] =
+    guid_bytes(0x0727_bcaa, 0x78c4, 0x4c83, [0x8c, 0x2f, 0xef, 0x3d, 0xff, 0x26, 0x7c, 0x6a]);
+pub const GUID_HEVC: [u8; 16] =
+    guid_bytes(0x790c_dc88, 0x4522, 0x4d7b, [0x94, 0x25, 0xbd, 0xa9, 0x97, 0x5f, 0x76, 0x03]);
+pub const GUID_HEVC_MAIN: [u8; 16] =
+    guid_bytes(0xb514_c39a, 0xb55b, 0x40fa, [0x87, 0x8f, 0xf1, 0x25, 0x3b, 0x4d, 0xfd, 0xec]);
+pub const GUID_AV1: [u8; 16] =
+    guid_bytes(0x0a35_2289, 0x0aa7, 0x4759, [0x86, 0x2d, 0x5d, 0x15, 0xcd, 0x16, 0xd2, 0x54]);
+pub const GUID_AV1_MAIN: [u8; 16] =
+    guid_bytes(0x5f2a_39f5, 0xf14e, 0x4f95, [0x9a, 0x9e, 0xb7, 0x6d, 0x56, 0x8f, 0xcf, 0x97]);
+
+pub const INPUT_FORMATS: [i32; 5] = [0x1, 0x10, 0x100, 0x0100_0000, 0x1000_0000];
+
+/// Classifies an NVENC codec GUID (`0=H264`, `1=HEVC`, `2=AV1`, `-1=unsupported`) given `av_mask`.
+pub fn classify_codec_guid(guid: &[u8; 16], has_encoder: bool, av_mask: i32) -> i32 {
+    if *guid == GUID_H264 {
+        return 0;
+    }
+    if !has_encoder {
+        return -1;
+    }
+    if (av_mask & 2) != 0 && *guid == GUID_HEVC {
+        return 1;
+    }
+    if (av_mask & 4) != 0 && *guid == GUID_AV1 {
+        return 2;
+    }
+    -1
+}
+
+/// Returns the canonical profile GUID for `codec` (`0=H264_BASE`, `1=HEVC_MAIN`, `2=AV1_MAIN`).
+#[inline]
+pub const fn profile_guid_for_codec(codec: i32) -> &'static [u8; 16] {
+    match codec {
+        1 => &GUID_HEVC_MAIN,
+        2 => &GUID_AV1_MAIN,
+        _ => &GUID_H264_BASE,
+    }
+}
+
+/// Populates supported `NV_ENC_BUFFER_FORMAT` entries and returns total format count (`5`).
+pub fn fill_input_formats(out: &mut [i32]) -> u32 {
+    let n = out.len().min(INPUT_FORMATS.len());
+    out[..n].copy_from_slice(&INPUT_FORMATS[..n]);
+    INPUT_FORMATS.len() as u32
+}
+
+/// Evaluates `NV_ENC_CAPS` queries (`gcl_nvEncGetEncodeCaps`) for `codec` (`0=H264`, `1/2=CPU HEVC/AV1`).
+pub const fn query_encode_caps(codec: i32, cap_id: u32) -> i32 {
+    if codec != 0 {
+        return match cap_id {
+            1 => 1,
+            16 | 17 => 4096,
+            31 => 65_536,
+            45 | 46 => 64,
+            _ => 0,
+        };
+    }
+    match cap_id {
+        0 => 0,
+        1 => 0x03,
+        5 | 19 | 20 | 21 | 24 | 26 | 27 | 30 => 1,
+        16 | 17 => 4096,
+        31 => 65_536,
+        32 => 4_000_000,
+        45 | 46 => 64,
+        _ => 0,
+    }
+}
+
+/// Exact integer frame-level CBR/VBR QP feedback controller (`gcl_nvenc.c:972-977`).
+///
+/// Steps `qp` up (+1, max 48) when `frame_bytes > target_bytes * 1.15`,
+/// or down (-1, min 12) when `frame_bytes < target_bytes * 0.85`.
+pub const fn adjust_frame_qp(
+    qp: i32,
+    rc_mode: u32,
+    avg_bitrate: u32,
+    fps_num: u32,
+    fps_den: u32,
+    frame_bytes: usize,
+) -> i32 {
+    if (rc_mode != 1 && rc_mode != 2) || avg_bitrate == 0 {
+        return qp;
+    }
+    let (fn_u, fd_u) = if fps_num > 0 && fps_den > 0 {
+        (fps_num as u128, fps_den as u128)
+    } else {
+        (30u128, 1u128)
+    };
+    // target_bytes = avg_bitrate * fps_den / (8 * fps_num)
+    let lhs = (frame_bytes as u128) * 8 * fn_u * 100;
+    let rhs_base = (avg_bitrate as u128) * fd_u;
+    if lhs > rhs_base * 115 && qp < 48 {
+        qp + 1
+    } else if lhs < rhs_base * 85 && qp > 12 {
+        qp - 1
+    } else {
+        qp
+    }
+}
+
 /// Computes the 16x16 luma block SAD skip threshold (`gcl_enc_skip_sad_y`).
 #[inline]
 pub const fn skip_sad_y(qp: i32, rc_mode: u32) -> i32 {
@@ -216,5 +334,34 @@ mod tests {
         assert!(!validate_init_dims(68, 64, 1));
         assert!(validate_init_dims(64, 64, 1));
         assert!(validate_init_dims(68, 64, 2));
+    }
+
+    #[test]
+    fn codec_guids_caps_formats_and_qp_feedback() {
+        assert_eq!(classify_codec_guid(&GUID_H264, false, 0), 0);
+        assert_eq!(classify_codec_guid(&GUID_HEVC, true, 0), -1);
+        assert_eq!(classify_codec_guid(&GUID_HEVC, true, 2), 1);
+        assert_eq!(classify_codec_guid(&GUID_AV1, true, 4), 2);
+        assert_eq!(profile_guid_for_codec(0), &GUID_H264_BASE);
+        assert_eq!(profile_guid_for_codec(1), &GUID_HEVC_MAIN);
+        assert_eq!(profile_guid_for_codec(2), &GUID_AV1_MAIN);
+
+        let mut fmts = [0i32; 3];
+        assert_eq!(fill_input_formats(&mut fmts), 5);
+        assert_eq!(fmts, [0x1, 0x10, 0x100]);
+
+        assert_eq!(query_encode_caps(0, 1), 3);
+        assert_eq!(query_encode_caps(0, 16), 4096);
+        assert_eq!(query_encode_caps(0, 32), 4_000_000);
+        assert_eq!(query_encode_caps(1, 1), 1);
+        assert_eq!(query_encode_caps(1, 32), 0);
+
+        // target_bytes @ 2.4 Mbps, 30 fps = 2,400,000 / 240 = 10,000 B (11,500 hi, 8,500 lo)
+        assert_eq!(adjust_frame_qp(24, 1, 2_400_000, 30, 1, 12_000), 25);
+        assert_eq!(adjust_frame_qp(24, 2, 2_400_000, 30, 1, 8_000), 23);
+        assert_eq!(adjust_frame_qp(24, 1, 2_400_000, 30, 1, 10_000), 24);
+        assert_eq!(adjust_frame_qp(48, 1, 2_400_000, 30, 1, 50_000), 48);
+        assert_eq!(adjust_frame_qp(12, 1, 2_400_000, 30, 1, 100), 12);
+        assert_eq!(adjust_frame_qp(24, 0, 2_400_000, 30, 1, 50_000), 24);
     }
 }

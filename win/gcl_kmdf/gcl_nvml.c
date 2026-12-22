@@ -1104,6 +1104,7 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceSetGpuLockedClocks(nvmlDevice_t dev
     return r;
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceResetGpuLockedClocks(nvmlDevice_t dev) {
+    if (nvml_log_on()) { fprintf(stderr, "[nvml] ResetGpuLockedClocks()\n"); fflush(stderr); }
     return nvmlDeviceSetGpuLockedClocks(dev, 0U, 0U);
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceSetMemoryLockedClocks(nvmlDevice_t dev, unsigned int minMemClockMHz, unsigned int maxMemClockMHz) {
@@ -1114,6 +1115,7 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceSetMemoryLockedClocks(nvmlDevice_t 
     EnterCriticalSection(&g_rm_cs);
     int r = gcl_nvml_rs_set_mem_locked_clocks(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf), minMemClockMHz, maxMemClockMHz);
     LeaveCriticalSection(&g_rm_cs);
+    if (nvml_log_on()) { fprintf(stderr, "[nvml] SetMemoryLockedClocks(dev=%d, %u, %u) -> rc=%d\n", idx, minMemClockMHz, maxMemClockMHz, r); fflush(stderr); }
     return r;
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceResetMemoryLockedClocks(nvmlDevice_t dev) {
@@ -1132,6 +1134,7 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceSetPowerManagementLimit(nvmlDevice_
     rm_wr32(g_rm_buf, 4, limit);
     int ok = rm_call_locked(idx, RM_CMD_PWR_POL_LIM_SET, RM_SZ_PWR_POL_LIM_SET, NULL);
     LeaveCriticalSection(&g_rm_cs);
+    if (nvml_log_on()) { fprintf(stderr, "[nvml] SetPowerManagementLimit(dev=%d, %u) -> ok=%d\n", idx, limit, ok); fflush(stderr); }
     return (ok == 0) ? NVML_SUCCESS : NVML_ERROR_NOT_SUPPORTED;
 }
 static nvmlReturn_t rm_fan_apply(int idx, unsigned int fan, int set_manual, int set_speed, unsigned int speed) {
@@ -1181,7 +1184,9 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceSetFanSpeed_v2(nvmlDevice_t dev, un
 __declspec(dllexport) nvmlReturn_t nvmlDeviceSetDefaultFanSpeed_v2(nvmlDevice_t dev, unsigned int fan) {
     int idx = dev_from_handle(dev);
     if (idx < 0) return NVML_ERROR_INVALID_ARGUMENT;
-    return rm_fan_apply(idx, fan, 0, 0, 0U);
+    nvmlReturn_t r = rm_fan_apply(idx, fan, 0, 0, 0U);
+    if (nvml_log_on()) { fprintf(stderr, "[nvml] SetDefaultFanSpeed_v2(dev=%d, fan=%u) -> rc=%d\n", idx, fan, r); fflush(stderr); }
+    return r;
 }
 static nvmlReturn_t rm_set_vf_offset_khz(int idx, int dom_idx, uint32_t prog_mask, int32_t min_khz, int32_t max_khz, int32_t target_khz) {
     if (dom_idx < 0) return NVML_ERROR_NOT_SUPPORTED;
@@ -1300,10 +1305,24 @@ static nvmlReturn_t nvml_et_stub_generic(int slot, unsigned long long a0, unsign
         fprintf(stderr, "[nvml] et_slot[%d](0x%llx, 0x%llx, 0x%llx, 0x%llx)\n", slot, a0, a1, a2, a3);
         if (slot == 32 && a2 > 0x10000ULL && a3 > 0 && a3 <= 4096) {
             const uint8_t *p = (const uint8_t *)(uintptr_t)a2;
+            uint32_t rm_cmd = (uint32_t)a1;
             uint32_t dump = (a3 < 64U) ? (uint32_t)a3 : 64U;
-            fprintf(stderr, "[nvml]   rm_cmd=0x%08x sz=%llu in[0..%u]:", (uint32_t)a1, a3, dump);
+            fprintf(stderr, "[nvml]   rm_cmd=0x%08x sz=%llu in[0..%u]:", rm_cmd, a3, dump);
             for (uint32_t i = 0; i < dump; i++) fprintf(stderr, " %02x", p[i]);
             fprintf(stderr, "\n");
+            __try {
+                uint64_t sub = 0ULL;
+                if (rm_cmd == 0x2080900aU && a3 >= 16U) memcpy(&sub, p + 8, 8);
+                else if (rm_cmd == 0x20800122U && a3 >= 32U) memcpy(&sub, p + 24, 8);
+                if (sub > 0x10000ULL) {
+                    const uint8_t *sp = (const uint8_t *)(uintptr_t)sub;
+                    fprintf(stderr, "[nvml]   sub@0x%llx[0..32]:", (unsigned long long)sub);
+                    for (uint32_t i = 0; i < 32U; i++) fprintf(stderr, " %02x", sp[i]);
+                    fprintf(stderr, "\n");
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                fprintf(stderr, "[nvml]   sub deref fault\n");
+            }
         }
         fflush(stderr);
     }

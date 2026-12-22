@@ -779,7 +779,7 @@ static CUresult flush_dev_batch(int dev) {
                     uint64_t va_qmd_head = 0x8040400000ULL + (144ULL + (uint64_t)slot_base) * 4096ULL;
                     uint32_t *push = (uint32_t *)((uint8_t *)(uintptr_t)dc->um.push_va + (size_t)bank * 4096U);
                     uint32_t nw = 0U;
-                    if (prev_tag != 0U && tag != 1U && (int32_t)(*sem - prev_tag) < 0) {
+                    if (um_state[31] == 0U && prev_tag != 0U && tag != 1U && (int32_t)(*sem - prev_tag) < 0) {
                         push[nw++] = (1U << 29) | (5U << 16) | (0U << 13) | (0x5cU >> 2);
                         push[nw++] = (uint32_t)va_sem;
                         push[nw++] = (uint32_t)(va_sem >> 32) & 0xFFU;
@@ -850,6 +850,7 @@ static CUresult flush_dev_batch(int dev) {
                     um_state[5] = next_bank;
                     um_state[6U + bank] = tag;
                     um_state[8] = tag;
+                    um_state[31] = 0U;
                     _mm_sfence();
                     MemoryBarrier();
                     um_state[2] = 1U;
@@ -7056,7 +7057,9 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
                         if (!(smask & (1U << s))) { smask |= (1U << s); nst++; }
                     }
                     if (nst >= 2U) {
-                        uint32_t ws = 0U, waves = 0U, heads = 0U, joins = 0U;
+                        uint32_t ws = 0U, waves = 0U, emitted_joins = 0U, heads = 0U, joins = 0U;
+                        uint32_t fused11 = 0U, nb1 = 0U, nb2 = 0U, nb3p = 0U;
+                        uint32_t prev_nb = 0U, prev_tail = 0U, prev_we = 0U;
                         for (uint32_t k = 0; k <= run; k++) {
                             int split = (k == run);
                             if (!split && k > ws) {
@@ -7083,9 +7086,8 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
                             if (split && k > ws) {
                                 uint32_t we = k - 1U;
                                 int is_last = (k == run);
-                                uint32_t bankBase = (waves & 1U) ? 8U : 0U;
                                 int32_t prev_on_s[32];
-                                uint32_t nb = 0U;
+                                uint32_t cur_nb = 0U, cur_tail = 0U;
                                 for (int s = 0; s < 32; s++) prev_on_s[s] = -1;
                                 for (uint32_t j = ws; j <= we; j++) {
                                     uint8_t sj = ex->node_stream[off + j] & 31U;
@@ -7100,7 +7102,30 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
                                     ex->nodes[off + j].rep[3] = desc;
                                     prev_on_s[sj] = (int32_t)j;
                                 }
+                                for (int s = 0; s < 32; s++) {
+                                    if (prev_on_s[s] >= 0) { cur_tail = (uint32_t)prev_on_s[s]; cur_nb++; }
+                                }
+                                if (cur_nb == 1U) nb1++;
+                                else if (cur_nb == 2U) nb2++;
+                                else if (cur_nb >= 3U) nb3p++;
+                                /* Fuse 1->1 wave transition directly via CWD DEPENDENT_QMD0 */
+                                if (prev_nb == 1U && cur_nb == 1U) {
+                                    uint64_t clr_sem = GCL6_DAG_NEXT_MASK | GCL6_DAG_FLAG_TAIL_SEM |
+                                                       ((uint64_t)GCL6_DAG_SEM_MASK << GCL6_DAG_SEM_SHIFT);
+                                    uint64_t clr_join = GCL6_DAG_FLAG_WAVE_JOIN | GCL6_DAG_BANK_BIT |
+                                                        ((uint64_t)GCL6_DAG_NBRANCH_MASK << GCL6_DAG_NBRANCH_SHIFT);
+                                    ex->nodes[off + prev_tail].rep[3] =
+                                        (ex->nodes[off + prev_tail].rep[3] & ~clr_sem) | (uint64_t)ws;
+                                    ex->nodes[off + prev_we].rep[3] &= ~clr_join;
+                                    ex->nodes[off + ws].rep[3] &= ~GCL6_DAG_FLAG_HEAD;
+                                    heads--;
+                                    joins--;
+                                    emitted_joins--;
+                                    fused11++;
+                                }
                                 if (!is_last) {
+                                    uint32_t bankBase = (emitted_joins & 1U) ? 8U : 0U;
+                                    uint32_t nb = 0U;
                                     for (int s = 0; s < 32; s++) {
                                         if (prev_on_s[s] >= 0) {
                                             uint32_t t = (uint32_t)prev_on_s[s];
@@ -7110,17 +7135,23 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
                                         }
                                     }
                                     ex->nodes[off + we].rep[3] |= GCL6_DAG_FLAG_WAVE_JOIN |
-                                        ((waves & 1U) ? GCL6_DAG_BANK_BIT : 0ULL) |
+                                        ((emitted_joins & 1U) ? GCL6_DAG_BANK_BIT : 0ULL) |
                                         ((uint64_t)(nb & 0xFU) << GCL6_DAG_NBRANCH_SHIFT);
                                     joins += nb;
+                                    emitted_joins++;
+                                    prev_nb = nb;
+                                    prev_tail = cur_tail;
+                                    prev_we = we;
+                                } else {
+                                    prev_nb = 0U;
                                 }
                                 waves++;
                                 ws = k;
                             }
                         }
                         if (getenv("GCL6_GRAPH_PROF")) {
-                            fprintf(stderr, "[GCL-DAG] run=%u streams=%u waves=%u heads=%u joins=%u\n",
-                                    run, nst, waves, heads, joins);
+                            fprintf(stderr, "[GCL-DAG] run=%u streams=%u waves=%u heads=%u joins=%u fused11=%u nb1=%u nb2=%u nb3p=%u\n",
+                                    run, nst, waves, heads, joins, fused11, nb1, nb2, nb3p);
                             fflush(stderr);
                         }
                     }
@@ -7580,7 +7611,7 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
                         uint32_t *gslot = (uint32_t *)((uint8_t *)(uintptr_t)dc->um.push_va + 23U * 4096U + (size_t)rslot * 256U);
                         uint64_t va_slot = 0x8040400000ULL + (208ULL + 23ULL) * 4096ULL + (uint64_t)rslot * 256ULL;
                         uint32_t gnw = 0U;
-                        if (prev_tag != 0U && tag != 1U && (int32_t)(*sem - prev_tag) < 0) {
+                        if (um_state[31] == 0U && prev_tag != 0U && tag != 1U && (int32_t)(*sem - prev_tag) < 0) {
                             gslot[gnw++] = (1U << 29) | (5U << 16) | (0U << 13) | (0x5cU >> 2);
                             gslot[gnw++] = (uint32_t)va_sem;
                             gslot[gnw++] = (uint32_t)(va_sem >> 32) & 0xFFU;
@@ -7615,6 +7646,7 @@ DLLEXPORT CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
                         um_state[0] = tag;
                         um_state[1] = next_put;
                         um_state[8] = tag;
+                        um_state[31] = 1U;
                         _mm_sfence();
                         MemoryBarrier();
                         um_state[2] = 1U;

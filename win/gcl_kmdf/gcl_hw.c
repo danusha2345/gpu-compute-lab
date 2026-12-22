@@ -558,7 +558,7 @@ VOID GclHwReleaseLocalMem(_Inout_ GCL_HW_CTX *Hw)
     Hw->LocalMemPerThread = 0U;
     Hw->PushInit = FALSE;
     Hw->Qmd0Init = FALSE;
-    Hw->ChannelStateInit = FALSE;
+    Hw->ChannelStateInit = FALSE; Hw->LastReleaseWfi = FALSE;
     Hw->LastGraphHandle = 0U;
     GclPublishUmState(Hw);
 }
@@ -635,7 +635,7 @@ static NTSTATUS GclHwEnsureLocalMem(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG MaxLmemBy
         Hw->LocalMemPerThread = 0U;
         Hw->PushInit = FALSE;
         Hw->Qmd0Init = FALSE;
-        Hw->ChannelStateInit = FALSE;
+        Hw->ChannelStateInit = FALSE; Hw->LastReleaseWfi = FALSE;
         Hw->LastGraphHandle = 0U;
         freedOld = TRUE;
         st = GclHwAllocVramTop(Hw, totalBytes, &newVa, &newPhys, &newPages);
@@ -655,7 +655,7 @@ static NTSTATUS GclHwEnsureLocalMem(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG MaxLmemBy
     Hw->LocalMemPerThread = perThread;
     Hw->PushInit = FALSE;
     Hw->Qmd0Init = FALSE;
-    Hw->ChannelStateInit = FALSE;
+    Hw->ChannelStateInit = FALSE; Hw->LastReleaseWfi = FALSE;
     Hw->LastGraphHandle = 0U;
     Hw->DataDirty = TRUE;
     GclPublishUmState(Hw);
@@ -812,6 +812,7 @@ static VOID GclPublishUmState(_Inout_ GCL_HW_CTX *Hw)
                        Hw->ChannelStateLmemVa == Hw->LocalMemVa &&
                        Hw->ChannelStateLmemTpc == Hw->LocalMemPerTpc &&
                        Hw->ChannelStateTexGen == Hw->TexPoolGen) ? 1U : 0U;
+        umState[31] = Hw->LastReleaseWfi ? 1U : 0U;
         KeMemoryBarrier();
         umState[2] = 0U;
     }
@@ -844,6 +845,7 @@ static VOID GclSyncFromUmState(_Inout_ GCL_HW_CTX *Hw)
                 Hw->ChannelStateLmemTpc = Hw->LocalMemPerTpc;
                 Hw->ChannelStateTexGen = Hw->TexPoolGen;
             }
+            Hw->LastReleaseWfi = (umState[31] == 1U) ? TRUE : FALSE;
             Hw->Qmd0Init = FALSE;
             Hw->PushInit = FALSE;
             Hw->LastGraphHandle = 0U;
@@ -1114,7 +1116,7 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
 
         if (s == 0U) {
             ULONG preNw = 0U;
-            if (prevTag != 0U && tag != 1U && (INT32)(*sem - prevTag) < 0) {
+            if (!Hw->LastReleaseWfi && prevTag != 0U && tag != 1U && (INT32)(*sem - prevTag) < 0) {
                 push[preNw++] = (1U << 29) | (5U << 16) | (0U << 13) | (0x5cU >> 2);
                 push[preNw++] = (u32)vaSem;
                 push[preNw++] = (u32)(vaSem >> 32) & 0xFFU;
@@ -1157,6 +1159,7 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
     Hw->Put = nextPut;
 
     Hw->DataDirty = FALSE;
+    Hw->LastReleaseWfi = FALSE;
     if (Hw->PendingAsync) {
         Hw->PendingAsync = FALSE;
         Hw->PendingTag = tag;
@@ -1190,7 +1193,7 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
                 Hw->NextBank = 0U;
                 Hw->PushInit = FALSE;
                 Hw->Qmd0Init = FALSE;
-                Hw->ChannelStateInit = FALSE;
+                Hw->ChannelStateInit = FALSE; Hw->LastReleaseWfi = FALSE;
                 Hw->LastGraphHandle = 0U;
                 Hw->LastWindow = 0xFFFFFFFFU;
                 Hw->TlbDirty = TRUE;
@@ -4244,7 +4247,7 @@ static NTSTATUS GclWaitTagLocked(_Inout_ GCL_HW_CTX *Hw, _In_ u32 WaitTag)
                 Hw->PendingRc = -110;
                 Hw->PushInit = FALSE;
                 Hw->Qmd0Init = FALSE;
-                Hw->ChannelStateInit = FALSE;
+                Hw->ChannelStateInit = FALSE; Hw->LastReleaseWfi = FALSE;
                 Hw->LastGraphHandle = 0U;
                 Hw->LastWindow = 0xFFFFFFFFU;
                 Hw->TlbDirty = TRUE;
@@ -5056,7 +5059,7 @@ NTSTATUS GclHwGraphExec(
     tag = ++Hw->NextTag;
     if (!tag) tag = ++Hw->NextTag;
     nextPut = Hw->Put;
-    BOOLEAN needPrevWait = (isPipelined && prevTag != 0U && tag != 1U && (INT32)(*sem - prevTag) < 0) ? TRUE : FALSE;
+    BOOLEAN needPrevWait = (isPipelined && !Hw->LastReleaseWfi && prevTag != 0U && tag != 1U && (INT32)(*sem - prevTag) < 0) ? TRUE : FALSE;
 
     gslot = (u32 *)(Hw->KernelPushBuf.Cpu + (SIZE_T)GCL_GRAPH_RING_PAGE * GCL_PG + (SIZE_T)rslot * 256U);
     vaSlot = GCL_CTRL_VA_BASE + (208ULL + (u64)GCL_GRAPH_RING_PAGE) * GCL_PG + (u64)rslot * 256ULL;
@@ -5156,6 +5159,7 @@ NTSTATUS GclHwGraphExec(
     MmioW32(Hw, GCL_DOORBELL, Hw->Runlist << 16);
     Hw->Put = nextPut;
     Hw->DataDirty = FALSE;
+    Hw->LastReleaseWfi = TRUE;
     Hw->PendingTag = tag;
     g->LastTag = tag;
     Hw->GraphRingTag[rslot] = tag;
@@ -5183,7 +5187,7 @@ VOID GclHwArenaReset(_Inout_ GCL_HW_CTX *Hw)
     Hw->LastCodeBytes = 0U;
     Hw->Qmd0Init = FALSE;
     Hw->PushInit = FALSE;
-    Hw->ChannelStateInit = FALSE;
+    Hw->ChannelStateInit = FALSE; Hw->LastReleaseWfi = FALSE;
     Hw->DataDirty = TRUE;
 }
 
@@ -5371,7 +5375,7 @@ NTSTATUS GclHwFastLaunch(
                 Hw->PendingRc = -110;
                 Hw->PushInit = FALSE;
                 Hw->Qmd0Init = FALSE;
-                Hw->ChannelStateInit = FALSE;
+                Hw->ChannelStateInit = FALSE; Hw->LastReleaseWfi = FALSE;
                 Hw->LastGraphHandle = 0U;
                 Hw->LastWindow = 0xFFFFFFFFU;
                 Hw->TlbDirty = TRUE;
@@ -5797,7 +5801,7 @@ NTSTATUS GclHwSetTexEntry(
     if (Tsc) RtlCopyMemory(Hw->TexPoolBuf.Cpu + 0x8000U + (SIZE_T)TscIdx * 32U, Tsc, 32U);
     KeMemoryBarrier();
     Hw->TexPoolGen++;
-    Hw->ChannelStateInit = FALSE;
+    Hw->ChannelStateInit = FALSE; Hw->LastReleaseWfi = FALSE;
     Hw->DataDirty = TRUE;
     GclPublishUmState(Hw);
     ExReleaseFastMutex(&Hw->SubmitLock);
@@ -5831,7 +5835,7 @@ NTSTATUS GclHwResetChannel(_Inout_ GCL_HW_CTX *Hw)
     Hw->PendingRc = 0;
     Hw->Qmd0Init = FALSE;
     Hw->PushInit = FALSE;
-    Hw->ChannelStateInit = FALSE;
+    Hw->ChannelStateInit = FALSE; Hw->LastReleaseWfi = FALSE;
     Hw->LastGraphHandle = 0U;
     RtlZeroMemory(Hw->CeRingTag, sizeof(Hw->CeRingTag));
     RtlZeroMemory(Hw->Ce2RingTag, sizeof(Hw->Ce2RingTag));

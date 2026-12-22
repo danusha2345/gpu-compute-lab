@@ -407,6 +407,7 @@ typedef struct _GCL_HW_CTX {
     BOOLEAN PushInit;
     BOOLEAN Qmd0Init;
     BOOLEAN ChannelStateInit;
+    BOOLEAN LastReleaseWfi;
     ULONGLONG ChannelStateLmemVa;
     ULONGLONG ChannelStateLmemTpc;
     ULONG ChannelStateTexGen;

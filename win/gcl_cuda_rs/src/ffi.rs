@@ -1072,6 +1072,112 @@ pub unsafe extern "C" fn gcl_cuda_rs_graph_edit_edges(
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_check_wait_cond32(cur: u32, val: u32, flags: u32) -> i32 {
+    if crate::mem_ops::check_wait_cond32(cur, val, flags) { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_mempool_on_alloc(
+    stats: *mut crate::mem_ops::MemPoolStats,
+    bytes: u64,
+) {
+    if !stats.is_null() {
+        unsafe { (*stats).on_alloc(bytes) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_mempool_on_free(
+    stats: *mut crate::mem_ops::MemPoolStats,
+    bytes: u64,
+) {
+    if !stats.is_null() {
+        unsafe { (*stats).on_free(bytes) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_mempool_reset_high(
+    stats: *mut crate::mem_ops::MemPoolStats,
+    attr: i32,
+) -> i32 {
+    if stats.is_null() {
+        return 0;
+    }
+    if unsafe { (*stats).reset_high_attr(attr) } { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_compute_align16_window(
+    off: u64,
+    byte_count: usize,
+    buf_len: u64,
+    out: *mut crate::mem_ops::Align16Window,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    match crate::mem_ops::compute_align16_window(off, byte_count, buf_len) {
+        Some(w) => {
+            unsafe { *out = w };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_plan_memcpy2d(
+    width_in_bytes: usize,
+    height: usize,
+    src_pitch: usize,
+    dst_pitch: usize,
+    out: *mut crate::mem_ops::Memcpy2DPlan,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    match crate::mem_ops::plan_memcpy2d(width_in_bytes, height, src_pitch, dst_pitch) {
+        Some(p) => {
+            unsafe { *out = p };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_plan_memcpy3d(
+    width_in_bytes: usize,
+    height: usize,
+    depth: usize,
+    src_pitch: usize,
+    src_height: usize,
+    dst_pitch: usize,
+    dst_height: usize,
+    out: *mut crate::mem_ops::Memcpy3DPlan,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    match crate::mem_ops::plan_memcpy3d(
+        width_in_bytes,
+        height,
+        depth,
+        src_pitch,
+        src_height,
+        dst_pitch,
+        dst_height,
+    ) {
+        Some(p) => {
+            unsafe { *out = p };
+            1
+        }
+        None => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

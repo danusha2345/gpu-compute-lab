@@ -8,6 +8,7 @@ pub mod ffi;
 pub mod graph_dag;
 pub mod graph_fuse;
 pub mod lz4;
+pub mod mem_ops;
 pub mod pushbuf;
 pub mod qmd_v3;
 pub mod tex_desc;

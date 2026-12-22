@@ -9344,8 +9344,11 @@ DLLEXPORT CUresult cuMemcpy2D_v2(const void *pCopy) {
         size_t WidthInBytes, Height;
     } *c = pCopy;
     if (!c->WidthInBytes || !c->Height) return CUDA_SUCCESS;
-    size_t sp = c->srcPitch ? c->srcPitch : c->WidthInBytes;
-    size_t dp = c->dstPitch ? c->dstPitch : c->WidthInBytes;
+    gcl_rs_memcpy2d_plan p2d;
+    if (!gcl_cuda_rs_plan_memcpy2d(c->WidthInBytes, c->Height, c->srcPitch, c->dstPitch, &p2d))
+        return CUDA_ERROR_INVALID_VALUE;
+    size_t sp = p2d.src_pitch;
+    size_t dp = p2d.dst_pitch;
     int st = c->srcMemoryType;
     int dt = c->dstMemoryType;
     const void *s_raw_host = c->srcHost;
@@ -9375,8 +9378,8 @@ DLLEXPORT CUresult cuMemcpy2D_v2(const void *pCopy) {
             fflush(stderr);
         }
     }
-    if (sp == c->WidthInBytes && dp == c->WidthInBytes) {
-        size_t tot = c->WidthInBytes * c->Height;
+    if (p2d.is_contiguous) {
+        size_t tot = p2d.total_bytes;
         if (st == 1 && dt == 2) return cuMemcpyHtoD_v2(dd, sh, tot);
         if (st == 2 && dt == 1) return cuMemcpyDtoH_v2(dh, sd, tot);
         if (st == 2 && dt == 2) return cuMemcpyDtoD_v2(dd, sd, tot);
@@ -9820,9 +9823,14 @@ DLLEXPORT CUresult cuMemcpy3D_v2(const void *pCopy) {
     if (!pCopy) return CUDA_ERROR_INVALID_VALUE;
     const gcl_cuda_memcpy3d *c = (const gcl_cuda_memcpy3d *)pCopy;
     if (!c->WidthInBytes || !c->Height || !c->Depth) return CUDA_SUCCESS;
-    size_t sp = c->srcPitch ? c->srcPitch : c->WidthInBytes;
+    gcl_rs_memcpy3d_plan p3d;
+    if (!gcl_cuda_rs_plan_memcpy3d(c->WidthInBytes, c->Height, c->Depth,
+                                   c->srcPitch, c->srcHeight,
+                                   c->dstPitch, c->dstHeight, &p3d))
+        return CUDA_ERROR_INVALID_VALUE;
+    size_t sp = p3d.src_pitch;
     size_t sh = c->srcHeight ? c->srcHeight : c->Height;
-    size_t dp = c->dstPitch ? c->dstPitch : c->WidthInBytes;
+    size_t dp = p3d.dst_pitch;
     size_t dh = c->dstHeight ? c->dstHeight : c->Height;
     struct {
         size_t srcXInBytes, srcY;

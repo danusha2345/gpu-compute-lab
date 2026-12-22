@@ -782,7 +782,7 @@ static CUresult flush_dev_batch(int dev) {
                         push[nw++] = (uint32_t)(va_sem >> 32) & 0xFFU;
                         push[nw++] = prev_tag;
                         push[nw++] = 0U;
-                        push[nw++] = 0x00001003U; /* ACQ_CIRC_GEQ | SWITCH_EN */
+                        push[nw++] = 0x00000003U; /* ACQ_CIRC_GEQ (same-channel va_sem, no TSG yield) */
                     }
                     if (ce2_need) {
                         volatile uint32_t *ce2_sem = (volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x380);
@@ -6984,6 +6984,42 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
                         memcpy(nx->params + 28, &h, 4);
                         ex->aux[i].orig_kind = 14;
                         ex->aux[i].kind = 0;
+                    }
+                }
+            } else if ((ex->aux[i].kind == 4 || ex->aux[i].kind == 7 || ex->aux[i].kind == 8) &&
+                       ex->aux[i].h <= 1U && ex->dev >= 0 && ex->dev < g_ndevs) {
+                uint32_t zval = (ex->aux[i].kind == 4) ? (uint32_t)ex->aux[i].uc :
+                                ((ex->aux[i].kind == 7) ? (ex->aux[i].val32 & 0xFFFFU) : ex->aux[i].val32);
+                size_t width = (ex->aux[i].kind == 4) ? 1U : ((ex->aux[i].kind == 7) ? 2U : 4U);
+                if (zval == 0U && ex->aux[i].len <= (SIZE_MAX / width)) {
+                    uint64_t n = (uint64_t)ex->aux[i].len * (uint64_t)width;
+                    uint64_t dVa = ex->aux[i].dst;
+                    if (n >= 16ULL && n <= GCL_H2D_ZERO_BYTES && (((dVa | n) & 15ULL) == 0ULL)) {
+                        gcl_h2d_ring_ensure(ex->dev);
+                        if (g_devs[ex->dev].h2d_ring_va != 0ULL) {
+                            uint64_t sVa = g_devs[ex->dev].h2d_ring_va + 2ULL * GCL_H2D_RING_BANK;
+                            uint64_t doff = 0;
+                            gcl_drv_buf *bd = find_buf_dev(dVa, ex->dev, &doff);
+                            if (bd && doff < bd->len && n <= bd->len - doff) {
+                                uint64_t nVec = n / 16ULL;
+                                uint32_t blocks = (uint32_t)((nVec + 255ULL) / 256ULL);
+                                uint32_t n32 = (uint32_t)nVec;
+                                if (blocks > 4096U) blocks = 4096U;
+                                if (!blocks) blocks = 1U;
+                                GCL6_LAUNCH_EX *nx = &ex->nodes[i];
+                                memset(nx, 0, sizeof(*nx));
+                                nx->magic = GCL6_MAGIC;
+                                nx->grid[0] = blocks; nx->grid[1] = 1U; nx->grid[2] = 1U;
+                                nx->block[0] = 256U; nx->block[1] = 1U; nx->block[2] = 1U;
+                                nx->prog_id = 0xFFFFU;
+                                nx->param_bytes = 20U;
+                                memcpy(nx->params + 0, &sVa, 8);
+                                memcpy(nx->params + 8, &dVa, 8);
+                                memcpy(nx->params + 16, &n32, 4);
+                                ex->aux[i].orig_kind = ex->aux[i].kind;
+                                ex->aux[i].kind = 0;
+                            }
+                        }
                     }
                 }
             }

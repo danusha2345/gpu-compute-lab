@@ -1097,7 +1097,7 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
                 push[preNw++] = (u32)(vaSem >> 32) & 0xFFU;
                 push[preNw++] = prevTag;
                 push[preNw++] = 0U;
-                push[preNw++] = 0x00001003U; /* ACQ_CIRC_GEQ | SWITCH_EN */
+                push[preNw++] = 0x00000003U; /* ACQ_CIRC_GEQ (same-channel vaSem, no TSG yield) */
             }
             pushWords = preNw + GclEmitComputePush(Hw, push + preNw, vaQmd);
             if (bank == 0U) Hw->PushInit = TRUE;
@@ -5038,7 +5038,7 @@ NTSTATUS GclHwGraphExec(
             gslot[preNw++] = (u32)(vaSem >> 32) & 0xFFU;
             gslot[preNw++] = prevTag;
             gslot[preNw++] = 0U;
-            gslot[preNw++] = 0x00001003U; /* ACQ_CIRC_GEQ | SWITCH_EN */
+            gslot[preNw++] = 0x00000003U; /* ACQ_CIRC_GEQ (same-channel vaSem, no TSG yield) */
         }
         ULONG gnw = preNw + GclEmitComputePush(Hw, gslot + preNw, g->StartQmdVa);
         gslot[gnw++] = (1U << 29) | (5U << 16) | (0U << 13) | (0x5cU >> 2);
@@ -5074,7 +5074,7 @@ NTSTATUS GclHwGraphExec(
             gslot[18] = (u32)(vaSem >> 32) & 0xFFU;
             gslot[19] = prevTag;
             gslot[20] = 0U;
-            gslot[21] = 0x00001003U; /* ACQ_CIRC_GEQ | SWITCH_EN */
+            gslot[21] = 0x00000003U; /* ACQ_CIRC_GEQ (same-channel vaSem, no TSG yield) */
             ring[nextPut] = (vaSlot + 64ULL) | (6ULL << 42);
             nextPut = (nextPut + 1U) % 512U;
         }

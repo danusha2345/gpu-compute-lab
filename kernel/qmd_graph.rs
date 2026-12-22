@@ -612,7 +612,263 @@ const fn decode_pll_mhz(coeff: u32, min_mhz: u32, max_mhz: u32, skip_864: bool) 
     0
 }
 
+/// Emits a 6-word Host `SEM_EXECUTE` command (`0x5c`) into `out`.
+pub fn emit_sem_execute(out: &mut [u32], va: u64, payload: u32, flags: u32) -> u32 {
+    if out.len() < 6 {
+        return 0;
+    }
+    set_u32(out, 0, method_hdr(SUBCH_HOST, 1, 5, 0x5C));
+    set_u32(out, 1, va as u32);
+    set_u32(out, 2, ((va >> 32) as u32) & 0xFF);
+    set_u32(out, 3, payload);
+    set_u32(out, 4, 0);
+    set_u32(out, 5, flags);
+    6
+}
+
+/// Patches the LMEM base/per-TPC words inside a cached DAG pushbuffer (`gcl_hw.c:4952-4961`).
+pub fn patch_dag_lmem(
+    pb: &mut [u32],
+    push_words: u32,
+    patch_off: u32,
+    lmem_va: u64,
+    lmem_per_tpc: u64,
+) -> bool {
+    if patch_off == 0 || lmem_va == 0 {
+        return false;
+    }
+    let Some(end) = patch_off.checked_add(7) else {
+        return false;
+    };
+    if end > push_words || (end as usize) > pb.len() {
+        return false;
+    }
+    let base = patch_off as usize;
+    set_u32(pb, base.saturating_add(1), ((lmem_va >> 32) as u32) & 0x1_FFFF);
+    set_u32(pb, base.saturating_add(2), lmem_va as u32);
+    set_u32(pb, base.saturating_add(4), ((lmem_per_tpc >> 32) as u32) & 0xFF);
+    set_u32(pb, base.saturating_add(5), lmem_per_tpc as u32);
+    true
+}
+
+/// Finds a contiguous run of `need_bits` clear bits starting at `hint` (wrapping once to 0).
+#[inline]
+fn bitmap_is_clear(bits: &[u32], bit_idx: u32) -> bool {
+    let w = (bit_idx / 32) as usize;
+    let b = bit_idx & 31;
+    match bits.get(w) {
+        Some(&word) => (word & (1u32 << b)) == 0,
+        None => false,
+    }
+}
+
+fn find_clear_run(bits: &[u32], total_bits: u32, need_bits: u32, start_bit: u32) -> Option<u32> {
+    if need_bits == 0 || need_bits > total_bits || start_bit >= total_bits {
+        return None;
+    }
+    let limit = total_bits - need_bits;
+    let mut i = start_bit;
+    while i <= limit {
+        let mut run = 0u32;
+        while run < need_bits && bitmap_is_clear(bits, i.saturating_add(run)) {
+            run += 1;
+        }
+        if run == need_bits {
+            return Some(i);
+        }
+        i = i.saturating_add(run).saturating_add(1);
+    }
+    None
+}
+
+/// Finds a 256-byte-aligned free chunk in the GraphArena bitmap (`GclGraphFindSpace`).
+pub fn graph_bitmap_find(
+    bits: &[u32],
+    arena_bytes: u32,
+    used_bytes: u32,
+    hint: u32,
+    bytes: u32,
+) -> Option<u32> {
+    if arena_bytes == 0 || bytes == 0 || (bytes & 255) != 0 {
+        return None;
+    }
+    let avail = arena_bytes.checked_sub(used_bytes)?;
+    if bytes > avail {
+        return None;
+    }
+    let total_bits = arena_bytes / 256;
+    let need_bits = bytes / 256;
+    let max_words = bits.len() as u32;
+    if total_bits > max_words.saturating_mul(32) {
+        return None;
+    }
+    let start = if hint < total_bits { hint } else { 0 };
+    let idx = find_clear_run(bits, total_bits, need_bits, start)
+        .or_else(|| if start != 0 { find_clear_run(bits, total_bits, need_bits, 0) } else { None })?;
+    Some(idx.saturating_mul(256))
+}
+
+/// Marks `[off, off + bytes)` allocated in the GraphArena bitmap (`GclGraphCommitSpace`).
+pub fn graph_bitmap_commit(
+    bits: &mut [u32],
+    arena_bytes: u32,
+    used_bytes: &mut u32,
+    hint: &mut u32,
+    off: u32,
+    bytes: u32,
+) {
+    if arena_bytes == 0 || bytes == 0 || (off & 255) != 0 || (bytes & 255) != 0 {
+        return;
+    }
+    let start_bit = off / 256;
+    let count = bytes / 256;
+    let mut k = 0u32;
+    while k < count {
+        let bit = start_bit.saturating_add(k);
+        let w = (bit / 32) as usize;
+        let b = bit & 31;
+        if let Some(word) = bits.get_mut(w) {
+            *word |= 1u32 << b;
+        }
+        k += 1;
+    }
+    *used_bytes = used_bytes.saturating_add(bytes);
+    let end = off.saturating_add(bytes);
+    *hint = if end >= arena_bytes { 0 } else { end / 256 };
+}
+
+/// Clears `[off, off + bytes)` in the GraphArena bitmap (`GclGraphFreeSpace`).
+pub fn graph_bitmap_free(
+    bits: &mut [u32],
+    used_bytes: &mut u32,
+    hint: &mut u32,
+    off: u32,
+    bytes: u32,
+) {
+    if bytes == 0 || (off & 255) != 0 || (bytes & 255) != 0 {
+        return;
+    }
+    let start_bit = off / 256;
+    let count = bytes / 256;
+    let mut k = 0u32;
+    while k < count {
+        let bit = start_bit.saturating_add(k);
+        let w = (bit / 32) as usize;
+        let b = bit & 31;
+        if let Some(word) = bits.get_mut(w) {
+            *word &= !(1u32 << b);
+        }
+        k += 1;
+    }
+    *used_bytes = used_bytes.saturating_sub(bytes);
+    *hint = if *used_bytes != 0 { off / 256 } else { 0 };
+}
+
 // --- C ABI wrappers ---
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_rs_pb_emit_sem_execute(
+    out: *mut u32,
+    cap: u32,
+    va: u64,
+    payload: u32,
+    flags: u32,
+) -> u32 {
+    if out.is_null() || !out.is_aligned() || cap < 6 {
+        return 0;
+    }
+    let slice = unsafe { core::slice::from_raw_parts_mut(out, cap as usize) };
+    emit_sem_execute(slice, va, payload, flags)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_rs_pb_patch_dag_lmem(
+    pb: *mut u32,
+    push_words: u32,
+    patch_off: u32,
+    lmem_va: u64,
+    lmem_per_tpc: u64,
+) -> u32 {
+    if pb.is_null() || !pb.is_aligned() || push_words == 0 {
+        return 0;
+    }
+    let slice = unsafe { core::slice::from_raw_parts_mut(pb, push_words as usize) };
+    u32::from(patch_dag_lmem(slice, push_words, patch_off, lmem_va, lmem_per_tpc))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_rs_graph_find_space(
+    bits: *const u32,
+    bit_words: u32,
+    arena_bytes: u32,
+    used_bytes: u32,
+    hint: u32,
+    bytes: u32,
+    out_off: *mut u32,
+) -> u32 {
+    if bits.is_null() || !bits.is_aligned() || out_off.is_null() || !out_off.is_aligned() || bit_words == 0 {
+        return 0;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(bits, bit_words as usize) };
+    match graph_bitmap_find(slice, arena_bytes, used_bytes, hint, bytes) {
+        Some(off) => {
+            unsafe { out_off.write(off); }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_rs_graph_commit_space(
+    bits: *mut u32,
+    bit_words: u32,
+    arena_bytes: u32,
+    used_bytes: *mut u32,
+    hint: *mut u32,
+    off: u32,
+    bytes: u32,
+) {
+    if bits.is_null() || !bits.is_aligned() || bit_words == 0
+        || used_bytes.is_null() || !used_bytes.is_aligned()
+        || hint.is_null() || !hint.is_aligned()
+    {
+        return;
+    }
+    let slice = unsafe { core::slice::from_raw_parts_mut(bits, bit_words as usize) };
+    unsafe {
+        let mut u = used_bytes.read();
+        let mut h = hint.read();
+        graph_bitmap_commit(slice, arena_bytes, &mut u, &mut h, off, bytes);
+        used_bytes.write(u);
+        hint.write(h);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_rs_graph_free_space(
+    bits: *mut u32,
+    bit_words: u32,
+    used_bytes: *mut u32,
+    hint: *mut u32,
+    off: u32,
+    bytes: u32,
+) {
+    if bits.is_null() || !bits.is_aligned() || bit_words == 0
+        || used_bytes.is_null() || !used_bytes.is_aligned()
+        || hint.is_null() || !hint.is_aligned()
+    {
+        return;
+    }
+    let slice = unsafe { core::slice::from_raw_parts_mut(bits, bit_words as usize) };
+    unsafe {
+        let mut u = used_bytes.read();
+        let mut h = hint.read();
+        graph_bitmap_free(slice, &mut u, &mut h, off, bytes);
+        used_bytes.write(u);
+        hint.write(h);
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_rs_cb0_fill_header(
@@ -988,5 +1244,60 @@ mod tests {
         assert_eq!(out[0] & 0xFFFF, 42);
         assert_eq!(out[1] & 0xFFFF_FFFF, 0); // 864 MHz filtered
         assert_eq!(out[2] & 0xFFFF_FFFF, 50);
+    }
+
+    #[test]
+    fn graph_bitmap_alloc_wrap_and_free() {
+        let mut bits = [0u32; 4]; // 128 bits * 256 B = 32 KiB
+        let arena = 128u32 * 256;
+        let mut used = 0u32;
+        let mut hint = 0u32;
+
+        let off0 = graph_bitmap_find(&bits, arena, used, hint, 1024).unwrap();
+        assert_eq!(off0, 0);
+        graph_bitmap_commit(&mut bits, arena, &mut used, &mut hint, off0, 1024);
+        assert_eq!((used, hint), (1024, 4));
+
+        // Force wrap by hinting near the end where 2048B won't fit.
+        let off_wrap = graph_bitmap_find(&bits, arena, used, 126, 2048).unwrap();
+        assert_eq!(off_wrap, 1024);
+        graph_bitmap_commit(&mut bits, arena, &mut used, &mut hint, off_wrap, 2048);
+        assert_eq!((used, hint), (3072, 12));
+
+        // Reject unaligned & oversized requests.
+        assert_eq!(graph_bitmap_find(&bits, arena, used, hint, 100), None);
+        assert_eq!(graph_bitmap_find(&bits, arena, used, hint, arena), None);
+
+        // Free first block -> hint moves back to 0.
+        graph_bitmap_free(&mut bits, &mut used, &mut hint, off0, 1024);
+        assert_eq!((used, hint), (2048, 0));
+        assert_eq!(graph_bitmap_find(&bits, arena, used, hint, 1024), Some(0));
+
+        // Free remaining -> hint & used return to 0.
+        graph_bitmap_free(&mut bits, &mut used, &mut hint, off_wrap, 2048);
+        assert_eq!((used, hint), (0, 0));
+        assert!(bits.iter().all(|&w| w == 0));
+    }
+
+    #[test]
+    fn sem_execute_and_dag_lmem_patch() {
+        let mut buf = [0u32; 6];
+        assert_eq!(emit_sem_execute(&mut buf[..5], 0x80_4040_C000, 42, 0x0010_0001), 0);
+        assert_eq!(emit_sem_execute(&mut buf, 0x80_4040_C000, 42, 0x0010_0001), 6);
+        assert_eq!(buf[0], method_hdr(0, 1, 5, 0x5C));
+        assert_eq!(buf[1], 0x4040_C000);
+        assert_eq!(buf[2], 0x80);
+        assert_eq!(buf[3], 42);
+        assert_eq!(buf[4], 0);
+        assert_eq!(buf[5], 0x0010_0001);
+
+        let mut pb = [0u32; 16];
+        assert!(!patch_dag_lmem(&mut pb, 16, 0, 0x1_0000_2000, 0x3_0000_4000));
+        assert!(!patch_dag_lmem(&mut pb, 12, 8, 0x1_0000_2000, 0x3_0000_4000));
+        assert!(patch_dag_lmem(&mut pb, 16, 8, 0x1_0000_2000, 0x3_0000_4000));
+        assert_eq!(pb[9], 0x1);
+        assert_eq!(pb[10], 0x0000_2000);
+        assert_eq!(pb[12], 0x3);
+        assert_eq!(pb[13], 0x0000_4000);
     }
 }

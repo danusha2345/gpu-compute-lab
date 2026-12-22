@@ -265,6 +265,92 @@ pub unsafe extern "C" fn gcl_rs_span_alloc(
     }
 }
 
+/// Allocate `need_pages` contiguous pages from the highest 2 MiB-aligned region
+/// in `spans` (`GclHwAllocVramTop`).
+///
+/// If splitting both a non-empty prefix and a non-empty tail is required, checks
+/// for a free slot first so the tail is never silently lost when the table is full.
+pub fn span_alloc_top(spans: &mut [GclSpan], need_pages: u64, align_pages: u64) -> Option<u64> {
+    if need_pages == 0 || spans.is_empty() || align_pages == 0 || !align_pages.is_power_of_two() {
+        return None;
+    }
+    let align_mask = align_pages - 1;
+    let has_free_slot = spans.iter().any(|s| s.used == 0);
+
+    let mut best: Option<(usize, u64)> = None;
+    for (i, span) in spans.iter().enumerate() {
+        if span.used == 0 || span.count_pages < need_pages {
+            continue;
+        }
+        let s_start = span.start_page;
+        let Some(s_end) = s_start.checked_add(span.count_pages) else {
+            continue;
+        };
+        let cand = (s_end - need_pages) & !align_mask;
+        if cand < s_start || (s_end - cand) < need_pages {
+            continue;
+        }
+        let tail = s_end - cand - need_pages;
+        if cand > s_start && tail > 0 && !has_free_slot {
+            continue;
+        }
+        match best {
+            None => best = Some((i, cand)),
+            Some((_, best_start)) if cand > best_start => best = Some((i, cand)),
+            Some(_) => {}
+        }
+    }
+
+    let (best_idx, best_start) = best?;
+    let best_span = *spans.get(best_idx)?;
+    let s_start = best_span.start_page;
+    let s_end = s_start.checked_add(best_span.count_pages)?;
+    let tail_start = best_start.checked_add(need_pages)?;
+    if tail_start > s_end {
+        return None;
+    }
+    let tail = s_end - tail_start;
+    let prefix = best_start - s_start;
+    let slot = spans.get_mut(best_idx)?;
+    if prefix == 0 {
+        *slot = GclSpan::default();
+    } else {
+        slot.count_pages = prefix;
+    }
+    if tail > 0 {
+        span_return_coalesced(spans, tail_start, tail);
+    }
+    Some(best_start)
+}
+
+/// C-callable wrapper for `span_alloc_top` with 2 MiB (`ALIGN_2M_PAGES`) alignment.
+///
+/// # Safety
+/// Caller must hold the span-table lock and pass valid pointers for `max_spans`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_rs_span_alloc_top(
+    spans: *mut GclSpan,
+    max_spans: u32,
+    need_pages: u64,
+    out_start_page: *mut u64,
+) -> u8 {
+    if out_start_page.is_null() || !out_start_page.is_aligned() {
+        return 0;
+    }
+    let Some(table) = (unsafe { mut_slice_checked(spans, max_spans) }) else {
+        return 0;
+    };
+    match span_alloc_top(table, need_pages, ALIGN_2M_PAGES) {
+        Some(start) => {
+            unsafe {
+                out_start_page.write(start);
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
 /// C-callable wrapper for `span_return_coalesced`.
 ///
 /// Safely no-ops on null/misaligned pointers, zero count, overflow, or overlap.
@@ -575,6 +661,33 @@ mod tests {
             gcl_rs_span_return_coalesced(spans.as_mut_ptr(), 8, out, 512);
             assert_eq!(used_count(&spans), 1);
             assert_eq!(total_free(&spans), 2048);
+
+            // Top-down allocation checks (prefix + tail split, exact fit, full-table safety).
+            spans = [GclSpan::default(); 8];
+            spans[0] = GclSpan { start_page: 100, count_pages: 4000, used: 1 };
+            spans[1] = GclSpan { start_page: 5000, count_pages: 3000, used: 1 };
+            // s_end = 8000; 8000 - 512 = 7488; aligned down to 512 -> 7168 (tail = 320, prefix = 2168)
+            assert_eq!(gcl_rs_span_alloc_top(spans.as_mut_ptr(), 8, 512, &mut out), 1);
+            assert_eq!(out, 7168);
+            assert_eq!(total_free(&spans), 4000 + 3000 - 512);
+            assert_no_overlaps(&spans);
+            gcl_rs_span_return_coalesced(spans.as_mut_ptr(), 8, out, 512);
+            assert_eq!(total_free(&spans), 7000);
+            assert_eq!(used_count(&spans), 2);
+
+            // Exact fit clears slot cleanly.
+            let mut one = [GclSpan { start_page: 1024, count_pages: 512, used: 1 }];
+            assert_eq!(span_alloc_top(&mut one, 512, ALIGN_2M_PAGES), Some(1024));
+            assert_eq!(used_count(&one), 0);
+
+            // Full table refuses a 3-way split (prefix + alloc + tail) rather than dropping tail.
+            let mut full = [GclSpan { start_page: 100, count_pages: 4000, used: 1 }];
+            assert_eq!(span_alloc_top(&mut full, 512, ALIGN_2M_PAGES), None);
+            assert_eq!(full[0].count_pages, 4000);
+
+            // Null/unaligned safety.
+            assert_eq!(gcl_rs_span_alloc_top(core::ptr::null_mut(), 8, 512, &mut out), 0);
+            assert_eq!(gcl_rs_span_alloc_top(spans.as_mut_ptr(), 8, 512, core::ptr::null_mut()), 0);
         }
     }
 }

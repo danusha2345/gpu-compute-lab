@@ -14,6 +14,8 @@
 #define NVML_ERROR_INVALID_ARGUMENT 2
 #define NVML_ERROR_NOT_SUPPORTED 3
 #define NVML_ERROR_NOT_FOUND 6
+#define GCL_CUDA_DRIVER_VERSION 13050
+#define GCL_NVML_DRIVER_VERSION "621.47"
 
 typedef int nvmlReturn_t;
 typedef void *nvmlDevice_t;
@@ -746,7 +748,9 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetUtilizationRates(nvmlDevice_t de
 }
 __declspec(dllexport) nvmlReturn_t nvmlSystemGetDriverVersion(char *ver, unsigned int len) {
     if (!ver || !len) return NVML_ERROR_INVALID_ARGUMENT;
-    snprintf(ver, len, "590.00");
+    const char *ovr = getenv("GCL6_DRIVER_VERSION");
+    const char *s = (ovr && ovr[0]) ? ovr : GCL_NVML_DRIVER_VERSION;
+    snprintf(ver, len, "%s", s);
     return NVML_SUCCESS;
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetClockInfo(nvmlDevice_t dev, int type, unsigned int *clockMHz) {
@@ -961,7 +965,7 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetTotalEnergyConsumption(nvmlDevic
 }
 __declspec(dllexport) nvmlReturn_t nvmlSystemGetCudaDriverVersion_v2(int *ver) {
     if (!ver) return NVML_ERROR_INVALID_ARGUMENT;
-    *ver = 13050;
+    *ver = GCL_CUDA_DRIVER_VERSION;
     return NVML_SUCCESS;
 }
 __declspec(dllexport) nvmlReturn_t nvmlSystemGetCudaDriverVersion(int *ver) {

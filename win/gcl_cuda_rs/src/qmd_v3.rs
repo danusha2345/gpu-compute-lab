@@ -21,12 +21,12 @@ pub const fn max_smem_bytes_for_boot0(boot0: u32) -> u32 {
     let chip = (boot0 >> 20) & 0x1FF;
     if chip == 0x170 {
         167_936 // GA100 (sm_80): 164 KiB
-    } else if chip >= 0x180 && chip <= 0x18F {
-        233_472 // Hopper (sm_90): 228 KiB
+    } else if (chip >= 0x180 && chip <= 0x18F) || (chip >= 0x1A0 && chip <= 0x1AF) {
+        233_472 // Hopper (sm_90) & Blackwell DC (sm_100): 228 KiB
     } else if chip >= 0x160 && chip <= 0x16F {
         65_536 // Turing (sm_75): 64 KiB
     } else {
-        102_400 // Ampere GA10x / Ada / Blackwell: 100 KiB
+        102_400 // Ampere GA10x / Ada / Blackwell GB20x: 100 KiB
     }
 }
 
@@ -44,8 +44,10 @@ pub const fn sass_version_for_boot0(boot0: u32) -> u32 {
         0x90 // Hopper
     } else if chip >= 0x190 && chip <= 0x19F {
         0x89 // Ada Lovelace
+    } else if chip >= 0x1A0 && chip <= 0x1AF {
+        0xA0 // Blackwell DC (sm_100)
     } else if chip >= 0x1B0 && chip <= 0x1BF {
-        0xC0 // Blackwell
+        0xC0 // Blackwell GB20x (sm_120)
     } else {
         0x86
     }
@@ -85,9 +87,12 @@ pub const fn calc_smem_target_cfg(
 ) -> u32 {
     let chip = (boot0 >> 20) & 0x1FF;
     let max_smem = max_smem_bytes_for_boot0(boot0);
-    let (max_thr, max_blk) = if chip == 0x170 || (chip >= 0x180 && chip <= 0x18F) {
+    let (max_thr, max_blk) = if chip == 0x170
+        || (chip >= 0x180 && chip <= 0x18F)
+        || (chip >= 0x1A0 && chip <= 0x1AF)
+    {
         (2048u32, 32u32)
-    } else if (chip >= 0x192 && chip <= 0x197) || (chip >= 0x1B0 && chip <= 0x1BF) {
+    } else if (chip >= 0x190 && chip <= 0x19F) || (chip >= 0x1B0 && chip <= 0x1BF) {
         (1536u32, 24u32)
     } else if chip >= 0x160 && chip <= 0x16F {
         (1024u32, 16u32)
@@ -255,6 +260,8 @@ mod tests {
         assert_eq!(sass_version_for_boot0(boot0(0x180)), 0x90);
         assert_eq!(max_smem_bytes_for_boot0(boot0(0x192)), 102_400);
         assert_eq!(sass_version_for_boot0(boot0(0x192)), 0x89);
+        assert_eq!(max_smem_bytes_for_boot0(boot0(0x1A0)), 233_472);
+        assert_eq!(sass_version_for_boot0(boot0(0x1A0)), 0xA0);
         assert_eq!(max_smem_bytes_for_boot0(boot0(0x1B0)), 102_400);
         assert_eq!(sass_version_for_boot0(boot0(0x1B0)), 0xC0);
         assert_eq!(max_smem_bytes_for_boot0(boot0(0x1FF)), 102_400);

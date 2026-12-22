@@ -5,6 +5,15 @@
 #include "gcl6_uapi.h"
 
 extern int32_t gcl_cuda_rs_lz4_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_len);
+typedef struct { uint64_t fat_size; uint32_t magic; uint16_t version; uint16_t header_size; } gcl_rs_fatbin_hdr;
+typedef struct { uint64_t payload_offset; uint64_t payload_size; uint64_t uncompressed_size; uint32_t header_size; uint32_t compressed_size; uint32_t arch; uint16_t kind; uint8_t compression; uint8_t has_elf_magic; } gcl_rs_fatbin_rec;
+typedef struct { uint64_t sh_flags, sh_addr, sh_offset, sh_size, sh_addralign, sh_entsize; uint32_t sh_name, sh_type, sh_link, sh_info, index, _pad; } gcl_rs_elf64_sec;
+typedef struct { uint32_t param_bytes, nparams, frame_sz, stack_sz, max_stack_sz, crs_sz, barriers, lmem_bytes; } gcl_rs_elf_info_summary;
+extern int32_t gcl_cuda_rs_fatbin_wrapper_target(const uint8_t *data, size_t len, uint64_t *out_ptr);
+extern int32_t gcl_cuda_rs_fatbin_parse_header(const uint8_t *data, size_t len, gcl_rs_fatbin_hdr *out_hdr);
+extern int32_t gcl_cuda_rs_fatbin_select_cubin(const uint8_t *data, size_t len, uint32_t max_arch, gcl_rs_fatbin_rec *out_rec);
+extern int32_t gcl_cuda_rs_elf64_find_section(const uint8_t *elf, size_t elf_len, const uint8_t *name, size_t name_len, gcl_rs_elf64_sec *out_info);
+extern int32_t gcl_cuda_rs_elf_info_parse_fn(const uint8_t *data, size_t len, uint32_t local_sz, void *out_params, uint32_t max_params, gcl_rs_elf_info_summary *out_summary);
 
 #define DLLEXPORT __declspec(dllexport)
 typedef int cudaError_t;
@@ -304,47 +313,36 @@ static int gcl_lz4_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, 
 }
 
 static int load_kern(struct gcl_kern *k) {
-    if (ensure_open() != 0 || !k->cubin) return -1;
+    if (ensure_open() != 0 || !k->cubin || k->cubin_len < 64) return -1;
     const uint8_t *b = k->cubin;
-    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)b;
-    const Elf64_Shdr *sh = (const Elf64_Shdr *)(b + eh->e_shoff);
-    const char *shstr = (const char *)(b + sh[eh->e_shstrndx].sh_offset);
+    size_t blen = k->cubin_len;
     char tname[540], sname[540], iname[540], c2name[540];
-    snprintf(tname, sizeof(tname), ".text.%s", k->dev_name);
-    snprintf(sname, sizeof(sname), ".nv.shared.%s", k->dev_name);
-    snprintf(iname, sizeof(iname), ".nv.info.%s", k->dev_name);
-    snprintf(c2name, sizeof(c2name), ".nv.constant2.%s", k->dev_name);
-
+    int tn = snprintf(tname, sizeof(tname), ".text.%s", k->dev_name);
+    int sn = snprintf(sname, sizeof(sname), ".nv.shared.%s", k->dev_name);
+    int in = snprintf(iname, sizeof(iname), ".nv.info.%s", k->dev_name);
+    int cn = snprintf(c2name, sizeof(c2name), ".nv.constant2.%s", k->dev_name);
+    gcl_rs_elf64_sec sec;
     const uint8_t *text = NULL, *c2 = NULL;
     size_t text_sz = 0, c2_sz = 0;
-    for (int i = 0; i < eh->e_shnum; ++i) {
-        const char *nm = shstr + sh[i].sh_name;
-        if (strcmp(nm, tname) == 0) {
-            text = b + sh[i].sh_offset;
-            text_sz = (size_t)sh[i].sh_size;
-            k->regs = sh[i].sh_info >> 24;
-        } else if (strcmp(nm, sname) == 0) {
-            k->shmem = (uint32_t)sh[i].sh_size;
-        } else if (strcmp(nm, c2name) == 0) {
-            c2 = b + sh[i].sh_offset;
-            c2_sz = (size_t)sh[i].sh_size;
-        } else if (strcmp(nm, iname) == 0) {
-            const uint8_t *d = b + sh[i].sh_offset;
-            size_t p = 0;
-            while (p + 4 <= sh[i].sh_size) {
-                uint8_t fmt = d[p], attr = d[p + 1];
-                uint16_t asz = *(const uint16_t *)(d + p + 2);
-                p += 4;
-                if (fmt == 4 && attr == 0x17 && asz == 12 && k->nparams < 64) {
-                    uint16_t ord = *(const uint16_t *)(d + p + 4);
-                    uint16_t off = *(const uint16_t *)(d + p + 6);
-                    uint32_t flags = *(const uint32_t *)(d + p + 8);
-                    uint16_t psz = (uint16_t)(flags >> 18);
-                    k->kp[k->nparams++] = (struct kparam){ ord, off, psz };
-                    if (off + psz > k->param_bytes) k->param_bytes = off + psz;
-                }
-                if (fmt == 4) p += asz;
-            }
+
+    if (tn > 0 && gcl_cuda_rs_elf64_find_section(b, blen, (const uint8_t *)tname, (size_t)tn, &sec)) {
+        text = b + sec.sh_offset;
+        text_sz = (size_t)sec.sh_size;
+        k->regs = sec.sh_info >> 24;
+    }
+    if (sn > 0 && gcl_cuda_rs_elf64_find_section(b, blen, (const uint8_t *)sname, (size_t)sn, &sec)) {
+        k->shmem = (uint32_t)sec.sh_size;
+    }
+    if (cn > 0 && gcl_cuda_rs_elf64_find_section(b, blen, (const uint8_t *)c2name, (size_t)cn, &sec)) {
+        c2 = b + sec.sh_offset;
+        c2_sz = (size_t)sec.sh_size;
+    }
+    if (in > 0 && gcl_cuda_rs_elf64_find_section(b, blen, (const uint8_t *)iname, (size_t)in, &sec)) {
+        gcl_rs_elf_info_summary sum = {0};
+        if (gcl_cuda_rs_elf_info_parse_fn(b + sec.sh_offset, (size_t)sec.sh_size, 0U, k->kp, 64U, &sum)) {
+            k->nparams = (int)sum.nparams;
+            k->param_bytes = sum.param_bytes;
+            if (sum.lmem_bytes) k->lmem = sum.lmem_bytes;
         }
     }
     if (!text) return -1;
@@ -385,55 +383,34 @@ static int ensure_kern_slot(struct gcl_kern *k) {
 
 DLLEXPORT void **__cudaRegisterFatBinary(void *fatCubin) {
     struct fatbin_rec *rec = (struct fatbin_rec *)calloc(1, sizeof(*rec));
-    const uint8_t *best_entry = NULL;
-    uint32_t best_ehsz = 0;
-    size_t best_psz = 0, best_uncomp = 0;
-    uint32_t best_sm = 0;
-    uint32_t *w = (uint32_t *)fatCubin;
-    if (w && w[0] == 0x466243b1U) {
-        const uint8_t *fb = *(const uint8_t **)(w + 2);
-        uint32_t magic = *(const uint32_t *)fb;
-        if (magic == 0xba55ed50U) {
-            uint16_t hsz = *(const uint16_t *)(fb + 6);
-            uint64_t fsz = *(const uint64_t *)(fb + 8);
-            const uint8_t *cur = fb + hsz;
-            const uint8_t *end = cur + fsz;
-            while (cur + 64 <= end) {
-                uint16_t kind = *(const uint16_t *)cur;
-                uint32_t ehsz = *(const uint32_t *)(cur + 4);
-                uint64_t psz = *(const uint64_t *)(cur + 8);
-                if (ehsz == 0) break;
-                if (kind == 2 && cur + ehsz + psz <= end && psz >= 64) {
-                    uint32_t arch = *(const uint32_t *)(cur + 28);
-                    uint64_t uncomp = *(const uint64_t *)(cur + 56);
-                    if (arch <= 86U && arch >= best_sm) {
-                        best_sm = arch;
-                        best_entry = cur;
-                        best_ehsz = ehsz;
-                        best_psz = (size_t)psz;
-                        best_uncomp = (size_t)uncomp;
-                    }
-                }
-                cur += ehsz + psz;
-            }
-        }
-    }
     const uint8_t *best_cubin = NULL;
     size_t best_len = 0;
-    if (best_entry) {
-        const uint8_t *payload = best_entry + best_ehsz;
-        if (best_uncomp > 0 && memcmp(payload, "\x7f""ELF", 4) != 0) {
-            uint8_t *dec = (uint8_t *)malloc(best_uncomp);
-            if (dec && gcl_lz4_decompress(payload, best_psz, dec, best_uncomp) == 0 &&
-                memcmp(dec, "\x7f""ELF", 4) == 0) {
-                best_cubin = dec;
-                best_len = best_uncomp;
-            } else {
-                free(dec);
+    uint64_t fb_addr = 0;
+    if (fatCubin && gcl_cuda_rs_fatbin_wrapper_target((const uint8_t *)fatCubin, 16U, &fb_addr) && fb_addr) {
+        const uint8_t *fb = (const uint8_t *)(uintptr_t)fb_addr;
+        uint16_t hsz = (*(const uint32_t *)fb == 0xba55ed50U) ? *(const uint16_t *)(fb + 6) : 0U;
+        uint64_t fsz = (hsz >= 16U) ? *(const uint64_t *)(fb + 8) : 0ULL;
+        size_t span = (hsz >= 16U && fsz <= (size_t)-1 - hsz) ? ((size_t)hsz + (size_t)fsz) : 0U;
+        gcl_rs_fatbin_hdr hdr = {0};
+        gcl_rs_fatbin_rec r = {0};
+        if (span >= 16U && gcl_cuda_rs_fatbin_parse_header(fb, span, &hdr) &&
+            gcl_cuda_rs_fatbin_select_cubin(fb, span, 120U, &r)) {
+            const uint8_t *payload = fb + (size_t)r.payload_offset;
+            size_t psz = (size_t)r.payload_size;
+            size_t uncomp = (size_t)r.uncompressed_size;
+            if (r.has_elf_magic) {
+                best_cubin = payload;
+                best_len = psz;
+            } else if (r.compression == 1U && uncomp > 0) {
+                uint8_t *dec = (uint8_t *)malloc(uncomp);
+                if (dec && gcl_lz4_decompress(payload, psz, dec, uncomp) == 0 &&
+                    uncomp >= 4 && memcmp(dec, "\x7f""ELF", 4) == 0) {
+                    best_cubin = dec;
+                    best_len = uncomp;
+                } else {
+                    free(dec);
+                }
             }
-        } else if (memcmp(payload, "\x7f""ELF", 4) == 0) {
-            best_cubin = payload;
-            best_len = best_psz;
         }
     }
     if (best_cubin && g_nfatbins < 128) {

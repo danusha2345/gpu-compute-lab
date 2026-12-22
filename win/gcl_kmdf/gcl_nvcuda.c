@@ -302,6 +302,7 @@ static LARGE_INTEGER g_qpc_freq = { 0 };
 /* ===== W32 Default Toggle & Opt-in Microsecond QPC Profiler ===== */
 extern int32_t gcl_cuda_rs_qmd_apply_prefetch(uint32_t *qmd, size_t qmd_words, uint64_t code_va, uint32_t code_bytes);
 extern uint32_t gcl_cuda_rs_qmd_smem_cfg_for_bytes(uint32_t bytes);
+extern uint32_t gcl_cuda_rs_qmd_sass_version_for_boot0(uint32_t boot0);
 extern uint32_t gcl_cuda_rs_qmd_calc_smem_target_cfg(uint32_t boot0, uint32_t smem_aligned, uint32_t regs, uint32_t bx, uint32_t by, uint32_t bz, uint32_t carve_hint);
 extern uint32_t gcl_cuda_rs_qmd_pack_launch_regs(uint32_t regs, uint32_t barriers, int32_t smem_carveout, uint32_t max_smem, uint32_t smem_bytes);
 extern int32_t gcl_cuda_rs_lz4_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_len);
@@ -352,6 +353,23 @@ extern int32_t gcl_cuda_rs_um_qmd_build_node(uint32_t *qmd, size_t qmd_words, co
 extern void gcl_cuda_rs_bloom_add(uint64_t *bloom, uint64_t h);
 extern int32_t gcl_cuda_rs_bloom_may_have(const uint64_t *bloom, uint64_t h);
 extern size_t gcl_cuda_rs_peer_chunk(size_t remaining, size_t stride, int32_t pinned, size_t max_chunk);
+typedef struct { int32_t cc_major, cc_minor, max_threads_per_sm, max_smem_per_sm, max_smem_optin, max_blocks_per_sm; } gcl_rs_arch_profile;
+typedef struct { int32_t clk_khz, mclk_khz, sm_count, bus_width, l2_bytes, max_threads_per_sm, max_smem_per_sm, max_smem_optin, max_blocks_per_sm, cc_major, cc_minor; uint32_t bdf; } gcl_rs_dev_attr_info;
+typedef struct { uint32_t action, prog_id, grid_x, block_x, param_bytes, pad; uint8_t params[32]; } gcl_rs_fuse_plan;
+extern int32_t gcl_cuda_rs_arch_profile_for_boot0(uint32_t boot0, gcl_rs_arch_profile *out_prof);
+extern int32_t gcl_cuda_rs_format_gpu_name(uint16_t vid, uint16_t did, uint8_t *out_buf, size_t out_cap, int32_t *out_clk_khz, int32_t *out_mclk_khz);
+extern int32_t gcl_cuda_rs_format_pci_bus_id(uint32_t bdf, uint8_t *out_buf, size_t out_cap);
+extern int32_t gcl_cuda_rs_device_get_attribute(const gcl_rs_dev_attr_info *info, int32_t attrib);
+extern void gcl_cuda_rs_tex_map_format(uint32_t fmt, uint32_t ch, int32_t norm_float, uint32_t *out_comp, uint32_t *out_dt, uint32_t *out_ebytes);
+extern int32_t gcl_cuda_rs_tex_encode_tsc(uint32_t addr_u, uint32_t addr_v, uint32_t addr_p, uint32_t filter_mode, int32_t norm_coords, uint32_t *out_tsc8);
+extern int32_t gcl_cuda_rs_tex_encode_tic_linear(uint64_t dev_ptr, uint32_t fmt, uint32_t ch, uint64_t size_bytes, int32_t norm_float, uint32_t *out_tic8);
+extern int32_t gcl_cuda_rs_tex_encode_tic_array(uint64_t dptr, uint64_t w, uint64_t h, uint64_t d, uint32_t fmt, uint32_t ch, int32_t norm_float, int32_t norm_coords, int32_t is_surface, uint32_t *out_tic8);
+extern int32_t gcl_cuda_rs_tex_encode_tic_pitch2d(uint64_t dev_ptr, uint32_t fmt, uint32_t ch, uint64_t width, uint64_t height, uint64_t pitch, int32_t norm_float, int32_t norm_coords, uint32_t *out_tic8);
+extern uint64_t gcl_cuda_rs_tex_pack_handle(uint32_t tic_idx, uint32_t tsc_idx);
+extern size_t gcl_cuda_rs_pb_emit_um_batch(uint32_t *out, size_t out_cap, int32_t need_prev_wait, uint64_t va_sem, uint32_t prev_tag, int32_t need_ce2_wait, uint64_t va_ce2_sem, uint32_t ce2_pend, int32_t need_state, uint32_t compute_class, uint64_t lmem_va, uint64_t lmem_tpc, int32_t has_tex, uint64_t va_tsc, uint64_t va_tic, uint64_t va_qmd_head);
+extern int32_t gcl_cuda_rs_fuse_d2d_1d(uint64_t src_va, uint64_t dst_va, uint64_t len, gcl_rs_fuse_plan *out_plan);
+extern int32_t gcl_cuda_rs_fuse_d2d_2d(uint64_t src_va, uint64_t dst_va, uint32_t sp, uint32_t dp, uint32_t w, uint32_t h, gcl_rs_fuse_plan *out_plan);
+extern int32_t gcl_cuda_rs_fuse_zero_memset(uint64_t zero_src_va, uint64_t dst_va, uint64_t len_bytes, uint64_t max_zero_bytes, gcl_rs_fuse_plan *out_plan);
 static int g_w32_enabled = -1;
 static inline int gcl_w32_on(void) {
     if (g_w32_enabled < 0) {
@@ -829,7 +847,7 @@ static CUresult flush_dev_batch_impl(int dev) {
                         spec.data_dirty = data_dirty ? 1U : 0U;
                         spec.is_first = (s == 0U) ? 1U : 0U;
                         spec.is_last = (s + 1U == n) ? 1U : 0U;
-                        spec.sass_ver = 0x86U;
+                        spec.sass_ver = gcl_cuda_rs_qmd_sass_version_for_boot0(dc->boot0);
                         spec.cb0_va = va_cb;
                         spec.next_qmd_va = (s + 1U < n) ? (0x8040400000ULL + (144ULL + (uint64_t)(slot + 1U)) * 4096ULL) : 0ULL;
                         spec.sem_va = va_sem;
@@ -848,68 +866,21 @@ static CUresult flush_dev_batch_impl(int dev) {
 
                     uint64_t va_qmd_head = 0x8040400000ULL + (144ULL + (uint64_t)slot_base) * 4096ULL;
                     uint32_t *push = (uint32_t *)((uint8_t *)(uintptr_t)dc->um.push_va + (size_t)bank * 4096U);
-                    uint32_t nw = 0U;
-                    if (um_state[31] == 0U && prev_tag != 0U && tag != 1U && (int32_t)(*sem - prev_tag) < 0) {
-                        push[nw++] = (1U << 29) | (5U << 16) | (0U << 13) | (0x5cU >> 2);
-                        push[nw++] = (uint32_t)va_sem;
-                        push[nw++] = (uint32_t)(va_sem >> 32) & 0xFFU;
-                        push[nw++] = prev_tag;
-                        push[nw++] = 0U;
-                        push[nw++] = 0x00000003U; /* ACQ_CIRC_GEQ (same-channel va_sem, no TSG yield) */
-                    }
+                    int32_t need_prev_wait = (um_state[31] == 0U && prev_tag != 0U && tag != 1U && (int32_t)(*sem - prev_tag) < 0) ? 1 : 0;
+                    int32_t need_ce2_wait = 0;
                     if (ce2_need) {
                         volatile uint32_t *ce2_sem = (volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x380);
-                        if ((int32_t)(*ce2_sem - ce2_pend) < 0) {
-                            uint64_t va_ce2_sem = va_sem + 0x380ULL;
-                            push[nw++] = (1U << 29) | (5U << 16) | (0U << 13) | (0x5cU >> 2);
-                            push[nw++] = (uint32_t)va_ce2_sem;
-                            push[nw++] = (uint32_t)(va_ce2_sem >> 32) & 0xFFU;
-                            push[nw++] = ce2_pend;
-                            push[nw++] = 0U;
-                            push[nw++] = 0x00001003U;
-                        }
+                        if ((int32_t)(*ce2_sem - ce2_pend) < 0) need_ce2_wait = 1;
                         if (!ce2_synced || (int32_t)(ce2_pend - ce2_synced) > 0) um_state[18] = ce2_pend;
                     }
-                    if (um_state[30] == 0U) {
-                        push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x000U >> 2);
-                        push[nw++] = um_state[20] ? um_state[20] : 0xc7c0U;
-                        push[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x2a0U >> 2);
-                        push[nw++] = 0U;
-                        push[nw++] = 0xfe000000U;
-                        push[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x7b0U >> 2);
-                        push[nw++] = 0U;
-                        push[nw++] = 0xff000000U;
-                        if (lmem_va != 0ULL) {
-                            push[nw++] = (1U << 29) | (2U << 16) | (1U << 13) | (0x790U >> 2);
-                            push[nw++] = (uint32_t)(lmem_va >> 32) & 0x1ffffU;
-                            push[nw++] = (uint32_t)lmem_va;
-                            push[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x2e4U >> 2);
-                            push[nw++] = (uint32_t)(lmem_tpc >> 32) & 0xffU;
-                            push[nw++] = (uint32_t)lmem_tpc;
-                            push[nw++] = 0xffU;
-                        }
-                        if (um_state[24] & 1U) {
-                            const uint64_t va_tsc = 0xBF80448000ULL;
-                            const uint64_t va_tic = 0xBF80440000ULL;
-                            push[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x155cU >> 2);
-                            push[nw++] = (uint32_t)(va_tsc >> 32);
-                            push[nw++] = (uint32_t)va_tsc;
-                            push[nw++] = 255U;
-                            push[nw++] = (1U << 29) | (3U << 16) | (1U << 13) | (0x1574U >> 2);
-                            push[nw++] = (uint32_t)(va_tic >> 32);
-                            push[nw++] = (uint32_t)va_tic;
-                            push[nw++] = 1023U;
-                            push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x0244U >> 2);
-                            push[nw++] = 0U;
-                            push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x1424U >> 2);
-                            push[nw++] = 0U;
-                        }
-                        um_state[30] = 1U;
-                    }
-                    push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2b4U >> 2);
-                    push[nw++] = (uint32_t)(va_qmd_head >> 8);
-                    push[nw++] = (1U << 29) | (1U << 16) | (1U << 13) | (0x2c0U >> 2);
-                    push[nw++] = 3U;
+                    int32_t need_state = (um_state[30] == 0U) ? 1 : 0;
+                    uint32_t nw = (uint32_t)gcl_cuda_rs_pb_emit_um_batch(
+                        push, 1024U, need_prev_wait, va_sem, prev_tag,
+                        need_ce2_wait, va_sem + 0x380ULL, ce2_pend,
+                        need_state, um_state[20], lmem_va, lmem_tpc,
+                        (um_state[24] & 1U) ? 1 : 0, 0xBF80448000ULL, 0xBF80440000ULL,
+                        va_qmd_head);
+                    if (need_state) um_state[30] = 1U;
 
                     uint64_t va_push = 0x8040400000ULL + (208ULL + (uint64_t)bank) * 4096ULL;
                     ring[next_put] = gcl_cuda_rs_pb_gpfifo_entry(va_push, nw);
@@ -1641,61 +1612,15 @@ DLLEXPORT CUresult cuInit(unsigned int Flags) {
                 uint16_t vid = (uint16_t)(dc->pci_id & 0xFFFFU);
                 uint16_t did = (uint16_t)((dc->pci_id >> 16) & 0xFFFFU);
                 /* Compute capability & SM microarchitecture limits from PMC_BOOT_0 */
-                if (chip == 0x170U) {
-                    dc->cc_major = 8; dc->cc_minor = 0;
-                    dc->max_threads_per_sm = 2048; dc->max_smem_per_sm = 167936; dc->max_smem_optin = 166912; dc->max_blocks_per_sm = 32;
-                } else if (chip >= 0x172U && chip <= 0x177U) {
-                    dc->cc_major = 8; dc->cc_minor = 6;
-                    dc->max_threads_per_sm = 1536; dc->max_smem_per_sm = 102400; dc->max_smem_optin = 101376; dc->max_blocks_per_sm = 16;
-                } else if (chip >= 0x192U && chip <= 0x197U) {
-                    dc->cc_major = 8; dc->cc_minor = 9;
-                    dc->max_threads_per_sm = 1536; dc->max_smem_per_sm = 102400; dc->max_smem_optin = 101376; dc->max_blocks_per_sm = 24;
-                } else if (chip >= 0x180U && chip <= 0x18FU) {
-                    dc->cc_major = 9; dc->cc_minor = 0;
-                    dc->max_threads_per_sm = 2048; dc->max_smem_per_sm = 233472; dc->max_smem_optin = 232448; dc->max_blocks_per_sm = 32;
-                } else if (chip >= 0x1B0U && chip <= 0x1BFU) {
-                    dc->cc_major = 12; dc->cc_minor = 0;
-                    dc->max_threads_per_sm = 1536; dc->max_smem_per_sm = 102400; dc->max_smem_optin = 101376; dc->max_blocks_per_sm = 24;
-                } else if (chip >= 0x160U && chip <= 0x16FU) {
-                    dc->cc_major = 7; dc->cc_minor = 5;
-                    dc->max_threads_per_sm = 1024; dc->max_smem_per_sm = 65536; dc->max_smem_optin = 65536; dc->max_blocks_per_sm = 16;
-                } else {
-                    dc->cc_major = 8; dc->cc_minor = 6;
-                    dc->max_threads_per_sm = 1536; dc->max_smem_per_sm = 102400; dc->max_smem_optin = 101376; dc->max_blocks_per_sm = 16;
-                }
-                /* PCI Vendor/Device table (universal fallback for any unseen GPU) */
-                const char *model = NULL;
+                gcl_rs_arch_profile ap = {0};
+                gcl_cuda_rs_arch_profile_for_boot0(dc->boot0, &ap);
+                dc->cc_major = ap.cc_major; dc->cc_minor = ap.cc_minor;
+                dc->max_threads_per_sm = ap.max_threads_per_sm;
+                dc->max_smem_per_sm = ap.max_smem_per_sm;
+                dc->max_smem_optin = ap.max_smem_optin;
+                dc->max_blocks_per_sm = ap.max_blocks_per_sm;
                 int def_clk = 1700000, def_mclk = 9500000;
-                if (vid == 0x10DEU) {
-                    switch (did) {
-                        case 0x2204: model = "NVIDIA GeForce RTX 3090"; def_clk = 1695000; def_mclk = 9751000; break;
-                        case 0x2203: model = "NVIDIA GeForce RTX 3090 Ti"; def_clk = 1860000; def_mclk = 10501000; break;
-                        case 0x2208: model = "NVIDIA GeForce RTX 3080 Ti"; def_clk = 1665000; def_mclk = 9501000; break;
-                        case 0x2206: case 0x2216: model = "NVIDIA GeForce RTX 3080"; def_clk = 1710000; def_mclk = 9501000; break;
-                        case 0x220A: model = "NVIDIA GeForce RTX 3080 12GB"; def_clk = 1710000; def_mclk = 9501000; break;
-                        case 0x2482: model = "NVIDIA GeForce RTX 3070 Ti"; def_clk = 1770000; def_mclk = 9501000; break;
-                        case 0x2484: case 0x2488: model = "NVIDIA GeForce RTX 3070"; def_clk = 1725000; def_mclk = 7000000; break;
-                        case 0x2486: case 0x2489: model = "NVIDIA GeForce RTX 3060 Ti"; def_clk = 1665000; def_mclk = 7000000; break;
-                        case 0x2503: case 0x2504: model = "NVIDIA GeForce RTX 3060"; def_clk = 1777000; def_mclk = 7500000; break;
-                        case 0x2230: model = "NVIDIA RTX A6000"; def_clk = 1800000; def_mclk = 8000000; break;
-                        case 0x2231: model = "NVIDIA RTX A5000"; def_clk = 1695000; def_mclk = 8000000; break;
-                        case 0x2235: model = "NVIDIA A40"; def_clk = 1740000; def_mclk = 7250000; break;
-                        case 0x20B0: case 0x20B2: model = "NVIDIA A100"; def_clk = 1410000; def_mclk = 1593000; break;
-                        case 0x2684: model = "NVIDIA GeForce RTX 4090"; def_clk = 2520000; def_mclk = 10501000; break;
-                        case 0x2704: model = "NVIDIA GeForce RTX 4080"; def_clk = 2505000; def_mclk = 11200000; break;
-                        case 0x2702: model = "NVIDIA GeForce RTX 4080 SUPER"; def_clk = 2550000; def_mclk = 11500000; break;
-                        case 0x2782: model = "NVIDIA GeForce RTX 4070 Ti"; def_clk = 2610000; def_mclk = 10501000; break;
-                        case 0x2786: model = "NVIDIA GeForce RTX 4070"; def_clk = 2475000; def_mclk = 10501000; break;
-                        case 0x2B85: model = "NVIDIA GeForce RTX 5090"; def_clk = 2407000; def_mclk = 14000000; break;
-                        case 0x2C02: model = "NVIDIA GeForce RTX 5080"; def_clk = 2617000; def_mclk = 15000000; break;
-                        case 0x1E04: case 0x1E07: model = "NVIDIA GeForce RTX 2080 Ti"; def_clk = 1545000; def_mclk = 7000000; break;
-                        default: break;
-                    }
-                }
-                if (model) snprintf(dc->dev_name, sizeof(dc->dev_name), "%s", model);
-                else if (vid == 0x1002U) snprintf(dc->dev_name, sizeof(dc->dev_name), "AMD GPU (PCI %04X:%04X)", vid, did);
-                else if (vid == 0x8086U) snprintf(dc->dev_name, sizeof(dc->dev_name), "Intel GPU (PCI %04X:%04X)", vid, did);
-                else snprintf(dc->dev_name, sizeof(dc->dev_name), "NVIDIA GPU (PCI %04X:%04X)", vid, did);
+                gcl_cuda_rs_format_gpu_name(vid, did, (uint8_t *)dc->dev_name, sizeof(dc->dev_name), &def_clk, &def_mclk);
                 dc->clk_khz = def_clk;
                 dc->mclk_khz = def_mclk;
                 if (dc->sm_count <= 0) dc->sm_count = 68;
@@ -1770,86 +1695,19 @@ DLLEXPORT CUresult cuDeviceComputeCapability(int *major, int *minor, CUdevice de
 DLLEXPORT CUresult cuDeviceGetAttribute(int *pi, int attrib, CUdevice dev) {
     if (!pi || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
     ALOG("[after] cuDeviceGetAttribute(dev=%d, attr=%d)\n", dev, attrib);
-    switch (attrib) {
-        case 1:  *pi = 1024; break;   /* MAX_THREADS_PER_BLOCK */
-        case 2:  *pi = 1024; break;   /* MAX_BLOCK_DIM_X */
-        case 3:  *pi = 1024; break;   /* MAX_BLOCK_DIM_Y */
-        case 4:  *pi = 64; break;     /* MAX_BLOCK_DIM_Z */
-        case 5:  *pi = 0x7fffffff; break;
-        case 6:  *pi = 65535; break;
-        case 7:  *pi = 65535; break;
-        case 8:  *pi = 49152; break;  /* MAX_SHARED_MEMORY_PER_BLOCK */
-        case 9:  *pi = 65536; break;  /* TOTAL_CONSTANT_MEMORY */
-        case 10: *pi = 32; break;     /* WARP_SIZE */
-        case 11: *pi = 2147483647; break; /* MAX_PITCH */
-        case 12: *pi = 65536; break;  /* MAX_REGISTERS_PER_BLOCK */
-        case 13: *pi = g_devs[dev].clk_khz; break; /* CLOCK_RATE */
-        case 14: *pi = 512; break;    /* TEXTURE_ALIGNMENT */
-        case 16: *pi = g_devs[dev].sm_count; break; /* MULTIPROCESSOR_COUNT */
-        case 17: *pi = 0; break;      /* KERNEL_EXEC_TIMEOUT */
-        case 18: *pi = 0; break;      /* INTEGRATED */
-        case 19: *pi = 1; break;      /* CAN_MAP_HOST_MEMORY */
-        case 20: *pi = 0; break;      /* COMPUTE_MODE = DEFAULT */
-        case 15: *pi = 1; break;      /* GPU_OVERLAP (legacy) */
-        case 30: *pi = 512; break;    /* SURFACE_ALIGNMENT */
-        case 31: *pi = 1; break;      /* CONCURRENT_KERNELS */
-        case 32: *pi = 0; break;      /* ECC_ENABLED */
-        case 33: *pi = (int)((g_devs[dev].bdf >> 8) & 0xff); break; /* PCI_BUS_ID */
-        case 34: *pi = (int)((g_devs[dev].bdf >> 3) & 0x1f); break; /* PCI_DEVICE_ID */
-        case 35: *pi = 0; break;      /* TCC_DRIVER */
-        case 36: *pi = g_devs[dev].mclk_khz; break;/* MEMORY_CLOCK_RATE */
-        case 37: *pi = g_devs[dev].bus_width; break;/* GLOBAL_MEMORY_BUS_WIDTH */
-        case 38: *pi = g_devs[dev].l2_bytes; break;/* L2_CACHE_SIZE */
-        case 39: *pi = g_devs[dev].max_threads_per_sm; break; /* MAX_THREADS_PER_MULTIPROCESSOR */
-        case 40: *pi = 2; break;      /* ASYNC_ENGINE_COUNT */
-        case 41: *pi = 1; break;      /* UNIFIED_ADDRESSING */
-        case 43: *pi = 0; break;      /* MULTI_GPU_BOARD */
-        case 47: *pi = 0; break;      /* MULTI_GPU_BOARD_GROUP_ID */
-        case 50: *pi = 0; break;      /* PCI_DOMAIN_ID */
-        case 75: *pi = g_devs[dev].cc_major; break; /* COMPUTE_CAPABILITY_MAJOR */
-        case 76: *pi = g_devs[dev].cc_minor; break; /* COMPUTE_CAPABILITY_MINOR */
-        case 78: *pi = 1; break;      /* STREAM_PRIORITIES_SUPPORTED */
-        case 81: *pi = g_devs[dev].max_smem_per_sm; break; /* MAX_SHARED_MEMORY_PER_MULTIPROCESSOR */
-        case 82: *pi = 65536; break;  /* MAX_REGISTERS_PER_MULTIPROCESSOR */
-        case 83: *pi = 1; break;      /* MANAGED_MEMORY */
-        case 84: *pi = 1; break;      /* COMPUTE_PREEMPTION_SUPPORTED */
-        case 86: *pi = 0; break;      /* HOST_NATIVE_ATOMIC_SUPPORTED */
-        case 88: *pi = 0; break;      /* PAGEABLE_MEMORY_ACCESS */
-        case 89: *pi = 1; break;      /* CONCURRENT_MANAGED_ACCESS */
-        case 91: *pi = 1; break;      /* CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM */
-        case 92: *pi = 1; break;      /* CAN_USE_STREAM_MEM_OPS_V1 */
-        case 93: *pi = 1; break;      /* CAN_USE_64_BIT_STREAM_MEM_OPS_V1 */
-        case 94: *pi = 1; break;      /* CAN_USE_STREAM_WAIT_VALUE_NOR_V1 */
-        case 95: *pi = 1; break;      /* COOPERATIVE_LAUNCH */
-        case 96: *pi = 1; break;      /* COOPERATIVE_MULTI_DEVICE_LAUNCH */
-        case 97: *pi = g_devs[dev].max_smem_optin; break; /* MAX_SHARED_MEMORY_PER_BLOCK_OPTIN */
-        case 98: *pi = 0; break;      /* CAN_FLUSH_REMOTE_WRITES */
-        case 99: *pi = 1; break;      /* HOST_REGISTER_SUPPORTED */
-        case 100: *pi = 0; break;     /* PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES */
-        case 101: *pi = 0; break;     /* DIRECT_MANAGED_MEM_ACCESS_FROM_HOST */
-        case 102: *pi = 1; break;     /* VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED */
-        case 106: *pi = g_devs[dev].max_blocks_per_sm; break; /* MAX_BLOCKS_PER_MULTIPROCESSOR */
-        case 108: *pi = g_devs[dev].l2_bytes / 2; break;  /* MAX_PERSISTING_L2_CACHE_SIZE */
-        case 109: *pi = 134217728; break;/* MAX_ACCESS_POLICY_WINDOW_SIZE */
-        case 111: *pi = 1024; break;     /* RESERVED_SHARED_MEMORY_PER_BLOCK */
-        case 113: *pi = 1; break;        /* READ_ONLY_HOST_REGISTER_SUPPORTED */
-        case 115: *pi = 1; break;        /* MEMORY_POOLS_SUPPORTED */
-        case 122: *pi = 1; break;        /* CAN_USE_64_BIT_STREAM_MEM_OPS */
-        case 123: *pi = 1; break;        /* CAN_USE_STREAM_WAIT_VALUE_NOR */
-        case 125: *pi = 0; break;        /* IPC_EVENT_SUPPORTED */
-        case 129: *pi = 1; break;        /* UNIFIED_FUNCTION_POINTERS */
-        case 141: *pi = 0; break;        /* HOST_NUMA_VMM_SUPPORTED */
-        case 145: *pi = 0; break;        /* HOST_VMM_SUPPORTED */
-        case 150: *pi = 0; break;        /* MAX_OVERSIZED_SHARED_MEMORY_PER_BLOCK */
-        default: *pi = 0; break;
-    }
+    const gcl_drv_dev *d = &g_devs[dev];
+    gcl_rs_dev_attr_info info = {
+        d->clk_khz, d->mclk_khz, d->sm_count, d->bus_width, d->l2_bytes,
+        d->max_threads_per_sm, d->max_smem_per_sm, d->max_smem_optin, d->max_blocks_per_sm,
+        d->cc_major, d->cc_minor, (uint32_t)d->bdf
+    };
+    *pi = gcl_cuda_rs_device_get_attribute(&info, attrib);
     ALOG("[after] attr(%d) -> %d\n", attrib, *pi);
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuDeviceGetPCIBusId(char *pciBusId, int len, CUdevice dev) {
     if (!pciBusId || len <= 0 || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
-    uint32_t bdf = (uint32_t)g_devs[dev].bdf;
-    snprintf(pciBusId, (size_t)len, "0000:%02X:%02X.%X", (bdf >> 8) & 0xff, (bdf >> 3) & 0x1f, bdf & 7);
+    gcl_cuda_rs_format_pci_bus_id((uint32_t)g_devs[dev].bdf, (uint8_t *)pciBusId, (size_t)len);
     NLOG("[nvcuda] cuDeviceGetPCIBusId(%d) -> '%s'\n", dev, pciBusId);
     return CUDA_SUCCESS;
 }
@@ -7001,76 +6859,47 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
         gcl_graph_fuse_read(ex);
         /* Fuse 16-byte-aligned same-device D2D aux nodes directly into the VRAM graph! */
         for (uint32_t i = 0; i < ex->count; i++) {
-            if (ex->aux[i].kind == 1 && ex->aux[i].len >= 16 &&
-                (ex->aux[i].len & 15) == 0 && (ex->aux[i].src & 15) == 0 && (ex->aux[i].dst & 15) == 0) {
-                uint64_t sVa = ex->aux[i].src, dVa = ex->aux[i].dst;
-                uint64_t n = (uint64_t)ex->aux[i].len;
-                uint64_t nVec = n / 16ULL;
+            if (ex->aux[i].kind == 1) {
                 uint64_t so = 0, doff = 0;
-                gcl_drv_buf *bs = find_buf_dev(sVa, ex->dev, &so);
-                gcl_drv_buf *bd = find_buf_dev(dVa, ex->dev, &doff);
-                int same_dev = (bs && bd && bs->dev == ex->dev && bd->dev == ex->dev);
-                int no_ovf = (sVa <= UINT64_MAX - n && dVa <= UINT64_MAX - n);
-                int overlap = (!no_ovf) || (dVa != sVa && dVa < sVa + n && sVa < dVa + n);
-                if (same_dev && nVec <= 0xFFFFFFFFULL && !overlap) {
-                    if (dVa == sVa) {
-                        ex->aux[i].orig_kind = 1;
-                        ex->aux[i].kind = 6; /* Safe no-op self-copy */
+                gcl_drv_buf *bs = find_buf_dev(ex->aux[i].src, ex->dev, &so);
+                gcl_drv_buf *bd = find_buf_dev(ex->aux[i].dst, ex->dev, &doff);
+                gcl_rs_fuse_plan fp;
+                if (bs && bd && bs->dev == ex->dev && bd->dev == ex->dev &&
+                    gcl_cuda_rs_fuse_d2d_1d(ex->aux[i].src, ex->aux[i].dst, (uint64_t)ex->aux[i].len, &fp)) {
+                    ex->aux[i].orig_kind = 1;
+                    if (fp.action == 1U) {
+                        ex->aux[i].kind = 6;
                     } else {
                         GCL6_LAUNCH_EX *nx = &ex->nodes[i];
-                        uint32_t blocks = (uint32_t)((nVec + 255ULL) / 256ULL);
-                        uint32_t n32 = (uint32_t)nVec;
-                        if (blocks > 4096U) blocks = 4096U;
-                        if (blocks == 0U) blocks = 1U;
                         memset(nx, 0, sizeof(*nx));
                         nx->magic = GCL6_MAGIC;
-                        nx->grid[0] = blocks; nx->grid[1] = 1U; nx->grid[2] = 1U;
-                        nx->block[0] = 256U; nx->block[1] = 1U; nx->block[2] = 1U;
-                        nx->prog_id = 0xFFFFU;
-                        nx->param_bytes = 20U;
-                        memcpy(nx->params + 0, &sVa, 8);
-                        memcpy(nx->params + 8, &dVa, 8);
-                        memcpy(nx->params + 16, &n32, 4);
-                        ex->aux[i].orig_kind = 1;
+                        nx->grid[0] = fp.grid_x; nx->grid[1] = 1U; nx->grid[2] = 1U;
+                        nx->block[0] = fp.block_x; nx->block[1] = 1U; nx->block[2] = 1U;
+                        nx->prog_id = fp.prog_id;
+                        nx->param_bytes = fp.param_bytes;
+                        memcpy(nx->params, fp.params, fp.param_bytes);
                         ex->aux[i].kind = 0;
                     }
                 }
-            } else if (ex->aux[i].kind == 14 && ex->aux[i].uc == 0x22 && ex->aux[i].w && ex->aux[i].h) {
-                uint64_t sVa = ex->aux[i].src, dVa = ex->aux[i].dst;
-                uint32_t sp = ex->aux[i].sp, dp = ex->aux[i].dp, w = ex->aux[i].w, h = ex->aux[i].h;
+            } else if (ex->aux[i].kind == 14 && ex->aux[i].uc == 0x22) {
                 uint64_t so = 0, doff = 0;
-                gcl_drv_buf *bs = find_buf_dev(sVa, ex->dev, &so);
-                gcl_drv_buf *bd = find_buf_dev(dVa, ex->dev, &doff);
-                int same_dev = (bs && bd && bs->dev == ex->dev && bd->dev == ex->dev);
-                uint64_t s_span = (uint64_t)(h - 1U) * sp + w;
-                uint64_t d_span = (uint64_t)(h - 1U) * dp + w;
-                int no_ovf = (sVa <= UINT64_MAX - s_span && dVa <= UINT64_MAX - d_span);
-                int safe_non_overlap = no_ovf && (dVa + d_span <= sVa || sVa + s_span <= dVa || (dVa == sVa && dp == sp));
-                if (same_dev && w <= sp && w <= dp && safe_non_overlap) {
-                    if (dVa == sVa && dp == sp) {
-                        ex->aux[i].orig_kind = 14;
-                        ex->aux[i].kind = 6; /* Safe no-op self-copy */
+                gcl_drv_buf *bs = find_buf_dev(ex->aux[i].src, ex->dev, &so);
+                gcl_drv_buf *bd = find_buf_dev(ex->aux[i].dst, ex->dev, &doff);
+                gcl_rs_fuse_plan fp;
+                if (bs && bd && bs->dev == ex->dev && bd->dev == ex->dev &&
+                    gcl_cuda_rs_fuse_d2d_2d(ex->aux[i].src, ex->aux[i].dst, ex->aux[i].sp, ex->aux[i].dp, ex->aux[i].w, ex->aux[i].h, &fp)) {
+                    ex->aux[i].orig_kind = 14;
+                    if (fp.action == 1U) {
+                        ex->aux[i].kind = 6;
                     } else {
                         GCL6_LAUNCH_EX *nx = &ex->nodes[i];
-                        uint64_t bits = sVa | dVa | (uint64_t)sp | (uint64_t)dp | (uint64_t)w;
-                        uint64_t epr = ((bits & 15ULL) == 0ULL) ? (w >> 4) : (((bits & 3ULL) == 0ULL) ? (w >> 2) : w);
-                        uint64_t tot = epr * (uint64_t)h;
-                        uint32_t blocks = (uint32_t)((tot + 255ULL) / 256ULL);
-                        if (blocks > 4096U) blocks = 4096U;
-                        if (!blocks) blocks = 1U;
                         memset(nx, 0, sizeof(*nx));
                         nx->magic = GCL6_MAGIC;
-                        nx->grid[0] = blocks; nx->grid[1] = 1U; nx->grid[2] = 1U;
-                        nx->block[0] = 256U; nx->block[1] = 1U; nx->block[2] = 1U;
-                        nx->prog_id = 0xFFFEU;
-                        nx->param_bytes = 32U;
-                        memcpy(nx->params + 0, &sVa, 8);
-                        memcpy(nx->params + 8, &dVa, 8);
-                        memcpy(nx->params + 16, &sp, 4);
-                        memcpy(nx->params + 20, &dp, 4);
-                        memcpy(nx->params + 24, &w, 4);
-                        memcpy(nx->params + 28, &h, 4);
-                        ex->aux[i].orig_kind = 14;
+                        nx->grid[0] = fp.grid_x; nx->grid[1] = 1U; nx->grid[2] = 1U;
+                        nx->block[0] = fp.block_x; nx->block[1] = 1U; nx->block[2] = 1U;
+                        nx->prog_id = fp.prog_id;
+                        nx->param_bytes = fp.param_bytes;
+                        memcpy(nx->params, fp.params, fp.param_bytes);
                         ex->aux[i].kind = 0;
                     }
                 }
@@ -7088,22 +6917,17 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
                             uint64_t sVa = g_devs[ex->dev].h2d_ring_va + 2ULL * GCL_H2D_RING_BANK;
                             uint64_t doff = 0;
                             gcl_drv_buf *bd = find_buf_dev(dVa, ex->dev, &doff);
-                            if (bd && doff < bd->len && n <= bd->len - doff) {
-                                uint64_t nVec = n / 16ULL;
-                                uint32_t blocks = (uint32_t)((nVec + 255ULL) / 256ULL);
-                                uint32_t n32 = (uint32_t)nVec;
-                                if (blocks > 4096U) blocks = 4096U;
-                                if (!blocks) blocks = 1U;
+                            gcl_rs_fuse_plan fp;
+                            if (bd && doff < bd->len && n <= bd->len - doff &&
+                                gcl_cuda_rs_fuse_zero_memset(sVa, dVa, n, GCL_H2D_ZERO_BYTES, &fp) && fp.action == 2U) {
                                 GCL6_LAUNCH_EX *nx = &ex->nodes[i];
                                 memset(nx, 0, sizeof(*nx));
                                 nx->magic = GCL6_MAGIC;
-                                nx->grid[0] = blocks; nx->grid[1] = 1U; nx->grid[2] = 1U;
-                                nx->block[0] = 256U; nx->block[1] = 1U; nx->block[2] = 1U;
-                                nx->prog_id = 0xFFFFU;
-                                nx->param_bytes = 20U;
-                                memcpy(nx->params + 0, &sVa, 8);
-                                memcpy(nx->params + 8, &dVa, 8);
-                                memcpy(nx->params + 16, &n32, 4);
+                                nx->grid[0] = fp.grid_x; nx->grid[1] = 1U; nx->grid[2] = 1U;
+                                nx->block[0] = fp.block_x; nx->block[1] = 1U; nx->block[2] = 1U;
+                                nx->prog_id = fp.prog_id;
+                                nx->param_bytes = fp.param_bytes;
+                                memcpy(nx->params, fp.params, fp.param_bytes);
                                 ex->aux[i].orig_kind = ex->aux[i].kind;
                                 ex->aux[i].kind = 0;
                             }
@@ -10778,53 +10602,7 @@ typedef struct {
 static gcl_hw_tex_slot g_hw_tex_slots[1024];
 
 static void gcl_map_tex_format(uint32_t fmt, uint32_t ch, int norm_float, uint32_t *out_comp, uint32_t *out_dt, uint32_t *out_ebytes) {
-    uint32_t comp = 0x0fU, dt = 7U, eb = 4U;
-    if (ch < 1U) ch = 1U;
-    if (ch > 4U) ch = 4U;
-    switch (fmt) {
-        case 0x20U:
-            dt = 7U;
-            if (ch == 1U) { comp = 0x0fU; eb = 4U; }
-            else if (ch == 2U) { comp = 0x04U; eb = 8U; }
-            else { comp = 0x01U; eb = 16U; }
-            break;
-        case 0x10U:
-            dt = 7U;
-            if (ch == 1U) { comp = 0x1bU; eb = 2U; }
-            else if (ch == 2U) { comp = 0x0cU; eb = 4U; }
-            else { comp = 0x03U; eb = 8U; }
-            break;
-        case 0x03U:
-        case 0x0aU:
-            dt = (fmt == 0x03U) ? 4U : 3U;
-            if (ch == 1U) { comp = 0x0fU; eb = 4U; }
-            else if (ch == 2U) { comp = 0x04U; eb = 8U; }
-            else { comp = 0x01U; eb = 16U; }
-            break;
-        case 0x02U:
-        case 0x09U:
-            dt = norm_float ? ((fmt == 0x02U) ? 2U : 1U) : ((fmt == 0x02U) ? 4U : 3U);
-            if (ch == 1U) { comp = 0x1bU; eb = 2U; }
-            else if (ch == 2U) { comp = 0x0cU; eb = 4U; }
-            else { comp = 0x03U; eb = 8U; }
-            break;
-        case 0x01U:
-        case 0x08U:
-        default:
-            dt = norm_float ? ((fmt == 0x01U) ? 2U : 1U) : ((fmt == 0x01U) ? 4U : 3U);
-            if (ch == 1U) { comp = 0x1dU; eb = 1U; }
-            else if (ch == 2U) { comp = 0x18U; eb = 2U; }
-            else { comp = 0x08U; eb = 4U; }
-            break;
-    }
-    *out_comp = comp; *out_dt = dt; *out_ebytes = eb;
-}
-
-static uint32_t gcl_map_addr_mode(uint32_t m) {
-    if (m == 1U) return 2U;
-    if (m == 2U) return 1U;
-    if (m == 3U) return 3U;
-    return 0U;
+    gcl_cuda_rs_tex_map_format(fmt, ch, norm_float, out_comp, out_dt, out_ebytes);
 }
 
 DLLEXPORT CUresult cuTexObjectCreate(unsigned long long *pTexObject, const void *pResDesc, const void *pTexDesc, const void *pResViewDesc) {
@@ -10865,49 +10643,19 @@ DLLEXPORT CUresult cuTexObjectCreate(unsigned long long *pTexObject, const void 
 
     uint32_t tic[8] = {0};
     uint32_t tsc[8] = {0};
-    tsc[0] = gcl_map_addr_mode(addrU) | (gcl_map_addr_mode(addrV) << 3) | (gcl_map_addr_mode(addrP) << 6);
-    uint32_t fhw = (filterMode == 1U) ? 2U : 1U;
-    tsc[1] = fhw | (fhw << 4) | (1U << 6) | (!normCoords ? (1U << 25) : 0U);
+    gcl_cuda_rs_tex_encode_tsc(addrU, addrV, addrP, filterMode, normCoords, tsc);
 
     if (resType == 2U) {
         uint64_t devPtr = *(const uint64_t *)(rd + 8);
         uint32_t fmt = *(const uint32_t *)(rd + 16);
         uint32_t ch = *(const uint32_t *)(rd + 20);
         size_t szBytes = *(const size_t *)(rd + 24);
-        uint32_t comp = 0, dt = 7, eb = 4;
-        gcl_map_tex_format(fmt, ch, !readAsInt, &comp, &dt, &eb);
-        uint64_t elems = eb ? (szBytes / eb) : 0;
-        uint32_t w_m1 = (elems > 0) ? (uint32_t)(elems - 1ULL) : 0U;
-        uint32_t oneSrc = (dt == 7U || dt == 1U || dt == 2U) ? 7U : 6U;
-        tic[0] = (comp & 0x7FU) | (dt << 7) | (dt << 10) | (dt << 13) | (dt << 16)
-               | (2U << 19)
-               | ((ch >= 2U ? 3U : 0U) << 22)
-               | ((ch >= 3U ? 4U : 0U) << 25)
-               | ((ch >= 4U ? 5U : oneSrc) << 28);
-        tic[1] = (uint32_t)(devPtr & 0xFFFFFFFFULL);
-        tic[2] = (uint32_t)((devPtr >> 32) & 0xFFFFULL);
-        tic[3] = (w_m1 >> 16) & 0xFFFFU;
-        tic[4] = (w_m1 & 0xFFFFU) | (6U << 23);
-        } else if (resType == 0U) { /* CU_RESOURCE_TYPE_ARRAY (2D & 3D) */
+        gcl_cuda_rs_tex_encode_tic_linear(devPtr, fmt, ch, (uint64_t)szBytes, !readAsInt, tic);
+    } else if (resType == 0U) { /* CU_RESOURCE_TYPE_ARRAY (2D & 3D) */
         typedef struct { size_t w, h, d; int fmt; unsigned int chans, flags; CUdeviceptr dptr; } _gcl_arr_view;
         const _gcl_arr_view *arr = *(const _gcl_arr_view *const *)(rd + 8);
         if (arr && arr->dptr) {
-            uint32_t comp = 0, dt = 7, eb = 4;
-            gcl_map_tex_format((uint32_t)arr->fmt, arr->chans, !readAsInt, &comp, &dt, &eb);
-            uint32_t oneSrc = (dt == 7U || dt == 1U || dt == 2U) ? 7U : 6U;
-            size_t width = arr->w ? arr->w : 1, height = arr->h ? arr->h : 1, depth = arr->d ? arr->d : 1;
-            size_t pitch = width * (size_t)eb;
-            tic[0] = (comp & 0x7FU) | (dt << 7) | (dt << 10) | (dt << 13) | (dt << 16)
-                   | (2U << 19)
-                   | ((arr->chans >= 2U ? 3U : 0U) << 22)
-                   | ((arr->chans >= 3U ? 4U : 0U) << 25)
-                   | ((arr->chans >= 4U ? 5U : oneSrc) << 28);
-            tic[1] = (uint32_t)(arr->dptr & 0xFFFFFFE0ULL);
-            tic[2] = (uint32_t)((arr->dptr >> 32) & 0xFFFFULL) | (2U << 21); /* SELECT_PITCH */
-            tic[3] = (uint32_t)((pitch >> 5) & 0xFFFFU);
-            uint32_t texType = (depth > 1) ? 2U /* THREE_D */ : 7U /* TWO_D_NO_MIPMAP */;
-            tic[4] = ((uint32_t)(width - 1) & 0xFFFFU) | (texType << 23) | (7U << 29);
-            tic[5] = ((uint32_t)(height - 1) & 0xFFFFU) | (((uint32_t)(depth - 1) & 0x3FFFU) << 16) | (normCoords ? (1U << 31) : 0U);
+            gcl_cuda_rs_tex_encode_tic_array(arr->dptr, arr->w, arr->h, arr->d, (uint32_t)arr->fmt, arr->chans, !readAsInt, normCoords, 0, tic);
         }
     } else if (resType == 3U) {
         uint64_t devPtr = *(const uint64_t *)(rd + 8);
@@ -10916,19 +10664,7 @@ DLLEXPORT CUresult cuTexObjectCreate(unsigned long long *pTexObject, const void 
         size_t width = *(const size_t *)(rd + 24);
         size_t height = *(const size_t *)(rd + 32);
         size_t pitch = *(const size_t *)(rd + 40);
-        uint32_t comp = 0, dt = 7, eb = 4;
-        gcl_map_tex_format(fmt, ch, !readAsInt, &comp, &dt, &eb);
-        uint32_t oneSrc = (dt == 7U || dt == 1U || dt == 2U) ? 7U : 6U;
-        tic[0] = (comp & 0x7FU) | (dt << 7) | (dt << 10) | (dt << 13) | (dt << 16)
-               | (2U << 19)
-               | ((ch >= 2U ? 3U : 0U) << 22)
-               | ((ch >= 3U ? 4U : 0U) << 25)
-               | ((ch >= 4U ? 5U : oneSrc) << 28);
-        tic[1] = (uint32_t)(devPtr & 0xFFFFFFE0ULL);
-        tic[2] = (uint32_t)((devPtr >> 32) & 0xFFFFULL) | (2U << 21);
-        tic[3] = (uint32_t)((pitch >> 5) & 0xFFFFU);
-        tic[4] = ((uint32_t)(width > 0 ? width - 1 : 0) & 0xFFFFU) | (7U << 23) | (7U << 29);
-        tic[5] = ((uint32_t)(height > 0 ? height - 1 : 0) & 0xFFFFU) | (normCoords ? (1U << 31) : 0U);
+        gcl_cuda_rs_tex_encode_tic_pitch2d(devPtr, fmt, ch, width, height, pitch, !readAsInt, normCoords, tic);
     }
 
     if (d >= 0 && d < g_ndevs && g_devs[d].h != INVALID_HANDLE_VALUE && (resType == 0U || resType == 2U || resType == 3U)) {
@@ -10938,7 +10674,7 @@ DLLEXPORT CUresult cuTexObjectCreate(unsigned long long *pTexObject, const void 
         drv_req(g_devs[d].h, GCL6_OP_TEX_SET, s->tic_idx, s->tsc_idx, blob, 64, NULL, NULL);
     }
 
-    *pTexObject = ((unsigned long long)s->tic_idx & 0xFFFFFULL) | (((unsigned long long)s->tsc_idx & 0xFFFULL) << 20);
+    *pTexObject = gcl_cuda_rs_tex_pack_handle(s->tic_idx, s->tsc_idx);
     return CUDA_SUCCESS;
 }
 typedef struct { uint8_t res_desc[80]; uint32_t gcl_surf_tic_idx; int in_use; } gcl_surf_obj;
@@ -10971,15 +10707,7 @@ DLLEXPORT CUresult cuSurfObjectCreate(unsigned long long *pSurfObject, const voi
             typedef struct { size_t w, h, d; int fmt; unsigned int chans, flags; CUdeviceptr dptr; } _gcl_sarr;
             const _gcl_sarr *arr = *(const _gcl_sarr *const *)(rd + 8);
             if (arr && arr->dptr) {
-                uint32_t comp = 0, dt = 7, eb = 4;
-                gcl_map_tex_format((uint32_t)arr->fmt, arr->chans, 1, &comp, &dt, &eb);
-                size_t pitch = (arr->w ? arr->w : 1) * (size_t)eb;
-                tic[0] = (comp & 0x7FU) | (dt << 7) | (dt << 10) | (dt << 13) | (dt << 16) | (2U << 19) | (3U << 22) | (4U << 25) | (5U << 28);
-                tic[1] = (uint32_t)(arr->dptr & 0xFFFFFFE0ULL);
-                tic[2] = (uint32_t)((arr->dptr >> 32) & 0xFFFFULL) | (2U << 21);
-                tic[3] = (uint32_t)((pitch >> 5) & 0xFFFFU);
-                tic[4] = ((uint32_t)(arr->w > 0 ? arr->w - 1 : 0) & 0xFFFFU) | ((arr->d > 1 ? 2U : 7U) << 23) | (7U << 29);
-                tic[5] = ((uint32_t)(arr->h > 0 ? arr->h - 1 : 0) & 0xFFFFU);
+                gcl_cuda_rs_tex_encode_tic_array(arr->dptr, arr->w, arr->h, arr->d, (uint32_t)arr->fmt, arr->chans, 1, 0, 1, tic);
                 uint32_t blob[16]; memcpy(blob, tic, 32); memcpy(blob + 8, tsc, 32);
                 drv_req(g_devs[d].h, GCL6_OP_TEX_SET, tic_idx, 0U, blob, 64, NULL, NULL);
             }

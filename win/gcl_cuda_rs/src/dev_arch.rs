@@ -1,0 +1,322 @@
+//! Pure `no_std` GPU architecture classification, PCI device lookup, and CUDA
+//! `cuDeviceGetAttribute` / `cuDeviceGetPCIBusId` helpers.
+//!
+//! Mirrors `win/gcl_kmdf/gcl_nvcuda.c` lines 1644–1700 and 1773–1853,
+//! extended with Blackwell datacenter (`0x1A0..=0x1AF`, `sm_100`) and full
+//! Ada Lovelace (`0x190..=0x19F`) coverage.
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ArchProfile {
+    pub cc_major: i32,
+    pub cc_minor: i32,
+    pub max_threads_per_sm: i32,
+    pub max_smem_per_sm: i32,
+    pub max_smem_optin: i32,
+    pub max_blocks_per_sm: i32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DeviceAttrInfo {
+    pub clk_khz: i32,
+    pub mclk_khz: i32,
+    pub sm_count: i32,
+    pub bus_width: i32,
+    pub l2_bytes: i32,
+    pub max_threads_per_sm: i32,
+    pub max_smem_per_sm: i32,
+    pub max_smem_optin: i32,
+    pub max_blocks_per_sm: i32,
+    pub cc_major: i32,
+    pub cc_minor: i32,
+    pub bdf: u32,
+}
+
+/// Derives compute capability and SM occupancy limits from `NV_PMC_BOOT_0`.
+pub const fn arch_profile_for_boot0(boot0: u32) -> ArchProfile {
+    let chip = (boot0 >> 20) & 0x1FF;
+    if chip == 0x170 {
+        ArchProfile {
+            cc_major: 8,
+            cc_minor: 0,
+            max_threads_per_sm: 2048,
+            max_smem_per_sm: 167_936,
+            max_smem_optin: 166_912,
+            max_blocks_per_sm: 32,
+        }
+    } else if chip >= 0x172 && chip <= 0x17F {
+        ArchProfile {
+            cc_major: 8,
+            cc_minor: 6,
+            max_threads_per_sm: 1536,
+            max_smem_per_sm: 102_400,
+            max_smem_optin: 101_376,
+            max_blocks_per_sm: 16,
+        }
+    } else if chip >= 0x180 && chip <= 0x18F {
+        ArchProfile {
+            cc_major: 9,
+            cc_minor: 0,
+            max_threads_per_sm: 2048,
+            max_smem_per_sm: 233_472,
+            max_smem_optin: 232_448,
+            max_blocks_per_sm: 32,
+        }
+    } else if chip >= 0x190 && chip <= 0x19F {
+        ArchProfile {
+            cc_major: 8,
+            cc_minor: 9,
+            max_threads_per_sm: 1536,
+            max_smem_per_sm: 102_400,
+            max_smem_optin: 101_376,
+            max_blocks_per_sm: 24,
+        }
+    } else if chip >= 0x1A0 && chip <= 0x1AF {
+        ArchProfile {
+            cc_major: 10,
+            cc_minor: 0,
+            max_threads_per_sm: 2048,
+            max_smem_per_sm: 233_472,
+            max_smem_optin: 232_448,
+            max_blocks_per_sm: 32,
+        }
+    } else if chip >= 0x1B0 && chip <= 0x1BF {
+        ArchProfile {
+            cc_major: 12,
+            cc_minor: 0,
+            max_threads_per_sm: 1536,
+            max_smem_per_sm: 102_400,
+            max_smem_optin: 101_376,
+            max_blocks_per_sm: 24,
+        }
+    } else if chip >= 0x160 && chip <= 0x16F {
+        ArchProfile {
+            cc_major: 7,
+            cc_minor: 5,
+            max_threads_per_sm: 1024,
+            max_smem_per_sm: 65_536,
+            max_smem_optin: 65_536,
+            max_blocks_per_sm: 16,
+        }
+    } else {
+        ArchProfile {
+            cc_major: 8,
+            cc_minor: 6,
+            max_threads_per_sm: 1536,
+            max_smem_per_sm: 102_400,
+            max_smem_optin: 101_376,
+            max_blocks_per_sm: 16,
+        }
+    }
+}
+
+/// Looks up `(model_name, default_clk_khz, default_mclk_khz)` for a PCI `(vid, did)`.
+pub const fn lookup_pci_gpu(vid: u16, did: u16) -> (Option<&'static [u8]>, i32, i32) {
+    if vid != 0x10DE {
+        return (None, 1_700_000, 9_500_000);
+    }
+    match did {
+        0x2204 => (Some(b"NVIDIA GeForce RTX 3090"), 1_695_000, 9_751_000),
+        0x2203 => (Some(b"NVIDIA GeForce RTX 3090 Ti"), 1_860_000, 10_501_000),
+        0x2208 => (Some(b"NVIDIA GeForce RTX 3080 Ti"), 1_665_000, 9_501_000),
+        0x2206 | 0x2216 => (Some(b"NVIDIA GeForce RTX 3080"), 1_710_000, 9_501_000),
+        0x220A => (Some(b"NVIDIA GeForce RTX 3080 12GB"), 1_710_000, 9_501_000),
+        0x2482 => (Some(b"NVIDIA GeForce RTX 3070 Ti"), 1_770_000, 9_501_000),
+        0x2484 | 0x2488 => (Some(b"NVIDIA GeForce RTX 3070"), 1_725_000, 7_000_000),
+        0x2486 | 0x2489 => (Some(b"NVIDIA GeForce RTX 3060 Ti"), 1_665_000, 7_000_000),
+        0x2503 | 0x2504 => (Some(b"NVIDIA GeForce RTX 3060"), 1_777_000, 7_500_000),
+        0x2230 => (Some(b"NVIDIA RTX A6000"), 1_800_000, 8_000_000),
+        0x2231 => (Some(b"NVIDIA RTX A5000"), 1_695_000, 8_000_000),
+        0x2235 => (Some(b"NVIDIA A40"), 1_740_000, 7_250_000),
+        0x20B0 | 0x20B2 => (Some(b"NVIDIA A100"), 1_410_000, 1_593_000),
+        0x2330 | 0x2331 => (Some(b"NVIDIA H100"), 1_830_000, 2_619_000),
+        0x2684 => (Some(b"NVIDIA GeForce RTX 4090"), 2_520_000, 10_501_000),
+        0x26B1 => (Some(b"NVIDIA RTX 6000 Ada"), 2_505_000, 10_000_000),
+        0x26B9 => (Some(b"NVIDIA L40S"), 2_520_000, 9_000_000),
+        0x27B8 => (Some(b"NVIDIA L4"), 2_040_000, 6_250_000),
+        0x2704 => (Some(b"NVIDIA GeForce RTX 4080"), 2_505_000, 11_200_000),
+        0x2702 => (Some(b"NVIDIA GeForce RTX 4080 SUPER"), 2_550_000, 11_500_000),
+        0x2782 => (Some(b"NVIDIA GeForce RTX 4070 Ti"), 2_610_000, 10_501_000),
+        0x2786 => (Some(b"NVIDIA GeForce RTX 4070"), 2_475_000, 10_501_000),
+        0x2B85 => (Some(b"NVIDIA GeForce RTX 5090"), 2_407_000, 14_000_000),
+        0x2C02 => (Some(b"NVIDIA GeForce RTX 5080"), 2_617_000, 15_000_000),
+        0x1E04 | 0x1E07 => (Some(b"NVIDIA GeForce RTX 2080 Ti"), 1_545_000, 7_000_000),
+        0x1EB8 => (Some(b"NVIDIA Tesla T4"), 1_590_000, 5_000_000),
+        _ => (None, 1_700_000, 9_500_000),
+    }
+}
+
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+fn push_bytes(out: &mut [u8], pos: &mut usize, src: &[u8]) {
+    if out.is_empty() {
+        return;
+    }
+    let max_write = out.len() - 1;
+    for &b in src {
+        if *pos >= max_write {
+            break;
+        }
+        out[*pos] = b;
+        *pos += 1;
+    }
+}
+
+fn push_hex(out: &mut [u8], pos: &mut usize, val: u32, digits: u32) {
+    let mut i = digits;
+    while i > 0 {
+        i -= 1;
+        let nib = ((val >> (i * 4)) & 0xF) as usize;
+        push_bytes(out, pos, &[HEX_UPPER[nib]]);
+    }
+}
+
+/// Formats a NUL-terminated GPU display name and returns `(default_clk_khz, default_mclk_khz)`.
+pub fn format_gpu_name(vid: u16, did: u16, out: &mut [u8]) -> (i32, i32) {
+    let (known, def_clk, def_mclk) = lookup_pci_gpu(vid, did);
+    if !out.is_empty() {
+        let mut pos = 0usize;
+        if let Some(name) = known {
+            push_bytes(out, &mut pos, name);
+        } else {
+            let prefix: &[u8] = match vid {
+                0x1002 => b"AMD GPU (PCI ",
+                0x8086 => b"Intel GPU (PCI ",
+                _ => b"NVIDIA GPU (PCI ",
+            };
+            push_bytes(out, &mut pos, prefix);
+            push_hex(out, &mut pos, vid as u32, 4);
+            push_bytes(out, &mut pos, b":");
+            push_hex(out, &mut pos, did as u32, 4);
+            push_bytes(out, &mut pos, b")");
+        }
+        out[pos] = 0;
+    }
+    (def_clk, def_mclk)
+}
+
+/// Formats `"0000:BB:DD.F"` (NUL-terminated) from packed PCI BDF.
+pub fn format_pci_bus_id(bdf: u32, out: &mut [u8]) -> usize {
+    if out.is_empty() {
+        return 0;
+    }
+    let mut pos = 0usize;
+    push_bytes(out, &mut pos, b"0000:");
+    push_hex(out, &mut pos, (bdf >> 8) & 0xFF, 2);
+    push_bytes(out, &mut pos, b":");
+    push_hex(out, &mut pos, (bdf >> 3) & 0x1F, 2);
+    push_bytes(out, &mut pos, b".");
+    push_hex(out, &mut pos, bdf & 0x7, 1);
+    out[pos] = 0;
+    pos
+}
+
+/// Universal `cuDeviceGetAttribute` query matching `gcl_nvcuda.c:1773-1845`.
+pub const fn device_get_attribute(info: &DeviceAttrInfo, attrib: i32) -> i32 {
+    match attrib {
+        1 | 2 | 3 => 1024,            // MAX_THREADS_PER_BLOCK, MAX_BLOCK_DIM_X/Y
+        4 => 64,                      // MAX_BLOCK_DIM_Z
+        5 => i32::MAX,                // MAX_GRID_DIM_X
+        6 | 7 => 65_535,              // MAX_GRID_DIM_Y/Z
+        8 => 49_152,                  // MAX_SHARED_MEMORY_PER_BLOCK
+        9 => 65_536,                  // TOTAL_CONSTANT_MEMORY
+        10 => 32,                     // WARP_SIZE
+        11 => i32::MAX,               // MAX_PITCH
+        12 => 65_536,                 // MAX_REGISTERS_PER_BLOCK
+        13 => info.clk_khz,           // CLOCK_RATE
+        14 | 30 => 512,               // TEXTURE_ALIGNMENT, SURFACE_ALIGNMENT
+        15 => 1,                      // GPU_OVERLAP
+        16 => info.sm_count,          // MULTIPROCESSOR_COUNT
+        17 | 18 | 20 | 32 | 35 => 0,  // EXEC_TIMEOUT, INTEGRATED, COMPUTE_MODE, ECC, TCC
+        19 => 1,                      // CAN_MAP_HOST_MEMORY
+        31 => 1,                      // CONCURRENT_KERNELS
+        33 => ((info.bdf >> 8) & 0xFF) as i32, // PCI_BUS_ID
+        34 => ((info.bdf >> 3) & 0x1F) as i32, // PCI_DEVICE_ID
+        36 => info.mclk_khz,          // MEMORY_CLOCK_RATE
+        37 => info.bus_width,         // GLOBAL_MEMORY_BUS_WIDTH
+        38 => info.l2_bytes,          // L2_CACHE_SIZE
+        39 => info.max_threads_per_sm,
+        40 => 2,                      // ASYNC_ENGINE_COUNT
+        41 => 1,                      // UNIFIED_ADDRESSING
+        43 | 47 | 50 => 0,            // MULTI_GPU_BOARD*, PCI_DOMAIN_ID
+        75 => info.cc_major,
+        76 => info.cc_minor,
+        78 => 1,                      // STREAM_PRIORITIES_SUPPORTED
+        81 => info.max_smem_per_sm,
+        82 => 65_536,                 // MAX_REGISTERS_PER_MULTIPROCESSOR
+        83 | 84 | 89 | 91 | 92 | 93 | 94 | 95 | 96 => 1,
+        86 | 88 | 98 | 100 | 101 => 0,
+        97 => info.max_smem_optin,
+        99 | 102 | 113 | 115 | 122 | 123 | 129 => 1,
+        106 => info.max_blocks_per_sm,
+        108 => info.l2_bytes / 2,     // MAX_PERSISTING_L2_CACHE_SIZE
+        109 => 134_217_728,           // MAX_ACCESS_POLICY_WINDOW_SIZE
+        111 => 1024,                  // RESERVED_SHARED_MEMORY_PER_BLOCK
+        125 | 141 | 145 | 150 => 0,
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arch_profiles_cover_turing_through_blackwell() {
+        assert_eq!(arch_profile_for_boot0(0x1640_00A1).cc_major, 7);
+        assert_eq!(arch_profile_for_boot0(0x1700_00A1).max_smem_per_sm, 167_936);
+        assert_eq!(arch_profile_for_boot0(0x1720_00A1).cc_minor, 6);
+        assert_eq!(arch_profile_for_boot0(0x1800_00A1).max_smem_per_sm, 233_472);
+        assert_eq!(arch_profile_for_boot0(0x1900_00A1).cc_minor, 9);
+        assert_eq!(arch_profile_for_boot0(0x1A00_00A1).cc_major, 10);
+        assert_eq!(arch_profile_for_boot0(0x1A00_00A1).max_blocks_per_sm, 32);
+        assert_eq!(arch_profile_for_boot0(0x1B20_00A1).cc_major, 12);
+    }
+
+    #[test]
+    fn gpu_names_and_bdf_formatting() {
+        let mut buf = [0u8; 64];
+        let (clk, mclk) = format_gpu_name(0x10DE, 0x2204, &mut buf);
+        assert_eq!((clk, mclk), (1_695_000, 9_751_000));
+        assert!(buf.starts_with(b"NVIDIA GeForce RTX 3090\0"));
+
+        format_gpu_name(0x10DE, 0x9999, &mut buf);
+        assert!(buf.starts_with(b"NVIDIA GPU (PCI 10DE:9999)\0"));
+
+        format_gpu_name(0x1002, 0x744C, &mut buf);
+        assert!(buf.starts_with(b"AMD GPU (PCI 1002:744C)\0"));
+
+        let mut bdf_buf = [0u8; 32];
+        let n = format_pci_bus_id(0x2100, &mut bdf_buf);
+        assert_eq!(&bdf_buf[..n], b"0000:21:00.0");
+    }
+
+    #[test]
+    fn device_attributes_match_contract() {
+        let info = DeviceAttrInfo {
+            clk_khz: 1_695_000,
+            mclk_khz: 9_751_000,
+            sm_count: 82,
+            bus_width: 384,
+            l2_bytes: 6_291_456,
+            max_threads_per_sm: 1536,
+            max_smem_per_sm: 102_400,
+            max_smem_optin: 101_376,
+            max_blocks_per_sm: 16,
+            cc_major: 8,
+            cc_minor: 6,
+            bdf: (0x21 << 8) | (0x00 << 3),
+        };
+        assert_eq!(device_get_attribute(&info, 13), 1_695_000);
+        assert_eq!(device_get_attribute(&info, 16), 82);
+        assert_eq!(device_get_attribute(&info, 33), 0x21);
+        assert_eq!(device_get_attribute(&info, 36), 9_751_000);
+        assert_eq!(device_get_attribute(&info, 38), 6_291_456);
+        assert_eq!(device_get_attribute(&info, 75), 8);
+        assert_eq!(device_get_attribute(&info, 76), 6);
+        assert_eq!(device_get_attribute(&info, 97), 101_376);
+        assert_eq!(device_get_attribute(&info, 108), 3_145_728);
+        assert_eq!(device_get_attribute(&info, 999), 0);
+    }
+}

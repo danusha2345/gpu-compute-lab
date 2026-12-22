@@ -91,8 +91,96 @@ pub fn emit_pcas2_launch(
     out[1] = (qmd_va >> 8) as u32;
     out[2] = method_hdr(SUBCH_COMPUTE, 1, 1, METHOD_PCAS2_CTRL);
     out[3] = PCAS2_LAUNCH_MODE;
-    let tail = emit_sem_execute(&mut out[4..], sem_va, tag, flags)?;
-    Some(4 + tail)
+    out[4..10].copy_from_slice(&[
+        method_hdr(SUBCH_HOST, 1, 5, METHOD_SEM_EXECUTE),
+        sem_va as u32,
+        ((sem_va >> 32) as u32) & 0xFF,
+        tag,
+        0,
+        flags,
+    ]);
+    Some(PCAS2_LAUNCH_WORDS)
+}
+
+/// Emits a complete UM GPFIFO batch pushbuffer (`gcl_nvcuda.c:852-913`).
+#[allow(clippy::too_many_arguments)]
+pub fn emit_um_batch_pushbuf(
+    out: &mut [u32],
+    need_prev_wait: bool,
+    va_sem: u64,
+    prev_tag: u32,
+    need_ce2_wait: bool,
+    va_ce2_sem: u64,
+    ce2_pend: u32,
+    need_state: bool,
+    compute_class: u32,
+    lmem_va: u64,
+    lmem_tpc: u64,
+    has_tex: bool,
+    va_tsc: u64,
+    va_tic: u64,
+    va_qmd_head: u64,
+) -> Option<usize> {
+    let mut nw = 0usize;
+    let push_w = |buf: &mut [u32], nw: &mut usize, w: u32| -> Option<()> {
+        *buf.get_mut(*nw)? = w;
+        *nw += 1;
+        Some(())
+    };
+    if need_prev_wait {
+        nw += emit_sem_execute(out.get_mut(nw..)?, va_sem, prev_tag, SEM_ACQ_CIRC_GEQ)?;
+    }
+    if need_ce2_wait {
+        nw += emit_sem_execute(
+            out.get_mut(nw..)?,
+            va_ce2_sem,
+            ce2_pend,
+            SEM_ACQ_CIRC_GEQ_SWITCH,
+        )?;
+    }
+    if need_state {
+        let cls = if compute_class != 0 {
+            compute_class
+        } else {
+            0xC7C0
+        };
+        push_w(out, &mut nw, method_hdr(SUBCH_COMPUTE, 1, 1, 0x000))?;
+        push_w(out, &mut nw, cls)?;
+        push_w(out, &mut nw, method_hdr(SUBCH_COMPUTE, 1, 2, 0x2A0))?;
+        push_w(out, &mut nw, 0)?;
+        push_w(out, &mut nw, 0xFE00_0000)?;
+        push_w(out, &mut nw, method_hdr(SUBCH_COMPUTE, 1, 2, 0x7B0))?;
+        push_w(out, &mut nw, 0)?;
+        push_w(out, &mut nw, 0xFF00_0000)?;
+        if lmem_va != 0 {
+            push_w(out, &mut nw, method_hdr(SUBCH_COMPUTE, 1, 2, 0x790))?;
+            push_w(out, &mut nw, ((lmem_va >> 32) as u32) & 0x1_FFFF)?;
+            push_w(out, &mut nw, lmem_va as u32)?;
+            push_w(out, &mut nw, method_hdr(SUBCH_COMPUTE, 1, 3, 0x2E4))?;
+            push_w(out, &mut nw, ((lmem_tpc >> 32) as u32) & 0xFF)?;
+            push_w(out, &mut nw, lmem_tpc as u32)?;
+            push_w(out, &mut nw, 0xFF)?;
+        }
+        if has_tex {
+            push_w(out, &mut nw, method_hdr(SUBCH_COMPUTE, 1, 3, 0x155C))?;
+            push_w(out, &mut nw, (va_tsc >> 32) as u32)?;
+            push_w(out, &mut nw, va_tsc as u32)?;
+            push_w(out, &mut nw, 255)?;
+            push_w(out, &mut nw, method_hdr(SUBCH_COMPUTE, 1, 3, 0x1574))?;
+            push_w(out, &mut nw, (va_tic >> 32) as u32)?;
+            push_w(out, &mut nw, va_tic as u32)?;
+            push_w(out, &mut nw, 1023)?;
+            push_w(out, &mut nw, method_hdr(SUBCH_COMPUTE, 1, 1, 0x0244))?;
+            push_w(out, &mut nw, 0)?;
+            push_w(out, &mut nw, method_hdr(SUBCH_COMPUTE, 1, 1, 0x1424))?;
+            push_w(out, &mut nw, 0)?;
+        }
+    }
+    push_w(out, &mut nw, method_hdr(SUBCH_COMPUTE, 1, 1, METHOD_PCAS_ADDR))?;
+    push_w(out, &mut nw, (va_qmd_head >> 8) as u32)?;
+    push_w(out, &mut nw, method_hdr(SUBCH_COMPUTE, 1, 1, METHOD_PCAS2_CTRL))?;
+    push_w(out, &mut nw, PCAS2_LAUNCH_MODE)?;
+    Some(nw)
 }
 
 #[cfg(test)]
@@ -216,5 +304,40 @@ mod tests {
                 0x0010_0001,
             ]
         );
+    }
+
+    #[test]
+    fn um_batch_pushbuf_full_and_minimal() {
+        let mut out = [0u32; 64];
+        let nw = emit_um_batch_pushbuf(
+            &mut out,
+            true,
+            0x80_4040_C000,
+            10,
+            true,
+            0x80_4040_C380,
+            20,
+            true,
+            0xC7C0,
+            0x80_9000_0000,
+            0x20000,
+            true,
+            0xBF80_4480_00,
+            0xBF80_4400_00,
+            0x80_4049_0000,
+        )
+        .unwrap();
+        // 6 + 6 + (8 + 7 + 12) + 4 = 43 words
+        assert_eq!(nw, 43);
+        assert_eq!(out[5], SEM_ACQ_CIRC_GEQ);
+        assert_eq!(out[11], SEM_ACQ_CIRC_GEQ_SWITCH);
+        assert_eq!(out[13], 0xC7C0);
+        assert_eq!(out[42], PCAS2_LAUNCH_MODE);
+
+        let nw_min = emit_um_batch_pushbuf(
+            &mut out, false, 0, 0, false, 0, 0, false, 0, 0, 0, false, 0, 0, 0x80_4049_0000,
+        )
+        .unwrap();
+        assert_eq!(nw_min, 4);
     }
 }

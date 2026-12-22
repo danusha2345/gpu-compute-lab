@@ -624,3 +624,239 @@ pub extern "C" fn gcl_cuda_rs_peer_chunk(
 ) -> usize {
     crate::um_qmd::peer_chunk(remaining, stride, pinned != 0, max_chunk)
 }
+
+// --- dev_arch FFI ---
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_arch_profile_for_boot0(
+    boot0: u32,
+    out_prof: *mut crate::dev_arch::ArchProfile,
+) -> i32 {
+    if out_prof.is_null() || !out_prof.is_aligned() {
+        return 0;
+    }
+    unsafe { out_prof.write(crate::dev_arch::arch_profile_for_boot0(boot0)); }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_format_gpu_name(
+    vid: u16,
+    did: u16,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_clk_khz: *mut i32,
+    out_mclk_khz: *mut i32,
+) -> i32 {
+    let Some(buf) = (unsafe { slice_from_raw_mut(out_buf, out_cap) }) else { return 0; };
+    let (clk, mclk) = crate::dev_arch::format_gpu_name(vid, did, buf);
+    if !out_clk_khz.is_null() && out_clk_khz.is_aligned() {
+        unsafe { out_clk_khz.write(clk); }
+    }
+    if !out_mclk_khz.is_null() && out_mclk_khz.is_aligned() {
+        unsafe { out_mclk_khz.write(mclk); }
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_format_pci_bus_id(
+    bdf: u32,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> i32 {
+    let Some(buf) = (unsafe { slice_from_raw_mut(out_buf, out_cap) }) else { return 0; };
+    if buf.is_empty() { return 0; }
+    crate::dev_arch::format_pci_bus_id(bdf, buf);
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_device_get_attribute(
+    info: *const crate::dev_arch::DeviceAttrInfo,
+    attrib: i32,
+) -> i32 {
+    if info.is_null() || !info.is_aligned() {
+        return 0;
+    }
+    crate::dev_arch::device_get_attribute(unsafe { &*info }, attrib)
+}
+
+// --- tex_desc FFI ---
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_tex_map_format(
+    fmt: u32,
+    ch: u32,
+    norm_float: i32,
+    out_comp: *mut u32,
+    out_dt: *mut u32,
+    out_ebytes: *mut u32,
+) {
+    let (comp, dt, eb) = crate::tex_desc::map_tex_format(fmt, ch, norm_float != 0);
+    if !out_comp.is_null() && out_comp.is_aligned() { unsafe { out_comp.write(comp); } }
+    if !out_dt.is_null() && out_dt.is_aligned() { unsafe { out_dt.write(dt); } }
+    if !out_ebytes.is_null() && out_ebytes.is_aligned() { unsafe { out_ebytes.write(eb); } }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_tex_encode_tsc(
+    addr_u: u32,
+    addr_v: u32,
+    addr_p: u32,
+    filter_mode: u32,
+    norm_coords: i32,
+    out_tsc8: *mut u32,
+) -> i32 {
+    let Some(dst) = (unsafe { slice_from_raw_mut(out_tsc8, 8) }) else { return 0; };
+    dst.copy_from_slice(&crate::tex_desc::encode_tsc(addr_u, addr_v, addr_p, filter_mode, norm_coords != 0));
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_tex_encode_tic_linear(
+    dev_ptr: u64,
+    fmt: u32,
+    ch: u32,
+    size_bytes: u64,
+    norm_float: i32,
+    out_tic8: *mut u32,
+) -> i32 {
+    let Some(dst) = (unsafe { slice_from_raw_mut(out_tic8, 8) }) else { return 0; };
+    dst.copy_from_slice(&crate::tex_desc::encode_tic_linear(dev_ptr, fmt, ch, size_bytes, norm_float != 0));
+    1
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_tex_encode_tic_array(
+    dptr: u64,
+    w: u64,
+    h: u64,
+    d: u64,
+    fmt: u32,
+    ch: u32,
+    norm_float: i32,
+    norm_coords: i32,
+    is_surface: i32,
+    out_tic8: *mut u32,
+) -> i32 {
+    let Some(dst) = (unsafe { slice_from_raw_mut(out_tic8, 8) }) else { return 0; };
+    dst.copy_from_slice(&crate::tex_desc::encode_tic_array(
+        dptr, w, h, d, fmt, ch, norm_float != 0, norm_coords != 0, is_surface != 0,
+    ));
+    1
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_tex_encode_tic_pitch2d(
+    dev_ptr: u64,
+    fmt: u32,
+    ch: u32,
+    width: u64,
+    height: u64,
+    pitch: u64,
+    norm_float: i32,
+    norm_coords: i32,
+    out_tic8: *mut u32,
+) -> i32 {
+    let Some(dst) = (unsafe { slice_from_raw_mut(out_tic8, 8) }) else { return 0; };
+    dst.copy_from_slice(&crate::tex_desc::encode_tic_pitch2d(
+        dev_ptr, fmt, ch, width, height, pitch, norm_float != 0, norm_coords != 0,
+    ));
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_tex_pack_handle(tic_idx: u32, tsc_idx: u32) -> u64 {
+    crate::tex_desc::pack_tex_handle(tic_idx, tsc_idx)
+}
+
+// --- UM batch pushbuf FFI ---
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_pb_emit_um_batch(
+    out: *mut u32,
+    out_cap: usize,
+    need_prev_wait: i32,
+    va_sem: u64,
+    prev_tag: u32,
+    need_ce2_wait: i32,
+    va_ce2_sem: u64,
+    ce2_pend: u32,
+    need_state: i32,
+    compute_class: u32,
+    lmem_va: u64,
+    lmem_tpc: u64,
+    has_tex: i32,
+    va_tsc: u64,
+    va_tic: u64,
+    va_qmd_head: u64,
+) -> usize {
+    let Some(buf) = (unsafe { slice_from_raw_mut(out, out_cap) }) else { return 0; };
+    crate::pushbuf::emit_um_batch_pushbuf(
+        buf,
+        need_prev_wait != 0,
+        va_sem,
+        prev_tag,
+        need_ce2_wait != 0,
+        va_ce2_sem,
+        ce2_pend,
+        need_state != 0,
+        compute_class,
+        lmem_va,
+        lmem_tpc,
+        has_tex != 0,
+        va_tsc,
+        va_tic,
+        va_qmd_head,
+    )
+    .unwrap_or(0)
+}
+
+// --- graph_fuse FFI ---
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_fuse_d2d_1d(
+    src_va: u64,
+    dst_va: u64,
+    len: u64,
+    out_plan: *mut crate::graph_fuse::GclFusePlan,
+) -> i32 {
+    if out_plan.is_null() || !out_plan.is_aligned() { return 0; }
+    let plan = crate::graph_fuse::plan_fuse_d2d_1d(src_va, dst_va, len);
+    unsafe { out_plan.write(plan); }
+    i32::from(plan.action != crate::graph_fuse::FUSE_NONE)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_fuse_d2d_2d(
+    src_va: u64,
+    dst_va: u64,
+    sp: u32,
+    dp: u32,
+    w: u32,
+    h: u32,
+    out_plan: *mut crate::graph_fuse::GclFusePlan,
+) -> i32 {
+    if out_plan.is_null() || !out_plan.is_aligned() { return 0; }
+    let plan = crate::graph_fuse::plan_fuse_d2d_2d(src_va, dst_va, sp, dp, w, h);
+    unsafe { out_plan.write(plan); }
+    i32::from(plan.action != crate::graph_fuse::FUSE_NONE)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_fuse_zero_memset(
+    zero_src_va: u64,
+    dst_va: u64,
+    len_bytes: u64,
+    max_zero_bytes: u64,
+    out_plan: *mut crate::graph_fuse::GclFusePlan,
+) -> i32 {
+    if out_plan.is_null() || !out_plan.is_aligned() { return 0; }
+    let plan = crate::graph_fuse::plan_fuse_zero_memset(zero_src_va, dst_va, len_bytes, max_zero_bytes);
+    unsafe { out_plan.write(plan); }
+    i32::from(plan.action != crate::graph_fuse::FUSE_NONE)
+}

@@ -1,13 +1,16 @@
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 
 pub mod cond_graph;
+pub mod dev_arch;
 pub mod elf_info;
 pub mod fatbin;
 pub mod ffi;
 pub mod graph_dag;
+pub mod graph_fuse;
 pub mod lz4;
 pub mod pushbuf;
 pub mod qmd_v3;
+pub mod tex_desc;
 pub mod um_qmd;
 
 #[cfg(not(any(test, feature = "std")))]

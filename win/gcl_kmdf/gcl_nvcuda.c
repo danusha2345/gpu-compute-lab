@@ -4518,9 +4518,11 @@ typedef struct {
     int dev;
     unsigned long long id;
     volatile LONG *host_pending_ptr;
+    volatile LONG *write_pending_ptr;
     volatile LONG *wait_host_pending;
 } gcl_drv_stream;
 static volatile LONG g_stream_hp_pool[256] = { 0 };
+static volatile LONG g_stream_wr_pool[256] = { 0 };
 static volatile LONG64 g_next_stream_id = 100;
 static int gcl_is_stream(CUstream h) {
     return ((uintptr_t)h > 4096U) && (((const gcl_drv_stream *)h)->magic == GCL_STREAM_MAGIC);
@@ -4533,6 +4535,7 @@ DLLEXPORT CUresult cuStreamDestroy_v2(CUstream hStream) {
     if (gcl_is_stream(hStream)) {
         gcl_drv_stream *s = (gcl_drv_stream *)hStream;
         if (s->host_pending_ptr) gcl_wait_host_pending(s->host_pending_ptr);
+        if (s->write_pending_ptr) gcl_wait_host_pending(s->write_pending_ptr);
         if (s->wait_host_pending) { gcl_wait_host_pending(s->wait_host_pending); s->wait_host_pending = NULL; }
         s->magic = 0U;
         free(s);
@@ -4623,6 +4626,7 @@ DLLEXPORT CUresult cuStreamSynchronize(CUstream hStream) {
     if (gcl_is_stream(hStream)) {
         gcl_drv_stream *s = (gcl_drv_stream *)hStream;
         if (s->host_pending_ptr) gcl_wait_host_pending(s->host_pending_ptr);
+        if (s->write_pending_ptr) gcl_wait_host_pending(s->write_pending_ptr);
         if (s->wait_host_pending) { gcl_wait_host_pending(s->wait_host_pending); s->wait_host_pending = NULL; }
     } else {
         gcl_wait_host_pending(&g_default_host_pending);
@@ -4633,6 +4637,7 @@ DLLEXPORT CUresult cuStreamQuery(CUstream hStream) {
     if (gcl_is_stream(hStream)) {
         gcl_drv_stream *s = (gcl_drv_stream *)hStream;
         if (s->host_pending_ptr && InterlockedCompareExchange(s->host_pending_ptr, 0, 0) > 0) return CUDA_ERROR_NOT_READY;
+        if (s->write_pending_ptr && InterlockedCompareExchange(s->write_pending_ptr, 0, 0) > 0) return CUDA_ERROR_NOT_READY;
         if (s->wait_host_pending) {
             if (InterlockedCompareExchange(s->wait_host_pending, 0, 0) > 0) return CUDA_ERROR_NOT_READY;
             s->wait_host_pending = NULL;
@@ -8227,6 +8232,7 @@ DLLEXPORT CUresult cuStreamCreateWithPriority(CUstream *phStream, unsigned int f
     s->dev = g_cur_dev;
     s->id = (unsigned long long)InterlockedIncrement64(&g_next_stream_id);
     s->host_pending_ptr = &g_stream_hp_pool[(uint32_t)(s->id & 255ULL)];
+    s->write_pending_ptr = &g_stream_wr_pool[(uint32_t)(s->id & 255ULL)];
     s->wait_host_pending = NULL;
     *phStream = (CUstream)s;
     return CUDA_SUCCESS;
@@ -8669,6 +8675,42 @@ static CUresult gcl_capture_flag(CUstream stream, unsigned op, CUdeviceptr addr,
     return gcl_batch_mem(stream,1,params,0,1);
 }
 
+typedef struct {
+    void *hp;
+    uint32_t value;
+    unsigned int flags;
+    volatile LONG *pending;
+} gcl_wait_val32_arg;
+static DWORD WINAPI gcl_wait_val32_worker(LPVOID lp) {
+    gcl_wait_val32_arg *a = (gcl_wait_val32_arg *)lp;
+    ULONGLONG t0 = GetTickCount64();
+    for (;;) {
+        uint32_t cur = *(volatile uint32_t *)a->hp;
+        if (check_wait_cond32(cur, a->value, a->flags)) break;
+        if (GetTickCount64() - t0 > 65000ULL) break;
+        Sleep(1);
+    }
+    InterlockedDecrement(a->pending);
+    free(a);
+    return 0;
+}
+typedef struct {
+    int dev;
+    void *hp;
+    uint32_t value;
+    volatile LONG *wait_pending;
+    volatile LONG *write_pending;
+} gcl_write_val32_arg;
+static DWORD WINAPI gcl_write_val32_worker(LPVOID lp) {
+    gcl_write_val32_arg *a = (gcl_write_val32_arg *)lp;
+    if (a->wait_pending) gcl_wait_host_pending(a->wait_pending);
+    sync_dev_hw(a->dev);
+    *(volatile uint32_t *)a->hp = a->value;
+    _mm_sfence();
+    InterlockedDecrement(a->write_pending);
+    free(a);
+    return 0;
+}
 DLLEXPORT CUresult cuStreamWaitValue32(CUstream stream, CUdeviceptr addr, unsigned int value, unsigned int flags) {
     if (flags & ~0x40000003U) return CUDA_ERROR_INVALID_VALUE;
     if (flags & 0x40000000U) return CUDA_ERROR_NOT_SUPPORTED;
@@ -8677,6 +8719,25 @@ DLLEXPORT CUresult cuStreamWaitValue32(CUstream stream, CUdeviceptr addr, unsign
     void *hp;
     CUresult r = gcl_stream_flag_target(stream, addr, 4, &dev, &hp);
     if (r != CUDA_SUCCESS) return r;
+    if (hp && gcl_is_stream(stream)) {
+        if (check_wait_cond32(*(volatile uint32_t *)hp, value, flags)) return CUDA_SUCCESS;
+        gcl_drv_stream *s = (gcl_drv_stream *)stream;
+        gcl_wait_val32_arg *a = (gcl_wait_val32_arg *)malloc(sizeof(*a));
+        if (a && s->host_pending_ptr) {
+            a->hp = hp;
+            a->value = value;
+            a->flags = flags;
+            a->pending = s->host_pending_ptr;
+            InterlockedIncrement(s->host_pending_ptr);
+            HANDLE th = CreateThread(NULL, 0, gcl_wait_val32_worker, a, 0, NULL);
+            if (th) {
+                CloseHandle(th);
+                return CUDA_SUCCESS;
+            }
+            InterlockedDecrement(s->host_pending_ptr);
+            free(a);
+        }
+    }
     ULONGLONG t0 = GetTickCount64();
     for (;;) {
         uint32_t cur = 0;
@@ -8709,6 +8770,27 @@ DLLEXPORT CUresult cuStreamWriteValue32(CUstream stream, CUdeviceptr addr, unsig
     CUresult r = gcl_stream_flag_target(stream, addr, 4, &dev, &hp);
     if (r != CUDA_SUCCESS) return r;
     if (hp) {
+        if (gcl_is_stream(stream)) {
+            gcl_drv_stream *s = (gcl_drv_stream *)stream;
+            if (s->host_pending_ptr && InterlockedCompareExchange(s->host_pending_ptr, 0, 0) > 0 && s->write_pending_ptr) {
+                gcl_write_val32_arg *a = (gcl_write_val32_arg *)malloc(sizeof(*a));
+                if (a) {
+                    a->dev = dev;
+                    a->hp = hp;
+                    a->value = value;
+                    a->wait_pending = s->host_pending_ptr;
+                    a->write_pending = s->write_pending_ptr;
+                    InterlockedIncrement(s->write_pending_ptr);
+                    HANDLE th = CreateThread(NULL, 0, gcl_write_val32_worker, a, 0, NULL);
+                    if (th) {
+                        CloseHandle(th);
+                        return CUDA_SUCCESS;
+                    }
+                    InterlockedDecrement(s->write_pending_ptr);
+                    free(a);
+                }
+            }
+        }
         *(volatile uint32_t *)hp = value;
         _mm_sfence();
         return CUDA_SUCCESS;

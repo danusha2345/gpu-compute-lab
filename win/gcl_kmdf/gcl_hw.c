@@ -430,21 +430,21 @@ static int GclInstallUserVaspace(_In_ GCL_HW_CTX *Hw)
             base += graphBytes;
             Hw->GraphArenaHint = Hw->GraphArenaUsed = 0U;
             RtlZeroMemory(Hw->GraphArenaBits, sizeof(Hw->GraphArenaBits));
-            epde0[19U * 2U + 1U] = GclMakePdeSys(Hw->CodeArenaStagePt.Pa);
+            epde0[GCL_CODE_ARENA_STAGE_PDE0 * 2U + 1U] = GclMakePdeSys(Hw->CodeArenaStagePt.Pa);
             for (cp = 0; cp < 512U; cp++) {
                 spt[cp] = GclMakePteSys(Hw->CodeArenaBuf[0].Pa + (u64)cp * GCL_PG);
             }
             for (ci = 0; ci < GCL_CODE_ARENA_CHUNKS; ci++) {
                 u64 chunkPa = Hw->CodeArenaVidPa + (u64)ci * (u64)GCL_CODE_ARENA_CHUNK_BYTES;
                 /* 2 MiB huge-page leaf directly in PDE0 (IS_PTE=1, zero 4K PT walks) */
-                epde0[(3U + ci) * 2U + 0U] = GclMakePteVid(chunkPa);
-                epde0[(3U + ci) * 2U + 1U] = 0ULL;
+                epde0[(GCL_CODE_ARENA_PDE0_BASE + ci) * 2U + 0U] = GclMakePteVid(chunkPa);
+                epde0[(GCL_CODE_ARENA_PDE0_BASE + ci) * 2U + 1U] = 0ULL;
             }
             for (ci = 0; ci < Hw->GraphArenaChunks; ci++) {
                 u64 chunkPa = Hw->GraphArenaVidPa + (u64)ci * (2ULL * 1024ULL * 1024ULL);
                 /* 2 MiB huge-page leaf directly in PDE0 (IS_PTE=1, zero 4K PT walks) */
-                epde0[(20U + ci) * 2U + 0U] = GclMakePteVid(chunkPa);
-                epde0[(20U + ci) * 2U + 1U] = 0ULL;
+                epde0[(GCL_GRAPH_ARENA_PDE0_BASE + ci) * 2U + 0U] = GclMakePteVid(chunkPa);
+                epde0[(GCL_GRAPH_ARENA_PDE0_BASE + ci) * 2U + 1U] = 0ULL;
             }
             if (Hw->CtrlExtPts[2].Cpu) {
                 u64 *ept2 = (u64 *)Hw->CtrlExtPts[2].Cpu;
@@ -1676,9 +1676,9 @@ static VOID GclHwWorkerThread(_In_ PVOID Context)
     if (!GclAllocDma(Hw, GCL_PG, &Hw->CtrlExtPts[0])) goto fail;
     if (!GclAllocDma(Hw, GCL_PG, &Hw->CtrlExtPts[1])) goto fail;
     if (!GclAllocDma(Hw, GCL_PG, &Hw->CtrlExtPts[2])) goto fail;
-    for (i = 0; i < GCL_CODE_ARENA_CHUNKS; i++) {
-        if (!GclAllocDma(Hw, GCL_CODE_ARENA_CHUNK_BYTES, &Hw->CodeArenaBuf[i])) break;
-        if (!GclAllocDma(Hw, GCL_PG, &Hw->CodeArenaPts[i])) { GclFreeDma(&Hw->CodeArenaBuf[i]); break; }
+    /* Only chunk 0 (2 MiB) is needed in sysmem as the staging buffer when VRAM CodeArenaVidPa is active. */
+    if (GclAllocDma(Hw, GCL_CODE_ARENA_CHUNK_BYTES, &Hw->CodeArenaBuf[0])) {
+        if (!GclAllocDma(Hw, GCL_PG, &Hw->CodeArenaPts[0])) { GclFreeDma(&Hw->CodeArenaBuf[0]); }
     }
     if (!GclAllocDma(Hw, GCL_PG, &Hw->CodeArenaStagePt)) goto fail;
     if (!GclAllocDma(Hw, (SIZE_T)GCL_BATCH_SLOTS * GCL_PG, &Hw->KernelQmdBuf)) goto fail;
@@ -2869,6 +2869,7 @@ static NTSTATUS GclHwCeCopyEx(
     _In_ ULONGLONG DstVa,
     _In_ ULONGLONG Bytes,
     _In_ BOOLEAN Async,
+    _In_ BOOLEAN WaitGr,
     _Out_opt_ ULONG *OutTag)
 {
     BOOLEAN useCe2 = (Hw->Ce2Ready && !Hw->Ce2Disabled && Hw->Ce2RingBuf.Cpu != NULL && Hw->Ce2UserdPa != 0ULL);
@@ -2891,11 +2892,21 @@ static NTSTATUS GclHwCeCopyEx(
     if (OutTag) *OutTag = 0U;
     ExAcquireFastMutex(&Hw->SubmitLock);
     GclSyncFromUmState(Hw);
-    if (!Async && (Hw->PendingTag || Hw->Ce2PendingTag)) {
-        st = GclWaitPendingLocked(Hw);
-        if (!NT_SUCCESS(st)) {
-            ExReleaseFastMutex(&Hw->SubmitLock);
-            return st;
+    if (!Async) {
+        if (WaitGr) {
+            if (Hw->PendingTag || Hw->Ce2PendingTag) {
+                st = GclWaitPendingLocked(Hw);
+                if (!NT_SUCCESS(st)) {
+                    ExReleaseFastMutex(&Hw->SubmitLock);
+                    return st;
+                }
+            }
+        } else if (useCe2 && Hw->Ce2PendingTag) {
+            st = GclWaitCe2TagLocked(Hw, Hw->Ce2PendingTag);
+            if (!NT_SUCCESS(st)) {
+                ExReleaseFastMutex(&Hw->SubmitLock);
+                return st;
+            }
         }
     }
 
@@ -3022,7 +3033,7 @@ static NTSTATUS GclHwCeCopyEx(
                 Hw->Ce2Ready = FALSE;
                 GclPublishUmState(Hw);
                 ExReleaseFastMutex(&Hw->SubmitLock);
-                return GclHwCeCopyEx(Hw, SrcVa, DstVa, Bytes, Async, OutTag);
+                return GclHwCeCopyEx(Hw, SrcVa, DstVa, Bytes, Async, WaitGr, OutTag);
             }
         } else {
             MmioW32(Hw, offUserd + GCL_GP_PUT, nextPut);
@@ -3080,12 +3091,12 @@ static NTSTATUS GclHwCeCopyEx(
 }
 static NTSTATUS GclHwCeCopy(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG SrcVa, _In_ ULONGLONG DstVa, _In_ ULONGLONG Bytes)
 {
-    return GclHwCeCopyEx(Hw, SrcVa, DstVa, Bytes, FALSE, NULL);
+    return GclHwCeCopyEx(Hw, SrcVa, DstVa, Bytes, FALSE, TRUE, NULL);
 }
 
 NTSTATUS GclHwCeCopyAsync(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG SrcVa, _In_ ULONGLONG DstVa, _In_ ULONGLONG Bytes, _Out_opt_ ULONG *OutTag)
 {
-    return GclHwCeCopyEx(Hw, SrcVa, DstVa, Bytes, TRUE, OutTag);
+    return GclHwCeCopyEx(Hw, SrcVa, DstVa, Bytes, TRUE, TRUE, OutTag);
 }
 
 NTSTATUS GclHwCopyVram(
@@ -3283,7 +3294,7 @@ NTSTATUS GclHwCopyVram(
                 if (useCePipe && useCe) {
                     {
                         ULONG curTag = 0U;
-                        st = GclHwCeCopyEx(Hw, srcVa, dstVa, xferBytes, TRUE, &curTag);
+                        st = GclHwCeCopyEx(Hw, srcVa, dstVa, xferBytes, TRUE, TRUE, &curTag);
                         if (unlockMdl) {
                             MmUnlockPages(unlockMdl);
                             IoFreeMdl(unlockMdl);
@@ -3902,40 +3913,63 @@ BOOLEAN GclHwArenaAlloc(
     ULONG need = textAligned + c2Aligned;
     *OutCodeVa = 0ULL;
     *OutCb2Va = 0ULL;
-    if (!Code || TextLen == 0 || need > GCL_CODE_ARENA_CHUNK_BYTES) return FALSE;
+    if (!Code || TextLen == 0 || need > (GCL_CODE_MAX_BYTES + GCL_CB2_MAX_BYTES)) return FALSE;
+    if (Hw->CodeArenaVidPa && Hw->HwReady && Hw->CodeArenaBuf[0].Cpu && Hw->CodeArenaStagePt.Cpu) {
+        ULONGLONG totalLimit = (ULONGLONG)GCL_CODE_ARENA_CHUNKS * (ULONGLONG)GCL_CODE_ARENA_CHUNK_BYTES - 4096ULL;
+        ULONGLONG curOff = (ULONGLONG)Hw->CodeArenaChunk * (ULONGLONG)GCL_CODE_ARENA_CHUNK_BYTES + (ULONGLONG)Hw->CodeArenaOff;
+        if (curOff + (ULONGLONG)need > totalLimit) return FALSE;
+        {
+            ULONGLONG dstBaseVa = GCL_CODE_ARENA_VA_BASE + curOff;
+            PUCHAR dst = Hw->CodeArenaBuf[0].Cpu;
+            BOOLEAN directCe2 = (Hw->Ce2Ready && !Hw->Ce2Disabled && Hw->Ce2RingBuf.Cpu != NULL && Hw->Ce2UserdPa != 0ULL);
+            ULONG copied = 0U;
+            if (!directCe2) {
+                NTSTATUS cst0 = GclHwEnsureCopyCode(Hw);
+                if (!NT_SUCCESS(cst0)) return FALSE;
+            }
+            while (copied < need) {
+                ULONG step = need - copied;
+                NTSTATUS cst;
+                if (step > GCL_CODE_ARENA_CHUNK_BYTES) step = GCL_CODE_ARENA_CHUNK_BYTES;
+                RtlZeroMemory(dst, step);
+                if (copied < TextLen) {
+                    ULONG n = TextLen - copied;
+                    if (n > step) n = step;
+                    RtlCopyMemory(dst, Code + copied, n);
+                }
+                if (C2Len > 0U && copied + step > textAligned && copied < textAligned + C2Len) {
+                    ULONG s0 = (copied > textAligned) ? copied : textAligned;
+                    ULONG s1 = (copied + step < textAligned + C2Len) ? (copied + step) : (textAligned + C2Len);
+                    RtlCopyMemory(dst + (s0 - copied), Code + TextLen + (s0 - textAligned), s1 - s0);
+                }
+                KeMemoryBarrier();
+                if (directCe2) {
+                    cst = GclHwCeCopyEx(Hw, GCL_CODE_ARENA_STAGE_VA, dstBaseVa + (ULONGLONG)copied, step, FALSE, FALSE, NULL);
+                } else {
+                    cst = GclHwCopyD2DEx(Hw, GCL_CODE_ARENA_STAGE_VA, dstBaseVa + (ULONGLONG)copied, step, TRUE);
+                }
+                if (!NT_SUCCESS(cst)) return FALSE;
+                copied += step;
+            }
+            *OutCodeVa = dstBaseVa;
+            if (C2Len > 0U) *OutCb2Va = dstBaseVa + (ULONGLONG)textAligned;
+            curOff += (ULONGLONG)need;
+            Hw->CodeArenaChunk = (ULONG)(curOff / (ULONGLONG)GCL_CODE_ARENA_CHUNK_BYTES);
+            Hw->CodeArenaOff = (ULONG)(curOff % (ULONGLONG)GCL_CODE_ARENA_CHUNK_BYTES);
+            Hw->DataDirty = TRUE;
+            KeMemoryBarrier();
+            return TRUE;
+        }
+    }
+    if (need > GCL_CODE_ARENA_CHUNK_BYTES) return FALSE;
     while (Hw->CodeArenaChunk < GCL_CODE_ARENA_CHUNKS) {
         ULONG c = Hw->CodeArenaChunk;
         ULONG chunkLimit = (c + 1U == GCL_CODE_ARENA_CHUNKS)
             ? (GCL_CODE_ARENA_CHUNK_BYTES - 4096U) : GCL_CODE_ARENA_CHUNK_BYTES;
-        if (!Hw->CodeArenaPts[c].Cpu) return FALSE;
         if (Hw->CodeArenaOff + need <= chunkLimit) {
             ULONG off = Hw->CodeArenaOff;
             ULONGLONG baseVa = GCL_CODE_ARENA_VA_BASE + (ULONGLONG)c * GCL_CODE_ARENA_CHUNK_BYTES;
-            if (Hw->CodeArenaVidPa && Hw->HwReady && Hw->CodeArenaBuf[0].Cpu && Hw->CodeArenaStagePt.Cpu) {
-                PUCHAR dst = Hw->CodeArenaBuf[0].Cpu;
-                NTSTATUS cst = GclHwEnsureCopyCode(Hw);
-                if (!NT_SUCCESS(cst)) return FALSE;
-                RtlCopyMemory(dst, Code, TextLen);
-                if (textAligned > TextLen) {
-                    RtlZeroMemory(dst + TextLen, textAligned - TextLen);
-                }
-                if (C2Len > 0) {
-                    RtlCopyMemory(dst + textAligned, Code + TextLen, C2Len);
-                    if (c2Aligned > C2Len) {
-                        RtlZeroMemory(dst + textAligned + C2Len, c2Aligned - C2Len);
-                    }
-                }
-                KeMemoryBarrier();
-                cst = GclHwCopyD2DEx(Hw, GCL_CODE_ARENA_STAGE_VA, baseVa + off, need, TRUE);
-                if (!NT_SUCCESS(cst)) return FALSE;
-                *OutCodeVa = baseVa + off;
-                if (C2Len > 0) *OutCb2Va = baseVa + off + textAligned;
-                Hw->CodeArenaOff = off + need;
-                Hw->DataDirty = TRUE;
-                KeMemoryBarrier();
-                return TRUE;
-            }
-            if (!Hw->CodeArenaBuf[c].Cpu) return FALSE;
+            if (!Hw->CodeArenaPts[c].Cpu || !Hw->CodeArenaBuf[c].Cpu) return FALSE;
             RtlCopyMemory(Hw->CodeArenaBuf[c].Cpu + off, Code, TextLen);
             if (textAligned > TextLen) {
                 RtlZeroMemory(Hw->CodeArenaBuf[c].Cpu + off + TextLen, textAligned - TextLen);

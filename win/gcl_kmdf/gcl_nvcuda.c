@@ -94,6 +94,7 @@ typedef struct {
     uint32_t batch_cb3_sz[GCL_MAX_BATCH];
     uint64_t batch_cb4_va[GCL_MAX_BATCH];
     uint32_t batch_cb4_sz[GCL_MAX_BATCH];
+    CUstream batch_stream[GCL_MAX_BATCH];
     uint64_t peer_bar1_va[GCL_MAX_DEVS];
     uint32_t peer_bar1_bid[GCL_MAX_DEVS];
     uint64_t peer_enabled_mask;
@@ -102,8 +103,15 @@ typedef struct {
     uint64_t um_epoch;
     uint32_t um_last_pid;
     uint32_t um_gr_ring_next;
-    uint32_t um_gr_ring_tag[16];
+    uint32_t um_gr_ring_tag[32];
     uint64_t um_gr_ring_epoch;
+    uint32_t um_slot_cursor;
+    uint32_t um_slot_tag[64];
+    uint32_t um_push_cursor;
+    uint32_t um_push_tag[32];
+    uint32_t um_last_bt0;
+    uint32_t um_last_bt1;
+    uint64_t um_ring_epoch;
     int um_dirty;
     int hw_pending;
     uint32_t pending_tag;
@@ -117,6 +125,8 @@ typedef struct {
     int stream_sync_policy;
     CRITICAL_SECTION dev_cs;
     int dev_cs_init;
+    CRITICAL_SECTION um_cs;
+    int um_cs_init;
     uint64_t last_gr_stream;
     int gr_multi_stream;
     uint32_t nb_graph_tag;
@@ -259,10 +269,16 @@ static CRITICAL_SECTION g_cs;
 static CRITICAL_SECTION g_um_cs;
 static CRITICAL_SECTION g_uva_cs; /* Leaf lock for automatic UVA host-ptr translation table */
 static int g_cs_init = 0;
+static CRITICAL_SECTION *gcl_dev_um_cs(gcl_drv_dev *dc) {
+    if (dc && dc->um_cs_init) return &dc->um_cs;
+    return g_cs_init ? &g_um_cs : NULL;
+}
+static CRITICAL_SECTION *gcl_handle_um_cs(HANDLE h);
 static BOOL gcl_ioctl(HANDLE h, DWORD code, void *in_b, DWORD in_sz, void *out_b, DWORD out_sz, DWORD *ret, LPOVERLAPPED ov) {
-    if (g_cs_init) EnterCriticalSection(&g_um_cs);
+    CRITICAL_SECTION *ucs = gcl_handle_um_cs(h);
+    if (ucs) EnterCriticalSection(ucs);
     BOOL ok = DeviceIoControl(h, code, in_b, in_sz, out_b, out_sz, ret, ov);
-    if (g_cs_init) LeaveCriticalSection(&g_um_cs);
+    if (ucs) LeaveCriticalSection(ucs);
     return ok;
 }
 static int g_inited = 0;
@@ -271,6 +287,7 @@ static void ensure_um_doorbell(int dev);
 static inline int gcl_stream_is_nb_raw(CUstream h) {
     return ((uintptr_t)h > 4096U) && (((const uint32_t *)h)[0] == 0x5354524DU) && ((((const uint32_t *)h)[1] & 1U) != 0U);
 }
+static void gcl_stream_mark_gr(CUstream h, uint64_t epoch, uint32_t tag);
 /* Under dev_cs, prove only the last nonblocking graph is outstanding on
  * GR. Earlier work from the upload stream must be complete before CE2
  * can proceed. Never retire the graph's fence when only CE2 completes. */
@@ -545,6 +562,12 @@ static inline LONG64 qp_now(void) {
 static gcl_drv_buf *g_last_buf = NULL;
 static gcl_drv_dev g_devs[GCL_MAX_DEVS];
 static int g_ndevs = 0;
+static CRITICAL_SECTION *gcl_handle_um_cs(HANDLE h) {
+    for (int i = 0; i < g_ndevs; i++) {
+        if (g_devs[i].h == h && g_devs[i].um_cs_init) return &g_devs[i].um_cs;
+    }
+    return g_cs_init ? &g_um_cs : NULL;
+}
 static __declspec(thread) int g_cur_dev = 0;
 static __declspec(thread) int g_ctx_stack[64];
 static __declspec(thread) int g_ctx_sp = 0;
@@ -654,8 +677,9 @@ static CUresult flush_dev_w32_why(int dev, int why) {
     if (!g_no_um_gpfifo && dc->um_ready && dc->um.push_va != 0ULL && dc->um.push_bytes >= 8192U && cnt <= 128U) {
         /* Any regular IOCTL can republish PUT, bank tags and CE state.
          * Serialize its snapshot with UM through doorbell publication.
-         * Lock order: dev_cs, then g_um_cs. P2P already uses dev_cs. */
-        if (g_cs_init) EnterCriticalSection(&g_um_cs);
+         * Lock order: dev_cs, then per-device um_cs. */
+        CRITICAL_SECTION *ucs = gcl_dev_um_cs(dc);
+        if (ucs) EnterCriticalSection(ucs);
         volatile uint32_t *um_state = (volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x100);
         if (um_state[3] == dc->um.userd_sel && (um_state[4] & 1U) == 0U) {
             volatile uint32_t *sem = (volatile uint32_t *)(uintptr_t)dc->um.sem_va;
@@ -719,12 +743,12 @@ static CUresult flush_dev_w32_why(int dev, int why) {
                 *doorbell = dc->um.runlist << 16;
                 dc->hw_pending = 1;
                 dc->pending_tag = tag;
-                if (g_cs_init) LeaveCriticalSection(&g_um_cs);
+                if (ucs) LeaveCriticalSection(ucs);
                 if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
                 return CUDA_SUCCESS;
             }
         }
-        if (g_cs_init) LeaveCriticalSection(&g_um_cs);
+        if (ucs) LeaveCriticalSection(ucs);
     }
     uint64_t local_va[128];
     uint32_t local_val[128];
@@ -802,8 +826,9 @@ static CUresult flush_dev_batch_impl(int dev) {
         dc->um.push_va != 0ULL && dc->um.push_bytes >= 8192U && dc->um.cb_bytes >= (64U * 8192U) && dc->um.qmd_bytes >= (64U * 4096U)) {
         /* Any regular IOCTL can republish PUT, bank tags and CE state.
          * Serialize its snapshot with UM through doorbell publication.
-         * Lock order: dev_cs, then g_um_cs. P2P already uses dev_cs. */
-        if (g_cs_init) EnterCriticalSection(&g_um_cs);
+         * Lock order: dev_cs, then per-device um_cs. */
+        CRITICAL_SECTION *ucs = gcl_dev_um_cs(dc);
+        if (ucs) EnterCriticalSection(ucs);
         volatile uint32_t *um_state = (volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x100);
         if (um_state[3] == dc->um.userd_sel && (um_state[4] & 1U) == 0U) {
             uint64_t lmem_va = ((uint64_t)um_state[13] << 32) | (uint64_t)um_state[12];
@@ -835,10 +860,51 @@ static CUresult flush_dev_batch_impl(int dev) {
                 uint64_t *ring = (uint64_t *)(uintptr_t)dc->um.ring_va;
                 volatile uint32_t *gp_put = (volatile uint32_t *)(uintptr_t)(dc->um.userd_va + dc->um.gp_put_off);
                 volatile uint32_t *doorbell = (volatile uint32_t *)(uintptr_t)(dc->um.doorbell_va + dc->um.doorbell_off);
-                uint32_t bank = um_state[5] & 1U;
-                uint32_t next_bank = bank ^ 1U;
-                uint32_t slot_base = bank * 32U;
-                uint32_t wait_tag = um_state[6U + bank];
+                if (dc->um_ring_epoch != dc->um_epoch) {
+                    dc->um_slot_cursor = 0U;
+                    dc->um_push_cursor = 0U;
+                    dc->um_last_bt0 = 0U;
+                    dc->um_last_bt1 = 0U;
+                    memset(dc->um_slot_tag, 0, sizeof(dc->um_slot_tag));
+                    memset(dc->um_push_tag, 0, sizeof(dc->um_push_tag));
+                    dc->um_ring_epoch = dc->um_epoch;
+                }
+                if (um_state[0] == 0U) {
+                    dc->um_slot_cursor = 0U;
+                    dc->um_push_cursor = 0U;
+                    dc->um_last_bt0 = 0U;
+                    dc->um_last_bt1 = 0U;
+                    memset(dc->um_slot_tag, 0, sizeof(dc->um_slot_tag));
+                    memset(dc->um_push_tag, 0, sizeof(dc->um_push_tag));
+                } else {
+                    uint32_t bt0 = um_state[6], bt1 = um_state[7];
+                    if (bt0 != dc->um_last_bt0) {
+                        if (bt0) {
+                            for (uint32_t k = 0; k < 32U; k++)
+                                if (!dc->um_slot_tag[k] || (int32_t)(bt0 - dc->um_slot_tag[k]) > 0) dc->um_slot_tag[k] = bt0;
+                            for (uint32_t k = 0; k < 16U; k++)
+                                if (!dc->um_push_tag[k] || (int32_t)(bt0 - dc->um_push_tag[k]) > 0) dc->um_push_tag[k] = bt0;
+                        }
+                        dc->um_last_bt0 = bt0;
+                    }
+                    if (bt1 != dc->um_last_bt1) {
+                        if (bt1) {
+                            for (uint32_t k = 32U; k < 64U; k++)
+                                if (!dc->um_slot_tag[k] || (int32_t)(bt1 - dc->um_slot_tag[k]) > 0) dc->um_slot_tag[k] = bt1;
+                            for (uint32_t k = 16U; k < 32U; k++)
+                                if (!dc->um_push_tag[k] || (int32_t)(bt1 - dc->um_push_tag[k]) > 0) dc->um_push_tag[k] = bt1;
+                        }
+                        dc->um_last_bt1 = bt1;
+                    }
+                }
+                uint32_t slot_base = dc->um_slot_cursor;
+                if (slot_base + n > 64U) slot_base = 0U;
+                uint32_t push_slot = dc->um_push_cursor & 31U;
+                uint32_t wait_tag = dc->um_push_tag[push_slot];
+                for (uint32_t s = 0; s < n; s++) {
+                    uint32_t st = dc->um_slot_tag[slot_base + s];
+                    if (st && (!wait_tag || (int32_t)(st - wait_tag) > 0)) wait_tag = st;
+                }
                 int bank_ok = 1;
                 if (wait_tag) {
                     uint32_t sp = 0U;
@@ -869,7 +935,12 @@ static CUresult flush_dev_batch_impl(int dev) {
                     const uint64_t va_sem = 0x8040400000ULL + 12ULL * 4096ULL;
                     const uint64_t va_cb3 = 0xBF80410000ULL;
                     const uint64_t va_cb4 = 0xBF80420000ULL;
-                    if (!tag) { tag = 1U; *sem = 0U; }
+                    if (!tag) {
+                        tag = 1U;
+                        *sem = 0U;
+                        memset(dc->um_slot_tag, 0, sizeof(dc->um_slot_tag));
+                        memset(dc->um_push_tag, 0, sizeof(dc->um_push_tag));
+                    }
 
                     for (uint32_t s = 0; s < n; s++) {
                         const GCL6_LAUNCH_EX *l = &dc->batch[s];
@@ -924,7 +995,7 @@ static CUresult flush_dev_batch_impl(int dev) {
                     }
 
                     uint64_t va_qmd_head = 0x8040400000ULL + (144ULL + (uint64_t)slot_base) * 4096ULL;
-                    uint32_t *push = (uint32_t *)((uint8_t *)(uintptr_t)dc->um.push_va + (size_t)bank * 4096U);
+                    uint32_t *push = (uint32_t *)((uint8_t *)(uintptr_t)dc->um.push_va + (size_t)push_slot * 256U);
                     int32_t need_prev_wait = (um_state[31] == 0U && prev_tag != 0U && tag != 1U && (int32_t)(*sem - prev_tag) < 0) ? 1 : 0;
                     int32_t need_ce2_wait = 0;
                     if (ce2_need) {
@@ -934,21 +1005,27 @@ static CUresult flush_dev_batch_impl(int dev) {
                     }
                     int32_t need_state = (um_state[30] == 0U) ? 1 : 0;
                     uint32_t nw = (uint32_t)gcl_cuda_rs_pb_emit_um_batch(
-                        push, 1024U, need_prev_wait, va_sem, prev_tag,
+                        push, 64U, need_prev_wait, va_sem, prev_tag,
                         need_ce2_wait, va_sem + 0x380ULL, ce2_pend,
                         need_state, um_state[20], lmem_va, lmem_tpc,
                         (um_state[24] & 1U) ? 1 : 0, 0xBF80448000ULL, 0xBF80440000ULL,
                         va_qmd_head);
                     if (need_state) um_state[30] = 1U;
 
-                    uint64_t va_push = 0x8040400000ULL + (208ULL + (uint64_t)bank) * 4096ULL;
+                    uint64_t va_push = 0x8040400000ULL + 208ULL * 4096ULL + (uint64_t)push_slot * 256ULL;
                     ring[next_put] = gcl_cuda_rs_pb_gpfifo_entry(va_push, nw);
                     next_put = (next_put + 1U) & 511U;
 
+                    for (uint32_t s = 0; s < n; s++) dc->um_slot_tag[slot_base + s] = tag;
+                    dc->um_push_tag[push_slot] = tag;
+                    dc->um_slot_cursor = (slot_base + n) & 63U;
+                    dc->um_push_cursor = (push_slot + 1U) & 31U;
+
                     um_state[0] = tag;
                     um_state[1] = next_put;
-                    um_state[5] = next_bank;
-                    um_state[6U + bank] = tag;
+                    um_state[5] = (slot_base < 32U) ? 1U : 0U;
+                    if (slot_base < 32U || push_slot < 16U) { um_state[6] = tag; dc->um_last_bt0 = tag; }
+                    if (slot_base + n > 32U || push_slot >= 16U) { um_state[7] = tag; dc->um_last_bt1 = tag; }
                     um_state[8] = tag;
                     um_state[31] = 0U;
                     _mm_sfence();
@@ -975,14 +1052,20 @@ static CUresult flush_dev_batch_impl(int dev) {
                     dc->hw_pending = 1;
                     dc->pending_tag = tag;
                     dc->um_dirty = 1;
-                    if (g_cs_init) LeaveCriticalSection(&g_um_cs);
+                    for (uint32_t k = 0; k < n; k++) {
+                        if (dc->batch_stream[k]) {
+                            gcl_stream_mark_gr(dc->batch_stream[k], dc->um_epoch, tag);
+                            dc->batch_stream[k] = NULL;
+                        }
+                    }
+                    if (ucs) LeaveCriticalSection(ucs);
                     if (g_um_stats) InterlockedIncrement64(&g_st_um);
                     if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
                     return CUDA_SUCCESS;
                 }
             }
         }
-        if (g_cs_init) LeaveCriticalSection(&g_um_cs);
+        if (ucs) LeaveCriticalSection(ucs);
     }
 
     if (n == 1 && dc->batch[0].prog_id != 0xFFFFU &&
@@ -1041,11 +1124,12 @@ static CUresult flush_dev_batch_impl(int dev) {
                 (unsigned long long)rep[4], (uint32_t)rep[5], (uint32_t)(rep[5] >> 32),
                 (uint32_t)rep[6], (uint32_t)(rep[6] >> 32),
                 (uint32_t)rep[7], (uint32_t)(rep[7] >> 32));
-        for (uint32_t i = 0; i < n && i < 3; i++) {
+        for (uint32_t i = 0; i < n && i < 16; i++) {
             GCL6_LAUNCH_EX *it = &dc->batch[i];
-            fprintf(stderr, "[nvcuda]   it[%u]: pid=%u g=%u,%u,%u b=%u,%u,%u regs=%u sh=%u pb=%u\n",
-                    i, it->prog_id, it->grid[0], it->grid[1], it->grid[2],
-                    it->block[0], it->block[1], it->block[2], it->regs, it->shared_bytes, it->param_bytes);
+            fprintf(stderr, "[nvcuda]   it[%u]: pid=%u cva=0x%llx g=%u,%u,%u b=%u,%u,%u regs=%u sh=%u lm=%u pb=%u\n",
+                    i, it->prog_id, (unsigned long long)dc->batch_code_va[i],
+                    it->grid[0], it->grid[1], it->grid[2],
+                    it->block[0], it->block[1], it->block[2], it->regs, it->shared_bytes, it->lmem_bytes, it->param_bytes);
         }
         fflush(stderr);
         int is_hw_fault = ((rep[2] & 1ULL) != 0ULL) && ((int32_t)(uint32_t)rep[3] != 0);
@@ -1071,6 +1155,12 @@ static CUresult flush_dev_batch_impl(int dev) {
     dc->um_dirty = 1;
     dc->hw_pending = 1;
     dc->pending_tag = (uint32_t)b.rep[3];
+    for (uint32_t k = 0; k < n; k++) {
+        if (dc->batch_stream[k]) {
+            gcl_stream_mark_gr(dc->batch_stream[k], dc->um_epoch, dc->pending_tag);
+            dc->batch_stream[k] = NULL;
+        }
+    }
     if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
     return CUDA_SUCCESS;
 }
@@ -1698,6 +1788,10 @@ DLLEXPORT CUresult cuInit(unsigned int Flags) {
             if (!dc->dev_cs_init) {
                 InitializeCriticalSection(&dc->dev_cs);
                 dc->dev_cs_init = 1;
+            }
+            if (!dc->um_cs_init) {
+                InitializeCriticalSection(&dc->um_cs);
+                dc->um_cs_init = 1;
             }
             g_ndevs++;
         }
@@ -4470,6 +4564,11 @@ static CUresult ensure_prog_loaded_dev(gcl_drv_func *fn, int dev) {
     fn->prog_id_dev[dev] = (uint32_t)load_rep[2];
     fn->code_va_dev[dev] = load_rep[3];
     fn->cb2_va_dev[dev] = load_rep[4];
+    if (!load_rep[3]) {
+        fprintf(stderr, "[nvcuda] CODE_ARENA_MISS dev=%d pid=%u fn=%s text=%zu c2=%zu\n",
+                dev, (uint32_t)load_rep[2], fn->name, fn->text_sz, fn->c2_sz);
+        fflush(stderr);
+    }
     if (dev == fn->dev) {
         fn->prog_id = (uint32_t)load_rep[2];
         fn->code_va = load_rep[3];
@@ -4608,6 +4707,7 @@ static CUresult gcl_enqueue_kernel_locked(gcl_drv_dev *dc, int ldev, gcl_drv_fun
     dc->batch_cb3_sz[dc->nbatch] = dc->batch_cb3_va[dc->nbatch] ? (uint32_t)fn->mod->constants[ldev].cb3_sz : 0U;
     dc->batch_cb4_va[dc->nbatch] = (fn->mod && fn->mod->constants[ldev].cb4_va) ? fn->mod->constants[ldev].cb4_va : 0ULL;
     dc->batch_cb4_sz[dc->nbatch] = dc->batch_cb4_va[dc->nbatch] ? (uint32_t)fn->mod->constants[ldev].cb4_sz : 0U;
+    dc->batch_stream[dc->nbatch] = hStream;
     {
         uint64_t cur_st = (uint64_t)(uintptr_t)hStream;
         int cur_nb = gcl_stream_is_nb_raw(hStream);
@@ -4761,12 +4861,22 @@ typedef struct {
     volatile LONG *host_pending_ptr;
     volatile LONG *write_pending_ptr;
     volatile LONG *wait_host_pending;
+    uint32_t last_gr_tag;
+    uint64_t last_tag_epoch;
 } gcl_drv_stream;
 static volatile LONG g_stream_hp_pool[256] = { 0 };
 static volatile LONG g_stream_wr_pool[256] = { 0 };
 static volatile LONG64 g_next_stream_id = 100;
 static int gcl_is_stream(CUstream h) {
     return ((uintptr_t)h > 4096U) && (((const gcl_drv_stream *)h)->magic == GCL_STREAM_MAGIC);
+}
+static void gcl_stream_mark_gr(CUstream h, uint64_t epoch, uint32_t tag) {
+    if (!tag || !gcl_is_stream(h)) return;
+    gcl_drv_stream *s = (gcl_drv_stream *)h;
+    if (s->last_tag_epoch != epoch || !s->last_gr_tag || (int32_t)(tag - s->last_gr_tag) > 0) {
+        s->last_tag_epoch = epoch;
+        s->last_gr_tag = tag;
+    }
 }
 DLLEXPORT CUresult cuStreamCreateWithPriority(CUstream *phStream, unsigned int flags, int priority);
 DLLEXPORT CUresult cuStreamCreate(CUstream *phStream, unsigned int Flags) {
@@ -4852,6 +4962,27 @@ DLLEXPORT CUresult cuStreamSynchronize(CUstream hStream) {
     if (dev>=0 && dev<g_ndevs && hStream && g_devs[dev].dev_cs_init) {
         gcl_drv_dev *dc=&g_devs[dev];
         EnterCriticalSection(&dc->dev_cs);
+        if (gcl_is_stream(hStream) && gcl_stream_is_nb_raw(hStream) && dc->um_ready && dc->um.sem_va) {
+            gcl_drv_stream *s = (gcl_drv_stream *)hStream;
+            int has_queued = 0;
+            for (uint32_t i = 0; i < dc->nbatch; i++) {
+                if (dc->batch_stream[i] == hStream) { has_queued = 1; break; }
+            }
+            volatile uint32_t *sem = (volatile uint32_t *)(uintptr_t)dc->um.sem_va;
+            int gr_done = (s->last_tag_epoch != dc->um_epoch) ||
+                          (s->last_gr_tag == 0U) ||
+                          ((int32_t)(*sem - s->last_gr_tag) >= 0);
+            if (!has_queued && !dc->d2d_q_cnt && !dc->w32_cnt && gr_done) {
+                volatile uint32_t *state = (volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x100);
+                uint32_t tail = state[17];
+                CUresult r = gcl_wait_ce2_tag(dc, tail);
+                LeaveCriticalSection(&dc->dev_cs);
+                if (s->host_pending_ptr) gcl_wait_host_pending(s->host_pending_ptr);
+                if (s->write_pending_ptr) gcl_wait_host_pending(s->write_pending_ptr);
+                if (s->wait_host_pending) { gcl_wait_host_pending(s->wait_host_pending); s->wait_host_pending = NULL; }
+                return r;
+            }
+        }
         if (dc->ce_upload_stream==(uint64_t)(uintptr_t)hStream &&
             gcl_independent_graph(dc,hStream)) {
             /* A later upload can share this CE queue. Include the current
@@ -7901,7 +8032,8 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                 dc->um.push_va != 0ULL && dc->um.push_bytes >= (24U * 4096U) &&
                 dc->um.sem_va != 0ULL && dc->um.ring_va != 0ULL &&
                 dc->um.userd_va != 0ULL && dc->um.doorbell_va != 0ULL) {
-                if (g_cs_init) EnterCriticalSection(&g_um_cs);
+                CRITICAL_SECTION *ucs = gcl_dev_um_cs(dc);
+                if (ucs) EnterCriticalSection(ucs);
                 volatile uint32_t *um_state = (volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x100);
                 if (um_state[3] == dc->um.userd_sel && (um_state[4] & 1U) == 0U && um_state[30] == 1U) {
                     volatile uint32_t *sem = (volatile uint32_t *)(uintptr_t)dc->um.sem_va;
@@ -7913,7 +8045,7 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                         dc->um_gr_ring_next = 0U;
                         dc->um_gr_ring_epoch = dc->um_epoch;
                     }
-                    uint32_t rslot = dc->um_gr_ring_next & 15U;
+                    uint32_t rslot = dc->um_gr_ring_next & 31U;
                     int slot_ok = 1;
                     if (g->seg_last_epoch[off] == dc->um_epoch && g->seg_last_tag[off] != 0U) {
                         uint32_t wt = g->seg_last_tag[off], sp = 0U;
@@ -7946,14 +8078,14 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                             *sem = 0U;
                             memset(dc->um_gr_ring_tag, 0, sizeof(dc->um_gr_ring_tag));
                         }
-                        uint32_t *gslot = (uint32_t *)((uint8_t *)(uintptr_t)dc->um.push_va + 23U * 4096U + (size_t)rslot * 256U);
-                        uint64_t va_slot = 0x8040400000ULL + (208ULL + 23ULL) * 4096ULL + (uint64_t)rslot * 256ULL;
+                        uint32_t *gslot = (uint32_t *)((uint8_t *)(uintptr_t)dc->um.push_va + 23U * 4096U + (size_t)rslot * 128U);
+                        uint64_t va_slot = 0x8040400000ULL + (208ULL + 23ULL) * 4096ULL + (uint64_t)rslot * 128ULL;
                         uint32_t gnw = 0U;
                         if (um_state[31] == 0U && prev_tag != 0U && tag != 1U && (int32_t)(*sem - prev_tag) < 0) {
-                            gnw += (uint32_t)gcl_cuda_rs_pb_emit_sem_execute(gslot + gnw, 64U - gnw, va_sem, prev_tag, 0x00000003U);
+                            gnw += (uint32_t)gcl_cuda_rs_pb_emit_sem_execute(gslot + gnw, 32U - gnw, va_sem, prev_tag, 0x00000003U);
                         }
                         if (ce2_need && (int32_t)(*(volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x380) - ce2_pend) < 0) {
-                            gnw += (uint32_t)gcl_cuda_rs_pb_emit_sem_execute(gslot + gnw, 64U - gnw, va_sem + 0x380ULL, ce2_pend, 0x00001003U);
+                            gnw += (uint32_t)gcl_cuda_rs_pb_emit_sem_execute(gslot + gnw, 32U - gnw, va_sem + 0x380ULL, ce2_pend, 0x00001003U);
                             um_state[18] = ce2_pend;
                         } else if (ce2_need) {
                             um_state[18] = ce2_pend;
@@ -7965,11 +8097,11 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                             }
                             ring[next_put] = gcl_cuda_rs_pb_gpfifo_entry(g->seg_dag_push_va[off], g->seg_dag_push_words[off]);
                             next_put = (next_put + 1U) & 511U;
-                            gcl_cuda_rs_pb_emit_sem_execute(gslot + 16, 48U, va_sem, tag, 0x00100001U);
+                            gcl_cuda_rs_pb_emit_sem_execute(gslot + 16, 16U, va_sem, tag, 0x00100001U);
                             ring[next_put] = gcl_cuda_rs_pb_gpfifo_entry(va_slot + 64ULL, 6U);
                             next_put = (next_put + 1U) & 511U;
                         } else {
-                            gnw += (uint32_t)gcl_cuda_rs_pb_emit_pcas2_launch(gslot + gnw, 64U - gnw, g->seg_start_qmd_va[off], va_sem, tag, 0x00100001U);
+                            gnw += (uint32_t)gcl_cuda_rs_pb_emit_pcas2_launch(gslot + gnw, 32U - gnw, g->seg_start_qmd_va[off], va_sem, tag, 0x00100001U);
                             ring[next_put] = gcl_cuda_rs_pb_gpfifo_entry(va_slot, gnw);
                             next_put = (next_put + 1U) & 511U;
                         }
@@ -7986,14 +8118,14 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                         g->seg_last_tag[off] = tag;
                         g->seg_last_epoch[off] = dc->um_epoch;
                         dc->um_gr_ring_tag[rslot] = tag;
-                        dc->um_gr_ring_next = (rslot + 1U) & 15U;
+                        dc->um_gr_ring_next = (rslot + 1U) & 31U;
                         dc->um_dirty = 1;
                         um_gr_tag = tag;
                         um_gr_done = 1;
                         if (qpc_prof_on()) InterlockedIncrement64(is_um_dag ? &g_qp_gl_um_dag : &g_qp_gl_um_lin);
                     }
                 }
-                if (g_cs_init) LeaveCriticalSection(&g_um_cs);
+                if (ucs) LeaveCriticalSection(ucs);
             }
             if (!um_gr_done) {
                             uint64_t pq[8] = { GCL6_MAGIC, GCL6_OP_GRAPH_EXEC, (uint64_t)g->seg_handle[off], 0, 0,0,0,0 };
@@ -8018,6 +8150,7 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
             }
             dc->hw_pending = 1;
             dc->pending_tag = um_gr_tag;
+            gcl_stream_mark_gr(hStream, dc->um_epoch, um_gr_tag);
             dc->nb_graph_tag = gcl_stream_is_nb_raw(hStream) ? dc->pending_tag : 0U;
             dc->nb_graph_stream = (uint64_t)(uintptr_t)hStream;
             dc->nb_graph_epoch = dc->um_epoch;

@@ -2931,6 +2931,7 @@ static __declspec(thread) uint64_t g_capture_id;
 static CUresult gcl_capture_peer(CUdeviceptr d, int dst, CUdeviceptr s, int src, size_t n, CUstream stream);
 static int gcl_is_capturing(CUstream stream);
 static void gcl_capture_push_aux(uint8_t kind, uint8_t uc, uint64_t dst, uint64_t src, size_t len, int dev, CUstream hStream);
+static int gcl_capture_push_ext_event(uint8_t kind, CUevent hEvent, int dev, CUstream hStream, uint32_t *out_idx);
 static void gcl_capture_push_aux32(uint8_t kind, uint32_t val32, uint64_t dst, uint64_t src, size_t len, int dev, CUstream hStream);
 static void gcl_capture_push_memset2d(uint8_t kind, uint32_t val32, uint64_t dst, size_t pitch, size_t width, size_t height, int dev, CUstream hStream);
 static CUresult gcl_capture_push_h2d_snapshot(uint64_t dst, const void *src, size_t len, int dev, CUstream hStream);
@@ -4905,13 +4906,24 @@ DLLEXPORT CUresult cuEventCreate(CUevent *phEvent, unsigned int Flags) {
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuEventDestroy_v2(CUevent hEvent) { if (hEvent) { gcl_drv_event *ev = (gcl_drv_event *)hEvent; if (ev->ipc_ev) CloseHandle(ev->ipc_ev); free(ev); } return CUDA_SUCCESS; }
-DLLEXPORT CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
+static CUresult cuEventRecord_impl(CUevent hEvent, CUstream hStream, unsigned int flags) {
     if (!hEvent) return CUDA_ERROR_INVALID_VALUE;
     gcl_drv_event *ev = (gcl_drv_event *)hEvent;
     int dev = gcl_is_stream(hStream) ? ((const gcl_drv_stream *)hStream)->dev : g_cur_dev;
     if (ev->dev != dev) return CUDA_ERROR_INVALID_HANDLE;
     if (dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_CONTEXT;
     if (gcl_is_capturing(hStream)) {
+        if (flags & 1U) {
+            /* CU_EVENT_RECORD_EXTERNAL: emit a real graph EVENT_RECORD node (kind=9)
+               so replay records the fence for host/external stream synchronization. */
+            uint32_t idx = 0;
+            if (!gcl_capture_push_ext_event(9, hEvent, dev, hStream, &idx))
+                return CUDA_ERROR_OUT_OF_MEMORY;
+            ev->capture_id = g_capture_id;
+            ev->cap_node_plus1 = (int32_t)idx + 1;
+            g_cap_ev_rec++;
+            return CUDA_SUCCESS;
+        }
         uint8_t si = gcl_cap_track_stream(hStream);
         int32_t last = g_cap_stream_last[si];
         if (g_cap_stream_xdep[si] > last) last = g_cap_stream_xdep[si];
@@ -4962,6 +4974,9 @@ DLLEXPORT CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
     }
     if (cs) LeaveCriticalSection(cs);
     return rc;
+}
+DLLEXPORT CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
+    return cuEventRecord_impl(hEvent, hStream, 0U);
 }
 /* Inspect only the recorded work, never clear pending state for a later
    submission. Unmapped and untagged work keeps the device fallback. */
@@ -7009,6 +7024,13 @@ static void gcl_capture_push_aux(uint8_t kind, uint8_t uc, uint64_t dst, uint64_
         g_cap_graph->meta->refs[idx] = (gcl_gnode_ref){ GCL_GNODE_MAGIC, idx, g_cap_graph };
     }
 }
+static int gcl_capture_push_ext_event(uint8_t kind, CUevent hEvent, int dev, CUstream hStream, uint32_t *out_idx) {
+    if (!g_cap_graph || g_cap_graph->count >= GCL_MAX_GRAPH_NODES) return 0;
+    uint32_t idx = g_cap_graph->count;
+    gcl_capture_push_aux(kind, 0, (uint64_t)(uintptr_t)hEvent, 0, 0, dev, hStream);
+    if (out_idx) *out_idx = idx;
+    return 1;
+}
 /* Peer virtual addresses may overlap. Never lower this node to a local
  * copy kernel, and keep the graph on its original execution device. */
 static CUresult gcl_capture_peer(CUdeviceptr d, int dst, CUdeviceptr s, int src, size_t n, CUstream stream) {
@@ -8225,15 +8247,24 @@ DLLEXPORT CUresult cuStreamIsCapturing(CUstream hStream, int *captureStatus) {
 }
 DLLEXPORT CUresult cuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int Flags) {
     if (Flags & ~1U) return CUDA_ERROR_INVALID_VALUE;
-    if (g_capturing && hEvent && ((gcl_drv_event *)hEvent)->capture_id == g_capture_id) {
+    if (!hEvent) return CUDA_ERROR_INVALID_VALUE;
+    if (gcl_is_capturing(hStream) && (Flags & 1U)) {
+        /* CU_EVENT_WAIT_EXTERNAL: emit a real graph EVENT_WAIT node (kind=10). */
+        int wdev = gcl_is_stream(hStream) ? ((const gcl_drv_stream *)hStream)->dev : g_cur_dev;
+        if (!g_cap_graph || g_cap_graph->count >= GCL_MAX_GRAPH_NODES)
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        gcl_capture_push_aux(10, 0, (uint64_t)(uintptr_t)hEvent, 0, 0, wdev, hStream);
+        g_cap_ev_wait++;
+        return CUDA_SUCCESS;
+    }
+    if (g_capturing && ((gcl_drv_event *)hEvent)->capture_id == g_capture_id) {
         if (g_cap_nstreams >= 32 && !gcl_is_capturing(hStream)) return CUDA_ERROR_NOT_SUPPORTED;
         uint8_t si = gcl_cap_track_stream(hStream);
-        int32_t evn = hEvent ? (((gcl_drv_event *)hEvent)->cap_node_plus1 - 1) : -1;
+        int32_t evn = (((gcl_drv_event *)hEvent)->cap_node_plus1 - 1);
         if (evn >= 0 && evn > g_cap_stream_xdep[si]) g_cap_stream_xdep[si] = evn;
         g_cap_ev_wait++;
         return CUDA_SUCCESS;
     }
-    if (!hEvent) return CUDA_ERROR_INVALID_VALUE;
     const gcl_drv_event *ev=(const gcl_drv_event*)hEvent;
     int dev=gcl_is_stream(hStream) ? ((const gcl_drv_stream*)hStream)->dev : g_cur_dev;
     if (!ev->ipc_ev && ev->recorded && ev->dev == dev && ev->host_pending_ptr &&
@@ -8496,7 +8527,7 @@ DLLEXPORT CUresult cuStreamGetDevice(CUstream hStream, CUdevice *device) {
 }
 DLLEXPORT CUresult cuEventRecordWithFlags(CUevent hEvent, CUstream hStream, unsigned int flags) {
     if (flags & ~1U) return CUDA_ERROR_INVALID_VALUE;
-    return cuEventRecord(hEvent, hStream);
+    return cuEventRecord_impl(hEvent, hStream, flags);
 }
 DLLEXPORT CUresult cuThreadExchangeStreamCaptureMode(int *mode) {
     if (mode) *mode = 0; /* CU_STREAM_CAPTURE_MODE_GLOBAL */

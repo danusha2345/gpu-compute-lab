@@ -911,7 +911,7 @@ VOID Gcl6EvtIoDeviceControl(
             lens[3] = PAGE_SIZE;
             lens[4] = PAGE_SIZE;
             lens[5] = PAGE_SIZE;
-            lens[6] = 24U * PAGE_SIZE;                             /* 96 KiB: PushBuf Bank 0..1 + UM graph ring page 23 */
+            lens[6] = 32U * PAGE_SIZE;                             /* 96 KiB: PushBuf Bank 0..1 + UM graph ring page 23 */
             cts[0] = MmCached; cts[1] = MmCached; cts[2] = MmCached; cts[3] = MmCached;
             cts[4] = MmNonCached; cts[5] = MmNonCached; cts[6] = MmCached;
             if (ext->UmProcess) {

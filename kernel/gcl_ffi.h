@@ -76,5 +76,41 @@ void gcl_boot_release(void *ctx, u32 step);
 int gcl_boot_report(void *ctx, u64 epoch, u32 fault, int rc, u32 retained);
 int gcl_edu_register(void);
 void gcl_edu_unregister(void);
+/* GSP-RM-safe sliding BAR1 VRAM window helpers (kernel/mmu_pte.rs + kernel/bar1_window.rs). */
+struct gcl_bar1_plan {
+    u64 map_base;
+    u64 map_bytes;
+    u64 n_pd0;
+    u64 total_pages;
+    u64 pd2_pa;
+    u64 pd1_pa;
+    u64 pd0_pa;
+    u64 new_free_limit;
+    u64 new_span_pages;
+};
+struct gcl_bar1_rebind_seq {
+    u64 inst_pa;
+    u32 needs_ampere_rebind;
+    u32 inv_cmd;
+    u32 inv_pdb;
+    u32 inv_upper;
+    u32 write_pdb_regs;
+    u32 _pad;
+};
+u64 gcl_mmu_pde_vid(u64 pa);
+u64 gcl_mmu_bar1_pte_vid(u64 pa);
+u64 gcl_bar1_rebind_check(u32 block_reg, u64 fb_len);
+u32 gcl_bar1_is_ampere(u32 boot0);
+u32 gcl_bar1_inv_cmd(u32 boot0);
+u64 gcl_bar1_pd0_slot_offset(u64 page_2m_index);
+u32 gcl_bar1_plan(u64 bar1_len, u64 vram_bytes, u64 vram_free_base,
+                  u64 vram_free_limit, u64 span_start_page, u64 span_pages,
+                  struct gcl_bar1_plan *out);
+u32 gcl_bar1_slide_base(u64 cur_base, u64 map_bytes, u64 vram_free_limit,
+                        u64 target_pa, u64 length, u64 *out_new_base);
+u32 gcl_bar1_rebind_seq(u32 boot0, u32 block_reg, u64 fb_len, u64 root_pa,
+                        struct gcl_bar1_rebind_seq *out);
+u32 gcl_bar1_build_tables(const struct gcl_bar1_plan *plan, u64 *pd2_out,
+                          u64 *pd1_out, u64 *pd0_out, size_t pd0_cap_u64);
 
 #endif

@@ -9,6 +9,12 @@ mod gpfifo;
 #[allow(dead_code)]
 #[cfg_attr(test, path = "../nv_mmu.rs")]
 mod nv_mmu;
+#[allow(dead_code)]
+#[cfg_attr(test, path = "../mmu_pte.rs")]
+mod mmu_pte;
+#[allow(dead_code)]
+#[cfg_attr(test, path = "../bar1_window.rs")]
+mod bar1_window;
 mod rate;
 
 #[unsafe(no_mangle)]

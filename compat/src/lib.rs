@@ -5,6 +5,7 @@ mod cuda;
 mod opencl;
 mod placement;
 mod transport;
+mod um_ring;
 mod vk;
 
 use std::sync::{Arc, Mutex, OnceLock};

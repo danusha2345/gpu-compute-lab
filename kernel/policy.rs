@@ -65,6 +65,8 @@ mod ce_pushbuf;
 mod mmu_pte;
 #[cfg(any(test, gcl_hardware))]
 mod span_alloc;
+#[cfg(any(test, gcl_hardware))]
+mod bar1_window;
 
 const VGA: u32 = 0x0300;
 const COMPUTE_3D: u32 = 0x0302;

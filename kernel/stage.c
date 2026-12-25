@@ -3590,3 +3590,17 @@ ssize_t gcl_stage_show(struct gcl_stage *s, char *buf)
     mutex_unlock(&s->lock);
     return rc;
 }
+
+int gcl_rm_take(struct gcl_port *port, u32 *cmd, u8 **buf, u32 *len);
+void gcl_rm_done(struct gcl_port *port, int rc, u32 nv_status, u32 out_len);
+
+int gcl_rm_take(struct gcl_port *port, u32 *cmd, u8 **buf, u32 *len)
+{
+	(void)port; (void)cmd; (void)buf; (void)len;
+	return 0;
+}
+
+void gcl_rm_done(struct gcl_port *port, int rc, u32 nv_status, u32 out_len)
+{
+	(void)port; (void)rc; (void)nv_status; (void)out_len;
+}

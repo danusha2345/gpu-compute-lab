@@ -1009,7 +1009,7 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
             spec.cb0_va = vaCb;
             spec.cb0_size = 0x160U + 4096U;
             spec.qmd5 = (s == 0 && Hw->DataDirty) ? (0x3fU << 26)
-                      : (useMeta ? (s == 0 ? (0x28U << 26) : (0x08U << 26))
+                      : (useMeta ? (s == 0 ? (0x28U << 26) : (0x28U << 26))
                       : (codeChanged ? (0x3fU << 26) : 0U));
             spec.code_va = useMeta ? Hw->PendingMeta[s].CodeVa : vaCode;
             spec.code_bytes = useMeta ? Hw->PendingMeta[s].CodeBytes : Hw->PendingCodeBytes;
@@ -1038,7 +1038,7 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
         } else {
             qmd[23] = (barriers << 27);
             qmd[5] = (s == 0 && Hw->DataDirty) ? (0x3fU << 26)
-                   : (useMeta ? (s == 0 ? (0x28U << 26) : (0x08U << 26))
+                   : (useMeta ? (s == 0 ? (0x28U << 26) : (0x28U << 26))
                    : (codeChanged ? (0x3fU << 26) : 0U));
             qmd[12] = cb[3];
             qmd[13] = cb[4];
@@ -4826,7 +4826,7 @@ NTSTATUS GclHwGraphBuild(
         spec.boot0 = Hw->Boot0;
         spec.cb0_va = vaCb;
         spec.cb0_size = cbSz;
-        spec.qmd5 = (s == 0U) ? (0x28U << 26) : (0x08U << 26);
+        spec.qmd5 = (s == 0U) ? (0x28U << 26) : (0x28U << 26);
         spec.code_va = sCodeVa;
         spec.code_bytes = m->CodeBytes;
         spec.is_last_batch = (s + 1U == Count) ? 1U : 0U;
@@ -5046,7 +5046,7 @@ NTSTATUS GclHwGraphUpdate(
         spec.boot0 = Hw->Boot0;
         spec.cb0_va = vaCb;
         spec.cb0_size = cbSz;
-        spec.qmd5 = (s == 0U) ? (0x28U << 26) : (0x08U << 26);
+        spec.qmd5 = (s == 0U) ? (0x28U << 26) : (0x28U << 26);
         spec.code_va = sCodeVa;
         spec.code_bytes = m->CodeBytes;
         spec.is_last_batch = (s + 1U == Count) ? 1U : 0U;

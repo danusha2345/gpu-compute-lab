@@ -40,7 +40,7 @@ pub struct UmQmdNodeSpec {
     pub cb3_va: u64,
     pub cb4_va: u64,
     pub cb4_bytes: u32,
-    pub pad: u32,
+    pub cb0_size_bytes: u32,
 }
 
 const _: () = {
@@ -121,7 +121,7 @@ pub fn build_um_qmd_node(qmd: &mut [u32; 64], spec: &UmQmdNodeSpec) {
             0x28u32 << 26
         }
     } else {
-        0x08u32 << 26
+        0x28u32 << 26
     };
     qmd[11] = (if spec.is_last != 0 { 1u32 << 16 } else { 0 }) | (1u32 << 26);
     qmd[12] = gx;
@@ -141,8 +141,13 @@ pub fn build_um_qmd_node(qmd: &mut [u32; 64], spec: &UmQmdNodeSpec) {
         qmd[25] = ((spec.sem_va >> 32) as u32) | (1u32 << 19) | (1u32 << 23) | (1u32 << 30);
         qmd[26] = spec.sem_tag;
     }
+    let cb0_sz = if spec.cb0_size_bytes != 0 {
+        spec.cb0_size_bytes.min(GCL_CB_MAX_BYTES)
+    } else {
+        GCL_UM_CB0_SIZE_BYTES
+    };
     qmd[32] = spec.cb0_va as u32;
-    qmd[33] = ((spec.cb0_va >> 32) as u32) | (1u32 << 18) | ((GCL_UM_CB0_SIZE_BYTES / 16) << 19);
+    qmd[33] = ((spec.cb0_va >> 32) as u32) | (1u32 << 18) | ((cb0_sz.saturating_add(15) / 16) << 19);
 
     if spec.cb2_va != 0 && spec.cb2_bytes > 0 && spec.cb2_bytes <= GCL_CB_MAX_BYTES {
         let u = spec.cb2_bytes.saturating_add(15) / 16;
@@ -369,7 +374,7 @@ mod tests {
             cb3_va: 0,
             cb4_va: 0xBF80_4200_00,
             cb4_bytes: 16,
-            pad: 0,
+            cb0_size_bytes: 0,
         };
         build_um_qmd_node(&mut qmd, &spec);
         assert_eq!(qmd[5], 0x3F << 26);
@@ -386,7 +391,7 @@ mod tests {
         last.is_first = 0;
         last.is_last = 1;
         build_um_qmd_node(&mut qmd, &last);
-        assert_eq!(qmd[5], 0x08 << 26);
+        assert_eq!(qmd[5], 0x28 << 26);
         assert_eq!(qmd[11], (1 << 16) | (1 << 26));
         assert_eq!(qmd[15], 0);
         assert_eq!(qmd[24], 0x4040_C000);

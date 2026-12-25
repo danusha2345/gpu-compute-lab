@@ -10,7 +10,9 @@ pub const EIFMT_SVAL: u8 = 4;
 
 pub const EIATTR_FRAME_SIZE: u8 = 0x11;
 pub const EIATTR_MIN_STACK_SIZE: u8 = 0x12;
+pub const EIATTR_PARAM_CBANK_OFF: u8 = 0x0A;
 pub const EIATTR_PARAM_CBANK: u8 = 0x17;
+pub const EIATTR_KPARAM_INFO_V2: u8 = 0x45;
 pub const EIATTR_CRS_STACK_SIZE: u8 = 0x1E;
 pub const EIATTR_MAX_STACK_SIZE: u8 = 0x23;
 pub const EIATTR_NUM_BARRIERS: u8 = 0x4C;
@@ -130,16 +132,20 @@ pub fn parse_nv_info_fn(
             }
         }
 
-        if fmt == EIFMT_SVAL && attr == EIATTR_PARAM_CBANK && asz == 12 {
+        if fmt == EIFMT_SVAL && (attr == EIATTR_PARAM_CBANK || attr == EIATTR_KPARAM_INFO_V2) && asz == 12 {
             let n = summary.nparams as usize;
             if n < max_params
-                && let (Some(ord), Some(off), Some(flags)) = (
+                && let (Some(ord), Some(off), Some(flags_or_sz)) = (
                     read_u16_le(nv_info_fn, p + 4),
                     read_u16_le(nv_info_fn, p + 6),
                     read_u32_le(nv_info_fn, p + 8),
                 )
             {
-                let psz = (flags >> 18) as u16;
+                let psz = if attr == EIATTR_KPARAM_INFO_V2 {
+                    flags_or_sz as u16
+                } else {
+                    (flags_or_sz >> 18) as u16
+                };
                 out_params[n] = GclKernelParam { ord, off, sz: psz };
                 summary.nparams = summary.nparams.saturating_add(1);
                 let end_byte = (off as u32).saturating_add(psz as u32);
@@ -277,6 +283,42 @@ pub fn apply_nv_info_mod(
         summary.max_stack_sz,
         summary.crs_sz,
     );
+}
+
+
+/// Extracts the `EIATTR_PARAM_CBANK` (0x0A) constant-bank offset for kernel parameters.
+/// Defaults to `0x160` for standard CUDA kernels, or e.g. `0x1A80` for CUDA 12.1+/13.3
+/// extended parameter space (>4096 B).
+pub fn parse_nv_info_param_cbank_off(nv_info_fn: &[u8]) -> u32 {
+    let mut p: usize = 0;
+    while let Some(hdr_end) = p.checked_add(4) {
+        if hdr_end > nv_info_fn.len() {
+            break;
+        }
+        let fmt = nv_info_fn[p];
+        let attr = nv_info_fn[p + 1];
+        let Some(asz) = read_u16_le(nv_info_fn, p + 2) else {
+            break;
+        };
+        p = hdr_end;
+        if fmt == EIFMT_SVAL {
+            let Some(val_end) = p.checked_add(asz as usize) else {
+                break;
+            };
+            if val_end > nv_info_fn.len() {
+                break;
+            }
+            if attr == EIATTR_PARAM_CBANK_OFF && asz == 8 {
+                if let Some(cboff) = read_u16_le(nv_info_fn, p + 4) {
+                    if cboff >= 0x160 {
+                        return cboff as u32;
+                    }
+                }
+            }
+            p = val_end;
+        }
+    }
+    0x160
 }
 
 #[cfg(test)]

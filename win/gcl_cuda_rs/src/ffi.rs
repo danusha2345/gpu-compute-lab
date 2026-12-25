@@ -8,7 +8,7 @@ use crate::cond_graph::{
     valid_handle_flags,
 };
 use crate::elf_info::{
-    GclElfInfoSummary, GclKernelParam, apply_nv_info_mod, compute_lmem_bytes, parse_nv_info_fn,
+    GclElfInfoSummary, GclKernelParam, apply_nv_info_mod, compute_lmem_bytes, parse_nv_info_fn, parse_nv_info_param_cbank_off,
 };
 use crate::pushbuf::{
     emit_pcas2_launch, emit_sem_execute, emit_w32_batch, gpfifo_entry, method_hdr,
@@ -137,6 +137,14 @@ pub extern "C" fn gcl_cuda_rs_elf_info_parse_fn(
         *out_summary = summary;
     }
     1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_elf_info_param_cbank_off(data: *const u8, len: usize) -> u32 {
+    let Some(info) = (unsafe { slice_from_raw(data, len) }) else {
+        return 0x160;
+    };
+    parse_nv_info_param_cbank_off(info)
 }
 
 #[unsafe(no_mangle)]

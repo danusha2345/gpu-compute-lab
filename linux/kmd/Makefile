@@ -1,0 +1,23 @@
+obj-m := gcl_kmd.o
+gcl_kmd-y := gcl_kmd_linux.o gcl_hw.o gcl_policy_shim_linux.o gcl_policy.o
+
+ccflags-y += -I$(src) -DGCL_HARDWARE -Wno-unused-function -Wno-unused-variable -Wno-missing-prototypes -Wno-missing-declarations -Wno-declaration-after-statement -Wno-multichar
+
+targets += gcl_policy.S policy-raw.s
+clean-files += gcl_policy.S policy-raw.s
+
+GCL_RUSTC ?= rustc
+gcl_frame_flags := $(if $(filter y,$(CONFIG_FRAME_POINTER)),-C force-frame-pointers=yes)
+
+quiet_cmd_gclrs = RUST    $@
+      cmd_gclrs = $(GCL_RUSTC) --cfg gcl_hardware --edition=2024 --target=x86_64-unknown-none --crate-type=lib \
+                  -C opt-level=2 -C panic=abort -C no-redzone=yes -C code-model=kernel -C jump-tables=no $(gcl_frame_flags) \
+                  -C relocation-model=static --emit=asm -o $(obj)/policy-raw.s $< && \
+                  (echo '\#include <asm/linkage.h>'; \
+                   sed -E '/[.]prefalign/d; s/^[[:space:]]*retq?[[:space:]]*$$/ RET/; s/\*(memset|memcmp|memcpy)@GOTPCREL\(%rip\)/\1/; s/jmpq([[:space:]]+)(memset|memcmp|memcpy)/jmp\1\2/' $(obj)/policy-raw.s) > $@ && \
+                  awk '/GOTPCREL|(call|jmp)q?[[:space:]]+\*/ { print; exit 1 }' $@ || exit 1
+
+$(obj)/gcl_policy.S: $(src)/rs/policy.rs FORCE
+	$(call if_changed,gclrs)
+
+$(obj)/gcl_policy.o: $(obj)/gcl_policy.S

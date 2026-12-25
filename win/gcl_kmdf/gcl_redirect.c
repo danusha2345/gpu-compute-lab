@@ -59,6 +59,94 @@ static int match_dll_a(const char *s, const char *a, const char *b) {
     return _stricmp(base, a) == 0 || _stricmp(base, b) == 0;
 }
 
+static uint8_t *g_tramp_page = NULL;
+static size_t   g_tramp_off  = 0;
+
+/* Minimal Win64 prologue instruction length decoder (safe for non-RIP-relative prologues). */
+static int win64_insn_len(const uint8_t *p) {
+    int len = 0;
+    uint8_t rex = 0;
+    if ((p[0] & 0xF0) == 0x40) { rex = p[0]; len++; p++; }
+    uint8_t op = p[0];
+    if (op >= 0x50 && op <= 0x5F) return len + 1; /* push/pop reg */
+    if (op == 0x90) return len + 1;               /* nop */
+    if (op == 0x89 || op == 0x8B || op == 0x8D || op == 0x33 || op == 0x31) {
+        uint8_t modrm = p[1];
+        uint8_t mod = modrm >> 6, rm = modrm & 7;
+        if (mod == 0 && rm == 5) return -1; /* RIP-relative: abort */
+        int extra = 2;
+        if (mod != 3 && rm == 4) { /* SIB */
+            uint8_t sib = p[2];
+            extra++;
+            if (mod == 0 && (sib & 7) == 5) extra += 4;
+        }
+        if (mod == 1) extra += 1;
+        else if (mod == 2) extra += 4;
+        return len + extra;
+    }
+    if (op == 0x83) { /* sub/add rsp, imm8 */
+        uint8_t modrm = p[1];
+        if ((modrm >> 6) == 3) return len + 3;
+        return -1;
+    }
+    if (op == 0x81) { /* sub/add rsp, imm32 */
+        uint8_t modrm = p[1];
+        if ((modrm >> 6) == 3) return len + 6;
+        return -1;
+    }
+    if (op == 0xC7) { /* mov [reg+disp], imm32 */
+        uint8_t modrm = p[1];
+        uint8_t mod = modrm >> 6, rm = modrm & 7;
+        if (mod == 0 && rm == 5) return -1;
+        int extra = 2;
+        if (mod != 3 && rm == 4) extra++;
+        if (mod == 1) extra += 1;
+        else if (mod == 2) extra += 4;
+        return len + extra + 4;
+    }
+    (void)rex;
+    return -1;
+}
+
+static void *make_trampoline(void *target, void *detour) {
+    const uint8_t *p = (const uint8_t *)target;
+    int copy_len = 0;
+    while (copy_len < 12) {
+        int il = win64_insn_len(p + copy_len);
+        if (il <= 0 || copy_len + il > 32) return NULL;
+        copy_len += il;
+    }
+    if (!g_tramp_page) {
+        g_tramp_page = (uint8_t *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (!g_tramp_page) return NULL;
+    }
+    if (g_tramp_off + 64 > 4096) return NULL;
+    uint8_t *tramp = g_tramp_page + g_tramp_off;
+    g_tramp_off += 64;
+    memcpy(tramp, p, (size_t)copy_len);
+    /* jmp qword ptr [rip+0] -> target + copy_len (preserves all registers!) */
+    uint8_t *j = tramp + copy_len;
+    j[0] = 0xFF; j[1] = 0x25; j[2] = 0; j[3] = 0; j[4] = 0; j[5] = 0;
+    uint64_t resume = (uint64_t)(uintptr_t)(p + copy_len);
+    memcpy(j + 6, &resume, 8);
+    FlushInstructionCache(GetCurrentProcess(), tramp, 64);
+
+    /* Patch target entry once with 12-byte mov rax, detour; jmp rax (RAX is caller-saved at entry) */
+    DWORD old = 0;
+    VirtualProtect(target, (size_t)copy_len, PAGE_EXECUTE_READWRITE, &old);
+    uint8_t stub[12] = { 0x48, 0xB8, 0,0,0,0,0,0,0,0, 0xFF, 0xE0 };
+    uint64_t a = (uint64_t)(uintptr_t)detour;
+    memcpy(stub + 2, &a, 8);
+    memcpy(target, stub, 12);
+    for (int i = 12; i < copy_len; i++) ((uint8_t *)target)[i] = 0x90;
+    FlushInstructionCache(GetCurrentProcess(), target, (size_t)copy_len);
+    VirtualProtect(target, (size_t)copy_len, old, &old);
+    return (void *)tramp;
+}
+
+static fn_LLEW g_tramp_llew = NULL;
+static fn_LLEA g_tramp_llea = NULL;
+
 static void patch_12(void *target, void *detour, uint8_t *saved) {
     DWORD old = 0;
     VirtualProtect(target, 16, PAGE_EXECUTE_READWRITE, &old);
@@ -129,16 +217,17 @@ static HMODULE load_redir(HMODULE *slot, const wchar_t *path) {
     if (!cur && path && path[0]) {
         HMODULE loaded = NULL;
         g_in_hook = 1;
-        if (g_cs_ready) EnterCriticalSection(&g_hook_cs);
-        restore_12(g_p_llew, g_orig_llew);
-        loaded = ((fn_LLEW)g_p_llew)(path, NULL, 0);
-        if (loaded) {
-            HMODULE pinned = NULL;
-            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                               (LPCWSTR)loaded, &pinned);
+        if (g_tramp_llew) {
+            loaded = g_tramp_llew(path, NULL, 0);
+            if (loaded) { HMODULE pinned = NULL; GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)loaded, &pinned); }
+        } else {
+            if (g_cs_ready) EnterCriticalSection(&g_hook_cs);
+            restore_12(g_p_llew, g_orig_llew);
+            loaded = ((fn_LLEW)g_p_llew)(path, NULL, 0);
+            if (loaded) { HMODULE pinned = NULL; GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)loaded, &pinned); }
+            patch_12(g_p_llew, hook_LLEW, NULL);
+            if (g_cs_ready) LeaveCriticalSection(&g_hook_cs);
         }
-        patch_12(g_p_llew, hook_LLEW, NULL);
-        if (g_cs_ready) LeaveCriticalSection(&g_hook_cs);
         g_in_hook = 0;
         if (loaded) {
             if (slot == &g_gcl_nvcuda) rebind_all_modules("nvcuda.dll", loaded);
@@ -165,11 +254,14 @@ static HMODULE WINAPI hook_LLEW(LPCWSTR name, HANDLE h, DWORD f) {
             load_redir(&g_gcl_nvcuda, g_path_nvcuda);
     }
     g_in_hook = 1;
-    if (g_cs_ready) EnterCriticalSection(&g_hook_cs);
-    restore_12(g_p_llew, g_orig_llew);
-    HMODULE r = ((fn_LLEW)g_p_llew)(name, h, f);
-    patch_12(g_p_llew, hook_LLEW, NULL);
-    if (g_cs_ready) LeaveCriticalSection(&g_hook_cs);
+    HMODULE r;
+    if (g_tramp_llew) { r = g_tramp_llew(name, h, f); } else {
+        if (g_cs_ready) EnterCriticalSection(&g_hook_cs);
+        restore_12(g_p_llew, g_orig_llew);
+        r = ((fn_LLEW)g_p_llew)(name, h, f);
+        patch_12(g_p_llew, hook_LLEW, NULL);
+        if (g_cs_ready) LeaveCriticalSection(&g_hook_cs);
+    }
     g_in_hook = 0;
     if (r && !(f & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE))) {
         if (g_gcl_nvcuda) rebind_iat(r, "nvcuda.dll", g_gcl_nvcuda);
@@ -196,11 +288,14 @@ static HMODULE WINAPI hook_LLEA(LPCSTR name, HANDLE h, DWORD f) {
             return load_redir(&g_gcl_nvml, g_path_nvml);
     }
     g_in_hook = 1;
-    if (g_cs_ready) EnterCriticalSection(&g_hook_cs);
-    restore_12(g_p_llea, g_orig_llea);
-    HMODULE r = ((fn_LLEA)g_p_llea)(name, h, f);
-    patch_12(g_p_llea, hook_LLEA, NULL);
-    if (g_cs_ready) LeaveCriticalSection(&g_hook_cs);
+    HMODULE r;
+    if (g_tramp_llea) { r = g_tramp_llea(name, h, f); } else {
+        if (g_cs_ready) EnterCriticalSection(&g_hook_cs);
+        restore_12(g_p_llea, g_orig_llea);
+        r = ((fn_LLEA)g_p_llea)(name, h, f);
+        patch_12(g_p_llea, hook_LLEA, NULL);
+        if (g_cs_ready) LeaveCriticalSection(&g_hook_cs);
+    }
     g_in_hook = 0;
     if (r && !(f & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE))) {
         if (g_gcl_nvcuda) rebind_iat(r, "nvcuda.dll", g_gcl_nvcuda);
@@ -421,8 +516,8 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
         g_p_cpw  = (void *)GetProcAddress(kb, "CreateProcessW");
         g_p_cpa  = (void *)GetProcAddress(kb, "CreateProcessA");
         if (log) g_p_gpa = (void *)GetProcAddress(kb, "GetProcAddress");
-        if (g_p_llew) patch_12(g_p_llew, hook_LLEW, g_orig_llew);
-        if (g_p_llea) patch_12(g_p_llea, hook_LLEA, g_orig_llea);
+        if (g_p_llew) { g_tramp_llew = (fn_LLEW)make_trampoline(g_p_llew, hook_LLEW); if (!g_tramp_llew) patch_12(g_p_llew, hook_LLEW, g_orig_llew); }
+        if (g_p_llea) { g_tramp_llea = (fn_LLEA)make_trampoline(g_p_llea, hook_LLEA); if (!g_tramp_llea) patch_12(g_p_llea, hook_LLEA, g_orig_llea); }
         if (g_p_cpw)  patch_12(g_p_cpw,  hook_CPW,  g_orig_cpw);
         if (g_p_cpa)  patch_12(g_p_cpa,  hook_CPA,  g_orig_cpa);
         if (log && g_p_gpa) patch_12(g_p_gpa, hook_GPA, g_orig_gpa);

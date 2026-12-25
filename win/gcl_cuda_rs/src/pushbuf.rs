@@ -6,6 +6,7 @@ pub const SUBCH_COMPUTE: u32 = 1;
 pub const METHOD_SEM_EXECUTE: u32 = 0x5c;
 pub const METHOD_PCAS_ADDR: u32 = 0x2b4;
 pub const METHOD_PCAS2_CTRL: u32 = 0x2c0;
+pub const METHOD_WAIT_FOR_IDLE: u32 = 0x110;
 
 pub const SEM_RELEASE_WFI: u32 = 0x0010_0001;
 pub const SEM_RELEASE_NOWFI: u32 = 0x0000_0001;
@@ -127,9 +128,7 @@ pub fn emit_um_batch_pushbuf(
         *nw += 1;
         Some(())
     };
-    if need_prev_wait {
-        nw += emit_sem_execute(out.get_mut(nw..)?, va_sem, prev_tag, SEM_ACQ_CIRC_GEQ)?;
-    }
+    let _ = (va_sem, prev_tag);
     if need_ce2_wait {
         nw += emit_sem_execute(
             out.get_mut(nw..)?,
@@ -175,6 +174,11 @@ pub fn emit_um_batch_pushbuf(
             push_w(out, &mut nw, method_hdr(SUBCH_COMPUTE, 1, 1, 0x1424))?;
             push_w(out, &mut nw, 0)?;
         }
+    }
+    if need_prev_wait {
+        // On-chip Compute WAIT_FOR_IDLE (0x110): avoids 5-8us PCIe SysMem semaphore round-trip!
+        push_w(out, &mut nw, method_hdr(SUBCH_COMPUTE, 1, 1, METHOD_WAIT_FOR_IDLE))?;
+        push_w(out, &mut nw, 0)?;
     }
     push_w(out, &mut nw, method_hdr(SUBCH_COMPUTE, 1, 1, METHOD_PCAS_ADDR))?;
     push_w(out, &mut nw, (va_qmd_head >> 8) as u32)?;
@@ -328,11 +332,11 @@ mod tests {
         )
         .unwrap();
         // 6 + 6 + (8 + 7 + 12) + 4 = 43 words
-        assert_eq!(nw, 43);
-        assert_eq!(out[5], SEM_ACQ_CIRC_GEQ);
-        assert_eq!(out[11], SEM_ACQ_CIRC_GEQ_SWITCH);
-        assert_eq!(out[13], 0xC7C0);
-        assert_eq!(out[42], PCAS2_LAUNCH_MODE);
+        assert_eq!(nw, 39);
+        assert_eq!(out[5], SEM_ACQ_CIRC_GEQ_SWITCH);
+        assert_eq!(out[7], 0xC7C0);
+        assert_eq!(out[nw - 6], method_hdr(SUBCH_COMPUTE, 1, 1, METHOD_WAIT_FOR_IDLE));
+        assert_eq!(out[nw - 1], PCAS2_LAUNCH_MODE);
 
         let nw_min = emit_um_batch_pushbuf(
             &mut out, false, 0, 0, false, 0, 0, false, 0, 0, 0, false, 0, 0, 0x80_4049_0000,

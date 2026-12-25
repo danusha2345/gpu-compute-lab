@@ -316,7 +316,8 @@ static long gcl_ioctl_req(GCL6_DEV_EXT *ext, struct file *filp, void __user *arg
 
         if (ext->Hw.HwReady && ext->Hw.VramReady && alen > 0 &&
             alen <= (ext->Hw.VramFreeLimit - ext->Hw.VramFreeBase)) {
-            if (NT_SUCCESS(GclHwAllocVram(&ext->Hw, alen, &gpuVa, &vramPa, &vramPages))) {
+            BOOLEAN preferBar1 = ((hdr[3] & 1ULL) != 0ULL) ? TRUE : FALSE;
+            if (NT_SUCCESS(GclHwAllocVramEx(&ext->Hw, alen, preferBar1, &gpuVa, &vramPa, &vramPages))) {
                 mapped = TRUE;
                 isGpuVram = TRUE;
             }
@@ -605,38 +606,88 @@ static long gcl_ioctl_req(GCL6_DEV_EXT *ext, struct file *filp, void __user *arg
 
         if (targetVa != 0ULL) {
             if (peerPa != 0ULL) {
-                dma_addr_t peerDma = dma_map_resource(&ext->pdev->dev, (phys_addr_t)peerPa,
-                                                      (size_t)sizeBytes, DMA_BIDIRECTIONAL,
-                                                      DMA_ATTR_SKIP_CPU_SYNC);
-                if (dma_mapping_error(&ext->pdev->dev, peerDma)) {
+                dma_addr_t oldDma = 0;
+                SIZE_T oldDmaLen = 0;
+                ULONGLONG oldLen = 0ULL;
+                ULONG existingSlot = GCL6_MAX_BUFS;
+                BOOLEAN reuseDma = FALSE;
+                dma_addr_t peerDma = 0;
+
+                spin_lock(&ext->hw_lock);
+                for (bi = 0; bi < GCL6_MAX_BUFS; bi++) {
+                    if (ext->Bufs[bi].Used && ext->Bufs[bi].IsPeerAtVa && ext->Bufs[bi].Va == targetVa) {
+                        existingSlot = bi;
+                        if (ext->Bufs[bi].VramPa == peerPa && ext->Bufs[bi].PeerDmaLen == (SIZE_T)sizeBytes &&
+                            ext->Bufs[bi].PeerDmaLen != 0U) {
+                            reuseDma = TRUE;
+                            peerDma = ext->Bufs[bi].PeerDma;
+                        } else {
+                            oldDma = ext->Bufs[bi].PeerDma;
+                            oldDmaLen = ext->Bufs[bi].PeerDmaLen;
+                            oldLen = ext->Bufs[bi].Len;
+                        }
+                        break;
+                    }
+                }
+                spin_unlock(&ext->hw_lock);
+
+                if (!reuseDma) {
+                    peerDma = dma_map_resource(&ext->pdev->dev, (phys_addr_t)peerPa,
+                                               (size_t)sizeBytes, DMA_BIDIRECTIONAL,
+                                               DMA_ATTR_SKIP_CPU_SYNC);
+                }
+                if (!reuseDma && dma_mapping_error(&ext->pdev->dev, peerDma)) {
                     status = STATUS_INSUFFICIENT_RESOURCES;
                     rep[2] = 0ULL;
                     rep[3] = 0ULL;
                 } else {
+                    if (existingSlot < GCL6_MAX_BUFS && oldLen > sizeBytes) {
+                        GclHwUnmapPeerAtVa(&ext->Hw, targetVa + sizeBytes, oldLen - sizeBytes);
+                    }
                     status = GclHwMapPeerAtVa(&ext->Hw, targetVa, (ULONGLONG)peerDma, sizeBytes);
                     if (NT_SUCCESS(status)) {
                         spin_lock(&ext->hw_lock);
-                        for (bi = 0; bi < GCL6_MAX_BUFS; bi++) {
-                            if (!ext->Bufs[bi].Used) {
-                                ext->Bufs[bi].Used = TRUE;
-                                ext->Bufs[bi].IsPeerAtVa = TRUE;
-                                ext->Bufs[bi].MappedInGpu = TRUE;
-                                ext->Bufs[bi].Owner = filp;
-                                ext->Bufs[bi].Va = targetVa;
-                                ext->Bufs[bi].Len = sizeBytes;
-                                ext->Bufs[bi].VramPa = peerPa;
-                                ext->Bufs[bi].PeerDma = peerDma;
-                                ext->Bufs[bi].PeerDmaLen = (SIZE_T)sizeBytes;
-                                slot = bi;
-                                break;
+                        if (existingSlot < GCL6_MAX_BUFS) {
+                            slot = existingSlot;
+                        } else {
+                            for (bi = 0; bi < GCL6_MAX_BUFS; bi++) {
+                                if (!ext->Bufs[bi].Used) {
+                                    slot = bi;
+                                    break;
+                                }
                             }
                         }
+                        if (slot < GCL6_MAX_BUFS) {
+                            ext->Bufs[slot].Used = TRUE;
+                            ext->Bufs[slot].IsPeerAtVa = TRUE;
+                            ext->Bufs[slot].MappedInGpu = TRUE;
+                            ext->Bufs[slot].Owner = filp;
+                            ext->Bufs[slot].Va = targetVa;
+                            ext->Bufs[slot].Len = sizeBytes;
+                            ext->Bufs[slot].VramPa = peerPa;
+                            ext->Bufs[slot].PeerDma = peerDma;
+                            ext->Bufs[slot].PeerDmaLen = (SIZE_T)sizeBytes;
+                        }
                         spin_unlock(&ext->hw_lock);
-                        rep[2] = targetVa;
-                        rep[3] = 0ULL;
+                        if (slot < GCL6_MAX_BUFS) {
+                            if (!reuseDma && oldDmaLen)
+                                dma_unmap_resource(&ext->pdev->dev, oldDma, oldDmaLen,
+                                                   DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
+                            rep[2] = targetVa;
+                            rep[3] = 0ULL;
+                        } else {
+                            GclHwUnmapPeerAtVa(&ext->Hw, targetVa, sizeBytes);
+                            if (!reuseDma)
+                                dma_unmap_resource(&ext->pdev->dev, peerDma, (size_t)sizeBytes,
+                                                   DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
+                            status = STATUS_INSUFFICIENT_RESOURCES;
+                            rep[2] = 0ULL;
+                            rep[3] = 0ULL;
+                        }
                     } else {
-                        dma_unmap_resource(&ext->pdev->dev, peerDma, (size_t)sizeBytes,
-                                           DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
+                        if (!reuseDma)
+                            dma_unmap_resource(&ext->pdev->dev, peerDma, (size_t)sizeBytes,
+                                               DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
                         rep[2] = 0ULL;
                         rep[3] = 0ULL;
                     }

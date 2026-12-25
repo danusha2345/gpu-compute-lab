@@ -167,6 +167,13 @@ typedef struct _GCL_PREBUILT_GRAPH {
     ULONG TailQmd[64];
 } GCL_PREBUILT_GRAPH;
 
+typedef struct _GCL_LMEM_CHUNK {
+    ULONGLONG PhysBase;
+    ULONG Pages;
+    BOOLEAN IsSys;
+    GCL_DMA_BUF Dma;
+} GCL_LMEM_CHUNK;
+
 typedef struct _GCL_HW_CTX {
     WDFDEVICE Device;
     WDFDMAENABLER DmaEnabler;
@@ -400,12 +407,14 @@ typedef struct _GCL_HW_CTX {
     ULONGLONG StagingBytes;
     ULONGLONG StagingVa;
 
-    /* Lazy-allocated Shader Local Memory (SLM / stack spill backing in VRAM) */
+    /* Lazy-allocated Shader Local Memory (SLM / stack spill backing in VRAM or chunked VRAM+SysMem) */
     ULONGLONG LocalMemVa;
     ULONGLONG LocalMemPhys;
     ULONG LocalMemPages;
     ULONGLONG LocalMemPerTpc;
     ULONG LocalMemPerThread;
+    struct _GCL_LMEM_CHUNK *LocalMemChunks;
+    ULONG LocalMemChunkCount;
 
     /* Last loaded kernel cache (skip redundant 32 KiB zero+copy on repeated launches) */
     const UCHAR *LastCodePtr;
@@ -538,6 +547,13 @@ VOID GclHwUnmapPeerBar1(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG GpuVa,
     _In_ ULONG PageCount);
+NTSTATUS GclHwAllocVramEx(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG SizeBytes,
+    _In_ BOOLEAN PreferBar1,
+    _Out_ ULONGLONG *GpuVaOut,
+    _Out_ ULONGLONG *PhysBaseOut,
+    _Out_ ULONG *PageCountOut);
 NTSTATUS GclHwAllocVram(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG SizeBytes,

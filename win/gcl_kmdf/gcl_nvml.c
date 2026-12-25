@@ -1451,12 +1451,53 @@ __declspec(dllexport) nvmlReturn_t nvmlInternalGetExportTable(const void **ppExp
     return NVML_SUCCESS;
 }
 
+static int nvml_query_sysfs_pcie(int idx, const char *leaf, int is_speed, uint32_t *out_val) {
+#ifdef __linux__
+    if (!out_val) return -1;
+    ensure_cu_loaded();
+    char bdf_buf[64] = {0};
+    if (!f_pci || f_pci(bdf_buf, sizeof(bdf_buf), idx) != 0) return -1;
+    unsigned int dom = 0U, bus = 0U, slot = 0U, fn = 0U;
+    if (parse_bdf_tail(bdf_buf, &dom, &bus, &slot, &fn) != 0) return -1;
+    char path[256];
+    snprintf(path, sizeof(path), "/sys/bus/pci/devices/%04x:%02x:%02x.%u/%s", dom, bus, slot, fn, leaf);
+    FILE *fp = fopen(path, "r");
+    if (!fp) return -1;
+    char line[64] = {0};
+    size_t n = fread(line, 1, sizeof(line) - 1U, fp);
+    fclose(fp);
+    if (n == 0U) return -1;
+    line[n] = '\0';
+    if (is_speed) {
+        if (strncmp(line, "2.5", 3) == 0) { *out_val = 1U; return 0; }
+        unsigned long gts = strtoul(line, NULL, 10);
+        if (gts == 5UL)  { *out_val = 2U; return 0; }
+        if (gts == 8UL)  { *out_val = 3U; return 0; }
+        if (gts == 16UL) { *out_val = 4U; return 0; }
+        if (gts == 32UL) { *out_val = 5U; return 0; }
+        if (gts == 64UL) { *out_val = 6U; return 0; }
+        return -1;
+    } else {
+        unsigned long w = strtoul(line, NULL, 10);
+        if (w == 0UL || w > 64UL) return -1;
+        *out_val = (uint32_t)w;
+        return 0;
+    }
+#else
+    (void)idx; (void)leaf; (void)is_speed; (void)out_val;
+    return -1;
+#endif
+}
+
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetCurrPcieLinkGeneration(nvmlDevice_t dev, unsigned int *currLinkGen) {
     int idx = dev_from_handle(dev);
     if (idx < 0 || !currLinkGen) return NVML_ERROR_INVALID_ARGUMENT;
     ensure_cu_loaded();
     uint32_t gen = 0U, width = 0U;
-    if (!f_pcielink || f_pcielink(idx, &gen, &width) != 0 || gen == 0U) return NVML_ERROR_NOT_SUPPORTED;
+    if (!f_pcielink || f_pcielink(idx, &gen, &width) != 0 || gen == 0U) {
+        if (nvml_query_sysfs_pcie(idx, "current_link_speed", 1, &gen) != 0 || gen == 0U)
+            return NVML_ERROR_NOT_SUPPORTED;
+    }
     *currLinkGen = gen;
     return NVML_SUCCESS;
 }
@@ -1465,8 +1506,45 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetCurrPcieLinkWidth(nvmlDevice_t d
     if (idx < 0 || !currLinkWidth) return NVML_ERROR_INVALID_ARGUMENT;
     ensure_cu_loaded();
     uint32_t gen = 0U, width = 0U;
-    if (!f_pcielink || f_pcielink(idx, &gen, &width) != 0 || width == 0U) return NVML_ERROR_NOT_SUPPORTED;
+    if (!f_pcielink || f_pcielink(idx, &gen, &width) != 0 || width == 0U) {
+        if (nvml_query_sysfs_pcie(idx, "current_link_width", 0, &width) != 0 || width == 0U)
+            return NVML_ERROR_NOT_SUPPORTED;
+    }
     *currLinkWidth = width;
+    return NVML_SUCCESS;
+}
+__declspec(dllexport) nvmlReturn_t nvmlDeviceGetMaxPcieLinkGeneration(nvmlDevice_t dev, unsigned int *maxLinkGen) {
+    int idx = dev_from_handle(dev);
+    if (idx < 0 || !maxLinkGen) return NVML_ERROR_INVALID_ARGUMENT;
+    ensure_cu_loaded();
+    uint32_t max_gen = 0U, cur_gen = 0U, cur_width = 0U;
+    (void)nvml_query_sysfs_pcie(idx, "max_link_speed", 1, &max_gen);
+    if (f_pcielink && f_pcielink(idx, &cur_gen, &cur_width) == 0 && cur_gen > max_gen)
+        max_gen = cur_gen;
+    if (max_gen == 0U) return NVML_ERROR_NOT_SUPPORTED;
+    *maxLinkGen = max_gen;
+    return NVML_SUCCESS;
+}
+__declspec(dllexport) nvmlReturn_t nvmlDeviceGetMaxPcieLinkWidth(nvmlDevice_t dev, unsigned int *maxLinkWidth) {
+    int idx = dev_from_handle(dev);
+    if (idx < 0 || !maxLinkWidth) return NVML_ERROR_INVALID_ARGUMENT;
+    ensure_cu_loaded();
+    uint32_t max_width = 0U, cur_gen = 0U, cur_width = 0U;
+    (void)nvml_query_sysfs_pcie(idx, "max_link_width", 0, &max_width);
+    if (f_pcielink && f_pcielink(idx, &cur_gen, &cur_width) == 0 && cur_width > max_width)
+        max_width = cur_width;
+    if (max_width == 0U) return NVML_ERROR_NOT_SUPPORTED;
+    *maxLinkWidth = max_width;
+    return NVML_SUCCESS;
+}
+__declspec(dllexport) nvmlReturn_t nvmlDeviceGetMemoryBusWidth(nvmlDevice_t dev, unsigned int *busWidth) {
+    int idx = dev_from_handle(dev);
+    if (idx < 0 || !busWidth) return NVML_ERROR_INVALID_ARGUMENT;
+    ensure_cu_loaded();
+    int bw = 0;
+    if (!f_attr || f_attr(&bw, 37 /* GLOBAL_MEMORY_BUS_WIDTH */, idx) != 0 || bw <= 0)
+        return NVML_ERROR_NOT_SUPPORTED;
+    *busWidth = (unsigned int)bw;
     return NVML_SUCCESS;
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetTopologyCommonAncestor(nvmlDevice_t dev1, nvmlDevice_t dev2, int *pathInfo) {

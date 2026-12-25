@@ -536,18 +536,175 @@ static NTSTATUS GclHwAllocVramTop(
     _Out_ ULONGLONG *PhysBaseOut,
     _Out_ ULONG *PageCountOut);
 
-VOID GclHwReleaseLocalMem(_Inout_ GCL_HW_CTX *Hw)
+static VOID GclHwFreeLocalMemBacking(_Inout_ GCL_HW_CTX *Hw)
 {
-    NTSTATUS wst;
-    if (!Hw || !Hw->HwReady || Hw->LocalMemVa == 0ULL || Hw->LocalMemPages == 0U) return;
-    wst = GclHwWaitPending(Hw);
-    if (!NT_SUCCESS(wst)) return;
-    GclHwFreeVram(Hw, Hw->LocalMemVa, Hw->LocalMemPhys, Hw->LocalMemPages);
+    if (!Hw) return;
+    if (Hw->LocalMemChunks) {
+        ULONG i;
+        if (Hw->LocalMemVa && Hw->LocalMemPages) {
+            GclHwVmmUnmap(Hw, Hw->LocalMemVa, Hw->LocalMemPages);
+        }
+        for (i = 0; i < Hw->LocalMemChunkCount; i++) {
+            if (Hw->LocalMemChunks[i].IsSys) {
+                GclFreeDma(&Hw->LocalMemChunks[i].Dma);
+            } else if (Hw->LocalMemChunks[i].Pages) {
+                GclHwVmmFreePhys(Hw, Hw->LocalMemChunks[i].PhysBase, Hw->LocalMemChunks[i].Pages);
+            }
+        }
+        if (Hw->LocalMemVa && Hw->LocalMemPages) {
+            GclHwVmmFreeVa(Hw, Hw->LocalMemVa, Hw->LocalMemPages);
+        }
+        ExFreePoolWithTag(Hw->LocalMemChunks, 'mLcG');
+        Hw->LocalMemChunks = NULL;
+        Hw->LocalMemChunkCount = 0U;
+    } else if (Hw->LocalMemVa && Hw->LocalMemPages) {
+        GclHwFreeVram(Hw, Hw->LocalMemVa, Hw->LocalMemPhys, Hw->LocalMemPages);
+    }
     Hw->LocalMemVa = 0ULL;
     Hw->LocalMemPhys = 0ULL;
     Hw->LocalMemPages = 0U;
     Hw->LocalMemPerTpc = 0ULL;
     Hw->LocalMemPerThread = 0U;
+}
+
+static NTSTATUS GclHwMapSysAtVaInternal(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG TargetGpuVa,
+    _In_ ULONGLONG PeerBar1Pa,
+    _In_ ULONGLONG SizeBytes,
+    _In_ BOOLEAN Cached);
+
+static NTSTATUS GclHwAllocLocalMemChunked(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG TotalBytes,
+    _In_ ULONGLONG VramReserveBytes,
+    _Out_ ULONGLONG *GpuVaOut,
+    _Out_ ULONG *PagesOut,
+    _Out_ GCL_LMEM_CHUNK **ChunksOut,
+    _Out_ ULONG *ChunkCountOut)
+{
+    ULONGLONG va = 0ULL;
+    ULONG totalPages = 0U;
+    ULONG maxChunks, nChunks = 0U, vramChunks = 0U, sysChunks = 0U;
+    GCL_LMEM_CHUNK *chunks = NULL;
+    ULONGLONG off = 0ULL;
+    NTSTATUS st;
+
+    st = GclHwVmmReserveVa(Hw, TotalBytes, &va, &totalPages);
+    if (!NT_SUCCESS(st)) return st;
+
+    maxChunks = (totalPages + 15U) / 16U;
+    if (maxChunks < 64U) maxChunks = 64U;
+    chunks = (GCL_LMEM_CHUNK *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED, (SIZE_T)maxChunks * sizeof(GCL_LMEM_CHUNK), 'mLcG');
+    if (!chunks) {
+        GclHwVmmFreeVa(Hw, va, totalPages);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlZeroMemory(chunks, (SIZE_T)maxChunks * sizeof(GCL_LMEM_CHUNK));
+
+    while (off < TotalBytes) {
+        ULONGLONG step = TotalBytes - off;
+        ULONGLONG phys = 0ULL;
+        ULONG pages = 0U;
+        if (step > 0x200000ULL) step = 0x200000ULL;
+
+        st = (GclHwQueryFreeVram(Hw) >= step + VramReserveBytes)
+                 ? GclHwVmmAllocPhys(Hw, step, &phys, &pages)
+                 : STATUS_INSUFFICIENT_RESOURCES;
+        if (NT_SUCCESS(st)) {
+            if (nChunks >= maxChunks) {
+                GclHwVmmFreePhys(Hw, phys, pages);
+                st = STATUS_INSUFFICIENT_RESOURCES;
+                goto fail;
+            }
+            st = GclHwVmmMap(Hw, va + off, phys, pages);
+            if (!NT_SUCCESS(st)) {
+                GclHwVmmFreePhys(Hw, phys, pages);
+                goto fail;
+            }
+            chunks[nChunks].PhysBase = phys;
+            chunks[nChunks].Pages = pages;
+            chunks[nChunks].IsSys = FALSE;
+            nChunks++;
+            vramChunks++;
+            off += step;
+        } else {
+            /* VRAM exhausted/fragmented: back this 2 MiB slice with pinned SysMem DMA segments. */
+            ULONGLONG subOff = 0ULL;
+            while (subOff < step) {
+                ULONGLONG seg = step - subOff;
+                GCL_DMA_BUF dma;
+                RtlZeroMemory(&dma, sizeof(dma));
+                if (seg > 0x40000ULL) seg = 0x40000ULL; /* 256 KiB */
+                if (!GclAllocDma(Hw, (ULONG)seg, &dma)) {
+                    if (seg > 0x10000ULL) {
+                        seg = 0x10000ULL; /* 64 KiB fallback */
+                        if (!GclAllocDma(Hw, (ULONG)seg, &dma)) {
+                            st = STATUS_INSUFFICIENT_RESOURCES;
+                            goto fail;
+                        }
+                    } else {
+                        st = STATUS_INSUFFICIENT_RESOURCES;
+                        goto fail;
+                    }
+                }
+                if (nChunks >= maxChunks) {
+                    GclFreeDma(&dma);
+                    st = STATUS_INSUFFICIENT_RESOURCES;
+                    goto fail;
+                }
+                st = GclHwMapSysAtVaInternal(Hw, va + off + subOff, dma.Pa, seg, TRUE);
+                if (!NT_SUCCESS(st)) {
+                    GclFreeDma(&dma);
+                    goto fail;
+                }
+                chunks[nChunks].PhysBase = dma.Pa;
+                chunks[nChunks].Pages = (ULONG)(seg / GCL_PG);
+                chunks[nChunks].IsSys = TRUE;
+                chunks[nChunks].Dma = dma;
+                nChunks++;
+                sysChunks++;
+                subOff += seg;
+            }
+            off += step;
+        }
+    }
+
+#ifdef GCL_LINUX_KMD
+    pr_info("gcl_kmd: SLM chunked alloc %llu MiB (vram_chunks=%u sys_chunks=%u)\n",
+            (unsigned long long)(TotalBytes >> 20), vramChunks, sysChunks);
+#endif
+    *GpuVaOut = va;
+    *PagesOut = totalPages;
+    *ChunksOut = chunks;
+    *ChunkCountOut = nChunks;
+    return STATUS_SUCCESS;
+
+fail:
+    GclHwVmmUnmap(Hw, va, totalPages);
+    {
+        ULONG i;
+        for (i = 0; i < nChunks; i++) {
+            if (chunks[i].IsSys) {
+                GclFreeDma(&chunks[i].Dma);
+            } else if (chunks[i].Pages) {
+                GclHwVmmFreePhys(Hw, chunks[i].PhysBase, chunks[i].Pages);
+            }
+        }
+    }
+    GclHwVmmFreeVa(Hw, va, totalPages);
+    ExFreePoolWithTag(chunks, 'mLcG');
+    return st;
+}
+
+VOID GclHwReleaseLocalMem(_Inout_ GCL_HW_CTX *Hw)
+{
+    NTSTATUS wst;
+    if (!Hw || !Hw->HwReady || (Hw->LocalMemVa == 0ULL && !Hw->LocalMemChunks)) return;
+    wst = GclHwWaitPending(Hw);
+    if (!NT_SUCCESS(wst)) return;
+    GclHwFreeLocalMemBacking(Hw);
     Hw->PushInit = FALSE;
     Hw->Qmd0Init = FALSE;
     Hw->ChannelStateInit = FALSE; Hw->LastReleaseWfi = FALSE;
@@ -578,6 +735,8 @@ static NTSTATUS GclHwEnsureLocalMem(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG MaxLmemBy
     ULONGLONG perWarp, perTpc, warpsPerSm, needTpcs, totalBytes;
     ULONGLONG newVa = 0ULL, newPhys = 0ULL;
     ULONG newPages = 0U;
+    GCL_LMEM_CHUNK *newChunks = NULL;
+    ULONG newChunkCount = 0U;
     ULONG hwTpcs;
     NTSTATUS st = STATUS_INSUFFICIENT_RESOURCES;
     NTSTATUS wst;
@@ -610,47 +769,71 @@ static NTSTATUS GclHwEnsureLocalMem(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG MaxLmemBy
             st = STATUS_INSUFFICIENT_RESOURCES;
             break;
         }
+        /* Under tight VRAM, shrink pre-size 1536 -> minPerThread first, then use chunked VRAM +
+         * L2-cached SysMem DMA while preserving VRAM headroom (256 MiB for >=112 MiB SLM so GPU 0
+         * ExpertCache segments fit; 64 MiB for smaller SLM so GPU 1 stays 100% in fast VRAM). */
+        {
+            ULONGLONG vramReserve = (totalBytes >= (112ULL << 20)) ? (256ULL << 20) : (64ULL << 20);
+            if (GclHwQueryFreeVram(Hw) < totalBytes + vramReserve) {
+                if (perThread > minPerThread) {
+                    perThread = minPerThread;
+                    continue;
+                }
+                st = GclHwAllocLocalMemChunked(Hw, totalBytes, vramReserve, &newVa, &newPages, &newChunks, &newChunkCount);
+                if (NT_SUCCESS(st)) {
+                    newPhys = 0ULL;
+                    break;
+                }
+            }
+        }
         /* Allocate new backing BEFORE freeing old so failure preserves existing LocalMemVa. */
         st = GclHwAllocVramTop(Hw, totalBytes, &newVa, &newPhys, &newPages);
+        if (!NT_SUCCESS(st)) {
+            /* Under tight VRAM / fragmented top spans, allow falling back to any free span (including BAR1). */
+            st = GclHwAllocVramEx(Hw, totalBytes, TRUE, &newVa, &newPhys, &newPages);
+        }
         if (!NT_SUCCESS(st) && perThread > minPerThread) {
             perThread = minPerThread;
             continue;
         }
-        {
-            ULONG exactPerThread = (MaxLmemBytes + 255U) & ~255U;
-            if (exactPerThread < 256U) exactPerThread = 256U;
-            if (!NT_SUCCESS(st) && perThread > exactPerThread) {
-                perThread = exactPerThread;
-                continue;
-            }
-        }
-        if (!NT_SUCCESS(st) && Hw->LocalMemVa != 0ULL && Hw->LocalMemPages != 0U && !freedOld) {
-            GclHwFreeVram(Hw, Hw->LocalMemVa, Hw->LocalMemPhys, Hw->LocalMemPages);
-            Hw->LocalMemVa = 0ULL;
-            Hw->LocalMemPhys = 0ULL;
-            Hw->LocalMemPages = 0U;
-            Hw->LocalMemPerTpc = 0ULL;
-            Hw->LocalMemPerThread = 0U;
+        if (!NT_SUCCESS(st) && (Hw->LocalMemVa != 0ULL || Hw->LocalMemChunks != NULL) && !freedOld) {
+            GclHwFreeLocalMemBacking(Hw);
             Hw->PushInit = FALSE;
             Hw->Qmd0Init = FALSE;
             Hw->ChannelStateInit = FALSE; Hw->LastReleaseWfi = FALSE;
             Hw->LastGraphHandle = 0U;
             freedOld = TRUE;
             st = GclHwAllocVramTop(Hw, totalBytes, &newVa, &newPhys, &newPages);
+            if (!NT_SUCCESS(st)) {
+                st = GclHwAllocVramEx(Hw, totalBytes, TRUE, &newVa, &newPhys, &newPages);
+            }
+        }
+        /* Keep full minPerThread (includes 0x240 stack headroom matching QMD qmd[50]!) via
+         * non-contiguous 2 MiB VRAM + SysMem DMA chunks instead of shrinking below minPerThread. */
+        if (!NT_SUCCESS(st)) {
+            st = GclHwAllocLocalMemChunked(Hw, totalBytes, (totalBytes >= (112ULL << 20)) ? (256ULL << 20) : (64ULL << 20), &newVa, &newPages, &newChunks, &newChunkCount);
+            if (NT_SUCCESS(st)) newPhys = 0ULL;
         }
         break;
     }
     if (!NT_SUCCESS(st)) {
+#ifdef GCL_LINUX_KMD
+        pr_err("gcl_kmd: GclHwEnsureLocalMem FAILED maxLmem=%u perThread=%u totalBytes=%llu freeVram=%llu st=0x%x\n",
+               MaxLmemBytes, perThread, (unsigned long long)totalBytes,
+               (unsigned long long)GclHwQueryFreeVram(Hw), (unsigned int)st);
+#endif
         if (freedOld) GclPublishUmState(Hw);
         return st;
     }
-    if (!freedOld && Hw->LocalMemVa != 0ULL && Hw->LocalMemPages != 0U) {
-        GclHwFreeVram(Hw, Hw->LocalMemVa, Hw->LocalMemPhys, Hw->LocalMemPages);
+    if (!freedOld && (Hw->LocalMemVa != 0ULL || Hw->LocalMemChunks != NULL)) {
+        GclHwFreeLocalMemBacking(Hw);
     }
 
     Hw->LocalMemVa = newVa;
     Hw->LocalMemPhys = newPhys;
     Hw->LocalMemPages = newPages;
+    Hw->LocalMemChunks = newChunks;
+    Hw->LocalMemChunkCount = newChunkCount;
     Hw->LocalMemPerTpc = perTpc;
     Hw->LocalMemPerThread = perThread;
     Hw->PushInit = FALSE;
@@ -808,7 +991,7 @@ static VOID GclSyncFromUmState(_Inout_ GCL_HW_CTX *Hw)
             if (umPend && (!Hw->PendingTag || (INT32)(umPend - Hw->PendingTag) > 0)) {
                 Hw->PendingTag = umPend;
             }
-            if (umState[30] == 1U && !Hw->ChannelStateInit) {
+            if (umState[30] == 1U) {
                 Hw->ChannelStateInit = TRUE;
                 Hw->ChannelStateLmemVa = Hw->LocalMemVa;
                 Hw->ChannelStateLmemTpc = Hw->LocalMemPerTpc;
@@ -2394,11 +2577,12 @@ static NTSTATUS GclHwMapBigVram(
     return GclHwMapBigContig(Hw, VidBasePa, PageCount, FALSE, GpuVaOut);
 }
 
-NTSTATUS GclHwMapPeerAtVa(
+static NTSTATUS GclHwMapSysAtVaInternal(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG TargetGpuVa,
     _In_ ULONGLONG PeerBar1Pa,
-    _In_ ULONGLONG SizeBytes)
+    _In_ ULONGLONG SizeBytes,
+    _In_ BOOLEAN Cached)
 {
     ULONGLONG pageCount;
     ULONG i;
@@ -2444,7 +2628,7 @@ NTSTATUS GclHwMapPeerAtVa(
                 ExReleaseFastMutex(&Hw->SubmitLock);
                 return STATUS_INSUFFICIENT_RESOURCES;
             }
-            ((u64 *)Hw->UserPts[ptIdx].Cpu)[slot % 512U] = GclMakePteSys(PeerBar1Pa + (ULONGLONG)i * GCL_PG);
+            ((u64 *)Hw->UserPts[ptIdx].Cpu)[slot % 512U] = Cached ? GclMakePteSysCached(PeerBar1Pa + (ULONGLONG)i * GCL_PG) : GclMakePteSys(PeerBar1Pa + (ULONGLONG)i * GCL_PG);
         }
         Hw->TlbDirty = TRUE;
         KeMemoryBarrier();
@@ -2517,11 +2701,11 @@ NTSTATUS GclHwMapPeerAtVa(
             ULONGLONG pa = PeerBar1Pa + (ULONGLONG)i * GCL_PG;
             if ((slot & 511ULL) == 0ULL && ((ULONG)pageCount - i) >= 512U &&
                 (pa & 0x1FFFFFULL) == 0ULL && !Hw->BigPts[p1][p0].Cpu) {
-                ((u64 *)Hw->BigPde0[p1].Cpu)[p0 * 2U + 0U] = GclMakePteSys(pa);
+                ((u64 *)Hw->BigPde0[p1].Cpu)[p0 * 2U + 0U] = Cached ? GclMakePteSysCached(pa) : GclMakePteSys(pa);
                 ((u64 *)Hw->BigPde0[p1].Cpu)[p0 * 2U + 1U] = 0ULL;
                 i += 512U;
             } else {
-                ((u64 *)Hw->BigPts[p1][p0].Cpu)[(ULONG)(slot % 512ULL)] = GclMakePteSys(pa);
+                ((u64 *)Hw->BigPts[p1][p0].Cpu)[(ULONG)(slot % 512ULL)] = Cached ? GclMakePteSysCached(pa) : GclMakePteSys(pa);
                 i++;
             }
         }
@@ -2535,6 +2719,15 @@ NTSTATUS GclHwMapPeerAtVa(
     }
 
     return STATUS_INVALID_PARAMETER;
+}
+
+NTSTATUS GclHwMapPeerAtVa(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG TargetGpuVa,
+    _In_ ULONGLONG PeerBar1Pa,
+    _In_ ULONGLONG SizeBytes)
+{
+    return GclHwMapSysAtVaInternal(Hw, TargetGpuVa, PeerBar1Pa, SizeBytes, FALSE);
 }
 
 VOID GclHwUnmapPeerAtVa(
@@ -2948,9 +3141,10 @@ NTSTATUS GclHwForceUnmapBigSys(
     return GclHwUnmapBigVramEx(Hw, GpuVa, PageCount, TRUE);
 }
 
-NTSTATUS GclHwAllocVram(
+NTSTATUS GclHwAllocVramEx(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG SizeBytes,
+    _In_ BOOLEAN PreferBar1,
     _Out_ ULONGLONG *GpuVaOut,
     _Out_ ULONGLONG *PhysBaseOut,
     _Out_ ULONG *PageCountOut)
@@ -2966,11 +3160,27 @@ NTSTATUS GclHwAllocVram(
     ExAcquireFastMutex(&Hw->SubmitLock);
     {
         BOOLEAN allocated = FALSE;
-        if (Hw->Bar1WindowActive && Hw->Bar1MappedBytes < (1ULL << 30) && needPages >= 2048ULL) {
+        BOOLEAN smallBar1 = (Hw->Bar1WindowActive && Hw->Bar1MappedBytes < (1ULL << 30)) ? TRUE : FALSE;
+        /* With a small (256 MiB) BAR1 window (ReBAR OFF):
+         * - PreferBar1 == TRUE (peer-access-enabled <= 8 MiB allocs): allocate bottom-up inside BAR1.
+         * - PreferBar1 == FALSE (default / weight loading): route >= 8 MiB top-down always, AND once
+         *   the first 64 MiB of BAR1 is occupied, route ALL non-PreferBar1 allocs top-down so ~192 MiB
+         *   of BAR1 stays 100% reserved for peer-eligible exchange buffers! */
+        if (smallBar1 && !PreferBar1 && needPages >= 2048ULL) {
             allocated = (gcl_rs_span_alloc_top(Hw->VramSpans, GCL_MAX_VRAM_SPANS, needPages, &startPage) != 0);
         }
         if (!allocated) {
             allocated = (gcl_rs_span_alloc(Hw->VramSpans, GCL_MAX_VRAM_SPANS, needPages, 512ULL, 1U, &startPage) != 0);
+            if (allocated && smallBar1 && !PreferBar1 &&
+                startPage >= (Hw->Bar1MappedBasePa + (64ULL << 20)) / GCL_PG) {
+                ULONGLONG topPage = 0ULL;
+                GclReturnSpanCoalesced(Hw->VramSpans, GCL_MAX_VRAM_SPANS, startPage, needPages);
+                if (gcl_rs_span_alloc_top(Hw->VramSpans, GCL_MAX_VRAM_SPANS, needPages, &topPage) != 0) {
+                    startPage = topPage;
+                } else {
+                    allocated = (gcl_rs_span_alloc(Hw->VramSpans, GCL_MAX_VRAM_SPANS, needPages, 512ULL, 1U, &startPage) != 0);
+                }
+            }
         }
         if (!allocated) {
             ExReleaseFastMutex(&Hw->SubmitLock);
@@ -2999,6 +3209,16 @@ NTSTATUS GclHwAllocVram(
     return STATUS_SUCCESS;
 }
 
+NTSTATUS GclHwAllocVram(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG SizeBytes,
+    _Out_ ULONGLONG *GpuVaOut,
+    _Out_ ULONGLONG *PhysBaseOut,
+    _Out_ ULONG *PageCountOut)
+{
+    return GclHwAllocVramEx(Hw, SizeBytes, FALSE, GpuVaOut, PhysBaseOut, PageCountOut);
+}
+
 static NTSTATUS GclHwAllocVramTop(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG SizeBytes,
@@ -3017,7 +3237,7 @@ static NTSTATUS GclHwAllocVramTop(
     ExAcquireFastMutex(&Hw->SubmitLock);
     if (!gcl_rs_span_alloc_top(Hw->VramSpans, GCL_MAX_VRAM_SPANS, needPages, &startPage)) {
         ExReleaseFastMutex(&Hw->SubmitLock);
-        return GclHwAllocVram(Hw, SizeBytes, GpuVaOut, PhysBaseOut, PageCountOut);
+        return GclHwAllocVramEx(Hw, SizeBytes, TRUE, GpuVaOut, PhysBaseOut, PageCountOut);
     }
     ExReleaseFastMutex(&Hw->SubmitLock);
 
@@ -3168,9 +3388,18 @@ NTSTATUS GclHwVmmAllocPhys(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     ExAcquireFastMutex(&Hw->SubmitLock);
-    if (!gcl_rs_span_alloc(Hw->VramSpans, GCL_MAX_VRAM_SPANS, needPages, 512ULL, 1U, &startPage)) {
-        ExReleaseFastMutex(&Hw->SubmitLock);
-        return STATUS_INSUFFICIENT_RESOURCES;
+    {
+        BOOLEAN allocated = FALSE;
+        if (Hw->Bar1WindowActive && Hw->Bar1MappedBytes < (1ULL << 30)) {
+            allocated = (gcl_rs_span_alloc_top(Hw->VramSpans, GCL_MAX_VRAM_SPANS, needPages, &startPage) != 0);
+        }
+        if (!allocated) {
+            allocated = (gcl_rs_span_alloc(Hw->VramSpans, GCL_MAX_VRAM_SPANS, needPages, 512ULL, 1U, &startPage) != 0);
+        }
+        if (!allocated) {
+            ExReleaseFastMutex(&Hw->SubmitLock);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
     }
     ExReleaseFastMutex(&Hw->SubmitLock);
 
@@ -4826,7 +5055,7 @@ NTSTATUS GclHwGraphBuild(
         spec.boot0 = Hw->Boot0;
         spec.cb0_va = vaCb;
         spec.cb0_size = cbSz;
-        spec.qmd5 = (s == 0U) ? (0x28U << 26) : (0x28U << 26);
+        spec.qmd5 = (s == 0U) ? (0x38U << 26) : (0x28U << 26);
         spec.code_va = sCodeVa;
         spec.code_bytes = m->CodeBytes;
         spec.is_last_batch = (s + 1U == Count) ? 1U : 0U;
@@ -4849,7 +5078,7 @@ NTSTATUS GclHwGraphBuild(
         if (m->Cb2Va && m->Cb2Bytes > 0U && m->Cb2Bytes <= GCL_CB2_MAX_BYTES) {
             spec.cb2_va = m->Cb2Va;
             spec.cb2_bytes = m->Cb2Bytes;
-            spec.cb2_inv = (s == 0U || m->Cb2Va != prevCb2Va) ? 1U : 0U;
+            spec.cb2_inv = 1U;
             prevCb2Va = m->Cb2Va;
         }
         {
@@ -4858,7 +5087,7 @@ NTSTATUS GclHwGraphBuild(
             if (lenCb3 > 0U && lenCb3 <= GCL_CB3_MAX_BYTES) {
                 spec.cb3_va = vaCb3;
                 spec.cb3_bytes = lenCb3;
-                spec.cb3_inv = (s == 0U || vaCb3 != prevCb3Va) ? 1U : 0U;
+                spec.cb3_inv = 1U;
                 prevCb3Va = vaCb3;
             }
         }
@@ -4868,7 +5097,7 @@ NTSTATUS GclHwGraphBuild(
             if (lenCb4 > 0U && lenCb4 <= GCL_CB4_MAX_BYTES) {
                 spec.cb4_va = vaCb4;
                 spec.cb4_bytes = lenCb4;
-                spec.cb4_inv = (s == 0U || vaCb4 != prevCb4Va) ? 1U : 0U;
+                spec.cb4_inv = 1U;
                 prevCb4Va = vaCb4;
             }
         }
@@ -5046,7 +5275,7 @@ NTSTATUS GclHwGraphUpdate(
         spec.boot0 = Hw->Boot0;
         spec.cb0_va = vaCb;
         spec.cb0_size = cbSz;
-        spec.qmd5 = (s == 0U) ? (0x28U << 26) : (0x28U << 26);
+        spec.qmd5 = (s == 0U) ? (0x38U << 26) : (0x28U << 26);
         spec.code_va = sCodeVa;
         spec.code_bytes = m->CodeBytes;
         spec.is_last_batch = (s + 1U == Count) ? 1U : 0U;
@@ -5068,7 +5297,7 @@ NTSTATUS GclHwGraphUpdate(
         if (m->Cb2Va && m->Cb2Bytes > 0U && m->Cb2Bytes <= GCL_CB2_MAX_BYTES) {
             spec.cb2_va = m->Cb2Va;
             spec.cb2_bytes = m->Cb2Bytes;
-            spec.cb2_inv = (s == 0U || m->Cb2Va != prevCb2Va) ? 1U : 0U;
+            spec.cb2_inv = 1U;
             prevCb2Va = m->Cb2Va;
         }
         {
@@ -5077,7 +5306,7 @@ NTSTATUS GclHwGraphUpdate(
             if (lenCb3 > 0U && lenCb3 <= GCL_CB3_MAX_BYTES) {
                 spec.cb3_va = vaCb3;
                 spec.cb3_bytes = lenCb3;
-                spec.cb3_inv = (s == 0U || vaCb3 != prevCb3Va) ? 1U : 0U;
+                spec.cb3_inv = 1U;
                 prevCb3Va = vaCb3;
             }
         }
@@ -5087,7 +5316,7 @@ NTSTATUS GclHwGraphUpdate(
             if (lenCb4 > 0U && lenCb4 <= GCL_CB4_MAX_BYTES) {
                 spec.cb4_va = vaCb4;
                 spec.cb4_bytes = lenCb4;
-                spec.cb4_inv = (s == 0U || vaCb4 != prevCb4Va) ? 1U : 0U;
+                spec.cb4_inv = 1U;
                 prevCb4Va = vaCb4;
             }
         }
@@ -5937,13 +6166,8 @@ VOID GclHwStop(_Inout_ GCL_HW_CTX *Hw)
         ObDereferenceObject(Hw->WorkerThread);
         Hw->WorkerThread = NULL;
     }
-    if (Hw->LocalMemVa && Hw->LocalMemPages) {
-        GclHwFreeVram(Hw, Hw->LocalMemVa, Hw->LocalMemPhys, Hw->LocalMemPages);
-        Hw->LocalMemVa = 0ULL;
-        Hw->LocalMemPhys = 0ULL;
-        Hw->LocalMemPages = 0U;
-        Hw->LocalMemPerTpc = 0ULL;
-        Hw->LocalMemPerThread = 0U;
+    if (Hw->LocalMemVa || Hw->LocalMemChunks) {
+        GclHwFreeLocalMemBacking(Hw);
     }
     for (i = 0; i < GCL_BIG_PDE1_COUNT; i++) {
         if (Hw->BigPts[i]) {

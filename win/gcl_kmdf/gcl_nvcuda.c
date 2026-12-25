@@ -2733,8 +2733,8 @@ static CUresult cuMemcpyHtoD_v2_impl(CUdeviceptr dstDevice, const void *srcHost,
         GCL6_REQ_PKT pkt = { (uint64_t)(uintptr_t)hdr, 64, 0, (uint64_t)(uintptr_t)rep, 64, 0, 0, 0, 0 };
         DWORD r2 = 0;
         gcl_ioctl(g_devs[b->dev].h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &r2, NULL);
-        fprintf(stderr, "[nvcuda] H2D FAIL va=0x%llx off=%llu len=%zu rep=%llu dt=%llu rc=%d exc=%08x st=%08x addr=%08x data=%08x\n",
-                (unsigned long long)dstDevice, (unsigned long long)off, send, (unsigned long long)xf.rep,
+        fprintf(stderr, "[nvcuda] H2D FAIL va=0x%llx blen=%zu off=%llu len=%zu rep=%llu dt=%llu rc=%d exc=%08x st=%08x addr=%08x data=%08x\n",
+                (unsigned long long)dstDevice, b->len, (unsigned long long)off, send, (unsigned long long)xf.rep,
                 (unsigned long long)(GetTickCount64() - t_h2d0), (int32_t)(uint32_t)rep[3],
                 (uint32_t)rep[6], (uint32_t)(rep[6] >> 32), (uint32_t)rep[7], (uint32_t)(rep[7] >> 32));
         fprintf(stderr, "[H2D-DIAG] pend=%d all_nb=%d last_st=%llx multi=%d um_r=%d ce2=%u uva=%llx\n",
@@ -4467,6 +4467,7 @@ typedef struct {
 typedef struct { uint32_t param_bytes, nparams, frame_sz, stack_sz, max_stack_sz, crs_sz, barriers, lmem_bytes; } gcl_rs_elf_info_summary;
 extern int32_t gcl_cuda_rs_elf_info_parse_fn(const uint8_t *data, size_t len, uint32_t local_sz, gcl_kparam *out_params, uint32_t max_params, gcl_rs_elf_info_summary *out_summary);
 extern int32_t gcl_cuda_rs_elf_info_apply_mod(const uint8_t *nv_info_data, size_t nv_info_len, const uint8_t *symtab_data, size_t symtab_len, size_t sym_entsize, uint16_t target_shndx, uint32_t local_sz, gcl_rs_elf_info_summary *summary);
+DLLEXPORT CUresult cuModuleGetGlobal_v2(CUdeviceptr *dptr, size_t *bytes, CUmodule hmod, const char *name);
 DLLEXPORT CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name) {
     NLOG("[nvcuda] cuModuleGetFunction(%s)\n", name ? name : "?");
     if (!hfunc || !hmod || !name || !g_ndevs) return CUDA_ERROR_INVALID_VALUE;
@@ -4574,6 +4575,74 @@ DLLEXPORT CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const c
         fprintf(stderr, "[EI-SUM] %s loc=%u fr=%u min=%u max=%u crs=%u -> lmem=%u sh=%u c2=%zu regs=%u bar=%u\n",
                 name, local_sz, frame_sz, stack_sz, max_stack_sz, crs_sz, fn->lmem, fn->shmem, c2_sz, fn->regs, fn->barriers);
         fflush(stderr);
+    }
+    /* Apply .rel.text.<name> / .rela.text.<name> SASS relocations (e.g. cuFFT lut_sp R_CUDA_ABS32_LO/HI_32) */
+    {
+        typedef struct { uint64_t r_offset, r_info; } gcl_trel_t;
+        typedef struct { uint64_t r_offset, r_info; int64_t r_addend; } gcl_trela_t;
+        char rname[1068];
+        snprintf(rname, sizeof(rname), ".rel.text.%s", name);
+        int ri = mod_find_sh(m, sh, shstr, rname);
+        int is_rela = 0;
+        if (ri < 0) {
+            snprintf(rname, sizeof(rname), ".rela.text.%s", name);
+            ri = mod_find_sh(m, sh, shstr, rname);
+            is_rela = 1;
+        }
+        if (ri >= 0 && sh[ri].sh_size > 0 && sh[ri].sh_link < eh->e_shnum) {
+            const Elf64_Shdr *symsh = &sh[sh[ri].sh_link];
+            if (symsh->sh_link < eh->e_shnum && symsh->sh_entsize >= sizeof(gcl_elf64_sym_t)) {
+                const uint8_t *symbase = b + symsh->sh_offset;
+                size_t nsyms = (size_t)(symsh->sh_size / symsh->sh_entsize);
+                const char *strtab = (const char *)(b + sh[symsh->sh_link].sh_offset);
+                size_t esz = sh[ri].sh_entsize ? (size_t)sh[ri].sh_entsize
+                             : (is_rela ? sizeof(gcl_trela_t) : sizeof(gcl_trel_t));
+                size_t nrel = (size_t)(sh[ri].sh_size / esz);
+                const uint8_t *rbase = b + sh[ri].sh_offset;
+                uint8_t *patched = (uint8_t *)malloc(text_sz);
+                if (patched) {
+                    memcpy(patched, text, text_sz);
+                    int n_applied = 0;
+                    for (size_t k = 0; k < nrel; k++) {
+                        uint64_t roff = 0, rinfo = 0;
+                        int64_t radd = 0;
+                        if (is_rela) {
+                            const gcl_trela_t *re = (const gcl_trela_t *)(rbase + k * esz);
+                            roff = re->r_offset; rinfo = re->r_info; radd = re->r_addend;
+                        } else {
+                            const gcl_trel_t *re = (const gcl_trel_t *)(rbase + k * esz);
+                            roff = re->r_offset; rinfo = re->r_info;
+                        }
+                        uint32_t symi = (uint32_t)(rinfo >> 32);
+                        uint32_t rtype = (uint32_t)(rinfo & 0xffffffffU);
+                        if (symi < nsyms && roff + 8 <= text_sz &&
+                            (rtype == 0x37U /* R_CUDA_ABS32_32 */ ||
+                             rtype == 0x38U /* R_CUDA_ABS32_LO_32 */ ||
+                             rtype == 0x39U /* R_CUDA_ABS32_HI_32 */)) {
+                            const gcl_elf64_sym_t *sym = (const gcl_elf64_sym_t *)(symbase + (size_t)symi * symsh->sh_entsize);
+                            const char *sname_sym = strtab + sym->st_name;
+                            CUdeviceptr gva = 0;
+                            if (sname_sym[0] && cuModuleGetGlobal_v2(&gva, NULL, hmod, sname_sym) == CUDA_SUCCESS && gva) {
+                                uint64_t target = (uint64_t)gva + (uint64_t)radd;
+                                uint32_t orig_imm = 0;
+                                memcpy(&orig_imm, patched + roff + 4, 4);
+                                uint32_t val32 = (rtype == 0x39U)
+                                    ? (uint32_t)((target >> 32) + orig_imm)
+                                    : (uint32_t)((target & 0xffffffffULL) + orig_imm);
+                                memcpy(patched + roff + 4, &val32, 4);
+                                n_applied++;
+                            }
+                        }
+                    }
+                    if (n_applied > 0) {
+                        text = patched;
+                        NLOG("[nvcuda] .rel.text patched %d relocs for %s\n", n_applied, name);
+                    } else {
+                        free(patched);
+                    }
+                }
+            }
+        }
     }
     fn->text = text;
     fn->text_sz = text_sz;
@@ -5964,9 +6033,36 @@ static const void *g_et_a094[25] = {
     (const void *)et_s17, (const void *)et_s18,     (const void *)et_s19, (const void *)et_s20,
     (const void *)et_s21, (const void *)et_s22,     (const void *)et_s23, (const void *)et_s24
 };
-static int et_6e16_s7(uint64_t a0, uint64_t a1, uint64_t a2) {
-    if (!a0 || !a1 || !a2) return (int)CUDA_ERROR_INVALID_VALUE;
-    return (int)cuModuleGetFunction((CUfunction *)(uintptr_t)a0, (CUmodule)(uintptr_t)a1, (const char *)(uintptr_t)a2);
+/* Export table 6e163fbe slot 7: enumerate functions in a CUmodule.
+ * Signature (verified on Native libcuda.so.1 with libcufft):
+ *   int et_6e16_s7(CUcontext ctx, CUmodule mod, void (*cb)(void *ud, CUfunction fn, const char *name), void *ud)
+ * Calls cb(ud, fn, name) for each kernel in mod and returns the number of functions enumerated. */
+typedef void (*et_6e16_s7_cb_t)(void *ud, CUfunction fn, const char *name);
+static int et_6e16_s7(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+    (void)a0;
+    CUmodule hmod = (CUmodule)(uintptr_t)a1;
+    et_6e16_s7_cb_t cb = (et_6e16_s7_cb_t)(uintptr_t)a2;
+    void *ud = (void *)(uintptr_t)a3;
+    if (!hmod || !cb) return 0;
+    gcl_drv_mod *m = (gcl_drv_mod *)hmod;
+    if (!m->cubin && m->comp_buf) mod_ensure_cubin(m);
+    if (!m->cubin || m->cubin_len < sizeof(Elf64_Ehdr)) return 0;
+    const uint8_t *b = m->cubin;
+    const Elf64_Ehdr *eh = (const Elf64_Ehdr *)b;
+    if (!eh->e_shoff || eh->e_shstrndx >= eh->e_shnum) return 0;
+    const Elf64_Shdr *sh = (const Elf64_Shdr *)(b + eh->e_shoff);
+    const char *shstr = (const char *)(b + sh[eh->e_shstrndx].sh_offset);
+    int count = 0;
+    for (int i = 0; i < (int)eh->e_shnum; i++) {
+        const char *nm = shstr + sh[i].sh_name;
+        if (strncmp(nm, ".text.", 6) != 0) continue;
+        CUfunction hf = NULL;
+        if (cuModuleGetFunction(&hf, hmod, nm + 6) == CUDA_SUCCESS && hf) {
+            cb(ud, hf, nm + 6);
+            count++;
+        }
+    }
+    return count;
 }
 static const void *g_et_6e16[25] = {
     (const void *)(uintptr_t)sizeof(g_et_6e16),
@@ -10383,6 +10479,18 @@ DLLEXPORT CUresult cuMemcpy2D_v2(const void *pCopy) {
     void *d_raw_host = c->dstHost;
     CUdeviceptr s_raw_dev = c->srcDevice;
     CUdeviceptr d_raw_dev = c->dstDevice;
+    if (st == 3 && c->srcArray) {
+        const struct { size_t w, h, d; int fmt; unsigned int chans, flags; CUdeviceptr dptr; } *arr = c->srcArray;
+        size_t bpe = (arr->fmt == 0x20 || arr->fmt == 0x03 || arr->fmt == 0x0a) ? 4 : ((arr->fmt == 0x02 || arr->fmt == 0x09 || arr->fmt == 0x10) ? 2 : 1);
+        st = 2; s_raw_dev = arr->dptr;
+        if (!c->srcPitch) sp = arr->w * bpe * arr->chans;
+    }
+    if (dt == 3 && c->dstArray) {
+        const struct { size_t w, h, d; int fmt; unsigned int chans, flags; CUdeviceptr dptr; } *arr = c->dstArray;
+        size_t bpe = (arr->fmt == 0x20 || arr->fmt == 0x03 || arr->fmt == 0x0a) ? 4 : ((arr->fmt == 0x02 || arr->fmt == 0x09 || arr->fmt == 0x10) ? 2 : 1);
+        dt = 2; d_raw_dev = arr->dptr;
+        if (!c->dstPitch) dp = arr->w * bpe * arr->chans;
+    }
     if (st == 4) {
         uint64_t s_any = c->srcDevice ? (uint64_t)c->srcDevice : (uint64_t)(uintptr_t)c->srcHost;
         if (s_any && find_buf_cur_first((CUdeviceptr)s_any, &(uint64_t){0})) { st = 2; s_raw_dev = (CUdeviceptr)s_any; }

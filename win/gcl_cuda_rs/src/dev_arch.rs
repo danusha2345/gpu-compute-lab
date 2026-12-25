@@ -244,7 +244,20 @@ pub const fn device_get_attribute(info: &DeviceAttrInfo, attrib: i32) -> i32 {
         39 => info.max_threads_per_sm,
         40 => 2,                      // ASYNC_ENGINE_COUNT
         41 => 1,                      // UNIFIED_ADDRESSING
+        21 => 131_072,                // MAXIMUM_TEXTURE1D_WIDTH
+        22 => 131_072,                // MAXIMUM_TEXTURE2D_WIDTH
+        23 => 65_536,                 // MAXIMUM_TEXTURE2D_HEIGHT
+        24 | 25 | 26 => 16_384,       // MAXIMUM_TEXTURE3D_WIDTH/HEIGHT/DEPTH
+        27 | 28 => 32_768,            // MAXIMUM_TEXTURE2D_LAYERED_WIDTH/HEIGHT
+        29 => 2_048,                  // MAXIMUM_TEXTURE2D_LAYERED_LAYERS
+        42 => 32_768,                 // MAXIMUM_TEXTURE1D_LAYERED_WIDTH
         43 | 47 | 50 => 0,            // MULTI_GPU_BOARD*, PCI_DOMAIN_ID
+        44 | 45 => 32_768,            // MAXIMUM_TEXTURE2D_GATHER_WIDTH/HEIGHT
+        51 => 32,                     // TEXTURE_PITCH_ALIGNMENT (critical for Blender Cycles!)
+        69 => 268_435_456,            // MAXIMUM_TEXTURE1D_LINEAR_WIDTH
+        70 => 131_072,                // MAXIMUM_TEXTURE2D_LINEAR_WIDTH
+        71 => 65_000,                 // MAXIMUM_TEXTURE2D_LINEAR_HEIGHT
+        72 => 2_097_120,              // MAXIMUM_TEXTURE2D_LINEAR_PITCH
         75 => info.cc_major,
         76 => info.cc_minor,
         78 => 1,                      // STREAM_PRIORITIES_SUPPORTED
@@ -287,9 +300,17 @@ pub const fn calc_max_active_blocks_per_sm(
     if by_thr > mb {
         by_thr = mb;
     }
-    let regs_per_cta = ((r + 7) & !7).saturating_mul((bs + 31) & !31);
-    let by_reg = if regs_per_cta != 0 {
-        65_536 / regs_per_cta
+    // Ampere/Ada/Turing SMs have 4 warp-scheduler sub-partitions of 16,384 regs each
+    // (256-reg allocation granule per warp). A CTA with >4 warps/sub-partition * regs_per_warp > 16,384
+    // is illegal and triggers XID 13 (e.g., Blender Cycles 544 threads x 118 regs = 5 warps * 3840 = 19200).
+    let warps_per_cta = (bs + 31) / 32;
+    let regs_per_warp = ((r + 7) & !7).saturating_mul(32);
+    let warps_per_subp = (warps_per_cta + 3) / 4;
+    let regs_per_subp_cta = warps_per_subp.saturating_mul(regs_per_warp);
+    let by_reg = if regs_per_subp_cta > 16_384 {
+        0
+    } else if regs_per_subp_cta != 0 {
+        16_384 / regs_per_subp_cta
     } else {
         mb
     };
@@ -375,5 +396,15 @@ mod tests {
         assert_eq!(calc_max_active_blocks_per_sm(1536, 16, 102_400, 32, 32_768, 256, 32_768), 1);
         assert_eq!(calc_max_active_blocks_per_sm(1536, 16, 102_400, 32, 0, 256, u64::MAX), 0);
         assert_eq!(calc_max_active_blocks_per_sm(1536, 16, 102_400, 32, 0, 0, 0), 0);
+    }
+
+    #[test]
+    fn test_ampere_subpartition_reg_limit_blender_cycles() {
+        // Blender Cycles kernel_gpu_integrator_intersect_closest uses 118 regs/thread.
+        // On Ampere (sm_86), 544 threads = 17 warps -> 5 warps on sub-partition 0:
+        // 5 * 32 * 120 = 19,200 > 16,384 regs/sub-partition => MUST return 0 blocks!
+        // 512 threads = 16 warps -> 4 warps/sub-partition: 4 * 32 * 120 = 15,360 <= 16,384 => 1 block!
+        assert_eq!(calc_max_active_blocks_per_sm(1536, 16, 102_400, 118, 0, 544, 0), 0);
+        assert_eq!(calc_max_active_blocks_per_sm(1536, 16, 102_400, 118, 0, 512, 0), 1);
     }
 }

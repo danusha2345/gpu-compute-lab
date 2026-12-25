@@ -1,7 +1,11 @@
 obj-m := gcl_kmd.o
-gcl_kmd-y := gcl_kmd_linux.o gcl_hw.o gcl_policy_shim_linux.o gcl_policy.o
+gcl_kmd-y := gcl_kmd_linux.o gcl_hw.o gcl_policy_shim_linux.o gcl_policy.o \
+             gcl_gpu_unlock_linux.o \
+             gpu_unlock/falcon.o gpu_unlock/firmware_610.o gpu_unlock/gfw_eval.o \
+             gpu_unlock/layout_610.o gpu_unlock/payload.o gpu_unlock/prep_610.o \
+             gpu_unlock/recipes.o gpu_unlock/unlock_610.o gpu_unlock/vbios_610.o
 
-ccflags-y += -I$(src) -DGCL_HARDWARE -Wno-unused-function -Wno-unused-variable -Wno-missing-prototypes -Wno-missing-declarations -Wno-declaration-after-statement -Wno-multichar
+ccflags-y += -I$(src) -I$(src)/gpu_unlock -DGCL_HARDWARE -Wno-unused-function -Wno-unused-variable -Wno-missing-prototypes -Wno-missing-declarations -Wno-declaration-after-statement -Wno-multichar
 
 targets += gcl_policy.S policy-raw.s
 clean-files += gcl_policy.S policy-raw.s

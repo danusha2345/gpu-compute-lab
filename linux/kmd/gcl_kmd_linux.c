@@ -2039,6 +2039,7 @@ static const struct file_operations gcl_kmd_fops = {
 /* =========================================================================
  * PCI Driver probe / remove
  * ========================================================================= */
+extern void gcl_linux_try_gpu_unlock(struct pci_dev *pdev);
 static int gcl_kmd_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
     GCL6_DEV_EXT *ext;
@@ -2050,6 +2051,8 @@ static int gcl_kmd_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         return -ENODEV;
     if (!gcl_should_bind(pdev))
         return -ENODEV;
+
+    gcl_linux_try_gpu_unlock(pdev);
 
     slot = GclClaimSlot();
     if (slot >= GCL_SLOT_COUNT) {

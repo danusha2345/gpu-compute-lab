@@ -67,6 +67,9 @@ typedef struct {
     uint64_t vram_bytes;
     uint64_t bar1_pa;
     uint64_t bar1_len;
+    uint64_t bar1_mapped_base;
+    uint64_t bar1_mapped_bytes;
+    int bar1_win_queried;
     uint64_t bdf;
     uint32_t boot0;
     uint32_t pci_id;
@@ -2821,15 +2824,46 @@ static CUresult gcl_cross_copy(gcl_drv_buf *bs, gcl_drv_buf *bd, uint64_t os, ui
     if (r == CUDA_SUCCESS && g_devs[bs->dev].hw_pending) r = sync_dev_hw(bs->dev);
     if (r == CUDA_SUCCESS && g_devs[bd->dev].hw_pending) r = sync_dev_hw(bd->dev);
     if (r != CUDA_SUCCESS) return r;
-    /* Phase 5: Direct BAR1 P2P (GPUDirect) single-hop GPU-to-GPU PCIe DMA when peer BAR1 covers dst VRAM!
-     * Falls back seamlessly to double-buffered host staging if BAR1 aperture is smaller (e.g. non-ReBAR) or unmappable. */
-    if (((os | od | ByteCount) & 15) == 0 && !getenv("GCL6_NO_PEER_BAR1") &&
-        g_devs[bd->dev].bar1_pa != 0ULL && g_devs[bd->dev].bar1_len >= (16ULL << 20) &&
-        bd->vram_pa != 0ULL && (bd->vram_pa + od + ByteCount) <= g_devs[bd->dev].bar1_len) {
+    /* Phase 5: Direct BAR1 P2P (GPUDirect) single-hop GPU-to-GPU PCIe DMA when peer BAR1 window covers dst VRAM!
+     * Falls back seamlessly to double-buffered host staging if dst VRAM is outside the peer's BAR1 window. */
+    if (!g_devs[bd->dev].bar1_win_queried && g_devs[bd->dev].h != INVALID_HANDLE_VALUE) {
+        uint64_t hdr[8] = { GCL6_MAGIC, GCL6_OP_HW_INFO, 1ULL, 0, 0, 0, 0, 0 }, rep[8] = { 0 };
+        GCL6_REQ_PKT pkt = { (uint64_t)(uintptr_t)hdr, 64, 0, (uint64_t)(uintptr_t)rep, 64, 0, 0, 0, 0 };
+        DWORD ret = 0;
+        g_devs[bd->dev].bar1_win_queried = 1;
+        if (gcl_ioctl(g_devs[bd->dev].h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &ret, NULL) && rep[5] == 1ULL) {
+            g_devs[bd->dev].bar1_mapped_base = rep[2];
+            g_devs[bd->dev].bar1_mapped_bytes = rep[3];
+            NLOG("[nvcuda] dev%d BAR1 window: vram_pa=0x%llx len=%llu MiB root=0x%llx diag=0x%llx\n",
+                 bd->dev, (unsigned long long)rep[2], (unsigned long long)(rep[3] >> 20),
+                 (unsigned long long)rep[4], (unsigned long long)rep[6]);
+        } else {
+            NLOG("[nvcuda] dev%d BAR1 window inactive: active=%llu diag=0x%llx\n",
+                 bd->dev, (unsigned long long)rep[5], (unsigned long long)rep[6]);
+        }
+    }
+    if (!getenv("GCL6_NO_PEER_BAR1") &&
+        g_devs[bd->dev].bar1_pa != 0ULL && g_devs[bd->dev].bar1_mapped_bytes >= (4ULL << 20) &&
+        bd->vram_pa != 0ULL && ByteCount <= g_devs[bd->dev].bar1_mapped_bytes) {
+        uint64_t dst_pa = bd->vram_pa + od;
+        if (dst_pa < g_devs[bd->dev].bar1_mapped_base ||
+            (dst_pa - g_devs[bd->dev].bar1_mapped_base) + ByteCount > g_devs[bd->dev].bar1_mapped_bytes) {
+            uint64_t shdr[8] = { GCL6_MAGIC, GCL6_OP_HW_INFO, 2ULL, dst_pa, (uint64_t)ByteCount, 0, 0, 0 }, srep[8] = { 0 };
+            GCL6_REQ_PKT spkt = { (uint64_t)(uintptr_t)shdr, 64, 0, (uint64_t)(uintptr_t)srep, 64, 0, 0, 0, 0 };
+            DWORD sret = 0;
+            if (gcl_ioctl(g_devs[bd->dev].h, IOCTL_GCL6_REQ, &spkt, sizeof(spkt), &spkt, sizeof(spkt), &sret, NULL) && srep[5] == 1ULL) {
+                g_devs[bd->dev].bar1_mapped_base = srep[2];
+                NLOG("[nvcuda] dev%d BAR1 slide -> 0x%llx (%llu MiB)\n", bd->dev, (unsigned long long)srep[2], (unsigned long long)(srep[3] >> 20));
+            }
+        }
+    }
+    if (!getenv("GCL6_NO_PEER_BAR1") &&
+        g_devs[bd->dev].bar1_pa != 0ULL && g_devs[bd->dev].bar1_mapped_bytes >= (4ULL << 20) &&
+        bd->vram_pa != 0ULL && (bd->vram_pa + od) >= g_devs[bd->dev].bar1_mapped_base &&
+        ((bd->vram_pa + od) - g_devs[bd->dev].bar1_mapped_base) + ByteCount <= g_devs[bd->dev].bar1_mapped_bytes) {
         gcl_drv_dev *sd = &g_devs[bs->dev];
         if (!sd->peer_bar1_va[bd->dev]) {
-            uint64_t map_len = g_devs[bd->dev].bar1_len;
-            if (g_devs[bd->dev].vram_bytes && map_len > g_devs[bd->dev].vram_bytes) map_len = g_devs[bd->dev].vram_bytes;
+            uint64_t map_len = g_devs[bd->dev].bar1_mapped_bytes;
             uint64_t pva = 0ULL, pbid = 0ULL;
             if (drv_req(sd->h, GCL6_OP_MAP_PEER_BAR1, g_devs[bd->dev].bar1_pa, map_len, NULL, 0, &pva, &pbid) == 0 && pva) {
                 sd->peer_bar1_va[bd->dev] = pva;
@@ -2839,7 +2873,8 @@ static CUresult gcl_cross_copy(gcl_drv_buf *bs, gcl_drv_buf *bd, uint64_t os, ui
             }
         }
         if (sd->peer_bar1_va[bd->dev]) {
-            uint64_t peer_dst_va = sd->peer_bar1_va[bd->dev] + bd->vram_pa + od;
+            uint64_t bar1_off = (bd->vram_pa + od) - g_devs[bd->dev].bar1_mapped_base;
+            uint64_t peer_dst_va = sd->peer_bar1_va[bd->dev] + bar1_off;
             GCL6_VRAM_XFER xp = { GCL6_MAGIC, bs->id, 5U, os, ByteCount, peer_dst_va, 0 };
             DWORD rp = 0;
             if (gcl_ioctl(sd->h, IOCTL_GCL6_VRAM_XFER, &xp, sizeof(xp), &xp, sizeof(xp), &rp, NULL)) {
@@ -5241,6 +5276,10 @@ DLLEXPORT CUresult cuEventElapsedTime(float *pMilliseconds, CUevent hStart, CUev
 }
 DLLEXPORT CUresult cuDeviceCanAccessPeer(int *canAccessPeer, CUdevice dev, CUdevice peerDev) {
     if (!canAccessPeer || dev < 0 || dev >= g_ndevs || peerDev < 0 || peerDev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
+    if (dev != peerDev && getenv("GCL6_ENABLE_PEER_ACCESS") && g_devs[peerDev].bar1_pa != 0ULL) {
+        *canAccessPeer = 1;
+        return CUDA_SUCCESS;
+    }
     /* MAP_PEER_BAR1 creates a separate copy aperture. It does not import
      * remote allocations at their original VA for arbitrary kernel loads. */
     *canAccessPeer = 0;
@@ -5248,10 +5287,12 @@ DLLEXPORT CUresult cuDeviceCanAccessPeer(int *canAccessPeer, CUdevice dev, CUdev
 }
 DLLEXPORT CUresult cuCtxEnablePeerAccess(CUcontext peerCtx, unsigned int Flags) {
     if (!peerCtx || Flags || ctx_to_dev(peerCtx) == g_cur_dev) return CUDA_ERROR_INVALID_VALUE;
+    if (getenv("GCL6_ENABLE_PEER_ACCESS")) return CUDA_SUCCESS;
     return (CUresult)217; /* CUDA_ERROR_PEER_ACCESS_UNSUPPORTED */
 }
 DLLEXPORT CUresult cuCtxDisablePeerAccess(CUcontext peerCtx) {
     if (!peerCtx || ctx_to_dev(peerCtx) == g_cur_dev) return CUDA_ERROR_INVALID_VALUE;
+    if (getenv("GCL6_ENABLE_PEER_ACCESS")) return CUDA_SUCCESS;
     return (CUresult)705; /* CUDA_ERROR_PEER_ACCESS_NOT_ENABLED */
 }
 DLLEXPORT CUresult cuGetErrorName(CUresult error, const char **pStr) { if (pStr) *pStr = error == 0 ? "CUDA_SUCCESS" : "CUDA_ERROR"; return CUDA_SUCCESS; }

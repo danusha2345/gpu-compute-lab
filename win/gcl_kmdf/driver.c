@@ -605,9 +605,12 @@ NTSTATUS Gcl6EvtPrepareHardware(
                 ext->Bar0 = (PUCHAR)MmMapIoSpaceEx(desc->u.Memory.Start, len, PAGE_READWRITE | PAGE_NOCACHE);
                 if (ext->Bar0) ext->Bar0Len = len;
             } else if (memIdx == 1) {
+                SIZE_T mapBytes = (len > (256ULL << 20)) ? 4096U : len;
                 ext->Hw.Bar1Pa = (ULONGLONG)desc->u.Memory.Start.QuadPart;
-                ext->Bar1 = (PUCHAR)MmMapIoSpaceEx(desc->u.Memory.Start, len, PAGE_READWRITE | PAGE_NOCACHE);
-                if (ext->Bar1) ext->Bar1Len = len;
+                ext->Hw.Bar1Len = len;
+                ext->Bar1 = (PUCHAR)MmMapIoSpaceEx(desc->u.Memory.Start, mapBytes, PAGE_READWRITE | PAGE_NOCACHE);
+                if (ext->Bar1) ext->Bar1Len = mapBytes;
+                ext->Hw.Bar1 = ext->Bar1;
             } else if (memIdx == 2) {
                 ext->Hw.Bar3Pa = (ULONGLONG)desc->u.Memory.Start.QuadPart;
             }
@@ -717,7 +720,7 @@ NTSTATUS Gcl6EvtReleaseHardware(_In_ WDFDEVICE Device, _In_ WDFCMRESLIST Resourc
         ext->HasLegacyLink = FALSE;
     }
     if (ext->Bar0) { MmUnmapIoSpace(ext->Bar0, ext->Bar0Len); ext->Bar0 = NULL; ext->Bar0Len = 0; }
-    if (ext->Bar1) { MmUnmapIoSpace(ext->Bar1, ext->Bar1Len); ext->Bar1 = NULL; ext->Bar1Len = 0; }
+    if (ext->Bar1) { MmUnmapIoSpace(ext->Bar1, ext->Bar1Len); ext->Bar1 = NULL; ext->Bar1Len = 0; ext->Hw.Bar1 = NULL; ext->Hw.Bar1Len = 0; }
     if (ext->XferIsPool && ext->XferCpu) { ExFreePoolWithTag(ext->XferCpu, '6LCG'); ext->XferCpu = NULL; }
     if (!ext->RingCb && ext->RingCpu) { ExFreePoolWithTag(ext->RingCpu, '6LCG'); ext->RingCpu = NULL; }
     return STATUS_SUCCESS;
@@ -1758,12 +1761,26 @@ VOID Gcl6EvtIoDeviceControl(
                             rep[2] = 0ULL;
                         }
                     } else if (hdr[1] == GCL6_OP_HW_INFO) {
-                        rep[2] = (ULONGLONG)ext->Bar0Len;
-                        rep[3] = ext->XferPa;
-                        rep[4] = ext->RingPa;
-                        rep[5] = ext->Hw.Bar1Pa;
-                        rep[6] = (ULONGLONG)ext->Bar1Len;
-                        rep[7] = (ULONGLONG)ext->Hw.PciBdf;
+                        if (hdr[2] == 1ULL) {
+                            rep[2] = ext->Hw.Bar1MappedBasePa;
+                            rep[3] = ext->Hw.Bar1MappedBytes;
+                            rep[4] = ext->Hw.Bar1RootPa;
+                            rep[5] = ext->Hw.Bar1WindowActive ? 1ULL : 0ULL;
+                            rep[6] = ext->Hw.Bar1Diag;
+                            rep[7] = ext->Hw.VramFreeBase;
+                        } else if (hdr[2] == 2ULL) {
+                            BOOLEAN ok = GclBar1SlideWindow(&ext->Hw, hdr[3], hdr[4]);
+                            rep[2] = ext->Hw.Bar1MappedBasePa;
+                            rep[3] = ext->Hw.Bar1MappedBytes;
+                            rep[5] = ok ? 1ULL : 0ULL;
+                        } else {
+                            rep[2] = (ULONGLONG)ext->Bar0Len;
+                            rep[3] = ext->XferPa;
+                            rep[4] = ext->RingPa;
+                            rep[5] = ext->Hw.Bar1Pa;
+                            rep[6] = (ULONGLONG)(ext->Hw.Bar1Len ? ext->Hw.Bar1Len : ext->Bar1Len);
+                            rep[7] = (ULONGLONG)ext->Hw.PciBdf;
+                        }
                     } else if (hdr[1] == GCL6_OP_READ_BOOT0) {
                         UINT32 boot0 = ext->Bar0 ? READ_REGISTER_ULONG((volatile ULONG *)ext->Bar0) : 0U;
                         UINT32 smCount = 0U, busBits = 0U;

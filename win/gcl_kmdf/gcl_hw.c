@@ -80,6 +80,11 @@ extern u64  gcl_mmu_pte_sys(u64 pa);
 extern u64  gcl_mmu_pte_sys_cached(u64 pa);
 extern u64  gcl_mmu_pte_vid(u64 pa);
 extern u64  gcl_mmu_pde_sys(u64 pa);
+extern u64  gcl_mmu_pde_vid(u64 pa);
+extern u64  gcl_mmu_bar1_pte_vid(u64 pa);
+extern u64  gcl_bar1_rebind_check(u32 block_reg, u64 fb_len);
+extern u32  gcl_bar1_is_ampere(u32 boot0);
+extern u32  gcl_bar1_inv_cmd(u32 boot0);
 extern void gcl_mmu_fill_split_pt(u64 *pt, u64 leaf_pte);
 extern u32  gcl_hw_graph_arena_chunks(u64 vram_bytes);
 extern u64  gcl_hw_max_warps_per_sm(u32 boot0);
@@ -1476,6 +1481,293 @@ int GclWinCeReady(void *p, u64 *method)
     return rc;
 }
 
+/* ===== GSP-RM-safe Direct BAR1 VRAM window (patches under GSP-RM's bar1_pde root) ===== */
+static u32 GclBar1PraminR32(_In_ GCL_HW_CTX *Hw, _In_ u64 Pa)
+{
+    u32 sel = (u32)((Pa & ~(1048576ULL - 1ULL)) >> 16);
+    u32 off = GCL_APERTURE + (u32)(Pa & (1048576ULL - 1ULL));
+    MmioW32(Hw, GCL_WINDOW, sel);
+    (void)MmioR32(Hw, GCL_WINDOW);
+    return MmioR32(Hw, off);
+}
+
+static VOID GclBar1PraminW32(_In_ GCL_HW_CTX *Hw, _In_ u64 Pa, _In_ u32 Val)
+{
+    u32 sel = (u32)((Pa & ~(1048576ULL - 1ULL)) >> 16);
+    u32 off = GCL_APERTURE + (u32)(Pa & (1048576ULL - 1ULL));
+    MmioW32(Hw, GCL_WINDOW, sel);
+    (void)MmioR32(Hw, GCL_WINDOW);
+    MmioW32(Hw, off, Val);
+}
+
+static u64 GclBar1PraminR64(_In_ GCL_HW_CTX *Hw, _In_ u64 Pa)
+{
+    u32 lo = GclBar1PraminR32(Hw, Pa);
+    u32 hi = GclBar1PraminR32(Hw, Pa + 4ULL);
+    return ((u64)hi << 32) | (u64)lo;
+}
+
+static VOID GclBar1PraminW64(_In_ GCL_HW_CTX *Hw, _In_ u64 Pa, _In_ u64 Val)
+{
+    GclBar1PraminW32(Hw, Pa, (u32)(Val & 0xffffffffULL));
+    GclBar1PraminW32(Hw, Pa + 4ULL, (u32)(Val >> 32));
+}
+
+static BOOLEAN GclBar1WaitBindIdle(_In_ GCL_HW_CTX *Hw)
+{
+    ULONG i;
+    for (i = 0; i < 100000U; i++) {
+        u32 st = MmioR32(Hw, 0x00b80f50U);
+        if (!GclPraminValid(st)) return FALSE;
+        if ((st & 3U) == 0U) return TRUE;
+        if (i < 64U) YieldProcessor();
+        else KeStallExecutionProcessor(1);
+    }
+    return FALSE;
+}
+
+static BOOLEAN GclBar1UpdateRoot(_In_ GCL_HW_CTX *Hw, _In_ u64 RootPa, _In_ u64 Entry, _In_ u32 BlkReg)
+{
+    u32 invCmd = gcl_bar1_inv_cmd(Hw->Boot0);
+    ULONG i;
+    GclBar1PraminW64(Hw, RootPa, Entry);
+    if (GclPraminFlush(Hw) != 0) return FALSE;
+    if (invCmd != 0x80000003U) {
+        if (GclBar1PraminR64(Hw, RootPa) != Entry) return FALSE;
+    }
+    if (gcl_bar1_is_ampere(Hw->Boot0)) {
+        if (!GclBar1WaitBindIdle(Hw)) return FALSE;
+        MmioW32(Hw, 0x00b80f40U, BlkReg);
+        if (GclPraminFlush(Hw) != 0) return FALSE;
+        if (!GclBar1WaitBindIdle(Hw)) return FALSE;
+    }
+    for (i = 0; i < 40000U; i++) {
+        if ((MmioR32(Hw, GCL_INV_CMD) & 0x80000000U) == 0U) break;
+        YieldProcessor();
+    }
+    KeMemoryBarrier();
+    if (invCmd != 0x80000003U) {
+        MmioW32(Hw, GCL_INV_PDB, (u32)(((RootPa >> 12) & 0x0fffffffULL) << 4));
+        MmioW32(Hw, GCL_INV_UPPER, (u32)((RootPa >> 40) & 0xfffffULL));
+    }
+    MmioW32(Hw, GCL_INV_CMD, invCmd);
+    for (i = 0; i < 40000U; i++) {
+        if ((MmioR32(Hw, GCL_INV_CMD) & 0x80000000U) == 0U) break;
+        YieldProcessor();
+    }
+    KeMemoryBarrier();
+    return TRUE;
+}
+
+static VOID GclBar1SetupWindow(_Inout_ GCL_HW_CTX *Hw)
+{
+    u32 savedWin, blkReg, lo, hi, got = 0U, back = 0U;
+    u64 instPa, rootPa, oldRoot, mapBase, avail, mapBytes, nPd0, totalPages;
+    u64 pdBase, pd2Pa, pd1Pa, pd0Pa, newRoot, i;
+
+    Hw->Bar1MappedBasePa = 0ULL;
+    Hw->Bar1MappedBytes = 0ULL;
+    Hw->Bar1RootPa = 0ULL;
+    Hw->Bar1SavedRoot = 0ULL;
+    Hw->Bar1WindowActive = FALSE;
+    Hw->Bar1Diag = 0ULL;
+
+    if (!Hw->VramReady || !Hw->Bar1 || Hw->Bar1Len < (4ULL << 20) || Hw->VramBytes < (64ULL << 20)) {
+        Hw->Bar1Diag = 1ULL;
+        return;
+    }
+
+    blkReg = MmioR32(Hw, 0x00b80f40U);
+    instPa = gcl_bar1_rebind_check(blkReg, Hw->VramBytes);
+    if (!instPa) {
+        Hw->Bar1Diag = ((u64)blkReg << 32) | 2ULL;
+        return;
+    }
+
+    savedWin = MmioR32(Hw, GCL_WINDOW);
+    if (!GclPraminValid(savedWin)) {
+        Hw->Bar1Diag = 3ULL;
+        return;
+    }
+
+    lo = GclBar1PraminR32(Hw, instPa + 0x200ULL);
+    hi = GclBar1PraminR32(Hw, instPa + 0x204ULL);
+    rootPa = ((u64)hi << 32) | ((u64)lo & 0xfffff000ULL);
+    if (!rootPa || rootPa + 0x20ULL > Hw->VramBytes) {
+        Hw->Bar1Diag = ((u64)lo << 32) | 3ULL;
+        goto out_win;
+    }
+
+    oldRoot = GclBar1PraminR64(Hw, rootPa);
+    if ((u32)oldRoot == 0xffffffffU || (u32)(oldRoot >> 32) == 0xffffffffU) {
+        Hw->Bar1Diag = 4ULL;
+        goto out_win;
+    }
+
+    mapBase = (Hw->VramFreeBase + 0x1fffffULL) & ~0x1fffffULL;
+    avail = (Hw->VramFreeLimit > mapBase + (4ULL << 20)) ? ((Hw->VramFreeLimit - mapBase - (4ULL << 20)) & ~0x1fffffULL) : 0ULL;
+    mapBytes = Hw->Bar1Len & ~0x1fffffULL;
+    if (mapBytes > avail) mapBytes = avail;
+    if (mapBytes > (32ULL << 30)) mapBytes = (32ULL << 30);
+    if (mapBytes < (4ULL << 20)) {
+        Hw->Bar1Diag = 5ULL;
+        goto out_win;
+    }
+
+    nPd0 = (mapBytes + (512ULL << 20) - 1ULL) / (512ULL << 20);
+    totalPages = 2ULL + nPd0;
+    if (!Hw->VramSpans[0].Used || Hw->VramSpans[0].CountPages <= totalPages + 1024ULL) {
+        Hw->Bar1Diag = 6ULL;
+        goto out_win;
+    }
+
+    /* Carve PD2, PD1, PD0[0..nPd0-1] from the very top of free VRAM */
+    Hw->VramSpans[0].CountPages -= totalPages;
+    pdBase = (Hw->VramSpans[0].StartPage + Hw->VramSpans[0].CountPages) * GCL_PG;
+    Hw->VramFreeLimit = pdBase;
+    pd2Pa = pdBase;
+    pd1Pa = pdBase + GCL_PG;
+    pd0Pa = pdBase + 2ULL * GCL_PG;
+
+    /* Zero all page directory pages via PRAMIN */
+    for (i = 0; i < totalPages * GCL_PG; i += 4ULL) {
+        GclBar1PraminW32(Hw, pdBase + i, 0U);
+    }
+
+    /* Fill PD0 with 2 MiB VRAM leaf PTEs mapping BAR1[0..mapBytes) -> VRAM[mapBase..mapBase+mapBytes) */
+    for (i = 0; i < (mapBytes >> 21); i++) {
+        u64 pte = gcl_mmu_bar1_pte_vid(mapBase + (i << 21));
+        u64 slotOff = (i / 256ULL) * GCL_PG + (i % 256ULL) * 16ULL;
+        GclBar1PraminW64(Hw, pd0Pa + slotOff, pte);
+    }
+    /* Fill PD1 -> PD0[0..nPd0-1] */
+    for (i = 0; i < nPd0; i++) {
+        GclBar1PraminW64(Hw, pd1Pa + i * 8ULL, gcl_mmu_pde_vid(pd0Pa + i * GCL_PG));
+    }
+    /* Fill PD2[0] -> PD1 */
+    GclBar1PraminW64(Hw, pd2Pa, gcl_mmu_pde_vid(pd1Pa));
+    if (GclPraminFlush(Hw) != 0) {
+        Hw->Bar1Diag = 7ULL;
+        goto out_win;
+    }
+
+    newRoot = gcl_mmu_pde_vid(pd2Pa);
+    if (!GclBar1UpdateRoot(Hw, rootPa, newRoot, blkReg)) {
+        (void)GclBar1UpdateRoot(Hw, rootPa, oldRoot, blkReg);
+        Hw->Bar1Diag = 7ULL;
+        goto out_win;
+    }
+
+    /* Bidirectional BAR1 <-> PRAMIN verification before publishing */
+    GclBar1PraminW32(Hw, mapBase + 0ULL, 0x6a102b1aU);
+    GclBar1PraminW32(Hw, mapBase + 4ULL, 0U);
+    (void)GclPraminFlush(Hw);
+    got = READ_REGISTER_ULONG((volatile ULONG *)(Hw->Bar1 + 0));
+    WRITE_REGISTER_ULONG((volatile ULONG *)(Hw->Bar1 + 4), 0x51de0ba1U);
+    (void)READ_REGISTER_ULONG((volatile ULONG *)(Hw->Bar1 + 4));
+    back = GclBar1PraminR32(Hw, mapBase + 4ULL);
+    GclBar1PraminW32(Hw, mapBase + 0ULL, 0U);
+    GclBar1PraminW32(Hw, mapBase + 4ULL, 0U);
+    (void)GclPraminFlush(Hw);
+
+    if (got == 0x6a102b1aU && back == 0x51de0ba1U) {
+        Hw->Bar1MappedBasePa = mapBase;
+        Hw->Bar1MappedBytes = mapBytes;
+        Hw->Bar1RootPa = rootPa;
+        Hw->Bar1Pd0Pa = pd0Pa;
+        Hw->Bar1SavedRoot = oldRoot;
+        Hw->Bar1WindowActive = TRUE;
+        Hw->Bar1Diag = 0x100ULL;
+    } else {
+        (void)GclBar1UpdateRoot(Hw, rootPa, oldRoot, blkReg);
+        Hw->Bar1Diag = ((u64)got << 32) | ((u64)(back & 0xffffU) << 16) | 8ULL;
+    }
+
+out_win:
+    MmioW32(Hw, GCL_WINDOW, savedWin);
+    (void)MmioR32(Hw, GCL_WINDOW);
+}
+
+static VOID GclBar1RestoreWindow(_Inout_ GCL_HW_CTX *Hw)
+{
+    u32 savedWin, blkReg;
+    if (!Hw->Bar1WindowActive || !Hw->Bar1RootPa) return;
+    Hw->Bar1WindowActive = FALSE;
+    blkReg = MmioR32(Hw, 0x00b80f40U);
+    savedWin = MmioR32(Hw, GCL_WINDOW);
+    if (GclPraminValid(savedWin)) {
+        (void)GclBar1UpdateRoot(Hw, Hw->Bar1RootPa, Hw->Bar1SavedRoot, blkReg);
+        MmioW32(Hw, GCL_WINDOW, savedWin);
+        (void)MmioR32(Hw, GCL_WINDOW);
+    }
+}
+
+BOOLEAN GclBar1SlideWindow(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG TargetPa, _In_ ULONGLONG Length)
+{
+    u64 newBase, i;
+    u32 savedWin, invCmd;
+    ULONG polls;
+
+    if (!Hw || !Hw->HwReady || !Hw->Bar1WindowActive || !Hw->Bar1Pd0Pa || !Hw->Bar1MappedBytes) return FALSE;
+    if (Length == 0ULL || Length > Hw->Bar1MappedBytes) return FALSE;
+    if (TargetPa >= Hw->Bar1MappedBasePa && (TargetPa - Hw->Bar1MappedBasePa) + Length <= Hw->Bar1MappedBytes) {
+        return TRUE;
+    }
+
+    newBase = TargetPa & ~0x1fffffULL;
+    if (newBase + Hw->Bar1MappedBytes > Hw->VramFreeLimit) {
+        if (Hw->VramFreeLimit < Hw->Bar1MappedBytes) return FALSE;
+        newBase = (Hw->VramFreeLimit - Hw->Bar1MappedBytes) & ~0x1fffffULL;
+    }
+    if (TargetPa < newBase || (TargetPa - newBase) + Length > Hw->Bar1MappedBytes) return FALSE;
+
+    ExAcquireFastMutex(&Hw->SubmitLock);
+    if (!Hw->Bar1WindowActive) {
+        ExReleaseFastMutex(&Hw->SubmitLock);
+        return FALSE;
+    }
+    if (TargetPa >= Hw->Bar1MappedBasePa && (TargetPa - Hw->Bar1MappedBasePa) + Length <= Hw->Bar1MappedBytes) {
+        ExReleaseFastMutex(&Hw->SubmitLock);
+        return TRUE;
+    }
+
+    savedWin = MmioR32(Hw, GCL_WINDOW);
+    if (!GclPraminValid(savedWin)) {
+        ExReleaseFastMutex(&Hw->SubmitLock);
+        return FALSE;
+    }
+
+    for (i = 0; i < (Hw->Bar1MappedBytes >> 21); i++) {
+        u64 pte = gcl_mmu_bar1_pte_vid(newBase + (i << 21));
+        u64 slotOff = (i / 256ULL) * GCL_PG + (i % 256ULL) * 16ULL;
+        GclBar1PraminW64(Hw, Hw->Bar1Pd0Pa + slotOff, pte);
+    }
+    (void)GclPraminFlush(Hw);
+
+    invCmd = gcl_bar1_inv_cmd(Hw->Boot0);
+    for (polls = 0; polls < 40000U; polls++) {
+        if ((MmioR32(Hw, GCL_INV_CMD) & 0x80000000U) == 0U) break;
+        YieldProcessor();
+    }
+    KeMemoryBarrier();
+    if (invCmd != 0x80000003U) {
+        MmioW32(Hw, GCL_INV_PDB, (u32)(((Hw->Bar1RootPa >> 12) & 0x0fffffffULL) << 4));
+        MmioW32(Hw, GCL_INV_UPPER, (u32)((Hw->Bar1RootPa >> 40) & 0xfffffULL));
+    }
+    MmioW32(Hw, GCL_INV_CMD, invCmd);
+    for (polls = 0; polls < 40000U; polls++) {
+        if ((MmioR32(Hw, GCL_INV_CMD) & 0x80000000U) == 0U) break;
+        YieldProcessor();
+    }
+    KeMemoryBarrier();
+
+    MmioW32(Hw, GCL_WINDOW, savedWin);
+    (void)MmioR32(Hw, GCL_WINDOW);
+    Hw->Bar1MappedBasePa = newBase;
+    ExReleaseFastMutex(&Hw->SubmitLock);
+    return TRUE;
+}
+
 int GclWinGrEvent(void *p, u32 phase, u32 runlist)
 {
     GCL_HW_CTX *Hw = (GCL_HW_CTX *)p;
@@ -1548,6 +1840,7 @@ int GclWinGrEvent(void *p, u32 phase, u32 runlist)
         wst = KeWaitForMultipleObjects(2, events, WaitAny, Executive, KernelMode, FALSE, &to, NULL);
         if (wst == STATUS_WAIT_1 || Hw->StopRequested) {
             Hw->HwReady = FALSE;
+            GclBar1RestoreWindow(Hw);
             if (InterlockedCompareExchange(&Hw->RmPending, 0, 1) == 1) {
                 Hw->RmRc = -19;
                 Hw->RmNvStatus = 0U;
@@ -1569,6 +1862,7 @@ int GclWinGrEvent(void *p, u32 phase, u32 runlist)
         Hw->Runlist = runlist;
         rc = GclInstallUserVaspace(Hw);
         if (rc != 0) return rc;
+        GclBar1SetupWindow(Hw);
         Hw->HwReady = TRUE;
         KeSetEvent(&Hw->ReadyEvent, IO_NO_INCREMENT, FALSE);
         return 0; /* Enter Rust drain + phase 29 wait loop */

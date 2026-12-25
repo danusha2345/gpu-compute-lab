@@ -29,6 +29,51 @@ pub extern "C" fn gcl_mmu_pde_sys(pa: u64) -> u64 {
     (pa >> 4) | (1u64 << 3) | 4u64
 }
 
+/// Video-memory PDE pointing to a page table in VRAM at physical address `pa` (MMU v2).
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_mmu_pde_vid(pa: u64) -> u64 {
+    (pa >> 4) | 0x2u64
+}
+
+/// BAR1 2 MiB video-memory leaf PTE (MMU v2: valid=1, aperture=0 VRAM, kind=0 pitch).
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_mmu_bar1_pte_vid(pa: u64) -> u64 {
+    (pa >> 4) | 1u64
+}
+
+/// Validate GA10x BAR1_BLOCK register (0xb80f40) and return VRAM instance-block PA, or 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_bar1_rebind_check(block_reg: u32, fb_len: u64) -> u64 {
+    if (block_reg >> 31) != 1 || ((block_reg >> 28) & 3) != 0 {
+        return 0;
+    }
+    let block = ((block_reg & 0x0fff_ffff) as u64) << 12;
+    match block.checked_add(0x208) {
+        Some(end) if end <= fb_len => block,
+        _ => 0,
+    }
+}
+
+/// Return 1 if BOOT0 indicates a GA10x (Ampere non-GA100) GPU requiring BAR1 rebind + HUBTLB invalidate.
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_bar1_is_ampere(boot0: u32) -> u32 {
+    let chip = (boot0 >> 20) & 0x1ff;
+    if (0x172..=0x17f).contains(&chip) { 1 } else { 0 }
+}
+
+/// Return VF_MMU_INVALIDATE command word for BAR1 root update on this GPU architecture.
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_bar1_inv_cmd(boot0: u32) -> u32 {
+    let chip = (boot0 >> 20) & 0x1ff;
+    if (0x172..=0x17f).contains(&chip) {
+        0x8000_0001u32 | (1u32 << 2) | (2u32 << 15)
+    } else if (0x160..=0x16f).contains(&chip) {
+        0x8000_0001u32 | (1u32 << 2) | (1u32 << 6) | (1u32 << 9)
+    } else {
+        0x8000_0001u32 | (1u32 << 1)
+    }
+}
+
 /// Populate 512 x 4 KiB leaf PTEs from a 2 MiB leaf PTE, preserving all flag bits.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_mmu_fill_split_pt(pt: *mut u64, leaf_pte: u64) {
@@ -191,6 +236,21 @@ mod tests {
             (6u64 << 56) | (((pa_high >> 4) & VID_MASK) | ((pa_high >> 37) << 36)) | 1u64;
         assert_eq!(gcl_mmu_pte_vid(pa_high), expected_high);
         assert_ne!((gcl_mmu_pte_vid(pa_high) >> 36) & 0xf, 0);
+    }
+
+    #[test]
+    fn bar1_helpers_match_ga10x_spec() {
+        assert_eq!(gcl_mmu_pde_vid(0x0000_0005_ffe0_1000u64), (0x0000_0005_ffe0_1000u64 >> 4) | 2);
+        assert_eq!(gcl_mmu_bar1_pte_vid(0x2020_0000u64), (0x2020_0000u64 >> 4) | 1);
+        let reg = 0x8000_0000u32 | 0x005f_f000u32;
+        assert_eq!(gcl_bar1_rebind_check(reg, 24u64 << 30), 0x05ff_0000_00u64);
+        assert_eq!(gcl_bar1_rebind_check(reg & !0x8000_0000u32, 24u64 << 30), 0);
+        assert_eq!(gcl_bar1_rebind_check(reg | (1u32 << 28), 24u64 << 30), 0);
+        assert_eq!(gcl_bar1_rebind_check(reg, 0x1000_0000u64), 0);
+        assert_eq!(gcl_bar1_is_ampere(0x1720_00a1u32), 1);
+        assert_eq!(gcl_bar1_inv_cmd(0x1720_00a1u32), 0x8001_0005u32);
+        assert_eq!(gcl_bar1_is_ampere(0x1700_00a1u32), 0);
+        assert_eq!(gcl_bar1_inv_cmd(0x1700_00a1u32), 0x8000_0003u32);
     }
 
     #[test]

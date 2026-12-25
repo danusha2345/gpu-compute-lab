@@ -176,7 +176,16 @@ typedef struct _GCL_HW_CTX {
     PUCHAR Bar0;
     SIZE_T Bar0Len;
     ULONGLONG Bar0Pa;
+    PUCHAR Bar1;
+    SIZE_T Bar1Len;
     ULONGLONG Bar1Pa;
+    ULONGLONG Bar1MappedBasePa;
+    ULONGLONG Bar1MappedBytes;
+    ULONGLONG Bar1RootPa;
+    ULONGLONG Bar1Pd0Pa;
+    ULONGLONG Bar1SavedRoot;
+    ULONGLONG Bar1Diag;
+    BOOLEAN Bar1WindowActive;
     ULONGLONG Bar3Pa;
     ULONG PciBdf;
     ULONG VaOrdinal;
@@ -509,6 +518,7 @@ NTSTATUS GclHwCopyD2DEx(
     _In_ ULONGLONG DstVa,
     _In_ ULONGLONG Bytes,
     _In_ BOOLEAN PreferCe);
+BOOLEAN GclBar1SlideWindow(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG TargetPa, _In_ ULONGLONG Length);
 NTSTATUS GclHwMapPeerBar1(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG PeerBar1Pa,

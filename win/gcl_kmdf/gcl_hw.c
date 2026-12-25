@@ -3697,10 +3697,19 @@ static NTSTATUS GclHwCeCopyEx(
         }
 
         {
-            ULONG maxWords = Async ? 64U : 1020U;
+            ULONG acqWords = 0U;
+            if (done == 0ULL && Async && useCe2 && WaitGr && Hw->PendingTag != 0U && Hw->KernelSemBuf.Cpu) {
+                volatile u32 *grSem = (volatile u32 *)Hw->KernelSemBuf.Cpu;
+                if ((INT32)(*grSem - Hw->PendingTag) < 0) {
+                    acqWords = gcl_rs_pb_emit_sem_execute(
+                        push, 6U, GCL_CTRL_VA_BASE + 12ULL * GCL_PG, Hw->PendingTag, 0x00001003U);
+                }
+            }
+            ULONG capWords = (Async ? 64U : 1024U) - acqWords;
+            ULONG maxWords = (Async ? 64U : 1020U) - acqWords;
             u64 nextDone = done;
-            nw = (ULONG)gcl_hw_emit_ce_linear(
-                push, Async ? 64U : 1024U, Hw->CopyClass, SrcVa, DstVa, Bytes, done,
+            nw = acqWords + (ULONG)gcl_hw_emit_ce_linear(
+                push + acqWords, capWords, Hw->CopyClass, SrcVa, DstVa, Bytes, done,
                 maxWords, vaSem, tag, (Async && !useCe2) ? 1U : 0U, &nextDone);
             done = nextDone;
         }

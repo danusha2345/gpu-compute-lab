@@ -3691,7 +3691,7 @@ static CUresult cuMemcpyDtoHAsync_v2_impl(void *d, CUdeviceptr s, size_t n, CUst
                 if (n >= 65536 || (!aligned16 && ce2_live)) {
                     int use_dev_cs = dc->dev_cs_init;
                     if (use_dev_cs) EnterCriticalSection(&dc->dev_cs); else if (g_cs_init) EnterCriticalSection(&g_um_cs);
-                    CUresult prior=gcl_wait_owner(b->dev);
+                    CUresult prior = ce2_live ? flush_dev_batch(b->dev) : gcl_wait_owner(b->dev);
                     if (prior!=CUDA_SUCCESS) {
                         if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
                         return prior;

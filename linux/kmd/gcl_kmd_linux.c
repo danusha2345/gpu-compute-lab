@@ -1700,7 +1700,7 @@ static long gcl_ioctl_vram_xfer(GCL6_DEV_EXT *ext, void __user *argp)
 
     binfo = (xf.buf_id >= 1U && xf.buf_id <= GCL6_MAX_BUFS) ? &ext->Bufs[xf.buf_id - 1U] : NULL;
 
-    if (xf.is_write != 7U &&
+    if (xf.is_write != 7U && xf.is_write != 8U &&
         (ext->Hw.PendingTag || ext->Hw.Ce2PendingTag ||
          (ext->Hw.KernelSemBuf.Cpu && ((volatile ULONG *)(ext->Hw.KernelSemBuf.Cpu + 0x100))[2] == 1U))) {
         status = GclHwWaitPending(&ext->Hw);

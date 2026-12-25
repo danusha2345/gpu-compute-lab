@@ -5,6 +5,7 @@ pub mod dev_arch;
 pub mod elf_info;
 pub mod fatbin;
 pub mod ffi;
+pub mod buf_index;
 pub mod graph_dag;
 pub mod graph_fuse;
 pub mod lz4;

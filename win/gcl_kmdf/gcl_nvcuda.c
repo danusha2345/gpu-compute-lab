@@ -594,6 +594,8 @@ static __declspec(thread) int g_cur_dev = 0;
 static __declspec(thread) int g_ctx_stack[64];
 static __declspec(thread) int g_ctx_sp = 0;
 static gcl_drv_buf g_bufs[GCL_MAX_BUFS];
+static volatile int g_buf_hwm = 0;
+static inline void gcl_buf_note_slot(int idx) { int h = g_buf_hwm; if (idx + 1 > h) g_buf_hwm = idx + 1; }
 
 static int nlog_enabled(void) {
     if (g_nvcuda_log < 0) {
@@ -845,6 +847,7 @@ static CUresult flush_dev_batch(int dev) {
 static CUresult flush_dev_batch_impl(int dev) {
     if (dev < 0 || dev >= g_ndevs) return CUDA_SUCCESS;
     gcl_drv_dev *dc = &g_devs[dev];
+    if (!dc->nbatch && !dc->d2d_q_cnt && !dc->w32_cnt) return CUDA_SUCCESS;
     int use_dev_cs = dc->dev_cs_init;
     if (use_dev_cs) EnterCriticalSection(&dc->dev_cs); else if (g_cs_init) EnterCriticalSection(&g_um_cs);
     if (dc->d2d_q_cnt) { CUresult dr = flush_dev_d2d_q(dev); if (dr != CUDA_SUCCESS) { if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs); return dr; } }
@@ -1381,11 +1384,15 @@ static CUresult sync_dev_hw_impl(int dev, int *out_via_um) {
         uint32_t ce2_t = um_state[17];
         if (target != 0U || ce2_t != 0U) {
             uint32_t spins = 0U;
+            ULONGLONG t_sy0 = 0ULL;
             while ((target != 0U && (int32_t)(*sem - target) < 0) ||
                    (ce2_t != 0U && (int32_t)(*ce2_sem - ce2_t) < 0)) {
-                if ((++spins & 1023U) == 0U) {
-                    if (spins >= 4000000U) break;
-                    _mm_pause();
+                if ((++spins & 63U) == 0U) _mm_pause();
+                if ((spins & 4095U) == 0U) {
+                    ULONGLONG now = GetTickCount64();
+                    if (!t_sy0) t_sy0 = now;
+                    else if (now - t_sy0 >= 3000ULL) break;
+                    Sleep(0);
                 }
             }
             if ((target == 0U || (int32_t)(*sem - target) >= 0) &&
@@ -1533,7 +1540,8 @@ static gcl_drv_buf *find_buf_dev(uint64_t va, int dev, uint64_t *off) {
         if (off) *off = va - lb->va;
         return lb;
     }
-    for (int i = 0; i < GCL_MAX_BUFS; i++) {
+    int lim = g_buf_hwm; if (lim > GCL_MAX_BUFS) lim = GCL_MAX_BUFS;
+    for (int i = 0; i < lim; i++) {
         if (g_bufs[i].used && (dev < 0 || g_bufs[i].dev == dev) &&
             va >= g_bufs[i].va && va < g_bufs[i].va + g_bufs[i].len) {
             g_last_buf = &g_bufs[i];
@@ -2273,6 +2281,7 @@ DLLEXPORT CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
         if (!g_bufs[i].used) {
             int alloc_dev = g_cur_dev;
             g_bufs[i] = (gcl_drv_buf){ (uint32_t)bid, va, alloc_bytes, alloc_dev, 1, 0, 0, 0, 0, 0, vram_pa, NULL, 0ULL };
+            gcl_buf_note_slot(i);
             *dptr = va;
             LeaveCriticalSection(&g_cs);
             gcl_peer_import_new_buf(alloc_dev, i, va, vram_pa, alloc_bytes);
@@ -5363,6 +5372,21 @@ DLLEXPORT CUresult cuStreamQuery(CUstream hStream) {
     } else {
         if (InterlockedCompareExchange(&g_default_host_pending, 0, 0) > 0) return CUDA_ERROR_NOT_READY;
     }
+    if (dev >= 0 && dev < g_ndevs) {
+        gcl_drv_dev *dc = &g_devs[dev];
+        if (!dc->nbatch && !dc->d2d_q_cnt && !dc->w32_cnt) {
+            if (!dc->hw_pending) return CUDA_SUCCESS;
+            if (dc->um_ready && dc->um.sem_va && dc->pending_tag) {
+                volatile uint32_t *sem = (volatile uint32_t *)(uintptr_t)dc->um.sem_va;
+                volatile uint32_t *um_state = (volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x100);
+                volatile uint32_t *ce2_sem = (volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x380);
+                uint32_t target = dc->pending_tag;
+                uint32_t ce2_t = um_state[17];
+                if ((int32_t)(*sem - target) < 0 || (ce2_t != 0U && (int32_t)(*ce2_sem - ce2_t) < 0))
+                    return CUDA_ERROR_NOT_READY;
+            }
+        }
+    }
     CUresult r = flush_dev_batch(dev);
     if (r != CUDA_SUCCESS) return r;
     return gcl_query_hw_pending(dev);
@@ -6621,6 +6645,7 @@ DLLEXPORT CUresult cuMemAddressReserve(CUdeviceptr *ptr, size_t size, size_t ali
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
     g_bufs[slot] = (gcl_drv_buf){ (uint32_t)rep[3], rep[2], asz, dev, 1, 1 };
+    gcl_buf_note_slot(slot);
     *ptr = (CUdeviceptr)rep[2];
     LeaveCriticalSection(&g_cs);
     return CUDA_SUCCESS;
@@ -12378,6 +12403,7 @@ static CUresult gcl_ipc_open_mem_ptr(CUdeviceptr *pdptr, const void *handlePtr, 
     g_bufs[slot].dev = dev;
     g_bufs[slot].used = 1;
     g_bufs[slot].is_ipc = 1;
+    gcl_buf_note_slot(slot);
     LeaveCriticalSection(&g_cs);
     *pdptr = (CUdeviceptr)(rep[3] + w.offset);
     return CUDA_SUCCESS;

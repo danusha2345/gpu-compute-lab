@@ -1234,6 +1234,32 @@ pub unsafe extern "C" fn gcl_cuda_rs_dag_emit_k9_chain(
     if res.emitted > 0 { 1 } else { 0 }
 }
 
+
+static mut G_BUF_INDEX: crate::buf_index::BufIndex = crate::buf_index::BufIndex::new();
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_buf_insert(slot: u32, dev: i32, va: u64, len: u64) -> i32 {
+    if unsafe { (*core::ptr::addr_of_mut!(G_BUF_INDEX)).insert(slot, dev, va, len) } { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_buf_remove(slot: u32) -> i32 {
+    if unsafe { (*core::ptr::addr_of_mut!(G_BUF_INDEX)).remove_slot(slot) } { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_buf_lookup(va: u64, dev: i32, out_off: *mut u64) -> i32 {
+    match unsafe { (*core::ptr::addr_of!(G_BUF_INDEX)).lookup(va, dev) } {
+        Some((slot, off)) => {
+            if !out_off.is_null() {
+                unsafe { *out_off = off; }
+            }
+            slot as i32
+        }
+        None => -1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

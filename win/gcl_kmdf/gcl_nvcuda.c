@@ -888,6 +888,17 @@ static CUresult flush_dev_batch_impl(int dev) {
         CRITICAL_SECTION *ucs = gcl_dev_um_cs(dc);
         if (ucs) EnterCriticalSection(ucs);
         volatile uint32_t *um_state = (volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x100);
+        if ((um_state[4] & 1U) != 0U) {
+            int batch_has_ext = 0;
+            for (uint32_t s = 0; s < n; s++) {
+                if (dc->batch_ext_cb_va[s] != 0ULL) { batch_has_ext = 1; break; }
+            }
+            if (batch_has_ext) {
+                if (ucs) LeaveCriticalSection(ucs);
+                (void)drv_req(dc->h, GCL6_OP_SYNC, 0, 0, NULL, 0, NULL, NULL);
+                if (ucs) EnterCriticalSection(ucs);
+            }
+        }
         if (um_state[3] == dc->um.userd_sel && (um_state[4] & 1U) == 0U) {
             uint64_t lmem_va = ((uint64_t)um_state[13] << 32) | (uint64_t)um_state[12];
             uint64_t lmem_tpc = ((uint64_t)um_state[15] << 32) | (uint64_t)um_state[14];
@@ -2120,6 +2131,10 @@ DLLEXPORT CUresult cuMemGetInfo_v2(size_t *freeB, size_t *totalB) {
     uint64_t tot = 0, fre = 0;
     if (!g_ndevs) return CUDA_ERROR_NO_DEVICE;
     if (drv_req(g_devs[g_cur_dev].h, GCL6_OP_MEM_INFO, 0, 0, NULL, 0, &tot, &fre) != 0) return CUDA_ERROR_UNKNOWN;
+    {
+        const uint64_t headroom = 512ULL << 20;
+        if (fre > headroom + (128ULL << 20)) fre -= headroom;
+    }
     if (freeB) *freeB = (size_t)fre;
     if (totalB) *totalB = (size_t)tot;
     NLOG("[nvcuda] cuMemGetInfo -> free=%llu total=%llu\n", (unsigned long long)fre, (unsigned long long)tot);

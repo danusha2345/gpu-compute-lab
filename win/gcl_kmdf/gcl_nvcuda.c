@@ -182,6 +182,7 @@ typedef struct {
     int advice_read_mostly;
     uint64_t vram_pa;
     void *pool;
+    uint64_t peer_mapped_mask;
 } gcl_drv_buf;
 
 typedef struct {
@@ -2060,6 +2061,73 @@ static int gcl_zero_small_alloc_on(void) {
     }
     return g_z;
 }
+static void gcl_ensure_bar1_win(int dev) {
+    if (dev < 0 || dev >= g_ndevs) return;
+    if (g_devs[dev].bar1_win_queried || g_devs[dev].h == INVALID_HANDLE_VALUE) return;
+    ensure_um_doorbell(dev);
+    uint64_t hdr[8] = { GCL6_MAGIC, GCL6_OP_HW_INFO, 1ULL, 0, 0, 0, 0, 0 }, rep[8] = { 0 };
+    GCL6_REQ_PKT pkt = { (uint64_t)(uintptr_t)hdr, 64, 0, (uint64_t)(uintptr_t)rep, 64, 0, 0, 0, 0 };
+    DWORD ret = 0;
+    g_devs[dev].bar1_win_queried = 1;
+    if (gcl_ioctl(g_devs[dev].h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &ret, NULL) && rep[5] == 1ULL) {
+        g_devs[dev].bar1_mapped_base = rep[2];
+        g_devs[dev].bar1_mapped_bytes = rep[3];
+        NLOG("[nvcuda] dev%d BAR1 window: vram_pa=0x%llx len=%llu MiB root=0x%llx diag=0x%llx\n",
+             dev, (unsigned long long)rep[2], (unsigned long long)(rep[3] >> 20),
+             (unsigned long long)rep[4], (unsigned long long)rep[6]);
+    } else {
+        NLOG("[nvcuda] dev%d BAR1 window inactive: active=%llu diag=0x%llx\n",
+             dev, (unsigned long long)rep[5], (unsigned long long)rep[6]);
+    }
+}
+
+static int gcl_peer_import_one(int owner_dev, int target_dev, uint64_t va, uint64_t vram_pa, size_t len) {
+    if (owner_dev == target_dev || owner_dev < 0 || target_dev < 0 || owner_dev >= g_ndevs || target_dev >= g_ndevs) return 0;
+    if (!va || !vram_pa || !len) return 0;
+    gcl_ensure_bar1_win(owner_dev);
+    uint64_t bm_base = g_devs[owner_dev].bar1_mapped_base;
+    uint64_t bm_len = g_devs[owner_dev].bar1_mapped_bytes;
+    uint64_t bar1_pa = g_devs[owner_dev].bar1_pa;
+    if (!bar1_pa || bm_len < (4ULL << 20)) return 0;
+    if (vram_pa < bm_base || (vram_pa - bm_base) + len > bm_len) return 0;
+    ensure_um_doorbell(target_dev);
+    uint64_t peer_pa = bar1_pa + (vram_pa - bm_base);
+    uint64_t hdr[8] = { GCL6_MAGIC, GCL6_OP_MAP_PEER_BAR1, peer_pa, (uint64_t)len, va, 0, 0, 0 }, rep[8] = { 0 };
+    GCL6_REQ_PKT pkt = { (uint64_t)(uintptr_t)hdr, 64, 0, (uint64_t)(uintptr_t)rep, 64, 0, 0, 0, 0 };
+    DWORD ret = 0;
+    if (gcl_ioctl(g_devs[target_dev].h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &ret, NULL) && rep[2] == va) {
+        return 1;
+    }
+    return 0;
+}
+
+static void gcl_peer_unmap_one(int target_dev, uint64_t va, size_t len) {
+    if (target_dev < 0 || target_dev >= g_ndevs || g_devs[target_dev].h == INVALID_HANDLE_VALUE || !va || !len) return;
+    uint64_t hdr[8] = { GCL6_MAGIC, GCL6_OP_MAP_PEER_BAR1, 0ULL, (uint64_t)len, va, 0, 0, 0 }, rep[8] = { 0 };
+    GCL6_REQ_PKT pkt = { (uint64_t)(uintptr_t)hdr, 64, 0, (uint64_t)(uintptr_t)rep, 64, 0, 0, 0, 0 };
+    DWORD ret = 0;
+    gcl_ioctl(g_devs[target_dev].h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &ret, NULL);
+}
+
+static void gcl_peer_import_new_buf(int owner_dev, int buf_idx, uint64_t va, uint64_t vram_pa, size_t len) {
+    uint64_t mapped_mask = 0ULL;
+    for (int d = 0; d < g_ndevs && d < 64; d++) {
+        if (d == owner_dev) continue;
+        if (g_devs[d].peer_enabled_mask & (1ULL << owner_dev)) {
+            if (gcl_peer_import_one(owner_dev, d, va, vram_pa, len)) {
+                mapped_mask |= (1ULL << d);
+            }
+        }
+    }
+    if (mapped_mask) {
+        EnterCriticalSection(&g_cs);
+        if (g_bufs[buf_idx].used && g_bufs[buf_idx].va == va) {
+            g_bufs[buf_idx].peer_mapped_mask |= mapped_mask;
+        }
+        LeaveCriticalSection(&g_cs);
+    }
+}
+
 DLLEXPORT CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
     if (!dptr || !g_ndevs) return CUDA_ERROR_INVALID_VALUE;
     ensure_um_doorbell(g_cur_dev);
@@ -2090,9 +2158,10 @@ DLLEXPORT CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
     for (int i = 0; i < GCL_MAX_BUFS; i++) {
         if (!g_bufs[i].used) {
             int alloc_dev = g_cur_dev;
-            g_bufs[i] = (gcl_drv_buf){ (uint32_t)bid, va, alloc_bytes, alloc_dev, 1, 0, 0, 0, 0, 0, vram_pa };
+            g_bufs[i] = (gcl_drv_buf){ (uint32_t)bid, va, alloc_bytes, alloc_dev, 1, 0, 0, 0, 0, 0, vram_pa, NULL, 0ULL };
             *dptr = va;
             LeaveCriticalSection(&g_cs);
+            gcl_peer_import_new_buf(alloc_dev, i, va, vram_pa, alloc_bytes);
             if (alloc_bytes <= 4096U && gcl_zero_small_alloc_on()) {
                 static __declspec(align(16)) const uint8_t z4k[4096] = { 0 };
                 if (alloc_dev_cs) EnterCriticalSection(&alloc_dc->dev_cs); else if (g_cs_init) EnterCriticalSection(&g_um_cs);
@@ -2130,6 +2199,8 @@ DLLEXPORT CUresult cuMemFree_v2(CUdeviceptr dptr) {
     if (b && off == 0 && !b->is_vmm) {
         void *b_pool = b->pool;
         size_t b_len = b->len;
+        uint64_t b_va = b->va;
+        uint64_t b_peer_mask = b->peer_mapped_mask;
         gcl_drv_dev *free_dc = &g_devs[b->dev];
         int free_dev_cs = free_dc->dev_cs_init;
         if (free_dev_cs) EnterCriticalSection(&free_dc->dev_cs);
@@ -2140,8 +2211,14 @@ DLLEXPORT CUresult cuMemFree_v2(CUdeviceptr dptr) {
         if (free_dev_cs) LeaveCriticalSection(&free_dc->dev_cs);
         if (g_last_buf == b) g_last_buf = NULL;
         b->pool = NULL;
+        b->peer_mapped_mask = 0ULL;
         b->used = 0;
         LeaveCriticalSection(&g_cs);
+        if (b_peer_mask) {
+            for (int d = 0; d < g_ndevs && d < 64; d++) {
+                if (b_peer_mask & (1ULL << d)) gcl_peer_unmap_one(d, b_va, b_len);
+            }
+        }
         if (b_pool) {
             gcl_pool_account_free(b_pool, (uint64_t)b_len);
         }
@@ -2741,6 +2818,20 @@ static int gcl_p2p_leg(int dev, HANDLE h, uint32_t id, uint64_t base, uint64_t o
         GCL6_VRAM_XFER x = {GCL6_MAGIC, id, 9U, 0, 1, (uint64_t)(uintptr_t)&item, 0};
         return gcl_p2p_dev_ioctl(dev, h, &x) && x.rep == 1;
     }
+    if (uva && write && g_devs[dev].peer_enabled_mask != 0ULL && g_devs[dev].um_ready) {
+        GCL6_VRAM_XFER x = {GCL6_MAGIC, id, 7U, off, len, uva, 0};
+        if (!gcl_p2p_dev_ioctl(dev, h, &x) || x.rep != len) return 0;
+        uint32_t ce_tag = (uint32_t)x.offset;
+        if (ce_tag) {
+            volatile uint32_t *ust = (volatile uint32_t *)(uintptr_t)(g_devs[dev].um.sem_va + 0x100);
+            for (unsigned sp = 0; sp < 4000000U; sp++) {
+                if ((int32_t)(((volatile uint32_t *)(uintptr_t)g_devs[dev].um.sem_va)[0x380 / 4] - ce_tag) >= 0) break;
+                if (sp < 256U) YieldProcessor();
+                else Sleep(0);
+            }
+        }
+        return 1;
+    }
     uint32_t op = uva ? (write ? 6U : 5U) :
                         (write ? GCL6_XFER_STAGE_H2D : GCL6_XFER_STAGE_D2H);
     GCL6_VRAM_XFER x = {GCL6_MAGIC, id, op, off, len, uva ? uva : (uint64_t)(uintptr_t)buf, 0};
@@ -2819,10 +2910,11 @@ static size_t gcl_peer_chunk(size_t remaining, size_t stride, int pinned) {
     return gcl_cuda_rs_peer_chunk(remaining, stride, pinned, GCL_P2P_CHUNK);
 }
 static CUresult gcl_cross_copy(gcl_drv_buf *bs, gcl_drv_buf *bd, uint64_t os, uint64_t od, size_t ByteCount) {
+    int peer_active = (g_devs[bs->dev].peer_enabled_mask != 0ULL || g_devs[bd->dev].peer_enabled_mask != 0ULL);
     CUresult r = flush_dev_batch(bs->dev);
-    if (r == CUDA_SUCCESS) r = flush_dev_batch(bd->dev);
+    if (!peer_active && r == CUDA_SUCCESS) r = flush_dev_batch(bd->dev);
     if (r == CUDA_SUCCESS && g_devs[bs->dev].hw_pending) r = sync_dev_hw(bs->dev);
-    if (r == CUDA_SUCCESS && g_devs[bd->dev].hw_pending) r = sync_dev_hw(bd->dev);
+    if (!peer_active && r == CUDA_SUCCESS && g_devs[bd->dev].hw_pending) r = sync_dev_hw(bd->dev);
     if (r != CUDA_SUCCESS) return r;
     /* Phase 5: Direct BAR1 P2P (GPUDirect) single-hop GPU-to-GPU PCIe DMA when peer BAR1 window covers dst VRAM!
      * Falls back seamlessly to double-buffered host staging if dst VRAM is outside the peer's BAR1 window. */
@@ -2842,7 +2934,11 @@ static CUresult gcl_cross_copy(gcl_drv_buf *bs, gcl_drv_buf *bd, uint64_t os, ui
                  bd->dev, (unsigned long long)rep[5], (unsigned long long)rep[6]);
         }
     }
-    if (!getenv("GCL6_NO_PEER_BAR1") &&
+    int peer_va_locked = 0;
+    for (int pd = 0; pd < g_ndevs && pd < 64; pd++) {
+        if (g_devs[pd].peer_enabled_mask & (1ULL << bd->dev)) { peer_va_locked = 1; break; }
+    }
+    if (!peer_va_locked && !getenv("GCL6_NO_PEER_BAR1") &&
         g_devs[bd->dev].bar1_pa != 0ULL && g_devs[bd->dev].bar1_mapped_bytes >= (4ULL << 20) &&
         bd->vram_pa != 0ULL && ByteCount <= g_devs[bd->dev].bar1_mapped_bytes) {
         uint64_t dst_pa = bd->vram_pa + od;
@@ -5286,14 +5382,40 @@ DLLEXPORT CUresult cuDeviceCanAccessPeer(int *canAccessPeer, CUdevice dev, CUdev
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuCtxEnablePeerAccess(CUcontext peerCtx, unsigned int Flags) {
-    if (!peerCtx || Flags || ctx_to_dev(peerCtx) == g_cur_dev) return CUDA_ERROR_INVALID_VALUE;
-    if (getenv("GCL6_ENABLE_PEER_ACCESS")) return CUDA_SUCCESS;
-    return (CUresult)217; /* CUDA_ERROR_PEER_ACCESS_UNSUPPORTED */
+    int peer_dev = ctx_to_dev(peerCtx);
+    int cur_dev = g_cur_dev;
+    if (!peerCtx || Flags || peer_dev < 0 || peer_dev >= g_ndevs || peer_dev == cur_dev) return CUDA_ERROR_INVALID_VALUE;
+    if (!getenv("GCL6_ENABLE_PEER_ACCESS")) return (CUresult)217; /* CUDA_ERROR_PEER_ACCESS_UNSUPPORTED */
+    gcl_ensure_bar1_win(peer_dev);
+    if (g_devs[peer_dev].bar1_mapped_bytes < (4ULL << 20)) return (CUresult)217;
+    if (g_devs[cur_dev].peer_enabled_mask & (1ULL << peer_dev)) return (CUresult)704; /* CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED */
+    g_devs[cur_dev].peer_enabled_mask |= (1ULL << peer_dev);
+    int imported = 0;
+    for (int i = 0; i < GCL_MAX_BUFS; i++) {
+        uint64_t bva = 0, bpa = 0;
+        size_t blen = 0;
+        EnterCriticalSection(&g_cs);
+        if (g_bufs[i].used && g_bufs[i].dev == peer_dev && !g_bufs[i].is_vmm && g_bufs[i].vram_pa && g_bufs[i].va) {
+            bva = g_bufs[i].va; bpa = g_bufs[i].vram_pa; blen = g_bufs[i].len;
+        }
+        LeaveCriticalSection(&g_cs);
+        if (bva && gcl_peer_import_one(peer_dev, cur_dev, bva, bpa, blen)) {
+            EnterCriticalSection(&g_cs);
+            if (g_bufs[i].used && g_bufs[i].va == bva) g_bufs[i].peer_mapped_mask |= (1ULL << cur_dev);
+            LeaveCriticalSection(&g_cs);
+            imported++;
+        }
+    }
+    NLOG("[nvcuda] PeerAccess dev%d -> dev%d ENABLED (imported %d BAR1-visible bufs)\n", cur_dev, peer_dev, imported);
+    return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuCtxDisablePeerAccess(CUcontext peerCtx) {
-    if (!peerCtx || ctx_to_dev(peerCtx) == g_cur_dev) return CUDA_ERROR_INVALID_VALUE;
-    if (getenv("GCL6_ENABLE_PEER_ACCESS")) return CUDA_SUCCESS;
-    return (CUresult)705; /* CUDA_ERROR_PEER_ACCESS_NOT_ENABLED */
+    int peer_dev = ctx_to_dev(peerCtx);
+    int cur_dev = g_cur_dev;
+    if (!peerCtx || peer_dev < 0 || peer_dev >= g_ndevs || peer_dev == cur_dev) return CUDA_ERROR_INVALID_VALUE;
+    if (!(g_devs[cur_dev].peer_enabled_mask & (1ULL << peer_dev))) return (CUresult)705; /* CUDA_ERROR_PEER_ACCESS_NOT_ENABLED */
+    g_devs[cur_dev].peer_enabled_mask &= ~(1ULL << peer_dev);
+    return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuGetErrorName(CUresult error, const char **pStr) { if (pStr) *pStr = error == 0 ? "CUDA_SUCCESS" : "CUDA_ERROR"; return CUDA_SUCCESS; }
 DLLEXPORT CUresult cuGetErrorString(CUresult error, const char **pStr) { if (pStr) *pStr = error == 0 ? "no error" : "GCL6-nvcuda error"; return CUDA_SUCCESS; }

@@ -48,7 +48,7 @@
  *   PT[9..253]         : Dynamic user VRAM pages (490 MiB in PDE1[2]; expanded in Cycle 10)
  */
 #ifndef GCL_VA_PARTITIONS
-#define GCL_VA_PARTITIONS 1
+#define GCL_VA_PARTITIONS 2
 #endif
 #if GCL_VA_PARTITIONS < 1 || GCL_VA_PARTITIONS > 10
 #error Invalid GCL_VA_PARTITIONS
@@ -519,6 +519,15 @@ NTSTATUS GclHwCopyD2DEx(
     _In_ ULONGLONG Bytes,
     _In_ BOOLEAN PreferCe);
 BOOLEAN GclBar1SlideWindow(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG TargetPa, _In_ ULONGLONG Length);
+NTSTATUS GclHwMapPeerAtVa(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG TargetGpuVa,
+    _In_ ULONGLONG PeerBar1Pa,
+    _In_ ULONGLONG SizeBytes);
+VOID GclHwUnmapPeerAtVa(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG TargetGpuVa,
+    _In_ ULONGLONG SizeBytes);
 NTSTATUS GclHwMapPeerBar1(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG PeerBar1Pa,

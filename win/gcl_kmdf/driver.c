@@ -85,11 +85,7 @@ typedef struct _GCL6_PROG {
 
 /* Keep a device's number across prepare/release cycles. A new
  * device may reuse the number only after the old object has gone. */
-#if GCL_VA_PARTITIONS > 1
-#define GCL_SLOT_COUNT GCL_VA_PARTITIONS
-#else
 #define GCL_SLOT_COUNT 10U
-#endif
 static volatile LONG g_GclSlots[GCL_SLOT_COUNT];
 static ULONG GclClaimSlot(VOID)
 {
@@ -1315,8 +1311,21 @@ VOID Gcl6EvtIoDeviceControl(
                     } else if (hdr[1] == GCL6_OP_MAP_PEER_BAR1) {
                         ULONGLONG peerPa = hdr[2];
                         ULONGLONG sizeBytes = hdr[3];
+                        ULONGLONG targetVa = hdr[4];
                         ULONGLONG gpuVa = 0ULL;
                         ULONG pages = 0U, bi, slot = GCL6_MAX_BUFS;
+                        if (targetVa != 0ULL) {
+                            if (peerPa != 0ULL) {
+                                status = GclHwMapPeerAtVa(&ext->Hw, targetVa, peerPa, sizeBytes);
+                                rep[2] = NT_SUCCESS(status) ? targetVa : 0ULL;
+                                rep[3] = 0ULL;
+                            } else {
+                                GclHwUnmapPeerAtVa(&ext->Hw, targetVa, sizeBytes);
+                                status = STATUS_SUCCESS;
+                                rep[2] = 0ULL;
+                                rep[3] = 0ULL;
+                            }
+                        } else {
                         status = GclHwMapPeerBar1(&ext->Hw, peerPa, sizeBytes, &gpuVa, &pages);
                         if (NT_SUCCESS(status)) {
                             WdfSpinLockAcquire(ext->HwLock);
@@ -1342,6 +1351,7 @@ VOID Gcl6EvtIoDeviceControl(
                                 GclHwUnmapPeerBar1(&ext->Hw, gpuVa, pages);
                                 status = STATUS_INSUFFICIENT_RESOURCES;
                             }
+                        }
                         }
                     } else if (hdr[1] == GCL6_OP_UNMAP_PEER_BAR1) {
                         ULONGLONG bid = hdr[2];

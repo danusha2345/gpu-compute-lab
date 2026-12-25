@@ -2044,7 +2044,8 @@ DLLEXPORT CUresult cuCtxPushCurrent_v2(CUcontext ctx) {
     return cuCtxSetCurrent(ctx);
 }
 DLLEXPORT CUresult cuCtxPopCurrent_v2(CUcontext *pctx) {
-    CUresult r = cuCtxGetCurrent(pctx);
+    CUcontext dummy = NULL;
+    CUresult r = cuCtxGetCurrent(pctx ? pctx : &dummy);
     if (g_ctx_sp > 0) g_cur_dev = g_ctx_stack[--g_ctx_sp];
     return r;
 }
@@ -5963,6 +5964,19 @@ static const void *g_et_a094[25] = {
     (const void *)et_s17, (const void *)et_s18,     (const void *)et_s19, (const void *)et_s20,
     (const void *)et_s21, (const void *)et_s22,     (const void *)et_s23, (const void *)et_s24
 };
+static int et_6e16_s7(uint64_t a0, uint64_t a1, uint64_t a2) {
+    if (!a0 || !a1 || !a2) return (int)CUDA_ERROR_INVALID_VALUE;
+    return (int)cuModuleGetFunction((CUfunction *)(uintptr_t)a0, (CUmodule)(uintptr_t)a1, (const char *)(uintptr_t)a2);
+}
+static const void *g_et_6e16[25] = {
+    (const void *)(uintptr_t)sizeof(g_et_6e16),
+    (const void *)et_s1,  (const void *)et_misc_s2, (const void *)et_s3,  (const void *)et_s4,
+    (const void *)et_s5,  (const void *)et_s6,      (const void *)et_6e16_s7, (const void *)et_s8,
+    (const void *)et_s9,  (const void *)et_s10,     (const void *)et_s11, (const void *)et_s12,
+    (const void *)et_s13, (const void *)et_s14,     (const void *)et_s15, (const void *)et_s16,
+    (const void *)et_s17, (const void *)et_s18,     (const void *)et_s19, (const void *)et_s20,
+    (const void *)et_s21, (const void *)et_s22,     (const void *)et_s23, (const void *)et_s24
+};
 static const void *g_et_misc[25] = {
     (const void *)et_s0,  (const void *)et_s1,  (const void *)et_misc_s2, (const void *)et_s3,  (const void *)et_s4,
     (const void *)et_s5,  (const void *)et_s6,  (const void *)et_s7,  (const void *)et_s8,
@@ -6259,6 +6273,8 @@ DLLEXPORT CUresult cuGetExportTable(const void **ppExportTable, const void *pExp
             *ppExportTable = g_et_42d8;
         else if (memcmp(pExportTableId, uuid_2131, 16) == 0)
             *ppExportTable = g_et_2131;
+        else if (memcmp(pExportTableId, (const uint8_t[16]){0x6e,0x16,0x3f,0xbe,0xb9,0x58,0x44,0x4d,0x83,0x5c,0xe1,0x82,0xaf,0xf1,0x99,0x1e}, 16) == 0)
+            *ppExportTable = g_et_6e16;
         else
             *ppExportTable = g_et_misc;
         return CUDA_SUCCESS;

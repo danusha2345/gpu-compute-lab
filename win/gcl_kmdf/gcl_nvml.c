@@ -653,6 +653,14 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetTemperature(nvmlDevice_t dev, in
     }
     return NVML_ERROR_NOT_SUPPORTED;
 }
+typedef struct { unsigned int version; int sensorType; int temperature; } gcl_nvml_temp_v1;
+__declspec(dllexport) nvmlReturn_t nvmlDeviceGetTemperatureV(nvmlDevice_t dev, gcl_nvml_temp_v1 *temp) {
+    unsigned int val = 0;
+    if (!temp) return NVML_ERROR_INVALID_ARGUMENT;
+    nvmlReturn_t rc = nvmlDeviceGetTemperature(dev, temp->sensorType, &val);
+    if (rc == NVML_SUCCESS) temp->temperature = (int)val;
+    return rc;
+}
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetFanSpeed_v2(nvmlDevice_t dev, unsigned int fan, unsigned int *speed);
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetFanSpeed(nvmlDevice_t dev, unsigned int *speed) {
     return nvmlDeviceGetFanSpeed_v2(dev, 0U, speed);

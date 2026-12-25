@@ -2365,7 +2365,6 @@ static CUresult cuMemcpyHtoD_v2_impl(CUdeviceptr dstDevice, const void *srcHost,
                             fprintf(stderr, "[WF-H2D-CE2] dst=0x%llx len=%zu tag=%u wf=%llx/%u cur=%u\n",
                                     (unsigned long long)dstDevice, ByteCount, ce_tag,
                                     (unsigned long long)g_wf_flag, g_wf_want, fp ? *(volatile uint32_t *)fp : 0xDEADU);
-                            fflush(stderr);
                         }
                         InterlockedIncrement64(&g_gp_h2d_uva);
                         if (qpc_prof_on()) InterlockedIncrement64(uva ? &g_qp_h2d_p_ce2uva : &g_qp_h2d_p_ce2ring);
@@ -7766,7 +7765,6 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
                         if (gcl_graph_prof_on()) {
                             fprintf(stderr, "[GCL-DAG] run=%u streams=%u waves=%u heads=%u joins=%u fused11=%u fusedN1=%u nb1=%u nb2=%u nb3p=%u\n",
                                     run, dst.streams, dst.waves, dst.heads, dst.joins, dst.fused_1_to_1, dst.fused_n_to_1, dst.nb1, dst.nb2, dst.nb3p);
-                            fflush(stderr);
                         }
                     }
                     if (dag_out && dag_out != dag_stack) free(dag_out);
@@ -7936,7 +7934,52 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
             if (a->kind == 1)      ar = cuMemcpyDtoD_v2((CUdeviceptr)a->dst, (CUdeviceptr)a->src, a->len);
             else if (a->kind == 17) ar = gcl_peer3d((const void *)(uintptr_t)a->src, NULL, 0);
             else if (a->kind == 16) ar = gcl_replay_mem_batch(a,g->dev);
-            else if (a->kind == 15) ar = gcl_memcpy_peer_devs(a->dst, (int)a->dp, a->src, (int)a->sp, a->len);
+            else if (a->kind == 15) {
+                /* Fast GPU-only BAR1 peer copy inside CUDA Graph (zero CPU sync_dev_hw, no deadlock with peer_wait_kernel!) */
+                int sdev = (int)a->sp, ddev = (int)a->dp;
+                uint64_t os = 0, od = 0;
+                gcl_drv_buf *bs = find_buf_dev(a->src, sdev, &os);
+                gcl_drv_buf *bd = find_buf_dev(a->dst, ddev, &od);
+                int gpu_peer_done = 0;
+                if (bs && bd && sdev == g->dev && sdev != ddev && a->len >= 16 &&
+                    ((a->src | a->dst | a->len) & 15) == 0 && !getenv("GCL6_NO_PEER_BAR1")) {
+                    gcl_ensure_bar1_win(ddev);
+                    uint64_t bm_base = g_devs[ddev].bar1_mapped_base;
+                    uint64_t bm_len = g_devs[ddev].bar1_mapped_bytes;
+                    if (g_devs[ddev].bar1_pa && bm_len >= (4ULL << 20) && bd->vram_pa &&
+                        (bd->vram_pa + od) >= bm_base &&
+                        ((bd->vram_pa + od) - bm_base) + a->len <= bm_len) {
+                        gcl_drv_dev *sd = &g_devs[sdev];
+                        if (!sd->peer_bar1_va[ddev]) {
+                            uint64_t pva = 0ULL, pbid = 0ULL;
+                            if (drv_req(sd->h, GCL6_OP_MAP_PEER_BAR1, g_devs[ddev].bar1_pa, bm_len, NULL, 0, &pva, &pbid) == 0 && pva) {
+                                sd->peer_bar1_va[ddev] = pva;
+                                sd->peer_bar1_bid[ddev] = (uint32_t)pbid;
+                            }
+                        }
+                        if (sd->peer_bar1_va[ddev]) {
+                            uint64_t peer_dst_va = sd->peer_bar1_va[ddev] + ((bd->vram_pa + od) - bm_base);
+                            ar = gcl_queue_d2d_batch(sdev, a->src, peer_dst_va, a->len);
+                            if (ar == CUDA_SUCCESS) ar = flush_dev_batch(sdev);
+                            if (ar == CUDA_SUCCESS) {
+                                gcl_peer_stat(0, sdev, ddev, a->len);
+                                gpu_peer_done = 1;
+                            }
+                        }
+                    } else if (bd) {
+                        static int miss_logged = 0;
+                        if (miss_logged < 8) {
+                            miss_logged++;
+                            NLOG("[peer-miss] %d->%d len=%zu bd_len=%zu od=%llu bd_pa=0x%llx bar1=[0x%llx..+0x%llx]\n",
+                                    sdev, ddev, a->len, bd->len, (unsigned long long)od,
+                                    (unsigned long long)bd->vram_pa, (unsigned long long)bm_base, (unsigned long long)bm_len);
+                        }
+                    }
+                }
+                if (!gpu_peer_done) {
+                    ar = gcl_memcpy_peer_devs(a->dst, ddev, a->src, sdev, a->len);
+                }
+            }
             else if (a->kind == 2) ar = cuMemcpyDtoH_v2((void *)(uintptr_t)a->dst, (CUdeviceptr)a->src, a->len);
             else if (a->kind == 3) {
                 if (dc->hw_pending) g_sync_why = "graph_h2d";
@@ -8103,7 +8146,6 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                         if (gcl_graph_prof_on()) {
                             fprintf(stderr, "[nvcuda] graphUpdate fallback rebuild ok old_h=%u new_h=%u off=%u len=%u (gle=%lu)\n",
                                     old_h, g->seg_handle[off], off, run, (unsigned long)gle);
-                            fflush(stderr);
                         }
                     } else {
                         DWORD bgle = GetLastError();
@@ -8167,8 +8209,7 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                                     fprintf(stderr, "[WVA GFUSED] h=%u idx=%u pid=0x%x src=%llx dst=%llx len=%llu\n",
                                             g->seg_handle[off], di, nx->prog_id,
                                             (unsigned long long)fs, (unsigned long long)fd, (unsigned long long)flen);
-                                    fflush(stderr);
-                                }
+                                        }
                             }
                         }
                     }
@@ -8180,7 +8221,6 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                             cuMemcpyDtoH_v2(sv, (CUdeviceptr)g_watch_va, sizeof(sv));
                             fprintf(stderr, "[WVA SNAP #%d] before h=%u off=%u *(va)=%08x %08x %08x %08x\n",
                                     snap_cnt++, g->seg_handle[off], off, sv[0], sv[1], sv[2], sv[3]);
-                            fflush(stderr);
                         }
                     }
                 }
@@ -8206,8 +8246,7 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                                         fprintf(stderr, "\n");
                                     }
                                 }
-                                fflush(stderr);
-                            }
+                                }
                         }
                     }
                 }

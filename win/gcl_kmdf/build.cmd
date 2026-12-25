@@ -26,12 +26,23 @@ cl.exe /nologo /c /kernel /W4 /WX- /Oi /Zp8 /GS /Zi /O2 ^
   /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=33 %SHIM_FLAGS% ^
   /I"%WDK_INC%\km" /I"%WDK_INC%\km\crt" /I"%WDK_INC%\shared" /I"%KMDF_INC%" /I. ^
   driver.c policy_shim.c gcl_hw.c || exit /b 1
+cl.exe /nologo /c /kernel /W3 /WX- /Oi /Zp8 /GS /Zi /O2 ^
+  /D_WIN64 /D_AMD64_ /DAMD64 /DWINVER=0x0A00 /D_WIN32_WINNT=0x0A00 /D__KERNEL__ ^
+  /DKMDF_VERSION_MAJOR=1 /DKMDF_VERSION_MINOR=33 ^
+  /I"%WDK_INC%\km" /I"%WDK_INC%\km\crt" /I"%WDK_INC%\shared" /I"%KMDF_INC%" ^
+  /I. /Igpu_unlock /Igpu_unlock\win_shim ^
+  gcl_gpu_unlock.c gpu_unlock\falcon.c gpu_unlock\firmware_610.c gpu_unlock\gfw_eval.c ^
+  gpu_unlock\layout_610.c gpu_unlock\payload.c gpu_unlock\prep_610.c ^
+  gpu_unlock\recipes.c gpu_unlock\unlock_610.c gpu_unlock\vbios_610.c || exit /b 1
 popd
 
 link.exe /nologo /DRIVER /SUBSYSTEM:NATIVE /ENTRY:FxDriverEntry /NODEFAULTLIB ^
   /INTEGRITYCHECK /MACHINE:X64 /OPT:REF /OPT:ICF ^
   /LIBPATH:"%WDK_LIB%\km\x64" /LIBPATH:"%KMDF_LIB%" ^
   "%DIR%driver.obj" "%DIR%policy_shim.obj" "%DIR%gcl_hw.obj" "%DIR%gcl_policy.obj" ^
+  "%DIR%gcl_gpu_unlock.obj" "%DIR%falcon.obj" "%DIR%firmware_610.obj" "%DIR%gfw_eval.obj" ^
+  "%DIR%layout_610.obj" "%DIR%payload.obj" "%DIR%prep_610.obj" "%DIR%recipes.obj" ^
+  "%DIR%unlock_610.obj" "%DIR%vbios_610.obj" ^
   ntoskrnl.lib hal.lib wmilib.lib wdfldr.lib wdfdriverentry.lib BufferOverflowFastFailK.lib ^
   /OUT:"%DIR%gcl_kmdf.sys" || exit /b 1
 

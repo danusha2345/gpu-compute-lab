@@ -5,6 +5,7 @@
 static const GUID GCL_BUS_IF_GUID = { 0x496B8280L, 0x6F25, 0x11D0, { 0xBE, 0xAF, 0x08, 0x00, 0x2B, 0xE2, 0x09, 0x2F } };
 #include "gcl6_uapi.h"
 #include "gcl_hw.h"
+VOID Gcl6TryGpuUnlock(GCL_HW_CTX *hw);
 
 #define GCL6_MAX_BUFS 16384
 #define GCL6_MAX_PROGS 16384
@@ -667,6 +668,7 @@ NTSTATUS Gcl6EvtPrepareHardware(
             }
         }
     }
+    Gcl6TryGpuUnlock(&ext->Hw);
     if (ext->DevIdx == 0U && !ext->HasLegacyLink) {
         DECLARE_CONST_UNICODE_STRING(legacyNt, L"\\Device\\GclKmdf0");
         DECLARE_CONST_UNICODE_STRING(legacyDos, L"\\DosDevices\\GclKmdf");

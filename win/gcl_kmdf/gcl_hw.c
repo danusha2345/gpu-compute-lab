@@ -5055,7 +5055,7 @@ NTSTATUS GclHwGraphBuild(
         spec.boot0 = Hw->Boot0;
         spec.cb0_va = vaCb;
         spec.cb0_size = cbSz;
-        spec.qmd5 = (s == 0U) ? (0x38U << 26) : (0x08U << 26);
+        spec.qmd5 = (s == 0U && (Items[0].rep[2] & 1ULL) == 0ULL) ? (0x38U << 26) : (0x08U << 26);
         spec.code_va = sCodeVa;
         spec.code_bytes = m->CodeBytes;
         spec.is_last_batch = (s + 1U == Count) ? 1U : 0U;
@@ -5275,7 +5275,7 @@ NTSTATUS GclHwGraphUpdate(
         spec.boot0 = Hw->Boot0;
         spec.cb0_va = vaCb;
         spec.cb0_size = cbSz;
-        spec.qmd5 = (s == 0U) ? (0x38U << 26) : (0x08U << 26);
+        spec.qmd5 = (s == 0U && (Items[0].rep[2] & 1ULL) == 0ULL) ? (0x38U << 26) : (0x08U << 26);
         spec.code_va = sCodeVa;
         spec.code_bytes = m->CodeBytes;
         spec.is_last_batch = (s + 1U == Count) ? 1U : 0U;

@@ -356,6 +356,9 @@ extern int32_t gcl_cuda_rs_fatbin_parse_header(const uint8_t *data, size_t len, 
 extern int32_t gcl_cuda_rs_fatbin_select_cubin(const uint8_t *data, size_t len, uint32_t max_arch, gcl_rs_fatbin_rec *out_rec);
 extern int32_t gcl_cuda_rs_fatbin_probe_lazy(const uint8_t *data, size_t len, uint32_t max_arch, gcl_rs_fatbin_rec *out_rec);
 extern int32_t gcl_cuda_rs_dag_schedule_run(const uint8_t *streams, const int32_t *max_xdep, uint64_t *out_descs, size_t run_len, uint32_t base_off, int32_t dep_join, gcl_rs_dag_stats *out_stats);
+typedef struct { uint32_t seg_off; uint32_t push_words; uint64_t push_va; uint32_t k9_idx; uint32_t _pad; } gcl_rs_k9_seg_in;
+typedef struct { uint32_t new_tag; uint32_t new_put; uint32_t new_rslot; uint32_t emitted; } gcl_rs_k9_emit_out;
+extern int32_t gcl_cuda_rs_dag_emit_k9_chain(const gcl_rs_k9_seg_in *segs, size_t count, uint32_t prev_tag, uint32_t next_put, uint32_t rslot, uint32_t gr_ring_cap, uint64_t va_sem, uint64_t gslot_base_va, uint32_t *gslot_base_cpu, uint64_t *ring_cpu, uint32_t *out_tags, uint32_t *out_rslots, gcl_rs_k9_emit_out *out_res);
 extern uint64_t gcl_cuda_rs_pb_gpfifo_entry(uint64_t va, uint32_t words);
 extern size_t gcl_cuda_rs_pb_emit_sem_execute(uint32_t *out, size_t out_cap, uint64_t va, uint32_t payload, uint32_t flags);
 extern size_t gcl_cuda_rs_pb_emit_w32_batch(uint32_t *out, size_t out_cap, const uint64_t *vas, const uint32_t *vals, size_t count, uint32_t flags, uint64_t fence_va, uint32_t fence_tag);
@@ -8115,6 +8118,7 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
                     }
                     if (dag_out && dag_out != dag_stack) free(dag_out);
                 }
+                if (off > 0U && ex->aux[off - 1U].kind == 9) ex->nodes[off].rep[2] |= 1ULL;
                 uint64_t pq[8] = { GCL6_MAGIC, GCL6_OP_GRAPH_BUILD, (uint64_t)run, 0, 0, 0,0,0 };
                 uint64_t pr[8] = { 0 };
                 GCL6_REQ_PKT pkt = { 0 };
@@ -8661,6 +8665,7 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
             uint32_t um_gr_tag = 0U;
             static int g_no_um_graph = -1;
             if (g_no_um_graph < 0) g_no_um_graph = (getenv("GCL6_NO_UM_GPFIFO") || getenv("GCL6_NO_UM_GRAPH")) ? 1 : 0;
+            uint32_t next_off = off + g->seg_len[off];
             int is_um_dag = (g->seg_dag_push_va[off] != 0ULL && g->seg_dag_push_words[off] > 0U);
             if (!g_no_um_graph && dc->um_ready && (g->seg_start_qmd_va[off] != 0ULL || is_um_dag) &&
                 dc->um.push_va != 0ULL && dc->um.push_bytes >= (24U * 4096U) &&
@@ -8725,39 +8730,150 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                         } else if (ce2_need) {
                             um_state[18] = ce2_pend;
                         }
-                        if (is_um_dag) {
-                            if (gnw > 0U) {
+                        gcl_rs_k9_seg_in k9_segs[64];
+                        uint32_t k9_n = 0U;
+                        uint32_t k9_end = off + g->seg_len[off];
+                        if (is_um_dag && tag > 1U && !getenv("GCL6_NO_K9_COALESCE")) {
+                            uint32_t max_k9 = (gr_ring_cap >= 128U) ? 64U : 8U;
+                            uint32_t cur = off;
+                            while (k9_n < max_k9 && cur < g->count && !g->disabled[cur] &&
+                                   g->seg_handle[cur] && !g->seg_dirty[cur] &&
+                                   g->seg_dag_push_va[cur] != 0ULL && g->seg_dag_push_words[cur] > 0U) {
+                                uint32_t after = cur + g->seg_len[cur];
+                                uint32_t k9_idx = 0xFFFFFFFFU;
+                                uint32_t nxt_cur = after;
+                                if (after < g->count && !g->disabled[after] && g->aux[after].kind == 9) {
+                                    gcl_drv_event *ev = (gcl_drv_event *)(uintptr_t)g->aux[after].dst;
+                                    if (ev && ev->dev == g->dev && (ev->flags & 2U) != 0U && !ev->ipc_ev) {
+                                        k9_idx = after;
+                                        nxt_cur = after + 1U;
+                                    }
+                                }
+                                k9_segs[k9_n].seg_off = cur;
+                                k9_segs[k9_n].push_words = g->seg_dag_push_words[cur];
+                                k9_segs[k9_n].push_va = g->seg_dag_push_va[cur];
+                                k9_segs[k9_n].k9_idx = k9_idx;
+                                k9_segs[k9_n]._pad = 0U;
+                                k9_n++;
+                                k9_end = nxt_cur;
+                                if (k9_idx == 0xFFFFFFFFU) break;
+                                cur = nxt_cur;
+                            }
+                        }
+                        if (k9_n >= 2U) {
+                            /* Ensure all ring slots and prior segment tags in the chain are free */
+                            uint32_t max_wt = 0U;
+                            for (uint32_t ci = 0; ci < k9_n; ci++) {
+                                uint32_t cs = (rslot + ci) & (gr_ring_cap - 1U);
+                                uint32_t rw = dc->um_gr_ring_tag[cs];
+                                if (rw && (!max_wt || (int32_t)(rw - max_wt) > 0)) max_wt = rw;
+                                uint32_t so = k9_segs[ci].seg_off;
+                                uint32_t sw = (g->seg_last_epoch[so] == dc->um_epoch) ? g->seg_last_tag[so] : 0U;
+                                if (sw && (!gpu_wait_tag || (int32_t)(sw - gpu_wait_tag) > 0)) gpu_wait_tag = sw;
+                            }
+                            if (max_wt && (int32_t)(*sem - max_wt) < 0) {
+                                uint32_t sp2 = 0U;
+                                ULONGLONG tw2 = 0ULL;
+                                while ((int32_t)(*sem - max_wt) < 0) {
+                                    if ((++sp2 & 63U) == 0U) _mm_pause();
+                                    if ((sp2 & 4095U) == 0U) {
+                                        ULONGLONG now2 = GetTickCount64();
+                                        if (!tw2) tw2 = now2;
+                                        else if (now2 - tw2 >= 3000ULL) { k9_n = 0U; break; }
+                                        Sleep(0);
+                                    }
+                                }
+                            }
+                            if (k9_n >= 2U) {
+                                uint32_t out_tags[64], out_rslots[64];
+                                gcl_rs_k9_emit_out eres;
+                                memset(&eres, 0, sizeof(eres));
+                                if (gpu_wait_tag != 0U && gnw == 0U && (int32_t)(*sem - gpu_wait_tag) < 0) {
+                                    gnw += (uint32_t)gcl_cuda_rs_pb_emit_sem_execute(gslot + gnw, 32U - gnw, va_sem, gpu_wait_tag, 0x00000003U);
+                                }
+                                if (gnw > 0U) {
+                                    ring[next_put] = gcl_cuda_rs_pb_gpfifo_entry(va_slot, gnw);
+                                    next_put = (next_put + 1U) & 511U;
+                                }
+                                uint32_t *gslot_base_cpu = (uint32_t *)((uint8_t *)(uintptr_t)dc->um.push_va + (size_t)gr_ring_pg * 4096U);
+                                uint64_t gslot_base_va = 0x8040400000ULL + (208ULL + (uint64_t)gr_ring_pg) * 4096ULL;
+                                if (gcl_cuda_rs_dag_emit_k9_chain(
+                                        k9_segs, k9_n, prev_tag, next_put, rslot, gr_ring_cap,
+                                        va_sem, gslot_base_va, gslot_base_cpu, ring,
+                                        out_tags, out_rslots, &eres) && eres.emitted == k9_n) {
+                                    uint32_t ce2_snap = um_state[17];
+                                    um_state[0] = eres.new_tag;
+                                    um_state[1] = eres.new_put;
+                                    um_state[8] = eres.new_tag;
+                                    um_state[31] = 1U;
+                                    _mm_sfence();
+                                    MemoryBarrier();
+                                    um_state[2] = 1U;
+                                    *gp_put = eres.new_put;
+                                    _mm_sfence();
+                                    *doorbell = dc->um.runlist << 16;
+                                    for (uint32_t ci = 0; ci < k9_n; ci++) {
+                                        uint32_t so = k9_segs[ci].seg_off;
+                                        g->seg_last_tag[so] = out_tags[ci];
+                                        g->seg_last_epoch[so] = dc->um_epoch;
+                                        dc->um_gr_ring_tag[out_rslots[ci]] = out_tags[ci];
+                                        if (k9_segs[ci].k9_idx != 0xFFFFFFFFU) {
+                                            gcl_drv_event *ev = (gcl_drv_event *)(uintptr_t)g->aux[k9_segs[ci].k9_idx].dst;
+                                            ++ev->generation;
+                                            ev->um_epoch = dc->um_epoch;
+                                            ev->complete = 0;
+                                            ev->gr_tag = out_tags[ci];
+                                            ev->ce_tag = ce2_snap;
+                                            ev->capture_id = 0;
+                                            ev->stream = (uint64_t)(uintptr_t)hStream;
+                                            ev->host_pending_ptr = NULL;
+                                            ev->recorded = 1;
+                                        }
+                                    }
+                                    dc->um_gr_ring_next = eres.new_rslot;
+                                    dc->um_dirty = 1;
+                                    um_gr_tag = eres.new_tag;
+                                    um_gr_done = 1;
+                                    next_off = k9_end;
+                                    if (qpc_prof_on()) InterlockedIncrement64(&g_qp_gl_um_dag);
+                                }
+                            }
+                        }
+                        if (!um_gr_done) {
+                            if (is_um_dag) {
+                                if (gnw > 0U) {
+                                    ring[next_put] = gcl_cuda_rs_pb_gpfifo_entry(va_slot, gnw);
+                                    next_put = (next_put + 1U) & 511U;
+                                }
+                                ring[next_put] = gcl_cuda_rs_pb_gpfifo_entry(g->seg_dag_push_va[off], g->seg_dag_push_words[off]);
+                                next_put = (next_put + 1U) & 511U;
+                                gcl_cuda_rs_pb_emit_sem_execute(gslot + 16, 16U, va_sem, tag, 0x00100001U);
+                                ring[next_put] = gcl_cuda_rs_pb_gpfifo_entry(va_slot + 64ULL, 6U);
+                                next_put = (next_put + 1U) & 511U;
+                            } else {
+                                gnw += (uint32_t)gcl_cuda_rs_pb_emit_pcas2_launch(gslot + gnw, 32U - gnw, g->seg_start_qmd_va[off], va_sem, tag, 0x00100001U);
                                 ring[next_put] = gcl_cuda_rs_pb_gpfifo_entry(va_slot, gnw);
                                 next_put = (next_put + 1U) & 511U;
                             }
-                            ring[next_put] = gcl_cuda_rs_pb_gpfifo_entry(g->seg_dag_push_va[off], g->seg_dag_push_words[off]);
-                            next_put = (next_put + 1U) & 511U;
-                            gcl_cuda_rs_pb_emit_sem_execute(gslot + 16, 16U, va_sem, tag, 0x00100001U);
-                            ring[next_put] = gcl_cuda_rs_pb_gpfifo_entry(va_slot + 64ULL, 6U);
-                            next_put = (next_put + 1U) & 511U;
-                        } else {
-                            gnw += (uint32_t)gcl_cuda_rs_pb_emit_pcas2_launch(gslot + gnw, 32U - gnw, g->seg_start_qmd_va[off], va_sem, tag, 0x00100001U);
-                            ring[next_put] = gcl_cuda_rs_pb_gpfifo_entry(va_slot, gnw);
-                            next_put = (next_put + 1U) & 511U;
+                            um_state[0] = tag;
+                            um_state[1] = next_put;
+                            um_state[8] = tag;
+                            um_state[31] = 1U;
+                            _mm_sfence();
+                            MemoryBarrier();
+                            um_state[2] = 1U;
+                            *gp_put = next_put;
+                            _mm_sfence();
+                            *doorbell = dc->um.runlist << 16;
+                            g->seg_last_tag[off] = tag;
+                            g->seg_last_epoch[off] = dc->um_epoch;
+                            dc->um_gr_ring_tag[rslot] = tag;
+                            dc->um_gr_ring_next = (rslot + 1U) & (gr_ring_cap - 1U);
+                            dc->um_dirty = 1;
+                            um_gr_tag = tag;
+                            um_gr_done = 1;
+                            if (qpc_prof_on()) InterlockedIncrement64(is_um_dag ? &g_qp_gl_um_dag : &g_qp_gl_um_lin);
                         }
-                        um_state[0] = tag;
-                        um_state[1] = next_put;
-                        um_state[8] = tag;
-                        um_state[31] = 1U;
-                        _mm_sfence();
-                        MemoryBarrier();
-                        um_state[2] = 1U;
-                        *gp_put = next_put;
-                        _mm_sfence();
-                        *doorbell = dc->um.runlist << 16;
-                        g->seg_last_tag[off] = tag;
-                        g->seg_last_epoch[off] = dc->um_epoch;
-                        dc->um_gr_ring_tag[rslot] = tag;
-                        dc->um_gr_ring_next = (rslot + 1U) & (gr_ring_cap - 1U);
-                        dc->um_dirty = 1;
-                        um_gr_tag = tag;
-                        um_gr_done = 1;
-                        if (qpc_prof_on()) InterlockedIncrement64(is_um_dag ? &g_qp_gl_um_dag : &g_qp_gl_um_lin);
                     }
                 }
                 if (ucs) LeaveCriticalSection(ucs);
@@ -8791,7 +8907,7 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
             dc->nb_graph_epoch = dc->um_epoch;
             dc->ce_upload_stream = 0;
             const gcl_graph_aux *tail = &g->aux[g->count-1];
-            if (tail->orig_kind == 2 && off + g->seg_len[off] == g->count) {
+            if (tail->orig_kind == 2 && next_off == g->count) {
                 LONG64 qp_tt0 = qpc_prof_on() ? qp_now() : 0;
                 g_qp_sync_bkt = QP_SYNC_GRAPH_TAIL;
                 CUresult read_rc = sync_dev_hw(g->dev);
@@ -8811,7 +8927,7 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
             }
             if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
             gp_seg++;
-            off += g->seg_len[off];
+            off = next_off;
             continue;
         }
         uint32_t chunk = 0;

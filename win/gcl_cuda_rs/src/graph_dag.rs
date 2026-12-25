@@ -475,6 +475,87 @@ pub fn schedule_dag_run(
     })
 }
 
+
+
+/// Input descriptor for one coalesced UM-DAG segment in a `k9` event chain.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GclRsK9SegIn {
+    pub seg_off: u32,
+    pub push_words: u32,
+    pub push_va: u64,
+    pub k9_idx: u32,
+    pub _pad: u32,
+}
+
+/// Output summary from emitting a coalesced `k9` UM-DAG chain into the GPFIFO ring.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GclRsK9EmitOut {
+    pub new_tag: u32,
+    pub new_put: u32,
+    pub new_rslot: u32,
+    pub emitted: u32,
+}
+
+/// Emits a chain of prebuilt UM-DAG segments + per-segment WFI semaphore releases
+/// into the userspace GPFIFO ring and 128-byte `gslot` ring.
+///
+/// Returns `emitted = 0` if `prev_tag` would wrap across 0 (caller falls back to
+/// single-segment wrap handling) or if arguments are invalid.
+pub fn emit_k9_dag_chain(
+    segs: &[GclRsK9SegIn],
+    prev_tag: u32,
+    mut next_put: u32,
+    mut rslot: u32,
+    gr_ring_cap: u32,
+    va_sem: u64,
+    gslot_base_va: u64,
+    gslot_base_cpu: *mut u32,
+    ring: &mut [u64; 512],
+    out_tags: &mut [u32],
+    out_rslots: &mut [u32],
+) -> GclRsK9EmitOut {
+    let n = segs.len();
+    if n == 0
+        || n > out_tags.len()
+        || n > out_rslots.len()
+        || gr_ring_cap == 0
+        || (gr_ring_cap & (gr_ring_cap - 1)) != 0
+        || gslot_base_cpu.is_null()
+    {
+        return GclRsK9EmitOut::default();
+    }
+    if prev_tag.checked_add(n as u32).is_none() {
+        return GclRsK9EmitOut::default();
+    }
+    let mut tag = prev_tag;
+    let rmask = gr_ring_cap - 1;
+    for (i, seg) in segs.iter().enumerate() {
+        tag += 1;
+        let cur_rslot = rslot & rmask;
+        ring[(next_put & 511) as usize] = crate::pushbuf::gpfifo_entry(seg.push_va, seg.push_words);
+        next_put = (next_put + 1) & 511;
+
+        let slot_word_off = (cur_rslot as usize) * 32 + 16;
+        let slot_slice = unsafe { core::slice::from_raw_parts_mut(gslot_base_cpu.add(slot_word_off), 16) };
+        let Some(nw) = crate::pushbuf::emit_sem_execute(slot_slice, va_sem, tag, 0x0010_0001) else { return GclRsK9EmitOut::default(); };
+        let va_slot_sem = gslot_base_va + (cur_rslot as u64) * 128 + 64;
+        ring[(next_put & 511) as usize] = crate::pushbuf::gpfifo_entry(va_slot_sem, nw as u32);
+        next_put = (next_put + 1) & 511;
+
+        out_tags[i] = tag;
+        out_rslots[i] = cur_rslot;
+        rslot = (cur_rslot + 1) & rmask;
+    }
+    GclRsK9EmitOut {
+        new_tag: tag,
+        new_put: next_put,
+        new_rslot: rslot,
+        emitted: n as u32,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -708,5 +789,70 @@ mod tests {
         let mut rem_miss = [(1u32 << 16) | 0];
         assert!(!edit_sorted_edges(&mut edges, &mut cnt, &mut rem_miss, true));
         assert_eq!(cnt, 1);
+    }
+
+    #[test]
+    fn k9_dag_chain_emits_29_segments_and_wraps_ring() {
+        let mut segs = [GclRsK9SegIn::default(); 29];
+        for i in 0..29 {
+            segs[i] = GclRsK9SegIn {
+                seg_off: (i * 10) as u32,
+                push_words: 120,
+                push_va: 0x80_9000_0000 + (i as u64) * 0x1000,
+                k9_idx: if i < 28 { (i * 10 + 9) as u32 } else { u32::MAX },
+                _pad: 0,
+            };
+        }
+        let mut gslots = [0u32; 256 * 32];
+        let mut ring = [0u64; 512];
+        let mut out_tags = [0u32; 29];
+        let mut out_rslots = [0u32; 29];
+        let res = emit_k9_dag_chain(
+            &segs,
+            100,
+            500, // wraps across 512
+            250, // wraps across 256
+            256,
+            0x80_4040_C000,
+            0x80_404E_0000,
+            gslots.as_mut_ptr(),
+            &mut ring,
+            &mut out_tags,
+            &mut out_rslots,
+        );
+        assert_eq!(res.emitted, 29);
+        assert_eq!(res.new_tag, 129);
+        assert_eq!(res.new_put, (500 + 29 * 2) & 511);
+        assert_eq!(res.new_rslot, (250 + 29) & 255);
+        assert_eq!(out_tags[0], 101);
+        assert_eq!(out_tags[28], 129);
+        assert_eq!(out_rslots[6], 0); // wrapped from 255 -> 0
+        // Verify first and wrapped ring entries are non-zero GPFIFO descriptors
+        assert_ne!(ring[500], 0);
+        assert_ne!(ring[501], 0);
+        assert_ne!(ring[0], 0);
+    }
+
+    #[test]
+    fn k9_dag_chain_rejects_tag_overflow() {
+        let segs = [GclRsK9SegIn { seg_off: 0, push_words: 10, push_va: 0x1000, k9_idx: u32::MAX, _pad: 0 }; 4];
+        let mut gslots = [0u32; 32 * 32];
+        let mut ring = [0u64; 512];
+        let mut out_tags = [0u32; 4];
+        let mut out_rslots = [0u32; 4];
+        let res = emit_k9_dag_chain(
+            &segs,
+            u32::MAX - 2,
+            0,
+            0,
+            32,
+            0x80_4040_C000,
+            0x80_404E_0000,
+            gslots.as_mut_ptr(),
+            &mut ring,
+            &mut out_tags,
+            &mut out_rslots,
+        );
+        assert_eq!(res.emitted, 0);
     }
 }

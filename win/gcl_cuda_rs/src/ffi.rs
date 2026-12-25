@@ -1186,6 +1186,54 @@ pub unsafe extern "C" fn gcl_cuda_rs_plan_memcpy3d(
     }
 }
 
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_dag_emit_k9_chain(
+    segs: *const crate::graph_dag::GclRsK9SegIn,
+    count: usize,
+    prev_tag: u32,
+    next_put: u32,
+    rslot: u32,
+    gr_ring_cap: u32,
+    va_sem: u64,
+    gslot_base_va: u64,
+    gslot_base_cpu: *mut u32,
+    ring_cpu: *mut u64,
+    out_tags: *mut u32,
+    out_rslots: *mut u32,
+    out_res: *mut crate::graph_dag::GclRsK9EmitOut,
+) -> i32 {
+    if segs.is_null()
+        || count == 0
+        || gslot_base_cpu.is_null()
+        || ring_cpu.is_null()
+        || out_tags.is_null()
+        || out_rslots.is_null()
+        || out_res.is_null()
+    {
+        return 0;
+    }
+    let seg_slice = unsafe { core::slice::from_raw_parts(segs, count) };
+    let ring = unsafe { &mut *(ring_cpu as *mut [u64; 512]) };
+    let tags = unsafe { core::slice::from_raw_parts_mut(out_tags, count) };
+    let rslots = unsafe { core::slice::from_raw_parts_mut(out_rslots, count) };
+    let res = crate::graph_dag::emit_k9_dag_chain(
+        seg_slice,
+        prev_tag,
+        next_put,
+        rslot,
+        gr_ring_cap,
+        va_sem,
+        gslot_base_va,
+        gslot_base_cpu,
+        ring,
+        tags,
+        rslots,
+    );
+    unsafe { *out_res = res; }
+    if res.emitted > 0 { 1 } else { 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

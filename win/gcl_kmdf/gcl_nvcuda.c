@@ -6369,6 +6369,10 @@ DLLEXPORT CUresult cuGetExportTable(const void **ppExportTable, const void *pExp
             *ppExportTable = g_et_42d8;
         else if (memcmp(pExportTableId, uuid_2131, 16) == 0)
             *ppExportTable = g_et_2131;
+        else if (memcmp(pExportTableId, (const uint8_t[16]){0xda,0x91,0x51,0xd3,0x3a,0xe6,0xcc,0x41,0xa5,0xc0,0x4f,0x26,0xd5,0x33,0xe3,0x28}, 16) == 0) {
+            *ppExportTable = NULL;
+            return CUDA_ERROR_NOT_FOUND;
+        }
         else if (memcmp(pExportTableId, (const uint8_t[16]){0x6e,0x16,0x3f,0xbe,0xb9,0x58,0x44,0x4d,0x83,0x5c,0xe1,0x82,0xaf,0xf1,0x99,0x1e}, 16) == 0)
             *ppExportTable = g_et_6e16;
         else

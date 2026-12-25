@@ -1,5 +1,5 @@
 /*
- * gcl_nvcuda.c Р В Р’В Р вЂ™Р’В Р В Р’В Р Р†Р вЂљР’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р РЋРІвЂћСћР В Р’В Р В РІР‚В Р В Р’В Р Р†Р вЂљРЎв„ўР В Р Р‹Р РЋРЎв„ў Drop-in Windows CUDA Driver API (nvcuda.dll) backed directly by GCL6 KMDF (gcl_kmdf.sys).
+ * gcl_nvcuda.c Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р В РІР‚В Р В Р’В Р Р†Р вЂљРЎв„ўР В Р Р‹Р Р†РІР‚С›РЎС›Р В Р’В Р вЂ™Р’В Р В Р’В Р Р†Р вЂљР’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р РЋРІвЂћСћР В Р’В Р В Р вЂ№Р В Р Р‹Р РЋРІвЂћСћ Drop-in Windows CUDA Driver API (nvcuda.dll) backed directly by GCL6 KMDF (gcl_kmdf.sys).
  * Enables unmodified CUDA Driver API & statically-linked cudart applications to run on bare-metal GCL6
  * without recompilation.
  */
@@ -5094,8 +5094,8 @@ static CUresult gcl_enqueue_kernel_locked(gcl_drv_dev *dc, int ldev, gcl_drv_fun
     } else {
         gcl_cuda_rs_pack_launch_params(ex->params, sizeof(ex->params), fn->kp, (uint32_t)fn->nparams,
                                        (const void *const *)kernelParams, (const void *const *)extra, &ex->param_bytes);
+        gcl_auto_translate_uva_params(ldev, fn, ex);
     }
-    gcl_auto_translate_uva_params(ldev, fn, ex);
     if (g_host_args[0]) {
         CUresult map_rc=gcl_resolve_host_args(ldev,fn,ex);
         if (map_rc!=CUDA_SUCCESS) return map_rc;

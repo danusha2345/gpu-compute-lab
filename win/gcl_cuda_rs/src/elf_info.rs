@@ -12,6 +12,7 @@ pub const EIATTR_FRAME_SIZE: u8 = 0x11;
 pub const EIATTR_MIN_STACK_SIZE: u8 = 0x12;
 pub const EIATTR_PARAM_CBANK_OFF: u8 = 0x0A;
 pub const EIATTR_PARAM_CBANK: u8 = 0x17;
+pub const EIATTR_CBANK_PARAM_SIZE: u8 = 0x19;
 pub const EIATTR_KPARAM_INFO_V2: u8 = 0x45;
 pub const EIATTR_CRS_STACK_SIZE: u8 = 0x1E;
 pub const EIATTR_MAX_STACK_SIZE: u8 = 0x23;
@@ -132,7 +133,9 @@ pub fn parse_nv_info_fn(
             }
         }
 
-        if fmt == EIFMT_SVAL && (attr == EIATTR_PARAM_CBANK || attr == EIATTR_KPARAM_INFO_V2) && asz == 12 {
+        let is_kparam_v1 = attr == EIATTR_PARAM_CBANK && asz == 12;
+        let is_kparam_v2 = attr == EIATTR_KPARAM_INFO_V2 && (asz == 12 || asz == 16);
+        if fmt == EIFMT_SVAL && (is_kparam_v1 || is_kparam_v2) {
             let n = summary.nparams as usize;
             if n < max_params
                 && let (Some(ord), Some(off), Some(flags_or_sz)) = (
@@ -183,6 +186,11 @@ pub fn parse_nv_info_fn(
                 && val > summary.crs_sz
             {
                 summary.crs_sz = val;
+            }
+        } else if fmt == EIFMT_HVAL && attr == EIATTR_CBANK_PARAM_SIZE {
+            let csz = asz as u32;
+            if csz > summary.param_bytes {
+                summary.param_bytes = csz;
             }
         } else if (fmt == EIFMT_BVAL || fmt == EIFMT_NVAL) && attr == EIATTR_NUM_BARRIERS {
             let nb = if fmt == EIFMT_NVAL {
@@ -496,6 +504,37 @@ mod tests {
         assert_eq!(sum.param_bytes, 8);
     }
 
+    #[test]
+    fn parse_kparam_info_v2_16b_and_cbank_off() {
+        let mut data = Vec::new();
+        // EIATTR_PARAM_CBANK_OFF (0x0A): sym=0x4e, off=0x1a80, size=0x3630
+        let mut cboff = [0u8; 8];
+        cboff[0..4].copy_from_slice(&0x4eu32.to_le_bytes());
+        cboff[4..6].copy_from_slice(&0x1a80u16.to_le_bytes());
+        cboff[6..8].copy_from_slice(&0x3630u16.to_le_bytes());
+        push_sval(&mut data, EIATTR_PARAM_CBANK_OFF, &cboff);
+        push_hdr(&mut data, EIFMT_HVAL, EIATTR_CBANK_PARAM_SIZE, 0x3630);
+        // 16-byte EIATTR_KPARAM_INFO_V2 (0x45) entries: ord=3 big struct (0x3610 B) + ord=6 ptr (8 B at 0x3628)
+        let mut kp3 = [0u8; 16];
+        kp3[4..6].copy_from_slice(&3u16.to_le_bytes());
+        kp3[6..8].copy_from_slice(&0x0010u16.to_le_bytes());
+        kp3[8..12].copy_from_slice(&0x3610u32.to_le_bytes());
+        push_sval(&mut data, EIATTR_KPARAM_INFO_V2, &kp3);
+
+        let mut kp6 = [0u8; 16];
+        kp6[4..6].copy_from_slice(&6u16.to_le_bytes());
+        kp6[6..8].copy_from_slice(&0x3628u16.to_le_bytes());
+        kp6[8..12].copy_from_slice(&8u32.to_le_bytes());
+        push_sval(&mut data, EIATTR_KPARAM_INFO_V2, &kp6);
+
+        assert_eq!(parse_nv_info_param_cbank_off(&data), 0x1a80);
+        let mut params = [GclKernelParam::default(); 8];
+        let sum = parse_nv_info_fn(&data, 0, &mut params);
+        assert_eq!(sum.nparams, 2);
+        assert_eq!(sum.param_bytes, 0x3630);
+        assert_eq!(params[0], GclKernelParam { ord: 3, off: 0x0010, sz: 0x3610 });
+        assert_eq!(params[1], GclKernelParam { ord: 6, off: 0x3628, sz: 8 });
+    }
     #[test]
     fn lmem_cap_and_alignment() {
         assert_eq!(compute_lmem_bytes(0, 0, 0, 0, 0), 0);

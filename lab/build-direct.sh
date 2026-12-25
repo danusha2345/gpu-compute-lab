@@ -48,7 +48,7 @@ fbf13cd6a6b44c023949be3bd8961cef99238e383546d92cfaff8a6b08e6b0aa  nvkm/subdev/mm
 0650c87f37eca9851c969e0f18b5fdbaed66cea94b65446ef497a3e552aa6c58  nouveau_nvif.c
 HASHES
 )
-for f in kernel/direct/* kernel/{ce,nv_mmu,gpfifo,mmu_pte,bar1_window}.rs; do
+for f in kernel/direct/* kernel/{ce,nv_mmu,gpfifo,mmu_pte,bar1_window}.rs kernel/bar1_linux.{h,c} kernel/gcl_uapi.h; do
     cmp -s "$f" "$out/$(basename "$f")" || cp "$f" "$out/"
 done
 sed -n '/^GCL_RUSTC/,/^# Linux modules/p' kernel/Makefile > "$out/rust.mk"

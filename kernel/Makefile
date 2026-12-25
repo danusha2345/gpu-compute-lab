@@ -1,11 +1,11 @@
 # External x86-64 module. Use rustc from PATH, not Kbuild's kernel Rust sysroot.
 obj-m := gcl_pci.o
 ifeq ($(GCL_HARDWARE),1)
-gcl_pci-y := bridge.o stage.o gcl_policy.o
+gcl_pci-y := bridge.o stage.o bar1_linux.o gcl_policy.o
 ccflags-y += -DGCL_HARDWARE
 gcl_rust_profile := --cfg gcl_hardware
 else
-gcl_pci-y := bridge.o stage.o virtio.o edu.o gcl_policy.o
+gcl_pci-y := bridge.o stage.o bar1_linux.o virtio.o edu.o gcl_policy.o
 endif
 targets += gcl_policy.S policy-raw.s
 clean-files += gcl_policy.S policy-raw.s

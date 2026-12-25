@@ -20,6 +20,7 @@
 #include <linux/sysfs.h>
 #include <asm/processor.h>
 #include "gcl_ffi.h"
+#include "bar1_linux.h"
 
 #define PG 4096U
 #define BOOT_LEN (GCL_STAGE_PAGES * PG)
@@ -70,6 +71,8 @@ struct gcl_stage {
     u32 desc[2][8], meta[16], sec2_rev, fwsec_rev;
     size_t fw_bytes;
     bool used, quarantine;
+    struct gcl_bar1_linux_state bar1;
+    void __iomem *bar1_probe;
     char result[768];
 };
 
@@ -3028,6 +3031,8 @@ static int gcl_live_cycle(struct gcl_port *port)
 
     if (r->step >= 5) {
         rc = gcl_gsp_live(port, s->lib, LIB_LEN, r->args, r->work, GCL_LIVE_WORK, q);
+        if (s->bar1.active)
+            gcl_stage_bar1_restore(s, port->bar);
         if (r->seq_count)
             dev_info(dev, "GCL_SEQ_END commands=%u runs=%u op=%u reg=%08x\n",
                      r->seq_count, r->seq_runs, r->seq_op, r->seq_addr);
@@ -3272,6 +3277,8 @@ int gcl_stage_engine(struct gcl_stage *s, u32 boot0, u32 step)
             s->quarantine = true;
         }
     }
+    if (s->bar1.active)
+        gcl_stage_bar1_restore(s, port.bar);
     pci_iounmap(p, port.bar);
 release:
     pci_release_region(p, 0);
@@ -3310,6 +3317,74 @@ out:
     }
     mutex_unlock(&s->lock);
     return rc;
+}
+
+int gcl_stage_bar1_setup(struct gcl_stage *s, void __iomem *bar0, u32 boot0,
+                         u64 vram_free_base, u64 vram_free_limit)
+{
+    struct pci_dev *p;
+    u64 bar1_len, vram_bytes;
+    int rc;
+
+    if (!s || !bar0 || s->fixture)
+        return -EINVAL;
+    p = s->pci;
+    bar1_len = pci_resource_len(p, 1);
+    vram_bytes = s->req ? s->req->fb : 0;
+    if (!bar1_len || !vram_bytes)
+        return -ENODEV;
+    if (!s->bar1_probe) {
+        s->bar1_probe = ioremap(pci_resource_start(p, 1), PG);
+        if (!s->bar1_probe)
+            return -ENOMEM;
+    }
+    rc = gcl_bar1_linux_setup(bar0, s->bar1_probe, bar1_len, boot0, vram_bytes,
+                              vram_free_base, vram_free_limit, &s->bar1);
+    if (!rc) {
+        s->bar1.bar1_phys = pci_resource_start(p, 1);
+        dev_info(&p->dev, "GCL_BAR1_WINDOW active=1 base=%llx bytes=%llu diag=%llx\n",
+                 s->bar1.mapped_base_pa, s->bar1.mapped_bytes, s->bar1.diag);
+    } else {
+        iounmap(s->bar1_probe);
+        s->bar1_probe = NULL;
+    }
+    return rc;
+}
+
+int gcl_stage_bar1_slide(struct gcl_stage *s, void __iomem *bar0,
+                         u64 target_pa, u64 len)
+{
+    if (!s || !bar0)
+        return -EINVAL;
+    return gcl_bar1_linux_slide(bar0, &s->bar1, target_pa, len);
+}
+
+void gcl_stage_bar1_restore(struct gcl_stage *s, void __iomem *bar0)
+{
+    if (!s)
+        return;
+    if (bar0 && s->bar1.active)
+        gcl_bar1_linux_restore(bar0, &s->bar1);
+    if (s->bar1_probe) {
+        iounmap(s->bar1_probe);
+        s->bar1_probe = NULL;
+    }
+}
+
+int gcl_stage_bar1_info(struct gcl_stage *s, struct gcl_bar1_info *info)
+{
+    if (!s || !info)
+        return -EINVAL;
+    gcl_bar1_linux_fill_info(&s->bar1, info);
+    return 0;
+}
+
+int gcl_stage_bar1_ioctl_slide(struct gcl_stage *s, void __iomem *bar0,
+                               struct gcl_bar1_slide_req *req)
+{
+    if (!s || !bar0 || !req)
+        return -EINVAL;
+    return gcl_bar1_linux_ioctl_slide(bar0, &s->bar1, req);
 }
 
 ssize_t gcl_stage_result(struct gcl_stage *s, char *buf)
@@ -3374,6 +3449,10 @@ cpu_only:
     kvfree(s->tmp);
     release_firmware(s->loader);
     release_firmware(s->image);
+    if (s->bar1_probe) {
+        iounmap(s->bar1_probe);
+        s->bar1_probe = NULL;
+    }
     dev_info(dev, "GCL_STAGE_RELEASE pages=%u freed=%u\n", s->pages, freed);
     kfree(s);
 }
@@ -3396,6 +3475,7 @@ int gcl_stage_open(struct pci_dev *p, u32 fixture, u32 channels, bool rom, struc
     s->pci = p;
     s->fixture = fixture;
     mutex_init(&s->lock);
+    mutex_init(&s->bar1.lock);
     rc = stopped(s);
     if (rc)
         goto failed;

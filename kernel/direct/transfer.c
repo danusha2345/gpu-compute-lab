@@ -12,6 +12,27 @@
 #define SPAN (PAYLOAD + 2 * PAGE_SIZE)
 #define MAX_WORDS (17 * 33)
 
+int gcl_peer_bar1_map(struct gcl_gpu *peer, u64 vram_pa, u64 len,
+		      phys_addr_t *bar1_addr)
+{
+	int ret;
+
+	if (!peer || !peer->bar0 || !bar1_addr)
+		return -EINVAL;
+	ret = gcl_bar1_linux_slide(peer->bar0, &peer->bar1, vram_pa, len);
+	if (ret)
+		return ret;
+	mutex_lock(&peer->bar1.lock);
+	if (!peer->bar1.active || vram_pa < peer->bar1.mapped_base_pa ||
+	    (vram_pa - peer->bar1.mapped_base_pa) + len > peer->bar1.mapped_bytes) {
+		mutex_unlock(&peer->bar1.lock);
+		return -ERANGE;
+	}
+	*bar1_addr = peer->bar1.bar1_phys + (vram_pa - peer->bar1.mapped_base_pa);
+	mutex_unlock(&peer->bar1.lock);
+	return 0;
+}
+
 int gcl_window_open(struct gcl_gpu *g, struct window *w, bool local, u64 span)
 {
 	struct gf100_mem_v0 args = { .contig = 1 };
@@ -30,13 +51,23 @@ int gcl_window_open(struct gcl_gpu *g, struct window *w, bool local, u64 span)
 		return ret;
 	if (!(m->mem.type & NVIF_MEM_VRAM) || m->mem.size != span)
 		return -EINVAL;
-	ret = nvif_object_map_handle(&m->mem.object, &map, sizeof(map), &w->bar, &len);
-	if (ret < 0)
-		return ret;
-	w->mapped = true;
-	if (ret != 1 || len != span || !PAGE_ALIGNED(w->bar) || w->bar < base ||
-	    pci_resource_len(g->pci, 1) < span || w->bar - base > pci_resource_len(g->pci, 1) - span)
-		return -ERANGE;
+	if (g->bar1.active) {
+		phys_addr_t bar_addr = 0;
+
+		ret = gcl_peer_bar1_map(g, m->mem.addr, span, &bar_addr);
+		if (ret)
+			return ret;
+		w->bar = bar_addr;
+		w->mapped = false;
+	} else {
+		ret = nvif_object_map_handle(&m->mem.object, &map, sizeof(map), &w->bar, &len);
+		if (ret < 0)
+			return ret;
+		w->mapped = true;
+		if (ret != 1 || len != span || !PAGE_ALIGNED(w->bar) || w->bar < base ||
+		    pci_resource_len(g->pci, 1) < span || w->bar - base > pci_resource_len(g->pci, 1) - span)
+			return -ERANGE;
+	}
 	w->io = ioremap(w->bar, span);
 	if (!w->io)
 		return -ENOMEM;
@@ -94,10 +125,18 @@ static int exercise(struct gcl_gpu *g, struct gcl_gpu *peer,
 	if (ret)
 		return ret;
 	if (peer) {
+		phys_addr_t peer_bar = b->bar + PAGE_SIZE;
+
 		/* Only the requested interior BAR1 pages of the provider.
 		 * Never publish a host address or identity-map a PCI BAR. */
 		remote.len = PAGE_ALIGN(offset + len);
-		dma = dma_map_resource(d, b->bar + PAGE_SIZE, remote.len, dir, 0);
+		if (peer->bar1.active) {
+			ret = gcl_peer_bar1_map(peer, b->buf.mem.addr + PAGE_SIZE,
+						remote.len, &peer_bar);
+			if (ret)
+				return ret;
+		}
+		dma = dma_map_resource(d, peer_bar, remote.len, dir, 0);
 		if (dma_mapping_error(d, dma))
 			return -EIO;
 		ret = gcl_import(g, &remote, dma, pull);

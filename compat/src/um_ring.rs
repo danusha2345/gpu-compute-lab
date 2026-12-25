@@ -7,7 +7,7 @@
 //! - Lock-free `cuEventQuery` via atomic fence observation (`UmEventTracker`)
 //! - 256 B inline w32 threshold (`W32_INLINE_MAX_BYTES`) & 1-byte CE2 H2D/D2H fast path (`CE2_TINY_DMA_MIN_BYTES`)
 //! - Per-device lock table (`PerDeviceLockTable`) to prevent cross-GPU persistent-kernel deadlocks
-//! - Sliding 256 MiB BAR1 P2P window cache (`Bar1PeerWindowCache`)
+//! - Sliding 256 MiB BAR1 P2P window cache (`Bar1PeerWindowCache`) with VA-import lock guard
 #![allow(dead_code)]
 
 use std::sync::{
@@ -32,10 +32,16 @@ pub const CUDA_ERROR_NOT_READY: i32 = 600;
 /// Lock-free event completion tracker (`3827d7c`: lock-free `cuEventQuery`).
 /// The GPU/CE2 semaphore writes monotonically increasing completion values;
 /// readers observe completion via a single `Acquire` load without taking any mutex.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct UmEventTracker {
     completed_fence: AtomicU64,
     next_fence: AtomicU64,
+}
+
+impl Default for UmEventTracker {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl UmEventTracker {
@@ -54,6 +60,12 @@ impl UmEventTracker {
     /// Publish hardware completion up to `fence` (e.g., from CE2 UM-spin sync).
     pub fn signal_complete(&self, fence: u64) {
         self.completed_fence.fetch_max(fence, Ordering::Release);
+    }
+
+    /// Observe the highest completed fence value without taking any lock.
+    #[inline]
+    pub fn completed_fence(&self) -> u64 {
+        self.completed_fence.load(Ordering::Acquire)
     }
 
     /// Lock-free `cuEventQuery`: returns `CUDA_SUCCESS` (0) if `target_fence` has
@@ -147,6 +159,8 @@ pub enum Bar1SlideAction {
     /// Kernel must slide the peer BAR1 window to `new_base` (2 MiB aligned);
     /// after sliding, the transfer targets `bar1_offset = target_pa - new_base`.
     Slide { new_base: u64, bar1_offset: u64 },
+    /// A slide would be required, but peer VA import is active and pins the current window.
+    LockedByVaImport,
     /// Range exceeds window size or VRAM free limit.
     Invalid,
 }
@@ -157,6 +171,7 @@ pub struct Bar1PeerWindowCache {
     window_base: u64,
     window_bytes: u64,
     vram_free_limit: u64,
+    va_import_locks: u32,
 }
 
 impl Bar1PeerWindowCache {
@@ -164,14 +179,53 @@ impl Bar1PeerWindowCache {
         if window_bytes < (4 << 20) || (window_bytes & BAR1_HUGE_MASK) != 0 {
             return None;
         }
-        if (window_base & BAR1_HUGE_MASK) != 0 || window_base.checked_add(window_bytes)? > vram_free_limit {
+        if (window_base & BAR1_HUGE_MASK) != 0
+            || window_base.checked_add(window_bytes)? > vram_free_limit
+        {
             return None;
         }
         Some(Self {
             window_base,
             window_bytes,
             vram_free_limit,
+            va_import_locks: 0,
         })
+    }
+
+    pub fn window_base(&self) -> u64 {
+        self.window_base
+    }
+
+    pub fn window_bytes(&self) -> u64 {
+        self.window_bytes
+    }
+
+    pub fn vram_free_limit(&self) -> u64 {
+        self.vram_free_limit
+    }
+
+    /// Pin the current BAR1 window while a peer VA import references its base.
+    pub fn lock_va_import(&mut self) -> bool {
+        if let Some(next) = self.va_import_locks.checked_add(1) {
+            self.va_import_locks = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Release one peer VA import pin. Returns `false` if no pin was held.
+    pub fn unlock_va_import(&mut self) -> bool {
+        if let Some(next) = self.va_import_locks.checked_sub(1) {
+            self.va_import_locks = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_va_import_locked(&self) -> bool {
+        self.va_import_locks > 0
     }
 
     pub fn plan_access(&mut self, target_pa: u64, length: u64) -> Bar1SlideAction {
@@ -186,6 +240,9 @@ impl Bar1PeerWindowCache {
                     };
                 }
             }
+        }
+        if self.va_import_locks > 0 {
+            return Bar1SlideAction::LockedByVaImport;
         }
         let mut new_base = target_pa & !BAR1_HUGE_MASK;
         let Some(new_end) = new_base.checked_add(self.window_bytes) else {
@@ -297,6 +354,32 @@ mod tests {
         assert_eq!(
             cache.plan_access(0, (256 << 20) + 4096),
             Bar1SlideAction::Invalid
+        );
+    }
+
+    #[test]
+    fn bar1_peer_window_va_import_lock_blocks_slide_but_allows_hit() {
+        let mut cache = Bar1PeerWindowCache::new(512 << 20, 256 << 20, 23 << 30).unwrap();
+        assert!(!cache.is_va_import_locked());
+        assert!(cache.lock_va_import());
+        assert!(cache.is_va_import_locked());
+        assert_eq!(
+            cache.plan_access((512 << 20) + 8192, 4096),
+            Bar1SlideAction::Hit { bar1_offset: 8192 }
+        );
+        assert_eq!(
+            cache.plan_access(8 << 30, 1 << 20),
+            Bar1SlideAction::LockedByVaImport
+        );
+        assert_eq!(cache.window_base(), 512 << 20);
+        assert!(cache.unlock_va_import());
+        assert!(!cache.is_va_import_locked());
+        assert_eq!(
+            cache.plan_access(8 << 30, 1 << 20),
+            Bar1SlideAction::Slide {
+                new_base: 8 << 30,
+                bar1_offset: 0,
+            }
         );
     }
 

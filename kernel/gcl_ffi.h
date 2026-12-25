@@ -3,6 +3,7 @@
 #define GCL_FFI_H
 
 #include <linux/types.h>
+#include "gcl_uapi.h"
 
 struct device;
 struct firmware;
@@ -36,6 +37,14 @@ void gcl_stage_close(struct gcl_stage *s);
 int gcl_client_init(u32 step);
 int gcl_stage_engine(struct gcl_stage *s, u32 boot0, u32 step);
 ssize_t gcl_stage_result(struct gcl_stage *s, char *buf);
+int gcl_stage_bar1_setup(struct gcl_stage *s, void __iomem *bar0, u32 boot0,
+                         u64 vram_free_base, u64 vram_free_limit);
+int gcl_stage_bar1_slide(struct gcl_stage *s, void __iomem *bar0,
+                         u64 target_pa, u64 len);
+void gcl_stage_bar1_restore(struct gcl_stage *s, void __iomem *bar0);
+int gcl_stage_bar1_info(struct gcl_stage *s, struct gcl_bar1_info *info);
+int gcl_stage_bar1_ioctl_slide(struct gcl_stage *s, void __iomem *bar0,
+                               struct gcl_bar1_slide_req *req);
 #endif
 ssize_t gcl_stage_show(struct gcl_stage *s, char *buf);
 unsigned int gcl_stage_reads(struct gcl_stage *s);
@@ -76,6 +85,8 @@ void gcl_boot_release(void *ctx, u32 step);
 int gcl_boot_report(void *ctx, u64 epoch, u32 fault, int rc, u32 retained);
 int gcl_edu_register(void);
 void gcl_edu_unregister(void);
+#ifndef GCL_BAR1_FFI_DECLARED
+#define GCL_BAR1_FFI_DECLARED
 /* GSP-RM-safe sliding BAR1 VRAM window helpers (kernel/mmu_pte.rs + kernel/bar1_window.rs). */
 struct gcl_bar1_plan {
     u64 map_base;
@@ -112,5 +123,6 @@ u32 gcl_bar1_rebind_seq(u32 boot0, u32 block_reg, u64 fb_len, u64 root_pa,
                         struct gcl_bar1_rebind_seq *out);
 u32 gcl_bar1_build_tables(const struct gcl_bar1_plan *plan, u64 *pd2_out,
                           u64 *pd1_out, u64 *pd0_out, size_t pd0_cap_u64);
+#endif /* GCL_BAR1_FFI_DECLARED */
 
 #endif

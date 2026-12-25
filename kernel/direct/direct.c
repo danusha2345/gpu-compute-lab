@@ -2,6 +2,8 @@
 /* Ephemeral GA102 PCI owner. One initiator, optionally one explicit peer. */
 #include <crypto/sha2.h>
 #include <linux/module.h>
+#include <linux/io.h>
+#include <linux/sizes.h>
 #include <linux/hex.h>
 #include <linux/debugfs.h>
 #include <linux/vgaarb.h>
@@ -17,9 +19,11 @@ NVIF_LOGS_DECLARE(gsp_logs);
 #include "direct.h"
 
 static char *bdf, *peer_bdf, *mode;
+static bool bar1_slide;
 module_param(bdf, charp, 0400);
 module_param(peer_bdf, charp, 0400);
 module_param(mode, charp, 0400);
+module_param(bar1_slide, bool, 0400);
 struct dentry *nouveau_debugfs_root; /* NVKM expects its own directory. */
 static DEFINE_MUTEX(pair_lock);
 static struct gcl_gpu *initiator, *provider;
@@ -75,6 +79,16 @@ static void close_gpu(struct gcl_gpu *g)
 
 	if (g->published)
 		device_remove_file(&p->dev, &dev_attr_gcl_result);
+	if (g->bar0 && g->bar1.active)
+		gcl_bar1_linux_restore(g->bar0, &g->bar1);
+	if (g->bar1_probe) {
+		iounmap(g->bar1_probe);
+		g->bar1_probe = NULL;
+	}
+	if (g->bar0) {
+		pci_iounmap(p, g->bar0);
+		g->bar0 = NULL;
+	}
 	nvif_vmm_dtor(&g->vmm);
 	nvif_mmu_dtor(&g->mmu);
 	nvif_device_dtor(&g->dev);
@@ -121,6 +135,28 @@ static int open_gpu(struct gcl_gpu *g)
 	dev_info(&p->dev, "GCL gsp_running=1 riscv=1 init_done=1 ram=%llu\n", g->dev.info.ram_size);
 	if (level == BOOT)
 		return 0;
+	if (bar1_slide && g->dev.info.ram_size > (SZ_512M + SZ_256M)) {
+		u32 boot0;
+
+		g->bar0 = pci_iomap_range(p, 0, 0, SZ_16M);
+		g->bar1_probe = ioremap(pci_resource_start(p, 1), PAGE_SIZE);
+		if (!g->bar0 || !g->bar1_probe)
+			return -ENOMEM;
+		boot0 = readl(g->bar0);
+		ret = gcl_bar1_linux_setup(g->bar0, g->bar1_probe,
+					   pci_resource_len(p, 1), boot0,
+					   g->dev.info.ram_size, SZ_512M,
+					   g->dev.info.ram_size - SZ_256M,
+					   &g->bar1);
+		if (ret) {
+			dev_err(&p->dev, "GCL BAR1 setup failed diag=%llx rc=%d\n",
+				g->bar1.diag, ret);
+			return ret;
+		}
+		g->bar1.bar1_phys = pci_resource_start(p, 1);
+		dev_info(&p->dev, "GCL BAR1 active=1 base=%llx bytes=%llu diag=%llx\n",
+			 g->bar1.mapped_base_pa, g->bar1.mapped_bytes, g->bar1.diag);
+	}
 	ret = nvif_mmu_ctor(&g->dev.object, "gclMMU", NVIF_CLASS_MMU_GF100, &g->mmu);
 	if (ret)
 		return ret;
@@ -166,6 +202,7 @@ static int probe(struct pci_dev *p, const struct pci_device_id *id)
 		goto out;
 	}
 	g->pci = p;
+	mutex_init(&g->bar1.lock);
 	pci_set_drvdata(p, g);
 	ret = open_gpu(g);
 	if (ret) {

@@ -8,6 +8,7 @@
 #include <nvif/mmu.h>
 #include <nvif/mem.h>
 #include <nvif/vmm.h>
+#include "bar1_linux.h"
 
 struct gcl_gpu {
 	struct pci_dev *pci;
@@ -17,6 +18,9 @@ struct gcl_gpu {
 	struct nvif_device dev;
 	struct nvif_mmu mmu;
 	struct nvif_vmm vmm;
+	void __iomem *bar0;
+	void __iomem *bar1_probe;
+	struct gcl_bar1_linux_state bar1;
 	bool master, ready, published;
 };
 
@@ -49,6 +53,8 @@ struct window {
 
 int gcl_window_open(struct gcl_gpu *, struct window *, bool, u64);
 void gcl_window_close(struct gcl_gpu *, struct window *);
+int gcl_peer_bar1_map(struct gcl_gpu *peer, u64 vram_pa, u64 len,
+		      phys_addr_t *bar1_addr);
 int gcl_queue_open(struct gcl_gpu *, struct gcl_queue *);
 void gcl_queue_close(struct gcl_queue *);
 int gcl_arm(struct gcl_queue *, const u32 *, u32, void __iomem *, u32);
@@ -69,28 +75,5 @@ u64 gcl_direct_vram(u64);
 extern u64 gcl_rs_fifo(u64, u32);
 extern int gcl_rs_batch(u64 src, u64 dst, u64 sem, u32 len, u32 tag, u32 *out);
 extern u32 gcl_rs_pattern(u32 tag, u32 index);
-/* GSP-RM-safe sliding BAR1 VRAM window helpers (kernel/mmu_pte.rs + kernel/bar1_window.rs). */
-struct gcl_bar1_plan {
-	u64 map_base, map_bytes, n_pd0, total_pages;
-	u64 pd2_pa, pd1_pa, pd0_pa, new_free_limit, new_span_pages;
-};
-struct gcl_bar1_rebind_seq {
-	u64 inst_pa;
-	u32 needs_ampere_rebind, inv_cmd, inv_pdb, inv_upper, write_pdb_regs, _pad;
-};
-extern u64 gcl_mmu_pde_vid(u64 pa);
-extern u64 gcl_mmu_bar1_pte_vid(u64 pa);
-extern u64 gcl_bar1_rebind_check(u32 block_reg, u64 fb_len);
-extern u32 gcl_bar1_is_ampere(u32 boot0);
-extern u32 gcl_bar1_inv_cmd(u32 boot0);
-extern u64 gcl_bar1_pd0_slot_offset(u64 page_2m_index);
-extern u32 gcl_bar1_plan(u64 bar1_len, u64 vram_bytes, u64 vram_free_base,
-			 u64 vram_free_limit, u64 span_start_page, u64 span_pages,
-			 struct gcl_bar1_plan *out);
-extern u32 gcl_bar1_slide_base(u64 cur_base, u64 map_bytes, u64 vram_free_limit,
-			       u64 target_pa, u64 length, u64 *out_new_base);
-extern u32 gcl_bar1_rebind_seq(u32 boot0, u32 block_reg, u64 fb_len, u64 root_pa,
-			       struct gcl_bar1_rebind_seq *out);
-extern u32 gcl_bar1_build_tables(const struct gcl_bar1_plan *plan, u64 *pd2_out,
-				 u64 *pd1_out, u64 *pd0_out, size_t pd0_cap_u64);
+/* BAR1 FFI prototypes and structs are provided by bar1_linux.h. */
 #endif

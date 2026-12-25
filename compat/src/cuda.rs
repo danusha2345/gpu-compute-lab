@@ -1,9 +1,15 @@
-//! Explicit, synchronous subset of the 64-bit CUDA Driver API (cuda.h 12.8).
+//! Explicit subset of the 64-bit CUDA Driver API (cuda.h 12.8).
 //! The exported handles are process-local tokens, never Vulkan or CPU pointers.
-//! No PTX, streams, peer transfers, context stacks or implicit primary contexts.
+//! Supports P2P peer access/copies, per-device locking, and lock-free `cuEventQuery`
+//! backed by `um_ring.rs` and `kmd.rs`.
 #![allow(non_snake_case)]
 
-use crate::Transport;
+use crate::{
+    Route, Transport,
+    um_ring::{
+        CUDA_SUCCESS, MAX_DEVICES, PerDeviceLockTable, UmEventTracker,
+    },
+};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -11,8 +17,8 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
     sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, LazyLock, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -24,17 +30,115 @@ const NO_DEVICE: i32 = 100;
 const INVALID_DEVICE: i32 = 101;
 const INVALID_CONTEXT: i32 = 201;
 const ALREADY_CURRENT: i32 = 202;
+const PEER_ACCESS_UNSUPPORTED: i32 = 217;
+const INVALID_HANDLE: i32 = 400;
+const PEER_ACCESS_ALREADY_ENABLED: i32 = 704;
+const PEER_ACCESS_NOT_ENABLED: i32 = 705;
 const NOT_SUPPORTED: i32 = 801;
 const UNKNOWN: i32 = 999;
 const MAX_BYTES: usize = 64 << 20;
+
+/// `CUdevice_P2PAttribute` constants from `cuda.h`.
+const CU_DEVICE_P2P_ATTRIBUTE_PERFORMANCE_RANK: u32 = 0x01;
+const CU_DEVICE_P2P_ATTRIBUTE_ACCESS_SUPPORTED: u32 = 0x02;
+const CU_DEVICE_P2P_ATTRIBUTE_NATIVE_ATOMIC_SUPPORTED: u32 = 0x03;
+const CU_DEVICE_P2P_ATTRIBUTE_CUDA_ARRAY_ACCESS_SUPPORTED: u32 = 0x04;
+
+const MAX_EVENTS: usize = 256;
 
 static SELECTED: OnceLock<String> = OnceLock::new();
 static NEXT_CONTEXT: AtomicUsize = AtomicUsize::new(1);
 static NEXT_VA: AtomicU64 = AtomicU64::new(0x6000_0000_0000_0000);
 
+/// Per-device lock-free event completion trackers (`UmEventTracker`).
+static EVENT_TRACKERS: [UmEventTracker; MAX_DEVICES] = [const { UmEventTracker::new() }; MAX_DEVICES];
+
+struct EventSlot {
+    in_use: AtomicBool,
+    generation: AtomicU64,
+    target_fence: AtomicU64,
+    dev_index: AtomicUsize,
+}
+
+impl EventSlot {
+    const fn new() -> Self {
+        Self {
+            in_use: AtomicBool::new(false),
+            generation: AtomicU64::new(1),
+            target_fence: AtomicU64::new(0),
+            dev_index: AtomicUsize::new(0),
+        }
+    }
+}
+
+static EVENT_SLOTS: [EventSlot; MAX_EVENTS] = [const { EventSlot::new() }; MAX_EVENTS];
+
+fn encode_event_handle(slot_idx: usize, generation: u64) -> *mut c_void {
+    let token = ((generation & 0xFFFF_FFFF) << 16) | ((slot_idx as u64 + 1) & 0xFFFF);
+    ptr::without_provenance_mut(token as usize)
+}
+
+fn decode_event_handle(handle: *mut c_void) -> Cu<(usize, u64)> {
+    let raw = handle.addr() as u64;
+    if raw == 0 {
+        return Err(INVALID_HANDLE);
+    }
+    let idx_plus_one = (raw & 0xFFFF) as usize;
+    let generation = (raw >> 16) & 0xFFFF_FFFF;
+    if idx_plus_one == 0 || idx_plus_one > MAX_EVENTS || generation == 0 {
+        return Err(INVALID_HANDLE);
+    }
+    Ok((idx_plus_one - 1, generation))
+}
+
+fn alloc_event_slot(dev_index: usize) -> Cu<*mut c_void> {
+    if dev_index >= MAX_DEVICES {
+        return Err(INVALID_DEVICE);
+    }
+    for (idx, slot) in EVENT_SLOTS.iter().enumerate() {
+        if slot
+            .in_use
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            let generation = slot.generation.load(Ordering::Acquire);
+            slot.dev_index.store(dev_index, Ordering::Release);
+            slot.target_fence.store(0, Ordering::Release);
+            return Ok(encode_event_handle(idx, generation));
+        }
+    }
+    Err(OUT_OF_MEMORY)
+}
+
+fn validate_event_slot(handle: *mut c_void) -> Cu<(&'static EventSlot, usize)> {
+    let (idx, generation) = decode_event_handle(handle)?;
+    let slot = &EVENT_SLOTS[idx];
+    if !slot.in_use.load(Ordering::Acquire) || slot.generation.load(Ordering::Acquire) != generation {
+        return Err(INVALID_HANDLE);
+    }
+    Ok((slot, idx))
+}
+
+fn free_event_slot(handle: *mut c_void) -> Cu<()> {
+    let (slot, _) = validate_event_slot(handle)?;
+    slot.generation.fetch_add(1, Ordering::AcqRel);
+    slot.target_fence.store(0, Ordering::Release);
+    slot.in_use.store(false, Ordering::Release);
+    Ok(())
+}
+
+/// Per-device peer access state protected by `PerDeviceLockTable` (no global mutex).
+#[derive(Default)]
+struct DevicePeerState {
+    enabled_peer_contexts: Vec<usize>,
+}
+
+static PEER_LOCKS: LazyLock<PerDeviceLockTable<DevicePeerState>> =
+    LazyLock::new(PerDeviceLockTable::default);
+
 fn ffi(f: impl FnOnce() -> Cu<()>) -> i32 {
     match catch_unwind(AssertUnwindSafe(f)) {
-        Ok(Ok(())) => 0,
+        Ok(Ok(())) => CUDA_SUCCESS,
         Ok(Err(code)) => code,
         Err(_) => UNKNOWN,
     }
@@ -46,6 +150,44 @@ fn selected(dev: i32) -> Cu<&'static str> {
         return Err(INVALID_DEVICE);
     }
     Ok(pci)
+}
+
+fn can_access_peer_for_route(route: Route, dev_count: i32, dev: i32, peer_dev: i32) -> Cu<i32> {
+    if dev < 0 || dev >= dev_count || peer_dev < 0 || peer_dev >= dev_count {
+        return Err(INVALID_DEVICE);
+    }
+    if dev == peer_dev {
+        return Ok(0);
+    }
+    match route {
+        Route::Kmd => Ok(1),
+        Route::Vulkan | Route::Cpu => Ok(0),
+    }
+}
+
+fn p2p_attribute_for_route(
+    route: Route,
+    dev_count: i32,
+    attrib: u32,
+    src_device: i32,
+    dst_device: i32,
+) -> Cu<i32> {
+    if src_device < 0
+        || src_device >= dev_count
+        || dst_device < 0
+        || dst_device >= dev_count
+        || src_device == dst_device
+    {
+        return Err(INVALID_DEVICE);
+    }
+    let supported = i32::from(route == Route::Kmd);
+    match attrib {
+        CU_DEVICE_P2P_ATTRIBUTE_PERFORMANCE_RANK => Ok(if supported != 0 { 1 } else { 0 }),
+        CU_DEVICE_P2P_ATTRIBUTE_ACCESS_SUPPORTED => Ok(supported),
+        CU_DEVICE_P2P_ATTRIBUTE_NATIVE_ATOMIC_SUPPORTED => Ok(0),
+        CU_DEVICE_P2P_ATTRIBUTE_CUDA_ARRAY_ACCESS_SUPPORTED => Ok(0),
+        _ => Err(INVALID_VALUE),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -107,6 +249,7 @@ impl Registry {
 
 struct Context {
     token: usize,
+    dev_index: usize,
     arena: Arc<Mutex<Transport>>,
     memory: Registry,
     readback: Vec<u8>,
@@ -143,6 +286,42 @@ fn current(f: impl FnOnce(&mut Context, &mut Transport) -> Cu<()>) -> Cu<()> {
         ctx.failed = result == Err(UNKNOWN);
         result
     })
+}
+
+fn peer_copy_in_context(
+    ctx: &mut Context,
+    arena: &mut Transport,
+    dst_device: u64,
+    dst_context: *mut c_void,
+    src_device: u64,
+    src_context: *mut c_void,
+    byte_count: usize,
+) -> Cu<()> {
+    if dst_context.is_null() || src_context.is_null() {
+        return Err(INVALID_CONTEXT);
+    }
+    let dst_tok = dst_context.addr();
+    let src_tok = src_context.addr();
+    if dst_tok != ctx.token || src_tok != ctx.token {
+        // Cross-context peer copy requires peer access enabled on this device.
+        let other = if dst_tok == ctx.token {
+            src_tok
+        } else if src_tok == ctx.token {
+            dst_tok
+        } else {
+            return Err(INVALID_CONTEXT);
+        };
+        let state = PEER_LOCKS
+            .lock_device(ctx.dev_index)
+            .ok_or(INVALID_DEVICE)?;
+        if !state.enabled_peer_contexts.contains(&other) {
+            return Err(PEER_ACCESS_NOT_ENABLED);
+        }
+    }
+    let (a, b, from, to) = ctx.memory.copy(src_device, dst_device, byte_count)?;
+    arena
+        .copy(a, b, from, to, byte_count)
+        .map_err(|_| UNKNOWN)
 }
 
 #[unsafe(no_mangle)]
@@ -216,7 +395,11 @@ unsafe fn put_string(out: *mut c_char, cap: i32, text: &str, allow_truncated: bo
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn cuDeviceGetName(name: *mut c_char, len: i32, dev: i32) -> i32 {
     ffi(|| {
-        let text = format!("GCL Vulkan {}", selected(dev)?);
+        let prefix = match crate::active_route() {
+            Ok(Route::Kmd) => "GCL KMD",
+            _ => "GCL Vulkan",
+        };
+        let text = format!("{prefix} {}", selected(dev)?);
         // SAFETY: the caller supplies the destination.
         unsafe { put_string(name, len, &text, true) }
     })
@@ -228,6 +411,101 @@ pub unsafe extern "system" fn cuDeviceGetName(name: *mut c_char, len: i32, dev: 
 pub unsafe extern "system" fn cuDeviceGetPCIBusId(bus: *mut c_char, len: i32, dev: i32) -> i32 {
     // SAFETY: the caller supplies the destination. Never truncate a PCI ID.
     ffi(|| unsafe { put_string(bus, len, selected(dev)?, false) })
+}
+
+/// # Safety
+/// A non-null output must be writable for one C int.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn cuDeviceCanAccessPeer(
+    can_access_peer: *mut i32,
+    dev: i32,
+    peer_dev: i32,
+) -> i32 {
+    ffi(|| {
+        if can_access_peer.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        SELECTED.get().ok_or(NOT_INITIALIZED)?;
+        let route = crate::active_route().map_err(|_| NOT_INITIALIZED)?;
+        let val = can_access_peer_for_route(route, 1, dev, peer_dev)?;
+        // SAFETY: caller supplies a writable int output.
+        unsafe { can_access_peer.write_unaligned(val) };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// A non-null output must be writable for one C int.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn cuDeviceGetP2PAttribute(
+    value: *mut i32,
+    attrib: u32,
+    src_device: i32,
+    dst_device: i32,
+) -> i32 {
+    ffi(|| {
+        if value.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        SELECTED.get().ok_or(NOT_INITIALIZED)?;
+        let route = crate::active_route().map_err(|_| NOT_INITIALIZED)?;
+        let val = p2p_attribute_for_route(route, 1, attrib, src_device, dst_device)?;
+        // SAFETY: caller supplies a writable int output.
+        unsafe { value.write_unaligned(val) };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn cuCtxEnablePeerAccess(peer_context: *mut c_void, flags: u32) -> i32 {
+    ffi(|| {
+        if flags != 0 {
+            return Err(INVALID_VALUE);
+        }
+        if peer_context.is_null() {
+            return Err(INVALID_CONTEXT);
+        }
+        selected(0)?;
+        local(|slot| {
+            let ctx = slot.as_ref().ok_or(INVALID_CONTEXT)?;
+            let peer_tok = peer_context.addr();
+            if peer_tok == ctx.token {
+                return Err(PEER_ACCESS_UNSUPPORTED);
+            }
+            let mut state = PEER_LOCKS
+                .lock_device(ctx.dev_index)
+                .ok_or(INVALID_DEVICE)?;
+            if state.enabled_peer_contexts.contains(&peer_tok) {
+                return Err(PEER_ACCESS_ALREADY_ENABLED);
+            }
+            state.enabled_peer_contexts.push(peer_tok);
+            Ok(())
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn cuCtxDisablePeerAccess(peer_context: *mut c_void) -> i32 {
+    ffi(|| {
+        if peer_context.is_null() {
+            return Err(INVALID_CONTEXT);
+        }
+        selected(0)?;
+        local(|slot| {
+            let ctx = slot.as_ref().ok_or(INVALID_CONTEXT)?;
+            let peer_tok = peer_context.addr();
+            let mut state = PEER_LOCKS
+                .lock_device(ctx.dev_index)
+                .ok_or(INVALID_DEVICE)?;
+            let pos = state
+                .enabled_peer_contexts
+                .iter()
+                .position(|&tok| tok == peer_tok)
+                .ok_or(PEER_ACCESS_NOT_ENABLED)?;
+            state.enabled_peer_contexts.swap_remove(pos);
+            Ok(())
+        })
+    })
 }
 
 /// # Safety
@@ -257,6 +535,7 @@ pub unsafe extern "system" fn cuCtxCreate_v2(out: *mut *mut c_void, flags: u32, 
                 .map_err(|_| UNKNOWN)?;
             *slot = Some(Context {
                 token,
+                dev_index: dev as usize,
                 arena,
                 memory: Registry::default(),
                 readback: Vec::new(),
@@ -280,6 +559,9 @@ pub extern "system" fn cuCtxDestroy_v2(handle: *mut c_void) -> i32 {
             // Release only this context's allocations, even if the environment
             // changed after creation. Never resolve a new device for cleanup.
             let mut ctx = slot.take().ok_or(INVALID_CONTEXT)?;
+            if let Some(mut state) = PEER_LOCKS.lock_device(ctx.dev_index) {
+                state.enabled_peer_contexts.clear();
+            }
             let mut arena = ctx.arena.lock().map_err(|_| UNKNOWN)?;
             ctx.memory.release(|id| arena.free(id).map_err(|_| UNKNOWN))
         })
@@ -291,6 +573,88 @@ pub extern "system" fn cuCtxSynchronize() -> i32 {
     // All Transport transfers synchronously wait for completion. The checked
     // context and engine lock enforce that no transfer is still in progress.
     ffi(|| current(|_, arena| arena.synchronize().map_err(|_| UNKNOWN)))
+}
+
+/// # Safety
+/// A non-null output must be writable for one CUevent.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn cuEventCreate(ph_event: *mut *mut c_void, flags: u32) -> i32 {
+    ffi(|| {
+        if ph_event.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        // Accept standard CU_EVENT_DEFAULT (0), CU_EVENT_BLOCKING_SYNC (1), CU_EVENT_DISABLE_TIMING (2).
+        if (flags & !0x3) != 0 {
+            return Err(INVALID_VALUE);
+        }
+        selected(0)?;
+        let dev_index = local(|slot| Ok(slot.as_ref().ok_or(INVALID_CONTEXT)?.dev_index))?;
+        let handle = alloc_event_slot(dev_index)?;
+        // SAFETY: caller supplies a writable CUevent output.
+        unsafe { ph_event.write_unaligned(handle) };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn cuEventDestroy_v2(h_event: *mut c_void) -> i32 {
+    ffi(|| free_event_slot(h_event))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn cuEventRecord(h_event: *mut c_void, _h_stream: *mut c_void) -> i32 {
+    ffi(|| {
+        let (slot, _) = validate_event_slot(h_event)?;
+        current(|ctx, arena| {
+            let dev_index = ctx.dev_index;
+            let fence = EVENT_TRACKERS[dev_index].record();
+            slot.dev_index.store(dev_index, Ordering::Release);
+            slot.target_fence.store(fence, Ordering::Release);
+            arena.synchronize().map_err(|_| UNKNOWN)?;
+            EVENT_TRACKERS[dev_index].signal_complete(fence);
+            Ok(())
+        })
+    })
+}
+
+/// Lock-free `cuEventQuery` fast path backed by `UmEventTracker::query_lock_free`.
+/// Takes zero mutexes and never touches TLS on the hot path.
+#[unsafe(no_mangle)]
+pub extern "system" fn cuEventQuery(h_event: *mut c_void) -> i32 {
+    match catch_unwind(AssertUnwindSafe(|| {
+        let (slot, _) = validate_event_slot(h_event)?;
+        let dev_index = slot.dev_index.load(Ordering::Acquire);
+        if dev_index >= MAX_DEVICES {
+            return Err(INVALID_HANDLE);
+        }
+        let target_fence = slot.target_fence.load(Ordering::Acquire);
+        Ok(EVENT_TRACKERS[dev_index].query_lock_free(target_fence))
+    })) {
+        Ok(Ok(code)) => code,
+        Ok(Err(code)) => code,
+        Err(_) => UNKNOWN,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn cuEventSynchronize(h_event: *mut c_void) -> i32 {
+    ffi(|| {
+        let (slot, _) = validate_event_slot(h_event)?;
+        let dev_index = slot.dev_index.load(Ordering::Acquire);
+        let target_fence = slot.target_fence.load(Ordering::Acquire);
+        if dev_index < MAX_DEVICES
+            && EVENT_TRACKERS[dev_index].query_lock_free(target_fence) == CUDA_SUCCESS
+        {
+            return Ok(());
+        }
+        current(|_, arena| {
+            arena.synchronize().map_err(|_| UNKNOWN)?;
+            if dev_index < MAX_DEVICES {
+                EVENT_TRACKERS[dev_index].signal_complete(target_fence);
+            }
+            Ok(())
+        })
+    })
 }
 
 /// # Safety
@@ -389,6 +753,53 @@ pub extern "system" fn cuMemcpyDtoD_v2(dst: u64, src: u64, bytes: usize) -> i32 
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn cuMemcpyPeer(
+    dst_device: u64,
+    dst_context: *mut c_void,
+    src_device: u64,
+    src_context: *mut c_void,
+    byte_count: usize,
+) -> i32 {
+    ffi(|| {
+        current(|ctx, arena| {
+            peer_copy_in_context(
+                ctx,
+                arena,
+                dst_device,
+                dst_context,
+                src_device,
+                src_context,
+                byte_count,
+            )
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn cuMemcpyPeerAsync(
+    dst_device: u64,
+    dst_context: *mut c_void,
+    src_device: u64,
+    src_context: *mut c_void,
+    byte_count: usize,
+    _h_stream: *mut c_void,
+) -> i32 {
+    ffi(|| {
+        current(|ctx, arena| {
+            peer_copy_in_context(
+                ctx,
+                arena,
+                dst_device,
+                dst_context,
+                src_device,
+                src_context,
+                byte_count,
+            )
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn cuMemsetD32_v2(dst: u64, value: u32, count: usize) -> i32 {
     ffi(|| {
         current(|ctx, arena| {
@@ -402,6 +813,7 @@ pub extern "system" fn cuMemsetD32_v2(dst: u64, value: u32, count: usize) -> i32
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{kmd::KmdBackend, um_ring::CUDA_ERROR_NOT_READY};
 
     fn register(memory: &mut Registry, id: u64, len: usize) -> u64 {
         let base = reserve(len).unwrap();
@@ -474,5 +886,134 @@ mod tests {
             put_string(out, 3, "GPU", true).unwrap();
             assert_eq!(&buf[..4], &[b'G', b'P', 0, b'0']);
         }
+    }
+
+    #[test]
+    fn p2p_can_access_and_attributes_for_kmd_vs_vulkan() {
+        // KMD supports P2P between distinct devices, never self-peer.
+        assert_eq!(can_access_peer_for_route(Route::Kmd, 2, 0, 1), Ok(1));
+        assert_eq!(can_access_peer_for_route(Route::Kmd, 2, 0, 0), Ok(0));
+        assert_eq!(
+            can_access_peer_for_route(Route::Kmd, 2, 0, 2),
+            Err(INVALID_DEVICE)
+        );
+        assert_eq!(can_access_peer_for_route(Route::Vulkan, 2, 0, 1), Ok(0));
+
+        // P2P attributes.
+        assert_eq!(
+            p2p_attribute_for_route(Route::Kmd, 2, CU_DEVICE_P2P_ATTRIBUTE_ACCESS_SUPPORTED, 0, 1),
+            Ok(1)
+        );
+        assert_eq!(
+            p2p_attribute_for_route(Route::Kmd, 2, CU_DEVICE_P2P_ATTRIBUTE_PERFORMANCE_RANK, 0, 1),
+            Ok(1)
+        );
+        assert_eq!(
+            p2p_attribute_for_route(Route::Kmd, 2, 0xFF, 0, 1),
+            Err(INVALID_VALUE)
+        );
+        assert_eq!(
+            p2p_attribute_for_route(Route::Kmd, 2, CU_DEVICE_P2P_ATTRIBUTE_ACCESS_SUPPORTED, 0, 0),
+            Err(INVALID_DEVICE)
+        );
+
+        // Null output pointer rejected before initialization.
+        // SAFETY: passing null to test error handling.
+        unsafe {
+            assert_eq!(cuDeviceCanAccessPeer(ptr::null_mut(), 0, 1), INVALID_VALUE);
+            assert_eq!(
+                cuDeviceGetP2PAttribute(
+                    ptr::null_mut(),
+                    CU_DEVICE_P2P_ATTRIBUTE_ACCESS_SUPPORTED,
+                    0,
+                    1
+                ),
+                INVALID_VALUE
+            );
+        }
+    }
+
+    #[test]
+    fn lock_free_cu_event_query_observes_fence_without_mutex() {
+        assert_eq!(cuEventQuery(ptr::null_mut()), INVALID_HANDLE);
+        // Use device slot 7 to stay isolated from other tests.
+        let handle = alloc_event_slot(7).unwrap();
+        // Unrecorded event (target_fence == 0) is immediately ready.
+        assert_eq!(cuEventQuery(handle), CUDA_SUCCESS);
+
+        // Record a pending fence in slot 7.
+        let (slot, _) = validate_event_slot(handle).unwrap();
+        let fence = EVENT_TRACKERS[7].record();
+        slot.target_fence.store(fence, Ordering::Release);
+        assert_eq!(cuEventQuery(handle), CUDA_ERROR_NOT_READY);
+
+        // Signal completion -> lock-free query observes CUDA_SUCCESS.
+        EVENT_TRACKERS[7].signal_complete(fence);
+        assert_eq!(cuEventQuery(handle), CUDA_SUCCESS);
+
+        // Destroyed handle is rejected even if slot is later reused (generation bump).
+        assert_eq!(cuEventDestroy_v2(handle), CUDA_SUCCESS);
+        assert_eq!(cuEventQuery(handle), INVALID_HANDLE);
+    }
+
+    #[test]
+    fn peer_copy_executes_over_kmd_transport_and_enforces_peer_access() {
+        let kmd = KmdBackend::open_mock("0000:21:00.0", false).unwrap();
+        let arena = Arc::new(Mutex::new(Transport::from_kmd(kmd, false)));
+        let mut ctx = Context {
+            token: 0x1001,
+            dev_index: 2,
+            arena: Arc::clone(&arena),
+            memory: Registry::default(),
+            readback: Vec::new(),
+            failed: false,
+        };
+        let (src_va, dst_va) = {
+            let mut t = arena.lock().unwrap();
+            let src_id = t.alloc(64).unwrap();
+            let dst_id = t.alloc(64).unwrap();
+            t.write(src_id, 0, &[0x7Eu8; 64]).unwrap();
+            let src_va = register(&mut ctx.memory, src_id, 64);
+            let dst_va = register(&mut ctx.memory, dst_id, 64);
+            (src_va, dst_va)
+        };
+
+        let ctx_handle = ptr::without_provenance_mut(ctx.token);
+        let peer_handle = ptr::without_provenance_mut(0x2002);
+
+        // Same-context peer copy succeeds.
+        {
+            let mut t = arena.lock().unwrap();
+            peer_copy_in_context(&mut ctx, &mut t, dst_va, ctx_handle, src_va, ctx_handle, 64)
+                .unwrap();
+            let (dst_id, _) = ctx.memory.range(dst_va, 64).unwrap();
+            let mut out = [0u8; 64];
+            t.read(dst_id, 0, &mut out).unwrap();
+            assert_eq!(out, [0x7Eu8; 64]);
+        }
+
+        // Cross-context peer copy fails until peer access is enabled in PerDeviceLockTable.
+        {
+            let mut t = arena.lock().unwrap();
+            assert_eq!(
+                peer_copy_in_context(&mut ctx, &mut t, dst_va, peer_handle, src_va, ctx_handle, 64),
+                Err(PEER_ACCESS_NOT_ENABLED)
+            );
+        }
+        PEER_LOCKS
+            .lock_device(ctx.dev_index)
+            .unwrap()
+            .enabled_peer_contexts
+            .push(peer_handle.addr());
+        {
+            let mut t = arena.lock().unwrap();
+            peer_copy_in_context(&mut ctx, &mut t, dst_va, peer_handle, src_va, ctx_handle, 64)
+                .unwrap();
+        }
+        PEER_LOCKS
+            .lock_device(ctx.dev_index)
+            .unwrap()
+            .enabled_peer_contexts
+            .clear();
     }
 }

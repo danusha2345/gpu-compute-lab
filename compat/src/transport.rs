@@ -1,11 +1,11 @@
 //! Only this module can open a system Vulkan device. Transport selection
 //! precedes enumeration. A failed request is never retried on another route.
-use crate::cpu::Cpu;
+use crate::{cpu::Cpu, kmd::KmdBackend, um_ring::UmEventTracker};
 use gpu_compute_lab::{
     driver::{Adapter, Backend},
     vulkan::Arena,
 };
-use std::ptr::NonNull;
+use std::{ptr::NonNull, sync::Arc};
 type Result<T> = std::result::Result<T, String>;
 pub const CPU_ID: &str = "cpu-test";
 
@@ -98,9 +98,7 @@ impl Request {
         system: impl FnOnce(&str) -> Result<Arena>,
     ) -> Result<Transport> {
         let backend = match self.route {
-            Route::Kmd => {
-                return Err("gcl-kmd memory transport is unavailable in this build".into());
-            }
+            Route::Kmd => BackendImpl::Kmd(Box::new(KmdBackend::open(&self.target, trace)?)),
             Route::Vulkan => BackendImpl::Vulkan(Box::new(system(&self.target)?)),
             Route::Cpu => BackendImpl::Cpu(Cpu::default()),
         };
@@ -115,12 +113,14 @@ impl Request {
 
 enum BackendImpl {
     Vulkan(Box<Arena>),
+    Kmd(Box<KmdBackend>),
     Cpu(Cpu),
 }
 impl BackendImpl {
     fn gpu(&mut self) -> Result<&mut Arena> {
         match self {
             Self::Vulkan(gpu) => Ok(gpu),
+            Self::Kmd(_) => Err("gcl-kmd uses native compute rings, not Vulkan SPIR-V".into()),
             Self::Cpu(_) => Err("cpu-test has no GPU".into()),
         }
     }
@@ -136,18 +136,40 @@ macro_rules! memory {
         $(pub fn $name(&mut self,$($arg:$ty),*)->Result<$ret>{
             self.run(stringify!($name),|b| match b {
                 BackendImpl::Vulkan(g)=>g.$name($($arg),*),
+                BackendImpl::Kmd(k)=>k.$name($($arg),*),
                 BackendImpl::Cpu(c)=>c.$name($($arg),*),
             })
         })*
     }
 }
 impl Transport {
+    #[cfg(test)]
+    pub(crate) fn from_kmd(kmd: KmdBackend, trace: bool) -> Self {
+        let target = kmd.pci_bdf().to_string();
+        Self {
+            backend: BackendImpl::Kmd(Box::new(kmd)),
+            target,
+            trace,
+            seq: 0,
+        }
+    }
+
     pub fn route(&self) -> Route {
         match self.backend {
             BackendImpl::Vulkan(_) => Route::Vulkan,
+            BackendImpl::Kmd(_) => Route::Kmd,
             BackendImpl::Cpu(_) => Route::Cpu,
         }
     }
+
+    #[allow(dead_code)]
+    pub fn event_tracker(&self) -> Option<Arc<UmEventTracker>> {
+        match &self.backend {
+            BackendImpl::Kmd(k) => Some(k.event_tracker()),
+            _ => None,
+        }
+    }
+
     fn run<T>(&mut self, op: &str, f: impl FnOnce(&mut BackendImpl) -> Result<T>) -> Result<T> {
         if !self.trace {
             return f(&mut self.backend);
@@ -176,24 +198,38 @@ impl Transport {
     pub fn synchronize(&mut self) -> Result<()> {
         self.run("synchronize", |b| match b {
             BackendImpl::Vulkan(g) => g.synchronize(),
+            BackendImpl::Kmd(k) => k.synchronize(),
             BackendImpl::Cpu(_) => Ok(()),
         })
     }
     pub fn submissions(&self) -> u64 {
         match &self.backend {
             BackendImpl::Vulkan(g) => g.submissions(),
+            BackendImpl::Kmd(k) => k.submissions(),
             BackendImpl::Cpu(_) => 0,
         }
     }
     pub fn alloc_shared(&mut self, bytes: usize) -> Result<u64> {
-        self.run("alloc_shared", |b| b.gpu()?.alloc_shared(bytes))
+        self.run("alloc_shared", |b| match b {
+            BackendImpl::Vulkan(g) => g.alloc_shared(bytes),
+            BackendImpl::Kmd(k) => k.alloc_shared(bytes),
+            BackendImpl::Cpu(_) => Err("cpu-test has no GPU".into()),
+        })
     }
     // The Vulkan frontend holds the exclusive mapping until unmap or release.
     pub fn map_shared(&mut self, id: u64) -> Result<NonNull<u8>> {
-        self.run("map_shared", |b| b.gpu()?.map_shared(id))
+        self.run("map_shared", |b| match b {
+            BackendImpl::Vulkan(g) => g.map_shared(id),
+            BackendImpl::Kmd(k) => k.map_shared(id),
+            BackendImpl::Cpu(_) => Err("cpu-test has no GPU".into()),
+        })
     }
     pub fn unmap_shared(&mut self, id: u64) -> Result<()> {
-        self.run("unmap_shared", |b| b.gpu()?.unmap_shared(id))
+        self.run("unmap_shared", |b| match b {
+            BackendImpl::Vulkan(g) => g.unmap_shared(id),
+            BackendImpl::Kmd(k) => k.unmap_shared(id),
+            BackendImpl::Cpu(_) => Err("cpu-test has no GPU".into()),
+        })
     }
     /// # Safety
     /// The frontend must validate the exact shader and its descriptor ABI.
@@ -214,6 +250,7 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kmd::KmdDeviceNode;
     const PCI: &str = "0000:21:00.0";
     #[test]
     fn strict_selection_and_pin() {
@@ -252,6 +289,34 @@ mod tests {
             })
             .is_err()
         );
+    }
+    #[test]
+    fn kmd_route_selection_and_memory_ops() {
+        let req = Request::parse(Some("gcl-kmd"), Some(PCI)).unwrap();
+        assert_eq!(req.route, Route::Kmd);
+        assert_eq!(req.target, PCI);
+
+        let nodes = vec![KmdDeviceNode {
+            dev_path: "/dev/gcl0".into(),
+            pci_bdf: PCI.into(),
+            dev_index: 0,
+        }];
+        let kmd = KmdBackend::open_from_nodes(&req.target, &nodes, false).unwrap();
+        let mut t = Transport::from_kmd(kmd, false);
+        assert_eq!(t.route(), Route::Kmd);
+        assert!(t.event_tracker().is_some());
+
+        let a = t.alloc(64).unwrap();
+        let b = t.alloc(64).unwrap();
+        t.write(a, 0, &[0x42; 64]).unwrap();
+        t.copy(a, b, 0, 0, 64).unwrap();
+        let mut out = [0u8; 64];
+        t.read(b, 0, &mut out).unwrap();
+        assert_eq!(out, [0x42; 64]);
+        t.synchronize().unwrap();
+        assert!(t.submissions() >= 3);
+        t.free(a).unwrap();
+        t.free(b).unwrap();
     }
     #[test]
     fn cpu_memory_is_bounded_explicit_and_never_submits() {

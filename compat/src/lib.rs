@@ -2,6 +2,7 @@
 //! device selection, or calls into an OpenCL / CUDA runtime.
 mod cpu;
 mod cuda;
+mod kmd;
 mod opencl;
 mod placement;
 mod transport;
@@ -63,6 +64,9 @@ fn device() -> Result<&'static Device, String> {
 fn selected() -> Result<String, String> {
     device().map(|d| d.request.target.clone())
 }
+fn active_route() -> Result<Route, String> {
+    device().map(|d| d.actual)
+}
 fn engine() -> Result<Shared, String> {
     device().map(|d| d.engine.clone())
 }
@@ -75,7 +79,7 @@ fn gpu_engine() -> Result<Shared, String> {
 }
 
 /// Initialize the explicitly requested transport and return the actual route.
-/// 0 unavailable, 1 system Vulkan, 2 reserved for GCL KMD, 3 OpenCL CPU test.
+/// 0 unavailable, 1 system Vulkan, 2 GCL KMD, 3 OpenCL CPU test.
 #[unsafe(no_mangle)]
 pub extern "system" fn gclTransportV1() -> u32 {
     std::panic::catch_unwind(|| device().map_or(0, |d| d.actual as u32)).unwrap_or(0)

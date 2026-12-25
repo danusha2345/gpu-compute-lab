@@ -5,7 +5,7 @@ ccflags-y += -I $(src)/nvkm/subdev/gsp -I $(src)
 include $(src)/nvif/Kbuild
 include $(src)/nvkm/Kbuild
 obj-m := gcl_direct.o
-gcl_direct-y := $(nvif-y) $(nvkm-y) nouveau_nvif.o direct.o memory.o submit.o transfer.o bench.o gcl_rs.o
+gcl_direct-y := $(nvif-y) $(nvkm-y) nouveau_nvif.o direct.o memory.o submit.o transfer.o bench.o bar1_linux.o gcl_rs.o
 include $(src)/rust.mk
 targets += gcl_rs.S
 $(obj)/gcl_rs.S: $(src)/live.rs $(src)/rate.rs $(src)/ce.rs $(src)/nv_mmu.rs $(src)/gpfifo.rs $(src)/mmu_pte.rs $(src)/bar1_window.rs FORCE

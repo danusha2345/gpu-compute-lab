@@ -966,18 +966,19 @@ static CUresult flush_dev_batch_impl(int dev) {
                 int has_ext_cb = (dc->batch_ext_cb_va[0] != 0ULL);
                 if (wait_tag) {
                     uint32_t sp = 0U;
-                    ULONGLONG t_wait0 = has_ext_cb ? GetTickCount64() : 0ULL;
+                    ULONGLONG t_wait0 = 0ULL;
+                    ULONGLONG max_ms = has_ext_cb ? 10000ULL : 3000ULL;
                     while ((int32_t)(*sem - wait_tag) < 0) {
-                        if ((++sp & 1023U) == 0U) {
-                            if (has_ext_cb) {
-                                if ((sp & 4095U) == 0U) Sleep(0);
-                                if (GetTickCount64() - t_wait0 >= 10000ULL) { bank_ok = 0; break; }
-                            } else if (sp >= 4000000U) {
+                        if ((++sp & 63U) == 0U) _mm_pause();
+                        if ((sp & 4095U) == 0U) {
+                            ULONGLONG now = GetTickCount64();
+                            if (!t_wait0) t_wait0 = now;
+                            else if (now - t_wait0 >= max_ms) {
                                 if (g_um_stats) InterlockedIncrement64(&g_st_bank);
                                 bank_ok = 0;
                                 break;
                             }
-                            _mm_pause();
+                            Sleep(0);
                         }
                     }
                 }
@@ -2049,7 +2050,12 @@ DLLEXPORT CUresult cuCtxGetApiVersion(CUcontext ctx, unsigned int *version) {
 }
 static volatile LONG g_default_host_pending = 0;
 static void gcl_wait_host_pending(volatile LONG *p) {
-    while (InterlockedCompareExchange(p, 0, 0) > 0) Sleep(1);
+    uint32_t sp = 0U;
+    while (InterlockedCompareExchange(p, 0, 0) > 0) {
+        if (++sp < 4096U) _mm_pause();
+        else if (sp < 8192U) Sleep(0);
+        else Sleep(1);
+    }
 }
 DLLEXPORT CUresult cuCtxSynchronize(void) {
     if (g_ndevs > 0 && g_cur_dev >= 0 && g_cur_dev < g_ndevs && g_devs[g_cur_dev].sticky_err)
@@ -8680,10 +8686,14 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                     uint32_t seg_wt = (g->seg_last_epoch[off] == dc->um_epoch) ? g->seg_last_tag[off] : 0U;
                     if (slot_ok && dc->um_gr_ring_tag[rslot] != 0U) {
                         uint32_t wt = dc->um_gr_ring_tag[rslot], sp = 0U;
+                        ULONGLONG t_wait0 = 0ULL;
                         while ((int32_t)(*sem - wt) < 0) {
-                            if ((++sp & 1023U) == 0U) {
-                                if (sp >= 4000000U) { slot_ok = 0; break; }
-                                _mm_pause();
+                            if ((++sp & 63U) == 0U) _mm_pause();
+                            if ((sp & 4095U) == 0U) {
+                                ULONGLONG now = GetTickCount64();
+                                if (!t_wait0) t_wait0 = now;
+                                else if (now - t_wait0 >= 3000ULL) { slot_ok = 0; break; }
+                                Sleep(0);
                             }
                         }
                     }

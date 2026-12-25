@@ -121,7 +121,7 @@ pub fn build_um_qmd_node(qmd: &mut [u32; 64], spec: &UmQmdNodeSpec) {
             0x28u32 << 26
         }
     } else {
-        0x28u32 << 26
+        0x08u32 << 26
     };
     qmd[11] = (if spec.is_last != 0 { 1u32 << 16 } else { 0 }) | (1u32 << 26);
     qmd[12] = gx;
@@ -391,7 +391,7 @@ mod tests {
         last.is_first = 0;
         last.is_last = 1;
         build_um_qmd_node(&mut qmd, &last);
-        assert_eq!(qmd[5], 0x28 << 26);
+        assert_eq!(qmd[5], 0x08 << 26);
         assert_eq!(qmd[11], (1 << 16) | (1 << 26));
         assert_eq!(qmd[15], 0);
         assert_eq!(qmd[24], 0x4040_C000);

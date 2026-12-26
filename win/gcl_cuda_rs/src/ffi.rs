@@ -1260,6 +1260,55 @@ pub unsafe extern "C" fn gcl_cuda_rs_buf_lookup(va: u64, dev: i32, out_off: *mut
     }
 }
 
+
+pub type GclSymResolveFn = unsafe extern "C" fn(ud: *mut core::ffi::c_void, sym_name: *const u8) -> u64;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_patch_sass_relocs(
+    rel_bytes: *const u8,
+    rel_len: usize,
+    entsize: usize,
+    is_rela: i32,
+    symtab: *const u8,
+    symtab_len: usize,
+    sym_entsize: usize,
+    strtab: *const u8,
+    strtab_len: usize,
+    text: *mut u8,
+    text_len: usize,
+    resolve_cb: Option<GclSymResolveFn>,
+    ud: *mut core::ffi::c_void,
+) -> u32 {
+    let Some(cb) = resolve_cb else {
+        return 0;
+    };
+    let Some(rel_slice) = (unsafe { slice_from_raw(rel_bytes, rel_len) }) else {
+        return 0;
+    };
+    let Some(sym_slice) = (unsafe { slice_from_raw(symtab, symtab_len) }) else {
+        return 0;
+    };
+    let Some(str_slice) = (unsafe { slice_from_raw(strtab, strtab_len) }) else {
+        return 0;
+    };
+    let Some(text_slice) = (unsafe { slice_from_raw_mut(text, text_len) }) else {
+        return 0;
+    };
+    crate::fatbin::patch_sass_relocs(
+        rel_slice,
+        entsize,
+        is_rela != 0,
+        sym_slice,
+        sym_entsize,
+        str_slice,
+        text_slice,
+        |st_name, _name| {
+            let va = unsafe { cb(ud, str_slice.as_ptr().add(st_name)) };
+            if va != 0 { Some(va) } else { None }
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

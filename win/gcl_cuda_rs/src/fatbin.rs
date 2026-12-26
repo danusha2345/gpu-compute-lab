@@ -559,6 +559,94 @@ pub fn elf64_find_symbol(elf: &[u8], name: &[u8]) -> Option<Elf64SymbolInfo> {
     None
 }
 
+
+pub const R_CUDA_ABS32_32: u32 = 0x37;
+pub const R_CUDA_ABS32_LO_32: u32 = 0x38;
+pub const R_CUDA_ABS32_HI_32: u32 = 0x39;
+
+/// Applies .rel.text.<kernel> / .rela.text.<kernel> SASS relocations
+/// (R_CUDA_ABS32_32, R_CUDA_ABS32_LO_32, R_CUDA_ABS32_HI_32) in place.
+/// resolve_sym receives (st_name_offset_in_strtab, name_slice_without_nul) and returns the GPU VA.
+pub fn patch_sass_relocs<F>(
+    rel_bytes: &[u8],
+    entsize: usize,
+    is_rela: bool,
+    symtab: &[u8],
+    sym_entsize: usize,
+    strtab: &[u8],
+    text: &mut [u8],
+    mut resolve_sym: F,
+) -> u32
+where
+    F: FnMut(usize, &[u8]) -> Option<u64>,
+{
+    let min_rel = if is_rela { 24usize } else { 16usize };
+    let esz = if entsize >= min_rel { entsize } else { min_rel };
+    if sym_entsize < 24 || rel_bytes.len() < esz {
+        return 0;
+    }
+    let nsyms = symtab.len() / sym_entsize;
+    let nrel = rel_bytes.len() / esz;
+    let mut applied: u32 = 0;
+
+    for k in 0..nrel {
+        let base = k * esz;
+        let roff = u64::from_le_bytes(rel_bytes[base..base + 8].try_into().unwrap());
+        let rinfo = u64::from_le_bytes(rel_bytes[base + 8..base + 16].try_into().unwrap());
+        let radd = if is_rela {
+            i64::from_le_bytes(rel_bytes[base + 16..base + 24].try_into().unwrap())
+        } else {
+            0i64
+        };
+        let symi = (rinfo >> 32) as usize;
+        let rtype = (rinfo & 0xFFFF_FFFF) as u32;
+        if symi >= nsyms {
+            continue;
+        }
+        if rtype != R_CUDA_ABS32_32 && rtype != R_CUDA_ABS32_LO_32 && rtype != R_CUDA_ABS32_HI_32 {
+            continue;
+        }
+        let Ok(roff_us) = usize::try_from(roff) else {
+            continue;
+        };
+        let Some(end_off) = roff_us.checked_add(8) else {
+            continue;
+        };
+        if end_off > text.len() {
+            continue;
+        }
+        let sbase = symi * sym_entsize;
+        let st_name = u32::from_le_bytes(symtab[sbase..sbase + 4].try_into().unwrap()) as usize;
+        if st_name >= strtab.len() {
+            continue;
+        }
+        let tail = &strtab[st_name..];
+        let Some(nul_pos) = tail.iter().position(|&b| b == 0) else {
+            continue;
+        };
+        if nul_pos == 0 {
+            continue;
+        }
+        let name = &tail[..nul_pos];
+        let Some(gva) = resolve_sym(st_name, name) else {
+            continue;
+        };
+        if gva == 0 {
+            continue;
+        }
+        let target = gva.wrapping_add(radd as u64);
+        let orig_imm = u32::from_le_bytes(text[roff_us + 4..roff_us + 8].try_into().unwrap());
+        let val32 = if rtype == R_CUDA_ABS32_HI_32 {
+            ((target >> 32) as u32).wrapping_add(orig_imm)
+        } else {
+            (target as u32).wrapping_add(orig_imm)
+        };
+        text[roff_us + 4..roff_us + 8].copy_from_slice(&val32.to_le_bytes());
+        applied = applied.saturating_add(1);
+    }
+    applied
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -884,5 +972,41 @@ mod tests {
         assert_eq!(sym.sec_offset, 0x300);
         assert_eq!(sym.sec_size, 64);
         assert!(elf64_find_symbol(&elf, b"missing").is_none());
+    }
+
+    #[test]
+    fn patch_sass_relocs_rel_and_rela_abs32_lo_hi() {
+        let strtab = b"\0lut_sp\0";
+        let mut symtab = [0u8; 48];
+        // sym[1].st_name = 1 ("lut_sp")
+        symtab[24..28].copy_from_slice(&1u32.to_le_bytes());
+
+        // Two .rela entries: LO_32 at off=0 (addend=+0x10), HI_32 at off=8 (addend=+0x10)
+        let mut rela = [0u8; 48];
+        // entry 0: roff=0, sym=1, type=R_CUDA_ABS32_LO_32 (0x38), addend=0x10
+        rela[0..8].copy_from_slice(&0u64.to_le_bytes());
+        rela[8..16].copy_from_slice(&((1u64 << 32) | (R_CUDA_ABS32_LO_32 as u64)).to_le_bytes());
+        rela[16..24].copy_from_slice(&0x10i64.to_le_bytes());
+        // entry 1: roff=8, sym=1, type=R_CUDA_ABS32_HI_32 (0x39), addend=0x10
+        rela[24..32].copy_from_slice(&8u64.to_le_bytes());
+        rela[32..40].copy_from_slice(&((1u64 << 32) | (R_CUDA_ABS32_HI_32 as u64)).to_le_bytes());
+        rela[40..48].copy_from_slice(&0x10i64.to_le_bytes());
+
+        let mut text = [0u8; 16];
+        // Pre-seed orig_imm = 4 at off=0
+        text[4..8].copy_from_slice(&4u32.to_le_bytes());
+
+        let patched = patch_sass_relocs(&rela, 24, true, &symtab, 24, strtab, &mut text, |_, name| {
+            if name == b"lut_sp" { Some(0x0000_0080_1234_5600) } else { None }
+        });
+        assert_eq!(patched, 2);
+        assert_eq!(u32::from_le_bytes(text[4..8].try_into().unwrap()), 0x1234_5614);
+        assert_eq!(u32::from_le_bytes(text[12..16].try_into().unwrap()), 0x0000_0080);
+
+        // Malformed/OOB reloc is safely ignored
+        let mut bad_rel = [0u8; 16];
+        bad_rel[0..8].copy_from_slice(&0x100u64.to_le_bytes());
+        bad_rel[8..16].copy_from_slice(&((1u64 << 32) | (R_CUDA_ABS32_32 as u64)).to_le_bytes());
+        assert_eq!(patch_sass_relocs(&bad_rel, 16, false, &symtab, 24, strtab, &mut text, |_, _| Some(0x1000)), 0);
     }
 }

@@ -14,8 +14,10 @@ cp "$KMD_SRC/gcl_uapi_ioctl.h" \
    "$KMD_SRC/gcl_linux_pal.h" \
    "$KMD_SRC/gcl_policy_shim_linux.c" \
    "$KMD_SRC/gcl_kmd_linux.c" \
+   "$KMD_SRC/gcl_gpu_unlock_linux.c" \
    "$KMD_SRC/Makefile" \
    "$BUILD_DIR/"
+cp -r "$KMD_SRC/gpu_unlock" "$BUILD_DIR/"
 
 # 2. Copy read-only Windows hardware core & SASS headers into build staging
 cp "$REPO_ROOT/win/gcl_kmdf/gcl_hw.h" \

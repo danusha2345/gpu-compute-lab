@@ -62,6 +62,38 @@ typedef struct _GCL_RS_QMD_SPEC {
     u32 pad;
 } GCL_RS_QMD_SPEC;
 C_ASSERT(sizeof(GCL_RS_QMD_SPEC) == 160);
+typedef struct _GCL_RS_GRAPH_NODE_INPUT {
+    u32 block[3];
+    u32 grid[3];
+    u32 shared_bytes;
+    u32 regs_packed;
+    u32 lmem_bytes;
+    u32 boot0;
+    u64 cb0_va;
+    u32 cb0_size;
+    u32 node_idx;
+    u64 code_va;
+    u32 code_bytes;
+    u32 is_dag;
+    u64 first_rep2;
+    u64 rep3;
+    u64 base_va;
+    u64 dag_sem_base;
+    u32 wave_idx;
+    u32 cb2_bytes;
+    u64 cb2_va;
+    u64 cb3_va;
+    u32 cb3_bytes;
+    u32 fallback_cb3_bytes;
+    u64 fallback_cb3_va;
+    u64 cb4_va;
+    u32 cb4_bytes;
+    u32 fallback_cb4_bytes;
+    u64 fallback_cb4_va;
+} GCL_RS_GRAPH_NODE_INPUT;
+C_ASSERT(sizeof(GCL_RS_GRAPH_NODE_INPUT) == 168);
+extern u32  gcl_rs_graph_layout_nodes(const ULONG *param_bytes, u32 count, ULONG *out_cb_off, ULONG *out_cb_size, ULONG *out_qmd_off, ULONG *out_total_bytes);
+extern u32  gcl_rs_graph_build_node_spec(const GCL_RS_GRAPH_NODE_INPUT *input, const ULONG *node_qmd_off, u32 count, GCL_RS_QMD_SPEC *out_spec);
 extern u32  gcl_rs_cb0_fill_header(u32 *cb, u32 cb_words, const ULONG *block, const ULONG *grid, u64 va_cb);
 extern u32  gcl_rs_qmd_build_node(u32 *qmd, u32 qmd_words, const GCL_RS_QMD_SPEC *spec);
 extern u32  gcl_rs_qmd_patch_fast(u32 *cb, u32 cb_words, u32 *qmd, u32 qmd_words, const ULONG *block, const ULONG *grid, u64 va_cb, u32 boot0, u32 regs_packed, u32 cb3_bytes, u32 cb4_bytes, u32 tag);
@@ -5038,24 +5070,22 @@ NTSTATUS GclHwGraphBuild(
     }
     if (slot == GCL_MAX_GRAPHS) { Hw->GraphBuildDiag[3] = 2ULL; return STATUS_INSUFFICIENT_RESOURCES; }
 
-    rep3Arr = (u64 *)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)Count * (sizeof(u64) + 3U * sizeof(ULONG)), 'g6LG');
+    rep3Arr = (u64 *)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)Count * (sizeof(u64) + 4U * sizeof(ULONG)), 'g6LG');
     if (!rep3Arr) { Hw->GraphBuildDiag[3] = 3ULL; return STATUS_INSUFFICIENT_RESOURCES; }
     nodeCbOff = (ULONG *)(rep3Arr + Count);
     nodeCbSize = nodeCbOff + Count;
     nodeQmdOff = nodeCbSize + Count;
-    for (s = 0; s < Count; s++) rep3Arr[s] = Items[s].rep[3];
-
-    isDag = (Count >= 2U && (Items[0].rep[3] & GCL6_DAG_FLAG_VALID) != 0ULL) ? TRUE : FALSE;
-    for (s = 0; s < Count; s++) {
-        ULONG pbytes = Items[s].param_bytes;
-        if (pbytes > sizeof(Items[s].params)) { status = STATUS_INVALID_PARAMETER; goto out; }
-        ULONG cbSz = (0x160U + pbytes + 255U) & ~255U;
-        if (cbSz > ((0x160U + 4096U + 255U) & ~255U)) { status = STATUS_INVALID_PARAMETER; goto out; }
-        nodeCbOff[s] = totalBytes;
-        nodeCbSize[s] = cbSz;
-        totalBytes += cbSz;
-        nodeQmdOff[s] = totalBytes;
-        totalBytes += 256U;
+    {
+        ULONG *paramBytesArr = nodeQmdOff + Count;
+        for (s = 0; s < Count; s++) {
+            rep3Arr[s] = Items[s].rep[3];
+            paramBytesArr[s] = Items[s].param_bytes;
+        }
+        isDag = (Count >= 2U && (Items[0].rep[3] & GCL6_DAG_FLAG_VALID) != 0ULL) ? TRUE : FALSE;
+        if (!gcl_rs_graph_layout_nodes(paramBytesArr, Count, nodeCbOff, nodeCbSize, nodeQmdOff, &totalBytes)) {
+            status = STATUS_INVALID_PARAMETER;
+            goto out;
+        }
     }
     if (isDag) {
         emitDagState = (!Hw->ChannelStateInit ||
@@ -5091,7 +5121,6 @@ NTSTATUS GclHwGraphBuild(
     chunkUsed = 0U;
 
     ULONG waveIdx = 0U;
-    u64 prevCb2Va = 0ULL, prevCb3Va = 0ULL, prevCb4Va = 0ULL;
     for (s = 0; s < Count; s++) {
         const GCL6_LAUNCH_EX *l = &Items[s];
         const GCL_BATCH_META *m = &Metas[s];
@@ -5101,6 +5130,7 @@ NTSTATUS GclHwGraphBuild(
         u32 *qmd;
         u64 vaCb = baseVa + (ULONGLONG)nodeCbOff[s];
         u64 sCodeVa = m->CodeVa;
+        GCL_RS_GRAPH_NODE_INPUT nodeIn;
         GCL_RS_QMD_SPEC spec;
 
         if (!sCodeVa) { Hw->GraphBuildDiag[3] = 14ULL; status = STATUS_INVALID_PARAMETER; goto out; }
@@ -5121,60 +5151,37 @@ NTSTATUS GclHwGraphBuild(
 
         qmd = (u32 *)(stage + chunkUsed);
         chunkUsed += 256U;
-        RtlZeroMemory(&spec, sizeof(spec));
-        spec.block[0] = l->block[0]; spec.block[1] = l->block[1]; spec.block[2] = l->block[2];
-        spec.grid[0] = l->grid[0]; spec.grid[1] = l->grid[1]; spec.grid[2] = l->grid[2];
-        spec.shared_bytes = l->shared_bytes;
-        spec.regs_packed = l->regs;
-        spec.lmem_bytes = l->lmem_bytes;
-        spec.boot0 = Hw->Boot0;
-        spec.cb0_va = vaCb;
-        spec.cb0_size = cbSz;
-        spec.qmd5 = (s == 0U && (Items[0].rep[2] & 1ULL) == 0ULL) ? (0x38U << 26) : (0x08U << 26);
-        spec.code_va = sCodeVa;
-        spec.code_bytes = m->CodeBytes;
-        spec.is_last_batch = (s + 1U == Count) ? 1U : 0U;
-        spec.dep_cnt = isDag ? (ULONG)((l->rep[3] >> GCL6_DAG_DEP_CNT_SHIFT) & GCL6_DAG_DEP_CNT_MASK) : 0U;
-        if (isDag) {
-            ULONG nextIdx = (ULONG)(l->rep[3] & GCL6_DAG_NEXT_MASK);
-            if (nextIdx < Count && nextIdx != s) {
-                spec.next_qmd_va = baseVa + (ULONGLONG)nodeQmdOff[nextIdx];
-                spec.dep_action = ((l->rep[3] & GCL6_DAG_FLAG_DEP_DECR) != 0ULL) ? 4U : 1U;
-            }
-            if ((s + 1U < Count) && ((l->rep[3] & GCL6_DAG_FLAG_TAIL_SEM) != 0ULL)) {
-                ULONG semSlot = (ULONG)((l->rep[3] >> GCL6_DAG_SEM_SHIFT) & GCL6_DAG_SEM_MASK);
-                spec.sem_va = dagSemBase + (u64)(semSlot & 15U) * 16ULL;
-                spec.sem_val = (waveIdx >> 1) + 1U;
-            }
-        } else if (s + 1U < Count) {
-            spec.next_qmd_va = baseVa + (ULONGLONG)nodeQmdOff[s + 1U];
-            spec.dep_action = 1U;
-        }
-        if (m->Cb2Va && m->Cb2Bytes > 0U && m->Cb2Bytes <= GCL_CB2_MAX_BYTES) {
-            spec.cb2_va = m->Cb2Va;
-            spec.cb2_bytes = m->Cb2Bytes;
-            spec.cb2_inv = 1U;
-            prevCb2Va = m->Cb2Va;
-        }
-        {
-            u64 vaCb3 = (m->Cb3Va && m->Cb3Bytes) ? m->Cb3Va : GCL_CB3_EXT_VA;
-            u32 lenCb3 = (m->Cb3Va && m->Cb3Bytes) ? m->Cb3Bytes : Hw->Cb3Bytes;
-            if (lenCb3 > 0U && lenCb3 <= GCL_CB3_MAX_BYTES) {
-                spec.cb3_va = vaCb3;
-                spec.cb3_bytes = lenCb3;
-                spec.cb3_inv = 1U;
-                prevCb3Va = vaCb3;
-            }
-        }
-        {
-            u64 vaCb4 = (m->Cb4Va && m->Cb4Bytes) ? m->Cb4Va : GCL_CB4_EXT_VA;
-            u32 lenCb4 = (m->Cb4Va && m->Cb4Bytes) ? m->Cb4Bytes : Hw->Cb4Bytes;
-            if (lenCb4 > 0U && lenCb4 <= GCL_CB4_MAX_BYTES) {
-                spec.cb4_va = vaCb4;
-                spec.cb4_bytes = lenCb4;
-                spec.cb4_inv = 1U;
-                prevCb4Va = vaCb4;
-            }
+        RtlZeroMemory(&nodeIn, sizeof(nodeIn));
+        nodeIn.block[0] = l->block[0]; nodeIn.block[1] = l->block[1]; nodeIn.block[2] = l->block[2];
+        nodeIn.grid[0] = l->grid[0]; nodeIn.grid[1] = l->grid[1]; nodeIn.grid[2] = l->grid[2];
+        nodeIn.shared_bytes = l->shared_bytes;
+        nodeIn.regs_packed = l->regs;
+        nodeIn.lmem_bytes = l->lmem_bytes;
+        nodeIn.boot0 = Hw->Boot0;
+        nodeIn.cb0_va = vaCb;
+        nodeIn.cb0_size = cbSz;
+        nodeIn.node_idx = s;
+        nodeIn.code_va = sCodeVa;
+        nodeIn.code_bytes = m->CodeBytes;
+        nodeIn.is_dag = isDag ? 1U : 0U;
+        nodeIn.first_rep2 = Items[0].rep[2];
+        nodeIn.rep3 = l->rep[3];
+        nodeIn.base_va = baseVa;
+        nodeIn.dag_sem_base = dagSemBase;
+        nodeIn.wave_idx = waveIdx;
+        nodeIn.cb2_va = m->Cb2Va;
+        nodeIn.cb2_bytes = m->Cb2Bytes;
+        nodeIn.cb3_va = m->Cb3Va;
+        nodeIn.cb3_bytes = m->Cb3Bytes;
+        nodeIn.fallback_cb3_va = GCL_CB3_EXT_VA;
+        nodeIn.fallback_cb3_bytes = Hw->Cb3Bytes;
+        nodeIn.cb4_va = m->Cb4Va;
+        nodeIn.cb4_bytes = m->Cb4Bytes;
+        nodeIn.fallback_cb4_va = GCL_CB4_EXT_VA;
+        nodeIn.fallback_cb4_bytes = Hw->Cb4Bytes;
+        if (!gcl_rs_graph_build_node_spec(&nodeIn, nodeQmdOff, Count, &spec)) {
+            status = STATUS_INVALID_PARAMETER;
+            goto out;
         }
         gcl_rs_qmd_build_node(qmd, 64U, &spec);
         if (isDag && (l->rep[3] & GCL6_DAG_FLAG_WAVE_JOIN)) waveIdx++;
@@ -5287,21 +5294,19 @@ NTSTATUS GclHwGraphUpdate(
         }
     }
 
-    nodeCbOff = (ULONG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)Count * 3U * sizeof(ULONG), 'g6GU');
+    nodeCbOff = (ULONG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)Count * 4U * sizeof(ULONG), 'g6GU');
     if (!nodeCbOff) return STATUS_INSUFFICIENT_RESOURCES;
     nodeCbSize = nodeCbOff + Count;
     nodeQmdOff = nodeCbSize + Count;
-
-    for (s = 0; s < Count; s++) {
-        ULONG pbytes = Items[s].param_bytes;
-        if (pbytes > sizeof(Items[s].params)) { status = STATUS_INVALID_PARAMETER; goto out; }
-        ULONG cbSz = (0x160U + pbytes + 255U) & ~255U;
-        if (cbSz > ((0x160U + 4096U + 255U) & ~255U)) { status = STATUS_INVALID_PARAMETER; goto out; }
-        nodeCbOff[s] = totalBytes;
-        nodeCbSize[s] = cbSz;
-        totalBytes += cbSz;
-        nodeQmdOff[s] = totalBytes;
-        totalBytes += 256U;
+    {
+        ULONG *paramBytesArr = nodeQmdOff + Count;
+        for (s = 0; s < Count; s++) {
+            paramBytesArr[s] = Items[s].param_bytes;
+        }
+        if (!gcl_rs_graph_layout_nodes(paramBytesArr, Count, nodeCbOff, nodeCbSize, nodeQmdOff, &totalBytes)) {
+            status = STATUS_INVALID_PARAMETER;
+            goto out;
+        }
     }
 
     if (totalBytes <= g->ArenaBytes) {
@@ -5313,7 +5318,6 @@ NTSTATUS GclHwGraphUpdate(
 
     baseVa = GCL_GRAPH_ARENA_VA_BASE + (ULONGLONG)curOff;
     ULONG waveIdx = 0U;
-    u64 prevCb2Va = 0ULL, prevCb3Va = 0ULL, prevCb4Va = 0ULL;
     for (s = 0; s < Count; s++) {
         const GCL6_LAUNCH_EX *l = &Items[s];
         const GCL_BATCH_META *m = &Metas[s];
@@ -5322,6 +5326,7 @@ NTSTATUS GclHwGraphUpdate(
         u32 *cb, *qmd;
         u64 vaCb = baseVa + (ULONGLONG)nodeCbOff[s];
         u64 sCodeVa = m->CodeVa;
+        GCL_RS_GRAPH_NODE_INPUT nodeIn;
         GCL_RS_QMD_SPEC spec;
         if (!sCodeVa) { status = STATUS_INVALID_PARAMETER; goto out; }
         if (chunkUsed + need > GCL_CODE_ARENA_CHUNK_BYTES) {
@@ -5341,59 +5346,37 @@ NTSTATUS GclHwGraphUpdate(
 
         qmd = (u32 *)(stage + chunkUsed);
         chunkUsed += 256U;
-        RtlZeroMemory(&spec, sizeof(spec));
-        spec.block[0] = l->block[0]; spec.block[1] = l->block[1]; spec.block[2] = l->block[2];
-        spec.grid[0] = l->grid[0]; spec.grid[1] = l->grid[1]; spec.grid[2] = l->grid[2];
-        spec.shared_bytes = l->shared_bytes;
-        spec.regs_packed = l->regs;
-        spec.lmem_bytes = l->lmem_bytes;
-        spec.boot0 = Hw->Boot0;
-        spec.cb0_va = vaCb;
-        spec.cb0_size = cbSz;
-        spec.qmd5 = (s == 0U && (Items[0].rep[2] & 1ULL) == 0ULL) ? (0x38U << 26) : (0x08U << 26);
-        spec.code_va = sCodeVa;
-        spec.code_bytes = m->CodeBytes;
-        spec.is_last_batch = (s + 1U == Count) ? 1U : 0U;
-        if (g->IsDag) {
-            ULONG nextIdx = (ULONG)(l->rep[3] & GCL6_DAG_NEXT_MASK);
-            if (nextIdx < Count && nextIdx != s) {
-                spec.next_qmd_va = baseVa + (ULONGLONG)nodeQmdOff[nextIdx];
-                spec.dep_action = 1U;
-            }
-            if ((s + 1U < Count) && ((l->rep[3] & GCL6_DAG_FLAG_TAIL_SEM) != 0ULL)) {
-                ULONG semSlot = (ULONG)((l->rep[3] >> GCL6_DAG_SEM_SHIFT) & GCL6_DAG_SEM_MASK);
-                spec.sem_va = g->DagSemVa + (u64)(semSlot & 15U) * 16ULL;
-                spec.sem_val = (waveIdx >> 1) + 1U;
-            }
-        } else if (s + 1U < Count) {
-            spec.next_qmd_va = baseVa + (ULONGLONG)nodeQmdOff[s + 1U];
-            spec.dep_action = 1U;
-        }
-        if (m->Cb2Va && m->Cb2Bytes > 0U && m->Cb2Bytes <= GCL_CB2_MAX_BYTES) {
-            spec.cb2_va = m->Cb2Va;
-            spec.cb2_bytes = m->Cb2Bytes;
-            spec.cb2_inv = 1U;
-            prevCb2Va = m->Cb2Va;
-        }
-        {
-            u64 vaCb3 = (m->Cb3Va && m->Cb3Bytes) ? m->Cb3Va : GCL_CB3_EXT_VA;
-            u32 lenCb3 = (m->Cb3Va && m->Cb3Bytes) ? m->Cb3Bytes : Hw->Cb3Bytes;
-            if (lenCb3 > 0U && lenCb3 <= GCL_CB3_MAX_BYTES) {
-                spec.cb3_va = vaCb3;
-                spec.cb3_bytes = lenCb3;
-                spec.cb3_inv = 1U;
-                prevCb3Va = vaCb3;
-            }
-        }
-        {
-            u64 vaCb4 = (m->Cb4Va && m->Cb4Bytes) ? m->Cb4Va : GCL_CB4_EXT_VA;
-            u32 lenCb4 = (m->Cb4Va && m->Cb4Bytes) ? m->Cb4Bytes : Hw->Cb4Bytes;
-            if (lenCb4 > 0U && lenCb4 <= GCL_CB4_MAX_BYTES) {
-                spec.cb4_va = vaCb4;
-                spec.cb4_bytes = lenCb4;
-                spec.cb4_inv = 1U;
-                prevCb4Va = vaCb4;
-            }
+        RtlZeroMemory(&nodeIn, sizeof(nodeIn));
+        nodeIn.block[0] = l->block[0]; nodeIn.block[1] = l->block[1]; nodeIn.block[2] = l->block[2];
+        nodeIn.grid[0] = l->grid[0]; nodeIn.grid[1] = l->grid[1]; nodeIn.grid[2] = l->grid[2];
+        nodeIn.shared_bytes = l->shared_bytes;
+        nodeIn.regs_packed = l->regs;
+        nodeIn.lmem_bytes = l->lmem_bytes;
+        nodeIn.boot0 = Hw->Boot0;
+        nodeIn.cb0_va = vaCb;
+        nodeIn.cb0_size = cbSz;
+        nodeIn.node_idx = s;
+        nodeIn.code_va = sCodeVa;
+        nodeIn.code_bytes = m->CodeBytes;
+        nodeIn.is_dag = g->IsDag ? 1U : 0U;
+        nodeIn.first_rep2 = Items[0].rep[2];
+        nodeIn.rep3 = l->rep[3];
+        nodeIn.base_va = baseVa;
+        nodeIn.dag_sem_base = g->DagSemVa;
+        nodeIn.wave_idx = waveIdx;
+        nodeIn.cb2_va = m->Cb2Va;
+        nodeIn.cb2_bytes = m->Cb2Bytes;
+        nodeIn.cb3_va = m->Cb3Va;
+        nodeIn.cb3_bytes = m->Cb3Bytes;
+        nodeIn.fallback_cb3_va = GCL_CB3_EXT_VA;
+        nodeIn.fallback_cb3_bytes = Hw->Cb3Bytes;
+        nodeIn.cb4_va = m->Cb4Va;
+        nodeIn.cb4_bytes = m->Cb4Bytes;
+        nodeIn.fallback_cb4_va = GCL_CB4_EXT_VA;
+        nodeIn.fallback_cb4_bytes = Hw->Cb4Bytes;
+        if (!gcl_rs_graph_build_node_spec(&nodeIn, nodeQmdOff, Count, &spec)) {
+            status = STATUS_INVALID_PARAMETER;
+            goto out;
         }
         gcl_rs_qmd_build_node(qmd, 64U, &spec);
         if (g->IsDag && (l->rep[3] & GCL6_DAG_FLAG_WAVE_JOIN)) waveIdx++;

@@ -13,6 +13,10 @@ use crate::qmd_v3::{
 const SUBCH_HOST: u32 = 0;
 const SUBCH_COMPUTE: u32 = 1;
 const GCL_CB_MAX_BYTES: u32 = 65_536;
+pub const GCL_CB0_HDR_BYTES: u32 = 0x160;
+pub const GCL_MAX_PARAM_BYTES: u32 = 4096;
+pub const GCL_MAX_CB0_BYTES: u32 = (GCL_CB0_HDR_BYTES + GCL_MAX_PARAM_BYTES + 255) & !255;
+pub const GCL_QMD_STRIDE_BYTES: u32 = 256;
 
 pub const DAG_NEXT_MASK: u64 = 0xFFFF;
 pub const DAG_SEM_SHIFT: u32 = 16;
@@ -121,6 +125,200 @@ pub struct QmdNodeSpec {
 const _: () = {
     assert!(core::mem::size_of::<QmdNodeSpec>() == 160);
 };
+
+/// Input parameters for assembling one graph node's `QmdNodeSpec`
+/// (unified across `GclHwGraphBuild` and `GclHwGraphUpdate`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GclGraphNodeInput {
+    pub block: [u32; 3],
+    pub grid: [u32; 3],
+    pub shared_bytes: u32,
+    pub regs_packed: u32,
+    pub lmem_bytes: u32,
+    pub boot0: u32,
+    pub cb0_va: u64,
+    pub cb0_size: u32,
+    pub node_idx: u32,
+    pub code_va: u64,
+    pub code_bytes: u32,
+    pub is_dag: u32,
+    pub first_rep2: u64,
+    pub rep3: u64,
+    pub base_va: u64,
+    pub dag_sem_base: u64,
+    pub wave_idx: u32,
+    pub cb2_bytes: u32,
+    pub cb2_va: u64,
+    pub cb3_va: u64,
+    pub cb3_bytes: u32,
+    pub fallback_cb3_bytes: u32,
+    pub fallback_cb3_va: u64,
+    pub cb4_va: u64,
+    pub cb4_bytes: u32,
+    pub fallback_cb4_bytes: u32,
+    pub fallback_cb4_va: u64,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<GclGraphNodeInput>() == 168);
+};
+
+/// Computes 256-byte-aligned CB0 and QMD offsets for each node in a graph.
+///
+/// Returns `Some(total_bytes)` on success, or `None` on empty input,
+/// insufficient output slices, `param_bytes > 4096`, or `u32` overflow.
+pub fn layout_graph_nodes(
+    param_bytes: &[u32],
+    out_cb_off: &mut [u32],
+    out_cb_size: &mut [u32],
+    out_qmd_off: &mut [u32],
+) -> Option<u32> {
+    let count = param_bytes.len();
+    if count == 0
+        || out_cb_off.len() < count
+        || out_cb_size.len() < count
+        || out_qmd_off.len() < count
+    {
+        return None;
+    }
+    let mut total_bytes = 0u32;
+    let mut s = 0usize;
+    while s < count {
+        let pbytes = get_u32(param_bytes, s);
+        if pbytes > GCL_MAX_PARAM_BYTES {
+            return None;
+        }
+        let cb_sz = (GCL_CB0_HDR_BYTES + pbytes + 255) & !255;
+        if cb_sz > GCL_MAX_CB0_BYTES {
+            return None;
+        }
+        set_u32(out_cb_off, s, total_bytes);
+        set_u32(out_cb_size, s, cb_sz);
+        let qmd_off = total_bytes.checked_add(cb_sz)?;
+        set_u32(out_qmd_off, s, qmd_off);
+        total_bytes = qmd_off.checked_add(GCL_QMD_STRIDE_BYTES)?;
+        s += 1;
+    }
+    Some(total_bytes)
+}
+
+/// Assembles a complete `QmdNodeSpec` for one graph node (linear or DAG).
+pub fn build_graph_node_spec(
+    input: &GclGraphNodeInput,
+    node_qmd_off: &[u32],
+) -> Option<QmdNodeSpec> {
+    let count = node_qmd_off.len();
+    let s = input.node_idx as usize;
+    if count == 0 || s >= count || input.code_va == 0 {
+        return None;
+    }
+    let is_dag = input.is_dag != 0;
+    let is_last = s.saturating_add(1) == count;
+    let qmd5 = if s == 0 && (input.first_rep2 & 1) == 0 {
+        0x38u32 << 26
+    } else {
+        0x08u32 << 26
+    };
+    let dep_cnt = if is_dag {
+        ((input.rep3 >> DAG_DEP_CNT_SHIFT) & DAG_DEP_CNT_MASK) as u32
+    } else {
+        0
+    };
+
+    let mut next_qmd_va = 0u64;
+    let mut dep_action = 0u32;
+    let mut sem_va = 0u64;
+    let mut sem_val = 0u32;
+
+    if is_dag {
+        let next_idx = (input.rep3 & DAG_NEXT_MASK) as usize;
+        if next_idx < count && next_idx != s {
+            next_qmd_va = input
+                .base_va
+                .wrapping_add(get_u32(node_qmd_off, next_idx) as u64);
+            dep_action = if (input.rep3 & DAG_FLAG_DEP_DECR) != 0 {
+                4
+            } else {
+                1
+            };
+        }
+        if !is_last && (input.rep3 & DAG_FLAG_TAIL_SEM) != 0 {
+            let sem_slot = ((input.rep3 >> DAG_SEM_SHIFT) & DAG_SEM_MASK) as u32;
+            sem_va = input
+                .dag_sem_base
+                .wrapping_add(((sem_slot & 15) as u64).wrapping_mul(16));
+            sem_val = (input.wave_idx >> 1).wrapping_add(1);
+        }
+    } else if !is_last {
+        next_qmd_va = input
+            .base_va
+            .wrapping_add(get_u32(node_qmd_off, s.saturating_add(1)) as u64);
+        dep_action = 1;
+    }
+
+    let (cb2_va, cb2_bytes, cb2_inv) =
+        if input.cb2_va != 0 && input.cb2_bytes > 0 && input.cb2_bytes <= GCL_CB_MAX_BYTES {
+            (input.cb2_va, input.cb2_bytes, 1u32)
+        } else {
+            (0u64, 0u32, 0u32)
+        };
+
+    let (raw_cb3_va, raw_cb3_bytes) = if input.cb3_va != 0 && input.cb3_bytes != 0 {
+        (input.cb3_va, input.cb3_bytes)
+    } else {
+        (input.fallback_cb3_va, input.fallback_cb3_bytes)
+    };
+    let (cb3_va, cb3_bytes, cb3_inv) =
+        if raw_cb3_va != 0 && raw_cb3_bytes > 0 && raw_cb3_bytes <= GCL_CB_MAX_BYTES {
+            (raw_cb3_va, raw_cb3_bytes, 1u32)
+        } else {
+            (0u64, 0u32, 0u32)
+        };
+
+    let (raw_cb4_va, raw_cb4_bytes) = if input.cb4_va != 0 && input.cb4_bytes != 0 {
+        (input.cb4_va, input.cb4_bytes)
+    } else {
+        (input.fallback_cb4_va, input.fallback_cb4_bytes)
+    };
+    let (cb4_va, cb4_bytes, cb4_inv) =
+        if raw_cb4_va != 0 && raw_cb4_bytes > 0 && raw_cb4_bytes <= GCL_CB_MAX_BYTES {
+            (raw_cb4_va, raw_cb4_bytes, 1u32)
+        } else {
+            (0u64, 0u32, 0u32)
+        };
+
+    Some(QmdNodeSpec {
+        block: input.block,
+        grid: input.grid,
+        shared_bytes: input.shared_bytes,
+        regs_packed: input.regs_packed,
+        lmem_bytes: input.lmem_bytes,
+        boot0: input.boot0,
+        cb0_va: input.cb0_va,
+        cb0_size: input.cb0_size,
+        qmd5,
+        code_va: input.code_va,
+        code_bytes: input.code_bytes,
+        is_last_batch: u32::from(is_last),
+        dep_cnt,
+        dep_action,
+        next_qmd_va,
+        sem_va,
+        sem_val,
+        sem_release_wfi: 0,
+        cb2_va,
+        cb2_bytes,
+        cb2_inv,
+        cb3_va,
+        cb3_bytes,
+        cb3_inv,
+        cb4_va,
+        cb4_bytes,
+        cb4_inv,
+        pad: 0,
+    })
+}
 
 /// Zeroes the entire `cb` slice and writes the standard CUDA CB0 header (`cb[0..17]`).
 pub fn fill_cb0_header(cb: &mut [u32], block: [u32; 3], grid: [u32; 3], va_cb: u64) -> bool {
@@ -771,6 +969,75 @@ pub fn graph_bitmap_free(
 // --- C ABI wrappers ---
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_rs_graph_layout_nodes(
+    param_bytes: *const u32,
+    count: u32,
+    out_cb_off: *mut u32,
+    out_cb_size: *mut u32,
+    out_qmd_off: *mut u32,
+    out_total_bytes: *mut u32,
+) -> u32 {
+    if param_bytes.is_null()
+        || !param_bytes.is_aligned()
+        || count == 0
+        || out_cb_off.is_null()
+        || !out_cb_off.is_aligned()
+        || out_cb_size.is_null()
+        || !out_cb_size.is_aligned()
+        || out_qmd_off.is_null()
+        || !out_qmd_off.is_aligned()
+        || out_total_bytes.is_null()
+        || !out_total_bytes.is_aligned()
+    {
+        return 0;
+    }
+    let n = count as usize;
+    let p_s = unsafe { core::slice::from_raw_parts(param_bytes, n) };
+    let cb_off_s = unsafe { core::slice::from_raw_parts_mut(out_cb_off, n) };
+    let cb_sz_s = unsafe { core::slice::from_raw_parts_mut(out_cb_size, n) };
+    let qmd_off_s = unsafe { core::slice::from_raw_parts_mut(out_qmd_off, n) };
+    match layout_graph_nodes(p_s, cb_off_s, cb_sz_s, qmd_off_s) {
+        Some(total) => {
+            unsafe {
+                out_total_bytes.write(total);
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_rs_graph_build_node_spec(
+    input: *const GclGraphNodeInput,
+    node_qmd_off: *const u32,
+    count: u32,
+    out_spec: *mut QmdNodeSpec,
+) -> u32 {
+    if input.is_null()
+        || !input.is_aligned()
+        || node_qmd_off.is_null()
+        || !node_qmd_off.is_aligned()
+        || out_spec.is_null()
+        || !out_spec.is_aligned()
+        || count == 0
+    {
+        return 0;
+    }
+    let inp = unsafe { &*input };
+    let qmd_offs = unsafe { core::slice::from_raw_parts(node_qmd_off, count as usize) };
+    match build_graph_node_spec(inp, qmd_offs) {
+        Some(spec) => {
+            unsafe {
+                out_spec.write(spec);
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_rs_pb_emit_sem_execute(
     out: *mut u32,
     cap: u32,
@@ -1303,5 +1570,164 @@ mod tests {
         assert_eq!(pb[10], 0x0000_2000);
         assert_eq!(pb[12], 0x3);
         assert_eq!(pb[13], 0x0000_4000);
+    }
+
+    #[test]
+    fn graph_layout_nodes_linear_and_bounds() {
+        let params = [0u32, 32, 4096];
+        let mut cb_off = [0u32; 3];
+        let mut cb_sz = [0u32; 3];
+        let mut qmd_off = [0u32; 3];
+        let total = layout_graph_nodes(&params, &mut cb_off, &mut cb_sz, &mut qmd_off).unwrap();
+        // Node 0: (0x160 + 0 + 255) & !255 = 0x200 = 512; qmd @ 512, end 768
+        // Node 1: (0x160 + 32 + 255) & !255 = 0x200 = 512; cb @ 768, qmd @ 1280, end 1536
+        // Node 2: (0x160 + 4096 + 255) & !255 = 0x1200 = 4608; cb @ 1536, qmd @ 6144, end 6400
+        assert_eq!(cb_sz, [512, 512, 4608]);
+        assert_eq!(cb_off, [0, 768, 1536]);
+        assert_eq!(qmd_off, [512, 1280, 6144]);
+        assert_eq!(total, 6400);
+
+        // Reject param_bytes > 4096
+        let bad = [16u32, 4097];
+        let mut b_cb_off = [0u32; 2];
+        let mut b_cb_sz = [0u32; 2];
+        let mut b_qmd_off = [0u32; 2];
+        assert!(layout_graph_nodes(&bad, &mut b_cb_off, &mut b_cb_sz, &mut b_qmd_off).is_none());
+
+        // C ABI wrapper: null and >4096 return 0, valid returns 1
+        let mut abi_total = 0u32;
+        unsafe {
+            assert_eq!(
+                gcl_rs_graph_layout_nodes(
+                    core::ptr::null(),
+                    2,
+                    b_cb_off.as_mut_ptr(),
+                    b_cb_sz.as_mut_ptr(),
+                    b_qmd_off.as_mut_ptr(),
+                    &mut abi_total
+                ),
+                0
+            );
+            assert_eq!(
+                gcl_rs_graph_layout_nodes(
+                    bad.as_ptr(),
+                    2,
+                    b_cb_off.as_mut_ptr(),
+                    b_cb_sz.as_mut_ptr(),
+                    b_qmd_off.as_mut_ptr(),
+                    &mut abi_total
+                ),
+                0
+            );
+            assert_eq!(
+                gcl_rs_graph_layout_nodes(
+                    params.as_ptr(),
+                    3,
+                    cb_off.as_mut_ptr(),
+                    cb_sz.as_mut_ptr(),
+                    qmd_off.as_mut_ptr(),
+                    &mut abi_total
+                ),
+                1
+            );
+            assert_eq!(abi_total, 6400);
+        }
+    }
+
+    #[test]
+    fn graph_build_node_spec_dag_dep_decr_and_cb_fallback() {
+        let qmd_offs = [0x200u32, 0x500u32, 0x800u32];
+        let base_va = 0xBF82_8000_00u64;
+        let dag_sem_base = 0xBF82_8010_00u64;
+
+        // DAG node 0: dep_cnt=3, next=2 with DAG_FLAG_DEP_DECR -> dep_action=4,
+        // tail_sem slot=5 with wave_idx=4 -> sem_val=(4>>1)+1=3,
+        // CB3/CB4 unset -> fallback to fallback_cb3/fallback_cb4.
+        let inp_dag = GclGraphNodeInput {
+            block: [128, 1, 1],
+            grid: [16, 1, 1],
+            shared_bytes: 1024,
+            regs_packed: 32,
+            lmem_bytes: 64,
+            boot0: BOOT0_GA102,
+            cb0_va: base_va,
+            cb0_size: 0x200,
+            node_idx: 0,
+            code_va: 0xBF80_6000_00,
+            code_bytes: 512,
+            is_dag: 1,
+            first_rep2: 0,
+            rep3: DAG_FLAG_DEP_DECR
+                | DAG_FLAG_TAIL_SEM
+                | (3u64 << DAG_DEP_CNT_SHIFT)
+                | (5u64 << DAG_SEM_SHIFT)
+                | 2u64,
+            base_va,
+            dag_sem_base,
+            wave_idx: 4,
+            cb2_va: 0xBF80_4000_00,
+            cb2_bytes: 64,
+            cb3_va: 0,
+            cb3_bytes: 0,
+            fallback_cb3_va: 0xBF80_4100_00,
+            fallback_cb3_bytes: 128,
+            cb4_va: 0xBF80_4200_00,
+            cb4_bytes: 0, // zero bytes -> falls back to fallback_cb4
+            fallback_cb4_va: 0xBF80_4300_00,
+            fallback_cb4_bytes: 256,
+        };
+
+        let spec = build_graph_node_spec(&inp_dag, &qmd_offs).unwrap();
+        assert_eq!(spec.qmd5, 0x38 << 26);
+        assert_eq!(spec.is_last_batch, 0);
+        assert_eq!(spec.dep_cnt, 3);
+        assert_eq!(spec.dep_action, 4);
+        assert_eq!(spec.next_qmd_va, base_va + 0x800);
+        assert_eq!(spec.sem_va, dag_sem_base + 5 * 16);
+        assert_eq!(spec.sem_val, 3);
+        assert_eq!(spec.cb2_va, 0xBF80_4000_00);
+        assert_eq!(spec.cb2_bytes, 64);
+        assert_eq!(spec.cb2_inv, 1);
+        assert_eq!(spec.cb3_va, 0xBF80_4100_00);
+        assert_eq!(spec.cb3_bytes, 128);
+        assert_eq!(spec.cb3_inv, 1);
+        assert_eq!(spec.cb4_va, 0xBF80_4300_00);
+        assert_eq!(spec.cb4_bytes, 256);
+        assert_eq!(spec.cb4_inv, 1);
+
+        // DAG node without DAG_FLAG_DEP_DECR -> dep_action=1, explicit CB3/CB4 override fallback
+        let mut inp_dag_launch = inp_dag;
+        inp_dag_launch.node_idx = 1;
+        inp_dag_launch.rep3 = 2u64; // next=2, no DEP_DECR, dep_cnt=0
+        inp_dag_launch.cb3_va = 0xBF80_4400_00;
+        inp_dag_launch.cb3_bytes = 32;
+        inp_dag_launch.cb4_va = 0xBF80_4500_00;
+        inp_dag_launch.cb4_bytes = 48;
+        let spec_launch = build_graph_node_spec(&inp_dag_launch, &qmd_offs).unwrap();
+        assert_eq!(spec_launch.qmd5, 0x08 << 26);
+        assert_eq!(spec_launch.dep_cnt, 0);
+        assert_eq!(spec_launch.dep_action, 1);
+        assert_eq!(spec_launch.next_qmd_va, base_va + 0x800);
+        assert_eq!(spec_launch.cb3_va, 0xBF80_4400_00);
+        assert_eq!(spec_launch.cb3_bytes, 32);
+        assert_eq!(spec_launch.cb4_va, 0xBF80_4500_00);
+        assert_eq!(spec_launch.cb4_bytes, 48);
+
+        // Linear non-last node & last node
+        let mut inp_lin = inp_dag;
+        inp_lin.is_dag = 0;
+        inp_lin.first_rep2 = 1; // bit 0 set -> qmd5 = 0x08 << 26 even at s=0
+        let spec_lin0 = build_graph_node_spec(&inp_lin, &qmd_offs).unwrap();
+        assert_eq!(spec_lin0.qmd5, 0x08 << 26);
+        assert_eq!(spec_lin0.dep_cnt, 0);
+        assert_eq!(spec_lin0.dep_action, 1);
+        assert_eq!(spec_lin0.next_qmd_va, base_va + 0x500);
+        assert_eq!(spec_lin0.sem_va, 0);
+
+        inp_lin.node_idx = 2;
+        let spec_lin_last = build_graph_node_spec(&inp_lin, &qmd_offs).unwrap();
+        assert_eq!(spec_lin_last.is_last_batch, 1);
+        assert_eq!(spec_lin_last.dep_action, 0);
+        assert_eq!(spec_lin_last.next_qmd_va, 0);
     }
 }

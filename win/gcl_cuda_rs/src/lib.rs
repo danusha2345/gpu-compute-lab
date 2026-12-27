@@ -1,8 +1,9 @@
-#![cfg_attr(not(any(test, feature = "std")), no_std)]
+﻿#![cfg_attr(not(any(test, feature = "std")), no_std)]
 
 pub mod cond_graph;
 pub mod dev_arch;
 pub mod elf_info;
+pub mod export_tbl;
 pub mod fatbin;
 pub mod ffi;
 pub mod buf_index;
@@ -16,6 +17,7 @@ pub mod qmd_v3;
 pub mod tex_desc;
 pub mod ring_sched;
 pub mod um_qmd;
+pub mod vmm_pool;
 pub mod xfer_plan;
 
 #[cfg(not(any(test, feature = "std")))]
@@ -424,6 +426,45 @@ mod tests {
         assert_eq!(
             gcl_cuda_rs_graph_plan_replay_run(&gmeta, 1, 0, 1, 64, 0, &mut rplan),
             1
+        );
+    
+        // Stage 4 & Stage 5 FFI safety checks (dev_arch, export_tbl, vmm_pool)
+        assert_eq!(gcl_cuda_rs_mem_info_headroom(0), 0);
+        assert_eq!(gcl_cuda_rs_mem_info_headroom(24 * 1024 * 1024 * 1024), 512 * 1024 * 1024);
+        assert_eq!(gcl_cuda_rs_copy_sass_supported(0x1720_00A1), 1);
+        assert_eq!(gcl_cuda_rs_copy_sass_supported(0x1900_00A1), 0);
+        assert_eq!(gcl_cuda_rs_code_arena_chunks(24 * 1024 * 1024 * 1024), 64);
+        assert_eq!(gcl_cuda_rs_code_arena_chunks(4 * 1024 * 1024 * 1024), 32);
+        assert_eq!(gcl_cuda_rs_code_arena_chunks(2 * 1024 * 1024 * 1024), 16);
+
+        assert_eq!(
+            gcl_cuda_rs_export_table_lookup(ptr::null()),
+            super::export_tbl::ET_ID_UNKNOWN
+        );
+        assert_eq!(
+            gcl_cuda_rs_export_table_lookup(super::export_tbl::UUID_6E16.as_ptr()),
+            super::export_tbl::ET_ID_6E16
+        );
+        assert_eq!(gcl_cuda_rs_cb_align(0), 0);
+        assert_eq!(gcl_cuda_rs_cb_align(300), 512);
+
+        assert_eq!(gcl_cuda_rs_vmm_granularity(0), super::vmm_pool::VMM_GRANULARITY);
+        assert_eq!(gcl_cuda_rs_vmm_granularity(99), 0);
+        assert_eq!(
+            gcl_cuda_rs_vmm_validate_reserve(super::vmm_pool::VMM_GRANULARITY, 0, 0, 0),
+            super::vmm_pool::CUDA_SUCCESS
+        );
+        assert_eq!(
+            gcl_cuda_rs_vmm_validate_reserve(0, 0, 0, 0),
+            super::vmm_pool::CUDA_ERROR_INVALID_VALUE
+        );
+        assert_eq!(
+            gcl_cuda_rs_vmm_validate_map(0, super::vmm_pool::VMM_GRANULARITY, 0, super::vmm_pool::VMM_GRANULARITY, 0x80_0000_0000, super::vmm_pool::VMM_GRANULARITY),
+            super::vmm_pool::CUDA_ERROR_INVALID_VALUE
+        );
+        assert_eq!(
+            gcl_cuda_rs_vmm_validate_unmap(0, super::vmm_pool::VMM_GRANULARITY, 0x80_0000_0000, super::vmm_pool::VMM_GRANULARITY),
+            super::vmm_pool::CUDA_ERROR_INVALID_VALUE
         );
     }
 }

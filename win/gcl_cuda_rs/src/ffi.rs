@@ -1,4 +1,4 @@
-//! Thin `extern "C"` FFI surface linked from `gcl_cuda_rs.lib` into `nvcuda.dll`.
+﻿//! Thin `extern "C"` FFI surface linked from `gcl_cuda_rs.lib` into `nvcuda.dll`.
 
 use core::mem::size_of;
 use core::slice;
@@ -1718,6 +1718,80 @@ pub extern "C" fn gcl_cuda_rs_graph_plan_replay_run(
         *out = res;
     }
     1
+}
+
+// --- dev_arch Stage 4 FFI ---
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mem_info_headroom(total_vram_bytes: u64) -> u64 {
+    crate::dev_arch::calc_mem_info_headroom(total_vram_bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_copy_sass_supported(boot0: u32) -> i32 {
+    i32::from(crate::dev_arch::copy_sass_supported_for_boot0(boot0))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_code_arena_chunks(total_vram_bytes: u64) -> u32 {
+    crate::dev_arch::calc_code_arena_chunks(total_vram_bytes)
+}
+
+// --- export_tbl Stage 5 FFI ---
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_export_table_lookup(uuid: *const u8) -> u32 {
+    let Some(bytes) = (unsafe { slice_from_raw(uuid, 16) }) else {
+        return crate::export_tbl::ET_ID_UNKNOWN;
+    };
+    let Ok(arr): Result<&[u8; 16], _> = bytes.try_into() else {
+        return crate::export_tbl::ET_ID_UNKNOWN;
+    };
+    crate::export_tbl::lookup_export_table_id(arr)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_cb_align(raw_size: u32) -> u32 {
+    crate::export_tbl::plan_cb_align(raw_size)
+}
+
+// --- vmm_pool Stage 5 FFI ---
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_vmm_granularity(option: u32) -> u64 {
+    crate::vmm_pool::vmm_granularity_bytes(option)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_vmm_validate_reserve(
+    size: u64,
+    alignment: u64,
+    addr: u64,
+    flags: u64,
+) -> i32 {
+    crate::vmm_pool::validate_vmm_reserve(size, alignment, addr, flags)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_vmm_validate_map(
+    ptr: u64,
+    size: u64,
+    offset: u64,
+    handle_size: u64,
+    res_base: u64,
+    res_size: u64,
+) -> i32 {
+    crate::vmm_pool::validate_vmm_map(ptr, size, offset, handle_size, res_base, res_size)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_vmm_validate_unmap(
+    ptr: u64,
+    size: u64,
+    res_base: u64,
+    res_size: u64,
+) -> i32 {
+    crate::vmm_pool::validate_vmm_unmap(ptr, size, res_base, res_size)
 }
 #[cfg(test)]
 mod tests {

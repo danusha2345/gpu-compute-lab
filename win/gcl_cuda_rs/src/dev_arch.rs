@@ -1,7 +1,7 @@
-//! Pure `no_std` GPU architecture classification, PCI device lookup, and CUDA
+﻿//! Pure `no_std` GPU architecture classification, PCI device lookup, and CUDA
 //! `cuDeviceGetAttribute` / `cuDeviceGetPCIBusId` helpers.
 //!
-//! Mirrors `win/gcl_kmdf/gcl_nvcuda.c` lines 1644–1700 and 1773–1853,
+//! Mirrors `win/gcl_kmdf/gcl_nvcuda.c` lines 1644вЂ“1700 and 1773вЂ“1853,
 //! extended with Blackwell datacenter (`0x1A0..=0x1AF`, `sm_100`) and full
 //! Ada Lovelace (`0x190..=0x19F`) coverage.
 
@@ -330,6 +330,38 @@ pub const fn calc_max_active_blocks_per_sm(
     res as i32
 }
 
+/// Adaptive headroom for `cuMemGetInfo_v2`: `0` when `total_vram_bytes == 0`,
+/// otherwise `(total_vram_bytes / 16).min(512 MiB)` rounded down to a 4 KiB boundary.
+pub const fn calc_mem_info_headroom(total_vram_bytes: u64) -> u64 {
+    if total_vram_bytes == 0 {
+        return 0;
+    }
+    let sixteenth = total_vram_bytes / 16;
+    let cap: u64 = 512 * 1024 * 1024;
+    let bounded = if sixteenth < cap { sixteenth } else { cap };
+    bounded & !4095
+}
+
+/// Returns `true` ONLY for Ampere `sm_86` (`cc_major == 8 && cc_minor == 6`);
+/// returns `false` for Turing, Ampere-sm80, Ada, Hopper, and Blackwell so non-sm_86
+/// GPUs cleanly fall back to CE2 DMA.
+pub const fn copy_sass_supported_for_boot0(boot0: u32) -> bool {
+    let prof = arch_profile_for_boot0(boot0);
+    prof.cc_major == 8 && prof.cc_minor == 6
+}
+
+/// Code-arena chunk count scaled by total GPU VRAM:
+/// `64` (>= 12 GiB), `32` (>= 4 GiB), `16` (< 4 GiB).
+pub const fn calc_code_arena_chunks(total_vram_bytes: u64) -> u32 {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if total_vram_bytes >= 12 * GIB {
+        64
+    } else if total_vram_bytes >= 4 * GIB {
+        32
+    } else {
+        16
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,5 +438,63 @@ mod tests {
         // 512 threads = 16 warps -> 4 warps/sub-partition: 4 * 32 * 120 = 15,360 <= 16,384 => 1 block!
         assert_eq!(calc_max_active_blocks_per_sm(1536, 16, 102_400, 118, 0, 544, 0), 0);
         assert_eq!(calc_max_active_blocks_per_sm(1536, 16, 102_400, 118, 0, 512, 0), 1);
+    }
+
+    #[test]
+    fn vram_headroom_and_code_arena_chunks_scale_universally() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+
+        assert_eq!(calc_mem_info_headroom(0), 0);
+        assert_eq!(calc_mem_info_headroom(4 * GIB), 256 * MIB);
+        assert_eq!(calc_mem_info_headroom(6 * GIB), 384 * MIB);
+        assert_eq!(calc_mem_info_headroom(8 * GIB), 512 * MIB);
+        assert_eq!(calc_mem_info_headroom(12 * GIB), 512 * MIB);
+        assert_eq!(calc_mem_info_headroom(24 * GIB), 512 * MIB);
+        assert_eq!(calc_mem_info_headroom(48 * GIB), 512 * MIB);
+        assert_eq!(calc_mem_info_headroom(80 * GIB), 512 * MIB);
+        // 4 KiB rounding on non-aligned VRAM sizes
+        assert_eq!(calc_mem_info_headroom(65_536 + 15) & 4095, 0);
+
+        assert_eq!(calc_code_arena_chunks(0), 16);
+        assert_eq!(calc_code_arena_chunks(2 * GIB), 16);
+        assert_eq!(calc_code_arena_chunks(4 * GIB), 32);
+        assert_eq!(calc_code_arena_chunks(6 * GIB), 32);
+        assert_eq!(calc_code_arena_chunks(8 * GIB), 32);
+        assert_eq!(calc_code_arena_chunks(12 * GIB), 64);
+        assert_eq!(calc_code_arena_chunks(24 * GIB), 64);
+        assert_eq!(calc_code_arena_chunks(48 * GIB), 64);
+        assert_eq!(calc_code_arena_chunks(80 * GIB), 64);
+    }
+
+    #[test]
+    fn copy_sass_supported_only_on_ampere_sm86() {
+        // Turing sm_75 -> false
+        assert!(!copy_sass_supported_for_boot0(0x1640_00A1));
+        // Ampere A100 sm_80 -> false
+        assert!(!copy_sass_supported_for_boot0(0x1700_00A1));
+        // Ampere GA102/GA104 sm_86 -> true
+        assert!(copy_sass_supported_for_boot0(0x1720_00A1));
+        assert!(copy_sass_supported_for_boot0(0x1740_00A1));
+        // Hopper sm_90 -> false
+        assert!(!copy_sass_supported_for_boot0(0x1800_00A1));
+        // Ada sm_89 -> false
+        assert!(!copy_sass_supported_for_boot0(0x1900_00A1));
+        // Blackwell DC sm_100 -> false
+        assert!(!copy_sass_supported_for_boot0(0x1A00_00A1));
+        // Blackwell Consumer sm_120 -> false
+        assert!(!copy_sass_supported_for_boot0(0x1B20_00A1));
+    }
+
+    #[test]
+    fn headroom_and_chunks_edge_boundaries() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(calc_code_arena_chunks(4 * GIB - 1), 16);
+        assert_eq!(calc_code_arena_chunks(4 * GIB), 32);
+        assert_eq!(calc_code_arena_chunks(12 * GIB - 1), 32);
+        assert_eq!(calc_code_arena_chunks(12 * GIB), 64);
+        assert_eq!(calc_mem_info_headroom(u64::MAX), 512 * MIB);
+        assert_eq!(calc_mem_info_headroom(15), 0);
     }
 }

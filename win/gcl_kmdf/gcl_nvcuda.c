@@ -2998,6 +2998,7 @@ DLLEXPORT CUresult cuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost, s
     InterlockedAdd64(&g_qp_h2d_ticks, qp_now() - t0);
     return r;
 }
+static CUresult gcl_wait_host_source_all(const void *ptr, size_t n);
 static CUresult cuMemcpyHtoD_v2_impl(CUdeviceptr dstDevice, const void *srcHost, size_t ByteCount) {
     watch_va_xfer("H2D", (uint64_t)dstDevice, srcHost, ByteCount);
     if (!ByteCount) return CUDA_SUCCESS;
@@ -3007,6 +3008,10 @@ static CUresult cuMemcpyHtoD_v2_impl(CUdeviceptr dstDevice, const void *srcHost,
     void *real_src = (void *)srcHost;
     uint64_t uva_in = find_uva_any(srcHost, ByteCount, b->dev, &real_src);
     if (real_src != srcHost) srcHost = real_src;
+    if (g_ndevs > 0) {
+        CUresult wait_rc = gcl_wait_host_source_all(srcHost, ByteCount);
+        if (wait_rc != CUDA_SUCCESS) return wait_rc;
+    }
     ensure_um_doorbell(b->dev);
     {
         gcl_drv_dev *dc0 = &g_devs[b->dev];
@@ -4069,6 +4074,7 @@ static void gcl_note_host_write(gcl_drv_dev *dc, void *ptr, size_t n) {
  * Include subranges, and keep disjoint host transfers asynchronous. */
 static CUresult gcl_wait_host_source(int dev,const void *ptr,size_t n) {
     gcl_drv_dev *dc=&g_devs[dev];
+    if (!dc->d2h_end) return CUDA_SUCCESS;
     CRITICAL_SECTION *cs=dc->dev_cs_init ? &dc->dev_cs : (g_cs_init ? &g_um_cs : NULL);
     if (cs) EnterCriticalSection(cs);
     uintptr_t lo=(uintptr_t)ptr;
@@ -4080,6 +4086,17 @@ static CUresult gcl_wait_host_source(int dev,const void *ptr,size_t n) {
         dc->d2h_first=dc->d2h_end=0;
     if (cs) LeaveCriticalSection(cs);
     return rc;
+}
+/* Wait for any device with an in-flight async D2H write overlapping [ptr, ptr+n).
+ * Required when peer_sem defers cross-device cuStreamWaitEvent to the GPU channel
+ * while a subsequent HtoDAsync/HtoD reads host memory on the CPU or CE2 immediately. */
+static CUresult gcl_wait_host_source_all(const void *ptr, size_t n) {
+    for (int d = 0; d < g_ndevs; d++) {
+        if (!g_devs[d].d2h_end) continue;
+        CUresult rc = gcl_wait_host_source(d, ptr, n);
+        if (rc != CUDA_SUCCESS) return rc;
+    }
+    return CUDA_SUCCESS;
 }
 static CUresult cuMemcpyHtoDAsync_v2_impl(CUdeviceptr d, const void *s, size_t n, CUstream st);
 DLLEXPORT CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr d, const void *s, size_t n, CUstream st) {
@@ -4100,11 +4117,8 @@ static CUresult cuMemcpyHtoDAsync_v2_impl(CUdeviceptr d, const void *s, size_t n
         if (real_s != s) s = real_s;
     }
     if (n && g_ndevs>0) {
-        gcl_drv_buf *target=find_buf_cur_first(d,NULL);
-        if (target) {
-            CUresult wait_rc=gcl_wait_host_source(target->dev,s,n);
-            if (wait_rc!=CUDA_SUCCESS) return wait_rc;
-        }
+        CUresult wait_rc=gcl_wait_host_source_all(s,n);
+        if (wait_rc!=CUDA_SUCCESS) return wait_rc;
     }
     if (n >= 4) {
         uint64_t off = 0;
@@ -7232,10 +7246,13 @@ static gcl_uva_pin g_uva[GCL_MAX_UVA_PINS];
 static volatile LONG g_uva_hi_idx = 0;
 static uint64_t g_uva_host_lo = UINT64_MAX;
 static uint64_t g_uva_host_hi = 0ULL;
+static uint64_t g_uva_port_gpu_lo = UINT64_MAX;
+static uint64_t g_uva_port_gpu_hi = 0ULL;
 
 static void gcl_uva_refresh_bounds_locked(void) {
     LONG hi = 0;
     uint64_t lo_va = UINT64_MAX, hi_va = 0ULL;
+    uint64_t plo_va = UINT64_MAX, phi_va = 0ULL;
     for (int i = 0; i < GCL_MAX_UVA_PINS; i++) {
         if (!g_uva[i].used || !g_uva[i].host || !g_uva[i].len) continue;
         hi = i + 1;
@@ -7243,9 +7260,17 @@ static void gcl_uva_refresh_bounds_locked(void) {
         uint64_t e = (g_uva[i].len <= UINT64_MAX - b) ? (b + g_uva[i].len) : UINT64_MAX;
         if (b < lo_va) lo_va = b;
         if (e > hi_va) hi_va = e;
+        if ((g_uva[i].flags & 1U) && g_uva[i].gpu_va) {
+            uint64_t gb = g_uva[i].gpu_va;
+            uint64_t ge = (g_uva[i].len <= UINT64_MAX - gb) ? (gb + g_uva[i].len) : UINT64_MAX;
+            if (gb < plo_va) plo_va = gb;
+            if (ge > phi_va) phi_va = ge;
+        }
     }
     g_uva_host_lo = lo_va;
     g_uva_host_hi = hi_va;
+    g_uva_port_gpu_lo = plo_va;
+    g_uva_port_gpu_hi = phi_va;
     InterlockedExchange(&g_uva_hi_idx, hi);
 }
 
@@ -7260,7 +7285,8 @@ static int gcl_auto_translate_uva_buf(int dev, const gcl_drv_func *fn, uint8_t *
     LONG hi = InterlockedCompareExchange(&g_uva_hi_idx, 0, 0);
     if (hi <= 0 || !g_cs_init) return 0;
     uint64_t lo = g_uva_host_lo, hi_va = g_uva_host_hi;
-    if (lo >= hi_va) return 0;
+    uint64_t plo = g_uva_port_gpu_lo, phi = g_uva_port_gpu_hi;
+    if (lo >= hi_va && plo >= phi) return 0;
     int translated = 0;
     for (int k = 0; k < fn->nparams; ++k) {
         const gcl_kparam *kp = &fn->kp[k];
@@ -7271,38 +7297,79 @@ static int gcl_auto_translate_uva_buf(int dev, const gcl_drv_func *fn, uint8_t *
         for (uint32_t off = start; off + 8U <= end && (size_t)off + 8U <= pbytes; off += 8U) {
             uint64_t raw = 0;
             memcpy(&raw, pbuf + off, 8);
-            if (raw < lo || raw >= hi_va) continue;
+            int in_host = (lo < hi_va && raw >= lo && raw < hi_va);
+            int in_port_gpu = (plo < phi && raw >= plo && raw < phi);
+            if (!in_host && !in_port_gpu) continue;
             uint64_t gpu_va = 0ULL;
+            uint64_t target_host = 0ULL;
             void *need_host = NULL;
             size_t need_len = 0;
             unsigned int need_flags = 0;
+            int already_dev = 0;
             EnterCriticalSection(&g_uva_cs);
-            for (int i = 0; i < (int)g_uva_hi_idx; ++i) {
+            int hi_cur = (int)g_uva_hi_idx;
+            for (int i = 0; i < hi_cur; ++i) {
                 const gcl_uva_pin *e = &g_uva[i];
-                if (!e->used || !e->host) continue;
-                uint64_t b = (uint64_t)(uintptr_t)e->host;
-                if (raw >= b && raw - b < e->len) {
-                    if (e->dev == dev) {
-                        gpu_va = e->gpu_va + (raw - b);
-                        break;
+                if (e->used && e->dev == dev && e->gpu_va &&
+                    raw >= e->gpu_va && raw - e->gpu_va < e->len) {
+                    already_dev = 1;
+                    break;
+                }
+            }
+            if (!already_dev && in_host) {
+                for (int i = 0; i < hi_cur; ++i) {
+                    const gcl_uva_pin *e = &g_uva[i];
+                    if (!e->used || !e->host) continue;
+                    uint64_t b = (uint64_t)(uintptr_t)e->host;
+                    if (raw >= b && raw - b < e->len) {
+                        if (e->dev == dev) {
+                            gpu_va = e->gpu_va + (raw - b);
+                            break;
+                        }
+                        if ((e->flags & 1U) && !need_host) {
+                            need_host = e->host;
+                            need_len = e->len;
+                            need_flags = e->flags;
+                            target_host = raw;
+                        }
                     }
-                    if ((e->flags & 1U) && !need_host) {
+                }
+            }
+            if (!already_dev && !gpu_va && !need_host && in_port_gpu) {
+                for (int i = 0; i < hi_cur; ++i) {
+                    const gcl_uva_pin *e = &g_uva[i];
+                    if (!e->used || !e->host || e->dev == dev || !(e->flags & 1U) || !e->gpu_va) continue;
+                    if (raw >= e->gpu_va && raw - e->gpu_va < e->len) {
                         need_host = e->host;
                         need_len = e->len;
                         need_flags = e->flags;
+                        target_host = (uint64_t)(uintptr_t)e->host + (raw - e->gpu_va);
+                        break;
+                    }
+                }
+                if (need_host) {
+                    for (int i = 0; i < hi_cur; ++i) {
+                        const gcl_uva_pin *e = &g_uva[i];
+                        if (!e->used || !e->host || e->dev != dev) continue;
+                        uint64_t b = (uint64_t)(uintptr_t)e->host;
+                        if (target_host >= b && target_host - b < e->len) {
+                            gpu_va = e->gpu_va + (target_host - b);
+                            need_host = NULL;
+                            break;
+                        }
                     }
                 }
             }
             LeaveCriticalSection(&g_uva_cs);
-            if (!gpu_va && need_host && need_len) {
+            if (!already_dev && !gpu_va && need_host && need_len) {
                 if (gcl_pin_uva_on_dev(dev, need_host, need_len, need_flags) == CUDA_SUCCESS) {
                     EnterCriticalSection(&g_uva_cs);
                     for (int i = 0; i < (int)g_uva_hi_idx; ++i) {
                         const gcl_uva_pin *e = &g_uva[i];
                         if (!e->used || !e->host || e->dev != dev) continue;
                         uint64_t b = (uint64_t)(uintptr_t)e->host;
-                        if (raw >= b && raw - b < e->len) {
-                            gpu_va = e->gpu_va + (raw - b);
+                        if (target_host >= b && target_host - b < e->len) {
+                            gpu_va = e->gpu_va + (target_host - b);
                             break;
                         }
                     }
@@ -7862,9 +7929,10 @@ DLLEXPORT CUresult cuMemHostGetDevicePointer_v2(CUdeviceptr *pdptr, void *p, uns
     }
     LeaveCriticalSection(&g_cs);
     if (!va) return CUDA_ERROR_INVALID_VALUE;
-    /* Under 64-bit UVA, cudaHostGetDevicePointer returns the same address as the host pointer
-     * so CPU writes and multi-GPU kernels (via gcl_auto_translate_uva_params) share one pointer. */
-    *pdptr = (CUdeviceptr)(uintptr_t)p;
+    /* Return the actual mapped GPU VA for g_cur_dev so direct kernel args and indirect
+     * device pointers (e.g., structs/cond_loop) read valid GPU VAs without faulting.
+     * Cross-device PORTABLE GPU VAs are re-translated by gcl_auto_translate_uva_buf. */
+    *pdptr = (CUdeviceptr)va;
     return CUDA_SUCCESS;
 }
 static CUresult gcl_resolve_host_args(int dev, const gcl_drv_func *fn, GCL6_LAUNCH_EX *ex) {

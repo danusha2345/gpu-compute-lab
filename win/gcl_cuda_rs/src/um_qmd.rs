@@ -241,9 +241,6 @@ fn try_map_uva_slot(
     let mut b = [0u8; 8];
     b.copy_from_slice(slot);
     let raw = u64::from_le_bytes(b);
-    if raw < host_lo || raw >= host_hi {
-        return 0;
-    }
     // Never double-translate a pointer that is already a GPU VA on this device.
     for pin in pins {
         if pin.used != 0
@@ -254,25 +251,39 @@ fn try_map_uva_slot(
             return 0;
         }
     }
-    // Pass 1: same-device registered host mapping (`cuMemAllocHost` / `cuMemHostRegister`).
-    for pin in pins {
-        if pin.used != 0
-            && pin.dev == dev
-            && raw >= pin.host
-            && raw.wrapping_sub(pin.host) < pin.len
-        {
-            let mapped = pin.gpu_va.wrapping_add(raw.wrapping_sub(pin.host));
-            slot.copy_from_slice(&mapped.to_le_bytes());
-            return 1;
+    if raw >= host_lo && raw < host_hi {
+        // Pass 1: same-device registered host mapping (`cuMemAllocHost` / `cuMemHostRegister`).
+        for pin in pins {
+            if pin.used != 0
+                && pin.dev == dev
+                && raw >= pin.host
+                && raw.wrapping_sub(pin.host) < pin.len
+            {
+                let mapped = pin.gpu_va.wrapping_add(raw.wrapping_sub(pin.host));
+                slot.copy_from_slice(&mapped.to_le_bytes());
+                return 1;
+            }
+        }
+        // Pass 2a: cross-device portable host mapping (`CU_MEMHOSTREGISTER_PORTABLE = 1`).
+        for pin in pins {
+            if pin.used != 0
+                && pin.dev != dev
+                && (pin.flags & 1) != 0
+                && raw >= pin.host
+                && raw.wrapping_sub(pin.host) < pin.len
+            {
+                return -1;
+            }
         }
     }
-    // Pass 2: cross-device portable mapping (`CU_MEMHOSTREGISTER_PORTABLE = 1`).
+    // Pass 2b: cross-device portable GPU-VA mapping (`cuMemHostGetDevicePointer` on another GPU).
     for pin in pins {
         if pin.used != 0
             && pin.dev != dev
             && (pin.flags & 1) != 0
-            && raw >= pin.host
-            && raw.wrapping_sub(pin.host) < pin.len
+            && pin.gpu_va != 0
+            && raw >= pin.gpu_va
+            && raw.wrapping_sub(pin.gpu_va) < pin.len
         {
             return -1;
         }
@@ -488,5 +499,59 @@ mod tests {
         p_extra[8..16].copy_from_slice(&0x0080_08EC_C008u64.to_le_bytes());
         assert_eq!(translate_uva_host_params(&mut p_extra, &[], &pins, 0, lo, hi), 1);
         assert_eq!(u64::from_le_bytes(p_extra[8..16].try_into().unwrap()), 0x0080_8021_0008);
+    }
+
+    #[test]
+    fn translate_uva_cross_device_portable_gpu_va() {
+        use crate::elf_info::GclKernelParam;
+        let pins = [
+            // GPU 0 portable pin
+            GclUvaPin {
+                host: 0x0000_01C0_1000_0000,
+                len: 4096,
+                gpu_va: 0x0080_8021_0000,
+                dev: 0,
+                used: 1,
+                flags: 1,
+                _pad: 0,
+            },
+            // GPU 1 non-portable pin (must NOT trigger cross-device re-translation on dev 0)
+            GclUvaPin {
+                host: 0x0000_01C0_2000_0000,
+                len: 4096,
+                gpu_va: 0x0080_9000_0000,
+                dev: 1,
+                used: 1,
+                flags: 0,
+                _pad: 0,
+            },
+            // GPU 1 portable pin (GPU 1 VA passed as kernel arg to GPU 0 -> must return -1)
+            GclUvaPin {
+                host: 0x0000_01C0_3000_0000,
+                len: 4096,
+                gpu_va: 0x0080_A000_0000,
+                dev: 1,
+                used: 1,
+                flags: 1,
+                _pad: 0,
+            },
+        ];
+        let host_lo = 0x0000_01C0_1000_0000u64;
+        let host_hi = 0x0000_01C0_3000_1000u64;
+        let kps = [GclKernelParam { ord: 0, off: 0, sz: 8 }];
+
+        // 1. Cross-device portable GPU VA (outside [host_lo, host_hi)) triggers -1 slow path.
+        let mut p = [0u8; 8];
+        p.copy_from_slice(&0x0080_A000_0040u64.to_le_bytes());
+        assert_eq!(translate_uva_host_params(&mut p, &kps, &pins, 0, host_lo, host_hi), -1);
+        assert_eq!(u64::from_le_bytes(p), 0x0080_A000_0040);
+
+        // 2. Cross-device non-portable GPU VA is left untouched (returns 0).
+        p.copy_from_slice(&0x0080_9000_0040u64.to_le_bytes());
+        assert_eq!(translate_uva_host_params(&mut p, &kps, &pins, 0, host_lo, host_hi), 0);
+
+        // 3. Same-device portable GPU VA is already mapped for dev 0 (returns 0).
+        p.copy_from_slice(&0x0080_8021_0040u64.to_le_bytes());
+        assert_eq!(translate_uva_host_params(&mut p, &kps, &pins, 0, host_lo, host_hi), 0);
     }
 }

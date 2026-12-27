@@ -349,6 +349,7 @@ static inline LONG64 InterlockedCompareExchange64(volatile LONG64 *p, LONG64 exc
     __atomic_compare_exchange_n(p, &expected, exch, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
     return expected;
 }
+static inline PVOID InterlockedCompareExchangePointer(PVOID volatile *dest, PVOID exch, PVOID comp) { PVOID expected = comp; __atomic_compare_exchange_n(dest, &expected, exch, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); return expected; }
 static inline LONG InterlockedOr(volatile LONG *p, LONG v) {
     return __atomic_fetch_or(p, v, __ATOMIC_SEQ_CST);
 }

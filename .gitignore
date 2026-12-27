@@ -13,3 +13,4 @@
 /kernel/Module.symvers
 win/gcl_kmdf/*.cubin
 win/gcl_kmdf/*.h264
+win/gcl_kmdf/logs/

@@ -67,16 +67,22 @@ pub enum QueueModel {
 pub enum IntelXeArch {
     /// Integrated/early Xe-LP (Tiger Lake / Alder Lake / Raptor Lake).
     XeLp,
-    /// Intel Arc A-series (DG2 / Alchemist, e.g. 0x5690..0x56c1).
+    /// Intel Arc A-series (DG2 / Alchemist, 0x5690..=0x56bf: A770/A750/Pro A60).
     Alchemist,
+    /// Intel Data Center GPU Flex (ATS-M, 0x56c0..=0x56c2: Flex 170/140).
+    XeFlex,
+    /// Intel Data Center GPU Max / Ponte Vecchio (Xe-HPC, 0x0bd0..=0x0bdf: Max 1550/1100).
+    XeHpc,
     /// Intel Arc B-series (Xe2 / Battlemage G21 & G31: B570/B580/Pro B60/Pro B70).
     Battlemage,
     /// Intel Core Ultra Xe-LPG / Xe2-LPG (Meteor Lake / Lunar Lake).
     XeLpg,
-    /// Intel Xe3 (Panther Lake / Celestial).
+    /// Intel Xe3 (Panther Lake 0xb080..=0xb0bf, Celestial discrete 0xe300..=0xe37f).
     Xe3,
     /// Intel Xe3P GPU D270 "Crescent Island" (160-480 GiB LPDDR5X, 57-bit VA, full-rate FP64).
     Xe3pD270,
+    /// Intel Xe3P Server / Pro Workstation variants (0xd280..=0xd29f, 0xe3c0..=0xe3ff, 57-bit VA, full-rate FP64).
+    Xe3p,
     Unknown(u16),
 }
 
@@ -94,7 +100,12 @@ pub struct IntelXeProfile {
 
 pub const fn classify_intel_xe(device_id: u16) -> IntelXeArch {
     match device_id {
-        0x5690..=0x56c1 => IntelXeArch::Alchemist,
+        // Xe-HPC Ponte Vecchio (Max 1550 0x0BD5, Max 1100 0x0BD6/0x0BDA, 0x0BD9).
+        0x0bd0..=0x0bdf => IntelXeArch::XeHpc,
+        // Data Center GPU Flex (Flex 170 0x56C0, Flex 140 0x56C1).
+        0x56c0..=0x56c2 => IntelXeArch::XeFlex,
+        // Xe-HPG Alchemist (Arc A770 0x56A0, A750 0x56A1, Pro A60 0x56B1).
+        0x5690..=0x56bf => IntelXeArch::Alchemist,
         // Battlemage G21 (B570 0xE20B, B580 0xE20C, 0xE20D..=0xE216 incl. Pro B60 0xE211)
         // and Battlemage G31 (Pro B60 0xE221, Pro B70 0xE223).
         0xe202..=0xe20a
@@ -108,7 +119,9 @@ pub const fn classify_intel_xe(device_id: u16) -> IntelXeArch {
         // Xe3 (Panther Lake 0xB080..=0xB0BF, Celestial 0xE300..=0xE37F).
         0xb080..=0xb0bf | 0xe300..=0xe37f => IntelXeArch::Xe3,
         // Xe3P D270 "Crescent Island" (160-480 GiB LPDDR5X, 57-bit VA, full-rate FP64).
-        0xd270..=0xd27f | 0xe380..=0xe3ff => IntelXeArch::Xe3pD270,
+        0xd270..=0xd27f | 0xe380..=0xe3bf => IntelXeArch::Xe3pD270,
+        // Additional Xe3P Server (0xE3C0, 288 GiB HBM3e) & Xe3P Pro Workstation (0xE3D0, 64 GiB).
+        0xd280..=0xd29f | 0xe3c0..=0xe3ff => IntelXeArch::Xe3p,
         0x64a0..=0x64b0 | 0x7d40..=0x7d67 => IntelXeArch::XeLpg,
         0x9a40..=0x9a78 | 0x4680..=0x46d4 | 0xa780..=0xa7ab => IntelXeArch::XeLp,
         other => IntelXeArch::Unknown(other),
@@ -135,6 +148,24 @@ pub const fn intel_xe_profile(arch: IntelXeArch) -> IntelXeProfile {
             supports_fp64: false,
             full_rate_fp64: false,
             default_guc_fw: "dg2_guc_70.bin",
+        },
+        IntelXeArch::XeFlex => IntelXeProfile {
+            arch,
+            va_bits: 48,
+            max_huge_page_bytes: 2 * 1024 * 1024,
+            native_simd_widths: [8, 16],
+            supports_fp64: false,
+            full_rate_fp64: false,
+            default_guc_fw: "ats_m_guc_70.bin",
+        },
+        IntelXeArch::XeHpc => IntelXeProfile {
+            arch,
+            va_bits: 57,
+            max_huge_page_bytes: 1024 * 1024 * 1024,
+            native_simd_widths: [16, 32],
+            supports_fp64: true,
+            full_rate_fp64: true,
+            default_guc_fw: "pvc_guc_70.bin",
         },
         IntelXeArch::XeLpg => IntelXeProfile {
             arch,
@@ -163,7 +194,7 @@ pub const fn intel_xe_profile(arch: IntelXeArch) -> IntelXeProfile {
             full_rate_fp64: false,
             default_guc_fw: "ptl_guc_70.bin",
         },
-        IntelXeArch::Xe3pD270 => IntelXeProfile {
+        IntelXeArch::Xe3pD270 | IntelXeArch::Xe3p => IntelXeProfile {
             arch,
             va_bits: 57,
             max_huge_page_bytes: 1024 * 1024 * 1024,
@@ -311,7 +342,7 @@ impl DeviceCaps {
                 GpuVendor::Intel => match classify_intel_xe(device_id) {
                     IntelXeArch::Battlemage => 20,
                     IntelXeArch::Xe3 => 30,
-                    IntelXeArch::Xe3pD270 => 35,
+                    IntelXeArch::Xe3pD270 | IntelXeArch::Xe3p => 35,
                     _ => 12,
                 },
                 GpuVendor::Unknown(_) => 0,
@@ -320,8 +351,10 @@ impl DeviceCaps {
                 GpuVendor::Nvidia => 6,
                 GpuVendor::Intel => match classify_intel_xe(device_id) {
                     IntelXeArch::Battlemage => 1,
-                    IntelXeArch::Alchemist => 55,
+                    IntelXeArch::Alchemist | IntelXeArch::XeFlex => 55,
+                    IntelXeArch::XeHpc => 60,
                     IntelXeArch::XeLpg => 70,
+                    IntelXeArch::Xe3p => 1,
                     _ => 0,
                 },
                 _ => 0,
@@ -688,7 +721,18 @@ mod tests {
 
     #[test]
     fn classifies_intel_xe_families() {
+        // Xe-HPC Ponte Vecchio (Max 1550 / Max 1100)
+        assert_eq!(classify_intel_xe(0x0bd5), IntelXeArch::XeHpc);
+        assert_eq!(classify_intel_xe(0x0bd6), IntelXeArch::XeHpc);
+        assert_eq!(classify_intel_xe(0x0bd9), IntelXeArch::XeHpc);
+        assert_eq!(classify_intel_xe(0x0bda), IntelXeArch::XeHpc);
+        // Data Center GPU Flex (Flex 170 / Flex 140)
+        assert_eq!(classify_intel_xe(0x56c0), IntelXeArch::XeFlex);
+        assert_eq!(classify_intel_xe(0x56c1), IntelXeArch::XeFlex);
+        // Alchemist (Arc A770 / A750 / Pro A60)
         assert_eq!(classify_intel_xe(0x56a0), IntelXeArch::Alchemist);
+        assert_eq!(classify_intel_xe(0x56a1), IntelXeArch::Alchemist);
+        assert_eq!(classify_intel_xe(0x56b1), IntelXeArch::Alchemist);
         // Battlemage G21: B570, B580, 0xE20D..=0xE216 (incl. Pro B60 0xE211)
         assert_eq!(classify_intel_xe(0xe20b), IntelXeArch::Battlemage);
         assert_eq!(classify_intel_xe(0xe20c), IntelXeArch::Battlemage);
@@ -698,17 +742,44 @@ mod tests {
         // Battlemage G31: Pro B60 0xE221, Pro B70 0xE223
         assert_eq!(classify_intel_xe(0xe221), IntelXeArch::Battlemage);
         assert_eq!(classify_intel_xe(0xe223), IntelXeArch::Battlemage);
-        // Xe3 (Panther Lake / Celestial) & Xe3P D270 (Crescent Island)
+        // Xe3 (Panther Lake / Celestial discrete) & Xe3P D270 / Xe3P Server / Pro
         assert_eq!(classify_intel_xe(0xb080), IntelXeArch::Xe3);
         assert_eq!(classify_intel_xe(0xe300), IntelXeArch::Xe3);
+        assert_eq!(classify_intel_xe(0xe310), IntelXeArch::Xe3);
+        assert_eq!(classify_intel_xe(0xe320), IntelXeArch::Xe3);
         assert_eq!(classify_intel_xe(0xd270), IntelXeArch::Xe3pD270);
         assert_eq!(classify_intel_xe(0xe380), IntelXeArch::Xe3pD270);
+        assert_eq!(classify_intel_xe(0xd280), IntelXeArch::Xe3p);
+        assert_eq!(classify_intel_xe(0xe3c0), IntelXeArch::Xe3p);
+        assert_eq!(classify_intel_xe(0xe3d0), IntelXeArch::Xe3p);
         assert_eq!(classify_intel_xe(0x7d55), IntelXeArch::XeLpg);
         assert_eq!(classify_intel_xe(0x9a49), IntelXeArch::XeLp);
     }
 
     #[test]
     fn intel_xe_profile_covers_xe2_and_xe3p_d270_specs() {
+        let hpc = intel_xe_profile(IntelXeArch::XeHpc);
+        assert_eq!(hpc.va_bits, 57);
+        assert_eq!(hpc.max_huge_page_bytes, 1024 * 1024 * 1024);
+        assert_eq!(hpc.native_simd_widths, [16, 32]);
+        assert!(hpc.supports_fp64);
+        assert!(hpc.full_rate_fp64);
+        assert_eq!(hpc.default_guc_fw, "pvc_guc_70.bin");
+
+        let flex = intel_xe_profile(IntelXeArch::XeFlex);
+        assert_eq!(flex.va_bits, 48);
+        assert_eq!(flex.max_huge_page_bytes, 2 * 1024 * 1024);
+        assert_eq!(flex.native_simd_widths, [8, 16]);
+        assert!(!flex.supports_fp64);
+        assert!(!flex.full_rate_fp64);
+        assert_eq!(flex.default_guc_fw, "ats_m_guc_70.bin");
+
+        let alc = intel_xe_profile(IntelXeArch::Alchemist);
+        assert_eq!(alc.va_bits, 48);
+        assert_eq!(alc.max_huge_page_bytes, 2 * 1024 * 1024);
+        assert_eq!(alc.native_simd_widths, [8, 16]);
+        assert_eq!(alc.default_guc_fw, "dg2_guc_70.bin");
+
         let bmg = intel_xe_profile(IntelXeArch::Battlemage);
         assert_eq!(bmg.va_bits, 48);
         assert_eq!(bmg.max_huge_page_bytes, 2 * 1024 * 1024);
@@ -724,6 +795,41 @@ mod tests {
         assert!(d270.supports_fp64);
         assert!(d270.full_rate_fp64);
         assert_eq!(d270.default_guc_fw, "xe3p_guc_70.bin");
+
+        let xe3p = intel_xe_profile(IntelXeArch::Xe3p);
+        assert_eq!(xe3p.va_bits, 57);
+        assert_eq!(xe3p.max_huge_page_bytes, 1024 * 1024 * 1024);
+        assert_eq!(xe3p.native_simd_widths, [16, 32]);
+        assert!(xe3p.supports_fp64);
+        assert!(xe3p.full_rate_fp64);
+        assert_eq!(xe3p.default_guc_fw, "xe3p_guc_70.bin");
+    }
+
+    #[test]
+    fn intel_xe_hpc_flex_alchemist_celestial_xe3p_caps_and_routing() {
+        let max1550 = DeviceCaps::from_probe(PCI_VENDOR_INTEL, 0x0bd5, 128 << 30, 128 << 30, 128, 128 << 10);
+        let max1100 = DeviceCaps::from_probe(PCI_VENDOR_INTEL, 0x0bd6, 48 << 30, 48 << 30, 56, 128 << 10);
+        let flex170 = DeviceCaps::from_probe(PCI_VENDOR_INTEL, 0x56c0, 16 << 30, 16 << 30, 32, 64 << 10);
+        let a770 = DeviceCaps::from_probe(PCI_VENDOR_INTEL, 0x56a0, 16 << 30, 16 << 30, 32, 64 << 10);
+        let pro_a60 = DeviceCaps::from_probe(PCI_VENDOR_INTEL, 0x56b1, 6 << 30, 6 << 30, 16, 64 << 10);
+        let cel = DeviceCaps::from_probe(PCI_VENDOR_INTEL, 0xe310, 24 << 30, 24 << 30, 32, 128 << 10);
+        let xe3p_srv = DeviceCaps::from_probe(PCI_VENDOR_INTEL, 0xe3c0, 288 << 30, 288 << 30, 128, 128 << 10);
+        let xe3p_pro = DeviceCaps::from_probe(PCI_VENDOR_INTEL, 0xe3d0, 64 << 30, 64 << 30, 40, 128 << 10);
+
+        assert_eq!((max1550.arch_major, max1550.arch_minor), (12, 60));
+        assert_eq!((max1100.arch_major, max1100.arch_minor), (12, 60));
+        assert_eq!((flex170.arch_major, flex170.arch_minor), (12, 55));
+        assert_eq!((a770.arch_major, a770.arch_minor), (12, 55));
+        assert_eq!((pro_a60.arch_major, pro_a60.arch_minor), (12, 55));
+        assert_eq!((cel.arch_major, cel.arch_minor), (30, 0));
+        assert_eq!((xe3p_srv.arch_major, xe3p_srv.arch_minor), (35, 1));
+        assert_eq!((xe3p_pro.arch_major, xe3p_pro.arch_minor), (35, 1));
+
+        assert_eq!(max1550.select_p2p_route(false, &xe3p_srv, 128 << 30), P2pRoute::DirectBar1);
+        assert_eq!(
+            xe3p_srv.select_p2p_route(false, &max1100, 128 << 30),
+            P2pRoute::StagedMdlDoubleBuffer { chunk_bytes: 15 << 20 }
+        );
     }
 
     #[test]

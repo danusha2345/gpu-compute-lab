@@ -1323,4 +1323,51 @@ kernels:
             Err(ZeBinError::InvalidZeInfoSyntax(_))
         ));
     }
+
+    #[test]
+    fn parse_zebin_alchemist_simd8_and_xehpc_256grf_simd32() {
+        let ze_info = r#"
+kernels:
+  - name: alchemist_dpas
+    execution_env:
+      grf_count: 128
+      simd_size: 8
+      slm_size: 16384
+      private_size: 64
+      has_barriers: true
+    payload_arguments:
+      - arg_type: arg_bypointer
+        arg_index: 0
+        offset: 0
+        size: 8
+        addrmode: stateless
+  - name: xehpc_gemm_fp64
+    execution_env:
+      grf_count: 256
+      simd_size: 32
+      slm_size: 65536
+      private_size: 256
+      has_barriers: true
+    payload_arguments:
+      - arg_type: arg_bypointer
+        arg_index: 0
+        offset: 0
+        size: 8
+        addrmode: stateless
+"#;
+        let img = ZeBinBuilder::new()
+            .add_kernel("alchemist_dpas", vec![0x61; 32])
+            .add_kernel("xehpc_gemm_fp64", vec![0x62; 64])
+            .ze_info(ze_info)
+            .build();
+        let parsed = parse_zebin(&img).unwrap();
+        assert_eq!(parsed.kernels.len(), 2);
+        let alc = parsed.kernel("alchemist_dpas").unwrap();
+        assert_eq!(alc.execution_env.simd_size, 8);
+        assert_eq!(alc.execution_env.grf_count, 128);
+        let hpc = parsed.kernel("xehpc_gemm_fp64").unwrap();
+        assert_eq!(hpc.execution_env.simd_size, 32);
+        assert_eq!(hpc.execution_env.grf_count, 256);
+        assert_eq!(hpc.execution_env.slm_size, 65536);
+    }
 }

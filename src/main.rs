@@ -6,7 +6,7 @@ use gpu_compute_lab::{
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "usage: gcl list | gcl check <cuda|opencl> <index> | gcl compare <cuda-index> [words steps pairs] | gcl <vmm|compute-vmm|timeline|crossing> <cuda-index>";
+const USAGE: &str = "usage: gcl list | gcl intel-virt <list|selftest> | gcl check <cuda|opencl|intel-virt> <index> | gcl compare <cuda-index> [words steps pairs] | gcl <vmm|compute-vmm|timeline|crossing> <cuda-index>";
 
 fn list() -> Result<(), String> {
     let mut any = false;
@@ -206,6 +206,9 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         [cmd, sub] if cmd == "intel-virt" && sub == "selftest" => {
             let devs = gpu_compute_lab::intel::virtual_devices();
+            if devs.is_empty() {
+                return Err("no virtual Intel devices enumerated".into());
+            }
             for (i, desc) in devs.iter().enumerate() {
                 let mut q = gpu_compute_lab::intel::IntelVirtualQueue::new(i, 4096)?;
                 let mut data = input(257, 0x55aa ^ (i as u32));

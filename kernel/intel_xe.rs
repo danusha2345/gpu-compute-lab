@@ -16,6 +16,442 @@ pub const XE_PAGE_SHIFT_1G: u32 = 30;
 pub const XE_VA_BITS_48: u8 = 48;
 pub const XE_VA_BITS_57: u8 = 57;
 
+/* ==================== Architecture & Tile Capability Descriptors ==================== */
+
+/// Intel Xe architecture generation identifier (`no_std`, ABI-stable).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XeArchGen {
+    XeLp = 0,
+    XeHpgAlchemist = 1,
+    XeFlex = 2,
+    XeHpc = 3,
+    XeLpg = 4,
+    Xe2Battlemage = 5,
+    Xe3Celestial = 6,
+    Xe3p = 7,
+}
+
+/// Device memory technology for Intel discrete and data-center GPUs.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XeMemoryKind {
+    Lpddr5x = 0,
+    Gddr6 = 1,
+    Gddr7 = 2,
+    Hbm2e = 3,
+    Hbm3e = 4,
+}
+
+/// Multi-tile / slice / subslice / EU hardware topology (`#[repr(C)]`, 8 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XeTileTopology {
+    pub num_tiles: u8,
+    pub slices_per_tile: u8,
+    pub subslices_per_slice: u8,
+    pub eus_per_subslice: u8,
+    pub threads_per_eu: u8,
+    pub supports_p2p_xelink: u8,
+    pub _pad: [u8; 2],
+}
+
+const _: () = assert!(core::mem::size_of::<XeTileTopology>() == 8);
+
+/// Hardware capability descriptor for Intel Xe compute architectures (`#[repr(C)]`, 24 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XeDeviceCapabilities {
+    pub arch: XeArchGen,
+    pub memory_kind: XeMemoryKind,
+    pub va_bits: u8,
+    pub max_page_shift: u8,
+    pub simd_width: u8,
+    pub has_xmx: u8,
+    pub full_rate_fp64: u8,
+    pub num_tiles: u8,
+    pub ccs_engines: u8,
+    pub bcs_engines: u8,
+    pub _pad: [u8; 2],
+    pub vram_gib: u32,
+    pub topology: XeTileTopology,
+}
+
+const _: () = assert!(core::mem::size_of::<XeDeviceCapabilities>() == 24);
+
+impl XeDeviceCapabilities {
+    #[inline]
+    pub const fn max_page_size_bytes(&self) -> u64 {
+        let shift = if self.max_page_shift <= 30 {
+            self.max_page_shift as u32
+        } else {
+            XE_PAGE_SHIFT_2M
+        };
+        1u64 << shift
+    }
+
+    #[inline]
+    pub const fn supports_57bit_va(&self) -> bool {
+        self.va_bits >= XE_VA_BITS_57
+    }
+
+    #[inline]
+    pub const fn supports_1g_pages(&self) -> bool {
+        self.max_page_shift >= XE_PAGE_SHIFT_1G as u8
+    }
+
+    #[inline]
+    pub const fn total_eus(&self) -> u32 {
+        (self.topology.num_tiles as u32)
+            * (self.topology.slices_per_tile as u32)
+            * (self.topology.subslices_per_slice as u32)
+            * (self.topology.eus_per_subslice as u32)
+    }
+
+    /// Xe-HPC Ponte Vecchio / Data Center GPU Max 1550 (`0x0BD5`, 128 GiB HBM2e, 2 tiles, 57-bit VA).
+    pub const fn xe_hpc_max_1550() -> Self {
+        Self {
+            arch: XeArchGen::XeHpc,
+            memory_kind: XeMemoryKind::Hbm2e,
+            va_bits: XE_VA_BITS_57,
+            max_page_shift: XE_PAGE_SHIFT_1G as u8,
+            simd_width: 32,
+            has_xmx: 1,
+            full_rate_fp64: 1,
+            num_tiles: 2,
+            ccs_engines: 8,
+            bcs_engines: 8,
+            _pad: [0; 2],
+            vram_gib: 128,
+            topology: XeTileTopology {
+                num_tiles: 2,
+                slices_per_tile: 4,
+                subslices_per_slice: 8,
+                eus_per_subslice: 8,
+                threads_per_eu: 8,
+                supports_p2p_xelink: 1,
+                _pad: [0; 2],
+            },
+        }
+    }
+
+    /// Xe-HPC Ponte Vecchio / Data Center GPU Max 1100 (`0x0BD6`, 48 GiB HBM2e, 1 tile, 57-bit VA).
+    pub const fn xe_hpc_max_1100() -> Self {
+        Self {
+            arch: XeArchGen::XeHpc,
+            memory_kind: XeMemoryKind::Hbm2e,
+            va_bits: XE_VA_BITS_57,
+            max_page_shift: XE_PAGE_SHIFT_1G as u8,
+            simd_width: 32,
+            has_xmx: 1,
+            full_rate_fp64: 1,
+            num_tiles: 1,
+            ccs_engines: 4,
+            bcs_engines: 4,
+            _pad: [0; 2],
+            vram_gib: 48,
+            topology: XeTileTopology {
+                num_tiles: 1,
+                slices_per_tile: 4,
+                subslices_per_slice: 7,
+                eus_per_subslice: 8,
+                threads_per_eu: 8,
+                supports_p2p_xelink: 1,
+                _pad: [0; 2],
+            },
+        }
+    }
+
+    /// Data Center GPU Flex 170 (`0x56C0`, 16 GiB GDDR6, 48-bit VA).
+    pub const fn xe_flex_170() -> Self {
+        Self {
+            arch: XeArchGen::XeFlex,
+            memory_kind: XeMemoryKind::Gddr6,
+            va_bits: XE_VA_BITS_48,
+            max_page_shift: XE_PAGE_SHIFT_2M as u8,
+            simd_width: 16,
+            has_xmx: 1,
+            full_rate_fp64: 0,
+            num_tiles: 1,
+            ccs_engines: 4,
+            bcs_engines: 2,
+            _pad: [0; 2],
+            vram_gib: 16,
+            topology: XeTileTopology {
+                num_tiles: 1,
+                slices_per_tile: 8,
+                subslices_per_slice: 4,
+                eus_per_subslice: 16,
+                threads_per_eu: 8,
+                supports_p2p_xelink: 0,
+                _pad: [0; 2],
+            },
+        }
+    }
+
+    /// Data Center GPU Flex 140 (`0x56C1`, 12 GiB GDDR6, 48-bit VA).
+    pub const fn xe_flex_140() -> Self {
+        Self {
+            arch: XeArchGen::XeFlex,
+            memory_kind: XeMemoryKind::Gddr6,
+            va_bits: XE_VA_BITS_48,
+            max_page_shift: XE_PAGE_SHIFT_2M as u8,
+            simd_width: 16,
+            has_xmx: 1,
+            full_rate_fp64: 0,
+            num_tiles: 1,
+            ccs_engines: 2,
+            bcs_engines: 2,
+            _pad: [0; 2],
+            vram_gib: 12,
+            topology: XeTileTopology {
+                num_tiles: 1,
+                slices_per_tile: 4,
+                subslices_per_slice: 4,
+                eus_per_subslice: 16,
+                threads_per_eu: 8,
+                supports_p2p_xelink: 0,
+                _pad: [0; 2],
+            },
+        }
+    }
+
+    /// Xe-HPG Alchemist Arc A770 (`0x56A0`, 16 GiB GDDR6, 48-bit VA).
+    pub const fn xe_hpg_alchemist_a770() -> Self {
+        Self {
+            arch: XeArchGen::XeHpgAlchemist,
+            memory_kind: XeMemoryKind::Gddr6,
+            va_bits: XE_VA_BITS_48,
+            max_page_shift: XE_PAGE_SHIFT_2M as u8,
+            simd_width: 16,
+            has_xmx: 1,
+            full_rate_fp64: 0,
+            num_tiles: 1,
+            ccs_engines: 4,
+            bcs_engines: 2,
+            _pad: [0; 2],
+            vram_gib: 16,
+            topology: XeTileTopology {
+                num_tiles: 1,
+                slices_per_tile: 8,
+                subslices_per_slice: 4,
+                eus_per_subslice: 16,
+                threads_per_eu: 8,
+                supports_p2p_xelink: 0,
+                _pad: [0; 2],
+            },
+        }
+    }
+
+    /// Xe-HPG Alchemist Arc A750 (`0x56A1`, 8 GiB GDDR6, 48-bit VA).
+    pub const fn xe_hpg_alchemist_a750() -> Self {
+        Self {
+            arch: XeArchGen::XeHpgAlchemist,
+            memory_kind: XeMemoryKind::Gddr6,
+            va_bits: XE_VA_BITS_48,
+            max_page_shift: XE_PAGE_SHIFT_2M as u8,
+            simd_width: 16,
+            has_xmx: 1,
+            full_rate_fp64: 0,
+            num_tiles: 1,
+            ccs_engines: 4,
+            bcs_engines: 2,
+            _pad: [0; 2],
+            vram_gib: 8,
+            topology: XeTileTopology {
+                num_tiles: 1,
+                slices_per_tile: 7,
+                subslices_per_slice: 4,
+                eus_per_subslice: 16,
+                threads_per_eu: 8,
+                supports_p2p_xelink: 0,
+                _pad: [0; 2],
+            },
+        }
+    }
+
+    /// Xe-HPG Alchemist Arc Pro A60 (`0x56B1`, 6 GiB GDDR6, 48-bit VA).
+    pub const fn xe_hpg_alchemist_pro_a60() -> Self {
+        Self {
+            arch: XeArchGen::XeHpgAlchemist,
+            memory_kind: XeMemoryKind::Gddr6,
+            va_bits: XE_VA_BITS_48,
+            max_page_shift: XE_PAGE_SHIFT_2M as u8,
+            simd_width: 16,
+            has_xmx: 1,
+            full_rate_fp64: 0,
+            num_tiles: 1,
+            ccs_engines: 2,
+            bcs_engines: 2,
+            _pad: [0; 2],
+            vram_gib: 6,
+            topology: XeTileTopology {
+                num_tiles: 1,
+                slices_per_tile: 4,
+                subslices_per_slice: 4,
+                eus_per_subslice: 16,
+                threads_per_eu: 8,
+                supports_p2p_xelink: 0,
+                _pad: [0; 2],
+            },
+        }
+    }
+
+    /// Xe2 Battlemage Pro B70 (`0xE212`, 32 GiB GDDR6, 48-bit VA).
+    pub const fn xe2_battlemage_pro_b70() -> Self {
+        Self {
+            arch: XeArchGen::Xe2Battlemage,
+            memory_kind: XeMemoryKind::Gddr6,
+            va_bits: XE_VA_BITS_48,
+            max_page_shift: XE_PAGE_SHIFT_2M as u8,
+            simd_width: 16,
+            has_xmx: 1,
+            full_rate_fp64: 0,
+            num_tiles: 1,
+            ccs_engines: 4,
+            bcs_engines: 2,
+            _pad: [0; 2],
+            vram_gib: 32,
+            topology: XeTileTopology {
+                num_tiles: 1,
+                slices_per_tile: 8,
+                subslices_per_slice: 4,
+                eus_per_subslice: 8,
+                threads_per_eu: 8,
+                supports_p2p_xelink: 0,
+                _pad: [0; 2],
+            },
+        }
+    }
+
+    /// Xe3 Celestial discrete (`0xE310`, 24 GiB GDDR7, 48-bit VA).
+    pub const fn xe3_celestial_24g() -> Self {
+        Self {
+            arch: XeArchGen::Xe3Celestial,
+            memory_kind: XeMemoryKind::Gddr7,
+            va_bits: XE_VA_BITS_48,
+            max_page_shift: XE_PAGE_SHIFT_2M as u8,
+            simd_width: 32,
+            has_xmx: 1,
+            full_rate_fp64: 0,
+            num_tiles: 1,
+            ccs_engines: 4,
+            bcs_engines: 2,
+            _pad: [0; 2],
+            vram_gib: 24,
+            topology: XeTileTopology {
+                num_tiles: 1,
+                slices_per_tile: 8,
+                subslices_per_slice: 4,
+                eus_per_subslice: 8,
+                threads_per_eu: 8,
+                supports_p2p_xelink: 0,
+                _pad: [0; 2],
+            },
+        }
+    }
+
+    /// Xe3P D270 "Crescent Island" (`0xD271`, 480 GiB LPDDR5X, 57-bit VA, full-rate FP64).
+    pub const fn xe3p_d270_480g() -> Self {
+        Self {
+            arch: XeArchGen::Xe3p,
+            memory_kind: XeMemoryKind::Lpddr5x,
+            va_bits: XE_VA_BITS_57,
+            max_page_shift: XE_PAGE_SHIFT_1G as u8,
+            simd_width: 32,
+            has_xmx: 1,
+            full_rate_fp64: 1,
+            num_tiles: 1,
+            ccs_engines: 4,
+            bcs_engines: 2,
+            _pad: [0; 2],
+            vram_gib: 480,
+            topology: XeTileTopology {
+                num_tiles: 1,
+                slices_per_tile: 12,
+                subslices_per_slice: 8,
+                eus_per_subslice: 8,
+                threads_per_eu: 8,
+                supports_p2p_xelink: 1,
+                _pad: [0; 2],
+            },
+        }
+    }
+
+    /// Xe3P Server (`0xE3C0`, 288 GiB HBM3e, 2 tiles, 57-bit VA, full-rate FP64).
+    pub const fn xe3p_server_288g() -> Self {
+        Self {
+            arch: XeArchGen::Xe3p,
+            memory_kind: XeMemoryKind::Hbm3e,
+            va_bits: XE_VA_BITS_57,
+            max_page_shift: XE_PAGE_SHIFT_1G as u8,
+            simd_width: 32,
+            has_xmx: 1,
+            full_rate_fp64: 1,
+            num_tiles: 2,
+            ccs_engines: 8,
+            bcs_engines: 8,
+            _pad: [0; 2],
+            vram_gib: 288,
+            topology: XeTileTopology {
+                num_tiles: 2,
+                slices_per_tile: 8,
+                subslices_per_slice: 8,
+                eus_per_subslice: 8,
+                threads_per_eu: 8,
+                supports_p2p_xelink: 1,
+                _pad: [0; 2],
+            },
+        }
+    }
+
+    /// Xe3P Pro Workstation (`0xE3D0`, 64 GiB LPDDR5X/GDDR7, 57-bit VA, full-rate FP64).
+    pub const fn xe3p_pro_64g() -> Self {
+        Self {
+            arch: XeArchGen::Xe3p,
+            memory_kind: XeMemoryKind::Lpddr5x,
+            va_bits: XE_VA_BITS_57,
+            max_page_shift: XE_PAGE_SHIFT_1G as u8,
+            simd_width: 32,
+            has_xmx: 1,
+            full_rate_fp64: 1,
+            num_tiles: 1,
+            ccs_engines: 4,
+            bcs_engines: 4,
+            _pad: [0; 2],
+            vram_gib: 64,
+            topology: XeTileTopology {
+                num_tiles: 1,
+                slices_per_tile: 10,
+                subslices_per_slice: 4,
+                eus_per_subslice: 8,
+                threads_per_eu: 8,
+                supports_p2p_xelink: 1,
+                _pad: [0; 2],
+            },
+        }
+    }
+
+    /// Classify an Intel PCI device ID into its freestanding hardware capability profile.
+    pub const fn from_pci_device_id(device_id: u16) -> Self {
+        match device_id {
+            0x0bd5 | 0x0bd9 => Self::xe_hpc_max_1550(),
+            0x0bd0..=0x0bdf => Self::xe_hpc_max_1100(),
+            0x56c0 => Self::xe_flex_170(),
+            0x56c1..=0x56c2 => Self::xe_flex_140(),
+            0x56a0 => Self::xe_hpg_alchemist_a770(),
+            0x56a1..=0x56af => Self::xe_hpg_alchemist_a750(),
+            0x5690..=0x56bf => Self::xe_hpg_alchemist_pro_a60(),
+            0xe202..=0xe223 => Self::xe2_battlemage_pro_b70(),
+            0xb080..=0xb0bf | 0xe300..=0xe37f => Self::xe3_celestial_24g(),
+            0xd270..=0xd27f | 0xe380..=0xe3bf => Self::xe3p_d270_480g(),
+            0xe3d0..=0xe3df => Self::xe3p_pro_64g(),
+            0xd280..=0xd29f | 0xe3c0..=0xe3ff => Self::xe3p_server_288g(),
+            _ => Self::xe2_battlemage_pro_b70(),
+        }
+    }
+}
+
 /// 52-bit physical address mask (4 PiB, covers 160 GiB / 480 GiB D270 VRAM).
 pub const XE_PHYS_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
 
@@ -461,6 +897,27 @@ pub fn xe_emit_compute_walker(out: &mut [u32], spec: &XeComputeWalkerSpec) -> us
     COMPUTE_WALKER_DWORDS
 }
 
+/// XMX / systolic / FP64 compute-walker execution flags (DW4).
+pub const XE_CW_XMX_DPAS_ENABLE: u32 = 1 << 6;
+pub const XE_CW_FP64_FULL_RATE: u32 = 1 << 7;
+pub const XE_CW_SYSTOLIC_BF16_TF32: u32 = 1 << 8;
+
+/// Emit a 40-DWORD `COMPUTE_WALKER` packet with explicit XMX/DPAS/FP64 systolic flags.
+/// Returns `40` on success, or `0` if `out.len() < 40`.
+pub fn xe_emit_compute_walker_with_flags(
+    out: &mut [u32],
+    spec: &XeComputeWalkerSpec,
+    xmx_flags: u32,
+) -> usize {
+    let n = xe_emit_compute_walker(out, spec);
+    if n == COMPUTE_WALKER_DWORDS {
+        if let Some(dw4) = out.get_mut(4) {
+            *dw4 |= xmx_flags & (XE_CW_XMX_DPAS_ENABLE | XE_CW_FP64_FULL_RATE | XE_CW_SYSTOLIC_BF16_TF32);
+        }
+    }
+    n
+}
+
 /// Write a single 10-DWORD BCS `MEM_COPY` packet into `pkt`.
 #[inline]
 fn write_bcs_mem_copy_pkt(
@@ -802,6 +1259,29 @@ pub const fn xe_guc_lrc_desc(lrca_ggtt: u64, ctx_id: u32, engine_class: u8) -> u
         | (lrca_ggtt & LRCA_MASK)
         | (((ctx_id as u64) & 0xffff) << 32)
         | (((engine_class as u64) & 0xf) << 48)
+}
+
+/// Encode a 64-bit multi-tile GuC LRC descriptor with explicit `tile_mask` in bits `[59:52]`.
+#[inline]
+pub const fn xe_guc_lrc_desc_tile(
+    lrca_ggtt: u64,
+    ctx_id: u32,
+    engine_class: u8,
+    tile_mask: u8,
+) -> u64 {
+    xe_guc_lrc_desc(lrca_ggtt, ctx_id, engine_class) | (((tile_mask as u64) & 0xff) << 52)
+}
+
+/// Encode a 4-DWORD GuC H2G multi-tile context schedule payload (`[ctx_id, tile_eng, batch_lo, batch_hi]`).
+#[inline]
+pub const fn xe_guc_multi_tile_sched_payload(
+    ctx_id: u32,
+    tile_id: u8,
+    engine_class: u8,
+    batch_va: u64,
+) -> [u32; 4] {
+    let tile_eng = ((tile_id as u32) & 0xff) | (((engine_class as u32) & 0xf) << 8);
+    [ctx_id, tile_eng, (batch_va as u32) & !3u32, (batch_va >> 32) as u32]
 }
 
 pub const GUC_ACTION_H2G_SCHED_CONTEXT: u16 = 0x1000;
@@ -1223,5 +1703,101 @@ mod tests {
 
         assert!(xe_guc_ctb_decode(&[0u32; 1]).is_none());
         assert!(xe_guc_ctb_decode(&[0, 0]).is_none());
+    }
+
+    #[test]
+    fn device_capabilities_and_tile_topology_cover_all_xe_skus() {
+        assert_eq!(core::mem::size_of::<XeTileTopology>(), 8);
+        assert_eq!(core::mem::size_of::<XeDeviceCapabilities>(), 24);
+
+        let max1550 = XeDeviceCapabilities::from_pci_device_id(0x0bd5);
+        assert_eq!(max1550.arch, XeArchGen::XeHpc);
+        assert_eq!(max1550.memory_kind, XeMemoryKind::Hbm2e);
+        assert!(max1550.supports_57bit_va());
+        assert!(max1550.supports_1g_pages());
+        assert_eq!(max1550.max_page_size_bytes(), 1u64 << 30);
+        assert_eq!(max1550.num_tiles, 2);
+        assert_eq!(max1550.full_rate_fp64, 1);
+        assert_eq!(max1550.topology.supports_p2p_xelink, 1);
+        assert_eq!(max1550.total_eus(), 512);
+
+        let max1100 = XeDeviceCapabilities::from_pci_device_id(0x0bd6);
+        assert_eq!(max1100.arch, XeArchGen::XeHpc);
+        assert_eq!(max1100.num_tiles, 1);
+        assert_eq!(max1100.vram_gib, 48);
+
+        let flex170 = XeDeviceCapabilities::from_pci_device_id(0x56c0);
+        assert_eq!(flex170.arch, XeArchGen::XeFlex);
+        assert_eq!(flex170.memory_kind, XeMemoryKind::Gddr6);
+        assert!(!flex170.supports_57bit_va());
+        assert!(!flex170.supports_1g_pages());
+        assert_eq!(flex170.max_page_size_bytes(), 2 * 1024 * 1024);
+
+        let flex140 = XeDeviceCapabilities::from_pci_device_id(0x56c1);
+        assert_eq!(flex140.arch, XeArchGen::XeFlex);
+        assert_eq!(flex140.vram_gib, 12);
+
+        let a770 = XeDeviceCapabilities::from_pci_device_id(0x56a0);
+        assert_eq!(a770.arch, XeArchGen::XeHpgAlchemist);
+        assert_eq!(a770.vram_gib, 16);
+        let a750 = XeDeviceCapabilities::from_pci_device_id(0x56a1);
+        assert_eq!(a750.vram_gib, 8);
+        let pro_a60 = XeDeviceCapabilities::from_pci_device_id(0x56b1);
+        assert_eq!(pro_a60.vram_gib, 6);
+
+        let cel = XeDeviceCapabilities::from_pci_device_id(0xe310);
+        assert_eq!(cel.arch, XeArchGen::Xe3Celestial);
+        assert_eq!(cel.memory_kind, XeMemoryKind::Gddr7);
+        assert_eq!(cel.vram_gib, 24);
+        assert!(!cel.supports_57bit_va());
+
+        let xe3p_srv = XeDeviceCapabilities::from_pci_device_id(0xe3c0);
+        assert_eq!(xe3p_srv.arch, XeArchGen::Xe3p);
+        assert_eq!(xe3p_srv.memory_kind, XeMemoryKind::Hbm3e);
+        assert_eq!(xe3p_srv.vram_gib, 288);
+        assert_eq!(xe3p_srv.num_tiles, 2);
+        assert!(xe3p_srv.supports_57bit_va());
+        assert!(xe3p_srv.supports_1g_pages());
+        assert_eq!(xe3p_srv.full_rate_fp64, 1);
+
+        let xe3p_pro = XeDeviceCapabilities::from_pci_device_id(0xe3d0);
+        assert_eq!(xe3p_pro.arch, XeArchGen::Xe3p);
+        assert_eq!(xe3p_pro.memory_kind, XeMemoryKind::Lpddr5x);
+        assert_eq!(xe3p_pro.vram_gib, 64);
+        assert!(xe3p_pro.supports_57bit_va());
+    }
+
+    #[test]
+    fn multi_tile_lrc_sched_and_xmx_compute_walker_flags() {
+        let lrc = xe_guc_lrc_desc_tile(0x00ab_c000, 0x19, XE_ENGINE_CLASS_CCS, 0b11);
+        assert_eq!((lrc >> 52) & 0xff, 0b11);
+        assert_eq!((lrc >> 48) & 0xf, XE_ENGINE_CLASS_CCS as u64);
+        assert_eq!((lrc >> 32) & 0xffff, 0x19);
+
+        let sched = xe_guc_multi_tile_sched_payload(0x19, 1, XE_ENGINE_CLASS_CCS, 0x200_0000_4000);
+        assert_eq!(sched[0], 0x19);
+        assert_eq!(sched[1], 1 | ((XE_ENGINE_CLASS_CCS as u32) << 8));
+        assert_eq!(sched[2], 0x4000);
+        assert_eq!(sched[3], 0x200);
+
+        let spec = XeComputeWalkerSpec {
+            kernel_start_va: 0x1000_0000,
+            indirect_data_va: 0x1001_0000,
+            post_sync_va: 0,
+            post_sync_imm: 0,
+            inline_data: [0; 8],
+            group_count: [4, 2, 1],
+            local_size: [32, 1, 1],
+            indirect_data_len: 64,
+            simd_size: 32,
+            slm_size_kb: 16,
+            barrier_count: 1,
+            use_inline_data: 0,
+        };
+        let mut pkt = [0u32; COMPUTE_WALKER_DWORDS];
+        let flags = XE_CW_XMX_DPAS_ENABLE | XE_CW_FP64_FULL_RATE | XE_CW_SYSTOLIC_BF16_TF32;
+        assert_eq!(xe_emit_compute_walker_with_flags(&mut pkt, &spec, flags), COMPUTE_WALKER_DWORDS);
+        assert_eq!(pkt[4] & flags, flags);
+        assert_eq!(xe_emit_compute_walker_with_flags(&mut pkt[..10], &spec, flags), 0);
     }
 }

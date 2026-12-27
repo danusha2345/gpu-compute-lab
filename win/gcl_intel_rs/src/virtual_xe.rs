@@ -32,7 +32,9 @@ use intel_xe::{
 };
 
 use crate::level_zero::{
-    GIB, RecordedCommand, XeBackend, XeDeviceDescriptor, ZeMemoryType, ZeResult,
+    GIB, RecordedCommand, ZE_DEVICE_P2P_PROPERTY_FLAG_ACCESS,
+    ZE_DEVICE_P2P_PROPERTY_FLAG_ATOMICS, ZE_DEVICE_P2P_PROPERTY_FLAG_XELINK, XeBackend,
+    XeDeviceDescriptor, ZeMemoryType, ZeResult,
 };
 
 const PAGE_4K: u64 = 1 << XE_PAGE_SHIFT_4K;
@@ -382,13 +384,23 @@ pub struct VirtualXeBackend {
 }
 
 impl Default for VirtualXeBackend {
-    /// Default 6-GPU virtual Intel fleet:
+    /// Default 16-GPU virtual Intel fleet (indices 0..=5 preserved identically):
     /// - 0: Intel GPU D270 "Crescent Island" (Xe3P, 160 GiB LPDDR5X, 57-bit VA)
     /// - 1: Intel GPU D270 "Crescent Island" (Xe3P, 480 GiB LPDDR5X, 57-bit VA)
     /// - 2: Intel Arc Pro B70 (Xe2 Battlemage G31, 32 GiB GDDR6, 48-bit VA)
     /// - 3: Intel Arc Pro B60 (Xe2 Battlemage G21, 24 GiB GDDR6, 48-bit VA)
     /// - 4: Intel Arc B580 (Xe2 Battlemage G21, 12 GiB GDDR6, 48-bit VA)
     /// - 5: Intel Arc B570 (Xe2 Battlemage G21, 10 GiB GDDR6, 48-bit VA)
+    /// - 6: Intel Data Center GPU Max 1550 (Xe-HPC, 128 GiB HBM2e, 57-bit VA)
+    /// - 7: Intel Data Center GPU Max 1100 (Xe-HPC, 48 GiB HBM2e, 57-bit VA)
+    /// - 8: Intel Data Center GPU Flex 170 (ATS-M, 16 GiB GDDR6, 48-bit VA)
+    /// - 9: Intel Data Center GPU Flex 140 (ATS-M, 12 GiB GDDR6, 48-bit VA)
+    /// - 10: Intel Arc A770 (Xe-HPG Alchemist, 16 GiB GDDR6, 48-bit VA)
+    /// - 11: Intel Arc A750 (Xe-HPG Alchemist, 8 GiB GDDR6, 48-bit VA)
+    /// - 12: Intel Arc Pro A60 (Xe-HPG Alchemist, 6 GiB GDDR6, 48-bit VA)
+    /// - 13: Intel Arc Celestial (Xe3, 24 GiB GDDR7, 48-bit VA)
+    /// - 14: Intel Data Center GPU Xe3P Server (Xe3P, 288 GiB HBM3e, 57-bit VA)
+    /// - 15: Intel Data Center GPU Xe3P Pro (Xe3P, 64 GiB LPDDR5X/GDDR7, 57-bit VA)
     fn default() -> Self {
         Self::with_devices(vec![
             XeDeviceDescriptor::intel_d270_160gib(0),
@@ -397,8 +409,24 @@ impl Default for VirtualXeBackend {
             XeDeviceDescriptor::intel_arc_pro_b60_24gib(3),
             XeDeviceDescriptor::intel_arc_b580_12gib(4),
             XeDeviceDescriptor::intel_arc_b570_10gib(5),
+            XeDeviceDescriptor::intel_max_1550_128gib(6),
+            XeDeviceDescriptor::intel_max_1100_48gib(7),
+            XeDeviceDescriptor::intel_flex_170_16gib(8),
+            XeDeviceDescriptor::intel_flex_140_12gib(9),
+            XeDeviceDescriptor::intel_arc_a770_16gib(10),
+            XeDeviceDescriptor::intel_arc_a750_8gib(11),
+            XeDeviceDescriptor::intel_arc_pro_a60_6gib(12),
+            XeDeviceDescriptor::intel_xe3_celestial_24gib(13),
+            XeDeviceDescriptor::intel_xe3p_server_288gib(14),
+            XeDeviceDescriptor::intel_xe3p_pro_64gib(15),
         ])
     }
+}
+
+fn is_57bit_xelink_device(device_id: u32) -> bool {
+    (0x0BD0..=0x0BDF).contains(&device_id)
+        || (0xD270..=0xD29F).contains(&device_id)
+        || (0xE380..=0xE3FF).contains(&device_id)
 }
 
 impl VirtualXeBackend {
@@ -407,12 +435,11 @@ impl VirtualXeBackend {
         let mut devices = Vec::with_capacity(descs.len());
 
         for (i, desc) in descs.into_iter().enumerate() {
-            let is_xe3p = (desc.device_id & 0xFFF0) == 0xD270
-                || (desc.device_id & 0xFF80) == 0xE380
-                || desc.vram_bytes >= 128 * GIB
+            let supports_57bit = is_57bit_xelink_device(desc.device_id)
                 || desc.name.contains("Xe3P")
-                || desc.name.contains("D270");
-            let va_bits = if is_xe3p { XE_VA_BITS_57 } else { XE_VA_BITS_48 };
+                || desc.name.contains("D270")
+                || desc.name.contains("Xe-HPC");
+            let va_bits = if supports_57bit { XE_VA_BITS_57 } else { XE_VA_BITS_48 };
             let mut ppgtt = VirtualPpgtt::new(va_bits);
             let mut guc = VirtualGucCtb::default();
 
@@ -999,6 +1026,34 @@ impl XeBackend for VirtualXeBackend {
         device_a < self.devices.len() && device_b < self.devices.len()
     }
 
+    fn p2p_properties(&self, device_a: usize, device_b: usize) -> u32 {
+        let (Some(a), Some(b)) = (self.devices.get(device_a), self.devices.get(device_b)) else {
+            return 0;
+        };
+        let xelink_a = is_57bit_xelink_device(a.desc.device_id);
+        let xelink_b = is_57bit_xelink_device(b.desc.device_id);
+        if device_a == device_b {
+            let mut flags = ZE_DEVICE_P2P_PROPERTY_FLAG_ACCESS | ZE_DEVICE_P2P_PROPERTY_FLAG_ATOMICS;
+            if xelink_a {
+                flags |= ZE_DEVICE_P2P_PROPERTY_FLAG_XELINK;
+            }
+            return flags;
+        }
+        let same_hpc = (0x0BD0..=0x0BDF).contains(&a.desc.device_id)
+            && (0x0BD0..=0x0BDF).contains(&b.desc.device_id);
+        let same_xe3p = ((0xD270..=0xD29F).contains(&a.desc.device_id)
+            || (0xE380..=0xE3FF).contains(&a.desc.device_id))
+            && ((0xD270..=0xD29F).contains(&b.desc.device_id)
+                || (0xE380..=0xE3FF).contains(&b.desc.device_id));
+        if (same_hpc || same_xe3p) && xelink_a && xelink_b {
+            ZE_DEVICE_P2P_PROPERTY_FLAG_ACCESS
+                | ZE_DEVICE_P2P_PROPERTY_FLAG_ATOMICS
+                | ZE_DEVICE_P2P_PROPERTY_FLAG_XELINK
+        } else {
+            ZE_DEVICE_P2P_PROPERTY_FLAG_ACCESS
+        }
+    }
+
     fn free_mem(&mut self, ptr: u64) -> Result<(), ZeResult> {
         let alloc = self
             .allocations
@@ -1290,21 +1345,35 @@ kernels:
         rt.ze_init(0).unwrap();
         let drv = rt.ze_driver_get().unwrap()[0];
         let devs = rt.ze_device_get(drv).unwrap();
-        assert_eq!(devs.len(), 6);
+        assert_eq!(devs.len(), 16);
 
         let expected = [
-            ("D270", 160 * GIB, XE_VA_BITS_57),
-            ("D270", 480 * GIB, XE_VA_BITS_57),
-            ("B70", 32 * GIB, XE_VA_BITS_48),
-            ("B60", 24 * GIB, XE_VA_BITS_48),
-            ("B580", 12 * GIB, XE_VA_BITS_48),
-            ("B570", 10 * GIB, XE_VA_BITS_48),
+            ("D270", 0xD270u32, 160 * GIB, XE_VA_BITS_57, "LPDDR5X"),
+            ("D270", 0xD271, 480 * GIB, XE_VA_BITS_57, "LPDDR5X"),
+            ("B70", 0xE212, 32 * GIB, XE_VA_BITS_48, "GDDR6"),
+            ("B60", 0xE211, 24 * GIB, XE_VA_BITS_48, "GDDR6"),
+            ("B580", 0xE20B, 12 * GIB, XE_VA_BITS_48, "GDDR6"),
+            ("B570", 0xE20C, 10 * GIB, XE_VA_BITS_48, "GDDR6"),
+            ("Max 1550", 0x0BD5, 128 * GIB, XE_VA_BITS_57, "HBM2e"),
+            ("Max 1100", 0x0BD6, 48 * GIB, XE_VA_BITS_57, "HBM2e"),
+            ("Flex 170", 0x56C0, 16 * GIB, XE_VA_BITS_48, "GDDR6"),
+            ("Flex 140", 0x56C1, 12 * GIB, XE_VA_BITS_48, "GDDR6"),
+            ("A770", 0x56A0, 16 * GIB, XE_VA_BITS_48, "GDDR6"),
+            ("A750", 0x56A1, 8 * GIB, XE_VA_BITS_48, "GDDR6"),
+            ("Pro A60", 0x56B1, 6 * GIB, XE_VA_BITS_48, "GDDR6"),
+            ("Celestial", 0xE310, 24 * GIB, XE_VA_BITS_48, "GDDR7"),
+            ("Xe3P Server", 0xE3C0, 288 * GIB, XE_VA_BITS_57, "HBM3e"),
+            ("Xe3P Pro", 0xE3D0, 64 * GIB, XE_VA_BITS_57, "LPDDR5X"),
         ];
-        for (i, (needle, vram, va_bits)) in expected.iter().enumerate() {
+        for (i, (needle, dev_id, vram, va_bits, mem_needle)) in expected.iter().enumerate() {
             let props = rt.ze_device_get_properties(devs[i]).unwrap();
             assert!(props.name_str().contains(needle), "slot {i}: {}", props.name_str());
+            assert_eq!(props.device_id, *dev_id);
             assert_eq!(props.max_mem_alloc_size, *vram);
             assert_eq!(rt.backend().device_va_bits(i), Some(*va_bits));
+            let mprops = rt.ze_device_get_memory_properties(devs[i]).unwrap();
+            assert_eq!(mprops[0].total_size, *vram);
+            assert!(mprops[0].name_str().contains(mem_needle));
             let qgroups = rt.ze_device_get_command_queue_group_properties(devs[i]).unwrap();
             assert_eq!(qgroups.len(), 2); // CCS + BCS
         }
@@ -1562,5 +1631,107 @@ kernels:
         ];
         let tok = backend.submit_commands(0, 0, &cmds).unwrap();
         backend.synchronize_submission(tok, u64::MAX).unwrap();
+    }
+
+    #[test]
+    fn virtual_xe_all_16_gpus_ppgtt_zebin_walker_bcs_and_p2p_properties() {
+        let mut rt = LevelZeroRuntime::new(VirtualXeBackend::default());
+        rt.ze_init(0).unwrap();
+        let drv = rt.ze_driver_get().unwrap()[0];
+        let devs = rt.ze_device_get(drv).unwrap();
+        assert_eq!(devs.len(), 16);
+
+        let ctx = rt.ze_context_create(drv, &ZeContextDesc::default()).unwrap();
+        let ddesc = ZeDeviceMemAllocDesc::default();
+        let hdesc = ZeHostMemAllocDesc::default();
+        let zebin = build_gcl_step_zebin();
+
+        // Verify 57-bit vs 48-bit PPGTT allocation + ZEBin COMPUTE_WALKER + BCS_MEM_COPY on every device
+        for (i, &dev) in devs.iter().enumerate() {
+            let va_bits = rt.backend().device_va_bits(i).unwrap();
+            let dev_buf = rt.ze_mem_alloc_device(ctx, &ddesc, 4096, 4096, dev).unwrap();
+            if va_bits == XE_VA_BITS_57 {
+                assert!(dev_buf >= (1u64 << 48), "slot {i} expected 57-bit PML5 VA");
+            } else {
+                assert!(dev_buf < (1u64 << 48), "slot {i} expected 48-bit VA");
+            }
+            let host_buf = rt.ze_mem_alloc_host(ctx, &hdesc, 4096, 4096).unwrap();
+
+            let n_words = 64u32;
+            let steps = 5u32;
+            let input: Vec<u32> = (0..n_words).map(|k| k.wrapping_mul(2654435761) ^ (i as u32)).collect();
+            let mut expected = input.clone();
+            for (idx, x) in expected.iter_mut().enumerate() {
+                for _ in 0..steps {
+                    *x = x.wrapping_mul(1664525).wrapping_add(1013904223) ^ (idx as u32);
+                }
+            }
+            let mut raw_in = Vec::with_capacity(input.len() * 4);
+            for &w in &input {
+                raw_in.extend_from_slice(&w.to_le_bytes());
+            }
+            rt.backend_mut().write_va(i, host_buf, &raw_in).unwrap();
+
+            let module = rt.ze_module_create(ctx, dev, ZeModuleFormat::Native, &zebin).unwrap();
+            let kernel = rt.ze_kernel_create(module, "gcl_step").unwrap();
+            rt.ze_kernel_set_group_size(kernel, 64, 1, 1).unwrap();
+            rt.ze_kernel_set_argument_value(kernel, 0, &dev_buf.to_le_bytes()).unwrap();
+            rt.ze_kernel_set_argument_value(kernel, 1, &n_words.to_le_bytes()).unwrap();
+            rt.ze_kernel_set_argument_value(kernel, 2, &steps.to_le_bytes()).unwrap();
+
+            let q = rt.ze_command_queue_create(ctx, dev, &ZeCommandQueueDesc::default()).unwrap();
+            let cl = rt.ze_command_list_create(ctx, dev, &ZeCommandListDesc::default()).unwrap();
+            rt.ze_command_list_append_memory_copy(cl, dev_buf, host_buf, 256, None, &[]).unwrap();
+            rt.ze_command_list_append_barrier(cl, None, &[]).unwrap();
+            rt.ze_command_list_append_launch_kernel(
+                cl,
+                kernel,
+                ZeGroupCount { group_count_x: 1, group_count_y: 1, group_count_z: 1 },
+                None,
+                &[],
+            ).unwrap();
+            rt.ze_command_list_append_barrier(cl, None, &[]).unwrap();
+            rt.ze_command_list_append_memory_copy(cl, host_buf, dev_buf, 256, None, &[]).unwrap();
+            rt.ze_command_list_close(cl).unwrap();
+
+            let fence = rt.ze_fence_create(q, &ZeFenceDesc::default()).unwrap();
+            rt.ze_command_queue_execute_command_lists(q, &[cl], Some(fence)).unwrap();
+            rt.ze_fence_host_synchronize(fence, u64::MAX).unwrap();
+
+            let mut raw_out = vec![0u8; 256];
+            rt.backend_mut().read_va(i, host_buf, &mut raw_out).unwrap();
+            let got: Vec<u32> = raw_out
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            assert_eq!(got, expected, "mismatch on virtual GPU slot {i}");
+
+            rt.ze_mem_free(ctx, dev_buf).unwrap();
+            rt.ze_mem_free(ctx, host_buf).unwrap();
+        }
+
+        // Verify 1 GiB huge-page mapping on Xe-HPC Max 1550 [6] & Xe3P Server 288 GiB [14]
+        let pages_before = rt.backend().stats().ppgtt_1g_pages_mapped;
+        let max_va = rt.ze_mem_alloc_device(ctx, &ddesc, 64 * GIB, PAGE_1G, devs[6]).unwrap();
+        let srv_va = rt.ze_mem_alloc_device(ctx, &ddesc, 200 * GIB, PAGE_1G, devs[14]).unwrap();
+        assert_eq!(rt.backend().stats().ppgtt_1g_pages_mapped, pages_before + 264);
+        let (srv_props, srv_owner) = rt.ze_mem_get_alloc_properties(ctx, srv_va + 150 * GIB).unwrap();
+        assert_eq!(srv_props.page_size, PAGE_1G);
+        assert_eq!(srv_owner, Some(devs[14]));
+        rt.ze_mem_free(ctx, max_va).unwrap();
+        rt.ze_mem_free(ctx, srv_va).unwrap();
+
+        // Verify P2P properties: Xe-Link coherent fabric for Max 1550 <-> Max 1100 and Xe3P Server <-> Xe3P Pro
+        let p2p_hpc = rt.ze_device_get_p2p_properties(devs[6], devs[7]).unwrap();
+        assert_ne!(p2p_hpc.flags & ZE_DEVICE_P2P_PROPERTY_FLAG_ACCESS, 0);
+        assert_ne!(p2p_hpc.flags & ZE_DEVICE_P2P_PROPERTY_FLAG_ATOMICS, 0);
+        assert_ne!(p2p_hpc.flags & ZE_DEVICE_P2P_PROPERTY_FLAG_XELINK, 0);
+
+        let p2p_xe3p = rt.ze_device_get_p2p_properties(devs[14], devs[15]).unwrap();
+        assert_ne!(p2p_xe3p.flags & ZE_DEVICE_P2P_PROPERTY_FLAG_XELINK, 0);
+
+        // PCIe-only peer access for Alchemist A770 [10] <-> Flex 170 [8]
+        let p2p_pcie = rt.ze_device_get_p2p_properties(devs[10], devs[8]).unwrap();
+        assert_eq!(p2p_pcie.flags, ZE_DEVICE_P2P_PROPERTY_FLAG_ACCESS);
     }
 }

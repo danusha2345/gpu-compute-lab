@@ -72,6 +72,32 @@ pub enum ZeStructureType {
     MemoryAllocationProperties = 0x18,
     ModuleDesc = 0x1A,
     KernelDesc = 0x1C,
+    DeviceP2pProperties = 0x1E,
+}
+
+/// Level Zero P2P capability flags (`ze_device_p2p_property_flags_t`).
+pub const ZE_DEVICE_P2P_PROPERTY_FLAG_ACCESS: u32 = 1 << 0;
+pub const ZE_DEVICE_P2P_PROPERTY_FLAG_ATOMICS: u32 = 1 << 1;
+/// Extended interconnect flag indicating coherent Xe-Link fabric vs PCIe-only peer access.
+pub const ZE_DEVICE_P2P_PROPERTY_FLAG_XELINK: u32 = 1 << 2;
+
+/// Level Zero peer-to-peer device properties (`ze_device_p2p_properties_t`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZeDeviceP2pProperties {
+    pub stype: ZeStructureType,
+    pub p_next: *mut c_void,
+    pub flags: u32,
+}
+
+impl Default for ZeDeviceP2pProperties {
+    fn default() -> Self {
+        Self {
+            stype: ZeStructureType::DeviceP2pProperties,
+            p_next: std::ptr::null_mut(),
+            flags: 0,
+        }
+    }
 }
 
 /// Level Zero USM allocation type (`ze_memory_type_t`).
@@ -628,6 +654,196 @@ impl XeDeviceDescriptor {
         }
     }
 
+    /// Intel Data Center GPU Max 1550 (Xe-HPC Ponte Vecchio, 2-tile) - 128 GiB HBM2e.
+    pub fn intel_max_1550_128gib(slot: u8) -> Self {
+        Self {
+            name: "Intel(R) Data Center GPU Max 1550 (Xe-HPC 128GB)".to_string(),
+            memory_name: "HBM2e 128GiB".to_string(),
+            device_id: 0x0BD5,
+            core_clock_rate_mhz: 1600,
+            memory_clock_rate_mhz: 3200,
+            memory_bus_width_bits: 4096,
+            vram_bytes: 128 * GIB,
+            num_slices: 8,
+            num_subslices_per_slice: 8,
+            num_eus_per_subslice: 8,
+            num_threads_per_eu: 8,
+            simd_width: 32,
+            uuid: [0x80, 0x86, 0x0B, 0xD5, 0x01, 0x28, 0, 0, 0, 0, 0, 0, 0, 0, 0, slot],
+        }
+    }
+
+    /// Intel Data Center GPU Max 1100 (Xe-HPC Ponte Vecchio, 1-tile) - 48 GiB HBM2e.
+    pub fn intel_max_1100_48gib(slot: u8) -> Self {
+        Self {
+            name: "Intel(R) Data Center GPU Max 1100 (Xe-HPC 48GB)".to_string(),
+            memory_name: "HBM2e 48GiB".to_string(),
+            device_id: 0x0BD6,
+            core_clock_rate_mhz: 1550,
+            memory_clock_rate_mhz: 3200,
+            memory_bus_width_bits: 3072,
+            vram_bytes: 48 * GIB,
+            num_slices: 4,
+            num_subslices_per_slice: 7,
+            num_eus_per_subslice: 8,
+            num_threads_per_eu: 8,
+            simd_width: 32,
+            uuid: [0x80, 0x86, 0x0B, 0xD6, 0x00, 0x48, 0, 0, 0, 0, 0, 0, 0, 0, 0, slot],
+        }
+    }
+
+    /// Intel Data Center GPU Flex 170 (ATS-M) - 16 GiB GDDR6.
+    pub fn intel_flex_170_16gib(slot: u8) -> Self {
+        Self {
+            name: "Intel(R) Data Center GPU Flex 170 (16GB)".to_string(),
+            memory_name: "GDDR6 16GiB".to_string(),
+            device_id: 0x56C0,
+            core_clock_rate_mhz: 1950,
+            memory_clock_rate_mhz: 16000,
+            memory_bus_width_bits: 256,
+            vram_bytes: 16 * GIB,
+            num_slices: 8,
+            num_subslices_per_slice: 4,
+            num_eus_per_subslice: 16,
+            num_threads_per_eu: 8,
+            simd_width: 16,
+            uuid: [0x80, 0x86, 0x56, 0xC0, 0x00, 0x16, 0, 0, 0, 0, 0, 0, 0, 0, 0, slot],
+        }
+    }
+
+    /// Intel Data Center GPU Flex 140 (ATS-M) - 12 GiB GDDR6.
+    pub fn intel_flex_140_12gib(slot: u8) -> Self {
+        Self {
+            name: "Intel(R) Data Center GPU Flex 140 (12GB)".to_string(),
+            memory_name: "GDDR6 12GiB".to_string(),
+            device_id: 0x56C1,
+            core_clock_rate_mhz: 1800,
+            memory_clock_rate_mhz: 14000,
+            memory_bus_width_bits: 192,
+            vram_bytes: 12 * GIB,
+            num_slices: 4,
+            num_subslices_per_slice: 4,
+            num_eus_per_subslice: 16,
+            num_threads_per_eu: 8,
+            simd_width: 16,
+            uuid: [0x80, 0x86, 0x56, 0xC1, 0x00, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, slot],
+        }
+    }
+
+    /// Intel Arc A770 (Xe-HPG Alchemist) - 16 GiB GDDR6.
+    pub fn intel_arc_a770_16gib(slot: u8) -> Self {
+        Self {
+            name: "Intel(R) Arc(TM) A770 Graphics (Alchemist 16GB)".to_string(),
+            memory_name: "GDDR6 16GiB".to_string(),
+            device_id: 0x56A0,
+            core_clock_rate_mhz: 2100,
+            memory_clock_rate_mhz: 17500,
+            memory_bus_width_bits: 256,
+            vram_bytes: 16 * GIB,
+            num_slices: 8,
+            num_subslices_per_slice: 4,
+            num_eus_per_subslice: 16,
+            num_threads_per_eu: 8,
+            simd_width: 16,
+            uuid: [0x80, 0x86, 0x56, 0xA0, 0x00, 0x16, 0, 0, 0, 0, 0, 0, 0, 0, 0, slot],
+        }
+    }
+
+    /// Intel Arc A750 (Xe-HPG Alchemist) - 8 GiB GDDR6.
+    pub fn intel_arc_a750_8gib(slot: u8) -> Self {
+        Self {
+            name: "Intel(R) Arc(TM) A750 Graphics (Alchemist 8GB)".to_string(),
+            memory_name: "GDDR6 8GiB".to_string(),
+            device_id: 0x56A1,
+            core_clock_rate_mhz: 2050,
+            memory_clock_rate_mhz: 16000,
+            memory_bus_width_bits: 256,
+            vram_bytes: 8 * GIB,
+            num_slices: 7,
+            num_subslices_per_slice: 4,
+            num_eus_per_subslice: 16,
+            num_threads_per_eu: 8,
+            simd_width: 16,
+            uuid: [0x80, 0x86, 0x56, 0xA1, 0x00, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0, slot],
+        }
+    }
+
+    /// Intel Arc Pro A60 (Xe-HPG Alchemist Workstation) - 6 GiB GDDR6.
+    pub fn intel_arc_pro_a60_6gib(slot: u8) -> Self {
+        Self {
+            name: "Intel(R) Arc(TM) Pro A60 Graphics (Alchemist 6GB)".to_string(),
+            memory_name: "GDDR6 6GiB".to_string(),
+            device_id: 0x56B1,
+            core_clock_rate_mhz: 2000,
+            memory_clock_rate_mhz: 16000,
+            memory_bus_width_bits: 192,
+            vram_bytes: 6 * GIB,
+            num_slices: 4,
+            num_subslices_per_slice: 4,
+            num_eus_per_subslice: 16,
+            num_threads_per_eu: 8,
+            simd_width: 16,
+            uuid: [0x80, 0x86, 0x56, 0xB1, 0x00, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, slot],
+        }
+    }
+
+    /// Intel Arc Celestial discrete (Xe3) - 24 GiB GDDR7.
+    pub fn intel_xe3_celestial_24gib(slot: u8) -> Self {
+        Self {
+            name: "Intel(R) Arc(TM) Celestial Graphics (Xe3 24GB)".to_string(),
+            memory_name: "GDDR7 24GiB".to_string(),
+            device_id: 0xE310,
+            core_clock_rate_mhz: 2800,
+            memory_clock_rate_mhz: 28000,
+            memory_bus_width_bits: 384,
+            vram_bytes: 24 * GIB,
+            num_slices: 8,
+            num_subslices_per_slice: 4,
+            num_eus_per_subslice: 8,
+            num_threads_per_eu: 8,
+            simd_width: 32,
+            uuid: [0x80, 0x86, 0xE3, 0x10, 0x00, 0x24, 0, 0, 0, 0, 0, 0, 0, 0, 0, slot],
+        }
+    }
+
+    /// Intel Data Center GPU Xe3P Server - 288 GiB HBM3e.
+    pub fn intel_xe3p_server_288gib(slot: u8) -> Self {
+        Self {
+            name: "Intel(R) Data Center GPU Xe3P Server (288GB)".to_string(),
+            memory_name: "HBM3e 288GiB".to_string(),
+            device_id: 0xE3C0,
+            core_clock_rate_mhz: 2500,
+            memory_clock_rate_mhz: 9600,
+            memory_bus_width_bits: 6144,
+            vram_bytes: 288 * GIB,
+            num_slices: 16,
+            num_subslices_per_slice: 8,
+            num_eus_per_subslice: 8,
+            num_threads_per_eu: 8,
+            simd_width: 32,
+            uuid: [0x80, 0x86, 0xE3, 0xC0, 0x02, 0x88, 0, 0, 0, 0, 0, 0, 0, 0, 0, slot],
+        }
+    }
+
+    /// Intel Data Center GPU Xe3P Pro Workstation - 64 GiB LPDDR5X/GDDR7.
+    pub fn intel_xe3p_pro_64gib(slot: u8) -> Self {
+        Self {
+            name: "Intel(R) Data Center GPU Xe3P Pro (64GB)".to_string(),
+            memory_name: "LPDDR5X/GDDR7 64GiB".to_string(),
+            device_id: 0xE3D0,
+            core_clock_rate_mhz: 2450,
+            memory_clock_rate_mhz: 12000,
+            memory_bus_width_bits: 512,
+            vram_bytes: 64 * GIB,
+            num_slices: 10,
+            num_subslices_per_slice: 4,
+            num_eus_per_subslice: 8,
+            num_threads_per_eu: 8,
+            simd_width: 32,
+            uuid: [0x80, 0x86, 0xE3, 0xD0, 0x00, 0x64, 0, 0, 0, 0, 0, 0, 0, 0, 0, slot],
+        }
+    }
+
     /// Converts this descriptor into standard [`ZeDeviceProperties`].
     pub fn to_device_properties(&self) -> ZeDeviceProperties {
         ZeDeviceProperties {
@@ -736,6 +952,17 @@ pub trait XeBackend {
     /// Returns whether `device_a` can directly access peer VRAM on `device_b`.
     fn can_access_peer(&self, device_a: usize, device_b: usize) -> bool {
         device_a == device_b
+    }
+
+    /// Returns `ze_device_p2p_property_flags_t` for `(device_a, device_b)`.
+    fn p2p_properties(&self, device_a: usize, device_b: usize) -> u32 {
+        if device_a == device_b {
+            ZE_DEVICE_P2P_PROPERTY_FLAG_ACCESS | ZE_DEVICE_P2P_PROPERTY_FLAG_ATOMICS
+        } else if self.can_access_peer(device_a, device_b) {
+            ZE_DEVICE_P2P_PROPERTY_FLAG_ACCESS
+        } else {
+            0
+        }
     }
 
     /// Frees a device or host allocation by its 64-bit address.
@@ -1280,6 +1507,22 @@ impl<B: XeBackend> LevelZeroRuntime<B> {
         let a = self.device_index(device)?;
         let b = self.device_index(peer_device)?;
         Ok(self.backend.can_access_peer(a, b))
+    }
+
+    /// `zeDeviceGetP2PProperties`
+    pub fn ze_device_get_p2p_properties(
+        &self,
+        device: DeviceHandle,
+        peer_device: DeviceHandle,
+    ) -> Result<ZeDeviceP2pProperties, ZeResult> {
+        self.require_init()?;
+        let a = self.device_index(device)?;
+        let b = self.device_index(peer_device)?;
+        Ok(ZeDeviceP2pProperties {
+            stype: ZeStructureType::DeviceP2pProperties,
+            p_next: std::ptr::null_mut(),
+            flags: self.backend.p2p_properties(a, b),
+        })
     }
 
     /// `zeContextCreate`
@@ -2528,5 +2771,43 @@ kernels:
         assert_eq!(exec.len(), 2);
         assert_eq!(exec[0].0, 1); // D270 480 GiB
         assert_eq!(exec[1].0, 2); // Arc Pro B70 32 GiB
+    }
+
+    #[test]
+    fn p2p_properties_and_high_end_xe_descriptors_validate() {
+        assert_eq!(size_of::<ZeDeviceP2pProperties>(), 24);
+        assert_eq!(align_of::<ZeDeviceP2pProperties>(), 8);
+
+        let descs = [
+            (XeDeviceDescriptor::intel_max_1550_128gib(0), 0x0BD5, 128 * GIB, 32, 4096),
+            (XeDeviceDescriptor::intel_max_1100_48gib(1), 0x0BD6, 48 * GIB, 32, 3072),
+            (XeDeviceDescriptor::intel_flex_170_16gib(2), 0x56C0, 16 * GIB, 16, 256),
+            (XeDeviceDescriptor::intel_flex_140_12gib(3), 0x56C1, 12 * GIB, 16, 192),
+            (XeDeviceDescriptor::intel_arc_a770_16gib(4), 0x56A0, 16 * GIB, 16, 256),
+            (XeDeviceDescriptor::intel_arc_a750_8gib(5), 0x56A1, 8 * GIB, 16, 256),
+            (XeDeviceDescriptor::intel_arc_pro_a60_6gib(6), 0x56B1, 6 * GIB, 16, 192),
+            (XeDeviceDescriptor::intel_xe3_celestial_24gib(7), 0xE310, 24 * GIB, 32, 384),
+            (XeDeviceDescriptor::intel_xe3p_server_288gib(8), 0xE3C0, 288 * GIB, 32, 6144),
+            (XeDeviceDescriptor::intel_xe3p_pro_64gib(9), 0xE3D0, 64 * GIB, 32, 512),
+        ];
+        for (d, id, vram, simd, bus) in &descs {
+            let dp = d.to_device_properties();
+            let mp = d.to_memory_properties();
+            assert_eq!(dp.device_id, *id);
+            assert_eq!(dp.max_mem_alloc_size, *vram);
+            assert_eq!(dp.physical_eu_simd_width, *simd);
+            assert_eq!(mp.total_size, *vram);
+            assert_eq!(mp.max_bus_width, *bus);
+        }
+
+        let mut rt = LevelZeroRuntime::default();
+        rt.ze_init(0).unwrap();
+        let drv = rt.ze_driver_get().unwrap()[0];
+        let devs = rt.ze_device_get(drv).unwrap();
+        let p_same = rt.ze_device_get_p2p_properties(devs[0], devs[0]).unwrap();
+        assert_ne!(p_same.flags & ZE_DEVICE_P2P_PROPERTY_FLAG_ACCESS, 0);
+        assert_ne!(p_same.flags & ZE_DEVICE_P2P_PROPERTY_FLAG_ATOMICS, 0);
+        let p_peer = rt.ze_device_get_p2p_properties(devs[0], devs[1]).unwrap();
+        assert_ne!(p_peer.flags & ZE_DEVICE_P2P_PROPERTY_FLAG_ACCESS, 0);
     }
 }

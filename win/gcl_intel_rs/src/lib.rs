@@ -16,8 +16,10 @@ pub use level_zero::{
     CommandListHandle, CommandQueueHandle, ContextHandle, DeviceHandle, DriverHandle, EventHandle,
     EventPoolHandle, FenceHandle, KernelHandle, LevelZeroRuntime, MockXeBackend, ModuleHandle,
     RecordedCommand, XeBackend, XeDeviceDescriptor, ZeCommandListDesc, ZeCommandQueueDesc,
-    ZeCommandQueueGroupProperties, ZeContextDesc, ZeDeviceMemAllocDesc, ZeDeviceMemoryProperties,
-    ZeDeviceProperties, ZeDeviceType, ZeDeviceUuid, ZeEventDesc, ZeEventPoolDesc, ZeFenceDesc,
+    ZE_DEVICE_P2P_PROPERTY_FLAG_ACCESS, ZE_DEVICE_P2P_PROPERTY_FLAG_ATOMICS,
+    ZE_DEVICE_P2P_PROPERTY_FLAG_XELINK, ZeCommandQueueGroupProperties, ZeContextDesc,
+    ZeDeviceMemAllocDesc, ZeDeviceMemoryProperties, ZeDeviceP2pProperties, ZeDeviceProperties,
+    ZeDeviceType, ZeDeviceUuid, ZeEventDesc, ZeEventPoolDesc, ZeFenceDesc,
     ZeGroupCount, ZeHostMemAllocDesc, ZeKernelDesc, ZeMemoryAllocProperties, ZeMemoryType,
     ZeModuleDesc, ZeModuleFormat, ZeResult, ZeStructureType,
 };

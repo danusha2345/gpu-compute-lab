@@ -9,7 +9,8 @@ use crate::level_zero::{
     CommandListHandle, CommandQueueHandle, ContextHandle, DeviceHandle, DriverHandle, EventHandle,
     EventPoolHandle, FenceHandle, KernelHandle, LevelZeroRuntime, MockXeBackend, ModuleHandle,
     ZeCommandListDesc, ZeCommandQueueDesc, ZeCommandQueueGroupProperties, ZeContextDesc,
-    ZeDeviceMemAllocDesc, ZeDeviceMemoryProperties, ZeDeviceProperties, ZeEventDesc,
+    ZeDeviceMemAllocDesc, ZeDeviceMemoryProperties, ZeDeviceP2pProperties, ZeDeviceProperties,
+    ZeEventDesc,
     ZeEventPoolDesc, ZeFenceDesc, ZeGroupCount, ZeHostMemAllocDesc, ZeKernelDesc,
     ZeMemoryAllocProperties, ZeModuleDesc, ZeResult,
 };
@@ -819,6 +820,38 @@ pub unsafe extern "C" fn zeDeviceCanAccessPeer(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeDeviceGetP2PProperties(
+    h_device: ZeDeviceHandle,
+    h_peer_device: ZeDeviceHandle,
+    p_p2p_properties: *mut ZeDeviceP2pProperties,
+) -> ZeResult {
+    let dev = match from_ptr(h_device) {
+        Ok(id) => DeviceHandle(id),
+        Err(e) => return e,
+    };
+    let peer = match from_ptr(h_peer_device) {
+        Ok(id) => DeviceHandle(id),
+        Err(e) => return e,
+    };
+    if p_p2p_properties.is_null() {
+        return ZeResult::ErrorInvalidNullPointer;
+    }
+    let rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    match rt.ze_device_get_p2p_properties(dev, peer) {
+        Ok(props) => {
+            unsafe {
+                *p_p2p_properties = props;
+            }
+            ZeResult::Success
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn zeMemAllocHost(
     h_context: ZeContextHandle,
     host_desc: *const ZeHostMemAllocDesc,
@@ -1510,10 +1543,17 @@ kernels:
             assert_eq!(qg_props[0].num_queues, 4);
             assert_eq!(qg_props[1].num_queues, 2);
 
-            // P2P peer access check
+            // P2P peer access & properties check
             let mut can_peer = 0u8;
             assert_eq!(zeDeviceCanAccessPeer(devs[0], devs[1], &mut can_peer), ZeResult::Success);
             assert_eq!(can_peer, 1);
+            let mut p2p_props = ZeDeviceP2pProperties::default();
+            assert_eq!(zeDeviceGetP2PProperties(devs[0], devs[1], &mut p2p_props), ZeResult::Success);
+            assert_ne!(p2p_props.flags & crate::level_zero::ZE_DEVICE_P2P_PROPERTY_FLAG_ACCESS, 0);
+            assert_eq!(
+                zeDeviceGetP2PProperties(devs[0], devs[1], ptr::null_mut()),
+                ZeResult::ErrorInvalidNullPointer
+            );
 
             // Context + USM host & shared allocs + properties query
             let cdesc = ZeContextDesc::default();

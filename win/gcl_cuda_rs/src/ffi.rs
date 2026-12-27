@@ -1526,6 +1526,127 @@ pub extern "C" fn gcl_cuda_rs_xfer_plan_peer_leg(
         um_ready != 0,
     )
 }
+
+// --- graph_exec FFI ---
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_graph_classify_action(kind: u8) -> u32 {
+    crate::graph_exec::classify_graph_action(kind)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_graph_summarize_actions(
+    kinds: *const u8,
+    count: usize,
+    out: *mut crate::graph_exec::GraphActionSummary,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    let Some(ks) = (unsafe { slice_from_raw(kinds, count) }) else {
+        return 0;
+    };
+    let res = crate::graph_exec::summarize_graph_actions(ks);
+    unsafe {
+        *out = res;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_graph_plan_instantiate(
+    inp: *const crate::graph_exec::GraphInstPlanIn,
+    out: *mut crate::graph_exec::GraphInstPlanOut,
+) -> i32 {
+    if inp.is_null() || !inp.is_aligned() || out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    let res = crate::graph_exec::plan_graph_instantiate(unsafe { &*inp });
+    unsafe {
+        *out = res;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_graph_plan_launch_path(
+    inp: *const crate::graph_exec::GraphLaunchPathIn,
+    out: *mut crate::graph_exec::GraphLaunchPathOut,
+) -> i32 {
+    if inp.is_null() || !inp.is_aligned() || out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    let res = crate::graph_exec::plan_graph_launch_path(unsafe { &*inp });
+    unsafe {
+        *out = res;
+    }
+    1
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_graph_topo_sort(
+    node_count: u32,
+    edges: *const u32,
+    edge_count: usize,
+    out_order: *mut u32,
+    order_cap: usize,
+    out_levels: *mut u32,
+    levels_cap: usize,
+    out_res: *mut crate::graph_exec::GraphTopoResult,
+) -> i32 {
+    if out_res.is_null() || !out_res.is_aligned() {
+        return 0;
+    }
+    let Some(edge_slice) = (unsafe { slice_from_raw(edges, edge_count) }) else {
+        return 0;
+    };
+    let Some(order_slice) = (unsafe { slice_from_raw_mut(out_order, order_cap) }) else {
+        return 0;
+    };
+    let levels_opt = if out_levels.is_null() && levels_cap == 0 {
+        None
+    } else {
+        let Some(lv) = (unsafe { slice_from_raw_mut(out_levels, levels_cap) }) else {
+            return 0;
+        };
+        Some(lv)
+    };
+    let res = crate::graph_exec::topo_sort_graph(node_count, edge_slice, order_slice, levels_opt);
+    unsafe {
+        *out_res = res;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_graph_plan_replay_run(
+    window: *const crate::graph_exec::GraphNodeMeta,
+    window_len: usize,
+    window_off: u32,
+    total_count: u32,
+    max_batch: u32,
+    respect_stream_boundary: i32,
+    out: *mut crate::graph_exec::GraphReplayRunPlan,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    let Some(win) = (unsafe { slice_from_raw(window, window_len) }) else {
+        return 0;
+    };
+    let res = crate::graph_exec::plan_host_replay_run(
+        win,
+        window_off,
+        total_count,
+        max_batch,
+        respect_stream_boundary != 0,
+    );
+    unsafe {
+        *out = res;
+    }
+    1
+}
 #[cfg(test)]
 mod tests {
     use super::*;

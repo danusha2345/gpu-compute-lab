@@ -7,6 +7,7 @@ pub mod fatbin;
 pub mod ffi;
 pub mod buf_index;
 pub mod graph_dag;
+pub mod graph_exec;
 pub mod graph_fuse;
 pub mod lz4;
 pub mod mem_ops;
@@ -341,6 +342,88 @@ mod tests {
         assert_eq!(
             gcl_cuda_rs_xfer_plan_peer_leg(0, 0, 64, 0, 0, 0),
             XFER_OP_STAGE_D2H
+        );
+
+        use super::graph_exec::{
+            GraphActionSummary, GraphInstPlanIn, GraphInstPlanOut, GraphLaunchPathIn,
+            GraphLaunchPathOut, GraphNodeMeta, GraphReplayRunPlan, GraphTopoResult,
+            ACTION_CLASS_KERNEL, TOPO_OK,
+        };
+
+        assert_eq!(gcl_cuda_rs_graph_classify_action(0), ACTION_CLASS_KERNEL);
+        let mut gsum = GraphActionSummary::default();
+        assert_eq!(gcl_cuda_rs_graph_summarize_actions(ptr::null(), 4, &mut gsum), 0);
+        assert_eq!(gcl_cuda_rs_graph_summarize_actions(ptr::null(), 0, ptr::null_mut()), 0);
+        assert_eq!(gcl_cuda_rs_graph_summarize_actions(ptr::null(), 0, &mut gsum), 1);
+
+        let ginst_in = GraphInstPlanIn::default();
+        let mut ginst_out = GraphInstPlanOut::default();
+        assert_eq!(gcl_cuda_rs_graph_plan_instantiate(ptr::null(), &mut ginst_out), 0);
+        assert_eq!(gcl_cuda_rs_graph_plan_instantiate(&ginst_in, ptr::null_mut()), 0);
+        assert_eq!(gcl_cuda_rs_graph_plan_instantiate(&ginst_in, &mut ginst_out), 1);
+
+        let glp_in = GraphLaunchPathIn::default();
+        let mut glp_out = GraphLaunchPathOut::default();
+        assert_eq!(gcl_cuda_rs_graph_plan_launch_path(ptr::null(), &mut glp_out), 0);
+        assert_eq!(gcl_cuda_rs_graph_plan_launch_path(&glp_in, ptr::null_mut()), 0);
+        assert_eq!(gcl_cuda_rs_graph_plan_launch_path(&glp_in, &mut glp_out), 1);
+
+        let mut topo_res = GraphTopoResult::default();
+        let mut topo_ord = [0u32; 4];
+        assert_eq!(
+            gcl_cuda_rs_graph_topo_sort(
+                2,
+                ptr::null(),
+                1,
+                topo_ord.as_mut_ptr(),
+                4,
+                ptr::null_mut(),
+                0,
+                &mut topo_res
+            ),
+            0
+        );
+        assert_eq!(
+            gcl_cuda_rs_graph_topo_sort(
+                0,
+                ptr::null(),
+                0,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut()
+            ),
+            0
+        );
+        assert_eq!(
+            gcl_cuda_rs_graph_topo_sort(
+                0,
+                ptr::null(),
+                0,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                0,
+                &mut topo_res
+            ),
+            1
+        );
+        assert_eq!(topo_res.status, TOPO_OK);
+
+        let gmeta = GraphNodeMeta::default();
+        let mut rplan = GraphReplayRunPlan::default();
+        assert_eq!(
+            gcl_cuda_rs_graph_plan_replay_run(ptr::null(), 1, 0, 1, 64, 0, &mut rplan),
+            0
+        );
+        assert_eq!(
+            gcl_cuda_rs_graph_plan_replay_run(&gmeta, 1, 0, 1, 64, 0, ptr::null_mut()),
+            0
+        );
+        assert_eq!(
+            gcl_cuda_rs_graph_plan_replay_run(&gmeta, 1, 0, 1, 64, 0, &mut rplan),
+            1
         );
     }
 }

@@ -736,6 +736,106 @@ extern int32_t gcl_cuda_rs_xfer_plan_h2d_async(const gcl_rs_h2da_plan_in *inp, g
 extern int32_t gcl_cuda_rs_xfer_plan_d2h_async(const gcl_rs_d2ha_plan_in *inp, gcl_rs_d2ha_plan_out *out);
 extern int32_t gcl_cuda_rs_xfer_plan_peer(const gcl_rs_peer_plan_in *inp, gcl_rs_peer_plan_out *out);
 extern uint32_t gcl_cuda_rs_xfer_plan_peer_leg(int32_t has_uva, uint64_t off, uint64_t len, int32_t is_write, int32_t peer_enabled, int32_t um_ready);
+
+/* Stage 3 Rust graph_exec FFI (win/gcl_cuda_rs/src/graph_exec.rs) */
+enum {
+    GCL_RS_GRAPH_INST_HW_READY       = 1U << 0,
+    GCL_RS_GRAPH_INST_NO_VRAM_GRAPH  = 1U << 1,
+    GCL_RS_GRAPH_INST_EXPLICIT_ORDER = 1U << 2,
+    GCL_RS_GRAPH_INST_NO_DAG         = 1U << 3,
+    GCL_RS_GRAPH_INST_NO_GRAPH_READ  = 1U << 4,
+    GCL_RS_GRAPH_INST_NO_PEER_BAR1   = 1U << 5
+};
+enum {
+    GCL_RS_LAUNCH_PATH_HOST_REPLAY   = 0U,
+    GCL_RS_LAUNCH_PATH_VRAM_GRAPH    = 1U,
+    GCL_RS_LAUNCH_PATH_UM_GRAPH_RING = 2U,
+    GCL_RS_LAUNCH_PATH_K9_DAG        = 3U
+};
+enum {
+    GCL_RS_GRAPH_LP_NO_VRAM_GRAPH  = 1U << 0,
+    GCL_RS_GRAPH_LP_NO_UM_GRAPH    = 1U << 1,
+    GCL_RS_GRAPH_LP_NO_K9_COALESCE = 1U << 2,
+    GCL_RS_GRAPH_LP_UM_READY       = 1U << 3,
+    GCL_RS_GRAPH_LP_UM_HANDLES_OK  = 1U << 4
+};
+enum {
+    GCL_RS_REPLAY_MODE_SKIP             = 0U,
+    GCL_RS_REPLAY_MODE_AUX              = 1U,
+    GCL_RS_REPLAY_MODE_VRAM_SEG         = 2U,
+    GCL_RS_REPLAY_MODE_FAST_SINGLE      = 3U,
+    GCL_RS_REPLAY_MODE_BATCH_SYNC       = 4U,
+    GCL_RS_REPLAY_MODE_BATCH_ASYNC_TAIL = 5U
+};
+typedef struct {
+    uint32_t node_count;
+    int32_t  dev;
+    int32_t  ndevs;
+    uint32_t flags;
+} gcl_rs_graph_inst_in;
+typedef char gcl_rs_graph_inst_in_size_check[(sizeof(gcl_rs_graph_inst_in) == 16) ? 1 : -1];
+
+typedef struct {
+    uint32_t build_vram_segments;
+    uint32_t try_fuse_tail_read;
+    uint32_t allow_dag_schedule;
+    uint32_t allow_peer_bar1_fuse;
+} gcl_rs_graph_inst_out;
+typedef char gcl_rs_graph_inst_out_size_check[(sizeof(gcl_rs_graph_inst_out) == 16) ? 1 : -1];
+
+typedef struct {
+    uint32_t n_actions;
+    uint32_t seg_handle;
+    uint64_t seg_start_qmd_va;
+    uint64_t seg_dag_push_va;
+    uint32_t seg_dag_push_words;
+    uint32_t um_push_bytes;
+    uint32_t flags;
+    uint32_t pad;
+} gcl_rs_graph_lp_in;
+typedef char gcl_rs_graph_lp_in_size_check[(sizeof(gcl_rs_graph_lp_in) == 40) ? 1 : -1];
+
+typedef struct {
+    uint32_t path;
+    uint32_t is_um_dag;
+    uint32_t gr_ring_cap;
+    uint32_t gr_ring_pg;
+    uint32_t max_k9;
+    uint32_t pad;
+} gcl_rs_graph_lp_out;
+typedef char gcl_rs_graph_lp_out_size_check[(sizeof(gcl_rs_graph_lp_out) == 24) ? 1 : -1];
+
+typedef struct {
+    uint32_t status;
+    uint32_t sorted_count;
+    uint32_t num_levels;
+    uint32_t edge_count;
+} gcl_rs_graph_topo_res;
+typedef char gcl_rs_graph_topo_res_size_check[(sizeof(gcl_rs_graph_topo_res) == 16) ? 1 : -1];
+
+typedef struct {
+    uint8_t  kind;
+    uint8_t  disabled;
+    uint8_t  stream_idx;
+    uint8_t  dev_idx;
+    uint32_t seg_handle;
+} gcl_rs_graph_node_meta;
+typedef char gcl_rs_graph_node_meta_size_check[(sizeof(gcl_rs_graph_node_meta) == 8) ? 1 : -1];
+
+typedef struct {
+    uint32_t run_len;
+    uint32_t exec_mode;
+    uint32_t async_tail;
+    uint32_t action_class;
+    uint32_t stop_reason;
+    uint32_t pad;
+} gcl_rs_graph_replay_plan;
+typedef char gcl_rs_graph_replay_plan_size_check[(sizeof(gcl_rs_graph_replay_plan) == 24) ? 1 : -1];
+
+extern int32_t gcl_cuda_rs_graph_plan_instantiate(const gcl_rs_graph_inst_in *inp, gcl_rs_graph_inst_out *out);
+extern int32_t gcl_cuda_rs_graph_plan_launch_path(const gcl_rs_graph_lp_in *inp, gcl_rs_graph_lp_out *out);
+extern int32_t gcl_cuda_rs_graph_topo_sort(uint32_t node_count, const uint32_t *edges, size_t edge_count, uint32_t *out_order, size_t order_cap, uint32_t *out_levels, size_t levels_cap, gcl_rs_graph_topo_res *out_res);
+extern int32_t gcl_cuda_rs_graph_plan_replay_run(const gcl_rs_graph_node_meta *window, size_t window_len, uint32_t window_off, uint32_t total_count, uint32_t max_batch, int32_t respect_stream_boundary, gcl_rs_graph_replay_plan *out);
 static int g_w32_enabled = -1;
 static inline int gcl_w32_on(void) {
     if (g_w32_enabled < 0) {
@@ -8345,9 +8445,38 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
     memset(ex->seg_dag_push_va, 0, sizeof(ex->seg_dag_push_va));
     memset(ex->seg_dag_push_words, 0, sizeof(ex->seg_dag_push_words));
     memset(ex->node_seg_start, 0xFF, sizeof(ex->node_seg_start));
-    if (!getenv("GCL6_NO_VRAM_GRAPH") && ex->count >= 2 && ex->dev >= 0 && ex->dev < g_ndevs && g_devs[ex->dev].hw_ready) {
+    if (ex->count > 0U && ex->edge_count > 0U) {
+        uint32_t topo_stack[256];
+        uint32_t *topo_ord = (ex->count <= 256U) ? topo_stack : (uint32_t *)malloc((size_t)ex->count * sizeof(uint32_t));
+        gcl_rs_graph_topo_res tres;
+        memset(&tres, 0, sizeof(tres));
+        int topo_ok = topo_ord && gcl_cuda_rs_graph_topo_sort(
+            ex->count, ex->edges, (size_t)ex->edge_count, topo_ord, (size_t)ex->count, NULL, 0U, &tres) && tres.status == 0U;
+        if (topo_ord && topo_ord != topo_stack) free(topo_ord);
+        if (!topo_ok) {
+            gcl_graph_free_aux_owned(ex);
+            if (ex->meta && InterlockedDecrement(&ex->meta->refcnt) == 0) free(ex->meta);
+            free(ex);
+            return CUDA_ERROR_INVALID_VALUE;
+        }
+    }
+    gcl_rs_graph_inst_in gi_in;
+    gcl_rs_graph_inst_out gi_out;
+    gi_in.node_count = ex->count;
+    gi_in.dev = ex->dev;
+    gi_in.ndevs = g_ndevs;
+    gi_in.flags = 0U;
+    if (ex->dev >= 0 && ex->dev < g_ndevs && g_devs[ex->dev].hw_ready) gi_in.flags |= GCL_RS_GRAPH_INST_HW_READY;
+    if (getenv("GCL6_NO_VRAM_GRAPH")) gi_in.flags |= GCL_RS_GRAPH_INST_NO_VRAM_GRAPH;
+    if (ex->explicit_order) gi_in.flags |= GCL_RS_GRAPH_INST_EXPLICIT_ORDER;
+    if (getenv("GCL6_NO_DAG")) gi_in.flags |= GCL_RS_GRAPH_INST_NO_DAG;
+    if (getenv("GCL6_NO_GRAPH_READ")) gi_in.flags |= GCL_RS_GRAPH_INST_NO_GRAPH_READ;
+    if (getenv("GCL6_NO_PEER_BAR1")) gi_in.flags |= GCL_RS_GRAPH_INST_NO_PEER_BAR1;
+    memset(&gi_out, 0, sizeof(gi_out));
+    gcl_cuda_rs_graph_plan_instantiate(&gi_in, &gi_out);
+    if (gi_out.build_vram_segments) {
         gcl_drv_dev *dc = &g_devs[ex->dev];
-        gcl_graph_fuse_read(ex);
+        if (gi_out.try_fuse_tail_read) gcl_graph_fuse_read(ex);
         /* Fuse 16-byte-aligned same-device D2D aux nodes directly into the VRAM graph! */
         for (uint32_t i = 0; i < ex->count; i++) {
             if (ex->aux[i].kind == 1) {
@@ -8374,7 +8503,7 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
                         ex->aux[i].kind = 0;
                     }
                 }
-            } else if (ex->aux[i].kind == 15 && !getenv("GCL6_NO_PEER_BAR1")) {
+            } else if (ex->aux[i].kind == 15 && gi_out.allow_peer_bar1_fuse) {
                 int sdev = (int)ex->aux[i].sp, ddev = (int)ex->aux[i].dp;
                 uint64_t so = 0, doff = 0;
                 gcl_drv_buf *bs = find_buf_dev(ex->aux[i].src, sdev, &so);
@@ -8507,7 +8636,7 @@ DLLEXPORT CUresult cuGraphInstantiate(CUgraphExec *phGraphExec, CUgraph hGraph, 
             while (off + run < ex->count && run < 2048U && ex->aux[off + run].kind == 0) run++;
             if (run >= 2U) {
                 /* Pack universal hardware-semaphore multi-stream DAG schedule into rep[3] */
-                if (!ex->explicit_order && !getenv("GCL6_NO_DAG")) {
+                if (gi_out.allow_dag_schedule) {
                     static int g_dag_dep_join = -1;
                     if (g_dag_dep_join < 0) g_dag_dep_join = getenv("GCL6_DAG_DEP_JOIN") ? 1 : 0;
                     uint64_t dag_stack[256];
@@ -9069,13 +9198,29 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
             int um_gr_done = 0;
             uint32_t um_gr_tag = 0U;
             static int g_no_um_graph = -1;
+            static int g_no_k9_coalesce = -1;
             if (g_no_um_graph < 0) g_no_um_graph = (getenv("GCL6_NO_UM_GPFIFO") || getenv("GCL6_NO_UM_GRAPH")) ? 1 : 0;
+            if (g_no_k9_coalesce < 0) g_no_k9_coalesce = getenv("GCL6_NO_K9_COALESCE") ? 1 : 0;
             uint32_t next_off = off + g->seg_len[off];
-            int is_um_dag = (g->seg_dag_push_va[off] != 0ULL && g->seg_dag_push_words[off] > 0U);
-            if (!g_no_um_graph && dc->um_ready && (g->seg_start_qmd_va[off] != 0ULL || is_um_dag) &&
-                dc->um.push_va != 0ULL && dc->um.push_bytes >= (24U * 4096U) &&
-                dc->um.sem_va != 0ULL && dc->um.ring_va != 0ULL &&
-                dc->um.userd_va != 0ULL && dc->um.doorbell_va != 0ULL) {
+            gcl_rs_graph_lp_in lp_in;
+            gcl_rs_graph_lp_out lp_out;
+            lp_in.n_actions = g->seg_len[off];
+            lp_in.seg_handle = g->seg_handle[off];
+            lp_in.seg_start_qmd_va = g->seg_start_qmd_va[off];
+            lp_in.seg_dag_push_va = g->seg_dag_push_va[off];
+            lp_in.seg_dag_push_words = g->seg_dag_push_words[off];
+            lp_in.um_push_bytes = dc->um.push_bytes;
+            lp_in.flags = 0U;
+            lp_in.pad = 0U;
+            if (g_no_um_graph) lp_in.flags |= GCL_RS_GRAPH_LP_NO_UM_GRAPH;
+            if (g_no_k9_coalesce) lp_in.flags |= GCL_RS_GRAPH_LP_NO_K9_COALESCE;
+            if (dc->um_ready) lp_in.flags |= GCL_RS_GRAPH_LP_UM_READY;
+            if (dc->um.push_va != 0ULL && dc->um.sem_va != 0ULL && dc->um.ring_va != 0ULL &&
+                dc->um.userd_va != 0ULL && dc->um.doorbell_va != 0ULL) lp_in.flags |= GCL_RS_GRAPH_LP_UM_HANDLES_OK;
+            memset(&lp_out, 0, sizeof(lp_out));
+            gcl_cuda_rs_graph_plan_launch_path(&lp_in, &lp_out);
+            int is_um_dag = (lp_out.is_um_dag != 0U);
+            if (lp_out.path == GCL_RS_LAUNCH_PATH_UM_GRAPH_RING || lp_out.path == GCL_RS_LAUNCH_PATH_K9_DAG) {
                 CRITICAL_SECTION *ucs = gcl_dev_um_cs(dc);
                 if (ucs) EnterCriticalSection(ucs);
                 volatile uint32_t *um_state = (volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x100);
@@ -9089,8 +9234,8 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                         dc->um_gr_ring_next = 0U;
                         dc->um_gr_ring_epoch = dc->um_epoch;
                     }
-                    uint32_t gr_ring_cap = (dc->um.push_bytes >= (32U * 4096U)) ? 256U : 32U;
-                    uint32_t gr_ring_pg = (gr_ring_cap == 256U) ? 24U : 23U;
+                    uint32_t gr_ring_cap = lp_out.gr_ring_cap;
+                    uint32_t gr_ring_pg = lp_out.gr_ring_pg;
                     uint32_t rslot = dc->um_gr_ring_next & (gr_ring_cap - 1U);
                     int slot_ok = 1;
                     uint32_t seg_wt = (g->seg_last_epoch[off] == dc->um_epoch) ? g->seg_last_tag[off] : 0U;
@@ -9138,8 +9283,8 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                         gcl_rs_k9_seg_in k9_segs[64];
                         uint32_t k9_n = 0U;
                         uint32_t k9_end = off + g->seg_len[off];
-                        if (is_um_dag && tag > 1U && !getenv("GCL6_NO_K9_COALESCE")) {
-                            uint32_t max_k9 = (gr_ring_cap >= 128U) ? 64U : 8U;
+                        if (lp_out.path == GCL_RS_LAUNCH_PATH_K9_DAG && tag > 1U) {
+                            uint32_t max_k9 = lp_out.max_k9;
                             uint32_t cur = off;
                             while (k9_n < max_k9 && cur < g->count && !g->disabled[cur] &&
                                    g->seg_handle[cur] && !g->seg_dirty[cur] &&
@@ -9335,16 +9480,29 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
             off = next_off;
             continue;
         }
-        uint32_t chunk = 0;
-        while (off + chunk < g->count && chunk < gcap && !g->disabled[off + chunk] && !g->seg_handle[off + chunk] && g->aux[off + chunk].kind == 0) chunk++;
+        uint32_t avail = g->count - off;
+        if (avail > gcap) avail = gcap;
+        gcl_rs_graph_node_meta rwin[GCL_MAX_BATCH];
+        for (uint32_t wi = 0; wi < avail; wi++) {
+            uint32_t gi = off + wi;
+            rwin[wi].kind = g->aux[gi].kind;
+            rwin[wi].disabled = g->disabled[gi];
+            rwin[wi].stream_idx = g->node_stream[gi];
+            rwin[wi].dev_idx = (uint8_t)g->dev;
+            rwin[wi].seg_handle = g->seg_handle[gi];
+        }
+        gcl_rs_graph_replay_plan rplan;
+        memset(&rplan, 0, sizeof(rplan));
+        gcl_cuda_rs_graph_plan_replay_run(rwin, (size_t)avail, off, g->count, gcap, 0, &rplan);
+        uint32_t chunk = rplan.run_len ? rplan.run_len : 1U;
         snprintf(dc->last_kern, sizeof(dc->last_kern), "%s", g->node_fn[off] ? g->node_fn[off]->name : "?");
         int use_dev_cs = dc->dev_cs_init;
         if (use_dev_cs) EnterCriticalSection(&dc->dev_cs); else if (g_cs_init) EnterCriticalSection(&g_um_cs);
         /* The host may have to signal a running kernel after GraphLaunch
          * returns. FAST blocks until completion. Use a tagged asynchronous
          * submission for the final run, even for one kernel. */
-        int async_tail = off + chunk == g->count;
-        if (chunk == 1 && !async_tail) {
+        int async_tail = (int)rplan.async_tail;
+        if (rplan.exec_mode == GCL_RS_REPLAY_MODE_FAST_SINGLE) {
             gp_k1++;
             if (!gcl_ioctl(dc->h, IOCTL_GCL6_LAUNCH_FAST,
                                  &g->nodes[off], sizeof(GCL6_LAUNCH_EX),

@@ -1309,6 +1309,223 @@ pub unsafe extern "C" fn gcl_cuda_rs_patch_sass_relocs(
     )
 }
 
+// --- ring_sched FFI ---
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ring_check_eligible(
+    pre: *const crate::ring_sched::UmPrecond,
+    items: *const crate::ring_sched::UmBatchItemMeta,
+    n_items: u32,
+    out: *mut crate::ring_sched::UmEligibility,
+) -> i32 {
+    if pre.is_null() || !pre.is_aligned() || out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    let Some(items_slice) = (unsafe { slice_from_raw(items, n_items as usize) }) else {
+        return 0;
+    };
+    let res = crate::ring_sched::check_um_eligible(unsafe { &*pre }, items_slice);
+    unsafe {
+        *out = res;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ring_prepare_batch(
+    st: *mut crate::ring_sched::UmRingState,
+    um_epoch: u64,
+    state_tag: u32,
+    bt0: u32,
+    bt1: u32,
+    n: u32,
+    has_ext_cb: i32,
+    out: *mut crate::ring_sched::UmBatchAlloc,
+) -> i32 {
+    if st.is_null() || !st.is_aligned() || out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    let res = crate::ring_sched::prepare_batch(
+        unsafe { &mut *st },
+        um_epoch,
+        state_tag,
+        bt0,
+        bt1,
+        n,
+        has_ext_cb != 0,
+    );
+    unsafe {
+        *out = res;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ring_step_tag(
+    st: *mut crate::ring_sched::UmRingState,
+    prev_tag: u32,
+    cur_put: u32,
+    out: *mut crate::ring_sched::UmTagStep,
+) -> i32 {
+    if st.is_null() || !st.is_aligned() || out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    let res = crate::ring_sched::step_tag(unsafe { &mut *st }, prev_tag, cur_put);
+    unsafe {
+        *out = res;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ring_commit_batch(
+    st: *mut crate::ring_sched::UmRingState,
+    slot_base: u32,
+    push_slot: u32,
+    n: u32,
+    tag: u32,
+    ext_cb_slots: *const i32,
+    ext_cb_len: u32,
+    out: *mut crate::ring_sched::UmCommitOut,
+) -> i32 {
+    if st.is_null() || !st.is_aligned() || out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    let Some(ext_slice) = (unsafe { slice_from_raw(ext_cb_slots, ext_cb_len as usize) }) else {
+        return 0;
+    };
+    let res = crate::ring_sched::commit_batch(
+        unsafe { &mut *st },
+        slot_base,
+        push_slot,
+        n,
+        tag,
+        ext_slice,
+    );
+    unsafe {
+        *out = res;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ring_alloc_ext_cb(
+    st: *mut crate::ring_sched::UmRingState,
+    out_slot: *mut u32,
+    out_wait_tag: *mut u32,
+) -> i32 {
+    if st.is_null()
+        || !st.is_aligned()
+        || out_slot.is_null()
+        || !out_slot.is_aligned()
+        || out_wait_tag.is_null()
+        || !out_wait_tag.is_aligned()
+    {
+        return 0;
+    }
+    let (slot, wt) = crate::ring_sched::alloc_ext_cb_slot(unsafe { &mut *st });
+    unsafe {
+        *out_slot = slot;
+        *out_wait_tag = wt;
+    }
+    1
+}
+
+// --- xfer_plan FFI ---
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_xfer_plan_h2d(
+    inp: *const crate::xfer_plan::H2dPlanIn,
+    out: *mut crate::xfer_plan::H2dPlanOut,
+) -> i32 {
+    if inp.is_null() || !inp.is_aligned() || out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    let res = crate::xfer_plan::plan_h2d(unsafe { &*inp });
+    unsafe {
+        *out = res;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_xfer_plan_d2h(
+    inp: *const crate::xfer_plan::D2hPlanIn,
+    out: *mut crate::xfer_plan::D2hPlanOut,
+) -> i32 {
+    if inp.is_null() || !inp.is_aligned() || out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    let res = crate::xfer_plan::plan_d2h(unsafe { &*inp });
+    unsafe {
+        *out = res;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_xfer_plan_h2d_async(
+    inp: *const crate::xfer_plan::H2dAsyncPlanIn,
+    out: *mut crate::xfer_plan::H2dAsyncPlanOut,
+) -> i32 {
+    if inp.is_null() || !inp.is_aligned() || out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    let res = crate::xfer_plan::plan_h2d_async(unsafe { &*inp });
+    unsafe {
+        *out = res;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_xfer_plan_d2h_async(
+    inp: *const crate::xfer_plan::D2hAsyncPlanIn,
+    out: *mut crate::xfer_plan::D2hAsyncPlanOut,
+) -> i32 {
+    if inp.is_null() || !inp.is_aligned() || out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    let res = crate::xfer_plan::plan_d2h_async(unsafe { &*inp });
+    unsafe {
+        *out = res;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_xfer_plan_peer(
+    inp: *const crate::xfer_plan::PeerPlanIn,
+    out: *mut crate::xfer_plan::PeerPlanOut,
+) -> i32 {
+    if inp.is_null() || !inp.is_aligned() || out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    let res = crate::xfer_plan::plan_peer(unsafe { &*inp });
+    unsafe {
+        *out = res;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_xfer_plan_peer_leg(
+    has_uva: i32,
+    off: u64,
+    len: u64,
+    is_write: i32,
+    peer_enabled: i32,
+    um_ready: i32,
+) -> u32 {
+    crate::xfer_plan::plan_peer_leg(
+        has_uva != 0,
+        off,
+        len,
+        is_write != 0,
+        peer_enabled != 0,
+        um_ready != 0,
+    )
+}
 #[cfg(test)]
 mod tests {
     use super::*;

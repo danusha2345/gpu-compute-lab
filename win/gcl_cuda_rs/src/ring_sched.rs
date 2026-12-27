@@ -1,0 +1,713 @@
+//! Pure `no_std` userspace GPFIFO ring scheduler and eligibility planner.
+//!
+//! Mirrors `win/gcl_kmdf/gcl_nvcuda.c` lines 824-825 and 885-1127 bit-for-bit.
+
+pub const GCL_UM_MAX_BATCH: u32 = 32;
+pub const GCL_UM_SLOTS: u32 = 64;
+pub const GCL_UM_PUSH_SLOTS: u32 = 32;
+pub const GCL_UM_EXT_CB_SLOTS: u32 = 64;
+pub const GCL_UM_LMEM_MAX_RAW: u32 = 0x00FF_FDA0;
+pub const GCL_UM_PROG_COPY: u32 = 0xFFFF;
+pub const GCL_UM_WAIT_MS_DEFAULT: u32 = 3000;
+pub const GCL_UM_WAIT_MS_EXT_CB: u32 = 10_000;
+
+pub const UM_OK: u32 = 0;
+pub const UM_REJ_N32: u32 = 1;
+pub const UM_REJ_TLB_DIRTY: u32 = 2;
+pub const UM_REJ_PRECOND: u32 = 3;
+pub const UM_REJ_LMEM_OVERFLOW: u32 = 4;
+pub const UM_REJ_NOCODE: u32 = 5;
+pub const UM_REJ_NOLM: u32 = 6;
+pub const UM_REJ_PARAM_BYTES: u32 = 7;
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct UmBatchItemMeta {
+    pub lmem_bytes: u32,
+    pub prog_id: u32,
+    pub param_bytes: u32,
+    pub pad: u32,
+    pub code_va: u64,
+    pub ext_cb_va: u64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct UmPrecond {
+    pub no_um_env: u32,
+    pub um_ready: u32,
+    pub push_va: u64,
+    pub push_bytes: u32,
+    pub cb_bytes: u32,
+    pub qmd_bytes: u32,
+    pub um_userd_sel: u32,
+    pub state_userd_sel: u32,
+    pub state_flags: u32,
+    pub lmem_per_thr: u32,
+    pub copy_regs: u32,
+    pub lmem_va: u64,
+    pub copy_code_va: u64,
+    pub n_items: u32,
+    pub pad: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct UmEligibility {
+    pub can_um: u32,
+    pub reject_code: u32,
+    pub reject_idx: u32,
+    pub need_ext_sync: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct UmRingState {
+    pub ring_epoch: u64,
+    pub slot_cursor: u32,
+    pub push_cursor: u32,
+    pub last_bt0: u32,
+    pub last_bt1: u32,
+    pub ext_cb_cursor: u32,
+    pub pad: u32,
+    pub slot_tag: [u32; 64],
+    pub push_tag: [u32; 32],
+    pub ext_cb_tag: [u32; 64],
+}
+
+impl Default for UmRingState {
+    fn default() -> Self {
+        Self {
+            ring_epoch: 0,
+            slot_cursor: 0,
+            push_cursor: 0,
+            last_bt0: 0,
+            last_bt1: 0,
+            ext_cb_cursor: 0,
+            pad: 0,
+            slot_tag: [0; 64],
+            push_tag: [0; 32],
+            ext_cb_tag: [0; 64],
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct UmBatchAlloc {
+    pub slot_base: u32,
+    pub push_slot: u32,
+    pub wait_tag: u32,
+    pub max_wait_ms: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct UmTagStep {
+    pub tag: u32,
+    pub put_idx: u32,
+    pub next_put: u32,
+    pub wrapped: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct UmCommitOut {
+    pub state_bank_flag: u32,
+    pub update_bt0: u32,
+    pub update_bt1: u32,
+    pub new_slot_cursor: u32,
+    pub new_push_cursor: u32,
+    pub tag: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<UmBatchItemMeta>() == 32);
+    assert!(core::mem::size_of::<UmPrecond>() == 72);
+    assert!(core::mem::size_of::<UmEligibility>() == 16);
+    assert!(core::mem::size_of::<UmRingState>() == 672);
+    assert!(core::mem::size_of::<UmBatchAlloc>() == 16);
+    assert!(core::mem::size_of::<UmTagStep>() == 16);
+    assert!(core::mem::size_of::<UmCommitOut>() == 24);
+};
+
+/// Evaluates batch-level and per-item eligibility for zero-syscall UM GPFIFO launch.
+///
+/// Mirrors `gcl_nvcuda.c` lines 885-928.
+pub fn check_um_eligible(pre: &UmPrecond, items: &[UmBatchItemMeta]) -> UmEligibility {
+    let n = pre.n_items;
+    if n == 0 || (n as usize) > items.len() {
+        return UmEligibility {
+            can_um: 0,
+            reject_code: UM_REJ_PRECOND,
+            reject_idx: 0,
+            need_ext_sync: 0,
+        };
+    }
+    if n > GCL_UM_MAX_BATCH {
+        return UmEligibility {
+            can_um: 0,
+            reject_code: UM_REJ_N32,
+            reject_idx: 0,
+            need_ext_sync: 0,
+        };
+    }
+    if pre.no_um_env != 0
+        || pre.um_ready == 0
+        || pre.push_va == 0
+        || pre.push_bytes < 8192
+        || pre.cb_bytes < (64 * 8192)
+        || pre.qmd_bytes < (64 * 4096)
+    {
+        return UmEligibility {
+            can_um: 0,
+            reject_code: UM_REJ_PRECOND,
+            reject_idx: 0,
+            need_ext_sync: 0,
+        };
+    }
+
+    let slice = &items[..n as usize];
+    if (pre.state_flags & 1) != 0 {
+        let mut need_ext_sync = 0u32;
+        for it in slice {
+            if it.ext_cb_va != 0 {
+                need_ext_sync = 1;
+                break;
+            }
+        }
+        return UmEligibility {
+            can_um: 0,
+            reject_code: UM_REJ_TLB_DIRTY,
+            reject_idx: 0,
+            need_ext_sync,
+        };
+    }
+
+    if pre.state_userd_sel != pre.um_userd_sel {
+        return UmEligibility {
+            can_um: 0,
+            reject_code: UM_REJ_PRECOND,
+            reject_idx: 0,
+            need_ext_sync: 0,
+        };
+    }
+
+    for (idx, it) in slice.iter().enumerate() {
+        let lb = it.lmem_bytes;
+        if lb > GCL_UM_LMEM_MAX_RAW {
+            return UmEligibility {
+                can_um: 0,
+                reject_code: UM_REJ_LMEM_OVERFLOW,
+                reject_idx: idx as u32,
+                need_ext_sync: 0,
+            };
+        }
+        let lneed = if lb != 0 { (lb + 0x240 + 31) & !31 } else { 0 };
+        let is_copy = it.prog_id == GCL_UM_PROG_COPY;
+        let no_code = (is_copy && (pre.copy_regs == 0 || pre.copy_code_va == 0))
+            || (!is_copy && it.code_va == 0);
+        if no_code {
+            return UmEligibility {
+                can_um: 0,
+                reject_code: UM_REJ_NOCODE,
+                reject_idx: idx as u32,
+                need_ext_sync: 0,
+            };
+        }
+        if lneed != 0 && (pre.lmem_va == 0 || lneed > pre.lmem_per_thr) {
+            return UmEligibility {
+                can_um: 0,
+                reject_code: UM_REJ_NOLM,
+                reject_idx: idx as u32,
+                need_ext_sync: 0,
+            };
+        }
+        if it.param_bytes > 4096 && it.ext_cb_va == 0 {
+            return UmEligibility {
+                can_um: 0,
+                reject_code: UM_REJ_PARAM_BYTES,
+                reject_idx: idx as u32,
+                need_ext_sync: 0,
+            };
+        }
+    }
+
+    UmEligibility {
+        can_um: 1,
+        reject_code: UM_OK,
+        reject_idx: 0,
+        need_ext_sync: 0,
+    }
+}
+
+#[inline]
+fn reset_ring_tags(st: &mut UmRingState) {
+    st.slot_cursor = 0;
+    st.push_cursor = 0;
+    st.last_bt0 = 0;
+    st.last_bt1 = 0;
+    st.slot_tag.fill(0);
+    st.push_tag.fill(0);
+}
+
+/// Synchronizes ring epoch / bank tags from `um_state`, allocates contiguous QMD/CB0 slots
+/// and a pushbuf slot, and computes the maximum wraparound-aware `wait_tag`.
+///
+/// Mirrors `gcl_nvcuda.c` lines 939-990.
+pub fn prepare_batch(
+    st: &mut UmRingState,
+    um_epoch: u64,
+    state_tag: u32,
+    bt0: u32,
+    bt1: u32,
+    n: u32,
+    has_ext_cb: bool,
+) -> UmBatchAlloc {
+    if st.ring_epoch != um_epoch {
+        reset_ring_tags(st);
+        st.ring_epoch = um_epoch;
+    }
+    if state_tag == 0 {
+        reset_ring_tags(st);
+    } else {
+        if bt0 != st.last_bt0 {
+            if bt0 != 0 {
+                for k in 0..32usize {
+                    let cur = st.slot_tag[k];
+                    if cur == 0 || (bt0.wrapping_sub(cur) as i32) > 0 {
+                        st.slot_tag[k] = bt0;
+                    }
+                }
+                for k in 0..16usize {
+                    let cur = st.push_tag[k];
+                    if cur == 0 || (bt0.wrapping_sub(cur) as i32) > 0 {
+                        st.push_tag[k] = bt0;
+                    }
+                }
+            }
+            st.last_bt0 = bt0;
+        }
+        if bt1 != st.last_bt1 {
+            if bt1 != 0 {
+                for k in 32..64usize {
+                    let cur = st.slot_tag[k];
+                    if cur == 0 || (bt1.wrapping_sub(cur) as i32) > 0 {
+                        st.slot_tag[k] = bt1;
+                    }
+                }
+                for k in 16..32usize {
+                    let cur = st.push_tag[k];
+                    if cur == 0 || (bt1.wrapping_sub(cur) as i32) > 0 {
+                        st.push_tag[k] = bt1;
+                    }
+                }
+            }
+            st.last_bt1 = bt1;
+        }
+    }
+
+    let n_clamped = if n > GCL_UM_SLOTS { GCL_UM_SLOTS } else { n };
+    let mut slot_base = st.slot_cursor;
+    if slot_base.saturating_add(n_clamped) > GCL_UM_SLOTS {
+        slot_base = 0;
+    }
+    let push_slot = st.push_cursor & (GCL_UM_PUSH_SLOTS - 1);
+    let mut wait_tag = st.push_tag[push_slot as usize];
+    for s in 0..n_clamped {
+        let st_tag = st.slot_tag[(slot_base + s) as usize];
+        if st_tag != 0 && (wait_tag == 0 || (st_tag.wrapping_sub(wait_tag) as i32) > 0) {
+            wait_tag = st_tag;
+        }
+    }
+    let max_wait_ms = if has_ext_cb {
+        GCL_UM_WAIT_MS_EXT_CB
+    } else {
+        GCL_UM_WAIT_MS_DEFAULT
+    };
+
+    UmBatchAlloc {
+        slot_base,
+        push_slot,
+        wait_tag,
+        max_wait_ms,
+    }
+}
+
+/// Advances the monotonic UM semaphore tag and GPFIFO ring PUT index.
+/// On 32-bit wraparound (`prev_tag == u32::MAX`), resets tag to `1`, clears
+/// `slot_tag` and `push_tag`, and sets `wrapped = 1` so the caller zeroes `*sem`.
+///
+/// Mirrors `gcl_nvcuda.c` lines 1016-1029 and 1106.
+pub fn step_tag(st: &mut UmRingState, prev_tag: u32, cur_put: u32) -> UmTagStep {
+    let mut tag = prev_tag.wrapping_add(1);
+    let put_idx = cur_put & 511;
+    let next_put = (put_idx + 1) & 511;
+    let wrapped = if tag == 0 {
+        tag = 1;
+        st.slot_tag.fill(0);
+        st.push_tag.fill(0);
+        1
+    } else {
+        0
+    };
+    UmTagStep {
+        tag,
+        put_idx,
+        next_put,
+        wrapped,
+    }
+}
+
+/// Commits slot/push/ext_cb tags and advances cursors after doorbell ring preparation.
+///
+/// Mirrors `gcl_nvcuda.c` lines 1108-1127.
+pub fn commit_batch(
+    st: &mut UmRingState,
+    slot_base: u32,
+    push_slot: u32,
+    n: u32,
+    tag: u32,
+    ext_cb_slots: &[i32],
+) -> UmCommitOut {
+    for s in 0..n {
+        let idx = slot_base.saturating_add(s);
+        if idx < GCL_UM_SLOTS {
+            st.slot_tag[idx as usize] = tag;
+        }
+    }
+    if push_slot < GCL_UM_PUSH_SLOTS {
+        st.push_tag[push_slot as usize] = tag;
+    }
+    let ext_n = if (n as usize) < ext_cb_slots.len() {
+        n as usize
+    } else {
+        ext_cb_slots.len()
+    };
+    for &eslot in &ext_cb_slots[..ext_n] {
+        if eslot >= 0 && (eslot as u32) < GCL_UM_EXT_CB_SLOTS {
+            st.ext_cb_tag[eslot as usize] = tag;
+        }
+    }
+
+    let new_slot_cursor = slot_base.wrapping_add(n) & (GCL_UM_SLOTS - 1);
+    let new_push_cursor = push_slot.wrapping_add(1) & (GCL_UM_PUSH_SLOTS - 1);
+    st.slot_cursor = new_slot_cursor;
+    st.push_cursor = new_push_cursor;
+
+    let state_bank_flag = if slot_base < 32 { 1 } else { 0 };
+    let update_bt0 = if slot_base < 32 || push_slot < 16 { 1 } else { 0 };
+    let update_bt1 = if slot_base.saturating_add(n) > 32 || push_slot >= 16 {
+        1
+    } else {
+        0
+    };
+    if update_bt0 != 0 {
+        st.last_bt0 = tag;
+    }
+    if update_bt1 != 0 {
+        st.last_bt1 = tag;
+    }
+
+    UmCommitOut {
+        state_bank_flag,
+        update_bt0,
+        update_bt1,
+        new_slot_cursor,
+        new_push_cursor,
+        tag,
+    }
+}
+
+/// Allocates the next extended CB0 slot (mod 64) and returns `(slot, wait_tag)`.
+///
+/// Mirrors `gcl_nvcuda.c` lines 824-825.
+pub fn alloc_ext_cb_slot(st: &mut UmRingState) -> (u32, u32) {
+    let eslot = st.ext_cb_cursor & (GCL_UM_EXT_CB_SLOTS - 1);
+    st.ext_cb_cursor = st.ext_cb_cursor.wrapping_add(1);
+    let wt = st.ext_cb_tag[eslot as usize];
+    (eslot, wt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_precond(n_items: u32) -> UmPrecond {
+        UmPrecond {
+            no_um_env: 0,
+            um_ready: 1,
+            push_va: 0x1000_0000,
+            push_bytes: 8192,
+            cb_bytes: 64 * 8192,
+            qmd_bytes: 64 * 4096,
+            um_userd_sel: 3,
+            state_userd_sel: 3,
+            state_flags: 0,
+            lmem_per_thr: 4096,
+            copy_regs: 32,
+            lmem_va: 0x80_5000_0000,
+            copy_code_va: 0x80_6000_0000,
+            n_items,
+            pad: 0,
+        }
+    }
+
+    fn valid_item() -> UmBatchItemMeta {
+        UmBatchItemMeta {
+            lmem_bytes: 0,
+            prog_id: 1,
+            param_bytes: 256,
+            pad: 0,
+            code_va: 0x80_7000_0000,
+            ext_cb_va: 0,
+        }
+    }
+
+    #[test]
+    fn eligibility_batch_preconditions_and_tlb_ext_sync() {
+        let items = [valid_item(); 33];
+
+        // n == 0 rejected
+        let r = check_um_eligible(&valid_precond(0), &items);
+        assert_eq!(r.can_um, 0);
+        assert_eq!(r.reject_code, UM_REJ_PRECOND);
+
+        // n > 32 -> UM_REJ_N32
+        let r = check_um_eligible(&valid_precond(33), &items);
+        assert_eq!(r.can_um, 0);
+        assert_eq!(r.reject_code, UM_REJ_N32);
+
+        // env disabled / not ready / small buffers / userd mismatch -> UM_REJ_PRECOND
+        let mut p = valid_precond(1);
+        p.no_um_env = 1;
+        assert_eq!(check_um_eligible(&p, &items).reject_code, UM_REJ_PRECOND);
+
+        let mut p = valid_precond(1);
+        p.cb_bytes = 64 * 8192 - 1;
+        assert_eq!(check_um_eligible(&p, &items).reject_code, UM_REJ_PRECOND);
+
+        let mut p = valid_precond(1);
+        p.state_userd_sel = 2;
+        assert_eq!(check_um_eligible(&p, &items).reject_code, UM_REJ_PRECOND);
+
+        // TLB dirty without ext_cb -> need_ext_sync == 0
+        let mut p = valid_precond(2);
+        p.state_flags = 1;
+        let r = check_um_eligible(&p, &items);
+        assert_eq!(r.can_um, 0);
+        assert_eq!(r.reject_code, UM_REJ_TLB_DIRTY);
+        assert_eq!(r.need_ext_sync, 0);
+
+        // TLB dirty with ext_cb on item 1 -> need_ext_sync == 1
+        let mut items_ext = [valid_item(); 2];
+        items_ext[1].ext_cb_va = 0x80_9000_0000;
+        let r = check_um_eligible(&p, &items_ext);
+        assert_eq!(r.reject_code, UM_REJ_TLB_DIRTY);
+        assert_eq!(r.need_ext_sync, 1);
+    }
+
+    #[test]
+    fn eligibility_per_item_checks_and_precedence() {
+        let p = valid_precond(2);
+
+        // Valid batch (1 normal + 1 copy)
+        let mut items = [valid_item(); 2];
+        items[1].prog_id = GCL_UM_PROG_COPY;
+        items[1].code_va = 0;
+        let r = check_um_eligible(&p, &items);
+        assert_eq!(r.can_um, 1);
+        assert_eq!(r.reject_code, UM_OK);
+
+        // LMEM raw overflow (> 0x00FF_FDA0)
+        let mut items = [valid_item(); 2];
+        items[1].lmem_bytes = GCL_UM_LMEM_MAX_RAW + 1;
+        let r = check_um_eligible(&p, &items);
+        assert_eq!(r.reject_code, UM_REJ_LMEM_OVERFLOW);
+        assert_eq!(r.reject_idx, 1);
+
+        // Missing code VA for non-copy kernel
+        let mut items = [valid_item(); 2];
+        items[1].code_va = 0;
+        let r = check_um_eligible(&p, &items);
+        assert_eq!(r.reject_code, UM_REJ_NOCODE);
+        assert_eq!(r.reject_idx, 1);
+
+        // Missing copy_code_va for copy kernel
+        let mut p_nocopy = valid_precond(1);
+        p_nocopy.copy_code_va = 0;
+        let mut citem = [valid_item(); 1];
+        citem[0].prog_id = GCL_UM_PROG_COPY;
+        assert_eq!(check_um_eligible(&p_nocopy, &citem).reject_code, UM_REJ_NOCODE);
+
+        // LMEM exceeds lmem_per_thr: (3521 + 0x240 + 31) & !31 = (4097 + 31) & !31 = 4128 > 4096
+        let mut items = [valid_item(); 2];
+        items[0].lmem_bytes = 3521;
+        let r = check_um_eligible(&p, &items);
+        assert_eq!(r.reject_code, UM_REJ_NOLM);
+        assert_eq!(r.reject_idx, 0);
+
+        // Exact boundary fits: (3520 + 0x240 + 31) & !31 = 4096 <= 4096
+        items[0].lmem_bytes = 3520;
+        assert_eq!(check_um_eligible(&p, &items).can_um, 1);
+
+        // param_bytes > 4096 without ext_cb_va -> UM_REJ_PARAM_BYTES; with ext_cb_va -> OK
+        items[1].param_bytes = 4097;
+        let r = check_um_eligible(&p, &items);
+        assert_eq!(r.reject_code, UM_REJ_PARAM_BYTES);
+        assert_eq!(r.reject_idx, 1);
+        items[1].ext_cb_va = 0x80_A000_0000;
+        assert_eq!(check_um_eligible(&p, &items).can_um, 1);
+    }
+
+    #[test]
+    fn prepare_batch_epoch_and_tag0_reset() {
+        let mut st = UmRingState::default();
+        st.ring_epoch = 1;
+        st.slot_cursor = 17;
+        st.push_cursor = 9;
+        st.last_bt0 = 100;
+        st.last_bt1 = 200;
+        st.slot_tag[0] = 55;
+        st.push_tag[0] = 66;
+
+        // Epoch change resets everything and updates ring_epoch
+        let a = prepare_batch(&mut st, 2, 10, 0, 0, 4, false);
+        assert_eq!(st.ring_epoch, 2);
+        assert_eq!(st.slot_cursor, 0);
+        assert_eq!(st.push_cursor, 0);
+        assert_eq!(a.slot_base, 0);
+        assert_eq!(a.push_slot, 0);
+        assert_eq!(a.wait_tag, 0);
+        assert_eq!(a.max_wait_ms, GCL_UM_WAIT_MS_DEFAULT);
+
+        // state_tag == 0 resets cursors and tags even on same epoch
+        st.slot_cursor = 12;
+        st.push_cursor = 5;
+        st.slot_tag[0] = 77;
+        st.push_tag[0] = 88;
+        let a2 = prepare_batch(&mut st, 2, 0, 99, 100, 2, true);
+        assert_eq!(a2.slot_base, 0);
+        assert_eq!(a2.push_slot, 0);
+        assert_eq!(a2.wait_tag, 0);
+        assert_eq!(a2.max_wait_ms, GCL_UM_WAIT_MS_EXT_CB);
+        assert_eq!(st.last_bt0, 0);
+        assert_eq!(st.last_bt1, 0);
+    }
+
+    #[test]
+    fn prepare_batch_bt0_bt1_wraparound_propagation() {
+        let mut st = UmRingState::default();
+        st.ring_epoch = 1;
+        // Pre-seed bank 0 with tag near wraparound, and one newer tag past wraparound
+        st.slot_tag[0] = u32::MAX - 2;
+        st.slot_tag[1] = 5; // newer than 2 in signed wraparound!
+        st.slot_tag[32] = 10;
+
+        // bt0 = 2 (wrapped past u32::MAX): should update slot 0 (2 - (MAX-2) = +5 > 0)
+        // and NOT overwrite slot 1 (2 - 5 = -3 < 0).
+        // bt1 = 20: should update bank 1 slots [32..64) and push [16..32).
+        let _ = prepare_batch(&mut st, 1, 20, 2, 20, 2, false);
+        assert_eq!(st.slot_tag[0], 2);
+        assert_eq!(st.slot_tag[1], 5);
+        assert_eq!(st.slot_tag[31], 2);
+        assert_eq!(st.push_tag[0], 2);
+        assert_eq!(st.push_tag[15], 2);
+        assert_eq!(st.slot_tag[32], 20);
+        assert_eq!(st.slot_tag[63], 20);
+        assert_eq!(st.push_tag[16], 20);
+        assert_eq!(st.push_tag[31], 20);
+        assert_eq!(st.last_bt0, 2);
+        assert_eq!(st.last_bt1, 20);
+    }
+
+    #[test]
+    fn prepare_batch_slot_wrap_and_wait_tag_max() {
+        let mut st = UmRingState::default();
+        st.ring_epoch = 1;
+        st.slot_cursor = 60;
+        st.push_cursor = 35; // 35 & 31 == 3
+        st.push_tag[3] = u32::MAX - 1;
+        st.slot_tag[0] = u32::MAX;
+        st.slot_tag[1] = 3; // newest across wraparound!
+        st.slot_tag[2] = 1;
+
+        // 60 + 5 = 65 > 64 -> wraps slot_base to 0
+        let a = prepare_batch(&mut st, 1, 10, 0, 0, 5, false);
+        assert_eq!(a.slot_base, 0);
+        assert_eq!(a.push_slot, 3);
+        assert_eq!(a.wait_tag, 3);
+    }
+
+    #[test]
+    fn step_tag_wraparound_and_commit_bank_flags() {
+        let mut st = UmRingState::default();
+        st.slot_tag[4] = 999;
+        st.push_tag[2] = 888;
+
+        // Normal step
+        let s1 = step_tag(&mut st, 41, 511);
+        assert_eq!(s1.tag, 42);
+        assert_eq!(s1.put_idx, 511);
+        assert_eq!(s1.next_put, 0);
+        assert_eq!(s1.wrapped, 0);
+        assert_eq!(st.slot_tag[4], 999);
+
+        // Wraparound step (u32::MAX -> 0 -> 1, clears tags)
+        let s2 = step_tag(&mut st, u32::MAX, 10);
+        assert_eq!(s2.tag, 1);
+        assert_eq!(s2.put_idx, 10);
+        assert_eq!(s2.next_put, 11);
+        assert_eq!(s2.wrapped, 1);
+        assert_eq!(st.slot_tag[4], 0);
+        assert_eq!(st.push_tag[2], 0);
+
+        // Commit spanning bank 0 -> bank 1 boundary (slot_base = 30, n = 4 => 30..34)
+        let ext = [-1, 7, -1, 63];
+        let c = commit_batch(&mut st, 30, 15, 4, 50, &ext);
+        assert_eq!(c.state_bank_flag, 1);
+        assert_eq!(c.update_bt0, 1);
+        assert_eq!(c.update_bt1, 1);
+        assert_eq!(c.new_slot_cursor, 34);
+        assert_eq!(c.new_push_cursor, 16);
+        assert_eq!(st.last_bt0, 50);
+        assert_eq!(st.last_bt1, 50);
+        assert_eq!(st.slot_tag[30], 50);
+        assert_eq!(st.slot_tag[33], 50);
+        assert_eq!(st.push_tag[15], 50);
+        assert_eq!(st.ext_cb_tag[7], 50);
+        assert_eq!(st.ext_cb_tag[63], 50);
+
+        // Commit strictly in bank 1 (slot_base = 34, n = 2, push_slot = 16)
+        let c2 = commit_batch(&mut st, 34, 16, 2, 51, &[]);
+        assert_eq!(c2.state_bank_flag, 0);
+        assert_eq!(c2.update_bt0, 0);
+        assert_eq!(c2.update_bt1, 1);
+        assert_eq!(st.last_bt0, 50);
+        assert_eq!(st.last_bt1, 51);
+    }
+
+    #[test]
+    fn ext_cb_64_slot_wrap() {
+        let mut st = UmRingState::default();
+        st.ext_cb_tag[0] = 100;
+        st.ext_cb_tag[63] = 200;
+
+        for i in 0..64u32 {
+            let (slot, wt) = alloc_ext_cb_slot(&mut st);
+            assert_eq!(slot, i);
+            if i == 0 {
+                assert_eq!(wt, 100);
+            } else if i == 63 {
+                assert_eq!(wt, 200);
+            } else {
+                assert_eq!(wt, 0);
+            }
+        }
+        // 65th call wraps to slot 0
+        let (slot, wt) = alloc_ext_cb_slot(&mut st);
+        assert_eq!(slot, 0);
+        assert_eq!(wt, 100);
+        assert_eq!(st.ext_cb_cursor, 65);
+    }
+}

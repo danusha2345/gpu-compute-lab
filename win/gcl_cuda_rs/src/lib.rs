@@ -13,7 +13,9 @@ pub mod mem_ops;
 pub mod pushbuf;
 pub mod qmd_v3;
 pub mod tex_desc;
+pub mod ring_sched;
 pub mod um_qmd;
+pub mod xfer_plan;
 
 #[cfg(not(any(test, feature = "std")))]
 #[panic_handler]
@@ -246,6 +248,99 @@ mod tests {
                 ptr::null_mut()
             ),
             0
+        );
+
+        use super::ring_sched::{
+            UmBatchAlloc, UmCommitOut, UmEligibility, UmPrecond, UmRingState, UmTagStep,
+        };
+        use super::xfer_plan::{
+            D2hAsyncPlanIn, D2hAsyncPlanOut, D2hPlanIn, D2hPlanOut, H2dAsyncPlanIn,
+            H2dAsyncPlanOut, H2dPlanIn, H2dPlanOut, PeerPlanIn, PeerPlanOut, XFER_OP_STAGE_D2H,
+        };
+
+        let mut ring_st = UmRingState::default();
+        let pre = UmPrecond::default();
+        let mut elig = UmEligibility::default();
+        assert_eq!(
+            gcl_cuda_rs_ring_check_eligible(ptr::null(), ptr::null(), 0, &mut elig),
+            0
+        );
+        assert_eq!(
+            gcl_cuda_rs_ring_check_eligible(&pre, ptr::null(), 0, ptr::null_mut()),
+            0
+        );
+        let mut alloc = UmBatchAlloc::default();
+        assert_eq!(
+            gcl_cuda_rs_ring_prepare_batch(ptr::null_mut(), 1, 0, 0, 0, 1, 0, &mut alloc),
+            0
+        );
+        assert_eq!(
+            gcl_cuda_rs_ring_prepare_batch(&mut ring_st, 1, 0, 0, 0, 1, 0, ptr::null_mut()),
+            0
+        );
+        let mut step = UmTagStep::default();
+        assert_eq!(gcl_cuda_rs_ring_step_tag(ptr::null_mut(), 0, 0, &mut step), 0);
+        assert_eq!(
+            gcl_cuda_rs_ring_step_tag(&mut ring_st, 0, 0, ptr::null_mut()),
+            0
+        );
+        let mut commit = UmCommitOut::default();
+        assert_eq!(
+            gcl_cuda_rs_ring_commit_batch(ptr::null_mut(), 0, 0, 1, 1, ptr::null(), 0, &mut commit),
+            0
+        );
+        assert_eq!(
+            gcl_cuda_rs_ring_commit_batch(&mut ring_st, 0, 0, 1, 1, ptr::null(), 0, ptr::null_mut()),
+            0
+        );
+        let mut eslot = 0u32;
+        let mut ewt = 0u32;
+        assert_eq!(
+            gcl_cuda_rs_ring_alloc_ext_cb(ptr::null_mut(), &mut eslot, &mut ewt),
+            0
+        );
+        assert_eq!(
+            gcl_cuda_rs_ring_alloc_ext_cb(&mut ring_st, ptr::null_mut(), &mut ewt),
+            0
+        );
+        assert_eq!(
+            gcl_cuda_rs_ring_alloc_ext_cb(&mut ring_st, &mut eslot, ptr::null_mut()),
+            0
+        );
+
+        let h2d_in = H2dPlanIn::default();
+        let mut h2d_out = H2dPlanOut::default();
+        assert_eq!(gcl_cuda_rs_xfer_plan_h2d(ptr::null(), &mut h2d_out), 0);
+        assert_eq!(gcl_cuda_rs_xfer_plan_h2d(&h2d_in, ptr::null_mut()), 0);
+        assert_eq!(gcl_cuda_rs_xfer_plan_h2d(&h2d_in, &mut h2d_out), 1);
+
+        let d2h_in = D2hPlanIn::default();
+        let mut d2h_out = D2hPlanOut::default();
+        assert_eq!(gcl_cuda_rs_xfer_plan_d2h(ptr::null(), &mut d2h_out), 0);
+        assert_eq!(gcl_cuda_rs_xfer_plan_d2h(&d2h_in, ptr::null_mut()), 0);
+        assert_eq!(gcl_cuda_rs_xfer_plan_d2h(&d2h_in, &mut d2h_out), 1);
+
+        let h2da_in = H2dAsyncPlanIn::default();
+        let mut h2da_out = H2dAsyncPlanOut::default();
+        assert_eq!(gcl_cuda_rs_xfer_plan_h2d_async(ptr::null(), &mut h2da_out), 0);
+        assert_eq!(gcl_cuda_rs_xfer_plan_h2d_async(&h2da_in, ptr::null_mut()), 0);
+        assert_eq!(gcl_cuda_rs_xfer_plan_h2d_async(&h2da_in, &mut h2da_out), 1);
+
+        let d2ha_in = D2hAsyncPlanIn::default();
+        let mut d2ha_out = D2hAsyncPlanOut::default();
+        assert_eq!(gcl_cuda_rs_xfer_plan_d2h_async(ptr::null(), &mut d2ha_out), 0);
+        assert_eq!(gcl_cuda_rs_xfer_plan_d2h_async(&d2ha_in, ptr::null_mut()), 0);
+        assert_eq!(gcl_cuda_rs_xfer_plan_d2h_async(&d2ha_in, &mut d2ha_out), 1);
+
+        let peer_in = PeerPlanIn::default();
+        let mut peer_out = PeerPlanOut::default();
+        assert_eq!(gcl_cuda_rs_xfer_plan_peer(ptr::null(), &mut peer_out), 0);
+        assert_eq!(gcl_cuda_rs_xfer_plan_peer(&peer_in, ptr::null_mut()), 0);
+        assert_eq!(gcl_cuda_rs_xfer_plan_peer(&peer_in, &mut peer_out), 1);
+
+        assert_eq!(
+            gcl_cuda_rs_xfer_plan_peer_leg(0, 0, 64, 0, 0, 0),
+            XFER_OP_STAGE_D2H
         );
     }
 }

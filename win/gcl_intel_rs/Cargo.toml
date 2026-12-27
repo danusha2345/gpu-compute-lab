@@ -5,8 +5,6 @@ edition = "2024"
 publish = false
 description = "Standalone Intel Xe2 (Battlemage) & Xe3P (Crescent Island D270) ZEBin + Level Zero compute runtime"
 
-[workspace]
-
 [lib]
 name = "gcl_intel_rs"
 crate-type = ["rlib", "staticlib", "cdylib"]

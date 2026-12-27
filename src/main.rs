@@ -44,6 +44,13 @@ fn check(backend: &str, index: usize) -> Result<(), String> {
                 Box::new(queue)
             }
             "opencl" => Box::new(opencl::Queue::new(index, n)?),
+            "intel-virt" => {
+                let queue = gpu_compute_lab::intel::IntelVirtualQueue::new(index, n)?;
+                if runs == 0 {
+                    println!("{}", queue.adapter());
+                }
+                Box::new(queue)
+            }
             _ => return Err(USAGE.into()),
         };
         // Non-power-of-two inputs and re-use after rejected submissions.
@@ -191,6 +198,33 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         [cmd] if cmd == "list" => list(),
+        [cmd, sub] if cmd == "intel-virt" && sub == "list" => {
+            for (i, desc) in gpu_compute_lab::intel::virtual_devices().iter().enumerate() {
+                println!("intel-virt {i}: {desc}");
+            }
+            Ok(())
+        }
+        [cmd, sub] if cmd == "intel-virt" && sub == "selftest" => {
+            let devs = gpu_compute_lab::intel::virtual_devices();
+            for (i, desc) in devs.iter().enumerate() {
+                let mut q = gpu_compute_lab::intel::IntelVirtualQueue::new(i, 4096)?;
+                let mut data = input(257, 0x55aa ^ (i as u32));
+                let mut expected = data.clone();
+                reference(&mut expected, 11);
+                q.execute(&mut data, 11)?;
+                validate(&data, &expected)?;
+                let st = q.stats();
+                println!(
+                    "PASS intel-virt {i}: {desc} (walkers={}, bcs_copies={}, h2g={}, g2h={}, ppgtt_walks={})",
+                    st.ccs_walkers_executed,
+                    st.bcs_copies_executed,
+                    st.h2g_messages,
+                    st.g2h_responses,
+                    st.ppgtt_translations
+                );
+            }
+            Ok(())
+        }
         [cmd, i] if cmd == "crossing" => {
             let report = cuda::vmm::crossing_check(number(i)?)?;
             println!("PASS crossing {report}");

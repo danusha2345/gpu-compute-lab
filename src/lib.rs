@@ -8,6 +8,7 @@ pub mod cuda;
 pub mod driver;
 pub mod fabric;
 mod identity;
+pub mod intel;
 #[path = "../kernel/intel_xe.rs"]
 pub mod intel_xe;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

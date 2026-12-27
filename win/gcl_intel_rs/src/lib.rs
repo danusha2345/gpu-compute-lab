@@ -9,16 +9,19 @@
 
 pub mod ffi;
 pub mod level_zero;
+pub mod virtual_xe;
 pub mod zebin;
 
 pub use level_zero::{
     CommandListHandle, CommandQueueHandle, ContextHandle, DeviceHandle, DriverHandle, EventHandle,
     EventPoolHandle, FenceHandle, KernelHandle, LevelZeroRuntime, MockXeBackend, ModuleHandle,
-    XeBackend, XeDeviceDescriptor, ZeCommandListDesc, ZeCommandQueueDesc, ZeContextDesc,
-    ZeDeviceMemAllocDesc, ZeDeviceMemoryProperties, ZeDeviceProperties, ZeDeviceType, ZeDeviceUuid,
-    ZeEventDesc, ZeEventPoolDesc, ZeFenceDesc, ZeGroupCount, ZeHostMemAllocDesc, ZeKernelDesc,
+    RecordedCommand, XeBackend, XeDeviceDescriptor, ZeCommandListDesc, ZeCommandQueueDesc,
+    ZeCommandQueueGroupProperties, ZeContextDesc, ZeDeviceMemAllocDesc, ZeDeviceMemoryProperties,
+    ZeDeviceProperties, ZeDeviceType, ZeDeviceUuid, ZeEventDesc, ZeEventPoolDesc, ZeFenceDesc,
+    ZeGroupCount, ZeHostMemAllocDesc, ZeKernelDesc, ZeMemoryAllocProperties, ZeMemoryType,
     ZeModuleDesc, ZeModuleFormat, ZeResult, ZeStructureType,
 };
+pub use virtual_xe::{SparsePhysMemory, VirtualGucCtb, VirtualPpgtt, VirtualXeBackend, VirtualXeStats};
 pub use zebin::{
     EM_INTELGT, EM_NONE, R_ZE_NONE, R_ZE_SYM_ADDR, R_ZE_SYM_ADDR_32, R_ZE_SYM_ADDR_32_HI,
     ZeAddrMode, ZeBinBuilder, ZeBinError, ZeBinKernel, ZeBinModule, ZeExecutionEnv,

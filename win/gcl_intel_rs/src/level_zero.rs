@@ -60,6 +60,7 @@ pub enum ZeStructureType {
     DriverProperties = 0x1,
     DeviceProperties = 0x3,
     DeviceMemoryProperties = 0x5,
+    CommandQueueGroupProperties = 0xB,
     ContextDesc = 0xD,
     CommandQueueDesc = 0xE,
     CommandListDesc = 0xF,
@@ -68,8 +69,71 @@ pub enum ZeStructureType {
     FenceDesc = 0x12,
     DeviceMemAllocDesc = 0x16,
     HostMemAllocDesc = 0x17,
+    MemoryAllocationProperties = 0x18,
     ModuleDesc = 0x1A,
     KernelDesc = 0x1C,
+}
+
+/// Level Zero USM allocation type (`ze_memory_type_t`).
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZeMemoryType {
+    Unknown = 0,
+    Host = 1,
+    Device = 2,
+    Shared = 3,
+}
+
+/// Level Zero memory allocation properties (`ze_memory_allocation_properties_t`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZeMemoryAllocProperties {
+    pub stype: ZeStructureType,
+    pub p_next: *mut c_void,
+    pub mem_type: ZeMemoryType,
+    pub id: u64,
+    pub page_size: u64,
+}
+
+impl Default for ZeMemoryAllocProperties {
+    fn default() -> Self {
+        Self {
+            stype: ZeStructureType::MemoryAllocationProperties,
+            p_next: std::ptr::null_mut(),
+            mem_type: ZeMemoryType::Unknown,
+            id: 0,
+            page_size: 4096,
+        }
+    }
+}
+
+/// Level Zero command queue group property flags (`ze_command_queue_group_property_flags_t`).
+pub const ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE: u32 = 1 << 0;
+pub const ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY: u32 = 1 << 1;
+pub const ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COOPERATIVE_KERNELS: u32 = 1 << 2;
+pub const ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_METRICS: u32 = 1 << 3;
+
+/// Level Zero command queue group properties (`ze_command_queue_group_properties_t`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZeCommandQueueGroupProperties {
+    pub stype: ZeStructureType,
+    pub p_next: *mut c_void,
+    pub flags: u32,
+    pub max_memory_fill_pattern_size: usize,
+    pub num_queues: u32,
+}
+
+impl Default for ZeCommandQueueGroupProperties {
+    fn default() -> Self {
+        Self {
+            stype: ZeStructureType::CommandQueueGroupProperties,
+            p_next: std::ptr::null_mut(),
+            flags: 0,
+            max_memory_fill_pattern_size: 0,
+            num_queues: 0,
+        }
+    }
 }
 
 /// Level Zero device type (`ze_device_type_t`).
@@ -455,7 +519,7 @@ impl XeDeviceDescriptor {
         Self {
             name: "Intel(R) Data Center GPU D270 (Xe3P 160GB)".to_string(),
             memory_name: "LPDDR5X 160GiB".to_string(),
-            device_id: 0xE220,
+            device_id: 0xD270,
             core_clock_rate_mhz: 2400,
             memory_clock_rate_mhz: 8533,
             memory_bus_width_bits: 512,
@@ -465,7 +529,7 @@ impl XeDeviceDescriptor {
             num_eus_per_subslice: 8,
             num_threads_per_eu: 8,
             simd_width: 32,
-            uuid: [0x80, 0x86, 0xE2, 0x20, 0x01, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0, slot],
+            uuid: [0x80, 0x86, 0xD2, 0x70, 0x01, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0, slot],
         }
     }
 
@@ -474,7 +538,7 @@ impl XeDeviceDescriptor {
         Self {
             name: "Intel(R) Data Center GPU D270 (Xe3P 480GB)".to_string(),
             memory_name: "LPDDR5X 480GiB".to_string(),
-            device_id: 0xE221,
+            device_id: 0xD271,
             core_clock_rate_mhz: 2400,
             memory_clock_rate_mhz: 8533,
             memory_bus_width_bits: 768,
@@ -484,7 +548,7 @@ impl XeDeviceDescriptor {
             num_eus_per_subslice: 8,
             num_threads_per_eu: 8,
             simd_width: 32,
-            uuid: [0x80, 0x86, 0xE2, 0x21, 0x04, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, slot],
+            uuid: [0x80, 0x86, 0xD2, 0x71, 0x04, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, slot],
         }
     }
 
@@ -523,6 +587,44 @@ impl XeDeviceDescriptor {
             num_threads_per_eu: 8,
             simd_width: 16,
             uuid: [0x80, 0x86, 0xE2, 0x0B, 0x00, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, slot],
+        }
+    }
+
+    /// Intel Arc B570 (Xe2 Battlemage G21) — 10 GiB GDDR6.
+    pub fn intel_arc_b570_10gib(slot: u8) -> Self {
+        Self {
+            name: "Intel(R) Arc(TM) B570 Graphics (Xe2 10GB)".to_string(),
+            memory_name: "GDDR6 10GiB".to_string(),
+            device_id: 0xE20C,
+            core_clock_rate_mhz: 2500,
+            memory_clock_rate_mhz: 19000,
+            memory_bus_width_bits: 160,
+            vram_bytes: 10 * GIB,
+            num_slices: 5,
+            num_subslices_per_slice: 4, // 18 Xe2 cores active
+            num_eus_per_subslice: 8,
+            num_threads_per_eu: 8,
+            simd_width: 16,
+            uuid: [0x80, 0x86, 0xE2, 0x0C, 0x00, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, slot],
+        }
+    }
+
+    /// Intel Arc Pro B60 (Xe2 Battlemage Workstation) — 24 GiB GDDR6.
+    pub fn intel_arc_pro_b60_24gib(slot: u8) -> Self {
+        Self {
+            name: "Intel(R) Arc(TM) Pro B60 Graphics (Xe2 24GB)".to_string(),
+            memory_name: "GDDR6 24GiB".to_string(),
+            device_id: 0xE211,
+            core_clock_rate_mhz: 2400,
+            memory_clock_rate_mhz: 19000,
+            memory_bus_width_bits: 192,
+            vram_bytes: 24 * GIB,
+            num_slices: 5,
+            num_subslices_per_slice: 4,
+            num_eus_per_subslice: 8,
+            num_threads_per_eu: 8,
+            simd_width: 16,
+            uuid: [0x80, 0x86, 0xE2, 0x11, 0x00, 0x24, 0, 0, 0, 0, 0, 0, 0, 0, 0, slot],
         }
     }
 
@@ -588,9 +690,25 @@ pub enum RecordedCommand {
         signal_event: Option<EventHandle>,
         wait_events: Vec<EventHandle>,
     },
+    MemoryFill {
+        dst: u64,
+        pattern: Vec<u8>,
+        size: u64,
+        signal_event: Option<EventHandle>,
+        wait_events: Vec<EventHandle>,
+    },
     Barrier {
         signal_event: Option<EventHandle>,
         wait_events: Vec<EventHandle>,
+    },
+    SignalEvent {
+        event: EventHandle,
+    },
+    WaitOnEvents {
+        wait_events: Vec<EventHandle>,
+    },
+    EventReset {
+        event: EventHandle,
     },
 }
 
@@ -604,6 +722,21 @@ pub trait XeBackend {
 
     /// Allocates `size` bytes of 64-bit host-accessible memory aligned to `align` bytes.
     fn alloc_host(&mut self, size: u64, align: u64) -> Result<u64, ZeResult>;
+
+    /// Allocates `size` bytes of 64-bit USM shared memory accessible from host and `device_idx`.
+    fn alloc_shared(&mut self, device_idx: usize, size: u64, align: u64) -> Result<u64, ZeResult> {
+        self.alloc_device(device_idx, size, align)
+    }
+
+    /// Queries the memory type, owning device index (if any), and page size for `ptr`.
+    fn query_alloc(&self, _ptr: u64) -> Option<(ZeMemoryType, Option<usize>, u64)> {
+        None
+    }
+
+    /// Returns whether `device_a` can directly access peer VRAM on `device_b`.
+    fn can_access_peer(&self, device_a: usize, device_b: usize) -> bool {
+        device_a == device_b
+    }
 
     /// Frees a device or host allocation by its 64-bit address.
     fn free_mem(&mut self, ptr: u64) -> Result<(), ZeResult>;
@@ -634,6 +767,7 @@ const MAX_SHADOW_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB shadow backing in Mock
 #[derive(Debug, Clone)]
 struct MockAllocation {
     device_idx: Option<usize>,
+    mem_type: ZeMemoryType,
     size: u64,
     shadow: Option<Vec<u8>>,
 }
@@ -793,6 +927,7 @@ impl XeBackend for MockXeBackend {
             aligned_va,
             MockAllocation {
                 device_idx: Some(device_idx),
+                mem_type: ZeMemoryType::Device,
                 size,
                 shadow,
             },
@@ -819,11 +954,43 @@ impl XeBackend for MockXeBackend {
             aligned_va,
             MockAllocation {
                 device_idx: None,
+                mem_type: ZeMemoryType::Host,
                 size,
                 shadow,
             },
         );
         Ok(aligned_va)
+    }
+
+    fn alloc_shared(&mut self, device_idx: usize, size: u64, align: u64) -> Result<u64, ZeResult> {
+        let ptr = self.alloc_device(device_idx, size, align)?;
+        if let Some(a) = self.allocations.get_mut(&ptr) {
+            a.mem_type = ZeMemoryType::Shared;
+        }
+        Ok(ptr)
+    }
+
+    fn query_alloc(&self, ptr: u64) -> Option<(ZeMemoryType, Option<usize>, u64)> {
+        let (&base, alloc) = self.allocations.range(..=ptr).next_back()?;
+        let rel = ptr.checked_sub(base)?;
+        if rel < alloc.size {
+            let page_size = if alloc.size >= GIB {
+                GIB
+            } else if alloc.size >= 2 * 1024 * 1024 {
+                2 * 1024 * 1024
+            } else if alloc.size >= 64 * 1024 {
+                64 * 1024
+            } else {
+                4096
+            };
+            Some((alloc.mem_type, alloc.device_idx, page_size))
+        } else {
+            None
+        }
+    }
+
+    fn can_access_peer(&self, device_a: usize, device_b: usize) -> bool {
+        device_a < self.devices.len() && device_b < self.devices.len()
     }
 
     fn free_mem(&mut self, ptr: u64) -> Result<(), ZeResult> {
@@ -849,18 +1016,35 @@ impl XeBackend for MockXeBackend {
             return Err(ZeResult::ErrorInvalidArgument);
         }
         for cmd in commands {
-            if let RecordedCommand::MemoryCopy { dst, src, size, .. } = *cmd {
-                if size > 0 {
+            match cmd {
+                RecordedCommand::MemoryCopy { dst, src, size, .. } if *size > 0 => {
                     if let (Some((src_base, src_off)), Some((dst_base, dst_off))) = (
-                        self.find_alloc_containing(src, size),
-                        self.find_alloc_containing(dst, size),
+                        self.find_alloc_containing(*src, *size),
+                        self.find_alloc_containing(*dst, *size),
                     ) {
-                        if let Ok(bytes) = self.read_shadow(src_base, src_off as usize, size as usize) {
+                        if let Ok(bytes) =
+                            self.read_shadow(src_base, src_off as usize, *size as usize)
+                        {
                             let tmp = bytes.to_vec();
                             let _ = self.write_shadow(dst_base, dst_off as usize, &tmp);
                         }
                     }
                 }
+                RecordedCommand::MemoryFill {
+                    dst,
+                    pattern,
+                    size,
+                    ..
+                } if *size > 0 && !pattern.is_empty() => {
+                    if let Some((dst_base, dst_off)) = self.find_alloc_containing(*dst, *size) {
+                        let mut buf = vec![0u8; *size as usize];
+                        for (i, b) in buf.iter_mut().enumerate() {
+                            *b = pattern[i % pattern.len()];
+                        }
+                        let _ = self.write_shadow(dst_base, dst_off as usize, &buf);
+                    }
+                }
+                _ => {}
             }
             self.executed.push((device_idx, queue_ordinal, cmd.clone()));
         }
@@ -919,6 +1103,7 @@ struct CommandListState {
     _context: ContextHandle,
     device_idx: usize,
     closed: bool,
+    immediate_ordinal: Option<u32>,
     commands: Vec<RecordedCommand>,
 }
 
@@ -1057,6 +1242,46 @@ impl<B: XeBackend> LevelZeroRuntime<B> {
         Ok(vec![self.devices[idx].to_memory_properties()])
     }
 
+    /// `zeDeviceGetCommandQueueGroupProperties`
+    /// Exposes ordinal 0 = CCS (Compute + Copy + Cooperative) and ordinal 1 = BCS (Copy engines).
+    pub fn ze_device_get_command_queue_group_properties(
+        &self,
+        device: DeviceHandle,
+    ) -> Result<Vec<ZeCommandQueueGroupProperties>, ZeResult> {
+        self.require_init()?;
+        let _idx = self.device_index(device)?;
+        Ok(vec![
+            ZeCommandQueueGroupProperties {
+                stype: ZeStructureType::CommandQueueGroupProperties,
+                p_next: std::ptr::null_mut(),
+                flags: ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COMPUTE
+                    | ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY
+                    | ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COOPERATIVE_KERNELS,
+                max_memory_fill_pattern_size: 4096,
+                num_queues: 4, // 4 CCS compute command streamers
+            },
+            ZeCommandQueueGroupProperties {
+                stype: ZeStructureType::CommandQueueGroupProperties,
+                p_next: std::ptr::null_mut(),
+                flags: ZE_COMMAND_QUEUE_GROUP_PROPERTY_FLAG_COPY,
+                max_memory_fill_pattern_size: 4096,
+                num_queues: 2, // 2 BCS blitter copy engines
+            },
+        ])
+    }
+
+    /// `zeDeviceCanAccessPeer`
+    pub fn ze_device_can_access_peer(
+        &self,
+        device: DeviceHandle,
+        peer_device: DeviceHandle,
+    ) -> Result<bool, ZeResult> {
+        self.require_init()?;
+        let a = self.device_index(device)?;
+        let b = self.device_index(peer_device)?;
+        Ok(self.backend.can_access_peer(a, b))
+    }
+
     /// `zeContextCreate`
     pub fn ze_context_create(
         &mut self,
@@ -1111,6 +1336,52 @@ impl<B: XeBackend> LevelZeroRuntime<B> {
             return Err(ZeResult::ErrorInvalidArgument);
         }
         self.backend.alloc_host(size, alignment)
+    }
+
+    /// `zeMemAllocShared`
+    pub fn ze_mem_alloc_shared(
+        &mut self,
+        context: ContextHandle,
+        _device_desc: &ZeDeviceMemAllocDesc,
+        _host_desc: &ZeHostMemAllocDesc,
+        size: u64,
+        alignment: u64,
+        device: DeviceHandle,
+    ) -> Result<u64, ZeResult> {
+        self.require_init()?;
+        if !self.contexts.contains_key(&context) {
+            return Err(ZeResult::ErrorInvalidArgument);
+        }
+        let dev_idx = self.device_index(device)?;
+        self.backend.alloc_shared(dev_idx, size, alignment)
+    }
+
+    /// `zeMemGetAllocProperties`
+    pub fn ze_mem_get_alloc_properties(
+        &self,
+        context: ContextHandle,
+        ptr: u64,
+    ) -> Result<(ZeMemoryAllocProperties, Option<DeviceHandle>), ZeResult> {
+        self.require_init()?;
+        if !self.contexts.contains_key(&context) {
+            return Err(ZeResult::ErrorInvalidArgument);
+        }
+        match self.backend.query_alloc(ptr) {
+            Some((mem_type, dev_idx, page_size)) => {
+                let dev_handle = dev_idx
+                    .filter(|&i| i < self.devices.len())
+                    .map(|i| DeviceHandle(0x1100 + i as u64));
+                let props = ZeMemoryAllocProperties {
+                    stype: ZeStructureType::MemoryAllocationProperties,
+                    p_next: std::ptr::null_mut(),
+                    mem_type,
+                    id: ptr,
+                    page_size,
+                };
+                Ok((props, dev_handle))
+            }
+            None => Ok((ZeMemoryAllocProperties::default(), None)),
+        }
     }
 
     /// `zeMemFree`
@@ -1308,10 +1579,95 @@ impl<B: XeBackend> LevelZeroRuntime<B> {
                 _context: context,
                 device_idx,
                 closed: false,
+                immediate_ordinal: None,
                 commands: Vec::new(),
             },
         );
         Ok(handle)
+    }
+
+    /// `zeCommandListCreateImmediate`
+    pub fn ze_command_list_create_immediate(
+        &mut self,
+        context: ContextHandle,
+        device: DeviceHandle,
+        altdesc: &ZeCommandQueueDesc,
+    ) -> Result<CommandListHandle, ZeResult> {
+        self.require_init()?;
+        if !self.contexts.contains_key(&context) {
+            return Err(ZeResult::ErrorInvalidArgument);
+        }
+        let device_idx = self.device_index(device)?;
+        let handle = CommandListHandle(self.alloc_id());
+        self.cmd_lists.insert(
+            handle,
+            CommandListState {
+                _context: context,
+                device_idx,
+                closed: false,
+                immediate_ordinal: Some(altdesc.ordinal),
+                commands: Vec::new(),
+            },
+        );
+        Ok(handle)
+    }
+
+    fn apply_event_effects(&mut self, batch: &[RecordedCommand]) {
+        for cmd in batch {
+            match cmd {
+                RecordedCommand::LaunchKernel { signal_event, .. }
+                | RecordedCommand::MemoryCopy { signal_event, .. }
+                | RecordedCommand::MemoryFill { signal_event, .. }
+                | RecordedCommand::Barrier { signal_event, .. } => {
+                    if let Some(ev) = signal_event {
+                        if let Some(state) = self.events.get_mut(ev) {
+                            state.signaled = true;
+                        }
+                    }
+                }
+                RecordedCommand::SignalEvent { event } => {
+                    if let Some(state) = self.events.get_mut(event) {
+                        state.signaled = true;
+                    }
+                }
+                RecordedCommand::EventReset { event } => {
+                    if let Some(state) = self.events.get_mut(event) {
+                        state.signaled = false;
+                    }
+                }
+                RecordedCommand::WaitOnEvents { .. } => {}
+            }
+        }
+    }
+
+    fn record_or_execute_immediate(
+        &mut self,
+        list: CommandListHandle,
+        cmd: RecordedCommand,
+    ) -> Result<(), ZeResult> {
+        let (device_idx, immediate_ordinal, closed) = {
+            let cl = self
+                .cmd_lists
+                .get(&list)
+                .ok_or(ZeResult::ErrorInvalidArgument)?;
+            (cl.device_idx, cl.immediate_ordinal, cl.closed)
+        };
+        if let Some(ordinal) = immediate_ordinal {
+            let batch = [cmd];
+            self.backend.submit_commands(device_idx, ordinal, &batch)?;
+            self.apply_event_effects(&batch);
+            Ok(())
+        } else {
+            if closed {
+                return Err(ZeResult::ErrorInvalidCommandListType);
+            }
+            let cl = self
+                .cmd_lists
+                .get_mut(&list)
+                .ok_or(ZeResult::ErrorInvalidArgument)?;
+            cl.commands.push(cmd);
+            Ok(())
+        }
     }
 
     /// `zeCommandListDestroy`
@@ -1354,15 +1710,7 @@ impl<B: XeBackend> LevelZeroRuntime<B> {
             signal_event,
             wait_events: wait_events.to_vec(),
         };
-        let cl = self
-            .cmd_lists
-            .get_mut(&list)
-            .ok_or(ZeResult::ErrorInvalidArgument)?;
-        if cl.closed {
-            return Err(ZeResult::ErrorInvalidCommandListType);
-        }
-        cl.commands.push(cmd);
-        Ok(())
+        self.record_or_execute_immediate(list, cmd)
     }
 
     /// `zeCommandListAppendMemoryCopy`
@@ -1376,21 +1724,41 @@ impl<B: XeBackend> LevelZeroRuntime<B> {
         wait_events: &[EventHandle],
     ) -> Result<(), ZeResult> {
         self.require_init()?;
-        let cl = self
-            .cmd_lists
-            .get_mut(&list)
-            .ok_or(ZeResult::ErrorInvalidArgument)?;
-        if cl.closed {
-            return Err(ZeResult::ErrorInvalidCommandListType);
-        }
-        cl.commands.push(RecordedCommand::MemoryCopy {
+        let cmd = RecordedCommand::MemoryCopy {
             dst,
             src,
             size,
             signal_event,
             wait_events: wait_events.to_vec(),
-        });
-        Ok(())
+        };
+        self.record_or_execute_immediate(list, cmd)
+    }
+
+    /// `zeCommandListAppendMemoryFill`
+    pub fn ze_command_list_append_memory_fill(
+        &mut self,
+        list: CommandListHandle,
+        dst: u64,
+        pattern: &[u8],
+        size: u64,
+        signal_event: Option<EventHandle>,
+        wait_events: &[EventHandle],
+    ) -> Result<(), ZeResult> {
+        self.require_init()?;
+        if pattern.is_empty() || !pattern.len().is_power_of_two() || pattern.len() > 4096 {
+            return Err(ZeResult::ErrorInvalidSize);
+        }
+        if size % (pattern.len() as u64) != 0 {
+            return Err(ZeResult::ErrorInvalidSize);
+        }
+        let cmd = RecordedCommand::MemoryFill {
+            dst,
+            pattern: pattern.to_vec(),
+            size,
+            signal_event,
+            wait_events: wait_events.to_vec(),
+        };
+        self.record_or_execute_immediate(list, cmd)
     }
 
     /// `zeCommandListAppendBarrier`
@@ -1401,18 +1769,60 @@ impl<B: XeBackend> LevelZeroRuntime<B> {
         wait_events: &[EventHandle],
     ) -> Result<(), ZeResult> {
         self.require_init()?;
-        let cl = self
-            .cmd_lists
-            .get_mut(&list)
-            .ok_or(ZeResult::ErrorInvalidArgument)?;
-        if cl.closed {
-            return Err(ZeResult::ErrorInvalidCommandListType);
-        }
-        cl.commands.push(RecordedCommand::Barrier {
+        let cmd = RecordedCommand::Barrier {
             signal_event,
             wait_events: wait_events.to_vec(),
-        });
-        Ok(())
+        };
+        self.record_or_execute_immediate(list, cmd)
+    }
+
+    /// `zeCommandListAppendSignalEvent`
+    pub fn ze_command_list_append_signal_event(
+        &mut self,
+        list: CommandListHandle,
+        event: EventHandle,
+    ) -> Result<(), ZeResult> {
+        self.require_init()?;
+        if !self.events.contains_key(&event) {
+            return Err(ZeResult::ErrorInvalidArgument);
+        }
+        self.record_or_execute_immediate(list, RecordedCommand::SignalEvent { event })
+    }
+
+    /// `zeCommandListAppendWaitOnEvents`
+    pub fn ze_command_list_append_wait_on_events(
+        &mut self,
+        list: CommandListHandle,
+        wait_events: &[EventHandle],
+    ) -> Result<(), ZeResult> {
+        self.require_init()?;
+        if wait_events.is_empty() {
+            return Err(ZeResult::ErrorInvalidSize);
+        }
+        for ev in wait_events {
+            if !self.events.contains_key(ev) {
+                return Err(ZeResult::ErrorInvalidArgument);
+            }
+        }
+        self.record_or_execute_immediate(
+            list,
+            RecordedCommand::WaitOnEvents {
+                wait_events: wait_events.to_vec(),
+            },
+        )
+    }
+
+    /// `zeCommandListAppendEventReset`
+    pub fn ze_command_list_append_event_reset(
+        &mut self,
+        list: CommandListHandle,
+        event: EventHandle,
+    ) -> Result<(), ZeResult> {
+        self.require_init()?;
+        if !self.events.contains_key(&event) {
+            return Err(ZeResult::ErrorInvalidArgument);
+        }
+        self.record_or_execute_immediate(list, RecordedCommand::EventReset { event })
     }
 
     /// `zeCommandListClose`
@@ -1422,6 +1832,9 @@ impl<B: XeBackend> LevelZeroRuntime<B> {
             .cmd_lists
             .get_mut(&list)
             .ok_or(ZeResult::ErrorInvalidArgument)?;
+        if cl.immediate_ordinal.is_some() {
+            return Err(ZeResult::ErrorInvalidCommandListType);
+        }
         cl.closed = true;
         Ok(())
     }
@@ -1433,6 +1846,9 @@ impl<B: XeBackend> LevelZeroRuntime<B> {
             .cmd_lists
             .get_mut(&list)
             .ok_or(ZeResult::ErrorInvalidArgument)?;
+        if cl.immediate_ordinal.is_some() {
+            return Err(ZeResult::ErrorInvalidCommandListType);
+        }
         cl.closed = false;
         cl.commands.clear();
         Ok(())
@@ -1463,27 +1879,14 @@ impl<B: XeBackend> LevelZeroRuntime<B> {
                 .cmd_lists
                 .get(&lh)
                 .ok_or(ZeResult::ErrorInvalidArgument)?;
-            if !cl.closed || cl.device_idx != device_idx {
+            if cl.immediate_ordinal.is_some() || !cl.closed || cl.device_idx != device_idx {
                 return Err(ZeResult::ErrorInvalidCommandListType);
             }
             batch.extend(cl.commands.iter().cloned());
         }
 
         let token = self.backend.submit_commands(device_idx, ordinal, &batch)?;
-
-        // Signal any events attached to executed commands.
-        for cmd in &batch {
-            let sig = match cmd {
-                RecordedCommand::LaunchKernel { signal_event, .. }
-                | RecordedCommand::MemoryCopy { signal_event, .. }
-                | RecordedCommand::Barrier { signal_event, .. } => *signal_event,
-            };
-            if let Some(ev) = sig {
-                if let Some(state) = self.events.get_mut(&ev) {
-                    state.signaled = true;
-                }
-            }
-        }
+        self.apply_event_effects(&batch);
 
         if let Some(fh) = fence {
             let f = self

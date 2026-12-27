@@ -176,21 +176,82 @@ pub const fn xe_encode_pde(next_table_pa: u64, is_lmem: bool) -> u64 {
     pde
 }
 
+/// Decoded PPGTT leaf PTE fields (exact inverse of [`xe_encode_pte`]).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XeDecodedPte {
+    pub phys_addr: u64,
+    pub pat_index: u8,
+    pub present: bool,
+    pub writable: bool,
+    pub is_lmem: bool,
+    pub is_64k: bool,
+    pub is_large: bool,
+}
+
+/// Decode a 64-bit PPGTT leaf PTE for the given `page_size_shift` (`12`, `16`, `21`, or `30`).
+#[inline]
+pub const fn xe_decode_pte(pte: u64, page_size_shift: u32) -> XeDecodedPte {
+    let is_large = matches!(page_size_shift, XE_PAGE_SHIFT_2M | XE_PAGE_SHIFT_1G);
+    let page_align_mask = if page_size_shift <= 30 {
+        !((1u64 << page_size_shift) - 1) & XE_PHYS_ADDR_MASK
+    } else {
+        0
+    };
+    let mut pat = 0u8;
+    if (pte & XE_PTE_PAT0) != 0 {
+        pat |= 1 << 0;
+    }
+    if (pte & XE_PTE_PAT1) != 0 {
+        pat |= 1 << 1;
+    }
+    if is_large {
+        if (pte & XE_PTE_PAT2_LARGE) != 0 {
+            pat |= 1 << 2;
+        }
+    } else if (pte & XE_PTE_PS_LARGE) != 0 {
+        pat |= 1 << 2;
+    }
+    if (pte & XE_PTE_PAT3) != 0 {
+        pat |= 1 << 3;
+    }
+    if (pte & XE_PTE_PAT4) != 0 {
+        pat |= 1 << 4;
+    }
+    XeDecodedPte {
+        phys_addr: pte & page_align_mask,
+        pat_index: pat,
+        present: (pte & XE_PTE_PRESENT) != 0,
+        writable: (pte & XE_PTE_WRITABLE) != 0,
+        is_lmem: (pte & XE_PTE_LM) != 0,
+        is_64k: (pte & XE_PTE_PS_64K) != 0,
+        is_large: (pte & XE_PTE_PS_LARGE) != 0,
+    }
+}
+
 /* ==================== CCS & BCS Command Streamer Packets ==================== */
 
+pub const MI_NOOP_DWORDS: usize = 1;
+pub const MI_BATCH_BUFFER_END_DWORDS: usize = 1;
+pub const MI_FLUSH_DW_DWORDS: usize = 5;
 pub const PIPE_CONTROL_DWORDS: usize = 6;
 pub const MI_SEMAPHORE_WAIT_DWORDS: usize = 5;
 pub const MI_STORE_DATA_IMM_DWORDS: usize = 5;
 pub const MI_BATCH_BUFFER_START_DWORDS: usize = 3;
 pub const COMPUTE_WALKER_DWORDS: usize = 40;
 pub const BCS_MEM_COPY_DWORDS: usize = 10;
+pub const BCS_MEM_SET_DWORDS: usize = 7;
 
+pub const XE_CMD_MI_NOOP: u32 = 0x0000_0000;
+pub const XE_CMD_MI_BATCH_BUFFER_END: u32 = 0x0a << 23;
+pub const XE_CMD_MI_FLUSH_DW_HDR: u32 = (0x26 << 23) | 3;
 pub const XE_CMD_PIPE_CONTROL_HDR: u32 = (0x3 << 29) | (0x3 << 27) | (0x2 << 24) | 4;
 pub const XE_CMD_MI_SEMAPHORE_WAIT_OP: u32 = 0x1c << 23;
 pub const XE_CMD_MI_STORE_DATA_IMM_HDR: u32 = (0x20 << 23) | 3;
 pub const XE_CMD_MI_BATCH_BUFFER_START_OP: u32 = 0x31 << 23;
 pub const XE_CMD_COMPUTE_WALKER_HDR: u32 = (0x3 << 29) | (0x2 << 27) | (0x2 << 24) | (0x2 << 16) | 38;
 pub const XE_CMD_BCS_MEM_COPY_HDR: u32 = (0x2 << 29) | (0x42 << 22) | 8;
+pub const XE_CMD_BCS_MEM_SET_HDR: u32 = (0x2 << 29) | (0x5b << 22) | 5;
 
 /// `MI_SEMAPHORE_WAIT` comparison modes.
 pub const MI_SEMAPHORE_SAD_GT: u32 = 0;
@@ -500,6 +561,121 @@ pub fn xe_emit_bcs_mem_copy(
     BCS_MEM_COPY_DWORDS * 2
 }
 
+/// Emit a 1-DWORD `MI_BATCH_BUFFER_END` terminating a batch buffer.
+#[inline]
+pub fn xe_emit_mi_batch_buffer_end(out: &mut [u32]) -> usize {
+    let Some([d0]) = out.first_chunk_mut::<MI_BATCH_BUFFER_END_DWORDS>() else {
+        return 0;
+    };
+    *d0 = XE_CMD_MI_BATCH_BUFFER_END;
+    MI_BATCH_BUFFER_END_DWORDS
+}
+
+/// Emit a 5-DWORD `MI_FLUSH_DW` on BCS/VCS engines with optional TLB invalidate and 64-bit post-sync write.
+pub fn xe_emit_mi_flush_dw(
+    out: &mut [u32],
+    write_va: u64,
+    imm_val: u64,
+    invalidate_tlb: bool,
+) -> usize {
+    let Some([d0, d1, d2, d3, d4]) = out.first_chunk_mut::<MI_FLUSH_DW_DWORDS>() else {
+        return 0;
+    };
+    let mut hdr = XE_CMD_MI_FLUSH_DW_HDR;
+    if write_va != 0 {
+        hdr |= 1u32 << 14; // POST_SYNC_OP = WRITE_IMMEDIATE_DATA
+        hdr |= 1u32 << 21; // QWORD write
+    }
+    if invalidate_tlb {
+        hdr |= 1u32 << 18; // INVALIDATE_TLB
+    }
+    *d0 = hdr;
+    *d1 = (write_va as u32) & !7u32;
+    *d2 = (write_va >> 32) as u32;
+    *d3 = imm_val as u32;
+    *d4 = (imm_val >> 32) as u32;
+    MI_FLUSH_DW_DWORDS
+}
+
+/// Emit a 7-DWORD BCS `MEM_SET` (Xe2/Xe3P linear byte fill) packet(s) with 57-bit VA support.
+/// Supports up to 16 GiB per call via 2D matrix mode + 1D tail.
+pub fn xe_emit_bcs_mem_set(
+    out: &mut [u32],
+    dst_va: u64,
+    len_bytes: u64,
+    fill_byte: u8,
+) -> usize {
+    const MAX_1D_BYTES: u64 = 1 << 18; // 256 KiB
+    const ROW_BYTES: u64 = 1 << 16; // 64 KiB
+    const MAX_2D_ROWS: u64 = 1 << 18; // 16 GiB
+
+    if len_bytes == 0 {
+        return 0;
+    }
+    let fill_dw = ((fill_byte as u32) << 24)
+        | ((fill_byte as u32) << 16)
+        | ((fill_byte as u32) << 8)
+        | (fill_byte as u32);
+
+    if len_bytes <= MAX_1D_BYTES {
+        let Some(pkt) = out.first_chunk_mut::<BCS_MEM_SET_DWORDS>() else {
+            return 0;
+        };
+        pkt[0] = XE_CMD_BCS_MEM_SET_HDR;
+        pkt[1] = (len_bytes - 1) as u32;
+        pkt[2] = 0; // height - 1
+        pkt[3] = 0; // pitch - 1
+        pkt[4] = dst_va as u32;
+        pkt[5] = (dst_va >> 32) as u32;
+        pkt[6] = fill_dw;
+        return BCS_MEM_SET_DWORDS;
+    }
+
+    let rows = len_bytes >> 16;
+    let tail = len_bytes & (ROW_BYTES - 1);
+    if rows > MAX_2D_ROWS {
+        return 0;
+    }
+    let needed = if tail == 0 {
+        BCS_MEM_SET_DWORDS
+    } else {
+        BCS_MEM_SET_DWORDS * 2
+    };
+    if out.len() < needed {
+        return 0;
+    }
+    let Some(head) = out.first_chunk_mut::<BCS_MEM_SET_DWORDS>() else {
+        return 0;
+    };
+    head[0] = XE_CMD_BCS_MEM_SET_HDR | (1u32 << 17); // 2D matrix mode
+    head[1] = (ROW_BYTES - 1) as u32;
+    head[2] = (rows - 1) as u32;
+    head[3] = (ROW_BYTES - 1) as u32;
+    head[4] = dst_va as u32;
+    head[5] = (dst_va >> 32) as u32;
+    head[6] = fill_dw;
+
+    if tail == 0 {
+        return BCS_MEM_SET_DWORDS;
+    }
+    let bulk_bytes = rows << 16;
+    let Some(rest) = out.get_mut(BCS_MEM_SET_DWORDS..) else {
+        return 0;
+    };
+    let Some(tail_pkt) = rest.first_chunk_mut::<BCS_MEM_SET_DWORDS>() else {
+        return 0;
+    };
+    let tail_dst = dst_va.wrapping_add(bulk_bytes);
+    tail_pkt[0] = XE_CMD_BCS_MEM_SET_HDR;
+    tail_pkt[1] = (tail - 1) as u32;
+    tail_pkt[2] = 0;
+    tail_pkt[3] = 0;
+    tail_pkt[4] = tail_dst as u32;
+    tail_pkt[5] = (tail_dst >> 32) as u32;
+    tail_pkt[6] = fill_dw;
+    BCS_MEM_SET_DWORDS * 2
+}
+
 /* ==================== GuC CTB Framing & LRC Descriptor ==================== */
 
 pub const GUC_HXG_ORIGIN_HOST: u32 = 0;
@@ -626,6 +802,55 @@ pub const fn xe_guc_lrc_desc(lrca_ggtt: u64, ctx_id: u32, engine_class: u8) -> u
         | (lrca_ggtt & LRCA_MASK)
         | (((ctx_id as u64) & 0xffff) << 32)
         | (((engine_class as u64) & 0xf) << 48)
+}
+
+pub const GUC_ACTION_H2G_SCHED_CONTEXT: u16 = 0x1000;
+pub const GUC_ACTION_H2G_REGISTER_CONTEXT: u16 = 0x4502;
+pub const GUC_ACTION_H2G_DEREGISTER_CONTEXT: u16 = 0x4503;
+pub const GUC_ACTION_H2G_TLB_INVALIDATE: u16 = 0x7000;
+
+/// Encode a GuC G2H CTB response message (2-DWORD header + `payload`) into `out`.
+pub fn xe_guc_ctb_encode_g2h(
+    action: u16,
+    fence_id: u16,
+    payload: &[u32],
+    out: &mut [u32],
+) -> usize {
+    if payload.len() > 0x0ffe {
+        return 0;
+    }
+    let total = 2 + payload.len();
+    if out.len() < total {
+        return 0;
+    }
+    let Some(dst_hdr) = out.first_chunk_mut::<2>() else {
+        return 0;
+    };
+    let hdr = XeGucCtbHeader::new_g2h_response(action, fence_id, payload.len());
+    dst_hdr[0] = hdr.dw0;
+    dst_hdr[1] = hdr.dw1;
+    if let Some(dst_payload) = out.get_mut(2..total) {
+        for (d, s) in dst_payload.iter_mut().zip(payload.iter()) {
+            *d = *s;
+        }
+    }
+    total
+}
+
+/// Decode a GuC CTB message from `buf`, returning `(header, payload_slice)` on success.
+pub fn xe_guc_ctb_decode(buf: &[u32]) -> Option<(XeGucCtbHeader, &[u32])> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let hdr = XeGucCtbHeader { dw0: buf[0], dw1: buf[1] };
+    let len_dwords = hdr.len_dwords() as usize;
+    if len_dwords == 0 {
+        return None;
+    }
+    let payload_len = len_dwords - 1;
+    let total = 2usize.checked_add(payload_len)?;
+    let payload = buf.get(2..total)?;
+    Some((hdr, payload))
 }
 
 #[cfg(test)]
@@ -923,5 +1148,80 @@ mod tests {
 
         let lrc_bcs = xe_guc_lrc_desc(0x0045_6000, 0x0007, XE_ENGINE_CLASS_BCS);
         assert_eq!((lrc_bcs >> 48) & 0xf, XE_ENGINE_CLASS_BCS as u64);
+    }
+
+    #[test]
+    fn decode_pte_roundtrips_all_page_sizes_and_5bit_pat() {
+        for &shift in &[XE_PAGE_SHIFT_4K, XE_PAGE_SHIFT_64K, XE_PAGE_SHIFT_2M, XE_PAGE_SHIFT_1G] {
+            for pat in 0u8..=31 {
+                let pa = VRAM_480_GIB + (1u64 << shift);
+                let pte = xe_encode_pte(pa, true, pat, shift, true);
+                let dec = xe_decode_pte(pte, shift);
+                assert!(dec.present);
+                assert!(dec.writable);
+                assert!(dec.is_lmem);
+                assert_eq!(dec.pat_index, pat);
+                assert_eq!(dec.phys_addr, pa);
+                assert_eq!(dec.is_64k, shift == XE_PAGE_SHIFT_64K);
+            }
+        }
+    }
+
+    #[test]
+    fn mi_flush_dw_bcs_mem_set_and_batch_end() {
+        let mut buf = [0u32; 16];
+        assert_eq!(xe_emit_mi_batch_buffer_end(&mut buf), 1);
+        assert_eq!(buf[0], XE_CMD_MI_BATCH_BUFFER_END);
+        assert_eq!(xe_emit_mi_batch_buffer_end(&mut []), 0);
+
+        let n_flush = xe_emit_mi_flush_dw(&mut buf, VRAM_480_GIB + 0x100, 0xdead_beef_cafe_babe, true);
+        assert_eq!(n_flush, MI_FLUSH_DW_DWORDS);
+        assert_ne!(buf[0] & (1 << 14), 0);
+        assert_ne!(buf[0] & (1 << 18), 0);
+        assert_eq!(buf[1], 0x100);
+        assert_eq!(buf[2], 0x78);
+        assert_eq!(buf[3], 0xcafe_babe);
+        assert_eq!(buf[4], 0xdead_beef);
+
+        let n_set1d = xe_emit_bcs_mem_set(&mut buf, VRAM_160_GIB + 64, 4096, 0xA5);
+        assert_eq!(n_set1d, BCS_MEM_SET_DWORDS);
+        assert_eq!(buf[0], XE_CMD_BCS_MEM_SET_HDR);
+        assert_eq!(buf[1], 4095);
+        assert_eq!(buf[4], 64);
+        assert_eq!(buf[5], 0x28);
+        assert_eq!(buf[6], 0xA5A5_A5A5);
+
+        let n_set2d = xe_emit_bcs_mem_set(&mut buf, VRAM_480_GIB, 300 * 1024, 0x5A);
+        assert_eq!(n_set2d, BCS_MEM_SET_DWORDS * 2);
+        assert_ne!(buf[0] & (1 << 17), 0);
+        assert_eq!(buf[6], 0x5A5A_5A5A);
+        assert_eq!(buf[7], XE_CMD_BCS_MEM_SET_HDR);
+        assert_eq!(buf[8], (44 * 1024) - 1);
+
+        assert_eq!(xe_emit_bcs_mem_set(&mut buf, VRAM_160_GIB, 0, 0), 0);
+    }
+
+    #[test]
+    fn guc_ctb_encode_decode_h2g_and_g2h() {
+        let payload = [0x1111_2222, 0x3333_4444];
+        let mut h2g = [0u32; 8];
+        let n = xe_guc_ctb_encode_h2g(GUC_ACTION_H2G_SCHED_CONTEXT, 77, &payload, &mut h2g);
+        assert_eq!(n, 4);
+        let (hdr, dec_p) = xe_guc_ctb_decode(&h2g[..n]).unwrap();
+        assert!(!hdr.is_g2h());
+        assert_eq!(hdr.action(), GUC_ACTION_H2G_SCHED_CONTEXT);
+        assert_eq!(hdr.fence_id(), 77);
+        assert_eq!(dec_p, &payload);
+
+        let mut g2h = [0u32; 8];
+        let m = xe_guc_ctb_encode_g2h(GUC_ACTION_H2G_SCHED_CONTEXT, 77, &[0], &mut g2h);
+        assert_eq!(m, 3);
+        let (ghdr, gpay) = xe_guc_ctb_decode(&g2h[..m]).unwrap();
+        assert!(ghdr.is_g2h());
+        assert_eq!(ghdr.msg_type(), GUC_HXG_TYPE_RESPONSE_SUCCESS);
+        assert_eq!(gpay, &[0]);
+
+        assert!(xe_guc_ctb_decode(&[0u32; 1]).is_none());
+        assert!(xe_guc_ctb_decode(&[0, 0]).is_none());
     }
 }

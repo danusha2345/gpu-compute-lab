@@ -8,6 +8,8 @@ pub mod cuda;
 pub mod driver;
 pub mod fabric;
 mod identity;
+#[path = "../kernel/intel_xe.rs"]
+pub mod intel_xe;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod native_queue;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

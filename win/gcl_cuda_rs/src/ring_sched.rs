@@ -5,6 +5,8 @@
 pub const GCL_UM_MAX_BATCH: u32 = 32;
 pub const GCL_UM_SLOTS: u32 = 64;
 pub const GCL_UM_PUSH_SLOTS: u32 = 32;
+pub const GCL_UM_MAX_SLOTS: u32 = 1024;
+pub const GCL_UM_MAX_PUSH_SLOTS: u32 = 256;
 pub const GCL_UM_EXT_CB_SLOTS: u32 = 64;
 pub const GCL_UM_LMEM_MAX_RAW: u32 = 0x00FF_FDA0;
 pub const GCL_UM_PROG_COPY: u32 = 0xFFFF;
@@ -70,8 +72,8 @@ pub struct UmRingState {
     pub last_bt1: u32,
     pub ext_cb_cursor: u32,
     pub pad: u32,
-    pub slot_tag: [u32; 64],
-    pub push_tag: [u32; 32],
+    pub slot_tag: [u32; 1024],
+    pub push_tag: [u32; 256],
     pub ext_cb_tag: [u32; 64],
 }
 
@@ -85,8 +87,8 @@ impl Default for UmRingState {
             last_bt1: 0,
             ext_cb_cursor: 0,
             pad: 0,
-            slot_tag: [0; 64],
-            push_tag: [0; 32],
+            slot_tag: [0; 1024],
+            push_tag: [0; 256],
             ext_cb_tag: [0; 64],
         }
     }
@@ -125,7 +127,7 @@ const _: () = {
     assert!(core::mem::size_of::<UmBatchItemMeta>() == 32);
     assert!(core::mem::size_of::<UmPrecond>() == 72);
     assert!(core::mem::size_of::<UmEligibility>() == 16);
-    assert!(core::mem::size_of::<UmRingState>() == 672);
+    assert!(core::mem::size_of::<UmRingState>() == 5408);
     assert!(core::mem::size_of::<UmBatchAlloc>() == 16);
     assert!(core::mem::size_of::<UmTagStep>() == 16);
     assert!(core::mem::size_of::<UmCommitOut>() == 24);
@@ -254,8 +256,10 @@ fn reset_ring_tags(st: &mut UmRingState) {
 /// Synchronizes ring epoch / bank tags from `um_state`, allocates contiguous QMD/CB0 slots
 /// and a pushbuf slot, and computes the maximum wraparound-aware `wait_tag`.
 ///
-/// Mirrors `gcl_nvcuda.c` lines 939-990.
-pub fn prepare_batch(
+/// Supports both the legacy 64/32 KMD ring (`shared_kmd_banks = true`) and the extended
+/// 1024/256 pinned UVA ring (`shared_kmd_banks = false`).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_batch_ex(
     st: &mut UmRingState,
     um_epoch: u64,
     state_tag: u32,
@@ -263,14 +267,28 @@ pub fn prepare_batch(
     bt1: u32,
     n: u32,
     has_ext_cb: bool,
+    cap_slots: u32,
+    cap_push: u32,
+    shared_kmd_banks: bool,
 ) -> UmBatchAlloc {
+    let cap_slots = if cap_slots == 0 || cap_slots > GCL_UM_MAX_SLOTS {
+        GCL_UM_SLOTS
+    } else {
+        cap_slots
+    };
+    let cap_push = if cap_push == 0 || cap_push > GCL_UM_MAX_PUSH_SLOTS {
+        GCL_UM_PUSH_SLOTS
+    } else {
+        cap_push
+    };
+
     if st.ring_epoch != um_epoch {
         reset_ring_tags(st);
         st.ring_epoch = um_epoch;
     }
     if state_tag == 0 {
         reset_ring_tags(st);
-    } else {
+    } else if shared_kmd_banks {
         if bt0 != st.last_bt0 {
             if bt0 != 0 {
                 for k in 0..32usize {
@@ -307,12 +325,16 @@ pub fn prepare_batch(
         }
     }
 
-    let n_clamped = if n > GCL_UM_SLOTS { GCL_UM_SLOTS } else { n };
-    let mut slot_base = st.slot_cursor;
-    if slot_base.saturating_add(n_clamped) > GCL_UM_SLOTS {
+    let n_clamped = if n > cap_slots { cap_slots } else { n };
+    let mut slot_base = if st.slot_cursor >= cap_slots {
+        0
+    } else {
+        st.slot_cursor
+    };
+    if slot_base.saturating_add(n_clamped) > cap_slots {
         slot_base = 0;
     }
-    let push_slot = st.push_cursor & (GCL_UM_PUSH_SLOTS - 1);
+    let push_slot = st.push_cursor % cap_push;
     let mut wait_tag = st.push_tag[push_slot as usize];
     for s in 0..n_clamped {
         let st_tag = st.slot_tag[(slot_base + s) as usize];
@@ -332,6 +354,30 @@ pub fn prepare_batch(
         wait_tag,
         max_wait_ms,
     }
+}
+
+/// Legacy 64/32 KMD ring wrapper around `prepare_batch_ex`.
+pub fn prepare_batch(
+    st: &mut UmRingState,
+    um_epoch: u64,
+    state_tag: u32,
+    bt0: u32,
+    bt1: u32,
+    n: u32,
+    has_ext_cb: bool,
+) -> UmBatchAlloc {
+    prepare_batch_ex(
+        st,
+        um_epoch,
+        state_tag,
+        bt0,
+        bt1,
+        n,
+        has_ext_cb,
+        GCL_UM_SLOTS,
+        GCL_UM_PUSH_SLOTS,
+        true,
+    )
 }
 
 /// Advances the monotonic UM semaphore tag and GPFIFO ring PUT index.
@@ -361,22 +407,38 @@ pub fn step_tag(st: &mut UmRingState, prev_tag: u32, cur_put: u32) -> UmTagStep 
 
 /// Commits slot/push/ext_cb tags and advances cursors after doorbell ring preparation.
 ///
-/// Mirrors `gcl_nvcuda.c` lines 1108-1127.
-pub fn commit_batch(
+/// Supports both the legacy 64/32 KMD ring (`shared_kmd_banks = true`) and the extended
+/// 1024/256 pinned UVA ring (`shared_kmd_banks = false`).
+#[allow(clippy::too_many_arguments)]
+pub fn commit_batch_ex(
     st: &mut UmRingState,
     slot_base: u32,
     push_slot: u32,
     n: u32,
     tag: u32,
     ext_cb_slots: &[i32],
+    cap_slots: u32,
+    cap_push: u32,
+    shared_kmd_banks: bool,
 ) -> UmCommitOut {
+    let cap_slots = if cap_slots == 0 || cap_slots > GCL_UM_MAX_SLOTS {
+        GCL_UM_SLOTS
+    } else {
+        cap_slots
+    };
+    let cap_push = if cap_push == 0 || cap_push > GCL_UM_MAX_PUSH_SLOTS {
+        GCL_UM_PUSH_SLOTS
+    } else {
+        cap_push
+    };
+
     for s in 0..n {
         let idx = slot_base.saturating_add(s);
-        if idx < GCL_UM_SLOTS {
+        if idx < cap_slots {
             st.slot_tag[idx as usize] = tag;
         }
     }
-    if push_slot < GCL_UM_PUSH_SLOTS {
+    if push_slot < cap_push {
         st.push_tag[push_slot as usize] = tag;
     }
     let ext_n = if (n as usize) < ext_cb_slots.len() {
@@ -390,24 +452,29 @@ pub fn commit_batch(
         }
     }
 
-    let new_slot_cursor = slot_base.wrapping_add(n) & (GCL_UM_SLOTS - 1);
-    let new_push_cursor = push_slot.wrapping_add(1) & (GCL_UM_PUSH_SLOTS - 1);
+    let new_slot_cursor = slot_base.wrapping_add(n) % cap_slots;
+    let new_push_cursor = push_slot.wrapping_add(1) % cap_push;
     st.slot_cursor = new_slot_cursor;
     st.push_cursor = new_push_cursor;
 
-    let state_bank_flag = if slot_base < 32 { 1 } else { 0 };
-    let update_bt0 = if slot_base < 32 || push_slot < 16 { 1 } else { 0 };
-    let update_bt1 = if slot_base.saturating_add(n) > 32 || push_slot >= 16 {
-        1
+    let (state_bank_flag, update_bt0, update_bt1) = if shared_kmd_banks {
+        let sbf = if slot_base < 32 { 1 } else { 0 };
+        let u0 = if slot_base < 32 || push_slot < 16 { 1 } else { 0 };
+        let u1 = if slot_base.saturating_add(n) > 32 || push_slot >= 16 {
+            1
+        } else {
+            0
+        };
+        if u0 != 0 {
+            st.last_bt0 = tag;
+        }
+        if u1 != 0 {
+            st.last_bt1 = tag;
+        }
+        (sbf, u0, u1)
     } else {
-        0
+        (0, 0, 0)
     };
-    if update_bt0 != 0 {
-        st.last_bt0 = tag;
-    }
-    if update_bt1 != 0 {
-        st.last_bt1 = tag;
-    }
 
     UmCommitOut {
         state_bank_flag,
@@ -417,6 +484,28 @@ pub fn commit_batch(
         new_push_cursor,
         tag,
     }
+}
+
+/// Legacy 64/32 KMD ring wrapper around `commit_batch_ex`.
+pub fn commit_batch(
+    st: &mut UmRingState,
+    slot_base: u32,
+    push_slot: u32,
+    n: u32,
+    tag: u32,
+    ext_cb_slots: &[i32],
+) -> UmCommitOut {
+    commit_batch_ex(
+        st,
+        slot_base,
+        push_slot,
+        n,
+        tag,
+        ext_cb_slots,
+        GCL_UM_SLOTS,
+        GCL_UM_PUSH_SLOTS,
+        true,
+    )
 }
 
 /// Allocates the next extended CB0 slot (mod 64) and returns `(slot, wait_tag)`.
@@ -709,5 +798,86 @@ mod tests {
         assert_eq!(slot, 0);
         assert_eq!(wt, 100);
         assert_eq!(st.ext_cb_cursor, 65);
+    }
+
+    #[test]
+    fn ext_ring_1024_256_wrap_and_no_kmd_bank_sync() {
+        let mut st = UmRingState::default();
+        st.ring_epoch = 1;
+
+        // With shared_kmd_banks = false, bt0/bt1 from KMD must NOT pollute slot_tag/push_tag
+        let a0 = prepare_batch_ex(&mut st, 1, 10, 777, 888, 32, false, 1024, 256, false);
+        assert_eq!(a0.slot_base, 0);
+        assert_eq!(a0.push_slot, 0);
+        assert_eq!(a0.wait_tag, 0);
+        assert_eq!(st.last_bt0, 0);
+        assert_eq!(st.last_bt1, 0);
+        assert_eq!(st.slot_tag[0], 0);
+        assert_eq!(st.push_tag[0], 0);
+
+        // Fill all 1024 slots in 32 batches of 32 slots each (tags 1..=32)
+        for i in 0..32u32 {
+            let a = prepare_batch_ex(&mut st, 1, i + 1, 999, 999, 32, false, 1024, 256, false);
+            assert_eq!(a.slot_base, i * 32);
+            assert_eq!(a.push_slot, i);
+            assert_eq!(a.wait_tag, 0);
+            let c = commit_batch_ex(&mut st, a.slot_base, a.push_slot, 32, i + 1, &[], 1024, 256, false);
+            assert_eq!(c.state_bank_flag, 0);
+            assert_eq!(c.update_bt0, 0);
+            assert_eq!(c.update_bt1, 0);
+            assert_eq!(c.new_slot_cursor, ((i + 1) * 32) % 1024);
+            assert_eq!(c.new_push_cursor, (i + 1) % 256);
+        }
+        assert_eq!(st.slot_cursor, 0);
+        assert_eq!(st.push_cursor, 32);
+        assert_eq!(st.slot_tag[0], 1);
+        assert_eq!(st.slot_tag[1023], 32);
+
+        // 33rd batch wraps slot_base to 0 (wait_tag = 1 from slot_tag[0..32]), push_slot = 32
+        let a_wrap = prepare_batch_ex(&mut st, 1, 32, 0, 0, 32, false, 1024, 256, false);
+        assert_eq!(a_wrap.slot_base, 0);
+        assert_eq!(a_wrap.push_slot, 32);
+        assert_eq!(a_wrap.wait_tag, 1);
+
+        // Push-only (n = 0, e.g. peer semaphore) advances push_cursor without touching slot_cursor
+        let a_push = prepare_batch_ex(&mut st, 1, 32, 0, 0, 0, false, 1024, 256, false);
+        assert_eq!(a_push.slot_base, 0);
+        assert_eq!(a_push.push_slot, 32);
+        assert_eq!(a_push.wait_tag, 0);
+        let c_push = commit_batch_ex(&mut st, a_push.slot_base, a_push.push_slot, 0, 33, &[], 1024, 256, false);
+        assert_eq!(c_push.new_slot_cursor, 0);
+        assert_eq!(c_push.new_push_cursor, 33);
+        assert_eq!(st.push_tag[32], 33);
+        assert_eq!(st.slot_tag[0], 1); // untouched!
+
+        // Push cursor wraparound at 256
+        st.push_cursor = 255;
+        let a255 = prepare_batch_ex(&mut st, 1, 33, 0, 0, 0, false, 1024, 256, false);
+        assert_eq!(a255.push_slot, 255);
+        let c255 = commit_batch_ex(&mut st, a255.slot_base, a255.push_slot, 0, 34, &[], 1024, 256, false);
+        assert_eq!(c255.new_push_cursor, 0);
+        // Next push_slot = 0 has wait_tag = 1 from batch 0!
+        let a256 = prepare_batch_ex(&mut st, 1, 34, 0, 0, 0, false, 1024, 256, false);
+        assert_eq!(a256.push_slot, 0);
+        assert_eq!(a256.wait_tag, 1);
+    }
+
+    #[test]
+    fn ext_ring_slot_tail_wrap_and_tag_max_across_1024() {
+        let mut st = UmRingState::default();
+        st.ring_epoch = 5;
+        st.slot_cursor = 1010;
+        st.push_cursor = 200;
+        st.slot_tag[0] = 40;
+        st.slot_tag[15] = 45;
+        st.push_tag[200] = 42;
+
+        // 1010 + 20 = 1030 > 1024 -> wraps slot_base to 0, wait_tag = max(42, 40, 45) = 45
+        let a = prepare_batch_ex(&mut st, 5, 50, 123, 456, 20, false, 1024, 256, false);
+        assert_eq!(a.slot_base, 0);
+        assert_eq!(a.push_slot, 200);
+        assert_eq!(a.wait_tag, 45);
+        assert_eq!(st.last_bt0, 0);
+        assert_eq!(st.last_bt1, 0);
     }
 }

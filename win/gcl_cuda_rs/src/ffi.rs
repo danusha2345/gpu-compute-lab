@@ -1332,6 +1332,41 @@ pub extern "C" fn gcl_cuda_rs_ring_check_eligible(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ring_prepare_batch_ex(
+    st: *mut crate::ring_sched::UmRingState,
+    um_epoch: u64,
+    state_tag: u32,
+    bt0: u32,
+    bt1: u32,
+    n: u32,
+    has_ext_cb: i32,
+    cap_slots: u32,
+    cap_push: u32,
+    shared_kmd_banks: i32,
+    out: *mut crate::ring_sched::UmBatchAlloc,
+) -> i32 {
+    if st.is_null() || !st.is_aligned() || out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    let res = crate::ring_sched::prepare_batch_ex(
+        unsafe { &mut *st },
+        um_epoch,
+        state_tag,
+        bt0,
+        bt1,
+        n,
+        has_ext_cb != 0,
+        cap_slots,
+        cap_push,
+        shared_kmd_banks != 0,
+    );
+    unsafe {
+        *out = res;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn gcl_cuda_rs_ring_prepare_batch(
     st: *mut crate::ring_sched::UmRingState,
     um_epoch: u64,
@@ -1371,6 +1406,43 @@ pub extern "C" fn gcl_cuda_rs_ring_step_tag(
         return 0;
     }
     let res = crate::ring_sched::step_tag(unsafe { &mut *st }, prev_tag, cur_put);
+    unsafe {
+        *out = res;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ring_commit_batch_ex(
+    st: *mut crate::ring_sched::UmRingState,
+    slot_base: u32,
+    push_slot: u32,
+    n: u32,
+    tag: u32,
+    ext_cb_slots: *const i32,
+    ext_cb_len: u32,
+    cap_slots: u32,
+    cap_push: u32,
+    shared_kmd_banks: i32,
+    out: *mut crate::ring_sched::UmCommitOut,
+) -> i32 {
+    if st.is_null() || !st.is_aligned() || out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    let Some(ext_slice) = (unsafe { slice_from_raw(ext_cb_slots, ext_cb_len as usize) }) else {
+        return 0;
+    };
+    let res = crate::ring_sched::commit_batch_ex(
+        unsafe { &mut *st },
+        slot_base,
+        push_slot,
+        n,
+        tag,
+        ext_slice,
+        cap_slots,
+        cap_push,
+        shared_kmd_banks != 0,
+    );
     unsafe {
         *out = res;
     }

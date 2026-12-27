@@ -13,6 +13,9 @@ pub const XFER_H2D_RING_BANK_DEFAULT: u64 = 1 << 20;
 pub const XFER_D2H_STG_BYTES_DEFAULT: u64 = 1 << 20;
 pub const XFER_P2P_CHUNK_DEFAULT: u64 = 8 << 20;
 pub const XFER_BAR1_MIN_BYTES: u64 = 4 << 20;
+pub const XFER_PEER_BAR1_MAX_ALLOC: u64 = 80 << 20;
+pub const CUDA_SUCCESS: i32 = 0;
+pub const CUDA_ERROR_INVALID_VALUE: i32 = 1;
 
 // GCL6_VRAM_XFER opcodes
 pub const XFER_OP_STAGE_D2H: u32 = 2;
@@ -99,6 +102,18 @@ pub const PEER_FLG_SRC_UVA0: u32 = 1 << 5;
 pub const PEER_FLG_DST_UVA0: u32 = 1 << 6;
 pub const PEER_FLG_SRC_UVA1: u32 = 1 << 7;
 pub const PEER_FLG_DST_UVA1: u32 = 1 << 8;
+pub const PEER_FLG_PREFER_CE2_PUSH: u32 = 1 << 9;
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GclRsPeerCapsIn {
+    pub src_dev: i32,
+    pub dst_dev: i32,
+    pub dst_bar1_pa: u64,
+    pub dst_bar1_mapped_base: u64,
+    pub dst_bar1_mapped_bytes: u64,
+    pub env_override: i32,
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -202,7 +217,7 @@ pub struct PeerPlanIn {
     pub dst_bar1_mapped_base: u64,
     pub dst_bar1_mapped_bytes: u64,
     pub flags: u32,
-    pub pad: u32,
+    pub peer_imported_count: u32,
     pub default_chunk: u64,
 }
 
@@ -227,7 +242,24 @@ const _: () = {
     assert!(core::mem::size_of::<H2dAsyncPlanOut>() == 32);
     assert!(core::mem::size_of::<D2hAsyncPlanIn>() == 32);
     assert!(core::mem::size_of::<D2hAsyncPlanOut>() == 8);
+    assert!(core::mem::size_of::<GclRsPeerCapsIn>() == 40);
+    assert!(core::mem::align_of::<GclRsPeerCapsIn>() == 8);
+    assert!(core::mem::offset_of!(GclRsPeerCapsIn, src_dev) == 0);
+    assert!(core::mem::offset_of!(GclRsPeerCapsIn, dst_dev) == 4);
+    assert!(core::mem::offset_of!(GclRsPeerCapsIn, dst_bar1_pa) == 8);
+    assert!(core::mem::offset_of!(GclRsPeerCapsIn, dst_bar1_mapped_base) == 16);
+    assert!(core::mem::offset_of!(GclRsPeerCapsIn, dst_bar1_mapped_bytes) == 24);
+    assert!(core::mem::offset_of!(GclRsPeerCapsIn, env_override) == 32);
     assert!(core::mem::size_of::<PeerPlanIn>() == 64);
+    assert!(core::mem::offset_of!(PeerPlanIn, dst_vram_pa) == 0);
+    assert!(core::mem::offset_of!(PeerPlanIn, dst_off) == 8);
+    assert!(core::mem::offset_of!(PeerPlanIn, byte_count) == 16);
+    assert!(core::mem::offset_of!(PeerPlanIn, dst_bar1_pa) == 24);
+    assert!(core::mem::offset_of!(PeerPlanIn, dst_bar1_mapped_base) == 32);
+    assert!(core::mem::offset_of!(PeerPlanIn, dst_bar1_mapped_bytes) == 40);
+    assert!(core::mem::offset_of!(PeerPlanIn, flags) == 48);
+    assert!(core::mem::offset_of!(PeerPlanIn, peer_imported_count) == 52);
+    assert!(core::mem::offset_of!(PeerPlanIn, default_chunk) == 56);
     assert!(core::mem::size_of::<PeerPlanOut>() == 32);
 };
 
@@ -596,12 +628,13 @@ pub fn plan_peer(inp: &PeerPlanIn) -> PeerPlanOut {
     let peer_active = (inp.flags & PEER_FLG_ACTIVE) != 0;
     let graph_copy = (inp.flags & PEER_FLG_GRAPH_COPY) != 0;
     let dst_ne_cur = (inp.flags & PEER_FLG_DST_NE_CUR) != 0;
-    let va_locked = (inp.flags & PEER_FLG_VA_LOCKED) != 0;
+    let va_locked = (inp.flags & PEER_FLG_VA_LOCKED) != 0 || inp.peer_imported_count > 0;
     let no_bar1 = (inp.flags & PEER_FLG_NO_BAR1) != 0;
     let has_s0 = (inp.flags & PEER_FLG_SRC_UVA0) != 0;
     let has_d0 = (inp.flags & PEER_FLG_DST_UVA0) != 0;
     let has_s1 = (inp.flags & PEER_FLG_SRC_UVA1) != 0;
     let has_d1 = (inp.flags & PEER_FLG_DST_UVA1) != 0;
+    let prefer_ce2_push = (inp.flags & PEER_FLG_PREFER_CE2_PUSH) != 0;
 
     let skip_dst_sync = u32::from(peer_active && graph_copy && dst_ne_cur);
     let n = inp.byte_count;
@@ -626,18 +659,16 @@ pub fn plan_peer(inp: &PeerPlanIn) -> PeerPlanOut {
         def_chunk
     };
     let use_uva = (has_s0 && has_d0) && (n <= chunk || (has_s1 && has_d1));
-    let single_shot = n <= chunk;
+    let bar1_eligible = !no_bar1
+        && inp.dst_bar1_pa != 0
+        && inp.dst_bar1_mapped_bytes >= XFER_BAR1_MIN_BYTES
+        && inp.dst_vram_pa != 0;
+    let single_shot = n <= chunk || (prefer_ce2_push && bar1_eligible && n <= inp.dst_bar1_mapped_bytes);
     let chunk_bytes = if chunk > u32::MAX as u64 {
         u32::MAX
     } else {
         chunk as u32
     };
-
-    // BAR1 direct / slide evaluation (L3086-3104)
-    let bar1_eligible = !no_bar1
-        && inp.dst_bar1_pa != 0
-        && inp.dst_bar1_mapped_bytes >= XFER_BAR1_MIN_BYTES
-        && inp.dst_vram_pa != 0;
 
     if bar1_eligible {
         if let Some(dst_pa) = inp.dst_vram_pa.checked_add(inp.dst_off) {
@@ -685,6 +716,94 @@ pub fn plan_peer(inp: &PeerPlanIn) -> PeerPlanOut {
     }
 }
 
+
+/// Default Direct BAR1 P2P enablement check (cuDeviceCanAccessPeer).
+#[inline]
+pub const fn peer_can_access(inp: &GclRsPeerCapsIn) -> bool {
+    if inp.env_override == 0 {
+        return false;
+    }
+    if inp.src_dev < 0 || inp.dst_dev < 0 || inp.src_dev == inp.dst_dev {
+        return false;
+    }
+    inp.dst_bar1_pa != 0 && inp.dst_bar1_mapped_bytes >= XFER_BAR1_MIN_BYTES
+}
+
+/// Evaluates cuDeviceGetP2PAttribute (ttrib 1..=4).
+#[inline]
+pub const fn peer_get_attribute(inp: &GclRsPeerCapsIn, attrib: i32) -> Result<i32, i32> {
+    if inp.src_dev < 0 || inp.dst_dev < 0 {
+        return Err(CUDA_ERROR_INVALID_VALUE);
+    }
+    if inp.src_dev == inp.dst_dev {
+        return Ok(0);
+    }
+    match attrib {
+        1 => Ok(1),
+        2 => Ok(if peer_can_access(inp) { 1 } else { 0 }),
+        3 => Ok(0),
+        4 => Ok(0),
+        _ => Err(CUDA_ERROR_INVALID_VALUE),
+    }
+}
+
+/// Validates BAR1 remote VRAM VA import bounds and GCL_VA_PARTITIONS slot aliasing (src_slot != dst_slot).
+#[inline]
+pub const fn peer_import_offset(
+    vram_pa: u64,
+    len: u64,
+    bar1_pa: u64,
+    bar1_mapped_base: u64,
+    bar1_mapped_bytes: u64,
+    src_slot: u32,
+    dst_slot: u32,
+) -> Option<u64> {
+    if src_slot == dst_slot {
+        return None;
+    }
+    if vram_pa == 0 || len == 0 || bar1_pa == 0 || bar1_mapped_bytes < XFER_BAR1_MIN_BYTES {
+        return None;
+    }
+    if vram_pa < bar1_mapped_base {
+        return None;
+    }
+    let off = vram_pa - bar1_mapped_base;
+    let Some(end) = off.checked_add(len) else {
+        return None;
+    };
+    if end > bar1_mapped_bytes {
+        return None;
+    }
+    bar1_pa.checked_add(off)
+}
+
+/// Computes the PreferBar1 boolean hint (  or 1) for cuMemAlloc_v2 without duplicate
+/// user-mode byte accounting (KMD VramSpans remains the single source of truth).
+#[inline]
+pub const fn alloc_prefer_bar1(
+    bytesize: u64,
+    ndevs: i32,
+    peer_enabled_mask: u64,
+    peer_prefer_bar1: i32,
+    bar1_mapped_bytes: u64,
+    vram_bytes: u64,
+) -> u64 {
+    if bytesize == 0 || ndevs < 2 {
+        return 0;
+    }
+    if bar1_mapped_bytes > 0 && bar1_mapped_bytes < XFER_BAR1_MIN_BYTES {
+        return 0;
+    }
+    if peer_enabled_mask == 0 && peer_prefer_bar1 == 0 {
+        return 0;
+    }
+    let rebar_on = vram_bytes > 0 && bar1_mapped_bytes >= vram_bytes;
+    if rebar_on || bytesize <= XFER_PEER_BAR1_MAX_ALLOC {
+        1
+    } else {
+        0
+    }
+}
 /// Selects the `GCL6_VRAM_XFER` opcode for a single staged P2P leg.
 ///
 /// Mirrors `gcl_nvcuda.c` lines 2952-2979.
@@ -939,7 +1058,7 @@ mod tests {
                 | PEER_FLG_DST_UVA0
                 | PEER_FLG_SRC_UVA1
                 | PEER_FLG_DST_UVA1,
-            pad: 0,
+            peer_imported_count: 0,
             default_chunk: 0,
         };
 
@@ -998,5 +1117,78 @@ mod tests {
         // Non-UVA write -> STAGE_H2D (3), read -> STAGE_D2H (2)
         assert_eq!(plan_peer_leg(false, 0, 64, true, true, true), XFER_OP_STAGE_H2D);
         assert_eq!(plan_peer_leg(false, 0, 64, false, true, true), XFER_OP_STAGE_D2H);
+    }
+
+    #[test]
+    fn peer_caps_import_offset_and_alloc_prefer_bar1() {
+        let mut caps = GclRsPeerCapsIn {
+            src_dev: 0,
+            dst_dev: 1,
+            dst_bar1_pa: 0x700_B000_0000,
+            dst_bar1_mapped_base: 0x2000_0000,
+            dst_bar1_mapped_bytes: 256 << 20,
+            env_override: -1,
+        };
+        assert!(peer_can_access(&caps));
+        assert_eq!(peer_get_attribute(&caps, 1), Ok(1));
+        assert_eq!(peer_get_attribute(&caps, 2), Ok(1));
+        assert_eq!(peer_get_attribute(&caps, 3), Ok(0));
+        assert_eq!(peer_get_attribute(&caps, 4), Ok(0));
+        assert_eq!(peer_get_attribute(&caps, 99), Err(CUDA_ERROR_INVALID_VALUE));
+
+        caps.env_override = 0;
+        assert!(!peer_can_access(&caps));
+        assert_eq!(peer_get_attribute(&caps, 2), Ok(0));
+
+        caps.env_override = 1;
+        caps.dst_dev = 0;
+        assert!(!peer_can_access(&caps));
+        assert_eq!(peer_get_attribute(&caps, 2), Ok(0));
+
+        assert_eq!(
+            peer_import_offset(0x2010_0000, 4096, 0x700_B000_0000, 0x2000_0000, 256 << 20, 0, 1),
+            Some(0x700_B010_0000)
+        );
+        assert_eq!(
+            peer_import_offset(0x2010_0000, 4096, 0x700_B000_0000, 0x2000_0000, 256 << 20, 0, 0),
+            None
+        );
+        assert_eq!(
+            peer_import_offset(0x3000_0000, 4096, 0x700_B000_0000, 0x2000_0000, 256 << 20, 0, 1),
+            None
+        );
+
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        assert_eq!(alloc_prefer_bar1(24 * MIB, 1, 0b10, 1, 256 * MIB, 24 * GIB), 0);
+        assert_eq!(alloc_prefer_bar1(24 * MIB, 2, 0, 0, 256 * MIB, 24 * GIB), 0);
+        assert_eq!(alloc_prefer_bar1(24 * MIB, 2, 0b10, 0, 256 * MIB, 24 * GIB), 1);
+        assert_eq!(alloc_prefer_bar1((64 * MIB) + 16, 2, 0b10, 0, 256 * MIB, 24 * GIB), 1);
+        assert_eq!(alloc_prefer_bar1(128 * MIB, 2, 0b10, 1, 256 * MIB, 24 * GIB), 0);
+        assert_eq!(alloc_prefer_bar1(128 * MIB, 2, 0b10, 0, 24 * GIB, 24 * GIB), 1);
+    }
+
+    #[test]
+    fn peer_plan_slide_by_imported_count_and_ce2_push() {
+        let mut p = PeerPlanIn {
+            dst_vram_pa: 0x2_0000_0000,
+            dst_off: 0,
+            byte_count: 24 << 20,
+            dst_bar1_pa: 0x700_B000_0000,
+            dst_bar1_mapped_base: 0x1_0000_0000,
+            dst_bar1_mapped_bytes: 256 << 20,
+            flags: PEER_FLG_ACTIVE | PEER_FLG_PREFER_CE2_PUSH | PEER_FLG_SRC_UVA0 | PEER_FLG_DST_UVA0,
+            peer_imported_count: 0,
+            default_chunk: 0,
+        };
+        let out = plan_peer(&p);
+        assert_eq!(out.route, PEER_ROUTE_BAR1_SLIDE);
+        assert_eq!(out.need_bar1_slide, 1);
+        assert_eq!(out.single_shot, 1);
+
+        p.peer_imported_count = 3;
+        let out2 = plan_peer(&p);
+        assert_ne!(out2.route, PEER_ROUTE_BAR1_SLIDE);
+        assert_eq!(out2.need_bar1_slide, 0);
     }
 }

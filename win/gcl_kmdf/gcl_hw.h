@@ -193,6 +193,7 @@ typedef struct _GCL_HW_CTX {
     ULONGLONG Bar1SavedRoot;
     ULONGLONG Bar1Diag;
     BOOLEAN Bar1WindowActive;
+    BOOLEAN MultiGpu;
     ULONGLONG Bar3Pa;
     ULONG PciBdf;
     ULONG VaOrdinal;
@@ -460,6 +461,7 @@ typedef struct _GCL_HW_CTX {
 } GCL_HW_CTX;
 
 NTSTATUS GclHwStart(_Inout_ GCL_HW_CTX *Hw);
+VOID GclHwReleaseAllBigPts(_Inout_ GCL_HW_CTX *Hw);
 VOID GclHwStop(_Inout_ GCL_HW_CTX *Hw);
 VOID GclHwReadTelemetry(_Inout_ GCL_HW_CTX *Hw, _Out_writes_(6) ULONGLONG Out[6]);
 NTSTATUS GclHwRmControl(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG Cmd, _Inout_updates_bytes_opt_(ParamBytes) PVOID Params, _In_ ULONG ParamBytes, _Out_ ULONG *OutNvStatus, _Out_opt_ ULONG *OutLen);
@@ -528,7 +530,43 @@ NTSTATUS GclHwCopyD2DEx(
     _In_ ULONGLONG DstVa,
     _In_ ULONGLONG Bytes,
     _In_ BOOLEAN PreferCe);
+typedef struct _GCL_BAR1_PLAN {
+    ULONGLONG MapBase;
+    ULONGLONG MapBytes;
+    ULONGLONG NPd0;
+    ULONGLONG TotalPages;
+    ULONGLONG Pd2Pa;
+    ULONGLONG Pd1Pa;
+    ULONGLONG Pd0Pa;
+    ULONGLONG NewFreeLimit;
+    ULONGLONG NewSpanPages;
+} GCL_BAR1_PLAN;
+C_ASSERT(sizeof(GCL_BAR1_PLAN) == 72);
+
+typedef struct _GCL_BAR1_REBIND_SEQ {
+    ULONGLONG InstPa;
+    UINT32 NeedsAmpereRebind;
+    UINT32 InvCmd;
+    UINT32 InvPdb;
+    UINT32 InvUpper;
+    UINT32 WritePdbRegs;
+    UINT32 Pad;
+} GCL_BAR1_REBIND_SEQ;
+C_ASSERT(sizeof(GCL_BAR1_REBIND_SEQ) == 32);
+
 BOOLEAN GclBar1SlideWindow(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG TargetPa, _In_ ULONGLONG Length);
+NTSTATUS GclHwMapPeerAtVaEx(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG TargetGpuVa,
+    _In_ ULONGLONG PeerBar1Pa,
+    _In_ ULONGLONG SizeBytes,
+    _In_ BOOLEAN DeferTlb);
+VOID GclHwUnmapPeerAtVaEx(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG TargetGpuVa,
+    _In_ ULONGLONG SizeBytes,
+    _In_ BOOLEAN DeferTlb);
+VOID GclHwFlushTlb(_Inout_ GCL_HW_CTX *Hw);
 NTSTATUS GclHwMapPeerAtVa(
     _Inout_ GCL_HW_CTX *Hw,
     _In_ ULONGLONG TargetGpuVa,

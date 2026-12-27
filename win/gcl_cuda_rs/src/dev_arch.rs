@@ -1,4 +1,4 @@
-﻿//! Pure `no_std` GPU architecture classification, PCI device lookup, and CUDA
+//! Pure `no_std` GPU architecture classification, PCI device lookup, and CUDA
 //! `cuDeviceGetAttribute` / `cuDeviceGetPCIBusId` helpers.
 //!
 //! Mirrors `win/gcl_kmdf/gcl_nvcuda.c` lines 1644вЂ“1700 and 1773вЂ“1853,
@@ -362,6 +362,13 @@ pub const fn calc_code_arena_chunks(total_vram_bytes: u64) -> u32 {
         16
     }
 }
+
+/// Returns 	rue if NV_PMC_BOOT_0 represents a Turing+ GPU supporting Direct BAR1 P2P.
+#[inline]
+pub const fn peer_p2p_supported_for_boot0(boot0: u32) -> bool {
+    let chip = (boot0 >> 20) & 0x1FF;
+    chip >= 0x160
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,5 +503,14 @@ mod tests {
         assert_eq!(calc_code_arena_chunks(12 * GIB), 64);
         assert_eq!(calc_mem_info_headroom(u64::MAX), 512 * MIB);
         assert_eq!(calc_mem_info_headroom(15), 0);
+    }
+
+    #[test]
+    fn peer_p2p_boot0_detection() {
+        assert!(!peer_p2p_supported_for_boot0(0));
+        assert!(!peer_p2p_supported_for_boot0(0x1400_00A1));
+        assert!(peer_p2p_supported_for_boot0(0x1640_00A1));
+        assert!(peer_p2p_supported_for_boot0(0x1720_00A1));
+        assert!(peer_p2p_supported_for_boot0(0x1B20_00A1));
     }
 }

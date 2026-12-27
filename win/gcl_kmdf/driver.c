@@ -100,6 +100,14 @@ static VOID GclReleaseSlot(ULONG slot)
 {
     if (slot < GCL_SLOT_COUNT) InterlockedExchange(&g_GclSlots[slot], 0);
 }
+static ULONG GclActiveDeviceCount(VOID)
+{
+    ULONG slot, cnt = 0U;
+    for (slot = 0; slot < GCL_SLOT_COUNT; ++slot) {
+        if (InterlockedCompareExchange(&g_GclSlots[slot], 0, 0) != 0) cnt++;
+    }
+    return cnt;
+}
 
 typedef struct _GCL6_DEV_EXT {
     volatile LONG FastActive;
@@ -518,9 +526,25 @@ VOID Gcl6EvtFileCleanup(_In_ WDFFILEOBJECT FileObject)
         for (i = 0; i < GCL6_MAX_BUFS; i++) {
             if (ext->Bufs[i].Used) { anyUsed = TRUE; break; }
         }
+        if (!anyUsed) {
+            for (i = 0; i < GCL6_MAX_UVA_PINS; i++) {
+                if (ext->UvaPins[i].Used) { anyUsed = TRUE; break; }
+            }
+        }
+        if (!anyUsed) {
+            for (i = 0; i < GCL6_MAX_VMM_PHYS; i++) {
+                if (ext->VmmPhys[i].Used) { anyUsed = TRUE; break; }
+            }
+        }
         WdfSpinLockRelease(ext->HwLock);
         if (dmaQuiesced && !anyUsed) {
             GclHwReleaseLocalMem(&ext->Hw);
+            GclHwReleaseAllBigPts(&ext->Hw);
+            if (ext->Hw.Bar1WindowActive && ext->Hw.Bar1MappedBytes > 0ULL &&
+                ext->Hw.Bar1MappedBytes < (1ULL << 30) &&
+                ext->Hw.Bar1MappedBasePa != ext->Hw.VramFreeBase) {
+                GclBar1SlideWindow(&ext->Hw, ext->Hw.VramFreeBase, ext->Hw.Bar1MappedBytes);
+            }
         }
     }
     for (i = 0; i < GCL_MAX_GRAPHS; i++) {
@@ -557,6 +581,21 @@ VOID Gcl6EvtFileCleanup(_In_ WDFFILEOBJECT FileObject)
         }
         if (dmaQuiesced && freedAnyProg && !anyProgLeft && !ext->Hw.GraphArenaUsed) {
             GclHwArenaReset(&ext->Hw);
+        }
+        if (dmaQuiesced && !anyProgLeft && !ext->Hw.GraphArenaUsed) {
+            BOOLEAN anyAllocLeft = FALSE;
+            WdfSpinLockAcquire(ext->HwLock);
+            for (i = 0; i < GCL6_MAX_BUFS; i++) if (ext->Bufs[i].Used) { anyAllocLeft = TRUE; break; }
+            if (!anyAllocLeft) for (i = 0; i < GCL6_MAX_UVA_PINS; i++) if (ext->UvaPins[i].Used) { anyAllocLeft = TRUE; break; }
+            if (!anyAllocLeft) for (i = 0; i < GCL6_MAX_VMM_PHYS; i++) if (ext->VmmPhys[i].Used) { anyAllocLeft = TRUE; break; }
+            WdfSpinLockRelease(ext->HwLock);
+            if (!anyAllocLeft) {
+                ext->Hw.Cb3Bytes = 0U;
+                ext->Hw.Cb4Bytes = 0U;
+                GclHwResetChannel(&ext->Hw);
+                GclHwArenaReset(&ext->Hw);
+                GclHwPublishUmState(&ext->Hw);
+            }
         }
     }
     InterlockedExchange(&ext->FastActive, 0);
@@ -1009,7 +1048,9 @@ VOID Gcl6EvtIoDeviceControl(
 
                         if (ext->Hw.HwReady && ext->Hw.VramReady && alen > 0 &&
                             alen <= (ext->Hw.VramFreeLimit - ext->Hw.VramFreeBase)) {
-                            if (NT_SUCCESS(GclHwAllocVram(&ext->Hw, alen, &gpuVa, &vramPa, &vramPages))) {
+                            BOOLEAN preferBar1 = (hdr[3] & 1ULL) != 0ULL;
+                            ext->Hw.MultiGpu = (GclActiveDeviceCount() > 1U) || ((hdr[3] & 2ULL) != 0ULL);
+                            if (NT_SUCCESS(GclHwAllocVramEx(&ext->Hw, alen, preferBar1, &gpuVa, &vramPa, &vramPages))) {
                                 mapped = TRUE;
                                 isGpuVram = TRUE;
                             }
@@ -1317,16 +1358,22 @@ VOID Gcl6EvtIoDeviceControl(
                         ULONGLONG gpuVa = 0ULL;
                         ULONG pages = 0U, bi, slot = GCL6_MAX_BUFS;
                         if (targetVa != 0ULL) {
+                            BOOLEAN deferTlb = (hdr[5] & 1ULL) != 0ULL;
                             if (peerPa != 0ULL) {
-                                status = GclHwMapPeerAtVa(&ext->Hw, targetVa, peerPa, sizeBytes);
+                                status = GclHwMapPeerAtVaEx(&ext->Hw, targetVa, peerPa, sizeBytes, deferTlb);
                                 rep[2] = NT_SUCCESS(status) ? targetVa : 0ULL;
                                 rep[3] = 0ULL;
                             } else {
-                                GclHwUnmapPeerAtVa(&ext->Hw, targetVa, sizeBytes);
+                                GclHwUnmapPeerAtVaEx(&ext->Hw, targetVa, sizeBytes, deferTlb);
                                 status = STATUS_SUCCESS;
                                 rep[2] = 0ULL;
                                 rep[3] = 0ULL;
                             }
+                        } else if (peerPa == 0ULL && hdr[5] == 2ULL) {
+                            GclHwFlushTlb(&ext->Hw);
+                            status = STATUS_SUCCESS;
+                            rep[2] = 1ULL;
+                            rep[3] = 0ULL;
                         } else {
                         status = GclHwMapPeerBar1(&ext->Hw, peerPa, sizeBytes, &gpuVa, &pages);
                         if (NT_SUCCESS(status)) {
@@ -1585,6 +1632,7 @@ VOID Gcl6EvtIoDeviceControl(
                     } else if (hdr[1] == GCL6_OP_VMM_ALLOC_PHYS) {
                         ULONGLONG physPa = 0ULL;
                         ULONG pages = 0U, pi, slot = GCL6_MAX_VMM_PHYS;
+                        ext->Hw.MultiGpu = (GclActiveDeviceCount() > 1U) || ((hdr[3] & 2ULL) != 0ULL);
                         status = GclHwVmmAllocPhys(&ext->Hw, hdr[2], &physPa, &pages);
                         if (NT_SUCCESS(status)) {
                             WdfSpinLockAcquire(ext->HwLock);
@@ -1785,6 +1833,26 @@ VOID Gcl6EvtIoDeviceControl(
                             rep[2] = ext->Hw.Bar1MappedBasePa;
                             rep[3] = ext->Hw.Bar1MappedBytes;
                             rep[5] = ok ? 1ULL : 0ULL;
+                        } else if (hdr[2] == 3ULL) {
+                            ULONG p1, p0, bigPtCnt = 0U, userPtCnt = 0U, vramSpCnt = 0U, bigSpCnt = 0U, freeSpCnt = 0U, bi;
+                            ULONGLONG vramPages = 0ULL, bigPages = 0ULL, freePages = 0ULL;
+                            for (p1 = 0U; p1 < GCL_BIG_PDE1_COUNT; p1++) {
+                                if (ext->Hw.BigPts[p1]) {
+                                    for (p0 = 0U; p0 < 256U; p0++) {
+                                        if (ext->Hw.BigPts[p1][p0].Cpu) bigPtCnt++;
+                                    }
+                                }
+                            }
+                            for (bi = 0U; bi < GCL_MAX_USER_PTS; bi++) if (ext->Hw.UserPts[bi].Cpu) userPtCnt++;
+                            for (bi = 0U; bi < GCL_MAX_VRAM_SPANS; bi++) if (ext->Hw.VramSpans[bi].Used) { vramSpCnt++; vramPages += ext->Hw.VramSpans[bi].CountPages; }
+                            for (bi = 0U; bi < GCL_MAX_VA_SPANS; bi++) if (ext->Hw.BigVaSpans[bi].Used) { bigSpCnt++; bigPages += ext->Hw.BigVaSpans[bi].CountPages; }
+                            for (bi = 0U; bi < GCL_MAX_VA_SPANS; bi++) if (ext->Hw.FreeSpans[bi].Used) { freeSpCnt++; freePages += ext->Hw.FreeSpans[bi].Count; }
+                            rep[2] = (ULONGLONG)vramSpCnt | (vramPages << 16);
+                            rep[3] = (ULONGLONG)bigSpCnt | (bigPages << 16);
+                            rep[4] = (ULONGLONG)freeSpCnt | (freePages << 16);
+                            rep[5] = (ULONGLONG)bigPtCnt | ((ULONGLONG)userPtCnt << 24) | ((ULONGLONG)ext->Hw.Cb3Bytes << 40);
+                            rep[6] = (ULONGLONG)ext->Hw.NextTag | ((ULONGLONG)ext->Hw.Put << 32);
+                            rep[7] = (ULONGLONG)ext->Hw.Ce2NextTag | ((ULONGLONG)ext->Hw.Ce2SyncedOnGrTag << 32);
                         } else {
                             rep[2] = (ULONGLONG)ext->Bar0Len;
                             rep[3] = ext->XferPa;

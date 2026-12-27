@@ -1,4 +1,4 @@
-﻿//! Thin `extern "C"` FFI surface linked from `gcl_cuda_rs.lib` into `nvcuda.dll`.
+//! Thin `extern "C"` FFI surface linked from `gcl_cuda_rs.lib` into `nvcuda.dll`.
 
 use core::mem::size_of;
 use core::slice;
@@ -1916,6 +1916,342 @@ pub extern "C" fn gcl_cuda_rs_vmm_validate_unmap(
 ) -> i32 {
     crate::vmm_pool::validate_vmm_unmap(ptr, size, res_base, res_size)
 }
+
+// --- uva_index FFI ---
+
+static mut G_UVA_INDEX: crate::uva_index::UvaIndex = crate::uva_index::UvaIndex::new();
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_uva_clear() {
+    unsafe { (*core::ptr::addr_of_mut!(G_UVA_INDEX)).clear() };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_uva_insert(
+    slot: u32,
+    dev: i32,
+    host_base: u64,
+    len: u64,
+    gpu_va: u64,
+    flags: u32,
+) -> i32 {
+    if unsafe { (*core::ptr::addr_of_mut!(G_UVA_INDEX)).insert(slot, dev, host_base, len, gpu_va, flags) } {
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_uva_remove_slot(slot: u32) -> i32 {
+    if unsafe { (*core::ptr::addr_of_mut!(G_UVA_INDEX)).remove_slot(slot) } {
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_uva_lookup_host(
+    dev: i32,
+    host_ptr: u64,
+    len: u64,
+    out_gpu_va: *mut u64,
+    out_host_base: *mut u64,
+) -> i32 {
+    match unsafe { (*core::ptr::addr_of!(G_UVA_INDEX)).lookup_host(dev, host_ptr, len) } {
+        Some((gpu_va, host_base, _flags)) => {
+            if !out_gpu_va.is_null() && out_gpu_va.is_aligned() {
+                unsafe { out_gpu_va.write(gpu_va); }
+            }
+            if !out_host_base.is_null() && out_host_base.is_aligned() {
+                unsafe { out_host_base.write(host_base); }
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_uva_lookup_gpu(
+    dev: i32,
+    gpu_va: u64,
+    len: u64,
+    out_host_ptr: *mut u64,
+    out_flags: *mut u32,
+) -> i32 {
+    match unsafe { (*core::ptr::addr_of!(G_UVA_INDEX)).lookup_gpu(dev, gpu_va, len) } {
+        Some((host_ptr, flags)) => {
+            if !out_host_ptr.is_null() && out_host_ptr.is_aligned() {
+                unsafe { out_host_ptr.write(host_ptr); }
+            }
+            if !out_flags.is_null() && out_flags.is_aligned() {
+                unsafe { out_flags.write(flags); }
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_uva_bounds(
+    out_host_lo: *mut u64,
+    out_host_hi: *mut u64,
+    out_port_gpu_lo: *mut u64,
+    out_port_gpu_hi: *mut u64,
+) -> i32 {
+    let idx = unsafe { &*core::ptr::addr_of!(G_UVA_INDEX) };
+    let (hlo, hhi, plo, phi) = idx.bounds();
+    if !out_host_lo.is_null() && out_host_lo.is_aligned() {
+        unsafe { out_host_lo.write(hlo); }
+    }
+    if !out_host_hi.is_null() && out_host_hi.is_aligned() {
+        unsafe { out_host_hi.write(hhi); }
+    }
+    if !out_port_gpu_lo.is_null() && out_port_gpu_lo.is_aligned() {
+        unsafe { out_port_gpu_lo.write(plo); }
+    }
+    if !out_port_gpu_hi.is_null() && out_port_gpu_hi.is_aligned() {
+        unsafe { out_port_gpu_hi.write(phi); }
+    }
+    if idx.is_empty() { 0 } else { 1 }
+}
+
+// --- peer / BAR1 policy FFI ---
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_peer_can_access(
+    inp: *const crate::xfer_plan::GclRsPeerCapsIn,
+) -> i32 {
+    if inp.is_null() || !inp.is_aligned() {
+        return 0;
+    }
+    i32::from(crate::xfer_plan::peer_can_access(unsafe { &*inp }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_peer_get_attribute(
+    inp: *const crate::xfer_plan::GclRsPeerCapsIn,
+    attrib: i32,
+    out_val: *mut i32,
+) -> i32 {
+    if inp.is_null() || !inp.is_aligned() || out_val.is_null() || !out_val.is_aligned() {
+        return crate::xfer_plan::CUDA_ERROR_INVALID_VALUE;
+    }
+    match crate::xfer_plan::peer_get_attribute(unsafe { &*inp }, attrib) {
+        Ok(v) => {
+            unsafe { out_val.write(v); }
+            crate::xfer_plan::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_peer_import_offset(
+    vram_pa: u64,
+    len: u64,
+    bar1_pa: u64,
+    bar1_mapped_base: u64,
+    bar1_mapped_bytes: u64,
+    src_slot: u32,
+    dst_slot: u32,
+    out_peer_pa: *mut u64,
+) -> i32 {
+    if out_peer_pa.is_null() || !out_peer_pa.is_aligned() {
+        return 0;
+    }
+    match crate::xfer_plan::peer_import_offset(
+        vram_pa,
+        len,
+        bar1_pa,
+        bar1_mapped_base,
+        bar1_mapped_bytes,
+        src_slot,
+        dst_slot,
+    ) {
+        Some(pa) => {
+            unsafe { out_peer_pa.write(pa); }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_alloc_prefer_bar1(
+    bytesize: u64,
+    ndevs: i32,
+    peer_enabled_mask: u64,
+    peer_prefer_bar1: i32,
+    bar1_mapped_bytes: u64,
+    vram_bytes: u64,
+) -> u64 {
+    crate::xfer_plan::alloc_prefer_bar1(
+        bytesize,
+        ndevs,
+        peer_enabled_mask,
+        peer_prefer_bar1,
+        bar1_mapped_bytes,
+        vram_bytes,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_peer_p2p_supported(boot0: u32) -> i32 {
+    i32::from(crate::dev_arch::peer_p2p_supported_for_boot0(boot0))
+}
+
+// --- event_state FFI ---
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_event_validate_create(flags: u32) -> i32 {
+    crate::event_state::event_validate_create(flags)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_event_elapsed_ms(
+    start_ticks: u64,
+    end_ticks: u64,
+    qpc_freq: u64,
+    start_dev: i32,
+    end_dev: i32,
+    start_recorded: i32,
+    end_recorded: i32,
+    start_flags: u32,
+    end_flags: u32,
+    out_ms: *mut f32,
+) -> i32 {
+    if out_ms.is_null() || !out_ms.is_aligned() {
+        return crate::event_state::CUDA_ERROR_INVALID_VALUE;
+    }
+    match crate::event_state::event_elapsed_ms(
+        start_ticks,
+        end_ticks,
+        qpc_freq,
+        start_dev,
+        end_dev,
+        start_recorded != 0,
+        end_recorded != 0,
+        start_flags,
+        end_flags,
+    ) {
+        Ok(ms) => {
+            unsafe { out_ms.write(ms); }
+            crate::event_state::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_event_wait_plan(
+    inp: *const crate::event_state::GclRsEventWaitIn,
+) -> u32 {
+    if inp.is_null() || !inp.is_aligned() {
+        return crate::event_state::EVENT_WAIT_INVALID_HANDLE;
+    }
+    crate::event_state::plan_event_wait(unsafe { &*inp })
+}
+
+// --- tex_desc additive FFI ---
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_tex_unpack_res_desc(
+    res_desc: *const u8,
+    out_res: *mut crate::tex_desc::GclRsResDesc,
+) -> i32 {
+    if out_res.is_null() || !out_res.is_aligned() {
+        return crate::tex_desc::TEX_CUDA_ERROR_INVALID_VALUE;
+    }
+    let Some(bytes) = (unsafe { slice_from_raw(res_desc, 48) }) else {
+        return crate::tex_desc::TEX_CUDA_ERROR_INVALID_VALUE;
+    };
+    match crate::tex_desc::unpack_res_desc(bytes) {
+        Ok(r) => {
+            unsafe { out_res.write(r); }
+            crate::tex_desc::TEX_CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_tex_unpack_tex_desc(
+    tex_desc: *const u8,
+    out_tex: *mut crate::tex_desc::GclRsTexDesc,
+) -> i32 {
+    if out_tex.is_null() || !out_tex.is_aligned() {
+        return crate::tex_desc::TEX_CUDA_ERROR_INVALID_VALUE;
+    }
+    let Some(bytes) = (unsafe { slice_from_raw(tex_desc, 24) }) else {
+        return crate::tex_desc::TEX_CUDA_ERROR_INVALID_VALUE;
+    };
+    match crate::tex_desc::unpack_tex_desc(bytes) {
+        Ok(t) => {
+            unsafe { out_tex.write(t); }
+            crate::tex_desc::TEX_CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_array_validate_dims(
+    width: usize,
+    height: usize,
+    depth: usize,
+    fmt: u32,
+    channels: u32,
+    flags: u32,
+    out_pitch: *mut usize,
+    out_total_bytes: *mut usize,
+) -> i32 {
+    match crate::tex_desc::array_validate_dims(width, height, depth, fmt, channels, flags) {
+        Ok((pitch, total)) => {
+            if !out_pitch.is_null() && out_pitch.is_aligned() {
+                unsafe { out_pitch.write(pitch); }
+            }
+            if !out_total_bytes.is_null() && out_total_bytes.is_aligned() {
+                unsafe { out_total_bytes.write(total); }
+            }
+            crate::tex_desc::TEX_CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_tex_build_tic_tsc(
+    res_desc: *const u8,
+    tex_desc: *const u8,
+    dev_addr: u64,
+    out_tic: *mut u32,
+    out_tsc: *mut u32,
+) -> i32 {
+    let Some(rd) = (unsafe { slice_from_raw(res_desc, 48) }) else {
+        return crate::tex_desc::TEX_CUDA_ERROR_INVALID_VALUE;
+    };
+    let Some(td) = (unsafe { slice_from_raw(tex_desc, 24) }) else {
+        return crate::tex_desc::TEX_CUDA_ERROR_INVALID_VALUE;
+    };
+    let Some(tic_out) = (unsafe { slice_from_raw_mut(out_tic, 8) }) else {
+        return crate::tex_desc::TEX_CUDA_ERROR_INVALID_VALUE;
+    };
+    let Some(tsc_out) = (unsafe { slice_from_raw_mut(out_tsc, 8) }) else {
+        return crate::tex_desc::TEX_CUDA_ERROR_INVALID_VALUE;
+    };
+    match crate::tex_desc::build_tic_tsc(rd, td, dev_addr) {
+        Ok((tic, tsc)) => {
+            tic_out.copy_from_slice(&tic);
+            tsc_out.copy_from_slice(&tsc);
+            crate::tex_desc::TEX_CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1997,5 +2333,50 @@ mod tests {
             );
         }
         assert_eq!(pb3, 0);
+    }
+
+    #[test]
+    fn m2_ffi_null_safety_and_roundtrips() {
+        use core::ptr;
+        unsafe {
+            gcl_cuda_rs_uva_clear();
+            assert_eq!(gcl_cuda_rs_uva_insert(1, 0, 0x7000_0000, 0x1000, 0x90_0000_0000, 1), 1);
+            let mut gva = 0u64;
+            let mut hb = 0u64;
+            assert_eq!(gcl_cuda_rs_uva_lookup_host(0, 0x7000_0100, 8, &mut gva, &mut hb), 1);
+            assert_eq!(gva, 0x90_0000_0100);
+            assert_eq!(hb, 0x7000_0000);
+            let mut hp = 0u64;
+            let mut fl = 0u32;
+            assert_eq!(gcl_cuda_rs_uva_lookup_gpu(0, 0x90_0000_0100, 8, &mut hp, &mut fl), 1);
+            assert_eq!(hp, 0x7000_0100);
+            assert_eq!(fl, 1);
+            let (mut hlo, mut hhi, mut plo, mut phi) = (0u64, 0u64, 0u64, 0u64);
+            assert_eq!(gcl_cuda_rs_uva_bounds(&mut hlo, &mut hhi, &mut plo, &mut phi), 1);
+            assert_eq!((hlo, hhi, plo, phi), (0x7000_0000, 0x7000_1000, 0x90_0000_0000, 0x90_0000_1000));
+            assert_eq!(gcl_cuda_rs_uva_remove_slot(1), 1);
+            gcl_cuda_rs_uva_clear();
+        }
+
+        assert_eq!(gcl_cuda_rs_peer_can_access(ptr::null()), 0);
+        let mut val = -1i32;
+        assert_eq!(gcl_cuda_rs_peer_get_attribute(ptr::null(), 1, &mut val), 1);
+        let mut peer_pa = 0u64;
+        assert_eq!(gcl_cuda_rs_peer_import_offset(0x2000_0000, 4096, 0x700_0000_0000, 0x2000_0000, 256 << 20, 0, 0, &mut peer_pa), 0);
+        assert_eq!(gcl_cuda_rs_peer_import_offset(0x2000_0000, 4096, 0x700_0000_0000, 0x2000_0000, 256 << 20, 0, 1, &mut peer_pa), 1);
+        assert_eq!(peer_pa, 0x700_0000_0000);
+
+        assert_eq!(gcl_cuda_rs_event_validate_create(0), 0);
+        assert_eq!(gcl_cuda_rs_event_validate_create(4), 1);
+        let mut ms = 0.0f32;
+        assert_eq!(gcl_cuda_rs_event_elapsed_ms(0, 1000, 1000, 0, 0, 1, 1, 0, 0, &mut ms), 0);
+        assert!((ms - 1000.0).abs() < 1e-3);
+        assert_eq!(gcl_cuda_rs_event_wait_plan(ptr::null()), crate::event_state::EVENT_WAIT_INVALID_HANDLE);
+
+        let mut pitch = 0usize;
+        let mut total = 0usize;
+        assert_eq!(gcl_cuda_rs_array_validate_dims(16, 8, 1, 0x20, 4, 0, &mut pitch, &mut total), 0);
+        assert_eq!((pitch, total), (256, 2048));
+        assert_eq!(gcl_cuda_rs_tex_build_tic_tsc(ptr::null(), ptr::null(), 0, ptr::null_mut(), ptr::null_mut()), 1);
     }
 }

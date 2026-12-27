@@ -1,8 +1,9 @@
-﻿#![cfg_attr(not(any(test, feature = "std")), no_std)]
+#![cfg_attr(not(any(test, feature = "std")), no_std)]
 
 pub mod cond_graph;
 pub mod dev_arch;
 pub mod elf_info;
+pub mod event_state;
 pub mod export_tbl;
 pub mod fatbin;
 pub mod ffi;
@@ -17,6 +18,7 @@ pub mod qmd_v3;
 pub mod tex_desc;
 pub mod ring_sched;
 pub mod um_qmd;
+pub mod uva_index;
 pub mod vmm_pool;
 pub mod xfer_plan;
 

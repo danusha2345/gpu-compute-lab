@@ -570,6 +570,190 @@ pub unsafe extern "C" fn gcl_rs_va_span_return_coalesced(
     va_span_return_coalesced(table, start_page, page_count);
 }
 
+
+const SMALL_BAR1_THRESHOLD_PAGES: u64 = (1u64 << 30) >> 12;
+const BAR1_EXCHANGE_CAP_PAGES: u64 = (192u64 << 20) >> 12;
+const BAR1_NON_PREFER_CAP_PAGES: u64 = (32u64 << 20) >> 12;
+const BAR1_FREE_RESERVE_PAGES: u64 = (128u64 << 20) >> 12;
+const ALLOC_64M_PAGES: u64 = (64u64 << 20) >> 12;
+const ALLOC_80M_PAGES: u64 = (80u64 << 20) >> 12;
+
+/// Unified KMD VRAM placement planner shared by GclHwAllocVramEx and GclHwVmmAllocPhys.
+///
+/// Enforces small-BAR1 (< 1 GiB) peer exchange reservation (<= 192 MiB for prefer_bar1
+/// up to 80 MiB, top-down for VMM, >= 64 MiB !prefer_bar1, and post-32 MiB
+/// !prefer_bar1 allocations) while keeping ReBAR (>= 1 GiB) unrestricted.
+pub fn vram_alloc_plan(
+    spans: &mut [GclSpan],
+    need_pages: u64,
+    bar1_mapped_base_pa: u64,
+    bar1_mapped_bytes: u64,
+    prefer_bar1: bool,
+    bar1_active: bool,
+    is_vmm: bool,
+    multi_gpu: bool,
+) -> Option<u64> {
+    if need_pages == 0 || spans.is_empty() {
+        return None;
+    }
+
+    let top_align = if need_pages >= ALIGN_2M_PAGES {
+        ALIGN_2M_PAGES
+    } else {
+        1
+    };
+    let bar1_total_pages = bar1_mapped_bytes >> 12;
+    let small_bar1 = bar1_active
+        && bar1_total_pages > 0
+        && bar1_total_pages < SMALL_BAR1_THRESHOLD_PAGES;
+
+    if !small_bar1 {
+        return span_alloc_aligned(spans, need_pages, ALIGN_2M_PAGES, true);
+    }
+
+    if is_vmm {
+        if let Some(sp) = span_alloc_top(spans, need_pages, top_align) {
+            return Some(sp);
+        }
+        return span_alloc_aligned(spans, need_pages, ALIGN_2M_PAGES, true);
+    }
+
+    let bar1_start_page = bar1_mapped_base_pa >> 12;
+    let bar1_end_page = bar1_start_page.saturating_add(bar1_total_pages);
+    let mut free_bar1_pages = 0u64;
+    for s in spans.iter() {
+        if s.used == 0 || s.count_pages == 0 {
+            continue;
+        }
+        let Some(s_end) = s.start_page.checked_add(s.count_pages) else {
+            continue;
+        };
+        let lo = if s.start_page > bar1_start_page {
+            s.start_page
+        } else {
+            bar1_start_page
+        };
+        let hi = if s_end < bar1_end_page {
+            s_end
+        } else {
+            bar1_end_page
+        };
+        if hi > lo {
+            free_bar1_pages = free_bar1_pages.saturating_add(hi - lo);
+        }
+    }
+    let used_bar1_pages = bar1_total_pages.saturating_sub(free_bar1_pages);
+
+    let full_256m = bar1_total_pages >= ((256u64 << 20) >> 12);
+    let exchange_cap_pages = if full_256m {
+        BAR1_EXCHANGE_CAP_PAGES
+    } else {
+        (bar1_total_pages.saturating_mul(3)) / 4
+    };
+    let non_prefer_cap_pages = if full_256m {
+        BAR1_NON_PREFER_CAP_PAGES
+    } else {
+        bar1_total_pages / 8
+    };
+    let free_reserve_pages = if full_256m {
+        BAR1_FREE_RESERVE_PAGES
+    } else {
+        bar1_total_pages / 2
+    };
+
+    if prefer_bar1 {
+        if need_pages <= ALLOC_80M_PAGES
+            && used_bar1_pages.saturating_add(need_pages) <= exchange_cap_pages
+        {
+            if let Some(sp) = span_alloc_aligned(spans, need_pages, ALIGN_2M_PAGES, true) {
+                return Some(sp);
+            }
+            return None;
+        }
+        if let Some(sp) = span_alloc_top(spans, need_pages, top_align) {
+            return Some(sp);
+        }
+        return span_alloc_aligned(spans, need_pages, ALIGN_2M_PAGES, true);
+    }
+
+    let pre_peer_exchange = multi_gpu
+        && need_pages <= ALLOC_80M_PAGES
+        && free_bar1_pages >= free_reserve_pages
+        && used_bar1_pages.saturating_add(need_pages) <= exchange_cap_pages;
+
+    let route_top_first = if pre_peer_exchange {
+        false
+    } else if need_pages >= ALLOC_64M_PAGES {
+        true
+    } else {
+        used_bar1_pages.saturating_add(need_pages) > non_prefer_cap_pages
+    };
+
+    if route_top_first {
+        if let Some(sp) = span_alloc_top(spans, need_pages, top_align) {
+            return Some(sp);
+        }
+        return span_alloc_aligned(spans, need_pages, ALIGN_2M_PAGES, true);
+    }
+
+    let sp = span_alloc_aligned(spans, need_pages, ALIGN_2M_PAGES, true)?;
+    if !pre_peer_exchange
+        && sp >= bar1_start_page.saturating_add(non_prefer_cap_pages)
+        && sp < bar1_end_page
+    {
+        span_return_coalesced(spans, sp, need_pages);
+        if let Some(top_sp) = span_alloc_top(spans, need_pages, top_align) {
+            return Some(top_sp);
+        }
+        return span_alloc_aligned(spans, need_pages, ALIGN_2M_PAGES, true);
+    }
+    Some(sp)
+}
+
+/// C-callable unified KMD VRAM placement planner (GclHwAllocVramEx & GclHwVmmAllocPhys).
+///
+/// Returns 1 on success (writing *out_start_page) and   on invalid pointers or OOM.
+///
+/// # Safety
+/// Caller must hold Hw->SubmitLock and pass a valid spans array of max_spans entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_rs_vram_alloc_plan(
+    spans: *mut GclSpan,
+    max_spans: u32,
+    need_pages: u64,
+    bar1_mapped_base_pa: u64,
+    bar1_mapped_bytes: u64,
+    prefer_bar1: u8,
+    bar1_active: u8,
+    is_vmm: u8,
+    multi_gpu: u8,
+    out_start_page: *mut u64,
+) -> u8 {
+    if out_start_page.is_null() || !out_start_page.is_aligned() {
+        return 0;
+    }
+    let Some(table) = (unsafe { mut_slice_checked(spans, max_spans) }) else {
+        return 0;
+    };
+    match vram_alloc_plan(
+        table,
+        need_pages,
+        bar1_mapped_base_pa,
+        bar1_mapped_bytes,
+        prefer_bar1 != 0,
+        bar1_active != 0,
+        is_vmm != 0,
+        multi_gpu != 0,
+    ) {
+        Some(start) => {
+            unsafe {
+                out_start_page.write(start);
+            }
+            1
+        }
+        None => 0,
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -926,5 +1110,182 @@ mod tests {
             assert_eq!(gcl_rs_va_span_alloc(core::ptr::null_mut(), 8, 10, &mut s0), 0);
             assert_eq!(gcl_rs_va_span_alloc(va.as_mut_ptr(), 8, 10, core::ptr::null_mut()), 0);
         }
+    }
+
+    #[test]
+    fn vram_alloc_plan_small_bar1_vs_rebar_and_vmm() {
+        const PG: u64 = 4096;
+        const MIB_PG: u64 = (1u64 << 20) / PG;
+        const GIB_PG: u64 = (1u64 << 30) / PG;
+        let base_pa = 512u64 << 20;
+        let base_pg = base_pa / PG;
+        let total_pg = 24u64 * GIB_PG - base_pg;
+        let bar1_bytes = 256u64 << 20;
+
+        // 1. Small BAR1: VMM always goes top-down outside BAR1
+        let mut spans = [GclSpan::default(); 32];
+        spans[0] = GclSpan { start_page: base_pg, count_pages: total_pg, used: 1 };
+        let mut out = 0u64;
+        assert_eq!(
+            unsafe {
+                gcl_rs_vram_alloc_plan(
+                    spans.as_mut_ptr(), 32, 2 * MIB_PG, base_pa, bar1_bytes,
+                    0, 1, 1, 1, &mut out,
+                )
+            },
+            1
+        );
+        assert!(out >= base_pg + 256 * MIB_PG);
+
+        // 2. Small BAR1: !PreferBar1 >= 64 MiB (non-multi-gpu or weight load) goes top-down
+        assert_eq!(
+            unsafe {
+                gcl_rs_vram_alloc_plan(
+                    spans.as_mut_ptr(), 32, 64 * MIB_PG, base_pa, bar1_bytes,
+                    0, 1, 0, 0, &mut out,
+                )
+            },
+            1
+        );
+        assert!(out >= base_pg + 256 * MIB_PG);
+
+        // 3. Small BAR1: !PreferBar1 small allocs capped at 32 MiB, then top-down
+        assert_eq!(
+            unsafe {
+                gcl_rs_vram_alloc_plan(
+                    spans.as_mut_ptr(), 32, 20 * MIB_PG, base_pa, bar1_bytes,
+                    0, 1, 0, 1, &mut out,
+                )
+            },
+            1
+        );
+        assert_eq!(out, base_pg);
+        // Next 20 MiB non-PreferBar1 would exceed 32 MiB -> goes top-down
+        assert_eq!(
+            unsafe {
+                gcl_rs_vram_alloc_plan(
+                    spans.as_mut_ptr(), 32, 20 * MIB_PG, base_pa, bar1_bytes,
+                    0, 1, 0, 0, &mut out,
+                )
+            },
+            1
+        );
+        assert!(out >= base_pg + 256 * MIB_PG);
+
+        // 4. PreferBar1 exchange allocs (test_peer_ab 64 MiB+16 & d_streams 48 MiB) stay inside BAR1 <= 192 MiB
+        assert_eq!(
+            unsafe {
+                gcl_rs_vram_alloc_plan(
+                    spans.as_mut_ptr(), 32, 16385, base_pa, bar1_bytes,
+                    1, 1, 0, 1, &mut out,
+                )
+            },
+            1
+        );
+        assert!(out >= base_pg && out + 16385 <= base_pg + 192 * MIB_PG);
+        assert_eq!(
+            unsafe {
+                gcl_rs_vram_alloc_plan(
+                    spans.as_mut_ptr(), 32, 48 * MIB_PG, base_pa, bar1_bytes,
+                    1, 1, 0, 1, &mut out,
+                )
+            },
+            1
+        );
+        assert!(out >= base_pg && out + 48 * MIB_PG <= base_pg + 192 * MIB_PG);
+
+        // 5. > 80 MiB (e.g. 192 MiB d_streams at chunk=4096) goes top-down even with PreferBar1
+        assert_eq!(
+            unsafe {
+                gcl_rs_vram_alloc_plan(
+                    spans.as_mut_ptr(), 32, 192 * MIB_PG, base_pa, bar1_bytes,
+                    1, 1, 0, 1, &mut out,
+                )
+            },
+            1
+        );
+        assert!(out >= base_pg + 256 * MIB_PG);
+
+        // 6. ReBAR ON (24 GiB BAR1): bottom-up regardless of PreferBar1 / VMM
+        let mut r_spans = [GclSpan::default(); 8];
+        r_spans[0] = GclSpan { start_page: base_pg, count_pages: total_pg, used: 1 };
+        assert_eq!(
+            unsafe {
+                gcl_rs_vram_alloc_plan(
+                    r_spans.as_mut_ptr(), 8, 64 * MIB_PG, base_pa, 24u64 << 30,
+                    0, 1, 1, 1, &mut out,
+                )
+            },
+            1
+        );
+        assert_eq!(out, base_pg);
+
+        // 7. Null pointer safety
+        assert_eq!(
+            unsafe {
+                gcl_rs_vram_alloc_plan(
+                    core::ptr::null_mut(), 8, 512, base_pa, bar1_bytes,
+                    1, 1, 0, 1, &mut out,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                gcl_rs_vram_alloc_plan(
+                    r_spans.as_mut_ptr(), 8, 512, base_pa, bar1_bytes,
+                    1, 1, 0, 1, core::ptr::null_mut(),
+                )
+            },
+            0
+        );
+    }
+
+    #[test]
+    fn vram_alloc_plan_small_top_down_packs_tightly() {
+        const PG: u64 = 4096;
+        const MIB_PG: u64 = (1u64 << 20) / PG;
+        const GIB_PG: u64 = (1u64 << 30) / PG;
+        let base_pa = 512u64 << 20;
+        let base_pg = base_pa / PG;
+        let total_pg = 2u64 * GIB_PG;
+        let bar1_bytes = 256u64 << 20;
+
+        let mut spans = [GclSpan::default(); 32];
+        spans[0] = GclSpan { start_page: base_pg, count_pages: total_pg, used: 1 };
+
+        // Occupy first 32 MiB of BAR1 so subsequent !PreferBar1 allocs go top-down
+        let mut out = 0u64;
+        assert_eq!(
+            unsafe {
+                gcl_rs_vram_alloc_plan(
+                    spans.as_mut_ptr(), 32, 32 * MIB_PG, base_pa, bar1_bytes,
+                    0, 1, 0, 0, &mut out,
+                )
+            },
+            1
+        );
+        assert_eq!(out, base_pg);
+
+        // Simulate 818 small (< 2 MiB) allocations (e.g. 16 pages = 64 KiB each = ~51.1 MiB total).
+        // With 1-page top-down alignment, total free pages drop by exactly 818 * 16 = 13,088 pages
+        // (zero 2 MiB alignment tail waste) and pack contiguously from the top!
+        let mut prev_top = base_pg + total_pg;
+        let small_pages = 16u64;
+        for _ in 0..818u32 {
+            assert_eq!(
+                unsafe {
+                    gcl_rs_vram_alloc_plan(
+                        spans.as_mut_ptr(), 32, small_pages, base_pa, bar1_bytes,
+                        0, 1, 0, 0, &mut out,
+                    )
+                },
+                1
+            );
+            assert_eq!(out, prev_top - small_pages);
+            prev_top = out;
+        }
+        let expected_free = total_pg - 32 * MIB_PG - 818 * small_pages;
+        assert_eq!(span_total_free_pages(&spans), expected_free);
     }
 }

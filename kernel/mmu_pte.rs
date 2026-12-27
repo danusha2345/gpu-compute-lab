@@ -105,6 +105,19 @@ pub extern "C" fn gcl_hw_graph_arena_chunks(vram_bytes: u64) -> u32 {
     }
 }
 
+const GCL_CODE_ARENA_CHUNKS: u32 = 64;
+
+/// Choose CodeArena chunk count (2 MiB chunks) proportionally to GPU VRAM size.
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_hw_code_arena_chunks(vram_bytes: u64) -> u32 {
+    if vram_bytes >= (12u64 << 30) {
+        GCL_CODE_ARENA_CHUNKS
+    } else if vram_bytes >= (4u64 << 30) {
+        32
+    } else {
+        16
+    }
+}
 /// Maximum concurrent warps per SM derived from `PMC_BOOT_0`.
 #[unsafe(no_mangle)]
 pub extern "C" fn gcl_hw_max_warps_per_sm(boot0: u32) -> u64 {
@@ -330,5 +343,16 @@ mod tests {
             // Null safety
             assert_eq!(gcl_hw_slm_pool_layout(0x1720_00a1, 256, 256, 1, core::ptr::null_mut(), &mut total), 0);
         }
+    }
+
+    #[test]
+    fn code_arena_chunks_scale_with_vram() {
+        assert_eq!(gcl_hw_code_arena_chunks(0), 16);
+        assert_eq!(gcl_hw_code_arena_chunks((4u64 << 30) - 1), 16);
+        assert_eq!(gcl_hw_code_arena_chunks(4u64 << 30), 32);
+        assert_eq!(gcl_hw_code_arena_chunks((12u64 << 30) - 1), 32);
+        assert_eq!(gcl_hw_code_arena_chunks(12u64 << 30), 64);
+        assert_eq!(gcl_hw_code_arena_chunks(24u64 << 30), 64);
+        assert_eq!(gcl_hw_code_arena_chunks(80u64 << 30), 64);
     }
 }

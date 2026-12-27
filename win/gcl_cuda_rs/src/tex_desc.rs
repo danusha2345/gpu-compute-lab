@@ -221,6 +221,262 @@ pub const fn pack_tex_handle(tic_idx: u32, tsc_idx: u32) -> u64 {
     ((tic_idx as u64) & 0xF_FFFF) | (((tsc_idx as u64) & 0xFFF) << 20)
 }
 
+
+use core::mem::{align_of, offset_of, size_of};
+
+pub const TEX_CUDA_SUCCESS: i32 = 0;
+pub const TEX_CUDA_ERROR_INVALID_VALUE: i32 = 1;
+
+pub const CU_RESOURCE_TYPE_ARRAY: u32 = 0;
+pub const CU_RESOURCE_TYPE_MIPMAPPED_ARRAY: u32 = 1;
+pub const CU_RESOURCE_TYPE_LINEAR: u32 = 2;
+pub const CU_RESOURCE_TYPE_PITCH2D: u32 = 3;
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GclRsResDesc {
+    pub res_type: u32,
+    pub format: u32,
+    pub num_channels: u32,
+    pub _pad: u32,
+    pub dev_ptr_or_handle: u64,
+    pub width_or_bytes: u64,
+    pub height: u64,
+    pub pitch_in_bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GclRsTexDesc {
+    pub addr_u: u32,
+    pub addr_v: u32,
+    pub addr_p: u32,
+    pub filter_mode: u32,
+    pub flags: u32,
+    pub read_as_int: u32,
+    pub norm_coords: u32,
+    pub max_anisotropy: u32,
+}
+
+const _: () = {
+    assert!(size_of::<GclRsResDesc>() == 48);
+    assert!(align_of::<GclRsResDesc>() == 8);
+    assert!(offset_of!(GclRsResDesc, res_type) == 0);
+    assert!(offset_of!(GclRsResDesc, dev_ptr_or_handle) == 16);
+    assert!(size_of::<GclRsTexDesc>() == 32);
+    assert!(align_of::<GclRsTexDesc>() == 4);
+};
+
+#[inline]
+const fn rd_u32(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+#[inline]
+const fn rd_u64(b: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        b[off], b[off + 1], b[off + 2], b[off + 3], b[off + 4], b[off + 5], b[off + 6], b[off + 7],
+    ])
+}
+
+#[inline]
+pub const fn cuda_array_format_bpe(fmt: u32) -> Option<u32> {
+    match fmt {
+        0x01 | 0x08 => Some(1),
+        0x02 | 0x09 | 0x10 => Some(2),
+        0x03 | 0x0A | 0x20 => Some(4),
+        _ => None,
+    }
+}
+
+/// Validates cuArrayCreate_v2 / cuArray3DCreate_v2 / cuMipmappedArrayCreate dimensions and format.
+pub fn array_validate_dims(
+    width: usize,
+    height: usize,
+    depth: usize,
+    fmt: u32,
+    channels: u32,
+    flags: u32,
+) -> Result<(usize, usize), i32> {
+    if width == 0 {
+        return Err(TEX_CUDA_ERROR_INVALID_VALUE);
+    }
+    if !(channels == 1 || channels == 2 || channels == 4) {
+        return Err(TEX_CUDA_ERROR_INVALID_VALUE);
+    }
+    if (flags & !0x7F) != 0 {
+        return Err(TEX_CUDA_ERROR_INVALID_VALUE);
+    }
+    let Some(bpe) = cuda_array_format_bpe(fmt) else {
+        return Err(TEX_CUDA_ERROR_INVALID_VALUE);
+    };
+    let h = if height == 0 { 1 } else { height };
+    let d = if depth == 0 { 1 } else { depth };
+    let pitch = width
+        .checked_mul(channels as usize)
+        .and_then(|v| v.checked_mul(bpe as usize))
+        .ok_or(TEX_CUDA_ERROR_INVALID_VALUE)?;
+    let total = pitch
+        .checked_mul(h)
+        .and_then(|v| v.checked_mul(d))
+        .ok_or(TEX_CUDA_ERROR_INVALID_VALUE)?;
+    Ok((pitch, total))
+}
+
+/// Unpacks and validates a raw CUDA_RESOURCE_DESC buffer (>= 48 bytes).
+pub fn unpack_res_desc(raw: &[u8]) -> Result<GclRsResDesc, i32> {
+    if raw.len() < 48 {
+        return Err(TEX_CUDA_ERROR_INVALID_VALUE);
+    }
+    let res_type = rd_u32(raw, 0);
+    let dev_ptr_or_handle = rd_u64(raw, 8);
+    match res_type {
+        CU_RESOURCE_TYPE_ARRAY | CU_RESOURCE_TYPE_MIPMAPPED_ARRAY => {
+            if dev_ptr_or_handle == 0 {
+                return Err(TEX_CUDA_ERROR_INVALID_VALUE);
+            }
+            Ok(GclRsResDesc {
+                res_type,
+                format: 0,
+                num_channels: 0,
+                _pad: 0,
+                dev_ptr_or_handle,
+                width_or_bytes: 0,
+                height: 0,
+                pitch_in_bytes: 0,
+            })
+        }
+        CU_RESOURCE_TYPE_LINEAR => {
+            let format = rd_u32(raw, 16);
+            let num_channels = rd_u32(raw, 20);
+            let size_bytes = rd_u64(raw, 24);
+            if dev_ptr_or_handle == 0
+                || size_bytes == 0
+                || cuda_array_format_bpe(format).is_none()
+                || !(num_channels == 1 || num_channels == 2 || num_channels == 4)
+            {
+                return Err(TEX_CUDA_ERROR_INVALID_VALUE);
+            }
+            Ok(GclRsResDesc {
+                res_type,
+                format,
+                num_channels,
+                _pad: 0,
+                dev_ptr_or_handle,
+                width_or_bytes: size_bytes,
+                height: 1,
+                pitch_in_bytes: size_bytes,
+            })
+        }
+        CU_RESOURCE_TYPE_PITCH2D => {
+            let format = rd_u32(raw, 16);
+            let num_channels = rd_u32(raw, 20);
+            let width = rd_u64(raw, 24);
+            let height = rd_u64(raw, 32);
+            let pitch = rd_u64(raw, 40);
+            let Some(bpe) = cuda_array_format_bpe(format) else {
+                return Err(TEX_CUDA_ERROR_INVALID_VALUE);
+            };
+            if dev_ptr_or_handle == 0
+                || width == 0
+                || height == 0
+                || !(num_channels == 1 || num_channels == 2 || num_channels == 4)
+            {
+                return Err(TEX_CUDA_ERROR_INVALID_VALUE);
+            }
+            let min_pitch = width
+                .checked_mul(num_channels as u64)
+                .and_then(|v| v.checked_mul(bpe as u64))
+                .ok_or(TEX_CUDA_ERROR_INVALID_VALUE)?;
+            if pitch < min_pitch {
+                return Err(TEX_CUDA_ERROR_INVALID_VALUE);
+            }
+            Ok(GclRsResDesc {
+                res_type,
+                format,
+                num_channels,
+                _pad: 0,
+                dev_ptr_or_handle,
+                width_or_bytes: width,
+                height,
+                pitch_in_bytes: pitch,
+            })
+        }
+        _ => Err(TEX_CUDA_ERROR_INVALID_VALUE),
+    }
+}
+
+/// Unpacks and validates a raw CUDA_TEXTURE_DESC buffer (>= 24 bytes).
+pub fn unpack_tex_desc(raw: &[u8]) -> Result<GclRsTexDesc, i32> {
+    if raw.len() < 24 {
+        return Err(TEX_CUDA_ERROR_INVALID_VALUE);
+    }
+    let addr_u = rd_u32(raw, 0);
+    let addr_v = rd_u32(raw, 4);
+    let addr_p = rd_u32(raw, 8);
+    let filter_mode = rd_u32(raw, 12);
+    let flags = rd_u32(raw, 16);
+    let max_anisotropy = rd_u32(raw, 20);
+    if addr_u > 3 || addr_v > 3 || addr_p > 3 || filter_mode > 1 {
+        return Err(TEX_CUDA_ERROR_INVALID_VALUE);
+    }
+    Ok(GclRsTexDesc {
+        addr_u,
+        addr_v,
+        addr_p,
+        filter_mode,
+        flags,
+        read_as_int: u32::from((flags & 1) != 0),
+        norm_coords: u32::from((flags & 2) != 0),
+        max_anisotropy,
+    })
+}
+
+/// Builds hardware (TIC[8], TSC[8]) descriptors from raw CUDA_RESOURCE_DESC and CUDA_TEXTURE_DESC.
+pub fn build_tic_tsc(
+    res_desc: &[u8],
+    tex_desc: &[u8],
+    dev_addr: u64,
+) -> Result<([u32; 8], [u32; 8]), i32> {
+    let rd = unpack_res_desc(res_desc)?;
+    let td = unpack_tex_desc(tex_desc)?;
+    let tsc = encode_tsc(td.addr_u, td.addr_v, td.addr_p, td.filter_mode, td.norm_coords != 0);
+    let norm_float = td.read_as_int == 0;
+    let addr = if dev_addr != 0 { dev_addr } else { rd.dev_ptr_or_handle };
+    let tic = match rd.res_type {
+        CU_RESOURCE_TYPE_LINEAR => {
+            encode_tic_linear(addr, rd.format, rd.num_channels, rd.width_or_bytes, norm_float)
+        }
+        CU_RESOURCE_TYPE_PITCH2D => encode_tic_pitch2d(
+            addr,
+            rd.format,
+            rd.num_channels,
+            rd.width_or_bytes,
+            rd.height,
+            rd.pitch_in_bytes,
+            norm_float,
+            td.norm_coords != 0,
+        ),
+        CU_RESOURCE_TYPE_ARRAY | CU_RESOURCE_TYPE_MIPMAPPED_ARRAY => {
+            if dev_addr == 0 {
+                return Err(TEX_CUDA_ERROR_INVALID_VALUE);
+            }
+            encode_tic_array(
+                dev_addr,
+                1,
+                1,
+                1,
+                0x20,
+                1,
+                norm_float,
+                td.norm_coords != 0,
+                false,
+            )
+        }
+        _ => return Err(TEX_CUDA_ERROR_INVALID_VALUE),
+    };
+    Ok((tic, tsc))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,5 +520,59 @@ mod tests {
         assert_eq!(p2d[5], 31 | (1 << 31));
 
         assert_eq!(pack_tex_handle(0x123, 0x45), 0x0450_0123);
+    }
+
+    #[test]
+    fn array_dims_validation_and_desc_unpack() {
+        assert_eq!(array_validate_dims(64, 32, 0, 0x20, 4, 0), Ok((64 * 16, 64 * 16 * 32)));
+        assert_eq!(array_validate_dims(128, 0, 0, 0x10, 2, 1), Ok((128 * 4, 128 * 4)));
+        assert_eq!(array_validate_dims(0, 32, 1, 0x20, 1, 0), Err(TEX_CUDA_ERROR_INVALID_VALUE));
+        assert_eq!(array_validate_dims(32, 32, 1, 0x20, 3, 0), Err(TEX_CUDA_ERROR_INVALID_VALUE));
+        assert_eq!(array_validate_dims(32, 32, 1, 0x99, 1, 0), Err(TEX_CUDA_ERROR_INVALID_VALUE));
+        assert_eq!(
+            array_validate_dims(usize::MAX, 2, 1, 0x20, 4, 0),
+            Err(TEX_CUDA_ERROR_INVALID_VALUE)
+        );
+
+        let mut rd = [0u8; 80];
+        rd[0..4].copy_from_slice(&CU_RESOURCE_TYPE_LINEAR.to_le_bytes());
+        rd[8..16].copy_from_slice(&0x80_4100_0000u64.to_le_bytes());
+        rd[16..20].copy_from_slice(&0x20u32.to_le_bytes());
+        rd[20..24].copy_from_slice(&1u32.to_le_bytes());
+        rd[24..32].copy_from_slice(&1024u64.to_le_bytes());
+
+        let mut td = [0u8; 80];
+        td[0..4].copy_from_slice(&1u32.to_le_bytes());
+        td[4..8].copy_from_slice(&2u32.to_le_bytes());
+        td[8..12].copy_from_slice(&3u32.to_le_bytes());
+        td[12..16].copy_from_slice(&1u32.to_le_bytes());
+        td[16..20].copy_from_slice(&0u32.to_le_bytes());
+
+        let u_rd = unpack_res_desc(&rd).unwrap();
+        assert_eq!(u_rd.res_type, CU_RESOURCE_TYPE_LINEAR);
+        assert_eq!(u_rd.width_or_bytes, 1024);
+
+        let u_td = unpack_tex_desc(&td).unwrap();
+        assert_eq!(u_td.filter_mode, 1);
+        assert_eq!(u_td.read_as_int, 0);
+
+        let (tic, tsc) = build_tic_tsc(&rd, &td, 0).unwrap();
+        assert_eq!(tic, encode_tic_linear(0x80_4100_0000, 0x20, 1, 1024, true));
+        assert_eq!(tsc, encode_tsc(1, 2, 3, 1, false));
+
+        // Invalid filter mode rejected
+        td[12..16].copy_from_slice(&9u32.to_le_bytes());
+        assert_eq!(unpack_tex_desc(&td), Err(TEX_CUDA_ERROR_INVALID_VALUE));
+
+        // PITCH2D with pitch < row_bytes rejected
+        let mut rd2 = [0u8; 80];
+        rd2[0..4].copy_from_slice(&CU_RESOURCE_TYPE_PITCH2D.to_le_bytes());
+        rd2[8..16].copy_from_slice(&0x80_4300_0000u64.to_le_bytes());
+        rd2[16..20].copy_from_slice(&0x01u32.to_le_bytes());
+        rd2[20..24].copy_from_slice(&4u32.to_le_bytes());
+        rd2[24..32].copy_from_slice(&64u64.to_le_bytes());
+        rd2[32..40].copy_from_slice(&32u64.to_le_bytes());
+        rd2[40..48].copy_from_slice(&128u64.to_le_bytes()); // < 64*4=256
+        assert_eq!(unpack_res_desc(&rd2), Err(TEX_CUDA_ERROR_INVALID_VALUE));
     }
 }

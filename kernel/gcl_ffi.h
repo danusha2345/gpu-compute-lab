@@ -123,6 +123,27 @@ u32 gcl_bar1_rebind_seq(u32 boot0, u32 block_reg, u64 fb_len, u64 root_pa,
                         struct gcl_bar1_rebind_seq *out);
 u32 gcl_bar1_build_tables(const struct gcl_bar1_plan *plan, u64 *pd2_out,
                           u64 *pd1_out, u64 *pd0_out, size_t pd0_cap_u64);
+u32 gcl_hw_code_arena_chunks(u64 vram_bytes);
+#ifndef GCL_SPAN_FFI_DECLARED
+#define GCL_SPAN_FFI_DECLARED
+struct gcl_vram_span {
+    u64 start_page;
+    u64 count_pages;
+    u8 used;
+};
+u8 gcl_rs_span_alloc(struct gcl_vram_span *spans, u32 max_spans, u64 need_pages,
+                     u64 align_2m_threshold, u8 allow_unaligned_fallback,
+                     u64 *out_start_page);
+u8 gcl_rs_span_alloc_top(struct gcl_vram_span *spans, u32 max_spans,
+                         u64 need_pages, u64 *out_start_page);
+void gcl_rs_span_return_coalesced(struct gcl_vram_span *spans, u32 max_spans,
+                                  u64 start_page, u64 page_count);
+u8 gcl_rs_vram_alloc_plan(struct gcl_vram_span *spans, u32 max_spans,
+                          u64 need_pages, u64 bar1_mapped_base_pa,
+                          u64 bar1_mapped_bytes, u8 prefer_bar1,
+                          u8 bar1_active, u8 is_vmm, u8 multi_gpu,
+                          u64 *out_start_page);
+#endif /* GCL_SPAN_FFI_DECLARED */
 #endif /* GCL_BAR1_FFI_DECLARED */
 
 #endif

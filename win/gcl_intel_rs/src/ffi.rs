@@ -1,0 +1,976 @@
+//! Standard C ABI Level Zero (`ze_*`) entry points backed by [`LevelZeroRuntime`].
+//!
+//! All exported symbols validate null pointers and null handles safely before dereferencing.
+
+use std::ffi::{CStr, c_void};
+use std::sync::{Mutex, OnceLock};
+
+use crate::level_zero::{
+    CommandListHandle, CommandQueueHandle, ContextHandle, DeviceHandle, DriverHandle, EventHandle,
+    FenceHandle, KernelHandle, LevelZeroRuntime, MockXeBackend, ModuleHandle, ZeCommandListDesc,
+    ZeCommandQueueDesc, ZeContextDesc, ZeDeviceMemAllocDesc, ZeDeviceMemoryProperties,
+    ZeDeviceProperties, ZeFenceDesc, ZeGroupCount, ZeKernelDesc, ZeModuleDesc, ZeResult,
+};
+
+pub type ZeDriverHandle = *mut c_void;
+pub type ZeDeviceHandle = *mut c_void;
+pub type ZeContextHandle = *mut c_void;
+pub type ZeModuleHandle = *mut c_void;
+pub type ZeKernelHandle = *mut c_void;
+pub type ZeCommandQueueHandle = *mut c_void;
+pub type ZeCommandListHandle = *mut c_void;
+pub type ZeEventHandle = *mut c_void;
+pub type ZeFenceHandle = *mut c_void;
+
+static RUNTIME: OnceLock<Mutex<LevelZeroRuntime<MockXeBackend>>> = OnceLock::new();
+
+fn runtime() -> &'static Mutex<LevelZeroRuntime<MockXeBackend>> {
+    RUNTIME.get_or_init(|| Mutex::new(LevelZeroRuntime::default()))
+}
+
+fn to_ptr(id: u64) -> *mut c_void {
+    id as usize as *mut c_void
+}
+
+fn from_ptr(ptr: *mut c_void) -> Result<u64, ZeResult> {
+    if ptr.is_null() {
+        Err(ZeResult::ErrorInvalidNullHandle)
+    } else {
+        Ok(ptr as usize as u64)
+    }
+}
+
+fn to_ze_result<T>(res: Result<T, ZeResult>) -> ZeResult {
+    match res {
+        Ok(_) => ZeResult::Success,
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeInit(flags: u32) -> ZeResult {
+    let mut rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    to_ze_result(rt.ze_init(flags))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeDriverGet(
+    p_count: *mut u32,
+    ph_drivers: *mut ZeDriverHandle,
+) -> ZeResult {
+    if p_count.is_null() {
+        return ZeResult::ErrorInvalidNullPointer;
+    }
+    let rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    let drivers = match rt.ze_driver_get() {
+        Ok(d) => d,
+        Err(e) => return e,
+    };
+    unsafe {
+        if ph_drivers.is_null() {
+            *p_count = drivers.len() as u32;
+            return ZeResult::Success;
+        }
+        let requested = *p_count as usize;
+        let to_copy = requested.min(drivers.len());
+        for (i, d) in drivers.iter().take(to_copy).enumerate() {
+            *ph_drivers.add(i) = to_ptr(d.raw());
+        }
+        *p_count = to_copy as u32;
+    }
+    ZeResult::Success
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeDeviceGet(
+    h_driver: ZeDriverHandle,
+    p_count: *mut u32,
+    ph_devices: *mut ZeDeviceHandle,
+) -> ZeResult {
+    let drv = match from_ptr(h_driver) {
+        Ok(id) => DriverHandle(id),
+        Err(e) => return e,
+    };
+    if p_count.is_null() {
+        return ZeResult::ErrorInvalidNullPointer;
+    }
+    let rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    let devices = match rt.ze_device_get(drv) {
+        Ok(d) => d,
+        Err(e) => return e,
+    };
+    unsafe {
+        if ph_devices.is_null() {
+            *p_count = devices.len() as u32;
+            return ZeResult::Success;
+        }
+        let requested = *p_count as usize;
+        let to_copy = requested.min(devices.len());
+        for (i, d) in devices.iter().take(to_copy).enumerate() {
+            *ph_devices.add(i) = to_ptr(d.raw());
+        }
+        *p_count = to_copy as u32;
+    }
+    ZeResult::Success
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeDeviceGetProperties(
+    h_device: ZeDeviceHandle,
+    p_device_properties: *mut ZeDeviceProperties,
+) -> ZeResult {
+    let dev = match from_ptr(h_device) {
+        Ok(id) => DeviceHandle(id),
+        Err(e) => return e,
+    };
+    if p_device_properties.is_null() {
+        return ZeResult::ErrorInvalidNullPointer;
+    }
+    let rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    match rt.ze_device_get_properties(dev) {
+        Ok(props) => {
+            unsafe {
+                *p_device_properties = props;
+            }
+            ZeResult::Success
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeDeviceGetMemoryProperties(
+    h_device: ZeDeviceHandle,
+    p_count: *mut u32,
+    p_mem_properties: *mut ZeDeviceMemoryProperties,
+) -> ZeResult {
+    let dev = match from_ptr(h_device) {
+        Ok(id) => DeviceHandle(id),
+        Err(e) => return e,
+    };
+    if p_count.is_null() {
+        return ZeResult::ErrorInvalidNullPointer;
+    }
+    let rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    let props = match rt.ze_device_get_memory_properties(dev) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    unsafe {
+        if p_mem_properties.is_null() {
+            *p_count = props.len() as u32;
+            return ZeResult::Success;
+        }
+        let requested = *p_count as usize;
+        let to_copy = requested.min(props.len());
+        for (i, p) in props.iter().take(to_copy).enumerate() {
+            *p_mem_properties.add(i) = *p;
+        }
+        *p_count = to_copy as u32;
+    }
+    ZeResult::Success
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeContextCreate(
+    h_driver: ZeDriverHandle,
+    desc: *const ZeContextDesc,
+    ph_context: *mut ZeContextHandle,
+) -> ZeResult {
+    let drv = match from_ptr(h_driver) {
+        Ok(id) => DriverHandle(id),
+        Err(e) => return e,
+    };
+    if desc.is_null() || ph_context.is_null() {
+        return ZeResult::ErrorInvalidNullPointer;
+    }
+    let mut rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    let desc_ref = unsafe { &*desc };
+    match rt.ze_context_create(drv, desc_ref) {
+        Ok(h) => {
+            unsafe {
+                *ph_context = to_ptr(h.raw());
+            }
+            ZeResult::Success
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeContextDestroy(h_context: ZeContextHandle) -> ZeResult {
+    let ctx = match from_ptr(h_context) {
+        Ok(id) => ContextHandle(id),
+        Err(e) => return e,
+    };
+    let mut rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    to_ze_result(rt.ze_context_destroy(ctx))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeMemAllocDevice(
+    h_context: ZeContextHandle,
+    device_desc: *const ZeDeviceMemAllocDesc,
+    size: usize,
+    alignment: usize,
+    h_device: ZeDeviceHandle,
+    pptr: *mut *mut c_void,
+) -> ZeResult {
+    let ctx = match from_ptr(h_context) {
+        Ok(id) => ContextHandle(id),
+        Err(e) => return e,
+    };
+    let dev = match from_ptr(h_device) {
+        Ok(id) => DeviceHandle(id),
+        Err(e) => return e,
+    };
+    if device_desc.is_null() || pptr.is_null() {
+        return ZeResult::ErrorInvalidNullPointer;
+    }
+    let mut rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    let desc_ref = unsafe { &*device_desc };
+    match rt.ze_mem_alloc_device(ctx, desc_ref, size as u64, alignment as u64, dev) {
+        Ok(addr) => {
+            unsafe {
+                *pptr = to_ptr(addr);
+            }
+            ZeResult::Success
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeMemFree(h_context: ZeContextHandle, ptr: *mut c_void) -> ZeResult {
+    let ctx = match from_ptr(h_context) {
+        Ok(id) => ContextHandle(id),
+        Err(e) => return e,
+    };
+    if ptr.is_null() {
+        return ZeResult::ErrorInvalidNullPointer;
+    }
+    let mut rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    to_ze_result(rt.ze_mem_free(ctx, ptr as usize as u64))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeModuleCreate(
+    h_context: ZeContextHandle,
+    h_device: ZeDeviceHandle,
+    desc: *const ZeModuleDesc,
+    ph_module: *mut ZeModuleHandle,
+    _ph_build_log: *mut *mut c_void,
+) -> ZeResult {
+    let ctx = match from_ptr(h_context) {
+        Ok(id) => ContextHandle(id),
+        Err(e) => return e,
+    };
+    let dev = match from_ptr(h_device) {
+        Ok(id) => DeviceHandle(id),
+        Err(e) => return e,
+    };
+    if desc.is_null() || ph_module.is_null() {
+        return ZeResult::ErrorInvalidNullPointer;
+    }
+    let desc_ref = unsafe { &*desc };
+    if desc_ref.p_input_module.is_null() || desc_ref.input_size == 0 {
+        return ZeResult::ErrorInvalidNullPointer;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(desc_ref.p_input_module, desc_ref.input_size) };
+    let mut rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    match rt.ze_module_create(ctx, dev, desc_ref.format, bytes) {
+        Ok(h) => {
+            unsafe {
+                *ph_module = to_ptr(h.raw());
+            }
+            ZeResult::Success
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeModuleDestroy(h_module: ZeModuleHandle) -> ZeResult {
+    let module = match from_ptr(h_module) {
+        Ok(id) => ModuleHandle(id),
+        Err(e) => return e,
+    };
+    let mut rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    to_ze_result(rt.ze_module_destroy(module))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeKernelCreate(
+    h_module: ZeModuleHandle,
+    desc: *const ZeKernelDesc,
+    ph_kernel: *mut ZeKernelHandle,
+) -> ZeResult {
+    let module = match from_ptr(h_module) {
+        Ok(id) => ModuleHandle(id),
+        Err(e) => return e,
+    };
+    if desc.is_null() || ph_kernel.is_null() {
+        return ZeResult::ErrorInvalidNullPointer;
+    }
+    let desc_ref = unsafe { &*desc };
+    if desc_ref.p_kernel_name.is_null() {
+        return ZeResult::ErrorInvalidNullPointer;
+    }
+    let kname = match unsafe { CStr::from_ptr(desc_ref.p_kernel_name) }.to_str() {
+        Ok(s) => s,
+        Err(_) => return ZeResult::ErrorInvalidKernelName,
+    };
+    let mut rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    match rt.ze_kernel_create(module, kname) {
+        Ok(h) => {
+            unsafe {
+                *ph_kernel = to_ptr(h.raw());
+            }
+            ZeResult::Success
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeKernelDestroy(h_kernel: ZeKernelHandle) -> ZeResult {
+    let kernel = match from_ptr(h_kernel) {
+        Ok(id) => KernelHandle(id),
+        Err(e) => return e,
+    };
+    let mut rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    to_ze_result(rt.ze_kernel_destroy(kernel))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeKernelSetArgumentValue(
+    h_kernel: ZeKernelHandle,
+    arg_index: u32,
+    arg_size: usize,
+    p_arg_value: *const c_void,
+) -> ZeResult {
+    let kernel = match from_ptr(h_kernel) {
+        Ok(id) => KernelHandle(id),
+        Err(e) => return e,
+    };
+    if p_arg_value.is_null() || arg_size == 0 {
+        return ZeResult::ErrorInvalidNullPointer;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(p_arg_value.cast::<u8>(), arg_size) };
+    let mut rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    to_ze_result(rt.ze_kernel_set_argument_value(kernel, arg_index, bytes))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeCommandQueueCreate(
+    h_context: ZeContextHandle,
+    h_device: ZeDeviceHandle,
+    desc: *const ZeCommandQueueDesc,
+    ph_command_queue: *mut ZeCommandQueueHandle,
+) -> ZeResult {
+    let ctx = match from_ptr(h_context) {
+        Ok(id) => ContextHandle(id),
+        Err(e) => return e,
+    };
+    let dev = match from_ptr(h_device) {
+        Ok(id) => DeviceHandle(id),
+        Err(e) => return e,
+    };
+    if desc.is_null() || ph_command_queue.is_null() {
+        return ZeResult::ErrorInvalidNullPointer;
+    }
+    let desc_ref = unsafe { &*desc };
+    let mut rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    match rt.ze_command_queue_create(ctx, dev, desc_ref) {
+        Ok(h) => {
+            unsafe {
+                *ph_command_queue = to_ptr(h.raw());
+            }
+            ZeResult::Success
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeCommandQueueDestroy(h_command_queue: ZeCommandQueueHandle) -> ZeResult {
+    let q = match from_ptr(h_command_queue) {
+        Ok(id) => CommandQueueHandle(id),
+        Err(e) => return e,
+    };
+    let mut rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    to_ze_result(rt.ze_command_queue_destroy(q))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeCommandListCreate(
+    h_context: ZeContextHandle,
+    h_device: ZeDeviceHandle,
+    desc: *const ZeCommandListDesc,
+    ph_command_list: *mut ZeCommandListHandle,
+) -> ZeResult {
+    let ctx = match from_ptr(h_context) {
+        Ok(id) => ContextHandle(id),
+        Err(e) => return e,
+    };
+    let dev = match from_ptr(h_device) {
+        Ok(id) => DeviceHandle(id),
+        Err(e) => return e,
+    };
+    if desc.is_null() || ph_command_list.is_null() {
+        return ZeResult::ErrorInvalidNullPointer;
+    }
+    let desc_ref = unsafe { &*desc };
+    let mut rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    match rt.ze_command_list_create(ctx, dev, desc_ref) {
+        Ok(h) => {
+            unsafe {
+                *ph_command_list = to_ptr(h.raw());
+            }
+            ZeResult::Success
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeCommandListDestroy(h_command_list: ZeCommandListHandle) -> ZeResult {
+    let list = match from_ptr(h_command_list) {
+        Ok(id) => CommandListHandle(id),
+        Err(e) => return e,
+    };
+    let mut rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    to_ze_result(rt.ze_command_list_destroy(list))
+}
+
+fn collect_wait_events(
+    num_wait_events: u32,
+    ph_wait_events: *mut ZeEventHandle,
+) -> Result<Vec<EventHandle>, ZeResult> {
+    if num_wait_events == 0 {
+        return Ok(Vec::new());
+    }
+    if ph_wait_events.is_null() {
+        return Err(ZeResult::ErrorInvalidNullPointer);
+    }
+    let mut out = Vec::with_capacity(num_wait_events as usize);
+    for i in 0..num_wait_events as usize {
+        let raw = unsafe { *ph_wait_events.add(i) };
+        out.push(EventHandle(from_ptr(raw)?));
+    }
+    Ok(out)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeCommandListAppendLaunchKernel(
+    h_command_list: ZeCommandListHandle,
+    h_kernel: ZeKernelHandle,
+    p_launch_func_args: *const ZeGroupCount,
+    h_signal_event: ZeEventHandle,
+    num_wait_events: u32,
+    ph_wait_events: *mut ZeEventHandle,
+) -> ZeResult {
+    let list = match from_ptr(h_command_list) {
+        Ok(id) => CommandListHandle(id),
+        Err(e) => return e,
+    };
+    let kernel = match from_ptr(h_kernel) {
+        Ok(id) => KernelHandle(id),
+        Err(e) => return e,
+    };
+    if p_launch_func_args.is_null() {
+        return ZeResult::ErrorInvalidNullPointer;
+    }
+    let wait_events = match collect_wait_events(num_wait_events, ph_wait_events) {
+        Ok(w) => w,
+        Err(e) => return e,
+    };
+    let signal = if h_signal_event.is_null() {
+        None
+    } else {
+        Some(EventHandle(h_signal_event as usize as u64))
+    };
+    let group_count = unsafe { *p_launch_func_args };
+    let mut rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    to_ze_result(rt.ze_command_list_append_launch_kernel(
+        list,
+        kernel,
+        group_count,
+        signal,
+        &wait_events,
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeCommandListAppendMemoryCopy(
+    h_command_list: ZeCommandListHandle,
+    dstptr: *mut c_void,
+    srcptr: *const c_void,
+    size: usize,
+    h_signal_event: ZeEventHandle,
+    num_wait_events: u32,
+    ph_wait_events: *mut ZeEventHandle,
+) -> ZeResult {
+    let list = match from_ptr(h_command_list) {
+        Ok(id) => CommandListHandle(id),
+        Err(e) => return e,
+    };
+    if dstptr.is_null() || srcptr.is_null() {
+        return ZeResult::ErrorInvalidNullPointer;
+    }
+    let wait_events = match collect_wait_events(num_wait_events, ph_wait_events) {
+        Ok(w) => w,
+        Err(e) => return e,
+    };
+    let signal = if h_signal_event.is_null() {
+        None
+    } else {
+        Some(EventHandle(h_signal_event as usize as u64))
+    };
+    let mut rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    to_ze_result(rt.ze_command_list_append_memory_copy(
+        list,
+        dstptr as usize as u64,
+        srcptr as usize as u64,
+        size as u64,
+        signal,
+        &wait_events,
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeCommandListClose(h_command_list: ZeCommandListHandle) -> ZeResult {
+    let list = match from_ptr(h_command_list) {
+        Ok(id) => CommandListHandle(id),
+        Err(e) => return e,
+    };
+    let mut rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    to_ze_result(rt.ze_command_list_close(list))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeCommandQueueExecuteCommandLists(
+    h_command_queue: ZeCommandQueueHandle,
+    num_command_lists: u32,
+    ph_command_lists: *mut ZeCommandListHandle,
+    h_fence: ZeFenceHandle,
+) -> ZeResult {
+    let queue = match from_ptr(h_command_queue) {
+        Ok(id) => CommandQueueHandle(id),
+        Err(e) => return e,
+    };
+    if num_command_lists == 0 {
+        return ZeResult::ErrorInvalidSize;
+    }
+    if ph_command_lists.is_null() {
+        return ZeResult::ErrorInvalidNullPointer;
+    }
+    let mut lists = Vec::with_capacity(num_command_lists as usize);
+    for i in 0..num_command_lists as usize {
+        let raw = unsafe { *ph_command_lists.add(i) };
+        match from_ptr(raw) {
+            Ok(id) => lists.push(CommandListHandle(id)),
+            Err(e) => return e,
+        }
+    }
+    let fence = if h_fence.is_null() {
+        None
+    } else {
+        Some(FenceHandle(h_fence as usize as u64))
+    };
+    let mut rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    to_ze_result(rt.ze_command_queue_execute_command_lists(queue, &lists, fence))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeCommandQueueSynchronize(
+    h_command_queue: ZeCommandQueueHandle,
+    timeout: u64,
+) -> ZeResult {
+    let queue = match from_ptr(h_command_queue) {
+        Ok(id) => CommandQueueHandle(id),
+        Err(e) => return e,
+    };
+    let mut rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    to_ze_result(rt.ze_command_queue_synchronize(queue, timeout))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeFenceCreate(
+    h_command_queue: ZeCommandQueueHandle,
+    desc: *const ZeFenceDesc,
+    ph_fence: *mut ZeFenceHandle,
+) -> ZeResult {
+    let queue = match from_ptr(h_command_queue) {
+        Ok(id) => CommandQueueHandle(id),
+        Err(e) => return e,
+    };
+    if desc.is_null() || ph_fence.is_null() {
+        return ZeResult::ErrorInvalidNullPointer;
+    }
+    let desc_ref = unsafe { &*desc };
+    let mut rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    match rt.ze_fence_create(queue, desc_ref) {
+        Ok(h) => {
+            unsafe {
+                *ph_fence = to_ptr(h.raw());
+            }
+            ZeResult::Success
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zeFenceHostSynchronize(h_fence: ZeFenceHandle, timeout: u64) -> ZeResult {
+    let fence = match from_ptr(h_fence) {
+        Ok(id) => FenceHandle(id),
+        Err(e) => return e,
+    };
+    let mut rt = match runtime().lock() {
+        Ok(g) => g,
+        Err(_) => return ZeResult::ErrorUnknown,
+    };
+    to_ze_result(rt.ze_fence_host_synchronize(fence, timeout))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CString;
+    use std::ptr;
+
+    use super::*;
+    use crate::level_zero::{GIB, ZeModuleFormat, ZeStructureType};
+    use crate::zebin::ZeBinBuilder;
+
+    #[test]
+    fn ffi_null_pointer_and_null_handle_safety() {
+        unsafe {
+            assert_eq!(zeInit(0), ZeResult::Success);
+            assert_eq!(
+                zeDriverGet(ptr::null_mut(), ptr::null_mut()),
+                ZeResult::ErrorInvalidNullPointer
+            );
+            assert_eq!(
+                zeDeviceGet(ptr::null_mut(), ptr::null_mut(), ptr::null_mut()),
+                ZeResult::ErrorInvalidNullHandle
+            );
+            assert_eq!(
+                zeDeviceGetProperties(ptr::null_mut(), ptr::null_mut()),
+                ZeResult::ErrorInvalidNullHandle
+            );
+            assert_eq!(
+                zeDeviceGetMemoryProperties(ptr::null_mut(), ptr::null_mut(), ptr::null_mut()),
+                ZeResult::ErrorInvalidNullHandle
+            );
+            assert_eq!(
+                zeContextCreate(ptr::null_mut(), ptr::null(), ptr::null_mut()),
+                ZeResult::ErrorInvalidNullHandle
+            );
+            assert_eq!(zeContextDestroy(ptr::null_mut()), ZeResult::ErrorInvalidNullHandle);
+            assert_eq!(
+                zeMemAllocDevice(
+                    ptr::null_mut(),
+                    ptr::null(),
+                    4096,
+                    64,
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                ZeResult::ErrorInvalidNullHandle
+            );
+            assert_eq!(
+                zeMemFree(ptr::null_mut(), ptr::null_mut()),
+                ZeResult::ErrorInvalidNullHandle
+            );
+            assert_eq!(
+                zeModuleCreate(
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                ZeResult::ErrorInvalidNullHandle
+            );
+            assert_eq!(
+                zeKernelCreate(ptr::null_mut(), ptr::null(), ptr::null_mut()),
+                ZeResult::ErrorInvalidNullHandle
+            );
+            assert_eq!(
+                zeCommandQueueCreate(ptr::null_mut(), ptr::null_mut(), ptr::null(), ptr::null_mut()),
+                ZeResult::ErrorInvalidNullHandle
+            );
+            assert_eq!(
+                zeCommandListCreate(ptr::null_mut(), ptr::null_mut(), ptr::null(), ptr::null_mut()),
+                ZeResult::ErrorInvalidNullHandle
+            );
+            assert_eq!(
+                zeCommandListAppendLaunchKernel(
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut()
+                ),
+                ZeResult::ErrorInvalidNullHandle
+            );
+            assert_eq!(
+                zeCommandListAppendMemoryCopy(
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                    0,
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut()
+                ),
+                ZeResult::ErrorInvalidNullHandle
+            );
+            assert_eq!(zeCommandListClose(ptr::null_mut()), ZeResult::ErrorInvalidNullHandle);
+            assert_eq!(
+                zeCommandQueueExecuteCommandLists(ptr::null_mut(), 0, ptr::null_mut(), ptr::null_mut()),
+                ZeResult::ErrorInvalidNullHandle
+            );
+            assert_eq!(
+                zeCommandQueueSynchronize(ptr::null_mut(), 0),
+                ZeResult::ErrorInvalidNullHandle
+            );
+        }
+    }
+
+    #[test]
+    fn ffi_end_to_end_c_abi_flow() {
+        let zebin = ZeBinBuilder::new()
+            .add_kernel("ffi_gemm", vec![0x90; 64])
+            .ze_info(
+                r#"
+kernels:
+  - name: ffi_gemm
+    execution_env:
+      grf_count: 128
+      simd_size: 16
+      slm_size: 4096
+      private_size: 0
+      has_barriers: false
+    payload_arguments:
+      - arg_type: arg_bypointer
+        arg_index: 0
+        offset: 0
+        size: 8
+        addrmode: stateless
+"#,
+            )
+            .build();
+
+        unsafe {
+            assert_eq!(zeInit(0), ZeResult::Success);
+
+            let mut drv_count = 0u32;
+            assert_eq!(zeDriverGet(&mut drv_count, ptr::null_mut()), ZeResult::Success);
+            assert_eq!(drv_count, 1);
+
+            let mut drv: ZeDriverHandle = ptr::null_mut();
+            assert_eq!(zeDriverGet(&mut drv_count, &mut drv), ZeResult::Success);
+            assert!(!drv.is_null());
+
+            let mut dev_count = 0u32;
+            assert_eq!(
+                zeDeviceGet(drv, &mut dev_count, ptr::null_mut()),
+                ZeResult::Success
+            );
+            assert_eq!(dev_count, 4);
+
+            let mut devs = [ptr::null_mut(); 4];
+            assert_eq!(
+                zeDeviceGet(drv, &mut dev_count, devs.as_mut_ptr()),
+                ZeResult::Success
+            );
+
+            // Check D270 480 GiB properties via C ABI
+            let mut props = ZeDeviceProperties::default();
+            assert_eq!(zeDeviceGetProperties(devs[1], &mut props), ZeResult::Success);
+            assert_eq!(props.max_mem_alloc_size, 480 * GIB);
+
+            let mut mem_count = 1u32;
+            let mut mem_props = ZeDeviceMemoryProperties::default();
+            assert_eq!(
+                zeDeviceGetMemoryProperties(devs[1], &mut mem_count, &mut mem_props),
+                ZeResult::Success
+            );
+            assert_eq!(mem_props.total_size, 480 * GIB);
+
+            // Create context & allocate two buffers
+            let ctx_desc = ZeContextDesc::default();
+            let mut ctx: ZeContextHandle = ptr::null_mut();
+            assert_eq!(zeContextCreate(drv, &ctx_desc, &mut ctx), ZeResult::Success);
+
+            let alloc_desc = ZeDeviceMemAllocDesc::default();
+            let mut ptr_a: *mut c_void = ptr::null_mut();
+            let mut ptr_b: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                zeMemAllocDevice(ctx, &alloc_desc, 4096, 64, devs[1], &mut ptr_a),
+                ZeResult::Success
+            );
+            assert_eq!(
+                zeMemAllocDevice(ctx, &alloc_desc, 4096, 64, devs[1], &mut ptr_b),
+                ZeResult::Success
+            );
+
+            // Create module & kernel
+            let mod_desc = ZeModuleDesc {
+                stype: ZeStructureType::ModuleDesc,
+                p_next: ptr::null(),
+                format: ZeModuleFormat::Native,
+                input_size: zebin.len(),
+                p_input_module: zebin.as_ptr(),
+                p_build_flags: ptr::null(),
+                p_constants: ptr::null(),
+            };
+            let mut module: ZeModuleHandle = ptr::null_mut();
+            assert_eq!(
+                zeModuleCreate(ctx, devs[1], &mod_desc, &mut module, ptr::null_mut()),
+                ZeResult::Success
+            );
+
+            let kname = CString::new("ffi_gemm").unwrap();
+            let kdesc = ZeKernelDesc {
+                stype: ZeStructureType::KernelDesc,
+                p_next: ptr::null(),
+                flags: 0,
+                p_kernel_name: kname.as_ptr(),
+            };
+            let mut kernel: ZeKernelHandle = ptr::null_mut();
+            assert_eq!(zeKernelCreate(module, &kdesc, &mut kernel), ZeResult::Success);
+
+            let arg0: u64 = ptr_a as usize as u64;
+            assert_eq!(
+                zeKernelSetArgumentValue(kernel, 0, 8, (&arg0 as *const u64).cast::<c_void>()),
+                ZeResult::Success
+            );
+
+            // Queue, list, fence, copy, launch, submit, sync
+            let qdesc = ZeCommandQueueDesc::default();
+            let mut queue: ZeCommandQueueHandle = ptr::null_mut();
+            assert_eq!(
+                zeCommandQueueCreate(ctx, devs[1], &qdesc, &mut queue),
+                ZeResult::Success
+            );
+
+            let ldesc = ZeCommandListDesc::default();
+            let mut list: ZeCommandListHandle = ptr::null_mut();
+            assert_eq!(
+                zeCommandListCreate(ctx, devs[1], &ldesc, &mut list),
+                ZeResult::Success
+            );
+
+            let fdesc = ZeFenceDesc::default();
+            let mut fence: ZeFenceHandle = ptr::null_mut();
+            assert_eq!(zeFenceCreate(queue, &fdesc, &mut fence), ZeResult::Success);
+
+            assert_eq!(
+                zeCommandListAppendMemoryCopy(list, ptr_b, ptr_a, 4096, ptr::null_mut(), 0, ptr::null_mut()),
+                ZeResult::Success
+            );
+            let groups = ZeGroupCount {
+                group_count_x: 16,
+                group_count_y: 1,
+                group_count_z: 1,
+            };
+            assert_eq!(
+                zeCommandListAppendLaunchKernel(list, kernel, &groups, ptr::null_mut(), 0, ptr::null_mut()),
+                ZeResult::Success
+            );
+            assert_eq!(zeCommandListClose(list), ZeResult::Success);
+
+            let mut lists = [list];
+            assert_eq!(
+                zeCommandQueueExecuteCommandLists(queue, 1, lists.as_mut_ptr(), fence),
+                ZeResult::Success
+            );
+            assert_eq!(zeFenceHostSynchronize(fence, u64::MAX), ZeResult::Success);
+            assert_eq!(zeCommandQueueSynchronize(queue, u64::MAX), ZeResult::Success);
+
+            assert_eq!(zeMemFree(ctx, ptr_a), ZeResult::Success);
+            assert_eq!(zeMemFree(ctx, ptr_b), ZeResult::Success);
+            assert_eq!(zeCommandListDestroy(list), ZeResult::Success);
+            assert_eq!(zeCommandQueueDestroy(queue), ZeResult::Success);
+            assert_eq!(zeKernelDestroy(kernel), ZeResult::Success);
+            assert_eq!(zeModuleDestroy(module), ZeResult::Success);
+            assert_eq!(zeContextDestroy(ctx), ZeResult::Success);
+        }
+    }
+}

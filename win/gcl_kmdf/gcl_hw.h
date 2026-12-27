@@ -266,6 +266,7 @@ typedef struct _GCL_HW_CTX {
     GCL_DMA_BUF CodeArenaPts[GCL_CODE_ARENA_CHUNKS];
     GCL_DMA_BUF CodeArenaStagePt;
     ULONGLONG CodeArenaVidPa;
+    ULONG CodeArenaMaxChunks;
     BOOLEAN CopyCodeReady;
     ULONGLONG GraphArenaVidPa;
     ULONG GraphArenaChunks;

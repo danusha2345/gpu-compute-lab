@@ -8,7 +8,8 @@ use crate::cond_graph::{
     valid_handle_flags,
 };
 use crate::elf_info::{
-    GclElfInfoSummary, GclKernelParam, apply_nv_info_mod, compute_lmem_bytes, parse_nv_info_fn, parse_nv_info_param_cbank_off,
+    GclElfInfoSummary, GclKernelParam, apply_nv_info_mod, compute_lmem_bytes, elf64_image_extent,
+    parse_nv_info_fn, parse_nv_info_param_cbank_off, patch_cb4_relocs,
 };
 use crate::pushbuf::{
     emit_pcas2_launch, emit_sem_execute, emit_w32_batch, gpfifo_entry, method_hdr,
@@ -189,6 +190,61 @@ pub extern "C" fn gcl_cuda_rs_elf_info_compute_lmem(
     crs_sz: u32,
 ) -> u32 {
     compute_lmem_bytes(local_sz, frame_sz, stack_sz, max_stack_sz, crs_sz)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_elf64_image_extent(cubin: *const u8, max_len: usize) -> usize {
+    let Some(bytes) = (unsafe { slice_from_raw(cubin, max_len) }) else {
+        return 0;
+    };
+    elf64_image_extent(bytes)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_patch_cb4_relocs(
+    rel_bytes: *const u8,
+    rel_len: usize,
+    entsize: usize,
+    is_rela: i32,
+    symtab: *const u8,
+    symtab_len: usize,
+    sym_entsize: usize,
+    strtab: *const u8,
+    strtab_len: usize,
+    cb4: *mut u8,
+    cb4_len: usize,
+    resolve_cb: Option<GclSymResolveFn>,
+    ud: *mut core::ffi::c_void,
+) -> u32 {
+    let Some(cb) = resolve_cb else {
+        return 0;
+    };
+    let Some(rel_slice) = (unsafe { slice_from_raw(rel_bytes, rel_len) }) else {
+        return 0;
+    };
+    let Some(sym_slice) = (unsafe { slice_from_raw(symtab, symtab_len) }) else {
+        return 0;
+    };
+    let Some(str_slice) = (unsafe { slice_from_raw(strtab, strtab_len) }) else {
+        return 0;
+    };
+    let Some(cb4_slice) = (unsafe { slice_from_raw_mut(cb4, cb4_len) }) else {
+        return 0;
+    };
+    patch_cb4_relocs(
+        rel_slice,
+        entsize,
+        is_rela != 0,
+        sym_slice,
+        sym_entsize,
+        str_slice,
+        cb4_slice,
+        |st_name, _name| {
+            let va = unsafe { cb(ud, str_slice.as_ptr().add(st_name)) };
+            if va != 0 { Some(va) } else { None }
+        },
+    )
 }
 
 // --- qmd_v3 FFI ---
@@ -1184,6 +1240,73 @@ pub unsafe extern "C" fn gcl_cuda_rs_plan_memcpy3d(
         }
         None => 0,
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_array_bpe(fmt: i32) -> u32 {
+    crate::mem_ops::array_bpe(fmt)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_plan_d2d_2d_overlap(
+    sd: u64,
+    dd: u64,
+    sp: usize,
+    dp: usize,
+    width: usize,
+    height: usize,
+) -> u32 {
+    crate::mem_ops::plan_d2d_2d_overlap(sd, dd, sp, dp, width, height)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_plan_memset2d(
+    dst: u64,
+    pitch: usize,
+    width: usize,
+    height: usize,
+    elem_bytes: usize,
+    out_is_contiguous: *mut i32,
+    out_total_elems: *mut u64,
+) -> i32 {
+    if out_is_contiguous.is_null()
+        || !out_is_contiguous.is_aligned()
+        || out_total_elems.is_null()
+        || !out_total_elems.is_aligned()
+    {
+        return 0;
+    }
+    match crate::mem_ops::plan_memset2d(dst, pitch, width, height, elem_bytes) {
+        Some((contig, total_elems)) => {
+            unsafe {
+                *out_is_contiguous = i32::from(contig);
+                *out_total_elems = total_elems;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_plan_memset_doubling(
+    bytes: usize,
+    is_zero: i32,
+    zero_slice_bytes: usize,
+    nonzero_seed_bytes: usize,
+    out_steps: *mut crate::mem_ops::GclMemsetStep,
+    out_cap: usize,
+) -> u32 {
+    let Some(steps) = (unsafe { slice_from_raw_mut(out_steps, out_cap) }) else {
+        return 0;
+    };
+    crate::mem_ops::plan_memset_doubling(
+        bytes,
+        is_zero != 0,
+        zero_slice_bytes,
+        nonzero_seed_bytes,
+        steps,
+    )
 }
 
 

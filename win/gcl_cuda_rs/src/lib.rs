@@ -466,5 +466,61 @@ mod tests {
             gcl_cuda_rs_vmm_validate_unmap(0, super::vmm_pool::VMM_GRANULARITY, 0x80_0000_0000, super::vmm_pool::VMM_GRANULARITY),
             super::vmm_pool::CUDA_ERROR_INVALID_VALUE
         );
+
+        // Priority 2 & Priority 3 FFI safety checks (elf_info + mem_ops)
+        assert_eq!(gcl_cuda_rs_elf64_image_extent(ptr::null(), 64), 0);
+        assert_eq!(gcl_cuda_rs_elf64_image_extent(b"nope".as_ptr(), 4), 0);
+        unsafe {
+            assert_eq!(
+                gcl_cuda_rs_patch_cb4_relocs(
+                    ptr::null(),
+                    16,
+                    16,
+                    0,
+                    ptr::null(),
+                    24,
+                    24,
+                    ptr::null(),
+                    8,
+                    ptr::null_mut(),
+                    8,
+                    None,
+                    ptr::null_mut(),
+                ),
+                0
+            );
+        }
+        assert_eq!(gcl_cuda_rs_array_bpe(0x20), 4);
+        assert_eq!(gcl_cuda_rs_array_bpe(0x10), 2);
+        assert_eq!(gcl_cuda_rs_array_bpe(0x01), 1);
+        assert_eq!(
+            gcl_cuda_rs_plan_d2d_2d_overlap(0x1000, 0x1000, 64, 64, 32, 4),
+            super::mem_ops::D2D_2D_NOOP
+        );
+        let mut contig = 0i32;
+        let mut total_elems = 0u64;
+        assert_eq!(
+            gcl_cuda_rs_plan_memset2d(0x1000, 64, 64, 4, 1, ptr::null_mut(), &mut total_elems),
+            0
+        );
+        assert_eq!(
+            gcl_cuda_rs_plan_memset2d(0x1000, 64, 64, 4, 1, &mut contig, ptr::null_mut()),
+            0
+        );
+        assert_eq!(
+            gcl_cuda_rs_plan_memset2d(0x1000, 64, 64, 4, 1, &mut contig, &mut total_elems),
+            1
+        );
+        assert_eq!(contig, 1);
+        assert_eq!(total_elems, 256);
+        assert_eq!(
+            gcl_cuda_rs_plan_memset_doubling(4096, 1, 65536, 4096, ptr::null_mut(), 4),
+            0
+        );
+        let mut msteps = [super::mem_ops::GclMemsetStep::default(); 8];
+        assert_eq!(
+            gcl_cuda_rs_plan_memset_doubling(4096, 1, 65536, 4096, msteps.as_mut_ptr(), 8),
+            1
+        );
     }
 }

@@ -8,6 +8,7 @@
 /* Forward-declare drv_req (called in sync_dev_hw_impl before its definition in gcl_nvcuda.c) */
 static int drv_req(HANDLE h, uint64_t op, uint64_t a0, uint64_t a1,
                    const void *put, uint32_t put_len, uint64_t *v2, uint64_t *v3);
+static int gcl_is_stream(void *h);
 
 #include "../../win/gcl_kmdf/gcl_nvcuda.c"
 

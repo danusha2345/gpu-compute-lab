@@ -159,6 +159,16 @@ static void GclReleaseSlot(ULONG s)
         atomic_set(&g_GclSlots[s], 0);
 }
 
+static ULONG GclActiveDeviceCount(void)
+{
+    ULONG s, cnt = 0U;
+    for (s = 0; s < GCL_SLOT_COUNT; s++) {
+        if (atomic_read(&g_GclSlots[s]) != 0)
+            cnt++;
+    }
+    return cnt;
+}
+
 static bool gcl_bdf_matches_filter(const char *dev_bdf, const char *filter)
 {
     const char *p = filter;
@@ -317,6 +327,7 @@ static long gcl_ioctl_req(GCL6_DEV_EXT *ext, struct file *filp, void __user *arg
         if (ext->Hw.HwReady && ext->Hw.VramReady && alen > 0 &&
             alen <= (ext->Hw.VramFreeLimit - ext->Hw.VramFreeBase)) {
             BOOLEAN preferBar1 = ((hdr[3] & 1ULL) != 0ULL) ? TRUE : FALSE;
+            ext->Hw.MultiGpu = (GclActiveDeviceCount() > 1U) || ((hdr[3] & 2ULL) != 0ULL);
             if (NT_SUCCESS(GclHwAllocVramEx(&ext->Hw, alen, preferBar1, &gpuVa, &vramPa, &vramPages))) {
                 mapped = TRUE;
                 isGpuVram = TRUE;
@@ -605,6 +616,7 @@ static long gcl_ioctl_req(GCL6_DEV_EXT *ext, struct file *filp, void __user *arg
         ULONG pages = 0U, bi, slot = GCL6_MAX_BUFS;
 
         if (targetVa != 0ULL) {
+            BOOLEAN deferTlb = (hdr[5] & 1ULL) != 0ULL;
             if (peerPa != 0ULL) {
                 dma_addr_t oldDma = 0;
                 SIZE_T oldDmaLen = 0;
@@ -642,9 +654,9 @@ static long gcl_ioctl_req(GCL6_DEV_EXT *ext, struct file *filp, void __user *arg
                     rep[3] = 0ULL;
                 } else {
                     if (existingSlot < GCL6_MAX_BUFS && oldLen > sizeBytes) {
-                        GclHwUnmapPeerAtVa(&ext->Hw, targetVa + sizeBytes, oldLen - sizeBytes);
+                        GclHwUnmapPeerAtVaEx(&ext->Hw, targetVa + sizeBytes, oldLen - sizeBytes, deferTlb);
                     }
-                    status = GclHwMapPeerAtVa(&ext->Hw, targetVa, (ULONGLONG)peerDma, sizeBytes);
+                    status = GclHwMapPeerAtVaEx(&ext->Hw, targetVa, (ULONGLONG)peerDma, sizeBytes, deferTlb);
                     if (NT_SUCCESS(status)) {
                         spin_lock(&ext->hw_lock);
                         if (existingSlot < GCL6_MAX_BUFS) {
@@ -676,7 +688,7 @@ static long gcl_ioctl_req(GCL6_DEV_EXT *ext, struct file *filp, void __user *arg
                             rep[2] = targetVa;
                             rep[3] = 0ULL;
                         } else {
-                            GclHwUnmapPeerAtVa(&ext->Hw, targetVa, sizeBytes);
+                            GclHwUnmapPeerAtVaEx(&ext->Hw, targetVa, sizeBytes, deferTlb);
                             if (!reuseDma)
                                 dma_unmap_resource(&ext->pdev->dev, peerDma, (size_t)sizeBytes,
                                                    DMA_BIDIRECTIONAL, DMA_ATTR_SKIP_CPU_SYNC);
@@ -695,7 +707,7 @@ static long gcl_ioctl_req(GCL6_DEV_EXT *ext, struct file *filp, void __user *arg
             } else {
                 dma_addr_t oldDma = 0;
                 SIZE_T oldDmaLen = 0;
-                GclHwUnmapPeerAtVa(&ext->Hw, targetVa, sizeBytes);
+                GclHwUnmapPeerAtVaEx(&ext->Hw, targetVa, sizeBytes, deferTlb);
                 spin_lock(&ext->hw_lock);
                 for (bi = 0; bi < GCL6_MAX_BUFS; bi++) {
                     if (ext->Bufs[bi].Used && ext->Bufs[bi].IsPeerAtVa && ext->Bufs[bi].Va == targetVa) {
@@ -713,6 +725,11 @@ static long gcl_ioctl_req(GCL6_DEV_EXT *ext, struct file *filp, void __user *arg
                 rep[2] = 0ULL;
                 rep[3] = 0ULL;
             }
+        } else if (peerPa == 0ULL && hdr[5] == 2ULL) {
+            GclHwFlushTlb(&ext->Hw);
+            status = STATUS_SUCCESS;
+            rep[2] = 1ULL;
+            rep[3] = 0ULL;
         } else {
             dma_addr_t peerDma = dma_map_resource(&ext->pdev->dev, (phys_addr_t)peerPa,
                                                   (size_t)sizeBytes, DMA_BIDIRECTIONAL,
@@ -990,6 +1007,7 @@ static long gcl_ioctl_req(GCL6_DEV_EXT *ext, struct file *filp, void __user *arg
     } else if (hdr[1] == GCL6_OP_VMM_ALLOC_PHYS) {
         ULONGLONG physPa = 0ULL;
         ULONG pages = 0U, pi, slot = GCL6_MAX_VMM_PHYS;
+        ext->Hw.MultiGpu = (GclActiveDeviceCount() > 1U) || ((hdr[3] & 2ULL) != 0ULL);
         status = GclHwVmmAllocPhys(&ext->Hw, hdr[2], &physPa, &pages);
         if (NT_SUCCESS(status)) {
             spin_lock(&ext->hw_lock);
@@ -1181,6 +1199,26 @@ static long gcl_ioctl_req(GCL6_DEV_EXT *ext, struct file *filp, void __user *arg
             rep[2] = ext->Hw.Bar1MappedBasePa;
             rep[3] = ext->Hw.Bar1MappedBytes;
             rep[5] = ok ? 1ULL : 0ULL;
+        } else if (hdr[2] == 3ULL) {
+            ULONG p1, p0, bigPtCnt = 0U, userPtCnt = 0U, vramSpCnt = 0U, bigSpCnt = 0U, freeSpCnt = 0U, bi;
+            ULONGLONG vramPages = 0ULL, bigPages = 0ULL, freePages = 0ULL;
+            for (p1 = 0U; p1 < GCL_BIG_PDE1_COUNT; p1++) {
+                if (ext->Hw.BigPts[p1]) {
+                    for (p0 = 0U; p0 < 256U; p0++) {
+                        if (ext->Hw.BigPts[p1][p0].Cpu) bigPtCnt++;
+                    }
+                }
+            }
+            for (bi = 0U; bi < GCL_MAX_USER_PTS; bi++) if (ext->Hw.UserPts[bi].Cpu) userPtCnt++;
+            for (bi = 0U; bi < GCL_MAX_VRAM_SPANS; bi++) if (ext->Hw.VramSpans[bi].Used) { vramSpCnt++; vramPages += ext->Hw.VramSpans[bi].CountPages; }
+            for (bi = 0U; bi < GCL_MAX_VA_SPANS; bi++) if (ext->Hw.BigVaSpans[bi].Used) { bigSpCnt++; bigPages += ext->Hw.BigVaSpans[bi].CountPages; }
+            for (bi = 0U; bi < GCL_MAX_VA_SPANS; bi++) if (ext->Hw.FreeSpans[bi].Used) { freeSpCnt++; freePages += ext->Hw.FreeSpans[bi].Count; }
+            rep[2] = (ULONGLONG)vramSpCnt | (vramPages << 16);
+            rep[3] = (ULONGLONG)bigSpCnt | (bigPages << 16);
+            rep[4] = (ULONGLONG)freeSpCnt | (freePages << 16);
+            rep[5] = (ULONGLONG)bigPtCnt | ((ULONGLONG)userPtCnt << 24) | ((ULONGLONG)ext->Hw.Cb3Bytes << 40);
+            rep[6] = (ULONGLONG)ext->Hw.NextTag | ((ULONGLONG)ext->Hw.Put << 32);
+            rep[7] = (ULONGLONG)ext->Hw.Ce2NextTag | ((ULONGLONG)ext->Hw.Ce2SyncedOnGrTag << 32);
         } else {
             rep[2] = (ULONGLONG)ext->Bar0Len;
             rep[3] = 0ULL;
@@ -1826,6 +1864,7 @@ static int gcl_kmd_open(struct inode *inode, struct file *filp)
 static int gcl_kmd_release(struct inode *inode, struct file *filp)
 {
     GCL6_DEV_EXT *ext = filp->private_data;
+    BOOLEAN dmaQuiesced;
     ULONG i;
 
     if (!ext)
@@ -1833,7 +1872,7 @@ static int gcl_kmd_release(struct inode *inode, struct file *filp)
 
     mutex_lock(&ext->ioctl_lock);
 
-    (void)GclHwWaitPending(&ext->Hw);
+    dmaQuiesced = NT_SUCCESS(GclHwWaitPending(&ext->Hw));
 
     if (ext->PinOwner == filp)
         Gcl6UnpinUser(ext);
@@ -1841,13 +1880,6 @@ static int gcl_kmd_release(struct inode *inode, struct file *filp)
     for (i = 0; i < GCL6_MAX_UVA_PINS; i++) {
         if (ext->UvaPins[i].Used && ext->UvaPins[i].Owner == filp)
             Gcl6FreeUvaPin(ext, i, TRUE);
-    }
-
-    for (i = 0; i < GCL_MAX_GRAPHS; i++) {
-        if (ext->GraphOwners[i] == filp) {
-            (void)GclHwGraphDestroy(&ext->Hw, i + 1U);
-            ext->GraphOwners[i] = NULL;
-        }
     }
 
     for (i = 0; i < GCL6_MAX_BUFS; i++) {
@@ -1904,28 +1936,98 @@ static int gcl_kmd_release(struct inode *inode, struct file *filp)
 
     for (i = 0; i < GCL6_MAX_VMM_PHYS; i++) {
         if (ext->VmmPhys[i].Used && ext->VmmPhys[i].Owner == filp) {
+            if (!dmaQuiesced) {
+                ext->VmmPhys[i].Owner = NULL;
+                continue;
+            }
             GclHwVmmFreePhys(&ext->Hw, ext->VmmPhys[i].PhysPa, ext->VmmPhys[i].Pages);
             memset(&ext->VmmPhys[i], 0, sizeof(GCL6_VMM_PHYS));
         }
     }
 
-    for (i = 0; i < GCL6_MAX_PROGS; i++) {
-        if (ext->Progs[i].Used && ext->Progs[i].Owner == filp) {
-            if (ext->Hw.LastCodePtr == ext->Progs[i].Code) {
-                ext->Hw.LastCodePtr = NULL;
-                ext->Hw.LastCodeBytes = 0U;
-                ext->Hw.Qmd0Init = FALSE;
-                ext->Hw.PushInit = FALSE;
+    {
+        BOOLEAN anyUsed = FALSE;
+        spin_lock(&ext->hw_lock);
+        for (i = 0; i < GCL6_MAX_BUFS; i++) {
+            if (ext->Bufs[i].Used) { anyUsed = TRUE; break; }
+        }
+        if (!anyUsed) {
+            for (i = 0; i < GCL6_MAX_UVA_PINS; i++) {
+                if (ext->UvaPins[i].Used) { anyUsed = TRUE; break; }
             }
-            kvfree(ext->Progs[i].Code);
-            memset(&ext->Progs[i], 0, sizeof(GCL6_PROG));
+        }
+        if (!anyUsed) {
+            for (i = 0; i < GCL6_MAX_VMM_PHYS; i++) {
+                if (ext->VmmPhys[i].Used) { anyUsed = TRUE; break; }
+            }
+        }
+        spin_unlock(&ext->hw_lock);
+        if (dmaQuiesced && !anyUsed) {
+            GclHwReleaseLocalMem(&ext->Hw);
+            GclHwReleaseAllBigPts(&ext->Hw);
+            if (ext->Hw.Bar1WindowActive && ext->Hw.Bar1MappedBytes > 0ULL &&
+                ext->Hw.Bar1MappedBytes < (1ULL << 30) &&
+                ext->Hw.Bar1MappedBasePa != ext->Hw.VramFreeBase) {
+                GclBar1SlideWindow(&ext->Hw, ext->Hw.VramFreeBase, ext->Hw.Bar1MappedBytes);
+            }
         }
     }
 
-    if (!ext->Hw.GraphArenaUsed) {
-        for (i = 0; i < GCL6_MAX_PROGS && !ext->Progs[i].Used; ++i) {}
-        if (i == GCL6_MAX_PROGS)
+    for (i = 0; i < GCL_MAX_GRAPHS; i++) {
+        if (ext->GraphOwners[i] == filp) {
+            if (dmaQuiesced && !NT_SUCCESS(GclHwGraphDestroy(&ext->Hw, i + 1U)))
+                dmaQuiesced = FALSE;
+            ext->GraphOwners[i] = NULL;
+        }
+    }
+
+    {
+        BOOLEAN anyProgLeft = FALSE;
+        BOOLEAN freedAnyProg = FALSE;
+        for (i = 0; i < GCL6_MAX_PROGS; i++) {
+            PUCHAR oldCode = NULL;
+            spin_lock(&ext->hw_lock);
+            if (ext->Progs[i].Used) {
+                if (ext->Progs[i].Owner == filp) {
+                    if (dmaQuiesced) {
+                        oldCode = ext->Progs[i].Code;
+                        if (ext->Hw.LastCodePtr == oldCode) {
+                            ext->Hw.LastCodePtr = NULL;
+                            ext->Hw.LastCodeBytes = 0U;
+                            ext->Hw.Qmd0Init = FALSE;
+                            ext->Hw.PushInit = FALSE;
+                        }
+                        memset(&ext->Progs[i], 0, sizeof(GCL6_PROG));
+                        freedAnyProg = TRUE;
+                    } else {
+                        ext->Progs[i].Owner = NULL;
+                        anyProgLeft = TRUE;
+                    }
+                } else {
+                    anyProgLeft = TRUE;
+                }
+            }
+            spin_unlock(&ext->hw_lock);
+            kvfree(oldCode);
+        }
+        if (dmaQuiesced && freedAnyProg && !anyProgLeft && !ext->Hw.GraphArenaUsed) {
             GclHwArenaReset(&ext->Hw);
+        }
+        if (dmaQuiesced && !anyProgLeft && !ext->Hw.GraphArenaUsed) {
+            BOOLEAN anyAllocLeft = FALSE;
+            spin_lock(&ext->hw_lock);
+            for (i = 0; i < GCL6_MAX_BUFS; i++) if (ext->Bufs[i].Used) { anyAllocLeft = TRUE; break; }
+            if (!anyAllocLeft) for (i = 0; i < GCL6_MAX_UVA_PINS; i++) if (ext->UvaPins[i].Used) { anyAllocLeft = TRUE; break; }
+            if (!anyAllocLeft) for (i = 0; i < GCL6_MAX_VMM_PHYS; i++) if (ext->VmmPhys[i].Used) { anyAllocLeft = TRUE; break; }
+            spin_unlock(&ext->hw_lock);
+            if (!anyAllocLeft) {
+                ext->Hw.Cb3Bytes = 0U;
+                ext->Hw.Cb4Bytes = 0U;
+                GclHwResetChannel(&ext->Hw);
+                GclHwArenaReset(&ext->Hw);
+                GclHwPublishUmState(&ext->Hw);
+            }
+        }
     }
 
     mutex_unlock(&ext->ioctl_lock);

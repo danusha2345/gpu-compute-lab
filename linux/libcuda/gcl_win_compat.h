@@ -12,6 +12,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#ifndef _stricmp
+#define _stricmp strcasecmp
+#endif
 #include <ctype.h>
 #include <errno.h>
 #include <time.h>

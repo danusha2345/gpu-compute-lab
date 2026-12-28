@@ -690,6 +690,33 @@ pub unsafe extern "C" fn hipModuleLaunchKernel(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn hipDeviceGetName(
+    name: *mut c_char,
+    len: i32,
+    device_id: i32,
+) -> HipResult {
+    if name.is_null() || len <= 0 {
+        return HipResult::ErrorInvalidValue;
+    }
+    let Ok(st) = state().lock() else {
+        return HipResult::ErrorUnknown;
+    };
+    match st.rt.hip_get_device_properties(device_id) {
+        Ok(p) => {
+            let src = p.name_str().as_bytes();
+            let max_copy = (len as usize).saturating_sub(1);
+            let n = src.len().min(max_copy);
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr(), name as *mut u8, n);
+                *(name as *mut u8).add(n) = 0;
+            }
+            HipResult::Success
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn hipDeviceCanAccessPeer(
     can_access_peer: *mut i32,
     device_id: i32,
@@ -710,6 +737,54 @@ pub unsafe extern "C" fn hipDeviceCanAccessPeer(
     }
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hipMemcpyPeer(
+    dst: *mut c_void,
+    dst_device_id: i32,
+    src: *const c_void,
+    src_device_id: i32,
+    size_bytes: usize,
+) -> HipResult {
+    if dst.is_null() || src.is_null() {
+        return HipResult::ErrorInvalidValue;
+    }
+    let Ok(mut st) = state().lock() else {
+        return HipResult::ErrorUnknown;
+    };
+    let count = match st.rt.hip_get_device_count() {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let Ok(dst_dev) = usize::try_from(dst_device_id) else {
+        return HipResult::ErrorInvalidDevice;
+    };
+    let Ok(src_dev) = usize::try_from(src_device_id) else {
+        return HipResult::ErrorInvalidDevice;
+    };
+    if dst_dev >= count || src_dev >= count {
+        return HipResult::ErrorInvalidDevice;
+    }
+    if size_bytes == 0 {
+        return HipResult::Success;
+    }
+    to_hip_result(st.rt.backend_mut().p2p_copy_between_devices(
+        dst_dev,
+        dst as usize as u64,
+        src_dev,
+        src as usize as u64,
+        size_bytes as u64,
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hipMemcpyDtoD(
+    dst: *mut c_void,
+    src: *const c_void,
+    size_bytes: usize,
+) -> HipResult {
+    unsafe { hipMemcpy(dst, src, size_bytes, HipMemcpyKind::DeviceToDevice as i32) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,8 +792,11 @@ mod tests {
     use std::ffi::CString;
     use std::ptr;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn hip_c_abi_roundtrip_and_null_guards() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             assert_eq!(hipGetDeviceCount(ptr::null_mut()), HipResult::ErrorInvalidValue);
             assert_eq!(hipInit(1), HipResult::ErrorInvalidValue);
@@ -812,6 +890,7 @@ mod tests {
 
     #[test]
     fn hip_c_abi_rejects_host_buffer_overrun() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             assert_eq!(hipInit(0), HipResult::Success);
             assert_eq!(hipSetDevice(0), HipResult::Success);
@@ -849,6 +928,81 @@ mod tests {
 
             assert_eq!(hipFree(d_ptr), HipResult::Success);
             assert_eq!(hipHostFree(h_ptr), HipResult::Success);
+        }
+    }
+
+    #[test]
+    fn hip_c_abi_device_get_name_and_memcpy_peer() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            assert_eq!(hipInit(0), HipResult::Success);
+
+            let mut name_buf = [0 as c_char; 128];
+            assert_eq!(
+                hipDeviceGetName(ptr::null_mut(), 128, 5),
+                HipResult::ErrorInvalidValue
+            );
+            assert_eq!(
+                hipDeviceGetName(name_buf.as_mut_ptr(), 0, 5),
+                HipResult::ErrorInvalidValue
+            );
+            assert_eq!(
+                hipDeviceGetName(name_buf.as_mut_ptr(), name_buf.len() as i32, 5),
+                HipResult::Success
+            );
+            let name = CStr::from_ptr(name_buf.as_ptr()).to_str().unwrap();
+            assert_eq!(name, "AMD Instinct MI300X");
+
+            let mut can_peer = 0i32;
+            assert_eq!(hipDeviceCanAccessPeer(&mut can_peer, 5, 7), HipResult::Success);
+            assert_eq!(can_peer, 1);
+
+            let mut d_src: *mut c_void = ptr::null_mut();
+            let mut d_dst: *mut c_void = ptr::null_mut();
+            let mut h_in: *mut c_void = ptr::null_mut();
+            let mut h_out: *mut c_void = ptr::null_mut();
+
+            assert_eq!(hipSetDevice(5), HipResult::Success);
+            assert_eq!(hipMalloc(&mut d_src, 4096), HipResult::Success);
+            assert_eq!(hipHostMalloc(&mut h_in, 4096, 0), HipResult::Success);
+            assert_eq!(hipHostMalloc(&mut h_out, 4096, 0), HipResult::Success);
+
+            let in_words = std::slice::from_raw_parts_mut(h_in as *mut u32, 1024);
+            for (i, w) in in_words.iter_mut().enumerate() {
+                *w = 0xA5A5_0000u32 ^ (i as u32).wrapping_mul(0x27d4_eb2d);
+            }
+            assert_eq!(
+                hipMemcpy(d_src, h_in, 4096, HipMemcpyKind::HostToDevice as i32),
+                HipResult::Success
+            );
+
+            assert_eq!(hipSetDevice(7), HipResult::Success);
+            assert_eq!(hipMalloc(&mut d_dst, 4096), HipResult::Success);
+
+            assert_eq!(
+                hipMemcpyPeer(ptr::null_mut(), 7, d_src, 5, 4096),
+                HipResult::ErrorInvalidValue
+            );
+            assert_eq!(
+                hipMemcpyPeer(d_dst, 99, d_src, 5, 4096),
+                HipResult::ErrorInvalidDevice
+            );
+            assert_eq!(
+                hipMemcpyPeer(d_dst, 7, d_src, 5, 4096),
+                HipResult::Success
+            );
+            assert_eq!(
+                hipMemcpy(h_out, d_dst, 4096, HipMemcpyKind::DeviceToHost as i32),
+                HipResult::Success
+            );
+
+            let out_words = std::slice::from_raw_parts(h_out as *const u32, 1024);
+            assert_eq!(out_words, in_words);
+
+            assert_eq!(hipFree(d_dst), HipResult::Success);
+            assert_eq!(hipFree(d_src), HipResult::Success);
+            assert_eq!(hipHostFree(h_in), HipResult::Success);
+            assert_eq!(hipHostFree(h_out), HipResult::Success);
         }
     }
 }

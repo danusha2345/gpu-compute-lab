@@ -1821,6 +1821,27 @@ pub extern "C" fn gcl_cuda_rs_xfer_plan_peer_leg(
     )
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_xfer_plan_peer_case_b_um_gr(
+    src_va: u64,
+    peer_dst_va: u64,
+    byte_count: u64,
+    copy_sass_ok: i32,
+    um_ready: i32,
+    push_va_ok: i32,
+    no_um_gpfifo: i32,
+) -> i32 {
+    i32::from(crate::xfer_plan::plan_peer_case_b_use_um_gr(
+        src_va,
+        peer_dst_va,
+        byte_count,
+        copy_sass_ok != 0,
+        um_ready != 0,
+        push_va_ok != 0,
+        no_um_gpfifo != 0,
+    ))
+}
+
 // --- graph_exec FFI ---
 
 #[unsafe(no_mangle)]

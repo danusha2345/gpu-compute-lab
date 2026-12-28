@@ -30,6 +30,9 @@ jobs:
           cargo test --lib --manifest-path win/gcl_intel_rs/Cargo.toml
           cargo test --lib --manifest-path win/gcl_amd_rs/Cargo.toml
 
+      - name: Build AMD HIP cdylib (gcl_amd_rs)
+        run: cargo build --release --manifest-path win/gcl_amd_rs/Cargo.toml
+
       - name: Multi-vendor virtual selftests & 2-GPU P2P-LLM bench
         run: |
           cargo run --bin gcl -- intel-virt selftest

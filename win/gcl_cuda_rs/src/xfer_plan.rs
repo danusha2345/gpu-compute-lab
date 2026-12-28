@@ -11,6 +11,8 @@ use crate::mem_ops::compute_align16_window;
 
 pub const XFER_H2D_RING_BANK_DEFAULT: u64 = 1 << 20;
 pub const XFER_D2H_STG_BYTES_DEFAULT: u64 = 1 << 20;
+pub const XFER_D2H_UM_MAX_BYTES: u64 = 256 << 10;
+pub const XFER_PEER_UM_GR_MAX_BYTES: u64 = 256 << 10;
 pub const XFER_P2P_CHUNK_DEFAULT: u64 = 8 << 20;
 pub const XFER_BAR1_MIN_BYTES: u64 = 4 << 20;
 pub const XFER_PEER_BAR1_MAX_ALLOC: u64 = 80 << 20;
@@ -57,6 +59,13 @@ pub const D2H_ROUTE_NOOP: u32 = 0;
 pub const D2H_ROUTE_UVA: u32 = 1;
 pub const D2H_ROUTE_STG: u32 = 2;
 pub const D2H_ROUTE_STAGE_MDL: u32 = 3;
+pub const D2H_ROUTE_UM_UVA: u32 = 4;
+pub const D2H_ROUTE_UM_STG: u32 = 5;
+
+// D2hPlanIn::um_flags bits
+pub const D2H_FLG_UM_GR_COPY: u32 = 1 << 0;
+pub const D2H_FLG_BUF_VA_ALIGN16: u32 = 1 << 1;
+pub const D2H_FLG_SRC_VA_ALIGN16: u32 = 1 << 2;
 
 // D2hPlanOut::pad_mode values
 pub const D2H_PAD_NONE: u32 = 0;
@@ -155,6 +164,8 @@ pub struct D2hPlanIn {
     pub unpin_cap: u64,
     pub ce2_live: u32,
     pub sticky_err: u32,
+    pub um_flags: u32,
+    pub pad: u32,
 }
 
 #[repr(C)]
@@ -236,7 +247,7 @@ pub struct PeerPlanOut {
 const _: () = {
     assert!(core::mem::size_of::<H2dPlanIn>() == 72);
     assert!(core::mem::size_of::<H2dPlanOut>() == 48);
-    assert!(core::mem::size_of::<D2hPlanIn>() == 56);
+    assert!(core::mem::size_of::<D2hPlanIn>() == 64);
     assert!(core::mem::size_of::<D2hPlanOut>() == 16);
     assert!(core::mem::size_of::<H2dAsyncPlanIn>() == 56);
     assert!(core::mem::size_of::<H2dAsyncPlanOut>() == 32);
@@ -458,6 +469,38 @@ pub fn plan_d2h(inp: &D2hPlanIn) -> D2hPlanOut {
             } else {
                 D2H_PAD_HEAP
             };
+        }
+    }
+
+    let um_gr_copy = (inp.um_flags & D2H_FLG_UM_GR_COPY) != 0;
+    let buf_va_a16 = (inp.um_flags & D2H_FLG_BUF_VA_ALIGN16) != 0;
+    let src_va_a16 = (inp.um_flags & D2H_FLG_SRC_VA_ALIGN16) != 0;
+    if um_gr_copy && !sticky_err && n <= XFER_D2H_UM_MAX_BYTES {
+        if inp.uva_in != 0 && n >= 16 && src_va_a16 && ((inp.uva_in | n) & 15) == 0 {
+            return D2hPlanOut {
+                route: D2H_ROUTE_UM_UVA,
+                pad_mode,
+                lead,
+                pad_delta,
+            };
+        }
+        if buf_va_a16 {
+            if n >= 16 && ((inp.off | n) & 15) == 0 && inp.off.checked_add(n).is_some_and(|e| e <= inp.buf_len) {
+                return D2hPlanOut {
+                    route: D2H_ROUTE_UM_STG,
+                    pad_mode,
+                    lead: 0,
+                    pad_delta: 0,
+                };
+            }
+            if pad_mode != D2H_PAD_NONE && n.saturating_add(pad_delta as u64) <= XFER_D2H_UM_MAX_BYTES {
+                return D2hPlanOut {
+                    route: D2H_ROUTE_UM_STG,
+                    pad_mode,
+                    lead,
+                    pad_delta,
+                };
+            }
         }
     }
 
@@ -807,6 +850,27 @@ pub const fn alloc_prefer_bar1(
 /// Selects the `GCL6_VRAM_XFER` opcode for a single staged P2P leg.
 ///
 /// Mirrors `gcl_nvcuda.c` lines 2952-2979.
+/// Decides whether Case B (destination-stream) cross-GPU BAR1 push-copy can run
+/// via zero-IOCTL UM GR0 copy SASS instead of KMD CE2 IOCTL_GCL6_VRAM_XFER (op=8).
+#[inline]
+pub const fn plan_peer_case_b_use_um_gr(
+    src_va: u64,
+    peer_dst_va: u64,
+    byte_count: u64,
+    copy_sass_ok: bool,
+    um_ready: bool,
+    push_va_ok: bool,
+    no_um_gpfifo: bool,
+) -> bool {
+    !no_um_gpfifo
+        && um_ready
+        && push_va_ok
+        && copy_sass_ok
+        && byte_count >= 16
+        && byte_count <= XFER_PEER_UM_GR_MAX_BYTES
+        && ((src_va | peer_dst_va | byte_count) & 15) == 0
+}
+
 pub fn plan_peer_leg(
     has_uva: bool,
     off: u64,
@@ -970,6 +1034,55 @@ mod tests {
         // sticky_err forces STAGE_MDL
         inp.sticky_err = 1;
         assert_eq!(plan_d2h(&inp).route, D2H_ROUTE_STAGE_MDL);
+
+        // Zero-IOCTL UM GR0 D2H: tiny 4-byte token read to unpinned host -> UM_STG with 16B window
+        let um_tiny = D2hPlanIn {
+            off: 4,
+            buf_len: 4096,
+            dst_host_ptr: 0x1004,
+            byte_count: 4,
+            uva_in: 0,
+            unpin_cap: 1 << 20,
+            ce2_live: 1,
+            sticky_err: 0,
+            um_flags: D2H_FLG_UM_GR_COPY | D2H_FLG_BUF_VA_ALIGN16,
+            pad: 0,
+        };
+        let o_tiny = plan_d2h(&um_tiny);
+        assert_eq!(o_tiny.route, D2H_ROUTE_UM_STG);
+        assert_eq!(o_tiny.lead, 4);
+        assert_eq!(o_tiny.pad_delta, 12);
+
+        // Zero-IOCTL UM GR0 D2H: aligned UVA <= 256 KiB -> UM_UVA
+        let um_uva = D2hPlanIn {
+            off: 0,
+            buf_len: 512 << 10,
+            dst_host_ptr: 0x2000,
+            byte_count: 65_536,
+            uva_in: 0x8000,
+            unpin_cap: 1 << 20,
+            ce2_live: 1,
+            sticky_err: 0,
+            um_flags: D2H_FLG_UM_GR_COPY | D2H_FLG_BUF_VA_ALIGN16 | D2H_FLG_SRC_VA_ALIGN16,
+            pad: 0,
+        };
+        assert_eq!(plan_d2h(&um_uva).route, D2H_ROUTE_UM_UVA);
+
+        // > 256 KiB falls back to CE2 UVA
+        let um_large = D2hPlanIn { byte_count: (256 << 10) + 16, ..um_uva };
+        assert_eq!(plan_d2h(&um_large).route, D2H_ROUTE_UVA);
+
+        // sticky_err disables UM_STG / UM_UVA
+        let um_err = D2hPlanIn { sticky_err: 1, ..um_tiny };
+        assert_eq!(plan_d2h(&um_err).route, D2H_ROUTE_STAGE_MDL);
+
+        // Case B peer UM GR0 push-copy eligibility
+        assert!(plan_peer_case_b_use_um_gr(0x1000, 0x2000, 16_384, true, true, true, false));
+        assert!(plan_peer_case_b_use_um_gr(0x1000, 0x2000, XFER_PEER_UM_GR_MAX_BYTES, true, true, true, false));
+        assert!(!plan_peer_case_b_use_um_gr(0x1000, 0x2000, XFER_PEER_UM_GR_MAX_BYTES + 16, true, true, true, false));
+        assert!(!plan_peer_case_b_use_um_gr(0x1004, 0x2000, 16_384, true, true, true, false));
+        assert!(!plan_peer_case_b_use_um_gr(0x1000, 0x2000, 16_384, false, true, true, false));
+        assert!(!plan_peer_case_b_use_um_gr(0x1000, 0x2000, 16_384, true, true, true, true));
     }
 
     #[test]

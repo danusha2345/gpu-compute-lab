@@ -106,6 +106,70 @@ extern u32  gcl_rs_graph_find_space(const ULONG *bits, u32 bit_words, u32 arena_
 extern void gcl_rs_graph_commit_space(ULONG *bits, u32 bit_words, u32 arena_bytes, ULONG *used_bytes, ULONG *hint, u32 off, u32 bytes);
 extern void gcl_rs_graph_free_space(ULONG *bits, u32 bit_words, ULONG *used_bytes, ULONG *hint, u32 off, u32 bytes);
 extern void gcl_rs_hw_decode_telemetry(u32 raw_tsens, u32 raw_t0, u32 pwm_div, u32 pwm_act, u32 raw_gpc_pll, u32 raw_mpll, u32 raw_pgraph, u32 pending, u32 boost_word, u32 vm_word44, u64 *out6);
+typedef struct _GCL_RS_UM_STATE_PACK_IN {
+    u64 local_mem_va;
+    u64 local_mem_per_tpc;
+    u64 copy_ext_va;
+    u64 tex_pool_pa;
+    u64 channel_state_lmem_va;
+    u64 channel_state_lmem_tpc;
+    u32 next_tag;
+    u32 put;
+    u32 last_window;
+    u32 tlb_dirty;
+    u32 data_dirty;
+    u32 next_bank;
+    u32 bank_tag_0;
+    u32 bank_tag_1;
+    u32 pending_tag;
+    u32 cb3_bytes;
+    u32 cb4_bytes;
+    u32 ce_ready;
+    u32 ce_disabled;
+    u32 local_mem_per_thread;
+    u32 ce2_pending_tag;
+    u32 ce2_synced_on_gr_tag;
+    u32 ce2_ready;
+    u32 ce2_disabled;
+    u32 ce2_runlist;
+    u32 compute_class;
+    u32 copy_code_ready;
+    u32 copy_regs;
+    u32 tex_pool_gen;
+    u32 nvdec_ready;
+    u32 nvdec_runlist;
+    u32 nvdec_class;
+    u32 nvdec_db;
+    u32 nvenc_ready;
+    u32 nvenc_runlist;
+    u32 nvenc_class;
+    u32 nvenc_db;
+    u32 boot0;
+    u32 channel_state_init;
+    u32 channel_state_tex_gen;
+    u32 last_release_wfi;
+    u32 pad;
+} GCL_RS_UM_STATE_PACK_IN;
+C_ASSERT(sizeof(GCL_RS_UM_STATE_PACK_IN) == 192);
+
+typedef struct _GCL_RS_UM_STATE_SYNC {
+    u32 next_tag;
+    u32 put;
+    u32 next_bank;
+    u32 bank_tag_0;
+    u32 bank_tag_1;
+    u32 pending_tag;
+    u32 ce2_synced_on_gr_tag;
+    u32 data_dirty;
+    u32 channel_state_valid;
+    u32 last_release_wfi;
+    u32 invalidate_caches;
+    u32 pad;
+} GCL_RS_UM_STATE_SYNC;
+C_ASSERT(sizeof(GCL_RS_UM_STATE_SYNC) == 48);
+
+extern u32  gcl_rs_um_state_pack(const GCL_RS_UM_STATE_PACK_IN *input, u32 *out_words);
+extern u32  gcl_rs_um_state_reconcile(const u32 *words, GCL_RS_UM_STATE_SYNC *km);
 extern u32  gcl_hw_compute_class_for_boot0(u32 boot0);
 extern u32  gcl_hw_copy_class_for_boot0(u32 boot0);
 extern u32  gcl_hw_slm_pool_layout(u32 boot0, u32 per_thread, u32 min_per_thread, u32 hw_tpcs, u64 *out_per_tpc, u64 *out_total_bytes);
@@ -977,8 +1041,9 @@ static VOID GclPublishUmState(_Inout_ GCL_HW_CTX *Hw)
     GclSyncFromUmState(Hw);
     if (Hw->KernelSemBuf.Cpu) {
         volatile u32 *umState = (volatile u32 *)(Hw->KernelSemBuf.Cpu + 0x100);
-        u32 blocked = (Hw->TlbDirty ? 1U : 0U) |
-                      (Hw->DataDirty ? 2U : 0U);
+        GCL_RS_UM_STATE_PACK_IN packIn;
+        u32 words[32];
+        ULONG wi;
         if (Hw->HwReady && Hw->ApAddr[1] != 0ULL && Hw->LastWindow == 0xFFFFFFFFU) {
             u32 selUserd = (u32)((Hw->ApAddr[1] & ~(u64)(1048576ULL - 1ULL)) >> 16);
             MmioW32(Hw, GCL_WINDOW, selUserd);
@@ -986,40 +1051,54 @@ static VOID GclPublishUmState(_Inout_ GCL_HW_CTX *Hw)
                 Hw->LastWindow = selUserd;
             }
         }
-        umState[0] = Hw->NextTag;
-        umState[1] = Hw->Put;
-        umState[3] = Hw->LastWindow;
-        umState[4] = blocked;
-        umState[5] = Hw->NextBank & 1U;
-        umState[6] = Hw->BankTag[0];
-        umState[7] = Hw->BankTag[1];
-        umState[8] = Hw->PendingTag;
-        umState[9] = Hw->Cb3Bytes;
-        umState[10] = Hw->Cb4Bytes;
-        umState[11] = (Hw->CeReady && !Hw->CeDisabled) ? 1U : 0U;
-        umState[12] = (u32)Hw->LocalMemVa;
-        umState[13] = (u32)(Hw->LocalMemVa >> 32);
-        umState[14] = (u32)Hw->LocalMemPerTpc;
-        umState[15] = (u32)(Hw->LocalMemPerTpc >> 32);
-        umState[16] = Hw->LocalMemPerThread;
-        umState[17] = Hw->Ce2PendingTag;
-        umState[18] = Hw->Ce2SyncedOnGrTag;
-        umState[19] = (Hw->Ce2Ready && !Hw->Ce2Disabled) ? (1U | (Hw->Ce2Runlist << 8)) : 0U;
-        umState[20] = Hw->ComputeClass ? Hw->ComputeClass : 0xc7c0U;
-        umState[21] = Hw->CopyCodeReady ? GclHwCopyRegs() : 0U;
-        umState[22] = (u32)GCL_COPY_EXT_VA;
-        umState[23] = (u32)(GCL_COPY_EXT_VA >> 32);
-        umState[24] = Hw->TexPoolBuf.Pa ? (1U | (Hw->TexPoolGen << 1)) : 0U;
-        umState[25] = Hw->NvdecReady ? (1U | ((Hw->NvdecRunlist & 0xffU) << 8) | ((Hw->NvdecClass & 0xffffU) << 16)) : 0U;
-        umState[26] = Hw->NvdecDb;
-        umState[27] = Hw->NvencReady ? (1U | ((Hw->NvencRunlist & 0xffU) << 8) | ((Hw->NvencClass & 0xffffU) << 16)) : 0U;
-        umState[28] = Hw->NvencDb;
-        umState[29] = GclMaxSmemBytesForBoot0(Hw->Boot0);
-        umState[30] = (Hw->ChannelStateInit &&
-                       Hw->ChannelStateLmemVa == Hw->LocalMemVa &&
-                       Hw->ChannelStateLmemTpc == Hw->LocalMemPerTpc &&
-                       Hw->ChannelStateTexGen == Hw->TexPoolGen) ? 1U : 0U;
-        umState[31] = Hw->LastReleaseWfi ? 1U : 0U;
+        RtlZeroMemory(&packIn, sizeof(packIn));
+        packIn.local_mem_va = Hw->LocalMemVa;
+        packIn.local_mem_per_tpc = Hw->LocalMemPerTpc;
+        packIn.copy_ext_va = GCL_COPY_EXT_VA;
+        packIn.tex_pool_pa = Hw->TexPoolBuf.Pa;
+        packIn.channel_state_lmem_va = Hw->ChannelStateLmemVa;
+        packIn.channel_state_lmem_tpc = Hw->ChannelStateLmemTpc;
+        packIn.next_tag = Hw->NextTag;
+        packIn.put = Hw->Put;
+        packIn.last_window = Hw->LastWindow;
+        packIn.tlb_dirty = Hw->TlbDirty ? 1U : 0U;
+        packIn.data_dirty = Hw->DataDirty ? 1U : 0U;
+        packIn.next_bank = Hw->NextBank;
+        packIn.bank_tag_0 = Hw->BankTag[0];
+        packIn.bank_tag_1 = Hw->BankTag[1];
+        packIn.pending_tag = Hw->PendingTag;
+        packIn.cb3_bytes = Hw->Cb3Bytes;
+        packIn.cb4_bytes = Hw->Cb4Bytes;
+        packIn.ce_ready = Hw->CeReady ? 1U : 0U;
+        packIn.ce_disabled = Hw->CeDisabled ? 1U : 0U;
+        packIn.local_mem_per_thread = Hw->LocalMemPerThread;
+        packIn.ce2_pending_tag = Hw->Ce2PendingTag;
+        packIn.ce2_synced_on_gr_tag = Hw->Ce2SyncedOnGrTag;
+        packIn.ce2_ready = Hw->Ce2Ready ? 1U : 0U;
+        packIn.ce2_disabled = Hw->Ce2Disabled ? 1U : 0U;
+        packIn.ce2_runlist = Hw->Ce2Runlist;
+        packIn.compute_class = Hw->ComputeClass;
+        packIn.copy_code_ready = Hw->CopyCodeReady ? 1U : 0U;
+        packIn.copy_regs = Hw->CopyCodeReady ? GclHwCopyRegs() : 0U;
+        packIn.tex_pool_gen = Hw->TexPoolGen;
+        packIn.nvdec_ready = Hw->NvdecReady ? 1U : 0U;
+        packIn.nvdec_runlist = Hw->NvdecRunlist;
+        packIn.nvdec_class = Hw->NvdecClass;
+        packIn.nvdec_db = Hw->NvdecDb;
+        packIn.nvenc_ready = Hw->NvencReady ? 1U : 0U;
+        packIn.nvenc_runlist = Hw->NvencRunlist;
+        packIn.nvenc_class = Hw->NvencClass;
+        packIn.nvenc_db = Hw->NvencDb;
+        packIn.boot0 = Hw->Boot0;
+        packIn.channel_state_init = Hw->ChannelStateInit ? 1U : 0U;
+        packIn.channel_state_tex_gen = Hw->ChannelStateTexGen;
+        packIn.last_release_wfi = Hw->LastReleaseWfi ? 1U : 0U;
+        gcl_rs_um_state_pack(&packIn, words);
+        umState[0] = words[0];
+        umState[1] = words[1];
+        for (wi = 3U; wi < 32U; wi++) {
+            umState[wi] = words[wi];
+        }
         KeMemoryBarrier();
         umState[2] = 0U;
     }
@@ -1031,33 +1110,47 @@ static VOID GclSyncFromUmState(_Inout_ GCL_HW_CTX *Hw)
         volatile u32 *umState = (volatile u32 *)(Hw->KernelSemBuf.Cpu + 0x100);
         if (umState[4] & 2U) Hw->DataDirty = TRUE;
         if (umState[2] == 1U) {
-            u32 umTag = umState[0];
-            u32 umPend = umState[8];
+            u32 snap[32];
+            GCL_RS_UM_STATE_SYNC sync;
+            ULONG wi;
             KeMemoryBarrier();
-            if ((INT32)(umTag - Hw->NextTag) > 0) Hw->NextTag = umTag;
-            Hw->Put = umState[1] & 511U;
-            Hw->NextBank = umState[5] & 1U;
-            Hw->BankTag[0] = umState[6];
-            Hw->BankTag[1] = umState[7];
-            if (umState[4] & 2U) Hw->DataDirty = TRUE;
-            if (umState[18] && (!Hw->Ce2SyncedOnGrTag || (INT32)(umState[18] - Hw->Ce2SyncedOnGrTag) > 0)) {
-                Hw->Ce2SyncedOnGrTag = umState[18];
+            for (wi = 0U; wi < 32U; wi++) {
+                snap[wi] = umState[wi];
             }
-            if (umPend && (!Hw->PendingTag || (INT32)(umPend - Hw->PendingTag) > 0)) {
-                Hw->PendingTag = umPend;
+            snap[2] = 1U;
+            RtlZeroMemory(&sync, sizeof(sync));
+            sync.next_tag = Hw->NextTag;
+            sync.put = Hw->Put;
+            sync.next_bank = Hw->NextBank;
+            sync.bank_tag_0 = Hw->BankTag[0];
+            sync.bank_tag_1 = Hw->BankTag[1];
+            sync.pending_tag = Hw->PendingTag;
+            sync.ce2_synced_on_gr_tag = Hw->Ce2SyncedOnGrTag;
+            sync.data_dirty = Hw->DataDirty ? 1U : 0U;
+            if (gcl_rs_um_state_reconcile(snap, &sync)) {
+                Hw->NextTag = sync.next_tag;
+                Hw->Put = sync.put;
+                Hw->NextBank = sync.next_bank;
+                Hw->BankTag[0] = sync.bank_tag_0;
+                Hw->BankTag[1] = sync.bank_tag_1;
+                Hw->PendingTag = sync.pending_tag;
+                Hw->Ce2SyncedOnGrTag = sync.ce2_synced_on_gr_tag;
+                if (sync.data_dirty) Hw->DataDirty = TRUE;
+                if (sync.channel_state_valid) {
+                    Hw->ChannelStateInit = TRUE;
+                    Hw->ChannelStateLmemVa = Hw->LocalMemVa;
+                    Hw->ChannelStateLmemTpc = Hw->LocalMemPerTpc;
+                    Hw->ChannelStateTexGen = Hw->TexPoolGen;
+                }
+                Hw->LastReleaseWfi = sync.last_release_wfi ? TRUE : FALSE;
+                if (sync.invalidate_caches) {
+                    Hw->Qmd0Init = FALSE;
+                    Hw->PushInit = FALSE;
+                    Hw->LastGraphHandle = 0U;
+                }
+                KeMemoryBarrier();
+                umState[2] = 0U;
             }
-            if (umState[30] == 1U) {
-                Hw->ChannelStateInit = TRUE;
-                Hw->ChannelStateLmemVa = Hw->LocalMemVa;
-                Hw->ChannelStateLmemTpc = Hw->LocalMemPerTpc;
-                Hw->ChannelStateTexGen = Hw->TexPoolGen;
-            }
-            Hw->LastReleaseWfi = (umState[31] == 1U) ? TRUE : FALSE;
-            Hw->Qmd0Init = FALSE;
-            Hw->PushInit = FALSE;
-            Hw->LastGraphHandle = 0U;
-            KeMemoryBarrier();
-            umState[2] = 0U;
         }
     }
 }
@@ -2495,15 +2588,7 @@ static NTSTATUS GclHwMapPagesInternal(
             PagePas ? GclMakePteSys(PagePas[i]) : GclMakePteVid(VidBasePa + (ULONGLONG)i * GCL_PG);
     }
     Hw->TotalMappedPages += PageCount;
-    Hw->LastWindow = 0xFFFFFFFFU;
     Hw->DataDirty = TRUE;
-    Hw->TlbDirty = TRUE;
-    GclPublishUmState(Hw);
-    {
-        LARGE_INTEGER fq;
-        KeQueryPerformanceCounter(&fq);
-        Hw->QpcFreq = fq.QuadPart ? fq.QuadPart : 10000000LL;
-    }
     KeMemoryBarrier();
     GclTlbInvalidate(Hw);
     Hw->TlbDirty = FALSE;
@@ -2660,15 +2745,7 @@ static NTSTATUS GclHwMapBigContig(
             i++;
         }
     }
-    Hw->LastWindow = 0xFFFFFFFFU;
     Hw->DataDirty = TRUE;
-    Hw->TlbDirty = TRUE;
-    GclPublishUmState(Hw);
-    {
-        LARGE_INTEGER fq;
-        KeQueryPerformanceCounter(&fq);
-        Hw->QpcFreq = fq.QuadPart ? fq.QuadPart : 10000000LL;
-    }
     KeMemoryBarrier();
     GclTlbInvalidate(Hw);
     Hw->TlbDirty = FALSE;
@@ -3183,15 +3260,7 @@ NTSTATUS GclHwMapBigSys(
             }
         }
     }
-    Hw->LastWindow = 0xFFFFFFFFU;
     Hw->DataDirty = TRUE;
-    Hw->TlbDirty = TRUE;
-    GclPublishUmState(Hw);
-    {
-        LARGE_INTEGER fq;
-        KeQueryPerformanceCounter(&fq);
-        Hw->QpcFreq = fq.QuadPart ? fq.QuadPart : 10000000LL;
-    }
     KeMemoryBarrier();
     GclTlbInvalidate(Hw);
     Hw->TlbDirty = FALSE;
@@ -3271,15 +3340,7 @@ static NTSTATUS GclHwUnmapBigVramEx(
             i++;
         }
     }
-    Hw->LastWindow = 0xFFFFFFFFU;
     Hw->DataDirty = TRUE;
-    Hw->TlbDirty = TRUE;
-    GclPublishUmState(Hw);
-    {
-        LARGE_INTEGER fq;
-        KeQueryPerformanceCounter(&fq);
-        Hw->QpcFreq = fq.QuadPart ? fq.QuadPart : 10000000LL;
-    }
     KeMemoryBarrier();
     GclTlbInvalidate(Hw);
     Hw->TlbDirty = FALSE;
@@ -4311,15 +4372,7 @@ NTSTATUS GclHwUnmapPages(
         }
     }
     if (Hw->TotalMappedPages >= PageCount) Hw->TotalMappedPages -= PageCount;
-    Hw->LastWindow = 0xFFFFFFFFU;
     Hw->DataDirty = TRUE;
-    Hw->TlbDirty = TRUE;
-    GclPublishUmState(Hw);
-    {
-        LARGE_INTEGER fq;
-        KeQueryPerformanceCounter(&fq);
-        Hw->QpcFreq = fq.QuadPart ? fq.QuadPart : 10000000LL;
-    }
     KeMemoryBarrier();
     GclTlbInvalidate(Hw);
     Hw->TlbDirty = FALSE;

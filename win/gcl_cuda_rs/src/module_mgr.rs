@@ -195,6 +195,20 @@ pub struct GclFuncInfo {
     pub slot_idx: u32,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GclFuncLaunchPrep {
+    pub info: GclFuncInfo,
+    pub dev_const: GclModDevConst,
+    pub code_va_dev: u64,
+    pub cb2_va_dev: u64,
+    pub name_ptr: u64,
+    pub prog_id_dev: u32,
+    pub has_mod_cubin: i32,
+    pub needs_cb34: i32,
+    pub resolved_dev: i32,
+}
+
 const _: () = {
     assert!(size_of::<GclModInfo>() == 152);
     assert!(align_of::<GclModInfo>() == 8);
@@ -204,6 +218,8 @@ const _: () = {
     assert!(size_of::<GclModUnloadItem>() == 16);
     assert!(size_of::<GclFuncSpec>() == 80);
     assert!(size_of::<GclFuncInfo>() == 120);
+    assert!(size_of::<GclFuncLaunchPrep>() == 216);
+    assert!(align_of::<GclFuncLaunchPrep>() == 8);
 };
 
 #[derive(Copy, Clone)]
@@ -754,6 +770,67 @@ impl ModuleManager {
         Ok((f.prog_id_dev[d], f.code_va_dev[d], f.cb2_va_dev[d]))
     }
 
+    /// Combined single-lock launch preparation: fetches `GclFuncInfo`, per-device loaded
+    /// program/VA state, module per-device `cb3`/`cb4` metadata, and optional kernel params.
+    pub fn func_launch_prep(
+        &self,
+        func_h: u64,
+        dev: i32,
+        out_params: Option<&mut [GclKernelParam]>,
+    ) -> Result<GclFuncLaunchPrep, i32> {
+        let Some((idx, f)) = self.func_ref(func_h) else {
+            return Err(CUDA_ERROR_INVALID_HANDLE);
+        };
+        let rdev = if dev >= 0 && (dev as usize) < MAX_DEVS {
+            dev
+        } else if f.dev >= 0 && (f.dev as usize) < MAX_DEVS {
+            f.dev
+        } else {
+            0
+        };
+        let d = rdev as usize;
+        let mut dev_const = GclModDevConst::default();
+        let mut has_mod_cubin = 0i32;
+        let mut needs_cb34 = 0i32;
+        if f.mod_handle != 0 {
+            if let Some((_, m)) = self.mod_ref(f.mod_handle) {
+                dev_const = GclModDevConst {
+                    cb3_ptr: m.cb3_ptr[d],
+                    cb3_sz: m.cb3_sz[d],
+                    cb3_va: m.cb3_va[d],
+                    cb4_ptr: m.cb4_ptr[d],
+                    cb4_sz: m.cb4_sz[d],
+                    cb4_va: m.cb4_va[d],
+                    cb3_checked: m.cb3_checked[d] as i32,
+                    cb4_checked: m.cb4_checked[d] as i32,
+                };
+                if m.cubin_ptr != 0 {
+                    has_mod_cubin = 1;
+                    if m.cb3_checked[d] == 0 || m.cb4_checked[d] == 0 {
+                        needs_cb34 = 1;
+                    }
+                }
+            }
+        }
+        if let Some(dst) = out_params {
+            let n = (f.nparams as usize).min(dst.len());
+            if n > 0 {
+                dst[..n].copy_from_slice(&f.kp[..n]);
+            }
+        }
+        Ok(GclFuncLaunchPrep {
+            info: f.to_info(idx),
+            dev_const,
+            code_va_dev: f.code_va_dev[d],
+            cb2_va_dev: f.cb2_va_dev[d],
+            name_ptr: 0,
+            prog_id_dev: f.prog_id_dev[d],
+            has_mod_cubin,
+            needs_cb34,
+            resolved_dev: rdev,
+        })
+    }
+
     pub fn set_func_loaded_dev(
         &mut self,
         func_h: u64,
@@ -1109,5 +1186,82 @@ mod tests {
         assert_eq!(mgr.create_mod(), Err(CUDA_ERROR_OUT_OF_MEMORY));
         assert!(mgr.unload_mod(mods[0]).is_ok());
         assert!(mgr.create_mod().is_ok());
+    }
+
+    #[test]
+    fn func_launch_prep_fetches_all_state_and_handles_dev_fallback() {
+        let mut mgr = alloc_mgr();
+        assert_eq!(mgr.func_launch_prep(0, 0, None), Err(CUDA_ERROR_INVALID_HANDLE));
+
+        let mh = mgr.create_mod().unwrap();
+        assert_eq!(mgr.set_cubin(mh, 0x1000, 4096, 1), CUDA_SUCCESS);
+
+        let spec = GclFuncSpec {
+            mod_handle: mh,
+            text_ptr: 0x7000,
+            text_sz: 512,
+            c2_ptr: 0x8000,
+            c2_sz: 128,
+            dev: 1,
+            text_owned: 0,
+            regs: 48,
+            shmem: 256,
+            lmem: 64,
+            param_bytes: 24,
+            param_cbank_off: 0x160,
+            barriers: 2,
+            nparams: 3,
+            _pad: 0,
+        };
+        let kps = [
+            GclKernelParam { ord: 0, off: 0, sz: 8 },
+            GclKernelParam { ord: 1, off: 8, sz: 8 },
+            GclKernelParam { ord: 2, off: 16, sz: 8 },
+        ];
+        let finfo = mgr.create_func(&spec, b"fused_gemm", &kps).unwrap();
+
+        // Before cb3/cb4 checked or loaded on dev 1: needs_cb34 == 1, prog_id_dev == 0.
+        let mut out_kp = [GclKernelParam { ord: 0, off: 0, sz: 0 }; 4];
+        let p0 = mgr.func_launch_prep(finfo.handle, -1, Some(&mut out_kp)).unwrap();
+        assert_eq!(p0.resolved_dev, 1);
+        assert_eq!(p0.info.handle, finfo.handle);
+        assert_eq!(p0.info.regs, 48);
+        assert_eq!(p0.has_mod_cubin, 1);
+        assert_eq!(p0.needs_cb34, 1);
+        assert_eq!(p0.prog_id_dev, 0);
+        assert_eq!(&out_kp[..3], &kps);
+
+        // Populate dev 1 consts & loaded state.
+        let dc1 = GclModDevConst {
+            cb3_ptr: 0x3000,
+            cb3_sz: 64,
+            cb3_va: 0xA000_0000,
+            cb4_ptr: 0x4000,
+            cb4_sz: 128,
+            cb4_va: 0xB000_0000,
+            cb3_checked: 1,
+            cb4_checked: 1,
+        };
+        assert_eq!(mgr.set_dev_const(mh, 1, &dc1), CUDA_SUCCESS);
+        assert_eq!(mgr.set_func_loaded_dev(finfo.handle, 1, 99, 0xC000_0000, 0xC000_2000), CUDA_SUCCESS);
+
+        let p1 = mgr.func_launch_prep(finfo.handle, 1, None).unwrap();
+        assert_eq!(p1.resolved_dev, 1);
+        assert_eq!(p1.needs_cb34, 0);
+        assert_eq!(p1.prog_id_dev, 99);
+        assert_eq!(p1.code_va_dev, 0xC000_0000);
+        assert_eq!(p1.cb2_va_dev, 0xC000_2000);
+        assert_eq!(p1.dev_const, dc1);
+
+        // Dev 0 remains unloaded and unchecked.
+        let p_dev0 = mgr.func_launch_prep(finfo.handle, 0, None).unwrap();
+        assert_eq!(p_dev0.resolved_dev, 0);
+        assert_eq!(p_dev0.needs_cb34, 1);
+        assert_eq!(p_dev0.prog_id_dev, 0);
+        assert_eq!(p_dev0.dev_const.cb3_va, 0);
+
+        // Unloading invalidates the function handle.
+        assert!(mgr.unload_mod(mh).is_ok());
+        assert_eq!(mgr.func_launch_prep(finfo.handle, 1, None), Err(CUDA_ERROR_INVALID_HANDLE));
     }
 }

@@ -2256,8 +2256,8 @@ pub extern "C" fn gcl_cuda_rs_tex_build_tic_tsc(
 // --- M4: Stream, Module, and VMM Managers ---
 
 use crate::module_mgr::{
-    CU_MODULE_LAZY_LOADING, GclFuncInfo, GclFuncSpec, GclModDevConst, GclModFreePlan, GclModInfo,
-    GclModUnloadItem, MAX_FUNC_NAME, MAX_FUNCS, ModuleManager,
+    CU_MODULE_LAZY_LOADING, GclFuncInfo, GclFuncLaunchPrep, GclFuncSpec, GclModDevConst,
+    GclModFreePlan, GclModInfo, GclModUnloadItem, MAX_FUNC_NAME, MAX_FUNCS, ModuleManager,
 };
 use crate::spinlock::SpinLock;
 use crate::stream_mgr::{GclStreamInfo, StreamManager};
@@ -2854,6 +2854,40 @@ pub extern "C" fn gcl_cuda_rs_mod_func_set_loaded_dev(
 ) -> i32 {
     let mut mgr = G_MOD_MGR.lock();
     mgr.set_func_loaded_dev(hfunc, dev, prog_id, code_va, cb2_va)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_func_launch_prep(
+    hfunc: u64,
+    dev: i32,
+    out_prep: *mut GclFuncLaunchPrep,
+    out_params: *mut GclKernelParam,
+    params_cap: u32,
+) -> i32 {
+    if out_prep.is_null() || !out_prep.is_aligned() {
+        return crate::module_mgr::CUDA_ERROR_INVALID_VALUE;
+    }
+    let dst_params = if out_params.is_null() || params_cap == 0 {
+        None
+    } else {
+        let Some(s) = (unsafe { slice_from_raw_mut(out_params, params_cap as usize) }) else {
+            return crate::module_mgr::CUDA_ERROR_INVALID_VALUE;
+        };
+        Some(s)
+    };
+    let mgr = G_MOD_MGR.lock();
+    match mgr.func_launch_prep(hfunc, dev, dst_params) {
+        Ok(mut prep) => {
+            let sidx = prep.info.slot_idx as usize;
+            if sidx < MAX_FUNCS {
+                prep.name_ptr =
+                    unsafe { (*core::ptr::addr_of!(G_FUNC_NAMES))[sidx].as_ptr() as u64 };
+            }
+            unsafe { out_prep.write(prep) };
+            crate::module_mgr::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -3557,10 +3591,30 @@ mod tests {
         let mut fn_name: *const u8 = ptr::null();
         assert_eq!(gcl_cuda_rs_mod_func_get_name(finfo.handle, &mut fn_name), 0);
         assert!(!fn_name.is_null());
+        assert_eq!(gcl_cuda_rs_mod_set_cubin(mh, 0x1000, 256, 1), 0);
+        let dc0 = GclModDevConst {
+            cb3_va: 0x5500_0000,
+            cb3_sz: 32,
+            cb3_checked: 1,
+            cb4_checked: 1,
+            ..Default::default()
+        };
+        assert_eq!(gcl_cuda_rs_mod_set_dev_const(mh, 0, &dc0), 0);
+        assert_eq!(gcl_cuda_rs_mod_func_set_loaded_dev(finfo.handle, 0, 42, 0x6600_0000, 0x6600_1000), 0);
+        assert_eq!(gcl_cuda_rs_mod_func_launch_prep(finfo.handle, 0, ptr::null_mut(), ptr::null_mut(), 0), 1);
+        let mut lprep = GclFuncLaunchPrep::default();
+        assert_eq!(gcl_cuda_rs_mod_func_launch_prep(finfo.handle, 0, &mut lprep, ptr::null_mut(), 0), 0);
+        assert_eq!(lprep.prog_id_dev, 42);
+        assert_eq!(lprep.code_va_dev, 0x6600_0000);
+        assert_eq!(lprep.cb2_va_dev, 0x6600_1000);
+        assert_eq!(lprep.dev_const.cb3_va, 0x5500_0000);
+        assert_eq!(lprep.needs_cb34, 0);
+        assert_eq!(lprep.name_ptr, fn_name as u64);
         let mut plan = GclModFreePlan::zeroed();
         assert_eq!(gcl_cuda_rs_mod_unload(mh, &mut plan), 0);
         assert_eq!(gcl_cuda_rs_mod_unload(mh, &mut plan), 400);
         assert_eq!(gcl_cuda_rs_mod_func_get_name(finfo.handle, &mut fn_name), 400);
+        assert_eq!(gcl_cuda_rs_mod_func_launch_prep(finfo.handle, 0, &mut lprep, ptr::null_mut(), 0), 400);
 
         // VMM FFI null guards & lifecycle
         G_VMM_MGR.lock().clear();

@@ -67,6 +67,10 @@ mod mmu_pte;
 mod span_alloc;
 #[cfg(any(test, gcl_hardware))]
 mod bar1_window;
+#[cfg(any(test, gcl_hardware))]
+mod gpu_topo;
+#[cfg(any(test, gcl_hardware))]
+mod um_state;
 
 const VGA: u32 = 0x0300;
 const COMPUTE_3D: u32 = 0x0302;

@@ -652,6 +652,75 @@ impl VirtualXeBackend {
         Ok(())
     }
 
+    /// Executes a peer-to-peer copy from `src_dev`'s PPGTT VA to `dst_dev`'s PPGTT VA over the
+    /// BCS copy engine, validating peer access and returning the negotiated Level Zero P2P flags
+    /// (including `ZE_DEVICE_P2P_PROPERTY_FLAG_XELINK` on Xe3P D270 / Xe-HPC links).
+    pub fn p2p_copy_between_devices(
+        &mut self,
+        dst_dev: usize,
+        dst_va: u64,
+        src_dev: usize,
+        src_va: u64,
+        size: u64,
+    ) -> Result<u32, ZeResult> {
+        if src_dev >= self.devices.len() || dst_dev >= self.devices.len() {
+            return Err(ZeResult::ErrorInvalidArgument);
+        }
+        if !self.can_access_peer(src_dev, dst_dev) {
+            return Err(ZeResult::ErrorUnsupportedFeature);
+        }
+        let p2p_flags = self.p2p_properties(src_dev, dst_dev);
+        if (p2p_flags & ZE_DEVICE_P2P_PROPERTY_FLAG_ACCESS) == 0 {
+            return Err(ZeResult::ErrorUnsupportedFeature);
+        }
+        if size == 0 {
+            return Ok(p2p_flags);
+        }
+        if src_va.checked_add(size).is_none() || dst_va.checked_add(size).is_none() {
+            return Err(ZeResult::ErrorInvalidSize);
+        }
+        // Validate every page in both source and destination device PPGTTs before submitting BCS.
+        let mut off = 0u64;
+        while off < size {
+            let (_, s_rem) = self.devices[src_dev]
+                .ppgtt
+                .translate_span(src_va + off, false)?;
+            let (_, d_rem) = self.devices[dst_dev]
+                .ppgtt
+                .translate_span(dst_va + off, true)?;
+            off += (size - off).min(s_rem).min(d_rem).max(1);
+        }
+        let cmd = RecordedCommand::MemoryCopy {
+            dst: dst_va,
+            src: src_va,
+            size,
+            signal_event: None,
+            wait_events: Vec::new(),
+        };
+        let _ = self.submit_commands(dst_dev, 1, &[cmd])?;
+        Ok(p2p_flags)
+    }
+
+    /// Replays a recorded command list `iterations` times on `device_idx` / `queue_ordinal`,
+    /// returning the per-iteration completion tokens.
+    pub fn replay_command_list(
+        &mut self,
+        device_idx: usize,
+        queue_ordinal: u32,
+        commands: &[RecordedCommand],
+        iterations: u32,
+    ) -> Result<Vec<u64>, ZeResult> {
+        if device_idx >= self.devices.len() || iterations == 0 {
+            return Err(ZeResult::ErrorInvalidArgument);
+        }
+        let mut tokens = Vec::with_capacity(iterations as usize);
+        for _ in 0..iterations {
+            let tok = self.submit_commands(device_idx, queue_ordinal, commands)?;
+            tokens.push(tok);
+        }
+        Ok(tokens)
+    }
+
     fn translate_any(
         &mut self,
         device_idx: usize,
@@ -2369,5 +2438,132 @@ kernels:
         rt.ze_command_list_destroy(cl).unwrap();
         rt.ze_command_queue_destroy(q).unwrap();
         rt.ze_context_destroy(ctx).unwrap();
+    }
+
+    #[test]
+    fn test_virtual_2gpu_d270_xelink_p2p_and_command_list_replay() {
+        let mut backend = VirtualXeBackend::with_devices(vec![
+            XeDeviceDescriptor::intel_d270_160gib(0),
+            XeDeviceDescriptor::intel_xe3p_server_288gib(1),
+        ]);
+        assert_eq!(backend.device_va_bits(0), Some(XE_VA_BITS_57));
+        assert_eq!(backend.device_va_bits(1), Some(XE_VA_BITS_57));
+
+        let len_words = 4096usize; // 16 KiB across 4 x 4 KiB pages
+        let len_bytes = (len_words * 4) as u64;
+        let gpu0_src = backend.alloc_device(0, len_bytes, PAGE_4K).unwrap();
+        let gpu0_rt = backend.alloc_device(0, len_bytes, PAGE_4K).unwrap();
+        let gpu1_dst = backend.alloc_device(1, len_bytes, PAGE_4K).unwrap();
+        let gpu1_scratch = backend.alloc_device(1, len_bytes, PAGE_4K).unwrap();
+
+        // Write deterministic multi-page pattern on GPU 0 (160 GiB D270)
+        let mut host_in = vec![0u8; len_bytes as usize];
+        for i in 0..len_words {
+            let v = (i as u32).wrapping_mul(0x9E37_79B9) ^ 0xA5A5_5A5A;
+            host_in[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        backend.write_va(0, gpu0_src, &host_in).unwrap();
+
+        // P2P copy GPU 0 -> GPU 1 (288 GiB Xe3P Server) over Xe-Link
+        let flags = backend
+            .p2p_copy_between_devices(1, gpu1_dst, 0, gpu0_src, len_bytes)
+            .unwrap();
+        assert_ne!(flags & ZE_DEVICE_P2P_PROPERTY_FLAG_XELINK, 0);
+        assert_ne!(flags & ZE_DEVICE_P2P_PROPERTY_FLAG_ACCESS, 0);
+        assert_ne!(flags & ZE_DEVICE_P2P_PROPERTY_FLAG_ATOMICS, 0);
+
+        let mut got_gpu1 = vec![0u8; len_bytes as usize];
+        backend.read_va(1, gpu1_dst, &mut got_gpu1).unwrap();
+        assert_eq!(got_gpu1, host_in, "GPU0->GPU1 Xe-Link P2P mismatch");
+
+        // Round-trip P2P copy GPU 1 -> GPU 0
+        backend
+            .p2p_copy_between_devices(0, gpu0_rt, 1, gpu1_dst, len_bytes)
+            .unwrap();
+        let mut got_gpu0 = vec![0u8; len_bytes as usize];
+        backend.read_va(0, gpu0_rt, &mut got_gpu0).unwrap();
+        assert_eq!(got_gpu0, host_in, "GPU1->GPU0 Xe-Link P2P round-trip mismatch");
+
+        // Multi-command replay on GPU 1:
+        // 1) Fill scratch with 0x55
+        // 2) Launch gcl_step (2 LCG steps per iteration) in-place on gpu1_dst
+        // 3) P2P copy updated gpu1_dst back to gpu0_rt
+        let mut payload = [0u8; 16];
+        payload[0..8].copy_from_slice(&gpu1_dst.to_le_bytes());
+        payload[8..12].copy_from_slice(&(len_words as u32).to_le_bytes());
+        payload[12..16].copy_from_slice(&2u32.to_le_bytes());
+
+        let cmd_list = vec![
+            RecordedCommand::MemoryFill {
+                dst: gpu1_scratch,
+                pattern: vec![0x55],
+                size: 4096,
+                signal_event: None,
+                wait_events: Vec::new(),
+            },
+            RecordedCommand::LaunchKernel {
+                kernel_name: "gcl_step".to_string(),
+                group_size: [64, 1, 1],
+                group_count: ZeGroupCount { group_count_x: (len_words as u32) / 64, group_count_y: 1, group_count_z: 1 },
+                simd_size: 16,
+                grf_count: 128,
+                slm_size: 0,
+                payload: payload.to_vec(),
+                signal_event: None,
+                wait_events: Vec::new(),
+            },
+            RecordedCommand::MemoryCopy {
+                dst: gpu0_rt,
+                src: gpu1_dst,
+                size: len_bytes,
+                signal_event: None,
+                wait_events: Vec::new(),
+            },
+        ];
+
+        let batches_before = backend.stats().batches_executed;
+        let walkers_before = backend.stats().ccs_walkers_executed;
+        let copies_before = backend.stats().bcs_copies_executed;
+
+        let tokens = backend.replay_command_list(1, 0, &cmd_list, 3).unwrap();
+        assert_eq!(tokens.len(), 3);
+        assert!(tokens[0] < tokens[1] && tokens[1] < tokens[2]);
+        assert_eq!(backend.stats().batches_executed - batches_before, 3);
+        assert_eq!(backend.stats().ccs_walkers_executed - walkers_before, 3);
+        assert_eq!(backend.stats().bcs_copies_executed - copies_before, 3);
+
+        // Compute bit-exact reference after 3 iterations * 2 steps = 6 LCG steps
+        let mut expected = host_in.clone();
+        for i in 0..len_words {
+            let mut x = u32::from_le_bytes(expected[i * 4..i * 4 + 4].try_into().unwrap());
+            for _ in 0..6 {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223) ^ (i as u32);
+            }
+            expected[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes());
+        }
+
+        let mut got_after_replay = vec![0u8; len_bytes as usize];
+        backend.read_va(0, gpu0_rt, &mut got_after_replay).unwrap();
+        assert_eq!(
+            got_after_replay, expected,
+            "Multi-command replay + P2P copy output mismatch on GPU 0"
+        );
+
+        let mut got_scratch = vec![0u8; 4096];
+        backend.read_va(1, gpu1_scratch, &mut got_scratch).unwrap();
+        assert!(got_scratch.iter().all(|&b| b == 0x55));
+
+        // Error checks: invalid device, unmapped VA, zero iterations
+        assert_eq!(
+            backend.p2p_copy_between_devices(9, gpu1_dst, 0, gpu0_src, 64),
+            Err(ZeResult::ErrorInvalidArgument)
+        );
+        assert!(backend
+            .p2p_copy_between_devices(1, 0xDEAD_BEEF_0000, 0, gpu0_src, 64)
+            .is_err());
+        assert_eq!(
+            backend.replay_command_list(1, 0, &cmd_list, 0),
+            Err(ZeResult::ErrorInvalidArgument)
+        );
     }
 }

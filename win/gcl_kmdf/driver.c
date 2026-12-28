@@ -53,6 +53,13 @@ typedef struct _GCL6_UVA_PIN {
     ULONG MdlCount;
     PMDL Mdls[GCL6_MAX_UVA_MDLS];
 } GCL6_UVA_PIN;
+C_ASSERT(sizeof(GCL6_UVA_PIN) == 2088);
+C_ASSERT(FIELD_OFFSET(GCL6_UVA_PIN, Used) == 0);
+C_ASSERT(FIELD_OFFSET(GCL6_UVA_PIN, Owner) == 8);
+C_ASSERT(FIELD_OFFSET(GCL6_UVA_PIN, GpuVaBase) == 16);
+C_ASSERT(FIELD_OFFSET(GCL6_UVA_PIN, PageCount) == 24);
+C_ASSERT(FIELD_OFFSET(GCL6_UVA_PIN, MdlCount) == 32);
+C_ASSERT(FIELD_OFFSET(GCL6_UVA_PIN, Mdls) == 40);
 #define GCL6_PROG_CODE_OFF GCL_CODE_MAX_BYTES
 #define GCL6_PROG_ALLOC_BYTES (GCL_CODE_MAX_BYTES + GCL_CB2_MAX_BYTES)
 #define GCL6_VRAM_POOL_VA 0x8080000000ULL
@@ -80,6 +87,31 @@ typedef struct _GCL6_BUF {
     ULONGLONG VramPa;
     ULONG VramPages;
 } GCL6_BUF;
+C_ASSERT(sizeof(GCL6_BUF) == 88);
+C_ASSERT(FIELD_OFFSET(GCL6_BUF, Used) == 0);
+C_ASSERT(FIELD_OFFSET(GCL6_BUF, IsVram) == 1);
+C_ASSERT(FIELD_OFFSET(GCL6_BUF, Owner) == 8);
+C_ASSERT(FIELD_OFFSET(GCL6_BUF, Va) == 16);
+C_ASSERT(FIELD_OFFSET(GCL6_BUF, Off) == 24);
+C_ASSERT(FIELD_OFFSET(GCL6_BUF, Len) == 32);
+C_ASSERT(FIELD_OFFSET(GCL6_BUF, Chunks) == 40);
+C_ASSERT(FIELD_OFFSET(GCL6_BUF, ChunkCpu) == 48);
+C_ASSERT(FIELD_OFFSET(GCL6_BUF, ChunkCount) == 56);
+C_ASSERT(FIELD_OFFSET(GCL6_BUF, MappedInGpu) == 60);
+C_ASSERT(FIELD_OFFSET(GCL6_BUF, IsGpuVram) == 61);
+C_ASSERT(FIELD_OFFSET(GCL6_BUF, IsVmm) == 62);
+C_ASSERT(FIELD_OFFSET(GCL6_BUF, IsPeerBar1) == 63);
+C_ASSERT(FIELD_OFFSET(GCL6_BUF, IsIpcImport) == 64);
+C_ASSERT(FIELD_OFFSET(GCL6_BUF, IpcSlot) == 68);
+C_ASSERT(FIELD_OFFSET(GCL6_BUF, VramPa) == 72);
+C_ASSERT(FIELD_OFFSET(GCL6_BUF, VramPages) == 80);
+
+#define GCL_RS_BUF_NOT_FOUND 0xFFFFFFFFU
+extern UINT32 gcl_rs_buf_find_slot_by_handle(const GCL6_BUF *bufs, UINT32 max_bufs, ULONGLONG handle_1based);
+extern UINT32 gcl_rs_buf_find_free_slot(const GCL6_BUF *bufs, UINT32 max_bufs);
+extern UINT32 gcl_rs_buf_find_by_va_range(const GCL6_BUF *bufs, UINT32 max_bufs, ULONGLONG va, ULONGLONG len);
+extern UINT32 gcl_rs_uva_pin_find_by_va(const GCL6_UVA_PIN *pins, UINT32 max_pins, ULONGLONG va);
+extern UINT32 gcl_rs_uva_pin_find_free_slot(const GCL6_UVA_PIN *pins, UINT32 max_pins);
 
 #define GCL6_MAX_IPC 128
 typedef struct _GCL6_IPC_ENTRY {
@@ -900,9 +932,106 @@ NTSTATUS Gcl6EvtDeviceAdd(_In_ WDFDRIVER Driver, _Inout_ PWDFDEVICE_INIT DeviceI
     return WdfIoQueueCreate(dev, &qcfg, WDF_NO_OBJECT_ATTRIBUTES, WDF_NO_HANDLE);
 }
 
+static VOID Gcl6FillReadBoot0Reply(_In_ GCL6_DEV_EXT *ext, _Inout_updates_(8) ULONGLONG rep[8])
+{
+    UINT32 boot0 = ext->Bar0 ? READ_REGISTER_ULONG((volatile ULONG *)ext->Bar0) : 0U;
+    GCL_RS_GPU_TOPO_INPUT topoIn;
+    GCL_RS_GPU_TOPO topoOut;
+    RtlZeroMemory(&topoIn, sizeof(topoIn));
+    RtlZeroMemory(&topoOut, sizeof(topoOut));
+    topoIn.boot0 = boot0;
+    topoIn.bar0_len = (ULONGLONG)ext->Bar0Len;
+    if (ext->Bar0 && ext->Bar0Len >= 0x100000U) {
+        UINT32 fuseBase = gcl_rs_gpu_topo_fuse_base(boot0, (ULONGLONG)ext->Bar0Len);
+        UINT32 numGpcs, g;
+        topoIn.num_gpcs_reg = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ext->Bar0 + 0x022430U));
+        topoIn.tpc_per_gpc_reg = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ext->Bar0 + 0x022434U));
+        topoIn.num_fbps_reg = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ext->Bar0 + 0x022438U));
+        topoIn.ltc_per_fbp_reg = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ext->Bar0 + 0x022450U));
+        topoIn.gpc_disable_mask = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ext->Bar0 + fuseBase + 0x1cU));
+        topoIn.fbp_disable_mask = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ext->Bar0 + fuseBase + 0x14U));
+        numGpcs = topoIn.num_gpcs_reg & 0x1FU;
+        if (numGpcs > 0U && numGpcs <= 16U) {
+            for (g = 0; g < numGpcs; g++) {
+                if (topoIn.gpc_disable_mask & (1U << g)) continue;
+                topoIn.tpc_disable_masks[g] = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ext->Bar0 + fuseBase + 0x38U + g * 4U));
+            }
+        }
+        gcl_rs_decode_gpu_topo(&topoIn, &topoOut);
+    }
+    rep[2] = (ULONGLONG)boot0;
+    rep[3] = (ULONGLONG)ext->Hw.BoardId;
+    rep[4] = (ULONGLONG)topoOut.sm_count;
+    rep[5] = topoOut.l2_bytes;
+    rep[6] = (ULONGLONG)topoOut.bus_bits;
+    rep[7] = topoOut.packed_counts;
+}
+
+static VOID Gcl6FillMemInfoReply(_Inout_ GCL6_DEV_EXT *ext, _Inout_updates_(8) ULONGLONG rep[8])
+{
+    ULONGLONG totalVram = ext->Hw.VramBytes ? ext->Hw.VramBytes : ext->VramBytes;
+    rep[2] = totalVram;
+    if (ext->Hw.VramReady) {
+        /* GclHwQueryFreeVram acquires SubmitLock (FAST_MUTEX); caller must be at <= APC_LEVEL with no spinlock held. */
+        rep[3] = GclHwQueryFreeVram(&ext->Hw);
+    } else {
+        ULONGLONG poolOff;
+        WdfSpinLockAcquire(ext->HwLock);
+        poolOff = ext->VramPoolOff;
+        WdfSpinLockRelease(ext->HwLock);
+        rep[3] = (totalVram > poolOff) ? (totalVram - poolOff) : 0ULL;
+    }
+}
+
 NTSTATUS Gcl6WdmIoctlPreprocess(_In_ WDFDEVICE Device, _Inout_ PIRP Irp)
 {
     PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+    if (sp->Parameters.DeviceIoControl.IoControlCode == IOCTL_GCL6_REQ &&
+        sp->Parameters.DeviceIoControl.InputBufferLength >= sizeof(GCL6_REQ_PKT) &&
+        Irp->RequestorMode == UserMode &&
+        KeGetCurrentIrql() == PASSIVE_LEVEL &&
+        Irp->AssociatedIrp.SystemBuffer != NULL) {
+        GCL6_DEV_EXT *ext = Gcl6GetDevExt(Device);
+        GCL6_REQ_PKT *req = (GCL6_REQ_PKT *)Irp->AssociatedIrp.SystemBuffer;
+        if (ext->Hw.HwReady && req->hdr_bytes >= 64U && req->rep_bytes >= 64U && req->hdr_ptr && req->rep_ptr) {
+            ULONGLONG hdr[8] = {0};
+            BOOLEAN hdrOk = FALSE;
+            __try {
+                ProbeForRead((PVOID)(ULONG_PTR)req->hdr_ptr, 64, 1);
+                RtlCopyMemory(hdr, (PVOID)(ULONG_PTR)req->hdr_ptr, 64);
+                hdrOk = TRUE;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                hdrOk = FALSE;
+            }
+            if (hdrOk && hdr[0] == GCL6_MAGIC &&
+                (hdr[1] == GCL6_OP_READ_BOOT0 || hdr[1] == GCL6_OP_MEM_INFO) &&
+                InterlockedCompareExchange(&ext->FastActive, 1, 0) == 0) {
+                if (ext->Hw.HwReady) {
+                    ULONGLONG rep[8] = {0};
+                    NTSTATUS status = STATUS_SUCCESS;
+                    rep[0] = 1ULL;
+                    rep[1] = hdr[1];
+                    if (hdr[1] == GCL6_OP_READ_BOOT0) {
+                        Gcl6FillReadBoot0Reply(ext, rep);
+                    } else {
+                        Gcl6FillMemInfoReply(ext, rep);
+                    }
+                    __try {
+                        ProbeForWrite((PVOID)(ULONG_PTR)req->rep_ptr, 64, 1);
+                        RtlCopyMemory((PVOID)(ULONG_PTR)req->rep_ptr, rep, sizeof(rep));
+                    } __except (EXCEPTION_EXECUTE_HANDLER) {
+                        status = STATUS_ACCESS_VIOLATION;
+                    }
+                    InterlockedExchange(&ext->FastActive, 0);
+                    Irp->IoStatus.Status = status;
+                    Irp->IoStatus.Information = 0;
+                    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+                    return status;
+                }
+                InterlockedExchange(&ext->FastActive, 0);
+            }
+        }
+    }
     if (sp->Parameters.DeviceIoControl.IoControlCode == IOCTL_GCL6_LAUNCH_FAST &&
         sp->Parameters.DeviceIoControl.InputBufferLength >= sizeof(GCL6_LAUNCH_EX)) {
         GCL6_DEV_EXT *ext = Gcl6GetDevExt(Device);
@@ -1112,7 +1241,7 @@ VOID Gcl6EvtIoDeviceControl(
                         ULONG vramPages = 0;
                         BOOLEAN mapped = FALSE;
                         BOOLEAN isGpuVram = FALSE;
-                        ULONG i;
+                        ULONG slot;
 
                         if (ext->Hw.HwReady && ext->Hw.VramReady && alen > 0 &&
                             alen <= (ext->Hw.VramFreeLimit - ext->Hw.VramFreeBase)) {
@@ -1169,30 +1298,30 @@ VOID Gcl6EvtIoDeviceControl(
 
                         if (!ext->Hw.HwReady || isGpuVram || chunkCount > 0) {
                             WdfSpinLockAcquire(ext->HwLock);
-                            for (i = 0; i < GCL6_MAX_BUFS; i++) {
+                            {
                                 ULONGLONG totalVram = ext->Hw.VramBytes ? ext->Hw.VramBytes : ext->VramBytes;
                                 BOOLEAN fits = isGpuVram ? TRUE : (ext->VramPoolOff + alen <= totalVram);
-                                if (!ext->Bufs[i].Used && fits) {
-                                    ext->Bufs[i].Used = TRUE;
-                                    ext->Bufs[i].IsVram = TRUE;
-                                    ext->Bufs[i].Owner = WdfRequestGetFileObject(Request);
-                                    ext->Bufs[i].Off = isGpuVram ? 0ULL : ext->VramPoolOff;
-                                    ext->Bufs[i].Va = gpuVa ? gpuVa : (GCL6_VRAM_POOL_VA + ext->VramPoolOff);
-                                    ext->Bufs[i].Len = alen;
-                                    ext->Bufs[i].Chunks = chunks;
-                                    ext->Bufs[i].ChunkCpu = chunkCpu;
-                                    ext->Bufs[i].ChunkCount = chunkCount;
-                                    ext->Bufs[i].MappedInGpu = mapped;
-                                    ext->Bufs[i].IsGpuVram = isGpuVram;
-                                    ext->Bufs[i].VramPa = vramPa;
-                                    ext->Bufs[i].VramPages = vramPages;
+                                slot = fits ? gcl_rs_buf_find_free_slot(ext->Bufs, GCL6_MAX_BUFS) : GCL_RS_BUF_NOT_FOUND;
+                                if (slot < GCL6_MAX_BUFS) {
+                                    ext->Bufs[slot].Used = TRUE;
+                                    ext->Bufs[slot].IsVram = TRUE;
+                                    ext->Bufs[slot].Owner = WdfRequestGetFileObject(Request);
+                                    ext->Bufs[slot].Off = isGpuVram ? 0ULL : ext->VramPoolOff;
+                                    ext->Bufs[slot].Va = gpuVa ? gpuVa : (GCL6_VRAM_POOL_VA + ext->VramPoolOff);
+                                    ext->Bufs[slot].Len = alen;
+                                    ext->Bufs[slot].Chunks = chunks;
+                                    ext->Bufs[slot].ChunkCpu = chunkCpu;
+                                    ext->Bufs[slot].ChunkCount = chunkCount;
+                                    ext->Bufs[slot].MappedInGpu = mapped;
+                                    ext->Bufs[slot].IsGpuVram = isGpuVram;
+                                    ext->Bufs[slot].VramPa = vramPa;
+                                    ext->Bufs[slot].VramPages = vramPages;
                                     if (!isGpuVram) ext->VramPoolOff += alen;
                                     chunks = NULL;
                                     chunkCpu = NULL;
-                                    rep[2] = (ULONGLONG)(i + 1);
-                                    rep[3] = ext->Bufs[i].Va;
+                                    rep[2] = (ULONGLONG)(slot + 1U);
+                                    rep[3] = ext->Bufs[slot].Va;
                                     rep[4] = vramPa;
-                                    break;
                                 }
                             }
                             WdfSpinLockRelease(ext->HwLock);
@@ -1215,20 +1344,23 @@ VOID Gcl6EvtIoDeviceControl(
                         ULONGLONG oldVa = 0, oldLen = 0, oldVramPa = 0;
                         ULONG oldVramPages = 0;
                         BOOLEAN wasMapped = FALSE, wasGpuVram = FALSE;
+                        ULONG slot;
                         WdfSpinLockAcquire(ext->HwLock);
-                        if (ext->Bufs[hdr[2] - 1].Used && !ext->Bufs[hdr[2] - 1].IsVmm) {
-                            oldChunks = ext->Bufs[hdr[2] - 1].Chunks;
-                            oldCpu = ext->Bufs[hdr[2] - 1].ChunkCpu;
-                            oldCnt = ext->Bufs[hdr[2] - 1].ChunkCount;
-                            oldVa = ext->Bufs[hdr[2] - 1].Va;
-                            oldLen = ext->Bufs[hdr[2] - 1].Len;
-                            oldVramPa = ext->Bufs[hdr[2] - 1].VramPa;
-                            oldVramPages = ext->Bufs[hdr[2] - 1].VramPages;
-                            wasMapped = ext->Bufs[hdr[2] - 1].MappedInGpu;
-                            wasGpuVram = ext->Bufs[hdr[2] - 1].IsGpuVram;
+                        slot = gcl_rs_buf_find_slot_by_handle(ext->Bufs, GCL6_MAX_BUFS, hdr[2]);
+                        if (slot < GCL6_MAX_BUFS && !ext->Bufs[slot].IsVmm) {
+                            GCL6_BUF *b = &ext->Bufs[slot];
+                            oldChunks = b->Chunks;
+                            oldCpu = b->ChunkCpu;
+                            oldCnt = b->ChunkCount;
+                            oldVa = b->Va;
+                            oldLen = b->Len;
+                            oldVramPa = b->VramPa;
+                            oldVramPages = b->VramPages;
+                            wasMapped = b->MappedInGpu;
+                            wasGpuVram = b->IsGpuVram;
                             {
-                                ULONG islot = ext->Bufs[hdr[2] - 1].IpcSlot;
-                                BOOLEAN isImp = ext->Bufs[hdr[2] - 1].IsIpcImport;
+                                ULONG islot = b->IpcSlot;
+                                BOOLEAN isImp = b->IsIpcImport;
                                 if (islot >= 1U && islot <= GCL6_MAX_IPC) {
                                     GCL_RS_IPC_FREE_ACTION act;
                                     if (isImp) {
@@ -1245,20 +1377,20 @@ VOID Gcl6EvtIoDeviceControl(
                                         }
                                     }
                                 }
-                                ext->Bufs[hdr[2] - 1].IpcSlot = 0U;
-                                ext->Bufs[hdr[2] - 1].IsIpcImport = FALSE;
+                                b->IpcSlot = 0U;
+                                b->IsIpcImport = FALSE;
                             }
                             if (!wasGpuVram) { if (ext->VramPoolOff >= oldLen) ext->VramPoolOff -= oldLen; else ext->VramPoolOff = 0ULL; }
-                            ext->Bufs[hdr[2] - 1].Chunks = NULL;
-                            ext->Bufs[hdr[2] - 1].ChunkCpu = NULL;
-                            ext->Bufs[hdr[2] - 1].ChunkCount = 0;
-                            ext->Bufs[hdr[2] - 1].MappedInGpu = FALSE;
-                            ext->Bufs[hdr[2] - 1].IsGpuVram = FALSE;
-                            ext->Bufs[hdr[2] - 1].VramPa = 0;
-                            ext->Bufs[hdr[2] - 1].VramPages = 0;
-                            ext->Bufs[hdr[2] - 1].Used = FALSE;
-                            ext->Bufs[hdr[2] - 1].Len = 0;
-                            ext->Bufs[hdr[2] - 1].Va = 0;
+                            b->Chunks = NULL;
+                            b->ChunkCpu = NULL;
+                            b->ChunkCount = 0;
+                            b->MappedInGpu = FALSE;
+                            b->IsGpuVram = FALSE;
+                            b->VramPa = 0;
+                            b->VramPages = 0;
+                            b->Used = FALSE;
+                            b->Len = 0;
+                            b->Va = 0;
                         }
                         WdfSpinLockRelease(ext->HwLock);
                         if (wasMapped && wasGpuVram && oldVa && oldVramPages) {
@@ -1277,12 +1409,13 @@ VOID Gcl6EvtIoDeviceControl(
                         if (oldCpu) ExFreePoolWithTag(oldCpu, 'cPlG');
                         }
                     } else if (hdr[1] == GCL6_OP_BUF_VA && hdr[2] >= 1 && hdr[2] <= GCL6_MAX_BUFS) {
-                        rep[2] = ext->Bufs[hdr[2] - 1].Va;
+                        ULONG slot;
+                        WdfSpinLockAcquire(ext->HwLock);
+                        slot = gcl_rs_buf_find_slot_by_handle(ext->Bufs, GCL6_MAX_BUFS, hdr[2]);
+                        if (slot < GCL6_MAX_BUFS) rep[2] = ext->Bufs[slot].Va;
+                        WdfSpinLockRelease(ext->HwLock);
                     } else if (hdr[1] == GCL6_OP_MEM_INFO) {
-                        rep[2] = ext->Hw.VramBytes ? ext->Hw.VramBytes : ext->VramBytes;
-                        rep[3] = ext->Hw.VramReady
-                            ? GclHwQueryFreeVram(&ext->Hw)
-                            : ((rep[2] > ext->VramPoolOff) ? (rep[2] - ext->VramPoolOff) : 0ULL);
+                        Gcl6FillMemInfoReply(ext, rep);
                     } else if (hdr[1] == GCL6_OP_LOAD) {
                         ULONG c2Len = (ULONG)hdr[3];
                         ULONG putLen = req->put_bytes;
@@ -1417,7 +1550,7 @@ VOID Gcl6EvtIoDeviceControl(
                         ULONGLONG sizeBytes = hdr[3];
                         ULONGLONG targetVa = hdr[4];
                         ULONGLONG gpuVa = 0ULL;
-                        ULONG pages = 0U, bi, slot = GCL6_MAX_BUFS;
+                        ULONG pages = 0U, slot = GCL_RS_BUF_NOT_FOUND;
                         if (targetVa != 0ULL) {
                             BOOLEAN deferTlb = (hdr[5] & 1ULL) != 0ULL;
                             if (peerPa != 0ULL) {
@@ -1439,19 +1572,16 @@ VOID Gcl6EvtIoDeviceControl(
                         status = GclHwMapPeerBar1(&ext->Hw, peerPa, sizeBytes, &gpuVa, &pages);
                         if (NT_SUCCESS(status)) {
                             WdfSpinLockAcquire(ext->HwLock);
-                            for (bi = 0; bi < GCL6_MAX_BUFS; bi++) {
-                                if (!ext->Bufs[bi].Used) {
-                                    ext->Bufs[bi].Used = TRUE;
-                                    ext->Bufs[bi].IsPeerBar1 = TRUE;
-                                    ext->Bufs[bi].MappedInGpu = TRUE;
-                                    ext->Bufs[bi].Owner = WdfRequestGetFileObject(Request);
-                                    ext->Bufs[bi].Va = gpuVa;
-                                    ext->Bufs[bi].Len = (ULONGLONG)pages * 4096ULL;
-                                    ext->Bufs[bi].VramPa = peerPa;
-                                    ext->Bufs[bi].VramPages = pages;
-                                    slot = bi;
-                                    break;
-                                }
+                            slot = gcl_rs_buf_find_free_slot(ext->Bufs, GCL6_MAX_BUFS);
+                            if (slot < GCL6_MAX_BUFS) {
+                                ext->Bufs[slot].Used = TRUE;
+                                ext->Bufs[slot].IsPeerBar1 = TRUE;
+                                ext->Bufs[slot].MappedInGpu = TRUE;
+                                ext->Bufs[slot].Owner = WdfRequestGetFileObject(Request);
+                                ext->Bufs[slot].Va = gpuVa;
+                                ext->Bufs[slot].Len = (ULONGLONG)pages * 4096ULL;
+                                ext->Bufs[slot].VramPa = peerPa;
+                                ext->Bufs[slot].VramPages = pages;
                             }
                             WdfSpinLockRelease(ext->HwLock);
                             if (slot < GCL6_MAX_BUFS) {
@@ -1468,11 +1598,13 @@ VOID Gcl6EvtIoDeviceControl(
                         ULONGLONG va = 0ULL;
                         ULONG pages = 0U;
                         if (bid >= 1ULL && bid <= GCL6_MAX_BUFS) {
+                            ULONG slot;
                             WdfSpinLockAcquire(ext->HwLock);
-                            if (ext->Bufs[bid - 1ULL].Used && ext->Bufs[bid - 1ULL].IsPeerBar1) {
-                                va = ext->Bufs[bid - 1ULL].Va;
-                                pages = ext->Bufs[bid - 1ULL].VramPages;
-                                RtlZeroMemory(&ext->Bufs[bid - 1ULL], sizeof(GCL6_BUF));
+                            slot = gcl_rs_buf_find_slot_by_handle(ext->Bufs, GCL6_MAX_BUFS, bid);
+                            if (slot < GCL6_MAX_BUFS && ext->Bufs[slot].IsPeerBar1) {
+                                va = ext->Bufs[slot].Va;
+                                pages = ext->Bufs[slot].VramPages;
+                                RtlZeroMemory(&ext->Bufs[slot], sizeof(GCL6_BUF));
                             }
                             WdfSpinLockRelease(ext->HwLock);
                             if (va && pages) {
@@ -1641,26 +1773,23 @@ VOID Gcl6EvtIoDeviceControl(
                         }
                     } else if (hdr[1] == GCL6_OP_VMM_RESERVE_VA) {
                         ULONGLONG gpuVa = 0ULL;
-                        ULONG pages = 0U, bi;
+                        ULONG pages = 0U;
                         status = GclHwVmmReserveVa(&ext->Hw, hdr[2], &gpuVa, &pages);
                         if (NT_SUCCESS(status)) {
-                            ULONG slot = GCL6_MAX_BUFS;
+                            ULONG slot;
                             WdfSpinLockAcquire(ext->HwLock);
-                            for (bi = 0; bi < GCL6_MAX_BUFS; bi++) {
-                                if (!ext->Bufs[bi].Used) {
-                                    ext->Bufs[bi].Used = TRUE;
-                                    ext->Bufs[bi].IsVram = TRUE;
-                                    ext->Bufs[bi].IsGpuVram = TRUE;
-                                    ext->Bufs[bi].IsVmm = TRUE;
-                                    ext->Bufs[bi].MappedInGpu = TRUE;
-                                    ext->Bufs[bi].Owner = WdfRequestGetFileObject(Request);
-                                    ext->Bufs[bi].Va = gpuVa;
-                                    ext->Bufs[bi].Len = (ULONGLONG)pages * 4096ULL;
-                                    ext->Bufs[bi].VramPa = 0ULL;
-                                    ext->Bufs[bi].VramPages = pages;
-                                    slot = bi;
-                                    break;
-                                }
+                            slot = gcl_rs_buf_find_free_slot(ext->Bufs, GCL6_MAX_BUFS);
+                            if (slot < GCL6_MAX_BUFS) {
+                                ext->Bufs[slot].Used = TRUE;
+                                ext->Bufs[slot].IsVram = TRUE;
+                                ext->Bufs[slot].IsGpuVram = TRUE;
+                                ext->Bufs[slot].IsVmm = TRUE;
+                                ext->Bufs[slot].MappedInGpu = TRUE;
+                                ext->Bufs[slot].Owner = WdfRequestGetFileObject(Request);
+                                ext->Bufs[slot].Va = gpuVa;
+                                ext->Bufs[slot].Len = (ULONGLONG)pages * 4096ULL;
+                                ext->Bufs[slot].VramPa = 0ULL;
+                                ext->Bufs[slot].VramPages = pages;
                             }
                             WdfSpinLockRelease(ext->HwLock);
                             if (slot < GCL6_MAX_BUFS) {
@@ -1672,16 +1801,14 @@ VOID Gcl6EvtIoDeviceControl(
                             }
                         }
                     } else if (hdr[1] == GCL6_OP_VMM_FREE_VA) {
-                        ULONG bi, pages = 0U;
+                        ULONG slot, pages = 0U;
                         ULONGLONG va = 0ULL;
                         WdfSpinLockAcquire(ext->HwLock);
-                        for (bi = 0; bi < GCL6_MAX_BUFS; bi++) {
-                            if (ext->Bufs[bi].Used && ext->Bufs[bi].IsVmm && ext->Bufs[bi].Va == hdr[2]) {
-                                va = ext->Bufs[bi].Va;
-                                pages = ext->Bufs[bi].VramPages;
-                                RtlZeroMemory(&ext->Bufs[bi], sizeof(ext->Bufs[bi]));
-                                break;
-                            }
+                        slot = gcl_rs_buf_find_by_va_range(ext->Bufs, GCL6_MAX_BUFS, hdr[2], 0ULL);
+                        if (slot < GCL6_MAX_BUFS && ext->Bufs[slot].IsVmm && ext->Bufs[slot].Va == hdr[2]) {
+                            va = ext->Bufs[slot].Va;
+                            pages = ext->Bufs[slot].VramPages;
+                            RtlZeroMemory(&ext->Bufs[slot], sizeof(ext->Bufs[slot]));
                         }
                         WdfSpinLockRelease(ext->HwLock);
                         if (va && pages) {
@@ -1795,10 +1922,10 @@ VOID Gcl6EvtIoDeviceControl(
                         ULONGLONG pageOff = uaddr - base;
                         ULONGLONG totalBytes = (pageOff + len + GCL_PG - 1ULL) & ~(ULONGLONG)(GCL_PG - 1ULL);
                         ULONGLONG totalPages = totalBytes / GCL_PG;
-                        ULONG slot = GCL6_MAX_UVA_PINS, k;
-                        for (k = 0; k < GCL6_MAX_UVA_PINS; k++) {
-                            if (!ext->UvaPins[k].Used) { slot = k; break; }
-                        }
+                        ULONG slot;
+                        WdfSpinLockAcquire(ext->HwLock);
+                        slot = gcl_rs_uva_pin_find_free_slot(ext->UvaPins, GCL6_MAX_UVA_PINS);
+                        WdfSpinLockRelease(ext->HwLock);
                         if (!uaddr || !len || !ext->Hw.HwReady || slot >= GCL6_MAX_UVA_PINS ||
                             totalBytes > ((ULONGLONG)GCL6_MAX_UVA_MDLS * GCL6_UVA_CHUNK_BYTES)) {
                             status = STATUS_INVALID_PARAMETER;
@@ -1872,12 +1999,11 @@ VOID Gcl6EvtIoDeviceControl(
                             rep[2] = 0ULL;
                         } else {
                             ULONG k;
-                            for (k = 0; k < GCL6_MAX_UVA_PINS; k++) {
-                                if (ext->UvaPins[k].Used && gpuVa >= ext->UvaPins[k].GpuVaBase &&
-                                    gpuVa < ext->UvaPins[k].GpuVaBase + ext->UvaPins[k].PageCount * GCL_PG) {
-                                    Gcl6FreeUvaPin(ext, k, FALSE);
-                                    break;
-                                }
+                            WdfSpinLockAcquire(ext->HwLock);
+                            k = gcl_rs_uva_pin_find_by_va(ext->UvaPins, GCL6_MAX_UVA_PINS, gpuVa);
+                            WdfSpinLockRelease(ext->HwLock);
+                            if (k < GCL6_MAX_UVA_PINS) {
+                                Gcl6FreeUvaPin(ext, k, FALSE);
                             }
                             rep[2] = 0ULL;
                         }
@@ -1923,37 +2049,7 @@ VOID Gcl6EvtIoDeviceControl(
                             rep[7] = (ULONGLONG)ext->Hw.PciBdf;
                         }
                     } else if (hdr[1] == GCL6_OP_READ_BOOT0) {
-                        UINT32 boot0 = ext->Bar0 ? READ_REGISTER_ULONG((volatile ULONG *)ext->Bar0) : 0U;
-                        GCL_RS_GPU_TOPO_INPUT topoIn;
-                        GCL_RS_GPU_TOPO topoOut;
-                        RtlZeroMemory(&topoIn, sizeof(topoIn));
-                        RtlZeroMemory(&topoOut, sizeof(topoOut));
-                        topoIn.boot0 = boot0;
-                        topoIn.bar0_len = (ULONGLONG)ext->Bar0Len;
-                        if (ext->Bar0 && ext->Bar0Len >= 0x100000U) {
-                            UINT32 fuseBase = gcl_rs_gpu_topo_fuse_base(boot0, (ULONGLONG)ext->Bar0Len);
-                            UINT32 numGpcs, g;
-                            topoIn.num_gpcs_reg = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ext->Bar0 + 0x022430U));
-                            topoIn.tpc_per_gpc_reg = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ext->Bar0 + 0x022434U));
-                            topoIn.num_fbps_reg = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ext->Bar0 + 0x022438U));
-                            topoIn.ltc_per_fbp_reg = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ext->Bar0 + 0x022450U));
-                            topoIn.gpc_disable_mask = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ext->Bar0 + fuseBase + 0x1cU));
-                            topoIn.fbp_disable_mask = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ext->Bar0 + fuseBase + 0x14U));
-                            numGpcs = topoIn.num_gpcs_reg & 0x1FU;
-                            if (numGpcs > 0U && numGpcs <= 16U) {
-                                for (g = 0; g < numGpcs; g++) {
-                                    if (topoIn.gpc_disable_mask & (1U << g)) continue;
-                                    topoIn.tpc_disable_masks[g] = READ_REGISTER_ULONG((volatile ULONG *)((PUCHAR)ext->Bar0 + fuseBase + 0x38U + g * 4U));
-                                }
-                            }
-                            gcl_rs_decode_gpu_topo(&topoIn, &topoOut);
-                        }
-                        rep[2] = (ULONGLONG)boot0;
-                        rep[3] = (ULONGLONG)ext->Hw.BoardId;
-                        rep[4] = (ULONGLONG)topoOut.sm_count;
-                        rep[5] = topoOut.l2_bytes;
-                        rep[6] = (ULONGLONG)topoOut.bus_bits;
-                        rep[7] = topoOut.packed_counts;
+                        Gcl6FillReadBoot0Reply(ext, rep);
                     } else if (hdr[1] == GCL6_OP_HW_BOOT) {
                         NTSTATUS bst = GclHwWaitReady(&ext->Hw, 25000U);
                         rep[2] = ext->Hw.HwReady ? 1ULL : 0ULL;
@@ -2008,8 +2104,9 @@ VOID Gcl6EvtIoDeviceControl(
                     } else if (hdr[1] == GCL6_OP_IPC_EXPORT && hdr[2] >= 1 && hdr[2] <= GCL6_MAX_BUFS) {
                         WdfSpinLockAcquire(ext->HwLock);
                         {
-                            GCL6_BUF *b = &ext->Bufs[hdr[2] - 1];
-                            if (b->Used && b->IsGpuVram && b->Va && b->VramPages) {
+                            ULONG slot = gcl_rs_buf_find_slot_by_handle(ext->Bufs, GCL6_MAX_BUFS, hdr[2]);
+                            GCL6_BUF *b = (slot < GCL6_MAX_BUFS) ? &ext->Bufs[slot] : NULL;
+                            if (b && b->IsGpuVram && b->Va && b->VramPages) {
                                 GCL_RS_IPC_SLOT_INFO ipcInfo;
                                 UINT32 rc = gcl_rs_ipc_export(
                                     ext->IpcTable, GCL6_MAX_IPC, &ext->NextIpcToken,
@@ -2034,34 +2131,30 @@ VOID Gcl6EvtIoDeviceControl(
                             GCL_RS_IPC_SLOT_INFO ipcInfo;
                             UINT32 rc = gcl_rs_ipc_import(ext->IpcTable, GCL6_MAX_IPC, hdr[2], &ipcInfo);
                             if (rc == GCL_RS_IPC_OK) {
-                                ULONG bidx;
-                                status = STATUS_INSUFFICIENT_RESOURCES;
-                                for (bidx = 0U; bidx < GCL6_MAX_BUFS; bidx++) {
-                                    if (!ext->Bufs[bidx].Used) {
-                                        GCL6_BUF *nb = &ext->Bufs[bidx];
-                                        RtlZeroMemory(nb, sizeof(*nb));
-                                        nb->Used = TRUE;
-                                        nb->IsVram = TRUE;
-                                        nb->IsGpuVram = TRUE;
-                                        nb->MappedInGpu = TRUE;
-                                        nb->IsIpcImport = TRUE;
-                                        nb->IpcSlot = ipcInfo.slot_1based;
-                                        nb->Owner = WdfRequestGetFileObject(Request);
-                                        nb->Va = ipcInfo.va;
-                                        nb->Len = ipcInfo.len;
-                                        nb->VramPa = ipcInfo.vram_pa;
-                                        nb->VramPages = ipcInfo.vram_pages;
-                                        rep[2] = (ULONGLONG)(bidx + 1U);
-                                        rep[3] = ipcInfo.va;
-                                        rep[4] = ipcInfo.len;
-                                        rep[5] = ipcInfo.vram_pa;
-                                        status = STATUS_SUCCESS;
-                                        break;
-                                    }
-                                }
-                                if (!NT_SUCCESS(status)) {
+                                ULONG bidx = gcl_rs_buf_find_free_slot(ext->Bufs, GCL6_MAX_BUFS);
+                                if (bidx < GCL6_MAX_BUFS) {
+                                    GCL6_BUF *nb = &ext->Bufs[bidx];
+                                    RtlZeroMemory(nb, sizeof(*nb));
+                                    nb->Used = TRUE;
+                                    nb->IsVram = TRUE;
+                                    nb->IsGpuVram = TRUE;
+                                    nb->MappedInGpu = TRUE;
+                                    nb->IsIpcImport = TRUE;
+                                    nb->IpcSlot = ipcInfo.slot_1based;
+                                    nb->Owner = WdfRequestGetFileObject(Request);
+                                    nb->Va = ipcInfo.va;
+                                    nb->Len = ipcInfo.len;
+                                    nb->VramPa = ipcInfo.vram_pa;
+                                    nb->VramPages = ipcInfo.vram_pages;
+                                    rep[2] = (ULONGLONG)(bidx + 1U);
+                                    rep[3] = ipcInfo.va;
+                                    rep[4] = ipcInfo.len;
+                                    rep[5] = ipcInfo.vram_pa;
+                                    status = STATUS_SUCCESS;
+                                } else {
                                     GCL_RS_IPC_FREE_ACTION dummy;
                                     (void)gcl_rs_ipc_close(ext->IpcTable, GCL6_MAX_IPC, ipcInfo.slot_1based, &dummy);
+                                    status = STATUS_INSUFFICIENT_RESOURCES;
                                 }
                             } else if (rc == GCL_RS_IPC_ERR_FULL) {
                                 status = STATUS_INSUFFICIENT_RESOURCES;
@@ -2076,8 +2169,9 @@ VOID Gcl6EvtIoDeviceControl(
                         ULONG fPg = 0;
                         WdfSpinLockAcquire(ext->HwLock);
                         {
-                            GCL6_BUF *b = &ext->Bufs[hdr[2] - 1];
-                            if (b->Used && b->IsIpcImport) {
+                            ULONG slot = gcl_rs_buf_find_slot_by_handle(ext->Bufs, GCL6_MAX_BUFS, hdr[2]);
+                            GCL6_BUF *b = (slot < GCL6_MAX_BUFS) ? &ext->Bufs[slot] : NULL;
+                            if (b && b->IsIpcImport) {
                                 ULONG islot = b->IpcSlot;
                                 if (islot >= 1U && islot <= GCL6_MAX_IPC) {
                                     GCL_RS_IPC_FREE_ACTION act;
@@ -2422,15 +2516,10 @@ VOID Gcl6EvtIoDeviceControl(
                     }
                 } else if (xf->is_write == 5U && binfo && binfo->IsGpuVram && xf->user_ptr && xf->len) {
                     /* Device-to-Device / VRAM-to-UVA GPU copy: buf_id+offset -> user_ptr (dst GPU VA) */
-                    BOOLEAN dstIsSys = FALSE;
-                    ULONG ui;
-                    for (ui = 0; ui < GCL6_MAX_UVA_PINS; ui++) {
-                        if (ext->UvaPins[ui].Used && xf->user_ptr >= ext->UvaPins[ui].GpuVaBase &&
-                            xf->user_ptr < ext->UvaPins[ui].GpuVaBase + ext->UvaPins[ui].PageCount * GCL_PG) {
-                            dstIsSys = TRUE;
-                            break;
-                        }
-                    }
+                    BOOLEAN dstIsSys;
+                    WdfSpinLockAcquire(ext->HwLock);
+                    dstIsSys = (gcl_rs_uva_pin_find_by_va(ext->UvaPins, GCL6_MAX_UVA_PINS, xf->user_ptr) < GCL6_MAX_UVA_PINS) ? TRUE : FALSE;
+                    WdfSpinLockRelease(ext->HwLock);
                     status = GclHwCopyD2DEx(&ext->Hw, binfo->Va + xf->offset, xf->user_ptr, xf->len, dstIsSys);
                     if (NT_SUCCESS(status)) done = xf->len;
                 } else if (xf->is_write == 6U && binfo && binfo->IsGpuVram && xf->user_ptr && xf->len) {

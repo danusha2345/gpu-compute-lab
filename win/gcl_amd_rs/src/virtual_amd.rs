@@ -631,6 +631,79 @@ impl VirtualAmdBackend {
         Ok(())
     }
 
+    /// Executes a peer-to-peer SDMA copy from `src_dev`'s GPUVM VA to `dst_dev`'s GPUVM VA,
+    /// validating peer access and returning the negotiated HIP P2P flags (including
+    /// `HIP_DEVICE_P2P_XGMI` on Instinct MI300X / MI300A / MI325X fabrics).
+    pub fn p2p_copy_between_devices(
+        &mut self,
+        dst_dev: usize,
+        dst_va: u64,
+        src_dev: usize,
+        src_va: u64,
+        size: u64,
+    ) -> Result<u32, HipResult> {
+        let (can_access, p2p_flags) = self.can_access_peer(src_dev, dst_dev)?;
+        if !can_access || (p2p_flags & HIP_DEVICE_P2P_ACCESS) == 0 {
+            return Err(HipResult::ErrorInvalidValue);
+        }
+        if size == 0 {
+            return Ok(p2p_flags);
+        }
+        if src_va.checked_add(size).is_none() || dst_va.checked_add(size).is_none() {
+            return Err(HipResult::ErrorInvalidValue);
+        }
+        // Validate every page in both source and destination device GPUVM page tables.
+        let mut off = 0u64;
+        while off < size {
+            let (_, s_rem) = self.devices[src_dev]
+                .gpuvm
+                .translate_with_span(src_va + off, false)?;
+            let (_, d_rem) = self.devices[dst_dev]
+                .gpuvm
+                .translate_with_span(dst_va + off, true)?;
+            off += (size - off).min(s_rem).min(d_rem).max(1);
+        }
+        let qtok = self.create_aql_queue(dst_dev, &HsaAqlQueueDesc::default())?;
+        let op = RecordedAmdOp::Memcpy {
+            dst: dst_va,
+            src: src_va,
+            size,
+            kind: crate::hip_hsa::HipMemcpyKind::DeviceToDevice,
+        };
+        let res = self.submit_ops(dst_dev, qtok, &[op]);
+        let _ = self.destroy_aql_queue(qtok);
+        res?;
+        Ok(p2p_flags)
+    }
+
+    /// Replays a captured multi-node HIP graph (`nodes`) `iterations` times on `device_idx` /
+    /// `queue_token`, synchronizing the AQL queue after each iteration and returning the
+    /// per-iteration completion counters.
+    pub fn replay_hip_graph(
+        &mut self,
+        device_idx: usize,
+        queue_token: u64,
+        nodes: &[RecordedAmdOp],
+        iterations: u32,
+    ) -> Result<Vec<u64>, HipResult> {
+        if device_idx >= self.devices.len() {
+            return Err(HipResult::ErrorInvalidDevice);
+        }
+        if !self.aql_queues.contains_key(&queue_token) {
+            return Err(HipResult::ErrorInvalidHandle);
+        }
+        if iterations == 0 {
+            return Err(HipResult::ErrorInvalidValue);
+        }
+        let mut completions = Vec::with_capacity(iterations as usize);
+        for _ in 0..iterations {
+            let seq = self.submit_ops(device_idx, queue_token, nodes)?;
+            self.sync_queue(queue_token)?;
+            completions.push(seq);
+        }
+        Ok(completions)
+    }
+
     fn kernel_object_for(&mut self, name: &str) -> u64 {
         for (&obj, kname) in &self.kernel_table {
             if kname == name {
@@ -1377,5 +1450,140 @@ mod tests {
         rt.hip_free(h_nonpow2).unwrap();
         rt.hip_free(d_src).unwrap();
         rt.hip_free(d_dst).unwrap();
+    }
+
+    #[test]
+    fn test_virtual_2gpu_mi300x_xgmi_p2p_and_hip_graph_replay() {
+        let mut backend = VirtualAmdBackend::with_devices(vec![
+            AmdDeviceDescriptor::mi300x(0),
+            AmdDeviceDescriptor::mi300x(1),
+        ]);
+        let (can_peer, peer_flags) = backend.can_access_peer(0, 1).unwrap();
+        assert!(can_peer);
+        assert_ne!(peer_flags & HIP_DEVICE_P2P_XGMI, 0);
+        assert_ne!(peer_flags & HIP_DEVICE_P2P_ACCESS, 0);
+        assert_ne!(peer_flags & HIP_DEVICE_P2P_ATOMICS, 0);
+
+        let len_words = 4096usize; // 16 KiB across 4 x 4 KiB pages
+        let len_bytes = (len_words * 4) as u64;
+        let gpu0_src = backend.alloc_device(0, len_bytes).unwrap();
+        let gpu0_rt = backend.alloc_device(0, len_bytes).unwrap();
+        let gpu1_dst = backend.alloc_device(1, len_bytes).unwrap();
+        let gpu1_scratch = backend.alloc_device(1, len_bytes).unwrap();
+
+        // Populate GPU 0 (MI300X 192 GiB) with deterministic multi-page pattern
+        let mut host_in = vec![0u8; len_bytes as usize];
+        for i in 0..len_words {
+            let v = (i as u32).wrapping_mul(0x85EB_CA6B) ^ 0x5A5A_A5A5;
+            host_in[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        backend.write_va(0, gpu0_src, &host_in).unwrap();
+
+        // xGMI P2P copy GPU 0 -> GPU 1
+        let flags = backend
+            .p2p_copy_between_devices(1, gpu1_dst, 0, gpu0_src, len_bytes)
+            .unwrap();
+        assert_ne!(flags & HIP_DEVICE_P2P_XGMI, 0);
+
+        let mut got_gpu1 = vec![0u8; len_bytes as usize];
+        backend.read_va(1, gpu1_dst, &mut got_gpu1).unwrap();
+        assert_eq!(got_gpu1, host_in, "GPU0->GPU1 MI300X xGMI P2P mismatch");
+
+        // Round-trip xGMI P2P copy GPU 1 -> GPU 0
+        backend
+            .p2p_copy_between_devices(0, gpu0_rt, 1, gpu1_dst, len_bytes)
+            .unwrap();
+        let mut got_gpu0 = vec![0u8; len_bytes as usize];
+        backend.read_va(0, gpu0_rt, &mut got_gpu0).unwrap();
+        assert_eq!(got_gpu0, host_in, "GPU1->GPU0 MI300X xGMI P2P round-trip mismatch");
+
+        // Build multi-node HIP graph on GPU 1:
+        // 1) Memset scratch with 0xCC
+        // 2) LaunchKernel("gcl_step", 2 steps) on gpu1_dst
+        // 3) AQL Barrier
+        // 4) xGMI P2P Memcpy updated gpu1_dst -> gpu0_rt
+        let qtok = backend
+            .create_aql_queue(1, &HsaAqlQueueDesc::default())
+            .unwrap();
+        let mut kernarg = [0u8; 16];
+        kernarg[0..8].copy_from_slice(&gpu1_dst.to_le_bytes());
+        kernarg[8..12].copy_from_slice(&(len_words as u32).to_le_bytes());
+        kernarg[12..16].copy_from_slice(&2u32.to_le_bytes());
+
+        let hip_graph = vec![
+            RecordedAmdOp::Memset {
+                dst: gpu1_scratch,
+                value: 0xCCCC_CCCC,
+                size: 4096,
+            },
+            RecordedAmdOp::LaunchKernel {
+                kernel_name: "gcl_step".to_string(),
+                grid_dim: [(len_words as u32) / 64, 1, 1],
+                block_dim: [64, 1, 1],
+                shared_mem_bytes: 0,
+                kernarg: kernarg.to_vec(),
+            },
+            RecordedAmdOp::Barrier {
+                dep_signals: [0; 5],
+                completion_signal: 0,
+            },
+            RecordedAmdOp::Memcpy {
+                dst: gpu0_rt,
+                src: gpu1_dst,
+                size: len_bytes,
+                kind: crate::hip_hsa::HipMemcpyKind::DeviceToDevice,
+            },
+        ];
+
+        let dispatches_before = backend.stats().aql_dispatches;
+        let barriers_before = backend.stats().aql_barriers;
+        let copies_before = backend.stats().sdma_copies;
+
+        let seqs = backend.replay_hip_graph(1, qtok, &hip_graph, 3).unwrap();
+        assert_eq!(seqs.len(), 3);
+        assert!(seqs[0] < seqs[1] && seqs[1] < seqs[2]);
+        assert_eq!(backend.stats().aql_dispatches - dispatches_before, 3);
+        assert_eq!(backend.stats().aql_barriers - barriers_before, 3);
+        assert_eq!(backend.stats().sdma_copies - copies_before, 3);
+
+        // Compute bit-exact reference after 3 iterations * 2 steps = 6 LCG steps
+        let mut expected = host_in.clone();
+        for i in 0..len_words {
+            let mut x = u32::from_le_bytes(expected[i * 4..i * 4 + 4].try_into().unwrap());
+            for _ in 0..6 {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223) ^ (i as u32);
+            }
+            expected[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes());
+        }
+
+        let mut got_after_replay = vec![0u8; len_bytes as usize];
+        backend.read_va(0, gpu0_rt, &mut got_after_replay).unwrap();
+        assert_eq!(
+            got_after_replay, expected,
+            "Multi-node HIP graph replay + xGMI P2P output mismatch on GPU 0"
+        );
+
+        let mut got_scratch = vec![0u8; 4096];
+        backend.read_va(1, gpu1_scratch, &mut got_scratch).unwrap();
+        assert!(got_scratch.iter().all(|&b| b == 0xCC));
+
+        // Error checks: invalid device, invalid queue, zero iterations, unmapped VA
+        assert_eq!(
+            backend.p2p_copy_between_devices(9, gpu1_dst, 0, gpu0_src, 64),
+            Err(HipResult::ErrorInvalidDevice)
+        );
+        assert!(backend
+            .p2p_copy_between_devices(1, 0xDEAD_BEEF_0000, 0, gpu0_src, 64)
+            .is_err());
+        assert_eq!(
+            backend.replay_hip_graph(1, 999_999, &hip_graph, 1),
+            Err(HipResult::ErrorInvalidHandle)
+        );
+        assert_eq!(
+            backend.replay_hip_graph(1, qtok, &hip_graph, 0),
+            Err(HipResult::ErrorInvalidValue)
+        );
+
+        backend.destroy_aql_queue(qtok).unwrap();
     }
 }

@@ -1269,6 +1269,51 @@ extern int32_t gcl_cuda_rs_graph_topo_sort(uint32_t node_count, const uint32_t *
 extern int32_t gcl_cuda_rs_graph_plan_replay_run(const gcl_rs_graph_node_meta *window, size_t window_len, uint32_t window_off, uint32_t total_count, uint32_t max_batch, int32_t respect_stream_boundary, gcl_rs_graph_replay_plan *out);
 extern int32_t gcl_cuda_rs_graph_plan_replay_run_ex(const gcl_rs_graph_node_meta *window, size_t window_len, uint32_t window_off, uint32_t total_count, uint32_t max_batch, uint32_t flags, gcl_rs_graph_replay_plan *out);
 
+/* graph_store FFI: aux-node ownership lifecycle, slot allocation & clone flag propagation */
+#define GCL_RS_AUX_REL_NONE        0U
+#define GCL_RS_AUX_REL_FREE_SRC    1U
+#define GCL_RS_AUX_REL_COND_DECREF 2U
+#define GCL_RS_AUX_REL_CHILD_GRAPH 3U
+
+#define GCL_RS_AUX_CLONE_BORROW        0U
+#define GCL_RS_AUX_CLONE_DEEP_COPY_SRC 1U
+#define GCL_RS_AUX_CLONE_COND_INCREF   2U
+#define GCL_RS_AUX_CLONE_CHILD_GRAPH   3U
+
+typedef struct {
+    uint32_t action;
+    uint8_t  clear_src;
+    uint8_t  clear_dst;
+    uint8_t  destroy_src_exec;
+    uint8_t  destroy_dst_graph;
+    uint8_t  new_flags;
+    uint8_t  _pad[7];
+} gcl_rs_graph_aux_release_plan;
+typedef char gcl_rs_graph_aux_release_plan_size_check[(sizeof(gcl_rs_graph_aux_release_plan) == 16) ? 1 : -1];
+
+typedef struct {
+    int32_t  ok;
+    uint32_t slot_idx;
+    uint32_t new_count;
+    int32_t  err_code;
+} gcl_rs_graph_slot_alloc_plan;
+typedef char gcl_rs_graph_slot_alloc_plan_size_check[(sizeof(gcl_rs_graph_slot_alloc_plan) == 16) ? 1 : -1];
+
+typedef struct {
+    uint32_t action;
+    uint8_t  new_flags;
+    uint8_t  zero_dst_src;
+    uint8_t  clone_dst_graph;
+    uint8_t  overflow;
+    uint64_t copy_bytes;
+    uint64_t _pad;
+} gcl_rs_graph_aux_clone_plan;
+typedef char gcl_rs_graph_aux_clone_plan_size_check[(sizeof(gcl_rs_graph_aux_clone_plan) == 24) ? 1 : -1];
+
+extern int32_t gcl_cuda_rs_graph_aux_release_plan(uint8_t kind, uint8_t flags, uint64_t src, uint64_t dst, gcl_rs_graph_aux_release_plan *out);
+extern int32_t gcl_cuda_rs_graph_alloc_slot_plan(int32_t has_graph, uint32_t current_count, uint32_t max_nodes, gcl_rs_graph_slot_alloc_plan *out);
+extern int32_t gcl_cuda_rs_graph_clone_aux_flags(uint8_t kind, uint8_t src_flags, uint64_t src, uint64_t dst, uint64_t len, uint32_t w, uint32_t h, gcl_rs_graph_aux_clone_plan *out);
+
 /* dev_arch Stage 4 FFI */
 extern uint64_t gcl_cuda_rs_mem_info_headroom(uint64_t total_vram_bytes);
 extern int32_t  gcl_cuda_rs_copy_sass_supported(uint32_t boot0);
@@ -9184,7 +9229,9 @@ DLLEXPORT CUresult cuGraphExecDestroy(CUgraphExec hGraphExec);
 DLLEXPORT CUresult cuGraphClone(CUgraph *phGraphClone, CUgraph originalGraph);
 static void gcl_aux_free_owned(gcl_graph_aux *a) {
     if (!a) return;
-    if (a->kind == 18 && a->src) {
+    gcl_rs_graph_aux_release_plan plan;
+    if (!gcl_cuda_rs_graph_aux_release_plan(a->kind, a->flags, a->src, a->dst, &plan)) return;
+    if (plan.action == GCL_RS_AUX_REL_COND_DECREF) {
         gcl_cond_node *cn = (gcl_cond_node *)(uintptr_t)a->src;
         if (InterlockedDecrement(&cn->refcnt) == 0) {
             for (uint32_t k = 0; k < cn->size && k < 64U; k++) {
@@ -9193,40 +9240,43 @@ static void gcl_aux_free_owned(gcl_graph_aux *a) {
             }
             free(cn);
         }
-        a->src = 0ULL;
-        a->flags &= (uint8_t)~GCL_AUX_FLAG_OWNED_SRC;
-        return;
-    }
-    if (a->kind == 11) {
-        if (a->src) {
+    } else if (plan.action == GCL_RS_AUX_REL_CHILD_GRAPH) {
+        if (plan.destroy_src_exec && a->src) {
             cuGraphExecDestroy((CUgraphExec)(uintptr_t)a->src);
-            a->src = 0ULL;
         }
-        if (a->dst) {
+        if (plan.destroy_dst_graph && a->dst) {
             cuGraphDestroy((CUgraph)(uintptr_t)a->dst);
-            a->dst = 0ULL;
         }
-        a->flags &= (uint8_t)~GCL_AUX_FLAG_OWNED_SRC;
-        return;
-    }
-    if (a->flags & GCL_AUX_FLAG_OWNED_SRC) {
+    } else if (plan.action == GCL_RS_AUX_REL_FREE_SRC) {
         if (a->src) free((void *)(uintptr_t)a->src);
-        a->src = 0ULL;
-        a->flags &= (uint8_t)~GCL_AUX_FLAG_OWNED_SRC;
     }
+    if (plan.clear_src) a->src = 0ULL;
+    if (plan.clear_dst) a->dst = 0ULL;
+    a->flags = plan.new_flags;
 }
 static int gcl_aux_dup_src(gcl_graph_aux *dst, const gcl_graph_aux *src) {
     *dst = *src;
-    if (src->kind == 18 && src->src) {
-        gcl_cond_node *cn = (gcl_cond_node *)(uintptr_t)src->src;
-        InterlockedIncrement(&cn->refcnt);
-        dst->flags |= GCL_AUX_FLAG_OWNED_SRC;
-        return 0;
-    }
-    if (src->kind == 11) {
+    gcl_rs_graph_aux_clone_plan plan;
+    if (!gcl_cuda_rs_graph_clone_aux_flags(src->kind, src->flags, src->src, src->dst, (uint64_t)src->len, src->w, src->h, &plan)) {
         dst->src = 0ULL;
         dst->flags &= (uint8_t)~GCL_AUX_FLAG_OWNED_SRC;
-        if (src->dst) {
+        return -1;
+    }
+    if (plan.overflow) {
+        dst->src = 0ULL;
+        dst->flags = plan.new_flags;
+        return -1;
+    }
+    if (plan.action == GCL_RS_AUX_CLONE_COND_INCREF) {
+        gcl_cond_node *cn = (gcl_cond_node *)(uintptr_t)src->src;
+        InterlockedIncrement(&cn->refcnt);
+        dst->flags = plan.new_flags;
+        return 0;
+    }
+    if (plan.action == GCL_RS_AUX_CLONE_CHILD_GRAPH) {
+        if (plan.zero_dst_src) dst->src = 0ULL;
+        dst->flags = plan.new_flags;
+        if (plan.clone_dst_graph && src->dst) {
             CUgraph cloned = NULL;
             if (cuGraphClone(&cloned, (CUgraph)(uintptr_t)src->dst) != CUDA_SUCCESS) {
                 dst->dst = 0ULL;
@@ -9236,23 +9286,21 @@ static int gcl_aux_dup_src(gcl_graph_aux *dst, const gcl_graph_aux *src) {
         }
         return 0;
     }
-    if ((src->flags & GCL_AUX_FLAG_OWNED_SRC) && src->src) {
-        size_t bytes = (src->kind == 14) ? ((size_t)src->w * (size_t)src->h) : src->len;
-        if (bytes) {
-            void *copy = malloc(bytes);
-            if (!copy) {
-                dst->src = 0ULL;
-                dst->flags &= (uint8_t)~GCL_AUX_FLAG_OWNED_SRC;
-                return -1;
-            }
-            memcpy(copy, (const void *)(uintptr_t)src->src, bytes);
-            dst->src = (uint64_t)(uintptr_t)copy;
-        } else {
+    if (plan.action == GCL_RS_AUX_CLONE_DEEP_COPY_SRC) {
+        size_t bytes = (size_t)plan.copy_bytes;
+        void *copy = malloc(bytes);
+        if (!copy) {
+            dst->src = 0ULL;
             dst->flags &= (uint8_t)~GCL_AUX_FLAG_OWNED_SRC;
+            return -1;
         }
-    } else {
-        dst->flags &= (uint8_t)~GCL_AUX_FLAG_OWNED_SRC;
+        memcpy(copy, (const void *)(uintptr_t)src->src, bytes);
+        dst->src = (uint64_t)(uintptr_t)copy;
+        dst->flags = plan.new_flags;
+        return 0;
     }
+    if (plan.zero_dst_src) dst->src = 0ULL;
+    dst->flags = plan.new_flags;
     return 0;
 }
 
@@ -9295,9 +9343,19 @@ static void gcl_cap_record_stream_node(uint32_t idx, CUstream hStream) {
     g_cap_stream_xdep[si] = -1;
 }
 
+static int gcl_graph_alloc_slot(gcl_graph *g, uint32_t *out_idx) {
+    gcl_rs_graph_slot_alloc_plan plan;
+    if (!gcl_cuda_rs_graph_alloc_slot_plan(g != NULL ? 1 : 0, g ? g->count : 0U, GCL_MAX_GRAPH_NODES, &plan) || !plan.ok) {
+        return 0;
+    }
+    g->count = plan.new_count;
+    if (out_idx) *out_idx = plan.slot_idx;
+    return 1;
+}
+
 static void gcl_capture_push(const GCL6_LAUNCH_EX *ex, CUfunction fn, unsigned int dyn_shmem, int dev, CUstream hStream) {
-    if (!g_cap_graph || g_cap_graph->count >= GCL_MAX_GRAPH_NODES) return;
-    uint32_t idx = g_cap_graph->count++;
+    uint32_t idx = 0U;
+    if (!gcl_graph_alloc_slot(g_cap_graph, &idx)) return;
     g_cap_graph->dev = dev;
     memset(&g_cap_graph->aux[idx], 0, sizeof(g_cap_graph->aux[idx]));
     g_cap_graph->nodes[idx] = *ex;
@@ -9309,8 +9367,8 @@ static void gcl_capture_push(const GCL6_LAUNCH_EX *ex, CUfunction fn, unsigned i
     }
 }
 static void gcl_capture_push_ext(const GCL6_LAUNCH_EX *ex, CUfunction fn, unsigned int dyn_shmem, int dev, CUstream hStream, uint8_t *blob, uint32_t blob_len) {
-    if (!g_cap_graph || g_cap_graph->count >= GCL_MAX_GRAPH_NODES) { free(blob); return; }
-    uint32_t idx = g_cap_graph->count++;
+    uint32_t idx = 0U;
+    if (!gcl_graph_alloc_slot(g_cap_graph, &idx)) { free(blob); return; }
     g_cap_graph->dev = dev;
     memset(&g_cap_graph->aux[idx], 0, sizeof(g_cap_graph->aux[idx]));
     g_cap_graph->aux[idx].kind = 19;
@@ -9326,8 +9384,8 @@ static void gcl_capture_push_ext(const GCL6_LAUNCH_EX *ex, CUfunction fn, unsign
     }
 }
 static void gcl_capture_push_aux(uint8_t kind, uint8_t uc, uint64_t dst, uint64_t src, size_t len, int dev, CUstream hStream) {
-    if (!g_cap_graph || g_cap_graph->count >= GCL_MAX_GRAPH_NODES) return;
-    uint32_t idx = g_cap_graph->count++;
+    uint32_t idx = 0U;
+    if (!gcl_graph_alloc_slot(g_cap_graph, &idx)) return;
     g_cap_graph->dev = dev;
     gcl_graph_aux *a = &g_cap_graph->aux[idx];
     memset(a, 0, sizeof(*a));
@@ -9357,8 +9415,8 @@ static CUresult gcl_capture_peer(CUdeviceptr d, int dst, CUdeviceptr s, int src,
     return CUDA_SUCCESS;
 }
 static void gcl_capture_push_aux32(uint8_t kind, uint32_t val32, uint64_t dst, uint64_t src, size_t len, int dev, CUstream hStream) {
-    if (!g_cap_graph || g_cap_graph->count >= GCL_MAX_GRAPH_NODES) return;
-    uint32_t idx = g_cap_graph->count++;
+    uint32_t idx = 0U;
+    if (!gcl_graph_alloc_slot(g_cap_graph, &idx)) return;
     g_cap_graph->dev = dev;
     gcl_graph_aux *a = &g_cap_graph->aux[idx];
     memset(a, 0, sizeof(*a));
@@ -9369,8 +9427,8 @@ static void gcl_capture_push_aux32(uint8_t kind, uint32_t val32, uint64_t dst, u
     }
 }
 static void gcl_capture_push_memset2d(uint8_t kind, uint32_t val32, uint64_t dst, size_t pitch, size_t width, size_t height, int dev, CUstream hStream) {
-    if (!g_cap_graph || g_cap_graph->count >= GCL_MAX_GRAPH_NODES) return;
-    uint32_t idx = g_cap_graph->count++;
+    uint32_t idx = 0U;
+    if (!gcl_graph_alloc_slot(g_cap_graph, &idx)) return;
     g_cap_graph->dev = dev;
     gcl_graph_aux *a = &g_cap_graph->aux[idx];
     memset(a, 0, sizeof(*a));

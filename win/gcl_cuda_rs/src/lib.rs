@@ -11,6 +11,7 @@ pub mod buf_index;
 pub mod graph_dag;
 pub mod graph_exec;
 pub mod graph_fuse;
+pub mod graph_store;
 pub mod lz4;
 pub mod mem_ops;
 pub mod ptx_jit_opt;

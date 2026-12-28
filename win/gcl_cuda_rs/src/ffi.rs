@@ -28,6 +28,10 @@ use crate::graph_dag::{
     DagNodeDesc, DagScheduleStats, pack_dag_desc, schedule_dag_run, unpack_dag_desc,
     validate_dag_desc, validate_dag_raw,
 };
+use crate::graph_store::{
+    GclAuxClonePlan, GclAuxReleasePlan, GclSlotAllocPlan, plan_alloc_slot, plan_aux_release,
+    plan_clone_aux_flags,
+};
 
 #[inline]
 unsafe fn slice_from_raw<'a, T>(ptr: *const T, len: usize) -> Option<&'a [T]> {
@@ -3523,6 +3527,59 @@ pub extern "C" fn gcl_cuda_rs_ptx_cache_insert(
     }
     0
 }
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_graph_aux_release_plan(
+    kind: u8,
+    flags: u8,
+    src: u64,
+    dst: u64,
+    out: *mut GclAuxReleasePlan,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    unsafe {
+        *out = plan_aux_release(kind, flags, src, dst);
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_graph_alloc_slot_plan(
+    has_graph: i32,
+    current_count: u32,
+    max_nodes: u32,
+    out: *mut GclSlotAllocPlan,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    unsafe {
+        *out = plan_alloc_slot(has_graph != 0, current_count, max_nodes);
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_graph_clone_aux_flags(
+    kind: u8,
+    src_flags: u8,
+    src: u64,
+    dst: u64,
+    len: u64,
+    w: u32,
+    h: u32,
+    out: *mut GclAuxClonePlan,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    unsafe {
+        *out = plan_clone_aux_flags(kind, src_flags, src, dst, len, w, h);
+    }
+    1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3752,5 +3809,30 @@ mod tests {
         assert_eq!(gcl_cuda_rs_vmm_mgr_unmap_next_in_range(0, va, g2m, &mut rel), 1);
         assert_eq!(rel.should_free, 1);
         assert_eq!(rel.drv_handle, 50);
+
+        // Graph aux-node lifecycle & slot policy FFI null guards & roundtrip
+        assert_eq!(gcl_cuda_rs_graph_aux_release_plan(3, 1, 0x1000, 0, ptr::null_mut()), 0);
+        assert_eq!(gcl_cuda_rs_graph_alloc_slot_plan(1, 0, 4096, ptr::null_mut()), 0);
+        assert_eq!(gcl_cuda_rs_graph_clone_aux_flags(3, 1, 0x1000, 0, 64, 0, 0, ptr::null_mut()), 0);
+
+        let mut aux_rel = GclAuxReleasePlan::default();
+        assert_eq!(gcl_cuda_rs_graph_aux_release_plan(3, 1, 0x1000, 0, &mut aux_rel), 1);
+        assert_eq!(aux_rel.action, crate::graph_store::GCL_AUX_REL_FREE_SRC);
+        assert_eq!(aux_rel.new_flags, 0);
+        assert_eq!(gcl_cuda_rs_graph_aux_release_plan(3, aux_rel.new_flags, 0, 0, &mut aux_rel), 1);
+        assert_eq!(aux_rel.action, crate::graph_store::GCL_AUX_REL_NONE);
+
+        let mut slot_plan = GclSlotAllocPlan::default();
+        assert_eq!(gcl_cuda_rs_graph_alloc_slot_plan(1, 4095, 4096, &mut slot_plan), 1);
+        assert_eq!(slot_plan.ok, 1);
+        assert_eq!(slot_plan.slot_idx, 4095);
+        assert_eq!(slot_plan.new_count, 4096);
+        assert_eq!(gcl_cuda_rs_graph_alloc_slot_plan(1, 4096, 4096, &mut slot_plan), 1);
+        assert_eq!(slot_plan.ok, 0);
+
+        let mut clone_plan = GclAuxClonePlan::default();
+        assert_eq!(gcl_cuda_rs_graph_clone_aux_flags(14, 1, 0x2000, 0x3000, 0, 32, 16, &mut clone_plan), 1);
+        assert_eq!(clone_plan.action, crate::graph_store::GCL_AUX_CLONE_DEEP_COPY_SRC);
+        assert_eq!(clone_plan.copy_bytes, 512);
     }
 }

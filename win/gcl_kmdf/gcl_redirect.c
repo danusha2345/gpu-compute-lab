@@ -5,6 +5,21 @@
 #include <stdio.h>
 #include <string.h>
 
+enum {
+    GCL_REDIR_NONE    = 0,
+    GCL_REDIR_NVCUDA  = 1,
+    GCL_REDIR_NVENC   = 2,
+    GCL_REDIR_NVCUVID = 3,
+    GCL_REDIR_NVML    = 4,
+    GCL_REDIR_CUDART  = 5,
+};
+
+extern uint32_t gcl_redirect_classify_dll_a(const char *path);
+extern uint32_t gcl_redirect_classify_dll_w(const uint16_t *path);
+extern size_t   gcl_redirect_build_path_from_module_w(const uint16_t *module_path, uint32_t target, uint16_t *out_buf, size_t out_cap);
+extern int32_t  gcl_redirect_iat_name_matches(const char *import_name, const char *target_name);
+extern int32_t  gcl_redirect_win64_insn_len(const uint8_t *code, size_t max_len);
+
 static HMODULE g_gcl_nvcuda = NULL;
 static HMODULE g_gcl_nvenc  = NULL;
 static HMODULE g_gcl_nvcuvid = NULL;
@@ -21,23 +36,10 @@ static __declspec(thread) int g_in_hook = 0;
 static void init_self_paths(HINSTANCE hinst) {
     DWORD n = GetModuleFileNameW(hinst, g_self_path, MAX_PATH);
     if (!n || n >= MAX_PATH) return;
-    wchar_t dir[MAX_PATH];
-    wcsncpy(dir, g_self_path, MAX_PATH - 1);
-    dir[MAX_PATH - 1] = 0;
-    wchar_t *sep = wcsrchr(dir, L'\\');
-    if (sep) sep[1] = 0;
-    _snwprintf(g_path_nvcuda,  MAX_PATH, L"%snvcuda.dll", dir);
-    _snwprintf(g_path_nvenc,   MAX_PATH, L"%snvEncodeAPI64.dll", dir);
-    _snwprintf(g_path_nvcuvid, MAX_PATH, L"%snvcuvid.dll", dir);
-    _snwprintf(g_path_nvml,    MAX_PATH, L"%snvml.dll", dir);
-}
-
-static int match_dll_w(const wchar_t *s, const wchar_t *a, const wchar_t *b) {
-    if (!s) return 0;
-    const wchar_t *base = wcsrchr(s, L'\\');
-    if (!base) base = wcsrchr(s, L'/');
-    base = base ? base + 1 : s;
-    return _wcsicmp(base, a) == 0 || _wcsicmp(base, b) == 0;
+    gcl_redirect_build_path_from_module_w((const uint16_t *)g_self_path, GCL_REDIR_NVCUDA,  (uint16_t *)g_path_nvcuda,  MAX_PATH);
+    gcl_redirect_build_path_from_module_w((const uint16_t *)g_self_path, GCL_REDIR_NVENC,   (uint16_t *)g_path_nvenc,   MAX_PATH);
+    gcl_redirect_build_path_from_module_w((const uint16_t *)g_self_path, GCL_REDIR_NVCUVID, (uint16_t *)g_path_nvcuvid, MAX_PATH);
+    gcl_redirect_build_path_from_module_w((const uint16_t *)g_self_path, GCL_REDIR_NVML,    (uint16_t *)g_path_nvml,    MAX_PATH);
 }
 
 typedef HMODULE (WINAPI *fn_LLEW)(LPCWSTR, HANDLE, DWORD);
@@ -51,68 +53,14 @@ static void *g_p_llea = NULL;
 static void *g_p_gpa = NULL;
 static __declspec(thread) int g_in_gpa = 0;
 
-static int match_dll_a(const char *s, const char *a, const char *b) {
-    if (!s) return 0;
-    const char *base = strrchr(s, '\\');
-    if (!base) base = strrchr(s, '/');
-    base = base ? base + 1 : s;
-    return _stricmp(base, a) == 0 || _stricmp(base, b) == 0;
-}
-
 static uint8_t *g_tramp_page = NULL;
 static size_t   g_tramp_off  = 0;
-
-/* Minimal Win64 prologue instruction length decoder (safe for non-RIP-relative prologues). */
-static int win64_insn_len(const uint8_t *p) {
-    int len = 0;
-    uint8_t rex = 0;
-    if ((p[0] & 0xF0) == 0x40) { rex = p[0]; len++; p++; }
-    uint8_t op = p[0];
-    if (op >= 0x50 && op <= 0x5F) return len + 1; /* push/pop reg */
-    if (op == 0x90) return len + 1;               /* nop */
-    if (op == 0x89 || op == 0x8B || op == 0x8D || op == 0x33 || op == 0x31) {
-        uint8_t modrm = p[1];
-        uint8_t mod = modrm >> 6, rm = modrm & 7;
-        if (mod == 0 && rm == 5) return -1; /* RIP-relative: abort */
-        int extra = 2;
-        if (mod != 3 && rm == 4) { /* SIB */
-            uint8_t sib = p[2];
-            extra++;
-            if (mod == 0 && (sib & 7) == 5) extra += 4;
-        }
-        if (mod == 1) extra += 1;
-        else if (mod == 2) extra += 4;
-        return len + extra;
-    }
-    if (op == 0x83) { /* sub/add rsp, imm8 */
-        uint8_t modrm = p[1];
-        if ((modrm >> 6) == 3) return len + 3;
-        return -1;
-    }
-    if (op == 0x81) { /* sub/add rsp, imm32 */
-        uint8_t modrm = p[1];
-        if ((modrm >> 6) == 3) return len + 6;
-        return -1;
-    }
-    if (op == 0xC7) { /* mov [reg+disp], imm32 */
-        uint8_t modrm = p[1];
-        uint8_t mod = modrm >> 6, rm = modrm & 7;
-        if (mod == 0 && rm == 5) return -1;
-        int extra = 2;
-        if (mod != 3 && rm == 4) extra++;
-        if (mod == 1) extra += 1;
-        else if (mod == 2) extra += 4;
-        return len + extra + 4;
-    }
-    (void)rex;
-    return -1;
-}
 
 static void *make_trampoline(void *target, void *detour) {
     const uint8_t *p = (const uint8_t *)target;
     int copy_len = 0;
     while (copy_len < 12) {
-        int il = win64_insn_len(p + copy_len);
+        int il = gcl_redirect_win64_insn_len(p + copy_len, (size_t)(32 - copy_len));
         if (il <= 0 || copy_len + il > 32) return NULL;
         copy_len += il;
     }
@@ -179,7 +127,7 @@ static void rebind_iat(HMODULE mod, const char *dll_name, HMODULE repl) {
     IMAGE_IMPORT_DESCRIPTOR *imp = (IMAGE_IMPORT_DESCRIPTOR *)(base + dir->VirtualAddress);
     for (; imp->Name; imp++) {
         const char *name = (const char *)(base + imp->Name);
-        if (_stricmp(name, dll_name) != 0) continue;
+        if (!gcl_redirect_iat_name_matches(name, dll_name)) continue;
         IMAGE_THUNK_DATA64 *orig = (IMAGE_THUNK_DATA64 *)(base + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
         IMAGE_THUNK_DATA64 *iat  = (IMAGE_THUNK_DATA64 *)(base + imp->FirstThunk);
         for (; orig->u1.AddressOfData; orig++, iat++) {
@@ -241,14 +189,11 @@ static HMODULE load_redir(HMODULE *slot, const wchar_t *path) {
 
 static HMODULE WINAPI hook_LLEW(LPCWSTR name, HANDLE h, DWORD f) {
     if (!g_in_hook) {
-        if (match_dll_w(name, L"nvcuda.dll", L"nvcuda"))
-            return load_redir(&g_gcl_nvcuda, g_path_nvcuda);
-        if (match_dll_w(name, L"nvEncodeAPI64.dll", L"nvEncodeAPI64"))
-            return load_redir(&g_gcl_nvenc, g_path_nvenc);
-        if (match_dll_w(name, L"nvcuvid.dll", L"nvcuvid"))
-            return load_redir(&g_gcl_nvcuvid, g_path_nvcuvid);
-        if (match_dll_w(name, L"nvml.dll", L"nvml"))
-            return load_redir(&g_gcl_nvml, g_path_nvml);
+        uint32_t target = gcl_redirect_classify_dll_w((const uint16_t *)name);
+        if (target == GCL_REDIR_NVCUDA)  return load_redir(&g_gcl_nvcuda,  g_path_nvcuda);
+        if (target == GCL_REDIR_NVENC)   return load_redir(&g_gcl_nvenc,   g_path_nvenc);
+        if (target == GCL_REDIR_NVCUVID) return load_redir(&g_gcl_nvcuvid, g_path_nvcuvid);
+        if (target == GCL_REDIR_NVML)    return load_redir(&g_gcl_nvml,    g_path_nvml);
         /* Pre-load our nvcuda.dll before any dynamic DLL load so its static IAT binds to us instead of System32 */
         if (!g_gcl_nvcuda && g_path_nvcuda[0] && !(f & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE)))
             load_redir(&g_gcl_nvcuda, g_path_nvcuda);
@@ -278,14 +223,11 @@ static HMODULE WINAPI hook_LLEW(LPCWSTR name, HANDLE h, DWORD f) {
 
 static HMODULE WINAPI hook_LLEA(LPCSTR name, HANDLE h, DWORD f) {
     if (!g_in_hook) {
-        if (match_dll_a(name, "nvcuda.dll", "nvcuda"))
-            return load_redir(&g_gcl_nvcuda, g_path_nvcuda);
-        if (match_dll_a(name, "nvEncodeAPI64.dll", "nvEncodeAPI64"))
-            return load_redir(&g_gcl_nvenc, g_path_nvenc);
-        if (match_dll_a(name, "nvcuvid.dll", "nvcuvid"))
-            return load_redir(&g_gcl_nvcuvid, g_path_nvcuvid);
-        if (match_dll_a(name, "nvml.dll", "nvml"))
-            return load_redir(&g_gcl_nvml, g_path_nvml);
+        uint32_t target = gcl_redirect_classify_dll_a(name);
+        if (target == GCL_REDIR_NVCUDA)  return load_redir(&g_gcl_nvcuda,  g_path_nvcuda);
+        if (target == GCL_REDIR_NVENC)   return load_redir(&g_gcl_nvenc,   g_path_nvenc);
+        if (target == GCL_REDIR_NVCUVID) return load_redir(&g_gcl_nvcuvid, g_path_nvcuvid);
+        if (target == GCL_REDIR_NVML)    return load_redir(&g_gcl_nvml,    g_path_nvml);
     }
     g_in_hook = 1;
     HMODULE r;

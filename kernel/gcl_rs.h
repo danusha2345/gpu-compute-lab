@@ -588,6 +588,142 @@ uint32_t gcl_rs_ufsm_check_post_flr_pci(uint32_t identity,
 uint32_t gcl_rs_ufsm_eval_post_flr_quiesce(const struct gcl_rs_ufsm_quiesce_in *input,
 					   uint32_t *out_quiesced);
 
+/* ===================== Falcon / RISC-V / SEC2 Transport FFI (kernel/falcon_610.rs) ===================== */
+
+#define GCL_RS_FALCON_OK                         0u
+#define GCL_RS_FALCON_ERR_EINVAL                 1u
+#define GCL_RS_FALCON_ERR_ERANGE                 2u
+
+#define GCL_RS_FALCON_POLL_MATCH                 0u
+#define GCL_RS_FALCON_POLL_PENDING               1u
+#define GCL_RS_FALCON_POLL_INACCESSIBLE          2u
+
+#define GCL_RS_FALCON_PMC_BOOT_0                 0x00000000u
+#define GCL_RS_FALCON_REG_MAILBOX0               0x00000040u
+#define GCL_RS_FALCON_REG_MAILBOX1               0x00000044u
+#define GCL_RS_FALCON_REG_RM                     0x00000084u
+#define GCL_RS_FALCON_REG_HWCFG2                 0x000000f4u
+#define GCL_RS_FALCON_REG_CPUCTL                 0x00000100u
+#define GCL_RS_FALCON_REG_BOOTVEC                0x00000104u
+#define GCL_RS_FALCON_REG_HWCFG                  0x00000108u
+#define GCL_RS_FALCON_REG_DMACTL                 0x0000010cu
+#define GCL_RS_FALCON_REG_DMATRFBASE             0x00000110u
+#define GCL_RS_FALCON_REG_DMATRFMOFFS            0x00000114u
+#define GCL_RS_FALCON_REG_DMATRFCMD              0x00000118u
+#define GCL_RS_FALCON_REG_DMATRFFBOFFS           0x0000011cu
+#define GCL_RS_FALCON_REG_DMATRFBASE1            0x00000128u
+#define GCL_RS_FALCON_REG_CPUCTL_ALIAS           0x00000130u
+#define GCL_RS_FALCON_REG_IMEMC                  0x00000180u
+#define GCL_RS_FALCON_REG_IMEMD                  0x00000184u
+#define GCL_RS_FALCON_REG_IMEMT                  0x00000188u
+#define GCL_RS_FALCON_REG_DMEMC                  0x000001c0u
+#define GCL_RS_FALCON_REG_DMEMD                  0x000001c4u
+#define GCL_RS_FALCON_REG_ENGINE                 0x000003c0u
+
+#define GCL_RS_FBIF_REG_CTL                      0x00000024u
+#define GCL_RS_FALCON2_REG_MOD_SEL               0x00000180u
+#define GCL_RS_FALCON2_REG_BROM_CURR_UCODE_ID    0x00000198u
+#define GCL_RS_FALCON2_REG_BROM_ENGIDMASK        0x0000019cu
+#define GCL_RS_FALCON2_REG_BROM_PARAADDR         0x00000210u
+#define GCL_RS_RISCV_REG_BCR_CTRL                0x00000668u
+
+#define GCL_RS_FALCON_ENGINE_RESET_BIT           (1u << 0)
+#define GCL_RS_FALCON_ENGINE_PROPAGATION_CYCLES  10u
+#define GCL_RS_FALCON_HWCFG2_RISCV_BIT           (1u << 10)
+#define GCL_RS_FALCON_HWCFG2_MEM_SCRUBBING_BIT   (1u << 12)
+#define GCL_RS_FALCON_HWCFG2_RESET_READY_BIT     (1u << 31)
+#define GCL_RS_RISCV_BCR_CTRL_FALCON_MASK        0x11u
+#define GCL_RS_RISCV_BCR_CTRL_FALCON_EXPECT      0x01u
+#define GCL_RS_FALCON_CPUCTL_STARTCPU_BIT        (1u << 1)
+#define GCL_RS_FALCON_CPUCTL_HALTED_BIT          (1u << 4)
+#define GCL_RS_FALCON_DMATRFCMD_FULL_BIT         (1u << 0)
+#define GCL_RS_FALCON_DMATRFCMD_IDLE_BIT         (1u << 1)
+#define GCL_RS_FALCON_DMA_CHUNK_BYTES            256u
+#define GCL_RS_FALCON_LOADER_CODE_BYTES          512u
+#define GCL_RS_FALCON_LOADER_DESC_WORDS          21u
+#define GCL_RS_FALCON_LOADER_BOOTVEC             0xfd00u
+
+struct gcl_rs_falcon_dma_plan {
+	uint32_t base_lo;
+	uint32_t base_hi;
+	uint32_t chunks;
+	uint32_t rounded_size;
+};
+
+struct gcl_rs_falcon_hs_in {
+	uint64_t dma;
+	uint32_t code_off;
+	uint32_t code_size;
+	uint32_t code_va;
+	uint32_t code_pa;
+	uint32_t os_code_off;
+	uint32_t os_code_size;
+	uint32_t data_off;
+	uint32_t data_size;
+	uint32_t data_pa;
+	uint32_t sig_dmem;
+	uint32_t engine_mask;
+	uint32_t ucode_id;
+};
+
+struct gcl_rs_falcon_hs_plan {
+	uint64_t code_src;
+	uint64_t os_code_src;
+	uint64_t data_src;
+	uint32_t os_dma_cmd;
+	uint32_t code_dma_cmd;
+	uint32_t data_dma_cmd;
+	uint32_t brom_paraaddr;
+	uint32_t brom_engidmask;
+	uint32_t brom_curr_ucode_id;
+	uint32_t brom_mod_sel;
+	uint32_t bootvec;
+};
+
+struct gcl_rs_falcon_loader_in {
+	uint64_t dma;
+	uint64_t loader_size;
+	uint32_t has_loader;
+	uint32_t data_off;
+	uint32_t imem_pa;
+	uint32_t imem_ns_size;
+	uint32_t imem_sec_pa;
+	uint32_t imem_sec_size;
+	uint32_t dmem_size;
+	uint32_t _pad0;
+};
+
+uint32_t gcl_rs_falcon_inaccessible(uint32_t value);
+uint32_t gcl_rs_falcon_poll_eval(uint32_t read_err, uint32_t value,
+				 uint32_t mask, uint32_t expect);
+uint32_t gcl_rs_falcon_reg_addr(uint32_t base, uint32_t reg_offset);
+uint32_t gcl_rs_falcon_fbif_transcfg_addr(uint32_t fbif_base, uint32_t index);
+uint32_t gcl_rs_falcon_engine_reset_val(uint32_t engine, uint32_t assert_reset);
+uint32_t gcl_rs_falcon_has_riscv(uint32_t hwcfg2);
+uint32_t gcl_rs_falcon_riscv_needs_switch(uint32_t bcr_ctrl);
+uint32_t gcl_rs_falcon_cpuctl_is_halted(uint32_t cpuctl);
+uint32_t gcl_rs_falcon_cpuctl_start_addr(uint32_t base, uint32_t cpuctl);
+uint32_t gcl_rs_falcon_fbif_ctl_enable_phys(uint32_t ctl);
+uint32_t gcl_rs_falcon_fbif_transcfg_phys_coh(uint32_t transcfg);
+uint32_t gcl_rs_falcon_dmactl_disable_ctx_req(uint32_t dmactl);
+uint32_t gcl_rs_falcon_dma_valid(uint32_t dest, uint32_t mem_off,
+				 uint64_t src, uint32_t size);
+uint32_t gcl_rs_falcon_dma_plan(uint32_t dest, uint32_t mem_off,
+				uint64_t src, uint32_t size,
+				struct gcl_rs_falcon_dma_plan *out);
+uint32_t gcl_rs_falcon_hs_plan(const struct gcl_rs_falcon_hs_in *input,
+			       struct gcl_rs_falcon_hs_plan *out);
+uint32_t gcl_rs_falcon_loader_validate(const struct gcl_rs_falcon_loader_in *input);
+uint32_t gcl_rs_falcon_loader_imem_dst(uint32_t hwcfg, uint32_t *out_dst);
+uint32_t gcl_rs_falcon_loader_pack_desc(const struct gcl_rs_falcon_loader_in *input,
+					uint32_t *out_desc, uint32_t desc_words);
+uint32_t gcl_rs_falcon_dmemc_cmd(uint32_t offset, uint32_t auto_inc_write);
+uint32_t gcl_rs_falcon_imemc_cmd(uint32_t offset, uint32_t auto_inc_write,
+				 uint32_t secure);
+uint32_t gcl_rs_falcon_imem_tag(uint32_t addr);
+uint32_t gcl_rs_falcon_loader_imem_tag(uint32_t byte_off);
+uint32_t gcl_rs_falcon_dma_cmd(uint32_t imem, uint32_t secure);
+
 #ifdef __cplusplus
 }
 #endif

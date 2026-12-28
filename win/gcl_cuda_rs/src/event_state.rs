@@ -60,31 +60,17 @@ const _: () = {
 /// Returns `CUDA_SUCCESS` (`0`) or `CUDA_ERROR_INVALID_VALUE` (`1`).
 #[inline]
 pub const fn event_validate_create(flags: u32) -> i32 {
-    if (flags & !CU_EVENT_VALID_FLAGS_MASK) != 0 {
-        return CUDA_ERROR_INVALID_VALUE;
-    }
-    if (flags & CU_EVENT_INTERPROCESS) != 0 && (flags & CU_EVENT_DISABLE_TIMING) == 0 {
-        return CUDA_ERROR_INVALID_VALUE;
-    }
-    CUDA_SUCCESS
+    crate::ctx_stream::event_validate_flags(flags)
 }
 
 #[inline]
 pub const fn event_validate_record_flags(flags: u32) -> i32 {
-    if (flags & !CU_EVENT_RECORD_EXTERNAL) != 0 {
-        CUDA_ERROR_INVALID_VALUE
-    } else {
-        CUDA_SUCCESS
-    }
+    crate::ctx_stream::event_validate_record_flags(flags)
 }
 
 #[inline]
 pub const fn event_validate_wait_flags(flags: u32) -> i32 {
-    if (flags & !CU_EVENT_WAIT_EXTERNAL) != 0 {
-        CUDA_ERROR_INVALID_VALUE
-    } else {
-        CUDA_SUCCESS
-    }
+    crate::ctx_stream::event_validate_wait_flags(flags)
 }
 
 /// Computes elapsed milliseconds between two QPC timestamps for `cuEventElapsedTime`.
@@ -100,18 +86,19 @@ pub fn event_elapsed_ms(
     start_flags: u32,
     end_flags: u32,
 ) -> Result<f32, i32> {
-    if start_dev != end_dev
-        || !start_recorded
-        || !end_recorded
-        || ((start_flags | end_flags) & CU_EVENT_DISABLE_TIMING) != 0
-    {
-        return Err(CUDA_ERROR_INVALID_HANDLE);
-    }
-    if qpc_freq == 0 {
-        return Err(CUDA_ERROR_INVALID_VALUE);
-    }
-    let delta_ticks = end_ticks.wrapping_sub(start_ticks) as i64;
-    Ok(((delta_ticks as f64) * 1000.0 / (qpc_freq as f64)) as f32)
+    crate::ctx_stream::event_elapsed_time_ms(
+        start_ticks,
+        end_ticks,
+        qpc_freq,
+        start_dev,
+        end_dev,
+        start_recorded,
+        end_recorded,
+        true,
+        true,
+        start_flags,
+        end_flags,
+    )
 }
 
 /// Plans the synchronization action for `cuStreamWaitEvent`.

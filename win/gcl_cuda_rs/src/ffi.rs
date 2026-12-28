@@ -4537,6 +4537,128 @@ mod tests {
         assert_eq!(gcl_cuda_rs_elf64_validate_sections(ptr::null(), 64, &mut eh), 0);
         assert_eq!(gcl_cuda_rs_elf64_sm_arch(ptr::null(), 64), 0);
     }
+
+    #[test]
+    fn ctx_stream_ffi_roundtrip() {
+        use crate::ctx_stream::{
+            GclJitOptions, CUDA_ERROR_INVALID_DEVICE, CUDA_ERROR_INVALID_VALUE,
+            CUDA_ERROR_NOT_READY, CUDA_SUCCESS, CU_CTX_SCHED_BLOCKING_SYNC, CU_JIT_MAX_REGISTERS,
+            CU_JIT_OPTIMIZATION_LEVEL, CU_JIT_TARGET, CU_STREAM_NON_BLOCKING,
+        };
+        use core::ptr;
+
+        assert_eq!(gcl_cuda_rs_stream_validate_flags(0), CUDA_SUCCESS);
+        assert_eq!(
+            gcl_cuda_rs_stream_validate_flags(CU_STREAM_NON_BLOCKING),
+            CUDA_SUCCESS
+        );
+        assert_eq!(gcl_cuda_rs_stream_validate_flags(2), CUDA_ERROR_INVALID_VALUE);
+        assert_eq!(gcl_cuda_rs_stream_clamp_priority(-12), -5);
+        assert_eq!(gcl_cuda_rs_stream_clamp_priority(9), 0);
+        let mut least = -99i32;
+        let mut greatest = 99i32;
+        assert_eq!(
+            gcl_cuda_rs_ctx_stream_priority_range(&mut least, &mut greatest),
+            CUDA_SUCCESS
+        );
+        assert_eq!((least, greatest), (0, -5));
+
+        assert_eq!(gcl_cuda_rs_ctx_event_validate_record_flags(0), CUDA_SUCCESS);
+        assert_eq!(gcl_cuda_rs_ctx_event_validate_record_flags(1), CUDA_SUCCESS);
+        assert_eq!(
+            gcl_cuda_rs_ctx_event_validate_record_flags(2),
+            CUDA_ERROR_INVALID_VALUE
+        );
+
+        let mut ms = -1.0f32;
+        assert_eq!(
+            gcl_cuda_rs_ctx_event_elapsed_ms(0, 10_000, 10_000_000, 0, 0, 1, 1, 1, 1, 0, 0, &mut ms),
+            CUDA_SUCCESS
+        );
+        assert!((ms - 1.0).abs() < 1e-5);
+        assert_eq!(
+            gcl_cuda_rs_ctx_event_elapsed_ms(0, 10_000, 10_000_000, 0, 0, 1, 1, 1, 0, 0, 0, &mut ms),
+            CUDA_ERROR_NOT_READY
+        );
+        assert_eq!(
+            gcl_cuda_rs_ctx_event_elapsed_ms(
+                0,
+                10_000,
+                10_000_000,
+                0,
+                0,
+                1,
+                1,
+                1,
+                1,
+                0,
+                0,
+                ptr::null_mut()
+            ),
+            CUDA_ERROR_INVALID_VALUE
+        );
+
+        // Primary context state machine FFI
+        gcl_cuda_rs_pctx_clear_all();
+        let mut flags = 99u32;
+        let mut active = 99i32;
+        assert_eq!(
+            gcl_cuda_rs_pctx_get_state(0, 4, &mut flags, &mut active),
+            CUDA_SUCCESS
+        );
+        assert_eq!((flags, active), (0, 0));
+        assert_eq!(
+            gcl_cuda_rs_pctx_set_flags(0, 4, CU_CTX_SCHED_BLOCKING_SYNC),
+            CUDA_SUCCESS
+        );
+        let mut rc = 0u32;
+        assert_eq!(gcl_cuda_rs_pctx_retain(0, 4, &mut rc), CUDA_SUCCESS);
+        assert_eq!(rc, 1);
+        assert_eq!(
+            gcl_cuda_rs_pctx_get_state(0, 4, &mut flags, &mut active),
+            CUDA_SUCCESS
+        );
+        assert_eq!((flags, active), (CU_CTX_SCHED_BLOCKING_SYNC, 1));
+        let mut became_inactive = 0i32;
+        assert_eq!(
+            gcl_cuda_rs_pctx_release(0, 4, &mut rc, &mut became_inactive),
+            CUDA_SUCCESS
+        );
+        assert_eq!((rc, became_inactive), (0, 1));
+        assert_eq!(gcl_cuda_rs_pctx_retain(0, 4, &mut rc), CUDA_SUCCESS);
+        assert_eq!(gcl_cuda_rs_pctx_reset(0, 4), CUDA_SUCCESS);
+        assert_eq!(
+            gcl_cuda_rs_pctx_get_state(0, 4, &mut flags, &mut active),
+            CUDA_SUCCESS
+        );
+        assert_eq!((flags, active), (CU_CTX_SCHED_BLOCKING_SYNC, 0));
+        assert_eq!(
+            gcl_cuda_rs_pctx_retain(4, 4, ptr::null_mut()),
+            CUDA_ERROR_INVALID_DEVICE
+        );
+        gcl_cuda_rs_pctx_clear_all();
+
+        // JIT option parser FFI
+        let mut jopt = GclJitOptions::default();
+        assert_eq!(
+            gcl_cuda_rs_jit_parse_options(0, ptr::null(), ptr::null(), &mut jopt),
+            CUDA_SUCCESS
+        );
+        assert_eq!(
+            gcl_cuda_rs_jit_parse_options(1, ptr::null(), ptr::null(), &mut jopt),
+            CUDA_ERROR_INVALID_VALUE
+        );
+        let opts = [CU_JIT_TARGET, CU_JIT_OPTIMIZATION_LEVEL, CU_JIT_MAX_REGISTERS];
+        let vals = [89u64, 4, 128];
+        assert_eq!(
+            gcl_cuda_rs_jit_parse_options(3, opts.as_ptr(), vals.as_ptr(), &mut jopt),
+            CUDA_SUCCESS
+        );
+        assert_eq!(jopt.target_sm, 89);
+        assert_eq!(jopt.opt_level, 4);
+        assert_eq!(jopt.max_registers, 128);
+        assert_eq!(jopt.parsed_count, 3);
+    }
 }
 
 // ============================================================================
@@ -4785,4 +4907,194 @@ pub extern "C" fn gcl_cuda_rs_elf64_sm_arch(data: *const u8, len: usize) -> u32 
     crate::fatbin_parse::parse_elf64_header(bytes)
         .map(|h| u32::from(h.sm_arch))
         .unwrap_or(0)
+}
+
+// ============================================================================
+// Context / Stream / Event / JIT Option FFI (ctx_stream.rs)
+// ============================================================================
+
+static G_PRIMARY_CTX: SpinLock<crate::ctx_stream::PrimaryCtxTable> =
+    SpinLock::new(crate::ctx_stream::PrimaryCtxTable::new());
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_stream_validate_flags(flags: u32) -> i32 {
+    crate::ctx_stream::stream_validate_flags(flags)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_stream_clamp_priority(priority: i32) -> i32 {
+    crate::ctx_stream::stream_clamp_priority(priority)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ctx_stream_priority_range(
+    out_least: *mut i32,
+    out_greatest: *mut i32,
+) -> i32 {
+    let (least, greatest) = crate::ctx_stream::stream_priority_range();
+    if !out_least.is_null() && out_least.is_aligned() {
+        unsafe { out_least.write(least) };
+    }
+    if !out_greatest.is_null() && out_greatest.is_aligned() {
+        unsafe { out_greatest.write(greatest) };
+    }
+    crate::ctx_stream::CUDA_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ctx_event_validate_record_flags(flags: u32) -> i32 {
+    crate::ctx_stream::event_validate_record_flags(flags)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ctx_event_elapsed_ms(
+    start_ticks: u64,
+    end_ticks: u64,
+    qpc_freq: u64,
+    start_dev: i32,
+    end_dev: i32,
+    start_recorded: i32,
+    end_recorded: i32,
+    start_complete: i32,
+    end_complete: i32,
+    start_flags: u32,
+    end_flags: u32,
+    out_ms: *mut f32,
+) -> i32 {
+    if out_ms.is_null() || !out_ms.is_aligned() {
+        return crate::ctx_stream::CUDA_ERROR_INVALID_VALUE;
+    }
+    match crate::ctx_stream::event_elapsed_time_ms(
+        start_ticks,
+        end_ticks,
+        qpc_freq,
+        start_dev,
+        end_dev,
+        start_recorded != 0,
+        end_recorded != 0,
+        start_complete != 0,
+        end_complete != 0,
+        start_flags,
+        end_flags,
+    ) {
+        Ok(ms) => {
+            unsafe { out_ms.write(ms) };
+            crate::ctx_stream::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_pctx_clear_all() {
+    let mut tbl = G_PRIMARY_CTX.lock();
+    tbl.clear();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_pctx_retain(
+    dev: i32,
+    ndevs: i32,
+    out_refcount: *mut u32,
+) -> i32 {
+    let mut tbl = G_PRIMARY_CTX.lock();
+    match tbl.retain(dev, ndevs) {
+        Ok(rc) => {
+            if !out_refcount.is_null() && out_refcount.is_aligned() {
+                unsafe { out_refcount.write(rc) };
+            }
+            crate::ctx_stream::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_pctx_release(
+    dev: i32,
+    ndevs: i32,
+    out_refcount: *mut u32,
+    out_became_inactive: *mut i32,
+) -> i32 {
+    let mut tbl = G_PRIMARY_CTX.lock();
+    match tbl.release(dev, ndevs) {
+        Ok((rc, inactive)) => {
+            if !out_refcount.is_null() && out_refcount.is_aligned() {
+                unsafe { out_refcount.write(rc) };
+            }
+            if !out_became_inactive.is_null() && out_became_inactive.is_aligned() {
+                unsafe { out_became_inactive.write(i32::from(inactive)) };
+            }
+            crate::ctx_stream::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_pctx_set_flags(dev: i32, ndevs: i32, flags: u32) -> i32 {
+    let mut tbl = G_PRIMARY_CTX.lock();
+    tbl.set_flags(dev, ndevs, flags)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_pctx_reset(dev: i32, ndevs: i32) -> i32 {
+    let mut tbl = G_PRIMARY_CTX.lock();
+    tbl.reset(dev, ndevs)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_pctx_get_state(
+    dev: i32,
+    ndevs: i32,
+    out_flags: *mut u32,
+    out_active: *mut i32,
+) -> i32 {
+    let tbl = G_PRIMARY_CTX.lock();
+    match tbl.get_state(dev, ndevs) {
+        Ok((flags, active)) => {
+            if !out_flags.is_null() && out_flags.is_aligned() {
+                unsafe { out_flags.write(flags) };
+            }
+            if !out_active.is_null() && out_active.is_aligned() {
+                unsafe { out_active.write(active) };
+            }
+            crate::ctx_stream::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_jit_parse_options(
+    num_options: u32,
+    options: *const u32,
+    option_values: *const u64,
+    out: *mut crate::ctx_stream::GclJitOptions,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        return crate::ctx_stream::CUDA_ERROR_INVALID_VALUE;
+    }
+    let n = num_options as usize;
+    if n == 0 {
+        unsafe { out.write(crate::ctx_stream::GclJitOptions::default()) };
+        return crate::ctx_stream::CUDA_SUCCESS;
+    }
+    if n > crate::ctx_stream::MAX_JIT_OPTIONS {
+        return crate::ctx_stream::CUDA_ERROR_INVALID_VALUE;
+    }
+    let Some(opts) = (unsafe { slice_from_raw(options, n) }) else {
+        return crate::ctx_stream::CUDA_ERROR_INVALID_VALUE;
+    };
+    let Some(vals) = (unsafe { slice_from_raw(option_values, n) }) else {
+        return crate::ctx_stream::CUDA_ERROR_INVALID_VALUE;
+    };
+    match crate::ctx_stream::parse_jit_options(opts, vals) {
+        Ok(parsed) => {
+            unsafe { out.write(parsed) };
+            crate::ctx_stream::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
 }

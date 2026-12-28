@@ -5,6 +5,7 @@ pub mod errors;
 pub mod ffi;
 pub mod launch;
 pub mod memcpy;
+pub mod redirect;
 pub mod runtime;
 
 #[cfg(not(any(test, feature = "std")))]

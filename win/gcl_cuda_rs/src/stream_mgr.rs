@@ -215,7 +215,8 @@ impl StreamManager {
     }
 
     pub fn create(&mut self, dev: i32, flags: u32, priority: i32) -> Result<GclStreamInfo, i32> {
-        let clamped_prio = priority.clamp(-5, 0);
+        let (norm_flags, clamped_prio) =
+            crate::ctx_stream::stream_validate_and_normalize(flags, priority)?;
         let mut free_idx = None;
         for (i, s) in self.slots.iter().enumerate() {
             if !s.used && !s.destroying {
@@ -235,7 +236,7 @@ impl StreamManager {
         slot.used = true;
         slot.gen_id = next_gen;
         slot.handle = handle;
-        slot.flags = flags;
+        slot.flags = norm_flags;
         slot.priority = clamped_prio;
         slot.dev = dev;
         slot.stream_id = sid;

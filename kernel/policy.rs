@@ -89,6 +89,8 @@ mod fw_prep_610;
 mod hw_packets;
 #[cfg(any(test, gcl_hardware))]
 mod unlock_fsm;
+#[cfg(any(test, gcl_hardware))]
+mod falcon_610;
 
 const VGA: u32 = 0x0300;
 const COMPUTE_3D: u32 = 0x0302;

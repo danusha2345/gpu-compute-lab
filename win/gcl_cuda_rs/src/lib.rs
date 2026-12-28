@@ -1,6 +1,7 @@
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 
 pub mod cond_graph;
+pub mod ctx_stream;
 pub mod dev_arch;
 pub mod elf_info;
 pub mod event_state;

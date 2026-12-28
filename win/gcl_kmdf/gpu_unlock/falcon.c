@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Falcon register transport. Firmware policy and ownership belong to the caller. */
+/* Thin Falcon MMIO transport wrapper around freestanding Rust logic
+ * (`kernel/falcon_610.rs`, linked via `gcl_policy.obj`).
+ * Keeps only MMIO reads/writes, DMA barriers, logging, and poll delay loops in C.
+ */
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/device.h>
@@ -7,20 +10,28 @@
 #include <linux/timekeeping.h>
 
 #include "falcon.h"
-#include "prep_610.h"
-#include "registers.h"
+#include "../../../kernel/gcl_rs.h"
 
-static int falcon_read(const struct gu_falcon_io *io, u32 offset, u32 *value)
+static int falcon_r(const struct gu_falcon_io *io, u32 base, u32 reg, u32 *value)
 {
-	return io->read(io->context, offset, value);
+	return io->read(io->context, gcl_rs_falcon_reg_addr(base, reg), value);
 }
-static void falcon_write(const struct gu_falcon_io *io, u32 offset, u32 value)
+
+static void falcon_w(const struct gu_falcon_io *io, u32 base, u32 reg, u32 value)
 {
-	io->write(io->context, offset, value);
+	io->write(io->context, gcl_rs_falcon_reg_addr(base, reg), value);
 }
+
 static bool inaccessible(u32 value)
 {
-	return value == ~0u || (value & 0xffff0000u) == 0xbadf0000u;
+	return gcl_rs_falcon_inaccessible(value) != 0;
+}
+
+static int falcon_rc_to_errno(u32 rc)
+{
+	if (rc == GCL_RS_FALCON_OK)
+		return 0;
+	return rc == GCL_RS_FALCON_ERR_ERANGE ? -ERANGE : -EINVAL;
 }
 
 int gu_falcon_poll(const struct gu_falcon_io *io, u32 offset, u32 mask, u32 expect,
@@ -30,21 +41,20 @@ int gu_falcon_poll(const struct gu_falcon_io *io, u32 offset, u32 mask, u32 expe
 	u32 value = 0;
 
 	for (;;) {
-		int ret = falcon_read(io, offset, &value);
+		int ret = io->read(io->context, offset, &value);
+		u32 eval;
 
 		if (last)
 			*last = value;
-		if (ret || value == ~0u ||
-		    (value & 0xffff0000u) == 0xbadf0000u) {
+		eval = gcl_rs_falcon_poll_eval(ret != 0, value, mask, expect);
+		if (eval == GCL_RS_FALCON_POLL_INACCESSIBLE) {
 			dev_err(io->dev, "poll inaccessible: reg=%#x last=%#x mask=%#x expected=%#x budget_us=%u\n",
 				offset, value, mask, expect, budget_us);
 			return -EIO;
 		}
-		if ((value & mask) == expect)
+		if (eval == GCL_RS_FALCON_POLL_MATCH)
 			return 0;
 		if (ktime_compare(ktime_get(), deadline) >= 0) {
-			/* Console loglevel hides info. A tolerated timeout must not
-			 * look like the failure that stopped the boot. */
 			if (!timeout_is_failure) {
 				dev_dbg(io->dev, "poll timeout tolerated: reg=%#x last=%#x mask=%#x expected=%#x budget_us=%u\n",
 					offset, value, mask, expect, budget_us);
@@ -62,24 +72,21 @@ int gu_falcon_engine_reset(const struct gu_falcon_io *io, u32 base,
 			   const char *phase, u32 *hwcfg_out,
 			   struct gu_falcon_evidence *evidence)
 {
+	u32 eng_reg = gcl_rs_falcon_reg_addr(base, GCL_RS_FALCON_REG_ENGINE);
+	u32 engine, before, write_val, first = 0, hwcfg, last = 0;
 	unsigned int j;
-	u32 engine, before, first = 0, hwcfg, last = 0;
 	int ret;
 
 	memset(evidence, 0, sizeof(*evidence));
-	if (falcon_read(io, base + GU_FALCON_ENGINE_OFFSET, &engine) || inaccessible(engine))
+	if (falcon_r(io, base, GCL_RS_FALCON_REG_ENGINE, &engine) || inaccessible(engine))
 		return -ENODEV;
 	before = engine;
+	write_val = gcl_rs_falcon_engine_reset_val(engine, 1);
 	dev_dbg(io->dev, "engine reset assert: phase=%s base=%#x before=%#x write=%#x\n",
-		 phase, base, before, before | 1);
-	falcon_write(io, base + GU_FALCON_ENGINE_OFFSET, engine | 1);
-	/* 610 ksec2ResetHw_TU102 requires ten register cycles for signal
-	 * propagation. A stale zero during those cycles is not evidence that
-	 * the assertion failed. No CPU start and no reset retry.
-	 */
-	for (j = 0; j < 10; j++) {
-		if (falcon_read(io, base + GU_FALCON_ENGINE_OFFSET, &engine) ||
-		    inaccessible(engine)) {
+		phase, base, before, write_val);
+	falcon_w(io, base, GCL_RS_FALCON_REG_ENGINE, write_val);
+	for (j = 0; j < GCL_RS_FALCON_ENGINE_PROPAGATION_CYCLES; j++) {
+		if (falcon_r(io, base, GCL_RS_FALCON_REG_ENGINE, &engine) || inaccessible(engine)) {
 			dev_err(io->dev, "engine reset inaccessible: phase=%s base=%#x cycle=%u value=%#x\n",
 				phase, base, j + 1, engine);
 			return -EIO;
@@ -88,40 +95,39 @@ int gu_falcon_engine_reset(const struct gu_falcon_io *io, u32 base,
 			first = engine;
 	}
 	dev_dbg(io->dev, "engine reset propagation: phase=%s base=%#x first=%#x tenth=%#x\n",
-		 phase, base, first, engine);
-	ret = gu_falcon_poll(io, base + GU_FALCON_ENGINE_OFFSET, 1, 1, 1000, true, &last);
+		phase, base, first, engine);
+	ret = gu_falcon_poll(io, eng_reg, GCL_RS_FALCON_ENGINE_RESET_BIT,
+			     GCL_RS_FALCON_ENGINE_RESET_BIT, 1000, true, &last);
 	dev_dbg(io->dev, "engine reset asserted: phase=%s base=%#x error=%d last=%#x\n",
-		 phase, base, ret, last);
+		phase, base, ret, last);
 	if (ret)
 		return ret;
 	evidence->reset_asserted = true;
-	if (falcon_read(io, base + GU_FALCON_ENGINE_OFFSET, &engine) || inaccessible(engine))
+	if (falcon_r(io, base, GCL_RS_FALCON_REG_ENGINE, &engine) || inaccessible(engine))
 		return -EIO;
+	write_val = gcl_rs_falcon_engine_reset_val(engine, 0);
 	dev_dbg(io->dev, "engine reset release: phase=%s base=%#x before=%#x write=%#x\n",
-		 phase, base, engine, engine & ~1u);
-	falcon_write(io, base + GU_FALCON_ENGINE_OFFSET, engine & ~1u);
-	for (j = 0; j < 10; j++) {
-		if (falcon_read(io, base + GU_FALCON_ENGINE_OFFSET, &engine) ||
-		    inaccessible(engine)) {
+		phase, base, engine, write_val);
+	falcon_w(io, base, GCL_RS_FALCON_REG_ENGINE, write_val);
+	for (j = 0; j < GCL_RS_FALCON_ENGINE_PROPAGATION_CYCLES; j++) {
+		if (falcon_r(io, base, GCL_RS_FALCON_REG_ENGINE, &engine) || inaccessible(engine)) {
 			dev_err(io->dev, "engine reset release inaccessible: phase=%s base=%#x cycle=%u value=%#x\n",
 				phase, base, j + 1, engine);
 			return -EIO;
 		}
 	}
-	ret = gu_falcon_poll(io, base + GU_FALCON_ENGINE_OFFSET, 1, 0, 1000, true, NULL);
+	ret = gu_falcon_poll(io, eng_reg, GCL_RS_FALCON_ENGINE_RESET_BIT, 0, 1000, true, NULL);
 	if (ret)
 		return ret;
 	evidence->reset_released = true;
-	/* FALCON_HWCFG2 bit 12 clears when memory scrubbing finishes.
-	 * A PRI error fails this wait instead of being handed to RM.
-	 */
-	ret = gu_falcon_poll(io, base + GU_FALCON_HWCFG2_OFFSET, 1u << 12, 0, 1000000, true, NULL);
+	ret = gu_falcon_poll(io, gcl_rs_falcon_reg_addr(base, GCL_RS_FALCON_REG_HWCFG2),
+			     GCL_RS_FALCON_HWCFG2_MEM_SCRUBBING_BIT, 0, 1000000, true, NULL);
 	if (ret)
 		return ret;
-	if (falcon_read(io, base + GU_FALCON_HWCFG2_OFFSET, &hwcfg) || inaccessible(hwcfg))
+	if (falcon_r(io, base, GCL_RS_FALCON_REG_HWCFG2, &hwcfg) || inaccessible(hwcfg))
 		return -EIO;
 	dev_dbg(io->dev, "engine reset released: phase=%s base=%#x engine=%#x hwcfg2=%#x\n",
-		 phase, base, engine, hwcfg);
+		phase, base, engine, hwcfg);
 	if (hwcfg_out)
 		*hwcfg_out = hwcfg;
 	return 0;
@@ -134,10 +140,10 @@ int gu_falcon_reset(const struct gu_falcon_io *io, const struct gu_falcon_engine
 	int ret;
 
 	memset(evidence, 0, sizeof(*evidence));
-	/* 610 kflcnPreResetWait_GA102 permits this timeout (HW bug 3419321). */
 	dev_dbg(io->dev, "Falcon reset begin: base=%#x\n", eng->base);
-	ret = gu_falcon_poll(io, eng->base + GU_FALCON_HWCFG2_OFFSET,
-			     1u << 31, 1u << 31, 1000, false, NULL);
+	ret = gu_falcon_poll(io, gcl_rs_falcon_reg_addr(eng->base, GCL_RS_FALCON_REG_HWCFG2),
+			     GCL_RS_FALCON_HWCFG2_RESET_READY_BIT,
+			     GCL_RS_FALCON_HWCFG2_RESET_READY_BIT, 1000, false, NULL);
 	if (ret && ret != -ETIMEDOUT)
 		return ret;
 	if (ret)
@@ -145,226 +151,216 @@ int gu_falcon_reset(const struct gu_falcon_io *io, const struct gu_falcon_engine
 	ret = gu_falcon_engine_reset(io, eng->base, "pre-launch", &hwcfg, evidence);
 	if (ret)
 		return ret;
-	if (hwcfg & (1u << 10)) {
-		if (falcon_read(io, eng->falcon2 + GU_RISCV_BCR_CTRL_OFFSET, &bcr) || inaccessible(bcr))
+	if (gcl_rs_falcon_has_riscv(hwcfg)) {
+		if (falcon_r(io, eng->falcon2, GCL_RS_RISCV_REG_BCR_CTRL, &bcr) || inaccessible(bcr))
 			return -ENODEV;
-		if (bcr & (1u << 4)) {
-			falcon_write(io, eng->falcon2 + GU_RISCV_BCR_CTRL_OFFSET, 0);
-			ret = gu_falcon_poll(io, eng->falcon2 + GU_RISCV_BCR_CTRL_OFFSET,
-					     0x11, 1, 1000000, true, NULL);
+		if (gcl_rs_falcon_riscv_needs_switch(bcr)) {
+			falcon_w(io, eng->falcon2, GCL_RS_RISCV_REG_BCR_CTRL, 0);
+			ret = gu_falcon_poll(io, gcl_rs_falcon_reg_addr(eng->falcon2,
+									GCL_RS_RISCV_REG_BCR_CTRL),
+					     GCL_RS_RISCV_BCR_CTRL_FALCON_MASK,
+					     GCL_RS_RISCV_BCR_CTRL_FALCON_EXPECT,
+					     1000000, true, NULL);
 			if (ret)
 				return ret;
 		}
 	}
-	if (falcon_read(io, GU_PMC_BOOT_0_OFFSET, &chip) || inaccessible(chip))
+	if (falcon_r(io, 0, GCL_RS_FALCON_PMC_BOOT_0, &chip) || inaccessible(chip))
 		return -ENODEV;
-	falcon_write(io, eng->base + GU_FALCON_RM_OFFSET, chip);
+	falcon_w(io, eng->base, GCL_RS_FALCON_REG_RM, chip);
 	dev_dbg(io->dev, "Falcon reset done: base=%#x hwcfg=%#x chip=%#x\n", eng->base, hwcfg, chip);
 	return 0;
 }
 
-/* DMATRFMOFFS is 24 bits, FBOFFS is 32 bits, and BASE is 49 bits.
- * Reject truncation/wrap before submitting any part of a transfer. */
-static bool falcon_dma_valid(u32 dest, u32 mem_off, dma_addr_t src, u32 size)
-{
-	u64 rounded = ((u64)size + 255) & ~255ull;
-	return size && !((dest | mem_off | src) & 255) &&
-		(u64)dest + rounded <= (1ull << 24) &&
-		(u64)mem_off + rounded <= (1ull << 32) &&
-		src < (1ull << 49) &&
-		(u64)mem_off + rounded <= (1ull << 49) - src;
-}
-
 int gu_falcon_dma(const struct gu_falcon_io *io, u32 base, u32 dest, u32 mem_off,
-		      dma_addr_t src, u32 size, u32 cmd)
+		  dma_addr_t src, u32 size, u32 cmd)
 {
-	u32 done = 0;
+	struct gcl_rs_falcon_dma_plan plan;
+	u32 cmd_reg = gcl_rs_falcon_reg_addr(base, GCL_RS_FALCON_REG_DMATRFCMD);
+	u32 chunk;
 	int ret;
 
 	dev_dbg(io->dev, "Falcon DMA: base=%#x dest=%#x offset=%#x src=%#llx size=%#x cmd=%#x\n",
 		base, dest, mem_off, (unsigned long long)src, size, cmd);
-	if (!falcon_dma_valid(dest, mem_off, src, size))
+	if (gcl_rs_falcon_dma_plan(dest, mem_off, (uint64_t)src, size, &plan) != GCL_RS_FALCON_OK)
 		return -EINVAL;
-	ret = gu_falcon_poll(io, base + GU_FALCON_DMATRFCMD_OFFSET, 1, 0, 1000000, true, NULL);
+	ret = gu_falcon_poll(io, cmd_reg, GCL_RS_FALCON_DMATRFCMD_FULL_BIT, 0, 1000000, true, NULL);
 	if (ret)
 		return ret;
-	falcon_write(io, base + GU_FALCON_DMATRFBASE_OFFSET, lower_32_bits(src >> 8));
-	falcon_write(io, base + GU_FALCON_DMATRFBASE1_OFFSET, upper_32_bits(src >> 8) & 0x1ff);
-	while (done < size) {
-		ret = gu_falcon_poll(io, base + GU_FALCON_DMATRFCMD_OFFSET, 1, 0, 1000000, true, NULL);
+	falcon_w(io, base, GCL_RS_FALCON_REG_DMATRFBASE, plan.base_lo);
+	falcon_w(io, base, GCL_RS_FALCON_REG_DMATRFBASE1, plan.base_hi);
+	for (chunk = 0; chunk < plan.chunks; chunk++) {
+		ret = gu_falcon_poll(io, cmd_reg, GCL_RS_FALCON_DMATRFCMD_FULL_BIT, 0,
+				     1000000, true, NULL);
 		if (ret) {
-			dev_err(io->dev, "Falcon DMA progress: done=%u total=%u\n", done, size);
+			dev_err(io->dev, "Falcon DMA progress: done=%u total=%u\n",
+				chunk * GCL_RS_FALCON_DMA_CHUNK_BYTES, size);
 			return ret;
 		}
-		falcon_write(io, base + GU_FALCON_DMATRFMOFFS_OFFSET, dest);
-		falcon_write(io, base + GU_FALCON_DMATRFFBOFFS_OFFSET, mem_off);
-		falcon_write(io, base + GU_FALCON_DMATRFCMD_OFFSET, cmd);
-		done += 256;
-		dest += 256;
-		mem_off += 256;
+		falcon_w(io, base, GCL_RS_FALCON_REG_DMATRFMOFFS, dest);
+		falcon_w(io, base, GCL_RS_FALCON_REG_DMATRFFBOFFS, mem_off);
+		falcon_w(io, base, GCL_RS_FALCON_REG_DMATRFCMD, cmd);
+		dest += GCL_RS_FALCON_DMA_CHUNK_BYTES;
+		mem_off += GCL_RS_FALCON_DMA_CHUNK_BYTES;
 	}
-	return gu_falcon_poll(io, base + GU_FALCON_DMATRFCMD_OFFSET, 2, 2, 1000000, true, NULL);
+	return gu_falcon_poll(io, cmd_reg, GCL_RS_FALCON_DMATRFCMD_IDLE_BIT,
+			      GCL_RS_FALCON_DMATRFCMD_IDLE_BIT, 1000000, true, NULL);
 }
 
 int gu_falcon_hs(const struct gu_falcon_io *io, const struct gu_falcon_engine *eng,
 		 const struct gu_falcon_hs_image *program,
 		 struct gu_falcon_evidence *evidence)
 {
-	u32 trans, cpuctl;
-	dma_addr_t code_src;
+	struct gcl_rs_falcon_hs_in hs_in = {
+		(uint64_t)program->dma, program->code_off, program->code_size,
+		program->code_va, program->code_pa, program->os_code_off,
+		program->os_code_size, program->data_off, program->data_size,
+		program->data_pa, program->sig_dmem, program->engine_mask,
+		program->ucode_id
+	};
+	struct gcl_rs_falcon_hs_plan plan;
+	u32 transcfg0 = gcl_rs_falcon_fbif_transcfg_addr(eng->fbif, 0);
+	u32 cpuctl_reg = gcl_rs_falcon_reg_addr(eng->base, GCL_RS_FALCON_REG_CPUCTL);
+	u32 trans, cpuctl, rc;
 	int ret;
 
 	memset(evidence, 0, sizeof(*evidence));
-	if (program->dma > ~0ull - program->code_off ||
-	    program->dma + program->code_off < program->code_va ||
-	    program->dma > ~0ull - program->data_off)
-		return -ERANGE;
-	code_src = program->dma + program->code_off - program->code_va;
-	if (!falcon_dma_valid(program->code_pa, program->code_va, code_src, program->code_size) ||
-	    (program->data_size && !falcon_dma_valid(program->data_pa, 0,
-						  program->dma + program->data_off, program->data_size)))
-		return -EINVAL;
+	rc = gcl_rs_falcon_hs_plan(&hs_in, &plan);
+	if (rc != GCL_RS_FALCON_OK)
+		return falcon_rc_to_errno(rc);
+
 	ret = gu_falcon_reset(io, eng, evidence);
 	if (ret)
 		return ret;
-	ret = gu_falcon_poll(io, eng->base + GU_FALCON_CPUCTL_OFFSET, 16, 0, 1000,
+	ret = gu_falcon_poll(io, cpuctl_reg, GCL_RS_FALCON_CPUCTL_HALTED_BIT, 0, 1000,
 			     !program->stale_halt_ok, NULL);
 	if (ret && !(ret == -ETIMEDOUT && program->stale_halt_ok))
 		return ret;
-	if (falcon_read(io, eng->fbif + GU_FBIF_CTL_OFFSET, &trans) || inaccessible(trans))
+	if (falcon_r(io, eng->fbif, GCL_RS_FBIF_REG_CTL, &trans) || inaccessible(trans))
 		return -EIO;
-	trans |= 1u << 7;
-	falcon_write(io, eng->fbif + GU_FBIF_CTL_OFFSET, trans);
-	falcon_write(io, eng->base + GU_FALCON_DMACTL_OFFSET, 0);
-	if (falcon_read(io, eng->fbif + GU_FBIF_TRANSCFG(0), &trans) || inaccessible(trans))
+	falcon_w(io, eng->fbif, GCL_RS_FBIF_REG_CTL, gcl_rs_falcon_fbif_ctl_enable_phys(trans));
+	falcon_w(io, eng->base, GCL_RS_FALCON_REG_DMACTL, 0);
+	if (io->read(io->context, transcfg0, &trans) || inaccessible(trans))
 		return -ENODEV;
-	trans = (trans & ~7u) | 5u;
-	falcon_write(io, eng->fbif + GU_FBIF_TRANSCFG(0), trans);
+	io->write(io->context, transcfg0, gcl_rs_falcon_fbif_transcfg_phys_coh(trans));
 	dma_wmb();
 	if (program->os_code_size) {
-		ret = gu_falcon_dma(io, eng->base, 0, 0,
-				    program->dma + program->os_code_off, program->os_code_size,
-				    gpu_unlock_dma_cmd(true, false));
+		ret = gu_falcon_dma(io, eng->base, 0, 0, (dma_addr_t)plan.os_code_src,
+				    program->os_code_size, plan.os_dma_cmd);
 		if (ret)
 			return ret;
 	}
-	ret = gu_falcon_dma(io, eng->base, program->code_pa, program->code_va, code_src,
-			 program->code_size, gpu_unlock_dma_cmd(true, true));
+	ret = gu_falcon_dma(io, eng->base, program->code_pa, program->code_va,
+			    (dma_addr_t)plan.code_src, program->code_size, plan.code_dma_cmd);
 	if (ret)
 		return ret;
 	if (program->data_size) {
 		ret = gu_falcon_dma(io, eng->base, program->data_pa, 0,
-				    program->dma + program->data_off, program->data_size,
-				    gpu_unlock_dma_cmd(false, false));
+				    (dma_addr_t)plan.data_src, program->data_size,
+				    plan.data_dma_cmd);
 		if (ret)
 			return ret;
 	}
 	evidence->reloaded = true;
-	falcon_write(io, eng->falcon2 + GU_FALCON2_BROM_PARAADDR_OFFSET, program->sig_dmem);
-	falcon_write(io, eng->falcon2 + GU_FALCON2_BROM_ENGIDMASK_OFFSET, program->engine_mask);
-	falcon_write(io, eng->falcon2 + GU_FALCON2_BROM_CURR_UCODE_ID_OFFSET, program->ucode_id & 0xff);
-	falcon_write(io, eng->falcon2 + GU_FALCON2_MOD_SEL_OFFSET, 1);
-	falcon_write(io, eng->base + GU_FALCON_BOOTVEC_OFFSET, program->code_va);
-	falcon_write(io, eng->base + GU_FALCON_MAILBOX0_OFFSET, program->mailbox0);
-	falcon_write(io, eng->base + GU_FALCON_MAILBOX1_OFFSET, program->mailbox1);
-	if (falcon_read(io, eng->base + GU_FALCON_CPUCTL_OFFSET, &cpuctl) || inaccessible(cpuctl))
+	falcon_w(io, eng->falcon2, GCL_RS_FALCON2_REG_BROM_PARAADDR, plan.brom_paraaddr);
+	falcon_w(io, eng->falcon2, GCL_RS_FALCON2_REG_BROM_ENGIDMASK, plan.brom_engidmask);
+	falcon_w(io, eng->falcon2, GCL_RS_FALCON2_REG_BROM_CURR_UCODE_ID, plan.brom_curr_ucode_id);
+	falcon_w(io, eng->falcon2, GCL_RS_FALCON2_REG_MOD_SEL, plan.brom_mod_sel);
+	falcon_w(io, eng->base, GCL_RS_FALCON_REG_BOOTVEC, plan.bootvec);
+	falcon_w(io, eng->base, GCL_RS_FALCON_REG_MAILBOX0, program->mailbox0);
+	falcon_w(io, eng->base, GCL_RS_FALCON_REG_MAILBOX1, program->mailbox1);
+	if (falcon_r(io, eng->base, GCL_RS_FALCON_REG_CPUCTL, &cpuctl) || inaccessible(cpuctl))
 		return -EIO;
 	dev_dbg(io->dev, "Falcon start: base=%#x cpuctl=%#x code_va=%#x sig_dmem=%#x engine_mask=%#x ucode=%u mailbox=%#x:%#x\n",
 		eng->base, cpuctl, program->code_va, program->sig_dmem, program->engine_mask,
 		program->ucode_id, program->mailbox1, program->mailbox0);
 	evidence->started = true;
-	if (cpuctl & (1u << 6))
-		falcon_write(io, eng->base + GU_FALCON_CPUCTL_ALIAS_OFFSET, 1u << 1);
-	else
-		falcon_write(io, eng->base + GU_FALCON_CPUCTL_OFFSET, 1u << 1);
-
-	ret = gu_falcon_poll(io, eng->base + GU_FALCON_CPUCTL_OFFSET,
-			     1u << 4, 1u << 4, 5000000, true, NULL);
+	io->write(io->context, gcl_rs_falcon_cpuctl_start_addr(eng->base, cpuctl),
+		  GCL_RS_FALCON_CPUCTL_STARTCPU_BIT);
+	ret = gu_falcon_poll(io, cpuctl_reg, GCL_RS_FALCON_CPUCTL_HALTED_BIT,
+			     GCL_RS_FALCON_CPUCTL_HALTED_BIT, 5000000, true, NULL);
 	if (ret)
 		return ret;
 	evidence->halted = true;
 	return 0;
 }
 
-/* TU102/GA100 generic loader for board FWSEC v2. Descriptor offsets are
- * RM_FLCN_BL_DMEM_DESC (84 bytes); loader identity/geometry is pinned by the
- * extractor. The loader uses DMA index 4, coherent physical system memory.
- */
 int gu_falcon_loader(const struct gu_falcon_io *io, const struct gu_falcon_engine *eng,
 		     const struct gu_falcon_loader_image *program,
 		     struct gu_falcon_evidence *evidence)
 {
-	u32 desc[21] = { 0 }, hwcfg, trans, ctl, i, dst;
+	struct gcl_rs_falcon_loader_in ld_in = {
+		(uint64_t)program->dma, (uint64_t)program->loader_size,
+		program->loader ? 1u : 0u, program->data_off, program->imem_pa,
+		program->imem_ns_size, program->imem_sec_pa, program->imem_sec_size,
+		program->dmem_size, 0u
+	};
+	u32 desc[GCL_RS_FALCON_LOADER_DESC_WORDS];
+	u32 transcfg4 = gcl_rs_falcon_fbif_transcfg_addr(eng->fbif, 4);
+	u32 cpuctl_reg = gcl_rs_falcon_reg_addr(eng->base, GCL_RS_FALCON_REG_CPUCTL);
+	u32 hwcfg, trans, ctl, i, dst, rc;
 	const u32 *code;
 	int ret;
 
 	memset(evidence, 0, sizeof(*evidence));
-	if (!program->loader || program->loader_size != 768 ||
-	    (program->dma & 255) || program->dma > ~0ull - program->data_off ||
-	    (program->data_off & 255))
+	if (gcl_rs_falcon_loader_validate(&ld_in) != GCL_RS_FALCON_OK)
 		return -EINVAL;
 	code = program->loader;
 	ret = gu_falcon_reset(io, eng, evidence);
 	if (ret)
 		return ret;
-	if (falcon_read(io, eng->base + GU_FALCON_CPUCTL_OFFSET, &ctl) || inaccessible(ctl) || (ctl & 16) ||
-	    falcon_read(io, eng->base + GU_FALCON_HWCFG_OFFSET, &hwcfg) || inaccessible(hwcfg) ||
-	    falcon_read(io, eng->base + GU_FALCON_DMACTL_OFFSET, &trans) || inaccessible(trans))
+	if (falcon_r(io, eng->base, GCL_RS_FALCON_REG_CPUCTL, &ctl) || inaccessible(ctl) ||
+	    gcl_rs_falcon_cpuctl_is_halted(ctl) ||
+	    falcon_r(io, eng->base, GCL_RS_FALCON_REG_HWCFG, &hwcfg) || inaccessible(hwcfg) ||
+	    falcon_r(io, eng->base, GCL_RS_FALCON_REG_DMACTL, &trans) || inaccessible(trans))
 		return -ENODEV;
-	if ((hwcfg & 0x1ff) < 2)
-		return -ERANGE;
-	dst = ((hwcfg & 0x1ff) - 2) << 8;
-	falcon_write(io, eng->base + GU_FALCON_DMACTL_OFFSET, trans & ~1u);
-	if (falcon_read(io, eng->fbif + GU_FBIF_TRANSCFG(4), &trans) || inaccessible(trans))
+	rc = gcl_rs_falcon_loader_imem_dst(hwcfg, &dst);
+	if (rc != GCL_RS_FALCON_OK)
+		return falcon_rc_to_errno(rc);
+	falcon_w(io, eng->base, GCL_RS_FALCON_REG_DMACTL,
+		 gcl_rs_falcon_dmactl_disable_ctx_req(trans));
+	if (io->read(io->context, transcfg4, &trans) || inaccessible(trans))
 		return -ENODEV;
-	falcon_write(io, eng->fbif + GU_FBIF_TRANSCFG(4), (trans & ~7u) | 5u);
-	desc[8] = 4;
-	desc[9] = lower_32_bits(program->dma);
-	desc[10] = upper_32_bits(program->dma);
-	desc[11] = program->imem_pa;
-	desc[12] = program->imem_ns_size;
-	desc[13] = program->imem_sec_pa;
-	desc[14] = program->imem_sec_size;
-	desc[16] = lower_32_bits(program->dma + program->data_off);
-	desc[17] = upper_32_bits(program->dma + program->data_off);
-	desc[18] = program->dmem_size;
-	falcon_write(io, eng->base + GU_FALCON_DMEMC_OFFSET, 1u << 24);
-	for (i = 0; i < 21; i++)
-		falcon_write(io, eng->base + GU_FALCON_DMEMD_OFFSET, desc[i]);
-	falcon_write(io, eng->base + GU_FALCON_IMEMC_OFFSET, dst | (1u << 24));
-	for (i = 0; i < 512; i += 4) {
+	io->write(io->context, transcfg4, gcl_rs_falcon_fbif_transcfg_phys_coh(trans));
+	if (gcl_rs_falcon_loader_pack_desc(&ld_in, desc, GCL_RS_FALCON_LOADER_DESC_WORDS) !=
+	    GCL_RS_FALCON_OK)
+		return -EINVAL;
+	falcon_w(io, eng->base, GCL_RS_FALCON_REG_DMEMC, gcl_rs_falcon_dmemc_cmd(0, 1));
+	for (i = 0; i < GCL_RS_FALCON_LOADER_DESC_WORDS; i++)
+		falcon_w(io, eng->base, GCL_RS_FALCON_REG_DMEMD, desc[i]);
+	falcon_w(io, eng->base, GCL_RS_FALCON_REG_IMEMC, gcl_rs_falcon_imemc_cmd(dst, 1, 0));
+	for (i = 0; i < GCL_RS_FALCON_LOADER_CODE_BYTES; i += 4) {
 		if (!(i & 255))
-			falcon_write(io, eng->base + GU_FALCON_IMEMT_OFFSET, 0xfd + (i >> 8));
-		falcon_write(io, eng->base + GU_FALCON_IMEMD_OFFSET, code[i / 4]);
+			falcon_w(io, eng->base, GCL_RS_FALCON_REG_IMEMT,
+				 gcl_rs_falcon_loader_imem_tag(i));
+		falcon_w(io, eng->base, GCL_RS_FALCON_REG_IMEMD, code[i / 4]);
 	}
 	evidence->reloaded = true;
-	falcon_write(io, eng->base + GU_FALCON_BOOTVEC_OFFSET, 0xfd00);
-	falcon_write(io, eng->base + GU_FALCON_MAILBOX0_OFFSET, 0);
-	falcon_write(io, eng->base + GU_FALCON_MAILBOX1_OFFSET, 0);
+	falcon_w(io, eng->base, GCL_RS_FALCON_REG_BOOTVEC, GCL_RS_FALCON_LOADER_BOOTVEC);
+	falcon_w(io, eng->base, GCL_RS_FALCON_REG_MAILBOX0, 0);
+	falcon_w(io, eng->base, GCL_RS_FALCON_REG_MAILBOX1, 0);
 	dma_wmb();
 	evidence->started = true;
-	falcon_write(io, eng->base + ((ctl & 64) ? GU_FALCON_CPUCTL_ALIAS_OFFSET :
-						GU_FALCON_CPUCTL_OFFSET), 2);
-	ret = gu_falcon_poll(io, eng->base + GU_FALCON_CPUCTL_OFFSET, 16, 16, 5000000, true, NULL);
+	io->write(io->context, gcl_rs_falcon_cpuctl_start_addr(eng->base, ctl),
+		  GCL_RS_FALCON_CPUCTL_STARTCPU_BIT);
+	ret = gu_falcon_poll(io, cpuctl_reg, GCL_RS_FALCON_CPUCTL_HALTED_BIT,
+			     GCL_RS_FALCON_CPUCTL_HALTED_BIT, 5000000, true, NULL);
 	evidence->halted = !ret;
 	return ret;
 }
 
-/* GA100's direct loader: nonsecure OS stub, tagged secure app, DMEM.
- * GA10x uses the HS DMA/BROM loader with the same signed GA100 image. Its
- * cross-family acceptance is an explicit hardware gate, not an assumption.
- */
 static void falcon_pio_imem(const struct gu_falcon_io *io, u32 base, const u32 *image,
 			    u32 offset, u32 size, bool secure)
 {
 	u32 i;
 
-	falcon_write(io, base + GU_FALCON_IMEMC_OFFSET, offset | (1u << 24) |
-		  (secure ? 1u << 28 : 0));
+	falcon_w(io, base, GCL_RS_FALCON_REG_IMEMC,
+		 gcl_rs_falcon_imemc_cmd(offset, 1, secure ? 1u : 0u));
 	for (i = 0; i < size; i += 4) {
 		if (!(i & 255))
-			falcon_write(io, base + GU_FALCON_IMEMT_OFFSET, (offset + i) >> 8);
-		falcon_write(io, base + GU_FALCON_IMEMD_OFFSET, image[(offset + i) / 4]);
+			falcon_w(io, base, GCL_RS_FALCON_REG_IMEMT,
+				 gcl_rs_falcon_imem_tag(offset + i));
+		falcon_w(io, base, GCL_RS_FALCON_REG_IMEMD, image[(offset + i) / 4]);
 	}
 }
 
@@ -373,6 +369,7 @@ int gu_falcon_direct(const struct gu_falcon_io *io, const struct gu_falcon_engin
 		     struct gu_falcon_evidence *evidence)
 {
 	const u32 *image = program->words;
+	u32 cpuctl_reg = gcl_rs_falcon_reg_addr(eng->base, GCL_RS_FALCON_REG_CPUCTL);
 	u32 i, ctl;
 	int ret;
 
@@ -380,29 +377,30 @@ int gu_falcon_direct(const struct gu_falcon_io *io, const struct gu_falcon_engin
 	ret = gu_falcon_reset(io, eng, evidence);
 	if (ret)
 		return ret;
-	ret = gu_falcon_poll(io, eng->base + GU_FALCON_CPUCTL_OFFSET, 16, 0, 1000, true, NULL);
+	ret = gu_falcon_poll(io, cpuctl_reg, GCL_RS_FALCON_CPUCTL_HALTED_BIT, 0, 1000, true, NULL);
 	if (ret)
 		return ret;
-	/* REQUIRE_CTX=false, matching kflcnDisableCtxReq. */
-	if (falcon_read(io, eng->base + GU_FALCON_DMACTL_OFFSET, &ctl) || inaccessible(ctl))
+	if (falcon_r(io, eng->base, GCL_RS_FALCON_REG_DMACTL, &ctl) || inaccessible(ctl))
 		return -ENODEV;
-	falcon_write(io, eng->base + GU_FALCON_DMACTL_OFFSET, ctl & ~1u);
+	falcon_w(io, eng->base, GCL_RS_FALCON_REG_DMACTL,
+		 gcl_rs_falcon_dmactl_disable_ctx_req(ctl));
 	falcon_pio_imem(io, eng->base, image, program->os_code_off, program->os_code_size, false);
 	falcon_pio_imem(io, eng->base, image, program->app_code_off, program->app_code_size, true);
-	falcon_write(io, eng->base + GU_FALCON_DMEMC_OFFSET, 1u << 24);
+	falcon_w(io, eng->base, GCL_RS_FALCON_REG_DMEMC, gcl_rs_falcon_dmemc_cmd(0, 1));
 	for (i = 0; i < program->os_data_size; i += 4)
-		falcon_write(io, eng->base + GU_FALCON_DMEMD_OFFSET, image[(program->os_data_off + i) / 4]);
+		falcon_w(io, eng->base, GCL_RS_FALCON_REG_DMEMD, image[(program->os_data_off + i) / 4]);
 	evidence->reloaded = true;
-	falcon_write(io, eng->base + GU_FALCON_BOOTVEC_OFFSET, 0);
-	falcon_write(io, eng->base + GU_FALCON_MAILBOX0_OFFSET, program->mailbox0);
-	falcon_write(io, eng->base + GU_FALCON_MAILBOX1_OFFSET, program->mailbox1);
-	if (falcon_read(io, eng->base + GU_FALCON_CPUCTL_OFFSET, &ctl) || inaccessible(ctl))
+	falcon_w(io, eng->base, GCL_RS_FALCON_REG_BOOTVEC, 0);
+	falcon_w(io, eng->base, GCL_RS_FALCON_REG_MAILBOX0, program->mailbox0);
+	falcon_w(io, eng->base, GCL_RS_FALCON_REG_MAILBOX1, program->mailbox1);
+	if (falcon_r(io, eng->base, GCL_RS_FALCON_REG_CPUCTL, &ctl) || inaccessible(ctl))
 		return -ENODEV;
 	dma_wmb();
 	evidence->started = true;
-	falcon_write(io, eng->base + ((ctl & 64) ? GU_FALCON_CPUCTL_ALIAS_OFFSET :
-						GU_FALCON_CPUCTL_OFFSET), 2);
-	ret = gu_falcon_poll(io, eng->base + GU_FALCON_CPUCTL_OFFSET, 16, 16, 5000000, true, NULL);
+	io->write(io->context, gcl_rs_falcon_cpuctl_start_addr(eng->base, ctl),
+		  GCL_RS_FALCON_CPUCTL_STARTCPU_BIT);
+	ret = gu_falcon_poll(io, cpuctl_reg, GCL_RS_FALCON_CPUCTL_HALTED_BIT,
+			     GCL_RS_FALCON_CPUCTL_HALTED_BIT, 5000000, true, NULL);
 	evidence->halted = !ret;
 	return ret;
 }

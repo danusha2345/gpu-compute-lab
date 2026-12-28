@@ -231,7 +231,6 @@ typedef struct {
     int shmem_cfg;
     int limits_init;
     size_t limits[16];
-    unsigned int ctx_flags;
     int sticky_err;
     uint8_t stream_attr_apw[32];
     int stream_sync_policy;
@@ -847,6 +846,31 @@ enum {
 extern int32_t gcl_cuda_rs_event_validate_create(uint32_t flags);
 extern int32_t gcl_cuda_rs_event_elapsed_ms(uint64_t start_ticks, uint64_t end_ticks, uint64_t qpc_freq, int32_t start_dev, int32_t end_dev, int32_t start_recorded, int32_t end_recorded, uint32_t start_flags, uint32_t end_flags, float *out_ms);
 extern uint32_t gcl_cuda_rs_event_wait_plan(const gcl_rs_event_wait_in *inp);
+
+typedef struct {
+    uint64_t info_log_buf;
+    uint64_t error_log_buf;
+    uint32_t info_log_size;
+    uint32_t error_log_size;
+    uint32_t target_sm;
+    uint32_t opt_level;
+    uint32_t max_registers;
+    uint32_t threads_per_block;
+    uint32_t fallback_strategy;
+    uint32_t cache_mode;
+    uint32_t flags_mask;
+    uint32_t parsed_count;
+} gcl_rs_jit_options;
+typedef char gcl_rs_jit_options_size_check[(sizeof(gcl_rs_jit_options) == 56) ? 1 : -1];
+extern int32_t gcl_cuda_rs_ctx_stream_priority_range(int32_t *out_least, int32_t *out_greatest);
+extern int32_t gcl_cuda_rs_ctx_event_validate_record_flags(uint32_t flags);
+extern int32_t gcl_cuda_rs_ctx_event_elapsed_ms(uint64_t start_ticks, uint64_t end_ticks, uint64_t qpc_freq, int32_t start_dev, int32_t end_dev, int32_t start_recorded, int32_t end_recorded, int32_t start_complete, int32_t end_complete, uint32_t start_flags, uint32_t end_flags, float *out_ms);
+extern int32_t gcl_cuda_rs_pctx_retain(int32_t dev, int32_t ndevs, uint32_t *out_refcount);
+extern int32_t gcl_cuda_rs_pctx_release(int32_t dev, int32_t ndevs, uint32_t *out_refcount, int32_t *out_became_inactive);
+extern int32_t gcl_cuda_rs_pctx_set_flags(int32_t dev, int32_t ndevs, uint32_t flags);
+extern int32_t gcl_cuda_rs_pctx_reset(int32_t dev, int32_t ndevs);
+extern int32_t gcl_cuda_rs_pctx_get_state(int32_t dev, int32_t ndevs, uint32_t *out_flags, int32_t *out_active);
+extern int32_t gcl_cuda_rs_jit_parse_options(uint32_t num_options, const uint32_t *options, const uint64_t *option_values, gcl_rs_jit_options *out);
 
 typedef struct {
     size_t w, h, d;
@@ -3278,24 +3302,27 @@ DLLEXPORT CUresult cuDeviceGetUuid(uint8_t *uuid, CUdevice dev) {
 }
 DLLEXPORT CUresult cuDeviceGetUuid_v2(uint8_t *uuid, CUdevice dev) { return cuDeviceGetUuid(uuid, dev); }
 DLLEXPORT CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
-    if (!pctx || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_DEVICE;
+    if (!pctx) return CUDA_ERROR_INVALID_VALUE;
+    CUresult rc = (CUresult)gcl_cuda_rs_pctx_retain(dev, g_ndevs, NULL);
+    if (rc != CUDA_SUCCESS) return rc;
     void *ec = get_et_primary_ctx(dev);
     *pctx = ec ? (CUcontext)ec : (CUcontext)&g_devs[dev].ctx_marker;
     NLOG("[nvcuda] cuDevicePrimaryCtxRetain(dev=%d) -> %p\n", dev, *pctx);
     return CUDA_SUCCESS;
 }
-DLLEXPORT CUresult cuDevicePrimaryCtxRelease(CUdevice dev) { (void)dev; return CUDA_SUCCESS; }
-DLLEXPORT CUresult cuDevicePrimaryCtxReset(CUdevice dev) { if (dev >= 0 && dev < g_ndevs) gcl_vram_cache_drain_dev(dev); return CUDA_SUCCESS; }
+DLLEXPORT CUresult cuDevicePrimaryCtxRelease(CUdevice dev) {
+    return (CUresult)gcl_cuda_rs_pctx_release(dev, g_ndevs, NULL, NULL);
+}
+DLLEXPORT CUresult cuDevicePrimaryCtxReset(CUdevice dev) {
+    CUresult rc = (CUresult)gcl_cuda_rs_pctx_reset(dev, g_ndevs);
+    if (rc == CUDA_SUCCESS) gcl_vram_cache_drain_dev(dev);
+    return rc;
+}
 DLLEXPORT CUresult cuDevicePrimaryCtxSetFlags(CUdevice dev, unsigned int flags) {
-    if (dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_DEVICE;
-    g_devs[dev].ctx_flags = flags;
-    return CUDA_SUCCESS;
+    return (CUresult)gcl_cuda_rs_pctx_set_flags(dev, g_ndevs, flags);
 }
 DLLEXPORT CUresult cuDevicePrimaryCtxGetState(CUdevice dev, unsigned int *flags, int *active) {
-    if (dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_DEVICE;
-    if (flags) *flags = g_devs[dev].ctx_flags;
-    if (active) *active = 1;
-    return CUDA_SUCCESS;
+    return (CUresult)gcl_cuda_rs_pctx_get_state(dev, g_ndevs, flags, active);
 }
 DLLEXPORT CUresult cuCtxCreate_v2(CUcontext *pctx, unsigned int flags, CUdevice dev) {
     (void)flags;
@@ -6278,7 +6305,11 @@ DLLEXPORT CUresult cuModuleLoadData(CUmodule *module, const void *image) {
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuModuleLoadDataEx(CUmodule *m, const void *img, unsigned int numOpt, void *opt, void **optVal) {
-    (void)numOpt; (void)opt; (void)optVal;
+    gcl_rs_jit_options jopt;
+    CUresult jrc = (CUresult)gcl_cuda_rs_jit_parse_options(numOpt, (const uint32_t *)opt, (const uint64_t *)(const void *)optVal, &jopt);
+    if (jrc != CUDA_SUCCESS) return jrc;
+    if (jopt.info_log_buf && jopt.info_log_size) ((char *)(uintptr_t)jopt.info_log_buf)[0] = '\0';
+    if (jopt.error_log_buf && jopt.error_log_size) ((char *)(uintptr_t)jopt.error_log_buf)[0] = '\0';
     return cuModuleLoadData(m, img);
 }
 DLLEXPORT CUresult cuModuleLoad(CUmodule *module, const char *fname) {
@@ -7762,9 +7793,9 @@ DLLEXPORT CUresult cuEventElapsedTime(float *pMilliseconds, CUevent hStart, CUev
     if (!pMilliseconds || !hStart || !hEnd) return CUDA_ERROR_INVALID_VALUE;
     const gcl_drv_event *a = (const gcl_drv_event *)hStart, *b = (const gcl_drv_event *)hEnd;
     if (!g_qpc_freq.QuadPart) QueryPerformanceFrequency(&g_qpc_freq);
-    return (CUresult)gcl_cuda_rs_event_elapsed_ms(
+    return (CUresult)gcl_cuda_rs_ctx_event_elapsed_ms(
         (uint64_t)a->ts.QuadPart, (uint64_t)b->ts.QuadPart, (uint64_t)g_qpc_freq.QuadPart,
-        a->dev, b->dev, a->recorded, b->recorded, a->flags, b->flags, pMilliseconds);
+        a->dev, b->dev, a->recorded, b->recorded, a->complete, b->complete, a->flags, b->flags, pMilliseconds);
 }
 static int32_t gcl_peer_env_override(void) {
     const char *no_peer = getenv("GCL6_NO_PEER_ACCESS");
@@ -8621,8 +8652,7 @@ DLLEXPORT CUresult cuModuleGetLoadingMode(int *mode) {
 }
 DLLEXPORT CUresult cuCtxGetFlags(unsigned int *flags) {
     if (!flags) return CUDA_ERROR_INVALID_VALUE;
-    if (!g_ndevs || g_cur_dev < 0 || g_cur_dev >= g_ndevs) { *flags = 0; return CUDA_SUCCESS; }
-    *flags = g_devs[g_cur_dev].ctx_flags;
+    if (gcl_cuda_rs_pctx_get_state(g_cur_dev, g_ndevs, flags, NULL) != CUDA_SUCCESS) *flags = 0;
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuCtxGetCacheConfig(int *cfg) {
@@ -8642,9 +8672,7 @@ DLLEXPORT CUresult cuCtxGetSharedMemConfig(int *cfg) {
 }
 DLLEXPORT CUresult cuCtxSetSharedMemConfig(int cfg) { (void)cfg; return CUDA_SUCCESS; }
 DLLEXPORT CUresult cuCtxGetStreamPriorityRange(int *least, int *greatest) {
-    if (least) *least = 0;
-    if (greatest) *greatest = -5;
-    return CUDA_SUCCESS;
+    return (CUresult)gcl_cuda_rs_ctx_stream_priority_range(least, greatest);
 }
 DLLEXPORT CUresult cuDeviceGetLuid(char *luid, unsigned int *nodeMask, CUdevice dev) {
     if (!luid || !nodeMask || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
@@ -12092,7 +12120,8 @@ DLLEXPORT CUresult cuStreamGetDevice(CUstream hStream, CUdevice *device) {
     return cuCtxGetDevice(device);
 }
 DLLEXPORT CUresult cuEventRecordWithFlags(CUevent hEvent, CUstream hStream, unsigned int flags) {
-    if (flags & ~1U) return CUDA_ERROR_INVALID_VALUE;
+    CUresult vrc = (CUresult)gcl_cuda_rs_ctx_event_validate_record_flags(flags);
+    if (vrc != CUDA_SUCCESS) return vrc;
     return cuEventRecord_impl(hEvent, hStream, flags);
 }
 DLLEXPORT CUresult cuThreadExchangeStreamCaptureMode(int *mode) {
@@ -12238,13 +12267,19 @@ DLLEXPORT CUresult cuFlushGPUDirectRDMAWrites(int target, int scope) {
 typedef struct {
     uint8_t *buf;
     size_t sz;
+    gcl_rs_jit_options jit;
 } gcl_link_state;
 
 DLLEXPORT CUresult cuLinkCreate_v2(unsigned int numOptions, void *options, void **optionValues, void **stateOut) {
-    (void)numOptions; (void)options; (void)optionValues;
     if (!stateOut) return CUDA_ERROR_INVALID_VALUE;
+    gcl_rs_jit_options jopt;
+    CUresult jrc = (CUresult)gcl_cuda_rs_jit_parse_options(numOptions, (const uint32_t *)options, (const uint64_t *)(const void *)optionValues, &jopt);
+    if (jrc != CUDA_SUCCESS) return jrc;
     gcl_link_state *ls = (gcl_link_state *)calloc(1, sizeof(*ls));
     if (!ls) return CUDA_ERROR_OUT_OF_MEMORY;
+    ls->jit = jopt;
+    if (jopt.info_log_buf && jopt.info_log_size) ((char *)(uintptr_t)jopt.info_log_buf)[0] = '\0';
+    if (jopt.error_log_buf && jopt.error_log_size) ((char *)(uintptr_t)jopt.error_log_buf)[0] = '\0';
     *stateOut = ls;
     return CUDA_SUCCESS;
 }
@@ -12252,7 +12287,12 @@ DLLEXPORT CUresult cuLinkCreate(unsigned int numOptions, void *options, void **o
     return cuLinkCreate_v2(numOptions, options, optionValues, stateOut);
 }
 DLLEXPORT CUresult cuLinkAddData_v2(void *state, int type, void *data, size_t size, const char *name, unsigned int numOptions, void *options, void **optionValues) {
-    (void)type; (void)name; (void)numOptions; (void)options; (void)optionValues;
+    (void)type; (void)name;
+    if (numOptions > 0) {
+        gcl_rs_jit_options jopt;
+        CUresult jrc = (CUresult)gcl_cuda_rs_jit_parse_options(numOptions, (const uint32_t *)options, (const uint64_t *)(const void *)optionValues, &jopt);
+        if (jrc != CUDA_SUCCESS) return jrc;
+    }
     gcl_link_state *ls = (gcl_link_state *)state;
     if (!ls || !data || !size) return CUDA_SUCCESS;
     /* Keep the largest/latest cubin ELF (0x7f ELF) or raw payload */
@@ -14815,8 +14855,7 @@ DLLEXPORT CUresult cuMemAllocPitch_v2(CUdeviceptr *dptr, size_t *pPitch, size_t 
 DLLEXPORT CUresult cuPointerSetAttribute(const void *value, int attribute, CUdeviceptr ptr) { (void)value; (void)attribute; (void)ptr; return CUDA_SUCCESS; }
 DLLEXPORT CUresult cuCtxSetFlags(unsigned int flags) {
     if (!g_ndevs || g_cur_dev < 0 || g_cur_dev >= g_ndevs) return CUDA_ERROR_INVALID_CONTEXT;
-    g_devs[g_cur_dev].ctx_flags = flags;
-    return CUDA_SUCCESS;
+    return (CUresult)gcl_cuda_rs_pctx_set_flags(g_cur_dev, g_ndevs, flags);
 }
 DLLEXPORT CUresult cuLibraryGetManaged(CUdeviceptr *dptr, size_t *bytes, CUmodule library, const char *name) {
     return cuModuleGetGlobal_v2(dptr, bytes, library, name);

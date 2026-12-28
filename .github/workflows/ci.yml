@@ -27,6 +27,7 @@ jobs:
           cargo test --lib --manifest-path win/gcl_cuda_rs/Cargo.toml
           cargo test --lib --manifest-path win/gcl_cudart_rs/Cargo.toml
           cargo test --lib --manifest-path win/gcl_nvapi_rs/Cargo.toml
+          cargo test --lib --manifest-path win/gcl_vk_rs/Cargo.toml
           cargo test --lib --manifest-path win/gcl_nvml_rs/Cargo.toml
           cargo test --lib --manifest-path win/gcl_video_rs/Cargo.toml
           cargo test --lib --manifest-path win/gcl_intel_rs/Cargo.toml

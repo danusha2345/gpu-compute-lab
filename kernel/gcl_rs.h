@@ -1037,6 +1037,92 @@ uint32_t gcl_rs_wddm_plan_allocation(uint64_t bytes, uint32_t flags,
 uint32_t gcl_rs_wddm_adapter_caps(uint16_t vendor_id, uint16_t device_id,
 				  uint64_t vram_bytes,
 				  struct gcl_rs_wddm_adapter_caps *out);
+
+/* ===================== WDDM 3.x VidPN, EDID 1.4 & Escape FFI (kernel/wddm_vidpn.rs) ===================== */
+
+#define GCL_RS_VIDPN_OK                        0u
+#define GCL_RS_VIDPN_ERR_NULL                  1u
+#define GCL_RS_VIDPN_ERR_RANGE                 2u
+#define GCL_RS_VIDPN_ERR_UNSUPPORTED           3u
+#define GCL_RS_VIDPN_ERR_BUFFER_TOO_SMALL      4u
+#define GCL_RS_VIDPN_ERR_BAD_MAGIC             5u
+
+#define GCL_RS_VIDPN_FMT_R8G8B8A8_UNORM        1u
+#define GCL_RS_VIDPN_FMT_B8G8R8A8_UNORM        2u
+#define GCL_RS_VIDPN_FMT_R10G10B10A2_UNORM     3u
+#define GCL_RS_VIDPN_FMT_R16G16B16A16_FLOAT    4u
+
+#define GCL_RS_VIDPN_PITCH_ALIGN               256u
+#define GCL_RS_VIDPN_EDID_BYTES                128u
+#define GCL_RS_VIDPN_MODE_COUNT                6u
+
+#define GCL_RS_WDDM_ESCAPE_MAGIC               0x364C4347u /* 'GCL6' */
+#define GCL_RS_WDDM_ESC_QUERY_INFO             1u
+#define GCL_RS_WDDM_ESC_QUERY_NODE             2u
+#define GCL_RS_WDDM_ESC_COMPUTE_SUBMIT         3u
+#define GCL_RS_WDDM_ESC_SYNC_FENCE             4u
+#define GCL_RS_WDDM_ESC_QUERY_VIDPN            5u
+
+#define GCL_RS_WDDM_ROUTE_QUERY                1u
+#define GCL_RS_WDDM_ROUTE_COMPUTE              2u
+#define GCL_RS_WDDM_ROUTE_SYNC                 3u
+#define GCL_RS_WDDM_ROUTE_VIDPN                4u
+
+struct gcl_rs_vidpn_mode_plan {
+	uint32_t width;
+	uint32_t height;
+	uint32_t refresh_hz;
+	uint32_t pixel_format;
+	uint32_t bytes_per_pixel;
+	uint32_t pitch_bytes;
+	uint32_t pixel_clock_khz;
+	uint32_t htotal;
+	uint32_t vtotal;
+	uint32_t reserved;
+	uint64_t surface_bytes;
+	uint64_t aligned_vram_bytes;
+};
+
+struct gcl_rs_wddm_escape_route {
+	uint32_t opcode;
+	uint32_t route_kind;
+	uint32_t min_in_bytes;
+	uint32_t min_out_bytes;
+	uint32_t requires_privileged;
+	uint32_t valid;
+};
+
+struct gcl_rs_vidpn_vsync_state {
+	uint32_t source_id;
+	uint32_t target_id;
+	uint32_t visible;
+	uint32_t vsync_enabled;
+	uint64_t present_count;
+	uint64_t flip_fence;
+	uint64_t vsync_sequence;
+	uint64_t primary_phys_addr;
+};
+
+uint32_t gcl_rs_vidpn_mode_count(void);
+uint32_t gcl_rs_vidpn_get_mode(uint32_t mode_idx, uint32_t pixel_format,
+			       struct gcl_rs_vidpn_mode_plan *out);
+uint32_t gcl_rs_vidpn_plan_mode(uint32_t width, uint32_t height,
+				uint32_t refresh_hz, uint32_t pixel_format,
+				struct gcl_rs_vidpn_mode_plan *out);
+uint32_t gcl_rs_vidpn_validate_path(uint32_t source_id, uint32_t target_id,
+				    uint32_t max_sources, uint32_t max_targets,
+				    uint32_t width, uint32_t height,
+				    uint32_t refresh_hz, uint32_t pixel_format,
+				    struct gcl_rs_vidpn_mode_plan *out);
+uint32_t gcl_rs_vidpn_build_edid(uint32_t width, uint32_t height,
+				 uint32_t refresh_hz, uint8_t *out_edid,
+				 uint32_t out_len);
+uint32_t gcl_rs_wddm_escape_classify(uint32_t magic, uint32_t opcode,
+				     uint32_t in_bytes, uint32_t out_bytes,
+				     struct gcl_rs_wddm_escape_route *out);
+uint32_t gcl_rs_vidpn_record_flip(struct gcl_rs_vidpn_vsync_state *state,
+				  uint64_t primary_phys_addr,
+				  uint32_t advance_vsync);
 #ifdef __cplusplus
 }
 #endif

@@ -7,6 +7,8 @@ pub mod ffi;
 pub mod h264;
 pub mod nal;
 pub mod nvdec;
+pub mod nvdec_hevc10;
+pub mod nvenc_2pass;
 pub mod rc;
 pub mod tables;
 

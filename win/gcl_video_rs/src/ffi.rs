@@ -777,3 +777,257 @@ pub unsafe extern "C" fn gcl_dec_strip_annexb_hdr_rs(
     }
     1
 }
+
+// ===== NVENC Two-Pass / Lookahead / Adaptive B-frame FFI =====
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_enc_parse_2pass_config_rs(
+    cfg_bytes: *const u8,
+    cfg_len: usize,
+    enable_weighted_pred: i32,
+    out: *mut crate::nvenc_2pass::Nvenc2PassConfig,
+) -> i32 {
+    if cfg_bytes.is_null() || out.is_null() {
+        return 0;
+    }
+    let s = unsafe { slice::from_raw_parts(cfg_bytes, cfg_len) };
+    i32::from(crate::nvenc_2pass::parse_nvenc_2pass_config(
+        s,
+        enable_weighted_pred != 0,
+        unsafe { &mut *out },
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_enc_2pass_validate_aq_rs(enable_spatial_aq: i32, aq_strength: u8) -> i32 {
+    i32::from(crate::nvenc_2pass::validate_aq_strength(
+        enable_spatial_aq != 0,
+        aq_strength,
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_enc_2pass_init_rs(
+    cfg: *const crate::nvenc_2pass::Nvenc2PassConfig,
+    width: i32,
+    height: i32,
+    fps_num: u32,
+    fps_den: u32,
+    out_state: *mut crate::nvenc_2pass::TwoPassRcState,
+) -> i32 {
+    if cfg.is_null() || out_state.is_null() {
+        return 0;
+    }
+    let c = unsafe { &*cfg };
+    if !crate::nvenc_2pass::validate_2pass_config(c) {
+        return 0;
+    }
+    unsafe {
+        *out_state = crate::nvenc_2pass::TwoPassRcState::init(c, width, height, fps_num, fps_den);
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_enc_2pass_plan_frame_rs(
+    state: *const crate::nvenc_2pass::TwoPassRcState,
+    complexity_q8: u32,
+    pic_type: u32,
+    out_budget_bits: *mut u64,
+    out_qp: *mut i32,
+) -> i32 {
+    if state.is_null() || out_budget_bits.is_null() || out_qp.is_null() {
+        return 0;
+    }
+    let (budget, qp) = unsafe { (&*state).plan_frame_qp(complexity_q8, pic_type) };
+    unsafe {
+        *out_budget_bits = budget;
+        *out_qp = qp;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_enc_2pass_commit_frame_rs(
+    state: *mut crate::nvenc_2pass::TwoPassRcState,
+    actual_bits: u64,
+    complexity_q8: u32,
+    is_intra: i32,
+) -> i32 {
+    if state.is_null() {
+        return -1;
+    }
+    unsafe { (&mut *state).commit_frame(actual_bits, complexity_q8, is_intra != 0) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_enc_lookahead_init_rs(
+    cfg: *const crate::nvenc_2pass::Nvenc2PassConfig,
+    out_planner: *mut crate::nvenc_2pass::LookaheadPlanner,
+) -> i32 {
+    if cfg.is_null() || out_planner.is_null() {
+        return 0;
+    }
+    unsafe {
+        *out_planner = crate::nvenc_2pass::LookaheadPlanner::new(&*cfg);
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_enc_lookahead_push_rs(
+    planner: *mut crate::nvenc_2pass::LookaheadPlanner,
+    entry: *const crate::nvenc_2pass::LookaheadEntry,
+) -> i32 {
+    if planner.is_null() || entry.is_null() {
+        return 0;
+    }
+    i32::from(unsafe { (&mut *planner).push(*entry) })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_enc_lookahead_plan_gop_rs(
+    planner: *mut crate::nvenc_2pass::LookaheadPlanner,
+    flush: i32,
+    out_frames: *mut crate::nvenc_2pass::PlannedFrame,
+    out_cap: usize,
+) -> usize {
+    if planner.is_null() || out_frames.is_null() || out_cap == 0 {
+        return 0;
+    }
+    let dst = unsafe { slice::from_raw_parts_mut(out_frames, out_cap) };
+    unsafe { (&mut *planner).plan_next_minigop(flush != 0, dst) }
+}
+
+// ===== NVDEC H.265 / HEVC Main 10 L5.1 (P010 / P016) FFI =====
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_hevc10_parse_nal_hdr_rs(
+    data: *const u8,
+    len: usize,
+    out_hdr: *mut crate::nvdec_hevc10::HevcNalHeader,
+) -> i32 {
+    if data.is_null() || out_hdr.is_null() || len < 2 {
+        return 0;
+    }
+    let s = unsafe { slice::from_raw_parts(data, len) };
+    match crate::nvdec_hevc10::HevcNalHeader::parse(s) {
+        Some(h) => {
+            unsafe { *out_hdr = h };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_hevc10_dpb_init_rs(
+    dpb: *mut crate::nvdec_hevc10::HevcDpb,
+    max_slots: u32,
+) -> i32 {
+    if dpb.is_null() {
+        return 0;
+    }
+    unsafe {
+        *dpb = crate::nvdec_hevc10::HevcDpb::new(max_slots);
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_hevc10_dpb_alloc_slot_rs(
+    dpb: *mut crate::nvdec_hevc10::HevcDpb,
+    poc: i32,
+    is_ref: i32,
+    is_long_term: i32,
+) -> i32 {
+    if dpb.is_null() {
+        return -1;
+    }
+    unsafe { (&mut *dpb).alloc_slot(poc, is_ref != 0, is_long_term != 0) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_hevc10_dpb_flush_idr_rs(
+    dpb: *mut crate::nvdec_hevc10::HevcDpb,
+    idr_poc: i32,
+) -> i32 {
+    if dpb.is_null() {
+        return -1;
+    }
+    unsafe { (&mut *dpb).flush_on_idr(idr_poc) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_hevc10_plan_surface_rs(
+    coded_w: u32,
+    coded_h: u32,
+    target_w: u32,
+    target_h: u32,
+    bit_depth_minus8: u32,
+    output_format: i32,
+    req_surfaces: u32,
+    out_layout: *mut crate::nvdec_hevc10::HevcSurfaceLayout,
+) -> i32 {
+    if out_layout.is_null() {
+        return 0;
+    }
+    match crate::nvdec_hevc10::plan_hevc_surface_layout(
+        coded_w,
+        coded_h,
+        target_w,
+        target_h,
+        bit_depth_minus8,
+        output_format,
+        req_surfaces,
+    ) {
+        Some(v) => {
+            unsafe { *out_layout = v };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_hevc10_validate_create_rs(
+    codec_supported: i32,
+    codec_type: i32,
+    chroma_format: i32,
+    bit_depth_minus8: u32,
+    output_format: i32,
+    coded_w: u32,
+    coded_h: u32,
+) -> i32 {
+    crate::nvdec_hevc10::validate_hevc10_create_decoder(
+        codec_supported != 0,
+        codec_type,
+        chroma_format,
+        bit_depth_minus8,
+        output_format,
+        coded_w,
+        coded_h,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_hevc10_fill_caps_rs(
+    codec_supported: i32,
+    codec_type: i32,
+    chroma_format: i32,
+    bit_depth_minus8: u32,
+    out: *mut crate::caps::NvdecCapsOut,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    unsafe {
+        *out = crate::nvdec_hevc10::hevc10_runtime_dec_caps(
+            codec_supported != 0,
+            codec_type,
+            chroma_format,
+            bit_depth_minus8,
+        );
+    }
+    1
+}

@@ -36,12 +36,62 @@ typedef struct {
     size_t mb_mv_sz;
 } gcl_dec_layout_out_t;
 
+typedef struct {
+    uint8_t forbidden_zero_bit;
+    uint8_t nal_unit_type;
+    uint8_t nuh_layer_id;
+    uint8_t nuh_temporal_id_plus1;
+} gcl_hevc_nal_hdr_t;
+
+typedef struct {
+    uint8_t in_use;
+    uint8_t is_ref;
+    uint8_t is_long_term;
+    uint8_t is_output;
+    int32_t poc;
+    int32_t surf_idx;
+    int32_t _pad;
+    uint64_t last_used_tick;
+} gcl_hevc_dpb_slot_t;
+
+typedef struct {
+    gcl_hevc_dpb_slot_t slots[16];
+    uint32_t max_slots;
+    uint32_t active_count;
+    uint64_t tick;
+} gcl_hevc_dpb_t;
+
+typedef struct {
+    uint32_t display_width;
+    uint32_t display_height;
+    uint32_t coded_width;
+    uint32_t coded_height;
+    uint32_t pitch_bytes;
+    uint32_t min_dpb_surfaces;
+    uint8_t bit_depth;
+    uint8_t bytes_per_sample;
+    uint8_t surface_format;
+    uint8_t _pad;
+    size_t y_plane_offset;
+    size_t y_plane_bytes;
+    size_t uv_plane_offset;
+    size_t uv_plane_bytes;
+    size_t total_surface_bytes;
+} gcl_hevc_surface_layout_t;
+
 extern int32_t gcl_dec_fill_caps_rs(int32_t codec_supported, int32_t chroma_format, uint32_t bit_depth_minus8, gcl_dec_caps_out_t *out);
 extern int32_t gcl_dec_parser_surfaces_rs(uint32_t requested);
 extern int32_t gcl_dec_validate_create_rs(int32_t codec_supported, int32_t chroma_format, uint32_t bit_depth_minus8, int32_t output_format, uint32_t coded_w, uint32_t coded_h);
 extern int32_t gcl_dec_compute_layout_rs(uint32_t coded_w, uint32_t coded_h, uint32_t target_w, uint32_t target_h, uint32_t req_surfs, int32_t software_only, gcl_dec_layout_out_t *out);
 extern int32_t gcl_dec_validate_slice_offsets_rs(int32_t curr_pic_idx, int32_t num_surfaces, uint32_t bitstream_len, const uint32_t *in_offsets, uint32_t n_slices, uint32_t *out_offsets, size_t out_cap);
 extern int32_t gcl_dec_strip_annexb_hdr_rs(const uint8_t *data, size_t len, size_t *out_skip, uint8_t *out_nal_hdr, int32_t *out_is_idr);
+extern int32_t gcl_hevc10_parse_nal_hdr_rs(const uint8_t *data, size_t len, gcl_hevc_nal_hdr_t *out_hdr);
+extern int32_t gcl_hevc10_dpb_init_rs(gcl_hevc_dpb_t *dpb, uint32_t max_slots);
+extern int32_t gcl_hevc10_dpb_alloc_slot_rs(gcl_hevc_dpb_t *dpb, int32_t poc, int32_t is_ref, int32_t is_long_term);
+extern int32_t gcl_hevc10_dpb_flush_idr_rs(gcl_hevc_dpb_t *dpb, int32_t idr_poc);
+extern int32_t gcl_hevc10_plan_surface_rs(uint32_t coded_w, uint32_t coded_h, uint32_t target_w, uint32_t target_h, uint32_t bit_depth_minus8, int32_t output_format, uint32_t req_surfaces, gcl_hevc_surface_layout_t *out_layout);
+extern int32_t gcl_hevc10_validate_create_rs(int32_t codec_supported, int32_t codec_type, int32_t chroma_format, uint32_t bit_depth_minus8, int32_t output_format, uint32_t coded_w, uint32_t coded_h);
+extern int32_t gcl_hevc10_fill_caps_rs(int32_t codec_supported, int32_t codec_type, int32_t chroma_format, uint32_t bit_depth_minus8, gcl_dec_caps_out_t *out);
 
 typedef int CUresult;
 typedef uint64_t CUdeviceptr;
@@ -236,6 +286,11 @@ typedef struct {
     uint8_t *h_y_pred, *h_uv_pred, *h_mb_skip;
     size_t y_q_sz, uv_q_sz, y_pred_sz, uv_pred_sz, mb_skip_sz, mb_mv_sz;
     int last_surf_idx, software_only;
+    int codec_type;
+    uint32_t bit_depth_minus8;
+    int output_format;
+    size_t uv_offset;
+    gcl_hevc_dpb_t hevc_dpb;
     int profile;
     LONGLONG pack_ticks, upload_ticks, sync_ticks; unsigned profile_frames;
 } gcl_dec_t;
@@ -323,7 +378,7 @@ static VOID CALLBACK gcl_dec_pool(PTP_CALLBACK_INSTANCE instance, PVOID arg, PTP
 __declspec(dllexport) CUresult CUDAAPI cuvidGetDecoderCaps(GCL_CUVIDDECODECAPS *pdc) {
     if (!pdc) return CUDA_ERROR_INVALID_VALUE;
     gcl_dec_caps_out_t out;
-    gcl_dec_fill_caps_rs(gcl_codec_supported(pdc->eCodecType), pdc->eChromaFormat, pdc->nBitDepthMinus8, &out);
+    gcl_hevc10_fill_caps_rs(gcl_codec_supported(pdc->eCodecType), pdc->eCodecType, pdc->eChromaFormat, pdc->nBitDepthMinus8, &out);
     pdc->bIsSupported = out.is_supported;
     pdc->nNumNVDECs = out.num_nvdecs;
     pdc->nOutputFormatMask = out.output_format_mask;
@@ -555,6 +610,29 @@ static void dec_free_buffers(gcl_dec_t *d) {
 
 static CUresult dec_alloc_buffers(gcl_dec_t *d, unsigned long coded_w, unsigned long coded_h,
                                   unsigned long target_w, unsigned long target_h, unsigned long req_surfs) {
+    if (d->codec_type == 8 && (d->bit_depth_minus8 == 2U || d->output_format == 1 || d->output_format == 2)) {
+        gcl_hevc_surface_layout_t slay;
+        if (!gcl_hevc10_plan_surface_rs((uint32_t)coded_w, (uint32_t)coded_h, (uint32_t)target_w,
+                                        (uint32_t)target_h, d->bit_depth_minus8, d->output_format,
+                                        (uint32_t)req_surfs, &slay))
+            return CUDA_ERROR_NOT_SUPPORTED;
+        d->width = (int)slay.display_width;
+        d->height = (int)slay.display_height;
+        d->mb_w = (int)(slay.coded_width / 16U);
+        d->mb_h = (int)(slay.coded_height / 16U);
+        d->total_mbs = d->mb_w * d->mb_h;
+        d->pitch = (int)slay.pitch_bytes;
+        d->surf_sz = slay.total_surface_bytes;
+        d->uv_offset = slay.uv_plane_offset;
+        d->num_surfaces = (int)slay.min_dpb_surfaces;
+        gcl_hevc10_dpb_init_rs(&d->hevc_dpb, 16U);
+        for (int i = 0; i < d->num_surfaces && i < 32; i++) {
+            if (d->mem_alloc(&d->d_surf[i], d->surf_sz) != 0) return CUDA_ERROR_OUT_OF_MEMORY;
+            d->surf_status[i] = 0;
+        }
+        d->y_q_sz = d->surf_sz;
+        return d->host_alloc((void **)&d->h_y_q, d->y_q_sz);
+    }
     gcl_dec_layout_out_t lay;
     if (!gcl_dec_compute_layout_rs((uint32_t)coded_w, (uint32_t)coded_h, (uint32_t)target_w,
                                    (uint32_t)target_h, (uint32_t)req_surfs, d->software_only, &lay))
@@ -603,9 +681,10 @@ static CUresult dec_alloc_buffers(gcl_dec_t *d, unsigned long coded_w, unsigned 
 __declspec(dllexport) CUresult CUDAAPI cuvidCreateDecoder(void **phDecoder, void *pdci) {
     if (!phDecoder || !pdci) return CUDA_ERROR_INVALID_VALUE;
     const GCL_CUVIDDECODECREATEINFO *ci = (const GCL_CUVIDDECODECREATEINFO *)pdci;
-    CUresult vrc = gcl_dec_validate_create_rs(gcl_codec_supported(ci->CodecType), ci->ChromaFormat,
-                                              (uint32_t)ci->bitDepthMinus8, ci->OutputFormat,
-                                              (uint32_t)ci->ulWidth, (uint32_t)ci->ulHeight);
+    CUresult vrc = gcl_hevc10_validate_create_rs(gcl_codec_supported(ci->CodecType), ci->CodecType,
+                                                 ci->ChromaFormat, (uint32_t)ci->bitDepthMinus8,
+                                                 ci->OutputFormat, (uint32_t)ci->ulWidth,
+                                                 (uint32_t)ci->ulHeight);
     if (vrc != CUDA_SUCCESS) return vrc;
     unsigned long coded_w = ci->ulWidth;
     unsigned long coded_h = ci->ulHeight;
@@ -645,6 +724,10 @@ __declspec(dllexport) CUresult CUDAAPI cuvidCreateDecoder(void **phDecoder, void
     if (d->num_threads > 16) d->num_threads = 16;
 
     d->software_only=ci->CodecType!=4;
+    d->codec_type = ci->CodecType;
+    d->bit_depth_minus8 = (uint32_t)ci->bitDepthMinus8;
+    d->output_format = ci->OutputFormat;
+    gcl_hevc10_dpb_init_rs(&d->hevc_dpb, 16U);
     d->profile=getenv("GCL6_AV_PROFILE")!=NULL;
     if (!d->software_only && (d->mod_load(&d->mod, g_gcl_video_cubin) != 0 ||
         d->mod_fn(&d->fn_idct, d->mod, "k_dec_mb_idct_recon") != 0)) {

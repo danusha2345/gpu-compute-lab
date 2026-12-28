@@ -1,0 +1,2156 @@
+//! Fixed-capacity `#![no_std]` Vulkan 1.3 ICD state machine.
+
+use core::cell::UnsafeCell;
+use core::ffi::c_void;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use crate::device_db::{
+    AdapterProfile, QUEUE_FAMILY_COUNT, default_queue_families, default_virtual_adapters,
+    make_driver_uuid,
+};
+use crate::spirv::{SpirvInfo, validate_spirv_raw};
+use crate::types::{
+    HANDLE_KIND_COMMAND_BUFFER, HANDLE_KIND_DEVICE, HANDLE_KIND_INSTANCE,
+    HANDLE_KIND_PHYSICAL_DEVICE, HANDLE_KIND_QUEUE, SUPPORTED_ICD_VERSION, VK_API_VERSION_1_3_290,
+    VK_ERROR_DEVICE_LOST, VK_ERROR_INCOMPATIBLE_DRIVER, VK_ERROR_INITIALIZATION_FAILED,
+    VK_ERROR_INVALID_SHADER_NV, VK_ERROR_MEMORY_MAP_FAILED, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+    VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_TOO_MANY_OBJECTS, VK_FENCE_CREATE_SIGNALED_BIT,
+    VK_INCOMPLETE, VK_NOT_READY, VK_PIPELINE_BIND_POINT_COMPUTE,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT, VK_SUCCESS, VK_TRUE,
+    VK_WHOLE_SIZE, VkBaseOutStructure, VkBufferCopy, VkDispatchHeader, VkExtent3D,
+    VkExtensionProperties, VkMemoryRequirements, VkPhysicalDeviceIDProperties,
+    VkPhysicalDeviceMemoryProperties, VkPhysicalDevicePCIBusInfoPropertiesEXT,
+    VkPhysicalDeviceProperties, VkPhysicalDeviceProperties2, VkQueueFamilyProperties, VkResult,
+};
+
+pub const MAX_ADAPTERS: usize = 16;
+pub const MAX_INSTANCES: usize = 8;
+pub const MAX_DEVICES: usize = 16;
+pub const MAX_QUEUES_PER_DEVICE: usize = 6; // 1 + 2 + 2 + 1 across the 4 queue families
+pub const MAX_MEMORIES: usize = 64;
+pub const ARENA_SLOT_BYTES: usize = 4096;
+pub const MAX_BUFFERS: usize = 128;
+pub const MAX_IMAGES: usize = 64;
+pub const MAX_SHADERS: usize = 64;
+pub const MAX_PIPELINE_LAYOUTS: usize = 64;
+pub const MAX_PIPELINES: usize = 64;
+pub const MAX_CMD_POOLS: usize = 32;
+pub const MAX_CMD_BUFFERS: usize = 64;
+pub const MAX_CMDS_PER_BUF: usize = 32;
+pub const MAX_FENCES: usize = 64;
+pub const MAX_SEMAPHORES: usize = 64;
+
+const ND_KIND_MEMORY: u64 = 1;
+const ND_KIND_BUFFER: u64 = 2;
+const ND_KIND_IMAGE: u64 = 3;
+const ND_KIND_SHADER: u64 = 4;
+const ND_KIND_PIPELINE_LAYOUT: u64 = 5;
+const ND_KIND_PIPELINE: u64 = 6;
+const ND_KIND_CMD_POOL: u64 = 7;
+const ND_KIND_FENCE: u64 = 8;
+const ND_KIND_SEMAPHORE: u64 = 9;
+
+#[inline]
+const fn encode_nd_handle(kind: u64, slot: usize, generation: u32) -> u64 {
+    (kind << 48) | (((generation & 0xFFFF_FFFF) as u64) << 16) | ((slot as u64) + 1)
+}
+
+#[inline]
+const fn decode_nd_handle(handle: u64, expected_kind: u64) -> Option<(usize, u32)> {
+    if handle == 0 {
+        return None;
+    }
+    let kind = handle >> 48;
+    if kind != expected_kind {
+        return None;
+    }
+    let slot_p1 = (handle & 0xFFFF) as usize;
+    if slot_p1 == 0 {
+        return None;
+    }
+    let generation = ((handle >> 16) & 0xFFFF_FFFF) as u32;
+    Some((slot_p1 - 1, generation))
+}
+
+#[inline]
+const fn queue_linear_index(family: u32, index: u32) -> Option<usize> {
+    match (family, index) {
+        (0, 0) => Some(0),
+        (1, 0) => Some(1),
+        (1, 1) => Some(2),
+        (2, 0) => Some(3),
+        (2, 1) => Some(4),
+        (3, 0) => Some(5),
+        _ => None,
+    }
+}
+
+pub const INSTANCE_EXTENSIONS: &[(&[u8], u32)] = &[
+    (b"VK_KHR_get_physical_device_properties2", 2),
+    (b"VK_KHR_external_memory_capabilities", 1),
+    (b"VK_KHR_external_semaphore_capabilities", 1),
+    (b"VK_KHR_external_fence_capabilities", 1),
+    (b"VK_KHR_surface", 25),
+    (b"VK_KHR_win32_surface", 6),
+];
+
+pub const DEVICE_EXTENSIONS: &[(&[u8], u32)] = &[
+    (b"VK_EXT_pci_bus_info", 2),
+    (b"VK_KHR_external_memory", 1),
+    (b"VK_KHR_external_memory_win32", 1),
+    (b"VK_KHR_external_semaphore", 1),
+    (b"VK_KHR_external_semaphore_win32", 1),
+    (b"VK_KHR_timeline_semaphore", 2),
+    (b"VK_KHR_synchronization2", 1),
+    (b"VK_KHR_copy_commands2", 1),
+    (b"VK_KHR_video_queue", 8),
+];
+
+#[derive(Copy, Clone)]
+pub struct InstanceSlot {
+    pub active: bool,
+    pub generation: u32,
+    pub header: VkDispatchHeader,
+    pub phys_headers: [VkDispatchHeader; MAX_ADAPTERS],
+}
+
+impl InstanceSlot {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            generation: 1,
+            header: VkDispatchHeader::empty(),
+            phys_headers: [VkDispatchHeader::empty(); MAX_ADAPTERS],
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct DeviceSlot {
+    pub active: bool,
+    pub generation: u32,
+    pub adapter_idx: usize,
+    pub header: VkDispatchHeader,
+    pub queue_headers: [VkDispatchHeader; MAX_QUEUES_PER_DEVICE],
+    pub submit_count: u64,
+    pub dispatch_count: u64,
+    pub copy_count: u64,
+}
+
+impl DeviceSlot {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            generation: 1,
+            adapter_idx: 0,
+            header: VkDispatchHeader::empty(),
+            queue_headers: [VkDispatchHeader::empty(); MAX_QUEUES_PER_DEVICE],
+            submit_count: 0,
+            dispatch_count: 0,
+            copy_count: 0,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct MemorySlot {
+    pub active: bool,
+    pub generation: u32,
+    pub device_slot: usize,
+    pub size: u64,
+    pub memory_type_index: u32,
+    pub mapped: bool,
+    pub mapped_offset: u64,
+    pub mapped_size: u64,
+    pub external_ptr: *mut u8,
+    pub external_cap: usize,
+}
+
+impl MemorySlot {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            generation: 1,
+            device_slot: 0,
+            size: 0,
+            memory_type_index: 0,
+            mapped: false,
+            mapped_offset: 0,
+            mapped_size: 0,
+            external_ptr: core::ptr::null_mut(),
+            external_cap: 0,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct BufferSlot {
+    pub active: bool,
+    pub generation: u32,
+    pub device_slot: usize,
+    pub size: u64,
+    pub usage: u32,
+    pub mem_handle: u64,
+    pub mem_offset: u64,
+}
+
+impl BufferSlot {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            generation: 1,
+            device_slot: 0,
+            size: 0,
+            usage: 0,
+            mem_handle: 0,
+            mem_offset: 0,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct ImageSlot {
+    pub active: bool,
+    pub generation: u32,
+    pub device_slot: usize,
+    pub image_type: u32,
+    pub format: u32,
+    pub extent: VkExtent3D,
+    pub mip_levels: u32,
+    pub array_layers: u32,
+    pub usage: u32,
+    pub mem_handle: u64,
+    pub mem_offset: u64,
+}
+
+impl ImageSlot {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            generation: 1,
+            device_slot: 0,
+            image_type: 0,
+            format: 0,
+            extent: VkExtent3D {
+                width: 0,
+                height: 0,
+                depth: 0,
+            },
+            mip_levels: 0,
+            array_layers: 0,
+            usage: 0,
+            mem_handle: 0,
+            mem_offset: 0,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct ShaderSlot {
+    pub active: bool,
+    pub generation: u32,
+    pub device_slot: usize,
+    pub info: SpirvInfo,
+}
+
+impl ShaderSlot {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            generation: 1,
+            device_slot: 0,
+            info: SpirvInfo {
+                version_major: 0,
+                version_minor: 0,
+                generator: 0,
+                bound: 0,
+                word_count: 0,
+                instruction_count: 0,
+                has_entry_point: false,
+            },
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct PipelineLayoutSlot {
+    pub active: bool,
+    pub generation: u32,
+    pub device_slot: usize,
+}
+
+impl PipelineLayoutSlot {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            generation: 1,
+            device_slot: 0,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct PipelineSlot {
+    pub active: bool,
+    pub generation: u32,
+    pub device_slot: usize,
+    pub shader_handle: u64,
+    pub layout_handle: u64,
+    pub bind_point: u32,
+}
+
+impl PipelineSlot {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            generation: 1,
+            device_slot: 0,
+            shader_handle: 0,
+            layout_handle: 0,
+            bind_point: VK_PIPELINE_BIND_POINT_COMPUTE,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct CommandPoolSlot {
+    pub active: bool,
+    pub generation: u32,
+    pub device_slot: usize,
+    pub queue_family_index: u32,
+}
+
+impl CommandPoolSlot {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            generation: 1,
+            device_slot: 0,
+            queue_family_index: 0,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CmdBufState {
+    Initial,
+    Recording,
+    Executable,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum RecordedCmd {
+    None,
+    BindPipeline {
+        bind_point: u32,
+        pipeline: u64,
+    },
+    Dispatch {
+        group_x: u32,
+        group_y: u32,
+        group_z: u32,
+    },
+    CopyBuffer {
+        src_buffer: u64,
+        dst_buffer: u64,
+        src_offset: u64,
+        dst_offset: u64,
+        size: u64,
+    },
+}
+
+#[derive(Copy, Clone)]
+pub struct CommandBufferSlot {
+    pub active: bool,
+    pub generation: u32,
+    pub header: VkDispatchHeader,
+    pub device_slot: usize,
+    pub pool_handle: u64,
+    pub state: CmdBufState,
+    pub bound_compute_pipeline: u64,
+    pub cmds: [RecordedCmd; MAX_CMDS_PER_BUF],
+    pub cmd_count: usize,
+}
+
+impl CommandBufferSlot {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            generation: 1,
+            header: VkDispatchHeader::empty(),
+            device_slot: 0,
+            pool_handle: 0,
+            state: CmdBufState::Initial,
+            bound_compute_pipeline: 0,
+            cmds: [RecordedCmd::None; MAX_CMDS_PER_BUF],
+            cmd_count: 0,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct FenceSlot {
+    pub active: bool,
+    pub generation: u32,
+    pub device_slot: usize,
+    pub signaled: bool,
+}
+
+impl FenceSlot {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            generation: 1,
+            device_slot: 0,
+            signaled: false,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct SemaphoreSlot {
+    pub active: bool,
+    pub generation: u32,
+    pub device_slot: usize,
+    pub signaled: bool,
+}
+
+impl SemaphoreSlot {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            generation: 1,
+            device_slot: 0,
+            signaled: false,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceStats {
+    pub submit_count: u64,
+    pub dispatch_count: u64,
+    pub copy_count: u64,
+}
+
+pub struct VkState {
+    pub adapters: [AdapterProfile; MAX_ADAPTERS],
+    pub adapter_count: usize,
+    pub adapters_initialized: bool,
+    pub instances: [InstanceSlot; MAX_INSTANCES],
+    pub devices: [DeviceSlot; MAX_DEVICES],
+    pub memories: [MemorySlot; MAX_MEMORIES],
+    pub arena: [[u8; ARENA_SLOT_BYTES]; MAX_MEMORIES],
+    pub buffers: [BufferSlot; MAX_BUFFERS],
+    pub images: [ImageSlot; MAX_IMAGES],
+    pub shaders: [ShaderSlot; MAX_SHADERS],
+    pub pipeline_layouts: [PipelineLayoutSlot; MAX_PIPELINE_LAYOUTS],
+    pub pipelines: [PipelineSlot; MAX_PIPELINES],
+    pub cmd_pools: [CommandPoolSlot; MAX_CMD_POOLS],
+    pub cmd_buffers: [CommandBufferSlot; MAX_CMD_BUFFERS],
+    pub fences: [FenceSlot; MAX_FENCES],
+    pub semaphores: [SemaphoreSlot; MAX_SEMAPHORES],
+}
+
+impl VkState {
+    pub const fn new() -> Self {
+        Self {
+            adapters: [AdapterProfile::empty(); MAX_ADAPTERS],
+            adapter_count: 0,
+            adapters_initialized: false,
+            instances: [InstanceSlot::empty(); MAX_INSTANCES],
+            devices: [DeviceSlot::empty(); MAX_DEVICES],
+            memories: [MemorySlot::empty(); MAX_MEMORIES],
+            arena: [[0u8; ARENA_SLOT_BYTES]; MAX_MEMORIES],
+            buffers: [BufferSlot::empty(); MAX_BUFFERS],
+            images: [ImageSlot::empty(); MAX_IMAGES],
+            shaders: [ShaderSlot::empty(); MAX_SHADERS],
+            pipeline_layouts: [PipelineLayoutSlot::empty(); MAX_PIPELINE_LAYOUTS],
+            pipelines: [PipelineSlot::empty(); MAX_PIPELINES],
+            cmd_pools: [CommandPoolSlot::empty(); MAX_CMD_POOLS],
+            cmd_buffers: [CommandBufferSlot::empty(); MAX_CMD_BUFFERS],
+            fences: [FenceSlot::empty(); MAX_FENCES],
+            semaphores: [SemaphoreSlot::empty(); MAX_SEMAPHORES],
+        }
+    }
+
+    pub fn clear_adapters(&mut self) {
+        self.adapter_count = 0;
+        self.adapters_initialized = true;
+    }
+
+    pub fn register_adapter(&mut self, profile: AdapterProfile) -> VkResult {
+        if !self.adapters_initialized {
+            self.adapters_initialized = true;
+            self.adapter_count = 0;
+        }
+        if self.adapter_count >= MAX_ADAPTERS {
+            return VK_ERROR_TOO_MANY_OBJECTS;
+        }
+        self.adapters[self.adapter_count] = profile;
+        self.adapter_count += 1;
+        VK_SUCCESS
+    }
+
+    pub fn ensure_adapters(&mut self) {
+        if !self.adapters_initialized || self.adapter_count == 0 {
+            let defaults = default_virtual_adapters();
+            self.adapter_count = defaults.len();
+            for (i, a) in defaults.iter().enumerate() {
+                self.adapters[i] = *a;
+            }
+            self.adapters_initialized = true;
+        }
+    }
+
+    pub fn negotiate_icd_version(supported_version: *mut u32) -> VkResult {
+        if supported_version.is_null() {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let requested = unsafe { *supported_version };
+        if requested == 0 {
+            return VK_ERROR_INCOMPATIBLE_DRIVER;
+        }
+        if requested > SUPPORTED_ICD_VERSION {
+            unsafe {
+                *supported_version = SUPPORTED_ICD_VERSION;
+            }
+        }
+        VK_SUCCESS
+    }
+
+    pub fn enumerate_instance_version(api_version: *mut u32) -> VkResult {
+        if api_version.is_null() {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        unsafe {
+            *api_version = VK_API_VERSION_1_3_290;
+        }
+        VK_SUCCESS
+    }
+
+    pub fn enumerate_extensions(
+        list: &[(&[u8], u32)],
+        count_ptr: *mut u32,
+        props_ptr: *mut VkExtensionProperties,
+    ) -> VkResult {
+        if count_ptr.is_null() {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let total = list.len() as u32;
+        if props_ptr.is_null() {
+            unsafe {
+                *count_ptr = total;
+            }
+            return VK_SUCCESS;
+        }
+        let capacity = unsafe { *count_ptr } as usize;
+        let to_write = capacity.min(list.len());
+        for i in 0..to_write {
+            let mut ep = VkExtensionProperties::default();
+            let (name, ver) = list[i];
+            let n = name.len().min(ep.extension_name.len() - 1);
+            ep.extension_name[..n].copy_from_slice(&name[..n]);
+            ep.extension_name[n] = 0;
+            ep.spec_version = ver;
+            unsafe {
+                *props_ptr.add(i) = ep;
+            }
+        }
+        unsafe {
+            *count_ptr = to_write as u32;
+        }
+        if capacity < list.len() {
+            VK_INCOMPLETE
+        } else {
+            VK_SUCCESS
+        }
+    }
+
+    pub fn create_instance(&mut self, out_instance: *mut *mut c_void) -> VkResult {
+        if out_instance.is_null() {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        self.ensure_adapters();
+        for slot in 0..MAX_INSTANCES {
+            if !self.instances[slot].active {
+                let generation = self.instances[slot].generation.wrapping_add(1).max(1);
+                self.instances[slot].active = true;
+                self.instances[slot].generation = generation;
+                self.instances[slot].header =
+                    VkDispatchHeader::new(HANDLE_KIND_INSTANCE, slot as u32, generation, 0);
+                for a in 0..MAX_ADAPTERS {
+                    self.instances[slot].phys_headers[a] = VkDispatchHeader::new(
+                        HANDLE_KIND_PHYSICAL_DEVICE,
+                        a as u32,
+                        generation,
+                        slot as u32,
+                    );
+                }
+                let ptr = (&mut self.instances[slot].header as *mut VkDispatchHeader) as *mut c_void;
+                unsafe {
+                    *out_instance = ptr;
+                }
+                return VK_SUCCESS;
+            }
+        }
+        VK_ERROR_TOO_MANY_OBJECTS
+    }
+
+    fn validate_instance(&self, instance: *const c_void) -> Option<usize> {
+        if instance.is_null() {
+            return None;
+        }
+        let hdr = unsafe { &*(instance as *const VkDispatchHeader) };
+        if hdr.kind != HANDLE_KIND_INSTANCE {
+            return None;
+        }
+        let slot = hdr.slot as usize;
+        if slot >= MAX_INSTANCES {
+            return None;
+        }
+        let inst = &self.instances[slot];
+        if !inst.active || inst.generation != hdr.generation {
+            return None;
+        }
+        Some(slot)
+    }
+
+    fn validate_physical_device(&self, phys: *const c_void) -> Option<(usize, usize)> {
+        if phys.is_null() {
+            return None;
+        }
+        let hdr = unsafe { &*(phys as *const VkDispatchHeader) };
+        if hdr.kind != HANDLE_KIND_PHYSICAL_DEVICE {
+            return None;
+        }
+        let inst_slot = hdr.owner_slot as usize;
+        let adapter_idx = hdr.slot as usize;
+        if inst_slot >= MAX_INSTANCES || adapter_idx >= self.adapter_count {
+            return None;
+        }
+        let inst = &self.instances[inst_slot];
+        if !inst.active || inst.generation != hdr.generation {
+            return None;
+        }
+        Some((inst_slot, adapter_idx))
+    }
+
+    fn validate_device(&self, dev: *const c_void) -> Option<usize> {
+        if dev.is_null() {
+            return None;
+        }
+        let hdr = unsafe { &*(dev as *const VkDispatchHeader) };
+        if hdr.kind != HANDLE_KIND_DEVICE {
+            return None;
+        }
+        let slot = hdr.slot as usize;
+        if slot >= MAX_DEVICES {
+            return None;
+        }
+        let d = &self.devices[slot];
+        if !d.active || d.generation != hdr.generation {
+            return None;
+        }
+        Some(slot)
+    }
+
+    fn validate_queue(&self, queue: *const c_void) -> Option<(usize, usize)> {
+        if queue.is_null() {
+            return None;
+        }
+        let hdr = unsafe { &*(queue as *const VkDispatchHeader) };
+        if hdr.kind != HANDLE_KIND_QUEUE {
+            return None;
+        }
+        let dev_slot = hdr.owner_slot as usize;
+        let q_idx = hdr.slot as usize;
+        if dev_slot >= MAX_DEVICES || q_idx >= MAX_QUEUES_PER_DEVICE {
+            return None;
+        }
+        let d = &self.devices[dev_slot];
+        if !d.active || d.generation != hdr.generation {
+            return None;
+        }
+        Some((dev_slot, q_idx))
+    }
+
+    fn validate_cmd_buffer(&self, cmd: *const c_void) -> Option<usize> {
+        if cmd.is_null() {
+            return None;
+        }
+        let hdr = unsafe { &*(cmd as *const VkDispatchHeader) };
+        if hdr.kind != HANDLE_KIND_COMMAND_BUFFER {
+            return None;
+        }
+        let slot = hdr.slot as usize;
+        if slot >= MAX_CMD_BUFFERS {
+            return None;
+        }
+        let cb = &self.cmd_buffers[slot];
+        if !cb.active || cb.generation != hdr.generation {
+            return None;
+        }
+        Some(slot)
+    }
+
+    pub fn destroy_instance(&mut self, instance: *mut c_void) {
+        if let Some(slot) = self.validate_instance(instance) {
+            self.instances[slot].active = false;
+        }
+    }
+
+    pub fn enumerate_physical_devices(
+        &mut self,
+        instance: *mut c_void,
+        count_ptr: *mut u32,
+        out_devs: *mut *mut c_void,
+    ) -> VkResult {
+        let Some(inst_slot) = self.validate_instance(instance) else {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        };
+        if count_ptr.is_null() {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let total = self.adapter_count as u32;
+        if out_devs.is_null() {
+            unsafe {
+                *count_ptr = total;
+            }
+            return VK_SUCCESS;
+        }
+        let cap = unsafe { *count_ptr } as usize;
+        let to_write = cap.min(self.adapter_count);
+        for i in 0..to_write {
+            let ptr =
+                (&mut self.instances[inst_slot].phys_headers[i] as *mut VkDispatchHeader) as *mut c_void;
+            unsafe {
+                *out_devs.add(i) = ptr;
+            }
+        }
+        unsafe {
+            *count_ptr = to_write as u32;
+        }
+        if cap < self.adapter_count {
+            VK_INCOMPLETE
+        } else {
+            VK_SUCCESS
+        }
+    }
+
+    pub fn get_physical_device_properties(
+        &self,
+        phys: *const c_void,
+        props: *mut VkPhysicalDeviceProperties,
+    ) -> VkResult {
+        let Some((_, adapter_idx)) = self.validate_physical_device(phys) else {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        };
+        if props.is_null() {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let out = unsafe { &mut *props };
+        self.adapters[adapter_idx].fill_properties(out);
+        VK_SUCCESS
+    }
+
+    pub fn get_physical_device_properties2(
+        &self,
+        phys: *const c_void,
+        props2: *mut VkPhysicalDeviceProperties2,
+    ) -> VkResult {
+        let Some((_, adapter_idx)) = self.validate_physical_device(phys) else {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        };
+        if props2.is_null() {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let adapter = &self.adapters[adapter_idx];
+        let out2 = unsafe { &mut *props2 };
+        adapter.fill_properties(&mut out2.properties);
+
+        let mut next = out2.p_next as *mut VkBaseOutStructure;
+        let mut hops = 0usize;
+        while !next.is_null() && hops < 32 {
+            hops += 1;
+            let st = unsafe { (*next).s_type };
+            if st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES {
+                let id_props = unsafe { &mut *(next as *mut VkPhysicalDeviceIDProperties) };
+                id_props.device_uuid = adapter.device_uuid();
+                id_props.driver_uuid = make_driver_uuid();
+                id_props.device_luid = adapter.luid();
+                id_props.device_node_mask = 1u32;
+                id_props.device_luid_valid = VK_TRUE;
+            } else if st == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT {
+                let pci_props =
+                    unsafe { &mut *(next as *mut VkPhysicalDevicePCIBusInfoPropertiesEXT) };
+                pci_props.pci_domain = adapter.pci_domain;
+                pci_props.pci_bus = adapter.pci_bus;
+                pci_props.pci_device = adapter.pci_device;
+                pci_props.pci_function = adapter.pci_function;
+            }
+            next = unsafe { (*next).p_next };
+        }
+        VK_SUCCESS
+    }
+
+    pub fn get_physical_device_memory_properties(
+        &self,
+        phys: *const c_void,
+        mem_props: *mut VkPhysicalDeviceMemoryProperties,
+    ) -> VkResult {
+        let Some((_, adapter_idx)) = self.validate_physical_device(phys) else {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        };
+        if mem_props.is_null() {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let out = unsafe { &mut *mem_props };
+        self.adapters[adapter_idx].fill_memory_properties(out);
+        VK_SUCCESS
+    }
+
+    pub fn get_physical_device_queue_family_properties(
+        &self,
+        phys: *const c_void,
+        count_ptr: *mut u32,
+        props_ptr: *mut VkQueueFamilyProperties,
+    ) -> VkResult {
+        if self.validate_physical_device(phys).is_none() || count_ptr.is_null() {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let families = default_queue_families();
+        if props_ptr.is_null() {
+            unsafe {
+                *count_ptr = QUEUE_FAMILY_COUNT as u32;
+            }
+            return VK_SUCCESS;
+        }
+        let cap = unsafe { *count_ptr } as usize;
+        let to_write = cap.min(QUEUE_FAMILY_COUNT);
+        for i in 0..to_write {
+            unsafe {
+                *props_ptr.add(i) = families[i];
+            }
+        }
+        unsafe {
+            *count_ptr = to_write as u32;
+        }
+        VK_SUCCESS
+    }
+
+    pub fn create_device(
+        &mut self,
+        phys: *const c_void,
+        out_device: *mut *mut c_void,
+    ) -> VkResult {
+        let Some((_, adapter_idx)) = self.validate_physical_device(phys) else {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        };
+        if out_device.is_null() {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        for slot in 0..MAX_DEVICES {
+            if !self.devices[slot].active {
+                let generation = self.devices[slot].generation.wrapping_add(1).max(1);
+                let d = &mut self.devices[slot];
+                d.active = true;
+                d.generation = generation;
+                d.adapter_idx = adapter_idx;
+                d.submit_count = 0;
+                d.dispatch_count = 0;
+                d.copy_count = 0;
+                d.header = VkDispatchHeader::new(HANDLE_KIND_DEVICE, slot as u32, generation, 0);
+                for q in 0..MAX_QUEUES_PER_DEVICE {
+                    d.queue_headers[q] =
+                        VkDispatchHeader::new(HANDLE_KIND_QUEUE, q as u32, generation, slot as u32);
+                }
+                let ptr = (&mut d.header as *mut VkDispatchHeader) as *mut c_void;
+                unsafe {
+                    *out_device = ptr;
+                }
+                return VK_SUCCESS;
+            }
+        }
+        VK_ERROR_TOO_MANY_OBJECTS
+    }
+
+    pub fn destroy_device(&mut self, device: *mut c_void) {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return;
+        };
+        self.devices[dev_slot].active = false;
+        for m in &mut self.memories {
+            if m.active && m.device_slot == dev_slot {
+                m.active = false;
+            }
+        }
+        for b in &mut self.buffers {
+            if b.active && b.device_slot == dev_slot {
+                b.active = false;
+            }
+        }
+        for im in &mut self.images {
+            if im.active && im.device_slot == dev_slot {
+                im.active = false;
+            }
+        }
+        for s in &mut self.shaders {
+            if s.active && s.device_slot == dev_slot {
+                s.active = false;
+            }
+        }
+        for pl in &mut self.pipeline_layouts {
+            if pl.active && pl.device_slot == dev_slot {
+                pl.active = false;
+            }
+        }
+        for p in &mut self.pipelines {
+            if p.active && p.device_slot == dev_slot {
+                p.active = false;
+            }
+        }
+        for cp in &mut self.cmd_pools {
+            if cp.active && cp.device_slot == dev_slot {
+                cp.active = false;
+            }
+        }
+        for cb in &mut self.cmd_buffers {
+            if cb.active && cb.device_slot == dev_slot {
+                cb.active = false;
+            }
+        }
+        for f in &mut self.fences {
+            if f.active && f.device_slot == dev_slot {
+                f.active = false;
+            }
+        }
+        for s in &mut self.semaphores {
+            if s.active && s.device_slot == dev_slot {
+                s.active = false;
+            }
+        }
+    }
+
+    pub fn get_device_queue(
+        &mut self,
+        device: *mut c_void,
+        queue_family_index: u32,
+        queue_index: u32,
+        out_queue: *mut *mut c_void,
+    ) -> VkResult {
+        if out_queue.is_null() {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let Some(dev_slot) = self.validate_device(device) else {
+            unsafe {
+                *out_queue = core::ptr::null_mut();
+            }
+            return VK_ERROR_INITIALIZATION_FAILED;
+        };
+        let Some(q_idx) = queue_linear_index(queue_family_index, queue_index) else {
+            unsafe {
+                *out_queue = core::ptr::null_mut();
+            }
+            return VK_ERROR_INITIALIZATION_FAILED;
+        };
+        let ptr = (&mut self.devices[dev_slot].queue_headers[q_idx] as *mut VkDispatchHeader)
+            as *mut c_void;
+        unsafe {
+            *out_queue = ptr;
+        }
+        VK_SUCCESS
+    }
+
+    pub fn allocate_memory(
+        &mut self,
+        device: *const c_void,
+        allocation_size: u64,
+        memory_type_index: u32,
+        external_backing: *mut u8,
+        external_cap: usize,
+        out_mem: *mut u64,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if out_mem.is_null() || allocation_size == 0 || memory_type_index >= 4 {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        for slot in 0..MAX_MEMORIES {
+            if !self.memories[slot].active {
+                let generation = self.memories[slot].generation.wrapping_add(1).max(1);
+                let m = &mut self.memories[slot];
+                m.active = true;
+                m.generation = generation;
+                m.device_slot = dev_slot;
+                m.size = allocation_size;
+                m.memory_type_index = memory_type_index;
+                m.mapped = false;
+                m.mapped_offset = 0;
+                m.mapped_size = 0;
+                m.external_ptr = external_backing;
+                m.external_cap = external_cap;
+                if external_backing.is_null() {
+                    let clear_len = (allocation_size as usize).min(ARENA_SLOT_BYTES);
+                    for b in &mut self.arena[slot][..clear_len] {
+                        *b = 0;
+                    }
+                }
+                unsafe {
+                    *out_mem = encode_nd_handle(ND_KIND_MEMORY, slot, generation);
+                }
+                return VK_SUCCESS;
+            }
+        }
+        VK_ERROR_TOO_MANY_OBJECTS
+    }
+
+    pub fn free_memory(&mut self, device: *const c_void, memory: u64) -> *mut u8 {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return core::ptr::null_mut();
+        };
+        let Some((slot, generation)) = decode_nd_handle(memory, ND_KIND_MEMORY) else {
+            return core::ptr::null_mut();
+        };
+        if slot >= MAX_MEMORIES {
+            return core::ptr::null_mut();
+        }
+        let m = &mut self.memories[slot];
+        if !m.active || m.generation != generation || m.device_slot != dev_slot {
+            return core::ptr::null_mut();
+        }
+        let ext = m.external_ptr;
+        m.active = false;
+        m.mapped = false;
+        m.external_ptr = core::ptr::null_mut();
+        m.external_cap = 0;
+        ext
+    }
+
+    pub fn map_memory(
+        &mut self,
+        device: *const c_void,
+        memory: u64,
+        offset: u64,
+        size: u64,
+        out_data: *mut *mut c_void,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if out_data.is_null() {
+            return VK_ERROR_MEMORY_MAP_FAILED;
+        }
+        let Some((slot, generation)) = decode_nd_handle(memory, ND_KIND_MEMORY) else {
+            return VK_ERROR_MEMORY_MAP_FAILED;
+        };
+        if slot >= MAX_MEMORIES {
+            return VK_ERROR_MEMORY_MAP_FAILED;
+        }
+        let m = &mut self.memories[slot];
+        if !m.active || m.generation != generation || m.device_slot != dev_slot {
+            return VK_ERROR_MEMORY_MAP_FAILED;
+        }
+        if m.mapped || offset >= m.size {
+            return VK_ERROR_MEMORY_MAP_FAILED;
+        }
+        let effective_size = if size == VK_WHOLE_SIZE {
+            m.size - offset
+        } else {
+            size
+        };
+        if effective_size == 0 || offset.saturating_add(effective_size) > m.size {
+            return VK_ERROR_MEMORY_MAP_FAILED;
+        }
+
+        let base_ptr = if !m.external_ptr.is_null() {
+            if (offset as usize).saturating_add(effective_size as usize) > m.external_cap {
+                return VK_ERROR_MEMORY_MAP_FAILED;
+            }
+            unsafe { m.external_ptr.add(offset as usize) }
+        } else {
+            if (offset as usize) >= ARENA_SLOT_BYTES {
+                return VK_ERROR_MEMORY_MAP_FAILED;
+            }
+            unsafe { self.arena[slot].as_mut_ptr().add(offset as usize) }
+        };
+
+        m.mapped = true;
+        m.mapped_offset = offset;
+        m.mapped_size = effective_size;
+        unsafe {
+            *out_data = base_ptr as *mut c_void;
+        }
+        VK_SUCCESS
+    }
+
+    pub fn unmap_memory(&mut self, device: *const c_void, memory: u64) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        let Some((slot, generation)) = decode_nd_handle(memory, ND_KIND_MEMORY) else {
+            return VK_ERROR_MEMORY_MAP_FAILED;
+        };
+        if slot >= MAX_MEMORIES {
+            return VK_ERROR_MEMORY_MAP_FAILED;
+        }
+        let m = &mut self.memories[slot];
+        if !m.active || m.generation != generation || m.device_slot != dev_slot {
+            return VK_ERROR_MEMORY_MAP_FAILED;
+        }
+        m.mapped = false;
+        VK_SUCCESS
+    }
+
+    pub fn create_buffer(
+        &mut self,
+        device: *const c_void,
+        size: u64,
+        usage: u32,
+        out_buffer: *mut u64,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if out_buffer.is_null() || size == 0 {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        for slot in 0..MAX_BUFFERS {
+            if !self.buffers[slot].active {
+                let generation = self.buffers[slot].generation.wrapping_add(1).max(1);
+                let b = &mut self.buffers[slot];
+                b.active = true;
+                b.generation = generation;
+                b.device_slot = dev_slot;
+                b.size = size;
+                b.usage = usage;
+                b.mem_handle = 0;
+                b.mem_offset = 0;
+                unsafe {
+                    *out_buffer = encode_nd_handle(ND_KIND_BUFFER, slot, generation);
+                }
+                return VK_SUCCESS;
+            }
+        }
+        VK_ERROR_TOO_MANY_OBJECTS
+    }
+
+    pub fn destroy_buffer(&mut self, device: *const c_void, buffer: u64) {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return;
+        };
+        let Some((slot, generation)) = decode_nd_handle(buffer, ND_KIND_BUFFER) else {
+            return;
+        };
+        if slot < MAX_BUFFERS {
+            let b = &mut self.buffers[slot];
+            if b.active && b.generation == generation && b.device_slot == dev_slot {
+                b.active = false;
+            }
+        }
+    }
+
+    pub fn get_buffer_memory_requirements(
+        &self,
+        device: *const c_void,
+        buffer: u64,
+        out_req: *mut VkMemoryRequirements,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if out_req.is_null() {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let Some((slot, generation)) = decode_nd_handle(buffer, ND_KIND_BUFFER) else {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        if slot >= MAX_BUFFERS {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let b = &self.buffers[slot];
+        if !b.active || b.generation != generation || b.device_slot != dev_slot {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let aligned = (b.size.saturating_add(255)) & !255u64;
+        unsafe {
+            *out_req = VkMemoryRequirements {
+                size: aligned,
+                alignment: 256,
+                memory_type_bits: 0x0F, // all 4 memory types supported
+            };
+        }
+        VK_SUCCESS
+    }
+
+    pub fn bind_buffer_memory(
+        &mut self,
+        device: *const c_void,
+        buffer: u64,
+        memory: u64,
+        memory_offset: u64,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        let Some((bslot, bgen)) = decode_nd_handle(buffer, ND_KIND_BUFFER) else {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        };
+        let Some((mslot, mgen)) = decode_nd_handle(memory, ND_KIND_MEMORY) else {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        };
+        if bslot >= MAX_BUFFERS || mslot >= MAX_MEMORIES {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        let m = &self.memories[mslot];
+        if !m.active || m.generation != mgen || m.device_slot != dev_slot {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        let b = &mut self.buffers[bslot];
+        if !b.active || b.generation != bgen || b.device_slot != dev_slot {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        if memory_offset.saturating_add(b.size) > m.size {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        b.mem_handle = memory;
+        b.mem_offset = memory_offset;
+        VK_SUCCESS
+    }
+
+    pub fn create_image(
+        &mut self,
+        device: *const c_void,
+        image_type: u32,
+        format: u32,
+        extent: VkExtent3D,
+        mip_levels: u32,
+        array_layers: u32,
+        usage: u32,
+        out_image: *mut u64,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if out_image.is_null()
+            || extent.width == 0
+            || extent.height == 0
+            || extent.depth == 0
+            || mip_levels == 0
+            || array_layers == 0
+        {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        for slot in 0..MAX_IMAGES {
+            if !self.images[slot].active {
+                let generation = self.images[slot].generation.wrapping_add(1).max(1);
+                let im = &mut self.images[slot];
+                im.active = true;
+                im.generation = generation;
+                im.device_slot = dev_slot;
+                im.image_type = image_type;
+                im.format = format;
+                im.extent = extent;
+                im.mip_levels = mip_levels;
+                im.array_layers = array_layers;
+                im.usage = usage;
+                im.mem_handle = 0;
+                im.mem_offset = 0;
+                unsafe {
+                    *out_image = encode_nd_handle(ND_KIND_IMAGE, slot, generation);
+                }
+                return VK_SUCCESS;
+            }
+        }
+        VK_ERROR_TOO_MANY_OBJECTS
+    }
+
+    pub fn destroy_image(&mut self, device: *const c_void, image: u64) {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return;
+        };
+        let Some((slot, generation)) = decode_nd_handle(image, ND_KIND_IMAGE) else {
+            return;
+        };
+        if slot < MAX_IMAGES {
+            let im = &mut self.images[slot];
+            if im.active && im.generation == generation && im.device_slot == dev_slot {
+                im.active = false;
+            }
+        }
+    }
+
+    pub fn get_image_memory_requirements(
+        &self,
+        device: *const c_void,
+        image: u64,
+        out_req: *mut VkMemoryRequirements,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if out_req.is_null() {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let Some((slot, generation)) = decode_nd_handle(image, ND_KIND_IMAGE) else {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        if slot >= MAX_IMAGES {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let im = &self.images[slot];
+        if !im.active || im.generation != generation || im.device_slot != dev_slot {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let texels = (im.extent.width as u64)
+            .saturating_mul(im.extent.height as u64)
+            .saturating_mul(im.extent.depth as u64)
+            .saturating_mul(im.array_layers as u64);
+        let raw_bytes = texels.saturating_mul(4); // 4 bpp baseline
+        let aligned = (raw_bytes.saturating_add(4095)) & !4095u64;
+        unsafe {
+            *out_req = VkMemoryRequirements {
+                size: aligned.max(4096),
+                alignment: 4096,
+                memory_type_bits: 0x0F,
+            };
+        }
+        VK_SUCCESS
+    }
+
+    pub fn bind_image_memory(
+        &mut self,
+        device: *const c_void,
+        image: u64,
+        memory: u64,
+        memory_offset: u64,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        let Some((islot, igen)) = decode_nd_handle(image, ND_KIND_IMAGE) else {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        };
+        let Some((mslot, mgen)) = decode_nd_handle(memory, ND_KIND_MEMORY) else {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        };
+        if islot >= MAX_IMAGES || mslot >= MAX_MEMORIES {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        let m = &self.memories[mslot];
+        if !m.active || m.generation != mgen || m.device_slot != dev_slot {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        let im = &mut self.images[islot];
+        if !im.active || im.generation != igen || im.device_slot != dev_slot {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        if memory_offset >= m.size {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        im.mem_handle = memory;
+        im.mem_offset = memory_offset;
+        VK_SUCCESS
+    }
+
+    pub fn create_shader_module(
+        &mut self,
+        device: *const c_void,
+        code_size: usize,
+        code: *const u32,
+        out_module: *mut u64,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if out_module.is_null() {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let info = match unsafe { validate_spirv_raw(code_size, code) } {
+            Ok(i) => i,
+            Err(_) => return VK_ERROR_INVALID_SHADER_NV,
+        };
+        for slot in 0..MAX_SHADERS {
+            if !self.shaders[slot].active {
+                let generation = self.shaders[slot].generation.wrapping_add(1).max(1);
+                let s = &mut self.shaders[slot];
+                s.active = true;
+                s.generation = generation;
+                s.device_slot = dev_slot;
+                s.info = info;
+                unsafe {
+                    *out_module = encode_nd_handle(ND_KIND_SHADER, slot, generation);
+                }
+                return VK_SUCCESS;
+            }
+        }
+        VK_ERROR_TOO_MANY_OBJECTS
+    }
+
+    pub fn destroy_shader_module(&mut self, device: *const c_void, module: u64) {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return;
+        };
+        let Some((slot, generation)) = decode_nd_handle(module, ND_KIND_SHADER) else {
+            return;
+        };
+        if slot < MAX_SHADERS {
+            let s = &mut self.shaders[slot];
+            if s.active && s.generation == generation && s.device_slot == dev_slot {
+                s.active = false;
+            }
+        }
+    }
+
+    pub fn create_pipeline_layout(
+        &mut self,
+        device: *const c_void,
+        out_layout: *mut u64,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if out_layout.is_null() {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        for slot in 0..MAX_PIPELINE_LAYOUTS {
+            if !self.pipeline_layouts[slot].active {
+                let generation = self.pipeline_layouts[slot].generation.wrapping_add(1).max(1);
+                let pl = &mut self.pipeline_layouts[slot];
+                pl.active = true;
+                pl.generation = generation;
+                pl.device_slot = dev_slot;
+                unsafe {
+                    *out_layout = encode_nd_handle(ND_KIND_PIPELINE_LAYOUT, slot, generation);
+                }
+                return VK_SUCCESS;
+            }
+        }
+        VK_ERROR_TOO_MANY_OBJECTS
+    }
+
+    pub fn destroy_pipeline_layout(&mut self, device: *const c_void, layout: u64) {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return;
+        };
+        let Some((slot, generation)) = decode_nd_handle(layout, ND_KIND_PIPELINE_LAYOUT) else {
+            return;
+        };
+        if slot < MAX_PIPELINE_LAYOUTS {
+            let pl = &mut self.pipeline_layouts[slot];
+            if pl.active && pl.generation == generation && pl.device_slot == dev_slot {
+                pl.active = false;
+            }
+        }
+    }
+
+    pub fn create_compute_pipeline(
+        &mut self,
+        device: *const c_void,
+        shader_module: u64,
+        layout: u64,
+        out_pipeline: *mut u64,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if out_pipeline.is_null() {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let Some((sslot, sgen)) = decode_nd_handle(shader_module, ND_KIND_SHADER) else {
+            return VK_ERROR_INVALID_SHADER_NV;
+        };
+        if sslot >= MAX_SHADERS {
+            return VK_ERROR_INVALID_SHADER_NV;
+        }
+        let s = &self.shaders[sslot];
+        if !s.active || s.generation != sgen || s.device_slot != dev_slot {
+            return VK_ERROR_INVALID_SHADER_NV;
+        }
+        if layout != 0 {
+            let Some((lslot, lgen)) = decode_nd_handle(layout, ND_KIND_PIPELINE_LAYOUT) else {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            };
+            if lslot >= MAX_PIPELINE_LAYOUTS {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            let pl = &self.pipeline_layouts[lslot];
+            if !pl.active || pl.generation != lgen || pl.device_slot != dev_slot {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+        }
+        for slot in 0..MAX_PIPELINES {
+            if !self.pipelines[slot].active {
+                let generation = self.pipelines[slot].generation.wrapping_add(1).max(1);
+                let p = &mut self.pipelines[slot];
+                p.active = true;
+                p.generation = generation;
+                p.device_slot = dev_slot;
+                p.shader_handle = shader_module;
+                p.layout_handle = layout;
+                p.bind_point = VK_PIPELINE_BIND_POINT_COMPUTE;
+                unsafe {
+                    *out_pipeline = encode_nd_handle(ND_KIND_PIPELINE, slot, generation);
+                }
+                return VK_SUCCESS;
+            }
+        }
+        VK_ERROR_TOO_MANY_OBJECTS
+    }
+
+    pub fn destroy_pipeline(&mut self, device: *const c_void, pipeline: u64) {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return;
+        };
+        let Some((slot, generation)) = decode_nd_handle(pipeline, ND_KIND_PIPELINE) else {
+            return;
+        };
+        if slot < MAX_PIPELINES {
+            let p = &mut self.pipelines[slot];
+            if p.active && p.generation == generation && p.device_slot == dev_slot {
+                p.active = false;
+            }
+        }
+    }
+
+    pub fn create_command_pool(
+        &mut self,
+        device: *const c_void,
+        queue_family_index: u32,
+        out_pool: *mut u64,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if out_pool.is_null() || queue_family_index as usize >= QUEUE_FAMILY_COUNT {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        for slot in 0..MAX_CMD_POOLS {
+            if !self.cmd_pools[slot].active {
+                let generation = self.cmd_pools[slot].generation.wrapping_add(1).max(1);
+                let cp = &mut self.cmd_pools[slot];
+                cp.active = true;
+                cp.generation = generation;
+                cp.device_slot = dev_slot;
+                cp.queue_family_index = queue_family_index;
+                unsafe {
+                    *out_pool = encode_nd_handle(ND_KIND_CMD_POOL, slot, generation);
+                }
+                return VK_SUCCESS;
+            }
+        }
+        VK_ERROR_TOO_MANY_OBJECTS
+    }
+
+    pub fn destroy_command_pool(&mut self, device: *const c_void, pool: u64) {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return;
+        };
+        let Some((slot, generation)) = decode_nd_handle(pool, ND_KIND_CMD_POOL) else {
+            return;
+        };
+        if slot < MAX_CMD_POOLS {
+            let cp = &mut self.cmd_pools[slot];
+            if cp.active && cp.generation == generation && cp.device_slot == dev_slot {
+                cp.active = false;
+                for cb in &mut self.cmd_buffers {
+                    if cb.active && cb.pool_handle == pool {
+                        cb.active = false;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn allocate_command_buffers(
+        &mut self,
+        device: *const c_void,
+        pool: u64,
+        count: u32,
+        out_cmds: *mut *mut c_void,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if out_cmds.is_null() || count == 0 {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let Some((pslot, pgen)) = decode_nd_handle(pool, ND_KIND_CMD_POOL) else {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        if pslot >= MAX_CMD_POOLS {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let cp = &self.cmd_pools[pslot];
+        if !cp.active || cp.generation != pgen || cp.device_slot != dev_slot {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+
+        // Count available slots first
+        let mut free_slots = 0usize;
+        for cb in &self.cmd_buffers {
+            if !cb.active {
+                free_slots += 1;
+            }
+        }
+        if free_slots < count as usize {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+
+        let mut written = 0usize;
+        for slot in 0..MAX_CMD_BUFFERS {
+            if written == count as usize {
+                break;
+            }
+            if !self.cmd_buffers[slot].active {
+                let generation = self.cmd_buffers[slot].generation.wrapping_add(1).max(1);
+                let cb = &mut self.cmd_buffers[slot];
+                cb.active = true;
+                cb.generation = generation;
+                cb.header = VkDispatchHeader::new(
+                    HANDLE_KIND_COMMAND_BUFFER,
+                    slot as u32,
+                    generation,
+                    dev_slot as u32,
+                );
+                cb.device_slot = dev_slot;
+                cb.pool_handle = pool;
+                cb.state = CmdBufState::Initial;
+                cb.bound_compute_pipeline = 0;
+                cb.cmd_count = 0;
+                let ptr = (&mut cb.header as *mut VkDispatchHeader) as *mut c_void;
+                unsafe {
+                    *out_cmds.add(written) = ptr;
+                }
+                written += 1;
+            }
+        }
+        VK_SUCCESS
+    }
+
+    pub fn free_command_buffers(
+        &mut self,
+        device: *const c_void,
+        pool: u64,
+        count: u32,
+        cmds: *const *mut c_void,
+    ) {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return;
+        };
+        if cmds.is_null() {
+            return;
+        }
+        for i in 0..(count as usize) {
+            let ptr = unsafe { *cmds.add(i) };
+            if let Some(slot) = self.validate_cmd_buffer(ptr) {
+                let cb = &mut self.cmd_buffers[slot];
+                if cb.device_slot == dev_slot && (pool == 0 || cb.pool_handle == pool) {
+                    cb.active = false;
+                }
+            }
+        }
+    }
+
+    pub fn begin_command_buffer(&mut self, cmd: *mut c_void) -> VkResult {
+        let Some(slot) = self.validate_cmd_buffer(cmd) else {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        let cb = &mut self.cmd_buffers[slot];
+        cb.state = CmdBufState::Recording;
+        cb.bound_compute_pipeline = 0;
+        cb.cmd_count = 0;
+        VK_SUCCESS
+    }
+
+    pub fn end_command_buffer(&mut self, cmd: *mut c_void) -> VkResult {
+        let Some(slot) = self.validate_cmd_buffer(cmd) else {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        let cb = &mut self.cmd_buffers[slot];
+        if cb.state != CmdBufState::Recording {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        cb.state = CmdBufState::Executable;
+        VK_SUCCESS
+    }
+
+    pub fn cmd_bind_pipeline(&mut self, cmd: *mut c_void, bind_point: u32, pipeline: u64) -> VkResult {
+        let Some(slot) = self.validate_cmd_buffer(cmd) else {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        let Some((pslot, pgen)) = decode_nd_handle(pipeline, ND_KIND_PIPELINE) else {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        if pslot >= MAX_PIPELINES {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let dev_slot = self.cmd_buffers[slot].device_slot;
+        let p = &self.pipelines[pslot];
+        if !p.active || p.generation != pgen || p.device_slot != dev_slot {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let cb = &mut self.cmd_buffers[slot];
+        if cb.state != CmdBufState::Recording || cb.cmd_count >= MAX_CMDS_PER_BUF {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        if bind_point == VK_PIPELINE_BIND_POINT_COMPUTE {
+            cb.bound_compute_pipeline = pipeline;
+        }
+        cb.cmds[cb.cmd_count] = RecordedCmd::BindPipeline {
+            bind_point,
+            pipeline,
+        };
+        cb.cmd_count += 1;
+        VK_SUCCESS
+    }
+
+    pub fn cmd_dispatch(
+        &mut self,
+        cmd: *mut c_void,
+        group_x: u32,
+        group_y: u32,
+        group_z: u32,
+    ) -> VkResult {
+        let Some(slot) = self.validate_cmd_buffer(cmd) else {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        let cb = &mut self.cmd_buffers[slot];
+        if cb.state != CmdBufState::Recording || cb.cmd_count >= MAX_CMDS_PER_BUF {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        cb.cmds[cb.cmd_count] = RecordedCmd::Dispatch {
+            group_x,
+            group_y,
+            group_z,
+        };
+        cb.cmd_count += 1;
+        VK_SUCCESS
+    }
+
+    pub fn cmd_copy_buffer(
+        &mut self,
+        cmd: *mut c_void,
+        src_buffer: u64,
+        dst_buffer: u64,
+        region_count: u32,
+        regions: *const VkBufferCopy,
+    ) -> VkResult {
+        let Some(slot) = self.validate_cmd_buffer(cmd) else {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        if regions.is_null() || region_count == 0 {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let cb = &mut self.cmd_buffers[slot];
+        if cb.state != CmdBufState::Recording {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        for i in 0..(region_count as usize) {
+            if cb.cmd_count >= MAX_CMDS_PER_BUF {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            let r = unsafe { *regions.add(i) };
+            cb.cmds[cb.cmd_count] = RecordedCmd::CopyBuffer {
+                src_buffer,
+                dst_buffer,
+                src_offset: r.src_offset,
+                dst_offset: r.dst_offset,
+                size: r.size,
+            };
+            cb.cmd_count += 1;
+        }
+        VK_SUCCESS
+    }
+
+    pub fn create_fence(
+        &mut self,
+        device: *const c_void,
+        flags: u32,
+        out_fence: *mut u64,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if out_fence.is_null() {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        for slot in 0..MAX_FENCES {
+            if !self.fences[slot].active {
+                let generation = self.fences[slot].generation.wrapping_add(1).max(1);
+                let f = &mut self.fences[slot];
+                f.active = true;
+                f.generation = generation;
+                f.device_slot = dev_slot;
+                f.signaled = (flags & VK_FENCE_CREATE_SIGNALED_BIT) != 0;
+                unsafe {
+                    *out_fence = encode_nd_handle(ND_KIND_FENCE, slot, generation);
+                }
+                return VK_SUCCESS;
+            }
+        }
+        VK_ERROR_TOO_MANY_OBJECTS
+    }
+
+    pub fn destroy_fence(&mut self, device: *const c_void, fence: u64) {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return;
+        };
+        let Some((slot, generation)) = decode_nd_handle(fence, ND_KIND_FENCE) else {
+            return;
+        };
+        if slot < MAX_FENCES {
+            let f = &mut self.fences[slot];
+            if f.active && f.generation == generation && f.device_slot == dev_slot {
+                f.active = false;
+            }
+        }
+    }
+
+    pub fn get_fence_status(&self, device: *const c_void, fence: u64) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        let Some((slot, generation)) = decode_nd_handle(fence, ND_KIND_FENCE) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if slot >= MAX_FENCES {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        let f = &self.fences[slot];
+        if !f.active || f.generation != generation || f.device_slot != dev_slot {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        if f.signaled {
+            VK_SUCCESS
+        } else {
+            VK_NOT_READY
+        }
+    }
+
+    pub fn reset_fences(
+        &mut self,
+        device: *const c_void,
+        count: u32,
+        fences: *const u64,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if fences.is_null() {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        for i in 0..(count as usize) {
+            let h = unsafe { *fences.add(i) };
+            let Some((slot, generation)) = decode_nd_handle(h, ND_KIND_FENCE) else {
+                return VK_ERROR_DEVICE_LOST;
+            };
+            if slot >= MAX_FENCES {
+                return VK_ERROR_DEVICE_LOST;
+            }
+            let f = &mut self.fences[slot];
+            if !f.active || f.generation != generation || f.device_slot != dev_slot {
+                return VK_ERROR_DEVICE_LOST;
+            }
+            f.signaled = false;
+        }
+        VK_SUCCESS
+    }
+
+    pub fn wait_for_fences(
+        &self,
+        device: *const c_void,
+        count: u32,
+        fences: *const u64,
+        wait_all: u32,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if fences.is_null() || count == 0 {
+            return VK_SUCCESS;
+        }
+        let mut any_signaled = false;
+        let mut all_signaled = true;
+        for i in 0..(count as usize) {
+            let h = unsafe { *fences.add(i) };
+            let Some((slot, generation)) = decode_nd_handle(h, ND_KIND_FENCE) else {
+                return VK_ERROR_DEVICE_LOST;
+            };
+            if slot >= MAX_FENCES {
+                return VK_ERROR_DEVICE_LOST;
+            }
+            let f = &self.fences[slot];
+            if !f.active || f.generation != generation || f.device_slot != dev_slot {
+                return VK_ERROR_DEVICE_LOST;
+            }
+            if f.signaled {
+                any_signaled = true;
+            } else {
+                all_signaled = false;
+            }
+        }
+        if (wait_all != 0 && all_signaled) || (wait_all == 0 && any_signaled) {
+            VK_SUCCESS
+        } else {
+            VK_NOT_READY
+        }
+    }
+
+    pub fn create_semaphore(&mut self, device: *const c_void, out_sem: *mut u64) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if out_sem.is_null() {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        for slot in 0..MAX_SEMAPHORES {
+            if !self.semaphores[slot].active {
+                let generation = self.semaphores[slot].generation.wrapping_add(1).max(1);
+                let s = &mut self.semaphores[slot];
+                s.active = true;
+                s.generation = generation;
+                s.device_slot = dev_slot;
+                s.signaled = false;
+                unsafe {
+                    *out_sem = encode_nd_handle(ND_KIND_SEMAPHORE, slot, generation);
+                }
+                return VK_SUCCESS;
+            }
+        }
+        VK_ERROR_TOO_MANY_OBJECTS
+    }
+
+    pub fn destroy_semaphore(&mut self, device: *const c_void, sem: u64) {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return;
+        };
+        let Some((slot, generation)) = decode_nd_handle(sem, ND_KIND_SEMAPHORE) else {
+            return;
+        };
+        if slot < MAX_SEMAPHORES {
+            let s = &mut self.semaphores[slot];
+            if s.active && s.generation == generation && s.device_slot == dev_slot {
+                s.active = false;
+            }
+        }
+    }
+
+    fn execute_buffer_copy(
+        &mut self,
+        dev_slot: usize,
+        src_buffer: u64,
+        dst_buffer: u64,
+        src_offset: u64,
+        dst_offset: u64,
+        size: u64,
+    ) {
+        let Some((sbslot, sbgen)) = decode_nd_handle(src_buffer, ND_KIND_BUFFER) else {
+            return;
+        };
+        let Some((dbslot, dbgen)) = decode_nd_handle(dst_buffer, ND_KIND_BUFFER) else {
+            return;
+        };
+        if sbslot >= MAX_BUFFERS || dbslot >= MAX_BUFFERS {
+            return;
+        }
+        let sb = self.buffers[sbslot];
+        let db = self.buffers[dbslot];
+        if !sb.active
+            || sb.generation != sbgen
+            || sb.device_slot != dev_slot
+            || !db.active
+            || db.generation != dbgen
+            || db.device_slot != dev_slot
+        {
+            return;
+        }
+        let Some((smslot, smgen)) = decode_nd_handle(sb.mem_handle, ND_KIND_MEMORY) else {
+            return;
+        };
+        let Some((dmslot, dmgen)) = decode_nd_handle(db.mem_handle, ND_KIND_MEMORY) else {
+            return;
+        };
+        if smslot >= MAX_MEMORIES || dmslot >= MAX_MEMORIES {
+            return;
+        }
+        let sm = self.memories[smslot];
+        let dm = self.memories[dmslot];
+        if !sm.active
+            || sm.generation != smgen
+            || !dm.active
+            || dm.generation != dmgen
+        {
+            return;
+        }
+
+        let src_off = sb.mem_offset.saturating_add(src_offset) as usize;
+        let dst_off = db.mem_offset.saturating_add(dst_offset) as usize;
+        let copy_len = size as usize;
+
+        let (src_ptr, src_cap) = if !sm.external_ptr.is_null() {
+            (sm.external_ptr as *const u8, sm.external_cap)
+        } else {
+            (self.arena[smslot].as_ptr(), ARENA_SLOT_BYTES)
+        };
+        let (dst_ptr, dst_cap) = if !dm.external_ptr.is_null() {
+            (dm.external_ptr, dm.external_cap)
+        } else {
+            (self.arena[dmslot].as_mut_ptr(), ARENA_SLOT_BYTES)
+        };
+
+        if src_off.saturating_add(copy_len) <= src_cap
+            && dst_off.saturating_add(copy_len) <= dst_cap
+        {
+            unsafe {
+                core::ptr::copy(src_ptr.add(src_off), dst_ptr.add(dst_off), copy_len);
+            }
+        }
+    }
+
+    pub fn queue_submit_batch(
+        &mut self,
+        queue: *mut c_void,
+        cmd_count: u32,
+        cmd_buffers: *const *mut c_void,
+        signal_sem_count: u32,
+        signal_sems: *const u64,
+        fence: u64,
+    ) -> VkResult {
+        let Some((dev_slot, _q_idx)) = self.validate_queue(queue) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+
+        if cmd_count > 0 {
+            if cmd_buffers.is_null() {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            for i in 0..(cmd_count as usize) {
+                let cb_ptr = unsafe { *cmd_buffers.add(i) };
+                let Some(cb_slot) = self.validate_cmd_buffer(cb_ptr) else {
+                    return VK_ERROR_DEVICE_LOST;
+                };
+                if self.cmd_buffers[cb_slot].device_slot != dev_slot
+                    || self.cmd_buffers[cb_slot].state != CmdBufState::Executable
+                {
+                    return VK_ERROR_DEVICE_LOST;
+                }
+                let n = self.cmd_buffers[cb_slot].cmd_count;
+                let cmds_copy = self.cmd_buffers[cb_slot].cmds;
+                for c in &cmds_copy[..n] {
+                    match *c {
+                        RecordedCmd::Dispatch { .. } => {
+                            self.devices[dev_slot].dispatch_count += 1;
+                        }
+                        RecordedCmd::CopyBuffer {
+                            src_buffer,
+                            dst_buffer,
+                            src_offset,
+                            dst_offset,
+                            size,
+                        } => {
+                            self.execute_buffer_copy(
+                                dev_slot,
+                                src_buffer,
+                                dst_buffer,
+                                src_offset,
+                                dst_offset,
+                                size,
+                            );
+                            self.devices[dev_slot].copy_count += 1;
+                        }
+                        RecordedCmd::BindPipeline { .. } | RecordedCmd::None => {}
+                    }
+                }
+            }
+        }
+
+        if signal_sem_count > 0 && !signal_sems.is_null() {
+            for i in 0..(signal_sem_count as usize) {
+                let sh = unsafe { *signal_sems.add(i) };
+                if let Some((sslot, sgen)) = decode_nd_handle(sh, ND_KIND_SEMAPHORE) {
+                    if sslot < MAX_SEMAPHORES {
+                        let s = &mut self.semaphores[sslot];
+                        if s.active && s.generation == sgen && s.device_slot == dev_slot {
+                            s.signaled = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if fence != 0 {
+            let Some((fslot, fgen)) = decode_nd_handle(fence, ND_KIND_FENCE) else {
+                return VK_ERROR_DEVICE_LOST;
+            };
+            if fslot >= MAX_FENCES {
+                return VK_ERROR_DEVICE_LOST;
+            }
+            let f = &mut self.fences[fslot];
+            if !f.active || f.generation != fgen || f.device_slot != dev_slot {
+                return VK_ERROR_DEVICE_LOST;
+            }
+            f.signaled = true;
+        }
+
+        self.devices[dev_slot].submit_count += 1;
+        VK_SUCCESS
+    }
+
+    pub fn queue_wait_idle(&self, queue: *const c_void) -> VkResult {
+        if self.validate_queue(queue).is_none() {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        VK_SUCCESS
+    }
+
+    pub fn device_wait_idle(&self, device: *const c_void) -> VkResult {
+        if self.validate_device(device).is_none() {
+            return VK_ERROR_DEVICE_LOST;
+        }
+        VK_SUCCESS
+    }
+
+    pub fn device_stats(&self, device: *const c_void) -> Option<DeviceStats> {
+        let slot = self.validate_device(device)?;
+        let d = &self.devices[slot];
+        Some(DeviceStats {
+            submit_count: d.submit_count,
+            dispatch_count: d.dispatch_count,
+            copy_count: d.copy_count,
+        })
+    }
+}
+
+pub struct GlobalVkState {
+    lock: AtomicBool,
+    inner: UnsafeCell<VkState>,
+}
+
+unsafe impl Sync for GlobalVkState {}
+
+impl GlobalVkState {
+    pub const fn new() -> Self {
+        Self {
+            lock: AtomicBool::new(false),
+            inner: UnsafeCell::new(VkState::new()),
+        }
+    }
+
+    pub fn with_lock<R>(&self, f: impl FnOnce(&mut VkState) -> R) -> R {
+        while self
+            .lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        let res = f(unsafe { &mut *self.inner.get() });
+        self.lock.store(false, Ordering::Release);
+        res
+    }
+}
+
+pub static GLOBAL_VK: GlobalVkState = GlobalVkState::new();

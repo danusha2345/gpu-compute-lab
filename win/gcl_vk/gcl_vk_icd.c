@@ -1,0 +1,1025 @@
+/*
+ * GCL6 Universal Vulkan 1.3 Installable Client Driver (ICD v5)
+ * Wraps the standalone #![no_std] Rust state machine (gcl_vk_rs.lib).
+ * Probes live GCL6 GPUs via nvcuda.dll or falls back cleanly to virtual
+ * multi-vendor adapters (NVIDIA Blackwell, Intel Xe B580, AMD MI300X).
+ */
+
+#include <windows.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+
+#if defined(_WIN32)
+#define VKAPI_ATTR
+#define VKAPI_CALL __stdcall
+#define VKAPI_PTR  VKAPI_CALL
+#else
+#define VKAPI_ATTR
+#define VKAPI_CALL
+#define VKAPI_PTR
+#endif
+
+typedef int32_t  VkResult;
+typedef uint32_t VkBool32;
+typedef uint32_t VkFlags;
+typedef uint64_t VkDeviceSize;
+typedef uint32_t VkStructureType;
+typedef uint32_t VkFormat;
+typedef uint32_t VkImageType;
+typedef uint32_t VkPipelineBindPoint;
+
+typedef struct VkInstance_T*        VkInstance;
+typedef struct VkPhysicalDevice_T*  VkPhysicalDevice;
+typedef struct VkDevice_T*          VkDevice;
+typedef struct VkQueue_T*           VkQueue;
+typedef struct VkCommandBuffer_T*   VkCommandBuffer;
+
+typedef uint64_t VkDeviceMemory;
+typedef uint64_t VkBuffer;
+typedef uint64_t VkImage;
+typedef uint64_t VkShaderModule;
+typedef uint64_t VkPipelineLayout;
+typedef uint64_t VkPipeline;
+typedef uint64_t VkPipelineCache;
+typedef uint64_t VkCommandPool;
+typedef uint64_t VkFence;
+typedef uint64_t VkSemaphore;
+
+typedef void (VKAPI_PTR *PFN_vkVoidFunction)(void);
+
+#define VK_SUCCESS                      0
+#define VK_NOT_READY                    1
+#define VK_ERROR_OUT_OF_HOST_MEMORY    -1
+#define VK_ERROR_OUT_OF_DEVICE_MEMORY  -2
+#define VK_ERROR_INITIALIZATION_FAILED -3
+#define VK_ERROR_DEVICE_LOST           -4
+#define VK_ERROR_MEMORY_MAP_FAILED     -5
+
+#define VK_MAX_PHYSICAL_DEVICE_NAME_SIZE 256
+#define VK_UUID_SIZE                     16
+#define VK_LUID_SIZE                     8
+#define VK_MAX_EXTENSION_NAME_SIZE       256
+#define VK_MAX_DESCRIPTION_SIZE          256
+#define VK_MAX_MEMORY_TYPES              32
+#define VK_MAX_MEMORY_HEAPS              16
+#define VK_PROC_COUNT                    57
+
+typedef struct VkAllocationCallbacks VkAllocationCallbacks;
+
+typedef struct VkExtent3D {
+    uint32_t width;
+    uint32_t height;
+    uint32_t depth;
+} VkExtent3D;
+
+typedef struct VkExtensionProperties {
+    char     extensionName[VK_MAX_EXTENSION_NAME_SIZE];
+    uint32_t specVersion;
+} VkExtensionProperties;
+
+typedef struct VkLayerProperties {
+    char     layerName[VK_MAX_EXTENSION_NAME_SIZE];
+    uint32_t specVersion;
+    uint32_t implementationVersion;
+    char     description[VK_MAX_DESCRIPTION_SIZE];
+} VkLayerProperties;
+
+typedef struct VkPhysicalDeviceFeatures {
+    VkBool32 features[55];
+} VkPhysicalDeviceFeatures;
+
+typedef struct VkPhysicalDeviceFeatures2 {
+    VkStructureType          sType;
+    void*                    pNext;
+    VkPhysicalDeviceFeatures features;
+} VkPhysicalDeviceFeatures2;
+
+typedef struct VkPhysicalDeviceLimits {
+    uint32_t maxImageDimension1D;
+    uint32_t maxImageDimension2D;
+    uint32_t maxImageDimension3D;
+    uint32_t maxImageDimensionCube;
+    uint32_t maxImageArrayLayers;
+    uint32_t maxTexelBufferElements;
+    uint32_t maxUniformBufferRange;
+    uint32_t maxStorageBufferRange;
+    uint32_t maxPushConstantsSize;
+    uint32_t maxMemoryAllocationCount;
+    uint32_t maxSamplerAllocationCount;
+    VkDeviceSize bufferImageGranularity;
+    VkDeviceSize sparseAddressSpaceSize;
+    uint32_t maxBoundDescriptorSets;
+    uint32_t maxPerStageDescriptorSamplers;
+    uint32_t maxPerStageDescriptorUniformBuffers;
+    uint32_t maxPerStageDescriptorStorageBuffers;
+    uint32_t maxPerStageDescriptorSampledImages;
+    uint32_t maxPerStageDescriptorStorageImages;
+    uint32_t maxPerStageDescriptorInputAttachments;
+    uint32_t maxPerStageResources;
+    uint32_t maxDescriptorSetSamplers;
+    uint32_t maxDescriptorSetUniformBuffers;
+    uint32_t maxDescriptorSetUniformBuffersDynamic;
+    uint32_t maxDescriptorSetStorageBuffers;
+    uint32_t maxDescriptorSetStorageBuffersDynamic;
+    uint32_t maxDescriptorSetSampledImages;
+    uint32_t maxDescriptorSetStorageImages;
+    uint32_t maxDescriptorSetInputAttachments;
+    uint32_t maxVertexInputAttributes;
+    uint32_t maxVertexInputBindings;
+    uint32_t maxVertexInputAttributeOffset;
+    uint32_t maxVertexInputBindingStride;
+    uint32_t maxVertexOutputComponents;
+    uint32_t maxTessellationGenerationLevel;
+    uint32_t maxTessellationPatchSize;
+    uint32_t maxTessellationControlPerVertexInputComponents;
+    uint32_t maxTessellationControlPerVertexOutputComponents;
+    uint32_t maxTessellationControlPerPatchOutputComponents;
+    uint32_t maxTessellationControlTotalOutputComponents;
+    uint32_t maxTessellationEvaluationInputComponents;
+    uint32_t maxTessellationEvaluationOutputComponents;
+    uint32_t maxGeometryShaderInvocations;
+    uint32_t maxGeometryInputComponents;
+    uint32_t maxGeometryOutputComponents;
+    uint32_t maxGeometryOutputVertices;
+    uint32_t maxGeometryTotalOutputComponents;
+    uint32_t maxFragmentInputComponents;
+    uint32_t maxFragmentOutputAttachments;
+    uint32_t maxFragmentDualSrcAttachments;
+    uint32_t maxFragmentCombinedOutputResources;
+    uint32_t maxComputeSharedMemorySize;
+    uint32_t maxComputeWorkGroupCount[3];
+    uint32_t maxComputeWorkGroupInvocations;
+    uint32_t maxComputeWorkGroupSize[3];
+    uint32_t subPixelPrecisionBits;
+    uint32_t subTexelPrecisionBits;
+    uint32_t mipmapPrecisionBits;
+    uint32_t maxDrawIndexedIndexValue;
+    uint32_t maxDrawIndirectCount;
+    float    maxSamplerLodBias;
+    float    maxSamplerAnisotropy;
+    uint32_t maxViewports;
+    uint32_t maxViewportDimensions[2];
+    float    viewportBoundsRange[2];
+    uint32_t viewportSubPixelBits;
+    size_t   minMemoryMapAlignment;
+    VkDeviceSize minTexelBufferOffsetAlignment;
+    VkDeviceSize minUniformBufferOffsetAlignment;
+    VkDeviceSize minStorageBufferOffsetAlignment;
+    int32_t  minTexelOffset;
+    uint32_t maxTexelOffset;
+    int32_t  minTexelGatherOffset;
+    uint32_t maxTexelGatherOffset;
+    float    minInterpolationOffset;
+    float    maxInterpolationOffset;
+    uint32_t subPixelInterpolationOffsetBits;
+    uint32_t maxFramebufferWidth;
+    uint32_t maxFramebufferHeight;
+    uint32_t maxFramebufferLayers;
+    VkFlags  framebufferColorSampleCounts;
+    VkFlags  framebufferDepthSampleCounts;
+    VkFlags  framebufferStencilSampleCounts;
+    VkFlags  framebufferNoAttachmentsSampleCounts;
+    uint32_t maxColorAttachments;
+    VkFlags  sampledImageColorSampleCounts;
+    VkFlags  sampledImageIntegerSampleCounts;
+    VkFlags  sampledImageDepthSampleCounts;
+    VkFlags  sampledImageStencilSampleCounts;
+    VkFlags  storageImageSampleCounts;
+    uint32_t maxSampleMaskWords;
+    VkBool32 timestampComputeAndGraphics;
+    float    timestampPeriod;
+    uint32_t maxClipDistances;
+    uint32_t maxCullDistances;
+    uint32_t maxCombinedClipAndCullDistances;
+    uint32_t discreteQueuePriorities;
+    float    pointSizeRange[2];
+    float    lineWidthRange[2];
+    float    pointSizeGranularity;
+    float    lineWidthGranularity;
+    VkBool32 strictLines;
+    VkBool32 standardSampleLocations;
+    VkDeviceSize optimalBufferCopyOffsetAlignment;
+    VkDeviceSize optimalBufferCopyRowPitchAlignment;
+    VkDeviceSize nonCoherentAtomSize;
+} VkPhysicalDeviceLimits;
+
+typedef struct VkPhysicalDeviceSparseProperties {
+    VkBool32 residencyStandard2DBlockShape;
+    VkBool32 residencyStandard2DMultisampleBlockShape;
+    VkBool32 residencyStandard3DBlockShape;
+    VkBool32 residencyAlignedMipSize;
+    VkBool32 residencyNonResidentStrict;
+} VkPhysicalDeviceSparseProperties;
+
+typedef struct VkPhysicalDeviceProperties {
+    uint32_t                         apiVersion;
+    uint32_t                         driverVersion;
+    uint32_t                         vendorID;
+    uint32_t                         deviceID;
+    uint32_t                         deviceType;
+    char                             deviceName[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+    uint8_t                          pipelineCacheUUID[VK_UUID_SIZE];
+    VkPhysicalDeviceLimits           limits;
+    VkPhysicalDeviceSparseProperties sparseProperties;
+} VkPhysicalDeviceProperties;
+
+typedef struct VkPhysicalDeviceProperties2 {
+    VkStructureType            sType;
+    void*                      pNext;
+    VkPhysicalDeviceProperties properties;
+} VkPhysicalDeviceProperties2;
+
+typedef struct VkMemoryType {
+    VkFlags  propertyFlags;
+    uint32_t heapIndex;
+} VkMemoryType;
+
+typedef struct VkMemoryHeap {
+    VkDeviceSize size;
+    VkFlags      flags;
+} VkMemoryHeap;
+
+typedef struct VkPhysicalDeviceMemoryProperties {
+    uint32_t     memoryTypeCount;
+    VkMemoryType memoryTypes[VK_MAX_MEMORY_TYPES];
+    uint32_t     memoryHeapCount;
+    VkMemoryHeap memoryHeaps[VK_MAX_MEMORY_HEAPS];
+} VkPhysicalDeviceMemoryProperties;
+
+typedef struct VkPhysicalDeviceMemoryProperties2 {
+    VkStructureType                  sType;
+    void*                            pNext;
+    VkPhysicalDeviceMemoryProperties memoryProperties;
+} VkPhysicalDeviceMemoryProperties2;
+
+typedef struct VkQueueFamilyProperties {
+    VkFlags    queueFlags;
+    uint32_t   queueCount;
+    uint32_t   timestampValidBits;
+    VkExtent3D minImageTransferGranularity;
+} VkQueueFamilyProperties;
+
+typedef struct VkQueueFamilyProperties2 {
+    VkStructureType         sType;
+    void*                   pNext;
+    VkQueueFamilyProperties queueFamilyProperties;
+} VkQueueFamilyProperties2;
+
+typedef struct VkMemoryRequirements {
+    VkDeviceSize size;
+    VkDeviceSize alignment;
+    uint32_t     memoryTypeBits;
+} VkMemoryRequirements;
+
+typedef struct VkInstanceCreateInfo {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags         flags;
+    const void*     pApplicationInfo;
+    uint32_t        enabledLayerCount;
+    const char* const* ppEnabledLayerNames;
+    uint32_t        enabledExtensionCount;
+    const char* const* ppEnabledExtensionNames;
+} VkInstanceCreateInfo;
+
+typedef struct VkDeviceCreateInfo {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags         flags;
+    uint32_t        queueCreateInfoCount;
+    const void*     pQueueCreateInfos;
+    uint32_t        enabledLayerCount;
+    const char* const* ppEnabledLayerNames;
+    uint32_t        enabledExtensionCount;
+    const char* const* ppEnabledExtensionNames;
+    const VkPhysicalDeviceFeatures* pEnabledFeatures;
+} VkDeviceCreateInfo;
+
+typedef struct VkMemoryAllocateInfo {
+    VkStructureType sType;
+    const void*     pNext;
+    VkDeviceSize    allocationSize;
+    uint32_t        memoryTypeIndex;
+} VkMemoryAllocateInfo;
+
+typedef struct VkBufferCreateInfo {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags         flags;
+    VkDeviceSize    size;
+    VkFlags         usage;
+    uint32_t        sharingMode;
+    uint32_t        queueFamilyIndexCount;
+    const uint32_t* pQueueFamilyIndices;
+} VkBufferCreateInfo;
+
+typedef struct VkImageCreateInfo {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags         flags;
+    VkImageType     imageType;
+    VkFormat        format;
+    VkExtent3D      extent;
+    uint32_t        mipLevels;
+    uint32_t        arrayLayers;
+    uint32_t        samples;
+    uint32_t        tiling;
+    VkFlags         usage;
+    uint32_t        sharingMode;
+    uint32_t        queueFamilyIndexCount;
+    const uint32_t* pQueueFamilyIndices;
+    uint32_t        initialLayout;
+} VkImageCreateInfo;
+
+typedef struct VkShaderModuleCreateInfo {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags         flags;
+    size_t          codeSize;
+    const uint32_t* pCode;
+} VkShaderModuleCreateInfo;
+
+typedef struct VkPipelineLayoutCreateInfo {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags         flags;
+    uint32_t        setLayoutCount;
+    const void*     pSetLayouts;
+    uint32_t        pushConstantRangeCount;
+    const void*     pPushConstantRanges;
+} VkPipelineLayoutCreateInfo;
+
+typedef struct VkPipelineShaderStageCreateInfo {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags         flags;
+    uint32_t        stage;
+    VkShaderModule  module;
+    const char*     pName;
+    const void*     pSpecializationInfo;
+} VkPipelineShaderStageCreateInfo;
+
+typedef struct VkComputePipelineCreateInfo {
+    VkStructureType                 sType;
+    const void*                     pNext;
+    VkFlags                         flags;
+    VkPipelineShaderStageCreateInfo stage;
+    VkPipelineLayout                layout;
+    VkPipeline                      basePipelineHandle;
+    int32_t                         basePipelineIndex;
+} VkComputePipelineCreateInfo;
+
+typedef struct VkCommandPoolCreateInfo {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags         flags;
+    uint32_t        queueFamilyIndex;
+} VkCommandPoolCreateInfo;
+
+typedef struct VkCommandBufferAllocateInfo {
+    VkStructureType sType;
+    const void*     pNext;
+    VkCommandPool   commandPool;
+    uint32_t        level;
+    uint32_t        commandBufferCount;
+} VkCommandBufferAllocateInfo;
+
+typedef struct VkCommandBufferBeginInfo {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags         flags;
+    const void*     pInheritanceInfo;
+} VkCommandBufferBeginInfo;
+
+typedef struct VkBufferCopy {
+    VkDeviceSize srcOffset;
+    VkDeviceSize dstOffset;
+    VkDeviceSize size;
+} VkBufferCopy;
+
+typedef struct VkFenceCreateInfo {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags         flags;
+} VkFenceCreateInfo;
+
+typedef struct VkSemaphoreCreateInfo {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags         flags;
+} VkSemaphoreCreateInfo;
+
+typedef struct VkSubmitInfo {
+    VkStructureType        sType;
+    const void*            pNext;
+    uint32_t               waitSemaphoreCount;
+    const VkSemaphore*     pWaitSemaphores;
+    const VkFlags*         pWaitDstStageMask;
+    uint32_t               commandBufferCount;
+    const VkCommandBuffer* pCommandBuffers;
+    uint32_t               signalSemaphoreCount;
+    const VkSemaphore*     pSignalSemaphores;
+} VkSubmitInfo;
+
+/* Rust FFI imports from gcl_vk_rs.lib */
+extern void     gcl_vk_clear_adapters(void);
+extern void     gcl_vk_init_virtual_adapters(void);
+extern VkResult gcl_vk_register_adapter(uint32_t vendor_id, uint32_t device_id, const char* name_cstr,
+                                        uint64_t vram_bytes, uint32_t pci_domain, uint32_t pci_bus,
+                                        uint32_t pci_device, uint32_t pci_function, uint32_t ordinal,
+                                        uint32_t is_virtual);
+extern VkResult gcl_vk_parse_pci_bdf(const char* bdf_cstr, uint32_t* out_domain, uint32_t* out_bus,
+                                     uint32_t* out_device, uint32_t* out_function);
+extern VkResult gcl_vk_negotiate_icd_version(uint32_t* supported_version);
+extern const void* gcl_vk_resolve_instance_proc(uint32_t has_instance, const char* name_cstr,
+                                                const void* const* table, size_t table_len);
+extern const void* gcl_vk_resolve_physical_device_proc(const char* name_cstr,
+                                                       const void* const* table, size_t table_len);
+extern const void* gcl_vk_resolve_device_proc(const char* name_cstr,
+                                              const void* const* table, size_t table_len);
+extern VkResult gcl_vk_enumerate_instance_version(uint32_t* api_version);
+extern VkResult gcl_vk_enumerate_instance_extensions(uint32_t* count_ptr, VkExtensionProperties* props_ptr);
+extern VkResult gcl_vk_enumerate_device_extensions(uint32_t* count_ptr, VkExtensionProperties* props_ptr);
+extern VkResult gcl_vk_create_instance(void** out_instance);
+extern void     gcl_vk_destroy_instance(void* instance);
+extern VkResult gcl_vk_enumerate_physical_devices(void* instance, uint32_t* count_ptr, void** out_devs);
+extern VkResult gcl_vk_get_physical_device_properties(const void* phys, VkPhysicalDeviceProperties* props);
+extern VkResult gcl_vk_get_physical_device_properties2(const void* phys, VkPhysicalDeviceProperties2* props2);
+extern VkResult gcl_vk_get_physical_device_memory_properties(const void* phys, VkPhysicalDeviceMemoryProperties* mem_props);
+extern VkResult gcl_vk_get_physical_device_queue_family_properties(const void* phys, uint32_t* count_ptr, VkQueueFamilyProperties* props_ptr);
+extern VkResult gcl_vk_create_device(const void* phys, void** out_device);
+extern void     gcl_vk_destroy_device(void* device);
+extern VkResult gcl_vk_get_device_queue(void* device, uint32_t queue_family_index, uint32_t queue_index, void** out_queue);
+extern VkResult gcl_vk_allocate_memory(const void* device, uint64_t allocation_size, uint32_t memory_type_index,
+                                       uint8_t* external_backing, size_t external_cap, uint64_t* out_mem);
+extern uint8_t* gcl_vk_free_memory(const void* device, uint64_t memory);
+extern VkResult gcl_vk_map_memory(const void* device, uint64_t memory, uint64_t offset, uint64_t size, void** out_data);
+extern VkResult gcl_vk_unmap_memory(const void* device, uint64_t memory);
+extern VkResult gcl_vk_create_buffer(const void* device, uint64_t size, uint32_t usage, uint64_t* out_buffer);
+extern void     gcl_vk_destroy_buffer(const void* device, uint64_t buffer);
+extern VkResult gcl_vk_get_buffer_memory_requirements(const void* device, uint64_t buffer, VkMemoryRequirements* out_req);
+extern VkResult gcl_vk_bind_buffer_memory(const void* device, uint64_t buffer, uint64_t memory, uint64_t memory_offset);
+extern VkResult gcl_vk_create_image(const void* device, uint32_t image_type, uint32_t format,
+                                    uint32_t width, uint32_t height, uint32_t depth,
+                                    uint32_t mip_levels, uint32_t array_layers, uint32_t usage, uint64_t* out_image);
+extern void     gcl_vk_destroy_image(const void* device, uint64_t image);
+extern VkResult gcl_vk_get_image_memory_requirements(const void* device, uint64_t image, VkMemoryRequirements* out_req);
+extern VkResult gcl_vk_bind_image_memory(const void* device, uint64_t image, uint64_t memory, uint64_t memory_offset);
+extern VkResult gcl_vk_create_shader_module(const void* device, size_t code_size, const uint32_t* code, uint64_t* out_module);
+extern void     gcl_vk_destroy_shader_module(const void* device, uint64_t module);
+extern VkResult gcl_vk_create_pipeline_layout(const void* device, uint64_t* out_layout);
+extern void     gcl_vk_destroy_pipeline_layout(const void* device, uint64_t layout);
+extern VkResult gcl_vk_create_compute_pipeline(const void* device, uint64_t shader_module, uint64_t layout, uint64_t* out_pipeline);
+extern void     gcl_vk_destroy_pipeline(const void* device, uint64_t pipeline);
+extern VkResult gcl_vk_create_command_pool(const void* device, uint32_t queue_family_index, uint64_t* out_pool);
+extern void     gcl_vk_destroy_command_pool(const void* device, uint64_t pool);
+extern VkResult gcl_vk_allocate_command_buffers(const void* device, uint64_t pool, uint32_t count, void** out_cmds);
+extern void     gcl_vk_free_command_buffers(const void* device, uint64_t pool, uint32_t count, void* const* cmds);
+extern VkResult gcl_vk_begin_command_buffer(void* cmd);
+extern VkResult gcl_vk_end_command_buffer(void* cmd);
+extern VkResult gcl_vk_cmd_bind_pipeline(void* cmd, uint32_t bind_point, uint64_t pipeline);
+extern VkResult gcl_vk_cmd_dispatch(void* cmd, uint32_t group_x, uint32_t group_y, uint32_t group_z);
+extern VkResult gcl_vk_cmd_copy_buffer(void* cmd, uint64_t src_buffer, uint64_t dst_buffer,
+                                       uint32_t region_count, const VkBufferCopy* regions);
+extern VkResult gcl_vk_create_fence(const void* device, uint32_t flags, uint64_t* out_fence);
+extern void     gcl_vk_destroy_fence(const void* device, uint64_t fence);
+extern VkResult gcl_vk_get_fence_status(const void* device, uint64_t fence);
+extern VkResult gcl_vk_reset_fences(const void* device, uint32_t count, const uint64_t* fences);
+extern VkResult gcl_vk_wait_for_fences(const void* device, uint32_t count, const uint64_t* fences, uint32_t wait_all);
+extern VkResult gcl_vk_create_semaphore(const void* device, uint64_t* out_sem);
+extern void     gcl_vk_destroy_semaphore(const void* device, uint64_t sem);
+extern VkResult gcl_vk_queue_submit_batch(void* queue, uint32_t cmd_count, void* const* cmd_buffers,
+                                          uint32_t signal_sem_count, const uint64_t* signal_sems, uint64_t fence);
+extern VkResult gcl_vk_queue_wait_idle(const void* queue);
+extern VkResult gcl_vk_device_wait_idle(const void* device);
+
+/* Optional dynamic nvcuda.dll probe for live GCL6 GPUs */
+typedef int (*pfn_cuInit)(unsigned int);
+typedef int (*pfn_cuDeviceGetCount)(int*);
+typedef int (*pfn_cuDeviceGetName)(char*, int, int);
+typedef int (*pfn_cuDeviceGetPCIBusId)(char*, int, int);
+typedef int (*pfn_cuDeviceTotalMem_v2)(size_t*, int);
+typedef int (*pfn_gclQueryPciIds)(int, uint32_t*, uint32_t*);
+
+static INIT_ONCE g_probe_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK probe_adapters_once(PINIT_ONCE init_once, PVOID param, PVOID* ctx) {
+    (void)init_once;
+    (void)param;
+    (void)ctx;
+
+    int registered = 0;
+    HMODULE hcu = LoadLibraryA("nvcuda.dll");
+    if (hcu != NULL) {
+        pfn_cuInit f_init = (pfn_cuInit)GetProcAddress(hcu, "cuInit");
+        pfn_cuDeviceGetCount f_cnt = (pfn_cuDeviceGetCount)GetProcAddress(hcu, "cuDeviceGetCount");
+        pfn_cuDeviceGetName f_name = (pfn_cuDeviceGetName)GetProcAddress(hcu, "cuDeviceGetName");
+        pfn_cuDeviceGetPCIBusId f_bdf = (pfn_cuDeviceGetPCIBusId)GetProcAddress(hcu, "cuDeviceGetPCIBusId");
+        pfn_cuDeviceTotalMem_v2 f_mem = (pfn_cuDeviceTotalMem_v2)GetProcAddress(hcu, "cuDeviceTotalMem_v2");
+        pfn_gclQueryPciIds f_pci = (pfn_gclQueryPciIds)GetProcAddress(hcu, "gclQueryPciIds");
+
+        int count = 0;
+        if (f_init && f_cnt && f_init(0) == 0 && f_cnt(&count) == 0 && count > 0) {
+            gcl_vk_clear_adapters();
+            if (count > 16) count = 16;
+            for (int i = 0; i < count; i++) {
+                char name[256] = "GCL6 Live NVIDIA GPU";
+                char bdf[64] = "";
+                size_t total_mem = (size_t)8ULL * 1024ULL * 1024ULL * 1024ULL;
+                uint32_t dom = 0, bus = (uint32_t)(i + 1), dev = 0, fn = 0;
+                uint32_t pci_dev_id = 0x2684;
+                uint32_t pci_subsys = 0;
+
+                if (f_name) f_name(name, (int)sizeof(name), i);
+                if (f_mem) f_mem(&total_mem, i);
+                if (f_bdf && f_bdf(bdf, (int)sizeof(bdf), i) == 0) {
+                    gcl_vk_parse_pci_bdf(bdf, &dom, &bus, &dev, &fn);
+                }
+                if (f_pci) {
+                    f_pci(i, &pci_dev_id, &pci_subsys);
+                }
+                if (gcl_vk_register_adapter(0x10DE, pci_dev_id & 0xFFFF, name, (uint64_t)total_mem,
+                                            dom, bus, dev, fn, (uint32_t)i, 0) == VK_SUCCESS) {
+                    registered++;
+                }
+            }
+        }
+    }
+
+    if (registered == 0) {
+        gcl_vk_init_virtual_adapters();
+    }
+    return TRUE;
+}
+
+static void ensure_probed(void) {
+    InitOnceExecuteOnce(&g_probe_once, probe_adapters_once, NULL, NULL);
+}
+
+/* Forward declarations for dispatch table */
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char* pName);
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char* pName);
+
+VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceVersion(uint32_t* pApiVersion) {
+    return gcl_vk_enumerate_instance_version(pApiVersion);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceExtensionProperties(
+    const char* pLayerName, uint32_t* pPropertyCount, VkExtensionProperties* pProperties) {
+    (void)pLayerName;
+    return gcl_vk_enumerate_instance_extensions(pPropertyCount, pProperties);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceLayerProperties(
+    uint32_t* pPropertyCount, VkLayerProperties* pProperties) {
+    (void)pProperties;
+    if (!pPropertyCount) return VK_ERROR_INITIALIZATION_FAILED;
+    *pPropertyCount = 0;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(
+    const VkInstanceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkInstance* pInstance) {
+    (void)pCreateInfo;
+    (void)pAllocator;
+    ensure_probed();
+    return gcl_vk_create_instance((void**)pInstance);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyInstance(VkInstance instance, const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    gcl_vk_destroy_instance((void*)instance);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkEnumeratePhysicalDevices(
+    VkInstance instance, uint32_t* pPhysicalDeviceCount, VkPhysicalDevice* pPhysicalDevices) {
+    return gcl_vk_enumerate_physical_devices((void*)instance, pPhysicalDeviceCount, (void**)pPhysicalDevices);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(
+    VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties* pProperties) {
+    gcl_vk_get_physical_device_properties((const void*)physicalDevice, pProperties);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
+    VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2* pProperties) {
+    gcl_vk_get_physical_device_properties2((const void*)physicalDevice, pProperties);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures(
+    VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures* pFeatures) {
+    (void)physicalDevice;
+    if (!pFeatures) return;
+    memset(pFeatures, 0, sizeof(*pFeatures));
+    for (int i = 0; i < 55; i++) pFeatures->features[i] = 1;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
+    VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures2* pFeatures) {
+    if (!pFeatures) return;
+    vkGetPhysicalDeviceFeatures(physicalDevice, &pFeatures->features);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties(
+    VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties* pMemoryProperties) {
+    gcl_vk_get_physical_device_memory_properties((const void*)physicalDevice, pMemoryProperties);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties2(
+    VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties2* pMemoryProperties) {
+    if (!pMemoryProperties) return;
+    gcl_vk_get_physical_device_memory_properties((const void*)physicalDevice, &pMemoryProperties->memoryProperties);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceQueueFamilyProperties(
+    VkPhysicalDevice physicalDevice, uint32_t* pQueueFamilyPropertyCount, VkQueueFamilyProperties* pQueueFamilyProperties) {
+    gcl_vk_get_physical_device_queue_family_properties((const void*)physicalDevice, pQueueFamilyPropertyCount, pQueueFamilyProperties);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceQueueFamilyProperties2(
+    VkPhysicalDevice physicalDevice, uint32_t* pQueueFamilyPropertyCount, VkQueueFamilyProperties2* pQueueFamilyProperties) {
+    if (!pQueueFamilyPropertyCount) return;
+    if (!pQueueFamilyProperties) {
+        gcl_vk_get_physical_device_queue_family_properties((const void*)physicalDevice, pQueueFamilyPropertyCount, NULL);
+        return;
+    }
+    VkQueueFamilyProperties tmp[4];
+    uint32_t n = *pQueueFamilyPropertyCount;
+    if (n > 4) n = 4;
+    gcl_vk_get_physical_device_queue_family_properties((const void*)physicalDevice, &n, tmp);
+    for (uint32_t i = 0; i < n; i++) {
+        pQueueFamilyProperties[i].queueFamilyProperties = tmp[i];
+    }
+    *pQueueFamilyPropertyCount = n;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceExtensionProperties(
+    VkPhysicalDevice physicalDevice, const char* pLayerName, uint32_t* pPropertyCount, VkExtensionProperties* pProperties) {
+    (void)physicalDevice;
+    (void)pLayerName;
+    return gcl_vk_enumerate_device_extensions(pPropertyCount, pProperties);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(
+    VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkDevice* pDevice) {
+    (void)pCreateInfo;
+    (void)pAllocator;
+    return gcl_vk_create_device((const void*)physicalDevice, (void**)pDevice);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    gcl_vk_destroy_device((void*)device);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetDeviceQueue(
+    VkDevice device, uint32_t queueFamilyIndex, uint32_t queueIndex, VkQueue* pQueue) {
+    gcl_vk_get_device_queue((void*)device, queueFamilyIndex, queueIndex, (void**)pQueue);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(
+    VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
+    const VkAllocationCallbacks* pAllocator, VkDeviceMemory* pMemory) {
+    (void)pAllocator;
+    if (!pAllocateInfo || !pMemory) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    uint8_t* ext = NULL;
+    size_t ext_cap = 0;
+    if (pAllocateInfo->allocationSize > 4096 && pAllocateInfo->allocationSize <= (64ULL * 1024ULL * 1024ULL)) {
+        ext = (uint8_t*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (SIZE_T)pAllocateInfo->allocationSize);
+        if (!ext) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        ext_cap = (size_t)pAllocateInfo->allocationSize;
+    }
+    VkResult rc = gcl_vk_allocate_memory((const void*)device, pAllocateInfo->allocationSize,
+                                         pAllocateInfo->memoryTypeIndex, ext, ext_cap, pMemory);
+    if (rc != VK_SUCCESS && ext != NULL) {
+        HeapFree(GetProcessHeap(), 0, ext);
+    }
+    return rc;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkFreeMemory(
+    VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    uint8_t* ext = gcl_vk_free_memory((const void*)device, memory);
+    if (ext != NULL) {
+        HeapFree(GetProcessHeap(), 0, ext);
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(
+    VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkFlags flags, void** ppData) {
+    (void)flags;
+    return gcl_vk_map_memory((const void*)device, memory, offset, size, ppData);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkUnmapMemory(VkDevice device, VkDeviceMemory memory) {
+    gcl_vk_unmap_memory((const void*)device, memory);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateBuffer(
+    VkDevice device, const VkBufferCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkBuffer* pBuffer) {
+    (void)pAllocator;
+    if (!pCreateInfo) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    return gcl_vk_create_buffer((const void*)device, pCreateInfo->size, pCreateInfo->usage, pBuffer);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyBuffer(
+    VkDevice device, VkBuffer buffer, const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    gcl_vk_destroy_buffer((const void*)device, buffer);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements(
+    VkDevice device, VkBuffer buffer, VkMemoryRequirements* pMemoryRequirements) {
+    gcl_vk_get_buffer_memory_requirements((const void*)device, buffer, pMemoryRequirements);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory(
+    VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize memoryOffset) {
+    return gcl_vk_bind_buffer_memory((const void*)device, buffer, memory, memoryOffset);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateImage(
+    VkDevice device, const VkImageCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkImage* pImage) {
+    (void)pAllocator;
+    if (!pCreateInfo) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    return gcl_vk_create_image((const void*)device, pCreateInfo->imageType, pCreateInfo->format,
+                               pCreateInfo->extent.width, pCreateInfo->extent.height, pCreateInfo->extent.depth,
+                               pCreateInfo->mipLevels, pCreateInfo->arrayLayers, pCreateInfo->usage, pImage);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyImage(
+    VkDevice device, VkImage image, const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    gcl_vk_destroy_image((const void*)device, image);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements(
+    VkDevice device, VkImage image, VkMemoryRequirements* pMemoryRequirements) {
+    gcl_vk_get_image_memory_requirements((const void*)device, image, pMemoryRequirements);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory(
+    VkDevice device, VkImage image, VkDeviceMemory memory, VkDeviceSize memoryOffset) {
+    return gcl_vk_bind_image_memory((const void*)device, image, memory, memoryOffset);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateShaderModule(
+    VkDevice device, const VkShaderModuleCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkShaderModule* pShaderModule) {
+    (void)pAllocator;
+    if (!pCreateInfo) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    return gcl_vk_create_shader_module((const void*)device, pCreateInfo->codeSize, pCreateInfo->pCode, pShaderModule);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyShaderModule(
+    VkDevice device, VkShaderModule shaderModule, const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    gcl_vk_destroy_shader_module((const void*)device, shaderModule);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreatePipelineLayout(
+    VkDevice device, const VkPipelineLayoutCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkPipelineLayout* pPipelineLayout) {
+    (void)pCreateInfo;
+    (void)pAllocator;
+    return gcl_vk_create_pipeline_layout((const void*)device, pPipelineLayout);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyPipelineLayout(
+    VkDevice device, VkPipelineLayout pipelineLayout, const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    gcl_vk_destroy_pipeline_layout((const void*)device, pipelineLayout);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
+    VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
+    const VkComputePipelineCreateInfo* pCreateInfos, const VkAllocationCallbacks* pAllocator, VkPipeline* pPipelines) {
+    (void)pipelineCache;
+    (void)pAllocator;
+    if (!pCreateInfos || !pPipelines || createInfoCount == 0) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    for (uint32_t i = 0; i < createInfoCount; i++) {
+        VkResult rc = gcl_vk_create_compute_pipeline((const void*)device,
+                                                     pCreateInfos[i].stage.module,
+                                                     pCreateInfos[i].layout,
+                                                     &pPipelines[i]);
+        if (rc != VK_SUCCESS) return rc;
+    }
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyPipeline(
+    VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    gcl_vk_destroy_pipeline((const void*)device, pipeline);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateCommandPool(
+    VkDevice device, const VkCommandPoolCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkCommandPool* pCommandPool) {
+    (void)pAllocator;
+    if (!pCreateInfo) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    return gcl_vk_create_command_pool((const void*)device, pCreateInfo->queueFamilyIndex, pCommandPool);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyCommandPool(
+    VkDevice device, VkCommandPool commandPool, const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    gcl_vk_destroy_command_pool((const void*)device, commandPool);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkAllocateCommandBuffers(
+    VkDevice device, const VkCommandBufferAllocateInfo* pAllocateInfo, VkCommandBuffer* pCommandBuffers) {
+    if (!pAllocateInfo) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    return gcl_vk_allocate_command_buffers((const void*)device, pAllocateInfo->commandPool,
+                                           pAllocateInfo->commandBufferCount, (void**)pCommandBuffers);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkFreeCommandBuffers(
+    VkDevice device, VkCommandPool commandPool, uint32_t commandBufferCount, const VkCommandBuffer* pCommandBuffers) {
+    gcl_vk_free_command_buffers((const void*)device, commandPool, commandBufferCount, (void* const*)pCommandBuffers);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
+    VkCommandBuffer commandBuffer, const VkCommandBufferBeginInfo* pBeginInfo) {
+    (void)pBeginInfo;
+    return gcl_vk_begin_command_buffer((void*)commandBuffer);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkEndCommandBuffer(VkCommandBuffer commandBuffer) {
+    return gcl_vk_end_command_buffer((void*)commandBuffer);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkCmdBindPipeline(
+    VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipeline pipeline) {
+    gcl_vk_cmd_bind_pipeline((void*)commandBuffer, pipelineBindPoint, pipeline);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(
+    VkCommandBuffer commandBuffer, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ) {
+    gcl_vk_cmd_dispatch((void*)commandBuffer, groupCountX, groupCountY, groupCountZ);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer(
+    VkCommandBuffer commandBuffer, VkBuffer srcBuffer, VkBuffer dstBuffer,
+    uint32_t regionCount, const VkBufferCopy* pRegions) {
+    gcl_vk_cmd_copy_buffer((void*)commandBuffer, srcBuffer, dstBuffer, regionCount, pRegions);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateFence(
+    VkDevice device, const VkFenceCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkFence* pFence) {
+    (void)pAllocator;
+    uint32_t flags = pCreateInfo ? pCreateInfo->flags : 0;
+    return gcl_vk_create_fence((const void*)device, flags, pFence);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyFence(
+    VkDevice device, VkFence fence, const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    gcl_vk_destroy_fence((const void*)device, fence);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkGetFenceStatus(VkDevice device, VkFence fence) {
+    return gcl_vk_get_fence_status((const void*)device, fence);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkWaitForFences(
+    VkDevice device, uint32_t fenceCount, const VkFence* pFences, VkBool32 waitAll, uint64_t timeout) {
+    (void)timeout;
+    return gcl_vk_wait_for_fences((const void*)device, fenceCount, pFences, waitAll);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkResetFences(VkDevice device, uint32_t fenceCount, const VkFence* pFences) {
+    return gcl_vk_reset_fences((const void*)device, fenceCount, pFences);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateSemaphore(
+    VkDevice device, const VkSemaphoreCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkSemaphore* pSemaphore) {
+    (void)pCreateInfo;
+    (void)pAllocator;
+    return gcl_vk_create_semaphore((const void*)device, pSemaphore);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroySemaphore(
+    VkDevice device, VkSemaphore semaphore, const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    gcl_vk_destroy_semaphore((const void*)device, semaphore);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(
+    VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence) {
+    if (submitCount == 0) {
+        return gcl_vk_queue_submit_batch((void*)queue, 0, NULL, 0, NULL, fence);
+    }
+    if (!pSubmits) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    for (uint32_t i = 0; i < submitCount; i++) {
+        VkFence batch_fence = (i + 1 == submitCount) ? fence : 0;
+        VkResult rc = gcl_vk_queue_submit_batch((void*)queue,
+                                                pSubmits[i].commandBufferCount,
+                                                (void* const*)pSubmits[i].pCommandBuffers,
+                                                pSubmits[i].signalSemaphoreCount,
+                                                pSubmits[i].pSignalSemaphores,
+                                                batch_fence);
+        if (rc != VK_SUCCESS) return rc;
+    }
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkQueueWaitIdle(VkQueue queue) {
+    return gcl_vk_queue_wait_idle((const void*)queue);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkDeviceWaitIdle(VkDevice device) {
+    return gcl_vk_device_wait_idle((const void*)device);
+}
+
+/* Dispatch table indexed by gcl_vk_rs::dispatch::VkProcId (0..56) */
+static const void* const g_proc_table[VK_PROC_COUNT] = {
+    (const void*)vkGetInstanceProcAddr,                  /* 0 */
+    (const void*)vkEnumerateInstanceVersion,             /* 1 */
+    (const void*)vkEnumerateInstanceExtensionProperties, /* 2 */
+    (const void*)vkEnumerateInstanceLayerProperties,     /* 3 */
+    (const void*)vkCreateInstance,                       /* 4 */
+    (const void*)vkDestroyInstance,                      /* 5 */
+    (const void*)vkEnumeratePhysicalDevices,             /* 6 */
+    (const void*)vkGetPhysicalDeviceProperties,          /* 7 */
+    (const void*)vkGetPhysicalDeviceProperties2,         /* 8 */
+    (const void*)vkGetPhysicalDeviceFeatures,            /* 9 */
+    (const void*)vkGetPhysicalDeviceFeatures2,           /* 10 */
+    (const void*)vkGetPhysicalDeviceMemoryProperties,    /* 11 */
+    (const void*)vkGetPhysicalDeviceMemoryProperties2,   /* 12 */
+    (const void*)vkGetPhysicalDeviceQueueFamilyProperties,  /* 13 */
+    (const void*)vkGetPhysicalDeviceQueueFamilyProperties2, /* 14 */
+    (const void*)vkEnumerateDeviceExtensionProperties,   /* 15 */
+    (const void*)vkCreateDevice,                         /* 16 */
+    (const void*)vkGetDeviceProcAddr,                    /* 17 */
+    (const void*)vkDestroyDevice,                        /* 18 */
+    (const void*)vkGetDeviceQueue,                       /* 19 */
+    (const void*)vkAllocateMemory,                       /* 20 */
+    (const void*)vkFreeMemory,                           /* 21 */
+    (const void*)vkMapMemory,                            /* 22 */
+    (const void*)vkUnmapMemory,                          /* 23 */
+    (const void*)vkCreateBuffer,                         /* 24 */
+    (const void*)vkDestroyBuffer,                        /* 25 */
+    (const void*)vkGetBufferMemoryRequirements,          /* 26 */
+    (const void*)vkBindBufferMemory,                     /* 27 */
+    (const void*)vkCreateImage,                          /* 28 */
+    (const void*)vkDestroyImage,                         /* 29 */
+    (const void*)vkGetImageMemoryRequirements,           /* 30 */
+    (const void*)vkBindImageMemory,                      /* 31 */
+    (const void*)vkCreateShaderModule,                   /* 32 */
+    (const void*)vkDestroyShaderModule,                  /* 33 */
+    (const void*)vkCreatePipelineLayout,                 /* 34 */
+    (const void*)vkDestroyPipelineLayout,                /* 35 */
+    (const void*)vkCreateComputePipelines,               /* 36 */
+    (const void*)vkDestroyPipeline,                      /* 37 */
+    (const void*)vkCreateCommandPool,                    /* 38 */
+    (const void*)vkDestroyCommandPool,                   /* 39 */
+    (const void*)vkAllocateCommandBuffers,               /* 40 */
+    (const void*)vkFreeCommandBuffers,                   /* 41 */
+    (const void*)vkBeginCommandBuffer,                   /* 42 */
+    (const void*)vkEndCommandBuffer,                     /* 43 */
+    (const void*)vkCmdBindPipeline,                      /* 44 */
+    (const void*)vkCmdDispatch,                          /* 45 */
+    (const void*)vkCmdCopyBuffer,                        /* 46 */
+    (const void*)vkCreateFence,                          /* 47 */
+    (const void*)vkDestroyFence,                         /* 48 */
+    (const void*)vkGetFenceStatus,                       /* 49 */
+    (const void*)vkWaitForFences,                        /* 50 */
+    (const void*)vkResetFences,                          /* 51 */
+    (const void*)vkCreateSemaphore,                      /* 52 */
+    (const void*)vkDestroySemaphore,                     /* 53 */
+    (const void*)vkQueueSubmit,                          /* 54 */
+    (const void*)vkQueueWaitIdle,                        /* 55 */
+    (const void*)vkDeviceWaitIdle,                       /* 56 */
+};
+
+/* Khronos ICD v5 entry points */
+VKAPI_ATTR VkResult VKAPI_CALL vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t* pSupportedVersion) {
+    return gcl_vk_negotiate_icd_version(pSupportedVersion);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char* pName) {
+    return (PFN_vkVoidFunction)gcl_vk_resolve_instance_proc(
+        instance != NULL ? 1u : 0u, pName, g_proc_table, VK_PROC_COUNT);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetPhysicalDeviceProcAddr(VkInstance instance, const char* pName) {
+    (void)instance;
+    return (PFN_vkVoidFunction)gcl_vk_resolve_physical_device_proc(pName, g_proc_table, VK_PROC_COUNT);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const char* pName) {
+    return vk_icdGetInstanceProcAddr(instance, pName);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char* pName) {
+    if (!device) return NULL;
+    return (PFN_vkVoidFunction)gcl_vk_resolve_device_proc(pName, g_proc_table, VK_PROC_COUNT);
+}

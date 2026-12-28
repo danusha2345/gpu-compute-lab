@@ -11,9 +11,9 @@
 #include "../../kernel/gcl_rs.h"
 
 #define GCL_WDDM_TAG            'WLCG'
-#define GCL_WDDM_ESCAPE_MAGIC   0x364C4347u /* 'GCL6' */
-#define GCL_WDDM_ESC_QUERY_INFO 1u
-#define GCL_WDDM_ESC_QUERY_NODE 2u
+#define GCL_WDDM_ESCAPE_MAGIC   GCL_RS_WDDM_ESCAPE_MAGIC
+#define GCL_WDDM_ESC_QUERY_INFO GCL_RS_WDDM_ESC_QUERY_INFO
+#define GCL_WDDM_ESC_QUERY_NODE GCL_RS_WDDM_ESC_QUERY_NODE
 
 #define GCL_DEFAULT_VRAM_BYTES  (24ULL * 1024ULL * 1024ULL * 1024ULL)
 #define GCL_DEFAULT_BAR1_BYTES  (256ULL * 1024ULL * 1024ULL)
@@ -37,6 +37,12 @@ typedef struct _GCL_WDDM_ADAPTER {
     ULONGLONG                    SynthesizedLuid;
     struct gcl_rs_wddm_adapter_caps Caps;
     struct gcl_rs_wddm_segment_plan SegPlan;
+    ULONG                        NumVidPnSources;
+    ULONG                        NumVidPnTargets;
+    struct gcl_rs_vidpn_mode_plan   ActiveMode;
+    struct gcl_rs_vidpn_vsync_state VsyncState;
+    UCHAR                        EdidBlock[GCL_RS_VIDPN_EDID_BYTES];
+    BOOLEAN                      EdidValid;
     volatile LONG                LastSubmittedFence;
     volatile LONG                CompletedFence;
     BOOLEAN                      Started;
@@ -73,14 +79,31 @@ typedef struct _GCL_WDDM_UMD_PRIVATE {
     ULONGLONG VramBytes;
 } GCL_WDDM_UMD_PRIVATE, *PGCL_WDDM_UMD_PRIVATE;
 
+typedef struct _GCL_WDDM_ESC_COMPUTE_REQ {
+    ULONG     NodeOrdinal;
+    ULONG     Flags;
+    ULONGLONG CmdGpuVa;
+    ULONGLONG CmdBytes;
+    ULONGLONG FenceValue;
+} GCL_WDDM_ESC_COMPUTE_REQ, *PGCL_WDDM_ESC_COMPUTE_REQ;
+
+typedef struct _GCL_WDDM_ESC_SYNC_REQ {
+    ULONGLONG SubmittedFence;
+    ULONGLONG CompletedFence;
+    ULONGLONG VsyncSequence;
+} GCL_WDDM_ESC_SYNC_REQ, *PGCL_WDDM_ESC_SYNC_REQ;
+
 typedef struct _GCL_WDDM_ESCAPE_PACKET {
     ULONG Magic;
     ULONG Opcode;
     ULONG Arg0;
     ULONG Status;
     union {
-        GCL_WDDM_UMD_PRIVATE         AdapterInfo;
-        struct gcl_rs_wddm_node_meta NodeMeta;
+        GCL_WDDM_UMD_PRIVATE            AdapterInfo;
+        struct gcl_rs_wddm_node_meta    NodeMeta;
+        GCL_WDDM_ESC_COMPUTE_REQ        Compute;
+        GCL_WDDM_ESC_SYNC_REQ           Sync;
+        struct gcl_rs_vidpn_vsync_state VidpnState;
     } Data;
 } GCL_WDDM_ESCAPE_PACKET, *PGCL_WDDM_ESCAPE_PACKET;
 
@@ -247,7 +270,30 @@ GclWddmStartDevice(
     }
 
     *NumberOfVideoPresentSources = adapter->Caps.mcdm_compute_only ? 0u : 1u;
-    *NumberOfChildren = 0u;
+    *NumberOfChildren = adapter->Caps.mcdm_compute_only ? 0u : 1u;
+    adapter->NumVidPnSources = *NumberOfVideoPresentSources;
+    adapter->NumVidPnTargets = *NumberOfChildren;
+
+    RtlZeroMemory(&adapter->VsyncState, sizeof(adapter->VsyncState));
+    adapter->VsyncState.visible = 1u;
+
+    if (gcl_rs_vidpn_plan_mode(
+            1920u,
+            1080u,
+            60u,
+            GCL_RS_VIDPN_FMT_B8G8R8A8_UNORM,
+            &adapter->ActiveMode) == GCL_RS_VIDPN_OK) {
+        rc = gcl_rs_vidpn_build_edid(
+            adapter->ActiveMode.width,
+            adapter->ActiveMode.height,
+            adapter->ActiveMode.refresh_hz,
+            adapter->EdidBlock,
+            sizeof(adapter->EdidBlock));
+        adapter->EdidValid = (rc == GCL_RS_VIDPN_OK) ? TRUE : FALSE;
+    } else {
+        adapter->EdidValid = FALSE;
+    }
+
     adapter->Started = TRUE;
     return STATUS_SUCCESS;
 }
@@ -661,9 +707,23 @@ GclWddmQueryChildRelations(
     _In_ ULONG ChildRelationsSize
     )
 {
-    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)MiniportDeviceContext;
+    if (adapter == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
     if (ChildRelations != NULL && ChildRelationsSize >= sizeof(DXGK_CHILD_DESCRIPTOR)) {
         RtlZeroMemory(ChildRelations, ChildRelationsSize);
+        if (adapter->NumVidPnTargets > 0u) {
+            ChildRelations[0].ChildDeviceType = TypeVideoOutput;
+            ChildRelations[0].ChildCapabilities.Type.VideoOutput.InterfaceTechnology =
+                D3DKMDT_VOT_DISPLAYPORT_EXTERNAL;
+            ChildRelations[0].ChildCapabilities.Type.VideoOutput.MonitorOrientationAwareness =
+                D3DKMDT_MOA_NONE;
+            ChildRelations[0].ChildCapabilities.Type.VideoOutput.SupportsSdtvModes = FALSE;
+            ChildRelations[0].ChildCapabilities.HpdAwareness = HpdAwarenessAlwaysConnected;
+            ChildRelations[0].AcpiUid = 0u;
+            ChildRelations[0].ChildUid = 0u;
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -675,10 +735,14 @@ GclWddmQueryChildStatus(
     _In_ BOOLEAN NonDestructiveOnly
     )
 {
-    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)MiniportDeviceContext;
     UNREFERENCED_PARAMETER(NonDestructiveOnly);
-    if (ChildStatus == NULL) {
+    if (adapter == NULL || ChildStatus == NULL) {
         return STATUS_INVALID_PARAMETER;
+    }
+    if (ChildStatus->Type == StatusConnection) {
+        ChildStatus->HotPlug.Connected =
+            (adapter->NumVidPnTargets > 0u && ChildStatus->ChildUid == 0u) ? TRUE : FALSE;
     }
     return STATUS_SUCCESS;
 }
@@ -690,10 +754,279 @@ GclWddmQueryDeviceDescriptor(
     _Inout_ PDXGK_DEVICE_DESCRIPTOR DeviceDescriptor
     )
 {
-    UNREFERENCED_PARAMETER(MiniportDeviceContext);
-    UNREFERENCED_PARAMETER(ChildUid);
-    UNREFERENCED_PARAMETER(DeviceDescriptor);
-    return STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA;
+    PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)MiniportDeviceContext;
+    ULONG remaining;
+    ULONG toCopy;
+
+    if (adapter == NULL || DeviceDescriptor == NULL || DeviceDescriptor->DescriptorBuffer == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (ChildUid != 0u || !adapter->EdidValid ||
+        DeviceDescriptor->DescriptorOffset >= GCL_RS_VIDPN_EDID_BYTES) {
+        return STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA;
+    }
+
+    remaining = GCL_RS_VIDPN_EDID_BYTES - DeviceDescriptor->DescriptorOffset;
+    toCopy = (DeviceDescriptor->DescriptorLength < remaining)
+        ? DeviceDescriptor->DescriptorLength
+        : remaining;
+    RtlCopyMemory(
+        DeviceDescriptor->DescriptorBuffer,
+        &adapter->EdidBlock[DeviceDescriptor->DescriptorOffset],
+        toCopy);
+    DeviceDescriptor->DescriptorLength = toCopy;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmIsSupportedVidPn(
+    _In_ CONST HANDLE hAdapter,
+    _Inout_ DXGKARG_ISSUPPORTEDVIDPN *pIsSupportedVidPn
+    )
+{
+    PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)hAdapter;
+    struct gcl_rs_vidpn_mode_plan plan;
+    uint32_t rc;
+
+    if (adapter == NULL || pIsSupportedVidPn == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (adapter->NumVidPnSources == 0u || adapter->NumVidPnTargets == 0u) {
+        pIsSupportedVidPn->IsVidPnSupported = FALSE;
+        return STATUS_SUCCESS;
+    }
+
+    rc = gcl_rs_vidpn_validate_path(
+        adapter->VsyncState.source_id,
+        adapter->VsyncState.target_id,
+        adapter->NumVidPnSources,
+        adapter->NumVidPnTargets,
+        adapter->ActiveMode.width,
+        adapter->ActiveMode.height,
+        adapter->ActiveMode.refresh_hz,
+        adapter->ActiveMode.pixel_format,
+        &plan);
+    pIsSupportedVidPn->IsVidPnSupported = (rc == GCL_RS_VIDPN_OK) ? TRUE : FALSE;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmRecommendFunctionalVidPn(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGKARG_RECOMMENDFUNCTIONALVIDPN *CONST pRecommendFunctionalVidPn
+    )
+{
+    PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)hAdapter;
+    struct gcl_rs_vidpn_mode_plan plan;
+
+    if (adapter == NULL || pRecommendFunctionalVidPn == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (adapter->NumVidPnSources == 0u || adapter->NumVidPnTargets == 0u) {
+        return STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN;
+    }
+
+    if (gcl_rs_vidpn_plan_mode(
+            1920u,
+            1080u,
+            60u,
+            GCL_RS_VIDPN_FMT_B8G8R8A8_UNORM,
+            &plan) != GCL_RS_VIDPN_OK) {
+        return STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN;
+    }
+    adapter->ActiveMode = plan;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmEnumVidPnCofuncModality(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGKARG_ENUMVIDPNCOFUNCMODALITY *CONST pEnumCofuncModality
+    )
+{
+    PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)hAdapter;
+    struct gcl_rs_vidpn_mode_plan plan;
+    uint32_t i;
+    uint32_t count;
+
+    if (adapter == NULL || pEnumCofuncModality == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    count = gcl_rs_vidpn_mode_count();
+    for (i = 0; i < count; ++i) {
+        if (gcl_rs_vidpn_get_mode(i, GCL_RS_VIDPN_FMT_B8G8R8A8_UNORM, &plan) != GCL_RS_VIDPN_OK) {
+            return STATUS_UNSUCCESSFUL;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmSetVidPnSourceAddress(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGKARG_SETVIDPNSOURCEADDRESS *pSetVidPnSourceAddress
+    )
+{
+    PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)hAdapter;
+    if (adapter == NULL || pSetVidPnSourceAddress == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (adapter->NumVidPnSources > 0u &&
+        pSetVidPnSourceAddress->VidPnSourceId >= adapter->NumVidPnSources) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    gcl_rs_vidpn_record_flip(
+        &adapter->VsyncState,
+        (uint64_t)pSetVidPnSourceAddress->PrimaryAddress.QuadPart,
+        1u);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmSetVidPnSourceVisibility(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGKARG_SETVIDPNSOURCEVISIBILITY *pSetVidPnSourceVisibility
+    )
+{
+    PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)hAdapter;
+    if (adapter == NULL || pSetVidPnSourceVisibility == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (adapter->NumVidPnSources > 0u &&
+        pSetVidPnSourceVisibility->VidPnSourceId >= adapter->NumVidPnSources) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    adapter->VsyncState.visible = pSetVidPnSourceVisibility->Visible ? 1u : 0u;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmCommitVidPn(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGKARG_COMMITVIDPN *CONST pCommitVidPn
+    )
+{
+    PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)hAdapter;
+    struct gcl_rs_vidpn_mode_plan plan;
+    uint32_t rc;
+
+    if (adapter == NULL || pCommitVidPn == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (adapter->NumVidPnSources == 0u || adapter->NumVidPnTargets == 0u) {
+        return STATUS_SUCCESS;
+    }
+
+    rc = gcl_rs_vidpn_validate_path(
+        adapter->VsyncState.source_id,
+        adapter->VsyncState.target_id,
+        adapter->NumVidPnSources,
+        adapter->NumVidPnTargets,
+        adapter->ActiveMode.width,
+        adapter->ActiveMode.height,
+        adapter->ActiveMode.refresh_hz,
+        adapter->ActiveMode.pixel_format,
+        &plan);
+    if (rc != GCL_RS_VIDPN_OK) {
+        return STATUS_GRAPHICS_INVALID_VIDPN_TOPOLOGY;
+    }
+
+    adapter->ActiveMode = plan;
+    rc = gcl_rs_vidpn_build_edid(
+        plan.width,
+        plan.height,
+        plan.refresh_hz,
+        adapter->EdidBlock,
+        sizeof(adapter->EdidBlock));
+    adapter->EdidValid = (rc == GCL_RS_VIDPN_OK) ? TRUE : FALSE;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmUpdateActiveVidPnPresentPath(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH *CONST pUpdateActiveVidPnPresentPath
+    )
+{
+    PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)hAdapter;
+    if (adapter == NULL || pUpdateActiveVidPnPresentPath == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    adapter->VsyncState.source_id =
+        pUpdateActiveVidPnPresentPath->VidPnPresentPathInfo.VidPnSourceId;
+    adapter->VsyncState.target_id =
+        pUpdateActiveVidPnPresentPath->VidPnPresentPathInfo.VidPnTargetId;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmPresent(
+    _In_ CONST HANDLE hContext,
+    _Inout_ DXGKARG_PRESENT *pPresent
+    )
+{
+    PGCL_WDDM_CONTEXT ctx = (PGCL_WDDM_CONTEXT)hContext;
+    PGCL_WDDM_ADAPTER adapter;
+
+    if (ctx == NULL || ctx->Device == NULL || ctx->Device->Adapter == NULL || pPresent == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    adapter = ctx->Device->Adapter;
+    gcl_rs_vidpn_record_flip(
+        &adapter->VsyncState,
+        adapter->VsyncState.primary_phys_addr,
+        0u);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmRender(
+    _In_ CONST HANDLE hContext,
+    _Inout_ DXGKARG_RENDER *pRender
+    )
+{
+    PGCL_WDDM_CONTEXT ctx = (PGCL_WDDM_CONTEXT)hContext;
+    PGCL_WDDM_ADAPTER adapter;
+    LONG fence;
+
+    if (ctx == NULL || ctx->Device == NULL || ctx->Device->Adapter == NULL || pRender == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    adapter = ctx->Device->Adapter;
+    fence = InterlockedIncrement(&adapter->LastSubmittedFence);
+    InterlockedExchange(&adapter->CompletedFence, fence);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmControlInterrupt(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGK_INTERRUPT_TYPE InterruptType,
+    _In_ BOOLEAN EnableInterrupt
+    )
+{
+    PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)hAdapter;
+    if (adapter == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (InterruptType == DXGK_INTERRUPT_CRTC_VSYNC) {
+        adapter->VsyncState.vsync_enabled = EnableInterrupt ? 1u : 0u;
+    }
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS
@@ -765,21 +1098,36 @@ GclWddmEscape(
 {
     PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)hAdapter;
     PGCL_WDDM_ESCAPE_PACKET pkt;
+    struct gcl_rs_wddm_escape_route route;
+    uint32_t rc;
 
     if (adapter == NULL || pEscape == NULL || pEscape->pPrivateDriverData == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (pEscape->PrivateDriverDataSize < sizeof(GCL_WDDM_ESCAPE_PACKET)) {
+    if (pEscape->PrivateDriverDataSize < (sizeof(ULONG) * 4u)) {
         return STATUS_BUFFER_TOO_SMALL;
     }
 
     pkt = (PGCL_WDDM_ESCAPE_PACKET)pEscape->pPrivateDriverData;
-    if (pkt->Magic != GCL_WDDM_ESCAPE_MAGIC) {
+    rc = gcl_rs_wddm_escape_classify(
+        pkt->Magic,
+        pkt->Opcode,
+        pEscape->PrivateDriverDataSize,
+        pEscape->PrivateDriverDataSize,
+        &route);
+    if (rc != GCL_RS_VIDPN_OK) {
+        pkt->Status = rc;
+        if (rc == GCL_RS_VIDPN_ERR_BUFFER_TOO_SMALL) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        if (rc == GCL_RS_VIDPN_ERR_UNSUPPORTED) {
+            return STATUS_NOT_SUPPORTED;
+        }
         return STATUS_INVALID_PARAMETER;
     }
 
-    switch (pkt->Opcode) {
-    case GCL_WDDM_ESC_QUERY_INFO:
+    switch (route.opcode) {
+    case GCL_RS_WDDM_ESC_QUERY_INFO:
         RtlZeroMemory(&pkt->Data.AdapterInfo, sizeof(pkt->Data.AdapterInfo));
         pkt->Data.AdapterInfo.Magic = GCL_WDDM_ESCAPE_MAGIC;
         pkt->Data.AdapterInfo.WddmVersion = adapter->Caps.wddm_version;
@@ -794,9 +1142,35 @@ GclWddmEscape(
         pkt->Status = GCL_RS_WDDM_OK;
         return STATUS_SUCCESS;
 
-    case GCL_WDDM_ESC_QUERY_NODE:
+    case GCL_RS_WDDM_ESC_QUERY_NODE:
         pkt->Status = gcl_rs_wddm_node_meta(pkt->Arg0, &pkt->Data.NodeMeta);
         return (pkt->Status == GCL_RS_WDDM_OK) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+
+    case GCL_RS_WDDM_ESC_COMPUTE_SUBMIT: {
+        struct gcl_rs_wddm_node_meta meta;
+        LONG fence;
+        if (gcl_rs_wddm_node_meta(pkt->Data.Compute.NodeOrdinal, &meta) != GCL_RS_WDDM_OK) {
+            pkt->Status = GCL_RS_WDDM_ERR_RANGE;
+            return STATUS_INVALID_PARAMETER;
+        }
+        fence = InterlockedIncrement(&adapter->LastSubmittedFence);
+        InterlockedExchange(&adapter->CompletedFence, fence);
+        pkt->Data.Compute.FenceValue = (ULONGLONG)(ULONG)fence;
+        pkt->Status = GCL_RS_WDDM_OK;
+        return STATUS_SUCCESS;
+    }
+
+    case GCL_RS_WDDM_ESC_SYNC_FENCE:
+        pkt->Data.Sync.SubmittedFence = (ULONGLONG)(ULONG)adapter->LastSubmittedFence;
+        pkt->Data.Sync.CompletedFence = (ULONGLONG)(ULONG)adapter->CompletedFence;
+        pkt->Data.Sync.VsyncSequence = adapter->VsyncState.vsync_sequence;
+        pkt->Status = GCL_RS_WDDM_OK;
+        return STATUS_SUCCESS;
+
+    case GCL_RS_WDDM_ESC_QUERY_VIDPN:
+        pkt->Data.VidpnState = adapter->VsyncState;
+        pkt->Status = GCL_RS_WDDM_OK;
+        return STATUS_SUCCESS;
 
     default:
         pkt->Status = GCL_RS_WDDM_ERR_UNSUPPORTED;
@@ -840,10 +1214,20 @@ DriverEntry(
     initData.DxgkDdiQueryDeviceDescriptor = GclWddmQueryDeviceDescriptor;
     initData.DxgkDdiSetPowerState         = GclWddmSetPowerState;
     initData.DxgkDdiNotifyAcpiEvent       = GclWddmNotifyAcpiEvent;
-    initData.DxgkDdiDpcRoutine            = GclWddmDpcRoutine;
-    initData.DxgkDdiInterruptRoutine      = GclWddmInterruptRoutine;
-    initData.DxgkDdiUnload                = GclWddmUnload;
-    initData.DxgkDdiEscape                = GclWddmEscape;
+    initData.DxgkDdiDpcRoutine                   = GclWddmDpcRoutine;
+    initData.DxgkDdiInterruptRoutine             = GclWddmInterruptRoutine;
+    initData.DxgkDdiUnload                       = GclWddmUnload;
+    initData.DxgkDdiEscape                       = GclWddmEscape;
+    initData.DxgkDdiIsSupportedVidPn             = GclWddmIsSupportedVidPn;
+    initData.DxgkDdiRecommendFunctionalVidPn     = GclWddmRecommendFunctionalVidPn;
+    initData.DxgkDdiEnumVidPnCofuncModality      = GclWddmEnumVidPnCofuncModality;
+    initData.DxgkDdiSetVidPnSourceAddress        = GclWddmSetVidPnSourceAddress;
+    initData.DxgkDdiSetVidPnSourceVisibility     = GclWddmSetVidPnSourceVisibility;
+    initData.DxgkDdiCommitVidPn                  = GclWddmCommitVidPn;
+    initData.DxgkDdiUpdateActiveVidPnPresentPath = GclWddmUpdateActiveVidPnPresentPath;
+    initData.DxgkDdiPresent                      = GclWddmPresent;
+    initData.DxgkDdiRender                       = GclWddmRender;
+    initData.DxgkDdiControlInterrupt             = GclWddmControlInterrupt;
 
     return DxgkInitialize(DriverObject, RegistryPath, &initData);
 }

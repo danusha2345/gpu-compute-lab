@@ -1,0 +1,195 @@
+//! Vulkan ICD v5 procedure name dispatch table.
+
+use core::ffi::c_void;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum VkProcId {
+    // Global commands (resolvable with instance == NULL)
+    GetInstanceProcAddr = 0,
+    EnumerateInstanceVersion = 1,
+    EnumerateInstanceExtensionProperties = 2,
+    EnumerateInstanceLayerProperties = 3,
+    CreateInstance = 4,
+
+    // Instance commands
+    DestroyInstance = 5,
+    EnumeratePhysicalDevices = 6,
+
+    // Physical device commands
+    GetPhysicalDeviceProperties = 7,
+    GetPhysicalDeviceProperties2 = 8,
+    GetPhysicalDeviceFeatures = 9,
+    GetPhysicalDeviceFeatures2 = 10,
+    GetPhysicalDeviceMemoryProperties = 11,
+    GetPhysicalDeviceMemoryProperties2 = 12,
+    GetPhysicalDeviceQueueFamilyProperties = 13,
+    GetPhysicalDeviceQueueFamilyProperties2 = 14,
+    EnumerateDeviceExtensionProperties = 15,
+    CreateDevice = 16,
+
+    // Device / Queue / Memory / Resource / Pipeline / Command / Sync commands
+    GetDeviceProcAddr = 17,
+    DestroyDevice = 18,
+    GetDeviceQueue = 19,
+    AllocateMemory = 20,
+    FreeMemory = 21,
+    MapMemory = 22,
+    UnmapMemory = 23,
+    CreateBuffer = 24,
+    DestroyBuffer = 25,
+    GetBufferMemoryRequirements = 26,
+    BindBufferMemory = 27,
+    CreateImage = 28,
+    DestroyImage = 29,
+    GetImageMemoryRequirements = 30,
+    BindImageMemory = 31,
+    CreateShaderModule = 32,
+    DestroyShaderModule = 33,
+    CreatePipelineLayout = 34,
+    DestroyPipelineLayout = 35,
+    CreateComputePipelines = 36,
+    DestroyPipeline = 37,
+    CreateCommandPool = 38,
+    DestroyCommandPool = 39,
+    AllocateCommandBuffers = 40,
+    FreeCommandBuffers = 41,
+    BeginCommandBuffer = 42,
+    EndCommandBuffer = 43,
+    CmdBindPipeline = 44,
+    CmdDispatch = 45,
+    CmdCopyBuffer = 46,
+    CreateFence = 47,
+    DestroyFence = 48,
+    GetFenceStatus = 49,
+    WaitForFences = 50,
+    ResetFences = 51,
+    CreateSemaphore = 52,
+    DestroySemaphore = 53,
+    QueueSubmit = 54,
+    QueueWaitIdle = 55,
+    DeviceWaitIdle = 56,
+}
+
+pub const VK_PROC_COUNT: usize = 57;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ProcScope {
+    Global,
+    Instance,
+    PhysicalDevice,
+    Device,
+}
+
+pub struct ProcEntry {
+    pub name: &'static [u8],
+    pub id: VkProcId,
+    pub scope: ProcScope,
+}
+
+pub const ALL_PROCS: [ProcEntry; VK_PROC_COUNT] = [
+    ProcEntry { name: b"vkGetInstanceProcAddr", id: VkProcId::GetInstanceProcAddr, scope: ProcScope::Global },
+    ProcEntry { name: b"vkEnumerateInstanceVersion", id: VkProcId::EnumerateInstanceVersion, scope: ProcScope::Global },
+    ProcEntry { name: b"vkEnumerateInstanceExtensionProperties", id: VkProcId::EnumerateInstanceExtensionProperties, scope: ProcScope::Global },
+    ProcEntry { name: b"vkEnumerateInstanceLayerProperties", id: VkProcId::EnumerateInstanceLayerProperties, scope: ProcScope::Global },
+    ProcEntry { name: b"vkCreateInstance", id: VkProcId::CreateInstance, scope: ProcScope::Global },
+
+    ProcEntry { name: b"vkDestroyInstance", id: VkProcId::DestroyInstance, scope: ProcScope::Instance },
+    ProcEntry { name: b"vkEnumeratePhysicalDevices", id: VkProcId::EnumeratePhysicalDevices, scope: ProcScope::Instance },
+
+    ProcEntry { name: b"vkGetPhysicalDeviceProperties", id: VkProcId::GetPhysicalDeviceProperties, scope: ProcScope::PhysicalDevice },
+    ProcEntry { name: b"vkGetPhysicalDeviceProperties2", id: VkProcId::GetPhysicalDeviceProperties2, scope: ProcScope::PhysicalDevice },
+    ProcEntry { name: b"vkGetPhysicalDeviceFeatures", id: VkProcId::GetPhysicalDeviceFeatures, scope: ProcScope::PhysicalDevice },
+    ProcEntry { name: b"vkGetPhysicalDeviceFeatures2", id: VkProcId::GetPhysicalDeviceFeatures2, scope: ProcScope::PhysicalDevice },
+    ProcEntry { name: b"vkGetPhysicalDeviceMemoryProperties", id: VkProcId::GetPhysicalDeviceMemoryProperties, scope: ProcScope::PhysicalDevice },
+    ProcEntry { name: b"vkGetPhysicalDeviceMemoryProperties2", id: VkProcId::GetPhysicalDeviceMemoryProperties2, scope: ProcScope::PhysicalDevice },
+    ProcEntry { name: b"vkGetPhysicalDeviceQueueFamilyProperties", id: VkProcId::GetPhysicalDeviceQueueFamilyProperties, scope: ProcScope::PhysicalDevice },
+    ProcEntry { name: b"vkGetPhysicalDeviceQueueFamilyProperties2", id: VkProcId::GetPhysicalDeviceQueueFamilyProperties2, scope: ProcScope::PhysicalDevice },
+    ProcEntry { name: b"vkEnumerateDeviceExtensionProperties", id: VkProcId::EnumerateDeviceExtensionProperties, scope: ProcScope::PhysicalDevice },
+    ProcEntry { name: b"vkCreateDevice", id: VkProcId::CreateDevice, scope: ProcScope::PhysicalDevice },
+
+    ProcEntry { name: b"vkGetDeviceProcAddr", id: VkProcId::GetDeviceProcAddr, scope: ProcScope::Device },
+    ProcEntry { name: b"vkDestroyDevice", id: VkProcId::DestroyDevice, scope: ProcScope::Device },
+    ProcEntry { name: b"vkGetDeviceQueue", id: VkProcId::GetDeviceQueue, scope: ProcScope::Device },
+    ProcEntry { name: b"vkAllocateMemory", id: VkProcId::AllocateMemory, scope: ProcScope::Device },
+    ProcEntry { name: b"vkFreeMemory", id: VkProcId::FreeMemory, scope: ProcScope::Device },
+    ProcEntry { name: b"vkMapMemory", id: VkProcId::MapMemory, scope: ProcScope::Device },
+    ProcEntry { name: b"vkUnmapMemory", id: VkProcId::UnmapMemory, scope: ProcScope::Device },
+    ProcEntry { name: b"vkCreateBuffer", id: VkProcId::CreateBuffer, scope: ProcScope::Device },
+    ProcEntry { name: b"vkDestroyBuffer", id: VkProcId::DestroyBuffer, scope: ProcScope::Device },
+    ProcEntry { name: b"vkGetBufferMemoryRequirements", id: VkProcId::GetBufferMemoryRequirements, scope: ProcScope::Device },
+    ProcEntry { name: b"vkBindBufferMemory", id: VkProcId::BindBufferMemory, scope: ProcScope::Device },
+    ProcEntry { name: b"vkCreateImage", id: VkProcId::CreateImage, scope: ProcScope::Device },
+    ProcEntry { name: b"vkDestroyImage", id: VkProcId::DestroyImage, scope: ProcScope::Device },
+    ProcEntry { name: b"vkGetImageMemoryRequirements", id: VkProcId::GetImageMemoryRequirements, scope: ProcScope::Device },
+    ProcEntry { name: b"vkBindImageMemory", id: VkProcId::BindImageMemory, scope: ProcScope::Device },
+    ProcEntry { name: b"vkCreateShaderModule", id: VkProcId::CreateShaderModule, scope: ProcScope::Device },
+    ProcEntry { name: b"vkDestroyShaderModule", id: VkProcId::DestroyShaderModule, scope: ProcScope::Device },
+    ProcEntry { name: b"vkCreatePipelineLayout", id: VkProcId::CreatePipelineLayout, scope: ProcScope::Device },
+    ProcEntry { name: b"vkDestroyPipelineLayout", id: VkProcId::DestroyPipelineLayout, scope: ProcScope::Device },
+    ProcEntry { name: b"vkCreateComputePipelines", id: VkProcId::CreateComputePipelines, scope: ProcScope::Device },
+    ProcEntry { name: b"vkDestroyPipeline", id: VkProcId::DestroyPipeline, scope: ProcScope::Device },
+    ProcEntry { name: b"vkCreateCommandPool", id: VkProcId::CreateCommandPool, scope: ProcScope::Device },
+    ProcEntry { name: b"vkDestroyCommandPool", id: VkProcId::DestroyCommandPool, scope: ProcScope::Device },
+    ProcEntry { name: b"vkAllocateCommandBuffers", id: VkProcId::AllocateCommandBuffers, scope: ProcScope::Device },
+    ProcEntry { name: b"vkFreeCommandBuffers", id: VkProcId::FreeCommandBuffers, scope: ProcScope::Device },
+    ProcEntry { name: b"vkBeginCommandBuffer", id: VkProcId::BeginCommandBuffer, scope: ProcScope::Device },
+    ProcEntry { name: b"vkEndCommandBuffer", id: VkProcId::EndCommandBuffer, scope: ProcScope::Device },
+    ProcEntry { name: b"vkCmdBindPipeline", id: VkProcId::CmdBindPipeline, scope: ProcScope::Device },
+    ProcEntry { name: b"vkCmdDispatch", id: VkProcId::CmdDispatch, scope: ProcScope::Device },
+    ProcEntry { name: b"vkCmdCopyBuffer", id: VkProcId::CmdCopyBuffer, scope: ProcScope::Device },
+    ProcEntry { name: b"vkCreateFence", id: VkProcId::CreateFence, scope: ProcScope::Device },
+    ProcEntry { name: b"vkDestroyFence", id: VkProcId::DestroyFence, scope: ProcScope::Device },
+    ProcEntry { name: b"vkGetFenceStatus", id: VkProcId::GetFenceStatus, scope: ProcScope::Device },
+    ProcEntry { name: b"vkWaitForFences", id: VkProcId::WaitForFences, scope: ProcScope::Device },
+    ProcEntry { name: b"vkResetFences", id: VkProcId::ResetFences, scope: ProcScope::Device },
+    ProcEntry { name: b"vkCreateSemaphore", id: VkProcId::CreateSemaphore, scope: ProcScope::Device },
+    ProcEntry { name: b"vkDestroySemaphore", id: VkProcId::DestroySemaphore, scope: ProcScope::Device },
+    ProcEntry { name: b"vkQueueSubmit", id: VkProcId::QueueSubmit, scope: ProcScope::Device },
+    ProcEntry { name: b"vkQueueWaitIdle", id: VkProcId::QueueWaitIdle, scope: ProcScope::Device },
+    ProcEntry { name: b"vkDeviceWaitIdle", id: VkProcId::DeviceWaitIdle, scope: ProcScope::Device },
+];
+
+pub fn lookup_instance_proc(has_instance: bool, name: &[u8]) -> Option<VkProcId> {
+    for entry in &ALL_PROCS {
+        if entry.name == name {
+            if !has_instance && entry.scope != ProcScope::Global {
+                return None;
+            }
+            return Some(entry.id);
+        }
+    }
+    None
+}
+
+pub fn lookup_physical_device_proc(name: &[u8]) -> Option<VkProcId> {
+    for entry in &ALL_PROCS {
+        if entry.name == name && entry.scope == ProcScope::PhysicalDevice {
+            return Some(entry.id);
+        }
+    }
+    None
+}
+
+pub fn lookup_device_proc(name: &[u8]) -> Option<VkProcId> {
+    for entry in &ALL_PROCS {
+        if entry.name == name && entry.scope == ProcScope::Device {
+            return Some(entry.id);
+        }
+    }
+    None
+}
+
+pub fn resolve_from_table(id: Option<VkProcId>, table: &[*const c_void]) -> *const c_void {
+    match id {
+        Some(proc_id) => {
+            let idx = proc_id as usize;
+            if idx < table.len() {
+                table[idx]
+            } else {
+                core::ptr::null()
+            }
+        }
+        None => core::ptr::null(),
+    }
+}

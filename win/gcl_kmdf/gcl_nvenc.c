@@ -48,6 +48,56 @@ typedef struct {
     int32_t emit_sps_pps;
 } gcl_enc_frame_step_t;
 
+typedef struct {
+    uint32_t multi_pass;
+    uint32_t rc_mode;
+    uint32_t avg_bitrate;
+    uint32_t max_bitrate;
+    uint32_t vbv_buffer_size;
+    uint32_t vbv_initial_delay;
+    uint32_t gop_length;
+    int32_t frame_interval_p;
+    uint16_t lookahead_depth;
+    uint8_t enable_lookahead;
+    uint8_t adaptive_bframes;
+    uint8_t enable_spatial_aq;
+    uint8_t aq_strength;
+    uint8_t enable_temporal_aq;
+    uint8_t enable_weighted_pred;
+    uint8_t enable_non_ref_p;
+    uint8_t strict_gop;
+    int8_t min_qp;
+    int8_t max_qp;
+} gcl_enc_2pass_cfg_t;
+
+typedef struct {
+    uint32_t multi_pass;
+    uint32_t rc_mode;
+    uint32_t avg_bitrate;
+    uint32_t max_bitrate;
+    uint32_t fps_num;
+    uint32_t fps_den;
+    uint64_t vbv_buffer_size;
+    uint64_t vbv_fullness_bits;
+    uint64_t target_frame_bits;
+    uint64_t total_encoded_bits;
+    uint64_t frames_encoded;
+    uint32_t avg_complexity_q8;
+    int32_t base_qp;
+    int32_t cur_qp;
+    int32_t min_qp;
+    int32_t max_qp;
+    int32_t max_qp_delta;
+    uint8_t aq_strength;
+    uint8_t enable_temporal_aq;
+    uint8_t enable_weighted_pred;
+    uint8_t _pad;
+} gcl_enc_2pass_rc_t;
+
+extern int32_t gcl_enc_parse_2pass_config_rs(const uint8_t *cfg_bytes, size_t cfg_len, int32_t enable_weighted_pred, gcl_enc_2pass_cfg_t *out);
+extern int32_t gcl_enc_2pass_init_rs(const gcl_enc_2pass_cfg_t *cfg, int32_t width, int32_t height, uint32_t fps_num, uint32_t fps_den, gcl_enc_2pass_rc_t *out_state);
+extern int32_t gcl_enc_2pass_commit_frame_rs(gcl_enc_2pass_rc_t *state, uint64_t actual_bits, uint32_t complexity_q8, int32_t is_intra);
+
 extern int32_t gcl_enc_skip_sad_y_rs(int32_t qp, uint32_t rc_mode);
 extern int32_t gcl_enc_validate_init_dims_rs(uint32_t width, uint32_t height, int32_t codec);
 extern int32_t gcl_enc_parse_config_rs(const uint8_t *cfg, size_t cfg_len, uint32_t fps_num, uint32_t fps_den, int32_t width, int32_t height, gcl_enc_cfg_out_t *state);
@@ -185,6 +235,9 @@ typedef struct {
     uint32_t fps_num, fps_den;
     int idr_id;
     int initialized;
+    int has_2pass;
+    gcl_enc_2pass_cfg_t cfg_2pass;
+    gcl_enc_2pass_rc_t rc_2pass;
     char last_err[128];
 
     /* Reusable GPU buffers */
@@ -452,7 +505,7 @@ static int NVENCAPI gcl_nvEncGetEncodePresetConfigEx(void *encoder, GCL_GUID gui
     enc_fill_preset_config(cfg,codec);
     return NV_ENC_SUCCESS;
 }
-static void enc_apply_config(gcl_enc_t *e, const uint8_t *cfg) {
+static void enc_apply_config(gcl_enc_t *e, const uint8_t *cfg, int enable_weighted_pred) {
     gcl_enc_cfg_out_t st;
     if (!e || !cfg) return;
     st.gop_len = e->gop_len;
@@ -468,6 +521,11 @@ static void enc_apply_config(gcl_enc_t *e, const uint8_t *cfg) {
         e->qp_intra = st.qp_intra;
         e->qp_inter_p = st.qp_inter_p;
         e->qp = st.qp;
+    }
+    e->has_2pass = 0;
+    if (gcl_enc_parse_2pass_config_rs(cfg, 0x90, enable_weighted_pred, &e->cfg_2pass) &&
+        gcl_enc_2pass_init_rs(&e->cfg_2pass, e->width, e->height, e->fps_num, e->fps_den, &e->rc_2pass)) {
+        e->has_2pass = 1;
     }
 }
 
@@ -496,8 +554,10 @@ static int NVENCAPI gcl_nvEncInitializeEncoder(void *encoder, void *initParams) 
     e->frame_in_gop = 0;
     e->frame_num = 0;
     e->has_ref = 0;
+    uint32_t initFlags = *(uint32_t *)(p + 0x44);
+    int weighted_pred = (initFlags & 0x10U) ? 1 : 0;
     const uint8_t *encCfg = *(const uint8_t **)(p + 0x58);
-    if (encCfg) enc_apply_config(e, encCfg);
+    if (encCfg) enc_apply_config(e, encCfg, weighted_pred);
 
     const char *opt = getenv("GCL6_OPEN_LOOP");
     int closed = !codec && e->gop_len > 1 && e->fn_me && e->fn_recon && !(opt && !strcmp(opt,"1"));
@@ -917,8 +977,13 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
     bs->duration = inDur;
     bs->avg_qp = (uint32_t)e->qp;
     bs->pic_type = e->cur_is_p ? 0x0U /* NV_ENC_PIC_TYPE_P */ : 0x3U /* NV_ENC_PIC_TYPE_IDR */;
-    /* Frame-level CBR/VBR QP feedback controller */
-    e->qp = gcl_enc_adjust_frame_qp_rs(e->qp, e->rc_mode, e->avg_bitrate, e->fps_num, e->fps_den, pos);
+    /* Frame-level CBR/VBR QP feedback controller (Two-Pass VBV when enabled) */
+    if (e->has_2pass && e->cfg_2pass.multi_pass != 0 && (e->rc_mode == 1U || e->rc_mode == 2U)) {
+        int next_qp = gcl_enc_2pass_commit_frame_rs(&e->rc_2pass, (uint64_t)pos * 8ULL, 256U, !e->cur_is_p);
+        if (next_qp >= 0) e->qp = next_qp;
+    } else {
+        e->qp = gcl_enc_adjust_frame_qp_rs(e->qp, e->rc_mode, e->avg_bitrate, e->fps_num, e->fps_den, pos);
+    }
     if (!e->cur_is_p) e->idr_id++;
     e->frame_in_gop++;
     if (compEv) SetEvent(compEv);
@@ -991,8 +1056,10 @@ static int NVENCAPI gcl_nvEncReconfigureEncoder(void *encoder, void *reconfigPar
     uint32_t fd = *(uint32_t *)(ip + 0x38);
     if (fn) e->fps_num = fn;
     if (fd) e->fps_den = fd;
+    uint32_t initFlags = *(uint32_t *)(ip + 0x44);
+    int weighted_pred = (initFlags & 0x10U) ? 1 : 0;
     const uint8_t *encCfg = *(const uint8_t **)(ip + 0x58);
-    if (encCfg) enc_apply_config(e, encCfg);
+    if (encCfg) enc_apply_config(e, encCfg, weighted_pred);
     return NV_ENC_SUCCESS;
 }
 

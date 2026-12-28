@@ -1,5 +1,17 @@
+#ifdef _WIN32
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
+typedef HMODULE gcl_lib_t;
+#define GCL_LIB_OPEN(p)    LoadLibraryA(p)
+#define GCL_LIB_SYM(m, n)  ((void *)(uintptr_t)GetProcAddress((m), (n)))
+#define GCL_LIB_CLOSE(m)   FreeLibrary(m)
+#else
+#include <dlfcn.h>
+typedef void *gcl_lib_t;
+#define GCL_LIB_OPEN(p)    dlopen((p), RTLD_NOW)
+#define GCL_LIB_SYM(m, n)  dlsym((m), (n))
+#define GCL_LIB_CLOSE(m)   dlclose(m)
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -59,28 +71,40 @@ typedef hipError_t (*pfn_hipMemcpyPeer)(void *dst, int32_t dstDeviceId, const vo
     } while (0)
 
 #define LOAD_SYM(dll, fn)                                                        \
-    pfn_##fn fn = (pfn_##fn)GetProcAddress((dll), #fn);                          \
+    pfn_##fn fn = (pfn_##fn)(uintptr_t)GCL_LIB_SYM((dll), #fn);                  \
     if (!(fn)) {                                                                 \
         fprintf(stderr, "FAIL: missing export %s\n", #fn);                       \
         return 1;                                                                \
     }
 
-static HMODULE load_amd_dll(const char *explicitPath) {
+static gcl_lib_t load_amd_lib(const char *explicitPath) {
     if (explicitPath && explicitPath[0] != '\0') {
-        HMODULE h = LoadLibraryA(explicitPath);
-        if (h) return h;
+        gcl_lib_t h = GCL_LIB_OPEN(explicitPath);
+        if (h) {
+            printf("Loaded HIP runtime: %s\n", explicitPath);
+            return h;
+        }
     }
     const char *candidates[] = {
-        "..\\gcl_amd_rs\\target\\release\\gcl_amd_rs.dll",
-        "..\\gcl_amd_rs\\target\\debug\\gcl_amd_rs.dll",
+#ifdef _WIN32
         "..\\..\\target\\release\\gcl_amd_rs.dll",
         "..\\..\\target\\debug\\gcl_amd_rs.dll",
+        "..\\gcl_amd_rs\\target\\release\\gcl_amd_rs.dll",
+        "..\\gcl_amd_rs\\target\\debug\\gcl_amd_rs.dll",
         "gcl_amd_rs.dll",
+#else
+        "../../target/release/libgcl_amd_rs.so",
+        "../../target/debug/libgcl_amd_rs.so",
+        "../gcl_amd_rs/target/release/libgcl_amd_rs.so",
+        "../gcl_amd_rs/target/debug/libgcl_amd_rs.so",
+        "./libgcl_amd_rs.so",
+        "libgcl_amd_rs.so",
+#endif
     };
     for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
-        HMODULE h = LoadLibraryA(candidates[i]);
+        gcl_lib_t h = GCL_LIB_OPEN(candidates[i]);
         if (h) {
-            printf("Loaded HIP runtime DLL: %s\n", candidates[i]);
+            printf("Loaded HIP runtime: %s\n", candidates[i]);
             return h;
         }
     }
@@ -89,9 +113,13 @@ static HMODULE load_amd_dll(const char *explicitPath) {
 
 int main(int argc, char **argv) {
     const char *dllPath = (argc > 1) ? argv[1] : NULL;
-    HMODULE dll = load_amd_dll(dllPath);
+    gcl_lib_t dll = load_amd_lib(dllPath);
     if (!dll) {
+#ifdef _WIN32
         fprintf(stderr, "FAIL: LoadLibraryA(gcl_amd_rs.dll) failed (err=%lu)\n", GetLastError());
+#else
+        fprintf(stderr, "FAIL: dlopen(libgcl_amd_rs.so) failed: %s\n", dlerror());
+#endif
         return 1;
     }
 
@@ -250,7 +278,7 @@ int main(int argc, char **argv) {
     CHECK_HIP(hipFree(dMi300x));
     CHECK_HIP(hipHostFree(hIn));
     CHECK_HIP(hipHostFree(hOut));
-    FreeLibrary(dll);
+    GCL_LIB_CLOSE(dll);
 
     printf("TEST_HIP_LOADER_PASS\n");
     return 0;

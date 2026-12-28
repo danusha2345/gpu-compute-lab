@@ -29,8 +29,9 @@ use crate::graph_dag::{
     validate_dag_desc, validate_dag_raw,
 };
 use crate::graph_store::{
-    GclAuxClonePlan, GclAuxReleasePlan, GclSlotAllocPlan, plan_alloc_slot, plan_aux_release,
-    plan_clone_aux_flags,
+    GclAuxClonePlan, GclAuxReleasePlan, GclCaptureModePlan, GclGraphExecUpdateInput,
+    GclGraphExecUpdatePlan, GclSlotAllocPlan, plan_alloc_slot, plan_aux_release,
+    plan_clone_aux_flags, plan_graph_exec_update, validate_capture_mode,
 };
 
 #[inline]
@@ -3654,6 +3655,144 @@ pub extern "C" fn gcl_cuda_rs_graph_clone_aux_flags(
     1
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_graph_exec_update_plan(
+    inp: *const GclGraphExecUpdateInput,
+    out: *mut GclGraphExecUpdatePlan,
+) -> i32 {
+    if inp.is_null() || !inp.is_aligned() || out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    let i = unsafe { &*inp };
+    if i.old_node_count != i.new_node_count || i.old_edge_count != i.new_edge_count {
+        let plan = plan_graph_exec_update(
+            i.old_node_count,
+            i.new_node_count,
+            i.old_edge_count,
+            i.new_edge_count,
+            &[],
+            &[],
+            &[],
+            &[],
+            i.aux_stride as usize,
+            i.aux_kind_off as usize,
+            i.aux_orig_kind_off as usize,
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        unsafe { *out = plan };
+        return 1;
+    }
+    if i.old_node_count > crate::graph_store::GCL_MAX_GRAPH_NODES
+        || i.old_edge_count > crate::graph_store::GCL_MAX_GRAPH_EDGES
+    {
+        let plan = plan_graph_exec_update(
+            i.old_node_count,
+            i.new_node_count,
+            i.old_edge_count,
+            i.new_edge_count,
+            &[],
+            &[],
+            &[],
+            &[],
+            i.aux_stride as usize,
+            i.aux_kind_off as usize,
+            i.aux_orig_kind_off as usize,
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        unsafe { *out = plan };
+        return 1;
+    }
+    let ec = i.old_edge_count as usize;
+    let nc = i.old_node_count as usize;
+    let Some(old_edges) = (unsafe { slice_from_raw(i.old_edges, ec) }) else {
+        return 0;
+    };
+    let Some(new_edges) = (unsafe { slice_from_raw(i.new_edges, ec) }) else {
+        return 0;
+    };
+    let (old_aux, new_aux, old_stream, new_stream, old_xdep, new_xdep) = if nc == 0 {
+        (&[][..], &[][..], &[][..], &[][..], &[][..], &[][..])
+    } else {
+        let stride = i.aux_stride as usize;
+        let Some(aux_bytes) = nc.checked_mul(stride) else {
+            return 0;
+        };
+        if stride == 0 || (i.aux_kind_off as usize) >= stride || (i.aux_orig_kind_off as usize) >= stride {
+            return 0;
+        }
+        let Some(oa) = (unsafe { slice_from_raw(i.old_aux, aux_bytes) }) else {
+            return 0;
+        };
+        let Some(na) = (unsafe { slice_from_raw(i.new_aux, aux_bytes) }) else {
+            return 0;
+        };
+        let Some(os) = (unsafe { slice_from_raw(i.old_node_stream, nc) }) else {
+            return 0;
+        };
+        let Some(ns) = (unsafe { slice_from_raw(i.new_node_stream, nc) }) else {
+            return 0;
+        };
+        let Some(ox) = (unsafe { slice_from_raw(i.old_node_max_xdep, nc) }) else {
+            return 0;
+        };
+        let Some(nx) = (unsafe { slice_from_raw(i.new_node_max_xdep, nc) }) else {
+            return 0;
+        };
+        (oa, na, os, ns, ox, nx)
+    };
+    let plan = plan_graph_exec_update(
+        i.old_node_count,
+        i.new_node_count,
+        i.old_edge_count,
+        i.new_edge_count,
+        old_edges,
+        new_edges,
+        old_aux,
+        new_aux,
+        i.aux_stride as usize,
+        i.aux_kind_off as usize,
+        i.aux_orig_kind_off as usize,
+        old_stream,
+        new_stream,
+        old_xdep,
+        new_xdep,
+    );
+    unsafe { *out = plan };
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_graph_validate_capture_mode(
+    op: u32,
+    cur_state: u32,
+    mode: i32,
+    stream_matches_origin: i32,
+    stream_is_captured: i32,
+    has_graph_arg: i32,
+    out: *mut GclCaptureModePlan,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    unsafe {
+        *out = validate_capture_mode(
+            op,
+            cur_state,
+            mode,
+            stream_matches_origin != 0,
+            stream_is_captured != 0,
+            has_graph_arg != 0,
+        );
+    }
+    1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3908,5 +4047,52 @@ mod tests {
         assert_eq!(gcl_cuda_rs_graph_clone_aux_flags(14, 1, 0x2000, 0x3000, 0, 32, 16, &mut clone_plan), 1);
         assert_eq!(clone_plan.action, crate::graph_store::GCL_AUX_CLONE_DEEP_COPY_SRC);
         assert_eq!(clone_plan.copy_bytes, 512);
+
+        // Graph exec update & capture mode FFI null guards & roundtrip
+        let mut up_plan = GclGraphExecUpdatePlan::default();
+        assert_eq!(gcl_cuda_rs_graph_exec_update_plan(ptr::null(), &mut up_plan), 0);
+        assert_eq!(gcl_cuda_rs_graph_validate_capture_mode(0, 0, 0, 1, 0, 1, ptr::null_mut()), 0);
+
+        let edges = [0x0000_0001u32];
+        let old_aux = [0u8, 0, 0, 0, 0, 0, 0, 0];
+        let new_aux = [0u8, 0, 0, 0, 3, 0, 0, 0];
+        let streams = [0u8, 0u8];
+        let xdeps = [-1i32, -1i32];
+        let uin_ok = GclGraphExecUpdateInput {
+            old_node_count: 2,
+            new_node_count: 2,
+            old_edge_count: 1,
+            new_edge_count: 1,
+            aux_stride: 4,
+            aux_kind_off: 0,
+            aux_orig_kind_off: 3,
+            _pad: 0,
+            old_edges: edges.as_ptr(),
+            new_edges: edges.as_ptr(),
+            old_aux: old_aux.as_ptr(),
+            new_aux: old_aux.as_ptr(),
+            old_node_stream: streams.as_ptr(),
+            new_node_stream: streams.as_ptr(),
+            old_node_max_xdep: xdeps.as_ptr(),
+            new_node_max_xdep: xdeps.as_ptr(),
+        };
+        assert_eq!(gcl_cuda_rs_graph_exec_update_plan(&uin_ok, ptr::null_mut()), 0);
+        assert_eq!(gcl_cuda_rs_graph_exec_update_plan(&uin_ok, &mut up_plan), 1);
+        assert_eq!(up_plan.update_result, crate::graph_store::GCL_GRAPH_UPDATE_SUCCESS);
+        assert_eq!(up_plan.fast_patch_eligible, 1);
+
+        let mut uin_kind = uin_ok;
+        uin_kind.new_aux = new_aux.as_ptr();
+        assert_eq!(gcl_cuda_rs_graph_exec_update_plan(&uin_kind, &mut up_plan), 1);
+        assert_eq!(up_plan.update_result, crate::graph_store::GCL_GRAPH_UPDATE_NODE_TYPE_CHANGED);
+        assert_eq!(up_plan.error_node_idx, 1);
+        assert_eq!(up_plan.needs_reinstantiate, 1);
+
+        let mut cap_plan = GclCaptureModePlan::default();
+        assert_eq!(gcl_cuda_rs_graph_validate_capture_mode(0, 0, 1, 1, 0, 1, &mut cap_plan), 1);
+        assert_eq!(cap_plan.cuda_rc, crate::graph_store::GCL_CUDA_SUCCESS);
+        assert_eq!(cap_plan.next_state, crate::graph_store::GCL_CAPTURE_STATUS_ACTIVE);
+        assert_eq!(gcl_cuda_rs_graph_validate_capture_mode(0, 0, 7, 1, 0, 1, &mut cap_plan), 1);
+        assert_eq!(cap_plan.cuda_rc, crate::graph_store::GCL_CUDA_ERROR_INVALID_VALUE);
     }
 }

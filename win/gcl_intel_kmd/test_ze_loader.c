@@ -1,5 +1,20 @@
+#ifdef _WIN32
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
+typedef HMODULE gcl_lib_t;
+#define GCL_LIB_OPEN(p)       LoadLibraryA(p)
+#define GCL_LIB_SYM(m, n)     ((void *)(uintptr_t)GetProcAddress((m), (n)))
+#define GCL_LIB_CLOSE(m)      FreeLibrary(m)
+#define GCL_SET_ENV(k, v)     _putenv(k "=" v)
+#else
+#define _POSIX_C_SOURCE 200809L
+#include <dlfcn.h>
+typedef void *gcl_lib_t;
+#define GCL_LIB_OPEN(p)       dlopen((p), RTLD_NOW)
+#define GCL_LIB_SYM(m, n)     dlsym((m), (n))
+#define GCL_LIB_CLOSE(m)      dlclose(m)
+#define GCL_SET_ENV(k, v)     setenv((k), (v), 1)
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -153,15 +168,51 @@ typedef ze_result_t (*pfn_zeFenceDestroy)(ze_fence_handle_t hFence);
 } while (0)
 
 #define LOAD_FN(mod, name) \
-    pfn_##name name = (pfn_##name)(void *)GetProcAddress((mod), #name); \
+    pfn_##name name = (pfn_##name)(uintptr_t)GCL_LIB_SYM((mod), #name); \
     if (!(name)) { \
-        fprintf(stderr, "FAIL: GetProcAddress(%s) failed\n", #name); \
+        fprintf(stderr, "FAIL: missing export %s\n", #name); \
         return 1; \
     }
 
-int main(void)
+static gcl_lib_t load_intel_lib(const char *explicitPath)
 {
-    HMODULE dll;
+    if (explicitPath && explicitPath[0] != '\0') {
+        gcl_lib_t h = GCL_LIB_OPEN(explicitPath);
+        if (h) {
+            printf("Loaded Level Zero runtime: %s\n", explicitPath);
+            return h;
+        }
+    }
+    const char *candidates[] = {
+#ifdef _WIN32
+        "..\\..\\target\\release\\gcl_intel_rs.dll",
+        "..\\..\\target\\debug\\gcl_intel_rs.dll",
+        "..\\gcl_intel_rs\\target\\release\\gcl_intel_rs.dll",
+        "..\\gcl_intel_rs\\target\\debug\\gcl_intel_rs.dll",
+        "gcl_intel_rs.dll",
+#else
+        "../../target/release/libgcl_intel_rs.so",
+        "../../target/debug/libgcl_intel_rs.so",
+        "../gcl_intel_rs/target/release/libgcl_intel_rs.so",
+        "../gcl_intel_rs/target/debug/libgcl_intel_rs.so",
+        "./libgcl_intel_rs.so",
+        "libgcl_intel_rs.so",
+#endif
+    };
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
+        gcl_lib_t h = GCL_LIB_OPEN(candidates[i]);
+        if (h) {
+            printf("Loaded Level Zero runtime: %s\n", candidates[i]);
+            return h;
+        }
+    }
+    return NULL;
+}
+
+int main(int argc, char **argv)
+{
+    const char *libPath = (argc > 1) ? argv[1] : NULL;
+    gcl_lib_t dll;
     uint32_t drvCount = 0, devCount = 0, i;
     ze_driver_handle_t drv = NULL;
     ze_device_handle_t devs[32];
@@ -186,12 +237,16 @@ int main(void)
     const size_t bufBytes = nWords * sizeof(uint32_t);
     const uint32_t fillPat = 0xCAFEBABEu;
 
-    _putenv("GCL_INTEL_VIRTUAL_XE=1");
-    _putenv("GCL_INTEL_BACKEND=virtual");
+    GCL_SET_ENV("GCL_INTEL_VIRTUAL_XE", "1");
+    GCL_SET_ENV("GCL_INTEL_BACKEND", "virtual");
 
-    dll = LoadLibraryA("gcl_intel_rs.dll");
+    dll = load_intel_lib(libPath);
     if (!dll) {
+#ifdef _WIN32
         fprintf(stderr, "FAIL: LoadLibraryA(gcl_intel_rs.dll) failed (err=%lu)\n", GetLastError());
+#else
+        fprintf(stderr, "FAIL: dlopen(libgcl_intel_rs.so) failed: %s\n", dlerror());
+#endif
         return 1;
     }
 
@@ -370,8 +425,9 @@ int main(void)
     CHECK_ZE(zeMemFree(ctx, hostIn));
     CHECK_ZE(zeMemFree(ctx, hostOut));
     CHECK_ZE(zeContextDestroy(ctx));
-    FreeLibrary(dll);
+    GCL_LIB_CLOSE(dll);
 
     printf("PASS test_ze_loader (16 GPUs, D270 480GiB, B580, host bridge H2D/D2H, fill, P2P)\n");
+    printf("TEST_ZE_LOADER_PASS\n");
     return 0;
 }

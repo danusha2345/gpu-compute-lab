@@ -6,6 +6,37 @@
 
 /// Maximum number of nodes per CUDA graph in `gcl_nvcuda.c`.
 pub const GCL_MAX_GRAPH_NODES: u32 = 4096;
+/// Maximum number of edges per CUDA graph (`4 * GCL_MAX_GRAPH_NODES`).
+pub const GCL_MAX_GRAPH_EDGES: u32 = 4 * GCL_MAX_GRAPH_NODES;
+
+/// CUDA `CUgraphExecUpdateResult` values.
+pub const GCL_GRAPH_UPDATE_SUCCESS: u32 = 0;
+pub const GCL_GRAPH_UPDATE_ERROR: u32 = 1;
+pub const GCL_GRAPH_UPDATE_TOPOLOGY_CHANGED: u32 = 2;
+pub const GCL_GRAPH_UPDATE_NODE_TYPE_CHANGED: u32 = 3;
+
+/// CUDA error codes returned by graph exec-update and stream-capture validators.
+pub const GCL_CUDA_SUCCESS: i32 = 0;
+pub const GCL_CUDA_ERROR_INVALID_VALUE: i32 = 1;
+pub const GCL_CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED: i32 = 900;
+pub const GCL_CUDA_ERROR_STREAM_CAPTURE_INVALIDATED: i32 = 901;
+pub const GCL_CUDA_ERROR_STREAM_CAPTURE_UNMATCHED: i32 = 903;
+pub const GCL_CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE: i32 = 910;
+
+/// CUDA `CUstreamCaptureMode` values.
+pub const GCL_CAPTURE_MODE_GLOBAL: i32 = 0;
+pub const GCL_CAPTURE_MODE_THREAD_LOCAL: i32 = 1;
+pub const GCL_CAPTURE_MODE_RELAXED: i32 = 2;
+
+/// CUDA `CUstreamCaptureStatus` values.
+pub const GCL_CAPTURE_STATUS_NONE: u32 = 0;
+pub const GCL_CAPTURE_STATUS_ACTIVE: u32 = 1;
+pub const GCL_CAPTURE_STATUS_INVALIDATED: u32 = 2;
+
+/// Capture mode validator operations.
+pub const GCL_CAPTURE_OP_BEGIN: u32 = 0;
+pub const GCL_CAPTURE_OP_END: u32 = 1;
+pub const GCL_CAPTURE_OP_QUERY: u32 = 2;
 
 /// Aux flag bit 0: `aux.src` points to a heap-allocated buffer owned by the graph node.
 pub const GCL_AUX_FLAG_OWNED_SRC: u8 = 0x01;
@@ -80,9 +111,57 @@ pub struct GclAuxClonePlan {
     pub _pad: u64,
 }
 
+/// FFI input descriptor for `gcl_cuda_rs_graph_exec_update_plan`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GclGraphExecUpdateInput {
+    pub old_node_count: u32,
+    pub new_node_count: u32,
+    pub old_edge_count: u32,
+    pub new_edge_count: u32,
+    pub aux_stride: u32,
+    pub aux_kind_off: u32,
+    pub aux_orig_kind_off: u32,
+    pub _pad: u32,
+    pub old_edges: *const u32,
+    pub new_edges: *const u32,
+    pub old_aux: *const u8,
+    pub new_aux: *const u8,
+    pub old_node_stream: *const u8,
+    pub new_node_stream: *const u8,
+    pub old_node_max_xdep: *const i32,
+    pub new_node_max_xdep: *const i32,
+}
+
+/// Output plan from `gcl_cuda_rs_graph_exec_update_plan`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GclGraphExecUpdatePlan {
+    pub update_result: u32,
+    pub cuda_rc: i32,
+    pub error_node_idx: u32,
+    pub kernel_node_count: u32,
+    pub aux_node_count: u32,
+    pub fast_patch_eligible: u8,
+    pub needs_reinstantiate: u8,
+    pub _pad: [u8; 2],
+}
+
+/// Output plan from `gcl_cuda_rs_graph_validate_capture_mode`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GclCaptureModePlan {
+    pub cuda_rc: i32,
+    pub next_state: u32,
+    pub capture_status: u32,
+    pub effective_mode: i32,
+}
+
 const _: [(); 16] = [(); core::mem::size_of::<GclAuxReleasePlan>()];
 const _: [(); 16] = [(); core::mem::size_of::<GclSlotAllocPlan>()];
 const _: [(); 24] = [(); core::mem::size_of::<GclAuxClonePlan>()];
+const _: [(); 24] = [(); core::mem::size_of::<GclGraphExecUpdatePlan>()];
+const _: [(); 16] = [(); core::mem::size_of::<GclCaptureModePlan>()];
 
 /// Computes the safe release plan for a graph aux node, ensuring `GCL_AUX_FLAG_OWNED_SRC`
 /// is always cleared and repeated calls on the post-release state are idempotent no-ops.
@@ -265,6 +344,295 @@ pub const fn plan_clone_aux_flags(
     }
 }
 
+/// Compares old (`CUgraphExec`) vs new (`CUgraph`) node counts, edge counts, edge lists,
+/// aux-node kinds (respecting fused `orig_kind`), and per-node stream/xdep topology to decide
+/// whether fast in-place QMD/param patching is eligible or full re-instantiate is required.
+pub fn plan_graph_exec_update(
+    old_node_count: u32,
+    new_node_count: u32,
+    old_edge_count: u32,
+    new_edge_count: u32,
+    old_edges: &[u32],
+    new_edges: &[u32],
+    old_aux: &[u8],
+    new_aux: &[u8],
+    aux_stride: usize,
+    aux_kind_off: usize,
+    aux_orig_kind_off: usize,
+    old_node_stream: &[u8],
+    new_node_stream: &[u8],
+    old_node_max_xdep: &[i32],
+    new_node_max_xdep: &[i32],
+) -> GclGraphExecUpdatePlan {
+    if old_node_count != new_node_count || old_edge_count != new_edge_count {
+        return GclGraphExecUpdatePlan {
+            update_result: GCL_GRAPH_UPDATE_TOPOLOGY_CHANGED,
+            cuda_rc: GCL_CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE,
+            error_node_idx: u32::MAX,
+            kernel_node_count: 0,
+            aux_node_count: 0,
+            fast_patch_eligible: 0,
+            needs_reinstantiate: 1,
+            _pad: [0; 2],
+        };
+    }
+
+    if old_node_count > GCL_MAX_GRAPH_NODES || old_edge_count > GCL_MAX_GRAPH_EDGES {
+        return GclGraphExecUpdatePlan {
+            update_result: GCL_GRAPH_UPDATE_ERROR,
+            cuda_rc: GCL_CUDA_ERROR_INVALID_VALUE,
+            error_node_idx: u32::MAX,
+            kernel_node_count: 0,
+            aux_node_count: 0,
+            fast_patch_eligible: 0,
+            needs_reinstantiate: 1,
+            _pad: [0; 2],
+        };
+    }
+
+    let ec = old_edge_count as usize;
+    if old_edges.len() < ec || new_edges.len() < ec {
+        return GclGraphExecUpdatePlan {
+            update_result: GCL_GRAPH_UPDATE_ERROR,
+            cuda_rc: GCL_CUDA_ERROR_INVALID_VALUE,
+            error_node_idx: u32::MAX,
+            kernel_node_count: 0,
+            aux_node_count: 0,
+            fast_patch_eligible: 0,
+            needs_reinstantiate: 1,
+            _pad: [0; 2],
+        };
+    }
+
+    let mut ei = 0usize;
+    while ei < ec {
+        if old_edges[ei] != new_edges[ei] {
+            return GclGraphExecUpdatePlan {
+                update_result: GCL_GRAPH_UPDATE_TOPOLOGY_CHANGED,
+                cuda_rc: GCL_CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE,
+                error_node_idx: u32::MAX,
+                kernel_node_count: 0,
+                aux_node_count: 0,
+                fast_patch_eligible: 0,
+                needs_reinstantiate: 1,
+                _pad: [0; 2],
+            };
+        }
+        ei += 1;
+    }
+
+    let nc = old_node_count as usize;
+    if nc == 0 {
+        return GclGraphExecUpdatePlan {
+            update_result: GCL_GRAPH_UPDATE_SUCCESS,
+            cuda_rc: GCL_CUDA_SUCCESS,
+            error_node_idx: u32::MAX,
+            kernel_node_count: 0,
+            aux_node_count: 0,
+            fast_patch_eligible: 1,
+            needs_reinstantiate: 0,
+            _pad: [0; 2],
+        };
+    }
+
+    let Some(req_aux_bytes) = nc.checked_mul(aux_stride) else {
+        return GclGraphExecUpdatePlan {
+            update_result: GCL_GRAPH_UPDATE_ERROR,
+            cuda_rc: GCL_CUDA_ERROR_INVALID_VALUE,
+            error_node_idx: u32::MAX,
+            kernel_node_count: 0,
+            aux_node_count: 0,
+            fast_patch_eligible: 0,
+            needs_reinstantiate: 1,
+            _pad: [0; 2],
+        };
+    };
+    if aux_stride == 0
+        || aux_kind_off >= aux_stride
+        || aux_orig_kind_off >= aux_stride
+        || old_aux.len() < req_aux_bytes
+        || new_aux.len() < req_aux_bytes
+        || old_node_stream.len() < nc
+        || new_node_stream.len() < nc
+        || old_node_max_xdep.len() < nc
+        || new_node_max_xdep.len() < nc
+    {
+        return GclGraphExecUpdatePlan {
+            update_result: GCL_GRAPH_UPDATE_ERROR,
+            cuda_rc: GCL_CUDA_ERROR_INVALID_VALUE,
+            error_node_idx: u32::MAX,
+            kernel_node_count: 0,
+            aux_node_count: 0,
+            fast_patch_eligible: 0,
+            needs_reinstantiate: 1,
+            _pad: [0; 2],
+        };
+    }
+
+    let mut kernel_nodes = 0u32;
+    let mut aux_nodes = 0u32;
+    let mut has_unfused_aux = false;
+    let mut i = 0usize;
+    while i < nc {
+        let base = i * aux_stride;
+        let old_kind = old_aux[base + aux_kind_off];
+        let old_orig_kind = old_aux[base + aux_orig_kind_off];
+        let eff_old_kind = if old_orig_kind != 0 {
+            old_orig_kind
+        } else {
+            old_kind
+        };
+        let new_kind = new_aux[base + aux_kind_off];
+        if eff_old_kind != new_kind {
+            return GclGraphExecUpdatePlan {
+                update_result: GCL_GRAPH_UPDATE_NODE_TYPE_CHANGED,
+                cuda_rc: GCL_CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE,
+                error_node_idx: i as u32,
+                kernel_node_count: kernel_nodes,
+                aux_node_count: aux_nodes,
+                fast_patch_eligible: 0,
+                needs_reinstantiate: 1,
+                _pad: [0; 2],
+            };
+        }
+        if old_node_stream[i] != new_node_stream[i]
+            || old_node_max_xdep[i] != new_node_max_xdep[i]
+        {
+            return GclGraphExecUpdatePlan {
+                update_result: GCL_GRAPH_UPDATE_TOPOLOGY_CHANGED,
+                cuda_rc: GCL_CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE,
+                error_node_idx: i as u32,
+                kernel_node_count: kernel_nodes,
+                aux_node_count: aux_nodes,
+                fast_patch_eligible: 0,
+                needs_reinstantiate: 1,
+                _pad: [0; 2],
+            };
+        }
+        if new_kind == 0 {
+            kernel_nodes += 1;
+        } else {
+            aux_nodes += 1;
+            if old_orig_kind == 0 {
+                has_unfused_aux = true;
+            }
+        }
+        i += 1;
+    }
+
+    GclGraphExecUpdatePlan {
+        update_result: GCL_GRAPH_UPDATE_SUCCESS,
+        cuda_rc: GCL_CUDA_SUCCESS,
+        error_node_idx: u32::MAX,
+        kernel_node_count: kernel_nodes,
+        aux_node_count: aux_nodes,
+        fast_patch_eligible: if has_unfused_aux { 0 } else { 1 },
+        needs_reinstantiate: 0,
+        _pad: [0; 2],
+    }
+}
+
+/// Returns `true` if `mode` is one of `GLOBAL` (0), `THREAD_LOCAL` (1), or `RELAXED` (2).
+#[inline]
+pub const fn is_valid_capture_mode(mode: i32) -> bool {
+    mode == GCL_CAPTURE_MODE_GLOBAL
+        || mode == GCL_CAPTURE_MODE_THREAD_LOCAL
+        || mode == GCL_CAPTURE_MODE_RELAXED
+}
+
+/// Validates `cuStreamBeginCapture` / `cuStreamEndCapture` / `cuStreamIsCapturing`
+/// mode transitions (`GLOBAL`, `THREAD_LOCAL`, `RELAXED`) and returns the CUDA status code
+/// and resulting capture state.
+#[inline]
+pub const fn validate_capture_mode(
+    op: u32,
+    cur_state: u32,
+    mode: i32,
+    stream_matches_origin: bool,
+    stream_is_captured: bool,
+    has_graph_arg: bool,
+) -> GclCaptureModePlan {
+    match op {
+        GCL_CAPTURE_OP_BEGIN => {
+            if !is_valid_capture_mode(mode) {
+                return GclCaptureModePlan {
+                    cuda_rc: GCL_CUDA_ERROR_INVALID_VALUE,
+                    next_state: cur_state,
+                    capture_status: cur_state,
+                    effective_mode: mode,
+                };
+            }
+            if cur_state != GCL_CAPTURE_STATUS_NONE {
+                return GclCaptureModePlan {
+                    cuda_rc: GCL_CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED,
+                    next_state: cur_state,
+                    capture_status: cur_state,
+                    effective_mode: mode,
+                };
+            }
+            GclCaptureModePlan {
+                cuda_rc: GCL_CUDA_SUCCESS,
+                next_state: GCL_CAPTURE_STATUS_ACTIVE,
+                capture_status: GCL_CAPTURE_STATUS_ACTIVE,
+                effective_mode: mode,
+            }
+        }
+        GCL_CAPTURE_OP_END => {
+            if !has_graph_arg || cur_state == GCL_CAPTURE_STATUS_NONE {
+                return GclCaptureModePlan {
+                    cuda_rc: GCL_CUDA_ERROR_INVALID_VALUE,
+                    next_state: cur_state,
+                    capture_status: cur_state,
+                    effective_mode: mode,
+                };
+            }
+            if !stream_matches_origin {
+                return GclCaptureModePlan {
+                    cuda_rc: GCL_CUDA_ERROR_STREAM_CAPTURE_UNMATCHED,
+                    next_state: cur_state,
+                    capture_status: cur_state,
+                    effective_mode: mode,
+                };
+            }
+            if cur_state == GCL_CAPTURE_STATUS_INVALIDATED {
+                return GclCaptureModePlan {
+                    cuda_rc: GCL_CUDA_ERROR_STREAM_CAPTURE_INVALIDATED,
+                    next_state: GCL_CAPTURE_STATUS_NONE,
+                    capture_status: GCL_CAPTURE_STATUS_INVALIDATED,
+                    effective_mode: mode,
+                };
+            }
+            GclCaptureModePlan {
+                cuda_rc: GCL_CUDA_SUCCESS,
+                next_state: GCL_CAPTURE_STATUS_NONE,
+                capture_status: GCL_CAPTURE_STATUS_NONE,
+                effective_mode: mode,
+            }
+        }
+        GCL_CAPTURE_OP_QUERY => {
+            let status = if !stream_is_captured || cur_state == GCL_CAPTURE_STATUS_NONE {
+                GCL_CAPTURE_STATUS_NONE
+            } else if cur_state == GCL_CAPTURE_STATUS_INVALIDATED {
+                GCL_CAPTURE_STATUS_INVALIDATED
+            } else {
+                GCL_CAPTURE_STATUS_ACTIVE
+            };
+            GclCaptureModePlan {
+                cuda_rc: GCL_CUDA_SUCCESS,
+                next_state: cur_state,
+                capture_status: status,
+                effective_mode: mode,
+            }
+        }
+        _ => GclCaptureModePlan {
+            cuda_rc: GCL_CUDA_ERROR_INVALID_VALUE,
+            next_state: cur_state,
+            capture_status: cur_state,
+            effective_mode: mode,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -425,5 +793,322 @@ mod tests {
         assert_eq!(cchild.zero_dst_src, 1);
         assert_eq!(cchild.clone_dst_graph, 1);
         assert_eq!(cchild.new_flags, 0);
+    }
+
+    fn make_aux_bytes(entries: &[(u8, u8)]) -> [u8; 64] {
+        // 4-byte stride: [kind, uc, flags, orig_kind]
+        let mut buf = [0u8; 64];
+        for (i, &(k, ok)) in entries.iter().enumerate() {
+            buf[i * 4] = k;
+            buf[i * 4 + 3] = ok;
+        }
+        buf
+    }
+
+    #[test]
+    fn exec_update_plan_topology_match_and_fast_patch_eligibility() {
+        let edges = [0x0000_0001u32, 0x0001_0002u32];
+        let old_aux = make_aux_bytes(&[(0, 0), (0, 0), (0, 0)]);
+        let new_aux = make_aux_bytes(&[(0, 0), (0, 0), (0, 0)]);
+        let streams = [0u8, 0, 1];
+        let xdeps = [-1i32, -1, 0];
+
+        // Pure kernel graph with identical topology: fast in-place QMD patch eligible
+        let p = plan_graph_exec_update(
+            3, 3, 2, 2, &edges, &edges, &old_aux, &new_aux, 4, 0, 3, &streams, &streams, &xdeps, &xdeps,
+        );
+        assert_eq!(p.update_result, GCL_GRAPH_UPDATE_SUCCESS);
+        assert_eq!(p.cuda_rc, GCL_CUDA_SUCCESS);
+        assert_eq!(p.error_node_idx, u32::MAX);
+        assert_eq!(p.kernel_node_count, 3);
+        assert_eq!(p.aux_node_count, 0);
+        assert_eq!(p.fast_patch_eligible, 1);
+        assert_eq!(p.needs_reinstantiate, 0);
+
+        // Fused aux node (old kind=0, orig_kind=1) matching new kind=1 stays fast-patch eligible
+        let fused_old = make_aux_bytes(&[(0, 0), (0, 1)]);
+        let fused_new = make_aux_bytes(&[(0, 0), (1, 0)]);
+        let pf = plan_graph_exec_update(
+            2, 2, 0, 0, &[], &[], &fused_old, &fused_new, 4, 0, 3, &streams[..2], &streams[..2], &xdeps[..2], &xdeps[..2],
+        );
+        assert_eq!(pf.update_result, GCL_GRAPH_UPDATE_SUCCESS);
+        assert_eq!(pf.kernel_node_count, 1);
+        assert_eq!(pf.aux_node_count, 1);
+        assert_eq!(pf.fast_patch_eligible, 1);
+        assert_eq!(pf.needs_reinstantiate, 0);
+
+        // Unfused aux node (old kind=3, orig_kind=0) succeeds update but not pure fast-QMD patch
+        let aux_old = make_aux_bytes(&[(0, 0), (3, 0)]);
+        let aux_new = make_aux_bytes(&[(0, 0), (3, 0)]);
+        let pa = plan_graph_exec_update(
+            2, 2, 0, 0, &[], &[], &aux_old, &aux_new, 4, 0, 3, &streams[..2], &streams[..2], &xdeps[..2], &xdeps[..2],
+        );
+        assert_eq!(pa.update_result, GCL_GRAPH_UPDATE_SUCCESS);
+        assert_eq!(pa.fast_patch_eligible, 0);
+        assert_eq!(pa.needs_reinstantiate, 0);
+
+        // Empty graph match
+        let pe = plan_graph_exec_update(
+            0, 0, 0, 0, &[], &[], &[], &[], 4, 0, 3, &[], &[], &[], &[],
+        );
+        assert_eq!(pe.update_result, GCL_GRAPH_UPDATE_SUCCESS);
+        assert_eq!(pe.fast_patch_eligible, 1);
+        assert_eq!(pe.needs_reinstantiate, 0);
+    }
+
+    #[test]
+    fn exec_update_plan_count_edge_and_stream_mismatches() {
+        let edges_a = [0x0000_0001u32, 0x0001_0002u32];
+        let edges_b = [0x0000_0001u32, 0x0000_0002u32];
+        let aux = make_aux_bytes(&[(0, 0), (0, 0), (0, 0)]);
+        let s_a = [0u8, 0, 1];
+        let s_b = [0u8, 1, 1];
+        let x_a = [-1i32, -1, 0];
+        let x_b = [-1i32, -1, 1];
+
+        // Node count mismatch -> TOPOLOGY_CHANGED, needs_reinstantiate=1
+        let nc = plan_graph_exec_update(
+            3, 4, 2, 2, &edges_a, &edges_a, &aux, &aux, 4, 0, 3, &s_a, &s_a, &x_a, &x_a,
+        );
+        assert_eq!(nc.update_result, GCL_GRAPH_UPDATE_TOPOLOGY_CHANGED);
+        assert_eq!(nc.cuda_rc, GCL_CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE);
+        assert_eq!(nc.error_node_idx, u32::MAX);
+        assert_eq!(nc.fast_patch_eligible, 0);
+        assert_eq!(nc.needs_reinstantiate, 1);
+
+        // Edge count mismatch -> TOPOLOGY_CHANGED
+        let ec = plan_graph_exec_update(
+            3, 3, 2, 1, &edges_a, &edges_a, &aux, &aux, 4, 0, 3, &s_a, &s_a, &x_a, &x_a,
+        );
+        assert_eq!(ec.update_result, GCL_GRAPH_UPDATE_TOPOLOGY_CHANGED);
+        assert_eq!(ec.cuda_rc, GCL_CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE);
+        assert_eq!(ec.needs_reinstantiate, 1);
+
+        // Edge content mismatch -> TOPOLOGY_CHANGED
+        let ed = plan_graph_exec_update(
+            3, 3, 2, 2, &edges_a, &edges_b, &aux, &aux, 4, 0, 3, &s_a, &s_a, &x_a, &x_a,
+        );
+        assert_eq!(ed.update_result, GCL_GRAPH_UPDATE_TOPOLOGY_CHANGED);
+        assert_eq!(ed.error_node_idx, u32::MAX);
+        assert_eq!(ed.needs_reinstantiate, 1);
+
+        // Stream assignment mismatch at node 1 -> TOPOLOGY_CHANGED with error_node_idx=1
+        let sm = plan_graph_exec_update(
+            3, 3, 2, 2, &edges_a, &edges_a, &aux, &aux, 4, 0, 3, &s_a, &s_b, &x_a, &x_a,
+        );
+        assert_eq!(sm.update_result, GCL_GRAPH_UPDATE_TOPOLOGY_CHANGED);
+        assert_eq!(sm.error_node_idx, 1);
+        assert_eq!(sm.needs_reinstantiate, 1);
+
+        // Cross-stream dependency mismatch at node 2 -> TOPOLOGY_CHANGED with error_node_idx=2
+        let xm = plan_graph_exec_update(
+            3, 3, 2, 2, &edges_a, &edges_a, &aux, &aux, 4, 0, 3, &s_a, &s_a, &x_a, &x_b,
+        );
+        assert_eq!(xm.update_result, GCL_GRAPH_UPDATE_TOPOLOGY_CHANGED);
+        assert_eq!(xm.error_node_idx, 2);
+        assert_eq!(xm.needs_reinstantiate, 1);
+    }
+
+    #[test]
+    fn exec_update_plan_aux_kind_mismatch_and_bounds() {
+        let old_aux = make_aux_bytes(&[(0, 0), (3, 0), (0, 0)]);
+        let new_aux = make_aux_bytes(&[(0, 0), (2, 0), (0, 0)]);
+        let streams = [0u8, 0, 0];
+        let xdeps = [-1i32, -1, -1];
+
+        // Aux kind mismatch at node 1 -> NODE_TYPE_CHANGED with error_node_idx=1
+        let km = plan_graph_exec_update(
+            3, 3, 0, 0, &[], &[], &old_aux, &new_aux, 4, 0, 3, &streams, &streams, &xdeps, &xdeps,
+        );
+        assert_eq!(km.update_result, GCL_GRAPH_UPDATE_NODE_TYPE_CHANGED);
+        assert_eq!(km.cuda_rc, GCL_CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE);
+        assert_eq!(km.error_node_idx, 1);
+        assert_eq!(km.fast_patch_eligible, 0);
+        assert_eq!(km.needs_reinstantiate, 1);
+
+        // Fused aux node (orig_kind=1) vs kernel (kind=0) -> NODE_TYPE_CHANGED
+        let fused_old = make_aux_bytes(&[(0, 1)]);
+        let kern_new = make_aux_bytes(&[(0, 0)]);
+        let fm = plan_graph_exec_update(
+            1, 1, 0, 0, &[], &[], &fused_old, &kern_new, 4, 0, 3, &streams[..1], &streams[..1], &xdeps[..1], &xdeps[..1],
+        );
+        assert_eq!(fm.update_result, GCL_GRAPH_UPDATE_NODE_TYPE_CHANGED);
+        assert_eq!(fm.error_node_idx, 0);
+
+        // Node count exceeding GCL_MAX_GRAPH_NODES -> UPDATE_ERROR / INVALID_VALUE
+        let ovf = plan_graph_exec_update(
+            GCL_MAX_GRAPH_NODES + 1,
+            GCL_MAX_GRAPH_NODES + 1,
+            0,
+            0,
+            &[],
+            &[],
+            &[],
+            &[],
+            4,
+            0,
+            3,
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        assert_eq!(ovf.update_result, GCL_GRAPH_UPDATE_ERROR);
+        assert_eq!(ovf.cuda_rc, GCL_CUDA_ERROR_INVALID_VALUE);
+        assert_eq!(ovf.needs_reinstantiate, 1);
+    }
+
+    #[test]
+    fn capture_mode_state_machine_transitions() {
+        // Begin capture accepts GLOBAL(0), THREAD_LOCAL(1), RELAXED(2)
+        for mode in [
+            GCL_CAPTURE_MODE_GLOBAL,
+            GCL_CAPTURE_MODE_THREAD_LOCAL,
+            GCL_CAPTURE_MODE_RELAXED,
+        ] {
+            let b = validate_capture_mode(
+                GCL_CAPTURE_OP_BEGIN,
+                GCL_CAPTURE_STATUS_NONE,
+                mode,
+                true,
+                false,
+                true,
+            );
+            assert_eq!(b.cuda_rc, GCL_CUDA_SUCCESS);
+            assert_eq!(b.next_state, GCL_CAPTURE_STATUS_ACTIVE);
+            assert_eq!(b.capture_status, GCL_CAPTURE_STATUS_ACTIVE);
+            assert_eq!(b.effective_mode, mode);
+        }
+
+        // Invalid mode rejected with INVALID_VALUE
+        for bad_mode in [-1, 3, 99] {
+            let b = validate_capture_mode(
+                GCL_CAPTURE_OP_BEGIN,
+                GCL_CAPTURE_STATUS_NONE,
+                bad_mode,
+                true,
+                false,
+                true,
+            );
+            assert_eq!(b.cuda_rc, GCL_CUDA_ERROR_INVALID_VALUE);
+            assert_eq!(b.next_state, GCL_CAPTURE_STATUS_NONE);
+        }
+
+        // Double begin while ACTIVE -> STREAM_CAPTURE_UNSUPPORTED (900)
+        let dup = validate_capture_mode(
+            GCL_CAPTURE_OP_BEGIN,
+            GCL_CAPTURE_STATUS_ACTIVE,
+            GCL_CAPTURE_MODE_GLOBAL,
+            true,
+            true,
+            true,
+        );
+        assert_eq!(dup.cuda_rc, GCL_CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+        assert_eq!(dup.next_state, GCL_CAPTURE_STATUS_ACTIVE);
+
+        // Query: not capturing -> NONE; captured & ACTIVE -> ACTIVE; INVALIDATED -> INVALIDATED
+        let q0 = validate_capture_mode(
+            GCL_CAPTURE_OP_QUERY,
+            GCL_CAPTURE_STATUS_NONE,
+            0,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(q0.cuda_rc, GCL_CUDA_SUCCESS);
+        assert_eq!(q0.capture_status, GCL_CAPTURE_STATUS_NONE);
+
+        let q1 = validate_capture_mode(
+            GCL_CAPTURE_OP_QUERY,
+            GCL_CAPTURE_STATUS_ACTIVE,
+            0,
+            false,
+            true,
+            false,
+        );
+        assert_eq!(q1.cuda_rc, GCL_CUDA_SUCCESS);
+        assert_eq!(q1.capture_status, GCL_CAPTURE_STATUS_ACTIVE);
+
+        let q_other = validate_capture_mode(
+            GCL_CAPTURE_OP_QUERY,
+            GCL_CAPTURE_STATUS_ACTIVE,
+            0,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(q_other.cuda_rc, GCL_CUDA_SUCCESS);
+        assert_eq!(q_other.capture_status, GCL_CAPTURE_STATUS_NONE);
+
+        let q_inv = validate_capture_mode(
+            GCL_CAPTURE_OP_QUERY,
+            GCL_CAPTURE_STATUS_INVALIDATED,
+            0,
+            false,
+            true,
+            false,
+        );
+        assert_eq!(q_inv.cuda_rc, GCL_CUDA_SUCCESS);
+        assert_eq!(q_inv.capture_status, GCL_CAPTURE_STATUS_INVALIDATED);
+
+        // End capture: null graph or not capturing -> INVALID_VALUE
+        let e_null = validate_capture_mode(
+            GCL_CAPTURE_OP_END,
+            GCL_CAPTURE_STATUS_ACTIVE,
+            0,
+            true,
+            true,
+            false,
+        );
+        assert_eq!(e_null.cuda_rc, GCL_CUDA_ERROR_INVALID_VALUE);
+
+        let e_idle = validate_capture_mode(
+            GCL_CAPTURE_OP_END,
+            GCL_CAPTURE_STATUS_NONE,
+            0,
+            true,
+            false,
+            true,
+        );
+        assert_eq!(e_idle.cuda_rc, GCL_CUDA_ERROR_INVALID_VALUE);
+
+        // End capture on wrong stream -> STREAM_CAPTURE_UNMATCHED (903)
+        let e_wrong = validate_capture_mode(
+            GCL_CAPTURE_OP_END,
+            GCL_CAPTURE_STATUS_ACTIVE,
+            0,
+            false,
+            true,
+            true,
+        );
+        assert_eq!(e_wrong.cuda_rc, GCL_CUDA_ERROR_STREAM_CAPTURE_UNMATCHED);
+
+        // End capture when INVALIDATED -> STREAM_CAPTURE_INVALIDATED (901), resets to NONE
+        let e_inv = validate_capture_mode(
+            GCL_CAPTURE_OP_END,
+            GCL_CAPTURE_STATUS_INVALIDATED,
+            0,
+            true,
+            true,
+            true,
+        );
+        assert_eq!(e_inv.cuda_rc, GCL_CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
+        assert_eq!(e_inv.next_state, GCL_CAPTURE_STATUS_NONE);
+
+        // End capture happy path -> CUDA_SUCCESS, resets to NONE
+        let e_ok = validate_capture_mode(
+            GCL_CAPTURE_OP_END,
+            GCL_CAPTURE_STATUS_ACTIVE,
+            0,
+            true,
+            true,
+            true,
+        );
+        assert_eq!(e_ok.cuda_rc, GCL_CUDA_SUCCESS);
+        assert_eq!(e_ok.next_state, GCL_CAPTURE_STATUS_NONE);
+
+        // Unknown op -> INVALID_VALUE
+        let bad_op = validate_capture_mode(99, GCL_CAPTURE_STATUS_NONE, 0, false, false, false);
+        assert_eq!(bad_op.cuda_rc, GCL_CUDA_ERROR_INVALID_VALUE);
     }
 }

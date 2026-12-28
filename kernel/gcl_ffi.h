@@ -119,6 +119,11 @@ u32 gcl_bar1_plan(u64 bar1_len, u64 vram_bytes, u64 vram_free_base,
                   struct gcl_bar1_plan *out);
 u32 gcl_bar1_slide_base(u64 cur_base, u64 map_bytes, u64 vram_free_limit,
                         u64 target_pa, u64 length, u64 *out_new_base);
+u32 gcl_rs_bar1_diff_slide_range(u64 old_base_2m, u64 new_base_2m, u32 slot_count,
+                                 u32 force_all, u32 *out_dirty_start,
+                                 u32 *out_dirty_count);
+u32 gcl_rs_bar1_slot_needs_write(u64 cached_slot_pa, u64 new_slot_pa,
+                                 u32 force_all);
 u32 gcl_bar1_rebind_seq(u32 boot0, u32 block_reg, u64 fb_len, u64 root_pa,
                         struct gcl_bar1_rebind_seq *out);
 u32 gcl_bar1_build_tables(const struct gcl_bar1_plan *plan, u64 *pd2_out,

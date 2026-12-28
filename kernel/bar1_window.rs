@@ -360,6 +360,80 @@ pub unsafe extern "C" fn gcl_bar1_build_tables(
     1
 }
 
+/// Plan the minimal dirty 2 MiB slot range for sliding a BAR1 window from `old_base_2m`
+/// to `new_base_2m` across `slot_count` 2 MiB PD0 slots (scales across 256 MiB..480 GiB ReBAR/VRAM).
+///
+/// - Both `old_base_2m` and `new_base_2m` are rounded down to 2 MiB boundaries.
+/// - Returns `0` (`*out_dirty_start = 0`, `*out_dirty_count = 0`) if `slot_count == 0`
+///   or if `force_all == 0` and the 2 MiB-aligned bases match (zero PRAMIN writes,
+///   zero MMIO flush, zero TLB invalidation).
+/// - Returns `1` (`*out_dirty_start = 0`, `*out_dirty_count = slot_count`) when
+///   `force_all != 0` or the 2 MiB-aligned bases differ.
+/// - Returns `0` without dereferencing if either output pointer is null or unaligned.
+///
+/// # Safety
+/// `out_dirty_start` and `out_dirty_count` must be valid, aligned, writable pointers to `u32`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_rs_bar1_diff_slide_range(
+    old_base_2m: u64,
+    new_base_2m: u64,
+    slot_count: u32,
+    force_all: u32,
+    out_dirty_start: *mut u32,
+    out_dirty_count: *mut u32,
+) -> u32 {
+    if out_dirty_start.is_null()
+        || !out_dirty_start.is_aligned()
+        || out_dirty_count.is_null()
+        || !out_dirty_count.is_aligned()
+    {
+        return 0;
+    }
+    if slot_count == 0 {
+        unsafe {
+            out_dirty_start.write(0);
+            out_dirty_count.write(0);
+        }
+        return 0;
+    }
+    let old_aligned = old_base_2m & !GCL_BAR1_HUGE_PAGE_MASK;
+    let new_aligned = new_base_2m & !GCL_BAR1_HUGE_PAGE_MASK;
+    if force_all == 0 && old_aligned == new_aligned {
+        unsafe {
+            out_dirty_start.write(0);
+            out_dirty_count.write(0);
+        }
+        return 0;
+    }
+    unsafe {
+        out_dirty_start.write(0);
+        out_dirty_count.write(slot_count);
+    }
+    1
+}
+
+/// Per-slot differential check for a 2 MiB BAR1 PD0 leaf entry.
+///
+/// Returns `1` if the slot must be written (`force_all != 0` or the 2 MiB-aligned
+/// physical addresses differ), or `0` if the cached slot already maps `new_slot_pa`.
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_rs_bar1_slot_needs_write(
+    cached_slot_pa: u64,
+    new_slot_pa: u64,
+    force_all: u32,
+) -> u32 {
+    if force_all != 0 {
+        return 1;
+    }
+    let cached_aligned = cached_slot_pa & !GCL_BAR1_HUGE_PAGE_MASK;
+    let new_aligned = new_slot_pa & !GCL_BAR1_HUGE_PAGE_MASK;
+    if cached_aligned != new_aligned {
+        1
+    } else {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -502,5 +576,241 @@ mod tests {
         assert_eq!(gcl_bar1_pd0_slot_offset(255), 255 * 16);
         assert_eq!(gcl_bar1_pd0_slot_offset(256), 4096);
         assert_eq!(gcl_bar1_pd0_slot_offset(257), 4096 + 16);
+    }
+
+    #[test]
+    fn diff_slide_same_base_is_noop() {
+        let base = 512u64 << 20;
+        let mut start = 99u32;
+        let mut count = 99u32;
+        assert_eq!(
+            unsafe { gcl_rs_bar1_diff_slide_range(base, base, 128, 0, &mut start, &mut count) },
+            0
+        );
+        assert_eq!(start, 0);
+        assert_eq!(count, 0);
+        assert_eq!(gcl_rs_bar1_slot_needs_write(base, base, 0), 0);
+
+        // Zero slot_count is always a no-op even with force_all=1 and differing bases.
+        start = 7;
+        count = 7;
+        assert_eq!(
+            unsafe {
+                gcl_rs_bar1_diff_slide_range(base, base + (2 << 20), 0, 1, &mut start, &mut count)
+            },
+            0
+        );
+        assert_eq!(start, 0);
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn diff_slide_256m_16g_480g_rebar_scales() {
+        let mut start = 0u32;
+        let mut count = 0u32;
+
+        // 256 MiB BAR1 (128 x 2 MiB slots)
+        assert_eq!(
+            unsafe {
+                gcl_rs_bar1_diff_slide_range(
+                    512u64 << 20,
+                    4u64 << 30,
+                    128,
+                    0,
+                    &mut start,
+                    &mut count,
+                )
+            },
+            1
+        );
+        assert_eq!(start, 0);
+        assert_eq!(count, 128);
+
+        // 16 GiB ReBAR (8,192 x 2 MiB slots)
+        let slots_16g = ((16u64 << 30) >> 21) as u32;
+        assert_eq!(slots_16g, 8192);
+        assert_eq!(
+            unsafe {
+                gcl_rs_bar1_diff_slide_range(
+                    0,
+                    16u64 << 30,
+                    slots_16g,
+                    0,
+                    &mut start,
+                    &mut count,
+                )
+            },
+            1
+        );
+        assert_eq!(start, 0);
+        assert_eq!(count, slots_16g);
+
+        // 480 GiB ReBAR/VRAM (245,760 x 2 MiB slots)
+        let base_480g = 480u64 << 30;
+        let slots_480g = (base_480g >> 21) as u32;
+        assert_eq!(slots_480g, 245_760);
+        assert_eq!(
+            unsafe {
+                gcl_rs_bar1_diff_slide_range(
+                    0,
+                    base_480g,
+                    slots_480g,
+                    0,
+                    &mut start,
+                    &mut count,
+                )
+            },
+            1
+        );
+        assert_eq!(start, 0);
+        assert_eq!(count, slots_480g);
+
+        // Same 480 GiB base is a no-op.
+        assert_eq!(
+            unsafe {
+                gcl_rs_bar1_diff_slide_range(
+                    base_480g,
+                    base_480g,
+                    slots_480g,
+                    0,
+                    &mut start,
+                    &mut count,
+                )
+            },
+            0
+        );
+        assert_eq!(start, 0);
+        assert_eq!(count, 0);
+
+        // Per-slot check at 480 GiB scale.
+        let slot_pa = base_480g + (100u64 << 21);
+        assert_eq!(gcl_rs_bar1_slot_needs_write(slot_pa, slot_pa, 0), 0);
+        assert_eq!(
+            gcl_rs_bar1_slot_needs_write(slot_pa, slot_pa + GCL_BAR1_HUGE_PAGE_BYTES, 0),
+            1
+        );
+    }
+
+    #[test]
+    fn diff_slide_force_all_overrides_same_base() {
+        let base = 2u64 << 30;
+        let mut start = 123u32;
+        let mut count = 456u32;
+        assert_eq!(
+            unsafe { gcl_rs_bar1_diff_slide_range(base, base, 512, 1, &mut start, &mut count) },
+            1
+        );
+        assert_eq!(start, 0);
+        assert_eq!(count, 512);
+        assert_eq!(gcl_rs_bar1_slot_needs_write(base, base, 1), 1);
+    }
+
+    #[test]
+    fn diff_slide_unaligned_rounding() {
+        let base = 512u64 << 20;
+        let mut start = 1u32;
+        let mut count = 1u32;
+
+        // Different sub-2MiB offsets within the same 2 MiB frame round to the same base.
+        assert_eq!(
+            unsafe {
+                gcl_rs_bar1_diff_slide_range(
+                    base + 0x1234,
+                    base + 0x1f_fff0,
+                    128,
+                    0,
+                    &mut start,
+                    &mut count,
+                )
+            },
+            0
+        );
+        assert_eq!(start, 0);
+        assert_eq!(count, 0);
+        assert_eq!(
+            gcl_rs_bar1_slot_needs_write(base + 0x1234, base + 0x1f_fff0, 0),
+            0
+        );
+
+        // Crossing a 2 MiB boundary triggers a full differential update.
+        assert_eq!(
+            unsafe {
+                gcl_rs_bar1_diff_slide_range(
+                    base + 0x1f_ffff,
+                    base + 0x20_0000,
+                    128,
+                    0,
+                    &mut start,
+                    &mut count,
+                )
+            },
+            1
+        );
+        assert_eq!(start, 0);
+        assert_eq!(count, 128);
+        assert_eq!(
+            gcl_rs_bar1_slot_needs_write(base + 0x1f_ffff, base + 0x20_0000, 0),
+            1
+        );
+    }
+
+    #[test]
+    fn diff_slide_ffi_null_and_unaligned_safety() {
+        let mut start = 0u32;
+        let mut count = 0u32;
+        assert_eq!(
+            unsafe {
+                gcl_rs_bar1_diff_slide_range(
+                    0,
+                    2 << 20,
+                    128,
+                    1,
+                    core::ptr::null_mut(),
+                    &mut count,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                gcl_rs_bar1_diff_slide_range(
+                    0,
+                    2 << 20,
+                    128,
+                    1,
+                    &mut start,
+                    core::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                gcl_rs_bar1_diff_slide_range(
+                    0,
+                    2 << 20,
+                    128,
+                    1,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                )
+            },
+            0
+        );
+
+        let mut raw = [0u8; 16];
+        let unaligned_ptr = unsafe { raw.as_mut_ptr().add(1) as *mut u32 };
+        assert_eq!(
+            unsafe {
+                gcl_rs_bar1_diff_slide_range(0, 2 << 20, 128, 1, unaligned_ptr, &mut count)
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                gcl_rs_bar1_diff_slide_range(0, 2 << 20, 128, 1, &mut start, unaligned_ptr)
+            },
+            0
+        );
     }
 }

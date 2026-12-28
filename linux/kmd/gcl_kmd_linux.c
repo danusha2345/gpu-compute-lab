@@ -11,6 +11,39 @@
 #include <linux/fs.h>
 #include <linux/mm.h>
 
+typedef struct _GCL_RS_GPU_TOPO_INPUT {
+    UINT32 boot0;
+    UINT32 num_gpcs_reg;
+    UINT32 tpc_per_gpc_reg;
+    UINT32 num_fbps_reg;
+    UINT32 ltc_per_fbp_reg;
+    UINT32 gpc_disable_mask;
+    UINT32 fbp_disable_mask;
+    UINT32 pad;
+    ULONGLONG bar0_len;
+    UINT32 tpc_disable_masks[16];
+} GCL_RS_GPU_TOPO_INPUT;
+_Static_assert(sizeof(GCL_RS_GPU_TOPO_INPUT) == 104, "GCL_RS_GPU_TOPO_INPUT ABI mismatch");
+
+typedef struct _GCL_RS_GPU_TOPO {
+    UINT32 chip_id;
+    UINT32 fuse_base;
+    UINT32 sm_per_tpc;
+    UINT32 sm_count;
+    UINT32 bus_bits;
+    UINT32 active_gpcs;
+    UINT32 active_tpcs;
+    UINT32 active_fbps;
+    UINT32 active_ltcs;
+    UINT32 pad;
+    ULONGLONG l2_bytes;
+    ULONGLONG packed_counts;
+} GCL_RS_GPU_TOPO;
+_Static_assert(sizeof(GCL_RS_GPU_TOPO) == 56, "GCL_RS_GPU_TOPO ABI mismatch");
+
+extern UINT32 gcl_rs_gpu_topo_fuse_base(UINT32 boot0, ULONGLONG bar0_len);
+extern UINT32 gcl_rs_decode_gpu_topo(const GCL_RS_GPU_TOPO_INPUT *input, GCL_RS_GPU_TOPO *out);
+
 #define GCL6_MAX_BUFS        16384U
 #define GCL6_MAX_PROGS       16384U
 #define GCL6_MAX_UVA_PINS    256U
@@ -1230,49 +1263,36 @@ static long gcl_ioctl_req(GCL6_DEV_EXT *ext, struct file *filp, void __user *arg
 
     } else if (hdr[1] == GCL6_OP_READ_BOOT0) {
         UINT32 boot0 = ext->Bar0 ? READ_REGISTER_ULONG((volatile ULONG *)ext->Bar0) : 0U;
-        UINT32 smCount = 0U, busBits = 0U;
-        ULONGLONG l2Bytes = 0ULL;
-        UINT32 activeGpcs = 0U, activeTpcs = 0U, activeFbps = 0U, activeLtcs = 0U;
+        GCL_RS_GPU_TOPO_INPUT topoIn;
+        GCL_RS_GPU_TOPO topoOut;
+        memset(&topoIn, 0, sizeof(topoIn));
+        memset(&topoOut, 0, sizeof(topoOut));
+        topoIn.boot0 = boot0;
+        topoIn.bar0_len = (ULONGLONG)ext->Bar0Len;
         if (ext->Bar0 && ext->Bar0Len >= 0x100000U) {
-            UINT32 chip = (boot0 >> 20) & 0x1FFU;
-            UINT32 fuseBase = (chip >= 0x170U && ext->Bar0Len >= 0x830000U) ? 0x820c00U : 0x021c00U;
-            UINT32 numGpcs = READ_REGISTER_ULONG((volatile ULONG *)(ext->Bar0 + 0x022430U)) & 0x1FU;
-            UINT32 tpcPerGpc = READ_REGISTER_ULONG((volatile ULONG *)(ext->Bar0 + 0x022434U)) & 0x1FU;
-            UINT32 numFbps = READ_REGISTER_ULONG((volatile ULONG *)(ext->Bar0 + 0x022438U)) & 0x1FU;
-            UINT32 ltcPerFbp = READ_REGISTER_ULONG((volatile ULONG *)(ext->Bar0 + 0x022450U)) & 0x1FU;
-            UINT32 gpcDis = READ_REGISTER_ULONG((volatile ULONG *)(ext->Bar0 + fuseBase + 0x1cU));
-            UINT32 fbpDis = READ_REGISTER_ULONG((volatile ULONG *)(ext->Bar0 + fuseBase + 0x14U));
-            UINT32 smPerTpc = (chip >= 0x160U) ? 2U : 1U;
-            UINT32 g;
-            if (numGpcs > 0U && numGpcs <= 16U && tpcPerGpc > 0U && tpcPerGpc <= 16U) {
+            UINT32 fuseBase = gcl_rs_gpu_topo_fuse_base(boot0, (ULONGLONG)ext->Bar0Len);
+            UINT32 numGpcs, g;
+            topoIn.num_gpcs_reg = READ_REGISTER_ULONG((volatile ULONG *)(ext->Bar0 + 0x022430U));
+            topoIn.tpc_per_gpc_reg = READ_REGISTER_ULONG((volatile ULONG *)(ext->Bar0 + 0x022434U));
+            topoIn.num_fbps_reg = READ_REGISTER_ULONG((volatile ULONG *)(ext->Bar0 + 0x022438U));
+            topoIn.ltc_per_fbp_reg = READ_REGISTER_ULONG((volatile ULONG *)(ext->Bar0 + 0x022450U));
+            topoIn.gpc_disable_mask = READ_REGISTER_ULONG((volatile ULONG *)(ext->Bar0 + fuseBase + 0x1cU));
+            topoIn.fbp_disable_mask = READ_REGISTER_ULONG((volatile ULONG *)(ext->Bar0 + fuseBase + 0x14U));
+            numGpcs = topoIn.num_gpcs_reg & 0x1FU;
+            if (numGpcs > 0U && numGpcs <= 16U) {
                 for (g = 0; g < numGpcs; g++) {
-                    UINT32 tpcDis, t;
-                    if (gpcDis & (1U << g)) continue;
-                    activeGpcs++;
-                    tpcDis = READ_REGISTER_ULONG((volatile ULONG *)(ext->Bar0 + fuseBase + 0x38U + g * 4U));
-                    for (t = 0; t < tpcPerGpc; t++) {
-                        if (!(tpcDis & (1U << t))) activeTpcs++;
-                    }
+                    if (topoIn.gpc_disable_mask & (1U << g)) continue;
+                    topoIn.tpc_disable_masks[g] = READ_REGISTER_ULONG((volatile ULONG *)(ext->Bar0 + fuseBase + 0x38U + g * 4U));
                 }
-                smCount = activeTpcs * smPerTpc;
             }
-            if (numFbps > 0U && numFbps <= 16U) {
-                for (g = 0; g < numFbps; g++) {
-                    if (!(fbpDis & (1U << g))) activeFbps++;
-                }
-                busBits = activeFbps * 64U;
-                if (ltcPerFbp == 0U || ltcPerFbp > 8U) ltcPerFbp = 2U;
-                activeLtcs = activeFbps * ltcPerFbp;
-                l2Bytes = (ULONGLONG)activeLtcs * ((chip >= 0x190U) ? (4ULL * 1024ULL * 1024ULL) : (512ULL * 1024ULL));
-            }
+            gcl_rs_decode_gpu_topo(&topoIn, &topoOut);
         }
         rep[2] = (ULONGLONG)boot0;
         rep[3] = (ULONGLONG)ext->Hw.BoardId;
-        rep[4] = (ULONGLONG)smCount;
-        rep[5] = l2Bytes;
-        rep[6] = (ULONGLONG)busBits;
-        rep[7] = (ULONGLONG)activeGpcs | ((ULONGLONG)activeTpcs << 16) |
-                 ((ULONGLONG)activeFbps << 32) | ((ULONGLONG)activeLtcs << 48);
+        rep[4] = (ULONGLONG)topoOut.sm_count;
+        rep[5] = topoOut.l2_bytes;
+        rep[6] = (ULONGLONG)topoOut.bus_bits;
+        rep[7] = topoOut.packed_counts;
 
     } else if (hdr[1] == GCL6_OP_HW_BOOT) {
         NTSTATUS bst = GclHwWaitReady(&ext->Hw, 25000U);

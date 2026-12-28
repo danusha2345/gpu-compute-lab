@@ -256,6 +256,8 @@ extern u32  gcl_bar1_is_ampere(u32 boot0);
 extern u32  gcl_bar1_inv_cmd(u32 boot0);
 extern u32  gcl_bar1_plan(u64 bar1_len, u64 vram_bytes, u64 vram_free_base, u64 vram_free_limit, u64 span_start_page, u64 span_pages, GCL_BAR1_PLAN *out);
 extern u32  gcl_bar1_slide_base(u64 cur_base, u64 map_bytes, u64 vram_free_limit, u64 target_pa, u64 length, u64 *out_new_base);
+extern u32  gcl_rs_bar1_diff_slide_range(u64 old_base_2m, u64 new_base_2m, u32 slot_count, u32 force_all, u32 *out_dirty_start, u32 *out_dirty_count);
+extern u32  gcl_rs_bar1_slot_needs_write(u64 cached_slot_pa, u64 new_slot_pa, u32 force_all);
 extern u32  gcl_bar1_rebind_seq(u32 boot0, u32 block_reg, u64 fb_len, u64 root_pa, GCL_BAR1_REBIND_SEQ *out);
 extern u64  gcl_bar1_pd0_slot_offset(u64 page_2m_index);
 extern u32  gcl_bar1_build_tables(const GCL_BAR1_PLAN *plan, u64 *pd2_out, u64 *pd1_out, u64 *pd0_out, size_t pd0_cap_u64);
@@ -1969,6 +1971,7 @@ static VOID GclBar1SetupWindow(_Inout_ GCL_HW_CTX *Hw)
     Hw->Bar1RootPa = 0ULL;
     Hw->Bar1SavedRoot = 0ULL;
     Hw->Bar1WindowActive = FALSE;
+    Hw->Bar1WindowValid = FALSE;
     Hw->Bar1Diag = 0ULL;
 
     if (!Hw->VramReady || !Hw->Bar1 || Hw->Bar1Len < (4ULL << 20) || Hw->VramBytes < (64ULL << 20)) {
@@ -2096,6 +2099,7 @@ out_win:
 static VOID GclBar1RestoreWindow(_Inout_ GCL_HW_CTX *Hw)
 {
     u32 savedWin, blkReg;
+    Hw->Bar1WindowValid = FALSE;
     if (!Hw->Bar1WindowActive || !Hw->Bar1RootPa) return;
     Hw->Bar1WindowActive = FALSE;
     blkReg = MmioR32(Hw, 0x00b80f40U);
@@ -2109,31 +2113,42 @@ static VOID GclBar1RestoreWindow(_Inout_ GCL_HW_CTX *Hw)
 
 BOOLEAN GclBar1SlideWindow(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG TargetPa, _In_ ULONGLONG Length)
 {
-    u64 newBase = 0ULL, i;
-    u32 savedWin, slideRes;
+    u64 oldBase = 0ULL, newBase = 0ULL;
+    u32 savedWin, slideRes, slotCount, forceAll;
+    u32 dirtyStart = 0U, dirtyCount = 0U, slotIdx, writtenSlots = 0U;
     GCL_BAR1_REBIND_SEQ seq;
     u32 invCmd, invPdb, invUpper;
     BOOLEAN writePdb;
     ULONG polls;
 
     if (!Hw || !Hw->HwReady || !Hw->Bar1WindowActive || !Hw->Bar1Pd0Pa || !Hw->Bar1MappedBytes) return FALSE;
-    slideRes = gcl_bar1_slide_base(Hw->Bar1MappedBasePa, Hw->Bar1MappedBytes, Hw->VramFreeLimit, TargetPa, Length, &newBase);
-    if (slideRes == 1U) return TRUE;
+    slotCount = (u32)(Hw->Bar1MappedBytes >> 21);
+    oldBase = Hw->Bar1MappedBasePa;
+    slideRes = gcl_bar1_slide_base(oldBase, Hw->Bar1MappedBytes, Hw->VramFreeLimit, TargetPa, Length, &newBase);
     if (slideRes == 0U) return FALSE;
+    forceAll = Hw->Bar1WindowValid ? 0U : 1U;
+    if (!gcl_rs_bar1_diff_slide_range(oldBase, newBase, slotCount, forceAll, &dirtyStart, &dirtyCount) ||
+        dirtyCount == 0U) {
+        return TRUE;
+    }
 
     ExAcquireFastMutex(&Hw->SubmitLock);
     if (!Hw->Bar1WindowActive) {
         ExReleaseFastMutex(&Hw->SubmitLock);
         return FALSE;
     }
-    slideRes = gcl_bar1_slide_base(Hw->Bar1MappedBasePa, Hw->Bar1MappedBytes, Hw->VramFreeLimit, TargetPa, Length, &newBase);
-    if (slideRes == 1U) {
-        ExReleaseFastMutex(&Hw->SubmitLock);
-        return TRUE;
-    }
+    slotCount = (u32)(Hw->Bar1MappedBytes >> 21);
+    oldBase = Hw->Bar1MappedBasePa;
+    slideRes = gcl_bar1_slide_base(oldBase, Hw->Bar1MappedBytes, Hw->VramFreeLimit, TargetPa, Length, &newBase);
     if (slideRes == 0U) {
         ExReleaseFastMutex(&Hw->SubmitLock);
         return FALSE;
+    }
+    forceAll = Hw->Bar1WindowValid ? 0U : 1U;
+    if (!gcl_rs_bar1_diff_slide_range(oldBase, newBase, slotCount, forceAll, &dirtyStart, &dirtyCount) ||
+        dirtyCount == 0U) {
+        ExReleaseFastMutex(&Hw->SubmitLock);
+        return TRUE;
     }
 
     savedWin = MmioR32(Hw, GCL_WINDOW);
@@ -2142,44 +2157,53 @@ BOOLEAN GclBar1SlideWindow(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG TargetPa, _In_
         return FALSE;
     }
 
-    for (i = 0; i < (Hw->Bar1MappedBytes >> 21); i++) {
-        u64 pte = gcl_mmu_bar1_pte_vid(newBase + (i << 21));
-        u64 slotOff = gcl_bar1_pd0_slot_offset(i);
-        GclBar1PraminW64(Hw, Hw->Bar1Pd0Pa + slotOff, pte);
+    for (slotIdx = dirtyStart; slotIdx < dirtyStart + dirtyCount; slotIdx++) {
+        u64 oldSlotPa = oldBase + ((u64)slotIdx << 21);
+        u64 newSlotPa = newBase + ((u64)slotIdx << 21);
+        if (gcl_rs_bar1_slot_needs_write(oldSlotPa, newSlotPa, forceAll)) {
+            u64 pte = gcl_mmu_bar1_pte_vid(newSlotPa);
+            u64 slotOff = gcl_bar1_pd0_slot_offset((u64)slotIdx);
+            GclBar1PraminW64(Hw, Hw->Bar1Pd0Pa + slotOff, pte);
+            writtenSlots++;
+        }
     }
-    (void)GclPraminFlush(Hw);
 
-    RtlZeroMemory(&seq, sizeof(seq));
-    if (gcl_bar1_rebind_seq(Hw->Boot0, MmioR32(Hw, 0x00b80f40U), Hw->VramBytes, Hw->Bar1RootPa, &seq)) {
-        invCmd = seq.InvCmd;
-        invPdb = seq.InvPdb;
-        invUpper = seq.InvUpper;
-        writePdb = (seq.WritePdbRegs != 0U);
-    } else {
-        invCmd = gcl_bar1_inv_cmd(Hw->Boot0);
-        writePdb = (invCmd != 0x80000003U);
-        invPdb = (u32)(((Hw->Bar1RootPa >> 12) & 0x0fffffffULL) << 4);
-        invUpper = (u32)((Hw->Bar1RootPa >> 40) & 0xfffffULL);
+    if (writtenSlots > 0U) {
+        (void)GclPraminFlush(Hw);
+
+        RtlZeroMemory(&seq, sizeof(seq));
+        if (gcl_bar1_rebind_seq(Hw->Boot0, MmioR32(Hw, 0x00b80f40U), Hw->VramBytes, Hw->Bar1RootPa, &seq)) {
+            invCmd = seq.InvCmd;
+            invPdb = seq.InvPdb;
+            invUpper = seq.InvUpper;
+            writePdb = (seq.WritePdbRegs != 0U);
+        } else {
+            invCmd = gcl_bar1_inv_cmd(Hw->Boot0);
+            writePdb = (invCmd != 0x80000003U);
+            invPdb = (u32)(((Hw->Bar1RootPa >> 12) & 0x0fffffffULL) << 4);
+            invUpper = (u32)((Hw->Bar1RootPa >> 40) & 0xfffffULL);
+        }
+        for (polls = 0; polls < 40000U; polls++) {
+            if ((MmioR32(Hw, GCL_INV_CMD) & 0x80000000U) == 0U) break;
+            YieldProcessor();
+        }
+        KeMemoryBarrier();
+        if (writePdb) {
+            MmioW32(Hw, GCL_INV_PDB, invPdb);
+            MmioW32(Hw, GCL_INV_UPPER, invUpper);
+        }
+        MmioW32(Hw, GCL_INV_CMD, invCmd);
+        for (polls = 0; polls < 40000U; polls++) {
+            if ((MmioR32(Hw, GCL_INV_CMD) & 0x80000000U) == 0U) break;
+            YieldProcessor();
+        }
+        KeMemoryBarrier();
     }
-    for (polls = 0; polls < 40000U; polls++) {
-        if ((MmioR32(Hw, GCL_INV_CMD) & 0x80000000U) == 0U) break;
-        YieldProcessor();
-    }
-    KeMemoryBarrier();
-    if (writePdb) {
-        MmioW32(Hw, GCL_INV_PDB, invPdb);
-        MmioW32(Hw, GCL_INV_UPPER, invUpper);
-    }
-    MmioW32(Hw, GCL_INV_CMD, invCmd);
-    for (polls = 0; polls < 40000U; polls++) {
-        if ((MmioR32(Hw, GCL_INV_CMD) & 0x80000000U) == 0U) break;
-        YieldProcessor();
-    }
-    KeMemoryBarrier();
 
     MmioW32(Hw, GCL_WINDOW, savedWin);
     (void)MmioR32(Hw, GCL_WINDOW);
     Hw->Bar1MappedBasePa = newBase;
+    Hw->Bar1WindowValid = TRUE;
     ExReleaseFastMutex(&Hw->SubmitLock);
     return TRUE;
 }

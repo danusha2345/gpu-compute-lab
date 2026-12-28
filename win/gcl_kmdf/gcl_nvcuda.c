@@ -1395,6 +1395,57 @@ extern int32_t gcl_cuda_rs_graph_aux_release_plan(uint8_t kind, uint8_t flags, u
 extern int32_t gcl_cuda_rs_graph_alloc_slot_plan(int32_t has_graph, uint32_t current_count, uint32_t max_nodes, gcl_rs_graph_slot_alloc_plan *out);
 extern int32_t gcl_cuda_rs_graph_clone_aux_flags(uint8_t kind, uint8_t src_flags, uint64_t src, uint64_t dst, uint64_t len, uint32_t w, uint32_t h, gcl_rs_graph_aux_clone_plan *out);
 
+#define GCL_RS_GRAPH_UPDATE_SUCCESS           0U
+#define GCL_RS_GRAPH_UPDATE_ERROR             1U
+#define GCL_RS_GRAPH_UPDATE_TOPOLOGY_CHANGED  2U
+#define GCL_RS_GRAPH_UPDATE_NODE_TYPE_CHANGED 3U
+
+#define GCL_RS_CAP_OP_BEGIN 0U
+#define GCL_RS_CAP_OP_END   1U
+#define GCL_RS_CAP_OP_QUERY 2U
+
+typedef struct {
+    uint32_t old_node_count;
+    uint32_t new_node_count;
+    uint32_t old_edge_count;
+    uint32_t new_edge_count;
+    uint32_t aux_stride;
+    uint32_t aux_kind_off;
+    uint32_t aux_orig_kind_off;
+    uint32_t _pad;
+    const uint32_t *old_edges;
+    const uint32_t *new_edges;
+    const uint8_t  *old_aux;
+    const uint8_t  *new_aux;
+    const uint8_t  *old_node_stream;
+    const uint8_t  *new_node_stream;
+    const int32_t  *old_node_max_xdep;
+    const int32_t  *new_node_max_xdep;
+} gcl_rs_graph_exec_update_in;
+
+typedef struct {
+    uint32_t update_result;
+    int32_t  cuda_rc;
+    uint32_t error_node_idx;
+    uint32_t kernel_node_count;
+    uint32_t aux_node_count;
+    uint8_t  fast_patch_eligible;
+    uint8_t  needs_reinstantiate;
+    uint8_t  _pad[2];
+} gcl_rs_graph_exec_update_plan;
+typedef char gcl_rs_graph_exec_update_plan_size_check[(sizeof(gcl_rs_graph_exec_update_plan) == 24) ? 1 : -1];
+
+typedef struct {
+    int32_t  cuda_rc;
+    uint32_t next_state;
+    uint32_t capture_status;
+    int32_t  effective_mode;
+} gcl_rs_graph_capture_mode_plan;
+typedef char gcl_rs_graph_capture_mode_plan_size_check[(sizeof(gcl_rs_graph_capture_mode_plan) == 16) ? 1 : -1];
+
+extern int32_t gcl_cuda_rs_graph_exec_update_plan(const gcl_rs_graph_exec_update_in *inp, gcl_rs_graph_exec_update_plan *out);
+extern int32_t gcl_cuda_rs_graph_validate_capture_mode(uint32_t op, uint32_t cur_state, int32_t mode, int32_t stream_matches_origin, int32_t stream_is_captured, int32_t has_graph_arg, gcl_rs_graph_capture_mode_plan *out);
+
 /* dev_arch Stage 4 FFI */
 extern uint64_t gcl_cuda_rs_mem_info_headroom(uint64_t total_vram_bytes);
 extern int32_t  gcl_cuda_rs_copy_sass_supported(uint32_t boot0);
@@ -11280,12 +11331,16 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuStreamBeginCapture_v2(CUstream hStream, int mode) {
-    if (g_capturing) return (CUresult)900 /* CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED */;
+    gcl_rs_graph_capture_mode_plan cplan;
+    if (!gcl_cuda_rs_graph_validate_capture_mode(
+            GCL_RS_CAP_OP_BEGIN, (uint32_t)g_capturing, mode, 1, 0, 1, &cplan))
+        return CUDA_ERROR_INVALID_VALUE;
+    if (cplan.cuda_rc != CUDA_SUCCESS) return (CUresult)cplan.cuda_rc;
     uint64_t cap_id = 0ULL;
     CUresult crc = (CUresult)gcl_cuda_rs_stream_begin_capture((uint64_t)(uintptr_t)hStream, mode, &cap_id);
     if (crc != CUDA_SUCCESS) return crc;
     g_capture_id = cap_id ? cap_id : (uint64_t)InterlockedIncrement64(&g_capture_seq);
-    g_capturing = 1;
+    g_capturing = (int)cplan.next_state;
     g_cap_ev_rec = 0; g_cap_ev_wait = 0; g_cap_nstreams = 0;
     for (int i = 0; i < 32; ++i) { g_cap_stream_last[i] = -1; g_cap_stream_xdep[i] = -1; }
     gcl_cap_track_stream(hStream);
@@ -11307,8 +11362,13 @@ DLLEXPORT CUresult cuStreamBeginCapture_v2(CUstream hStream, int mode) {
 }
 DLLEXPORT CUresult cuStreamBeginCapture(CUstream hStream, int mode) { return cuStreamBeginCapture_v2(hStream, mode); }
 DLLEXPORT CUresult cuStreamEndCapture(CUstream hStream, CUgraph *phGraph) {
-    if (!phGraph || !g_capturing || !g_cap_graph) return CUDA_ERROR_INVALID_VALUE;
-    if (!g_cap_nstreams || (uintptr_t)hStream != g_cap_streams[0]) return (CUresult)903;
+    int stream_ok = (g_cap_nstreams != 0U && (uintptr_t)hStream == g_cap_streams[0]) ? 1 : 0;
+    int has_graph = (phGraph != NULL && g_cap_graph != NULL) ? 1 : 0;
+    gcl_rs_graph_capture_mode_plan cplan;
+    if (!gcl_cuda_rs_graph_validate_capture_mode(
+            GCL_RS_CAP_OP_END, (uint32_t)g_capturing, 0, stream_ok, stream_ok, has_graph, &cplan))
+        return CUDA_ERROR_INVALID_VALUE;
+    if (cplan.cuda_rc != CUDA_SUCCESS) return (CUresult)cplan.cuda_rc;
     (void)gcl_cuda_rs_stream_end_capture((uint64_t)(uintptr_t)hStream);
     if (gcl_graph_prof_on() && g_cap_graph->count >= 16) {
         uint32_t max_smem = 0, max_lmem = 0, max_regs = 0;
@@ -11343,9 +11403,12 @@ DLLEXPORT CUresult cuStreamEndCapture(CUstream hStream, CUgraph *phGraph) {
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuStreamIsCapturing(CUstream hStream, int *captureStatus) {
-    (void)hStream;
-    if (captureStatus) *captureStatus = gcl_is_capturing(hStream);
-    return CUDA_SUCCESS;
+    gcl_rs_graph_capture_mode_plan cplan;
+    if (!gcl_cuda_rs_graph_validate_capture_mode(
+            GCL_RS_CAP_OP_QUERY, (uint32_t)g_capturing, 0, 0, gcl_is_capturing(hStream), 0, &cplan))
+        return CUDA_ERROR_INVALID_VALUE;
+    if (captureStatus) *captureStatus = (int)cplan.capture_status;
+    return (CUresult)cplan.cuda_rc;
 }
 DLLEXPORT CUresult cuStreamWaitEvent(CUstream hStream, CUevent hEvent, unsigned int Flags) {
     if (Flags & ~1U) return CUDA_ERROR_INVALID_VALUE;
@@ -12542,24 +12605,29 @@ DLLEXPORT CUresult cuGraphExecUpdate(CUgraphExec hGraphExec, CUgraph hGraph, CUg
     gcl_graph *ex = (gcl_graph *)hGraphExec;
     gcl_graph *src = (gcl_graph *)hGraph;
     if (gcl_graph_prof_on()) fprintf(stderr, "[update] %u -> %u\n", ex->count, src->count);
-    if (ex->count != src->count || ex->edge_count != src->edge_count ||
-        memcmp(ex->edges, src->edges, ex->edge_count * sizeof(ex->edges[0]))) {
-        if (updateResult_out) *updateResult_out = 2; /* TOPOLOGY_CHANGED */
-        if (hErrorNode_out) *hErrorNode_out = NULL;
-        return (CUresult)910; /* CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE */
-    }
-    for (uint32_t i = 0; i < ex->count; i++) {
-        uint8_t ex_kind = ex->aux[i].orig_kind ? ex->aux[i].orig_kind : ex->aux[i].kind;
-        if (ex_kind != src->aux[i].kind) {
-            if (updateResult_out) *updateResult_out = 3; /* NODE_TYPE_CHANGED */
-            if (hErrorNode_out) *hErrorNode_out = src->meta ? (CUgraphNode)&src->meta->refs[i] : NULL;
-            return (CUresult)910; /* CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE */
+    gcl_rs_graph_exec_update_in uin = {
+        ex->count, src->count,
+        ex->edge_count, src->edge_count,
+        (uint32_t)sizeof(ex->aux[0]),
+        (uint32_t)offsetof(gcl_graph_aux, kind),
+        (uint32_t)offsetof(gcl_graph_aux, orig_kind),
+        0U,
+        ex->edges, src->edges,
+        (const uint8_t *)ex->aux, (const uint8_t *)src->aux,
+        ex->node_stream, src->node_stream,
+        ex->node_max_xdep, src->node_max_xdep
+    };
+    gcl_rs_graph_exec_update_plan uplan;
+    if (!gcl_cuda_rs_graph_exec_update_plan(&uin, &uplan))
+        return CUDA_ERROR_INVALID_VALUE;
+    if (uplan.update_result != GCL_RS_GRAPH_UPDATE_SUCCESS) {
+        if (updateResult_out) *updateResult_out = (int)uplan.update_result;
+        if (hErrorNode_out) {
+            *hErrorNode_out = (uplan.error_node_idx != 0xFFFFFFFFU && src->meta)
+                ? (CUgraphNode)&src->meta->refs[uplan.error_node_idx]
+                : NULL;
         }
-        if (ex->node_stream[i] != src->node_stream[i] || ex->node_max_xdep[i] != src->node_max_xdep[i]) {
-            if (updateResult_out) *updateResult_out = 2; /* TOPOLOGY_CHANGED */
-            if (hErrorNode_out) *hErrorNode_out = src->meta ? (CUgraphNode)&src->meta->refs[i] : NULL;
-            return (CUresult)910; /* CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE */
-        }
+        return (CUresult)uplan.cuda_rc;
     }
     for (uint32_t i = 0; i < ex->count; i++) {
         gcl_graph_aux new_aux;
@@ -14132,12 +14200,16 @@ DLLEXPORT CUresult cuGraphExecNodeSetParams(CUgraphExec hGraphExec, CUgraphNode 
 DLLEXPORT CUresult cuStreamBeginCaptureToGraph(CUstream hStream, CUgraph hGraph, const CUgraphNode *deps, const void *depData, size_t ndeps, int mode) {
     (void)deps; (void)depData; (void)ndeps;
     if (!hGraph) return CUDA_ERROR_INVALID_VALUE;
-    if (g_capturing) return (CUresult)900 /* CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED */;
+    gcl_rs_graph_capture_mode_plan cplan;
+    if (!gcl_cuda_rs_graph_validate_capture_mode(
+            GCL_RS_CAP_OP_BEGIN, (uint32_t)g_capturing, mode, 1, 0, 1, &cplan))
+        return CUDA_ERROR_INVALID_VALUE;
+    if (cplan.cuda_rc != CUDA_SUCCESS) return (CUresult)cplan.cuda_rc;
     uint64_t cap_id = 0ULL;
     CUresult crc = (CUresult)gcl_cuda_rs_stream_begin_capture((uint64_t)(uintptr_t)hStream, mode, &cap_id);
     if (crc != CUDA_SUCCESS) return crc;
     g_capture_id = cap_id ? cap_id : (uint64_t)InterlockedIncrement64(&g_capture_seq);
-    g_capturing = 1;
+    g_capturing = (int)cplan.next_state;
     g_cap_ev_rec = 0; g_cap_ev_wait = 0; g_cap_nstreams = 0;
     for (int i = 0; i < 32; ++i) { g_cap_stream_last[i] = -1; g_cap_stream_xdep[i] = -1; }
     gcl_cap_track_stream(hStream);

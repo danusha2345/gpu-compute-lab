@@ -30,8 +30,29 @@ jobs:
           cargo test --lib --manifest-path win/gcl_intel_rs/Cargo.toml
           cargo test --lib --manifest-path win/gcl_amd_rs/Cargo.toml
 
-      - name: Build AMD HIP cdylib (gcl_amd_rs)
-        run: cargo build --release --manifest-path win/gcl_amd_rs/Cargo.toml
+      - name: Build Intel Level Zero & AMD HIP cdylibs
+        run: |
+          cargo build --release --manifest-path win/gcl_intel_rs/Cargo.toml
+          cargo build --release --manifest-path win/gcl_amd_rs/Cargo.toml
+
+      - name: Compile & run cross-platform C loaders (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          gcc -O2 -Wall -Wextra win/gcl_intel_kmd/test_ze_loader.c -o test_ze_loader -ldl
+          ./test_ze_loader target/release/libgcl_intel_rs.so
+          gcc -O2 -Wall -Wextra win/gcl_amd_kmd/test_hip_loader.c -o test_hip_loader -ldl
+          ./test_hip_loader target/release/libgcl_amd_rs.so
+
+      - name: Compile & run cross-platform C loaders (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VSDIR=%%i"
+          call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat"
+          cl.exe /nologo /W4 /O2 win\gcl_intel_kmd\test_ze_loader.c /Fe:test_ze_loader.exe
+          test_ze_loader.exe target\release\gcl_intel_rs.dll
+          cl.exe /nologo /W4 /O2 win\gcl_amd_kmd\test_hip_loader.c /Fe:test_hip_loader.exe
+          test_hip_loader.exe target\release\gcl_amd_rs.dll
 
       - name: Multi-vendor virtual selftests & 2-GPU P2P-LLM bench
         run: |

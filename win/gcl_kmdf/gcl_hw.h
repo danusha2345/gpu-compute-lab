@@ -193,6 +193,7 @@ typedef struct _GCL_HW_CTX {
     ULONGLONG Bar1SavedRoot;
     ULONGLONG Bar1Diag;
     BOOLEAN Bar1WindowActive;
+    BOOLEAN Bar1WindowValid;
     BOOLEAN MultiGpu;
     ULONGLONG Bar3Pa;
     ULONG PciBdf;

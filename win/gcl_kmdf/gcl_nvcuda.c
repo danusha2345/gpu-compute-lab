@@ -848,6 +848,58 @@ extern uint32_t gcl_cuda_rs_array_bpe(int32_t fmt);
 extern uint32_t gcl_cuda_rs_plan_d2d_2d_overlap(uint64_t sd, uint64_t dd, size_t sp, size_t dp, size_t width, size_t height);
 extern int32_t gcl_cuda_rs_plan_memset2d(uint64_t dst, size_t pitch, size_t width, size_t height, size_t elem_bytes, int32_t *out_is_contiguous, uint64_t *out_total_elems);
 extern uint32_t gcl_cuda_rs_plan_memset_doubling(size_t bytes, int32_t is_zero, size_t zero_slice_bytes, size_t nonzero_seed_bytes, gcl_rs_memset_step *out_steps, size_t out_cap);
+typedef struct {
+    uint64_t core_va;
+    size_t head_bytes;
+    size_t core_bytes;
+    size_t tail_bytes;
+    uint32_t vec4_count;
+    uint32_t gx;
+    uint32_t bx;
+    int32_t is_fully_aligned;
+} gcl_rs_memset_gr_async_plan;
+typedef char gcl_rs_memset_gr_async_plan_size_check[(sizeof(gcl_rs_memset_gr_async_plan) == 48) ? 1 : -1];
+extern int32_t gcl_cuda_rs_plan_memset_gr_async(uint64_t dst_va, uint64_t off, uint64_t buf_len, size_t bytes, gcl_rs_memset_gr_async_plan *out);
+#define GCL_RS_PEER3D_EMPTY  0U
+#define GCL_RS_PEER3D_1D     1U
+#define GCL_RS_PEER3D_PLANES 2U
+#define GCL_RS_PEER3D_ROWS   3U
+typedef struct {
+    uint64_t src_base;
+    uint64_t src_off;
+    uint64_t src_buf_len;
+    size_t src_x;
+    size_t src_y;
+    size_t src_z;
+    size_t src_pitch;
+    size_t src_height;
+    uint64_t dst_base;
+    uint64_t dst_off;
+    uint64_t dst_buf_len;
+    size_t dst_x;
+    size_t dst_y;
+    size_t dst_z;
+    size_t dst_pitch;
+    size_t dst_height;
+    size_t width_in_bytes;
+    size_t height;
+    size_t depth;
+} gcl_rs_memcpy3d_peer_in;
+typedef struct {
+    uint64_t src_first;
+    uint64_t dst_first;
+    size_t src_slice_stride;
+    size_t dst_slice_stride;
+    size_t lines_per_slice;
+    size_t line_bytes;
+    size_t depth;
+    size_t total_bytes;
+    uint32_t mode;
+    uint32_t pad;
+} gcl_rs_memcpy3d_peer_plan;
+typedef char gcl_rs_memcpy3d_peer_in_size_check[(sizeof(gcl_rs_memcpy3d_peer_in) == 152) ? 1 : -1];
+typedef char gcl_rs_memcpy3d_peer_plan_size_check[(sizeof(gcl_rs_memcpy3d_peer_plan) == 72) ? 1 : -1];
+extern int32_t gcl_cuda_rs_plan_memcpy3d_peer(const gcl_rs_memcpy3d_peer_in *inp, gcl_rs_memcpy3d_peer_plan *out);
 
 #define GCL_RS_UM_OK            0U
 #define GCL_RS_UM_REJ_N32       1U
@@ -5362,8 +5414,13 @@ static int gcl_fill_is_concurrent(gcl_drv_dev *dc, CUstream st) {
 static CUresult gcl_memset_gr_async(CUdeviceptr dstDevice, uint32_t pat32, size_t bytes, CUstream st) {
     uint64_t off = 0;
     gcl_drv_buf *b = find_buf_cur_first(dstDevice, &off);
-    if (!b || off >= b->len || bytes > b->len - off)
+    if (!b)
         return CUDA_ERROR_INVALID_VALUE;
+    gcl_rs_memset_gr_async_plan mplan;
+    if (!gcl_cuda_rs_plan_memset_gr_async((uint64_t)dstDevice, off, b->len, bytes, &mplan))
+        return CUDA_ERROR_INVALID_VALUE;
+    if (!mplan.is_fully_aligned || mplan.core_bytes == 0U || mplan.gx == 0U)
+        return CUDA_ERROR_NOT_READY;
     gcl_drv_dev *dc = &g_devs[b->dev];
     /* Ensure h2d_ring (and permanent 64 KiB read-only zero slice) BEFORE taking dev_cs
      * to respect the global lock order: g_cs -> dev_cs. */
@@ -14287,28 +14344,9 @@ static CUresult gcl_peer_rows(int src, int dst, CUdeviceptr from, CUdeviceptr to
 }
 
 /* CUDA_MEMCPY3D_PEER has the CUDA_MEMCPY3D layout with the context
- * handles in the two reserved pointer slots. Check both volumes before
- * issuing any transfer, including on replay after allocation changes. */
-static int gcl_peer_volume(CUdeviceptr base, int dev, size_t x, size_t y, size_t z,
-                           size_t pitch, size_t rows, size_t w, size_t h, size_t depth,
-                           CUdeviceptr *first, size_t *stride) {
-    if (pitch < w || x > pitch - w || y > SIZE_MAX - h) return 0;
-    if (!rows && depth == 1 && !z) rows = y + h;
-    if (rows < y + h || rows > SIZE_MAX / pitch) return 0;
-    *stride = pitch * rows;
-    uint64_t off = 0;
-    gcl_drv_buf *buf = find_buf_dev(base, dev, &off);
-    if (!buf || off >= buf->len) return 0;
-    size_t available = buf->len - off;
-    /* The in-slice end is bounded by the validated pitch * rows. */
-    size_t end = (y + h - 1) * pitch + x + w;
-    if (available < end || available - 1 > UINT64_MAX - base) return 0;
-    size_t last = (available - end) / *stride;
-    if (z > last || depth - 1 > last - z) return 0;
-    *first = base + z * *stride + y * pitch + x;
-    return 1;
-}
-
+ * handles in the two reserved pointer slots. Check both volumes via
+ * Rust `gcl_cuda_rs_plan_memcpy3d_peer` before issuing any transfer,
+ * including on replay after allocation changes. */
 static CUresult gcl_peer3d(const void *p, CUstream stream, int capture) {
     if (!p) return CUDA_ERROR_INVALID_VALUE;
     gcl_cuda_memcpy3d desc;
@@ -14321,12 +14359,19 @@ static CUresult gcl_peer3d(const void *p, CUstream stream, int capture) {
     int src = gcl_context_ordinal((CUcontext)c->reserved0);
     int dst = gcl_context_ordinal((CUcontext)c->reserved1);
     if (src < 0 || dst < 0) return CUDA_ERROR_INVALID_CONTEXT;
-    CUdeviceptr from, to;
-    size_t ss, ds;
-    if (!gcl_peer_volume(c->srcDevice, src, c->srcXInBytes, c->srcY, c->srcZ,
-                         c->srcPitch, c->srcHeight, w, h, depth, &from, &ss) ||
-        !gcl_peer_volume(c->dstDevice, dst, c->dstXInBytes, c->dstY, c->dstZ,
-                         c->dstPitch, c->dstHeight, w, h, depth, &to, &ds))
+    uint64_t src_off = 0, dst_off = 0;
+    gcl_drv_buf *sbuf = find_buf_dev(c->srcDevice, src, &src_off);
+    gcl_drv_buf *dbuf = find_buf_dev(c->dstDevice, dst, &dst_off);
+    if (!sbuf || !dbuf) return CUDA_ERROR_INVALID_VALUE;
+    gcl_rs_memcpy3d_peer_in pin = {
+        (uint64_t)c->srcDevice, src_off, sbuf->len,
+        c->srcXInBytes, c->srcY, c->srcZ, c->srcPitch, c->srcHeight,
+        (uint64_t)c->dstDevice, dst_off, dbuf->len,
+        c->dstXInBytes, c->dstY, c->dstZ, c->dstPitch, c->dstHeight,
+        w, h, depth
+    };
+    gcl_rs_memcpy3d_peer_plan plan;
+    if (!gcl_cuda_rs_plan_memcpy3d_peer(&pin, &plan))
         return CUDA_ERROR_INVALID_VALUE;
     if (capture) {
         if (!g_cap_graph || g_cap_graph->count >= GCL_MAX_GRAPH_NODES)
@@ -14341,23 +14386,25 @@ static CUresult gcl_peer3d(const void *p, CUstream stream, int capture) {
         g_cap_graph->aux[idx].flags |= GCL_AUX_FLAG_OWNED_SRC;
         return CUDA_SUCCESS;
     }
-    /* Coalesce only when neither side includes padding in the copy. */
-    size_t lines = h, bytes = w;
-    if (c->srcPitch == w && c->dstPitch == w) {
-        lines = 1;
-        bytes = h * w;
-        if (ss == bytes && ds == bytes)
-            return gcl_memcpy_peer_devs(to, dst, from, src, bytes * depth);
-    }
+    if (plan.mode == GCL_RS_PEER3D_EMPTY) return CUDA_SUCCESS;
+    if (plan.mode == GCL_RS_PEER3D_1D)
+        return gcl_memcpy_peer_devs((CUdeviceptr)plan.dst_first, dst,
+                                    (CUdeviceptr)plan.src_first, src, plan.total_bytes);
+    size_t lines = plan.lines_per_slice;
+    size_t bytes = plan.line_bytes;
+    size_t ss = plan.src_slice_stride;
+    size_t ds = plan.dst_slice_stride;
+    CUdeviceptr from = (CUdeviceptr)plan.src_first;
+    CUdeviceptr to = (CUdeviceptr)plan.dst_first;
     if (src != dst) {
         int used;
         AcquireSRWLockExclusive(&gcl_peer_transfer);
         CUresult rc = gcl_peer_rows(src, dst, from, to, c->srcPitch, c->dstPitch,
-                                    ss, ds, lines, depth, bytes, &used);
+                                    ss, ds, lines, plan.depth, bytes, &used);
         ReleaseSRWLockExclusive(&gcl_peer_transfer);
         if (used || rc != CUDA_SUCCESS) return rc;
     }
-    for (size_t z = 0; z < depth; ++z) {
+    for (size_t z = 0; z < plan.depth; ++z) {
         for (size_t y = 0; y < lines; ++y) {
             CUresult r = gcl_memcpy_peer_devs(to + z * ds + y * c->dstPitch, dst,
                                               from + z * ss + y * c->srcPitch, src, bytes);

@@ -1361,6 +1361,44 @@ pub extern "C" fn gcl_cuda_rs_plan_memset_doubling(
     )
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_plan_memset_gr_async(
+    dst_va: u64,
+    off: u64,
+    buf_len: u64,
+    bytes: usize,
+    out: *mut crate::mem_ops::MemsetGrAsyncPlan,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    match crate::mem_ops::plan_memset_gr_async(dst_va, off, buf_len, bytes) {
+        Some(p) => {
+            unsafe { *out = p };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_plan_memcpy3d_peer(
+    inp: *const crate::mem_ops::Memcpy3DPeerIn,
+    out: *mut crate::mem_ops::Memcpy3DPeerPlan,
+) -> i32 {
+    if inp.is_null() || !inp.is_aligned() || out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    let req = unsafe { &*inp };
+    match crate::mem_ops::plan_memcpy3d_peer(req) {
+        Some(p) => {
+            unsafe { *out = p };
+            1
+        }
+        None => 0,
+    }
+}
+
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_cuda_rs_dag_emit_k9_chain(

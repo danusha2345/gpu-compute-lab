@@ -1,5 +1,7 @@
-*.exe
+*.sys
+*.cat
 *.obj
+*.exe
 *.pdb
 *.ilk
 *.dll

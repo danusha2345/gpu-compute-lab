@@ -1,0 +1,62 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%ManufacturerName%
+CatalogFile=amd_kmd.cat
+DriverVer=12/28/2026,1.0.0.0
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+amd_kmd.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName%=Standard,NTamd64
+
+[Standard.NTamd64]
+; RDNA3 (gfx1100 / gfx1101)
+%DeviceDesc%=GclAmdKmd_Device, PCI\VEN_1002&DEV_744C
+%DeviceDesc%=GclAmdKmd_Device, PCI\VEN_1002&DEV_7448
+%DeviceDesc%=GclAmdKmd_Device, PCI\VEN_1002&DEV_747E
+; RDNA4 (gfx1201)
+%DeviceDesc%=GclAmdKmd_Device, PCI\VEN_1002&DEV_7550
+%DeviceDesc%=GclAmdKmd_Device, PCI\VEN_1002&DEV_7551
+; CDNA3 (gfx942: MI300A / MI300X / MI325X)
+%DeviceDesc%=GclAmdKmd_Device, PCI\VEN_1002&DEV_74A0
+%DeviceDesc%=GclAmdKmd_Device, PCI\VEN_1002&DEV_74A1
+%DeviceDesc%=GclAmdKmd_Device, PCI\VEN_1002&DEV_74A5
+
+[GclAmdKmd_Device.NT]
+CopyFiles=Drivers_Dir
+
+[Drivers_Dir]
+amd_kmd.sys
+
+[GclAmdKmd_Device.NT.Services]
+AddService = gcl_amd_kmd,%SPSVCINST_ASSOCSERVICE%, GclAmdKmd_Service_Inst
+
+[GclAmdKmd_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 3               ; SERVICE_DEMAND_START
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\amd_kmd.sys
+
+[GclAmdKmd_Device.NT.Wdf]
+KmdfService = gcl_amd_kmd, GclAmdKmd_wdfsect
+
+[GclAmdKmd_wdfsect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE= 0x00000002
+ManufacturerName="GCL6 Project"
+DiskName="GCL6 AMD GFX KMDF Installation Disk"
+DeviceDesc="GCL6 AMD GFX Compute KMDF Device"
+ServiceDesc="GCL6 AMD GFX Compute KMDF Service"

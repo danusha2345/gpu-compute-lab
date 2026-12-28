@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 
 #define NVAPI_OK                           0
@@ -16,6 +17,96 @@
 #define NVAPI_MAX_PHYSICAL_GPUS           64
 #define NVAPI_MAX_LOGICAL_GPUS            64
 #define GCL_NVAPI_MAX_DEVS                16
+
+/* WDDM / D3DKMT + GCL6 Escape definitions for live gcl_wddm.sys discovery & LUID sync */
+#define GCL_WDDM_ESC_MAGIC                0x364C4347u /* 'GCL6' */
+#define GCL_WDDM_ESC_QUERY_INFO           1u
+#define GCL_WDDM_ESC_QUERY_INFO_FULL      80u
+#define GCL_WDDM_MAX_ENUM_ADAPTERS        16u
+#define D3DKMT_ESCAPE_DRIVERPRIVATE       0u
+#define KMTQAITYPE_ADAPTERADDRESS         6u
+
+typedef UINT D3DKMT_HANDLE;
+
+typedef struct _GCL_D3DKMT_ADAPTERINFO {
+    D3DKMT_HANDLE hAdapter;
+    LUID          AdapterLuid;
+    ULONG         NumOfSources;
+    BOOL          bPresentMoveRegionsPreferred;
+} GCL_D3DKMT_ADAPTERINFO;
+
+typedef struct _GCL_D3DKMT_ENUMADAPTERS {
+    ULONG                  NumAdapters;
+    GCL_D3DKMT_ADAPTERINFO Adapters[GCL_WDDM_MAX_ENUM_ADAPTERS];
+} GCL_D3DKMT_ENUMADAPTERS;
+
+typedef struct _GCL_D3DKMT_ENUMADAPTERS2 {
+    ULONG                   NumAdapters;
+    GCL_D3DKMT_ADAPTERINFO *pAdapters;
+} GCL_D3DKMT_ENUMADAPTERS2;
+
+typedef struct _GCL_D3DKMT_CLOSEADAPTER {
+    D3DKMT_HANDLE hAdapter;
+} GCL_D3DKMT_CLOSEADAPTER;
+
+typedef struct _GCL_D3DDDI_ESCAPEFLAGS {
+    UINT Value;
+} GCL_D3DDDI_ESCAPEFLAGS;
+
+typedef struct _GCL_D3DKMT_ESCAPE {
+    D3DKMT_HANDLE          hAdapter;
+    D3DKMT_HANDLE          hDevice;
+    UINT                   Type;
+    GCL_D3DDDI_ESCAPEFLAGS Flags;
+    VOID                  *pPrivateDriverData;
+    UINT                   PrivateDriverDataSize;
+    D3DKMT_HANDLE          hContext;
+} GCL_D3DKMT_ESCAPE;
+
+typedef struct _GCL_D3DKMT_QUERYADAPTERINFO {
+    D3DKMT_HANDLE hAdapter;
+    UINT          Type;
+    VOID         *pPrivateDriverData;
+    UINT          PrivateDriverDataSize;
+} GCL_D3DKMT_QUERYADAPTERINFO;
+
+typedef struct _GCL_D3DKMT_ADAPTERADDRESS {
+    UINT BusNumber;
+    UINT DeviceNumber;
+    UINT FunctionNumber;
+} GCL_D3DKMT_ADAPTERADDRESS;
+
+typedef LONG (WINAPI *PFN_D3DKMTEnumAdapters2)(GCL_D3DKMT_ENUMADAPTERS2 *pData);
+typedef LONG (WINAPI *PFN_D3DKMTEnumAdapters)(GCL_D3DKMT_ENUMADAPTERS *pData);
+typedef LONG (WINAPI *PFN_D3DKMTCloseAdapter)(const GCL_D3DKMT_CLOSEADAPTER *pData);
+typedef LONG (WINAPI *PFN_D3DKMTEscape)(const GCL_D3DKMT_ESCAPE *pData);
+typedef LONG (WINAPI *PFN_D3DKMTQueryAdapterInfo)(const GCL_D3DKMT_QUERYADAPTERINFO *pData);
+
+typedef struct _GCL_WDDM_ESC_HEADER {
+    uint32_t magic;
+    uint32_t opcode;
+    uint32_t arg0;
+    uint32_t status;
+} GCL_WDDM_ESC_HEADER;
+
+typedef struct _GCL_WDDM_ESC_ADAPTER_INFO {
+    uint32_t magic;
+    uint32_t wddm_version;
+    uint16_t vendor_id;
+    uint16_t device_id;
+    uint32_t node_count;
+    uint32_t segment_count;
+    uint32_t gpuva_bits;
+    uint32_t mcdm_compute_only;
+    uint32_t boot0;
+    uint64_t luid;
+    uint64_t vram_bytes;
+    uint64_t bar0_len;
+    uint64_t bar1_len;
+} GCL_WDDM_ESC_ADAPTER_INFO;
+
+typedef char gcl_nvapi_assert_hdr_sz[(sizeof(GCL_WDDM_ESC_HEADER) == 16u) ? 1 : -1];
+typedef char gcl_nvapi_assert_info_sz[(sizeof(GCL_WDDM_ESC_ADAPTER_INFO) == 64u) ? 1 : -1];
 
 typedef int NvAPI_Status;
 typedef unsigned int NvU32;
@@ -87,6 +178,8 @@ typedef struct {
     uint32_t sm_count;
     uint64_t total_mem_bytes;
     uint64_t free_mem_bytes;
+    uint64_t luid;
+    uint32_t boot0;
     int32_t  temp_c;
     uint32_t gpu_util;
     uint32_t mem_util;
@@ -141,6 +234,241 @@ static void load_nvcuda_sibling(void) {
     f_cuCtxGetCurrent = (pfn_cuCtxGetCurrent)GetProcAddress(g_cu_mod, "cuCtxGetCurrent");
     f_gclQueryTelemetry = (pfn_gclQueryTelemetry)GetProcAddress(g_cu_mod, "gclQueryTelemetry");
     f_gclQueryPciIds = (pfn_gclQueryPciIds)GetProcAddress(g_cu_mod, "gclQueryPciIds");
+}
+
+static uint64_t luid_to_u64(LUID luid) {
+    return ((uint64_t)(uint32_t)luid.HighPart << 32) | (uint64_t)luid.LowPart;
+}
+
+static int wddm_query_adapter_pci_addr(
+    PFN_D3DKMTQueryAdapterInfo pQuery,
+    D3DKMT_HANDLE hAdapter,
+    uint32_t *out_bus,
+    uint32_t *out_slot)
+{
+    if (!pQuery || hAdapter == 0u) return 0;
+    GCL_D3DKMT_ADAPTERADDRESS addr;
+    GCL_D3DKMT_QUERYADAPTERINFO qai;
+    memset(&addr, 0, sizeof(addr));
+    memset(&qai, 0, sizeof(qai));
+    qai.hAdapter = hAdapter;
+    qai.Type = KMTQAITYPE_ADAPTERADDRESS;
+    qai.pPrivateDriverData = &addr;
+    qai.PrivateDriverDataSize = (UINT)sizeof(addr);
+    if (pQuery(&qai) != 0) return 0;
+    if (addr.BusNumber == 0xFFFFFFFFu || addr.DeviceNumber == 0xFFFFu) return 0;
+    if (out_bus) *out_bus = (uint32_t)addr.BusNumber;
+    if (out_slot) *out_slot = (uint32_t)addr.DeviceNumber;
+    return 1;
+}
+
+static void wddm_fill_gpu_profile(
+    uint16_t device_id,
+    char *out_name,
+    size_t out_name_cap,
+    uint32_t *out_cc_maj,
+    uint32_t *out_cc_min,
+    uint32_t *out_sm)
+{
+    const char *known = NULL;
+    uint32_t maj = 8u, min = 6u, sm = 68u;
+    switch (device_id) {
+        case 0x2206u: known = "NVIDIA GeForce RTX 3080 (GCL6 WDDM)"; maj = 8u; min = 6u; sm = 68u; break;
+        case 0x2204u: known = "NVIDIA GeForce RTX 3090 (GCL6 WDDM)"; maj = 8u; min = 6u; sm = 82u; break;
+        case 0x2208u: known = "NVIDIA GeForce RTX 3080 Ti (GCL6 WDDM)"; maj = 8u; min = 6u; sm = 80u; break;
+        case 0x2684u: known = "NVIDIA GeForce RTX 4090 (GCL6 WDDM)"; maj = 8u; min = 9u; sm = 128u; break;
+        case 0x2704u: known = "NVIDIA GeForce RTX 4080 (GCL6 WDDM)"; maj = 8u; min = 9u; sm = 76u; break;
+        case 0x2B85u: known = "NVIDIA GeForce RTX 5090 (GCL6 WDDM)"; maj = 12u; min = 0u; sm = 170u; break;
+        case 0x1B80u: known = "NVIDIA GeForce GTX 1080 (GCL6 WDDM)"; maj = 6u; min = 1u; sm = 20u; break;
+        case 0x1B06u: known = "NVIDIA GeForce GTX 1080 Ti (GCL6 WDDM)"; maj = 6u; min = 1u; sm = 28u; break;
+        default: break;
+    }
+    if (known) {
+        snprintf(out_name, out_name_cap, "%s", known);
+    } else {
+        snprintf(out_name, out_name_cap, "NVIDIA GPU 0x%04X (GCL6 WDDM)", (unsigned int)device_id);
+    }
+    *out_cc_maj = maj;
+    *out_cc_min = min;
+    *out_sm = sm;
+}
+
+static ULONG wddm_enumerate_adapters(
+    HMODULE gdi32,
+    GCL_D3DKMT_ADAPTERINFO **out_list,
+    int *out_heap_alloc)
+{
+    PFN_D3DKMTEnumAdapters2 pEnum2 = (PFN_D3DKMTEnumAdapters2)(FARPROC)GetProcAddress(gdi32, "D3DKMTEnumAdapters2");
+    PFN_D3DKMTEnumAdapters pEnum1 = (PFN_D3DKMTEnumAdapters)(FARPROC)GetProcAddress(gdi32, "D3DKMTEnumAdapters");
+    *out_list = NULL;
+    *out_heap_alloc = 0;
+
+    if (pEnum2) {
+        GCL_D3DKMT_ENUMADAPTERS2 ea2;
+        memset(&ea2, 0, sizeof(ea2));
+        if (pEnum2(&ea2) == 0 && ea2.NumAdapters > 0u) {
+            GCL_D3DKMT_ADAPTERINFO *buf = (GCL_D3DKMT_ADAPTERINFO *)HeapAlloc(
+                GetProcessHeap(), HEAP_ZERO_MEMORY,
+                (SIZE_T)ea2.NumAdapters * sizeof(GCL_D3DKMT_ADAPTERINFO));
+            if (buf) {
+                ea2.pAdapters = buf;
+                if (pEnum2(&ea2) == 0 && ea2.NumAdapters > 0u) {
+                    *out_list = buf;
+                    *out_heap_alloc = 1;
+                    return ea2.NumAdapters;
+                }
+                HeapFree(GetProcessHeap(), 0, buf);
+            }
+        }
+    }
+    if (pEnum1) {
+        GCL_D3DKMT_ENUMADAPTERS ea1;
+        memset(&ea1, 0, sizeof(ea1));
+        if (pEnum1(&ea1) == 0 && ea1.NumAdapters > 0u) {
+            ULONG cnt = ea1.NumAdapters;
+            if (cnt > GCL_WDDM_MAX_ENUM_ADAPTERS) cnt = GCL_WDDM_MAX_ENUM_ADAPTERS;
+            GCL_D3DKMT_ADAPTERINFO *buf = (GCL_D3DKMT_ADAPTERINFO *)HeapAlloc(
+                GetProcessHeap(), HEAP_ZERO_MEMORY,
+                (SIZE_T)cnt * sizeof(GCL_D3DKMT_ADAPTERINFO));
+            if (buf) {
+                memcpy(buf, ea1.Adapters, (SIZE_T)cnt * sizeof(GCL_D3DKMT_ADAPTERINFO));
+                *out_list = buf;
+                *out_heap_alloc = 1;
+                return cnt;
+            }
+        }
+    }
+    return 0u;
+}
+
+static void sync_wddm_luids_for_discovered_devs(void) {
+    if (g_dev_count == 0u) return;
+    HMODULE gdi32 = LoadLibraryA("gdi32.dll");
+    if (!gdi32) return;
+
+    PFN_D3DKMTCloseAdapter pClose = (PFN_D3DKMTCloseAdapter)(FARPROC)GetProcAddress(gdi32, "D3DKMTCloseAdapter");
+    PFN_D3DKMTQueryAdapterInfo pQuery = (PFN_D3DKMTQueryAdapterInfo)(FARPROC)GetProcAddress(gdi32, "D3DKMTQueryAdapterInfo");
+
+    GCL_D3DKMT_ADAPTERINFO *list = NULL;
+    int heap_alloc = 0;
+    ULONG count = wddm_enumerate_adapters(gdi32, &list, &heap_alloc);
+    for (ULONG i = 0; i < count; ++i) {
+        if (list[i].hAdapter != 0u) {
+            uint32_t bus = 0u, slot = 0u;
+            if (wddm_query_adapter_pci_addr(pQuery, list[i].hAdapter, &bus, &slot)) {
+                uint64_t luid64 = luid_to_u64(list[i].AdapterLuid);
+                for (uint32_t j = 0; j < g_dev_count; ++j) {
+                    if (g_devs[j].bus == bus && g_devs[j].slot == slot) {
+                        g_devs[j].luid = luid64;
+                    }
+                }
+            }
+            if (pClose) {
+                GCL_D3DKMT_CLOSEADAPTER ca;
+                ca.hAdapter = list[i].hAdapter;
+                (void)pClose(&ca);
+            }
+        }
+    }
+    if (heap_alloc && list) HeapFree(GetProcessHeap(), 0, list);
+    FreeLibrary(gdi32);
+}
+
+static uint32_t probe_wddm_gcl6_adapters(void) {
+    HMODULE gdi32 = LoadLibraryA("gdi32.dll");
+    if (!gdi32) return 0u;
+
+    PFN_D3DKMTCloseAdapter pClose = (PFN_D3DKMTCloseAdapter)(FARPROC)GetProcAddress(gdi32, "D3DKMTCloseAdapter");
+    PFN_D3DKMTEscape pEscape = (PFN_D3DKMTEscape)(FARPROC)GetProcAddress(gdi32, "D3DKMTEscape");
+    PFN_D3DKMTQueryAdapterInfo pQuery = (PFN_D3DKMTQueryAdapterInfo)(FARPROC)GetProcAddress(gdi32, "D3DKMTQueryAdapterInfo");
+
+    if (!pEscape) {
+        FreeLibrary(gdi32);
+        return 0u;
+    }
+
+    GCL_D3DKMT_ADAPTERINFO *list = NULL;
+    int heap_alloc = 0;
+    ULONG count = wddm_enumerate_adapters(gdi32, &list, &heap_alloc);
+    uint32_t found = 0u;
+
+    for (ULONG i = 0; i < count; ++i) {
+        D3DKMT_HANDLE hAdapter = list[i].hAdapter;
+        if (hAdapter != 0u && found < GCL_NVAPI_MAX_DEVS) {
+            uint8_t buf[GCL_WDDM_ESC_QUERY_INFO_FULL];
+            GCL_WDDM_ESC_HEADER hdr;
+            GCL_WDDM_ESC_ADAPTER_INFO info;
+            GCL_D3DKMT_ESCAPE esc;
+
+            memset(buf, 0, sizeof(buf));
+            hdr.magic = GCL_WDDM_ESC_MAGIC;
+            hdr.opcode = GCL_WDDM_ESC_QUERY_INFO;
+            hdr.arg0 = 0u;
+            hdr.status = 0xFFFFFFFFu;
+            memcpy(buf, &hdr, sizeof(hdr));
+
+            memset(&esc, 0, sizeof(esc));
+            esc.hAdapter = hAdapter;
+            esc.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
+            esc.pPrivateDriverData = buf;
+            esc.PrivateDriverDataSize = (UINT)sizeof(buf);
+
+            if (pEscape(&esc) == 0) {
+                memcpy(&hdr, buf, sizeof(hdr));
+                memcpy(&info, buf + sizeof(hdr), sizeof(info));
+                if (hdr.magic == GCL_WDDM_ESC_MAGIC &&
+                    hdr.status == 0u &&
+                    info.magic == GCL_WDDM_ESC_MAGIC &&
+                    info.vendor_id != 0u && info.vendor_id != 0xFFFFu &&
+                    info.device_id != 0u && info.device_id != 0xFFFFu)
+                {
+                    gcl_nvapi_dev *d = &g_devs[found];
+                    char raw_name[NVAPI_SHORT_STRING_MAX];
+                    uint32_t bus = 0u, slot = 0u;
+
+                    memset(d, 0, sizeof(*d));
+                    wddm_fill_gpu_profile(info.device_id, raw_name, sizeof(raw_name),
+                                          &d->cc_major, &d->cc_minor, &d->sm_count);
+                    gcl_nvapi_format_short_string((uint8_t *)d->name, (const uint8_t *)raw_name, strlen(raw_name));
+
+                    d->domain = 0u;
+                    if (wddm_query_adapter_pci_addr(pQuery, hAdapter, &bus, &slot)) {
+                        d->bus = bus;
+                        d->slot = slot;
+                    } else {
+                        d->bus = found + 1u;
+                        d->slot = 0u;
+                    }
+                    d->pci_dev_id = ((uint32_t)info.device_id << 16) | (uint32_t)info.vendor_id;
+                    d->pci_subsys_id = ((uint32_t)info.device_id << 16) | (uint32_t)info.vendor_id;
+                    d->pci_rev_id = (info.boot0 != 0u) ? (info.boot0 & 0xFFu) : 0xA1u;
+                    d->boot0 = info.boot0;
+                    d->luid = (info.luid != 0ULL) ? info.luid : luid_to_u64(list[i].AdapterLuid);
+                    d->total_mem_bytes = (info.vram_bytes > 0ULL)
+                        ? info.vram_bytes
+                        : (8ULL * 1024ULL * 1024ULL * 1024ULL);
+                    d->free_mem_bytes = (d->total_mem_bytes * 9ULL) / 10ULL;
+                    d->temp_c = 42;
+                    d->gpu_util = 0u;
+                    d->mem_util = 0u;
+                    d->is_virtual = 1;
+                    found++;
+                }
+            }
+        }
+        if (pClose && hAdapter != 0u) {
+            GCL_D3DKMT_CLOSEADAPTER ca;
+            ca.hAdapter = hAdapter;
+            (void)pClose(&ca);
+        }
+    }
+
+    if (heap_alloc && list) HeapFree(GetProcessHeap(), 0, list);
+    FreeLibrary(gdi32);
+    if (found > 0u) {
+        g_dev_count = found;
+    }
+    return found;
 }
 
 static void populate_virtual_fallback(void) {
@@ -220,7 +548,8 @@ static BOOL CALLBACK probe_devices_once(PINIT_ONCE once, PVOID param, PVOID *ctx
             d->is_virtual = 0;
         }
         g_dev_count = (uint32_t)cnt;
-    } else {
+        sync_wddm_luids_for_discovered_devs();
+    } else if (probe_wddm_gcl6_adapters() == 0u) {
         populate_virtual_fallback();
     }
     return TRUE;

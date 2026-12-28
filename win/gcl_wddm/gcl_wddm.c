@@ -17,6 +17,17 @@
 #define GCL_WDDM_ESC_COMPUTE_SUBMIT GCL_RS_WDDM_ESC_COMPUTE_SUBMIT
 #define GCL_WDDM_ESC_SYNC_FENCE     GCL_RS_WDDM_ESC_SYNC_FENCE
 #define GCL_WDDM_ESC_QUERY_VIDPN    GCL_RS_WDDM_ESC_QUERY_VIDPN
+#define GCL_WDDM_ESC_COMPUTE_IOCTL  GCL_RS_WDDM_ESC_COMPUTE_IOCTL
+#define GCL_WDDM_ESC_PCI_IDENTITY   GCL_RS_WDDM_ESC_PCI_IDENTITY
+
+/* GCL6 unified compute IOCTL codes (compatible with win/gcl_kmdf/gcl6_uapi.h) */
+#define IOCTL_GCL6_REQ          CTL_CODE(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_GCL6_GET_INFO     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_GCL6_LAUNCH_EX    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_GCL6_LAUNCH_BATCH CTL_CODE(FILE_DEVICE_UNKNOWN, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_GCL6_VRAM_XFER    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x805, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_GCL6_LAUNCH_FAST  CTL_CODE(FILE_DEVICE_UNKNOWN, 0x806, METHOD_NEITHER,  FILE_ANY_ACCESS)
+#define IOCTL_GCL6_MAP_DOORBELL CTL_CODE(FILE_DEVICE_UNKNOWN, 0x807, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 #define GCL_DEFAULT_VRAM_BYTES  (24ULL * 1024ULL * 1024ULL * 1024ULL)
 #define GCL_DEFAULT_BAR1_BYTES  (256ULL * 1024ULL * 1024ULL)
@@ -30,6 +41,7 @@ typedef struct _GCL_WDDM_ADAPTER {
     DXGK_START_INFO              StartInfo;
     USHORT                       VendorId;
     USHORT                       DeviceId;
+    ULONG                        SubsysId;
     ULONG                        PciDomain;
     ULONG                        PciBus;
     ULONG                        PciDev;
@@ -60,8 +72,39 @@ typedef struct _GCL_WDDM_ADAPTER {
     volatile LONG64              NodeCompletedFence[GCL_RS_WDDM_NODE_COUNT];
     volatile LONG64              NodeSubmitCount[GCL_RS_WDDM_NODE_COUNT];
     volatile LONG64              NodeLastSubmitQpc[GCL_RS_WDDM_NODE_COUNT];
+    PVOID                        HwBridge;
     BOOLEAN                      Started;
 } GCL_WDDM_ADAPTER, *PGCL_WDDM_ADAPTER;
+
+typedef struct _GCL_WDDM_HW_INIT_INFO {
+    DXGKRNL_INTERFACE          DxgkInterface;
+    PHYSICAL_ADDRESS           Bar0Phys;
+    SIZE_T                     Bar0Len;
+    PVOID                      Bar0Va;
+    ULONG                      Bar0MappedLen;
+    PHYSICAL_ADDRESS           Bar1Phys;
+    SIZE_T                     Bar1Len;
+    USHORT                     VendorId;
+    USHORT                     DeviceId;
+    ULONG                      Boot0;
+    ULONG                      PciBus;
+    ULONG                      PciDev;
+    ULONG                      PciFunc;
+    ULONGLONG                  VramBytes;
+} GCL_WDDM_HW_INIT_INFO;
+
+BOOLEAN GclWddmHwBridgeIsReady(_In_opt_ PVOID BridgeCtx);
+ULONGLONG GclWddmHwBridgeGetVramBytes(_In_opt_ PVOID BridgeCtx);
+VOID GclWddmHwBridgeTeardown(_Inout_ PVOID *BridgeCtxPtr);
+NTSTATUS GclWddmHwBridgeDispatch(
+    _Inout_ PVOID *BridgeCtxPtr,
+    _In_ CONST GCL_WDDM_HW_INIT_INFO *InitInfo,
+    _In_ ULONG IoctlCode,
+    _In_reads_bytes_opt_(InBytes) CONST VOID *InBuf,
+    _In_ ULONG InBytes,
+    _Out_writes_bytes_opt_(OutBytes) PVOID OutBuf,
+    _In_ ULONG OutBytes,
+    _Out_ PULONG BytesWritten);
 
 typedef struct _GCL_WDDM_DEVICE {
     PGCL_WDDM_ADAPTER Adapter;
@@ -139,6 +182,49 @@ typedef struct _GCL_WDDM_ESC_VIDPN_REP {
     ULONGLONG PrimaryPhysAddr;
 } GCL_WDDM_ESC_VIDPN_REP, *PGCL_WDDM_ESC_VIDPN_REP;
 
+typedef struct _GCL_WDDM_ESC_COMPUTE_IOCTL_HDR {
+    ULONG     IoctlCode;
+    ULONG     InBytes;
+    ULONG     OutBytes;
+    LONG      Status;
+} GCL_WDDM_ESC_COMPUTE_IOCTL_HDR, *PGCL_WDDM_ESC_COMPUTE_IOCTL_HDR;
+
+typedef struct _GCL6_WDDM_DEVICE_INFO {
+    ULONG     Magic;
+    ULONG     WddmUnified;
+    USHORT    VendorId;
+    USHORT    DeviceId;
+    ULONG     SubsysId;
+    ULONG     Boot0;
+    ULONG     PciDomain;
+    ULONG     PciBus;
+    ULONG     PciDev;
+    ULONG     PciFunc;
+    ULONG     HwReady;
+    ULONGLONG VramBytes;
+    ULONGLONG Bar0Len;
+    ULONGLONG Bar1Len;
+    ULONGLONG Luid;
+} GCL6_WDDM_DEVICE_INFO, *PGCL6_WDDM_DEVICE_INFO;
+
+typedef struct _GCL_WDDM_ESC_PCI_IDENTITY_REP {
+    ULONG     PciDomain;
+    ULONG     PciBus;
+    ULONG     PciDev;
+    ULONG     PciFunc;
+    USHORT    VendorId;
+    USHORT    DeviceId;
+    ULONG     SubsysId;
+    ULONG     Boot0;
+    ULONG     Reserved;
+    ULONGLONG AdapterLuid;
+    ULONGLONG VramBytes;
+    ULONGLONG Bar0Phys;
+    ULONGLONG Bar0Len;
+    ULONGLONG Bar1Phys;
+    ULONGLONG Bar1Len;
+} GCL_WDDM_ESC_PCI_IDENTITY_REP, *PGCL_WDDM_ESC_PCI_IDENTITY_REP;
+
 typedef struct _GCL_WDDM_ESCAPE_PACKET {
     ULONG Magic;
     ULONG Opcode;
@@ -152,6 +238,8 @@ typedef struct _GCL_WDDM_ESCAPE_PACKET {
         GCL_WDDM_ESC_SYNC_REQ           SyncReq;
         GCL_WDDM_ESC_SYNC_REP           SyncRep;
         GCL_WDDM_ESC_VIDPN_REP          VidpnRep;
+        GCL_WDDM_ESC_COMPUTE_IOCTL_HDR  ComputeIoctl;
+        GCL_WDDM_ESC_PCI_IDENTITY_REP   PciIdentity;
     } Data;
 } GCL_WDDM_ESCAPE_PACKET, *PGCL_WDDM_ESCAPE_PACKET;
 
@@ -161,6 +249,9 @@ C_ASSERT(sizeof(GCL_WDDM_ESC_COMPUTE_REP) == 32u);
 C_ASSERT(sizeof(GCL_WDDM_ESC_SYNC_REQ) == 24u);
 C_ASSERT(sizeof(GCL_WDDM_ESC_SYNC_REP) == 24u);
 C_ASSERT(sizeof(GCL_WDDM_ESC_VIDPN_REP) == 48u);
+C_ASSERT(sizeof(GCL_WDDM_ESC_COMPUTE_IOCTL_HDR) == 16u);
+C_ASSERT(sizeof(GCL6_WDDM_DEVICE_INFO) == 72u);
+C_ASSERT(sizeof(GCL_WDDM_ESC_PCI_IDENTITY_REP) == 80u);
 
 static VOID
 GclWddmFillAdapterInfo(
@@ -223,6 +314,21 @@ GclWddmQueryPciResources(
         if (vid != 0xFFFFu && vid != 0u && did != 0xFFFFu && did != 0u) {
             Adapter->VendorId = vid;
             Adapter->DeviceId = did;
+        }
+    }
+
+    {
+        ULONG subsysReg = 0u;
+        bytesRead = 0u;
+        status = Adapter->DxgkInterface.DxgkCbReadDeviceSpace(
+            Adapter->DxgkInterface.DeviceHandle,
+            DXGK_WHICHSPACE_CONFIG,
+            &subsysReg,
+            0x2Cu,
+            sizeof(subsysReg),
+            &bytesRead);
+        if (NT_SUCCESS(status) && bytesRead >= sizeof(ULONG) && subsysReg != 0xFFFFFFFFu) {
+            Adapter->SubsysId = subsysReg;
         }
     }
 
@@ -457,6 +563,7 @@ GclWddmStopDevice(
 {
     PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)MiniportDeviceContext;
     if (adapter != NULL) {
+        GclWddmHwBridgeTeardown(&adapter->HwBridge);
         GclWddmUnmapBar0(adapter);
         adapter->Started = FALSE;
     }
@@ -470,6 +577,7 @@ GclWddmRemoveDevice(
 {
     PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)MiniportDeviceContext;
     if (adapter != NULL) {
+        GclWddmHwBridgeTeardown(&adapter->HwBridge);
         GclWddmUnmapBar0(adapter);
         ExFreePoolWithTag(adapter, GCL_WDDM_TAG);
     }
@@ -1999,6 +2107,7 @@ GclWddmNotifySurpriseRemoval(
     PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)MiniportDeviceContext;
     UNREFERENCED_PARAMETER(RemovalType);
     if (adapter != NULL) {
+        GclWddmHwBridgeTeardown(&adapter->HwBridge);
         GclWddmUnmapBar0(adapter);
         adapter->Started = FALSE;
     }
@@ -2104,6 +2213,85 @@ GclWddmFormatHistoryBuffer(
     return STATUS_SUCCESS;
 }
 #endif
+
+static NTSTATUS
+GclWddmDispatchComputeIoctl(
+    _In_ PGCL_WDDM_ADAPTER Adapter,
+    _In_ ULONG IoctlCode,
+    _In_reads_bytes_opt_(InBytes) CONST VOID *InBuf,
+    _In_ ULONG InBytes,
+    _Out_writes_bytes_opt_(OutBytes) PVOID OutBuf,
+    _In_ ULONG OutBytes,
+    _Out_ PULONG BytesWritten
+    )
+{
+    if (BytesWritten != NULL) {
+        *BytesWritten = 0u;
+    }
+    if (Adapter == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    switch (IoctlCode) {
+    case IOCTL_GCL6_GET_INFO: {
+        GCL6_WDDM_DEVICE_INFO info;
+        ULONGLONG hwVram;
+        if (OutBuf == NULL || OutBytes < sizeof(GCL6_WDDM_DEVICE_INFO)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        RtlZeroMemory(&info, sizeof(info));
+        info.Magic = GCL_WDDM_ESCAPE_MAGIC;
+        info.WddmUnified = 1u;
+        info.VendorId = Adapter->VendorId;
+        info.DeviceId = Adapter->DeviceId;
+        info.SubsysId = Adapter->SubsysId;
+        info.Boot0 = Adapter->Boot0;
+        info.PciDomain = Adapter->PciDomain;
+        info.PciBus = Adapter->PciBus;
+        info.PciDev = Adapter->PciDev;
+        info.PciFunc = Adapter->PciFunc;
+        info.HwReady = GclWddmHwBridgeIsReady(Adapter->HwBridge) ? 1u : 0u;
+        hwVram = GclWddmHwBridgeGetVramBytes(Adapter->HwBridge);
+        info.VramBytes = (hwVram != 0ULL) ? hwVram : Adapter->Caps.vram_bytes;
+        info.Bar0Len = (ULONGLONG)Adapter->Bar0Len;
+        info.Bar1Len = (ULONGLONG)Adapter->Bar1Len;
+        info.Luid = (Adapter->AdapterLuid != 0ULL) ? Adapter->AdapterLuid : Adapter->SynthesizedLuid;
+        RtlCopyMemory(OutBuf, &info, sizeof(info));
+        if (BytesWritten != NULL) {
+            *BytesWritten = (ULONG)sizeof(info);
+        }
+        return STATUS_SUCCESS;
+    }
+
+    default: {
+        GCL_WDDM_HW_INIT_INFO initInfo;
+        RtlZeroMemory(&initInfo, sizeof(initInfo));
+        initInfo.DxgkInterface    = Adapter->DxgkInterface;
+        initInfo.Bar0Phys         = Adapter->Bar0Phys;
+        initInfo.Bar0Len          = Adapter->Bar0Len;
+        initInfo.Bar0Va           = Adapter->Bar0Va;
+        initInfo.Bar0MappedLen    = Adapter->Bar0MappedLen;
+        initInfo.Bar1Phys         = Adapter->Bar1Phys;
+        initInfo.Bar1Len          = Adapter->Bar1Len;
+        initInfo.VendorId         = Adapter->VendorId;
+        initInfo.DeviceId         = Adapter->DeviceId;
+        initInfo.Boot0            = Adapter->Boot0;
+        initInfo.PciBus           = Adapter->PciBus;
+        initInfo.PciDev           = Adapter->PciDev;
+        initInfo.PciFunc          = Adapter->PciFunc;
+        initInfo.VramBytes        = Adapter->Caps.vram_bytes;
+        return GclWddmHwBridgeDispatch(
+            &Adapter->HwBridge,
+            &initInfo,
+            IoctlCode,
+            InBuf,
+            InBytes,
+            OutBuf,
+            OutBytes,
+            BytesWritten);
+    }
+    }
+}
 
 static NTSTATUS
 APIENTRY
@@ -2228,6 +2416,71 @@ GclWddmEscape(
         pkt->Status = GCL_RS_WDDM_OK;
         return STATUS_SUCCESS;
 
+    case GCL_WDDM_ESC_COMPUTE_IOCTL: {
+        ULONG payloadOffset = (ULONG)FIELD_OFFSET(GCL_WDDM_ESCAPE_PACKET, Data) +
+            (ULONG)sizeof(GCL_WDDM_ESC_COMPUTE_IOCTL_HDR);
+        ULONG payloadAvail = pEscape->PrivateDriverDataSize - payloadOffset;
+        PUCHAR payloadPtr = (payloadAvail > 0u) ? (((PUCHAR)pkt) + payloadOffset) : NULL;
+        ULONG reqInBytes = pkt->Data.ComputeIoctl.InBytes;
+        ULONG reqOutBytes = pkt->Data.ComputeIoctl.OutBytes;
+        ULONG written = 0u;
+        NTSTATUS ioctlStatus;
+
+        if (reqInBytes > payloadAvail || reqOutBytes > payloadAvail) {
+            pkt->Data.ComputeIoctl.Status = (LONG)STATUS_BUFFER_TOO_SMALL;
+            pkt->Data.ComputeIoctl.OutBytes = 0u;
+            pkt->Status = GCL_RS_VIDPN_ERR_BUFFER_TOO_SMALL;
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+
+        ioctlStatus = GclWddmDispatchComputeIoctl(
+            adapter,
+            pkt->Data.ComputeIoctl.IoctlCode,
+            payloadPtr,
+            reqInBytes,
+            payloadPtr,
+            reqOutBytes,
+            &written);
+        pkt->Data.ComputeIoctl.Status = (LONG)ioctlStatus;
+        pkt->Data.ComputeIoctl.OutBytes = written;
+        if (NT_SUCCESS(ioctlStatus)) {
+            pkt->Status = GCL_RS_WDDM_OK;
+            return STATUS_SUCCESS;
+        }
+        if (ioctlStatus == STATUS_BUFFER_TOO_SMALL) {
+            pkt->Status = GCL_RS_VIDPN_ERR_BUFFER_TOO_SMALL;
+        } else if (ioctlStatus == STATUS_NOT_SUPPORTED) {
+            pkt->Status = GCL_RS_WDDM_ERR_UNSUPPORTED;
+        } else {
+            pkt->Status = GCL_RS_WDDM_ERR_RANGE;
+        }
+        return ioctlStatus;
+    }
+
+    case GCL_WDDM_ESC_PCI_IDENTITY: {
+        GCL_WDDM_ESC_PCI_IDENTITY_REP pci;
+        RtlZeroMemory(&pci, sizeof(pci));
+        pci.PciDomain = adapter->PciDomain;
+        pci.PciBus = adapter->PciBus;
+        pci.PciDev = adapter->PciDev;
+        pci.PciFunc = adapter->PciFunc;
+        pci.VendorId = adapter->VendorId;
+        pci.DeviceId = adapter->DeviceId;
+        pci.SubsysId = adapter->SubsysId;
+        pci.Boot0 = adapter->Boot0;
+        pci.Reserved = 0u;
+        pci.AdapterLuid =
+            (adapter->AdapterLuid != 0ULL) ? adapter->AdapterLuid : adapter->SynthesizedLuid;
+        pci.VramBytes = adapter->Caps.vram_bytes;
+        pci.Bar0Phys = (ULONGLONG)adapter->Bar0Phys.QuadPart;
+        pci.Bar0Len = (ULONGLONG)adapter->Bar0Len;
+        pci.Bar1Phys = (ULONGLONG)adapter->Bar1Phys.QuadPart;
+        pci.Bar1Len = (ULONGLONG)adapter->Bar1Len;
+        RtlCopyMemory(&pkt->Data.PciIdentity, &pci, sizeof(pci));
+        pkt->Status = GCL_RS_WDDM_OK;
+        return STATUS_SUCCESS;
+    }
+
     default:
         pkt->Status = GCL_RS_WDDM_ERR_UNSUPPORTED;
         return STATUS_NOT_SUPPORTED;
@@ -2338,38 +2591,4 @@ DriverEntry(
 
     return DxgkInitialize(DriverObject, RegistryPath, &initData);
 }
-
-/*
- * Unused host-callback stubs required to link the unified freestanding
- * kernel/policy.rs object (gcl_policy.obj) into the standalone WDDM miniport.
- * None of these GSP/CE/GR Linux-shim entrypoints are invoked by gcl_wddm.sys.
- */
-#define GCL_WDDM_POLICY_STUB(name) \
-    INT64 name(VOID) { return 0; }
-
-GCL_WDDM_POLICY_STUB(gcl_live_sync)
-GCL_WDDM_POLICY_STUB(gcl_engine_time)
-GCL_WDDM_POLICY_STUB(gcl_engine_read)
-GCL_WDDM_POLICY_STUB(gcl_engine_wait)
-GCL_WDDM_POLICY_STUB(gcl_engine_write)
-GCL_WDDM_POLICY_STUB(gcl_engine_master)
-GCL_WDDM_POLICY_STUB(gcl_seq_trace)
-GCL_WDDM_POLICY_STUB(gcl_seq_core)
-GCL_WDDM_POLICY_STUB(gcl_seq_reg)
-GCL_WDDM_POLICY_STUB(gcl_seq_put)
-GCL_WDDM_POLICY_STUB(gcl_pramin_io)
-GCL_WDDM_POLICY_STUB(gcl_pramin_open)
-GCL_WDDM_POLICY_STUB(gcl_gr_prepare)
-GCL_WDDM_POLICY_STUB(gcl_ce_data)
-GCL_WDDM_POLICY_STUB(gcl_ce_ready)
-GCL_WDDM_POLICY_STUB(gcl_ce_run)
-GCL_WDDM_POLICY_STUB(gcl_ce_restore)
-GCL_WDDM_POLICY_STUB(gcl_vm_root)
-GCL_WDDM_POLICY_STUB(gcl_vm_record)
-GCL_WDDM_POLICY_STUB(gcl_gr_restore)
-GCL_WDDM_POLICY_STUB(gcl_live_platform)
-GCL_WDDM_POLICY_STUB(gcl_live_launch)
-GCL_WDDM_POLICY_STUB(gcl_gr_event)
-GCL_WDDM_POLICY_STUB(gcl_rm_take)
-GCL_WDDM_POLICY_STUB(gcl_rm_done)
 

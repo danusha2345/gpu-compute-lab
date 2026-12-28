@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "gcl6_uapi.h"
+#include "gcl_wddm_transport.h"
 #include "zstd.h"
 
 #define DLLEXPORT __declspec(dllexport)
@@ -277,6 +278,9 @@ typedef struct {
     CUfunction last_seg_fn1;
     uint32_t last_seg_pid0;
     uint32_t last_seg_pid1;
+    int      is_wddm;
+    uint32_t wddm_adapter;
+    uint64_t wddm_luid;
 } gcl_drv_dev;
 
 typedef struct {
@@ -626,7 +630,12 @@ static BOOL gcl_ioctl(HANDLE h, DWORD code, void *in_b, DWORD in_sz, void *out_b
     }
     CRITICAL_SECTION *ucs = gcl_handle_um_cs(h);
     if (ucs) EnterCriticalSection(ucs);
-    BOOL ok = DeviceIoControl(h, code, in_b, in_sz, out_b, out_sz, ret, ov);
+    BOOL ok;
+    if (gcl_wddm_is_synth_handle(h)) {
+        ok = gcl_wddm_transport_ioctl(gcl_wddm_handle_to_adapter(h), code, in_b, in_sz, out_b, out_sz, ret);
+    } else {
+        ok = DeviceIoControl(h, code, in_b, in_sz, out_b, out_sz, ret, ov);
+    }
     if (ucs) LeaveCriticalSection(ucs);
     return ok;
 }
@@ -3238,6 +3247,69 @@ DLLEXPORT CUresult cuInit(unsigned int Flags) {
             }
             g_ndevs++;
         }
+        /* Fallback: if no \\.\GclKmdf (gcl_kmdf.sys) device is present, discover live gcl_wddm.sys adapters via D3DKMTEscape */
+        if (g_ndevs == 0 && selected < 0) {
+            GCL_WDDM_ADAPTER_DESC wddm_devs[GCL_MAX_DEVS];
+            int nw = gcl_wddm_transport_enum(wddm_devs, GCL_MAX_DEVS);
+            for (int wi = 0; wi < nw && g_ndevs < GCL_MAX_DEVS; wi++) {
+                const GCL_WDDM_ADAPTER_DESC *wd = &wddm_devs[wi];
+                gcl_drv_dev *dc = &g_devs[g_ndevs];
+                memset(dc, 0, sizeof(*dc));
+                dc->h = gcl_wddm_make_synth_handle(wd->hAdapter);
+                dc->is_wddm = 1;
+                dc->wddm_adapter = wd->hAdapter;
+                dc->wddm_luid = wd->luid;
+                dc->hw_ready = wd->hw_ready;
+                dc->vram_bytes = wd->vram_bytes;
+                dc->bar1_pa = wd->bar1_phys;
+                dc->bar1_len = wd->bar1_len;
+                dc->bdf = ((uint64_t)(wd->pci_domain & 0xFFFFU) << 16) |
+                          ((uint64_t)(wd->pci_bus & 0xFFU) << 8) |
+                          ((uint64_t)(wd->pci_dev & 0x1FU) << 3) |
+                          ((uint64_t)(wd->pci_func & 0x7U));
+                dc->boot0 = wd->boot0;
+                dc->pci_id = ((uint32_t)wd->device_id << 16) | (uint32_t)wd->vendor_id;
+                gcl_rs_arch_profile ap = {0};
+                gcl_cuda_rs_arch_profile_for_boot0(dc->boot0, &ap);
+                dc->cc_major = ap.cc_major;
+                dc->cc_minor = ap.cc_minor;
+                dc->max_threads_per_sm = ap.max_threads_per_sm;
+                dc->max_smem_per_sm = ap.max_smem_per_sm;
+                dc->max_smem_optin = ap.max_smem_optin;
+                dc->max_blocks_per_sm = ap.max_blocks_per_sm;
+                int def_clk = 1700000, def_mclk = 9500000;
+                gcl_cuda_rs_format_gpu_name(
+                    wd->vendor_id, wd->device_id,
+                    (uint8_t *)dc->dev_name, sizeof(dc->dev_name),
+                    &def_clk, &def_mclk);
+                dc->clk_khz = def_clk;
+                dc->mclk_khz = def_mclk;
+                if (wd->device_id == 0x2204U || wd->device_id == 0x2203U) {
+                    dc->sm_count = 82;
+                    dc->l2_bytes = 6291456;
+                    dc->bus_width = 384;
+                } else {
+                    dc->sm_count = 68;
+                    dc->l2_bytes = 4194304;
+                    dc->bus_width = 256;
+                }
+                if (!dc->dev_cs_init) {
+                    InitializeCriticalSection(&dc->dev_cs);
+                    dc->dev_cs_init = 1;
+                }
+                if (!dc->um_cs_init) {
+                    InitializeCriticalSection(&dc->um_cs);
+                    dc->um_cs_init = 1;
+                }
+                NLOG("[nvcuda] wddm dev=%d '%s' boot0=0x%08x pci=%04x:%04x bdf=%u:%u.%u luid=0x%016llx cc=%d.%d vram=%lluMiB\n",
+                     g_ndevs, dc->dev_name, dc->boot0, wd->vendor_id, wd->device_id,
+                     wd->pci_bus, wd->pci_dev, wd->pci_func,
+                     (unsigned long long)dc->wddm_luid,
+                     dc->cc_major, dc->cc_minor,
+                     (unsigned long long)(dc->vram_bytes >> 20));
+                g_ndevs++;
+            }
+        }
         g_inited = g_ndevs > 0;
     }
     LeaveCriticalSection(&g_cs);
@@ -4527,7 +4599,12 @@ static BOOL gcl_p2p_dev_ioctl(int dev, HANDLE h, GCL6_VRAM_XFER *xf) {
     DWORD r = 0;
     if (dev >= 0 && dev < g_ndevs && g_devs[dev].dev_cs_init) {
         EnterCriticalSection(&g_devs[dev].dev_cs);
-        BOOL ok = DeviceIoControl(h, IOCTL_GCL6_VRAM_XFER, xf, sizeof(*xf), xf, sizeof(*xf), &r, NULL);
+        BOOL ok;
+        if (gcl_wddm_is_synth_handle(h)) {
+            ok = gcl_wddm_transport_ioctl(gcl_wddm_handle_to_adapter(h), IOCTL_GCL6_VRAM_XFER, xf, sizeof(*xf), xf, sizeof(*xf), &r);
+        } else {
+            ok = DeviceIoControl(h, IOCTL_GCL6_VRAM_XFER, xf, sizeof(*xf), xf, sizeof(*xf), &r, NULL);
+        }
         LeaveCriticalSection(&g_devs[dev].dev_cs);
         return ok;
     }
@@ -8702,6 +8779,11 @@ DLLEXPORT CUresult cuCtxGetStreamPriorityRange(int *least, int *greatest) {
 }
 DLLEXPORT CUresult cuDeviceGetLuid(char *luid, unsigned int *nodeMask, CUdevice dev) {
     if (!luid || !nodeMask || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
+    if (g_devs[dev].is_wddm && g_devs[dev].wddm_luid != 0ULL) {
+        memcpy(luid, &g_devs[dev].wddm_luid, 8);
+        *nodeMask = 1U;
+        return CUDA_SUCCESS;
+    }
     uint32_t bdf = (uint32_t)g_devs[dev].bdf;
     uint32_t domain = (bdf >> 16) & 0xFFFFU;
     uint32_t bus    = (bdf >> 8) & 0xFFU;

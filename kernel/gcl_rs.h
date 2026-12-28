@@ -1062,6 +1062,8 @@ uint32_t gcl_rs_wddm_adapter_caps(uint16_t vendor_id, uint16_t device_id,
 #define GCL_RS_WDDM_ESC_COMPUTE_SUBMIT         3u
 #define GCL_RS_WDDM_ESC_SYNC_FENCE             4u
 #define GCL_RS_WDDM_ESC_QUERY_VIDPN            5u
+#define GCL_RS_WDDM_ESC_COMPUTE_IOCTL          6u
+#define GCL_RS_WDDM_ESC_PCI_IDENTITY           7u
 
 #define GCL_RS_WDDM_ROUTE_QUERY                1u
 #define GCL_RS_WDDM_ROUTE_COMPUTE              2u

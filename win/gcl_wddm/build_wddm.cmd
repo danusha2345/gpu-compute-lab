@@ -20,12 +20,26 @@ cl.exe /nologo /c /kernel /W4 /WX- /Oi /Zp8 /GS /Zi /O2 ^
   /DDXGKDDI_INTERFACE_VERSION=0x4002 ^
   /I"%WDK_INC%\km" /I"%WDK_INC%\km\crt" /I"%WDK_INC%\shared" /I. ^
   gcl_wddm.c || exit /b 1
+cl.exe /nologo /c /kernel /W4 /WX- /Oi /Zp8 /GS /Zi /O2 ^
+  /D_WIN64 /D_AMD64_ /DAMD64 /DWINVER=0x0A00 /D_WIN32_WINNT=0x0A00 ^
+  /DDXGKDDI_INTERFACE_VERSION=0x4002 /DGCL_WDDM_HOST ^
+  /I"%WDK_INC%\km" /I"%WDK_INC%\km\crt" /I"%WDK_INC%\shared" /I. /I"..\gcl_kmdf" ^
+  gcl_wddm_hw_bridge.c || exit /b 1
+cl.exe /nologo /c /kernel /W4 /WX- /Oi /Zp8 /GS /Zi /O2 ^
+  /D_WIN64 /D_AMD64_ /DAMD64 /DWINVER=0x0A00 /D_WIN32_WINNT=0x0A00 ^
+  /DGCL_WDDM_HOST ^
+  /I"%WDK_INC%\km" /I"%WDK_INC%\km\crt" /I"%WDK_INC%\shared" /I"..\gcl_kmdf" ^
+  /Fo"%DIR%gcl_wddm_hw.obj" "..\gcl_kmdf\gcl_hw.c" || exit /b 1
+cl.exe /nologo /c /kernel /W4 /WX- /Oi /Zp8 /GS /Zi /O2 ^
+  /D_WIN64 /D_AMD64_ /DAMD64 /DWINVER=0x0A00 /D_WIN32_WINNT=0x0A00 ^
+  /I"%WDK_INC%\km" /I"%WDK_INC%\km\crt" /I"%WDK_INC%\shared" /I"..\gcl_kmdf" ^
+  /Fo"%DIR%gcl_wddm_policy_shim.obj" "..\gcl_kmdf\policy_shim.c" || exit /b 1
 popd
 
 link.exe /nologo /DRIVER /SUBSYSTEM:NATIVE /ENTRY:GsDriverEntry /NODEFAULTLIB ^
   /INTEGRITYCHECK /MACHINE:X64 /OPT:REF /OPT:ICF ^
   /LIBPATH:"%WDK_LIB%\km\x64" ^
-  "%DIR%gcl_wddm.obj" "%DIR%gcl_policy.obj" ^
+  "%DIR%gcl_wddm.obj" "%DIR%gcl_wddm_hw_bridge.obj" "%DIR%gcl_wddm_hw.obj" "%DIR%gcl_wddm_policy_shim.obj" "%DIR%gcl_policy.obj" ^
   displib.lib ntoskrnl.lib hal.lib BufferOverflowFastFailK.lib ^
   /OUT:"%DIR%gcl_wddm.sys" || exit /b 1
 

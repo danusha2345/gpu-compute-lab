@@ -6,6 +6,7 @@ set "PATH=C:\Users\Danik\.cargo\bin;%PATH%"
 cargo rustc --release --manifest-path "E:\gpu-compute-lab\win\gcl_nvapi_rs\Cargo.toml" --lib --crate-type=staticlib -- -C panic=abort || exit /b 1
 cl.exe /nologo /O2 /LD "%D%\gcl_nvapi.c" "E:\gpu-compute-lab\win\gcl_nvapi_rs\target\release\gcl_nvapi_rs.lib" /Fo:"%D%\gcl_nvapi.obj" /Fe:"%D%\nvapi64.dll" /link /DEF:"%D%\gcl_nvapi.def" /IMPLIB:"%D%\nvapi64.lib" || exit /b 1
 cl.exe /nologo /O2 "%D%\test_nvapi.c" /Fo:"%D%\test_nvapi.obj" /Fe:"%D%\test_nvapi.exe" || exit /b 1
+cl.exe /nologo /O2 "%D%\test_resolve_readiness.c" /Fo:"%D%\test_resolve_readiness.obj" /Fe:"%D%\test_resolve_readiness.exe" gdi32.lib user32.lib opengl32.lib || exit /b 1
 pushd "%D%"
 "%D%\test_nvapi.exe"
 set "RC=%ERRORLEVEL%"

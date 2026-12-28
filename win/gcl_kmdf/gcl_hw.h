@@ -2,7 +2,9 @@
 #define GCL_HW_H
 
 #include <ntddk.h>
+#ifndef GCL_WDDM_HOST
 #include <wdf.h>
+#endif
 #include <wdmguid.h>
 #include "gcl6_uapi.h"
 
@@ -116,7 +118,11 @@ typedef struct _GCL_VRAM_SPAN {
 } GCL_VRAM_SPAN;
 
 typedef struct _GCL_DMA_BUF {
+#ifndef GCL_WDDM_HOST
     WDFCOMMONBUFFER Handle;
+#else
+    PVOID Handle;
+#endif
     PUCHAR Cpu;
     ULONGLONG Pa;
     SIZE_T Bytes;
@@ -175,8 +181,13 @@ typedef struct _GCL_LMEM_CHUNK {
 } GCL_LMEM_CHUNK;
 
 typedef struct _GCL_HW_CTX {
+#ifndef GCL_WDDM_HOST
     WDFDEVICE Device;
     WDFDMAENABLER DmaEnabler;
+#else
+    PVOID Device;
+    PVOID DmaEnabler;
+#endif
     BUS_INTERFACE_STANDARD BusIf;
     BOOLEAN HasBusIf;
 

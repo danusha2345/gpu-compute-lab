@@ -12,6 +12,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <winioctl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +24,8 @@
 #define GCL_ESC_COMPUTE_SUBMIT          3u
 #define GCL_ESC_SYNC_FENCE              4u
 #define GCL_ESC_QUERY_VIDPN             5u
+#define GCL_ESC_COMPUTE_IOCTL           6u
+#define GCL_ESC_PCI_IDENTITY            7u
 
 #define GCL_ESCAPE_QUERY_INFO_BYTES     64u
 #define GCL_ESCAPE_QUERY_INFO_FULL      80u
@@ -30,7 +33,12 @@
 #define GCL_ESCAPE_COMPUTE_SUBMIT_BYTES 48u
 #define GCL_ESCAPE_SYNC_FENCE_BYTES     40u
 #define GCL_ESCAPE_QUERY_VIDPN_BYTES    64u
+#define GCL_ESCAPE_COMPUTE_IOCTL_MIN    32u
+#define GCL_ESCAPE_PCI_IDENTITY_BYTES   96u
 #define GCL_WDDM_NODE_COUNT             4u
+
+#define IOCTL_GCL6_GET_INFO             CTL_CODE(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define GCL_NTSTATUS_NOT_SUPPORTED      ((LONG)0xC00000BBL)
 
 #define GCL_UMD_OK                      0u
 #define GCL_UMD_ERR_UNSUPPORTED         3u
@@ -164,6 +172,49 @@ typedef struct _GCL_ESC_VIDPN_REP {
     uint64_t primary_phys_addr;
 } GCL_ESC_VIDPN_REP;
 
+typedef struct _GCL_ESC_COMPUTE_IOCTL_HDR {
+    uint32_t ioctl_code;
+    uint32_t in_bytes;
+    uint32_t out_bytes;
+    int32_t  status;
+} GCL_ESC_COMPUTE_IOCTL_HDR;
+
+typedef struct _GCL6_WDDM_DEVICE_INFO {
+    uint32_t magic;
+    uint32_t wddm_unified;
+    uint16_t vendor_id;
+    uint16_t device_id;
+    uint32_t subsys_id;
+    uint32_t boot0;
+    uint32_t pci_domain;
+    uint32_t pci_bus;
+    uint32_t pci_dev;
+    uint32_t pci_func;
+    uint32_t hw_ready;
+    uint64_t vram_bytes;
+    uint64_t bar0_len;
+    uint64_t bar1_len;
+    uint64_t luid;
+} GCL6_WDDM_DEVICE_INFO;
+
+typedef struct _GCL_ESC_PCI_IDENTITY_REP {
+    uint32_t pci_domain;
+    uint32_t pci_bus;
+    uint32_t pci_dev;
+    uint32_t pci_func;
+    uint16_t vendor_id;
+    uint16_t device_id;
+    uint32_t subsys_id;
+    uint32_t boot0;
+    uint32_t reserved;
+    uint64_t adapter_luid;
+    uint64_t vram_bytes;
+    uint64_t bar0_phys;
+    uint64_t bar0_len;
+    uint64_t bar1_phys;
+    uint64_t bar1_len;
+} GCL_ESC_PCI_IDENTITY_REP;
+
 typedef char gcl_assert_header_sz[(sizeof(GCL_ESC_HEADER) == 16u) ? 1 : -1];
 typedef char gcl_assert_info_sz[(sizeof(GCL_ESC_ADAPTER_INFO) == 64u) ? 1 : -1];
 typedef char gcl_assert_node_sz[(sizeof(GCL_ESC_NODE_META) == 56u) ? 1 : -1];
@@ -172,6 +223,9 @@ typedef char gcl_assert_comp_rep_sz[(sizeof(GCL_ESC_COMPUTE_REP) == 32u) ? 1 : -
 typedef char gcl_assert_sync_req_sz[(sizeof(GCL_ESC_SYNC_PAYLOAD) == 24u) ? 1 : -1];
 typedef char gcl_assert_sync_rep_sz[(sizeof(GCL_ESC_SYNC_REP) == 24u) ? 1 : -1];
 typedef char gcl_assert_vidpn_rep_sz[(sizeof(GCL_ESC_VIDPN_REP) == 48u) ? 1 : -1];
+typedef char gcl_assert_ioctl_hdr_sz[(sizeof(GCL_ESC_COMPUTE_IOCTL_HDR) == 16u) ? 1 : -1];
+typedef char gcl_assert_dev_info_sz[(sizeof(GCL6_WDDM_DEVICE_INFO) == 72u) ? 1 : -1];
+typedef char gcl_assert_pci_id_sz[(sizeof(GCL_ESC_PCI_IDENTITY_REP) == 80u) ? 1 : -1];
 
 static LONG SendDriverPrivateEscape(
     PFN_D3DKMTEscape pEscape,
@@ -232,7 +286,7 @@ static int RunLiveWddmEscapeTests(
     D3DKMT_HANDLE hAdapter,
     ULONG adapter_idx)
 {
-    uint8_t buf[96];
+    uint8_t buf[128];
     GCL_ESC_HEADER hdr;
     GCL_ESC_ADAPTER_INFO info;
     GCL_ESC_COMPUTE_PAYLOAD comp_req;
@@ -241,6 +295,9 @@ static int RunLiveWddmEscapeTests(
     GCL_ESC_SYNC_PAYLOAD sync_req;
     GCL_ESC_SYNC_REP sync_rep;
     GCL_ESC_VIDPN_REP vidpn_rep;
+    GCL_ESC_PCI_IDENTITY_REP pci_rep;
+    GCL_ESC_COMPUTE_IOCTL_HDR ioctl_hdr;
+    GCL6_WDDM_DEVICE_INFO dev_info;
     uint32_t node;
     LONG st;
 
@@ -378,6 +435,82 @@ static int RunLiveWddmEscapeTests(
         return 35;
     }
 
+    /* 6. Live PCI_IDENTITY (opcode 7, 96 bytes) */
+    memset(buf, 0, sizeof(buf));
+    hdr.magic = GCL_ESCAPE_MAGIC;
+    hdr.opcode = GCL_ESC_PCI_IDENTITY;
+    hdr.arg0 = 0u;
+    hdr.status = 0xFFFFFFFFu;
+    memcpy(buf, &hdr, sizeof(hdr));
+    st = SendDriverPrivateEscape(pEscape, hAdapter, buf, GCL_ESCAPE_PCI_IDENTITY_BYTES);
+    memcpy(&hdr, buf, sizeof(hdr));
+    memcpy(&pci_rep, buf + sizeof(GCL_ESC_HEADER), sizeof(pci_rep));
+    if (st != 0 || hdr.status != 0u ||
+        pci_rep.vendor_id != info.vendor_id ||
+        pci_rep.device_id != info.device_id) {
+        fprintf(stderr, "FAIL: live PCI_IDENTITY ntstatus=0x%08lX status=%u vid=0x%04X did=0x%04X\n",
+                (unsigned long)st, hdr.status,
+                (unsigned int)pci_rep.vendor_id, (unsigned int)pci_rep.device_id);
+        return 36;
+    }
+
+    /* 7. Live COMPUTE_IOCTL (opcode 6, IOCTL_GCL6_GET_INFO, 104 bytes) */
+    memset(buf, 0, sizeof(buf));
+    hdr.magic = GCL_ESCAPE_MAGIC;
+    hdr.opcode = GCL_ESC_COMPUTE_IOCTL;
+    hdr.arg0 = 0u;
+    hdr.status = 0xFFFFFFFFu;
+    ioctl_hdr.ioctl_code = IOCTL_GCL6_GET_INFO;
+    ioctl_hdr.in_bytes = 0u;
+    ioctl_hdr.out_bytes = (uint32_t)sizeof(GCL6_WDDM_DEVICE_INFO);
+    ioctl_hdr.status = -1;
+    memcpy(buf, &hdr, sizeof(hdr));
+    memcpy(buf + sizeof(GCL_ESC_HEADER), &ioctl_hdr, sizeof(ioctl_hdr));
+    st = SendDriverPrivateEscape(
+        pEscape,
+        hAdapter,
+        buf,
+        (UINT)(sizeof(GCL_ESC_HEADER) + sizeof(GCL_ESC_COMPUTE_IOCTL_HDR) + sizeof(GCL6_WDDM_DEVICE_INFO)));
+    memcpy(&hdr, buf, sizeof(hdr));
+    memcpy(&ioctl_hdr, buf + sizeof(GCL_ESC_HEADER), sizeof(ioctl_hdr));
+    memcpy(&dev_info, buf + sizeof(GCL_ESC_HEADER) + sizeof(GCL_ESC_COMPUTE_IOCTL_HDR), sizeof(dev_info));
+    if (st != 0 || hdr.status != 0u || ioctl_hdr.status != 0 ||
+        ioctl_hdr.out_bytes != (uint32_t)sizeof(GCL6_WDDM_DEVICE_INFO) ||
+        dev_info.magic != GCL_ESCAPE_MAGIC ||
+        dev_info.wddm_unified != 1u ||
+        dev_info.vendor_id != info.vendor_id ||
+        dev_info.device_id != info.device_id) {
+        fprintf(stderr,
+                "FAIL: live COMPUTE_IOCTL(GET_INFO) ntstatus=0x%08lX status=%u ioctl_st=0x%08X out=%u unified=%u\n",
+                (unsigned long)st, hdr.status, (unsigned int)ioctl_hdr.status,
+                ioctl_hdr.out_bytes, dev_info.wddm_unified);
+        return 37;
+    }
+
+    /* 7b. Live COMPUTE_IOCTL negative guard (unsupported IOCTL -> STATUS_NOT_SUPPORTED) */
+    memset(buf, 0, sizeof(buf));
+    hdr.magic = GCL_ESCAPE_MAGIC;
+    hdr.opcode = GCL_ESC_COMPUTE_IOCTL;
+    hdr.arg0 = 0u;
+    hdr.status = 0xFFFFFFFFu;
+    ioctl_hdr.ioctl_code = 0x00222FFCu;
+    ioctl_hdr.in_bytes = 0u;
+    ioctl_hdr.out_bytes = 0u;
+    ioctl_hdr.status = 0;
+    memcpy(buf, &hdr, sizeof(hdr));
+    memcpy(buf + sizeof(GCL_ESC_HEADER), &ioctl_hdr, sizeof(ioctl_hdr));
+    st = SendDriverPrivateEscape(pEscape, hAdapter, buf, GCL_ESCAPE_COMPUTE_IOCTL_MIN);
+    memcpy(&ioctl_hdr, buf + sizeof(GCL_ESC_HEADER), sizeof(ioctl_hdr));
+    /* dxgkrnl does not copy pPrivateDriverData back when DxgkDdiEscape returns !NT_SUCCESS */
+    if (st != GCL_NTSTATUS_NOT_SUPPORTED) {
+        fprintf(stderr,
+                "FAIL: live COMPUTE_IOCTL(unsupported) expected 0x%08lX got nt=0x%08lX ioctl=0x%08X\n",
+                (unsigned long)GCL_NTSTATUS_NOT_SUPPORTED,
+                (unsigned long)st,
+                (unsigned int)ioctl_hdr.status);
+        return 38;
+    }
+
     printf("LIVE_WDDM_ADAPTER[%lu]: vendor_id=0x%04X device_id=0x%04X boot0=0x%08X bar0_len=%llu bar1_len=%llu vram_bytes=%llu completed_fence=%llu\n",
            adapter_idx,
            (unsigned int)info.vendor_id,
@@ -391,6 +524,15 @@ static int RunLiveWddmEscapeTests(
            vidpn_rep.width, vidpn_rep.height, vidpn_rep.refresh_hz,
            vidpn_rep.pixel_format, vidpn_rep.visible, vidpn_rep.vsync_enabled,
            (unsigned long long)vidpn_rep.flip_count);
+    printf("LIVE_PCI_IDENTITY: domain=%u bus=%u dev=%u func=%u subsys=0x%08X luid=0x%016llX bar0_phys=0x%016llX bar1_phys=0x%016llX\n",
+           pci_rep.pci_domain, pci_rep.pci_bus, pci_rep.pci_dev, pci_rep.pci_func,
+           pci_rep.subsys_id, (unsigned long long)pci_rep.adapter_luid,
+           (unsigned long long)pci_rep.bar0_phys, (unsigned long long)pci_rep.bar1_phys);
+    printf("LIVE_WDDM_COMPUTE_IOCTL: vendor=0x%04X device=0x%04X boot0=0x%08X pci=%u:%u.%u vram=%llu wddm_unified=%u hw_ready=%u\n",
+           (unsigned int)dev_info.vendor_id, (unsigned int)dev_info.device_id,
+           dev_info.boot0, dev_info.pci_bus, dev_info.pci_dev, dev_info.pci_func,
+           (unsigned long long)dev_info.vram_bytes, dev_info.wddm_unified, dev_info.hw_ready);
+    printf("LIVE_WDDM_COMPUTE_IOCTL_PASS\n");
     printf("LIVE_WDDM_ESCAPE_PASS\n");
     return 0;
 }
@@ -638,7 +780,71 @@ static int ValidateEscapePackets(void)
         return 18;
     }
 
-    /* 6. Negative guards: unsupported opcode + undersized buffer */
+    /* 6. Validate COMPUTE_IOCTL (opcode 6, min 32B + 72B payload = 104B) & PCI_IDENTITY (opcode 7, 96B) layouts */
+    {
+        uint8_t ext_buf[128];
+        GCL_ESC_HEADER ext_hdr;
+        GCL_ESC_COMPUTE_IOCTL_HDR ioctl_in;
+        GCL_ESC_COMPUTE_IOCTL_HDR ioctl_out;
+        GCL6_WDDM_DEVICE_INFO info_in;
+        GCL6_WDDM_DEVICE_INFO info_out;
+        GCL_ESC_PCI_IDENTITY_REP pci_in;
+        GCL_ESC_PCI_IDENTITY_REP pci_out;
+
+        memset(ext_buf, 0, sizeof(ext_buf));
+        ext_hdr.magic = GCL_ESCAPE_MAGIC;
+        ext_hdr.opcode = GCL_ESC_COMPUTE_IOCTL;
+        ext_hdr.arg0 = 0u;
+        ext_hdr.status = 0u;
+        ioctl_in.ioctl_code = IOCTL_GCL6_GET_INFO;
+        ioctl_in.in_bytes = 0u;
+        ioctl_in.out_bytes = (uint32_t)sizeof(GCL6_WDDM_DEVICE_INFO);
+        ioctl_in.status = 0;
+        memset(&info_in, 0, sizeof(info_in));
+        info_in.magic = GCL_ESCAPE_MAGIC;
+        info_in.wddm_unified = 1u;
+        info_in.vendor_id = 0x10DEu;
+        info_in.device_id = 0x2204u;
+        info_in.pci_bus = 1u;
+        info_in.vram_bytes = 24ULL * 1024ULL * 1024ULL * 1024ULL;
+        memcpy(ext_buf, &ext_hdr, sizeof(ext_hdr));
+        memcpy(ext_buf + sizeof(GCL_ESC_HEADER), &ioctl_in, sizeof(ioctl_in));
+        memcpy(ext_buf + GCL_ESCAPE_COMPUTE_IOCTL_MIN, &info_in, sizeof(info_in));
+        memcpy(&ioctl_out, ext_buf + sizeof(GCL_ESC_HEADER), sizeof(ioctl_out));
+        memcpy(&info_out, ext_buf + GCL_ESCAPE_COMPUTE_IOCTL_MIN, sizeof(info_out));
+        if (ValidateHeader(ext_buf, GCL_ESC_COMPUTE_IOCTL, 0u, "COMPUTE_IOCTL") != 0 ||
+            memcmp(&ioctl_in, &ioctl_out, sizeof(ioctl_in)) != 0 ||
+            memcmp(&info_in, &info_out, sizeof(info_in)) != 0 ||
+            (sizeof(GCL_ESC_HEADER) + sizeof(GCL_ESC_COMPUTE_IOCTL_HDR)) != GCL_ESCAPE_COMPUTE_IOCTL_MIN) {
+            fprintf(stderr, "FAIL: COMPUTE_IOCTL layout validation failed\n");
+            FreeLibrary(umd);
+            return 21;
+        }
+
+        memset(ext_buf, 0, sizeof(ext_buf));
+        ext_hdr.magic = GCL_ESCAPE_MAGIC;
+        ext_hdr.opcode = GCL_ESC_PCI_IDENTITY;
+        ext_hdr.arg0 = 0u;
+        ext_hdr.status = 0u;
+        memset(&pci_in, 0, sizeof(pci_in));
+        pci_in.pci_bus = 1u;
+        pci_in.vendor_id = 0x10DEu;
+        pci_in.device_id = 0x2204u;
+        pci_in.subsys_id = 0x146210DEu;
+        pci_in.vram_bytes = 24ULL * 1024ULL * 1024ULL * 1024ULL;
+        memcpy(ext_buf, &ext_hdr, sizeof(ext_hdr));
+        memcpy(ext_buf + sizeof(GCL_ESC_HEADER), &pci_in, sizeof(pci_in));
+        memcpy(&pci_out, ext_buf + sizeof(GCL_ESC_HEADER), sizeof(pci_out));
+        if (ValidateHeader(ext_buf, GCL_ESC_PCI_IDENTITY, 0u, "PCI_IDENTITY") != 0 ||
+            memcmp(&pci_in, &pci_out, sizeof(pci_in)) != 0 ||
+            (sizeof(GCL_ESC_HEADER) + sizeof(GCL_ESC_PCI_IDENTITY_REP)) != GCL_ESCAPE_PCI_IDENTITY_BYTES) {
+            fprintf(stderr, "FAIL: PCI_IDENTITY layout validation failed\n");
+            FreeLibrary(umd);
+            return 22;
+        }
+    }
+
+    /* 7. Negative guards: unsupported opcode + undersized buffer */
     rc = pBuild(99u, 0u, NULL, 0u, buf, (uint32_t)sizeof(buf), &written);
     if (rc != GCL_UMD_ERR_UNSUPPORTED) {
         fprintf(stderr, "FAIL: unsupported opcode expected %u got %u\n",
@@ -654,7 +860,7 @@ static int ValidateEscapePackets(void)
         return 20;
     }
 
-    printf("ESCAPE_PACKETS_VALIDATED: QUERY_INFO(64) QUERY_NODE(72) COMPUTE_SUBMIT(48) SYNC_FENCE(40) QUERY_VIDPN(64)\n");
+    printf("ESCAPE_PACKETS_VALIDATED: QUERY_INFO(64) QUERY_NODE(72) COMPUTE_SUBMIT(48) SYNC_FENCE(40) QUERY_VIDPN(64) COMPUTE_IOCTL(32+72) PCI_IDENTITY(96)\n");
     FreeLibrary(umd);
     return 0;
 }

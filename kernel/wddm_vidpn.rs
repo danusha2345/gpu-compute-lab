@@ -26,6 +26,8 @@ pub const GCL_RS_WDDM_ESC_QUERY_NODE: u32 = 2;
 pub const GCL_RS_WDDM_ESC_COMPUTE_SUBMIT: u32 = 3;
 pub const GCL_RS_WDDM_ESC_SYNC_FENCE: u32 = 4;
 pub const GCL_RS_WDDM_ESC_QUERY_VIDPN: u32 = 5;
+pub const GCL_RS_WDDM_ESC_COMPUTE_IOCTL: u32 = 6;
+pub const GCL_RS_WDDM_ESC_PCI_IDENTITY: u32 = 7;
 
 pub const GCL_RS_WDDM_ROUTE_QUERY: u32 = 1;
 pub const GCL_RS_WDDM_ROUTE_COMPUTE: u32 = 2;
@@ -38,6 +40,8 @@ const ESCAPE_NODE_META_BYTES: u32 = 56;
 const ESCAPE_COMPUTE_SUBMIT_BYTES: u32 = 32;
 const ESCAPE_SYNC_FENCE_BYTES: u32 = 24;
 const ESCAPE_VIDPN_STATE_BYTES: u32 = 48;
+const ESCAPE_COMPUTE_IOCTL_HDR_BYTES: u32 = 16; /* ioctl_code + in_bytes + out_bytes + status */
+const ESCAPE_PCI_IDENTITY_BYTES: u32 = 80;
 
 #[derive(Clone, Copy)]
 struct CanonicalMode {
@@ -549,6 +553,18 @@ pub extern "C" fn gcl_rs_wddm_escape_classify(
             ESCAPE_HEADER_BYTES + ESCAPE_VIDPN_STATE_BYTES,
             0u32,
         ),
+        GCL_RS_WDDM_ESC_COMPUTE_IOCTL => (
+            GCL_RS_WDDM_ROUTE_COMPUTE,
+            ESCAPE_HEADER_BYTES + ESCAPE_COMPUTE_IOCTL_HDR_BYTES,
+            ESCAPE_HEADER_BYTES + ESCAPE_COMPUTE_IOCTL_HDR_BYTES,
+            0u32,
+        ),
+        GCL_RS_WDDM_ESC_PCI_IDENTITY => (
+            GCL_RS_WDDM_ROUTE_QUERY,
+            ESCAPE_HEADER_BYTES,
+            ESCAPE_HEADER_BYTES + ESCAPE_PCI_IDENTITY_BYTES,
+            0u32,
+        ),
         _ => return GCL_RS_VIDPN_ERR_UNSUPPORTED,
     };
 
@@ -820,6 +836,8 @@ mod tests {
             (GCL_RS_WDDM_ESC_COMPUTE_SUBMIT, GCL_RS_WDDM_ROUTE_COMPUTE, 48, 48, 1),
             (GCL_RS_WDDM_ESC_SYNC_FENCE, GCL_RS_WDDM_ROUTE_SYNC, 40, 40, 0),
             (GCL_RS_WDDM_ESC_QUERY_VIDPN, GCL_RS_WDDM_ROUTE_VIDPN, 16, 64, 0),
+            (GCL_RS_WDDM_ESC_COMPUTE_IOCTL, GCL_RS_WDDM_ROUTE_COMPUTE, 32, 32, 0),
+            (GCL_RS_WDDM_ESC_PCI_IDENTITY, GCL_RS_WDDM_ROUTE_QUERY, 16, 96, 0),
         ];
         for (op, kind, min_in, min_out, priv_req) in cases {
             let mut route = zero_route();
@@ -922,5 +940,126 @@ mod tests {
         assert_eq!(st.present_count, 2);
         assert_eq!(st.flip_fence, 2);
         assert_eq!(st.vsync_sequence, 1); // Did not advance when vsync disabled
+    }
+
+    #[test]
+    fn wddm_escape_classify_compute_ioctl_min_and_inline_payload() {
+        let mut route = zero_route();
+        assert_eq!(
+            gcl_rs_wddm_escape_classify(
+                GCL_RS_WDDM_ESCAPE_MAGIC,
+                GCL_RS_WDDM_ESC_COMPUTE_IOCTL,
+                32,
+                32,
+                &mut route
+            ),
+            GCL_RS_VIDPN_OK
+        );
+        assert_eq!(route.opcode, GCL_RS_WDDM_ESC_COMPUTE_IOCTL);
+        assert_eq!(route.route_kind, GCL_RS_WDDM_ROUTE_COMPUTE);
+        assert_eq!(route.min_in_bytes, 32);
+        assert_eq!(route.min_out_bytes, 32);
+        assert_eq!(route.requires_privileged, 0);
+        assert_eq!(route.valid, 1);
+
+        // Larger inline payload (32B header + 72B GCL6_WDDM_DEVICE_INFO = 104B)
+        let mut route2 = zero_route();
+        assert_eq!(
+            gcl_rs_wddm_escape_classify(
+                GCL_RS_WDDM_ESCAPE_MAGIC,
+                GCL_RS_WDDM_ESC_COMPUTE_IOCTL,
+                104,
+                104,
+                &mut route2
+            ),
+            GCL_RS_VIDPN_OK
+        );
+        assert_eq!(route2.opcode, GCL_RS_WDDM_ESC_COMPUTE_IOCTL);
+        assert_eq!(route2.valid, 1);
+    }
+
+    #[test]
+    fn wddm_escape_classify_compute_ioctl_rejects_undersized() {
+        let mut route = zero_route();
+        assert_eq!(
+            gcl_rs_wddm_escape_classify(
+                GCL_RS_WDDM_ESCAPE_MAGIC,
+                GCL_RS_WDDM_ESC_COMPUTE_IOCTL,
+                31,
+                128,
+                &mut route
+            ),
+            GCL_RS_VIDPN_ERR_BUFFER_TOO_SMALL
+        );
+        assert_eq!(
+            gcl_rs_wddm_escape_classify(
+                GCL_RS_WDDM_ESCAPE_MAGIC,
+                GCL_RS_WDDM_ESC_COMPUTE_IOCTL,
+                128,
+                31,
+                &mut route
+            ),
+            GCL_RS_VIDPN_ERR_BUFFER_TOO_SMALL
+        );
+    }
+
+    #[test]
+    fn wddm_escape_classify_pci_identity_valid() {
+        let mut route = zero_route();
+        assert_eq!(
+            gcl_rs_wddm_escape_classify(
+                GCL_RS_WDDM_ESCAPE_MAGIC,
+                GCL_RS_WDDM_ESC_PCI_IDENTITY,
+                16,
+                96,
+                &mut route
+            ),
+            GCL_RS_VIDPN_OK
+        );
+        assert_eq!(route.opcode, GCL_RS_WDDM_ESC_PCI_IDENTITY);
+        assert_eq!(route.route_kind, GCL_RS_WDDM_ROUTE_QUERY);
+        assert_eq!(route.min_in_bytes, 16);
+        assert_eq!(route.min_out_bytes, 96);
+        assert_eq!(route.requires_privileged, 0);
+        assert_eq!(route.valid, 1);
+    }
+
+    #[test]
+    fn wddm_escape_classify_pci_identity_rejects_undersized_and_preserves_query_info() {
+        let mut route = zero_route();
+        // Undersized output for PCI_IDENTITY (< 96)
+        assert_eq!(
+            gcl_rs_wddm_escape_classify(
+                GCL_RS_WDDM_ESCAPE_MAGIC,
+                GCL_RS_WDDM_ESC_PCI_IDENTITY,
+                16,
+                95,
+                &mut route
+            ),
+            GCL_RS_VIDPN_ERR_BUFFER_TOO_SMALL
+        );
+        // Undersized input header for PCI_IDENTITY (< 16)
+        assert_eq!(
+            gcl_rs_wddm_escape_classify(
+                GCL_RS_WDDM_ESCAPE_MAGIC,
+                GCL_RS_WDDM_ESC_PCI_IDENTITY,
+                12,
+                96,
+                &mut route
+            ),
+            GCL_RS_VIDPN_ERR_BUFFER_TOO_SMALL
+        );
+        // Backward compatibility: QUERY_INFO still accepts 64-byte output buffer
+        assert_eq!(
+            gcl_rs_wddm_escape_classify(
+                GCL_RS_WDDM_ESCAPE_MAGIC,
+                GCL_RS_WDDM_ESC_QUERY_INFO,
+                16,
+                64,
+                &mut route
+            ),
+            GCL_RS_VIDPN_OK
+        );
+        assert_eq!(route.min_out_bytes, 64);
     }
 }

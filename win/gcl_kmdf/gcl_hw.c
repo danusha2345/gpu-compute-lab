@@ -301,6 +301,37 @@ static __inline VOID MmioW32(_In_ const GCL_HW_CTX *Hw, _In_ u32 Off, _In_ u32 V
     WRITE_REGISTER_ULONG((volatile ULONG *)(Hw->Bar0 + Off), Val);
 }
 
+#ifdef GCL_WDDM_HOST
+static BOOLEAN GclAllocDma(_In_ GCL_HW_CTX *Hw, _In_ SIZE_T Bytes, _Out_ GCL_DMA_BUF *Out)
+{
+    PHYSICAL_ADDRESS lowAddr, highAddr, boundary;
+    PVOID cpu;
+    PHYSICAL_ADDRESS pa;
+    UNREFERENCED_PARAMETER(Hw);
+    RtlZeroMemory(Out, sizeof(*Out));
+    if (Bytes == 0) return FALSE;
+    lowAddr.QuadPart = 0LL;
+    highAddr.QuadPart = 0x00007FFFFFFFFFFFLL;
+    boundary.QuadPart = 0LL;
+    cpu = MmAllocateContiguousMemorySpecifyCache(Bytes, lowAddr, highAddr, boundary, MmCached);
+    if (!cpu) return FALSE;
+    pa = MmGetPhysicalAddress(cpu);
+    Out->Handle = cpu;
+    Out->Cpu = (PUCHAR)cpu;
+    Out->Pa = (ULONGLONG)pa.QuadPart;
+    Out->Bytes = Bytes;
+    RtlZeroMemory(Out->Cpu, Bytes);
+    return TRUE;
+}
+
+static VOID GclFreeDma(_Inout_ GCL_DMA_BUF *Buf)
+{
+    if (Buf->Handle) {
+        MmFreeContiguousMemory(Buf->Handle);
+    }
+    RtlZeroMemory(Buf, sizeof(*Buf));
+}
+#else
 static BOOLEAN GclAllocDma(_In_ GCL_HW_CTX *Hw, _In_ SIZE_T Bytes, _Out_ GCL_DMA_BUF *Out)
 {
     NTSTATUS st;
@@ -323,6 +354,7 @@ static VOID GclFreeDma(_Inout_ GCL_DMA_BUF *Buf)
     }
     RtlZeroMemory(Buf, sizeof(*Buf));
 }
+#endif
 
 static BOOLEAN GclLoadFile(_In_ PCWSTR NtPath, _Out_ PUCHAR *DataOut, _Out_ SIZE_T *LenOut)
 {

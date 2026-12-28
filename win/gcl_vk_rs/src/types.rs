@@ -32,6 +32,11 @@ pub const VK_ERROR_FEATURE_NOT_PRESENT: VkResult = -8;
 pub const VK_ERROR_INCOMPATIBLE_DRIVER: VkResult = -9;
 pub const VK_ERROR_TOO_MANY_OBJECTS: VkResult = -10;
 pub const VK_ERROR_FORMAT_NOT_SUPPORTED: VkResult = -11;
+pub const VK_SUBOPTIMAL_KHR: VkResult = 1_000_001_003;
+pub const VK_ERROR_SURFACE_LOST_KHR: VkResult = -1_000_000_000;
+pub const VK_ERROR_NATIVE_WINDOW_IN_USE_KHR: VkResult = -1_000_000_001;
+pub const VK_ERROR_OUT_OF_DATE_KHR: VkResult = -1_000_001_004;
+pub const VK_ERROR_INVALID_EXTERNAL_HANDLE: VkResult = -1_000_072_003;
 pub const VK_ERROR_INVALID_SHADER_NV: VkResult = -1000012000;
 
 // VkStructureType
@@ -147,6 +152,13 @@ pub const HANDLE_KIND_COMMAND_BUFFER: u32 = 5;
 pub struct VkBaseOutStructure {
     pub s_type: u32,
     pub p_next: *mut VkBaseOutStructure,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct VkExtent2D {
+    pub width: u32,
+    pub height: u32,
 }
 
 #[repr(C)]

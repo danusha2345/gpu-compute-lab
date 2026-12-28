@@ -19,6 +19,8 @@ $crates = @(
   "$repo\win\gcl_cudart_rs\Cargo.toml",
   "$repo\win\gcl_nvapi_rs\Cargo.toml",
   "$repo\win\gcl_vk_rs\Cargo.toml",
+  "$repo\win\gcl_umd_rs\Cargo.toml",
+  "$repo\win\gcl_gl_rs\Cargo.toml",
   "$repo\win\gcl_intel_rs\Cargo.toml",
   "$repo\win\gcl_amd_rs\Cargo.toml"
 )

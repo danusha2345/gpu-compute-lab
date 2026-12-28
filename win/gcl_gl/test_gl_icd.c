@@ -1,0 +1,323 @@
+/*
+ * End-to-end test harness for gcl_gl_icd.dll (Windows OpenGL 4.5 Core + Compatibility ICD).
+ */
+
+#include <windows.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint32_t GLenum;
+typedef uint8_t  GLboolean;
+typedef uint32_t GLbitfield;
+typedef int32_t  GLint;
+typedef uint32_t GLuint;
+typedef int32_t  GLsizei;
+typedef intptr_t GLsizeiptr;
+typedef char     GLchar;
+typedef uintptr_t DHGLRC;
+
+typedef struct _GLCLTPROCTABLE {
+    int  cEntries;
+    PROC glDispatchTable[336];
+} GLCLTPROCTABLE, *PGLCLTPROCTABLE;
+
+typedef void (WINAPI *PFN_SETPROCTABLE)(PGLCLTPROCTABLE);
+
+typedef BOOL            (WINAPI *PFN_DrvValidateVersion)(ULONG);
+typedef DHGLRC          (WINAPI *PFN_DrvCreateContext)(HDC);
+typedef DHGLRC          (WINAPI *PFN_DrvCreateLayerContext)(HDC, int);
+typedef BOOL            (WINAPI *PFN_DrvDeleteContext)(DHGLRC);
+typedef PGLCLTPROCTABLE (WINAPI *PFN_DrvSetContext)(HDC, DHGLRC, PFN_SETPROCTABLE);
+typedef BOOL            (WINAPI *PFN_DrvReleaseContext)(DHGLRC);
+typedef LONG            (WINAPI *PFN_DrvDescribePixelFormat)(HDC, INT, ULONG, PIXELFORMATDESCRIPTOR *);
+typedef BOOL            (WINAPI *PFN_DrvSetPixelFormat)(HDC, LONG);
+typedef BOOL            (WINAPI *PFN_DrvSwapBuffers)(HDC);
+typedef PROC            (WINAPI *PFN_DrvGetProcAddress)(LPCSTR);
+typedef BOOL            (WINAPI *PFN_DrvCopyContext)(DHGLRC, DHGLRC, UINT);
+typedef BOOL            (WINAPI *PFN_DrvShareLists)(DHGLRC, DHGLRC);
+
+typedef HGLRC       (WINAPI *PFN_wglCreateContextAttribsARB)(HDC, HGLRC, const int *);
+typedef BOOL        (WINAPI *PFN_wglChoosePixelFormatARB)(HDC, const int *, const FLOAT *, UINT, int *, UINT *);
+typedef BOOL        (WINAPI *PFN_wglGetPixelFormatAttribivARB)(HDC, int, int, UINT, const int *, int *);
+
+typedef const uint8_t *(APIENTRY *PFN_glGetString)(GLenum);
+typedef const uint8_t *(APIENTRY *PFN_glGetStringi)(GLenum, GLuint);
+typedef void           (APIENTRY *PFN_glGetIntegerv)(GLenum, GLint *);
+typedef GLenum         (APIENTRY *PFN_glGetError)(void);
+typedef void           (APIENTRY *PFN_glGenVertexArrays)(GLsizei, GLuint *);
+typedef void           (APIENTRY *PFN_glBindVertexArray)(GLuint);
+typedef void           (APIENTRY *PFN_glGenBuffers)(GLsizei, GLuint *);
+typedef void           (APIENTRY *PFN_glBindBuffer)(GLenum, GLuint);
+typedef void           (APIENTRY *PFN_glBufferData)(GLenum, GLsizeiptr, const void *, GLenum);
+typedef void           (APIENTRY *PFN_glGenTextures)(GLsizei, GLuint *);
+typedef void           (APIENTRY *PFN_glBindTexture)(GLenum, GLuint);
+typedef void           (APIENTRY *PFN_glTexStorage2D)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+typedef void           (APIENTRY *PFN_glGenFramebuffers)(GLsizei, GLuint *);
+typedef void           (APIENTRY *PFN_glBindFramebuffer)(GLenum, GLuint);
+typedef void           (APIENTRY *PFN_glFramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint);
+typedef GLenum         (APIENTRY *PFN_glCheckFramebufferStatus)(GLenum);
+typedef GLuint         (APIENTRY *PFN_glCreateShader)(GLenum);
+typedef void           (APIENTRY *PFN_glShaderSource)(GLuint, GLsizei, const GLchar *const *, const GLint *);
+typedef void           (APIENTRY *PFN_glCompileShader)(GLuint);
+typedef void           (APIENTRY *PFN_glGetShaderiv)(GLuint, GLenum, GLint *);
+typedef GLuint         (APIENTRY *PFN_glCreateProgram)(void);
+typedef void           (APIENTRY *PFN_glAttachShader)(GLuint, GLuint);
+typedef void           (APIENTRY *PFN_glLinkProgram)(GLuint);
+typedef void           (APIENTRY *PFN_glGetProgramiv)(GLuint, GLenum, GLint *);
+typedef void           (APIENTRY *PFN_glUseProgram)(GLuint);
+
+#define GL_VENDOR                    0x1F00
+#define GL_RENDERER                  0x1F01
+#define GL_VERSION                   0x1F02
+#define GL_EXTENSIONS                0x1F03
+#define GL_SHADING_LANGUAGE_VERSION  0x8B8C
+#define GL_MAJOR_VERSION             0x821B
+#define GL_MINOR_VERSION             0x821C
+#define GL_NUM_EXTENSIONS            0x821D
+#define GL_MAX_TEXTURE_SIZE          0x0D33
+#define GL_MAX_COLOR_ATTACHMENTS     0x8CDF
+#define GL_MAX_SAMPLES               0x8D57
+#define GL_CONTEXT_PROFILE_MASK      0x9126
+#define GL_CONTEXT_CORE_PROFILE_BIT  0x00000001
+#define GL_CONTEXT_COMPAT_BIT        0x00000002
+#define GL_ARRAY_BUFFER              0x8892
+#define GL_TEXTURE_2D                0x0DE1
+#define GL_RGBA8                     0x8058
+#define GL_FRAMEBUFFER               0x8D40
+#define GL_COLOR_ATTACHMENT0         0x8CE0
+#define GL_FRAMEBUFFER_COMPLETE      0x8CD5
+#define GL_FRAGMENT_SHADER           0x8B30
+#define GL_VERTEX_SHADER             0x8B31
+#define GL_COMPILE_STATUS            0x8B81
+#define GL_LINK_STATUS               0x8B82
+
+#define WGL_DRAW_TO_WINDOW_ARB             0x2001
+#define WGL_SUPPORT_OPENGL_ARB             0x2010
+#define WGL_DOUBLE_BUFFER_ARB              0x2011
+#define WGL_PIXEL_TYPE_ARB                 0x2013
+#define WGL_COLOR_BITS_ARB                 0x2014
+#define WGL_DEPTH_BITS_ARB                 0x2022
+#define WGL_STENCIL_BITS_ARB               0x2023
+#define WGL_TYPE_RGBA_ARB                  0x202B
+#define WGL_SAMPLE_BUFFERS_ARB             0x2041
+#define WGL_SAMPLES_ARB                    0x2042
+#define WGL_FRAMEBUFFER_SRGB_CAPABLE_ARB   0x20A9
+#define WGL_TYPE_RGBA_FLOAT_ARB            0x21A0
+
+#define WGL_CONTEXT_MAJOR_VERSION_ARB      0x2091
+#define WGL_CONTEXT_MINOR_VERSION_ARB      0x2092
+#define WGL_CONTEXT_PROFILE_MASK_ARB       0x9126
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL: %s (line %d)\n", msg, __LINE__); \
+        return 1; \
+    } \
+} while (0)
+
+static int g_set_proc_table_called = 0;
+static void WINAPI on_set_proc_table(PGLCLTPROCTABLE tbl) {
+    if (tbl && tbl->cEntries == 336) {
+        g_set_proc_table_called = 1;
+    }
+}
+
+int main(void) {
+    HMODULE dll = LoadLibraryA("gcl_gl_icd.dll");
+    CHECK(dll != NULL, "LoadLibraryA(gcl_gl_icd.dll)");
+
+    PFN_DrvValidateVersion     pDrvValidateVersion     = (PFN_DrvValidateVersion)GetProcAddress(dll, "DrvValidateVersion");
+    PFN_DrvCreateContext       pDrvCreateContext       = (PFN_DrvCreateContext)GetProcAddress(dll, "DrvCreateContext");
+    PFN_DrvCreateLayerContext  pDrvCreateLayerContext  = (PFN_DrvCreateLayerContext)GetProcAddress(dll, "DrvCreateLayerContext");
+    PFN_DrvDeleteContext       pDrvDeleteContext       = (PFN_DrvDeleteContext)GetProcAddress(dll, "DrvDeleteContext");
+    PFN_DrvSetContext          pDrvSetContext          = (PFN_DrvSetContext)GetProcAddress(dll, "DrvSetContext");
+    PFN_DrvReleaseContext      pDrvReleaseContext      = (PFN_DrvReleaseContext)GetProcAddress(dll, "DrvReleaseContext");
+    PFN_DrvDescribePixelFormat pDrvDescribePixelFormat = (PFN_DrvDescribePixelFormat)GetProcAddress(dll, "DrvDescribePixelFormat");
+    PFN_DrvSetPixelFormat      pDrvSetPixelFormat      = (PFN_DrvSetPixelFormat)GetProcAddress(dll, "DrvSetPixelFormat");
+    PFN_DrvSwapBuffers         pDrvSwapBuffers         = (PFN_DrvSwapBuffers)GetProcAddress(dll, "DrvSwapBuffers");
+    PFN_DrvGetProcAddress      pDrvGetProcAddress      = (PFN_DrvGetProcAddress)GetProcAddress(dll, "DrvGetProcAddress");
+    PFN_DrvCopyContext         pDrvCopyContext         = (PFN_DrvCopyContext)GetProcAddress(dll, "DrvCopyContext");
+    PFN_DrvShareLists          pDrvShareLists          = (PFN_DrvShareLists)GetProcAddress(dll, "DrvShareLists");
+
+    CHECK(pDrvValidateVersion && pDrvCreateContext && pDrvCreateLayerContext &&
+          pDrvDeleteContext && pDrvSetContext && pDrvReleaseContext &&
+          pDrvDescribePixelFormat && pDrvSetPixelFormat && pDrvSwapBuffers &&
+          pDrvGetProcAddress && pDrvCopyContext && pDrvShareLists, "all Drv* exports present");
+
+    /* 1. DrvValidateVersion */
+    CHECK(pDrvValidateVersion(1) == TRUE, "DrvValidateVersion(1) == TRUE");
+    CHECK(pDrvValidateVersion(0) == FALSE, "DrvValidateVersion(0) == FALSE");
+
+    HDC dummy_hdc = (HDC)(uintptr_t)0x12345678ULL;
+
+    /* 2. Enumerate pixel formats: RGBA8/D24S8 & RGBA16F/D32F MSAA 4x */
+    LONG fmt_count = pDrvDescribePixelFormat(dummy_hdc, 1, 0, NULL);
+    CHECK(fmt_count >= 4, "pixel format count >= 4");
+    PIXELFORMATDESCRIPTOR pfd;
+    memset(&pfd, 0, sizeof(pfd));
+    CHECK(pDrvDescribePixelFormat(dummy_hdc, 1, sizeof(pfd), &pfd) == fmt_count, "describe format 1");
+    CHECK(pfd.cColorBits == 32 && pfd.cDepthBits == 24 && pfd.cStencilBits == 8, "format 1 is RGBA8/D24S8");
+    CHECK((pfd.dwFlags & PFD_DOUBLEBUFFER) != 0, "format 1 double-buffered");
+
+    PFN_wglChoosePixelFormatARB      pChoosePF = (PFN_wglChoosePixelFormatARB)pDrvGetProcAddress("wglChoosePixelFormatARB");
+    PFN_wglGetPixelFormatAttribivARB pGetPFAttr = (PFN_wglGetPixelFormatAttribivARB)pDrvGetProcAddress("wglGetPixelFormatAttribivARB");
+    PFN_wglCreateContextAttribsARB   pCreateCtxAttribs = (PFN_wglCreateContextAttribsARB)pDrvGetProcAddress("wglCreateContextAttribsARB");
+    CHECK(pChoosePF && pGetPFAttr && pCreateCtxAttribs, "WGL ARB procs via DrvGetProcAddress");
+
+    int hdr_attribs[] = {
+        WGL_DRAW_TO_WINDOW_ARB, 1,
+        WGL_SUPPORT_OPENGL_ARB, 1,
+        WGL_DOUBLE_BUFFER_ARB, 1,
+        WGL_PIXEL_TYPE_ARB, WGL_TYPE_RGBA_FLOAT_ARB,
+        WGL_COLOR_BITS_ARB, 64,
+        WGL_DEPTH_BITS_ARB, 32,
+        WGL_SAMPLE_BUFFERS_ARB, 1,
+        WGL_SAMPLES_ARB, 4,
+        0
+    };
+    int hdr_fmts[8] = {0};
+    UINT hdr_num = 0;
+    CHECK(pChoosePF(dummy_hdc, hdr_attribs, NULL, 8, hdr_fmts, &hdr_num) && hdr_num >= 1, "choose RGBA16F/D32F MSAA4x");
+    int q_attrs[] = { WGL_PIXEL_TYPE_ARB, WGL_COLOR_BITS_ARB, WGL_DEPTH_BITS_ARB, WGL_SAMPLES_ARB };
+    int q_vals[4] = {0};
+    CHECK(pGetPFAttr(dummy_hdc, hdr_fmts[0], 0, 4, q_attrs, q_vals), "query RGBA16F/D32F MSAA4x attrs");
+    CHECK(q_vals[0] == WGL_TYPE_RGBA_FLOAT_ARB && q_vals[1] == 64 && q_vals[2] == 32 && q_vals[3] == 4, "RGBA16F/D32F MSAA4x verified");
+
+    CHECK(pDrvSetPixelFormat(dummy_hdc, hdr_fmts[0]) == TRUE, "DrvSetPixelFormat");
+
+    /* 3. Create OpenGL 4.5 Core & Compatibility contexts */
+    int core_attrs[] = {
+        WGL_CONTEXT_MAJOR_VERSION_ARB, 4,
+        WGL_CONTEXT_MINOR_VERSION_ARB, 5,
+        WGL_CONTEXT_PROFILE_MASK_ARB, GL_CONTEXT_CORE_PROFILE_BIT,
+        0
+    };
+    int compat_attrs[] = {
+        WGL_CONTEXT_MAJOR_VERSION_ARB, 4,
+        WGL_CONTEXT_MINOR_VERSION_ARB, 5,
+        WGL_CONTEXT_PROFILE_MASK_ARB, GL_CONTEXT_COMPAT_BIT,
+        0
+    };
+    DHGLRC ctx_core   = (DHGLRC)pCreateCtxAttribs(dummy_hdc, NULL, core_attrs);
+    DHGLRC ctx_compat = (DHGLRC)pCreateCtxAttribs(dummy_hdc, NULL, compat_attrs);
+    CHECK(ctx_core != 0 && ctx_compat != 0, "create 4.5 Core & Compatibility contexts");
+    CHECK(pDrvShareLists(ctx_core, ctx_compat) == TRUE, "DrvShareLists");
+    CHECK(pDrvCopyContext(ctx_core, ctx_compat, 0xFFFFFFFFu) == TRUE, "DrvCopyContext");
+
+    PGLCLTPROCTABLE tbl = pDrvSetContext(dummy_hdc, ctx_core, on_set_proc_table);
+    CHECK(tbl != NULL && g_set_proc_table_called == 1, "DrvSetContext(ctx_core)");
+
+    /* 4. Resolve & verify GL 4.5 queries */
+    PFN_glGetString  pglGetString  = (PFN_glGetString)pDrvGetProcAddress("glGetString");
+    PFN_glGetStringi pglGetStringi = (PFN_glGetStringi)pDrvGetProcAddress("glGetStringi");
+    PFN_glGetIntegerv pglGetIntegerv = (PFN_glGetIntegerv)pDrvGetProcAddress("glGetIntegerv");
+    PFN_glGetError   pglGetError   = (PFN_glGetError)pDrvGetProcAddress("glGetError");
+    CHECK(pglGetString && pglGetStringi && pglGetIntegerv && pglGetError, "core query procs");
+
+    CHECK(strcmp((const char *)pglGetString(GL_VENDOR), "GCL6 Open Source") == 0, "GL_VENDOR");
+    CHECK(strcmp((const char *)pglGetString(GL_VERSION), "4.5.0 GCL6") == 0, "GL_VERSION == 4.5.0 GCL6");
+    CHECK(strcmp((const char *)pglGetString(GL_SHADING_LANGUAGE_VERSION), "4.50 GCL6") == 0, "GL_SHADING_LANGUAGE_VERSION == 4.50 GCL6");
+
+    GLint major = 0, minor = 0, max_tex = 0, max_att = 0, max_samp = 0, num_ext = 0, prof = 0;
+    pglGetIntegerv(GL_MAJOR_VERSION, &major);
+    pglGetIntegerv(GL_MINOR_VERSION, &minor);
+    pglGetIntegerv(GL_MAX_TEXTURE_SIZE, &max_tex);
+    pglGetIntegerv(GL_MAX_COLOR_ATTACHMENTS, &max_att);
+    pglGetIntegerv(GL_MAX_SAMPLES, &max_samp);
+    pglGetIntegerv(GL_NUM_EXTENSIONS, &num_ext);
+    pglGetIntegerv(GL_CONTEXT_PROFILE_MASK, &prof);
+    CHECK(major == 4 && minor == 5, "GL_MAJOR=4, GL_MINOR=5");
+    CHECK(max_tex == 32768 && max_att == 8 && max_samp == 8, "GL limits");
+    CHECK(prof == GL_CONTEXT_CORE_PROFILE_BIT, "Core profile bit");
+    CHECK(num_ext >= 6, "GL_NUM_EXTENSIONS >= 6");
+
+    int found_dsa = 0, found_ssbo = 0, found_cs = 0, found_mem_win32 = 0, found_sem_win32 = 0;
+    for (GLint i = 0; i < num_ext; ++i) {
+        const char *ext = (const char *)pglGetStringi(GL_EXTENSIONS, (GLuint)i);
+        CHECK(ext != NULL, "glGetStringi non-null");
+        if (strcmp(ext, "GL_ARB_direct_state_access") == 0) found_dsa = 1;
+        if (strcmp(ext, "GL_ARB_shader_storage_buffer_object") == 0) found_ssbo = 1;
+        if (strcmp(ext, "GL_ARB_compute_shader") == 0) found_cs = 1;
+        if (strcmp(ext, "GL_EXT_memory_object_win32") == 0) found_mem_win32 = 1;
+        if (strcmp(ext, "GL_EXT_semaphore_win32") == 0) found_sem_win32 = 1;
+    }
+    CHECK(found_dsa && found_ssbo && found_cs && found_mem_win32 && found_sem_win32, "required ARB/EXT extensions present");
+
+    /* 5. Compile shader & link program */
+    PFN_glCreateShader  pglCreateShader  = (PFN_glCreateShader)pDrvGetProcAddress("glCreateShader");
+    PFN_glShaderSource  pglShaderSource  = (PFN_glShaderSource)pDrvGetProcAddress("glShaderSource");
+    PFN_glCompileShader pglCompileShader = (PFN_glCompileShader)pDrvGetProcAddress("glCompileShader");
+    PFN_glGetShaderiv   pglGetShaderiv   = (PFN_glGetShaderiv)pDrvGetProcAddress("glGetShaderiv");
+    PFN_glCreateProgram pglCreateProgram = (PFN_glCreateProgram)pDrvGetProcAddress("glCreateProgram");
+    PFN_glAttachShader  pglAttachShader  = (PFN_glAttachShader)pDrvGetProcAddress("glAttachShader");
+    PFN_glLinkProgram   pglLinkProgram   = (PFN_glLinkProgram)pDrvGetProcAddress("glLinkProgram");
+    PFN_glGetProgramiv  pglGetProgramiv  = (PFN_glGetProgramiv)pDrvGetProcAddress("glGetProgramiv");
+    PFN_glUseProgram    pglUseProgram    = (PFN_glUseProgram)pDrvGetProcAddress("glUseProgram");
+
+    const char *vs_src = "#version 450 core\nvoid main() { gl_Position = vec4(0.0); }\n";
+    const char *fs_src = "#version 450 core\nout vec4 c; void main() { c = vec4(1.0); }\n";
+    GLuint vs = pglCreateShader(GL_VERTEX_SHADER);
+    GLuint fs = pglCreateShader(GL_FRAGMENT_SHADER);
+    pglShaderSource(vs, 1, &vs_src, NULL);
+    pglCompileShader(vs);
+    pglShaderSource(fs, 1, &fs_src, NULL);
+    pglCompileShader(fs);
+
+    GLint status = 0;
+    pglGetShaderiv(vs, GL_COMPILE_STATUS, &status);
+    CHECK(status == 1, "vertex shader compiled");
+    pglGetShaderiv(fs, GL_COMPILE_STATUS, &status);
+    CHECK(status == 1, "fragment shader compiled");
+
+    GLuint prog = pglCreateProgram();
+    pglAttachShader(prog, vs);
+    pglAttachShader(prog, fs);
+    pglLinkProgram(prog);
+    pglGetProgramiv(prog, GL_LINK_STATUS, &status);
+    CHECK(status == 1, "program linked");
+    pglUseProgram(prog);
+
+    /* 6. Create VAO, VBO, Texture, FBO */
+    PFN_glGenVertexArrays       pglGenVAOs = (PFN_glGenVertexArrays)pDrvGetProcAddress("glGenVertexArrays");
+    PFN_glBindVertexArray       pglBindVAO = (PFN_glBindVertexArray)pDrvGetProcAddress("glBindVertexArray");
+    PFN_glGenBuffers            pglGenBufs = (PFN_glGenBuffers)pDrvGetProcAddress("glGenBuffers");
+    PFN_glBindBuffer            pglBindBuf = (PFN_glBindBuffer)pDrvGetProcAddress("glBindBuffer");
+    PFN_glBufferData            pglBufData = (PFN_glBufferData)pDrvGetProcAddress("glBufferData");
+    PFN_glGenTextures           pglGenTexs = (PFN_glGenTextures)pDrvGetProcAddress("glGenTextures");
+    PFN_glBindTexture           pglBindTex = (PFN_glBindTexture)pDrvGetProcAddress("glBindTexture");
+    PFN_glTexStorage2D          pglTexStor = (PFN_glTexStorage2D)pDrvGetProcAddress("glTexStorage2D");
+    PFN_glGenFramebuffers       pglGenFBOs = (PFN_glGenFramebuffers)pDrvGetProcAddress("glGenFramebuffers");
+    PFN_glBindFramebuffer       pglBindFBO = (PFN_glBindFramebuffer)pDrvGetProcAddress("glBindFramebuffer");
+    PFN_glFramebufferTexture2D  pglFboTex  = (PFN_glFramebufferTexture2D)pDrvGetProcAddress("glFramebufferTexture2D");
+    PFN_glCheckFramebufferStatus pglChkFbo = (PFN_glCheckFramebufferStatus)pDrvGetProcAddress("glCheckFramebufferStatus");
+
+    GLuint vao = 0, vbo = 0, tex = 0, fbo = 0;
+    pglGenVAOs(1, &vao);
+    pglBindVAO(vao);
+    pglGenBufs(1, &vbo);
+    pglBindBuf(GL_ARRAY_BUFFER, vbo);
+    pglBufData(GL_ARRAY_BUFFER, 1024, NULL, 0x88E4);
+    pglGenTexs(1, &tex);
+    pglBindTex(GL_TEXTURE_2D, tex);
+    pglTexStor(GL_TEXTURE_2D, 1, GL_RGBA8, 1920, 1080);
+    pglGenFBOs(1, &fbo);
+    pglBindFBO(GL_FRAMEBUFFER, fbo);
+    pglFboTex(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    CHECK(pglChkFbo(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "FBO complete");
+    CHECK(pglGetError() == 0, "no GL errors");
+
+    /* 7. Switch to Compatibility context, swap buffers, cleanup */
+    CHECK(pDrvSetContext(dummy_hdc, ctx_compat, NULL) != NULL, "DrvSetContext(ctx_compat)");
+    pglGetIntegerv(GL_CONTEXT_PROFILE_MASK, &prof);
+    CHECK(prof == GL_CONTEXT_COMPAT_BIT, "Compatibility profile bit");
+
+    CHECK(pDrvSwapBuffers(dummy_hdc) == TRUE, "DrvSwapBuffers");
+    CHECK(pDrvReleaseContext(ctx_compat) == TRUE, "DrvReleaseContext");
+    CHECK(pDrvDeleteContext(ctx_compat) == TRUE, "DrvDeleteContext(ctx_compat)");
+    CHECK(pDrvDeleteContext(ctx_core) == TRUE, "DrvDeleteContext(ctx_core)");
+
+    FreeLibrary(dll);
+    printf("TEST_GL_ICD_PASS\n");
+    return 0;
+}

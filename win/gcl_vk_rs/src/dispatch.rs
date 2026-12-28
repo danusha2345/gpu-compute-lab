@@ -69,9 +69,26 @@ pub enum VkProcId {
     QueueSubmit = 54,
     QueueWaitIdle = 55,
     DeviceWaitIdle = 56,
+
+    // WSI (VK_KHR_surface, VK_KHR_win32_surface, VK_KHR_swapchain)
+    CreateWin32SurfaceKHR = 57,
+    DestroySurfaceKHR = 58,
+    GetPhysicalDeviceSurfaceSupportKHR = 59,
+    GetPhysicalDeviceSurfaceCapabilitiesKHR = 60,
+    GetPhysicalDeviceSurfaceFormatsKHR = 61,
+    GetPhysicalDeviceSurfacePresentModesKHR = 62,
+    CreateSwapchainKHR = 63,
+    DestroySwapchainKHR = 64,
+    GetSwapchainImagesKHR = 65,
+    AcquireNextImageKHR = 66,
+    QueuePresentKHR = 67,
+
+    // External Memory Win32 (VK_KHR_external_memory_win32)
+    GetMemoryWin32HandleKHR = 68,
+    GetMemoryWin32HandlePropertiesKHR = 69,
 }
 
-pub const VK_PROC_COUNT: usize = 57;
+pub const VK_PROC_COUNT: usize = 70;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ProcScope {
@@ -148,6 +165,23 @@ pub const ALL_PROCS: [ProcEntry; VK_PROC_COUNT] = [
     ProcEntry { name: b"vkQueueSubmit", id: VkProcId::QueueSubmit, scope: ProcScope::Device },
     ProcEntry { name: b"vkQueueWaitIdle", id: VkProcId::QueueWaitIdle, scope: ProcScope::Device },
     ProcEntry { name: b"vkDeviceWaitIdle", id: VkProcId::DeviceWaitIdle, scope: ProcScope::Device },
+
+    // WSI
+    ProcEntry { name: b"vkCreateWin32SurfaceKHR", id: VkProcId::CreateWin32SurfaceKHR, scope: ProcScope::Instance },
+    ProcEntry { name: b"vkDestroySurfaceKHR", id: VkProcId::DestroySurfaceKHR, scope: ProcScope::Instance },
+    ProcEntry { name: b"vkGetPhysicalDeviceSurfaceSupportKHR", id: VkProcId::GetPhysicalDeviceSurfaceSupportKHR, scope: ProcScope::PhysicalDevice },
+    ProcEntry { name: b"vkGetPhysicalDeviceSurfaceCapabilitiesKHR", id: VkProcId::GetPhysicalDeviceSurfaceCapabilitiesKHR, scope: ProcScope::PhysicalDevice },
+    ProcEntry { name: b"vkGetPhysicalDeviceSurfaceFormatsKHR", id: VkProcId::GetPhysicalDeviceSurfaceFormatsKHR, scope: ProcScope::PhysicalDevice },
+    ProcEntry { name: b"vkGetPhysicalDeviceSurfacePresentModesKHR", id: VkProcId::GetPhysicalDeviceSurfacePresentModesKHR, scope: ProcScope::PhysicalDevice },
+    ProcEntry { name: b"vkCreateSwapchainKHR", id: VkProcId::CreateSwapchainKHR, scope: ProcScope::Device },
+    ProcEntry { name: b"vkDestroySwapchainKHR", id: VkProcId::DestroySwapchainKHR, scope: ProcScope::Device },
+    ProcEntry { name: b"vkGetSwapchainImagesKHR", id: VkProcId::GetSwapchainImagesKHR, scope: ProcScope::Device },
+    ProcEntry { name: b"vkAcquireNextImageKHR", id: VkProcId::AcquireNextImageKHR, scope: ProcScope::Device },
+    ProcEntry { name: b"vkQueuePresentKHR", id: VkProcId::QueuePresentKHR, scope: ProcScope::Device },
+
+    // External Memory Win32
+    ProcEntry { name: b"vkGetMemoryWin32HandleKHR", id: VkProcId::GetMemoryWin32HandleKHR, scope: ProcScope::Device },
+    ProcEntry { name: b"vkGetMemoryWin32HandlePropertiesKHR", id: VkProcId::GetMemoryWin32HandlePropertiesKHR, scope: ProcScope::Device },
 ];
 
 pub fn lookup_instance_proc(has_instance: bool, name: &[u8]) -> Option<VkProcId> {

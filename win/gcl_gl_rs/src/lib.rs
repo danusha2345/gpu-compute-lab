@@ -1,0 +1,450 @@
+#![cfg_attr(not(any(test, feature = "std")), no_std)]
+
+pub mod dispatch;
+pub mod extensions;
+pub mod ffi;
+pub mod pixel_format;
+pub mod state;
+pub mod types;
+
+#[cfg(not(any(test, feature = "std")))]
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::ffi::CStr;
+
+    use crate::dispatch::{ALL_GL_PROCS, GL_PROC_COUNT, GlProcId, lookup_proc_id};
+    use crate::extensions::{GL_EXTENSIONS_LIST, GL_NUM_EXTENSIONS_COUNT};
+    use crate::pixel_format::{
+        PIXEL_FORMAT_COUNT, choose_pixel_format_arb, describe_pixel_format,
+        get_pixel_format_attrib_iv,
+    };
+    use crate::state::GlState;
+    use crate::types::{
+        GCL_GL_MAX_COLOR_ATTACHMENTS, GCL_GL_MAX_SAMPLES, GCL_GL_MAX_TEXTURE_SIZE,
+        GL_ARRAY_BUFFER, GL_ARRAY_BUFFER_BINDING, GL_ATTACHED_SHADERS, GL_COLOR_ATTACHMENT0,
+        GL_COMPILE_STATUS, GL_COMPUTE_SHADER, GL_CONTEXT_COMPATIBILITY_PROFILE_BIT,
+        GL_CONTEXT_CORE_PROFILE_BIT, GL_CONTEXT_PROFILE_MASK, GL_CURRENT_PROGRAM,
+        GL_DEPTH_ATTACHMENT, GL_DEPTH_COMPONENT32F, GL_EXTENSIONS, GL_FALSE, GL_FRAGMENT_SHADER,
+        GL_FRAMEBUFFER, GL_FRAMEBUFFER_COMPLETE, GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT,
+        GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_LINK_STATUS, GL_MAJOR_VERSION,
+        GL_MAX_COLOR_ATTACHMENTS, GL_MAX_SAMPLES, GL_MAX_TEXTURE_SIZE, GL_MINOR_VERSION,
+        GL_NO_ERROR, GL_NUM_EXTENSIONS, GL_RENDERBUFFER, GL_RENDERER, GL_RGBA8, GL_RGBA16F,
+        GL_SHADER_STORAGE_BUFFER, GL_SHADING_LANGUAGE_VERSION, GL_TEXTURE_2D,
+        GL_TEXTURE_2D_MULTISAMPLE, GL_TRUE, GL_VENDOR, GL_VERSION, GL_VERTEX_ARRAY_BINDING,
+        GL_VERTEX_SHADER, GL_VIEWPORT, ICD_VERSION_1, ICD_VERSION_2, PFD_DOUBLEBUFFER,
+        PFD_SUPPORT_OPENGL, PixelFormatDescriptor, WGL_COLOR_BITS_ARB,
+        WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
+        WGL_CONTEXT_MAJOR_VERSION_ARB, WGL_CONTEXT_MINOR_VERSION_ARB,
+        WGL_CONTEXT_PROFILE_MASK_ARB, WGL_DEPTH_BITS_ARB, WGL_DOUBLE_BUFFER_ARB,
+        WGL_DRAW_TO_WINDOW_ARB, WGL_FRAMEBUFFER_SRGB_CAPABLE_ARB, WGL_NUMBER_PIXEL_FORMATS_ARB,
+        WGL_PIXEL_TYPE_ARB, WGL_SAMPLE_BUFFERS_ARB, WGL_SAMPLES_ARB, WGL_STENCIL_BITS_ARB,
+        WGL_SUPPORT_OPENGL_ARB, WGL_TYPE_RGBA_ARB, WGL_TYPE_RGBA_FLOAT_ARB,
+    };
+
+    unsafe fn ptr_to_str<'a>(p: *const u8) -> &'a str {
+        assert!(!p.is_null());
+        unsafe { CStr::from_ptr(p as *const i8) }.to_str().unwrap()
+    }
+
+    #[test]
+    fn test_01_validate_version() {
+        assert!(GlState::validate_version(ICD_VERSION_1));
+        assert!(GlState::validate_version(ICD_VERSION_2));
+        assert!(!GlState::validate_version(0));
+        assert!(!GlState::validate_version(99));
+    }
+
+    #[test]
+    fn test_02_pixel_format_descriptor_layout_and_rgba8_d24s8() {
+        assert_eq!(core::mem::size_of::<PixelFormatDescriptor>(), 40);
+        assert_eq!(describe_pixel_format(1, 0, None), PIXEL_FORMAT_COUNT);
+        let mut pfd = PixelFormatDescriptor::zeroed();
+        let count = describe_pixel_format(1, 40, Some(&mut pfd));
+        assert_eq!(count, PIXEL_FORMAT_COUNT);
+        assert_eq!(pfd.c_color_bits, 32);
+        assert_eq!(pfd.c_red_bits, 8);
+        assert_eq!(pfd.c_depth_bits, 24);
+        assert_eq!(pfd.c_stencil_bits, 8);
+        assert_ne!(pfd.dw_flags & PFD_DOUBLEBUFFER, 0);
+        assert_ne!(pfd.dw_flags & PFD_SUPPORT_OPENGL, 0);
+        // Out of range returns 0
+        assert_eq!(describe_pixel_format(0, 40, Some(&mut pfd)), 0);
+        assert_eq!(describe_pixel_format(999, 40, Some(&mut pfd)), 0);
+    }
+
+    #[test]
+    fn test_03_choose_pixel_format_rgba8_d24s8_srgb() {
+        let attribs = [
+            WGL_DRAW_TO_WINDOW_ARB, 1,
+            WGL_SUPPORT_OPENGL_ARB, 1,
+            WGL_DOUBLE_BUFFER_ARB, 1,
+            WGL_PIXEL_TYPE_ARB, WGL_TYPE_RGBA_ARB,
+            WGL_COLOR_BITS_ARB, 32,
+            WGL_DEPTH_BITS_ARB, 24,
+            WGL_STENCIL_BITS_ARB, 8,
+            WGL_FRAMEBUFFER_SRGB_CAPABLE_ARB, 1,
+            0,
+        ];
+        let mut fmts = [0i32; 8];
+        let n = choose_pixel_format_arb(&attribs, &mut fmts);
+        assert!(n >= 1);
+        assert_eq!(fmts[0], 1);
+    }
+
+    #[test]
+    fn test_04_choose_pixel_format_rgba16f_d32f_msaa4x() {
+        let attribs = [
+            WGL_DRAW_TO_WINDOW_ARB, 1,
+            WGL_SUPPORT_OPENGL_ARB, 1,
+            WGL_DOUBLE_BUFFER_ARB, 1,
+            WGL_PIXEL_TYPE_ARB, WGL_TYPE_RGBA_FLOAT_ARB,
+            WGL_COLOR_BITS_ARB, 64,
+            WGL_DEPTH_BITS_ARB, 32,
+            WGL_SAMPLE_BUFFERS_ARB, 1,
+            WGL_SAMPLES_ARB, 4,
+            0,
+        ];
+        let mut fmts = [0i32; 8];
+        let n = choose_pixel_format_arb(&attribs, &mut fmts);
+        assert_eq!(n, 1);
+        assert_eq!(fmts[0], 3);
+
+        let query = [
+            WGL_NUMBER_PIXEL_FORMATS_ARB,
+            WGL_PIXEL_TYPE_ARB,
+            WGL_COLOR_BITS_ARB,
+            WGL_DEPTH_BITS_ARB,
+            WGL_SAMPLES_ARB,
+        ];
+        let mut vals = [0i32; 5];
+        assert!(get_pixel_format_attrib_iv(fmts[0], &query, &mut vals));
+        assert_eq!(vals[0], PIXEL_FORMAT_COUNT);
+        assert_eq!(vals[1], WGL_TYPE_RGBA_FLOAT_ARB);
+        assert_eq!(vals[2], 64);
+        assert_eq!(vals[3], 32);
+        assert_eq!(vals[4], 4);
+    }
+
+    #[test]
+    fn test_05_create_core_and_compatibility_contexts() {
+        let mut st = GlState::new();
+        let hdc = 0x1000u64;
+        assert!(st.set_pixel_format(hdc, 1));
+        assert_eq!(st.get_surface_pixel_format(hdc), 1);
+
+        let core_attribs = [
+            WGL_CONTEXT_MAJOR_VERSION_ARB, 4,
+            WGL_CONTEXT_MINOR_VERSION_ARB, 5,
+            WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB as i32,
+            0,
+        ];
+        let core_ctx = st.create_context_attribs(hdc, 0, &core_attribs);
+        assert_ne!(core_ctx, 0);
+        assert!(st.set_context(hdc, core_ctx));
+
+        let mut val = [0i32; 1];
+        st.get_integerv(GL_CONTEXT_PROFILE_MASK, &mut val);
+        assert_eq!(val[0], GL_CONTEXT_CORE_PROFILE_BIT as i32);
+
+        let compat_attribs = [
+            WGL_CONTEXT_MAJOR_VERSION_ARB, 4,
+            WGL_CONTEXT_MINOR_VERSION_ARB, 5,
+            WGL_CONTEXT_PROFILE_MASK_ARB, WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB as i32,
+            0,
+        ];
+        let compat_ctx = st.create_context_attribs(hdc, 0, &compat_attribs);
+        assert_ne!(compat_ctx, 0);
+        assert!(st.set_context(hdc, compat_ctx));
+        st.get_integerv(GL_CONTEXT_PROFILE_MASK, &mut val);
+        assert_eq!(val[0], GL_CONTEXT_COMPATIBILITY_PROFILE_BIT as i32);
+
+        // Reject unsupported OpenGL 4.9
+        let bad_attribs = [
+            WGL_CONTEXT_MAJOR_VERSION_ARB, 4,
+            WGL_CONTEXT_MINOR_VERSION_ARB, 9,
+            0,
+        ];
+        assert_eq!(st.create_context_attribs(hdc, 0, &bad_attribs), 0);
+    }
+
+    #[test]
+    fn test_06_gl_get_string_and_limits() {
+        let mut st = GlState::new();
+        let hdc = 0x2000u64;
+        let ctx = st.create_layer_context(hdc, 0);
+        assert!(st.set_context(hdc, ctx));
+
+        unsafe {
+            assert_eq!(ptr_to_str(st.get_string(GL_VENDOR)), "GCL6 Open Source");
+            assert_eq!(ptr_to_str(st.get_string(GL_VERSION)), "4.5.0 GCL6");
+            assert_eq!(
+                ptr_to_str(st.get_string(GL_SHADING_LANGUAGE_VERSION)),
+                "4.50 GCL6"
+            );
+            assert!(ptr_to_str(st.get_string(GL_RENDERER)).contains("GCL6"));
+        }
+
+        let mut v = [0i32; 1];
+        st.get_integerv(GL_MAJOR_VERSION, &mut v);
+        assert_eq!(v[0], 4);
+        st.get_integerv(GL_MINOR_VERSION, &mut v);
+        assert_eq!(v[0], 5);
+        st.get_integerv(GL_MAX_TEXTURE_SIZE, &mut v);
+        assert_eq!(v[0], GCL_GL_MAX_TEXTURE_SIZE);
+        st.get_integerv(GL_MAX_COLOR_ATTACHMENTS, &mut v);
+        assert_eq!(v[0], GCL_GL_MAX_COLOR_ATTACHMENTS);
+        st.get_integerv(GL_MAX_SAMPLES, &mut v);
+        assert_eq!(v[0], GCL_GL_MAX_SAMPLES);
+        st.get_integerv(GL_NUM_EXTENSIONS, &mut v);
+        assert_eq!(v[0], GL_NUM_EXTENSIONS_COUNT);
+        assert_eq!(st.get_error(), GL_NO_ERROR);
+    }
+
+    #[test]
+    fn test_07_gl_get_stringi_required_extensions() {
+        let mut st = GlState::new();
+        let ctx = st.create_layer_context(0x3000, 0);
+        st.set_context(0x3000, ctx);
+
+        let required = [
+            "GL_ARB_direct_state_access",
+            "GL_ARB_shader_storage_buffer_object",
+            "GL_ARB_compute_shader",
+            "GL_EXT_memory_object",
+            "GL_EXT_memory_object_win32",
+            "GL_EXT_semaphore_win32",
+        ];
+
+        for req in required {
+            let mut found = false;
+            for i in 0..(GL_EXTENSIONS_LIST.len() as u32) {
+                let s = unsafe { ptr_to_str(st.get_stringi(GL_EXTENSIONS, i)) };
+                if s == req {
+                    found = true;
+                    break;
+                }
+            }
+            assert!(found, "missing required extension {req}");
+        }
+
+        // Out-of-range index returns NULL and sets GL_INVALID_VALUE
+        assert!(st.get_stringi(GL_EXTENSIONS, 9999).is_null());
+        assert_ne!(st.get_error(), GL_NO_ERROR);
+    }
+
+    #[test]
+    fn test_08_vao_and_buffer_lifecycle() {
+        let mut st = GlState::new();
+        let ctx = st.create_layer_context(0x4000, 0);
+        st.set_context(0x4000, ctx);
+
+        let mut vaos = [0u32; 2];
+        st.gen_vertex_arrays(&mut vaos);
+        assert_ne!(vaos[0], 0);
+        assert_eq!(st.is_vertex_array(vaos[0]), GL_FALSE);
+        st.bind_vertex_array(vaos[0]);
+        assert_eq!(st.is_vertex_array(vaos[0]), GL_TRUE);
+
+        let mut bound = [0i32; 1];
+        st.get_integerv(GL_VERTEX_ARRAY_BINDING, &mut bound);
+        assert_eq!(bound[0], vaos[0] as i32);
+
+        let mut bufs = [0u32; 2];
+        st.gen_buffers(&mut bufs, false);
+        st.bind_buffer(GL_ARRAY_BUFFER, bufs[0]);
+        st.buffer_data(GL_ARRAY_BUFFER, 4096, 0x88E4);
+        assert_eq!(st.is_buffer(bufs[0]), GL_TRUE);
+        st.get_integerv(GL_ARRAY_BUFFER_BINDING, &mut bound);
+        assert_eq!(bound[0], bufs[0] as i32);
+
+        // DSA immutable storage
+        let mut dsa_buf = [0u32; 1];
+        st.gen_buffers(&mut dsa_buf, true);
+        assert_eq!(st.is_buffer(dsa_buf[0]), GL_TRUE);
+        st.named_buffer_storage(dsa_buf[0], 1024, 0x0040);
+        assert_eq!(st.get_error(), GL_NO_ERROR);
+
+        st.delete_buffers(&bufs);
+        st.delete_vertex_arrays(&vaos);
+        assert_eq!(st.is_buffer(bufs[0]), GL_FALSE);
+        assert_eq!(st.is_vertex_array(vaos[0]), GL_FALSE);
+    }
+
+    #[test]
+    fn test_09_texture_renderbuffer_fbo_completeness() {
+        let mut st = GlState::new();
+        let ctx = st.create_layer_context(0x5000, 0);
+        st.set_context(0x5000, ctx);
+
+        let mut tex = [0u32; 1];
+        st.gen_textures(&mut tex, 0);
+        st.bind_texture(GL_TEXTURE_2D, tex[0]);
+        st.tex_storage_2d(GL_TEXTURE_2D, 1, GL_RGBA8, 1920, 1080, 1);
+        assert_eq!(st.is_texture(tex[0]), GL_TRUE);
+
+        let mut ms_tex = [0u32; 1];
+        st.gen_textures(&mut ms_tex, 0);
+        st.bind_texture(GL_TEXTURE_2D_MULTISAMPLE, ms_tex[0]);
+        st.tex_storage_2d(GL_TEXTURE_2D_MULTISAMPLE, 1, GL_RGBA16F, 1920, 1080, 4);
+        assert_eq!(st.is_texture(ms_tex[0]), GL_TRUE);
+
+        let mut rbo = [0u32; 1];
+        st.gen_renderbuffers(&mut rbo);
+        st.bind_renderbuffer(GL_RENDERBUFFER, rbo[0]);
+        st.renderbuffer_storage(GL_RENDERBUFFER, 4, GL_DEPTH_COMPONENT32F, 1920, 1080);
+        assert_eq!(st.is_renderbuffer(rbo[0]), GL_TRUE);
+
+        let mut fbo = [0u32; 1];
+        st.gen_framebuffers(&mut fbo);
+        st.bind_framebuffer(GL_FRAMEBUFFER, fbo[0]);
+        assert_eq!(
+            st.check_framebuffer_status(GL_FRAMEBUFFER),
+            GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT
+        );
+
+        st.framebuffer_attach(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, ms_tex[0]);
+        st.framebuffer_attach(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, rbo[0]);
+        assert_eq!(
+            st.check_framebuffer_status(GL_FRAMEBUFFER),
+            GL_FRAMEBUFFER_COMPLETE
+        );
+        assert_eq!(st.get_error(), GL_NO_ERROR);
+    }
+
+    #[test]
+    fn test_10_shader_compile_and_program_link() {
+        let mut st = GlState::new();
+        let ctx = st.create_layer_context(0x6000, 0);
+        st.set_context(0x6000, ctx);
+
+        let vs = st.create_shader(GL_VERTEX_SHADER);
+        let fs = st.create_shader(GL_FRAGMENT_SHADER);
+        assert_eq!(st.is_shader(vs), GL_TRUE);
+        assert_eq!(st.is_shader(fs), GL_TRUE);
+
+        st.shader_source(vs, 64, false);
+        st.compile_shader(vs);
+        assert_eq!(st.get_shaderiv(vs, GL_COMPILE_STATUS), Some(GL_TRUE as i32));
+
+        st.shader_source(fs, 64, false);
+        st.compile_shader(fs);
+        assert_eq!(st.get_shaderiv(fs, GL_COMPILE_STATUS), Some(GL_TRUE as i32));
+
+        let prog = st.create_program();
+        assert_eq!(st.is_program(prog), GL_TRUE);
+        st.attach_shader(prog, vs);
+        st.attach_shader(prog, fs);
+        assert_eq!(st.get_programiv(prog, GL_ATTACHED_SHADERS), Some(2));
+
+        st.link_program(prog);
+        assert_eq!(st.get_programiv(prog, GL_LINK_STATUS), Some(GL_TRUE as i32));
+
+        st.use_program(prog);
+        let mut cur = [0i32; 1];
+        st.get_integerv(GL_CURRENT_PROGRAM, &mut cur);
+        assert_eq!(cur[0], prog as i32);
+        assert_eq!(st.get_error(), GL_NO_ERROR);
+    }
+
+    #[test]
+    fn test_11_shader_compile_failure_blocks_link_and_use() {
+        let mut st = GlState::new();
+        let ctx = st.create_layer_context(0x7000, 0);
+        st.set_context(0x7000, ctx);
+
+        let cs = st.create_shader(GL_COMPUTE_SHADER);
+        st.shader_source(cs, 20, true); // contains #error
+        st.compile_shader(cs);
+        assert_eq!(st.get_shaderiv(cs, GL_COMPILE_STATUS), Some(GL_FALSE as i32));
+
+        let prog = st.create_program();
+        st.attach_shader(prog, cs);
+        st.link_program(prog);
+        assert_eq!(st.get_programiv(prog, GL_LINK_STATUS), Some(GL_FALSE as i32));
+
+        st.use_program(prog);
+        assert_eq!(st.get_error(), GL_INVALID_OPERATION);
+    }
+
+    #[test]
+    fn test_12_share_lists_and_copy_context() {
+        let mut st = GlState::new();
+        let hdc = 0x8000u64;
+        let c1 = st.create_layer_context(hdc, 0);
+        let c2 = st.create_layer_context(hdc, 0);
+        assert_ne!(st.context_share_group(c1), st.context_share_group(c2));
+
+        assert!(st.share_lists(c1, c2));
+        assert_eq!(st.context_share_group(c1), st.context_share_group(c2));
+
+        st.set_context(hdc, c1);
+        st.viewport(10, 20, 1280, 720);
+        assert!(st.copy_context(c1, c2, 0xFFFF_FFFF));
+
+        st.set_context(hdc, c2);
+        let mut vp = [0i32; 4];
+        st.get_integerv(GL_VIEWPORT, &mut vp);
+        assert_eq!(vp, [10, 20, 1280, 720]);
+    }
+
+    #[test]
+    fn test_13_swap_buffers_and_release_delete_context() {
+        let mut st = GlState::new();
+        let hdc = 0x9000u64;
+        assert!(st.set_pixel_format(hdc, 3));
+        let ctx = st.create_layer_context(hdc, 0);
+        assert!(st.set_context(hdc, ctx));
+        assert_eq!(st.current_context(), ctx);
+
+        assert!(st.swap_buffers(hdc));
+        assert!(st.swap_buffers(hdc));
+        assert_eq!(st.swap_count(hdc), 2);
+
+        assert!(st.release_context(ctx));
+        assert_eq!(st.current_context(), 0);
+        assert!(st.delete_context(ctx));
+        assert!(!st.delete_context(ctx));
+    }
+
+    #[test]
+    fn test_14_dispatch_proc_lookup_completeness() {
+        assert_eq!(ALL_GL_PROCS.len(), GL_PROC_COUNT);
+        assert_eq!(
+            lookup_proc_id(b"wglCreateContextAttribsARB"),
+            Some(GlProcId::WglCreateContextAttribsARB)
+        );
+        assert_eq!(
+            lookup_proc_id(b"wglChoosePixelFormatARB"),
+            Some(GlProcId::WglChoosePixelFormatARB)
+        );
+        assert_eq!(lookup_proc_id(b"glDispatchCompute"), Some(GlProcId::GlDispatchCompute));
+        assert_eq!(lookup_proc_id(b"glNamedBufferStorage"), Some(GlProcId::GlNamedBufferStorage));
+        assert_eq!(lookup_proc_id(b"glDoesNotExist"), None);
+    }
+
+    #[test]
+    fn test_15_ssbo_and_compute_dispatch_and_error_handling() {
+        let mut st = GlState::new();
+        let ctx = st.create_layer_context(0xA000, 0);
+        st.set_context(0xA000, ctx);
+
+        let mut ssbo = [0u32; 1];
+        st.gen_buffers(&mut ssbo, false);
+        st.bind_buffer(GL_SHADER_STORAGE_BUFFER, ssbo[0]);
+        st.buffer_storage(GL_SHADER_STORAGE_BUFFER, 65536, 0x0040);
+        st.record_compute_dispatch(16, 16, 1);
+        assert_eq!(st.get_error(), GL_NO_ERROR);
+
+        // Invalid enum check
+        assert!(st.get_string(0xDEAD).is_null());
+        assert_eq!(st.get_error(), GL_INVALID_ENUM);
+        assert_eq!(st.get_error(), GL_NO_ERROR);
+    }
+}

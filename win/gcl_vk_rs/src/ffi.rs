@@ -12,6 +12,9 @@ use crate::types::{
     VkMemoryRequirements, VkPhysicalDeviceMemoryProperties, VkPhysicalDeviceProperties,
     VkPhysicalDeviceProperties2, VkQueueFamilyProperties, VkResult,
 };
+use crate::wsi::{
+    VkMemoryWin32HandlePropertiesKHR, VkSurfaceCapabilitiesKHR, VkSurfaceFormatKHR,
+};
 
 unsafe fn cstr_bytes<'a>(ptr: *const u8) -> Option<&'a [u8]> {
     if ptr.is_null() {
@@ -585,4 +588,170 @@ pub unsafe extern "C" fn gcl_vk_queue_wait_idle(queue: *const c_void) -> VkResul
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_vk_device_wait_idle(device: *const c_void) -> VkResult {
     GLOBAL_VK.with_lock(|st| st.device_wait_idle(device))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_create_win32_surface(
+    instance: *const c_void,
+    hinstance: usize,
+    hwnd: usize,
+    width: u32,
+    height: u32,
+    out_surface: *mut u64,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| {
+        st.create_win32_surface(instance, hinstance, hwnd, width, height, out_surface)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_destroy_surface(instance: *const c_void, surface: u64) {
+    GLOBAL_VK.with_lock(|st| st.destroy_surface(instance, surface));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_get_physical_device_surface_support(
+    phys: *const c_void,
+    queue_family_index: u32,
+    surface: u64,
+    out_supported: *mut u32,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| {
+        st.get_physical_device_surface_support(phys, queue_family_index, surface, out_supported)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_get_physical_device_surface_capabilities(
+    phys: *const c_void,
+    surface: u64,
+    out_caps: *mut VkSurfaceCapabilitiesKHR,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| st.get_physical_device_surface_capabilities(phys, surface, out_caps))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_get_physical_device_surface_formats(
+    phys: *const c_void,
+    surface: u64,
+    count_ptr: *mut u32,
+    out_formats: *mut VkSurfaceFormatKHR,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| {
+        st.get_physical_device_surface_formats(phys, surface, count_ptr, out_formats)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_get_physical_device_surface_present_modes(
+    phys: *const c_void,
+    surface: u64,
+    count_ptr: *mut u32,
+    out_modes: *mut u32,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| {
+        st.get_physical_device_surface_present_modes(phys, surface, count_ptr, out_modes)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_create_swapchain(
+    device: *const c_void,
+    surface: u64,
+    min_image_count: u32,
+    image_format: u32,
+    image_color_space: u32,
+    width: u32,
+    height: u32,
+    image_usage: u32,
+    present_mode: u32,
+    out_swapchain: *mut u64,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| {
+        st.create_swapchain(
+            device,
+            surface,
+            min_image_count,
+            image_format,
+            image_color_space,
+            width,
+            height,
+            image_usage,
+            present_mode,
+            out_swapchain,
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_destroy_swapchain(device: *const c_void, swapchain: u64) {
+    GLOBAL_VK.with_lock(|st| st.destroy_swapchain(device, swapchain));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_get_swapchain_images(
+    device: *const c_void,
+    swapchain: u64,
+    count_ptr: *mut u32,
+    out_images: *mut u64,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| st.get_swapchain_images(device, swapchain, count_ptr, out_images))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_acquire_next_image(
+    device: *const c_void,
+    swapchain: u64,
+    semaphore: u64,
+    fence: u64,
+    out_image_index: *mut u32,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| {
+        st.acquire_next_image(device, swapchain, semaphore, fence, out_image_index)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_queue_present(
+    queue: *const c_void,
+    wait_sem_count: u32,
+    wait_sems: *const u64,
+    swapchain_count: u32,
+    swapchains: *const u64,
+    image_indices: *const u32,
+    results: *mut VkResult,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| {
+        st.queue_present(
+            queue,
+            wait_sem_count,
+            wait_sems,
+            swapchain_count,
+            swapchains,
+            image_indices,
+            results,
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_get_memory_win32_handle(
+    device: *const c_void,
+    memory: u64,
+    handle_type: u32,
+    out_handle: *mut *mut c_void,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| st.get_memory_win32_handle(device, memory, handle_type, out_handle))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_get_memory_win32_handle_properties(
+    device: *const c_void,
+    handle_type: u32,
+    handle: *const c_void,
+    out_props: *mut VkMemoryWin32HandlePropertiesKHR,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| {
+        st.get_memory_win32_handle_properties(device, handle_type, handle, out_props)
+    })
 }

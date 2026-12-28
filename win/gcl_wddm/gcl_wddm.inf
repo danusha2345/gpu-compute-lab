@@ -8,7 +8,7 @@ Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ManufacturerName%
 CatalogFile = gcl_wddm.cat
-DriverVer   = 12/28/2026,2.0.0.2
+DriverVer   = 12/28/2026,2.0.0.3
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -19,6 +19,7 @@ DefaultDestDir = 13
 
 [SourceDisksFiles]
 gcl_wddm.sys = 1,,
+gcl_umd.dll  = 1,,
 
 [Manufacturer]
 %ManufacturerName% = GCL_WDDM_Models,NTamd64
@@ -37,9 +38,18 @@ gcl_wddm.sys = 1,,
 [GCL_WDDM_Install.NTamd64]
 FeatureScore = F8
 CopyFiles    = GCL_WDDM_CopyFiles
+AddReg       = GCL_WDDM_SoftwareDeviceSettings
 
 [GCL_WDDM_CopyFiles]
 gcl_wddm.sys
+gcl_umd.dll
+
+[GCL_WDDM_SoftwareDeviceSettings]
+HKR,, UserModeDriverName, %REG_MULTI_SZ%, gcl_umd.dll, gcl_umd.dll, gcl_umd.dll, gcl_umd.dll
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, gcl_umd
+HKR,, OpenGLDriverName, %REG_MULTI_SZ%, gcl_gl_icd.dll
+HKR,, OpenGLFlags, %REG_DWORD%, 0x00000001
+HKR,, OpenGLVersion, %REG_DWORD%, 0x00040005
 
 [GCL_WDDM_Install.NTamd64.Services]
 AddService = gcl_wddm, 0x00000002, GCL_WDDM_Service_Inst
@@ -52,9 +62,11 @@ ErrorControl  = 0               ; SERVICE_ERROR_IGNORE
 ServiceBinary = %13%\gcl_wddm.sys
 
 [Strings]
-ManufacturerName       = "GPU Compute Lab (GCL6)"
-DiskName               = "GCL6 WDDM/MCDM Driver Installation Disk"
-GCL_WDDM.SvcDesc       = "GCL6 Universal WDDM 3.x / MCDM Display & Compute Miniport"
+REG_MULTI_SZ             = 0x00010000
+REG_DWORD                = 0x00010001
+ManufacturerName         = "GPU Compute Lab (GCL6)"
+DiskName                 = "GCL6 WDDM/MCDM Driver Installation Disk"
+GCL_WDDM.SvcDesc         = "GCL6 Universal WDDM 3.x / MCDM Display & Compute Miniport"
 GCL_NV_VGA.DeviceDesc    = "GCL6 WDDM/MCDM NVIDIA Display/Compute GPU"
 GCL_NV_3D.DeviceDesc     = "GCL6 MCDM NVIDIA 3D Compute Accelerator"
 GCL_INTEL_VGA.DeviceDesc = "GCL6 WDDM/MCDM Intel Xe Display/Compute GPU"

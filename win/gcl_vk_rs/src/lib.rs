@@ -4,8 +4,9 @@ pub mod device_db;
 pub mod dispatch;
 pub mod ffi;
 pub mod spirv;
-pub mod types;
 pub mod state;
+pub mod types;
+pub mod wsi;
 
 #[cfg(not(any(test, feature = "std")))]
 #[panic_handler]
@@ -716,5 +717,510 @@ mod tests {
         let mut cnt = 0u32;
         assert_eq!(st.enumerate_physical_devices(inst, &mut cnt, ptr::null_mut()), VK_SUCCESS);
         assert_eq!(cnt, 1);
+    }
+
+    #[test]
+    fn test_17_wsi_and_ext_mem_extensions_and_dispatch() {
+        use crate::types::VkExtensionProperties;
+
+        let mut icnt = 0u32;
+        assert_eq!(
+            VkState::enumerate_extensions(INSTANCE_EXTENSIONS, &mut icnt, ptr::null_mut()),
+            VK_SUCCESS
+        );
+        let mut iprops = [VkExtensionProperties::default(); 16];
+        assert_eq!(
+            VkState::enumerate_extensions(INSTANCE_EXTENSIONS, &mut icnt, iprops.as_mut_ptr()),
+            VK_SUCCESS
+        );
+        let has_inst_ext = |target: &[u8]| {
+            iprops[..icnt as usize]
+                .iter()
+                .any(|e| e.extension_name.starts_with(target) && e.extension_name[target.len()] == 0)
+        };
+        assert!(has_inst_ext(b"VK_KHR_surface"));
+        assert!(has_inst_ext(b"VK_KHR_win32_surface"));
+        assert!(has_inst_ext(b"VK_KHR_external_memory_capabilities"));
+
+        let mut dcnt = 0u32;
+        assert_eq!(
+            VkState::enumerate_extensions(DEVICE_EXTENSIONS, &mut dcnt, ptr::null_mut()),
+            VK_SUCCESS
+        );
+        let mut dprops = [VkExtensionProperties::default(); 16];
+        assert_eq!(
+            VkState::enumerate_extensions(DEVICE_EXTENSIONS, &mut dcnt, dprops.as_mut_ptr()),
+            VK_SUCCESS
+        );
+        let has_dev_ext = |target: &[u8]| {
+            dprops[..dcnt as usize]
+                .iter()
+                .any(|e| e.extension_name.starts_with(target) && e.extension_name[target.len()] == 0)
+        };
+        assert!(has_dev_ext(b"VK_KHR_swapchain"));
+        assert!(has_dev_ext(b"VK_KHR_external_memory"));
+        assert!(has_dev_ext(b"VK_KHR_external_memory_win32"));
+        assert!(has_dev_ext(b"VK_EXT_pci_bus_info"));
+
+        assert_eq!(
+            lookup_instance_proc(true, b"vkCreateWin32SurfaceKHR"),
+            Some(VkProcId::CreateWin32SurfaceKHR)
+        );
+        assert_eq!(
+            lookup_instance_proc(false, b"vkCreateWin32SurfaceKHR"),
+            None
+        );
+        assert_eq!(
+            lookup_physical_device_proc(b"vkGetPhysicalDeviceSurfaceFormatsKHR"),
+            Some(VkProcId::GetPhysicalDeviceSurfaceFormatsKHR)
+        );
+        assert_eq!(
+            lookup_physical_device_proc(b"vkGetPhysicalDeviceSurfacePresentModesKHR"),
+            Some(VkProcId::GetPhysicalDeviceSurfacePresentModesKHR)
+        );
+        assert_eq!(
+            lookup_device_proc(b"vkCreateSwapchainKHR"),
+            Some(VkProcId::CreateSwapchainKHR)
+        );
+        assert_eq!(
+            lookup_device_proc(b"vkQueuePresentKHR"),
+            Some(VkProcId::QueuePresentKHR)
+        );
+        assert_eq!(
+            lookup_device_proc(b"vkGetMemoryWin32HandleKHR"),
+            Some(VkProcId::GetMemoryWin32HandleKHR)
+        );
+        assert_eq!(
+            lookup_device_proc(b"vkGetMemoryWin32HandlePropertiesKHR"),
+            Some(VkProcId::GetMemoryWin32HandlePropertiesKHR)
+        );
+    }
+
+    #[test]
+    fn test_18_win32_surface_create_capabilities_and_support() {
+        use crate::types::{VK_FALSE, VkExtent2D};
+        use crate::wsi::{
+            VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
+            VkSurfaceCapabilitiesKHR,
+        };
+
+        let mut st = Box::new(VkState::new());
+        let mut inst: *mut c_void = ptr::null_mut();
+        assert_eq!(st.create_instance(&mut inst), VK_SUCCESS);
+        let mut count = 1u32;
+        let mut phys: *mut c_void = ptr::null_mut();
+        let _ = st.enumerate_physical_devices(inst, &mut count, &mut phys);
+
+        let mut surf = 0u64;
+        assert_eq!(
+            st.create_win32_surface(inst, 0x1000, 0x2000, 1280, 720, &mut surf),
+            VK_SUCCESS
+        );
+        assert_ne!(surf, 0);
+
+        let mut caps = VkSurfaceCapabilitiesKHR::default();
+        assert_eq!(
+            st.get_physical_device_surface_capabilities(phys, surf, &mut caps),
+            VK_SUCCESS
+        );
+        assert_eq!(caps.min_image_count, 2);
+        assert_eq!(caps.max_image_count, 8);
+        assert_eq!(caps.current_extent, VkExtent2D { width: 1280, height: 720 });
+        assert_eq!(caps.current_transform, VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR);
+        assert_eq!(caps.supported_composite_alpha, VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR);
+
+        let mut supported = 0u32;
+        assert_eq!(
+            st.get_physical_device_surface_support(phys, 0, surf, &mut supported),
+            VK_SUCCESS
+        );
+        assert_eq!(supported, VK_TRUE);
+        assert_eq!(
+            st.get_physical_device_surface_support(phys, 1, surf, &mut supported),
+            VK_SUCCESS
+        );
+        assert_eq!(supported, VK_TRUE);
+        assert_eq!(
+            st.get_physical_device_surface_support(phys, 2, surf, &mut supported),
+            VK_SUCCESS
+        );
+        assert_eq!(supported, VK_FALSE);
+        assert_ne!(
+            st.get_physical_device_surface_support(phys, 4, surf, &mut supported),
+            VK_SUCCESS
+        );
+
+        st.destroy_surface(inst, surf);
+        assert_ne!(
+            st.get_physical_device_surface_capabilities(phys, surf, &mut caps),
+            VK_SUCCESS
+        );
+    }
+
+    #[test]
+    fn test_19_surface_formats_and_present_modes() {
+        use crate::types::VK_INCOMPLETE;
+        use crate::wsi::{
+            VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+            VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR, VK_PRESENT_MODE_MAILBOX_KHR,
+            VkSurfaceFormatKHR,
+        };
+
+        let mut st = Box::new(VkState::new());
+        let mut inst: *mut c_void = ptr::null_mut();
+        assert_eq!(st.create_instance(&mut inst), VK_SUCCESS);
+        let mut count = 1u32;
+        let mut phys: *mut c_void = ptr::null_mut();
+        let _ = st.enumerate_physical_devices(inst, &mut count, &mut phys);
+
+        let mut surf = 0u64;
+        assert_eq!(
+            st.create_win32_surface(inst, 0x10, 0x20, 0, 0, &mut surf),
+            VK_SUCCESS
+        );
+
+        let mut fcnt = 0u32;
+        assert_eq!(
+            st.get_physical_device_surface_formats(phys, surf, &mut fcnt, ptr::null_mut()),
+            VK_SUCCESS
+        );
+        assert_eq!(fcnt, 4);
+
+        let mut partial = [VkSurfaceFormatKHR::default(); 2];
+        let mut pcnt = 2u32;
+        assert_eq!(
+            st.get_physical_device_surface_formats(phys, surf, &mut pcnt, partial.as_mut_ptr()),
+            VK_INCOMPLETE
+        );
+        assert_eq!(pcnt, 2);
+
+        let mut formats = [VkSurfaceFormatKHR::default(); 4];
+        assert_eq!(
+            st.get_physical_device_surface_formats(phys, surf, &mut fcnt, formats.as_mut_ptr()),
+            VK_SUCCESS
+        );
+        assert_eq!(formats[0].format, VK_FORMAT_B8G8R8A8_UNORM);
+        assert_eq!(formats[1].format, VK_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(formats[2].format, VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+        assert_eq!(formats[3].format, VK_FORMAT_R16G16B16A16_SFLOAT);
+        for f in &formats {
+            assert_eq!(f.color_space, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR);
+        }
+
+        let mut mcnt = 0u32;
+        assert_eq!(
+            st.get_physical_device_surface_present_modes(phys, surf, &mut mcnt, ptr::null_mut()),
+            VK_SUCCESS
+        );
+        assert_eq!(mcnt, 3);
+        let mut modes = [99u32; 3];
+        assert_eq!(
+            st.get_physical_device_surface_present_modes(phys, surf, &mut mcnt, modes.as_mut_ptr()),
+            VK_SUCCESS
+        );
+        assert_eq!(
+            modes,
+            [
+                VK_PRESENT_MODE_FIFO_KHR,
+                VK_PRESENT_MODE_IMMEDIATE_KHR,
+                VK_PRESENT_MODE_MAILBOX_KHR
+            ]
+        );
+    }
+
+    #[test]
+    fn test_20_swapchain_create_images_and_destroy() {
+        use crate::types::{VK_ERROR_FORMAT_NOT_SUPPORTED, VK_ERROR_OUT_OF_DATE_KHR, VK_INCOMPLETE};
+        use crate::wsi::{
+            VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, VK_FORMAT_B8G8R8A8_UNORM,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_PRESENT_MODE_FIFO_KHR,
+        };
+
+        let mut st = Box::new(VkState::new());
+        let mut inst: *mut c_void = ptr::null_mut();
+        assert_eq!(st.create_instance(&mut inst), VK_SUCCESS);
+        let mut count = 1u32;
+        let mut phys: *mut c_void = ptr::null_mut();
+        let _ = st.enumerate_physical_devices(inst, &mut count, &mut phys);
+        let mut dev: *mut c_void = ptr::null_mut();
+        assert_eq!(st.create_device(phys, &mut dev), VK_SUCCESS);
+
+        let mut surf = 0u64;
+        assert_eq!(
+            st.create_win32_surface(inst, 1, 2, 1920, 1080, &mut surf),
+            VK_SUCCESS
+        );
+
+        // Unsupported format rejected
+        let mut bad_sc = 0u64;
+        assert_eq!(
+            st.create_swapchain(
+                dev,
+                surf,
+                3,
+                999,
+                VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+                1920,
+                1080,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                VK_PRESENT_MODE_FIFO_KHR,
+                &mut bad_sc,
+            ),
+            VK_ERROR_FORMAT_NOT_SUPPORTED
+        );
+
+        let mut sc = 0u64;
+        assert_eq!(
+            st.create_swapchain(
+                dev,
+                surf,
+                3,
+                VK_FORMAT_B8G8R8A8_UNORM,
+                VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+                1920,
+                1080,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                VK_PRESENT_MODE_FIFO_KHR,
+                &mut sc,
+            ),
+            VK_SUCCESS
+        );
+        assert_ne!(sc, 0);
+
+        let mut icnt = 0u32;
+        assert_eq!(st.get_swapchain_images(dev, sc, &mut icnt, ptr::null_mut()), VK_SUCCESS);
+        assert_eq!(icnt, 3);
+
+        let mut one_img = [0u64; 1];
+        let mut one_cnt = 1u32;
+        assert_eq!(
+            st.get_swapchain_images(dev, sc, &mut one_cnt, one_img.as_mut_ptr()),
+            VK_INCOMPLETE
+        );
+        assert_eq!(one_cnt, 1);
+
+        let mut imgs = [0u64; 3];
+        assert_eq!(st.get_swapchain_images(dev, sc, &mut icnt, imgs.as_mut_ptr()), VK_SUCCESS);
+        assert_ne!(imgs[0], 0);
+        assert_ne!(imgs[1], 0);
+        assert_ne!(imgs[2], 0);
+        assert_ne!(imgs[0], imgs[1]);
+        assert_ne!(imgs[1], imgs[2]);
+
+        let mut req = VkMemoryRequirements::default();
+        assert_eq!(st.get_image_memory_requirements(dev, imgs[0], &mut req), VK_SUCCESS);
+        assert_eq!(req.size, 1920 * 1080 * 4);
+
+        st.destroy_swapchain(dev, sc);
+        assert_eq!(
+            st.get_swapchain_images(dev, sc, &mut icnt, ptr::null_mut()),
+            VK_ERROR_OUT_OF_DATE_KHR
+        );
+    }
+
+    #[test]
+    fn test_21_swapchain_acquire_present_cycling_and_sync() {
+        use crate::wsi::{
+            VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_PRESENT_MODE_MAILBOX_KHR,
+        };
+
+        let mut st = Box::new(VkState::new());
+        let mut inst: *mut c_void = ptr::null_mut();
+        assert_eq!(st.create_instance(&mut inst), VK_SUCCESS);
+        let mut count = 1u32;
+        let mut phys: *mut c_void = ptr::null_mut();
+        let _ = st.enumerate_physical_devices(inst, &mut count, &mut phys);
+        let mut dev: *mut c_void = ptr::null_mut();
+        assert_eq!(st.create_device(phys, &mut dev), VK_SUCCESS);
+        let mut queue: *mut c_void = ptr::null_mut();
+        assert_eq!(st.get_device_queue(dev, 0, 0, &mut queue), VK_SUCCESS);
+
+        let mut surf = 0u64;
+        assert_eq!(st.create_win32_surface(inst, 1, 2, 800, 600, &mut surf), VK_SUCCESS);
+        let mut sc = 0u64;
+        assert_eq!(
+            st.create_swapchain(
+                dev,
+                surf,
+                3,
+                VK_FORMAT_R8G8B8A8_UNORM,
+                VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+                800,
+                600,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                VK_PRESENT_MODE_MAILBOX_KHR,
+                &mut sc,
+            ),
+            VK_SUCCESS
+        );
+
+        let mut sem = 0u64;
+        let mut fence = 0u64;
+        assert_eq!(st.create_semaphore(dev, &mut sem), VK_SUCCESS);
+        assert_eq!(st.create_fence(dev, 0, &mut fence), VK_SUCCESS);
+
+        for frame in 0..6u32 {
+            assert_eq!(st.reset_fences(dev, 1, &fence), VK_SUCCESS);
+            assert_eq!(st.get_fence_status(dev, fence), VK_NOT_READY);
+
+            let mut img_idx = 99u32;
+            assert_eq!(
+                st.acquire_next_image(dev, sc, sem, fence, &mut img_idx),
+                VK_SUCCESS
+            );
+            assert_eq!(img_idx, frame % 3);
+            assert_eq!(st.get_fence_status(dev, fence), VK_SUCCESS);
+
+            let mut present_rc = -1;
+            assert_eq!(
+                st.queue_present(queue, 1, &sem, 1, &sc, &img_idx, &mut present_rc),
+                VK_SUCCESS
+            );
+            assert_eq!(present_rc, VK_SUCCESS);
+        }
+
+        let stats = st.swapchain_stats(dev, sc).unwrap();
+        assert_eq!(stats.image_count, 3);
+        assert_eq!(stats.acquire_count, 6);
+        assert_eq!(stats.present_count, 6);
+        assert_eq!(stats.next_acquire_index, 0);
+    }
+
+    #[test]
+    fn test_22_external_memory_win32_handle_export_and_properties() {
+        use crate::types::VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        use crate::wsi::{
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT,
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+            VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR,
+            VkMemoryWin32HandlePropertiesKHR,
+        };
+
+        let mut st = Box::new(VkState::new());
+        let mut inst: *mut c_void = ptr::null_mut();
+        assert_eq!(st.create_instance(&mut inst), VK_SUCCESS);
+        let mut count = 1u32;
+        let mut phys: *mut c_void = ptr::null_mut();
+        let _ = st.enumerate_physical_devices(inst, &mut count, &mut phys);
+        let mut dev: *mut c_void = ptr::null_mut();
+        assert_eq!(st.create_device(phys, &mut dev), VK_SUCCESS);
+
+        let mut mem = 0u64;
+        assert_eq!(
+            st.allocate_memory(dev, 4096, 0, ptr::null_mut(), 0, &mut mem),
+            VK_SUCCESS
+        );
+
+        let mut win32_handle: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            st.get_memory_win32_handle(
+                dev,
+                mem,
+                VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+                &mut win32_handle,
+            ),
+            VK_SUCCESS
+        );
+        assert!(!win32_handle.is_null());
+
+        let mut props = VkMemoryWin32HandlePropertiesKHR::default();
+        assert_eq!(
+            st.get_memory_win32_handle_properties(
+                dev,
+                VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+                win32_handle,
+                &mut props,
+            ),
+            VK_SUCCESS
+        );
+        assert_eq!(props.s_type, VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR);
+        assert_eq!(props.memory_type_bits, 0x0F);
+
+        // D3D11 texture handle also supported for zero-copy interop
+        let mut d3d11_handle: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            st.get_memory_win32_handle(
+                dev,
+                mem,
+                VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT,
+                &mut d3d11_handle,
+            ),
+            VK_SUCCESS
+        );
+        assert!(!d3d11_handle.is_null());
+
+        // Null handle and invalid handle type rejected
+        assert_eq!(
+            st.get_memory_win32_handle_properties(
+                dev,
+                VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT,
+                ptr::null(),
+                &mut props,
+            ),
+            VK_ERROR_INVALID_EXTERNAL_HANDLE
+        );
+        assert_eq!(
+            st.get_memory_win32_handle(dev, mem, 0x8000_0000, &mut win32_handle),
+            VK_ERROR_INVALID_EXTERNAL_HANDLE
+        );
+    }
+
+    #[test]
+    fn test_23_swapchain_present_modes_immediate_and_hdr_formats() {
+        use crate::wsi::{
+            VK_COLOR_SPACE_SRGB_NONLINEAR_KHR, VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+            VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+            VK_PRESENT_MODE_IMMEDIATE_KHR,
+        };
+
+        let mut st = Box::new(VkState::new());
+        let mut inst: *mut c_void = ptr::null_mut();
+        assert_eq!(st.create_instance(&mut inst), VK_SUCCESS);
+        let mut count = 1u32;
+        let mut phys: *mut c_void = ptr::null_mut();
+        let _ = st.enumerate_physical_devices(inst, &mut count, &mut phys);
+        let mut dev: *mut c_void = ptr::null_mut();
+        assert_eq!(st.create_device(phys, &mut dev), VK_SUCCESS);
+
+        let mut surf = 0u64;
+        assert_eq!(st.create_win32_surface(inst, 1, 2, 2560, 1440, &mut surf), VK_SUCCESS);
+
+        let mut sc_hdr10 = 0u64;
+        assert_eq!(
+            st.create_swapchain(
+                dev,
+                surf,
+                2,
+                VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+                2560,
+                1440,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                VK_PRESENT_MODE_IMMEDIATE_KHR,
+                &mut sc_hdr10,
+            ),
+            VK_SUCCESS
+        );
+        let mut sc_fp16 = 0u64;
+        assert_eq!(
+            st.create_swapchain(
+                dev,
+                surf,
+                2,
+                VK_FORMAT_R16G16B16A16_SFLOAT,
+                VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
+                2560,
+                1440,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                VK_PRESENT_MODE_IMMEDIATE_KHR,
+                &mut sc_fp16,
+            ),
+            VK_SUCCESS
+        );
+        assert_ne!(sc_hdr10, sc_fp16);
+        st.destroy_swapchain(dev, sc_hdr10);
+        st.destroy_swapchain(dev, sc_fp16);
     }
 }

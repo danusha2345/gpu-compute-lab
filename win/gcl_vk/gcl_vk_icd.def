@@ -60,3 +60,16 @@ EXPORTS
     vkQueueSubmit
     vkQueueWaitIdle
     vkDeviceWaitIdle
+    vkCreateWin32SurfaceKHR
+    vkDestroySurfaceKHR
+    vkGetPhysicalDeviceSurfaceSupportKHR
+    vkGetPhysicalDeviceSurfaceCapabilitiesKHR
+    vkGetPhysicalDeviceSurfaceFormatsKHR
+    vkGetPhysicalDeviceSurfacePresentModesKHR
+    vkCreateSwapchainKHR
+    vkDestroySwapchainKHR
+    vkGetSwapchainImagesKHR
+    vkAcquireNextImageKHR
+    vkQueuePresentKHR
+    vkGetMemoryWin32HandleKHR
+    vkGetMemoryWin32HandlePropertiesKHR

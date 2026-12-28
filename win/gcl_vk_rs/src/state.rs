@@ -41,23 +41,25 @@ pub const MAX_CMDS_PER_BUF: usize = 32;
 pub const MAX_FENCES: usize = 64;
 pub const MAX_SEMAPHORES: usize = 64;
 
-const ND_KIND_MEMORY: u64 = 1;
+pub(crate) const ND_KIND_MEMORY: u64 = 1;
 const ND_KIND_BUFFER: u64 = 2;
 const ND_KIND_IMAGE: u64 = 3;
 const ND_KIND_SHADER: u64 = 4;
 const ND_KIND_PIPELINE_LAYOUT: u64 = 5;
 const ND_KIND_PIPELINE: u64 = 6;
 const ND_KIND_CMD_POOL: u64 = 7;
-const ND_KIND_FENCE: u64 = 8;
-const ND_KIND_SEMAPHORE: u64 = 9;
+pub(crate) const ND_KIND_FENCE: u64 = 8;
+pub(crate) const ND_KIND_SEMAPHORE: u64 = 9;
+pub(crate) const ND_KIND_SURFACE: u64 = 10;
+pub(crate) const ND_KIND_SWAPCHAIN: u64 = 11;
 
 #[inline]
-const fn encode_nd_handle(kind: u64, slot: usize, generation: u32) -> u64 {
+pub(crate) const fn encode_nd_handle(kind: u64, slot: usize, generation: u32) -> u64 {
     (kind << 48) | (((generation & 0xFFFF_FFFF) as u64) << 16) | ((slot as u64) + 1)
 }
 
 #[inline]
-const fn decode_nd_handle(handle: u64, expected_kind: u64) -> Option<(usize, u32)> {
+pub(crate) const fn decode_nd_handle(handle: u64, expected_kind: u64) -> Option<(usize, u32)> {
     if handle == 0 {
         return None;
     }
@@ -96,6 +98,7 @@ pub const INSTANCE_EXTENSIONS: &[(&[u8], u32)] = &[
 ];
 
 pub const DEVICE_EXTENSIONS: &[(&[u8], u32)] = &[
+    (b"VK_KHR_swapchain", 70),
     (b"VK_EXT_pci_bus_info", 2),
     (b"VK_KHR_external_memory", 1),
     (b"VK_KHR_external_memory_win32", 1),
@@ -451,6 +454,7 @@ pub struct VkState {
     pub cmd_buffers: [CommandBufferSlot; MAX_CMD_BUFFERS],
     pub fences: [FenceSlot; MAX_FENCES],
     pub semaphores: [SemaphoreSlot; MAX_SEMAPHORES],
+    pub wsi: crate::wsi::WsiState,
 }
 
 impl VkState {
@@ -472,6 +476,7 @@ impl VkState {
             cmd_buffers: [CommandBufferSlot::empty(); MAX_CMD_BUFFERS],
             fences: [FenceSlot::empty(); MAX_FENCES],
             semaphores: [SemaphoreSlot::empty(); MAX_SEMAPHORES],
+            wsi: crate::wsi::WsiState::new(),
         }
     }
 
@@ -598,7 +603,7 @@ impl VkState {
         VK_ERROR_TOO_MANY_OBJECTS
     }
 
-    fn validate_instance(&self, instance: *const c_void) -> Option<usize> {
+    pub(crate) fn validate_instance(&self, instance: *const c_void) -> Option<usize> {
         if instance.is_null() {
             return None;
         }
@@ -617,7 +622,7 @@ impl VkState {
         Some(slot)
     }
 
-    fn validate_physical_device(&self, phys: *const c_void) -> Option<(usize, usize)> {
+    pub(crate) fn validate_physical_device(&self, phys: *const c_void) -> Option<(usize, usize)> {
         if phys.is_null() {
             return None;
         }
@@ -637,7 +642,7 @@ impl VkState {
         Some((inst_slot, adapter_idx))
     }
 
-    fn validate_device(&self, dev: *const c_void) -> Option<usize> {
+    pub(crate) fn validate_device(&self, dev: *const c_void) -> Option<usize> {
         if dev.is_null() {
             return None;
         }
@@ -656,7 +661,7 @@ impl VkState {
         Some(slot)
     }
 
-    fn validate_queue(&self, queue: *const c_void) -> Option<(usize, usize)> {
+    pub(crate) fn validate_queue(&self, queue: *const c_void) -> Option<(usize, usize)> {
         if queue.is_null() {
             return None;
         }

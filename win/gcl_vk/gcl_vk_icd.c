@@ -45,6 +45,13 @@ typedef uint64_t VkPipelineCache;
 typedef uint64_t VkCommandPool;
 typedef uint64_t VkFence;
 typedef uint64_t VkSemaphore;
+typedef uint64_t VkSurfaceKHR;
+typedef uint64_t VkSwapchainKHR;
+typedef uint32_t VkColorSpaceKHR;
+typedef uint32_t VkPresentModeKHR;
+typedef uint32_t VkSurfaceTransformFlagBitsKHR;
+typedef uint32_t VkCompositeAlphaFlagBitsKHR;
+typedef uint32_t VkExternalMemoryHandleTypeFlagBits;
 
 typedef void (VKAPI_PTR *PFN_vkVoidFunction)(void);
 
@@ -63,9 +70,14 @@ typedef void (VKAPI_PTR *PFN_vkVoidFunction)(void);
 #define VK_MAX_DESCRIPTION_SIZE          256
 #define VK_MAX_MEMORY_TYPES              32
 #define VK_MAX_MEMORY_HEAPS              16
-#define VK_PROC_COUNT                    57
+#define VK_PROC_COUNT                    70
 
 typedef struct VkAllocationCallbacks VkAllocationCallbacks;
+
+typedef struct VkExtent2D {
+    uint32_t width;
+    uint32_t height;
+} VkExtent2D;
 
 typedef struct VkExtent3D {
     uint32_t width;
@@ -422,6 +434,77 @@ typedef struct VkSubmitInfo {
     const VkSemaphore*     pSignalSemaphores;
 } VkSubmitInfo;
 
+typedef struct VkWin32SurfaceCreateInfoKHR {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags         flags;
+    HINSTANCE       hinstance;
+    HWND            hwnd;
+} VkWin32SurfaceCreateInfoKHR;
+
+typedef struct VkSurfaceCapabilitiesKHR {
+    uint32_t                      minImageCount;
+    uint32_t                      maxImageCount;
+    VkExtent2D                    currentExtent;
+    VkExtent2D                    minImageExtent;
+    VkExtent2D                    maxImageExtent;
+    uint32_t                      maxImageArrayLayers;
+    VkFlags                       supportedTransforms;
+    VkSurfaceTransformFlagBitsKHR currentTransform;
+    VkFlags                       supportedCompositeAlpha;
+    VkFlags                       supportedUsageFlags;
+} VkSurfaceCapabilitiesKHR;
+
+typedef struct VkSurfaceFormatKHR {
+    VkFormat        format;
+    VkColorSpaceKHR colorSpace;
+} VkSurfaceFormatKHR;
+
+typedef struct VkSwapchainCreateInfoKHR {
+    VkStructureType               sType;
+    const void*                   pNext;
+    VkFlags                       flags;
+    VkSurfaceKHR                  surface;
+    uint32_t                      minImageCount;
+    VkFormat                      imageFormat;
+    VkColorSpaceKHR               imageColorSpace;
+    VkExtent2D                    imageExtent;
+    uint32_t                      imageArrayLayers;
+    VkFlags                       imageUsage;
+    uint32_t                      imageSharingMode;
+    uint32_t                      queueFamilyIndexCount;
+    const uint32_t*               pQueueFamilyIndices;
+    VkSurfaceTransformFlagBitsKHR preTransform;
+    VkCompositeAlphaFlagBitsKHR   compositeAlpha;
+    VkPresentModeKHR              presentMode;
+    VkBool32                      clipped;
+    VkSwapchainKHR                oldSwapchain;
+} VkSwapchainCreateInfoKHR;
+
+typedef struct VkPresentInfoKHR {
+    VkStructureType       sType;
+    const void*           pNext;
+    uint32_t              waitSemaphoreCount;
+    const VkSemaphore*    pWaitSemaphores;
+    uint32_t              swapchainCount;
+    const VkSwapchainKHR* pSwapchains;
+    const uint32_t*       pImageIndices;
+    VkResult*             pResults;
+} VkPresentInfoKHR;
+
+typedef struct VkMemoryGetWin32HandleInfoKHR {
+    VkStructureType                    sType;
+    const void*                        pNext;
+    VkDeviceMemory                     memory;
+    VkExternalMemoryHandleTypeFlagBits handleType;
+} VkMemoryGetWin32HandleInfoKHR;
+
+typedef struct VkMemoryWin32HandlePropertiesKHR {
+    VkStructureType sType;
+    void*           pNext;
+    uint32_t        memoryTypeBits;
+} VkMemoryWin32HandlePropertiesKHR;
+
 /* Rust FFI imports from gcl_vk_rs.lib */
 extern void     gcl_vk_clear_adapters(void);
 extern void     gcl_vk_init_virtual_adapters(void);
@@ -493,6 +576,34 @@ extern VkResult gcl_vk_queue_submit_batch(void* queue, uint32_t cmd_count, void*
                                           uint32_t signal_sem_count, const uint64_t* signal_sems, uint64_t fence);
 extern VkResult gcl_vk_queue_wait_idle(const void* queue);
 extern VkResult gcl_vk_device_wait_idle(const void* device);
+extern VkResult gcl_vk_create_win32_surface(const void* instance, size_t hinstance, size_t hwnd,
+                                            uint32_t width, uint32_t height, uint64_t* out_surface);
+extern void     gcl_vk_destroy_surface(const void* instance, uint64_t surface);
+extern VkResult gcl_vk_get_physical_device_surface_support(const void* phys, uint32_t queue_family_index,
+                                                           uint64_t surface, uint32_t* out_supported);
+extern VkResult gcl_vk_get_physical_device_surface_capabilities(const void* phys, uint64_t surface,
+                                                                VkSurfaceCapabilitiesKHR* out_caps);
+extern VkResult gcl_vk_get_physical_device_surface_formats(const void* phys, uint64_t surface,
+                                                           uint32_t* count_ptr, VkSurfaceFormatKHR* out_formats);
+extern VkResult gcl_vk_get_physical_device_surface_present_modes(const void* phys, uint64_t surface,
+                                                                 uint32_t* count_ptr, uint32_t* out_modes);
+extern VkResult gcl_vk_create_swapchain(const void* device, uint64_t surface, uint32_t min_image_count,
+                                        uint32_t image_format, uint32_t image_color_space,
+                                        uint32_t width, uint32_t height, uint32_t image_usage,
+                                        uint32_t present_mode, uint64_t* out_swapchain);
+extern void     gcl_vk_destroy_swapchain(const void* device, uint64_t swapchain);
+extern VkResult gcl_vk_get_swapchain_images(const void* device, uint64_t swapchain,
+                                            uint32_t* count_ptr, uint64_t* out_images);
+extern VkResult gcl_vk_acquire_next_image(const void* device, uint64_t swapchain, uint64_t semaphore,
+                                          uint64_t fence, uint32_t* out_image_index);
+extern VkResult gcl_vk_queue_present(const void* queue, uint32_t wait_sem_count, const uint64_t* wait_sems,
+                                     uint32_t swapchain_count, const uint64_t* swapchains,
+                                     const uint32_t* image_indices, VkResult* results);
+extern VkResult gcl_vk_get_memory_win32_handle(const void* device, uint64_t memory, uint32_t handle_type,
+                                               void** out_handle);
+extern VkResult gcl_vk_get_memory_win32_handle_properties(const void* device, uint32_t handle_type,
+                                                          const void* handle,
+                                                          VkMemoryWin32HandlePropertiesKHR* out_props);
 
 /* Optional dynamic nvcuda.dll probe for live GCL6 GPUs */
 typedef int (*pfn_cuInit)(unsigned int);
@@ -939,7 +1050,143 @@ VKAPI_ATTR VkResult VKAPI_CALL vkDeviceWaitIdle(VkDevice device) {
     return gcl_vk_device_wait_idle((const void*)device);
 }
 
-/* Dispatch table indexed by gcl_vk_rs::dispatch::VkProcId (0..56) */
+/* WSI: VK_KHR_surface, VK_KHR_win32_surface, VK_KHR_swapchain */
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateWin32SurfaceKHR(
+    VkInstance instance, const VkWin32SurfaceCreateInfoKHR* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkSurfaceKHR* pSurface) {
+    (void)pAllocator;
+    if (!pCreateInfo || !pSurface) return VK_ERROR_INITIALIZATION_FAILED;
+    uint32_t w = 0, h = 0;
+    if (pCreateInfo->hwnd != NULL) {
+        typedef BOOL (WINAPI *PFN_GetClientRect)(HWND, LPRECT);
+        HMODULE huser32 = GetModuleHandleA("user32.dll");
+        PFN_GetClientRect f_rect = huser32 ? (PFN_GetClientRect)GetProcAddress(huser32, "GetClientRect") : NULL;
+        RECT rc;
+        if (f_rect && f_rect(pCreateInfo->hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+            w = (uint32_t)(rc.right - rc.left);
+            h = (uint32_t)(rc.bottom - rc.top);
+        }
+    }
+    return gcl_vk_create_win32_surface((const void*)instance,
+                                       (size_t)pCreateInfo->hinstance,
+                                       (size_t)pCreateInfo->hwnd,
+                                       w, h, pSurface);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroySurfaceKHR(
+    VkInstance instance, VkSurfaceKHR surface, const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    gcl_vk_destroy_surface((const void*)instance, surface);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceSupportKHR(
+    VkPhysicalDevice physicalDevice, uint32_t queueFamilyIndex,
+    VkSurfaceKHR surface, VkBool32* pSupported) {
+    return gcl_vk_get_physical_device_surface_support((const void*)physicalDevice,
+                                                      queueFamilyIndex, surface, pSupported);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+    VkPhysicalDevice physicalDevice, VkSurfaceKHR surface,
+    VkSurfaceCapabilitiesKHR* pSurfaceCapabilities) {
+    return gcl_vk_get_physical_device_surface_capabilities((const void*)physicalDevice,
+                                                           surface, pSurfaceCapabilities);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfaceFormatsKHR(
+    VkPhysicalDevice physicalDevice, VkSurfaceKHR surface,
+    uint32_t* pSurfaceFormatCount, VkSurfaceFormatKHR* pSurfaceFormats) {
+    return gcl_vk_get_physical_device_surface_formats((const void*)physicalDevice,
+                                                      surface, pSurfaceFormatCount, pSurfaceFormats);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceSurfacePresentModesKHR(
+    VkPhysicalDevice physicalDevice, VkSurfaceKHR surface,
+    uint32_t* pPresentModeCount, VkPresentModeKHR* pPresentModes) {
+    return gcl_vk_get_physical_device_surface_present_modes((const void*)physicalDevice,
+                                                            surface, pPresentModeCount, pPresentModes);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateSwapchainKHR(
+    VkDevice device, const VkSwapchainCreateInfoKHR* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkSwapchainKHR* pSwapchain) {
+    (void)pAllocator;
+    if (!pCreateInfo || !pSwapchain) return VK_ERROR_INITIALIZATION_FAILED;
+    return gcl_vk_create_swapchain((const void*)device,
+                                   pCreateInfo->surface,
+                                   pCreateInfo->minImageCount,
+                                   pCreateInfo->imageFormat,
+                                   pCreateInfo->imageColorSpace,
+                                   pCreateInfo->imageExtent.width,
+                                   pCreateInfo->imageExtent.height,
+                                   pCreateInfo->imageUsage,
+                                   pCreateInfo->presentMode,
+                                   pSwapchain);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroySwapchainKHR(
+    VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    gcl_vk_destroy_swapchain((const void*)device, swapchain);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkGetSwapchainImagesKHR(
+    VkDevice device, VkSwapchainKHR swapchain,
+    uint32_t* pSwapchainImageCount, VkImage* pSwapchainImages) {
+    return gcl_vk_get_swapchain_images((const void*)device, swapchain,
+                                       pSwapchainImageCount, pSwapchainImages);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkAcquireNextImageKHR(
+    VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
+    VkSemaphore semaphore, VkFence fence, uint32_t* pImageIndex) {
+    (void)timeout;
+    return gcl_vk_acquire_next_image((const void*)device, swapchain, semaphore, fence, pImageIndex);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkQueuePresentKHR(
+    VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
+    if (!pPresentInfo) return VK_ERROR_INITIALIZATION_FAILED;
+    return gcl_vk_queue_present((const void*)queue,
+                                pPresentInfo->waitSemaphoreCount,
+                                pPresentInfo->pWaitSemaphores,
+                                pPresentInfo->swapchainCount,
+                                pPresentInfo->pSwapchains,
+                                pPresentInfo->pImageIndices,
+                                pPresentInfo->pResults);
+}
+
+/* External Memory Win32: VK_KHR_external_memory_win32 */
+VKAPI_ATTR VkResult VKAPI_CALL vkGetMemoryWin32HandleKHR(
+    VkDevice device, const VkMemoryGetWin32HandleInfoKHR* pGetWin32HandleInfo, HANDLE* pHandle) {
+    if (!pGetWin32HandleInfo || !pHandle) return VK_ERROR_INITIALIZATION_FAILED;
+    void* raw_handle = NULL;
+    VkResult rc = gcl_vk_get_memory_win32_handle((const void*)device,
+                                                 pGetWin32HandleInfo->memory,
+                                                 pGetWin32HandleInfo->handleType,
+                                                 &raw_handle);
+    if (rc != VK_SUCCESS) return rc;
+    if (pGetWin32HandleInfo->handleType == 0x2u) {
+        HANDLE hmap = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, NULL);
+        if (hmap != NULL) {
+            *pHandle = hmap;
+            return VK_SUCCESS;
+        }
+    }
+    *pHandle = (HANDLE)raw_handle;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkGetMemoryWin32HandlePropertiesKHR(
+    VkDevice device, VkExternalMemoryHandleTypeFlagBits handleType,
+    HANDLE handle, VkMemoryWin32HandlePropertiesKHR* pMemoryWin32HandleProperties) {
+    return gcl_vk_get_memory_win32_handle_properties((const void*)device,
+                                                     handleType,
+                                                     (const void*)handle,
+                                                     pMemoryWin32HandleProperties);
+}
+
+/* Dispatch table indexed by gcl_vk_rs::dispatch::VkProcId (0..69) */
 static const void* const g_proc_table[VK_PROC_COUNT] = {
     (const void*)vkGetInstanceProcAddr,                  /* 0 */
     (const void*)vkEnumerateInstanceVersion,             /* 1 */
@@ -998,6 +1245,19 @@ static const void* const g_proc_table[VK_PROC_COUNT] = {
     (const void*)vkQueueSubmit,                          /* 54 */
     (const void*)vkQueueWaitIdle,                        /* 55 */
     (const void*)vkDeviceWaitIdle,                       /* 56 */
+    (const void*)vkCreateWin32SurfaceKHR,                /* 57 */
+    (const void*)vkDestroySurfaceKHR,                    /* 58 */
+    (const void*)vkGetPhysicalDeviceSurfaceSupportKHR,   /* 59 */
+    (const void*)vkGetPhysicalDeviceSurfaceCapabilitiesKHR, /* 60 */
+    (const void*)vkGetPhysicalDeviceSurfaceFormatsKHR,   /* 61 */
+    (const void*)vkGetPhysicalDeviceSurfacePresentModesKHR, /* 62 */
+    (const void*)vkCreateSwapchainKHR,                   /* 63 */
+    (const void*)vkDestroySwapchainKHR,                  /* 64 */
+    (const void*)vkGetSwapchainImagesKHR,                /* 65 */
+    (const void*)vkAcquireNextImageKHR,                  /* 66 */
+    (const void*)vkQueuePresentKHR,                      /* 67 */
+    (const void*)vkGetMemoryWin32HandleKHR,              /* 68 */
+    (const void*)vkGetMemoryWin32HandlePropertiesKHR,    /* 69 */
 };
 
 /* Khronos ICD v5 entry points */

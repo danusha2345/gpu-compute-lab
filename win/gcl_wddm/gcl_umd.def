@@ -1,0 +1,8 @@
+LIBRARY gcl_umd
+EXPORTS
+    OpenAdapter
+    OpenAdapter10
+    OpenAdapter10_2
+    OpenAdapter12
+    GclUmdBuildEscapePacket
+    GclUmdPlanResource

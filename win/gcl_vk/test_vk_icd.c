@@ -29,6 +29,9 @@ typedef uint64_t VkPipelineCache;
 typedef uint64_t VkCommandPool;
 typedef uint64_t VkFence;
 typedef uint64_t VkSemaphore;
+typedef uint64_t VkImage;
+typedef uint64_t VkSurfaceKHR;
+typedef uint64_t VkSwapchainKHR;
 typedef void (VKAPI_CALL *PFN_vkVoidFunction)(void);
 
 #define VK_SUCCESS 0
@@ -37,9 +40,94 @@ typedef void (VKAPI_CALL *PFN_vkVoidFunction)(void);
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2                1000059001u
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES               1000071004u
 #define VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT 1000212000u
+#define VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR                   1000001000u
+#define VK_STRUCTURE_TYPE_PRESENT_INFO_KHR                            1000001001u
+#define VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR               1000009000u
+#define VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR          1000073003u
+#define VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR            1000073004u
 #define VK_PIPELINE_BIND_POINT_COMPUTE 1u
+#define VK_FORMAT_B8G8R8A8_UNORM       44u
+#define VK_PRESENT_MODE_FIFO_KHR       2u
+#define VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT 0x00000002u
 
+typedef struct { uint32_t width, height; } VkExtent2D;
 typedef struct { uint32_t width, height, depth; } VkExtent3D;
+
+typedef struct {
+    char     extensionName[256];
+    uint32_t specVersion;
+} VkExtensionProperties;
+
+typedef struct {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags         flags;
+    HINSTANCE       hinstance;
+    HWND            hwnd;
+} VkWin32SurfaceCreateInfoKHR;
+
+typedef struct {
+    uint32_t   minImageCount;
+    uint32_t   maxImageCount;
+    VkExtent2D currentExtent;
+    VkExtent2D minImageExtent;
+    VkExtent2D maxImageExtent;
+    uint32_t   maxImageArrayLayers;
+    VkFlags    supportedTransforms;
+    uint32_t   currentTransform;
+    VkFlags    supportedCompositeAlpha;
+    VkFlags    supportedUsageFlags;
+} VkSurfaceCapabilitiesKHR;
+
+typedef struct {
+    uint32_t format;
+    uint32_t colorSpace;
+} VkSurfaceFormatKHR;
+
+typedef struct {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags         flags;
+    VkSurfaceKHR    surface;
+    uint32_t        minImageCount;
+    uint32_t        imageFormat;
+    uint32_t        imageColorSpace;
+    VkExtent2D      imageExtent;
+    uint32_t        imageArrayLayers;
+    VkFlags         imageUsage;
+    uint32_t        imageSharingMode;
+    uint32_t        queueFamilyIndexCount;
+    const uint32_t* pQueueFamilyIndices;
+    uint32_t        preTransform;
+    uint32_t        compositeAlpha;
+    uint32_t        presentMode;
+    VkBool32        clipped;
+    VkSwapchainKHR  oldSwapchain;
+} VkSwapchainCreateInfoKHR;
+
+typedef struct {
+    VkStructureType       sType;
+    const void*           pNext;
+    uint32_t              waitSemaphoreCount;
+    const VkSemaphore*    pWaitSemaphores;
+    uint32_t              swapchainCount;
+    const VkSwapchainKHR* pSwapchains;
+    const uint32_t*       pImageIndices;
+    VkResult*             pResults;
+} VkPresentInfoKHR;
+
+typedef struct {
+    VkStructureType sType;
+    const void*     pNext;
+    VkDeviceMemory  memory;
+    uint32_t        handleType;
+} VkMemoryGetWin32HandleInfoKHR;
+
+typedef struct {
+    VkStructureType sType;
+    void*           pNext;
+    uint32_t        memoryTypeBits;
+} VkMemoryWin32HandlePropertiesKHR;
 
 typedef struct {
     uint32_t apiVersion;
@@ -259,6 +347,20 @@ int main(void) {
     typedef VkResult (VKAPI_CALL *PFN_qSubmit)(VkQueue, uint32_t, const VkSubmitInfo*, VkFence);
     typedef VkResult (VKAPI_CALL *PFN_qWait)(VkQueue);
     typedef VkResult (VKAPI_CALL *PFN_dWait)(VkDevice);
+    typedef VkResult (VKAPI_CALL *PFN_enumDevExt)(VkPhysicalDevice, const char*, uint32_t*, VkExtensionProperties*);
+    typedef VkResult (VKAPI_CALL *PFN_createWin32Surf)(VkInstance, const VkWin32SurfaceCreateInfoKHR*, const void*, VkSurfaceKHR*);
+    typedef void     (VKAPI_CALL *PFN_destroySurf)(VkInstance, VkSurfaceKHR, const void*);
+    typedef VkResult (VKAPI_CALL *PFN_surfSupport)(VkPhysicalDevice, uint32_t, VkSurfaceKHR, VkBool32*);
+    typedef VkResult (VKAPI_CALL *PFN_surfCaps)(VkPhysicalDevice, VkSurfaceKHR, VkSurfaceCapabilitiesKHR*);
+    typedef VkResult (VKAPI_CALL *PFN_surfFormats)(VkPhysicalDevice, VkSurfaceKHR, uint32_t*, VkSurfaceFormatKHR*);
+    typedef VkResult (VKAPI_CALL *PFN_surfModes)(VkPhysicalDevice, VkSurfaceKHR, uint32_t*, uint32_t*);
+    typedef VkResult (VKAPI_CALL *PFN_createSwap)(VkDevice, const VkSwapchainCreateInfoKHR*, const void*, VkSwapchainKHR*);
+    typedef void     (VKAPI_CALL *PFN_destroySwap)(VkDevice, VkSwapchainKHR, const void*);
+    typedef VkResult (VKAPI_CALL *PFN_getSwapImgs)(VkDevice, VkSwapchainKHR, uint32_t*, VkImage*);
+    typedef VkResult (VKAPI_CALL *PFN_acquireNext)(VkDevice, VkSwapchainKHR, uint64_t, VkSemaphore, VkFence, uint32_t*);
+    typedef VkResult (VKAPI_CALL *PFN_queuePresent)(VkQueue, const VkPresentInfoKHR*);
+    typedef VkResult (VKAPI_CALL *PFN_getMemWin32)(VkDevice, const VkMemoryGetWin32HandleInfoKHR*, HANDLE*);
+    typedef VkResult (VKAPI_CALL *PFN_getMemWin32Props)(VkDevice, uint32_t, HANDLE, VkMemoryWin32HandlePropertiesKHR*);
 
     PFN_enumVer f_enumVer = (PFN_enumVer)f_gipa(NULL, "vkEnumerateInstanceVersion");
     PFN_createInst f_createInst = (PFN_createInst)f_gipa(NULL, "vkCreateInstance");
@@ -451,6 +553,136 @@ int main(void) {
         if (((uint8_t*)p_dst)[i] != (uint8_t)(0xA0 + i)) FAIL("vkCmdCopyBuffer payload mismatch");
     }
     f_unmapMem(dev, mem_dst);
+
+    /* WSI + External Memory Win32 lifecycle */
+    PFN_enumDevExt f_enumDevExt = (PFN_enumDevExt)f_gpdpa(inst, "vkEnumerateDeviceExtensionProperties");
+    PFN_createWin32Surf f_createSurf = (PFN_createWin32Surf)f_gipa(inst, "vkCreateWin32SurfaceKHR");
+    PFN_destroySurf f_destroySurf = (PFN_destroySurf)f_gipa(inst, "vkDestroySurfaceKHR");
+    PFN_surfSupport f_surfSupport = (PFN_surfSupport)f_gpdpa(inst, "vkGetPhysicalDeviceSurfaceSupportKHR");
+    PFN_surfCaps f_surfCaps = (PFN_surfCaps)f_gpdpa(inst, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+    PFN_surfFormats f_surfFormats = (PFN_surfFormats)f_gpdpa(inst, "vkGetPhysicalDeviceSurfaceFormatsKHR");
+    PFN_surfModes f_surfModes = (PFN_surfModes)f_gpdpa(inst, "vkGetPhysicalDeviceSurfacePresentModesKHR");
+    PFN_createSwap f_createSwap = (PFN_createSwap)f_gdpa(dev, "vkCreateSwapchainKHR");
+    PFN_destroySwap f_destroySwap = (PFN_destroySwap)f_gdpa(dev, "vkDestroySwapchainKHR");
+    PFN_getSwapImgs f_getSwapImgs = (PFN_getSwapImgs)f_gdpa(dev, "vkGetSwapchainImagesKHR");
+    PFN_acquireNext f_acquireNext = (PFN_acquireNext)f_gdpa(dev, "vkAcquireNextImageKHR");
+    PFN_queuePresent f_queuePresent = (PFN_queuePresent)f_gdpa(dev, "vkQueuePresentKHR");
+    PFN_getMemWin32 f_getMemWin32 = (PFN_getMemWin32)f_gdpa(dev, "vkGetMemoryWin32HandleKHR");
+    PFN_getMemWin32Props f_getMemWin32Props = (PFN_getMemWin32Props)f_gdpa(dev, "vkGetMemoryWin32HandlePropertiesKHR");
+    if (!f_enumDevExt || !f_createSurf || !f_destroySurf || !f_surfSupport || !f_surfCaps ||
+        !f_surfFormats || !f_surfModes || !f_createSwap || !f_destroySwap || !f_getSwapImgs ||
+        !f_acquireNext || !f_queuePresent || !f_getMemWin32 || !f_getMemWin32Props)
+        FAIL("WSI / External Memory Win32 proc lookup failed");
+
+    uint32_t ext_cnt = 0;
+    if (f_enumDevExt(devs[0], NULL, &ext_cnt, NULL) != VK_SUCCESS || ext_cnt == 0)
+        FAIL("vkEnumerateDeviceExtensionProperties count failed");
+    VkExtensionProperties dev_exts[32];
+    if (ext_cnt > 32) ext_cnt = 32;
+    if (f_enumDevExt(devs[0], NULL, &ext_cnt, dev_exts) != VK_SUCCESS)
+        FAIL("vkEnumerateDeviceExtensionProperties list failed");
+    int has_swapchain = 0, has_ext_win32 = 0;
+    for (uint32_t i = 0; i < ext_cnt; i++) {
+        if (strcmp(dev_exts[i].extensionName, "VK_KHR_swapchain") == 0) has_swapchain = 1;
+        if (strcmp(dev_exts[i].extensionName, "VK_KHR_external_memory_win32") == 0) has_ext_win32 = 1;
+    }
+    if (!has_swapchain || !has_ext_win32) FAIL("Missing VK_KHR_swapchain or VK_KHR_external_memory_win32");
+
+    VkWin32SurfaceCreateInfoKHR surf_ci;
+    memset(&surf_ci, 0, sizeof(surf_ci));
+    surf_ci.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
+    surf_ci.hinstance = GetModuleHandleA(NULL);
+    surf_ci.hwnd = NULL;
+    VkSurfaceKHR surface = 0;
+    if (f_createSurf(inst, &surf_ci, NULL, &surface) != VK_SUCCESS || !surface)
+        FAIL("vkCreateWin32SurfaceKHR failed");
+
+    VkBool32 surf_ok = 0;
+    if (f_surfSupport(devs[0], 0, surface, &surf_ok) != VK_SUCCESS || surf_ok != VK_TRUE)
+        FAIL("vkGetPhysicalDeviceSurfaceSupportKHR failed");
+
+    VkSurfaceCapabilitiesKHR caps;
+    memset(&caps, 0, sizeof(caps));
+    if (f_surfCaps(devs[0], surface, &caps) != VK_SUCCESS || caps.minImageCount < 2)
+        FAIL("vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed");
+
+    uint32_t fmt_cnt = 0;
+    if (f_surfFormats(devs[0], surface, &fmt_cnt, NULL) != VK_SUCCESS || fmt_cnt != 4)
+        FAIL("vkGetPhysicalDeviceSurfaceFormatsKHR count != 4");
+    VkSurfaceFormatKHR fmts[4];
+    if (f_surfFormats(devs[0], surface, &fmt_cnt, fmts) != VK_SUCCESS)
+        FAIL("vkGetPhysicalDeviceSurfaceFormatsKHR failed");
+
+    uint32_t mode_cnt = 0;
+    if (f_surfModes(devs[0], surface, &mode_cnt, NULL) != VK_SUCCESS || mode_cnt != 3)
+        FAIL("vkGetPhysicalDeviceSurfacePresentModesKHR count != 3");
+    uint32_t modes[3];
+    if (f_surfModes(devs[0], surface, &mode_cnt, modes) != VK_SUCCESS)
+        FAIL("vkGetPhysicalDeviceSurfacePresentModesKHR failed");
+
+    VkSwapchainCreateInfoKHR sc_ci;
+    memset(&sc_ci, 0, sizeof(sc_ci));
+    sc_ci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+    sc_ci.surface = surface;
+    sc_ci.minImageCount = 3;
+    sc_ci.imageFormat = VK_FORMAT_B8G8R8A8_UNORM;
+    sc_ci.imageColorSpace = 0;
+    sc_ci.imageExtent = caps.currentExtent;
+    sc_ci.imageArrayLayers = 1;
+    sc_ci.imageUsage = 0x10;
+    sc_ci.preTransform = 1;
+    sc_ci.compositeAlpha = 1;
+    sc_ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+    sc_ci.clipped = VK_TRUE;
+    VkSwapchainKHR swapchain = 0;
+    if (f_createSwap(dev, &sc_ci, NULL, &swapchain) != VK_SUCCESS || !swapchain)
+        FAIL("vkCreateSwapchainKHR failed");
+
+    uint32_t sc_img_cnt = 0;
+    if (f_getSwapImgs(dev, swapchain, &sc_img_cnt, NULL) != VK_SUCCESS || sc_img_cnt != 3)
+        FAIL("vkGetSwapchainImagesKHR count != 3");
+    VkImage sc_imgs[3] = { 0, 0, 0 };
+    if (f_getSwapImgs(dev, swapchain, &sc_img_cnt, sc_imgs) != VK_SUCCESS)
+        FAIL("vkGetSwapchainImagesKHR list failed");
+    if (!sc_imgs[0] || !sc_imgs[1] || !sc_imgs[2]) FAIL("Swapchain images null");
+
+    for (uint32_t frame = 0; frame < 3; frame++) {
+        uint32_t img_idx = 99;
+        if (f_acquireNext(dev, swapchain, UINT64_MAX, sem, 0, &img_idx) != VK_SUCCESS || img_idx != frame)
+            FAIL("vkAcquireNextImageKHR failed");
+        VkResult pres_rc = -1;
+        VkPresentInfoKHR pi;
+        memset(&pi, 0, sizeof(pi));
+        pi.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+        pi.waitSemaphoreCount = 1;
+        pi.pWaitSemaphores = &sem;
+        pi.swapchainCount = 1;
+        pi.pSwapchains = &swapchain;
+        pi.pImageIndices = &img_idx;
+        pi.pResults = &pres_rc;
+        if (f_queuePresent(queue, &pi) != VK_SUCCESS || pres_rc != VK_SUCCESS)
+            FAIL("vkQueuePresentKHR failed");
+    }
+
+    VkMemoryGetWin32HandleInfoKHR mghi;
+    memset(&mghi, 0, sizeof(mghi));
+    mghi.sType = VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR;
+    mghi.memory = mem_src;
+    mghi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+    HANDLE win32_h = NULL;
+    if (f_getMemWin32(dev, &mghi, &win32_h) != VK_SUCCESS || !win32_h)
+        FAIL("vkGetMemoryWin32HandleKHR failed");
+
+    VkMemoryWin32HandlePropertiesKHR mh_props;
+    memset(&mh_props, 0, sizeof(mh_props));
+    mh_props.sType = VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR;
+    if (f_getMemWin32Props(dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT, win32_h, &mh_props) != VK_SUCCESS ||
+        mh_props.memoryTypeBits == 0)
+        FAIL("vkGetMemoryWin32HandlePropertiesKHR failed");
+    CloseHandle(win32_h);
+
+    f_destroySwap(dev, swapchain, NULL);
+    f_destroySurf(inst, surface, NULL);
 
     f_destroySem(dev, sem, NULL);
     f_destroyFence(dev, fence, NULL);

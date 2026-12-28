@@ -53,6 +53,19 @@ typedef struct {
 
 typedef struct {
     NvU32 version;
+    NvU32 dedicatedVideoMemory;
+    NvU32 availableDedicatedVideoMemory;
+    NvU32 systemVideoMemory;
+    NvU32 sharedSystemMemory;
+    NvU32 curAvailableDedicatedVideoMemory;
+    NvU32 dedicatedVideoMemoryEvictionsSize;
+    NvU32 dedicatedVideoMemoryEvictionCount;
+    NvU32 dedicatedVideoMemoryPromotionsSize;
+    NvU32 dedicatedVideoMemoryPromotionCount;
+} NV_DISPLAY_DRIVER_MEMORY_INFO_V4;
+
+typedef struct {
+    NvU32 version;
     NvU64 dedicatedVideoMemory;
     NvU64 availableDedicatedVideoMemory;
     NvU64 systemVideoMemory;
@@ -109,8 +122,12 @@ typedef NvAPI_Status (__cdecl *PFN_GPU_GetFullName)(NvPhysicalGpuHandle, NvAPI_S
 typedef NvAPI_Status (__cdecl *PFN_GPU_GetPCIIdentifiers)(NvPhysicalGpuHandle, NvU32 *, NvU32 *, NvU32 *, NvU32 *);
 typedef NvAPI_Status (__cdecl *PFN_GPU_GetBusId)(NvPhysicalGpuHandle, NvU32 *);
 typedef NvAPI_Status (__cdecl *PFN_GPU_GetBusSlotId)(NvPhysicalGpuHandle, NvU32 *);
+typedef NvAPI_Status (__cdecl *PFN_GPU_GetBusType)(NvPhysicalGpuHandle, NvU32 *);
+typedef NvAPI_Status (__cdecl *PFN_GPU_GetGPUType)(NvPhysicalGpuHandle, NvU32 *);
 typedef NvAPI_Status (__cdecl *PFN_GPU_GetMemoryInfo)(NvPhysicalGpuHandle, void *);
 typedef NvAPI_Status (__cdecl *PFN_GPU_GetMemoryInfoEx)(NvPhysicalGpuHandle, void *);
+typedef NvAPI_Status (__cdecl *PFN_GPU_GetPhysicalFrameBufferSize)(NvPhysicalGpuHandle, NvU32 *);
+typedef NvAPI_Status (__cdecl *PFN_GPU_GetVirtualFrameBufferSize)(NvPhysicalGpuHandle, NvU32 *);
 typedef NvAPI_Status (__cdecl *PFN_GPU_GetGpuCoreCount)(NvPhysicalGpuHandle, NvU32 *);
 typedef NvAPI_Status (__cdecl *PFN_EnumNvidiaDisplayHandle)(NvU32, NvDisplayHandle *);
 typedef NvAPI_Status (__cdecl *PFN_GetPhysicalGPUsFromDisplay)(NvDisplayHandle, NvPhysicalGpuHandle[NVAPI_MAX_PHYSICAL_GPUS], NvU32 *);
@@ -139,20 +156,34 @@ int main(void) {
     PFN_GPU_GetFullName pGetFullName = (PFN_GPU_GetFullName)qi(0xCEEE8E9FU);
     PFN_GPU_GetPCIIdentifiers pGetPciIds = (PFN_GPU_GetPCIIdentifiers)qi(0x2DDFB66EU);
     PFN_GPU_GetBusId pGetBusId = (PFN_GPU_GetBusId)qi(0x1BE0B8E5U);
-    PFN_GPU_GetBusSlotId pGetBusSlotId = (PFN_GPU_GetBusSlotId)qi(0xE1D5D5A0U);
-    PFN_GPU_GetMemoryInfo pGetMemInfo = (PFN_GPU_GetMemoryInfo)qi(0x0774AA98U);
+    PFN_GPU_GetBusSlotId pGetBusSlotId = (PFN_GPU_GetBusSlotId)qi(0x2A0A1BBAU);
+    PFN_GPU_GetBusSlotId pGetBusSlotIdLegacy = (PFN_GPU_GetBusSlotId)qi(0xE1D5D5A0U);
+    PFN_GPU_GetBusType pGetBusType = (PFN_GPU_GetBusType)qi(0x1BB18724U);
+    PFN_GPU_GetGPUType pGetGpuType = (PFN_GPU_GetGPUType)qi(0xC33BAEB1U);
+    PFN_GPU_GetMemoryInfo pGetMemInfo = (PFN_GPU_GetMemoryInfo)qi(0x07F9B368U);
+    PFN_GPU_GetMemoryInfo pGetMemInfoLegacy = (PFN_GPU_GetMemoryInfo)qi(0x0774AA98U);
     PFN_GPU_GetMemoryInfoEx pGetMemInfoEx = (PFN_GPU_GetMemoryInfoEx)qi(0xC0599498U);
-    PFN_GPU_GetGpuCoreCount pGetCoreCount = (PFN_GPU_GetGpuCoreCount)qi(0x4B708B54U);
+    PFN_GPU_GetPhysicalFrameBufferSize pGetPhysFb = (PFN_GPU_GetPhysicalFrameBufferSize)qi(0x46FBEB03U);
+    PFN_GPU_GetVirtualFrameBufferSize pGetVirtFb = (PFN_GPU_GetVirtualFrameBufferSize)qi(0x5A04B644U);
+    PFN_GPU_GetGpuCoreCount pGetCoreCount = (PFN_GPU_GetGpuCoreCount)qi(0xC7026A87U);
+    PFN_GPU_GetGpuCoreCount pGetCoreCountLegacy = (PFN_GPU_GetGpuCoreCount)qi(0x4B708B54U);
     PFN_EnumNvidiaDisplayHandle pEnumDisp = (PFN_EnumNvidiaDisplayHandle)qi(0x9ABDD40DU);
     PFN_GetPhysicalGPUsFromDisplay pPhysFromDisp = (PFN_GetPhysicalGPUsFromDisplay)qi(0x34EF9506U);
     PFN_GPU_GetThermalSettings pGetTherm = (PFN_GPU_GetThermalSettings)qi(0xE3640A56U);
-    PFN_GPU_GetDynamicPstatesInfoEx pGetPstates = (PFN_GPU_GetDynamicPstatesInfoEx)qi(0x189A1FDFU);
-    PFN_GPU_GetVbiosVersionString pGetVbios = (PFN_GPU_GetVbiosVersionString)qi(0x014B6139U);
+    PFN_GPU_GetDynamicPstatesInfoEx pGetPstates = (PFN_GPU_GetDynamicPstatesInfoEx)qi(0x60DED2EDU);
+    PFN_GPU_GetDynamicPstatesInfoEx pGetPstatesLegacy = (PFN_GPU_GetDynamicPstatesInfoEx)qi(0x189A1FDFU);
+    PFN_GPU_GetVbiosVersionString pGetVbios = (PFN_GPU_GetVbiosVersionString)qi(0xA561FD7DU);
+    PFN_GPU_GetVbiosVersionString pGetVbiosLegacy = (PFN_GPU_GetVbiosVersionString)qi(0x014B6139U);
 
     CHECK(pInitialize && pUnload && pGetErrorMessage && pGetIfaceVer && pGetDrvBranch, "core sys IDs resolved");
-    CHECK(pEnumPhys && pEnumLog && pGetFullName && pGetPciIds && pGetBusId && pGetBusSlotId, "core enum/pci IDs resolved");
-    CHECK(pGetMemInfo && pGetMemInfoEx && pGetCoreCount && pEnumDisp && pPhysFromDisp, "core mem/disp IDs resolved");
-    CHECK(pGetTherm && pGetPstates && pGetVbios, "core therm/pstates/vbios IDs resolved");
+    CHECK(pEnumPhys && pEnumLog && pGetFullName && pGetPciIds && pGetBusId &&
+          pGetBusSlotId && pGetBusSlotIdLegacy == pGetBusSlotId &&
+          pGetBusType && pGetGpuType, "core enum/pci/bus/gpu-type IDs resolved");
+    CHECK(pGetMemInfo && pGetMemInfoLegacy == pGetMemInfo && pGetMemInfoEx && pGetPhysFb && pGetVirtFb &&
+          pGetCoreCount && pGetCoreCountLegacy == pGetCoreCount && pEnumDisp && pPhysFromDisp,
+          "core mem/fb/disp IDs resolved");
+    CHECK(pGetTherm && pGetPstates && pGetPstatesLegacy == pGetPstates &&
+          pGetVbios && pGetVbiosLegacy == pGetVbios, "core therm/pstates/vbios IDs resolved");
 
     CHECK(pInitialize() == NVAPI_OK, "NvAPI_Initialize");
 
@@ -180,11 +211,15 @@ int main(void) {
     for (NvU32 i = 0; i < physCount; i++) {
         NvAPI_ShortString name = {0}, vbios = {0};
         NvU32 devId = 0, subsys = 0, rev = 0, extId = 0, bus = 0, slot = 0, cores = 0;
+        NvU32 busType = 0, gpuType = 0;
         CHECK(pGetFullName(phys[i], name) == NVAPI_OK && strlen(name) > 0, "NvAPI_GPU_GetFullName");
         CHECK(pGetPciIds(phys[i], &devId, &subsys, &rev, &extId) == NVAPI_OK, "NvAPI_GPU_GetPCIIdentifiers");
         CHECK((devId & 0xFFFFU) == 0x10DEU && extId == (devId >> 16), "PCI vendor/ext match");
+        CHECK(subsys != 0U && rev != 0U, "PCI subsys and rev non-zero");
         CHECK(pGetBusId(phys[i], &bus) == NVAPI_OK, "NvAPI_GPU_GetBusId");
         CHECK(pGetBusSlotId(phys[i], &slot) == NVAPI_OK, "NvAPI_GPU_GetBusSlotId");
+        CHECK(pGetBusType(phys[i], &busType) == NVAPI_OK && busType == 3U, "NvAPI_GPU_GetBusType PCIe");
+        CHECK(pGetGpuType(phys[i], &gpuType) == NVAPI_OK && gpuType == 2U, "NvAPI_GPU_GetGPUType discrete");
         CHECK(pGetCoreCount(phys[i], &cores) == NVAPI_OK && cores > 0, "NvAPI_GPU_GetGpuCoreCount");
         CHECK(pGetVbios(phys[i], vbios) == NVAPI_OK && strlen(vbios) > 0, "NvAPI_GPU_GetVbiosVersionString");
 
@@ -200,14 +235,27 @@ int main(void) {
         m3.version = MAKE_NVAPI_VERSION(NV_DISPLAY_DRIVER_MEMORY_INFO_V3, 3);
         CHECK(pGetMemInfo(phys[i], &m3) == NVAPI_OK && m3.dedicatedVideoMemory == m1.dedicatedVideoMemory, "GetMemoryInfo V3");
 
+        NV_DISPLAY_DRIVER_MEMORY_INFO_V4 m4 = {0};
+        m4.version = MAKE_NVAPI_VERSION(NV_DISPLAY_DRIVER_MEMORY_INFO_V4, 4);
+        CHECK(pGetMemInfo(phys[i], &m4) == NVAPI_OK && m4.dedicatedVideoMemory == m1.dedicatedVideoMemory, "GetMemoryInfo V4");
+
         m3.version = 0xDEADBEEFU;
         CHECK(pGetMemInfo(phys[i], &m3) == NVAPI_INCOMPATIBLE_STRUCT_VERSION, "GetMemoryInfo bad version");
 
         NV_GPU_MEMORY_INFO_EX mex = {0};
         mex.version = MAKE_NVAPI_VERSION(NV_GPU_MEMORY_INFO_EX, 1);
         CHECK(pGetMemInfoEx(phys[i], &mex) == NVAPI_OK && mex.dedicatedVideoMemory > 0, "GetMemoryInfoEx V1");
+        CHECK(mex.dedicatedVideoMemory / 1024ULL == (uint64_t)m1.dedicatedVideoMemory, "GetMemoryInfoEx matches GetMemoryInfo KiB");
         mex.version = 0x00020050U;
         CHECK(pGetMemInfoEx(phys[i], &mex) == NVAPI_INCOMPATIBLE_STRUCT_VERSION, "GetMemoryInfoEx bad version");
+
+        NvU32 physFbKb = 0, virtFbKb = 0;
+        CHECK(pGetPhysFb(phys[i], &physFbKb) == NVAPI_OK && physFbKb == m1.dedicatedVideoMemory && physFbKb > 0,
+              "GetPhysicalFrameBufferSize");
+        CHECK(pGetVirtFb(phys[i], &virtFbKb) == NVAPI_OK && virtFbKb == physFbKb && virtFbKb > 0,
+              "GetVirtualFrameBufferSize");
+        CHECK(pGetPhysFb(phys[i], NULL) == -5, "GetPhysicalFrameBufferSize NULL arg");
+        CHECK(pGetVirtFb((NvPhysicalGpuHandle)0x1234, &virtFbKb) == -8, "GetVirtualFrameBufferSize bad handle");
 
         NV_GPU_THERMAL_SETTINGS_V1 t1 = {0};
         t1.version = MAKE_NVAPI_VERSION(NV_GPU_THERMAL_SETTINGS_V1, 1);
@@ -223,8 +271,8 @@ int main(void) {
         ps.version = MAKE_NVAPI_VERSION(NV_GPU_DYNAMIC_PSTATES_INFO_EX, 1);
         CHECK(pGetPstates(phys[i], &ps) == NVAPI_OK && ps.flags == 1 && ps.utilization[0].bIsPresent == 1, "GetDynamicPstatesInfoEx");
 
-        printf("GPU[%u] name=\"%s\" pci=0x%08X bus=%u slot=%u cores=%u vram_mb=%llu temp=%dC vbios=%s\n",
-               i, name, devId, bus, slot, cores,
+        printf("GPU[%u] name=\"%s\" pci=0x%08X subsys=0x%08X rev=0x%02X bus=%u slot=%u busType=%u gpuType=%u cores=%u vram_mb=%llu temp=%dC vbios=%s\n",
+               i, name, devId, subsys, rev, bus, slot, busType, gpuType, cores,
                (unsigned long long)(mex.dedicatedVideoMemory / (1024ULL * 1024ULL)),
                t2.sensor[0].currentTemp, vbios);
     }

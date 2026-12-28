@@ -27,6 +27,7 @@ static const GCL_GUID GUID_PRESET_P7 = {
     0x84848c12, 0x6f71, 0x4c13, { 0x93, 0x1b, 0x53, 0xe2, 0x83, 0xf5, 0x79, 0x74 }
 };
 
+typedef int (NVENCAPI *p_NvEncodeAPIGetMaxSupportedVersion)(uint32_t *);
 typedef int (NVENCAPI *p_NvEncodeAPICreateInstance)(void *);
 typedef int (NVENCAPI *p_openEx)(void *, void **);
 typedef int (NVENCAPI *p_getGuidCnt)(void *, uint32_t *);
@@ -279,15 +280,40 @@ int main(void) {
     printf("[NVDEC] 4K 24fps H.265 Main 10 L5.1 -> P010 OK (frames=%d pitch=%uB)\n", FRAMES, p010_pitch);
 
     /* ===== STAGE 2: NVENC 4K 24fps H.264 High, VBR 2500 Kb/s, Very Slow, 2-Pass Full, LA=16, AQ=8 ===== */
+    p_NvEncodeAPIGetMaxSupportedVersion getMaxVer =
+        (p_NvEncodeAPIGetMaxSupportedVersion)GetProcAddress(enc, "NvEncodeAPIGetMaxSupportedVersion");
+    if (!getMaxVer) {
+        fprintf(stderr, "FAIL: NvEncodeAPIGetMaxSupportedVersion missing\n");
+        return 13;
+    }
+    uint32_t maxVer = 0;
+    if (getMaxVer(&maxVer) != 0 || maxVer < 0xD0U) {
+        fprintf(stderr, "FAIL: NvEncodeAPIGetMaxSupportedVersion returned 0x%02X (need >= 0xD0 / v13.0)\n", maxVer);
+        return 13;
+    }
+    printf("[NVENC] MaxSupportedVersion=0x%02X (v%u.%u) OK\n", maxVer, maxVer >> 4, maxVer & 0xFU);
+
     p_NvEncodeAPICreateInstance createInst = (p_NvEncodeAPICreateInstance)GetProcAddress(enc, "NvEncodeAPICreateInstance");
     if (!createInst) {
         fprintf(stderr, "FAIL: NvEncodeAPICreateInstance missing\n");
         return 13;
     }
+    /* Verify NvEncodeAPICreateInstance accepts NVENC API v9.0 through v13.0 cleanly */
+    const uint32_t api_vers[] = {
+        (9U | (0U << 24)),
+        (10U | (0U << 24)),
+        (11U | (1U << 24)),
+        (12U | (2U << 24)),
+        (13U | (0U << 24)),
+    };
     void *fnList[64] = {0};
-    if (createInst(fnList) != 0) {
-        fprintf(stderr, "FAIL: NvEncodeAPICreateInstance failed\n");
-        return 14;
+    for (size_t vi = 0; vi < sizeof(api_vers) / sizeof(api_vers[0]); vi++) {
+        memset(fnList, 0, sizeof(fnList));
+        *(uint32_t *)fnList = api_vers[vi] | (2U << 16) | (0x7U << 28);
+        if (createInst(fnList) != 0) {
+            fprintf(stderr, "FAIL: NvEncodeAPICreateInstance failed for api_ver=0x%08X\n", api_vers[vi]);
+            return 14;
+        }
     }
     void **t = fnList + 1;
     p_getGuidCnt getGuidCnt = (p_getGuidCnt)t[1];
@@ -312,11 +338,13 @@ int main(void) {
     p_getPresetCfgEx getPresetCfgEx = (p_getPresetCfgEx)t[39];
 
     uint8_t openP[64] = {0};
+    *(uint32_t *)(openP + 0x00) = (13U | (0U << 24)) | (1U << 16) | (0x7U << 28); /* v13.0 struct ver */
     *(uint32_t *)(openP + 0x04) = 1; /* NV_ENC_DEVICE_TYPE_CUDA */
     *(void **)(openP + 0x08) = ctx;
+    *(uint32_t *)(openP + 0x18) = (13U | (0U << 24)); /* apiVersion = v13.0 */
     void *encoder = NULL;
     if (openEx(openP, &encoder) != 0 || !encoder) {
-        fprintf(stderr, "FAIL: nvEncOpenEncodeSessionEx failed\n");
+        fprintf(stderr, "FAIL: nvEncOpenEncodeSessionEx(v13.0) failed\n");
         return 15;
     }
 

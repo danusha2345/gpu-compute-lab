@@ -12,17 +12,28 @@ pub const ID_ENUM_LOGICAL_GPUS: u32 = 0x48B3_EA59;
 pub const ID_GPU_GET_FULL_NAME: u32 = 0xCEEE_8E9F;
 pub const ID_GPU_GET_PCI_IDENTIFIERS: u32 = 0x2DDF_B66E;
 pub const ID_GPU_GET_BUS_ID: u32 = 0x1BE0_B8E5;
-pub const ID_GPU_GET_BUS_SLOT_ID: u32 = 0xE1D5_D5A0;
-pub const ID_GPU_GET_MEMORY_INFO: u32 = 0x0774_AA98;
+pub const ID_GPU_GET_BUS_SLOT_ID: u32 = 0x2A0A_350F;
+pub const ID_GPU_GET_BUS_SLOT_ID_ALT: u32 = 0x2A0A_1BBA;
+pub const ID_GPU_GET_BUS_SLOT_ID_LEGACY: u32 = 0xE1D5_D5A0;
+pub const ID_GPU_GET_MEMORY_INFO: u32 = 0x07F9_B368;
+pub const ID_GPU_GET_MEMORY_INFO_LEGACY: u32 = 0x0774_AA98;
 pub const ID_GPU_GET_MEMORY_INFO_EX: u32 = 0xC059_9498;
-pub const ID_GPU_GET_GPU_CORE_COUNT: u32 = 0x4B70_8B54;
+pub const ID_GPU_GET_GPU_CORE_COUNT: u32 = 0xC702_6A87;
+pub const ID_GPU_GET_GPU_CORE_COUNT_LEGACY: u32 = 0x4B70_8B54;
 pub const ID_ENUM_NVIDIA_DISPLAY_HANDLE: u32 = 0x9ABD_D40D;
 pub const ID_GET_PHYSICAL_GPUS_FROM_DISPLAY: u32 = 0x34EF_9506;
 pub const ID_GPU_GET_THERMAL_SETTINGS: u32 = 0xE364_0A56;
-pub const ID_GPU_GET_DYNAMIC_PSTATES_INFO_EX: u32 = 0x189A_1FDF;
-pub const ID_GPU_GET_VBIOS_VERSION_STRING: u32 = 0x014B_6139;
+pub const ID_GPU_GET_DYNAMIC_PSTATES_INFO_EX: u32 = 0x60DE_D2ED;
+pub const ID_GPU_GET_DYNAMIC_PSTATES_INFO_EX_LEGACY: u32 = 0x189A_1FDF;
+pub const ID_GPU_GET_VBIOS_VERSION_STRING: u32 = 0xA561_FD7D;
+pub const ID_GPU_GET_VBIOS_VERSION_STRING_LEGACY: u32 = 0x014B_6139;
+pub const ID_GPU_GET_PHYSICAL_FRAME_BUFFER_SIZE: u32 = 0x46FB_EB03;
+pub const ID_GPU_GET_VIRTUAL_FRAME_BUFFER_SIZE: u32 = 0x5A04_B644;
+pub const ID_GPU_GET_ADAPTER_ID_FROM_PHYSICAL_GPU: u32 = 0x0FF0_7564;
+pub const ID_GPU_GET_BUS_TYPE: u32 = 0x1BB1_8724;
+pub const ID_GPU_GET_GPU_TYPE: u32 = 0xC33B_AEB1;
 
-pub const ENDPOINT_COUNT: usize = 19;
+pub const ENDPOINT_COUNT: usize = 24;
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +57,11 @@ pub enum NvApiEndpoint {
     GpuGetThermalSettings = 16,
     GpuGetDynamicPstatesInfoEx = 17,
     GpuGetVbiosVersionString = 18,
+    GpuGetPhysicalFrameBufferSize = 19,
+    GpuGetVirtualFrameBufferSize = 20,
+    GpuGetAdapterIdFromPhysicalGpu = 21,
+    GpuGetBusType = 22,
+    GpuGetGpuType = 23,
 }
 
 pub const ALL_INTERFACE_IDS: [(u32, NvApiEndpoint, &str); ENDPOINT_COUNT] = [
@@ -108,6 +124,23 @@ pub const ALL_INTERFACE_IDS: [(u32, NvApiEndpoint, &str); ENDPOINT_COUNT] = [
         NvApiEndpoint::GpuGetVbiosVersionString,
         "NvAPI_GPU_GetVbiosVersionString",
     ),
+    (
+        ID_GPU_GET_PHYSICAL_FRAME_BUFFER_SIZE,
+        NvApiEndpoint::GpuGetPhysicalFrameBufferSize,
+        "NvAPI_GPU_GetPhysicalFrameBufferSize",
+    ),
+    (
+        ID_GPU_GET_VIRTUAL_FRAME_BUFFER_SIZE,
+        NvApiEndpoint::GpuGetVirtualFrameBufferSize,
+        "NvAPI_GPU_GetVirtualFrameBufferSize",
+    ),
+    (
+        ID_GPU_GET_ADAPTER_ID_FROM_PHYSICAL_GPU,
+        NvApiEndpoint::GpuGetAdapterIdFromPhysicalGpu,
+        "NvAPI_GPU_GetAdapterIdFromPhysicalGpu",
+    ),
+    (ID_GPU_GET_BUS_TYPE, NvApiEndpoint::GpuGetBusType, "NvAPI_GPU_GetBusType"),
+    (ID_GPU_GET_GPU_TYPE, NvApiEndpoint::GpuGetGpuType, "NvAPI_GPU_GetGPUType"),
 ];
 
 #[inline]
@@ -123,15 +156,24 @@ pub const fn lookup_interface_id(id: u32) -> Option<NvApiEndpoint> {
         ID_GPU_GET_FULL_NAME => Some(NvApiEndpoint::GpuGetFullName),
         ID_GPU_GET_PCI_IDENTIFIERS => Some(NvApiEndpoint::GpuGetPciIdentifiers),
         ID_GPU_GET_BUS_ID => Some(NvApiEndpoint::GpuGetBusId),
-        ID_GPU_GET_BUS_SLOT_ID => Some(NvApiEndpoint::GpuGetBusSlotId),
-        ID_GPU_GET_MEMORY_INFO => Some(NvApiEndpoint::GpuGetMemoryInfo),
+        ID_GPU_GET_BUS_SLOT_ID | ID_GPU_GET_BUS_SLOT_ID_ALT | ID_GPU_GET_BUS_SLOT_ID_LEGACY => Some(NvApiEndpoint::GpuGetBusSlotId),
+        ID_GPU_GET_MEMORY_INFO | ID_GPU_GET_MEMORY_INFO_LEGACY => Some(NvApiEndpoint::GpuGetMemoryInfo),
         ID_GPU_GET_MEMORY_INFO_EX => Some(NvApiEndpoint::GpuGetMemoryInfoEx),
-        ID_GPU_GET_GPU_CORE_COUNT => Some(NvApiEndpoint::GpuGetGpuCoreCount),
+        ID_GPU_GET_GPU_CORE_COUNT | ID_GPU_GET_GPU_CORE_COUNT_LEGACY => Some(NvApiEndpoint::GpuGetGpuCoreCount),
         ID_ENUM_NVIDIA_DISPLAY_HANDLE => Some(NvApiEndpoint::EnumNvidiaDisplayHandle),
         ID_GET_PHYSICAL_GPUS_FROM_DISPLAY => Some(NvApiEndpoint::GetPhysicalGpusFromDisplay),
         ID_GPU_GET_THERMAL_SETTINGS => Some(NvApiEndpoint::GpuGetThermalSettings),
-        ID_GPU_GET_DYNAMIC_PSTATES_INFO_EX => Some(NvApiEndpoint::GpuGetDynamicPstatesInfoEx),
-        ID_GPU_GET_VBIOS_VERSION_STRING => Some(NvApiEndpoint::GpuGetVbiosVersionString),
+        ID_GPU_GET_DYNAMIC_PSTATES_INFO_EX | ID_GPU_GET_DYNAMIC_PSTATES_INFO_EX_LEGACY => {
+            Some(NvApiEndpoint::GpuGetDynamicPstatesInfoEx)
+        }
+        ID_GPU_GET_VBIOS_VERSION_STRING | ID_GPU_GET_VBIOS_VERSION_STRING_LEGACY => {
+            Some(NvApiEndpoint::GpuGetVbiosVersionString)
+        }
+        ID_GPU_GET_PHYSICAL_FRAME_BUFFER_SIZE => Some(NvApiEndpoint::GpuGetPhysicalFrameBufferSize),
+        ID_GPU_GET_VIRTUAL_FRAME_BUFFER_SIZE => Some(NvApiEndpoint::GpuGetVirtualFrameBufferSize),
+        ID_GPU_GET_ADAPTER_ID_FROM_PHYSICAL_GPU => Some(NvApiEndpoint::GpuGetAdapterIdFromPhysicalGpu),
+        ID_GPU_GET_BUS_TYPE => Some(NvApiEndpoint::GpuGetBusType),
+        ID_GPU_GET_GPU_TYPE => Some(NvApiEndpoint::GpuGetGpuType),
         _ => None,
     }
 }

@@ -18,10 +18,20 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 mod tests {
     use core::ffi::c_void;
 
-    use crate::dispatch::{ALL_INTERFACE_IDS, ENDPOINT_COUNT, dispatch_from_table, lookup_interface_id};
+    use crate::dispatch::{
+        ALL_INTERFACE_IDS, ENDPOINT_COUNT, ID_GPU_GET_ADAPTER_ID_FROM_PHYSICAL_GPU,
+        ID_GPU_GET_BUS_SLOT_ID, ID_GPU_GET_BUS_SLOT_ID_LEGACY, ID_GPU_GET_BUS_TYPE,
+        ID_GPU_GET_DYNAMIC_PSTATES_INFO_EX, ID_GPU_GET_DYNAMIC_PSTATES_INFO_EX_LEGACY,
+        ID_GPU_GET_GPU_CORE_COUNT, ID_GPU_GET_GPU_CORE_COUNT_LEGACY, ID_GPU_GET_GPU_TYPE,
+        ID_GPU_GET_MEMORY_INFO, ID_GPU_GET_MEMORY_INFO_EX,
+        ID_GPU_GET_MEMORY_INFO_LEGACY, ID_GPU_GET_PHYSICAL_FRAME_BUFFER_SIZE,
+        ID_GPU_GET_VBIOS_VERSION_STRING, ID_GPU_GET_VBIOS_VERSION_STRING_LEGACY,
+        ID_GPU_GET_VIRTUAL_FRAME_BUFFER_SIZE, NvApiEndpoint, dispatch_from_table,
+        lookup_interface_id,
+    };
     use crate::format::{
-        error_message, fill_dynamic_pstates_info_ex, fill_memory_info_ex, fill_memory_info_raw,
-        fill_thermal_settings_raw, write_short_string,
+        bytes_to_kb_u32, error_message, fill_dynamic_pstates_info_ex, fill_memory_info_ex,
+        fill_memory_info_raw, fill_thermal_settings_raw, write_short_string,
     };
     use crate::gpu_info::{
         compute_core_count, cores_per_sm, decode_display_handle, decode_logical_handle,
@@ -33,15 +43,17 @@ mod tests {
         NVAPI_INVALID_HANDLE, NVAPI_OK, NVAPI_SHORT_STRING_MAX,
         NVAPI_THERMAL_CONTROLLER_GPU_INTERNAL, NVAPI_THERMAL_TARGET_ALL, NVAPI_THERMAL_TARGET_GPU,
         NV_DISPLAY_DRIVER_MEMORY_INFO_VER_1, NV_DISPLAY_DRIVER_MEMORY_INFO_VER_2,
-        NV_DISPLAY_DRIVER_MEMORY_INFO_VER_3, NV_GPU_DYNAMIC_PSTATES_INFO_EX_VER,
+        NV_DISPLAY_DRIVER_MEMORY_INFO_VER_3, NV_DISPLAY_DRIVER_MEMORY_INFO_VER_4,
+        NV_GPU_DYNAMIC_PSTATES_INFO_EX_VER,
         NV_GPU_MEMORY_INFO_EX_VER_1, NV_GPU_THERMAL_SETTINGS_VER_1, NV_GPU_THERMAL_SETTINGS_VER_2,
         NvDisplayDriverMemoryInfoV1, NvDisplayDriverMemoryInfoV2, NvDisplayDriverMemoryInfoV3,
+        NvDisplayDriverMemoryInfoV4,
         NvGpuDynamicPstatesInfoEx, NvGpuMemoryInfoExV1, NvGpuThermalSettingsV1,
         NvGpuThermalSettingsV2,
     };
 
     #[test]
-    fn test_all_19_interface_ids_lookup_and_unique() {
+    fn test_all_21_interface_ids_lookup_and_unique() {
         assert_eq!(ALL_INTERFACE_IDS.len(), ENDPOINT_COUNT);
         for (i, &(id, ep, _name)) in ALL_INTERFACE_IDS.iter().enumerate() {
             assert_eq!(lookup_interface_id(id), Some(ep));
@@ -50,8 +62,77 @@ mod tests {
                 assert_ne!(id, other_id, "duplicate NVAPI interface ID");
             }
         }
+        assert_eq!(lookup_interface_id(ID_GPU_GET_MEMORY_INFO), Some(NvApiEndpoint::GpuGetMemoryInfo));
+        assert_eq!(lookup_interface_id(ID_GPU_GET_MEMORY_INFO_LEGACY), Some(NvApiEndpoint::GpuGetMemoryInfo));
+        assert_eq!(lookup_interface_id(ID_GPU_GET_MEMORY_INFO_EX), Some(NvApiEndpoint::GpuGetMemoryInfoEx));
+        assert_eq!(
+            lookup_interface_id(ID_GPU_GET_PHYSICAL_FRAME_BUFFER_SIZE),
+            Some(NvApiEndpoint::GpuGetPhysicalFrameBufferSize)
+        );
+        assert_eq!(
+            lookup_interface_id(ID_GPU_GET_VIRTUAL_FRAME_BUFFER_SIZE),
+            Some(NvApiEndpoint::GpuGetVirtualFrameBufferSize)
+        );
+        assert_eq!(
+            lookup_interface_id(ID_GPU_GET_ADAPTER_ID_FROM_PHYSICAL_GPU),
+            Some(NvApiEndpoint::GpuGetAdapterIdFromPhysicalGpu)
+        );
+        // Official NVAPI hashes + legacy aliases
+        assert_eq!(ID_GPU_GET_BUS_SLOT_ID, 0x2A0A_350F);
+        assert_eq!(lookup_interface_id(0x2A0A_1BBA), Some(NvApiEndpoint::GpuGetBusSlotId));
+        assert_eq!(lookup_interface_id(ID_GPU_GET_BUS_SLOT_ID_LEGACY), Some(NvApiEndpoint::GpuGetBusSlotId));
+        assert_eq!(ID_GPU_GET_BUS_TYPE, 0x1BB1_8724);
+        assert_eq!(lookup_interface_id(0x1BB1_8724), Some(NvApiEndpoint::GpuGetBusType));
+        assert_eq!(ID_GPU_GET_GPU_TYPE, 0xC33B_AEB1);
+        assert_eq!(lookup_interface_id(0xC33B_AEB1), Some(NvApiEndpoint::GpuGetGpuType));
+        assert_eq!(ID_GPU_GET_GPU_CORE_COUNT, 0xC702_6A87);
+        assert_eq!(lookup_interface_id(ID_GPU_GET_GPU_CORE_COUNT_LEGACY), Some(NvApiEndpoint::GpuGetGpuCoreCount));
+        assert_eq!(ID_GPU_GET_DYNAMIC_PSTATES_INFO_EX, 0x60DE_D2ED);
+        assert_eq!(
+            lookup_interface_id(ID_GPU_GET_DYNAMIC_PSTATES_INFO_EX_LEGACY),
+            Some(NvApiEndpoint::GpuGetDynamicPstatesInfoEx)
+        );
+        assert_eq!(ID_GPU_GET_VBIOS_VERSION_STRING, 0xA561_FD7D);
+        assert_eq!(
+            lookup_interface_id(ID_GPU_GET_VBIOS_VERSION_STRING_LEGACY),
+            Some(NvApiEndpoint::GpuGetVbiosVersionString)
+        );
         assert_eq!(lookup_interface_id(0x0000_0000), None);
         assert_eq!(lookup_interface_id(0xDEAD_BEEF), None);
+    }
+
+    #[test]
+    fn test_four_vram_query_ids_and_rtx3090_24gib() {
+        assert_eq!(ID_GPU_GET_MEMORY_INFO, 0x07F9_B368);
+        assert_eq!(ID_GPU_GET_MEMORY_INFO_EX, 0xC059_9498);
+        assert_eq!(ID_GPU_GET_PHYSICAL_FRAME_BUFFER_SIZE, 0x46FB_EB03);
+        assert_eq!(ID_GPU_GET_VIRTUAL_FRAME_BUFFER_SIZE, 0x5A04_B644);
+
+        let vram_bytes = 24576u64 * 1024 * 1024;
+        let expected_kb = 24576u32 * 1024;
+        assert_eq!(bytes_to_kb_u32(vram_bytes), expected_kb);
+
+        let mut v4 = NvDisplayDriverMemoryInfoV4 {
+            version: NV_DISPLAY_DRIVER_MEMORY_INFO_VER_4,
+            ..Default::default()
+        };
+        assert_eq!(core::mem::size_of::<NvDisplayDriverMemoryInfoV4>(), 40);
+        assert_eq!(NV_DISPLAY_DRIVER_MEMORY_INFO_VER_4, 0x0004_0028);
+        assert_eq!(
+            unsafe { fill_memory_info_raw(&mut v4 as *mut _ as *mut u8, vram_bytes, vram_bytes) },
+            NVAPI_OK
+        );
+        assert_eq!(v4.dedicated_video_memory, expected_kb);
+        assert_eq!(v4.available_dedicated_video_memory, expected_kb);
+        assert_eq!(v4.cur_available_dedicated_video_memory, expected_kb);
+
+        let mut ex = NvGpuMemoryInfoExV1 {
+            version: NV_GPU_MEMORY_INFO_EX_VER_1,
+            ..Default::default()
+        };
+        assert_eq!(fill_memory_info_ex(&mut ex, vram_bytes, vram_bytes), NVAPI_OK);
+        assert_eq!(ex.dedicated_video_memory, vram_bytes);
+        assert_eq!(ex.cur_available_dedicated_video_memory, vram_bytes);
     }
 
     #[test]

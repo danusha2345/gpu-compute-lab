@@ -4,6 +4,7 @@
  * without recompilation.
  */
 #include <windows.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <intrin.h>
 #include <stdint.h>
@@ -1772,6 +1773,20 @@ static int nlog_enabled(void) {
 static int g_after_glob = 0;
 #define ALOG(...) do { if (g_after_glob && nlog_enabled()) { fprintf(stderr, __VA_ARGS__); fflush(stderr); } } while (0)
 
+static void gcl_nvcuda_redir_log(const char *fmt, ...) {
+    const char *path = getenv("GCL6_REDIR_LOG_FILE");
+    if (!path || !path[0]) return;
+    FILE *fp = fopen(path, "a");
+    if (!fp) return;
+    fprintf(fp, "[nvcuda pid=%lu] ", (unsigned long)GetCurrentProcessId());
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(fp, fmt, ap);
+    va_end(ap);
+    fputc('\n', fp);
+    fclose(fp);
+}
+
 static uint32_t gcl_um_smem_cfg_for_bytes(uint32_t bytes) { return gcl_cuda_rs_qmd_smem_cfg_for_bytes(bytes); }
 
 static uint32_t gcl_pack_launch_regs(const gcl_rs_func_info *fi, uint32_t smem_bytes) {
@@ -3248,15 +3263,20 @@ DLLEXPORT CUresult cuInit(unsigned int Flags) {
             g_ndevs++;
         }
         /* Fallback: if no \\.\GclKmdf (gcl_kmdf.sys) device is present, discover live gcl_wddm.sys adapters via D3DKMTEscape */
-        if (g_ndevs == 0 && selected < 0) {
+        if (g_ndevs == 0) {
             GCL_WDDM_ADAPTER_DESC wddm_devs[GCL_MAX_DEVS];
             int nw = gcl_wddm_transport_enum(wddm_devs, GCL_MAX_DEVS);
             for (int wi = 0; wi < nw && g_ndevs < GCL_MAX_DEVS; wi++) {
                 const GCL_WDDM_ADAPTER_DESC *wd = &wddm_devs[wi];
+                if (selected >= 0 && wi != selected) {
+                    gcl_wddm_transport_close(wd->hAdapter);
+                    continue;
+                }
                 gcl_drv_dev *dc = &g_devs[g_ndevs];
                 memset(dc, 0, sizeof(*dc));
                 dc->h = gcl_wddm_make_synth_handle(wd->hAdapter);
                 dc->is_wddm = 1;
+                (void)drv_req(dc->h, GCL6_OP_INIT, 65536, 0, NULL, 0, NULL, NULL);
                 dc->wddm_adapter = wd->hAdapter;
                 dc->wddm_luid = wd->luid;
                 dc->hw_ready = wd->hw_ready;
@@ -3271,28 +3291,56 @@ DLLEXPORT CUresult cuInit(unsigned int Flags) {
                 dc->pci_id = ((uint32_t)wd->device_id << 16) | (uint32_t)wd->vendor_id;
                 gcl_rs_arch_profile ap = {0};
                 gcl_cuda_rs_arch_profile_for_boot0(dc->boot0, &ap);
-                dc->cc_major = ap.cc_major;
-                dc->cc_minor = ap.cc_minor;
-                dc->max_threads_per_sm = ap.max_threads_per_sm;
-                dc->max_smem_per_sm = ap.max_smem_per_sm;
-                dc->max_smem_optin = ap.max_smem_optin;
-                dc->max_blocks_per_sm = ap.max_blocks_per_sm;
+                dc->cc_major = (ap.cc_major > 0) ? ap.cc_major : 8;
+                dc->cc_minor = (ap.cc_major > 0) ? ap.cc_minor : 6;
+                dc->max_threads_per_sm = (ap.max_threads_per_sm > 0) ? ap.max_threads_per_sm : 1536;
+                dc->max_smem_per_sm = (ap.max_smem_per_sm > 0) ? ap.max_smem_per_sm : 102400;
+                dc->max_smem_optin = (ap.max_smem_optin > 0) ? ap.max_smem_optin : 101376;
+                dc->max_blocks_per_sm = (ap.max_blocks_per_sm > 0) ? ap.max_blocks_per_sm : 16;
                 int def_clk = 1700000, def_mclk = 9500000;
                 gcl_cuda_rs_format_gpu_name(
                     wd->vendor_id, wd->device_id,
                     (uint8_t *)dc->dev_name, sizeof(dc->dev_name),
                     &def_clk, &def_mclk);
-                dc->clk_khz = def_clk;
-                dc->mclk_khz = def_mclk;
-                if (wd->device_id == 0x2204U || wd->device_id == 0x2203U) {
+                dc->clk_khz = (def_clk > 0) ? def_clk : 1700000;
+                dc->mclk_khz = (def_mclk > 0) ? def_mclk : 9500000;
+                switch (wd->device_id) {
+                case 0x2204U: /* RTX 3090 */
+                case 0x2203U: /* RTX 3090 Ti */
                     dc->sm_count = 82;
                     dc->l2_bytes = 6291456;
                     dc->bus_width = 384;
-                } else {
+                    break;
+                case 0x2206U: /* RTX 3080 */
+                case 0x2216U: /* RTX 3080 LHR */
+                    dc->sm_count = 68;
+                    dc->l2_bytes = 5242880;
+                    dc->bus_width = 320;
+                    break;
+                case 0x2208U: /* RTX 3080 Ti */
+                    dc->sm_count = 80;
+                    dc->l2_bytes = 6291456;
+                    dc->bus_width = 384;
+                    break;
+                case 0x2684U: /* RTX 4090 */
+                    dc->sm_count = 128;
+                    dc->l2_bytes = 75497472;
+                    dc->bus_width = 384;
+                    break;
+                case 0x2B85U: /* RTX 5090 */
+                    dc->sm_count = 170;
+                    dc->l2_bytes = 100663296;
+                    dc->bus_width = 512;
+                    break;
+                default:
                     dc->sm_count = 68;
                     dc->l2_bytes = 4194304;
                     dc->bus_width = 256;
+                    break;
                 }
+                if (dc->sm_count < 16) dc->sm_count = 16;
+                if (dc->bus_width < 128) dc->bus_width = 128;
+                if (dc->l2_bytes < 2097152) dc->l2_bytes = 2097152;
                 if (!dc->dev_cs_init) {
                     InitializeCriticalSection(&dc->dev_cs);
                     dc->dev_cs_init = 1;
@@ -3301,19 +3349,31 @@ DLLEXPORT CUresult cuInit(unsigned int Flags) {
                     InitializeCriticalSection(&dc->um_cs);
                     dc->um_cs_init = 1;
                 }
-                NLOG("[nvcuda] wddm dev=%d '%s' boot0=0x%08x pci=%04x:%04x bdf=%u:%u.%u luid=0x%016llx cc=%d.%d vram=%lluMiB\n",
+                NLOG("[nvcuda] wddm dev=%d '%s' boot0=0x%08x pci=%04x:%04x bdf=%u:%u.%u luid=0x%016llx cc=%d.%d sm=%d bus=%d l2=%dKiB vram=%lluMiB\n",
                      g_ndevs, dc->dev_name, dc->boot0, wd->vendor_id, wd->device_id,
                      wd->pci_bus, wd->pci_dev, wd->pci_func,
                      (unsigned long long)dc->wddm_luid,
                      dc->cc_major, dc->cc_minor,
+                     dc->sm_count, dc->bus_width, dc->l2_bytes / 1024,
                      (unsigned long long)(dc->vram_bytes >> 20));
+                gcl_nvcuda_redir_log(
+                    "cuInit wddm dev=%d '%s' pci=%04x:%04x bdf=%04x:%02x:%02x.%u luid=0x%016llx cc=%d.%d sm=%d bus=%d l2=%d clk=%d mclk=%d vram=%lluMiB",
+                    g_ndevs, dc->dev_name, wd->vendor_id, wd->device_id,
+                    wd->pci_domain, wd->pci_bus, wd->pci_dev, wd->pci_func,
+                    (unsigned long long)dc->wddm_luid,
+                    dc->cc_major, dc->cc_minor,
+                    dc->sm_count, dc->bus_width, dc->l2_bytes,
+                    dc->clk_khz, dc->mclk_khz,
+                    (unsigned long long)(dc->vram_bytes >> 20));
                 g_ndevs++;
             }
         }
         g_inited = g_ndevs > 0;
     }
     LeaveCriticalSection(&g_cs);
-    return g_ndevs > 0 ? CUDA_SUCCESS : CUDA_ERROR_NO_DEVICE;
+    CUresult cu_rc = g_ndevs > 0 ? CUDA_SUCCESS : CUDA_ERROR_NO_DEVICE;
+    gcl_nvcuda_redir_log("cuInit(flags=0x%x) -> rc=%d ndevs=%d", Flags, (int)cu_rc, g_ndevs);
+    return cu_rc;
 }
 
 DLLEXPORT CUresult cuDriverGetVersion(int *driverVersion) {
@@ -3326,10 +3386,14 @@ DLLEXPORT CUresult cuDeviceGetCount(int *count) {
     if (!count) return CUDA_ERROR_INVALID_VALUE;
     if (!g_inited) {
         CUresult rc = cuInit(0);
-        if (rc != CUDA_SUCCESS) return rc;
+        if (rc != CUDA_SUCCESS) {
+            gcl_nvcuda_redir_log("cuDeviceGetCount -> rc=%d", (int)rc);
+            return rc;
+        }
     }
     *count = g_ndevs;
     NLOG("[nvcuda] cuDeviceGetCount -> %d\n", *count);
+    gcl_nvcuda_redir_log("cuDeviceGetCount -> rc=0 count=%d", *count);
     return CUDA_SUCCESS;
 }
 
@@ -3365,6 +3429,7 @@ DLLEXPORT CUresult cuDeviceComputeCapability(int *major, int *minor, CUdevice de
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuDeviceGetAttribute(int *pi, int attrib, CUdevice dev) {
+    static volatile LONG g_attr_redir_cnt = 0;
     if (!pi || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
     ALOG("[after] cuDeviceGetAttribute(dev=%d, attr=%d)\n", dev, attrib);
     const gcl_drv_dev *d = &g_devs[dev];
@@ -3374,6 +3439,12 @@ DLLEXPORT CUresult cuDeviceGetAttribute(int *pi, int attrib, CUdevice dev) {
         d->cc_major, d->cc_minor, (uint32_t)d->bdf
     };
     *pi = gcl_cuda_rs_device_get_attribute(&info, attrib);
+    if (attrib == 50 /* CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID */) {
+        *pi = (int)((d->bdf >> 16) & 0xFFFFU);
+    }
+    if (InterlockedIncrement(&g_attr_redir_cnt) <= 20) {
+        gcl_nvcuda_redir_log("cuDeviceGetAttribute(dev=%d, attr=%d) -> %d", dev, attrib, *pi);
+    }
     ALOG("[after] attr(%d) -> %d\n", attrib, *pi);
     return CUDA_SUCCESS;
 }
@@ -3655,7 +3726,7 @@ static int mlog_on(void) {
 static void ensure_um_doorbell(int dev) {
     if (dev < 0 || dev >= g_ndevs) return;
     gcl_drv_dev *dc = &g_devs[dev];
-    if (dc->um_ready || !dc->hw_ready || getenv("GCL6_NO_UM_DOORBELL")) return;
+    if (dc->is_wddm || dc->um_ready || !dc->hw_ready || getenv("GCL6_NO_UM_DOORBELL")) return;
     static volatile LONG g_um_tries[GCL_MAX_DEVS] = {0};
     if (InterlockedCompareExchange(&g_um_tries[dev], 0, 0) >= 3) return;
     int use_dev_cs = dc->dev_cs_init;
@@ -7925,6 +7996,7 @@ DLLEXPORT CUresult cuDeviceCanAccessPeer(int *canAccessPeer, CUdevice dev, CUdev
         }
     }
     *canAccessPeer = can;
+    gcl_nvcuda_redir_log("cuDeviceCanAccessPeer(dev=%d, peer=%d) -> rc=0 can=%d", dev, peerDev, can);
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuCtxEnablePeerAccess(CUcontext peerCtx, unsigned int Flags) {

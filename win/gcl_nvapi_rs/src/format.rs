@@ -7,9 +7,11 @@ use crate::types::{
     NVAPI_NO_IMPLEMENTATION, NVAPI_NVIDIA_DEVICE_NOT_FOUND, NVAPI_OK, NVAPI_SHORT_STRING_MAX,
     NVAPI_THERMAL_CONTROLLER_GPU_INTERNAL, NVAPI_THERMAL_TARGET_ALL, NVAPI_THERMAL_TARGET_GPU,
     NV_DISPLAY_DRIVER_MEMORY_INFO_VER_1, NV_DISPLAY_DRIVER_MEMORY_INFO_VER_2,
-    NV_DISPLAY_DRIVER_MEMORY_INFO_VER_3, NV_GPU_DYNAMIC_PSTATES_INFO_EX_VER,
+    NV_DISPLAY_DRIVER_MEMORY_INFO_VER_3, NV_DISPLAY_DRIVER_MEMORY_INFO_VER_4,
+    NV_GPU_DYNAMIC_PSTATES_INFO_EX_VER,
     NV_GPU_MEMORY_INFO_EX_VER_1, NV_GPU_THERMAL_SETTINGS_VER_1, NV_GPU_THERMAL_SETTINGS_VER_2,
     NvDisplayDriverMemoryInfoV1, NvDisplayDriverMemoryInfoV2, NvDisplayDriverMemoryInfoV3,
+    NvDisplayDriverMemoryInfoV4,
     NvGpuDynamicPstatesInfoEx, NvGpuMemoryInfoExV1, NvGpuThermalSettingsV1,
     NvGpuThermalSettingsV2,
 };
@@ -45,7 +47,7 @@ pub const fn error_message(status: i32) -> &'static [u8] {
 }
 
 #[inline]
-const fn bytes_to_kb_u32(bytes: u64) -> u32 {
+pub const fn bytes_to_kb_u32(bytes: u64) -> u32 {
     let kb = bytes / 1024;
     if kb > u32::MAX as u64 {
         u32::MAX
@@ -108,6 +110,22 @@ pub unsafe fn fill_memory_info_raw(raw_ptr: *mut u8, total_bytes: u64, free_byte
                 dedicated_video_memory_eviction_count: 0,
             };
             unsafe { core::ptr::write_unaligned(raw_ptr as *mut NvDisplayDriverMemoryInfoV3, v3) };
+            NVAPI_OK
+        }
+        NV_DISPLAY_DRIVER_MEMORY_INFO_VER_4 => {
+            let v4 = NvDisplayDriverMemoryInfoV4 {
+                version,
+                dedicated_video_memory: total_kb,
+                available_dedicated_video_memory: total_kb,
+                system_video_memory: 0,
+                shared_system_memory: 0,
+                cur_available_dedicated_video_memory: avail_kb,
+                dedicated_video_memory_evictions_size: 0,
+                dedicated_video_memory_eviction_count: 0,
+                dedicated_video_memory_promotions_size: 0,
+                dedicated_video_memory_promotion_count: 0,
+            };
+            unsafe { core::ptr::write_unaligned(raw_ptr as *mut NvDisplayDriverMemoryInfoV4, v4) };
             NVAPI_OK
         }
         _ => NVAPI_INCOMPATIBLE_STRUCT_VERSION,

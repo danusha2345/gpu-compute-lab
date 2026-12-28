@@ -70,12 +70,29 @@ pub struct NvDisplayDriverMemoryInfoV3 {
     pub dedicated_video_memory_eviction_count: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NvDisplayDriverMemoryInfoV4 {
+    pub version: u32,
+    pub dedicated_video_memory: u32,
+    pub available_dedicated_video_memory: u32,
+    pub system_video_memory: u32,
+    pub shared_system_memory: u32,
+    pub cur_available_dedicated_video_memory: u32,
+    pub dedicated_video_memory_evictions_size: u32,
+    pub dedicated_video_memory_eviction_count: u32,
+    pub dedicated_video_memory_promotions_size: u32,
+    pub dedicated_video_memory_promotion_count: u32,
+}
+
 pub const NV_DISPLAY_DRIVER_MEMORY_INFO_VER_1: u32 =
     make_nvapi_version(core::mem::size_of::<NvDisplayDriverMemoryInfoV1>(), 1);
 pub const NV_DISPLAY_DRIVER_MEMORY_INFO_VER_2: u32 =
     make_nvapi_version(core::mem::size_of::<NvDisplayDriverMemoryInfoV2>(), 2);
 pub const NV_DISPLAY_DRIVER_MEMORY_INFO_VER_3: u32 =
     make_nvapi_version(core::mem::size_of::<NvDisplayDriverMemoryInfoV3>(), 3);
+pub const NV_DISPLAY_DRIVER_MEMORY_INFO_VER_4: u32 =
+    make_nvapi_version(core::mem::size_of::<NvDisplayDriverMemoryInfoV4>(), 4);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

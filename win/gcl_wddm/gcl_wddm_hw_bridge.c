@@ -27,6 +27,7 @@ typedef struct _GCL_WDDM_HW_INIT_INFO {
     ULONG                      Bar0MappedLen;
     PHYSICAL_ADDRESS           Bar1Phys;
     SIZE_T                     Bar1Len;
+    PHYSICAL_ADDRESS           Bar3Phys;
     USHORT                     VendorId;
     USHORT                     DeviceId;
     ULONG                      Boot0;
@@ -78,8 +79,10 @@ typedef struct _GCL_WDDM_VMM_PHYS {
     ULONG     Pages;
 } GCL_WDDM_VMM_PHYS;
 
+static volatile LONG g_GclWddmNextVaOrdinal = 0;
+
 typedef struct _GCL_WDDM_HW_STATE {
-    FAST_MUTEX                 Lock;
+    KMUTEX                     Lock;
     DXGKRNL_INTERFACE          DxgkInterface;
     PUCHAR                     Bar1Va;
     SIZE_T                     Bar1MappedLen;
@@ -251,7 +254,7 @@ GclWddmHwEnsureState(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    ExInitializeFastMutex(&state->Lock);
+    KeInitializeMutex(&state->Lock, 0u);
     state->DxgkInterface     = InitInfo->DxgkInterface;
     state->FallbackVramBytes = InitInfo->VramBytes;
 
@@ -283,12 +286,13 @@ GclWddmHwEnsureState(
     state->Hw.Bar0Pa  = (ULONGLONG)InitInfo->Bar0Phys.QuadPart;
     state->Hw.Bar1Pa  = (ULONGLONG)InitInfo->Bar1Phys.QuadPart;
     state->Hw.Bar1Len = InitInfo->Bar1Len;
+    state->Hw.Bar3Pa  = (ULONGLONG)InitInfo->Bar3Phys.QuadPart;
     state->Hw.Boot0   = InitInfo->Boot0;
     state->Hw.BoardId = ((UINT32)InitInfo->DeviceId << 16) | (UINT32)InitInfo->VendorId;
     state->Hw.PciBdf  = ((InitInfo->PciBus & 0xFFu) << 8) |
                         ((InitInfo->PciDev & 0x1Fu) << 3) |
                         (InitInfo->PciFunc & 0x07u);
-    state->Hw.VaOrdinal = 0u;
+    state->Hw.VaOrdinal = ((ULONG)InterlockedIncrement(&g_GclWddmNextVaOrdinal) - 1u) % GCL_VA_PARTITIONS;
 
     /* Wire PCI config space access through DXGKRNL callbacks (no WDF/IRP needed) */
     state->Hw.BusIf.Size       = sizeof(BUS_INTERFACE_STANDARD);
@@ -413,12 +417,26 @@ GclWddmHwHandleReq(
         break;
 
     case GCL6_OP_HW_INFO:
-        rep[2] = State->Hw.Bar0Pa;
-        rep[3] = (ULONGLONG)State->Hw.Bar0Len;
-        rep[4] = (ULONGLONG)State->Hw.Boot0;
-        rep[5] = State->Hw.Bar1Pa;
-        rep[6] = (ULONGLONG)State->Hw.Bar1Len;
-        rep[7] = (ULONGLONG)State->Hw.PciBdf;
+        if (hdr[2] == 1ULL) {
+            rep[2] = State->Hw.Bar1MappedBasePa;
+            rep[3] = State->Hw.Bar1MappedBytes;
+            rep[4] = State->Hw.Bar1RootPa;
+            rep[5] = State->Hw.Bar1WindowActive ? 1ULL : 0ULL;
+            rep[6] = State->Hw.Bar1Diag;
+            rep[7] = State->Hw.VramFreeBase;
+        } else if (hdr[2] == 2ULL) {
+            BOOLEAN ok = GclBar1SlideWindow(&State->Hw, hdr[3], hdr[4]);
+            rep[2] = State->Hw.Bar1MappedBasePa;
+            rep[3] = State->Hw.Bar1MappedBytes;
+            rep[5] = ok ? 1ULL : 0ULL;
+        } else {
+            rep[2] = State->Hw.Bar0Pa;
+            rep[3] = (ULONGLONG)State->Hw.Bar0Len;
+            rep[4] = (ULONGLONG)State->Hw.Boot0;
+            rep[5] = State->Hw.Bar1Pa;
+            rep[6] = (ULONGLONG)State->Hw.Bar1Len;
+            rep[7] = (ULONGLONG)State->Hw.PciBdf;
+        }
         break;
 
     case GCL6_OP_READ_BOOT0: {
@@ -1304,7 +1322,7 @@ GclWddmHwBridgeDispatch(
         return status;
     }
 
-    ExAcquireFastMutex(&state->Lock);
+    KeWaitForSingleObject(&state->Lock, Executive, KernelMode, FALSE, NULL);
 
     switch (IoctlCode) {
     case IOCTL_GCL6_REQ: {
@@ -1366,6 +1384,6 @@ GclWddmHwBridgeDispatch(
         break;
     }
 
-    ExReleaseFastMutex(&state->Lock);
+    KeReleaseMutex(&state->Lock, FALSE);
     return status;
 }

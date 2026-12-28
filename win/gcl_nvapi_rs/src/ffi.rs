@@ -4,8 +4,8 @@ use core::ffi::c_void;
 
 use crate::dispatch::dispatch_from_table;
 use crate::format::{
-    error_message, fill_dynamic_pstates_info_ex, fill_memory_info_ex, fill_memory_info_raw,
-    fill_thermal_settings_raw, write_short_string,
+    bytes_to_kb_u32, error_message, fill_dynamic_pstates_info_ex, fill_memory_info_ex,
+    fill_memory_info_raw, fill_thermal_settings_raw, write_short_string,
 };
 use crate::gpu_info::{
     compute_core_count, decode_display_handle, decode_physical_handle, default_vbios_for_arch,
@@ -179,6 +179,11 @@ pub unsafe extern "C" fn gcl_nvapi_pack_pci_ids(
 #[unsafe(no_mangle)]
 pub extern "C" fn gcl_nvapi_compute_core_count(cc_major: u32, cc_minor: u32, sm_count: u32) -> u32 {
     compute_core_count(cc_major, cc_minor, sm_count)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_nvapi_bytes_to_kb_u32(bytes: u64) -> u32 {
+    bytes_to_kb_u32(bytes)
 }
 
 #[unsafe(no_mangle)]

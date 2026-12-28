@@ -53,6 +53,7 @@ typedef struct _GCL_WDDM_ADAPTER {
     ULONG                        Boot0;
     PHYSICAL_ADDRESS             Bar1Phys;
     SIZE_T                       Bar1Len;
+    PHYSICAL_ADDRESS             Bar3Phys;
     ULONGLONG                    VramBytes;
     ULONGLONG                    Bar1Bytes;
     ULONGLONG                    SynthesizedLuid;
@@ -84,6 +85,7 @@ typedef struct _GCL_WDDM_HW_INIT_INFO {
     ULONG                      Bar0MappedLen;
     PHYSICAL_ADDRESS           Bar1Phys;
     SIZE_T                     Bar1Len;
+    PHYSICAL_ADDRESS           Bar3Phys;
     USHORT                     VendorId;
     USHORT                     DeviceId;
     ULONG                      Boot0;
@@ -361,6 +363,14 @@ GclWddmQueryPciResources(
                         Adapter->Bar1Phys = phys;
                         Adapter->Bar1Len = (SIZE_T)len;
                         if (len >= GCL_RS_WDDM_PAGE_64K) {
+                            Adapter->Bar1Bytes = len;
+                        }
+                    } else if (memIdx == 2u) {
+                        Adapter->Bar3Phys = phys;
+                        if ((ULONGLONG)Adapter->Bar1Len < GCL_BAR1_MIN_VRAM_BYTES &&
+                            len > (ULONGLONG)Adapter->Bar1Len) {
+                            Adapter->Bar1Phys = phys;
+                            Adapter->Bar1Len = (SIZE_T)len;
                             Adapter->Bar1Bytes = len;
                         }
                     } else if ((ULONGLONG)Adapter->Bar1Len < GCL_BAR1_MIN_VRAM_BYTES &&
@@ -2273,6 +2283,7 @@ GclWddmDispatchComputeIoctl(
         initInfo.Bar0MappedLen    = Adapter->Bar0MappedLen;
         initInfo.Bar1Phys         = Adapter->Bar1Phys;
         initInfo.Bar1Len          = Adapter->Bar1Len;
+        initInfo.Bar3Phys         = Adapter->Bar3Phys;
         initInfo.VendorId         = Adapter->VendorId;
         initInfo.DeviceId         = Adapter->DeviceId;
         initInfo.Boot0            = Adapter->Boot0;

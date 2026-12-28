@@ -21,10 +21,15 @@
 /* WDDM / D3DKMT + GCL6 Escape definitions for live gcl_wddm.sys discovery & LUID sync */
 #define GCL_WDDM_ESC_MAGIC                0x364C4347u /* 'GCL6' */
 #define GCL_WDDM_ESC_QUERY_INFO           1u
+#define GCL_WDDM_ESC_PCI_IDENTITY         7u
 #define GCL_WDDM_ESC_QUERY_INFO_FULL      80u
+#define GCL_WDDM_ESC_PCI_IDENTITY_FULL    96u
 #define GCL_WDDM_MAX_ENUM_ADAPTERS        16u
 #define D3DKMT_ESCAPE_DRIVERPRIVATE       0u
 #define KMTQAITYPE_ADAPTERADDRESS         6u
+
+#define NV_GPU_BUS_TYPE_PCI_EXPRESS       3u
+#define NV_GPU_TYPE_DISCRETE              2u
 
 typedef UINT D3DKMT_HANDLE;
 
@@ -105,8 +110,27 @@ typedef struct _GCL_WDDM_ESC_ADAPTER_INFO {
     uint64_t bar1_len;
 } GCL_WDDM_ESC_ADAPTER_INFO;
 
+typedef struct _GCL_WDDM_ESC_PCI_IDENTITY_REP {
+    uint32_t pci_domain;
+    uint32_t pci_bus;
+    uint32_t pci_dev;
+    uint32_t pci_func;
+    uint16_t vendor_id;
+    uint16_t device_id;
+    uint32_t subsys_id;
+    uint32_t boot0;
+    uint32_t reserved;
+    uint64_t adapter_luid;
+    uint64_t vram_bytes;
+    uint64_t bar0_phys;
+    uint64_t bar0_len;
+    uint64_t bar1_phys;
+    uint64_t bar1_len;
+} GCL_WDDM_ESC_PCI_IDENTITY_REP;
+
 typedef char gcl_nvapi_assert_hdr_sz[(sizeof(GCL_WDDM_ESC_HEADER) == 16u) ? 1 : -1];
 typedef char gcl_nvapi_assert_info_sz[(sizeof(GCL_WDDM_ESC_ADAPTER_INFO) == 64u) ? 1 : -1];
+typedef char gcl_nvapi_assert_pciid_sz[(sizeof(GCL_WDDM_ESC_PCI_IDENTITY_REP) == 80u) ? 1 : -1];
 
 typedef int NvAPI_Status;
 typedef unsigned int NvU32;
@@ -129,6 +153,7 @@ extern int32_t gcl_nvapi_decode_disp_handle(size_t handle, uint32_t count, uint3
 extern int32_t gcl_nvapi_parse_pci_bus_id(const uint8_t *s, size_t len, uint32_t *out_domain, uint32_t *out_bus, uint32_t *out_slot);
 extern int32_t gcl_nvapi_pack_pci_ids(uint32_t raw_dev_id, uint32_t raw_subsys_id, uint32_t raw_rev_id, uint32_t *out_dev, uint32_t *out_subsys, uint32_t *out_rev, uint32_t *out_ext);
 extern uint32_t gcl_nvapi_compute_core_count(uint32_t cc_major, uint32_t cc_minor, uint32_t sm_count);
+extern uint32_t gcl_nvapi_bytes_to_kb_u32(uint64_t bytes);
 extern int32_t gcl_nvapi_fill_memory_info(uint8_t *raw_ptr, uint64_t total_bytes, uint64_t free_bytes);
 extern int32_t gcl_nvapi_fill_memory_info_ex(uint8_t *raw_ptr, uint64_t total_bytes, uint64_t free_bytes);
 extern int32_t gcl_nvapi_fill_thermal_settings(uint8_t *raw_ptr, uint32_t sensor_index, int32_t temp_c);
@@ -341,12 +366,53 @@ static ULONG wddm_enumerate_adapters(
     return 0u;
 }
 
+static int wddm_query_pci_identity(
+    PFN_D3DKMTEscape pEscape,
+    D3DKMT_HANDLE hAdapter,
+    GCL_WDDM_ESC_PCI_IDENTITY_REP *out_pci)
+{
+    uint8_t buf[GCL_WDDM_ESC_PCI_IDENTITY_FULL];
+    GCL_WDDM_ESC_HEADER hdr;
+    GCL_WDDM_ESC_PCI_IDENTITY_REP pci;
+    GCL_D3DKMT_ESCAPE esc;
+
+    if (!pEscape || hAdapter == 0u || !out_pci) return 0;
+
+    memset(buf, 0, sizeof(buf));
+    hdr.magic = GCL_WDDM_ESC_MAGIC;
+    hdr.opcode = GCL_WDDM_ESC_PCI_IDENTITY;
+    hdr.arg0 = 0u;
+    hdr.status = 0xFFFFFFFFu;
+    memcpy(buf, &hdr, sizeof(hdr));
+
+    memset(&esc, 0, sizeof(esc));
+    esc.hAdapter = hAdapter;
+    esc.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
+    esc.pPrivateDriverData = buf;
+    esc.PrivateDriverDataSize = (UINT)sizeof(buf);
+
+    if (pEscape(&esc) != 0) return 0;
+
+    memcpy(&hdr, buf, sizeof(hdr));
+    memcpy(&pci, buf + sizeof(hdr), sizeof(pci));
+    if (hdr.magic != GCL_WDDM_ESC_MAGIC ||
+        hdr.status != 0u ||
+        pci.vendor_id == 0u || pci.vendor_id == 0xFFFFu ||
+        pci.device_id == 0u || pci.device_id == 0xFFFFu) {
+        return 0;
+    }
+
+    *out_pci = pci;
+    return 1;
+}
+
 static void sync_wddm_luids_for_discovered_devs(void) {
     if (g_dev_count == 0u) return;
     HMODULE gdi32 = LoadLibraryA("gdi32.dll");
     if (!gdi32) return;
 
     PFN_D3DKMTCloseAdapter pClose = (PFN_D3DKMTCloseAdapter)(FARPROC)GetProcAddress(gdi32, "D3DKMTCloseAdapter");
+    PFN_D3DKMTEscape pEscape = (PFN_D3DKMTEscape)(FARPROC)GetProcAddress(gdi32, "D3DKMTEscape");
     PFN_D3DKMTQueryAdapterInfo pQuery = (PFN_D3DKMTQueryAdapterInfo)(FARPROC)GetProcAddress(gdi32, "D3DKMTQueryAdapterInfo");
 
     GCL_D3DKMT_ADAPTERINFO *list = NULL;
@@ -355,11 +421,30 @@ static void sync_wddm_luids_for_discovered_devs(void) {
     for (ULONG i = 0; i < count; ++i) {
         if (list[i].hAdapter != 0u) {
             uint32_t bus = 0u, slot = 0u;
-            if (wddm_query_adapter_pci_addr(pQuery, list[i].hAdapter, &bus, &slot)) {
+            GCL_WDDM_ESC_PCI_IDENTITY_REP pci;
+            int has_pci = wddm_query_pci_identity(pEscape, list[i].hAdapter, &pci);
+            int has_addr = wddm_query_adapter_pci_addr(pQuery, list[i].hAdapter, &bus, &slot);
+            if (!has_addr && has_pci) {
+                bus = pci.pci_bus;
+                slot = pci.pci_dev;
+                has_addr = 1;
+            }
+            if (has_addr) {
                 uint64_t luid64 = luid_to_u64(list[i].AdapterLuid);
+                if (luid64 == 0ULL && has_pci) luid64 = pci.adapter_luid;
                 for (uint32_t j = 0; j < g_dev_count; ++j) {
                     if (g_devs[j].bus == bus && g_devs[j].slot == slot) {
                         g_devs[j].luid = luid64;
+                        if (has_pci) {
+                            if (pci.subsys_id != 0u &&
+                                (g_devs[j].pci_subsys_id == 0u || g_devs[j].pci_subsys_id == 0x10DEu)) {
+                                g_devs[j].pci_subsys_id = pci.subsys_id;
+                            }
+                            if (pci.boot0 != 0u) {
+                                g_devs[j].boot0 = pci.boot0;
+                                g_devs[j].pci_rev_id = pci.boot0 & 0xFFu;
+                            }
+                        }
                     }
                 }
             }
@@ -425,28 +510,41 @@ static uint32_t probe_wddm_gcl6_adapters(void) {
                     gcl_nvapi_dev *d = &g_devs[found];
                     char raw_name[NVAPI_SHORT_STRING_MAX];
                     uint32_t bus = 0u, slot = 0u;
+                    GCL_WDDM_ESC_PCI_IDENTITY_REP pci;
+                    int has_pci = wddm_query_pci_identity(pEscape, hAdapter, &pci);
 
                     memset(d, 0, sizeof(*d));
                     wddm_fill_gpu_profile(info.device_id, raw_name, sizeof(raw_name),
                                           &d->cc_major, &d->cc_minor, &d->sm_count);
                     gcl_nvapi_format_short_string((uint8_t *)d->name, (const uint8_t *)raw_name, strlen(raw_name));
 
-                    d->domain = 0u;
+                    d->domain = has_pci ? pci.pci_domain : 0u;
                     if (wddm_query_adapter_pci_addr(pQuery, hAdapter, &bus, &slot)) {
                         d->bus = bus;
                         d->slot = slot;
+                    } else if (has_pci) {
+                        d->bus = pci.pci_bus;
+                        d->slot = pci.pci_dev;
                     } else {
                         d->bus = found + 1u;
                         d->slot = 0u;
                     }
                     d->pci_dev_id = ((uint32_t)info.device_id << 16) | (uint32_t)info.vendor_id;
-                    d->pci_subsys_id = ((uint32_t)info.device_id << 16) | (uint32_t)info.vendor_id;
-                    d->pci_rev_id = (info.boot0 != 0u) ? (info.boot0 & 0xFFu) : 0xA1u;
-                    d->boot0 = info.boot0;
-                    d->luid = (info.luid != 0ULL) ? info.luid : luid_to_u64(list[i].AdapterLuid);
+                    if (has_pci && pci.subsys_id != 0u) {
+                        d->pci_subsys_id = pci.subsys_id;
+                    } else {
+                        d->pci_subsys_id = ((uint32_t)info.device_id << 16) | (uint32_t)info.vendor_id;
+                    }
+                    d->boot0 = (has_pci && pci.boot0 != 0u) ? pci.boot0 : info.boot0;
+                    d->pci_rev_id = (d->boot0 != 0u) ? (d->boot0 & 0xFFu) : 0xA1u;
+                    d->luid = (info.luid != 0ULL)
+                        ? info.luid
+                        : ((has_pci && pci.adapter_luid != 0ULL) ? pci.adapter_luid : luid_to_u64(list[i].AdapterLuid));
                     d->total_mem_bytes = (info.vram_bytes > 0ULL)
                         ? info.vram_bytes
-                        : (8ULL * 1024ULL * 1024ULL * 1024ULL);
+                        : ((has_pci && pci.vram_bytes > 0ULL)
+                            ? pci.vram_bytes
+                            : (8ULL * 1024ULL * 1024ULL * 1024ULL));
                     d->free_mem_bytes = (d->total_mem_bytes * 9ULL) / 10ULL;
                     d->temp_c = 42;
                     d->gpu_util = 0u;
@@ -597,7 +695,7 @@ static void query_live_telemetry(uint32_t idx, int32_t *out_temp, uint32_t *out_
     }
 }
 
-/* ==================== NVAPI Endpoints (order matches NvApiEndpoint 0..18) ==================== */
+/* ==================== NVAPI Endpoints (order matches NvApiEndpoint 0..20) ==================== */
 
 static NvAPI_Status __cdecl nvapi_Initialize(void) {
     ensure_probed();
@@ -808,7 +906,84 @@ static NvAPI_Status __cdecl nvapi_GPU_GetVbiosVersionString(
     return gcl_nvapi_default_vbios(g_devs[idx].cc_major, g_devs[idx].cc_minor, (uint8_t *)szBiosRevision);
 }
 
-static const void *const g_dispatch_table[19] = {
+static NvAPI_Status __cdecl nvapi_GPU_GetPhysicalFrameBufferSize(
+    NvPhysicalGpuHandle hPhysicalGpu,
+    NvU32 *pSize)
+{
+    if (!pSize) return NVAPI_INVALID_ARGUMENT;
+    ensure_probed();
+    uint32_t idx = 0;
+    if (gcl_nvapi_decode_phys_handle((size_t)hPhysicalGpu, g_dev_count, &idx) != NVAPI_OK) {
+        return NVAPI_INVALID_HANDLE;
+    }
+    uint64_t total_b = 0, free_b = 0;
+    query_live_memory(idx, &total_b, &free_b);
+    *pSize = gcl_nvapi_bytes_to_kb_u32(total_b);
+    return NVAPI_OK;
+}
+
+static NvAPI_Status __cdecl nvapi_GPU_GetVirtualFrameBufferSize(
+    NvPhysicalGpuHandle hPhysicalGpu,
+    NvU32 *pSize)
+{
+    if (!pSize) return NVAPI_INVALID_ARGUMENT;
+    ensure_probed();
+    uint32_t idx = 0;
+    if (gcl_nvapi_decode_phys_handle((size_t)hPhysicalGpu, g_dev_count, &idx) != NVAPI_OK) {
+        return NVAPI_INVALID_HANDLE;
+    }
+    uint64_t total_b = 0, free_b = 0;
+    query_live_memory(idx, &total_b, &free_b);
+    *pSize = gcl_nvapi_bytes_to_kb_u32(total_b);
+    return NVAPI_OK;
+}
+
+static NvAPI_Status __cdecl nvapi_GPU_GetAdapterIdFromPhysicalGpu(
+    NvPhysicalGpuHandle hGpu,
+    void *pOSAdapterId)
+{
+    if (!pOSAdapterId) return NVAPI_INVALID_ARGUMENT;
+    ensure_probed();
+    uint32_t idx = 0;
+    if (gcl_nvapi_decode_phys_handle((size_t)hGpu, g_dev_count, &idx) != NVAPI_OK) {
+        return NVAPI_INVALID_HANDLE;
+    }
+    LUID luid;
+    luid.LowPart = (DWORD)(g_devs[idx].luid & 0xFFFFFFFFULL);
+    luid.HighPart = (LONG)((g_devs[idx].luid >> 32) & 0xFFFFFFFFULL);
+    memcpy(pOSAdapterId, &luid, sizeof(luid));
+    return NVAPI_OK;
+}
+
+static NvAPI_Status __cdecl nvapi_GPU_GetBusType(
+    NvPhysicalGpuHandle hPhysicalGpu,
+    NvU32 *pBusType)
+{
+    if (!pBusType) return NVAPI_INVALID_ARGUMENT;
+    ensure_probed();
+    uint32_t idx = 0;
+    if (gcl_nvapi_decode_phys_handle((size_t)hPhysicalGpu, g_dev_count, &idx) != NVAPI_OK) {
+        return NVAPI_INVALID_HANDLE;
+    }
+    *pBusType = NV_GPU_BUS_TYPE_PCI_EXPRESS;
+    return NVAPI_OK;
+}
+
+static NvAPI_Status __cdecl nvapi_GPU_GetGPUType(
+    NvPhysicalGpuHandle hPhysicalGpu,
+    NvU32 *pGpuType)
+{
+    if (!pGpuType) return NVAPI_INVALID_ARGUMENT;
+    ensure_probed();
+    uint32_t idx = 0;
+    if (gcl_nvapi_decode_phys_handle((size_t)hPhysicalGpu, g_dev_count, &idx) != NVAPI_OK) {
+        return NVAPI_INVALID_HANDLE;
+    }
+    *pGpuType = NV_GPU_TYPE_DISCRETE;
+    return NVAPI_OK;
+}
+
+static const void *const g_dispatch_table[24] = {
     (const void *)&nvapi_Initialize,
     (const void *)&nvapi_Unload,
     (const void *)&nvapi_GetErrorMessage,
@@ -828,6 +1003,11 @@ static const void *const g_dispatch_table[19] = {
     (const void *)&nvapi_GPU_GetThermalSettings,
     (const void *)&nvapi_GPU_GetDynamicPstatesInfoEx,
     (const void *)&nvapi_GPU_GetVbiosVersionString,
+    (const void *)&nvapi_GPU_GetPhysicalFrameBufferSize,
+    (const void *)&nvapi_GPU_GetVirtualFrameBufferSize,
+    (const void *)&nvapi_GPU_GetAdapterIdFromPhysicalGpu,
+    (const void *)&nvapi_GPU_GetBusType,
+    (const void *)&nvapi_GPU_GetGPUType,
 };
 
 __declspec(dllexport) void * __cdecl nvapi_QueryInterface(unsigned int id) {

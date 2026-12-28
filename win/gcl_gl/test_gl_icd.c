@@ -604,6 +604,140 @@ int main(void) {
     pglDelTexs(1, &r_tex);
     printf("GL_FBO_RASTER_READPIXELS_PASS\n");
 
+    /* 6f. Wave 33B: Verify DaVinci Resolve Qt/OpenGL 1.2-4.5 UI entry points via DrvGetProcAddress */
+    {
+        static const char *const resolve_ui_procs[] = {
+            "glCopyTexSubImage3D",
+            "glDrawRangeElements",
+            "glTexImage3D",
+            "glTexSubImage3D",
+            "glActiveTexture",
+            "glCompressedTexImage2D",
+            "glBlendColor",
+            "glBlendEquation",
+            "glBlendFuncSeparate",
+            "glBeginQuery",
+            "glDeleteQueries",
+            "glEndQuery",
+            "glGenQueries",
+            "glGetQueryObjectiv",
+            "glGetQueryObjectuiv",
+            "glIsQuery",
+            "glMapBuffer",
+            "glUnmapBuffer",
+            "glBlendEquationSeparate",
+            "glDisableVertexAttribArray",
+            "glDrawBuffers",
+            "glEnableVertexAttribArray",
+            "glGetAttribLocation",
+            "glGetUniformLocation",
+            "glUniform1i",
+            "glUniform4f",
+            "glUniformMatrix4fv",
+            "glVertexAttribPointer",
+            "glBindBufferRange",
+            "glGenerateMipmap",
+            "glGetIntegeri_v",
+            "glMapBufferRange",
+            "glDrawArraysInstanced",
+            "glDrawElementsInstanced",
+            "glClientWaitSync",
+            "glDeleteSync",
+            "glFenceSync",
+            "glGetInteger64v",
+            "glGetSynciv",
+            "glIsSync",
+            "glWaitSync",
+            "glBindSampler",
+            "glGenSamplers",
+            "glVertexAttribDivisor",
+            "glGenTransformFeedbacks",
+            "glGenProgramPipelines",
+            "glGetShaderPrecisionFormat",
+            "glBindImageTexture",
+            "glDebugMessageCallback",
+            "glBindTextures",
+            "glCheckNamedFramebufferStatus",
+            "glCreateVertexArrays",
+            "glGetGraphicsResetStatus",
+            "glMapNamedBufferRange",
+            "glUnmapNamedBuffer",
+            "glNamedBufferData",
+            "glTextureStorage2D",
+            "glTextureSubImage2D",
+            "glVertexArrayVertexBuffer",
+        };
+        size_t n_procs = sizeof(resolve_ui_procs) / sizeof(resolve_ui_procs[0]);
+        for (size_t i = 0; i < n_procs; ++i) {
+            PROC p = pDrvGetProcAddress(resolve_ui_procs[i]);
+            if (p == NULL) {
+                fprintf(stderr, "FAIL: DrvGetProcAddress(%s) returned NULL\n", resolve_ui_procs[i]);
+                return 1;
+            }
+        }
+        CHECK(pDrvGetProcAddress("glNonExistentResolveFuncXYZ") == NULL, "unknown proc still returns NULL");
+
+        /* Exercise stateful Resolve UI handlers */
+        typedef void      (APIENTRY *PFN_glGenIds)(GLsizei, GLuint *);
+        typedef GLboolean (APIENTRY *PFN_glIsId)(GLuint);
+        typedef GLint     (APIENTRY *PFN_glGetLoc)(GLuint, const GLchar *);
+        typedef GLenum    (APIENTRY *PFN_glCheckNamedFbo)(GLuint, GLenum);
+        typedef void *    (APIENTRY *PFN_glFenceSync)(GLenum, GLbitfield);
+        typedef GLenum    (APIENTRY *PFN_glClientWaitSync)(void *, GLbitfield, GLuint64);
+        typedef void      (APIENTRY *PFN_glGetSynciv)(void *, GLenum, GLsizei, GLsizei *, GLint *);
+        typedef void *    (APIENTRY *PFN_glMapBufferRange)(GLenum, GLintptr, GLsizeiptr, GLbitfield);
+        typedef GLboolean (APIENTRY *PFN_glUnmapBuffer)(GLenum);
+        typedef void      (APIENTRY *PFN_glGetQueryObjectiv)(GLuint, GLenum, GLint *);
+        typedef GLenum    (APIENTRY *PFN_glGetGraphicsResetStatus)(void);
+
+        PFN_glGenIds pGenQ = (PFN_glGenIds)pDrvGetProcAddress("glGenQueries");
+        PFN_glIsId   pIsQ  = (PFN_glIsId)pDrvGetProcAddress("glIsQuery");
+        PFN_glGenIds pGenS = (PFN_glGenIds)pDrvGetProcAddress("glGenSamplers");
+        PFN_glGenIds pGenT = (PFN_glGenIds)pDrvGetProcAddress("glGenTransformFeedbacks");
+        GLuint qids[2] = {0, 0}, sids[2] = {0, 0}, tids[2] = {0, 0};
+        pGenQ(2, qids);
+        pGenS(2, sids);
+        pGenT(2, tids);
+        CHECK(qids[0] != 0 && qids[1] > qids[0] && pIsQ(qids[0]) == 1, "glGenQueries monotonic non-zero");
+        CHECK(sids[0] != 0 && sids[1] > sids[0], "glGenSamplers monotonic non-zero");
+        CHECK(tids[0] != 0 && tids[1] > tids[0], "glGenTransformFeedbacks monotonic non-zero");
+
+        PFN_glGetLoc pGetUni = (PFN_glGetLoc)pDrvGetProcAddress("glGetUniformLocation");
+        PFN_glGetLoc pGetAtr = (PFN_glGetLoc)pDrvGetProcAddress("glGetAttribLocation");
+        CHECK(pGetUni(prog, "u_mvp") == 0, "glGetUniformLocation == 0");
+        CHECK(pGetAtr(prog, "a_pos") == 0, "glGetAttribLocation == 0");
+
+        PFN_glCheckNamedFbo pChkNFbo = (PFN_glCheckNamedFbo)pDrvGetProcAddress("glCheckNamedFramebufferStatus");
+        CHECK(pChkNFbo(1, GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "glCheckNamedFramebufferStatus == COMPLETE");
+
+        PFN_glFenceSync      pFence    = (PFN_glFenceSync)pDrvGetProcAddress("glFenceSync");
+        PFN_glClientWaitSync pWaitSync = (PFN_glClientWaitSync)pDrvGetProcAddress("glClientWaitSync");
+        PFN_glGetSynciv      pGetSync  = (PFN_glGetSynciv)pDrvGetProcAddress("glGetSynciv");
+        void *sync = pFence(0x9117u, 0u);
+        CHECK(sync != NULL, "glFenceSync non-NULL");
+        CHECK(pWaitSync(sync, 0u, 0ULL) == 0x911Au, "glClientWaitSync == GL_ALREADY_SIGNALED");
+        GLint sync_val = 0;
+        GLsizei sync_len = 0;
+        pGetSync(sync, 0x9114u, 1, &sync_len, &sync_val);
+        CHECK(sync_len == 1 && sync_val == 0x9119, "glGetSynciv(GL_SYNC_STATUS) == GL_SIGNALED");
+
+        PFN_glMapBufferRange pMapRange = (PFN_glMapBufferRange)pDrvGetProcAddress("glMapBufferRange");
+        PFN_glUnmapBuffer    pUnmap    = (PFN_glUnmapBuffer)pDrvGetProcAddress("glUnmapBuffer");
+        void *mapped = pMapRange(GL_ARRAY_BUFFER, 0, 4096, 0x0002u);
+        CHECK(mapped != NULL, "glMapBufferRange non-NULL");
+        memset(mapped, 0x5Au, 4096);
+        CHECK(pUnmap(GL_ARRAY_BUFFER) == 1, "glUnmapBuffer == GL_TRUE");
+
+        PFN_glGetQueryObjectiv pGetQObj = (PFN_glGetQueryObjectiv)pDrvGetProcAddress("glGetQueryObjectiv");
+        GLint qavail = 0;
+        pGetQObj(qids[0], 0x8867u, &qavail);
+        CHECK(qavail == 1, "glGetQueryObjectiv(GL_QUERY_RESULT_AVAILABLE) == 1");
+
+        PFN_glGetGraphicsResetStatus pResetStat = (PFN_glGetGraphicsResetStatus)pDrvGetProcAddress("glGetGraphicsResetStatus");
+        CHECK(pResetStat() == 0u, "glGetGraphicsResetStatus == GL_NO_ERROR");
+        printf("GL_RESOLVE_UI_PROCS_PASS count=%zu\n", n_procs);
+    }
+
     /* 7. Switch to Compatibility context, swap buffers, cleanup */
     CHECK(pDrvSetContext(dummy_hdc, ctx_compat, NULL) != NULL, "DrvSetContext(ctx_compat)");
     pglGetIntegerv(GL_CONTEXT_PROFILE_MASK, &prof);

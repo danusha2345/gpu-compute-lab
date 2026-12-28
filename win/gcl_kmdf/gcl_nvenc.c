@@ -182,6 +182,10 @@ typedef CUresult (*pfn_cuMemFreeHost)(void *);
 typedef CUresult (*pfn_cuLaunchKernel)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream, void **, void **);
 typedef CUresult (*pfn_cuCtxSynchronize)(void);
 typedef CUresult (*pfn_cuCtxSetCurrent)(CUcontext);
+typedef CUresult (*pfn_cuInit)(unsigned);
+typedef CUresult (*pfn_cuCtxGetCurrent)(CUcontext *);
+typedef CUresult (*pfn_cuDevicePrimaryCtxRetain)(CUcontext *, int);
+typedef CUresult (*pfn_cuDevicePrimaryCtxRelease)(int);
 
 #define NVENCAPI __stdcall
 #define NV_ENC_SUCCESS 0
@@ -189,8 +193,9 @@ typedef CUresult (*pfn_cuCtxSetCurrent)(CUcontext);
 #define NV_ENC_ERR_OUT_OF_MEMORY 10
 #define NV_ENC_ERR_INVALID_PTR 6
 #define NV_ENC_ERR_UNSUPPORTED_DEVICE 2
-/* Max-supported version uses a packed nibble pair, unlike struct versions. */
-#define GCL_NVENC_MAX_VERSION ((12U << 4) | 2U)
+/* Max-supported version uses a packed nibble pair, unlike struct versions.
+ * v13.0 (0xD0) matches Driver 621.47 / CUDA 13.5 and DaVinci Resolve Studio 21. */
+#define GCL_NVENC_MAX_VERSION ((13U << 4) | 0U)
 
 typedef struct { uint32_t Data1; uint16_t Data2, Data3; uint8_t Data4[8]; } GCL_GUID;
 
@@ -250,7 +255,11 @@ typedef struct {
     pfn_cuLaunchKernel launch;
     pfn_cuCtxSynchronize sync;
     pfn_cuCtxSetCurrent ctx_set;
+    pfn_cuDevicePrimaryCtxRelease primary_ctx_release;
     CUcontext ctx;
+    int owned_primary_ctx;
+    int cuda_ready;
+    uint32_t dev_type;
     CUmodule mod;
     CUfunction fn_recon;
     CUdeviceptr d_recon;
@@ -316,6 +325,7 @@ typedef struct {
     uint32_t width, height;
     uint32_t fmt;
     int is_registered;
+    int host_is_malloc;
     CUdeviceptr dev_ptr;
     uint32_t frame_idx;
     uint32_t num_slices;
@@ -373,6 +383,7 @@ static int enc_reconstruct(gcl_enc_t *e) {
 }
 
 static int enc_load_cuda(gcl_enc_t *e) {
+    if (e->cuda_ready) return 0;
     HMODULE h = GetModuleHandleA("nvcuda.dll");
     if (!h) h = LoadLibraryA("nvcuda.dll");
     if (!h) return -1;
@@ -390,9 +401,36 @@ static int enc_load_cuda(gcl_enc_t *e) {
     e->launch     = (pfn_cuLaunchKernel)GetProcAddress(h, "cuLaunchKernel");
     e->sync       = (pfn_cuCtxSynchronize)GetProcAddress(h, "cuCtxSynchronize");
     e->ctx_set    = (pfn_cuCtxSetCurrent)GetProcAddress(h, "cuCtxSetCurrent");
+    e->primary_ctx_release = (pfn_cuDevicePrimaryCtxRelease)GetProcAddress(h, "cuDevicePrimaryCtxRelease_v2");
+    if (!e->primary_ctx_release)
+        e->primary_ctx_release = (pfn_cuDevicePrimaryCtxRelease)GetProcAddress(h, "cuDevicePrimaryCtxRelease");
     if (!e->mod_load || !e->mod_fn || !e->mem_alloc || !e->launch) return -2;
     if (!e->sync || !e->h2d || !e->d2h || !e->host_alloc || !e->host_free || !e->mem_free) return -2;
-    if (e->ctx && (!e->ctx_set || e->ctx_set(e->ctx))) return -2;
+    if (e->ctx) {
+        if (!e->ctx_set || e->ctx_set(e->ctx) != 0) return -2;
+    } else {
+        /* Lazily attach to current or primary CUDA context when deviceType != CUDA or device == NULL */
+        pfn_cuCtxGetCurrent ctx_get = (pfn_cuCtxGetCurrent)GetProcAddress(h, "cuCtxGetCurrent");
+        CUcontext cur = NULL;
+        if (ctx_get && ctx_get(&cur) == 0 && cur != NULL) {
+            e->ctx = cur;
+        } else {
+            pfn_cuInit cu_init = (pfn_cuInit)GetProcAddress(h, "cuInit");
+            pfn_cuDevicePrimaryCtxRetain retain = (pfn_cuDevicePrimaryCtxRetain)GetProcAddress(h, "cuDevicePrimaryCtxRetain");
+            if (cu_init) (void)cu_init(0);
+            if (retain && e->ctx_set) {
+                CUcontext pctx = NULL;
+                if (retain(&pctx, 0) == 0 && pctx != NULL) {
+                    if (e->ctx_set(pctx) == 0) {
+                        e->ctx = pctx;
+                        e->owned_primary_ctx = 1;
+                    } else if (e->primary_ctx_release) {
+                        e->primary_ctx_release(0);
+                    }
+                }
+            }
+        }
+    }
     if (getenv("GCL6_VIDEO_TRACE")) {
         int id = -1;
         int (*getdev)(int *) = (int (*)(int *))GetProcAddress(h,"cuCtxGetDevice");
@@ -406,6 +444,7 @@ static int enc_load_cuda(gcl_enc_t *e) {
     (void)e->mod_fn(&e->fn_me, e->mod, "k_enc_me_p16x16");
     (void)e->mod_fn(&e->fn_bgra, e->mod, "k_bgra_to_nv12_v");
     (void)e->mod_fn(&e->fn_iyuv, e->mod, "k_iyuv_to_nv12_v");
+    e->cuda_ready = 1;
     return 0;
 }
 
@@ -414,24 +453,28 @@ static void enc_free_work(gcl_enc_t *e) {
     e->av.ctx=NULL; e->av.eos=0;
     free(e->av.host); e->av.host=NULL; e->av.capacity=0;
     if (e->work) { WaitForThreadpoolWorkCallbacks(e->work,FALSE); CloseThreadpoolWork(e->work); e->work=NULL; }
-    if (e->d_recon) { e->mem_free(e->d_recon); e->d_recon=0; }
-    if (e->recon_y) { e->host_free(e->recon_y); e->recon_y=NULL; }
-    if (e->recon_uv) { e->host_free(e->recon_uv); e->recon_uv=NULL; }
-    if (e->d_nv12)     { e->mem_free(e->d_nv12); e->d_nv12 = 0; }
-    if (e->d_ref_nv12) { e->mem_free(e->d_ref_nv12); e->d_ref_nv12 = 0; }
-    if (e->d_raw)      { e->mem_free(e->d_raw);  e->d_raw = 0; e->d_raw_sz = 0; }
-    if (e->d_y_ac)     { e->mem_free(e->d_y_ac); e->d_y_ac = 0; }
-    if (e->d_y_dc)     { e->mem_free(e->d_y_dc); e->d_y_dc = 0; }
-    if (e->d_uv_ac)    { e->mem_free(e->d_uv_ac); e->d_uv_ac = 0; }
-    if (e->d_uv_dc)    { e->mem_free(e->d_uv_dc); e->d_uv_dc = 0; }
-    if (e->d_mb_skip)  { e->mem_free(e->d_mb_skip); e->d_mb_skip = 0; }
-    if (e->d_mb_mv)    { e->mem_free(e->d_mb_mv); e->d_mb_mv = 0; }
-    if (e->h_y_ac)     { e->host_free(e->h_y_ac); e->h_y_ac = NULL; }
-    if (e->h_y_dc)     { e->host_free(e->h_y_dc); e->h_y_dc = NULL; }
-    if (e->h_uv_ac)    { e->host_free(e->h_uv_ac); e->h_uv_ac = NULL; }
-    if (e->h_uv_dc)    { e->host_free(e->h_uv_dc); e->h_uv_dc = NULL; }
-    if (e->h_mb_skip)  { e->host_free(e->h_mb_skip); e->h_mb_skip = NULL; }
-    if (e->h_mb_mv)    { e->host_free(e->h_mb_mv); e->h_mb_mv = NULL; }
+    if (e->mem_free) {
+        if (e->d_recon)    { e->mem_free(e->d_recon); e->d_recon=0; }
+        if (e->d_nv12)     { e->mem_free(e->d_nv12); e->d_nv12 = 0; }
+        if (e->d_ref_nv12) { e->mem_free(e->d_ref_nv12); e->d_ref_nv12 = 0; }
+        if (e->d_raw)      { e->mem_free(e->d_raw);  e->d_raw = 0; e->d_raw_sz = 0; }
+        if (e->d_y_ac)     { e->mem_free(e->d_y_ac); e->d_y_ac = 0; }
+        if (e->d_y_dc)     { e->mem_free(e->d_y_dc); e->d_y_dc = 0; }
+        if (e->d_uv_ac)    { e->mem_free(e->d_uv_ac); e->d_uv_ac = 0; }
+        if (e->d_uv_dc)    { e->mem_free(e->d_uv_dc); e->d_uv_dc = 0; }
+        if (e->d_mb_skip)  { e->mem_free(e->d_mb_skip); e->d_mb_skip = 0; }
+        if (e->d_mb_mv)    { e->mem_free(e->d_mb_mv); e->d_mb_mv = 0; }
+    }
+    if (e->host_free) {
+        if (e->recon_y)    { e->host_free(e->recon_y); e->recon_y=NULL; }
+        if (e->recon_uv)   { e->host_free(e->recon_uv); e->recon_uv=NULL; }
+        if (e->h_y_ac)     { e->host_free(e->h_y_ac); e->h_y_ac = NULL; }
+        if (e->h_y_dc)     { e->host_free(e->h_y_dc); e->h_y_dc = NULL; }
+        if (e->h_uv_ac)    { e->host_free(e->h_uv_ac); e->h_uv_ac = NULL; }
+        if (e->h_uv_dc)    { e->host_free(e->h_uv_dc); e->h_uv_dc = NULL; }
+        if (e->h_mb_skip)  { e->host_free(e->h_mb_skip); e->h_mb_skip = NULL; }
+        if (e->h_mb_mv)    { e->host_free(e->h_mb_mv); e->h_mb_mv = NULL; }
+    }
     if (e->row_bufs) {
         for (int r = 0; r < e->mb_h; r++) free(e->row_bufs[r]);
         free(e->row_bufs);
@@ -440,16 +483,20 @@ static void enc_free_work(gcl_enc_t *e) {
     free(e->row_lens); e->row_lens = NULL;
 }
 
-/* ===== NVENC v12.2 API Functions ===== */
+/* ===== NVENC v13.0 API Functions (v9.0..v13.0 compatible) ===== */
 static int NVENCAPI gcl_nvEncOpenEncodeSessionEx(void *params, void **encoder) {
     if (!params || !encoder) return NV_ENC_ERR_INVALID_PTR;
     /* NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS: +0x00 ver, +0x04 deviceType, +0x08 device */
     uint32_t devType = *(uint32_t *)((uint8_t *)params + 0x04);
     void *dev = *(void **)((uint8_t *)params + 0x08);
-    if (devType != 1 /* CUDA */) return NV_ENC_ERR_UNSUPPORTED_DEVICE;
+    /* Accept DIRECTX (0), CUDA (1), and OPENGL (2) so DaVinci Resolve Studio 21's
+     * GPU/NVENC probe sessions succeed regardless of device type. */
+    if (devType != 0 /* DIRECTX */ && devType != 1 /* CUDA */ && devType != 2 /* OPENGL */)
+        return NV_ENC_ERR_UNSUPPORTED_DEVICE;
     gcl_enc_t *e = (gcl_enc_t *)calloc(1, sizeof(*e));
     if (!e) return NV_ENC_ERR_OUT_OF_MEMORY;
-    e->ctx = (CUcontext)dev;
+    e->dev_type = devType;
+    e->ctx = (devType == 1) ? (CUcontext)dev : NULL;
     e->qp = e->qp_intra = e->qp_inter_p = 24;
     e->gop_len = 1U;
     e->fps_num = 30;
@@ -459,11 +506,14 @@ static int NVENCAPI gcl_nvEncOpenEncodeSessionEx(void *params, void **encoder) {
     e->num_threads = (int)si.dwNumberOfProcessors;
     if (e->num_threads < 1) e->num_threads = 1;
     if (e->num_threads > 16) e->num_threads = 16;
-    if (enc_load_cuda(e) != 0) {
-        free(e);
-        return NV_ENC_ERR_UNSUPPORTED_DEVICE;
-    }
     enc_av_load(&e->av);
+    int cu_rc = enc_load_cuda(e);
+    if (cu_rc != 0) {
+        fprintf(stderr, "[GCL6 VIDEO] nvEncOpenEncodeSessionEx devType=%u: enc_load_cuda rc=%d (continuing; av_mask=0x%x)\n",
+                devType, cu_rc, e->av.mask);
+        fflush(stderr);
+        snprintf(e->last_err, sizeof(e->last_err), "CUDA deferred (%d)", cu_rc);
+    }
     *encoder = e;
     return NV_ENC_SUCCESS;
 }
@@ -640,14 +690,21 @@ static int NVENCAPI gcl_nvEncInitializeEncoder(void *encoder, void *initParams) 
             return NV_ENC_ERR_UNSUPPORTED_DEVICE;
         }
         e->d_nv12_sz = ws.d_nv12_sz;
-        if(e->mem_alloc(&e->d_nv12,e->d_nv12_sz)) {
-            enc_free_work(e);
-            return NV_ENC_ERR_OUT_OF_MEMORY;
+        if (e->cuda_ready && e->mem_alloc) {
+            if (e->mem_alloc(&e->d_nv12, e->d_nv12_sz)) {
+                enc_free_work(e);
+                return NV_ENC_ERR_OUT_OF_MEMORY;
+            }
         }
         fprintf(stderr,"[GCL6 VIDEO] CPU encoder=%s width=%u height=%u quality=%d gop=%u bitrate=%u\n",
                 codec==1?"libkvazaar":"libaom-av1",w,h,e->rc_mode?-1:e->qp_inter_p,e->gop_len,e->rc_mode?e->avg_bitrate:0);
         e->initialized=1;
         return NV_ENC_SUCCESS;
+    }
+
+    if (!e->cuda_ready && enc_load_cuda(e) != 0) {
+        strcpy(e->last_err, "CUDA context/module unavailable for H.264 GPU encode");
+        return NV_ENC_ERR_UNSUPPORTED_DEVICE;
     }
 
     if (closed && (e->mem_alloc(&e->d_recon,ws.ref_size) ||
@@ -709,7 +766,12 @@ static int NVENCAPI gcl_nvEncCreateInputBuffer(void *encoder, void *p) {
     ib->width = w; ib->height = h; ib->fmt = fmt;
     ib->pitch = pitch;
     ib->cap = cap;
-    e->host_alloc((void **)&ib->data, ib->cap);
+    if (e->cuda_ready && e->host_alloc) {
+        e->host_alloc((void **)&ib->data, ib->cap);
+    } else {
+        ib->data = (uint8_t *)malloc(ib->cap);
+        ib->host_is_malloc = 1;
+    }
     if (!ib->data) { free(ib); return NV_ENC_ERR_OUT_OF_MEMORY; }
     *(void **)(b + 0x18) = ib;
     return NV_ENC_SUCCESS;
@@ -718,7 +780,13 @@ static int NVENCAPI gcl_nvEncCreateInputBuffer(void *encoder, void *p) {
 static int NVENCAPI gcl_nvEncDestroyInputBuffer(void *encoder, void *buf) {
     gcl_enc_t *e = (gcl_enc_t *)encoder;
     gcl_enc_buf_t *ib = (gcl_enc_buf_t *)buf;
-    if (ib) { if (ib->data && e) e->host_free(ib->data); free(ib); }
+    if (ib) {
+        if (ib->data) {
+            if (ib->host_is_malloc) free(ib->data);
+            else if (e && e->host_free) e->host_free(ib->data);
+        }
+        free(ib);
+    }
     return NV_ENC_SUCCESS;
 }
 
@@ -1165,6 +1233,7 @@ static int NVENCAPI gcl_nvEncDestroyEncoder(void *encoder) {
     if (!e) return NV_ENC_SUCCESS;
     enc_free_work(e);
     if (e->mod && e->mod_unload) e->mod_unload(e->mod);
+    if (e->owned_primary_ctx && e->primary_ctx_release) e->primary_ctx_release(0);
     if (e->av.dll) FreeLibrary(e->av.dll);
     free(e);
     return NV_ENC_SUCCESS;

@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <tlhelp32.h>
 #include <intrin.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -50,6 +51,79 @@ static CRITICAL_SECTION g_hook_cs;
 static int g_cs_ready = 0;
 static __declspec(thread) int g_in_hook = 0;
 
+static char   g_log_file[MAX_PATH] = "";
+static HANDLE g_log_handle = INVALID_HANDLE_VALUE;
+static int    g_log_stderr = 0;
+static int    g_log_all_gpa = 0;
+
+static void redir_log_init(void) {
+    g_log_all_gpa = getenv("GCL6_NVCUDA_LOG") ? 1 : 0;
+    g_log_stderr  = (g_log_all_gpa || getenv("GCL6_REDIR_LOG")) ? 1 : 0;
+    DWORD ln = GetEnvironmentVariableA("GCL6_REDIR_LOG_FILE", g_log_file, (DWORD)sizeof(g_log_file));
+    if (ln == 0 || ln >= sizeof(g_log_file)) {
+        g_log_file[0] = '\0';
+        return;
+    }
+    g_log_handle = CreateFileA(
+        g_log_file,
+        FILE_APPEND_DATA | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL);
+}
+
+static void redir_log(const char *fmt, ...) {
+    if (!g_log_stderr && g_log_handle == INVALID_HANDLE_VALUE) return;
+    DWORD saved_gle = GetLastError();
+    char buf[1024];
+    int pfx = _snprintf(buf, sizeof(buf), "[redir pid=%lu] ", (unsigned long)GetCurrentProcessId());
+    if (pfx < 0) pfx = 0;
+    if ((size_t)pfx >= sizeof(buf)) pfx = (int)sizeof(buf) - 1;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf + pfx, sizeof(buf) - (size_t)pfx, fmt, ap);
+    va_end(ap);
+    size_t total = (size_t)pfx + (n > 0 ? (size_t)n : 0);
+    if (total >= sizeof(buf)) total = sizeof(buf) - 1;
+    if (g_log_handle != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(g_log_handle, buf, (DWORD)total, &written, NULL);
+    }
+    if (g_log_stderr) {
+        fwrite(buf, 1, total, stderr);
+        fflush(stderr);
+    }
+    SetLastError(saved_gle);
+}
+
+static const char *redir_target_name(uint32_t target) {
+    switch (target) {
+        case GCL_REDIR_NVCUDA:  return "nvcuda.dll";
+        case GCL_REDIR_NVENC:   return "nvEncodeAPI64.dll";
+        case GCL_REDIR_NVCUVID: return "nvcuvid.dll";
+        case GCL_REDIR_NVML:    return "nvml.dll";
+        case GCL_REDIR_NVAPI64: return "nvapi64.dll";
+        case GCL_REDIR_GL_ICD:  return "opengl32.dll";
+        case GCL_REDIR_VK_ICD:  return "vulkan-1.dll";
+        default:                return NULL;
+    }
+}
+
+static int redir_slot_for_target(uint32_t target, HMODULE **out_slot, const wchar_t **out_path) {
+    switch (target) {
+        case GCL_REDIR_NVCUDA:  *out_slot = &g_gcl_nvcuda;  *out_path = g_path_nvcuda;  return 1;
+        case GCL_REDIR_NVENC:   *out_slot = &g_gcl_nvenc;   *out_path = g_path_nvenc;   return 1;
+        case GCL_REDIR_NVCUVID: *out_slot = &g_gcl_nvcuvid; *out_path = g_path_nvcuvid; return 1;
+        case GCL_REDIR_NVML:    *out_slot = &g_gcl_nvml;    *out_path = g_path_nvml;    return 1;
+        case GCL_REDIR_NVAPI64: *out_slot = &g_gcl_nvapi;   *out_path = g_nvapi_path;   return 1;
+        case GCL_REDIR_GL_ICD:  *out_slot = &g_gcl_gl_icd;  *out_path = g_path_gl_icd;  return 1;
+        case GCL_REDIR_VK_ICD:  *out_slot = &g_gcl_vk_icd;  *out_path = g_path_vk_icd;  return 1;
+        default:                return 0;
+    }
+}
+
 static int env_opt_in_flag(const char *name) {
     char buf[16];
     DWORD n = GetEnvironmentVariableA(name, buf, (DWORD)sizeof(buf));
@@ -78,13 +152,28 @@ static void init_self_paths(HINSTANCE hinst) {
 
 typedef HMODULE (WINAPI *fn_LLEW)(LPCWSTR, HANDLE, DWORD);
 typedef HMODULE (WINAPI *fn_LLEA)(LPCSTR, HANDLE, DWORD);
+typedef HMODULE (WINAPI *fn_GMHW)(LPCWSTR);
+typedef HMODULE (WINAPI *fn_GMHA)(LPCSTR);
+typedef BOOL    (WINAPI *fn_GMHEXW)(DWORD, LPCWSTR, HMODULE *);
+typedef BOOL    (WINAPI *fn_GMHEXA)(DWORD, LPCSTR, HMODULE *);
 typedef FARPROC (WINAPI *fn_GPA)(HMODULE, LPCSTR);
+typedef FARPROC (WINAPI *fn_GPAFC)(HMODULE, LPCSTR, PVOID);
 static uint8_t g_orig_llew[12];
 static uint8_t g_orig_llea[12];
+static uint8_t g_orig_gmhw[12];
+static uint8_t g_orig_gmha[12];
+static uint8_t g_orig_gmhexw[12];
+static uint8_t g_orig_gmhexa[12];
 static uint8_t g_orig_gpa[12];
+static uint8_t g_orig_gpafc[12];
 static void *g_p_llew = NULL;
 static void *g_p_llea = NULL;
+static void *g_p_gmhw = NULL;
+static void *g_p_gmha = NULL;
+static void *g_p_gmhexw = NULL;
+static void *g_p_gmhexa = NULL;
 static void *g_p_gpa = NULL;
+static void *g_p_gpafc = NULL;
 static __declspec(thread) int g_in_gpa = 0;
 
 static uint8_t *g_tramp_page = NULL;
@@ -126,8 +215,14 @@ static void *make_trampoline(void *target, void *detour) {
     return (void *)tramp;
 }
 
-static fn_LLEW g_tramp_llew = NULL;
-static fn_LLEA g_tramp_llea = NULL;
+static fn_LLEW   g_tramp_llew   = NULL;
+static fn_LLEA   g_tramp_llea   = NULL;
+static fn_GMHW   g_tramp_gmhw   = NULL;
+static fn_GMHA   g_tramp_gmha   = NULL;
+static fn_GMHEXW g_tramp_gmhexw = NULL;
+static fn_GMHEXA g_tramp_gmhexa = NULL;
+static fn_GPA    g_tramp_gpa    = NULL;
+static fn_GPAFC  g_tramp_gpafc  = NULL;
 
 static void patch_12(void *target, void *detour, uint8_t *saved) {
     DWORD old = 0;
@@ -212,28 +307,47 @@ static HMODULE load_redir(HMODULE *slot, const wchar_t *path) {
         }
         g_in_hook = 0;
         if (loaded) {
-            if (slot == &g_gcl_nvcuda) rebind_all_modules("nvcuda.dll", loaded);
-            else if (slot == &g_gcl_nvml) rebind_all_modules("nvml.dll", loaded);
-            else if (slot == &g_gcl_nvapi) rebind_all_modules("nvapi64.dll", loaded);
-            else if (slot == &g_gcl_gl_icd) rebind_all_modules("opengl32.dll", loaded);
-            else if (slot == &g_gcl_vk_icd) rebind_all_modules("vulkan-1.dll", loaded);
+            const char *rname = NULL;
+            if (slot == &g_gcl_nvcuda)       rname = "nvcuda.dll";
+            else if (slot == &g_gcl_nvenc)   rname = "nvEncodeAPI64.dll";
+            else if (slot == &g_gcl_nvcuvid) rname = "nvcuvid.dll";
+            else if (slot == &g_gcl_nvml)    rname = "nvml.dll";
+            else if (slot == &g_gcl_nvapi)   rname = "nvapi64.dll";
+            else if (slot == &g_gcl_gl_icd)  rname = "opengl32.dll";
+            else if (slot == &g_gcl_vk_icd)  rname = "vulkan-1.dll";
+            if (rname) rebind_all_modules(rname, loaded);
             HMODULE prev = (HMODULE)InterlockedCompareExchangePointer((PVOID volatile *)slot, loaded, NULL);
             cur = prev ? prev : loaded;
+            redir_log("LOAD %s -> %p (%ls)\n", rname ? rname : "?", (void *)cur, path);
+        } else {
+            redir_log("LOAD FAIL (%ls) gle=%lu\n", path, (unsigned long)GetLastError());
         }
     }
     return cur ? cur : (HMODULE)InterlockedCompareExchangePointer((PVOID volatile *)slot, NULL, NULL);
 }
 
+static void rebind_known_iats(HMODULE r) {
+    if (g_gcl_nvcuda)  rebind_iat(r, "nvcuda.dll",        g_gcl_nvcuda);
+    if (g_gcl_nvenc)   rebind_iat(r, "nvEncodeAPI64.dll", g_gcl_nvenc);
+    if (g_gcl_nvcuvid) rebind_iat(r, "nvcuvid.dll",       g_gcl_nvcuvid);
+    if (g_gcl_nvml)    rebind_iat(r, "nvml.dll",          g_gcl_nvml);
+    if (g_gcl_nvapi)   rebind_iat(r, "nvapi64.dll",       g_gcl_nvapi);
+    if (g_gcl_gl_icd)  rebind_iat(r, "opengl32.dll",      g_gcl_gl_icd);
+    if (g_gcl_vk_icd)  rebind_iat(r, "vulkan-1.dll",      g_gcl_vk_icd);
+}
+
 static HMODULE WINAPI hook_LLEW(LPCWSTR name, HANDLE h, DWORD f) {
     if (!g_in_hook) {
         uint32_t target = gcl_redirect_classify_dll_flags_w((const uint16_t *)name, get_opt_in_flags());
-        if (target == GCL_REDIR_NVCUDA)  return load_redir(&g_gcl_nvcuda,  g_path_nvcuda);
-        if (target == GCL_REDIR_NVENC)   return load_redir(&g_gcl_nvenc,   g_path_nvenc);
-        if (target == GCL_REDIR_NVCUVID) return load_redir(&g_gcl_nvcuvid, g_path_nvcuvid);
-        if (target == GCL_REDIR_NVML)    return load_redir(&g_gcl_nvml,    g_path_nvml);
-        if (target == GCL_REDIR_NVAPI64) return load_redir(&g_gcl_nvapi,   g_nvapi_path);
-        if (target == GCL_REDIR_GL_ICD)  return load_redir(&g_gcl_gl_icd,  g_path_gl_icd);
-        if (target == GCL_REDIR_VK_ICD)  return load_redir(&g_gcl_vk_icd,  g_path_vk_icd);
+        HMODULE *slot = NULL;
+        const wchar_t *path = NULL;
+        if (redir_slot_for_target(target, &slot, &path)) {
+            HMODULE hm = load_redir(slot, path);
+            redir_log("LLEW '%ls' f=0x%lx -> %s (%p)\n",
+                      name ? name : L"(null)", (unsigned long)f,
+                      redir_target_name(target), (void *)hm);
+            return hm;
+        }
         /* Pre-load our nvcuda.dll before any dynamic DLL load so its static IAT binds to us instead of System32 */
         if (!g_gcl_nvcuda && g_path_nvcuda[0] && !(f & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE)))
             load_redir(&g_gcl_nvcuda, g_path_nvcuda);
@@ -249,16 +363,11 @@ static HMODULE WINAPI hook_LLEW(LPCWSTR name, HANDLE h, DWORD f) {
     }
     g_in_hook = 0;
     if (r && !(f & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE))) {
-        if (g_gcl_nvcuda) rebind_iat(r, "nvcuda.dll",   g_gcl_nvcuda);
-        if (g_gcl_nvml)   rebind_iat(r, "nvml.dll",     g_gcl_nvml);
-        if (g_gcl_nvapi)  rebind_iat(r, "nvapi64.dll",  g_gcl_nvapi);
-        if (g_gcl_gl_icd) rebind_iat(r, "opengl32.dll", g_gcl_gl_icd);
-        if (g_gcl_vk_icd) rebind_iat(r, "vulkan-1.dll", g_gcl_vk_icd);
+        rebind_known_iats(r);
     }
-    if (!r && getenv("GCL6_REDIR_LOG")) {
+    if (!r && (g_log_stderr || g_log_handle != INVALID_HANDLE_VALUE)) {
         DWORD e = GetLastError();
-        fprintf(stderr, "[redir] LLEW FAIL name='%ls' f=0x%lx gle=%lu\n", name ? name : L"(null)", (unsigned long)f, (unsigned long)e);
-        fflush(stderr);
+        redir_log("LLEW FAIL name='%ls' f=0x%lx gle=%lu\n", name ? name : L"(null)", (unsigned long)f, (unsigned long)e);
         SetLastError(e);
     }
     return r;
@@ -267,13 +376,17 @@ static HMODULE WINAPI hook_LLEW(LPCWSTR name, HANDLE h, DWORD f) {
 static HMODULE WINAPI hook_LLEA(LPCSTR name, HANDLE h, DWORD f) {
     if (!g_in_hook) {
         uint32_t target = gcl_redirect_classify_dll_flags_a(name, get_opt_in_flags());
-        if (target == GCL_REDIR_NVCUDA)  return load_redir(&g_gcl_nvcuda,  g_path_nvcuda);
-        if (target == GCL_REDIR_NVENC)   return load_redir(&g_gcl_nvenc,   g_path_nvenc);
-        if (target == GCL_REDIR_NVCUVID) return load_redir(&g_gcl_nvcuvid, g_path_nvcuvid);
-        if (target == GCL_REDIR_NVML)    return load_redir(&g_gcl_nvml,    g_path_nvml);
-        if (target == GCL_REDIR_NVAPI64) return load_redir(&g_gcl_nvapi,   g_nvapi_path);
-        if (target == GCL_REDIR_GL_ICD)  return load_redir(&g_gcl_gl_icd,  g_path_gl_icd);
-        if (target == GCL_REDIR_VK_ICD)  return load_redir(&g_gcl_vk_icd,  g_path_vk_icd);
+        HMODULE *slot = NULL;
+        const wchar_t *path = NULL;
+        if (redir_slot_for_target(target, &slot, &path)) {
+            HMODULE hm = load_redir(slot, path);
+            redir_log("LLEA '%s' f=0x%lx -> %s (%p)\n",
+                      name ? name : "(null)", (unsigned long)f,
+                      redir_target_name(target), (void *)hm);
+            return hm;
+        }
+        if (!g_gcl_nvcuda && g_path_nvcuda[0] && !(f & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE)))
+            load_redir(&g_gcl_nvcuda, g_path_nvcuda);
     }
     g_in_hook = 1;
     HMODULE r;
@@ -286,19 +399,156 @@ static HMODULE WINAPI hook_LLEA(LPCSTR name, HANDLE h, DWORD f) {
     }
     g_in_hook = 0;
     if (r && !(f & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE))) {
-        if (g_gcl_nvcuda) rebind_iat(r, "nvcuda.dll",   g_gcl_nvcuda);
-        if (g_gcl_nvml)   rebind_iat(r, "nvml.dll",     g_gcl_nvml);
-        if (g_gcl_nvapi)  rebind_iat(r, "nvapi64.dll",  g_gcl_nvapi);
-        if (g_gcl_gl_icd) rebind_iat(r, "opengl32.dll", g_gcl_gl_icd);
-        if (g_gcl_vk_icd) rebind_iat(r, "vulkan-1.dll", g_gcl_vk_icd);
+        rebind_known_iats(r);
     }
-    if (!r && getenv("GCL6_REDIR_LOG")) {
+    if (!r && (g_log_stderr || g_log_handle != INVALID_HANDLE_VALUE)) {
         DWORD e = GetLastError();
-        fprintf(stderr, "[redir] LLEA FAIL name='%s' f=0x%lx gle=%lu\n", name ? name : "(null)", (unsigned long)f, (unsigned long)e);
-        fflush(stderr);
+        redir_log("LLEA FAIL name='%s' f=0x%lx gle=%lu\n", name ? name : "(null)", (unsigned long)f, (unsigned long)e);
         SetLastError(e);
     }
     return r;
+}
+
+static HMODULE WINAPI hook_GMHW(LPCWSTR name) {
+    HMODULE *slot = NULL;
+    const wchar_t *path = NULL;
+    uint32_t target = GCL_REDIR_NONE;
+    if (!g_in_hook && name) {
+        target = gcl_redirect_classify_dll_flags_w((const uint16_t *)name, get_opt_in_flags());
+        if (redir_slot_for_target(target, &slot, &path)) {
+            HMODULE cur = (HMODULE)InterlockedCompareExchangePointer((PVOID volatile *)slot, NULL, NULL);
+            if (cur) {
+                redir_log("GMHW '%ls' -> %s (%p)\n", name, redir_target_name(target), (void *)cur);
+                return cur;
+            }
+        }
+    }
+    g_in_hook = 1;
+    HMODULE r;
+    if (g_tramp_gmhw) { r = g_tramp_gmhw(name); } else {
+        if (g_cs_ready) EnterCriticalSection(&g_hook_cs);
+        restore_12(g_p_gmhw, g_orig_gmhw);
+        r = ((fn_GMHW)g_p_gmhw)(name);
+        patch_12(g_p_gmhw, hook_GMHW, NULL);
+        if (g_cs_ready) LeaveCriticalSection(&g_hook_cs);
+    }
+    g_in_hook = 0;
+    if (r && slot && path) {
+        HMODULE redir = load_redir(slot, path);
+        if (redir) {
+            redir_log("GMHW '%ls' (was %p) -> %s (%p)\n", name, (void *)r, redir_target_name(target), (void *)redir);
+            return redir;
+        }
+    }
+    return r;
+}
+
+static HMODULE WINAPI hook_GMHA(LPCSTR name) {
+    HMODULE *slot = NULL;
+    const wchar_t *path = NULL;
+    uint32_t target = GCL_REDIR_NONE;
+    if (!g_in_hook && name) {
+        target = gcl_redirect_classify_dll_flags_a(name, get_opt_in_flags());
+        if (redir_slot_for_target(target, &slot, &path)) {
+            HMODULE cur = (HMODULE)InterlockedCompareExchangePointer((PVOID volatile *)slot, NULL, NULL);
+            if (cur) {
+                redir_log("GMHA '%s' -> %s (%p)\n", name, redir_target_name(target), (void *)cur);
+                return cur;
+            }
+        }
+    }
+    g_in_hook = 1;
+    HMODULE r;
+    if (g_tramp_gmha) { r = g_tramp_gmha(name); } else {
+        if (g_cs_ready) EnterCriticalSection(&g_hook_cs);
+        restore_12(g_p_gmha, g_orig_gmha);
+        r = ((fn_GMHA)g_p_gmha)(name);
+        patch_12(g_p_gmha, hook_GMHA, NULL);
+        if (g_cs_ready) LeaveCriticalSection(&g_hook_cs);
+    }
+    g_in_hook = 0;
+    if (r && slot && path) {
+        HMODULE redir = load_redir(slot, path);
+        if (redir) {
+            redir_log("GMHA '%s' (was %p) -> %s (%p)\n", name, (void *)r, redir_target_name(target), (void *)redir);
+            return redir;
+        }
+    }
+    return r;
+}
+
+static BOOL WINAPI hook_GMHEXW(DWORD flags, LPCWSTR name, HMODULE *phModule) {
+    HMODULE *slot = NULL;
+    const wchar_t *path = NULL;
+    uint32_t target = GCL_REDIR_NONE;
+    if (!g_in_hook && !(flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) && name && phModule) {
+        target = gcl_redirect_classify_dll_flags_w((const uint16_t *)name, get_opt_in_flags());
+        if (redir_slot_for_target(target, &slot, &path)) {
+            HMODULE cur = (HMODULE)InterlockedCompareExchangePointer((PVOID volatile *)slot, NULL, NULL);
+            if (cur) {
+                *phModule = cur;
+                redir_log("GMHEXW '%ls' f=0x%lx -> %s (%p)\n", name, (unsigned long)flags, redir_target_name(target), (void *)cur);
+                return TRUE;
+            }
+        }
+    }
+    g_in_hook = 1;
+    BOOL ok;
+    if (g_tramp_gmhexw) { ok = g_tramp_gmhexw(flags, name, phModule); } else {
+        if (g_cs_ready) EnterCriticalSection(&g_hook_cs);
+        restore_12(g_p_gmhexw, g_orig_gmhexw);
+        ok = ((fn_GMHEXW)g_p_gmhexw)(flags, name, phModule);
+        patch_12(g_p_gmhexw, hook_GMHEXW, NULL);
+        if (g_cs_ready) LeaveCriticalSection(&g_hook_cs);
+    }
+    g_in_hook = 0;
+    if (ok && phModule && *phModule && slot && path) {
+        HMODULE orig = *phModule;
+        HMODULE redir = load_redir(slot, path);
+        if (redir) {
+            *phModule = redir;
+            redir_log("GMHEXW '%ls' f=0x%lx (was %p) -> %s (%p)\n",
+                      name, (unsigned long)flags, (void *)orig, redir_target_name(target), (void *)redir);
+        }
+    }
+    return ok;
+}
+
+static BOOL WINAPI hook_GMHEXA(DWORD flags, LPCSTR name, HMODULE *phModule) {
+    HMODULE *slot = NULL;
+    const wchar_t *path = NULL;
+    uint32_t target = GCL_REDIR_NONE;
+    if (!g_in_hook && !(flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) && name && phModule) {
+        target = gcl_redirect_classify_dll_flags_a(name, get_opt_in_flags());
+        if (redir_slot_for_target(target, &slot, &path)) {
+            HMODULE cur = (HMODULE)InterlockedCompareExchangePointer((PVOID volatile *)slot, NULL, NULL);
+            if (cur) {
+                *phModule = cur;
+                redir_log("GMHEXA '%s' f=0x%lx -> %s (%p)\n", name, (unsigned long)flags, redir_target_name(target), (void *)cur);
+                return TRUE;
+            }
+        }
+    }
+    g_in_hook = 1;
+    BOOL ok;
+    if (g_tramp_gmhexa) { ok = g_tramp_gmhexa(flags, name, phModule); } else {
+        if (g_cs_ready) EnterCriticalSection(&g_hook_cs);
+        restore_12(g_p_gmhexa, g_orig_gmhexa);
+        ok = ((fn_GMHEXA)g_p_gmhexa)(flags, name, phModule);
+        patch_12(g_p_gmhexa, hook_GMHEXA, NULL);
+        if (g_cs_ready) LeaveCriticalSection(&g_hook_cs);
+    }
+    g_in_hook = 0;
+    if (ok && phModule && *phModule && slot && path) {
+        HMODULE orig = *phModule;
+        HMODULE redir = load_redir(slot, path);
+        if (redir) {
+            *phModule = redir;
+            redir_log("GMHEXA '%s' f=0x%lx (was %p) -> %s (%p)\n",
+                      name, (unsigned long)flags, (void *)orig, redir_target_name(target), (void *)redir);
+        }
+    }
+    return ok;
 }
 
 typedef BOOL (WINAPI *fn_CPW)(LPCWSTR, LPWSTR, LPSECURITY_ATTRIBUTES, LPSECURITY_ATTRIBUTES, BOOL, DWORD, LPVOID, LPCWSTR, LPSTARTUPINFOW, LPPROCESS_INFORMATION);
@@ -469,35 +719,59 @@ static LONG CALLBACK gcl_veh(PEXCEPTION_POINTERS ep) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-static FARPROC WINAPI hook_GPA(HMODULE hm, LPCSTR name) {
-    if (g_in_gpa) {
-        return ((fn_GPA)g_p_gpa)(hm, name);
-    }
-    g_in_gpa = 1;
-    if (g_cs_ready) EnterCriticalSection(&g_hook_cs);
-    restore_12(g_p_gpa, g_orig_gpa);
-    FARPROC r = ((fn_GPA)g_p_gpa)(hm, name);
-    patch_12(g_p_gpa, hook_GPA, NULL);
-    if (g_cs_ready) LeaveCriticalSection(&g_hook_cs);
-    g_in_gpa = 0;
+static void log_gpa_result(HMODULE hm, LPCSTR name, FARPROC r) {
     if (hm && ((uintptr_t)name > 0x10000ULL)) {
-        if (hm == g_gcl_nvcuda) {
-            fprintf(stderr, "[redir] GPA nvcuda!%s -> %p%s\n", name, r, r ? "" : " MISS");
-            fflush(stderr);
-        } else if (hm == g_gcl_nvml) {
-            fprintf(stderr, "[redir] GPA nvml!%s -> %p%s\n", name, r, r ? "" : " MISS");
-            fflush(stderr);
-        } else if (hm == g_gcl_nvapi) {
-            fprintf(stderr, "[redir] GPA nvapi64!%s -> %p%s\n", name, r, r ? "" : " MISS");
-            fflush(stderr);
-        } else if (hm == g_gcl_gl_icd) {
-            fprintf(stderr, "[redir] GPA opengl32!%s -> %p%s\n", name, r, r ? "" : " MISS");
-            fflush(stderr);
-        } else if (hm == g_gcl_vk_icd) {
-            fprintf(stderr, "[redir] GPA vulkan-1!%s -> %p%s\n", name, r, r ? "" : " MISS");
-            fflush(stderr);
+        const char *tag = NULL;
+        if (hm == g_gcl_nvcuda)       tag = "nvcuda";
+        else if (hm == g_gcl_nvenc)   tag = "nvEncodeAPI64";
+        else if (hm == g_gcl_nvcuvid) tag = "nvcuvid";
+        else if (hm == g_gcl_nvml)    tag = "nvml";
+        else if (hm == g_gcl_nvapi)   tag = "nvapi64";
+        else if (hm == g_gcl_gl_icd)  tag = "opengl32";
+        else if (hm == g_gcl_vk_icd)  tag = "vulkan-1";
+        if (tag && (!r || g_log_all_gpa)) {
+            redir_log("GPA %s!%s -> %p%s\n", tag, name, (void *)r, r ? "" : " MISS");
         }
     }
+}
+
+static FARPROC WINAPI hook_GPA(HMODULE hm, LPCSTR name) {
+    if (g_in_gpa) {
+        return g_tramp_gpa ? g_tramp_gpa(hm, name) : ((fn_GPA)g_p_gpa)(hm, name);
+    }
+    g_in_gpa = 1;
+    FARPROC r;
+    if (g_tramp_gpa) {
+        r = g_tramp_gpa(hm, name);
+    } else {
+        if (g_cs_ready) EnterCriticalSection(&g_hook_cs);
+        restore_12(g_p_gpa, g_orig_gpa);
+        r = ((fn_GPA)g_p_gpa)(hm, name);
+        patch_12(g_p_gpa, hook_GPA, NULL);
+        if (g_cs_ready) LeaveCriticalSection(&g_hook_cs);
+    }
+    g_in_gpa = 0;
+    log_gpa_result(hm, name, r);
+    return r;
+}
+
+static FARPROC WINAPI hook_GPAFC(HMODULE hm, LPCSTR name, PVOID caller) {
+    if (g_in_gpa) {
+        return g_tramp_gpafc ? g_tramp_gpafc(hm, name, caller) : ((fn_GPAFC)g_p_gpafc)(hm, name, caller);
+    }
+    g_in_gpa = 1;
+    FARPROC r;
+    if (g_tramp_gpafc) {
+        r = g_tramp_gpafc(hm, name, caller);
+    } else {
+        if (g_cs_ready) EnterCriticalSection(&g_hook_cs);
+        restore_12(g_p_gpafc, g_orig_gpafc);
+        r = ((fn_GPAFC)g_p_gpafc)(hm, name, caller);
+        patch_12(g_p_gpafc, hook_GPAFC, NULL);
+        if (g_cs_ready) LeaveCriticalSection(&g_hook_cs);
+    }
+    g_in_gpa = 0;
+    log_gpa_result(hm, name, r);
     return r;
 }
 
@@ -507,20 +781,55 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
         InitializeCriticalSection(&g_hook_cs);
         g_cs_ready = 1;
         init_self_paths(hinst);
-        int log = getenv("GCL6_NVCUDA_LOG") ? 1 : 0;
-        if (log) AddVectoredExceptionHandler(1, gcl_veh);
+        redir_log_init();
+        int want_gpa = (g_log_all_gpa || g_log_handle != INVALID_HANDLE_VALUE) ? 1 : 0;
+        if (g_log_all_gpa) AddVectoredExceptionHandler(1, gcl_veh);
         HMODULE kb = GetModuleHandleA("kernelbase.dll");
         if (!kb) kb = GetModuleHandleA("kernel32.dll");
-        g_p_llew = (void *)GetProcAddress(kb, "LoadLibraryExW");
-        g_p_llea = (void *)GetProcAddress(kb, "LoadLibraryExA");
-        g_p_cpw  = (void *)GetProcAddress(kb, "CreateProcessW");
-        g_p_cpa  = (void *)GetProcAddress(kb, "CreateProcessA");
-        if (log) g_p_gpa = (void *)GetProcAddress(kb, "GetProcAddress");
-        if (g_p_llew) { g_tramp_llew = (fn_LLEW)make_trampoline(g_p_llew, hook_LLEW); if (!g_tramp_llew) patch_12(g_p_llew, hook_LLEW, g_orig_llew); }
-        if (g_p_llea) { g_tramp_llea = (fn_LLEA)make_trampoline(g_p_llea, hook_LLEA); if (!g_tramp_llea) patch_12(g_p_llea, hook_LLEA, g_orig_llea); }
-        if (g_p_cpw)  patch_12(g_p_cpw,  hook_CPW,  g_orig_cpw);
-        if (g_p_cpa)  patch_12(g_p_cpa,  hook_CPA,  g_orig_cpa);
-        if (log && g_p_gpa) patch_12(g_p_gpa, hook_GPA, g_orig_gpa);
+        g_p_llew   = (void *)GetProcAddress(kb, "LoadLibraryExW");
+        g_p_llea   = (void *)GetProcAddress(kb, "LoadLibraryExA");
+        g_p_gmhw   = (void *)GetProcAddress(kb, "GetModuleHandleW");
+        g_p_gmha   = (void *)GetProcAddress(kb, "GetModuleHandleA");
+        g_p_gmhexw = (void *)GetProcAddress(kb, "GetModuleHandleExW");
+        g_p_gmhexa = (void *)GetProcAddress(kb, "GetModuleHandleExA");
+        g_p_cpw    = (void *)GetProcAddress(kb, "CreateProcessW");
+        g_p_cpa    = (void *)GetProcAddress(kb, "CreateProcessA");
+        if (want_gpa) {
+            g_p_gpa   = (void *)GetProcAddress(kb, "GetProcAddress");
+            g_p_gpafc = (void *)GetProcAddress(kb, "GetProcAddressForCaller");
+        }
+        if (g_p_llew)   { g_tramp_llew   = (fn_LLEW)make_trampoline(g_p_llew, hook_LLEW);     if (!g_tramp_llew)   patch_12(g_p_llew, hook_LLEW, g_orig_llew); }
+        if (g_p_llea)   { g_tramp_llea   = (fn_LLEA)make_trampoline(g_p_llea, hook_LLEA);     if (!g_tramp_llea)   patch_12(g_p_llea, hook_LLEA, g_orig_llea); }
+        if (g_p_gmhw)   { g_tramp_gmhw   = (fn_GMHW)make_trampoline(g_p_gmhw, hook_GMHW);     if (!g_tramp_gmhw)   patch_12(g_p_gmhw, hook_GMHW, g_orig_gmhw); }
+        if (g_p_gmha)   { g_tramp_gmha   = (fn_GMHA)make_trampoline(g_p_gmha, hook_GMHA);     if (!g_tramp_gmha)   patch_12(g_p_gmha, hook_GMHA, g_orig_gmha); }
+        if (g_p_gmhexw) { g_tramp_gmhexw = (fn_GMHEXW)make_trampoline(g_p_gmhexw, hook_GMHEXW); if (!g_tramp_gmhexw) patch_12(g_p_gmhexw, hook_GMHEXW, g_orig_gmhexw); }
+        if (g_p_gmhexa) { g_tramp_gmhexa = (fn_GMHEXA)make_trampoline(g_p_gmhexa, hook_GMHEXA); if (!g_tramp_gmhexa) patch_12(g_p_gmhexa, hook_GMHEXA, g_orig_gmhexa); }
+        if (g_p_cpw)    patch_12(g_p_cpw,  hook_CPW,  g_orig_cpw);
+        if (g_p_cpa)    patch_12(g_p_cpa,  hook_CPA,  g_orig_cpa);
+        if (want_gpa && g_p_gpa) {
+            g_tramp_gpa = (fn_GPA)make_trampoline(g_p_gpa, hook_GPA);
+            if (!g_tramp_gpa) patch_12(g_p_gpa, hook_GPA, g_orig_gpa);
+        }
+        if (want_gpa && g_p_gpafc) {
+            g_tramp_gpafc = (fn_GPAFC)make_trampoline(g_p_gpafc, hook_GPAFC);
+            if (!g_tramp_gpafc) patch_12(g_p_gpafc, hook_GPAFC, g_orig_gpafc);
+        }
+        {
+            char exe[MAX_PATH] = "";
+            GetModuleFileNameA(NULL, exe, sizeof(exe));
+            redir_log("ATTACH exe='%s' self='%ls'\n", exe, g_self_path);
+        }
+        /* Pre-load our nvcuda.dll and rebind nvcuda.dll IAT across all already-loaded modules
+         * (including gpudetect.dll / cudart if statically linked into the host process). */
+        if (g_path_nvcuda[0]) {
+            HMODULE pre = load_redir(&g_gcl_nvcuda, g_path_nvcuda);
+            redir_log("DllMain pre-load nvcuda.dll -> %p\n", (void *)pre);
+        }
+    } else if (reason == DLL_PROCESS_DETACH) {
+        if (g_log_handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(g_log_handle);
+            g_log_handle = INVALID_HANDLE_VALUE;
+        }
     }
     return TRUE;
 }

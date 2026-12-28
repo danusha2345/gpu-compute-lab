@@ -1,22 +1,22 @@
-# GPU Compute Lab (GCL6) — v1.0.0
+# GPU Compute Lab (GCL6) — v1.8.0
 
-An open-source, **Rust-first** compute-only GPU driver and user-mode runtime stack for **Windows (KMDF)** and **Linux (KMD)**, covering a complete 3-vendor architecture: **NVIDIA** (physical hardware verified on 2× RTX 3090 / GA102), **Intel Xe / Xe2 / Xe3P**, and **AMD RDNA3 / RDNA4 / CDNA3**.
+An open-source, **Rust-first** compute-only GPU driver and user-mode runtime stack for **Windows (KMDF)** and **Linux (KMD)**, spanning **8 `#![no_std]`/Rust crates** (`>1,050` unit tests) across a 3-vendor architecture: **NVIDIA** (universal Turing..Blackwell, `4..480 GiB` VRAM; hardware-verified on 2× RTX 3090 / GA102), **Intel Xe / Xe2 / Xe3P**, and **AMD RDNA3 / RDNA4 / CDNA3**.
 
 ---
 
 ## Architecture
 
 - **Kernel Core (`kernel/`, `#![no_std]` Rust):**
-  - **NVIDIA:** GSP-RM firmware boot, dynamic MMU/page-table management, GPFIFO/QMD submission, CE2/GR0 scheduling, and Direct BAR1 P2P (`gcl_kmdf.sys` on Windows, `gcl_kmd.ko` on Linux).
-  - **Intel Xe (`kernel/intel_xe.rs`):** 48/57-bit PPGTT, GuC CTB H2G/G2H rings, `COMPUTE_WALKER`, and `BCS_MEM_COPY` descriptors for Alchemist, Battlemage (Xe2), and Xe3P (including D270 160–480 GiB).
-  - **AMD GFX (`kernel/amd_gfx.rs`):** 4-level GPUVM, HSA AQL, PM4, and chunked SDMA packet builders for RDNA3 (`gfx1100`/`gfx1101`), RDNA4 (`gfx1201`), and CDNA3 (`gfx942`: MI300A / MI300X / MI325X).
+  - **NVIDIA:** Universal Turing..Blackwell (`4..480 GiB` VRAM) GSP-RM firmware boot, dynamic MMU/page-table management, GPFIFO/QMD submission, CE2/GR0 scheduling, and Direct BAR1 P2P (`gcl_kmdf.sys` on Windows, `gcl_kmd.ko` on Linux).
+  - **Intel Xe (`kernel/intel_xe.rs`):** 48/57-bit PPGTT, GuC CTB H2G/G2H rings, `COMPUTE_WALKER`, and `BCS_MEM_COPY` descriptors for Alchemist, Battlemage (Xe2), and Xe3P (`gcl_xe_kmd.ko`, `gcl_intel_rs`; up to 480 GiB).
+  - **AMD GFX (`kernel/amd_gfx.rs`):** 4-level GPUVM, HSA AQL, PM4, and chunked SDMA packet builders for RDNA3 (`gfx1100`/`gfx1101`), RDNA4 (`gfx1201`), and CDNA3 (`gfx942`: MI300A / MI300X / MI325X) (`amd_kmd.sys`, `gcl_amd_kmd.ko`, `gcl_amd_rs`).
 - **User-Mode Runtimes (`win/gcl_*_rs`, `win/gcl_kmdf/gcl_nvcuda.c`, `linux/libcuda/`):**
-  - **NVIDIA (`nvcuda.dll` / `libcuda.so.1`):** Thin C ABI shell backed by `#![no_std]` Rust (`win/gcl_cuda_rs`) implementing ELF64/fatbin parsing, QMD v3, streams, events, VMM, CUDA Graphs (including conditional graphs), UVA/peer transfers, and PTX-JIT. Companion `gcl_nvml_rs` and `gcl_video_rs` crates provide NVML telemetry/control and video API shims.
+  - **NVIDIA (`nvcuda.dll` / `libcuda.so.1`):** Thin C ABI shell backed by `#![no_std]` Rust (`win/gcl_cuda_rs`) implementing ELF64/fatbin parsing, QMD v3, streams, events, VMM, CUDA Graphs (including conditional graphs), UVA/peer transfers, and PTX-JIT. Companion crates `gcl_cudart_rs`, `gcl_nvml_rs`, and `gcl_video_rs` provide CUDA Runtime, NVML telemetry/control, and video API shims.
   - **Intel Xe (`win/gcl_intel_rs`, `src/intel.rs`):** Deterministic Level Zero (`ze_loader`) / ZEBin runtime across 16 virtual Intel GPUs.
   - **AMD GFX (`win/gcl_amd_rs`, `src/amd.rs`):** Deterministic HIP / HSACO runtime across 8 virtual AMD GPUs (RDNA3, RDNA4, CDNA3 with xGMI P2P).
-- **Multi-Vendor KMD Skeletons:**
-  - **Intel Xe (`VEN_8086`):** Windows KMDF (`win/gcl_intel_kmd/`) and Linux KMD (`linux/intel_kmd/`, `/dev/gcl_xeN`).
-  - **AMD GFX (`VEN_1002`):** Windows KMDF (`win/gcl_amd_kmd/`) and Linux KMD (`linux/amd_kmd/`, `/dev/gcl_amdN`).
+- **Multi-Vendor KMD Drivers:**
+  - **Intel Xe (`VEN_8086`):** Windows KMDF (`win/gcl_intel_kmd/`) and Linux KMD (`linux/intel_kmd/`, `gcl_xe_kmd.ko`, `/dev/gcl_xeN`).
+  - **AMD GFX (`VEN_1002`):** Windows KMDF (`win/gcl_amd_kmd/`, `amd_kmd.sys`) and Linux KMD (`linux/amd_kmd/`, `gcl_amd_kmd.ko`, `/dev/gcl_amdN`).
 
 ---
 
@@ -28,25 +28,28 @@ An open-source, **Rust-first** compute-only GPU driver and user-mode runtime sta
   - `0` / `off` (default): unmodified PTX.
   - `1` / `opt`: prefixes PTX `.entry` symbols with `cutlass_` to trigger `ptxas -O3` scheduling heuristics.
   - `2` / `guard`: pure-Rust per-kernel ELF64 comparator (`win/gcl_cuda_rs/src/ptx_jit_opt.rs`) that selectively applies `cutlass_` only to kernels without register or local-memory spill inflation (and can neutralize spilling `cutlass` kernels), with transparent `cuModuleGetFunction` resolution.
-- **Quality & CI:** **900+ Rust unit tests** across all core and `no_std` driver crates, backed by automated **GitHub Actions CI** and a unified `gcl` benchmark/selftest CLI (`cuda`, `opencl`, `vulkan`, `intel-virt`, `amd-virt`, `p2p-virt`).
+- **Quality & CI:** **>1,050 Rust unit tests** across all 8 core and `#![no_std]` driver crates, backed by automated **GitHub Actions CI** and a unified `gcl` benchmark/selftest CLI (`cuda`, `opencl`, `vulkan`, `intel-virt`, `amd-virt`, `p2p-virt`).
 
 ---
 
-## Verified Hardware Results (2× NVIDIA RTX 3090)
+## Verified Hardware Results (2× NVIDIA RTX 3090, Windows 11)
 
-| Workload | Result (GCL6) | Notes |
-|---|---|---|
-| **Direct BAR1 P2P** | **24.5 – 26.3 GB/s** | Windows & Linux (`P2P=1`, GPU-only async copy) |
-| **`llama-bench` (30B IQ3_XXS, 2× GPU)** | **2500.25 tok/s** (`pp2048`) | **101.8%** of Native NVIDIA |
-| **`cuBLASLt` (CUDA 13.5)** | **120.0 – 122.5 TFLOPS** (BF16) | Built-in GA102 unlock (`112–114` TFLOPS FP16) |
-| **Blender 4.5.9 Cycles CUDA** | **PASS (4/4 scenes)** | `bmw27` 2× RTX 3090 in `1.097 s`, 0 errors |
-| **CUDA 13.5 Ecosystem** | **6/6 PASS** | `cuFFT`, `cuRAND`, `cuSPARSE`, `cuSOLVER`, `NVRTC`, Textures |
+Head-to-head comparison of **GCL6 v1.8.0** vs **Native NVIDIA 621.47**:
+
+| Workload | GCL6 v1.8.0 | Native 621.47 | Notes / Delta |
+|---|---|---|---|
+| **`llama.cpp b13759`** (CUDA 13.5, `Muse-Glimmer-30B IQ3_XXS`, 2× GPU, FA=1) | **2,745.5 t/s** (`pp16384`)<br>**1,973.9 t/s** (`pp16384+tg128`) | 2,488.1 t/s<br>1,857.0 t/s | **+10.3%** / **+6.3%**; `p2p(um=1379/kmd=0)`, `d2h(um=1118/kmd=0)` |
+| **`Basalt-Ampere v0.11.0-ampere.4`** (`Muse-Glimmer-30B NVFP4`, 2× GPU split) | **2,583 t/s** (`pp16384`) | 2,319 t/s | **+11.4%** |
+| **`Tundra v0.2.0`** (`Muse-Glimmer-30B`, 2× GPU, 16K prompt) | **133.2 t/s** decode<br>**196.5 ms** `iq_repack` | 126.4 t/s<br>674.9 ms | **+5.3%** decode / **3.4× faster** `iq_repack` |
+| **Blender 5.3.1 Cycles CUDA** (2× RTX 3090) | **3.60 s** (`classroom`)<br>**6/6 scenes PASS** | 3.70 s (`classroom`) | `bmw27`, `flat-archiviz` (368 MB), `loft` (561 MB), `junkshop` (352 MB), `barbershop_interior` (131 MB) |
+| **Hashcat v8.1.0** (CUDA 13.5 + NVML, 2× RTX 3090) | **142.6 GH/s** (NTLM) | — | Live CUDA + NVML telemetry |
+| **Direct BAR1 P2P** (`test_nvcuda_p2p`) | **24.53 GB/s** | — | GPU-only async BAR1 copy (`P2P=1`) |
 
 ---
 
 ## Quick Start
 
-### Run Rust Unit Tests (900+) & Virtual Selftests
+### Run Rust Unit Tests (>1,050) & Virtual Selftests
 
 ```powershell
 # Core crate & PCI policy tests
@@ -57,6 +60,7 @@ cargo test --test pci_policy
 cargo test --lib --manifest-path win/gcl_cuda_rs/Cargo.toml
 cargo test --lib --manifest-path win/gcl_nvml_rs/Cargo.toml
 cargo test --lib --manifest-path win/gcl_video_rs/Cargo.toml
+cargo test --lib --manifest-path win/gcl_cudart_rs/Cargo.toml
 cargo test --lib --manifest-path win/gcl_intel_rs/Cargo.toml
 cargo test --lib --manifest-path win/gcl_amd_rs/Cargo.toml
 

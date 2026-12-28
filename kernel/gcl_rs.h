@@ -724,6 +724,189 @@ uint32_t gcl_rs_falcon_imem_tag(uint32_t addr);
 uint32_t gcl_rs_falcon_loader_imem_tag(uint32_t byte_off);
 uint32_t gcl_rs_falcon_dma_cmd(uint32_t imem, uint32_t secure);
 
+/* ===================== IOCTL Validation & Framing Policy FFI (kernel/ioctl_policy.rs) ===================== */
+
+#define GCL_RS_IOCTL_OK                         0u
+#define GCL_RS_IOCTL_ERR_NULL                   1u
+#define GCL_RS_IOCTL_ERR_BUFFER_TOO_SMALL       2u
+#define GCL_RS_IOCTL_ERR_INVALID_MAGIC          3u
+#define GCL_RS_IOCTL_ERR_INVALID_PARAM          4u
+#define GCL_RS_IOCTL_ERR_OVERFLOW               5u
+#define GCL_RS_IOCTL_ERR_OUT_OF_RANGE           6u
+
+#define GCL_RS_IOCTL_PREPROC_NONE               0u
+#define GCL_RS_IOCTL_PREPROC_READ_BOOT0         1u
+#define GCL_RS_IOCTL_PREPROC_MEM_INFO           2u
+
+#define GCL_RS_XFER_KIND_INVALID                0u
+#define GCL_RS_XFER_KIND_D2D_BATCH              1u
+#define GCL_RS_XFER_KIND_D2D_2D                 2u
+#define GCL_RS_XFER_KIND_D2D_VRAM_TO_UVA        3u
+#define GCL_RS_XFER_KIND_D2D_UVA_TO_VRAM        4u
+#define GCL_RS_XFER_KIND_ASYNC_UVA_TO_VRAM      5u
+#define GCL_RS_XFER_KIND_ASYNC_VRAM_TO_UVA      6u
+#define GCL_RS_XFER_KIND_HOST_GPU_VRAM          7u
+#define GCL_RS_XFER_KIND_HOST_SYSMEM_CHUNKS     8u
+#define GCL_RS_XFER_KIND_HOST_STAGE_BUF         9u
+#define GCL_RS_XFER_KIND_NOOP                   10u
+
+struct gcl_rs_ioctl_load_plan {
+	uint32_t text_len;
+	uint32_t c2_len;
+	uint32_t cb3_bytes;
+	uint32_t cb4_bytes;
+	uint32_t is_native;
+	uint32_t _pad0;
+};
+
+struct gcl_rs_ioctl_load_batch_plan {
+	uint32_t count;
+	uint32_t table_bytes;
+	uint32_t cb3_bytes;
+	uint32_t cb4_bytes;
+};
+
+struct gcl_rs_ioctl_graph_plan {
+	uint32_t is_update;
+	uint32_t in_handle;
+	uint32_t count;
+	uint32_t _pad0;
+	uint64_t items_bytes;
+};
+
+struct gcl_rs_ioctl_pin_uva_plan {
+	uint64_t base;
+	uint64_t page_off;
+	uint64_t total_bytes;
+	uint64_t total_pages;
+	uint32_t cached_pin;
+	uint32_t _pad0;
+};
+
+struct gcl_rs_ioctl_alloc_vram_plan {
+	uint64_t aligned_len;
+	uint32_t prefer_bar1;
+	uint32_t force_multi_gpu;
+	uint32_t try_gpu_vram;
+	uint32_t try_sysmem;
+	uint32_t sysmem_pages;
+	uint32_t sysmem_chunks;
+};
+
+struct gcl_rs_ioctl_mmio_view_plan {
+	uint64_t aligned_pa;
+	size_t offset_in_view;
+	size_t view_size;
+};
+
+struct gcl_rs_ioctl_launch_batch_plan {
+	uint32_t count;
+	uint32_t is_sync;
+	uint64_t items_bytes;
+};
+
+struct gcl_rs_ioctl_xfer_plan {
+	uint32_t kind;
+	uint32_t requires_buf;
+	uint32_t is_write_dir;
+	uint32_t needs_wait_pending;
+	uint32_t bumps_seq;
+	uint32_t _pad0;
+	uint64_t copy_bytes;
+};
+
+uint32_t gcl_rs_ioctl_validate_req_pkt(size_t input_len, uint64_t hdr_ptr,
+				       uint32_t hdr_bytes, uint64_t rep_ptr,
+				       uint32_t rep_bytes);
+uint32_t gcl_rs_ioctl_validate_req_hdr(const uint64_t *hdr);
+uint32_t gcl_rs_ioctl_classify_preprocess_req(uint32_t is_req_ioctl,
+					      size_t input_len,
+					      uint32_t is_user_mode,
+					      uint32_t is_passive_level,
+					      uint32_t has_sys_buf,
+					      uint32_t hw_ready,
+					      uint64_t hdr_ptr,
+					      uint32_t hdr_bytes,
+					      uint64_t rep_ptr,
+					      uint32_t rep_bytes);
+uint32_t gcl_rs_ioctl_classify_preprocess_op(const uint64_t *hdr);
+uint32_t gcl_rs_ioctl_pack_reply_hdr(uint64_t *rep, uint64_t opcode);
+uint32_t gcl_rs_ioctl_pack_boot0_reply(uint64_t *rep, uint32_t boot0,
+				       uint32_t board_id, uint32_t sm_count,
+				       uint64_t l2_bytes, uint32_t bus_bits,
+				       uint64_t packed_counts);
+uint32_t gcl_rs_ioctl_pack_mem_info_reply(uint64_t *rep, uint64_t total_vram,
+					  uint32_t vram_ready,
+					  uint64_t hw_free_vram,
+					  uint64_t pool_off);
+uint32_t gcl_rs_ioctl_plan_load(uint64_t put_ptr, uint32_t put_bytes,
+				uint64_t native_flag, uint64_t raw_c2_len,
+				uint64_t raw_cb3_bytes, uint64_t raw_cb4_bytes,
+				struct gcl_rs_ioctl_load_plan *out);
+uint32_t gcl_rs_ioctl_plan_load_batch(uint64_t raw_count, uint64_t put_ptr,
+				      uint32_t put_bytes,
+				      uint64_t raw_cb3_bytes,
+				      uint64_t raw_cb4_bytes,
+				      struct gcl_rs_ioctl_load_batch_plan *out);
+uint32_t gcl_rs_ioctl_validate_load_batch_item(uint32_t text_off,
+					       uint32_t text_len,
+					       uint32_t c2_off,
+					       uint32_t c2_len,
+					       uint32_t blob_bytes);
+uint32_t gcl_rs_ioctl_validate_prog_id(uint64_t raw_id,
+				       uint32_t *out_slot_0based);
+uint32_t gcl_rs_ioctl_validate_unload_batch(uint64_t put_ptr,
+					    uint32_t put_bytes,
+					    uint32_t *out_count);
+uint32_t gcl_rs_ioctl_validate_cb_upload(uint32_t slot, uint64_t put_ptr,
+					 uint32_t put_bytes);
+uint32_t gcl_rs_ioctl_plan_graph_op(uint64_t opcode, uint64_t hdr2,
+				    uint64_t hdr3, uint64_t put_ptr,
+				    uint32_t put_bytes,
+				    struct gcl_rs_ioctl_graph_plan *out);
+uint32_t gcl_rs_ioctl_validate_graph_handle(uint64_t raw_handle,
+					    uint32_t *out_slot_0based);
+uint32_t gcl_rs_ioctl_validate_pin_user(uint64_t uaddr, uint64_t len);
+uint32_t gcl_rs_ioctl_plan_pin_uva(uint64_t uaddr, uint64_t raw_len_flags,
+				   struct gcl_rs_ioctl_pin_uva_plan *out);
+uint32_t gcl_rs_ioctl_validate_media_submit(uint64_t put_ptr,
+					    uint32_t put_bytes,
+					    uint32_t *out_word_count);
+uint32_t gcl_rs_ioctl_validate_tex_set(uint64_t put_ptr, uint32_t put_bytes);
+uint32_t gcl_rs_ioctl_validate_rm_control(uint64_t raw_bytes, uint64_t put_ptr,
+					  uint32_t put_bytes,
+					  uint32_t *out_rm_bytes);
+uint32_t gcl_rs_ioctl_plan_alloc_vram(uint64_t req_bytes, uint64_t flags,
+				      uint32_t hw_ready, uint32_t vram_ready,
+				      uint32_t has_dma_enabler,
+				      uint64_t vram_free_base,
+				      uint64_t vram_free_limit,
+				      struct gcl_rs_ioctl_alloc_vram_plan *out);
+uint32_t gcl_rs_ioctl_vram_pool_fits(uint64_t pool_off, uint64_t alen,
+				     uint64_t total_vram);
+uint32_t gcl_rs_ioctl_vmm_bytes_to_pages(uint64_t size_bytes,
+					 uint32_t *out_pages);
+uint32_t gcl_rs_ioctl_validate_vmm_phys_handle(uint64_t raw_handle,
+					       uint32_t *out_slot_0based);
+uint32_t gcl_rs_ioctl_plan_mmio_view(uint64_t phys_addr, size_t bytes,
+				     uint64_t bar0_pa, size_t bar0_len,
+				     struct gcl_rs_ioctl_mmio_view_plan *out);
+uint32_t gcl_rs_ioctl_validate_launch_req(size_t input_len, uint64_t magic,
+					  uint32_t prog_id,
+					  uint32_t *out_slot_0based);
+uint32_t gcl_rs_ioctl_clamp_launch_param_bytes(uint32_t param_bytes);
+uint32_t gcl_rs_ioctl_plan_launch_batch(size_t input_len, uint64_t magic,
+					uint32_t count, uint32_t pad,
+					struct gcl_rs_ioctl_launch_batch_plan *out);
+uint32_t gcl_rs_ioctl_plan_vram_xfer(size_t input_len, uint64_t magic,
+				     uint32_t buf_id, uint32_t is_write,
+				     uint64_t offset, uint64_t len,
+				     uint64_t user_ptr, uint32_t buf_used,
+				     uint32_t buf_is_gpu_vram,
+				     uint32_t buf_has_chunks, uint64_t buf_len,
+				     uint32_t has_xfer_cpu,
+				     struct gcl_rs_ioctl_xfer_plan *out);
+
 #ifdef __cplusplus
 }
 #endif

@@ -792,6 +792,20 @@ extern int32_t gcl_cuda_rs_calc_occupancy_blocks(int32_t max_thr, int32_t max_bl
 extern uint32_t gcl_cuda_rs_elf64_populate_sym_bloom(const uint8_t *elf, size_t elf_len, uint64_t *bloom2);
 extern int32_t gcl_cuda_rs_elf64_find_symbol(const uint8_t *elf, size_t elf_len, const uint8_t *name, size_t name_len, gcl_rs_elf64_sym *out_sym);
 extern void gcl_cuda_rs_pack_launch_params(uint8_t *out_params, size_t out_cap, const gcl_kparam *kparams, uint32_t nparams, const void *const *kernel_params, const void *const *extra, uint32_t *io_param_bytes);
+typedef struct { uint32_t gx, gy, gz, bx, by, bz, dyn_smem, static_smem, cluster_x, cluster_y, cluster_z; int32_t cc_major, cc_minor; uint32_t max_smem_override, non_portable_cluster, pad; } gcl_rs_launch_dims;
+typedef struct { uint32_t cboff, param_bytes, total_cb0; } gcl_rs_ext_cb0_layout;
+typedef struct { uint64_t va; int32_t dev, pad; } gcl_rs_glob_evict;
+typedef char gcl_rs_launch_dims_size_check[(sizeof(gcl_rs_launch_dims) == 64) ? 1 : -1];
+typedef char gcl_rs_ext_cb0_layout_size_check[(sizeof(gcl_rs_ext_cb0_layout) == 12) ? 1 : -1];
+typedef char gcl_rs_glob_evict_size_check[(sizeof(gcl_rs_glob_evict) == 16) ? 1 : -1];
+extern int32_t gcl_cuda_rs_validate_launch_dims(const gcl_rs_launch_dims *dims);
+extern int32_t gcl_cuda_rs_parse_launch_attrs(const void *attrs, uint32_t num_attrs, uint32_t *out_cx, uint32_t *out_cy, uint32_t *out_cz, uint32_t *out_non_portable);
+extern int32_t gcl_cuda_rs_ext_cb0_layout(uint32_t param_cbank_off, uint32_t param_bytes, gcl_rs_ext_cb0_layout *out);
+extern int32_t gcl_cuda_rs_validate_const3_sym(const gcl_rs_elf64_sym *sym, size_t cubin_len);
+extern int32_t gcl_cuda_rs_global_init_copy_range(const gcl_rs_elf64_sym *sym, size_t cubin_len, size_t *out_off, size_t *out_len);
+extern int32_t gcl_cuda_rs_glob_cache_lookup(uint64_t mod_handle, int32_t dev, const uint8_t *name, size_t name_len, uint64_t *out_va, size_t *out_sz);
+extern int32_t gcl_cuda_rs_glob_cache_insert(uint64_t mod_handle, int32_t dev, const uint8_t *name, size_t name_len, uint64_t va, size_t sz);
+extern size_t gcl_cuda_rs_glob_cache_drain_module(uint64_t mod_handle, gcl_rs_glob_evict *out_evict, size_t cap);
 extern int32_t gcl_cuda_rs_translate_uva_host_params(uint8_t *params, size_t param_bytes, const gcl_kparam *kparams, uint32_t nparams, const void *pins, size_t pin_len, int32_t dev, uint64_t host_lo, uint64_t host_hi);
 extern void gcl_cuda_rs_uva_clear(void);
 extern int32_t gcl_cuda_rs_uva_insert(uint32_t slot, int32_t dev, uint64_t host_base, uint64_t len, uint64_t gpu_va, uint32_t flags);
@@ -6420,16 +6434,6 @@ static const char *gcl_lookup_prog_name(int dev, uint32_t pid) {
     return nm ? (const char *)nm : "?";
 }
 
-#define GCL_MAX_GLOB_CACHE 4096
-typedef struct {
-    uint64_t mod;
-    int dev;
-    char name[256];
-    CUdeviceptr va;
-    size_t sz;
-} gcl_drv_glob;
-static gcl_drv_glob g_glob_cache[GCL_MAX_GLOB_CACHE];
-static int g_glob_cache_n = 0;
 static uint64_t g_last_cb3_mod[GCL_MAX_DEVS] = { 0 };
 static uint64_t g_last_cb4_mod[GCL_MAX_DEVS] = { 0 };
 
@@ -6474,11 +6478,14 @@ DLLEXPORT CUresult cuModuleUnload(CUmodule hmod) {
         if (g_last_cb3_mod[d] == hm) g_last_cb3_mod[d] = 0ULL;
         if (g_last_cb4_mod[d] == hm) g_last_cb4_mod[d] = 0ULL;
     }
-    for (int i = 0; i < g_glob_cache_n; ) {
-        if (g_glob_cache[i].mod != hm) { ++i; continue; }
-        g_cur_dev = g_glob_cache[i].dev;
-        cuMemFree_v2(g_glob_cache[i].va);
-        g_glob_cache[i] = g_glob_cache[--g_glob_cache_n];
+    gcl_rs_glob_evict gev[64];
+    for (;;) {
+        size_t n_ev = gcl_cuda_rs_glob_cache_drain_module(hm, gev, 64U);
+        if (!n_ev) break;
+        for (size_t i = 0; i < n_ev; ++i) {
+            g_cur_dev = gev[i].dev;
+            cuMemFree_v2((CUdeviceptr)gev[i].va);
+        }
     }
     g_cur_dev = saved_device;
     gcl_rs_mod_unload_item items[64];
@@ -7123,11 +7130,11 @@ static CUresult gcl_enqueue_kernel_locked(gcl_drv_dev *dc, int ldev, CUfunction 
     dc->batch_ext_cb_slot[dc->nbatch] = -1;
     ex->param_bytes = fn->param_bytes;
     if (fn->param_cbank_off != 0x160U || fn->param_bytes > 4096U) {
-        uint32_t cboff = fn->param_cbank_off ? fn->param_cbank_off : 0x160U;
-        uint32_t pb = fn->param_bytes;
-        if (cboff + pb > 65536U) pb = 65536U - cboff;
-        uint32_t total_cb0 = (cboff + pb + 255U) & ~255U;
-        if (total_cb0 > 65536U) total_cb0 = 65536U;
+        gcl_rs_ext_cb0_layout cbl = { 0 };
+        (void)gcl_cuda_rs_ext_cb0_layout(fn->param_cbank_off, fn->param_bytes, &cbl);
+        uint32_t cboff = cbl.cboff;
+        uint32_t pb = cbl.param_bytes;
+        uint32_t total_cb0 = cbl.total_cb0;
         if (gcl_is_capturing(hStream)) {
             uint8_t *blob = (uint8_t *)calloc(1, total_cb0);
             if (!blob) return CUDA_ERROR_OUT_OF_MEMORY;
@@ -7341,6 +7348,17 @@ static CUresult cuLaunchKernel_impl(
     int ldev = prep.resolved_dev;
     int dev_clamped = 0;
     if (ldev < 0 || ldev >= g_ndevs) { ldev = 0; dev_clamped = 1; }
+    {
+        gcl_rs_launch_dims ldims = {
+            gx, gy, gz, bx, by, bz, sharedMemBytes, prep.info.shmem,
+            0U, 0U, 0U,
+            g_devs[ldev].cc_major, g_devs[ldev].cc_minor,
+            (g_devs[ldev].max_smem_per_sm > 0) ? (uint32_t)g_devs[ldev].max_smem_per_sm : 0U,
+            0U, 0U
+        };
+        CUresult vrc = (CUresult)gcl_cuda_rs_validate_launch_dims(&ldims);
+        if (vrc != CUDA_SUCCESS) return vrc;
+    }
     if (g_devs[ldev].sticky_err) return (CUresult)g_devs[ldev].sticky_err;
     int need_load = dev_clamped || (prep.prog_id_dev == 0U) || prep.needs_cb34 ||
                     (prep.dev_const.cb3_ptr && !prep.dev_const.cb3_va && g_last_cb3_mod[ldev] != prep.info.mod_handle) ||
@@ -12023,27 +12041,26 @@ DLLEXPORT CUresult cuModuleGetGlobal_v2(CUdeviceptr *dptr, size_t *bytes, CUmodu
         return CUDA_ERROR_NOT_FOUND;
     }
 
-    for (int i = 0; i < g_glob_cache_n; i++) {
-        if (g_glob_cache[i].mod == hm && g_glob_cache[i].dev == g_cur_dev &&
-            strcmp(g_glob_cache[i].name, name) == 0) {
-            if (dptr) *dptr = g_glob_cache[i].va;
-            if (bytes) *bytes = g_glob_cache[i].sz;
+    size_t nlen = strlen(name);
+    {
+        uint64_t cva = 0ULL;
+        size_t csz = 0U;
+        if (gcl_cuda_rs_glob_cache_lookup(hm, g_cur_dev, (const uint8_t *)name, nlen, &cva, &csz)) {
+            if (dptr) *dptr = (CUdeviceptr)cva;
+            if (bytes) *bytes = csz;
             return CUDA_SUCCESS;
         }
     }
 
     gcl_rs_elf64_sym sym = {0};
-    if (gcl_cuda_rs_elf64_find_symbol((const uint8_t *)(uintptr_t)mi.cubin_ptr, mi.cubin_len, (const uint8_t *)name, strlen(name), &sym)) {
+    if (gcl_cuda_rs_elf64_find_symbol((const uint8_t *)(uintptr_t)mi.cubin_ptr, mi.cubin_len, (const uint8_t *)name, nlen, &sym)) {
         /* A constant symbol aliases the context's QMD CB3 storage.
            The module owns that allocation, never the global cache. */
-        if (sym.is_constant3 && sym.st_size && (sym.st_info & 15U) == 1U) {
+        int32_t cb3_kind = gcl_cuda_rs_validate_const3_sym(&sym, mi.cubin_len);
+        if (cb3_kind < 0) return CUDA_ERROR_INVALID_VALUE;
+        if (cb3_kind > 0) {
             int dev = g_cur_dev;
             if (dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
-            uint64_t len = sym.sec_size;
-            if (sym.st_value > len || sym.st_size > len - sym.st_value ||
-                len > 65536U || len > mi.cubin_len ||
-                sym.sec_offset > mi.cubin_len - len)
-                return CUDA_ERROR_INVALID_VALUE;
             mod_ensure_cb3(hmod, dev);
             gcl_rs_mod_dev_const dc_mod;
             if (gcl_cuda_rs_mod_get_dev_const(hm, dev, &dc_mod) != CUDA_SUCCESS || !dc_mod.cb3_va) {
@@ -12057,19 +12074,14 @@ DLLEXPORT CUresult cuModuleGetGlobal_v2(CUdeviceptr *dptr, size_t *bytes, CUmodu
         CUdeviceptr va = 0;
         CUresult r = cuMemAlloc_v2(&va, sz);
         if (r != CUDA_SUCCESS) return r;
-        if (sym.sec_size > 0 && sym.sec_type != 8 /* SHT_NOBITS */ &&
-            sym.st_size > 0 && sym.st_value <= sym.sec_size && sym.st_size <= sym.sec_size - sym.st_value) {
-            const uint8_t *init = (const uint8_t *)(uintptr_t)mi.cubin_ptr + sym.sec_offset + sym.st_value;
-            cuMemcpyHtoD_v2(va, init, (size_t)sym.st_size);
+        {
+            size_t ioff = 0U, ilen = 0U;
+            if (gcl_cuda_rs_global_init_copy_range(&sym, mi.cubin_len, &ioff, &ilen)) {
+                const uint8_t *init = (const uint8_t *)(uintptr_t)mi.cubin_ptr + ioff;
+                cuMemcpyHtoD_v2(va, init, ilen);
+            }
         }
-        if (g_glob_cache_n < GCL_MAX_GLOB_CACHE) {
-            gcl_drv_glob *g = &g_glob_cache[g_glob_cache_n++];
-            g->mod = hm;
-            g->dev = g_cur_dev;
-            snprintf(g->name, sizeof(g->name), "%s", name);
-            g->va = va;
-            g->sz = sz;
-        }
+        (void)gcl_cuda_rs_glob_cache_insert(hm, g_cur_dev, (const uint8_t *)name, nlen, (uint64_t)va, sz);
         if (dptr) *dptr = va;
         if (bytes) *bytes = sz;
         NLOG("[nvcuda] cuModuleGetGlobal(%s) -> va=0x%llx sz=%zu\n",
@@ -12160,7 +12172,25 @@ DLLEXPORT CUresult cuLaunchKernelEx(const void *config, CUfunction f, void **ker
         unsigned int blockDimX, blockDimY, blockDimZ;
         unsigned int sharedMemBytes;
         CUstream hStream;
+        const void *attrs;
+        unsigned int numAttrs;
     } *c = config;
+    if (c->numAttrs > 0U) {
+        uint32_t cx = 0U, cy = 0U, cz = 0U, np = 0U;
+        CUresult arc = (CUresult)gcl_cuda_rs_parse_launch_attrs(c->attrs, c->numAttrs, &cx, &cy, &cz, &np);
+        if (arc != CUDA_SUCCESS) return arc;
+        int dev = (g_cur_dev >= 0 && g_cur_dev < g_ndevs) ? g_cur_dev : 0;
+        gcl_rs_launch_dims ldims = {
+            c->gridDimX, c->gridDimY, c->gridDimZ,
+            c->blockDimX, c->blockDimY, c->blockDimZ,
+            c->sharedMemBytes, 0U, cx, cy, cz,
+            g_devs[dev].cc_major, g_devs[dev].cc_minor,
+            (g_devs[dev].max_smem_per_sm > 0) ? (uint32_t)g_devs[dev].max_smem_per_sm : 0U,
+            np, 0U
+        };
+        CUresult vrc = (CUresult)gcl_cuda_rs_validate_launch_dims(&ldims);
+        if (vrc != CUDA_SUCCESS) return vrc;
+    }
     return cuLaunchKernel(f, c->gridDimX, c->gridDimY, c->gridDimZ,
                           c->blockDimX, c->blockDimY, c->blockDimZ,
                           c->sharedMemBytes, c->hStream, kernelParams, extra);

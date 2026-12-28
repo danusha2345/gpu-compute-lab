@@ -14,6 +14,7 @@ pub mod graph_dag;
 pub mod graph_exec;
 pub mod graph_fuse;
 pub mod graph_store;
+pub mod launch_pack;
 pub mod lz4;
 pub mod mem_ops;
 pub mod prof;

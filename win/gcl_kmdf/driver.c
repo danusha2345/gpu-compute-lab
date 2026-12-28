@@ -4,6 +4,7 @@
 
 static const GUID GCL_BUS_IF_GUID = { 0x496B8280L, 0x6F25, 0x11D0, { 0xBE, 0xAF, 0x08, 0x00, 0x2B, 0xE2, 0x09, 0x2F } };
 #include "gcl6_uapi.h"
+#include "../../kernel/gcl_rs.h"
 typedef struct _GCL_RS_GPU_TOPO_INPUT {
     UINT32 boot0;
     UINT32 num_gpcs_reg;
@@ -346,25 +347,16 @@ static PVOID Gcl6MapMmioRegion(
     LARGE_INTEGER secOff;
     PVOID base = NULL;
 
+    struct gcl_rs_ioctl_mmio_view_plan viewPlan;
+
     *BaseOut = NULL;
-    if (!PhysAddr || !Bytes || !Bar0Pa || !Bar0Len) return NULL;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) return NULL;
-    if (PhysAddr < Bar0Pa || (PhysAddr - Bar0Pa) > Bar0Len || Bytes > Bar0Len - (PhysAddr - Bar0Pa)) {
+    if (gcl_rs_ioctl_plan_mmio_view(PhysAddr, Bytes, Bar0Pa, Bar0Len, &viewPlan) != GCL_RS_IOCTL_OK) {
         return NULL;
     }
-
-    alignedPa = PhysAddr & ~0xFFFFULL;
-    offsetInView = (SIZE_T)(PhysAddr & 0xFFFFULL);
-    viewSize = (offsetInView + Bytes + PAGE_SIZE - 1U) & ~((SIZE_T)PAGE_SIZE - 1U);
-    if (alignedPa < Bar0Pa || (alignedPa - Bar0Pa) > Bar0Len || viewSize > Bar0Len - (alignedPa - Bar0Pa)) {
-        /* Fallback to page-aligned offset if BAR0 itself is only 4 KiB-aligned. */
-        alignedPa = PhysAddr & ~((ULONGLONG)PAGE_SIZE - 1ULL);
-        offsetInView = (SIZE_T)(PhysAddr & ((ULONGLONG)PAGE_SIZE - 1ULL));
-        viewSize = (offsetInView + Bytes + PAGE_SIZE - 1U) & ~((SIZE_T)PAGE_SIZE - 1U);
-        if (alignedPa < Bar0Pa || (alignedPa - Bar0Pa) > Bar0Len || viewSize > Bar0Len - (alignedPa - Bar0Pa)) {
-            return NULL;
-        }
-    }
+    alignedPa = viewPlan.aligned_pa;
+    offsetInView = viewPlan.offset_in_view;
+    viewSize = viewPlan.view_size;
 
     RtlInitUnicodeString(&physName, L"\\Device\\PhysicalMemory");
     InitializeObjectAttributes(&oa, &physName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
@@ -959,28 +951,26 @@ static VOID Gcl6FillReadBoot0Reply(_In_ GCL6_DEV_EXT *ext, _Inout_updates_(8) UL
         }
         gcl_rs_decode_gpu_topo(&topoIn, &topoOut);
     }
-    rep[2] = (ULONGLONG)boot0;
-    rep[3] = (ULONGLONG)ext->Hw.BoardId;
-    rep[4] = (ULONGLONG)topoOut.sm_count;
-    rep[5] = topoOut.l2_bytes;
-    rep[6] = (ULONGLONG)topoOut.bus_bits;
-    rep[7] = topoOut.packed_counts;
+    (void)gcl_rs_ioctl_pack_boot0_reply(
+        rep, boot0, ext->Hw.BoardId, topoOut.sm_count,
+        topoOut.l2_bytes, topoOut.bus_bits, topoOut.packed_counts);
 }
 
 static VOID Gcl6FillMemInfoReply(_Inout_ GCL6_DEV_EXT *ext, _Inout_updates_(8) ULONGLONG rep[8])
 {
     ULONGLONG totalVram = ext->Hw.VramBytes ? ext->Hw.VramBytes : ext->VramBytes;
-    rep[2] = totalVram;
+    ULONGLONG hwFreeVram = 0ULL;
+    ULONGLONG poolOff = 0ULL;
     if (ext->Hw.VramReady) {
         /* GclHwQueryFreeVram acquires SubmitLock (FAST_MUTEX); caller must be at <= APC_LEVEL with no spinlock held. */
-        rep[3] = GclHwQueryFreeVram(&ext->Hw);
+        hwFreeVram = GclHwQueryFreeVram(&ext->Hw);
     } else {
-        ULONGLONG poolOff;
         WdfSpinLockAcquire(ext->HwLock);
         poolOff = ext->VramPoolOff;
         WdfSpinLockRelease(ext->HwLock);
-        rep[3] = (totalVram > poolOff) ? (totalVram - poolOff) : 0ULL;
     }
+    (void)gcl_rs_ioctl_pack_mem_info_reply(
+        rep, totalVram, ext->Hw.VramReady ? 1U : 0U, hwFreeVram, poolOff);
 }
 
 NTSTATUS Gcl6WdmIoctlPreprocess(_In_ WDFDEVICE Device, _Inout_ PIRP Irp)
@@ -988,14 +978,23 @@ NTSTATUS Gcl6WdmIoctlPreprocess(_In_ WDFDEVICE Device, _Inout_ PIRP Irp)
     PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
     if (sp->Parameters.DeviceIoControl.IoControlCode == IOCTL_GCL6_REQ &&
         sp->Parameters.DeviceIoControl.InputBufferLength >= sizeof(GCL6_REQ_PKT) &&
-        Irp->RequestorMode == UserMode &&
-        KeGetCurrentIrql() == PASSIVE_LEVEL &&
         Irp->AssociatedIrp.SystemBuffer != NULL) {
         GCL6_DEV_EXT *ext = Gcl6GetDevExt(Device);
         GCL6_REQ_PKT *req = (GCL6_REQ_PKT *)Irp->AssociatedIrp.SystemBuffer;
-        if (ext->Hw.HwReady && req->hdr_bytes >= 64U && req->rep_bytes >= 64U && req->hdr_ptr && req->rep_ptr) {
+        if (gcl_rs_ioctl_classify_preprocess_req(
+                1U,
+                sp->Parameters.DeviceIoControl.InputBufferLength,
+                (Irp->RequestorMode == UserMode) ? 1U : 0U,
+                (KeGetCurrentIrql() == PASSIVE_LEVEL) ? 1U : 0U,
+                1U,
+                ext->Hw.HwReady ? 1U : 0U,
+                req->hdr_ptr,
+                req->hdr_bytes,
+                req->rep_ptr,
+                req->rep_bytes) != 0U) {
             ULONGLONG hdr[8] = {0};
             BOOLEAN hdrOk = FALSE;
+            uint32_t preOp = GCL_RS_IOCTL_PREPROC_NONE;
             __try {
                 ProbeForRead((PVOID)(ULONG_PTR)req->hdr_ptr, 64, 1);
                 RtlCopyMemory(hdr, (PVOID)(ULONG_PTR)req->hdr_ptr, 64);
@@ -1003,15 +1002,16 @@ NTSTATUS Gcl6WdmIoctlPreprocess(_In_ WDFDEVICE Device, _Inout_ PIRP Irp)
             } __except (EXCEPTION_EXECUTE_HANDLER) {
                 hdrOk = FALSE;
             }
-            if (hdrOk && hdr[0] == GCL6_MAGIC &&
-                (hdr[1] == GCL6_OP_READ_BOOT0 || hdr[1] == GCL6_OP_MEM_INFO) &&
+            if (hdrOk) {
+                preOp = gcl_rs_ioctl_classify_preprocess_op(hdr);
+            }
+            if (preOp != GCL_RS_IOCTL_PREPROC_NONE &&
                 InterlockedCompareExchange(&ext->FastActive, 1, 0) == 0) {
                 if (ext->Hw.HwReady) {
                     ULONGLONG rep[8] = {0};
                     NTSTATUS status = STATUS_SUCCESS;
-                    rep[0] = 1ULL;
-                    rep[1] = hdr[1];
-                    if (hdr[1] == GCL6_OP_READ_BOOT0) {
+                    (void)gcl_rs_ioctl_pack_reply_hdr(rep, hdr[1]);
+                    if (preOp == GCL_RS_IOCTL_PREPROC_READ_BOOT0) {
                         Gcl6FillReadBoot0Reply(ext, rep);
                     } else {
                         Gcl6FillMemInfoReply(ext, rep);
@@ -1040,34 +1040,39 @@ NTSTATUS Gcl6WdmIoctlPreprocess(_In_ WDFDEVICE Device, _Inout_ PIRP Irp)
             NTSTATUS status = STATUS_INVALID_PARAMETER;
             GCL6_LAUNCH_EX *lex = &ext->FastLex;
             __try {
+                uint32_t copyParamBytes;
                 ProbeForRead(ubuf, sizeof(GCL6_LAUNCH_EX), 1);
                 RtlCopyMemory(lex, ubuf, FIELD_OFFSET(GCL6_LAUNCH_EX, params));
-                if (lex->param_bytes && lex->param_bytes <= sizeof(lex->params)) {
-                    RtlCopyMemory(lex->params, (PUCHAR)ubuf + FIELD_OFFSET(GCL6_LAUNCH_EX, params), lex->param_bytes);
+                copyParamBytes = gcl_rs_ioctl_clamp_launch_param_bytes(lex->param_bytes);
+                if (copyParamBytes != 0U) {
+                    RtlCopyMemory(lex->params, (PUCHAR)ubuf + FIELD_OFFSET(GCL6_LAUNCH_EX, params), copyParamBytes);
                 }
                 status = STATUS_SUCCESS;
             } __except (EXCEPTION_EXECUTE_HANDLER) {
                 status = STATUS_ACCESS_VIOLATION;
             }
             if (NT_SUCCESS(status)) {
-                if (lex->magic == GCL6_MAGIC && lex->prog_id >= 1 && lex->prog_id <= GCL6_MAX_PROGS &&
-                    ext->Progs[lex->prog_id - 1].Used) {
-                    PUCHAR codePtr = ext->Progs[lex->prog_id - 1].Code;
-                    ULONG codeBytes = ext->Progs[lex->prog_id - 1].TextLen;
-                    ULONG cb2Bytes = ext->Progs[lex->prog_id - 1].C2Len;
+                uint32_t progSlot = 0U;
+                if (gcl_rs_ioctl_validate_launch_req(
+                        sp->Parameters.DeviceIoControl.InputBufferLength,
+                        lex->magic, lex->prog_id, &progSlot) == GCL_RS_IOCTL_OK &&
+                    ext->Progs[progSlot].Used) {
+                    PUCHAR codePtr = ext->Progs[progSlot].Code;
+                    ULONG codeBytes = ext->Progs[progSlot].TextLen;
+                    ULONG cb2Bytes = ext->Progs[progSlot].C2Len;
                     ext->Seq++;
                     if (codePtr && codeBytes > 0) {
-                        if (ext->Progs[lex->prog_id - 1].CodeVa != 0ULL) {
+                        if (ext->Progs[progSlot].CodeVa != 0ULL) {
                             GCL_BATCH_META m;
                             RtlZeroMemory(&m, sizeof(m));
-                            m.CodeVa = ext->Progs[lex->prog_id - 1].CodeVa;
+                            m.CodeVa = ext->Progs[progSlot].CodeVa;
                             m.CodeBytes = codeBytes;
-                            m.Cb2Va = ext->Progs[lex->prog_id - 1].Cb2Va;
+                            m.Cb2Va = ext->Progs[progSlot].Cb2Va;
                             m.Cb2Bytes = cb2Bytes;
-                            m.Cb3Va = ext->Progs[lex->prog_id - 1].Cb3Va;
-                            m.Cb3Bytes = ext->Progs[lex->prog_id - 1].Cb3Bytes;
-                            m.Cb4Va = ext->Progs[lex->prog_id - 1].Cb4Va;
-                            m.Cb4Bytes = ext->Progs[lex->prog_id - 1].Cb4Bytes;
+                            m.Cb3Va = ext->Progs[progSlot].Cb3Va;
+                            m.Cb3Bytes = ext->Progs[progSlot].Cb3Bytes;
+                            m.Cb4Va = ext->Progs[progSlot].Cb4Va;
+                            m.Cb4Bytes = ext->Progs[progSlot].Cb4Bytes;
                             status = GclHwSubmitBatchMeta(&ext->Hw, lex, &m, 1U);
                         } else if (ext->Hw.Qmd0Init && ext->Hw.PushInit && !ext->Hw.DataDirty &&
                             !cb2Bytes && !lex->shared_bytes && !lex->lmem_bytes &&
@@ -1219,7 +1224,9 @@ VOID Gcl6EvtIoDeviceControl(
         status = WdfRequestRetrieveInputBuffer(Request, sizeof(GCL6_REQ_PKT), &buf, NULL);
         if (NT_SUCCESS(status)) {
             GCL6_REQ_PKT *req = (GCL6_REQ_PKT *)buf;
-            if (req->hdr_bytes >= 64 && req->rep_bytes >= 64 && req->hdr_ptr && req->rep_ptr) {
+            if (gcl_rs_ioctl_validate_req_pkt(
+                    InputBufferLength, req->hdr_ptr, req->hdr_bytes,
+                    req->rep_ptr, req->rep_bytes) == GCL_RS_IOCTL_OK) {
                 ULONGLONG hdr[8] = {0};
                 ULONGLONG rep[8] = {0};
                 __try {
@@ -1228,11 +1235,20 @@ VOID Gcl6EvtIoDeviceControl(
                 } __except (EXCEPTION_EXECUTE_HANDLER) {
                     status = STATUS_ACCESS_VIOLATION;
                 }
-                if (NT_SUCCESS(status) && hdr[0] == GCL6_MAGIC) {
-                    rep[0] = 1ULL;
-                    rep[1] = hdr[1];
+                if (NT_SUCCESS(status) && gcl_rs_ioctl_validate_req_hdr(hdr) == GCL_RS_IOCTL_OK) {
+                    (void)gcl_rs_ioctl_pack_reply_hdr(rep, hdr[1]);
                     if (hdr[1] == GCL6_OP_ALLOC_VRAM) {
-                        ULONGLONG alen = (hdr[2] + 4095ULL) & ~4095ULL;
+                        struct gcl_rs_ioctl_alloc_vram_plan avPlan;
+                        if (gcl_rs_ioctl_plan_alloc_vram(
+                                hdr[2], hdr[3],
+                                ext->Hw.HwReady ? 1U : 0U,
+                                ext->Hw.VramReady ? 1U : 0U,
+                                ext->DmaEnabler ? 1U : 0U,
+                                ext->Hw.VramFreeBase, ext->Hw.VramFreeLimit,
+                                &avPlan) != GCL_RS_IOCTL_OK) {
+                            status = STATUS_INVALID_PARAMETER;
+                        } else {
+                        ULONGLONG alen = avPlan.aligned_len;
                         WDFCOMMONBUFFER *chunks = NULL;
                         PUCHAR *chunkCpu = NULL;
                         ULONG chunkCount = 0;
@@ -1243,18 +1259,17 @@ VOID Gcl6EvtIoDeviceControl(
                         BOOLEAN isGpuVram = FALSE;
                         ULONG slot;
 
-                        if (ext->Hw.HwReady && ext->Hw.VramReady && alen > 0 &&
-                            alen <= (ext->Hw.VramFreeLimit - ext->Hw.VramFreeBase)) {
-                            BOOLEAN preferBar1 = (hdr[3] & 1ULL) != 0ULL;
-                            ext->Hw.MultiGpu = (GclActiveDeviceCount() > 1U) || ((hdr[3] & 2ULL) != 0ULL);
+                        if (avPlan.try_gpu_vram) {
+                            BOOLEAN preferBar1 = (avPlan.prefer_bar1 != 0U);
+                            ext->Hw.MultiGpu = (GclActiveDeviceCount() > 1U) || (avPlan.force_multi_gpu != 0U);
                             if (NT_SUCCESS(GclHwAllocVramEx(&ext->Hw, alen, preferBar1, &gpuVa, &vramPa, &vramPages))) {
                                 mapped = TRUE;
                                 isGpuVram = TRUE;
                             }
                         }
-                        if (!isGpuVram && ext->Hw.HwReady && ext->DmaEnabler && alen > 0 && alen <= ((ULONGLONG)GCL_MAX_USER_PAGES * 4096ULL)) {
-                            ULONG nPages = (ULONG)(alen / 4096ULL);
-                            ULONG nChunks = (ULONG)((alen + GCL6_DMA_CHUNK_BYTES - 1ULL) / GCL6_DMA_CHUNK_BYTES);
+                        if (!isGpuVram && avPlan.try_sysmem) {
+                            ULONG nPages = avPlan.sysmem_pages;
+                            ULONG nChunks = avPlan.sysmem_chunks;
                             ULONGLONG *pas = (ULONGLONG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, nPages * sizeof(ULONGLONG), 'pAlG');
                             chunks = (WDFCOMMONBUFFER *)ExAllocatePool2(POOL_FLAG_NON_PAGED, nChunks * sizeof(WDFCOMMONBUFFER), 'cBlG');
                             chunkCpu = (PUCHAR *)ExAllocatePool2(POOL_FLAG_NON_PAGED, nChunks * sizeof(PUCHAR), 'cPlG');
@@ -1300,7 +1315,7 @@ VOID Gcl6EvtIoDeviceControl(
                             WdfSpinLockAcquire(ext->HwLock);
                             {
                                 ULONGLONG totalVram = ext->Hw.VramBytes ? ext->Hw.VramBytes : ext->VramBytes;
-                                BOOLEAN fits = isGpuVram ? TRUE : (ext->VramPoolOff + alen <= totalVram);
+                                BOOLEAN fits = isGpuVram ? TRUE : (gcl_rs_ioctl_vram_pool_fits(ext->VramPoolOff, alen, totalVram) != 0U);
                                 slot = fits ? gcl_rs_buf_find_free_slot(ext->Bufs, GCL6_MAX_BUFS) : GCL_RS_BUF_NOT_FOUND;
                                 if (slot < GCL6_MAX_BUFS) {
                                     ext->Bufs[slot].Used = TRUE;
@@ -1332,6 +1347,7 @@ VOID Gcl6EvtIoDeviceControl(
                             ExFreePoolWithTag(chunks, 'cBlG');
                         }
                         if (chunkCpu) ExFreePoolWithTag(chunkCpu, 'cPlG');
+                        }
                     } else if (hdr[1] == GCL6_OP_FREE && hdr[2] >= 1 && hdr[2] <= GCL6_MAX_BUFS) {
                         NTSTATUS wst = GclHwWaitPending(&ext->Hw);
                         if (!NT_SUCCESS(wst)) {
@@ -1417,9 +1433,10 @@ VOID Gcl6EvtIoDeviceControl(
                     } else if (hdr[1] == GCL6_OP_MEM_INFO) {
                         Gcl6FillMemInfoReply(ext, rep);
                     } else if (hdr[1] == GCL6_OP_LOAD) {
-                        ULONG c2Len = (ULONG)hdr[3];
+                        struct gcl_rs_ioctl_load_plan lp;
                         ULONG putLen = req->put_bytes;
-                        if (putLen > 0 && putLen <= GCL6_PROG_ALLOC_BYTES && c2Len <= GCL_CB2_MAX_BYTES && c2Len < putLen && req->put_ptr) {
+                        if (gcl_rs_ioctl_plan_load(
+                                req->put_ptr, putLen, hdr[2], hdr[3], hdr[5], hdr[7], &lp) == GCL_RS_IOCTL_OK) {
                             PUCHAR kcode = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, putLen, '6LCG');
                             if (kcode) {
                                 __try {
@@ -1433,22 +1450,22 @@ VOID Gcl6EvtIoDeviceControl(
                                     PUCHAR oldCode = NULL;
                                     ULONGLONG codeVa = 0ULL, cb2Va = 0ULL;
                                     if (ext->Hw.HwReady) {
-                                        GclHwArenaAlloc(&ext->Hw, kcode, putLen - c2Len, c2Len, &codeVa, &cb2Va);
+                                        GclHwArenaAlloc(&ext->Hw, kcode, lp.text_len, lp.c2_len, &codeVa, &cb2Va);
                                     }
                                     WdfSpinLockAcquire(ext->HwLock);
                                     slot = ext->NextProgSlot % GCL6_MAX_PROGS;
                                     ext->NextProgSlot++;
                                     oldCode = ext->Progs[slot].Code;
                                     ext->Progs[slot].Code = kcode;
-                                    ext->Progs[slot].TextLen = putLen - c2Len;
-                                    ext->Progs[slot].C2Len = c2Len;
+                                    ext->Progs[slot].TextLen = lp.text_len;
+                                    ext->Progs[slot].C2Len = lp.c2_len;
                                     ext->Progs[slot].CodeVa = codeVa;
                                     ext->Progs[slot].Cb2Va = cb2Va;
                                     ext->Progs[slot].Cb3Va = hdr[4];
-                                    ext->Progs[slot].Cb3Bytes = (hdr[5] <= GCL_CB3_MAX_BYTES) ? (ULONG)hdr[5] : 0U;
+                                    ext->Progs[slot].Cb3Bytes = lp.cb3_bytes;
                                     ext->Progs[slot].Cb4Va = hdr[6];
-                                    ext->Progs[slot].Cb4Bytes = (hdr[7] <= GCL_CB4_MAX_BYTES) ? (ULONG)hdr[7] : 0U;
-                                    ext->Progs[slot].Native = (hdr[2] == 1ULL);
+                                    ext->Progs[slot].Cb4Bytes = lp.cb4_bytes;
+                                    ext->Progs[slot].Native = (lp.is_native != 0U);
                                     ext->Progs[slot].Owner = WdfRequestGetFileObject(Request);
                                     ext->Progs[slot].Used = TRUE;
                                     WdfSpinLockRelease(ext->HwLock);
@@ -1466,10 +1483,11 @@ VOID Gcl6EvtIoDeviceControl(
                             status = STATUS_INVALID_PARAMETER;
                         }
                     } else if (hdr[1] == GCL6_OP_LOAD_BATCH) {
-                        ULONG count = (ULONG)hdr[2];
-                        ULONG tableBytes = count * (ULONG)sizeof(GCL6_LOAD_BATCH_ITEM);
-                        if (count >= 1U && count <= 64U && req->put_ptr && req->put_bytes > tableBytes &&
-                            req->put_bytes <= (32U << 20)) {
+                        struct gcl_rs_ioctl_load_batch_plan lbp;
+                        if (gcl_rs_ioctl_plan_load_batch(
+                                hdr[2], req->put_ptr, req->put_bytes, hdr[5], hdr[7], &lbp) == GCL_RS_IOCTL_OK) {
+                            ULONG count = lbp.count;
+                            ULONG tableBytes = lbp.table_bytes;
                             PUCHAR blob = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, req->put_bytes, 'b6LG');
                             if (!blob) {
                                 status = STATUS_INSUFFICIENT_RESOURCES;
@@ -1493,9 +1511,8 @@ VOID Gcl6EvtIoDeviceControl(
                                         ULONGLONG codeVa = 0ULL, cb2Va = 0ULL;
                                         ULONG slot;
                                         PUCHAR oldCode = NULL;
-                                        if (tLen == 0U || tLen > GCL_CODE_MAX_BYTES || c2Len > GCL_CB2_MAX_BYTES ||
-                                            (ULONGLONG)tOff + tLen > req->put_bytes ||
-                                            (c2Len > 0U && (ULONGLONG)c2Off + c2Len > req->put_bytes)) {
+                                        if (gcl_rs_ioctl_validate_load_batch_item(
+                                                tOff, tLen, c2Off, c2Len, req->put_bytes) != GCL_RS_IOCTL_OK) {
                                             status = STATUS_INVALID_PARAMETER;
                                             break;
                                         }
@@ -1516,9 +1533,9 @@ VOID Gcl6EvtIoDeviceControl(
                                         ext->Progs[slot].CodeVa = codeVa;
                                         ext->Progs[slot].Cb2Va = cb2Va;
                                         ext->Progs[slot].Cb3Va = hdr[4];
-                                        ext->Progs[slot].Cb3Bytes = (hdr[5] <= GCL_CB3_MAX_BYTES) ? (ULONG)hdr[5] : 0U;
+                                        ext->Progs[slot].Cb3Bytes = lbp.cb3_bytes;
                                         ext->Progs[slot].Cb4Va = hdr[6];
-                                        ext->Progs[slot].Cb4Bytes = (hdr[7] <= GCL_CB4_MAX_BYTES) ? (ULONG)hdr[7] : 0U;
+                                        ext->Progs[slot].Cb4Bytes = lbp.cb4_bytes;
                                         ext->Progs[slot].Native = TRUE;
                                         ext->Progs[slot].Owner = owner;
                                         ext->Progs[slot].Used = TRUE;
@@ -1616,16 +1633,16 @@ VOID Gcl6EvtIoDeviceControl(
                         }
                     } else if (hdr[1] == GCL6_OP_UNLOAD) {
                         /* Each request names one program, not all modules. */
-                        ULONG id = (ULONG)hdr[2];
+                        uint32_t progSlot = 0U;
                         PUCHAR old = NULL;
-                        if (!id || id > GCL6_MAX_PROGS || id != hdr[2] ||
-                            !ext->Progs[id - 1U].Used ||
-                            ext->Progs[id - 1U].Owner != WdfRequestGetFileObject(Request)) {
+                        if (gcl_rs_ioctl_validate_prog_id(hdr[2], &progSlot) != GCL_RS_IOCTL_OK ||
+                            !ext->Progs[progSlot].Used ||
+                            ext->Progs[progSlot].Owner != WdfRequestGetFileObject(Request)) {
                             status = STATUS_INVALID_PARAMETER;
                         } else if (NT_SUCCESS(status = GclHwWaitPending(&ext->Hw))) {
                             ULONG i;
-                            old = ext->Progs[id - 1U].Code;
-                            RtlZeroMemory(&ext->Progs[id - 1U], sizeof(ext->Progs[0]));
+                            old = ext->Progs[progSlot].Code;
+                            RtlZeroMemory(&ext->Progs[progSlot], sizeof(ext->Progs[0]));
                             if (ext->Hw.LastCodePtr == old) {
                                 ext->Hw.LastCodePtr = NULL;
                                 ext->Hw.LastCodeBytes = 0U;
@@ -1641,9 +1658,9 @@ VOID Gcl6EvtIoDeviceControl(
                         }
                     } else if (hdr[1] == GCL6_OP_UNLOAD_BATCH) {
                         ULONG putLen = req->put_bytes;
-                        ULONG count = putLen / (ULONG)sizeof(ULONGLONG);
-                        if (req->put_ptr && (putLen % (ULONG)sizeof(ULONGLONG)) == 0U &&
-                            count >= 1U && count <= 1024U) {
+                        uint32_t countU32 = 0U;
+                        if (gcl_rs_ioctl_validate_unload_batch(req->put_ptr, putLen, &countU32) == GCL_RS_IOCTL_OK) {
+                            ULONG count = countU32;
                             ULONGLONG *ids = (ULONGLONG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, putLen, 'u6LG');
                             if (!ids) {
                                 status = STATUS_INSUFFICIENT_RESOURCES;
@@ -1661,14 +1678,13 @@ VOID Gcl6EvtIoDeviceControl(
                                     WDFFILEOBJECT owner = WdfRequestGetFileObject(Request);
                                     ULONG k, i, unloaded = 0U;
                                     for (k = 0U; k < count; k++) {
-                                        ULONGLONG rawId = ids[k];
-                                        ULONG id = (ULONG)rawId;
+                                        uint32_t progSlot = 0U;
                                         PUCHAR old = NULL;
-                                        if (id >= 1U && id <= GCL6_MAX_PROGS && (ULONGLONG)id == rawId) {
+                                        if (gcl_rs_ioctl_validate_prog_id(ids[k], &progSlot) == GCL_RS_IOCTL_OK) {
                                             WdfSpinLockAcquire(ext->HwLock);
-                                            if (ext->Progs[id - 1U].Used && ext->Progs[id - 1U].Owner == owner) {
-                                                old = ext->Progs[id - 1U].Code;
-                                                RtlZeroMemory(&ext->Progs[id - 1U], sizeof(ext->Progs[0]));
+                                            if (ext->Progs[progSlot].Used && ext->Progs[progSlot].Owner == owner) {
+                                                old = ext->Progs[progSlot].Code;
+                                                RtlZeroMemory(&ext->Progs[progSlot], sizeof(ext->Progs[0]));
                                                 if (ext->Hw.LastCodePtr == old) {
                                                     ext->Hw.LastCodePtr = NULL;
                                                     ext->Hw.LastCodeBytes = 0U;
@@ -1697,7 +1713,8 @@ VOID Gcl6EvtIoDeviceControl(
                         } else {
                             status = STATUS_INVALID_PARAMETER;
                         }
-                    } else if (hdr[1] == GCL6_OP_SET_CB3 && req->put_ptr && req->put_bytes > 0 && req->put_bytes <= GCL_CB3_MAX_BYTES) {
+                    } else if (hdr[1] == GCL6_OP_SET_CB3 &&
+                               gcl_rs_ioctl_validate_cb_upload(3U, req->put_ptr, req->put_bytes) == GCL_RS_IOCTL_OK) {
                         __try {
                             ProbeForRead((PVOID)(ULONG_PTR)req->put_ptr, req->put_bytes, 1);
                             RtlCopyMemory(ext->Cb3, (PVOID)(ULONG_PTR)req->put_ptr, req->put_bytes);
@@ -1707,7 +1724,8 @@ VOID Gcl6EvtIoDeviceControl(
                         } __except (EXCEPTION_EXECUTE_HANDLER) {
                             status = STATUS_ACCESS_VIOLATION;
                         }
-                    } else if (hdr[1] == GCL6_OP_SET_CB4 && req->put_ptr && req->put_bytes > 0 && req->put_bytes <= GCL_CB4_MAX_BYTES) {
+                    } else if (hdr[1] == GCL6_OP_SET_CB4 &&
+                               gcl_rs_ioctl_validate_cb_upload(4U, req->put_ptr, req->put_bytes) == GCL_RS_IOCTL_OK) {
                         __try {
                             ProbeForRead((PVOID)(ULONG_PTR)req->put_ptr, req->put_bytes, 1);
                             RtlCopyMemory(ext->Cb4, (PVOID)(ULONG_PTR)req->put_ptr, req->put_bytes);
@@ -1718,13 +1736,15 @@ VOID Gcl6EvtIoDeviceControl(
                             status = STATUS_ACCESS_VIOLATION;
                         }
                     } else if ((hdr[1] == GCL6_OP_GRAPH_BUILD || hdr[1] == GCL6_OP_GRAPH_UPDATE) && req->put_ptr) {
-                        BOOLEAN isUpd = (hdr[1] == GCL6_OP_GRAPH_UPDATE);
-                        ULONG inHandle = isUpd ? (ULONG)hdr[2] : 0U;
-                        ULONG count = isUpd ? (ULONG)hdr[3] : (ULONG)hdr[2];
-                        if (count < 2U || count > 2048U || req->put_bytes < (ULONGLONG)count * sizeof(GCL6_LAUNCH_EX)) {
+                        struct gcl_rs_ioctl_graph_plan gp;
+                        if (gcl_rs_ioctl_plan_graph_op(
+                                hdr[1], hdr[2], hdr[3], req->put_ptr, req->put_bytes, &gp) != GCL_RS_IOCTL_OK) {
                             status = STATUS_INVALID_PARAMETER;
                         } else {
-                            GCL6_LAUNCH_EX *items = (GCL6_LAUNCH_EX *)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)count * sizeof(GCL6_LAUNCH_EX), 'g6GB');
+                            BOOLEAN isUpd = (gp.is_update != 0U);
+                            ULONG inHandle = gp.in_handle;
+                            ULONG count = gp.count;
+                            GCL6_LAUNCH_EX *items = (GCL6_LAUNCH_EX *)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)gp.items_bytes, 'g6GB');
                             GCL_BATCH_META *metas = (GCL_BATCH_META *)ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)count * sizeof(GCL_BATCH_META), 'g6GM');
                             if (!items || !metas) {
                                 status = STATUS_INSUFFICIENT_RESOURCES;
@@ -1818,14 +1838,14 @@ VOID Gcl6EvtIoDeviceControl(
                             if (items) ExFreePoolWithTag(items, 'g6GB');
                         }
                     } else if (hdr[1] == GCL6_OP_GRAPH_DESTROY) {
-                        ULONG gh = (ULONG)hdr[2];
-                        if (!gh || gh > GCL_MAX_GRAPHS || gh != hdr[2] ||
-                            ext->GraphOwners[gh - 1U] != WdfRequestGetFileObject(Request)) {
+                        uint32_t gSlot = 0U;
+                        if (gcl_rs_ioctl_validate_graph_handle(hdr[2], &gSlot) != GCL_RS_IOCTL_OK ||
+                            ext->GraphOwners[gSlot] != WdfRequestGetFileObject(Request)) {
                             status = STATUS_INVALID_PARAMETER;
                         } else {
-                            status = GclHwGraphDestroy(&ext->Hw, gh);
+                            status = GclHwGraphDestroy(&ext->Hw, gSlot + 1U);
                             if (NT_SUCCESS(status)) {
-                                ext->GraphOwners[gh - 1U] = NULL;
+                                ext->GraphOwners[gSlot] = NULL;
                                 rep[2] = 1ULL;
                             }
                         }
@@ -1904,12 +1924,13 @@ VOID Gcl6EvtIoDeviceControl(
                     } else if (hdr[1] == GCL6_OP_VMM_FREE_PHYS) {
                         ULONGLONG physPa = 0ULL;
                         ULONG pages = 0U;
-                        if (hdr[2] >= 1ULL && hdr[2] <= GCL6_MAX_VMM_PHYS) {
+                        uint32_t vmmSlot = 0U;
+                        if (gcl_rs_ioctl_validate_vmm_phys_handle(hdr[2], &vmmSlot) == GCL_RS_IOCTL_OK) {
                             WdfSpinLockAcquire(ext->HwLock);
-                            if (ext->VmmPhys[hdr[2] - 1ULL].Used) {
-                                physPa = ext->VmmPhys[hdr[2] - 1ULL].PhysPa;
-                                pages = ext->VmmPhys[hdr[2] - 1ULL].Pages;
-                                RtlZeroMemory(&ext->VmmPhys[hdr[2] - 1ULL], sizeof(GCL6_VMM_PHYS));
+                            if (ext->VmmPhys[vmmSlot].Used) {
+                                physPa = ext->VmmPhys[vmmSlot].PhysPa;
+                                pages = ext->VmmPhys[vmmSlot].Pages;
+                                RtlZeroMemory(&ext->VmmPhys[vmmSlot], sizeof(GCL6_VMM_PHYS));
                             }
                             WdfSpinLockRelease(ext->HwLock);
                             if (pages) {
@@ -1920,18 +1941,28 @@ VOID Gcl6EvtIoDeviceControl(
                             status = STATUS_INVALID_PARAMETER;
                         }
                     } else if (hdr[1] == GCL6_OP_VMM_MAP) {
-                        ULONG pages = (ULONG)((hdr[4] + 4095ULL) / 4096ULL);
-                        status = GclHwVmmMap(&ext->Hw, hdr[2], hdr[3], pages);
-                        rep[2] = NT_SUCCESS(status) ? 1ULL : 0ULL;
-                    } else if (hdr[1] == GCL6_OP_VMM_UNMAP) {
-                        ULONG pages = (ULONG)((hdr[3] + 4095ULL) / 4096ULL);
-                        NTSTATUS wst = GclHwWaitPending(&ext->Hw);
-                        if (!NT_SUCCESS(wst)) {
-                            status = wst;
+                        uint32_t pagesU32 = 0U;
+                        if (gcl_rs_ioctl_vmm_bytes_to_pages(hdr[4], &pagesU32) != GCL_RS_IOCTL_OK) {
+                            status = STATUS_INVALID_PARAMETER;
                             rep[2] = 0ULL;
                         } else {
-                            GclHwVmmUnmap(&ext->Hw, hdr[2], pages);
-                            rep[2] = 1ULL;
+                            status = GclHwVmmMap(&ext->Hw, hdr[2], hdr[3], pagesU32);
+                            rep[2] = NT_SUCCESS(status) ? 1ULL : 0ULL;
+                        }
+                    } else if (hdr[1] == GCL6_OP_VMM_UNMAP) {
+                        uint32_t pagesU32 = 0U;
+                        if (gcl_rs_ioctl_vmm_bytes_to_pages(hdr[3], &pagesU32) != GCL_RS_IOCTL_OK) {
+                            status = STATUS_INVALID_PARAMETER;
+                            rep[2] = 0ULL;
+                        } else {
+                            NTSTATUS wst = GclHwWaitPending(&ext->Hw);
+                            if (!NT_SUCCESS(wst)) {
+                                status = wst;
+                                rep[2] = 0ULL;
+                            } else {
+                                GclHwVmmUnmap(&ext->Hw, hdr[2], pagesU32);
+                                rep[2] = 1ULL;
+                            }
                         }
                     } else if (hdr[1] == GCL6_OP_GRAPH_EXEC) {
                         ULONG handle = (ULONG)hdr[2];
@@ -1941,7 +1972,7 @@ VOID Gcl6EvtIoDeviceControl(
                     } else if (hdr[1] == GCL6_OP_PIN_USER) {
                         ULONGLONG uaddr = hdr[2];
                         ULONGLONG len = hdr[3];
-                        if (uaddr && len >= 4096ULL && len <= (64ULL << 20)) {
+                        if (gcl_rs_ioctl_validate_pin_user(uaddr, len) == GCL_RS_IOCTL_OK) {
                             PMDL mdl = IoAllocateMdl((PVOID)(ULONG_PTR)uaddr, (ULONG)len, FALSE, FALSE, NULL);
                             if (mdl) {
                                 __try {
@@ -1973,21 +2004,20 @@ VOID Gcl6EvtIoDeviceControl(
                         WdfSpinLockRelease(ext->HwLock);
                         rep[2] = 0ULL;
                     } else if (hdr[1] == GCL6_OP_PIN_UVA) {
-                        ULONGLONG uaddr = hdr[2];
-                        BOOLEAN cachedPin = ((hdr[3] & (1ULL << 63)) != 0ULL);
-                        ULONGLONG len = hdr[3] & ~(1ULL << 63);
-                        ULONGLONG base = uaddr & ~(ULONGLONG)(GCL_PG - 1ULL);
-                        ULONGLONG pageOff = uaddr - base;
-                        ULONGLONG totalBytes = (pageOff + len + GCL_PG - 1ULL) & ~(ULONGLONG)(GCL_PG - 1ULL);
-                        ULONGLONG totalPages = totalBytes / GCL_PG;
+                        struct gcl_rs_ioctl_pin_uva_plan uvaPlan;
                         ULONG slot;
                         WdfSpinLockAcquire(ext->HwLock);
                         slot = gcl_rs_uva_pin_find_free_slot(ext->UvaPins, GCL6_MAX_UVA_PINS);
                         WdfSpinLockRelease(ext->HwLock);
-                        if (!uaddr || !len || !ext->Hw.HwReady || slot >= GCL6_MAX_UVA_PINS ||
-                            totalBytes > ((ULONGLONG)GCL6_MAX_UVA_MDLS * GCL6_UVA_CHUNK_BYTES)) {
+                        if (gcl_rs_ioctl_plan_pin_uva(hdr[2], hdr[3], &uvaPlan) != GCL_RS_IOCTL_OK ||
+                            !ext->Hw.HwReady || slot >= GCL6_MAX_UVA_PINS) {
                             status = STATUS_INVALID_PARAMETER;
                         } else {
+                            BOOLEAN cachedPin = (uvaPlan.cached_pin != 0U);
+                            ULONGLONG base = uvaPlan.base;
+                            ULONGLONG pageOff = uvaPlan.page_off;
+                            ULONGLONG totalBytes = uvaPlan.total_bytes;
+                            ULONGLONG totalPages = uvaPlan.total_pages;
                             GCL6_UVA_PIN *p = &ext->UvaPins[slot];
                             ULONGLONG mapped = 0;
                             NTSTATUS pinSt = STATUS_SUCCESS;
@@ -2116,34 +2146,38 @@ VOID Gcl6EvtIoDeviceControl(
                         rep[5] = ext->Hw.HwReady ? (ULONGLONG)(LONG)bst : ((ULONGLONG)ext->Hw.Rpc[2] | ((ULONGLONG)ext->Hw.Rpc[3] << 32));
                         rep[6] = ((ULONGLONG)ext->Hw.VmWords[33] | ((ULONGLONG)ext->Hw.VmWords[34] << 32));
                         rep[7] = ((ULONGLONG)(ext->Hw.GrBacked | (ext->Hw.GrFreed << 4) | (ext->Hw.GrEnabled << 8)) | ((ULONGLONG)ext->Hw.VmWords[37] << 32));
-                                                            } else if (hdr[1] == GCL6_OP_MEDIA_SUBMIT && req->put_ptr && req->put_bytes >= 4 && req->put_bytes <= 2048 && (req->put_bytes & 3U) == 0U) {
-                        ULONG words[512];
-                        ULONG wc = (ULONG)(req->put_bytes >> 2);
-                        ULONG mTag = 0U;
-                        __try {
-                            ProbeForRead((PVOID)(ULONG_PTR)req->put_ptr, req->put_bytes, 4);
-                            RtlCopyMemory(words, (PVOID)(ULONG_PTR)req->put_ptr, req->put_bytes);
-                            status = STATUS_SUCCESS;
-                        } __except (EXCEPTION_EXECUTE_HANDLER) {
-                            status = STATUS_ACCESS_VIOLATION;
-                        }
-                        if (NT_SUCCESS(status)) {
-                            ULONGLONG mDiag[4] = { hdr[3], 0ULL, 0ULL, 0ULL };
-                            status = GclHwMediaSubmit(&ext->Hw, hdr[2] != 0ULL, words, wc, &mTag, mDiag);
-                            rep[2] = NT_SUCCESS(status) ? 1ULL : 0ULL;
-                            rep[3] = ((ULONGLONG)(ULONG)status << 32) | (ULONGLONG)mTag;
-                            rep[4] = mDiag[0];
-                            rep[5] = mDiag[1];
-                            rep[6] = mDiag[2];
-                            rep[7] = mDiag[3];
-                            if (status == STATUS_IO_TIMEOUT) status = STATUS_SUCCESS;
+                    } else if (hdr[1] == GCL6_OP_MEDIA_SUBMIT) {
+                        uint32_t wcU32 = 0U;
+                        if (gcl_rs_ioctl_validate_media_submit(req->put_ptr, req->put_bytes, &wcU32) == GCL_RS_IOCTL_OK) {
+                            ULONG words[512];
+                            ULONG wc = wcU32;
+                            ULONG mTag = 0U;
+                            __try {
+                                ProbeForRead((PVOID)(ULONG_PTR)req->put_ptr, req->put_bytes, 4);
+                                RtlCopyMemory(words, (PVOID)(ULONG_PTR)req->put_ptr, req->put_bytes);
+                                status = STATUS_SUCCESS;
+                            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                                status = STATUS_ACCESS_VIOLATION;
+                            }
+                            if (NT_SUCCESS(status)) {
+                                ULONGLONG mDiag[4] = { hdr[3], 0ULL, 0ULL, 0ULL };
+                                status = GclHwMediaSubmit(&ext->Hw, hdr[2] != 0ULL, words, wc, &mTag, mDiag);
+                                rep[2] = NT_SUCCESS(status) ? 1ULL : 0ULL;
+                                rep[3] = ((ULONGLONG)(ULONG)status << 32) | (ULONGLONG)mTag;
+                                rep[4] = mDiag[0];
+                                rep[5] = mDiag[1];
+                                rep[6] = mDiag[2];
+                                rep[7] = mDiag[3];
+                                if (status == STATUS_IO_TIMEOUT) status = STATUS_SUCCESS;
+                            }
                         }
                     } else if (hdr[1] == GCL6_OP_MEDIA_PING) {
                         ULONG mTag = 0U, mDb = 0U;
                         status = GclHwMediaPing(&ext->Hw, hdr[2] != 0ULL, &mTag, &mDb);
                         rep[2] = NT_SUCCESS(status) ? 1ULL : 0ULL;
                         rep[3] = ((ULONGLONG)mDb << 32) | (ULONGLONG)mTag;
-                    } else if (hdr[1] == GCL6_OP_TEX_SET && req->put_ptr && req->put_bytes >= 64) {
+                    } else if (hdr[1] == GCL6_OP_TEX_SET &&
+                               gcl_rs_ioctl_validate_tex_set(req->put_ptr, req->put_bytes) == GCL_RS_IOCTL_OK) {
                         UCHAR tmpTex[64];
                         __try {
                             ProbeForRead((PVOID)(ULONG_PTR)req->put_ptr, 64, 1);
@@ -2254,10 +2288,12 @@ VOID Gcl6EvtIoDeviceControl(
                         GclHwReadTelemetry(&ext->Hw, &rep[2]);
                     } else if (hdr[1] == GCL6_OP_RM_CONTROL) {
                         ULONG rmCmd = (ULONG)hdr[2];
-                        ULONG rmBytes = (ULONG)hdr[3];
-                        if (rmBytes > GCL6_RM_MAX_PARAMS || (rmBytes > 0U && (!req->put_ptr || req->put_bytes < rmBytes))) {
+                        uint32_t rmBytesU32 = 0U;
+                        if (gcl_rs_ioctl_validate_rm_control(
+                                hdr[3], req->put_ptr, req->put_bytes, &rmBytesU32) != GCL_RS_IOCTL_OK) {
                             status = STATUS_INVALID_PARAMETER;
                         } else {
+                            ULONG rmBytes = rmBytesU32;
                             PUCHAR kbuf = NULL;
                             if (rmBytes > 0U) {
                                 kbuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, rmBytes, 'rMcG');
@@ -2387,8 +2423,9 @@ VOID Gcl6EvtIoDeviceControl(
         status = WdfRequestRetrieveInputBuffer(Request, sizeof(GCL6_LAUNCH_EX), &buf, NULL);
         if (NT_SUCCESS(status)) {
             GCL6_LAUNCH_EX *ex = (GCL6_LAUNCH_EX *)buf;
-            if (ex->magic == GCL6_MAGIC && ex->prog_id >= 1 && ex->prog_id <= GCL6_MAX_PROGS &&
-                ext->Progs[ex->prog_id - 1].Used) {
+            uint32_t progSlot = 0U;
+            if (gcl_rs_ioctl_validate_launch_req(InputBufferLength, ex->magic, ex->prog_id, &progSlot) == GCL_RS_IOCTL_OK &&
+                ext->Progs[progSlot].Used) {
                 PUCHAR codePtr = NULL;
                 ULONG codeBytes = 0, cb2Bytes = 0;
                 BOOLEAN hwReady = ext->Hw.HwReady;
@@ -2396,9 +2433,9 @@ VOID Gcl6EvtIoDeviceControl(
                 ext->Seq++;
                 ex->rep[0] = 1ULL;
                 ex->rep[1] = ext->Seq;
-                codePtr = ext->Progs[ex->prog_id - 1].Code;
-                codeBytes = ext->Progs[ex->prog_id - 1].TextLen;
-                cb2Bytes = ext->Progs[ex->prog_id - 1].C2Len;
+                codePtr = ext->Progs[progSlot].Code;
+                codeBytes = ext->Progs[progSlot].TextLen;
+                cb2Bytes = ext->Progs[progSlot].C2Len;
 
                 if (hwReady && codePtr && codeBytes > 0) {
                     NTSTATUS kst = GclHwSubmitKernel(&ext->Hw, ex, codePtr, codeBytes,
@@ -2422,14 +2459,15 @@ VOID Gcl6EvtIoDeviceControl(
         status = WdfRequestRetrieveInputBuffer(Request, sizeof(GCL6_LAUNCH_BATCH), &buf, NULL);
         if (NT_SUCCESS(status)) {
             GCL6_LAUNCH_BATCH *b = (GCL6_LAUNCH_BATCH *)buf;
-            if (b->magic == GCL6_MAGIC && b->count >= 1 && b->count <= GCL_BATCH_SLOTS) {
+            struct gcl_rs_ioctl_launch_batch_plan lbp;
+            if (gcl_rs_ioctl_plan_launch_batch(InputBufferLength, b->magic, b->count, b->pad, &lbp) == GCL_RS_IOCTL_OK) {
                 BOOLEAN hwReady = ext->Hw.HwReady;
                 if (hwReady && b->items_ptr) {
                     GCL6_LAUNCH_EX *items = ext->BatchItems;
                     {
                         __try {
-                            ProbeForRead((PVOID)(ULONG_PTR)b->items_ptr, (SIZE_T)b->count * sizeof(GCL6_LAUNCH_EX), 1);
-                            RtlCopyMemory(items, (PVOID)(ULONG_PTR)b->items_ptr, (SIZE_T)b->count * sizeof(GCL6_LAUNCH_EX));
+                            ProbeForRead((PVOID)(ULONG_PTR)b->items_ptr, (SIZE_T)lbp.items_bytes, 1);
+                            RtlCopyMemory(items, (PVOID)(ULONG_PTR)b->items_ptr, (SIZE_T)lbp.items_bytes);
                             status = STATUS_SUCCESS;
                         } __except (EXCEPTION_EXECUTE_HANDLER) {
                             status = STATUS_ACCESS_VIOLATION;
@@ -2524,11 +2562,25 @@ VOID Gcl6EvtIoDeviceControl(
         status = WdfRequestRetrieveInputBuffer(Request, sizeof(GCL6_VRAM_XFER), &buf, NULL);
         if (NT_SUCCESS(status)) {
             GCL6_VRAM_XFER *xf = (GCL6_VRAM_XFER *)buf;
-            if (xf->magic == GCL6_MAGIC && (xf->is_write == GCL6_XFER_STAGE_WAIT || xf->is_write == 9U || xf->is_write == 10U ||
-                (xf->buf_id >= 1 && xf->buf_id <= GCL6_MAX_BUFS && ext->Bufs[xf->buf_id - 1].Used))) {
+            GCL6_BUF *binfo = (xf->buf_id >= 1 && xf->buf_id <= GCL6_MAX_BUFS) ? &ext->Bufs[xf->buf_id - 1] : NULL;
+            struct gcl_rs_ioctl_xfer_plan xp;
+            if (gcl_rs_ioctl_plan_vram_xfer(
+                    InputBufferLength,
+                    xf->magic,
+                    xf->buf_id,
+                    xf->is_write,
+                    xf->offset,
+                    xf->len,
+                    xf->user_ptr,
+                    (binfo && binfo->Used) ? 1U : 0U,
+                    (binfo && binfo->Used && binfo->IsGpuVram) ? 1U : 0U,
+                    (binfo && binfo->Used && binfo->ChunkCpu && binfo->ChunkCount) ? 1U : 0U,
+                    (binfo && binfo->Used) ? binfo->Len : 0ULL,
+                    ext->XferCpu ? 1U : 0U,
+                    &xp) == GCL_RS_IOCTL_OK) {
                 ULONGLONG done = 0;
-                GCL6_BUF *binfo = (xf->buf_id >= 1 && xf->buf_id <= GCL6_MAX_BUFS) ? &ext->Bufs[xf->buf_id - 1] : NULL;
-                if (xf->is_write != 7U && xf->is_write != 8U &&
+                BOOLEAN isWrite = (xp.is_write_dir != 0U);
+                if (xp.needs_wait_pending &&
                     (ext->Hw.PendingTag || ext->Hw.Ce2PendingTag ||
                      (ext->Hw.KernelSemBuf.Cpu && ((volatile ULONG *)(ext->Hw.KernelSemBuf.Cpu + 0x100))[2] == 1U))) {
                     status = GclHwWaitPending(&ext->Hw);
@@ -2538,16 +2590,15 @@ VOID Gcl6EvtIoDeviceControl(
                         return;
                     }
                 }
-                BOOLEAN isWrite = (xf->is_write == 1U || (xf->is_write & ~GCL6_XFER_STAGE_WAIT_OTHER) == GCL6_XFER_STAGE_H2D);
-                if (xf->is_write == 9U && xf->user_ptr && xf->len >= 1U && xf->len <= 1024U) {
+                if (xp.kind == GCL_RS_XFER_KIND_D2D_BATCH) {
                     GCL6_D2D_ITEM *ditems = (GCL6_D2D_ITEM *)ExAllocatePool2(
-                        POOL_FLAG_NON_PAGED, (SIZE_T)xf->len * sizeof(GCL6_D2D_ITEM), 'g6DB');
+                        POOL_FLAG_NON_PAGED, (SIZE_T)xp.copy_bytes, 'g6DB');
                     if (!ditems) {
                         status = STATUS_INSUFFICIENT_RESOURCES;
                     } else {
                         __try {
-                            ProbeForRead((PVOID)(ULONG_PTR)xf->user_ptr, (SIZE_T)xf->len * sizeof(GCL6_D2D_ITEM), 1);
-                            RtlCopyMemory(ditems, (PVOID)(ULONG_PTR)xf->user_ptr, (SIZE_T)xf->len * sizeof(GCL6_D2D_ITEM));
+                            ProbeForRead((PVOID)(ULONG_PTR)xf->user_ptr, (SIZE_T)xp.copy_bytes, 1);
+                            RtlCopyMemory(ditems, (PVOID)(ULONG_PTR)xf->user_ptr, (SIZE_T)xp.copy_bytes);
                             status = STATUS_SUCCESS;
                         } __except (EXCEPTION_EXECUTE_HANDLER) {
                             status = STATUS_ACCESS_VIOLATION;
@@ -2558,7 +2609,7 @@ VOID Gcl6EvtIoDeviceControl(
                         }
                         ExFreePoolWithTag(ditems, 'g6DB');
                     }
-                } else if (xf->is_write == 10U && xf->user_ptr && xf->len == sizeof(GCL6_D2D_2D)) {
+                } else if (xp.kind == GCL_RS_XFER_KIND_D2D_2D) {
                     GCL6_D2D_2D d2d;
                     __try {
                         ProbeForRead((PVOID)(ULONG_PTR)xf->user_ptr, sizeof(d2d), 1);
@@ -2572,36 +2623,34 @@ VOID Gcl6EvtIoDeviceControl(
                         status = GclHwCeCopy2D(&ext->Hw, &d2d, async2d);
                         if (NT_SUCCESS(status)) done = sizeof(d2d);
                     }
-                } else if (xf->is_write == 5U && binfo && binfo->IsGpuVram && xf->user_ptr && xf->len) {
+                } else if (xp.kind == GCL_RS_XFER_KIND_D2D_VRAM_TO_UVA && binfo) {
                     /* Device-to-Device / VRAM-to-UVA GPU copy: buf_id+offset -> user_ptr (dst GPU VA) */
                     BOOLEAN dstIsSys;
                     WdfSpinLockAcquire(ext->HwLock);
                     dstIsSys = (gcl_rs_uva_pin_find_by_va(ext->UvaPins, GCL6_MAX_UVA_PINS, xf->user_ptr) < GCL6_MAX_UVA_PINS) ? TRUE : FALSE;
                     WdfSpinLockRelease(ext->HwLock);
-                    status = GclHwCopyD2DEx(&ext->Hw, binfo->Va + xf->offset, xf->user_ptr, xf->len, dstIsSys);
-                    if (NT_SUCCESS(status)) done = xf->len;
-                } else if (xf->is_write == 6U && binfo && binfo->IsGpuVram && xf->user_ptr && xf->len) {
+                    status = GclHwCopyD2DEx(&ext->Hw, binfo->Va + xf->offset, xf->user_ptr, xp.copy_bytes, dstIsSys);
+                    if (NT_SUCCESS(status)) done = xp.copy_bytes;
+                } else if (xp.kind == GCL_RS_XFER_KIND_D2D_UVA_TO_VRAM && binfo) {
                     /* UVA-to-VRAM zero-MDL GPU copy via hardware CE DMA: user_ptr (src GPU VA) -> buf_id+offset */
-                    status = GclHwCopyD2DEx(&ext->Hw, xf->user_ptr, binfo->Va + xf->offset, xf->len, TRUE);
-                    if (NT_SUCCESS(status)) done = xf->len;
-                } else if (xf->is_write == 7U && binfo && binfo->IsGpuVram && xf->user_ptr && xf->len) {
+                    status = GclHwCopyD2DEx(&ext->Hw, xf->user_ptr, binfo->Va + xf->offset, xp.copy_bytes, TRUE);
+                    if (NT_SUCCESS(status)) done = xp.copy_bytes;
+                } else if (xp.kind == GCL_RS_XFER_KIND_ASYNC_UVA_TO_VRAM && binfo) {
                     /* Async UVA-to-VRAM hardware CE DMA (zero CPU wait; returns tag in xf->offset) */
                     ULONG ceTag = 0U;
-                    status = GclHwCeCopyAsync(&ext->Hw, xf->user_ptr, binfo->Va + xf->offset, xf->len, &ceTag);
-                    if (NT_SUCCESS(status)) { done = xf->len; xf->offset = (ULONGLONG)ceTag; }
-                } else if (xf->is_write == 8U && binfo && binfo->IsGpuVram && xf->user_ptr && xf->len) {
+                    status = GclHwCeCopyAsync(&ext->Hw, xf->user_ptr, binfo->Va + xf->offset, xp.copy_bytes, &ceTag);
+                    if (NT_SUCCESS(status)) { done = xp.copy_bytes; xf->offset = (ULONGLONG)ceTag; }
+                } else if (xp.kind == GCL_RS_XFER_KIND_ASYNC_VRAM_TO_UVA && binfo) {
                     /* Async VRAM-to-UVA hardware CE DMA (zero CPU wait; returns tag in xf->offset) */
                     ULONG ceTag = 0U;
-                    status = GclHwCeCopyAsync(&ext->Hw, binfo->Va + xf->offset, xf->user_ptr, xf->len, &ceTag);
-                    if (NT_SUCCESS(status)) { done = xf->len; xf->offset = (ULONGLONG)ceTag; }
-                } else if (xf->user_ptr && xf->len && (xf->is_write == 0U || xf->is_write == 1U || (xf->is_write & ~GCL6_XFER_STAGE_WAIT_OTHER) == GCL6_XFER_STAGE_H2D || (xf->is_write & ~GCL6_XFER_STAGE_WAIT_OTHER) == GCL6_XFER_STAGE_D2H) && binfo && binfo->IsGpuVram) {
-                    ULONGLONG maxLen = (binfo->Len > xf->offset) ? (binfo->Len - xf->offset) : 0ULL;
-                    ULONGLONG total = (xf->len < maxLen) ? xf->len : maxLen;
+                    status = GclHwCeCopyAsync(&ext->Hw, binfo->Va + xf->offset, xf->user_ptr, xp.copy_bytes, &ceTag);
+                    if (NT_SUCCESS(status)) { done = xp.copy_bytes; xf->offset = (ULONGLONG)ceTag; }
+                } else if (xp.kind == GCL_RS_XFER_KIND_HOST_GPU_VRAM && binfo) {
+                    ULONGLONG total = xp.copy_bytes;
                     status = GclHwCopyVram(&ext->Hw, binfo->Va, xf->offset, (PVOID)(ULONG_PTR)xf->user_ptr, total, isWrite);
                     if (NT_SUCCESS(status)) done = total;
-                } else if (xf->user_ptr && xf->len && (xf->is_write == 0U || xf->is_write == 1U || (xf->is_write & ~GCL6_XFER_STAGE_WAIT_OTHER) == GCL6_XFER_STAGE_H2D || (xf->is_write & ~GCL6_XFER_STAGE_WAIT_OTHER) == GCL6_XFER_STAGE_D2H) && binfo && binfo->ChunkCpu && binfo->ChunkCount) {
-                    ULONGLONG maxLen = (binfo->Len > xf->offset) ? (binfo->Len - xf->offset) : 0ULL;
-                    ULONGLONG total = (xf->len < maxLen) ? xf->len : maxLen;
+                } else if (xp.kind == GCL_RS_XFER_KIND_HOST_SYSMEM_CHUNKS && binfo) {
+                    ULONGLONG total = xp.copy_bytes;
                     ULONGLONG curOff = xf->offset;
                     ULONGLONG copied = 0;
                     __try {
@@ -2622,8 +2671,8 @@ VOID Gcl6EvtIoDeviceControl(
                     } __except (EXCEPTION_EXECUTE_HANDLER) {
                         status = STATUS_ACCESS_VIOLATION;
                     }
-                } else if (xf->user_ptr && xf->len && ext->XferCpu && xf->is_write != GCL6_XFER_STAGE_WAIT) {
-                    ULONGLONG chunk = xf->len < GCL6_XFER_BYTES ? xf->len : GCL6_XFER_BYTES;
+                } else if (xp.kind == GCL_RS_XFER_KIND_HOST_STAGE_BUF && ext->XferCpu) {
+                    ULONGLONG chunk = xp.copy_bytes;
                     __try {
                         if (isWrite) {
                             ProbeForRead((PVOID)(ULONG_PTR)xf->user_ptr, (SIZE_T)chunk, 1);
@@ -2637,12 +2686,11 @@ VOID Gcl6EvtIoDeviceControl(
                         status = STATUS_ACCESS_VIOLATION;
                     }
                 } else {
-                    done = xf->len;
+                    done = xp.copy_bytes;
                 }
                 if (NT_SUCCESS(status)) {
                     WdfSpinLockAcquire(ext->HwLock);
-                    if (xf->is_write != GCL6_XFER_STAGE_WAIT && ((xf->is_write & ~GCL6_XFER_STAGE_WAIT_OTHER) == GCL6_XFER_STAGE_D2H ||
-                        (xf->is_write & ~GCL6_XFER_STAGE_WAIT_OTHER) == GCL6_XFER_STAGE_H2D)) {
+                    if (xp.bumps_seq) {
                         ext->Seq++;
                     }
                     xf->rep = done;

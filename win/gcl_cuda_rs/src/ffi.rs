@@ -1073,70 +1073,213 @@ pub unsafe extern "C" fn gcl_cuda_rs_pack_launch_params(
     let Some(dst) = (unsafe { slice_from_raw_mut(out_params, out_cap) }) else {
         return;
     };
-    if !kernel_params.is_null() {
-        if !kernel_params.is_aligned() || nparams == 0 {
-            return;
+    unsafe {
+        crate::launch_pack::pack_launch_params_raw(
+            dst,
+            kparams,
+            nparams,
+            kernel_params,
+            extra,
+            io_param_bytes,
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_validate_launch_dims(
+    dims: *const crate::launch_pack::GclLaunchDims,
+) -> i32 {
+    if dims.is_null() || !dims.is_aligned() {
+        return crate::launch_pack::CUDA_ERROR_INVALID_VALUE;
+    }
+    crate::launch_pack::validate_launch_dims(unsafe { &*dims })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_parse_launch_attrs(
+    attrs: *const crate::launch_pack::GclLaunchAttrRaw,
+    num_attrs: u32,
+    out_cx: *mut u32,
+    out_cy: *mut u32,
+    out_cz: *mut u32,
+    out_non_portable: *mut u32,
+) -> i32 {
+    let n = num_attrs as usize;
+    if n == 0 {
+        if !out_cx.is_null() && out_cx.is_aligned() {
+            unsafe { out_cx.write(0) };
         }
-        let Some(kps) = (unsafe { slice_from_raw(kparams, nparams as usize) }) else {
-            return;
-        };
-        for kp in kps {
-            let off = kp.off as usize;
-            let sz = kp.sz as usize;
-            let Some(end) = off.checked_add(sz) else {
-                continue;
-            };
-            if sz == 0 || end > dst.len() {
-                continue;
-            }
-            let arg_ptr = unsafe { *kernel_params.add(kp.ord as usize) };
-            if !arg_ptr.is_null() {
-                let src = unsafe { slice::from_raw_parts(arg_ptr, sz) };
-                dst[off..end].copy_from_slice(src);
-            }
+        if !out_cy.is_null() && out_cy.is_aligned() {
+            unsafe { out_cy.write(0) };
         }
-    } else if !extra.is_null() && extra.is_aligned() {
-        let mut buf_ptr: *const u8 = core::ptr::null();
-        let mut buf_sz: usize = 0;
-        let mut i = 0usize;
-        while i < 64 {
-            let tag_ptr = unsafe { *extra.add(i) };
-            if tag_ptr.is_null() {
-                break; // CU_LAUNCH_PARAM_END
-            }
-            let tag = tag_ptr as usize;
-            if tag == 1 {
-                // CU_LAUNCH_PARAM_BUFFER_POINTER
-                let val_ptr = unsafe { *extra.add(i + 1) };
-                if val_ptr.is_null() {
-                    buf_ptr = core::ptr::null();
-                    break;
-                }
-                buf_ptr = val_ptr;
-                i += 2;
-            } else if tag == 2 {
-                // CU_LAUNCH_PARAM_BUFFER_SIZE
-                let val_ptr = unsafe { *extra.add(i + 1) };
-                if val_ptr.is_null() {
-                    break;
-                }
-                buf_sz = unsafe { (val_ptr as *const usize).read_unaligned() };
-                i += 2;
-            } else {
-                i += 1;
-            }
+        if !out_cz.is_null() && out_cz.is_aligned() {
+            unsafe { out_cz.write(0) };
         }
-        if !buf_ptr.is_null() && buf_sz > 0 {
-            let copy_len = buf_sz.min(dst.len());
-            let src = unsafe { slice::from_raw_parts(buf_ptr, copy_len) };
-            dst[..copy_len].copy_from_slice(src);
-            if !io_param_bytes.is_null() && io_param_bytes.is_aligned() {
-                unsafe {
-                    io_param_bytes.write(copy_len as u32);
-                }
+        if !out_non_portable.is_null() && out_non_portable.is_aligned() {
+            unsafe { out_non_portable.write(0) };
+        }
+        return crate::launch_pack::CUDA_SUCCESS;
+    }
+    if n > crate::launch_pack::MAX_LAUNCH_ATTRS {
+        return crate::launch_pack::CUDA_ERROR_INVALID_VALUE;
+    }
+    let Some(slice) = (unsafe { slice_from_raw(attrs, n) }) else {
+        return crate::launch_pack::CUDA_ERROR_INVALID_VALUE;
+    };
+    let (cx, cy, cz, np) = crate::launch_pack::parse_launch_attrs(slice);
+    if !out_cx.is_null() && out_cx.is_aligned() {
+        unsafe { out_cx.write(cx) };
+    }
+    if !out_cy.is_null() && out_cy.is_aligned() {
+        unsafe { out_cy.write(cy) };
+    }
+    if !out_cz.is_null() && out_cz.is_aligned() {
+        unsafe { out_cz.write(cz) };
+    }
+    if !out_non_portable.is_null() && out_non_portable.is_aligned() {
+        unsafe { out_non_portable.write(np) };
+    }
+    crate::launch_pack::CUDA_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_parse_launch_extra(
+    extra: *const *const u8,
+    out: *mut crate::launch_pack::GclExtraParamBuf,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    match unsafe { crate::launch_pack::parse_extra_raw(extra) } {
+        Some((ptr, sz)) => {
+            unsafe {
+                out.write(crate::launch_pack::GclExtraParamBuf {
+                    buf_ptr: ptr as usize,
+                    buf_size: sz,
+                    valid: 1,
+                    pad: 0,
+                });
             }
+            1
+        }
+        None => {
+            unsafe { out.write(crate::launch_pack::GclExtraParamBuf::default()) };
+            0
         }
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ext_cb0_layout(
+    param_cbank_off: u32,
+    param_bytes: u32,
+    out: *mut crate::launch_pack::GclExtCb0Layout,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    unsafe {
+        out.write(crate::launch_pack::ext_cb0_layout(
+            param_cbank_off,
+            param_bytes,
+        ));
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_validate_const3_sym(
+    sym: *const crate::fatbin::Elf64SymbolInfo,
+    cubin_len: usize,
+) -> i32 {
+    if sym.is_null() || !sym.is_aligned() {
+        return -1;
+    }
+    crate::launch_pack::validate_const3_sym(unsafe { &*sym }, cubin_len)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_global_init_copy_range(
+    sym: *const crate::fatbin::Elf64SymbolInfo,
+    cubin_len: usize,
+    out_off: *mut usize,
+    out_len: *mut usize,
+) -> i32 {
+    if sym.is_null() || !sym.is_aligned() {
+        return 0;
+    }
+    match crate::launch_pack::global_init_copy_range(unsafe { &*sym }, cubin_len) {
+        Some((off, len)) => {
+            if !out_off.is_null() && out_off.is_aligned() {
+                unsafe { out_off.write(off) };
+            }
+            if !out_len.is_null() && out_len.is_aligned() {
+                unsafe { out_len.write(len) };
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_glob_cache_lookup(
+    mod_handle: u64,
+    dev: i32,
+    name: *const u8,
+    name_len: usize,
+    out_va: *mut u64,
+    out_sz: *mut usize,
+) -> i32 {
+    let Some(nm) = (unsafe { slice_from_raw(name, name_len) }) else {
+        return 0;
+    };
+    match crate::launch_pack::global_sym_cache_lookup(mod_handle, dev, nm) {
+        Some((va, sz)) => {
+            if !out_va.is_null() && out_va.is_aligned() {
+                unsafe { out_va.write(va) };
+            }
+            if !out_sz.is_null() && out_sz.is_aligned() {
+                unsafe { out_sz.write(sz) };
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_glob_cache_insert(
+    mod_handle: u64,
+    dev: i32,
+    name: *const u8,
+    name_len: usize,
+    va: u64,
+    sz: usize,
+) -> i32 {
+    let Some(nm) = (unsafe { slice_from_raw(name, name_len) }) else {
+        return 0;
+    };
+    i32::from(crate::launch_pack::global_sym_cache_insert(
+        mod_handle, dev, nm, va, sz,
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_glob_cache_drain_module(
+    mod_handle: u64,
+    out_evict: *mut crate::launch_pack::GclGlobEvict,
+    cap: usize,
+) -> usize {
+    let Some(dst) = (unsafe { slice_from_raw_mut(out_evict, cap) }) else {
+        return 0;
+    };
+    crate::launch_pack::global_sym_cache_drain_module(mod_handle, dst)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_glob_cache_clear() {
+    crate::launch_pack::global_sym_cache_clear();
 }
 
 #[unsafe(no_mangle)]
@@ -4155,6 +4298,121 @@ mod tests {
             );
         }
         assert_eq!(pb3, 0);
+    }
+
+    #[test]
+    fn launch_pack_ffi_roundtrip_and_null_safety() {
+        use crate::launch_pack::{
+            GclExtCb0Layout, GclExtraParamBuf, GclGlobEvict, GclLaunchAttrRaw, GclLaunchDims,
+            CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
+        };
+        use core::ptr;
+
+        // 1. Launch dims validation
+        assert_eq!(gcl_cuda_rs_validate_launch_dims(ptr::null()), 1);
+        let mut dims = GclLaunchDims {
+            gx: 8,
+            gy: 2,
+            gz: 1,
+            bx: 256,
+            by: 1,
+            bz: 1,
+            dyn_smem: 16_384,
+            static_smem: 1024,
+            cluster_x: 2,
+            cluster_y: 1,
+            cluster_z: 1,
+            cc_major: 9,
+            cc_minor: 0,
+            max_smem_override: 0,
+            non_portable_cluster: 0,
+            pad: 0,
+        };
+        assert_eq!(gcl_cuda_rs_validate_launch_dims(&dims), 0);
+        dims.cc_major = 8; // pre-Hopper rejects cluster > 1
+        assert_eq!(gcl_cuda_rs_validate_launch_dims(&dims), 1);
+
+        // 2. Launch attributes parsing
+        let mut attr = GclLaunchAttrRaw::default();
+        attr.id = CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
+        attr.value[0..4].copy_from_slice(&4u32.to_le_bytes());
+        attr.value[4..8].copy_from_slice(&2u32.to_le_bytes());
+        attr.value[8..12].copy_from_slice(&1u32.to_le_bytes());
+        let (mut cx, mut cy, mut cz, mut np) = (0u32, 0u32, 0u32, 0u32);
+        assert_eq!(
+            gcl_cuda_rs_parse_launch_attrs(&attr, 1, &mut cx, &mut cy, &mut cz, &mut np),
+            0
+        );
+        assert_eq!((cx, cy, cz, np), (4, 2, 1, 0));
+        assert_eq!(
+            gcl_cuda_rs_parse_launch_attrs(ptr::null(), 1, &mut cx, &mut cy, &mut cz, &mut np),
+            1
+        );
+
+        // 3. Extra buffer parser
+        let payload = [1u8, 2, 3, 4];
+        let sz: usize = payload.len();
+        let extra: [*const u8; 5] = [
+            1usize as *const u8,
+            payload.as_ptr(),
+            2usize as *const u8,
+            (&sz as *const usize) as *const u8,
+            ptr::null(),
+        ];
+        let mut parsed = GclExtraParamBuf::default();
+        unsafe {
+            assert_eq!(gcl_cuda_rs_parse_launch_extra(extra.as_ptr(), &mut parsed), 1);
+        }
+        assert_eq!(parsed.valid, 1);
+        assert_eq!(parsed.buf_ptr, payload.as_ptr() as usize);
+        assert_eq!(parsed.buf_size, 4);
+
+        // 4. Extended CB0 layout
+        let mut cb0 = GclExtCb0Layout::default();
+        assert_eq!(gcl_cuda_rs_ext_cb0_layout(0, 512, &mut cb0), 1);
+        assert_eq!(cb0.cboff, 0x160);
+        assert_eq!(cb0.total_cb0, 0x400);
+
+        // 5. Const3 & global init range validation
+        let sym = crate::fatbin::Elf64SymbolInfo {
+            st_value: 32,
+            st_size: 16,
+            sec_offset: 64,
+            sec_size: 128,
+            sec_type: 1,
+            st_shndx: 2,
+            st_info: 1,
+            is_constant3: 1,
+        };
+        assert_eq!(gcl_cuda_rs_validate_const3_sym(&sym, 512), 1);
+        let (mut ioff, mut ilen) = (0usize, 0usize);
+        assert_eq!(
+            gcl_cuda_rs_global_init_copy_range(&sym, 512, &mut ioff, &mut ilen),
+            1
+        );
+        assert_eq!((ioff, ilen), (96, 16));
+
+        // 6. Global symbol cache FFI roundtrip
+        gcl_cuda_rs_glob_cache_clear();
+        let name = b"dev_const_tbl";
+        assert_eq!(
+            gcl_cuda_rs_glob_cache_insert(0xCAFE, 0, name.as_ptr(), name.len(), 0x1000_2000, 64),
+            1
+        );
+        let (mut va, mut gsz) = (0u64, 0usize);
+        assert_eq!(
+            gcl_cuda_rs_glob_cache_lookup(0xCAFE, 0, name.as_ptr(), name.len(), &mut va, &mut gsz),
+            1
+        );
+        assert_eq!((va, gsz), (0x1000_2000, 64));
+        let mut ev = [GclGlobEvict::default(); 4];
+        assert_eq!(gcl_cuda_rs_glob_cache_drain_module(0xCAFE, ev.as_mut_ptr(), 4), 1);
+        assert_eq!(ev[0].va, 0x1000_2000);
+        assert_eq!(ev[0].dev, 0);
+        assert_eq!(
+            gcl_cuda_rs_glob_cache_lookup(0xCAFE, 0, name.as_ptr(), name.len(), &mut va, &mut gsz),
+            0
+        );
     }
 
     #[test]

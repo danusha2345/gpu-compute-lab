@@ -16,6 +16,7 @@ $crates = @(
   "$repo\win\gcl_cuda_rs\Cargo.toml",
   "$repo\win\gcl_nvml_rs\Cargo.toml",
   "$repo\win\gcl_video_rs\Cargo.toml",
+  "$repo\win\gcl_cudart_rs\Cargo.toml",
   "$repo\win\gcl_intel_rs\Cargo.toml",
   "$repo\win\gcl_amd_rs\Cargo.toml"
 )
@@ -27,6 +28,9 @@ foreach ($c in $crates) {
 Write-Host "--- cargo test --lib (root) ---"
 cargo test --lib --manifest-path "$repo\Cargo.toml"
 if ($LASTEXITCODE -ne 0) { throw "root cargo test failed" }
+Write-Host "--- cargo test --test pci_policy ---"
+cargo test --test pci_policy --manifest-path "$repo\Cargo.toml"
+if ($LASTEXITCODE -ne 0) { throw "pci_policy test failed" }
 
 Write-Host "`n================ [2/4] VIRTUAL MULTI-VENDOR & P2P-LLM BENCH ================"
 cargo run --quiet --manifest-path "$repo\Cargo.toml" -- bench p2p-virt - 2048 9 3

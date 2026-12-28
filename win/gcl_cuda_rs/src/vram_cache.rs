@@ -1,7 +1,7 @@
 //! Bounded `#![no_std]` per-device VRAM free-list cache for `gcl_nvcuda.c`.
 //!
 //! Caches freed private VRAM buffer records `(buf_id, va, vram_pa, size)` for
-//! small/medium allocations (`size <= 4 MiB`) so hot `cuMemAlloc_v2`/`cuMemFree_v2`
+//! small/medium allocations (`size <= 16 MiB`) so hot `cuMemAlloc_v2`/`cuMemFree_v2`
 //! cycles avoid round-tripping `GCL6_OP_ALLOC_VRAM` / `GCL6_OP_FREE` KMD IOCTLs.
 //!
 //! Lock ordering contract:
@@ -14,13 +14,13 @@ use crate::spinlock::SpinLock;
 pub const VRAM_CACHE_MAX_DEVS: usize = 16;
 
 /// Maximum cached free-list entries per device.
-pub const VRAM_CACHE_MAX_ENTRIES_PER_DEV: usize = 64;
+pub const VRAM_CACHE_MAX_ENTRIES_PER_DEV: usize = 128;
 
-/// Maximum size of a single cached VRAM allocation (4 MiB).
-pub const VRAM_CACHE_MAX_ENTRY_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum size of a single cached VRAM allocation (16 MiB).
+pub const VRAM_CACHE_MAX_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Maximum aggregate cached VRAM bytes per device (32 MiB).
-pub const VRAM_CACHE_MAX_BYTES_PER_DEV: u64 = 32 * 1024 * 1024;
+/// Maximum aggregate cached VRAM bytes per device (128 MiB).
+pub const VRAM_CACHE_MAX_BYTES_PER_DEV: u64 = 128 * 1024 * 1024;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct VramCacheEntry {
@@ -228,9 +228,9 @@ mod tests {
         assert!(!c.try_push(0, 0x1000, 0, 4096)); // zero buf_id
         assert!(!c.try_push(1, 0, 0, 4096)); // zero va
         assert!(!c.try_push(1, 0x1000, 0, 0)); // zero size
-        assert!(!c.try_push(1, 0x1000, 0, VRAM_CACHE_MAX_ENTRY_BYTES + 1)); // > 4 MiB
+        assert!(!c.try_push(1, 0x1000, 0, VRAM_CACHE_MAX_ENTRY_BYTES + 1)); // > 16 MiB
 
-        // Exact 4 MiB boundary is accepted.
+        // Exact 16 MiB boundary is accepted.
         assert!(c.try_push(10, 0x10_0000, 0x20_0000, VRAM_CACHE_MAX_ENTRY_BYTES));
         // Duplicate buf_id or duplicate va rejected.
         assert!(!c.try_push(10, 0x99_0000, 0, 4096));
@@ -241,12 +241,12 @@ mod tests {
 
     #[test]
     fn byte_budget_and_slot_budget_limits() {
-        // Byte budget: 8 * 4 MiB = 32 MiB fills budget; 9th is rejected.
+        // Byte budget: 8 * 16 MiB = 128 MiB fills budget; 9th is rejected.
         let mut c = DevVramCache::new();
         for i in 0..8u32 {
             assert!(c.try_push(
                 100 + i,
-                0x1_0000_0000 + (i as u64) * 0x40_0000,
+                0x1_0000_0000 + (i as u64) * 0x100_0000,
                 0,
                 VRAM_CACHE_MAX_ENTRY_BYTES
             ));
@@ -254,7 +254,7 @@ mod tests {
         assert_eq!(c.cached_bytes(), VRAM_CACHE_MAX_BYTES_PER_DEV);
         assert!(!c.try_push(200, 0x9_0000_0000, 0, 16));
 
-        // Pop one 4 MiB entry -> space frees up for another 4 MiB entry.
+        // Pop one 16 MiB entry -> space frees up for another 16 MiB entry.
         assert!(c.try_pop(VRAM_CACHE_MAX_ENTRY_BYTES, VRAM_CACHE_MAX_ENTRY_BYTES).is_some());
         assert_eq!(
             c.cached_bytes(),
@@ -262,7 +262,7 @@ mod tests {
         );
         assert!(c.try_push(201, 0x9_0000_0000, 0, VRAM_CACHE_MAX_ENTRY_BYTES));
 
-        // Slot budget: 64 small entries fill slots; 65th is rejected.
+        // Slot budget: 128 small entries fill slots; 129th is rejected.
         let mut s = DevVramCache::new();
         for i in 0..VRAM_CACHE_MAX_ENTRIES_PER_DEV {
             assert!(s.try_push(
@@ -305,7 +305,7 @@ mod tests {
     #[test]
     fn multi_device_isolation_and_bounds() {
         // Use high device slots 13 and 14 so we don't collide with ffi.rs tests on slot 15.
-        let mut tmp = [0u32; 64];
+        let mut tmp = [0u32; VRAM_CACHE_MAX_ENTRIES_PER_DEV];
         let _ = drain_dev(13, &mut tmp);
         let _ = drain_dev(14, &mut tmp);
 

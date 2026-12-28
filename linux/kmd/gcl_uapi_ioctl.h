@@ -25,6 +25,7 @@ typedef uint64_t __u64;
 #define GCL6_OP_FREE            3ULL
 #define GCL6_OP_LOAD            13ULL
 #define GCL6_OP_UNLOAD          14ULL
+#define GCL6_OP_UNLOAD_BATCH    15ULL
 #define GCL6_OP_ALLOC_VRAM      22ULL
 #define GCL6_OP_BUF_VA          23ULL
 #define GCL6_OP_VRAM_COPY       24ULL

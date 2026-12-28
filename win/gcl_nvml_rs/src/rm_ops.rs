@@ -1038,6 +1038,8 @@ mod tests {
 
     #[test]
     fn edge_and_invalid_inputs_rejected_cleanly() {
+        let _guard = MOCK_LOCK.lock().unwrap();
+        *MOCK_STATE.lock().unwrap() = None;
         let mut tiny = [0u8; 64];
         assert!(probe_device_caps(0, mock_rm, None, &mut tiny).is_none());
         assert_eq!(get_therm_channel_temp(0, mock_rm, &mut tiny, 0x1, 32), None);

@@ -3918,6 +3918,162 @@ pub extern "C" fn gcl_cuda_rs_vram_cache_cached_bytes(dev_idx: u32) -> u64 {
     crate::vram_cache::cached_bytes(dev_idx as usize)
 }
 
+// --- tex_ops FFI (hardware TIC/TSC slot table, texture/surface/array/mipmap orchestration) ---
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_tex_obj_create(
+    dev_idx: i32,
+    res_desc: *const u8,
+    tex_desc: *const u8,
+    view_desc: *const u8,
+    arr_view: *const crate::tex_ops::GclRsArrayView,
+    out: *mut crate::tex_ops::GclRsTexCreateOut,
+) -> i32 {
+    if res_desc.is_null() || tex_desc.is_null() || out.is_null() {
+        return crate::tex_ops::CUDA_ERROR_INVALID_VALUE;
+    }
+    let rd = unsafe { &*(res_desc as *const [u8; crate::tex_ops::DESC_BYTES]) };
+    let td = unsafe { &*(tex_desc as *const [u8; crate::tex_ops::DESC_BYTES]) };
+    let vd = if view_desc.is_null() {
+        None
+    } else {
+        Some(unsafe { &*(view_desc as *const [u8; crate::tex_ops::DESC_BYTES]) })
+    };
+    let av = if arr_view.is_null() {
+        None
+    } else {
+        Some(unsafe { &*arr_view })
+    };
+    match crate::tex_ops::global_tex_create(dev_idx, rd, td, vd, av) {
+        Ok(res) => {
+            unsafe { *out = res };
+            crate::tex_ops::CUDA_SUCCESS
+        }
+        Err(rc) => rc,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_tex_obj_destroy(tex_handle: u64) -> i32 {
+    crate::tex_ops::global_tex_destroy(tex_handle)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_tex_obj_get_res_desc(
+    tex_handle: u64,
+    out_desc80: *mut u8,
+) -> i32 {
+    if out_desc80.is_null() {
+        return crate::tex_ops::CUDA_ERROR_INVALID_VALUE;
+    }
+    let out = unsafe { &mut *(out_desc80 as *mut [u8; crate::tex_ops::DESC_BYTES]) };
+    crate::tex_ops::global_tex_get_res_desc(tex_handle, out)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_tex_obj_get_tex_desc(
+    tex_handle: u64,
+    out_desc80: *mut u8,
+) -> i32 {
+    if out_desc80.is_null() {
+        return crate::tex_ops::CUDA_ERROR_INVALID_VALUE;
+    }
+    let out = unsafe { &mut *(out_desc80 as *mut [u8; crate::tex_ops::DESC_BYTES]) };
+    crate::tex_ops::global_tex_get_tex_desc(tex_handle, out)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_tex_obj_get_view_desc(
+    tex_handle: u64,
+    out_desc80: *mut u8,
+) -> i32 {
+    if out_desc80.is_null() {
+        return crate::tex_ops::CUDA_ERROR_INVALID_VALUE;
+    }
+    let out = unsafe { &mut *(out_desc80 as *mut [u8; crate::tex_ops::DESC_BYTES]) };
+    crate::tex_ops::global_tex_get_view_desc(tex_handle, out)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_surf_obj_prepare(
+    dev_idx: i32,
+    res_desc: *const u8,
+    arr_view: *const crate::tex_ops::GclRsArrayView,
+    out: *mut crate::tex_ops::GclRsSurfCreateOut,
+) -> i32 {
+    if res_desc.is_null() || out.is_null() {
+        return crate::tex_ops::CUDA_ERROR_INVALID_VALUE;
+    }
+    let rd = unsafe { &*(res_desc as *const [u8; crate::tex_ops::DESC_BYTES]) };
+    let av = if arr_view.is_null() {
+        None
+    } else {
+        Some(unsafe { &*arr_view })
+    };
+    unsafe { *out = crate::tex_ops::global_surf_prepare(dev_idx, rd, av) };
+    crate::tex_ops::CUDA_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_surf_obj_release(tic_idx: u32) {
+    crate::tex_ops::global_surf_release(tic_idx);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_array_plan_create(
+    width: usize,
+    height: usize,
+    depth: usize,
+    fmt: u32,
+    channels_raw: u32,
+    flags: u32,
+    out_plan: *mut crate::tex_ops::GclRsArrayPlan,
+) -> i32 {
+    if out_plan.is_null() {
+        return crate::tex_ops::CUDA_ERROR_INVALID_VALUE;
+    }
+    match crate::tex_ops::plan_array_create(width, height, depth, fmt, channels_raw, flags) {
+        Ok(plan) => {
+            unsafe { *out_plan = plan };
+            crate::tex_ops::CUDA_SUCCESS
+        }
+        Err(rc) => rc,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_array_plan_mipmap(
+    width: usize,
+    height: usize,
+    depth: usize,
+    fmt: u32,
+    channels_raw: u32,
+    flags: u32,
+    num_levels: u32,
+    out_levels16: *mut crate::tex_ops::GclRsArrayPlan,
+) -> i32 {
+    if out_levels16.is_null() {
+        return crate::tex_ops::CUDA_ERROR_INVALID_VALUE;
+    }
+    let out = unsafe {
+        &mut *(out_levels16
+            as *mut [crate::tex_ops::GclRsArrayPlan; crate::tex_ops::MAX_MIPMAP_LEVELS])
+    };
+    match crate::tex_ops::plan_mipmap_levels(
+        width,
+        height,
+        depth,
+        fmt,
+        channels_raw,
+        flags,
+        num_levels,
+        out,
+    ) {
+        Ok(_) => crate::tex_ops::CUDA_SUCCESS,
+        Err(rc) => rc,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4253,6 +4409,66 @@ mod tests {
             assert_eq!(gcl_cuda_rs_vram_cache_drain_dev(15, drain_buf.as_mut_ptr(), drain_buf.len()), 1);
             assert_eq!(drain_buf[0], 703);
             assert_eq!(gcl_cuda_rs_vram_cache_cached_bytes(15), 0);
+        }
+    }
+
+    #[test]
+    fn tex_ops_ffi_roundtrip_and_null_guards() {
+        use crate::tex_ops::*;
+        let mut rd = [0u8; DESC_BYTES];
+        rd[0..4].copy_from_slice(&crate::tex_desc::CU_RESOURCE_TYPE_LINEAR.to_le_bytes());
+        rd[8..16].copy_from_slice(&0x80_4100_0000u64.to_le_bytes());
+        rd[16..20].copy_from_slice(&0x20u32.to_le_bytes());
+        rd[20..24].copy_from_slice(&1u32.to_le_bytes());
+        rd[24..32].copy_from_slice(&1024u64.to_le_bytes());
+        let td = [0u8; DESC_BYTES];
+
+        unsafe {
+            let mut out = GclRsTexCreateOut::default();
+            assert_eq!(
+                gcl_cuda_rs_tex_obj_create(
+                    0,
+                    core::ptr::null(),
+                    td.as_ptr(),
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    &mut out
+                ),
+                CUDA_ERROR_INVALID_VALUE
+            );
+            assert_eq!(
+                gcl_cuda_rs_tex_obj_create(
+                    0,
+                    rd.as_ptr(),
+                    td.as_ptr(),
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    &mut out
+                ),
+                CUDA_SUCCESS
+            );
+            assert_eq!(out.upload_hw, 1);
+            let mut got_rd = [0u8; DESC_BYTES];
+            assert_eq!(
+                gcl_cuda_rs_tex_obj_get_res_desc(out.handle, got_rd.as_mut_ptr()),
+                CUDA_SUCCESS
+            );
+            assert_eq!(got_rd, rd);
+            assert_eq!(gcl_cuda_rs_tex_obj_destroy(out.handle), CUDA_SUCCESS);
+
+            let mut plan = GclRsArrayPlan::default();
+            assert_eq!(
+                gcl_cuda_rs_array_plan_create(64, 32, 1, 0x20, 4, 0, &mut plan),
+                CUDA_SUCCESS
+            );
+            assert_eq!(plan.total_bytes, 64 * 32 * 16);
+
+            let mut mips = [GclRsArrayPlan::default(); MAX_MIPMAP_LEVELS];
+            assert_eq!(
+                gcl_cuda_rs_array_plan_mipmap(8, 8, 1, 0x01, 4, 0, 4, mips.as_mut_ptr()),
+                CUDA_SUCCESS
+            );
+            assert_eq!(mips[3].width, 1);
         }
     }
 }

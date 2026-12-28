@@ -322,6 +322,107 @@ uint32_t gcl_rs_fw_parse_gsp_elf(const uint8_t *elf, size_t length,
 				 struct gcl_rs_span *sig_span,
 				 struct gcl_rs_radix_plan *radix);
 
+/* ===================== Hardware Packet & Descriptor Builders (kernel/hw_packets.rs) ===================== */
+
+#define GCL_RS_PKT_SUBCH_HOST                0u
+#define GCL_RS_PKT_SUBCH_COMPUTE             1u
+#define GCL_RS_PKT_SUBCH_COPY                4u
+
+#define GCL_RS_PKT_PB_OP_INC                 1u
+#define GCL_RS_PKT_PB_OP_NON_INC             2u
+#define GCL_RS_PKT_PB_OP_ONE_INC             3u
+#define GCL_RS_PKT_PB_OP_IMMD                4u
+
+#define GCL_RS_PKT_GPFIFO_FLAG_WAIT          1u
+
+#define GCL_RS_PKT_QMD_V2_2                  2u
+#define GCL_RS_PKT_QMD_V3_0                  3u
+#define GCL_RS_PKT_QMD_V4_0                  4u
+
+#define GCL_RS_PKT_GSP_PAGE_BYTES            4096u
+#define GCL_RS_PKT_GSP_MQ_HDR_BYTES          48u
+#define GCL_RS_PKT_GSP_RPC_HDR_BYTES         32u
+#define GCL_RS_PKT_GSP_RPC_VERSION           0x03000000u
+#define GCL_RS_PKT_GSP_RPC_SIGNATURE         0x43505256u
+#define GCL_RS_PKT_GSP_RPC_REQUEST_RESULT    0xffffffffu
+
+struct gcl_rs_ce2_copy_desc {
+	uint32_t copy_class;
+	uint32_t launch_flags;
+	uint64_t src_va;
+	uint64_t dst_va;
+	uint32_t line_length;
+	uint32_t line_count;
+	uint32_t src_pitch;
+	uint32_t dst_pitch;
+	uint64_t sem_va;
+	uint32_t sem_payload;
+	uint32_t sem_flags;
+};
+
+uint64_t gcl_rs_pkt_gpfifo_entry(uint64_t va, uint32_t words, uint32_t flags);
+uint32_t gcl_rs_pkt_gpfifo_push(uint64_t *ring, uint32_t ring_entries,
+				uint32_t put, uint64_t va, uint32_t words,
+				uint32_t flags);
+uint32_t gcl_rs_pkt_pramin_window(uint64_t pa, uint32_t aperture_base,
+				  uint32_t *out_sel, uint32_t *out_off);
+
+uint32_t gcl_rs_pkt_pb_hdr(uint32_t op, uint32_t subch, uint32_t mthd,
+			   uint32_t count);
+uint32_t gcl_rs_pkt_pb_hdr_inc(uint32_t subch, uint32_t mthd, uint32_t count);
+uint32_t gcl_rs_pkt_pb_hdr_non_inc(uint32_t subch, uint32_t mthd,
+				   uint32_t count);
+uint32_t gcl_rs_pkt_pb_hdr_immd(uint32_t subch, uint32_t mthd, uint32_t data);
+uint32_t gcl_rs_pkt_media_submit_pb(uint32_t *out, uint32_t out_cap,
+				    const uint32_t *words, uint32_t word_count,
+				    uint64_t sem_va, uint32_t tag,
+				    uint32_t sem_flags);
+
+uint32_t gcl_rs_pkt_ce2_copy_build(uint32_t *out, uint32_t out_cap,
+				   const struct gcl_rs_ce2_copy_desc *desc);
+uint32_t gcl_rs_pkt_ce2_doorbell_tokens(uint32_t runlist, uint32_t chid,
+					uint32_t *out_tokens,
+					uint32_t max_tokens);
+uint32_t gcl_rs_pkt_sm_copy_u4_params(uint64_t src_va, uint64_t dst_va,
+				      uint64_t copy_bytes, uint32_t max_blocks,
+				      uint32_t *out_blocks, uint8_t *out_params,
+				      uint32_t params_cap);
+
+uint32_t gcl_rs_pkt_qmd_set_cta_dims(uint32_t *qmd, uint32_t qmd_words,
+				     uint32_t version, uint32_t gx, uint32_t gy,
+				     uint32_t gz, uint32_t bx, uint32_t by,
+				     uint32_t bz);
+uint32_t gcl_rs_pkt_qmd_set_resources(uint32_t *qmd, uint32_t qmd_words,
+				      uint32_t version, uint32_t boot0,
+				      uint32_t shared_bytes,
+				      uint32_t regs_packed, uint32_t bx,
+				      uint32_t by, uint32_t bz);
+uint32_t gcl_rs_pkt_qmd_set_cb(uint32_t *qmd, uint32_t qmd_words,
+			       uint32_t version, uint32_t slot, uint64_t va,
+			       uint32_t size_bytes, uint32_t valid,
+			       uint32_t invalidate);
+uint32_t gcl_rs_pkt_qmd_set_release_sem(uint32_t *qmd, uint32_t qmd_words,
+					uint32_t version, uint32_t slot,
+					uint64_t sem_va, uint32_t payload,
+					uint32_t enable, uint32_t wfi);
+uint32_t gcl_rs_pkt_qmd_select_qmd5(uint32_t is_first, uint32_t data_dirty,
+				    uint32_t use_meta, uint32_t code_changed);
+
+uint32_t gcl_rs_pkt_gsp_checksum(const uint8_t *data, size_t len);
+uint32_t gcl_rs_pkt_gsp_rpc_hdr_pack(uint8_t *out, size_t out_len,
+				     uint32_t func, uint32_t payload_len,
+				     uint32_t result, uint32_t rpc_seq);
+size_t gcl_rs_pkt_gsp_frame_wire_len(size_t payload_len);
+uint32_t gcl_rs_pkt_gsp_msg_frame_pack(uint8_t *out, size_t out_len,
+				       uint32_t mq_seq, uint32_t func,
+				       uint32_t rpc_seq, uint32_t result,
+				       const uint8_t *payload,
+				       size_t payload_len);
+uint32_t gcl_rs_pkt_gsp_msg_frame_verify(const uint8_t *frame, size_t frame_len,
+					 uint32_t *out_func,
+					 uint32_t *out_payload_len,
+					 uint32_t *out_rpc_result);
+
 #ifdef __cplusplus
 }
 #endif

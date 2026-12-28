@@ -836,31 +836,38 @@ extern int32_t gcl_cuda_rs_event_elapsed_ms(uint64_t start_ticks, uint64_t end_t
 extern uint32_t gcl_cuda_rs_event_wait_plan(const gcl_rs_event_wait_in *inp);
 
 typedef struct {
-    uint32_t res_type;
-    uint32_t format;
-    uint32_t num_channels;
+    size_t w, h, d;
+    int fmt;
+    unsigned int chans, flags;
     uint32_t _pad;
-    uint64_t dev_ptr_or_handle;
-    uint64_t width_or_bytes;
-    uint64_t height;
-    uint64_t pitch_in_bytes;
-} gcl_rs_res_desc;
-typedef char gcl_rs_res_desc_size_check[(sizeof(gcl_rs_res_desc) == 48) ? 1 : -1];
+    CUdeviceptr dptr;
+} gcl_rs_array_view;
+typedef char gcl_rs_array_view_size_check[(sizeof(gcl_rs_array_view) == 48) ? 1 : -1];
 typedef struct {
-    uint32_t addr_u;
-    uint32_t addr_v;
-    uint32_t addr_p;
-    uint32_t filter_mode;
-    uint32_t flags;
-    uint32_t read_as_int;
-    uint32_t norm_coords;
-    uint32_t max_anisotropy;
-} gcl_rs_tex_desc;
-typedef char gcl_rs_tex_desc_size_check[(sizeof(gcl_rs_tex_desc) == 32) ? 1 : -1];
-extern int32_t gcl_cuda_rs_tex_unpack_res_desc(const uint8_t *res_desc, gcl_rs_res_desc *out_res);
-extern int32_t gcl_cuda_rs_tex_unpack_tex_desc(const uint8_t *tex_desc, gcl_rs_tex_desc *out_tex);
-extern int32_t gcl_cuda_rs_array_validate_dims(size_t width, size_t height, size_t depth, uint32_t fmt, uint32_t channels, uint32_t flags, size_t *out_pitch, size_t *out_total_bytes);
-extern int32_t gcl_cuda_rs_tex_build_tic_tsc(const uint8_t *res_desc, const uint8_t *tex_desc, uint64_t dev_addr, uint32_t *out_tic, uint32_t *out_tsc);
+    size_t width, height, depth, pitch, total_bytes;
+    uint32_t channels, format, flags, _pad;
+} gcl_rs_array_plan;
+typedef char gcl_rs_array_plan_size_check[(sizeof(gcl_rs_array_plan) == 56) ? 1 : -1];
+typedef struct {
+    uint64_t handle;
+    uint32_t tic_idx, tsc_idx, upload_hw, _pad;
+    uint32_t blob[16];
+} gcl_rs_tex_create_out;
+typedef char gcl_rs_tex_create_out_size_check[(sizeof(gcl_rs_tex_create_out) == 88) ? 1 : -1];
+typedef struct {
+    uint32_t tic_idx, upload_hw;
+    uint32_t blob[16];
+} gcl_rs_surf_create_out;
+typedef char gcl_rs_surf_create_out_size_check[(sizeof(gcl_rs_surf_create_out) == 72) ? 1 : -1];
+extern int32_t gcl_cuda_rs_tex_obj_create(int32_t dev_idx, const uint8_t *res_desc, const uint8_t *tex_desc, const uint8_t *view_desc, const gcl_rs_array_view *arr_view, gcl_rs_tex_create_out *out);
+extern int32_t gcl_cuda_rs_tex_obj_destroy(uint64_t tex_handle);
+extern int32_t gcl_cuda_rs_tex_obj_get_res_desc(uint64_t tex_handle, uint8_t *out_desc80);
+extern int32_t gcl_cuda_rs_tex_obj_get_tex_desc(uint64_t tex_handle, uint8_t *out_desc80);
+extern int32_t gcl_cuda_rs_tex_obj_get_view_desc(uint64_t tex_handle, uint8_t *out_desc80);
+extern int32_t gcl_cuda_rs_surf_obj_prepare(int32_t dev_idx, const uint8_t *res_desc, const gcl_rs_array_view *arr_view, gcl_rs_surf_create_out *out);
+extern void gcl_cuda_rs_surf_obj_release(uint32_t tic_idx);
+extern int32_t gcl_cuda_rs_array_plan_create(size_t width, size_t height, size_t depth, uint32_t fmt, uint32_t channels_raw, uint32_t flags, gcl_rs_array_plan *out_plan);
+extern int32_t gcl_cuda_rs_array_plan_mipmap(size_t width, size_t height, size_t depth, uint32_t fmt, uint32_t channels_raw, uint32_t flags, uint32_t num_levels, gcl_rs_array_plan *out_levels16);
 static int gcl_auto_translate_uva_buf(int dev, CUfunction fn, uint8_t *pbuf, size_t pbytes);
 static int gcl_auto_translate_uva_params(int dev, CUfunction fn, GCL6_LAUNCH_EX *ex);
 static int gcl_ext_cb_alloc_slot(int dev, uint8_t **out_cpu, uint64_t *out_va);
@@ -870,12 +877,6 @@ extern int32_t gcl_cuda_rs_graph_edit_edges(uint32_t *edges, size_t edges_cap, u
 extern int32_t gcl_cuda_rs_graph_validate_node_ref(const void *graph, const void *refs_base, uint32_t node_count, const void *handle);
 extern int32_t gcl_cuda_rs_graph_edge_add_sorted(uint32_t *edges, size_t edges_cap, uint32_t *io_edge_count, uint32_t *delta, size_t delta_len);
 extern int32_t gcl_cuda_rs_graph_edge_remove_sorted(uint32_t *edges, size_t edges_cap, uint32_t *io_edge_count, uint32_t *delta, size_t delta_len);
-extern void gcl_cuda_rs_tex_map_format(uint32_t fmt, uint32_t ch, int32_t norm_float, uint32_t *out_comp, uint32_t *out_dt, uint32_t *out_ebytes);
-extern int32_t gcl_cuda_rs_tex_encode_tsc(uint32_t addr_u, uint32_t addr_v, uint32_t addr_p, uint32_t filter_mode, int32_t norm_coords, uint32_t *out_tsc8);
-extern int32_t gcl_cuda_rs_tex_encode_tic_linear(uint64_t dev_ptr, uint32_t fmt, uint32_t ch, uint64_t size_bytes, int32_t norm_float, uint32_t *out_tic8);
-extern int32_t gcl_cuda_rs_tex_encode_tic_array(uint64_t dptr, uint64_t w, uint64_t h, uint64_t d, uint32_t fmt, uint32_t ch, int32_t norm_float, int32_t norm_coords, int32_t is_surface, uint32_t *out_tic8);
-extern int32_t gcl_cuda_rs_tex_encode_tic_pitch2d(uint64_t dev_ptr, uint32_t fmt, uint32_t ch, uint64_t width, uint64_t height, uint64_t pitch, int32_t norm_float, int32_t norm_coords, uint32_t *out_tic8);
-extern uint64_t gcl_cuda_rs_tex_pack_handle(uint32_t tic_idx, uint32_t tsc_idx);
 extern size_t gcl_cuda_rs_pb_emit_um_batch(uint32_t *out, size_t out_cap, int32_t need_prev_wait, uint64_t va_sem, uint32_t prev_tag, int32_t need_ce2_wait, uint64_t va_ce2_sem, uint32_t ce2_pend, int32_t need_state, uint32_t compute_class, uint64_t lmem_va, uint64_t lmem_tpc, int32_t has_tex, uint64_t va_tsc, uint64_t va_tic, uint64_t va_qmd_head);
 extern int32_t gcl_cuda_rs_fuse_d2d_1d(uint64_t src_va, uint64_t dst_va, uint64_t len, gcl_rs_fuse_plan *out_plan);
 extern int32_t gcl_cuda_rs_fuse_d2d_2d(uint64_t src_va, uint64_t dst_va, uint32_t sp, uint32_t dp, uint32_t w, uint32_t h, gcl_rs_fuse_plan *out_plan);
@@ -1528,7 +1529,7 @@ extern int32_t gcl_cuda_rs_graph_exec_update_plan(const gcl_rs_graph_exec_update
 extern int32_t gcl_cuda_rs_graph_validate_capture_mode(uint32_t op, uint32_t cur_state, int32_t mode, int32_t stream_matches_origin, int32_t stream_is_captured, int32_t has_graph_arg, gcl_rs_graph_capture_mode_plan *out);
 
 /* vram_cache FFI */
-#define GCL_VRAM_CACHE_MAX_ENTRY_BYTES (4ULL * 1024ULL * 1024ULL)
+#define GCL_VRAM_CACHE_MAX_ENTRY_BYTES (16ULL << 20)
 extern uint8_t  gcl_cuda_rs_vram_cache_try_pop(uint32_t dev_idx, uint64_t min_size, uint64_t max_size, uint32_t *out_buf_id, uint64_t *out_va, uint64_t *out_size);
 extern uint8_t  gcl_cuda_rs_vram_cache_try_pop_pa(uint32_t dev_idx, uint64_t min_size, uint64_t max_size, uint32_t *out_buf_id, uint64_t *out_va, uint64_t *out_vram_pa, uint64_t *out_size);
 extern uint8_t  gcl_cuda_rs_vram_cache_try_push(uint32_t dev_idx, uint32_t buf_id, uint64_t va, uint64_t size);
@@ -3459,10 +3460,10 @@ DLLEXPORT CUresult cuCtxSetLimit(int limit, size_t value) {
 static size_t gcl_vram_cache_drain_dev_locked(int dev) {
     if (dev < 0 || dev >= g_ndevs) return 0U;
     gcl_drv_dev *dc = &g_devs[dev];
-    uint32_t ids[64];
+    uint32_t ids[128];
     size_t total = 0U, n;
     int synced = 0;
-    while ((n = gcl_cuda_rs_vram_cache_drain_dev((uint32_t)dev, ids, 64U)) > 0U) {
+    while ((n = gcl_cuda_rs_vram_cache_drain_dev((uint32_t)dev, ids, 128U)) > 0U) {
         if (dc->h != INVALID_HANDLE_VALUE && dc->h != NULL) {
             if (!synced) {
                 if (dc->nbatch) flush_dev_batch(dev);
@@ -3490,12 +3491,12 @@ static size_t gcl_vram_cache_drain_dev(int dev) {
 }
 
 static void gcl_vram_cache_drain_all_detach(int process_terminating) {
-    uint32_t ids[64];
+    uint32_t ids[128];
     for (int d = 0; d < g_ndevs && d < 16; d++) {
         if (!process_terminating) {
             (void)gcl_vram_cache_drain_dev(d);
         } else {
-            while (gcl_cuda_rs_vram_cache_drain_dev((uint32_t)d, ids, 64U) > 0U) {}
+            while (gcl_cuda_rs_vram_cache_drain_dev((uint32_t)d, ids, 128U) > 0U) {}
         }
     }
 }
@@ -3857,7 +3858,7 @@ static inline void watch_va_xfer(const char *op, uint64_t dst, const void *src, 
         fflush(stderr);
     }
 }
-#define GCL_H2D_RING_BANK (8U << 20)
+#define GCL_H2D_RING_BANK (16U << 20)
 #define GCL_H2D_ZERO_BYTES 65536U
 #define GCL_H2D_RING_TOTAL (2U * GCL_H2D_RING_BANK + GCL_H2D_ZERO_BYTES)
 #define GCL_D2H_STG_BYTES (8U << 20)
@@ -14829,130 +14830,41 @@ DLLEXPORT CUresult cuCtxSetFlags(unsigned int flags) {
 DLLEXPORT CUresult cuLibraryGetManaged(CUdeviceptr *dptr, size_t *bytes, CUmodule library, const char *name) {
     return cuModuleGetGlobal_v2(dptr, bytes, library, name);
 }
-typedef struct {
-    uint8_t res_desc[80];
-    uint8_t tex_desc[104];
-    uint8_t view_desc[48];
-    int has_view;
-} gcl_tex_obj;
-typedef struct {
-    int     in_use;
-    int     dev_idx;
-    uint32_t tic_idx;
-    uint32_t tsc_idx;
-    uint8_t res_desc[80];
-    uint8_t tex_desc[80];
-    uint8_t view_desc[80];
-    int     has_view;
-} gcl_hw_tex_slot;
-static gcl_hw_tex_slot g_hw_tex_slots[1024];
+typedef gcl_rs_array_view gcl_array_t;
+typedef struct { uint8_t res_desc[80]; uint32_t gcl_surf_tic_idx; int in_use; } gcl_surf_obj;
 
-static void gcl_map_tex_format(uint32_t fmt, uint32_t ch, int norm_float, uint32_t *out_comp, uint32_t *out_dt, uint32_t *out_ebytes) {
-    gcl_cuda_rs_tex_map_format(fmt, ch, norm_float, out_comp, out_dt, out_ebytes);
+static const gcl_array_t *gcl_res_desc_array_view(const void *pResDesc) {
+    const uint8_t *rd = (const uint8_t *)pResDesc;
+    if (!rd || *(const uint32_t *)rd != 0U) return NULL;
+    return *(const gcl_array_t *const *)(rd + 8);
 }
 
 DLLEXPORT CUresult cuTexObjectCreate(unsigned long long *pTexObject, const void *pResDesc, const void *pTexDesc, const void *pResViewDesc) {
     if (!pTexObject || !pResDesc || !pTexDesc) return CUDA_ERROR_INVALID_VALUE;
-    ensure_cs();
     int d = g_cur_dev;
-    uint32_t slot_idx = 0;
-    EnterCriticalSection(&g_um_cs);
-    for (uint32_t i = 1U; i < 1024U; i++) {
-        if (!g_hw_tex_slots[i].in_use) {
-            g_hw_tex_slots[i].in_use = 1;
-            slot_idx = i;
-            break;
-        }
+    gcl_rs_tex_create_out out = {0};
+    CUresult rc = (CUresult)gcl_cuda_rs_tex_obj_create(
+        d, (const uint8_t *)pResDesc, (const uint8_t *)pTexDesc,
+        (const uint8_t *)pResViewDesc, gcl_res_desc_array_view(pResDesc), &out);
+    if (rc != CUDA_SUCCESS) return rc;
+    if (out.upload_hw && d >= 0 && d < g_ndevs && g_devs[d].h != INVALID_HANDLE_VALUE) {
+        drv_req(g_devs[d].h, GCL6_OP_TEX_SET, out.tic_idx, out.tsc_idx, out.blob, 64, NULL, NULL);
     }
-    LeaveCriticalSection(&g_um_cs);
-    if (!slot_idx) return CUDA_ERROR_OUT_OF_MEMORY;
-
-    gcl_hw_tex_slot *s = &g_hw_tex_slots[slot_idx];
-    s->dev_idx = d;
-    s->tic_idx = slot_idx;
-    s->tsc_idx = (slot_idx % 255U) + 1U;
-    memcpy(s->res_desc, pResDesc, sizeof(s->res_desc));
-    memcpy(s->tex_desc, pTexDesc, sizeof(s->tex_desc));
-    s->has_view = 0;
-    if (pResViewDesc) { memcpy(s->view_desc, pResViewDesc, sizeof(s->view_desc)); s->has_view = 1; }
-
-    const uint8_t *rd = (const uint8_t *)pResDesc;
-    const uint8_t *td = (const uint8_t *)pTexDesc;
-    gcl_rs_res_desc rdesc = {0};
-    gcl_rs_tex_desc tdesc = {0};
-    if (gcl_cuda_rs_tex_unpack_res_desc(rd, &rdesc) != CUDA_SUCCESS ||
-        gcl_cuda_rs_tex_unpack_tex_desc(td, &tdesc) != CUDA_SUCCESS) {
-        EnterCriticalSection(&g_um_cs);
-        s->in_use = 0;
-        LeaveCriticalSection(&g_um_cs);
-        return CUDA_ERROR_INVALID_VALUE;
-    }
-    uint32_t resType = rdesc.res_type;
-    int readAsInt = (tdesc.read_as_int != 0U);
-    int normCoords = (tdesc.norm_coords != 0U);
-
-    uint32_t tic[8] = {0};
-    uint32_t tsc[8] = {0};
-    if (resType == 2U || resType == 3U) {
-        (void)gcl_cuda_rs_tex_build_tic_tsc(rd, td, rdesc.dev_ptr_or_handle, tic, tsc);
-    } else {
-        gcl_cuda_rs_tex_encode_tsc(tdesc.addr_u, tdesc.addr_v, tdesc.addr_p, tdesc.filter_mode, normCoords, tsc);
-        if (resType == 0U) { /* CU_RESOURCE_TYPE_ARRAY (2D & 3D) */
-            typedef struct { size_t w, h, d; int fmt; unsigned int chans, flags; CUdeviceptr dptr; } _gcl_arr_view;
-            const _gcl_arr_view *arr = (const _gcl_arr_view *)(uintptr_t)rdesc.dev_ptr_or_handle;
-            if (arr && arr->dptr) {
-                gcl_cuda_rs_tex_encode_tic_array(arr->dptr, arr->w, arr->h, arr->d, (uint32_t)arr->fmt, arr->chans, !readAsInt, normCoords, 0, tic);
-            }
-        }
-    }
-
-    if (d >= 0 && d < g_ndevs && g_devs[d].h != INVALID_HANDLE_VALUE && (resType == 0U || resType == 2U || resType == 3U)) {
-        uint32_t blob[16];
-        memcpy(blob, tic, 32);
-        memcpy(blob + 8, tsc, 32);
-        drv_req(g_devs[d].h, GCL6_OP_TEX_SET, s->tic_idx, s->tsc_idx, blob, 64, NULL, NULL);
-    }
-
-    *pTexObject = gcl_cuda_rs_tex_pack_handle(s->tic_idx, s->tsc_idx);
+    *pTexObject = out.handle;
     return CUDA_SUCCESS;
 }
-typedef struct { uint8_t res_desc[80]; uint32_t gcl_surf_tic_idx; int in_use; } gcl_surf_obj;
 DLLEXPORT CUresult cuSurfObjectCreate(unsigned long long *pSurfObject, const void *pResDesc) {
     if (!pSurfObject || !pResDesc) return CUDA_ERROR_INVALID_VALUE;
-    ensure_cs();
     int d = g_cur_dev;
     gcl_surf_obj *s = (gcl_surf_obj *)calloc(1, sizeof(*s));
     if (!s) return CUDA_ERROR_OUT_OF_MEMORY;
     memcpy(s->res_desc, pResDesc, sizeof(s->res_desc));
-    /* Allocate a real hardware TIC slot (shared table) for bindless surface descriptors */
-    uint32_t tic_idx = 0U;
-    EnterCriticalSection(&g_um_cs);
-    for (uint32_t i = 512U; i < 1024U; i++) {
-        if (!g_hw_tex_slots[i].in_use) {
-            g_hw_tex_slots[i].in_use = 1;
-            g_hw_tex_slots[i].dev_idx = d;
-            g_hw_tex_slots[i].tic_idx = i;
-            memcpy(g_hw_tex_slots[i].res_desc, pResDesc, sizeof(g_hw_tex_slots[i].res_desc));
-            tic_idx = i;
-            break;
-        }
+    gcl_rs_surf_create_out out = {0};
+    (void)gcl_cuda_rs_surf_obj_prepare(d, (const uint8_t *)pResDesc, gcl_res_desc_array_view(pResDesc), &out);
+    if (out.upload_hw && out.tic_idx && d >= 0 && d < g_ndevs && g_devs[d].h != INVALID_HANDLE_VALUE) {
+        drv_req(g_devs[d].h, GCL6_OP_TEX_SET, out.tic_idx, 0U, out.blob, 64, NULL, NULL);
     }
-    LeaveCriticalSection(&g_um_cs);
-    if (tic_idx && d >= 0 && d < g_ndevs && g_devs[d].h != INVALID_HANDLE_VALUE) {
-        const uint8_t *rd = (const uint8_t *)pResDesc;
-        uint32_t resType = *(const uint32_t *)(rd + 0);
-        uint32_t tic[8] = {0}, tsc[8] = {0};
-        if (resType == 0U) {
-            typedef struct { size_t w, h, d; int fmt; unsigned int chans, flags; CUdeviceptr dptr; } _gcl_sarr;
-            const _gcl_sarr *arr = *(const _gcl_sarr *const *)(rd + 8);
-            if (arr && arr->dptr) {
-                gcl_cuda_rs_tex_encode_tic_array(arr->dptr, arr->w, arr->h, arr->d, (uint32_t)arr->fmt, arr->chans, 1, 0, 1, tic);
-                uint32_t blob[16]; memcpy(blob, tic, 32); memcpy(blob + 8, tsc, 32);
-                drv_req(g_devs[d].h, GCL6_OP_TEX_SET, tic_idx, 0U, blob, 64, NULL, NULL);
-            }
-        }
-    }
-    s->gcl_surf_tic_idx = tic_idx;
+    s->gcl_surf_tic_idx = out.tic_idx;
     s->in_use = 1;
     *pSurfObject = (unsigned long long)(uintptr_t)s;
     return CUDA_SUCCESS;
@@ -14960,11 +14872,7 @@ DLLEXPORT CUresult cuSurfObjectCreate(unsigned long long *pSurfObject, const voi
 DLLEXPORT CUresult cuSurfObjectDestroy(unsigned long long surfObject) {
     gcl_surf_obj *s = (gcl_surf_obj *)(uintptr_t)surfObject;
     if (s) {
-        if (s->gcl_surf_tic_idx >= 512U && s->gcl_surf_tic_idx < 1024U) {
-            EnterCriticalSection(&g_um_cs);
-            g_hw_tex_slots[s->gcl_surf_tic_idx].in_use = 0;
-            LeaveCriticalSection(&g_um_cs);
-        }
+        if (s->gcl_surf_tic_idx) gcl_cuda_rs_surf_obj_release(s->gcl_surf_tic_idx);
         free(s);
     }
     return CUDA_SUCCESS;
@@ -14975,66 +14883,40 @@ DLLEXPORT CUresult cuSurfObjectGetResourceDesc(void *pResDesc, unsigned long lon
     memcpy(pResDesc, s->res_desc, sizeof(s->res_desc));
     return CUDA_SUCCESS;
 }
-static gcl_hw_tex_slot *gcl_tex_lookup(unsigned long long texObject) {
-    uint32_t idx = (uint32_t)(texObject & 0xFFFFFULL);
-    if (idx >= 1U && idx < 1024U && g_hw_tex_slots[idx].in_use) return &g_hw_tex_slots[idx];
-    return NULL;
-}
 DLLEXPORT CUresult cuTexObjectDestroy(unsigned long long texObject) {
-    gcl_hw_tex_slot *s = gcl_tex_lookup(texObject);
-    if (s) s->in_use = 0;
-    return CUDA_SUCCESS;
+    return (CUresult)gcl_cuda_rs_tex_obj_destroy(texObject);
 }
 DLLEXPORT CUresult cuTexObjectGetResourceDesc(void *pResDesc, unsigned long long texObject) {
-    gcl_hw_tex_slot *s = gcl_tex_lookup(texObject);
-    if (!s || !pResDesc) return CUDA_ERROR_INVALID_VALUE;
-    memcpy(pResDesc, s->res_desc, sizeof(s->res_desc));
-    return CUDA_SUCCESS;
+    return (CUresult)gcl_cuda_rs_tex_obj_get_res_desc(texObject, (uint8_t *)pResDesc);
 }
 DLLEXPORT CUresult cuTexObjectGetTextureDesc(void *pTexDesc, unsigned long long texObject) {
-    gcl_hw_tex_slot *s = gcl_tex_lookup(texObject);
-    if (!s || !pTexDesc) return CUDA_ERROR_INVALID_VALUE;
-    memcpy(pTexDesc, s->tex_desc, sizeof(s->tex_desc));
-    return CUDA_SUCCESS;
+    return (CUresult)gcl_cuda_rs_tex_obj_get_tex_desc(texObject, (uint8_t *)pTexDesc);
 }
 DLLEXPORT CUresult cuTexObjectGetResourceViewDesc(void *pResViewDesc, unsigned long long texObject) {
-    gcl_hw_tex_slot *s = gcl_tex_lookup(texObject);
-    if (!s || !pResViewDesc || !s->has_view) return CUDA_ERROR_INVALID_VALUE;
-    memcpy(pResViewDesc, s->view_desc, sizeof(s->view_desc));
+    return (CUresult)gcl_cuda_rs_tex_obj_get_view_desc(texObject, (uint8_t *)pResViewDesc);
+}
+static CUresult gcl_array_alloc_from_plan(void **pHandle, const gcl_rs_array_plan *plan) {
+    gcl_array_t *arr = (gcl_array_t *)calloc(1, sizeof(*arr));
+    if (!arr) return CUDA_ERROR_OUT_OF_MEMORY;
+    arr->w = plan->width; arr->h = plan->height; arr->d = plan->depth;
+    arr->fmt = (int)plan->format; arr->chans = plan->channels; arr->flags = plan->flags;
+    cuMemAlloc_v2(&arr->dptr, plan->total_bytes);
+    *pHandle = arr;
     return CUDA_SUCCESS;
 }
-typedef struct { size_t w, h, d; int fmt; unsigned int chans, flags; CUdeviceptr dptr; } gcl_array_t;
 DLLEXPORT CUresult cuArrayCreate_v2(void **pHandle, const void *pAllocateArray) {
     if (!pHandle || !pAllocateArray) return CUDA_ERROR_INVALID_VALUE;
     const struct { size_t Width, Height; int Format; unsigned int NumChannels; } *a = pAllocateArray;
-    unsigned int chans = a->NumChannels ? a->NumChannels : 1U;
-    size_t pitch = 0, total_bytes = 0;
-    if (gcl_cuda_rs_array_validate_dims(a->Width, a->Height, 1, (uint32_t)a->Format, chans, 0U, &pitch, &total_bytes) != CUDA_SUCCESS) {
-        return CUDA_ERROR_INVALID_VALUE;
-    }
-    gcl_array_t *arr = (gcl_array_t *)calloc(1, sizeof(*arr));
-    if (!arr) return CUDA_ERROR_OUT_OF_MEMORY;
-    arr->w = a->Width ? a->Width : 1; arr->h = a->Height ? a->Height : 1; arr->d = 1;
-    arr->fmt = a->Format; arr->chans = chans;
-    cuMemAlloc_v2(&arr->dptr, total_bytes);
-    *pHandle = arr;
-    return CUDA_SUCCESS;
+    gcl_rs_array_plan plan = {0};
+    CUresult rc = (CUresult)gcl_cuda_rs_array_plan_create(a->Width, a->Height, 1, (uint32_t)a->Format, a->NumChannels, 0U, &plan);
+    return (rc != CUDA_SUCCESS) ? rc : gcl_array_alloc_from_plan(pHandle, &plan);
 }
 DLLEXPORT CUresult cuArray3DCreate_v2(void **pHandle, const void *pAllocateArray) {
     if (!pHandle || !pAllocateArray) return CUDA_ERROR_INVALID_VALUE;
     const struct { size_t Width, Height, Depth; int Format; unsigned int NumChannels, Flags; } *a = pAllocateArray;
-    unsigned int chans = a->NumChannels ? a->NumChannels : 1U;
-    size_t pitch = 0, total_bytes = 0;
-    if (gcl_cuda_rs_array_validate_dims(a->Width, a->Height, a->Depth, (uint32_t)a->Format, chans, a->Flags, &pitch, &total_bytes) != CUDA_SUCCESS) {
-        return CUDA_ERROR_INVALID_VALUE;
-    }
-    gcl_array_t *arr = (gcl_array_t *)calloc(1, sizeof(*arr));
-    if (!arr) return CUDA_ERROR_OUT_OF_MEMORY;
-    arr->w = a->Width ? a->Width : 1; arr->h = a->Height ? a->Height : 1; arr->d = a->Depth ? a->Depth : 1;
-    arr->fmt = a->Format; arr->chans = chans; arr->flags = a->Flags;
-    cuMemAlloc_v2(&arr->dptr, total_bytes);
-    *pHandle = arr;
-    return CUDA_SUCCESS;
+    gcl_rs_array_plan plan = {0};
+    CUresult rc = (CUresult)gcl_cuda_rs_array_plan_create(a->Width, a->Height, a->Depth, (uint32_t)a->Format, a->NumChannels, a->Flags, &plan);
+    return (rc != CUDA_SUCCESS) ? rc : gcl_array_alloc_from_plan(pHandle, &plan);
 }
 DLLEXPORT CUresult cuArrayDestroy(void *hArray) {
     gcl_array_t *arr = (gcl_array_t *)hArray;
@@ -15058,22 +14940,21 @@ DLLEXPORT CUresult cuArray3DGetDescriptor_v2(void *pArrayDescriptor, void *hArra
 
 typedef struct { unsigned int num_levels; void *levels[16]; } gcl_mip_array_t;
 DLLEXPORT CUresult cuMipmappedArrayCreate(void **pHandle, const void *pMipmappedArrayDesc, unsigned int numMipmapLevels) {
-    if (!pHandle || !pMipmappedArrayDesc || !numMipmapLevels || numMipmapLevels > 16) return CUDA_ERROR_INVALID_VALUE;
+    if (!pHandle || !pMipmappedArrayDesc) return CUDA_ERROR_INVALID_VALUE;
+    const struct { size_t Width, Height, Depth; int Format; unsigned int NumChannels, Flags; } *d = pMipmappedArrayDesc;
+    gcl_rs_array_plan plans[16];
+    CUresult rc = (CUresult)gcl_cuda_rs_array_plan_mipmap(d->Width, d->Height, d->Depth, (uint32_t)d->Format, d->NumChannels, d->Flags, numMipmapLevels, plans);
+    if (rc != CUDA_SUCCESS) return rc;
     gcl_mip_array_t *m = (gcl_mip_array_t *)calloc(1, sizeof(*m));
     if (!m) return CUDA_ERROR_OUT_OF_MEMORY;
     m->num_levels = numMipmapLevels;
-    struct { size_t Width, Height, Depth; int Format; unsigned int NumChannels, Flags; } d;
-    memcpy(&d, pMipmappedArrayDesc, sizeof(d));
     for (unsigned int i = 0; i < numMipmapLevels; i++) {
-        CUresult r = cuArray3DCreate_v2(&m->levels[i], &d);
+        CUresult r = gcl_array_alloc_from_plan(&m->levels[i], &plans[i]);
         if (r != CUDA_SUCCESS) {
             for (unsigned int j = 0; j < i; j++) cuArrayDestroy(m->levels[j]);
             free(m);
             return r;
         }
-        if (d.Width > 1) d.Width >>= 1;
-        if (d.Height > 1) d.Height >>= 1;
-        if (d.Depth > 1) d.Depth >>= 1;
     }
     *pHandle = m;
     return CUDA_SUCCESS;

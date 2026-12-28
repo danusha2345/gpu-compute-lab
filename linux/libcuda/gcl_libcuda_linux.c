@@ -159,3 +159,58 @@ CUresult cuIpcOpenMemHandle_v2(CUdeviceptr *pdptr, GCL_CUipcHandle64 handle, uns
 
 __attribute__((visibility("default"), alias("cuIpcOpenEventHandle_abi")))
 CUresult cuIpcOpenEventHandle(CUevent *phEvent, GCL_CUipcHandle64 handle);
+
+/* Unversioned CUDA driver API aliases (Hashcat / legacy dlsym parity with Windows) */
+__attribute__((visibility("default"), alias("cuCtxCreate_v2")))
+CUresult cuCtxCreate(CUcontext *pctx, unsigned int flags, CUdevice dev);
+
+__attribute__((visibility("default"), alias("cuCtxDestroy_v2")))
+CUresult cuCtxDestroy(CUcontext ctx);
+
+__attribute__((visibility("default"), alias("cuCtxPopCurrent_v2")))
+CUresult cuCtxPopCurrent(CUcontext *pctx);
+
+__attribute__((visibility("default"), alias("cuCtxPushCurrent_v2")))
+CUresult cuCtxPushCurrent(CUcontext ctx);
+
+__attribute__((visibility("default"), alias("cuEventDestroy_v2")))
+CUresult cuEventDestroy(CUevent hEvent);
+
+__attribute__((visibility("default"), alias("cuMemAlloc_v2")))
+CUresult cuMemAlloc(CUdeviceptr *dptr, size_t bytesize);
+
+__attribute__((visibility("default"), alias("cuMemAllocHost_v2")))
+CUresult cuMemAllocHost(void **pp, size_t bytesize);
+
+__attribute__((visibility("default"), alias("cuMemcpyDtoD_v2")))
+CUresult cuMemcpyDtoD(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t ByteCount);
+
+__attribute__((visibility("default"), alias("cuMemcpyDtoDAsync_v2")))
+CUresult cuMemcpyDtoDAsync(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st);
+
+__attribute__((visibility("default"), alias("cuMemcpyDtoH_v2")))
+CUresult cuMemcpyDtoH(void *dstHost, CUdeviceptr srcDevice, size_t ByteCount);
+
+__attribute__((visibility("default"), alias("cuMemcpyDtoHAsync_v2")))
+CUresult cuMemcpyDtoHAsync(void *d, CUdeviceptr s, size_t n, CUstream st);
+
+__attribute__((visibility("default"), alias("cuMemcpyHtoD_v2")))
+CUresult cuMemcpyHtoD(CUdeviceptr dstDevice, const void *srcHost, size_t ByteCount);
+
+__attribute__((visibility("default"), alias("cuMemcpyHtoDAsync_v2")))
+CUresult cuMemcpyHtoDAsync(CUdeviceptr d, const void *s, size_t n, CUstream st);
+
+__attribute__((visibility("default"), alias("cuMemFree_v2")))
+CUresult cuMemFree(CUdeviceptr dptr);
+
+__attribute__((visibility("default"), alias("cuMemGetInfo_v2")))
+CUresult cuMemGetInfo(size_t *freeB, size_t *totalB);
+
+__attribute__((visibility("default"), alias("cuMemsetD32_v2")))
+CUresult cuMemsetD32(CUdeviceptr dstDevice, unsigned int ui, size_t N);
+
+__attribute__((visibility("default"), alias("cuMemsetD8_v2")))
+CUresult cuMemsetD8(CUdeviceptr dstDevice, unsigned char uc, size_t N);
+
+__attribute__((visibility("default"), alias("cuStreamDestroy_v2")))
+CUresult cuStreamDestroy(CUstream hStream);

@@ -857,6 +857,65 @@ static long gcl_ioctl_req(GCL6_DEV_EXT *ext, struct file *filp, void __user *arg
             rep[2] = 0ULL;
         }
 
+    } else if (hdr[1] == GCL6_OP_UNLOAD_BATCH) {
+        ULONG putLen = req.put_bytes;
+        ULONG count = putLen / (ULONG)sizeof(ULONGLONG);
+        if (req.put_ptr && (putLen % (ULONG)sizeof(ULONGLONG)) == 0U &&
+            count >= 1U && count <= 1024U) {
+            ULONGLONG *ids = kmalloc(putLen, GFP_KERNEL);
+            if (!ids) {
+                status = STATUS_INSUFFICIENT_RESOURCES;
+            } else {
+                if (copy_from_user(ids, (const void __user *)(uintptr_t)req.put_ptr, putLen)) {
+                    status = STATUS_ACCESS_VIOLATION;
+                } else {
+                    status = GclHwWaitPending(&ext->Hw);
+                }
+                if (NT_SUCCESS(status)) {
+                    ULONG k, i, unloaded = 0U;
+                    for (k = 0U; k < count; k++) {
+                        ULONGLONG rawId = ids[k];
+                        ULONG id = (ULONG)rawId;
+                        PUCHAR old = NULL;
+                        if (id >= 1U && id <= GCL6_MAX_PROGS && (ULONGLONG)id == rawId) {
+                            spin_lock(&ext->hw_lock);
+                            if (ext->Progs[id - 1U].Used && ext->Progs[id - 1U].Owner == filp) {
+                                old = ext->Progs[id - 1U].Code;
+                                memset(&ext->Progs[id - 1U], 0, sizeof(ext->Progs[0]));
+                                if (ext->Hw.LastCodePtr == old) {
+                                    ext->Hw.LastCodePtr = NULL;
+                                    ext->Hw.LastCodeBytes = 0U;
+                                    ext->Hw.Qmd0Init = FALSE;
+                                    ext->Hw.PushInit = FALSE;
+                                }
+                                unloaded++;
+                            }
+                            spin_unlock(&ext->hw_lock);
+                            if (old)
+                                kvfree(old);
+                        }
+                    }
+                    if (unloaded > 0U && !ext->Hw.GraphArenaUsed) {
+                        BOOLEAN anyUsed = FALSE;
+                        spin_lock(&ext->hw_lock);
+                        for (i = 0U; i < GCL6_MAX_PROGS; ++i) {
+                            if (ext->Progs[i].Used) {
+                                anyUsed = TRUE;
+                                break;
+                            }
+                        }
+                        spin_unlock(&ext->hw_lock);
+                        if (!anyUsed)
+                            GclHwArenaReset(&ext->Hw);
+                    }
+                    rep[2] = (ULONGLONG)unloaded;
+                }
+                kfree(ids);
+            }
+        } else {
+            status = STATUS_INVALID_PARAMETER;
+        }
+
     } else if (hdr[1] == GCL6_OP_SET_CB3 && req.put_ptr && req.put_bytes > 0 && req.put_bytes <= GCL_CB3_MAX_BYTES) {
         if (copy_from_user(ext->Cb3, (const void __user *)(uintptr_t)req.put_ptr, req.put_bytes)) {
             status = STATUS_ACCESS_VIOLATION;

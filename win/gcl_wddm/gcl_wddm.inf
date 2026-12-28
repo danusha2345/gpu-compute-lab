@@ -1,0 +1,63 @@
+;
+; gcl_wddm.inf -- GCL6 Universal WDDM 3.x / MCDM GPU Miniport Driver
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+CatalogFile = gcl_wddm.cat
+DriverVer   = 12/28/2026,2.0.0.1
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+gcl_wddm.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName% = GCL_WDDM_Models,NTamd64
+
+[GCL_WDDM_Models.NTamd64]
+; NVIDIA Turing..Blackwell (VGA Display + 3D Compute Accelerators)
+%GCL_NV_VGA.DeviceDesc%     = GCL_WDDM_Install, PCI\VEN_10DE&CC_0300
+%GCL_NV_3D.DeviceDesc%      = GCL_WDDM_Install, PCI\VEN_10DE&CC_0302
+; Intel Xe (Arc B580 / Data Center GPU Max D270)
+%GCL_INTEL_VGA.DeviceDesc%  = GCL_WDDM_Install, PCI\VEN_8086&CC_0300
+%GCL_INTEL_3D.DeviceDesc%   = GCL_WDDM_Install, PCI\VEN_8086&CC_0302
+; AMD GFX (Instinct MI300X / Radeon RDNA)
+%GCL_AMD_VGA.DeviceDesc%    = GCL_WDDM_Install, PCI\VEN_1002&CC_0300
+%GCL_AMD_3D.DeviceDesc%     = GCL_WDDM_Install, PCI\VEN_1002&CC_0302
+
+[GCL_WDDM_Install.NTamd64]
+FeatureScore = F8
+CopyFiles    = GCL_WDDM_CopyFiles
+
+[GCL_WDDM_CopyFiles]
+gcl_wddm.sys
+
+[GCL_WDDM_Install.NTamd64.Services]
+AddService = gcl_wddm, 0x00000002, GCL_WDDM_Service_Inst
+
+[GCL_WDDM_Service_Inst]
+DisplayName   = %GCL_WDDM.SvcDesc%
+ServiceType   = 1               ; SERVICE_KERNEL_DRIVER
+StartType     = 3               ; SERVICE_DEMAND_START
+ErrorControl  = 0               ; SERVICE_ERROR_IGNORE
+ServiceBinary = %13%\gcl_wddm.sys
+
+[Strings]
+ManufacturerName       = "GPU Compute Lab (GCL6)"
+DiskName               = "GCL6 WDDM/MCDM Driver Installation Disk"
+GCL_WDDM.SvcDesc       = "GCL6 Universal WDDM 3.x / MCDM Display & Compute Miniport"
+GCL_NV_VGA.DeviceDesc    = "GCL6 WDDM/MCDM NVIDIA Display/Compute GPU"
+GCL_NV_3D.DeviceDesc     = "GCL6 MCDM NVIDIA 3D Compute Accelerator"
+GCL_INTEL_VGA.DeviceDesc = "GCL6 WDDM/MCDM Intel Xe Display/Compute GPU"
+GCL_INTEL_3D.DeviceDesc  = "GCL6 MCDM Intel Xe 3D Compute Accelerator"
+GCL_AMD_VGA.DeviceDesc   = "GCL6 WDDM/MCDM AMD GFX Display/Compute GPU"
+GCL_AMD_3D.DeviceDesc    = "GCL6 MCDM AMD GFX 3D Compute Accelerator"

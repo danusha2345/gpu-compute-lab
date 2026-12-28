@@ -787,6 +787,14 @@ typedef char gcl_rs_elf64_sym_size_check[(sizeof(gcl_rs_elf64_sym) == 40) ? 1 : 
 extern int32_t gcl_cuda_rs_arch_profile_for_boot0(uint32_t boot0, gcl_rs_arch_profile *out_prof);
 extern int32_t gcl_cuda_rs_format_gpu_name(uint16_t vid, uint16_t did, uint8_t *out_buf, size_t out_cap, int32_t *out_clk_khz, int32_t *out_mclk_khz);
 extern int32_t gcl_cuda_rs_format_pci_bus_id(uint32_t bdf, uint8_t *out_buf, size_t out_cap);
+extern int32_t gcl_cuda_rs_make_device_luid(uint32_t domain, uint32_t bus, uint32_t dev, uint32_t func, uint32_t ordinal, uint8_t *out_luid);
+extern uint32_t gcl_cuda_rs_gfx_register(int32_t dev, uint32_t kind, uint64_t host_handle, uint64_t backing_ptr, size_t backing_size, uint64_t backing_array, uint32_t flags, uint64_t *out_handle);
+extern uint32_t gcl_cuda_rs_gfx_set_map_flags(uint64_t res_handle, uint32_t flags);
+extern uint32_t gcl_cuda_rs_gfx_map_resources(const uint64_t *handles, uint32_t count);
+extern uint32_t gcl_cuda_rs_gfx_unmap_resources(const uint64_t *handles, uint32_t count);
+extern uint32_t gcl_cuda_rs_gfx_unregister(uint64_t res_handle);
+extern uint32_t gcl_cuda_rs_gfx_get_mapped_pointer(uint64_t res_handle, uint64_t *out_ptr, size_t *out_size);
+extern uint32_t gcl_cuda_rs_gfx_get_subresource_mapped_array(uint64_t res_handle, uint32_t array_idx, uint32_t mip_idx, uint64_t *out_array);
 extern int32_t gcl_cuda_rs_device_get_attribute(const gcl_rs_dev_attr_info *info, int32_t attrib);
 extern int32_t gcl_cuda_rs_calc_occupancy_blocks(int32_t max_thr, int32_t max_blk, int32_t max_smem, uint32_t regs, uint32_t static_smem, int32_t block_size, uint64_t dynamic_smem);
 extern uint32_t gcl_cuda_rs_elf64_populate_sym_bloom(const uint8_t *elf, size_t elf_len, uint64_t *bloom2);
@@ -8694,8 +8702,13 @@ DLLEXPORT CUresult cuCtxGetStreamPriorityRange(int *least, int *greatest) {
 }
 DLLEXPORT CUresult cuDeviceGetLuid(char *luid, unsigned int *nodeMask, CUdevice dev) {
     if (!luid || !nodeMask || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
-    memset(luid, 0, 8);
-    luid[0] = (char)(dev + 1);
+    uint32_t bdf = (uint32_t)g_devs[dev].bdf;
+    uint32_t domain = (bdf >> 16) & 0xFFFFU;
+    uint32_t bus    = (bdf >> 8) & 0xFFU;
+    uint32_t pdev   = (bdf >> 3) & 0x1FU;
+    uint32_t pfn    = bdf & 0x7U;
+    CUresult rc = (CUresult)gcl_cuda_rs_make_device_luid(domain, bus, pdev, pfn, (uint32_t)dev, (uint8_t *)luid);
+    if (rc != CUDA_SUCCESS) return rc;
     *nodeMask = 1U;
     return CUDA_SUCCESS;
 }
@@ -11989,18 +12002,91 @@ typedef struct {
     uint64_t st_size;
 } Elf64_Sym;
 
-/* FFmpeg resolves graphics interop even for a CPU input frame.
- * No GL/D3D resource may be treated as registered or mapped. */
-DLLEXPORT CUresult cuGLGetDevices_v2(unsigned *count, CUdevice *dev, unsigned max, int list) { return CUDA_ERROR_NOT_SUPPORTED; }
-DLLEXPORT CUresult cuGraphicsGLRegisterImage(void **res, unsigned image, unsigned target, unsigned flags) { return CUDA_ERROR_NOT_SUPPORTED; }
-DLLEXPORT CUresult cuGraphicsMapResources(unsigned n, void **res, CUstream stream) { return CUDA_ERROR_NOT_SUPPORTED; }
-DLLEXPORT CUresult cuGraphicsUnmapResources(unsigned n, void **res, CUstream stream) { return CUDA_ERROR_NOT_SUPPORTED; }
-DLLEXPORT CUresult cuGraphicsResourceGetMappedPointer_v2(CUdeviceptr *ptr, size_t *size, void *res) { return CUDA_ERROR_NOT_SUPPORTED; }
-DLLEXPORT CUresult cuGraphicsSubResourceGetMappedArray(void **array, void *res, unsigned index, unsigned mip) { return CUDA_ERROR_NOT_SUPPORTED; }
-DLLEXPORT CUresult cuGraphicsUnregisterResource(void *res) { return CUDA_ERROR_NOT_SUPPORTED; }
-DLLEXPORT CUresult cuD3D11GetDevice(CUdevice *dev, void *adapter) { return CUDA_ERROR_NOT_SUPPORTED; }
-DLLEXPORT CUresult cuD3D11GetDevices(unsigned *count, CUdevice *dev, unsigned max, void *d3d, int list) { return CUDA_ERROR_NOT_SUPPORTED; }
-DLLEXPORT CUresult cuGraphicsD3D11RegisterResource(void **res, void *resource, unsigned flags) { return CUDA_ERROR_NOT_SUPPORTED; }
+/* CUDA Graphics Interop (D3D11 + OpenGL) backed by Rust SpinLock<GraphicsResourceTable>. */
+DLLEXPORT CUresult cuGLGetDevices_v2(unsigned *count, CUdevice *dev, unsigned max, int list) {
+    (void)count; (void)dev; (void)max; (void)list;
+    return CUDA_ERROR_NOT_SUPPORTED;
+}
+DLLEXPORT CUresult cuD3D11GetDevice(CUdevice *dev, void *adapter) {
+    if (!dev || !adapter) return CUDA_ERROR_INVALID_VALUE;
+    if (g_ndevs <= 0) return CUDA_ERROR_NO_DEVICE;
+    *dev = 0;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuD3D11GetDevices(unsigned *count, CUdevice *dev, unsigned max, void *d3d, int list) {
+    if (!count || !d3d) return CUDA_ERROR_INVALID_VALUE;
+    if (list < 1 || list > 3) return CUDA_ERROR_INVALID_VALUE;
+    if (g_ndevs <= 0) {
+        *count = 0;
+        return CUDA_ERROR_NO_DEVICE;
+    }
+    unsigned total = (unsigned)g_ndevs;
+    unsigned n = (dev && max < total) ? max : total;
+    if (dev) {
+        for (unsigned i = 0; i < n; i++) dev[i] = (CUdevice)i;
+    }
+    *count = dev ? n : total;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphicsD3D11RegisterResource(void **res, void *resource, unsigned flags) {
+    if (!res || !resource) return CUDA_ERROR_INVALID_VALUE;
+    if (g_ndevs <= 0) return CUDA_ERROR_NO_DEVICE;
+    uint64_t h = 0;
+    CUresult rc = (CUresult)gcl_cuda_rs_gfx_register(
+        g_cur_dev, 1U, (uint64_t)(uintptr_t)resource, 0ULL, 0, 0ULL, (uint32_t)flags, &h);
+    if (rc != CUDA_SUCCESS) return rc;
+    *res = (void *)(uintptr_t)h;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphicsGLRegisterBuffer(void **res, unsigned buffer, unsigned flags) {
+    if (!res || buffer == 0U) return CUDA_ERROR_INVALID_VALUE;
+    if (g_ndevs <= 0) return CUDA_ERROR_NO_DEVICE;
+    uint64_t h = 0;
+    CUresult rc = (CUresult)gcl_cuda_rs_gfx_register(
+        g_cur_dev, 2U, (uint64_t)buffer, 0ULL, 0, 0ULL, (uint32_t)flags, &h);
+    if (rc != CUDA_SUCCESS) return rc;
+    *res = (void *)(uintptr_t)h;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphicsGLRegisterImage(void **res, unsigned image, unsigned target, unsigned flags) {
+    if (!res || image == 0U || target == 0U) return CUDA_ERROR_INVALID_VALUE;
+    if (g_ndevs <= 0) return CUDA_ERROR_NO_DEVICE;
+    uint64_t h = 0;
+    uint64_t host_h = ((uint64_t)target << 32) | (uint64_t)image;
+    CUresult rc = (CUresult)gcl_cuda_rs_gfx_register(
+        g_cur_dev, 3U, host_h, 0ULL, 0, 0ULL, (uint32_t)flags, &h);
+    if (rc != CUDA_SUCCESS) return rc;
+    *res = (void *)(uintptr_t)h;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphicsResourceSetMapFlags_v2(void *res, unsigned flags) {
+    return (CUresult)gcl_cuda_rs_gfx_set_map_flags((uint64_t)(uintptr_t)res, (uint32_t)flags);
+}
+DLLEXPORT CUresult cuGraphicsMapResources(unsigned n, void **res, CUstream stream) {
+    (void)stream;
+    if (n > 0U && !res) return CUDA_ERROR_INVALID_VALUE;
+    return (CUresult)gcl_cuda_rs_gfx_map_resources((const uint64_t *)(const void *)res, (uint32_t)n);
+}
+DLLEXPORT CUresult cuGraphicsUnmapResources(unsigned n, void **res, CUstream stream) {
+    (void)stream;
+    if (n > 0U && !res) return CUDA_ERROR_INVALID_VALUE;
+    return (CUresult)gcl_cuda_rs_gfx_unmap_resources((const uint64_t *)(const void *)res, (uint32_t)n);
+}
+DLLEXPORT CUresult cuGraphicsUnregisterResource(void *res) {
+    return (CUresult)gcl_cuda_rs_gfx_unregister((uint64_t)(uintptr_t)res);
+}
+DLLEXPORT CUresult cuGraphicsResourceGetMappedPointer_v2(CUdeviceptr *ptr, size_t *size, void *res) {
+    return (CUresult)gcl_cuda_rs_gfx_get_mapped_pointer((uint64_t)(uintptr_t)res, (uint64_t *)ptr, size);
+}
+DLLEXPORT CUresult cuGraphicsSubResourceGetMappedArray(void **array, void *res, unsigned index, unsigned mip) {
+    if (!array) return CUDA_ERROR_INVALID_VALUE;
+    uint64_t arr = 0;
+    CUresult rc = (CUresult)gcl_cuda_rs_gfx_get_subresource_mapped_array(
+        (uint64_t)(uintptr_t)res, (uint32_t)index, (uint32_t)mip, &arr);
+    if (rc != CUDA_SUCCESS) return rc;
+    *array = (void *)(uintptr_t)arr;
+    return CUDA_SUCCESS;
+}
 /* CUDA 1.x exports use 32-bit outputs, even on win64. Never truncate VA. */
 DLLEXPORT CUresult cuModuleGetGlobal(uint32_t *dptr, uint32_t *bytes, CUmodule mod, const char *name) {
     CUdeviceptr va = 0;
@@ -15333,6 +15419,19 @@ static const struct gcl_sym g_syms[] = {
     { "cuCtxSetSharedMemConfig", (void *)cuCtxSetSharedMemConfig },
     { "cuCtxGetStreamPriorityRange", (void *)cuCtxGetStreamPriorityRange },
     { "cuDeviceGetLuid", (void *)cuDeviceGetLuid },
+    { "cuD3D11GetDevice", (void *)cuD3D11GetDevice },
+    { "cuD3D11GetDevices", (void *)cuD3D11GetDevices },
+    { "cuGraphicsD3D11RegisterResource", (void *)cuGraphicsD3D11RegisterResource },
+    { "cuGraphicsGLRegisterBuffer", (void *)cuGraphicsGLRegisterBuffer },
+    { "cuGraphicsGLRegisterImage", (void *)cuGraphicsGLRegisterImage },
+    { "cuGraphicsResourceSetMapFlags", (void *)cuGraphicsResourceSetMapFlags_v2 },
+    { "cuGraphicsResourceSetMapFlags_v2", (void *)cuGraphicsResourceSetMapFlags_v2 },
+    { "cuGraphicsMapResources", (void *)cuGraphicsMapResources },
+    { "cuGraphicsUnmapResources", (void *)cuGraphicsUnmapResources },
+    { "cuGraphicsUnregisterResource", (void *)cuGraphicsUnregisterResource },
+    { "cuGraphicsResourceGetMappedPointer", (void *)cuGraphicsResourceGetMappedPointer_v2 },
+    { "cuGraphicsResourceGetMappedPointer_v2", (void *)cuGraphicsResourceGetMappedPointer_v2 },
+    { "cuGraphicsSubResourceGetMappedArray", (void *)cuGraphicsSubResourceGetMappedArray },
     { "cuDeviceGetByPCIBusId", (void *)cuDeviceGetByPCIBusId },
     { "cuDeviceGetP2PAttribute", (void *)cuDeviceGetP2PAttribute },
     { "cuMemHostAlloc", (void *)cuMemHostAlloc },
@@ -15667,3 +15766,5 @@ DLLEXPORT CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaV
 #pragma comment(linker, "/EXPORT:cuMemsetD32=cuMemsetD32_v2")
 #pragma comment(linker, "/EXPORT:cuMemsetD8=cuMemsetD8_v2")
 #pragma comment(linker, "/EXPORT:cuStreamDestroy=cuStreamDestroy_v2")
+#pragma comment(linker, "/EXPORT:cuGraphicsResourceSetMapFlags=cuGraphicsResourceSetMapFlags_v2")
+#pragma comment(linker, "/EXPORT:cuGraphicsResourceGetMappedPointer=cuGraphicsResourceGetMappedPointer_v2")

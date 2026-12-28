@@ -5356,3 +5356,231 @@ pub extern "C" fn gcl_cuda_rs_jit_parse_options(
         Err(e) => e,
     }
 }
+
+static G_GRAPHICS_RES: crate::spinlock::SpinLock<crate::graphics_interop::GraphicsResourceTable> =
+    crate::spinlock::SpinLock::new(crate::graphics_interop::GraphicsResourceTable::new());
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_make_device_luid(
+    domain: u32,
+    bus: u32,
+    dev: u32,
+    func: u32,
+    ordinal: u32,
+    out_luid: *mut u8,
+) -> i32 {
+    if out_luid.is_null() {
+        return crate::graphics_interop::CUDA_ERROR_INVALID_VALUE as i32;
+    }
+    let luid = crate::graphics_interop::make_device_luid(domain, bus, dev, func, ordinal);
+    unsafe {
+        core::ptr::copy_nonoverlapping(luid.as_ptr(), out_luid, 8);
+    }
+    crate::graphics_interop::CUDA_SUCCESS as i32
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_gfx_clear_all() {
+    let mut tbl = G_GRAPHICS_RES.lock();
+    tbl.clear();
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_gfx_register(
+    dev: i32,
+    kind: u32,
+    host_handle: u64,
+    backing_ptr: u64,
+    backing_size: usize,
+    backing_array: u64,
+    flags: u32,
+    out_handle: *mut u64,
+) -> u32 {
+    if out_handle.is_null() || !out_handle.is_aligned() {
+        return crate::graphics_interop::CUDA_ERROR_INVALID_VALUE;
+    }
+    let mut tbl = G_GRAPHICS_RES.lock();
+    match tbl.register(
+        dev,
+        kind,
+        host_handle,
+        backing_ptr,
+        backing_size,
+        backing_array,
+        flags,
+    ) {
+        Ok(h) => {
+            unsafe { out_handle.write(h) };
+            crate::graphics_interop::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_gfx_set_map_flags(res_handle: u64, flags: u32) -> u32 {
+    let mut tbl = G_GRAPHICS_RES.lock();
+    tbl.set_map_flags(res_handle, flags)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_gfx_map_resources(handles: *const u64, count: u32) -> u32 {
+    let n = count as usize;
+    if n == 0 {
+        return crate::graphics_interop::CUDA_SUCCESS;
+    }
+    let Some(slice) = (unsafe { slice_from_raw(handles, n) }) else {
+        return crate::graphics_interop::CUDA_ERROR_INVALID_VALUE;
+    };
+    let mut tbl = G_GRAPHICS_RES.lock();
+    tbl.map_resources(slice, n)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_gfx_unmap_resources(handles: *const u64, count: u32) -> u32 {
+    let n = count as usize;
+    if n == 0 {
+        return crate::graphics_interop::CUDA_SUCCESS;
+    }
+    let Some(slice) = (unsafe { slice_from_raw(handles, n) }) else {
+        return crate::graphics_interop::CUDA_ERROR_INVALID_VALUE;
+    };
+    let mut tbl = G_GRAPHICS_RES.lock();
+    tbl.unmap_resources(slice, n)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_gfx_unregister(res_handle: u64) -> u32 {
+    let mut tbl = G_GRAPHICS_RES.lock();
+    tbl.unregister(res_handle)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_gfx_get_mapped_pointer(
+    res_handle: u64,
+    out_ptr: *mut u64,
+    out_size: *mut usize,
+) -> u32 {
+    if out_ptr.is_null() && out_size.is_null() {
+        return crate::graphics_interop::CUDA_ERROR_INVALID_VALUE;
+    }
+    if (!out_ptr.is_null() && !out_ptr.is_aligned())
+        || (!out_size.is_null() && !out_size.is_aligned())
+    {
+        return crate::graphics_interop::CUDA_ERROR_INVALID_VALUE;
+    }
+    let tbl = G_GRAPHICS_RES.lock();
+    match tbl.get_mapped_pointer(res_handle) {
+        Ok((ptr, sz)) => {
+            if !out_ptr.is_null() {
+                unsafe { out_ptr.write(ptr) };
+            }
+            if !out_size.is_null() {
+                unsafe { out_size.write(sz) };
+            }
+            crate::graphics_interop::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_gfx_get_subresource_mapped_array(
+    res_handle: u64,
+    array_idx: u32,
+    mip_idx: u32,
+    out_array: *mut u64,
+) -> u32 {
+    if out_array.is_null() || !out_array.is_aligned() {
+        return crate::graphics_interop::CUDA_ERROR_INVALID_VALUE;
+    }
+    let tbl = G_GRAPHICS_RES.lock();
+    match tbl.get_subresource_mapped_array(res_handle, array_idx, mip_idx) {
+        Ok(arr) => {
+            unsafe { out_array.write(arr) };
+            crate::graphics_interop::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[cfg(test)]
+mod graphics_interop_ffi_tests {
+    use super::*;
+    use crate::graphics_interop::*;
+    use core::ptr;
+
+    #[test]
+    fn ffi_graphics_interop_and_luid_roundtrip() {
+        // LUID null guard and determinism
+        assert_eq!(
+            gcl_cuda_rs_make_device_luid(0, 1, 0, 0, 0, ptr::null_mut()),
+            CUDA_ERROR_INVALID_VALUE as i32
+        );
+        let mut luid = [0u8; 8];
+        assert_eq!(
+            gcl_cuda_rs_make_device_luid(0, 1, 0, 0, 0, luid.as_mut_ptr()),
+            CUDA_SUCCESS as i32
+        );
+        assert_eq!(luid, make_device_luid(0, 1, 0, 0, 0));
+        assert_ne!(luid, [0u8; 8]);
+
+        // Graphics resource FFI lifecycle
+        gcl_cuda_rs_gfx_clear_all();
+        assert_eq!(
+            gcl_cuda_rs_gfx_register(0, GRAPHICS_KIND_D3D11, 1, 0x1000, 512, 0, 0, ptr::null_mut()),
+            CUDA_ERROR_INVALID_VALUE
+        );
+        let mut h = 0u64;
+        assert_eq!(
+            gcl_cuda_rs_gfx_register(
+                0,
+                GRAPHICS_KIND_GL_BUFFER,
+                77,
+                0x80_0000_1000,
+                4096,
+                0x90_0000_2000,
+                CU_GRAPHICS_REGISTER_FLAGS_NONE,
+                &mut h,
+            ),
+            CUDA_SUCCESS
+        );
+        assert_ne!(h, 0);
+
+        assert_eq!(
+            gcl_cuda_rs_gfx_set_map_flags(h, CU_GRAPHICS_MAP_RESOURCE_FLAGS_READ_ONLY),
+            CUDA_SUCCESS
+        );
+        assert_eq!(gcl_cuda_rs_gfx_map_resources(ptr::null(), 1), CUDA_ERROR_INVALID_VALUE);
+        assert_eq!(gcl_cuda_rs_gfx_map_resources(&h, 1), CUDA_SUCCESS);
+        assert_eq!(
+            gcl_cuda_rs_gfx_set_map_flags(h, CU_GRAPHICS_MAP_RESOURCE_FLAGS_NONE),
+            CUDA_ERROR_ALREADY_MAPPED
+        );
+
+        let mut ptr_out = 0u64;
+        let mut sz_out = 0usize;
+        assert_eq!(
+            gcl_cuda_rs_gfx_get_mapped_pointer(h, &mut ptr_out, &mut sz_out),
+            CUDA_SUCCESS
+        );
+        assert_eq!(ptr_out, 0x80_0000_1000);
+        assert_eq!(sz_out, 4096);
+
+        let mut arr_out = 0u64;
+        assert_eq!(
+            gcl_cuda_rs_gfx_get_subresource_mapped_array(h, 0, 0, ptr::null_mut()),
+            CUDA_ERROR_INVALID_VALUE
+        );
+        assert_eq!(
+            gcl_cuda_rs_gfx_get_subresource_mapped_array(h, 0, 0, &mut arr_out),
+            CUDA_SUCCESS
+        );
+        assert_eq!(arr_out, 0x90_0000_2000);
+
+        assert_eq!(gcl_cuda_rs_gfx_unmap_resources(&h, 1), CUDA_SUCCESS);
+        assert_eq!(gcl_cuda_rs_gfx_unregister(h), CUDA_SUCCESS);
+        assert_eq!(gcl_cuda_rs_gfx_unregister(h), CUDA_ERROR_INVALID_HANDLE);
+    }
+}

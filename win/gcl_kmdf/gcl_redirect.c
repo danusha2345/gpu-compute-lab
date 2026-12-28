@@ -12,6 +12,7 @@ enum {
     GCL_REDIR_NVCUVID = 3,
     GCL_REDIR_NVML    = 4,
     GCL_REDIR_CUDART  = 5,
+    GCL_REDIR_NVAPI64 = 6,
 };
 
 extern uint32_t gcl_redirect_classify_dll_a(const char *path);
@@ -24,11 +25,13 @@ static HMODULE g_gcl_nvcuda = NULL;
 static HMODULE g_gcl_nvenc  = NULL;
 static HMODULE g_gcl_nvcuvid = NULL;
 static HMODULE g_gcl_nvml   = NULL;
+static HMODULE g_gcl_nvapi  = NULL;
 static wchar_t g_self_path[MAX_PATH] = L"";
 static wchar_t g_path_nvcuda[MAX_PATH] = L"";
 static wchar_t g_path_nvenc[MAX_PATH] = L"";
 static wchar_t g_path_nvcuvid[MAX_PATH] = L"";
 static wchar_t g_path_nvml[MAX_PATH] = L"";
+static wchar_t g_nvapi_path[MAX_PATH] = L"";
 static CRITICAL_SECTION g_hook_cs;
 static int g_cs_ready = 0;
 static __declspec(thread) int g_in_hook = 0;
@@ -40,6 +43,7 @@ static void init_self_paths(HINSTANCE hinst) {
     gcl_redirect_build_path_from_module_w((const uint16_t *)g_self_path, GCL_REDIR_NVENC,   (uint16_t *)g_path_nvenc,   MAX_PATH);
     gcl_redirect_build_path_from_module_w((const uint16_t *)g_self_path, GCL_REDIR_NVCUVID, (uint16_t *)g_path_nvcuvid, MAX_PATH);
     gcl_redirect_build_path_from_module_w((const uint16_t *)g_self_path, GCL_REDIR_NVML,    (uint16_t *)g_path_nvml,    MAX_PATH);
+    gcl_redirect_build_path_from_module_w((const uint16_t *)g_self_path, GCL_REDIR_NVAPI64, (uint16_t *)g_nvapi_path,   MAX_PATH);
 }
 
 typedef HMODULE (WINAPI *fn_LLEW)(LPCWSTR, HANDLE, DWORD);
@@ -180,6 +184,7 @@ static HMODULE load_redir(HMODULE *slot, const wchar_t *path) {
         if (loaded) {
             if (slot == &g_gcl_nvcuda) rebind_all_modules("nvcuda.dll", loaded);
             else if (slot == &g_gcl_nvml) rebind_all_modules("nvml.dll", loaded);
+            else if (slot == &g_gcl_nvapi) rebind_all_modules("nvapi64.dll", loaded);
             HMODULE prev = (HMODULE)InterlockedCompareExchangePointer((PVOID volatile *)slot, loaded, NULL);
             cur = prev ? prev : loaded;
         }
@@ -194,6 +199,7 @@ static HMODULE WINAPI hook_LLEW(LPCWSTR name, HANDLE h, DWORD f) {
         if (target == GCL_REDIR_NVENC)   return load_redir(&g_gcl_nvenc,   g_path_nvenc);
         if (target == GCL_REDIR_NVCUVID) return load_redir(&g_gcl_nvcuvid, g_path_nvcuvid);
         if (target == GCL_REDIR_NVML)    return load_redir(&g_gcl_nvml,    g_path_nvml);
+        if (target == GCL_REDIR_NVAPI64) return load_redir(&g_gcl_nvapi,   g_nvapi_path);
         /* Pre-load our nvcuda.dll before any dynamic DLL load so its static IAT binds to us instead of System32 */
         if (!g_gcl_nvcuda && g_path_nvcuda[0] && !(f & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE)))
             load_redir(&g_gcl_nvcuda, g_path_nvcuda);
@@ -209,8 +215,9 @@ static HMODULE WINAPI hook_LLEW(LPCWSTR name, HANDLE h, DWORD f) {
     }
     g_in_hook = 0;
     if (r && !(f & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE))) {
-        if (g_gcl_nvcuda) rebind_iat(r, "nvcuda.dll", g_gcl_nvcuda);
-        if (g_gcl_nvml)   rebind_iat(r, "nvml.dll",   g_gcl_nvml);
+        if (g_gcl_nvcuda) rebind_iat(r, "nvcuda.dll",  g_gcl_nvcuda);
+        if (g_gcl_nvml)   rebind_iat(r, "nvml.dll",    g_gcl_nvml);
+        if (g_gcl_nvapi)  rebind_iat(r, "nvapi64.dll", g_gcl_nvapi);
     }
     if (!r && getenv("GCL6_REDIR_LOG")) {
         DWORD e = GetLastError();
@@ -228,6 +235,7 @@ static HMODULE WINAPI hook_LLEA(LPCSTR name, HANDLE h, DWORD f) {
         if (target == GCL_REDIR_NVENC)   return load_redir(&g_gcl_nvenc,   g_path_nvenc);
         if (target == GCL_REDIR_NVCUVID) return load_redir(&g_gcl_nvcuvid, g_path_nvcuvid);
         if (target == GCL_REDIR_NVML)    return load_redir(&g_gcl_nvml,    g_path_nvml);
+        if (target == GCL_REDIR_NVAPI64) return load_redir(&g_gcl_nvapi,   g_nvapi_path);
     }
     g_in_hook = 1;
     HMODULE r;
@@ -240,8 +248,9 @@ static HMODULE WINAPI hook_LLEA(LPCSTR name, HANDLE h, DWORD f) {
     }
     g_in_hook = 0;
     if (r && !(f & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE))) {
-        if (g_gcl_nvcuda) rebind_iat(r, "nvcuda.dll", g_gcl_nvcuda);
-        if (g_gcl_nvml)   rebind_iat(r, "nvml.dll",   g_gcl_nvml);
+        if (g_gcl_nvcuda) rebind_iat(r, "nvcuda.dll",  g_gcl_nvcuda);
+        if (g_gcl_nvml)   rebind_iat(r, "nvml.dll",    g_gcl_nvml);
+        if (g_gcl_nvapi)  rebind_iat(r, "nvapi64.dll", g_gcl_nvapi);
     }
     if (!r && getenv("GCL6_REDIR_LOG")) {
         DWORD e = GetLastError();
@@ -437,6 +446,9 @@ static FARPROC WINAPI hook_GPA(HMODULE hm, LPCSTR name) {
             fflush(stderr);
         } else if (hm == g_gcl_nvml) {
             fprintf(stderr, "[redir] GPA nvml!%s -> %p%s\n", name, r, r ? "" : " MISS");
+            fflush(stderr);
+        } else if (hm == g_gcl_nvapi) {
+            fprintf(stderr, "[redir] GPA nvapi64!%s -> %p%s\n", name, r, r ? "" : " MISS");
             fflush(stderr);
         }
     }

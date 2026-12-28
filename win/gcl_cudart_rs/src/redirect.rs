@@ -10,6 +10,33 @@ pub const GCL_REDIR_NVENC: u32 = 2;
 pub const GCL_REDIR_NVCUVID: u32 = 3;
 pub const GCL_REDIR_NVML: u32 = 4;
 pub const GCL_REDIR_CUDART: u32 = 5;
+pub const GCL_REDIR_NVAPI64: u32 = 6;
+
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DllTarget {
+    None = GCL_REDIR_NONE,
+    Nvcuda = GCL_REDIR_NVCUDA,
+    Nvenc = GCL_REDIR_NVENC,
+    Nvcuvid = GCL_REDIR_NVCUVID,
+    Nvml = GCL_REDIR_NVML,
+    Cudart = GCL_REDIR_CUDART,
+    Nvapi64 = GCL_REDIR_NVAPI64,
+}
+
+impl DllTarget {
+    pub const fn from_u32(v: u32) -> Self {
+        match v {
+            GCL_REDIR_NVCUDA => Self::Nvcuda,
+            GCL_REDIR_NVENC => Self::Nvenc,
+            GCL_REDIR_NVCUVID => Self::Nvcuvid,
+            GCL_REDIR_NVML => Self::Nvml,
+            GCL_REDIR_CUDART => Self::Cudart,
+            GCL_REDIR_NVAPI64 => Self::Nvapi64,
+            _ => Self::None,
+        }
+    }
+}
 
 const MAX_SCAN_LEN: usize = 32_768;
 
@@ -201,6 +228,9 @@ pub fn classify_dll_ascii(path: &[u8]) -> u32 {
     if ascii_eq_ignore_case(base, b"nvml.dll") || ascii_eq_ignore_case(base, b"nvml") {
         return GCL_REDIR_NVML;
     }
+    if ascii_eq_ignore_case(base, b"nvapi64.dll") || ascii_eq_ignore_case(base, b"nvapi64") {
+        return GCL_REDIR_NVAPI64;
+    }
     if is_cudart64_ascii(base) {
         return GCL_REDIR_CUDART;
     }
@@ -231,6 +261,11 @@ pub fn classify_dll_utf16(path: &[u16]) -> u32 {
     if utf16_eq_ascii_ignore_case(base, b"nvml.dll") || utf16_eq_ascii_ignore_case(base, b"nvml") {
         return GCL_REDIR_NVML;
     }
+    if utf16_eq_ascii_ignore_case(base, b"nvapi64.dll")
+        || utf16_eq_ascii_ignore_case(base, b"nvapi64")
+    {
+        return GCL_REDIR_NVAPI64;
+    }
     if is_cudart64_utf16(base) {
         return GCL_REDIR_CUDART;
     }
@@ -257,6 +292,7 @@ pub fn target_dll_name_ascii(target: u32) -> Option<&'static [u8]> {
         GCL_REDIR_NVCUVID => Some(b"nvcuvid.dll"),
         GCL_REDIR_NVML => Some(b"nvml.dll"),
         GCL_REDIR_CUDART => Some(b"gcl_cudart.dll"),
+        GCL_REDIR_NVAPI64 => Some(b"nvapi64.dll"),
         _ => None,
     }
 }
@@ -588,6 +624,15 @@ mod tests {
         assert_eq!(classify_dll_ascii(b"nvml.dll"), GCL_REDIR_NVML);
         assert_eq!(classify_dll_ascii(b"NVML"), GCL_REDIR_NVML);
 
+        assert_eq!(classify_dll_ascii(b"nvapi64.dll"), GCL_REDIR_NVAPI64);
+        assert_eq!(classify_dll_ascii(b"NVAPI64.DLL"), GCL_REDIR_NVAPI64);
+        assert_eq!(classify_dll_ascii(b"NvApi64"), GCL_REDIR_NVAPI64);
+        assert_eq!(
+            classify_dll_ascii(b"C:\\Windows\\System32\\nvapi64.dll"),
+            GCL_REDIR_NVAPI64
+        );
+        assert_eq!(DllTarget::from_u32(GCL_REDIR_NVAPI64), DllTarget::Nvapi64);
+
         assert_eq!(classify_dll_ascii(b"cudart64_12.dll"), GCL_REDIR_CUDART);
         assert_eq!(classify_dll_ascii(b"CUDART64_110.DLL"), GCL_REDIR_CUDART);
         assert_eq!(classify_dll_ascii(b"cudart64_128"), GCL_REDIR_CUDART);
@@ -610,6 +655,14 @@ mod tests {
         assert_eq!(
             classify_dll_utf16(&to_utf16(r"\\?\C:\Windows\System32/NVML.DLL")),
             GCL_REDIR_NVML
+        );
+        assert_eq!(
+            classify_dll_utf16(&to_utf16(r"C:\Windows\System32\NvApi64.DLL")),
+            GCL_REDIR_NVAPI64
+        );
+        assert_eq!(
+            classify_dll_utf16(&to_utf16(r"C:/Windows/System32/nvapi64")),
+            GCL_REDIR_NVAPI64
         );
         assert_eq!(
             classify_dll_utf16(&to_utf16(r"C:\CUDA\v12.8/bin\Cudart64_12.dll")),
@@ -661,6 +714,10 @@ mod tests {
         let n = build_redirect_path_from_module_utf16(&self_path, GCL_REDIR_CUDART, &mut out);
         assert_eq!(from_utf16_nul(&out), r"E:\gpu-compute-lab\win\gcl_kmdf\gcl_cudart.dll");
         assert_eq!(n, r"E:\gpu-compute-lab\win\gcl_kmdf\gcl_cudart.dll".len());
+
+        let n = build_redirect_path_from_module_utf16(&self_path, GCL_REDIR_NVAPI64, &mut out);
+        assert_eq!(from_utf16_nul(&out), r"E:\gpu-compute-lab\win\gcl_kmdf\nvapi64.dll");
+        assert_eq!(n, r"E:\gpu-compute-lab\win\gcl_kmdf\nvapi64.dll".len());
 
         // Trailing slash is not duplicated.
         let dir_slash = to_utf16(r"E:\gcl\");

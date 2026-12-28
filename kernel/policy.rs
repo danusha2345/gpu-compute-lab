@@ -93,6 +93,8 @@ mod unlock_fsm;
 mod falcon_610;
 #[cfg(any(test, gcl_hardware))]
 mod ioctl_policy;
+#[cfg(any(test, gcl_hardware))]
+mod wddm_policy;
 
 const VGA: u32 = 0x0300;
 const COMPUTE_3D: u32 = 0x0302;

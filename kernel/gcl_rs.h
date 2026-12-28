@@ -907,6 +907,136 @@ uint32_t gcl_rs_ioctl_plan_vram_xfer(size_t input_len, uint64_t magic,
 				     uint32_t has_xfer_cpu,
 				     struct gcl_rs_ioctl_xfer_plan *out);
 
+
+/* ===================== WDDM 3.x / MCDM Policy FFI (kernel/wddm_policy.rs) ===================== */
+
+#define GCL_RS_WDDM_OK                         0u
+#define GCL_RS_WDDM_ERR_NULL                   1u
+#define GCL_RS_WDDM_ERR_RANGE                  2u
+#define GCL_RS_WDDM_ERR_UNSUPPORTED            3u
+#define GCL_RS_WDDM_ERR_OVERFLOW               4u
+
+#define GCL_RS_WDDM_VENDOR_NVIDIA              0x10deu
+#define GCL_RS_WDDM_VENDOR_AMD                 0x1002u
+#define GCL_RS_WDDM_VENDOR_INTEL               0x8086u
+
+#define GCL_RS_WDDM_ARCH_UNKNOWN               0u
+#define GCL_RS_WDDM_ARCH_NV_TURING             1u
+#define GCL_RS_WDDM_ARCH_NV_AMPERE             2u
+#define GCL_RS_WDDM_ARCH_NV_ADA                3u
+#define GCL_RS_WDDM_ARCH_NV_HOPPER             4u
+#define GCL_RS_WDDM_ARCH_NV_BLACKWELL          5u
+#define GCL_RS_WDDM_ARCH_INTEL_XE              10u
+#define GCL_RS_WDDM_ARCH_AMD_GFX               20u
+
+#define GCL_RS_WDDM_VER_3_0                    0x3000u
+#define GCL_RS_WDDM_VER_3_1                    0x3100u
+#define GCL_RS_WDDM_VER_3_2                    0x3200u
+
+#define GCL_RS_WDDM_PAGE_4K                    4096ULL
+#define GCL_RS_WDDM_PAGE_64K                   65536ULL
+#define GCL_RS_WDDM_PAGE_2M                    2097152ULL
+
+#define GCL_RS_WDDM_MAX_SEGMENTS               4u
+#define GCL_RS_WDDM_SEG_LOCAL_CPU_VISIBLE      1u
+#define GCL_RS_WDDM_SEG_LOCAL_NON_VISIBLE      2u
+#define GCL_RS_WDDM_SEG_SYSTEM_APERTURE        3u
+
+#define GCL_RS_WDDM_SEG_FLAG_CPU_VISIBLE           (1u << 0)
+#define GCL_RS_WDDM_SEG_FLAG_APERTURE              (1u << 1)
+#define GCL_RS_WDDM_SEG_FLAG_CACHE_COHERENT        (1u << 2)
+#define GCL_RS_WDDM_SEG_FLAG_POPULATED_FROM_SYSTEM (1u << 3)
+#define GCL_RS_WDDM_SEG_FLAG_PRESERVED_STANDBY     (1u << 4)
+
+#define GCL_RS_WDDM_NODE_COUNT                 4u
+#define GCL_RS_WDDM_ENGINE_3D                  1u
+#define GCL_RS_WDDM_ENGINE_VIDEO_DECODE        2u
+#define GCL_RS_WDDM_ENGINE_VIDEO_ENCODE        3u
+#define GCL_RS_WDDM_ENGINE_COPY                6u
+
+#define GCL_RS_WDDM_ALLOC_CPU_VISIBLE          (1u << 0)
+#define GCL_RS_WDDM_ALLOC_SYSTEM_ONLY          (1u << 1)
+#define GCL_RS_WDDM_ALLOC_LARGE_PAGE           (1u << 2)
+#define GCL_RS_WDDM_ALLOC_PRIMARY              (1u << 3)
+#define GCL_RS_WDDM_ALLOC_SHARED               (1u << 4)
+#define GCL_RS_WDDM_ALLOC_CACHED               (1u << 5)
+
+struct gcl_rs_wddm_segment_desc {
+	uint32_t segment_id;
+	uint32_t kind;
+	uint32_t flags;
+	uint32_t page_align_bytes;
+	uint64_t base_offset;
+	uint64_t size_bytes;
+	uint64_t commit_limit_bytes;
+};
+
+struct gcl_rs_wddm_segment_plan {
+	uint32_t segment_count;
+	uint32_t paging_segment_id;
+	uint32_t paging_buffer_size;
+	uint32_t reserved;
+	uint64_t total_vram_bytes;
+	uint64_t cpu_visible_vram_bytes;
+	uint64_t non_visible_vram_bytes;
+	uint64_t aperture_commit_limit;
+	struct gcl_rs_wddm_segment_desc segments[GCL_RS_WDDM_MAX_SEGMENTS];
+};
+
+struct gcl_rs_wddm_node_meta {
+	uint32_t node_index;
+	uint32_t engine_type;
+	uint32_t engine_ordinal;
+	uint32_t is_paging_node;
+	uint32_t preemptable;
+	uint32_t paging_companion_node;
+	uint8_t  friendly_name[32];
+};
+
+struct gcl_rs_wddm_alloc_plan {
+	uint64_t aligned_size;
+	uint32_t alignment;
+	uint32_t preferred_segment_id;
+	uint32_t fallback_segment_id;
+	uint32_t supported_read_segments;
+	uint32_t supported_write_segments;
+	uint32_t eviction_segments;
+	uint32_t cpu_visible;
+	uint32_t cached;
+};
+
+struct gcl_rs_wddm_adapter_caps {
+	uint16_t vendor_id;
+	uint16_t device_id;
+	uint32_t arch_family;
+	uint32_t wddm_version;
+	uint32_t mcdm_compute_only;
+	uint32_t gpuva_bits;
+	uint32_t phys_addr_bits;
+	uint32_t node_count;
+	uint32_t segment_count;
+	uint32_t max_alloc_list_slots;
+	uint32_t support_gpu_mmu;
+	uint32_t support_hw_scheduling;
+	uint32_t support_native_fence;
+	uint32_t support_per_engine_tdr;
+	uint64_t vram_bytes;
+	uint64_t aperture_commit_limit;
+};
+
+uint64_t gcl_rs_wddm_make_luid(uint32_t domain, uint32_t bus, uint32_t dev,
+			       uint32_t fn_num);
+uint32_t gcl_rs_wddm_plan_segments(uint64_t vram_bytes, uint64_t bar1_bytes,
+				   struct gcl_rs_wddm_segment_plan *out);
+uint32_t gcl_rs_wddm_node_count(void);
+uint32_t gcl_rs_wddm_node_meta(uint32_t node_idx,
+			       struct gcl_rs_wddm_node_meta *out);
+uint32_t gcl_rs_wddm_plan_allocation(uint64_t bytes, uint32_t flags,
+				     uint64_t vram_bytes,
+				     struct gcl_rs_wddm_alloc_plan *out);
+uint32_t gcl_rs_wddm_adapter_caps(uint16_t vendor_id, uint16_t device_id,
+				  uint64_t vram_bytes,
+				  struct gcl_rs_wddm_adapter_caps *out);
 #ifdef __cplusplus
 }
 #endif

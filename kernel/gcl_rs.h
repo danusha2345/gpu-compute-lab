@@ -229,6 +229,99 @@ uint32_t gcl_rs_fwsec_patch_frts(uint8_t *image, size_t image_len,
 uint32_t gcl_rs_layout_compute(const struct gcl_rs_layout_in *input,
 			       struct gcl_rs_layout_out *out);
 
+/* ===================== Firmware & Prep Parser FFI (kernel/fw_prep_610.rs) ===================== */
+
+#define GCL_RS_FW_OK                         0u
+#define GCL_RS_FW_ERR_EINVAL                 1u
+#define GCL_RS_FW_ERR_EOPNOTSUPP             2u
+#define GCL_RS_FW_ERR_ENOENT                 3u
+#define GCL_RS_FW_ERR_ERANGE                 4u
+#define GCL_RS_FW_ERR_EOVERFLOW              5u
+
+#define GCL_RS_FW_WPR_META_SIZE              256u
+#define GCL_RS_FW_WPR_META_MAGIC             0xdc3aae21371a60b3ull
+#define GCL_RS_FW_RADIX_PAGE                 4096u
+#define GCL_RS_FW_BOOTER_MAGIC               0x314c5442u
+#define GCL_RS_FW_LOADER_SIZE                768u
+#define GCL_RS_FW_MAX_GSP_IMAGE              (128ull << 20)
+#define GCL_RS_FW_SIG_SPAN_SIZE              4096u
+
+struct gcl_rs_booter_hdr {
+	uint32_t os_code_off;
+	uint32_t os_code_size;
+	uint32_t os_data_off;
+	uint32_t os_data_size;
+	uint32_t num_apps;
+	uint32_t app_code_off;
+	uint32_t app_code_size;
+	uint32_t app_data_off;
+	uint32_t app_data_size;
+	uint32_t patch_loc;
+	uint32_t ucode_id;
+	uint32_t engine_id;
+	uint32_t num_sigs;
+	uint32_t sig_bytes;
+};
+
+struct gcl_rs_span {
+	uint64_t offset;
+	uint64_t size;
+};
+
+struct gcl_rs_radix_plan {
+	uint64_t pages[4];
+	uint64_t table_pages;
+	uint64_t table_bytes;
+	uint64_t data_bytes;
+};
+
+struct gcl_rs_boot_desc {
+	uint32_t code_offset;
+	uint32_t data_offset;
+	uint32_t manifest_offset;
+	uint32_t image_size;
+};
+
+struct gcl_rs_wpr_args {
+	uint64_t fb_size;
+	uint64_t vga_offset;
+	uint64_t frts_size;
+	uint64_t signature_dma;
+	uint64_t signature_size;
+	uint64_t radix_dma;
+	uint64_t image_size;
+	uint64_t boot_dma;
+	struct gcl_rs_boot_desc boot;
+};
+
+uint32_t gcl_rs_fw_fuse_version(uint32_t raw);
+uint32_t gcl_rs_fw_booter_patch(uint8_t *image, uint32_t image_size,
+				const struct gcl_rs_booter_hdr *hdr,
+				const uint8_t *signatures, uint32_t sig_bytes,
+				uint32_t fuse_ver);
+uint32_t gcl_rs_fw_elf_section(const uint8_t *elf, size_t length,
+			       const uint8_t *name, size_t name_len,
+			       struct gcl_rs_span *span);
+uint32_t gcl_rs_fw_radix_plan(uint64_t size, struct gcl_rs_radix_plan *plan);
+uint32_t gcl_rs_fw_boot_desc_parse(const uint8_t *data, size_t size,
+				   uint32_t image_size,
+				   struct gcl_rs_boot_desc *out);
+uint32_t gcl_rs_fw_radix_page(uint8_t *out, size_t out_len,
+			      const uint64_t *children, size_t count);
+uint32_t gcl_rs_fw_wpr_meta_pack(uint8_t *out, size_t out_len,
+				 const struct gcl_rs_layout_out *layout,
+				 const struct gcl_rs_wpr_args *args);
+uint32_t gcl_rs_fw_dma_cmd(uint32_t imem, uint32_t secure);
+uint32_t gcl_rs_fw_validate_booter(const uint8_t *data, size_t size,
+				   const struct gcl_rs_unlock_booter_expect *expect,
+				   struct gcl_rs_booter_hdr *out);
+uint32_t gcl_rs_fw_parse_gsp_elf(const uint8_t *elf, size_t length,
+				 const uint8_t *sig_section,
+				 size_t sig_section_len,
+				 struct gcl_rs_span *image_span,
+				 struct gcl_rs_span *sig_span,
+				 struct gcl_rs_radix_plan *radix);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,10 +1,12 @@
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 
 pub mod bitstream;
+pub mod caps;
 pub mod cavlc;
 pub mod ffi;
 pub mod h264;
 pub mod nal;
+pub mod nvdec;
 pub mod rc;
 pub mod tables;
 

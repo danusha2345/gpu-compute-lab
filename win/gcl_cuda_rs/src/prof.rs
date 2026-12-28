@@ -227,4 +227,28 @@ mod tests {
         );
         assert!(cleared.iter().all(|&v| v == 0));
     }
+
+    #[test]
+    fn prof_ioctl_op_tracks_unload_and_load_batch_opcodes() {
+        let _guard = TEST_PROF_LOCK.lock();
+        prof_reset();
+
+        const GCL6_OP_LOAD: u32 = 13;
+        const GCL6_OP_UNLOAD: u32 = 14;
+        const GCL6_OP_UNLOAD_BATCH: u32 = 15;
+        const GCL6_OP_LOAD_BATCH: u32 = 48;
+
+        prof_inc_ioctl_op(GCL6_OP_LOAD);
+        prof_inc_ioctl_op(GCL6_OP_UNLOAD);
+        prof_inc_ioctl_op(GCL6_OP_UNLOAD_BATCH);
+        prof_inc_ioctl_op(GCL6_OP_UNLOAD_BATCH);
+        prof_inc_ioctl_op(GCL6_OP_LOAD_BATCH);
+
+        let mut ops = [0u64; GCL_PROF_IOCTL_OP_COUNT];
+        assert_eq!(prof_snapshot_ioctl_ops(ops.as_mut_ptr(), ops.len()), GCL_PROF_IOCTL_OP_COUNT);
+        assert_eq!(ops[GCL6_OP_LOAD as usize], 1);
+        assert_eq!(ops[GCL6_OP_UNLOAD as usize], 1);
+        assert_eq!(ops[GCL6_OP_UNLOAD_BATCH as usize], 2);
+        assert_eq!(ops[GCL6_OP_LOAD_BATCH as usize], 1);
+    }
 }

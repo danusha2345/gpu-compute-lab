@@ -1639,6 +1639,64 @@ VOID Gcl6EvtIoDeviceControl(
                             }
                             rep[2] = 0ULL;
                         }
+                    } else if (hdr[1] == GCL6_OP_UNLOAD_BATCH) {
+                        ULONG putLen = req->put_bytes;
+                        ULONG count = putLen / (ULONG)sizeof(ULONGLONG);
+                        if (req->put_ptr && (putLen % (ULONG)sizeof(ULONGLONG)) == 0U &&
+                            count >= 1U && count <= 1024U) {
+                            ULONGLONG *ids = (ULONGLONG *)ExAllocatePool2(POOL_FLAG_NON_PAGED, putLen, 'u6LG');
+                            if (!ids) {
+                                status = STATUS_INSUFFICIENT_RESOURCES;
+                            } else {
+                                __try {
+                                    ProbeForRead((PVOID)(ULONG_PTR)req->put_ptr, putLen, 1);
+                                    RtlCopyMemory(ids, (PVOID)(ULONG_PTR)req->put_ptr, putLen);
+                                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                                    status = STATUS_ACCESS_VIOLATION;
+                                }
+                                if (NT_SUCCESS(status)) {
+                                    status = GclHwWaitPending(&ext->Hw);
+                                }
+                                if (NT_SUCCESS(status)) {
+                                    WDFFILEOBJECT owner = WdfRequestGetFileObject(Request);
+                                    ULONG k, i, unloaded = 0U;
+                                    for (k = 0U; k < count; k++) {
+                                        ULONGLONG rawId = ids[k];
+                                        ULONG id = (ULONG)rawId;
+                                        PUCHAR old = NULL;
+                                        if (id >= 1U && id <= GCL6_MAX_PROGS && (ULONGLONG)id == rawId) {
+                                            WdfSpinLockAcquire(ext->HwLock);
+                                            if (ext->Progs[id - 1U].Used && ext->Progs[id - 1U].Owner == owner) {
+                                                old = ext->Progs[id - 1U].Code;
+                                                RtlZeroMemory(&ext->Progs[id - 1U], sizeof(ext->Progs[0]));
+                                                if (ext->Hw.LastCodePtr == old) {
+                                                    ext->Hw.LastCodePtr = NULL;
+                                                    ext->Hw.LastCodeBytes = 0U;
+                                                    ext->Hw.Qmd0Init = FALSE;
+                                                    ext->Hw.PushInit = FALSE;
+                                                }
+                                                unloaded++;
+                                            }
+                                            WdfSpinLockRelease(ext->HwLock);
+                                            if (old) ExFreePoolWithTag(old, '6LCG');
+                                        }
+                                    }
+                                    if (unloaded > 0U && !ext->Hw.GraphArenaUsed) {
+                                        BOOLEAN anyUsed = FALSE;
+                                        WdfSpinLockAcquire(ext->HwLock);
+                                        for (i = 0U; i < GCL6_MAX_PROGS; ++i) {
+                                            if (ext->Progs[i].Used) { anyUsed = TRUE; break; }
+                                        }
+                                        WdfSpinLockRelease(ext->HwLock);
+                                        if (!anyUsed) GclHwArenaReset(&ext->Hw);
+                                    }
+                                    rep[2] = (ULONGLONG)unloaded;
+                                }
+                                ExFreePoolWithTag(ids, 'u6LG');
+                            }
+                        } else {
+                            status = STATUS_INVALID_PARAMETER;
+                        }
                     } else if (hdr[1] == GCL6_OP_SET_CB3 && req->put_ptr && req->put_bytes > 0 && req->put_bytes <= GCL_CB3_MAX_BYTES) {
                         __try {
                             ProbeForRead((PVOID)(ULONG_PTR)req->put_ptr, req->put_bytes, 1);

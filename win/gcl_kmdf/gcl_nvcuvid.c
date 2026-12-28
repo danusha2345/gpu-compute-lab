@@ -6,6 +6,43 @@
 #include "gcl_h264_cavlc.h"
 #include "gcl_video_cubin.h"
 
+typedef struct {
+    uint8_t is_supported;
+    uint8_t num_nvdecs;
+    uint16_t output_format_mask;
+    uint32_t max_width;
+    uint32_t max_height;
+    uint32_t max_mb_count;
+    uint16_t min_width;
+    uint16_t min_height;
+} gcl_dec_caps_out_t;
+typedef char gcl_dec_caps_out_size_check[(sizeof(gcl_dec_caps_out_t) == 20) ? 1 : -1];
+
+typedef struct {
+    int32_t width;
+    int32_t height;
+    int32_t mb_w;
+    int32_t mb_h;
+    int32_t total_mbs;
+    int32_t pitch;
+    int32_t num_surfaces;
+    int32_t _pad;
+    size_t surf_sz;
+    size_t y_q_sz;
+    size_t uv_q_sz;
+    size_t y_pred_sz;
+    size_t uv_pred_sz;
+    size_t mb_skip_sz;
+    size_t mb_mv_sz;
+} gcl_dec_layout_out_t;
+
+extern int32_t gcl_dec_fill_caps_rs(int32_t codec_supported, int32_t chroma_format, uint32_t bit_depth_minus8, gcl_dec_caps_out_t *out);
+extern int32_t gcl_dec_parser_surfaces_rs(uint32_t requested);
+extern int32_t gcl_dec_validate_create_rs(int32_t codec_supported, int32_t chroma_format, uint32_t bit_depth_minus8, int32_t output_format, uint32_t coded_w, uint32_t coded_h);
+extern int32_t gcl_dec_compute_layout_rs(uint32_t coded_w, uint32_t coded_h, uint32_t target_w, uint32_t target_h, uint32_t req_surfs, int32_t software_only, gcl_dec_layout_out_t *out);
+extern int32_t gcl_dec_validate_slice_offsets_rs(int32_t curr_pic_idx, int32_t num_surfaces, uint32_t bitstream_len, const uint32_t *in_offsets, uint32_t n_slices, uint32_t *out_offsets, size_t out_cap);
+extern int32_t gcl_dec_strip_annexb_hdr_rs(const uint8_t *data, size_t len, size_t *out_skip, uint8_t *out_nal_hdr, int32_t *out_is_idr);
+
 typedef int CUresult;
 typedef uint64_t CUdeviceptr;
 typedef void *CUcontext, *CUmodule, *CUfunction, *CUstream;
@@ -244,16 +281,17 @@ static DWORD WINAPI gcl_dec_worker(LPVOID arg) {
         /* Skip Annex-B start code + NAL header byte */
         const uint8_t *p = j->bitstream + off;
         size_t len = end - off;
+        size_t skip = 0;
         uint8_t nal_hdr = 0x65;
-        if (len >= 4 && p[0] == 0 && p[1] == 0 && p[2] == 1) { nal_hdr = p[3]; p += 4; len -= 4; }
-        else if (len >= 5 && p[0] == 0 && p[1] == 0 && p[2] == 0 && p[3] == 1) { nal_hdr = p[4]; p += 5; len -= 5; }
+        int32_t is_idr = 1;
+        gcl_dec_strip_annexb_hdr_rs(p, len, &skip, &nal_hdr, &is_idr);
+        p += skip; len -= skip;
         if (len > rcap) {
             uint8_t *tmp = (uint8_t *)realloc(rbsp, len);
             if (!tmp) { free(rbsp); return 1; }
             rbsp = tmp; rcap = len;
         }
         if (len > 0) {
-            int is_idr = ((nal_hdr & 0x1FU) == 5U) ? 1 : 0;
             int rqp = gcl_h264_decode_slice(p, len, rbsp, d->h_y_q, d->h_uv_q, d->h_y_pred, d->h_uv_pred,
                                             d->h_mb_skip, d->h_mb_mv, is_idr, d->mb_w, d->mb_h, 26);
             if (rqp < 0) { free(rbsp); return 1; }
@@ -282,23 +320,18 @@ static VOID CALLBACK gcl_dec_pool(PTP_CALLBACK_INSTANCE instance, PVOID arg, PTP
 
 #include "gcl_av_bridge.h"
 
-__declspec(dllexport) CUresult CUDAAPI cuvidGetDecoderCaps(GCL_CUVIDDECODECAPS *pdc) {    if (!pdc) return CUDA_ERROR_INVALID_VALUE;
-    if (gcl_codec_supported(pdc->eCodecType) && pdc->eChromaFormat == 1 && pdc->nBitDepthMinus8 == 0) {
-        pdc->bIsSupported = 1;
-        pdc->nNumNVDECs = 1;
-        pdc->nOutputFormatMask = 1; /* NV12 */
-        pdc->nMaxWidth = 4096;
-        pdc->nMaxHeight = 4096;
-        pdc->nMaxMBCount = 65536;
-        pdc->nMinWidth = 16;
-        pdc->nMinHeight = 16;
-    } else {
-        pdc->bIsSupported = 0;
-        pdc->nNumNVDECs = 0;
-        pdc->nOutputFormatMask = 0;
-        pdc->nMaxWidth = pdc->nMaxHeight = pdc->nMaxMBCount = 0;
-        pdc->nMinWidth = pdc->nMinHeight = 0;
-    }
+__declspec(dllexport) CUresult CUDAAPI cuvidGetDecoderCaps(GCL_CUVIDDECODECAPS *pdc) {
+    if (!pdc) return CUDA_ERROR_INVALID_VALUE;
+    gcl_dec_caps_out_t out;
+    gcl_dec_fill_caps_rs(gcl_codec_supported(pdc->eCodecType), pdc->eChromaFormat, pdc->nBitDepthMinus8, &out);
+    pdc->bIsSupported = out.is_supported;
+    pdc->nNumNVDECs = out.num_nvdecs;
+    pdc->nOutputFormatMask = out.output_format_mask;
+    pdc->nMaxWidth = out.max_width;
+    pdc->nMaxHeight = out.max_height;
+    pdc->nMaxMBCount = out.max_mb_count;
+    pdc->nMinWidth = out.min_width;
+    pdc->nMinHeight = out.min_height;
     return CUDA_SUCCESS;
 }
 
@@ -308,8 +341,7 @@ __declspec(dllexport) CUresult CUDAAPI cuvidCreateVideoParser(void **pObj, GCL_C
     gcl_parser_t *ps = (gcl_parser_t *)calloc(1, sizeof(*ps));
     if (!ps) return CUDA_ERROR_OUT_OF_MEMORY;
     ps->params = *pParams;
-    ps->num_surfaces = (pParams->ulMaxNumDecodeSurfaces >= 4 && pParams->ulMaxNumDecodeSurfaces <= 32)
-        ? (int)pParams->ulMaxNumDecodeSurfaces : 4;
+    ps->num_surfaces = gcl_dec_parser_surfaces_rs(pParams->ulMaxNumDecodeSurfaces);
     *pObj = ps;
     return CUDA_SUCCESS;
 }
@@ -523,35 +555,31 @@ static void dec_free_buffers(gcl_dec_t *d) {
 
 static CUresult dec_alloc_buffers(gcl_dec_t *d, unsigned long coded_w, unsigned long coded_h,
                                   unsigned long target_w, unsigned long target_h, unsigned long req_surfs) {
-    if (!target_w || !target_h || target_w > 8192 || target_h > 8192 ||
-        target_w > ((coded_w + 15U) & ~15U) || target_h > ((coded_h + 15U) & ~15U))
+    gcl_dec_layout_out_t lay;
+    if (!gcl_dec_compute_layout_rs((uint32_t)coded_w, (uint32_t)coded_h, (uint32_t)target_w,
+                                   (uint32_t)target_h, (uint32_t)req_surfs, d->software_only, &lay))
         return CUDA_ERROR_NOT_SUPPORTED;
-    d->width = (int)target_w; d->height = (int)target_h;
-    d->mb_w = (int)((coded_w + 15) / 16);
-    d->mb_h = (int)((coded_h + 15) / 16);
-    d->total_mbs = d->mb_w * d->mb_h;
+    d->width = lay.width; d->height = lay.height;
+    d->mb_w = lay.mb_w; d->mb_h = lay.mb_h; d->total_mbs = lay.total_mbs;
     /* Retain cropped rows for the next picture's motion compensation. */
     /* Preserve coded padding but allow packed transfers for widths like 1920. */
-    d->pitch = d->mb_w * 16;
-    d->surf_sz = (size_t)d->pitch * d->mb_h * 24;
-    int ns = (int)req_surfs;
-    if (ns < 4) ns = 4;
-    if (ns > 32) ns = 32;
-    d->num_surfaces = ns;
+    d->pitch = lay.pitch;
+    d->surf_sz = lay.surf_sz;
+    d->num_surfaces = lay.num_surfaces;
     for (int i = 0; i < d->num_surfaces; i++) {
         if (d->mem_alloc(&d->d_surf[i], d->surf_sz) != 0) return CUDA_ERROR_OUT_OF_MEMORY;
         d->surf_status[i] = 0;
     }
     if (d->software_only) {
-        d->y_q_sz=d->surf_sz;
+        d->y_q_sz = lay.y_q_sz;
         return d->host_alloc((void **)&d->h_y_q,d->y_q_sz);
     }
-    d->y_q_sz     = (size_t)d->total_mbs * 256 * sizeof(int16_t);
-    d->uv_q_sz    = (size_t)d->total_mbs * 128 * sizeof(int16_t);
-    d->y_pred_sz  = ((size_t)d->total_mbs + 15) & ~(size_t)15;
-    d->uv_pred_sz = ((size_t)d->total_mbs * 4 + 15) & ~(size_t)15;
-    d->mb_skip_sz = ((size_t)d->total_mbs + 15) & ~(size_t)15;
-    d->mb_mv_sz   = (((size_t)d->total_mbs * 2 * sizeof(int16_t)) + 15) & ~(size_t)15;
+    d->y_q_sz     = lay.y_q_sz;
+    d->uv_q_sz    = lay.uv_q_sz;
+    d->y_pred_sz  = lay.y_pred_sz;
+    d->uv_pred_sz = lay.uv_pred_sz;
+    d->mb_skip_sz = lay.mb_skip_sz;
+    d->mb_mv_sz   = lay.mb_mv_sz;
     d->last_surf_idx = -1;
     if (d->mem_alloc(&d->d_y_q, d->y_q_sz) != 0 ||
         d->mem_alloc(&d->d_uv_q, d->uv_q_sz) != 0 ||
@@ -575,13 +603,14 @@ static CUresult dec_alloc_buffers(gcl_dec_t *d, unsigned long coded_w, unsigned 
 __declspec(dllexport) CUresult CUDAAPI cuvidCreateDecoder(void **phDecoder, void *pdci) {
     if (!phDecoder || !pdci) return CUDA_ERROR_INVALID_VALUE;
     const GCL_CUVIDDECODECREATEINFO *ci = (const GCL_CUVIDDECODECREATEINFO *)pdci;
-    if (!gcl_codec_supported(ci->CodecType) || ci->ChromaFormat != 1 || ci->bitDepthMinus8 || ci->OutputFormat)
-        return CUDA_ERROR_NOT_SUPPORTED;
+    CUresult vrc = gcl_dec_validate_create_rs(gcl_codec_supported(ci->CodecType), ci->ChromaFormat,
+                                              (uint32_t)ci->bitDepthMinus8, ci->OutputFormat,
+                                              (uint32_t)ci->ulWidth, (uint32_t)ci->ulHeight);
+    if (vrc != CUDA_SUCCESS) return vrc;
     unsigned long coded_w = ci->ulWidth;
     unsigned long coded_h = ci->ulHeight;
     unsigned long target_w = ci->ulTargetWidth ? ci->ulTargetWidth : coded_w;
     unsigned long target_h = ci->ulTargetHeight ? ci->ulTargetHeight : coded_h;
-    if (!coded_w || !coded_h || coded_w > 8192 || coded_h > 8192) return CUDA_ERROR_INVALID_VALUE;
 
     gcl_dec_t *d = (gcl_dec_t *)calloc(1, sizeof(*d));
     if (!d) return CUDA_ERROR_OUT_OF_MEMORY;
@@ -664,16 +693,14 @@ __declspec(dllexport) CUresult CUDAAPI cuvidDecodePicture(void *hDecoder, GCL_CU
     if (!d || !pPic || !pPic->pBitstreamData || !pPic->pSliceDataOffsets || !pPic->nNumSlices) {
         return CUDA_ERROR_INVALID_VALUE;
     }
-    if (pPic->curr_pic_idx < 0 || pPic->curr_pic_idx >= d->num_surfaces ||
-        pPic->nNumSlices > 511) return CUDA_ERROR_INVALID_VALUE;
+    uint32_t offsets[512];
+    if (!gcl_dec_validate_slice_offsets_rs(pPic->curr_pic_idx, d->num_surfaces,
+                                           pPic->nBitstreamDataLen, pPic->pSliceDataOffsets,
+                                           pPic->nNumSlices, offsets, 512)) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     d->surf_status[pPic->curr_pic_idx] = 8; /* cuvidDecodeStatus_Error until complete */
     int ns = (int)pPic->nNumSlices;
-    uint32_t offsets[512];
-    for (int i = 0; i < ns; i++) {
-        offsets[i] = pPic->pSliceDataOffsets[i];
-        if (offsets[i] >= pPic->nBitstreamDataLen || (i && offsets[i] <= offsets[i-1])) return CUDA_ERROR_INVALID_VALUE;
-    }
-    offsets[ns] = pPic->nBitstreamDataLen;
     int nt = d->num_threads;
     if (nt > ns) nt = ns;
     int qp = 24;

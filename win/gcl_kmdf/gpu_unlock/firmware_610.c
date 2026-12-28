@@ -8,8 +8,33 @@
 #include "diagnostic.h"
 #include "firmware_610.h"
 #include "recipes.h"
+#include "../../../kernel/gcl_rs.h"
 
-#define BOOTER_MAGIC 0x314c5442u
+#ifdef C_ASSERT
+C_ASSERT(sizeof(struct gpu_unlock_booter_hdr) == sizeof(struct gcl_rs_booter_hdr));
+C_ASSERT(sizeof(struct gu_booter_expect) == sizeof(struct gcl_rs_unlock_booter_expect));
+C_ASSERT(sizeof(struct gpu_unlock_span) == sizeof(struct gcl_rs_span));
+C_ASSERT(sizeof(struct gpu_unlock_radix_plan) == sizeof(struct gcl_rs_radix_plan));
+#endif
+
+static int fw_status_to_errno(u32 rc)
+{
+	switch (rc) {
+	case GCL_RS_FW_OK:
+		return 0;
+	case GCL_RS_FW_ERR_EOPNOTSUPP:
+		return -EOPNOTSUPP;
+	case GCL_RS_FW_ERR_ENOENT:
+		return -ENOENT;
+	case GCL_RS_FW_ERR_ERANGE:
+		return -ERANGE;
+	case GCL_RS_FW_ERR_EOVERFLOW:
+		return -EOVERFLOW;
+	case GCL_RS_FW_ERR_EINVAL:
+	default:
+		return -EINVAL;
+	}
+}
 
 /* CONFIG_FW_CACHE attaches name records to devres even though this is not
  * devm_request_firmware(). release_firmware() does not remove them, and
@@ -41,36 +66,14 @@ static int request_scoped(struct device *dev, const struct firmware **fw, const 
 static int validate_booter(const struct firmware *fw, struct gpu_unlock_booter_hdr *out,
 			   const struct gu_booter_expect *expect)
 {
-	const u8 *data;
-	u32 magic, version, image_size, sig_bytes;
-	struct gpu_unlock_booter_hdr hdr;
+	u32 rc;
 
-	data = fw->data;
-	if (fw->size < 72)
+	if (!fw || !out || !expect)
 		return GU_DIAG(-EINVAL);
-	memcpy(&magic, data, sizeof(magic));
-	memcpy(&version, data + 4, sizeof(version));
-	if (magic != BOOTER_MAGIC || version != 1)
-		return GU_DIAG(-EINVAL);
-	memcpy(&hdr, data + 8, sizeof(hdr));
-	memcpy(&image_size, data + 8 + sizeof(hdr), sizeof(image_size));
-	memcpy(&sig_bytes, data + 12 + sizeof(hdr), sizeof(sig_bytes));
-	if (!hdr.ucode_id || hdr.num_apps != 1 || sig_bytes != hdr.sig_bytes ||
-	    image_size != expect->image_size ||
-	    fw->size != 72u + image_size + sig_bytes)
-		return GU_DIAG(-EINVAL);
-	/* Keep the signed GA100, GA10x, AD10x and TU10x production geometries
-	 * distinct. */
-	if (hdr.ucode_id != expect->ucode_id || hdr.engine_id != 1 ||
-	    hdr.num_sigs != expect->num_sigs ||
-	    sig_bytes != expect->sig_bytes || hdr.os_code_off != 0 ||
-	    hdr.os_code_size != 256 || hdr.os_data_off != expect->os_data_off ||
-	    hdr.os_data_size != expect->os_data_size || hdr.app_code_off != 256 ||
-	    hdr.app_code_size != expect->app_code_size || hdr.app_data_off != 256 ||
-	    hdr.app_data_size != 0 || hdr.patch_loc != expect->patch_loc)
-		return GU_DIAG(-EINVAL);
-	*out = hdr;
-	return 0;
+	rc = gcl_rs_fw_validate_booter(fw->data, fw->size,
+				       (const struct gcl_rs_unlock_booter_expect *)expect,
+				       (struct gcl_rs_booter_hdr *)out);
+	return rc == GCL_RS_FW_OK ? 0 : GU_DIAG(fw_status_to_errno(rc));
 }
 
 static void release_bundle(struct gpu_unlock_610_firmware *assets)
@@ -90,18 +93,15 @@ static int prepare_family(struct pci_dev *pdev, struct gpu_unlock_610_firmware *
 			     load->gsp);
 	if (ret)
 		return ret;
-	ret = gpu_unlock_elf_section(assets->gsp->data, assets->gsp->size,
-				    ".fwimage", &assets->image_span);
-	if (ret)
-		return ret;
-	ret = gpu_unlock_elf_section(assets->gsp->data, assets->gsp->size,
-				    load->signature_section, &assets->sig_span);
-	if (ret)
-		return ret;
-	if (!assets->image_span.size || assets->image_span.size > 128ull << 20 ||
-	    assets->sig_span.size != 4096)
+	if (!load->signature_section)
 		return -EINVAL;
-	ret = gpu_unlock_radix_plan(assets->image_span.size, &assets->radix);
+	ret = fw_status_to_errno(gcl_rs_fw_parse_gsp_elf(
+		assets->gsp->data, assets->gsp->size,
+		(const uint8_t *)load->signature_section,
+		strlen(load->signature_section),
+		(struct gcl_rs_span *)&assets->image_span,
+		(struct gcl_rs_span *)&assets->sig_span,
+		(struct gcl_rs_radix_plan *)&assets->radix));
 	if (ret)
 		return ret;
 	ret = request_scoped(&pdev->dev, &assets->boot, load->boot);
@@ -187,7 +187,7 @@ static int ensure_loader(struct pci_dev *pdev, struct gpu_unlock_610_shared *sha
 	ret = request_scoped(&pdev->dev, &loader, name);
 	if (ret)
 		return ret;
-	if (loader->size != 768) {
+	if (loader->size != GCL_RS_FW_LOADER_SIZE) {
 		dev_err(&pdev->dev, "invalid generic Falcon loader: bytes=%zu\n", loader->size);
 		release_firmware(loader);
 		return -EINVAL;

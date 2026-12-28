@@ -1264,4 +1264,104 @@ mod tests {
         assert!(mgr.unload_mod(mh).is_ok());
         assert_eq!(mgr.func_launch_prep(finfo.handle, 1, None), Err(CUDA_ERROR_INVALID_HANDLE));
     }
+
+    #[test]
+    fn plan_unload_batches_chunks_by_device_and_max_limit() {
+        let items = [
+            GclModUnloadItem { dev: 0, prog_id: 0, text_owned_ptr: 0x10 }, // skipped (prog_id == 0)
+            GclModUnloadItem { dev: 0, prog_id: 11, text_owned_ptr: 0 },
+            GclModUnloadItem { dev: 0, prog_id: 12, text_owned_ptr: 0 },
+            GclModUnloadItem { dev: 0, prog_id: 13, text_owned_ptr: 0 },
+            GclModUnloadItem { dev: 1, prog_id: 21, text_owned_ptr: 0 },
+            GclModUnloadItem { dev: -1, prog_id: 99, text_owned_ptr: 0 }, // invalid dev skipped
+            GclModUnloadItem { dev: 1, prog_id: 22, text_owned_ptr: 0 },
+        ];
+        let mut batches: Vec<(i32, Vec<u64>)> = Vec::new();
+        let mut idx = 0usize;
+        let mut buf = [0u64; 2];
+        while idx < items.len() {
+            let mut dev = -1;
+            let (consumed, n) = collect_unload_batch_chunk(&items[idx..], 2, &mut dev, &mut buf);
+            idx += consumed;
+            if n > 0 {
+                batches.push((dev, buf[..n].to_vec()));
+            }
+        }
+        assert_eq!(
+            batches,
+            vec![
+                (0, vec![11, 12]),
+                (0, vec![13]),
+                (1, vec![21, 22]),
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_unload_batches_respects_1024_cap() {
+        let items: Vec<GclModUnloadItem> = (1..=1500u32)
+            .map(|id| GclModUnloadItem { dev: 0, prog_id: id, text_owned_ptr: 0 })
+            .collect();
+        let mut buf = vec![0u64; GCL_UNLOAD_BATCH_MAX];
+        let mut dev = -1;
+        let (c1, n1) = collect_unload_batch_chunk(&items, GCL_UNLOAD_BATCH_MAX, &mut dev, &mut buf);
+        assert_eq!((dev, c1, n1), (0, 1024, 1024));
+        assert_eq!(buf[0], 1);
+        assert_eq!(buf[1023], 1024);
+
+        let (c2, n2) = collect_unload_batch_chunk(&items[c1..], GCL_UNLOAD_BATCH_MAX, &mut dev, &mut buf);
+        assert_eq!((dev, c2, n2), (0, 476, 476));
+        assert_eq!(buf[0], 1025);
+        assert_eq!(buf[475], 1500);
+    }
+}
+
+/// Maximum number of kernel program IDs accepted by `GCL6_OP_UNLOAD_BATCH` in one IOCTL.
+pub const GCL_UNLOAD_BATCH_MAX: usize = 1024;
+
+/// Collects a contiguous per-device chunk of non-zero `prog_id`s from `items` into `out_ids`,
+/// bounded by `min(max_batch, out_ids.len(), GCL_UNLOAD_BATCH_MAX)`.
+/// Returns `(items_consumed, ids_written)` and writes the batch's device index into `*out_dev`.
+pub fn collect_unload_batch_chunk(
+    items: &[GclModUnloadItem],
+    max_batch: usize,
+    out_dev: &mut i32,
+    out_ids: &mut [u64],
+) -> (usize, usize) {
+    let cap = max_batch.min(out_ids.len()).min(GCL_UNLOAD_BATCH_MAX);
+    if cap == 0 {
+        *out_dev = -1;
+        return (0, 0);
+    }
+    let mut target_dev: Option<i32> = None;
+    let mut written = 0usize;
+    let mut consumed = 0usize;
+    for item in items {
+        if item.prog_id == 0 || item.dev < 0 {
+            consumed += 1;
+            continue;
+        }
+        match target_dev {
+            None => {
+                target_dev = Some(item.dev);
+                out_ids[written] = item.prog_id as u64;
+                written += 1;
+                consumed += 1;
+            }
+            Some(d) if d == item.dev => {
+                if written >= cap {
+                    break;
+                }
+                out_ids[written] = item.prog_id as u64;
+                written += 1;
+                consumed += 1;
+            }
+            Some(_) => break,
+        }
+        if written >= cap {
+            break;
+        }
+    }
+    *out_dev = target_dev.unwrap_or(-1);
+    (consumed, written)
 }

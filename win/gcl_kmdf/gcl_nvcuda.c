@@ -6411,6 +6411,30 @@ static int g_glob_cache_n = 0;
 static uint64_t g_last_cb3_mod[GCL_MAX_DEVS] = { 0 };
 static uint64_t g_last_cb4_mod[GCL_MAX_DEVS] = { 0 };
 
+static void gcl_unload_prog_batch(int dev, const uint64_t *kids, size_t count) {
+    if (dev < 0 || dev >= g_ndevs || !kids || !count) return;
+    HANDLE h = g_devs[dev].h;
+    size_t off = 0U;
+    while (off < count) {
+        size_t chunk = count - off;
+        if (chunk > 1024U) chunk = 1024U;
+        if (chunk == 1U) {
+            drv_req(h, GCL6_OP_UNLOAD, kids[off], 0, NULL, 0, NULL, NULL);
+        } else {
+            uint64_t unloaded = 0ULL;
+            if (drv_req(h, GCL6_OP_UNLOAD_BATCH, (uint64_t)chunk, 0,
+                        kids + off, (uint32_t)(chunk * sizeof(uint64_t)),
+                        &unloaded, NULL) != 0) {
+                /* Graceful fallback for older KMD without GCL6_OP_UNLOAD_BATCH */
+                for (size_t j = 0U; j < chunk; ++j) {
+                    drv_req(h, GCL6_OP_UNLOAD, kids[off + j], 0, NULL, 0, NULL, NULL);
+                }
+            }
+        }
+        off += chunk;
+    }
+}
+
 DLLEXPORT CUresult cuModuleUnload(CUmodule hmod) {
     if (!hmod) return CUDA_SUCCESS;
     flush_all_batches();
@@ -6436,17 +6460,28 @@ DLLEXPORT CUresult cuModuleUnload(CUmodule hmod) {
     }
     g_cur_dev = saved_device;
     gcl_rs_mod_unload_item items[64];
+    uint64_t batch_kids[1024];
+    int batch_dev = -1;
+    size_t batch_cnt = 0U;
     for (;;) {
         size_t cnt = gcl_cuda_rs_mod_drain_unloads(plan.retiring_id, items, 64U);
         if (!cnt) break;
         for (size_t i = 0; i < cnt; ++i) {
             if (items[i].prog_id && items[i].dev >= 0 && items[i].dev < g_ndevs) {
-                drv_req(g_devs[items[i].dev].h, GCL6_OP_UNLOAD, items[i].prog_id, 0, NULL, 0, NULL, NULL);
+                if (batch_cnt > 0U && (items[i].dev != batch_dev || batch_cnt >= 1024U)) {
+                    gcl_unload_prog_batch(batch_dev, batch_kids, batch_cnt);
+                    batch_cnt = 0U;
+                }
+                batch_dev = items[i].dev;
+                batch_kids[batch_cnt++] = (uint64_t)items[i].prog_id;
             }
             if (items[i].text_owned_ptr) {
                 free((void *)(uintptr_t)items[i].text_owned_ptr);
             }
         }
+    }
+    if (batch_cnt > 0U) {
+        gcl_unload_prog_batch(batch_dev, batch_kids, batch_cnt);
     }
     if (plan.comp_buf_ptr) free((void *)(uintptr_t)plan.comp_buf_ptr);
     if (plan.sh_ht_ptr) free((void *)(uintptr_t)plan.sh_ht_ptr);
@@ -6697,7 +6732,9 @@ static void mod_prewarm_batch(CUmodule hmod, int dev) {
         gcl_rs_func_info fi;
         if (cuModuleGetFunction(&hf, hmod, nm + 6) == CUDA_SUCCESS && hf &&
             gcl_cuda_rs_mod_func_get_info((uint64_t)(uintptr_t)hf, &fi) == CUDA_SUCCESS) {
-            if (!fi.prog_id && fi.text_ptr && fi.text_sz > 0 && fi.text_sz <= 4194304U && fi.c2_sz <= 65536U) {
+            uint32_t pid_d = 0U;
+            (void)gcl_cuda_rs_mod_func_get_loaded_dev(fi.handle, dev, &pid_d, NULL, NULL);
+            if (!pid_d && fi.text_ptr && fi.text_sz > 0 && fi.text_sz <= 4194304U && fi.c2_sz <= 65536U) {
                 fns[nf++] = fi;
                 total_payload += fi.text_sz + fi.c2_sz;
                 if (total_payload > (4U << 20)) { nf = 0U; break; }

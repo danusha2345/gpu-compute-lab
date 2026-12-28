@@ -416,3 +416,364 @@ pub extern "C" fn gcl_enc_adjust_frame_qp_rs(
 ) -> i32 {
     crate::rc::adjust_frame_qp(qp, rc_mode, avg_bitrate, fps_num, fps_den, frame_bytes)
 }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_enc_guid_count_rs(av_mask: i32) -> u32 {
+    crate::rc::codec_guid_count(av_mask)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_enc_fill_codec_guids_rs(
+    av_mask: i32,
+    out_guids: *mut u8,
+    arr_sz: u32,
+) -> u32 {
+    if out_guids.is_null() || arr_sz == 0 {
+        return 0;
+    }
+    let dst = unsafe { slice::from_raw_parts_mut(out_guids as *mut [u8; 16], arr_sz as usize) };
+    crate::rc::fill_codec_guids(av_mask, dst)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_enc_fill_profile_guids_rs(
+    codec: i32,
+    out_guids: *mut u8,
+    arr_sz: u32,
+) -> u32 {
+    if out_guids.is_null() || arr_sz == 0 {
+        return 1;
+    }
+    let dst = unsafe { slice::from_raw_parts_mut(out_guids as *mut [u8; 16], arr_sz as usize) };
+    crate::rc::fill_profile_guids(codec, dst)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_enc_fill_preset_guids_rs(out_guids: *mut u8, arr_sz: u32) -> u32 {
+    if out_guids.is_null() || arr_sz == 0 {
+        return crate::rc::PRESET_GUIDS.len() as u32;
+    }
+    let dst = unsafe { slice::from_raw_parts_mut(out_guids as *mut [u8; 16], arr_sz as usize) };
+    crate::rc::fill_preset_guids(dst)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_enc_fill_preset_config_for_codec_rs(
+    cfg_body: *mut u8,
+    cfg_len: usize,
+    codec: i32,
+) -> i32 {
+    if cfg_body.is_null() {
+        return 0;
+    }
+    let dst = unsafe { slice::from_raw_parts_mut(cfg_body, cfg_len) };
+    let guid = crate::rc::profile_guid_for_codec(codec);
+    i32::from(crate::rc::fill_preset_config_body(dst, guid))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_enc_classify_init_codec_rs(
+    guid: *const u8,
+    has_encoder: i32,
+    av_mask: i32,
+) -> i32 {
+    if guid.is_null() {
+        return -1;
+    }
+    let g = unsafe { &*(guid as *const [u8; 16]) };
+    crate::rc::classify_init_codec_guid(g, has_encoder != 0, av_mask)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_enc_validate_cpu_init_rs(
+    codec: i32,
+    width: u32,
+    height: u32,
+    fps_num: u32,
+    fps_den: u32,
+    enc_cfg: *const u8,
+    enc_cfg_len: usize,
+    state: *const crate::rc::EncCfgOut,
+) -> i32 {
+    if state.is_null() {
+        return 2;
+    }
+    let cfg = if enc_cfg.is_null() {
+        None
+    } else {
+        Some(unsafe { slice::from_raw_parts(enc_cfg, enc_cfg_len) })
+    };
+    crate::rc::validate_cpu_codec_init(codec, width, height, fps_num, fps_den, cfg, unsafe {
+        &*state
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_enc_compute_work_sizes_rs(
+    width: u32,
+    height: u32,
+    closed_loop: i32,
+    out: *mut crate::rc::EncWorkSizes,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    unsafe {
+        *out = crate::rc::compute_enc_work_sizes(width, height, closed_loop != 0);
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_enc_validate_input_buffer_rs(
+    codec: i32,
+    enc_w: i32,
+    enc_h: i32,
+    w: u32,
+    h: u32,
+    fmt: u32,
+    out_pitch: *mut u32,
+    out_cap: *mut usize,
+) -> i32 {
+    if out_pitch.is_null() || out_cap.is_null() {
+        return 0;
+    }
+    match crate::rc::validate_and_size_input_buffer(codec, enc_w, enc_h, w, h, fmt) {
+        Some((pitch, cap)) => {
+            unsafe {
+                *out_pitch = pitch;
+                *out_cap = cap;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_enc_bitstream_buf_cap_rs(width: i32, height: i32) -> usize {
+    crate::rc::bitstream_buffer_cap(width, height)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_enc_validate_pic_input_rs(
+    codec: i32,
+    enc_w: i32,
+    enc_h: i32,
+    ib_w: u32,
+    ib_h: u32,
+    ib_fmt: u32,
+    ib_pitch: u32,
+    pic_fmt: u32,
+    pic_pitch: i32,
+    out: *mut crate::rc::EncPicInputOut,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    match crate::rc::validate_pic_input(
+        codec, enc_w, enc_h, ib_w, ib_h, ib_fmt, ib_pitch, pic_fmt, pic_pitch,
+    ) {
+        Some(v) => {
+            unsafe { *out = v };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_enc_decide_frame_step_rs(
+    pic_flags: u32,
+    has_ref: i32,
+    gop_len: u32,
+    frame_in_gop: u32,
+    frame_num: i32,
+    has_me_or_sad: i32,
+    rc_mode: u32,
+    qp: i32,
+    qp_intra: i32,
+    qp_inter_p: i32,
+    out: *mut crate::rc::EncFrameStepOut,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    unsafe {
+        *out = crate::rc::decide_frame_step(
+            pic_flags,
+            has_ref != 0,
+            gop_len,
+            frame_in_gop,
+            frame_num,
+            has_me_or_sad != 0,
+            rc_mode,
+            qp,
+            qp_intra,
+            qp_inter_p,
+        );
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_enc_query_arch_caps_rs(
+    sm_major: u32,
+    sm_minor: u32,
+    codec: i32,
+    cap_id: u32,
+) -> i32 {
+    let Some(arch) = crate::caps::GpuArch::from_sm(sm_major, sm_minor) else {
+        return 0;
+    };
+    let Some(c) = crate::caps::VideoCodec::from_nvenc_idx(codec) else {
+        return 0;
+    };
+    crate::caps::query_nvenc_arch_cap(arch, c, cap_id)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_dec_query_arch_caps_rs(
+    sm_major: u32,
+    sm_minor: u32,
+    codec_type: i32,
+    chroma_format: i32,
+    bit_depth_minus8: u32,
+    out: *mut crate::caps::NvdecCapsOut,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let res = match (
+        crate::caps::GpuArch::from_sm(sm_major, sm_minor),
+        crate::caps::VideoCodec::from_cuvid(codec_type),
+        crate::caps::ChromaFormat::from_cuvid(chroma_format),
+    ) {
+        (Some(arch), Some(codec), Some(chroma)) => {
+            crate::caps::query_nvdec_arch_caps(arch, codec, chroma, bit_depth_minus8)
+        }
+        _ => crate::caps::NvdecCapsOut::UNSUPPORTED,
+    };
+    unsafe { *out = res };
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_dec_fill_caps_rs(
+    codec_supported: i32,
+    chroma_format: i32,
+    bit_depth_minus8: u32,
+    out: *mut crate::caps::NvdecCapsOut,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    unsafe {
+        *out = crate::caps::gcl_runtime_dec_caps(
+            codec_supported != 0,
+            chroma_format,
+            bit_depth_minus8,
+        );
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_dec_parser_surfaces_rs(requested: u32) -> i32 {
+    crate::nvdec::parser_surface_count(requested)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_dec_validate_create_rs(
+    codec_supported: i32,
+    chroma_format: i32,
+    bit_depth_minus8: u32,
+    output_format: i32,
+    coded_w: u32,
+    coded_h: u32,
+) -> i32 {
+    crate::nvdec::validate_create_decoder(
+        codec_supported != 0,
+        chroma_format,
+        bit_depth_minus8,
+        output_format,
+        coded_w,
+        coded_h,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_dec_compute_layout_rs(
+    coded_w: u32,
+    coded_h: u32,
+    target_w: u32,
+    target_h: u32,
+    req_surfs: u32,
+    software_only: i32,
+    out: *mut crate::nvdec::DecLayoutOut,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    match crate::nvdec::compute_dec_layout(
+        coded_w,
+        coded_h,
+        target_w,
+        target_h,
+        req_surfs,
+        software_only != 0,
+    ) {
+        Some(v) => {
+            unsafe { *out = v };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_dec_validate_slice_offsets_rs(
+    curr_pic_idx: i32,
+    num_surfaces: i32,
+    bitstream_len: u32,
+    in_offsets: *const u32,
+    n_slices: u32,
+    out_offsets: *mut u32,
+    out_cap: usize,
+) -> i32 {
+    if in_offsets.is_null() || out_offsets.is_null() || !in_offsets.is_aligned() || !out_offsets.is_aligned() {
+        return 0;
+    }
+    let inp = unsafe { slice::from_raw_parts(in_offsets, n_slices as usize) };
+    let out = unsafe { slice::from_raw_parts_mut(out_offsets, out_cap) };
+    i32::from(crate::nvdec::validate_slice_offsets(
+        curr_pic_idx,
+        num_surfaces,
+        bitstream_len,
+        inp,
+        out,
+    ))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_dec_strip_annexb_hdr_rs(
+    data: *const u8,
+    len: usize,
+    out_skip: *mut usize,
+    out_nal_hdr: *mut u8,
+    out_is_idr: *mut i32,
+) -> i32 {
+    if data.is_null() || out_skip.is_null() || out_nal_hdr.is_null() || out_is_idr.is_null() {
+        return 0;
+    }
+    let s = unsafe { slice::from_raw_parts(data, len) };
+    let (skip, hdr, is_idr) = crate::nvdec::strip_annexb_nal_header(s);
+    unsafe {
+        *out_skip = skip;
+        *out_nal_hdr = hdr;
+        *out_is_idr = i32::from(is_idr);
+    }
+    1
+}

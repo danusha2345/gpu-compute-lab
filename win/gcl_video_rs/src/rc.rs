@@ -28,20 +28,90 @@ const fn guid_bytes(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
     ]
 }
 
+pub const GUID_ZERO: [u8; 16] = [0u8; 16];
+pub const GUID_AUTO_PROFILE: [u8; 16] =
+    guid_bytes(0xbfd6_f8e7, 0x233c, 0x4341, [0x8b, 0x3e, 0x48, 0x18, 0x52, 0x38, 0x03, 0xf4]);
 pub const GUID_H264: [u8; 16] =
     guid_bytes(0x6bc8_2762, 0x4e63, 0x4ca4, [0xaa, 0x85, 0x1e, 0x50, 0xf3, 0x21, 0xf6, 0xbf]);
 pub const GUID_H264_BASE: [u8; 16] =
     guid_bytes(0x0727_bcaa, 0x78c4, 0x4c83, [0x8c, 0x2f, 0xef, 0x3d, 0xff, 0x26, 0x7c, 0x6a]);
+pub const GUID_H264_MAIN: [u8; 16] =
+    guid_bytes(0x60b5_c1d4, 0x67fe, 0x4790, [0x94, 0xd5, 0xc4, 0x72, 0x6d, 0x7b, 0x6e, 0x6d]);
+pub const GUID_H264_HIGH: [u8; 16] =
+    guid_bytes(0xe7cb_c309, 0x4f7a, 0x4b89, [0xaf, 0x2a, 0xd5, 0x37, 0xc9, 0x2b, 0xe3, 0x10]);
 pub const GUID_HEVC: [u8; 16] =
     guid_bytes(0x790c_dc88, 0x4522, 0x4d7b, [0x94, 0x25, 0xbd, 0xa9, 0x97, 0x5f, 0x76, 0x03]);
 pub const GUID_HEVC_MAIN: [u8; 16] =
     guid_bytes(0xb514_c39a, 0xb55b, 0x40fa, [0x87, 0x8f, 0xf1, 0x25, 0x3b, 0x4d, 0xfd, 0xec]);
+pub const GUID_HEVC_M10: [u8; 16] =
+    guid_bytes(0xfa4d_2b6c, 0x3a5b, 0x411a, [0x80, 0x18, 0x0a, 0x3f, 0x5e, 0x3c, 0x9b, 0x55]);
 pub const GUID_AV1: [u8; 16] =
     guid_bytes(0x0a35_2289, 0x0aa7, 0x4759, [0x86, 0x2d, 0x5d, 0x15, 0xcd, 0x16, 0xd2, 0x54]);
 pub const GUID_AV1_MAIN: [u8; 16] =
     guid_bytes(0x5f2a_39f5, 0xf14e, 0x4f95, [0x9a, 0x9e, 0xb7, 0x6d, 0x56, 0x8f, 0xcf, 0x97]);
 
+/// `NV_ENC_PRESET_P1_GUID` .. `NV_ENC_PRESET_P7_GUID`.
+pub const PRESET_GUIDS: [[u8; 16]; 7] = [
+    guid_bytes(0xfc0a_8d3e, 0x45f8, 0x4cf8, [0x80, 0xc7, 0x29, 0x88, 0x71, 0x59, 0x0e, 0xbf]),
+    guid_bytes(0xf581_cfb8, 0x88d6, 0x4381, [0x93, 0xf0, 0xdf, 0x13, 0xf9, 0xc2, 0x7d, 0xab]),
+    guid_bytes(0x3685_0110, 0x3a07, 0x441f, [0x94, 0xd5, 0x36, 0x70, 0x63, 0x1f, 0x91, 0xf6]),
+    guid_bytes(0x90a7_b826, 0xdf06, 0x4862, [0xb9, 0xd2, 0xcd, 0x6d, 0x73, 0xa0, 0x86, 0x81]),
+    guid_bytes(0x21c6_e6b4, 0x297a, 0x4cba, [0x99, 0x8f, 0xb6, 0xcb, 0xde, 0x72, 0xad, 0xe3]),
+    guid_bytes(0x8e75_c279, 0x6299, 0x4ab6, [0x83, 0x02, 0x0b, 0x21, 0x5a, 0x33, 0x5c, 0xf5]),
+    guid_bytes(0x8484_8c12, 0x6f71, 0x4c13, [0x93, 0x1b, 0x53, 0xe2, 0x83, 0xf5, 0x79, 0x74]),
+];
+
 pub const INPUT_FORMATS: [i32; 5] = [0x1, 0x10, 0x100, 0x0100_0000, 0x1000_0000];
+
+/// Returns the number of exposed NVENC codec GUIDs (`1` for H.264 + optional HEVC/AV1).
+#[inline]
+pub const fn codec_guid_count(av_mask: i32) -> u32 {
+    1 + (((av_mask & 2) != 0) as u32) + (((av_mask & 4) != 0) as u32)
+}
+
+/// Fills supported codec GUIDs into `out` and returns the number written (capped by `out.len()`).
+pub fn fill_codec_guids(av_mask: i32, out: &mut [[u8; 16]]) -> u32 {
+    let all = [GUID_H264, GUID_HEVC, GUID_AV1];
+    let mut n = 0usize;
+    for g in &all {
+        if n >= out.len() {
+            break;
+        }
+        if classify_codec_guid(g, true, av_mask) >= 0 {
+            out[n] = *g;
+            n += 1;
+        }
+    }
+    n as u32
+}
+
+/// Fills canonical profile GUID for `codec` into `out` (if non-empty) and returns total profile count (`1`).
+pub fn fill_profile_guids(codec: i32, out: &mut [[u8; 16]]) -> u32 {
+    if !out.is_empty() {
+        out[0] = *profile_guid_for_codec(codec);
+    }
+    1
+}
+
+/// Fills `NV_ENC_PRESET_P1..P7` GUIDs into `out` and returns total preset count (`7`).
+pub fn fill_preset_guids(out: &mut [[u8; 16]]) -> u32 {
+    let n = out.len().min(PRESET_GUIDS.len());
+    out[..n].copy_from_slice(&PRESET_GUIDS[..n]);
+    PRESET_GUIDS.len() as u32
+}
+
+/// Returns `true` if `guid` matches any of `NV_ENC_PRESET_P1..P7_GUID`.
+pub fn is_valid_preset_guid(guid: &[u8; 16]) -> bool {
+    PRESET_GUIDS.iter().any(|p| p == guid)
+}
+
+/// Classifies an `NV_ENC_INITIALIZE_PARAMS.encodeGUID` (treating all-zero as H.264 `0`).
+pub fn classify_init_codec_guid(guid: &[u8; 16], has_encoder: bool, av_mask: i32) -> i32 {
+    if *guid == GUID_ZERO {
+        return 0;
+    }
+    classify_codec_guid(guid, has_encoder, av_mask)
+}
 
 /// Classifies an NVENC codec GUID (`0=H264`, `1=HEVC`, `2=AV1`, `-1=unsupported`) given `av_mask`.
 pub fn classify_codec_guid(guid: &[u8; 16], has_encoder: bool, av_mask: i32) -> i32 {
@@ -266,6 +336,248 @@ pub const fn validate_init_dims(width: u32, height: u32, codec: i32) -> bool {
     true
 }
 
+/// Validates optional CPU codec (`codec != 0`) profile and rate-control/GOP constraints.
+/// Returns `0` if valid, `1` if profile GUID mismatch, `2` if dimension/FPS/GOP/B-frame/RC invalid.
+pub fn validate_cpu_codec_init(
+    codec: i32,
+    width: u32,
+    height: u32,
+    fps_num: u32,
+    fps_den: u32,
+    enc_cfg: Option<&[u8]>,
+    state: &EncCfgOut,
+) -> i32 {
+    if codec == 0 {
+        return 0;
+    }
+    if let Some(cfg) = enc_cfg {
+        if cfg.len() >= 0x14 {
+            let prof = &cfg[0x04..0x14];
+            if prof != GUID_ZERO && prof != GUID_AUTO_PROFILE && prof != profile_guid_for_codec(codec) {
+                return 1;
+            }
+        }
+    }
+    let frame_interval_p = enc_cfg
+        .filter(|c| c.len() >= 0x1C)
+        .map(|c| i32::from_le_bytes([c[0x18], c[0x19], c[0x1A], c[0x1B]]))
+        .unwrap_or(0);
+    let max_i32 = i32::MAX as u32;
+    if !validate_init_dims(width, height, codec)
+        || fps_num > max_i32
+        || fps_den > max_i32
+        || state.gop_len > max_i32
+        || frame_interval_p > 1
+        || state.rc_mode > 1
+        || (state.rc_mode == 1 && (state.avg_bitrate == 0 || state.avg_bitrate > max_i32))
+    {
+        return 2;
+    }
+    0
+}
+
+/// Computed encoder GPU/host work buffer sizes (`gcl_nvEncInitializeEncoder`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncWorkSizes {
+    pub mb_w: i32,
+    pub mb_h: i32,
+    pub total_mbs: i32,
+    pub _pad: i32,
+    pub d_nv12_sz: usize,
+    pub ref_size: usize,
+    pub recon_y_sz: usize,
+    pub recon_uv_sz: usize,
+    pub y_ac_sz: usize,
+    pub y_dc_sz: usize,
+    pub uv_ac_sz: usize,
+    pub uv_dc_sz: usize,
+    pub mb_skip_sz: usize,
+    pub mb_mv_sz: usize,
+    pub row_cap: usize,
+}
+
+/// Computes encoder macroblock geometry and buffer sizes for `(width, height, closed_loop)`.
+pub const fn compute_enc_work_sizes(width: u32, height: u32, closed_loop: bool) -> EncWorkSizes {
+    let mb_w = (width + 15) / 16;
+    let mb_h = (height + 15) / 16;
+    let total_mbs = (mb_w as usize) * (mb_h as usize);
+    let d_nv12_sz = (width as usize) * (height as usize) * 3 / 2;
+    let ref_size = if closed_loop { total_mbs * 384 } else { d_nv12_sz };
+    let recon_y_sz = (total_mbs + 15) & !15;
+    let recon_uv_sz = (total_mbs * 4 + 15) & !15;
+    let y_ac_sz = total_mbs * 256 * 2;
+    let y_dc_sz = total_mbs * 16 * 2;
+    let uv_ac_sz = total_mbs * 128 * 2;
+    let uv_dc_sz = total_mbs * 8 * 2;
+    let mb_skip_sz = (total_mbs + 15) & !15;
+    let mb_mv_sz = (total_mbs * 2 * 2 + 15) & !15;
+    let row_cap = (mb_w as usize) * 1024 + 256;
+    EncWorkSizes {
+        mb_w: mb_w as i32,
+        mb_h: mb_h as i32,
+        total_mbs: total_mbs as i32,
+        _pad: 0,
+        d_nv12_sz,
+        ref_size,
+        recon_y_sz,
+        recon_uv_sz,
+        y_ac_sz,
+        y_dc_sz,
+        uv_ac_sz,
+        uv_dc_sz,
+        mb_skip_sz,
+        mb_mv_sz,
+        row_cap,
+    }
+}
+
+/// Returns `true` if `fmt` is one of the 5 supported `NV_ENC_BUFFER_FORMAT` values.
+#[inline]
+pub const fn is_valid_input_format(fmt: u32) -> bool {
+    matches!(fmt, 0x1 | 0x10 | 0x100 | 0x0100_0000 | 0x1000_0000)
+}
+
+/// Returns `true` for packed 32-bit RGB formats (`ARGB`/`ABGR`).
+#[inline]
+pub const fn is_packed_rgb_format(fmt: u32) -> bool {
+    fmt == 0x0100_0000 || fmt == 0x1000_0000
+}
+
+/// Validates input buffer creation parameters and computes `(pitch, capacity_bytes)`.
+pub const fn validate_and_size_input_buffer(
+    codec: i32,
+    enc_w: i32,
+    enc_h: i32,
+    w: u32,
+    h: u32,
+    fmt: u32,
+) -> Option<(u32, usize)> {
+    if codec != 0 && (w != enc_w as u32 || h != enc_h as u32 || !is_valid_input_format(fmt)) {
+        return None;
+    }
+    let rgb = is_packed_rgb_format(fmt);
+    let pitch = if rgb { w.saturating_mul(4) } else { w };
+    let rows = if rgb { h as usize } else { (h as usize) * 3 / 2 };
+    let cap = (pitch as usize).saturating_mul(rows);
+    Some((pitch, cap))
+}
+
+/// Computes bitstream output buffer capacity (`max(w*h*2 + 65536, 4 MiB)`).
+#[inline]
+pub const fn bitstream_buffer_cap(width: i32, height: i32) -> usize {
+    let min_cap = 4 * 1024 * 1024;
+    if width <= 0 || height <= 0 {
+        return min_cap;
+    }
+    let calc = (width as usize) * (height as usize) * 2 + 65_536;
+    if calc < min_cap { min_cap } else { calc }
+}
+
+/// Per-frame picture input validation result (`gcl_nvEncEncodePicture`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncPicInputOut {
+    pub fmt: u32,
+    pub in_pitch: i32,
+    pub need_bytes: usize,
+}
+
+/// Resolves effective format/pitch, validates CPU codec input constraints, and computes upload size.
+#[allow(clippy::too_many_arguments)]
+pub const fn validate_pic_input(
+    codec: i32,
+    enc_w: i32,
+    enc_h: i32,
+    ib_w: u32,
+    ib_h: u32,
+    ib_fmt: u32,
+    ib_pitch: u32,
+    pic_fmt: u32,
+    pic_pitch: i32,
+) -> Option<EncPicInputOut> {
+    let mut fmt = if pic_fmt != 0 { pic_fmt } else { ib_fmt };
+    if fmt == 0 {
+        fmt = 1; // NV12
+    }
+    let in_pitch = if pic_pitch > 0 { pic_pitch } else { ib_pitch as i32 };
+    if codec != 0 {
+        if ib_w != enc_w as u32
+            || ib_h != enc_h as u32
+            || ib_fmt != fmt
+            || in_pitch != ib_pitch as i32
+            || in_pitch < enc_w
+            || in_pitch > 65_536
+            || !is_valid_input_format(fmt)
+        {
+            return None;
+        }
+        if is_packed_rgb_format(fmt) && in_pitch < 4 * enc_w {
+            return None;
+        }
+    }
+    if in_pitch <= 0 || enc_h <= 0 {
+        return None;
+    }
+    let need_bytes = if is_packed_rgb_format(fmt) {
+        (in_pitch as usize) * (enc_h as usize)
+    } else {
+        (in_pitch as usize) * (enc_h as usize) * 3 / 2
+    };
+    Some(EncPicInputOut {
+        fmt,
+        in_pitch,
+        need_bytes,
+    })
+}
+
+/// GOP / frame-type / QP step decision (`gcl_nvEncEncodePicture`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncFrameStepOut {
+    pub cur_is_p: i32,
+    pub frame_in_gop: u32,
+    pub frame_num: i32,
+    pub qp: i32,
+    pub emit_sps_pps: i32,
+}
+
+/// Computes whether the next frame is IDR or P, updates GOP/frame counters, QP, and SPS/PPS emission.
+#[allow(clippy::too_many_arguments)]
+pub const fn decide_frame_step(
+    pic_flags: u32,
+    has_ref: bool,
+    gop_len: u32,
+    frame_in_gop: u32,
+    frame_num: i32,
+    has_me_or_sad: bool,
+    rc_mode: u32,
+    qp: i32,
+    qp_intra: i32,
+    qp_inter_p: i32,
+) -> EncFrameStepOut {
+    let force_idr = (pic_flags & 0x3) != 0 || !has_ref || gop_len <= 1 || frame_in_gop >= gop_len;
+    let cur_is_p = !force_idr && has_me_or_sad;
+    let next_qp = if rc_mode == 0 {
+        if cur_is_p { qp_inter_p } else { qp_intra }
+    } else {
+        qp
+    };
+    let (next_in_gop, next_frame_num) = if !cur_is_p {
+        (0u32, 0i32)
+    } else {
+        (frame_in_gop, (frame_num + 1) & 15)
+    };
+    let emit_sps_pps = !cur_is_p || (pic_flags & 4) != 0;
+    EncFrameStepOut {
+        cur_is_p: cur_is_p as i32,
+        frame_in_gop: next_in_gop,
+        frame_num: next_frame_num,
+        qp: next_qp,
+        emit_sps_pps: emit_sps_pps as i32,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,5 +675,122 @@ mod tests {
         assert_eq!(adjust_frame_qp(48, 1, 2_400_000, 30, 1, 50_000), 48);
         assert_eq!(adjust_frame_qp(12, 1, 2_400_000, 30, 1, 100), 12);
         assert_eq!(adjust_frame_qp(24, 0, 2_400_000, 30, 1, 50_000), 24);
+    }
+
+    #[test]
+    fn guid_enumeration_and_preset_validation() {
+        assert_eq!(codec_guid_count(0), 1);
+        assert_eq!(codec_guid_count(2), 2);
+        assert_eq!(codec_guid_count(4), 2);
+        assert_eq!(codec_guid_count(6), 3);
+
+        let mut g = [[0u8; 16]; 3];
+        assert_eq!(fill_codec_guids(0, &mut g), 1);
+        assert_eq!(g[0], GUID_H264);
+        assert_eq!(fill_codec_guids(6, &mut g), 3);
+        assert_eq!(g, [GUID_H264, GUID_HEVC, GUID_AV1]);
+        let mut small = [[0u8; 16]; 2];
+        assert_eq!(fill_codec_guids(6, &mut small), 2);
+        assert_eq!(small, [GUID_H264, GUID_HEVC]);
+
+        let mut prof = [[0u8; 16]; 1];
+        assert_eq!(fill_profile_guids(1, &mut prof), 1);
+        assert_eq!(prof[0], GUID_HEVC_MAIN);
+
+        let mut presets = [[0u8; 16]; 7];
+        assert_eq!(fill_preset_guids(&mut presets), 7);
+        assert_eq!(presets, PRESET_GUIDS);
+        for p in &PRESET_GUIDS {
+            assert!(is_valid_preset_guid(p));
+        }
+        assert!(!is_valid_preset_guid(&GUID_ZERO));
+        assert!(!is_valid_preset_guid(&GUID_H264));
+
+        assert_eq!(classify_init_codec_guid(&GUID_ZERO, true, 0), 0);
+        assert_eq!(classify_init_codec_guid(&GUID_HEVC, true, 2), 1);
+        assert_eq!(classify_init_codec_guid(&GUID_AV1, true, 0), -1);
+    }
+
+    #[test]
+    fn cpu_codec_init_and_buffer_sizing() {
+        let mut cfg = [0u8; 0x40];
+        cfg[0x04..0x14].copy_from_slice(&GUID_HEVC_MAIN);
+        cfg[0x18..0x1C].copy_from_slice(&1i32.to_le_bytes()); // no B-frames
+        let st = EncCfgOut {
+            gop_len: 30,
+            rc_mode: 0,
+            avg_bitrate: 0,
+            qp_intra: 24,
+            qp_inter_p: 24,
+            qp: 24,
+        };
+        assert_eq!(validate_cpu_codec_init(1, 1920, 1080, 30, 1, Some(&cfg), &st), 0);
+        assert_eq!(validate_cpu_codec_init(1, 1920, 1088, 30, 1, Some(&cfg), &st), 0);
+        assert_eq!(validate_cpu_codec_init(1, 1920, 1084, 30, 1, Some(&cfg), &st), 2);
+
+        // Wrong profile GUID -> returns 1
+        cfg[0x04..0x14].copy_from_slice(&GUID_H264_HIGH);
+        assert_eq!(validate_cpu_codec_init(1, 1920, 1088, 30, 1, Some(&cfg), &st), 1);
+        // Auto profile accepted
+        cfg[0x04..0x14].copy_from_slice(&GUID_AUTO_PROFILE);
+        assert_eq!(validate_cpu_codec_init(1, 1920, 1088, 30, 1, Some(&cfg), &st), 0);
+
+        // B-frames > 1 rejected for CPU codec
+        cfg[0x18..0x1C].copy_from_slice(&2i32.to_le_bytes());
+        assert_eq!(validate_cpu_codec_init(1, 1920, 1088, 30, 1, Some(&cfg), &st), 2);
+
+        // Work sizes
+        let ws = compute_enc_work_sizes(1920, 1080, true);
+        assert_eq!(ws.mb_w, 120);
+        assert_eq!(ws.mb_h, 68);
+        assert_eq!(ws.total_mbs, 8160);
+        assert_eq!(ws.d_nv12_sz, 1920 * 1080 * 3 / 2);
+        assert_eq!(ws.ref_size, 8160 * 384);
+        assert_eq!(ws.row_cap, 120 * 1024 + 256);
+
+        // Input & bitstream buffer sizing
+        assert_eq!(validate_and_size_input_buffer(0, 1920, 1080, 1920, 1080, 1), Some((1920, 1920 * 1080 * 3 / 2)));
+        assert_eq!(validate_and_size_input_buffer(1, 1920, 1080, 1920, 1080, 0x1000_0000), Some((7680, 7680 * 1080)));
+        assert_eq!(validate_and_size_input_buffer(1, 1920, 1080, 1920, 1080, 0x99), None);
+        assert_eq!(validate_and_size_input_buffer(1, 1920, 1080, 1280, 720, 1), None);
+        assert_eq!(bitstream_buffer_cap(640, 480), 4 * 1024 * 1024);
+        assert_eq!(bitstream_buffer_cap(3840, 2160), 3840 * 2160 * 2 + 65_536);
+    }
+
+    #[test]
+    fn pic_input_and_gop_frame_step() {
+        let p = validate_pic_input(1, 1920, 1080, 1920, 1080, 1, 1920, 0, 0).unwrap();
+        assert_eq!(p.fmt, 1);
+        assert_eq!(p.in_pitch, 1920);
+        assert_eq!(p.need_bytes, 1920 * 1080 * 3 / 2);
+        // RGB with too-small pitch rejected for CPU codec
+        assert!(validate_pic_input(1, 1920, 1080, 1920, 1080, 0x0100_0000, 1920, 0, 0).is_none());
+
+        // GOP=30: first frame without ref -> IDR, emits SPS/PPS, uses qp_intra
+        let s0 = decide_frame_step(0, false, 30, 0, 0, true, 0, 24, 20, 26);
+        assert_eq!(s0.cur_is_p, 0);
+        assert_eq!(s0.qp, 20);
+        assert_eq!(s0.emit_sps_pps, 1);
+        assert_eq!(s0.frame_num, 0);
+
+        // Next frame with ref -> P-frame, no SPS/PPS, uses qp_inter_p
+        let s1 = decide_frame_step(0, true, 30, 1, 0, true, 0, 20, 20, 26);
+        assert_eq!(s1.cur_is_p, 1);
+        assert_eq!(s1.qp, 26);
+        assert_eq!(s1.emit_sps_pps, 0);
+        assert_eq!(s1.frame_num, 1);
+
+        // OUTPUT_SPSPPS flag (0x4) alone does not force IDR
+        let s2 = decide_frame_step(0x4, true, 30, 2, 1, true, 0, 26, 20, 26);
+        assert_eq!(s2.cur_is_p, 1);
+        assert_eq!(s2.emit_sps_pps, 1);
+        assert_eq!(s2.frame_num, 2);
+
+        // Force IDR flag (0x2) resets frame_num & frame_in_gop
+        let s3 = decide_frame_step(0x2, true, 30, 2, 2, true, 1, 29, 20, 26);
+        assert_eq!(s3.cur_is_p, 0);
+        assert_eq!(s3.qp, 29); // VBR preserves current QP
+        assert_eq!(s3.frame_in_gop, 0);
+        assert_eq!(s3.frame_num, 0);
     }
 }

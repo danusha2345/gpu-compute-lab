@@ -32,6 +32,9 @@ typedef uint64_t VkSemaphore;
 typedef uint64_t VkImage;
 typedef uint64_t VkSurfaceKHR;
 typedef uint64_t VkSwapchainKHR;
+typedef uint64_t VkDescriptorSetLayout;
+typedef uint64_t VkDescriptorPool;
+typedef uint64_t VkDescriptorSet;
 typedef void (VKAPI_CALL *PFN_vkVoidFunction)(void);
 
 #define VK_SUCCESS 0
@@ -310,6 +313,63 @@ typedef struct {
     const VkSemaphore*     pSignalSemaphores;
 } VkSubmitInfo;
 
+typedef struct {
+    uint32_t    binding;
+    uint32_t    descriptorType;
+    uint32_t    descriptorCount;
+    VkFlags     stageFlags;
+    const void* pImmutableSamplers;
+} VkDescriptorSetLayoutBinding;
+
+typedef struct {
+    VkStructureType                     sType;
+    const void*                         pNext;
+    VkFlags                             flags;
+    uint32_t                            bindingCount;
+    const VkDescriptorSetLayoutBinding* pBindings;
+} VkDescriptorSetLayoutCreateInfo;
+
+typedef struct {
+    uint32_t type;
+    uint32_t descriptorCount;
+} VkDescriptorPoolSize;
+
+typedef struct {
+    VkStructureType             sType;
+    const void*                 pNext;
+    VkFlags                     flags;
+    uint32_t                    maxSets;
+    uint32_t                    poolSizeCount;
+    const VkDescriptorPoolSize* pPoolSizes;
+} VkDescriptorPoolCreateInfo;
+
+typedef struct {
+    VkStructureType              sType;
+    const void*                  pNext;
+    VkDescriptorPool             descriptorPool;
+    uint32_t                     descriptorSetCount;
+    const VkDescriptorSetLayout* pSetLayouts;
+} VkDescriptorSetAllocateInfo;
+
+typedef struct {
+    VkBuffer     buffer;
+    VkDeviceSize offset;
+    VkDeviceSize range;
+} VkDescriptorBufferInfo;
+
+typedef struct {
+    VkStructureType               sType;
+    const void*                   pNext;
+    VkDescriptorSet               dstSet;
+    uint32_t                      dstBinding;
+    uint32_t                      dstArrayElement;
+    uint32_t                      descriptorCount;
+    uint32_t                      descriptorType;
+    const void*                   pImageInfo;
+    const VkDescriptorBufferInfo* pBufferInfo;
+    const void*                   pTexelBufferView;
+} VkWriteDescriptorSet;
+
 #define FAIL(msg) do { fprintf(stderr, "FAIL: %s\n", msg); return 1; } while (0)
 
 int main(void) {
@@ -382,6 +442,13 @@ int main(void) {
     typedef VkResult (VKAPI_CALL *PFN_queuePresent)(VkQueue, const VkPresentInfoKHR*);
     typedef VkResult (VKAPI_CALL *PFN_getMemWin32)(VkDevice, const VkMemoryGetWin32HandleInfoKHR*, HANDLE*);
     typedef VkResult (VKAPI_CALL *PFN_getMemWin32Props)(VkDevice, uint32_t, HANDLE, VkMemoryWin32HandlePropertiesKHR*);
+    typedef VkResult (VKAPI_CALL *PFN_createDSL)(VkDevice, const VkDescriptorSetLayoutCreateInfo*, const void*, VkDescriptorSetLayout*);
+    typedef void     (VKAPI_CALL *PFN_destroyDSL)(VkDevice, VkDescriptorSetLayout, const void*);
+    typedef VkResult (VKAPI_CALL *PFN_createDPool)(VkDevice, const VkDescriptorPoolCreateInfo*, const void*, VkDescriptorPool*);
+    typedef void     (VKAPI_CALL *PFN_destroyDPool)(VkDevice, VkDescriptorPool, const void*);
+    typedef VkResult (VKAPI_CALL *PFN_allocDS)(VkDevice, const VkDescriptorSetAllocateInfo*, VkDescriptorSet*);
+    typedef void     (VKAPI_CALL *PFN_updateDS)(VkDevice, uint32_t, const VkWriteDescriptorSet*, uint32_t, const void*);
+    typedef void     (VKAPI_CALL *PFN_cmdBindDS)(VkCommandBuffer, uint32_t, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*);
 
     PFN_enumVer f_enumVer = (PFN_enumVer)f_gipa(NULL, "vkEnumerateInstanceVersion");
     PFN_createInst f_createInst = (PFN_createInst)f_gipa(NULL, "vkCreateInstance");
@@ -672,6 +739,220 @@ int main(void) {
     f_freeMem(dev, m_dev_b, NULL);
     f_freeMem(dev, m_dev_a, NULL);
     f_freeMem(dev, m_in, NULL);
+
+    /* Real GPU Compute Dispatch: SPIR-V vec_add (c[i] = a[i] + b[i]) for 256 f32s */
+    {
+        PFN_createDSL f_createDSL = (PFN_createDSL)f_gdpa(dev, "vkCreateDescriptorSetLayout");
+        PFN_destroyDSL f_destroyDSL = (PFN_destroyDSL)f_gdpa(dev, "vkDestroyDescriptorSetLayout");
+        PFN_createDPool f_createDPool = (PFN_createDPool)f_gdpa(dev, "vkCreateDescriptorPool");
+        PFN_destroyDPool f_destroyDPool = (PFN_destroyDPool)f_gdpa(dev, "vkDestroyDescriptorPool");
+        PFN_allocDS f_allocDS = (PFN_allocDS)f_gdpa(dev, "vkAllocateDescriptorSets");
+        PFN_updateDS f_updateDS = (PFN_updateDS)f_gdpa(dev, "vkUpdateDescriptorSets");
+        PFN_cmdBindDS f_cmdBindDS = (PFN_cmdBindDS)f_gdpa(dev, "vkCmdBindDescriptorSets");
+        if (!f_createDSL || !f_destroyDSL || !f_createDPool || !f_destroyDPool ||
+            !f_allocDS || !f_updateDS || !f_cmdBindDS)
+            FAIL("Descriptor set proc lookup failed");
+
+        static const uint32_t vec_add_spv[] = {
+            /* Header: magic, SPIR-V 1.3, generator, bound=32, schema=0 */
+            0x07230203u, 0x00010300u, 0x000D0001u, 32u, 0u,
+            /* OpCapability Shader */
+            (2u << 16) | 17u, 1u,
+            /* OpMemoryModel Logical GLSL450 */
+            (3u << 16) | 14u, 0u, 1u,
+            /* OpEntryPoint GLCompute %1 "vec_add" %14 */
+            (6u << 16) | 15u, 5u, 1u, 0x5F636576u, 0x00646461u, 14u,
+            /* OpExecutionMode %1 LocalSize 64 1 1 */
+            (6u << 16) | 16u, 1u, 17u, 64u, 1u, 1u,
+            /* Decorations */
+            (4u << 16) | 71u, 5u, 6u, 4u,         /* %5 ArrayStride 4 */
+            (3u << 16) | 71u, 6u, 2u,             /* %6 Block */
+            (5u << 16) | 72u, 6u, 0u, 35u, 0u,    /* MemberDecorate %6 0 Offset 0 */
+            (4u << 16) | 71u, 8u, 34u, 0u,        /* %8 DescriptorSet 0 */
+            (4u << 16) | 71u, 8u, 33u, 0u,        /* %8 Binding 0 */
+            (4u << 16) | 71u, 9u, 34u, 0u,        /* %9 DescriptorSet 0 */
+            (4u << 16) | 71u, 9u, 33u, 1u,        /* %9 Binding 1 */
+            (4u << 16) | 71u, 10u, 34u, 0u,       /* %10 DescriptorSet 0 */
+            (4u << 16) | 71u, 10u, 33u, 2u,       /* %10 Binding 2 */
+            (4u << 16) | 71u, 14u, 11u, 28u,      /* %14 BuiltIn GlobalInvocationId */
+            /* Types & globals */
+            (2u << 16) | 19u, 2u,                 /* %2 = OpTypeVoid */
+            (3u << 16) | 33u, 3u, 2u,             /* %3 = OpTypeFunction %2 */
+            (3u << 16) | 22u, 4u, 32u,            /* %4 = OpTypeFloat 32 */
+            (3u << 16) | 29u, 5u, 4u,             /* %5 = OpTypeRuntimeArray %4 */
+            (3u << 16) | 30u, 6u, 5u,             /* %6 = OpTypeStruct %5 */
+            (4u << 16) | 32u, 7u, 12u, 6u,        /* %7 = OpTypePointer StorageBuffer %6 */
+            (4u << 16) | 59u, 7u, 8u, 12u,        /* %8 = OpVariable StorageBuffer (A) */
+            (4u << 16) | 59u, 7u, 9u, 12u,        /* %9 = OpVariable StorageBuffer (B) */
+            (4u << 16) | 59u, 7u, 10u, 12u,       /* %10 = OpVariable StorageBuffer (C) */
+            (4u << 16) | 21u, 11u, 32u, 0u,       /* %11 = OpTypeInt 32 0 (u32) */
+            (4u << 16) | 23u, 12u, 11u, 3u,       /* %12 = OpTypeVector %11 3 */
+            (4u << 16) | 32u, 13u, 1u, 12u,       /* %13 = OpTypePointer Input %12 */
+            (4u << 16) | 59u, 13u, 14u, 1u,       /* %14 = OpVariable Input (GID) */
+            (4u << 16) | 43u, 11u, 15u, 0u,       /* %15 = OpConstant %11 0 */
+            (4u << 16) | 32u, 16u, 1u, 11u,       /* %16 = OpTypePointer Input %11 */
+            (4u << 16) | 32u, 17u, 12u, 4u,       /* %17 = OpTypePointer StorageBuffer %4 */
+            /* Function %1 (vec_add) */
+            (5u << 16) | 54u, 2u, 1u, 0u, 3u,     /* OpFunction %2 %1 None %3 */
+            (2u << 16) | 248u, 18u,               /* %18 = OpLabel */
+            (5u << 16) | 65u, 16u, 19u, 14u, 15u, /* %19 = &GID.x */
+            (4u << 16) | 61u, 11u, 20u, 19u,      /* %20 = GID.x */
+            (6u << 16) | 65u, 17u, 21u, 8u, 15u, 20u,  /* %21 = &a[i] */
+            (4u << 16) | 61u, 4u, 22u, 21u,            /* %22 = a[i] */
+            (6u << 16) | 65u, 17u, 23u, 9u, 15u, 20u,  /* %23 = &b[i] */
+            (4u << 16) | 61u, 4u, 24u, 23u,            /* %24 = b[i] */
+            (5u << 16) | 129u, 4u, 25u, 22u, 24u,      /* %25 = a[i] + b[i] */
+            (6u << 16) | 65u, 17u, 26u, 10u, 15u, 20u, /* %26 = &c[i] */
+            (3u << 16) | 62u, 26u, 25u,                /* c[i] = %25 */
+            (1u << 16) | 253u,                         /* OpReturn */
+            (1u << 16) | 56u                           /* OpFunctionEnd */
+        };
+
+        const uint32_t N = 256u;
+        const uint32_t nbytes = N * (uint32_t)sizeof(float);
+
+        VkMemoryAllocateInfo mai_h = { 5, NULL, nbytes, 1 };
+        VkMemoryAllocateInfo mai_d = { 5, NULL, nbytes, 0 };
+        VkDeviceMemory mh_a = 0, mh_b = 0, mh_c = 0;
+        VkDeviceMemory md_a = 0, md_b = 0, md_c = 0;
+        if (f_allocMem(dev, &mai_h, NULL, &mh_a) != VK_SUCCESS) FAIL("alloc mh_a");
+        if (f_allocMem(dev, &mai_h, NULL, &mh_b) != VK_SUCCESS) FAIL("alloc mh_b");
+        if (f_allocMem(dev, &mai_h, NULL, &mh_c) != VK_SUCCESS) FAIL("alloc mh_c");
+        if (f_allocMem(dev, &mai_d, NULL, &md_a) != VK_SUCCESS) FAIL("alloc md_a");
+        if (f_allocMem(dev, &mai_d, NULL, &md_b) != VK_SUCCESS) FAIL("alloc md_b");
+        if (f_allocMem(dev, &mai_d, NULL, &md_c) != VK_SUCCESS) FAIL("alloc md_c");
+
+        VkBufferCreateInfo bci_v = { 12, NULL, 0, nbytes, 0x83, 0, 0, NULL };
+        VkBuffer bh_a = 0, bh_b = 0, bh_c = 0;
+        VkBuffer bd_a = 0, bd_b = 0, bd_c = 0;
+        if (f_createBuf(dev, &bci_v, NULL, &bh_a) != VK_SUCCESS) FAIL("create bh_a");
+        if (f_createBuf(dev, &bci_v, NULL, &bh_b) != VK_SUCCESS) FAIL("create bh_b");
+        if (f_createBuf(dev, &bci_v, NULL, &bh_c) != VK_SUCCESS) FAIL("create bh_c");
+        if (f_createBuf(dev, &bci_v, NULL, &bd_a) != VK_SUCCESS) FAIL("create bd_a");
+        if (f_createBuf(dev, &bci_v, NULL, &bd_b) != VK_SUCCESS) FAIL("create bd_b");
+        if (f_createBuf(dev, &bci_v, NULL, &bd_c) != VK_SUCCESS) FAIL("create bd_c");
+        if (f_bindBuf(dev, bh_a, mh_a, 0) != VK_SUCCESS) FAIL("bind bh_a");
+        if (f_bindBuf(dev, bh_b, mh_b, 0) != VK_SUCCESS) FAIL("bind bh_b");
+        if (f_bindBuf(dev, bh_c, mh_c, 0) != VK_SUCCESS) FAIL("bind bh_c");
+        if (f_bindBuf(dev, bd_a, md_a, 0) != VK_SUCCESS) FAIL("bind bd_a");
+        if (f_bindBuf(dev, bd_b, md_b, 0) != VK_SUCCESS) FAIL("bind bd_b");
+        if (f_bindBuf(dev, bd_c, md_c, 0) != VK_SUCCESS) FAIL("bind bd_c");
+
+        void* pa = NULL; void* pb = NULL;
+        if (f_mapMem(dev, mh_a, 0, nbytes, 0, &pa) != VK_SUCCESS || !pa) FAIL("map mh_a");
+        if (f_mapMem(dev, mh_b, 0, nbytes, 0, &pb) != VK_SUCCESS || !pb) FAIL("map mh_b");
+        for (uint32_t i = 0; i < N; i++) {
+            ((float*)pa)[i] = (float)i * 1.25f + 0.5f;
+            ((float*)pb)[i] = (float)(N - i) * 0.75f - 3.0f;
+        }
+        f_unmapMem(dev, mh_a);
+        f_unmapMem(dev, mh_b);
+
+        VkShaderModuleCreateInfo vsci = { 16, NULL, 0, sizeof(vec_add_spv), vec_add_spv };
+        VkShaderModule vsh = 0;
+        if (f_createSh(dev, &vsci, NULL, &vsh) != VK_SUCCESS || !vsh) FAIL("create vec_add shader");
+
+        VkDescriptorSetLayoutBinding dsl_bindings[3] = {
+            { 0, 7, 1, 0x20, NULL },
+            { 1, 7, 1, 0x20, NULL },
+            { 2, 7, 1, 0x20, NULL }
+        };
+        VkDescriptorSetLayoutCreateInfo dsl_ci = { 32, NULL, 0, 3, dsl_bindings };
+        VkDescriptorSetLayout dsl = 0;
+        if (f_createDSL(dev, &dsl_ci, NULL, &dsl) != VK_SUCCESS || !dsl) FAIL("create DSL");
+
+        VkDescriptorPoolSize pool_sz = { 7, 3 };
+        VkDescriptorPoolCreateInfo dp_ci = { 33, NULL, 0, 1, 1, &pool_sz };
+        VkDescriptorPool dpool = 0;
+        if (f_createDPool(dev, &dp_ci, NULL, &dpool) != VK_SUCCESS || !dpool) FAIL("create DPool");
+
+        VkDescriptorSetAllocateInfo ds_ai = { 34, NULL, dpool, 1, &dsl };
+        VkDescriptorSet dset = 0;
+        if (f_allocDS(dev, &ds_ai, &dset) != VK_SUCCESS || !dset) FAIL("alloc DSet");
+
+        VkDescriptorBufferInfo dbi[3] = {
+            { bd_a, 0, nbytes },
+            { bd_b, 0, nbytes },
+            { bd_c, 0, nbytes }
+        };
+        VkWriteDescriptorSet writes[3];
+        memset(writes, 0, sizeof(writes));
+        for (uint32_t i = 0; i < 3; i++) {
+            writes[i].sType = 35;
+            writes[i].dstSet = dset;
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = 7;
+            writes[i].pBufferInfo = &dbi[i];
+        }
+        f_updateDS(dev, 3, writes, 0, NULL);
+
+        VkPipelineLayoutCreateInfo vplci = { 30, NULL, 0, 1, &dsl, 0, NULL };
+        VkPipelineLayout vpl = 0;
+        if (f_createPL(dev, &vplci, NULL, &vpl) != VK_SUCCESS || !vpl) FAIL("create vec_add PL");
+
+        VkComputePipelineCreateInfo vcpci;
+        memset(&vcpci, 0, sizeof(vcpci));
+        vcpci.sType = 29;
+        vcpci.stage.sType = 18;
+        vcpci.stage.stage = 0x20;
+        vcpci.stage.module = vsh;
+        vcpci.stage.pName = "vec_add";
+        vcpci.layout = vpl;
+        VkPipeline vpipe = 0;
+        if (f_createCP(dev, 0, 1, &vcpci, NULL, &vpipe) != VK_SUCCESS || !vpipe) FAIL("create vec_add pipe");
+
+        if (f_beginCB(cmd, &cbbi) != VK_SUCCESS) FAIL("beginCB vec_add");
+        VkBufferCopy vreg = { 0, 0, nbytes };
+        f_cmdCopy(cmd, bh_a, bd_a, 1, &vreg);
+        f_cmdCopy(cmd, bh_b, bd_b, 1, &vreg);
+        f_cmdBind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vpipe);
+        f_cmdBindDS(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vpl, 0, 1, &dset, 0, NULL);
+        f_cmdDisp(cmd, 4, 1, 1); /* 4 * LocalSize(64,1,1) = 256 threads */
+        f_cmdCopy(cmd, bd_c, bh_c, 1, &vreg);
+        if (f_endCB(cmd) != VK_SUCCESS) FAIL("endCB vec_add");
+
+        VkSubmitInfo vsi;
+        memset(&vsi, 0, sizeof(vsi));
+        vsi.sType = 4;
+        vsi.commandBufferCount = 1;
+        vsi.pCommandBuffers = &cmd;
+        if (f_qSubmit(queue, 1, &vsi, 0) != VK_SUCCESS) FAIL("vkQueueSubmit vec_add");
+        if (f_qWait(queue) != VK_SUCCESS) FAIL("vkQueueWaitIdle vec_add");
+
+        if (cstats.cuda_active) {
+            void* pc = NULL;
+            if (f_mapMem(dev, mh_c, 0, nbytes, 0, &pc) != VK_SUCCESS || !pc) FAIL("map mh_c");
+            for (uint32_t i = 0; i < N; i++) {
+                float a_val = (float)i * 1.25f + 0.5f;
+                float b_val = (float)(N - i) * 0.75f - 3.0f;
+                float expected = a_val + b_val;
+                float actual = ((float*)pc)[i];
+                uint32_t exp_bits = 0, act_bits = 0;
+                memcpy(&exp_bits, &expected, sizeof(exp_bits));
+                memcpy(&act_bits, &actual, sizeof(act_bits));
+                if (exp_bits != act_bits) {
+                    fprintf(stderr, "vec_add mismatch at [%u]: got %f (0x%08X) expected %f (0x%08X)\n",
+                            i, actual, act_bits, expected, exp_bits);
+                    FAIL("GPU compute vec_add bit-exact mismatch");
+                }
+            }
+            f_unmapMem(dev, mh_c);
+            printf("VK_COMPUTE_GPU_DISPATCH_PASS\n");
+        } else {
+            FAIL("CUDA GPU not active for VK_COMPUTE_GPU_DISPATCH_PASS");
+        }
+
+        f_destroyPipe(dev, vpipe, NULL);
+        f_destroyPL(dev, vpl, NULL);
+        f_destroyDPool(dev, dpool, NULL);
+        f_destroyDSL(dev, dsl, NULL);
+        f_destroySh(dev, vsh, NULL);
+        f_destroyBuf(dev, bd_c, NULL); f_destroyBuf(dev, bd_b, NULL); f_destroyBuf(dev, bd_a, NULL);
+        f_destroyBuf(dev, bh_c, NULL); f_destroyBuf(dev, bh_b, NULL); f_destroyBuf(dev, bh_a, NULL);
+        f_freeMem(dev, md_c, NULL); f_freeMem(dev, md_b, NULL); f_freeMem(dev, md_a, NULL);
+        f_freeMem(dev, mh_c, NULL); f_freeMem(dev, mh_b, NULL); f_freeMem(dev, mh_a, NULL);
+    }
 
     /* WSI + External Memory Win32 lifecycle */
     PFN_enumDevExt f_enumDevExt = (PFN_enumDevExt)f_gpdpa(inst, "vkEnumerateDeviceExtensionProperties");

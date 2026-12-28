@@ -80,9 +80,19 @@ pub enum GlProcId {
     GlMemoryBarrier = 65,
     GlFlush = 66,
     GlFinish = 67,
+
+    GlBufferSubData = 68,
+    GlGetBufferSubData = 69,
+    GlTexSubImage2D = 70,
+    GlCreateMemoryObjectsEXT = 71,
+    GlDeleteMemoryObjectsEXT = 72,
+    GlImportMemoryWin32HandleEXT = 73,
+    GlBufferStorageMemEXT = 74,
+    GlTexStorageMem2DEXT = 75,
+    GlIsMemoryObjectEXT = 76,
 }
 
-pub const GL_PROC_COUNT: usize = 68;
+pub const GL_PROC_COUNT: usize = 77;
 
 pub const ALL_GL_PROCS: &[(&[u8], GlProcId)] = &[
     (b"wglCreateContextAttribsARB", GlProcId::WglCreateContextAttribsARB),
@@ -153,6 +163,15 @@ pub const ALL_GL_PROCS: &[(&[u8], GlProcId)] = &[
     (b"glMemoryBarrier", GlProcId::GlMemoryBarrier),
     (b"glFlush", GlProcId::GlFlush),
     (b"glFinish", GlProcId::GlFinish),
+    (b"glBufferSubData", GlProcId::GlBufferSubData),
+    (b"glGetBufferSubData", GlProcId::GlGetBufferSubData),
+    (b"glTexSubImage2D", GlProcId::GlTexSubImage2D),
+    (b"glCreateMemoryObjectsEXT", GlProcId::GlCreateMemoryObjectsEXT),
+    (b"glDeleteMemoryObjectsEXT", GlProcId::GlDeleteMemoryObjectsEXT),
+    (b"glImportMemoryWin32HandleEXT", GlProcId::GlImportMemoryWin32HandleEXT),
+    (b"glBufferStorageMemEXT", GlProcId::GlBufferStorageMemEXT),
+    (b"glTexStorageMem2DEXT", GlProcId::GlTexStorageMem2DEXT),
+    (b"glIsMemoryObjectEXT", GlProcId::GlIsMemoryObjectEXT),
 ];
 
 pub fn lookup_proc_id(name: &[u8]) -> Option<GlProcId> {

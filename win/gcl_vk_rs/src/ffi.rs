@@ -7,11 +7,15 @@ use crate::dispatch::{
     lookup_device_proc, lookup_instance_proc, lookup_physical_device_proc, resolve_from_table,
 };
 use crate::spirv::GclSpirvInspection;
-use crate::state::{DEVICE_EXTENSIONS, GLOBAL_VK, INSTANCE_EXTENSIONS, VkState};
+use crate::spirv_to_ptx::{GclPtxMeta, PtxTranslateError, translate_spirv_to_ptx};
+use crate::state::{
+    DEVICE_EXTENSIONS, DescriptorBindingDesc, GLOBAL_VK, INSTANCE_EXTENSIONS, VkState,
+};
 use crate::types::{
-    VK_ERROR_INITIALIZATION_FAILED, VK_SUCCESS, VkBufferCopy, VkExtent3D, VkExtensionProperties,
-    VkMemoryRequirements, VkPhysicalDeviceMemoryProperties, VkPhysicalDeviceProperties,
-    VkPhysicalDeviceProperties2, VkQueueFamilyProperties, VkResult,
+    VK_ERROR_INITIALIZATION_FAILED, VK_ERROR_INVALID_SHADER_NV, VK_ERROR_OUT_OF_HOST_MEMORY,
+    VK_SUCCESS, VkBufferCopy, VkExtent3D, VkExtensionProperties, VkMemoryRequirements,
+    VkPhysicalDeviceMemoryProperties, VkPhysicalDeviceProperties, VkPhysicalDeviceProperties2,
+    VkQueueFamilyProperties, VkResult,
 };
 use crate::wsi::{
     VkMemoryWin32HandlePropertiesKHR, VkSurfaceCapabilitiesKHR, VkSurfaceFormatKHR,
@@ -773,5 +777,123 @@ pub unsafe extern "C" fn gcl_vk_get_memory_win32_handle_properties(
 ) -> VkResult {
     GLOBAL_VK.with_lock(|st| {
         st.get_memory_win32_handle_properties(device, handle_type, handle, out_props)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_translate_spirv_to_ptx(
+    spirv_words: *const u32,
+    word_count: usize,
+    out_ptx: *mut u8,
+    out_ptx_cap: usize,
+    out_ptx_len: *mut usize,
+    out_meta: *mut GclPtxMeta,
+) -> VkResult {
+    if spirv_words.is_null() || out_ptx.is_null() || out_ptx_cap == 0 {
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    let words = unsafe { core::slice::from_raw_parts(spirv_words, word_count) };
+    let buf = unsafe { core::slice::from_raw_parts_mut(out_ptx, out_ptx_cap) };
+    match translate_spirv_to_ptx(words, buf) {
+        Ok((len, meta)) => {
+            if !out_ptx_len.is_null() {
+                unsafe { *out_ptx_len = len };
+            }
+            if !out_meta.is_null() {
+                unsafe { *out_meta = meta };
+            }
+            VK_SUCCESS
+        }
+        Err(PtxTranslateError::OutputBufferTooSmall) => VK_ERROR_OUT_OF_HOST_MEMORY,
+        Err(_) => VK_ERROR_INVALID_SHADER_NV,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_create_descriptor_set_layout(
+    device: *const c_void,
+    binding_count: u32,
+    bindings: *const DescriptorBindingDesc,
+    out_layout: *mut u64,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| {
+        st.create_descriptor_set_layout(device, binding_count, bindings, out_layout)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_destroy_descriptor_set_layout(
+    device: *const c_void,
+    layout: u64,
+) {
+    GLOBAL_VK.with_lock(|st| st.destroy_descriptor_set_layout(device, layout));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_create_descriptor_pool(
+    device: *const c_void,
+    max_sets: u32,
+    out_pool: *mut u64,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| st.create_descriptor_pool(device, max_sets, out_pool))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_destroy_descriptor_pool(device: *const c_void, pool: u64) {
+    GLOBAL_VK.with_lock(|st| st.destroy_descriptor_pool(device, pool));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_allocate_descriptor_sets(
+    device: *const c_void,
+    pool: u64,
+    set_count: u32,
+    layouts: *const u64,
+    out_sets: *mut u64,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| {
+        st.allocate_descriptor_sets(device, pool, set_count, layouts, out_sets)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_update_descriptor_set_buffer(
+    device: *const c_void,
+    dst_set: u64,
+    dst_binding: u32,
+    buffer: u64,
+    offset: u64,
+    range: u64,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| {
+        st.update_descriptor_set_buffer(device, dst_set, dst_binding, buffer, offset, range)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_get_descriptor_set_buffer(
+    device: *const c_void,
+    set: u64,
+    binding: u32,
+    out_buffer: *mut u64,
+    out_offset: *mut u64,
+    out_range: *mut u64,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| {
+        st.get_descriptor_set_buffer(device, set, binding, out_buffer, out_offset, out_range)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_cmd_bind_descriptor_sets(
+    cmd: *mut c_void,
+    bind_point: u32,
+    layout: u64,
+    first_set: u32,
+    set_count: u32,
+    sets: *const u64,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| {
+        st.cmd_bind_descriptor_sets(cmd, bind_point, layout, first_set, set_count, sets)
     })
 }

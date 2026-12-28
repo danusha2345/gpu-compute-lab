@@ -86,9 +86,18 @@ pub enum VkProcId {
     // External Memory Win32 (VK_KHR_external_memory_win32)
     GetMemoryWin32HandleKHR = 68,
     GetMemoryWin32HandlePropertiesKHR = 69,
+
+    // Descriptor sets & compute resource binding
+    CreateDescriptorSetLayout = 70,
+    DestroyDescriptorSetLayout = 71,
+    CreateDescriptorPool = 72,
+    DestroyDescriptorPool = 73,
+    AllocateDescriptorSets = 74,
+    UpdateDescriptorSets = 75,
+    CmdBindDescriptorSets = 76,
 }
 
-pub const VK_PROC_COUNT: usize = 70;
+pub const VK_PROC_COUNT: usize = 77;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ProcScope {
@@ -182,6 +191,15 @@ pub const ALL_PROCS: [ProcEntry; VK_PROC_COUNT] = [
     // External Memory Win32
     ProcEntry { name: b"vkGetMemoryWin32HandleKHR", id: VkProcId::GetMemoryWin32HandleKHR, scope: ProcScope::Device },
     ProcEntry { name: b"vkGetMemoryWin32HandlePropertiesKHR", id: VkProcId::GetMemoryWin32HandlePropertiesKHR, scope: ProcScope::Device },
+
+    // Descriptor sets
+    ProcEntry { name: b"vkCreateDescriptorSetLayout", id: VkProcId::CreateDescriptorSetLayout, scope: ProcScope::Device },
+    ProcEntry { name: b"vkDestroyDescriptorSetLayout", id: VkProcId::DestroyDescriptorSetLayout, scope: ProcScope::Device },
+    ProcEntry { name: b"vkCreateDescriptorPool", id: VkProcId::CreateDescriptorPool, scope: ProcScope::Device },
+    ProcEntry { name: b"vkDestroyDescriptorPool", id: VkProcId::DestroyDescriptorPool, scope: ProcScope::Device },
+    ProcEntry { name: b"vkAllocateDescriptorSets", id: VkProcId::AllocateDescriptorSets, scope: ProcScope::Device },
+    ProcEntry { name: b"vkUpdateDescriptorSets", id: VkProcId::UpdateDescriptorSets, scope: ProcScope::Device },
+    ProcEntry { name: b"vkCmdBindDescriptorSets", id: VkProcId::CmdBindDescriptorSets, scope: ProcScope::Device },
 ];
 
 pub fn lookup_instance_proc(has_instance: bool, name: &[u8]) -> Option<VkProcId> {

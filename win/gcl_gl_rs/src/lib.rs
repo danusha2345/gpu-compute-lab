@@ -33,11 +33,12 @@ mod tests {
         GL_CONTEXT_CORE_PROFILE_BIT, GL_CONTEXT_PROFILE_MASK, GL_CURRENT_PROGRAM,
         GL_DEPTH_ATTACHMENT, GL_DEPTH_COMPONENT32F, GL_EXTENSIONS, GL_FALSE, GL_FRAGMENT_SHADER,
         GL_FRAMEBUFFER, GL_FRAMEBUFFER_COMPLETE, GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT,
-        GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_LINK_STATUS, GL_MAJOR_VERSION,
-        GL_MAX_COLOR_ATTACHMENTS, GL_MAX_SAMPLES, GL_MAX_TEXTURE_SIZE, GL_MINOR_VERSION,
-        GL_NO_ERROR, GL_NUM_EXTENSIONS, GL_RENDERBUFFER, GL_RENDERER, GL_RGBA8, GL_RGBA16F,
-        GL_SHADER_STORAGE_BUFFER, GL_SHADING_LANGUAGE_VERSION, GL_TEXTURE_2D,
-        GL_TEXTURE_2D_MULTISAMPLE, GL_TRUE, GL_VENDOR, GL_VERSION, GL_VERTEX_ARRAY_BINDING,
+        GL_HANDLE_TYPE_OPAQUE_WIN32_EXT, GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE,
+        GL_LINK_STATUS, GL_MAJOR_VERSION, GL_MAX_COLOR_ATTACHMENTS, GL_MAX_SAMPLES,
+        GL_MAX_TEXTURE_SIZE, GL_MINOR_VERSION, GL_NO_ERROR, GL_NUM_EXTENSIONS, GL_RENDERBUFFER,
+        GL_RENDERER, GL_RGBA, GL_RGBA8, GL_RGBA16F, GL_SHADER_STORAGE_BUFFER,
+        GL_SHADING_LANGUAGE_VERSION, GL_STATIC_DRAW, GL_TEXTURE_2D, GL_TEXTURE_2D_MULTISAMPLE,
+        GL_TRUE, GL_UNSIGNED_BYTE, GL_VENDOR, GL_VERSION, GL_VERTEX_ARRAY_BINDING,
         GL_VERTEX_SHADER, GL_VIEWPORT, ICD_VERSION_1, ICD_VERSION_2, PFD_DOUBLEBUFFER,
         PFD_SUPPORT_OPENGL, PixelFormatDescriptor, WGL_COLOR_BITS_ARB,
         WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
@@ -446,5 +447,310 @@ mod tests {
         assert!(st.get_string(0xDEAD).is_null());
         assert_eq!(st.get_error(), GL_INVALID_ENUM);
         assert_eq!(st.get_error(), GL_NO_ERROR);
+    }
+
+    #[test]
+    fn test_16_buffer_sub_data_and_get_buffer_sub_data_bounds() {
+        let mut st = GlState::new();
+        let ctx = st.create_layer_context(0xB000, 0);
+        st.set_context(0xB000, ctx);
+
+        let mut buf = [0u32; 1];
+        st.gen_buffers(&mut buf, false);
+        st.bind_buffer(GL_ARRAY_BUFFER, buf[0]);
+        assert_eq!(st.buffer_data(GL_ARRAY_BUFFER, 4096, GL_STATIC_DRAW), Some(buf[0]));
+        assert_eq!(st.buffer_sub_data(GL_ARRAY_BUFFER, 512, 1024), Some(buf[0]));
+        assert_eq!(st.get_buffer_sub_data(GL_ARRAY_BUFFER, 0, 4096), Some(buf[0]));
+        assert_eq!(st.get_error(), GL_NO_ERROR);
+
+        let info = st.buffer_info(buf[0]).expect("buffer metadata");
+        assert_eq!(info.size, 4096);
+        assert_eq!(info.upload_count, 2);
+        assert_eq!(info.readback_count, 1);
+        assert_eq!(info.last_subdata_offset, 512);
+        assert_eq!(info.last_subdata_size, 1024);
+
+        // Out-of-bounds subdata write -> GL_INVALID_VALUE
+        assert_eq!(st.buffer_sub_data(GL_ARRAY_BUFFER, 3584, 1024), None);
+        assert_eq!(st.get_error(), GL_INVALID_VALUE);
+
+        // Negative offset readback -> GL_INVALID_VALUE
+        assert_eq!(st.get_buffer_sub_data(GL_ARRAY_BUFFER, -16, 64), None);
+        assert_eq!(st.get_error(), GL_INVALID_VALUE);
+
+        // Unbound buffer -> GL_INVALID_OPERATION
+        st.bind_buffer(GL_ARRAY_BUFFER, 0);
+        assert_eq!(st.buffer_sub_data(GL_ARRAY_BUFFER, 0, 64), None);
+        assert_eq!(st.get_error(), GL_INVALID_OPERATION);
+    }
+
+    #[test]
+    fn test_17_tex_image_2d_and_tex_sub_image_2d_validation() {
+        let mut st = GlState::new();
+        let ctx = st.create_layer_context(0xB100, 0);
+        st.set_context(0xB100, ctx);
+
+        let mut tex = [0u32; 1];
+        st.gen_textures(&mut tex, 0);
+        st.bind_texture(GL_TEXTURE_2D, tex[0]);
+        assert!(st.tex_image_2d(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGBA8,
+            256,
+            128,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE
+        ));
+        assert!(st.tex_sub_image_2d(
+            GL_TEXTURE_2D,
+            0,
+            32,
+            16,
+            64,
+            48,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE
+        ));
+        assert_eq!(st.get_error(), GL_NO_ERROR);
+
+        let tinfo = st.texture_info(tex[0]).expect("texture metadata");
+        assert_eq!(tinfo.width, 256);
+        assert_eq!(tinfo.height, 128);
+        assert_eq!(tinfo.internal_format, GL_RGBA8);
+        assert_eq!(tinfo.format, GL_RGBA);
+        assert_eq!(tinfo.pixel_type, GL_UNSIGNED_BYTE);
+        assert_eq!(tinfo.upload_count, 2);
+        assert_eq!(tinfo.last_subimage_rect, [32, 16, 64, 48]);
+
+        // Out-of-bounds subimage rect -> GL_INVALID_VALUE
+        assert!(!st.tex_sub_image_2d(
+            GL_TEXTURE_2D,
+            0,
+            200,
+            0,
+            64,
+            16,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE
+        ));
+        assert_eq!(st.get_error(), GL_INVALID_VALUE);
+
+        // Non-zero border -> GL_INVALID_VALUE
+        assert!(!st.tex_image_2d(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGBA8,
+            64,
+            64,
+            1,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE
+        ));
+        assert_eq!(st.get_error(), GL_INVALID_VALUE);
+
+        // Invalid pixel format -> GL_INVALID_ENUM
+        assert!(!st.tex_sub_image_2d(
+            GL_TEXTURE_2D,
+            0,
+            0,
+            0,
+            16,
+            16,
+            0xDEAD,
+            GL_UNSIGNED_BYTE
+        ));
+        assert_eq!(st.get_error(), GL_INVALID_ENUM);
+    }
+
+    #[test]
+    fn test_18_memory_object_win32_lifecycle_and_import() {
+        let mut st = GlState::new();
+        let ctx = st.create_layer_context(0xB200, 0);
+        st.set_context(0xB200, ctx);
+
+        let mut mems = [0u32; 2];
+        st.create_memory_objects_ext(&mut mems);
+        assert_ne!(mems[0], 0);
+        assert_ne!(mems[1], 0);
+        assert_eq!(st.is_memory_object_ext(mems[0]), GL_TRUE);
+
+        // Invalid handle type -> GL_INVALID_ENUM
+        assert!(!st.import_memory_win32_handle_ext(mems[0], 65536, 0xBAD0, 0x1234));
+        assert_eq!(st.get_error(), GL_INVALID_ENUM);
+
+        // Null handle -> GL_INVALID_VALUE
+        assert!(!st.import_memory_win32_handle_ext(
+            mems[0],
+            65536,
+            GL_HANDLE_TYPE_OPAQUE_WIN32_EXT,
+            0
+        ));
+        assert_eq!(st.get_error(), GL_INVALID_VALUE);
+
+        // Valid import
+        assert!(st.import_memory_win32_handle_ext(
+            mems[0],
+            65536,
+            GL_HANDLE_TYPE_OPAQUE_WIN32_EXT,
+            0x0000_0400
+        ));
+        assert_eq!(st.get_error(), GL_NO_ERROR);
+        let minfo = st.memory_object_info(mems[0]).expect("memory object");
+        assert!(minfo.imported);
+        assert_eq!(minfo.size, 65536);
+        assert_eq!(minfo.win32_handle, 0x0000_0400);
+
+        // Re-importing same object -> GL_INVALID_OPERATION
+        assert!(!st.import_memory_win32_handle_ext(
+            mems[0],
+            65536,
+            GL_HANDLE_TYPE_OPAQUE_WIN32_EXT,
+            0x0000_0800
+        ));
+        assert_eq!(st.get_error(), GL_INVALID_OPERATION);
+
+        st.delete_memory_objects_ext(&mems);
+        assert_eq!(st.is_memory_object_ext(mems[0]), GL_FALSE);
+    }
+
+    #[test]
+    fn test_19_buffer_storage_mem_ext_bounds_and_immutability() {
+        let mut st = GlState::new();
+        let ctx = st.create_layer_context(0xB300, 0);
+        st.set_context(0xB300, ctx);
+
+        let mut mem = [0u32; 1];
+        st.create_memory_objects_ext(&mut mem);
+        assert!(st.import_memory_win32_handle_ext(
+            mem[0],
+            16384,
+            GL_HANDLE_TYPE_OPAQUE_WIN32_EXT,
+            0xCAFE_BABE
+        ));
+
+        let mut buf = [0u32; 1];
+        st.gen_buffers(&mut buf, false);
+        st.bind_buffer(GL_SHADER_STORAGE_BUFFER, buf[0]);
+
+        // Exceeds memory object size -> GL_INVALID_VALUE
+        assert_eq!(
+            st.buffer_storage_mem_ext(GL_SHADER_STORAGE_BUFFER, 8192, mem[0], 12288),
+            None
+        );
+        assert_eq!(st.get_error(), GL_INVALID_VALUE);
+
+        // Valid memory-backed immutable buffer storage
+        assert_eq!(
+            st.buffer_storage_mem_ext(GL_SHADER_STORAGE_BUFFER, 4096, mem[0], 4096),
+            Some(buf[0])
+        );
+        assert_eq!(st.get_error(), GL_NO_ERROR);
+        let binfo = st.buffer_info(buf[0]).expect("buffer info");
+        assert!(binfo.immutable);
+        assert_eq!(binfo.size, 4096);
+        assert_eq!(binfo.backed_memory_obj, mem[0]);
+        assert_eq!(binfo.backed_memory_offset, 4096);
+
+        // Cannot re-allocate immutable buffer with glBufferData
+        assert_eq!(
+            st.buffer_data(GL_SHADER_STORAGE_BUFFER, 1024, GL_STATIC_DRAW),
+            None
+        );
+        assert_eq!(st.get_error(), GL_INVALID_OPERATION);
+    }
+
+    #[test]
+    fn test_20_tex_storage_mem_2d_ext_validation() {
+        let mut st = GlState::new();
+        let ctx = st.create_layer_context(0xB400, 0);
+        st.set_context(0xB400, ctx);
+
+        let mut mem = [0u32; 1];
+        st.create_memory_objects_ext(&mut mem);
+
+        let mut tex = [0u32; 1];
+        st.gen_textures(&mut tex, 0);
+        st.bind_texture(GL_TEXTURE_2D, tex[0]);
+
+        // Unimported memory object -> GL_INVALID_OPERATION
+        assert!(!st.tex_storage_mem_2d_ext(GL_TEXTURE_2D, 1, GL_RGBA8, 512, 512, mem[0], 0));
+        assert_eq!(st.get_error(), GL_INVALID_OPERATION);
+
+        assert!(st.import_memory_win32_handle_ext(
+            mem[0],
+            1024 * 1024,
+            GL_HANDLE_TYPE_OPAQUE_WIN32_EXT,
+            0xDEAD_BEEF
+        ));
+        // Offset >= size -> GL_INVALID_VALUE
+        assert!(!st.tex_storage_mem_2d_ext(
+            GL_TEXTURE_2D,
+            1,
+            GL_RGBA8,
+            512,
+            512,
+            mem[0],
+            1024 * 1024
+        ));
+        assert_eq!(st.get_error(), GL_INVALID_VALUE);
+
+        // Valid memory-backed 2D texture
+        assert!(st.tex_storage_mem_2d_ext(GL_TEXTURE_2D, 1, GL_RGBA8, 512, 512, mem[0], 4096));
+        assert_eq!(st.get_error(), GL_NO_ERROR);
+        let tinfo = st.texture_info(tex[0]).expect("tex info");
+        assert!(tinfo.immutable);
+        assert_eq!(tinfo.width, 512);
+        assert_eq!(tinfo.height, 512);
+        assert_eq!(tinfo.backed_memory_obj, mem[0]);
+        assert_eq!(tinfo.backed_memory_offset, 4096);
+
+        // Immutable texture rejects glTexImage2D
+        assert!(!st.tex_image_2d(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGBA8,
+            256,
+            256,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE
+        ));
+        assert_eq!(st.get_error(), GL_INVALID_OPERATION);
+    }
+
+    #[test]
+    fn test_21_dispatch_new_buffer_tex_and_memobj_procs() {
+        assert_eq!(lookup_proc_id(b"glBufferSubData"), Some(GlProcId::GlBufferSubData));
+        assert_eq!(
+            lookup_proc_id(b"glGetBufferSubData"),
+            Some(GlProcId::GlGetBufferSubData)
+        );
+        assert_eq!(lookup_proc_id(b"glTexSubImage2D"), Some(GlProcId::GlTexSubImage2D));
+        assert_eq!(
+            lookup_proc_id(b"glCreateMemoryObjectsEXT"),
+            Some(GlProcId::GlCreateMemoryObjectsEXT)
+        );
+        assert_eq!(
+            lookup_proc_id(b"glDeleteMemoryObjectsEXT"),
+            Some(GlProcId::GlDeleteMemoryObjectsEXT)
+        );
+        assert_eq!(
+            lookup_proc_id(b"glImportMemoryWin32HandleEXT"),
+            Some(GlProcId::GlImportMemoryWin32HandleEXT)
+        );
+        assert_eq!(
+            lookup_proc_id(b"glBufferStorageMemEXT"),
+            Some(GlProcId::GlBufferStorageMemEXT)
+        );
+        assert_eq!(
+            lookup_proc_id(b"glTexStorageMem2DEXT"),
+            Some(GlProcId::GlTexStorageMem2DEXT)
+        );
+        assert_eq!(
+            lookup_proc_id(b"glIsMemoryObjectEXT"),
+            Some(GlProcId::GlIsMemoryObjectEXT)
+        );
     }
 }

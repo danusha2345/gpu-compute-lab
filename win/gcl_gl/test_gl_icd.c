@@ -12,10 +12,25 @@ typedef uint8_t  GLboolean;
 typedef uint32_t GLbitfield;
 typedef int32_t  GLint;
 typedef uint32_t GLuint;
+typedef uint64_t GLuint64;
 typedef int32_t  GLsizei;
 typedef intptr_t GLsizeiptr;
+typedef intptr_t GLintptr;
 typedef char     GLchar;
 typedef uintptr_t DHGLRC;
+
+typedef struct GclGlCudaBackingStats {
+    uint32_t cuda_active;
+    uint32_t vram_alloc_count;
+    uint32_t host_alloc_count;
+    uint32_t htod_count;
+    uint32_t dtoh_count;
+    uint32_t active_vram_buffers;
+    uint32_t active_host_buffers;
+    uint64_t total_vram_bytes;
+} GclGlCudaBackingStats;
+
+typedef BOOL (WINAPI *PFN_gclGlGetCudaBackingStats)(GclGlCudaBackingStats *);
 
 typedef struct _GLCLTPROCTABLE {
     int  cEntries;
@@ -50,9 +65,20 @@ typedef void           (APIENTRY *PFN_glBindVertexArray)(GLuint);
 typedef void           (APIENTRY *PFN_glGenBuffers)(GLsizei, GLuint *);
 typedef void           (APIENTRY *PFN_glBindBuffer)(GLenum, GLuint);
 typedef void           (APIENTRY *PFN_glBufferData)(GLenum, GLsizeiptr, const void *, GLenum);
+typedef void           (APIENTRY *PFN_glBufferSubData)(GLenum, GLintptr, GLsizeiptr, const void *);
+typedef void           (APIENTRY *PFN_glGetBufferSubData)(GLenum, GLintptr, GLsizeiptr, void *);
+typedef void           (APIENTRY *PFN_glDeleteBuffers)(GLsizei, const GLuint *);
 typedef void           (APIENTRY *PFN_glGenTextures)(GLsizei, GLuint *);
 typedef void           (APIENTRY *PFN_glBindTexture)(GLenum, GLuint);
+typedef void           (APIENTRY *PFN_glTexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *);
+typedef void           (APIENTRY *PFN_glTexSubImage2D)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void *);
 typedef void           (APIENTRY *PFN_glTexStorage2D)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
+typedef void           (APIENTRY *PFN_glCreateMemoryObjectsEXT)(GLsizei, GLuint *);
+typedef void           (APIENTRY *PFN_glDeleteMemoryObjectsEXT)(GLsizei, const GLuint *);
+typedef GLboolean      (APIENTRY *PFN_glIsMemoryObjectEXT)(GLuint);
+typedef void           (APIENTRY *PFN_glImportMemoryWin32HandleEXT)(GLuint, GLuint64, GLenum, void *);
+typedef void           (APIENTRY *PFN_glBufferStorageMemEXT)(GLenum, GLsizeiptr, GLuint, GLuint64);
+typedef void           (APIENTRY *PFN_glTexStorageMem2DEXT)(GLenum, GLsizei, GLenum, GLsizei, GLsizei, GLuint, GLuint64);
 typedef void           (APIENTRY *PFN_glGenFramebuffers)(GLsizei, GLuint *);
 typedef void           (APIENTRY *PFN_glBindFramebuffer)(GLenum, GLuint);
 typedef void           (APIENTRY *PFN_glFramebufferTexture2D)(GLenum, GLenum, GLenum, GLuint, GLint);
@@ -82,8 +108,14 @@ typedef void           (APIENTRY *PFN_glUseProgram)(GLuint);
 #define GL_CONTEXT_CORE_PROFILE_BIT  0x00000001
 #define GL_CONTEXT_COMPAT_BIT        0x00000002
 #define GL_ARRAY_BUFFER              0x8892
+#define GL_SHADER_STORAGE_BUFFER     0x90D2
+#define GL_STATIC_DRAW               0x88E4
 #define GL_TEXTURE_2D                0x0DE1
+#define GL_RGBA                      0x1908
 #define GL_RGBA8                     0x8058
+#define GL_UNSIGNED_BYTE             0x1401
+#define GL_INVALID_VALUE             0x0501
+#define GL_HANDLE_TYPE_OPAQUE_WIN32_EXT 0x9587
 #define GL_FRAMEBUFFER               0x8D40
 #define GL_COLOR_ATTACHMENT0         0x8CE0
 #define GL_FRAMEBUFFER_COMPLETE      0x8CD5
@@ -306,6 +338,101 @@ int main(void) {
     pglFboTex(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
     CHECK(pglChkFbo(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "FBO complete");
     CHECK(pglGetError() == 0, "no GL errors");
+
+    /* 6b. 4096-byte glBufferData -> glBufferSubData -> glGetBufferSubData bit-exact roundtrip */
+    PFN_glBufferSubData          pglBufSubData    = (PFN_glBufferSubData)pDrvGetProcAddress("glBufferSubData");
+    PFN_glGetBufferSubData       pglGetBufSubData = (PFN_glGetBufferSubData)pDrvGetProcAddress("glGetBufferSubData");
+    PFN_glDeleteBuffers          pglDelBufs       = (PFN_glDeleteBuffers)pDrvGetProcAddress("glDeleteBuffers");
+    PFN_gclGlGetCudaBackingStats pGetCudaStats    = (PFN_gclGlGetCudaBackingStats)GetProcAddress(dll, "gclGlGetCudaBackingStats");
+    CHECK(pglBufSubData && pglGetBufSubData && pglDelBufs && pGetCudaStats, "buffer subdata & CUDA stats exports present");
+
+    uint8_t src_buf[4096];
+    uint8_t patch_buf[1024];
+    uint8_t expected_buf[4096];
+    uint8_t readback_buf[4096];
+    for (int i = 0; i < 4096; ++i) {
+        src_buf[i] = (uint8_t)((i * 37 + 11) & 0xFF);
+        expected_buf[i] = src_buf[i];
+        readback_buf[i] = 0;
+    }
+    for (int i = 0; i < 1024; ++i) {
+        patch_buf[i] = (uint8_t)((i * 73 + 0xA5) & 0xFF);
+        expected_buf[512 + i] = patch_buf[i];
+    }
+
+    GLuint rt_vbo = 0;
+    pglGenBufs(1, &rt_vbo);
+    pglBindBuf(GL_ARRAY_BUFFER, rt_vbo);
+    pglBufData(GL_ARRAY_BUFFER, 4096, src_buf, GL_STATIC_DRAW);
+    pglBufSubData(GL_ARRAY_BUFFER, 512, 1024, patch_buf);
+    pglGetBufSubData(GL_ARRAY_BUFFER, 0, 4096, readback_buf);
+    CHECK(pglGetError() == 0, "buffer roundtrip no GL errors");
+    CHECK(memcmp(readback_buf, expected_buf, 4096) == 0, "4096-byte buffer roundtrip bit-exact");
+
+    GclGlCudaBackingStats cstats;
+    memset(&cstats, 0, sizeof(cstats));
+    CHECK(pGetCudaStats(&cstats) == TRUE, "gclGlGetCudaBackingStats");
+    if (cstats.cuda_active) {
+        CHECK(cstats.vram_alloc_count >= 1 && cstats.htod_count >= 2 && cstats.dtoh_count >= 1,
+              "CUDA VRAM backing counters incremented");
+        printf("GL_CUDA_VRAM_ACTIVE renderer=%s vram_allocs=%u htod=%u dtoh=%u bytes=%llu\n",
+               (const char *)pglGetString(GL_RENDERER),
+               cstats.vram_alloc_count, cstats.htod_count, cstats.dtoh_count,
+               (unsigned long long)cstats.total_vram_bytes);
+    } else {
+        CHECK(cstats.host_alloc_count >= 1, "host fallback backing active");
+        printf("GL_HOST_BACKING_FALLBACK host_allocs=%u\n", cstats.host_alloc_count);
+    }
+    pglDelBufs(1, &rt_vbo);
+    printf("GL_GPU_BUFFER_ROUNDTRIP_PASS\n");
+
+    /* 6c. glTexImage2D / glTexSubImage2D validation */
+    PFN_glTexImage2D    pglTexImg2D    = (PFN_glTexImage2D)pDrvGetProcAddress("glTexImage2D");
+    PFN_glTexSubImage2D pglTexSubImg2D = (PFN_glTexSubImage2D)pDrvGetProcAddress("glTexSubImage2D");
+    CHECK(pglTexImg2D && pglTexSubImg2D, "glTexImage2D & glTexSubImage2D procs present");
+
+    GLuint dyn_tex = 0;
+    pglGenTexs(1, &dyn_tex);
+    pglBindTex(GL_TEXTURE_2D, dyn_tex);
+    pglTexImg2D(GL_TEXTURE_2D, 0, GL_RGBA8, 128, 128, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    pglTexSubImg2D(GL_TEXTURE_2D, 0, 16, 16, 32, 32, GL_RGBA, GL_UNSIGNED_BYTE, src_buf);
+    CHECK(pglGetError() == 0, "glTexImage2D + glTexSubImage2D valid");
+    /* Out-of-bounds subimage triggers GL_INVALID_VALUE */
+    pglTexSubImg2D(GL_TEXTURE_2D, 0, 100, 100, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, src_buf);
+    CHECK(pglGetError() == GL_INVALID_VALUE, "out-of-bounds glTexSubImage2D -> GL_INVALID_VALUE");
+
+    /* 6d. GL_EXT_memory_object_win32 workflow */
+    PFN_glCreateMemoryObjectsEXT     pglCreateMemObj   = (PFN_glCreateMemoryObjectsEXT)pDrvGetProcAddress("glCreateMemoryObjectsEXT");
+    PFN_glDeleteMemoryObjectsEXT     pglDeleteMemObj   = (PFN_glDeleteMemoryObjectsEXT)pDrvGetProcAddress("glDeleteMemoryObjectsEXT");
+    PFN_glIsMemoryObjectEXT          pglIsMemObj       = (PFN_glIsMemoryObjectEXT)pDrvGetProcAddress("glIsMemoryObjectEXT");
+    PFN_glImportMemoryWin32HandleEXT pglImportWin32Mem = (PFN_glImportMemoryWin32HandleEXT)pDrvGetProcAddress("glImportMemoryWin32HandleEXT");
+    PFN_glBufferStorageMemEXT        pglBufStorMem     = (PFN_glBufferStorageMemEXT)pDrvGetProcAddress("glBufferStorageMemEXT");
+    PFN_glTexStorageMem2DEXT         pglTexStorMem2D   = (PFN_glTexStorageMem2DEXT)pDrvGetProcAddress("glTexStorageMem2DEXT");
+    CHECK(pglCreateMemObj && pglDeleteMemObj && pglIsMemObj && pglImportWin32Mem && pglBufStorMem && pglTexStorMem2D,
+          "GL_EXT_memory_object_win32 procs present");
+
+    GLuint mem_obj = 0;
+    pglCreateMemObj(1, &mem_obj);
+    CHECK(mem_obj != 0 && pglIsMemObj(mem_obj) == 1, "glCreateMemoryObjectsEXT");
+    pglImportWin32Mem(mem_obj, 65536ULL, GL_HANDLE_TYPE_OPAQUE_WIN32_EXT, (void *)(uintptr_t)0x00001234ULL);
+    CHECK(pglGetError() == 0, "glImportMemoryWin32HandleEXT");
+
+    GLuint ext_buf = 0;
+    pglGenBufs(1, &ext_buf);
+    pglBindBuf(GL_SHADER_STORAGE_BUFFER, ext_buf);
+    pglBufStorMem(GL_SHADER_STORAGE_BUFFER, 4096, mem_obj, 0);
+    CHECK(pglGetError() == 0, "glBufferStorageMemEXT");
+
+    GLuint ext_tex = 0;
+    pglGenTexs(1, &ext_tex);
+    pglBindTex(GL_TEXTURE_2D, ext_tex);
+    pglTexStorMem2D(GL_TEXTURE_2D, 1, GL_RGBA8, 64, 64, mem_obj, 4096);
+    CHECK(pglGetError() == 0, "glTexStorageMem2DEXT");
+
+    pglDelBufs(1, &ext_buf);
+    pglDeleteMemObj(1, &mem_obj);
+    CHECK(pglIsMemObj(mem_obj) == 0, "glDeleteMemoryObjectsEXT");
+    CHECK(pglGetError() == 0, "GL_EXT_memory_object_win32 cleanup no errors");
 
     /* 7. Switch to Compatibility context, swap buffers, cleanup */
     CHECK(pDrvSetContext(dummy_hdc, ctx_compat, NULL) != NULL, "DrvSetContext(ctx_compat)");

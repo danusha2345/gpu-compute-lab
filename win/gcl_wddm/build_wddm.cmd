@@ -40,4 +40,11 @@ if exist "%INF2CAT%" (
 
 powershell -NoProfile -Command "$s1=(Get-AuthenticodeSignature '%DIR%gcl_wddm.sys').Status; $s2=(Get-AuthenticodeSignature '%DIR%gcl_wddm.cat').Status; Write-Host ('SIGN_VERIFY: sys=' + $s1 + ' cat=' + $s2); if ($s1 -ne 'Valid' -or $s2 -ne 'Valid') { exit 1 }" || exit /b 1
 
+pushd "%DIR%" || exit /b 1
+cl.exe /nologo /W4 /WX /O2 test_wddm_escape.c /Fe:test_wddm_escape.exe || (popd & exit /b 1)
+"%DIR%test_wddm_escape.exe"
+set "TEST_RC=%ERRORLEVEL%"
+popd
+if not "%TEST_RC%"=="0" exit /b %TEST_RC%
+
 echo BUILD_WDDM_OK

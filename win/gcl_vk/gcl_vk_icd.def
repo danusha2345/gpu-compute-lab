@@ -73,5 +73,12 @@ EXPORTS
     vkQueuePresentKHR
     vkGetMemoryWin32HandleKHR
     vkGetMemoryWin32HandlePropertiesKHR
+    vkCreateDescriptorSetLayout
+    vkDestroyDescriptorSetLayout
+    vkCreateDescriptorPool
+    vkDestroyDescriptorPool
+    vkAllocateDescriptorSets
+    vkUpdateDescriptorSets
+    vkCmdBindDescriptorSets
     gclVkInspectShaderModule
     gclVkGetCudaBackingStats

@@ -10,10 +10,13 @@
 #include <dispmprt.h>
 #include "../../kernel/gcl_rs.h"
 
-#define GCL_WDDM_TAG            'WLCG'
-#define GCL_WDDM_ESCAPE_MAGIC   GCL_RS_WDDM_ESCAPE_MAGIC
-#define GCL_WDDM_ESC_QUERY_INFO GCL_RS_WDDM_ESC_QUERY_INFO
-#define GCL_WDDM_ESC_QUERY_NODE GCL_RS_WDDM_ESC_QUERY_NODE
+#define GCL_WDDM_TAG                'WLCG'
+#define GCL_WDDM_ESCAPE_MAGIC       GCL_RS_WDDM_ESCAPE_MAGIC
+#define GCL_WDDM_ESC_QUERY_INFO     GCL_RS_WDDM_ESC_QUERY_INFO
+#define GCL_WDDM_ESC_QUERY_NODE     GCL_RS_WDDM_ESC_QUERY_NODE
+#define GCL_WDDM_ESC_COMPUTE_SUBMIT GCL_RS_WDDM_ESC_COMPUTE_SUBMIT
+#define GCL_WDDM_ESC_SYNC_FENCE     GCL_RS_WDDM_ESC_SYNC_FENCE
+#define GCL_WDDM_ESC_QUERY_VIDPN    GCL_RS_WDDM_ESC_QUERY_VIDPN
 
 #define GCL_DEFAULT_VRAM_BYTES  (24ULL * 1024ULL * 1024ULL * 1024ULL)
 #define GCL_DEFAULT_BAR1_BYTES  (256ULL * 1024ULL * 1024ULL)
@@ -51,6 +54,10 @@ typedef struct _GCL_WDDM_ADAPTER {
     BOOLEAN                      EdidValid;
     volatile LONG                LastSubmittedFence;
     volatile LONG                CompletedFence;
+    volatile LONG64              NodeSubmittedFence[GCL_RS_WDDM_NODE_COUNT];
+    volatile LONG64              NodeCompletedFence[GCL_RS_WDDM_NODE_COUNT];
+    volatile LONG64              NodeSubmitCount[GCL_RS_WDDM_NODE_COUNT];
+    volatile LONG64              NodeLastSubmitQpc[GCL_RS_WDDM_NODE_COUNT];
     BOOLEAN                      Started;
 } GCL_WDDM_ADAPTER, *PGCL_WDDM_ADAPTER;
 
@@ -96,11 +103,38 @@ typedef struct _GCL_WDDM_ESC_COMPUTE_REQ {
     ULONGLONG FenceValue;
 } GCL_WDDM_ESC_COMPUTE_REQ, *PGCL_WDDM_ESC_COMPUTE_REQ;
 
+typedef struct _GCL_WDDM_ESC_COMPUTE_REP {
+    ULONG     NodeOrdinal;
+    ULONG     Flags;
+    ULONGLONG LastSubmitQpc;
+    ULONGLONG NodeSubmitCount;
+    ULONGLONG CompletedFence;
+} GCL_WDDM_ESC_COMPUTE_REP, *PGCL_WDDM_ESC_COMPUTE_REP;
+
 typedef struct _GCL_WDDM_ESC_SYNC_REQ {
+    ULONG     NodeOrdinal;
+    ULONG     WaitFlags;
+    ULONGLONG FenceValue;
+    ULONGLONG TimeoutNs;
+} GCL_WDDM_ESC_SYNC_REQ, *PGCL_WDDM_ESC_SYNC_REQ;
+
+typedef struct _GCL_WDDM_ESC_SYNC_REP {
     ULONGLONG SubmittedFence;
     ULONGLONG CompletedFence;
-    ULONGLONG VsyncSequence;
-} GCL_WDDM_ESC_SYNC_REQ, *PGCL_WDDM_ESC_SYNC_REQ;
+    ULONGLONG QpcNow;
+} GCL_WDDM_ESC_SYNC_REP, *PGCL_WDDM_ESC_SYNC_REP;
+
+typedef struct _GCL_WDDM_ESC_VIDPN_REP {
+    ULONG     Width;
+    ULONG     Height;
+    ULONG     RefreshHz;
+    ULONG     PixelFormat;
+    ULONG     Visible;
+    ULONG     VsyncEnabled;
+    ULONGLONG FlipCount;
+    ULONGLONG VsyncCount;
+    ULONGLONG PrimaryPhysAddr;
+} GCL_WDDM_ESC_VIDPN_REP, *PGCL_WDDM_ESC_VIDPN_REP;
 
 typedef struct _GCL_WDDM_ESCAPE_PACKET {
     ULONG Magic;
@@ -111,10 +145,19 @@ typedef struct _GCL_WDDM_ESCAPE_PACKET {
         GCL_WDDM_UMD_PRIVATE            AdapterInfo;
         struct gcl_rs_wddm_node_meta    NodeMeta;
         GCL_WDDM_ESC_COMPUTE_REQ        Compute;
-        GCL_WDDM_ESC_SYNC_REQ           Sync;
-        struct gcl_rs_vidpn_vsync_state VidpnState;
+        GCL_WDDM_ESC_COMPUTE_REP        ComputeRep;
+        GCL_WDDM_ESC_SYNC_REQ           SyncReq;
+        GCL_WDDM_ESC_SYNC_REP           SyncRep;
+        GCL_WDDM_ESC_VIDPN_REP          VidpnRep;
     } Data;
 } GCL_WDDM_ESCAPE_PACKET, *PGCL_WDDM_ESCAPE_PACKET;
+
+C_ASSERT(FIELD_OFFSET(GCL_WDDM_ESCAPE_PACKET, Data) == 16u);
+C_ASSERT(sizeof(GCL_WDDM_ESC_COMPUTE_REQ) == 32u);
+C_ASSERT(sizeof(GCL_WDDM_ESC_COMPUTE_REP) == 32u);
+C_ASSERT(sizeof(GCL_WDDM_ESC_SYNC_REQ) == 24u);
+C_ASSERT(sizeof(GCL_WDDM_ESC_SYNC_REP) == 24u);
+C_ASSERT(sizeof(GCL_WDDM_ESC_VIDPN_REP) == 48u);
 
 static VOID
 GclWddmFillAdapterInfo(
@@ -1243,29 +1286,71 @@ GclWddmEscape(
         pkt->Status = gcl_rs_wddm_node_meta(pkt->Arg0, &pkt->Data.NodeMeta);
         return (pkt->Status == GCL_RS_WDDM_OK) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
 
-    case GCL_RS_WDDM_ESC_COMPUTE_SUBMIT: {
+    case GCL_WDDM_ESC_COMPUTE_SUBMIT: {
         struct gcl_rs_wddm_node_meta meta;
-        LONG fence;
-        if (gcl_rs_wddm_node_meta(pkt->Data.Compute.NodeOrdinal, &meta) != GCL_RS_WDDM_OK) {
+        ULONG nodeOrdinal = pkt->Data.Compute.NodeOrdinal;
+        ULONG flags = pkt->Data.Compute.Flags;
+        LARGE_INTEGER qpcNow;
+        LONG64 nodeFence;
+        LONG64 submitCount;
+        LONG globalFence;
+
+        if (nodeOrdinal >= GCL_RS_WDDM_NODE_COUNT ||
+            gcl_rs_wddm_node_meta(nodeOrdinal, &meta) != GCL_RS_WDDM_OK) {
             pkt->Status = GCL_RS_WDDM_ERR_RANGE;
             return STATUS_INVALID_PARAMETER;
         }
-        fence = InterlockedIncrement(&adapter->LastSubmittedFence);
-        InterlockedExchange(&adapter->CompletedFence, fence);
-        pkt->Data.Compute.FenceValue = (ULONGLONG)(ULONG)fence;
+
+        qpcNow = KeQueryPerformanceCounter(NULL);
+        nodeFence = InterlockedIncrement64(&adapter->NodeSubmittedFence[nodeOrdinal]);
+        submitCount = InterlockedIncrement64(&adapter->NodeSubmitCount[nodeOrdinal]);
+        InterlockedExchange64(&adapter->NodeLastSubmitQpc[nodeOrdinal], qpcNow.QuadPart);
+        InterlockedExchange64(&adapter->NodeCompletedFence[nodeOrdinal], nodeFence);
+
+        globalFence = InterlockedIncrement(&adapter->LastSubmittedFence);
+        InterlockedExchange(&adapter->CompletedFence, globalFence);
+
+        pkt->Data.ComputeRep.NodeOrdinal = nodeOrdinal;
+        pkt->Data.ComputeRep.Flags = flags;
+        pkt->Data.ComputeRep.LastSubmitQpc = (ULONGLONG)qpcNow.QuadPart;
+        pkt->Data.ComputeRep.NodeSubmitCount = (ULONGLONG)submitCount;
+        pkt->Data.ComputeRep.CompletedFence = (ULONGLONG)nodeFence;
         pkt->Status = GCL_RS_WDDM_OK;
         return STATUS_SUCCESS;
     }
 
-    case GCL_RS_WDDM_ESC_SYNC_FENCE:
-        pkt->Data.Sync.SubmittedFence = (ULONGLONG)(ULONG)adapter->LastSubmittedFence;
-        pkt->Data.Sync.CompletedFence = (ULONGLONG)(ULONG)adapter->CompletedFence;
-        pkt->Data.Sync.VsyncSequence = adapter->VsyncState.vsync_sequence;
+    case GCL_WDDM_ESC_SYNC_FENCE: {
+        ULONG nodeOrdinal = pkt->Data.SyncReq.NodeOrdinal;
+        LARGE_INTEGER qpcNow;
+        LONG64 submittedFence;
+        LONG64 completedFence;
+
+        if (nodeOrdinal >= GCL_RS_WDDM_NODE_COUNT) {
+            pkt->Status = GCL_RS_WDDM_ERR_RANGE;
+            return STATUS_INVALID_PARAMETER;
+        }
+
+        qpcNow = KeQueryPerformanceCounter(NULL);
+        submittedFence = InterlockedCompareExchange64(&adapter->NodeSubmittedFence[nodeOrdinal], 0, 0);
+        completedFence = InterlockedCompareExchange64(&adapter->NodeCompletedFence[nodeOrdinal], 0, 0);
+
+        pkt->Data.SyncRep.SubmittedFence = (ULONGLONG)submittedFence;
+        pkt->Data.SyncRep.CompletedFence = (ULONGLONG)completedFence;
+        pkt->Data.SyncRep.QpcNow = (ULONGLONG)qpcNow.QuadPart;
         pkt->Status = GCL_RS_WDDM_OK;
         return STATUS_SUCCESS;
+    }
 
-    case GCL_RS_WDDM_ESC_QUERY_VIDPN:
-        pkt->Data.VidpnState = adapter->VsyncState;
+    case GCL_WDDM_ESC_QUERY_VIDPN:
+        pkt->Data.VidpnRep.Width           = adapter->ActiveMode.width;
+        pkt->Data.VidpnRep.Height          = adapter->ActiveMode.height;
+        pkt->Data.VidpnRep.RefreshHz       = adapter->ActiveMode.refresh_hz;
+        pkt->Data.VidpnRep.PixelFormat     = adapter->ActiveMode.pixel_format;
+        pkt->Data.VidpnRep.Visible         = adapter->VsyncState.visible;
+        pkt->Data.VidpnRep.VsyncEnabled    = adapter->VsyncState.vsync_enabled;
+        pkt->Data.VidpnRep.FlipCount       = adapter->VsyncState.present_count;
+        pkt->Data.VidpnRep.VsyncCount      = adapter->VsyncState.vsync_sequence;
+        pkt->Data.VidpnRep.PrimaryPhysAddr = adapter->VsyncState.primary_phys_addr;
         pkt->Status = GCL_RS_WDDM_OK;
         return STATUS_SUCCESS;
 

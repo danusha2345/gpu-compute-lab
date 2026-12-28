@@ -53,24 +53,57 @@ pub const GL_VIEWPORT: GLenum = 0x0BA2;
 pub const GL_CONTEXT_CORE_PROFILE_BIT: u32 = 0x0000_0001;
 pub const GL_CONTEXT_COMPATIBILITY_PROFILE_BIT: u32 = 0x0000_0002;
 
-// Buffer targets
+// Buffer targets & usage/query enums
 pub const GL_ARRAY_BUFFER: GLenum = 0x8892;
 pub const GL_ELEMENT_ARRAY_BUFFER: GLenum = 0x8893;
 pub const GL_UNIFORM_BUFFER: GLenum = 0x8A11;
 pub const GL_SHADER_STORAGE_BUFFER: GLenum = 0x90D2;
 pub const GL_COPY_READ_BUFFER: GLenum = 0x8F36;
 pub const GL_COPY_WRITE_BUFFER: GLenum = 0x8F37;
+pub const GL_BUFFER_SIZE: GLenum = 0x8764;
+pub const GL_BUFFER_USAGE: GLenum = 0x8765;
+pub const GL_STREAM_DRAW: GLenum = 0x88E0;
+pub const GL_STATIC_DRAW: GLenum = 0x88E4;
+pub const GL_DYNAMIC_DRAW: GLenum = 0x88E8;
 
-// Texture targets & formats
+// Texture targets, formats & pixel types
 pub const GL_TEXTURE_2D: GLenum = 0x0DE1;
 pub const GL_TEXTURE_3D: GLenum = 0x806F;
 pub const GL_TEXTURE_2D_MULTISAMPLE: GLenum = 0x9100;
+pub const GL_DEPTH_COMPONENT: GLenum = 0x1902;
+pub const GL_RED: GLenum = 0x1903;
+pub const GL_RGB: GLenum = 0x1907;
+pub const GL_RGBA: GLenum = 0x1908;
+pub const GL_BGRA: GLenum = 0x80E1;
+pub const GL_RG: GLenum = 0x8227;
+pub const GL_DEPTH_STENCIL: GLenum = 0x84F9;
+pub const GL_R8: GLenum = 0x8229;
+pub const GL_RG8: GLenum = 0x822B;
+pub const GL_RGB8: GLenum = 0x8051;
 pub const GL_RGBA8: GLenum = 0x8058;
 pub const GL_SRGB8_ALPHA8: GLenum = 0x8C43;
+pub const GL_R32F: GLenum = 0x822E;
+pub const GL_RG32F: GLenum = 0x8230;
+pub const GL_RGB32F: GLenum = 0x8815;
 pub const GL_RGBA16F: GLenum = 0x881A;
 pub const GL_RGBA32F: GLenum = 0x8814;
 pub const GL_DEPTH24_STENCIL8: GLenum = 0x88F0;
 pub const GL_DEPTH_COMPONENT32F: GLenum = 0x8CAC;
+
+pub const GL_UNSIGNED_BYTE: GLenum = 0x1401;
+pub const GL_UNSIGNED_SHORT: GLenum = 0x1403;
+pub const GL_UNSIGNED_INT: GLenum = 0x1405;
+pub const GL_FLOAT: GLenum = 0x1406;
+pub const GL_HALF_FLOAT: GLenum = 0x140B;
+pub const GL_UNSIGNED_INT_24_8: GLenum = 0x84FA;
+
+// GL_EXT_memory_object_win32 handle types
+pub const GL_HANDLE_TYPE_OPAQUE_WIN32_EXT: GLenum = 0x9587;
+pub const GL_HANDLE_TYPE_OPAQUE_WIN32_KMT_EXT: GLenum = 0x9588;
+pub const GL_HANDLE_TYPE_D3D12_TILEPOOL_EXT: GLenum = 0x9589;
+pub const GL_HANDLE_TYPE_D3D12_RESOURCE_EXT: GLenum = 0x958A;
+pub const GL_HANDLE_TYPE_D3D11_IMAGE_EXT: GLenum = 0x958B;
+pub const GL_HANDLE_TYPE_D3D11_IMAGE_KMT_EXT: GLenum = 0x958C;
 
 // Framebuffer & renderbuffer
 pub const GL_FRAMEBUFFER: GLenum = 0x8D40;

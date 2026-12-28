@@ -29,6 +29,8 @@ EXPORTS
     glCreateBuffers
     glBindBuffer
     glBufferData
+    glBufferSubData
+    glGetBufferSubData
     glBufferStorage
     glNamedBufferStorage
     glDeleteBuffers
@@ -37,10 +39,17 @@ EXPORTS
     glCreateTextures
     glBindTexture
     glTexImage2D
+    glTexSubImage2D
     glTexStorage2D
     glTexStorage2DMultisample
     glDeleteTextures
     glIsTexture
+    glCreateMemoryObjectsEXT
+    glDeleteMemoryObjectsEXT
+    glIsMemoryObjectEXT
+    glImportMemoryWin32HandleEXT
+    glBufferStorageMemEXT
+    glTexStorageMem2DEXT
     glGenFramebuffers
     glBindFramebuffer
     glFramebufferTexture2D
@@ -80,3 +89,4 @@ EXPORTS
     glMemoryBarrier
     glFlush
     glFinish
+    gclGlGetCudaBackingStats

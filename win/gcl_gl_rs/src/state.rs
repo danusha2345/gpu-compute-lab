@@ -8,24 +8,31 @@ use crate::pixel_format::get_pixel_format;
 use crate::types::{
     GCL_GL_MAJOR_VERSION, GCL_GL_MAX_COLOR_ATTACHMENTS, GCL_GL_MAX_SAMPLES,
     GCL_GL_MAX_TEXTURE_SIZE, GCL_GL_MINOR_VERSION, GL_ARRAY_BUFFER, GL_ARRAY_BUFFER_BINDING,
-    GL_ATTACHED_SHADERS, GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT7, GL_COMPILE_STATUS,
+    GL_ATTACHED_SHADERS, GL_BGRA, GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT7, GL_COMPILE_STATUS,
     GL_COMPUTE_SHADER, GL_CONTEXT_COMPATIBILITY_PROFILE_BIT, GL_CONTEXT_CORE_PROFILE_BIT,
     GL_CONTEXT_FLAGS, GL_CONTEXT_PROFILE_MASK, GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
-    GL_CURRENT_PROGRAM, GL_DELETE_STATUS, GL_DEPTH_ATTACHMENT, GL_DEPTH_STENCIL_ATTACHMENT,
+    GL_CURRENT_PROGRAM, GL_DELETE_STATUS, GL_DEPTH24_STENCIL8, GL_DEPTH_ATTACHMENT,
+    GL_DEPTH_COMPONENT, GL_DEPTH_COMPONENT32F, GL_DEPTH_STENCIL, GL_DEPTH_STENCIL_ATTACHMENT,
     GL_DRAW_FRAMEBUFFER, GL_DRAW_FRAMEBUFFER_BINDING, GL_ELEMENT_ARRAY_BUFFER, GL_EXTENSIONS,
-    GL_FALSE, GL_FRAGMENT_SHADER, GL_FRAMEBUFFER, GL_FRAMEBUFFER_COMPLETE,
-    GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT, GL_GEOMETRY_SHADER, GL_INFO_LOG_LENGTH,
+    GL_FALSE, GL_FLOAT, GL_FRAGMENT_SHADER, GL_FRAMEBUFFER, GL_FRAMEBUFFER_COMPLETE,
+    GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT, GL_GEOMETRY_SHADER, GL_HALF_FLOAT,
+    GL_HANDLE_TYPE_D3D11_IMAGE_EXT, GL_HANDLE_TYPE_D3D11_IMAGE_KMT_EXT,
+    GL_HANDLE_TYPE_D3D12_RESOURCE_EXT, GL_HANDLE_TYPE_D3D12_TILEPOOL_EXT,
+    GL_HANDLE_TYPE_OPAQUE_WIN32_EXT, GL_HANDLE_TYPE_OPAQUE_WIN32_KMT_EXT, GL_INFO_LOG_LENGTH,
     GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_LINK_STATUS, GL_MAJOR_VERSION,
     GL_MAX_COLOR_ATTACHMENTS, GL_MAX_SAMPLES, GL_MAX_TEXTURE_SIZE, GL_MINOR_VERSION, GL_NO_ERROR,
-    GL_NUM_EXTENSIONS, GL_OUT_OF_MEMORY, GL_READ_FRAMEBUFFER, GL_READ_FRAMEBUFFER_BINDING,
-    GL_RENDERBUFFER, GL_RENDERBUFFER_BINDING, GL_RENDERER, GL_SHADER_STORAGE_BUFFER,
-    GL_SHADER_TYPE, GL_SHADING_LANGUAGE_VERSION, GL_STENCIL_ATTACHMENT, GL_TESS_CONTROL_SHADER,
-    GL_TESS_EVALUATION_SHADER, GL_TEXTURE_2D, GL_TEXTURE_2D_MULTISAMPLE, GL_TEXTURE_3D,
-    GL_TEXTURE_BINDING_2D, GL_TRUE, GL_UNIFORM_BUFFER, GL_VALIDATE_STATUS, GL_VENDOR, GL_VERSION,
-    GL_VERTEX_ARRAY_BINDING, GL_VERTEX_SHADER, GL_VIEWPORT, GLboolean, GLenum, GLint, GLsizei,
-    GLuint, ICD_VERSION_1, ICD_VERSION_2, WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB,
-    WGL_CONTEXT_CORE_PROFILE_BIT_ARB, WGL_CONTEXT_FLAGS_ARB, WGL_CONTEXT_LAYER_PLANE_ARB,
-    WGL_CONTEXT_MAJOR_VERSION_ARB, WGL_CONTEXT_MINOR_VERSION_ARB, WGL_CONTEXT_PROFILE_MASK_ARB,
+    GL_NUM_EXTENSIONS, GL_OUT_OF_MEMORY, GL_R8, GL_R32F, GL_READ_FRAMEBUFFER,
+    GL_READ_FRAMEBUFFER_BINDING, GL_RED, GL_RENDERBUFFER, GL_RENDERBUFFER_BINDING, GL_RENDERER,
+    GL_RG, GL_RG8, GL_RG32F, GL_RGB, GL_RGB8, GL_RGB32F, GL_RGBA, GL_RGBA8, GL_RGBA16F,
+    GL_RGBA32F, GL_SHADER_STORAGE_BUFFER, GL_SHADER_TYPE, GL_SHADING_LANGUAGE_VERSION,
+    GL_SRGB8_ALPHA8, GL_STENCIL_ATTACHMENT, GL_TESS_CONTROL_SHADER, GL_TESS_EVALUATION_SHADER,
+    GL_TEXTURE_2D, GL_TEXTURE_2D_MULTISAMPLE, GL_TEXTURE_3D, GL_TEXTURE_BINDING_2D, GL_TRUE,
+    GL_UNIFORM_BUFFER, GL_UNSIGNED_BYTE, GL_UNSIGNED_INT, GL_UNSIGNED_INT_24_8, GL_UNSIGNED_SHORT,
+    GL_VALIDATE_STATUS, GL_VENDOR, GL_VERSION, GL_VERTEX_ARRAY_BINDING, GL_VERTEX_SHADER,
+    GL_VIEWPORT, GLboolean, GLenum, GLint, GLsizei, GLuint, ICD_VERSION_1, ICD_VERSION_2,
+    WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
+    WGL_CONTEXT_FLAGS_ARB, WGL_CONTEXT_LAYER_PLANE_ARB, WGL_CONTEXT_MAJOR_VERSION_ARB,
+    WGL_CONTEXT_MINOR_VERSION_ARB, WGL_CONTEXT_PROFILE_MASK_ARB,
 };
 
 pub const GL_VENDOR_STR: &[u8] = b"GCL6 Open Source\0";
@@ -42,6 +49,7 @@ pub const MAX_FBOS: usize = 64;
 pub const MAX_RBOS: usize = 64;
 pub const MAX_SHADERS: usize = 128;
 pub const MAX_PROGRAMS: usize = 64;
+pub const MAX_MEMORY_OBJECTS: usize = 64;
 
 const CONTEXT_HANDLE_BASE: u64 = 0x474C_0001;
 
@@ -83,6 +91,8 @@ pub struct GlContext {
     pub bound_element_buffer: GLuint,
     pub bound_ubo: GLuint,
     pub bound_ssbo: GLuint,
+    pub bound_copy_read_buffer: GLuint,
+    pub bound_copy_write_buffer: GLuint,
     pub bound_tex_2d: GLuint,
     pub bound_tex_2d_ms: GLuint,
     pub bound_tex_3d: GLuint,
@@ -115,6 +125,8 @@ impl GlContext {
             bound_element_buffer: 0,
             bound_ubo: 0,
             bound_ssbo: 0,
+            bound_copy_read_buffer: 0,
+            bound_copy_write_buffer: 0,
             bound_tex_2d: 0,
             bound_tex_2d_ms: 0,
             bound_tex_3d: 0,
@@ -160,6 +172,12 @@ pub struct BufferObject {
     pub usage_or_flags: GLenum,
     pub immutable: bool,
     pub ever_bound: bool,
+    pub upload_count: u64,
+    pub readback_count: u64,
+    pub last_subdata_offset: usize,
+    pub last_subdata_size: usize,
+    pub backed_memory_obj: GLuint,
+    pub backed_memory_offset: u64,
 }
 
 impl BufferObject {
@@ -173,6 +191,12 @@ impl BufferObject {
             usage_or_flags: 0,
             immutable: false,
             ever_bound: false,
+            upload_count: 0,
+            readback_count: 0,
+            last_subdata_offset: 0,
+            last_subdata_size: 0,
+            backed_memory_obj: 0,
+            backed_memory_offset: 0,
         }
     }
 }
@@ -184,12 +208,19 @@ pub struct TextureObject {
     pub share_group: u32,
     pub target: GLenum,
     pub internal_format: GLenum,
+    pub format: GLenum,
+    pub pixel_type: GLenum,
     pub width: GLsizei,
     pub height: GLsizei,
     pub depth: GLsizei,
     pub levels: GLsizei,
     pub samples: GLsizei,
+    pub immutable: bool,
     pub ever_bound: bool,
+    pub upload_count: u64,
+    pub last_subimage_rect: [GLint; 4],
+    pub backed_memory_obj: GLuint,
+    pub backed_memory_offset: u64,
 }
 
 impl TextureObject {
@@ -200,12 +231,44 @@ impl TextureObject {
             share_group: 0,
             target: 0,
             internal_format: 0,
+            format: 0,
+            pixel_type: 0,
             width: 0,
             height: 0,
             depth: 1,
             levels: 1,
             samples: 1,
+            immutable: false,
             ever_bound: false,
+            upload_count: 0,
+            last_subimage_rect: [0; 4],
+            backed_memory_obj: 0,
+            backed_memory_offset: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct MemoryObject {
+    pub in_use: bool,
+    pub id: GLuint,
+    pub share_group: u32,
+    pub size: u64,
+    pub handle_type: GLenum,
+    pub win32_handle: u64,
+    pub imported: bool,
+}
+
+impl MemoryObject {
+    pub const fn empty() -> Self {
+        Self {
+            in_use: false,
+            id: 0,
+            share_group: 0,
+            size: 0,
+            handle_type: 0,
+            win32_handle: 0,
+            imported: false,
         }
     }
 }
@@ -340,6 +403,7 @@ pub struct GlState {
     rbos: [RboObject; MAX_RBOS],
     shaders: [ShaderObject; MAX_SHADERS],
     programs: [ProgramObject; MAX_PROGRAMS],
+    memory_objects: [MemoryObject; MAX_MEMORY_OBJECTS],
     current_ctx: u64,
     current_hdc: u64,
     next_ctx_seq: u64,
@@ -361,6 +425,7 @@ impl GlState {
             rbos: [RboObject::empty(); MAX_RBOS],
             shaders: [ShaderObject::empty(); MAX_SHADERS],
             programs: [ProgramObject::empty(); MAX_PROGRAMS],
+            memory_objects: [MemoryObject::empty(); MAX_MEMORY_OBJECTS],
             current_ctx: 0,
             current_hdc: 0,
             next_ctx_seq: 0,
@@ -696,6 +761,11 @@ impl GlState {
                 p.share_group = target_group;
             }
         }
+        for m in &mut self.memory_objects {
+            if m.in_use && m.share_group == old_group {
+                m.share_group = target_group;
+            }
+        }
         true
     }
 
@@ -916,6 +986,12 @@ impl GlState {
                 usage_or_flags: 0,
                 immutable: false,
                 ever_bound: dsa_create,
+                upload_count: 0,
+                readback_count: 0,
+                last_subdata_offset: 0,
+                last_subdata_size: 0,
+                backed_memory_obj: 0,
+                backed_memory_offset: 0,
             };
             *dst = id;
         }
@@ -938,7 +1014,8 @@ impl GlState {
             GL_ELEMENT_ARRAY_BUFFER => self.contexts[cidx].bound_element_buffer = buffer,
             GL_UNIFORM_BUFFER => self.contexts[cidx].bound_ubo = buffer,
             GL_SHADER_STORAGE_BUFFER => self.contexts[cidx].bound_ssbo = buffer,
-            GL_COPY_READ_BUFFER | GL_COPY_WRITE_BUFFER => {}
+            GL_COPY_READ_BUFFER => self.contexts[cidx].bound_copy_read_buffer = buffer,
+            GL_COPY_WRITE_BUFFER => self.contexts[cidx].bound_copy_write_buffer = buffer,
             _ => self.set_error(GL_INVALID_ENUM),
         }
     }
@@ -951,61 +1028,151 @@ impl GlState {
             GL_ELEMENT_ARRAY_BUFFER => Some(c.bound_element_buffer),
             GL_UNIFORM_BUFFER => Some(c.bound_ubo),
             GL_SHADER_STORAGE_BUFFER => Some(c.bound_ssbo),
+            GL_COPY_READ_BUFFER => Some(c.bound_copy_read_buffer),
+            GL_COPY_WRITE_BUFFER => Some(c.bound_copy_write_buffer),
             _ => None,
         }
     }
 
-    pub fn buffer_data(&mut self, target: GLenum, size: isize, usage: GLenum) {
+    pub fn buffer_info(&self, buffer: GLuint) -> Option<BufferObject> {
+        if buffer == 0 {
+            return None;
+        }
+        self.buffers.iter().find(|b| b.in_use && b.id == buffer).copied()
+    }
+
+    pub fn buffer_data(&mut self, target: GLenum, size: isize, usage: GLenum) -> Option<GLuint> {
         if size < 0 {
             self.set_error(GL_INVALID_VALUE);
-            return;
+            return None;
         }
         let Some(bid) = self.bound_buffer_for_target(target) else {
             self.set_error(GL_INVALID_ENUM);
-            return;
+            return None;
         };
         if bid == 0 {
             self.set_error(GL_INVALID_OPERATION);
-            return;
+            return None;
         }
         if let Some(b) = self.buffers.iter_mut().find(|b| b.in_use && b.id == bid) {
             if b.immutable {
                 self.set_error(GL_INVALID_OPERATION);
-                return;
+                return None;
             }
             b.size = size as usize;
             b.usage_or_flags = usage;
+            b.upload_count = b.upload_count.saturating_add(1);
+            b.last_subdata_offset = 0;
+            b.last_subdata_size = size as usize;
+            return Some(bid);
         }
+        None
     }
 
-    pub fn buffer_storage(&mut self, target: GLenum, size: isize, flags: GLenum) {
-        if size <= 0 {
+    pub fn buffer_sub_data(&mut self, target: GLenum, offset: isize, size: isize) -> Option<GLuint> {
+        if offset < 0 || size < 0 {
             self.set_error(GL_INVALID_VALUE);
-            return;
+            return None;
         }
         let Some(bid) = self.bound_buffer_for_target(target) else {
             self.set_error(GL_INVALID_ENUM);
-            return;
+            return None;
         };
-        self.named_buffer_storage(bid, size, flags);
+        if bid == 0 {
+            self.set_error(GL_INVALID_OPERATION);
+            return None;
+        }
+        let off = offset as usize;
+        let sz = size as usize;
+        let Some(end) = off.checked_add(sz) else {
+            self.set_error(GL_INVALID_VALUE);
+            return None;
+        };
+        let Some(b) = self.buffers.iter_mut().find(|b| b.in_use && b.id == bid) else {
+            self.set_error(GL_INVALID_OPERATION);
+            return None;
+        };
+        if end > b.size {
+            self.set_error(GL_INVALID_VALUE);
+            return None;
+        }
+        b.upload_count = b.upload_count.saturating_add(1);
+        b.last_subdata_offset = off;
+        b.last_subdata_size = sz;
+        Some(bid)
     }
 
-    pub fn named_buffer_storage(&mut self, buffer: GLuint, size: isize, flags: GLenum) {
+    pub fn get_buffer_sub_data(
+        &mut self,
+        target: GLenum,
+        offset: isize,
+        size: isize,
+    ) -> Option<GLuint> {
+        if offset < 0 || size < 0 {
+            self.set_error(GL_INVALID_VALUE);
+            return None;
+        }
+        let Some(bid) = self.bound_buffer_for_target(target) else {
+            self.set_error(GL_INVALID_ENUM);
+            return None;
+        };
+        if bid == 0 {
+            self.set_error(GL_INVALID_OPERATION);
+            return None;
+        }
+        let off = offset as usize;
+        let sz = size as usize;
+        let Some(end) = off.checked_add(sz) else {
+            self.set_error(GL_INVALID_VALUE);
+            return None;
+        };
+        let Some(b) = self.buffers.iter_mut().find(|b| b.in_use && b.id == bid) else {
+            self.set_error(GL_INVALID_OPERATION);
+            return None;
+        };
+        if end > b.size {
+            self.set_error(GL_INVALID_VALUE);
+            return None;
+        }
+        b.readback_count = b.readback_count.saturating_add(1);
+        Some(bid)
+    }
+
+    pub fn buffer_storage(&mut self, target: GLenum, size: isize, flags: GLenum) -> Option<GLuint> {
         if size <= 0 {
             self.set_error(GL_INVALID_VALUE);
-            return;
+            return None;
+        }
+        let Some(bid) = self.bound_buffer_for_target(target) else {
+            self.set_error(GL_INVALID_ENUM);
+            return None;
+        };
+        self.named_buffer_storage(bid, size, flags)
+    }
+
+    pub fn named_buffer_storage(
+        &mut self,
+        buffer: GLuint,
+        size: isize,
+        flags: GLenum,
+    ) -> Option<GLuint> {
+        if size <= 0 {
+            self.set_error(GL_INVALID_VALUE);
+            return None;
         }
         let Some(b) = self.buffers.iter_mut().find(|b| b.in_use && b.id == buffer) else {
             self.set_error(GL_INVALID_OPERATION);
-            return;
+            return None;
         };
         if b.immutable {
             self.set_error(GL_INVALID_OPERATION);
-            return;
+            return None;
         }
         b.size = size as usize;
         b.usage_or_flags = flags;
         b.immutable = true;
+        b.upload_count = b.upload_count.saturating_add(1);
+        Some(buffer)
     }
 
     pub fn delete_buffers(&mut self, buffers: &[GLuint]) {
@@ -1030,6 +1197,12 @@ impl GlState {
                 if c.bound_ssbo == id {
                     c.bound_ssbo = 0;
                 }
+                if c.bound_copy_read_buffer == id {
+                    c.bound_copy_read_buffer = 0;
+                }
+                if c.bound_copy_write_buffer == id {
+                    c.bound_copy_write_buffer = 0;
+                }
             }
         }
     }
@@ -1051,6 +1224,77 @@ impl GlState {
 
     // ---- Textures ----
 
+    fn is_valid_tex_internal_format(internal_format: GLenum) -> bool {
+        matches!(
+            internal_format,
+            GL_R8
+                | GL_RG8
+                | GL_RGB8
+                | GL_RGBA8
+                | GL_SRGB8_ALPHA8
+                | GL_R32F
+                | GL_RG32F
+                | GL_RGB32F
+                | GL_RGBA16F
+                | GL_RGBA32F
+                | GL_DEPTH24_STENCIL8
+                | GL_DEPTH_COMPONENT32F
+                | GL_RED
+                | GL_RG
+                | GL_RGB
+                | GL_RGBA
+                | GL_DEPTH_COMPONENT
+                | GL_DEPTH_STENCIL
+        )
+    }
+
+    fn is_valid_tex_pixel_format(format: GLenum) -> bool {
+        matches!(
+            format,
+            GL_RED
+                | GL_RG
+                | GL_RGB
+                | GL_RGBA
+                | GL_BGRA
+                | GL_DEPTH_COMPONENT
+                | GL_DEPTH_STENCIL
+        )
+    }
+
+    fn is_valid_tex_pixel_type(pixel_type: GLenum) -> bool {
+        matches!(
+            pixel_type,
+            GL_UNSIGNED_BYTE
+                | GL_UNSIGNED_SHORT
+                | GL_UNSIGNED_INT
+                | GL_FLOAT
+                | GL_HALF_FLOAT
+                | GL_UNSIGNED_INT_24_8
+        )
+    }
+
+    fn is_valid_win32_handle_type(handle_type: GLenum) -> bool {
+        matches!(
+            handle_type,
+            GL_HANDLE_TYPE_OPAQUE_WIN32_EXT
+                | GL_HANDLE_TYPE_OPAQUE_WIN32_KMT_EXT
+                | GL_HANDLE_TYPE_D3D12_TILEPOOL_EXT
+                | GL_HANDLE_TYPE_D3D12_RESOURCE_EXT
+                | GL_HANDLE_TYPE_D3D11_IMAGE_EXT
+                | GL_HANDLE_TYPE_D3D11_IMAGE_KMT_EXT
+        )
+    }
+
+    pub fn texture_info(&self, texture: GLuint) -> Option<TextureObject> {
+        if texture == 0 {
+            return None;
+        }
+        self.textures
+            .iter()
+            .find(|t| t.in_use && t.id == texture)
+            .copied()
+    }
+
     pub fn gen_textures(&mut self, out: &mut [GLuint], dsa_target: GLenum) {
         let sg = self.current_share_group();
         for dst in out.iter_mut() {
@@ -1066,12 +1310,19 @@ impl GlState {
                 share_group: sg,
                 target: dsa_target,
                 internal_format: 0,
+                format: 0,
+                pixel_type: 0,
                 width: 0,
                 height: 0,
                 depth: 1,
                 levels: 1,
                 samples: 1,
+                immutable: false,
                 ever_bound: dsa_target != 0,
+                upload_count: 0,
+                last_subimage_rect: [0; 4],
+                backed_memory_obj: 0,
+                backed_memory_offset: 0,
             };
             *dst = id;
         }
@@ -1097,6 +1348,125 @@ impl GlState {
         }
     }
 
+    pub fn tex_image_2d(
+        &mut self,
+        target: GLenum,
+        level: GLint,
+        internal_format: GLenum,
+        width: GLsizei,
+        height: GLsizei,
+        border: GLint,
+        format: GLenum,
+        pixel_type: GLenum,
+    ) -> bool {
+        if target != GL_TEXTURE_2D {
+            self.set_error(GL_INVALID_ENUM);
+            return false;
+        }
+        if !Self::is_valid_tex_pixel_format(format) || !Self::is_valid_tex_pixel_type(pixel_type) {
+            self.set_error(GL_INVALID_ENUM);
+            return false;
+        }
+        if border != 0
+            || level < 0
+            || width < 0
+            || height < 0
+            || width > GCL_GL_MAX_TEXTURE_SIZE
+            || height > GCL_GL_MAX_TEXTURE_SIZE
+            || !Self::is_valid_tex_internal_format(internal_format)
+        {
+            self.set_error(GL_INVALID_VALUE);
+            return false;
+        }
+        let Some(cidx) = self.current_ctx_idx() else {
+            return false;
+        };
+        let tid = self.contexts[cidx].bound_tex_2d;
+        if tid == 0 {
+            self.set_error(GL_INVALID_OPERATION);
+            return false;
+        }
+        let Some(t) = self.textures.iter_mut().find(|t| t.in_use && t.id == tid) else {
+            self.set_error(GL_INVALID_OPERATION);
+            return false;
+        };
+        if t.immutable {
+            self.set_error(GL_INVALID_OPERATION);
+            return false;
+        }
+        t.internal_format = internal_format;
+        t.format = format;
+        t.pixel_type = pixel_type;
+        if level == 0 {
+            t.width = width;
+            t.height = height;
+        }
+        let req_levels = level.saturating_add(1);
+        if req_levels > t.levels {
+            t.levels = req_levels;
+        }
+        t.samples = 1;
+        t.upload_count = t.upload_count.saturating_add(1);
+        t.last_subimage_rect = [0, 0, width, height];
+        true
+    }
+
+    pub fn tex_sub_image_2d(
+        &mut self,
+        target: GLenum,
+        level: GLint,
+        xoffset: GLint,
+        yoffset: GLint,
+        width: GLsizei,
+        height: GLsizei,
+        format: GLenum,
+        pixel_type: GLenum,
+    ) -> bool {
+        if target != GL_TEXTURE_2D {
+            self.set_error(GL_INVALID_ENUM);
+            return false;
+        }
+        if !Self::is_valid_tex_pixel_format(format) || !Self::is_valid_tex_pixel_type(pixel_type) {
+            self.set_error(GL_INVALID_ENUM);
+            return false;
+        }
+        if level < 0 || xoffset < 0 || yoffset < 0 || width < 0 || height < 0 {
+            self.set_error(GL_INVALID_VALUE);
+            return false;
+        }
+        let Some(cidx) = self.current_ctx_idx() else {
+            return false;
+        };
+        let tid = self.contexts[cidx].bound_tex_2d;
+        if tid == 0 {
+            self.set_error(GL_INVALID_OPERATION);
+            return false;
+        }
+        let Some(t) = self.textures.iter_mut().find(|t| t.in_use && t.id == tid) else {
+            self.set_error(GL_INVALID_OPERATION);
+            return false;
+        };
+        if t.width <= 0 || t.height <= 0 {
+            self.set_error(GL_INVALID_OPERATION);
+            return false;
+        }
+        if level >= t.levels {
+            self.set_error(GL_INVALID_VALUE);
+            return false;
+        }
+        let mip_w = (t.width >> (level as u32).min(30)).max(1) as i64;
+        let mip_h = (t.height >> (level as u32).min(30)).max(1) as i64;
+        if (xoffset as i64) + (width as i64) > mip_w || (yoffset as i64) + (height as i64) > mip_h {
+            self.set_error(GL_INVALID_VALUE);
+            return false;
+        }
+        t.format = format;
+        t.pixel_type = pixel_type;
+        t.upload_count = t.upload_count.saturating_add(1);
+        t.last_subimage_rect = [xoffset, yoffset, width, height];
+        true
+    }
+
     pub fn tex_storage_2d(
         &mut self,
         target: GLenum,
@@ -1106,6 +1476,10 @@ impl GlState {
         height: GLsizei,
         samples: GLsizei,
     ) {
+        if !Self::is_valid_tex_internal_format(internal_format) {
+            self.set_error(GL_INVALID_ENUM);
+            return;
+        }
         if width <= 0
             || height <= 0
             || width > GCL_GL_MAX_TEXTURE_SIZE
@@ -1133,12 +1507,238 @@ impl GlState {
             return;
         }
         if let Some(t) = self.textures.iter_mut().find(|t| t.in_use && t.id == tid) {
+            if t.immutable {
+                self.set_error(GL_INVALID_OPERATION);
+                return;
+            }
             t.internal_format = internal_format;
             t.width = width;
             t.height = height;
             t.levels = levels;
             t.samples = samples;
+            t.immutable = true;
         }
+    }
+
+    // ---- GL_EXT_memory_object / GL_EXT_memory_object_win32 ----
+
+    pub fn create_memory_objects_ext(&mut self, out: &mut [GLuint]) {
+        let sg = self.current_share_group();
+        for dst in out.iter_mut() {
+            let Some(slot) = self.memory_objects.iter().position(|m| !m.in_use) else {
+                self.set_error(GL_OUT_OF_MEMORY);
+                *dst = 0;
+                return;
+            };
+            let id = self.alloc_obj_id();
+            self.memory_objects[slot] = MemoryObject {
+                in_use: true,
+                id,
+                share_group: sg,
+                size: 0,
+                handle_type: 0,
+                win32_handle: 0,
+                imported: false,
+            };
+            *dst = id;
+        }
+    }
+
+    pub fn delete_memory_objects_ext(&mut self, memories: &[GLuint]) {
+        for &id in memories {
+            if id == 0 {
+                continue;
+            }
+            if let Some(m) = self.memory_objects.iter_mut().find(|m| m.in_use && m.id == id) {
+                *m = MemoryObject::empty();
+            }
+        }
+    }
+
+    pub fn is_memory_object_ext(&self, memory: GLuint) -> GLboolean {
+        if memory != 0
+            && self
+                .memory_objects
+                .iter()
+                .any(|m| m.in_use && m.id == memory)
+        {
+            GL_TRUE
+        } else {
+            GL_FALSE
+        }
+    }
+
+    pub fn memory_object_info(&self, memory: GLuint) -> Option<MemoryObject> {
+        if memory == 0 {
+            return None;
+        }
+        self.memory_objects
+            .iter()
+            .find(|m| m.in_use && m.id == memory)
+            .copied()
+    }
+
+    pub fn import_memory_win32_handle_ext(
+        &mut self,
+        memory: GLuint,
+        size: u64,
+        handle_type: GLenum,
+        handle: u64,
+    ) -> bool {
+        if !Self::is_valid_win32_handle_type(handle_type) {
+            self.set_error(GL_INVALID_ENUM);
+            return false;
+        }
+        if size == 0 || handle == 0 {
+            self.set_error(GL_INVALID_VALUE);
+            return false;
+        }
+        let Some(m) = self
+            .memory_objects
+            .iter_mut()
+            .find(|m| m.in_use && m.id == memory)
+        else {
+            self.set_error(GL_INVALID_VALUE);
+            return false;
+        };
+        if m.imported {
+            self.set_error(GL_INVALID_OPERATION);
+            return false;
+        }
+        m.size = size;
+        m.handle_type = handle_type;
+        m.win32_handle = handle;
+        m.imported = true;
+        true
+    }
+
+    pub fn buffer_storage_mem_ext(
+        &mut self,
+        target: GLenum,
+        size: isize,
+        memory: GLuint,
+        offset: u64,
+    ) -> Option<GLuint> {
+        if size <= 0 {
+            self.set_error(GL_INVALID_VALUE);
+            return None;
+        }
+        let Some(m) = self
+            .memory_objects
+            .iter()
+            .find(|m| m.in_use && m.id == memory)
+            .copied()
+        else {
+            self.set_error(GL_INVALID_VALUE);
+            return None;
+        };
+        if !m.imported {
+            self.set_error(GL_INVALID_OPERATION);
+            return None;
+        }
+        let Some(end) = offset.checked_add(size as u64) else {
+            self.set_error(GL_INVALID_VALUE);
+            return None;
+        };
+        if end > m.size {
+            self.set_error(GL_INVALID_VALUE);
+            return None;
+        }
+        let Some(bid) = self.bound_buffer_for_target(target) else {
+            self.set_error(GL_INVALID_ENUM);
+            return None;
+        };
+        if bid == 0 {
+            self.set_error(GL_INVALID_OPERATION);
+            return None;
+        }
+        let Some(b) = self.buffers.iter_mut().find(|b| b.in_use && b.id == bid) else {
+            self.set_error(GL_INVALID_OPERATION);
+            return None;
+        };
+        if b.immutable {
+            self.set_error(GL_INVALID_OPERATION);
+            return None;
+        }
+        b.size = size as usize;
+        b.immutable = true;
+        b.backed_memory_obj = memory;
+        b.backed_memory_offset = offset;
+        Some(bid)
+    }
+
+    pub fn tex_storage_mem_2d_ext(
+        &mut self,
+        target: GLenum,
+        levels: GLsizei,
+        internal_format: GLenum,
+        width: GLsizei,
+        height: GLsizei,
+        memory: GLuint,
+        offset: u64,
+    ) -> bool {
+        if !Self::is_valid_tex_internal_format(internal_format) {
+            self.set_error(GL_INVALID_ENUM);
+            return false;
+        }
+        if levels <= 0
+            || width <= 0
+            || height <= 0
+            || width > GCL_GL_MAX_TEXTURE_SIZE
+            || height > GCL_GL_MAX_TEXTURE_SIZE
+        {
+            self.set_error(GL_INVALID_VALUE);
+            return false;
+        }
+        let Some(m) = self
+            .memory_objects
+            .iter()
+            .find(|m| m.in_use && m.id == memory)
+            .copied()
+        else {
+            self.set_error(GL_INVALID_VALUE);
+            return false;
+        };
+        if !m.imported {
+            self.set_error(GL_INVALID_OPERATION);
+            return false;
+        }
+        if offset >= m.size {
+            self.set_error(GL_INVALID_VALUE);
+            return false;
+        }
+        let Some(cidx) = self.current_ctx_idx() else {
+            return false;
+        };
+        let tid = match target {
+            GL_TEXTURE_2D => self.contexts[cidx].bound_tex_2d,
+            GL_TEXTURE_2D_MULTISAMPLE => self.contexts[cidx].bound_tex_2d_ms,
+            _ => {
+                self.set_error(GL_INVALID_ENUM);
+                return false;
+            }
+        };
+        if tid == 0 {
+            self.set_error(GL_INVALID_OPERATION);
+            return false;
+        }
+        let Some(t) = self.textures.iter_mut().find(|t| t.in_use && t.id == tid) else {
+            self.set_error(GL_INVALID_OPERATION);
+            return false;
+        };
+        if t.immutable {
+            self.set_error(GL_INVALID_OPERATION);
+            return false;
+        }
+        t.internal_format = internal_format;
+        t.width = width;
+        t.height = height;
+        t.levels = levels;
+        t.samples = 1;
+        t.immutable = true;
+        t.backed_memory_obj = memory;
+        t.backed_memory_offset = offset;
+        true
     }
 
     pub fn delete_textures(&mut self, textures: &[GLuint]) {

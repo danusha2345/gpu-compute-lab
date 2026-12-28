@@ -4,6 +4,7 @@ pub mod device_db;
 pub mod dispatch;
 pub mod ffi;
 pub mod spirv;
+pub mod spirv_to_ptx;
 pub mod state;
 pub mod types;
 pub mod wsi;
@@ -1496,5 +1497,347 @@ mod tests {
         assert_eq!(insp.local_size, [64, 1, 1]);
         assert_eq!(insp.binding_count, 1);
         assert_eq!(&insp.entry_name[..5], b"cs_0\0");
+    }
+
+    /// Real SPIR-V 1.3 compute shader: `c[i] = a[i] + b[i]` for f32 StorageBuffers
+    /// at set=0, bindings 0, 1, 2 with LocalSize(64, 1, 1).
+    fn sample_vec_add_f32_spirv() -> Vec<u32> {
+        let mut w = Vec::new();
+        // Header: magic, SPIR-V 1.3, generator, bound=32, schema=0
+        w.extend_from_slice(&[SPIRV_MAGIC, 0x0001_0300, 0x000D_0001, 32, 0]);
+        // OpCapability Shader
+        w.extend_from_slice(&[(2 << 16) | 17, 1]);
+        // OpMemoryModel Logical GLSL450
+        w.extend_from_slice(&[(3 << 16) | 14, 0, 1]);
+        // OpEntryPoint GLCompute %1 "vec_add" %14
+        w.extend_from_slice(&[
+            (6 << 16) | 15,
+            5,
+            1,
+            u32::from_le_bytes(*b"vec_"),
+            u32::from_le_bytes(*b"add\0"),
+            14,
+        ]);
+        // OpExecutionMode %1 LocalSize 64 1 1
+        w.extend_from_slice(&[(6 << 16) | 16, 1, 17, 64, 1, 1]);
+        // Decorations
+        w.extend_from_slice(&[(4 << 16) | 71, 5, 6, 4]); // %5 ArrayStride 4
+        w.extend_from_slice(&[(3 << 16) | 71, 6, 2]); // %6 Block
+        w.extend_from_slice(&[(5 << 16) | 72, 6, 0, 35, 0]); // MemberDecorate %6 0 Offset 0
+        w.extend_from_slice(&[(4 << 16) | 71, 8, 34, 0]); // %8 DescriptorSet 0
+        w.extend_from_slice(&[(4 << 16) | 71, 8, 33, 0]); // %8 Binding 0
+        w.extend_from_slice(&[(4 << 16) | 71, 9, 34, 0]); // %9 DescriptorSet 0
+        w.extend_from_slice(&[(4 << 16) | 71, 9, 33, 1]); // %9 Binding 1
+        w.extend_from_slice(&[(4 << 16) | 71, 10, 34, 0]); // %10 DescriptorSet 0
+        w.extend_from_slice(&[(4 << 16) | 71, 10, 33, 2]); // %10 Binding 2
+        w.extend_from_slice(&[(4 << 16) | 71, 14, 11, 28]); // %14 BuiltIn GlobalInvocationId
+        // Types & constants
+        w.extend_from_slice(&[(2 << 16) | 19, 2]); // %2 = OpTypeVoid
+        w.extend_from_slice(&[(3 << 16) | 33, 3, 2]); // %3 = OpTypeFunction %2
+        w.extend_from_slice(&[(3 << 16) | 22, 4, 32]); // %4 = OpTypeFloat 32
+        w.extend_from_slice(&[(3 << 16) | 29, 5, 4]); // %5 = OpTypeRuntimeArray %4
+        w.extend_from_slice(&[(3 << 16) | 30, 6, 5]); // %6 = OpTypeStruct %5
+        w.extend_from_slice(&[(4 << 16) | 32, 7, 12, 6]); // %7 = OpTypePointer StorageBuffer %6
+        w.extend_from_slice(&[(4 << 16) | 59, 7, 8, 12]); // %8 = OpVariable StorageBuffer (A)
+        w.extend_from_slice(&[(4 << 16) | 59, 7, 9, 12]); // %9 = OpVariable StorageBuffer (B)
+        w.extend_from_slice(&[(4 << 16) | 59, 7, 10, 12]); // %10 = OpVariable StorageBuffer (C)
+        w.extend_from_slice(&[(4 << 16) | 21, 11, 32, 0]); // %11 = OpTypeInt 32 0 (u32)
+        w.extend_from_slice(&[(4 << 16) | 23, 12, 11, 3]); // %12 = OpTypeVector %11 3
+        w.extend_from_slice(&[(4 << 16) | 32, 13, 1, 12]); // %13 = OpTypePointer Input %12
+        w.extend_from_slice(&[(4 << 16) | 59, 13, 14, 1]); // %14 = OpVariable Input (GID)
+        w.extend_from_slice(&[(4 << 16) | 43, 11, 15, 0]); // %15 = OpConstant %11 0
+        w.extend_from_slice(&[(4 << 16) | 32, 16, 1, 11]); // %16 = OpTypePointer Input %11
+        w.extend_from_slice(&[(4 << 16) | 32, 17, 12, 4]); // %17 = OpTypePointer StorageBuffer %4
+        // Function %1
+        w.extend_from_slice(&[(5 << 16) | 54, 2, 1, 0, 3]); // OpFunction %2 %1 None %3
+        w.extend_from_slice(&[(2 << 16) | 248, 18]); // %18 = OpLabel
+        w.extend_from_slice(&[(5 << 16) | 65, 16, 19, 14, 15]); // %19 = OpAccessChain %16 %14 %15
+        w.extend_from_slice(&[(4 << 16) | 61, 11, 20, 19]); // %20 = OpLoad %11 %19 (gid.x)
+        w.extend_from_slice(&[(6 << 16) | 65, 17, 21, 8, 15, 20]); // %21 = &a[i]
+        w.extend_from_slice(&[(4 << 16) | 61, 4, 22, 21]); // %22 = a[i]
+        w.extend_from_slice(&[(6 << 16) | 65, 17, 23, 9, 15, 20]); // %23 = &b[i]
+        w.extend_from_slice(&[(4 << 16) | 61, 4, 24, 23]); // %24 = b[i]
+        w.extend_from_slice(&[(5 << 16) | 129, 4, 25, 22, 24]); // %25 = OpFAdd a[i] b[i]
+        w.extend_from_slice(&[(6 << 16) | 65, 17, 26, 10, 15, 20]); // %26 = &c[i]
+        w.extend_from_slice(&[(3 << 16) | 62, 26, 25]); // OpStore c[i] = %25
+        w.extend_from_slice(&[(1 << 16) | 253]); // OpReturn
+        w.extend_from_slice(&[(1 << 16) | 56]); // OpFunctionEnd
+        w
+    }
+
+    #[test]
+    fn test_28_spirv_to_ptx_vec_add_f32() {
+        use crate::spirv_to_ptx::translate_spirv_to_ptx;
+
+        let spv = sample_vec_add_f32_spirv();
+        let mut ptx_buf = [0u8; 4096];
+        let (len, meta) = translate_spirv_to_ptx(&spv, &mut ptx_buf).expect("translate vec_add");
+        assert!(len > 0);
+        assert_eq!(ptx_buf[len], 0);
+        assert_eq!(meta.local_size, [64, 1, 1]);
+        assert_eq!(meta.binding_count, 3);
+        assert_eq!(meta.bindings[0].descriptor_set, 0);
+        assert_eq!(meta.bindings[0].binding, 0);
+        assert_eq!(meta.bindings[1].binding, 1);
+        assert_eq!(meta.bindings[2].binding, 2);
+        assert_eq!(&meta.entry_name[..8], b"vec_add\0");
+
+        let ptx = core::str::from_utf8(&ptx_buf[..len]).expect("valid utf8 PTX");
+        assert!(ptx.contains(".version 7.8"));
+        assert!(ptx.contains(".target sm_75"));
+        assert!(ptx.contains(".address_size 64"));
+        assert!(ptx.contains(".visible .entry vec_add("));
+        assert!(ptx.contains(".param .u64 p_buf_0"));
+        assert!(ptx.contains(".param .u64 p_buf_1"));
+        assert!(ptx.contains(".param .u64 p_buf_2"));
+        assert!(ptx.contains(".param .u32 p_count"));
+        assert!(ptx.contains("mad.lo.u32 %r3, %r0, %r1, %r2;"));
+        assert!(ptx.contains("setp.ge.u32 %p1, %r3, %r4;"));
+        assert!(ptx.contains("@%p1 bra L_exit;"));
+        assert!(ptx.contains("ld.global.f32"));
+        assert!(ptx.contains("add.f32"));
+        assert!(ptx.contains("st.global.f32"));
+        assert!(ptx.contains("L_exit:\n    ret;"));
+    }
+
+    #[test]
+    fn test_29_spirv_to_ptx_u32_arith_and_composite_extract() {
+        use crate::spirv_to_ptx::translate_spirv_to_ptx;
+
+        // c[i] = (a[i] + b[i]) - 1u using OpLoad(v3u32) + OpCompositeExtract(0)
+        let mut w = Vec::new();
+        w.extend_from_slice(&[SPIRV_MAGIC, 0x0001_0300, 0, 32, 0]);
+        w.extend_from_slice(&[(2 << 16) | 17, 1]);
+        w.extend_from_slice(&[(3 << 16) | 14, 0, 1]);
+        w.extend_from_slice(&[
+            (6 << 16) | 15,
+            5,
+            1,
+            u32::from_le_bytes(*b"iadd"),
+            0,
+            14,
+        ]);
+        w.extend_from_slice(&[(6 << 16) | 16, 1, 17, 32, 1, 1]);
+        w.extend_from_slice(&[(4 << 16) | 71, 8, 34, 0]);
+        w.extend_from_slice(&[(4 << 16) | 71, 8, 33, 0]);
+        w.extend_from_slice(&[(4 << 16) | 71, 9, 34, 0]);
+        w.extend_from_slice(&[(4 << 16) | 71, 9, 33, 1]);
+        w.extend_from_slice(&[(4 << 16) | 71, 10, 34, 0]);
+        w.extend_from_slice(&[(4 << 16) | 71, 10, 33, 2]);
+        w.extend_from_slice(&[(4 << 16) | 71, 14, 11, 28]);
+        w.extend_from_slice(&[(2 << 16) | 19, 2]);
+        w.extend_from_slice(&[(3 << 16) | 33, 3, 2]);
+        w.extend_from_slice(&[(4 << 16) | 21, 4, 32, 0]); // %4 = u32
+        w.extend_from_slice(&[(3 << 16) | 29, 5, 4]);
+        w.extend_from_slice(&[(3 << 16) | 30, 6, 5]);
+        w.extend_from_slice(&[(4 << 16) | 32, 7, 12, 6]);
+        w.extend_from_slice(&[(4 << 16) | 59, 7, 8, 12]);
+        w.extend_from_slice(&[(4 << 16) | 59, 7, 9, 12]);
+        w.extend_from_slice(&[(4 << 16) | 59, 7, 10, 12]);
+        w.extend_from_slice(&[(4 << 16) | 23, 12, 4, 3]);
+        w.extend_from_slice(&[(4 << 16) | 32, 13, 1, 12]);
+        w.extend_from_slice(&[(4 << 16) | 59, 13, 14, 1]);
+        w.extend_from_slice(&[(4 << 16) | 43, 4, 15, 0]); // 0u
+        w.extend_from_slice(&[(4 << 16) | 43, 4, 16, 1]); // 1u
+        w.extend_from_slice(&[(4 << 16) | 32, 17, 12, 4]);
+        w.extend_from_slice(&[(5 << 16) | 54, 2, 1, 0, 3]);
+        w.extend_from_slice(&[(2 << 16) | 248, 18]);
+        w.extend_from_slice(&[(4 << 16) | 61, 12, 19, 14]); // OpLoad v3u32
+        w.extend_from_slice(&[(5 << 16) | 81, 4, 20, 19, 0]); // OpCompositeExtract 0
+        w.extend_from_slice(&[(6 << 16) | 65, 17, 21, 8, 15, 20]);
+        w.extend_from_slice(&[(4 << 16) | 61, 4, 22, 21]);
+        w.extend_from_slice(&[(6 << 16) | 65, 17, 23, 9, 15, 20]);
+        w.extend_from_slice(&[(4 << 16) | 61, 4, 24, 23]);
+        w.extend_from_slice(&[(5 << 16) | 128, 4, 25, 22, 24]); // OpIAdd
+        w.extend_from_slice(&[(5 << 16) | 130, 4, 26, 25, 16]); // OpISub %25 1u
+        w.extend_from_slice(&[(6 << 16) | 65, 17, 27, 10, 15, 20]);
+        w.extend_from_slice(&[(3 << 16) | 62, 27, 26]);
+        w.extend_from_slice(&[(1 << 16) | 253]);
+        w.extend_from_slice(&[(1 << 16) | 56]);
+
+        let mut ptx_buf = [0u8; 4096];
+        let (len, meta) = translate_spirv_to_ptx(&w, &mut ptx_buf).expect("translate u32");
+        assert_eq!(meta.local_size, [32, 1, 1]);
+        let ptx = core::str::from_utf8(&ptx_buf[..len]).unwrap();
+        assert!(ptx.contains("ld.global.u32"));
+        assert!(ptx.contains("add.u32"));
+        assert!(ptx.contains("sub.u32"));
+        assert!(ptx.contains("st.global.u32"));
+    }
+
+    #[test]
+    fn test_30_spirv_to_ptx_malformed_and_error_cases() {
+        use crate::spirv_to_ptx::{PtxTranslateError, translate_spirv_to_ptx};
+
+        let mut out = [0u8; 2048];
+        // Bad magic
+        let bad = [0xDEADBEEFu32, 0x0001_0300, 0, 4, 0];
+        assert!(matches!(
+            translate_spirv_to_ptx(&bad, &mut out),
+            Err(PtxTranslateError::InvalidSpirv(SpirvError::BadMagic(_)))
+        ));
+
+        // Non-compute (Vertex = 0)
+        let vertex_spv = [
+            SPIRV_MAGIC,
+            0x0001_0300,
+            0,
+            4,
+            0,
+            (5 << 16) | 15,
+            0, // Vertex
+            1,
+            u32::from_le_bytes(*b"main"),
+            0,
+        ];
+        assert_eq!(
+            translate_spirv_to_ptx(&vertex_spv, &mut out),
+            Err(PtxTranslateError::NotComputeShader)
+        );
+
+        // Header-only GLCompute without OpFunction body
+        let stub = sample_valid_spirv_1_3();
+        assert_eq!(
+            translate_spirv_to_ptx(&stub, &mut out),
+            Err(PtxTranslateError::MissingEntryFunction)
+        );
+    }
+
+    #[test]
+    fn test_31_spirv_to_ptx_ffi_export_and_small_buffer() {
+        use crate::ffi::gcl_vk_translate_spirv_to_ptx;
+        use crate::spirv_to_ptx::GclPtxMeta;
+        use crate::types::VK_ERROR_OUT_OF_HOST_MEMORY;
+
+        let spv = sample_vec_add_f32_spirv();
+        let mut tiny = [0u8; 16];
+        let mut out_len = 0usize;
+        let mut meta = GclPtxMeta::empty();
+        let rc_small = unsafe {
+            gcl_vk_translate_spirv_to_ptx(
+                spv.as_ptr(),
+                spv.len(),
+                tiny.as_mut_ptr(),
+                tiny.len(),
+                &mut out_len,
+                &mut meta,
+            )
+        };
+        assert_eq!(rc_small, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+        let mut ptx = [0u8; 4096];
+        let rc_ok = unsafe {
+            gcl_vk_translate_spirv_to_ptx(
+                spv.as_ptr(),
+                spv.len(),
+                ptx.as_mut_ptr(),
+                ptx.len(),
+                &mut out_len,
+                &mut meta,
+            )
+        };
+        assert_eq!(rc_ok, VK_SUCCESS);
+        assert!(out_len > 100);
+        assert_eq!(meta.binding_count, 3);
+    }
+
+    #[test]
+    fn test_32_descriptor_set_lifecycle_and_binding_table() {
+        use crate::state::DescriptorBindingDesc;
+
+        let mut st = Box::new(VkState::new());
+        let mut inst: *mut c_void = ptr::null_mut();
+        assert_eq!(st.create_instance(&mut inst), VK_SUCCESS);
+        let mut count = 1u32;
+        let mut phys: *mut c_void = ptr::null_mut();
+        let _ = st.enumerate_physical_devices(inst, &mut count, &mut phys);
+        let mut dev: *mut c_void = ptr::null_mut();
+        assert_eq!(st.create_device(phys, &mut dev), VK_SUCCESS);
+
+        let mut buf_a = 0u64;
+        let mut buf_b = 0u64;
+        let mut buf_c = 0u64;
+        assert_eq!(st.create_buffer(dev, 1024, 0x80, &mut buf_a), VK_SUCCESS);
+        assert_eq!(st.create_buffer(dev, 1024, 0x80, &mut buf_b), VK_SUCCESS);
+        assert_eq!(st.create_buffer(dev, 1024, 0x80, &mut buf_c), VK_SUCCESS);
+
+        let bindings = [
+            DescriptorBindingDesc { binding: 0, descriptor_type: 7, descriptor_count: 1, stage_flags: 0x20 },
+            DescriptorBindingDesc { binding: 1, descriptor_type: 7, descriptor_count: 1, stage_flags: 0x20 },
+            DescriptorBindingDesc { binding: 2, descriptor_type: 7, descriptor_count: 1, stage_flags: 0x20 },
+        ];
+        let mut dsl = 0u64;
+        assert_eq!(
+            st.create_descriptor_set_layout(dev, 3, bindings.as_ptr(), &mut dsl),
+            VK_SUCCESS
+        );
+        let mut dpool = 0u64;
+        assert_eq!(st.create_descriptor_pool(dev, 4, &mut dpool), VK_SUCCESS);
+        let mut dset = 0u64;
+        assert_eq!(
+            st.allocate_descriptor_sets(dev, dpool, 1, &dsl, &mut dset),
+            VK_SUCCESS
+        );
+
+        assert_eq!(st.update_descriptor_set_buffer(dev, dset, 0, buf_a, 0, 1024), VK_SUCCESS);
+        assert_eq!(st.update_descriptor_set_buffer(dev, dset, 1, buf_b, 0, 1024), VK_SUCCESS);
+        assert_eq!(st.update_descriptor_set_buffer(dev, dset, 2, buf_c, 0, 1024), VK_SUCCESS);
+
+        let mut got_buf = 0u64;
+        let mut got_off = 99u64;
+        let mut got_rng = 0u64;
+        assert_eq!(
+            st.get_descriptor_set_buffer(dev, dset, 1, &mut got_buf, &mut got_off, &mut got_rng),
+            VK_SUCCESS
+        );
+        assert_eq!(got_buf, buf_b);
+        assert_eq!(got_off, 0);
+        assert_eq!(got_rng, 1024);
+
+        let mut cpool = 0u64;
+        assert_eq!(st.create_command_pool(dev, 0, &mut cpool), VK_SUCCESS);
+        let mut cmd: *mut c_void = ptr::null_mut();
+        assert_eq!(st.allocate_command_buffers(dev, cpool, 1, &mut cmd), VK_SUCCESS);
+        assert_eq!(st.begin_command_buffer(cmd), VK_SUCCESS);
+        assert_eq!(
+            st.cmd_bind_descriptor_sets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, 0, 0, 1, &dset),
+            VK_SUCCESS
+        );
+        assert_eq!(st.end_command_buffer(cmd), VK_SUCCESS);
+
+        st.destroy_descriptor_pool(dev, dpool);
+        st.destroy_descriptor_set_layout(dev, dsl);
+    }
+
+    #[test]
+    fn test_33_descriptor_set_dispatch_proc_lookup() {
+        assert_eq!(
+            lookup_device_proc(b"vkCreateDescriptorSetLayout"),
+            Some(VkProcId::CreateDescriptorSetLayout)
+        );
+        assert_eq!(
+            lookup_device_proc(b"vkDestroyDescriptorSetLayout"),
+            Some(VkProcId::DestroyDescriptorSetLayout)
+        );
+        assert_eq!(
+            lookup_device_proc(b"vkCreateDescriptorPool"),
+            Some(VkProcId::CreateDescriptorPool)
+        );
+        assert_eq!(
+            lookup_device_proc(b"vkDestroyDescriptorPool"),
+            Some(VkProcId::DestroyDescriptorPool)
+        );
+        assert_eq!(
+            lookup_device_proc(b"vkAllocateDescriptorSets"),
+            Some(VkProcId::AllocateDescriptorSets)
+        );
+        assert_eq!(
+            lookup_device_proc(b"vkUpdateDescriptorSets"),
+            Some(VkProcId::UpdateDescriptorSets)
+        );
+        assert_eq!(
+            lookup_device_proc(b"vkCmdBindDescriptorSets"),
+            Some(VkProcId::CmdBindDescriptorSets)
+        );
     }
 }

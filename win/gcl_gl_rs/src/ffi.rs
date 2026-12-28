@@ -281,18 +281,32 @@ pub extern "C" fn gcl_gl_bind_buffer(target: GLenum, buffer: GLuint) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn gcl_gl_buffer_data(target: GLenum, size: isize, usage: GLenum) {
-    GLOBAL_GL.with_lock(|st| st.buffer_data(target, size, usage));
+pub extern "C" fn gcl_gl_buffer_data(target: GLenum, size: isize, usage: GLenum) -> GLuint {
+    GLOBAL_GL.with_lock(|st| st.buffer_data(target, size, usage).unwrap_or(0))
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn gcl_gl_buffer_storage(target: GLenum, size: isize, flags: GLenum) {
-    GLOBAL_GL.with_lock(|st| st.buffer_storage(target, size, flags));
+pub extern "C" fn gcl_gl_buffer_sub_data(target: GLenum, offset: isize, size: isize) -> GLuint {
+    GLOBAL_GL.with_lock(|st| st.buffer_sub_data(target, offset, size).unwrap_or(0))
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn gcl_gl_named_buffer_storage(buffer: GLuint, size: isize, flags: GLenum) {
-    GLOBAL_GL.with_lock(|st| st.named_buffer_storage(buffer, size, flags));
+pub extern "C" fn gcl_gl_get_buffer_sub_data(target: GLenum, offset: isize, size: isize) -> GLuint {
+    GLOBAL_GL.with_lock(|st| st.get_buffer_sub_data(target, offset, size).unwrap_or(0))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_buffer_storage(target: GLenum, size: isize, flags: GLenum) -> GLuint {
+    GLOBAL_GL.with_lock(|st| st.buffer_storage(target, size, flags).unwrap_or(0))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_named_buffer_storage(
+    buffer: GLuint,
+    size: isize,
+    flags: GLenum,
+) -> GLuint {
+    GLOBAL_GL.with_lock(|st| st.named_buffer_storage(buffer, size, flags).unwrap_or(0))
 }
 
 #[unsafe(no_mangle)]
@@ -333,6 +347,57 @@ pub extern "C" fn gcl_gl_bind_texture(target: GLenum, texture: GLuint) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_tex_image_2d(
+    target: GLenum,
+    level: GLint,
+    internal_format: GLenum,
+    width: GLsizei,
+    height: GLsizei,
+    border: GLint,
+    format: GLenum,
+    pixel_type: GLenum,
+) -> i32 {
+    GLOBAL_GL.with_lock(|st| {
+        if st.tex_image_2d(
+            target,
+            level,
+            internal_format,
+            width,
+            height,
+            border,
+            format,
+            pixel_type,
+        ) {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_tex_sub_image_2d(
+    target: GLenum,
+    level: GLint,
+    xoffset: GLint,
+    yoffset: GLint,
+    width: GLsizei,
+    height: GLsizei,
+    format: GLenum,
+    pixel_type: GLenum,
+) -> i32 {
+    GLOBAL_GL.with_lock(|st| {
+        if st.tex_sub_image_2d(
+            target, level, xoffset, yoffset, width, height, format, pixel_type,
+        ) {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn gcl_gl_tex_storage_2d(
     target: GLenum,
     levels: GLsizei,
@@ -344,6 +409,91 @@ pub extern "C" fn gcl_gl_tex_storage_2d(
     GLOBAL_GL.with_lock(|st| {
         st.tex_storage_2d(target, levels, internal_format, width, height, samples)
     });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_gl_create_memory_objects_ext(
+    n: GLsizei,
+    memory_objects: *mut GLuint,
+) {
+    if n <= 0 || memory_objects.is_null() {
+        return;
+    }
+    let out = unsafe { core::slice::from_raw_parts_mut(memory_objects, n as usize) };
+    GLOBAL_GL.with_lock(|st| st.create_memory_objects_ext(out));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_gl_delete_memory_objects_ext(
+    n: GLsizei,
+    memory_objects: *const GLuint,
+) {
+    if n <= 0 || memory_objects.is_null() {
+        return;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(memory_objects, n as usize) };
+    GLOBAL_GL.with_lock(|st| st.delete_memory_objects_ext(slice));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_is_memory_object_ext(memory: GLuint) -> GLboolean {
+    GLOBAL_GL.with_lock(|st| st.is_memory_object_ext(memory))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_import_memory_win32_handle_ext(
+    memory: GLuint,
+    size: u64,
+    handle_type: GLenum,
+    handle: u64,
+) -> i32 {
+    GLOBAL_GL.with_lock(|st| {
+        if st.import_memory_win32_handle_ext(memory, size, handle_type, handle) {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_buffer_storage_mem_ext(
+    target: GLenum,
+    size: isize,
+    memory: GLuint,
+    offset: u64,
+) -> GLuint {
+    GLOBAL_GL.with_lock(|st| {
+        st.buffer_storage_mem_ext(target, size, memory, offset)
+            .unwrap_or(0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_tex_storage_mem_2d_ext(
+    target: GLenum,
+    levels: GLsizei,
+    internal_format: GLenum,
+    width: GLsizei,
+    height: GLsizei,
+    memory: GLuint,
+    offset: u64,
+) -> i32 {
+    GLOBAL_GL.with_lock(|st| {
+        if st.tex_storage_mem_2d_ext(
+            target,
+            levels,
+            internal_format,
+            width,
+            height,
+            memory,
+            offset,
+        ) {
+            1
+        } else {
+            0
+        }
+    })
 }
 
 #[unsafe(no_mangle)]

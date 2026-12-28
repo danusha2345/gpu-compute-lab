@@ -40,6 +40,11 @@ pub const MAX_CMD_BUFFERS: usize = 64;
 pub const MAX_CMDS_PER_BUF: usize = 32;
 pub const MAX_FENCES: usize = 64;
 pub const MAX_SEMAPHORES: usize = 64;
+pub const MAX_DESC_SET_LAYOUTS: usize = 32;
+pub const MAX_DESC_POOLS: usize = 32;
+pub const MAX_DESC_SETS: usize = 64;
+pub const MAX_BINDINGS_PER_SET: usize = 16;
+pub const MAX_BOUND_DESC_SETS: usize = 4;
 
 pub(crate) const ND_KIND_MEMORY: u64 = 1;
 const ND_KIND_BUFFER: u64 = 2;
@@ -52,6 +57,9 @@ pub(crate) const ND_KIND_FENCE: u64 = 8;
 pub(crate) const ND_KIND_SEMAPHORE: u64 = 9;
 pub(crate) const ND_KIND_SURFACE: u64 = 10;
 pub(crate) const ND_KIND_SWAPCHAIN: u64 = 11;
+const ND_KIND_DESC_SET_LAYOUT: u64 = 12;
+const ND_KIND_DESC_POOL: u64 = 13;
+const ND_KIND_DESC_SET: u64 = 14;
 
 #[inline]
 pub(crate) const fn encode_nd_handle(kind: u64, slot: usize, generation: u32) -> u64 {
@@ -341,6 +349,13 @@ pub enum RecordedCmd {
         bind_point: u32,
         pipeline: u64,
     },
+    BindDescriptorSets {
+        bind_point: u32,
+        layout: u64,
+        first_set: u32,
+        set_count: u32,
+        sets: [u64; MAX_BOUND_DESC_SETS],
+    },
     Dispatch {
         group_x: u32,
         group_y: u32,
@@ -364,6 +379,7 @@ pub struct CommandBufferSlot {
     pub pool_handle: u64,
     pub state: CmdBufState,
     pub bound_compute_pipeline: u64,
+    pub bound_descriptor_sets: [u64; MAX_BOUND_DESC_SETS],
     pub cmds: [RecordedCmd; MAX_CMDS_PER_BUF],
     pub cmd_count: usize,
 }
@@ -378,8 +394,106 @@ impl CommandBufferSlot {
             pool_handle: 0,
             state: CmdBufState::Initial,
             bound_compute_pipeline: 0,
+            bound_descriptor_sets: [0u64; MAX_BOUND_DESC_SETS],
             cmds: [RecordedCmd::None; MAX_CMDS_PER_BUF],
             cmd_count: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DescriptorBindingDesc {
+    pub binding: u32,
+    pub descriptor_type: u32,
+    pub descriptor_count: u32,
+    pub stage_flags: u32,
+}
+
+#[derive(Copy, Clone)]
+pub struct DescriptorSetLayoutSlot {
+    pub active: bool,
+    pub generation: u32,
+    pub device_slot: usize,
+    pub bindings: [DescriptorBindingDesc; MAX_BINDINGS_PER_SET],
+    pub binding_count: usize,
+}
+
+impl DescriptorSetLayoutSlot {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            generation: 1,
+            device_slot: 0,
+            bindings: [DescriptorBindingDesc {
+                binding: 0,
+                descriptor_type: 0,
+                descriptor_count: 0,
+                stage_flags: 0,
+            }; MAX_BINDINGS_PER_SET],
+            binding_count: 0,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct DescriptorPoolSlot {
+    pub active: bool,
+    pub generation: u32,
+    pub device_slot: usize,
+    pub max_sets: u32,
+    pub allocated_sets: u32,
+}
+
+impl DescriptorPoolSlot {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            generation: 1,
+            device_slot: 0,
+            max_sets: 0,
+            allocated_sets: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DescriptorBufferBinding {
+    pub valid: u32,
+    pub binding: u32,
+    pub buffer: u64,
+    pub offset: u64,
+    pub range: u64,
+}
+
+#[derive(Copy, Clone)]
+pub struct DescriptorSetSlot {
+    pub active: bool,
+    pub generation: u32,
+    pub device_slot: usize,
+    pub pool_handle: u64,
+    pub layout_handle: u64,
+    pub buffers: [DescriptorBufferBinding; MAX_BINDINGS_PER_SET],
+    pub buffer_count: usize,
+}
+
+impl DescriptorSetSlot {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            generation: 1,
+            device_slot: 0,
+            pool_handle: 0,
+            layout_handle: 0,
+            buffers: [DescriptorBufferBinding {
+                valid: 0,
+                binding: 0,
+                buffer: 0,
+                offset: 0,
+                range: 0,
+            }; MAX_BINDINGS_PER_SET],
+            buffer_count: 0,
         }
     }
 }
@@ -446,6 +560,9 @@ pub struct VkState {
     pub cmd_buffers: [CommandBufferSlot; MAX_CMD_BUFFERS],
     pub fences: [FenceSlot; MAX_FENCES],
     pub semaphores: [SemaphoreSlot; MAX_SEMAPHORES],
+    pub desc_set_layouts: [DescriptorSetLayoutSlot; MAX_DESC_SET_LAYOUTS],
+    pub desc_pools: [DescriptorPoolSlot; MAX_DESC_POOLS],
+    pub desc_sets: [DescriptorSetSlot; MAX_DESC_SETS],
     pub wsi: crate::wsi::WsiState,
 }
 
@@ -468,6 +585,9 @@ impl VkState {
             cmd_buffers: [CommandBufferSlot::empty(); MAX_CMD_BUFFERS],
             fences: [FenceSlot::empty(); MAX_FENCES],
             semaphores: [SemaphoreSlot::empty(); MAX_SEMAPHORES],
+            desc_set_layouts: [DescriptorSetLayoutSlot::empty(); MAX_DESC_SET_LAYOUTS],
+            desc_pools: [DescriptorPoolSlot::empty(); MAX_DESC_POOLS],
+            desc_sets: [DescriptorSetSlot::empty(); MAX_DESC_SETS],
             wsi: crate::wsi::WsiState::new(),
         }
     }
@@ -1679,6 +1799,7 @@ impl VkState {
                 cb.pool_handle = pool;
                 cb.state = CmdBufState::Initial;
                 cb.bound_compute_pipeline = 0;
+                cb.bound_descriptor_sets = [0u64; MAX_BOUND_DESC_SETS];
                 cb.cmd_count = 0;
                 let ptr = (&mut cb.header as *mut VkDispatchHeader) as *mut c_void;
                 unsafe {
@@ -1721,6 +1842,7 @@ impl VkState {
         let cb = &mut self.cmd_buffers[slot];
         cb.state = CmdBufState::Recording;
         cb.bound_compute_pipeline = 0;
+        cb.bound_descriptor_sets = [0u64; MAX_BOUND_DESC_SETS];
         cb.cmd_count = 0;
         VK_SUCCESS
     }
@@ -1762,6 +1884,326 @@ impl VkState {
         cb.cmds[cb.cmd_count] = RecordedCmd::BindPipeline {
             bind_point,
             pipeline,
+        };
+        cb.cmd_count += 1;
+        VK_SUCCESS
+    }
+
+    pub fn create_descriptor_set_layout(
+        &mut self,
+        device: *const c_void,
+        binding_count: u32,
+        bindings: *const DescriptorBindingDesc,
+        out_layout: *mut u64,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if out_layout.is_null() {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        if binding_count > 0 && bindings.is_null() {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        if (binding_count as usize) > MAX_BINDINGS_PER_SET {
+            return VK_ERROR_TOO_MANY_OBJECTS;
+        }
+        for slot in 0..MAX_DESC_SET_LAYOUTS {
+            if !self.desc_set_layouts[slot].active {
+                let generation = self.desc_set_layouts[slot].generation.wrapping_add(1).max(1);
+                let l = &mut self.desc_set_layouts[slot];
+                l.active = true;
+                l.generation = generation;
+                l.device_slot = dev_slot;
+                l.binding_count = binding_count as usize;
+                for i in 0..(binding_count as usize) {
+                    l.bindings[i] = unsafe { *bindings.add(i) };
+                }
+                unsafe {
+                    *out_layout = encode_nd_handle(ND_KIND_DESC_SET_LAYOUT, slot, generation);
+                }
+                return VK_SUCCESS;
+            }
+        }
+        VK_ERROR_TOO_MANY_OBJECTS
+    }
+
+    pub fn destroy_descriptor_set_layout(&mut self, device: *const c_void, layout: u64) {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return;
+        };
+        let Some((slot, generation)) = decode_nd_handle(layout, ND_KIND_DESC_SET_LAYOUT) else {
+            return;
+        };
+        if slot < MAX_DESC_SET_LAYOUTS {
+            let l = &mut self.desc_set_layouts[slot];
+            if l.active && l.generation == generation && l.device_slot == dev_slot {
+                l.active = false;
+            }
+        }
+    }
+
+    pub fn create_descriptor_pool(
+        &mut self,
+        device: *const c_void,
+        max_sets: u32,
+        out_pool: *mut u64,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if out_pool.is_null() || max_sets == 0 {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        for slot in 0..MAX_DESC_POOLS {
+            if !self.desc_pools[slot].active {
+                let generation = self.desc_pools[slot].generation.wrapping_add(1).max(1);
+                let p = &mut self.desc_pools[slot];
+                p.active = true;
+                p.generation = generation;
+                p.device_slot = dev_slot;
+                p.max_sets = max_sets;
+                p.allocated_sets = 0;
+                unsafe {
+                    *out_pool = encode_nd_handle(ND_KIND_DESC_POOL, slot, generation);
+                }
+                return VK_SUCCESS;
+            }
+        }
+        VK_ERROR_TOO_MANY_OBJECTS
+    }
+
+    pub fn destroy_descriptor_pool(&mut self, device: *const c_void, pool: u64) {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return;
+        };
+        let Some((slot, generation)) = decode_nd_handle(pool, ND_KIND_DESC_POOL) else {
+            return;
+        };
+        if slot < MAX_DESC_POOLS {
+            let p = &mut self.desc_pools[slot];
+            if p.active && p.generation == generation && p.device_slot == dev_slot {
+                p.active = false;
+                for ds in &mut self.desc_sets {
+                    if ds.active && ds.pool_handle == pool {
+                        ds.active = false;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn allocate_descriptor_sets(
+        &mut self,
+        device: *const c_void,
+        pool: u64,
+        set_count: u32,
+        layouts: *const u64,
+        out_sets: *mut u64,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if set_count == 0 || layouts.is_null() || out_sets.is_null() {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let Some((pslot, pgen)) = decode_nd_handle(pool, ND_KIND_DESC_POOL) else {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        if pslot >= MAX_DESC_POOLS {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let p = &self.desc_pools[pslot];
+        if !p.active || p.generation != pgen || p.device_slot != dev_slot {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        if p.allocated_sets.saturating_add(set_count) > p.max_sets {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+
+        // Validate all layouts and free capacity before mutating
+        for i in 0..(set_count as usize) {
+            let lh = unsafe { *layouts.add(i) };
+            let Some((lslot, lgen)) = decode_nd_handle(lh, ND_KIND_DESC_SET_LAYOUT) else {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            };
+            if lslot >= MAX_DESC_SET_LAYOUTS {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            let l = &self.desc_set_layouts[lslot];
+            if !l.active || l.generation != lgen || l.device_slot != dev_slot {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+        }
+
+        let mut free_slots = 0usize;
+        for ds in &self.desc_sets {
+            if !ds.active {
+                free_slots += 1;
+            }
+        }
+        if free_slots < set_count as usize {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+
+        let mut written = 0usize;
+        for slot in 0..MAX_DESC_SETS {
+            if written == set_count as usize {
+                break;
+            }
+            if !self.desc_sets[slot].active {
+                let generation = self.desc_sets[slot].generation.wrapping_add(1).max(1);
+                let ds = &mut self.desc_sets[slot];
+                ds.active = true;
+                ds.generation = generation;
+                ds.device_slot = dev_slot;
+                ds.pool_handle = pool;
+                ds.layout_handle = unsafe { *layouts.add(written) };
+                ds.buffer_count = 0;
+                for b in &mut ds.buffers {
+                    *b = DescriptorBufferBinding::default();
+                }
+                unsafe {
+                    *out_sets.add(written) = encode_nd_handle(ND_KIND_DESC_SET, slot, generation);
+                }
+                written += 1;
+            }
+        }
+        self.desc_pools[pslot].allocated_sets += set_count;
+        VK_SUCCESS
+    }
+
+    pub fn update_descriptor_set_buffer(
+        &mut self,
+        device: *const c_void,
+        dst_set: u64,
+        dst_binding: u32,
+        buffer: u64,
+        offset: u64,
+        range: u64,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        let Some((sslot, sgen)) = decode_nd_handle(dst_set, ND_KIND_DESC_SET) else {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        if sslot >= MAX_DESC_SETS {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let ds = &mut self.desc_sets[sslot];
+        if !ds.active || ds.generation != sgen || ds.device_slot != dev_slot {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        for i in 0..ds.buffer_count {
+            if ds.buffers[i].valid != 0 && ds.buffers[i].binding == dst_binding {
+                ds.buffers[i].buffer = buffer;
+                ds.buffers[i].offset = offset;
+                ds.buffers[i].range = range;
+                return VK_SUCCESS;
+            }
+        }
+        if ds.buffer_count >= MAX_BINDINGS_PER_SET {
+            return VK_ERROR_TOO_MANY_OBJECTS;
+        }
+        let idx = ds.buffer_count;
+        ds.buffers[idx] = DescriptorBufferBinding {
+            valid: 1,
+            binding: dst_binding,
+            buffer,
+            offset,
+            range,
+        };
+        ds.buffer_count += 1;
+        VK_SUCCESS
+    }
+
+    pub fn get_descriptor_set_buffer(
+        &self,
+        device: *const c_void,
+        set: u64,
+        binding: u32,
+        out_buffer: *mut u64,
+        out_offset: *mut u64,
+        out_range: *mut u64,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        let Some((sslot, sgen)) = decode_nd_handle(set, ND_KIND_DESC_SET) else {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        if sslot >= MAX_DESC_SETS {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let ds = &self.desc_sets[sslot];
+        if !ds.active || ds.generation != sgen || ds.device_slot != dev_slot {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        for i in 0..ds.buffer_count {
+            if ds.buffers[i].valid != 0 && ds.buffers[i].binding == binding {
+                if !out_buffer.is_null() {
+                    unsafe { *out_buffer = ds.buffers[i].buffer };
+                }
+                if !out_offset.is_null() {
+                    unsafe { *out_offset = ds.buffers[i].offset };
+                }
+                if !out_range.is_null() {
+                    unsafe { *out_range = ds.buffers[i].range };
+                }
+                return VK_SUCCESS;
+            }
+        }
+        VK_ERROR_INITIALIZATION_FAILED
+    }
+
+    pub fn cmd_bind_descriptor_sets(
+        &mut self,
+        cmd: *mut c_void,
+        bind_point: u32,
+        layout: u64,
+        first_set: u32,
+        set_count: u32,
+        sets: *const u64,
+    ) -> VkResult {
+        let Some(slot) = self.validate_cmd_buffer(cmd) else {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        if set_count == 0 {
+            return VK_SUCCESS;
+        }
+        if sets.is_null() || (first_set as usize) + (set_count as usize) > MAX_BOUND_DESC_SETS {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let dev_slot = self.cmd_buffers[slot].device_slot;
+        let mut set_arr = [0u64; MAX_BOUND_DESC_SETS];
+        for i in 0..(set_count as usize) {
+            let sh = unsafe { *sets.add(i) };
+            let Some((sslot, sgen)) = decode_nd_handle(sh, ND_KIND_DESC_SET) else {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            };
+            if sslot >= MAX_DESC_SETS {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            let ds = &self.desc_sets[sslot];
+            if !ds.active || ds.generation != sgen || ds.device_slot != dev_slot {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            set_arr[i] = sh;
+        }
+        let cb = &mut self.cmd_buffers[slot];
+        if cb.state != CmdBufState::Recording || cb.cmd_count >= MAX_CMDS_PER_BUF {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        for i in 0..(set_count as usize) {
+            cb.bound_descriptor_sets[first_set as usize + i] = set_arr[i];
+        }
+        cb.cmds[cb.cmd_count] = RecordedCmd::BindDescriptorSets {
+            bind_point,
+            layout,
+            first_set,
+            set_count,
+            sets: set_arr,
         };
         cb.cmd_count += 1;
         VK_SUCCESS
@@ -2121,7 +2563,9 @@ impl VkState {
                             );
                             self.devices[dev_slot].copy_count += 1;
                         }
-                        RecordedCmd::BindPipeline { .. } | RecordedCmd::None => {}
+                        RecordedCmd::BindPipeline { .. }
+                        | RecordedCmd::BindDescriptorSets { .. }
+                        | RecordedCmd::None => {}
                     }
                 }
             }

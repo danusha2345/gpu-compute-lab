@@ -47,6 +47,9 @@ typedef uint64_t VkFence;
 typedef uint64_t VkSemaphore;
 typedef uint64_t VkSurfaceKHR;
 typedef uint64_t VkSwapchainKHR;
+typedef uint64_t VkDescriptorSetLayout;
+typedef uint64_t VkDescriptorPool;
+typedef uint64_t VkDescriptorSet;
 typedef uint32_t VkColorSpaceKHR;
 typedef uint32_t VkPresentModeKHR;
 typedef uint32_t VkSurfaceTransformFlagBitsKHR;
@@ -70,7 +73,7 @@ typedef void (VKAPI_PTR *PFN_vkVoidFunction)(void);
 #define VK_MAX_DESCRIPTION_SIZE          256
 #define VK_MAX_MEMORY_TYPES              32
 #define VK_MAX_MEMORY_HEAPS              16
-#define VK_PROC_COUNT                    70
+#define VK_PROC_COUNT                    77
 
 typedef struct VkAllocationCallbacks VkAllocationCallbacks;
 
@@ -505,6 +508,82 @@ typedef struct VkMemoryWin32HandlePropertiesKHR {
     uint32_t        memoryTypeBits;
 } VkMemoryWin32HandlePropertiesKHR;
 
+typedef struct VkDescriptorSetLayoutBinding {
+    uint32_t    binding;
+    uint32_t    descriptorType;
+    uint32_t    descriptorCount;
+    VkFlags     stageFlags;
+    const void* pImmutableSamplers;
+} VkDescriptorSetLayoutBinding;
+
+typedef struct VkDescriptorSetLayoutCreateInfo {
+    VkStructureType                     sType;
+    const void*                         pNext;
+    VkFlags                             flags;
+    uint32_t                            bindingCount;
+    const VkDescriptorSetLayoutBinding* pBindings;
+} VkDescriptorSetLayoutCreateInfo;
+
+typedef struct VkDescriptorPoolSize {
+    uint32_t type;
+    uint32_t descriptorCount;
+} VkDescriptorPoolSize;
+
+typedef struct VkDescriptorPoolCreateInfo {
+    VkStructureType             sType;
+    const void*                 pNext;
+    VkFlags                     flags;
+    uint32_t                    maxSets;
+    uint32_t                    poolSizeCount;
+    const VkDescriptorPoolSize* pPoolSizes;
+} VkDescriptorPoolCreateInfo;
+
+typedef struct VkDescriptorSetAllocateInfo {
+    VkStructureType              sType;
+    const void*                  pNext;
+    VkDescriptorPool             descriptorPool;
+    uint32_t                     descriptorSetCount;
+    const VkDescriptorSetLayout* pSetLayouts;
+} VkDescriptorSetAllocateInfo;
+
+typedef struct VkDescriptorBufferInfo {
+    VkBuffer     buffer;
+    VkDeviceSize offset;
+    VkDeviceSize range;
+} VkDescriptorBufferInfo;
+
+typedef struct VkWriteDescriptorSet {
+    VkStructureType               sType;
+    const void*                   pNext;
+    VkDescriptorSet               dstSet;
+    uint32_t                      dstBinding;
+    uint32_t                      dstArrayElement;
+    uint32_t                      descriptorCount;
+    uint32_t                      descriptorType;
+    const void*                   pImageInfo;
+    const VkDescriptorBufferInfo* pBufferInfo;
+    const void*                   pTexelBufferView;
+} VkWriteDescriptorSet;
+
+typedef struct GclDescriptorBindingDesc {
+    uint32_t binding;
+    uint32_t descriptor_type;
+    uint32_t descriptor_count;
+    uint32_t stage_flags;
+} GclDescriptorBindingDesc;
+
+typedef struct GclPtxBinding {
+    uint32_t descriptor_set;
+    uint32_t binding;
+} GclPtxBinding;
+
+typedef struct GclPtxMeta {
+    uint32_t      local_size[3];
+    uint32_t      binding_count;
+    GclPtxBinding bindings[16];
+    char          entry_name[64];
+} GclPtxMeta;
+
 typedef struct GclSpirvInspection {
     uint8_t  version_major;
     uint8_t  version_minor;
@@ -627,11 +706,31 @@ extern VkResult gcl_vk_get_memory_win32_handle(const void* device, uint64_t memo
 extern VkResult gcl_vk_get_memory_win32_handle_properties(const void* device, uint32_t handle_type,
                                                           const void* handle,
                                                           VkMemoryWin32HandlePropertiesKHR* out_props);
+extern VkResult gcl_vk_translate_spirv_to_ptx(const uint32_t* spirv_words, size_t word_count,
+                                              uint8_t* out_ptx, size_t out_ptx_cap,
+                                              size_t* out_ptx_len, GclPtxMeta* out_meta);
+extern VkResult gcl_vk_create_descriptor_set_layout(const void* device, uint32_t binding_count,
+                                                    const GclDescriptorBindingDesc* bindings,
+                                                    uint64_t* out_layout);
+extern void     gcl_vk_destroy_descriptor_set_layout(const void* device, uint64_t layout);
+extern VkResult gcl_vk_create_descriptor_pool(const void* device, uint32_t max_sets, uint64_t* out_pool);
+extern void     gcl_vk_destroy_descriptor_pool(const void* device, uint64_t pool);
+extern VkResult gcl_vk_allocate_descriptor_sets(const void* device, uint64_t pool, uint32_t set_count,
+                                                const uint64_t* layouts, uint64_t* out_sets);
+extern VkResult gcl_vk_update_descriptor_set_buffer(const void* device, uint64_t dst_set, uint32_t dst_binding,
+                                                    uint64_t buffer, uint64_t offset, uint64_t range);
+extern VkResult gcl_vk_get_descriptor_set_buffer(const void* device, uint64_t set, uint32_t binding,
+                                                 uint64_t* out_buffer, uint64_t* out_offset, uint64_t* out_range);
+extern VkResult gcl_vk_cmd_bind_descriptor_sets(void* cmd, uint32_t bind_point, uint64_t layout,
+                                                uint32_t first_set, uint32_t set_count, const uint64_t* sets);
 
 /* Optional dynamic nvcuda.dll probe & live VRAM backing for GCL6 GPUs */
 typedef uint64_t CUdeviceptr;
 typedef int      CUdevice;
 typedef void*    CUcontext;
+typedef void*    CUmodule;
+typedef void*    CUfunction;
+typedef void*    CUstream;
 
 typedef int (*pfn_cuInit)(unsigned int);
 typedef int (*pfn_cuDeviceGetCount)(int*);
@@ -650,11 +749,25 @@ typedef int (*pfn_cuMemFree_v2)(CUdeviceptr);
 typedef int (*pfn_cuMemcpyHtoD_v2)(CUdeviceptr, const void*, size_t);
 typedef int (*pfn_cuMemcpyDtoH_v2)(void*, CUdeviceptr, size_t);
 typedef int (*pfn_cuMemcpyDtoD_v2)(CUdeviceptr, CUdeviceptr, size_t);
+typedef int (*pfn_cuModuleLoadData)(CUmodule*, const void*);
+typedef int (*pfn_cuModuleUnload)(CUmodule);
+typedef int (*pfn_cuModuleGetFunction)(CUfunction*, CUmodule, const char*);
+typedef int (*pfn_cuLaunchKernel)(CUfunction, unsigned int, unsigned int, unsigned int,
+                                  unsigned int, unsigned int, unsigned int,
+                                  unsigned int, CUstream, void**, void**);
 
-#define GCL_CUDA_MAX_MEMS   64
-#define GCL_CUDA_MAX_BUFS   128
-#define GCL_CUDA_MAX_CBS    64
-#define GCL_CUDA_MAX_COPIES 32
+#define GCL_CUDA_MAX_MEMS    64
+#define GCL_CUDA_MAX_BUFS    128
+#define GCL_CUDA_MAX_CBS     64
+#define GCL_CUDA_MAX_CMDS    64
+#define GCL_CUDA_MAX_SHADERS 64
+#define GCL_CUDA_MAX_PIPES   64
+#define GCL_CUDA_MAX_SETS    4
+
+#define GCL_CUDA_CMD_COPY           1
+#define GCL_CUDA_CMD_BIND_PIPELINE  2
+#define GCL_CUDA_CMD_BIND_DESC_SETS 3
+#define GCL_CUDA_CMD_DISPATCH       4
 
 typedef struct GclCudaMemEntry {
     int            active;
@@ -673,20 +786,59 @@ typedef struct GclCudaBufEntry {
     uint64_t       mem_offset;
 } GclCudaBufEntry;
 
-typedef struct GclCudaCopyRec {
-    VkBuffer src_buf;
-    VkBuffer dst_buf;
-    uint64_t src_off;
-    uint64_t dst_off;
-    uint64_t size;
-} GclCudaCopyRec;
+typedef struct GclCudaShaderEntry {
+    int            active;
+    VkDevice       device;
+    VkShaderModule module;
+    uint32_t*      words;
+    size_t         word_count;
+} GclCudaShaderEntry;
+
+typedef struct GclCudaPipeEntry {
+    int        active;
+    VkDevice   device;
+    VkPipeline pipeline;
+    char*      ptx;
+    size_t     ptx_len;
+    GclPtxMeta meta;
+    CUmodule   cu_mod;
+    CUfunction cu_func;
+} GclCudaPipeEntry;
+
+typedef struct GclCudaCmdRec {
+    uint32_t kind;
+    union {
+        struct {
+            VkBuffer src_buf;
+            VkBuffer dst_buf;
+            uint64_t src_off;
+            uint64_t dst_off;
+            uint64_t size;
+        } copy;
+        struct {
+            uint32_t   bind_point;
+            VkPipeline pipeline;
+        } bind_pipe;
+        struct {
+            uint32_t        bind_point;
+            uint32_t        first_set;
+            uint32_t        set_count;
+            VkDescriptorSet sets[GCL_CUDA_MAX_SETS];
+        } bind_sets;
+        struct {
+            uint32_t gx;
+            uint32_t gy;
+            uint32_t gz;
+        } dispatch;
+    } u;
+} GclCudaCmdRec;
 
 typedef struct GclCudaCbEntry {
     int             active;
     VkCommandBuffer cmd;
     VkDevice        device;
     uint32_t        count;
-    GclCudaCopyRec  copies[GCL_CUDA_MAX_COPIES];
+    GclCudaCmdRec   cmds[GCL_CUDA_MAX_CMDS];
 } GclCudaCbEntry;
 
 typedef struct GclCudaState {
@@ -701,18 +853,25 @@ typedef struct GclCudaState {
     pfn_cuMemcpyHtoD_v2          f_memcpy_htod;
     pfn_cuMemcpyDtoH_v2          f_memcpy_dtoh;
     pfn_cuMemcpyDtoD_v2          f_memcpy_dtod;
+    pfn_cuModuleLoadData         f_mod_load_data;
+    pfn_cuModuleUnload           f_mod_unload;
+    pfn_cuModuleGetFunction      f_mod_get_func;
+    pfn_cuLaunchKernel           f_launch_kernel;
     uint32_t                     vram_alloc_count;
     uint32_t                     htod_count;
     uint32_t                     dtod_count;
     uint32_t                     dtoh_count;
     uint32_t                     sync_count;
+    uint32_t                     dispatch_count;
 } GclCudaState;
 
-static GclCudaState    g_cuda;
-static SRWLOCK         g_cuda_lock = SRWLOCK_INIT;
-static GclCudaMemEntry g_cuda_mems[GCL_CUDA_MAX_MEMS];
-static GclCudaBufEntry g_cuda_bufs[GCL_CUDA_MAX_BUFS];
-static GclCudaCbEntry  g_cuda_cbs[GCL_CUDA_MAX_CBS];
+static GclCudaState       g_cuda;
+static SRWLOCK            g_cuda_lock = SRWLOCK_INIT;
+static GclCudaMemEntry    g_cuda_mems[GCL_CUDA_MAX_MEMS];
+static GclCudaBufEntry    g_cuda_bufs[GCL_CUDA_MAX_BUFS];
+static GclCudaCbEntry     g_cuda_cbs[GCL_CUDA_MAX_CBS];
+static GclCudaShaderEntry g_cuda_shaders[GCL_CUDA_MAX_SHADERS];
+static GclCudaPipeEntry   g_cuda_pipes[GCL_CUDA_MAX_PIPES];
 
 static int ensure_cuda_ctx(void) {
     if (!g_cuda.active || !g_cuda.ctx || !g_cuda.f_ctx_set_current) return 0;
@@ -747,6 +906,24 @@ static GclCudaCbEntry* cuda_find_cb_locked(VkCommandBuffer cmd) {
     for (int i = 0; i < GCL_CUDA_MAX_CBS; i++) {
         if (g_cuda_cbs[i].active && g_cuda_cbs[i].cmd == cmd) {
             return &g_cuda_cbs[i];
+        }
+    }
+    return NULL;
+}
+
+static GclCudaShaderEntry* cuda_find_shader_locked(VkDevice device, VkShaderModule module) {
+    for (int i = 0; i < GCL_CUDA_MAX_SHADERS; i++) {
+        if (g_cuda_shaders[i].active && g_cuda_shaders[i].device == device && g_cuda_shaders[i].module == module) {
+            return &g_cuda_shaders[i];
+        }
+    }
+    return NULL;
+}
+
+static GclCudaPipeEntry* cuda_find_pipe_locked(VkDevice device, VkPipeline pipeline) {
+    for (int i = 0; i < GCL_CUDA_MAX_PIPES; i++) {
+        if (g_cuda_pipes[i].active && g_cuda_pipes[i].device == device && g_cuda_pipes[i].pipeline == pipeline) {
+            return &g_cuda_pipes[i];
         }
     }
     return NULL;
@@ -807,6 +984,10 @@ static BOOL CALLBACK probe_adapters_once(PINIT_ONCE init_once, PVOID param, PVOI
             pfn_cuMemcpyHtoD_v2 f_htod = (pfn_cuMemcpyHtoD_v2)GetProcAddress(hcu, "cuMemcpyHtoD_v2");
             pfn_cuMemcpyDtoH_v2 f_dtoh = (pfn_cuMemcpyDtoH_v2)GetProcAddress(hcu, "cuMemcpyDtoH_v2");
             pfn_cuMemcpyDtoD_v2 f_dtod = (pfn_cuMemcpyDtoD_v2)GetProcAddress(hcu, "cuMemcpyDtoD_v2");
+            pfn_cuModuleLoadData f_mod_load = (pfn_cuModuleLoadData)GetProcAddress(hcu, "cuModuleLoadData");
+            pfn_cuModuleUnload f_mod_unload = (pfn_cuModuleUnload)GetProcAddress(hcu, "cuModuleUnload");
+            pfn_cuModuleGetFunction f_mod_func = (pfn_cuModuleGetFunction)GetProcAddress(hcu, "cuModuleGetFunction");
+            pfn_cuLaunchKernel f_launch = (pfn_cuLaunchKernel)GetProcAddress(hcu, "cuLaunchKernel");
 
             if (f_dev_get && (f_pctx || f_ctx_create) && f_ctx_set && f_ctx_sync &&
                 f_alloc && f_free && f_htod && f_dtoh && f_dtod) {
@@ -830,6 +1011,10 @@ static BOOL CALLBACK probe_adapters_once(PINIT_ONCE init_once, PVOID param, PVOI
                         g_cuda.f_memcpy_htod = f_htod;
                         g_cuda.f_memcpy_dtoh = f_dtoh;
                         g_cuda.f_memcpy_dtod = f_dtod;
+                        g_cuda.f_mod_load_data = f_mod_load;
+                        g_cuda.f_mod_unload = f_mod_unload;
+                        g_cuda.f_mod_get_func = f_mod_func;
+                        g_cuda.f_launch_kernel = f_launch;
                         g_cuda.active = 1;
                     }
                 }
@@ -978,6 +1163,25 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyDevice(VkDevice device, const VkAllocationCa
     for (int i = 0; i < GCL_CUDA_MAX_CBS; i++) {
         if (g_cuda_cbs[i].active && g_cuda_cbs[i].device == device) {
             g_cuda_cbs[i].active = 0;
+        }
+    }
+    for (int i = 0; i < GCL_CUDA_MAX_PIPES; i++) {
+        if (g_cuda_pipes[i].active && g_cuda_pipes[i].device == device) {
+            if (g_cuda_pipes[i].cu_mod && g_cuda.f_mod_unload && ensure_cuda_ctx()) {
+                g_cuda.f_mod_unload(g_cuda_pipes[i].cu_mod);
+            }
+            if (g_cuda_pipes[i].ptx) {
+                HeapFree(GetProcessHeap(), 0, g_cuda_pipes[i].ptx);
+            }
+            memset(&g_cuda_pipes[i], 0, sizeof(g_cuda_pipes[i]));
+        }
+    }
+    for (int i = 0; i < GCL_CUDA_MAX_SHADERS; i++) {
+        if (g_cuda_shaders[i].active && g_cuda_shaders[i].device == device) {
+            if (g_cuda_shaders[i].words) {
+                HeapFree(GetProcessHeap(), 0, g_cuda_shaders[i].words);
+            }
+            memset(&g_cuda_shaders[i], 0, sizeof(g_cuda_shaders[i]));
         }
     }
     ReleaseSRWLockExclusive(&g_cuda_lock);
@@ -1183,12 +1387,42 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateShaderModule(
     const VkAllocationCallbacks* pAllocator, VkShaderModule* pShaderModule) {
     (void)pAllocator;
     if (!pCreateInfo) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    return gcl_vk_create_shader_module((const void*)device, pCreateInfo->codeSize, pCreateInfo->pCode, pShaderModule);
+    VkResult rc = gcl_vk_create_shader_module((const void*)device, pCreateInfo->codeSize, pCreateInfo->pCode, pShaderModule);
+    if (rc == VK_SUCCESS && pShaderModule && *pShaderModule && pCreateInfo->pCode && pCreateInfo->codeSize >= 20) {
+        size_t wc = pCreateInfo->codeSize / 4;
+        uint32_t* copy = (uint32_t*)HeapAlloc(GetProcessHeap(), 0, wc * sizeof(uint32_t));
+        if (copy) {
+            memcpy(copy, pCreateInfo->pCode, wc * sizeof(uint32_t));
+            AcquireSRWLockExclusive(&g_cuda_lock);
+            int stored = 0;
+            for (int i = 0; i < GCL_CUDA_MAX_SHADERS; i++) {
+                if (!g_cuda_shaders[i].active) {
+                    g_cuda_shaders[i].active = 1;
+                    g_cuda_shaders[i].device = device;
+                    g_cuda_shaders[i].module = *pShaderModule;
+                    g_cuda_shaders[i].words = copy;
+                    g_cuda_shaders[i].word_count = wc;
+                    stored = 1;
+                    break;
+                }
+            }
+            ReleaseSRWLockExclusive(&g_cuda_lock);
+            if (!stored) HeapFree(GetProcessHeap(), 0, copy);
+        }
+    }
+    return rc;
 }
 
 VKAPI_ATTR void VKAPI_CALL vkDestroyShaderModule(
     VkDevice device, VkShaderModule shaderModule, const VkAllocationCallbacks* pAllocator) {
     (void)pAllocator;
+    AcquireSRWLockExclusive(&g_cuda_lock);
+    GclCudaShaderEntry* se = cuda_find_shader_locked(device, shaderModule);
+    if (se) {
+        if (se->words) HeapFree(GetProcessHeap(), 0, se->words);
+        memset(se, 0, sizeof(*se));
+    }
+    ReleaseSRWLockExclusive(&g_cuda_lock);
     gcl_vk_destroy_shader_module((const void*)device, shaderModule);
 }
 
@@ -1206,6 +1440,76 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyPipelineLayout(
     gcl_vk_destroy_pipeline_layout((const void*)device, pipelineLayout);
 }
 
+static void compile_pipeline_ptx(VkDevice device, VkShaderModule shader_mod, VkPipeline pipeline) {
+    uint32_t* words_copy = NULL;
+    size_t word_count = 0;
+
+    AcquireSRWLockShared(&g_cuda_lock);
+    GclCudaShaderEntry* se = cuda_find_shader_locked(device, shader_mod);
+    if (se && se->words && se->word_count > 0) {
+        word_count = se->word_count;
+        words_copy = (uint32_t*)HeapAlloc(GetProcessHeap(), 0, word_count * sizeof(uint32_t));
+        if (words_copy) memcpy(words_copy, se->words, word_count * sizeof(uint32_t));
+    }
+    ReleaseSRWLockShared(&g_cuda_lock);
+
+    if (!words_copy) return;
+
+    const size_t ptx_cap = 16384;
+    char* ptx_buf = (char*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, ptx_cap);
+    if (!ptx_buf) {
+        HeapFree(GetProcessHeap(), 0, words_copy);
+        return;
+    }
+
+    size_t ptx_len = 0;
+    GclPtxMeta meta;
+    memset(&meta, 0, sizeof(meta));
+    VkResult trc = gcl_vk_translate_spirv_to_ptx(words_copy, word_count,
+                                                 (uint8_t*)ptx_buf, ptx_cap,
+                                                 &ptx_len, &meta);
+    HeapFree(GetProcessHeap(), 0, words_copy);
+
+    if (trc != VK_SUCCESS || ptx_len == 0) {
+        HeapFree(GetProcessHeap(), 0, ptx_buf);
+        return;
+    }
+
+    CUmodule cu_mod = NULL;
+    CUfunction cu_func = NULL;
+    if (g_cuda.active && g_cuda.f_mod_load_data && g_cuda.f_mod_get_func && ensure_cuda_ctx()) {
+        if (g_cuda.f_mod_load_data(&cu_mod, ptx_buf) == 0 && cu_mod != NULL) {
+            if (g_cuda.f_mod_get_func(&cu_func, cu_mod, meta.entry_name) != 0) {
+                if (g_cuda.f_mod_unload) g_cuda.f_mod_unload(cu_mod);
+                cu_mod = NULL;
+                cu_func = NULL;
+            }
+        }
+    }
+
+    AcquireSRWLockExclusive(&g_cuda_lock);
+    int stored = 0;
+    for (int i = 0; i < GCL_CUDA_MAX_PIPES; i++) {
+        if (!g_cuda_pipes[i].active) {
+            g_cuda_pipes[i].active = 1;
+            g_cuda_pipes[i].device = device;
+            g_cuda_pipes[i].pipeline = pipeline;
+            g_cuda_pipes[i].ptx = ptx_buf;
+            g_cuda_pipes[i].ptx_len = ptx_len;
+            g_cuda_pipes[i].meta = meta;
+            g_cuda_pipes[i].cu_mod = cu_mod;
+            g_cuda_pipes[i].cu_func = cu_func;
+            stored = 1;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_cuda_lock);
+    if (!stored) {
+        if (cu_mod && g_cuda.f_mod_unload && ensure_cuda_ctx()) g_cuda.f_mod_unload(cu_mod);
+        HeapFree(GetProcessHeap(), 0, ptx_buf);
+    }
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
     VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
     const VkComputePipelineCreateInfo* pCreateInfos, const VkAllocationCallbacks* pAllocator, VkPipeline* pPipelines) {
@@ -1218,6 +1522,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
                                                      pCreateInfos[i].layout,
                                                      &pPipelines[i]);
         if (rc != VK_SUCCESS) return rc;
+        compile_pipeline_ptx(device, pCreateInfos[i].stage.module, pPipelines[i]);
     }
     return VK_SUCCESS;
 }
@@ -1225,7 +1530,112 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
 VKAPI_ATTR void VKAPI_CALL vkDestroyPipeline(
     VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks* pAllocator) {
     (void)pAllocator;
+    CUmodule cu_mod = NULL;
+    char* ptx = NULL;
+    AcquireSRWLockExclusive(&g_cuda_lock);
+    GclCudaPipeEntry* pe = cuda_find_pipe_locked(device, pipeline);
+    if (pe) {
+        cu_mod = pe->cu_mod;
+        ptx = pe->ptx;
+        memset(pe, 0, sizeof(*pe));
+    }
+    ReleaseSRWLockExclusive(&g_cuda_lock);
+    if (cu_mod && g_cuda.f_mod_unload && ensure_cuda_ctx()) g_cuda.f_mod_unload(cu_mod);
+    if (ptx) HeapFree(GetProcessHeap(), 0, ptx);
     gcl_vk_destroy_pipeline((const void*)device, pipeline);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
+    VkDevice device, const VkDescriptorSetLayoutCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkDescriptorSetLayout* pSetLayout) {
+    (void)pAllocator;
+    if (!pCreateInfo || !pSetLayout) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    GclDescriptorBindingDesc descs[16];
+    uint32_t cnt = pCreateInfo->bindingCount;
+    if (cnt > 16) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    for (uint32_t i = 0; i < cnt; i++) {
+        descs[i].binding = pCreateInfo->pBindings[i].binding;
+        descs[i].descriptor_type = pCreateInfo->pBindings[i].descriptorType;
+        descs[i].descriptor_count = pCreateInfo->pBindings[i].descriptorCount;
+        descs[i].stage_flags = pCreateInfo->pBindings[i].stageFlags;
+    }
+    return gcl_vk_create_descriptor_set_layout((const void*)device, cnt, cnt ? descs : NULL, pSetLayout);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyDescriptorSetLayout(
+    VkDevice device, VkDescriptorSetLayout descriptorSetLayout, const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    gcl_vk_destroy_descriptor_set_layout((const void*)device, descriptorSetLayout);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorPool(
+    VkDevice device, const VkDescriptorPoolCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkDescriptorPool* pDescriptorPool) {
+    (void)pAllocator;
+    if (!pCreateInfo || !pDescriptorPool) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    return gcl_vk_create_descriptor_pool((const void*)device, pCreateInfo->maxSets, pDescriptorPool);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyDescriptorPool(
+    VkDevice device, VkDescriptorPool descriptorPool, const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    gcl_vk_destroy_descriptor_pool((const void*)device, descriptorPool);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkAllocateDescriptorSets(
+    VkDevice device, const VkDescriptorSetAllocateInfo* pAllocateInfo, VkDescriptorSet* pDescriptorSets) {
+    if (!pAllocateInfo || !pDescriptorSets) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    return gcl_vk_allocate_descriptor_sets((const void*)device,
+                                           pAllocateInfo->descriptorPool,
+                                           pAllocateInfo->descriptorSetCount,
+                                           pAllocateInfo->pSetLayouts,
+                                           pDescriptorSets);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
+    VkDevice device, uint32_t descriptorWriteCount, const VkWriteDescriptorSet* pDescriptorWrites,
+    uint32_t descriptorCopyCount, const void* pDescriptorCopies) {
+    (void)descriptorCopyCount;
+    (void)pDescriptorCopies;
+    if (!pDescriptorWrites) return;
+    for (uint32_t i = 0; i < descriptorWriteCount; i++) {
+        const VkWriteDescriptorSet* w = &pDescriptorWrites[i];
+        if (w->pBufferInfo && w->descriptorCount > 0) {
+            for (uint32_t j = 0; j < w->descriptorCount; j++) {
+                gcl_vk_update_descriptor_set_buffer((const void*)device,
+                                                    w->dstSet,
+                                                    w->dstBinding + j,
+                                                    w->pBufferInfo[j].buffer,
+                                                    w->pBufferInfo[j].offset,
+                                                    w->pBufferInfo[j].range);
+            }
+        }
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(
+    VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout,
+    uint32_t firstSet, uint32_t descriptorSetCount, const VkDescriptorSet* pDescriptorSets,
+    uint32_t dynamicOffsetCount, const uint32_t* pDynamicOffsets) {
+    (void)dynamicOffsetCount;
+    (void)pDynamicOffsets;
+    if (pDescriptorSets && descriptorSetCount > 0 && descriptorSetCount <= GCL_CUDA_MAX_SETS) {
+        AcquireSRWLockExclusive(&g_cuda_lock);
+        GclCudaCbEntry* cb = cuda_find_cb_locked(commandBuffer);
+        if (cb && cb->count < GCL_CUDA_MAX_CMDS) {
+            GclCudaCmdRec* rec = &cb->cmds[cb->count++];
+            rec->kind = GCL_CUDA_CMD_BIND_DESC_SETS;
+            rec->u.bind_sets.bind_point = pipelineBindPoint;
+            rec->u.bind_sets.first_set = firstSet;
+            rec->u.bind_sets.set_count = descriptorSetCount;
+            for (uint32_t i = 0; i < descriptorSetCount; i++) {
+                rec->u.bind_sets.sets[i] = pDescriptorSets[i];
+            }
+        }
+        ReleaseSRWLockExclusive(&g_cuda_lock);
+    }
+    gcl_vk_cmd_bind_descriptor_sets((void*)commandBuffer, pipelineBindPoint, layout,
+                                    firstSet, descriptorSetCount, pDescriptorSets);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateCommandPool(
@@ -1300,11 +1710,30 @@ VKAPI_ATTR VkResult VKAPI_CALL vkEndCommandBuffer(VkCommandBuffer commandBuffer)
 
 VKAPI_ATTR void VKAPI_CALL vkCmdBindPipeline(
     VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipeline pipeline) {
+    AcquireSRWLockExclusive(&g_cuda_lock);
+    GclCudaCbEntry* cb = cuda_find_cb_locked(commandBuffer);
+    if (cb && cb->count < GCL_CUDA_MAX_CMDS) {
+        GclCudaCmdRec* rec = &cb->cmds[cb->count++];
+        rec->kind = GCL_CUDA_CMD_BIND_PIPELINE;
+        rec->u.bind_pipe.bind_point = pipelineBindPoint;
+        rec->u.bind_pipe.pipeline = pipeline;
+    }
+    ReleaseSRWLockExclusive(&g_cuda_lock);
     gcl_vk_cmd_bind_pipeline((void*)commandBuffer, pipelineBindPoint, pipeline);
 }
 
 VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(
     VkCommandBuffer commandBuffer, uint32_t groupCountX, uint32_t groupCountY, uint32_t groupCountZ) {
+    AcquireSRWLockExclusive(&g_cuda_lock);
+    GclCudaCbEntry* cb = cuda_find_cb_locked(commandBuffer);
+    if (cb && cb->count < GCL_CUDA_MAX_CMDS) {
+        GclCudaCmdRec* rec = &cb->cmds[cb->count++];
+        rec->kind = GCL_CUDA_CMD_DISPATCH;
+        rec->u.dispatch.gx = groupCountX;
+        rec->u.dispatch.gy = groupCountY;
+        rec->u.dispatch.gz = groupCountZ;
+    }
+    ReleaseSRWLockExclusive(&g_cuda_lock);
     gcl_vk_cmd_dispatch((void*)commandBuffer, groupCountX, groupCountY, groupCountZ);
 }
 
@@ -1315,13 +1744,14 @@ VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer(
         AcquireSRWLockExclusive(&g_cuda_lock);
         GclCudaCbEntry* cb = cuda_find_cb_locked(commandBuffer);
         if (cb) {
-            for (uint32_t i = 0; i < regionCount && cb->count < GCL_CUDA_MAX_COPIES; i++) {
-                GclCudaCopyRec* rec = &cb->copies[cb->count++];
-                rec->src_buf = srcBuffer;
-                rec->dst_buf = dstBuffer;
-                rec->src_off = pRegions[i].srcOffset;
-                rec->dst_off = pRegions[i].dstOffset;
-                rec->size = pRegions[i].size;
+            for (uint32_t i = 0; i < regionCount && cb->count < GCL_CUDA_MAX_CMDS; i++) {
+                GclCudaCmdRec* rec = &cb->cmds[cb->count++];
+                rec->kind = GCL_CUDA_CMD_COPY;
+                rec->u.copy.src_buf = srcBuffer;
+                rec->u.copy.dst_buf = dstBuffer;
+                rec->u.copy.src_off = pRegions[i].srcOffset;
+                rec->u.copy.dst_off = pRegions[i].dstOffset;
+                rec->u.copy.size = pRegions[i].size;
             }
         }
         ReleaseSRWLockExclusive(&g_cuda_lock);
@@ -1371,28 +1801,148 @@ VKAPI_ATTR void VKAPI_CALL vkDestroySemaphore(
     gcl_vk_destroy_semaphore((const void*)device, semaphore);
 }
 
-static void execute_cuda_copies_for_cb(VkCommandBuffer cmd) {
+static void execute_cuda_cmds_for_cb(VkCommandBuffer cmd) {
     if (!g_cuda.active || !ensure_cuda_ctx()) return;
 
     VkDevice dev = NULL;
     uint32_t count = 0;
-    GclCudaCopyRec copies[GCL_CUDA_MAX_COPIES];
+    GclCudaCmdRec cmds[GCL_CUDA_MAX_CMDS];
 
     AcquireSRWLockShared(&g_cuda_lock);
     GclCudaCbEntry* cb = cuda_find_cb_locked(cmd);
     if (cb && cb->count > 0) {
         dev = cb->device;
         count = cb->count;
-        memcpy(copies, cb->copies, count * sizeof(GclCudaCopyRec));
+        memcpy(cmds, cb->cmds, count * sizeof(GclCudaCmdRec));
     }
     ReleaseSRWLockShared(&g_cuda_lock);
 
     if (!dev || count == 0) return;
 
+    VkPipeline bound_pipe = 0;
+    VkDescriptorSet bound_sets[GCL_CUDA_MAX_SETS] = { 0, 0, 0, 0 };
     int saw_gpu_copy = 0;
+
     for (uint32_t i = 0; i < count; i++) {
-        GclCudaCopyRec* r = &copies[i];
-        if (r->size == 0) continue;
+        GclCudaCmdRec* c = &cmds[i];
+
+        if (c->kind == GCL_CUDA_CMD_BIND_PIPELINE) {
+            if (c->u.bind_pipe.bind_point == 1u) {
+                bound_pipe = c->u.bind_pipe.pipeline;
+            }
+            continue;
+        }
+
+        if (c->kind == GCL_CUDA_CMD_BIND_DESC_SETS) {
+            if (c->u.bind_sets.bind_point == 1u) {
+                for (uint32_t s = 0; s < c->u.bind_sets.set_count; s++) {
+                    uint32_t idx = c->u.bind_sets.first_set + s;
+                    if (idx < GCL_CUDA_MAX_SETS) {
+                        bound_sets[idx] = c->u.bind_sets.sets[s];
+                    }
+                }
+            }
+            continue;
+        }
+
+        if (c->kind == GCL_CUDA_CMD_DISPATCH) {
+            if (!bound_pipe || !g_cuda.f_launch_kernel) continue;
+
+            CUfunction cu_func = NULL;
+            GclPtxMeta meta;
+            memset(&meta, 0, sizeof(meta));
+
+            AcquireSRWLockExclusive(&g_cuda_lock);
+            GclCudaPipeEntry* pe = cuda_find_pipe_locked(dev, bound_pipe);
+            if (pe && pe->ptx) {
+                if (!pe->cu_func && g_cuda.f_mod_load_data && g_cuda.f_mod_get_func) {
+                    CUmodule cm = NULL;
+                    CUfunction cf = NULL;
+                    if (g_cuda.f_mod_load_data(&cm, pe->ptx) == 0 && cm != NULL) {
+                        if (g_cuda.f_mod_get_func(&cf, cm, pe->meta.entry_name) == 0 && cf != NULL) {
+                            pe->cu_mod = cm;
+                            pe->cu_func = cf;
+                        } else if (g_cuda.f_mod_unload) {
+                            g_cuda.f_mod_unload(cm);
+                        }
+                    }
+                }
+                cu_func = pe->cu_func;
+                meta = pe->meta;
+            }
+            ReleaseSRWLockExclusive(&g_cuda_lock);
+
+            if (!cu_func) continue;
+
+            CUdeviceptr arg_ptrs[16];
+            void* kernel_params[17];
+            uint64_t min_elems = UINT64_MAX;
+            int all_bound = 1;
+
+            for (uint32_t b = 0; b < meta.binding_count && b < 16; b++) {
+                uint32_t set_idx = meta.bindings[b].descriptor_set;
+                uint32_t bind_idx = meta.bindings[b].binding;
+                if (set_idx >= GCL_CUDA_MAX_SETS || bound_sets[set_idx] == 0) {
+                    all_bound = 0;
+                    break;
+                }
+                VkBuffer buf = 0;
+                uint64_t buf_off = 0, buf_range = 0;
+                if (gcl_vk_get_descriptor_set_buffer((const void*)dev, bound_sets[set_idx], bind_idx,
+                                                     &buf, &buf_off, &buf_range) != VK_SUCCESS || !buf) {
+                    all_bound = 0;
+                    break;
+                }
+                CUdeviceptr dptr = 0;
+                uint64_t mem_off = 0, msize = 0;
+                AcquireSRWLockShared(&g_cuda_lock);
+                GclCudaBufEntry* be = cuda_find_buf_locked(dev, buf);
+                if (be) {
+                    mem_off = be->mem_offset;
+                    GclCudaMemEntry* me = cuda_find_mem_locked(dev, be->memory);
+                    if (me) {
+                        dptr = me->dptr;
+                        msize = me->size;
+                    }
+                }
+                ReleaseSRWLockShared(&g_cuda_lock);
+                if (dptr == 0) {
+                    all_bound = 0;
+                    break;
+                }
+                uint64_t total_off = mem_off + buf_off;
+                if (total_off > msize) {
+                    all_bound = 0;
+                    break;
+                }
+                uint64_t avail = msize - total_off;
+                uint64_t eff_bytes = (buf_range == UINT64_MAX || buf_range > avail) ? avail : buf_range;
+                uint64_t elems = eff_bytes / 4ULL;
+                if (elems < min_elems) min_elems = elems;
+                arg_ptrs[b] = dptr + total_off;
+                kernel_params[b] = &arg_ptrs[b];
+            }
+
+            if (!all_bound) continue;
+
+            uint32_t lx = meta.local_size[0] ? meta.local_size[0] : 1u;
+            uint32_t ly = meta.local_size[1] ? meta.local_size[1] : 1u;
+            uint32_t lz = meta.local_size[2] ? meta.local_size[2] : 1u;
+            uint32_t elem_count = (min_elems < UINT64_MAX) ? (uint32_t)min_elems : (c->u.dispatch.gx * lx);
+            kernel_params[meta.binding_count] = &elem_count;
+
+            if (g_cuda.f_launch_kernel(cu_func,
+                                       c->u.dispatch.gx, c->u.dispatch.gy, c->u.dispatch.gz,
+                                       lx, ly, lz,
+                                       0, NULL, kernel_params, NULL) == 0) {
+                g_cuda.dispatch_count++;
+                saw_gpu_copy = 1;
+            }
+            continue;
+        }
+
+        if (c->kind != GCL_CUDA_CMD_COPY) continue;
+        if (c->u.copy.size == 0) continue;
 
         VkDeviceMemory src_mem = 0, dst_mem = 0;
         uint64_t src_base = 0, dst_base = 0;
@@ -1400,8 +1950,8 @@ static void execute_cuda_copies_for_cb(VkCommandBuffer cmd) {
         uint64_t src_msize = 0, dst_msize = 0;
 
         AcquireSRWLockShared(&g_cuda_lock);
-        GclCudaBufEntry* sb = cuda_find_buf_locked(dev, r->src_buf);
-        GclCudaBufEntry* db = cuda_find_buf_locked(dev, r->dst_buf);
+        GclCudaBufEntry* sb = cuda_find_buf_locked(dev, c->u.copy.src_buf);
+        GclCudaBufEntry* db = cuda_find_buf_locked(dev, c->u.copy.dst_buf);
         if (sb && db) {
             src_mem = sb->memory;
             src_base = sb->mem_offset;
@@ -1416,12 +1966,13 @@ static void execute_cuda_copies_for_cb(VkCommandBuffer cmd) {
 
         if (!src_mem || !dst_mem) continue;
 
-        uint64_t src_off = src_base + r->src_off;
-        uint64_t dst_off = dst_base + r->dst_off;
+        uint64_t src_off = src_base + c->u.copy.src_off;
+        uint64_t dst_off = dst_base + c->u.copy.dst_off;
+        uint64_t sz = c->u.copy.size;
 
         if (src_dptr != 0 && dst_dptr != 0) {
-            if (src_off + r->size <= src_msize && dst_off + r->size <= dst_msize) {
-                if (g_cuda.f_memcpy_dtod(dst_dptr + dst_off, src_dptr + src_off, (size_t)r->size) == 0) {
+            if (src_off + sz <= src_msize && dst_off + sz <= dst_msize) {
+                if (g_cuda.f_memcpy_dtod(dst_dptr + dst_off, src_dptr + src_off, (size_t)sz) == 0) {
                     g_cuda.dtod_count++;
                     saw_gpu_copy = 1;
                 }
@@ -1429,10 +1980,10 @@ static void execute_cuda_copies_for_cb(VkCommandBuffer cmd) {
         } else if (src_dptr == 0 && dst_dptr != 0) {
             uint8_t* src_hptr = NULL;
             size_t src_hcap = 0;
-            if (dst_off + r->size <= dst_msize &&
+            if (dst_off + sz <= dst_msize &&
                 gcl_vk_get_memory_host_ptr((const void*)dev, src_mem, &src_hptr, &src_hcap) == VK_SUCCESS &&
-                src_hptr && src_off + r->size <= (uint64_t)src_hcap) {
-                if (g_cuda.f_memcpy_htod(dst_dptr + dst_off, src_hptr + src_off, (size_t)r->size) == 0) {
+                src_hptr && src_off + sz <= (uint64_t)src_hcap) {
+                if (g_cuda.f_memcpy_htod(dst_dptr + dst_off, src_hptr + src_off, (size_t)sz) == 0) {
                     g_cuda.htod_count++;
                     saw_gpu_copy = 1;
                 }
@@ -1440,12 +1991,12 @@ static void execute_cuda_copies_for_cb(VkCommandBuffer cmd) {
         } else if (src_dptr != 0 && dst_dptr == 0) {
             uint8_t* dst_hptr = NULL;
             size_t dst_hcap = 0;
-            if (src_off + r->size <= src_msize &&
+            if (src_off + sz <= src_msize &&
                 gcl_vk_get_memory_host_ptr((const void*)dev, dst_mem, &dst_hptr, &dst_hcap) == VK_SUCCESS &&
-                dst_hptr && dst_off + r->size <= (uint64_t)dst_hcap) {
+                dst_hptr && dst_off + sz <= (uint64_t)dst_hcap) {
                 /* Clear host destination first so result comes strictly from GPU VRAM */
-                memset(dst_hptr + dst_off, 0, (size_t)r->size);
-                if (g_cuda.f_memcpy_dtoh(dst_hptr + dst_off, src_dptr + src_off, (size_t)r->size) == 0) {
+                memset(dst_hptr + dst_off, 0, (size_t)sz);
+                if (g_cuda.f_memcpy_dtoh(dst_hptr + dst_off, src_dptr + src_off, (size_t)sz) == 0) {
                     g_cuda.dtoh_count++;
                     saw_gpu_copy = 1;
                 }
@@ -1457,9 +2008,9 @@ static void execute_cuda_copies_for_cb(VkCommandBuffer cmd) {
             if (gcl_vk_get_memory_host_ptr((const void*)dev, src_mem, &src_hptr, &src_hcap) == VK_SUCCESS &&
                 gcl_vk_get_memory_host_ptr((const void*)dev, dst_mem, &dst_hptr, &dst_hcap) == VK_SUCCESS &&
                 src_hptr && dst_hptr &&
-                src_off + r->size <= (uint64_t)src_hcap &&
-                dst_off + r->size <= (uint64_t)dst_hcap) {
-                memmove(dst_hptr + dst_off, src_hptr + src_off, (size_t)r->size);
+                src_off + sz <= (uint64_t)src_hcap &&
+                dst_off + sz <= (uint64_t)dst_hcap) {
+                memmove(dst_hptr + dst_off, src_hptr + src_off, (size_t)sz);
             }
         }
     }
@@ -1482,7 +2033,7 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(
         if (rc != VK_SUCCESS) return rc;
         if (g_cuda.active && pSubmits[i].pCommandBuffers) {
             for (uint32_t c = 0; c < pSubmits[i].commandBufferCount; c++) {
-                execute_cuda_copies_for_cb(pSubmits[i].pCommandBuffers[c]);
+                execute_cuda_cmds_for_cb(pSubmits[i].pCommandBuffers[c]);
             }
         }
     }
@@ -1733,6 +2284,13 @@ static const void* const g_proc_table[VK_PROC_COUNT] = {
     (const void*)vkQueuePresentKHR,                      /* 67 */
     (const void*)vkGetMemoryWin32HandleKHR,              /* 68 */
     (const void*)vkGetMemoryWin32HandlePropertiesKHR,    /* 69 */
+    (const void*)vkCreateDescriptorSetLayout,            /* 70 */
+    (const void*)vkDestroyDescriptorSetLayout,           /* 71 */
+    (const void*)vkCreateDescriptorPool,                 /* 72 */
+    (const void*)vkDestroyDescriptorPool,                /* 73 */
+    (const void*)vkAllocateDescriptorSets,               /* 74 */
+    (const void*)vkUpdateDescriptorSets,                 /* 75 */
+    (const void*)vkCmdBindDescriptorSets,                /* 76 */
 };
 
 /* Khronos ICD v5 entry points */

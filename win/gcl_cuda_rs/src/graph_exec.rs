@@ -84,6 +84,13 @@ pub const REPLAY_MODE_VRAM_SEG: u32 = 2;
 pub const REPLAY_MODE_FAST_SINGLE: u32 = 3;
 pub const REPLAY_MODE_BATCH_SYNC: u32 = 4;
 pub const REPLAY_MODE_BATCH_ASYNC_TAIL: u32 = 5;
+pub const REPLAY_MODE_UM_SINGLE: u32 = 6;
+
+// Flags for `plan_host_replay_run_ex`
+pub const REPLAY_FLG_RESPECT_STREAM: u32 = 1 << 0;
+pub const REPLAY_FLG_UM_RING_READY: u32 = 1 << 1;
+pub const REPLAY_FLG_NO_UM_GPFIFO: u32 = 1 << 2;
+pub const REPLAY_FLG_INK_WATCH: u32 = 1 << 3;
 
 // Host-replay coalescing stop reasons
 pub const STOP_NONE: u32 = 0;
@@ -517,6 +524,28 @@ pub fn plan_host_replay_run(
     max_batch: u32,
     respect_stream_boundary: bool,
 ) -> GraphReplayRunPlan {
+    let flags = if respect_stream_boundary {
+        REPLAY_FLG_RESPECT_STREAM
+    } else {
+        0
+    };
+    plan_host_replay_run_ex(window, window_off, total_count, max_batch, flags)
+}
+
+/// Extended host-replay run planner that also decides whether a 1-node kernel run
+/// can be routed through the non-blocking zero-syscall UM GPFIFO ring (`REPLAY_MODE_UM_SINGLE`)
+/// instead of blocking `IOCTL_GCL6_LAUNCH_FAST` / `IOCTL_GCL6_LAUNCH_BATCH`.
+pub fn plan_host_replay_run_ex(
+    window: &[GraphNodeMeta],
+    window_off: u32,
+    total_count: u32,
+    max_batch: u32,
+    flags: u32,
+) -> GraphReplayRunPlan {
+    let respect_stream_boundary = (flags & REPLAY_FLG_RESPECT_STREAM) != 0;
+    let um_single_ok = (flags & REPLAY_FLG_UM_RING_READY) != 0
+        && (flags & REPLAY_FLG_NO_UM_GPFIFO) == 0
+        && (flags & REPLAY_FLG_INK_WATCH) == 0;
     if window.is_empty() || window_off >= total_count {
         return GraphReplayRunPlan::default();
     }
@@ -609,7 +638,9 @@ pub fn plan_host_replay_run(
     } else {
         0u32
     };
-    let exec_mode = if async_tail != 0 {
+    let exec_mode = if chunk == 1 && um_single_ok {
+        REPLAY_MODE_UM_SINGLE
+    } else if async_tail != 0 {
         REPLAY_MODE_BATCH_ASYNC_TAIL
     } else if chunk == 1 {
         REPLAY_MODE_FAST_SINGLE
@@ -939,5 +970,56 @@ mod tests {
         assert_eq!(res.num_levels, 4);
         assert_eq!(order, [0, 1, 2, 3]);
         assert_eq!(levels, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn replay_run_ex_routes_single_kernel_to_um_ring_when_eligible() {
+        let k = GraphNodeMeta {
+            kind: GRAPH_KIND_KERNEL,
+            disabled: 0,
+            stream_idx: 0,
+            dev_idx: 0,
+            seg_handle: 0,
+        };
+        let aux = GraphNodeMeta {
+            kind: GRAPH_KIND_H2D,
+            disabled: 0,
+            stream_idx: 0,
+            dev_idx: 0,
+            seg_handle: 0,
+        };
+
+        // 1-node kernel followed by aux with UM ring ready -> UM_SINGLE (zero-syscall async)
+        let mid_win = [k, aux, k];
+        let p_um = plan_host_replay_run_ex(&mid_win, 0, 3, 64, REPLAY_FLG_UM_RING_READY);
+        assert_eq!(p_um.run_len, 1);
+        assert_eq!(p_um.exec_mode, REPLAY_MODE_UM_SINGLE);
+        assert_eq!(p_um.async_tail, 0);
+        assert_eq!(p_um.stop_reason, STOP_AUX_NODE);
+
+        // 1-node kernel at graph tail with UM ring ready -> UM_SINGLE with async_tail=1
+        let tail_win = [k];
+        let p_tail = plan_host_replay_run_ex(&tail_win, 2, 3, 64, REPLAY_FLG_UM_RING_READY);
+        assert_eq!(p_tail.run_len, 1);
+        assert_eq!(p_tail.exec_mode, REPLAY_MODE_UM_SINGLE);
+        assert_eq!(p_tail.async_tail, 1);
+
+        // Blocked by NO_UM_GPFIFO or INK_WATCH or !UM_RING_READY -> exact fallback
+        for &blk_flags in &[
+            0u32,
+            REPLAY_FLG_UM_RING_READY | REPLAY_FLG_NO_UM_GPFIFO,
+            REPLAY_FLG_UM_RING_READY | REPLAY_FLG_INK_WATCH,
+        ] {
+            let p_mid_fb = plan_host_replay_run_ex(&mid_win, 0, 3, 64, blk_flags);
+            assert_eq!(p_mid_fb.exec_mode, REPLAY_MODE_FAST_SINGLE);
+            let p_tail_fb = plan_host_replay_run_ex(&tail_win, 2, 3, 64, blk_flags);
+            assert_eq!(p_tail_fb.exec_mode, REPLAY_MODE_BATCH_ASYNC_TAIL);
+        }
+
+        // Multi-node run (>=2 kernels) still uses batch modes even with UM_RING_READY
+        let multi_win = [k, k, aux];
+        let p_multi = plan_host_replay_run_ex(&multi_win, 0, 3, 64, REPLAY_FLG_UM_RING_READY);
+        assert_eq!(p_multi.run_len, 2);
+        assert_eq!(p_multi.exec_mode, REPLAY_MODE_BATCH_SYNC);
     }
 }

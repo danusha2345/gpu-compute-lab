@@ -164,6 +164,207 @@ const _: () = {
     assert!(core::mem::size_of::<GclGraphNodeInput>() == 168);
 };
 
+/// Byte-exact `#[repr(C)]` mirror of `GCL6_LAUNCH_EX` (`win/gcl_kmdf/gcl6_uapi.h`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GclLaunchEx {
+    pub magic: u64,
+    pub grid: [u32; 3],
+    pub block: [u32; 3],
+    pub shared_bytes: u32,
+    pub regs: u32,
+    pub lmem_bytes: u32,
+    pub prog_id: u32,
+    pub buf_count: u32,
+    pub param_bytes: u32,
+    pub buf_ids: [u32; 8],
+    pub buf_offs: [u64; 8],
+    pub params: [u8; 4096],
+    pub rep: [u64; 4],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<GclLaunchEx>() == 4280);
+    assert!(core::mem::offset_of!(GclLaunchEx, params) == 152);
+    assert!(core::mem::offset_of!(GclLaunchEx, rep) == 4248);
+};
+
+/// Byte-exact `#[repr(C)]` mirror of `GCL_BATCH_META` (`win/gcl_kmdf/gcl_hw.h`).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GclBatchMeta {
+    pub code_va: u64,
+    pub cb2_va: u64,
+    pub cb2_bytes: u32,
+    pub cb3_bytes: u32,
+    pub cb3_va: u64,
+    pub cb4_va: u64,
+    pub cb4_bytes: u32,
+    pub code_bytes: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<GclBatchMeta>() == 48);
+    assert!(core::mem::offset_of!(GclBatchMeta, code_bytes) == 44);
+};
+
+/// Shared graph-level context passed once per 2 MiB staging chunk to `gcl_rs_graph_pack_chunk`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GclGraphPackCtx {
+    pub first_rep2: u64,
+    pub base_va: u64,
+    pub dag_sem_base: u64,
+    pub fallback_cb3_va: u64,
+    pub fallback_cb4_va: u64,
+    pub boot0: u32,
+    pub is_dag: u32,
+    pub fallback_cb3_bytes: u32,
+    pub fallback_cb4_bytes: u32,
+    pub total_count: u32,
+    pub _pad: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<GclGraphPackCtx>() == 64);
+};
+
+/// Packs a contiguous slice of graph nodes (`items[start_idx..]`) into a 2 MiB staging
+/// buffer (`stage_words`), writing each node's CB0 header + params + 64-word QMDv3 in
+/// a single pass.
+///
+/// Returns `Some((next_idx, chunk_bytes, new_wave_idx))` on success, or `None` on
+/// invalid node metadata (`code_va == 0`, bad `cb_size`, single node larger than
+/// `stage_words`, or spec build error).
+#[allow(clippy::too_many_arguments)]
+pub fn pack_graph_chunk(
+    ctx: &GclGraphPackCtx,
+    items: &[GclLaunchEx],
+    metas: &[GclBatchMeta],
+    node_cb_off: &[u32],
+    node_cb_size: &[u32],
+    node_qmd_off: &[u32],
+    start_idx: usize,
+    mut wave_idx: u32,
+    stage_words: &mut [u32],
+) -> Option<(u32, u32, u32)> {
+    let count = ctx.total_count as usize;
+    if count == 0
+        || items.len() < count
+        || metas.len() < count
+        || node_cb_off.len() < count
+        || node_cb_size.len() < count
+        || node_qmd_off.len() < count
+        || start_idx > count
+    {
+        return None;
+    }
+    let stage_cap_bytes = stage_words.len().saturating_mul(4);
+    let mut chunk_used_bytes = 0usize;
+    let mut s = start_idx;
+    let is_dag = ctx.is_dag != 0;
+
+    while s < count {
+        let item = items.get(s)?;
+        let meta = metas.get(s)?;
+        if meta.code_va == 0 {
+            return None;
+        }
+        let cb_sz = get_u32(node_cb_size, s) as usize;
+        if cb_sz < GCL_CB0_HDR_BYTES as usize
+            || cb_sz > GCL_MAX_CB0_BYTES as usize
+            || (cb_sz & 255) != 0
+        {
+            return None;
+        }
+        let need = cb_sz.checked_add(GCL_QMD_STRIDE_BYTES as usize)?;
+        if need > stage_cap_bytes {
+            return None;
+        }
+        if chunk_used_bytes.checked_add(need)? > stage_cap_bytes {
+            break;
+        }
+
+        let va_cb = ctx.base_va.wrapping_add(get_u32(node_cb_off, s) as u64);
+        let cb_word_start = chunk_used_bytes / 4;
+        let cb_word_len = cb_sz / 4;
+        let cb_word_end = cb_word_start.checked_add(cb_word_len)?;
+        let cb_slice = stage_words.get_mut(cb_word_start..cb_word_end)?;
+        if !fill_cb0_header(cb_slice, item.block, item.grid, va_cb) {
+            return None;
+        }
+        let pbytes = item.param_bytes as usize;
+        if pbytes > 0 && pbytes <= GCL_MAX_PARAM_BYTES as usize {
+            let mut off = 0usize;
+            let mut widx = (GCL_CB0_HDR_BYTES as usize) / 4;
+            while off + 4 <= pbytes {
+                let b0 = item.params.get(off).copied().unwrap_or(0);
+                let b1 = item.params.get(off + 1).copied().unwrap_or(0);
+                let b2 = item.params.get(off + 2).copied().unwrap_or(0);
+                let b3 = item.params.get(off + 3).copied().unwrap_or(0);
+                set_u32(cb_slice, widx, u32::from_le_bytes([b0, b1, b2, b3]));
+                off += 4;
+                widx += 1;
+            }
+            if off < pbytes {
+                let mut tail = [0u8; 4];
+                let mut t = 0usize;
+                while off + t < pbytes && t < 4 {
+                    tail[t] = item.params.get(off + t).copied().unwrap_or(0);
+                    t += 1;
+                }
+                set_u32(cb_slice, widx, u32::from_le_bytes(tail));
+            }
+        }
+        chunk_used_bytes = chunk_used_bytes.saturating_add(cb_sz);
+
+        let qmd_word_start = chunk_used_bytes / 4;
+        let qmd_word_end = qmd_word_start.checked_add(64)?;
+        let node_in = GclGraphNodeInput {
+            block: item.block,
+            grid: item.grid,
+            shared_bytes: item.shared_bytes,
+            regs_packed: item.regs,
+            lmem_bytes: item.lmem_bytes,
+            boot0: ctx.boot0,
+            cb0_va: va_cb,
+            cb0_size: cb_sz as u32,
+            node_idx: s as u32,
+            code_va: meta.code_va,
+            code_bytes: meta.code_bytes,
+            is_dag: ctx.is_dag,
+            first_rep2: ctx.first_rep2,
+            rep3: item.rep[3],
+            base_va: ctx.base_va,
+            dag_sem_base: ctx.dag_sem_base,
+            wave_idx,
+            cb2_bytes: meta.cb2_bytes,
+            cb2_va: meta.cb2_va,
+            cb3_va: meta.cb3_va,
+            cb3_bytes: meta.cb3_bytes,
+            fallback_cb3_bytes: ctx.fallback_cb3_bytes,
+            fallback_cb3_va: ctx.fallback_cb3_va,
+            cb4_va: meta.cb4_va,
+            cb4_bytes: meta.cb4_bytes,
+            fallback_cb4_bytes: ctx.fallback_cb4_bytes,
+            fallback_cb4_va: ctx.fallback_cb4_va,
+        };
+        let spec = build_graph_node_spec(&node_in, node_qmd_off)?;
+        let qmd_slice = stage_words.get_mut(qmd_word_start..qmd_word_end)?;
+        if !build_qmd_node(qmd_slice, &spec) {
+            return None;
+        }
+        chunk_used_bytes = chunk_used_bytes.saturating_add(GCL_QMD_STRIDE_BYTES as usize);
+
+        if is_dag && (item.rep[3] & DAG_FLAG_WAVE_JOIN) != 0 {
+            wave_idx = wave_idx.wrapping_add(1);
+        }
+        s += 1;
+    }
+
+    Some((s as u32, chunk_used_bytes as u32, wave_idx))
+}
+
 /// Computes 256-byte-aligned CB0 and QMD offsets for each node in a graph.
 ///
 /// Returns `Some(total_bytes)` on success, or `None` on empty input,
@@ -1038,6 +1239,80 @@ pub unsafe extern "C" fn gcl_rs_graph_build_node_spec(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_rs_graph_pack_chunk(
+    ctx: *const GclGraphPackCtx,
+    items: *const GclLaunchEx,
+    metas: *const GclBatchMeta,
+    node_cb_off: *const u32,
+    node_cb_size: *const u32,
+    node_qmd_off: *const u32,
+    start_idx: u32,
+    io_wave_idx: *mut u32,
+    stage_buf: *mut u32,
+    stage_cap_bytes: u32,
+    out_next_idx: *mut u32,
+    out_chunk_bytes: *mut u32,
+) -> u32 {
+    if ctx.is_null()
+        || !ctx.is_aligned()
+        || items.is_null()
+        || !items.is_aligned()
+        || metas.is_null()
+        || !metas.is_aligned()
+        || node_cb_off.is_null()
+        || !node_cb_off.is_aligned()
+        || node_cb_size.is_null()
+        || !node_cb_size.is_aligned()
+        || node_qmd_off.is_null()
+        || !node_qmd_off.is_aligned()
+        || io_wave_idx.is_null()
+        || !io_wave_idx.is_aligned()
+        || stage_buf.is_null()
+        || !stage_buf.is_aligned()
+        || out_next_idx.is_null()
+        || !out_next_idx.is_aligned()
+        || out_chunk_bytes.is_null()
+        || !out_chunk_bytes.is_aligned()
+        || stage_cap_bytes < 4
+    {
+        return 0;
+    }
+    let c = unsafe { &*ctx };
+    let n = c.total_count as usize;
+    if n == 0 {
+        return 0;
+    }
+    let items_s = unsafe { core::slice::from_raw_parts(items, n) };
+    let metas_s = unsafe { core::slice::from_raw_parts(metas, n) };
+    let cb_off_s = unsafe { core::slice::from_raw_parts(node_cb_off, n) };
+    let cb_sz_s = unsafe { core::slice::from_raw_parts(node_cb_size, n) };
+    let qmd_off_s = unsafe { core::slice::from_raw_parts(node_qmd_off, n) };
+    let stage_words = unsafe { core::slice::from_raw_parts_mut(stage_buf, (stage_cap_bytes / 4) as usize) };
+    let wave_in = unsafe { *io_wave_idx };
+    match pack_graph_chunk(
+        c,
+        items_s,
+        metas_s,
+        cb_off_s,
+        cb_sz_s,
+        qmd_off_s,
+        start_idx as usize,
+        wave_in,
+        stage_words,
+    ) {
+        Some((next_idx, chunk_bytes, new_wave)) => {
+            unsafe {
+                io_wave_idx.write(new_wave);
+                out_next_idx.write(next_idx);
+                out_chunk_bytes.write(chunk_bytes);
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_rs_pb_emit_sem_execute(
     out: *mut u32,
     cap: u32,
@@ -1729,5 +2004,155 @@ mod tests {
         assert_eq!(spec_lin_last.is_last_batch, 1);
         assert_eq!(spec_lin_last.dep_action, 0);
         assert_eq!(spec_lin_last.next_qmd_va, 0);
+    }
+
+    #[test]
+    fn graph_pack_chunk_multi_chunk_and_dag_wave() {
+        let mut items = [GclLaunchEx {
+            magic: 0,
+            grid: [4, 2, 1],
+            block: [64, 1, 1],
+            shared_bytes: 512,
+            regs: 32,
+            lmem_bytes: 0,
+            prog_id: 1,
+            buf_count: 0,
+            param_bytes: 13,
+            buf_ids: [0; 8],
+            buf_offs: [0; 8],
+            params: [0u8; 4096],
+            rep: [0; 4],
+        }; 3];
+        // Write 13 non-word-aligned param bytes into node 0 and 8 bytes into node 1
+        for k in 0..13usize {
+            items[0].params[k] = (0xA0 + k) as u8;
+        }
+        items[1].param_bytes = 8;
+        items[1].params[0..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        items[2].param_bytes = 0;
+
+        // DAG wave join on node 0 -> increments wave_idx from 0 to 1 for node 1
+        items[0].rep[3] = DAG_FLAG_WAVE_JOIN | DAG_FLAG_TAIL_SEM | (2u64 << DAG_SEM_SHIFT) | 1u64;
+        items[1].rep[3] = DAG_FLAG_TAIL_SEM | (3u64 << DAG_SEM_SHIFT) | 2u64;
+        items[2].rep[3] = 0xFFFF;
+
+        let metas = [
+            GclBatchMeta {
+                code_va: 0xBF80_6000_00,
+                cb2_va: 0xBF80_4000_00,
+                cb2_bytes: 64,
+                cb3_bytes: 0,
+                cb3_va: 0,
+                cb4_va: 0,
+                cb4_bytes: 0,
+                code_bytes: 512,
+            },
+            GclBatchMeta {
+                code_va: 0xBF80_6010_00,
+                cb2_va: 0,
+                cb2_bytes: 0,
+                cb3_bytes: 32,
+                cb3_va: 0xBF80_4400_00,
+                cb4_va: 0,
+                cb4_bytes: 0,
+                code_bytes: 256,
+            },
+            GclBatchMeta {
+                code_va: 0xBF80_6020_00,
+                cb2_va: 0,
+                cb2_bytes: 0,
+                cb3_bytes: 0,
+                cb3_va: 0,
+                cb4_va: 0,
+                cb4_bytes: 0,
+                code_bytes: 256,
+            },
+        ];
+
+        let pbytes = [items[0].param_bytes, items[1].param_bytes, items[2].param_bytes];
+        let mut cb_off = [0u32; 3];
+        let mut cb_sz = [0u32; 3];
+        let mut qmd_off = [0u32; 3];
+        let total = layout_graph_nodes(&pbytes, &mut cb_off, &mut cb_sz, &mut qmd_off).unwrap();
+        // Each node is 512B CB0 + 256B QMD = 768B; total = 2304B
+        assert_eq!(total, 2304);
+
+        let ctx = GclGraphPackCtx {
+            first_rep2: 0,
+            base_va: 0xBF82_8000_00,
+            dag_sem_base: 0xBF82_8010_00,
+            fallback_cb3_va: 0xBF80_4100_00,
+            fallback_cb4_va: 0xBF80_4200_00,
+            boot0: BOOT0_GA102,
+            is_dag: 1,
+            fallback_cb3_bytes: 128,
+            fallback_cb4_bytes: 64,
+            total_count: 3,
+            _pad: 0,
+        };
+
+        // Stage cap of 1536 bytes fits exactly 2 nodes (2 * 768 = 1536), forcing a 2-chunk split!
+        let mut stage = [0u32; 1536 / 4];
+        let (next1, bytes1, wave1) = pack_graph_chunk(
+            &ctx, &items, &metas, &cb_off, &cb_sz, &qmd_off, 0, 0, &mut stage,
+        )
+        .unwrap();
+        assert_eq!(next1, 2);
+        assert_eq!(bytes1, 1536);
+        assert_eq!(wave1, 1);
+
+        // Verify node 0 CB0 header, 13-byte params at 0x160 (word 88), and QMD at word 128
+        assert_eq!(stage[0], 64);
+        assert_eq!(stage[3], 4);
+        assert_eq!(stage[88], u32::from_le_bytes([0xA0, 0xA1, 0xA2, 0xA3]));
+        assert_eq!(stage[91], u32::from_le_bytes([0xAC, 0, 0, 0]));
+        assert_eq!(stage[128 + 48], 0xBF80_6000_00u64 as u32);
+
+        // Verify node 1 QMD (at offset 768 + 512 = 1280 -> word 320) got wave_idx=1 -> sem_val=(1>>1)+1=1
+        assert_eq!(stage[320 + 26], 1);
+
+        // Pack remaining node 2 via FFI entry point
+        let mut wave_ffi = wave1;
+        let mut next2 = 0u32;
+        let mut bytes2 = 0u32;
+        unsafe {
+            assert_eq!(
+                gcl_rs_graph_pack_chunk(
+                    &ctx,
+                    items.as_ptr(),
+                    metas.as_ptr(),
+                    cb_off.as_ptr(),
+                    cb_sz.as_ptr(),
+                    qmd_off.as_ptr(),
+                    next1,
+                    &mut wave_ffi,
+                    stage.as_mut_ptr(),
+                    1536,
+                    &mut next2,
+                    &mut bytes2,
+                ),
+                1
+            );
+        }
+        assert_eq!(next2, 3);
+        assert_eq!(bytes2, 768);
+        assert_eq!(wave_ffi, 1);
+        // Node 2 is last batch -> qmd[11] bit 16 set
+        assert_ne!(stage[128 + 11] & (1u32 << 16), 0);
+
+        // Reject missing code_va == 0
+        let mut bad_metas = metas;
+        bad_metas[1].code_va = 0;
+        assert!(pack_graph_chunk(
+            &ctx, &items, &bad_metas, &cb_off, &cb_sz, &qmd_off, 0, 0, &mut stage
+        )
+        .is_none());
+
+        // Reject stage too small for a single node
+        let mut tiny = [0u32; 64];
+        assert!(pack_graph_chunk(
+            &ctx, &items, &metas, &cb_off, &cb_sz, &qmd_off, 0, 0, &mut tiny
+        )
+        .is_none());
     }
 }

@@ -565,12 +565,37 @@ static int gcl_independent_graph(gcl_drv_dev *dc, CUstream stream) {
 static inline CUresult gcl_wait_ce2_tag(gcl_drv_dev *dc, uint32_t tag) {
     if (!tag || !dc->um_ready) return CUDA_SUCCESS;
     volatile uint32_t *ce2_sem = (volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x380);
-    ULONGLONG t0 = GetTickCount64();
+    if ((int32_t)(*ce2_sem - tag) >= 0) return CUDA_SUCCESS;
+    static LONGLONG g_ce2_spin_250us_ticks = 0;
     uint32_t spins = 0U;
+    LONGLONG q_start = 0;
+    int past_spin_budget = 0;
+    ULONGLONG t0 = 0ULL;
     while ((int32_t)(*ce2_sem - tag) < 0) {
+        _mm_pause();
         if ((++spins & 1023U) == 0U) {
-            if (GetTickCount64() - t0 >= 3000ULL) return 719 /* (CUresult)719 */;
-            _mm_pause();
+            if (!past_spin_budget) {
+                LONGLONG budget = g_ce2_spin_250us_ticks;
+                if (!budget) {
+                    LARGE_INTEGER qf;
+                    QueryPerformanceFrequency(&qf);
+                    budget = (qf.QuadPart >= 4000LL) ? (qf.QuadPart / 4000LL) : 1LL;
+                    g_ce2_spin_250us_ticks = budget;
+                }
+                LARGE_INTEGER qn;
+                QueryPerformanceCounter(&qn);
+                if (!q_start) {
+                    q_start = qn.QuadPart;
+                } else if (qn.QuadPart - q_start >= budget || spins >= 65536U) {
+                    past_spin_budget = 1;
+                }
+            }
+            if (past_spin_budget && (spins & 4095U) == 0U) {
+                ULONGLONG now = GetTickCount64();
+                if (!t0) t0 = now;
+                else if (now - t0 >= 3000ULL) return 719 /* (CUresult)719 */;
+                Sleep(0);
+            }
         }
     }
     return CUDA_SUCCESS;
@@ -1103,7 +1128,14 @@ enum {
     GCL_RS_REPLAY_MODE_VRAM_SEG         = 2U,
     GCL_RS_REPLAY_MODE_FAST_SINGLE      = 3U,
     GCL_RS_REPLAY_MODE_BATCH_SYNC       = 4U,
-    GCL_RS_REPLAY_MODE_BATCH_ASYNC_TAIL = 5U
+    GCL_RS_REPLAY_MODE_BATCH_ASYNC_TAIL = 5U,
+    GCL_RS_REPLAY_MODE_UM_SINGLE        = 6U
+};
+enum {
+    GCL_RS_REPLAY_FLG_RESPECT_STREAM    = (1U << 0),
+    GCL_RS_REPLAY_FLG_UM_RING_READY     = (1U << 1),
+    GCL_RS_REPLAY_FLG_NO_UM_GPFIFO      = (1U << 2),
+    GCL_RS_REPLAY_FLG_INK_WATCH         = (1U << 3)
 };
 typedef struct {
     uint32_t node_count;
@@ -1174,6 +1206,7 @@ extern int32_t gcl_cuda_rs_graph_plan_instantiate(const gcl_rs_graph_inst_in *in
 extern int32_t gcl_cuda_rs_graph_plan_launch_path(const gcl_rs_graph_lp_in *inp, gcl_rs_graph_lp_out *out);
 extern int32_t gcl_cuda_rs_graph_topo_sort(uint32_t node_count, const uint32_t *edges, size_t edge_count, uint32_t *out_order, size_t order_cap, uint32_t *out_levels, size_t levels_cap, gcl_rs_graph_topo_res *out_res);
 extern int32_t gcl_cuda_rs_graph_plan_replay_run(const gcl_rs_graph_node_meta *window, size_t window_len, uint32_t window_off, uint32_t total_count, uint32_t max_batch, int32_t respect_stream_boundary, gcl_rs_graph_replay_plan *out);
+extern int32_t gcl_cuda_rs_graph_plan_replay_run_ex(const gcl_rs_graph_node_meta *window, size_t window_len, uint32_t window_off, uint32_t total_count, uint32_t max_batch, uint32_t flags, gcl_rs_graph_replay_plan *out);
 
 /* dev_arch Stage 4 FFI */
 extern uint64_t gcl_cuda_rs_mem_info_headroom(uint64_t total_vram_bytes);
@@ -10162,9 +10195,18 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
             }
             else if (a->kind == 2) ar = cuMemcpyDtoH_v2((void *)(uintptr_t)a->dst, (CUdeviceptr)a->src, a->len);
             else if (a->kind == 3) {
-                if (dc->hw_pending) g_sync_why = "graph_h2d";
-                ar = (dc->hw_pending ? sync_dev_hw(g->dev) : CUDA_SUCCESS);
-                if (ar == CUDA_SUCCESS) ar = cuMemcpyHtoD_v2((CUdeviceptr)a->dst, (const void *)(uintptr_t)a->src, a->len);
+                int async_h2d_ok = (dc->um_ready && dc->um.push_va != 0ULL && (a->len & 3ULL) == 0ULL) &&
+                    ((a->len >= 4U && a->len <= 256U && (a->dst & 3ULL) == 0ULL && gcl_w32_on()) ||
+                     (a->len >= 16U && a->len <= (256U * 1024U) && (a->dst & 15ULL) == 0ULL));
+                if (a->len == 0U) {
+                    ar = CUDA_SUCCESS;
+                } else if (async_h2d_ok) {
+                    ar = cuMemcpyHtoDAsync_v2_impl((CUdeviceptr)a->dst, (const void *)(uintptr_t)a->src, a->len, hStream);
+                } else {
+                    if (dc->hw_pending) g_sync_why = "graph_h2d";
+                    ar = (dc->hw_pending ? sync_dev_hw(g->dev) : CUDA_SUCCESS);
+                    if (ar == CUDA_SUCCESS) ar = cuMemcpyHtoD_v2((CUdeviceptr)a->dst, (const void *)(uintptr_t)a->src, a->len);
+                }
             }
             else if (a->kind == 4) {
                 if (a->h > 1U && a->sp > a->w) {
@@ -10759,9 +10801,17 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
             rwin[wi].dev_idx = (uint8_t)g->dev;
             rwin[wi].seg_handle = g->seg_handle[gi];
         }
+        int um_ring_ready = (dc->um_ready && dc->um.push_va != 0ULL &&
+                             dc->um.push_bytes >= 8192U &&
+                             dc->um.cb_bytes >= (64U * 8192U) &&
+                             dc->um.qmd_bytes >= (64U * 4096U)) ? 1 : 0;
+        uint32_t rflags = 0U;
+        if (um_ring_ready) rflags |= GCL_RS_REPLAY_FLG_UM_RING_READY;
+        if (gcl_env_flags() & GCL_ENV_NO_UM_GPFIFO) rflags |= GCL_RS_REPLAY_FLG_NO_UM_GPFIFO;
+        if (gcl_env_flags() & GCL_ENV_INK_WATCH) rflags |= GCL_RS_REPLAY_FLG_INK_WATCH;
         gcl_rs_graph_replay_plan rplan;
         memset(&rplan, 0, sizeof(rplan));
-        gcl_cuda_rs_graph_plan_replay_run(rwin, (size_t)avail, off, g->count, gcap, 0, &rplan);
+        gcl_cuda_rs_graph_plan_replay_run_ex(rwin, (size_t)avail, off, g->count, gcap, rflags, &rplan);
         uint32_t chunk = rplan.run_len ? rplan.run_len : 1U;
         dc->last_kern_fn = g->node_fn[off];
         int use_dev_cs = dc->dev_cs_init;
@@ -10770,7 +10820,56 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
          * returns. FAST blocks until completion. Use a tagged asynchronous
          * submission for the final run, even for one kernel. */
         int async_tail = (int)rplan.async_tail;
-        if (rplan.exec_mode == GCL_RS_REPLAY_MODE_FAST_SINGLE) {
+        if (rplan.exec_mode == GCL_RS_REPLAY_MODE_UM_SINGLE) {
+            gp_k1++;
+            CUfunction fnh = g->node_fn[off];
+            gcl_rs_func_info fn;
+            memset(&fn, 0, sizeof(fn));
+            uint32_t pid_d = 0U;
+            uint64_t cva_d = 0ULL, cb2_d = 0ULL;
+            gcl_rs_mod_dev_const dc_mod;
+            memset(&dc_mod, 0, sizeof(dc_mod));
+            int has_fn = (fnh && gcl_cuda_rs_mod_func_get_info((uint64_t)(uintptr_t)fnh, &fn) == CUDA_SUCCESS);
+            if (has_fn) {
+                (void)gcl_cuda_rs_mod_func_get_loaded_dev((uint64_t)(uintptr_t)fnh, g->dev, &pid_d, &cva_d, &cb2_d);
+                if (fn.mod_handle) (void)gcl_cuda_rs_mod_get_dev_const(fn.mod_handle, g->dev, &dc_mod);
+            }
+            if (dc->nbatch) {
+                CUresult fr = flush_dev_batch_impl(g->dev);
+                if (fr != CUDA_SUCCESS) {
+                    if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
+                    return fr;
+                }
+            }
+            dc->batch[0] = g->nodes[off];
+            dc->batch_code_va[0] = cva_d;
+            dc->batch_code_bytes[0] = has_fn ? (uint32_t)fn.text_sz : 0U;
+            dc->batch_cb2_va[0] = cb2_d;
+            dc->batch_cb2_sz[0] = has_fn ? (uint32_t)fn.c2_sz : 0U;
+            dc->batch_cb3_va[0] = dc_mod.cb3_va;
+            dc->batch_cb3_sz[0] = dc_mod.cb3_va ? (uint32_t)dc_mod.cb3_sz : 0U;
+            dc->batch_cb4_va[0] = dc_mod.cb4_va;
+            dc->batch_cb4_sz[0] = dc_mod.cb4_va ? (uint32_t)dc_mod.cb4_sz : 0U;
+            dc->batch_stream[0] = hStream;
+            dc->batch_ext_cb_va[0] = 0ULL;
+            dc->batch_ext_cb_sz[0] = 0U;
+            dc->batch_ext_cb_slot[0] = -1;
+            dc->nbatch = 1U;
+            InterlockedIncrement(&g_any_batch);
+            if (async_tail) dc->um_dirty = 1;
+            CUresult um_rc = flush_dev_batch_impl(g->dev);
+            if (um_rc != CUDA_SUCCESS) {
+                if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
+                return um_rc;
+            }
+            if (dc->hw_pending && dc->pending_tag) {
+                gcl_stream_mark_gr(hStream, dc->um_epoch, dc->pending_tag);
+                dc->nb_graph_tag = gcl_stream_is_nb_raw(hStream) ? dc->pending_tag : 0U;
+                dc->nb_graph_stream = (uint64_t)(uintptr_t)hStream;
+                dc->nb_graph_epoch = dc->um_epoch;
+                dc->ce_upload_stream = 0;
+            }
+        } else if (rplan.exec_mode == GCL_RS_REPLAY_MODE_FAST_SINGLE) {
             gp_k1++;
             if (!gcl_ioctl(dc->h, IOCTL_GCL6_LAUNCH_FAST,
                                  &g->nodes[off], sizeof(GCL6_LAUNCH_EX),

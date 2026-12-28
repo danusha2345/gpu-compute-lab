@@ -1843,6 +1843,35 @@ pub extern "C" fn gcl_cuda_rs_graph_plan_replay_run(
     1
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_graph_plan_replay_run_ex(
+    window: *const crate::graph_exec::GraphNodeMeta,
+    window_len: usize,
+    window_off: u32,
+    total_count: u32,
+    max_batch: u32,
+    flags: u32,
+    out: *mut crate::graph_exec::GraphReplayRunPlan,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    let Some(win) = (unsafe { slice_from_raw(window, window_len) }) else {
+        return 0;
+    };
+    let res = crate::graph_exec::plan_host_replay_run_ex(
+        win,
+        window_off,
+        total_count,
+        max_batch,
+        flags,
+    );
+    unsafe {
+        *out = res;
+    }
+    1
+}
+
 // --- dev_arch Stage 4 FFI ---
 
 #[unsafe(no_mangle)]

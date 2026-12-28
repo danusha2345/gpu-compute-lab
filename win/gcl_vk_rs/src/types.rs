@@ -49,12 +49,17 @@ pub const VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: u32 = 8;
 pub const VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO: u32 = 9;
 pub const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: u32 = 12;
 pub const VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO: u32 = 14;
+pub const VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO: u32 = 15;
 pub const VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO: u32 = 16;
+pub const VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO: u32 = 28;
 pub const VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO: u32 = 29;
 pub const VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO: u32 = 30;
+pub const VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO: u32 = 37;
+pub const VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO: u32 = 38;
 pub const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
 pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
 pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
+pub const VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO: u32 = 43;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1_000_059_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1_000_059_001;
 pub const VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2: u32 = 1_000_059_005;
@@ -91,6 +96,15 @@ pub const VK_FENCE_CREATE_SIGNALED_BIT: u32 = 0x0000_0001;
 // VkPipelineBindPoint
 pub const VK_PIPELINE_BIND_POINT_GRAPHICS: u32 = 0;
 pub const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
+
+// VkFormat
+pub const VK_FORMAT_R8G8B8A8_UNORM: u32 = 37;
+pub const VK_FORMAT_B8G8R8A8_UNORM: u32 = 44;
+
+// VkAttachmentLoadOp
+pub const VK_ATTACHMENT_LOAD_OP_LOAD: u32 = 0;
+pub const VK_ATTACHMENT_LOAD_OP_CLEAR: u32 = 1;
+pub const VK_ATTACHMENT_LOAD_OP_DONT_CARE: u32 = 2;
 
 // Vendor IDs
 pub const VENDOR_ID_NVIDIA: u32 = 0x10DE;
@@ -156,9 +170,23 @@ pub struct VkBaseOutStructure {
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct VkOffset2D {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct VkExtent2D {
     pub width: u32,
     pub height: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct VkRect2D {
+    pub offset: VkOffset2D,
+    pub extent: VkExtent2D,
 }
 
 #[repr(C)]

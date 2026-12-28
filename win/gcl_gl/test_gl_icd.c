@@ -99,6 +99,12 @@ typedef void           (APIENTRY *PFN_glDeleteShader)(GLuint);
 typedef void           (APIENTRY *PFN_glDeleteProgram)(GLuint);
 typedef void           (APIENTRY *PFN_glDispatchCompute)(GLuint, GLuint, GLuint);
 typedef void           (APIENTRY *PFN_glMemoryBarrier)(GLbitfield);
+typedef void           (APIENTRY *PFN_glViewport)(GLint, GLint, GLsizei, GLsizei);
+typedef void           (APIENTRY *PFN_glClearColor)(float, float, float, float);
+typedef void           (APIENTRY *PFN_glClear)(GLbitfield);
+typedef void           (APIENTRY *PFN_glDrawArrays)(GLenum, GLint, GLsizei);
+typedef void           (APIENTRY *PFN_glReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *);
+typedef void           (APIENTRY *PFN_glDeleteFramebuffers)(GLsizei, const GLuint *);
 
 #define GL_VENDOR                    0x1F00
 #define GL_RENDERER                  0x1F01
@@ -132,6 +138,8 @@ typedef void           (APIENTRY *PFN_glMemoryBarrier)(GLbitfield);
 #define GL_COMPILE_STATUS            0x8B81
 #define GL_LINK_STATUS               0x8B82
 #define GL_SHADER_STORAGE_BARRIER_BIT 0x00002000
+#define GL_COLOR_BUFFER_BIT          0x00004000
+#define GL_TRIANGLES                 0x0004
 
 #define WGL_DRAW_TO_WINDOW_ARB             0x2001
 #define WGL_SUPPORT_OPENGL_ARB             0x2010
@@ -549,6 +557,52 @@ int main(void) {
     pglDeleteMemObj(1, &mem_obj);
     CHECK(pglIsMemObj(mem_obj) == 0, "glDeleteMemoryObjectsEXT");
     CHECK(pglGetError() == 0, "GL_EXT_memory_object_win32 cleanup no errors");
+
+    /* 6e. 64x64 RGBA8 FBO clear + triangle rasterization + glReadPixels verification */
+    PFN_glViewport           pglViewport     = (PFN_glViewport)pDrvGetProcAddress("glViewport");
+    PFN_glClearColor         pglClearColor   = (PFN_glClearColor)pDrvGetProcAddress("glClearColor");
+    PFN_glClear              pglClear        = (PFN_glClear)pDrvGetProcAddress("glClear");
+    PFN_glDrawArrays         pglDrawArrays   = (PFN_glDrawArrays)pDrvGetProcAddress("glDrawArrays");
+    PFN_glReadPixels         pglReadPixels   = (PFN_glReadPixels)pDrvGetProcAddress("glReadPixels");
+    PFN_glDeleteFramebuffers pglDelFBOs      = (PFN_glDeleteFramebuffers)pDrvGetProcAddress("glDeleteFramebuffers");
+    CHECK(pglViewport && pglClearColor && pglClear && pglDrawArrays && pglReadPixels && pglDelFBOs,
+          "glViewport / glClearColor / glClear / glDrawArrays / glReadPixels procs present");
+
+    GLuint r_tex = 0, r_fbo = 0;
+    pglGenTexs(1, &r_tex);
+    pglBindTex(GL_TEXTURE_2D, r_tex);
+    pglTexImg2D(GL_TEXTURE_2D, 0, GL_RGBA8, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    pglGenFBOs(1, &r_fbo);
+    pglBindFBO(GL_FRAMEBUFFER, r_fbo);
+    pglFboTex(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r_tex, 0);
+    CHECK(pglChkFbo(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE, "64x64 raster FBO complete");
+
+    pglBindBuf(GL_ARRAY_BUFFER, 0);
+    pglViewport(0, 0, 64, 64);
+    pglClearColor(0.1f, 0.2f, 0.4f, 1.0f);
+    pglClear(GL_COLOR_BUFFER_BIT);
+    pglDrawArrays(GL_TRIANGLES, 0, 3);
+
+    static uint8_t fbo_pixels[64 * 64 * 4];
+    memset(fbo_pixels, 0, sizeof(fbo_pixels));
+    pglReadPixels(0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, fbo_pixels);
+    CHECK(pglGetError() == 0, "FBO clear/draw/readPixels no GL errors");
+
+    /* Corner (0, 0) must match glClearColor(0.1, 0.2, 0.4, 1.0) -> (26, 51, 102, 255) */
+    const uint8_t *corner_px = &fbo_pixels[0];
+    CHECK(corner_px[0] == 26 && corner_px[1] == 51 && corner_px[2] == 102 && corner_px[3] == 255,
+          "FBO corner pixel matches clear color (26,51,102,255)");
+
+    /* Center (32, 32) must be shaded by the default colored NDC triangle */
+    const uint8_t *center_px = &fbo_pixels[(32 * 64 + 32) * 4];
+    CHECK(center_px[3] == 255 && center_px[0] > 40 && center_px[1] > 40 && center_px[2] > 110 &&
+          (center_px[0] != corner_px[0] || center_px[1] != corner_px[1] || center_px[2] != corner_px[2]),
+          "FBO center pixel shaded by rasterized triangle");
+
+    pglBindFBO(GL_FRAMEBUFFER, 0);
+    pglDelFBOs(1, &r_fbo);
+    pglDelTexs(1, &r_tex);
+    printf("GL_FBO_RASTER_READPIXELS_PASS\n");
 
     /* 7. Switch to Compatibility context, swap buffers, cleanup */
     CHECK(pDrvSetContext(dummy_hdc, ctx_compat, NULL) != NULL, "DrvSetContext(ctx_compat)");

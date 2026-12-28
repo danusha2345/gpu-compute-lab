@@ -911,3 +911,140 @@ pub unsafe extern "C" fn gcl_vk_cmd_push_constants(
         st.cmd_push_constants(cmd, layout, stage_flags, offset, size, values)
     })
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_create_image_view(
+    device: *const c_void,
+    image: u64,
+    view_type: u32,
+    format: u32,
+    out_view: *mut u64,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| st.create_image_view(device, image, view_type, format, out_view))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_destroy_image_view(device: *const c_void, view: u64) {
+    GLOBAL_VK.with_lock(|st| st.destroy_image_view(device, view));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_create_render_pass(
+    device: *const c_void,
+    attachment_count: u32,
+    color_format: u32,
+    load_op: u32,
+    store_op: u32,
+    out_rp: *mut u64,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| {
+        st.create_render_pass(
+            device,
+            attachment_count,
+            color_format,
+            load_op,
+            store_op,
+            out_rp,
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_destroy_render_pass(device: *const c_void, render_pass: u64) {
+    GLOBAL_VK.with_lock(|st| st.destroy_render_pass(device, render_pass));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_create_framebuffer(
+    device: *const c_void,
+    render_pass: u64,
+    attachment_count: u32,
+    attachments: *const u64,
+    width: u32,
+    height: u32,
+    layers: u32,
+    out_fb: *mut u64,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| {
+        st.create_framebuffer(
+            device,
+            render_pass,
+            attachment_count,
+            attachments,
+            width,
+            height,
+            layers,
+            out_fb,
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_destroy_framebuffer(device: *const c_void, framebuffer: u64) {
+    GLOBAL_VK.with_lock(|st| st.destroy_framebuffer(device, framebuffer));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_create_graphics_pipeline(
+    device: *const c_void,
+    vert_shader: u64,
+    frag_shader: u64,
+    layout: u64,
+    render_pass: u64,
+    out_pipeline: *mut u64,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| {
+        st.create_graphics_pipeline(
+            device,
+            vert_shader,
+            frag_shader,
+            layout,
+            render_pass,
+            out_pipeline,
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_cmd_begin_render_pass(
+    cmd: *mut c_void,
+    render_pass: u64,
+    framebuffer: u64,
+    has_clear_color: u32,
+    clear_rgba: *const f32,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| {
+        st.cmd_begin_render_pass(cmd, render_pass, framebuffer, has_clear_color != 0, clear_rgba)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_cmd_bind_vertex_buffers(
+    cmd: *mut c_void,
+    first_binding: u32,
+    binding_count: u32,
+    buffers: *const u64,
+    offsets: *const u64,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| {
+        st.cmd_bind_vertex_buffers(cmd, first_binding, binding_count, buffers, offsets)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_cmd_draw(
+    cmd: *mut c_void,
+    vertex_count: u32,
+    instance_count: u32,
+    first_vertex: u32,
+    first_instance: u32,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| {
+        st.cmd_draw(cmd, vertex_count, instance_count, first_vertex, first_instance)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_cmd_end_render_pass(cmd: *mut c_void) -> VkResult {
+    GLOBAL_VK.with_lock(|st| st.cmd_end_render_pass(cmd))
+}

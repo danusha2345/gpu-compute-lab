@@ -5,6 +5,7 @@ pub mod extensions;
 pub mod ffi;
 pub mod glsl_to_ptx;
 pub mod pixel_format;
+pub mod raster;
 pub mod state;
 pub mod types;
 
@@ -918,5 +919,215 @@ mod tests {
         // Invalid pixel format -> GL_INVALID_ENUM
         assert_eq!(st.get_tex_image(GL_TEXTURE_2D, 0, 0xDEAD, GL_UNSIGNED_BYTE), None);
         assert_eq!(st.get_error(), GL_INVALID_ENUM);
+    }
+
+    #[test]
+    fn test_27_raster_clear_rgba8_clamping_and_fill() {
+        use crate::raster::clear_rgba8;
+        let mut fb = [0u8; 8 * 8 * 4];
+        clear_rgba8(&mut fb, 8, 8, [0.1, 0.2, 0.4, 1.0]);
+        for px in fb.chunks_exact(4) {
+            assert_eq!(px, &[26, 51, 102, 255]);
+        }
+        // Out-of-range floats clamp cleanly to [0, 255]
+        clear_rgba8(&mut fb, 8, 8, [-0.5, 1.5, f32::NAN, 0.0]);
+        assert_eq!(&fb[0..4], &[0, 255, 0, 0]);
+    }
+
+    #[test]
+    fn test_28_raster_triangle_center_and_corners() {
+        use crate::raster::{DEFAULT_TRIANGLE_VERTS, clear_rgba8, rasterize_triangle_rgba8};
+        let (w, h) = (64u32, 64u32);
+        let mut fb = [0u8; 64 * 64 * 4];
+        clear_rgba8(&mut fb, w, h, [0.1, 0.2, 0.4, 1.0]);
+        let shaded = rasterize_triangle_rgba8(
+            &mut fb,
+            w,
+            h,
+            [0, 0, 64, 64],
+            DEFAULT_TRIANGLE_VERTS[0],
+            DEFAULT_TRIANGLE_VERTS[1],
+            DEFAULT_TRIANGLE_VERTS[2],
+        );
+        assert!(shaded > 400, "expected triangle to cover >400 pixels, got {shaded}");
+
+        // Corner (0, 0) stays clear color
+        assert_eq!(&fb[0..4], &[26, 51, 102, 255]);
+        // Center (32, 32) is shaded by interpolated RGB triangle
+        let center_off = (32 * 64 + 32) * 4;
+        let c = &fb[center_off..center_off + 4];
+        assert!(c[2] > 110, "expected strong blue weight at center, got {c:?}");
+        assert!(c[0] > 40 && c[1] > 40, "expected red & green weights at center, got {c:?}");
+        assert_eq!(c[3], 255);
+    }
+
+    #[test]
+    fn test_29_raster_viewport_clipping_and_cw_winding() {
+        use crate::raster::{Vertex2D, clear_rgba8, rasterize_triangle_rgba8};
+        let (w, h) = (32u32, 32u32);
+        let mut fb = [0u8; 32 * 32 * 4];
+        clear_rgba8(&mut fb, w, h, [0.0, 0.0, 0.0, 1.0]);
+
+        // Fullscreen CW triangle restricted to viewport [8, 8, 16, 16]
+        let v0 = Vertex2D::new(-1.0, -1.0, 1.0, 1.0, 0.0, 1.0);
+        let v1 = Vertex2D::new(-1.0, 3.0, 1.0, 1.0, 0.0, 1.0);
+        let v2 = Vertex2D::new(3.0, -1.0, 1.0, 1.0, 0.0, 1.0);
+        let shaded = rasterize_triangle_rgba8(&mut fb, w, h, [8, 8, 16, 16], v0, v1, v2);
+        assert_eq!(shaded, 16 * 16);
+
+        // Outside viewport remains black
+        assert_eq!(&fb[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&fb[(7 * 32 + 7) * 4..(7 * 32 + 7) * 4 + 4], &[0, 0, 0, 255]);
+        assert_eq!(&fb[(24 * 32 + 24) * 4..(24 * 32 + 24) * 4 + 4], &[0, 0, 0, 255]);
+        // Inside viewport is yellow
+        assert_eq!(&fb[(8 * 32 + 8) * 4..(8 * 32 + 8) * 4 + 4], &[255, 255, 0, 255]);
+        assert_eq!(&fb[(23 * 32 + 23) * 4..(23 * 32 + 23) * 4 + 4], &[255, 255, 0, 255]);
+    }
+
+    #[test]
+    fn test_30_state_clear_draw_arrays_and_read_pixels_default_tri() {
+        use crate::types::{GL_COLOR_BUFFER_BIT, GL_TRIANGLES};
+        let mut st = GlState::new();
+        let ctx = st.create_layer_context(0xD000, 0);
+        st.set_context(0xD000, ctx);
+
+        let mut fb = [0u8; 64 * 64 * 4];
+        st.viewport(0, 0, 64, 64);
+        st.clear_color(0.1, 0.2, 0.4, 1.0);
+        assert!(st.clear_into(GL_COLOR_BUFFER_BIT, Some((&mut fb, 64, 64))));
+        assert!(st.draw_arrays_into(GL_TRIANGLES, 0, 3, None, Some((&mut fb, 64, 64))));
+        assert_eq!(st.draw_call_count(), 1);
+
+        let mut corner = [0u8; 4];
+        let mut center = [0u8; 4];
+        assert!(st.read_pixels_from(
+            0,
+            0,
+            1,
+            1,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            Some((&fb, 64, 64)),
+            &mut corner
+        ));
+        assert!(st.read_pixels_from(
+            32,
+            32,
+            1,
+            1,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            Some((&fb, 64, 64)),
+            &mut center
+        ));
+        assert_eq!(corner, [26, 51, 102, 255]);
+        assert_ne!(center, corner);
+        assert_eq!(center[3], 255);
+        assert_eq!(st.get_error(), GL_NO_ERROR);
+    }
+
+    #[test]
+    fn test_31_state_draw_arrays_with_vbo_vertices() {
+        use crate::types::{GL_COLOR_BUFFER_BIT, GL_TRIANGLES};
+        let mut st = GlState::new();
+        let ctx = st.create_layer_context(0xD100, 0);
+        st.set_context(0xD100, ctx);
+
+        // Build packed Vertex2D VBO: solid green fullscreen triangle
+        let verts: [[f32; 6]; 3] = [
+            [-1.0, -1.0, 0.0, 1.0, 0.0, 1.0],
+            [3.0, -1.0, 0.0, 1.0, 0.0, 1.0],
+            [-1.0, 3.0, 0.0, 1.0, 0.0, 1.0],
+        ];
+        let mut vbo = [0u8; 3 * 24];
+        for (i, v) in verts.iter().enumerate() {
+            for (j, &f) in v.iter().enumerate() {
+                let b = f.to_le_bytes();
+                let off = i * 24 + j * 4;
+                vbo[off..off + 4].copy_from_slice(&b);
+            }
+        }
+
+        let mut fb = [0u8; 16 * 16 * 4];
+        st.viewport(0, 0, 16, 16);
+        st.clear_color(1.0, 0.0, 0.0, 1.0);
+        assert!(st.clear_into(GL_COLOR_BUFFER_BIT, Some((&mut fb, 16, 16))));
+        assert!(st.draw_arrays_into(GL_TRIANGLES, 0, 3, Some(&vbo), Some((&mut fb, 16, 16))));
+
+        let mut px = [0u8; 4];
+        assert!(st.read_pixels_from(
+            8,
+            8,
+            1,
+            1,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            Some((&fb, 16, 16)),
+            &mut px
+        ));
+        assert_eq!(px, [0, 255, 0, 255]);
+        assert_eq!(st.get_error(), GL_NO_ERROR);
+    }
+
+    #[test]
+    fn test_32_state_blit_framebuffer_and_error_validation() {
+        use crate::types::{GL_COLOR_BUFFER_BIT, GL_NEAREST, GL_TRIANGLES};
+        let mut st = GlState::new();
+        let ctx = st.create_layer_context(0xD200, 0);
+        st.set_context(0xD200, ctx);
+
+        let mut src = [0u8; 16 * 16 * 4];
+        let mut dst = [0u8; 16 * 16 * 4];
+        st.clear_color(0.0, 0.5, 1.0, 1.0);
+        assert!(st.clear_into(GL_COLOR_BUFFER_BIT, Some((&mut src, 16, 16))));
+        assert!(st.blit_framebuffer_into(
+            0,
+            0,
+            16,
+            16,
+            0,
+            0,
+            16,
+            16,
+            GL_COLOR_BUFFER_BIT,
+            GL_NEAREST,
+            Some((&src, 16, 16)),
+            Some((&mut dst, 16, 16)),
+        ));
+        assert_eq!(&dst[0..4], &[0, 128, 255, 255]);
+        assert_eq!(st.get_error(), GL_NO_ERROR);
+
+        // Invalid clear mask -> GL_INVALID_VALUE
+        assert!(!st.clear_into(0xDEAD_0000, Some((&mut dst, 16, 16))));
+        assert_eq!(st.get_error(), GL_INVALID_VALUE);
+
+        // Invalid draw mode -> GL_INVALID_ENUM
+        assert!(!st.draw_arrays_into(0x9999, 0, 3, None, Some((&mut dst, 16, 16))));
+        assert_eq!(st.get_error(), GL_INVALID_ENUM);
+
+        // Negative read_pixels size -> GL_INVALID_VALUE
+        let mut out = [0u8; 4];
+        assert!(!st.read_pixels_from(
+            0,
+            0,
+            -1,
+            1,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            Some((&dst, 16, 16)),
+            &mut out
+        ));
+        assert_eq!(st.get_error(), GL_INVALID_VALUE);
+        assert!(st.draw_arrays_into(GL_TRIANGLES, 0, 0, None, Some((&mut dst, 16, 16))));
+        assert_eq!(st.get_error(), GL_NO_ERROR);
+    }
+
+    #[test]
+    fn test_33_dispatch_read_pixels_and_blit_framebuffer() {
+        assert_eq!(lookup_proc_id(b"glReadPixels"), Some(GlProcId::GlReadPixels));
+        assert_eq!(
+            lookup_proc_id(b"glBlitFramebuffer"),
+            Some(GlProcId::GlBlitFramebuffer)
+        );
     }
 }

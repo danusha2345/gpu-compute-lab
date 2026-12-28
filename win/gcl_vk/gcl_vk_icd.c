@@ -38,6 +38,9 @@ typedef struct VkCommandBuffer_T*   VkCommandBuffer;
 typedef uint64_t VkDeviceMemory;
 typedef uint64_t VkBuffer;
 typedef uint64_t VkImage;
+typedef uint64_t VkImageView;
+typedef uint64_t VkRenderPass;
+typedef uint64_t VkFramebuffer;
 typedef uint64_t VkShaderModule;
 typedef uint64_t VkPipelineLayout;
 typedef uint64_t VkPipeline;
@@ -73,14 +76,24 @@ typedef void (VKAPI_PTR *PFN_vkVoidFunction)(void);
 #define VK_MAX_DESCRIPTION_SIZE          256
 #define VK_MAX_MEMORY_TYPES              32
 #define VK_MAX_MEMORY_HEAPS              16
-#define VK_PROC_COUNT                    78
+#define VK_PROC_COUNT                    89
 
 typedef struct VkAllocationCallbacks VkAllocationCallbacks;
+
+typedef struct VkOffset2D {
+    int32_t x;
+    int32_t y;
+} VkOffset2D;
 
 typedef struct VkExtent2D {
     uint32_t width;
     uint32_t height;
 } VkExtent2D;
+
+typedef struct VkRect2D {
+    VkOffset2D offset;
+    VkExtent2D extent;
+} VkRect2D;
 
 typedef struct VkExtent3D {
     uint32_t width;
@@ -384,6 +397,116 @@ typedef struct VkComputePipelineCreateInfo {
     VkPipeline                      basePipelineHandle;
     int32_t                         basePipelineIndex;
 } VkComputePipelineCreateInfo;
+
+typedef struct VkComponentMapping {
+    uint32_t r;
+    uint32_t g;
+    uint32_t b;
+    uint32_t a;
+} VkComponentMapping;
+
+typedef struct VkImageSubresourceRange {
+    VkFlags  aspectMask;
+    uint32_t baseMipLevel;
+    uint32_t levelCount;
+    uint32_t baseArrayLayer;
+    uint32_t layerCount;
+} VkImageSubresourceRange;
+
+typedef struct VkImageViewCreateInfo {
+    VkStructureType         sType;
+    const void*             pNext;
+    VkFlags                 flags;
+    VkImage                 image;
+    uint32_t                viewType;
+    VkFormat                format;
+    VkComponentMapping      components;
+    VkImageSubresourceRange subresourceRange;
+} VkImageViewCreateInfo;
+
+typedef struct VkAttachmentDescription {
+    VkFlags  flags;
+    VkFormat format;
+    uint32_t samples;
+    uint32_t loadOp;
+    uint32_t storeOp;
+    uint32_t stencilLoadOp;
+    uint32_t stencilStoreOp;
+    uint32_t initialLayout;
+    uint32_t finalLayout;
+} VkAttachmentDescription;
+
+typedef struct VkRenderPassCreateInfo {
+    VkStructureType                sType;
+    const void*                    pNext;
+    VkFlags                        flags;
+    uint32_t                       attachmentCount;
+    const VkAttachmentDescription* pAttachments;
+    uint32_t                       subpassCount;
+    const void*                    pSubpasses;
+    uint32_t                       dependencyCount;
+    const void*                    pDependencies;
+} VkRenderPassCreateInfo;
+
+typedef struct VkFramebufferCreateInfo {
+    VkStructureType    sType;
+    const void*        pNext;
+    VkFlags            flags;
+    VkRenderPass       renderPass;
+    uint32_t           attachmentCount;
+    const VkImageView* pAttachments;
+    uint32_t           width;
+    uint32_t           height;
+    uint32_t           layers;
+} VkFramebufferCreateInfo;
+
+typedef struct VkGraphicsPipelineCreateInfo {
+    VkStructureType                        sType;
+    const void*                            pNext;
+    VkFlags                                flags;
+    uint32_t                               stageCount;
+    const VkPipelineShaderStageCreateInfo* pStages;
+    const void*                            pVertexInputState;
+    const void*                            pInputAssemblyState;
+    const void*                            pTessellationState;
+    const void*                            pViewportState;
+    const void*                            pRasterizationState;
+    const void*                            pMultisampleState;
+    const void*                            pDepthStencilState;
+    const void*                            pColorBlendState;
+    const void*                            pDynamicState;
+    VkPipelineLayout                       layout;
+    VkRenderPass                           renderPass;
+    uint32_t                               subpass;
+    VkPipeline                             basePipelineHandle;
+    int32_t                                basePipelineIndex;
+} VkGraphicsPipelineCreateInfo;
+
+typedef union VkClearColorValue {
+    float    float32[4];
+    int32_t  int32[4];
+    uint32_t uint32[4];
+} VkClearColorValue;
+
+typedef struct VkClearDepthStencilValue {
+    float    depth;
+    uint32_t stencil;
+} VkClearDepthStencilValue;
+
+typedef union VkClearValue {
+    VkClearColorValue        color;
+    VkClearDepthStencilValue depthStencil;
+} VkClearValue;
+
+typedef struct VkRenderPassBeginInfo {
+    VkStructureType     sType;
+    const void*         pNext;
+    VkRenderPass        renderPass;
+    VkFramebuffer       framebuffer;
+    VkRect2D            renderArea;
+    uint32_t            clearValueCount;
+    const VkClearValue* pClearValues;
+} VkRenderPassBeginInfo;
 
 typedef struct VkCommandPoolCreateInfo {
     VkStructureType sType;
@@ -727,6 +850,28 @@ extern VkResult gcl_vk_cmd_bind_descriptor_sets(void* cmd, uint32_t bind_point, 
                                                 uint32_t first_set, uint32_t set_count, const uint64_t* sets);
 extern VkResult gcl_vk_cmd_push_constants(void* cmd, uint64_t layout, uint32_t stage_flags,
                                           uint32_t offset, uint32_t size, const uint8_t* values);
+extern VkResult gcl_vk_create_image_view(const void* device, uint64_t image, uint32_t view_type,
+                                         uint32_t format, uint64_t* out_view);
+extern void     gcl_vk_destroy_image_view(const void* device, uint64_t view);
+extern VkResult gcl_vk_create_render_pass(const void* device, uint32_t attachment_count,
+                                          uint32_t color_format, uint32_t load_op,
+                                          uint32_t store_op, uint64_t* out_rp);
+extern void     gcl_vk_destroy_render_pass(const void* device, uint64_t render_pass);
+extern VkResult gcl_vk_create_framebuffer(const void* device, uint64_t render_pass,
+                                          uint32_t attachment_count, const uint64_t* attachments,
+                                          uint32_t width, uint32_t height, uint32_t layers,
+                                          uint64_t* out_fb);
+extern void     gcl_vk_destroy_framebuffer(const void* device, uint64_t framebuffer);
+extern VkResult gcl_vk_create_graphics_pipeline(const void* device, uint64_t vert_shader,
+                                                uint64_t frag_shader, uint64_t layout,
+                                                uint64_t render_pass, uint64_t* out_pipeline);
+extern VkResult gcl_vk_cmd_begin_render_pass(void* cmd, uint64_t render_pass, uint64_t framebuffer,
+                                             uint32_t has_clear_color, const float* clear_rgba);
+extern VkResult gcl_vk_cmd_bind_vertex_buffers(void* cmd, uint32_t first_binding, uint32_t binding_count,
+                                               const uint64_t* buffers, const uint64_t* offsets);
+extern VkResult gcl_vk_cmd_draw(void* cmd, uint32_t vertex_count, uint32_t instance_count,
+                                uint32_t first_vertex, uint32_t first_instance);
+extern VkResult gcl_vk_cmd_end_render_pass(void* cmd);
 
 /* Optional dynamic nvcuda.dll probe & live VRAM backing for GCL6 GPUs */
 typedef uint64_t CUdeviceptr;
@@ -1392,6 +1537,130 @@ VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements(
 VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory(
     VkDevice device, VkImage image, VkDeviceMemory memory, VkDeviceSize memoryOffset) {
     return gcl_vk_bind_image_memory((const void*)device, image, memory, memoryOffset);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateImageView(
+    VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkImageView* pView) {
+    (void)pAllocator;
+    if (!pCreateInfo || !pView) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    return gcl_vk_create_image_view((const void*)device, pCreateInfo->image,
+                                    pCreateInfo->viewType, pCreateInfo->format, pView);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyImageView(
+    VkDevice device, VkImageView imageView, const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    gcl_vk_destroy_image_view((const void*)device, imageView);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(
+    VkDevice device, const VkRenderPassCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkRenderPass* pRenderPass) {
+    (void)pAllocator;
+    if (!pCreateInfo || !pRenderPass) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    uint32_t fmt = 37u; /* VK_FORMAT_R8G8B8A8_UNORM */
+    uint32_t load_op = 1u; /* VK_ATTACHMENT_LOAD_OP_CLEAR */
+    uint32_t store_op = 0u;
+    if (pCreateInfo->attachmentCount > 0 && pCreateInfo->pAttachments) {
+        fmt = pCreateInfo->pAttachments[0].format;
+        load_op = pCreateInfo->pAttachments[0].loadOp;
+        store_op = pCreateInfo->pAttachments[0].storeOp;
+    }
+    return gcl_vk_create_render_pass((const void*)device, pCreateInfo->attachmentCount,
+                                     fmt, load_op, store_op, pRenderPass);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyRenderPass(
+    VkDevice device, VkRenderPass renderPass, const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    gcl_vk_destroy_render_pass((const void*)device, renderPass);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
+    VkDevice device, const VkFramebufferCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkFramebuffer* pFramebuffer) {
+    (void)pAllocator;
+    if (!pCreateInfo || !pFramebuffer) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    return gcl_vk_create_framebuffer((const void*)device,
+                                     pCreateInfo->renderPass,
+                                     pCreateInfo->attachmentCount,
+                                     pCreateInfo->pAttachments,
+                                     pCreateInfo->width,
+                                     pCreateInfo->height,
+                                     pCreateInfo->layers,
+                                     pFramebuffer);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyFramebuffer(
+    VkDevice device, VkFramebuffer framebuffer, const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    gcl_vk_destroy_framebuffer((const void*)device, framebuffer);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
+    VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
+    const VkGraphicsPipelineCreateInfo* pCreateInfos, const VkAllocationCallbacks* pAllocator,
+    VkPipeline* pPipelines) {
+    (void)pipelineCache;
+    (void)pAllocator;
+    if (!pCreateInfos || !pPipelines || createInfoCount == 0) return VK_ERROR_OUT_OF_HOST_MEMORY;
+    for (uint32_t i = 0; i < createInfoCount; i++) {
+        VkShaderModule vert_sh = 0;
+        VkShaderModule frag_sh = 0;
+        if (pCreateInfos[i].stageCount > 0 && pCreateInfos[i].pStages) {
+            for (uint32_t s = 0; s < pCreateInfos[i].stageCount; s++) {
+                uint32_t stage = pCreateInfos[i].pStages[s].stage;
+                VkShaderModule mod = pCreateInfos[i].pStages[s].module;
+                if (stage == 0x00000001u) {
+                    vert_sh = mod;
+                } else if (stage == 0x00000010u) {
+                    frag_sh = mod;
+                } else if (vert_sh == 0) {
+                    vert_sh = mod;
+                } else if (frag_sh == 0) {
+                    frag_sh = mod;
+                }
+            }
+        }
+        VkResult rc = gcl_vk_create_graphics_pipeline((const void*)device,
+                                                      vert_sh,
+                                                      frag_sh,
+                                                      pCreateInfos[i].layout,
+                                                      pCreateInfos[i].renderPass,
+                                                      &pPipelines[i]);
+        if (rc != VK_SUCCESS) return rc;
+    }
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
+    VkCommandBuffer commandBuffer, const VkRenderPassBeginInfo* pRenderPassBegin, uint32_t contents) {
+    (void)contents;
+    if (!pRenderPassBegin) return;
+    uint32_t has_clear = (pRenderPassBegin->clearValueCount > 0 && pRenderPassBegin->pClearValues != NULL) ? 1u : 0u;
+    const float* rgba = has_clear ? pRenderPassBegin->pClearValues[0].color.float32 : NULL;
+    gcl_vk_cmd_begin_render_pass((void*)commandBuffer,
+                                 pRenderPassBegin->renderPass,
+                                 pRenderPassBegin->framebuffer,
+                                 has_clear,
+                                 rgba);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkCmdBindVertexBuffers(
+    VkCommandBuffer commandBuffer, uint32_t firstBinding, uint32_t bindingCount,
+    const VkBuffer* pBuffers, const VkDeviceSize* pOffsets) {
+    gcl_vk_cmd_bind_vertex_buffers((void*)commandBuffer, firstBinding, bindingCount, pBuffers, pOffsets);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
+    VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t instanceCount,
+    uint32_t firstVertex, uint32_t firstInstance) {
+    gcl_vk_cmd_draw((void*)commandBuffer, vertexCount, instanceCount, firstVertex, firstInstance);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkCmdEndRenderPass(VkCommandBuffer commandBuffer) {
+    gcl_vk_cmd_end_render_pass((void*)commandBuffer);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateShaderModule(
@@ -2355,6 +2624,17 @@ static const void* const g_proc_table[VK_PROC_COUNT] = {
     (const void*)vkUpdateDescriptorSets,                 /* 75 */
     (const void*)vkCmdBindDescriptorSets,                /* 76 */
     (const void*)vkCmdPushConstants,                     /* 77 */
+    (const void*)vkCreateImageView,                      /* 78 */
+    (const void*)vkDestroyImageView,                     /* 79 */
+    (const void*)vkCreateRenderPass,                     /* 80 */
+    (const void*)vkDestroyRenderPass,                    /* 81 */
+    (const void*)vkCreateFramebuffer,                    /* 82 */
+    (const void*)vkDestroyFramebuffer,                   /* 83 */
+    (const void*)vkCreateGraphicsPipelines,              /* 84 */
+    (const void*)vkCmdBeginRenderPass,                   /* 85 */
+    (const void*)vkCmdBindVertexBuffers,                 /* 86 */
+    (const void*)vkCmdDraw,                              /* 87 */
+    (const void*)vkCmdEndRenderPass,                     /* 88 */
 };
 
 /* Khronos ICD v5 entry points */

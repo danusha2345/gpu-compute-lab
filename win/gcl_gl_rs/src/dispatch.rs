@@ -92,9 +92,11 @@ pub enum GlProcId {
     GlIsMemoryObjectEXT = 76,
     GlBindBufferBase = 77,
     GlGetTexImage = 78,
+    GlReadPixels = 79,
+    GlBlitFramebuffer = 80,
 }
 
-pub const GL_PROC_COUNT: usize = 79;
+pub const GL_PROC_COUNT: usize = 81;
 
 pub const ALL_GL_PROCS: &[(&[u8], GlProcId)] = &[
     (b"wglCreateContextAttribsARB", GlProcId::WglCreateContextAttribsARB),
@@ -176,6 +178,8 @@ pub const ALL_GL_PROCS: &[(&[u8], GlProcId)] = &[
     (b"glIsMemoryObjectEXT", GlProcId::GlIsMemoryObjectEXT),
     (b"glBindBufferBase", GlProcId::GlBindBufferBase),
     (b"glGetTexImage", GlProcId::GlGetTexImage),
+    (b"glReadPixels", GlProcId::GlReadPixels),
+    (b"glBlitFramebuffer", GlProcId::GlBlitFramebuffer),
 ];
 
 pub fn lookup_proc_id(name: &[u8]) -> Option<GlProcId> {

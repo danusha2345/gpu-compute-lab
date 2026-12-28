@@ -145,6 +145,19 @@ pub const GL_DEPTH_BUFFER_BIT: GLbitfield = 0x0000_0100;
 pub const GL_STENCIL_BUFFER_BIT: GLbitfield = 0x0000_0400;
 pub const GL_COLOR_BUFFER_BIT: GLbitfield = 0x0000_4000;
 
+// Primitive modes
+pub const GL_POINTS: GLenum = 0x0000;
+pub const GL_LINES: GLenum = 0x0001;
+pub const GL_LINE_LOOP: GLenum = 0x0002;
+pub const GL_LINE_STRIP: GLenum = 0x0003;
+pub const GL_TRIANGLES: GLenum = 0x0004;
+pub const GL_TRIANGLE_STRIP: GLenum = 0x0005;
+pub const GL_TRIANGLE_FAN: GLenum = 0x0006;
+
+// Blit filters
+pub const GL_NEAREST: GLenum = 0x2600;
+pub const GL_LINEAR: GLenum = 0x2601;
+
 // Limits
 pub const GCL_GL_MAJOR_VERSION: i32 = 4;
 pub const GCL_GL_MINOR_VERSION: i32 = 5;

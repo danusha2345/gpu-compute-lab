@@ -146,6 +146,29 @@ extern void     gcl_gl_viewport(GLint x, GLint y, GLsizei width, GLsizei height)
 extern void     gcl_gl_clear_color(GLfloat r, GLfloat g, GLfloat b, GLfloat a);
 extern void     gcl_gl_clear_depth(GLdouble depth);
 extern void     gcl_gl_record_draw(void);
+extern GLuint   gcl_gl_get_draw_fbo(void);
+extern GLuint   gcl_gl_get_read_fbo(void);
+extern GLuint   gcl_gl_get_fbo_color0(GLuint fbo);
+extern GLuint   gcl_gl_get_bound_array_buffer(void);
+extern void     gcl_gl_get_viewport(GLint *out_vp);
+extern int32_t  gcl_gl_clear_rgba8(GLbitfield mask, uint8_t *fb_ptr, size_t fb_len, uint32_t fb_w, uint32_t fb_h);
+extern int32_t  gcl_gl_draw_arrays_rgba8(
+    GLenum mode, GLint first, GLsizei count,
+    const uint8_t *vbo_ptr, size_t vbo_len,
+    uint8_t *fb_ptr, size_t fb_len, uint32_t fb_w, uint32_t fb_h
+);
+extern int32_t  gcl_gl_read_pixels_rgba8(
+    GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum pixel_type,
+    const uint8_t *fb_ptr, size_t fb_len, uint32_t fb_w, uint32_t fb_h,
+    uint8_t *out_ptr, size_t out_len
+);
+extern int32_t  gcl_gl_blit_framebuffer_rgba8(
+    GLint sx0, GLint sy0, GLint sx1, GLint sy1,
+    GLint dx0, GLint dy0, GLint dx1, GLint dy1,
+    GLbitfield mask, GLenum filter,
+    const uint8_t *src_ptr, size_t src_len, uint32_t src_w, uint32_t src_h,
+    uint8_t *dst_ptr, size_t dst_len, uint32_t dst_w, uint32_t dst_h
+);
 extern GLuint   gcl_gl_dispatch_compute(GLuint gx, GLuint gy, GLuint gz);
 extern void     gcl_gl_memory_barrier(GLbitfield barriers);
 extern int32_t  gcl_gl_translate_compute_to_ptx(
@@ -252,11 +275,19 @@ typedef struct GclGlComputeProg {
     GclGlComputeMetadata meta;
 } GclGlComputeProg;
 
+typedef struct GclGlDefaultFb {
+    uint8_t *pixels;
+    uint32_t width;
+    uint32_t height;
+    size_t   cap_bytes;
+} GclGlDefaultFb;
+
 static GclGlCudaState   g_gl_cuda;
 static GclGlBufBacking  g_gl_bufs[GCL_GL_MAX_BACKINGS];
 static GclGlTexBacking  g_gl_texs[GCL_GL_MAX_BACKINGS];
 static GclGlShaderSrc   g_gl_shaders[GCL_GL_MAX_SHADERS];
 static GclGlComputeProg g_gl_progs[GCL_GL_MAX_PROGRAMS];
+static GclGlDefaultFb   g_gl_default_fb;
 static SRWLOCK          g_gl_buf_lock = SRWLOCK_INIT;
 static INIT_ONCE        g_gl_cuda_probe_once = INIT_ONCE_STATIC_INIT;
 
@@ -517,6 +548,8 @@ static uint32_t gl_pixel_bpp(GLenum format, GLenum type) {
     return comps * comp_bytes;
 }
 
+static GclGlTexBacking *gl_tex_find_locked(GLuint tex_id);
+
 static void gl_tex_free_entry_locked(GclGlTexBacking *e) {
     if (!e || !e->active) {
         return;
@@ -525,10 +558,109 @@ static void gl_tex_free_entry_locked(GclGlTexBacking *e) {
         if (e->dptr && g_gl_cuda.active && ensure_gl_cuda_ctx()) {
             g_gl_cuda.f_mem_free(e->dptr);
         }
-    } else if (e->host_ptr != NULL) {
+    }
+    if (e->host_ptr != NULL) {
         HeapFree(GetProcessHeap(), 0, e->host_ptr);
     }
     memset(e, 0, sizeof(*e));
+}
+
+static void gl_tex_ensure_host_shadow_locked(GclGlTexBacking *e, int sync_from_vram) {
+    if (!e || !e->active || e->size == 0) {
+        return;
+    }
+    if (e->host_ptr == NULL) {
+        e->host_ptr = (uint8_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, e->size);
+    }
+    if (e->is_vram && sync_from_vram && e->host_ptr != NULL &&
+        e->dptr != 0 && g_gl_cuda.active && ensure_gl_cuda_ctx()) {
+        if (g_gl_cuda.f_ctx_sync) {
+            g_gl_cuda.f_ctx_sync();
+        }
+        if (g_gl_cuda.f_memcpy_dtoh(e->host_ptr, e->dptr, e->size) == 0) {
+            g_gl_cuda.dtoh_count++;
+        }
+    }
+}
+
+static void gl_tex_flush_host_shadow_locked(GclGlTexBacking *e) {
+    if (!e || !e->active || !e->is_vram || e->host_ptr == NULL || e->dptr == 0 || e->size == 0) {
+        return;
+    }
+    if (g_gl_cuda.active && ensure_gl_cuda_ctx()) {
+        if (g_gl_cuda.f_memcpy_htod(e->dptr, e->host_ptr, e->size) == 0) {
+            g_gl_cuda.htod_count++;
+        }
+    }
+}
+
+static void gl_ensure_default_fb_locked(uint32_t w, uint32_t h) {
+    if (w == 0) w = 1;
+    if (h == 0) h = 1;
+    if (w > 8192) w = 8192;
+    if (h > 8192) h = 8192;
+    size_t need = (size_t)w * (size_t)h * 4;
+    if (g_gl_default_fb.pixels == NULL || g_gl_default_fb.cap_bytes < need) {
+        if (g_gl_default_fb.pixels != NULL) {
+            HeapFree(GetProcessHeap(), 0, g_gl_default_fb.pixels);
+            g_gl_default_fb.pixels = NULL;
+            g_gl_default_fb.cap_bytes = 0;
+        }
+        uint8_t *mem = (uint8_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, need);
+        if (mem != NULL) {
+            g_gl_default_fb.pixels = mem;
+            g_gl_default_fb.cap_bytes = need;
+        }
+    }
+    g_gl_default_fb.width = w;
+    g_gl_default_fb.height = h;
+}
+
+static int gl_acquire_fb_locked(
+    GLuint fbo_id,
+    int sync_from_vram,
+    uint8_t **out_ptr,
+    size_t *out_len,
+    uint32_t *out_w,
+    uint32_t *out_h,
+    GclGlTexBacking **out_tex
+) {
+    *out_ptr = NULL;
+    *out_len = 0;
+    *out_w = 0;
+    *out_h = 0;
+    *out_tex = NULL;
+
+    if (fbo_id != 0) {
+        GLuint tid = gcl_gl_get_fbo_color0(fbo_id);
+        GclGlTexBacking *t = gl_tex_find_locked(tid);
+        if (t != NULL && t->width > 0 && t->height > 0 && t->bpp == 4) {
+            gl_tex_ensure_host_shadow_locked(t, sync_from_vram);
+            if (t->host_ptr != NULL) {
+                *out_ptr = t->host_ptr;
+                *out_len = t->size;
+                *out_w = (uint32_t)t->width;
+                *out_h = (uint32_t)t->height;
+                *out_tex = t;
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    GLint vp[4] = {0, 0, 64, 64};
+    gcl_gl_get_viewport(vp);
+    uint32_t w = (vp[2] > 0) ? (uint32_t)vp[2] : 64u;
+    uint32_t h = (vp[3] > 0) ? (uint32_t)vp[3] : 64u;
+    gl_ensure_default_fb_locked(w, h);
+    if (g_gl_default_fb.pixels != NULL) {
+        *out_ptr = g_gl_default_fb.pixels;
+        *out_len = (size_t)g_gl_default_fb.width * (size_t)g_gl_default_fb.height * 4;
+        *out_w = g_gl_default_fb.width;
+        *out_h = g_gl_default_fb.height;
+        return 1;
+    }
+    return 0;
 }
 
 static GclGlTexBacking *gl_tex_find_locked(GLuint tex_id) {
@@ -1196,6 +1328,12 @@ void APIENTRY glTexStorage2D(
     GLsizei width, GLsizei height
 ) {
     gcl_gl_tex_storage_2d(target, levels, internalformat, width, height, 1);
+    if (target == 0x0DE1 && width > 0 && height > 0) {
+        GLuint tid = gcl_gl_get_bound_texture_2d();
+        if (tid != 0) {
+            gl_tex_alloc_backing(tid, width, height, 0x1908 /* GL_RGBA */, 0x1401 /* GL_UNSIGNED_BYTE */, NULL);
+        }
+    }
 }
 
 void APIENTRY glTexStorage2DMultisample(
@@ -1404,14 +1542,129 @@ void APIENTRY glClearDepth(GLdouble depth) {
 }
 
 void APIENTRY glClear(GLbitfield mask) {
-    (void)mask;
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    GLuint fbo_id = gcl_gl_get_draw_fbo();
+    uint8_t *fb_ptr = NULL;
+    size_t fb_len = 0;
+    uint32_t fb_w = 0, fb_h = 0;
+    GclGlTexBacking *tex = NULL;
+    gl_acquire_fb_locked(fbo_id, 0, &fb_ptr, &fb_len, &fb_w, &fb_h, &tex);
+    gcl_gl_clear_rgba8(mask, fb_ptr, fb_len, fb_w, fb_h);
+    if (tex != NULL && (mask & 0x00004000u)) {
+        gl_tex_flush_host_shadow_locked(tex);
+    }
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
 }
 
 void APIENTRY glDrawArrays(GLenum mode, GLint first, GLsizei count) {
-    (void)mode;
-    (void)first;
-    (void)count;
-    gcl_gl_record_draw();
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    GLuint fbo_id = gcl_gl_get_draw_fbo();
+    uint8_t *fb_ptr = NULL;
+    size_t fb_len = 0;
+    uint32_t fb_w = 0, fb_h = 0;
+    GclGlTexBacking *tex = NULL;
+    gl_acquire_fb_locked(fbo_id, 1, &fb_ptr, &fb_len, &fb_w, &fb_h, &tex);
+
+    const uint8_t *vbo_ptr = NULL;
+    size_t vbo_len = 0;
+    uint8_t *tmp_vbo = NULL;
+    GLuint vbo_id = gcl_gl_get_bound_array_buffer();
+    if (vbo_id != 0) {
+        GclGlBufBacking *b = gl_buf_find_locked(vbo_id);
+        if (b != NULL && b->size > 0) {
+            if (!b->is_vram && b->host_ptr != NULL) {
+                vbo_ptr = b->host_ptr;
+                vbo_len = b->size;
+            } else if (b->is_vram && b->dptr != 0 && b->size <= (16u * 1024u * 1024u) &&
+                       g_gl_cuda.active && ensure_gl_cuda_ctx()) {
+                tmp_vbo = (uint8_t *)HeapAlloc(GetProcessHeap(), 0, b->size);
+                if (tmp_vbo != NULL) {
+                    if (g_gl_cuda.f_ctx_sync) {
+                        g_gl_cuda.f_ctx_sync();
+                    }
+                    if (g_gl_cuda.f_memcpy_dtoh(tmp_vbo, b->dptr, b->size) == 0) {
+                        vbo_ptr = tmp_vbo;
+                        vbo_len = b->size;
+                    }
+                }
+            }
+        }
+    }
+
+    gcl_gl_draw_arrays_rgba8(mode, first, count, vbo_ptr, vbo_len, fb_ptr, fb_len, fb_w, fb_h);
+    if (tmp_vbo != NULL) {
+        HeapFree(GetProcessHeap(), 0, tmp_vbo);
+    }
+    if (tex != NULL) {
+        gl_tex_flush_host_shadow_locked(tex);
+    }
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+}
+
+void APIENTRY glReadPixels(
+    GLint x, GLint y, GLsizei width, GLsizei height,
+    GLenum format, GLenum type, void *pixels
+) {
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    GLuint fbo_id = gcl_gl_get_read_fbo();
+    uint8_t *fb_ptr = NULL;
+    size_t fb_len = 0;
+    uint32_t fb_w = 0, fb_h = 0;
+    GclGlTexBacking *tex = NULL;
+    gl_acquire_fb_locked(fbo_id, 1, &fb_ptr, &fb_len, &fb_w, &fb_h, &tex);
+
+    size_t out_len = 0;
+    if (width > 0 && height > 0 && pixels != NULL) {
+        out_len = (size_t)width * (size_t)height * (size_t)gl_pixel_bpp(format, type);
+    }
+    gcl_gl_read_pixels_rgba8(
+        x, y, width, height, format, type,
+        fb_ptr, fb_len, fb_w, fb_h,
+        (uint8_t *)pixels, out_len
+    );
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+}
+
+void APIENTRY glBlitFramebuffer(
+    GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1,
+    GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1,
+    GLbitfield mask, GLenum filter
+) {
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    GLuint read_fbo = gcl_gl_get_read_fbo();
+    GLuint draw_fbo = gcl_gl_get_draw_fbo();
+
+    uint8_t *src_ptr = NULL;
+    size_t src_len = 0;
+    uint32_t src_w = 0, src_h = 0;
+    GclGlTexBacking *src_tex = NULL;
+    gl_acquire_fb_locked(read_fbo, 1, &src_ptr, &src_len, &src_w, &src_h, &src_tex);
+
+    uint8_t *dst_ptr = NULL;
+    size_t dst_len = 0;
+    uint32_t dst_w = 0, dst_h = 0;
+    GclGlTexBacking *dst_tex = NULL;
+    if (draw_fbo == read_fbo) {
+        dst_ptr = src_ptr;
+        dst_len = src_len;
+        dst_w = src_w;
+        dst_h = src_h;
+        dst_tex = src_tex;
+    } else {
+        gl_acquire_fb_locked(draw_fbo, 1, &dst_ptr, &dst_len, &dst_w, &dst_h, &dst_tex);
+    }
+
+    gcl_gl_blit_framebuffer_rgba8(
+        srcX0, srcY0, srcX1, srcY1,
+        dstX0, dstY0, dstX1, dstY1,
+        mask, filter,
+        src_ptr, src_len, src_w, src_h,
+        dst_ptr, dst_len, dst_w, dst_h
+    );
+    if (dst_tex != NULL) {
+        gl_tex_flush_host_shadow_locked(dst_tex);
+    }
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
 }
 
 void APIENTRY glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices) {
@@ -1446,7 +1699,7 @@ void APIENTRY glFinish(void) {
 }
 
 /* ---- Dispatch Table for DrvGetProcAddress (must match GlProcId order) ---- */
-static const PROC g_ext_procs[79] = {
+static const PROC g_ext_procs[81] = {
     (PROC)wglCreateContextAttribsARB,
     (PROC)wglChoosePixelFormatARB,
     (PROC)wglGetPixelFormatAttribivARB,
@@ -1526,6 +1779,8 @@ static const PROC g_ext_procs[79] = {
     (PROC)glIsMemoryObjectEXT,
     (PROC)glBindBufferBase,
     (PROC)glGetTexImage,
+    (PROC)glReadPixels,
+    (PROC)glBlitFramebuffer,
 };
 
 static GLCLTPROCTABLE g_gl_proc_table;
@@ -1548,6 +1803,7 @@ static void init_gl_proc_table(void) {
     g_gl_proc_table.glDispatchTable[208] = (PROC)glClearDepth;
     g_gl_proc_table.glDispatchTable[216] = (PROC)glFinish;
     g_gl_proc_table.glDispatchTable[217] = (PROC)glFlush;
+    g_gl_proc_table.glDispatchTable[256] = (PROC)glReadPixels;
     g_gl_proc_table.glDispatchTable[261] = (PROC)glGetError;
     g_gl_proc_table.glDispatchTable[263] = (PROC)glGetIntegerv;
     g_gl_proc_table.glDispatchTable[275] = (PROC)glGetString;
@@ -1614,7 +1870,7 @@ BOOL WINAPI DrvSwapBuffers(HDC hdc) {
 
 PROC WINAPI DrvGetProcAddress(LPCSTR lpszProc) {
     int32_t id = gcl_gl_lookup_proc_id(lpszProc);
-    if (id < 0 || id >= 79) {
+    if (id < 0 || id >= 81) {
         return NULL;
     }
     return g_ext_procs[id];

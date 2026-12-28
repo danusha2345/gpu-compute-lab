@@ -96,9 +96,22 @@ pub enum VkProcId {
     UpdateDescriptorSets = 75,
     CmdBindDescriptorSets = 76,
     CmdPushConstants = 77,
+
+    // Graphics render pass, image view, framebuffer & draw commands
+    CreateImageView = 78,
+    DestroyImageView = 79,
+    CreateRenderPass = 80,
+    DestroyRenderPass = 81,
+    CreateFramebuffer = 82,
+    DestroyFramebuffer = 83,
+    CreateGraphicsPipelines = 84,
+    CmdBeginRenderPass = 85,
+    CmdBindVertexBuffers = 86,
+    CmdDraw = 87,
+    CmdEndRenderPass = 88,
 }
 
-pub const VK_PROC_COUNT: usize = 78;
+pub const VK_PROC_COUNT: usize = 89;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ProcScope {
@@ -202,6 +215,19 @@ pub const ALL_PROCS: [ProcEntry; VK_PROC_COUNT] = [
     ProcEntry { name: b"vkUpdateDescriptorSets", id: VkProcId::UpdateDescriptorSets, scope: ProcScope::Device },
     ProcEntry { name: b"vkCmdBindDescriptorSets", id: VkProcId::CmdBindDescriptorSets, scope: ProcScope::Device },
     ProcEntry { name: b"vkCmdPushConstants", id: VkProcId::CmdPushConstants, scope: ProcScope::Device },
+
+    // Graphics render pass, image view, framebuffer & draw commands
+    ProcEntry { name: b"vkCreateImageView", id: VkProcId::CreateImageView, scope: ProcScope::Device },
+    ProcEntry { name: b"vkDestroyImageView", id: VkProcId::DestroyImageView, scope: ProcScope::Device },
+    ProcEntry { name: b"vkCreateRenderPass", id: VkProcId::CreateRenderPass, scope: ProcScope::Device },
+    ProcEntry { name: b"vkDestroyRenderPass", id: VkProcId::DestroyRenderPass, scope: ProcScope::Device },
+    ProcEntry { name: b"vkCreateFramebuffer", id: VkProcId::CreateFramebuffer, scope: ProcScope::Device },
+    ProcEntry { name: b"vkDestroyFramebuffer", id: VkProcId::DestroyFramebuffer, scope: ProcScope::Device },
+    ProcEntry { name: b"vkCreateGraphicsPipelines", id: VkProcId::CreateGraphicsPipelines, scope: ProcScope::Device },
+    ProcEntry { name: b"vkCmdBeginRenderPass", id: VkProcId::CmdBeginRenderPass, scope: ProcScope::Device },
+    ProcEntry { name: b"vkCmdBindVertexBuffers", id: VkProcId::CmdBindVertexBuffers, scope: ProcScope::Device },
+    ProcEntry { name: b"vkCmdDraw", id: VkProcId::CmdDraw, scope: ProcScope::Device },
+    ProcEntry { name: b"vkCmdEndRenderPass", id: VkProcId::CmdEndRenderPass, scope: ProcScope::Device },
 ];
 
 pub fn lookup_instance_proc(has_instance: bool, name: &[u8]) -> Option<VkProcId> {

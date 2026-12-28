@@ -8,15 +8,16 @@ use crate::device_db::{
     AdapterProfile, QUEUE_FAMILY_COUNT, default_queue_families, default_virtual_adapters,
     make_driver_uuid,
 };
+use crate::raster::{RasterVertex, clear_rgba8_unorm, rasterize_draw_rgba8};
 use crate::spirv::{GclSpirvInspection, SpirvInfo, validate_spirv_raw};
 use crate::types::{
     HANDLE_KIND_COMMAND_BUFFER, HANDLE_KIND_DEVICE, HANDLE_KIND_INSTANCE,
     HANDLE_KIND_PHYSICAL_DEVICE, HANDLE_KIND_QUEUE, SUPPORTED_ICD_VERSION, VK_API_VERSION_1_3_290,
-    VK_ERROR_DEVICE_LOST, VK_ERROR_INCOMPATIBLE_DRIVER, VK_ERROR_INITIALIZATION_FAILED,
-    VK_ERROR_INVALID_SHADER_NV, VK_ERROR_MEMORY_MAP_FAILED, VK_ERROR_OUT_OF_DEVICE_MEMORY,
-    VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_TOO_MANY_OBJECTS, VK_FENCE_CREATE_SIGNALED_BIT,
-    VK_INCOMPLETE, VK_NOT_READY, VK_PIPELINE_BIND_POINT_COMPUTE,
-    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
+    VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ERROR_DEVICE_LOST, VK_ERROR_INCOMPATIBLE_DRIVER,
+    VK_ERROR_INITIALIZATION_FAILED, VK_ERROR_INVALID_SHADER_NV, VK_ERROR_MEMORY_MAP_FAILED,
+    VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_TOO_MANY_OBJECTS,
+    VK_FENCE_CREATE_SIGNALED_BIT, VK_INCOMPLETE, VK_NOT_READY, VK_PIPELINE_BIND_POINT_COMPUTE,
+    VK_PIPELINE_BIND_POINT_GRAPHICS, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT, VK_SUCCESS, VK_TRUE,
     VK_WHOLE_SIZE, VkBaseOutStructure, VkBufferCopy, VkDispatchHeader, VkExtent3D,
     VkExtensionProperties, VkMemoryRequirements, VkPhysicalDeviceIDProperties,
@@ -46,6 +47,10 @@ pub const MAX_DESC_SETS: usize = 64;
 pub const MAX_BINDINGS_PER_SET: usize = 16;
 pub const MAX_BOUND_DESC_SETS: usize = 4;
 pub const MAX_PUSH_CONSTANTS_SIZE: usize = 128;
+pub const MAX_IMAGE_VIEWS: usize = 64;
+pub const MAX_RENDER_PASSES: usize = 32;
+pub const MAX_FRAMEBUFFERS: usize = 32;
+pub const MAX_BOUND_VERTEX_BUFFERS: usize = 4;
 
 pub(crate) const ND_KIND_MEMORY: u64 = 1;
 const ND_KIND_BUFFER: u64 = 2;
@@ -61,6 +66,9 @@ pub(crate) const ND_KIND_SWAPCHAIN: u64 = 11;
 const ND_KIND_DESC_SET_LAYOUT: u64 = 12;
 const ND_KIND_DESC_POOL: u64 = 13;
 const ND_KIND_DESC_SET: u64 = 14;
+const ND_KIND_IMAGE_VIEW: u64 = 15;
+const ND_KIND_RENDER_PASS: u64 = 16;
+const ND_KIND_FRAMEBUFFER: u64 = 17;
 
 #[inline]
 pub(crate) const fn encode_nd_handle(kind: u64, slot: usize, generation: u32) -> u64 {
@@ -148,6 +156,8 @@ pub struct DeviceSlot {
     pub submit_count: u64,
     pub dispatch_count: u64,
     pub copy_count: u64,
+    pub draw_count: u64,
+    pub render_pass_count: u64,
 }
 
 impl DeviceSlot {
@@ -161,6 +171,8 @@ impl DeviceSlot {
             submit_count: 0,
             dispatch_count: 0,
             copy_count: 0,
+            draw_count: 0,
+            render_pass_count: 0,
         }
     }
 }
@@ -295,12 +307,89 @@ impl PipelineLayoutSlot {
 }
 
 #[derive(Copy, Clone)]
+pub struct ImageViewSlot {
+    pub active: bool,
+    pub generation: u32,
+    pub device_slot: usize,
+    pub image_handle: u64,
+    pub view_type: u32,
+    pub format: u32,
+}
+
+impl ImageViewSlot {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            generation: 1,
+            device_slot: 0,
+            image_handle: 0,
+            view_type: 0,
+            format: 0,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct RenderPassSlot {
+    pub active: bool,
+    pub generation: u32,
+    pub device_slot: usize,
+    pub attachment_count: u32,
+    pub color_format: u32,
+    pub load_op: u32,
+    pub store_op: u32,
+}
+
+impl RenderPassSlot {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            generation: 1,
+            device_slot: 0,
+            attachment_count: 0,
+            color_format: 0,
+            load_op: 0,
+            store_op: 0,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+pub struct FramebufferSlot {
+    pub active: bool,
+    pub generation: u32,
+    pub device_slot: usize,
+    pub render_pass: u64,
+    pub color_image_view: u64,
+    pub width: u32,
+    pub height: u32,
+    pub layers: u32,
+}
+
+impl FramebufferSlot {
+    pub const fn empty() -> Self {
+        Self {
+            active: false,
+            generation: 1,
+            device_slot: 0,
+            render_pass: 0,
+            color_image_view: 0,
+            width: 0,
+            height: 0,
+            layers: 0,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
 pub struct PipelineSlot {
     pub active: bool,
     pub generation: u32,
     pub device_slot: usize,
     pub shader_handle: u64,
+    pub frag_shader_handle: u64,
     pub layout_handle: u64,
+    pub render_pass_handle: u64,
     pub bind_point: u32,
 }
 
@@ -311,7 +400,9 @@ impl PipelineSlot {
             generation: 1,
             device_slot: 0,
             shader_handle: 0,
+            frag_shader_handle: 0,
             layout_handle: 0,
+            render_pass_handle: 0,
             bind_point: VK_PIPELINE_BIND_POINT_COMPUTE,
         }
     }
@@ -375,6 +466,25 @@ pub enum RecordedCmd {
         dst_offset: u64,
         size: u64,
     },
+    BeginRenderPass {
+        render_pass: u64,
+        framebuffer: u64,
+        clear_color_bits: [u32; 4],
+        has_clear_color: bool,
+    },
+    BindVertexBuffers {
+        first_binding: u32,
+        binding_count: u32,
+        buffers: [u64; MAX_BOUND_VERTEX_BUFFERS],
+        offsets: [u64; MAX_BOUND_VERTEX_BUFFERS],
+    },
+    Draw {
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    },
+    EndRenderPass,
 }
 
 #[derive(Copy, Clone)]
@@ -386,7 +496,13 @@ pub struct CommandBufferSlot {
     pub pool_handle: u64,
     pub state: CmdBufState,
     pub bound_compute_pipeline: u64,
+    pub bound_graphics_pipeline: u64,
     pub bound_descriptor_sets: [u64; MAX_BOUND_DESC_SETS],
+    pub bound_vertex_buffers: [u64; MAX_BOUND_VERTEX_BUFFERS],
+    pub bound_vertex_offsets: [u64; MAX_BOUND_VERTEX_BUFFERS],
+    pub in_render_pass: bool,
+    pub active_render_pass: u64,
+    pub active_framebuffer: u64,
     pub push_constants: [u8; MAX_PUSH_CONSTANTS_SIZE],
     pub push_constants_size: u32,
     pub cmds: [RecordedCmd; MAX_CMDS_PER_BUF],
@@ -403,7 +519,13 @@ impl CommandBufferSlot {
             pool_handle: 0,
             state: CmdBufState::Initial,
             bound_compute_pipeline: 0,
+            bound_graphics_pipeline: 0,
             bound_descriptor_sets: [0u64; MAX_BOUND_DESC_SETS],
+            bound_vertex_buffers: [0u64; MAX_BOUND_VERTEX_BUFFERS],
+            bound_vertex_offsets: [0u64; MAX_BOUND_VERTEX_BUFFERS],
+            in_render_pass: false,
+            active_render_pass: 0,
+            active_framebuffer: 0,
             push_constants: [0u8; MAX_PUSH_CONSTANTS_SIZE],
             push_constants_size: 0,
             cmds: [RecordedCmd::None; MAX_CMDS_PER_BUF],
@@ -552,6 +674,8 @@ pub struct DeviceStats {
     pub submit_count: u64,
     pub dispatch_count: u64,
     pub copy_count: u64,
+    pub draw_count: u64,
+    pub render_pass_count: u64,
 }
 
 pub struct VkState {
@@ -564,6 +688,9 @@ pub struct VkState {
     pub arena: [[u8; ARENA_SLOT_BYTES]; MAX_MEMORIES],
     pub buffers: [BufferSlot; MAX_BUFFERS],
     pub images: [ImageSlot; MAX_IMAGES],
+    pub image_views: [ImageViewSlot; MAX_IMAGE_VIEWS],
+    pub render_passes: [RenderPassSlot; MAX_RENDER_PASSES],
+    pub framebuffers: [FramebufferSlot; MAX_FRAMEBUFFERS],
     pub shaders: [ShaderSlot; MAX_SHADERS],
     pub pipeline_layouts: [PipelineLayoutSlot; MAX_PIPELINE_LAYOUTS],
     pub pipelines: [PipelineSlot; MAX_PIPELINES],
@@ -589,6 +716,9 @@ impl VkState {
             arena: [[0u8; ARENA_SLOT_BYTES]; MAX_MEMORIES],
             buffers: [BufferSlot::empty(); MAX_BUFFERS],
             images: [ImageSlot::empty(); MAX_IMAGES],
+            image_views: [ImageViewSlot::empty(); MAX_IMAGE_VIEWS],
+            render_passes: [RenderPassSlot::empty(); MAX_RENDER_PASSES],
+            framebuffers: [FramebufferSlot::empty(); MAX_FRAMEBUFFERS],
             shaders: [ShaderSlot::empty(); MAX_SHADERS],
             pipeline_layouts: [PipelineLayoutSlot::empty(); MAX_PIPELINE_LAYOUTS],
             pipelines: [PipelineSlot::empty(); MAX_PIPELINES],
@@ -1680,7 +1810,9 @@ impl VkState {
                 p.generation = generation;
                 p.device_slot = dev_slot;
                 p.shader_handle = shader_module;
+                p.frag_shader_handle = 0;
                 p.layout_handle = layout;
+                p.render_pass_handle = 0;
                 p.bind_point = VK_PIPELINE_BIND_POINT_COMPUTE;
                 unsafe {
                     *out_pipeline = encode_nd_handle(ND_KIND_PIPELINE, slot, generation);
@@ -1810,7 +1942,13 @@ impl VkState {
                 cb.pool_handle = pool;
                 cb.state = CmdBufState::Initial;
                 cb.bound_compute_pipeline = 0;
+                cb.bound_graphics_pipeline = 0;
                 cb.bound_descriptor_sets = [0u64; MAX_BOUND_DESC_SETS];
+                cb.bound_vertex_buffers = [0u64; MAX_BOUND_VERTEX_BUFFERS];
+                cb.bound_vertex_offsets = [0u64; MAX_BOUND_VERTEX_BUFFERS];
+                cb.in_render_pass = false;
+                cb.active_render_pass = 0;
+                cb.active_framebuffer = 0;
                 cb.push_constants_size = 0;
                 cb.cmd_count = 0;
                 let ptr = (&mut cb.header as *mut VkDispatchHeader) as *mut c_void;
@@ -1854,7 +1992,13 @@ impl VkState {
         let cb = &mut self.cmd_buffers[slot];
         cb.state = CmdBufState::Recording;
         cb.bound_compute_pipeline = 0;
+        cb.bound_graphics_pipeline = 0;
         cb.bound_descriptor_sets = [0u64; MAX_BOUND_DESC_SETS];
+        cb.bound_vertex_buffers = [0u64; MAX_BOUND_VERTEX_BUFFERS];
+        cb.bound_vertex_offsets = [0u64; MAX_BOUND_VERTEX_BUFFERS];
+        cb.in_render_pass = false;
+        cb.active_render_pass = 0;
+        cb.active_framebuffer = 0;
         cb.push_constants_size = 0;
         cb.cmd_count = 0;
         VK_SUCCESS
@@ -1893,6 +2037,8 @@ impl VkState {
         }
         if bind_point == VK_PIPELINE_BIND_POINT_COMPUTE {
             cb.bound_compute_pipeline = pipeline;
+        } else if bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS {
+            cb.bound_graphics_pipeline = pipeline;
         }
         cb.cmds[cb.cmd_count] = RecordedCmd::BindPipeline {
             bind_point,
@@ -2324,6 +2470,448 @@ impl VkState {
         VK_SUCCESS
     }
 
+    pub fn create_image_view(
+        &mut self,
+        device: *const c_void,
+        image: u64,
+        view_type: u32,
+        format: u32,
+        out_view: *mut u64,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if out_view.is_null() {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let Some((islot, igen)) = decode_nd_handle(image, ND_KIND_IMAGE) else {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        if islot >= MAX_IMAGES {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let im = &self.images[islot];
+        if !im.active || im.generation != igen || im.device_slot != dev_slot {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let eff_format = if format == 0 { im.format } else { format };
+        for slot in 0..MAX_IMAGE_VIEWS {
+            if !self.image_views[slot].active {
+                let generation = self.image_views[slot].generation.wrapping_add(1).max(1);
+                let iv = &mut self.image_views[slot];
+                iv.active = true;
+                iv.generation = generation;
+                iv.device_slot = dev_slot;
+                iv.image_handle = image;
+                iv.view_type = view_type;
+                iv.format = eff_format;
+                unsafe {
+                    *out_view = encode_nd_handle(ND_KIND_IMAGE_VIEW, slot, generation);
+                }
+                return VK_SUCCESS;
+            }
+        }
+        VK_ERROR_TOO_MANY_OBJECTS
+    }
+
+    pub fn destroy_image_view(&mut self, device: *const c_void, view: u64) {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return;
+        };
+        let Some((slot, generation)) = decode_nd_handle(view, ND_KIND_IMAGE_VIEW) else {
+            return;
+        };
+        if slot < MAX_IMAGE_VIEWS {
+            let iv = &mut self.image_views[slot];
+            if iv.active && iv.generation == generation && iv.device_slot == dev_slot {
+                iv.active = false;
+            }
+        }
+    }
+
+    pub fn create_render_pass(
+        &mut self,
+        device: *const c_void,
+        attachment_count: u32,
+        color_format: u32,
+        load_op: u32,
+        store_op: u32,
+        out_rp: *mut u64,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if out_rp.is_null() {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        for slot in 0..MAX_RENDER_PASSES {
+            if !self.render_passes[slot].active {
+                let generation = self.render_passes[slot].generation.wrapping_add(1).max(1);
+                let rp = &mut self.render_passes[slot];
+                rp.active = true;
+                rp.generation = generation;
+                rp.device_slot = dev_slot;
+                rp.attachment_count = attachment_count;
+                rp.color_format = color_format;
+                rp.load_op = load_op;
+                rp.store_op = store_op;
+                unsafe {
+                    *out_rp = encode_nd_handle(ND_KIND_RENDER_PASS, slot, generation);
+                }
+                return VK_SUCCESS;
+            }
+        }
+        VK_ERROR_TOO_MANY_OBJECTS
+    }
+
+    pub fn destroy_render_pass(&mut self, device: *const c_void, render_pass: u64) {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return;
+        };
+        let Some((slot, generation)) = decode_nd_handle(render_pass, ND_KIND_RENDER_PASS) else {
+            return;
+        };
+        if slot < MAX_RENDER_PASSES {
+            let rp = &mut self.render_passes[slot];
+            if rp.active && rp.generation == generation && rp.device_slot == dev_slot {
+                rp.active = false;
+            }
+        }
+    }
+
+    pub fn create_framebuffer(
+        &mut self,
+        device: *const c_void,
+        render_pass: u64,
+        attachment_count: u32,
+        attachments: *const u64,
+        width: u32,
+        height: u32,
+        layers: u32,
+        out_fb: *mut u64,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if out_fb.is_null() || width == 0 || height == 0 || layers == 0 {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let Some((rpslot, rpgen)) = decode_nd_handle(render_pass, ND_KIND_RENDER_PASS) else {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        if rpslot >= MAX_RENDER_PASSES {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let rp = &self.render_passes[rpslot];
+        if !rp.active || rp.generation != rpgen || rp.device_slot != dev_slot {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+
+        let mut color_view = 0u64;
+        if attachment_count > 0 {
+            if attachments.is_null() {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            for i in 0..(attachment_count as usize) {
+                let vh = unsafe { *attachments.add(i) };
+                let Some((vslot, vgen)) = decode_nd_handle(vh, ND_KIND_IMAGE_VIEW) else {
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                };
+                if vslot >= MAX_IMAGE_VIEWS {
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                }
+                let iv = &self.image_views[vslot];
+                if !iv.active || iv.generation != vgen || iv.device_slot != dev_slot {
+                    return VK_ERROR_OUT_OF_HOST_MEMORY;
+                }
+                if i == 0 {
+                    color_view = vh;
+                }
+            }
+        }
+
+        for slot in 0..MAX_FRAMEBUFFERS {
+            if !self.framebuffers[slot].active {
+                let generation = self.framebuffers[slot].generation.wrapping_add(1).max(1);
+                let fb = &mut self.framebuffers[slot];
+                fb.active = true;
+                fb.generation = generation;
+                fb.device_slot = dev_slot;
+                fb.render_pass = render_pass;
+                fb.color_image_view = color_view;
+                fb.width = width;
+                fb.height = height;
+                fb.layers = layers;
+                unsafe {
+                    *out_fb = encode_nd_handle(ND_KIND_FRAMEBUFFER, slot, generation);
+                }
+                return VK_SUCCESS;
+            }
+        }
+        VK_ERROR_TOO_MANY_OBJECTS
+    }
+
+    pub fn destroy_framebuffer(&mut self, device: *const c_void, framebuffer: u64) {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return;
+        };
+        let Some((slot, generation)) = decode_nd_handle(framebuffer, ND_KIND_FRAMEBUFFER) else {
+            return;
+        };
+        if slot < MAX_FRAMEBUFFERS {
+            let fb = &mut self.framebuffers[slot];
+            if fb.active && fb.generation == generation && fb.device_slot == dev_slot {
+                fb.active = false;
+            }
+        }
+    }
+
+    pub fn create_graphics_pipeline(
+        &mut self,
+        device: *const c_void,
+        vert_shader: u64,
+        frag_shader: u64,
+        layout: u64,
+        render_pass: u64,
+        out_pipeline: *mut u64,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if out_pipeline.is_null() {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        if vert_shader != 0 {
+            let Some((sslot, sgen)) = decode_nd_handle(vert_shader, ND_KIND_SHADER) else {
+                return VK_ERROR_INVALID_SHADER_NV;
+            };
+            if sslot >= MAX_SHADERS {
+                return VK_ERROR_INVALID_SHADER_NV;
+            }
+            let s = &self.shaders[sslot];
+            if !s.active || s.generation != sgen || s.device_slot != dev_slot {
+                return VK_ERROR_INVALID_SHADER_NV;
+            }
+        }
+        if frag_shader != 0 {
+            let Some((sslot, sgen)) = decode_nd_handle(frag_shader, ND_KIND_SHADER) else {
+                return VK_ERROR_INVALID_SHADER_NV;
+            };
+            if sslot >= MAX_SHADERS {
+                return VK_ERROR_INVALID_SHADER_NV;
+            }
+            let s = &self.shaders[sslot];
+            if !s.active || s.generation != sgen || s.device_slot != dev_slot {
+                return VK_ERROR_INVALID_SHADER_NV;
+            }
+        }
+        if layout != 0 {
+            let Some((lslot, lgen)) = decode_nd_handle(layout, ND_KIND_PIPELINE_LAYOUT) else {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            };
+            if lslot >= MAX_PIPELINE_LAYOUTS {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            let pl = &self.pipeline_layouts[lslot];
+            if !pl.active || pl.generation != lgen || pl.device_slot != dev_slot {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+        }
+        let Some((rpslot, rpgen)) = decode_nd_handle(render_pass, ND_KIND_RENDER_PASS) else {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        if rpslot >= MAX_RENDER_PASSES {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let rp = &self.render_passes[rpslot];
+        if !rp.active || rp.generation != rpgen || rp.device_slot != dev_slot {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        for slot in 0..MAX_PIPELINES {
+            if !self.pipelines[slot].active {
+                let generation = self.pipelines[slot].generation.wrapping_add(1).max(1);
+                let p = &mut self.pipelines[slot];
+                p.active = true;
+                p.generation = generation;
+                p.device_slot = dev_slot;
+                p.shader_handle = vert_shader;
+                p.frag_shader_handle = frag_shader;
+                p.layout_handle = layout;
+                p.render_pass_handle = render_pass;
+                p.bind_point = VK_PIPELINE_BIND_POINT_GRAPHICS;
+                unsafe {
+                    *out_pipeline = encode_nd_handle(ND_KIND_PIPELINE, slot, generation);
+                }
+                return VK_SUCCESS;
+            }
+        }
+        VK_ERROR_TOO_MANY_OBJECTS
+    }
+
+    pub fn cmd_begin_render_pass(
+        &mut self,
+        cmd: *mut c_void,
+        render_pass: u64,
+        framebuffer: u64,
+        has_clear_color: bool,
+        clear_rgba: *const f32,
+    ) -> VkResult {
+        let Some(slot) = self.validate_cmd_buffer(cmd) else {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        let dev_slot = self.cmd_buffers[slot].device_slot;
+        let Some((rpslot, rpgen)) = decode_nd_handle(render_pass, ND_KIND_RENDER_PASS) else {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        if rpslot >= MAX_RENDER_PASSES {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let rp = &self.render_passes[rpslot];
+        if !rp.active || rp.generation != rpgen || rp.device_slot != dev_slot {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let Some((fbslot, fbgen)) = decode_nd_handle(framebuffer, ND_KIND_FRAMEBUFFER) else {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        if fbslot >= MAX_FRAMEBUFFERS {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let fb = &self.framebuffers[fbslot];
+        if !fb.active || fb.generation != fbgen || fb.device_slot != dev_slot {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+
+        let clear_bits = if has_clear_color && !clear_rgba.is_null() {
+            unsafe {
+                [
+                    (*clear_rgba.add(0)).to_bits(),
+                    (*clear_rgba.add(1)).to_bits(),
+                    (*clear_rgba.add(2)).to_bits(),
+                    (*clear_rgba.add(3)).to_bits(),
+                ]
+            }
+        } else {
+            [0u32, 0u32, 0u32, 1.0f32.to_bits()]
+        };
+
+        let cb = &mut self.cmd_buffers[slot];
+        if cb.state != CmdBufState::Recording || cb.in_render_pass || cb.cmd_count >= MAX_CMDS_PER_BUF {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        cb.in_render_pass = true;
+        cb.active_render_pass = render_pass;
+        cb.active_framebuffer = framebuffer;
+        cb.cmds[cb.cmd_count] = RecordedCmd::BeginRenderPass {
+            render_pass,
+            framebuffer,
+            clear_color_bits: clear_bits,
+            has_clear_color,
+        };
+        cb.cmd_count += 1;
+        VK_SUCCESS
+    }
+
+    pub fn cmd_bind_vertex_buffers(
+        &mut self,
+        cmd: *mut c_void,
+        first_binding: u32,
+        binding_count: u32,
+        buffers: *const u64,
+        offsets: *const u64,
+    ) -> VkResult {
+        let Some(slot) = self.validate_cmd_buffer(cmd) else {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        if binding_count == 0 {
+            return VK_SUCCESS;
+        }
+        if buffers.is_null()
+            || (first_binding as usize).saturating_add(binding_count as usize)
+                > MAX_BOUND_VERTEX_BUFFERS
+        {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let dev_slot = self.cmd_buffers[slot].device_slot;
+        let mut buf_arr = [0u64; MAX_BOUND_VERTEX_BUFFERS];
+        let mut off_arr = [0u64; MAX_BOUND_VERTEX_BUFFERS];
+        for i in 0..(binding_count as usize) {
+            let bh = unsafe { *buffers.add(i) };
+            let Some((bslot, bgen)) = decode_nd_handle(bh, ND_KIND_BUFFER) else {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            };
+            if bslot >= MAX_BUFFERS {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            let b = &self.buffers[bslot];
+            if !b.active || b.generation != bgen || b.device_slot != dev_slot {
+                return VK_ERROR_OUT_OF_HOST_MEMORY;
+            }
+            buf_arr[i] = bh;
+            off_arr[i] = if offsets.is_null() {
+                0
+            } else {
+                unsafe { *offsets.add(i) }
+            };
+        }
+        let cb = &mut self.cmd_buffers[slot];
+        if cb.state != CmdBufState::Recording || cb.cmd_count >= MAX_CMDS_PER_BUF {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        for i in 0..(binding_count as usize) {
+            cb.bound_vertex_buffers[first_binding as usize + i] = buf_arr[i];
+            cb.bound_vertex_offsets[first_binding as usize + i] = off_arr[i];
+        }
+        cb.cmds[cb.cmd_count] = RecordedCmd::BindVertexBuffers {
+            first_binding,
+            binding_count,
+            buffers: buf_arr,
+            offsets: off_arr,
+        };
+        cb.cmd_count += 1;
+        VK_SUCCESS
+    }
+
+    pub fn cmd_draw(
+        &mut self,
+        cmd: *mut c_void,
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    ) -> VkResult {
+        let Some(slot) = self.validate_cmd_buffer(cmd) else {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        let cb = &mut self.cmd_buffers[slot];
+        if cb.state != CmdBufState::Recording || !cb.in_render_pass || cb.cmd_count >= MAX_CMDS_PER_BUF {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        cb.cmds[cb.cmd_count] = RecordedCmd::Draw {
+            vertex_count,
+            instance_count,
+            first_vertex,
+            first_instance,
+        };
+        cb.cmd_count += 1;
+        VK_SUCCESS
+    }
+
+    pub fn cmd_end_render_pass(&mut self, cmd: *mut c_void) -> VkResult {
+        let Some(slot) = self.validate_cmd_buffer(cmd) else {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        let cb = &mut self.cmd_buffers[slot];
+        if cb.state != CmdBufState::Recording || !cb.in_render_pass || cb.cmd_count >= MAX_CMDS_PER_BUF {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        cb.in_render_pass = false;
+        cb.active_render_pass = 0;
+        cb.active_framebuffer = 0;
+        cb.cmds[cb.cmd_count] = RecordedCmd::EndRenderPass;
+        cb.cmd_count += 1;
+        VK_SUCCESS
+    }
+
     pub fn create_fence(
         &mut self,
         device: *const c_void,
@@ -2569,6 +3157,176 @@ impl VkState {
         }
     }
 
+    fn resolve_framebuffer_target(
+        &mut self,
+        dev_slot: usize,
+        framebuffer: u64,
+    ) -> Option<(*mut u8, usize, u32, u32, u32)> {
+        let (fbslot, fbgen) = decode_nd_handle(framebuffer, ND_KIND_FRAMEBUFFER)?;
+        if fbslot >= MAX_FRAMEBUFFERS {
+            return None;
+        }
+        let fb = self.framebuffers[fbslot];
+        if !fb.active || fb.generation != fbgen || fb.device_slot != dev_slot {
+            return None;
+        }
+        let (vslot, vgen) = decode_nd_handle(fb.color_image_view, ND_KIND_IMAGE_VIEW)?;
+        if vslot >= MAX_IMAGE_VIEWS {
+            return None;
+        }
+        let iv = self.image_views[vslot];
+        if !iv.active || iv.generation != vgen || iv.device_slot != dev_slot {
+            return None;
+        }
+        let (islot, igen) = decode_nd_handle(iv.image_handle, ND_KIND_IMAGE)?;
+        if islot >= MAX_IMAGES {
+            return None;
+        }
+        let im = self.images[islot];
+        if !im.active || im.generation != igen || im.device_slot != dev_slot {
+            return None;
+        }
+        let (mslot, mgen) = decode_nd_handle(im.mem_handle, ND_KIND_MEMORY)?;
+        if mslot >= MAX_MEMORIES {
+            return None;
+        }
+        let m = self.memories[mslot];
+        if !m.active || m.generation != mgen || m.device_slot != dev_slot {
+            return None;
+        }
+        let (base_ptr, cap) = if !m.external_ptr.is_null() {
+            (m.external_ptr, m.external_cap)
+        } else {
+            (self.arena[mslot].as_mut_ptr(), ARENA_SLOT_BYTES)
+        };
+        let off = im.mem_offset as usize;
+        if off >= cap {
+            return None;
+        }
+        let width = fb.width.min(im.extent.width);
+        let height = fb.height.min(im.extent.height);
+        let format = if iv.format != 0 { iv.format } else { im.format };
+        Some((unsafe { base_ptr.add(off) }, cap - off, width, height, format))
+    }
+
+    fn execute_render_pass_clear(
+        &mut self,
+        dev_slot: usize,
+        render_pass: u64,
+        framebuffer: u64,
+        clear_color_bits: [u32; 4],
+        has_clear_color: bool,
+    ) {
+        let should_clear = if has_clear_color {
+            true
+        } else if let Some((rpslot, rpgen)) = decode_nd_handle(render_pass, ND_KIND_RENDER_PASS) {
+            rpslot < MAX_RENDER_PASSES
+                && self.render_passes[rpslot].active
+                && self.render_passes[rpslot].generation == rpgen
+                && self.render_passes[rpslot].load_op == VK_ATTACHMENT_LOAD_OP_CLEAR
+        } else {
+            false
+        };
+        if !should_clear {
+            return;
+        }
+        let Some((ptr, len, width, height, format)) =
+            self.resolve_framebuffer_target(dev_slot, framebuffer)
+        else {
+            return;
+        };
+        let rgba = [
+            f32::from_bits(clear_color_bits[0]),
+            f32::from_bits(clear_color_bits[1]),
+            f32::from_bits(clear_color_bits[2]),
+            f32::from_bits(clear_color_bits[3]),
+        ];
+        let pixels = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
+        let _ = clear_rgba8_unorm(pixels, width, height, format, rgba);
+    }
+
+    fn execute_render_pass_draw(
+        &mut self,
+        dev_slot: usize,
+        framebuffer: u64,
+        vbuf: u64,
+        voff: u64,
+        vertex_count: u32,
+        instance_count: u32,
+        first_vertex: u32,
+    ) {
+        if vertex_count < 3 || instance_count == 0 || framebuffer == 0 {
+            return;
+        }
+        // Optional vertex buffer read into alignment-safe stack array
+        let mut stack_verts = [RasterVertex {
+            x: 0.0,
+            y: 0.0,
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        }; 64];
+        let mut stack_vert_count = 0usize;
+
+        if vbuf != 0 {
+            if let Some((bslot, bgen)) = decode_nd_handle(vbuf, ND_KIND_BUFFER) {
+                if bslot < MAX_BUFFERS {
+                    let b = self.buffers[bslot];
+                    if b.active && b.generation == bgen && b.device_slot == dev_slot {
+                        if let Some((mslot, mgen)) = decode_nd_handle(b.mem_handle, ND_KIND_MEMORY) {
+                            if mslot < MAX_MEMORIES {
+                                let m = self.memories[mslot];
+                                if m.active && m.generation == mgen && m.device_slot == dev_slot {
+                                    let (vptr, vcap) = if !m.external_ptr.is_null() {
+                                        (m.external_ptr as *const u8, m.external_cap)
+                                    } else {
+                                        (self.arena[mslot].as_ptr(), ARENA_SLOT_BYTES)
+                                    };
+                                    let off = b.mem_offset.saturating_add(voff) as usize;
+                                    let stride = core::mem::size_of::<RasterVertex>();
+                                    if off < vcap && stride > 0 {
+                                        let avail = (vcap - off) / stride;
+                                        let to_read = avail.min(stack_verts.len());
+                                        for i in 0..to_read {
+                                            stack_verts[i] = unsafe {
+                                                core::ptr::read_unaligned(
+                                                    vptr.add(off + i * stride) as *const RasterVertex,
+                                                )
+                                            };
+                                        }
+                                        stack_vert_count = to_read;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let Some((ptr, len, width, height, format)) =
+            self.resolve_framebuffer_target(dev_slot, framebuffer)
+        else {
+            return;
+        };
+        let pixels = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
+        let verts_opt = if stack_vert_count > 0 {
+            Some(&stack_verts[..stack_vert_count])
+        } else {
+            None
+        };
+        let _ = rasterize_draw_rgba8(
+            pixels,
+            width,
+            height,
+            format,
+            vertex_count,
+            first_vertex,
+            verts_opt,
+        );
+    }
+
     pub fn queue_submit_batch(
         &mut self,
         queue: *mut c_void,
@@ -2598,6 +3356,9 @@ impl VkState {
                 }
                 let n = self.cmd_buffers[cb_slot].cmd_count;
                 let cmds_copy = self.cmd_buffers[cb_slot].cmds;
+                let mut exec_framebuffer = 0u64;
+                let mut exec_vbufs = [0u64; MAX_BOUND_VERTEX_BUFFERS];
+                let mut exec_voffs = [0u64; MAX_BOUND_VERTEX_BUFFERS];
                 for c in &cmds_copy[..n] {
                     match *c {
                         RecordedCmd::Dispatch { .. } => {
@@ -2619,6 +3380,56 @@ impl VkState {
                                 size,
                             );
                             self.devices[dev_slot].copy_count += 1;
+                        }
+                        RecordedCmd::BeginRenderPass {
+                            render_pass,
+                            framebuffer,
+                            clear_color_bits,
+                            has_clear_color,
+                        } => {
+                            exec_framebuffer = framebuffer;
+                            self.devices[dev_slot].render_pass_count += 1;
+                            self.execute_render_pass_clear(
+                                dev_slot,
+                                render_pass,
+                                framebuffer,
+                                clear_color_bits,
+                                has_clear_color,
+                            );
+                        }
+                        RecordedCmd::BindVertexBuffers {
+                            first_binding,
+                            binding_count,
+                            buffers,
+                            offsets,
+                        } => {
+                            for k in 0..(binding_count as usize) {
+                                let idx = first_binding as usize + k;
+                                if idx < MAX_BOUND_VERTEX_BUFFERS {
+                                    exec_vbufs[idx] = buffers[k];
+                                    exec_voffs[idx] = offsets[k];
+                                }
+                            }
+                        }
+                        RecordedCmd::Draw {
+                            vertex_count,
+                            instance_count,
+                            first_vertex,
+                            ..
+                        } => {
+                            self.devices[dev_slot].draw_count += 1;
+                            self.execute_render_pass_draw(
+                                dev_slot,
+                                exec_framebuffer,
+                                exec_vbufs[0],
+                                exec_voffs[0],
+                                vertex_count,
+                                instance_count,
+                                first_vertex,
+                            );
+                        }
+                        RecordedCmd::EndRenderPass => {
+                            exec_framebuffer = 0;
                         }
                         RecordedCmd::BindPipeline { .. }
                         | RecordedCmd::BindDescriptorSets { .. }
@@ -2682,6 +3493,8 @@ impl VkState {
             submit_count: d.submit_count,
             dispatch_count: d.dispatch_count,
             copy_count: d.copy_count,
+            draw_count: d.draw_count,
+            render_pass_count: d.render_pass_count,
         })
     }
 }

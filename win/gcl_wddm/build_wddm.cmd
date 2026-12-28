@@ -17,7 +17,7 @@ if "%GCL_NO_RUSTC%"=="" (
 pushd "%DIR%" || exit /b 1
 cl.exe /nologo /c /kernel /W4 /WX- /Oi /Zp8 /GS /Zi /O2 ^
   /D_WIN64 /D_AMD64_ /DAMD64 /DWINVER=0x0A00 /D_WIN32_WINNT=0x0A00 ^
-  /DDXGKDDI_INTERFACE_VERSION=0xF003 ^
+  /DDXGKDDI_INTERFACE_VERSION=0x4002 ^
   /I"%WDK_INC%\km" /I"%WDK_INC%\km\crt" /I"%WDK_INC%\shared" /I. ^
   gcl_wddm.c || exit /b 1
 popd

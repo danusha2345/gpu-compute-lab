@@ -22,6 +22,7 @@
 #define GCL_DEFAULT_BAR1_BYTES  (256ULL * 1024ULL * 1024ULL)
 #define GCL_BAR0_MAX_MAP_BYTES  (16u * 1024u * 1024u)
 #define GCL_BAR1_MIN_VRAM_BYTES (128ULL * 1024ULL * 1024ULL)
+#define GCL_WDDM_CHILD_UID      0x100u
 
 typedef struct _GCL_WDDM_ADAPTER {
     PDEVICE_OBJECT               Pdo;
@@ -54,6 +55,7 @@ typedef struct _GCL_WDDM_ADAPTER {
     BOOLEAN                      EdidValid;
     volatile LONG                LastSubmittedFence;
     volatile LONG                CompletedFence;
+    volatile LONG                DmaNodeCompletedFence[GCL_RS_WDDM_NODE_COUNT];
     volatile LONG64              NodeSubmittedFence[GCL_RS_WDDM_NODE_COUNT];
     volatile LONG64              NodeCompletedFence[GCL_RS_WDDM_NODE_COUNT];
     volatile LONG64              NodeSubmitCount[GCL_RS_WDDM_NODE_COUNT];
@@ -65,6 +67,7 @@ typedef struct _GCL_WDDM_DEVICE {
     PGCL_WDDM_ADAPTER Adapter;
     HANDLE            DxgkHandle;
     BOOLEAN           SystemDevice;
+    DXGK_DEVICEINFO   DeviceInfo;
 } GCL_WDDM_DEVICE, *PGCL_WDDM_DEVICE;
 
 typedef struct _GCL_WDDM_ALLOCATION {
@@ -503,18 +506,37 @@ GclWddmQueryAdapterInfo(
         caps->ApertureSegmentCommitLimit = (SIZE_T)adapter->Caps.aperture_commit_limit;
         caps->MaxPointerWidth = 64u;
         caps->MaxPointerHeight = 64u;
+        caps->FlipCaps.FlipOnVSyncMmIo = 1u;
+        caps->FlipCaps.FlipImmediateMmIo = 1u;
+        caps->SchedulingCaps.MultiEngineAware = 1u;
         caps->GpuEngineTopology.NbAsymetricProcessingNodes = gcl_rs_wddm_node_count();
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_0)
         caps->WDDMVersion = (DXGK_WDDMVERSION)adapter->Caps.wddm_version;
+#else
+        caps->WDDMVersion = DXGKDDI_WDDMv1_3;
+#endif
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WIN8)
+        caps->PreemptionCaps.GraphicsPreemptionGranularity =
+            D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
+        caps->PreemptionCaps.ComputePreemptionGranularity =
+            D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
+#endif
         caps->SupportPerEngineTDR = (BOOLEAN)(adapter->Caps.support_per_engine_tdr != 0u);
         caps->SupportNonVGA = TRUE;
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_0)
         caps->SupportSurpriseRemoval = TRUE;
+#endif
         caps->MemoryManagementCaps.PagingNode = 1u;
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_0)
         caps->MemoryManagementCaps.VirtualAddressingSupported =
             (adapter->Caps.support_gpu_mmu != 0u) ? 1u : 0u;
         caps->MemoryManagementCaps.GpuMmuSupported =
             (adapter->Caps.support_gpu_mmu != 0u) ? 1u : 0u;
+#endif
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_6)
         caps->MiscCaps.ComputeOnly =
             (adapter->Caps.mcdm_compute_only != 0u) ? 1u : 0u;
+#endif
         return STATUS_SUCCESS;
     }
 
@@ -556,6 +578,68 @@ GclWddmQueryAdapterInfo(
         return STATUS_SUCCESS;
     }
 
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WIN8)
+    case DXGKQAITYPE_QUERYSEGMENT3: {
+        DXGK_QUERYSEGMENTOUT3 *segOut;
+        ULONG i;
+        if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_QUERYSEGMENTOUT3)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        segOut = (DXGK_QUERYSEGMENTOUT3 *)pQueryAdapterInfo->pOutputData;
+        segOut->NbSegment = adapter->SegPlan.segment_count;
+        segOut->PagingBufferSegmentId = adapter->SegPlan.paging_segment_id;
+        segOut->PagingBufferSize = adapter->SegPlan.paging_buffer_size;
+        segOut->PagingBufferPrivateDataSize = 64u;
+
+        if (segOut->pSegmentDescriptor != NULL) {
+            for (i = 0; i < adapter->SegPlan.segment_count; ++i) {
+                const struct gcl_rs_wddm_segment_desc *src = &adapter->SegPlan.segments[i];
+                DXGK_SEGMENTDESCRIPTOR3 *dst = &segOut->pSegmentDescriptor[i];
+                RtlZeroMemory(dst, sizeof(*dst));
+                dst->BaseAddress.QuadPart = (LONGLONG)src->base_offset;
+                if (src->kind == GCL_RS_WDDM_SEG_LOCAL_CPU_VISIBLE) {
+                    dst->CpuTranslatedAddress = adapter->Bar1Phys;
+                }
+                dst->Size = (SIZE_T)src->size_bytes;
+                dst->CommitLimit = (SIZE_T)src->commit_limit_bytes;
+                dst->SystemMemoryEndAddress = 0;
+                dst->Flags.CpuVisible =
+                    (src->flags & GCL_RS_WDDM_SEG_FLAG_CPU_VISIBLE) ? 1u : 0u;
+                dst->Flags.Aperture =
+                    (src->flags & GCL_RS_WDDM_SEG_FLAG_APERTURE) ? 1u : 0u;
+                dst->Flags.CacheCoherent =
+                    (src->flags & GCL_RS_WDDM_SEG_FLAG_CACHE_COHERENT) ? 1u : 0u;
+                dst->Flags.PopulatedFromSystemMemory =
+                    (src->flags & GCL_RS_WDDM_SEG_FLAG_POPULATED_FROM_SYSTEM) ? 1u : 0u;
+                dst->Flags.PreservedDuringStandby =
+                    (src->flags & GCL_RS_WDDM_SEG_FLAG_PRESERVED_STANDBY) ? 1u : 0u;
+            }
+        }
+        return STATUS_SUCCESS;
+    }
+
+    case DXGKQAITYPE_NUMPOWERCOMPONENTS: {
+        if (pQueryAdapterInfo->OutputDataSize < sizeof(UINT)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        *(UINT *)pQueryAdapterInfo->pOutputData = 0u;
+        return STATUS_SUCCESS;
+    }
+#endif
+
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM1_3)
+    case DXGKQAITYPE_HISTORYBUFFERPRECISION: {
+        DXGKARG_HISTORYBUFFERPRECISION *prec;
+        if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGKARG_HISTORYBUFFERPRECISION)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        prec = (DXGKARG_HISTORYBUFFERPRECISION *)pQueryAdapterInfo->pOutputData;
+        prec->PrecisionBits = 64u;
+        return STATUS_SUCCESS;
+    }
+#endif
+
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_0)
     case DXGKQAITYPE_GPUMMUCAPS: {
         DXGK_GPUMMUCAPS *mmu;
         if (pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_GPUMMUCAPS)) {
@@ -567,6 +651,7 @@ GclWddmQueryAdapterInfo(
         mmu->PageTableLevelCount = 4u;
         return STATUS_SUCCESS;
     }
+#endif
 
     case DXGKQAITYPE_UMDRIVERPRIVATE: {
         GCL_WDDM_UMD_PRIVATE info;
@@ -592,10 +677,17 @@ GclWddmCreateDevice(
 {
     PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)hAdapter;
     PGCL_WDDM_DEVICE dev;
+    BOOLEAN isSystemDevice;
 
     if (adapter == NULL || pCreateDevice == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
+
+    /*
+     * DXGKARG_CREATEDEVICE overlays [in] Flags and [out] pInfo in a union.
+     * Read Flags BEFORE writing pInfo, and NEVER dereference incoming pInfo.
+     */
+    isSystemDevice = (BOOLEAN)(pCreateDevice->Flags.SystemDevice != 0u);
 
     dev = (PGCL_WDDM_DEVICE)ExAllocatePool2(
         POOL_FLAG_NON_PAGED,
@@ -607,17 +699,20 @@ GclWddmCreateDevice(
 
     dev->Adapter = adapter;
     dev->DxgkHandle = pCreateDevice->hDevice;
-    dev->SystemDevice = (BOOLEAN)(pCreateDevice->Flags.SystemDevice != 0u);
+    dev->SystemDevice = isSystemDevice;
+
+    RtlZeroMemory(&dev->DeviceInfo, sizeof(dev->DeviceInfo));
+    dev->DeviceInfo.DmaBufferSize = 64u * 1024u;
+    dev->DeviceInfo.DmaBufferSegmentSet =
+        (adapter->SegPlan.paging_segment_id > 0u)
+            ? (1u << (adapter->SegPlan.paging_segment_id - 1u))
+            : 1u;
+    dev->DeviceInfo.DmaBufferPrivateDataSize = 64u;
+    dev->DeviceInfo.AllocationListSize = 256u;
+    dev->DeviceInfo.PatchLocationListSize = 256u;
 
     pCreateDevice->hDevice = (HANDLE)dev;
-    if (pCreateDevice->pInfo != NULL) {
-        RtlZeroMemory(pCreateDevice->pInfo, sizeof(*pCreateDevice->pInfo));
-        pCreateDevice->pInfo->DmaBufferSize = 64u * 1024u;
-        pCreateDevice->pInfo->DmaBufferSegmentSet = 1u << (adapter->SegPlan.paging_segment_id - 1u);
-        pCreateDevice->pInfo->DmaBufferPrivateDataSize = 64u;
-        pCreateDevice->pInfo->AllocationListSize = 256u;
-        pCreateDevice->pInfo->PatchLocationListSize = 256u;
-    }
+    pCreateDevice->pInfo = &dev->DeviceInfo;
     return STATUS_SUCCESS;
 }
 
@@ -642,16 +737,30 @@ GclWddmCreateAllocation(
 {
     PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)hAdapter;
     ULONG i;
+    ULONG segCount;
+    ULONG validSegMask;
 
     if (adapter == NULL || pCreateAllocation == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
+    if (pCreateAllocation->NumAllocations > 0u &&
+        pCreateAllocation->pAllocationInfo == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    segCount = (adapter->SegPlan.segment_count > 0u) ? adapter->SegPlan.segment_count : 1u;
+    validSegMask = (segCount < 32u) ? ((1u << segCount) - 1u) : 0xFFFFFFFFu;
 
     for (i = 0; i < pCreateAllocation->NumAllocations; ++i) {
         DXGK_ALLOCATIONINFO *info = &pCreateAllocation->pAllocationInfo[i];
         PGCL_WDDM_ALLOCATION alloc;
         ULONGLONG reqBytes = (info->Size != 0) ? (ULONGLONG)info->Size : GCL_RS_WDDM_PAGE_64K;
         ULONG allocFlags = 0u;
+        ULONG pref0;
+        ULONG pref1;
+        ULONG readSet;
+        ULONG writeSet;
+        ULONG evictSet;
         uint32_t rc;
 
         if (info->Flags.CpuVisible) {
@@ -669,6 +778,13 @@ GclWddmCreateAllocation(
             sizeof(GCL_WDDM_ALLOCATION),
             GCL_WDDM_TAG);
         if (alloc == NULL) {
+            while (i > 0u) {
+                --i;
+                if (pCreateAllocation->pAllocationInfo[i].hAllocation != NULL) {
+                    ExFreePoolWithTag(pCreateAllocation->pAllocationInfo[i].hAllocation, GCL_WDDM_TAG);
+                    pCreateAllocation->pAllocationInfo[i].hAllocation = NULL;
+                }
+            }
             return STATUS_NO_MEMORY;
         }
 
@@ -679,21 +795,40 @@ GclWddmCreateAllocation(
             &alloc->Plan);
         if (rc != GCL_RS_WDDM_OK) {
             ExFreePoolWithTag(alloc, GCL_WDDM_TAG);
+            while (i > 0u) {
+                --i;
+                if (pCreateAllocation->pAllocationInfo[i].hAllocation != NULL) {
+                    ExFreePoolWithTag(pCreateAllocation->pAllocationInfo[i].hAllocation, GCL_WDDM_TAG);
+                    pCreateAllocation->pAllocationInfo[i].hAllocation = NULL;
+                }
+            }
             return STATUS_INVALID_PARAMETER;
         }
 
         alloc->Adapter = adapter;
         alloc->Flags = allocFlags;
 
+        pref0 = (alloc->Plan.preferred_segment_id <= segCount) ? alloc->Plan.preferred_segment_id : 1u;
+        pref1 = (alloc->Plan.fallback_segment_id <= segCount) ? alloc->Plan.fallback_segment_id : segCount;
+        readSet = alloc->Plan.supported_read_segments & validSegMask;
+        writeSet = alloc->Plan.supported_write_segments & validSegMask;
+        evictSet = alloc->Plan.eviction_segments & validSegMask;
+        if (readSet == 0u) {
+            readSet = validSegMask;
+        }
+        if (writeSet == 0u) {
+            writeSet = validSegMask;
+        }
+
         info->Alignment = alloc->Plan.alignment;
         info->Size = (SIZE_T)alloc->Plan.aligned_size;
         info->PitchAlignedSize = 0;
         info->PreferredSegment.Value = 0;
-        info->PreferredSegment.SegmentId0 = alloc->Plan.preferred_segment_id;
-        info->PreferredSegment.SegmentId1 = alloc->Plan.fallback_segment_id;
-        info->SupportedReadSegmentSet = alloc->Plan.supported_read_segments;
-        info->SupportedWriteSegmentSet = alloc->Plan.supported_write_segments;
-        info->EvictionSegmentSet = alloc->Plan.eviction_segments;
+        info->PreferredSegment.SegmentId0 = pref0;
+        info->PreferredSegment.SegmentId1 = pref1;
+        info->SupportedReadSegmentSet = readSet;
+        info->SupportedWriteSegmentSet = writeSet;
+        info->EvictionSegmentSet = evictSet;
         info->Flags.CpuVisible = alloc->Plan.cpu_visible ? 1u : 0u;
         info->Flags.Cached = alloc->Plan.cached ? 1u : 0u;
         info->hAllocation = (HANDLE)alloc;
@@ -714,6 +849,9 @@ GclWddmDestroyAllocation(
 
     if (pDestroyAllocation == NULL) {
         return STATUS_INVALID_PARAMETER;
+    }
+    if (pDestroyAllocation->pAllocationList == NULL) {
+        return STATUS_SUCCESS;
     }
 
     for (i = 0; i < pDestroyAllocation->NumAllocations; ++i) {
@@ -758,11 +896,15 @@ GclWddmCreateContext(
     RtlZeroMemory(&pCreateContext->ContextInfo, sizeof(pCreateContext->ContextInfo));
     pCreateContext->ContextInfo.DmaBufferSize = 64u * 1024u;
     pCreateContext->ContextInfo.DmaBufferSegmentSet =
-        1u << (dev->Adapter->SegPlan.paging_segment_id - 1u);
+        (dev->Adapter != NULL && dev->Adapter->SegPlan.paging_segment_id > 0u)
+            ? (1u << (dev->Adapter->SegPlan.paging_segment_id - 1u))
+            : 1u;
     pCreateContext->ContextInfo.DmaBufferPrivateDataSize = 64u;
     pCreateContext->ContextInfo.AllocationListSize = 256u;
     pCreateContext->ContextInfo.PatchLocationListSize = 256u;
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_0)
     pCreateContext->ContextInfo.PagingCompanionNodeId = meta.paging_companion_node;
+#endif
     return STATUS_SUCCESS;
 }
 
@@ -792,6 +934,35 @@ GclWddmBuildPagingBuffer(
     return STATUS_SUCCESS;
 }
 
+typedef struct _GCL_WDDM_FENCE_SYNC_CTX {
+    PGCL_WDDM_ADAPTER               Adapter;
+    DXGKARGCB_NOTIFY_INTERRUPT_DATA NotifyData;
+} GCL_WDDM_FENCE_SYNC_CTX, *PGCL_WDDM_FENCE_SYNC_CTX;
+
+static BOOLEAN
+GclWddmSignalFenceSync(
+    _In_ PVOID SynchronizeContext
+    )
+{
+    PGCL_WDDM_FENCE_SYNC_CTX ctx = (PGCL_WDDM_FENCE_SYNC_CTX)SynchronizeContext;
+
+    if (ctx == NULL || ctx->Adapter == NULL ||
+        ctx->Adapter->DxgkInterface.DeviceHandle == NULL) {
+        return FALSE;
+    }
+
+    if (ctx->Adapter->DxgkInterface.DxgkCbNotifyInterrupt != NULL) {
+        ctx->Adapter->DxgkInterface.DxgkCbNotifyInterrupt(
+            ctx->Adapter->DxgkInterface.DeviceHandle,
+            &ctx->NotifyData);
+    }
+    if (ctx->Adapter->DxgkInterface.DxgkCbQueueDpc != NULL) {
+        (VOID)ctx->Adapter->DxgkInterface.DxgkCbQueueDpc(
+            ctx->Adapter->DxgkInterface.DeviceHandle);
+    }
+    return TRUE;
+}
+
 static NTSTATUS
 APIENTRY
 GclWddmSubmitCommand(
@@ -800,11 +971,50 @@ GclWddmSubmitCommand(
     )
 {
     PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)hAdapter;
+    UINT nodeOrdinal;
+
     if (adapter == NULL || pSubmitCommand == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
+
+    if (pSubmitCommand->hContext != NULL) {
+        nodeOrdinal = ((PGCL_WDDM_CONTEXT)pSubmitCommand->hContext)->NodeOrdinal;
+    } else {
+        nodeOrdinal = pSubmitCommand->NodeOrdinal;
+    }
+
     InterlockedExchange(&adapter->LastSubmittedFence, (LONG)pSubmitCommand->SubmissionFenceId);
     InterlockedExchange(&adapter->CompletedFence, (LONG)pSubmitCommand->SubmissionFenceId);
+    if (nodeOrdinal < GCL_RS_WDDM_NODE_COUNT) {
+        InterlockedExchange(
+            &adapter->DmaNodeCompletedFence[nodeOrdinal],
+            (LONG)pSubmitCommand->SubmissionFenceId);
+    }
+
+    /*
+     * DxgkDdiSubmitCommand runs at DISPATCH_LEVEL, while DxgkCbNotifyInterrupt
+     * must run at DIRQL. Synchronize with the ISR via DxgkCbSynchronizeExecution
+     * so dxgkrnl receives immediate DMA completion instead of hitting TDR.
+     */
+    if (adapter->DxgkInterface.DxgkCbSynchronizeExecution != NULL &&
+        adapter->DxgkInterface.DeviceHandle != NULL) {
+        GCL_WDDM_FENCE_SYNC_CTX syncCtx;
+        BOOLEAN syncRet = FALSE;
+
+        RtlZeroMemory(&syncCtx, sizeof(syncCtx));
+        syncCtx.Adapter = adapter;
+        syncCtx.NotifyData.InterruptType = DXGK_INTERRUPT_DMA_COMPLETED;
+        syncCtx.NotifyData.DmaCompleted.SubmissionFenceId = pSubmitCommand->SubmissionFenceId;
+        syncCtx.NotifyData.DmaCompleted.NodeOrdinal = nodeOrdinal;
+        syncCtx.NotifyData.DmaCompleted.EngineOrdinal = pSubmitCommand->EngineOrdinal;
+
+        (VOID)adapter->DxgkInterface.DxgkCbSynchronizeExecution(
+            adapter->DxgkInterface.DeviceHandle,
+            GclWddmSignalFenceSync,
+            &syncCtx,
+            0u,
+            &syncRet);
+    }
     return STATUS_SUCCESS;
 }
 
@@ -815,9 +1025,39 @@ GclWddmPreemptCommand(
     _In_ CONST DXGKARG_PREEMPTCOMMAND *pPreemptCommand
     )
 {
-    UNREFERENCED_PARAMETER(hAdapter);
-    if (pPreemptCommand == NULL) {
+    PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)hAdapter;
+    UINT lastCompleted;
+
+    if (adapter == NULL || pPreemptCommand == NULL) {
         return STATUS_INVALID_PARAMETER;
+    }
+
+    if (pPreemptCommand->NodeOrdinal < GCL_RS_WDDM_NODE_COUNT) {
+        lastCompleted = (UINT)InterlockedCompareExchange(
+            &adapter->DmaNodeCompletedFence[pPreemptCommand->NodeOrdinal], 0, 0);
+    } else {
+        lastCompleted = (UINT)InterlockedCompareExchange(&adapter->CompletedFence, 0, 0);
+    }
+
+    if (adapter->DxgkInterface.DxgkCbSynchronizeExecution != NULL &&
+        adapter->DxgkInterface.DeviceHandle != NULL) {
+        GCL_WDDM_FENCE_SYNC_CTX syncCtx;
+        BOOLEAN syncRet = FALSE;
+
+        RtlZeroMemory(&syncCtx, sizeof(syncCtx));
+        syncCtx.Adapter = adapter;
+        syncCtx.NotifyData.InterruptType = DXGK_INTERRUPT_DMA_PREEMPTED;
+        syncCtx.NotifyData.DmaPreempted.PreemptionFenceId = pPreemptCommand->PreemptionFenceId;
+        syncCtx.NotifyData.DmaPreempted.LastCompletedFenceId = lastCompleted;
+        syncCtx.NotifyData.DmaPreempted.NodeOrdinal = pPreemptCommand->NodeOrdinal;
+        syncCtx.NotifyData.DmaPreempted.EngineOrdinal = pPreemptCommand->EngineOrdinal;
+
+        (VOID)adapter->DxgkInterface.DxgkCbSynchronizeExecution(
+            adapter->DxgkInterface.DeviceHandle,
+            GclWddmSignalFenceSync,
+            &syncCtx,
+            0u,
+            &syncRet);
     }
     return STATUS_SUCCESS;
 }
@@ -864,7 +1104,7 @@ GclWddmQueryChildRelations(
             ChildRelations[0].ChildCapabilities.Type.VideoOutput.SupportsSdtvModes = FALSE;
             ChildRelations[0].ChildCapabilities.HpdAwareness = HpdAwarenessAlwaysConnected;
             ChildRelations[0].AcpiUid = 0u;
-            ChildRelations[0].ChildUid = 0u;
+            ChildRelations[0].ChildUid = GCL_WDDM_CHILD_UID;
         }
     }
     return STATUS_SUCCESS;
@@ -884,7 +1124,9 @@ GclWddmQueryChildStatus(
     }
     if (ChildStatus->Type == StatusConnection) {
         ChildStatus->HotPlug.Connected =
-            (adapter->NumVidPnTargets > 0u && ChildStatus->ChildUid == 0u) ? TRUE : FALSE;
+            (adapter->NumVidPnTargets > 0u && ChildStatus->ChildUid == GCL_WDDM_CHILD_UID)
+                ? TRUE
+                : FALSE;
     }
     return STATUS_SUCCESS;
 }
@@ -903,7 +1145,7 @@ GclWddmQueryDeviceDescriptor(
     if (adapter == NULL || DeviceDescriptor == NULL || DeviceDescriptor->DescriptorBuffer == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (ChildUid != 0u || !adapter->EdidValid ||
+    if (ChildUid != GCL_WDDM_CHILD_UID || !adapter->EdidValid ||
         DeviceDescriptor->DescriptorOffset >= GCL_RS_VIDPN_EDID_BYTES) {
         return STATUS_MONITOR_NO_MORE_DESCRIPTOR_DATA;
     }
@@ -941,7 +1183,7 @@ GclWddmIsSupportedVidPn(
 
     rc = gcl_rs_vidpn_validate_path(
         adapter->VsyncState.source_id,
-        adapter->VsyncState.target_id,
+        (adapter->VsyncState.target_id == GCL_WDDM_CHILD_UID) ? 0u : adapter->VsyncState.target_id,
         adapter->NumVidPnSources,
         adapter->NumVidPnTargets,
         adapter->ActiveMode.width,
@@ -961,25 +1203,16 @@ GclWddmRecommendFunctionalVidPn(
     )
 {
     PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)hAdapter;
-    struct gcl_rs_vidpn_mode_plan plan;
 
     if (adapter == NULL || pRecommendFunctionalVidPn == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (adapter->NumVidPnSources == 0u || adapter->NumVidPnTargets == 0u) {
-        return STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN;
-    }
 
-    if (gcl_rs_vidpn_plan_mode(
-            1920u,
-            1080u,
-            60u,
-            GCL_RS_VIDPN_FMT_B8G8R8A8_UNORM,
-            &plan) != GCL_RS_VIDPN_OK) {
-        return STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN;
-    }
-    adapter->ActiveMode = plan;
-    return STATUS_SUCCESS;
+    /*
+     * Do not return STATUS_SUCCESS without populating hRecommendedFunctionalVidPn
+     * via pDxgkVidPnInterface, as an empty functional VidPn confuses VidPnMgr.
+     */
+    return STATUS_GRAPHICS_NO_RECOMMENDED_FUNCTIONAL_VIDPN;
 }
 
 static NTSTATUS
@@ -1070,7 +1303,7 @@ GclWddmCommitVidPn(
 
     rc = gcl_rs_vidpn_validate_path(
         adapter->VsyncState.source_id,
-        adapter->VsyncState.target_id,
+        (adapter->VsyncState.target_id == GCL_WDDM_CHILD_UID) ? 0u : adapter->VsyncState.target_id,
         adapter->NumVidPnSources,
         adapter->NumVidPnTargets,
         adapter->ActiveMode.width,
@@ -1221,7 +1454,12 @@ GclWddmDpcRoutine(
     _In_ CONST PVOID MiniportDeviceContext
     )
 {
-    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)MiniportDeviceContext;
+    if (adapter != NULL &&
+        adapter->DxgkInterface.DxgkCbNotifyDpc != NULL &&
+        adapter->DxgkInterface.DeviceHandle != NULL) {
+        adapter->DxgkInterface.DxgkCbNotifyDpc(adapter->DxgkInterface.DeviceHandle);
+    }
 }
 
 static VOID
@@ -1230,6 +1468,642 @@ GclWddmUnload(
     )
 {
 }
+
+static NTSTATUS
+GclWddmDispatchIoRequest(
+    _In_ CONST PVOID MiniportDeviceContext,
+    _In_ ULONG VidPnSourceId,
+    _In_ PVIDEO_REQUEST_PACKET VideoRequestPacket
+    )
+{
+    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    UNREFERENCED_PARAMETER(VidPnSourceId);
+    UNREFERENCED_PARAMETER(VideoRequestPacket);
+    return STATUS_NOT_SUPPORTED;
+}
+
+static VOID
+GclWddmResetDevice(
+    _In_ CONST PVOID MiniportDeviceContext
+    )
+{
+    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+}
+
+static NTSTATUS
+GclWddmQueryInterface(
+    _In_ CONST PVOID MiniportDeviceContext,
+    _In_ PQUERY_INTERFACE QueryInterface
+    )
+{
+    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    UNREFERENCED_PARAMETER(QueryInterface);
+    return STATUS_NOT_SUPPORTED;
+}
+
+static VOID
+GclWddmControlEtwLogging(
+    _In_ BOOLEAN Enable,
+    _In_ ULONG Flags,
+    _In_ UCHAR Level
+    )
+{
+    UNREFERENCED_PARAMETER(Enable);
+    UNREFERENCED_PARAMETER(Flags);
+    UNREFERENCED_PARAMETER(Level);
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmDescribeAllocation(
+    _In_ CONST HANDLE hAdapter,
+    _Inout_ DXGKARG_DESCRIBEALLOCATION *pDescribeAllocation
+    )
+{
+    PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)hAdapter;
+    if (adapter == NULL || pDescribeAllocation == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    pDescribeAllocation->Width = (adapter->ActiveMode.width != 0u) ? adapter->ActiveMode.width : 1920u;
+    pDescribeAllocation->Height = (adapter->ActiveMode.height != 0u) ? adapter->ActiveMode.height : 1080u;
+    pDescribeAllocation->Format = D3DDDIFMT_A8R8G8B8;
+    pDescribeAllocation->MultisampleMethod.NumSamples = 0u;
+    pDescribeAllocation->MultisampleMethod.NumQualityLevels = 0u;
+    pDescribeAllocation->RefreshRate.Numerator =
+        (adapter->ActiveMode.refresh_hz != 0u) ? adapter->ActiveMode.refresh_hz : 60u;
+    pDescribeAllocation->RefreshRate.Denominator = 1u;
+    pDescribeAllocation->PrivateDriverFormatAttribute = 0u;
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WIN8)
+    pDescribeAllocation->Flags.Value = 0u;
+    pDescribeAllocation->Rotation = D3DDDI_ROTATION_IDENTITY;
+#endif
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmGetStandardAllocationDriverData(
+    _In_ CONST HANDLE hAdapter,
+    _Inout_ DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA *pGetStandardAllocationDriverData
+    )
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (pGetStandardAllocationDriverData == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (pGetStandardAllocationDriverData->pAllocationPrivateDriverData == NULL) {
+        pGetStandardAllocationDriverData->AllocationPrivateDriverDataSize = 0u;
+    }
+    if (pGetStandardAllocationDriverData->pResourcePrivateDriverData == NULL) {
+        pGetStandardAllocationDriverData->ResourcePrivateDriverDataSize = 0u;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmAcquireSwizzlingRange(
+    _In_ CONST HANDLE hAdapter,
+    _Inout_ DXGKARG_ACQUIRESWIZZLINGRANGE *pAcquireSwizzlingRange
+    )
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (pAcquireSwizzlingRange == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmReleaseSwizzlingRange(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGKARG_RELEASESWIZZLINGRANGE *pReleaseSwizzlingRange
+    )
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (pReleaseSwizzlingRange == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmPatch(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGKARG_PATCH *pPatch
+    )
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (pPatch == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmSetPalette(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGKARG_SETPALETTE *pSetPalette
+    )
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (pSetPalette == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmSetPointerPosition(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGKARG_SETPOINTERPOSITION *pSetPointerPosition
+    )
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (pSetPointerPosition == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmSetPointerShape(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGKARG_SETPOINTERSHAPE *pSetPointerShape
+    )
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (pSetPointerShape == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmCollectDbgInfo(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGKARG_COLLECTDBGINFO *pCollectDbgInfo
+    )
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (pCollectDbgInfo == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmQueryCurrentFence(
+    _In_ CONST HANDLE hAdapter,
+    _Inout_ DXGKARG_QUERYCURRENTFENCE *pCurrentFence
+    )
+{
+    PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)hAdapter;
+    if (adapter == NULL || pCurrentFence == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (pCurrentFence->NodeOrdinal < GCL_RS_WDDM_NODE_COUNT) {
+        pCurrentFence->CurrentFence = (UINT)InterlockedCompareExchange(
+            &adapter->DmaNodeCompletedFence[pCurrentFence->NodeOrdinal], 0, 0);
+    } else {
+        pCurrentFence->CurrentFence = (UINT)InterlockedCompareExchange(
+            &adapter->CompletedFence, 0, 0);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmRecommendMonitorModes(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGKARG_RECOMMENDMONITORMODES *CONST pRecommendMonitorModes
+    )
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (pRecommendMonitorModes == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmRecommendVidPnTopology(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGKARG_RECOMMENDVIDPNTOPOLOGY *CONST pRecommendVidPnTopology
+    )
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (pRecommendVidPnTopology == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_GRAPHICS_NO_RECOMMENDED_VIDPN_TOPOLOGY;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmGetScanLine(
+    _In_ CONST HANDLE hAdapter,
+    _Inout_ DXGKARG_GETSCANLINE *pGetScanLine
+    )
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (pGetScanLine == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    pGetScanLine->InVerticalBlank = TRUE;
+    pGetScanLine->ScanLine = 0u;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmStopCapture(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGKARG_STOPCAPTURE *pStopCapture
+    )
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (pStopCapture == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmOpenAllocation(
+    _In_ CONST HANDLE hDevice,
+    _In_ CONST DXGKARG_OPENALLOCATION *pOpenAllocation
+    )
+{
+    ULONG i;
+    UNREFERENCED_PARAMETER(hDevice);
+    if (pOpenAllocation == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    for (i = 0u; i < pOpenAllocation->NumAllocations; ++i) {
+        if (pOpenAllocation->pOpenAllocation != NULL) {
+            pOpenAllocation->pOpenAllocation[i].hDeviceSpecificAllocation =
+                (HANDLE)(ULONG_PTR)pOpenAllocation->pOpenAllocation[i].hAllocation;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmCloseAllocation(
+    _In_ CONST HANDLE hDevice,
+    _In_ CONST DXGKARG_CLOSEALLOCATION *pCloseAllocation
+    )
+{
+    UNREFERENCED_PARAMETER(hDevice);
+    if (pCloseAllocation == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmSetDisplayPrivateDriverFormat(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGKARG_SETDISPLAYPRIVATEDRIVERFORMAT *pSetDisplayPrivateDriverFormat
+    )
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (pSetDisplayPrivateDriverFormat == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+}
+
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WIN7)
+static NTSTATUS
+APIENTRY
+GclWddmQueryVidPnHWCapability(
+    _In_ CONST HANDLE hAdapter,
+    _Inout_ DXGKARG_QUERYVIDPNHWCAPABILITY *pVidPnHWCaps
+    )
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (pVidPnHWCaps == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    RtlZeroMemory(&pVidPnHWCaps->VidPnHWCaps, sizeof(pVidPnHWCaps->VidPnHWCaps));
+    return STATUS_SUCCESS;
+}
+#endif
+
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WIN8)
+static NTSTATUS
+APIENTRY
+GclWddmSetPowerComponentFState(
+    _In_ CONST HANDLE DriverContext,
+    _In_ UINT ComponentIndex,
+    _In_ UINT FState
+    )
+{
+    UNREFERENCED_PARAMETER(DriverContext);
+    UNREFERENCED_PARAMETER(ComponentIndex);
+    UNREFERENCED_PARAMETER(FState);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmQueryDependentEngineGroup(
+    _In_ CONST HANDLE hAdapter,
+    _Inout_ DXGKARG_QUERYDEPENDENTENGINEGROUP *pQueryDependentEngineGroup
+    )
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (pQueryDependentEngineGroup == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    pQueryDependentEngineGroup->DependentNodeOrdinalMask =
+        (pQueryDependentEngineGroup->NodeOrdinal < 64u)
+            ? (1ULL << pQueryDependentEngineGroup->NodeOrdinal)
+            : 1ULL;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmQueryEngineStatus(
+    _In_ CONST HANDLE hAdapter,
+    _Inout_ DXGKARG_QUERYENGINESTATUS *pQueryEngineStatus
+    )
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (pQueryEngineStatus == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    pQueryEngineStatus->EngineStatus.Value = 0u;
+    pQueryEngineStatus->EngineStatus.Responsive = 1u;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmResetEngine(
+    _In_ CONST HANDLE hAdapter,
+    _Inout_ DXGKARG_RESETENGINE *pResetEngine
+    )
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (pResetEngine == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    pResetEngine->LastAbortedFenceId = 0u;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+GclWddmStopDeviceAndReleasePostDisplayOwnership(
+    _In_ PVOID MiniportDeviceContext,
+    _In_ D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
+    _Out_ PDXGK_DISPLAY_INFORMATION DisplayInfo
+    )
+{
+    PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)MiniportDeviceContext;
+    if (DisplayInfo != NULL) {
+        RtlZeroMemory(DisplayInfo, sizeof(*DisplayInfo));
+        if (adapter != NULL) {
+            DisplayInfo->Width = (adapter->ActiveMode.width != 0u) ? adapter->ActiveMode.width : 1920u;
+            DisplayInfo->Height = (adapter->ActiveMode.height != 0u) ? adapter->ActiveMode.height : 1080u;
+            DisplayInfo->Pitch = DisplayInfo->Width * 4u;
+            DisplayInfo->ColorFormat = D3DDDIFMT_A8R8G8B8;
+            DisplayInfo->PhysicAddress = adapter->Bar1Phys;
+            DisplayInfo->TargetId = (TargetId != 0u) ? TargetId : GCL_WDDM_CHILD_UID;
+            DisplayInfo->AcpiId = 0u;
+        }
+    }
+    if (adapter != NULL) {
+        GclWddmUnmapBar0(adapter);
+        adapter->Started = FALSE;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+GclWddmSystemDisplayEnable(
+    _In_ PVOID MiniportDeviceContext,
+    _In_ D3DDDI_VIDEO_PRESENT_TARGET_ID TargetId,
+    _In_ PDXGKARG_SYSTEM_DISPLAY_ENABLE_FLAGS Flags,
+    _Out_ UINT *Width,
+    _Out_ UINT *Height,
+    _Out_ D3DDDIFORMAT *ColorFormat
+    )
+{
+    PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)MiniportDeviceContext;
+    UNREFERENCED_PARAMETER(TargetId);
+    UNREFERENCED_PARAMETER(Flags);
+    if (Width != NULL) {
+        *Width = (adapter != NULL && adapter->ActiveMode.width != 0u) ? adapter->ActiveMode.width : 1920u;
+    }
+    if (Height != NULL) {
+        *Height = (adapter != NULL && adapter->ActiveMode.height != 0u) ? adapter->ActiveMode.height : 1080u;
+    }
+    if (ColorFormat != NULL) {
+        *ColorFormat = D3DDDIFMT_A8R8G8B8;
+    }
+    return STATUS_SUCCESS;
+}
+
+static VOID
+GclWddmSystemDisplayWrite(
+    _In_ PVOID MiniportDeviceContext,
+    _In_reads_bytes_(SourceHeight * SourceStride) PVOID Source,
+    _In_ UINT SourceWidth,
+    _In_ UINT SourceHeight,
+    _In_ UINT SourceStride,
+    _In_ UINT PositionX,
+    _In_ UINT PositionY
+    )
+{
+    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    UNREFERENCED_PARAMETER(Source);
+    UNREFERENCED_PARAMETER(SourceWidth);
+    UNREFERENCED_PARAMETER(SourceHeight);
+    UNREFERENCED_PARAMETER(SourceStride);
+    UNREFERENCED_PARAMETER(PositionX);
+    UNREFERENCED_PARAMETER(PositionY);
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmCancelCommand(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGKARG_CANCELCOMMAND *pCancelCommand
+    )
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (pCancelCommand == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+GclWddmGetChildContainerId(
+    _In_ PVOID MiniportDeviceContext,
+    _In_ ULONG ChildUid,
+    _Inout_ PDXGK_CHILD_CONTAINER_ID ContainerId
+    )
+{
+    UNREFERENCED_PARAMETER(MiniportDeviceContext);
+    UNREFERENCED_PARAMETER(ChildUid);
+    UNREFERENCED_PARAMETER(ContainerId);
+    return STATUS_NOT_SUPPORTED;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmPowerRuntimeControlRequest(
+    _In_ CONST HANDLE DriverContext,
+    _In_ LPCGUID PowerControlCode,
+    _In_opt_ PVOID InBuffer,
+    _In_ SIZE_T InBufferSize,
+    _Out_opt_ PVOID OutBuffer,
+    _In_ SIZE_T OutBufferSize,
+    _Out_opt_ PSIZE_T BytesReturned
+    )
+{
+    UNREFERENCED_PARAMETER(DriverContext);
+    UNREFERENCED_PARAMETER(PowerControlCode);
+    UNREFERENCED_PARAMETER(InBuffer);
+    UNREFERENCED_PARAMETER(InBufferSize);
+    UNREFERENCED_PARAMETER(OutBuffer);
+    UNREFERENCED_PARAMETER(OutBufferSize);
+    if (BytesReturned != NULL) {
+        *BytesReturned = 0u;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+GclWddmNotifySurpriseRemoval(
+    _In_ PVOID MiniportDeviceContext,
+    _In_ DXGK_SURPRISE_REMOVAL_TYPE RemovalType
+    )
+{
+    PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)MiniportDeviceContext;
+    UNREFERENCED_PARAMETER(RemovalType);
+    if (adapter != NULL) {
+        GclWddmUnmapBar0(adapter);
+        adapter->Started = FALSE;
+    }
+    return STATUS_SUCCESS;
+}
+#endif
+
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM1_3)
+static NTSTATUS
+APIENTRY
+GclWddmGetNodeMetadata(
+    _In_ CONST HANDLE hAdapter,
+    _In_ UINT NodeOrdinalAndAdapterIndex,
+    _Out_ DXGKARG_GETNODEMETADATA *pGetNodeMetadata
+    )
+{
+    struct gcl_rs_wddm_node_meta meta;
+    UINT nodeOrdinal = NodeOrdinalAndAdapterIndex & 0xFFFFu;
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (pGetNodeMetadata == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    RtlZeroMemory(pGetNodeMetadata, sizeof(*pGetNodeMetadata));
+    if (gcl_rs_wddm_node_meta(nodeOrdinal, &meta) != GCL_RS_WDDM_OK) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    pGetNodeMetadata->EngineType = (DXGK_ENGINE_TYPE)meta.engine_type;
+    if (meta.engine_type == 1u) {
+        RtlCopyMemory(pGetNodeMetadata->FriendlyName, L"GCL6 3D", sizeof(L"GCL6 3D"));
+    } else if (meta.engine_type == 4u) {
+        RtlCopyMemory(pGetNodeMetadata->FriendlyName, L"GCL6 Copy", sizeof(L"GCL6 Copy"));
+    } else {
+        RtlCopyMemory(pGetNodeMetadata->FriendlyName, L"GCL6 Compute", sizeof(L"GCL6 Compute"));
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmSetPowerPState(
+    _In_ CONST HANDLE DriverContext,
+    _In_ UINT ComponentIndex,
+    _In_ UINT RequestedComponentPState
+    )
+{
+    UNREFERENCED_PARAMETER(DriverContext);
+    UNREFERENCED_PARAMETER(ComponentIndex);
+    UNREFERENCED_PARAMETER(RequestedComponentPState);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmControlInterrupt2(
+    _In_ CONST HANDLE hAdapter,
+    _In_ CONST DXGKARG_CONTROLINTERRUPT2 InterruptControl
+    )
+{
+    PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)hAdapter;
+    if (adapter == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (InterruptControl.InterruptType == DXGK_INTERRUPT_CRTC_VSYNC) {
+        adapter->VsyncState.vsync_enabled =
+            (InterruptControl.InterruptState == DXGK_INTERRUPT_ENABLE) ? 1u : 0u;
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmCalibrateGpuClock(
+    _In_ CONST HANDLE hAdapter,
+    _In_ UINT32 NodeOrdinal,
+    _In_ UINT32 EngineOrdinal,
+    _Out_ DXGKARG_CALIBRATEGPUCLOCK *pClockCalibration
+    )
+{
+    LARGE_INTEGER qpcNow;
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(NodeOrdinal);
+    UNREFERENCED_PARAMETER(EngineOrdinal);
+    if (pClockCalibration == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    qpcNow = KeQueryPerformanceCounter(NULL);
+    pClockCalibration->GpuClockCounter = (ULONGLONG)qpcNow.QuadPart;
+    pClockCalibration->CpuClockCounter = (ULONGLONG)qpcNow.QuadPart;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+APIENTRY
+GclWddmFormatHistoryBuffer(
+    _In_ CONST HANDLE hContext,
+    _In_ DXGKARG_FORMATHISTORYBUFFER *pFormatData
+    )
+{
+    UNREFERENCED_PARAMETER(hContext);
+    if (pFormatData == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return STATUS_SUCCESS;
+}
+#endif
 
 static NTSTATUS
 APIENTRY
@@ -1379,37 +2253,88 @@ DriverEntry(
     initData.DxgkDdiStartDevice           = GclWddmStartDevice;
     initData.DxgkDdiStopDevice            = GclWddmStopDevice;
     initData.DxgkDdiRemoveDevice          = GclWddmRemoveDevice;
-    initData.DxgkDdiQueryAdapterInfo      = GclWddmQueryAdapterInfo;
-    initData.DxgkDdiCreateDevice          = GclWddmCreateDevice;
-    initData.DxgkDdiDestroyDevice         = GclWddmDestroyDevice;
-    initData.DxgkDdiCreateAllocation      = GclWddmCreateAllocation;
-    initData.DxgkDdiDestroyAllocation     = GclWddmDestroyAllocation;
-    initData.DxgkDdiCreateContext         = GclWddmCreateContext;
-    initData.DxgkDdiDestroyContext        = GclWddmDestroyContext;
-    initData.DxgkDdiBuildPagingBuffer     = GclWddmBuildPagingBuffer;
-    initData.DxgkDdiSubmitCommand         = GclWddmSubmitCommand;
-    initData.DxgkDdiPreemptCommand        = GclWddmPreemptCommand;
-    initData.DxgkDdiResetFromTimeout      = GclWddmResetFromTimeout;
-    initData.DxgkDdiRestartFromTimeout    = GclWddmRestartFromTimeout;
+    initData.DxgkDdiDispatchIoRequest     = GclWddmDispatchIoRequest;
+    initData.DxgkDdiInterruptRoutine      = GclWddmInterruptRoutine;
+    initData.DxgkDdiDpcRoutine            = GclWddmDpcRoutine;
     initData.DxgkDdiQueryChildRelations   = GclWddmQueryChildRelations;
     initData.DxgkDdiQueryChildStatus      = GclWddmQueryChildStatus;
     initData.DxgkDdiQueryDeviceDescriptor = GclWddmQueryDeviceDescriptor;
     initData.DxgkDdiSetPowerState         = GclWddmSetPowerState;
     initData.DxgkDdiNotifyAcpiEvent       = GclWddmNotifyAcpiEvent;
-    initData.DxgkDdiDpcRoutine                   = GclWddmDpcRoutine;
-    initData.DxgkDdiInterruptRoutine             = GclWddmInterruptRoutine;
-    initData.DxgkDdiUnload                       = GclWddmUnload;
-    initData.DxgkDdiEscape                       = GclWddmEscape;
-    initData.DxgkDdiIsSupportedVidPn             = GclWddmIsSupportedVidPn;
-    initData.DxgkDdiRecommendFunctionalVidPn     = GclWddmRecommendFunctionalVidPn;
-    initData.DxgkDdiEnumVidPnCofuncModality      = GclWddmEnumVidPnCofuncModality;
-    initData.DxgkDdiSetVidPnSourceAddress        = GclWddmSetVidPnSourceAddress;
-    initData.DxgkDdiSetVidPnSourceVisibility     = GclWddmSetVidPnSourceVisibility;
-    initData.DxgkDdiCommitVidPn                  = GclWddmCommitVidPn;
-    initData.DxgkDdiUpdateActiveVidPnPresentPath = GclWddmUpdateActiveVidPnPresentPath;
-    initData.DxgkDdiPresent                      = GclWddmPresent;
-    initData.DxgkDdiRender                       = GclWddmRender;
-    initData.DxgkDdiControlInterrupt             = GclWddmControlInterrupt;
+    initData.DxgkDdiResetDevice           = GclWddmResetDevice;
+    initData.DxgkDdiUnload                = GclWddmUnload;
+    initData.DxgkDdiQueryInterface        = GclWddmQueryInterface;
+    initData.DxgkDdiControlEtwLogging     = GclWddmControlEtwLogging;
+
+    initData.DxgkDdiQueryAdapterInfo               = GclWddmQueryAdapterInfo;
+    initData.DxgkDdiCreateDevice                   = GclWddmCreateDevice;
+    initData.DxgkDdiCreateAllocation               = GclWddmCreateAllocation;
+    initData.DxgkDdiDestroyAllocation              = GclWddmDestroyAllocation;
+    initData.DxgkDdiDescribeAllocation             = GclWddmDescribeAllocation;
+    initData.DxgkDdiGetStandardAllocationDriverData = GclWddmGetStandardAllocationDriverData;
+    initData.DxgkDdiAcquireSwizzlingRange          = GclWddmAcquireSwizzlingRange;
+    initData.DxgkDdiReleaseSwizzlingRange          = GclWddmReleaseSwizzlingRange;
+    initData.DxgkDdiPatch                          = GclWddmPatch;
+    initData.DxgkDdiSubmitCommand                  = GclWddmSubmitCommand;
+    initData.DxgkDdiPreemptCommand                 = GclWddmPreemptCommand;
+    initData.DxgkDdiBuildPagingBuffer              = GclWddmBuildPagingBuffer;
+    initData.DxgkDdiSetPalette                     = GclWddmSetPalette;
+    initData.DxgkDdiSetPointerPosition             = GclWddmSetPointerPosition;
+    initData.DxgkDdiSetPointerShape                = GclWddmSetPointerShape;
+    initData.DxgkDdiResetFromTimeout               = GclWddmResetFromTimeout;
+    initData.DxgkDdiRestartFromTimeout             = GclWddmRestartFromTimeout;
+    initData.DxgkDdiEscape                         = GclWddmEscape;
+    initData.DxgkDdiCollectDbgInfo                 = GclWddmCollectDbgInfo;
+    initData.DxgkDdiQueryCurrentFence              = GclWddmQueryCurrentFence;
+    initData.DxgkDdiIsSupportedVidPn               = GclWddmIsSupportedVidPn;
+    initData.DxgkDdiRecommendFunctionalVidPn       = GclWddmRecommendFunctionalVidPn;
+    initData.DxgkDdiEnumVidPnCofuncModality        = GclWddmEnumVidPnCofuncModality;
+    initData.DxgkDdiSetVidPnSourceAddress          = GclWddmSetVidPnSourceAddress;
+    initData.DxgkDdiSetVidPnSourceVisibility       = GclWddmSetVidPnSourceVisibility;
+    initData.DxgkDdiCommitVidPn                    = GclWddmCommitVidPn;
+    initData.DxgkDdiUpdateActiveVidPnPresentPath   = GclWddmUpdateActiveVidPnPresentPath;
+    initData.DxgkDdiRecommendMonitorModes          = GclWddmRecommendMonitorModes;
+    initData.DxgkDdiRecommendVidPnTopology         = GclWddmRecommendVidPnTopology;
+    initData.DxgkDdiGetScanLine                    = GclWddmGetScanLine;
+    initData.DxgkDdiStopCapture                    = GclWddmStopCapture;
+    initData.DxgkDdiControlInterrupt               = GclWddmControlInterrupt;
+
+    initData.DxgkDdiDestroyDevice                  = GclWddmDestroyDevice;
+    initData.DxgkDdiOpenAllocation                 = GclWddmOpenAllocation;
+    initData.DxgkDdiCloseAllocation                = GclWddmCloseAllocation;
+    initData.DxgkDdiRender                         = GclWddmRender;
+    initData.DxgkDdiPresent                        = GclWddmPresent;
+    initData.DxgkDdiCreateContext                  = GclWddmCreateContext;
+    initData.DxgkDdiDestroyContext                 = GclWddmDestroyContext;
+    initData.DxgkDdiLinkDevice                     = NULL; /* Non-LDA: do not register LinkDevice */
+    initData.DxgkDdiSetDisplayPrivateDriverFormat  = GclWddmSetDisplayPrivateDriverFormat;
+
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WIN7)
+    initData.DxgkDdiQueryVidPnHWCapability         = GclWddmQueryVidPnHWCapability;
+#endif
+
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WIN8)
+    initData.DxgkDdiSetPowerComponentFState        = GclWddmSetPowerComponentFState;
+    initData.DxgkDdiQueryDependentEngineGroup      = GclWddmQueryDependentEngineGroup;
+    initData.DxgkDdiQueryEngineStatus              = GclWddmQueryEngineStatus;
+    initData.DxgkDdiResetEngine                    = GclWddmResetEngine;
+    initData.DxgkDdiStopDeviceAndReleasePostDisplayOwnership =
+        GclWddmStopDeviceAndReleasePostDisplayOwnership;
+    initData.DxgkDdiSystemDisplayEnable            = GclWddmSystemDisplayEnable;
+    initData.DxgkDdiSystemDisplayWrite             = GclWddmSystemDisplayWrite;
+    initData.DxgkDdiCancelCommand                  = GclWddmCancelCommand;
+    initData.DxgkDdiGetChildContainerId            = GclWddmGetChildContainerId;
+    initData.DxgkDdiPowerRuntimeControlRequest     = GclWddmPowerRuntimeControlRequest;
+    initData.DxgkDdiNotifySurpriseRemoval          = GclWddmNotifySurpriseRemoval;
+#endif
+
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM1_3)
+    initData.DxgkDdiGetNodeMetadata                = GclWddmGetNodeMetadata;
+    initData.DxgkDdiSetPowerPState                 = GclWddmSetPowerPState;
+    initData.DxgkDdiControlInterrupt2              = GclWddmControlInterrupt2;
+    initData.DxgkDdiCalibrateGpuClock              = GclWddmCalibrateGpuClock;
+    initData.DxgkDdiFormatHistoryBuffer            = GclWddmFormatHistoryBuffer;
+#endif
 
     return DxgkInitialize(DriverObject, RegistryPath, &initData);
 }

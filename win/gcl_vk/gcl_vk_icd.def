@@ -81,5 +81,16 @@ EXPORTS
     vkUpdateDescriptorSets
     vkCmdBindDescriptorSets
     vkCmdPushConstants
+    vkCreateImageView
+    vkDestroyImageView
+    vkCreateRenderPass
+    vkDestroyRenderPass
+    vkCreateFramebuffer
+    vkDestroyFramebuffer
+    vkCreateGraphicsPipelines
+    vkCmdBeginRenderPass
+    vkCmdBindVertexBuffers
+    vkCmdDraw
+    vkCmdEndRenderPass
     gclVkInspectShaderModule
     gclVkGetCudaBackingStats

@@ -87,6 +87,8 @@ EXPORTS
     glClear
     glDrawArrays
     glDrawElements
+    glReadPixels
+    glBlitFramebuffer
     glDispatchCompute
     glMemoryBarrier
     glFlush

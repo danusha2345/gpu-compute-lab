@@ -30,6 +30,9 @@ typedef uint64_t VkCommandPool;
 typedef uint64_t VkFence;
 typedef uint64_t VkSemaphore;
 typedef uint64_t VkImage;
+typedef uint64_t VkImageView;
+typedef uint64_t VkRenderPass;
+typedef uint64_t VkFramebuffer;
 typedef uint64_t VkSurfaceKHR;
 typedef uint64_t VkSwapchainKHR;
 typedef uint64_t VkDescriptorSetLayout;
@@ -48,12 +51,17 @@ typedef void (VKAPI_CALL *PFN_vkVoidFunction)(void);
 #define VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR               1000009000u
 #define VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR          1000073003u
 #define VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR            1000073004u
-#define VK_PIPELINE_BIND_POINT_COMPUTE 1u
-#define VK_FORMAT_B8G8R8A8_UNORM       44u
-#define VK_PRESENT_MODE_FIFO_KHR       2u
+#define VK_PIPELINE_BIND_POINT_GRAPHICS 0u
+#define VK_PIPELINE_BIND_POINT_COMPUTE  1u
+#define VK_FORMAT_R8G8B8A8_UNORM        37u
+#define VK_FORMAT_B8G8R8A8_UNORM        44u
+#define VK_ATTACHMENT_LOAD_OP_CLEAR     1u
+#define VK_PRESENT_MODE_FIFO_KHR        2u
 #define VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT 0x00000002u
 
+typedef struct { int32_t x, y; } VkOffset2D;
 typedef struct { uint32_t width, height; } VkExtent2D;
+typedef struct { VkOffset2D offset; VkExtent2D extent; } VkRect2D;
 typedef struct { uint32_t width, height, depth; } VkExtent3D;
 
 typedef struct {
@@ -224,6 +232,113 @@ typedef struct {
 } VkBufferCreateInfo;
 
 typedef struct {
+    VkDeviceSize size;
+    VkDeviceSize alignment;
+    uint32_t     memoryTypeBits;
+} VkMemoryRequirements;
+
+typedef struct {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags         flags;
+    uint32_t        imageType;
+    uint32_t        format;
+    VkExtent3D      extent;
+    uint32_t        mipLevels;
+    uint32_t        arrayLayers;
+    uint32_t        samples;
+    uint32_t        tiling;
+    VkFlags         usage;
+    uint32_t        sharingMode;
+    uint32_t        queueFamilyIndexCount;
+    const uint32_t* pQueueFamilyIndices;
+    uint32_t        initialLayout;
+} VkImageCreateInfo;
+
+typedef struct { uint32_t r, g, b, a; } VkComponentMapping;
+
+typedef struct {
+    VkFlags  aspectMask;
+    uint32_t baseMipLevel;
+    uint32_t levelCount;
+    uint32_t baseArrayLayer;
+    uint32_t layerCount;
+} VkImageSubresourceRange;
+
+typedef struct {
+    VkStructureType         sType;
+    const void*             pNext;
+    VkFlags                 flags;
+    VkImage                 image;
+    uint32_t                viewType;
+    uint32_t                format;
+    VkComponentMapping      components;
+    VkImageSubresourceRange subresourceRange;
+} VkImageViewCreateInfo;
+
+typedef struct {
+    VkFlags  flags;
+    uint32_t format;
+    uint32_t samples;
+    uint32_t loadOp;
+    uint32_t storeOp;
+    uint32_t stencilLoadOp;
+    uint32_t stencilStoreOp;
+    uint32_t initialLayout;
+    uint32_t finalLayout;
+} VkAttachmentDescription;
+
+typedef struct {
+    VkStructureType                sType;
+    const void*                    pNext;
+    VkFlags                        flags;
+    uint32_t                       attachmentCount;
+    const VkAttachmentDescription* pAttachments;
+    uint32_t                       subpassCount;
+    const void*                    pSubpasses;
+    uint32_t                       dependencyCount;
+    const void*                    pDependencies;
+} VkRenderPassCreateInfo;
+
+typedef struct {
+    VkStructureType    sType;
+    const void*        pNext;
+    VkFlags            flags;
+    VkRenderPass       renderPass;
+    uint32_t           attachmentCount;
+    const VkImageView* pAttachments;
+    uint32_t           width;
+    uint32_t           height;
+    uint32_t           layers;
+} VkFramebufferCreateInfo;
+
+typedef union {
+    float    float32[4];
+    int32_t  int32[4];
+    uint32_t uint32[4];
+} VkClearColorValue;
+
+typedef struct {
+    float    depth;
+    uint32_t stencil;
+} VkClearDepthStencilValue;
+
+typedef union {
+    VkClearColorValue        color;
+    VkClearDepthStencilValue depthStencil;
+} VkClearValue;
+
+typedef struct {
+    VkStructureType     sType;
+    const void*         pNext;
+    VkRenderPass        renderPass;
+    VkFramebuffer       framebuffer;
+    VkRect2D            renderArea;
+    uint32_t            clearValueCount;
+    const VkClearValue* pClearValues;
+} VkRenderPassBeginInfo;
+
+typedef struct {
     VkStructureType sType;
     const void*     pNext;
     VkFlags         flags;
@@ -260,6 +375,28 @@ typedef struct {
     VkPipeline                      basePipelineHandle;
     int32_t                         basePipelineIndex;
 } VkComputePipelineCreateInfo;
+
+typedef struct {
+    VkStructureType                        sType;
+    const void*                            pNext;
+    VkFlags                                flags;
+    uint32_t                               stageCount;
+    const VkPipelineShaderStageCreateInfo* pStages;
+    const void*                            pVertexInputState;
+    const void*                            pInputAssemblyState;
+    const void*                            pTessellationState;
+    const void*                            pViewportState;
+    const void*                            pRasterizationState;
+    const void*                            pMultisampleState;
+    const void*                            pDepthStencilState;
+    const void*                            pColorBlendState;
+    const void*                            pDynamicState;
+    VkPipelineLayout                       layout;
+    VkRenderPass                           renderPass;
+    uint32_t                               subpass;
+    VkPipeline                             basePipelineHandle;
+    int32_t                                basePipelineIndex;
+} VkGraphicsPipelineCreateInfo;
 
 typedef struct {
     VkStructureType sType;
@@ -450,6 +587,21 @@ int main(void) {
     typedef void     (VKAPI_CALL *PFN_updateDS)(VkDevice, uint32_t, const VkWriteDescriptorSet*, uint32_t, const void*);
     typedef void     (VKAPI_CALL *PFN_cmdBindDS)(VkCommandBuffer, uint32_t, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*);
     typedef void     (VKAPI_CALL *PFN_cmdPushConst)(VkCommandBuffer, VkPipelineLayout, VkFlags, uint32_t, uint32_t, const void*);
+    typedef VkResult (VKAPI_CALL *PFN_createImg)(VkDevice, const VkImageCreateInfo*, const void*, VkImage*);
+    typedef void     (VKAPI_CALL *PFN_destroyImg)(VkDevice, VkImage, const void*);
+    typedef void     (VKAPI_CALL *PFN_getImgReq)(VkDevice, VkImage, VkMemoryRequirements*);
+    typedef VkResult (VKAPI_CALL *PFN_bindImg)(VkDevice, VkImage, VkDeviceMemory, VkDeviceSize);
+    typedef VkResult (VKAPI_CALL *PFN_createImgView)(VkDevice, const VkImageViewCreateInfo*, const void*, VkImageView*);
+    typedef void     (VKAPI_CALL *PFN_destroyImgView)(VkDevice, VkImageView, const void*);
+    typedef VkResult (VKAPI_CALL *PFN_createRP)(VkDevice, const VkRenderPassCreateInfo*, const void*, VkRenderPass*);
+    typedef void     (VKAPI_CALL *PFN_destroyRP)(VkDevice, VkRenderPass, const void*);
+    typedef VkResult (VKAPI_CALL *PFN_createFB)(VkDevice, const VkFramebufferCreateInfo*, const void*, VkFramebuffer*);
+    typedef void     (VKAPI_CALL *PFN_destroyFB)(VkDevice, VkFramebuffer, const void*);
+    typedef VkResult (VKAPI_CALL *PFN_createGP)(VkDevice, VkPipelineCache, uint32_t, const VkGraphicsPipelineCreateInfo*, const void*, VkPipeline*);
+    typedef void     (VKAPI_CALL *PFN_cmdBeginRP)(VkCommandBuffer, const VkRenderPassBeginInfo*, uint32_t);
+    typedef void     (VKAPI_CALL *PFN_cmdBindVB)(VkCommandBuffer, uint32_t, uint32_t, const VkBuffer*, const VkDeviceSize*);
+    typedef void     (VKAPI_CALL *PFN_cmdDraw)(VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t);
+    typedef void     (VKAPI_CALL *PFN_cmdEndRP)(VkCommandBuffer);
 
     PFN_enumVer f_enumVer = (PFN_enumVer)f_gipa(NULL, "vkEnumerateInstanceVersion");
     PFN_createInst f_createInst = (PFN_createInst)f_gipa(NULL, "vkCreateInstance");
@@ -1188,6 +1340,188 @@ int main(void) {
         f_destroyBuf(dev, bh_out, NULL); f_destroyBuf(dev, bh_in, NULL);
         f_freeMem(dev, md_out, NULL); f_freeMem(dev, md_in, NULL);
         f_freeMem(dev, mh_out, NULL); f_freeMem(dev, mh_in, NULL);
+    }
+
+    /* Graphics RenderPass + ImageView + Framebuffer + GraphicsPipeline + Triangle Rasterization */
+    {
+        PFN_createImg f_createImg = (PFN_createImg)f_gdpa(dev, "vkCreateImage");
+        PFN_destroyImg f_destroyImg = (PFN_destroyImg)f_gdpa(dev, "vkDestroyImage");
+        PFN_getImgReq f_getImgReq = (PFN_getImgReq)f_gdpa(dev, "vkGetImageMemoryRequirements");
+        PFN_bindImg f_bindImg = (PFN_bindImg)f_gdpa(dev, "vkBindImageMemory");
+        PFN_createImgView f_createImgView = (PFN_createImgView)f_gdpa(dev, "vkCreateImageView");
+        PFN_destroyImgView f_destroyImgView = (PFN_destroyImgView)f_gdpa(dev, "vkDestroyImageView");
+        PFN_createRP f_createRP = (PFN_createRP)f_gdpa(dev, "vkCreateRenderPass");
+        PFN_destroyRP f_destroyRP = (PFN_destroyRP)f_gdpa(dev, "vkDestroyRenderPass");
+        PFN_createFB f_createFB = (PFN_createFB)f_gdpa(dev, "vkCreateFramebuffer");
+        PFN_destroyFB f_destroyFB = (PFN_destroyFB)f_gdpa(dev, "vkDestroyFramebuffer");
+        PFN_createGP f_createGP = (PFN_createGP)f_gdpa(dev, "vkCreateGraphicsPipelines");
+        PFN_cmdBeginRP f_cmdBeginRP = (PFN_cmdBeginRP)f_gdpa(dev, "vkCmdBeginRenderPass");
+        PFN_cmdBindVB f_cmdBindVB = (PFN_cmdBindVB)f_gdpa(dev, "vkCmdBindVertexBuffers");
+        PFN_cmdDraw f_cmdDraw = (PFN_cmdDraw)f_gdpa(dev, "vkCmdDraw");
+        PFN_cmdEndRP f_cmdEndRP = (PFN_cmdEndRP)f_gdpa(dev, "vkCmdEndRenderPass");
+        if (!f_createImg || !f_destroyImg || !f_getImgReq || !f_bindImg ||
+            !f_createImgView || !f_destroyImgView || !f_createRP || !f_destroyRP ||
+            !f_createFB || !f_destroyFB || !f_createGP || !f_cmdBeginRP ||
+            !f_cmdBindVB || !f_cmdDraw || !f_cmdEndRP)
+            FAIL("Graphics RenderPass proc lookup failed");
+
+        const uint32_t FB_W = 64u, FB_H = 64u;
+        VkImageCreateInfo ici;
+        memset(&ici, 0, sizeof(ici));
+        ici.sType = 14u;
+        ici.imageType = 1u; /* 2D */
+        ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ici.extent.width = FB_W;
+        ici.extent.height = FB_H;
+        ici.extent.depth = 1u;
+        ici.mipLevels = 1u;
+        ici.arrayLayers = 1u;
+        ici.samples = 1u;
+        ici.usage = 0x10u; /* COLOR_ATTACHMENT_BIT */
+        VkImage fb_img = 0;
+        if (f_createImg(dev, &ici, NULL, &fb_img) != VK_SUCCESS || !fb_img)
+            FAIL("vkCreateImage 64x64 RGBA8 failed");
+
+        VkMemoryRequirements ireq;
+        memset(&ireq, 0, sizeof(ireq));
+        f_getImgReq(dev, fb_img, &ireq);
+        if (ireq.size < FB_W * FB_H * 4u) FAIL("Image memory requirements too small");
+
+        VkMemoryAllocateInfo imai = { 5u, NULL, ireq.size, 1u }; /* HOST_VISIBLE | HOST_COHERENT */
+        VkDeviceMemory fb_mem = 0;
+        if (f_allocMem(dev, &imai, NULL, &fb_mem) != VK_SUCCESS || !fb_mem)
+            FAIL("vkAllocateMemory framebuffer failed");
+        if (f_bindImg(dev, fb_img, fb_mem, 0) != VK_SUCCESS)
+            FAIL("vkBindImageMemory framebuffer failed");
+
+        VkImageViewCreateInfo ivci;
+        memset(&ivci, 0, sizeof(ivci));
+        ivci.sType = 15u;
+        ivci.image = fb_img;
+        ivci.viewType = 1u; /* 2D */
+        ivci.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ivci.subresourceRange.aspectMask = 1u;
+        ivci.subresourceRange.levelCount = 1u;
+        ivci.subresourceRange.layerCount = 1u;
+        VkImageView fb_view = 0;
+        if (f_createImgView(dev, &ivci, NULL, &fb_view) != VK_SUCCESS || !fb_view)
+            FAIL("vkCreateImageView failed");
+
+        VkAttachmentDescription color_att;
+        memset(&color_att, 0, sizeof(color_att));
+        color_att.format = VK_FORMAT_R8G8B8A8_UNORM;
+        color_att.samples = 1u;
+        color_att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        color_att.storeOp = 0u; /* STORE */
+        VkRenderPassCreateInfo rpci;
+        memset(&rpci, 0, sizeof(rpci));
+        rpci.sType = 38u;
+        rpci.attachmentCount = 1u;
+        rpci.pAttachments = &color_att;
+        VkRenderPass rpass = 0;
+        if (f_createRP(dev, &rpci, NULL, &rpass) != VK_SUCCESS || !rpass)
+            FAIL("vkCreateRenderPass failed");
+
+        VkFramebufferCreateInfo fbci;
+        memset(&fbci, 0, sizeof(fbci));
+        fbci.sType = 37u;
+        fbci.renderPass = rpass;
+        fbci.attachmentCount = 1u;
+        fbci.pAttachments = &fb_view;
+        fbci.width = FB_W;
+        fbci.height = FB_H;
+        fbci.layers = 1u;
+        VkFramebuffer fbuf = 0;
+        if (f_createFB(dev, &fbci, NULL, &fbuf) != VK_SUCCESS || !fbuf)
+            FAIL("vkCreateFramebuffer failed");
+
+        VkPipelineShaderStageCreateInfo gstages[2];
+        memset(gstages, 0, sizeof(gstages));
+        gstages[0].sType = 18u;
+        gstages[0].stage = 0x01u; /* VERTEX_BIT */
+        gstages[0].module = shader;
+        gstages[0].pName = "main";
+        gstages[1].sType = 18u;
+        gstages[1].stage = 0x10u; /* FRAGMENT_BIT */
+        gstages[1].module = shader;
+        gstages[1].pName = "main";
+
+        VkGraphicsPipelineCreateInfo gpci;
+        memset(&gpci, 0, sizeof(gpci));
+        gpci.sType = 28u;
+        gpci.stageCount = 2u;
+        gpci.pStages = gstages;
+        gpci.layout = pl;
+        gpci.renderPass = rpass;
+        VkPipeline gpipe = 0;
+        if (f_createGP(dev, 0, 1u, &gpci, NULL, &gpipe) != VK_SUCCESS || !gpipe)
+            FAIL("vkCreateGraphicsPipelines failed");
+
+        VkClearValue clear_val;
+        memset(&clear_val, 0, sizeof(clear_val));
+        clear_val.color.float32[0] = 0.05f;
+        clear_val.color.float32[1] = 0.10f;
+        clear_val.color.float32[2] = 0.35f;
+        clear_val.color.float32[3] = 1.00f;
+
+        VkRenderPassBeginInfo rpbi;
+        memset(&rpbi, 0, sizeof(rpbi));
+        rpbi.sType = 43u;
+        rpbi.renderPass = rpass;
+        rpbi.framebuffer = fbuf;
+        rpbi.renderArea.extent.width = FB_W;
+        rpbi.renderArea.extent.height = FB_H;
+        rpbi.clearValueCount = 1u;
+        rpbi.pClearValues = &clear_val;
+
+        if (f_beginCB(cmd, &cbbi) != VK_SUCCESS) FAIL("beginCB graphics render pass");
+        f_cmdBeginRP(cmd, &rpbi, 0u);
+        f_cmdBind(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gpipe);
+        f_cmdDraw(cmd, 3u, 1u, 0u, 0u);
+        f_cmdEndRP(cmd);
+        if (f_endCB(cmd) != VK_SUCCESS) FAIL("endCB graphics render pass");
+
+        VkSubmitInfo gsi;
+        memset(&gsi, 0, sizeof(gsi));
+        gsi.sType = 4u;
+        gsi.commandBufferCount = 1u;
+        gsi.pCommandBuffers = &cmd;
+        if (f_qSubmit(queue, 1u, &gsi, 0) != VK_SUCCESS) FAIL("vkQueueSubmit graphics render pass");
+        if (f_qWait(queue) != VK_SUCCESS) FAIL("vkQueueWaitIdle graphics render pass");
+
+        void* p_fb = NULL;
+        if (f_mapMem(dev, fb_mem, 0, FB_W * FB_H * 4u, 0, &p_fb) != VK_SUCCESS || !p_fb)
+            FAIL("vkMapMemory framebuffer failed");
+        const uint8_t* px = (const uint8_t*)p_fb;
+        /* Verify dark blue cleared background at (0,0) and (63,63): (13, 26, 89, 255) */
+        if (px[0] != 13u || px[1] != 26u || px[2] != 89u || px[3] != 255u) {
+            fprintf(stderr, "BG(0,0) mismatch: got (%u,%u,%u,%u)\n", px[0], px[1], px[2], px[3]);
+            FAIL("Graphics render pass background(0,0) clear mismatch");
+        }
+        const uint32_t br_off = (63u * FB_W + 63u) * 4u;
+        if (px[br_off] != 13u || px[br_off + 1] != 26u || px[br_off + 2] != 89u || px[br_off + 3] != 255u) {
+            FAIL("Graphics render pass background(63,63) clear mismatch");
+        }
+        /* Verify rasterized triangle center pixel at (32,32) */
+        const uint32_t ctr_off = (32u * FB_W + 32u) * 4u;
+        if (px[ctr_off] <= 100u || px[ctr_off + 1] <= 50u || px[ctr_off + 2] <= 50u || px[ctr_off + 3] != 255u) {
+            fprintf(stderr, "Center(32,32) mismatch: got (%u,%u,%u,%u)\n",
+                    px[ctr_off], px[ctr_off + 1], px[ctr_off + 2], px[ctr_off + 3]);
+            FAIL("Graphics render pass triangle center pixel mismatch");
+        }
+        printf("Graphics framebuffer verified: bg=(%u,%u,%u,%u) tri_center=(%u,%u,%u,%u)\n",
+               px[0], px[1], px[2], px[3],
+               px[ctr_off], px[ctr_off + 1], px[ctr_off + 2], px[ctr_off + 3]);
+        f_unmapMem(dev, fb_mem);
+
+        f_destroyPipe(dev, gpipe, NULL);
+        f_destroyFB(dev, fbuf, NULL);
+        f_destroyRP(dev, rpass, NULL);
+        f_destroyImgView(dev, fb_view, NULL);
+        f_destroyImg(dev, fb_img, NULL);
+        f_freeMem(dev, fb_mem, NULL);
+
+        printf("VK_GRAPHICS_RENDERPASS_PASS\n");
     }
 
     /* WSI + External Memory Win32 lifecycle */

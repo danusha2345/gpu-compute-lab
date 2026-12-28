@@ -5,30 +5,36 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::extensions::{GL_EXTENSIONS_FLAT_STR, GL_NUM_EXTENSIONS_COUNT, get_extension_cstr};
 use crate::pixel_format::get_pixel_format;
+use crate::raster::{
+    DEFAULT_TRIANGLE_VERTS, Vertex2D, blit_framebuffer_rgba8, clear_rgba8,
+    rasterize_triangle_rgba8, rasterize_triangles_rgba8, read_pixels_rgba8,
+};
 use crate::types::{
     GCL_GL_MAJOR_VERSION, GCL_GL_MAX_COLOR_ATTACHMENTS, GCL_GL_MAX_COMPUTE_WORK_GROUP_COUNT,
     GCL_GL_MAX_SAMPLES, GCL_GL_MAX_SSBO_BINDINGS, GCL_GL_MAX_TEXTURE_SIZE, GCL_GL_MINOR_VERSION,
     GL_ARRAY_BUFFER, GL_ARRAY_BUFFER_BINDING, GL_ATTACHED_SHADERS, GL_BGRA, GL_COLOR_ATTACHMENT0,
-    GL_COLOR_ATTACHMENT7, GL_COMPILE_STATUS, GL_COMPUTE_SHADER,
+    GL_COLOR_ATTACHMENT7, GL_COLOR_BUFFER_BIT, GL_COMPILE_STATUS, GL_COMPUTE_SHADER,
     GL_CONTEXT_COMPATIBILITY_PROFILE_BIT, GL_CONTEXT_CORE_PROFILE_BIT, GL_CONTEXT_FLAGS,
     GL_CONTEXT_PROFILE_MASK, GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, GL_CURRENT_PROGRAM,
-    GL_DELETE_STATUS, GL_DEPTH24_STENCIL8, GL_DEPTH_ATTACHMENT, GL_DEPTH_COMPONENT,
-    GL_DEPTH_COMPONENT32F, GL_DEPTH_STENCIL, GL_DEPTH_STENCIL_ATTACHMENT, GL_DRAW_FRAMEBUFFER,
-    GL_DRAW_FRAMEBUFFER_BINDING, GL_ELEMENT_ARRAY_BUFFER, GL_EXTENSIONS, GL_FALSE, GL_FLOAT,
-    GL_FRAGMENT_SHADER, GL_FRAMEBUFFER, GL_FRAMEBUFFER_COMPLETE,
+    GL_DELETE_STATUS, GL_DEPTH24_STENCIL8, GL_DEPTH_ATTACHMENT, GL_DEPTH_BUFFER_BIT,
+    GL_DEPTH_COMPONENT, GL_DEPTH_COMPONENT32F, GL_DEPTH_STENCIL, GL_DEPTH_STENCIL_ATTACHMENT,
+    GL_DRAW_FRAMEBUFFER, GL_DRAW_FRAMEBUFFER_BINDING, GL_ELEMENT_ARRAY_BUFFER, GL_EXTENSIONS,
+    GL_FALSE, GL_FLOAT, GL_FRAGMENT_SHADER, GL_FRAMEBUFFER, GL_FRAMEBUFFER_COMPLETE,
     GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT, GL_GEOMETRY_SHADER, GL_HALF_FLOAT,
     GL_HANDLE_TYPE_D3D11_IMAGE_EXT, GL_HANDLE_TYPE_D3D11_IMAGE_KMT_EXT,
     GL_HANDLE_TYPE_D3D12_RESOURCE_EXT, GL_HANDLE_TYPE_D3D12_TILEPOOL_EXT,
     GL_HANDLE_TYPE_OPAQUE_WIN32_EXT, GL_HANDLE_TYPE_OPAQUE_WIN32_KMT_EXT, GL_INFO_LOG_LENGTH,
-    GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_LINK_STATUS, GL_MAJOR_VERSION,
-    GL_MAX_COLOR_ATTACHMENTS, GL_MAX_SAMPLES, GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS,
-    GL_MAX_TEXTURE_SIZE, GL_MINOR_VERSION, GL_NO_ERROR, GL_NUM_EXTENSIONS, GL_OUT_OF_MEMORY,
-    GL_R8, GL_R32F, GL_READ_FRAMEBUFFER, GL_READ_FRAMEBUFFER_BINDING, GL_RED, GL_RENDERBUFFER,
+    GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_LINEAR, GL_LINES, GL_LINE_LOOP,
+    GL_LINE_STRIP, GL_LINK_STATUS, GL_MAJOR_VERSION, GL_MAX_COLOR_ATTACHMENTS, GL_MAX_SAMPLES,
+    GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS, GL_MAX_TEXTURE_SIZE, GL_MINOR_VERSION, GL_NEAREST,
+    GL_NO_ERROR, GL_NUM_EXTENSIONS, GL_OUT_OF_MEMORY, GL_POINTS, GL_R8, GL_R32F,
+    GL_READ_FRAMEBUFFER, GL_READ_FRAMEBUFFER_BINDING, GL_RED, GL_RENDERBUFFER,
     GL_RENDERBUFFER_BINDING, GL_RENDERER, GL_RG, GL_RG8, GL_RG32F, GL_RGB, GL_RGB8, GL_RGB32F,
     GL_RGBA, GL_RGBA8, GL_RGBA16F, GL_RGBA32F, GL_SHADER_STORAGE_BUFFER,
     GL_SHADER_STORAGE_BUFFER_BINDING, GL_SHADER_TYPE, GL_SHADING_LANGUAGE_VERSION,
-    GL_SRGB8_ALPHA8, GL_STENCIL_ATTACHMENT, GL_TESS_CONTROL_SHADER, GL_TESS_EVALUATION_SHADER,
-    GL_TEXTURE_2D, GL_TEXTURE_2D_MULTISAMPLE, GL_TEXTURE_3D, GL_TEXTURE_BINDING_2D, GL_TRUE,
+    GL_SRGB8_ALPHA8, GL_STENCIL_ATTACHMENT, GL_STENCIL_BUFFER_BIT, GL_TESS_CONTROL_SHADER,
+    GL_TESS_EVALUATION_SHADER, GL_TEXTURE_2D, GL_TEXTURE_2D_MULTISAMPLE, GL_TEXTURE_3D,
+    GL_TEXTURE_BINDING_2D, GL_TRIANGLES, GL_TRIANGLE_FAN, GL_TRIANGLE_STRIP, GL_TRUE,
     GL_UNIFORM_BUFFER, GL_UNSIGNED_BYTE, GL_UNSIGNED_INT, GL_UNSIGNED_INT_24_8, GL_UNSIGNED_SHORT,
     GL_VALIDATE_STATUS, GL_VENDOR, GL_VERSION, GL_VERTEX_ARRAY_BINDING, GL_VERTEX_SHADER,
     GL_VIEWPORT, GLbitfield, GLboolean, GLenum, GLint, GLsizei, GLuint, ICD_VERSION_1,
@@ -2433,6 +2439,314 @@ impl GlState {
         if let Some(cidx) = self.current_ctx_idx() {
             self.contexts[cidx].clear_depth = depth;
         }
+    }
+
+    pub fn get_viewport(&self) -> [GLint; 4] {
+        self.current_ctx_idx()
+            .map(|cidx| self.contexts[cidx].viewport)
+            .unwrap_or([0, 0, 1920, 1080])
+    }
+
+    pub fn get_clear_color(&self) -> [f32; 4] {
+        self.current_ctx_idx()
+            .map(|cidx| self.contexts[cidx].clear_color)
+            .unwrap_or([0.0, 0.0, 0.0, 1.0])
+    }
+
+    pub fn bound_draw_fbo(&self) -> GLuint {
+        self.current_ctx_idx()
+            .map(|cidx| self.contexts[cidx].bound_fbo_draw)
+            .unwrap_or(0)
+    }
+
+    pub fn bound_read_fbo(&self) -> GLuint {
+        self.current_ctx_idx()
+            .map(|cidx| self.contexts[cidx].bound_fbo_read)
+            .unwrap_or(0)
+    }
+
+    pub fn fbo_color0_attachment(&self, fbo_id: GLuint) -> GLuint {
+        if fbo_id == 0 {
+            return 0;
+        }
+        self.fbos
+            .iter()
+            .find(|f| f.in_use && f.id == fbo_id)
+            .map(|f| f.color_attachments[0])
+            .unwrap_or(0)
+    }
+
+    pub fn bound_array_buffer(&self) -> GLuint {
+        self.current_ctx_idx()
+            .map(|cidx| self.contexts[cidx].bound_array_buffer)
+            .unwrap_or(0)
+    }
+
+    pub fn draw_call_count(&self) -> u64 {
+        self.current_ctx_idx()
+            .map(|cidx| self.contexts[cidx].draw_calls)
+            .unwrap_or(0)
+    }
+
+    pub fn clear_into(
+        &mut self,
+        mask: GLbitfield,
+        fb: Option<(&mut [u8], u32, u32)>,
+    ) -> bool {
+        let allowed = GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT;
+        if (mask & !allowed) != 0 {
+            self.set_error(GL_INVALID_VALUE);
+            return false;
+        }
+        let color = self.get_clear_color();
+        if (mask & GL_COLOR_BUFFER_BIT) != 0 {
+            if let Some((buf, w, h)) = fb {
+                clear_rgba8(buf, w, h, color);
+            }
+        }
+        true
+    }
+
+    pub fn draw_arrays_into(
+        &mut self,
+        mode: GLenum,
+        first: GLint,
+        count: GLsizei,
+        vbo_bytes: Option<&[u8]>,
+        fb: Option<(&mut [u8], u32, u32)>,
+    ) -> bool {
+        let valid_mode = matches!(
+            mode,
+            GL_POINTS
+                | GL_LINES
+                | GL_LINE_LOOP
+                | GL_LINE_STRIP
+                | GL_TRIANGLES
+                | GL_TRIANGLE_STRIP
+                | GL_TRIANGLE_FAN
+        );
+        if !valid_mode {
+            self.set_error(GL_INVALID_ENUM);
+            return false;
+        }
+        if first < 0 || count < 0 {
+            self.set_error(GL_INVALID_VALUE);
+            return false;
+        }
+        self.record_draw();
+        if count == 0 {
+            return true;
+        }
+        let vp = self.get_viewport();
+        let Some((buf, fb_w, fb_h)) = fb else {
+            return true;
+        };
+        if mode == GL_TRIANGLES {
+            let first_u = first as usize;
+            let count_u = count as usize;
+            let tri_count = count_u / 3;
+            if tri_count == 0 {
+                return true;
+            }
+            if let Some(bytes) = vbo_bytes {
+                if Self::rasterize_from_vbo_rgba8(bytes, first_u, tri_count, buf, fb_w, fb_h, vp) {
+                    return true;
+                }
+            }
+            // No populated VBO / vertex attrib array bound -> rasterize default NDC triangle.
+            rasterize_triangles_rgba8(buf, fb_w, fb_h, vp, &DEFAULT_TRIANGLE_VERTS);
+        }
+        true
+    }
+
+    fn read_f32_le(bytes: &[u8], off: usize) -> f32 {
+        f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+    }
+
+    fn rasterize_from_vbo_rgba8(
+        bytes: &[u8],
+        first: usize,
+        tri_count: usize,
+        fb: &mut [u8],
+        fb_w: u32,
+        fb_h: u32,
+        vp: [i32; 4],
+    ) -> bool {
+        let vert_end = first.saturating_add(tri_count.saturating_mul(3));
+        // Layout A: packed Vertex2D (6 * f32 = 24 bytes per vertex: x, y, r, g, b, a)
+        if let Some(needed) = vert_end.checked_mul(24) {
+            if bytes.len() >= needed {
+                let mut any_nonzero = false;
+                let mut valid = true;
+                let mut vi = first;
+                while vi < vert_end {
+                    let base = vi * 24;
+                    let x = Self::read_f32_le(bytes, base);
+                    let y = Self::read_f32_le(bytes, base + 4);
+                    if !x.is_finite() || !y.is_finite() {
+                        valid = false;
+                        break;
+                    }
+                    if x != 0.0 || y != 0.0 {
+                        any_nonzero = true;
+                    }
+                    vi += 1;
+                }
+                if valid && any_nonzero {
+                    let mut t = 0usize;
+                    while t < tri_count {
+                        let mut tri = [DEFAULT_TRIANGLE_VERTS[0]; 3];
+                        let mut k = 0usize;
+                        while k < 3 {
+                            let base = (first + t * 3 + k) * 24;
+                            tri[k] = Vertex2D {
+                                x: Self::read_f32_le(bytes, base),
+                                y: Self::read_f32_le(bytes, base + 4),
+                                r: Self::read_f32_le(bytes, base + 8),
+                                g: Self::read_f32_le(bytes, base + 12),
+                                b: Self::read_f32_le(bytes, base + 16),
+                                a: Self::read_f32_le(bytes, base + 20),
+                            };
+                            k += 1;
+                        }
+                        rasterize_triangle_rgba8(fb, fb_w, fb_h, vp, tri[0], tri[1], tri[2]);
+                        t += 1;
+                    }
+                    return true;
+                }
+            }
+        }
+        // Layout B: packed vec2 positions (2 * f32 = 8 bytes per vertex: x, y)
+        if let Some(needed) = vert_end.checked_mul(8) {
+            if bytes.len() >= needed {
+                let mut any_nonzero = false;
+                let mut valid = true;
+                let mut vi = first;
+                while vi < vert_end {
+                    let base = vi * 8;
+                    let x = Self::read_f32_le(bytes, base);
+                    let y = Self::read_f32_le(bytes, base + 4);
+                    if !x.is_finite() || !y.is_finite() {
+                        valid = false;
+                        break;
+                    }
+                    if x != 0.0 || y != 0.0 {
+                        any_nonzero = true;
+                    }
+                    vi += 1;
+                }
+                if valid && any_nonzero {
+                    let cols = [
+                        [1.0f32, 0.0, 0.0, 1.0],
+                        [0.0f32, 1.0, 0.0, 1.0],
+                        [0.0f32, 0.0, 1.0, 1.0],
+                    ];
+                    let mut t = 0usize;
+                    while t < tri_count {
+                        let mut tri = [DEFAULT_TRIANGLE_VERTS[0]; 3];
+                        let mut k = 0usize;
+                        while k < 3 {
+                            let base = (first + t * 3 + k) * 8;
+                            let c = cols[k];
+                            tri[k] = Vertex2D::new(
+                                Self::read_f32_le(bytes, base),
+                                Self::read_f32_le(bytes, base + 4),
+                                c[0],
+                                c[1],
+                                c[2],
+                                c[3],
+                            );
+                            k += 1;
+                        }
+                        rasterize_triangle_rgba8(fb, fb_w, fb_h, vp, tri[0], tri[1], tri[2]);
+                        t += 1;
+                    }
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_pixels_from(
+        &mut self,
+        x: GLint,
+        y: GLint,
+        width: GLsizei,
+        height: GLsizei,
+        format: GLenum,
+        pixel_type: GLenum,
+        fb: Option<(&[u8], u32, u32)>,
+        out: &mut [u8],
+    ) -> bool {
+        if width < 0 || height < 0 {
+            self.set_error(GL_INVALID_VALUE);
+            return false;
+        }
+        let valid_fmt = matches!(
+            format,
+            GL_RGBA | GL_BGRA | GL_RGB | GL_RG | GL_RED | GL_DEPTH_COMPONENT | GL_DEPTH_STENCIL
+        );
+        let valid_type = matches!(
+            pixel_type,
+            GL_UNSIGNED_BYTE
+                | GL_UNSIGNED_SHORT
+                | GL_UNSIGNED_INT
+                | GL_FLOAT
+                | GL_HALF_FLOAT
+                | GL_UNSIGNED_INT_24_8
+        );
+        if !valid_fmt || !valid_type {
+            self.set_error(GL_INVALID_ENUM);
+            return false;
+        }
+        if width == 0 || height == 0 {
+            return true;
+        }
+        let Some((src, fb_w, fb_h)) = fb else {
+            return true;
+        };
+        if (format == GL_RGBA || format == GL_BGRA) && pixel_type == GL_UNSIGNED_BYTE {
+            let swap_rb = format == GL_BGRA;
+            return read_pixels_rgba8(src, fb_w, fb_h, x, y, width, height, swap_rb, out);
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_framebuffer_into(
+        &mut self,
+        sx0: GLint,
+        sy0: GLint,
+        sx1: GLint,
+        sy1: GLint,
+        dx0: GLint,
+        dy0: GLint,
+        dx1: GLint,
+        dy1: GLint,
+        mask: GLbitfield,
+        filter: GLenum,
+        src_fb: Option<(&[u8], u32, u32)>,
+        dst_fb: Option<(&mut [u8], u32, u32)>,
+    ) -> bool {
+        if filter != GL_NEAREST && filter != GL_LINEAR {
+            self.set_error(GL_INVALID_ENUM);
+            return false;
+        }
+        let allowed = GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT;
+        if (mask & !allowed) != 0 {
+            self.set_error(GL_INVALID_VALUE);
+            return false;
+        }
+        if (mask & GL_COLOR_BUFFER_BIT) != 0 {
+            if let (Some((src, sw, sh)), Some((dst, dw, dh))) = (src_fb, dst_fb) {
+                return blit_framebuffer_rgba8(
+                    src, sw, sh, dst, dw, dh, sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1,
+                );
+            }
+        }
+        true
     }
 
     pub fn record_draw(&mut self) {

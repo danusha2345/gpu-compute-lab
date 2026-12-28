@@ -3,6 +3,7 @@
 pub mod device_db;
 pub mod dispatch;
 pub mod ffi;
+pub mod raster;
 pub mod spirv;
 pub mod spirv_to_ptx;
 pub mod state;
@@ -2189,5 +2190,331 @@ mod tests {
             ]),
             32
         );
+    }
+
+    #[test]
+    fn test_38_graphics_dispatch_table_and_proc_scoping() {
+        assert_eq!(ALL_PROCS.len(), VK_PROC_COUNT);
+        let gfx_procs: &[(&[u8], VkProcId)] = &[
+            (b"vkCreateImageView", VkProcId::CreateImageView),
+            (b"vkDestroyImageView", VkProcId::DestroyImageView),
+            (b"vkCreateRenderPass", VkProcId::CreateRenderPass),
+            (b"vkDestroyRenderPass", VkProcId::DestroyRenderPass),
+            (b"vkCreateFramebuffer", VkProcId::CreateFramebuffer),
+            (b"vkDestroyFramebuffer", VkProcId::DestroyFramebuffer),
+            (b"vkCreateGraphicsPipelines", VkProcId::CreateGraphicsPipelines),
+            (b"vkCmdBeginRenderPass", VkProcId::CmdBeginRenderPass),
+            (b"vkCmdBindVertexBuffers", VkProcId::CmdBindVertexBuffers),
+            (b"vkCmdDraw", VkProcId::CmdDraw),
+            (b"vkCmdEndRenderPass", VkProcId::CmdEndRenderPass),
+        ];
+        for &(name, id) in gfx_procs {
+            assert_eq!(lookup_device_proc(name), Some(id));
+            assert_eq!(lookup_instance_proc(true, name), Some(id));
+            assert_eq!(lookup_instance_proc(false, name), None);
+        }
+    }
+
+    #[test]
+    fn test_39_image_view_render_pass_and_framebuffer_lifecycle() {
+        use crate::types::{VK_ATTACHMENT_LOAD_OP_CLEAR, VK_FORMAT_R8G8B8A8_UNORM};
+
+        let mut st = Box::new(VkState::new());
+        let mut inst: *mut c_void = ptr::null_mut();
+        assert_eq!(st.create_instance(&mut inst), VK_SUCCESS);
+        let mut count = 1u32;
+        let mut phys: *mut c_void = ptr::null_mut();
+        let _ = st.enumerate_physical_devices(inst, &mut count, &mut phys);
+        let mut dev: *mut c_void = ptr::null_mut();
+        assert_eq!(st.create_device(phys, &mut dev), VK_SUCCESS);
+
+        let mut img = 0u64;
+        assert_eq!(
+            st.create_image(
+                dev,
+                1,
+                VK_FORMAT_R8G8B8A8_UNORM,
+                VkExtent3D { width: 64, height: 64, depth: 1 },
+                1,
+                1,
+                0x10,
+                &mut img,
+            ),
+            VK_SUCCESS
+        );
+        let mut view = 0u64;
+        assert_eq!(st.create_image_view(dev, img, 1, VK_FORMAT_R8G8B8A8_UNORM, &mut view), VK_SUCCESS);
+        assert_ne!(view, 0);
+
+        let mut rp = 0u64;
+        assert_eq!(
+            st.create_render_pass(dev, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_ATTACHMENT_LOAD_OP_CLEAR, 0, &mut rp),
+            VK_SUCCESS
+        );
+        assert_ne!(rp, 0);
+
+        let mut fb = 0u64;
+        assert_eq!(st.create_framebuffer(dev, rp, 1, &view, 64, 64, 1, &mut fb), VK_SUCCESS);
+        assert_ne!(fb, 0);
+
+        // Zero-dimension framebuffer rejected
+        let mut bad_fb = 0u64;
+        assert_ne!(st.create_framebuffer(dev, rp, 1, &view, 0, 64, 1, &mut bad_fb), VK_SUCCESS);
+
+        st.destroy_framebuffer(dev, fb);
+        st.destroy_render_pass(dev, rp);
+        st.destroy_image_view(dev, view);
+        st.destroy_image(dev, img);
+        // Stale image view rejected for framebuffer
+        assert_ne!(st.create_framebuffer(dev, rp, 1, &view, 64, 64, 1, &mut bad_fb), VK_SUCCESS);
+    }
+
+    #[test]
+    fn test_40_graphics_pipeline_lifecycle_and_validation() {
+        use crate::types::{VK_ATTACHMENT_LOAD_OP_CLEAR, VK_FORMAT_R8G8B8A8_UNORM, VK_PIPELINE_BIND_POINT_GRAPHICS};
+
+        let mut st = Box::new(VkState::new());
+        let mut inst: *mut c_void = ptr::null_mut();
+        assert_eq!(st.create_instance(&mut inst), VK_SUCCESS);
+        let mut count = 1u32;
+        let mut phys: *mut c_void = ptr::null_mut();
+        let _ = st.enumerate_physical_devices(inst, &mut count, &mut phys);
+        let mut dev: *mut c_void = ptr::null_mut();
+        assert_eq!(st.create_device(phys, &mut dev), VK_SUCCESS);
+
+        let spv = sample_valid_spirv_1_3();
+        let mut vsh = 0u64;
+        let mut fsh = 0u64;
+        let mut layout = 0u64;
+        let mut rp = 0u64;
+        assert_eq!(st.create_shader_module(dev, spv.len() * 4, spv.as_ptr(), &mut vsh), VK_SUCCESS);
+        assert_eq!(st.create_shader_module(dev, spv.len() * 4, spv.as_ptr(), &mut fsh), VK_SUCCESS);
+        assert_eq!(st.create_pipeline_layout(dev, &mut layout), VK_SUCCESS);
+        assert_eq!(
+            st.create_render_pass(dev, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_ATTACHMENT_LOAD_OP_CLEAR, 0, &mut rp),
+            VK_SUCCESS
+        );
+
+        // Missing render pass rejected
+        let mut bad_pipe = 0u64;
+        assert_ne!(st.create_graphics_pipeline(dev, vsh, fsh, layout, 0, &mut bad_pipe), VK_SUCCESS);
+
+        // Valid graphics pipeline succeeds
+        let mut gpipe = 0u64;
+        assert_eq!(st.create_graphics_pipeline(dev, vsh, fsh, layout, rp, &mut gpipe), VK_SUCCESS);
+        assert_ne!(gpipe, 0);
+
+        let mut pool = 0u64;
+        assert_eq!(st.create_command_pool(dev, 0, &mut pool), VK_SUCCESS);
+        let mut cmd: *mut c_void = ptr::null_mut();
+        assert_eq!(st.allocate_command_buffers(dev, pool, 1, &mut cmd), VK_SUCCESS);
+        assert_eq!(st.begin_command_buffer(cmd), VK_SUCCESS);
+        assert_eq!(st.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gpipe), VK_SUCCESS);
+        assert_eq!(st.cmd_buffers[0].bound_graphics_pipeline, gpipe);
+        assert_eq!(st.end_command_buffer(cmd), VK_SUCCESS);
+
+        st.destroy_pipeline(dev, gpipe);
+        st.destroy_render_pass(dev, rp);
+        st.destroy_pipeline_layout(dev, layout);
+        st.destroy_shader_module(dev, fsh);
+        st.destroy_shader_module(dev, vsh);
+    }
+
+    #[test]
+    fn test_41_raster_clear_and_triangle_unit() {
+        use crate::raster::{clear_rgba8_unorm, default_triangle_vertices, rasterize_triangle_rgba8};
+        use crate::types::VK_FORMAT_R8G8B8A8_UNORM;
+
+        let mut pixels = vec![0u8; 64 * 64 * 4];
+        let cleared = clear_rgba8_unorm(&mut pixels, 64, 64, VK_FORMAT_R8G8B8A8_UNORM, [0.05, 0.10, 0.35, 1.0]);
+        assert_eq!(cleared, 64 * 64);
+        assert_eq!(&pixels[0..4], &[13, 26, 89, 255]);
+
+        let tri = default_triangle_vertices();
+        let shaded = rasterize_triangle_rgba8(&mut pixels, 64, 64, VK_FORMAT_R8G8B8A8_UNORM, tri[0], tri[1], tri[2]);
+        assert!(shaded > 400, "expected triangle to cover >400 pixels, got {}", shaded);
+
+        // Corner (0, 0) remains dark blue clear color
+        assert_eq!(&pixels[0..4], &[13, 26, 89, 255]);
+        // Center (32, 32) is inside triangle with interpolated RGBA
+        let center_idx = (32 * 64 + 32) * 4;
+        assert!(pixels[center_idx] > 100, "center R={}", pixels[center_idx]);
+        assert!(pixels[center_idx + 1] > 50, "center G={}", pixels[center_idx + 1]);
+        assert!(pixels[center_idx + 2] > 50, "center B={}", pixels[center_idx + 2]);
+        assert_eq!(pixels[center_idx + 3], 255);
+    }
+
+    #[test]
+    fn test_42_render_pass_begin_draw_end_submit_pixel_verification() {
+        use crate::types::{VK_ATTACHMENT_LOAD_OP_CLEAR, VK_FORMAT_R8G8B8A8_UNORM, VK_PIPELINE_BIND_POINT_GRAPHICS};
+
+        let mut st = Box::new(VkState::new());
+        let mut inst: *mut c_void = ptr::null_mut();
+        assert_eq!(st.create_instance(&mut inst), VK_SUCCESS);
+        let mut count = 1u32;
+        let mut phys: *mut c_void = ptr::null_mut();
+        let _ = st.enumerate_physical_devices(inst, &mut count, &mut phys);
+        let mut dev: *mut c_void = ptr::null_mut();
+        assert_eq!(st.create_device(phys, &mut dev), VK_SUCCESS);
+        let mut queue: *mut c_void = ptr::null_mut();
+        assert_eq!(st.get_device_queue(dev, 0, 0, &mut queue), VK_SUCCESS);
+
+        let mut backing = vec![0u8; 64 * 64 * 4];
+        let mut img = 0u64;
+        assert_eq!(
+            st.create_image(
+                dev,
+                1,
+                VK_FORMAT_R8G8B8A8_UNORM,
+                VkExtent3D { width: 64, height: 64, depth: 1 },
+                1,
+                1,
+                0x10,
+                &mut img,
+            ),
+            VK_SUCCESS
+        );
+        let mut mem = 0u64;
+        assert_eq!(
+            st.allocate_memory(dev, backing.len() as u64, 1, backing.as_mut_ptr(), backing.len(), &mut mem),
+            VK_SUCCESS
+        );
+        assert_eq!(st.bind_image_memory(dev, img, mem, 0), VK_SUCCESS);
+
+        let mut view = 0u64;
+        let mut rp = 0u64;
+        let mut fb = 0u64;
+        let mut layout = 0u64;
+        let mut gpipe = 0u64;
+        assert_eq!(st.create_image_view(dev, img, 1, VK_FORMAT_R8G8B8A8_UNORM, &mut view), VK_SUCCESS);
+        assert_eq!(
+            st.create_render_pass(dev, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_ATTACHMENT_LOAD_OP_CLEAR, 0, &mut rp),
+            VK_SUCCESS
+        );
+        assert_eq!(st.create_framebuffer(dev, rp, 1, &view, 64, 64, 1, &mut fb), VK_SUCCESS);
+        assert_eq!(st.create_pipeline_layout(dev, &mut layout), VK_SUCCESS);
+        assert_eq!(st.create_graphics_pipeline(dev, 0, 0, layout, rp, &mut gpipe), VK_SUCCESS);
+
+        let mut pool = 0u64;
+        assert_eq!(st.create_command_pool(dev, 0, &mut pool), VK_SUCCESS);
+        let mut cmd: *mut c_void = ptr::null_mut();
+        assert_eq!(st.allocate_command_buffers(dev, pool, 1, &mut cmd), VK_SUCCESS);
+        assert_eq!(st.begin_command_buffer(cmd), VK_SUCCESS);
+
+        // Draw outside render pass must be rejected
+        assert_ne!(st.cmd_draw(cmd, 3, 1, 0, 0), VK_SUCCESS);
+
+        let clear_blue = [0.05f32, 0.10f32, 0.35f32, 1.0f32];
+        assert_eq!(st.cmd_begin_render_pass(cmd, rp, fb, true, clear_blue.as_ptr()), VK_SUCCESS);
+        assert_eq!(st.cmd_bind_pipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gpipe), VK_SUCCESS);
+        assert_eq!(st.cmd_draw(cmd, 3, 1, 0, 0), VK_SUCCESS);
+        assert_eq!(st.cmd_end_render_pass(cmd), VK_SUCCESS);
+        assert_eq!(st.end_command_buffer(cmd), VK_SUCCESS);
+
+        assert_eq!(st.queue_submit_batch(queue, 1, &cmd, 0, ptr::null(), 0), VK_SUCCESS);
+        let stats = st.device_stats(dev).unwrap();
+        assert_eq!(stats.render_pass_count, 1);
+        assert_eq!(stats.draw_count, 1);
+
+        // Verify background pixel (0,0) and (63,63)
+        assert_eq!(&backing[0..4], &[13, 26, 89, 255]);
+        let br = (63 * 64 + 63) * 4;
+        assert_eq!(&backing[br..br + 4], &[13, 26, 89, 255]);
+
+        // Verify rasterized center pixel (32,32)
+        let center = (32 * 64 + 32) * 4;
+        assert_ne!(&backing[center..center + 4], &[13, 26, 89, 255]);
+        assert!(backing[center] > 100);
+        assert_eq!(backing[center + 3], 255);
+    }
+
+    #[test]
+    fn test_43_cmd_bind_vertex_buffers_custom_solid_green_triangle() {
+        use crate::raster::RasterVertex;
+        use crate::types::{VK_ATTACHMENT_LOAD_OP_CLEAR, VK_FORMAT_R8G8B8A8_UNORM};
+
+        let mut st = Box::new(VkState::new());
+        let mut inst: *mut c_void = ptr::null_mut();
+        assert_eq!(st.create_instance(&mut inst), VK_SUCCESS);
+        let mut count = 1u32;
+        let mut phys: *mut c_void = ptr::null_mut();
+        let _ = st.enumerate_physical_devices(inst, &mut count, &mut phys);
+        let mut dev: *mut c_void = ptr::null_mut();
+        assert_eq!(st.create_device(phys, &mut dev), VK_SUCCESS);
+        let mut queue: *mut c_void = ptr::null_mut();
+        assert_eq!(st.get_device_queue(dev, 0, 0, &mut queue), VK_SUCCESS);
+
+        // 32x32 framebuffer (fits inside 4096-byte internal arena!)
+        let mut img = 0u64;
+        assert_eq!(
+            st.create_image(
+                dev,
+                1,
+                VK_FORMAT_R8G8B8A8_UNORM,
+                VkExtent3D { width: 32, height: 32, depth: 1 },
+                1,
+                1,
+                0x10,
+                &mut img,
+            ),
+            VK_SUCCESS
+        );
+        let mut imem = 0u64;
+        assert_eq!(st.allocate_memory(dev, 32 * 32 * 4, 1, ptr::null_mut(), 0, &mut imem), VK_SUCCESS);
+        assert_eq!(st.bind_image_memory(dev, img, imem, 0), VK_SUCCESS);
+
+        // Vertex buffer with a solid green fullscreen-ish triangle
+        let verts = [
+            RasterVertex { x: 0.0, y: -0.8, r: 0.0, g: 1.0, b: 0.0, a: 1.0 },
+            RasterVertex { x: 0.8, y: 0.8, r: 0.0, g: 1.0, b: 0.0, a: 1.0 },
+            RasterVertex { x: -0.8, y: 0.8, r: 0.0, g: 1.0, b: 0.0, a: 1.0 },
+        ];
+        let vbytes = core::mem::size_of_val(&verts) as u64;
+        let mut vbuf = 0u64;
+        let mut vmem = 0u64;
+        assert_eq!(st.create_buffer(dev, vbytes, 0x80, &mut vbuf), VK_SUCCESS);
+        assert_eq!(st.allocate_memory(dev, 256, 1, ptr::null_mut(), 0, &mut vmem), VK_SUCCESS);
+        assert_eq!(st.bind_buffer_memory(dev, vbuf, vmem, 0), VK_SUCCESS);
+        let mut p_v: *mut c_void = ptr::null_mut();
+        assert_eq!(st.map_memory(dev, vmem, 0, vbytes, &mut p_v), VK_SUCCESS);
+        unsafe {
+            core::ptr::copy_nonoverlapping(verts.as_ptr() as *const u8, p_v as *mut u8, vbytes as usize);
+        }
+        assert_eq!(st.unmap_memory(dev, vmem), VK_SUCCESS);
+
+        let mut view = 0u64;
+        let mut rp = 0u64;
+        let mut fb = 0u64;
+        assert_eq!(st.create_image_view(dev, img, 1, VK_FORMAT_R8G8B8A8_UNORM, &mut view), VK_SUCCESS);
+        assert_eq!(
+            st.create_render_pass(dev, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_ATTACHMENT_LOAD_OP_CLEAR, 0, &mut rp),
+            VK_SUCCESS
+        );
+        assert_eq!(st.create_framebuffer(dev, rp, 1, &view, 32, 32, 1, &mut fb), VK_SUCCESS);
+
+        let mut pool = 0u64;
+        assert_eq!(st.create_command_pool(dev, 0, &mut pool), VK_SUCCESS);
+        let mut cmd: *mut c_void = ptr::null_mut();
+        assert_eq!(st.allocate_command_buffers(dev, pool, 1, &mut cmd), VK_SUCCESS);
+        assert_eq!(st.begin_command_buffer(cmd), VK_SUCCESS);
+        let clear_black = [0.0f32, 0.0f32, 0.0f32, 1.0f32];
+        assert_eq!(st.cmd_begin_render_pass(cmd, rp, fb, true, clear_black.as_ptr()), VK_SUCCESS);
+        let off0 = 0u64;
+        assert_eq!(st.cmd_bind_vertex_buffers(cmd, 0, 1, &vbuf, &off0), VK_SUCCESS);
+        assert_eq!(st.cmd_draw(cmd, 3, 1, 0, 0), VK_SUCCESS);
+        assert_eq!(st.cmd_end_render_pass(cmd), VK_SUCCESS);
+        assert_eq!(st.end_command_buffer(cmd), VK_SUCCESS);
+
+        assert_eq!(st.queue_submit_batch(queue, 1, &cmd, 0, ptr::null(), 0), VK_SUCCESS);
+
+        let mut p_img: *mut c_void = ptr::null_mut();
+        assert_eq!(st.map_memory(dev, imem, 0, 32 * 32 * 4, &mut p_img), VK_SUCCESS);
+        let px = unsafe { core::slice::from_raw_parts(p_img as *const u8, 32 * 32 * 4) };
+        // Corner (0,0) is cleared black
+        assert_eq!(&px[0..4], &[0, 0, 0, 255]);
+        // Center (16,16) is solid green from custom vertex buffer
+        let c = (16 * 32 + 16) * 4;
+        assert_eq!(&px[c..c + 4], &[0, 255, 0, 255]);
+        assert_eq!(st.unmap_memory(dev, imem), VK_SUCCESS);
     }
 }

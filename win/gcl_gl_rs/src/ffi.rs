@@ -806,6 +806,167 @@ pub extern "C" fn gcl_gl_record_draw() {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_get_draw_fbo() -> GLuint {
+    GLOBAL_GL.with_lock(|st| st.bound_draw_fbo())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_get_read_fbo() -> GLuint {
+    GLOBAL_GL.with_lock(|st| st.bound_read_fbo())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_get_fbo_color0(fbo: GLuint) -> GLuint {
+    GLOBAL_GL.with_lock(|st| st.fbo_color0_attachment(fbo))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_get_bound_array_buffer() -> GLuint {
+    GLOBAL_GL.with_lock(|st| st.bound_array_buffer())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_gl_get_viewport(out_vp: *mut GLint) {
+    if out_vp.is_null() {
+        return;
+    }
+    let vp = GLOBAL_GL.with_lock(|st| st.get_viewport());
+    unsafe {
+        *out_vp.add(0) = vp[0];
+        *out_vp.add(1) = vp[1];
+        *out_vp.add(2) = vp[2];
+        *out_vp.add(3) = vp[3];
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_gl_clear_rgba8(
+    mask: GLbitfield,
+    fb_ptr: *mut u8,
+    fb_len: usize,
+    fb_w: u32,
+    fb_h: u32,
+) -> i32 {
+    let fb = if !fb_ptr.is_null() && fb_len > 0 && fb_w > 0 && fb_h > 0 {
+        Some((unsafe { core::slice::from_raw_parts_mut(fb_ptr, fb_len) }, fb_w, fb_h))
+    } else {
+        None
+    };
+    GLOBAL_GL.with_lock(|st| if st.clear_into(mask, fb) { 1 } else { 0 })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_gl_draw_arrays_rgba8(
+    mode: GLenum,
+    first: GLint,
+    count: GLsizei,
+    vbo_ptr: *const u8,
+    vbo_len: usize,
+    fb_ptr: *mut u8,
+    fb_len: usize,
+    fb_w: u32,
+    fb_h: u32,
+) -> i32 {
+    let vbo = if !vbo_ptr.is_null() && vbo_len > 0 {
+        Some(unsafe { core::slice::from_raw_parts(vbo_ptr, vbo_len) })
+    } else {
+        None
+    };
+    let fb = if !fb_ptr.is_null() && fb_len > 0 && fb_w > 0 && fb_h > 0 {
+        Some((unsafe { core::slice::from_raw_parts_mut(fb_ptr, fb_len) }, fb_w, fb_h))
+    } else {
+        None
+    };
+    GLOBAL_GL.with_lock(|st| {
+        if st.draw_arrays_into(mode, first, count, vbo, fb) {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_gl_read_pixels_rgba8(
+    x: GLint,
+    y: GLint,
+    width: GLsizei,
+    height: GLsizei,
+    format: GLenum,
+    pixel_type: GLenum,
+    fb_ptr: *const u8,
+    fb_len: usize,
+    fb_w: u32,
+    fb_h: u32,
+    out_ptr: *mut u8,
+    out_len: usize,
+) -> i32 {
+    if out_ptr.is_null() && width > 0 && height > 0 {
+        return 0;
+    }
+    let fb = if !fb_ptr.is_null() && fb_len > 0 && fb_w > 0 && fb_h > 0 {
+        Some((unsafe { core::slice::from_raw_parts(fb_ptr, fb_len) }, fb_w, fb_h))
+    } else {
+        None
+    };
+    let out = if !out_ptr.is_null() && out_len > 0 {
+        unsafe { core::slice::from_raw_parts_mut(out_ptr, out_len) }
+    } else {
+        &mut [][..]
+    };
+    GLOBAL_GL.with_lock(|st| {
+        if st.read_pixels_from(x, y, width, height, format, pixel_type, fb, out) {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn gcl_gl_blit_framebuffer_rgba8(
+    sx0: GLint,
+    sy0: GLint,
+    sx1: GLint,
+    sy1: GLint,
+    dx0: GLint,
+    dy0: GLint,
+    dx1: GLint,
+    dy1: GLint,
+    mask: GLbitfield,
+    filter: GLenum,
+    src_ptr: *const u8,
+    src_len: usize,
+    src_w: u32,
+    src_h: u32,
+    dst_ptr: *mut u8,
+    dst_len: usize,
+    dst_w: u32,
+    dst_h: u32,
+) -> i32 {
+    let src_fb = if !src_ptr.is_null() && src_len > 0 && src_w > 0 && src_h > 0 {
+        Some((unsafe { core::slice::from_raw_parts(src_ptr, src_len) }, src_w, src_h))
+    } else {
+        None
+    };
+    let dst_fb = if !dst_ptr.is_null() && dst_len > 0 && dst_w > 0 && dst_h > 0 {
+        Some((unsafe { core::slice::from_raw_parts_mut(dst_ptr, dst_len) }, dst_w, dst_h))
+    } else {
+        None
+    };
+    GLOBAL_GL.with_lock(|st| {
+        if st.blit_framebuffer_into(
+            sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter, src_fb, dst_fb,
+        ) {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn gcl_gl_dispatch_compute(gx: GLuint, gy: GLuint, gz: GLuint) -> GLuint {
     GLOBAL_GL.with_lock(|st| st.dispatch_compute(gx, gy, gz).unwrap_or(0))
 }

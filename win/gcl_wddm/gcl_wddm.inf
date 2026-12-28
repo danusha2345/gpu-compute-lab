@@ -8,7 +8,7 @@ Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ManufacturerName%
 CatalogFile = gcl_wddm.cat
-DriverVer   = 12/28/2026,2.0.0.5
+DriverVer   = 12/28/2026,2.0.0.8
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -36,7 +36,7 @@ gcl_umd.dll  = 1,,
 %GCL_AMD_3D.DeviceDesc%     = GCL_WDDM_Install, PCI\VEN_1002&CC_0302
 
 [GCL_WDDM_Install.NTamd64]
-FeatureScore = F8
+FeatureScore = F6
 CopyFiles    = GCL_WDDM_CopyFiles
 AddReg       = GCL_WDDM_SoftwareDeviceSettings
 

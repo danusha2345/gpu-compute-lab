@@ -94,9 +94,56 @@ typedef struct {
     uint8_t _pad;
 } gcl_enc_2pass_rc_t;
 
+typedef struct {
+    uint64_t display_order;
+    int64_t pts;
+    uint32_t complexity_q8;
+    uint8_t scene_cut_score;
+    uint8_t motion_score;
+    uint8_t force_idr;
+    uint8_t _pad;
+} gcl_enc_lookahead_entry_t;
+typedef char gcl_enc_la_entry_size_check[(sizeof(gcl_enc_lookahead_entry_t) == 24) ? 1 : -1];
+
+typedef struct {
+    uint64_t display_order;
+    uint64_t decode_order;
+    int64_t pts;
+    int64_t dts;
+    int32_t poc;
+    uint32_t pic_type;
+    int32_t qp_offset;
+    uint8_t is_reference;
+    uint8_t is_non_ref_p;
+    uint8_t use_weighted_pred;
+    uint8_t _pad;
+} gcl_enc_planned_frame_t;
+typedef char gcl_enc_planned_frame_size_check[(sizeof(gcl_enc_planned_frame_t) == 48) ? 1 : -1];
+
+typedef struct {
+    gcl_enc_lookahead_entry_t entries[32];
+    size_t head;
+    size_t count;
+    size_t depth;
+    uint32_t gop_length;
+    uint32_t max_bframes;
+    uint8_t adaptive_bframes;
+    uint8_t enable_non_ref_p;
+    uint8_t enable_weighted_pred;
+    uint8_t aq_strength;
+    uint64_t next_decode_order;
+    uint64_t gop_start_display;
+    uint32_t p_counter;
+    uint32_t _pad;
+} gcl_enc_lookahead_t;
+
 extern int32_t gcl_enc_parse_2pass_config_rs(const uint8_t *cfg_bytes, size_t cfg_len, int32_t enable_weighted_pred, gcl_enc_2pass_cfg_t *out);
 extern int32_t gcl_enc_2pass_init_rs(const gcl_enc_2pass_cfg_t *cfg, int32_t width, int32_t height, uint32_t fps_num, uint32_t fps_den, gcl_enc_2pass_rc_t *out_state);
+extern int32_t gcl_enc_2pass_plan_frame_rs(const gcl_enc_2pass_rc_t *state, uint32_t complexity_q8, uint32_t pic_type, uint64_t *out_budget_bits, int32_t *out_qp);
 extern int32_t gcl_enc_2pass_commit_frame_rs(gcl_enc_2pass_rc_t *state, uint64_t actual_bits, uint32_t complexity_q8, int32_t is_intra);
+extern int32_t gcl_enc_lookahead_init_rs(const gcl_enc_2pass_cfg_t *cfg, gcl_enc_lookahead_t *out_planner);
+extern int32_t gcl_enc_lookahead_plan_sync_rs(gcl_enc_lookahead_t *planner, const gcl_enc_lookahead_entry_t *entry, gcl_enc_planned_frame_t *out_frame);
+extern uint32_t gcl_enc_profile_guid_count_rs(int32_t codec);
 
 extern int32_t gcl_enc_skip_sad_y_rs(int32_t qp, uint32_t rc_mode);
 extern int32_t gcl_enc_validate_init_dims_rs(uint32_t width, uint32_t height, int32_t codec);
@@ -236,8 +283,11 @@ typedef struct {
     int idr_id;
     int initialized;
     int has_2pass;
+    int has_lookahead;
+    uint64_t la_display_order;
     gcl_enc_2pass_cfg_t cfg_2pass;
     gcl_enc_2pass_rc_t rc_2pass;
+    gcl_enc_lookahead_t lookahead;
     char last_err[128];
 
     /* Reusable GPU buffers */
@@ -442,7 +492,7 @@ static int NVENCAPI gcl_nvEncGetEncodeProfileGUIDCount(void *encoder, GCL_GUID g
     int codec=enc_codec(encoder,guid);
     if (codec<0) return NV_ENC_ERR_UNSUPPORTED_DEVICE;
     if (!count) return NV_ENC_ERR_INVALID_PTR;
-    *count = 1;
+    *count = gcl_enc_profile_guid_count_rs(codec);
     return NV_ENC_SUCCESS;
 }
 static int NVENCAPI gcl_nvEncGetEncodeProfileGUIDs(void *encoder, GCL_GUID guid, GCL_GUID *arr, uint32_t sz, uint32_t *count) {
@@ -523,9 +573,17 @@ static void enc_apply_config(gcl_enc_t *e, const uint8_t *cfg, int enable_weight
         e->qp = st.qp;
     }
     e->has_2pass = 0;
+    e->has_lookahead = 0;
+    e->la_display_order = 0;
     if (gcl_enc_parse_2pass_config_rs(cfg, 0x90, enable_weighted_pred, &e->cfg_2pass) &&
         gcl_enc_2pass_init_rs(&e->cfg_2pass, e->width, e->height, e->fps_num, e->fps_den, &e->rc_2pass)) {
         e->has_2pass = 1;
+        if (gcl_enc_lookahead_init_rs(&e->cfg_2pass, &e->lookahead)) {
+            e->has_lookahead = 1;
+        }
+        if (e->cfg_2pass.multi_pass != 0 && (e->rc_mode == 1U || e->rc_mode == 2U)) {
+            e->qp = e->rc_2pass.cur_qp;
+        }
     }
 }
 
@@ -861,8 +919,30 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
     }
 
     if(e->codec) return enc_cpu_packet(e,bs,NULL,y_va,y_pitch,picFlags,frameIdx,inTs,inDur,compEv);
+    int use_2pass_plan = (e->has_2pass && e->has_lookahead &&
+        (e->cfg_2pass.multi_pass != 0 || e->cfg_2pass.enable_lookahead != 0 || e->cfg_2pass.frame_interval_p > 1));
+    gcl_enc_planned_frame_t planned;
+    memset(&planned, 0, sizeof(planned));
+    uint32_t eff_pic_flags = picFlags;
+    if (use_2pass_plan) {
+        gcl_enc_lookahead_entry_t la_in;
+        memset(&la_in, 0, sizeof(la_in));
+        la_in.display_order = e->la_display_order++;
+        la_in.pts = (int64_t)inTs;
+        la_in.complexity_q8 = 256U;
+        la_in.force_idr = ((picFlags & 0x3U) != 0) ? 1U : 0U;
+        gcl_enc_lookahead_plan_sync_rs(&e->lookahead, &la_in, &planned);
+        if (planned.pic_type == 3U /* PIC_TYPE_IDR */) {
+            eff_pic_flags |= 0x2U;
+        }
+        uint64_t budget_bits = 0;
+        int32_t planned_qp = e->qp;
+        if (gcl_enc_2pass_plan_frame_rs(&e->rc_2pass, 256U, planned.pic_type, &budget_bits, &planned_qp)) {
+            e->qp = planned_qp;
+        }
+    }
     gcl_enc_frame_step_t step;
-    gcl_enc_decide_frame_step_rs(picFlags, e->has_ref, e->gop_len, e->frame_in_gop, e->frame_num,
+    gcl_enc_decide_frame_step_rs(eff_pic_flags, e->has_ref, e->gop_len, e->frame_in_gop, e->frame_num,
                                  (e->fn_me != NULL || e->fn_sad != NULL) ? 1 : 0,
                                  e->rc_mode, e->qp, e->qp_intra, e->qp_inter_p, &step);
     e->cur_is_p = step.cur_is_p;
@@ -976,10 +1056,12 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
     bs->timestamp = inTs;
     bs->duration = inDur;
     bs->avg_qp = (uint32_t)e->qp;
-    bs->pic_type = e->cur_is_p ? 0x0U /* NV_ENC_PIC_TYPE_P */ : 0x3U /* NV_ENC_PIC_TYPE_IDR */;
+    bs->pic_type = use_2pass_plan
+        ? (e->cur_is_p ? planned.pic_type : 0x3U)
+        : (e->cur_is_p ? 0x0U /* NV_ENC_PIC_TYPE_P */ : 0x3U /* NV_ENC_PIC_TYPE_IDR */);
     /* Frame-level CBR/VBR QP feedback controller (Two-Pass VBV when enabled) */
-    if (e->has_2pass && e->cfg_2pass.multi_pass != 0 && (e->rc_mode == 1U || e->rc_mode == 2U)) {
-        int next_qp = gcl_enc_2pass_commit_frame_rs(&e->rc_2pass, (uint64_t)pos * 8ULL, 256U, !e->cur_is_p);
+    if (e->has_2pass && (e->cfg_2pass.multi_pass != 0 || use_2pass_plan) && (e->rc_mode == 1U || e->rc_mode == 2U)) {
+        int next_qp = gcl_enc_2pass_commit_frame_rs(&e->rc_2pass, (uint64_t)pos * 8ULL, 256U, bs->pic_type == 0x3U);
         if (next_qp >= 0) e->qp = next_qp;
     } else {
         e->qp = gcl_enc_adjust_frame_qp_rs(e->qp, e->rc_mode, e->avg_bitrate, e->fps_num, e->fps_den, pos);

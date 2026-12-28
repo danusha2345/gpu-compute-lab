@@ -1797,7 +1797,8 @@ static void init_gl_proc_table(void) {
     for (int i = 0; i < 336; ++i) {
         g_gl_proc_table.glDispatchTable[i] = (PROC)gcl_gl_noop_stub;
     }
-    /* Standard Windows opengl32.dll GL 1.1 dispatch table indices */
+    /* Standard Windows 11 opengl32.dll GL 1.1 dispatch table indices (verified against System32\opengl32.dll) */
+    g_gl_proc_table.glDispatchTable[183] = (PROC)glTexImage2D;
     g_gl_proc_table.glDispatchTable[203] = (PROC)glClear;
     g_gl_proc_table.glDispatchTable[206] = (PROC)glClearColor;
     g_gl_proc_table.glDispatchTable[208] = (PROC)glClearDepth;
@@ -1807,20 +1808,41 @@ static void init_gl_proc_table(void) {
     g_gl_proc_table.glDispatchTable[261] = (PROC)glGetError;
     g_gl_proc_table.glDispatchTable[263] = (PROC)glGetIntegerv;
     g_gl_proc_table.glDispatchTable[275] = (PROC)glGetString;
+    g_gl_proc_table.glDispatchTable[281] = (PROC)glGetTexImage;
     g_gl_proc_table.glDispatchTable[305] = (PROC)glViewport;
     g_gl_proc_table.glDispatchTable[307] = (PROC)glBindTexture;
     g_gl_proc_table.glDispatchTable[310] = (PROC)glDrawArrays;
     g_gl_proc_table.glDispatchTable[311] = (PROC)glDrawElements;
-    g_gl_proc_table.glDispatchTable[322] = (PROC)glDeleteTextures;
-    g_gl_proc_table.glDispatchTable[323] = (PROC)glGenTextures;
-    g_gl_proc_table.glDispatchTable[324] = (PROC)glIsTexture;
+    g_gl_proc_table.glDispatchTable[327] = (PROC)glDeleteTextures;
+    g_gl_proc_table.glDispatchTable[328] = (PROC)glGenTextures;
+    g_gl_proc_table.glDispatchTable[330] = (PROC)glIsTexture;
+    g_gl_proc_table.glDispatchTable[333] = (PROC)glTexSubImage2D;
     g_gl_proc_table_init = 1;
 }
 
 /* ---- Windows OpenGL ICD Entrypoints (Drv*) ---- */
 
+static PROC g_icd_callbacks[16];
+static INT  g_icd_callback_count = 0;
+
 BOOL WINAPI DrvValidateVersion(ULONG ulVersion) {
+    /* Accept Windows opengl32.dll WDDM ICD versions (0x1000 / 0x10000 / 0x00040005) and legacy 1/2 */
+    if (ulVersion == 0x00001000u || ulVersion == 0x00010000u || ulVersion == 0x00040005u) {
+        return TRUE;
+    }
     return gcl_gl_validate_version((uint32_t)ulVersion) ? TRUE : FALSE;
+}
+
+VOID WINAPI DrvSetCallbackProcs(INT nProcs, PROC *pProcs) {
+    if (nProcs <= 0 || pProcs == NULL) {
+        g_icd_callback_count = 0;
+        return;
+    }
+    INT count = nProcs > 16 ? 16 : nProcs;
+    for (INT i = 0; i < count; ++i) {
+        g_icd_callbacks[i] = pProcs[i];
+    }
+    g_icd_callback_count = count;
 }
 
 DHGLRC WINAPI DrvCreateContext(HDC hdc) {
@@ -1882,6 +1904,25 @@ BOOL WINAPI DrvCopyContext(DHGLRC dhglrcSrc, DHGLRC dhglrcDst, UINT mask) {
 
 BOOL WINAPI DrvShareLists(DHGLRC dhglrc1, DHGLRC dhglrc2) {
     return gcl_gl_share_lists((uint64_t)dhglrc1, (uint64_t)dhglrc2) ? TRUE : FALSE;
+}
+
+BOOL WINAPI DrvPresentBuffers(HDC hdc, PVOID pPresentData) {
+    (void)pPresentData;
+    return DrvSwapBuffers(hdc);
+}
+
+BOOL WINAPI DrvSwapLayerBuffers(HDC hdc, UINT fuPlanes) {
+    (void)fuPlanes;
+    return DrvSwapBuffers(hdc);
+}
+
+BOOL WINAPI DrvDescribeLayerPlane(HDC hdc, INT iPixelFormat, INT iLayerPlane, UINT nBytes, LPLAYERPLANEDESCRIPTOR plpd) {
+    (void)hdc;
+    (void)iPixelFormat;
+    (void)iLayerPlane;
+    (void)nBytes;
+    (void)plpd;
+    return FALSE;
 }
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved) {

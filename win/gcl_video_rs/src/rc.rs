@@ -85,8 +85,20 @@ pub fn fill_codec_guids(av_mask: i32, out: &mut [[u8; 16]]) -> u32 {
     n as u32
 }
 
-/// Fills canonical profile GUID for `codec` into `out` (if non-empty) and returns total profile count (`1`).
+/// Returns the number of exposed profile GUIDs for `codec` (`3` for H.264, `1` for HEVC/AV1).
+#[inline]
+pub const fn profile_guid_count(codec: i32) -> u32 {
+    if codec == 0 { 3 } else { 1 }
+}
+
+/// Fills supported profile GUIDs for `codec` into `out` and returns total profile count.
 pub fn fill_profile_guids(codec: i32, out: &mut [[u8; 16]]) -> u32 {
+    if codec == 0 {
+        let h264_profiles = [GUID_H264_BASE, GUID_H264_MAIN, GUID_H264_HIGH];
+        let n = out.len().min(h264_profiles.len());
+        out[..n].copy_from_slice(&h264_profiles[..n]);
+        return h264_profiles.len() as u32;
+    }
     if !out.is_empty() {
         out[0] = *profile_guid_for_codec(codec);
     }
@@ -159,13 +171,16 @@ pub const fn query_encode_caps(codec: i32, cap_id: u32) -> i32 {
         };
     }
     match cap_id {
-        0 => 0,
-        1 => 0x03,
-        5 | 19 | 20 | 21 | 24 | 26 | 27 | 30 => 1,
-        16 | 17 => 4096,
-        31 => 65_536,
-        32 => 4_000_000,
-        45 | 46 => 64,
+        0 => 4,          // NV_ENC_CAPS_NUM_MAX_BFRAMES
+        1 => 0x07,       // NV_ENC_CAPS_SUPPORTED_RATECONTROL_MODES (CONSTQP | VBR | CBR)
+        5 | 6 | 7 | 8 | 19 | 20 | 21 | 22 | 24 | 26 | 27 | 30 | 37 | 38 | 41 | 47 | 49 | 56 => 1,
+        13 => 51,        // NV_ENC_CAPS_LEVEL_MAX (Level 5.1)
+        14 => 10,        // NV_ENC_CAPS_LEVEL_MIN (Level 1.0)
+        16 | 17 => 4096, // NV_ENC_CAPS_WIDTH_MAX / HEIGHT_MAX
+        31 => 65_536,    // NV_ENC_CAPS_MB_NUM_MAX
+        32 => 4_000_000, // NV_ENC_CAPS_MB_PER_SEC_MAX
+        43 => 3,         // NV_ENC_CAPS_SUPPORT_BFRAME_REF_MODE (EACH | MIDDLE)
+        45 | 46 => 64,   // NV_ENC_CAPS_WIDTH_MIN / HEIGHT_MIN
         _ => 0,
     }
 }
@@ -662,9 +677,14 @@ mod tests {
         assert_eq!(fill_input_formats(&mut fmts), 5);
         assert_eq!(fmts, [0x1, 0x10, 0x100]);
 
-        assert_eq!(query_encode_caps(0, 1), 3);
+        assert_eq!(query_encode_caps(0, 0), 4);
+        assert_eq!(query_encode_caps(0, 1), 0x07);
         assert_eq!(query_encode_caps(0, 16), 4096);
         assert_eq!(query_encode_caps(0, 32), 4_000_000);
+        assert_eq!(query_encode_caps(0, 37), 1); // LOOKAHEAD
+        assert_eq!(query_encode_caps(0, 38), 1); // TEMPORAL_AQ
+        assert_eq!(query_encode_caps(0, 41), 1); // WEIGHTED_PREDICTION
+        assert_eq!(query_encode_caps(0, 43), 3); // BFRAME_REF_MODE
         assert_eq!(query_encode_caps(1, 1), 1);
         assert_eq!(query_encode_caps(1, 32), 0);
 
@@ -696,6 +716,11 @@ mod tests {
         let mut prof = [[0u8; 16]; 1];
         assert_eq!(fill_profile_guids(1, &mut prof), 1);
         assert_eq!(prof[0], GUID_HEVC_MAIN);
+
+        let mut h264_profs = [[0u8; 16]; 3];
+        assert_eq!(profile_guid_count(0), 3);
+        assert_eq!(fill_profile_guids(0, &mut h264_profs), 3);
+        assert_eq!(h264_profs, [GUID_H264_BASE, GUID_H264_MAIN, GUID_H264_HIGH]);
 
         let mut presets = [[0u8; 16]; 7];
         assert_eq!(fill_preset_guids(&mut presets), 7);
@@ -792,5 +817,23 @@ mod tests {
         assert_eq!(s3.qp, 29); // VBR preserves current QP
         assert_eq!(s3.frame_in_gop, 0);
         assert_eq!(s3.frame_num, 0);
+    }
+
+    #[test]
+    fn resolve_h264_caps_and_high_profile() {
+        // Verify all NV_ENC_CAPS required by DaVinci Resolve Studio 21 H.264 Very Slow Two-Pass
+        assert!(query_encode_caps(0, 0) >= 4);    // NUM_MAX_BFRAMES
+        assert_eq!(query_encode_caps(0, 1) & 0x07, 0x07); // CONSTQP|VBR|CBR
+        assert!(query_encode_caps(0, 16) >= 4096); // WIDTH_MAX
+        assert!(query_encode_caps(0, 17) >= 4096); // HEIGHT_MAX
+        assert_eq!(query_encode_caps(0, 37), 1);  // SUPPORT_LOOKAHEAD
+        assert_eq!(query_encode_caps(0, 38), 1);  // SUPPORT_TEMPORAL_AQ
+        assert_eq!(query_encode_caps(0, 41), 1);  // SUPPORT_WEIGHTED_PREDICTION
+        assert!(query_encode_caps(0, 43) >= 1);   // SUPPORT_BFRAME_REF_MODE
+
+        let mut profs = [[0u8; 16]; 4];
+        let cnt = fill_profile_guids(0, &mut profs);
+        assert_eq!(cnt, 3);
+        assert!(profs[..3].contains(&GUID_H264_HIGH));
     }
 }

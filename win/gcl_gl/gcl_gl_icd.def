@@ -12,6 +12,10 @@ EXPORTS
     DrvGetProcAddress
     DrvCopyContext
     DrvShareLists
+    DrvSetCallbackProcs
+    DrvPresentBuffers
+    DrvSwapLayerBuffers
+    DrvDescribeLayerPlane
     wglCreateContextAttribsARB
     wglChoosePixelFormatARB
     wglGetPixelFormatAttribivARB

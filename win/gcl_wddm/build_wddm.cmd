@@ -33,6 +33,10 @@ link.exe /nologo /DRIVER /SUBSYSTEM:NATIVE /ENTRY:GsDriverEntry /NODEFAULTLIB ^
 if exist "%DIR%..\gcl_gl\gcl_gl_icd.dll" (
   copy /y "%DIR%..\gcl_gl\gcl_gl_icd.dll" "%DIR%gcl_gl_icd.dll" >nul || exit /b 1
 )
+if not exist "%DIR%gcl_gl_icd.dll" (
+  echo ERROR: gcl_gl_icd.dll missing for gcl_wddm.inf packaging!
+  exit /b 1
+)
 if exist "%INF2CAT%" (
   "%INF2CAT%" /driver:"%DIR%." /os:10_VB_X64 >nul || exit /b 1
   "%SIGNTOOL%" sign /q /fd SHA256 /sm /s My /n GCL6TestCert "%DIR%gcl_wddm.cat" || exit /b 1

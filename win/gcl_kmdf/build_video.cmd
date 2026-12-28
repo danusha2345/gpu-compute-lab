@@ -9,4 +9,6 @@ powershell -NoProfile -Command "$b=[IO.File]::ReadAllBytes('%D%\gcl_video_kernel
 cl.exe /nologo /O2 /LD /I"%D%" "%D%\gcl_nvenc.c" "E:\gpu-compute-lab\target\release\gcl_video_rs.lib" /Fe:"%D%\nvEncodeAPI64.dll" /link /DEF:"%D%\gcl_nvenc.def" || exit /b 1
 cl.exe /nologo /O2 /LD /I"%D%" "%D%\gcl_nvcuvid.c" "E:\gpu-compute-lab\target\release\gcl_video_rs.lib" /Fe:"%D%\nvcuvid.dll" /link /DEF:"%D%\gcl_nvcuvid.def" || exit /b 1
 cl.exe /nologo /O2 /LD "%D%\gcl_redirect.c" "E:\gpu-compute-lab\win\gcl_cudart_rs\target\release\gcl_cudart_rs.lib" /Fe:"%D%\gcl_redirect.dll" || exit /b 1
+cl.exe /nologo /O2 /I"%D%" "%D%\test_video_resolve.c" /Fe:"%D%\test_video_resolve.exe" || exit /b 1
+"%D%\test_video_resolve.exe" || exit /b 1
 echo BUILD_VIDEO_OK

@@ -792,4 +792,21 @@ mod tests {
         enc_cfg.aq_strength = 15;
         assert!(crate::nvenc_2pass::validate_2pass_config(&enc_cfg));
     }
+
+    #[test]
+    fn hevc10_4k24_p010_dpb_and_pitch_alignment() {
+        let lay = plan_hevc_surface_layout(3840, 2160, 3840, 2160, 2, SURFACE_FMT_P010, 16).unwrap();
+        assert_eq!(lay.pitch_bytes, 7680);
+        assert_eq!(lay.pitch_bytes % GPU_PITCH_ALIGN, 0);
+        assert_eq!(lay.uv_plane_offset, 7680 * 2160);
+        assert_eq!(lay.total_surface_bytes, 7680 * 3240);
+
+        let mut dpb = HevcDpb::new(16);
+        assert_eq!(dpb.flush_on_idr(0), 0);
+        for f in 1..24 {
+            let slot = dpb.alloc_slot(f * 2, true, false);
+            assert!((0..16).contains(&slot));
+        }
+        assert_eq!(dpb.active_count, 16);
+    }
 }

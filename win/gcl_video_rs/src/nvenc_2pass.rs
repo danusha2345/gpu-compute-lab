@@ -738,7 +738,85 @@ impl LookaheadPlanner {
 
         needed
     }
+
+    /// Synchronous 1-in-1-out frame planner for callers that immediately lock the output
+    /// bitstream after each `nvEncEncodePicture` call (e.g. Resolve Deliver synchronous mode).
+    ///
+    /// Classifies each frame as `IDR`, `P`, or `B` according to `gop_length`, `max_bframes`,
+    /// `adaptive_bframes`, `enable_non_ref_p`, `enable_weighted_pred`, and scene-cut/motion scores.
+    pub fn plan_sync_frame(&mut self, entry: LookaheadEntry) -> PlannedFrame {
+        let dist_in_gop = entry.display_order.saturating_sub(self.gop_start_display);
+        let is_idr = self.next_decode_order == 0
+            || entry.force_idr != 0
+            || entry.scene_cut_score >= SCENE_CUT_THRESHOLD
+            || dist_in_gop >= self.gop_length as u64;
+
+        let dec = self.next_decode_order;
+        self.next_decode_order += 1;
+
+        if is_idr {
+            self.gop_start_display = entry.display_order;
+            self.p_counter = 0;
+            return PlannedFrame {
+                display_order: entry.display_order,
+                decode_order: dec,
+                pts: entry.pts,
+                dts: dec as i64,
+                poc: 0,
+                pic_type: PIC_TYPE_IDR,
+                qp_offset: -2,
+                is_reference: 1,
+                is_non_ref_p: 0,
+                use_weighted_pred: 0,
+                _pad: 0,
+            };
+        }
+
+        let poc = (dist_in_gop * 2) as i32;
+        let interval = (self.max_bframes + 1) as u64;
+        let pos_in_minigop = dist_in_gop % interval;
+        let high_motion =
+            self.adaptive_bframes != 0 && entry.motion_score >= HIGH_MOTION_THRESHOLD;
+
+        if self.max_bframes > 0 && pos_in_minigop != 0 && !high_motion {
+            PlannedFrame {
+                display_order: entry.display_order,
+                decode_order: dec,
+                pts: entry.pts,
+                dts: dec as i64,
+                poc,
+                pic_type: PIC_TYPE_B,
+                qp_offset: 2,
+                is_reference: 0,
+                is_non_ref_p: 0,
+                use_weighted_pred: 0,
+                _pad: 0,
+            }
+        } else {
+            self.p_counter += 1;
+            let non_ref_p =
+                self.enable_non_ref_p != 0 && self.max_bframes == 0 && (self.p_counter & 1) == 1;
+            PlannedFrame {
+                display_order: entry.display_order,
+                decode_order: dec,
+                pts: entry.pts,
+                dts: dec as i64,
+                poc,
+                pic_type: PIC_TYPE_P,
+                qp_offset: if non_ref_p { 1 } else { 0 },
+                is_reference: u8::from(!non_ref_p),
+                is_non_ref_p: u8::from(non_ref_p),
+                use_weighted_pred: self.enable_weighted_pred,
+                _pad: 0,
+            }
+        }
+    }
 }
+
+const _: () = {
+    assert!(core::mem::size_of::<LookaheadEntry>() == 24);
+    assert!(core::mem::size_of::<PlannedFrame>() == 48);
+};
 
 #[cfg(test)]
 mod tests {
@@ -1004,5 +1082,75 @@ mod tests {
         assert_eq!(out[0].pic_type, PIC_TYPE_P);
         assert_eq!(out[0].is_non_ref_p, 0);
         assert_eq!(out[0].is_reference, 1);
+    }
+
+    #[test]
+    fn sync_frame_planning_idr_p_b_and_high_motion() {
+        let cfg = resolve_4k24_2pass_config();
+        let mut planner = LookaheadPlanner::new(&cfg);
+        let mut idr_cnt = 0u32;
+        let mut p_cnt = 0u32;
+        let mut b_cnt = 0u32;
+
+        for i in 0u64..24 {
+            let pf = planner.plan_sync_frame(LookaheadEntry {
+                display_order: i,
+                pts: (i as i64) * 3750,
+                complexity_q8: 256,
+                scene_cut_score: 0,
+                motion_score: if i == 6 { 200 } else { 30 },
+                force_idr: 0,
+                _pad: 0,
+            });
+            assert_eq!(pf.decode_order, i);
+            assert_eq!(pf.pts, (i as i64) * 3750);
+            match pf.pic_type {
+                PIC_TYPE_IDR => idr_cnt += 1,
+                PIC_TYPE_P => {
+                    assert_eq!(pf.use_weighted_pred, 1);
+                    p_cnt += 1;
+                }
+                PIC_TYPE_B => b_cnt += 1,
+                _ => panic!("unexpected pic type"),
+            }
+            if i == 6 {
+                assert_eq!(pf.pic_type, PIC_TYPE_P);
+            }
+        }
+        assert_eq!(idr_cnt, 1);
+        assert!(p_cnt >= 5);
+        assert!(b_cnt >= 15);
+    }
+
+    #[test]
+    fn resolve_vbr_2500kbps_4k24_2pass_pipeline() {
+        let mut cfg = resolve_4k24_2pass_config();
+        cfg.avg_bitrate = 2_500_000;
+        cfg.max_bitrate = 5_000_000;
+        cfg.vbv_buffer_size = 5_000_000;
+        cfg.vbv_initial_delay = 3_750_000;
+        assert!(validate_2pass_config(&cfg));
+
+        let mut rc = TwoPassRcState::init(&cfg, 3840, 2160, 24, 1);
+        let mut planner = LookaheadPlanner::new(&cfg);
+        let mut last_pts = -1i64;
+        for i in 0u64..24 {
+            let pf = planner.plan_sync_frame(LookaheadEntry {
+                display_order: i,
+                pts: (i as i64) * 3750,
+                complexity_q8: 256 + ((i as u32 % 4) * 32),
+                scene_cut_score: 0,
+                motion_score: 40,
+                force_idr: 0,
+                _pad: 0,
+            });
+            assert!(pf.pts > last_pts);
+            last_pts = pf.pts;
+            let (budget, qp) = rc.plan_frame_qp(280, pf.pic_type);
+            assert!(budget > 0);
+            assert!(qp >= cfg.min_qp as i32 && qp <= cfg.max_qp as i32);
+            rc.commit_frame(budget, 280, pf.pic_type == PIC_TYPE_IDR);
+        }
+        assert_eq!(rc.frames_encoded, 24);
     }
 }

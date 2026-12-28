@@ -436,13 +436,18 @@ pub unsafe extern "C" fn gcl_enc_fill_codec_guids_rs(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn gcl_enc_profile_guid_count_rs(codec: i32) -> u32 {
+    crate::rc::profile_guid_count(codec)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_enc_fill_profile_guids_rs(
     codec: i32,
     out_guids: *mut u8,
     arr_sz: u32,
 ) -> u32 {
     if out_guids.is_null() || arr_sz == 0 {
-        return 1;
+        return crate::rc::profile_guid_count(codec);
     }
     let dst = unsafe { slice::from_raw_parts_mut(out_guids as *mut [u8; 16], arr_sz as usize) };
     crate::rc::fill_profile_guids(codec, dst)
@@ -897,6 +902,21 @@ pub unsafe extern "C" fn gcl_enc_lookahead_plan_gop_rs(
     }
     let dst = unsafe { slice::from_raw_parts_mut(out_frames, out_cap) };
     unsafe { (&mut *planner).plan_next_minigop(flush != 0, dst) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_enc_lookahead_plan_sync_rs(
+    planner: *mut crate::nvenc_2pass::LookaheadPlanner,
+    entry: *const crate::nvenc_2pass::LookaheadEntry,
+    out_frame: *mut crate::nvenc_2pass::PlannedFrame,
+) -> i32 {
+    if planner.is_null() || entry.is_null() || out_frame.is_null() {
+        return 0;
+    }
+    unsafe {
+        *out_frame = (&mut *planner).plan_sync_frame(*entry);
+    }
+    1
 }
 
 // ===== NVDEC H.265 / HEVC Main 10 L5.1 (P010 / P016) FFI =====

@@ -19,6 +19,7 @@ pub const GCL_PROF_PTX_JIT_COMPILES: u32 = 9;
 pub const GCL_PROF_PTX_JIT_CACHE_HITS: u32 = 10;
 pub const GCL_PROF_SYNC_WAITS: u32 = 11;
 pub const GCL_PROF_METRIC_COUNT: usize = 12;
+pub const GCL_PROF_IOCTL_OP_COUNT: usize = 64;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -43,6 +44,8 @@ const _: () = {
 
 static PROF_COUNTERS: [AtomicU64; GCL_PROF_METRIC_COUNT] =
     [const { AtomicU64::new(0) }; GCL_PROF_METRIC_COUNT];
+static PROF_IOCTL_OPS: [AtomicU64; GCL_PROF_IOCTL_OP_COUNT] =
+    [const { AtomicU64::new(0) }; GCL_PROF_IOCTL_OP_COUNT];
 
 #[inline]
 pub fn prof_inc(metric_id: u32, delta: u64) {
@@ -50,6 +53,29 @@ pub fn prof_inc(metric_id: u32, delta: u64) {
     if idx < GCL_PROF_METRIC_COUNT {
         PROF_COUNTERS[idx].fetch_add(delta, Ordering::Relaxed);
     }
+}
+
+#[inline]
+pub fn prof_inc_ioctl_op(op: u32) {
+    let idx = op as usize;
+    if idx < GCL_PROF_IOCTL_OP_COUNT {
+        PROF_IOCTL_OPS[idx].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub fn prof_snapshot_ioctl_ops(out: *mut u64, cap: usize) -> usize {
+    if out.is_null() || !out.is_aligned() || cap == 0 {
+        return 0;
+    }
+    let n = cap.min(GCL_PROF_IOCTL_OP_COUNT);
+    for i in 0..n {
+        let v = PROF_IOCTL_OPS[i].load(Ordering::Relaxed);
+        unsafe {
+            out.add(i).write(v);
+        }
+    }
+    n
 }
 
 #[inline]
@@ -85,6 +111,9 @@ pub fn prof_snapshot(out: *mut GclProfSnapshot) -> bool {
 #[inline]
 pub fn prof_reset() {
     for c in &PROF_COUNTERS {
+        c.store(0, Ordering::Relaxed);
+    }
+    for c in &PROF_IOCTL_OPS {
         c.store(0, Ordering::Relaxed);
     }
 }
@@ -156,5 +185,46 @@ mod tests {
 
         let snap = prof_read_snapshot();
         assert_eq!(snap, GclProfSnapshot::default());
+    }
+
+    #[test]
+    fn prof_ioctl_op_histogram_inc_snapshot_and_reset() {
+        let _guard = TEST_PROF_LOCK.lock();
+        prof_reset();
+
+        prof_inc_ioctl_op(0);
+        prof_inc_ioctl_op(4);
+        prof_inc_ioctl_op(4);
+        prof_inc_ioctl_op(4);
+        prof_inc_ioctl_op(12);
+        prof_inc_ioctl_op(12);
+        prof_inc_ioctl_op(63);
+        prof_inc_ioctl_op(64);
+        prof_inc_ioctl_op(u32::MAX);
+
+        assert_eq!(prof_snapshot_ioctl_ops(ptr::null_mut(), 64), 0);
+        let mut partial = [99u64; 16];
+        assert_eq!(prof_snapshot_ioctl_ops(partial.as_mut_ptr(), 0), 0);
+        assert_eq!(prof_snapshot_ioctl_ops(partial.as_mut_ptr(), partial.len()), 16);
+        assert_eq!(partial[0], 1);
+        assert_eq!(partial[4], 3);
+        assert_eq!(partial[12], 2);
+        assert_eq!(partial[5], 0);
+
+        let mut full = [77u64; 80];
+        assert_eq!(prof_snapshot_ioctl_ops(full.as_mut_ptr(), full.len()), GCL_PROF_IOCTL_OP_COUNT);
+        assert_eq!(full[0], 1);
+        assert_eq!(full[4], 3);
+        assert_eq!(full[12], 2);
+        assert_eq!(full[63], 1);
+        assert_eq!(full[64], 77);
+
+        prof_reset();
+        let mut cleared = [1u64; GCL_PROF_IOCTL_OP_COUNT];
+        assert_eq!(
+            prof_snapshot_ioctl_ops(cleared.as_mut_ptr(), cleared.len()),
+            GCL_PROF_IOCTL_OP_COUNT
+        );
+        assert!(cleared.iter().all(|&v| v == 0));
     }
 }

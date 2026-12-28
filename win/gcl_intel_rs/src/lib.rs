@@ -9,8 +9,13 @@
 
 pub mod ffi;
 pub mod level_zero;
+pub mod prof;
 pub mod virtual_xe;
 pub mod zebin;
+
+pub use prof::{
+    ProfCounters, ProfSnapshot, global_prof, is_prof_enabled_value, prof_enabled, prof_snapshot,
+};
 
 pub use level_zero::{
     CommandListHandle, CommandQueueHandle, ContextHandle, DeviceHandle, DriverHandle, EventHandle,

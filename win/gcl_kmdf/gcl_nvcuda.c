@@ -50,6 +50,7 @@ typedef void *CUevent;
 #define GCL_ENV_NO_PEER_CE2_PUSH (1L << 5)
 #define GCL_ENV_NO_D2D_Q         (1L << 6)
 #define GCL_ENV_PROF             (1L << 7)
+#define GCL_ENV_PROF_VERBOSE     (1L << 8)
 
 static volatile LONG g_env_flags_bits = 0;
 
@@ -62,7 +63,13 @@ static __declspec(noinline) LONG gcl_env_flags_init_slow(void) {
     if (getenv("GCL6_NO_PEER_BAR1"))     bits |= GCL_ENV_NO_PEER_BAR1;
     if (getenv("GCL6_NO_PEER_CE2_PUSH")) bits |= GCL_ENV_NO_PEER_CE2_PUSH;
     if (getenv("GCL6_NO_D2D_Q"))         bits |= GCL_ENV_NO_D2D_Q;
-    if (getenv("GCL6_PROF"))             bits |= GCL_ENV_PROF;
+    {
+        const char *pf = getenv("GCL6_PROF");
+        if (pf && pf[0] && pf[0] != '0') {
+            bits |= GCL_ENV_PROF;
+            if (atoi(pf) >= 2) bits |= GCL_ENV_PROF_VERBOSE;
+        }
+    }
     InterlockedExchange(&g_env_flags_bits, bits);
     return bits;
 }
@@ -107,6 +114,8 @@ enum {
 extern void gcl_cuda_rs_prof_inc(uint32_t metric_id, uint64_t delta);
 extern int32_t gcl_cuda_rs_prof_snapshot(gcl_rs_prof_snapshot *out);
 extern void gcl_cuda_rs_prof_reset(void);
+extern void gcl_cuda_rs_prof_inc_ioctl_op(uint32_t op);
+extern size_t gcl_cuda_rs_prof_snapshot_ioctl_ops(uint64_t *out, size_t cap);
 
 static inline void gcl_prof_inc(uint32_t metric_id) {
     if (gcl_env_flags() & GCL_ENV_PROF) gcl_cuda_rs_prof_inc(metric_id, 1ULL);
@@ -577,7 +586,32 @@ static CRITICAL_SECTION *gcl_dev_um_cs(gcl_drv_dev *dc) {
 }
 static CRITICAL_SECTION *gcl_handle_um_cs(HANDLE h);
 static BOOL gcl_ioctl(HANDLE h, DWORD code, void *in_b, DWORD in_sz, void *out_b, DWORD out_sz, DWORD *ret, LPOVERLAPPED ov) {
-    gcl_prof_inc(GCL_PROF_KMD_IOCTLS);
+    LONG ef = gcl_env_flags();
+    if (ef & GCL_ENV_PROF) {
+        gcl_cuda_rs_prof_inc(GCL_PROF_KMD_IOCTLS, 1ULL);
+        if (ef & GCL_ENV_PROF_VERBOSE) {
+            uint32_t op = 0U;
+            if (code == IOCTL_GCL6_REQ) {
+                if (in_b && in_sz >= sizeof(GCL6_REQ_PKT)) {
+                    const GCL6_REQ_PKT *pkt = (const GCL6_REQ_PKT *)in_b;
+                    if (pkt->hdr_ptr && pkt->hdr_bytes >= 16U) {
+                        const uint64_t *hdr = (const uint64_t *)(uintptr_t)pkt->hdr_ptr;
+                        uint64_t raw = hdr[1];
+                        op = (raw < 60ULL) ? (uint32_t)raw : 0U;
+                    }
+                }
+            } else if (code == IOCTL_GCL6_VRAM_XFER) {
+                op = 60U;
+            } else if (code == IOCTL_GCL6_LAUNCH_BATCH) {
+                op = 61U;
+            } else if (code == IOCTL_GCL6_LAUNCH_FAST) {
+                op = 62U;
+            } else if (code == IOCTL_GCL6_MAP_DOORBELL) {
+                op = 63U;
+            }
+            gcl_cuda_rs_prof_inc_ioctl_op(op);
+        }
+    }
     CRITICAL_SECTION *ucs = gcl_handle_um_cs(h);
     if (ucs) EnterCriticalSection(ucs);
     BOOL ok = DeviceIoControl(h, code, in_b, in_sz, out_b, out_sz, ret, ov);
@@ -3709,10 +3743,10 @@ static inline void watch_va_xfer(const char *op, uint64_t dst, const void *src, 
         fflush(stderr);
     }
 }
-#define GCL_H2D_RING_BANK (1U << 20)
+#define GCL_H2D_RING_BANK (8U << 20)
 #define GCL_H2D_ZERO_BYTES 65536U
 #define GCL_H2D_RING_TOTAL (2U * GCL_H2D_RING_BANK + GCL_H2D_ZERO_BYTES)
-#define GCL_D2H_STG_BYTES (1U << 20)
+#define GCL_D2H_STG_BYTES (8U << 20)
 static int gcl_graph_prof_on(void) {
     static int cached = -1;
     if (cached < 0) cached = getenv("GCL6_GRAPH_PROF") ? 1 : 0;
@@ -5167,15 +5201,24 @@ static CUresult cuMemcpyDtoHAsync_v2_impl(void *d, CUdeviceptr s, size_t n, CUst
         uint64_t off = 0;
         gcl_drv_buf *b = find_buf_cur_first(s, &off);
         if (b) {
+            ensure_um_doorbell(b->dev);
             gcl_drv_dev *dc = &g_devs[b->dev];
             int ce2_live = (dc->um_ready && ((((volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x100))[19] & 1U) != 0U));
+            int um_gr_ok = (!(gcl_env_flags() & GCL_ENV_NO_UM_GPFIFO) && dc->um_ready && dc->um.push_va != 0ULL &&
+                            !dc->sticky_err && gcl_cuda_rs_copy_sass_supported(dc->boot0));
             int aligned16 = ((((uintptr_t)d | (uint64_t)s | n) & 15) == 0);
             uint64_t uva = (aligned16 || ce2_live) ? find_uva_any(d, n, b->dev, NULL) : 0ULL;
             gcl_rs_d2ha_plan_in din = { (uint64_t)(uintptr_t)d, (uint64_t)s, (uint64_t)n, uva != 0ULL ? 1U : 0U, ce2_live ? 1U : 0U };
             gcl_rs_d2ha_plan_out dout = {0};
             gcl_cuda_rs_xfer_plan_d2h_async(&din, &dout);
-            if (dout.route == GCL_RS_D2HA_ROUTE_CE2_UVA) {
-                /* Route large >= 64 KiB (or non-16B-aligned with CE2) pinned UVA D2H through Hardware Copy Engine (NVC7B5) */
+            if (um_gr_ok && dout.route == GCL_RS_D2HA_ROUTE_CE2_UVA && !aligned16 &&
+                n <= GCL_D2H_STG_BYTES && (b->va & 15ULL) == 0ULL) {
+                /* Unaligned <= 2 MiB D2H: fall through to zero-IOCTL UM_STG in cuMemcpyDtoH_v2. */
+                return cuMemcpyDtoH_v2(d, s, n);
+            }
+            if (dout.route == GCL_RS_D2HA_ROUTE_CE2_UVA ||
+                (dout.route == GCL_RS_D2HA_ROUTE_BATCH_D2D && !um_gr_ok && ce2_live)) {
+                /* Route large > 2 MiB (or non-UM / non-16B-aligned with CE2) pinned UVA D2H through Hardware Copy Engine (NVC7B5) */
                 int use_dev_cs = dc->dev_cs_init;
                 if (use_dev_cs) EnterCriticalSection(&dc->dev_cs); else if (g_cs_init) EnterCriticalSection(&g_um_cs);
                 CUresult prior = ce2_live ? flush_dev_batch(b->dev) : gcl_wait_owner(b->dev);
@@ -5200,8 +5243,8 @@ static CUresult cuMemcpyDtoHAsync_v2_impl(void *d, CUdeviceptr s, size_t n, CUst
                 }
                 if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
             }
-            if (dout.route == GCL_RS_D2HA_ROUTE_BATCH_D2D ||
-                (dout.route == GCL_RS_D2HA_ROUTE_CE2_UVA && dout.can_fallback_batch)) {
+            if (um_gr_ok && (dout.route == GCL_RS_D2HA_ROUTE_BATCH_D2D ||
+                (dout.route == GCL_RS_D2HA_ROUTE_CE2_UVA && dout.can_fallback_batch))) {
                 CRITICAL_SECTION *cs = dc->dev_cs_init ? &dc->dev_cs : (g_cs_init ? &g_um_cs : NULL);
                 if (cs) EnterCriticalSection(cs);
                 CUresult qr = flush_dev_batch(b->dev);
@@ -7903,6 +7946,34 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
                         (unsigned long long)snap.ptx_jit_cache_hits,
                         (unsigned long long)snap.sync_waits);
                 fflush(stderr);
+            }
+            if (gcl_env_flags() & GCL_ENV_PROF_VERBOSE) {
+                uint64_t ops[64];
+                size_t nops = gcl_cuda_rs_prof_snapshot_ioctl_ops(ops, 64U);
+                uint32_t order[64];
+                size_t nz = 0U;
+                for (size_t i = 0U; i < nops; i++) {
+                    if (ops[i] != 0ULL) order[nz++] = (uint32_t)i;
+                }
+                for (size_t i = 0U; i < nz; i++) {
+                    size_t best = i;
+                    for (size_t j = i + 1U; j < nz; j++) {
+                        if (ops[order[j]] > ops[order[best]]) best = j;
+                    }
+                    if (best != i) {
+                        uint32_t tmp = order[i];
+                        order[i] = order[best];
+                        order[best] = tmp;
+                    }
+                }
+                if (nz > 0U) {
+                    fprintf(stderr, "[gcl6-prof-ops]");
+                    for (size_t i = 0U; i < nz; i++) {
+                        fprintf(stderr, " op%u=%llu", (unsigned)order[i], (unsigned long long)ops[order[i]]);
+                    }
+                    fprintf(stderr, "\n");
+                    fflush(stderr);
+                }
             }
         }
         if (nlog_enabled()) {
@@ -15032,6 +15103,20 @@ DLLEXPORT CUresult cuMemImportFromShareableHandle(uint64_t *handle, void *osHand
     return CUDA_SUCCESS;
 }
 
+/* ===== CUDA Profiler API (no-op stubs for Hashcat / profiler-aware apps) ===== */
+DLLEXPORT CUresult cuProfilerInitialize(const char *configFile, const char *outputFile, int outputMode) {
+    (void)configFile;
+    (void)outputFile;
+    (void)outputMode;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuProfilerStart(void) {
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuProfilerStop(void) {
+    return CUDA_SUCCESS;
+}
+
 /* ===== Dynamic symbol lookup for CUDA 11.3-13.5 ===== */
 DLLEXPORT CUresult cuGetProcAddress(const char *symbol, void **pfn, int cudaVersion, uint64_t flags);
 DLLEXPORT CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion, uint64_t flags, int *symbolStatus);
@@ -15424,6 +15509,9 @@ static const struct gcl_sym g_syms[] = {
     { "cuMemImportFromShareableHandle", (void *)cuMemImportFromShareableHandle },
     { "cuGetErrorName", (void *)cuGetErrorName },
     { "cuGetErrorString", (void *)cuGetErrorString },
+    { "cuProfilerInitialize", (void *)cuProfilerInitialize },
+    { "cuProfilerStart", (void *)cuProfilerStart },
+    { "cuProfilerStop", (void *)cuProfilerStop },
     { NULL, NULL }
 };
 
@@ -15497,3 +15585,21 @@ DLLEXPORT CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaV
 #pragma comment(linker, "/EXPORT:cuIpcOpenMemHandle=cuIpcOpenMemHandle_abi")
 #pragma comment(linker, "/EXPORT:cuIpcOpenMemHandle_v2=cuIpcOpenMemHandle_abi")
 #pragma comment(linker, "/EXPORT:cuIpcOpenEventHandle=cuIpcOpenEventHandle_abi")
+#pragma comment(linker, "/EXPORT:cuCtxCreate=cuCtxCreate_v2")
+#pragma comment(linker, "/EXPORT:cuCtxDestroy=cuCtxDestroy_v2")
+#pragma comment(linker, "/EXPORT:cuCtxPopCurrent=cuCtxPopCurrent_v2")
+#pragma comment(linker, "/EXPORT:cuCtxPushCurrent=cuCtxPushCurrent_v2")
+#pragma comment(linker, "/EXPORT:cuEventDestroy=cuEventDestroy_v2")
+#pragma comment(linker, "/EXPORT:cuMemAlloc=cuMemAlloc_v2")
+#pragma comment(linker, "/EXPORT:cuMemAllocHost=cuMemAllocHost_v2")
+#pragma comment(linker, "/EXPORT:cuMemcpyDtoD=cuMemcpyDtoD_v2")
+#pragma comment(linker, "/EXPORT:cuMemcpyDtoDAsync=cuMemcpyDtoDAsync_v2")
+#pragma comment(linker, "/EXPORT:cuMemcpyDtoH=cuMemcpyDtoH_v2")
+#pragma comment(linker, "/EXPORT:cuMemcpyDtoHAsync=cuMemcpyDtoHAsync_v2")
+#pragma comment(linker, "/EXPORT:cuMemcpyHtoD=cuMemcpyHtoD_v2")
+#pragma comment(linker, "/EXPORT:cuMemcpyHtoDAsync=cuMemcpyHtoDAsync_v2")
+#pragma comment(linker, "/EXPORT:cuMemFree=cuMemFree_v2")
+#pragma comment(linker, "/EXPORT:cuMemGetInfo=cuMemGetInfo_v2")
+#pragma comment(linker, "/EXPORT:cuMemsetD32=cuMemsetD32_v2")
+#pragma comment(linker, "/EXPORT:cuMemsetD8=cuMemsetD8_v2")
+#pragma comment(linker, "/EXPORT:cuStreamDestroy=cuStreamDestroy_v2")

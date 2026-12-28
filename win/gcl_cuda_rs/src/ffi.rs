@@ -818,6 +818,16 @@ pub extern "C" fn gcl_cuda_rs_prof_reset() {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_prof_inc_ioctl_op(op: u32) {
+    crate::prof::prof_inc_ioctl_op(op);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_prof_snapshot_ioctl_ops(out: *mut u64, cap: usize) -> usize {
+    crate::prof::prof_snapshot_ioctl_ops(out, cap)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn gcl_cuda_rs_tex_encode_tsc(
     addr_u: u32,
     addr_v: u32,

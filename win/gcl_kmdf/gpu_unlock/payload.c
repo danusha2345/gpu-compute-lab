@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Signature image construction. The image is data the signed Booter reads, so
- * every offset is validated against the selected descriptor before writing. */
+ * every offset is validated by the freestanding Rust unlock_policy module
+ * before writing. */
 #include "diagnostic.h"
 #ifdef __KERNEL__
 #include <linux/errno.h>
@@ -9,6 +10,12 @@
 #endif
 
 #include "payload.h"
+#include "../../../kernel/gcl_rs.h"
+
+#ifdef C_ASSERT
+C_ASSERT(sizeof(struct gu_payload_slot) == sizeof(struct gcl_rs_unlock_payload_slot));
+C_ASSERT(sizeof(struct gu_payload_word) == sizeof(struct gcl_rs_unlock_payload_word));
+#endif
 
 static void put_word(u8 *image, u32 offset, u32 value)
 {
@@ -20,22 +27,20 @@ static void put_word(u8 *image, u32 offset, u32 value)
 
 int gu_payload_check(const struct gu_payload *payload)
 {
-	size_t i;
+	u32 rc;
 
-	if (!payload || !payload->name || !payload->size || (payload->size & 3) ||
-	    !payload->writes || payload->writes > GU_PAYLOAD_MAX_WRITES ||
-	    !payload->slots || (payload->word_count && !payload->words))
+	if (!payload || !payload->name)
 		return GU_DIAG(-EINVAL);
-	for (i = 0; i < payload->writes; i++)
-		if ((payload->slots[i].value_off &&
-		     payload->slots[i].value_off > payload->size - 4) ||
-		    (payload->slots[i].address_off &&
-		     payload->slots[i].address_off > payload->size - 4))
-			return GU_DIAG(-EINVAL);
-	for (i = 0; i < payload->word_count; i++)
-		if (payload->words[i].offset > payload->size - 4)
-			return GU_DIAG(-EINVAL);
-	return 0;
+	if (payload->writes > GCL_RS_UNLOCK_MAX_WRITES ||
+	    payload->word_count > (GCL_RS_UNLOCK_MAX_PAYLOAD_SIZE / 4u))
+		return GU_DIAG(-EINVAL);
+	rc = gcl_rs_unlock_validate_payload(
+		payload->size,
+		(const struct gcl_rs_unlock_payload_slot *)payload->slots,
+		(u32)payload->writes,
+		(const struct gcl_rs_unlock_payload_word *)payload->words,
+		(u32)payload->word_count);
+	return rc == GCL_RS_UNLOCK_OK ? 0 : GU_DIAG(-EINVAL);
 }
 
 int gu_payload_build(const struct gu_payload *payload, u8 *image,

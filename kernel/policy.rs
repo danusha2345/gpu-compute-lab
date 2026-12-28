@@ -79,6 +79,8 @@ mod vaspace_layout;
 mod ipc_table;
 #[cfg(any(test, gcl_hardware))]
 mod buf_table;
+#[cfg(any(test, gcl_hardware))]
+mod unlock_policy;
 
 const VGA: u32 = 0x0300;
 const COMPUTE_3D: u32 = 0x0302;

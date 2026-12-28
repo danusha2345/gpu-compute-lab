@@ -10,8 +10,8 @@
 use crate::mem_ops::compute_align16_window;
 
 pub const XFER_H2D_RING_BANK_DEFAULT: u64 = 1 << 20;
-pub const XFER_D2H_STG_BYTES_DEFAULT: u64 = 1 << 20;
-pub const XFER_D2H_UM_MAX_BYTES: u64 = 256 << 10;
+pub const XFER_D2H_STG_BYTES_DEFAULT: u64 = 2 << 20;
+pub const XFER_D2H_UM_MAX_BYTES: u64 = 2 << 20;
 pub const XFER_PEER_UM_GR_MAX_BYTES: u64 = 256 << 10;
 pub const XFER_P2P_CHUNK_DEFAULT: u64 = 8 << 20;
 pub const XFER_BAR1_MIN_BYTES: u64 = 4 << 20;
@@ -643,7 +643,7 @@ pub fn plan_d2h_async(inp: &D2hAsyncPlanIn) -> D2hAsyncPlanOut {
         let aligned16 = ((inp.dst_host_ptr | inp.src_va | n) & 15) == 0;
         let uva_ok = inp.has_uva != 0 && (aligned16 || ce2_live);
         if uva_ok {
-            if n >= 65_536 || (!aligned16 && ce2_live) {
+            if n > XFER_D2H_UM_MAX_BYTES || (!aligned16 && ce2_live) {
                 return D2hAsyncPlanOut {
                     route: D2HA_ROUTE_CE2_UVA,
                     can_fallback_batch: u32::from(aligned16),
@@ -1053,23 +1053,27 @@ mod tests {
         assert_eq!(o_tiny.lead, 4);
         assert_eq!(o_tiny.pad_delta, 12);
 
-        // Zero-IOCTL UM GR0 D2H: aligned UVA <= 256 KiB -> UM_UVA
+        // Zero-IOCTL UM GR0 D2H: aligned UVA <= 2 MiB -> UM_UVA (covers full LLM vocab logits)
         let um_uva = D2hPlanIn {
             off: 0,
-            buf_len: 512 << 10,
+            buf_len: 4 << 20,
             dst_host_ptr: 0x2000,
-            byte_count: 65_536,
+            byte_count: 1 << 20,
             uva_in: 0x8000,
-            unpin_cap: 1 << 20,
+            unpin_cap: 2 << 20,
             ce2_live: 1,
             sticky_err: 0,
             um_flags: D2H_FLG_UM_GR_COPY | D2H_FLG_BUF_VA_ALIGN16 | D2H_FLG_SRC_VA_ALIGN16,
             pad: 0,
         };
         assert_eq!(plan_d2h(&um_uva).route, D2H_ROUTE_UM_UVA);
+        let um_uva_2m = D2hPlanIn { byte_count: XFER_D2H_UM_MAX_BYTES, ..um_uva };
+        assert_eq!(plan_d2h(&um_uva_2m).route, D2H_ROUTE_UM_UVA);
+        let um_stg_2m = D2hPlanIn { uva_in: 0, byte_count: XFER_D2H_UM_MAX_BYTES, ..um_uva };
+        assert_eq!(plan_d2h(&um_stg_2m).route, D2H_ROUTE_UM_STG);
 
-        // > 256 KiB falls back to CE2 UVA
-        let um_large = D2hPlanIn { byte_count: (256 << 10) + 16, ..um_uva };
+        // > 2 MiB falls back to CE2 UVA
+        let um_large = D2hPlanIn { byte_count: XFER_D2H_UM_MAX_BYTES + 16, ..um_uva };
         assert_eq!(plan_d2h(&um_large).route, D2H_ROUTE_UVA);
 
         // sticky_err disables UM_STG / UM_UVA
@@ -1130,11 +1134,11 @@ mod tests {
         assert_eq!(out.tail_rem, 8);
         assert_eq!(out.tail_w32_cnt, 2);
 
-        // D2H async: CE2 UVA (>= 64 KiB), BATCH_D2D (< 64 KiB aligned), SYNC_FALLBACK
+        // D2H async: CE2 UVA (> 2 MiB), BATCH_D2D (<= 2 MiB aligned), SYNC_FALLBACK
         let d_ce2 = D2hAsyncPlanIn {
             dst_host_ptr: 0x1000,
             src_va: 0x2000,
-            byte_count: 65_536,
+            byte_count: XFER_D2H_UM_MAX_BYTES + 16,
             has_uva: 1,
             ce2_live: 1,
         };
@@ -1147,6 +1151,16 @@ mod tests {
             ..d_ce2
         };
         assert_eq!(plan_d2h_async(&d_batch).route, D2HA_ROUTE_BATCH_D2D);
+        let d_batch_512k = D2hAsyncPlanIn {
+            byte_count: 512 << 10,
+            ..d_ce2
+        };
+        assert_eq!(plan_d2h_async(&d_batch_512k).route, D2HA_ROUTE_BATCH_D2D);
+        let d_batch_2m = D2hAsyncPlanIn {
+            byte_count: XFER_D2H_UM_MAX_BYTES,
+            ..d_ce2
+        };
+        assert_eq!(plan_d2h_async(&d_batch_2m).route, D2HA_ROUTE_BATCH_D2D);
 
         let d_fb = D2hAsyncPlanIn {
             has_uva: 0,

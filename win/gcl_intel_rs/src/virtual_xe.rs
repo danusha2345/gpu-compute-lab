@@ -698,6 +698,7 @@ impl VirtualXeBackend {
             wait_events: Vec::new(),
         };
         let _ = self.submit_commands(dst_dev, 1, &[cmd])?;
+        crate::prof::record_p2p_copy();
         Ok(p2p_flags)
     }
 
@@ -1047,6 +1048,7 @@ impl VirtualXeBackend {
                     }
                 }
                 self.stats.ccs_walkers_executed += 1;
+                crate::prof::record_dispatch();
                 self.stats.dwords_parsed += COMPUTE_WALKER_DWORDS as u64;
                 pc += COMPUTE_WALKER_DWORDS;
                 continue;
@@ -1063,6 +1065,7 @@ impl VirtualXeBackend {
                 let total = width * height;
                 self.stream_copy_va(device_idx, dst_va, src_va, total)?;
                 self.stats.bcs_copies_executed += 1;
+                crate::prof::record_copy();
                 self.stats.bytes_copied += total;
                 self.stats.dwords_parsed += BCS_MEM_COPY_DWORDS as u64;
                 pc += BCS_MEM_COPY_DWORDS;

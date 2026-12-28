@@ -848,6 +848,15 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetCurrentClocksThrottleReasons(nvm
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetCurrentClocksEventReasons(nvmlDevice_t dev, unsigned long long *reasons) {
     return nvmlDeviceGetCurrentClocksThrottleReasons(dev, reasons);
 }
+__declspec(dllexport) nvmlReturn_t nvmlDeviceGetSupportedClocksThrottleReasons(nvmlDevice_t dev, unsigned long long *reasons) {
+    int idx = dev_from_handle(dev);
+    if (idx < 0 || !reasons) return NVML_ERROR_INVALID_ARGUMENT;
+    *reasons = 0x1FFULL;
+    return NVML_SUCCESS;
+}
+__declspec(dllexport) nvmlReturn_t nvmlDeviceGetSupportedClocksEventReasons(nvmlDevice_t dev, unsigned long long *reasons) {
+    return nvmlDeviceGetSupportedClocksThrottleReasons(dev, reasons);
+}
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetFanSpeed_v2(nvmlDevice_t dev, unsigned int fan, unsigned int *speed) {
     int idx = dev_from_handle(dev);
     if (idx < 0 || !speed) return NVML_ERROR_INVALID_ARGUMENT;

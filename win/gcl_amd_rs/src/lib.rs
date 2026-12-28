@@ -12,7 +12,12 @@
 pub mod ffi;
 pub mod hip_hsa;
 pub mod hsaco;
+pub mod prof;
 pub mod virtual_amd;
+
+pub use prof::{
+    ProfCounters, ProfSnapshot, global_prof, is_prof_enabled_value, prof_enabled, prof_snapshot,
+};
 
 pub use hip_hsa::{
     AmdBackend, AmdDeviceDescriptor, AmdRuntime, GIB, HIP_DEVICE_P2P_ACCESS,

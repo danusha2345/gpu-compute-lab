@@ -673,6 +673,7 @@ impl VirtualAmdBackend {
         let res = self.submit_ops(dst_dev, qtok, &[op]);
         let _ = self.destroy_aql_queue(qtok);
         res?;
+        crate::prof::record_p2p_copy();
         Ok(p2p_flags)
     }
 
@@ -1095,6 +1096,7 @@ impl AmdBackend for VirtualAmdBackend {
                         }
                         self.sdma_copy_segments(*dst, *src, *size, &segments)?;
                         self.stats.sdma_copies += 1;
+                        crate::prof::record_copy();
                         self.stats.sdma_packets += total_chunks;
                         self.stats.bytes_copied += *size;
                     }
@@ -1152,6 +1154,7 @@ impl AmdBackend for VirtualAmdBackend {
                     }
                     self.execute_aql_kernel(device_idx, &aql_pkt)?;
                     self.stats.aql_dispatches += 1;
+                    crate::prof::record_dispatch();
 
                     let mut pm4_rel = [0u32; PM4_RELEASE_MEM_DWORDS];
                     let _ = amd_emit_pm4_release_mem(

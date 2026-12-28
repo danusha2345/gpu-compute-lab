@@ -1,27 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "recipes.h"
 #include "registers.h"
+#include "../../../kernel/gcl_rs.h"
 
 /* GA102 re-entrant call table. The Booter dispatches the frame RET into
  * these gadgets and performs the privileged writes from the value/address
- * slots. Offsets are relative to the signature image, not to BAR0.
- *
- * The write entry point and the six-write frame layout are Petri Krohn's:
- * enter reg_write_indirect() at 0x1110 with the address in r0 and the value in
- * r1, so the 0x1fce parameter shuffle is unnecessary. Skipping the prologue
- * also means r3 must already point at a word equal to r9 for the 0x1149 canary
- * check (0x6140 works: it holds the same canary); otherwise 0x811b stores 0x47
- * to I[0x1000] and spins. The skipped prologue also moves the epilogue frame:
- * 0x1156 pops r3..r0 from [sp..sp+0xc], skips the canary slot at sp+0x10 and
- * returns via sp+0x14, so one write consumes 0x18 bytes and the popped r0/r1
- * carry the next write's parameters.
- *
- * Stack: writes start at 0xff54, one 0x18 frame each. Cleanup starts at
- * 0xff54 + 6*0x18 = 0xffe4: 0x576b (SE/CSB handshake, data pointer derived
- * from sp) leaves r0=3, 0x84c8 turns that into r10=3 while r11's low byte is
- * already 0, then 0xd52 and the 0x81ee exit. The final return word is at
- * 0xfff4; a seventh write would need 0x1000c. The driver batches the family's
- * write table into launches of six and repeats the last entry to fill. */
+ * slots. Offsets are relative to the signature image, not to BAR0. */
 static const struct gu_payload_word ga102_words[] = {
 	{ 0x1100, 0x00000007 },
 	{ 0xf93c, 0x00006140 },	/* 0x686 pop: r3 canary pointer, write 1 */
@@ -63,25 +47,8 @@ static const struct gu_payload_slot ga102_slots[] = {
 }
 
 static const struct gu_payload ga102_v67 = GU_PAYLOAD_V67("ga102-v67");
-/* No payload has been derived for the GA100 signed Booter yet; it reuses the
- * GA102 V67 body until one is. Replace the descriptor when it lands. */
 static const struct gu_payload ga100_v67 = GU_PAYLOAD_V67("ga100-v67");
 
-/* AD102 port of Petri Krohn's GA102 six-write chain. The two signed Booters
- * are the same code with functions moved, so the GA102 gadgets map one-for-one
- * through the fwmap: the signature epilogue 0x686 -> 0x1e02, the write entry
- * 0x1110 -> 0x257e, the 0x84c8 gadget -> 0x7a02 and the HS exit
- * 0x81ee -> 0x771e. The canary global moves 0x6140 -> 0x5f50, while the DMEM
- * frame layout is unchanged: the signature epilogue still starts at 0xff30,
- * so the six 0x18-byte write frames and their slots use the same offsets.
- *
- * The GA102 cleanup starts with the 0x576b status read at CSB address 0x114;
- * AD102 has no exact counterpart for that function (the fwmap's fuzzy 0x73ec
- * match performs a different table read), so the port keeps the AD102
- * booter's own proven marker exit from the TOTORONG/AD103 chain:
- * 0x7a02 moves the marker 0x67b00001 into r10, 0x31b5 publishes it to
- * I[0x1000], and 0x771e exits. That matches this payload's MARKER completion
- * and leaves the final return at 0xfff0. */
 static const struct gu_payload_slot ad102_v67_slots[] = {
 	{ 0xf944, 0xf948 },
 	{ 0xf95c, 0xf960 },
@@ -122,17 +89,6 @@ static const struct gu_payload ad102_v67 = {
 	.marker = 0x67b00001,
 };
 
-/* TU102 port of the same six-write chain from Petri Krohn. The two signed Booters 
- * are that same code with functions moved, and the fwmap resolves the gadgets exactly
- * (score 1.0): the write entry 0x1110 -> 0x10b9, the status read
- * 0x576b -> 0x6521, the cleanup gadget 0x84c8 -> 0x7f27 and the final pass
- * 0xd52 -> 0xccb. The 0x18-byte frames and the 0x6140 canary are identical,
- * so the six frames sit at the same relative offsets from 0xf940.
- *
- * The frame 6 handoff stays at 0x7ea4, the Turing normal main handoff, rather
- * than the fwmap twin of GA102's 0x81ee (0x7cfc): the latter halts inside the
- * exit path and leaves the Booter's boot-stage marker (0x31) in MAILBOX0,
- * while 0x7ea4 runs the subsystem completion that publishes the clean zero. */
 static const struct gu_payload_slot tu102_slots[] = {
 	{ 0xf940, 0xf944 },
 	{ 0xf958, 0xf95c },
@@ -173,10 +129,6 @@ static const struct gu_payload tu102_v67 = {
 	.completion = GU_PAYLOAD_HALT_RESET_PLM_ZERO,
 };
 
-/* Turing's FEAT aperture is at 0x409650. Opening WPR_CFG_PLM first lets the
- * driver's own WPR2 restore through the PLM gate; the second write opens the
- * FEAT aperture the SS0/SS1 selectors live behind. No WPR2 poke is needed:
- * restore_frts() writes it with the gate open. */
 static const struct gu_reg_write tu102_plm[] = {
 	{ GU_WPR_CFG_PLM_OFFSET,    0xfffff0ff },
 	{ GU_TU102_FEAT_PLM_OFFSET, 0xffffffff },
@@ -186,9 +138,6 @@ static const struct gu_reg_write tu102_selectors[] = {
 	{ GU_TU102_FEAT_SS1_OFFSET, GU_SS1_UNLOCK },
 };
 
-/* Same per-entry image as GA10x. These are the stores, in order. The FBPA
- * store is attempted by the signed chain but hardware leaves the field at its
- * pre-existing value, so it is optional for the readback gate. */
 static const struct gu_reg_write ad102_plm[] = {
 	{ GU_WPR_CFG_PLM_OFFSET,	0xfffff0ff },
 	{ GU_FBPA_PLM_OFFSET,		0xffffffff, 0xffffff0f, true },
@@ -196,16 +145,11 @@ static const struct gu_reg_write ad102_plm[] = {
 	{ GU_FEAT_PLM_OFFSET, 		0xffffffff },
 };
 
-/* Only the masks needed by the GA10x compute recipe. */
 static const struct gu_reg_write ga10x_plm[] = {
 	{ GU_WPR_CFG_PLM_OFFSET, 	0xfffff0ff },
 	{ GU_FEAT_PLM_OFFSET,    	0xffffffff },
 };
 
-/* cmpunlocker 2d10f891, sec2-postbl-plm-ss-cfg.patch, plmTable.
- * Order and WPR_CFG's source-control bits are significant. No geometry,
- * link retraining, ECC or GPC/TPC configuration is performed in Stage 1.
- */
 static const struct gu_reg_write ga100_plm[] = {
 	{ GU_WPR_CFG_PLM_OFFSET,   	0xfffff0ff },
 	{ GU_FBPA_PLM_OFFSET,      	0xffffffff },
@@ -221,9 +165,8 @@ static const struct gu_reg_write ga100_plm[] = {
 	{ GU_PJTAG_SEC_PLM_OFFSET, 	0xffffffff },
 };
 
-/* Host side writes for speed unlocks */
 static const struct gu_reg_write selectors[] = {
-	{ GU_FEAT_SS0_OFFSET, GU_SS0_UNLOCK }, 
+	{ GU_FEAT_SS0_OFFSET, GU_SS0_UNLOCK },
 	{ GU_FEAT_SS1_OFFSET, GU_SS1_UNLOCK },
 };
 
@@ -233,16 +176,15 @@ static const struct gu_booter sec2_ga100 = {
 	.payload = &ga100_v67,
 	.expect = {
 		.image_size = 60160,
-		.num_sigs = 1, 
+		.num_sigs = 1,
 		.sig_bytes = 384,
-		.os_data_off = 34560, 
-		.os_data_size = 25600, 
-		.app_code_size = 34304, 
+		.os_data_off = 34560,
+		.os_data_size = 25600,
+		.app_code_size = 34304,
 		.patch_loc = 35072,
 		.ucode_id = 3,
 	},
 };
-/* The GA10x SEC2 Booter. Its signature patch location is 0x8a10. */
 static const struct gu_booter sec2_ga102 = {
 	.file = GU_FW_BOOTER_GA102,
 	.launch = GU_SEC2_HS,
@@ -368,77 +310,46 @@ static const struct gu_family tu102 = {
 	.turing_layout = true,
 };
 
-#define AD102(id) { id, 0x192, &ad10x }
-#define AD103(id) { id, 0x193, &ad10x }
-#define AD104(id) { id, 0x194, &ad10x }
-#define AD106(id) { id, 0x196, &ad10x }
-#define AD107(id) { id, 0x197, &ad10x }
+static const struct gu_family *gu_family_from_rs_id(u32 family_id)
+{
+	switch (family_id) {
+	case GCL_RS_UNLOCK_FAMILY_TU102:
+		return &tu102;
+	case GCL_RS_UNLOCK_FAMILY_GA100:
+		return &ga100;
+	case GCL_RS_UNLOCK_FAMILY_GA10X:
+		return &ga10x;
+	case GCL_RS_UNLOCK_FAMILY_AD10X:
+		return &ad10x;
+	default:
+		return NULL;
+	}
+}
 
-#define TU102(id) { id, 0x162, &tu102 }
-#define TU104(id) { id, 0x164, &tu102 }
-#define TU106(id) { id, 0x166, &tu102 }
-
-#define GA100(id) { id, 0x170, &ga100 }
-#define GA102(id) { id, 0x172, &ga10x }
-#define GA103(id) { id, 0x173, &ga10x }
-#define GA104(id) { id, 0x174, &ga10x }
-#define GA106(id) { id, 0x176, &ga10x }
-
-static const struct gu_card cards[] = {
-	/* TU102: RTX 2080 Ti, Titan RTX */
-	TU102(0x1e03), TU102(0x1e04), TU102(0x1e07), TU102(0x1e2d),
-	TU102(0x1e2e),
-
-	/* TU104: RTX 2080 SUPER, RTX 2070 SUPER, RTX 2080, RTX 2070 */
-	TU104(0x1e81), TU104(0x1e82), TU104(0x1e84), TU104(0x1e87),
-	TU104(0x1e89), TU104(0x1ec2), TU104(0x1ec7),
-
-	/* TU106: RTX 2070, RTX 2060 SUPER, RTX 2060 */
-	TU106(0x1f02), TU106(0x1f03), TU106(0x1f06), TU106(0x1f07),
-	TU106(0x1f08), TU106(0x1f42), TU106(0x1f47),
-
-	/* AD102: RTX 4090, RTX 4090 D, RTX 4070 Ti SUPER */
-	AD102(0x2684), AD102(0x2685), AD102(0x2689),
-
-	/* AD103: RTX 4080 SUPER, RTX 4080, RTX 4070 Ti SUPER, RTX 4070,
-	 * RTX 4090 Laptop */
-	AD103(0x2702), AD103(0x2704), AD103(0x2705), AD103(0x2709),
-	AD103(0x2757),
-
-	/* AD104: RTX 4070 Ti, RTX 4070 SUPER, RTX 4070 */
-	AD104(0x2782), AD104(0x2783), AD104(0x2786),
-
-	/* AD106: RTX 4060 Ti, RTX 4060 Ti 16GB */
-	AD106(0x2803), AD106(0x2805),
-
-	/* AD107: RTX 4060, RTX 4060 Laptop, RTX 4060 Mobile, RTX 4050 Mobile */
-	AD107(0x2882), AD107(0x28a0), AD107(0x28e0), AD107(0x28e1),
-
-	GA102(0x2200), GA102(0x2203), GA102(0x2204), GA102(0x2205),
-	GA102(0x2206), GA102(0x2207), GA102(0x2208), GA102(0x220a),
-	GA102(0x220d), GA102(0x2216), GA102(0x222b), GA102(0x222f),
-
-	GA103(0x2414),
-
-	GA104(0x2480), GA104(0x2482), GA104(0x2483), GA104(0x2484),
-	GA104(0x2486), GA104(0x2487), GA104(0x2488), GA104(0x2489),
-	GA104(0x248a), GA104(0x248c), GA104(0x248d), GA104(0x248e),
-	GA104(0x249c), GA104(0x249d), GA104(0x249f), GA104(0x24a0),
-	GA104(0x24a4), GA104(0x24ac), GA104(0x24ad), GA104(0x24af),
-	GA104(0x24bf), GA104(0x24c0), GA104(0x24c7), GA104(0x24c8),
-	GA104(0x24c9), GA104(0x24dc), GA104(0x24dd), GA104(0x24df),
-	GA104(0x24e0), 
-		
-	GA106(0x2501), GA106(0x2503), GA106(0x2504), GA106(0x2505),
-	GA106(0x2507), GA106(0x2508), GA106(0x2509), GA106(0x252f),
-	GA106(0x2544),
-};
+/* Slot cache indexed by Rust `card_index` so `gu_card_find()` returns a stable
+ * pointer without duplicating the PCI device ID table in C. */
+static struct gu_card gu_card_slots[GCL_RS_UNLOCK_MAX_CARDS];
 
 const struct gu_card *gu_card_find(u16 device)
 {
-	size_t i;
-	for (i = 0; i < sizeof(cards) / sizeof(cards[0]); i++)
-		if (cards[i].device == device)
-			return &cards[i];
-	return NULL;
+	struct gcl_rs_unlock_card rec;
+	const struct gu_family *fam;
+	struct gu_card *slot;
+
+	if (!gcl_rs_unlock_find_card(device, &rec))
+		return NULL;
+	if (!rec.supported || rec.card_index >= GCL_RS_UNLOCK_MAX_CARDS)
+		return NULL;
+	fam = gu_family_from_rs_id(rec.family_id);
+	if (!fam)
+		return NULL;
+
+	slot = &gu_card_slots[rec.card_index];
+	if (!slot->family) {
+		slot->device = rec.device;
+		slot->chip = rec.chip;
+		wmb();
+		slot->family = fam;
+	}
+	return slot;
 }

@@ -85,15 +85,34 @@ pub fn contains_lower_cutlass(s: &[u8]) -> bool {
     false
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PerKernelGuardResult {
+    pub total_kernels: u32,
+    pub accepted_count: u32,
+    pub rejected_count: u32,
+    pub _pad: u32,
+    pub accept_mask: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KernelMetrics {
+    pub found: bool,
+    pub regs: u32,
+    pub spill_bytes: u64,
+}
+
 /// Rewrite `.entry <ident>` kernel names in PTX source while skipping comments
 /// (`//...`, `/*...*/`) and string literals (`"..."`).
-/// Returns `Some((written_bytes, rewritten_entry_count))` or `None` if `out` is too small.
-pub fn ptx_rewrite_entries(
+/// Rewrites entry #`idx` (0..63) only when `(mask & (1u64 << idx)) != 0`.
+/// Pass `u64::MAX` to rewrite all entries (up to 64).
+pub fn ptx_rewrite_entries_masked(
     src: &[u8],
     mode: PtxRewriteMode,
+    mask: u64,
     out: &mut [u8],
 ) -> Option<(usize, u32)> {
-    if mode == PtxRewriteMode::Off {
+    if mode == PtxRewriteMode::Off || mask == 0 {
         if out.len() < src.len() {
             return None;
         }
@@ -105,6 +124,7 @@ pub fn ptx_rewrite_entries(
     let mut i = 0usize;
     let mut w = 0usize;
     let mut rewritten = 0u32;
+    let mut entry_idx = 0u32;
 
     let push_slice = |out: &mut [u8], w: &mut usize, s: &[u8]| -> bool {
         if *w + s.len() > out.len() {
@@ -116,7 +136,6 @@ pub fn ptx_rewrite_entries(
     };
 
     while i < n {
-        // Line comment // ... \n
         if i + 1 < n && src[i] == b'/' && src[i + 1] == b'/' {
             let start = i;
             i += 2;
@@ -128,7 +147,6 @@ pub fn ptx_rewrite_entries(
             }
             continue;
         }
-        // Block comment /* ... */
         if i + 1 < n && src[i] == b'/' && src[i + 1] == b'*' {
             let start = i;
             i += 2;
@@ -141,7 +159,6 @@ pub fn ptx_rewrite_entries(
             }
             continue;
         }
-        // String literal "..."
         if src[i] == b'"' {
             let start = i;
             i += 1;
@@ -162,12 +179,10 @@ pub fn ptx_rewrite_entries(
             continue;
         }
 
-        // Check for `.entry` directive token
         if src[i] == b'.' && i + 6 < n && &src[i..i + 6] == b".entry" {
             let prev_ok = i == 0 || !is_ident_cont(src[i - 1]);
             let next_ok = is_ws(src[i + 6]);
             if prev_ok && next_ok {
-                // Emit `.entry` + following whitespace
                 let kw_start = i;
                 i += 6;
                 while i < n && is_ws(src[i]) {
@@ -176,7 +191,6 @@ pub fn ptx_rewrite_entries(
                 if !push_slice(out, &mut w, &src[kw_start..i]) {
                     return None;
                 }
-                // Parse entry identifier
                 if i < n && is_ident_start(src[i]) {
                     let id_start = i;
                     i += 1;
@@ -184,6 +198,14 @@ pub fn ptx_rewrite_entries(
                         i += 1;
                     }
                     let ident = &src[id_start..i];
+                    let do_this = entry_idx < 64 && ((mask >> entry_idx) & 1) != 0;
+                    entry_idx = entry_idx.saturating_add(1);
+                    if !do_this {
+                        if !push_slice(out, &mut w, ident) {
+                            return None;
+                        }
+                        continue;
+                    }
                     match mode {
                         PtxRewriteMode::PrefixCutlass => {
                             if !contains_lower_cutlass(ident) {
@@ -235,6 +257,15 @@ pub fn ptx_rewrite_entries(
     }
 
     Some((w, rewritten))
+}
+
+/// Rewrite all `.entry <ident>` kernel names in PTX source.
+pub fn ptx_rewrite_entries(
+    src: &[u8],
+    mode: PtxRewriteMode,
+    out: &mut [u8],
+) -> Option<(usize, u32)> {
+    ptx_rewrite_entries_masked(src, mode, u64::MAX, out)
 }
 
 /// Compute the alternate symbol name corresponding to `mode` for transparent
@@ -405,6 +436,153 @@ pub const fn should_prefer_candidate(base: CubinPtxMetrics, cand: CubinPtxMetric
     cand.max_regs <= base.max_regs && cand.sum_regs <= base.sum_regs
 }
 
+/// Look up a single kernel's register count and total spill/frame bytes in an ELF64 cubin.
+pub fn cubin_kernel_metrics(cubin: &[u8], kernel_name: &[u8]) -> Option<KernelMetrics> {
+    if cubin.len() < 64 || &cubin[0..4] != b"\x7fELF" || cubin[4] != 2 || cubin[5] != 1 {
+        return None;
+    }
+    let e_shoff = rd_u64_le(cubin, 40)? as usize;
+    let e_shentsize = rd_u16_le(cubin, 58)? as usize;
+    let e_shnum = rd_u16_le(cubin, 60)? as usize;
+    let e_shstrndx = rd_u16_le(cubin, 62)? as usize;
+    if e_shentsize < 64 || e_shnum == 0 || e_shstrndx >= e_shnum {
+        return None;
+    }
+    let sh_end = e_shoff.checked_add(e_shentsize.checked_mul(e_shnum)?)?;
+    if sh_end > cubin.len() {
+        return None;
+    }
+    let str_sh = e_shoff + e_shstrndx * e_shentsize;
+    let str_off = rd_u64_le(cubin, str_sh + 24)? as usize;
+    let str_sz = rd_u64_le(cubin, str_sh + 32)? as usize;
+    let shstr = cubin.get(str_off..str_off.checked_add(str_sz)?)?;
+
+    let mut km = KernelMetrics::default();
+    for idx in 0..e_shnum {
+        let sh = e_shoff + idx * e_shentsize;
+        let sh_name = rd_u32_le(cubin, sh)? as usize;
+        let sh_off = rd_u64_le(cubin, sh + 24)? as usize;
+        let sh_size = rd_u64_le(cubin, sh + 32)? as usize;
+        let sh_info = rd_u32_le(cubin, sh + 44)?;
+        let Some(name) = cstr_at(shstr, sh_name) else {
+            continue;
+        };
+        if let Some(rest) = name.strip_prefix(b".text.") {
+            if rest == kernel_name {
+                km.found = true;
+                km.regs = sh_info >> 24;
+            }
+        } else if let Some(rest) = name.strip_prefix(b".nv.local.") {
+            if rest == kernel_name {
+                km.spill_bytes = km.spill_bytes.saturating_add(sh_size as u64);
+            }
+        } else if let Some(rest) = name.strip_prefix(b".nv.info.") {
+            if rest == kernel_name {
+                if let Some(sec) = cubin.get(sh_off..sh_off.saturating_add(sh_size)) {
+                    let mut p = 0usize;
+                    while p + 4 <= sec.len() {
+                        let fmt = sec[p];
+                        let attr = sec[p + 1];
+                        let val = rd_u16_le(sec, p + 2).unwrap_or(0) as usize;
+                        p += 4;
+                        if fmt == 0x04 {
+                            if attr == 0x11 && val >= 8 && p + 8 <= sec.len() {
+                                let fsz = rd_u32_le(sec, p + 4).unwrap_or(0) as u64;
+                                km.spill_bytes = km.spill_bytes.saturating_add(fsz);
+                            }
+                            p = p.saturating_add((val + 3) & !3);
+                        } else if fmt == 0x01 || fmt == 0x02 || fmt == 0x03 {
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(km)
+}
+
+/// Per-kernel guard: walks `.entry <name>` symbols in `ptx_src` (up to 64),
+/// compares each kernel's regs & spill bytes between `base_cubin` and `cand_cubin`,
+/// and sets bit `idx` in `accept_mask` iff the rewritten candidate does not inflate
+/// spill or registers for that specific kernel.
+pub fn per_kernel_guard_select(
+    ptx_src: &[u8],
+    base_cubin: &[u8],
+    cand_cubin: &[u8],
+    mode: PtxRewriteMode,
+) -> Option<PerKernelGuardResult> {
+    if mode == PtxRewriteMode::Off {
+        return Some(PerKernelGuardResult::default());
+    }
+    let n = ptx_src.len();
+    let mut i = 0usize;
+    let mut res = PerKernelGuardResult::default();
+    let mut alt_buf = [0u8; 512];
+
+    while i < n {
+        if i + 1 < n && ptx_src[i] == b'/' && ptx_src[i + 1] == b'/' {
+            i += 2;
+            while i < n && ptx_src[i] != b'\n' { i += 1; }
+            continue;
+        }
+        if i + 1 < n && ptx_src[i] == b'/' && ptx_src[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < n && !(ptx_src[i] == b'*' && ptx_src[i + 1] == b'/') { i += 1; }
+            i = if i + 1 < n { i + 2 } else { n };
+            continue;
+        }
+        if ptx_src[i] == b'"' {
+            i += 1;
+            while i < n {
+                if ptx_src[i] == b'\\' && i + 1 < n { i += 2; continue; }
+                let c = ptx_src[i];
+                i += 1;
+                if c == b'"' { break; }
+            }
+            continue;
+        }
+        if ptx_src[i] == b'.' && i + 6 < n && &ptx_src[i..i + 6] == b".entry" {
+            let prev_ok = i == 0 || !is_ident_cont(ptx_src[i - 1]);
+            let next_ok = is_ws(ptx_src[i + 6]);
+            if prev_ok && next_ok {
+                i += 6;
+                while i < n && is_ws(ptx_src[i]) { i += 1; }
+                if i < n && is_ident_start(ptx_src[i]) {
+                    let id_start = i;
+                    i += 1;
+                    while i < n && is_ident_cont(ptx_src[i]) { i += 1; }
+                    let ident = &ptx_src[id_start..i];
+                    let idx = res.total_kernels;
+                    res.total_kernels = res.total_kernels.saturating_add(1);
+                    if idx < 64 {
+                        if let Some(alen) = symbol_alt_name(ident, mode, &mut alt_buf) {
+                            let bk = cubin_kernel_metrics(base_cubin, ident)?;
+                            let ck = cubin_kernel_metrics(cand_cubin, &alt_buf[..alen])?;
+                            let prefer = bk.found && ck.found && (
+                                ck.spill_bytes < bk.spill_bytes ||
+                                (ck.spill_bytes == bk.spill_bytes && ck.regs <= bk.regs)
+                            );
+                            if prefer {
+                                res.accept_mask |= 1u64 << idx;
+                                res.accepted_count = res.accepted_count.saturating_add(1);
+                            } else {
+                                res.rejected_count = res.rejected_count.saturating_add(1);
+                            }
+                        } else {
+                            res.rejected_count = res.rejected_count.saturating_add(1);
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    Some(res)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -521,5 +699,19 @@ mod tests {
         assert_eq!(m.sum_regs, 42);
         assert_eq!(m.max_frame_bytes, 256);
         assert_eq!(m.sum_frame_bytes, 256);
+    }
+
+    #[test]
+    fn masked_rewrite_selects_only_winning_kernels() {
+        let ptx = b".entry q8_gemv() { ret; }\n.entry tiled_sgemm() { ret; }\n.entry sha256_miner() { ret; }\n";
+        let mut out = [0u8; 256];
+        // Mask 0b101 => rewrite idx 0 (q8_gemv) and idx 2 (sha256_miner), keep idx 1 (tiled_sgemm)
+        let (len, cnt) = ptx_rewrite_entries_masked(ptx, PtxRewriteMode::PrefixCutlass, 0b101, &mut out).unwrap();
+        let s = core::str::from_utf8(&out[..len]).unwrap();
+        assert_eq!(cnt, 2);
+        assert!(s.contains(".entry cutlass_q8_gemv()"));
+        assert!(s.contains(".entry tiled_sgemm()"));
+        assert!(!s.contains("cutlass_tiled_sgemm"));
+        assert!(s.contains(".entry cutlass_sha256_miner()"));
     }
 }

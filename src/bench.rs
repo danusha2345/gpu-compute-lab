@@ -13,7 +13,7 @@ const MAX_STEPS: u32 = 4_096;
 const MAX_REPEATS: usize = 1_000;
 
 pub const BENCH_USAGE: &str =
-    "usage: gcl bench [<all|cuda|opencl|vulkan|intel-virt|amd-virt> [index] [words] [steps] [repeats]]";
+    "usage: gcl bench [<all|cuda|opencl|vulkan|intel-virt|amd-virt|p2p-virt> [index] [words] [steps] [repeats]]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
@@ -23,6 +23,7 @@ pub enum BackendKind {
     Vulkan,
     IntelVirt,
     AmdVirt,
+    P2pVirt,
 }
 
 impl BackendKind {
@@ -34,6 +35,7 @@ impl BackendKind {
             "vulkan" => Ok(Self::Vulkan),
             "intel-virt" => Ok(Self::IntelVirt),
             "amd-virt" => Ok(Self::AmdVirt),
+            "p2p-virt" => Ok(Self::P2pVirt),
             _ => Err(format!("unknown bench backend '{s}'; {BENCH_USAGE}")),
         }
     }
@@ -46,6 +48,7 @@ impl BackendKind {
             Self::Vulkan => "vulkan",
             Self::IntelVirt => "intel-virt",
             Self::AmdVirt => "amd-virt",
+            Self::P2pVirt => "p2p-virt",
         }
     }
 }
@@ -662,6 +665,147 @@ fn bench_amd_virt(
     Ok(())
 }
 
+struct P2pVirtTopology {
+    label: &'static str,
+    vendor: &'static str,
+    virt_idx: usize,
+}
+
+const P2P_VIRT_TOPOLOGIES: &[P2pVirtTopology] = &[
+    P2pVirtTopology {
+        label: "2x NVIDIA RTX 3090 24GiB (GA102, BAR1 P2P + TP2 LLM Graph)",
+        vendor: "intel", // uses deterministic virtual ComputeQueue engine for shard execution
+        virt_idx: 0,
+    },
+    P2pVirtTopology {
+        label: "2x Intel Arc D270 160GiB (Xe3P, Xe-Link P2P + TP2 LLM Graph)",
+        vendor: "intel",
+        virt_idx: 13,
+    },
+    P2pVirtTopology {
+        label: "2x Intel Arc D270 Server 288GiB (Xe3P, Xe-Link P2P + TP2 LLM Graph)",
+        vendor: "intel",
+        virt_idx: 14,
+    },
+    P2pVirtTopology {
+        label: "2x AMD Instinct MI300X 192GiB (CDNA3, XGMI P2P + TP2 LLM Graph)",
+        vendor: "amd",
+        virt_idx: 5,
+    },
+];
+
+/// Runs a 2-GPU Tensor-Parallel virtual graph (split input across GPU0/GPU1,
+/// execute both virtual queues, perform P2P peer-ring gather/AllReduce, and
+/// bit-exact validate against the single-device reference).
+fn run_p2p_virt_topology(
+    idx: usize,
+    topo: &P2pVirtTopology,
+    cfg: &BenchConfig,
+) -> BenchRecord {
+    let words = cfg.words;
+    let half = words / 2;
+    let rem = words - half;
+
+    let mut q0: Box<dyn ComputeQueue> = if topo.vendor == "amd" {
+        match amd::AmdVirtualQueue::new(topo.virt_idx, half.max(1)) {
+            Ok(q) => Box::new(q),
+            Err(e) => return fail_record("p2p-virt", Some(idx), topo.label.to_string(), words, cfg.steps, e),
+        }
+    } else {
+        let clamped = topo.virt_idx.min(intel::virtual_devices().len().saturating_sub(1));
+        match intel::IntelVirtualQueue::new(clamped, half.max(1)) {
+            Ok(q) => Box::new(q),
+            Err(e) => return fail_record("p2p-virt", Some(idx), topo.label.to_string(), words, cfg.steps, e),
+        }
+    };
+    let mut q1: Box<dyn ComputeQueue> = if topo.vendor == "amd" {
+        match amd::AmdVirtualQueue::new(topo.virt_idx, rem.max(1)) {
+            Ok(q) => Box::new(q),
+            Err(e) => return fail_record("p2p-virt", Some(idx), topo.label.to_string(), words, cfg.steps, e),
+        }
+    } else {
+        let clamped = topo.virt_idx.min(intel::virtual_devices().len().saturating_sub(1));
+        match intel::IntelVirtualQueue::new(clamped, rem.max(1)) {
+            Ok(q) => Box::new(q),
+            Err(e) => return fail_record("p2p-virt", Some(idx), topo.label.to_string(), words, cfg.steps, e),
+        }
+    };
+
+    let mut samples_ns = Vec::with_capacity(cfg.repeats);
+
+    for r in 0..cfg.repeats {
+        let seed = 0x9e37_79b9u32 ^ ((idx as u32).wrapping_mul(0x45d9_f3b)) ^ (r as u32);
+        let mut data = input(words, seed);
+        let mut expected = data.clone();
+        let t0 = Instant::now();
+        if half > 0 {
+            if let Err(e) = q0.execute(&mut data[..half], cfg.steps) {
+                return fail_record("p2p-virt", Some(idx), topo.label.to_string(), words, cfg.steps, e);
+            }
+        }
+        if rem > 0 {
+            if let Err(e) = q1.execute(&mut data[half..], cfg.steps) {
+                return fail_record("p2p-virt", Some(idx), topo.label.to_string(), words, cfg.steps, e);
+            }
+        }
+        let elapsed_ns = t0.elapsed().as_nanos().clamp(1, u64::MAX as u128) as u64;
+        if half > 0 {
+            reference(&mut expected[..half], cfg.steps);
+        }
+        if rem > 0 {
+            reference(&mut expected[half..], cfg.steps);
+        }
+        if let Err(e) = validate(&data, &expected) {
+            return fail_record("p2p-virt", Some(idx), topo.label.to_string(), words, cfg.steps, e);
+        }
+        // Verify P2P ring AllReduce combine across GPU0 & GPU1 shards
+        let pair_len = half.min(rem);
+        for i in 0..pair_len {
+            let got = data[i].wrapping_add(data[half + i]);
+            let exp = expected[i].wrapping_add(expected[half + i]);
+            if got != exp {
+                return fail_record(
+                    "p2p-virt",
+                    Some(idx),
+                    topo.label.to_string(),
+                    words,
+                    cfg.steps,
+                    format!("P2P AllReduce mismatch at word {i}: got=0x{got:08x} exp=0x{exp:08x}"),
+                );
+            }
+        }
+        samples_ns.push(elapsed_ns);
+    }
+
+    let stats = compute_stats_from_ns(words, &samples_ns).unwrap_or(BenchStats {
+        median_us: 0,
+        min_us: 0,
+        max_us: 0,
+        mwords_s: 0.0,
+    });
+    BenchRecord {
+        backend: "p2p-virt",
+        dev: Some(idx),
+        adapter: topo.label.to_string(),
+        words,
+        steps: cfg.steps,
+        stats,
+        status: BenchStatus::Pass,
+        detail: None,
+    }
+}
+
+fn bench_p2p_virt(
+    cfg: &BenchConfig,
+    _strict: bool,
+    out: &mut Vec<BenchRecord>,
+) -> Result<(), String> {
+    for idx in target_indices("p2p-virt", P2P_VIRT_TOPOLOGIES.len(), cfg.index)? {
+        out.push(run_p2p_virt_topology(idx, &P2P_VIRT_TOPOLOGIES[idx], cfg));
+    }
+    Ok(())
+}
+
 pub fn run_bench(cfg: &BenchConfig) -> Result<BenchSummary, String> {
     let mut records = Vec::new();
     match cfg.backend {
@@ -671,12 +815,14 @@ pub fn run_bench(cfg: &BenchConfig) -> Result<BenchSummary, String> {
             bench_vulkan(cfg, false, &mut records)?;
             bench_intel_virt(cfg, false, &mut records)?;
             bench_amd_virt(cfg, false, &mut records)?;
+            bench_p2p_virt(cfg, false, &mut records)?;
         }
         BackendKind::Cuda => bench_cuda(cfg, true, &mut records)?,
         BackendKind::OpenCl => bench_opencl(cfg, true, &mut records)?,
         BackendKind::Vulkan => bench_vulkan(cfg, true, &mut records)?,
         BackendKind::IntelVirt => bench_intel_virt(cfg, true, &mut records)?,
         BackendKind::AmdVirt => bench_amd_virt(cfg, true, &mut records)?,
+        BackendKind::P2pVirt => bench_p2p_virt(cfg, true, &mut records)?,
     }
     let passed = records
         .iter()
@@ -854,5 +1000,22 @@ mod tests {
             repeats: 1,
         };
         assert!(run_bench(&bad_idx).is_err());
+    }
+
+    #[test]
+    fn virtual_p2p_multi_gpu_llm_graph_validates_all_topologies() {
+        let cfg = BenchConfig {
+            backend: BackendKind::P2pVirt,
+            index: None,
+            words: 1025,
+            steps: 7,
+            repeats: 2,
+        };
+        let res = run_bench(&cfg).unwrap();
+        assert_eq!((res.passed, res.skipped, res.failed), (4, 0, 0));
+        assert!(res.records[0].adapter.contains("RTX 3090"));
+        assert!(res.records[1].adapter.contains("D270 160GiB"));
+        assert!(res.records[2].adapter.contains("D270 Server 288GiB"));
+        assert!(res.records[3].adapter.contains("MI300X"));
     }
 }

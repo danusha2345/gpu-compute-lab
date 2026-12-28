@@ -1,5 +1,5 @@
 /*
- * gcl_nvcuda.c Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р Р†РІР‚С›РЎС›Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р’В Р Р†Р вЂљР’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р РЋРІвЂћСћР В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р Р†РІР‚С›РЎС›Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р В РІР‚В Р В Р’В Р Р†Р вЂљРЎв„ўР В Р Р‹Р Р†РІР‚С›РЎС›Р В Р’В Р вЂ™Р’В Р В Р’В Р В РІР‚в„–Р В Р’В Р В РІР‚В Р В Р вЂ Р В РІР‚С™Р РЋРІР‚С”Р В Р Р‹Р РЋРІР‚С”Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р В РІР‚В Р В Р’В Р Р†Р вЂљРЎв„ўР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р’В Р Р†Р вЂљР’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р РЋРІвЂћСћР В Р’В Р В Р вЂ№Р В Р вЂ Р Р†Р вЂљРЎвЂєР РЋРЎвЂєР В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р’В Р Р†Р вЂљРІвЂћвЂ“Р В Р’В Р вЂ™Р’В Р В Р’В Р В РІР‚в„–Р В Р’В Р В Р вЂ№Р В Р вЂ Р Р†Р вЂљРЎвЂєР РЋРЎвЂє Drop-in Windows CUDA Driver API (nvcuda.dll) backed directly by GCL6 KMDF (gcl_kmdf.sys).
+ * gcl_nvcuda.c Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р Р†РІР‚С›РЎС›Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р В РІР‚В Р В Р’В Р Р†Р вЂљРЎв„ўР В Р вЂ Р Р†Р вЂљРЎвЂєР РЋРЎвЂєР В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р Р†РІР‚С›РЎС›Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р Р†РІР‚С›РЎС›Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р В РІР‚В Р В Р’В Р Р†Р вЂљРЎв„ўР В Р Р‹Р Р†РІР‚С›РЎС›Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р Р†РІР‚С›РЎС›Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р Р†РІР‚С›РЎС›Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р В РІР‚В Р В Р’В Р Р†Р вЂљРЎв„ўР В Р вЂ Р Р†Р вЂљРЎвЂєР РЋРЎвЂєР В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р Р†РІР‚С›РЎС›Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р В РІР‚В Р В Р’В Р Р†Р вЂљРЎв„ўР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р’В Р Р†Р вЂљР’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р РЋРІвЂћСћР В Р’В Р В Р вЂ№Р В Р вЂ Р Р†Р вЂљРЎвЂєР РЋРЎвЂєР В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р’В Р Р†Р вЂљРІвЂћвЂ“Р В Р’В Р вЂ™Р’В Р В Р’В Р Р†Р вЂљР’В Р В Р’В Р В РІР‚В Р В Р’В Р Р†Р вЂљРЎв„ўР В Р Р‹Р Р†Р вЂљРЎвЂќР В Р’В Р В Р вЂ№Р В Р Р‹Р Р†Р вЂљРЎвЂќР В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р Р†РІР‚С›РЎС›Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р’В Р Р†Р вЂљР’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р РЋРІвЂћСћР В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р Р†РІР‚С›РЎС›Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р В РІР‚В Р В Р’В Р Р†Р вЂљРЎв„ўР В Р Р‹Р Р†РІР‚С›РЎС›Р В Р’В Р вЂ™Р’В Р В Р’В Р В РІР‚в„–Р В Р’В Р В РІР‚В Р В Р вЂ Р В РІР‚С™Р РЋРІР‚С”Р В Р Р‹Р РЋРІР‚С”Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р Р†РІР‚С›РІР‚вЂњР В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р’В Р Р†Р вЂљРІвЂћвЂ“Р В Р’В Р вЂ™Р’В Р В Р’В Р В РІР‚в„–Р В Р’В Р В РІР‚В Р В Р вЂ Р В РІР‚С™Р РЋРІР‚С”Р В Р Р‹Р РЋРІР‚С” Drop-in Windows CUDA Driver API (nvcuda.dll) backed directly by GCL6 KMDF (gcl_kmdf.sys).
  * Enables unmodified CUDA Driver API & statically-linked cudart applications to run on bare-metal GCL6
  * without recompilation.
  */
@@ -5387,6 +5387,22 @@ extern int gcl_cuda_rs_cubin_ptx_metrics(
     const uint8_t *cubin, size_t cubin_len, gcl_rs_cubin_ptx_metrics *out);
 extern int gcl_cuda_rs_ptx_prefer_candidate(
     const gcl_rs_cubin_ptx_metrics *base, const gcl_rs_cubin_ptx_metrics *cand);
+typedef struct {
+    uint32_t total_kernels;
+    uint32_t accepted_count;
+    uint32_t rejected_count;
+    uint32_t _pad;
+    uint64_t accept_mask;
+} gcl_rs_per_kernel_guard;
+
+extern int gcl_cuda_rs_ptx_rewrite_entries_masked(
+    const uint8_t *src, size_t src_len, uint32_t mode, uint64_t mask,
+    uint8_t *out, size_t out_cap, size_t *out_len, uint32_t *out_rewritten);
+extern int gcl_cuda_rs_ptx_per_kernel_mask(
+    const uint8_t *ptx_src, size_t ptx_len,
+    const uint8_t *base_cubin, size_t base_len,
+    const uint8_t *cand_cubin, size_t cand_len,
+    uint32_t mode, gcl_rs_per_kernel_guard *out);
 extern int gcl_cuda_rs_ptx_alt_symbol(
     const uint8_t *name, size_t name_len, uint32_t mode,
     uint8_t *out, size_t out_cap, size_t *out_len);
@@ -5503,17 +5519,41 @@ static uint8_t *gcl_jit_ptx_to_cubin(const char *ptx, size_t ptx_len, size_t *ou
                     uint8_t *cand = gcl_run_ptxas_once(ptxas, sm, (const char *)rew, rlen, &cand_len);
                     gcl_rs_cubin_ptx_metrics cm;
                     if (cand && cand_len > 0 && gcl_cuda_rs_cubin_ptx_metrics(cand, cand_len, &cm) == 0) {
-                        int prefer = gcl_cuda_rs_ptx_prefer_candidate(&bm, &cm);
-                        NLOG("[nvcuda] ptx-jit guard mode=%u base(regs=%u/%u spill=%u) cand(regs=%u/%u spill=%u) -> %s\n",
-                             try_mode, bm.max_regs, bm.sum_regs, bm.sum_lmem_bytes + bm.sum_frame_bytes,
-                             cm.max_regs, cm.sum_regs, cm.sum_lmem_bytes + cm.sum_frame_bytes,
-                             prefer ? "CANDIDATE" : "BASE");
-                        if (prefer) {
-                            free(cubin);
-                            cubin = cand;
-                            clen = cand_len;
+                        gcl_rs_per_kernel_guard pk;
+                        memset(&pk, 0, sizeof(pk));
+                        if (gcl_cuda_rs_ptx_per_kernel_mask((const uint8_t *)ptx, ptx_len, cubin, clen, cand, cand_len, try_mode, &pk) == 0 && pk.total_kernels > 1 && pk.accepted_count > 0 && pk.rejected_count > 0) {
+                            /* Mixed multi-kernel module: selectively rewrite ONLY winning kernels! */
+                            size_t mlen = 0; uint32_t mcnt = 0;
+                            if (gcl_cuda_rs_ptx_rewrite_entries_masked((const uint8_t *)ptx, ptx_len, try_mode, pk.accept_mask, rew, cap, &mlen, &mcnt) == 0 && mcnt > 0) {
+                                size_t mix_len = 0;
+                                uint8_t *mix = gcl_run_ptxas_once(ptxas, sm, (const char *)rew, mlen, &mix_len);
+                                if (mix && mix_len > 0) {
+                                    NLOG("[nvcuda] ptx-jit per-kernel guard mode=%u total=%u accepted=%u rejected=%u mask=0x%llx -> MIXED\n",
+                                         try_mode, pk.total_kernels, pk.accepted_count, pk.rejected_count, (unsigned long long)pk.accept_mask);
+                                    free(cubin); free(cand);
+                                    cubin = mix; clen = mix_len;
+                                } else {
+                                    free(mix); free(cand);
+                                }
+                            } else {
+                                free(cand);
+                            }
                         } else {
-                            free(cand);
+                            int prefer = (pk.total_kernels > 0)
+                                ? (pk.accepted_count > 0 && pk.rejected_count == 0)
+                                : gcl_cuda_rs_ptx_prefer_candidate(&bm, &cm);
+                            NLOG("[nvcuda] ptx-jit guard mode=%u total=%u accepted=%u rejected=%u base(regs=%u/%u spill=%u) cand(regs=%u/%u spill=%u) -> %s\n",
+                                 try_mode, pk.total_kernels, pk.accepted_count, pk.rejected_count,
+                                 bm.max_regs, bm.sum_regs, bm.sum_lmem_bytes + bm.sum_frame_bytes,
+                                 cm.max_regs, cm.sum_regs, cm.sum_lmem_bytes + cm.sum_frame_bytes,
+                                 prefer ? "CANDIDATE" : "BASE");
+                            if (prefer) {
+                                free(cubin);
+                                cubin = cand;
+                                clen = cand_len;
+                            } else {
+                                free(cand);
+                            }
                         }
                     } else {
                         free(cand);

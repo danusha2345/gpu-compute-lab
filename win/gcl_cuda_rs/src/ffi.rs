@@ -3280,6 +3280,63 @@ pub extern "C" fn gcl_cuda_rs_ptx_alt_symbol(
         None => 2,
     }
 }
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ptx_rewrite_entries_masked(
+    src: *const u8,
+    src_len: usize,
+    mode: u32,
+    mask: u64,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+    out_rewritten: *mut u32,
+) -> i32 {
+    if src.is_null() || out.is_null() || out_len.is_null() {
+        return 1;
+    }
+    let src_s = unsafe { core::slice::from_raw_parts(src, src_len) };
+    let out_s = unsafe { core::slice::from_raw_parts_mut(out, out_cap) };
+    let m = crate::ptx_jit_opt::PtxRewriteMode::from_u32(mode);
+    match crate::ptx_jit_opt::ptx_rewrite_entries_masked(src_s, m, mask, out_s) {
+        Some((w, cnt)) => {
+            unsafe {
+                *out_len = w;
+                if !out_rewritten.is_null() {
+                    *out_rewritten = cnt;
+                }
+            }
+            0
+        }
+        None => 2,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ptx_per_kernel_mask(
+    ptx_src: *const u8,
+    ptx_len: usize,
+    base_cubin: *const u8,
+    base_len: usize,
+    cand_cubin: *const u8,
+    cand_len: usize,
+    mode: u32,
+    out: *mut crate::ptx_jit_opt::PerKernelGuardResult,
+) -> i32 {
+    if ptx_src.is_null() || base_cubin.is_null() || cand_cubin.is_null() || out.is_null() {
+        return 1;
+    }
+    let ps = unsafe { core::slice::from_raw_parts(ptx_src, ptx_len) };
+    let bc = unsafe { core::slice::from_raw_parts(base_cubin, base_len) };
+    let cc = unsafe { core::slice::from_raw_parts(cand_cubin, cand_len) };
+    let m = crate::ptx_jit_opt::PtxRewriteMode::from_u32(mode);
+    match crate::ptx_jit_opt::per_kernel_guard_select(ps, bc, cc, m) {
+        Some(r) => {
+            unsafe { *out = r; }
+            0
+        }
+        None => 2,
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

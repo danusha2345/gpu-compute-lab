@@ -13,6 +13,7 @@ pub mod graph_exec;
 pub mod graph_fuse;
 pub mod lz4;
 pub mod mem_ops;
+pub mod ptx_jit_opt;
 pub mod pushbuf;
 pub mod qmd_v3;
 pub mod tex_desc;

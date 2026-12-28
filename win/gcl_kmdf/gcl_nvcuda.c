@@ -1,5 +1,5 @@
 /*
- * gcl_nvcuda.c Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р В РІР‚В Р В Р’В Р Р†Р вЂљРЎв„ўР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р’В Р Р†Р вЂљР’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р РЋРІвЂћСћР В Р’В Р В Р вЂ№Р В Р вЂ Р Р†Р вЂљРЎвЂєР РЋРЎвЂєР В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р В РІР‚В Р В Р’В Р Р†Р вЂљРЎв„ўР В Р Р‹Р Р†РІР‚С›РЎС›Р В Р’В Р вЂ™Р’В Р В Р’В Р В РІР‚в„–Р В Р’В Р В Р вЂ№Р В Р Р‹Р Р†РІР‚С›РЎС› Drop-in Windows CUDA Driver API (nvcuda.dll) backed directly by GCL6 KMDF (gcl_kmdf.sys).
+ * gcl_nvcuda.c Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р Р†РІР‚С›РЎС›Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р’В Р Р†Р вЂљР’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р РЋРІвЂћСћР В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р Р†РІР‚С›РЎС›Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р В РІР‚В Р В Р’В Р Р†Р вЂљРЎв„ўР В Р Р‹Р Р†РІР‚С›РЎС›Р В Р’В Р вЂ™Р’В Р В Р’В Р В РІР‚в„–Р В Р’В Р В РІР‚В Р В Р вЂ Р В РІР‚С™Р РЋРІР‚С”Р В Р Р‹Р РЋРІР‚С”Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р В РІР‚В Р В Р’В Р Р†Р вЂљРЎв„ўР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р Р†Р вЂљРІвЂћСћР В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р’В Р Р†Р вЂљР’В Р В Р’В Р вЂ™Р’В Р В Р вЂ Р В РІР‚С™Р РЋРІвЂћСћР В Р’В Р В Р вЂ№Р В Р вЂ Р Р†Р вЂљРЎвЂєР РЋРЎвЂєР В Р’В Р вЂ™Р’В Р В РІР‚в„ўР вЂ™Р’В Р В Р’В Р вЂ™Р’В Р В Р’В Р Р†Р вЂљРІвЂћвЂ“Р В Р’В Р вЂ™Р’В Р В Р’В Р В РІР‚в„–Р В Р’В Р В Р вЂ№Р В Р вЂ Р Р†Р вЂљРЎвЂєР РЋРЎвЂє Drop-in Windows CUDA Driver API (nvcuda.dll) backed directly by GCL6 KMDF (gcl_kmdf.sys).
  * Enables unmodified CUDA Driver API & statically-linked cudart applications to run on bare-metal GCL6
  * without recompilation.
  */
@@ -5370,27 +5370,35 @@ static int gcl_get_target_sm(void) {
     return sm;
 }
 
-static uint8_t *gcl_jit_ptx_to_cubin(const char *ptx, size_t ptx_len, size_t *out_len) {
-    if (!ptx || ptx_len == 0 || !out_len) return NULL;
-    int sm = gcl_get_target_sm();
-    uint64_t h = gcl_fnv1a64((const uint8_t *)ptx, ptx_len, (uint64_t)sm);
-    EnterCriticalSection(&g_um_cs);
-    for (int i = 0; i < 64; i++) {
-        if (g_ptx_cache[i].cubin && g_ptx_cache[i].hash == h && g_ptx_cache[i].sm == sm) {
-            uint8_t *cp = (uint8_t *)malloc(g_ptx_cache[i].len);
-            if (cp) {
-                memcpy(cp, g_ptx_cache[i].cubin, g_ptx_cache[i].len);
-                *out_len = g_ptx_cache[i].len;
-            }
-            LeaveCriticalSection(&g_um_cs);
-            return cp;
-        }
-    }
-    LeaveCriticalSection(&g_um_cs);
+typedef struct {
+    uint32_t kernel_count;
+    uint32_t max_regs;
+    uint32_t sum_regs;
+    uint32_t max_lmem_bytes;
+    uint32_t sum_lmem_bytes;
+    uint32_t max_frame_bytes;
+    uint32_t sum_frame_bytes;
+} gcl_rs_cubin_ptx_metrics;
 
-    const char *ptxas = gcl_find_ptxas();
-    if (!ptxas) return NULL;
+extern int gcl_cuda_rs_ptx_rewrite_entries(
+    const uint8_t *src, size_t src_len, uint32_t mode,
+    uint8_t *out, size_t out_cap, size_t *out_len, uint32_t *out_rewritten);
+extern int gcl_cuda_rs_cubin_ptx_metrics(
+    const uint8_t *cubin, size_t cubin_len, gcl_rs_cubin_ptx_metrics *out);
+extern int gcl_cuda_rs_ptx_prefer_candidate(
+    const gcl_rs_cubin_ptx_metrics *base, const gcl_rs_cubin_ptx_metrics *cand);
+extern int gcl_cuda_rs_ptx_alt_symbol(
+    const uint8_t *name, size_t name_len, uint32_t mode,
+    uint8_t *out, size_t out_cap, size_t *out_len);
 
+static int gcl_ptx_cutlass_mode(void) {
+    const char *e = getenv("GCL6_PTX_CUTLASS_OPT");
+    if (!e || !e[0] || strcmp(e, "0") == 0 || _stricmp(e, "off") == 0) return 0;
+    if (strcmp(e, "2") == 0 || _stricmp(e, "guard") == 0 || _stricmp(e, "auto") == 0) return 2;
+    return 1;
+}
+
+static uint8_t *gcl_run_ptxas_once(const char *ptxas, int sm, const char *ptx, size_t ptx_len, size_t *out_len) {
     char tmpdir[MAX_PATH];
     if (!GetTempPathA(MAX_PATH, tmpdir)) strcpy(tmpdir, ".");
     LONG seq = InterlockedIncrement(&g_ptx_seq);
@@ -5435,6 +5443,88 @@ static uint8_t *gcl_jit_ptx_to_cubin(const char *ptx, size_t ptx_len, size_t *ou
     }
     DeleteFileA(in_f);
     DeleteFileA(out_f);
+    if (cubin && clen > 0) *out_len = clen;
+    return cubin;
+}
+
+static uint8_t *gcl_jit_ptx_to_cubin(const char *ptx, size_t ptx_len, size_t *out_len) {
+    if (!ptx || ptx_len == 0 || !out_len) return NULL;
+    int sm = gcl_get_target_sm();
+    int opt_mode = gcl_ptx_cutlass_mode();
+    uint64_t h = gcl_fnv1a64((const uint8_t *)ptx, ptx_len, ((uint64_t)sm) ^ ((uint64_t)opt_mode << 32));
+    EnterCriticalSection(&g_um_cs);
+    for (int i = 0; i < 64; i++) {
+        if (g_ptx_cache[i].cubin && g_ptx_cache[i].hash == h && g_ptx_cache[i].sm == sm) {
+            uint8_t *cp = (uint8_t *)malloc(g_ptx_cache[i].len);
+            if (cp) {
+                memcpy(cp, g_ptx_cache[i].cubin, g_ptx_cache[i].len);
+                *out_len = g_ptx_cache[i].len;
+            }
+            LeaveCriticalSection(&g_um_cs);
+            return cp;
+        }
+    }
+    LeaveCriticalSection(&g_um_cs);
+
+    const char *ptxas = gcl_find_ptxas();
+    if (!ptxas) return NULL;
+
+    uint8_t *cubin = NULL;
+    size_t clen = 0;
+
+    if (opt_mode == 1) {
+        size_t cap = ptx_len + (ptx_len / 4) + 4096;
+        uint8_t *rew = (uint8_t *)malloc(cap);
+        size_t rlen = 0; uint32_t rcnt = 0;
+        if (rew && gcl_cuda_rs_ptx_rewrite_entries((const uint8_t *)ptx, ptx_len, 1, rew, cap, &rlen, &rcnt) == 0 && rcnt > 0) {
+            cubin = gcl_run_ptxas_once(ptxas, sm, (const char *)rew, rlen, &clen);
+            NLOG("[nvcuda] ptx-jit cutlass opt=1 rewritten=%u cubin=%zu\n", rcnt, clen);
+        }
+        free(rew);
+        if (!cubin) cubin = gcl_run_ptxas_once(ptxas, sm, ptx, ptx_len, &clen);
+    } else if (opt_mode == 2) {
+        cubin = gcl_run_ptxas_once(ptxas, sm, ptx, ptx_len, &clen);
+        if (cubin && clen > 0) {
+            gcl_rs_cubin_ptx_metrics bm;
+            if (gcl_cuda_rs_cubin_ptx_metrics(cubin, clen, &bm) == 0) {
+                size_t cap = ptx_len + (ptx_len / 4) + 4096;
+                uint8_t *rew = (uint8_t *)malloc(cap);
+                size_t rlen = 0; uint32_t rcnt = 0;
+                uint32_t try_mode = 1; /* PrefixCutlass first */
+                if (rew && gcl_cuda_rs_ptx_rewrite_entries((const uint8_t *)ptx, ptx_len, try_mode, rew, cap, &rlen, &rcnt) == 0 && rcnt == 0) {
+                    /* Entries already contain lowercase cutlass; try NeutralizeCutlass if spilling */
+                    if (bm.sum_lmem_bytes + bm.sum_frame_bytes > 0) {
+                        try_mode = 2;
+                        gcl_cuda_rs_ptx_rewrite_entries((const uint8_t *)ptx, ptx_len, try_mode, rew, cap, &rlen, &rcnt);
+                    }
+                }
+                if (rew && rcnt > 0) {
+                    size_t cand_len = 0;
+                    uint8_t *cand = gcl_run_ptxas_once(ptxas, sm, (const char *)rew, rlen, &cand_len);
+                    gcl_rs_cubin_ptx_metrics cm;
+                    if (cand && cand_len > 0 && gcl_cuda_rs_cubin_ptx_metrics(cand, cand_len, &cm) == 0) {
+                        int prefer = gcl_cuda_rs_ptx_prefer_candidate(&bm, &cm);
+                        NLOG("[nvcuda] ptx-jit guard mode=%u base(regs=%u/%u spill=%u) cand(regs=%u/%u spill=%u) -> %s\n",
+                             try_mode, bm.max_regs, bm.sum_regs, bm.sum_lmem_bytes + bm.sum_frame_bytes,
+                             cm.max_regs, cm.sum_regs, cm.sum_lmem_bytes + cm.sum_frame_bytes,
+                             prefer ? "CANDIDATE" : "BASE");
+                        if (prefer) {
+                            free(cubin);
+                            cubin = cand;
+                            clen = cand_len;
+                        } else {
+                            free(cand);
+                        }
+                    } else {
+                        free(cand);
+                    }
+                }
+                free(rew);
+            }
+        }
+    } else {
+        cubin = gcl_run_ptxas_once(ptxas, sm, ptx, ptx_len, &clen);
+    }
 
     if (cubin && clen > 0) {
         EnterCriticalSection(&g_um_cs);
@@ -5453,6 +5543,7 @@ static uint8_t *gcl_jit_ptx_to_cubin(const char *ptx, size_t ptx_len, size_t *ou
     }
     return cubin;
 }
+
 DLLEXPORT CUresult cuModuleLoadData(CUmodule *module, const void *image) {
     if (!module || !image) return CUDA_ERROR_INVALID_VALUE;
     NLOG("[nvcuda] cuModuleLoadData(img=%p, magic=0x%08x)\n", image, *(const uint32_t *)image);
@@ -5704,7 +5795,28 @@ static uint64_t gcl_reloc_resolve_global(void *ud, const char *sname) {
     }
     return 0ULL;
 }
+static CUresult gcl_mod_get_function_exact(CUfunction *hfunc, CUmodule hmod, const char *name);
+
 DLLEXPORT CUresult cuModuleGetFunction(CUfunction *hfunc, CUmodule hmod, const char *name) {
+    CUresult r = gcl_mod_get_function_exact(hfunc, hmod, name);
+    if (r == CUDA_ERROR_NOT_FOUND && name && gcl_ptx_cutlass_mode() != 0) {
+        size_t nlen = strlen(name);
+        char alt[1040];
+        size_t alen = 0;
+        if (gcl_cuda_rs_ptx_alt_symbol((const uint8_t *)name, nlen, 1, (uint8_t *)alt, sizeof(alt) - 1, &alen) == 0) {
+            alt[alen] = '\0';
+            r = gcl_mod_get_function_exact(hfunc, hmod, alt);
+        }
+        if (r == CUDA_ERROR_NOT_FOUND &&
+            gcl_cuda_rs_ptx_alt_symbol((const uint8_t *)name, nlen, 2, (uint8_t *)alt, sizeof(alt) - 1, &alen) == 0) {
+            alt[alen] = '\0';
+            r = gcl_mod_get_function_exact(hfunc, hmod, alt);
+        }
+    }
+    return r;
+}
+
+static CUresult gcl_mod_get_function_exact(CUfunction *hfunc, CUmodule hmod, const char *name) {
     NLOG("[nvcuda] cuModuleGetFunction(%s)\n", name ? name : "?");
     if (!hfunc || !hmod || !name || !g_ndevs) return CUDA_ERROR_INVALID_VALUE;
     uint64_t hm = (uint64_t)(uintptr_t)hmod;

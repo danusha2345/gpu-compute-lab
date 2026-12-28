@@ -3195,6 +3195,91 @@ pub extern "C" fn gcl_cuda_rs_vmm_mgr_get_alloc_props(
         Err(e) => e,
     }
 }
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ptx_rewrite_entries(
+    src: *const u8,
+    src_len: usize,
+    mode: u32,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+    out_rewritten: *mut u32,
+) -> i32 {
+    if src.is_null() || out.is_null() || out_len.is_null() {
+        return 1;
+    }
+    let src_s = unsafe { core::slice::from_raw_parts(src, src_len) };
+    let out_s = unsafe { core::slice::from_raw_parts_mut(out, out_cap) };
+    let m = crate::ptx_jit_opt::PtxRewriteMode::from_u32(mode);
+    match crate::ptx_jit_opt::ptx_rewrite_entries(src_s, m, out_s) {
+        Some((w, cnt)) => {
+            unsafe {
+                *out_len = w;
+                if !out_rewritten.is_null() {
+                    *out_rewritten = cnt;
+                }
+            }
+            0
+        }
+        None => 2,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_cubin_ptx_metrics(
+    cubin: *const u8,
+    cubin_len: usize,
+    out: *mut crate::ptx_jit_opt::CubinPtxMetrics,
+) -> i32 {
+    if cubin.is_null() || out.is_null() {
+        return 1;
+    }
+    let s = unsafe { core::slice::from_raw_parts(cubin, cubin_len) };
+    match crate::ptx_jit_opt::cubin_extract_metrics(s) {
+        Some(m) => {
+            unsafe { *out = m; }
+            0
+        }
+        None => 2,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ptx_prefer_candidate(
+    base: *const crate::ptx_jit_opt::CubinPtxMetrics,
+    cand: *const crate::ptx_jit_opt::CubinPtxMetrics,
+) -> i32 {
+    if base.is_null() || cand.is_null() {
+        return 0;
+    }
+    let b = unsafe { *base };
+    let c = unsafe { *cand };
+    if crate::ptx_jit_opt::should_prefer_candidate(b, c) { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ptx_alt_symbol(
+    name: *const u8,
+    name_len: usize,
+    mode: u32,
+    out: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+) -> i32 {
+    if name.is_null() || out.is_null() || out_len.is_null() {
+        return 1;
+    }
+    let ns = unsafe { core::slice::from_raw_parts(name, name_len) };
+    let os = unsafe { core::slice::from_raw_parts_mut(out, out_cap) };
+    let m = crate::ptx_jit_opt::PtxRewriteMode::from_u32(mode);
+    match crate::ptx_jit_opt::symbol_alt_name(ns, m, os) {
+        Some(n) => {
+            unsafe { *out_len = n; }
+            0
+        }
+        None => 2,
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

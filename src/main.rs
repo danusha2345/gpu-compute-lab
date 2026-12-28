@@ -6,7 +6,7 @@ use gpu_compute_lab::{
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "usage: gcl list | gcl intel-virt <list|selftest> | gcl amd-virt <list|selftest> | gcl bench [<all|cuda|opencl|vulkan|intel-virt|amd-virt> [index] [words] [steps] [repeats]] | gcl check <cuda|opencl|intel-virt|amd-virt> <index> | gcl compare <cuda-index> [words steps pairs] | gcl <vmm|compute-vmm|timeline|crossing> <cuda-index>";
+const USAGE: &str = "usage: gcl list | gcl driver <status|plan-bind|plan-restore> | gcl intel-virt <list|selftest> | gcl amd-virt <list|selftest> | gcl bench [<all|cuda|opencl|vulkan|intel-virt|amd-virt> [index] [words] [steps] [repeats]] | gcl check <cuda|opencl|intel-virt|amd-virt> <index> | gcl compare <cuda-index> [words steps pairs] | gcl <vmm|compute-vmm|timeline|crossing> <cuda-index>";
 
 fn list() -> Result<(), String> {
     let mut any = false;
@@ -205,6 +205,7 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         [cmd] if cmd == "list" => list(),
+        [cmd, rest @ ..] if cmd == "driver" => gpu_compute_lab::driver_cli::run_cli(rest),
         [cmd, rest @ ..] if cmd == "bench" => gpu_compute_lab::bench::run_cli(rest),
         [cmd, sub] if cmd == "intel-virt" && sub == "list" => {
             for (i, desc) in gpu_compute_lab::intel::virtual_devices().iter().enumerate() {

@@ -2566,4 +2566,238 @@ kernels:
             Err(ZeResult::ErrorInvalidArgument)
         );
     }
+
+    fn run_virtual_xe_multi_queue_event_sync_on_slot(
+        rt: &mut LevelZeroRuntime<VirtualXeBackend>,
+        drv: crate::level_zero::DriverHandle,
+        dev: crate::level_zero::DeviceHandle,
+        slot_idx: usize,
+        expected_name_needle: &str,
+        expected_va_bits: u8,
+        seed: u32,
+    ) {
+        use crate::level_zero::{ZeEventDesc, ZeEventPoolDesc};
+
+        let props = rt.ze_device_get_properties(dev).unwrap();
+        assert!(
+            props.name_str().contains(expected_name_needle),
+            "slot {slot_idx} expected '{expected_name_needle}', got '{}'",
+            props.name_str()
+        );
+        assert_eq!(rt.backend().device_va_bits(slot_idx), Some(expected_va_bits));
+
+        let ctx = rt.ze_context_create(drv, &ZeContextDesc::default()).unwrap();
+        let n_words = 512u32;
+        let len_bytes = (n_words as u64) * 4;
+        let steps_stage1 = 5u32;
+        let steps_stage2 = 7u32;
+
+        let d_buf = rt
+            .ze_mem_alloc_device(ctx, &ZeDeviceMemAllocDesc::default(), len_bytes, PAGE_4K, dev)
+            .unwrap();
+        let h_buf = rt
+            .ze_mem_alloc_host(ctx, &ZeHostMemAllocDesc::default(), len_bytes, PAGE_4K)
+            .unwrap();
+
+        let input: Vec<u32> = (0..n_words)
+            .map(|i| i.wrapping_mul(0x9E37_79B9) ^ seed)
+            .collect();
+        let mut expected = input.clone();
+        for (idx, x) in expected.iter_mut().enumerate() {
+            for _ in 0..(steps_stage1 + steps_stage2) {
+                *x = x.wrapping_mul(1664525).wrapping_add(1013904223) ^ (idx as u32);
+            }
+        }
+        let mut raw_in = Vec::with_capacity(len_bytes as usize);
+        for &w in &input {
+            raw_in.extend_from_slice(&w.to_le_bytes());
+        }
+        rt.backend_mut().write_va(slot_idx, h_buf, &raw_in).unwrap();
+
+        let zebin = build_gcl_step_zebin();
+        let module = rt
+            .ze_module_create(ctx, dev, ZeModuleFormat::Native, &zebin)
+            .unwrap();
+        let k_stage1 = rt.ze_kernel_create(module, "gcl_step").unwrap();
+        rt.ze_kernel_set_group_size(k_stage1, 64, 1, 1).unwrap();
+        rt.ze_kernel_set_argument_value(k_stage1, 0, &d_buf.to_le_bytes())
+            .unwrap();
+        rt.ze_kernel_set_argument_value(k_stage1, 1, &n_words.to_le_bytes())
+            .unwrap();
+        rt.ze_kernel_set_argument_value(k_stage1, 2, &steps_stage1.to_le_bytes())
+            .unwrap();
+
+        let k_stage2 = rt.ze_kernel_create(module, "gcl_step").unwrap();
+        rt.ze_kernel_set_group_size(k_stage2, 64, 1, 1).unwrap();
+        rt.ze_kernel_set_argument_value(k_stage2, 0, &d_buf.to_le_bytes())
+            .unwrap();
+        rt.ze_kernel_set_argument_value(k_stage2, 1, &n_words.to_le_bytes())
+            .unwrap();
+        rt.ze_kernel_set_argument_value(k_stage2, 2, &steps_stage2.to_le_bytes())
+            .unwrap();
+
+        let ev_pool = rt
+            .ze_event_pool_create(
+                ctx,
+                &ZeEventPoolDesc {
+                    count: 2,
+                    ..ZeEventPoolDesc::default()
+                },
+            )
+            .unwrap();
+        let ev_stage1 = rt
+            .ze_event_create(
+                ev_pool,
+                &ZeEventDesc {
+                    index: 0,
+                    ..ZeEventDesc::default()
+                },
+            )
+            .unwrap();
+        let ev_stage2 = rt
+            .ze_event_create(
+                ev_pool,
+                &ZeEventDesc {
+                    index: 1,
+                    ..ZeEventDesc::default()
+                },
+            )
+            .unwrap();
+
+        assert_eq!(rt.ze_event_query_status(ev_stage1), Ok(ZeResult::NotReady));
+        assert_eq!(rt.ze_event_query_status(ev_stage2), Ok(ZeResult::NotReady));
+        assert_eq!(
+            rt.ze_event_host_synchronize(ev_stage1, u64::MAX),
+            Err(ZeResult::NotReady)
+        );
+
+        let q0 = rt
+            .ze_command_queue_create(ctx, dev, &ZeCommandQueueDesc::default())
+            .unwrap();
+        let q1 = rt
+            .ze_command_queue_create(ctx, dev, &ZeCommandQueueDesc::default())
+            .unwrap();
+        let cl0 = rt
+            .ze_command_list_create(ctx, dev, &ZeCommandListDesc::default())
+            .unwrap();
+        let cl1 = rt
+            .ze_command_list_create(ctx, dev, &ZeCommandListDesc::default())
+            .unwrap();
+
+        let groups = ZeGroupCount {
+            group_count_x: n_words / 64,
+            group_count_y: 1,
+            group_count_z: 1,
+        };
+
+        // Queue 0: H2D copy -> barrier -> ZEBin stage 1 (5 steps) -> signal ev_stage1
+        rt.ze_command_list_append_memory_copy(cl0, d_buf, h_buf, len_bytes, None, &[])
+            .unwrap();
+        rt.ze_command_list_append_barrier(cl0, None, &[]).unwrap();
+        rt.ze_command_list_append_launch_kernel(cl0, k_stage1, groups, Some(ev_stage1), &[])
+            .unwrap();
+        rt.ze_command_list_append_signal_event(cl0, ev_stage1)
+            .unwrap();
+        rt.ze_command_list_close(cl0).unwrap();
+
+        // Queue 1: wait ev_stage1 -> ZEBin stage 2 (7 steps) -> barrier -> D2H copy -> signal ev_stage2
+        rt.ze_command_list_append_wait_on_events(cl1, &[ev_stage1])
+            .unwrap();
+        rt.ze_command_list_append_launch_kernel(cl1, k_stage2, groups, None, &[ev_stage1])
+            .unwrap();
+        rt.ze_command_list_append_barrier(cl1, None, &[]).unwrap();
+        rt.ze_command_list_append_memory_copy(cl1, h_buf, d_buf, len_bytes, Some(ev_stage2), &[])
+            .unwrap();
+        rt.ze_command_list_close(cl1).unwrap();
+
+        let walkers_before = rt.backend().stats().ccs_walkers_executed;
+        let copies_before = rt.backend().stats().bcs_copies_executed;
+
+        let fence0 = rt.ze_fence_create(q0, &ZeFenceDesc::default()).unwrap();
+        let fence1 = rt.ze_fence_create(q1, &ZeFenceDesc::default()).unwrap();
+
+        rt.ze_command_queue_execute_command_lists(q0, &[cl0], Some(fence0))
+            .unwrap();
+        rt.ze_fence_host_synchronize(fence0, u64::MAX).unwrap();
+        rt.ze_command_queue_synchronize(q0, u64::MAX).unwrap();
+
+        assert_eq!(rt.ze_event_query_status(ev_stage1), Ok(ZeResult::Success));
+        rt.ze_event_host_synchronize(ev_stage1, u64::MAX).unwrap();
+        assert_eq!(rt.ze_event_query_status(ev_stage2), Ok(ZeResult::NotReady));
+
+        rt.ze_command_queue_execute_command_lists(q1, &[cl1], Some(fence1))
+            .unwrap();
+        rt.ze_fence_host_synchronize(fence1, u64::MAX).unwrap();
+        rt.ze_command_queue_synchronize(q1, u64::MAX).unwrap();
+
+        assert_eq!(rt.ze_event_query_status(ev_stage2), Ok(ZeResult::Success));
+        rt.ze_event_host_synchronize(ev_stage2, u64::MAX).unwrap();
+
+        let mut raw_out = vec![0u8; len_bytes as usize];
+        rt.backend_mut()
+            .read_va(slot_idx, h_buf, &mut raw_out)
+            .unwrap();
+        let got: Vec<u32> = raw_out
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            got, expected,
+            "Multi-queue event sync + ZEBin dispatch mismatch on {expected_name_needle} (slot {slot_idx})"
+        );
+
+        let st = rt.backend().stats();
+        assert_eq!(st.ccs_walkers_executed - walkers_before, 2);
+        assert_eq!(st.bcs_copies_executed - copies_before, 2);
+        assert_eq!(st.h2g_messages, st.g2h_responses);
+
+        rt.ze_event_host_reset(ev_stage1).unwrap();
+        assert_eq!(rt.ze_event_query_status(ev_stage1), Ok(ZeResult::NotReady));
+
+        rt.ze_fence_destroy(fence1).unwrap();
+        rt.ze_fence_destroy(fence0).unwrap();
+        rt.ze_command_list_destroy(cl1).unwrap();
+        rt.ze_command_list_destroy(cl0).unwrap();
+        rt.ze_command_queue_destroy(q1).unwrap();
+        rt.ze_command_queue_destroy(q0).unwrap();
+        rt.ze_event_destroy(ev_stage2).unwrap();
+        rt.ze_event_destroy(ev_stage1).unwrap();
+        rt.ze_event_pool_destroy(ev_pool).unwrap();
+        rt.ze_kernel_destroy(k_stage2).unwrap();
+        rt.ze_kernel_destroy(k_stage1).unwrap();
+        rt.ze_module_destroy(module).unwrap();
+        rt.ze_mem_free(ctx, h_buf).unwrap();
+        rt.ze_mem_free(ctx, d_buf).unwrap();
+        rt.ze_context_destroy(ctx).unwrap();
+    }
+
+    #[test]
+    fn test_virtual_xe_multi_queue_event_sync_and_kernel_dispatch() {
+        let mut rt = LevelZeroRuntime::new(VirtualXeBackend::default());
+        rt.ze_init(0).unwrap();
+        let drv = rt.ze_driver_get().unwrap()[0];
+        let devs = rt.ze_device_get(drv).unwrap();
+
+        // Intel Xe3P D270 (160 GiB, 57-bit VA) at slot 0
+        run_virtual_xe_multi_queue_event_sync_on_slot(
+            &mut rt,
+            drv,
+            devs[0],
+            0,
+            "D270",
+            XE_VA_BITS_57,
+            0xD270_0001,
+        );
+
+        // Intel Arc B580 (Xe2 Battlemage, 12 GiB, 48-bit VA) at slot 4
+        run_virtual_xe_multi_queue_event_sync_on_slot(
+            &mut rt,
+            drv,
+            devs[4],
+            4,
+            "B580",
+            XE_VA_BITS_48,
+            0xB580_0002,
+        );
+    }
 }

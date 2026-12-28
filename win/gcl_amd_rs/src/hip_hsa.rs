@@ -633,6 +633,44 @@ impl<B: AmdBackend> AmdRuntime<B> {
         self.backend.destroy_aql_queue(st.queue_token)
     }
 
+    pub fn hip_stream_wait_event(
+        &mut self,
+        stream: Option<HipStreamHandle>,
+        event: HipEventHandle,
+        flags: u32,
+    ) -> Result<(), HipResult> {
+        self.ensure_init()?;
+        if flags != 0 {
+            return Err(HipResult::ErrorInvalidValue);
+        }
+        let ev = self
+            .events
+            .get(&event.0)
+            .ok_or(HipResult::ErrorInvalidHandle)?;
+        if ev.recorded && !ev.signaled {
+            return Err(HipResult::ErrorNotReady);
+        }
+        let barrier = RecordedAmdOp::Barrier {
+            dep_signals: [event.0, 0, 0, 0, 0],
+            completion_signal: 0,
+        };
+        match stream {
+            Some(h) => {
+                let st = self
+                    .streams
+                    .get_mut(&h.0)
+                    .ok_or(HipResult::ErrorInvalidHandle)?;
+                st.pending_ops.push(barrier);
+            }
+            None => {
+                let dev = self.active_device;
+                let q = self.default_queues[dev];
+                self.backend.submit_ops(dev, q, &[barrier])?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn hip_event_create(&mut self) -> Result<HipEventHandle, HipResult> {
         self.ensure_init()?;
         let id = self.alloc_handle();

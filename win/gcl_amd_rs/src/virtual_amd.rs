@@ -1586,4 +1586,180 @@ mod tests {
 
         backend.destroy_aql_queue(qtok).unwrap();
     }
+
+    fn run_virtual_amd_multi_stream_event_sync_on_slot(
+        rt: &mut AmdRuntime<VirtualAmdBackend>,
+        dev_idx: usize,
+        expected_name_needle: &str,
+        expected_wave_size: i32,
+        seed: u32,
+    ) {
+        rt.hip_set_device(dev_idx as i32).unwrap();
+        let props = rt.hip_get_device_properties(dev_idx as i32).unwrap();
+        let name_end = props.name.iter().position(|&b| b == 0).unwrap_or(props.name.len());
+        let dev_name = std::str::from_utf8(&props.name[..name_end]).unwrap_or("");
+        assert!(
+            dev_name.contains(expected_name_needle),
+            "slot {dev_idx} expected '{expected_name_needle}', got '{dev_name}'"
+        );
+        assert_eq!(props.warp_size, expected_wave_size);
+
+        let hsaco = HsacoBuilder::new()
+            .add_simple_kernel("gcl_step", 64, 16, 0, vec![0xbf; 32])
+            .build();
+        let module = rt.hip_module_load_data(&hsaco).unwrap();
+        let func = rt.hip_module_get_function(module, "gcl_step").unwrap();
+
+        let n_words = 512u32;
+        let len_bytes = (n_words as u64) * 4;
+        let steps_stage1 = 5u32;
+        let steps_stage2 = 7u32;
+
+        let d_buf = rt.hip_malloc(len_bytes).unwrap();
+        let h_buf = rt.hip_host_malloc(len_bytes).unwrap();
+
+        let input: Vec<u32> = (0..n_words)
+            .map(|i| i.wrapping_mul(0x9E37_79B9) ^ seed)
+            .collect();
+        let mut expected = input.clone();
+        for (idx, x) in expected.iter_mut().enumerate() {
+            for _ in 0..(steps_stage1 + steps_stage2) {
+                *x = x.wrapping_mul(1664525).wrapping_add(1013904223) ^ (idx as u32);
+            }
+        }
+        let mut raw_in = Vec::with_capacity(len_bytes as usize);
+        for &w in &input {
+            raw_in.extend_from_slice(&w.to_le_bytes());
+        }
+        rt.backend_mut().write_va(dev_idx, h_buf, &raw_in).unwrap();
+
+        let stream0 = rt.hip_stream_create().unwrap();
+        let stream1 = rt.hip_stream_create().unwrap();
+        let ev_stage1 = rt.hip_event_create().unwrap();
+        let ev_stage2 = rt.hip_event_create().unwrap();
+
+        let mut ka_stage1 = [0u8; 16];
+        ka_stage1[0..8].copy_from_slice(&d_buf.to_le_bytes());
+        ka_stage1[8..12].copy_from_slice(&n_words.to_le_bytes());
+        ka_stage1[12..16].copy_from_slice(&steps_stage1.to_le_bytes());
+
+        let mut ka_stage2 = [0u8; 16];
+        ka_stage2[0..8].copy_from_slice(&d_buf.to_le_bytes());
+        ka_stage2[8..12].copy_from_slice(&n_words.to_le_bytes());
+        ka_stage2[12..16].copy_from_slice(&steps_stage2.to_le_bytes());
+
+        let dispatches_before = rt.backend().stats().aql_dispatches;
+        let barriers_before = rt.backend().stats().aql_barriers;
+        let copies_before = rt.backend().stats().sdma_copies;
+
+        // Stream 0: H2D -> HSACO stage 1 (5 steps) -> record ev_stage1
+        rt.hip_memcpy_async(
+            d_buf,
+            h_buf,
+            len_bytes,
+            HipMemcpyKind::HostToDevice,
+            Some(stream0),
+        )
+        .unwrap();
+        rt.hip_module_launch_kernel(
+            func,
+            [n_words / 64, 1, 1],
+            [64, 1, 1],
+            0,
+            Some(stream0),
+            &ka_stage1,
+        )
+        .unwrap();
+        rt.hip_event_record(ev_stage1, Some(stream0)).unwrap();
+        rt.hip_event_query(ev_stage1).unwrap();
+        rt.hip_event_synchronize(ev_stage1).unwrap();
+
+        // Stream 1: wait on ev_stage1 -> HSACO stage 2 (7 steps) -> D2H -> record ev_stage2
+        rt.hip_stream_wait_event(Some(stream1), ev_stage1, 0)
+            .unwrap();
+        rt.hip_module_launch_kernel(
+            func,
+            [n_words / 64, 1, 1],
+            [64, 1, 1],
+            0,
+            Some(stream1),
+            &ka_stage2,
+        )
+        .unwrap();
+        rt.hip_memcpy_async(
+            h_buf,
+            d_buf,
+            len_bytes,
+            HipMemcpyKind::DeviceToHost,
+            Some(stream1),
+        )
+        .unwrap();
+        rt.hip_event_record(ev_stage2, Some(stream1)).unwrap();
+        rt.hip_stream_synchronize(Some(stream1)).unwrap();
+        rt.hip_event_query(ev_stage2).unwrap();
+
+        let mut raw_out = vec![0u8; len_bytes as usize];
+        rt.backend_mut()
+            .read_va(dev_idx, h_buf, &mut raw_out)
+            .unwrap();
+        let got: Vec<u32> = raw_out
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            got, expected,
+            "Multi-stream HIP event sync + HSACO dispatch mismatch on {expected_name_needle} (slot {dev_idx})"
+        );
+
+        let st = rt.backend().stats();
+        assert_eq!(st.aql_dispatches - dispatches_before, 2);
+        assert_eq!(st.aql_barriers - barriers_before, 1);
+        assert_eq!(st.sdma_copies - copies_before, 2);
+
+        // Error checks for hip_stream_wait_event
+        assert_eq!(
+            rt.hip_stream_wait_event(Some(stream1), ev_stage1, 1),
+            Err(HipResult::ErrorInvalidValue)
+        );
+        assert_eq!(
+            rt.hip_stream_wait_event(Some(stream1), crate::hip_hsa::HipEventHandle(999_999), 0),
+            Err(HipResult::ErrorInvalidHandle)
+        );
+        assert_eq!(
+            rt.hip_stream_wait_event(Some(crate::hip_hsa::HipStreamHandle(999_999)), ev_stage1, 0),
+            Err(HipResult::ErrorInvalidHandle)
+        );
+
+        rt.hip_event_destroy(ev_stage2).unwrap();
+        rt.hip_event_destroy(ev_stage1).unwrap();
+        rt.hip_stream_destroy(stream1).unwrap();
+        rt.hip_stream_destroy(stream0).unwrap();
+        rt.hip_module_unload(module).unwrap();
+        rt.hip_free(h_buf).unwrap();
+        rt.hip_free(d_buf).unwrap();
+    }
+
+    #[test]
+    fn test_virtual_amd_multi_stream_event_sync_and_kernel_dispatch() {
+        let mut rt = AmdRuntime::new(VirtualAmdBackend::default());
+        rt.hip_init(0).unwrap();
+
+        // RDNA4 RX 9070 XT (wave32) at slot 3
+        run_virtual_amd_multi_stream_event_sync_on_slot(
+            &mut rt,
+            3,
+            "RX 9070 XT",
+            32,
+            0x9070_0001,
+        );
+
+        // CDNA3 MI300X (wave64, 192 GiB HBM3) at slot 5
+        run_virtual_amd_multi_stream_event_sync_on_slot(
+            &mut rt,
+            5,
+            "MI300X",
+            64,
+            0x0300_0002,
+        );
+    }
 }

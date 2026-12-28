@@ -844,4 +844,158 @@ mod tests {
         assert_eq!(cache.lookup(0xDEAD_BEEF, 75, 2), None);
         assert_eq!(cache.lookup(0xDEAD_BEEF, 86, 2), Some((0x1100, 4097)));
     }
+
+    /// Helper to build a synthetic 2-kernel ELF64 cubin with `.text.<k>` register counts
+    /// and `.nv.info.<k>` `EIATTR_FRAME_SIZE` entries for per-kernel guard tests.
+    fn build_two_kernel_cubin(
+        k0_name: &[u8],
+        k0_regs: u32,
+        k0_frame: u32,
+        k1_name: &[u8],
+        k1_regs: u32,
+        k1_frame: u32,
+    ) -> [u8; 2048] {
+        let mut buf = [0u8; 2048];
+        buf[0..4].copy_from_slice(b"\x7fELF");
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+
+        let mut shstr_pos = 64usize;
+        buf[shstr_pos] = 0;
+        shstr_pos += 1;
+
+        let push_str = |buf: &mut [u8], pos: &mut usize, prefix: &[u8], suffix: &[u8]| -> u32 {
+            let off = (*pos - 64) as u32;
+            buf[*pos..*pos + prefix.len()].copy_from_slice(prefix);
+            *pos += prefix.len();
+            buf[*pos..*pos + suffix.len()].copy_from_slice(suffix);
+            *pos += suffix.len();
+            buf[*pos] = 0;
+            *pos += 1;
+            off
+        };
+
+        let shstr_name = push_str(&mut buf, &mut shstr_pos, b".shstrtab", b"");
+        let t0_name = push_str(&mut buf, &mut shstr_pos, b".text.", k0_name);
+        let i0_name = push_str(&mut buf, &mut shstr_pos, b".nv.info.", k0_name);
+        let t1_name = push_str(&mut buf, &mut shstr_pos, b".text.", k1_name);
+        let i1_name = push_str(&mut buf, &mut shstr_pos, b".nv.info.", k1_name);
+        let shstr_len = shstr_pos - 64;
+
+        let make_nvinfo = |frame_bytes: u32| -> [u8; 12] {
+            let mut ni = [0u8; 12];
+            ni[0] = 0x04; // EIFMT_SVAL
+            ni[1] = 0x11; // EIATTR_FRAME_SIZE
+            ni[2..4].copy_from_slice(&8u16.to_le_bytes());
+            ni[4..8].copy_from_slice(&1u32.to_le_bytes());
+            ni[8..12].copy_from_slice(&frame_bytes.to_le_bytes());
+            ni
+        };
+
+        let ni0_off = 512usize;
+        buf[ni0_off..ni0_off + 12].copy_from_slice(&make_nvinfo(k0_frame));
+        let ni1_off = 544usize;
+        buf[ni1_off..ni1_off + 12].copy_from_slice(&make_nvinfo(k1_frame));
+
+        let shoff = 640usize;
+        let shnum = 6u16; // NULL, .shstrtab, .text.k0, .nv.info.k0, .text.k1, .nv.info.k1
+        buf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+        buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+        buf[60..62].copy_from_slice(&shnum.to_le_bytes());
+        buf[62..64].copy_from_slice(&1u16.to_le_bytes());
+
+        // Section 1: .shstrtab
+        let s1 = shoff + 64;
+        buf[s1..s1 + 4].copy_from_slice(&shstr_name.to_le_bytes());
+        buf[s1 + 24..s1 + 32].copy_from_slice(&64u64.to_le_bytes());
+        buf[s1 + 32..s1 + 40].copy_from_slice(&(shstr_len as u64).to_le_bytes());
+
+        // Section 2: .text.k0
+        let s2 = shoff + 128;
+        buf[s2..s2 + 4].copy_from_slice(&t0_name.to_le_bytes());
+        buf[s2 + 44..s2 + 48].copy_from_slice(&(k0_regs << 24).to_le_bytes());
+
+        // Section 3: .nv.info.k0
+        let s3 = shoff + 192;
+        buf[s3..s3 + 4].copy_from_slice(&i0_name.to_le_bytes());
+        buf[s3 + 24..s3 + 32].copy_from_slice(&(ni0_off as u64).to_le_bytes());
+        buf[s3 + 32..s3 + 40].copy_from_slice(&12u64.to_le_bytes());
+
+        // Section 4: .text.k1
+        let s4 = shoff + 256;
+        buf[s4..s4 + 4].copy_from_slice(&t1_name.to_le_bytes());
+        buf[s4 + 44..s4 + 48].copy_from_slice(&(k1_regs << 24).to_le_bytes());
+
+        // Section 5: .nv.info.k1
+        let s5 = shoff + 320;
+        buf[s5..s5 + 4].copy_from_slice(&i1_name.to_le_bytes());
+        buf[s5 + 24..s5 + 32].copy_from_slice(&(ni1_off as u64).to_le_bytes());
+        buf[s5 + 32..s5 + 40].copy_from_slice(&12u64.to_le_bytes());
+
+        buf
+    }
+
+    #[test]
+    fn neutralize_cutlass_per_kernel_rescue_sm100a_issue_3389() {
+        // Blackwell sm_100a CUTLASS #3389-style spilling kernel:
+        // - kernel 0 (`cutlass_sm100a_gemm_3389`): 80 regs / 4400B frame -> neutralized `CUTLASS_sm100a_gemm_3389`: 168 regs / 56B frame (RESCUED!)
+        // - kernel 1 (`cutlass_sm100a_epilogue_clean`): 48 regs / 0B frame -> neutralized `CUTLASS_sm100a_epilogue_clean`: 64 regs / 0B frame (REJECTED: reg inflation)
+        let ptx = br#".version 8.7
+.target sm_100a
+.address_size 64
+.visible .entry cutlass_sm100a_gemm_3389(.param .u64 a) { ret; }
+.visible .entry cutlass_sm100a_epilogue_clean(.param .u64 b) { ret; }
+"#;
+        let base_cubin = build_two_kernel_cubin(
+            b"cutlass_sm100a_gemm_3389",
+            80,
+            4400,
+            b"cutlass_sm100a_epilogue_clean",
+            48,
+            0,
+        );
+        let cand_cubin = build_two_kernel_cubin(
+            b"CUTLASS_sm100a_gemm_3389",
+            168,
+            56,
+            b"CUTLASS_sm100a_epilogue_clean",
+            64,
+            0,
+        );
+
+        let res = per_kernel_guard_select(
+            ptx,
+            &base_cubin,
+            &cand_cubin,
+            PtxRewriteMode::NeutralizeCutlass,
+        )
+        .unwrap();
+        assert_eq!(res.total_kernels, 2);
+        assert_eq!(res.accepted_count, 1);
+        assert_eq!(res.rejected_count, 1);
+        assert_eq!(res.accept_mask, 0b01);
+
+        let mut out = [0u8; 512];
+        let (len, cnt) = ptx_rewrite_entries_masked(
+            ptx,
+            PtxRewriteMode::NeutralizeCutlass,
+            res.accept_mask,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(cnt, 1);
+        let rewritten = core::str::from_utf8(&out[..len]).unwrap();
+        assert!(rewritten.contains(".visible .entry CUTLASS_sm100a_gemm_3389("));
+        assert!(rewritten.contains(".visible .entry cutlass_sm100a_epilogue_clean("));
+        assert!(!rewritten.contains("CUTLASS_sm100a_epilogue_clean"));
+
+        let mut alt = [0u8; 64];
+        let alen = symbol_alt_name(
+            b"cutlass_sm100a_gemm_3389",
+            PtxRewriteMode::NeutralizeCutlass,
+            &mut alt,
+        )
+        .unwrap();
+        assert_eq!(&alt[..alen], b"CUTLASS_sm100a_gemm_3389");
+    }
 }

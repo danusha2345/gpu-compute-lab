@@ -14,6 +14,7 @@ pub mod graph_fuse;
 pub mod graph_store;
 pub mod lz4;
 pub mod mem_ops;
+pub mod prof;
 pub mod ptx_jit_opt;
 pub mod pushbuf;
 pub mod qmd_v3;
@@ -530,5 +531,22 @@ mod tests {
             gcl_cuda_rs_plan_memset_doubling(4096, 1, 65536, 4096, msteps.as_mut_ptr(), 8),
             1
         );
+
+        // Built-in telemetry profiler FFI safety & roundtrip
+        {
+            let _prof_guard = super::prof::TEST_PROF_LOCK.lock();
+            gcl_cuda_rs_prof_reset();
+            assert_eq!(gcl_cuda_rs_prof_snapshot(ptr::null_mut()), 0);
+            gcl_cuda_rs_prof_inc(super::prof::GCL_PROF_KERNEL_LAUNCHES, 3);
+            gcl_cuda_rs_prof_inc(super::prof::GCL_PROF_SYNC_WAITS, 7);
+            gcl_cuda_rs_prof_inc(99, 5);
+            let mut psnap = super::prof::GclProfSnapshot::default();
+            assert_eq!(gcl_cuda_rs_prof_snapshot(&mut psnap), 1);
+            assert_eq!(psnap.kernel_launches, 3);
+            assert_eq!(psnap.sync_waits, 7);
+            gcl_cuda_rs_prof_reset();
+            assert_eq!(gcl_cuda_rs_prof_snapshot(&mut psnap), 1);
+            assert_eq!(psnap, super::prof::GclProfSnapshot::default());
+        }
     }
 }

@@ -10,6 +10,7 @@ pub mod amdgpu;
 pub mod bench;
 pub mod cuda;
 pub mod driver;
+pub mod driver_cli;
 pub mod fabric;
 mod identity;
 pub mod intel;

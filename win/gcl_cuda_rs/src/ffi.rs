@@ -800,6 +800,23 @@ pub extern "C" fn gcl_cuda_rs_tex_map_format(
     if !out_ebytes.is_null() && out_ebytes.is_aligned() { unsafe { out_ebytes.write(eb); } }
 }
 
+// --- prof FFI ---
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_prof_inc(metric_id: u32, delta: u64) {
+    crate::prof::prof_inc(metric_id, delta);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_prof_snapshot(out: *mut crate::prof::GclProfSnapshot) -> i32 {
+    i32::from(crate::prof::prof_snapshot(out))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_prof_reset() {
+    crate::prof::prof_reset();
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn gcl_cuda_rs_tex_encode_tsc(
     addr_u: u32,

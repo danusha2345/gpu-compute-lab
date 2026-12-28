@@ -511,6 +511,220 @@ mod tests {
         assert!(!peer_p2p_supported_for_boot0(0x1400_00A1));
         assert!(peer_p2p_supported_for_boot0(0x1640_00A1));
         assert!(peer_p2p_supported_for_boot0(0x1720_00A1));
+        assert!(peer_p2p_supported_for_boot0(0x1A00_00A1));
         assert!(peer_p2p_supported_for_boot0(0x1B20_00A1));
+    }
+
+    #[test]
+    fn device_attr_contract_turing_through_blackwell_sm100_sm120() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+
+        struct ArchCase {
+            boot0: u32,
+            exp_cc: (i32, i32),
+            exp_thr: i32,
+            exp_smem: i32,
+            exp_optin: i32,
+            exp_blk: i32,
+            sm_count: i32,
+            bus_width: i32,
+            l2_bytes: i32,
+            clk_khz: i32,
+            mclk_khz: i32,
+            bdf: u32,
+            vram_gib: u64,
+            exp_headroom_mib: u64,
+            exp_arena_chunks: u32,
+            exp_copy_sass: bool,
+        }
+
+        let cases = [
+            // Turing sm_75 (Tesla T4 / RTX 2080 Ti)
+            ArchCase {
+                boot0: 0x1640_00A1,
+                exp_cc: (7, 5),
+                exp_thr: 1024,
+                exp_smem: 65_536,
+                exp_optin: 65_536,
+                exp_blk: 16,
+                sm_count: 68,
+                bus_width: 352,
+                l2_bytes: 5_767_168,
+                clk_khz: 1_545_000,
+                mclk_khz: 7_000_000,
+                bdf: (0x01 << 8) | (0x00 << 3),
+                vram_gib: 4,
+                exp_headroom_mib: 256,
+                exp_arena_chunks: 32,
+                exp_copy_sass: false,
+            },
+            // Ampere sm_86 (RTX 3090)
+            ArchCase {
+                boot0: 0x1720_00A1,
+                exp_cc: (8, 6),
+                exp_thr: 1536,
+                exp_smem: 102_400,
+                exp_optin: 101_376,
+                exp_blk: 16,
+                sm_count: 82,
+                bus_width: 384,
+                l2_bytes: 6_291_456,
+                clk_khz: 1_695_000,
+                mclk_khz: 9_751_000,
+                bdf: (0x21 << 8) | (0x00 << 3),
+                vram_gib: 24,
+                exp_headroom_mib: 512,
+                exp_arena_chunks: 64,
+                exp_copy_sass: true,
+            },
+            // Ada Lovelace sm_89 (RTX 4090)
+            ArchCase {
+                boot0: 0x1900_00A1,
+                exp_cc: (8, 9),
+                exp_thr: 1536,
+                exp_smem: 102_400,
+                exp_optin: 101_376,
+                exp_blk: 24,
+                sm_count: 128,
+                bus_width: 384,
+                l2_bytes: 75_497_472,
+                clk_khz: 2_520_000,
+                mclk_khz: 10_501_000,
+                bdf: (0x41 << 8) | (0x00 << 3),
+                vram_gib: 24,
+                exp_headroom_mib: 512,
+                exp_arena_chunks: 64,
+                exp_copy_sass: false,
+            },
+            // Hopper sm_90 (H100 80 GiB)
+            ArchCase {
+                boot0: 0x1800_00A1,
+                exp_cc: (9, 0),
+                exp_thr: 2048,
+                exp_smem: 233_472,
+                exp_optin: 232_448,
+                exp_blk: 32,
+                sm_count: 132,
+                bus_width: 5120,
+                l2_bytes: 52_428_800,
+                clk_khz: 1_830_000,
+                mclk_khz: 2_619_000,
+                bdf: (0x61 << 8) | (0x00 << 3),
+                vram_gib: 80,
+                exp_headroom_mib: 512,
+                exp_arena_chunks: 64,
+                exp_copy_sass: false,
+            },
+            // Blackwell Datacenter sm_100 (B200 192 GiB)
+            ArchCase {
+                boot0: 0x1A00_00A1,
+                exp_cc: (10, 0),
+                exp_thr: 2048,
+                exp_smem: 233_472,
+                exp_optin: 232_448,
+                exp_blk: 32,
+                sm_count: 160,
+                bus_width: 8192,
+                l2_bytes: 100_663_296,
+                clk_khz: 1_965_000,
+                mclk_khz: 4_000_000,
+                bdf: (0x81 << 8) | (0x00 << 3),
+                vram_gib: 192,
+                exp_headroom_mib: 512,
+                exp_arena_chunks: 64,
+                exp_copy_sass: false,
+            },
+            // Blackwell Consumer sm_120 (RTX 5090 32 GiB)
+            ArchCase {
+                boot0: 0x1B20_00A1,
+                exp_cc: (12, 0),
+                exp_thr: 1536,
+                exp_smem: 102_400,
+                exp_optin: 101_376,
+                exp_blk: 24,
+                sm_count: 170,
+                bus_width: 512,
+                l2_bytes: 100_663_296,
+                clk_khz: 2_407_000,
+                mclk_khz: 14_000_000,
+                bdf: (0xC1 << 8) | (0x00 << 3),
+                vram_gib: 32,
+                exp_headroom_mib: 512,
+                exp_arena_chunks: 64,
+                exp_copy_sass: false,
+            },
+        ];
+
+        for c in &cases {
+            let prof = arch_profile_for_boot0(c.boot0);
+            assert_eq!((prof.cc_major, prof.cc_minor), c.exp_cc);
+            assert_eq!(prof.max_threads_per_sm, c.exp_thr);
+            assert_eq!(prof.max_smem_per_sm, c.exp_smem);
+            assert_eq!(prof.max_smem_optin, c.exp_optin);
+            assert_eq!(prof.max_blocks_per_sm, c.exp_blk);
+            assert_eq!(copy_sass_supported_for_boot0(c.boot0), c.exp_copy_sass);
+            assert!(peer_p2p_supported_for_boot0(c.boot0));
+
+            let info = DeviceAttrInfo {
+                clk_khz: c.clk_khz,
+                mclk_khz: c.mclk_khz,
+                sm_count: c.sm_count,
+                bus_width: c.bus_width,
+                l2_bytes: c.l2_bytes,
+                max_threads_per_sm: prof.max_threads_per_sm,
+                max_smem_per_sm: prof.max_smem_per_sm,
+                max_smem_optin: prof.max_smem_optin,
+                max_blocks_per_sm: prof.max_blocks_per_sm,
+                cc_major: prof.cc_major,
+                cc_minor: prof.cc_minor,
+                bdf: c.bdf,
+            };
+
+            assert_eq!(device_get_attribute(&info, 10), 32); // WARP_SIZE
+            assert_eq!(device_get_attribute(&info, 13), c.clk_khz);
+            assert_eq!(device_get_attribute(&info, 16), c.sm_count);
+            assert_eq!(device_get_attribute(&info, 33), ((c.bdf >> 8) & 0xFF) as i32);
+            assert_eq!(device_get_attribute(&info, 34), ((c.bdf >> 3) & 0x1F) as i32);
+            assert_eq!(device_get_attribute(&info, 36), c.mclk_khz);
+            assert_eq!(device_get_attribute(&info, 37), c.bus_width);
+            assert_eq!(device_get_attribute(&info, 38), c.l2_bytes);
+            assert_eq!(device_get_attribute(&info, 39), c.exp_thr);
+            assert_eq!(device_get_attribute(&info, 41), 1); // UNIFIED_ADDRESSING
+            assert_eq!(device_get_attribute(&info, 51), 32); // TEXTURE_PITCH_ALIGNMENT
+            assert_eq!(device_get_attribute(&info, 75), c.exp_cc.0);
+            assert_eq!(device_get_attribute(&info, 76), c.exp_cc.1);
+            assert_eq!(device_get_attribute(&info, 81), c.exp_smem);
+            assert_eq!(device_get_attribute(&info, 97), c.exp_optin);
+            assert_eq!(device_get_attribute(&info, 106), c.exp_blk);
+            assert_eq!(device_get_attribute(&info, 108), c.l2_bytes / 2);
+
+            let vram = c.vram_gib * GIB;
+            assert_eq!(calc_mem_info_headroom(vram), c.exp_headroom_mib * MIB);
+            assert_eq!(calc_code_arena_chunks(vram), c.exp_arena_chunks);
+        }
+
+        // Verify 4..480 GiB VRAM headroom & code-arena scaling (up to GB200/Blackwell Ultra 480 GiB)
+        for &(gib, exp_mib, exp_chunks) in &[
+            (4u64, 256u64, 32u32),
+            (6, 384, 32),
+            (8, 512, 32),
+            (12, 512, 64),
+            (24, 512, 64),
+            (32, 512, 64),
+            (80, 512, 64),
+            (192, 512, 64),
+            (288, 512, 64),
+            (480, 512, 64),
+        ] {
+            assert_eq!(calc_mem_info_headroom(gib * GIB), exp_mib * MIB);
+            assert_eq!(calc_code_arena_chunks(gib * GIB), exp_chunks);
+        }
+
+        // Verify Blackwell RTX 5090 PCI lookup
+        let mut name_buf = [0u8; 64];
+        let (clk, mclk) = format_gpu_name(0x10DE, 0x2B85, &mut name_buf);
+        assert_eq!((clk, mclk), (2_407_000, 14_000_000));
+        assert!(name_buf.starts_with(b"NVIDIA GeForce RTX 5090\0"));
     }
 }

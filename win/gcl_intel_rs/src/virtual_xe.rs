@@ -47,6 +47,9 @@ const SCRATCH_INDIRECT_SIZE: u64 = 0x4_0000; // 256 KiB indirect payload
 const SCRATCH_EVENT_OFFSET: u64 = 0x1000; // Event semaphore slots (isolated from post-sync fence_va + 0)
 const MI_NOOP_DEFERRED_FILL_FLAG: u32 = 1u32 << 22; // Intel PRM MI_NOOP Identification Number Enable
 const BCS_STREAM_CHUNK: usize = 64 * 1024; // 64 KiB streaming chunk (prevents host OOM on multi-GiB copies)
+/// Maximum single `BCS_MEM_COPY` / `BCS_MEM_SET` 2D packet transfer size (`16 GiB`).
+/// Transfers larger than this are automatically split into sequential `<= 16 GiB` packets.
+pub const MAX_BCS_CHUNK: u64 = 16 * GIB;
 
 /// Telemetry counters recorded by [`VirtualXeBackend`] during packet execution.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -198,20 +201,27 @@ impl VirtualPpgtt {
 
     /// Translates `va` through the PPGTT, verifying `PRESENT` and (if `require_write`) `WRITABLE`.
     pub fn translate(&self, va: u64, require_write: bool) -> Result<u64, ZeResult> {
+        self.translate_span(va, require_write).map(|(pa, _)| pa)
+    }
+
+    /// Translates `va` and returns `(phys_addr, contiguous_span_bytes)` up to the leaf PTE boundary.
+    pub fn translate_span(&self, va: u64, require_write: bool) -> Result<(u64, u64), ZeResult> {
         let idx = PpgttIndices::from_va(va, self.va_bits);
         if let Some(&pte) = self.leaves_1g.get(&(idx.pml5, idx.pml4, idx.pdp)) {
             let dec = xe_decode_pte(pte, XE_PAGE_SHIFT_1G);
             if !dec.present || (require_write && !dec.writable) {
                 return Err(ZeResult::ErrorDeviceLost);
             }
-            return Ok(dec.phys_addr | (va & (PAGE_1G - 1)));
+            let page_off = va & (PAGE_1G - 1);
+            return Ok((dec.phys_addr | page_off, PAGE_1G - page_off));
         }
         if let Some(&pte) = self.leaves_2m.get(&(idx.pml5, idx.pml4, idx.pdp, idx.pd)) {
             let dec = xe_decode_pte(pte, XE_PAGE_SHIFT_2M);
             if !dec.present || (require_write && !dec.writable) {
                 return Err(ZeResult::ErrorDeviceLost);
             }
-            return Ok(dec.phys_addr | (va & (PAGE_2M - 1)));
+            let page_off = va & (PAGE_2M - 1);
+            return Ok((dec.phys_addr | page_off, PAGE_2M - page_off));
         }
         if let Some(&pte) = self
             .leaves_64k
@@ -221,7 +231,8 @@ impl VirtualPpgtt {
             if !dec.present || (require_write && !dec.writable) {
                 return Err(ZeResult::ErrorDeviceLost);
             }
-            return Ok(dec.phys_addr | (va & (PAGE_64K - 1)));
+            let page_off = va & (PAGE_64K - 1);
+            return Ok((dec.phys_addr | page_off, PAGE_64K - page_off));
         }
         if let Some(&pte) = self
             .leaves_4k
@@ -231,7 +242,8 @@ impl VirtualPpgtt {
             if !dec.present || (require_write && !dec.writable) {
                 return Err(ZeResult::ErrorDeviceLost);
             }
-            return Ok(dec.phys_addr | (va & (PAGE_4K - 1)));
+            let page_off = va & (PAGE_4K - 1);
+            return Ok((dec.phys_addr | page_off, PAGE_4K - page_off));
         }
         Err(ZeResult::ErrorDeviceLost)
     }
@@ -267,13 +279,106 @@ impl SparsePhysMemory {
             let page_base = cur_pa & !(PAGE_4K - 1);
             let page_off = (cur_pa & (PAGE_4K - 1)) as usize;
             let chunk = (data.len() - off).min(4096 - page_off);
-            let page = self
-                .pages
-                .entry(page_base)
-                .or_insert_with(|| Box::new([0u8; 4096]));
-            page[page_off..page_off + chunk].copy_from_slice(&data[off..off + chunk]);
+            let slice = &data[off..off + chunk];
+            if slice.iter().all(|&b| b == 0) {
+                if chunk == 4096 {
+                    self.pages.remove(&page_base);
+                } else if let Some(page) = self.pages.get_mut(&page_base) {
+                    page[page_off..page_off + chunk].fill(0);
+                    if page.iter().all(|&b| b == 0) {
+                        self.pages.remove(&page_base);
+                    }
+                }
+            } else {
+                let page = self
+                    .pages
+                    .entry(page_base)
+                    .or_insert_with(|| Box::new([0u8; 4096]));
+                page[page_off..page_off + chunk].copy_from_slice(slice);
+            }
             off += chunk;
         }
+    }
+
+    /// Sparsely zeroes `[phys_addr, phys_addr + len)` without allocating zero pages,
+    /// clearing/dropping any pre-existing populated pages intersected by the range.
+    pub fn clear_range(&mut self, phys_addr: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let end_pa = phys_addr.saturating_add(len);
+        let first_page = phys_addr & !(PAGE_4K - 1);
+        let last_page = end_pa.saturating_sub(1) & !(PAGE_4K - 1);
+        let keys: Vec<u64> = self
+            .pages
+            .range(first_page..=last_page)
+            .map(|(&k, _)| k)
+            .collect();
+        for page_base in keys {
+            let page_end = page_base.saturating_add(PAGE_4K);
+            let start_in_page = phys_addr.saturating_sub(page_base) as usize;
+            let end_in_page = (end_pa.min(page_end) - page_base) as usize;
+            if start_in_page == 0 && end_in_page == 4096 {
+                self.pages.remove(&page_base);
+            } else if let Some(page) = self.pages.get_mut(&page_base) {
+                page[start_in_page..end_in_page].fill(0);
+                if page.iter().all(|&b| b == 0) {
+                    self.pages.remove(&page_base);
+                }
+            }
+        }
+    }
+
+    /// Collects sorted, merged relative byte intervals `[start, end)` within `[0, seg_len)`
+    /// where either `[src_pa, src_pa + seg_len)` or `[dst_pa, dst_pa + seg_len)` has
+    /// populated 4 KiB pages.
+    fn collect_active_copy_intervals(&self, src_pa: u64, dst_pa: u64, seg_len: u64) -> Vec<(u64, u64)> {
+        if seg_len == 0 {
+            return Vec::new();
+        }
+        let mut raw: Vec<(u64, u64)> = Vec::new();
+
+        let src_end = src_pa.saturating_add(seg_len);
+        let src_first = src_pa & !(PAGE_4K - 1);
+        let src_last = src_end.saturating_sub(1) & !(PAGE_4K - 1);
+        for (&page_pa, _) in self.pages.range(src_first..=src_last) {
+            let s = page_pa.saturating_sub(src_pa);
+            let e = page_pa.saturating_add(PAGE_4K).saturating_sub(src_pa).min(seg_len);
+            if s < e {
+                raw.push((s, e));
+            }
+        }
+
+        let dst_end = dst_pa.saturating_add(seg_len);
+        let dst_first = dst_pa & !(PAGE_4K - 1);
+        let dst_last = dst_end.saturating_sub(1) & !(PAGE_4K - 1);
+        for (&page_pa, _) in self.pages.range(dst_first..=dst_last) {
+            let s = page_pa.saturating_sub(dst_pa);
+            let e = page_pa.saturating_add(PAGE_4K).saturating_sub(dst_pa).min(seg_len);
+            if s < e {
+                raw.push((s, e));
+            }
+        }
+
+        if raw.is_empty() {
+            return raw;
+        }
+        raw.sort_unstable_by_key(|&(s, e)| (s, e));
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(raw.len());
+        for (s, e) in raw {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        merged
+    }
+
+    pub fn populated_page_count(&self) -> usize {
+        self.pages.len()
     }
 }
 
@@ -553,17 +658,27 @@ impl VirtualXeBackend {
         va: u64,
         require_write: bool,
     ) -> Result<u64, ZeResult> {
+        self.translate_any_span(device_idx, va, require_write)
+            .map(|(pa, _)| pa)
+    }
+
+    fn translate_any_span(
+        &mut self,
+        device_idx: usize,
+        va: u64,
+        require_write: bool,
+    ) -> Result<(u64, u64), ZeResult> {
         self.stats.ppgtt_translations += 1;
         if let Some(dev) = self.devices.get(device_idx) {
-            if let Ok(pa) = dev.ppgtt.translate(va, require_write) {
-                return Ok(pa);
+            if let Ok(span) = dev.ppgtt.translate_span(va, require_write) {
+                return Ok(span);
             }
         }
         // Check peer devices (for P2P copies) and host allocations
         for (idx, dev) in self.devices.iter().enumerate() {
             if idx != device_idx {
-                if let Ok(pa) = dev.ppgtt.translate(va, require_write) {
-                    return Ok(pa);
+                if let Ok(span) = dev.ppgtt.translate_span(va, require_write) {
+                    return Ok(span);
                 }
             }
         }
@@ -572,7 +687,7 @@ impl VirtualXeBackend {
             if alloc.device_idx.is_none() {
                 let rel = va.wrapping_sub(base);
                 if rel < alloc.size {
-                    return Ok(alloc.phys_base.wrapping_add(rel));
+                    return Ok((alloc.phys_base.wrapping_add(rel), alloc.size - rel));
                 }
             }
         }
@@ -676,22 +791,62 @@ impl VirtualXeBackend {
         if total == 0 || dst_va == src_va {
             return Ok(());
         }
-        let mut buf = vec![0u8; (total as usize).min(BCS_STREAM_CHUNK)];
-        if dst_va > src_va && dst_va < src_va.saturating_add(total) {
-            let mut rem = total;
-            while rem > 0 {
-                let chunk = (rem as usize).min(buf.len());
-                rem -= chunk as u64;
-                self.read_va(device_idx, src_va.wrapping_add(rem), &mut buf[..chunk])?;
-                self.write_va(device_idx, dst_va.wrapping_add(rem), &buf[..chunk])?;
-            }
+        let overlap_upward = dst_va > src_va && dst_va < src_va.saturating_add(total);
+
+        // Validate leaf PTE spans across [src_va, src_va + total) and [dst_va, dst_va + total)
+        // in O(num_leaf_ptes) rather than O(total / 4096).
+        let mut segments: Vec<(u64, u64, u64)> = Vec::new();
+        let mut off = 0u64;
+        while off < total {
+            let (src_pa, src_span) =
+                self.translate_any_span(device_idx, src_va.wrapping_add(off), false)?;
+            let (dst_pa, dst_span) =
+                self.translate_any_span(device_idx, dst_va.wrapping_add(off), true)?;
+            let seg_len = (total - off).min(src_span).min(dst_span);
+            segments.push((src_pa, dst_pa, seg_len));
+            off += seg_len;
+        }
+
+        let mut buf = vec![0u8; BCS_STREAM_CHUNK];
+        let seg_indices: Box<dyn Iterator<Item = usize>> = if overlap_upward {
+            Box::new((0..segments.len()).rev())
         } else {
-            let mut off = 0u64;
-            while off < total {
-                let chunk = ((total - off) as usize).min(buf.len());
-                self.read_va(device_idx, src_va.wrapping_add(off), &mut buf[..chunk])?;
-                self.write_va(device_idx, dst_va.wrapping_add(off), &buf[..chunk])?;
-                off += chunk as u64;
+            Box::new(0..segments.len())
+        };
+
+        for seg_idx in seg_indices {
+            let (src_pa, dst_pa, seg_len) = segments[seg_idx];
+            let intervals = self
+                .phys_mem
+                .collect_active_copy_intervals(src_pa, dst_pa, seg_len);
+            if intervals.is_empty() {
+                continue;
+            }
+            if overlap_upward {
+                for &(s, e) in intervals.iter().rev() {
+                    let mut rem = e - s;
+                    while rem > 0 {
+                        let chunk = (rem as usize).min(buf.len());
+                        rem -= chunk as u64;
+                        let cur_off = s + rem;
+                        self.phys_mem
+                            .read_bytes(src_pa.wrapping_add(cur_off), &mut buf[..chunk]);
+                        self.phys_mem
+                            .write_bytes(dst_pa.wrapping_add(cur_off), &buf[..chunk]);
+                    }
+                }
+            } else {
+                for &(s, e) in &intervals {
+                    let mut cur_off = s;
+                    while cur_off < e {
+                        let chunk = ((e - cur_off) as usize).min(buf.len());
+                        self.phys_mem
+                            .read_bytes(src_pa.wrapping_add(cur_off), &mut buf[..chunk]);
+                        self.phys_mem
+                            .write_bytes(dst_pa.wrapping_add(cur_off), &buf[..chunk]);
+                        cur_off += chunk as u64;
+                    }
+                }
             }
         }
         Ok(())
@@ -707,27 +862,51 @@ impl VirtualXeBackend {
         if total == 0 || pattern.is_empty() {
             return Ok(());
         }
+        // Validate leaf PTE spans across [dst_va, dst_va + total) once.
+        let mut segments: Vec<(u64, u64, u64)> = Vec::new();
+        let mut off = 0u64;
+        while off < total {
+            let (dst_pa, dst_span) =
+                self.translate_any_span(device_idx, dst_va.wrapping_add(off), true)?;
+            let seg_len = (total - off).min(dst_span);
+            segments.push((off, dst_pa, seg_len));
+            off += seg_len;
+        }
+
+        if pattern.iter().all(|&b| b == 0) {
+            for (_, dst_pa, seg_len) in segments {
+                self.phys_mem.clear_range(dst_pa, seg_len);
+            }
+            return Ok(());
+        }
+
         let chunk_cap = (total as usize).min(BCS_STREAM_CHUNK);
         let mut buf = vec![0u8; chunk_cap];
         if pattern.len() == 1 {
             buf.fill(pattern[0]);
-            let mut off = 0u64;
-            while off < total {
-                let chunk = ((total - off) as usize).min(chunk_cap);
-                self.write_va(device_idx, dst_va.wrapping_add(off), &buf[..chunk])?;
-                off += chunk as u64;
+            for (_, dst_pa, seg_len) in segments {
+                let mut seg_off = 0u64;
+                while seg_off < seg_len {
+                    let chunk = ((seg_len - seg_off) as usize).min(chunk_cap);
+                    self.phys_mem
+                        .write_bytes(dst_pa.wrapping_add(seg_off), &buf[..chunk]);
+                    seg_off += chunk as u64;
+                }
             }
         } else {
             let plen = pattern.len();
-            let mut off = 0u64;
-            while off < total {
-                let chunk = ((total - off) as usize).min(chunk_cap);
-                let base_mod = (off as usize) % plen;
-                for (i, b) in buf[..chunk].iter_mut().enumerate() {
-                    *b = pattern[(base_mod + i) % plen];
+            for (va_base_off, dst_pa, seg_len) in segments {
+                let mut seg_off = 0u64;
+                while seg_off < seg_len {
+                    let chunk = ((seg_len - seg_off) as usize).min(chunk_cap);
+                    let base_mod = ((va_base_off + seg_off) as usize) % plen;
+                    for (i, b) in buf[..chunk].iter_mut().enumerate() {
+                        *b = pattern[(base_mod + i) % plen];
+                    }
+                    self.phys_mem
+                        .write_bytes(dst_pa.wrapping_add(seg_off), &buf[..chunk]);
+                    seg_off += chunk as u64;
                 }
-                self.write_va(device_idx, dst_va.wrapping_add(off), &buf[..chunk])?;
-                off += chunk as u64;
             }
         }
         Ok(())
@@ -1153,12 +1332,48 @@ impl XeBackend for VirtualXeBackend {
                 }
                 RecordedCommand::MemoryCopy { dst, src, size, .. } => {
                     if *size > 0 {
-                        let mut tmp = [0u32; BCS_MEM_COPY_DWORDS * 2];
-                        let n = xe_emit_bcs_mem_copy(&mut tmp, *src, *dst, *size);
-                        if n == 0 {
-                            return Err(ZeResult::ErrorInvalidSize);
+                        let overlap_upward = *dst > *src && *dst < src.saturating_add(*size);
+                        if overlap_upward {
+                            let mut rem = *size;
+                            while rem > 0 {
+                                let chunk = rem.min(MAX_BCS_CHUNK);
+                                rem -= chunk;
+                                let mut tmp = [0u32; BCS_MEM_COPY_DWORDS * 2];
+                                let n = xe_emit_bcs_mem_copy(
+                                    &mut tmp,
+                                    src.wrapping_add(rem),
+                                    dst.wrapping_add(rem),
+                                    chunk,
+                                );
+                                if n == 0 {
+                                    return Err(ZeResult::ErrorInvalidSize);
+                                }
+                                dwords.extend_from_slice(&tmp[..n]);
+                                if dwords.len().saturating_mul(4) > SCRATCH_BATCH_SIZE {
+                                    return Err(ZeResult::ErrorOutOfDeviceMemory);
+                                }
+                            }
+                        } else {
+                            let mut off = 0u64;
+                            while off < *size {
+                                let chunk = (*size - off).min(MAX_BCS_CHUNK);
+                                let mut tmp = [0u32; BCS_MEM_COPY_DWORDS * 2];
+                                let n = xe_emit_bcs_mem_copy(
+                                    &mut tmp,
+                                    src.wrapping_add(off),
+                                    dst.wrapping_add(off),
+                                    chunk,
+                                );
+                                if n == 0 {
+                                    return Err(ZeResult::ErrorInvalidSize);
+                                }
+                                dwords.extend_from_slice(&tmp[..n]);
+                                if dwords.len().saturating_mul(4) > SCRATCH_BATCH_SIZE {
+                                    return Err(ZeResult::ErrorOutOfDeviceMemory);
+                                }
+                                off += chunk;
+                            }
                         }
-                        dwords.extend_from_slice(&tmp[..n]);
                     }
                 }
                 RecordedCommand::MemoryFill {
@@ -1169,12 +1384,25 @@ impl XeBackend for VirtualXeBackend {
                 } => {
                     if *size > 0 && !pattern.is_empty() {
                         if pattern.len() == 1 {
-                            let mut tmp = [0u32; BCS_MEM_SET_DWORDS * 2];
-                            let n = xe_emit_bcs_mem_set(&mut tmp, *dst, *size, pattern[0]);
-                            if n == 0 {
-                                return Err(ZeResult::ErrorInvalidSize);
+                            let mut off = 0u64;
+                            while off < *size {
+                                let chunk = (*size - off).min(MAX_BCS_CHUNK);
+                                let mut tmp = [0u32; BCS_MEM_SET_DWORDS * 2];
+                                let n = xe_emit_bcs_mem_set(
+                                    &mut tmp,
+                                    dst.wrapping_add(off),
+                                    chunk,
+                                    pattern[0],
+                                );
+                                if n == 0 {
+                                    return Err(ZeResult::ErrorInvalidSize);
+                                }
+                                dwords.extend_from_slice(&tmp[..n]);
+                                if dwords.len().saturating_mul(4) > SCRATCH_BATCH_SIZE {
+                                    return Err(ZeResult::ErrorOutOfDeviceMemory);
+                                }
+                                off += chunk;
                             }
-                            dwords.extend_from_slice(&tmp[..n]);
                         } else {
                             // Multi-byte pattern fill (2/4/8..4096 B) scheduled in-order via MI_NOOP ID
                             let fill_idx = deferred_fills.len();
@@ -1733,5 +1961,413 @@ kernels:
         // PCIe-only peer access for Alchemist A770 [10] <-> Flex 170 [8]
         let p2p_pcie = rt.ze_device_get_p2p_properties(devs[10], devs[8]).unwrap();
         assert_eq!(p2p_pcie.flags, ZE_DEVICE_P2P_PROPERTY_FLAG_ACCESS);
+    }
+
+    #[test]
+    fn virtual_xe_bcs_mem_copy_splits_above_16gib_on_d270_480gib() {
+        let mut rt = LevelZeroRuntime::new(VirtualXeBackend::default());
+        rt.ze_init(0).unwrap();
+        let drv = rt.ze_driver_get().unwrap()[0];
+        let d270_480 = rt.ze_device_get(drv).unwrap()[1]; // 480 GiB D270 (57-bit VA)
+        let ctx = rt.ze_context_create(drv, &ZeContextDesc::default()).unwrap();
+        let ddesc = ZeDeviceMemAllocDesc::default();
+
+        // Test 1: 16 GiB + 4096 B copy across the 16 GiB BCS packet boundary
+        let size_16g_plus = 16 * GIB + 4096;
+        let src_a = rt
+            .ze_mem_alloc_device(ctx, &ddesc, size_16g_plus, PAGE_1G, d270_480)
+            .unwrap();
+        let dst_a = rt
+            .ze_mem_alloc_device(ctx, &ddesc, size_16g_plus, PAGE_1G, d270_480)
+            .unwrap();
+
+        let sentinel_start: [u8; 64] = core::array::from_fn(|i| (i as u8).wrapping_mul(17).wrapping_add(3));
+        let sentinel_cross: [u8; 128] = core::array::from_fn(|i| (i as u8).wrapping_mul(29).wrapping_add(0x55));
+        let sentinel_end: [u8; 64] = core::array::from_fn(|i| (i as u8).wrapping_mul(43).wrapping_add(0xA1));
+        let pre_dst_stale = [0xEEu8; 64];
+
+        rt.backend_mut().write_va(1, src_a, &sentinel_start).unwrap();
+        rt.backend_mut()
+            .write_va(1, src_a + 16 * GIB - 64, &sentinel_cross)
+            .unwrap();
+        rt.backend_mut()
+            .write_va(1, src_a + size_16g_plus - 64, &sentinel_end)
+            .unwrap();
+        // Pre-populate a dst page whose corresponding src page is unallocated (must become 0!)
+        rt.backend_mut()
+            .write_va(1, dst_a + 8 * GIB, &pre_dst_stale)
+            .unwrap();
+
+        let mut bcs_qdesc = ZeCommandQueueDesc::default();
+        bcs_qdesc.ordinal = 1;
+        let q = rt.ze_command_queue_create(ctx, d270_480, &bcs_qdesc).unwrap();
+        let cl = rt
+            .ze_command_list_create(ctx, d270_480, &ZeCommandListDesc::default())
+            .unwrap();
+        rt.ze_command_list_append_memory_copy(cl, dst_a, src_a, size_16g_plus, None, &[])
+            .unwrap();
+        rt.ze_command_list_close(cl).unwrap();
+        rt.ze_command_queue_execute_command_lists(q, &[cl], None)
+            .unwrap();
+
+        let st = rt.backend().stats().clone();
+        assert!(st.bcs_copies_executed >= 2, "expected split into >= 2 BCS packets, got {}", st.bcs_copies_executed);
+        assert_eq!(st.bytes_copied, size_16g_plus);
+
+        let mut got_start = [0u8; 64];
+        let mut got_cross = [0u8; 128];
+        let mut got_end = [0u8; 64];
+        let mut got_cleared = [0xFFu8; 64];
+        rt.backend_mut().read_va(1, dst_a, &mut got_start).unwrap();
+        rt.backend_mut()
+            .read_va(1, dst_a + 16 * GIB - 64, &mut got_cross)
+            .unwrap();
+        rt.backend_mut()
+            .read_va(1, dst_a + size_16g_plus - 64, &mut got_end)
+            .unwrap();
+        rt.backend_mut()
+            .read_va(1, dst_a + 8 * GIB, &mut got_cleared)
+            .unwrap();
+        assert_eq!(got_start, sentinel_start);
+        assert_eq!(got_cross, sentinel_cross);
+        assert_eq!(got_end, sentinel_end);
+        assert_eq!(got_cleared, [0u8; 64], "stale destination page must be cleared when source is zero");
+
+        rt.ze_mem_free(ctx, src_a).unwrap();
+        rt.ze_mem_free(ctx, dst_a).unwrap();
+
+        // Test 2: 40 GiB copy (3 BCS packets: 16G + 16G + 8G)
+        let size_40g = 40 * GIB;
+        let src_40 = rt
+            .ze_mem_alloc_device(ctx, &ddesc, size_40g, PAGE_1G, d270_480)
+            .unwrap();
+        let dst_40 = rt
+            .ze_mem_alloc_device(ctx, &ddesc, size_40g, PAGE_1G, d270_480)
+            .unwrap();
+        rt.backend_mut()
+            .write_va(1, src_40 + 16 * GIB - 32, &sentinel_cross[..64])
+            .unwrap();
+        rt.backend_mut()
+            .write_va(1, src_40 + 32 * GIB - 32, &sentinel_cross[64..])
+            .unwrap();
+
+        let copies_before_40 = rt.backend().stats().bcs_copies_executed;
+        let bytes_before_40 = rt.backend().stats().bytes_copied;
+        rt.ze_command_list_reset(cl).unwrap();
+        rt.ze_command_list_append_memory_copy(cl, dst_40, src_40, size_40g, None, &[])
+            .unwrap();
+        rt.ze_command_list_close(cl).unwrap();
+        rt.ze_command_queue_execute_command_lists(q, &[cl], None)
+            .unwrap();
+
+        assert_eq!(rt.backend().stats().bcs_copies_executed - copies_before_40, 3);
+        assert_eq!(rt.backend().stats().bytes_copied - bytes_before_40, size_40g);
+
+        let mut got_b1 = [0u8; 64];
+        let mut got_b2 = [0u8; 64];
+        rt.backend_mut()
+            .read_va(1, dst_40 + 16 * GIB - 32, &mut got_b1)
+            .unwrap();
+        rt.backend_mut()
+            .read_va(1, dst_40 + 32 * GIB - 32, &mut got_b2)
+            .unwrap();
+        assert_eq!(got_b1, sentinel_cross[..64]);
+        assert_eq!(got_b2, sentinel_cross[64..]);
+
+        rt.ze_mem_free(ctx, src_40).unwrap();
+        rt.ze_mem_free(ctx, dst_40).unwrap();
+
+        // Test 3: 200 GiB copy + 200 GiB zero-fill on 480 GiB D270 (13 BCS packets)
+        let size_200g = 200 * GIB;
+        let src_200 = rt
+            .ze_mem_alloc_device(ctx, &ddesc, size_200g, PAGE_1G, d270_480)
+            .unwrap();
+        let dst_200 = rt
+            .ze_mem_alloc_device(ctx, &ddesc, size_200g, PAGE_1G, d270_480)
+            .unwrap();
+
+        for idx in 0..12u64 {
+            let off = (idx + 1) * 16 * GIB - 64;
+            rt.backend_mut()
+                .write_va(1, src_200 + off, &sentinel_cross)
+                .unwrap();
+        }
+        rt.backend_mut()
+            .write_va(1, src_200 + size_200g - 64, &sentinel_end)
+            .unwrap();
+
+        let copies_before_200 = rt.backend().stats().bcs_copies_executed;
+        let bytes_before_200 = rt.backend().stats().bytes_copied;
+        rt.ze_command_list_reset(cl).unwrap();
+        rt.ze_command_list_append_memory_copy(cl, dst_200, src_200, size_200g, None, &[])
+            .unwrap();
+        rt.ze_command_list_close(cl).unwrap();
+        rt.ze_command_queue_execute_command_lists(q, &[cl], None)
+            .unwrap();
+
+        assert_eq!(rt.backend().stats().bcs_copies_executed - copies_before_200, 13);
+        assert_eq!(rt.backend().stats().bytes_copied - bytes_before_200, size_200g);
+
+        for idx in 0..12u64 {
+            let off = (idx + 1) * 16 * GIB - 64;
+            let mut got = [0u8; 128];
+            rt.backend_mut().read_va(1, dst_200 + off, &mut got).unwrap();
+            assert_eq!(got, sentinel_cross, "mismatch at 16 GiB boundary #{idx}");
+        }
+        let mut got_200_end = [0u8; 64];
+        rt.backend_mut()
+            .read_va(1, dst_200 + size_200g - 64, &mut got_200_end)
+            .unwrap();
+        assert_eq!(got_200_end, sentinel_end);
+
+        // Sparse zero-fill over 200 GiB must clear populated pages in milliseconds without OOM
+        rt.ze_command_list_reset(cl).unwrap();
+        rt.ze_command_list_append_memory_fill(cl, dst_200, &[0u8], size_200g, None, &[])
+            .unwrap();
+        rt.ze_command_list_close(cl).unwrap();
+        rt.ze_command_queue_execute_command_lists(q, &[cl], None)
+            .unwrap();
+        let mut check_zero = [0xFFu8; 128];
+        rt.backend_mut()
+            .read_va(1, dst_200 + 16 * GIB - 64, &mut check_zero)
+            .unwrap();
+        assert_eq!(check_zero, [0u8; 128]);
+
+        rt.ze_mem_free(ctx, src_200).unwrap();
+        rt.ze_mem_free(ctx, dst_200).unwrap();
+
+        // Test 4: Overlapping upward shift > 16 GiB (dst > src) preserves data via reverse chunking
+        let overlap_alloc = rt
+            .ze_mem_alloc_device(ctx, &ddesc, 48 * GIB, PAGE_1G, d270_480)
+            .unwrap();
+        let overlap_len = 20 * GIB;
+        let overlap_dst = overlap_alloc + 8 * GIB + 17;
+        rt.backend_mut()
+            .write_va(1, overlap_alloc + 16 * GIB - 64, &sentinel_cross)
+            .unwrap();
+        rt.backend_mut()
+            .write_va(1, overlap_alloc + overlap_len - 64, &sentinel_end)
+            .unwrap();
+        rt.ze_command_list_reset(cl).unwrap();
+        rt.ze_command_list_append_memory_copy(
+            cl,
+            overlap_dst,
+            overlap_alloc,
+            overlap_len,
+            None,
+            &[],
+        )
+        .unwrap();
+        rt.ze_command_list_close(cl).unwrap();
+        rt.ze_command_queue_execute_command_lists(q, &[cl], None)
+            .unwrap();
+
+        let mut got_ov_mid = [0u8; 128];
+        let mut got_ov_end = [0u8; 64];
+        rt.backend_mut()
+            .read_va(1, overlap_dst + 16 * GIB - 64, &mut got_ov_mid)
+            .unwrap();
+        rt.backend_mut()
+            .read_va(1, overlap_dst + overlap_len - 64, &mut got_ov_end)
+            .unwrap();
+        assert_eq!(got_ov_mid, sentinel_cross);
+        assert_eq!(got_ov_end, sentinel_end);
+
+        rt.ze_mem_free(ctx, overlap_alloc).unwrap();
+        rt.ze_command_list_destroy(cl).unwrap();
+        rt.ze_command_queue_destroy(q).unwrap();
+        rt.ze_context_destroy(ctx).unwrap();
+    }
+
+    #[test]
+    fn virtual_xe_unaligned_overlapping_bcs_copy_matches_memmove() {
+        let mut rt = LevelZeroRuntime::new(VirtualXeBackend::default());
+        rt.ze_init(0).unwrap();
+        let drv = rt.ze_driver_get().unwrap()[0];
+        let d270_480 = rt.ze_device_get(drv).unwrap()[1];
+        let ctx = rt.ze_context_create(drv, &ZeContextDesc::default()).unwrap();
+        let ddesc = ZeDeviceMemAllocDesc::default();
+
+        let mut bcs_qdesc = ZeCommandQueueDesc::default();
+        bcs_qdesc.ordinal = 1;
+        let q = rt.ze_command_queue_create(ctx, d270_480, &bcs_qdesc).unwrap();
+        let cl = rt
+            .ze_command_list_create(ctx, d270_480, &ZeCommandListDesc::default())
+            .unwrap();
+
+        // Part A: < 16 GiB unaligned copy (1 MiB + 777) verified byte-for-byte vs copy_within
+        let len_small = (1usize << 20) + 777; // 1_049_353
+        let alloc_bytes = len_small + 8192;
+        let buf_va = rt
+            .ze_mem_alloc_device(ctx, &ddesc, alloc_bytes as u64, PAGE_4K, d270_480)
+            .unwrap();
+
+        let initial: Vec<u8> = (0..alloc_bytes)
+            .map(|i| {
+                let v = (i as u64).wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((v >> 24) ^ (v >> 48) ^ 0x3A) as u8
+            })
+            .collect();
+
+        for &shift in &[1usize, 4097usize] {
+            // Upward overlap (dst = src + shift)
+            rt.backend_mut().write_va(1, buf_va, &initial).unwrap();
+            let mut expected = initial.clone();
+            expected.copy_within(0..len_small, shift);
+
+            rt.ze_command_list_reset(cl).unwrap();
+            rt.ze_command_list_append_memory_copy(
+                cl,
+                buf_va + shift as u64,
+                buf_va,
+                len_small as u64,
+                None,
+                &[],
+            )
+            .unwrap();
+            rt.ze_command_list_close(cl).unwrap();
+            rt.ze_command_queue_execute_command_lists(q, &[cl], None)
+                .unwrap();
+
+            let mut got = vec![0u8; alloc_bytes];
+            rt.backend_mut().read_va(1, buf_va, &mut got).unwrap();
+            assert_eq!(got, expected, "upward overlap mismatch for len={len_small} shift={shift}");
+
+            // Downward overlap (dst = src - shift)
+            rt.backend_mut().write_va(1, buf_va, &initial).unwrap();
+            let mut expected_dn = initial.clone();
+            expected_dn.copy_within(shift..shift + len_small, 0);
+
+            rt.ze_command_list_reset(cl).unwrap();
+            rt.ze_command_list_append_memory_copy(
+                cl,
+                buf_va,
+                buf_va + shift as u64,
+                len_small as u64,
+                None,
+                &[],
+            )
+            .unwrap();
+            rt.ze_command_list_close(cl).unwrap();
+            rt.ze_command_queue_execute_command_lists(q, &[cl], None)
+                .unwrap();
+
+            let mut got_dn = vec![0u8; alloc_bytes];
+            rt.backend_mut().read_va(1, buf_va, &mut got_dn).unwrap();
+            assert_eq!(got_dn, expected_dn, "downward overlap mismatch for len={len_small} shift={shift}");
+        }
+        rt.ze_mem_free(ctx, buf_va).unwrap();
+
+        // Part B: > 16 GiB unaligned copy (16 GiB + 1 MiB + 777) with shift = 1 and shift = 4097
+        let len_big = 16 * GIB + (len_small as u64);
+        let big_va = rt
+            .ze_mem_alloc_device(ctx, &ddesc, len_big + 16384, PAGE_1G, d270_480)
+            .unwrap();
+
+        let make_region = |base_off: u64, count: usize| -> Vec<u8> {
+            (0..count)
+                .map(|i| {
+                    let k = base_off.wrapping_add(i as u64);
+                    let v = k.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(0x5A);
+                    ((v >> 32) ^ v) as u8
+                })
+                .collect()
+        };
+
+        let sentinel_offsets: Vec<(u64, usize)> = vec![
+            (0, 8192),
+            ((1u64 << 20) - 4096, 16384),           // around 1 MiB bulk/tail seam of second chunk
+            ((len_small as u64) - 4096, 16384),     // around chunk boundary (1_049_353)
+            (16 * GIB - 4096, 16384),               // around 16 GiB boundary
+            (len_big - 8192, 8192 + 4097),          // around end of copy
+        ];
+
+        for &shift in &[1u64, 4097u64] {
+            // Reset region to zero then populate sentinels
+            rt.ze_command_list_reset(cl).unwrap();
+            rt.ze_command_list_append_memory_fill(cl, big_va, &[0u8], len_big + 16384, None, &[])
+                .unwrap();
+            rt.ze_command_list_close(cl).unwrap();
+            rt.ze_command_queue_execute_command_lists(q, &[cl], None)
+                .unwrap();
+
+            for &(off, cnt) in &sentinel_offsets {
+                let data = make_region(off, cnt);
+                rt.backend_mut().write_va(1, big_va + off, &data).unwrap();
+            }
+
+            // Upward overlap (dst = src + shift)
+            rt.ze_command_list_reset(cl).unwrap();
+            rt.ze_command_list_append_memory_copy(
+                cl,
+                big_va + shift,
+                big_va,
+                len_big,
+                None,
+                &[],
+            )
+            .unwrap();
+            rt.ze_command_list_close(cl).unwrap();
+            rt.ze_command_queue_execute_command_lists(q, &[cl], None)
+                .unwrap();
+
+            for &(off, cnt) in &sentinel_offsets {
+                let check_len = cnt.min((len_big - off) as usize);
+                let expected = make_region(off, check_len);
+                let mut got = vec![0u8; check_len];
+                rt.backend_mut()
+                    .read_va(1, big_va + shift + off, &mut got)
+                    .unwrap();
+                assert_eq!(
+                    got, expected,
+                    ">16 GiB upward overlap mismatch at off={off} shift={shift}"
+                );
+            }
+
+            // Downward overlap (dst = src - shift)
+            rt.ze_command_list_reset(cl).unwrap();
+            rt.ze_command_list_append_memory_fill(cl, big_va, &[0u8], len_big + 16384, None, &[])
+                .unwrap();
+            rt.ze_command_list_close(cl).unwrap();
+            rt.ze_command_queue_execute_command_lists(q, &[cl], None)
+                .unwrap();
+
+            for &(off, cnt) in &sentinel_offsets {
+                let data = make_region(off + shift, cnt);
+                rt.backend_mut()
+                    .write_va(1, big_va + off + shift, &data)
+                    .unwrap();
+            }
+
+            rt.ze_command_list_reset(cl).unwrap();
+            rt.ze_command_list_append_memory_copy(
+                cl,
+                big_va,
+                big_va + shift,
+                len_big,
+                None,
+                &[],
+            )
+            .unwrap();
+            rt.ze_command_list_close(cl).unwrap();
+            rt.ze_command_queue_execute_command_lists(q, &[cl], None)
+                .unwrap();
+
+            for &(off, cnt) in &sentinel_offsets {
+                let check_len = cnt.min((len_big - off) as usize);
+                let expected = make_region(off + shift, check_len);
+                let mut got = vec![0u8; check_len];
+                rt.backend_mut().read_va(1, big_va + off, &mut got).unwrap();
+                assert_eq!(
+                    got, expected,
+                    ">16 GiB downward overlap mismatch at off={off} shift={shift}"
+                );
+            }
+        }
+
+        rt.ze_mem_free(ctx, big_va).unwrap();
+        rt.ze_command_list_destroy(cl).unwrap();
+        rt.ze_command_queue_destroy(q).unwrap();
+        rt.ze_context_destroy(ctx).unwrap();
     }
 }

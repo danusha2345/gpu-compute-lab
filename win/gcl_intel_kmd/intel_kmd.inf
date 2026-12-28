@@ -1,0 +1,72 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%ManufacturerName%
+CatalogFile=gcl_intel_kmd.cat
+DriverVer=12/28/2026,0.6.0.1
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+gcl_intel_kmd.sys = 1,,
+
+[Manufacturer]
+%ManufacturerName%=Standard,NTamd64
+
+[Standard.NTamd64]
+; Battlemage (Xe2)
+%DeviceDesc%=GclIntelKmd_Device, PCI\VEN_8086&DEV_E20B
+%DeviceDesc%=GclIntelKmd_Device, PCI\VEN_8086&DEV_E20C
+%DeviceDesc%=GclIntelKmd_Device, PCI\VEN_8086&DEV_E211
+%DeviceDesc%=GclIntelKmd_Device, PCI\VEN_8086&DEV_E212
+%DeviceDesc%=GclIntelKmd_Device, PCI\VEN_8086&DEV_E221
+%DeviceDesc%=GclIntelKmd_Device, PCI\VEN_8086&DEV_E223
+; Xe3P D270 / Server / Pro
+%DeviceDesc%=GclIntelKmd_Device, PCI\VEN_8086&DEV_D270
+%DeviceDesc%=GclIntelKmd_Device, PCI\VEN_8086&DEV_D271
+%DeviceDesc%=GclIntelKmd_Device, PCI\VEN_8086&DEV_E3C0
+%DeviceDesc%=GclIntelKmd_Device, PCI\VEN_8086&DEV_E3D0
+; Alchemist (Xe-HPG)
+%DeviceDesc%=GclIntelKmd_Device, PCI\VEN_8086&DEV_56A0
+%DeviceDesc%=GclIntelKmd_Device, PCI\VEN_8086&DEV_56A1
+; Data Center GPU Flex (ATS-M)
+%DeviceDesc%=GclIntelKmd_Device, PCI\VEN_8086&DEV_56C0
+%DeviceDesc%=GclIntelKmd_Device, PCI\VEN_8086&DEV_56C1
+; Data Center GPU Max (Xe-HPC Ponte Vecchio)
+%DeviceDesc%=GclIntelKmd_Device, PCI\VEN_8086&DEV_0BD5
+%DeviceDesc%=GclIntelKmd_Device, PCI\VEN_8086&DEV_0BD6
+
+[GclIntelKmd_Device.NT]
+CopyFiles=Drivers_Dir
+
+[Drivers_Dir]
+gcl_intel_kmd.sys
+
+[GclIntelKmd_Device.NT.Services]
+AddService = gcl_intel_kmd,%SPSVCINST_ASSOCSERVICE%, GclIntelKmd_Service_Inst
+
+[GclIntelKmd_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 3               ; SERVICE_DEMAND_START
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\gcl_intel_kmd.sys
+
+[GclIntelKmd_Device.NT.Wdf]
+KmdfService = gcl_intel_kmd, GclIntelKmd_wdfsect
+
+[GclIntelKmd_wdfsect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE= 0x00000002
+ManufacturerName="GCL6 Project"
+DiskName="GCL6 Intel Xe KMDF Installation Disk"
+DeviceDesc="GCL6 Intel Xe Compute KMDF Device"
+ServiceDesc="GCL6 Intel Xe Compute KMDF Service"

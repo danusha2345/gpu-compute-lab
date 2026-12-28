@@ -2,18 +2,20 @@
 //!
 //! All exported symbols validate null pointers and null handles safely before dereferencing.
 
+use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::collections::BTreeMap;
 use std::ffi::{CStr, c_void};
 use std::sync::{Mutex, OnceLock};
 
 use crate::level_zero::{
     CommandListHandle, CommandQueueHandle, ContextHandle, DeviceHandle, DriverHandle, EventHandle,
     EventPoolHandle, FenceHandle, KernelHandle, LevelZeroRuntime, MockXeBackend, ModuleHandle,
-    ZeCommandListDesc, ZeCommandQueueDesc, ZeCommandQueueGroupProperties, ZeContextDesc,
+    XeBackend, ZeCommandListDesc, ZeCommandQueueDesc, ZeCommandQueueGroupProperties, ZeContextDesc,
     ZeDeviceMemAllocDesc, ZeDeviceMemoryProperties, ZeDeviceP2pProperties, ZeDeviceProperties,
-    ZeEventDesc,
-    ZeEventPoolDesc, ZeFenceDesc, ZeGroupCount, ZeHostMemAllocDesc, ZeKernelDesc,
+    ZeEventDesc, ZeEventPoolDesc, ZeFenceDesc, ZeGroupCount, ZeHostMemAllocDesc, ZeKernelDesc,
     ZeMemoryAllocProperties, ZeModuleDesc, ZeResult,
 };
+use crate::virtual_xe::VirtualXeBackend;
 
 pub type ZeDriverHandle = *mut c_void;
 pub type ZeDeviceHandle = *mut c_void;
@@ -26,10 +28,1051 @@ pub type ZeEventPoolHandle = *mut c_void;
 pub type ZeEventHandle = *mut c_void;
 pub type ZeFenceHandle = *mut c_void;
 
-static RUNTIME: OnceLock<Mutex<LevelZeroRuntime<MockXeBackend>>> = OnceLock::new();
+#[derive(Debug, Clone)]
+struct HostAllocMapping {
+    os_ptr: usize,
+    size: usize,
+    layout: Layout,
+    virt_va: u64,
+}
 
-fn runtime() -> &'static Mutex<LevelZeroRuntime<MockXeBackend>> {
-    RUNTIME.get_or_init(|| Mutex::new(LevelZeroRuntime::default()))
+#[derive(Debug, Clone)]
+enum HostSyncDir {
+    OsToVirt {
+        os_ptr: usize,
+        virt_va: u64,
+        size: usize,
+        is_registered: bool,
+    },
+    VirtToOs {
+        os_ptr: usize,
+        virt_va: u64,
+        size: usize,
+        is_registered: bool,
+    },
+}
+
+#[derive(Debug, Default)]
+struct PendingHostBridge {
+    syncs: Vec<HostSyncDir>,
+    temp_vas: Vec<u64>,
+}
+
+struct VirtualXeFfiState {
+    rt: LevelZeroRuntime<VirtualXeBackend>,
+    host_allocs: BTreeMap<usize, HostAllocMapping>,
+    cmd_list_bridges: BTreeMap<u64, PendingHostBridge>,
+    immediate_lists: BTreeMap<u64, usize>,
+    list_devices: BTreeMap<u64, usize>,
+    queue_devices: BTreeMap<u64, usize>,
+}
+
+impl Drop for VirtualXeFfiState {
+    fn drop(&mut self) {
+        let mappings: Vec<HostAllocMapping> = std::mem::take(&mut self.host_allocs)
+            .into_values()
+            .collect();
+        for m in mappings {
+            unsafe {
+                dealloc(m.os_ptr as *mut u8, m.layout);
+            }
+        }
+    }
+}
+
+impl VirtualXeFfiState {
+    fn new() -> Self {
+        Self {
+            rt: LevelZeroRuntime::new(VirtualXeBackend::default()),
+            host_allocs: BTreeMap::new(),
+            cmd_list_bridges: BTreeMap::new(),
+            immediate_lists: BTreeMap::new(),
+            list_devices: BTreeMap::new(),
+            queue_devices: BTreeMap::new(),
+        }
+    }
+
+    fn device_index_for_handle(&self, device: DeviceHandle) -> Result<usize, ZeResult> {
+        let raw = device.raw().checked_sub(0x1100).ok_or(ZeResult::ErrorInvalidArgument)?;
+        Ok(raw as usize)
+    }
+
+    /// Resolves `addr` against registered OS host allocations (`zeMemAllocHost`).
+    /// Returns `Ok(Some((virt_va, os_addr)))` if inside a registered host allocation,
+    /// `Ok(None)` if not inside any registered host allocation, or `Err(ErrorInvalidSize)`
+    /// if `addr` is inside a registered host allocation but `[addr, addr + size)` overruns it.
+    fn resolve_host_ptr(&self, addr: u64, size: u64) -> Result<Option<(u64, usize)>, ZeResult> {
+        let Ok(addr_usize) = usize::try_from(addr) else {
+            return Ok(None);
+        };
+        let Some((&base, mapping)) = self.host_allocs.range(..=addr_usize).next_back() else {
+            return Ok(None);
+        };
+        let rel = addr_usize - base;
+        if rel >= mapping.size {
+            return Ok(None);
+        }
+        let sz = usize::try_from(size).map_err(|_| ZeResult::ErrorInvalidSize)?;
+        let end = rel.checked_add(sz).ok_or(ZeResult::ErrorInvalidSize)?;
+        if end > mapping.size {
+            return Err(ZeResult::ErrorInvalidSize);
+        }
+        Ok(Some((mapping.virt_va + (rel as u64), addr_usize)))
+    }
+
+    fn is_registered_range_alive(&self, os_ptr: usize, size: usize) -> bool {
+        let Some((&base, mapping)) = self.host_allocs.range(..=os_ptr).next_back() else {
+            return false;
+        };
+        let rel = os_ptr - base;
+        rel < mapping.size && rel.saturating_add(size) <= mapping.size
+    }
+
+    fn free_temp_vas(&mut self, temp_vas: Vec<u64>) {
+        for va in temp_vas {
+            let _ = self.rt.backend_mut().free_mem(va);
+        }
+    }
+
+    fn free_bridge_temps(&mut self, bridge: PendingHostBridge) {
+        self.free_temp_vas(bridge.temp_vas);
+    }
+
+    fn sync_immediate_virt_to_os(
+        &mut self,
+        dev_idx: usize,
+        local_syncs: Vec<HostSyncDir>,
+        local_temps: Vec<u64>,
+    ) -> Result<(), ZeResult> {
+        let mut res = Ok(());
+        for sync in local_syncs {
+            if let HostSyncDir::VirtToOs {
+                os_ptr,
+                virt_va,
+                size: sz,
+                ..
+            } = sync
+            {
+                let out_slice = unsafe { std::slice::from_raw_parts_mut(os_ptr as *mut u8, sz) };
+                if let Err(e) = self.rt.backend_mut().read_va(dev_idx, virt_va, out_slice) {
+                    res = Err(e);
+                    break;
+                }
+            }
+        }
+        self.free_temp_vas(local_temps);
+        res
+    }
+
+    fn ze_mem_alloc_host(
+        &mut self,
+        ctx: ContextHandle,
+        desc: &ZeHostMemAllocDesc,
+        size: u64,
+        alignment: u64,
+    ) -> Result<u64, ZeResult> {
+        let virt_va = self.rt.ze_mem_alloc_host(ctx, desc, size, alignment)?;
+        let alloc_size = match usize::try_from(size) {
+            Ok(s) if s > 0 => s,
+            _ => {
+                let _ = self.rt.ze_mem_free(ctx, virt_va);
+                return Err(ZeResult::ErrorOutOfHostMemory);
+            }
+        };
+        let eff_align = if alignment == 0 {
+            4096usize
+        } else {
+            match usize::try_from(alignment) {
+                Ok(a) if a.is_power_of_two() => a.max(std::mem::align_of::<u64>()),
+                _ => {
+                    let _ = self.rt.ze_mem_free(ctx, virt_va);
+                    return Err(ZeResult::ErrorUnsupportedAlignment);
+                }
+            }
+        };
+        let Ok(layout) = Layout::from_size_align(alloc_size, eff_align) else {
+            let _ = self.rt.ze_mem_free(ctx, virt_va);
+            return Err(ZeResult::ErrorOutOfHostMemory);
+        };
+        let os_ptr = unsafe { alloc_zeroed(layout) };
+        if os_ptr.is_null() {
+            let _ = self.rt.ze_mem_free(ctx, virt_va);
+            return Err(ZeResult::ErrorOutOfHostMemory);
+        }
+        let os_addr = os_ptr as usize;
+        self.host_allocs.insert(
+            os_addr,
+            HostAllocMapping {
+                os_ptr: os_addr,
+                size: alloc_size,
+                layout,
+                virt_va,
+            },
+        );
+        Ok(os_addr as u64)
+    }
+
+    fn ze_mem_free(&mut self, ctx: ContextHandle, ptr: u64) -> Result<(), ZeResult> {
+        if let Ok(addr) = usize::try_from(ptr) {
+            if let Some(mapping) = self.host_allocs.remove(&addr) {
+                let res = self.rt.ze_mem_free(ctx, mapping.virt_va);
+                unsafe {
+                    dealloc(mapping.os_ptr as *mut u8, mapping.layout);
+                }
+                return res;
+            }
+        }
+        self.rt.ze_mem_free(ctx, ptr)
+    }
+
+    fn ze_mem_get_alloc_properties(
+        &self,
+        ctx: ContextHandle,
+        ptr: u64,
+    ) -> Result<(ZeMemoryAllocProperties, Option<DeviceHandle>), ZeResult> {
+        let translated = match self.resolve_host_ptr(ptr, 1) {
+            Ok(Some((virt_va, _))) => virt_va,
+            _ => ptr,
+        };
+        self.rt.ze_mem_get_alloc_properties(ctx, translated)
+    }
+
+    fn ze_kernel_set_argument_value(
+        &mut self,
+        kernel: KernelHandle,
+        arg_index: u32,
+        bytes: &[u8],
+    ) -> Result<(), ZeResult> {
+        if bytes.len() == 8 {
+            let val = u64::from_le_bytes(bytes.try_into().unwrap());
+            if let Ok(Some((virt_va, _))) = self.resolve_host_ptr(val, 1) {
+                // Sync the registered host allocation into VirtualXe memory so kernel reads see host writes.
+                let base_info = self
+                    .host_allocs
+                    .range(..=(val as usize))
+                    .next_back()
+                    .map(|(_, m)| (m.os_ptr, m.virt_va, m.size));
+                if let Some((os_ptr, base_va, sz)) = base_info {
+                    let slice = unsafe { std::slice::from_raw_parts(os_ptr as *const u8, sz) };
+                    let _ = self.rt.backend_mut().write_va(0, base_va, slice);
+                }
+                return self
+                    .rt
+                    .ze_kernel_set_argument_value(kernel, arg_index, &virt_va.to_le_bytes());
+            }
+        }
+        self.rt.ze_kernel_set_argument_value(kernel, arg_index, bytes)
+    }
+
+    fn ze_command_queue_create(
+        &mut self,
+        ctx: ContextHandle,
+        dev: DeviceHandle,
+        desc: &ZeCommandQueueDesc,
+    ) -> Result<CommandQueueHandle, ZeResult> {
+        let dev_idx = self.device_index_for_handle(dev)?;
+        let q = self.rt.ze_command_queue_create(ctx, dev, desc)?;
+        self.queue_devices.insert(q.raw(), dev_idx);
+        Ok(q)
+    }
+
+    fn ze_command_queue_destroy(&mut self, q: CommandQueueHandle) -> Result<(), ZeResult> {
+        let res = self.rt.ze_command_queue_destroy(q);
+        if res.is_ok() {
+            self.queue_devices.remove(&q.raw());
+        }
+        res
+    }
+
+    fn ze_command_list_create(
+        &mut self,
+        ctx: ContextHandle,
+        dev: DeviceHandle,
+        desc: &ZeCommandListDesc,
+    ) -> Result<CommandListHandle, ZeResult> {
+        let dev_idx = self.device_index_for_handle(dev)?;
+        let list = self.rt.ze_command_list_create(ctx, dev, desc)?;
+        self.list_devices.insert(list.raw(), dev_idx);
+        Ok(list)
+    }
+
+    fn ze_command_list_create_immediate(
+        &mut self,
+        ctx: ContextHandle,
+        dev: DeviceHandle,
+        altdesc: &ZeCommandQueueDesc,
+    ) -> Result<CommandListHandle, ZeResult> {
+        let dev_idx = self.device_index_for_handle(dev)?;
+        let list = self.rt.ze_command_list_create_immediate(ctx, dev, altdesc)?;
+        self.list_devices.insert(list.raw(), dev_idx);
+        self.immediate_lists.insert(list.raw(), dev_idx);
+        Ok(list)
+    }
+
+    fn ze_command_list_reset(&mut self, list: CommandListHandle) -> Result<(), ZeResult> {
+        let res = self.rt.ze_command_list_reset(list);
+        if res.is_ok() {
+            if let Some(bridge) = self.cmd_list_bridges.remove(&list.raw()) {
+                self.free_bridge_temps(bridge);
+            }
+        }
+        res
+    }
+
+    fn ze_command_list_destroy(&mut self, list: CommandListHandle) -> Result<(), ZeResult> {
+        let res = self.rt.ze_command_list_destroy(list);
+        if res.is_ok() {
+            self.list_devices.remove(&list.raw());
+            self.immediate_lists.remove(&list.raw());
+            if let Some(bridge) = self.cmd_list_bridges.remove(&list.raw()) {
+                self.free_bridge_temps(bridge);
+            }
+        }
+        res
+    }
+
+    fn resolve_copy_src(
+        &mut self,
+        dev_idx: usize,
+        src: u64,
+        size: u64,
+        local_temps: &mut Vec<u64>,
+        local_syncs: &mut Vec<HostSyncDir>,
+    ) -> Result<u64, ZeResult> {
+        if let Some((virt_va, os_addr)) = self.resolve_host_ptr(src, size)? {
+            let sz = size as usize;
+            let slice = unsafe { std::slice::from_raw_parts(os_addr as *const u8, sz) };
+            self.rt.backend_mut().write_va(dev_idx, virt_va, slice)?;
+            local_syncs.push(HostSyncDir::OsToVirt {
+                os_ptr: os_addr,
+                virt_va,
+                size: sz,
+                is_registered: true,
+            });
+            return Ok(virt_va);
+        }
+        if self.rt.backend().query_alloc(src).is_some() {
+            return Ok(src);
+        }
+        // Unregistered OS heap/stack pointer staging
+        let sz = usize::try_from(size).map_err(|_| ZeResult::ErrorOutOfHostMemory)?;
+        let os_addr = usize::try_from(src).map_err(|_| ZeResult::ErrorInvalidArgument)?;
+        let temp_va = self.rt.backend_mut().alloc_host(size, 4096)?;
+        local_temps.push(temp_va);
+        let slice = unsafe { std::slice::from_raw_parts(os_addr as *const u8, sz) };
+        self.rt.backend_mut().write_va(dev_idx, temp_va, slice)?;
+        Ok(temp_va)
+    }
+
+    fn resolve_copy_dst(
+        &mut self,
+        dst: u64,
+        size: u64,
+        local_temps: &mut Vec<u64>,
+        local_syncs: &mut Vec<HostSyncDir>,
+    ) -> Result<u64, ZeResult> {
+        if let Some((virt_va, os_addr)) = self.resolve_host_ptr(dst, size)? {
+            local_syncs.push(HostSyncDir::VirtToOs {
+                os_ptr: os_addr,
+                virt_va,
+                size: size as usize,
+                is_registered: true,
+            });
+            return Ok(virt_va);
+        }
+        if self.rt.backend().query_alloc(dst).is_some() {
+            return Ok(dst);
+        }
+        // Unregistered OS heap/stack pointer staging
+        let sz = usize::try_from(size).map_err(|_| ZeResult::ErrorOutOfHostMemory)?;
+        let os_addr = usize::try_from(dst).map_err(|_| ZeResult::ErrorInvalidArgument)?;
+        let temp_va = self.rt.backend_mut().alloc_host(size, 4096)?;
+        local_temps.push(temp_va);
+        local_syncs.push(HostSyncDir::VirtToOs {
+            os_ptr: os_addr,
+            virt_va: temp_va,
+            size: sz,
+            is_registered: false,
+        });
+        Ok(temp_va)
+    }
+
+    fn ze_command_list_append_memory_copy(
+        &mut self,
+        list: CommandListHandle,
+        dst: u64,
+        src: u64,
+        size: u64,
+        signal: Option<EventHandle>,
+        wait_events: &[EventHandle],
+    ) -> Result<(), ZeResult> {
+        if size == 0 {
+            return self
+                .rt
+                .ze_command_list_append_memory_copy(list, dst, src, 0, signal, wait_events);
+        }
+        let dev_idx = *self
+            .list_devices
+            .get(&list.raw())
+            .ok_or(ZeResult::ErrorInvalidArgument)?;
+        let mut local_temps = Vec::new();
+        let mut local_syncs = Vec::new();
+
+        let resolved_src = match self.resolve_copy_src(dev_idx, src, size, &mut local_temps, &mut local_syncs) {
+            Ok(va) => va,
+            Err(e) => {
+                self.free_temp_vas(local_temps);
+                return Err(e);
+            }
+        };
+        let resolved_dst = match self.resolve_copy_dst(dst, size, &mut local_temps, &mut local_syncs) {
+            Ok(va) => va,
+            Err(e) => {
+                self.free_temp_vas(local_temps);
+                return Err(e);
+            }
+        };
+
+        let res = self.rt.ze_command_list_append_memory_copy(
+            list,
+            resolved_dst,
+            resolved_src,
+            size,
+            signal,
+            wait_events,
+        );
+        if let Err(e) = res {
+            self.free_temp_vas(local_temps);
+            return Err(e);
+        }
+
+        if self.immediate_lists.contains_key(&list.raw()) {
+            return self.sync_immediate_virt_to_os(dev_idx, local_syncs, local_temps);
+        } else if !local_syncs.is_empty() || !local_temps.is_empty() {
+            let bridge = self.cmd_list_bridges.entry(list.raw()).or_default();
+            bridge.syncs.extend(local_syncs);
+            bridge.temp_vas.extend(local_temps);
+        }
+        Ok(())
+    }
+
+    fn ze_command_list_append_memory_fill(
+        &mut self,
+        list: CommandListHandle,
+        ptr: u64,
+        pattern: &[u8],
+        size: u64,
+        signal: Option<EventHandle>,
+        wait_events: &[EventHandle],
+    ) -> Result<(), ZeResult> {
+        if size == 0 {
+            return self
+                .rt
+                .ze_command_list_append_memory_fill(list, ptr, pattern, 0, signal, wait_events);
+        }
+        let dev_idx = *self
+            .list_devices
+            .get(&list.raw())
+            .ok_or(ZeResult::ErrorInvalidArgument)?;
+        let mut local_temps = Vec::new();
+        let mut local_syncs = Vec::new();
+
+        let resolved_dst = match self.resolve_copy_dst(ptr, size, &mut local_temps, &mut local_syncs) {
+            Ok(va) => va,
+            Err(e) => {
+                self.free_temp_vas(local_temps);
+                return Err(e);
+            }
+        };
+
+        let res = self.rt.ze_command_list_append_memory_fill(
+            list,
+            resolved_dst,
+            pattern,
+            size,
+            signal,
+            wait_events,
+        );
+        if let Err(e) = res {
+            self.free_temp_vas(local_temps);
+            return Err(e);
+        }
+
+        if self.immediate_lists.contains_key(&list.raw()) {
+            return self.sync_immediate_virt_to_os(dev_idx, local_syncs, local_temps);
+        } else if !local_syncs.is_empty() || !local_temps.is_empty() {
+            let bridge = self.cmd_list_bridges.entry(list.raw()).or_default();
+            bridge.syncs.extend(local_syncs);
+            bridge.temp_vas.extend(local_temps);
+        }
+        Ok(())
+    }
+
+    fn ze_command_queue_execute_command_lists(
+        &mut self,
+        queue: CommandQueueHandle,
+        lists: &[CommandListHandle],
+        fence: Option<FenceHandle>,
+    ) -> Result<(), ZeResult> {
+        let mut pre_syncs: Vec<(usize, usize, u64, usize)> = Vec::new();
+        let mut post_syncs: Vec<(usize, usize, u64, usize, bool)> = Vec::new();
+        for list in lists {
+            let Some(&dev_idx) = self.list_devices.get(&list.raw()) else {
+                continue;
+            };
+            if let Some(bridge) = self.cmd_list_bridges.get(&list.raw()) {
+                for s in &bridge.syncs {
+                    match *s {
+                        HostSyncDir::OsToVirt {
+                            os_ptr,
+                            virt_va,
+                            size,
+                            is_registered,
+                        } => {
+                            if is_registered && self.is_registered_range_alive(os_ptr, size) {
+                                pre_syncs.push((dev_idx, os_ptr, virt_va, size));
+                            }
+                        }
+                        HostSyncDir::VirtToOs {
+                            os_ptr,
+                            virt_va,
+                            size,
+                            is_registered,
+                        } => {
+                            post_syncs.push((dev_idx, os_ptr, virt_va, size, is_registered));
+                        }
+                    }
+                }
+            }
+        }
+
+        for (dev_idx, os_ptr, virt_va, size) in pre_syncs {
+            let slice = unsafe { std::slice::from_raw_parts(os_ptr as *const u8, size) };
+            self.rt.backend_mut().write_va(dev_idx, virt_va, slice)?;
+        }
+
+        self.rt
+            .ze_command_queue_execute_command_lists(queue, lists, fence)?;
+
+        for (dev_idx, os_ptr, virt_va, size, is_registered) in post_syncs {
+            if !is_registered || self.is_registered_range_alive(os_ptr, size) {
+                let out_slice = unsafe { std::slice::from_raw_parts_mut(os_ptr as *mut u8, size) };
+                self.rt.backend_mut().read_va(dev_idx, virt_va, out_slice)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+enum FfiXeRuntime {
+    Mock(LevelZeroRuntime<MockXeBackend>),
+    VirtualXe(Box<VirtualXeFfiState>),
+}
+
+impl FfiXeRuntime {
+    fn from_env() -> Self {
+        let virtual_env = std::env::var("GCL_INTEL_VIRTUAL_XE").ok();
+        let backend_env = std::env::var("GCL_INTEL_BACKEND").ok();
+        if should_use_virtual_xe_from(virtual_env.as_deref(), backend_env.as_deref()) {
+            Self::new_virtual_xe()
+        } else {
+            Self::Mock(LevelZeroRuntime::default())
+        }
+    }
+
+    fn new_virtual_xe() -> Self {
+        Self::VirtualXe(Box::new(VirtualXeFfiState::new()))
+    }
+
+    fn ze_init(&mut self, flags: u32) -> Result<(), ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_init(flags),
+            Self::VirtualXe(st) => st.rt.ze_init(flags),
+        }
+    }
+
+    fn ze_driver_get(&self) -> Result<Vec<DriverHandle>, ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_driver_get(),
+            Self::VirtualXe(st) => st.rt.ze_driver_get(),
+        }
+    }
+
+    fn ze_device_get(&self, drv: DriverHandle) -> Result<Vec<DeviceHandle>, ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_device_get(drv),
+            Self::VirtualXe(st) => st.rt.ze_device_get(drv),
+        }
+    }
+
+    fn ze_device_get_properties(&self, dev: DeviceHandle) -> Result<ZeDeviceProperties, ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_device_get_properties(dev),
+            Self::VirtualXe(st) => st.rt.ze_device_get_properties(dev),
+        }
+    }
+
+    fn ze_device_get_memory_properties(
+        &self,
+        dev: DeviceHandle,
+    ) -> Result<Vec<ZeDeviceMemoryProperties>, ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_device_get_memory_properties(dev),
+            Self::VirtualXe(st) => st.rt.ze_device_get_memory_properties(dev),
+        }
+    }
+
+    fn ze_device_get_command_queue_group_properties(
+        &self,
+        dev: DeviceHandle,
+    ) -> Result<Vec<ZeCommandQueueGroupProperties>, ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_device_get_command_queue_group_properties(dev),
+            Self::VirtualXe(st) => st.rt.ze_device_get_command_queue_group_properties(dev),
+        }
+    }
+
+    fn ze_device_can_access_peer(
+        &self,
+        dev: DeviceHandle,
+        peer: DeviceHandle,
+    ) -> Result<bool, ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_device_can_access_peer(dev, peer),
+            Self::VirtualXe(st) => st.rt.ze_device_can_access_peer(dev, peer),
+        }
+    }
+
+    fn ze_device_get_p2p_properties(
+        &self,
+        dev: DeviceHandle,
+        peer: DeviceHandle,
+    ) -> Result<ZeDeviceP2pProperties, ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_device_get_p2p_properties(dev, peer),
+            Self::VirtualXe(st) => st.rt.ze_device_get_p2p_properties(dev, peer),
+        }
+    }
+
+    fn ze_context_create(
+        &mut self,
+        drv: DriverHandle,
+        desc: &ZeContextDesc,
+    ) -> Result<ContextHandle, ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_context_create(drv, desc),
+            Self::VirtualXe(st) => st.rt.ze_context_create(drv, desc),
+        }
+    }
+
+    fn ze_context_destroy(&mut self, ctx: ContextHandle) -> Result<(), ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_context_destroy(ctx),
+            Self::VirtualXe(st) => st.rt.ze_context_destroy(ctx),
+        }
+    }
+
+    fn ze_mem_alloc_device(
+        &mut self,
+        ctx: ContextHandle,
+        desc: &ZeDeviceMemAllocDesc,
+        size: u64,
+        alignment: u64,
+        dev: DeviceHandle,
+    ) -> Result<u64, ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_mem_alloc_device(ctx, desc, size, alignment, dev),
+            Self::VirtualXe(st) => st.rt.ze_mem_alloc_device(ctx, desc, size, alignment, dev),
+        }
+    }
+
+    fn ze_mem_alloc_host(
+        &mut self,
+        ctx: ContextHandle,
+        desc: &ZeHostMemAllocDesc,
+        size: u64,
+        alignment: u64,
+    ) -> Result<u64, ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_mem_alloc_host(ctx, desc, size, alignment),
+            Self::VirtualXe(st) => st.ze_mem_alloc_host(ctx, desc, size, alignment),
+        }
+    }
+
+    fn ze_mem_alloc_shared(
+        &mut self,
+        ctx: ContextHandle,
+        ddesc: &ZeDeviceMemAllocDesc,
+        hdesc: &ZeHostMemAllocDesc,
+        size: u64,
+        alignment: u64,
+        dev: DeviceHandle,
+    ) -> Result<u64, ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_mem_alloc_shared(ctx, ddesc, hdesc, size, alignment, dev),
+            Self::VirtualXe(st) => st.rt.ze_mem_alloc_shared(ctx, ddesc, hdesc, size, alignment, dev),
+        }
+    }
+
+    fn ze_mem_get_alloc_properties(
+        &self,
+        ctx: ContextHandle,
+        ptr: u64,
+    ) -> Result<(ZeMemoryAllocProperties, Option<DeviceHandle>), ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_mem_get_alloc_properties(ctx, ptr),
+            Self::VirtualXe(st) => st.ze_mem_get_alloc_properties(ctx, ptr),
+        }
+    }
+
+    fn ze_mem_free(&mut self, ctx: ContextHandle, ptr: u64) -> Result<(), ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_mem_free(ctx, ptr),
+            Self::VirtualXe(st) => st.ze_mem_free(ctx, ptr),
+        }
+    }
+
+    fn ze_module_create(
+        &mut self,
+        ctx: ContextHandle,
+        dev: DeviceHandle,
+        format: crate::level_zero::ZeModuleFormat,
+        bytes: &[u8],
+    ) -> Result<ModuleHandle, ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_module_create(ctx, dev, format, bytes),
+            Self::VirtualXe(st) => st.rt.ze_module_create(ctx, dev, format, bytes),
+        }
+    }
+
+    fn ze_module_destroy(&mut self, module: ModuleHandle) -> Result<(), ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_module_destroy(module),
+            Self::VirtualXe(st) => st.rt.ze_module_destroy(module),
+        }
+    }
+
+    fn ze_kernel_create(&mut self, module: ModuleHandle, name: &str) -> Result<KernelHandle, ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_kernel_create(module, name),
+            Self::VirtualXe(st) => st.rt.ze_kernel_create(module, name),
+        }
+    }
+
+    fn ze_kernel_destroy(&mut self, kernel: KernelHandle) -> Result<(), ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_kernel_destroy(kernel),
+            Self::VirtualXe(st) => st.rt.ze_kernel_destroy(kernel),
+        }
+    }
+
+    fn ze_kernel_set_group_size(
+        &mut self,
+        kernel: KernelHandle,
+        x: u32,
+        y: u32,
+        z: u32,
+    ) -> Result<(), ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_kernel_set_group_size(kernel, x, y, z),
+            Self::VirtualXe(st) => st.rt.ze_kernel_set_group_size(kernel, x, y, z),
+        }
+    }
+
+    fn ze_kernel_set_argument_value(
+        &mut self,
+        kernel: KernelHandle,
+        arg_index: u32,
+        bytes: &[u8],
+    ) -> Result<(), ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_kernel_set_argument_value(kernel, arg_index, bytes),
+            Self::VirtualXe(st) => st.ze_kernel_set_argument_value(kernel, arg_index, bytes),
+        }
+    }
+
+    fn ze_command_queue_create(
+        &mut self,
+        ctx: ContextHandle,
+        dev: DeviceHandle,
+        desc: &ZeCommandQueueDesc,
+    ) -> Result<CommandQueueHandle, ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_command_queue_create(ctx, dev, desc),
+            Self::VirtualXe(st) => st.ze_command_queue_create(ctx, dev, desc),
+        }
+    }
+
+    fn ze_command_queue_destroy(&mut self, q: CommandQueueHandle) -> Result<(), ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_command_queue_destroy(q),
+            Self::VirtualXe(st) => st.ze_command_queue_destroy(q),
+        }
+    }
+
+    fn ze_command_queue_execute_command_lists(
+        &mut self,
+        queue: CommandQueueHandle,
+        lists: &[CommandListHandle],
+        fence: Option<FenceHandle>,
+    ) -> Result<(), ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_command_queue_execute_command_lists(queue, lists, fence),
+            Self::VirtualXe(st) => st.ze_command_queue_execute_command_lists(queue, lists, fence),
+        }
+    }
+
+    fn ze_command_queue_synchronize(
+        &mut self,
+        queue: CommandQueueHandle,
+        timeout: u64,
+    ) -> Result<(), ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_command_queue_synchronize(queue, timeout),
+            Self::VirtualXe(st) => st.rt.ze_command_queue_synchronize(queue, timeout),
+        }
+    }
+
+    fn ze_command_list_create(
+        &mut self,
+        ctx: ContextHandle,
+        dev: DeviceHandle,
+        desc: &ZeCommandListDesc,
+    ) -> Result<CommandListHandle, ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_command_list_create(ctx, dev, desc),
+            Self::VirtualXe(st) => st.ze_command_list_create(ctx, dev, desc),
+        }
+    }
+
+    fn ze_command_list_create_immediate(
+        &mut self,
+        ctx: ContextHandle,
+        dev: DeviceHandle,
+        altdesc: &ZeCommandQueueDesc,
+    ) -> Result<CommandListHandle, ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_command_list_create_immediate(ctx, dev, altdesc),
+            Self::VirtualXe(st) => st.ze_command_list_create_immediate(ctx, dev, altdesc),
+        }
+    }
+
+    fn ze_command_list_destroy(&mut self, list: CommandListHandle) -> Result<(), ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_command_list_destroy(list),
+            Self::VirtualXe(st) => st.ze_command_list_destroy(list),
+        }
+    }
+
+    fn ze_command_list_close(&mut self, list: CommandListHandle) -> Result<(), ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_command_list_close(list),
+            Self::VirtualXe(st) => st.rt.ze_command_list_close(list),
+        }
+    }
+
+    fn ze_command_list_reset(&mut self, list: CommandListHandle) -> Result<(), ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_command_list_reset(list),
+            Self::VirtualXe(st) => st.ze_command_list_reset(list),
+        }
+    }
+
+    fn ze_command_list_append_launch_kernel(
+        &mut self,
+        list: CommandListHandle,
+        kernel: KernelHandle,
+        group_count: ZeGroupCount,
+        signal: Option<EventHandle>,
+        wait_events: &[EventHandle],
+    ) -> Result<(), ZeResult> {
+        match self {
+            Self::Mock(rt) => {
+                rt.ze_command_list_append_launch_kernel(list, kernel, group_count, signal, wait_events)
+            }
+            Self::VirtualXe(st) => st
+                .rt
+                .ze_command_list_append_launch_kernel(list, kernel, group_count, signal, wait_events),
+        }
+    }
+
+    fn ze_command_list_append_memory_copy(
+        &mut self,
+        list: CommandListHandle,
+        dst: u64,
+        src: u64,
+        size: u64,
+        signal: Option<EventHandle>,
+        wait_events: &[EventHandle],
+    ) -> Result<(), ZeResult> {
+        match self {
+            Self::Mock(rt) => {
+                rt.ze_command_list_append_memory_copy(list, dst, src, size, signal, wait_events)
+            }
+            Self::VirtualXe(st) => {
+                st.ze_command_list_append_memory_copy(list, dst, src, size, signal, wait_events)
+            }
+        }
+    }
+
+    fn ze_command_list_append_barrier(
+        &mut self,
+        list: CommandListHandle,
+        signal: Option<EventHandle>,
+        waits: &[EventHandle],
+    ) -> Result<(), ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_command_list_append_barrier(list, signal, waits),
+            Self::VirtualXe(st) => st.rt.ze_command_list_append_barrier(list, signal, waits),
+        }
+    }
+
+    fn ze_command_list_append_memory_fill(
+        &mut self,
+        list: CommandListHandle,
+        ptr: u64,
+        pattern: &[u8],
+        size: u64,
+        signal: Option<EventHandle>,
+        waits: &[EventHandle],
+    ) -> Result<(), ZeResult> {
+        match self {
+            Self::Mock(rt) => {
+                rt.ze_command_list_append_memory_fill(list, ptr, pattern, size, signal, waits)
+            }
+            Self::VirtualXe(st) => {
+                st.ze_command_list_append_memory_fill(list, ptr, pattern, size, signal, waits)
+            }
+        }
+    }
+
+    fn ze_fence_create(
+        &mut self,
+        queue: CommandQueueHandle,
+        desc: &ZeFenceDesc,
+    ) -> Result<FenceHandle, ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_fence_create(queue, desc),
+            Self::VirtualXe(st) => st.rt.ze_fence_create(queue, desc),
+        }
+    }
+
+    fn ze_fence_host_synchronize(&mut self, fence: FenceHandle, timeout: u64) -> Result<(), ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_fence_host_synchronize(fence, timeout),
+            Self::VirtualXe(st) => st.rt.ze_fence_host_synchronize(fence, timeout),
+        }
+    }
+
+    fn ze_fence_destroy(&mut self, fence: FenceHandle) -> Result<(), ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_fence_destroy(fence),
+            Self::VirtualXe(st) => st.rt.ze_fence_destroy(fence),
+        }
+    }
+
+    fn ze_fence_query_status(&self, fence: FenceHandle) -> Result<ZeResult, ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_fence_query_status(fence),
+            Self::VirtualXe(st) => st.rt.ze_fence_query_status(fence),
+        }
+    }
+
+    fn ze_fence_reset(&mut self, fence: FenceHandle) -> Result<(), ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_fence_reset(fence),
+            Self::VirtualXe(st) => st.rt.ze_fence_reset(fence),
+        }
+    }
+
+    fn ze_event_pool_create(
+        &mut self,
+        ctx: ContextHandle,
+        desc: &ZeEventPoolDesc,
+    ) -> Result<EventPoolHandle, ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_event_pool_create(ctx, desc),
+            Self::VirtualXe(st) => st.rt.ze_event_pool_create(ctx, desc),
+        }
+    }
+
+    fn ze_event_pool_destroy(&mut self, pool: EventPoolHandle) -> Result<(), ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_event_pool_destroy(pool),
+            Self::VirtualXe(st) => st.rt.ze_event_pool_destroy(pool),
+        }
+    }
+
+    fn ze_event_create(
+        &mut self,
+        pool: EventPoolHandle,
+        desc: &ZeEventDesc,
+    ) -> Result<EventHandle, ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_event_create(pool, desc),
+            Self::VirtualXe(st) => st.rt.ze_event_create(pool, desc),
+        }
+    }
+
+    fn ze_event_destroy(&mut self, ev: EventHandle) -> Result<(), ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_event_destroy(ev),
+            Self::VirtualXe(st) => st.rt.ze_event_destroy(ev),
+        }
+    }
+
+    fn ze_event_host_signal(&mut self, ev: EventHandle) -> Result<(), ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_event_host_signal(ev),
+            Self::VirtualXe(st) => st.rt.ze_event_host_signal(ev),
+        }
+    }
+
+    fn ze_event_query_status(&self, ev: EventHandle) -> Result<ZeResult, ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_event_query_status(ev),
+            Self::VirtualXe(st) => st.rt.ze_event_query_status(ev),
+        }
+    }
+
+    fn ze_event_host_synchronize(&self, ev: EventHandle, timeout: u64) -> Result<(), ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_event_host_synchronize(ev, timeout),
+            Self::VirtualXe(st) => st.rt.ze_event_host_synchronize(ev, timeout),
+        }
+    }
+
+    fn ze_event_host_reset(&mut self, ev: EventHandle) -> Result<(), ZeResult> {
+        match self {
+            Self::Mock(rt) => rt.ze_event_host_reset(ev),
+            Self::VirtualXe(st) => st.rt.ze_event_host_reset(ev),
+        }
+    }
+}
+
+fn should_use_virtual_xe_from(virtual_xe_env: Option<&str>, backend_env: Option<&str>) -> bool {
+    if let Some(v) = backend_env {
+        let trimmed = v.trim();
+        if trimmed.eq_ignore_ascii_case("virtual") || trimmed.eq_ignore_ascii_case("virtual_xe") {
+            return true;
+        }
+        if trimmed.eq_ignore_ascii_case("mock") {
+            return false;
+        }
+    }
+    if let Some(v) = virtual_xe_env {
+        let trimmed = v.trim();
+        if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+            return true;
+        }
+    }
+    false
+}
+
+static RUNTIME: OnceLock<Mutex<FfiXeRuntime>> = OnceLock::new();
+
+fn runtime() -> &'static Mutex<FfiXeRuntime> {
+    RUNTIME.get_or_init(|| Mutex::new(FfiXeRuntime::from_env()))
 }
 
 fn to_ptr(id: u64) -> *mut c_void {
@@ -1649,5 +2692,238 @@ kernels:
             assert_eq!(zeMemFree(ctx, host_ptr), ZeResult::Success);
             assert_eq!(zeContextDestroy(ctx), ZeResult::Success);
         }
+    }
+
+    #[test]
+    fn ffi_env_selector_recognizes_virtual_xe_and_mock_flags() {
+        assert!(!should_use_virtual_xe_from(None, None));
+        assert!(!should_use_virtual_xe_from(Some("0"), None));
+        assert!(!should_use_virtual_xe_from(Some("false"), Some("mock")));
+        assert!(!should_use_virtual_xe_from(Some("1"), Some("mock")));
+        assert!(should_use_virtual_xe_from(Some("1"), None));
+        assert!(should_use_virtual_xe_from(Some("TRUE"), None));
+        assert!(should_use_virtual_xe_from(None, Some("virtual")));
+        assert!(should_use_virtual_xe_from(None, Some("Virtual_Xe")));
+    }
+
+    #[test]
+    fn ffi_virtual_xe_runtime_host_ptr_deref_copy_fill_and_p2p() {
+        let mut rt = FfiXeRuntime::new_virtual_xe();
+        rt.ze_init(0).unwrap();
+        let drv = rt.ze_driver_get().unwrap()[0];
+        let devs = rt.ze_device_get(drv).unwrap();
+        assert_eq!(devs.len(), 16);
+
+        let d270_480 = devs[1];
+        let b580 = devs[4];
+        let d270_props = rt.ze_device_get_properties(d270_480).unwrap();
+        assert_eq!(d270_props.device_id, 0xD271);
+        assert_eq!(d270_props.max_mem_alloc_size, 480 * GIB);
+        let b580_props = rt.ze_device_get_properties(b580).unwrap();
+        assert_eq!(b580_props.device_id, 0xE20B);
+        assert_eq!(b580_props.max_mem_alloc_size, 12 * GIB);
+
+        assert!(rt.ze_device_can_access_peer(devs[0], d270_480).unwrap());
+        let p2p_xelink = rt.ze_device_get_p2p_properties(devs[0], d270_480).unwrap();
+        assert_ne!(
+            p2p_xelink.flags & crate::level_zero::ZE_DEVICE_P2P_PROPERTY_FLAG_XELINK,
+            0
+        );
+
+        let ctx = rt.ze_context_create(drv, &ZeContextDesc::default()).unwrap();
+        let hdesc = ZeHostMemAllocDesc::default();
+        let ddesc = ZeDeviceMemAllocDesc::default();
+
+        let host_in_addr = rt.ze_mem_alloc_host(ctx, &hdesc, 4096, 64).unwrap();
+        let host_out_addr = rt.ze_mem_alloc_host(ctx, &hdesc, 4096, 64).unwrap();
+        let dev_va = rt.ze_mem_alloc_device(ctx, &ddesc, 4096, 64, d270_480).unwrap();
+
+        // Direct CPU dereference of zeMemAllocHost pointers (must not segfault!)
+        let host_in_ptr = host_in_addr as usize as *mut u32;
+        let host_out_ptr = host_out_addr as usize as *mut u32;
+        unsafe {
+            for i in 0..256usize {
+                *host_in_ptr.add(i) = (i as u32).wrapping_mul(0x0101_0001) ^ 0xA5A5_5A5A;
+                *host_out_ptr.add(i) = 0;
+            }
+        }
+
+        let (hprops, hdev) = rt
+            .ze_mem_get_alloc_properties(ctx, host_in_addr + 128)
+            .unwrap();
+        assert_eq!(hprops.mem_type, crate::level_zero::ZeMemoryType::Host);
+        assert!(hdev.is_none());
+
+        let q = rt
+            .ze_command_queue_create(ctx, d270_480, &ZeCommandQueueDesc::default())
+            .unwrap();
+        let cl = rt
+            .ze_command_list_create(ctx, d270_480, &ZeCommandListDesc::default())
+            .unwrap();
+
+        // H2D -> D2H via registered OS host pointers
+        rt.ze_command_list_append_memory_copy(cl, dev_va, host_in_addr, 1024, None, &[])
+            .unwrap();
+        rt.ze_command_list_append_barrier(cl, None, &[]).unwrap();
+        rt.ze_command_list_append_memory_copy(cl, host_out_addr, dev_va, 1024, None, &[])
+            .unwrap();
+        rt.ze_command_list_close(cl).unwrap();
+        rt.ze_command_queue_execute_command_lists(q, &[cl], None)
+            .unwrap();
+
+        unsafe {
+            for i in 0..256usize {
+                assert_eq!(
+                    *host_out_ptr.add(i),
+                    (i as u32).wrapping_mul(0x0101_0001) ^ 0xA5A5_5A5A
+                );
+            }
+        }
+
+        // Unregistered stack buffer staging + MemoryFill roundtrip via immediate command list
+        let imm = rt
+            .ze_command_list_create_immediate(ctx, d270_480, &ZeCommandQueueDesc::default())
+            .unwrap();
+        let fill_pat = [0xDEu8, 0xAD, 0xBE, 0xEF];
+        rt.ze_command_list_append_memory_fill(imm, dev_va, &fill_pat, 512, None, &[])
+            .unwrap();
+        let mut stack_dst = [0u8; 512];
+        rt.ze_command_list_append_memory_copy(
+            imm,
+            stack_dst.as_mut_ptr() as usize as u64,
+            dev_va,
+            512,
+            None,
+            &[],
+        )
+        .unwrap();
+        for (i, &b) in stack_dst.iter().enumerate() {
+            assert_eq!(b, fill_pat[i % 4]);
+        }
+
+        rt.ze_command_list_destroy(imm).unwrap();
+        rt.ze_command_list_destroy(cl).unwrap();
+        rt.ze_command_queue_destroy(q).unwrap();
+        rt.ze_mem_free(ctx, dev_va).unwrap();
+        rt.ze_mem_free(ctx, host_in_addr).unwrap();
+        rt.ze_mem_free(ctx, host_out_addr).unwrap();
+        rt.ze_context_destroy(ctx).unwrap();
+    }
+
+    #[test]
+    fn ffi_virtual_xe_runtime_above_16gib_bcs_copy() {
+        let mut rt = FfiXeRuntime::new_virtual_xe();
+        rt.ze_init(0).unwrap();
+        let drv = rt.ze_driver_get().unwrap()[0];
+        let d270_480 = rt.ze_device_get(drv).unwrap()[1];
+        let ctx = rt.ze_context_create(drv, &ZeContextDesc::default()).unwrap();
+        let ddesc = ZeDeviceMemAllocDesc::default();
+        let hdesc = ZeHostMemAllocDesc::default();
+
+        let copy_size = 20 * GIB;
+        let src_dev = rt
+            .ze_mem_alloc_device(ctx, &ddesc, copy_size, GIB, d270_480)
+            .unwrap();
+        let dst_dev = rt
+            .ze_mem_alloc_device(ctx, &ddesc, copy_size, GIB, d270_480)
+            .unwrap();
+        let host_in = rt.ze_mem_alloc_host(ctx, &hdesc, 4096, 64).unwrap();
+        let host_out = rt.ze_mem_alloc_host(ctx, &hdesc, 4096, 64).unwrap();
+
+        let host_in_bytes = unsafe { std::slice::from_raw_parts_mut(host_in as usize as *mut u8, 256) };
+        for (i, b) in host_in_bytes.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(37).wrapping_add(11);
+        }
+
+        let mut bcs_desc = ZeCommandQueueDesc::default();
+        bcs_desc.ordinal = 1;
+        let q = rt.ze_command_queue_create(ctx, d270_480, &bcs_desc).unwrap();
+        let cl = rt
+            .ze_command_list_create(ctx, d270_480, &ZeCommandListDesc::default())
+            .unwrap();
+
+        // Write sentinel across 16 GiB boundary in src_dev, copy 20 GiB -> dst_dev, read back!
+        rt.ze_command_list_append_memory_copy(cl, src_dev + 16 * GIB - 128, host_in, 256, None, &[])
+            .unwrap();
+        rt.ze_command_list_append_barrier(cl, None, &[]).unwrap();
+        rt.ze_command_list_append_memory_copy(cl, dst_dev, src_dev, copy_size, None, &[])
+            .unwrap();
+        rt.ze_command_list_append_barrier(cl, None, &[]).unwrap();
+        rt.ze_command_list_append_memory_copy(cl, host_out, dst_dev + 16 * GIB - 128, 256, None, &[])
+            .unwrap();
+        rt.ze_command_list_close(cl).unwrap();
+        rt.ze_command_queue_execute_command_lists(q, &[cl], None)
+            .unwrap();
+
+        let host_out_bytes = unsafe { std::slice::from_raw_parts(host_out as usize as *const u8, 256) };
+        for (i, &b) in host_out_bytes.iter().enumerate() {
+            assert_eq!(b, (i as u8).wrapping_mul(37).wrapping_add(11));
+        }
+
+        if let FfiXeRuntime::VirtualXe(ref st) = rt {
+            assert!(st.rt.backend().stats().bcs_copies_executed >= 4);
+            assert!(st.rt.backend().stats().bytes_copied >= copy_size);
+        } else {
+            panic!("expected VirtualXe runtime");
+        }
+
+        rt.ze_command_list_destroy(cl).unwrap();
+        rt.ze_command_queue_destroy(q).unwrap();
+        rt.ze_mem_free(ctx, host_in).unwrap();
+        rt.ze_mem_free(ctx, host_out).unwrap();
+        rt.ze_mem_free(ctx, src_dev).unwrap();
+        rt.ze_mem_free(ctx, dst_dev).unwrap();
+        rt.ze_context_destroy(ctx).unwrap();
+    }
+
+    #[test]
+    fn ffi_virtual_xe_immediate_error_frees_temp_vas() {
+        let mut st = VirtualXeFfiState::new();
+        st.rt.ze_init(0).unwrap();
+        let drv = st.rt.ze_driver_get().unwrap()[0];
+        let dev = st.rt.ze_device_get(drv).unwrap()[0];
+        let ctx = st.rt.ze_context_create(drv, &ZeContextDesc::default()).unwrap();
+        let imm = st
+            .ze_command_list_create_immediate(ctx, dev, &ZeCommandQueueDesc::default())
+            .unwrap();
+
+        // Case 1: append_memory_fill fails after temp VA staging -> temp VA must not remain allocated.
+        let mut stack_dst = [0u8; 64];
+        let err = st
+            .ze_command_list_append_memory_fill(
+                imm,
+                stack_dst.as_mut_ptr() as usize as u64,
+                &[1u8, 2, 3], // invalid non-power-of-two pattern size
+                12,
+                None,
+                &[],
+            )
+            .unwrap_err();
+        assert_eq!(err, ZeResult::ErrorInvalidSize);
+
+        // Case 2: sync_immediate_virt_to_os fails on read_va -> temp_va must still be freed.
+        let temp_va = st.rt.backend_mut().alloc_host(4096, 4096).unwrap();
+        assert!(st.rt.backend().query_alloc(temp_va).is_some());
+        let mut out = [0u8; 16];
+        let sync_err = st
+            .sync_immediate_virt_to_os(
+                0,
+                vec![HostSyncDir::VirtToOs {
+                    os_ptr: out.as_mut_ptr() as usize,
+                    virt_va: 0x0000_DEAD_BEEF_0000, // unmapped VA forces read_va Err
+                    size: out.len(),
+                    is_registered: false,
+                }],
+                vec![temp_va],
+            )
+            .unwrap_err();
+        assert_eq!(sync_err, ZeResult::ErrorDeviceLost);
+        assert!(
+            st.rt.backend().query_alloc(temp_va).is_none(),
+            "temp_va must be freed even when immediate read_va fails"
+        );
+
+        st.ze_command_list_destroy(imm).unwrap();
+        st.rt.ze_context_destroy(ctx).unwrap();
     }
 }

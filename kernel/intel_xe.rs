@@ -945,7 +945,9 @@ fn write_bcs_mem_copy_pkt(
 ///
 /// - For `len_bytes <= 256 KiB`: emits one 10-DWORD 1D linear `MEM_COPY`.
 /// - For larger 64 KiB-aligned copies (up to 16 GiB per packet): emits one 10-DWORD 2D matrix `MEM_COPY`.
-/// - For larger unaligned copies: emits a 2D bulk packet (10 DWORDs) + a 1D tail packet (10 DWORDs).
+/// - For larger unaligned copies: emits a 2D bulk packet (10 DWORDs) + a 1D tail packet (10 DWORDs),
+///   ordering the tail packet **before** the 2D bulk packet on upward-overlapping copies
+///   (`dst_va > src_va && dst_va < src_va + len_bytes`) so bulk writes cannot clobber the tail.
 /// Returns DWORDs written, or `0` on zero length, overflow (> 16 GiB single op), or short `out`.
 pub fn xe_emit_bcs_mem_copy(
     out: &mut [u32],
@@ -985,36 +987,65 @@ pub fn xe_emit_bcs_mem_copy(
         return 0;
     }
 
-    let Some(head_pkt) = out.first_chunk_mut::<BCS_MEM_COPY_DWORDS>() else {
-        return 0;
-    };
-    write_bcs_mem_copy_pkt(
-        head_pkt,
-        src_va,
-        dst_va,
-        (ROW_BYTES - 1) as u32,
-        (rows - 1) as u32,
-        (ROW_BYTES - 1) as u32,
-    );
-
     if tail == 0 {
+        let Some(head_pkt) = out.first_chunk_mut::<BCS_MEM_COPY_DWORDS>() else {
+            return 0;
+        };
+        write_bcs_mem_copy_pkt(
+            head_pkt,
+            src_va,
+            dst_va,
+            (ROW_BYTES - 1) as u32,
+            (rows - 1) as u32,
+            (ROW_BYTES - 1) as u32,
+        );
         return BCS_MEM_COPY_DWORDS;
     }
 
-    let Some(rest) = out.get_mut(BCS_MEM_COPY_DWORDS..) else {
+    let overlap_upward = dst_va > src_va && dst_va < src_va.saturating_add(len_bytes);
+    let (first, rest) = out.split_at_mut(BCS_MEM_COPY_DWORDS);
+    let Some(first_pkt) = first.first_chunk_mut::<BCS_MEM_COPY_DWORDS>() else {
         return 0;
     };
-    let Some(tail_pkt) = rest.first_chunk_mut::<BCS_MEM_COPY_DWORDS>() else {
+    let Some(second_pkt) = rest.first_chunk_mut::<BCS_MEM_COPY_DWORDS>() else {
         return 0;
     };
-    write_bcs_mem_copy_pkt(
-        tail_pkt,
-        src_va.wrapping_add(bulk_bytes),
-        dst_va.wrapping_add(bulk_bytes),
-        (tail - 1) as u32,
-        0,
-        0,
-    );
+
+    if overlap_upward {
+        write_bcs_mem_copy_pkt(
+            first_pkt,
+            src_va.wrapping_add(bulk_bytes),
+            dst_va.wrapping_add(bulk_bytes),
+            (tail - 1) as u32,
+            0,
+            0,
+        );
+        write_bcs_mem_copy_pkt(
+            second_pkt,
+            src_va,
+            dst_va,
+            (ROW_BYTES - 1) as u32,
+            (rows - 1) as u32,
+            (ROW_BYTES - 1) as u32,
+        );
+    } else {
+        write_bcs_mem_copy_pkt(
+            first_pkt,
+            src_va,
+            dst_va,
+            (ROW_BYTES - 1) as u32,
+            (rows - 1) as u32,
+            (ROW_BYTES - 1) as u32,
+        );
+        write_bcs_mem_copy_pkt(
+            second_pkt,
+            src_va.wrapping_add(bulk_bytes),
+            dst_va.wrapping_add(bulk_bytes),
+            (tail - 1) as u32,
+            0,
+            0,
+        );
+    }
     BCS_MEM_COPY_DWORDS * 2
 }
 
@@ -1596,6 +1627,32 @@ mod tests {
         assert_eq!(xe_emit_bcs_mem_copy(&mut buf, VRAM_160_GIB, VRAM_480_GIB, 0), 0);
         let mut short = [0u32; 9];
         assert_eq!(xe_emit_bcs_mem_copy(&mut short, VRAM_160_GIB, VRAM_480_GIB, 4096), 0);
+    }
+
+    #[test]
+    fn bcs_mem_copy_upward_overlap_emits_tail_before_bulk() {
+        let len = (1u64 << 20) + 777; // 1 MiB + 777
+        let src = VRAM_480_GIB + 0x10_0000;
+        let dst_up = src + 4097;
+        let mut buf_up = [0u32; 20];
+        assert_eq!(xe_emit_bcs_mem_copy(&mut buf_up, src, dst_up, len), 20);
+        // First packet must be 1D tail [1 MiB, 1 MiB + 777)
+        assert_eq!(buf_up[0] & (1 << 17), 0);
+        assert_eq!(buf_up[1], 776);
+        assert_eq!((buf_up[5] as u64) | ((buf_up[6] as u64) << 32), src + (1u64 << 20));
+        assert_eq!((buf_up[7] as u64) | ((buf_up[8] as u64) << 32), dst_up + (1u64 << 20));
+        // Second packet must be 2D bulk [0, 1 MiB)
+        assert_ne!(buf_up[10] & (1 << 17), 0);
+        assert_eq!((buf_up[15] as u64) | ((buf_up[16] as u64) << 32), src);
+        assert_eq!((buf_up[17] as u64) | ((buf_up[18] as u64) << 32), dst_up);
+
+        // Downward overlap keeps 2D bulk first, 1D tail second
+        let dst_dn = src - 4097;
+        let mut buf_dn = [0u32; 20];
+        assert_eq!(xe_emit_bcs_mem_copy(&mut buf_dn, src, dst_dn, len), 20);
+        assert_ne!(buf_dn[0] & (1 << 17), 0);
+        assert_eq!(buf_dn[10] & (1 << 17), 0);
+        assert_eq!(buf_dn[11], 776);
     }
 
     #[test]

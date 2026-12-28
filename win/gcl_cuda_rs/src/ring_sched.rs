@@ -173,6 +173,61 @@ pub struct W32AppendPlan {
     pub pad: u32,
 }
 
+/// Typed `#[repr(C)]` layout of the shared 32-dword `um_state` block at `sem_va + 0x100`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct UmState {
+    pub tag: u32,
+    pub gp_put: u32,
+    pub um_active: u32,
+    pub userd_sel: u32,
+    pub flags: u32,
+    pub bank: u32,
+    pub bt0: u32,
+    pub bt1: u32,
+    pub last_um_tag: u32,
+    pub cb3_bytes: u32,
+    pub cb4_bytes: u32,
+    pub rsvd11: u32,
+    pub lmem_va_lo: u32,
+    pub lmem_va_hi: u32,
+    pub lmem_tpc_lo: u32,
+    pub lmem_tpc_hi: u32,
+    pub lmem_per_thr: u32,
+    pub ce2_pend: u32,
+    pub ce2_synced: u32,
+    pub gr_flags: u32,
+    pub compute_class: u32,
+    pub copy_regs: u32,
+    pub copy_code_lo: u32,
+    pub copy_code_hi: u32,
+    pub tex_flags: u32,
+    pub rsvd25_28: [u32; 4],
+    pub max_smem: u32,
+    pub state_init: u32,
+    pub wfi_done: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GpfifoPublishIn {
+    pub pb_va: u64,
+    pub pb_words: u32,
+    pub gp_put: u32,
+    pub gp_count: u32,
+    pub pad: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GpfifoPublishOut {
+    pub entry: u64,
+    pub slot_idx: u32,
+    pub next_gp_put: u32,
+    pub ok: u32,
+    pub pad: u32,
+}
+
 const _: () = {
     assert!(core::mem::size_of::<UmBatchItemMeta>() == 32);
     assert!(core::mem::size_of::<UmPrecond>() == 72);
@@ -184,6 +239,9 @@ const _: () = {
     assert!(core::mem::size_of::<H2dRingAllocIn>() == 48);
     assert!(core::mem::size_of::<H2dRingAllocOut>() == 48);
     assert!(core::mem::size_of::<W32AppendPlan>() == 24);
+    assert!(core::mem::size_of::<UmState>() == 128);
+    assert!(core::mem::size_of::<GpfifoPublishIn>() == 24);
+    assert!(core::mem::size_of::<GpfifoPublishOut>() == 24);
 };
 
 /// Evaluates batch-level and per-item eligibility for zero-syscall UM GPFIFO launch.
@@ -671,6 +729,25 @@ pub fn w32_plan_append(cur_cnt: u32, add_cnt: u32, cap: u32) -> W32AppendPlan {
         start_idx,
         new_cnt,
         flush_after,
+        pad: 0,
+    }
+}
+
+/// Validates power-of-two `gp_count`, encodes the 64-bit GPFIFO entry (`pb_va | (pb_words << 42)`
+/// matching `pushbuf::gpfifo_entry`), and computes the wrapped slot index and `next_gp_put`.
+pub fn plan_gpfifo_publish(inp: &GpfifoPublishIn) -> GpfifoPublishOut {
+    if inp.gp_count == 0 || !inp.gp_count.is_power_of_two() {
+        return GpfifoPublishOut::default();
+    }
+    let mask = inp.gp_count - 1;
+    let slot_idx = inp.gp_put & mask;
+    let next_gp_put = slot_idx.wrapping_add(1) & mask;
+    let entry = crate::pushbuf::gpfifo_entry(inp.pb_va, inp.pb_words);
+    GpfifoPublishOut {
+        entry,
+        slot_idx,
+        next_gp_put,
+        ok: 1,
         pad: 0,
     }
 }
@@ -1179,5 +1256,102 @@ mod tests {
         assert_eq!(w32_plan_append(0, 0, 128).ok, 0);
         assert_eq!(w32_plan_append(0, 129, 128).ok, 0);
         assert_eq!(w32_plan_append(0, 1, 0).ok, 0);
+    }
+
+    #[test]
+    fn gpfifo_publish_pow2_wraparound_and_entry_parity() {
+        let pb_va = 0x80_4040_0000u64 + 208u64 * 4096u64 + 3u64 * 256u64;
+        let pb_words = 39u32;
+        let expected_entry = crate::pushbuf::gpfifo_entry(pb_va, pb_words);
+
+        for &gp_count in &[512u32, 1024u32, 2048u32, 4096u32] {
+            let last = gp_count - 1;
+            let o_wrap = plan_gpfifo_publish(&GpfifoPublishIn {
+                pb_va,
+                pb_words,
+                gp_put: last,
+                gp_count,
+                pad: 0,
+            });
+            assert_eq!(o_wrap.ok, 1);
+            assert_eq!(o_wrap.slot_idx, last);
+            assert_eq!(o_wrap.next_gp_put, 0);
+            assert_eq!(o_wrap.entry, expected_entry);
+
+            let o_mid = plan_gpfifo_publish(&GpfifoPublishIn {
+                pb_va,
+                pb_words,
+                gp_put: gp_count + 7,
+                gp_count,
+                pad: 0,
+            });
+            assert_eq!(o_mid.ok, 1);
+            assert_eq!(o_mid.slot_idx, 7);
+            assert_eq!(o_mid.next_gp_put, 8);
+            assert_eq!(o_mid.entry, expected_entry);
+        }
+
+        // High-bit VA masking parity with pushbuf::gpfifo_entry
+        let masked_va = 0xFFFF_FFFF_FFFF_FFFFu64;
+        let o_mask = plan_gpfifo_publish(&GpfifoPublishIn {
+            pb_va: masked_va,
+            pb_words: 18,
+            gp_put: u32::MAX,
+            gp_count: 1024,
+            pad: 0,
+        });
+        assert_eq!(o_mask.ok, 1);
+        assert_eq!(o_mask.slot_idx, 1023);
+        assert_eq!(o_mask.next_gp_put, 0);
+        assert_eq!(o_mask.entry, crate::pushbuf::gpfifo_entry(masked_va, 18));
+    }
+
+    #[test]
+    fn gpfifo_publish_rejects_zero_and_non_pow2() {
+        for &bad_count in &[0u32, 3, 510, 513, 1000, 3000, u32::MAX] {
+            let o = plan_gpfifo_publish(&GpfifoPublishIn {
+                pb_va: 0x80_4040_0000,
+                pb_words: 6,
+                gp_put: 0,
+                gp_count: bad_count,
+                pad: 0,
+            });
+            assert_eq!(o.ok, 0);
+            assert_eq!(o.entry, 0);
+            assert_eq!(o.slot_idx, 0);
+            assert_eq!(o.next_gp_put, 0);
+        }
+    }
+
+    #[test]
+    fn gpfifo_publish_ffi_null_safety_and_roundtrip() {
+        use crate::ffi::gcl_cuda_rs_um_gpfifo_publish;
+        use core::ptr;
+
+        let valid_in = GpfifoPublishIn {
+            pb_va: 0x80_404D_0000,
+            pb_words: 12,
+            gp_put: 511,
+            gp_count: 512,
+            pad: 0,
+        };
+        let mut out = GpfifoPublishOut::default();
+
+        assert_eq!(gcl_cuda_rs_um_gpfifo_publish(ptr::null(), &mut out), 0);
+        assert_eq!(gcl_cuda_rs_um_gpfifo_publish(&valid_in, ptr::null_mut()), 0);
+        assert_eq!(gcl_cuda_rs_um_gpfifo_publish(ptr::null(), ptr::null_mut()), 0);
+
+        let bad_in = GpfifoPublishIn {
+            gp_count: 500,
+            ..valid_in
+        };
+        assert_eq!(gcl_cuda_rs_um_gpfifo_publish(&bad_in, &mut out), 0);
+        assert_eq!(out.ok, 0);
+
+        assert_eq!(gcl_cuda_rs_um_gpfifo_publish(&valid_in, &mut out), 1);
+        assert_eq!(out.ok, 1);
+        assert_eq!(out.slot_idx, 511);
+        assert_eq!(out.next_gp_put, 0);
+        assert_eq!(out.entry, crate::pushbuf::gpfifo_entry(0x80_404D_0000, 12));
     }
 }

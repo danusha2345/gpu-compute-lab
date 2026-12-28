@@ -929,6 +929,26 @@ extern int32_t gcl_cuda_rs_ring_commit_batch(gcl_rs_um_ring_state *st, uint32_t 
 extern int32_t gcl_cuda_rs_ring_commit_batch_ex(gcl_rs_um_ring_state *st, uint32_t slot_base, uint32_t push_slot, uint32_t n, uint32_t tag, const int32_t *ext_cb_slots, uint32_t ext_cb_len, uint32_t cap_slots, uint32_t cap_push, int32_t shared_kmd_banks, gcl_rs_um_commit_out *out);
 extern int32_t gcl_cuda_rs_ring_alloc_ext_cb(gcl_rs_um_ring_state *st, uint32_t *out_slot, uint32_t *out_wait_tag);
 
+typedef struct {
+    uint64_t pb_va;
+    uint32_t pb_words;
+    uint32_t gp_put;
+    uint32_t gp_count;
+    uint32_t pad;
+} gcl_rs_gpfifo_publish_in;
+typedef char gcl_rs_gpfifo_publish_in_size_check[(sizeof(gcl_rs_gpfifo_publish_in) == 24) ? 1 : -1];
+
+typedef struct {
+    uint64_t entry;
+    uint32_t slot_idx;
+    uint32_t next_gp_put;
+    uint32_t ok;
+    uint32_t pad;
+} gcl_rs_gpfifo_publish_out;
+typedef char gcl_rs_gpfifo_publish_out_size_check[(sizeof(gcl_rs_gpfifo_publish_out) == 24) ? 1 : -1];
+
+extern int32_t gcl_cuda_rs_um_gpfifo_publish(const gcl_rs_gpfifo_publish_in *inp, gcl_rs_gpfifo_publish_out *out);
+
 #define GCL_RS_H2D_RING_FLG_UM_READY    (1U << 0)
 #define GCL_RS_H2D_RING_FLG_HAS_SEM     (1U << 1)
 #define GCL_RS_H2D_RING_FLG_TRACK_BANK  (1U << 2)
@@ -1534,6 +1554,42 @@ static CUresult flush_dev_d2d_q(int dev) {
     return CUDA_SUCCESS;
 }
 
+/* Stage one GPFIFO entry via Rust plan_gpfifo_publish without ringing the doorbell.
+ * Caller MUST hold per-device um_cs. */
+static inline int gcl_um_stage_gpfifo_entry_locked(gcl_drv_dev *dc, uint32_t *io_gp_put, uint64_t pb_va, uint32_t pb_words) {
+    gcl_rs_gpfifo_publish_in pin = { pb_va, pb_words, *io_gp_put, 512U, 0U };
+    gcl_rs_gpfifo_publish_out pout = { 0 };
+    if (!gcl_cuda_rs_um_gpfifo_publish(&pin, &pout)) return 0;
+    uint64_t *ring = (uint64_t *)(uintptr_t)dc->um.ring_va;
+    ring[pout.slot_idx] = pout.entry;
+    *io_gp_put = pout.next_gp_put;
+    return 1;
+}
+
+/* Publish updated GP_PUT to um_state[1], USERD GP_PUT, and ring the GPU doorbell.
+ * Caller MUST hold per-device um_cs. */
+static inline void gcl_um_ring_doorbell_locked(gcl_drv_dev *dc, uint32_t next_gp_put) {
+    volatile uint32_t *um_state = (volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x100);
+    volatile uint32_t *gp_put = (volatile uint32_t *)(uintptr_t)(dc->um.userd_va + dc->um.gp_put_off);
+    volatile uint32_t *doorbell = (volatile uint32_t *)(uintptr_t)(dc->um.doorbell_va + dc->um.doorbell_off);
+    um_state[1] = next_gp_put;
+    MemoryBarrier();
+    um_state[2] = 1U;
+    *gp_put = next_gp_put;
+    _mm_sfence();
+    *doorbell = dc->um.runlist << 16;
+}
+
+/* Unified single-entry UM GPFIFO publish + doorbell ring.
+ * Caller MUST hold per-device um_cs and have written um_state metadata before calling. */
+static inline void gcl_um_submit_gpfifo_entry_locked(gcl_drv_dev *dc, uint64_t pb_va, uint32_t pb_words) {
+    volatile uint32_t *um_state = (volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x100);
+    uint32_t cur_gp_put = um_state[1];
+    if (gcl_um_stage_gpfifo_entry_locked(dc, &cur_gp_put, pb_va, pb_words)) {
+        gcl_um_ring_doorbell_locked(dc, cur_gp_put);
+    }
+}
+
 static volatile LONG64 g_w32_calls[8] = {0}, g_w32_items = 0, g_w32_flushes = 0, g_w32_fb = 0;
 static CUresult flush_dev_w32_why(int dev, int why) {
     if (dev < 0 || dev >= g_ndevs) return CUDA_SUCCESS;
@@ -1575,9 +1631,6 @@ static CUresult flush_dev_w32_why(int dev, int why) {
         volatile uint32_t *um_state = (volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x100);
         if (um_state[3] == dc->um.userd_sel && (um_state[4] & 1U) == 0U) {
             volatile uint32_t *sem = (volatile uint32_t *)(uintptr_t)dc->um.sem_va;
-            uint64_t *ring = (uint64_t *)(uintptr_t)dc->um.ring_va;
-            volatile uint32_t *gp_put = (volatile uint32_t *)(uintptr_t)(dc->um.userd_va + dc->um.gp_put_off);
-            volatile uint32_t *doorbell = (volatile uint32_t *)(uintptr_t)(dc->um.doorbell_va + dc->um.doorbell_off);
             uint32_t bank = um_state[5] & 1U;
             uint32_t next_bank = bank ^ 1U;
             uint32_t wait_tag = um_state[6U + bank];
@@ -1587,7 +1640,6 @@ static CUresult flush_dev_w32_why(int dev, int why) {
             }
             if (bank_ok) {
                 uint32_t tag = um_state[0] + 1U;
-                uint32_t next_put = um_state[1] & 511U;
                 const uint64_t va_sem = 0x8040400000ULL + 12ULL * 4096ULL;
                 if (!tag) { tag = 1U; *sem = 0U; }
                 uint32_t *push = (uint32_t *)((uint8_t *)(uintptr_t)dc->um.push_va + (size_t)bank * 4096U);
@@ -1612,20 +1664,13 @@ static CUresult flush_dev_w32_why(int dev, int why) {
                 nw += (uint32_t)gcl_cuda_rs_pb_emit_w32_batch(
                     push + nw, 1024U - nw, dc->w32_va, dc->w32_val, cnt, g_w32_flags, va_sem, tag);
                 uint64_t va_push = 0x8040400000ULL + (208ULL + (uint64_t)bank) * 4096ULL;
-                ring[next_put] = gcl_cuda_rs_pb_gpfifo_entry(va_push, nw);
-                next_put = (next_put + 1U) & 511U;
                 um_state[0] = tag;
-                um_state[1] = next_put;
                 InterlockedOr((volatile LONG *)&um_state[4], 2); /* Ensure next GR0 kernel sees HOST-written L2/VRAM updates */
                 um_state[5] = next_bank;
                 um_state[6U + bank] = tag;
                 um_state[8] = tag;
                 um_state[31] = 1U;
-                MemoryBarrier();
-                um_state[2] = 1U;
-                *gp_put = next_put;
-                _mm_sfence();
-                *doorbell = dc->um.runlist << 16;
+                gcl_um_submit_gpfifo_entry_locked(dc, va_push, nw);
                 dc->hw_pending = 1;
                 dc->pending_tag = tag;
                 if (ucs) LeaveCriticalSection(ucs);
@@ -1759,9 +1804,6 @@ static int gcl_um_emit_peer_sem_locked(int dev, uint64_t peer_va, uint32_t peer_
         return 0;
     }
     volatile uint32_t *sem = (volatile uint32_t *)(uintptr_t)dc->um.sem_va;
-    uint64_t *ring = (uint64_t *)(uintptr_t)dc->um.ring_va;
-    volatile uint32_t *gp_put = (volatile uint32_t *)(uintptr_t)(dc->um.userd_va + dc->um.gp_put_off);
-    volatile uint32_t *doorbell = (volatile uint32_t *)(uintptr_t)(dc->um.doorbell_va + dc->um.doorbell_off);
     gcl_rs_um_batch_alloc rs_alloc = {0};
     gcl_cuda_rs_ring_prepare_batch_ex(&dc->um_ring, dc->um_epoch, um_state[0], um_state[6], um_state[7],
                                       0U, 0, 1024U, 256U, 0, &rs_alloc);
@@ -1778,8 +1820,6 @@ static int gcl_um_emit_peer_sem_locked(int dev, uint64_t peer_va, uint32_t peer_
     gcl_rs_um_tag_step rs_step = {0};
     gcl_cuda_rs_ring_step_tag(&dc->um_ring, prev_tag, um_state[1], &rs_step);
     uint32_t tag = rs_step.tag;
-    uint32_t put_idx = rs_step.put_idx;
-    uint32_t next_put = rs_step.next_put;
     const uint64_t va_sem = 0x8040400000ULL + 12ULL * 4096ULL;
     if (rs_step.wrapped) *sem = 0U;
 
@@ -1801,22 +1841,16 @@ static int gcl_um_emit_peer_sem_locked(int dev, uint64_t peer_va, uint32_t peer_
     nw += (uint32_t)gcl_cuda_rs_pb_emit_sem_execute(push + nw, 64U - nw, va_sem, tag, 0x00000001U);
 
     uint64_t va_push = dc->um_ext_va + 0x840000ULL + (uint64_t)push_slot * 256ULL;
-    ring[put_idx] = gcl_cuda_rs_pb_gpfifo_entry(va_push, nw);
 
     gcl_rs_um_commit_out rs_commit = {0};
     int32_t dummy_ext = -1;
     gcl_cuda_rs_ring_commit_batch_ex(&dc->um_ring, slot_base, push_slot, 0U, tag, &dummy_ext, 0U, 1024U, 256U, 0, &rs_commit);
 
     um_state[0] = rs_commit.tag;
-    um_state[1] = next_put;
     um_state[8] = tag;
     if (peer_flags == 0x00100001U) um_state[31] = 1U;
     if (mark_data_dirty) InterlockedOr((volatile LONG *)&um_state[4], 2);
-    MemoryBarrier();
-    um_state[2] = 1U;
-    *gp_put = next_put;
-    _mm_sfence();
-    *doorbell = dc->um.runlist << 16;
+    gcl_um_submit_gpfifo_entry_locked(dc, va_push, nw);
     dc->hw_pending = 1;
     dc->pending_tag = tag;
     dc->um_dirty = 1;
@@ -1960,9 +1994,6 @@ static CUresult flush_dev_batch_impl(int dev) {
             }
         } else {
                 volatile uint32_t *sem = (volatile uint32_t *)(uintptr_t)dc->um.sem_va;
-                uint64_t *ring = (uint64_t *)(uintptr_t)dc->um.ring_va;
-                volatile uint32_t *gp_put = (volatile uint32_t *)(uintptr_t)(dc->um.userd_va + dc->um.gp_put_off);
-                volatile uint32_t *doorbell = (volatile uint32_t *)(uintptr_t)(dc->um.doorbell_va + dc->um.doorbell_off);
                 int use_ext = (dc->um_ext_cpu != NULL && dc->um_ext_va != 0ULL);
                 uint32_t cap_slots = use_ext ? 1024U : 64U;
                 uint32_t cap_push = use_ext ? 256U : 32U;
@@ -1996,8 +2027,6 @@ static CUresult flush_dev_batch_impl(int dev) {
                     gcl_rs_um_tag_step rs_step = {0};
                     gcl_cuda_rs_ring_step_tag(&dc->um_ring, prev_tag, um_state[1], &rs_step);
                     uint32_t tag = rs_step.tag;
-                    uint32_t put_idx = rs_step.put_idx;
-                    uint32_t next_put = rs_step.next_put;
                     uint32_t cb3_bytes = um_state[9];
                     uint32_t cb4_bytes = um_state[10];
                     const uint64_t va_sem = 0x8040400000ULL + 12ULL * 4096ULL;
@@ -2095,7 +2124,6 @@ static CUresult flush_dev_batch_impl(int dev) {
                     uint64_t va_push = use_ext
                         ? (dc->um_ext_va + 0x840000ULL + (uint64_t)push_slot * 256ULL)
                         : (0x8040400000ULL + 208ULL * 4096ULL + (uint64_t)push_slot * 256ULL);
-                    ring[put_idx] = gcl_cuda_rs_pb_gpfifo_entry(va_push, nw);
 
                     int32_t ext_slots[GCL_MAX_BATCH / 2U];
                     for (uint32_t s = 0; s < n; s++) {
@@ -2109,7 +2137,6 @@ static CUresult flush_dev_batch_impl(int dev) {
                                                      cap_slots, cap_push, shared_kmd_banks, &rs_commit);
 
                     um_state[0] = rs_commit.tag;
-                    um_state[1] = next_put;
                     if (shared_kmd_banks) {
                         um_state[5] = rs_commit.state_bank_flag;
                         if (rs_commit.update_bt0) um_state[6] = rs_commit.tag;
@@ -2117,11 +2144,7 @@ static CUresult flush_dev_batch_impl(int dev) {
                     }
                     um_state[8] = tag;
                     um_state[31] = 0U;
-                    MemoryBarrier();
-                    um_state[2] = 1U;
-                    *gp_put = next_put;
-                    _mm_sfence();
-                    *doorbell = dc->um.runlist << 16;
+                    gcl_um_submit_gpfifo_entry_locked(dc, va_push, nw);
                     if (gcl_env_flags() & GCL_ENV_HIST_BATCH) {
                         gcl_hist_batch_t *hb = &g_hist_batch[g_hist_idx++ & 3U];
                         hb->tag = tag;
@@ -10625,8 +10648,6 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                 if (um_state[3] == dc->um.userd_sel && (um_state[4] & 1U) == 0U && um_state[30] == 1U) {
                     volatile uint32_t *sem = (volatile uint32_t *)(uintptr_t)dc->um.sem_va;
                     uint64_t *ring = (uint64_t *)(uintptr_t)dc->um.ring_va;
-                    volatile uint32_t *gp_put = (volatile uint32_t *)(uintptr_t)(dc->um.userd_va + dc->um.gp_put_off);
-                    volatile uint32_t *doorbell = (volatile uint32_t *)(uintptr_t)(dc->um.doorbell_va + dc->um.doorbell_off);
                     if (dc->um_gr_ring_epoch != dc->um_epoch) {
                         memset(dc->um_gr_ring_tag, 0, sizeof(dc->um_gr_ring_tag));
                         dc->um_gr_ring_next = 0U;
@@ -10724,8 +10745,7 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                                     gnw += (uint32_t)gcl_cuda_rs_pb_emit_sem_execute(gslot + gnw, 32U - gnw, va_sem, gpu_wait_tag, 0x00000003U);
                                 }
                                 if (gnw > 0U) {
-                                    ring[next_put] = gcl_cuda_rs_pb_gpfifo_entry(va_slot, gnw);
-                                    next_put = (next_put + 1U) & 511U;
+                                    gcl_um_stage_gpfifo_entry_locked(dc, &next_put, va_slot, gnw);
                                 }
                                 uint32_t *gslot_base_cpu = (uint32_t *)((uint8_t *)(uintptr_t)dc->um.push_va + (size_t)gr_ring_pg * 4096U);
                                 uint64_t gslot_base_va = 0x8040400000ULL + (208ULL + (uint64_t)gr_ring_pg) * 4096ULL;
@@ -10735,14 +10755,9 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                                         out_tags, out_rslots, &eres) && eres.emitted == k9_n) {
                                     uint32_t ce2_snap = um_state[17];
                                     um_state[0] = eres.new_tag;
-                                    um_state[1] = eres.new_put;
                                     um_state[8] = eres.new_tag;
                                     um_state[31] = 1U;
-                                    MemoryBarrier();
-                                    um_state[2] = 1U;
-                                    *gp_put = eres.new_put;
-                                    _mm_sfence();
-                                    *doorbell = dc->um.runlist << 16;
+                                    gcl_um_ring_doorbell_locked(dc, eres.new_put);
                                     for (uint32_t ci = 0; ci < k9_n; ci++) {
                                         uint32_t so = k9_segs[ci].seg_off;
                                         g->seg_last_tag[so] = out_tags[ci];
@@ -10773,28 +10788,22 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                         if (!um_gr_done) {
                             if (is_um_dag) {
                                 if (gnw > 0U) {
-                                    ring[next_put] = gcl_cuda_rs_pb_gpfifo_entry(va_slot, gnw);
-                                    next_put = (next_put + 1U) & 511U;
+                                    gcl_um_stage_gpfifo_entry_locked(dc, &next_put, va_slot, gnw);
                                 }
-                                ring[next_put] = gcl_cuda_rs_pb_gpfifo_entry(g->seg_dag_push_va[off], g->seg_dag_push_words[off]);
-                                next_put = (next_put + 1U) & 511U;
+                                gcl_um_stage_gpfifo_entry_locked(dc, &next_put, g->seg_dag_push_va[off], g->seg_dag_push_words[off]);
                                 gcl_cuda_rs_pb_emit_sem_execute(gslot + 16, 16U, va_sem, tag, 0x00100001U);
-                                ring[next_put] = gcl_cuda_rs_pb_gpfifo_entry(va_slot + 64ULL, 6U);
-                                next_put = (next_put + 1U) & 511U;
+                                um_state[0] = tag;
+                                um_state[1] = next_put;
+                                um_state[8] = tag;
+                                um_state[31] = 1U;
+                                gcl_um_submit_gpfifo_entry_locked(dc, va_slot + 64ULL, 6U);
                             } else {
                                 gnw += (uint32_t)gcl_cuda_rs_pb_emit_pcas2_launch(gslot + gnw, 32U - gnw, g->seg_start_qmd_va[off], va_sem, tag, 0x00100001U);
-                                ring[next_put] = gcl_cuda_rs_pb_gpfifo_entry(va_slot, gnw);
-                                next_put = (next_put + 1U) & 511U;
+                                um_state[0] = tag;
+                                um_state[8] = tag;
+                                um_state[31] = 1U;
+                                gcl_um_submit_gpfifo_entry_locked(dc, va_slot, gnw);
                             }
-                            um_state[0] = tag;
-                            um_state[1] = next_put;
-                            um_state[8] = tag;
-                            um_state[31] = 1U;
-                            MemoryBarrier();
-                            um_state[2] = 1U;
-                            *gp_put = next_put;
-                            _mm_sfence();
-                            *doorbell = dc->um.runlist << 16;
                             g->seg_last_tag[off] = tag;
                             g->seg_last_epoch[off] = dc->um_epoch;
                             dc->um_gr_ring_tag[rslot] = tag;

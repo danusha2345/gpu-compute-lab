@@ -15,6 +15,12 @@
 #ifndef _stricmp
 #define _stricmp strcasecmp
 #endif
+#ifndef _strnicmp
+#define _strnicmp strncasecmp
+#endif
+#if defined(__x86_64__) || defined(__i386__)
+#include <xmmintrin.h>
+#endif
 #include <ctype.h>
 #include <errno.h>
 #include <time.h>
@@ -370,6 +376,11 @@ static inline void YieldProcessor(void) {
     sched_yield();
 #endif
 }
+#if !defined(__x86_64__) && !defined(__i386__)
+static inline void _mm_pause(void) {
+    sched_yield();
+}
+#endif
 
 /* ---- WaitOnAddress / WakeByAddress via Linux futex ---- */
 static inline BOOL WaitOnAddress(volatile void *addr, void *cmp, SIZE_T sz, DWORD ms) {

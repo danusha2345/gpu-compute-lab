@@ -1710,6 +1710,21 @@ pub extern "C" fn gcl_cuda_rs_w32_plan_append(
     1
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_um_gpfifo_publish(
+    inp: *const crate::ring_sched::GpfifoPublishIn,
+    out: *mut crate::ring_sched::GpfifoPublishOut,
+) -> i32 {
+    if inp.is_null() || !inp.is_aligned() || out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    let res = crate::ring_sched::plan_gpfifo_publish(unsafe { &*inp });
+    unsafe {
+        *out = res;
+    }
+    if res.ok != 0 { 1 } else { 0 }
+}
+
 // --- xfer_plan FFI ---
 
 #[unsafe(no_mangle)]

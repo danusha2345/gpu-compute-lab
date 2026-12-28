@@ -458,6 +458,10 @@ typedef struct _GCL_HW_CTX {
     ULONG RmNvStatus;
     LONG RmRc;
     PUCHAR RmReqBuf;
+
+    /* Reusable scratch descriptor for SM-copy fallback (avoids per-call 4.3 KiB pool alloc) */
+    GCL6_LAUNCH_EX *SmCopyScratch;
+    volatile LONG SmCopyScratchBusy;
 } GCL_HW_CTX;
 
 NTSTATUS GclHwStart(_Inout_ GCL_HW_CTX *Hw);

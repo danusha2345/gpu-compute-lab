@@ -445,6 +445,12 @@ static u64 GclMakePteVid(_In_ u64 Pa) { return gcl_mmu_pte_vid(Pa); }
 static u64 GclMakePdeSys(_In_ u64 Pa) { return gcl_mmu_pde_sys(Pa); }
 
 static NTSTATUS GclLaunchCopyKernel(_Inout_ GCL_HW_CTX *Hw, _In_ const GCL6_LAUNCH_EX *CopyEx);
+static NTSTATUS GclLaunchSmCopyU4(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG SrcVa,
+    _In_ ULONGLONG DstVa,
+    _In_ ULONGLONG CopyBytes,
+    _In_ ULONG MaxBlocks);
 static VOID GclSyncFromUmState(_Inout_ GCL_HW_CTX *Hw);
 static VOID GclPublishUmState(_Inout_ GCL_HW_CTX *Hw);
 static ULONG GclCodeArenaChunksForVram(ULONGLONG vramBytes)
@@ -2344,6 +2350,8 @@ static VOID GclHwWorkerThread(_In_ PVOID Context)
     Hw->LeafCpu = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, GCL_PG, 'fLkG');
     Hw->TmpCpu = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, GCL_TEMP_LEN, 'tMpG');
     Hw->RmReqBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, 24U + GCL6_RM_MAX_PARAMS, 'mRmG');
+    Hw->SmCopyScratch = (GCL6_LAUNCH_EX *)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(GCL6_LAUNCH_EX), 'xCpG');
+    Hw->SmCopyScratchBusy = 0;
     if (!Hw->WprReq || !Hw->RxWs || !Hw->Sec2[0] || !Hw->Sec2[1] || !Hw->FwPair ||
         !Hw->WorkCpu || !Hw->LeafCpu || !Hw->TmpCpu || !Hw->RmReqBuf) goto fail;
 
@@ -4103,26 +4111,9 @@ NTSTATUS GclHwCopyVram(
                 }
             }
             if (!useCe) {
-                GCL6_LAUNCH_EX *copyEx = (GCL6_LAUNCH_EX *)ExAllocatePool2(
-                    POOL_FLAG_NON_PAGED, sizeof(GCL6_LAUNCH_EX), 'xCpG');
-                ULONGLONG nVec = copyLen / 16ULL;
-                ULONG blocks = (ULONG)((nVec + 255ULL) / 256ULL);
-                UINT32 n32 = (UINT32)nVec;
-                if (!copyEx) return STATUS_INSUFFICIENT_RESOURCES;
-                if (blocks == 0U) blocks = 1U;
-                if (blocks > 4096U) blocks = 4096U;
-                copyEx->magic = GCL6_MAGIC;
-                copyEx->grid[0] = blocks; copyEx->grid[1] = 1U; copyEx->grid[2] = 1U;
-                copyEx->block[0] = 256U; copyEx->block[1] = 1U; copyEx->block[2] = 1U;
-                copyEx->regs = GCL_COPY_U4_REGS;
-                copyEx->param_bytes = 20U;
-                RtlCopyMemory(copyEx->params + 0, &srcVa, 8);
-                RtlCopyMemory(copyEx->params + 8, &dstVa, 8);
-                RtlCopyMemory(copyEx->params + 16, &n32, 4);
                 if (IsWrite) Hw->DataDirty = TRUE;
                 KeMemoryBarrier();
-                st = GclLaunchCopyKernel(Hw, copyEx);
-                ExFreePoolWithTag(copyEx, 'xCpG');
+                st = GclLaunchSmCopyU4(Hw, srcVa, dstVa, copyLen, 4096U);
                 if (!NT_SUCCESS(st)) return st;
             }
             if (!IsWrite) {
@@ -4280,30 +4271,10 @@ NTSTATUS GclHwCopyVram(
                     }
                 }
                 if (!useCe) {
-                    ULONGLONG nVec = xferBytes / 16ULL;
-                    ULONG blocks = (ULONG)((nVec + 255ULL) / 256ULL);
-                    UINT32 n32 = (UINT32)nVec;
                     if (xferBytes == 0ULL) {
                         st = STATUS_INVALID_PARAMETER;
                     } else {
-                        GCL6_LAUNCH_EX *copyEx = (GCL6_LAUNCH_EX *)ExAllocatePool2(
-                            POOL_FLAG_NON_PAGED, sizeof(GCL6_LAUNCH_EX), 'xCpG');
-                        if (!copyEx) {
-                            st = STATUS_INSUFFICIENT_RESOURCES;
-                        } else {
-                            if (blocks > 656U) blocks = 656U;
-                            if (blocks == 0U) blocks = 1U;
-                            copyEx->magic = GCL6_MAGIC;
-                            copyEx->grid[0] = blocks; copyEx->grid[1] = 1U; copyEx->grid[2] = 1U;
-                            copyEx->block[0] = 256U; copyEx->block[1] = 1U; copyEx->block[2] = 1U;
-                            copyEx->regs = GCL_COPY_U4_REGS;
-                            copyEx->param_bytes = 20U;
-                            RtlCopyMemory(copyEx->params + 0, &srcVa, 8);
-                            RtlCopyMemory(copyEx->params + 8, &dstVa, 8);
-                            RtlCopyMemory(copyEx->params + 16, &n32, 4);
-                            st = GclLaunchCopyKernel(Hw, copyEx);
-                            ExFreePoolWithTag(copyEx, 'xCpG');
-                        }
+                        st = GclLaunchSmCopyU4(Hw, srcVa, dstVa, xferBytes, 656U);
                     }
                 }
             }
@@ -4465,6 +4436,51 @@ static NTSTATUS GclLaunchCopyKernel(_Inout_ GCL_HW_CTX *Hw, _In_ const GCL6_LAUN
         return GclHwSubmitBatchMeta(Hw, CopyEx, &m, 1U);
     }
     return GclHwSubmitBatch(Hw, CopyEx, 1U, g_GclCopyU4Sass, GCL_COPY_U4_BYTES, NULL, 0U);
+}
+
+static NTSTATUS GclLaunchSmCopyU4(
+    _Inout_ GCL_HW_CTX *Hw,
+    _In_ ULONGLONG SrcVa,
+    _In_ ULONGLONG DstVa,
+    _In_ ULONGLONG CopyBytes,
+    _In_ ULONG MaxBlocks)
+{
+    GCL6_LAUNCH_EX *copyEx = NULL;
+    BOOLEAN usingScratch = FALSE;
+    ULONGLONG nVec = CopyBytes / 16ULL;
+    ULONG blocks = (ULONG)((nVec + 255ULL) / 256ULL);
+    UINT32 n32 = (UINT32)nVec;
+    NTSTATUS st;
+
+    if (Hw->SmCopyScratch && InterlockedCompareExchange(&Hw->SmCopyScratchBusy, 1, 0) == 0) {
+        copyEx = Hw->SmCopyScratch;
+        RtlZeroMemory(copyEx, sizeof(*copyEx));
+        usingScratch = TRUE;
+    } else {
+        copyEx = (GCL6_LAUNCH_EX *)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED, sizeof(GCL6_LAUNCH_EX), 'xCpG');
+        if (!copyEx) {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+    }
+    if (blocks == 0U) blocks = 1U;
+    if (blocks > MaxBlocks) blocks = MaxBlocks;
+    copyEx->magic = GCL6_MAGIC;
+    copyEx->grid[0] = blocks; copyEx->grid[1] = 1U; copyEx->grid[2] = 1U;
+    copyEx->block[0] = 256U; copyEx->block[1] = 1U; copyEx->block[2] = 1U;
+    copyEx->regs = GCL_COPY_U4_REGS;
+    copyEx->param_bytes = 20U;
+    RtlCopyMemory(copyEx->params + 0, &SrcVa, 8);
+    RtlCopyMemory(copyEx->params + 8, &DstVa, 8);
+    RtlCopyMemory(copyEx->params + 16, &n32, 4);
+
+    st = GclLaunchCopyKernel(Hw, copyEx);
+    if (usingScratch) {
+        InterlockedExchange(&Hw->SmCopyScratchBusy, 0);
+    } else {
+        ExFreePoolWithTag(copyEx, 'xCpG');
+    }
+    return st;
 }
 
 NTSTATUS GclHwCeCopyBatch(
@@ -4803,10 +4819,6 @@ NTSTATUS GclHwCopyD2DEx(
     _In_ BOOLEAN PreferCe)
 {
     ULONGLONG vecBytes = Bytes & ~15ULL;
-    GCL6_LAUNCH_EX *copyEx;
-    ULONGLONG nVec;
-    ULONG blocks;
-    UINT32 n32;
 
     if (!Hw->HwReady || !SrcVa || !DstVa || !Bytes) {
         return STATUS_INVALID_PARAMETER;
@@ -4834,29 +4846,8 @@ NTSTATUS GclHwCopyD2DEx(
         NTSTATUS wst = GclHwWaitPending(Hw);
         if (!NT_SUCCESS(wst)) return wst;
     }
-    copyEx = (GCL6_LAUNCH_EX *)ExAllocatePool2(
-        POOL_FLAG_NON_PAGED, sizeof(GCL6_LAUNCH_EX), 'xCpG');
-    if (!copyEx) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    nVec = vecBytes / 16ULL;
-    blocks = (ULONG)((nVec + 255ULL) / 256ULL);
-    if (blocks > 656U) blocks = 656U;
-    if (blocks == 0U) blocks = 1U;
-    n32 = (UINT32)nVec;
-
-    copyEx->magic = GCL6_MAGIC;
-    copyEx->grid[0] = blocks; copyEx->grid[1] = 1U; copyEx->grid[2] = 1U;
-    copyEx->block[0] = 256U; copyEx->block[1] = 1U; copyEx->block[2] = 1U;
-    copyEx->regs = GCL_COPY_U4_REGS;
-    copyEx->param_bytes = 20U;
-    RtlCopyMemory(copyEx->params + 0, &SrcVa, 8);
-    RtlCopyMemory(copyEx->params + 8, &DstVa, 8);
-    RtlCopyMemory(copyEx->params + 16, &n32, 4);
-
     {
-        NTSTATUS st = GclLaunchCopyKernel(Hw, copyEx);
-        ExFreePoolWithTag(copyEx, 'xCpG');
+        NTSTATUS st = GclLaunchSmCopyU4(Hw, SrcVa, DstVa, vecBytes, 656U);
         Hw->DataDirty = TRUE;
         GclPublishUmState(Hw);
         return st;
@@ -5998,6 +5989,53 @@ NTSTATUS GclHwRmControl(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG Cmd, _Inout_updates_b
     return STATUS_SUCCESS;
 }
 
+static BOOLEAN GclWaitMediaSem(
+    _In_ const GCL_HW_CTX *Hw,
+    _In_ volatile u32 *Sem,
+    _In_ u32 Tag,
+    _In_ u64 TimeoutUs)
+{
+    u64 qpcFreq = Hw->QpcFreq ? (u64)Hw->QpcFreq : 10000000ULL;
+    u64 spinTicks = qpcFreq / 2000ULL; /* ~500 us tight spin before yielding */
+    u64 timeoutTicks = (qpcFreq * TimeoutUs) / 1000000ULL;
+    u64 t0 = 0ULL;
+    u64 deadline = 0ULL;
+    u32 spins = 0U;
+    BOOLEAN yielding = FALSE;
+
+    if (timeoutTicks == 0ULL) timeoutTicks = 1ULL;
+    for (;;) {
+        if ((INT32)(*Sem - Tag) >= 0) {
+            return TRUE;
+        }
+        if (yielding || (++spins & 255U) == 0U) {
+            u64 now = (u64)KeQueryPerformanceCounter(NULL).QuadPart;
+            if (!t0) {
+                t0 = now;
+                deadline = now + timeoutTicks;
+            } else if (now >= deadline) {
+                return ((INT32)(*Sem - Tag) >= 0) ? TRUE : FALSE;
+            }
+            if (!yielding && (now - t0) >= spinTicks) {
+                yielding = TRUE;
+            }
+            if (yielding) {
+                if (KeGetCurrentIrql() <= APC_LEVEL) {
+                    LARGE_INTEGER interval;
+                    interval.QuadPart = -1000LL; /* 100 us */
+                    KeDelayExecutionThread(KernelMode, FALSE, &interval);
+                } else {
+                    KeStallExecutionProcessor(5U);
+                }
+            } else {
+                YieldProcessor();
+            }
+        } else {
+            YieldProcessor();
+        }
+    }
+}
+
 NTSTATUS GclHwMediaPing(_Inout_ GCL_HW_CTX *Hw, _In_ BOOLEAN IsEnc, _Out_opt_ ULONG *OutTag, _Out_opt_ ULONG *OutDb)
 {
     BOOLEAN ready = IsEnc ? Hw->NvencReady : Hw->NvdecReady;
@@ -6062,16 +6100,12 @@ NTSTATUS GclHwMediaPing(_Inout_ GCL_HW_CTX *Hw, _In_ BOOLEAN IsEnc, _Out_opt_ UL
             _ReadWriteBarrier();
             for (ci = 0U; ci < 8U && !found; ci++) {
                 u32 tok = (rl << 16) | ci;
-                u32 sp;
                 MmioW32(Hw, GCL_DOORBELL, tok);
-                for (sp = 0U; sp < 1500U; sp++) {
-                    if ((INT32)(*sem - tag) >= 0) {
-                        *userdPtr += (u64)uo;
-                        *dbPtr = 0x80000000U | tok;
-                        found = 1U;
-                        break;
-                    }
-                    KeStallExecutionProcessor(5U);
+                if (GclWaitMediaSem(Hw, sem, tag, 7500ULL)) {
+                    *userdPtr += (u64)uo;
+                    *dbPtr = 0x80000000U | tok;
+                    found = 1U;
+                    break;
                 }
             }
             if (!found) {
@@ -6088,19 +6122,15 @@ NTSTATUS GclHwMediaPing(_Inout_ GCL_HW_CTX *Hw, _In_ BOOLEAN IsEnc, _Out_opt_ UL
         ExReleaseFastMutex(&Hw->SubmitLock);
         return found ? STATUS_SUCCESS : STATUS_IO_TIMEOUT;
     } else {
-        u32 sp;
         MmioW32(Hw, offUserd + GCL_GP_PUT, nextPut);
         _ReadWriteBarrier();
         MmioW32(Hw, GCL_DOORBELL, *dbPtr & 0x7FFFFFFFU);
         *putPtr = nextPut;
-        for (sp = 0U; sp < 50000U; sp++) {
-            if ((INT32)(*sem - tag) >= 0) {
-                if (OutTag) *OutTag = *sem;
-                if (OutDb) *OutDb = *dbPtr;
-                ExReleaseFastMutex(&Hw->SubmitLock);
-                return STATUS_SUCCESS;
-            }
-            KeStallExecutionProcessor(5U);
+        if (GclWaitMediaSem(Hw, sem, tag, 250000ULL)) {
+            if (OutTag) *OutTag = *sem;
+            if (OutDb) *OutDb = *dbPtr;
+            ExReleaseFastMutex(&Hw->SubmitLock);
+            return STATUS_SUCCESS;
         }
         if (OutTag) *OutTag = *sem;
         if (OutDb) *OutDb = *dbPtr;
@@ -6124,7 +6154,7 @@ NTSTATUS GclHwMediaSubmit(_Inout_ GCL_HW_CTX *Hw, _In_ BOOLEAN IsEnc, _In_reads_
     volatile u32 *sem;
     u64 *ring;
     u32 *push;
-    u32 nw = 0U, tag, nextPut, sp;
+    u32 nw = 0U, tag, nextPut;
     u64 paUserd;
     u32 selUserd, offUserd;
 
@@ -6168,21 +6198,24 @@ NTSTATUS GclHwMediaSubmit(_Inout_ GCL_HW_CTX *Hw, _In_ BOOLEAN IsEnc, _In_reads_
     MmioW32(Hw, GCL_DOORBELL, *dbPtr & 0x7FFFFFFFU);
     *putPtr = nextPut;
 
-    for (sp = 0U; sp < 100000U; sp++) {
-        if ((INT32)(*sem - tag) >= 0) {
-            if (OutTag) *OutTag = *sem;
-            if (OutDiag && mediaMode == 1ULL) {
-                u32 flcBase = IsEnc ? 0x1c8000U : 0x848000U;
+    if (GclWaitMediaSem(Hw, sem, tag, 500000ULL)) {
+        if (OutTag) *OutTag = *sem;
+        if (OutDiag && mediaMode == 1ULL) {
+            u32 flcBase = IsEnc ? 0x1c8000U : 0x848000U;
+            if (KeGetCurrentIrql() <= APC_LEVEL) {
+                LARGE_INTEGER interval;
+                interval.QuadPart = -50000LL; /* 5 ms */
+                KeDelayExecutionThread(KernelMode, FALSE, &interval);
+            } else {
                 KeStallExecutionProcessor(5000U);
-                OutDiag[0] = ((u64)MmioR32(Hw, offUserd + GCL_GP_GET) << 32) | (u64)MmioR32(Hw, offUserd + GCL_GP_PUT);
-                OutDiag[1] = ((u64)MmioR32(Hw, 0x000200U) << 32) | (u64)MmioR32(Hw, 0x000600U);
-                OutDiag[2] = ((u64)MmioR32(Hw, flcBase + 0x040U) << 32) | (u64)MmioR32(Hw, flcBase + 0x104U);
-                OutDiag[3] = ((u64)MmioR32(Hw, flcBase + 0x100U) << 32) | (u64)MmioR32(Hw, flcBase + 0x008U);
             }
-            ExReleaseFastMutex(&Hw->SubmitLock);
-            return STATUS_SUCCESS;
+            OutDiag[0] = ((u64)MmioR32(Hw, offUserd + GCL_GP_GET) << 32) | (u64)MmioR32(Hw, offUserd + GCL_GP_PUT);
+            OutDiag[1] = ((u64)MmioR32(Hw, 0x000200U) << 32) | (u64)MmioR32(Hw, 0x000600U);
+            OutDiag[2] = ((u64)MmioR32(Hw, flcBase + 0x040U) << 32) | (u64)MmioR32(Hw, flcBase + 0x104U);
+            OutDiag[3] = ((u64)MmioR32(Hw, flcBase + 0x100U) << 32) | (u64)MmioR32(Hw, flcBase + 0x008U);
         }
-        KeStallExecutionProcessor(5U);
+        ExReleaseFastMutex(&Hw->SubmitLock);
+        return STATUS_SUCCESS;
     }
     if (OutTag) *OutTag = *sem;
     if (OutDiag) {
@@ -6415,6 +6448,7 @@ VOID GclHwStop(_Inout_ GCL_HW_CTX *Hw)
     if (Hw->StagingCpu) { ExFreePoolWithTag(Hw->StagingCpu, 'gStG'); Hw->StagingCpu = NULL; }
     if (Hw->GrSaved)  ExFreePoolWithTag(Hw->GrSaved, 'rGlG');
     if (Hw->RmReqBuf) { ExFreePoolWithTag(Hw->RmReqBuf, 'mRmG'); Hw->RmReqBuf = NULL; }
+    if (Hw->SmCopyScratch) { ExFreePoolWithTag(Hw->SmCopyScratch, 'xCpG'); Hw->SmCopyScratch = NULL; }
     if (Hw->TmpCpu)   ExFreePoolWithTag(Hw->TmpCpu, 'tMpG');
     if (Hw->LeafCpu)  ExFreePoolWithTag(Hw->LeafCpu, 'fLkG');
     if (Hw->WorkCpu)  ExFreePoolWithTag(Hw->WorkCpu, 'wLkG');

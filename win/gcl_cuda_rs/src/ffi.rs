@@ -2252,6 +2252,949 @@ pub extern "C" fn gcl_cuda_rs_tex_build_tic_tsc(
         Err(e) => e,
     }
 }
+
+// --- M4: Stream, Module, and VMM Managers ---
+
+use crate::module_mgr::{
+    CU_MODULE_LAZY_LOADING, GclFuncInfo, GclFuncSpec, GclModDevConst, GclModFreePlan, GclModInfo,
+    GclModUnloadItem, MAX_FUNC_NAME, MAX_FUNCS, ModuleManager,
+};
+use crate::spinlock::SpinLock;
+use crate::stream_mgr::{GclStreamInfo, StreamManager};
+use crate::vmm_mgr::{
+    VmmAccessDesc, VmmAllocPropsOut, VmmManager, VmmPhysReleaseOut, VmmReserveFreeInfo,
+    VmmUpdateStep,
+};
+
+static G_STREAM_MGR: SpinLock<StreamManager> = SpinLock::new(StreamManager::new());
+static G_MOD_MGR: SpinLock<ModuleManager> = SpinLock::new(ModuleManager::new());
+static G_VMM_MGR: SpinLock<VmmManager> = SpinLock::new(VmmManager::new());
+static mut G_FUNC_NAMES: [[u8; MAX_FUNC_NAME]; MAX_FUNCS] = [[0; MAX_FUNC_NAME]; MAX_FUNCS];
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_stream_create(
+    dev: i32,
+    flags: u32,
+    priority: i32,
+    out_info: *mut GclStreamInfo,
+) -> i32 {
+    if out_info.is_null() || !out_info.is_aligned() {
+        return crate::stream_mgr::CUDA_ERROR_INVALID_VALUE;
+    }
+    let mut mgr = G_STREAM_MGR.lock();
+    match mgr.create(dev, flags, priority) {
+        Ok(info) => {
+            unsafe { out_info.write(info) };
+            crate::stream_mgr::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_stream_is_valid(h: u64) -> i32 {
+    let mgr = G_STREAM_MGR.lock();
+    i32::from(mgr.is_valid(h))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_stream_is_nonblocking(h: u64) -> i32 {
+    let mgr = G_STREAM_MGR.lock();
+    i32::from(mgr.is_nonblocking(h))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_stream_get_info(h: u64, out_info: *mut GclStreamInfo) -> i32 {
+    if out_info.is_null() || !out_info.is_aligned() {
+        return crate::stream_mgr::CUDA_ERROR_INVALID_VALUE;
+    }
+    let mgr = G_STREAM_MGR.lock();
+    match mgr.get_info(h) {
+        Some(info) => {
+            unsafe { out_info.write(info) };
+            crate::stream_mgr::CUDA_SUCCESS
+        }
+        None => crate::stream_mgr::CUDA_ERROR_INVALID_HANDLE,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_stream_dev_or_default(h: u64, cur_dev: i32) -> i32 {
+    let mgr = G_STREAM_MGR.lock();
+    mgr.dev_or_default(h, cur_dev)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_stream_batch_mem_target(
+    h: u64,
+    cur_dev: i32,
+    out_dev: *mut i32,
+) -> i32 {
+    if out_dev.is_null() || !out_dev.is_aligned() {
+        return crate::stream_mgr::CUDA_ERROR_INVALID_VALUE;
+    }
+    let mgr = G_STREAM_MGR.lock();
+    match mgr.batch_mem_target(h, cur_dev) {
+        Ok(d) => {
+            unsafe { out_dev.write(d) };
+            crate::stream_mgr::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_stream_next_id() -> u64 {
+    let mut mgr = G_STREAM_MGR.lock();
+    mgr.next_id()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_stream_slot_matches_dev(
+    slot_idx: u32,
+    dev: i32,
+    expected_id: u64,
+) -> i32 {
+    let mgr = G_STREAM_MGR.lock();
+    i32::from(mgr.slot_matches_dev(slot_idx as usize, dev, expected_id))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_stream_begin_destroy(h: u64, out_info: *mut GclStreamInfo) -> i32 {
+    if out_info.is_null() || !out_info.is_aligned() {
+        return 0;
+    }
+    let mut mgr = G_STREAM_MGR.lock();
+    match mgr.begin_destroy(h) {
+        Some(info) => {
+            unsafe { out_info.write(info) };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_stream_finish_destroy(h: u64) -> i32 {
+    let mut mgr = G_STREAM_MGR.lock();
+    i32::from(mgr.finish_destroy(h))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_stream_mark_gr(h: u64, epoch: u64, tag: u32) -> i32 {
+    let mut mgr = G_STREAM_MGR.lock();
+    i32::from(mgr.mark_gr(h, epoch, tag))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_stream_set_wait_pending(h: u64, ptr: u64) -> i32 {
+    let mut mgr = G_STREAM_MGR.lock();
+    i32::from(mgr.set_wait_host_pending(h, ptr))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_stream_get_attr(
+    h: u64,
+    attr: i32,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> i32 {
+    let Some(dst) = (unsafe { slice_from_raw_mut(out_buf, out_cap) }) else {
+        return crate::stream_mgr::CUDA_ERROR_INVALID_VALUE;
+    };
+    let mgr = G_STREAM_MGR.lock();
+    mgr.get_attribute(h, attr, dst)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_stream_set_attr(
+    h: u64,
+    attr: i32,
+    val: *const u8,
+    val_len: usize,
+) -> i32 {
+    let Some(src) = (unsafe { slice_from_raw(val, val_len) }) else {
+        return crate::stream_mgr::CUDA_ERROR_INVALID_VALUE;
+    };
+    let mut mgr = G_STREAM_MGR.lock();
+    mgr.set_attribute(h, attr, src)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_stream_copy_attrs(dst_h: u64, src_h: u64) -> i32 {
+    let mut mgr = G_STREAM_MGR.lock();
+    mgr.copy_attributes(dst_h, src_h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_stream_begin_capture(
+    h: u64,
+    mode: i32,
+    out_cap_id: *mut u64,
+) -> i32 {
+    if out_cap_id.is_null() || !out_cap_id.is_aligned() {
+        return crate::stream_mgr::CUDA_ERROR_INVALID_VALUE;
+    }
+    let mut mgr = G_STREAM_MGR.lock();
+    match mgr.begin_capture(h, mode) {
+        Ok(cid) => {
+            unsafe { out_cap_id.write(cid) };
+            crate::stream_mgr::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_stream_end_capture(h: u64) -> i32 {
+    let mut mgr = G_STREAM_MGR.lock();
+    mgr.end_capture(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_stream_invalidate_capture(h: u64) -> i32 {
+    let mut mgr = G_STREAM_MGR.lock();
+    mgr.invalidate_capture(h)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_stream_get_capture_info(
+    h: u64,
+    out_state: *mut u32,
+    out_cap_id: *mut u64,
+    out_num_deps: *mut usize,
+) -> i32 {
+    let mgr = G_STREAM_MGR.lock();
+    match mgr.get_capture_info(h) {
+        Ok((st, cid, nd)) => {
+            if !out_state.is_null() && out_state.is_aligned() {
+                unsafe { out_state.write(st) };
+            }
+            if !out_cap_id.is_null() && out_cap_id.is_aligned() {
+                unsafe { out_cap_id.write(cid) };
+            }
+            if !out_num_deps.is_null() && out_num_deps.is_aligned() {
+                unsafe { out_num_deps.write(nd) };
+            }
+            crate::stream_mgr::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_stream_update_capture_deps(
+    h: u64,
+    deps: *const u64,
+    ndeps: usize,
+    flags: u32,
+) -> i32 {
+    let Some(dep_slice) = (unsafe { slice_from_raw(deps, ndeps) }) else {
+        return crate::stream_mgr::CUDA_ERROR_INVALID_VALUE;
+    };
+    let mut mgr = G_STREAM_MGR.lock();
+    mgr.update_capture_deps(h, dep_slice, flags)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_stream_get_capture_deps(
+    h: u64,
+    out_deps: *mut u64,
+    cap: usize,
+    out_count: *mut usize,
+) -> i32 {
+    let Some(dst) = (unsafe { slice_from_raw_mut(out_deps, cap) }) else {
+        return crate::stream_mgr::CUDA_ERROR_INVALID_VALUE;
+    };
+    let mgr = G_STREAM_MGR.lock();
+    match mgr.get_capture_deps(h, dst) {
+        Ok(total) => {
+            if !out_count.is_null() && out_count.is_aligned() {
+                unsafe { out_count.write(total) };
+            }
+            crate::stream_mgr::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+// --- Module / Function FFI ---
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_loading_mode() -> i32 {
+    CU_MODULE_LAZY_LOADING
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_create(out_mod: *mut u64) -> i32 {
+    if out_mod.is_null() || !out_mod.is_aligned() {
+        return crate::module_mgr::CUDA_ERROR_INVALID_VALUE;
+    }
+    let mut mgr = G_MOD_MGR.lock();
+    match mgr.create_mod() {
+        Ok(h) => {
+            unsafe { out_mod.write(h) };
+            crate::module_mgr::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_is_valid(hmod: u64) -> i32 {
+    let mgr = G_MOD_MGR.lock();
+    i32::from(mgr.is_valid_mod(hmod))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_set_lazy(
+    hmod: u64,
+    comp_buf: u64,
+    comp_len: usize,
+    comp_sz: usize,
+    uncomp_len: usize,
+    comp_is_zstd: i32,
+) -> i32 {
+    let mut mgr = G_MOD_MGR.lock();
+    mgr.set_lazy(hmod, comp_buf, comp_len, comp_sz, uncomp_len, comp_is_zstd)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_set_cubin(
+    hmod: u64,
+    cubin: u64,
+    cubin_len: usize,
+    owns_mem: i32,
+) -> i32 {
+    let mut mgr = G_MOD_MGR.lock();
+    mgr.set_cubin(hmod, cubin, cubin_len, owns_mem)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_clear_comp_buf(hmod: u64) -> i32 {
+    let mut mgr = G_MOD_MGR.lock();
+    mgr.clear_comp_buf(hmod)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_get_info(hmod: u64, out_info: *mut GclModInfo) -> i32 {
+    if out_info.is_null() || !out_info.is_aligned() {
+        return crate::module_mgr::CUDA_ERROR_INVALID_VALUE;
+    }
+    let mgr = G_MOD_MGR.lock();
+    match mgr.get_mod_info(hmod) {
+        Ok(info) => {
+            unsafe { out_info.write(info) };
+            crate::module_mgr::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_set_sh_ht(
+    hmod: u64,
+    sh_ht: u64,
+    sh_cap: u32,
+    text_bloom2: *const u64,
+    text_cnt: u32,
+    single_text_name: u64,
+) -> i32 {
+    let bloom = if text_bloom2.is_null() {
+        [0u64; 2]
+    } else {
+        let Some(b) = (unsafe { slice_from_raw(text_bloom2, 2) }) else {
+            return crate::module_mgr::CUDA_ERROR_INVALID_VALUE;
+        };
+        [b[0], b[1]]
+    };
+    let mut mgr = G_MOD_MGR.lock();
+    mgr.set_sh_ht(hmod, sh_ht, sh_cap, bloom, text_cnt, single_text_name)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_set_fn_ht(
+    hmod: u64,
+    fn_ht: u64,
+    fn_cap: u32,
+    fn_cnt: u32,
+) -> i32 {
+    let mut mgr = G_MOD_MGR.lock();
+    mgr.set_fn_ht(hmod, fn_ht, fn_cap, fn_cnt)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_set_sym_bloom(
+    hmod: u64,
+    sym_bloom2: *const u64,
+    has_syms: u32,
+) -> i32 {
+    let Some(b) = (unsafe { slice_from_raw(sym_bloom2, 2) }) else {
+        return crate::module_mgr::CUDA_ERROR_INVALID_VALUE;
+    };
+    let mut mgr = G_MOD_MGR.lock();
+    mgr.set_sym_bloom(hmod, [b[0], b[1]], has_syms)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_get_dev_const(
+    hmod: u64,
+    dev: i32,
+    out_const: *mut GclModDevConst,
+) -> i32 {
+    if out_const.is_null() || !out_const.is_aligned() {
+        return crate::module_mgr::CUDA_ERROR_INVALID_VALUE;
+    }
+    let mgr = G_MOD_MGR.lock();
+    match mgr.get_dev_const(hmod, dev) {
+        Ok(c) => {
+            unsafe { out_const.write(c) };
+            crate::module_mgr::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_set_dev_const(
+    hmod: u64,
+    dev: i32,
+    inp: *const GclModDevConst,
+) -> i32 {
+    if inp.is_null() || !inp.is_aligned() {
+        return crate::module_mgr::CUDA_ERROR_INVALID_VALUE;
+    }
+    let mut mgr = G_MOD_MGR.lock();
+    mgr.set_dev_const(hmod, dev, unsafe { &*inp })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_unload(hmod: u64, out_plan: *mut GclModFreePlan) -> i32 {
+    if out_plan.is_null() || !out_plan.is_aligned() {
+        return crate::module_mgr::CUDA_ERROR_INVALID_VALUE;
+    }
+    let mut mgr = G_MOD_MGR.lock();
+    match mgr.unload_mod(hmod) {
+        Ok(plan) => {
+            unsafe { out_plan.write(plan) };
+            crate::module_mgr::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_drain_unloads(
+    retiring_id: u64,
+    out_items: *mut GclModUnloadItem,
+    cap: usize,
+) -> usize {
+    let Some(dst) = (unsafe { slice_from_raw_mut(out_items, cap) }) else {
+        return 0;
+    };
+    let mut mgr = G_MOD_MGR.lock();
+    mgr.drain_unloads(retiring_id, dst)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_func_create(
+    spec: *const GclFuncSpec,
+    name: *const u8,
+    name_len: usize,
+    kparams: *const GclKernelParam,
+    out_info: *mut GclFuncInfo,
+) -> i32 {
+    if spec.is_null() || !spec.is_aligned() || out_info.is_null() || !out_info.is_aligned() {
+        return crate::module_mgr::CUDA_ERROR_INVALID_VALUE;
+    }
+    let Some(name_slice) = (unsafe { slice_from_raw(name, name_len) }) else {
+        return crate::module_mgr::CUDA_ERROR_INVALID_VALUE;
+    };
+    let sp = unsafe { &*spec };
+    let kp_slice = if sp.nparams == 0 || kparams.is_null() {
+        &[]
+    } else {
+        let Some(k) = (unsafe { slice_from_raw(kparams, sp.nparams as usize) }) else {
+            return crate::module_mgr::CUDA_ERROR_INVALID_VALUE;
+        };
+        k
+    };
+    let mut mgr = G_MOD_MGR.lock();
+    match mgr.create_func(sp, name_slice, kp_slice) {
+        Ok(info) => {
+            let sidx = info.slot_idx as usize;
+            if sidx < MAX_FUNCS && name_slice.len() < MAX_FUNC_NAME {
+                unsafe {
+                    let dst = &mut (*core::ptr::addr_of_mut!(G_FUNC_NAMES))[sidx];
+                    dst[..name_slice.len()].copy_from_slice(name_slice);
+                    dst[name_slice.len()] = 0;
+                }
+            }
+            unsafe { out_info.write(info) };
+            crate::module_mgr::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_func_find(
+    hmod: u64,
+    dev: i32,
+    name: *const u8,
+    name_len: usize,
+    out_func: *mut u64,
+) -> i32 {
+    if out_func.is_null() || !out_func.is_aligned() {
+        return crate::module_mgr::CUDA_ERROR_INVALID_VALUE;
+    }
+    let Some(name_slice) = (unsafe { slice_from_raw(name, name_len) }) else {
+        return crate::module_mgr::CUDA_ERROR_INVALID_VALUE;
+    };
+    let mgr = G_MOD_MGR.lock();
+    match mgr.find_func_by_name(hmod, dev, name_slice) {
+        Some(fh) => {
+            unsafe { out_func.write(fh) };
+            crate::module_mgr::CUDA_SUCCESS
+        }
+        None => crate::module_mgr::CUDA_ERROR_NOT_FOUND,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_func_get_info(hfunc: u64, out_info: *mut GclFuncInfo) -> i32 {
+    if out_info.is_null() || !out_info.is_aligned() {
+        return crate::module_mgr::CUDA_ERROR_INVALID_VALUE;
+    }
+    let mgr = G_MOD_MGR.lock();
+    match mgr.get_func_info(hfunc) {
+        Ok(info) => {
+            unsafe { out_info.write(info) };
+            crate::module_mgr::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_func_get_name(hfunc: u64, out_name: *mut *const u8) -> i32 {
+    if out_name.is_null() || !out_name.is_aligned() {
+        return crate::module_mgr::CUDA_ERROR_INVALID_VALUE;
+    }
+    let mgr = G_MOD_MGR.lock();
+    match mgr.get_func_info(hfunc) {
+        Ok(info) => {
+            let sidx = info.slot_idx as usize;
+            if sidx >= MAX_FUNCS {
+                return crate::module_mgr::CUDA_ERROR_INVALID_HANDLE;
+            }
+            let ptr = unsafe { (*core::ptr::addr_of!(G_FUNC_NAMES))[sidx].as_ptr() };
+            unsafe { out_name.write(ptr) };
+            crate::module_mgr::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_func_get_params(
+    hfunc: u64,
+    out_params: *mut GclKernelParam,
+    cap: u32,
+    out_nparams: *mut u32,
+) -> i32 {
+    let Some(dst) = (unsafe { slice_from_raw_mut(out_params, cap as usize) }) else {
+        return crate::module_mgr::CUDA_ERROR_INVALID_VALUE;
+    };
+    let mgr = G_MOD_MGR.lock();
+    match mgr.get_func_params(hfunc, dst) {
+        Ok(np) => {
+            if !out_nparams.is_null() && out_nparams.is_aligned() {
+                unsafe { out_nparams.write(np) };
+            }
+            crate::module_mgr::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_func_get_loaded_dev(
+    hfunc: u64,
+    dev: i32,
+    out_prog_id: *mut u32,
+    out_code_va: *mut u64,
+    out_cb2_va: *mut u64,
+) -> i32 {
+    let mgr = G_MOD_MGR.lock();
+    match mgr.get_func_loaded_dev(hfunc, dev) {
+        Ok((pid, cva, cb2)) => {
+            if !out_prog_id.is_null() && out_prog_id.is_aligned() {
+                unsafe { out_prog_id.write(pid) };
+            }
+            if !out_code_va.is_null() && out_code_va.is_aligned() {
+                unsafe { out_code_va.write(cva) };
+            }
+            if !out_cb2_va.is_null() && out_cb2_va.is_aligned() {
+                unsafe { out_cb2_va.write(cb2) };
+            }
+            crate::module_mgr::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_func_set_loaded_dev(
+    hfunc: u64,
+    dev: i32,
+    prog_id: u32,
+    code_va: u64,
+    cb2_va: u64,
+) -> i32 {
+    let mut mgr = G_MOD_MGR.lock();
+    mgr.set_func_loaded_dev(hfunc, dev, prog_id, code_va, cb2_va)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_func_get_attr(
+    hfunc: u64,
+    attrib: i32,
+    out_val: *mut i32,
+) -> i32 {
+    if out_val.is_null() || !out_val.is_aligned() {
+        return crate::module_mgr::CUDA_ERROR_INVALID_VALUE;
+    }
+    let mgr = G_MOD_MGR.lock();
+    match mgr.get_func_attribute(hfunc, attrib) {
+        Ok(v) => {
+            unsafe { out_val.write(v) };
+            crate::module_mgr::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_func_set_attr(
+    hfunc: u64,
+    attrib: i32,
+    value: i32,
+    max_optin: i32,
+) -> i32 {
+    let mut mgr = G_MOD_MGR.lock();
+    mgr.set_func_attribute(hfunc, attrib, value, max_optin)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_func_set_cache_cfg(hfunc: u64, config: i32) -> i32 {
+    let mut mgr = G_MOD_MGR.lock();
+    mgr.set_func_cache_cfg(hfunc, config)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_func_set_shmem_cfg(hfunc: u64, config: i32) -> i32 {
+    let mut mgr = G_MOD_MGR.lock();
+    mgr.set_func_shmem_cfg(hfunc, config)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_lookup_prog_name(dev: i32, pid: u32) -> *const u8 {
+    let mgr = G_MOD_MGR.lock();
+    match mgr.lookup_prog_name_slot(dev, pid) {
+        Some(sidx) if sidx < MAX_FUNCS => {
+            unsafe { (*core::ptr::addr_of!(G_FUNC_NAMES))[sidx].as_ptr() }
+        }
+        _ => core::ptr::null(),
+    }
+}
+
+// --- VMM Manager FFI ---
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_vmm_mgr_reserve_insert(
+    dev: i32,
+    va: u64,
+    size: u64,
+    drv_handle: u32,
+) -> i32 {
+    let mut mgr = G_VMM_MGR.lock();
+    mgr.reserve_insert(dev, va, size, drv_handle)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_vmm_mgr_set_peer_bit(va: u64, peer_dev: i32, enable: i32) {
+    let mut mgr = G_VMM_MGR.lock();
+    mgr.set_peer_mask_bit(va, peer_dev, enable != 0);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_vmm_mgr_clear_peer_dev(dev: i32) {
+    let mut mgr = G_VMM_MGR.lock();
+    mgr.clear_peer_bit_for_dev(dev);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_vmm_mgr_begin_free_reserve(
+    ptr: u64,
+    size: u64,
+    out_info: *mut VmmReserveFreeInfo,
+) -> i32 {
+    if out_info.is_null() || !out_info.is_aligned() {
+        return 0;
+    }
+    let mut mgr = G_VMM_MGR.lock();
+    match mgr.begin_free_reserve(ptr, size) {
+        Some(info) => {
+            unsafe { out_info.write(info) };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_vmm_mgr_unmap_next_in_range(
+    dev: i32,
+    ptr: u64,
+    size: u64,
+    out_rel: *mut VmmPhysReleaseOut,
+) -> i32 {
+    if out_rel.is_null() || !out_rel.is_aligned() {
+        return 0;
+    }
+    let mut mgr = G_VMM_MGR.lock();
+    match mgr.unmap_next_in_range(dev, ptr, size) {
+        Some(rel) => {
+            unsafe { out_rel.write(rel) };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_vmm_mgr_has_phys_slot() -> i32 {
+    let mgr = G_VMM_MGR.lock();
+    i32::from(mgr.has_phys_slot())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_vmm_mgr_create_phys(
+    dev: i32,
+    drv_handle: u64,
+    phys_pa: u64,
+    size: u64,
+    alloc_type: u32,
+    handle_types: u32,
+    out_handle: *mut u64,
+) -> i32 {
+    if out_handle.is_null() || !out_handle.is_aligned() {
+        return crate::vmm_pool::CUDA_ERROR_INVALID_VALUE;
+    }
+    let mut mgr = G_VMM_MGR.lock();
+    match mgr.create_phys(dev, drv_handle, phys_pa, size, alloc_type, handle_types) {
+        Ok(h) => {
+            unsafe { out_handle.write(h) };
+            crate::vmm_pool::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_vmm_mgr_release_phys(
+    handle: u64,
+    out_rel: *mut VmmPhysReleaseOut,
+) -> i32 {
+    if out_rel.is_null() || !out_rel.is_aligned() {
+        return crate::vmm_pool::CUDA_ERROR_INVALID_VALUE;
+    }
+    let mut mgr = G_VMM_MGR.lock();
+    match mgr.release_phys(handle) {
+        Ok(rel) => {
+            unsafe { out_rel.write(rel) };
+            crate::vmm_pool::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_vmm_mgr_map(
+    ptr: u64,
+    size: u64,
+    offset: u64,
+    handle: u64,
+    flags: u64,
+) -> i32 {
+    let mut mgr = G_VMM_MGR.lock();
+    mgr.map(ptr, size, offset, handle, flags)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_vmm_mgr_validate_unmap_range(ptr: u64, size: u64) -> i32 {
+    let mgr = G_VMM_MGR.lock();
+    mgr.validate_unmap_range(ptr, size)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_vmm_mgr_validate_update(
+    ptr: u64,
+    size: u64,
+    descs: *const VmmAccessDesc,
+    count: usize,
+    ndevs: i32,
+    unmap: i32,
+    out_seen: *mut u64,
+    out_rw: *mut u64,
+) -> i32 {
+    if out_seen.is_null()
+        || !out_seen.is_aligned()
+        || out_rw.is_null()
+        || !out_rw.is_aligned()
+    {
+        return crate::vmm_pool::CUDA_ERROR_INVALID_VALUE;
+    }
+    let desc_slice = if unmap != 0 || count == 0 {
+        &[]
+    } else {
+        let Some(d) = (unsafe { slice_from_raw(descs, count) }) else {
+            return crate::vmm_pool::CUDA_ERROR_INVALID_VALUE;
+        };
+        d
+    };
+    let mgr = G_VMM_MGR.lock();
+    match mgr.validate_update(ptr, size, desc_slice, ndevs, unmap != 0) {
+        Ok((seen, rw)) => {
+            unsafe {
+                out_seen.write(seen);
+                out_rw.write(rw);
+            }
+            crate::vmm_pool::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_vmm_mgr_pop_peer_mask(
+    ptr: u64,
+    size: u64,
+    out_info: *mut VmmReserveFreeInfo,
+) -> i32 {
+    if out_info.is_null() || !out_info.is_aligned() {
+        return 0;
+    }
+    let mut mgr = G_VMM_MGR.lock();
+    match mgr.pop_overlapping_peer_mask(ptr, size) {
+        Some(info) => {
+            unsafe { out_info.write(info) };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_vmm_mgr_next_update_op(
+    ptr: u64,
+    size: u64,
+    seen: u64,
+    rw: u64,
+    unmap: i32,
+    io_cursor: *mut usize,
+    out_step: *mut VmmUpdateStep,
+) -> i32 {
+    if io_cursor.is_null()
+        || !io_cursor.is_aligned()
+        || out_step.is_null()
+        || !out_step.is_aligned()
+    {
+        return 0;
+    }
+    let mut cursor = unsafe { *io_cursor };
+    let mgr = G_VMM_MGR.lock();
+    let res = match mgr.next_update_op(ptr, size, seen, rw, unmap != 0, &mut cursor) {
+        Some(step) => {
+            unsafe { out_step.write(step) };
+            1
+        }
+        None => 0,
+    };
+    unsafe { *io_cursor = cursor };
+    res
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_vmm_mgr_commit_update_op(
+    map_slot: u32,
+    target_access: u32,
+    unmap: i32,
+    out_rel: *mut VmmPhysReleaseOut,
+) -> i32 {
+    if out_rel.is_null() || !out_rel.is_aligned() {
+        return 0;
+    }
+    let mut mgr = G_VMM_MGR.lock();
+    let rel = mgr.commit_update_op(map_slot, target_access, unmap != 0);
+    unsafe { out_rel.write(rel) };
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_vmm_mgr_get_access(
+    ptr: u64,
+    loc_type: u32,
+    loc_dev: i32,
+    ndevs: i32,
+    out_flags: *mut u64,
+) -> i32 {
+    if out_flags.is_null() || !out_flags.is_aligned() {
+        return crate::vmm_pool::CUDA_ERROR_INVALID_VALUE;
+    }
+    let mgr = G_VMM_MGR.lock();
+    match mgr.get_access(ptr, loc_type, loc_dev, ndevs) {
+        Ok(f) => {
+            unsafe { out_flags.write(f) };
+            crate::vmm_pool::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_vmm_mgr_retain_handle(va: u64, out_handle: *mut u64) -> i32 {
+    if out_handle.is_null() || !out_handle.is_aligned() {
+        return crate::vmm_pool::CUDA_ERROR_INVALID_VALUE;
+    }
+    let mut mgr = G_VMM_MGR.lock();
+    match mgr.retain_alloc_handle(va) {
+        Ok(h) => {
+            unsafe { out_handle.write(h) };
+            crate::vmm_pool::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_vmm_mgr_get_alloc_props(
+    handle: u64,
+    out_props: *mut VmmAllocPropsOut,
+) -> i32 {
+    if out_props.is_null() || !out_props.is_aligned() {
+        return crate::vmm_pool::CUDA_ERROR_INVALID_VALUE;
+    }
+    let mgr = G_VMM_MGR.lock();
+    match mgr.get_alloc_props(handle) {
+        Ok(p) => {
+            unsafe { out_props.write(p) };
+            crate::vmm_pool::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2378,5 +3321,88 @@ mod tests {
         assert_eq!(gcl_cuda_rs_array_validate_dims(16, 8, 1, 0x20, 4, 0, &mut pitch, &mut total), 0);
         assert_eq!((pitch, total), (256, 2048));
         assert_eq!(gcl_cuda_rs_tex_build_tic_tsc(ptr::null(), ptr::null(), 0, ptr::null_mut(), ptr::null_mut()), 1);
+    }
+
+    #[test]
+    fn m4_ffi_stream_module_vmm_null_guards_and_roundtrips() {
+        use core::ptr;
+
+        // Stream FFI null guards & lifecycle
+        G_STREAM_MGR.lock().clear();
+        assert_eq!(gcl_cuda_rs_stream_create(0, 0, 0, ptr::null_mut()), 1);
+        assert_eq!(gcl_cuda_rs_stream_is_valid(0), 0);
+        assert_eq!(gcl_cuda_rs_stream_is_valid(1), 0);
+        assert_eq!(gcl_cuda_rs_stream_is_valid(2), 0);
+        assert_eq!(gcl_cuda_rs_stream_is_valid(4096), 0);
+        assert_eq!(gcl_cuda_rs_stream_batch_mem_target(0, 2, ptr::null_mut()), 1);
+        let mut sinfo = GclStreamInfo::default();
+        assert_eq!(gcl_cuda_rs_stream_create(1, 1, -10, &mut sinfo), 0);
+        assert!(sinfo.handle > 4096);
+        assert_eq!(gcl_cuda_rs_stream_is_valid(sinfo.handle), 1);
+        assert_eq!(gcl_cuda_rs_stream_is_nonblocking(sinfo.handle), 1);
+        let mut bdev = -1;
+        assert_eq!(gcl_cuda_rs_stream_batch_mem_target(sinfo.handle, 0, &mut bdev), 0);
+        assert_eq!(bdev, 1);
+        assert_eq!(gcl_cuda_rs_stream_begin_destroy(sinfo.handle, &mut sinfo), 1);
+        assert_eq!(gcl_cuda_rs_stream_finish_destroy(sinfo.handle), 1);
+        assert_eq!(gcl_cuda_rs_stream_batch_mem_target(sinfo.handle, 0, &mut bdev), 400);
+
+        // Module FFI null guards & lifecycle
+        G_MOD_MGR.lock().clear();
+        assert_eq!(gcl_cuda_rs_mod_loading_mode(), 2);
+        assert_eq!(gcl_cuda_rs_mod_create(ptr::null_mut()), 1);
+        let mut mh = 0u64;
+        assert_eq!(gcl_cuda_rs_mod_create(&mut mh), 0);
+        assert_eq!(gcl_cuda_rs_mod_is_valid(mh), 1);
+        let spec = GclFuncSpec {
+            mod_handle: mh,
+            text_ptr: 0x2000,
+            text_sz: 128,
+            dev: 0,
+            regs: 24,
+            barriers: 1,
+            param_cbank_off: 0x160,
+            ..Default::default()
+        };
+        let mut finfo = GclFuncInfo::default();
+        assert_eq!(
+            gcl_cuda_rs_mod_func_create(&spec, b"k_test".as_ptr(), 6, ptr::null(), &mut finfo),
+            0
+        );
+        let mut fn_name: *const u8 = ptr::null();
+        assert_eq!(gcl_cuda_rs_mod_func_get_name(finfo.handle, &mut fn_name), 0);
+        assert!(!fn_name.is_null());
+        let mut plan = GclModFreePlan::zeroed();
+        assert_eq!(gcl_cuda_rs_mod_unload(mh, &mut plan), 0);
+        assert_eq!(gcl_cuda_rs_mod_unload(mh, &mut plan), 400);
+        assert_eq!(gcl_cuda_rs_mod_func_get_name(finfo.handle, &mut fn_name), 400);
+
+        // VMM FFI null guards & lifecycle
+        G_VMM_MGR.lock().clear();
+        let va = 0x90_0000_0000u64;
+        let g2m = 0x20_0000u64;
+        assert_eq!(gcl_cuda_rs_vmm_mgr_reserve_insert(0, va, g2m, 11), 0);
+        assert_eq!(gcl_cuda_rs_vmm_mgr_create_phys(0, 50, 0x1_0000_0000, g2m, 1, 0, ptr::null_mut()), 1);
+        let mut ph = 0u64;
+        assert_eq!(gcl_cuda_rs_vmm_mgr_create_phys(0, 50, 0x1_0000_0000, g2m, 1, 0, &mut ph), 0);
+        assert_eq!(gcl_cuda_rs_vmm_mgr_map(va, g2m, 0, ph, 0), 0);
+        let desc_ro = VmmAccessDesc { loc_type: 1, dev_id: 0, flags: 1 };
+        let (mut seen, mut rw) = (0u64, 0u64);
+        assert_eq!(gcl_cuda_rs_vmm_mgr_validate_update(va, g2m, &desc_ro, 1, 2, 0, &mut seen, &mut rw), 801);
+        let desc_rw = VmmAccessDesc { loc_type: 1, dev_id: 0, flags: 3 };
+        assert_eq!(gcl_cuda_rs_vmm_mgr_validate_update(va, g2m, &desc_rw, 1, 2, 0, &mut seen, &mut rw), 0);
+        let mut cur = 0usize;
+        let mut step = VmmUpdateStep::default();
+        assert_eq!(gcl_cuda_rs_vmm_mgr_next_update_op(va, g2m, seen, rw, 0, &mut cur, &mut step), 1);
+        assert_eq!(step.target_access, 3);
+        let mut rel = VmmPhysReleaseOut::default();
+        assert_eq!(gcl_cuda_rs_vmm_mgr_commit_update_op(step.map_slot, step.target_access, 0, &mut rel), 1);
+        assert_eq!(gcl_cuda_rs_vmm_mgr_release_phys(ph, &mut rel), 0);
+        assert_eq!(rel.should_free, 0);
+        let mut rinfo = VmmReserveFreeInfo::default();
+        assert_eq!(gcl_cuda_rs_vmm_mgr_begin_free_reserve(va, g2m, &mut rinfo), 1);
+        assert_eq!(gcl_cuda_rs_vmm_mgr_unmap_next_in_range(0, va, g2m, &mut rel), 1);
+        assert_eq!(rel.should_free, 1);
+        assert_eq!(rel.drv_handle, 50);
     }
 }

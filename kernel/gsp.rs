@@ -47,6 +47,10 @@ const SLOTS: usize = 63;
 const CAPACITY: usize = SLOTS - 1;
 const INIT_DONE: u32 = 0x1001;
 const LINE_INTR: u32 = 0x1007;
+#[inline]
+const fn is_known_async_event(fn_id: u32) -> bool {
+    matches!(fn_id, 0x1004 | 0x1005 | 0x1006 | 0x100c | 0x100f | 0x101b)
+}
 // R535 sends an eight-byte level-0 request. nvkm_gsp_rpc_wr requires
 // no response body. Accept an exact echo as well as a header-only ACK.
 fn unload_ack(payload: &[u8]) -> bool {
@@ -214,7 +218,7 @@ impl<const HOST: bool> Endpoint<HOST> {
         }
         // R535 registers these as optional notifications. They cannot
         // complete a pending call, extend a deadline or trigger host I/O.
-        let value = if firmware && p.function >= 0x1000 && !matches!(p.function, INIT_DONE | RUN_SEQUENCE | LINE_INTR) {
+        let value = if firmware && is_known_async_event(p.function) {
             None
         } else {
             match accept(p) {
@@ -278,7 +282,7 @@ impl<const HOST: bool> Endpoint<HOST> {
                 break;
             }
             // Only drain async event notifications (>= 0x1000); never drop RPC replies.
-            if !(firmware && pkt.function >= 0x1000 && !matches!(pkt.function, INIT_DONE | RUN_SEQUENCE | LINE_INTR)) {
+            if !(firmware && is_known_async_event(pkt.function)) {
                 break;
             }
             let rd = |off: usize| -> u32 {

@@ -332,6 +332,8 @@ impl Peer {
         const CH: u32 = 0xf1f0_0000;
         const GOLD: u32 = 0x9700_0000;
         const COMPUTE: u32 = 0x1_c7c0;
+        const CE2_CH: u32 = 0xf1f0_0001;
+        const CE2_CHILD: u32 = (5 << 16) | 0xc7b5;
         assert_eq!(self.seq.get(), put - 2);
         if put == 6 {
             assert_eq!((function, reply.len()), (76, 1624));
@@ -358,34 +360,43 @@ impl Peer {
             15 | 22 => (76, SUB, 0x2080_012b, 584),
             16 => (103, CH, GOLD, 32),
             17 => (10, 0, GOLD, 16),
-            18 | 27 => (10, 0, CH, 16),
+            18 | 37 => (10, 0, CH, 16),
             19 => (10, 0, GOLD_VA, 16),
             21 => (76, CH, 0xa06f_0104, 28),
             23 => (103, CH, COMPUTE, 32),
-            24 | 25 => (76, CH, 0xa06f_0103, 26),
-            26 => (10, 0, COMPUTE, 16),
-            28 => (76, DEV, 0x801814, 32),
-            29 => (10, 0, USER_VA, 16),
-            30 => (10, 0, SUB, 16),
-            31 => (10, 0, DEV, 16),
-            32 => (10, 0, CLIENT, 16),
+            24 | 32 => (76, CH, 0xa06f_0103, 26),
+            25 => (76, 3, 0x2080_205b, 28),
+            26 => (76, SUB, 0x2080_0a9a, 32),
+            27 => (103, DEV, CE2_CH, 392),
+            28 => (76, CE2_CH, 0xa06f_0104, 28),
+            29 => (103, CE2_CH, CE2_CHILD, 40),
+            30 | 33 => (76, CE2_CH, 0xa06f_0103, 26),
+            31 => (76, CE2_CH, 0xc36f_0108, 28),
+            34 => (10, 0, CE2_CHILD, 16),
+            35 => (10, 0, CE2_CH, 16),
+            36 => (10, 0, COMPUTE, 16),
+            38 => (76, DEV, 0x801814, 32),
+            39 => (10, 0, USER_VA, 16),
+            40 => (10, 0, SUB, 16),
+            41 => (10, 0, DEV, 16),
+            42 => (10, 0, CLIENT, 16),
             _ => panic!("unexpected GR request {put}"),
         };
         assert_eq!((function, reply.len()), (rpc, bytes));
         assert_eq!(
             [get(reply, 0), get(reply, 4), get(reply, 8)],
-            [CLIENT, parent, object]
+            [if put == 25 { 1 } else { CLIENT }, parent, object]
         );
         let phase = match put {
             7..=19 => 1,
-            20..=24 => 5,
-            25..=27 => 10,
+            20..=31 => 5,
+            32..=37 => 10,
             _ => 13,
         };
         assert_eq!(self.gr.borrow().phase, phase);
         assert!(self.mode != Mode::GrPromoteDenied || put <= 22);
-        assert!(self.mode != Mode::GrBadResult || put <= 25);
-        if (12..=27).contains(&put) {
+        assert!(self.mode != Mode::GrBadResult || put <= 35);
+        if (12..=37).contains(&put) {
             assert_eq!(self.access.get(), 19);
         }
         match put {
@@ -462,8 +473,21 @@ impl Peer {
             16 => assert_eq!(get(reply, 12), 0xc797),
             21 => assert_eq!(get(reply, 24), 1),
             23 => assert_eq!(get(reply, 12), 0xc7c0),
-            24 | 25 => assert_eq!(&reply[24..], &[u8::from(put == 24), 0]),
-            28 => {
+            24 | 32 => assert_eq!(&reply[24..], &[u8::from(put == 24), 0]),
+            25 => {
+                assert_eq!(get(reply, 16), 4);
+                assert_eq!(&reply[24..28], &[0; 4]);
+            }
+            26 => {
+                assert_eq!(get(reply, 16), 8);
+                assert_eq!([get(reply, 24), get(reply, 28)], [0x42, u32::MAX]);
+            }
+            27 => assert_eq!(get(reply, 12), 0xc56f),
+            28 => assert_eq!(get(reply, 24), 11),
+            29 => assert_eq!(get(reply, 12), 0xc7b5),
+            30 | 33 => assert_eq!(&reply[24..], &[u8::from(put == 30), 0]),
+            31 => assert_eq!(&reply[24..28], &[0; 4]),
+            38 => {
                 assert_eq!(get(reply, 24), USER_VA);
                 assert!(self.memory.borrow().is_empty());
             }
@@ -531,7 +555,7 @@ impl Peer {
         let put = get(image, CMD + WRITE);
         assert!(
             matches!(put, 3 | 4)
-                || self.mode.vm() && (5..=if self.mode.gr() { 33 } else { 23 }).contains(&put)
+                || self.mode.vm() && (5..=if self.mode.gr() { 43 } else { 23 }).contains(&put)
         );
         let off = page_at(CMD, (put - 1) as usize, 0);
         let req = &image[off..off + PAGE];
@@ -814,6 +838,9 @@ impl Port for &Peer {
 
     fn gr_event(&mut self, phase: u32, runlist: u32) -> i32 {
         assert!(self.mode.gr());
+        if matches!(phase, 18 | 19 | 20 | 21 | 22 | 24 | 26 | 29) {
+            return 0;
+        }
         assert_eq!(runlist, 7);
         assert_eq!(self.access.get(), 19);
         let mut gr = self.gr.borrow_mut();
@@ -823,8 +850,8 @@ impl Port for &Peer {
             (gr.phase, self.seq.get()),
             match phase {
                 5 => (1, 18),   // FREE golden channel and its private VASpace
-                10 => (5, 23),  // SCHEDULE(true) acknowledged
-                13 => (10, 26), // SCHEDULE(false) and both FREEs acknowledged
+                10 => (5, 30),  // SCHEDULE(true) acknowledged
+                13 => (10, 36), // SCHEDULE(false) and both FREEs acknowledged
                 _ => panic!("unexpected callback {phase}"),
             }
         );
@@ -1067,9 +1094,9 @@ impl Port for &Peer {
             match self.mode {
                 Mode::Gr => {
                     let free = ((ARGS[6] - (1 << 20)) / 4096) as u32;
-                    let pinned = (GR_RAMIN - 0x100000) / 4096 + 2;
+                    let pinned = (GR_RAMIN - 0x100000) / 4096 + 4;
                     assert_eq!(phase, 13);
-                    assert_eq!(t[..6], [0, 0x3ff, 0x3ff, 3, 4, 1]);
+                    assert_eq!(t[..6], [0, 0x17ff, 0x17ff, 3, 4, 1]);
                     assert_eq!(t[19..25], [32, 0, free, free - pinned, free, 3]);
                     assert_eq!(t[28], 8192);
                     assert_eq!(t[41..43], [0, 0]);
@@ -1078,7 +1105,7 @@ impl Port for &Peer {
                     let denied = self.mode == Mode::GrPromoteDenied;
                     let rc = if denied { -121 } else { -84 };
                     assert_eq!(phase, if denied { 5 } else { 10 });
-                    assert_eq!(t[..6], [if denied { 38 } else { 60 }, 0x1f, 0x1f, 2, 4, 1]);
+                    let mask = if denied { 0x1f } else { 0x141f }; assert_eq!(t[..6], [if denied { 38 } else { 60 }, mask, mask, 2, 4, 1]);
                     if denied {
                         assert_eq!(t[6..10], [0, 0x56, 76, 584]);
                     }
@@ -1418,16 +1445,16 @@ fn exercise(mode: Mode, expected: i32) -> (Report, Vec<u64>, Vec<u32>) {
 fn gr_step36_acknowledges_split_golden_vas_before_compute_and_unload() {
     let (r, ranges, ops) = exercise(Mode::Gr, 0);
     assert_eq!(r[..7], [9, 1, 1, 1, 1, 1, 1]);
-    assert_eq!(r[10..17], [1, 33, 32, 33, 33, 32, 32]);
+    assert_eq!(r[10..17], [1, 43, 42, 43, 43, 42, 42]);
     assert_eq!(ranges[..2], [1 << 20, ARGS[6]]);
-    assert_eq!(ops.iter().filter(|&&op| op == 2).count(), 31);
+    assert_eq!(ops.iter().filter(|&&op| op == 2).count(), 41);
 }
 
 #[test]
 fn gr_step36_refuses_promotion_or_bad_result_and_holds_backing_until_unload() {
     for (mode, rc, tx) in [
         (Mode::GrPromoteDenied, -121, 23),
-        (Mode::GrBadResult, -84, 26),
+        (Mode::GrBadResult, -84, 36),
     ] {
         let (r, _, ops) = exercise(mode, rc);
         assert_eq!(r[0], 12);

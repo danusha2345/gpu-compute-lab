@@ -153,7 +153,8 @@ pub(super) fn encode(
         out.get_mut(24..1624)?.fill(0);
         return Some((76, 1624));
     }
-    if seq < 11 || !ORDER.contains(&n) || st.pa == 0 || st.method == 0 {
+    let idx = ORDER.iter().position(|&x| x == n)?;
+    if seq < 11 + idx as u32 || st.pa == 0 || st.method == 0 {
         return None;
     }
     match n {
@@ -283,7 +284,7 @@ impl<P: Port> Bus<'_, P> {
         };
         let mut run_result = Ok(());
         for &n in ORDER.iter().take(last) {
-            if n != tx.gr.next || tx.trace[2] != 0x1f {
+            if n != tx.gr.next || (tx.trace[2] & 0x1f) != 0x1f {
                 return Finish::Retire(BAD);
             }
             if let Err(e) = self.vm_call(s, tx, Gr) {

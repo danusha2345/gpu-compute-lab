@@ -27,6 +27,7 @@ pub mod um_qmd;
 pub mod vmm_mgr;
 pub mod uva_index;
 pub mod vmm_pool;
+pub mod vram_cache;
 pub mod xfer_plan;
 
 #[cfg(not(any(test, feature = "std")))]

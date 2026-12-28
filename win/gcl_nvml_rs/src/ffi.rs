@@ -891,3 +891,492 @@ pub unsafe extern "C" fn gcl_nvml_rs_rigel_locked_clocks_set(
     let slice = unsafe { core::slice::from_raw_parts(entries, entries_len) };
     translate_locked_clocks_set(slice, count as usize, dev, set_gpc, set_mem)
 }
+
+// --- policy / error / throttle / topology / PCIe sysfs FFI ---
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_nvml_rs_error_string(code: i32) -> *const u8 {
+    crate::policy::nvml_error_string(code).as_ptr()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_nvml_rs_current_throttle_reasons() -> u64 {
+    crate::policy::current_clocks_throttle_reasons()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_nvml_rs_supported_throttle_reasons() -> u64 {
+    crate::policy::supported_clocks_throttle_reasons()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_topology_common_ancestor(
+    dev1: i32,
+    dev2: i32,
+    out_path: *mut i32,
+) -> i32 {
+    if out_path.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    match crate::policy::topology_common_ancestor(dev1, dev2) {
+        Ok(p) => {
+            unsafe { *out_path = p };
+            NVML_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_p2p_status(
+    p2p_index: i32,
+    can_access: i32,
+    out_status: *mut i32,
+) -> i32 {
+    if out_status.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    match crate::policy::p2p_status(p2p_index, can_access != 0) {
+        Ok(st) => {
+            unsafe { *out_status = st };
+            NVML_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_format_driver_version(
+    override_cstr: *const u8,
+    override_max: usize,
+    out_buf: *mut u8,
+    out_len: usize,
+) -> i32 {
+    if out_buf.is_null() || out_len == 0 {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    let ovr = if !override_cstr.is_null() && override_max > 0 {
+        Some(unsafe { core::slice::from_raw_parts(override_cstr, override_max) })
+    } else {
+        None
+    };
+    let dst = unsafe { core::slice::from_raw_parts_mut(out_buf, out_len) };
+    if crate::policy::format_driver_version(ovr, dst) {
+        NVML_SUCCESS
+    } else {
+        NVML_ERROR_INVALID_ARGUMENT
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_nvml_rs_validate_mem_v2_version(version: u32, struct_size: usize) -> i32 {
+    i32::from(crate::policy::validate_memory_v2_version(version, struct_size))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_parse_pcie_sysfs(
+    line: *const u8,
+    len: usize,
+    is_speed: i32,
+    out_val: *mut u32,
+) -> i32 {
+    if line.is_null() || out_val.is_null() || len == 0 {
+        return -1;
+    }
+    let s = unsafe { core::slice::from_raw_parts(line, len) };
+    let parsed = if is_speed != 0 {
+        crate::policy::parse_pcie_link_speed_gen(s)
+    } else {
+        crate::policy::parse_pcie_link_width(s)
+    };
+    match parsed {
+        Some(v) => {
+            unsafe { *out_val = v };
+            0
+        }
+        None => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_nvml_rs_arch_from_compute_cap(major: i32, minor: i32) -> u32 {
+    crate::policy::nvml_arch_from_compute_cap(major, minor)
+}
+
+// --- RM ops orchestration FFI ---
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_probe_caps(
+    dev: i32,
+    rm: Option<RmControlFn>,
+    retain_ctx: Option<crate::rm_ops::RetainCtxFn>,
+    buf: *mut u8,
+    cap: u32,
+    out_caps: *mut crate::rm_ops::NvmlProbedCaps,
+) -> i32 {
+    let Some(rm) = rm else {
+        return NVML_ERROR_NOT_SUPPORTED;
+    };
+    if out_caps.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    let Some(sc) = (unsafe { slice_mut(buf, cap) }) else {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    };
+    let Some(caps) = crate::rm_ops::probe_device_caps(dev, rm, retain_ctx, sc) else {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    };
+    unsafe { *out_caps = caps };
+    NVML_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_get_therm_temp(
+    dev: i32,
+    rm: Option<RmControlFn>,
+    buf: *mut u8,
+    cap: u32,
+    therm_mask: u32,
+    ch: u8,
+    out_c: *mut u32,
+) -> i32 {
+    let Some(rm) = rm else {
+        return -1;
+    };
+    if out_c.is_null() {
+        return -1;
+    }
+    let Some(sc) = (unsafe { slice_mut(buf, cap) }) else {
+        return -1;
+    };
+    match crate::rm_ops::get_therm_channel_temp(dev, rm, sc, therm_mask, ch) {
+        Some(deg) => {
+            unsafe { *out_c = deg };
+            0
+        }
+        None => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_get_power_usage(
+    dev: i32,
+    rm: Option<RmControlFn>,
+    buf: *mut u8,
+    cap: u32,
+    pwr_mon_mask: u32,
+    out_mw: *mut u32,
+) -> i32 {
+    let Some(rm) = rm else {
+        return NVML_ERROR_NOT_SUPPORTED;
+    };
+    if out_mw.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    let Some(sc) = (unsafe { slice_mut(buf, cap) }) else {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    };
+    match crate::rm_ops::get_power_usage_mw(dev, rm, sc, pwr_mon_mask) {
+        Some(mw) => {
+            unsafe { *out_mw = mw };
+            NVML_SUCCESS
+        }
+        None => NVML_ERROR_NOT_SUPPORTED,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_get_power_limit(
+    dev: i32,
+    rm: Option<RmControlFn>,
+    buf: *mut u8,
+    cap: u32,
+    pwr_pol_idx: u8,
+    out_mw: *mut u32,
+) -> i32 {
+    let Some(rm) = rm else {
+        return NVML_ERROR_NOT_SUPPORTED;
+    };
+    if out_mw.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    let Some(sc) = (unsafe { slice_mut(buf, cap) }) else {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    };
+    match crate::rm_ops::get_power_limit_mw(dev, rm, sc, pwr_pol_idx) {
+        Some(mw) => {
+            unsafe { *out_mw = mw };
+            NVML_SUCCESS
+        }
+        None => NVML_ERROR_NOT_SUPPORTED,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_set_power_limit(
+    dev: i32,
+    rm: Option<RmControlFn>,
+    buf: *mut u8,
+    cap: u32,
+    pwr_pol_idx: u8,
+    min_mw: u32,
+    max_mw: u32,
+    limit_mw: u32,
+) -> i32 {
+    let Some(rm) = rm else {
+        return NVML_ERROR_NOT_SUPPORTED;
+    };
+    let Some(sc) = (unsafe { slice_mut(buf, cap) }) else {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    };
+    crate::rm_ops::set_power_limit_mw(dev, rm, sc, pwr_pol_idx, min_mw, max_mw, limit_mw)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_get_utilization(
+    dev: i32,
+    rm: Option<RmControlFn>,
+    buf: *mut u8,
+    cap: u32,
+    out_gpu: *mut u32,
+    out_mem: *mut u32,
+) -> i32 {
+    let Some(rm) = rm else {
+        return -1;
+    };
+    if out_gpu.is_null() || out_mem.is_null() {
+        return -1;
+    }
+    let Some(sc) = (unsafe { slice_mut(buf, cap) }) else {
+        return -1;
+    };
+    match crate::rm_ops::get_utilization_rates(dev, rm, sc) {
+        Some((g, m)) => {
+            unsafe {
+                *out_gpu = g;
+                *out_mem = m;
+            }
+            0
+        }
+        None => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_get_clock_info(
+    dev: i32,
+    rm: Option<RmControlFn>,
+    buf: *mut u8,
+    cap: u32,
+    clk_type: i32,
+    out_mhz: *mut u32,
+) -> i32 {
+    let Some(rm) = rm else {
+        return -1;
+    };
+    if out_mhz.is_null() {
+        return -1;
+    }
+    let Some(sc) = (unsafe { slice_mut(buf, cap) }) else {
+        return -1;
+    };
+    match crate::rm_ops::get_clock_info_mhz(dev, rm, sc, clk_type) {
+        Some(mhz) => {
+            unsafe { *out_mhz = mhz };
+            0
+        }
+        None => -1,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_get_fan_speed_pct(
+    dev: i32,
+    rm: Option<RmControlFn>,
+    buf: *mut u8,
+    cap: u32,
+    fan_mask: u32,
+    num_fans: u32,
+    fan: u32,
+    out_pct: *mut u32,
+) -> i32 {
+    let Some(rm) = rm else {
+        return NVML_ERROR_NOT_SUPPORTED;
+    };
+    if out_pct.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    let Some(sc) = (unsafe { slice_mut(buf, cap) }) else {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    };
+    match crate::rm_ops::get_fan_speed_pct(dev, rm, sc, fan_mask, num_fans, fan) {
+        Ok(pct) => {
+            unsafe { *out_pct = pct };
+            NVML_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_apply_fan_ctrl(
+    dev: i32,
+    rm: Option<RmControlFn>,
+    buf: *mut u8,
+    cap: u32,
+    fan_mask: u32,
+    num_fans: u32,
+    fan: u32,
+    set_manual: i32,
+    set_speed: i32,
+    speed_pct: u32,
+    has_saved: *mut i32,
+    saved_ctrl: *mut u8,
+    saved_cap: u32,
+) -> i32 {
+    let Some(rm) = rm else {
+        return NVML_ERROR_NOT_SUPPORTED;
+    };
+    if has_saved.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    let Some(sc) = (unsafe { slice_mut(buf, cap) }) else {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    };
+    let Some(sv) = (unsafe { slice_mut(saved_ctrl, saved_cap) }) else {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    };
+    let manual = match set_manual {
+        1 => Some(true),
+        0 => Some(false),
+        _ => None,
+    };
+    let spd = if set_speed != 0 { Some(speed_pct) } else { None };
+    let mut saved_flag = unsafe { *has_saved != 0 };
+    let rc = crate::rm_ops::apply_fan_ctrl(
+        dev,
+        rm,
+        sc,
+        fan_mask,
+        num_fans,
+        fan,
+        manual,
+        spd,
+        &mut saved_flag,
+        sv,
+    );
+    unsafe { *has_saved = i32::from(saved_flag) };
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_get_vf_offset_mhz(
+    dev: i32,
+    rm: Option<RmControlFn>,
+    buf: *mut u8,
+    cap: u32,
+    dom_idx: i32,
+    prog_mask: u32,
+    khz_per_mhz: i32,
+    out_mhz: *mut i32,
+) -> i32 {
+    let Some(rm) = rm else {
+        return NVML_ERROR_NOT_SUPPORTED;
+    };
+    if out_mhz.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    let Some(sc) = (unsafe { slice_mut(buf, cap) }) else {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    };
+    match crate::rm_ops::get_vf_offset_mhz(dev, rm, sc, dom_idx, prog_mask, khz_per_mhz) {
+        Ok(v) => {
+            unsafe { *out_mhz = v };
+            NVML_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_set_vf_offset_mhz(
+    dev: i32,
+    rm: Option<RmControlFn>,
+    buf: *mut u8,
+    cap: u32,
+    dom_idx: i32,
+    prog_mask: u32,
+    min_khz: i32,
+    max_khz: i32,
+    khz_per_mhz: i32,
+    offset_mhz: i32,
+) -> i32 {
+    let Some(rm) = rm else {
+        return NVML_ERROR_NOT_SUPPORTED;
+    };
+    let Some(sc) = (unsafe { slice_mut(buf, cap) }) else {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    };
+    crate::rm_ops::set_vf_offset_mhz(
+        dev,
+        rm,
+        sc,
+        dom_idx,
+        prog_mask,
+        min_khz,
+        max_khz,
+        khz_per_mhz,
+        offset_mhz,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_get_clock_offsets(
+    dev: i32,
+    rm: Option<RmControlFn>,
+    buf: *mut u8,
+    cap: u32,
+    caps: *const crate::rm_ops::NvmlProbedCaps,
+    info: *mut crate::rm_ops::NvmlClockOffset,
+) -> i32 {
+    let Some(rm) = rm else {
+        return NVML_ERROR_NOT_SUPPORTED;
+    };
+    if caps.is_null() || info.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    let Some(sc) = (unsafe { slice_mut(buf, cap) }) else {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    };
+    let c = unsafe { &*caps };
+    let o = unsafe { &mut *info };
+    crate::rm_ops::get_clock_offsets(dev, rm, sc, c, o)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_nvml_rs_get_field_values(
+    dev: i32,
+    rm: Option<RmControlFn>,
+    buf: *mut u8,
+    cap: u32,
+    caps: *const crate::rm_ops::NvmlProbedCaps,
+    values: *mut crate::rm_ops::NvmlFieldValue,
+    count: i32,
+) -> i32 {
+    let Some(rm) = rm else {
+        return NVML_ERROR_NOT_SUPPORTED;
+    };
+    if count < 0 || (count > 0 && values.is_null()) || caps.is_null() {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    }
+    if count == 0 {
+        return NVML_SUCCESS;
+    }
+    let Some(sc) = (unsafe { slice_mut(buf, cap) }) else {
+        return NVML_ERROR_INVALID_ARGUMENT;
+    };
+    let c = unsafe { &*caps };
+    let vals = unsafe { core::slice::from_raw_parts_mut(values, count as usize) };
+    crate::rm_ops::eval_field_values(dev, rm, sc, c, vals);
+    NVML_SUCCESS
+}

@@ -3820,6 +3820,104 @@ pub extern "C" fn gcl_cuda_rs_graph_validate_capture_mode(
     1
 }
 
+
+// ===== Per-device VRAM recycling cache FFI =====
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_vram_cache_try_pop(
+    dev_idx: u32,
+    min_size: u64,
+    max_size: u64,
+    out_buf_id: *mut u32,
+    out_va: *mut u64,
+    out_size: *mut u64,
+) -> u8 {
+    if out_buf_id.is_null() || out_va.is_null() || out_size.is_null() {
+        return 0;
+    }
+    let Some(entry) = crate::vram_cache::try_pop(dev_idx as usize, min_size, max_size) else {
+        return 0;
+    };
+    unsafe {
+        *out_buf_id = entry.buf_id;
+        *out_va = entry.va;
+        *out_size = entry.size;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_vram_cache_try_pop_pa(
+    dev_idx: u32,
+    min_size: u64,
+    max_size: u64,
+    out_buf_id: *mut u32,
+    out_va: *mut u64,
+    out_vram_pa: *mut u64,
+    out_size: *mut u64,
+) -> u8 {
+    if out_buf_id.is_null() || out_va.is_null() || out_vram_pa.is_null() || out_size.is_null() {
+        return 0;
+    }
+    let Some(entry) = crate::vram_cache::try_pop(dev_idx as usize, min_size, max_size) else {
+        return 0;
+    };
+    unsafe {
+        *out_buf_id = entry.buf_id;
+        *out_va = entry.va;
+        *out_vram_pa = entry.vram_pa;
+        *out_size = entry.size;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_vram_cache_try_push(
+    dev_idx: u32,
+    buf_id: u32,
+    va: u64,
+    size: u64,
+) -> u8 {
+    if crate::vram_cache::try_push(dev_idx as usize, buf_id, va, 0, size) {
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_vram_cache_try_push_pa(
+    dev_idx: u32,
+    buf_id: u32,
+    va: u64,
+    vram_pa: u64,
+    size: u64,
+) -> u8 {
+    if crate::vram_cache::try_push(dev_idx as usize, buf_id, va, vram_pa, size) {
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_vram_cache_drain_dev(
+    dev_idx: u32,
+    out_buf_ids: *mut u32,
+    cap: usize,
+) -> usize {
+    if out_buf_ids.is_null() || cap == 0 {
+        return 0;
+    }
+    let out = unsafe { slice::from_raw_parts_mut(out_buf_ids, cap) };
+    crate::vram_cache::drain_dev(dev_idx as usize, out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_vram_cache_cached_bytes(dev_idx: u32) -> u64 {
+    crate::vram_cache::cached_bytes(dev_idx as usize)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4121,5 +4219,40 @@ mod tests {
         assert_eq!(cap_plan.next_state, crate::graph_store::GCL_CAPTURE_STATUS_ACTIVE);
         assert_eq!(gcl_cuda_rs_graph_validate_capture_mode(0, 0, 7, 1, 0, 1, &mut cap_plan), 1);
         assert_eq!(cap_plan.cuda_rc, crate::graph_store::GCL_CUDA_ERROR_INVALID_VALUE);
+    }
+
+    #[test]
+    fn vram_cache_ffi_roundtrip_and_null_guards() {
+        let mut drain_buf = [0u32; 64];
+        unsafe {
+            let _ = gcl_cuda_rs_vram_cache_drain_dev(15, drain_buf.as_mut_ptr(), drain_buf.len());
+            let mut bid = 0u32;
+            let mut va = 0u64;
+            let mut pa = 0u64;
+            let mut sz = 0u64;
+
+            // Null pointer guards
+            assert_eq!(gcl_cuda_rs_vram_cache_try_pop(15, 4096, 8192, core::ptr::null_mut(), &mut va, &mut sz), 0);
+            assert_eq!(gcl_cuda_rs_vram_cache_try_pop_pa(15, 4096, 8192, &mut bid, &mut va, core::ptr::null_mut(), &mut sz), 0);
+            assert_eq!(gcl_cuda_rs_vram_cache_drain_dev(15, core::ptr::null_mut(), 8), 0);
+
+            // Push & pop via basic and _pa FFI
+            assert_eq!(gcl_cuda_rs_vram_cache_try_push(15, 701, 0x7000_0000, 4096), 1);
+            assert_eq!(gcl_cuda_rs_vram_cache_try_push_pa(15, 702, 0x7100_0000, 0x9900_0000, 16384), 1);
+            assert_eq!(gcl_cuda_rs_vram_cache_cached_bytes(15), 4096 + 16384);
+
+            assert_eq!(gcl_cuda_rs_vram_cache_try_pop(15, 4096, 8192, &mut bid, &mut va, &mut sz), 1);
+            assert_eq!((bid, va, sz), (701, 0x7000_0000, 4096));
+
+            assert_eq!(gcl_cuda_rs_vram_cache_try_pop_pa(15, 16384, 32768, &mut bid, &mut va, &mut pa, &mut sz), 1);
+            assert_eq!((bid, va, pa, sz), (702, 0x7100_0000, 0x9900_0000, 16384));
+            assert_eq!(gcl_cuda_rs_vram_cache_cached_bytes(15), 0);
+
+            // Drain remaining
+            assert_eq!(gcl_cuda_rs_vram_cache_try_push(15, 703, 0x7200_0000, 8192), 1);
+            assert_eq!(gcl_cuda_rs_vram_cache_drain_dev(15, drain_buf.as_mut_ptr(), drain_buf.len()), 1);
+            assert_eq!(drain_buf[0], 703);
+            assert_eq!(gcl_cuda_rs_vram_cache_cached_bytes(15), 0);
+        }
     }
 }

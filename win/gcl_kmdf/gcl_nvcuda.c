@@ -51,6 +51,7 @@ typedef void *CUevent;
 #define GCL_ENV_NO_D2D_Q         (1L << 6)
 #define GCL_ENV_PROF             (1L << 7)
 #define GCL_ENV_PROF_VERBOSE     (1L << 8)
+#define GCL_ENV_NO_VRAM_CACHE    (1L << 9)
 
 static volatile LONG g_env_flags_bits = 0;
 
@@ -69,6 +70,10 @@ static __declspec(noinline) LONG gcl_env_flags_init_slow(void) {
             bits |= GCL_ENV_PROF;
             if (atoi(pf) >= 2) bits |= GCL_ENV_PROF_VERBOSE;
         }
+    }
+    {
+        const char *vc = getenv("GCL6_VRAM_CACHE");
+        if (vc && vc[0] == '0') bits |= GCL_ENV_NO_VRAM_CACHE;
     }
     InterlockedExchange(&g_env_flags_bits, bits);
     return bits;
@@ -1521,6 +1526,18 @@ typedef char gcl_rs_graph_capture_mode_plan_size_check[(sizeof(gcl_rs_graph_capt
 
 extern int32_t gcl_cuda_rs_graph_exec_update_plan(const gcl_rs_graph_exec_update_in *inp, gcl_rs_graph_exec_update_plan *out);
 extern int32_t gcl_cuda_rs_graph_validate_capture_mode(uint32_t op, uint32_t cur_state, int32_t mode, int32_t stream_matches_origin, int32_t stream_is_captured, int32_t has_graph_arg, gcl_rs_graph_capture_mode_plan *out);
+
+/* vram_cache FFI */
+#define GCL_VRAM_CACHE_MAX_ENTRY_BYTES (4ULL * 1024ULL * 1024ULL)
+extern uint8_t  gcl_cuda_rs_vram_cache_try_pop(uint32_t dev_idx, uint64_t min_size, uint64_t max_size, uint32_t *out_buf_id, uint64_t *out_va, uint64_t *out_size);
+extern uint8_t  gcl_cuda_rs_vram_cache_try_pop_pa(uint32_t dev_idx, uint64_t min_size, uint64_t max_size, uint32_t *out_buf_id, uint64_t *out_va, uint64_t *out_vram_pa, uint64_t *out_size);
+extern uint8_t  gcl_cuda_rs_vram_cache_try_push(uint32_t dev_idx, uint32_t buf_id, uint64_t va, uint64_t size);
+extern uint8_t  gcl_cuda_rs_vram_cache_try_push_pa(uint32_t dev_idx, uint32_t buf_id, uint64_t va, uint64_t vram_pa, uint64_t size);
+extern size_t   gcl_cuda_rs_vram_cache_drain_dev(uint32_t dev_idx, uint32_t *out_buf_ids, size_t cap);
+extern uint64_t gcl_cuda_rs_vram_cache_cached_bytes(uint32_t dev_idx);
+static size_t   gcl_vram_cache_drain_dev_locked(int dev);
+static size_t   gcl_vram_cache_drain_dev(int dev);
+static void     gcl_vram_cache_drain_all_detach(int process_terminating);
 
 /* dev_arch Stage 4 FFI */
 extern uint64_t gcl_cuda_rs_mem_info_headroom(uint64_t total_vram_bytes);
@@ -3261,7 +3278,7 @@ DLLEXPORT CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuDevicePrimaryCtxRelease(CUdevice dev) { (void)dev; return CUDA_SUCCESS; }
-DLLEXPORT CUresult cuDevicePrimaryCtxReset(CUdevice dev) { (void)dev; return CUDA_SUCCESS; }
+DLLEXPORT CUresult cuDevicePrimaryCtxReset(CUdevice dev) { if (dev >= 0 && dev < g_ndevs) gcl_vram_cache_drain_dev(dev); return CUDA_SUCCESS; }
 DLLEXPORT CUresult cuDevicePrimaryCtxSetFlags(CUdevice dev, unsigned int flags) {
     if (dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_DEVICE;
     g_devs[dev].ctx_flags = flags;
@@ -3338,6 +3355,7 @@ DLLEXPORT CUresult cuCtxDestroy_v2(CUcontext ctx) {
         for (int d = 0; d < g_ndevs && d < 64; d++) {
             if (flush_mask & (1ULL << d)) gcl_peer_flush_tlb(d);
         }
+        gcl_vram_cache_drain_dev(dev);
     }
     return CUDA_SUCCESS;
 }
@@ -3438,11 +3456,60 @@ DLLEXPORT CUresult cuCtxSetLimit(int limit, size_t value) {
 }
 
 /* ===== Memory API ===== */
+static size_t gcl_vram_cache_drain_dev_locked(int dev) {
+    if (dev < 0 || dev >= g_ndevs) return 0U;
+    gcl_drv_dev *dc = &g_devs[dev];
+    uint32_t ids[64];
+    size_t total = 0U, n;
+    int synced = 0;
+    while ((n = gcl_cuda_rs_vram_cache_drain_dev((uint32_t)dev, ids, 64U)) > 0U) {
+        if (dc->h != INVALID_HANDLE_VALUE && dc->h != NULL) {
+            if (!synced) {
+                if (dc->nbatch) flush_dev_batch(dev);
+                if (dc->hw_pending) sync_dev_hw(dev);
+                synced = 1;
+            }
+            for (size_t k = 0U; k < n; k++) {
+                drv_req(dc->h, GCL6_OP_FREE, ids[k], 0, NULL, 0, NULL, NULL);
+            }
+            dc->um_dirty = 1;
+        }
+        total += n;
+    }
+    return total;
+}
+
+static size_t gcl_vram_cache_drain_dev(int dev) {
+    if (dev < 0 || dev >= g_ndevs) return 0U;
+    gcl_drv_dev *dc = &g_devs[dev];
+    int use_cs = dc->dev_cs_init;
+    if (use_cs) EnterCriticalSection(&dc->dev_cs);
+    size_t drained = gcl_vram_cache_drain_dev_locked(dev);
+    if (use_cs) LeaveCriticalSection(&dc->dev_cs);
+    return drained;
+}
+
+static void gcl_vram_cache_drain_all_detach(int process_terminating) {
+    uint32_t ids[64];
+    for (int d = 0; d < g_ndevs && d < 16; d++) {
+        if (!process_terminating) {
+            (void)gcl_vram_cache_drain_dev(d);
+        } else {
+            while (gcl_cuda_rs_vram_cache_drain_dev((uint32_t)d, ids, 64U) > 0U) {}
+        }
+    }
+}
+
 DLLEXPORT CUresult cuMemGetInfo_v2(size_t *freeB, size_t *totalB) {
     uint64_t tot = 0, fre = 0;
     if (!g_ndevs) return CUDA_ERROR_NO_DEVICE;
     if (drv_req(g_devs[g_cur_dev].h, GCL6_OP_MEM_INFO, 0, 0, NULL, 0, &tot, &fre) != 0) return CUDA_ERROR_UNKNOWN;
     {
+        const uint64_t cached = gcl_cuda_rs_vram_cache_cached_bytes((uint32_t)g_cur_dev);
+        if (cached > 0ULL) {
+            if (fre <= tot && cached <= tot - fre) fre += cached;
+            else if (fre < tot) fre = tot;
+        }
         const uint64_t headroom = gcl_cuda_rs_mem_info_headroom(tot);
         if (fre > headroom + (128ULL << 20)) fre -= headroom;
     }
@@ -3589,45 +3656,74 @@ DLLEXPORT CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
     gcl_ensure_bar1_win(g_cur_dev);
     if (!bytesize) bytesize = 16;
     size_t alloc_bytes = (bytesize + 15) & ~(size_t)15;
+    size_t buf_len = alloc_bytes;
     uint64_t alloc_rep[8] = { 0 };
     uint64_t bid = 0, va = 0, vram_pa = 0;
+    int from_cache = 0;
     EnterCriticalSection(&g_cs);
-    gcl_drv_dev *alloc_dc = &g_devs[g_cur_dev];
+    int alloc_dev = g_cur_dev;
+    gcl_drv_dev *alloc_dc = &g_devs[alloc_dev];
     HANDLE h = alloc_dc->h;
     int alloc_dev_cs = alloc_dc->dev_cs_init;
-    if (alloc_dev_cs) EnterCriticalSection(&alloc_dc->dev_cs);
-    uint64_t prefer_bar1 = gcl_cuda_rs_alloc_prefer_bar1(
-        (uint64_t)alloc_bytes,
-        g_ndevs,
-        alloc_dc->peer_enabled_mask,
-        alloc_dc->peer_prefer_bar1,
-        alloc_dc->bar1_mapped_bytes,
-        alloc_dc->vram_bytes);
-    uint64_t alloc_flags = (prefer_bar1 ? 1ULL : 0ULL) | ((g_ndevs >= 2) ? 2ULL : 0ULL);
-    if (drv_req_full(h, GCL6_OP_ALLOC_VRAM, alloc_bytes, alloc_flags, NULL, 0, alloc_rep) != 0 || !alloc_rep[2]) {
-        if (alloc_dev_cs) LeaveCriticalSection(&alloc_dc->dev_cs);
-        LeaveCriticalSection(&g_cs);
-        NLOG("[nvcuda] cuMemAlloc(%zu) FAILED bid=%llu\n",
-             alloc_bytes, (unsigned long long)alloc_rep[2]);
-        return CUDA_ERROR_OUT_OF_MEMORY;
+    if (!(gcl_env_flags() & GCL_ENV_NO_VRAM_CACHE) &&
+        alloc_bytes <= (size_t)GCL_VRAM_CACHE_MAX_ENTRY_BYTES) {
+        uint64_t slack = (uint64_t)alloc_bytes / 4ULL;
+        if (slack < 65536ULL) slack = 65536ULL;
+        uint64_t max_size = (uint64_t)alloc_bytes + slack;
+        if (max_size > GCL_VRAM_CACHE_MAX_ENTRY_BYTES) max_size = GCL_VRAM_CACHE_MAX_ENTRY_BYTES;
+        uint32_t c_bid = 0;
+        uint64_t c_va = 0, c_pa = 0, c_sz = 0;
+        if (gcl_cuda_rs_vram_cache_try_pop_pa((uint32_t)alloc_dev, (uint64_t)alloc_bytes, max_size, &c_bid, &c_va, &c_pa, &c_sz)) {
+            bid = (uint64_t)c_bid;
+            va = c_va;
+            vram_pa = c_pa;
+            buf_len = (size_t)c_sz;
+            from_cache = 1;
+        }
     }
-    bid = alloc_rep[2];
-    alloc_dc->vram_alloc_bytes += alloc_bytes;
-    if (alloc_dev_cs) LeaveCriticalSection(&alloc_dc->dev_cs);
-    va = alloc_rep[3];
-    vram_pa = alloc_rep[4];
-    if (!va && drv_req(h, GCL6_OP_BUF_VA, bid, 0, NULL, 0, &va, NULL) != 0) {
-        LeaveCriticalSection(&g_cs);
-        return CUDA_ERROR_OUT_OF_MEMORY;
+    if (!from_cache) {
+        if (alloc_dev_cs) EnterCriticalSection(&alloc_dc->dev_cs);
+        uint64_t prefer_bar1 = gcl_cuda_rs_alloc_prefer_bar1(
+            (uint64_t)alloc_bytes,
+            g_ndevs,
+            alloc_dc->peer_enabled_mask,
+            alloc_dc->peer_prefer_bar1,
+            alloc_dc->bar1_mapped_bytes,
+            alloc_dc->vram_bytes);
+        uint64_t alloc_flags = (prefer_bar1 ? 1ULL : 0ULL) | ((g_ndevs >= 2) ? 2ULL : 0ULL);
+        int alloc_ok = (drv_req_full(h, GCL6_OP_ALLOC_VRAM, alloc_bytes, alloc_flags, NULL, 0, alloc_rep) == 0 && alloc_rep[2] != 0ULL);
+        if (!alloc_ok) {
+            size_t drained = gcl_vram_cache_drain_dev_locked(alloc_dev);
+            if (drained > 0U) {
+                memset(alloc_rep, 0, sizeof(alloc_rep));
+                alloc_ok = (drv_req_full(h, GCL6_OP_ALLOC_VRAM, alloc_bytes, alloc_flags, NULL, 0, alloc_rep) == 0 && alloc_rep[2] != 0ULL);
+            }
+        }
+        if (!alloc_ok) {
+            if (alloc_dev_cs) LeaveCriticalSection(&alloc_dc->dev_cs);
+            LeaveCriticalSection(&g_cs);
+            NLOG("[nvcuda] cuMemAlloc(%zu) FAILED bid=%llu\n",
+                 alloc_bytes, (unsigned long long)alloc_rep[2]);
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
+        bid = alloc_rep[2];
+        alloc_dc->vram_alloc_bytes += alloc_bytes;
+        if (alloc_dev_cs) LeaveCriticalSection(&alloc_dc->dev_cs);
+        va = alloc_rep[3];
+        vram_pa = alloc_rep[4];
+        if (!va && drv_req(h, GCL6_OP_BUF_VA, bid, 0, NULL, 0, &va, NULL) != 0) {
+            drv_req(h, GCL6_OP_FREE, bid, 0, NULL, 0, NULL, NULL);
+            LeaveCriticalSection(&g_cs);
+            return CUDA_ERROR_OUT_OF_MEMORY;
+        }
     }
     for (int i = 0; i < GCL_MAX_BUFS; i++) {
         if (!g_bufs[i].used) {
-            int alloc_dev = g_cur_dev;
-            g_bufs[i] = (gcl_drv_buf){ (uint32_t)bid, va, alloc_bytes, alloc_dev, 1, 0, 0, 0, 0, 0, vram_pa, NULL, 0ULL };
+            g_bufs[i] = (gcl_drv_buf){ (uint32_t)bid, va, buf_len, alloc_dev, 1, 0, 0, 0, 0, 0, vram_pa, NULL, 0ULL };
             gcl_buf_note_slot(i);
             *dptr = va;
             LeaveCriticalSection(&g_cs);
-            gcl_peer_import_new_buf(alloc_dev, i, va, vram_pa, alloc_bytes);
+            gcl_peer_import_new_buf(alloc_dev, i, va, vram_pa, buf_len);
             if (gcl_zero_small_alloc_on() &&
                 !(alloc_dc->hw_pending && alloc_dc->nb_graph_tag != 0U && alloc_dc->pending_tag == alloc_dc->nb_graph_tag)) {
                 if (alloc_bytes <= 4096U) {
@@ -3661,12 +3757,18 @@ DLLEXPORT CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
                     }
                 }
             }
-            NLOG("[nvcuda] cuMemAlloc(%zu) -> 0x%llx\n", bytesize, (unsigned long long)va);
+            NLOG("[nvcuda] cuMemAlloc(%zu) -> 0x%llx%s\n", bytesize, (unsigned long long)va, from_cache ? " (vram_cache)" : "");
             if (bytesize >= 1048576) MLOG("[ms] alloc %zu MiB -> 0x%llx\n", bytesize >> 20, (unsigned long long)va);
             return CUDA_SUCCESS;
         }
     }
     LeaveCriticalSection(&g_cs);
+    if (!(from_cache && gcl_cuda_rs_vram_cache_try_push_pa((uint32_t)alloc_dev, (uint32_t)bid, va, vram_pa, (uint64_t)buf_len))) {
+        if (alloc_dev_cs) EnterCriticalSection(&alloc_dc->dev_cs);
+        drv_req(h, GCL6_OP_FREE, bid, 0, NULL, 0, NULL, NULL);
+        alloc_dc->um_dirty = 1;
+        if (alloc_dev_cs) LeaveCriticalSection(&alloc_dc->dev_cs);
+    }
     return CUDA_ERROR_OUT_OF_MEMORY;
 }
 static void gcl_pool_account_free(void *pool, uint64_t bytes);
@@ -3681,7 +3783,10 @@ DLLEXPORT CUresult cuMemFree_v2(CUdeviceptr dptr) {
         void *b_pool = b->pool;
         size_t b_len = b->len;
         uint64_t b_va = b->va;
+        uint64_t b_vram_pa = b->vram_pa;
         uint64_t b_peer_mask = b->peer_mapped_mask;
+        int b_is_ipc = b->is_ipc;
+        int b_is_managed = b->is_managed;
         gcl_drv_dev *free_dc = &g_devs[b_dev];
         int free_dev_cs = free_dc->dev_cs_init;
         if (g_last_buf == b) g_last_buf = NULL;
@@ -3700,8 +3805,17 @@ DLLEXPORT CUresult cuMemFree_v2(CUdeviceptr dptr) {
         if (free_dev_cs) EnterCriticalSection(&free_dc->dev_cs);
         if (free_dc->nbatch) flush_dev_batch(b_dev);
         if (free_dc->hw_pending) sync_dev_hw(b_dev);
-        drv_req(free_dc->h, GCL6_OP_FREE, b_id, 0, NULL, 0, NULL, NULL);
-        free_dc->um_dirty = 1;
+        int cached = 0;
+        if (!(gcl_env_flags() & GCL_ENV_NO_VRAM_CACHE) &&
+            !b_is_ipc && !b_is_managed && !b_peer_mask &&
+            b_len > 0 && b_len <= (size_t)GCL_VRAM_CACHE_MAX_ENTRY_BYTES &&
+            b_id != 0U && b_va != 0ULL) {
+            cached = (int)gcl_cuda_rs_vram_cache_try_push_pa((uint32_t)b_dev, b_id, b_va, b_vram_pa, (uint64_t)b_len);
+        }
+        if (!cached) {
+            drv_req(free_dc->h, GCL6_OP_FREE, b_id, 0, NULL, 0, NULL, NULL);
+            free_dc->um_dirty = 1;
+        }
         if (free_dev_cs) LeaveCriticalSection(&free_dc->dev_cs);
         if (b_pool) {
             gcl_pool_account_free(b_pool, (uint64_t)b_len);
@@ -7976,6 +8090,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
                 }
             }
         }
+        gcl_vram_cache_drain_all_detach(reserved != NULL);
         if (nlog_enabled()) {
             fprintf(stderr, "[nvcuda] DETACH reserved=%p\n", reserved);
             fflush(stderr);

@@ -158,6 +158,77 @@ uint32_t gcl_rs_unlock_check_safety(uint16_t vendor_id, uint16_t device_id,
 				    uint32_t ss0, uint32_t ss1, uint32_t wpr2_hi,
 				    struct gcl_rs_unlock_decision *out);
 
+/* ===================== VBIOS & Layout Parser FFI (kernel/vbios_610.rs) ===================== */
+
+#define GCL_RS_VBIOS_OK                      0u
+#define GCL_RS_VBIOS_ERR_EINVAL              1u
+#define GCL_RS_VBIOS_ERR_EOPNOTSUPP          2u
+#define GCL_RS_VBIOS_ERR_ENOENT              3u
+#define GCL_RS_VBIOS_ERR_ERANGE              4u
+#define GCL_RS_VBIOS_ERR_EOVERFLOW           5u
+
+#define GCL_RS_VBIOS_MAX_ROM_LEN             (1024u * 1024u)
+#define GCL_RS_VBIOS_DEFAULT_FWSEC_APP       0x85u
+
+struct gcl_rs_vbios_fwsec {
+	uint32_t version;
+	uint32_t image_off;
+	uint32_t image_size;
+	uint32_t imem_pa;
+	uint32_t imem_size;
+	uint32_t imem_va;
+	uint32_t imem_ns_size;
+	uint32_t imem_sec_pa;
+	uint32_t imem_sec_size;
+	uint32_t dmem_pa;
+	uint32_t data_off;
+	uint32_t dmem_size;
+	uint32_t pkc_off;
+	uint32_t interface_off;
+	uint32_t ucode_id;
+	uint32_t engine_mask;
+	uint32_t sig_count;
+	uint32_t sig_versions;
+	uint32_t sig_off;
+	uint32_t sig_bytes;
+};
+
+struct gcl_rs_layout_in {
+	uint64_t usable_fb;
+	uint64_t vga_base;
+	uint32_t mmu_lock_valid;
+	uint32_t _pad0;
+	uint64_t mmu_lock_low;
+	uint64_t frts_size;
+	uint64_t boot_size;
+	uint64_t image_size;
+	uint64_t nonwpr_size;
+	uint64_t heap_request;
+};
+
+struct gcl_rs_layout_out {
+	uint64_t reserved_top;
+	uint64_t wpr_end;
+	uint64_t frts_offset;
+	uint64_t boot_offset;
+	uint64_t gsp_offset;
+	uint64_t heap_offset;
+	uint64_t heap_size;
+	uint64_t wpr_start;
+	uint64_t nonwpr_start;
+};
+
+uint32_t gcl_rs_vbios_parse_fwsec(const uint8_t *rom, size_t length,
+				  uint8_t app_id,
+				  struct gcl_rs_vbios_fwsec *out);
+uint32_t gcl_rs_fwsec_sig_offset(uint32_t versions, uint32_t fuse_version,
+				 uint32_t sig_size, uint32_t *offset);
+uint32_t gcl_rs_fwsec_patch_frts(uint8_t *image, size_t image_len,
+				 const struct gcl_rs_vbios_fwsec *fw,
+				 uint64_t frts_offset);
+uint32_t gcl_rs_layout_compute(const struct gcl_rs_layout_in *input,
+			       struct gcl_rs_layout_out *out);
+
 #ifdef __cplusplus
 }
 #endif

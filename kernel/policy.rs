@@ -81,6 +81,8 @@ mod ipc_table;
 mod buf_table;
 #[cfg(any(test, gcl_hardware))]
 mod unlock_policy;
+#[cfg(any(test, gcl_hardware))]
+mod vbios_610;
 
 const VGA: u32 = 0x0300;
 const COMPUTE_3D: u32 = 0x0302;

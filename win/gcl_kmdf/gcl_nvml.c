@@ -81,54 +81,20 @@ static pfn_gclRmControl f_rmctrl;
 static int (*f_pcielink)(int, uint32_t *, uint32_t *);
 static void ensure_cu_loaded(void);
 
-/* Universal per-device GSP-RM capabilities (dynamically discovered, zero GPU hardcodes). */
+/* Universal per-device GSP-RM capabilities (dynamically discovered in Rust, zero GPU hardcodes). */
 #define GCL_NVML_MAX_DEVS 16
 #define RM_CMD_THERM_CH_INFO    0x2080853aU
-#define RM_SZ_THERM_CH_INFO     1168U
 #define RM_CMD_THERM_CH_STATUS  0x2080853bU
-#define RM_SZ_THERM_CH_STATUS   264U
-#define RM_CMD_FAN_INFO         0x2080852eU
-#define RM_SZ_FAN_INFO          528U
-#define RM_CMD_FAN_STATUS       0x2080852fU
-#define RM_SZ_FAN_STATUS        776U
-#define RM_CMD_FAN_GET_CTRL     0x20808530U
-#define RM_CMD_FAN_SET_CTRL     0x2080c531U
 #define RM_SZ_FAN_CTRL          912U
-#define RM_CMD_PWR_MON_INFO     0x2080a612U
-#define RM_SZ_PWR_MON_INFO      3608U
-#define RM_CMD_PWR_MON_STATUS   0x2080a613U
-#define RM_SZ_PWR_MON_STATUS    3092U
-#define RM_CMD_PWR_POL_INFO     0x2080a618U
-#define RM_SZ_PWR_POL_INFO      6944U
-#define RM_CMD_PWR_POL_LIM_GET  0x2080a61fU
-#define RM_SZ_PWR_POL_LIM_GET   8U
-#define RM_CMD_PWR_POL_LIM_SET  0x2080e61eU
-#define RM_SZ_PWR_POL_LIM_SET   12U
-#define RM_CMD_CLK_INFO_V2      0x20809004U
-#define RM_SZ_CLK_INFO_V2       1544U
-#define RM_CMD_CLK_DOM_INFO     0x20809029U
-#define RM_SZ_CLK_DOM_INFO      904U
-#define RM_CMD_CLK_DOM_GET_CTRL 0x20809030U
-#define RM_CMD_CLK_DOM_SET_CTRL 0x2080d031U
-#define RM_SZ_CLK_DOM_CTRL      1032U
-#define RM_CMD_PERF_UTIL_V2     0x2080a097U
-#define RM_SZ_PERF_UTIL_V2      1168U
-#define RM_CMD_VOLT_RAILS_INFO  0x2080b201U
-#define RM_SZ_VOLT_RAILS_INFO   1676U
-#define RM_CMD_VOLT_RAILS_STAT  0x2080b202U
-#define RM_SZ_VOLT_RAILS_STAT   2208U
 
 typedef struct {
-    int probed;
     int has_therm;
     uint32_t therm_mask;
     uint8_t therm_core_ch;
     uint8_t therm_mem_ch;
     int has_fan;
     uint32_t fan_mask;
-    unsigned int num_fans;
-    int has_fan_saved;
-    uint8_t fan_saved_ctrl[RM_SZ_FAN_CTRL];
+    uint32_t num_fans;
     int has_pwr_mon;
     uint32_t pwr_mon_mask;
     int has_pwr_pol;
@@ -138,8 +104,8 @@ typedef struct {
     uint32_t pwr_max_mw;
     int has_clk_dom;
     uint32_t clk_prog_mask;
-    int gpc_idx;
-    int mem_idx;
+    int32_t gpc_idx;
+    int32_t mem_idx;
     int32_t gpc_min_khz;
     int32_t gpc_max_khz;
     int32_t mem_min_khz;
@@ -147,6 +113,13 @@ typedef struct {
     int has_volt;
     uint32_t volt_mask;
     uint8_t volt_rail_idx;
+} gcl_nvml_probed_caps;
+
+typedef struct {
+    int probed;
+    gcl_nvml_probed_caps p;
+    int has_fan_saved;
+    uint8_t fan_saved_ctrl[RM_SZ_FAN_CTRL];
     uint32_t gpc_lock_min;
     uint32_t gpc_lock_max;
     uint32_t mem_lock_min;
@@ -157,9 +130,11 @@ static gcl_nvml_caps g_caps[GCL_NVML_MAX_DEVS];
 static CRITICAL_SECTION g_rm_cs;
 static INIT_ONCE g_rm_cs_once = INIT_ONCE_STATIC_INIT;
 static uint8_t g_rm_buf[90112];
+static int nvml_log_on(void);
 
 /* Rust-first implementation linked from win/gcl_nvml_rs (gcl_nvml_rs.lib) */
 typedef int (*gcl_rs_rm_fn)(int, uint32_t, uint8_t *, uint32_t, uint32_t *);
+typedef void (*gcl_rs_retain_fn)(int);
 typedef int (*gcl_rs_fan_fn)(int, uint32_t, int, uint32_t);
 typedef int (*gcl_rs_get_off_fn)(int, int32_t *);
 typedef int (*gcl_rs_set_off_fn)(int, int32_t);
@@ -167,14 +142,11 @@ typedef int (*gcl_rs_set_lock_fn)(int, uint32_t, uint32_t);
 extern int gcl_nvml_rs_set_gpu_locked_clocks(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, uint32_t min_mhz, uint32_t max_mhz);
 extern int gcl_nvml_rs_set_mem_locked_clocks(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, uint32_t min_mhz, uint32_t max_mhz);
 extern int gcl_nvml_rs_set_voltage_cap_uv(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, uint32_t volt_uv);
-extern int gcl_nvml_rs_decode_volt_info(const uint8_t *buf, uint32_t len, uint32_t *out_mask, uint8_t *out_rail_idx);
 extern int gcl_nvml_rs_get_core_voltage_mv(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, uint32_t volt_mask, uint8_t rail_idx, uint32_t *out_mv);
 extern int gcl_nvml_rs_get_pstate(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, uint32_t *out_pstate);
 extern int gcl_nvml_rs_get_temp_threshold(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, uint32_t thr_type, uint32_t *out_c);
 extern int gcl_nvml_rs_get_fan_rpm(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, uint32_t fan_mask, uint32_t fan_idx, uint32_t *out_rpm);
 extern int gcl_nvml_rs_get_fan_policy(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, uint32_t fan_mask, uint32_t fan_idx, uint32_t *out_policy);
-extern int gcl_nvml_rs_encode_fan_ctrl(uint8_t *buf, uint32_t len, uint32_t slot, int set_manual, int set_speed, uint32_t speed_pct, const uint8_t *saved_entry, uint32_t saved_len);
-extern int gcl_nvml_rs_encode_fan_ctrl_cal(uint8_t *buf, uint32_t len, uint32_t slot, int set_manual, int set_speed, uint32_t speed_pct, const uint8_t *saved_entry, uint32_t saved_len, uint32_t min_fxp, uint32_t max_fxp);
 extern int gcl_nvml_rs_rigel_fan_slot8(int dev, uint32_t num_fans, uint64_t min_pct, uint64_t max_pct, uint64_t mode, gcl_rs_fan_fn set_fan);
 extern int gcl_nvml_rs_rigel_rm_slot32(int dev, gcl_rs_rm_fn rm, uint8_t *scratch, uint32_t cap, uint32_t rm_cmd, uint8_t *user_buf, uint32_t user_sz, uint32_t cached_therm_mask);
 extern int gcl_nvml_rs_rigel_clk_public_domain_info(uint8_t *entries, size_t entries_bytes, uint32_t count);
@@ -183,6 +155,33 @@ extern int gcl_nvml_rs_rigel_clk_offset_get(int dev, uint8_t *clocks_buf, size_t
 extern int gcl_nvml_rs_rigel_clk_offset_set(int dev, const uint8_t *clocks_buf, size_t clocks_len, gcl_rs_set_off_fn set_gpc, gcl_rs_set_off_fn set_mem);
 extern int gcl_nvml_rs_rigel_locked_clocks_get(uint8_t *entries, size_t entries_len, uint32_t count, uint32_t gpc_min, uint32_t gpc_max, uint32_t mem_min, uint32_t mem_max);
 extern int gcl_nvml_rs_rigel_locked_clocks_set(int dev, const uint8_t *entries, size_t entries_len, uint32_t count, gcl_rs_set_lock_fn set_gpc, gcl_rs_set_lock_fn set_mem);
+extern int gcl_nvml_rs_parse_bdf_tail(const uint8_t *s, size_t len, uint32_t *out_dom, uint32_t *out_bus, uint32_t *out_dev, uint32_t *out_fn);
+extern int gcl_nvml_rs_format_uuid(const uint8_t *raw16, uint8_t *out_buf, size_t out_len);
+extern int gcl_nvml_rs_uuid_eq_ci(const uint8_t *a, size_t a_max, const uint8_t *b, size_t b_max);
+extern int gcl_nvml_rs_format_pci_bus_ids(uint32_t dom, uint32_t bus, uint32_t dev, uint32_t func, uint8_t *out_legacy, size_t legacy_cap, uint8_t *out_v3, size_t v3_cap);
+extern uint32_t gcl_nvml_rs_parse_pci_instance_subsys(const wchar_t *wide_id, size_t max_wchars, uint32_t expected_did);
+extern const char *gcl_nvml_rs_error_string(int code);
+extern uint64_t gcl_nvml_rs_current_throttle_reasons(void);
+extern uint64_t gcl_nvml_rs_supported_throttle_reasons(void);
+extern int gcl_nvml_rs_topology_common_ancestor(int dev1, int dev2, int *out_path);
+extern int gcl_nvml_rs_p2p_status(int p2p_index, int can_access, int *out_status);
+extern int gcl_nvml_rs_format_driver_version(const uint8_t *override_cstr, size_t override_max, uint8_t *out_buf, size_t out_len);
+extern int gcl_nvml_rs_validate_mem_v2_version(uint32_t version, size_t struct_size);
+extern int gcl_nvml_rs_parse_pcie_sysfs(const uint8_t *line, size_t len, int is_speed, uint32_t *out_val);
+extern int gcl_nvml_rs_probe_caps(int dev, gcl_rs_rm_fn rm, gcl_rs_retain_fn retain_ctx, uint8_t *buf, uint32_t cap, gcl_nvml_probed_caps *out_caps);
+extern int gcl_nvml_rs_get_therm_temp(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, uint32_t therm_mask, uint8_t ch, uint32_t *out_c);
+extern int gcl_nvml_rs_get_power_usage(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, uint32_t pwr_mon_mask, uint32_t *out_mw);
+extern int gcl_nvml_rs_get_power_limit(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, uint8_t pwr_pol_idx, uint32_t *out_mw);
+extern int gcl_nvml_rs_set_power_limit(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, uint8_t pwr_pol_idx, uint32_t min_mw, uint32_t max_mw, uint32_t limit_mw);
+extern int gcl_nvml_rs_get_utilization(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, uint32_t *out_gpu, uint32_t *out_mem);
+extern int gcl_nvml_rs_get_clock_info(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, int clk_type, uint32_t *out_mhz);
+extern int gcl_nvml_rs_get_fan_speed_pct(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, uint32_t fan_mask, uint32_t num_fans, uint32_t fan, uint32_t *out_pct);
+extern int gcl_nvml_rs_apply_fan_ctrl(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, uint32_t fan_mask, uint32_t num_fans, uint32_t fan, int set_manual, int set_speed, uint32_t speed_pct, int *has_saved, uint8_t *saved_ctrl, uint32_t saved_cap);
+extern int gcl_nvml_rs_get_vf_offset_mhz(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, int32_t dom_idx, uint32_t prog_mask, int32_t khz_per_mhz, int32_t *out_mhz);
+extern int gcl_nvml_rs_set_vf_offset_mhz(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, int32_t dom_idx, uint32_t prog_mask, int32_t min_khz, int32_t max_khz, int32_t khz_per_mhz, int32_t offset_mhz);
+extern int gcl_nvml_rs_get_clock_offsets(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, const gcl_nvml_probed_caps *caps, void *info);
+extern int gcl_nvml_rs_get_field_values(int dev, gcl_rs_rm_fn rm, uint8_t *buf, uint32_t cap, const gcl_nvml_probed_caps *caps, void *values, int count);
+
 static int rs_rm_cb(int dev, uint32_t cmd, uint8_t *buf, uint32_t len, uint32_t *out_nv) {
     if (!f_rmctrl) return -1;
     int rc = f_rmctrl(dev, cmd, buf, len, out_nv);
@@ -194,6 +193,13 @@ static int rs_rm_cb(int dev, uint32_t cmd, uint8_t *buf, uint32_t len, uint32_t 
     return rc;
 }
 
+static void rs_retain_cb(int dev) {
+    if (f_retain) {
+        void *ctx = NULL;
+        f_retain(&ctx, dev);
+    }
+}
+
 static BOOL CALLBACK init_rm_cs(PINIT_ONCE o, PVOID p, PVOID *c) {
     (void)o; (void)p; (void)c;
     InitializeCriticalSection(&g_rm_cs);
@@ -202,39 +208,7 @@ static BOOL CALLBACK init_rm_cs(PINIT_ONCE o, PVOID p, PVOID *c) {
 static inline uint32_t rm_rd32(const uint8_t *b, size_t off) {
     uint32_t v = 0; memcpy(&v, b + off, 4); return v;
 }
-static inline void rm_wr32(uint8_t *b, size_t off, uint32_t v) {
-    memcpy(b + off, &v, 4);
-}
-extern int gcl_nvml_rs_bit_nth(uint32_t mask, uint32_t nth);
-extern uint32_t gcl_nvml_rs_popcount(uint32_t mask);
-extern int gcl_nvml_rs_parse_bdf_tail(const uint8_t *s, size_t len, uint32_t *out_dom, uint32_t *out_bus, uint32_t *out_dev, uint32_t *out_fn);
-extern int gcl_nvml_rs_decode_therm_ch_info(const uint8_t *buf, size_t len, uint32_t *out_mask, uint8_t *out_core_ch, uint8_t *out_mem_ch);
-extern int gcl_nvml_rs_decode_fan_info(const uint8_t *buf, size_t len, uint32_t *out_mask, uint32_t *out_num_fans);
-extern int gcl_nvml_rs_decode_pwr_mon_info(const uint8_t *buf, size_t len, uint32_t *out_mask);
-extern int gcl_nvml_rs_decode_pwr_pol_limits(const uint8_t *saved, size_t len, uint32_t active_mw, uint32_t *out_min, uint32_t *out_def, uint32_t *out_max);
-extern int gcl_nvml_rs_decode_clk_dom_info(const uint8_t *buf, size_t len, uint32_t *out_prog_mask, int32_t *out_gpc_idx, int32_t *out_gpc_min_khz, int32_t *out_gpc_max_khz, int32_t *out_mem_idx, int32_t *out_mem_min_khz, int32_t *out_mem_max_khz);
-extern int gcl_nvml_rs_decode_therm_channel_temp(const uint8_t *buf, size_t len, uint8_t ch, uint32_t *out_temp_c);
-extern int gcl_nvml_rs_decode_vf_offset_khz(const uint8_t *buf, size_t len, int32_t dom_idx, int32_t *out_khz);
-extern int gcl_nvml_rs_encode_vf_offset_khz(uint8_t *buf, size_t len, int32_t dom_idx, int32_t min_khz, int32_t max_khz, int32_t target_khz);
-extern int gcl_nvml_rs_format_uuid(const uint8_t *raw16, uint8_t *out_buf, size_t out_len);
-extern int gcl_nvml_rs_uuid_eq_ci(const uint8_t *a, size_t a_max, const uint8_t *b, size_t b_max);
-extern int gcl_nvml_rs_format_pci_bus_ids(uint32_t dom, uint32_t bus, uint32_t dev, uint32_t func, uint8_t *out_legacy, size_t legacy_cap, uint8_t *out_v3, size_t v3_cap);
-extern uint32_t gcl_nvml_rs_parse_pci_instance_subsys(const wchar_t *wide_id, size_t max_wchars, uint32_t expected_did);
-extern int gcl_nvml_rs_decode_perf_util_v2(const uint8_t *buf, size_t len, uint32_t *out_gpu, uint32_t *out_mem);
-extern void gcl_nvml_rs_decode_clk_info_v2(const uint8_t *buf, size_t len, uint32_t *out_gpc_mhz, uint32_t *out_mem_mhz);
-static unsigned int rm_popcount(uint32_t x) { return gcl_nvml_rs_popcount(x); }
-static int rm_bit_nth(uint32_t mask, unsigned int nth) { return gcl_nvml_rs_bit_nth(mask, nth); }
-static int rm_call_locked(int dev, uint32_t cmd, uint32_t len, uint32_t *out_nv) {
-    if (!f_rmctrl || len > sizeof(g_rm_buf)) return -1;
-    uint32_t nv = 0xFFFFFFFFU;
-    int rc = f_rmctrl(dev, cmd, g_rm_buf, len, &nv);
-    if (out_nv) *out_nv = nv;
-    if ((rc != 0 || nv != 0U) && nvml_log_on()) {
-        fprintf(stderr, "[nvml] rm_call FAIL dev=%d cmd=0x%08x len=%u rc=%d nv=0x%08x\n", dev, cmd, len, rc, nv);
-        fflush(stderr);
-    }
-    return (rc == 0 && nv == 0U) ? 0 : -1;
-}
+
 static gcl_nvml_caps *nvml_get_caps(int idx) {
     if (idx < 0 || idx >= GCL_NVML_MAX_DEVS) return NULL;
     ensure_cu_loaded();
@@ -244,78 +218,9 @@ static gcl_nvml_caps *nvml_get_caps(int idx) {
     if (c->probed) return c;
     EnterCriticalSection(&g_rm_cs);
     if (!c->probed) {
-        uint32_t nv = 0;
-        /* 1. Thermal channels (defer primary ctx retain so telemetry-only monitors avoid grabbing MAP_DOORBELL) */
-        memset(g_rm_buf, 0, RM_SZ_THERM_CH_INFO);
-        int therm_rc = rm_call_locked(idx, RM_CMD_THERM_CH_INFO, RM_SZ_THERM_CH_INFO, &nv);
-        if (therm_rc != 0 && f_retain) {
-            void *ctx = NULL;
-            f_retain(&ctx, idx);
-            memset(g_rm_buf, 0, RM_SZ_THERM_CH_INFO);
-            therm_rc = rm_call_locked(idx, RM_CMD_THERM_CH_INFO, RM_SZ_THERM_CH_INFO, &nv);
+        if (gcl_nvml_rs_probe_caps(idx, rs_rm_cb, rs_retain_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf), &c->p) == NVML_SUCCESS) {
+            c->probed = 1;
         }
-        if (therm_rc == 0) {
-            uint32_t mask = 0; uint8_t core_ch = 0xFFU, mem_ch = 0xFFU;
-            if (gcl_nvml_rs_decode_therm_ch_info(g_rm_buf, RM_SZ_THERM_CH_INFO, &mask, &core_ch, &mem_ch) == 0) {
-                c->has_therm = 1; c->therm_mask = mask; c->therm_core_ch = core_ch; c->therm_mem_ch = mem_ch;
-            }
-        }
-        /* 2. Fan coolers (0..N dynamically discovered; 0 on passive/datacenter boards) */
-        memset(g_rm_buf, 0, RM_SZ_FAN_INFO);
-        if (rm_call_locked(idx, RM_CMD_FAN_INFO, RM_SZ_FAN_INFO, &nv) == 0) {
-            uint32_t fmask = 0, nfans = 0;
-            if (gcl_nvml_rs_decode_fan_info(g_rm_buf, RM_SZ_FAN_INFO, &fmask, &nfans) == 0) {
-                c->has_fan = 1; c->fan_mask = fmask; c->num_fans = nfans;
-            }
-        }
-        /* 3. Power monitor channels */
-        memset(g_rm_buf, 0, RM_SZ_PWR_MON_INFO);
-        if (rm_call_locked(idx, RM_CMD_PWR_MON_INFO, RM_SZ_PWR_MON_INFO, &nv) == 0) {
-            uint32_t pm = 0;
-            if (gcl_nvml_rs_decode_pwr_mon_info(g_rm_buf, RM_SZ_PWR_MON_INFO, &pm) == 0) {
-                c->has_pwr_mon = 1; c->pwr_mon_mask = pm;
-            }
-        }
-        /* 4. Power policy limits (dynamic min/default/max mW matching active policy) */
-        memset(g_rm_buf, 0, RM_SZ_PWR_POL_INFO);
-        if (rm_call_locked(idx, RM_CMD_PWR_POL_INFO, RM_SZ_PWR_POL_INFO, &nv) == 0) {
-            uint8_t p0 = g_rm_buf[0x28], p2 = g_rm_buf[0x2a];
-            uint8_t pol_idx = (p0 != 0xFFU) ? 1U : ((p2 != 0xFFU) ? 8U : 0xFFU);
-            if (pol_idx != 0xFFU) {
-                uint8_t saved[RM_SZ_PWR_POL_INFO];
-                memcpy(saved, g_rm_buf, RM_SZ_PWR_POL_INFO);
-                uint32_t active_mw = 0U;
-                memset(g_rm_buf, 0, RM_SZ_PWR_POL_LIM_GET);
-                g_rm_buf[0] = pol_idx;
-                if (rm_call_locked(idx, RM_CMD_PWR_POL_LIM_GET, RM_SZ_PWR_POL_LIM_GET, &nv) == 0) {
-                    active_mw = rm_rd32(g_rm_buf, 4);
-                }
-                uint32_t mn = 0, df = 0, mx = 0;
-                gcl_nvml_rs_decode_pwr_pol_limits(saved, RM_SZ_PWR_POL_INFO, active_mw, &mn, &df, &mx);
-                c->has_pwr_pol = 1; c->pwr_pol_idx = pol_idx;
-                c->pwr_min_mw = mn; c->pwr_def_mw = df; c->pwr_max_mw = mx;
-            }
-        }
-        /* 5. Programmable clock domains & VBIOS VF offset ranges */
-        c->gpc_idx = -1; c->mem_idx = -1;
-        memset(g_rm_buf, 0, RM_SZ_CLK_DOM_INFO);
-        if (rm_call_locked(idx, RM_CMD_CLK_DOM_INFO, RM_SZ_CLK_DOM_INFO, &nv) == 0) {
-            uint32_t pm = 0;
-            if (gcl_nvml_rs_decode_clk_dom_info(g_rm_buf, RM_SZ_CLK_DOM_INFO, &pm,
-                    &c->gpc_idx, &c->gpc_min_khz, &c->gpc_max_khz,
-                    &c->mem_idx, &c->mem_min_khz, &c->mem_max_khz) == 0) {
-                c->has_clk_dom = 1; c->clk_prog_mask = pm;
-            }
-        }
-        /* 6. Voltage rails */
-        memset(g_rm_buf, 0, RM_SZ_VOLT_RAILS_INFO);
-        if (rm_call_locked(idx, RM_CMD_VOLT_RAILS_INFO, RM_SZ_VOLT_RAILS_INFO, &nv) == 0) {
-            uint32_t vm = 0; uint8_t ri = 0;
-            if (gcl_nvml_rs_decode_volt_info(g_rm_buf, RM_SZ_VOLT_RAILS_INFO, &vm, &ri) == 0) {
-                c->has_volt = 1; c->volt_mask = vm; c->volt_rail_idx = ri;
-            }
-        }
-        c->probed = 1;
     }
     LeaveCriticalSection(&g_rm_cs);
     return c;
@@ -393,14 +298,7 @@ __declspec(dllexport) nvmlReturn_t nvmlInitWithFlags(unsigned int flags) { (void
 __declspec(dllexport) nvmlReturn_t nvmlShutdown(void) { g_inited = 0; return NVML_SUCCESS; }
 
 __declspec(dllexport) const char *nvmlErrorString(nvmlReturn_t r) {
-    switch (r) {
-        case NVML_SUCCESS: return "Success";
-        case NVML_ERROR_UNINITIALIZED: return "Uninitialized";
-        case NVML_ERROR_INVALID_ARGUMENT: return "Invalid Argument";
-        case NVML_ERROR_NOT_SUPPORTED: return "Not Supported";
-        case NVML_ERROR_NOT_FOUND: return "Not Found";
-        default: return "Unknown Error";
-    }
+    return gcl_nvml_rs_error_string(r);
 }
 
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *count) {
@@ -485,7 +383,7 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetMemoryInfo(nvmlDevice_t dev, nvm
 }
 
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetMemoryInfo_v2(nvmlDevice_t dev, nvmlMemory_v2_t *mem) {
-    if (!mem || mem->version != ((2U << 24) | sizeof(*mem))) return NVML_ERROR_INVALID_ARGUMENT;
+    if (!mem || !gcl_nvml_rs_validate_mem_v2_version(mem->version, sizeof(*mem))) return NVML_ERROR_INVALID_ARGUMENT;
     nvmlMemory_t m = {0};
     nvmlReturn_t r = nvmlDeviceGetMemoryInfo(dev, &m);
     if (r != NVML_SUCCESS) return r;
@@ -626,13 +524,9 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetCudaComputeCapability(nvmlDevice
 
 static int rm_read_therm_ch(int idx, uint8_t ch, unsigned int *out_c) {
     gcl_nvml_caps *c = nvml_get_caps(idx);
-    if (!c || !c->has_therm || ch >= 32 || !(c->therm_mask & (1U << ch))) return -1;
+    if (!c || !c->p.has_therm) return -1;
     EnterCriticalSection(&g_rm_cs);
-    memset(g_rm_buf, 0, RM_SZ_THERM_CH_STATUS);
-    rm_wr32(g_rm_buf, 0, 1U);
-    rm_wr32(g_rm_buf, 4, c->therm_mask);
-    int ok = rm_call_locked(idx, RM_CMD_THERM_CH_STATUS, RM_SZ_THERM_CH_STATUS, NULL);
-    int rc = (ok == 0) ? gcl_nvml_rs_decode_therm_channel_temp(g_rm_buf, RM_SZ_THERM_CH_STATUS, ch, out_c) : -1;
+    int rc = gcl_nvml_rs_get_therm_temp(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf), c->p.therm_mask, ch, out_c);
     LeaveCriticalSection(&g_rm_cs);
     return rc;
 }
@@ -640,8 +534,8 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetTemperature(nvmlDevice_t dev, in
     int idx = dev_from_handle(dev);
     if (idx < 0 || !temp) return NVML_ERROR_INVALID_ARGUMENT;
     gcl_nvml_caps *c = nvml_get_caps(idx);
-    if (c && c->has_therm) {
-        uint8_t ch = (sensor == 0) ? c->therm_core_ch : c->therm_mem_ch;
+    if (c && c->p.has_therm) {
+        uint8_t ch = (sensor == 0) ? c->p.therm_core_ch : c->p.therm_mem_ch;
         if (ch != 0xFFU && rm_read_therm_ch(idx, ch, temp) == 0) return NVML_SUCCESS;
     }
     if (sensor != 0) return NVML_ERROR_NOT_SUPPORTED;
@@ -694,10 +588,10 @@ __declspec(dllexport) nvmlReturn_t gclNvmlGetCoreVoltageMv(nvmlDevice_t dev, uns
     int idx = dev_from_handle(dev);
     if (idx < 0 || !outMv) return NVML_ERROR_INVALID_ARGUMENT;
     gcl_nvml_caps *c = nvml_get_caps(idx);
-    if (!c || !c->has_volt || !f_rmctrl) return NVML_ERROR_NOT_SUPPORTED;
+    if (!c || !c->p.has_volt || !f_rmctrl) return NVML_ERROR_NOT_SUPPORTED;
     uint32_t mv = 0U;
     EnterCriticalSection(&g_rm_cs);
-    int r = gcl_nvml_rs_get_core_voltage_mv(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf), c->volt_mask, c->volt_rail_idx, &mv);
+    int r = gcl_nvml_rs_get_core_voltage_mv(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf), c->p.volt_mask, c->p.volt_rail_idx, &mv);
     LeaveCriticalSection(&g_rm_cs);
     if (r == NVML_SUCCESS) *outMv = mv;
     return r;
@@ -716,33 +610,22 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetPowerUsage(nvmlDevice_t dev, uns
     int idx = dev_from_handle(dev);
     if (idx < 0 || !power) return NVML_ERROR_INVALID_ARGUMENT;
     gcl_nvml_caps *c = nvml_get_caps(idx);
-    if (c && c->has_pwr_mon) {
-        EnterCriticalSection(&g_rm_cs);
-        memset(g_rm_buf, 0, RM_SZ_PWR_MON_STATUS);
-        rm_wr32(g_rm_buf, 0, 0xFFU);
-        rm_wr32(g_rm_buf, 4, c->pwr_mon_mask);
-        int ok = rm_call_locked(idx, RM_CMD_PWR_MON_STATUS, RM_SZ_PWR_MON_STATUS, NULL);
-        uint32_t mw = (ok == 0) ? rm_rd32(g_rm_buf, 8) : 0U;
-        LeaveCriticalSection(&g_rm_cs);
-        if (ok == 0 && mw >= 1U && mw <= 2000000U) { *power = mw; return NVML_SUCCESS; }
-    }
-    return NVML_ERROR_NOT_SUPPORTED;
+    if (!c || !c->p.has_pwr_mon) return NVML_ERROR_NOT_SUPPORTED;
+    EnterCriticalSection(&g_rm_cs);
+    int r = gcl_nvml_rs_get_power_usage(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf), c->p.pwr_mon_mask, power);
+    LeaveCriticalSection(&g_rm_cs);
+    return r;
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetUtilizationRates(nvmlDevice_t dev, nvmlUtilization_t *util) {
     int idx = dev_from_handle(dev);
     if (idx < 0 || !util) return NVML_ERROR_INVALID_ARGUMENT;
     gcl_nvml_caps *c = nvml_get_caps(idx);
     if (c) {
-        EnterCriticalSection(&g_rm_cs);
-        memset(g_rm_buf, 0, RM_SZ_PERF_UTIL_V2);
-        rm_wr32(g_rm_buf, 0, 2U);
-        rm_wr32(g_rm_buf, 4, 1U);
-        rm_wr32(g_rm_buf, 0x14, 0x10U);
-        int ok = rm_call_locked(idx, RM_CMD_PERF_UTIL_V2, RM_SZ_PERF_UTIL_V2, NULL);
         uint32_t g = 0, m = 0;
-        int valid = (ok == 0 && gcl_nvml_rs_decode_perf_util_v2(g_rm_buf, RM_SZ_PERF_UTIL_V2, &g, &m) == 0);
+        EnterCriticalSection(&g_rm_cs);
+        int ok = gcl_nvml_rs_get_utilization(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf), &g, &m);
         LeaveCriticalSection(&g_rm_cs);
-        if (valid) { util->gpu = g; util->memory = m; return NVML_SUCCESS; }
+        if (ok == 0) { util->gpu = g; util->memory = m; return NVML_SUCCESS; }
     }
     ensure_cu_loaded();
     uint64_t t[6] = { 0 };
@@ -757,26 +640,18 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetUtilizationRates(nvmlDevice_t de
 __declspec(dllexport) nvmlReturn_t nvmlSystemGetDriverVersion(char *ver, unsigned int len) {
     if (!ver || !len) return NVML_ERROR_INVALID_ARGUMENT;
     const char *ovr = getenv("GCL6_DRIVER_VERSION");
-    const char *s = (ovr && ovr[0]) ? ovr : GCL_NVML_DRIVER_VERSION;
-    snprintf(ver, len, "%s", s);
-    return NVML_SUCCESS;
+    return gcl_nvml_rs_format_driver_version((const uint8_t *)ovr, ovr ? strlen(ovr) + 1U : 0U, (uint8_t *)ver, (size_t)len);
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetClockInfo(nvmlDevice_t dev, int type, unsigned int *clockMHz) {
     int idx = dev_from_handle(dev);
     if (idx < 0 || !clockMHz) return NVML_ERROR_INVALID_ARGUMENT;
     gcl_nvml_caps *c = nvml_get_caps(idx);
     if (c) {
+        uint32_t mhz = 0;
         EnterCriticalSection(&g_rm_cs);
-        memset(g_rm_buf, 0, RM_SZ_CLK_INFO_V2);
-        rm_wr32(g_rm_buf, 4, 2U);
-        rm_wr32(g_rm_buf, 12, 0x01U);
-        rm_wr32(g_rm_buf, 60, 0x10U);
-        int ok = rm_call_locked(idx, RM_CMD_CLK_INFO_V2, RM_SZ_CLK_INFO_V2, NULL);
-        uint32_t gpc = 0, mem = 0;
-        if (ok == 0) gcl_nvml_rs_decode_clk_info_v2(g_rm_buf, RM_SZ_CLK_INFO_V2, &gpc, &mem);
+        int ok = gcl_nvml_rs_get_clock_info(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf), type, &mhz);
         LeaveCriticalSection(&g_rm_cs);
-        if ((type == 0 || type == 1 || type == 3) && gpc > 0U) { *clockMHz = gpc; return NVML_SUCCESS; }
-        if (type == 2 && mem > 0U) { *clockMHz = mem; return NVML_SUCCESS; }
+        if (ok == 0) { *clockMHz = mhz; return NVML_SUCCESS; }
     }
     ensure_cu_loaded();
     uint64_t t[6] = { 0 };
@@ -809,22 +684,18 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetPowerManagementLimit(nvmlDevice_
     int idx = dev_from_handle(dev);
     if (idx < 0 || !limit) return NVML_ERROR_INVALID_ARGUMENT;
     gcl_nvml_caps *c = nvml_get_caps(idx);
-    if (!c || !c->has_pwr_pol) return NVML_ERROR_NOT_SUPPORTED;
+    if (!c || !c->p.has_pwr_pol) return NVML_ERROR_NOT_SUPPORTED;
     EnterCriticalSection(&g_rm_cs);
-    memset(g_rm_buf, 0, RM_SZ_PWR_POL_LIM_GET);
-    g_rm_buf[0] = c->pwr_pol_idx;
-    int ok = rm_call_locked(idx, RM_CMD_PWR_POL_LIM_GET, RM_SZ_PWR_POL_LIM_GET, NULL);
-    uint32_t mw = (ok == 0) ? rm_rd32(g_rm_buf, 4) : 0U;
+    int r = gcl_nvml_rs_get_power_limit(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf), c->p.pwr_pol_idx, limit);
     LeaveCriticalSection(&g_rm_cs);
-    if (ok == 0 && mw > 0U) { *limit = mw; return NVML_SUCCESS; }
-    return NVML_ERROR_NOT_SUPPORTED;
+    return r;
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetPowerManagementDefaultLimit(nvmlDevice_t dev, unsigned int *limit) {
     int idx = dev_from_handle(dev);
     if (idx < 0 || !limit) return NVML_ERROR_INVALID_ARGUMENT;
     gcl_nvml_caps *c = nvml_get_caps(idx);
-    if (!c || !c->has_pwr_pol || !c->pwr_def_mw) return NVML_ERROR_NOT_SUPPORTED;
-    *limit = c->pwr_def_mw;
+    if (!c || !c->p.has_pwr_pol || !c->p.pwr_def_mw) return NVML_ERROR_NOT_SUPPORTED;
+    *limit = c->p.pwr_def_mw;
     return NVML_SUCCESS;
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetEnforcedPowerLimit(nvmlDevice_t dev, unsigned int *limit) {
@@ -834,15 +705,15 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetPowerManagementLimitConstraints(
     int idx = dev_from_handle(dev);
     if (idx < 0 || !minLimit || !maxLimit) return NVML_ERROR_INVALID_ARGUMENT;
     gcl_nvml_caps *c = nvml_get_caps(idx);
-    if (!c || !c->has_pwr_pol || !c->pwr_max_mw) return NVML_ERROR_NOT_SUPPORTED;
-    *minLimit = c->pwr_min_mw;
-    *maxLimit = c->pwr_max_mw;
+    if (!c || !c->p.has_pwr_pol || !c->p.pwr_max_mw) return NVML_ERROR_NOT_SUPPORTED;
+    *minLimit = c->p.pwr_min_mw;
+    *maxLimit = c->p.pwr_max_mw;
     return NVML_SUCCESS;
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetCurrentClocksThrottleReasons(nvmlDevice_t dev, unsigned long long *reasons) {
     int idx = dev_from_handle(dev);
     if (idx < 0 || !reasons) return NVML_ERROR_INVALID_ARGUMENT;
-    *reasons = 0ULL;
+    *reasons = gcl_nvml_rs_current_throttle_reasons();
     return NVML_SUCCESS;
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetCurrentClocksEventReasons(nvmlDevice_t dev, unsigned long long *reasons) {
@@ -851,7 +722,7 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetCurrentClocksEventReasons(nvmlDe
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetSupportedClocksThrottleReasons(nvmlDevice_t dev, unsigned long long *reasons) {
     int idx = dev_from_handle(dev);
     if (idx < 0 || !reasons) return NVML_ERROR_INVALID_ARGUMENT;
-    *reasons = 0x1FFULL;
+    *reasons = gcl_nvml_rs_supported_throttle_reasons();
     return NVML_SUCCESS;
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetSupportedClocksEventReasons(nvmlDevice_t dev, unsigned long long *reasons) {
@@ -861,22 +732,12 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetFanSpeed_v2(nvmlDevice_t dev, un
     int idx = dev_from_handle(dev);
     if (idx < 0 || !speed) return NVML_ERROR_INVALID_ARGUMENT;
     gcl_nvml_caps *c = nvml_get_caps(idx);
-    if (c && c->has_fan) {
-        if (c->num_fans == 0U || fan >= c->num_fans) return (c->num_fans == 0U) ? NVML_ERROR_NOT_SUPPORTED : NVML_ERROR_INVALID_ARGUMENT;
-        int slot = rm_bit_nth(c->fan_mask, fan);
-        if (slot < 0) return NVML_ERROR_NOT_SUPPORTED;
+    if (c && c->p.has_fan) {
+        if (c->p.num_fans == 0U || fan >= c->p.num_fans) return (c->p.num_fans == 0U) ? NVML_ERROR_NOT_SUPPORTED : NVML_ERROR_INVALID_ARGUMENT;
         EnterCriticalSection(&g_rm_cs);
-        memset(g_rm_buf, 0, RM_SZ_FAN_STATUS);
-        rm_wr32(g_rm_buf, 4, c->fan_mask);
-        int ok = rm_call_locked(idx, RM_CMD_FAN_STATUS, RM_SZ_FAN_STATUS, NULL);
-        uint32_t lvl = (ok == 0) ? rm_rd32(g_rm_buf, 8U + (size_t)slot * 0x30U + 0x10U) : 0U;
+        int r = gcl_nvml_rs_get_fan_speed_pct(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf), c->p.fan_mask, c->p.num_fans, fan, speed);
         LeaveCriticalSection(&g_rm_cs);
-        if (ok == 0) {
-            unsigned int pct = (lvl * 100U + 32768U) / 65536U;
-            if (pct > 100U) pct = 100U;
-            *speed = pct;
-            return NVML_SUCCESS;
-        }
+        if (r == NVML_SUCCESS) return NVML_SUCCESS;
     }
     ensure_cu_loaded();
     uint64_t t[6] = { 0 };
@@ -890,12 +751,12 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetFanSpeedRPM(nvmlDevice_t dev, vo
     int idx = dev_from_handle(dev);
     if (idx < 0 || !fanSpeed) return NVML_ERROR_INVALID_ARGUMENT;
     gcl_nvml_caps *c = nvml_get_caps(idx);
-    if (!c || !c->has_fan || !f_rmctrl) return NVML_ERROR_NOT_SUPPORTED;
+    if (!c || !c->p.has_fan || !f_rmctrl) return NVML_ERROR_NOT_SUPPORTED;
     /* nvmlFanSpeedInfo_t: { u32 version; u32 fan; u32 speed; } */
     uint32_t *p = (uint32_t *)fanSpeed;
     uint32_t rpm = 0U;
     EnterCriticalSection(&g_rm_cs);
-    int r = gcl_nvml_rs_get_fan_rpm(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf), c->fan_mask, p[1], &rpm);
+    int r = gcl_nvml_rs_get_fan_rpm(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf), c->p.fan_mask, p[1], &rpm);
     LeaveCriticalSection(&g_rm_cs);
     if (r == NVML_SUCCESS) p[2] = rpm;
     return r;
@@ -904,10 +765,10 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetFanControlPolicy_v2(nvmlDevice_t
     int idx = dev_from_handle(dev);
     if (idx < 0 || !policy) return NVML_ERROR_INVALID_ARGUMENT;
     gcl_nvml_caps *c = nvml_get_caps(idx);
-    if (!c || !c->has_fan || !f_rmctrl) return NVML_ERROR_NOT_SUPPORTED;
+    if (!c || !c->p.has_fan || !f_rmctrl) return NVML_ERROR_NOT_SUPPORTED;
     uint32_t pol = 0U;
     EnterCriticalSection(&g_rm_cs);
-    int r = gcl_nvml_rs_get_fan_policy(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf), c->fan_mask, fan, &pol);
+    int r = gcl_nvml_rs_get_fan_policy(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf), c->p.fan_mask, fan, &pol);
     LeaveCriticalSection(&g_rm_cs);
     if (r == NVML_SUCCESS) *policy = pol;
     return r;
@@ -916,38 +777,31 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetNumFans(nvmlDevice_t dev, unsign
     int idx = dev_from_handle(dev);
     if (idx < 0 || !numFans) return NVML_ERROR_INVALID_ARGUMENT;
     gcl_nvml_caps *c = nvml_get_caps(idx);
-    if (!c || !c->has_fan) return NVML_ERROR_NOT_SUPPORTED;
-    *numFans = c->num_fans;
+    if (!c || !c->p.has_fan) return NVML_ERROR_NOT_SUPPORTED;
+    *numFans = c->p.num_fans;
     return NVML_SUCCESS;
 }
-static nvmlReturn_t rm_get_vf_offset_khz(int idx, int dom_idx, uint32_t prog_mask, int32_t *out_khz) {
-    if (dom_idx < 0) return NVML_ERROR_NOT_SUPPORTED;
+static nvmlReturn_t rm_get_vf_offset_mhz(int idx, int32_t dom_idx, uint32_t prog_mask, int32_t scale, int *out_mhz) {
+    int32_t v = 0;
     EnterCriticalSection(&g_rm_cs);
-    memset(g_rm_buf, 0, RM_SZ_CLK_DOM_CTRL);
-    rm_wr32(g_rm_buf, 4, prog_mask);
-    int ok = rm_call_locked(idx, RM_CMD_CLK_DOM_GET_CTRL, RM_SZ_CLK_DOM_CTRL, NULL);
-    nvmlReturn_t rc = (ok == 0) ? (nvmlReturn_t)gcl_nvml_rs_decode_vf_offset_khz(g_rm_buf, RM_SZ_CLK_DOM_CTRL, dom_idx, out_khz) : NVML_ERROR_NOT_SUPPORTED;
+    nvmlReturn_t rc = (nvmlReturn_t)gcl_nvml_rs_get_vf_offset_mhz(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf), dom_idx, prog_mask, scale, &v);
     LeaveCriticalSection(&g_rm_cs);
+    if (rc == NVML_SUCCESS) *out_mhz = (int)v;
     return rc;
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetGpcClkVfOffset(nvmlDevice_t dev, int *offset) {
     int idx = dev_from_handle(dev);
     if (idx < 0 || !offset) return NVML_ERROR_INVALID_ARGUMENT;
     gcl_nvml_caps *c = nvml_get_caps(idx);
-    int32_t khz = 0;
-    if (!c || !c->has_clk_dom) return NVML_ERROR_NOT_SUPPORTED;
-    nvmlReturn_t r = rm_get_vf_offset_khz(idx, c->gpc_idx, c->clk_prog_mask, &khz);
-    if (r == NVML_SUCCESS) *offset = khz / 1000;
-    return r;
+    if (!c || !c->p.has_clk_dom) return NVML_ERROR_NOT_SUPPORTED;
+    return rm_get_vf_offset_mhz(idx, c->p.gpc_idx, c->p.clk_prog_mask, 1000, offset);
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetMemClkVfOffset(nvmlDevice_t dev, int *offset) {
     int idx = dev_from_handle(dev);
     if (idx < 0 || !offset) return NVML_ERROR_INVALID_ARGUMENT;
     gcl_nvml_caps *c = nvml_get_caps(idx);
-    int32_t khz = 0;
-    if (!c || !c->has_clk_dom) return NVML_ERROR_NOT_SUPPORTED;
-    nvmlReturn_t r = rm_get_vf_offset_khz(idx, c->mem_idx, c->clk_prog_mask, &khz);
-    if (r == NVML_SUCCESS) *offset = khz / 500; /* effective MHz = 2x real MCLK */
+    if (!c || !c->p.has_clk_dom) return NVML_ERROR_NOT_SUPPORTED;
+    nvmlReturn_t r = rm_get_vf_offset_mhz(idx, c->p.mem_idx, c->p.clk_prog_mask, 500, offset); /* effective MHz = 2x real MCLK */
     if (nvml_log_on()) { fprintf(stderr, "[nvml] GetMemClkVfOffset(dev=%d) -> rc=%d val=%d\n", idx, r, *offset); fflush(stderr); }
     return r;
 }
@@ -1005,27 +859,14 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetFieldValues(nvmlDevice_t dev, in
     int idx = dev_from_handle(dev);
     if (idx < 0 || valuesCount < 0 || (valuesCount > 0 && !values)) RET_INV(idx, valuesCount);
     gcl_nvml_caps *c = nvml_get_caps(idx);
-    for (int i = 0; i < valuesCount; i++) {
-        values[i].timestamp = 0;
-        values[i].latencyUsec = 0;
-        values[i].valueType = 1; /* NVML_VALUE_TYPE_UNSIGNED_INT */
-        values[i].value = 0ULL;
-        values[i].nvmlReturn = NVML_ERROR_NOT_SUPPORTED;
-        if (values[i].fieldId == 82U /* NVML_FI_DEV_MEMORY_TEMP */ && c && c->has_therm && c->therm_mem_ch != 0xFFU) {
-            unsigned int tc = 0;
-            if (rm_read_therm_ch(idx, c->therm_mem_ch, &tc) == 0) {
-                values[i].value = (unsigned long long)tc;
-                values[i].nvmlReturn = NVML_SUCCESS;
-            }
-        } else if (values[i].fieldId == 186U /* NVML_FI_DEV_POWER_INSTANT */) {
-            unsigned int mw = 0;
-            if (nvmlDeviceGetPowerUsage(dev, &mw) == NVML_SUCCESS) {
-                values[i].value = (unsigned long long)mw;
-                values[i].nvmlReturn = NVML_SUCCESS;
-            }
-        }
+    if (!c) {
+        gcl_nvml_probed_caps empty = {0};
+        return gcl_nvml_rs_get_field_values(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf), &empty, values, valuesCount);
     }
-    return NVML_SUCCESS;
+    EnterCriticalSection(&g_rm_cs);
+    int r = gcl_nvml_rs_get_field_values(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf), &c->p, values, valuesCount);
+    LeaveCriticalSection(&g_rm_cs);
+    return r;
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetTotalEccErrors(nvmlDevice_t dev, int errorType, int counterType, unsigned long long *eccCount) {
     (void)errorType; (void)counterType;
@@ -1047,18 +888,18 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetGpcClkMinMaxVfOffset(nvmlDevice_
     int idx = dev_from_handle(dev);
     if (idx < 0 || !minOffset || !maxOffset) return NVML_ERROR_INVALID_ARGUMENT;
     gcl_nvml_caps *c = nvml_get_caps(idx);
-    if (!c || !c->has_clk_dom || c->gpc_idx < 0) return NVML_ERROR_NOT_SUPPORTED;
-    *minOffset = c->gpc_min_khz / 1000;
-    *maxOffset = c->gpc_max_khz / 1000;
+    if (!c || !c->p.has_clk_dom || c->p.gpc_idx < 0) return NVML_ERROR_NOT_SUPPORTED;
+    *minOffset = c->p.gpc_min_khz / 1000;
+    *maxOffset = c->p.gpc_max_khz / 1000;
     return NVML_SUCCESS;
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetMemClkMinMaxVfOffset(nvmlDevice_t dev, int *minOffset, int *maxOffset) {
     int idx = dev_from_handle(dev);
     if (idx < 0 || !minOffset || !maxOffset) return NVML_ERROR_INVALID_ARGUMENT;
     gcl_nvml_caps *c = nvml_get_caps(idx);
-    if (!c || !c->has_clk_dom || c->mem_idx < 0) return NVML_ERROR_NOT_SUPPORTED;
-    *minOffset = c->mem_min_khz / 500;
-    *maxOffset = c->mem_max_khz / 500;
+    if (!c || !c->p.has_clk_dom || c->p.mem_idx < 0) return NVML_ERROR_NOT_SUPPORTED;
+    *minOffset = c->p.mem_min_khz / 500;
+    *maxOffset = c->p.mem_max_khz / 500;
     return NVML_SUCCESS;
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceSetPersistenceMode(nvmlDevice_t dev, int mode) {
@@ -1100,51 +941,22 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceSetPowerManagementLimit(nvmlDevice_
     int idx = dev_from_handle(dev);
     if (idx < 0) return NVML_ERROR_INVALID_ARGUMENT;
     gcl_nvml_caps *c = nvml_get_caps(idx);
-    if (!c || !c->has_pwr_pol) return NVML_ERROR_NOT_SUPPORTED;
-    if (c->pwr_max_mw > 0U && (limit < c->pwr_min_mw || limit > c->pwr_max_mw)) return NVML_ERROR_INVALID_ARGUMENT;
+    if (!c || !c->p.has_pwr_pol) return NVML_ERROR_NOT_SUPPORTED;
     EnterCriticalSection(&g_rm_cs);
-    memset(g_rm_buf, 0, RM_SZ_PWR_POL_LIM_SET);
-    g_rm_buf[0] = c->pwr_pol_idx;
-    g_rm_buf[1] = 1U;
-    rm_wr32(g_rm_buf, 4, limit);
-    int ok = rm_call_locked(idx, RM_CMD_PWR_POL_LIM_SET, RM_SZ_PWR_POL_LIM_SET, NULL);
+    int r = gcl_nvml_rs_set_power_limit(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf), c->p.pwr_pol_idx, c->p.pwr_min_mw, c->p.pwr_max_mw, limit);
     LeaveCriticalSection(&g_rm_cs);
-    if (nvml_log_on()) { fprintf(stderr, "[nvml] SetPowerManagementLimit(dev=%d, %u) -> ok=%d\n", idx, limit, ok); fflush(stderr); }
-    return (ok == 0) ? NVML_SUCCESS : NVML_ERROR_NOT_SUPPORTED;
+    if (nvml_log_on()) { fprintf(stderr, "[nvml] SetPowerManagementLimit(dev=%d, %u) -> rc=%d\n", idx, limit, r); fflush(stderr); }
+    return r;
 }
 static nvmlReturn_t rm_fan_apply(int idx, unsigned int fan, int set_manual, int set_speed, unsigned int speed) {
     gcl_nvml_caps *c = nvml_get_caps(idx);
-    if (!c || !c->has_fan || c->num_fans == 0U) return NVML_ERROR_NOT_SUPPORTED;
-    if (fan >= c->num_fans) return NVML_ERROR_INVALID_ARGUMENT;
-    int slot = rm_bit_nth(c->fan_mask, fan);
-    if (slot < 0) return NVML_ERROR_NOT_SUPPORTED;
+    if (!c || !c->p.has_fan) return NVML_ERROR_NOT_SUPPORTED;
     EnterCriticalSection(&g_rm_cs);
-    uint32_t min_fxp = 0U, max_fxp = 65536U;
-    if (set_speed) {
-        memset(g_rm_buf, 0, RM_SZ_FAN_STATUS);
-        rm_wr32(g_rm_buf, 4, c->fan_mask);
-        if (rm_call_locked(idx, RM_CMD_FAN_STATUS, RM_SZ_FAN_STATUS, NULL) == 0) {
-            size_t se = 8U + (size_t)slot * 0x30U;
-            uint32_t mn = rm_rd32(g_rm_buf, se + 0x08U);
-            uint32_t mx = rm_rd32(g_rm_buf, se + 0x0cU);
-            if (mx > mn && mx <= 65536U) { min_fxp = mn; max_fxp = mx; }
-        }
-    }
-    memset(g_rm_buf, 0, RM_SZ_FAN_CTRL);
-    rm_wr32(g_rm_buf, 4, c->fan_mask);
-    int ok = rm_call_locked(idx, RM_CMD_FAN_GET_CTRL, RM_SZ_FAN_CTRL, NULL);
-    if (ok == 0) {
-        if (!c->has_fan_saved) { memcpy(c->fan_saved_ctrl, g_rm_buf, RM_SZ_FAN_CTRL); c->has_fan_saved = 1; }
-        size_t e = 8U + (size_t)slot * 0x38U;
-        const uint8_t *sv = c->has_fan_saved ? (c->fan_saved_ctrl + e) : NULL;
-        if (gcl_nvml_rs_encode_fan_ctrl_cal(g_rm_buf, RM_SZ_FAN_CTRL, (uint32_t)slot, set_manual, set_speed, speed, sv, sv ? 0x38U : 0U, min_fxp, max_fxp) == NVML_SUCCESS) {
-            ok = rm_call_locked(idx, RM_CMD_FAN_SET_CTRL, RM_SZ_FAN_CTRL, NULL);
-        } else {
-            ok = -1;
-        }
-    }
+    int r = gcl_nvml_rs_apply_fan_ctrl(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf),
+        c->p.fan_mask, c->p.num_fans, fan, set_manual, set_speed, speed,
+        &c->has_fan_saved, c->fan_saved_ctrl, (uint32_t)sizeof(c->fan_saved_ctrl));
     LeaveCriticalSection(&g_rm_cs);
-    return (ok == 0) ? NVML_SUCCESS : NVML_ERROR_NOT_SUPPORTED;
+    return r;
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceSetFanControlPolicy(nvmlDevice_t dev, unsigned int fan, unsigned int policy) {
     int idx = dev_from_handle(dev);
@@ -1163,38 +975,26 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceSetDefaultFanSpeed_v2(nvmlDevice_t 
     if (nvml_log_on()) { fprintf(stderr, "[nvml] SetDefaultFanSpeed_v2(dev=%d, fan=%u) -> rc=%d\n", idx, fan, r); fflush(stderr); }
     return r;
 }
-static nvmlReturn_t rm_set_vf_offset_khz(int idx, int dom_idx, uint32_t prog_mask, int32_t min_khz, int32_t max_khz, int32_t target_khz) {
-    if (dom_idx < 0) return NVML_ERROR_NOT_SUPPORTED;
-    if (target_khz < min_khz || target_khz > max_khz) return NVML_ERROR_INVALID_ARGUMENT;
-    EnterCriticalSection(&g_rm_cs);
-    memset(g_rm_buf, 0, RM_SZ_CLK_DOM_CTRL);
-    rm_wr32(g_rm_buf, 4, prog_mask);
-    int ok = rm_call_locked(idx, RM_CMD_CLK_DOM_GET_CTRL, RM_SZ_CLK_DOM_CTRL, NULL);
-    if (ok == 0 && gcl_nvml_rs_encode_vf_offset_khz(g_rm_buf, RM_SZ_CLK_DOM_CTRL, dom_idx, min_khz, max_khz, target_khz) == NVML_SUCCESS) {
-        ok = rm_call_locked(idx, RM_CMD_CLK_DOM_SET_CTRL, RM_SZ_CLK_DOM_CTRL, NULL);
-    } else {
-        ok = -1;
-    }
-    LeaveCriticalSection(&g_rm_cs);
-    return (ok == 0) ? NVML_SUCCESS : NVML_ERROR_NOT_SUPPORTED;
-}
 __declspec(dllexport) nvmlReturn_t nvmlDeviceSetGpcClkVfOffset(nvmlDevice_t dev, int offset) {
     int idx = dev_from_handle(dev);
     if (idx < 0) return NVML_ERROR_INVALID_ARGUMENT;
     gcl_nvml_caps *c = nvml_get_caps(idx);
-    if (!c || !c->has_clk_dom) return NVML_ERROR_NOT_SUPPORTED;
-    int64_t khz = (int64_t)offset * 1000LL;
-    if (khz < (int64_t)c->gpc_min_khz || khz > (int64_t)c->gpc_max_khz) return NVML_ERROR_INVALID_ARGUMENT;
-    return rm_set_vf_offset_khz(idx, c->gpc_idx, c->clk_prog_mask, c->gpc_min_khz, c->gpc_max_khz, (int32_t)khz);
+    if (!c || !c->p.has_clk_dom) return NVML_ERROR_NOT_SUPPORTED;
+    EnterCriticalSection(&g_rm_cs);
+    int r = gcl_nvml_rs_set_vf_offset_mhz(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf),
+        c->p.gpc_idx, c->p.clk_prog_mask, c->p.gpc_min_khz, c->p.gpc_max_khz, 1000, offset);
+    LeaveCriticalSection(&g_rm_cs);
+    return r;
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceSetMemClkVfOffset(nvmlDevice_t dev, int offset) {
     int idx = dev_from_handle(dev);
     if (idx < 0) return NVML_ERROR_INVALID_ARGUMENT;
     gcl_nvml_caps *c = nvml_get_caps(idx);
-    if (!c || !c->has_clk_dom) return NVML_ERROR_NOT_SUPPORTED;
-    int64_t khz = (int64_t)offset * 500LL;
-    if (khz < (int64_t)c->mem_min_khz || khz > (int64_t)c->mem_max_khz) return NVML_ERROR_INVALID_ARGUMENT;
-    nvmlReturn_t r = rm_set_vf_offset_khz(idx, c->mem_idx, c->clk_prog_mask, c->mem_min_khz, c->mem_max_khz, (int32_t)khz);
+    if (!c || !c->p.has_clk_dom) return NVML_ERROR_NOT_SUPPORTED;
+    EnterCriticalSection(&g_rm_cs);
+    int r = gcl_nvml_rs_set_vf_offset_mhz(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf),
+        c->p.mem_idx, c->p.clk_prog_mask, c->p.mem_min_khz, c->p.mem_max_khz, 500, offset);
+    LeaveCriticalSection(&g_rm_cs);
     if (nvml_log_on()) { fprintf(stderr, "[nvml] SetMemClkVfOffset(dev=%d, %d) -> rc=%d\n", idx, offset, r); fflush(stderr); }
     return r;
 }
@@ -1210,28 +1010,11 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetClockOffsets(nvmlDevice_t dev, v
     int idx = dev_from_handle(dev);
     if (idx < 0 || !info) return NVML_ERROR_INVALID_ARGUMENT;
     gcl_nvml_caps *c = nvml_get_caps(idx);
-    if (!c || !c->has_clk_dom) return NVML_ERROR_NOT_SUPPORTED;
-    gcl_nvml_clock_offset_t *o = (gcl_nvml_clock_offset_t *)info;
-    int32_t khz = 0;
-    if (o->type == 0 || o->type == 1) {
-        if (c->gpc_idx < 0) return NVML_ERROR_NOT_SUPPORTED;
-        nvmlReturn_t r = rm_get_vf_offset_khz(idx, c->gpc_idx, c->clk_prog_mask, &khz);
-        if (r != NVML_SUCCESS) return r;
-        o->clockOffsetMHz = khz / 1000;
-        o->minClockOffsetMHz = c->gpc_min_khz / 1000;
-        o->maxClockOffsetMHz = c->gpc_max_khz / 1000;
-        return NVML_SUCCESS;
-    }
-    if (o->type == 2) {
-        if (c->mem_idx < 0) return NVML_ERROR_NOT_SUPPORTED;
-        nvmlReturn_t r = rm_get_vf_offset_khz(idx, c->mem_idx, c->clk_prog_mask, &khz);
-        if (r != NVML_SUCCESS) return r;
-        o->clockOffsetMHz = khz / 500;
-        o->minClockOffsetMHz = c->mem_min_khz / 500;
-        o->maxClockOffsetMHz = c->mem_max_khz / 500;
-        return NVML_SUCCESS;
-    }
-    return NVML_ERROR_NOT_SUPPORTED;
+    if (!c || !c->p.has_clk_dom) return NVML_ERROR_NOT_SUPPORTED;
+    EnterCriticalSection(&g_rm_cs);
+    int r = gcl_nvml_rs_get_clock_offsets(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf), &c->p, info);
+    LeaveCriticalSection(&g_rm_cs);
+    return r;
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceSetClockOffsets(nvmlDevice_t dev, void *info) {
     if (!info) return NVML_ERROR_INVALID_ARGUMENT;
@@ -1274,8 +1057,8 @@ static nvmlReturn_t nvml_et_stub_generic(int slot, unsigned long long a0, unsign
         int idx = dev_from_handle((nvmlDevice_t)(uintptr_t)a0);
         if (idx >= 0) {
             gcl_nvml_caps *c = nvml_get_caps(idx);
-            if (c && c->has_fan) {
-                int r = gcl_nvml_rs_rigel_fan_slot8(idx, c->num_fans, a1, a2, a3, rs_set_fan_cb);
+            if (c && c->p.has_fan) {
+                int r = gcl_nvml_rs_rigel_fan_slot8(idx, c->p.num_fans, a1, a2, a3, rs_set_fan_cb);
                 if (nvml_log_on()) {
                     fprintf(stderr, "[nvml] et_slot[8](dev=%d, %llu, %llu, %llu) -> %d\n", idx, a1, a2, a3, r);
                     fflush(stderr);
@@ -1289,8 +1072,8 @@ static nvmlReturn_t nvml_et_stub_generic(int slot, unsigned long long a0, unsign
         int r = NVML_ERROR_NOT_SUPPORTED;
         if (idx >= 0) {
             gcl_nvml_caps *c = nvml_get_caps(idx);
-            if (c && c->has_fan) {
-                r = gcl_nvml_rs_rigel_fan_slot9(idx, c->num_fans, rs_set_fan_cb);
+            if (c && c->p.has_fan) {
+                r = gcl_nvml_rs_rigel_fan_slot9(idx, c->p.num_fans, rs_set_fan_cb);
             }
         }
         if (nvml_log_on()) {
@@ -1306,7 +1089,7 @@ static nvmlReturn_t nvml_et_stub_generic(int slot, unsigned long long a0, unsign
             gcl_nvml_caps *c = nvml_get_caps(idx);
             if (c && f_rmctrl) {
                 EnterCriticalSection(&g_rm_cs);
-                int r = gcl_nvml_rs_rigel_rm_slot32(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf), rm_cmd, (uint8_t *)(uintptr_t)a2, (uint32_t)a3, c->therm_mask);
+                int r = gcl_nvml_rs_rigel_rm_slot32(idx, rs_rm_cb, g_rm_buf, (uint32_t)sizeof(g_rm_buf), rm_cmd, (uint8_t *)(uintptr_t)a2, (uint32_t)a3, c->p.therm_mask);
                 LeaveCriticalSection(&g_rm_cs);
                 if (nvml_log_on()) {
                     fprintf(stderr, "[nvml] et_slot[32] bridge dev=%d cmd=0x%08x sz=%llu -> %d\n", idx, rm_cmd, a3, r);
@@ -1485,21 +1268,7 @@ static int nvml_query_sysfs_pcie(int idx, const char *leaf, int is_speed, uint32
     fclose(fp);
     if (n == 0U) return -1;
     line[n] = '\0';
-    if (is_speed) {
-        if (strncmp(line, "2.5", 3) == 0) { *out_val = 1U; return 0; }
-        unsigned long gts = strtoul(line, NULL, 10);
-        if (gts == 5UL)  { *out_val = 2U; return 0; }
-        if (gts == 8UL)  { *out_val = 3U; return 0; }
-        if (gts == 16UL) { *out_val = 4U; return 0; }
-        if (gts == 32UL) { *out_val = 5U; return 0; }
-        if (gts == 64UL) { *out_val = 6U; return 0; }
-        return -1;
-    } else {
-        unsigned long w = strtoul(line, NULL, 10);
-        if (w == 0UL || w > 64UL) return -1;
-        *out_val = (uint32_t)w;
-        return 0;
-    }
+    return gcl_nvml_rs_parse_pcie_sysfs((const uint8_t *)line, n, is_speed, out_val);
 #else
     (void)idx; (void)leaf; (void)is_speed; (void)out_val;
     return -1;
@@ -1565,10 +1334,7 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetMemoryBusWidth(nvmlDevice_t dev,
     return NVML_SUCCESS;
 }
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetTopologyCommonAncestor(nvmlDevice_t dev1, nvmlDevice_t dev2, int *pathInfo) {
-    int d1 = dev_from_handle(dev1), d2 = dev_from_handle(dev2);
-    if (d1 < 0 || d2 < 0 || !pathInfo) return NVML_ERROR_INVALID_ARGUMENT;
-    *pathInfo = (d1 == d2) ? 0 /* INTERNAL */ : 20 /* PHB/PCIE */;
-    return NVML_SUCCESS;
+    return gcl_nvml_rs_topology_common_ancestor(dev_from_handle(dev1), dev_from_handle(dev2), pathInfo);
 }
 
 __declspec(dllexport) nvmlReturn_t nvmlDeviceGetP2PStatus(nvmlDevice_t dev1, nvmlDevice_t dev2, int p2pIndex, int *p2pStatus) {
@@ -1577,9 +1343,7 @@ __declspec(dllexport) nvmlReturn_t nvmlDeviceGetP2PStatus(nvmlDevice_t dev1, nvm
         return NVML_ERROR_INVALID_ARGUMENT;
     ensure_cu_loaded();
     int can = 0;
-    if (!f_peer || f_peer(&can,a,b)) return NVML_ERROR_NOT_SUPPORTED;
+    if (!f_peer || f_peer(&can, a, b)) return NVML_ERROR_NOT_SUPPORTED;
     /* Copying through host storage gives no peer access to device pointers. */
-    if (p2pIndex <= 1) *p2pStatus = can ? 0 : 2;
-    else *p2pStatus = 5; /* NVML_P2P_STATUS_NOT_SUPPORTED */
-    return NVML_SUCCESS;
+    return gcl_nvml_rs_p2p_status(p2pIndex, can, p2pStatus);
 }

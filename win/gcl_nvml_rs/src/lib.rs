@@ -2,7 +2,9 @@
 
 pub mod caps;
 pub mod ffi;
+pub mod policy;
 pub mod rigel_bridge;
+pub mod rm_ops;
 pub mod rm_wire;
 
 #[cfg(not(any(test, feature = "std")))]

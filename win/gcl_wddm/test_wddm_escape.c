@@ -1,11 +1,13 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * test_wddm_escape.c -- User-mode WDDM adapter enumeration & GCL6 escape packet validator
+ * test_wddm_escape.c -- User-mode WDDM adapter enumeration, GCL6 escape packet validator,
+ *                       and optional live D3DKMTEscape prober (--probe-escape)
  *
- * Dynamically loads gdi32.dll!D3DKMTEnumAdapters2 (with D3DKMTEnumAdapters fallback)
- * to enumerate live WDDM adapters on the host, and loads gcl_umd.dll!GclUmdBuildEscapePacket
- * to build and validate QUERY_INFO, QUERY_NODE, COMPUTE_SUBMIT, SYNC_FENCE, and QUERY_VIDPN
- * escape packets.
+ * Dynamically loads gdi32.dll!D3DKMTEnumAdapters2 (with D3DKMTEnumAdapters fallback),
+ * D3DKMTCloseAdapter, and D3DKMTEscape to enumerate live WDDM adapters on the host,
+ * optionally probe them with live GCL6 kernel-mode escapes (--probe-escape), and loads
+ * gcl_umd.dll!GclUmdBuildEscapePacket to build and validate QUERY_INFO, QUERY_NODE,
+ * COMPUTE_SUBMIT, SYNC_FENCE, and QUERY_VIDPN escape packets.
  */
 
 #define WIN32_LEAN_AND_MEAN
@@ -23,16 +25,19 @@
 #define GCL_ESC_QUERY_VIDPN             5u
 
 #define GCL_ESCAPE_QUERY_INFO_BYTES     64u
+#define GCL_ESCAPE_QUERY_INFO_FULL      80u
 #define GCL_ESCAPE_QUERY_NODE_BYTES     72u
 #define GCL_ESCAPE_COMPUTE_SUBMIT_BYTES 48u
 #define GCL_ESCAPE_SYNC_FENCE_BYTES     40u
 #define GCL_ESCAPE_QUERY_VIDPN_BYTES    64u
+#define GCL_WDDM_NODE_COUNT             4u
 
 #define GCL_UMD_OK                      0u
 #define GCL_UMD_ERR_UNSUPPORTED         3u
 #define GCL_UMD_ERR_BUFFER_TOO_SMALL    4u
 
 #define MAX_ENUM_ADAPTERS               16u
+#define D3DKMT_ESCAPE_DRIVERPRIVATE     0u
 
 typedef UINT D3DKMT_HANDLE;
 
@@ -57,9 +62,24 @@ typedef struct _D3DKMT_CLOSEADAPTER {
     D3DKMT_HANDLE hAdapter;
 } D3DKMT_CLOSEADAPTER;
 
+typedef struct _D3DDDI_ESCAPEFLAGS {
+    UINT Value;
+} D3DDDI_ESCAPEFLAGS;
+
+typedef struct _D3DKMT_ESCAPE {
+    D3DKMT_HANDLE      hAdapter;
+    D3DKMT_HANDLE      hDevice;
+    UINT               Type;
+    D3DDDI_ESCAPEFLAGS Flags;
+    VOID              *pPrivateDriverData;
+    UINT               PrivateDriverDataSize;
+    D3DKMT_HANDLE      hContext;
+} D3DKMT_ESCAPE;
+
 typedef LONG (WINAPI *PFN_D3DKMTEnumAdapters2)(D3DKMT_ENUMADAPTERS2 *pData);
 typedef LONG (WINAPI *PFN_D3DKMTEnumAdapters)(D3DKMT_ENUMADAPTERS *pData);
 typedef LONG (WINAPI *PFN_D3DKMTCloseAdapter)(const D3DKMT_CLOSEADAPTER *pData);
+typedef LONG (WINAPI *PFN_D3DKMTEscape)(const D3DKMT_ESCAPE *pData);
 
 typedef uint32_t (APIENTRY *PFN_GclUmdBuildEscapePacket)(
     uint32_t opcode,
@@ -77,6 +97,32 @@ typedef struct _GCL_ESC_HEADER {
     uint32_t status;
 } GCL_ESC_HEADER;
 
+typedef struct _GCL_ESC_ADAPTER_INFO {
+    uint32_t magic;
+    uint32_t wddm_version;
+    uint16_t vendor_id;
+    uint16_t device_id;
+    uint32_t node_count;
+    uint32_t segment_count;
+    uint32_t gpuva_bits;
+    uint32_t mcdm_compute_only;
+    uint32_t boot0;
+    uint64_t luid;
+    uint64_t vram_bytes;
+    uint64_t bar0_len;
+    uint64_t bar1_len;
+} GCL_ESC_ADAPTER_INFO;
+
+typedef struct _GCL_ESC_NODE_META {
+    uint32_t node_index;
+    uint32_t engine_type;
+    uint32_t engine_ordinal;
+    uint32_t is_paging_node;
+    uint32_t preemptable;
+    uint32_t paging_companion_node;
+    uint8_t  friendly_name[32];
+} GCL_ESC_NODE_META;
+
 typedef struct _GCL_ESC_COMPUTE_PAYLOAD {
     uint32_t node_index;
     uint32_t flags;
@@ -85,6 +131,14 @@ typedef struct _GCL_ESC_COMPUTE_PAYLOAD {
     uint64_t fence_value;
 } GCL_ESC_COMPUTE_PAYLOAD;
 
+typedef struct _GCL_ESC_COMPUTE_REP {
+    uint32_t node_ordinal;
+    uint32_t flags;
+    uint64_t last_submit_qpc;
+    uint64_t node_submit_count;
+    uint64_t completed_fence;
+} GCL_ESC_COMPUTE_REP;
+
 typedef struct _GCL_ESC_SYNC_PAYLOAD {
     uint32_t node_index;
     uint32_t wait_flags;
@@ -92,13 +146,265 @@ typedef struct _GCL_ESC_SYNC_PAYLOAD {
     uint64_t timeout_ns;
 } GCL_ESC_SYNC_PAYLOAD;
 
-static int EnumerateWddmAdapters(void)
+typedef struct _GCL_ESC_SYNC_REP {
+    uint64_t submitted_fence;
+    uint64_t completed_fence;
+    uint64_t qpc_now;
+} GCL_ESC_SYNC_REP;
+
+typedef struct _GCL_ESC_VIDPN_REP {
+    uint32_t width;
+    uint32_t height;
+    uint32_t refresh_hz;
+    uint32_t pixel_format;
+    uint32_t visible;
+    uint32_t vsync_enabled;
+    uint64_t flip_count;
+    uint64_t vsync_count;
+    uint64_t primary_phys_addr;
+} GCL_ESC_VIDPN_REP;
+
+typedef char gcl_assert_header_sz[(sizeof(GCL_ESC_HEADER) == 16u) ? 1 : -1];
+typedef char gcl_assert_info_sz[(sizeof(GCL_ESC_ADAPTER_INFO) == 64u) ? 1 : -1];
+typedef char gcl_assert_node_sz[(sizeof(GCL_ESC_NODE_META) == 56u) ? 1 : -1];
+typedef char gcl_assert_comp_req_sz[(sizeof(GCL_ESC_COMPUTE_PAYLOAD) == 32u) ? 1 : -1];
+typedef char gcl_assert_comp_rep_sz[(sizeof(GCL_ESC_COMPUTE_REP) == 32u) ? 1 : -1];
+typedef char gcl_assert_sync_req_sz[(sizeof(GCL_ESC_SYNC_PAYLOAD) == 24u) ? 1 : -1];
+typedef char gcl_assert_sync_rep_sz[(sizeof(GCL_ESC_SYNC_REP) == 24u) ? 1 : -1];
+typedef char gcl_assert_vidpn_rep_sz[(sizeof(GCL_ESC_VIDPN_REP) == 48u) ? 1 : -1];
+
+static LONG SendDriverPrivateEscape(
+    PFN_D3DKMTEscape pEscape,
+    D3DKMT_HANDLE hAdapter,
+    void *buf,
+    UINT buf_bytes)
+{
+    D3DKMT_ESCAPE esc;
+    memset(&esc, 0, sizeof(esc));
+    esc.hAdapter = hAdapter;
+    esc.hDevice = 0u;
+    esc.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
+    esc.Flags.Value = 0u;
+    esc.pPrivateDriverData = buf;
+    esc.PrivateDriverDataSize = buf_bytes;
+    esc.hContext = 0u;
+    return pEscape(&esc);
+}
+
+static int ProbeAdapterIsGcl6(
+    PFN_D3DKMTEscape pEscape,
+    D3DKMT_HANDLE hAdapter)
+{
+    uint8_t buf[GCL_ESCAPE_QUERY_INFO_BYTES];
+    GCL_ESC_HEADER hdr;
+    GCL_ESC_ADAPTER_INFO info;
+    LONG st;
+
+    memset(buf, 0, sizeof(buf));
+    hdr.magic = GCL_ESCAPE_MAGIC;
+    hdr.opcode = GCL_ESC_QUERY_INFO;
+    hdr.arg0 = 0u;
+    hdr.status = 0xFFFFFFFFu;
+    memcpy(buf, &hdr, sizeof(hdr));
+
+    st = SendDriverPrivateEscape(pEscape, hAdapter, buf, (UINT)sizeof(buf));
+    if (st != 0) {
+        return 0;
+    }
+
+    memcpy(&hdr, buf, sizeof(hdr));
+    memset(&info, 0, sizeof(info));
+    memcpy(&info, buf + sizeof(GCL_ESC_HEADER), sizeof(buf) - sizeof(GCL_ESC_HEADER));
+
+    if (hdr.magic != GCL_ESCAPE_MAGIC ||
+        hdr.status != 0u ||
+        info.magic != GCL_ESCAPE_MAGIC ||
+        info.vendor_id == 0u || info.vendor_id == 0xFFFFu ||
+        info.device_id == 0u || info.device_id == 0xFFFFu) {
+        return 0;
+    }
+
+    return 1;
+}
+
+static int RunLiveWddmEscapeTests(
+    PFN_D3DKMTEscape pEscape,
+    D3DKMT_HANDLE hAdapter,
+    ULONG adapter_idx)
+{
+    uint8_t buf[96];
+    GCL_ESC_HEADER hdr;
+    GCL_ESC_ADAPTER_INFO info;
+    GCL_ESC_COMPUTE_PAYLOAD comp_req;
+    GCL_ESC_COMPUTE_REP comp_rep1;
+    GCL_ESC_COMPUTE_REP comp_rep2;
+    GCL_ESC_SYNC_PAYLOAD sync_req;
+    GCL_ESC_SYNC_REP sync_rep;
+    GCL_ESC_VIDPN_REP vidpn_rep;
+    uint32_t node;
+    LONG st;
+
+    /* 1. Live QUERY_INFO (80 bytes for full GCL_WDDM_UMD_PRIVATE including bar0_len/bar1_len) */
+    memset(buf, 0, sizeof(buf));
+    hdr.magic = GCL_ESCAPE_MAGIC;
+    hdr.opcode = GCL_ESC_QUERY_INFO;
+    hdr.arg0 = 0u;
+    hdr.status = 0xFFFFFFFFu;
+    memcpy(buf, &hdr, sizeof(hdr));
+    st = SendDriverPrivateEscape(pEscape, hAdapter, buf, GCL_ESCAPE_QUERY_INFO_FULL);
+    memcpy(&hdr, buf, sizeof(hdr));
+    memcpy(&info, buf + sizeof(GCL_ESC_HEADER), sizeof(info));
+    if (st != 0 || hdr.status != 0u || info.magic != GCL_ESCAPE_MAGIC ||
+        info.vendor_id == 0u || info.vendor_id == 0xFFFFu ||
+        info.device_id == 0u || info.device_id == 0xFFFFu) {
+        fprintf(stderr, "FAIL: live QUERY_INFO ntstatus=0x%08lX status=%u\n",
+                (unsigned long)st, hdr.status);
+        return 30;
+    }
+
+    /* 2. Live QUERY_NODE(0..3) */
+    for (node = 0u; node < GCL_WDDM_NODE_COUNT; ++node) {
+        GCL_ESC_NODE_META meta;
+        char name[33];
+        memset(buf, 0, sizeof(buf));
+        hdr.magic = GCL_ESCAPE_MAGIC;
+        hdr.opcode = GCL_ESC_QUERY_NODE;
+        hdr.arg0 = node;
+        hdr.status = 0xFFFFFFFFu;
+        memcpy(buf, &hdr, sizeof(hdr));
+        st = SendDriverPrivateEscape(pEscape, hAdapter, buf, GCL_ESCAPE_QUERY_NODE_BYTES);
+        memcpy(&hdr, buf, sizeof(hdr));
+        memcpy(&meta, buf + sizeof(GCL_ESC_HEADER), sizeof(meta));
+        if (st != 0 || hdr.status != 0u || meta.node_index != node) {
+            fprintf(stderr, "FAIL: live QUERY_NODE(%u) ntstatus=0x%08lX status=%u idx=%u\n",
+                    node, (unsigned long)st, hdr.status, meta.node_index);
+            return 31;
+        }
+        memcpy(name, meta.friendly_name, 32u);
+        name[32] = '\0';
+        printf("  LIVE_NODE[%u]: engine_type=%u ordinal=%u paging=%u preempt=%u name=%s\n",
+               meta.node_index, meta.engine_type, meta.engine_ordinal,
+               meta.is_paging_node, meta.preemptable, name);
+    }
+
+    /* 3. Live COMPUTE_SUBMIT x2 (verify monotonic fence increment) */
+    memset(buf, 0, sizeof(buf));
+    hdr.magic = GCL_ESCAPE_MAGIC;
+    hdr.opcode = GCL_ESC_COMPUTE_SUBMIT;
+    hdr.arg0 = 0u;
+    hdr.status = 0xFFFFFFFFu;
+    comp_req.node_index = 0u;
+    comp_req.flags = 0u;
+    comp_req.cmd_gpu_va = 0x0000000100000000ULL;
+    comp_req.cmd_bytes = 256ULL;
+    comp_req.fence_value = 1ULL;
+    memcpy(buf, &hdr, sizeof(hdr));
+    memcpy(buf + sizeof(GCL_ESC_HEADER), &comp_req, sizeof(comp_req));
+    st = SendDriverPrivateEscape(pEscape, hAdapter, buf, GCL_ESCAPE_COMPUTE_SUBMIT_BYTES);
+    memcpy(&hdr, buf, sizeof(hdr));
+    memcpy(&comp_rep1, buf + sizeof(GCL_ESC_HEADER), sizeof(comp_rep1));
+    if (st != 0 || hdr.status != 0u || comp_rep1.node_ordinal != 0u ||
+        comp_rep1.completed_fence == 0ULL) {
+        fprintf(stderr, "FAIL: live COMPUTE_SUBMIT #1 ntstatus=0x%08lX status=%u fence=%llu\n",
+                (unsigned long)st, hdr.status, (unsigned long long)comp_rep1.completed_fence);
+        return 32;
+    }
+
+    memset(buf, 0, sizeof(buf));
+    hdr.magic = GCL_ESCAPE_MAGIC;
+    hdr.opcode = GCL_ESC_COMPUTE_SUBMIT;
+    hdr.arg0 = 0u;
+    hdr.status = 0xFFFFFFFFu;
+    comp_req.node_index = 0u;
+    comp_req.flags = 0u;
+    comp_req.cmd_gpu_va = 0x0000000100001000ULL;
+    comp_req.cmd_bytes = 256ULL;
+    comp_req.fence_value = comp_rep1.completed_fence + 1ULL;
+    memcpy(buf, &hdr, sizeof(hdr));
+    memcpy(buf + sizeof(GCL_ESC_HEADER), &comp_req, sizeof(comp_req));
+    st = SendDriverPrivateEscape(pEscape, hAdapter, buf, GCL_ESCAPE_COMPUTE_SUBMIT_BYTES);
+    memcpy(&hdr, buf, sizeof(hdr));
+    memcpy(&comp_rep2, buf + sizeof(GCL_ESC_HEADER), sizeof(comp_rep2));
+    if (st != 0 || hdr.status != 0u || comp_rep2.node_ordinal != 0u ||
+        comp_rep2.completed_fence <= comp_rep1.completed_fence) {
+        fprintf(stderr,
+                "FAIL: live COMPUTE_SUBMIT #2 non-monotonic ntstatus=0x%08lX status=%u f1=%llu f2=%llu\n",
+                (unsigned long)st, hdr.status,
+                (unsigned long long)comp_rep1.completed_fence,
+                (unsigned long long)comp_rep2.completed_fence);
+        return 33;
+    }
+
+    /* 4. Live SYNC_FENCE */
+    memset(buf, 0, sizeof(buf));
+    hdr.magic = GCL_ESCAPE_MAGIC;
+    hdr.opcode = GCL_ESC_SYNC_FENCE;
+    hdr.arg0 = 0u;
+    hdr.status = 0xFFFFFFFFu;
+    sync_req.node_index = 0u;
+    sync_req.wait_flags = 0u;
+    sync_req.fence_value = comp_rep2.completed_fence;
+    sync_req.timeout_ns = 1000000000ULL;
+    memcpy(buf, &hdr, sizeof(hdr));
+    memcpy(buf + sizeof(GCL_ESC_HEADER), &sync_req, sizeof(sync_req));
+    st = SendDriverPrivateEscape(pEscape, hAdapter, buf, GCL_ESCAPE_SYNC_FENCE_BYTES);
+    memcpy(&hdr, buf, sizeof(hdr));
+    memcpy(&sync_rep, buf + sizeof(GCL_ESC_HEADER), sizeof(sync_rep));
+    if (st != 0 || hdr.status != 0u ||
+        sync_rep.completed_fence < comp_rep2.completed_fence ||
+        sync_rep.submitted_fence < sync_rep.completed_fence) {
+        fprintf(stderr,
+                "FAIL: live SYNC_FENCE ntstatus=0x%08lX status=%u submitted=%llu completed=%llu expected>=%llu\n",
+                (unsigned long)st, hdr.status,
+                (unsigned long long)sync_rep.submitted_fence,
+                (unsigned long long)sync_rep.completed_fence,
+                (unsigned long long)comp_rep2.completed_fence);
+        return 34;
+    }
+
+    /* 5. Live QUERY_VIDPN */
+    memset(buf, 0, sizeof(buf));
+    hdr.magic = GCL_ESCAPE_MAGIC;
+    hdr.opcode = GCL_ESC_QUERY_VIDPN;
+    hdr.arg0 = 0u;
+    hdr.status = 0xFFFFFFFFu;
+    memcpy(buf, &hdr, sizeof(hdr));
+    st = SendDriverPrivateEscape(pEscape, hAdapter, buf, GCL_ESCAPE_QUERY_VIDPN_BYTES);
+    memcpy(&hdr, buf, sizeof(hdr));
+    memcpy(&vidpn_rep, buf + sizeof(GCL_ESC_HEADER), sizeof(vidpn_rep));
+    if (st != 0 || hdr.status != 0u) {
+        fprintf(stderr, "FAIL: live QUERY_VIDPN ntstatus=0x%08lX status=%u\n",
+                (unsigned long)st, hdr.status);
+        return 35;
+    }
+
+    printf("LIVE_WDDM_ADAPTER[%lu]: vendor_id=0x%04X device_id=0x%04X boot0=0x%08X bar0_len=%llu bar1_len=%llu vram_bytes=%llu completed_fence=%llu\n",
+           adapter_idx,
+           (unsigned int)info.vendor_id,
+           (unsigned int)info.device_id,
+           info.boot0,
+           (unsigned long long)info.bar0_len,
+           (unsigned long long)info.bar1_len,
+           (unsigned long long)info.vram_bytes,
+           (unsigned long long)sync_rep.completed_fence);
+    printf("LIVE_WDDM_VIDPN: %ux%u@%uHz fmt=%u visible=%u vsync=%u flips=%llu\n",
+           vidpn_rep.width, vidpn_rep.height, vidpn_rep.refresh_hz,
+           vidpn_rep.pixel_format, vidpn_rep.visible, vidpn_rep.vsync_enabled,
+           (unsigned long long)vidpn_rep.flip_count);
+    printf("LIVE_WDDM_ESCAPE_PASS\n");
+    return 0;
+}
+
+static int EnumerateAndProbeWddmAdapters(int probe_escape)
 {
     HMODULE gdi32 = LoadLibraryA("gdi32.dll");
     PFN_D3DKMTEnumAdapters2 pEnum2;
     PFN_D3DKMTEnumAdapters pEnum1;
     PFN_D3DKMTCloseAdapter pClose;
+    PFN_D3DKMTEscape pEscape;
     ULONG i;
+    int gcl_found = 0;
+    int live_rc = 0;
 
     if (!gdi32) {
         fprintf(stderr, "FAIL: LoadLibraryA(gdi32.dll) err=%lu\n", GetLastError());
@@ -108,6 +414,13 @@ static int EnumerateWddmAdapters(void)
     pEnum2 = (PFN_D3DKMTEnumAdapters2)(FARPROC)GetProcAddress(gdi32, "D3DKMTEnumAdapters2");
     pEnum1 = (PFN_D3DKMTEnumAdapters)(FARPROC)GetProcAddress(gdi32, "D3DKMTEnumAdapters");
     pClose = (PFN_D3DKMTCloseAdapter)(FARPROC)GetProcAddress(gdi32, "D3DKMTCloseAdapter");
+    pEscape = (PFN_D3DKMTEscape)(FARPROC)GetProcAddress(gdi32, "D3DKMTEscape");
+
+    if (probe_escape && !pEscape) {
+        fprintf(stderr, "FAIL: D3DKMTEscape not found in gdi32.dll\n");
+        FreeLibrary(gdi32);
+        return 7;
+    }
 
     if (pEnum2) {
         D3DKMT_ENUMADAPTERS2 ea2;
@@ -143,6 +456,12 @@ static int EnumerateWddmAdapters(void)
                        (unsigned long)list[i].AdapterLuid.HighPart,
                        (unsigned long)list[i].AdapterLuid.LowPart,
                        list[i].NumOfSources);
+                if (probe_escape && live_rc == 0 && list[i].hAdapter != 0u) {
+                    if (ProbeAdapterIsGcl6(pEscape, list[i].hAdapter)) {
+                        gcl_found = 1;
+                        live_rc = RunLiveWddmEscapeTests(pEscape, list[i].hAdapter, i);
+                    }
+                }
                 if (pClose && list[i].hAdapter != 0u) {
                     D3DKMT_CLOSEADAPTER ca;
                     ca.hAdapter = list[i].hAdapter;
@@ -171,6 +490,12 @@ static int EnumerateWddmAdapters(void)
                    (unsigned long)ea1.Adapters[i].AdapterLuid.HighPart,
                    (unsigned long)ea1.Adapters[i].AdapterLuid.LowPart,
                    ea1.Adapters[i].NumOfSources);
+            if (probe_escape && live_rc == 0 && ea1.Adapters[i].hAdapter != 0u) {
+                if (ProbeAdapterIsGcl6(pEscape, ea1.Adapters[i].hAdapter)) {
+                    gcl_found = 1;
+                    live_rc = RunLiveWddmEscapeTests(pEscape, ea1.Adapters[i].hAdapter, i);
+                }
+            }
             if (pClose && ea1.Adapters[i].hAdapter != 0u) {
                 D3DKMT_CLOSEADAPTER ca;
                 ca.hAdapter = ea1.Adapters[i].hAdapter;
@@ -184,6 +509,13 @@ static int EnumerateWddmAdapters(void)
     }
 
     FreeLibrary(gdi32);
+
+    if (live_rc != 0) {
+        return live_rc;
+    }
+    if (probe_escape && !gcl_found) {
+        printf("LIVE_WDDM_ESCAPE_SKIPPED (no gcl_wddm adapter bound)\n");
+    }
     return 0;
 }
 
@@ -327,9 +659,19 @@ static int ValidateEscapePackets(void)
     return 0;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
-    int rc = EnumerateWddmAdapters();
+    int probe_escape = 0;
+    int i;
+    int rc;
+
+    for (i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--probe-escape") == 0) {
+            probe_escape = 1;
+        }
+    }
+
+    rc = EnumerateAndProbeWddmAdapters(probe_escape);
     if (rc != 0) {
         return rc;
     }

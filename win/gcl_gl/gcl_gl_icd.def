@@ -28,6 +28,7 @@ EXPORTS
     glGenBuffers
     glCreateBuffers
     glBindBuffer
+    glBindBufferBase
     glBufferData
     glBufferSubData
     glGetBufferSubData
@@ -40,6 +41,7 @@ EXPORTS
     glBindTexture
     glTexImage2D
     glTexSubImage2D
+    glGetTexImage
     glTexStorage2D
     glTexStorage2DMultisample
     glDeleteTextures

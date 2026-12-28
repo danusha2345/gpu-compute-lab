@@ -95,9 +95,10 @@ pub enum VkProcId {
     AllocateDescriptorSets = 74,
     UpdateDescriptorSets = 75,
     CmdBindDescriptorSets = 76,
+    CmdPushConstants = 77,
 }
 
-pub const VK_PROC_COUNT: usize = 77;
+pub const VK_PROC_COUNT: usize = 78;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ProcScope {
@@ -200,6 +201,7 @@ pub const ALL_PROCS: [ProcEntry; VK_PROC_COUNT] = [
     ProcEntry { name: b"vkAllocateDescriptorSets", id: VkProcId::AllocateDescriptorSets, scope: ProcScope::Device },
     ProcEntry { name: b"vkUpdateDescriptorSets", id: VkProcId::UpdateDescriptorSets, scope: ProcScope::Device },
     ProcEntry { name: b"vkCmdBindDescriptorSets", id: VkProcId::CmdBindDescriptorSets, scope: ProcScope::Device },
+    ProcEntry { name: b"vkCmdPushConstants", id: VkProcId::CmdPushConstants, scope: ProcScope::Device },
 ];
 
 pub fn lookup_instance_proc(has_instance: bool, name: &[u8]) -> Option<VkProcId> {

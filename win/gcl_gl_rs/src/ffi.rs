@@ -2,12 +2,13 @@
 
 use crate::dispatch::lookup_proc_id;
 use crate::extensions::WGL_EXTENSIONS_STR;
+use crate::glsl_to_ptx::{GclGlComputeMetadata, translate_glsl_compute_to_ptx};
 use crate::pixel_format::{
     choose_pixel_format_arb, describe_pixel_format, get_pixel_format_attrib_iv,
 };
 use crate::state::{GLOBAL_GL, GlState};
 use crate::types::{
-    GL_FALSE, GLboolean, GLenum, GLint, GLsizei, GLuint, PixelFormatDescriptor,
+    GL_FALSE, GLbitfield, GLboolean, GLenum, GLint, GLsizei, GLuint, PixelFormatDescriptor,
 };
 
 unsafe fn cstr_bytes<'a>(ptr: *const u8, max_len: usize) -> Option<&'a [u8]> {
@@ -281,6 +282,16 @@ pub extern "C" fn gcl_gl_bind_buffer(target: GLenum, buffer: GLuint) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_bind_buffer_base(target: GLenum, index: GLuint, buffer: GLuint) -> i32 {
+    GLOBAL_GL.with_lock(|st| if st.bind_buffer_base(target, index, buffer) { 1 } else { 0 })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_get_ssbo_binding(index: GLuint) -> GLuint {
+    GLOBAL_GL.with_lock(|st| st.bound_ssbo_at(index as usize))
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn gcl_gl_buffer_data(target: GLenum, size: isize, usage: GLenum) -> GLuint {
     GLOBAL_GL.with_lock(|st| st.buffer_data(target, size, usage).unwrap_or(0))
 }
@@ -395,6 +406,21 @@ pub extern "C" fn gcl_gl_tex_sub_image_2d(
             0
         }
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_get_bound_texture_2d() -> GLuint {
+    GLOBAL_GL.with_lock(|st| st.bound_texture_2d())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_get_tex_image(
+    target: GLenum,
+    level: GLint,
+    format: GLenum,
+    pixel_type: GLenum,
+) -> GLuint {
+    GLOBAL_GL.with_lock(|st| st.get_tex_image(target, level, format, pixel_type).unwrap_or(0))
 }
 
 #[unsafe(no_mangle)]
@@ -780,8 +806,45 @@ pub extern "C" fn gcl_gl_record_draw() {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn gcl_gl_dispatch_compute(gx: GLuint, gy: GLuint, gz: GLuint) {
-    GLOBAL_GL.with_lock(|st| st.record_compute_dispatch(gx, gy, gz));
+pub extern "C" fn gcl_gl_dispatch_compute(gx: GLuint, gy: GLuint, gz: GLuint) -> GLuint {
+    GLOBAL_GL.with_lock(|st| st.dispatch_compute(gx, gy, gz).unwrap_or(0))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_memory_barrier(barriers: GLbitfield) {
+    GLOBAL_GL.with_lock(|st| st.memory_barrier(barriers));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_gl_translate_compute_to_ptx(
+    glsl_ptr: *const u8,
+    glsl_len: usize,
+    ptx_out: *mut u8,
+    ptx_cap: usize,
+    out_len: *mut usize,
+    out_meta: *mut GclGlComputeMetadata,
+) -> i32 {
+    if glsl_ptr.is_null() || ptx_out.is_null() || glsl_len == 0 || ptx_cap < 64 {
+        return 0;
+    }
+    let glsl = unsafe { core::slice::from_raw_parts(glsl_ptr, glsl_len) };
+    let out_buf = unsafe { core::slice::from_raw_parts_mut(ptx_out, ptx_cap) };
+    match translate_glsl_compute_to_ptx(glsl, out_buf) {
+        Ok((written, meta)) => {
+            if !out_len.is_null() {
+                unsafe {
+                    *out_len = written;
+                }
+            }
+            if !out_meta.is_null() {
+                unsafe {
+                    *out_meta = meta;
+                }
+            }
+            1
+        }
+        Err(_) => 0,
+    }
 }
 
 // Keep unused import lint clean in no_std builds

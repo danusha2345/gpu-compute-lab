@@ -45,6 +45,7 @@ pub const MAX_DESC_POOLS: usize = 32;
 pub const MAX_DESC_SETS: usize = 64;
 pub const MAX_BINDINGS_PER_SET: usize = 16;
 pub const MAX_BOUND_DESC_SETS: usize = 4;
+pub const MAX_PUSH_CONSTANTS_SIZE: usize = 128;
 
 pub(crate) const ND_KIND_MEMORY: u64 = 1;
 const ND_KIND_BUFFER: u64 = 2;
@@ -356,6 +357,12 @@ pub enum RecordedCmd {
         set_count: u32,
         sets: [u64; MAX_BOUND_DESC_SETS],
     },
+    PushConstants {
+        layout: u64,
+        stage_flags: u32,
+        offset: u32,
+        size: u32,
+    },
     Dispatch {
         group_x: u32,
         group_y: u32,
@@ -380,6 +387,8 @@ pub struct CommandBufferSlot {
     pub state: CmdBufState,
     pub bound_compute_pipeline: u64,
     pub bound_descriptor_sets: [u64; MAX_BOUND_DESC_SETS],
+    pub push_constants: [u8; MAX_PUSH_CONSTANTS_SIZE],
+    pub push_constants_size: u32,
     pub cmds: [RecordedCmd; MAX_CMDS_PER_BUF],
     pub cmd_count: usize,
 }
@@ -395,6 +404,8 @@ impl CommandBufferSlot {
             state: CmdBufState::Initial,
             bound_compute_pipeline: 0,
             bound_descriptor_sets: [0u64; MAX_BOUND_DESC_SETS],
+            push_constants: [0u8; MAX_PUSH_CONSTANTS_SIZE],
+            push_constants_size: 0,
             cmds: [RecordedCmd::None; MAX_CMDS_PER_BUF],
             cmd_count: 0,
         }
@@ -1800,6 +1811,7 @@ impl VkState {
                 cb.state = CmdBufState::Initial;
                 cb.bound_compute_pipeline = 0;
                 cb.bound_descriptor_sets = [0u64; MAX_BOUND_DESC_SETS];
+                cb.push_constants_size = 0;
                 cb.cmd_count = 0;
                 let ptr = (&mut cb.header as *mut VkDispatchHeader) as *mut c_void;
                 unsafe {
@@ -1843,6 +1855,7 @@ impl VkState {
         cb.state = CmdBufState::Recording;
         cb.bound_compute_pipeline = 0;
         cb.bound_descriptor_sets = [0u64; MAX_BOUND_DESC_SETS];
+        cb.push_constants_size = 0;
         cb.cmd_count = 0;
         VK_SUCCESS
     }
@@ -2209,6 +2222,50 @@ impl VkState {
         VK_SUCCESS
     }
 
+    pub fn cmd_push_constants(
+        &mut self,
+        cmd: *mut c_void,
+        layout: u64,
+        stage_flags: u32,
+        offset: u32,
+        size: u32,
+        values: *const u8,
+    ) -> VkResult {
+        let Some(slot) = self.validate_cmd_buffer(cmd) else {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        };
+        if size == 0 {
+            return VK_SUCCESS;
+        }
+        if values.is_null() {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let off = offset as usize;
+        let sz = size as usize;
+        if off.saturating_add(sz) > MAX_PUSH_CONSTANTS_SIZE {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        let cb = &mut self.cmd_buffers[slot];
+        if cb.state != CmdBufState::Recording || cb.cmd_count >= MAX_CMDS_PER_BUF {
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(values, cb.push_constants.as_mut_ptr().add(off), sz);
+        }
+        let end = offset.saturating_add(size);
+        if end > cb.push_constants_size {
+            cb.push_constants_size = end;
+        }
+        cb.cmds[cb.cmd_count] = RecordedCmd::PushConstants {
+            layout,
+            stage_flags,
+            offset,
+            size,
+        };
+        cb.cmd_count += 1;
+        VK_SUCCESS
+    }
+
     pub fn cmd_dispatch(
         &mut self,
         cmd: *mut c_void,
@@ -2565,6 +2622,7 @@ impl VkState {
                         }
                         RecordedCmd::BindPipeline { .. }
                         | RecordedCmd::BindDescriptorSets { .. }
+                        | RecordedCmd::PushConstants { .. }
                         | RecordedCmd::None => {}
                     }
                 }

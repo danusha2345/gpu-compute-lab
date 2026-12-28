@@ -48,6 +48,12 @@ pub const GL_READ_FRAMEBUFFER_BINDING: GLenum = 0x8CAA;
 pub const GL_RENDERBUFFER_BINDING: GLenum = 0x8CA7;
 pub const GL_TEXTURE_BINDING_2D: GLenum = 0x8069;
 pub const GL_VIEWPORT: GLenum = 0x0BA2;
+pub const GL_SHADER_STORAGE_BUFFER_BINDING: GLenum = 0x90D3;
+pub const GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS: GLenum = 0x90DD;
+
+// Memory barrier bits
+pub const GL_SHADER_STORAGE_BARRIER_BIT: GLbitfield = 0x0000_2000;
+pub const GL_ALL_BARRIER_BITS: GLbitfield = 0xFFFF_FFFF;
 
 // Profile bits
 pub const GL_CONTEXT_CORE_PROFILE_BIT: u32 = 0x0000_0001;
@@ -145,6 +151,8 @@ pub const GCL_GL_MINOR_VERSION: i32 = 5;
 pub const GCL_GL_MAX_TEXTURE_SIZE: i32 = 32768;
 pub const GCL_GL_MAX_COLOR_ATTACHMENTS: i32 = 8;
 pub const GCL_GL_MAX_SAMPLES: i32 = 8;
+pub const GCL_GL_MAX_SSBO_BINDINGS: i32 = 16;
+pub const GCL_GL_MAX_COMPUTE_WORK_GROUP_COUNT: u32 = 65535;
 
 // Windows OpenGL ICD / PFD constants
 pub const ICD_VERSION_1: u32 = 1;

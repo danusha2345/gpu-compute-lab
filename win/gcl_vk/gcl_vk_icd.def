@@ -80,5 +80,6 @@ EXPORTS
     vkAllocateDescriptorSets
     vkUpdateDescriptorSets
     vkCmdBindDescriptorSets
+    vkCmdPushConstants
     gclVkInspectShaderModule
     gclVkGetCudaBackingStats

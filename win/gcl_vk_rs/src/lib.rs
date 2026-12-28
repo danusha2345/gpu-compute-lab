@@ -1840,4 +1840,354 @@ mod tests {
             Some(VkProcId::CmdBindDescriptorSets)
         );
     }
+
+    #[test]
+    fn test_34_spirv_to_ptx_2d_global_invocation_push_constants_and_fclamp() {
+        use crate::spirv_to_ptx::translate_spirv_to_ptx;
+
+        // out[y * width + x] = clamp(in[y * width + x] * gain + bias, 0.0, 1.0)
+        // PushConstants { u32 width; f32 gain; f32 bias; }
+        let mut w = Vec::new();
+        w.extend_from_slice(&[SPIRV_MAGIC, 0x0001_0300, 0x000D_0001, 64, 0]);
+        w.extend_from_slice(&[(2 << 16) | 17, 1]); // OpCapability Shader
+        // %40 = OpExtInstImport "GLSL.std.450"
+        w.extend_from_slice(&[
+            (6 << 16) | 11,
+            40,
+            u32::from_le_bytes(*b"GLSL"),
+            u32::from_le_bytes(*b".std"),
+            u32::from_le_bytes(*b".450"),
+            0,
+        ]);
+        w.extend_from_slice(&[(3 << 16) | 14, 0, 1]); // OpMemoryModel Logical GLSL450
+        w.extend_from_slice(&[
+            (7 << 16) | 15,
+            5,
+            1,
+            u32::from_le_bytes(*b"img_"),
+            u32::from_le_bytes(*b"filt"),
+            u32::from_le_bytes(*b"er\0\0"),
+            14,
+        ]);
+        w.extend_from_slice(&[(6 << 16) | 16, 1, 17, 16, 16, 1]); // LocalSize(16, 16, 1)
+        // Decorations
+        w.extend_from_slice(&[(4 << 16) | 71, 5, 6, 4]); // %5 ArrayStride 4
+        w.extend_from_slice(&[(3 << 16) | 71, 6, 2]); // %6 Block
+        w.extend_from_slice(&[(5 << 16) | 72, 6, 0, 35, 0]);
+        w.extend_from_slice(&[(4 << 16) | 71, 8, 34, 0]); // %8 set=0
+        w.extend_from_slice(&[(4 << 16) | 71, 8, 33, 0]); // %8 binding=0 (in)
+        w.extend_from_slice(&[(4 << 16) | 71, 9, 34, 0]); // %9 set=0
+        w.extend_from_slice(&[(4 << 16) | 71, 9, 33, 1]); // %9 binding=1 (out)
+        w.extend_from_slice(&[(4 << 16) | 71, 14, 11, 28]); // %14 GlobalInvocationId
+        w.extend_from_slice(&[(3 << 16) | 71, 20, 2]); // %20 PushConstant struct Block
+        w.extend_from_slice(&[(5 << 16) | 72, 20, 0, 35, 0]); // width @ 0
+        w.extend_from_slice(&[(5 << 16) | 72, 20, 1, 35, 4]); // gain  @ 4
+        w.extend_from_slice(&[(5 << 16) | 72, 20, 2, 35, 8]); // bias  @ 8
+        // Types
+        w.extend_from_slice(&[(2 << 16) | 19, 2]); // %2 void
+        w.extend_from_slice(&[(3 << 16) | 33, 3, 2]); // %3 fn()
+        w.extend_from_slice(&[(3 << 16) | 22, 4, 32]); // %4 f32
+        w.extend_from_slice(&[(3 << 16) | 29, 5, 4]); // %5 []f32
+        w.extend_from_slice(&[(3 << 16) | 30, 6, 5]); // %6 struct { []f32 }
+        w.extend_from_slice(&[(4 << 16) | 32, 7, 12, 6]); // %7 ptr StorageBuffer %6
+        w.extend_from_slice(&[(4 << 16) | 59, 7, 8, 12]); // %8 in_buf
+        w.extend_from_slice(&[(4 << 16) | 59, 7, 9, 12]); // %9 out_buf
+        w.extend_from_slice(&[(4 << 16) | 21, 11, 32, 0]); // %11 u32
+        w.extend_from_slice(&[(4 << 16) | 23, 12, 11, 3]); // %12 uvec3
+        w.extend_from_slice(&[(4 << 16) | 32, 13, 1, 12]); // %13 ptr Input uvec3
+        w.extend_from_slice(&[(4 << 16) | 59, 13, 14, 1]); // %14 GID
+        w.extend_from_slice(&[(4 << 16) | 43, 11, 15, 0]); // %15 = 0u
+        w.extend_from_slice(&[(4 << 16) | 43, 11, 16, 1]); // %16 = 1u
+        w.extend_from_slice(&[(4 << 16) | 43, 11, 17, 2]); // %17 = 2u
+        w.extend_from_slice(&[(4 << 16) | 32, 18, 1, 11]); // %18 ptr Input u32
+        w.extend_from_slice(&[(4 << 16) | 32, 19, 12, 4]); // %19 ptr StorageBuffer f32
+        // PushConstant types & var
+        w.extend_from_slice(&[(5 << 16) | 30, 20, 11, 4, 4]); // %20 = struct { u32, f32, f32 }
+        w.extend_from_slice(&[(4 << 16) | 32, 21, 9, 20]); // %21 = ptr PushConstant %20
+        w.extend_from_slice(&[(4 << 16) | 59, 21, 22, 9]); // %22 = OpVariable PushConstant
+        w.extend_from_slice(&[(4 << 16) | 32, 23, 9, 11]); // %23 = ptr PushConstant u32
+        w.extend_from_slice(&[(4 << 16) | 32, 24, 9, 4]); // %24 = ptr PushConstant f32
+        w.extend_from_slice(&[(4 << 16) | 43, 4, 25, 0.0f32.to_bits()]); // %25 = 0.0f
+        w.extend_from_slice(&[(4 << 16) | 43, 4, 26, 1.0f32.to_bits()]); // %26 = 1.0f
+        // Entry function %1
+        w.extend_from_slice(&[(5 << 16) | 54, 2, 1, 0, 3]);
+        w.extend_from_slice(&[(2 << 16) | 248, 30]);
+        w.extend_from_slice(&[(5 << 16) | 65, 18, 31, 14, 15]); // &gid.x
+        w.extend_from_slice(&[(4 << 16) | 61, 11, 32, 31]); // %32 = gid.x
+        w.extend_from_slice(&[(5 << 16) | 65, 18, 33, 14, 16]); // &gid.y
+        w.extend_from_slice(&[(4 << 16) | 61, 11, 34, 33]); // %34 = gid.y
+        w.extend_from_slice(&[(5 << 16) | 65, 23, 35, 22, 15]); // &pc.width
+        w.extend_from_slice(&[(4 << 16) | 61, 11, 36, 35]); // %36 = width
+        w.extend_from_slice(&[(5 << 16) | 132, 11, 37, 34, 36]); // %37 = y * width
+        w.extend_from_slice(&[(5 << 16) | 128, 11, 38, 37, 32]); // %38 = y * width + x
+        w.extend_from_slice(&[(6 << 16) | 65, 19, 39, 8, 15, 38]); // &in[idx]
+        w.extend_from_slice(&[(4 << 16) | 61, 4, 41, 39]); // %41 = in[idx]
+        w.extend_from_slice(&[(5 << 16) | 65, 24, 42, 22, 16]); // &pc.gain
+        w.extend_from_slice(&[(4 << 16) | 61, 4, 43, 42]); // %43 = gain
+        w.extend_from_slice(&[(5 << 16) | 65, 24, 44, 22, 17]); // &pc.bias
+        w.extend_from_slice(&[(4 << 16) | 61, 4, 45, 44]); // %45 = bias
+        w.extend_from_slice(&[(5 << 16) | 133, 4, 46, 41, 43]); // %46 = in * gain
+        w.extend_from_slice(&[(5 << 16) | 129, 4, 47, 46, 45]); // %47 = in * gain + bias
+        w.extend_from_slice(&[(8 << 16) | 12, 4, 48, 40, 43, 47, 25, 26]); // FClamp(%47, 0.0, 1.0)
+        w.extend_from_slice(&[(6 << 16) | 65, 19, 49, 9, 15, 38]); // &out[idx]
+        w.extend_from_slice(&[(3 << 16) | 62, 49, 48]); // out[idx] = %48
+        w.extend_from_slice(&[(1 << 16) | 253]);
+        w.extend_from_slice(&[(1 << 16) | 56]);
+
+        let mut ptx_buf = [0u8; 8192];
+        let (len, meta) = translate_spirv_to_ptx(&w, &mut ptx_buf).expect("translate 2D image filter");
+        assert_eq!(meta.local_size, [16, 16, 1]);
+        assert_eq!(meta.binding_count, 2);
+        assert_eq!(meta.has_push_constants, 1);
+        assert_eq!(meta.push_constant_size, 12);
+        assert_eq!(&meta.entry_name[..11], b"img_filter\0");
+
+        let ptx = core::str::from_utf8(&ptx_buf[..len]).unwrap();
+        assert!(ptx.contains(".param .u64 p_pc"));
+        assert!(ptx.contains("mad.lo.u32 %r8, %r5, %r6, %r7;"));
+        assert!(ptx.contains("mad.lo.u32 %r12, %r9, %r10, %r11;"));
+        assert!(ptx.contains("ld.param.u64 %rd2, [p_pc];"));
+        assert!(ptx.contains("ld.global.u32 %r13, [%rd2];"));
+        assert!(ptx.contains("ld.global.f32 %f1, [%rd2+4];"));
+        assert!(ptx.contains("ld.global.f32 %f2, [%rd2+8];"));
+        assert!(ptx.contains("mul.rn.f32"));
+        assert!(ptx.contains("add.f32"));
+        assert!(ptx.contains("max.f32"));
+        assert!(ptx.contains("min.f32"));
+    }
+
+    #[test]
+    fn test_35_spirv_to_ptx_glsl_std450_math_ops() {
+        use crate::spirv_to_ptx::translate_spirv_to_ptx;
+
+        // Exercises GLSL.std.450 FAbs(4), Sqrt(31), FMin(37), FMax(40), Fma(50), plus NumWorkgroups
+        let mut w = Vec::new();
+        w.extend_from_slice(&[SPIRV_MAGIC, 0x0001_0300, 0, 64, 0]);
+        w.extend_from_slice(&[(2 << 16) | 17, 1]);
+        w.extend_from_slice(&[
+            (6 << 16) | 11,
+            40,
+            u32::from_le_bytes(*b"GLSL"),
+            u32::from_le_bytes(*b".std"),
+            u32::from_le_bytes(*b".450"),
+            0,
+        ]);
+        w.extend_from_slice(&[(3 << 16) | 14, 0, 1]);
+        w.extend_from_slice(&[
+            (7 << 16) | 15,
+            5,
+            1,
+            u32::from_le_bytes(*b"math"),
+            u32::from_le_bytes(*b"_ops"),
+            0,
+            14,
+        ]);
+        w.extend_from_slice(&[(6 << 16) | 16, 1, 17, 8, 8, 1]);
+        w.extend_from_slice(&[(4 << 16) | 71, 8, 34, 0]);
+        w.extend_from_slice(&[(4 << 16) | 71, 8, 33, 0]);
+        w.extend_from_slice(&[(4 << 16) | 71, 9, 34, 0]);
+        w.extend_from_slice(&[(4 << 16) | 71, 9, 33, 1]);
+        w.extend_from_slice(&[(4 << 16) | 71, 14, 11, 28]); // GlobalInvocationId
+        w.extend_from_slice(&[(4 << 16) | 71, 20, 11, 24]); // NumWorkgroups
+        w.extend_from_slice(&[(2 << 16) | 19, 2]);
+        w.extend_from_slice(&[(3 << 16) | 33, 3, 2]);
+        w.extend_from_slice(&[(3 << 16) | 22, 4, 32]); // f32
+        w.extend_from_slice(&[(3 << 16) | 29, 5, 4]);
+        w.extend_from_slice(&[(3 << 16) | 30, 6, 5]);
+        w.extend_from_slice(&[(4 << 16) | 32, 7, 12, 6]);
+        w.extend_from_slice(&[(4 << 16) | 59, 7, 8, 12]);
+        w.extend_from_slice(&[(4 << 16) | 59, 7, 9, 12]);
+        w.extend_from_slice(&[(4 << 16) | 21, 11, 32, 0]); // u32
+        w.extend_from_slice(&[(4 << 16) | 23, 12, 11, 3]); // uvec3
+        w.extend_from_slice(&[(4 << 16) | 32, 13, 1, 12]);
+        w.extend_from_slice(&[(4 << 16) | 59, 13, 14, 1]); // GID
+        w.extend_from_slice(&[(4 << 16) | 59, 13, 20, 1]); // NumWorkgroups
+        w.extend_from_slice(&[(4 << 16) | 43, 11, 15, 0]);
+        w.extend_from_slice(&[(4 << 16) | 43, 4, 16, 2.0f32.to_bits()]);
+        w.extend_from_slice(&[(4 << 16) | 43, 4, 17, 0.5f32.to_bits()]);
+        w.extend_from_slice(&[(4 << 16) | 32, 19, 12, 4]);
+        w.extend_from_slice(&[(5 << 16) | 54, 2, 1, 0, 3]);
+        w.extend_from_slice(&[(2 << 16) | 248, 30]);
+        w.extend_from_slice(&[(4 << 16) | 61, 12, 31, 14]); // load GID
+        w.extend_from_slice(&[(5 << 16) | 81, 11, 32, 31, 0]); // gid.x
+        w.extend_from_slice(&[(4 << 16) | 61, 12, 33, 20]); // load NumWorkgroups
+        w.extend_from_slice(&[(5 << 16) | 81, 11, 34, 33, 0]); // num_wg.x
+        w.extend_from_slice(&[(5 << 16) | 128, 11, 35, 32, 34]); // gid.x + num_wg.x
+        w.extend_from_slice(&[(6 << 16) | 65, 19, 36, 8, 15, 35]);
+        w.extend_from_slice(&[(4 << 16) | 61, 4, 37, 36]); // x = in[idx]
+        w.extend_from_slice(&[(6 << 16) | 12, 4, 38, 40, 4, 37]); // FAbs(x)
+        w.extend_from_slice(&[(6 << 16) | 12, 4, 39, 40, 31, 38]); // Sqrt(|x|)
+        w.extend_from_slice(&[(7 << 16) | 12, 4, 41, 40, 37, 39, 16]); // FMin(sqrt, 2.0)
+        w.extend_from_slice(&[(7 << 16) | 12, 4, 42, 40, 40, 41, 17]); // FMax(..., 0.5)
+        w.extend_from_slice(&[(8 << 16) | 12, 4, 43, 40, 50, 42, 16, 17]); // Fma(..., 2.0, 0.5)
+        w.extend_from_slice(&[(6 << 16) | 65, 19, 44, 9, 15, 32]);
+        w.extend_from_slice(&[(3 << 16) | 62, 44, 43]);
+        w.extend_from_slice(&[(1 << 16) | 253]);
+        w.extend_from_slice(&[(1 << 16) | 56]);
+
+        let mut ptx_buf = [0u8; 8192];
+        let (len, _) = translate_spirv_to_ptx(&w, &mut ptx_buf).expect("translate GLSL.std.450");
+        let ptx = core::str::from_utf8(&ptx_buf[..len]).unwrap();
+        assert!(ptx.contains("%nctaid.x"));
+        assert!(ptx.contains("abs.f32"));
+        assert!(ptx.contains("sqrt.rn.f32"));
+        assert!(ptx.contains("min.f32"));
+        assert!(ptx.contains("max.f32"));
+        assert!(ptx.contains("fma.rn.f32"));
+    }
+
+    #[test]
+    fn test_36_spirv_to_ptx_alu_div_neg_cmp_select_and_converts() {
+        use crate::spirv_to_ptx::translate_spirv_to_ptx;
+
+        // Exercises OpFDiv(136), OpFNegate(127), OpFOrdLessThan(184), OpFOrdGreaterThan(186),
+        // OpSelect(169), OpConvertUToF(112), OpConvertFToU(109)
+        let mut w = Vec::new();
+        w.extend_from_slice(&[SPIRV_MAGIC, 0x0001_0300, 0, 64, 0]);
+        w.extend_from_slice(&[(2 << 16) | 17, 1]);
+        w.extend_from_slice(&[(3 << 16) | 14, 0, 1]);
+        w.extend_from_slice(&[
+            (6 << 16) | 15,
+            5,
+            1,
+            u32::from_le_bytes(*b"alu_"),
+            u32::from_le_bytes(*b"op\0\0"),
+            14,
+        ]);
+        w.extend_from_slice(&[(6 << 16) | 16, 1, 17, 32, 1, 1]);
+        w.extend_from_slice(&[(4 << 16) | 71, 8, 34, 0]);
+        w.extend_from_slice(&[(4 << 16) | 71, 8, 33, 0]);
+        w.extend_from_slice(&[(4 << 16) | 71, 9, 34, 0]);
+        w.extend_from_slice(&[(4 << 16) | 71, 9, 33, 1]);
+        w.extend_from_slice(&[(4 << 16) | 71, 14, 11, 28]);
+        w.extend_from_slice(&[(2 << 16) | 19, 2]);
+        w.extend_from_slice(&[(3 << 16) | 33, 3, 2]);
+        w.extend_from_slice(&[(3 << 16) | 22, 4, 32]); // f32
+        w.extend_from_slice(&[(3 << 16) | 29, 5, 4]);
+        w.extend_from_slice(&[(3 << 16) | 30, 6, 5]);
+        w.extend_from_slice(&[(4 << 16) | 32, 7, 12, 6]);
+        w.extend_from_slice(&[(4 << 16) | 59, 7, 8, 12]);
+        w.extend_from_slice(&[(4 << 16) | 21, 11, 32, 0]); // u32
+        w.extend_from_slice(&[(3 << 16) | 29, 20, 11]); // []u32
+        w.extend_from_slice(&[(3 << 16) | 30, 21, 20]); // struct { []u32 }
+        w.extend_from_slice(&[(4 << 16) | 32, 22, 12, 21]);
+        w.extend_from_slice(&[(4 << 16) | 59, 22, 9, 12]); // out u32 buf
+        w.extend_from_slice(&[(2 << 16) | 20, 23]); // bool
+        w.extend_from_slice(&[(4 << 16) | 23, 12, 11, 3]);
+        w.extend_from_slice(&[(4 << 16) | 32, 13, 1, 12]);
+        w.extend_from_slice(&[(4 << 16) | 59, 13, 14, 1]);
+        w.extend_from_slice(&[(4 << 16) | 43, 11, 15, 0]);
+        w.extend_from_slice(&[(4 << 16) | 43, 4, 16, 4.0f32.to_bits()]);
+        w.extend_from_slice(&[(4 << 16) | 43, 4, 17, 0.0f32.to_bits()]);
+        w.extend_from_slice(&[(4 << 16) | 32, 18, 1, 11]);
+        w.extend_from_slice(&[(4 << 16) | 32, 19, 12, 4]);
+        w.extend_from_slice(&[(4 << 16) | 32, 24, 12, 11]);
+        w.extend_from_slice(&[(5 << 16) | 54, 2, 1, 0, 3]);
+        w.extend_from_slice(&[(2 << 16) | 248, 30]);
+        w.extend_from_slice(&[(5 << 16) | 65, 18, 31, 14, 15]);
+        w.extend_from_slice(&[(4 << 16) | 61, 11, 32, 31]); // gid.x
+        w.extend_from_slice(&[(4 << 16) | 112, 4, 33, 32]); // OpConvertUToF(gid.x)
+        w.extend_from_slice(&[(5 << 16) | 136, 4, 34, 33, 16]); // OpFDiv(f, 4.0)
+        w.extend_from_slice(&[(4 << 16) | 127, 4, 35, 34]); // OpFNegate
+        w.extend_from_slice(&[(5 << 16) | 184, 23, 36, 35, 17]); // OpFOrdLessThan
+        w.extend_from_slice(&[(5 << 16) | 186, 23, 37, 34, 17]); // OpFOrdGreaterThan
+        w.extend_from_slice(&[(6 << 16) | 169, 4, 38, 36, 34, 35]); // OpSelect f32
+        w.extend_from_slice(&[(6 << 16) | 169, 4, 39, 37, 38, 17]); // OpSelect f32
+        w.extend_from_slice(&[(4 << 16) | 109, 11, 40, 39]); // OpConvertFToU
+        w.extend_from_slice(&[(6 << 16) | 65, 24, 41, 9, 15, 32]);
+        w.extend_from_slice(&[(3 << 16) | 62, 41, 40]);
+        w.extend_from_slice(&[(1 << 16) | 253]);
+        w.extend_from_slice(&[(1 << 16) | 56]);
+
+        let mut ptx_buf = [0u8; 8192];
+        let (len, _) = translate_spirv_to_ptx(&w, &mut ptx_buf).expect("translate ALU ops");
+        let ptx = core::str::from_utf8(&ptx_buf[..len]).unwrap();
+        assert!(ptx.contains("cvt.rn.f32.u32"));
+        assert!(ptx.contains("div.rn.f32"));
+        assert!(ptx.contains("neg.f32"));
+        assert!(ptx.contains("setp.lt.f32"));
+        assert!(ptx.contains("setp.gt.f32"));
+        assert!(ptx.contains("selp.f32"));
+        assert!(ptx.contains("cvt.rzi.u32.f32"));
+    }
+
+    #[test]
+    fn test_37_cmd_push_constants_state_and_dispatch() {
+        use crate::state::MAX_PUSH_CONSTANTS_SIZE;
+
+        assert_eq!(ALL_PROCS.len(), VK_PROC_COUNT);
+        assert_eq!(
+            lookup_device_proc(b"vkCmdPushConstants"),
+            Some(VkProcId::CmdPushConstants)
+        );
+        assert_eq!(
+            lookup_instance_proc(true, b"vkCmdPushConstants"),
+            Some(VkProcId::CmdPushConstants)
+        );
+        assert_eq!(lookup_instance_proc(false, b"vkCmdPushConstants"), None);
+
+        let mut st = Box::new(VkState::new());
+        let mut inst: *mut c_void = ptr::null_mut();
+        assert_eq!(st.create_instance(&mut inst), VK_SUCCESS);
+        let mut count = 1u32;
+        let mut phys: *mut c_void = ptr::null_mut();
+        let _ = st.enumerate_physical_devices(inst, &mut count, &mut phys);
+        let mut dev: *mut c_void = ptr::null_mut();
+        assert_eq!(st.create_device(phys, &mut dev), VK_SUCCESS);
+        let mut layout = 0u64;
+        assert_eq!(st.create_pipeline_layout(dev, &mut layout), VK_SUCCESS);
+        let mut pool = 0u64;
+        assert_eq!(st.create_command_pool(dev, 0, &mut pool), VK_SUCCESS);
+        let mut cmd: *mut c_void = ptr::null_mut();
+        assert_eq!(st.allocate_command_buffers(dev, pool, 1, &mut cmd), VK_SUCCESS);
+        assert_eq!(st.begin_command_buffer(cmd), VK_SUCCESS);
+
+        #[repr(C)]
+        struct Pc {
+            width: u32,
+            gain: f32,
+            bias: f32,
+        }
+        let pc = Pc {
+            width: 32,
+            gain: 1.5,
+            bias: 0.1,
+        };
+        assert_eq!(
+            st.cmd_push_constants(
+                cmd,
+                layout,
+                0x20,
+                0,
+                core::mem::size_of::<Pc>() as u32,
+                (&pc as *const Pc) as *const u8,
+            ),
+            VK_SUCCESS
+        );
+        // Out-of-bounds push constant range rejected
+        assert_ne!(
+            st.cmd_push_constants(
+                cmd,
+                layout,
+                0x20,
+                MAX_PUSH_CONSTANTS_SIZE as u32,
+                4,
+                (&pc as *const Pc) as *const u8,
+            ),
+            VK_SUCCESS
+        );
+        // Null pointer rejected when size > 0
+        assert_ne!(st.cmd_push_constants(cmd, layout, 0x20, 0, 4, ptr::null()), VK_SUCCESS);
+        assert_eq!(st.end_command_buffer(cmd), VK_SUCCESS);
+        assert_eq!(st.cmd_buffers[0].push_constants_size, 12);
+        assert_eq!(
+            u32::from_le_bytes([
+                st.cmd_buffers[0].push_constants[0],
+                st.cmd_buffers[0].push_constants[1],
+                st.cmd_buffers[0].push_constants[2],
+                st.cmd_buffers[0].push_constants[3],
+            ]),
+            32
+        );
+    }
 }

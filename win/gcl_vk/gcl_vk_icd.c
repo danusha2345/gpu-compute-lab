@@ -73,7 +73,7 @@ typedef void (VKAPI_PTR *PFN_vkVoidFunction)(void);
 #define VK_MAX_DESCRIPTION_SIZE          256
 #define VK_MAX_MEMORY_TYPES              32
 #define VK_MAX_MEMORY_HEAPS              16
-#define VK_PROC_COUNT                    77
+#define VK_PROC_COUNT                    78
 
 typedef struct VkAllocationCallbacks VkAllocationCallbacks;
 
@@ -582,6 +582,8 @@ typedef struct GclPtxMeta {
     uint32_t      binding_count;
     GclPtxBinding bindings[16];
     char          entry_name[64];
+    uint32_t      has_push_constants;
+    uint32_t      push_constant_size;
 } GclPtxMeta;
 
 typedef struct GclSpirvInspection {
@@ -723,6 +725,8 @@ extern VkResult gcl_vk_get_descriptor_set_buffer(const void* device, uint64_t se
                                                  uint64_t* out_buffer, uint64_t* out_offset, uint64_t* out_range);
 extern VkResult gcl_vk_cmd_bind_descriptor_sets(void* cmd, uint32_t bind_point, uint64_t layout,
                                                 uint32_t first_set, uint32_t set_count, const uint64_t* sets);
+extern VkResult gcl_vk_cmd_push_constants(void* cmd, uint64_t layout, uint32_t stage_flags,
+                                          uint32_t offset, uint32_t size, const uint8_t* values);
 
 /* Optional dynamic nvcuda.dll probe & live VRAM backing for GCL6 GPUs */
 typedef uint64_t CUdeviceptr;
@@ -768,6 +772,8 @@ typedef int (*pfn_cuLaunchKernel)(CUfunction, unsigned int, unsigned int, unsign
 #define GCL_CUDA_CMD_BIND_PIPELINE  2
 #define GCL_CUDA_CMD_BIND_DESC_SETS 3
 #define GCL_CUDA_CMD_DISPATCH       4
+#define GCL_CUDA_CMD_PUSH_CONSTANTS 5
+#define GCL_CUDA_MAX_PUSH_CONSTANTS 128
 
 typedef struct GclCudaMemEntry {
     int            active;
@@ -830,6 +836,11 @@ typedef struct GclCudaCmdRec {
             uint32_t gy;
             uint32_t gz;
         } dispatch;
+        struct {
+            uint32_t offset;
+            uint32_t size;
+            uint8_t  data[GCL_CUDA_MAX_PUSH_CONSTANTS];
+        } push_const;
     } u;
 } GclCudaCmdRec;
 
@@ -863,6 +874,7 @@ typedef struct GclCudaState {
     uint32_t                     dtoh_count;
     uint32_t                     sync_count;
     uint32_t                     dispatch_count;
+    CUdeviceptr                  pc_dptr;
 } GclCudaState;
 
 static GclCudaState       g_cuda;
@@ -1638,6 +1650,25 @@ VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(
                                     firstSet, descriptorSetCount, pDescriptorSets);
 }
 
+VKAPI_ATTR void VKAPI_CALL vkCmdPushConstants(
+    VkCommandBuffer commandBuffer, VkPipelineLayout layout, VkFlags stageFlags,
+    uint32_t offset, uint32_t size, const void* pValues) {
+    if (pValues && size > 0 && offset <= GCL_CUDA_MAX_PUSH_CONSTANTS &&
+        size <= GCL_CUDA_MAX_PUSH_CONSTANTS - offset) {
+        AcquireSRWLockExclusive(&g_cuda_lock);
+        GclCudaCbEntry* cb = cuda_find_cb_locked(commandBuffer);
+        if (cb && cb->count < GCL_CUDA_MAX_CMDS) {
+            GclCudaCmdRec* rec = &cb->cmds[cb->count++];
+            rec->kind = GCL_CUDA_CMD_PUSH_CONSTANTS;
+            rec->u.push_const.offset = offset;
+            rec->u.push_const.size = size;
+            memcpy(rec->u.push_const.data, pValues, size);
+        }
+        ReleaseSRWLockExclusive(&g_cuda_lock);
+    }
+    gcl_vk_cmd_push_constants((void*)commandBuffer, layout, stageFlags, offset, size, (const uint8_t*)pValues);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateCommandPool(
     VkDevice device, const VkCommandPoolCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator, VkCommandPool* pCommandPool) {
@@ -1821,6 +1852,9 @@ static void execute_cuda_cmds_for_cb(VkCommandBuffer cmd) {
 
     VkPipeline bound_pipe = 0;
     VkDescriptorSet bound_sets[GCL_CUDA_MAX_SETS] = { 0, 0, 0, 0 };
+    uint8_t push_const_buf[GCL_CUDA_MAX_PUSH_CONSTANTS];
+    uint32_t push_const_len = 0;
+    memset(push_const_buf, 0, sizeof(push_const_buf));
     int saw_gpu_copy = 0;
 
     for (uint32_t i = 0; i < count; i++) {
@@ -1841,6 +1875,18 @@ static void execute_cuda_cmds_for_cb(VkCommandBuffer cmd) {
                         bound_sets[idx] = c->u.bind_sets.sets[s];
                     }
                 }
+            }
+            continue;
+        }
+
+        if (c->kind == GCL_CUDA_CMD_PUSH_CONSTANTS) {
+            if (c->u.push_const.offset <= GCL_CUDA_MAX_PUSH_CONSTANTS &&
+                c->u.push_const.size <= GCL_CUDA_MAX_PUSH_CONSTANTS - c->u.push_const.offset) {
+                memcpy(push_const_buf + c->u.push_const.offset,
+                       c->u.push_const.data,
+                       c->u.push_const.size);
+                uint32_t end = c->u.push_const.offset + c->u.push_const.size;
+                if (end > push_const_len) push_const_len = end;
             }
             continue;
         }
@@ -1875,7 +1921,7 @@ static void execute_cuda_cmds_for_cb(VkCommandBuffer cmd) {
             if (!cu_func) continue;
 
             CUdeviceptr arg_ptrs[16];
-            void* kernel_params[17];
+            void* kernel_params[18];
             uint64_t min_elems = UINT64_MAX;
             int all_bound = 1;
 
@@ -1930,6 +1976,23 @@ static void execute_cuda_cmds_for_cb(VkCommandBuffer cmd) {
             uint32_t lz = meta.local_size[2] ? meta.local_size[2] : 1u;
             uint32_t elem_count = (min_elems < UINT64_MAX) ? (uint32_t)min_elems : (c->u.dispatch.gx * lx);
             kernel_params[meta.binding_count] = &elem_count;
+
+            CUdeviceptr pc_arg = 0;
+            if (meta.has_push_constants) {
+                if (g_cuda.pc_dptr == 0) {
+                    CUdeviceptr tmp_pc = 0;
+                    if (g_cuda.f_mem_alloc(&tmp_pc, GCL_CUDA_MAX_PUSH_CONSTANTS) == 0 && tmp_pc != 0) {
+                        g_cuda.pc_dptr = tmp_pc;
+                    }
+                }
+                if (g_cuda.pc_dptr == 0) continue;
+                size_t upload_sz = meta.push_constant_size ? (size_t)meta.push_constant_size : (size_t)push_const_len;
+                if (upload_sz == 0) upload_sz = 16;
+                if (upload_sz > GCL_CUDA_MAX_PUSH_CONSTANTS) upload_sz = GCL_CUDA_MAX_PUSH_CONSTANTS;
+                if (g_cuda.f_memcpy_htod(g_cuda.pc_dptr, push_const_buf, upload_sz) != 0) continue;
+                pc_arg = g_cuda.pc_dptr;
+                kernel_params[meta.binding_count + 1] = &pc_arg;
+            }
 
             if (g_cuda.f_launch_kernel(cu_func,
                                        c->u.dispatch.gx, c->u.dispatch.gy, c->u.dispatch.gz,
@@ -2291,6 +2354,7 @@ static const void* const g_proc_table[VK_PROC_COUNT] = {
     (const void*)vkAllocateDescriptorSets,               /* 74 */
     (const void*)vkUpdateDescriptorSets,                 /* 75 */
     (const void*)vkCmdBindDescriptorSets,                /* 76 */
+    (const void*)vkCmdPushConstants,                     /* 77 */
 };
 
 /* Khronos ICD v5 entry points */

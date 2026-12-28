@@ -64,6 +64,7 @@ typedef void           (APIENTRY *PFN_glGenVertexArrays)(GLsizei, GLuint *);
 typedef void           (APIENTRY *PFN_glBindVertexArray)(GLuint);
 typedef void           (APIENTRY *PFN_glGenBuffers)(GLsizei, GLuint *);
 typedef void           (APIENTRY *PFN_glBindBuffer)(GLenum, GLuint);
+typedef void           (APIENTRY *PFN_glBindBufferBase)(GLenum, GLuint, GLuint);
 typedef void           (APIENTRY *PFN_glBufferData)(GLenum, GLsizeiptr, const void *, GLenum);
 typedef void           (APIENTRY *PFN_glBufferSubData)(GLenum, GLintptr, GLsizeiptr, const void *);
 typedef void           (APIENTRY *PFN_glGetBufferSubData)(GLenum, GLintptr, GLsizeiptr, void *);
@@ -72,6 +73,8 @@ typedef void           (APIENTRY *PFN_glGenTextures)(GLsizei, GLuint *);
 typedef void           (APIENTRY *PFN_glBindTexture)(GLenum, GLuint);
 typedef void           (APIENTRY *PFN_glTexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *);
 typedef void           (APIENTRY *PFN_glTexSubImage2D)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void *);
+typedef void           (APIENTRY *PFN_glGetTexImage)(GLenum, GLint, GLenum, GLenum, void *);
+typedef void           (APIENTRY *PFN_glDeleteTextures)(GLsizei, const GLuint *);
 typedef void           (APIENTRY *PFN_glTexStorage2D)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
 typedef void           (APIENTRY *PFN_glCreateMemoryObjectsEXT)(GLsizei, GLuint *);
 typedef void           (APIENTRY *PFN_glDeleteMemoryObjectsEXT)(GLsizei, const GLuint *);
@@ -92,6 +95,10 @@ typedef void           (APIENTRY *PFN_glAttachShader)(GLuint, GLuint);
 typedef void           (APIENTRY *PFN_glLinkProgram)(GLuint);
 typedef void           (APIENTRY *PFN_glGetProgramiv)(GLuint, GLenum, GLint *);
 typedef void           (APIENTRY *PFN_glUseProgram)(GLuint);
+typedef void           (APIENTRY *PFN_glDeleteShader)(GLuint);
+typedef void           (APIENTRY *PFN_glDeleteProgram)(GLuint);
+typedef void           (APIENTRY *PFN_glDispatchCompute)(GLuint, GLuint, GLuint);
+typedef void           (APIENTRY *PFN_glMemoryBarrier)(GLbitfield);
 
 #define GL_VENDOR                    0x1F00
 #define GL_RENDERER                  0x1F01
@@ -121,8 +128,10 @@ typedef void           (APIENTRY *PFN_glUseProgram)(GLuint);
 #define GL_FRAMEBUFFER_COMPLETE      0x8CD5
 #define GL_FRAGMENT_SHADER           0x8B30
 #define GL_VERTEX_SHADER             0x8B31
+#define GL_COMPUTE_SHADER            0x91B9
 #define GL_COMPILE_STATUS            0x8B81
 #define GL_LINK_STATUS               0x8B82
+#define GL_SHADER_STORAGE_BARRIER_BIT 0x00002000
 
 #define WGL_DRAW_TO_WINDOW_ARB             0x2001
 #define WGL_SUPPORT_OPENGL_ARB             0x2010
@@ -386,20 +395,127 @@ int main(void) {
     pglDelBufs(1, &rt_vbo);
     printf("GL_GPU_BUFFER_ROUNDTRIP_PASS\n");
 
-    /* 6c. glTexImage2D / glTexSubImage2D validation */
-    PFN_glTexImage2D    pglTexImg2D    = (PFN_glTexImage2D)pDrvGetProcAddress("glTexImage2D");
-    PFN_glTexSubImage2D pglTexSubImg2D = (PFN_glTexSubImage2D)pDrvGetProcAddress("glTexSubImage2D");
-    CHECK(pglTexImg2D && pglTexSubImg2D, "glTexImage2D & glTexSubImage2D procs present");
+    /* 6c. 64x64 RGBA8 (16384B) glTexImage2D -> glTexSubImage2D -> glGetTexImage VRAM roundtrip */
+    PFN_glTexImage2D     pglTexImg2D    = (PFN_glTexImage2D)pDrvGetProcAddress("glTexImage2D");
+    PFN_glTexSubImage2D  pglTexSubImg2D = (PFN_glTexSubImage2D)pDrvGetProcAddress("glTexSubImage2D");
+    PFN_glGetTexImage    pglGetTexImg   = (PFN_glGetTexImage)pDrvGetProcAddress("glGetTexImage");
+    PFN_glDeleteTextures pglDelTexs     = (PFN_glDeleteTextures)pDrvGetProcAddress("glDeleteTextures");
+    CHECK(pglTexImg2D && pglTexSubImg2D && pglGetTexImg && pglDelTexs,
+          "glTexImage2D / glTexSubImage2D / glGetTexImage / glDeleteTextures procs present");
+
+    static uint8_t tex_src[64 * 64 * 4];
+    static uint8_t tex_patch[16 * 16 * 4];
+    static uint8_t tex_expected[64 * 64 * 4];
+    static uint8_t tex_readback[64 * 64 * 4];
+    for (int i = 0; i < 64 * 64 * 4; ++i) {
+        tex_src[i] = (uint8_t)((i * 29 + 7) & 0xFF);
+        tex_expected[i] = tex_src[i];
+        tex_readback[i] = 0;
+    }
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            int p_off = (y * 16 + x) * 4;
+            int e_off = ((12 + y) * 64 + (8 + x)) * 4;
+            for (int c = 0; c < 4; ++c) {
+                uint8_t v = (uint8_t)(((y * 16 + x) * 53 + c * 17 + 0x5A) & 0xFF);
+                tex_patch[p_off + c] = v;
+                tex_expected[e_off + c] = v;
+            }
+        }
+    }
 
     GLuint dyn_tex = 0;
     pglGenTexs(1, &dyn_tex);
     pglBindTex(GL_TEXTURE_2D, dyn_tex);
-    pglTexImg2D(GL_TEXTURE_2D, 0, GL_RGBA8, 128, 128, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-    pglTexSubImg2D(GL_TEXTURE_2D, 0, 16, 16, 32, 32, GL_RGBA, GL_UNSIGNED_BYTE, src_buf);
-    CHECK(pglGetError() == 0, "glTexImage2D + glTexSubImage2D valid");
+    pglTexImg2D(GL_TEXTURE_2D, 0, GL_RGBA8, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, tex_src);
+    pglTexSubImg2D(GL_TEXTURE_2D, 0, 8, 12, 16, 16, GL_RGBA, GL_UNSIGNED_BYTE, tex_patch);
+    pglGetTexImg(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, tex_readback);
+    CHECK(pglGetError() == 0, "64x64 RGBA8 texture roundtrip no GL errors");
+    CHECK(memcmp(tex_readback, tex_expected, sizeof(tex_expected)) == 0,
+          "64x64 RGBA8 texture roundtrip bit-exact");
     /* Out-of-bounds subimage triggers GL_INVALID_VALUE */
-    pglTexSubImg2D(GL_TEXTURE_2D, 0, 100, 100, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, src_buf);
+    pglTexSubImg2D(GL_TEXTURE_2D, 0, 56, 56, 16, 16, GL_RGBA, GL_UNSIGNED_BYTE, tex_patch);
     CHECK(pglGetError() == GL_INVALID_VALUE, "out-of-bounds glTexSubImage2D -> GL_INVALID_VALUE");
+    pglDelTexs(1, &dyn_tex);
+    printf("GL_GPU_TEX_ROUNDTRIP_PASS\n");
+
+    /* 6c-2. Live RTX 3090 GLSL 450 Compute Shader: c[i] = a[i] * 2.0 + b[i] (256 f32s) */
+    PFN_glBindBufferBase  pglBindBufBase = (PFN_glBindBufferBase)pDrvGetProcAddress("glBindBufferBase");
+    PFN_glDispatchCompute pglDispComp    = (PFN_glDispatchCompute)pDrvGetProcAddress("glDispatchCompute");
+    PFN_glMemoryBarrier   pglMemBarrier  = (PFN_glMemoryBarrier)pDrvGetProcAddress("glMemoryBarrier");
+    PFN_glDeleteShader    pglDelShader   = (PFN_glDeleteShader)pDrvGetProcAddress("glDeleteShader");
+    PFN_glDeleteProgram   pglDelProg     = (PFN_glDeleteProgram)pDrvGetProcAddress("glDeleteProgram");
+    CHECK(pglBindBufBase && pglDispComp && pglMemBarrier && pglDelShader && pglDelProg,
+          "compute dispatch procs present");
+
+    const char *cs_src =
+        "#version 450 core\n"
+        "layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;\n"
+        "layout(std430, binding = 0) readonly buffer BufA { float a[]; };\n"
+        "layout(std430, binding = 1) readonly buffer BufB { float b[]; };\n"
+        "layout(std430, binding = 2) writeonly buffer BufC { float c[]; };\n"
+        "void main() {\n"
+        "    uint idx = gl_GlobalInvocationID.x;\n"
+        "    c[idx] = a[idx] * 2.0 + b[idx];\n"
+        "}\n";
+
+    GLuint cs = pglCreateShader(GL_COMPUTE_SHADER);
+    pglShaderSource(cs, 1, &cs_src, NULL);
+    pglCompileShader(cs);
+    status = 0;
+    pglGetShaderiv(cs, GL_COMPILE_STATUS, &status);
+    CHECK(status == 1, "compute shader compiled");
+
+    GLuint cprog = pglCreateProgram();
+    pglAttachShader(cprog, cs);
+    pglLinkProgram(cprog);
+    status = 0;
+    pglGetProgramiv(cprog, GL_LINK_STATUS, &status);
+    CHECK(status == 1, "compute program linked");
+
+    float h_a[256], h_b[256], h_c[256];
+    for (int i = 0; i < 256; ++i) {
+        h_a[i] = (float)i * 1.25f - 50.0f;
+        h_b[i] = (float)(255 - i) * 0.5f + 3.0f;
+        h_c[i] = -999.0f;
+    }
+
+    GLuint ssbos[3] = {0, 0, 0};
+    pglGenBufs(3, ssbos);
+    pglBindBuf(GL_SHADER_STORAGE_BUFFER, ssbos[0]);
+    pglBufData(GL_SHADER_STORAGE_BUFFER, sizeof(h_a), h_a, GL_STATIC_DRAW);
+    pglBindBuf(GL_SHADER_STORAGE_BUFFER, ssbos[1]);
+    pglBufData(GL_SHADER_STORAGE_BUFFER, sizeof(h_b), h_b, GL_STATIC_DRAW);
+    pglBindBuf(GL_SHADER_STORAGE_BUFFER, ssbos[2]);
+    pglBufData(GL_SHADER_STORAGE_BUFFER, sizeof(h_c), h_c, GL_STATIC_DRAW);
+
+    pglBindBufBase(GL_SHADER_STORAGE_BUFFER, 0, ssbos[0]);
+    pglBindBufBase(GL_SHADER_STORAGE_BUFFER, 1, ssbos[1]);
+    pglBindBufBase(GL_SHADER_STORAGE_BUFFER, 2, ssbos[2]);
+
+    pglUseProgram(cprog);
+    pglDispComp(4, 1, 1);
+    pglMemBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+    pglBindBuf(GL_SHADER_STORAGE_BUFFER, ssbos[2]);
+    pglGetBufSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(h_c), h_c);
+    CHECK(pglGetError() == 0, "compute dispatch no GL errors");
+
+    for (int i = 0; i < 256; ++i) {
+        float expected = h_a[i] * 2.0f + h_b[i];
+        uint32_t got_bits = 0, exp_bits = 0;
+        memcpy(&got_bits, &h_c[i], sizeof(uint32_t));
+        memcpy(&exp_bits, &expected, sizeof(uint32_t));
+        if (got_bits != exp_bits) {
+            fprintf(stderr, "FAIL: compute mismatch at [%d]: got %f (0x%08X), expected %f (0x%08X)\n",
+                    i, h_c[i], got_bits, expected, exp_bits);
+            return 1;
+        }
+    }
+    pglDelBufs(3, ssbos);
+    pglDelProg(cprog);
+    pglDelShader(cs);
+    printf("GL_COMPUTE_DISPATCH_PASS\n");
 
     /* 6d. GL_EXT_memory_object_win32 workflow */
     PFN_glCreateMemoryObjectsEXT     pglCreateMemObj   = (PFN_glCreateMemoryObjectsEXT)pDrvGetProcAddress("glCreateMemoryObjectsEXT");

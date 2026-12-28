@@ -897,3 +897,17 @@ pub unsafe extern "C" fn gcl_vk_cmd_bind_descriptor_sets(
         st.cmd_bind_descriptor_sets(cmd, bind_point, layout, first_set, set_count, sets)
     })
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_cmd_push_constants(
+    cmd: *mut c_void,
+    layout: u64,
+    stage_flags: u32,
+    offset: u32,
+    size: u32,
+    values: *const u8,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| {
+        st.cmd_push_constants(cmd, layout, stage_flags, offset, size, values)
+    })
+}

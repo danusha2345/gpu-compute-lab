@@ -3,6 +3,7 @@
 pub mod dispatch;
 pub mod extensions;
 pub mod ffi;
+pub mod glsl_to_ptx;
 pub mod pixel_format;
 pub mod state;
 pub mod types;
@@ -752,5 +753,170 @@ mod tests {
             lookup_proc_id(b"glIsMemoryObjectEXT"),
             Some(GlProcId::GlIsMemoryObjectEXT)
         );
+        assert_eq!(
+            lookup_proc_id(b"glBindBufferBase"),
+            Some(GlProcId::GlBindBufferBase)
+        );
+        assert_eq!(
+            lookup_proc_id(b"glGetTexImage"),
+            Some(GlProcId::GlGetTexImage)
+        );
+    }
+
+    #[test]
+    fn test_22_glsl_compute_to_ptx_saxpy() {
+        use crate::glsl_to_ptx::translate_glsl_compute_to_ptx;
+        let glsl = br#"
+            #version 450 core
+            layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+            layout(std430, binding = 0) readonly buffer BufA { float a[]; };
+            layout(std430, binding = 1) readonly buffer BufB { float b[]; };
+            layout(std430, binding = 2) writeonly buffer BufC { float c[]; };
+            void main() {
+                uint idx = gl_GlobalInvocationID.x;
+                c[idx] = a[idx] * 2.0 + b[idx];
+            }
+        "#;
+        let mut ptx = [0u8; 4096];
+        let (len, meta) = translate_glsl_compute_to_ptx(glsl, &mut ptx).expect("translate ok");
+        assert!(len > 64);
+        assert_eq!(meta.local_size_x, 64);
+        assert_eq!(meta.local_size_y, 1);
+        assert_eq!(meta.local_size_z, 1);
+        assert_eq!(meta.binding_count, 3);
+        assert_eq!(&meta.bindings[..3], &[0, 1, 2]);
+        let ptx_str = core::str::from_utf8(&ptx[..len]).unwrap();
+        assert!(ptx_str.contains(".version 7.8"));
+        assert!(ptx_str.contains(".target sm_75"));
+        assert!(ptx_str.contains(".address_size 64"));
+        assert!(ptx_str.contains(".visible .entry gcl_gl_compute_main"));
+        assert!(ptx_str.contains("mul.f32"));
+        assert!(ptx_str.contains("add.f32"));
+        assert!(ptx_str.contains("st.global.f32"));
+    }
+
+    #[test]
+    fn test_23_glsl_compute_to_ptx_clamp_and_div_and_guard() {
+        use crate::glsl_to_ptx::translate_glsl_compute_to_ptx;
+        let glsl = br#"
+            #version 450 core
+            layout(local_size_x = 32) in;
+            layout(std430, binding = 0) buffer In { float x[]; };
+            layout(std430, binding = 1) buffer Out { float y[]; };
+            void main() {
+                uint i = gl_GlobalInvocationID.x;
+                if (i >= 256u) return;
+                float t = (x[i] - 1.0) / 2.0;
+                y[i] = clamp(t, 0.0, 1.0);
+            }
+        "#;
+        let mut ptx = [0u8; 4096];
+        let (len, meta) = translate_glsl_compute_to_ptx(glsl, &mut ptx).expect("translate ok");
+        assert_eq!(meta.local_size_x, 32);
+        assert_eq!(meta.binding_count, 2);
+        let ptx_str = core::str::from_utf8(&ptx[..len]).unwrap();
+        assert!(ptx_str.contains("setp.ge.u32 %p0, %r3, 256;"));
+        assert!(ptx_str.contains("sub.f32"));
+        assert!(ptx_str.contains("div.rn.f32"));
+        assert!(ptx_str.contains("max.f32"));
+        assert!(ptx_str.contains("min.f32"));
+    }
+
+    #[test]
+    fn test_24_ssbo_bind_buffer_base_table_and_cleanup() {
+        let mut st = GlState::new();
+        let ctx = st.create_layer_context(0xC000, 0);
+        st.set_context(0xC000, ctx);
+
+        let mut bufs = [0u32; 3];
+        st.gen_buffers(&mut bufs, false);
+        assert!(st.bind_buffer_base(GL_SHADER_STORAGE_BUFFER, 0, bufs[0]));
+        assert!(st.bind_buffer_base(GL_SHADER_STORAGE_BUFFER, 1, bufs[1]));
+        assert!(st.bind_buffer_base(GL_SHADER_STORAGE_BUFFER, 15, bufs[2]));
+        assert_eq!(st.bound_ssbo_at(0), bufs[0]);
+        assert_eq!(st.bound_ssbo_at(1), bufs[1]);
+        assert_eq!(st.bound_ssbo_at(15), bufs[2]);
+        assert_eq!(st.get_error(), GL_NO_ERROR);
+
+        // Index >= 16 -> GL_INVALID_VALUE
+        assert!(!st.bind_buffer_base(GL_SHADER_STORAGE_BUFFER, 16, bufs[0]));
+        assert_eq!(st.get_error(), GL_INVALID_VALUE);
+
+        // Invalid target -> GL_INVALID_ENUM
+        assert!(!st.bind_buffer_base(GL_ARRAY_BUFFER, 0, bufs[0]));
+        assert_eq!(st.get_error(), GL_INVALID_ENUM);
+
+        // Deleting buffer clears indexed SSBO binding
+        st.delete_buffers(&[bufs[1]]);
+        assert_eq!(st.bound_ssbo_at(1), 0);
+    }
+
+    #[test]
+    fn test_25_dispatch_compute_validation_and_memory_barrier() {
+        let mut st = GlState::new();
+        let ctx = st.create_layer_context(0xC100, 0);
+        st.set_context(0xC100, ctx);
+
+        // No active program -> GL_INVALID_OPERATION
+        assert_eq!(st.dispatch_compute(4, 1, 1), None);
+        assert_eq!(st.get_error(), GL_INVALID_OPERATION);
+
+        let cs = st.create_shader(GL_COMPUTE_SHADER);
+        st.shader_source(cs, 64, false);
+        st.compile_shader(cs);
+        let prog = st.create_program();
+        st.attach_shader(prog, cs);
+        st.link_program(prog);
+        st.use_program(prog);
+
+        // Exceeding workgroup limit -> GL_INVALID_VALUE
+        assert_eq!(st.dispatch_compute(70000, 1, 1), None);
+        assert_eq!(st.get_error(), GL_INVALID_VALUE);
+
+        // Valid dispatch + barrier
+        assert_eq!(st.dispatch_compute(4, 1, 1), Some(prog));
+        st.memory_barrier(0x2000);
+        assert_eq!(st.compute_dispatch_count(), 1);
+        assert_eq!(st.memory_barrier_count(), 1);
+        assert_eq!(st.get_error(), GL_NO_ERROR);
+    }
+
+    #[test]
+    fn test_26_get_tex_image_validation() {
+        let mut st = GlState::new();
+        let ctx = st.create_layer_context(0xC200, 0);
+        st.set_context(0xC200, ctx);
+
+        // Unbound texture -> GL_INVALID_OPERATION
+        assert_eq!(st.get_tex_image(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE), None);
+        assert_eq!(st.get_error(), GL_INVALID_OPERATION);
+
+        let mut tex = [0u32; 1];
+        st.gen_textures(&mut tex, 0);
+        st.bind_texture(GL_TEXTURE_2D, tex[0]);
+        assert!(st.tex_image_2d(
+            GL_TEXTURE_2D,
+            0,
+            GL_RGBA8,
+            64,
+            64,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE
+        ));
+        assert_eq!(
+            st.get_tex_image(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE),
+            Some(tex[0])
+        );
+        assert_eq!(st.texture_info(tex[0]).unwrap().readback_count, 1);
+        assert_eq!(st.get_error(), GL_NO_ERROR);
+
+        // Out-of-range mip level -> GL_INVALID_VALUE
+        assert_eq!(st.get_tex_image(GL_TEXTURE_2D, 5, GL_RGBA, GL_UNSIGNED_BYTE), None);
+        assert_eq!(st.get_error(), GL_INVALID_VALUE);
+
+        // Invalid pixel format -> GL_INVALID_ENUM
+        assert_eq!(st.get_tex_image(GL_TEXTURE_2D, 0, 0xDEAD, GL_UNSIGNED_BYTE), None);
+        assert_eq!(st.get_error(), GL_INVALID_ENUM);
     }
 }

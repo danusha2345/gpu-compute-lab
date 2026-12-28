@@ -449,6 +449,7 @@ int main(void) {
     typedef VkResult (VKAPI_CALL *PFN_allocDS)(VkDevice, const VkDescriptorSetAllocateInfo*, VkDescriptorSet*);
     typedef void     (VKAPI_CALL *PFN_updateDS)(VkDevice, uint32_t, const VkWriteDescriptorSet*, uint32_t, const void*);
     typedef void     (VKAPI_CALL *PFN_cmdBindDS)(VkCommandBuffer, uint32_t, VkPipelineLayout, uint32_t, uint32_t, const VkDescriptorSet*, uint32_t, const uint32_t*);
+    typedef void     (VKAPI_CALL *PFN_cmdPushConst)(VkCommandBuffer, VkPipelineLayout, VkFlags, uint32_t, uint32_t, const void*);
 
     PFN_enumVer f_enumVer = (PFN_enumVer)f_gipa(NULL, "vkEnumerateInstanceVersion");
     PFN_createInst f_createInst = (PFN_createInst)f_gipa(NULL, "vkCreateInstance");
@@ -952,6 +953,241 @@ int main(void) {
         f_destroyBuf(dev, bh_c, NULL); f_destroyBuf(dev, bh_b, NULL); f_destroyBuf(dev, bh_a, NULL);
         f_freeMem(dev, md_c, NULL); f_freeMem(dev, md_b, NULL); f_freeMem(dev, md_a, NULL);
         f_freeMem(dev, mh_c, NULL); f_freeMem(dev, mh_b, NULL); f_freeMem(dev, mh_a, NULL);
+    }
+
+    /* Real 2D GPU Compute Dispatch with PushConstants + GLSL.std.450 FClamp:
+     * out[y*W + x] = clamp(in[y*W + x] * gain + bias, 0.0, 1.0) over 32x32 = 1024 floats */
+    {
+        PFN_createDSL f_createDSL = (PFN_createDSL)f_gdpa(dev, "vkCreateDescriptorSetLayout");
+        PFN_destroyDSL f_destroyDSL = (PFN_destroyDSL)f_gdpa(dev, "vkDestroyDescriptorSetLayout");
+        PFN_createDPool f_createDPool = (PFN_createDPool)f_gdpa(dev, "vkCreateDescriptorPool");
+        PFN_destroyDPool f_destroyDPool = (PFN_destroyDPool)f_gdpa(dev, "vkDestroyDescriptorPool");
+        PFN_allocDS f_allocDS = (PFN_allocDS)f_gdpa(dev, "vkAllocateDescriptorSets");
+        PFN_updateDS f_updateDS = (PFN_updateDS)f_gdpa(dev, "vkUpdateDescriptorSets");
+        PFN_cmdBindDS f_cmdBindDS = (PFN_cmdBindDS)f_gdpa(dev, "vkCmdBindDescriptorSets");
+        PFN_cmdPushConst f_cmdPushConst = (PFN_cmdPushConst)f_gdpa(dev, "vkCmdPushConstants");
+        if (!f_createDSL || !f_destroyDSL || !f_createDPool || !f_destroyDPool ||
+            !f_allocDS || !f_updateDS || !f_cmdBindDS || !f_cmdPushConst)
+            FAIL("2D image filter proc lookup failed");
+
+        static const uint32_t img_filter_spv[] = {
+            /* Header: magic, SPIR-V 1.3, generator, bound=64, schema=0 */
+            0x07230203u, 0x00010300u, 0x000D0001u, 64u, 0u,
+            /* OpCapability Shader */
+            (2u << 16) | 17u, 1u,
+            /* %40 = OpExtInstImport "GLSL.std.450" */
+            (6u << 16) | 11u, 40u, 0x4C534C47u, 0x6474732Eu, 0x3035342Eu, 0u,
+            /* OpMemoryModel Logical GLSL450 */
+            (3u << 16) | 14u, 0u, 1u,
+            /* OpEntryPoint GLCompute %1 "img_filter" %14 */
+            (7u << 16) | 15u, 5u, 1u, 0x5F676D69u, 0x746C6966u, 0x00007265u, 14u,
+            /* OpExecutionMode %1 LocalSize 16 16 1 */
+            (6u << 16) | 16u, 1u, 17u, 16u, 16u, 1u,
+            /* Decorations */
+            (4u << 16) | 71u, 5u, 6u, 4u,          /* %5 ArrayStride 4 */
+            (3u << 16) | 71u, 6u, 2u,              /* %6 Block */
+            (5u << 16) | 72u, 6u, 0u, 35u, 0u,     /* MemberDecorate %6 0 Offset 0 */
+            (4u << 16) | 71u, 8u, 34u, 0u,         /* %8 DescriptorSet 0 */
+            (4u << 16) | 71u, 8u, 33u, 0u,         /* %8 Binding 0 (in) */
+            (4u << 16) | 71u, 9u, 34u, 0u,         /* %9 DescriptorSet 0 */
+            (4u << 16) | 71u, 9u, 33u, 1u,         /* %9 Binding 1 (out) */
+            (4u << 16) | 71u, 14u, 11u, 28u,       /* %14 BuiltIn GlobalInvocationId */
+            (3u << 16) | 71u, 20u, 2u,             /* %20 Block (PushConstant struct) */
+            (5u << 16) | 72u, 20u, 0u, 35u, 0u,    /* width @ 0 */
+            (5u << 16) | 72u, 20u, 1u, 35u, 4u,    /* gain  @ 4 */
+            (5u << 16) | 72u, 20u, 2u, 35u, 8u,    /* bias  @ 8 */
+            /* Types & globals */
+            (2u << 16) | 19u, 2u,                  /* %2 = void */
+            (3u << 16) | 33u, 3u, 2u,              /* %3 = fn() */
+            (3u << 16) | 22u, 4u, 32u,             /* %4 = f32 */
+            (3u << 16) | 29u, 5u, 4u,              /* %5 = []f32 */
+            (3u << 16) | 30u, 6u, 5u,              /* %6 = struct { []f32 } */
+            (4u << 16) | 32u, 7u, 12u, 6u,         /* %7 = ptr StorageBuffer %6 */
+            (4u << 16) | 59u, 7u, 8u, 12u,         /* %8 = in_buf */
+            (4u << 16) | 59u, 7u, 9u, 12u,         /* %9 = out_buf */
+            (4u << 16) | 21u, 11u, 32u, 0u,        /* %11 = u32 */
+            (4u << 16) | 23u, 12u, 11u, 3u,        /* %12 = uvec3 */
+            (4u << 16) | 32u, 13u, 1u, 12u,        /* %13 = ptr Input uvec3 */
+            (4u << 16) | 59u, 13u, 14u, 1u,        /* %14 = GID */
+            (4u << 16) | 43u, 11u, 15u, 0u,        /* %15 = 0u */
+            (4u << 16) | 43u, 11u, 16u, 1u,        /* %16 = 1u */
+            (4u << 16) | 43u, 11u, 17u, 2u,        /* %17 = 2u */
+            (4u << 16) | 32u, 18u, 1u, 11u,        /* %18 = ptr Input u32 */
+            (4u << 16) | 32u, 19u, 12u, 4u,        /* %19 = ptr StorageBuffer f32 */
+            /* PushConstant struct { u32 width; f32 gain; f32 bias; } */
+            (5u << 16) | 30u, 20u, 11u, 4u, 4u,    /* %20 = struct { u32, f32, f32 } */
+            (4u << 16) | 32u, 21u, 9u, 20u,        /* %21 = ptr PushConstant %20 */
+            (4u << 16) | 59u, 21u, 22u, 9u,        /* %22 = pc_var */
+            (4u << 16) | 32u, 23u, 9u, 11u,        /* %23 = ptr PushConstant u32 */
+            (4u << 16) | 32u, 24u, 9u, 4u,         /* %24 = ptr PushConstant f32 */
+            (4u << 16) | 43u, 4u, 25u, 0x00000000u,/* %25 = 0.0f */
+            (4u << 16) | 43u, 4u, 26u, 0x3F800000u,/* %26 = 1.0f */
+            /* Function %1 (img_filter) */
+            (5u << 16) | 54u, 2u, 1u, 0u, 3u,
+            (2u << 16) | 248u, 30u,
+            (5u << 16) | 65u, 18u, 31u, 14u, 15u,  /* &gid.x */
+            (4u << 16) | 61u, 11u, 32u, 31u,       /* %32 = x */
+            (5u << 16) | 65u, 18u, 33u, 14u, 16u,  /* &gid.y */
+            (4u << 16) | 61u, 11u, 34u, 33u,       /* %34 = y */
+            (5u << 16) | 65u, 23u, 35u, 22u, 15u,  /* &pc.width */
+            (4u << 16) | 61u, 11u, 36u, 35u,       /* %36 = width */
+            (5u << 16) | 132u, 11u, 37u, 34u, 36u, /* %37 = y * width */
+            (5u << 16) | 128u, 11u, 38u, 37u, 32u, /* %38 = y * width + x */
+            (6u << 16) | 65u, 19u, 39u, 8u, 15u, 38u, /* &in[idx] */
+            (4u << 16) | 61u, 4u, 41u, 39u,        /* %41 = in[idx] */
+            (5u << 16) | 65u, 24u, 42u, 22u, 16u,  /* &pc.gain */
+            (4u << 16) | 61u, 4u, 43u, 42u,        /* %43 = gain */
+            (5u << 16) | 65u, 24u, 44u, 22u, 17u,  /* &pc.bias */
+            (4u << 16) | 61u, 4u, 45u, 44u,        /* %45 = bias */
+            (5u << 16) | 133u, 4u, 46u, 41u, 43u,  /* %46 = in[idx] * gain */
+            (5u << 16) | 129u, 4u, 47u, 46u, 45u,  /* %47 = in[idx] * gain + bias */
+            (8u << 16) | 12u, 4u, 48u, 40u, 43u, 47u, 25u, 26u, /* FClamp(%47, 0.0, 1.0) */
+            (6u << 16) | 65u, 19u, 49u, 9u, 15u, 38u, /* &out[idx] */
+            (3u << 16) | 62u, 49u, 48u,            /* out[idx] = %48 */
+            (1u << 16) | 253u,
+            (1u << 16) | 56u
+        };
+
+        const uint32_t W = 32u, H = 32u;
+        const uint32_t N2D = W * H; /* 1024 floats */
+        const uint32_t nbytes2d = N2D * (uint32_t)sizeof(float);
+
+        VkMemoryAllocateInfo mai_h2 = { 5, NULL, nbytes2d, 1 };
+        VkMemoryAllocateInfo mai_d2 = { 5, NULL, nbytes2d, 0 };
+        VkDeviceMemory mh_in = 0, mh_out = 0, md_in = 0, md_out = 0;
+        if (f_allocMem(dev, &mai_h2, NULL, &mh_in) != VK_SUCCESS) FAIL("alloc mh_in");
+        if (f_allocMem(dev, &mai_h2, NULL, &mh_out) != VK_SUCCESS) FAIL("alloc mh_out");
+        if (f_allocMem(dev, &mai_d2, NULL, &md_in) != VK_SUCCESS) FAIL("alloc md_in");
+        if (f_allocMem(dev, &mai_d2, NULL, &md_out) != VK_SUCCESS) FAIL("alloc md_out");
+
+        VkBufferCreateInfo bci2 = { 12, NULL, 0, nbytes2d, 0x83, 0, 0, NULL };
+        VkBuffer bh_in = 0, bh_out = 0, bd_in = 0, bd_out = 0;
+        if (f_createBuf(dev, &bci2, NULL, &bh_in) != VK_SUCCESS) FAIL("create bh_in");
+        if (f_createBuf(dev, &bci2, NULL, &bh_out) != VK_SUCCESS) FAIL("create bh_out");
+        if (f_createBuf(dev, &bci2, NULL, &bd_in) != VK_SUCCESS) FAIL("create bd_in");
+        if (f_createBuf(dev, &bci2, NULL, &bd_out) != VK_SUCCESS) FAIL("create bd_out");
+        if (f_bindBuf(dev, bh_in, mh_in, 0) != VK_SUCCESS) FAIL("bind bh_in");
+        if (f_bindBuf(dev, bh_out, mh_out, 0) != VK_SUCCESS) FAIL("bind bh_out");
+        if (f_bindBuf(dev, bd_in, md_in, 0) != VK_SUCCESS) FAIL("bind bd_in");
+        if (f_bindBuf(dev, bd_out, md_out, 0) != VK_SUCCESS) FAIL("bind bd_out");
+
+        void* pin = NULL;
+        if (f_mapMem(dev, mh_in, 0, nbytes2d, 0, &pin) != VK_SUCCESS || !pin) FAIL("map mh_in");
+        for (uint32_t y = 0; y < H; y++) {
+            for (uint32_t x = 0; x < W; x++) {
+                ((float*)pin)[y * W + x] = ((float)x - 10.0f) * 0.05f + ((float)y - 16.0f) * 0.04f;
+            }
+        }
+        f_unmapMem(dev, mh_in);
+
+        VkShaderModuleCreateInfo fsci = { 16, NULL, 0, sizeof(img_filter_spv), img_filter_spv };
+        VkShaderModule fsh = 0;
+        if (f_createSh(dev, &fsci, NULL, &fsh) != VK_SUCCESS || !fsh) FAIL("create img_filter shader");
+
+        VkDescriptorSetLayoutBinding fdsl_bindings[2] = {
+            { 0, 7, 1, 0x20, NULL },
+            { 1, 7, 1, 0x20, NULL }
+        };
+        VkDescriptorSetLayoutCreateInfo fdsl_ci = { 32, NULL, 0, 2, fdsl_bindings };
+        VkDescriptorSetLayout fdsl = 0;
+        if (f_createDSL(dev, &fdsl_ci, NULL, &fdsl) != VK_SUCCESS || !fdsl) FAIL("create img_filter DSL");
+
+        VkDescriptorPoolSize fpool_sz = { 7, 2 };
+        VkDescriptorPoolCreateInfo fdp_ci = { 33, NULL, 0, 1, 1, &fpool_sz };
+        VkDescriptorPool fdpool = 0;
+        if (f_createDPool(dev, &fdp_ci, NULL, &fdpool) != VK_SUCCESS || !fdpool) FAIL("create img_filter DPool");
+
+        VkDescriptorSetAllocateInfo fds_ai = { 34, NULL, fdpool, 1, &fdsl };
+        VkDescriptorSet fdset = 0;
+        if (f_allocDS(dev, &fds_ai, &fdset) != VK_SUCCESS || !fdset) FAIL("alloc img_filter DSet");
+
+        VkDescriptorBufferInfo fdbi[2] = {
+            { bd_in, 0, nbytes2d },
+            { bd_out, 0, nbytes2d }
+        };
+        VkWriteDescriptorSet fwrites[2];
+        memset(fwrites, 0, sizeof(fwrites));
+        for (uint32_t i = 0; i < 2; i++) {
+            fwrites[i].sType = 35;
+            fwrites[i].dstSet = fdset;
+            fwrites[i].dstBinding = i;
+            fwrites[i].descriptorCount = 1;
+            fwrites[i].descriptorType = 7;
+            fwrites[i].pBufferInfo = &fdbi[i];
+        }
+        f_updateDS(dev, 2, fwrites, 0, NULL);
+
+        VkPipelineLayoutCreateInfo fplci = { 30, NULL, 0, 1, &fdsl, 0, NULL };
+        VkPipelineLayout fpl = 0;
+        if (f_createPL(dev, &fplci, NULL, &fpl) != VK_SUCCESS || !fpl) FAIL("create img_filter PL");
+
+        VkComputePipelineCreateInfo fcpci;
+        memset(&fcpci, 0, sizeof(fcpci));
+        fcpci.sType = 29;
+        fcpci.stage.sType = 18;
+        fcpci.stage.stage = 0x20;
+        fcpci.stage.module = fsh;
+        fcpci.stage.pName = "img_filter";
+        fcpci.layout = fpl;
+        VkPipeline fpipe = 0;
+        if (f_createCP(dev, 0, 1, &fcpci, NULL, &fpipe) != VK_SUCCESS || !fpipe) FAIL("create img_filter pipe");
+
+        struct { uint32_t width; float gain; float bias; } pc_data = { 32u, 1.5f, 0.1f };
+
+        if (f_beginCB(cmd, &cbbi) != VK_SUCCESS) FAIL("beginCB img_filter");
+        VkBufferCopy freg = { 0, 0, nbytes2d };
+        f_cmdCopy(cmd, bh_in, bd_in, 1, &freg);
+        f_cmdBind(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fpipe);
+        f_cmdBindDS(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fpl, 0, 1, &fdset, 0, NULL);
+        f_cmdPushConst(cmd, fpl, 0x20, 0, (uint32_t)sizeof(pc_data), &pc_data);
+        f_cmdDisp(cmd, 2, 2, 1); /* 2x2 * LocalSize(16,16,1) = 32x32 = 1024 threads */
+        f_cmdCopy(cmd, bd_out, bh_out, 1, &freg);
+        if (f_endCB(cmd) != VK_SUCCESS) FAIL("endCB img_filter");
+
+        VkSubmitInfo fsi;
+        memset(&fsi, 0, sizeof(fsi));
+        fsi.sType = 4;
+        fsi.commandBufferCount = 1;
+        fsi.pCommandBuffers = &cmd;
+        if (f_qSubmit(queue, 1, &fsi, 0) != VK_SUCCESS) FAIL("vkQueueSubmit img_filter");
+        if (f_qWait(queue) != VK_SUCCESS) FAIL("vkQueueWaitIdle img_filter");
+
+        if (cstats.cuda_active) {
+            void* pout = NULL;
+            if (f_mapMem(dev, mh_out, 0, nbytes2d, 0, &pout) != VK_SUCCESS || !pout) FAIL("map mh_out");
+            for (uint32_t y = 0; y < H; y++) {
+                for (uint32_t x = 0; x < W; x++) {
+                    uint32_t idx = y * W + x;
+                    float in_val = ((float)x - 10.0f) * 0.05f + ((float)y - 16.0f) * 0.04f;
+                    float prod = in_val * pc_data.gain;
+                    float sum = prod + pc_data.bias;
+                    float expected = sum < 0.0f ? 0.0f : (sum > 1.0f ? 1.0f : sum);
+                    float actual = ((float*)pout)[idx];
+                    uint32_t exp_bits = 0, act_bits = 0;
+                    memcpy(&exp_bits, &expected, sizeof(exp_bits));
+                    memcpy(&act_bits, &actual, sizeof(act_bits));
+                    if (exp_bits != act_bits) {
+                        fprintf(stderr, "img_filter mismatch at (%u,%u)[%u]: got %f (0x%08X) expected %f (0x%08X)\n",
+                                x, y, idx, actual, act_bits, expected, exp_bits);
+                        FAIL("GPU compute 2D image filter bit-exact mismatch");
+                    }
+                }
+            }
+            f_unmapMem(dev, mh_out);
+            printf("VK_COMPUTE_2D_IMAGE_FILTER_PASS\n");
+        } else {
+            FAIL("CUDA GPU not active for VK_COMPUTE_2D_IMAGE_FILTER_PASS");
+        }
+
+        f_destroyPipe(dev, fpipe, NULL);
+        f_destroyPL(dev, fpl, NULL);
+        f_destroyDPool(dev, fdpool, NULL);
+        f_destroyDSL(dev, fdsl, NULL);
+        f_destroySh(dev, fsh, NULL);
+        f_destroyBuf(dev, bd_out, NULL); f_destroyBuf(dev, bd_in, NULL);
+        f_destroyBuf(dev, bh_out, NULL); f_destroyBuf(dev, bh_in, NULL);
+        f_freeMem(dev, md_out, NULL); f_freeMem(dev, md_in, NULL);
+        f_freeMem(dev, mh_out, NULL); f_freeMem(dev, mh_in, NULL);
     }
 
     /* WSI + External Memory Win32 lifecycle */

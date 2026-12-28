@@ -6,31 +6,33 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::extensions::{GL_EXTENSIONS_FLAT_STR, GL_NUM_EXTENSIONS_COUNT, get_extension_cstr};
 use crate::pixel_format::get_pixel_format;
 use crate::types::{
-    GCL_GL_MAJOR_VERSION, GCL_GL_MAX_COLOR_ATTACHMENTS, GCL_GL_MAX_SAMPLES,
-    GCL_GL_MAX_TEXTURE_SIZE, GCL_GL_MINOR_VERSION, GL_ARRAY_BUFFER, GL_ARRAY_BUFFER_BINDING,
-    GL_ATTACHED_SHADERS, GL_BGRA, GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT7, GL_COMPILE_STATUS,
-    GL_COMPUTE_SHADER, GL_CONTEXT_COMPATIBILITY_PROFILE_BIT, GL_CONTEXT_CORE_PROFILE_BIT,
-    GL_CONTEXT_FLAGS, GL_CONTEXT_PROFILE_MASK, GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER,
-    GL_CURRENT_PROGRAM, GL_DELETE_STATUS, GL_DEPTH24_STENCIL8, GL_DEPTH_ATTACHMENT,
-    GL_DEPTH_COMPONENT, GL_DEPTH_COMPONENT32F, GL_DEPTH_STENCIL, GL_DEPTH_STENCIL_ATTACHMENT,
-    GL_DRAW_FRAMEBUFFER, GL_DRAW_FRAMEBUFFER_BINDING, GL_ELEMENT_ARRAY_BUFFER, GL_EXTENSIONS,
-    GL_FALSE, GL_FLOAT, GL_FRAGMENT_SHADER, GL_FRAMEBUFFER, GL_FRAMEBUFFER_COMPLETE,
+    GCL_GL_MAJOR_VERSION, GCL_GL_MAX_COLOR_ATTACHMENTS, GCL_GL_MAX_COMPUTE_WORK_GROUP_COUNT,
+    GCL_GL_MAX_SAMPLES, GCL_GL_MAX_SSBO_BINDINGS, GCL_GL_MAX_TEXTURE_SIZE, GCL_GL_MINOR_VERSION,
+    GL_ARRAY_BUFFER, GL_ARRAY_BUFFER_BINDING, GL_ATTACHED_SHADERS, GL_BGRA, GL_COLOR_ATTACHMENT0,
+    GL_COLOR_ATTACHMENT7, GL_COMPILE_STATUS, GL_COMPUTE_SHADER,
+    GL_CONTEXT_COMPATIBILITY_PROFILE_BIT, GL_CONTEXT_CORE_PROFILE_BIT, GL_CONTEXT_FLAGS,
+    GL_CONTEXT_PROFILE_MASK, GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, GL_CURRENT_PROGRAM,
+    GL_DELETE_STATUS, GL_DEPTH24_STENCIL8, GL_DEPTH_ATTACHMENT, GL_DEPTH_COMPONENT,
+    GL_DEPTH_COMPONENT32F, GL_DEPTH_STENCIL, GL_DEPTH_STENCIL_ATTACHMENT, GL_DRAW_FRAMEBUFFER,
+    GL_DRAW_FRAMEBUFFER_BINDING, GL_ELEMENT_ARRAY_BUFFER, GL_EXTENSIONS, GL_FALSE, GL_FLOAT,
+    GL_FRAGMENT_SHADER, GL_FRAMEBUFFER, GL_FRAMEBUFFER_COMPLETE,
     GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT, GL_GEOMETRY_SHADER, GL_HALF_FLOAT,
     GL_HANDLE_TYPE_D3D11_IMAGE_EXT, GL_HANDLE_TYPE_D3D11_IMAGE_KMT_EXT,
     GL_HANDLE_TYPE_D3D12_RESOURCE_EXT, GL_HANDLE_TYPE_D3D12_TILEPOOL_EXT,
     GL_HANDLE_TYPE_OPAQUE_WIN32_EXT, GL_HANDLE_TYPE_OPAQUE_WIN32_KMT_EXT, GL_INFO_LOG_LENGTH,
     GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_LINK_STATUS, GL_MAJOR_VERSION,
-    GL_MAX_COLOR_ATTACHMENTS, GL_MAX_SAMPLES, GL_MAX_TEXTURE_SIZE, GL_MINOR_VERSION, GL_NO_ERROR,
-    GL_NUM_EXTENSIONS, GL_OUT_OF_MEMORY, GL_R8, GL_R32F, GL_READ_FRAMEBUFFER,
-    GL_READ_FRAMEBUFFER_BINDING, GL_RED, GL_RENDERBUFFER, GL_RENDERBUFFER_BINDING, GL_RENDERER,
-    GL_RG, GL_RG8, GL_RG32F, GL_RGB, GL_RGB8, GL_RGB32F, GL_RGBA, GL_RGBA8, GL_RGBA16F,
-    GL_RGBA32F, GL_SHADER_STORAGE_BUFFER, GL_SHADER_TYPE, GL_SHADING_LANGUAGE_VERSION,
+    GL_MAX_COLOR_ATTACHMENTS, GL_MAX_SAMPLES, GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS,
+    GL_MAX_TEXTURE_SIZE, GL_MINOR_VERSION, GL_NO_ERROR, GL_NUM_EXTENSIONS, GL_OUT_OF_MEMORY,
+    GL_R8, GL_R32F, GL_READ_FRAMEBUFFER, GL_READ_FRAMEBUFFER_BINDING, GL_RED, GL_RENDERBUFFER,
+    GL_RENDERBUFFER_BINDING, GL_RENDERER, GL_RG, GL_RG8, GL_RG32F, GL_RGB, GL_RGB8, GL_RGB32F,
+    GL_RGBA, GL_RGBA8, GL_RGBA16F, GL_RGBA32F, GL_SHADER_STORAGE_BUFFER,
+    GL_SHADER_STORAGE_BUFFER_BINDING, GL_SHADER_TYPE, GL_SHADING_LANGUAGE_VERSION,
     GL_SRGB8_ALPHA8, GL_STENCIL_ATTACHMENT, GL_TESS_CONTROL_SHADER, GL_TESS_EVALUATION_SHADER,
     GL_TEXTURE_2D, GL_TEXTURE_2D_MULTISAMPLE, GL_TEXTURE_3D, GL_TEXTURE_BINDING_2D, GL_TRUE,
     GL_UNIFORM_BUFFER, GL_UNSIGNED_BYTE, GL_UNSIGNED_INT, GL_UNSIGNED_INT_24_8, GL_UNSIGNED_SHORT,
     GL_VALIDATE_STATUS, GL_VENDOR, GL_VERSION, GL_VERTEX_ARRAY_BINDING, GL_VERTEX_SHADER,
-    GL_VIEWPORT, GLboolean, GLenum, GLint, GLsizei, GLuint, ICD_VERSION_1, ICD_VERSION_2,
-    WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
+    GL_VIEWPORT, GLbitfield, GLboolean, GLenum, GLint, GLsizei, GLuint, ICD_VERSION_1,
+    ICD_VERSION_2, WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
     WGL_CONTEXT_FLAGS_ARB, WGL_CONTEXT_LAYER_PLANE_ARB, WGL_CONTEXT_MAJOR_VERSION_ARB,
     WGL_CONTEXT_MINOR_VERSION_ARB, WGL_CONTEXT_PROFILE_MASK_ARB,
 };
@@ -50,6 +52,7 @@ pub const MAX_RBOS: usize = 64;
 pub const MAX_SHADERS: usize = 128;
 pub const MAX_PROGRAMS: usize = 64;
 pub const MAX_MEMORY_OBJECTS: usize = 64;
+pub const MAX_SSBO_BINDINGS: usize = 16;
 
 const CONTEXT_HANDLE_BASE: u64 = 0x474C_0001;
 
@@ -91,6 +94,8 @@ pub struct GlContext {
     pub bound_element_buffer: GLuint,
     pub bound_ubo: GLuint,
     pub bound_ssbo: GLuint,
+    pub bound_ssbo_indexed: [GLuint; MAX_SSBO_BINDINGS],
+    pub bound_ubo_indexed: [GLuint; MAX_SSBO_BINDINGS],
     pub bound_copy_read_buffer: GLuint,
     pub bound_copy_write_buffer: GLuint,
     pub bound_tex_2d: GLuint,
@@ -105,6 +110,7 @@ pub struct GlContext {
     pub clear_depth: f64,
     pub draw_calls: u64,
     pub compute_dispatches: u64,
+    pub memory_barriers: u64,
 }
 
 impl GlContext {
@@ -125,6 +131,8 @@ impl GlContext {
             bound_element_buffer: 0,
             bound_ubo: 0,
             bound_ssbo: 0,
+            bound_ssbo_indexed: [0; MAX_SSBO_BINDINGS],
+            bound_ubo_indexed: [0; MAX_SSBO_BINDINGS],
             bound_copy_read_buffer: 0,
             bound_copy_write_buffer: 0,
             bound_tex_2d: 0,
@@ -139,6 +147,7 @@ impl GlContext {
             clear_depth: 1.0,
             draw_calls: 0,
             compute_dispatches: 0,
+            memory_barriers: 0,
         }
     }
 }
@@ -218,6 +227,7 @@ pub struct TextureObject {
     pub immutable: bool,
     pub ever_bound: bool,
     pub upload_count: u64,
+    pub readback_count: u64,
     pub last_subimage_rect: [GLint; 4],
     pub backed_memory_obj: GLuint,
     pub backed_memory_offset: u64,
@@ -241,6 +251,7 @@ impl TextureObject {
             immutable: false,
             ever_bound: false,
             upload_count: 0,
+            readback_count: 0,
             last_subimage_rect: [0; 4],
             backed_memory_obj: 0,
             backed_memory_offset: 0,
@@ -875,6 +886,14 @@ impl GlState {
                 out[0] = ctx_opt.map(|c| c.bound_tex_2d as GLint).unwrap_or(0);
                 1
             }
+            GL_SHADER_STORAGE_BUFFER_BINDING => {
+                out[0] = ctx_opt.map(|c| c.bound_ssbo as GLint).unwrap_or(0);
+                1
+            }
+            GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS => {
+                out[0] = GCL_GL_MAX_SSBO_BINDINGS;
+                1
+            }
             GL_VIEWPORT => {
                 let vp = ctx_opt.map(|c| c.viewport).unwrap_or([0, 0, 1920, 1080]);
                 let n = out.len().min(4);
@@ -1018,6 +1037,46 @@ impl GlState {
             GL_COPY_WRITE_BUFFER => self.contexts[cidx].bound_copy_write_buffer = buffer,
             _ => self.set_error(GL_INVALID_ENUM),
         }
+    }
+
+    pub fn bind_buffer_base(&mut self, target: GLenum, index: GLuint, buffer: GLuint) -> bool {
+        let Some(cidx) = self.current_ctx_idx() else {
+            return false;
+        };
+        if target != GL_SHADER_STORAGE_BUFFER && target != GL_UNIFORM_BUFFER {
+            self.set_error(GL_INVALID_ENUM);
+            return false;
+        }
+        let idx = index as usize;
+        if idx >= MAX_SSBO_BINDINGS {
+            self.set_error(GL_INVALID_VALUE);
+            return false;
+        }
+        if buffer != 0 {
+            let Some(b) = self.buffers.iter_mut().find(|b| b.in_use && b.id == buffer) else {
+                self.set_error(GL_INVALID_OPERATION);
+                return false;
+            };
+            b.target = target;
+            b.ever_bound = true;
+        }
+        if target == GL_SHADER_STORAGE_BUFFER {
+            self.contexts[cidx].bound_ssbo = buffer;
+            self.contexts[cidx].bound_ssbo_indexed[idx] = buffer;
+        } else {
+            self.contexts[cidx].bound_ubo = buffer;
+            self.contexts[cidx].bound_ubo_indexed[idx] = buffer;
+        }
+        true
+    }
+
+    pub fn bound_ssbo_at(&self, index: usize) -> GLuint {
+        if index >= MAX_SSBO_BINDINGS {
+            return 0;
+        }
+        self.current_ctx_idx()
+            .map(|cidx| self.contexts[cidx].bound_ssbo_indexed[index])
+            .unwrap_or(0)
     }
 
     fn bound_buffer_for_target(&self, target: GLenum) -> Option<GLuint> {
@@ -1203,6 +1262,16 @@ impl GlState {
                 if c.bound_copy_write_buffer == id {
                     c.bound_copy_write_buffer = 0;
                 }
+                for slot in &mut c.bound_ssbo_indexed {
+                    if *slot == id {
+                        *slot = 0;
+                    }
+                }
+                for slot in &mut c.bound_ubo_indexed {
+                    if *slot == id {
+                        *slot = 0;
+                    }
+                }
             }
         }
     }
@@ -1320,6 +1389,7 @@ impl GlState {
                 immutable: false,
                 ever_bound: dsa_target != 0,
                 upload_count: 0,
+                readback_count: 0,
                 last_subimage_rect: [0; 4],
                 backed_memory_obj: 0,
                 backed_memory_offset: 0,
@@ -1465,6 +1535,53 @@ impl GlState {
         t.upload_count = t.upload_count.saturating_add(1);
         t.last_subimage_rect = [xoffset, yoffset, width, height];
         true
+    }
+
+    pub fn bound_texture_2d(&self) -> GLuint {
+        self.current_ctx_idx()
+            .map(|cidx| self.contexts[cidx].bound_tex_2d)
+            .unwrap_or(0)
+    }
+
+    pub fn get_tex_image(
+        &mut self,
+        target: GLenum,
+        level: GLint,
+        format: GLenum,
+        pixel_type: GLenum,
+    ) -> Option<GLuint> {
+        if target != GL_TEXTURE_2D {
+            self.set_error(GL_INVALID_ENUM);
+            return None;
+        }
+        if !Self::is_valid_tex_pixel_format(format) || !Self::is_valid_tex_pixel_type(pixel_type) {
+            self.set_error(GL_INVALID_ENUM);
+            return None;
+        }
+        if level < 0 {
+            self.set_error(GL_INVALID_VALUE);
+            return None;
+        }
+        let cidx = self.current_ctx_idx()?;
+        let tid = self.contexts[cidx].bound_tex_2d;
+        if tid == 0 {
+            self.set_error(GL_INVALID_OPERATION);
+            return None;
+        }
+        let Some(t) = self.textures.iter_mut().find(|t| t.in_use && t.id == tid) else {
+            self.set_error(GL_INVALID_OPERATION);
+            return None;
+        };
+        if t.width <= 0 || t.height <= 0 {
+            self.set_error(GL_INVALID_OPERATION);
+            return None;
+        }
+        if level >= t.levels {
+            self.set_error(GL_INVALID_VALUE);
+            return None;
+        }
+        t.readback_count = t.readback_count.saturating_add(1);
+        Some(tid)
     }
 
     pub fn tex_storage_2d(
@@ -2332,6 +2449,57 @@ impl GlState {
             self.contexts[cidx].compute_dispatches =
                 self.contexts[cidx].compute_dispatches.saturating_add(1);
         }
+    }
+
+    pub fn dispatch_compute(&mut self, gx: GLuint, gy: GLuint, gz: GLuint) -> Option<GLuint> {
+        let cidx = self.current_ctx_idx()?;
+        if gx > GCL_GL_MAX_COMPUTE_WORK_GROUP_COUNT
+            || gy > GCL_GL_MAX_COMPUTE_WORK_GROUP_COUNT
+            || gz > GCL_GL_MAX_COMPUTE_WORK_GROUP_COUNT
+        {
+            self.set_error(GL_INVALID_VALUE);
+            return None;
+        }
+        let prog_id = self.contexts[cidx].active_program;
+        if prog_id == 0 {
+            self.set_error(GL_INVALID_OPERATION);
+            return None;
+        }
+        let linked = self
+            .programs
+            .iter()
+            .find(|p| p.in_use && p.id == prog_id)
+            .map(|p| p.linked)
+            .unwrap_or(false);
+        if !linked {
+            self.set_error(GL_INVALID_OPERATION);
+            return None;
+        }
+        if gx == 0 || gy == 0 || gz == 0 {
+            return None;
+        }
+        self.contexts[cidx].compute_dispatches =
+            self.contexts[cidx].compute_dispatches.saturating_add(1);
+        Some(prog_id)
+    }
+
+    pub fn memory_barrier(&mut self, _barriers: GLbitfield) {
+        if let Some(cidx) = self.current_ctx_idx() {
+            self.contexts[cidx].memory_barriers =
+                self.contexts[cidx].memory_barriers.saturating_add(1);
+        }
+    }
+
+    pub fn compute_dispatch_count(&self) -> u64 {
+        self.current_ctx_idx()
+            .map(|cidx| self.contexts[cidx].compute_dispatches)
+            .unwrap_or(0)
+    }
+
+    pub fn memory_barrier_count(&self) -> u64 {
+        self.current_ctx_idx()
+            .map(|cidx| self.contexts[cidx].memory_barriers)
+            .unwrap_or(0)
     }
 }
 

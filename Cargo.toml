@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [workspace]
-members = ["compat", "win/gcl_nvml_rs", "win/gcl_cuda_rs", "win/gcl_video_rs", "win/gcl_intel_rs"]
+members = ["compat", "win/gcl_nvml_rs", "win/gcl_cuda_rs", "win/gcl_video_rs", "win/gcl_intel_rs", "win/gcl_amd_rs"]
 default-members = ["."]
 resolver = "3"
 
@@ -20,6 +20,7 @@ sha2 = { version = "0.11.1", default-features = false }
 ash = { version = "0.38", default-features = false, features = ["loaded"] }
 libloading = "0.8.9"
 gcl_intel_rs = { path = "win/gcl_intel_rs" }
+gcl_amd_rs = { path = "win/gcl_amd_rs" }
 
 [[bin]]
 name = "gcl"

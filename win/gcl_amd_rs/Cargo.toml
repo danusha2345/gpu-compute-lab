@@ -1,0 +1,10 @@
+[package]
+name = "gcl_amd_rs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Standalone AMD RDNA3/RDNA4/CDNA3 (MI300X) HSACO + HIP/HSA AQL/SDMA compute runtime"
+
+[lib]
+name = "gcl_amd_rs"
+crate-type = ["rlib", "staticlib", "cdylib"]

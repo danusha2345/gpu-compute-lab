@@ -63,6 +63,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gcl_amd_rs"
+version = "0.1.0"
+
+[[package]]
 name = "gcl_cuda_rs"
 version = "0.1.0"
 
@@ -83,6 +87,7 @@ name = "gpu-compute-lab"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "gcl_amd_rs",
  "gcl_intel_rs",
  "libloading",
  "sha2",

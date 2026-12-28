@@ -6,7 +6,7 @@ use gpu_compute_lab::{
 use std::process::ExitCode;
 use std::time::Instant;
 
-const USAGE: &str = "usage: gcl list | gcl intel-virt <list|selftest> | gcl check <cuda|opencl|intel-virt> <index> | gcl compare <cuda-index> [words steps pairs] | gcl <vmm|compute-vmm|timeline|crossing> <cuda-index>";
+const USAGE: &str = "usage: gcl list | gcl intel-virt <list|selftest> | gcl amd-virt <list|selftest> | gcl bench [<all|cuda|opencl|vulkan|intel-virt|amd-virt> [index] [words] [steps] [repeats]] | gcl check <cuda|opencl|intel-virt|amd-virt> <index> | gcl compare <cuda-index> [words steps pairs] | gcl <vmm|compute-vmm|timeline|crossing> <cuda-index>";
 
 fn list() -> Result<(), String> {
     let mut any = false;
@@ -46,6 +46,13 @@ fn check(backend: &str, index: usize) -> Result<(), String> {
             "opencl" => Box::new(opencl::Queue::new(index, n)?),
             "intel-virt" => {
                 let queue = gpu_compute_lab::intel::IntelVirtualQueue::new(index, n)?;
+                if runs == 0 {
+                    println!("{}", queue.adapter());
+                }
+                Box::new(queue)
+            }
+            "amd-virt" => {
+                let queue = gpu_compute_lab::amd::AmdVirtualQueue::new(index, n)?;
                 if runs == 0 {
                     println!("{}", queue.adapter());
                 }
@@ -198,6 +205,7 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         [cmd] if cmd == "list" => list(),
+        [cmd, rest @ ..] if cmd == "bench" => gpu_compute_lab::bench::run_cli(rest),
         [cmd, sub] if cmd == "intel-virt" && sub == "list" => {
             for (i, desc) in gpu_compute_lab::intel::virtual_devices().iter().enumerate() {
                 println!("intel-virt {i}: {desc}");
@@ -224,6 +232,34 @@ fn run(args: &[String]) -> Result<(), String> {
                     st.h2g_messages,
                     st.g2h_responses,
                     st.ppgtt_translations
+                );
+            }
+            Ok(())
+        }
+        [cmd, sub] if cmd == "amd-virt" && sub == "list" => {
+            for (i, desc) in gpu_compute_lab::amd::virtual_devices().iter().enumerate() {
+                println!("amd-virt {i}: {desc}");
+            }
+            Ok(())
+        }
+        [cmd, sub] if cmd == "amd-virt" && sub == "selftest" => {
+            let devs = gpu_compute_lab::amd::virtual_devices();
+            if devs.is_empty() {
+                return Err("no virtual AMD devices enumerated".into());
+            }
+            for (i, desc) in devs.iter().enumerate() {
+                let mut q = gpu_compute_lab::amd::AmdVirtualQueue::new(i, 4096)?;
+                let mut data = input(257, 0x55aa ^ (i as u32));
+                let mut expected = data.clone();
+                reference(&mut expected, 11);
+                q.execute(&mut data, 11)?;
+                validate(&data, &expected)?;
+                let st = q.stats();
+                println!(
+                    "PASS amd-virt {i}: {desc} (aql_dispatches={}, sdma_copies={}, gpuvm_walks={})",
+                    st.aql_dispatches,
+                    st.sdma_copies,
+                    st.gpuvm_walks
                 );
             }
             Ok(())

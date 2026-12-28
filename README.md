@@ -1,13 +1,84 @@
-# GPU Compute Lab
+# GPU Compute Lab (`v0.6.0`)
 
-## Архитектура и язык разработки (Rust-first)
+## Архитектура и трёхвендорный Rust-стек (`v0.6.0`, Rust-first)
 
-**Драйвер `gpu-compute-lab` пишется на Rust.**
+**Драйвер `gpu-compute-lab` пишется на Rust и охватывает три вендора GPU: NVIDIA, Intel Xe и AMD RDNA3/RDNA4/CDNA3.**
 
-- **Ядро (kernel-mode):** `no_std`-ядро в `kernel/` (компилируется через `rustc` в `gcl_policy.obj` для Windows KMDF и в объектный файл для Linux).
-- **User-mode и вспомогательные крейты:** Rust-модули в `src/`, `compat/`, `win/gcl_nvml_rs` (динамический NVML, телеметрия, лимиты, частоты, вентиляторы, напряжение, мост Rigel) и `win/gcl_cuda_rs` (условные графы и состояние CUDA-рантайма), линкуемые как `staticlib`/`rlib`.
-- **Граница C:** C используется только как тонкая FFI-прослойка к Windows KMDF/WDF API (`win/gcl_kmdf/driver.c`, `policy_shim.c`), минимальные DLL-обёртки и существующие legacy-файлы (`gcl_hw.c`, `gcl_nvcuda.c`, `gcl_nvml.c`), которые поэтапно переносятся на Rust.
-- **Универсальность:** ноль хардкодов под RTX 3090 / GA102 — возможности и лимиты определяются динамически для любых архитектур (Turing/Ampere/Ada/Hopper/Blackwell, `4..80+ GiB` VRAM). Подробнее см. [AGENTS.md](AGENTS.md) и [win/gcl_kmdf/README.md](win/gcl_kmdf/README.md).
+- **Ядро (`kernel/`, `#![no_std]`):**
+  - NVIDIA (`kernel/policy.rs`, `kernel/gsp*.rs`, `kernel/gr_wire.rs`, `kernel/mmu*.rs`): компилируется через `rustc` в `gcl_policy.obj` для Windows KMDF (`--cfg gcl_hardware`) и в объектный файл для Linux (`gcl_kmd.ko`).
+  - Intel Xe (`kernel/intel_xe.rs`): 57/48-битный PPGTT, GuC CTB H2G/G2H, `COMPUTE_WALKER`, `BCS_MEM_COPY` и дескрипторы Xe2/Xe3P.
+  - AMD GFX (`kernel/amd_gfx.rs`): 4-уровневый GPUVM (`1 GiB / 2 MiB / 64 KiB / 4 KiB`), пакеты HSA AQL, PM4 и SDMA (включая chunked copy ≤ 4 MiB) для RDNA3 / RDNA4 / CDNA3.
+- **User-mode крейты (`win/gcl_*_rs` и `src/`):**
+  - **NVIDIA:** `win/gcl_cuda_rs` (условные графы, `stream_mgr`, `module_mgr`, `vmm_mgr`, управление памятью и VMM в `no_std`), `win/gcl_nvml_rs` (динамический NVML, телеметрия, лимиты, частоты, вентиляторы, напряжение, мост Rigel), `win/gcl_video_rs`.
+  - **Intel Xe:** `win/gcl_intel_rs` (ZEBin ELF64, Level Zero ABI, `VirtualXeBackend` на 16 виртуальных GPU от Alchemist/Flex/Max/Battlemage до Xe3P D270 480 GiB с автоматическим разбиением `BCS_MEM_COPY` > 16 GiB; переключается через `GCL_INTEL_VIRTUAL_XE=1` / `GCL_INTEL_BACKEND=virtual`, собирается в `gcl_intel_rs.dll`), `src/intel.rs` (`IntelVirtualQueue`).
+  - **AMD:** `win/gcl_amd_rs` (HSACO ELF64, HIP/HSA C ABI, `VirtualAmdBackend` на 8 виртуальных GPU: RX 7900 XTX / Pro W7900 / RX 7800 XT / RX 9070 XT / RX 9070 / MI300X 192 GiB / MI300A / MI325X 256 GiB с 4-уровневым GPUVM и xGMI/PCIe P2P), `src/amd.rs` (`AmdVirtualQueue`).
+- **Скелеты KMD для Intel `VEN_8086` и Linux Direct BAR1 P2P:**
+  - **Windows KMDF (`win/gcl_intel_kmd/`):** `intel_kmd.c` / `intel_kmd.inf` / `build_intel_kmd.cmd` (probe BAR0 GTTMMADR + BAR2 LMEM, выбор прошивки `bmg_guc_70.bin` / `xe3p_guc_70.bin`) + C-интеграционный тест `test_ze_loader.c`, динамически загружающий `gcl_intel_rs.dll`.
+  - **Linux KMD (`linux/intel_kmd/`):** `gcl_xe_kmd.c` + `Makefile` (`pci_driver` для `0x8086`, `/dev/gcl_xeN`, `xe/bmg_guc_70.bin` и `xe/xe3p_guc_70.bin`).
+  - **Linux Direct BAR1 P2P (`linux/kmd/`, `linux/libcuda/`):** `gcl_kmd.ko` (`gcl_kmd_linux.c` + `gcl_linux_pal.h`) и `libcuda.so.1` (`gcl_libcuda_linux.c` + `gcl_win_compat.h`) с поддержкой прямого P2P (`P2P=1`) на двух RTX 3090.
+- **Граница C:** C используется как тонкая FFI-прослойка к Windows KMDF/WDF API (`win/gcl_kmdf/driver.c`, `policy_shim.c`), к Linux kernel API (`linux/kmd/gcl_kmd_linux.c`) и как тонкие C ABI-обёртки в `win/gcl_kmdf/gcl_nvcuda.c` над `win/gcl_cuda_rs`.
+- **Универсальность:** ноль хардкодов под RTX 3090 / GA102 — возможности и лимиты определяются динамически для любых архитектур (`4..480 GiB` VRAM). Подробнее см. [AGENTS.md](AGENTS.md) и [win/gcl_kmdf/README.md](win/gcl_kmdf/README.md).
+
+## Сборка, тесты и CLI (`v0.6.0`)
+
+### Модульные и интеграционные тесты Rust
+
+```powershell
+# Основной крейт (`gcl`) и проверка `pci_policy`
+cargo test --lib
+cargo test --test pci_policy
+
+# `no_std` крейты (включайте `--features std` при запуске `cargo test`)
+cargo test -p gcl_cuda_rs --features std
+cargo test -p gcl_nvml_rs --features std
+cargo test -p gcl_video_rs --features std
+
+# Виртуальные стеки Intel Xe и AMD GFX
+cargo test -p gcl_intel_rs
+cargo test -p gcl_amd_rs
+```
+
+### Сборка драйверов, DLL/SO и C-интеграции
+
+```powershell
+# Windows: NVIDIA KMDF (`--cfg gcl_hardware`), nvcuda.dll и Intel Xe KMDF + test_ze_loader.exe
+set GCL_NO_RUSTC= && call win\gcl_kmdf\build.cmd
+win\gcl_kmdf\build_nvcuda.cmd
+cargo build --release -p gcl_intel_rs
+win\gcl_intel_kmd\build_intel_kmd.cmd
+```
+
+```bash
+# Linux (Ubuntu): Direct BAR1 P2P KMD, libcuda.so.1 и Intel Xe KMD skeleton
+bash linux/kmd/build.sh
+bash linux/libcuda/build_libcuda.sh
+make -C /lib/modules/$(uname -r)/build M=/mnt/epyc4tb/gpu-compute-lab/linux/intel_kmd modules
+```
+
+### Примеры CLI (`gcl`)
+
+```powershell
+# Список физических устройств (CUDA / OpenCL / Vulkan)
+cargo run --bin gcl -- list
+
+# Единый верифицированный бенчмарк (`input` -> `ComputeQueue::execute` -> `reference` -> `validate`)
+cargo run --bin gcl -- bench
+cargo run --bin gcl -- bench intel-virt 0 4096 10 3
+cargo run --bin gcl -- bench amd-virt 5 4096 10 3
+cargo run --bin gcl -- bench cuda 0 65537 33 3
+
+# Виртуальный Intel Xe2 / Xe3P (16 GPU, включая D270 480 GiB)
+cargo run --bin gcl -- intel-virt list
+cargo run --bin gcl -- intel-virt selftest
+cargo run --bin gcl -- check intel-virt 0
+
+# Виртуальный AMD RDNA3 / RDNA4 / CDNA3 (8 GPU, включая MI300X 192 GiB)
+cargo run --bin gcl -- amd-virt list
+cargo run --bin gcl -- amd-virt selftest
+cargo run --bin gcl -- check amd-virt 5
+```
+
+## Отчёты по аппаратным и виртуальным сериям
 
 **[Сброс трансляций GR перед первым PUT](docs/native-gr-invalidate.md).** 18 запусков на двух GA102, 55 338 команд без повторения ошибки IOMMU. [IRQ](docs/native-gr-irq.md) и [постоянные очереди](docs/native-persistent.md) проверены в гостевой Linux на виртуальных устройствах.
 
@@ -128,19 +199,21 @@
 - [Очереди и память](docs/queue-vmm.md) — разбор nvdriver, GPFIFO, virtio-gpu и результаты проверки CUDA VMM.
 - [Канал копирования GA10x](docs/channel-ga10x.md) — модель MMU, обработка группы завершений и тот же набор копирований на RTX 3090.
 
-## Состояние на 2026-12-16
+## Состояние на `v0.6.0` (2026-12-28)
 
-Рабочий каталог на win-epyc — `E:\gpu-compute-lab`. Приложение выбирает адаптер по адресу PCI. Формат аппаратной очереди зависит от производителя и поколения.
+Рабочий каталог на win-epyc — `E:\gpu-compute-lab` (Windows 11) / `/mnt/epyc4tb/gpu-compute-lab` (Ubuntu). Приложение выбирает адаптер по адресу PCI или через виртуальные флоты Intel Xe / AMD GFX.
 
 | Часть | Что работает | Ограничение |
 |---|---|---|
+| `win/gcl_kmdf/`, `win/gcl_cuda_rs/` | `gcl_kmdf.sys` (`--cfg gcl_hardware`) + `nvcuda.dll`: менеджеры потоков (`stream_mgr`), модулей (`module_mgr`) и VMM (`vmm_mgr`) перенесены в `no_std` Rust; в `gcl_nvcuda.c` остались тонкие C ABI-обёртки | Аппаратно проверено на двух RTX 3090 (`nv_dispi.inf` 621.47 восстанавливается через `finally`) |
+| `linux/kmd/`, `linux/libcuda/` | `gcl_kmd.ko` и `libcuda.so.1` с поддержкой Linux Direct BAR1 P2P (`P2P=1`) на двух RTX 3090 (`Basalt`, `CUDA 6/6`, `bench_tflops`) | Требует выгрузки штатного модуля `nvidia` на время теста (восстанавливается через `trap EXIT`) |
+| `kernel/intel_xe.rs`, `win/gcl_intel_rs/`, `win/gcl_intel_kmd/`, `linux/intel_kmd/` | Level Zero + ZEBin ELF64, 57/48-bit PPGTT, GuC CTB, `VirtualXeBackend` (`GCL_INTEL_VIRTUAL_XE=1` / `GCL_INTEL_BACKEND=virtual`), разбиение `BCS_MEM_COPY` > 16 GiB (480 GiB D270), C-тест `test_ze_loader.c` и скелеты KMDF/Linux KMD для `VEN_8086` (`bmg_guc_70.bin` / `xe3p_guc_70.bin`) | На стенде нет физического Intel GPU; драйвер `gcl_intel_kmd.sys` собирается без привязки к оборудованию |
+| `kernel/amd_gfx.rs`, `win/gcl_amd_rs/`, `src/amd.rs` | 4-уровневый GPUVM, HSA AQL, PM4, SDMA, HSACO ELF64, HIP/HSA C ABI, `VirtualAmdBackend` (RDNA3 / RDNA4 / CDNA3 MI300X / MI300A / MI325X) и `gcl amd-virt selftest` | Виртуальная модель в Rust (физический AMD GPU на текущем стенде отсутствует); `src/amdgpu/` предназначен для Linux x86_64 DRM |
 | `src/vulkan/` | Вычислительные очереди Vulkan 1.1, повторное использование команд, три буфера на GPU, SPIR-V и подбор размера группы | Аппаратные испытания на AMD и NVIDIA в Windows. В Linux проверен программный Vulkan. Требуется системный драйвер |
 | `compat/src/vk.rs`, `compat/src/vk/compute.rs` | 41 функция Vulkan, повторный запуск записанной команды и прямой доступ к небольшим буферам | Прямое подключение к библиотеке, шесть известных шейдеров, одна очередь. Поддержка CUDA Driver и OpenCL в библиотеке ограничена работой с памятью и устройствами |
 | `src/scheduler`, `src/pipe.rs` | Постоянные вычислительные очереди с динамической раздачей, лимитами пакетов на каждую карту и отменой через `JobEpoch`. Проверены две RTX 3090 на EPYC и связка Radeon с RTX 3090 на двух компьютерах | Через SSH доступны встроенная проверка и локальный тест SHA-256d. Время вызова включает обмен данными |
-| `src/amdgpu/` | Экспериментальный модуль Rust для Linux x86_64. Сам формирует команды копирования SDMA и управляет двумя буферами через libdrm_amdgpu | Проверены кодировщик, декодер, модель завершений и ABI. Аппаратная отправка на AMD ещё не проверена |
-| `kernel/gcl_pci` | Системный драйвер Linux. Rust no_std управляет страницами, очередями и командами. C связывает его с API ядра. В QEMU проверены VGA, EDU, virtio-gpu и модель канала GA10x | На двух GA102 проверены привязка, BOOT0, диагностика прошивки и топология P2P. На GA102 работает собственная подача GPFIFO с копированием через локальную VRAM |
-| `kernel/direct/` | Лабораторный владелец PCI с NVKM, Rust PTE, GPFIFO и C7B5 | На двух GA102 прошли запуск и остановка GSP, локальные и прямые PCIe-копии от 1 байта до 128 КиБ |
-| `src/driver.rs`, `gcl.exe` | Общий API Rust, очередь вычислений, пользовательские ядра, OpenCL 1.2, CUDA и Vulkan 1.1. Для NVIDIA дополнительно Graph, VMM, события и сигналы в VRAM | Проверено на физических AMD Radeon и NVIDIA RTX 3090 в Windows со штатными драйверами. На обеих RTX под Linux проверены CUDA, Vulkan и OpenCL. Intel требует проверки |
+| `kernel/gcl_pci`, `kernel/direct/` | Системный драйвер Linux и лабораторный владелец PCI с NVKM, Rust PTE, GPFIFO и C7B5; в QEMU проверены VGA, EDU, virtio-gpu и модель канала GA10x | На GA102 проверены запуск и остановка GSP, локальные и прямые PCIe-копии |
+| `src/driver.rs`, `src/bench.rs`, `gcl.exe` | Общий API Rust, очередь вычислений, OpenCL 1.2, CUDA, Vulkan 1.1, `intel-virt`, `amd-virt` и единый бенчмарк `gcl bench` с обязательной проверкой каждого прогона | Физические карты NVIDIA на Windows/Linux, виртуальные флоты Intel Xe (16 GPU) и AMD GFX (8 GPU) |
 | `src/nouveau/` | Экспериментальный пользовательский драйвер Linux x86_64 для GA10x. Создаёт канал и объект копирования, формирует команды C7B5, вызывает VM_BIND и EXEC | Проверен тестовый транспорт на memfd. Реальный DRM требует отдельного стенда с Nouveau. В автоматический выбор этот путь не входит |
 
-Модуль Linux не требуется для работы CLI. Сборка Cargo не загружает модуль. Исходники nvdriver хранятся отдельно, собственная сборка от них не зависит. Профилирование, оговорённое в эксперименте 001, остаётся следующим исследованием.
+Модуль Linux не требуется для работы CLI. Сборка Cargo не загружает модуль. Исходники nvdriver хранятся отдельно, собственная сборка от них не зависит.

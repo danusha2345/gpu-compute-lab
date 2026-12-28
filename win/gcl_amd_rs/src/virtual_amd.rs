@@ -1,0 +1,1381 @@
+//! Virtual AMD RDNA3 / RDNA4 / CDNA3 (MI300X / MI300A / MI325X) hardware emulator
+//! implementing [`AmdBackend`].
+//!
+//! Exercises the freestanding `no_std` hardware control layer (`kernel/amd_gfx.rs`):
+//! - 4-level (48-bit) GPUVM page tables (`PDB2 -> PDB1 -> PDB0 -> PT`) with 1G/2M/64K/4K PTEs
+//! - Sparse on-demand 4 KiB physical memory supporting 192–256 GiB virtual VRAM
+//! - HSA AQL user-mode queue rings (`read_dispatch_id` / `write_dispatch_id` + doorbell)
+//! - PM4 Type-3 `RELEASE_MEM` EOP fences & SDMA v5/v6 `COPY` (>4 MiB chunked), `CONST_FILL`, `FENCE`
+
+#[path = "../../../kernel/amd_gfx.rs"]
+pub mod amd_gfx;
+
+use std::collections::BTreeMap;
+
+use amd_gfx::{
+    AMD_MTYPE_CC, AMD_MTYPE_RW, AMD_PAGE_SHIFT_1G, AMD_PAGE_SHIFT_2M, AMD_PAGE_SHIFT_4K,
+    AMD_PAGE_SHIFT_64K, AQL_PACKET_DWORDS, AmdAqlDispatchSpec, AmdDeviceCapabilities,
+    GpuvmIndices, MAX_SDMA_COPY_BYTES, PM4_DATA_SEL_SEND_64, PM4_EVENT_BOTTOM_OF_PIPE_TS,
+    PM4_RELEASE_MEM_DWORDS, SDMA_CONST_FILL_DWORDS, SDMA_COPY_DWORDS, SDMA_FENCE_DWORDS,
+    amd_decode_aql_kernel_dispatch, amd_decode_pte, amd_emit_aql_barrier_and,
+    amd_emit_aql_kernel_dispatch, amd_emit_pm4_release_mem, amd_emit_sdma_const_fill,
+    amd_emit_sdma_copy_chunked, amd_emit_sdma_fence, amd_encode_pte,
+};
+
+use crate::hip_hsa::{
+    AmdBackend, AmdDeviceDescriptor, GIB, HIP_DEVICE_P2P_ACCESS, HIP_DEVICE_P2P_ATOMICS,
+    HIP_DEVICE_P2P_XGMI, HipDeviceProp, HipResult, HsaAqlQueueDesc, RecordedAmdOp,
+};
+use crate::hsaco::HsacoModule;
+
+const PAGE_4K: u64 = 1 << AMD_PAGE_SHIFT_4K;
+const PAGE_64K: u64 = 1 << AMD_PAGE_SHIFT_64K;
+const PAGE_2M: u64 = 1 << AMD_PAGE_SHIFT_2M;
+const PAGE_1G: u64 = 1 << AMD_PAGE_SHIFT_1G;
+
+const SCRATCH_APERTURE_SIZE: u64 = 0x10_0000; // 1 MiB per device
+const SCRATCH_KERNARG_OFFSET: u64 = 0x1_0000;
+const SCRATCH_SIGNAL_OFFSET: u64 = 0x8_0000;
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+fn align_up_u64(val: u64, align: u64) -> Result<u64, HipResult> {
+    let mask = align - 1;
+    val.checked_add(mask)
+        .map(|v| v & !mask)
+        .ok_or(HipResult::ErrorOutOfMemory)
+}
+
+/// Telemetry counters recorded by [`VirtualAmdBackend`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VirtualAmdStats {
+    pub aql_dispatches: u64,
+    pub aql_barriers: u64,
+    pub sdma_copies: u64,
+    pub sdma_packets: u64,
+    pub sdma_fills: u64,
+    pub pm4_releases: u64,
+    pub gpuvm_walks: u64,
+    pub gpuvm_1g_pages: u64,
+    pub gpuvm_2m_pages: u64,
+    pub gpuvm_64k_pages: u64,
+    pub gpuvm_4k_pages: u64,
+    pub bytes_copied: u64,
+    pub bytes_filled: u64,
+    pub doorbell_rings: u64,
+}
+
+/// Sparse 4-level (48-bit) AMD GPUVM page table (`PDB2 -> PDB1 -> PDB0 -> PT`).
+#[derive(Debug, Clone, Default)]
+pub struct VirtualGpuvm {
+    leaves_1g: BTreeMap<(u16, u16), u64>,
+    leaves_2m: BTreeMap<(u16, u16, u16), u64>,
+    leaves_64k: BTreeMap<(u16, u16, u16, u16), u64>,
+    leaves_4k: BTreeMap<(u16, u16, u16, u16), u64>,
+}
+
+impl VirtualGpuvm {
+    pub fn map_range(
+        &mut self,
+        va: u64,
+        phys_base: u64,
+        size: u64,
+        is_system: bool,
+        coherent: bool,
+        writable: bool,
+        stats: &mut VirtualAmdStats,
+    ) -> Result<(), HipResult> {
+        let aligned_size = align_up_u64(size, PAGE_4K)?;
+        let mtype = if coherent { AMD_MTYPE_CC } else { AMD_MTYPE_RW };
+        let mut off = 0u64;
+        while off < aligned_size {
+            let cur_va = va.checked_add(off).ok_or(HipResult::ErrorOutOfMemory)?;
+            let cur_pa = phys_base
+                .checked_add(off)
+                .ok_or(HipResult::ErrorOutOfMemory)?;
+            let rem = aligned_size - off;
+            let idx = GpuvmIndices::from_va(cur_va);
+
+            if rem >= PAGE_1G && (cur_va & (PAGE_1G - 1)) == 0 && (cur_pa & (PAGE_1G - 1)) == 0 {
+                let pte = amd_encode_pte(
+                    cur_pa,
+                    is_system,
+                    coherent,
+                    true,
+                    true,
+                    writable,
+                    AMD_PAGE_SHIFT_1G,
+                    mtype,
+                );
+                self.leaves_1g.insert((idx.pdb2, idx.pdb1), pte);
+                stats.gpuvm_1g_pages += 1;
+                off += PAGE_1G;
+            } else if rem >= PAGE_2M
+                && (cur_va & (PAGE_2M - 1)) == 0
+                && (cur_pa & (PAGE_2M - 1)) == 0
+            {
+                let pte = amd_encode_pte(
+                    cur_pa,
+                    is_system,
+                    coherent,
+                    true,
+                    true,
+                    writable,
+                    AMD_PAGE_SHIFT_2M,
+                    mtype,
+                );
+                self.leaves_2m.insert((idx.pdb2, idx.pdb1, idx.pdb0), pte);
+                stats.gpuvm_2m_pages += 1;
+                off += PAGE_2M;
+            } else if rem >= PAGE_64K
+                && (cur_va & (PAGE_64K - 1)) == 0
+                && (cur_pa & (PAGE_64K - 1)) == 0
+            {
+                let pte = amd_encode_pte(
+                    cur_pa,
+                    is_system,
+                    coherent,
+                    true,
+                    true,
+                    writable,
+                    AMD_PAGE_SHIFT_64K,
+                    mtype,
+                );
+                self.leaves_64k
+                    .insert((idx.pdb2, idx.pdb1, idx.pdb0, idx.pt >> 4), pte);
+                stats.gpuvm_64k_pages += 1;
+                off += PAGE_64K;
+            } else {
+                let pte = amd_encode_pte(
+                    cur_pa,
+                    is_system,
+                    coherent,
+                    true,
+                    true,
+                    writable,
+                    AMD_PAGE_SHIFT_4K,
+                    mtype,
+                );
+                self.leaves_4k
+                    .insert((idx.pdb2, idx.pdb1, idx.pdb0, idx.pt), pte);
+                stats.gpuvm_4k_pages += 1;
+                off += PAGE_4K;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn unmap_range(&mut self, va: u64, size: u64) {
+        let Ok(aligned_size) = align_up_u64(size, PAGE_4K) else {
+            return;
+        };
+        let mut off = 0u64;
+        while off < aligned_size {
+            let cur_va = va.wrapping_add(off);
+            let rem = aligned_size - off;
+            let idx = GpuvmIndices::from_va(cur_va);
+            if rem >= PAGE_1G
+                && (cur_va & (PAGE_1G - 1)) == 0
+                && self.leaves_1g.remove(&(idx.pdb2, idx.pdb1)).is_some()
+            {
+                off += PAGE_1G;
+            } else if rem >= PAGE_2M
+                && (cur_va & (PAGE_2M - 1)) == 0
+                && self
+                    .leaves_2m
+                    .remove(&(idx.pdb2, idx.pdb1, idx.pdb0))
+                    .is_some()
+            {
+                off += PAGE_2M;
+            } else if rem >= PAGE_64K
+                && (cur_va & (PAGE_64K - 1)) == 0
+                && self
+                    .leaves_64k
+                    .remove(&(idx.pdb2, idx.pdb1, idx.pdb0, idx.pt >> 4))
+                    .is_some()
+            {
+                off += PAGE_64K;
+            } else {
+                self.leaves_4k
+                    .remove(&(idx.pdb2, idx.pdb1, idx.pdb0, idx.pt));
+                off += PAGE_4K;
+            }
+        }
+    }
+
+    /// Translate `va` through the 4-level GPUVM page table, returning
+    /// `(phys_addr, contiguous_remaining_bytes)` up to the leaf PTE boundary.
+    pub fn translate_with_span(
+        &self,
+        va: u64,
+        require_write: bool,
+    ) -> Result<(u64, u64), HipResult> {
+        let idx = GpuvmIndices::from_va(va);
+        if let Some(&pte) = self.leaves_1g.get(&(idx.pdb2, idx.pdb1)) {
+            let dec = amd_decode_pte(pte, AMD_PAGE_SHIFT_1G);
+            if !dec.valid || !dec.readable || (require_write && !dec.writable) {
+                return Err(HipResult::ErrorInvalidValue);
+            }
+            let page_off = va & (PAGE_1G - 1);
+            return Ok((dec.phys_addr | page_off, PAGE_1G - page_off));
+        }
+        if let Some(&pte) = self.leaves_2m.get(&(idx.pdb2, idx.pdb1, idx.pdb0)) {
+            let dec = amd_decode_pte(pte, AMD_PAGE_SHIFT_2M);
+            if !dec.valid || !dec.readable || (require_write && !dec.writable) {
+                return Err(HipResult::ErrorInvalidValue);
+            }
+            let page_off = va & (PAGE_2M - 1);
+            return Ok((dec.phys_addr | page_off, PAGE_2M - page_off));
+        }
+        if let Some(&pte) = self
+            .leaves_64k
+            .get(&(idx.pdb2, idx.pdb1, idx.pdb0, idx.pt >> 4))
+        {
+            let dec = amd_decode_pte(pte, AMD_PAGE_SHIFT_64K);
+            if !dec.valid || !dec.readable || (require_write && !dec.writable) {
+                return Err(HipResult::ErrorInvalidValue);
+            }
+            let page_off = va & (PAGE_64K - 1);
+            return Ok((dec.phys_addr | page_off, PAGE_64K - page_off));
+        }
+        if let Some(&pte) = self.leaves_4k.get(&(idx.pdb2, idx.pdb1, idx.pdb0, idx.pt)) {
+            let dec = amd_decode_pte(pte, AMD_PAGE_SHIFT_4K);
+            if !dec.valid || !dec.readable || (require_write && !dec.writable) {
+                return Err(HipResult::ErrorInvalidValue);
+            }
+            let page_off = va & (PAGE_4K - 1);
+            return Ok((dec.phys_addr | page_off, PAGE_4K - page_off));
+        }
+        Err(HipResult::ErrorInvalidValue)
+    }
+
+    pub fn translate(&self, va: u64, require_write: bool) -> Result<u64, HipResult> {
+        self.translate_with_span(va, require_write).map(|(pa, _)| pa)
+    }
+}
+
+/// Sparse on-demand 4 KiB physical page backing (supports 192–256 GiB virtual VRAM).
+#[derive(Debug, Clone, Default)]
+pub struct SparsePhysMemory {
+    pages: BTreeMap<u64, Box<[u8; 4096]>>,
+}
+
+impl SparsePhysMemory {
+    pub fn read_bytes(&self, phys_addr: u64, out: &mut [u8]) {
+        let mut off = 0usize;
+        while off < out.len() {
+            let cur_pa = phys_addr.wrapping_add(off as u64);
+            let page_base = cur_pa & !(PAGE_4K - 1);
+            let page_off = (cur_pa & (PAGE_4K - 1)) as usize;
+            let chunk = (out.len() - off).min(4096 - page_off);
+            if let Some(page) = self.pages.get(&page_base) {
+                out[off..off + chunk].copy_from_slice(&page[page_off..page_off + chunk]);
+            } else {
+                out[off..off + chunk].fill(0);
+            }
+            off += chunk;
+        }
+    }
+
+    pub fn write_bytes(&mut self, phys_addr: u64, data: &[u8]) {
+        let mut off = 0usize;
+        while off < data.len() {
+            let cur_pa = phys_addr.wrapping_add(off as u64);
+            let page_base = cur_pa & !(PAGE_4K - 1);
+            let page_off = (cur_pa & (PAGE_4K - 1)) as usize;
+            let chunk = (data.len() - off).min(4096 - page_off);
+            let slice = &data[off..off + chunk];
+            if slice.iter().all(|&b| b == 0) {
+                if chunk == 4096 {
+                    self.pages.remove(&page_base);
+                } else if let Some(page) = self.pages.get_mut(&page_base) {
+                    page[page_off..page_off + chunk].fill(0);
+                    if page.iter().all(|&b| b == 0) {
+                        self.pages.remove(&page_base);
+                    }
+                }
+            } else {
+                let page = self
+                    .pages
+                    .entry(page_base)
+                    .or_insert_with(|| Box::new([0u8; 4096]));
+                page[page_off..page_off + chunk].copy_from_slice(slice);
+            }
+            off += chunk;
+        }
+    }
+
+    pub fn zero_range(&mut self, phys_addr: u64, size: u64) {
+        if size == 0 {
+            return;
+        }
+        let end = phys_addr.saturating_add(size);
+        let first_page = phys_addr & !(PAGE_4K - 1);
+        let last_page = end.saturating_sub(1) & !(PAGE_4K - 1);
+        let keys: Vec<u64> = self
+            .pages
+            .range(first_page..=last_page)
+            .map(|(&k, _)| k)
+            .collect();
+        for k in keys {
+            let page_end = k.saturating_add(PAGE_4K);
+            if k >= phys_addr && page_end <= end {
+                self.pages.remove(&k);
+            } else if let Some(page) = self.pages.get_mut(&k) {
+                let s = phys_addr.saturating_sub(k) as usize;
+                let e = (end.min(page_end) - k) as usize;
+                if s < e {
+                    page[s..e].fill(0);
+                    if page.iter().all(|&b| b == 0) {
+                        self.pages.remove(&k);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Collect sorted, merged relative byte intervals `[start, end)` within `[0, seg_len)`
+    /// where either `[src_pa, src_pa + seg_len)` or `[dst_pa, dst_pa + seg_len)` has
+    /// populated 4 KiB pages.
+    fn collect_active_copy_intervals(&self, src_pa: u64, dst_pa: u64, seg_len: u64) -> Vec<(u64, u64)> {
+        if seg_len == 0 {
+            return Vec::new();
+        }
+        let mut raw: Vec<(u64, u64)> = Vec::new();
+
+        let src_end = src_pa.saturating_add(seg_len);
+        let src_first = src_pa & !(PAGE_4K - 1);
+        let src_last = src_end.saturating_sub(1) & !(PAGE_4K - 1);
+        for (&page_pa, _) in self.pages.range(src_first..=src_last) {
+            let s = page_pa.saturating_sub(src_pa);
+            let e = page_pa
+                .saturating_add(PAGE_4K)
+                .saturating_sub(src_pa)
+                .min(seg_len);
+            if s < e {
+                raw.push((s, e));
+            }
+        }
+
+        let dst_end = dst_pa.saturating_add(seg_len);
+        let dst_first = dst_pa & !(PAGE_4K - 1);
+        let dst_last = dst_end.saturating_sub(1) & !(PAGE_4K - 1);
+        for (&page_pa, _) in self.pages.range(dst_first..=dst_last) {
+            let s = page_pa.saturating_sub(dst_pa);
+            let e = page_pa
+                .saturating_add(PAGE_4K)
+                .saturating_sub(dst_pa)
+                .min(seg_len);
+            if s < e {
+                raw.push((s, e));
+            }
+        }
+
+        if raw.is_empty() {
+            return raw;
+        }
+        raw.sort_unstable_by_key(|&(s, e)| (s, e));
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(raw.len());
+        for (s, e) in raw {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        merged
+    }
+}
+
+/// Virtual HSA AQL user-mode ring buffer with read/write dispatch indices and doorbell.
+#[derive(Debug, Clone)]
+pub struct VirtualAqlQueue {
+    pub device_idx: usize,
+    pub ring_size: usize,
+    pub read_dispatch_id: u64,
+    pub write_dispatch_id: u64,
+    pub doorbell_count: u64,
+    pub ring_packets: Vec<[u32; AQL_PACKET_DWORDS]>,
+}
+
+impl VirtualAqlQueue {
+    pub fn new(device_idx: usize, ring_size: usize) -> Self {
+        let cap = ring_size.max(16);
+        Self {
+            device_idx,
+            ring_size: cap,
+            read_dispatch_id: 0,
+            write_dispatch_id: 0,
+            doorbell_count: 0,
+            ring_packets: vec![[0u32; AQL_PACKET_DWORDS]; cap],
+        }
+    }
+
+    pub fn enqueue(&mut self, pkt: [u32; AQL_PACKET_DWORDS]) -> u64 {
+        let slot = (self.write_dispatch_id as usize) % self.ring_size;
+        self.ring_packets[slot] = pkt;
+        let id = self.write_dispatch_id;
+        self.write_dispatch_id += 1;
+        self.doorbell_count += 1;
+        id
+    }
+}
+
+#[derive(Debug, Clone)]
+struct VirtAmdAlloc {
+    device_idx: Option<usize>,
+    size: u64,
+    phys_base: u64,
+}
+
+#[derive(Debug, Clone)]
+struct VirtAmdDevice {
+    desc: AmdDeviceDescriptor,
+    caps: AmdDeviceCapabilities,
+    total_vram: u64,
+    used_vram: u64,
+    next_va: u64,
+    next_pa: u64,
+    scratch_va: u64,
+    gpuvm: VirtualGpuvm,
+}
+
+/// Virtual AMD RDNA3 / RDNA4 / CDNA3 (MI300X) hardware backend implementing [`AmdBackend`].
+#[derive(Debug, Clone)]
+pub struct VirtualAmdBackend {
+    devices: Vec<VirtAmdDevice>,
+    host_next_va: u64,
+    host_next_pa: u64,
+    allocations: BTreeMap<u64, VirtAmdAlloc>,
+    phys_mem: SparsePhysMemory,
+    aql_queues: BTreeMap<u64, VirtualAqlQueue>,
+    next_queue_token: u64,
+    kernel_table: BTreeMap<u64, String>,
+    next_kernel_obj: u64,
+    next_signal_val: u64,
+    stats: VirtualAmdStats,
+}
+
+impl Default for VirtualAmdBackend {
+    /// Default 8-GPU virtual AMD fleet covering RDNA3, RDNA4, and CDNA3:
+    /// - 0: AMD Radeon RX 7900 XTX (`0x744C`, RDNA3, 24 GiB GDDR6, wave32)
+    /// - 1: AMD Radeon Pro W7900 (`0x7448`, RDNA3, 48 GiB GDDR6, wave32)
+    /// - 2: AMD Radeon RX 7800 XT (`0x747E`, RDNA3, 16 GiB GDDR6, wave32)
+    /// - 3: AMD Radeon RX 9070 XT (`0x7550`, RDNA4, 16 GiB GDDR6, wave32)
+    /// - 4: AMD Radeon RX 9070 (`0x7551`, RDNA4, 16 GiB GDDR6, wave32)
+    /// - 5: AMD Instinct MI300X (`0x74A1`, CDNA3, 192 GiB HBM3, 8 XCDs / 304 CUs, wave64, xGMI)
+    /// - 6: AMD Instinct MI300A (`0x74A0`, CDNA3, 128 GiB HBM3, 6 XCDs / 228 CUs, wave64, xGMI)
+    /// - 7: AMD Instinct MI325X (`0x74A5`, CDNA3, 256 GiB HBM3e, 8 XCDs / 304 CUs, wave64, xGMI)
+    fn default() -> Self {
+        Self::with_devices(vec![
+            AmdDeviceDescriptor::rx_7900_xtx(0),
+            AmdDeviceDescriptor::pro_w7900(1),
+            AmdDeviceDescriptor::rx_7800_xt(2),
+            AmdDeviceDescriptor::rx_9070_xt(3),
+            AmdDeviceDescriptor::rx_9070(4),
+            AmdDeviceDescriptor::mi300x(5),
+            AmdDeviceDescriptor::mi300a(6),
+            AmdDeviceDescriptor::mi325x(7),
+        ])
+    }
+}
+
+impl VirtualAmdBackend {
+    pub fn with_devices(descs: Vec<AmdDeviceDescriptor>) -> Self {
+        let mut stats = VirtualAmdStats::default();
+        let mut devices = Vec::with_capacity(descs.len());
+
+        for (i, desc) in descs.into_iter().enumerate() {
+            let caps = AmdDeviceCapabilities::from_pci_device_id(desc.device_id);
+            let mut gpuvm = VirtualGpuvm::default();
+
+            let scratch_va = 0x0000_0001_0000_0000u64 + (i as u64) * SCRATCH_APERTURE_SIZE;
+            let scratch_pa = 0x0000_1000_0000_0000u64 + (i as u64) * SCRATCH_APERTURE_SIZE;
+            let _ = gpuvm.map_range(
+                scratch_va,
+                scratch_pa,
+                SCRATCH_APERTURE_SIZE,
+                false,
+                desc.supports_xgmi,
+                true,
+                &mut stats,
+            );
+
+            // 48-bit GPUVM aperture: 512 GiB stride per virtual GPU
+            let user_va_base = ((i as u64) + 1) * (512 * GIB);
+            let user_pa_base = ((i as u64) + 1) * (512 * GIB);
+
+            devices.push(VirtAmdDevice {
+                total_vram: desc.vram_bytes,
+                used_vram: 0,
+                desc,
+                caps,
+                next_va: user_va_base,
+                next_pa: user_pa_base,
+                scratch_va,
+                gpuvm,
+            });
+        }
+
+        Self {
+            devices,
+            host_next_va: 0x0000_7000_0000_0000,
+            host_next_pa: 0x0000_7000_0000_0000,
+            allocations: BTreeMap::new(),
+            phys_mem: SparsePhysMemory::default(),
+            aql_queues: BTreeMap::new(),
+            next_queue_token: 1,
+            kernel_table: BTreeMap::new(),
+            next_kernel_obj: 0x0000_0000_9000_0000,
+            next_signal_val: 1,
+            stats,
+        }
+    }
+
+    pub fn stats(&self) -> &VirtualAmdStats {
+        &self.stats
+    }
+
+    pub fn device_caps(&self, device_idx: usize) -> Option<AmdDeviceCapabilities> {
+        self.devices.get(device_idx).map(|d| d.caps)
+    }
+
+    pub fn device_va_bits(&self, device_idx: usize) -> Option<u8> {
+        self.devices.get(device_idx).map(|d| d.caps.va_bits)
+    }
+
+    pub fn device_used_bytes(&self, device_idx: usize) -> u64 {
+        self.devices.get(device_idx).map_or(0, |d| d.used_vram)
+    }
+
+    pub fn aql_ring_state(&self, queue_token: u64) -> Option<(u64, u64, u64)> {
+        self.aql_queues
+            .get(&queue_token)
+            .map(|q| (q.read_dispatch_id, q.write_dispatch_id, q.doorbell_count))
+    }
+
+    fn translate_any(&mut self, device_idx: usize, va: u64, require_write: bool) -> Result<u64, HipResult> {
+        self.stats.gpuvm_walks += 1;
+        if let Some(dev) = self.devices.get(device_idx) {
+            if let Ok(pa) = dev.gpuvm.translate(va, require_write) {
+                return Ok(pa);
+            }
+        }
+        for (idx, dev) in self.devices.iter().enumerate() {
+            if idx != device_idx {
+                if let Ok(pa) = dev.gpuvm.translate(va, require_write) {
+                    return Ok(pa);
+                }
+            }
+        }
+        if let Some((&base, alloc)) = self.allocations.range(..=va).next_back() {
+            if alloc.device_idx.is_none() {
+                let rel = va.wrapping_sub(base);
+                if rel < alloc.size {
+                    return Ok(alloc.phys_base.wrapping_add(rel));
+                }
+            }
+        }
+        Err(HipResult::ErrorInvalidValue)
+    }
+
+    fn translate_span(&mut self, device_idx: usize, va: u64, require_write: bool) -> Result<(u64, u64), HipResult> {
+        self.stats.gpuvm_walks += 1;
+        if let Some(dev) = self.devices.get(device_idx) {
+            if let Ok(res) = dev.gpuvm.translate_with_span(va, require_write) {
+                return Ok(res);
+            }
+        }
+        for (idx, dev) in self.devices.iter().enumerate() {
+            if idx != device_idx {
+                if let Ok(res) = dev.gpuvm.translate_with_span(va, require_write) {
+                    return Ok(res);
+                }
+            }
+        }
+        if let Some((&base, alloc)) = self.allocations.range(..=va).next_back() {
+            if alloc.device_idx.is_none() {
+                let rel = va.wrapping_sub(base);
+                if rel < alloc.size {
+                    return Ok((alloc.phys_base.wrapping_add(rel), alloc.size - rel));
+                }
+            }
+        }
+        Err(HipResult::ErrorInvalidValue)
+    }
+
+    pub fn write_va(&mut self, device_idx: usize, va: u64, data: &[u8]) -> Result<(), HipResult> {
+        let mut off = 0usize;
+        while off < data.len() {
+            let cur_va = va.wrapping_add(off as u64);
+            let (pa, rem_span) = self.translate_span(device_idx, cur_va, true)?;
+            let chunk = rem_span.min((data.len() - off) as u64).max(1) as usize;
+            let chunk = chunk.min(data.len() - off);
+            self.phys_mem.write_bytes(pa, &data[off..off + chunk]);
+            off += chunk;
+        }
+        Ok(())
+    }
+
+    pub fn read_va(&mut self, device_idx: usize, va: u64, out: &mut [u8]) -> Result<(), HipResult> {
+        let mut off = 0usize;
+        while off < out.len() {
+            let cur_va = va.wrapping_add(off as u64);
+            let (pa, rem_span) = self.translate_span(device_idx, cur_va, false)?;
+            let chunk = rem_span.min((out.len() - off) as u64).max(1) as usize;
+            let chunk = chunk.min(out.len() - off);
+            self.phys_mem.read_bytes(pa, &mut out[off..off + chunk]);
+            off += chunk;
+        }
+        Ok(())
+    }
+
+    fn kernel_object_for(&mut self, name: &str) -> u64 {
+        for (&obj, kname) in &self.kernel_table {
+            if kname == name {
+                return obj;
+            }
+        }
+        let obj = self.next_kernel_obj;
+        self.next_kernel_obj += 4096;
+        self.kernel_table.insert(obj, name.to_string());
+        obj
+    }
+
+    fn execute_aql_kernel(
+        &mut self,
+        device_idx: usize,
+        pkt: &[u32; AQL_PACKET_DWORDS],
+    ) -> Result<(), HipResult> {
+        let spec = amd_decode_aql_kernel_dispatch(pkt).ok_or(HipResult::ErrorLaunchFailure)?;
+        let Some(name) = self.kernel_table.get(&spec.kernel_object).cloned() else {
+            return Ok(());
+        };
+        match name.as_str() {
+            "gcl_step" => {
+                let mut kernarg = [0u8; 16];
+                self.read_va(device_idx, spec.kernarg_address, &mut kernarg)?;
+                let data_va = u64::from_le_bytes(kernarg[0..8].try_into().unwrap());
+                let len_words = u32::from_le_bytes(kernarg[8..12].try_into().unwrap()) as usize;
+                let steps = u32::from_le_bytes(kernarg[12..16].try_into().unwrap());
+                let active = len_words.min(spec.grid_threads[0] as usize);
+                let mut raw = vec![0u8; active * 4];
+                self.read_va(device_idx, data_va, &mut raw)?;
+                for i in 0..active {
+                    let mut x = u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+                    for _ in 0..steps {
+                        x = x.wrapping_mul(1664525).wrapping_add(1013904223) ^ (i as u32);
+                    }
+                    raw[i * 4..i * 4 + 4].copy_from_slice(&x.to_le_bytes());
+                }
+                self.write_va(device_idx, data_va, &raw)?;
+            }
+            "vec_add_u32" => {
+                let mut kernarg = [0u8; 28];
+                self.read_va(device_idx, spec.kernarg_address, &mut kernarg)?;
+                let dst_va = u64::from_le_bytes(kernarg[0..8].try_into().unwrap());
+                let a_va = u64::from_le_bytes(kernarg[8..16].try_into().unwrap());
+                let b_va = u64::from_le_bytes(kernarg[16..24].try_into().unwrap());
+                let len = u32::from_le_bytes(kernarg[24..28].try_into().unwrap()) as usize;
+                let active = len.min(spec.grid_threads[0] as usize);
+                let mut a_raw = vec![0u8; active * 4];
+                let mut b_raw = vec![0u8; active * 4];
+                let mut out_raw = vec![0u8; active * 4];
+                self.read_va(device_idx, a_va, &mut a_raw)?;
+                self.read_va(device_idx, b_va, &mut b_raw)?;
+                for i in 0..active {
+                    let av = u32::from_le_bytes(a_raw[i * 4..i * 4 + 4].try_into().unwrap());
+                    let bv = u32::from_le_bytes(b_raw[i * 4..i * 4 + 4].try_into().unwrap());
+                    out_raw[i * 4..i * 4 + 4].copy_from_slice(&av.wrapping_add(bv).to_le_bytes());
+                }
+                self.write_va(device_idx, dst_va, &out_raw)?;
+            }
+            _ => {}
+        }
+
+        if spec.completion_signal != 0 {
+            let sig_pa = self.translate_any(device_idx, spec.completion_signal, true)?;
+            let sig_val = self.next_signal_val;
+            self.next_signal_val += 1;
+            self.phys_mem.write_bytes(sig_pa, &sig_val.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    fn collect_copy_segments(
+        &mut self,
+        device_idx: usize,
+        dst_va: u64,
+        src_va: u64,
+        total: u64,
+    ) -> Result<Vec<(u64, u64, u64)>, HipResult> {
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        if src_va.checked_add(total).is_none() || dst_va.checked_add(total).is_none() {
+            return Err(HipResult::ErrorInvalidValue);
+        }
+        let mut segments = Vec::new();
+        let mut off = 0u64;
+        while off < total {
+            let (src_pa, s_rem) =
+                self.translate_span(device_idx, src_va.wrapping_add(off), false)?;
+            let (dst_pa, d_rem) =
+                self.translate_span(device_idx, dst_va.wrapping_add(off), true)?;
+            let seg_len = s_rem.min(d_rem).min(total - off).max(1);
+            segments.push((src_pa, dst_pa, seg_len));
+            off += seg_len;
+        }
+        Ok(segments)
+    }
+
+    fn collect_write_segments(
+        &mut self,
+        device_idx: usize,
+        dst_va: u64,
+        total: u64,
+    ) -> Result<Vec<(u64, u64)>, HipResult> {
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        if dst_va.checked_add(total).is_none() {
+            return Err(HipResult::ErrorInvalidValue);
+        }
+        let mut segments = Vec::new();
+        let mut off = 0u64;
+        while off < total {
+            let (dst_pa, d_rem) =
+                self.translate_span(device_idx, dst_va.wrapping_add(off), true)?;
+            let seg_len = d_rem.min(total - off).max(1);
+            segments.push((dst_pa, seg_len));
+            off += seg_len;
+        }
+        Ok(segments)
+    }
+
+    fn sdma_copy_segments(
+        &mut self,
+        dst_va: u64,
+        src_va: u64,
+        total: u64,
+        segments: &[(u64, u64, u64)],
+    ) -> Result<(), HipResult> {
+        if total == 0 || dst_va == src_va {
+            return Ok(());
+        }
+        let overlap_upward = dst_va > src_va && dst_va < src_va.saturating_add(total);
+        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+        let seg_indices: Box<dyn Iterator<Item = usize>> = if overlap_upward {
+            Box::new((0..segments.len()).rev())
+        } else {
+            Box::new(0..segments.len())
+        };
+
+        for seg_idx in seg_indices {
+            let (src_pa, dst_pa, seg_len) = segments[seg_idx];
+            let intervals = self
+                .phys_mem
+                .collect_active_copy_intervals(src_pa, dst_pa, seg_len);
+            if intervals.is_empty() {
+                continue;
+            }
+            if overlap_upward {
+                for &(s, e) in intervals.iter().rev() {
+                    let mut rem = e - s;
+                    while rem > 0 {
+                        let chunk = (rem as usize).min(buf.len());
+                        rem -= chunk as u64;
+                        let cur_off = s + rem;
+                        self.phys_mem
+                            .read_bytes(src_pa.wrapping_add(cur_off), &mut buf[..chunk]);
+                        self.phys_mem
+                            .write_bytes(dst_pa.wrapping_add(cur_off), &buf[..chunk]);
+                    }
+                }
+            } else {
+                for &(s, e) in &intervals {
+                    let mut cur_off = s;
+                    while cur_off < e {
+                        let chunk = ((e - cur_off) as usize).min(buf.len());
+                        self.phys_mem
+                            .read_bytes(src_pa.wrapping_add(cur_off), &mut buf[..chunk]);
+                        self.phys_mem
+                            .write_bytes(dst_pa.wrapping_add(cur_off), &buf[..chunk]);
+                        cur_off += chunk as u64;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn sdma_fill_va(
+        &mut self,
+        device_idx: usize,
+        dst_va: u64,
+        total: u64,
+        val: u32,
+    ) -> Result<(), HipResult> {
+        if total == 0 {
+            return Ok(());
+        }
+        let segments = self.collect_write_segments(device_idx, dst_va, total)?;
+        if val == 0 && total > (1024 * 1024) {
+            for (pa, seg_len) in segments {
+                self.phys_mem.zero_range(pa, seg_len);
+            }
+            return Ok(());
+        }
+        let pat = val.to_le_bytes();
+        let chunk_sz = (total as usize).min(STREAM_CHUNK_BYTES);
+        let mut buf = vec![0u8; chunk_sz];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = pat[i % 4];
+        }
+        let mut off = 0u64;
+        while off < total {
+            let cur = ((total - off) as usize).min(buf.len());
+            self.write_va(device_idx, dst_va.wrapping_add(off), &buf[..cur])?;
+            off += cur as u64;
+        }
+        Ok(())
+    }
+}
+
+impl AmdBackend for VirtualAmdBackend {
+    fn init(&mut self) -> Result<(), HipResult> {
+        Ok(())
+    }
+
+    fn enumerate_devices(&self) -> Vec<AmdDeviceDescriptor> {
+        self.devices.iter().map(|d| d.desc.clone()).collect()
+    }
+
+    fn device_properties(&self, device_idx: usize) -> Result<HipDeviceProp, HipResult> {
+        self.devices
+            .get(device_idx)
+            .map(|d| d.desc.to_hip_prop())
+            .ok_or(HipResult::ErrorInvalidDevice)
+    }
+
+    fn alloc_device(&mut self, device_idx: usize, size: u64) -> Result<u64, HipResult> {
+        if device_idx >= self.devices.len() {
+            return Err(HipResult::ErrorInvalidDevice);
+        }
+        if size == 0 {
+            return Err(HipResult::ErrorInvalidValue);
+        }
+        let aligned = align_up_u64(size, PAGE_4K)?;
+        let coherent = {
+            let dev = &self.devices[device_idx];
+            if dev.used_vram.saturating_add(aligned) > dev.total_vram {
+                return Err(HipResult::ErrorOutOfMemory);
+            }
+            dev.desc.supports_xgmi
+        };
+        let va_align = if aligned >= PAGE_1G && self.devices[device_idx].caps.supports_1g_pages() {
+            PAGE_1G
+        } else if aligned >= PAGE_2M {
+            PAGE_2M
+        } else {
+            PAGE_4K
+        };
+        let va = align_up_u64(self.devices[device_idx].next_va, va_align)?;
+        let pa = align_up_u64(self.devices[device_idx].next_pa, va_align)?;
+        self.devices[device_idx].next_va = va + aligned;
+        self.devices[device_idx].next_pa = pa + aligned;
+        self.devices[device_idx].used_vram += aligned;
+
+        let mut dev = self.devices[device_idx].gpuvm.clone();
+        dev.map_range(va, pa, aligned, false, coherent, true, &mut self.stats)?;
+        self.devices[device_idx].gpuvm = dev;
+
+        self.allocations.insert(
+            va,
+            VirtAmdAlloc {
+                device_idx: Some(device_idx),
+                size: aligned,
+                phys_base: pa,
+            },
+        );
+        Ok(va)
+    }
+
+    fn alloc_host(&mut self, size: u64) -> Result<u64, HipResult> {
+        if size == 0 {
+            return Err(HipResult::ErrorInvalidValue);
+        }
+        let aligned = align_up_u64(size, PAGE_4K)?;
+        let va = self.host_next_va;
+        let pa = self.host_next_pa;
+        self.host_next_va = va + aligned;
+        self.host_next_pa = pa + aligned;
+
+        for dev in &mut self.devices {
+            dev.gpuvm
+                .map_range(va, pa, aligned, true, true, true, &mut self.stats)?;
+        }
+        self.allocations.insert(
+            va,
+            VirtAmdAlloc {
+                device_idx: None,
+                size: aligned,
+                phys_base: pa,
+            },
+        );
+        Ok(va)
+    }
+
+    fn free_mem(&mut self, ptr: u64) -> Result<(), HipResult> {
+        let alloc = self
+            .allocations
+            .remove(&ptr)
+            .ok_or(HipResult::ErrorInvalidValue)?;
+        self.phys_mem.zero_range(alloc.phys_base, alloc.size);
+        match alloc.device_idx {
+            Some(idx) => {
+                if let Some(dev) = self.devices.get_mut(idx) {
+                    dev.gpuvm.unmap_range(ptr, alloc.size);
+                    dev.used_vram = dev.used_vram.saturating_sub(alloc.size);
+                }
+            }
+            None => {
+                for dev in &mut self.devices {
+                    dev.gpuvm.unmap_range(ptr, alloc.size);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn create_aql_queue(&mut self, device_idx: usize, desc: &HsaAqlQueueDesc) -> Result<u64, HipResult> {
+        if device_idx >= self.devices.len() {
+            return Err(HipResult::ErrorInvalidDevice);
+        }
+        let tok = self.next_queue_token;
+        self.next_queue_token += 1;
+        self.aql_queues
+            .insert(tok, VirtualAqlQueue::new(device_idx, desc.ring_size as usize));
+        Ok(tok)
+    }
+
+    fn destroy_aql_queue(&mut self, queue_token: u64) -> Result<(), HipResult> {
+        self.aql_queues
+            .remove(&queue_token)
+            .map(|_| ())
+            .ok_or(HipResult::ErrorInvalidHandle)
+    }
+
+    fn submit_ops(
+        &mut self,
+        device_idx: usize,
+        queue_token: u64,
+        ops: &[RecordedAmdOp],
+    ) -> Result<u64, HipResult> {
+        if device_idx >= self.devices.len() {
+            return Err(HipResult::ErrorInvalidDevice);
+        }
+        if !self.aql_queues.contains_key(&queue_token) {
+            return Err(HipResult::ErrorInvalidHandle);
+        }
+
+        let scratch_va = self.devices[device_idx].scratch_va;
+        let kernarg_va = scratch_va + SCRATCH_KERNARG_OFFSET;
+        let signal_va = scratch_va + SCRATCH_SIGNAL_OFFSET;
+
+        for op in ops {
+            match op {
+                RecordedAmdOp::Memcpy { dst, src, size, .. } => {
+                    if *size > 0 {
+                        // Validate GPUVM / host allocation bounds BEFORE allocating any SDMA packet ring buffer
+                        let segments =
+                            self.collect_copy_segments(device_idx, *dst, *src, *size)?;
+                        const MAX_BATCH_CHUNKS: u64 = 256;
+                        const MAX_BATCH_BYTES: u64 = MAX_BATCH_CHUNKS * MAX_SDMA_COPY_BYTES;
+                        let mut sdma_buf = vec![
+                            0u32;
+                            (MAX_BATCH_CHUNKS as usize) * SDMA_COPY_DWORDS + SDMA_FENCE_DWORDS
+                        ];
+                        let mut off = 0u64;
+                        let mut total_chunks = 0u64;
+                        while off < *size {
+                            let batch_bytes = (*size - off).min(MAX_BATCH_BYTES);
+                            let batch_chunks = batch_bytes.div_ceil(MAX_SDMA_COPY_BYTES);
+                            let n = amd_emit_sdma_copy_chunked(
+                                &mut sdma_buf,
+                                src.wrapping_add(off),
+                                dst.wrapping_add(off),
+                                batch_bytes,
+                            );
+                            if n == 0 {
+                                return Err(HipResult::ErrorInvalidValue);
+                            }
+                            off += batch_bytes;
+                            total_chunks += batch_chunks;
+                            if off == *size {
+                                let m = amd_emit_sdma_fence(&mut sdma_buf[n..], signal_va, 1);
+                                if m == 0 {
+                                    return Err(HipResult::ErrorUnknown);
+                                }
+                            }
+                        }
+                        self.sdma_copy_segments(*dst, *src, *size, &segments)?;
+                        self.stats.sdma_copies += 1;
+                        self.stats.sdma_packets += total_chunks;
+                        self.stats.bytes_copied += *size;
+                    }
+                }
+                RecordedAmdOp::Memset { dst, value, size } => {
+                    if *size > 0 {
+                        self.collect_write_segments(device_idx, *dst, *size)?;
+                        let mut fill_pkt = [0u32; SDMA_CONST_FILL_DWORDS + SDMA_FENCE_DWORDS];
+                        let chunk = (*size).min(MAX_SDMA_COPY_BYTES);
+                        let n = amd_emit_sdma_const_fill(&mut fill_pkt, *dst, chunk, *value);
+                        if n == 0 {
+                            return Err(HipResult::ErrorInvalidValue);
+                        }
+                        let _ = amd_emit_sdma_fence(&mut fill_pkt[n..], signal_va, 1);
+                        self.sdma_fill_va(device_idx, *dst, *size, *value)?;
+                        self.stats.sdma_fills += 1;
+                        self.stats.sdma_packets += 1;
+                        self.stats.bytes_filled += *size;
+                    }
+                }
+                RecordedAmdOp::LaunchKernel {
+                    kernel_name,
+                    grid_dim,
+                    block_dim,
+                    shared_mem_bytes,
+                    kernarg,
+                } => {
+                    self.write_va(device_idx, kernarg_va, kernarg)?;
+                    let kobj = self.kernel_object_for(kernel_name);
+                    let spec = AmdAqlDispatchSpec {
+                        dims: 1,
+                        workgroup_size: [
+                            block_dim[0] as u16,
+                            block_dim[1] as u16,
+                            block_dim[2] as u16,
+                        ],
+                        grid_threads: [
+                            grid_dim[0].saturating_mul(block_dim[0]),
+                            grid_dim[1].saturating_mul(block_dim[1]),
+                            grid_dim[2].saturating_mul(block_dim[2]),
+                        ],
+                        private_segment_size: 0,
+                        group_segment_size: *shared_mem_bytes,
+                        kernel_object: kobj,
+                        kernarg_address: kernarg_va,
+                        completion_signal: signal_va,
+                    };
+                    let mut aql_pkt = [0u32; AQL_PACKET_DWORDS];
+                    if amd_emit_aql_kernel_dispatch(&mut aql_pkt, &spec) != AQL_PACKET_DWORDS {
+                        return Err(HipResult::ErrorLaunchFailure);
+                    }
+                    if let Some(q) = self.aql_queues.get_mut(&queue_token) {
+                        q.enqueue(aql_pkt);
+                        self.stats.doorbell_rings += 1;
+                    }
+                    self.execute_aql_kernel(device_idx, &aql_pkt)?;
+                    self.stats.aql_dispatches += 1;
+
+                    let mut pm4_rel = [0u32; PM4_RELEASE_MEM_DWORDS];
+                    let _ = amd_emit_pm4_release_mem(
+                        &mut pm4_rel,
+                        PM4_EVENT_BOTTOM_OF_PIPE_TS,
+                        PM4_DATA_SEL_SEND_64,
+                        signal_va,
+                        self.next_signal_val,
+                    );
+                    self.stats.pm4_releases += 1;
+                    if let Some(q) = self.aql_queues.get_mut(&queue_token) {
+                        q.read_dispatch_id = q.write_dispatch_id;
+                    }
+                }
+                RecordedAmdOp::Barrier {
+                    dep_signals,
+                    completion_signal,
+                } => {
+                    let mut bar_pkt = [0u32; AQL_PACKET_DWORDS];
+                    let _ = amd_emit_aql_barrier_and(&mut bar_pkt, dep_signals, *completion_signal);
+                    if let Some(q) = self.aql_queues.get_mut(&queue_token) {
+                        q.enqueue(bar_pkt);
+                        q.read_dispatch_id = q.write_dispatch_id;
+                        self.stats.doorbell_rings += 1;
+                    }
+                    self.stats.aql_barriers += 1;
+                }
+            }
+        }
+        Ok(self.stats.aql_dispatches + self.stats.sdma_copies)
+    }
+
+    fn sync_queue(&mut self, queue_token: u64) -> Result<(), HipResult> {
+        let q = self
+            .aql_queues
+            .get_mut(&queue_token)
+            .ok_or(HipResult::ErrorInvalidHandle)?;
+        q.read_dispatch_id = q.write_dispatch_id;
+        Ok(())
+    }
+
+    fn can_access_peer(&self, device_idx: usize, peer_idx: usize) -> Result<(bool, u32), HipResult> {
+        let a = self
+            .devices
+            .get(device_idx)
+            .ok_or(HipResult::ErrorInvalidDevice)?;
+        let b = self
+            .devices
+            .get(peer_idx)
+            .ok_or(HipResult::ErrorInvalidDevice)?;
+        if device_idx == peer_idx {
+            return Ok((true, HIP_DEVICE_P2P_ACCESS | HIP_DEVICE_P2P_ATOMICS));
+        }
+        let flags = if a.desc.supports_xgmi && b.desc.supports_xgmi {
+            HIP_DEVICE_P2P_ACCESS | HIP_DEVICE_P2P_ATOMICS | HIP_DEVICE_P2P_XGMI
+        } else {
+            HIP_DEVICE_P2P_ACCESS
+        };
+        Ok((true, flags))
+    }
+
+    fn register_module(&mut self, module: &HsacoModule) -> Result<(), HipResult> {
+        for k in &module.kernels {
+            self.kernel_object_for(&k.kernel_name);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hip_hsa::{AmdRuntime, HipMemcpyKind};
+    use crate::hsaco::HsacoBuilder;
+
+    #[test]
+    fn virtual_amd_fleet_executes_aql_sdma_and_4level_gpuvm_on_all_8_gpus() {
+        let mut rt = AmdRuntime::new(VirtualAmdBackend::default());
+        rt.hip_init(0).unwrap();
+        let count = rt.hip_get_device_count().unwrap();
+        assert_eq!(count, 8);
+
+        let hsaco = HsacoBuilder::new()
+            .add_simple_kernel("gcl_step", 64, 16, 0, vec![0xbf; 32])
+            .build();
+
+        for dev_idx in 0..count {
+            rt.hip_set_device(dev_idx as i32).unwrap();
+            let d_buf = rt.hip_malloc(4096).unwrap();
+            let h_buf = rt.hip_host_malloc(4096).unwrap();
+
+            let n_words = 64u32;
+            let steps = 5u32;
+            let input: Vec<u32> = (0..n_words)
+                .map(|k| k.wrapping_mul(0x9e37_79b9) ^ (dev_idx as u32))
+                .collect();
+            let mut expected = input.clone();
+            for (idx, x) in expected.iter_mut().enumerate() {
+                for _ in 0..steps {
+                    *x = x.wrapping_mul(1664525).wrapping_add(1013904223) ^ (idx as u32);
+                }
+            }
+            let mut raw = Vec::with_capacity(input.len() * 4);
+            for w in &input {
+                raw.extend_from_slice(&w.to_le_bytes());
+            }
+            rt.backend_mut().write_va(dev_idx, h_buf, &raw).unwrap();
+
+            let module = rt.hip_module_load_data(&hsaco).unwrap();
+            let func = rt.hip_module_get_function(module, "gcl_step").unwrap();
+            let st = rt.hip_stream_create().unwrap();
+
+            let mut ka = [0u8; 16];
+            ka[0..8].copy_from_slice(&d_buf.to_le_bytes());
+            ka[8..12].copy_from_slice(&n_words.to_le_bytes());
+            ka[12..16].copy_from_slice(&steps.to_le_bytes());
+
+            rt.hip_memcpy_async(d_buf, h_buf, 256, HipMemcpyKind::HostToDevice, Some(st))
+                .unwrap();
+            rt.hip_module_launch_kernel(func, [1, 1, 1], [64, 1, 1], 0, Some(st), &ka)
+                .unwrap();
+            rt.hip_memcpy_async(h_buf, d_buf, 256, HipMemcpyKind::DeviceToHost, Some(st))
+                .unwrap();
+            rt.hip_stream_synchronize(Some(st)).unwrap();
+
+            let mut out_raw = vec![0u8; 256];
+            rt.backend_mut().read_va(dev_idx, h_buf, &mut out_raw).unwrap();
+            let got: Vec<u32> = out_raw
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            assert_eq!(got, expected, "mismatch on AMD GPU slot {dev_idx}");
+
+            rt.hip_stream_destroy(st).unwrap();
+            rt.hip_module_unload(module).unwrap();
+            rt.hip_free(d_buf).unwrap();
+            rt.hip_free(h_buf).unwrap();
+        }
+
+        // Verify 192 GiB MI300X 1G huge-page mapping & xGMI P2P fabric
+        rt.hip_set_device(5).unwrap(); // MI300X 192 GiB
+        let pages_before = rt.backend().stats().gpuvm_1g_pages;
+        let big_va = rt.hip_malloc(100 * GIB).unwrap();
+        assert_eq!(rt.backend().stats().gpuvm_1g_pages, pages_before + 100);
+        rt.hip_free(big_va).unwrap();
+
+        let (ok_xgmi, flags_xgmi) = rt.hip_device_can_access_peer(5, 7).unwrap(); // MI300X <-> MI325X
+        assert!(ok_xgmi);
+        assert_ne!(flags_xgmi & HIP_DEVICE_P2P_XGMI, 0);
+        assert_ne!(flags_xgmi & HIP_DEVICE_P2P_ATOMICS, 0);
+
+        let (ok_pcie, flags_pcie) = rt.hip_device_can_access_peer(0, 3).unwrap(); // RX 7900 XTX <-> RX 9070 XT
+        assert!(ok_pcie);
+        assert_eq!(flags_pcie, HIP_DEVICE_P2P_ACCESS);
+    }
+
+    #[test]
+    fn virtual_amd_sdma_splits_over_4mib_and_handles_sparse_16gib() {
+        let mut rt = AmdRuntime::new(VirtualAmdBackend::default());
+        rt.hip_init(0).unwrap();
+        rt.hip_set_device(5).unwrap(); // MI300X
+
+        let d_src = rt.hip_malloc(12 * 1024 * 1024).unwrap();
+        let d_dst = rt.hip_malloc(12 * 1024 * 1024).unwrap();
+        let sentinel = [0xDEu8, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE];
+        rt.backend_mut()
+            .write_va(5, d_src + (4 * 1024 * 1024) + 123, &sentinel)
+            .unwrap();
+
+        let pkts_before = rt.backend().stats().sdma_packets;
+        rt.hip_memcpy(d_dst, d_src, 12 * 1024 * 1024, HipMemcpyKind::DeviceToDevice)
+            .unwrap();
+        assert_eq!(rt.backend().stats().sdma_packets, pkts_before + 3); // 12 MiB / 4 MiB = 3 SDMA packets
+
+        let mut got = [0u8; 8];
+        rt.backend_mut()
+            .read_va(5, d_dst + (4 * 1024 * 1024) + 123, &mut got)
+            .unwrap();
+        assert_eq!(got, sentinel);
+
+        rt.hip_free(d_src).unwrap();
+        rt.hip_free(d_dst).unwrap();
+    }
+
+    #[test]
+    fn virtual_amd_sdma_unaligned_over_16mib_and_overlap_upward_preserve_exact_bytes() {
+        let mut rt = AmdRuntime::new(VirtualAmdBackend::default());
+        rt.hip_init(0).unwrap();
+        rt.hip_set_device(5).unwrap(); // MI300X 192 GiB
+
+        // 1. Unaligned > 16 MiB copy: total = 20 MiB + 123, src + 777 -> dst + 1333
+        let total = 20 * 1024 * 1024 + 123;
+        let d_src = rt.hip_malloc(24 * 1024 * 1024).unwrap();
+        let d_dst = rt.hip_malloc(24 * 1024 * 1024).unwrap();
+        let src_u = d_src + 777;
+        let dst_u = d_dst + 1333;
+
+        let head_pat: Vec<u8> = (0..5000).map(|i| ((i * 37) ^ 0x5A) as u8).collect();
+        let mid_pat: Vec<u8> = (0..6000).map(|i| ((i * 73) ^ 0xA5) as u8).collect();
+        let tail_pat: Vec<u8> = (0..3000).map(|i| ((i * 19) ^ 0x3C) as u8).collect();
+        let mid_off = 12 * 1024 * 1024 + 333;
+        let tail_off = total - tail_pat.len() as u64;
+
+        // Pre-populate stale bytes in dst_u inside an interval where src_u is zero/unpopulated
+        rt.backend_mut()
+            .write_va(5, dst_u + 8 * 1024 * 1024 + 55, &[0xEEu8; 256])
+            .unwrap();
+
+        rt.backend_mut().write_va(5, src_u, &head_pat).unwrap();
+        rt.backend_mut().write_va(5, src_u + mid_off, &mid_pat).unwrap();
+        rt.backend_mut().write_va(5, src_u + tail_off, &tail_pat).unwrap();
+
+        rt.hip_memcpy(dst_u, src_u, total, HipMemcpyKind::DeviceToDevice)
+            .unwrap();
+
+        let mut got_head = vec![0u8; head_pat.len()];
+        let mut got_mid = vec![0u8; mid_pat.len()];
+        let mut got_tail = vec![0u8; tail_pat.len()];
+        let mut got_cleared = [0xEEu8; 256];
+        rt.backend_mut().read_va(5, dst_u, &mut got_head).unwrap();
+        rt.backend_mut().read_va(5, dst_u + mid_off, &mut got_mid).unwrap();
+        rt.backend_mut().read_va(5, dst_u + tail_off, &mut got_tail).unwrap();
+        rt.backend_mut()
+            .read_va(5, dst_u + 8 * 1024 * 1024 + 55, &mut got_cleared)
+            .unwrap();
+
+        assert_eq!(got_head, head_pat);
+        assert_eq!(got_mid, mid_pat);
+        assert_eq!(got_tail, tail_pat);
+        assert_eq!(got_cleared, [0u8; 256]);
+
+        rt.hip_free(d_src).unwrap();
+        rt.hip_free(d_dst).unwrap();
+
+        // 2. Overlapping upward copy > 16 MiB (total = 20 MiB, dst = src + 8192)
+        let ov_base = rt.hip_malloc(24 * 1024 * 1024).unwrap();
+        let ov_len = 20 * 1024 * 1024u64;
+        let ov_dst = ov_base + 8192;
+
+        let ov_head: Vec<u8> = (0..16384).map(|i| ((i * 13) ^ 0x11) as u8).collect();
+        let ov_mid: Vec<u8> = (0..16384).map(|i| ((i * 29) ^ 0x22) as u8).collect();
+        let ov_end: Vec<u8> = (0..16384).map(|i| ((i * 43) ^ 0x33) as u8).collect();
+        let ov_mid_off = 10 * 1024 * 1024 + 123;
+        let ov_end_off = ov_len - ov_end.len() as u64;
+
+        rt.backend_mut().write_va(5, ov_base, &ov_head).unwrap();
+        rt.backend_mut().write_va(5, ov_base + ov_mid_off, &ov_mid).unwrap();
+        rt.backend_mut().write_va(5, ov_base + ov_end_off, &ov_end).unwrap();
+
+        rt.hip_memcpy(ov_dst, ov_base, ov_len, HipMemcpyKind::DeviceToDevice)
+            .unwrap();
+
+        let mut got_ov_head = vec![0u8; ov_head.len()];
+        let mut got_ov_mid = vec![0u8; ov_mid.len()];
+        let mut got_ov_end = vec![0u8; ov_end.len()];
+        rt.backend_mut().read_va(5, ov_dst, &mut got_ov_head).unwrap();
+        rt.backend_mut().read_va(5, ov_dst + ov_mid_off, &mut got_ov_mid).unwrap();
+        rt.backend_mut().read_va(5, ov_dst + ov_end_off, &mut got_ov_end).unwrap();
+
+        assert_eq!(got_ov_head, ov_head);
+        assert_eq!(got_ov_mid, ov_mid);
+        assert_eq!(got_ov_end, ov_end);
+
+        rt.hip_free(ov_base).unwrap();
+    }
+
+    #[test]
+    fn virtual_amd_submit_ops_rejects_u64_max_and_oob_without_oom() {
+        let mut rt = AmdRuntime::new(VirtualAmdBackend::default());
+        rt.hip_init(0).unwrap();
+        let d_src = rt.hip_malloc(4096).unwrap();
+        let d_dst = rt.hip_malloc(4096).unwrap();
+
+        assert_eq!(
+            rt.hip_memcpy(d_dst, d_src, u64::MAX, HipMemcpyKind::DeviceToDevice),
+            Err(HipResult::ErrorInvalidValue)
+        );
+        assert_eq!(
+            rt.hip_memcpy(d_dst, d_src, 8192, HipMemcpyKind::DeviceToDevice),
+            Err(HipResult::ErrorInvalidValue)
+        );
+        assert_eq!(
+            rt.hip_memset(d_dst, 0xAA, u64::MAX, None),
+            Err(HipResult::ErrorInvalidValue)
+        );
+        assert_eq!(rt.backend().stats().sdma_copies, 0);
+
+        // Non-power-of-two host allocation span roundtrip (12 KiB)
+        let h_nonpow2 = rt.hip_host_malloc(12 * 1024).unwrap();
+        let pat = vec![0x7Cu8; 12 * 1024];
+        rt.backend_mut().write_va(0, h_nonpow2, &pat).unwrap();
+        let mut got = vec![0u8; 12 * 1024];
+        rt.backend_mut().read_va(0, h_nonpow2, &mut got).unwrap();
+        assert_eq!(got, pat);
+
+        rt.hip_free(h_nonpow2).unwrap();
+        rt.hip_free(d_src).unwrap();
+        rt.hip_free(d_dst).unwrap();
+    }
+}

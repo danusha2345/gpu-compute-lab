@@ -2,8 +2,12 @@
 //! The standalone GCL6 Linux guest client exposes a separate copy queue.
 #[cfg(not(target_pointer_width = "64"))]
 compile_error!("Only 64-bit hosts are supported");
+pub mod amd;
+#[path = "../kernel/amd_gfx.rs"]
+pub mod amd_gfx;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod amdgpu;
+pub mod bench;
 pub mod cuda;
 pub mod driver;
 pub mod fabric;

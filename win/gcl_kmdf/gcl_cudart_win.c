@@ -18,8 +18,35 @@ extern int32_t gcl_cuda_rs_elf64_find_section(const uint8_t *elf, size_t elf_len
 extern int32_t gcl_cuda_rs_elf_info_parse_fn(const uint8_t *data, size_t len, uint32_t local_sz, void *out_params, uint32_t max_params, gcl_rs_elf_info_summary *out_summary);
 extern int32_t gcl_cuda_rs_arch_profile_for_boot0(uint32_t boot0, gcl_rs_arch_profile *out_prof);
 extern int32_t gcl_cuda_rs_format_gpu_name(uint16_t vid, uint16_t did, uint8_t *out_buf, size_t out_cap, int32_t *out_clk_khz, int32_t *out_mclk_khz);
-extern int32_t gcl_cuda_rs_device_get_attribute(const gcl_rs_dev_attr_info *info, int32_t attrib);
 extern void gcl_cuda_rs_pack_launch_params(uint8_t *out_params, size_t out_cap, const void *kparams, uint32_t nparams, const void *const *kernel_params, const void *const *extra, uint32_t *io_param_bytes);
+
+typedef struct { size_t total_global_mem; int32_t clk_khz, cc_major, cc_minor, max_smem_per_sm, max_smem_optin; } gcl_cudart_rs_dev_prop_input;
+typedef struct { size_t buf_sz, alloc_sz; int32_t use_double_buf; } gcl_cudart_rs_p2p_plan;
+typedef struct { uint64_t magic; uint32_t grid[3], block[3], shared_bytes, regs, lmem_bytes, prog_id, buf_count, param_bytes; } gcl_cudart_rs_launch_hdr;
+extern int32_t gcl_cudart_rs_cu_result_to_cuda_error(int32_t cu_res);
+extern const char *gcl_cudart_rs_get_error_name(int32_t err);
+extern const char *gcl_cudart_rs_get_error_string(int32_t err);
+extern int32_t gcl_cudart_rs_runtime_version(void);
+extern int32_t gcl_cudart_rs_driver_version(void);
+extern void gcl_cudart_rs_sanitize_hw_topology(int32_t *sm_count, int32_t *l2_bytes, int32_t *bus_width);
+extern int32_t gcl_cudart_rs_fill_device_prop(void *out, const uint8_t *dev_name, size_t dev_name_cap, const gcl_cudart_rs_dev_prop_input *inp);
+extern int32_t gcl_cudart_rs_device_get_attribute(const gcl_rs_dev_attr_info *info, int32_t attr);
+extern int32_t gcl_cudart_rs_route_memcpy(int32_t kind, int32_t dst_is_dev, int32_t src_is_dev, int32_t hw_ready);
+extern size_t gcl_cudart_rs_next_xfer_chunk(size_t remaining);
+extern size_t gcl_cudart_rs_align_host_alloc_size(size_t size);
+extern int32_t gcl_cudart_rs_plan_p2p_staging(size_t count, gcl_cudart_rs_p2p_plan *out);
+extern size_t gcl_cudart_rs_memset_d2d_seed_size(size_t count, int32_t hw_ready);
+extern size_t gcl_cudart_rs_memset_d2d_next_step(size_t count, size_t filled);
+extern uint32_t gcl_cudart_rs_cur_max_arch(int32_t cc_major, int32_t cc_minor);
+extern uint32_t gcl_cudart_rs_next_prog_slot_id(uint32_t next_slot);
+extern int32_t gcl_cudart_rs_prepare_launch_header(gcl_cudart_rs_launch_hdr *out, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, uint32_t by, uint32_t bz, size_t dynamic_shmem, uint32_t kern_shmem, uint32_t regs, uint32_t lmem_bytes, uint32_t prog_id, uint32_t param_bytes);
+extern int32_t gcl_cudart_rs_occupancy_max_active_blocks_per_sm(int32_t cc_major, int32_t cc_minor, int32_t block_size, size_t dynamic_smem_bytes, size_t static_smem_bytes, int32_t regs_per_thread);
+extern int32_t gcl_cudart_rs_find_buf_on_dev(const void *bufs, size_t nbufs, uint64_t addr, int32_t dev, uint64_t *out_off);
+extern int32_t gcl_cudart_rs_find_buf_any(const void *bufs, size_t nbufs, uint64_t addr, int32_t cur_dev, int32_t ndevs, uint64_t *out_off);
+extern int32_t gcl_cudart_rs_event_elapsed_ms(int64_t start_ts, int32_t start_recorded, int64_t end_ts, int32_t end_recorded, int64_t freq, float *out_ms);
+extern int32_t gcl_cudart_rs_check_peer_access(int32_t device, int32_t peer_device, int32_t ndevs, int32_t *out_can_access);
+extern int32_t gcl_cudart_rs_validate_peer_toggle(int32_t cur_dev, int32_t peer_device, int32_t ndevs, int32_t disallow_self);
+extern size_t gcl_cudart_rs_fatbin_checked_span(const uint8_t *fb);
 
 #define DLLEXPORT __declspec(dllexport)
 typedef int cudaError_t;
@@ -48,6 +75,8 @@ struct cudaDeviceProp_min {
     int minor;
     uint8_t pad[128];
 };
+typedef char gcl_rt_devprop_size_check[(sizeof(struct cudaDeviceProp_min) == 496) ? 1 : -1];
+typedef char gcl_rt_launchhdr_size_check[(sizeof(gcl_cudart_rs_launch_hdr) == 56) ? 1 : -1];
 
 #define GCL_MAX_DEVS    8
 #define GCL_MAX_BUFS    2048
@@ -56,6 +85,7 @@ struct cudaDeviceProp_min {
 #define GCL_MAX_STREAMS 64
 
 struct gcl_win_buf { uint32_t id; uint64_t va; size_t len; int dev; int used; };
+typedef char gcl_rt_winbuf_size_check[(sizeof(struct gcl_win_buf) == 32) ? 1 : -1];
 struct gcl_dev_ctx {
     HANDLE h;
     uint64_t hw_ready;
@@ -239,9 +269,7 @@ static int ensure_open(void) {
                 gcl_cuda_rs_format_gpu_name(vid, did, (uint8_t *)dc->dev_name, sizeof(dc->dev_name), &def_clk, &def_mclk);
                 dc->clk_khz = def_clk;
                 dc->mclk_khz = def_mclk;
-                if (dc->sm_count <= 0) dc->sm_count = 68;
-                if (dc->l2_bytes <= 0) dc->l2_bytes = 4194304;
-                if (dc->bus_width <= 0) dc->bus_width = 256;
+                gcl_cudart_rs_sanitize_hw_topology(&dc->sm_count, &dc->l2_bytes, &dc->bus_width);
             }
             g_ndevs++;
         }
@@ -314,25 +342,13 @@ static int gcl_flush_all_streams(void) {
 }
 
 static struct gcl_win_buf *find_buf_dev(const void *p, int dev, uint64_t *off) {
-    uint64_t a = (uint64_t)(uintptr_t)p;
-    for (int i = 0; i < GCL_MAX_BUFS; i++) {
-        if (g_bufs[i].used && g_bufs[i].dev == dev && a >= g_bufs[i].va && a < g_bufs[i].va + g_bufs[i].len) {
-            if (off) *off = a - g_bufs[i].va;
-            return &g_bufs[i];
-        }
-    }
-    return NULL;
+    int idx = gcl_cudart_rs_find_buf_on_dev(g_bufs, GCL_MAX_BUFS, (uint64_t)(uintptr_t)p, dev, off);
+    return (idx >= 0) ? &g_bufs[idx] : NULL;
 }
 
 static struct gcl_win_buf *find_buf(const void *p, uint64_t *off) {
-    struct gcl_win_buf *b = find_buf_dev(p, g_cur_dev, off);
-    if (b) return b;
-    for (int d = 0; d < g_ndevs; d++) {
-        if (d == g_cur_dev) continue;
-        b = find_buf_dev(p, d, off);
-        if (b) return b;
-    }
-    return NULL;
+    int idx = gcl_cudart_rs_find_buf_any(g_bufs, GCL_MAX_BUFS, (uint64_t)(uintptr_t)p, g_cur_dev, g_ndevs, off);
+    return (idx >= 0) ? &g_bufs[idx] : NULL;
 }
 
 static int gcl_lz4_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_len) {
@@ -340,10 +356,10 @@ static int gcl_lz4_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, 
 }
 
 static uint32_t gcl_rt_cur_max_arch(void) {
-    if (g_cur_dev >= 0 && g_cur_dev < g_ndevs && g_devs[g_cur_dev].cc_major > 0) {
-        return (uint32_t)(g_devs[g_cur_dev].cc_major * 10 + g_devs[g_cur_dev].cc_minor);
+    if (g_cur_dev >= 0 && g_cur_dev < g_ndevs) {
+        return gcl_cudart_rs_cur_max_arch(g_devs[g_cur_dev].cc_major, g_devs[g_cur_dev].cc_minor);
     }
-    return 86U;
+    return gcl_cudart_rs_cur_max_arch(0, 0);
 }
 
 static void resolve_fatbin_for_arch(struct fatbin_rec *rec, uint32_t max_arch) {
@@ -444,7 +460,7 @@ static int ensure_kern_slot(struct gcl_kern *k) {
     uint32_t cur_arch = gcl_rt_cur_max_arch();
     if (k->loaded && k->loaded_arch == cur_arch && k->prog_id >= 1 && k->prog_id <= GCL_MAX_PROGS && g_slot_owner[k->prog_id - 1] == k)
         return 0;
-    uint32_t target_id = (g_next_slot % GCL_MAX_PROGS) + 1U;
+    uint32_t target_id = gcl_cudart_rs_next_prog_slot_id(g_next_slot);
     for (int s = 0; s < GCL_MAX_STREAMS; ++s) {
         if (!g_streams[s].nbatch) continue;
         for (uint32_t i = 0; i < g_streams[s].nbatch; ++i) {
@@ -462,9 +478,7 @@ DLLEXPORT void **__cudaRegisterFatBinary(void *fatCubin) {
     uint64_t fb_addr = 0;
     if (rec && fatCubin && gcl_cuda_rs_fatbin_wrapper_target((const uint8_t *)fatCubin, 16U, &fb_addr) && fb_addr) {
         const uint8_t *fb = (const uint8_t *)(uintptr_t)fb_addr;
-        uint16_t hsz = (*(const uint32_t *)fb == 0xba55ed50U) ? *(const uint16_t *)(fb + 6) : 0U;
-        uint64_t fsz = (hsz >= 16U) ? *(const uint64_t *)(fb + 8) : 0ULL;
-        size_t span = (hsz >= 16U && fsz <= (size_t)-1 - hsz) ? ((size_t)hsz + (size_t)fsz) : 0U;
+        size_t span = gcl_cudart_rs_fatbin_checked_span(fb);
         gcl_rs_fatbin_hdr hdr = {0};
         if (span >= 16U && gcl_cuda_rs_fatbin_parse_header(fb, span, &hdr)) {
             rec->fb = fb;
@@ -523,6 +537,13 @@ DLLEXPORT cudaError_t cudaLaunchKernel(const void *func, dim3 gridDim, dim3 bloc
         if (g_kerns[i].host_fun == func) { k = &g_kerns[i]; break; }
     }
     if (!k || ensure_kern_slot(k) != 0) { LeaveCriticalSection(&g_cs); return cudaErrorInvalidValue; }
+    gcl_cudart_rs_launch_hdr lhdr = {0};
+    if (!gcl_cudart_rs_prepare_launch_header(&lhdr, gridDim.x, gridDim.y, gridDim.z,
+                                             blockDim.x, blockDim.y, blockDim.z,
+                                             sharedMem, k->shmem, k->regs, k->lmem, k->prog_id, k->param_bytes)) {
+        LeaveCriticalSection(&g_cs);
+        return cudaErrorInvalidValue;
+    }
     if (g_capturing) {
         if (g_cap_buf.nops >= g_cap_buf.cap) {
             uint32_t ncap = g_cap_buf.cap ? g_cap_buf.cap * 2U : 256U;
@@ -534,11 +555,7 @@ DLLEXPORT cudaError_t cudaLaunchKernel(const void *func, dim3 gridDim, dim3 bloc
         g_cap_buf.kern[g_cap_buf.nops] = k;
         GCL6_LAUNCH_EX *ex = &g_cap_buf.ops[g_cap_buf.nops++];
         memset(ex, 0, sizeof(*ex));
-        ex->magic = GCL6_MAGIC;
-        ex->grid[0] = gridDim.x; ex->grid[1] = gridDim.y; ex->grid[2] = gridDim.z;
-        ex->block[0] = blockDim.x; ex->block[1] = blockDim.y; ex->block[2] = blockDim.z;
-        ex->shared_bytes = sharedMem ? (uint32_t)sharedMem : k->shmem;
-        ex->regs = k->regs; ex->lmem_bytes = k->lmem; ex->prog_id = k->prog_id; ex->param_bytes = k->param_bytes;
+        memcpy(ex, &lhdr, sizeof(lhdr));
         gcl_cuda_rs_pack_launch_params(ex->params, 384U, k->kp, (uint32_t)k->nparams, (const void *const *)args, NULL, &ex->param_bytes);
         LeaveCriticalSection(&g_cs);
         return cudaSuccess;
@@ -546,11 +563,7 @@ DLLEXPORT cudaError_t cudaLaunchKernel(const void *func, dim3 gridDim, dim3 bloc
     struct gcl_stream *st = get_stream(stream);
     GCL6_LAUNCH_EX *ex = &st->batch[st->nbatch++];
     memset(ex, 0, sizeof(*ex));
-    ex->magic = GCL6_MAGIC;
-    ex->grid[0] = gridDim.x; ex->grid[1] = gridDim.y; ex->grid[2] = gridDim.z;
-    ex->block[0] = blockDim.x; ex->block[1] = blockDim.y; ex->block[2] = blockDim.z;
-    ex->shared_bytes = sharedMem ? (uint32_t)sharedMem : k->shmem;
-    ex->regs = k->regs; ex->lmem_bytes = k->lmem; ex->prog_id = k->prog_id; ex->param_bytes = k->param_bytes;
+    memcpy(ex, &lhdr, sizeof(lhdr));
     gcl_cuda_rs_pack_launch_params(ex->params, 384U, k->kp, (uint32_t)k->nparams, (const void *const *)args, NULL, &ex->param_bytes);
     int rc = (st->nbatch == GCL_MAX_BATCH) ? gcl_flush_stream(st) : 0;
     LeaveCriticalSection(&g_cs);
@@ -609,8 +622,6 @@ DLLEXPORT cudaError_t cudaMemGetInfo(size_t *freeB, size_t *totalB) {
 DLLEXPORT cudaError_t cudaGetDeviceProperties(struct cudaDeviceProp_min *prop, int dev) {
     if (!prop || ensure_open() != 0 || dev < 0 || dev >= g_ndevs) return cudaErrorInvalidValue;
     const struct gcl_dev_ctx *d = &g_devs[dev];
-    memset(prop, 0, sizeof(*prop));
-    snprintf(prop->name, sizeof(prop->name), "%s", d->dev_name[0] ? d->dev_name : "NVIDIA GPU");
     uint64_t tot = 0, fre = 0;
     EnterCriticalSection(&g_cs);
     int prev = g_cur_dev;
@@ -618,16 +629,8 @@ DLLEXPORT cudaError_t cudaGetDeviceProperties(struct cudaDeviceProp_min *prop, i
     win_req(GCL6_OP_MEM_INFO, 0, &tot, &fre);
     select_dev_unlocked(prev);
     LeaveCriticalSection(&g_cs);
-    prop->totalGlobalMem = (size_t)tot;
-    prop->sharedMemPerBlock = 49152; prop->regsPerBlock = 65536; prop->warpSize = 32;
-    prop->memPitch = 0x7fffffff;
-    prop->maxThreadsPerBlock = 1024;
-    prop->maxThreadsDim[0] = 1024; prop->maxThreadsDim[1] = 1024; prop->maxThreadsDim[2] = 64;
-    prop->maxGridSize[0] = 0x7fffffff; prop->maxGridSize[1] = 65535; prop->maxGridSize[2] = 65535;
-    prop->clockRate = d->clk_khz;
-    prop->totalConstMem = 65536;
-    prop->major = d->cc_major ? d->cc_major : 8;
-    prop->minor = d->cc_major ? d->cc_minor : 6;
+    gcl_cudart_rs_dev_prop_input inp = { (size_t)tot, d->clk_khz, d->cc_major, d->cc_minor, d->max_smem_per_sm, d->max_smem_optin };
+    gcl_cudart_rs_fill_device_prop(prop, (const uint8_t *)d->dev_name, sizeof(d->dev_name), &inp);
     return cudaSuccess;
 }
 DLLEXPORT cudaError_t cudaGetDeviceProperties_v2(struct cudaDeviceProp_min *prop, int dev) {
@@ -664,7 +667,8 @@ DLLEXPORT cudaError_t cudaFree(void *devPtr) {
 }
 DLLEXPORT cudaError_t cudaMallocHost(void **ptr, size_t size) {
     if (!ptr || ensure_open() != 0) return cudaErrorInvalidValue;
-    size_t asz = ((size ? size : 4096) + 4095) & ~(size_t)4095;
+    size_t asz = gcl_cudart_rs_align_host_alloc_size(size);
+    if (!asz) return cudaErrorMemoryAllocation;
     void *p = _aligned_malloc(asz, 4096);
     if (!p) return cudaErrorMemoryAllocation;
     memset(p, 0, asz);
@@ -690,16 +694,17 @@ DLLEXPORT cudaError_t cudaFreeHost(void *ptr) {
     return cudaSuccess;
 }
 DLLEXPORT cudaError_t cudaMemcpy(void *dst, const void *src, size_t count, int kind) {
-    (void)kind;
     if (!count || ensure_open() != 0) return count ? cudaErrorInvalidValue : cudaSuccess;
     cudaDeviceSynchronize();
     uint64_t od = 0, os = 0;
     struct gcl_win_buf *bd = find_buf(dst, &od);
     struct gcl_win_buf *bs = find_buf(src, &os);
-    if (bd && !bs) {
+    int route = gcl_cudart_rs_route_memcpy(kind, bd != NULL, bs != NULL, g_hw_ready != 0);
+    if (route < 0) return cudaErrorInvalidValue;
+    if (route == 1) {
         size_t done = 0;
         while (done < count) {
-            size_t ch = (count - done) > (64ULL << 20) ? (64ULL << 20) : (count - done);
+            size_t ch = gcl_cudart_rs_next_xfer_chunk(count - done);
             GCL6_VRAM_XFER xf = { GCL6_MAGIC, bd->id, GCL6_XFER_STAGE_H2D, od + done, ch, (uint64_t)(uintptr_t)((const uint8_t *)src + done), 0 };
             DWORD ret = 0;
             if (!DeviceIoControl(g_h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL)) return cudaErrorInvalidValue;
@@ -707,10 +712,10 @@ DLLEXPORT cudaError_t cudaMemcpy(void *dst, const void *src, size_t count, int k
         }
         return cudaSuccess;
     }
-    if (bs && !bd) {
+    if (route == 2) {
         size_t done = 0;
         while (done < count) {
-            size_t ch = (count - done) > (64ULL << 20) ? (64ULL << 20) : (count - done);
+            size_t ch = gcl_cudart_rs_next_xfer_chunk(count - done);
             GCL6_VRAM_XFER xf = { GCL6_MAGIC, bs->id, GCL6_XFER_STAGE_D2H, os + done, ch, (uint64_t)(uintptr_t)((uint8_t *)dst + done), 0 };
             DWORD ret = 0;
             if (!DeviceIoControl(g_h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL)) return cudaErrorInvalidValue;
@@ -718,7 +723,7 @@ DLLEXPORT cudaError_t cudaMemcpy(void *dst, const void *src, size_t count, int k
         }
         return cudaSuccess;
     }
-    if (bs && bd && g_hw_ready) {
+    if (route == 3) {
         GCL6_VRAM_XFER xf = { GCL6_MAGIC, bs->id, 5U, os, count, (uint64_t)(uintptr_t)dst, 0 };
         DWORD ret = 0;
         if (!DeviceIoControl(g_h, IOCTL_GCL6_VRAM_XFER, &xf, sizeof(xf), &xf, sizeof(xf), &ret, NULL))
@@ -743,27 +748,51 @@ DLLEXPORT cudaError_t cudaDeviceGetAttribute(int *value, int attr, int device) {
         d->max_threads_per_sm, d->max_smem_per_sm, d->max_smem_optin, d->max_blocks_per_sm,
         d->cc_major, d->cc_minor, (uint32_t)d->bdf
     };
-    *value = gcl_cuda_rs_device_get_attribute(&info, attr);
+    *value = gcl_cudart_rs_device_get_attribute(&info, attr);
     return cudaSuccess;
 }
-DLLEXPORT const char *cudaGetErrorString(cudaError_t err) { return err == 0 ? "no error" : "GCL6-Win error"; }
+DLLEXPORT const char *cudaGetErrorName(cudaError_t err) { return gcl_cudart_rs_get_error_name(err); }
+DLLEXPORT const char *cudaGetErrorString(cudaError_t err) { return gcl_cudart_rs_get_error_string(err); }
+DLLEXPORT cudaError_t cudaRuntimeGetVersion(int *runtimeVersion) {
+    if (!runtimeVersion) return cudaErrorInvalidValue;
+    *runtimeVersion = gcl_cudart_rs_runtime_version();
+    return cudaSuccess;
+}
+DLLEXPORT cudaError_t cudaDriverGetVersion(int *driverVersion) {
+    if (!driverVersion) return cudaErrorInvalidValue;
+    *driverVersion = gcl_cudart_rs_driver_version();
+    return cudaSuccess;
+}
+DLLEXPORT cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int *numBlocks, const void *func, int blockSize, size_t dynamicSMemSize) {
+    if (!numBlocks || blockSize <= 0 || ensure_open() != 0) return cudaErrorInvalidValue;
+    int major = g_devs[g_cur_dev].cc_major, minor = g_devs[g_cur_dev].cc_minor;
+    uint32_t regs = 32, shmem = 0;
+    EnterCriticalSection(&g_cs);
+    for (int i = 0; i < g_nkerns; ++i) {
+        if (g_kerns[i].host_fun == func) { regs = g_kerns[i].regs ? g_kerns[i].regs : 32; shmem = g_kerns[i].shmem; break; }
+    }
+    LeaveCriticalSection(&g_cs);
+    *numBlocks = gcl_cudart_rs_occupancy_max_active_blocks_per_sm(major, minor, blockSize, dynamicSMemSize, shmem, (int)regs);
+    return cudaSuccess;
+}
 
 /* ===== Multi-GPU P2P API ===== */
 DLLEXPORT cudaError_t cudaDeviceCanAccessPeer(int *canAccessPeer, int device, int peerDevice) {
     if (!canAccessPeer || ensure_open() != 0) return cudaErrorInvalidValue;
-    if (device < 0 || device >= g_ndevs || peerDevice < 0 || peerDevice >= g_ndevs) return cudaErrorInvalidValue;
-    *canAccessPeer = (device != peerDevice) ? 1 : 0;
-    return cudaSuccess;
+    return gcl_cudart_rs_check_peer_access(device, peerDevice, g_ndevs, canAccessPeer);
 }
 DLLEXPORT cudaError_t cudaDeviceEnablePeerAccess(int peerDevice, unsigned int flags) {
     (void)flags;
-    if (ensure_open() != 0 || peerDevice < 0 || peerDevice >= g_ndevs || peerDevice == g_cur_dev)
-        return cudaErrorInvalidValue;
+    if (ensure_open() != 0) return cudaErrorInvalidValue;
+    cudaError_t rc = gcl_cudart_rs_validate_peer_toggle(g_cur_dev, peerDevice, g_ndevs, 1);
+    if (rc != cudaSuccess) return rc;
     g_devs[g_cur_dev].peer_enabled[peerDevice] = 1;
     return cudaSuccess;
 }
 DLLEXPORT cudaError_t cudaDeviceDisablePeerAccess(int peerDevice) {
-    if (ensure_open() != 0 || peerDevice < 0 || peerDevice >= g_ndevs) return cudaErrorInvalidValue;
+    if (ensure_open() != 0) return cudaErrorInvalidValue;
+    cudaError_t rc = gcl_cudart_rs_validate_peer_toggle(g_cur_dev, peerDevice, g_ndevs, 0);
+    if (rc != cudaSuccess) return rc;
     g_devs[g_cur_dev].peer_enabled[peerDevice] = 0;
     return cudaSuccess;
 }
@@ -799,13 +828,13 @@ DLLEXPORT cudaError_t cudaMemcpyPeer(void *dst, int dstDevice, const void *src, 
             ? cudaSuccess : cudaErrorInvalidValue;
     }
     /* Double-buffered overlapped zero-copy MDL P2P: overlaps GPU src D2H(i+1) with GPU dst H2D(i) */
-    const size_t chunkCap = (15ULL << 20);
-    size_t bufSz = (count < chunkCap) ? count : chunkCap;
-    size_t allocSz = (bufSz + 4095) & ~(size_t)4095;
+    gcl_cudart_rs_p2p_plan plan = {0};
+    gcl_cudart_rs_plan_p2p_staging(count, &plan);
+    size_t bufSz = plan.buf_sz, allocSz = plan.alloc_sz;
     uint8_t *stg[2];
     stg[0] = (uint8_t *)_aligned_malloc(allocSz, 4096);
-    stg[1] = (count > bufSz) ? (uint8_t *)_aligned_malloc(allocSz, 4096) : NULL;
-    if (!stg[0] || (count > bufSz && !stg[1])) {
+    stg[1] = plan.use_double_buf ? (uint8_t *)_aligned_malloc(allocSz, 4096) : NULL;
+    if (!stg[0] || (plan.use_double_buf && !stg[1])) {
         _aligned_free(stg[0]); _aligned_free(stg[1]);
         return cudaErrorMemoryAllocation;
     }
@@ -897,11 +926,10 @@ DLLEXPORT cudaError_t cudaEventElapsedTime(float *ms, void *start, void *end) {
     if (!ms || !start || !end) return cudaErrorInvalidValue;
     struct gcl_event *a = (struct gcl_event *)start;
     struct gcl_event *b = (struct gcl_event *)end;
-    if (!a->recorded || !b->recorded) return cudaErrorInvalidValue;
     LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);
-    *ms = (float)((double)(b->ts.QuadPart - a->ts.QuadPart) * 1000.0 / (double)freq.QuadPart);
-    return cudaSuccess;
+    return gcl_cudart_rs_event_elapsed_ms(a->ts.QuadPart, a->recorded, b->ts.QuadPart, b->recorded, freq.QuadPart, ms)
+        ? cudaSuccess : cudaErrorInvalidValue;
 }
 
 /* ===== Fast GPU cudaMemset (log-doubling D2D inside GDDR6X VRAM) ===== */
@@ -912,7 +940,8 @@ DLLEXPORT cudaError_t cudaMemset(void *devPtr, int value, size_t count) {
     uint64_t off = 0;
     struct gcl_win_buf *b = find_buf(devPtr, &off);
     if (!b) return cudaErrorInvalidValue;
-    if (!g_hw_ready || count < 64) {
+    size_t seed = gcl_cudart_rs_memset_d2d_seed_size(count, g_hw_ready != 0);
+    if (!seed) {
         uint8_t *tmp = (uint8_t *)malloc(count);
         if (!tmp) return cudaErrorMemoryAllocation;
         memset(tmp, value, count);
@@ -920,7 +949,6 @@ DLLEXPORT cudaError_t cudaMemset(void *devPtr, int value, size_t count) {
         free(tmp);
         return rc;
     }
-    size_t seed = (count < 4096) ? (count & ~(size_t)15) : 4096;
     uint8_t *tmp = (uint8_t *)malloc(seed);
     if (!tmp) return cudaErrorMemoryAllocation;
     memset(tmp, value, seed);
@@ -929,8 +957,7 @@ DLLEXPORT cudaError_t cudaMemset(void *devPtr, int value, size_t count) {
     if (rc != cudaSuccess) return rc;
     size_t filled = seed;
     while (filled < count) {
-        size_t step = (count - filled < filled) ? (count - filled) : filled;
-        step &= ~(size_t)15;
+        size_t step = gcl_cudart_rs_memset_d2d_next_step(count, filled);
         if (!step) break;
         GCL6_VRAM_XFER xf = { GCL6_MAGIC, b->id, 5U, off, step, (uint64_t)(uintptr_t)((uint8_t *)devPtr + filled), 0 };
         DWORD ret = 0;

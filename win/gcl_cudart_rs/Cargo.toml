@@ -1,0 +1,15 @@
+[package]
+name = "gcl_cudart_rs"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+name = "gcl_cudart_rs"
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = []
+std = []

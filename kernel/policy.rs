@@ -87,6 +87,8 @@ mod vbios_610;
 mod fw_prep_610;
 #[cfg(any(test, gcl_hardware))]
 mod hw_packets;
+#[cfg(any(test, gcl_hardware))]
+mod unlock_fsm;
 
 const VGA: u32 = 0x0300;
 const COMPUTE_3D: u32 = 0x0302;

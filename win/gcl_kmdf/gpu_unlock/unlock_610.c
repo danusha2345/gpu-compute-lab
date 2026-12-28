@@ -28,8 +28,42 @@
 #include "registers.h"
 #include "unlock_610.h"
 #include "vbios_610.h"
+#include "../../../kernel/gcl_rs.h"
 
 enum gu_lifecycle { GU_ALLOCATED, GU_PUBLISHED, GU_ACTIVE, GU_STOCK, GU_QUIESCED };
+
+#ifdef C_ASSERT
+C_ASSERT(GU_ALLOCATED == GCL_RS_UFSM_STATE_ALLOCATED);
+C_ASSERT(GU_PUBLISHED == GCL_RS_UFSM_STATE_PUBLISHED);
+C_ASSERT(GU_ACTIVE == GCL_RS_UFSM_STATE_ACTIVE);
+C_ASSERT(GU_STOCK == GCL_RS_UFSM_STATE_STOCK);
+C_ASSERT(GU_QUIESCED == GCL_RS_UFSM_STATE_QUIESCED);
+C_ASSERT(GU_PAYLOAD_HALT_RESET_PLM == GCL_RS_UFSM_COMPLETION_HALT_RESET_PLM);
+C_ASSERT(GU_PAYLOAD_HALT_RESET_PLM_ECHO == GCL_RS_UFSM_COMPLETION_ECHO);
+C_ASSERT(GU_PAYLOAD_HALT_RESET_PLM_MARKER == GCL_RS_UFSM_COMPLETION_MARKER);
+C_ASSERT(GU_PAYLOAD_HALT_RESET_PLM_ZERO == GCL_RS_UFSM_COMPLETION_ZERO);
+C_ASSERT(sizeof(struct gcl_rs_ufsm_plm_fields) == 20);
+C_ASSERT(sizeof(struct gcl_rs_ufsm_fwsec_result) == 16);
+C_ASSERT(sizeof(struct gcl_rs_ufsm_boot_eval_in) == 64);
+C_ASSERT(sizeof(struct gcl_rs_ufsm_boot_eval_out) == 16);
+C_ASSERT(sizeof(struct gcl_rs_ufsm_quiesce_in) == 32);
+#endif
+
+static int ufsm_rc_to_errno(u32 rc)
+{
+	switch (rc) {
+	case GCL_RS_UFSM_OK: return 0;
+	case GCL_RS_UFSM_ERR_ENODEV: return -ENODEV;
+	case GCL_RS_UFSM_ERR_EIO: return -EIO;
+	case GCL_RS_UFSM_ERR_EBUSY: return -EBUSY;
+	case GCL_RS_UFSM_ERR_EALREADY: return -EALREADY;
+	case GCL_RS_UFSM_ERR_ERANGE: return -ERANGE;
+	case GCL_RS_UFSM_ERR_EOPNOTSUPP: return -EOPNOTSUPP;
+	case GCL_RS_UFSM_ERR_EPROTO: return -EPROTO;
+	case GCL_RS_UFSM_ERR_EINVAL:
+	default: return -EINVAL;
+	}
+}
 struct unlock_transaction_page {
 	void *cpu;
 	dma_addr_t dma;
@@ -132,7 +166,7 @@ static int diag_pci_dword(struct unlock_transaction_work *work, bool cap, int of
 /* The config-space vendor/device dword this card answered at enumeration. */
 static u32 pci_identity(const struct pci_dev *pdev)
 {
-	return (u32)pdev->device << 16 | pdev->vendor;
+	return gcl_rs_ufsm_pci_identity(pdev->vendor, pdev->device);
 }
 
 static void *diag_dma_alloc(struct unlock_transaction_work *work, const char *name,
@@ -194,12 +228,12 @@ static struct gu_falcon_io falcon_io(struct unlock_transaction_work *work)
 
 static bool inaccessible(u32 value)
 {
-	return value == ~0u || (value & 0xffff0000u) == 0xbadf0000u;
+	return gcl_rs_ufsm_inaccessible(value) != 0;
 }
 
 static u32 booter_image_bytes(const struct gpu_unlock_booter_hdr *hdr)
 {
-	return hdr->os_data_off + hdr->os_data_size;
+	return gcl_rs_ufsm_booter_image_bytes(hdr->os_data_off, hdr->os_data_size);
 }
 
 static void gu_read_boot_state(struct unlock_transaction_work *work,
@@ -249,6 +283,7 @@ static void gu_snapshot(struct unlock_transaction_work *work, const char *functi
 	u16 command = 0xffff, devsta = 0xffff;
 	u64 start = 0, end = 0;
 	u32 dma_now = 0, coherent_now = 0;
+	struct gcl_rs_ufsm_plm_fields pf = { 0 };
 
 	if (work->card && work->card->family)
 		family = work->card->family->name;
@@ -268,8 +303,8 @@ static void gu_snapshot(struct unlock_transaction_work *work, const char *functi
 	if (work->streaming_ptr)
 		dma_now = (u32)*work->streaming_ptr;
 	coherent_now = (u32)work->pdev->dev.coherent_dma_mask;
-	start = (u64)(b.wpr_lo >> 4) << 12;
-	end = ((u64)(b.wpr_hi >> 4) << 12) + GU_WPR2_ALIGN;
+	gcl_rs_ufsm_wpr2_decode(b.wpr_lo, b.wpr_hi, &start, &end);
+	gcl_rs_ufsm_decode_plm(feat, &pf);
 
 	dev_err(&work->pdev->dev,
 		"gpu_unlock: failure %s:%u error=%d family=%s payload=%s state=%u index=%zu attempt=%u target=%#x value=%#x last_mmio=%#x:%#x valid=%u bar=%u\n",
@@ -287,8 +322,7 @@ static void gu_snapshot(struct unlock_transaction_work *work, const char *functi
 		work->frts_saved);
 	dev_err(&work->pdev->dev,
 		"gpu_unlock: plm feat=%#x rd=%#x wr=%#x src=%#x rv=%u wv=%u wpr_cfg=%#x wpr=%#x lock=%#x ss0=%#x ss1=%#x\n",
-		feat, feat & 0xfu, (feat >> 4) & 0xfu, feat >> 12,
-		(feat >> 8) & 1u, (feat >> 9) & 1u, wpr_cfg, wpr, lock, ss0, ss1);
+		feat, pf.rd, pf.wr, pf.src, pf.rv, pf.wv, wpr_cfg, wpr, lock, ss0, ss1);
 	dev_err(&work->pdev->dev,
 		"gpu_unlock: pci cmd=%#x original=%#x pm=%d devsta=%#x trpnd=%u bars=%#x,%#x,%#x,%#x,%#x,%#x last_pci=%u:%#x:%#x:%d\n",
 		command, work->original_cmd, work->pdev->current_state, devsta,
@@ -362,7 +396,7 @@ static int unlock_transaction_unwind(struct unlock_transaction_work *work)
 	int ret = 0;
 
 	/* A timeout never authorizes freeing firmware-visible memory. */
-	if (work->firmware_started && work->state != GU_QUIESCED) {
+	if (gcl_rs_ufsm_should_retain_dma(work->firmware_started ? 1u : 0u, (u32)work->state)) {
 		pci_clear_master(work->pdev);
 		work->master = false;
 		work->retained = true;
@@ -434,22 +468,20 @@ static int unlock_transaction_unwind(struct unlock_transaction_work *work)
 
 static int unlock_transaction_layout(struct unlock_transaction_work *work)
 {
+	struct gcl_rs_ufsm_layout_decoded dec = { 0 };
 	struct gpu_unlock_layout_in input = { };
-	struct gpu_unlock_layout_in *in = &input;
-	u32 mb, vga, lo, hi, plm;
+	u32 mb, vga, lo, hi, plm, rc;
 	int ret;
 
 	if (work->card->family->turing_layout) {
 		ktime_t deadline = ktime_add_us(ktime_get(), 3000000);
-		u32 range = 0, vga_reg = 0, mag, scale;
-		u64 fb_bytes;
+		u32 range = 0, vga_reg = 0;
 
 		for (;;) {
 			if (read_bar(work, GU_TU102_FB_RANGE_OFFSET, &range) ||
 			    read_bar(work, GU_VGA_WORKSPACE_BASE_OFFSET, &vga_reg))
 				return GU_RESULT(-ENODEV);
-			if (range != ~0u && (range & 0xffff0000u) != 0xbadf0000u &&
-			    ((range >> 4) & 0x3fu))
+			if (gcl_rs_ufsm_turing_fb_range_ready(range))
 				break;
 			if (ktime_compare(ktime_get(), deadline) >= 0) {
 				dev_err(&work->pdev->dev,
@@ -463,93 +495,52 @@ static int unlock_transaction_layout(struct unlock_transaction_work *work)
 			 range, vga_reg,
 			 (unsigned long long)work->bundle->image_span.size,
 			 work->bundle->boot_desc.image_size);
-		mag = (range >> 4) & 0x3fu;
-		scale = range & 0xfu;
-		fb_bytes = (u64)mag << (scale + 20);
-		if (range & (1u << 30))
-			fb_bytes = fb_bytes / 16 * 15;
-		in->usable_fb = fb_bytes;
-		if (in->usable_fb < 256ull << 20) {
-			dev_err(&work->pdev->dev, "layout rejected: usable FB below 256 MiB\n");
-			return GU_RESULT(-ERANGE);
+		rc = gcl_rs_ufsm_decode_turing_layout(range, vga_reg,
+			work->bundle->boot_desc.image_size,
+			work->bundle->image_span.size, &dec);
+		if (rc != GCL_RS_UFSM_OK) {
+			dev_err(&work->pdev->dev, "layout rejected: Turing FB/VGA out of range\n");
+			return GU_RESULT(ufsm_rc_to_errno(rc));
 		}
-		in->vga_base = in->usable_fb - (1ull << 20);
-		if (vga_reg & (1u << 3)) {
-			in->vga_base = (u64)(vga_reg >> 8) << 16;
-			if (in->vga_base < in->usable_fb - (1ull << 20))
-				in->vga_base = in->usable_fb - 0x20000;
-		}
-		if (in->vga_base >= in->usable_fb) {
-			dev_err(&work->pdev->dev, "layout rejected: VGA base at or above usable FB\n");
-			return GU_RESULT(-ERANGE);
-		}
-		in->mmu_lock_valid = false;
 	} else {
-		if (read_bar(work, GU_GFW_FB_SIZE_OFFSET, &mb) || !mb || mb == ~0u ||
-		    read_bar(work, GU_VGA_WORKSPACE_BASE_OFFSET, &vga) || vga == ~0u ||
-		    read_bar(work, GU_MMU_LOCK_CFG_PLM_OFFSET, &plm) || plm == ~0u || !(plm & 1) ||
-		    read_bar(work, GU_MMU_LOCK_ADDR_LO_OFFSET, &lo) || lo == ~0u ||
-		    read_bar(work, GU_MMU_LOCK_ADDR_HI_OFFSET, &hi) || hi == ~0u)
+		if (read_bar(work, GU_GFW_FB_SIZE_OFFSET, &mb) ||
+		    read_bar(work, GU_VGA_WORKSPACE_BASE_OFFSET, &vga) ||
+		    read_bar(work, GU_MMU_LOCK_CFG_PLM_OFFSET, &plm) ||
+		    read_bar(work, GU_MMU_LOCK_ADDR_LO_OFFSET, &lo) ||
+		    read_bar(work, GU_MMU_LOCK_ADDR_HI_OFFSET, &hi))
 			return GU_RESULT(-ENODEV);
-		/* Keep the cold board inputs in the USB kernel log even on layout failure.
-		 * Register values after NVIDIA binds cannot reconstruct this state. */
 		dev_dbg(&work->pdev->dev,
 			 "layout inputs: fb_mb=%#x vga=%#x mmu_plm=%#x mmu_lo=%#x mmu_hi=%#x image=%llu boot=%u\n",
 			 mb, vga, plm, lo, hi, (unsigned long long)work->bundle->image_span.size,
 			 work->bundle->boot_desc.image_size);
-		in->usable_fb = (u64)mb << 20;
-		if (in->usable_fb < 256ull << 20) {
-			dev_err(&work->pdev->dev, "layout rejected: usable FB below 256 MiB\n");
-			return GU_RESULT(-ERANGE);
+		rc = gcl_rs_ufsm_decode_ampere_layout(mb, vga, plm, lo, hi,
+			work->bundle->boot_desc.image_size,
+			work->bundle->image_span.size, &dec);
+		if (rc != GCL_RS_UFSM_OK) {
+			dev_err(&work->pdev->dev, "layout rejected: FB/VGA/MMU decode failed (%u)\n", rc);
+			return GU_RESULT(ufsm_rc_to_errno(rc));
 		}
-		/* kgspPopulateWprMeta_TU102: PRAMIN is the top 1 MiB fallback. */
-		in->vga_base = in->usable_fb - (1ull << 20);
-		if (vga & (1u << 3)) {
-			in->vga_base = (u64)(vga >> 8) << 16;
-			if (in->vga_base < in->usable_fb - (1ull << 20))
-				in->vga_base = in->usable_fb - 0x20000;
-		}
-		if (in->vga_base >= in->usable_fb) {
-			dev_err(&work->pdev->dev, "layout rejected: VGA base at or above usable FB\n");
-			return GU_RESULT(-ERANGE);
-		}
-		in->mmu_lock_low = (u64)(lo >> 4) << 12;
-		{
-			/* VAL is bits 31:4; the address is that field shifted by 12.
-			 * memmgrBlockMemLockedMemory_GA100 only treats the lock as the
-			 * VBIOS end-of-FB reservation when its exclusive high address is
-			 * the FB top. A lock elsewhere is not that reservation. GA102
-			 * has no scrubber, so WPR must stay in the pre-scrubbed top. */
-			u64 mmu_hi = (u64)(hi >> 4) << 12;
-			u64 mmu_top = mmu_hi > ~0ull - 0xffffull ? ~0ull :
-				(mmu_hi + 0xffffull) & ~0xffffull;
-			bool top_lock;
-
-			in->mmu_lock_valid = mmu_hi >= in->mmu_lock_low;
-			top_lock = in->mmu_lock_valid && (mmu_top >> 20) == (in->usable_fb >> 20);
-			dev_dbg(&work->pdev->dev,
-				 "layout mmu: lo=%#llx hi=%#llx hi_exclusive=%#llx constrain=%u\n",
-				 (unsigned long long)in->mmu_lock_low, (unsigned long long)mmu_hi,
-				 (unsigned long long)mmu_top, top_lock);
-			if (!top_lock) {
-				dev_dbg(&work->pdev->dev,
-					 "mmu lock ignored: high address is not the FB top\n");
-				in->mmu_lock_valid = false;
-			}
-		}
+		dev_dbg(&work->pdev->dev,
+			 "layout mmu: lo=%#llx hi=%#llx hi_exclusive=%#llx constrain=%u\n",
+			 (unsigned long long)dec.layout_in.mmu_lock_low,
+			 (unsigned long long)dec.mmu_hi,
+			 (unsigned long long)dec.mmu_top, dec.top_lock);
 	}
-	in->frts_size = 1ull << 20;
-	in->boot_size = work->bundle->boot_desc.image_size;
-	in->image_size = work->bundle->image_span.size;
-	in->nonwpr_size = 1ull << 20;
-	/* GA102's supported minimum heap; no GSP-RM clients are started here. */
-	in->heap_request = 88ull << 20;
-	ret = gpu_unlock_layout(in, &work->layout);
+	input.usable_fb = dec.layout_in.usable_fb;
+	input.vga_base = dec.layout_in.vga_base;
+	input.mmu_lock_valid = dec.layout_in.mmu_lock_valid != 0;
+	input.mmu_lock_low = dec.layout_in.mmu_lock_low;
+	input.frts_size = dec.layout_in.frts_size;
+	input.boot_size = dec.layout_in.boot_size;
+	input.image_size = dec.layout_in.image_size;
+	input.nonwpr_size = dec.layout_in.nonwpr_size;
+	input.heap_request = dec.layout_in.heap_request;
+	ret = gpu_unlock_layout(&input, &work->layout);
 	dev_dbg(&work->pdev->dev,
 		 "layout decoded: fb=%#llx vga=%#llx mmu_valid=%u mmu_low=%#llx frts=%#llx heap=%#llx result=%d\n",
-		 (unsigned long long)in->usable_fb, (unsigned long long)in->vga_base,
-		 in->mmu_lock_valid, (unsigned long long)in->mmu_lock_low,
-		 (unsigned long long)in->frts_size, (unsigned long long)in->heap_request, ret);
+		 (unsigned long long)input.usable_fb, (unsigned long long)input.vga_base,
+		 input.mmu_lock_valid, (unsigned long long)input.mmu_lock_low,
+		 (unsigned long long)input.frts_size, (unsigned long long)input.heap_request, ret);
 	if (ret) {
 		dev_err(&work->pdev->dev, "layout rejected: reservation calculation (%d)\n", ret);
 		return GU_RESULT(ret);
@@ -563,17 +554,16 @@ static int unlock_transaction_layout(struct unlock_transaction_work *work)
 		 (unsigned long long)work->layout.boot_offset,
 		 (unsigned long long)work->layout.frts_offset,
 		 (unsigned long long)work->layout.wpr_end,
-		 (unsigned long long)(in->usable_fb - (256ull << 20)));
-	/* GA102 has no scrubber: all reservations must fit the pre-scrubbed top.
-	 * Turing uses the VBIOS FB range without that scrubber constraint. */
-	if (!work->card->family->turing_layout &&
-	    work->layout.nonwpr_start < in->usable_fb - (256ull << 20)) {
+		 (unsigned long long)(input.usable_fb - (256ull << 20)));
+	rc = gcl_rs_ufsm_check_scrub_floor(work->card->family->turing_layout ? 1u : 0u,
+					   input.usable_fb, work->layout.nonwpr_start);
+	if (rc != GCL_RS_UFSM_OK) {
 		dev_err(&work->pdev->dev, "layout rejected: reservations below pre-scrubbed top 256 MiB\n");
-		return GU_RESULT(-ERANGE);
+		return GU_RESULT(ufsm_rc_to_errno(rc));
 	}
-	work->usable_fb = in->usable_fb;
-	work->vga_base = in->vga_base;
-	work->frts_size = in->frts_size;
+	work->usable_fb = input.usable_fb;
+	work->vga_base = input.vga_base;
+	work->frts_size = input.frts_size;
 	dev_info(&work->pdev->dev,
 		 "gpu_unlock: stage=layout fb=%#llx vga=%#llx frts=%#llx wpr=%#llx..%#llx boot=%#llx gsp=%#llx heap=%#llx\n",
 		 (unsigned long long)work->usable_fb, (unsigned long long)work->vga_base,
@@ -613,19 +603,27 @@ static int unlock_transaction_radix(struct unlock_transaction_work *work)
 		addresses[i] = page->dma;
 		memset(page->cpu, 0, GU_RADIX_PAGE);
 		if (i >= r->table_pages) {
-			u64 offset = (i - r->table_pages) * GU_RADIX_PAGE;
-			size_t n = min_t(u64, GU_RADIX_PAGE, work->bundle->image_span.size - offset);
-
+			u64 offset = 0;
+			size_t n = 0;
+			u32 rc = gcl_rs_ufsm_radix_leaf_slice(r->table_pages, i,
+				work->bundle->image_span.size, &offset, &n);
+			if (rc != GCL_RS_UFSM_OK) {
+				ret = ufsm_rc_to_errno(rc);
+				goto out;
+			}
 			memcpy(page->cpu, work->bundle->gsp->data + work->bundle->image_span.offset + offset, n);
 		}
 	}
 	for (level = 0; level < 3; level++) {
-		u32 child = first + r->pages[level];
+		u32 child = first + (u32)r->pages[level];
 
 		for (i = 0; i < r->pages[level]; i++) {
-			u32 at = i * (GU_RADIX_PAGE / 8);
-			u32 n = min_t(u64, GU_RADIX_PAGE / 8, r->pages[level + 1] - at);
-
+			u32 at = 0, n = 0;
+			u32 rc = gcl_rs_ufsm_radix_child_slice(r->pages, level, i, &at, &n);
+			if (rc != GCL_RS_UFSM_OK) {
+				ret = ufsm_rc_to_errno(rc);
+				goto out;
+			}
 			ret = gpu_unlock_radix_page(work->pages[first + i].cpu,
 						    addresses + child + at, n);
 			if (ret)
@@ -647,19 +645,27 @@ static int unlock_transaction_claim(struct unlock_transaction_work *work)
 
 	dev_dbg(&work->pdev->dev, "claim: power=%d pm_cap=%#x flags=%#x\n",
 		work->pdev->current_state, work->pdev->pm_cap, work->pdev->dev_flags);
-	/* Older kernels (seen on 6.8 and 6.14) leave a device no driver has
-	 * enabled at PCI_UNKNOWN. Accept that only when PMCSR confirms D0. */
-	if ((work->pdev->current_state != PCI_D0 &&
-	     (work->pdev->current_state != PCI_UNKNOWN || !work->pdev->pm_cap)) ||
-	    (work->pdev->pm_cap &&
-	     (diag_pci_word(work, false, work->pdev->pm_cap + PCI_PM_CTRL, &pmcsr) ||
-	      !gpu_unlock_pmcsr_d0(pmcsr))))
-		return GU_RESULT(-EOPNOTSUPP);
-	if ((work->pdev->dev_flags & PCI_DEV_FLAGS_NO_FLR_RESET) ||
-	    !pci_is_pcie(work->pdev) ||
-	    diag_pci_dword(work, true, PCI_EXP_DEVCAP, &cap) ||
-	    !(cap & PCI_EXP_DEVCAP_FLR))
-		return GU_RESULT(-EOPNOTSUPP);
+	{
+		bool pmcsr_ok = false, devcap_ok = false;
+		u32 rc;
+
+		pmcsr = 0xffff;
+		cap = 0;
+		if (work->pdev->pm_cap)
+			pmcsr_ok = !diag_pci_word(work, false, work->pdev->pm_cap + PCI_PM_CTRL, &pmcsr);
+		if (pci_is_pcie(work->pdev))
+			devcap_ok = !diag_pci_dword(work, true, PCI_EXP_DEVCAP, &cap);
+		rc = gcl_rs_ufsm_check_claim_power_flr(
+			work->pdev->current_state == PCI_D0 ? 1u : 0u,
+			work->pdev->current_state == PCI_UNKNOWN ? 1u : 0u,
+			work->pdev->pm_cap ? 1u : 0u,
+			pmcsr_ok ? 1u : 0u, pmcsr,
+			(work->pdev->dev_flags & PCI_DEV_FLAGS_NO_FLR_RESET) ? 1u : 0u,
+			pci_is_pcie(work->pdev) ? 1u : 0u,
+			devcap_ok ? 1u : 0u, cap);
+		if (rc != GCL_RS_UFSM_OK)
+			return GU_RESULT(ufsm_rc_to_errno(rc));
+	}
 	if (diag_pci_word(work, false, PCI_COMMAND, &command) || command == 0xffff)
 		return GU_RESULT(-ENODEV);
 	work->original_cmd = command;
@@ -804,8 +810,8 @@ static int unlock_transaction_fwsec(struct unlock_transaction_work *work)
 		dev_err(&work->pdev->dev, "FWSEC-FRTS not found in board ROM (%d)\n", ret);
 		goto out;
 	}
-	if (fw.version != work->card->family->fwsec_version ||
-	    (fw.version == 3 && fw.engine_mask != 0x400)) {
+	if (gcl_rs_ufsm_check_fwsec_compat(fw.version, work->card->family->fwsec_version,
+					   fw.engine_mask) != GCL_RS_UFSM_OK) {
 		dev_err(&work->pdev->dev, "FWSEC: unsupported GSP engine mask=%#x\n", fw.engine_mask);
 		ret = -EOPNOTSUPP;
 		goto out;
@@ -874,43 +880,26 @@ static int unlock_transaction_fwsec(struct unlock_transaction_work *work)
 		 "FWSEC result: scratch=%#x expected_hi16=0 started=%u halted=%u reset=%u/%u reloaded=%u\n",
 		 scratch, launch.started, launch.halted, launch.reset_asserted,
 		 launch.reset_released, launch.reloaded);
-	if (scratch >> 16) {
-		ret = -EIO;
-		goto out;
-	}
-	if (read_bar(work, GU_WPR2_ADDR_LO_OFFSET, &wpr_lo) || wpr_lo == ~0u ||
-	    read_bar(work, GU_WPR2_ADDR_HI_OFFSET, &wpr_hi) || wpr_hi == ~0u) {
+	if (read_bar(work, GU_WPR2_ADDR_LO_OFFSET, &wpr_lo) ||
+	    read_bar(work, GU_WPR2_ADDR_HI_OFFSET, &wpr_hi)) {
 		ret = -EIO;
 		goto out;
 	}
 	dev_dbg(&work->pdev->dev, "FWSEC WPR2: low=%#x high=%#x expected_page=%#llx end=%#llx\n",
 		wpr_lo, wpr_hi, (unsigned long long)(frts >> 12),
 		(unsigned long long)work->layout.wpr_end);
-	/* Match NVIDIA's initialized-WPR2 check as well as the expected low
-	 * address. Never publish Booter metadata for disabled/alien WPR2. FWSEC
-	 * sizes the region itself (0xe1000 bytes on GA102), so the high end is
-	 * only bounded by the reservation. */
-	if (!(wpr_hi >> 4) || (wpr_hi >> 4) < (wpr_lo >> 4) ||
-	    ((u64)(wpr_hi >> 4) << 12) >= work->layout.wpr_end ||
-	    (wpr_lo >> 4) != (u32)(frts >> 12))
-		ret = -EIO;
-	if (!ret) {
-		u64 frts_end = work->layout.frts_offset + work->frts_size;
-		u32 booter_hi;
-
-		/* FWSEC publishes the inclusive 4 KiB end; the Booter decodes
-		 * WPR2_ADDR_HI with a 128 KiB alignment term. Store the Booter
-		 * encoding so restore_frts() writes what the next HS launch
-		 * re-validates, not the FWSEC convention. */
-		if (frts_end < GU_WPR2_ALIGN || (frts_end & (GU_WPR2_ALIGN - 1))) {
-			ret = -EINVAL;
+	{
+		struct gcl_rs_ufsm_fwsec_result fres = { 0 };
+		u32 rc = gcl_rs_ufsm_eval_fwsec_result(scratch, wpr_lo, wpr_hi,
+			frts, work->frts_size, work->layout.wpr_end, &fres);
+		if (rc != GCL_RS_UFSM_OK) {
+			ret = ufsm_rc_to_errno(rc);
 		} else {
-			booter_hi = (u32)(((frts_end - GU_WPR2_ALIGN) >> 12) << 4);
 			dev_dbg(&work->pdev->dev,
 				"FWSEC WPR2 restore encoding: raw_hi=%#x booter_hi=%#x frts_end=%#llx\n",
-				wpr_hi, booter_hi, (unsigned long long)frts_end);
-			work->frts_lo = wpr_lo;
-			work->frts_hi = booter_hi;
+				wpr_hi, fres.frts_hi, (unsigned long long)fres.frts_end);
+			work->frts_lo = fres.frts_lo;
+			work->frts_hi = fres.frts_hi;
 			work->frts_saved = true;
 		}
 	}
@@ -943,30 +932,22 @@ static int unlock_transaction_gfw(struct unlock_transaction_work *work)
 			sample.config_ok = true;
 		assessed = gpu_unlock_gfw_assess(&sample);
 		if (!assessed) {
-			u32 ss0, ss1, wpr_hi, plm;
+			u32 ss0, ss1, wpr_hi, plm, rc;
 
 			if (read_bar(work, work->card->family->feat_plm, &plm) ||
-			    read_bar(work, work->card->family->feat_ss0, &ss0) || ss0 == ~0u ||
-			    read_bar(work, work->card->family->feat_ss1, &ss1) || ss1 == ~0u ||
-			    read_bar(work, GU_WPR2_ADDR_HI_OFFSET, &wpr_hi) || inaccessible(wpr_hi))
+			    read_bar(work, work->card->family->feat_ss0, &ss0) ||
+			    read_bar(work, work->card->family->feat_ss1, &ss1) ||
+			    read_bar(work, GU_WPR2_ADDR_HI_OFFSET, &wpr_hi))
 				return GU_RESULT(-ENODEV);
 			dev_dbg(&work->pdev->dev, "entry: plm=%#x ss0=%#x ss1=%#x wpr2_hi=%#x\n",
 				 plm, ss0, ss1, wpr_hi);
 			dev_info(&work->pdev->dev,
 				 "gpu_unlock: stage=gfw plm=%#x ss0=%#x ss1=%#x wpr2_hi=%#x\n",
 				 plm, ss0, ss1, wpr_hi);
-			/* An open PLM means the card was already unlocked or not cold. */
-			if (plm == ~0u)
-				return GU_RESULT(-EALREADY);
-			/* WPR2 is down from power-on until FWSEC-FRTS runs. An enabled
-			 * WPR2 means a driver has already used the card this power
-			 * cycle; starting FWSEC and Booter again from here is untested.
-			 */
-			if (wpr_hi >> 4) {
+			rc = gcl_rs_ufsm_eval_gfw_entry(plm, ss0, ss1, wpr_hi);
+			if (rc == GCL_RS_UFSM_ERR_EBUSY)
 				dev_err(&work->pdev->dev, "card already initialised since power on (WPR2 enabled); power off first\n");
-				return GU_RESULT(-EBUSY);
-			}
-			return 0;
+			return rc == GCL_RS_UFSM_OK ? 0 : GU_RESULT(ufsm_rc_to_errno(rc));
 		}
 		if (assessed != -EAGAIN)
 			return GU_RESULT(assessed);
@@ -1005,13 +986,15 @@ static int unlock_transaction_suspended(struct unlock_transaction_work *work)
 	dev_info(&work->pdev->dev,
 		 "gpu_unlock: stage=resume-entry wpr2_hi=%#x ss0=%#x ss1=%#x cmd=%#x\n",
 		 wpr_hi, ss0, ss1, command);
-	if (!inaccessible(wpr_hi) && (wpr_hi >> 4)) {
-		dev_dbg(&work->pdev->dev, "resume: GSP-RM already running (WPR2 enabled); card left as is\n");
-		return -EBUSY;
+	{
+		u32 rc = gcl_rs_ufsm_eval_resume_entry(wpr_hi, ss0, ss1);
+		if (rc == GCL_RS_UFSM_ERR_EBUSY) {
+			dev_dbg(&work->pdev->dev, "resume: GSP-RM already running (WPR2 enabled); card left as is\n");
+			return -EBUSY;
+		}
+		if (rc != GCL_RS_UFSM_OK)
+			return ufsm_rc_to_errno(rc);
 	}
-	/* Sleep that kept the card powered (suspend to idle, an aborted suspend). */
-	if (ss0 == GU_SS0_UNLOCK && ss1 == GU_SS1_UNLOCK)
-		return -EALREADY;
 	return unlock_transaction_gfw(work);
 }
 
@@ -1060,42 +1043,50 @@ static int unlock_transaction_boot(struct unlock_transaction_work *work)
 	}
 	/* Always capture the first failure, including successful write/no halt. */
 	if (diag_pci_dword(work, false, PCI_VENDOR_ID, &identity) ||
-	    identity != pci_identity(work->pdev) ||
-	    read_bar(work, GU_SEC2_BASE + GU_FALCON_CPUCTL_OFFSET, &ctl) || inaccessible(ctl) ||
+	    read_bar(work, GU_SEC2_BASE + GU_FALCON_CPUCTL_OFFSET, &ctl) ||
 	    read_bar(work, GU_SEC2_BASE + GU_FALCON_MAILBOX0_OFFSET, &mailbox0) ||
 	    read_bar(work, GU_SEC2_BASE + GU_FALCON_MAILBOX1_OFFSET, &mailbox1) ||
 	    read_bar(work, GU_SEC2_RESET_PLM_OFFSET, &reset_plm) ||
-	    read_bar(work, GU_SEC2_BASE + GU_FALCON_ENGINE_OFFSET, &engine) || inaccessible(engine) ||
+	    read_bar(work, GU_SEC2_BASE + GU_FALCON_ENGINE_OFFSET, &engine) ||
 	    read_bar(work, GU_ACR_SCRATCH_OFFSET, &scratch))
 		return GU_RESULT(-ENODEV);
-	read_bar(work, GU_WPR2_ADDR_LO_OFFSET, &wpr_lo);
-	read_bar(work, GU_WPR2_ADDR_HI_OFFSET, &wpr_hi);
-	read_bar(work, work->card->family->feat_plm, &feat);
-	read_bar(work, GU_WPR_CFG_PLM_OFFSET, &wpr_cfg);
-	read_bar(work, GU_SEC2_BASE + GU_SEC2_CSBERRSTAT_OFFSET, &csberr);
-	read_bar(work, GU_SEC2_BASE + GU_FALCON_FHSTATE_OFFSET, &fhstate);
-	dev_dbg(&work->pdev->dev,
-		 "completion diagnostics: engine=%#x acr_scratch=%#x csberr=%#x fhstate=%#x wpr2=%#x:%#x plm_feat=%#x plm_wpr_cfg=%#x target=%#x:%#x secure_bus_owner=unavailable token_return=unobserved dmem_cleanup=unobserved\n",
-		 engine, scratch, csberr, fhstate, wpr_hi, wpr_lo, feat, wpr_cfg,
-		 work->target_addr, work->target_value);
-	work->invocation_halted = !!(ctl & 16);
-	fresh = launch.reset_asserted && launch.reset_released &&
-		launch.reloaded && launch.started && work->invocation_halted;
-	/* The V67 exit returns the input metadata pointer in the mailboxes; the
-	 * descriptor records that because it is a payload property, not a Booter
-	 * or hardware convention. Payloads without that evidence are accepted on
-	 * the generic halt/RESET_PLM predicate and their mailboxes are logged. */
-	cleanup_complete = fresh && (reset_plm & 0xff) == 0xff;
-	if (cleanup_complete &&
-	    work->payload->completion == GU_PAYLOAD_HALT_RESET_PLM_ECHO)
-		cleanup_complete = mailbox0 == lower_32_bits(work->meta.dma) &&
-			mailbox1 == upper_32_bits(work->meta.dma);
-	if (cleanup_complete &&
-	    work->payload->completion == GU_PAYLOAD_HALT_RESET_PLM_MARKER)
-		cleanup_complete = mailbox0 == work->payload->marker;
-	if (cleanup_complete &&
-	    work->payload->completion == GU_PAYLOAD_HALT_RESET_PLM_ZERO)
-		cleanup_complete = mailbox0 == 0;
+	{
+		struct gcl_rs_ufsm_boot_eval_in bin = {
+			.identity = identity,
+			.expected_identity = pci_identity(work->pdev),
+			.ctl = ctl,
+			.engine = engine,
+			.reset_plm = reset_plm,
+			.mailbox0 = mailbox0,
+			.mailbox1 = mailbox1,
+			.completion_mode = (u32)work->payload->completion,
+			.marker = work->payload->marker,
+			.reset_asserted = launch.reset_asserted ? 1u : 0u,
+			.reset_released = launch.reset_released ? 1u : 0u,
+			.reloaded = launch.reloaded ? 1u : 0u,
+			.started = launch.started ? 1u : 0u,
+			._pad0 = 0,
+			.meta_dma = (u64)work->meta.dma,
+		};
+		struct gcl_rs_ufsm_boot_eval_out bout = { 0 };
+		u32 brc = gcl_rs_ufsm_eval_boot_completion(&bin, &bout);
+
+		if (brc == GCL_RS_UFSM_ERR_ENODEV)
+			return GU_RESULT(-ENODEV);
+		read_bar(work, GU_WPR2_ADDR_LO_OFFSET, &wpr_lo);
+		read_bar(work, GU_WPR2_ADDR_HI_OFFSET, &wpr_hi);
+		read_bar(work, work->card->family->feat_plm, &feat);
+		read_bar(work, GU_WPR_CFG_PLM_OFFSET, &wpr_cfg);
+		read_bar(work, GU_SEC2_BASE + GU_SEC2_CSBERRSTAT_OFFSET, &csberr);
+		read_bar(work, GU_SEC2_BASE + GU_FALCON_FHSTATE_OFFSET, &fhstate);
+		dev_dbg(&work->pdev->dev,
+			 "completion diagnostics: engine=%#x acr_scratch=%#x csberr=%#x fhstate=%#x wpr2=%#x:%#x plm_feat=%#x plm_wpr_cfg=%#x target=%#x:%#x secure_bus_owner=unavailable token_return=unobserved dmem_cleanup=unobserved\n",
+			 engine, scratch, csberr, fhstate, wpr_hi, wpr_lo, feat, wpr_cfg,
+			 work->target_addr, work->target_value);
+		work->invocation_halted = bout.invocation_halted != 0;
+		fresh = bout.fresh != 0;
+		cleanup_complete = bout.cleanup_complete != 0;
+	}
 	dev_dbg(&work->pdev->dev,
 		 "invocation: index=%zu attempt=%u reset=%u/%u reload=%u start=%u cpuctl=%#x engine=%#x reset_plm@%#x=%#x mailbox=%#x:%#x acr=%#x csberr=%#x fhstate=%#x wpr2=%#x:%#x plm_feat=%#x plm_wpr_cfg=%#x fresh=%u cleanup_observed=%u result=%d\n",
 		 work->write_index, work->attempt, launch.reset_asserted,
@@ -1114,14 +1105,6 @@ static int unlock_transaction_boot(struct unlock_transaction_work *work)
 	return GU_RESULT(ret ? ret : cleanup_complete ? 0 : -EIO);
 }
 
-static void put_le64(u8 *dest, u64 value)
-{
-	unsigned int i;
-
-	for (i = 0; i < 8; i++)
-		dest[i] = (u8)(value >> (8 * i));
-}
-
 static int publish_signature(struct unlock_transaction_work *work)
 {
 	struct gpu_unlock_wpr_args args = {
@@ -1135,9 +1118,10 @@ static int publish_signature(struct unlock_transaction_work *work)
 
 	args.signature_dma = work->buffer.dma;
 	args.signature_size = work->payload->size;
-	if (!work->meta.cpu || !work->stock.cpu || !work->pages_allocated ||
-	    ((work->buffer.dma | work->stock.dma | work->meta.dma) & 255) ||
-	    work->state != GU_ALLOCATED)
+	if (!work->meta.cpu || !work->stock.cpu ||
+	    gcl_rs_ufsm_can_publish((u32)work->state, (u64)work->meta.dma,
+				    (u64)work->buffer.dma, (u64)work->stock.dma,
+				    work->pages_allocated) != GCL_RS_UFSM_OK)
 		return GU_RESULT(-EINVAL);
 	args.radix_dma = work->pages[0].dma;
 	ret = gpu_unlock_wpr_meta_pack(work->meta.cpu, &work->layout, &args);
@@ -1156,10 +1140,11 @@ static int publish_signature(struct unlock_transaction_work *work)
 static int restore_stock_signature(struct unlock_transaction_work *work)
 {
 	if (!work->meta.cpu || !work->stock.cpu ||
-	    (work->state != GU_PUBLISHED && work->state != GU_ACTIVE))
+	    gcl_rs_ufsm_can_restore_stock((u32)work->state) != GCL_RS_UFSM_OK ||
+	    gcl_rs_ufsm_wpr_meta_patch_sig((u8 *)work->meta.cpu, work->meta.size,
+					   (u64)work->stock.dma,
+					   work->bundle->sig_span.size) != GCL_RS_UFSM_OK)
 		return GU_RESULT(-EINVAL);
-	put_le64((u8 *)work->meta.cpu + 72, work->stock.dma);
-	put_le64((u8 *)work->meta.cpu + 80, work->bundle->sig_span.size);
 	dma_wmb();
 	work->state = GU_STOCK;
 	return 0;
@@ -1168,17 +1153,19 @@ static int restore_stock_signature(struct unlock_transaction_work *work)
 static int restore_frts(struct unlock_transaction_work *work)
 {
 	u32 lo = 0, hi = 0;
+	u64 wpr_start = 0, wpr_end = 0;
 	if (!work->frts_saved)
 		return GU_RESULT(-EPROTO);
 	read_bar(work, GU_WPR2_ADDR_LO_OFFSET, &lo);
 	read_bar(work, GU_WPR2_ADDR_HI_OFFSET, &hi);
+	gcl_rs_ufsm_wpr2_decode(work->frts_lo, work->frts_hi, &wpr_start, &wpr_end);
 	dev_dbg(&work->pdev->dev, "WPR2 before restore: index=%zu attempt=%u lo=%#x hi=%#x\n",
 		 work->write_index, work->attempt, lo, hi);
 	dev_dbg(&work->pdev->dev,
 		 "WPR2 target: expected=%#x:%#x start=%#llx end=%#llx raw_before=%#x:%#x\n",
 		 work->frts_lo, work->frts_hi,
-		 (unsigned long long)((u64)(work->frts_lo >> 4) << 12),
-		 (unsigned long long)(((u64)(work->frts_hi >> 4) << 12) + GU_WPR2_ALIGN),
+		 (unsigned long long)wpr_start,
+		 (unsigned long long)wpr_end,
 		 work->frts_lo, work->frts_hi);
 	write_bar(work, GU_WPR2_ADDR_LO_OFFSET, work->frts_lo);
 	write_bar(work, GU_WPR2_ADDR_HI_OFFSET, work->frts_hi);
@@ -1223,20 +1210,20 @@ static int run_privileged_writes(struct unlock_transaction_work *work,
 	work->state = GU_ACTIVE;
 	for (i = 0; i < table->count; i += per_launch) {
 		const struct gu_reg_write *entry;
+		size_t batch_idx[GU_PAYLOAD_MAX_WRITES];
+		u32 brc;
 
-		count = table->count - i;
-		if (count > per_launch)
-			count = per_launch;
-		/* Repeat the last write of this launch to fill the payload's fixed
-		 * slot count. The recipe's final write must therefore be the value
-		 * the chain's unused slots already produce. */
+		brc = gcl_rs_ufsm_pack_write_batch(table->count, i, per_launch,
+						   batch_idx, &count);
+		if (brc != GCL_RS_UFSM_OK)
+			return GU_RESULT(ufsm_rc_to_errno(brc));
 		for (j = 0; j < per_launch; j++)
-			batch[j] = table->entries[i + (j < count ? j : count - 1)];
+			batch[j] = table->entries[batch_idx[j]];
 		entry = &batch[0];
 		matched = false;
 		work->write_index = i;
 		for (work->attempt = 1; work->attempt <= 2; work->attempt++) {
-			u32 before, lo = 0, hi = 0, ctl = 0, engine = 0;
+			u32 before, lo = 0, hi = 0, ctl = 0, engine = 0, prc;
 			struct gu_boot_state st;
 
 			work->error_reported = false;
@@ -1259,10 +1246,14 @@ static int run_privileged_writes(struct unlock_transaction_work *work,
 			/* CPUCTL is diagnostic only: after FWSEC, GA102 SEC2 CPUCTL reads
 			 * 0xbadf5620 until the launch resets the engine. */
 			if (read_bar(work, entry->addr, &before) ||
-			    (before & 0xffff0000u) == 0xbadf0000u ||
 			    read_bar(work, GU_SEC2_BASE + GU_FALCON_CPUCTL_OFFSET, &ctl) ||
-			    read_bar(work, GU_SEC2_BASE + GU_FALCON_ENGINE_OFFSET, &engine) || inaccessible(engine))
+			    read_bar(work, GU_SEC2_BASE + GU_FALCON_ENGINE_OFFSET, &engine))
 				return table_failure(work, "prelaunch", entry, after, -ENODEV);
+			prc = gcl_rs_ufsm_check_prelaunch((u32)work->state,
+				(i || work->attempt > 1) ? 1u : 0u,
+				work->invocation_halted ? 1u : 0u, before, engine);
+			if (prc != GCL_RS_UFSM_OK)
+				return table_failure(work, "prelaunch", entry, after, ufsm_rc_to_errno(prc));
 			read_bar(work, GU_WPR2_ADDR_LO_OFFSET, &lo);
 			read_bar(work, GU_WPR2_ADDR_HI_OFFSET, &hi);
 			gu_read_boot_state(work, &st);
@@ -1274,8 +1265,10 @@ static int run_privileged_writes(struct unlock_transaction_work *work,
 					       per_launch);
 			if (ret)
 				return table_failure(work, "payload", entry, after, ret);
-			put_le64((u8 *)work->meta.cpu + 72, work->buffer.dma);
-			put_le64((u8 *)work->meta.cpu + 80, work->payload->size);
+			if (gcl_rs_ufsm_wpr_meta_patch_sig((u8 *)work->meta.cpu, work->meta.size,
+							   (u64)work->buffer.dma,
+							   work->payload->size) != GCL_RS_UFSM_OK)
+				return table_failure(work, "payload", entry, after, -EINVAL);
 			dma_wmb();
 			dev_dbg(&work->pdev->dev,
 				 "payload: name=%s size=%#x dma=%#llx index=%zu/%zu writes=%zu attempt=%u first=%#x:%#x mode=%s\n",
@@ -1293,24 +1286,30 @@ static int run_privileged_writes(struct unlock_transaction_work *work,
 			matched = true;
 			for (j = 0; j < count; j++) {
 				const struct gu_reg_write *written = &table->entries[i + j];
-				u32 expected = written->expect ? written->expect : written->value;
-				u32 observed = 0;
+				u32 expected = 0, observed = 0, rb;
 
-				if (read_bar(work, written->addr, &observed) ||
-				    (observed & 0xffff0000u) == 0xbadf0000u) {
+				if (read_bar(work, written->addr, &observed)) {
 					work->target_addr = written->addr;
 					work->target_value = written->value;
 					return table_failure(work, "result-inaccessible",
 							     written, observed, -ENODEV);
 				}
-				if (observed != expected) {
-					if (written->optional) {
-						dev_info(&work->pdev->dev,
-							 "gpu_unlock: optional write %zu/%zu target=%#x wrote=%#x expected=%#x observed=%#x\n",
-							 i + j + 1, table->count, written->addr,
-							 written->value, expected, observed);
-						continue;
-					}
+				rb = gcl_rs_ufsm_eval_write_readback(written->value, written->expect,
+					written->optional ? 1u : 0u, observed, &expected);
+				if (rb == GCL_RS_UFSM_RB_INACCESSIBLE) {
+					work->target_addr = written->addr;
+					work->target_value = written->value;
+					return table_failure(work, "result-inaccessible",
+							     written, observed, -ENODEV);
+				}
+				if (rb == GCL_RS_UFSM_RB_OPTIONAL_MISMATCH) {
+					dev_info(&work->pdev->dev,
+						 "gpu_unlock: optional write %zu/%zu target=%#x wrote=%#x expected=%#x observed=%#x\n",
+						 i + j + 1, table->count, written->addr,
+						 written->value, expected, observed);
+					continue;
+				}
+				if (rb == GCL_RS_UFSM_RB_MISMATCH) {
 					matched = false;
 					after = observed;
 					work->target_addr = written->addr;
@@ -1462,42 +1461,34 @@ static int wait_post_flr_gfw(struct unlock_transaction_work *work)
 
 static int unlock_transaction_reset(struct unlock_transaction_work *work)
 {
-	u32 identity, bar, lo, hi, ss0, ss1, plm, chip, cpuctl;
+	u32 identity, live_bars[6], lo, hi, ss0, ss1, plm, chip, cpuctl, rc;
 	u16 command, pending;
 	unsigned int i;
 	int ret;
 
 	if (work->state != GU_STOCK)
 		return GU_RESULT(-EPROTO);
-	if (read_bar(work, work->card->family->feat_ss0, &ss0) || ss0 == ~0u ||
-	    read_bar(work, work->card->family->feat_ss1, &ss1) || ss1 == ~0u)
+	if (read_bar(work, work->card->family->feat_ss0, &ss0) ||
+	    read_bar(work, work->card->family->feat_ss1, &ss1))
 		return GU_RESULT(-ENODEV);
 	dev_dbg(&work->pdev->dev, "pre-FLR selectors: ss0=%#x expected=%#x ss1=%#x expected=%#x\n",
 		ss0, GU_SS0_UNLOCK, ss1, GU_SS1_UNLOCK);
-	if (ss0 != GU_SS0_UNLOCK || ss1 != GU_SS1_UNLOCK)
-		return GU_RESULT(-EIO);
+	rc = gcl_rs_ufsm_check_pre_flr_selectors((u32)work->state, ss0, ss1);
+	if (rc != GCL_RS_UFSM_OK)
+		return GU_RESULT(ufsm_rc_to_errno(rc));
 	pci_clear_master(work->pdev);
 	work->master = false;
-	if (diag_pci_word(work, false, PCI_COMMAND, &command) ||
-	    command == 0xffff || (command & PCI_COMMAND_MASTER))
+	if (diag_pci_word(work, false, PCI_COMMAND, &command))
 		return GU_RESULT(-EIO);
-	if (read_bar(work, GU_PMC_BOOT_0_OFFSET, &chip) || !chip || inaccessible(chip))
+	if (read_bar(work, GU_PMC_BOOT_0_OFFSET, &chip))
 		return GU_RESULT(-ENODEV);
-	/* Ampere PF-FLR requires no engine-reset preconditioning in this cold,
-	 * unbound path (no initialized NVLink/P2P). The pinned GA102 rejoin14
-	 * sequence also goes from the early PLM result to FLR. A pre-FLR engine
-	 * hold is not a prerequisite: secure firmware can reject that write.
-	 * Keep EVERY allocation alive, BME off, until post-FLR containment.
-	 */
-	/* FLR resets the display engine, so a firmware framebuffer (simpledrm,
-	 * efifb) on this card must go first; nvidia-drm replaces it later. This
-	 * does nothing on a card without one. After resume nvidia-drm already has.
-	 */
+	rc = gcl_rs_ufsm_check_pre_flr_bme_chip(command, chip);
+	if (rc != GCL_RS_UFSM_OK)
+		return GU_RESULT(ufsm_rc_to_errno(rc));
 	if (!work->resume) {
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
 		ret = aperture_remove_conflicting_pci_devices(work->pdev, "gpu_unlock");
 #else
-		/* Before 6.0 the fbdev helper does the same. */
 		ret = remove_conflicting_pci_framebuffers(work->pdev, "gpu_unlock");
 #endif
 		if (ret)
@@ -1511,24 +1502,26 @@ static int unlock_transaction_reset(struct unlock_transaction_work *work)
 	/* The saved image predates BME. No transient restore with BME set. */
 	pci_restore_state(work->pdev);
 	if (diag_pci_dword(work, false, PCI_VENDOR_ID, &identity) ||
-	    identity != pci_identity(work->pdev) ||
-	    diag_pci_word(work, false, PCI_COMMAND, &command) ||
-	    command == 0xffff || (command & PCI_COMMAND_MASTER) ||
-	    !(command & PCI_COMMAND_MEMORY))
+	    diag_pci_word(work, false, PCI_COMMAND, &command))
 		return GU_RESULT(-ENODEV);
 	for (i = 0; i < ARRAY_SIZE(work->bars); i++) {
-		if (diag_pci_dword(work, false, PCI_BASE_ADDRESS_0 + i * 4, &bar) ||
-		    bar != work->bars[i]) {
-			dev_err(&work->pdev->dev, "post-FLR BAR%u: actual=%#x expected=%#x\n", i, bar, work->bars[i]);
+		if (diag_pci_dword(work, false, PCI_BASE_ADDRESS_0 + i * 4, &live_bars[i]))
 			return GU_RESULT(-EIO);
+	}
+	{
+		u32 bad_bar = 0;
+		rc = gcl_rs_ufsm_check_post_flr_pci(identity, pci_identity(work->pdev),
+						    command, work->bars, live_bars, &bad_bar);
+		if (rc != GCL_RS_UFSM_OK) {
+			if (rc == GCL_RS_UFSM_ERR_EIO && bad_bar < 6)
+				dev_err(&work->pdev->dev, "post-FLR BAR%u: actual=%#x expected=%#x\n",
+					bad_bar, live_bars[bad_bar], work->bars[bad_bar]);
+			return GU_RESULT(ufsm_rc_to_errno(rc));
 		}
 	}
 	ret = wait_post_flr_bar(work, chip);
 	if (ret)
 		return GU_RESULT(ret);
-	/* ROM GFW completion/halt plus FLR disposes of the old GSP execution.
-	 * Stock RM checks this halt before resetting GSP with its own buffers.
-	 */
 	ret = wait_post_flr_gfw(work);
 	if (ret)
 		return GU_RESULT(ret);
@@ -1539,32 +1532,37 @@ static int unlock_transaction_reset(struct unlock_transaction_work *work)
 	}
 	if (ret)
 		return GU_RESULT(ret);
-	if (diag_pci_word(work, true, PCI_EXP_DEVSTA, &pending) ||
-	    pending == 0xffff || (pending & PCI_EXP_DEVSTA_TRPND))
-		return GU_RESULT(-EBUSY);
-	if (read_bar(work, GU_GFW_CPUCTL_OFFSET, &cpuctl) || inaccessible(cpuctl) ||
-	    !(cpuctl & GU_GFW_CPUCTL_HALTED) ||
-	    read_bar(work, GU_WPR2_ADDR_LO_OFFSET, &lo) || inaccessible(lo) ||
-	    read_bar(work, GU_WPR2_ADDR_HI_OFFSET, &hi) || inaccessible(hi) ||
-	    read_bar(work, work->card->family->feat_ss0, &ss0) || inaccessible(ss0) ||
-	    read_bar(work, work->card->family->feat_ss1, &ss1) || inaccessible(ss1) ||
-	    read_bar(work, work->card->family->feat_plm, &plm) ||
-	    (plm & 0xffff0000u) == 0xbadf0000u)
-		return GU_RESULT(-ENODEV);
-	dev_dbg(&work->pdev->dev,
-		 "post-FLR SEC2 reset released, GSP halted, BME=0 pending=%u WPR2=%08x:%08x SS0=%08x SS1=%08x PLM=%08x CMD=%#x CHIP=%#x\n",
-		 pending, lo, hi, ss0, ss1, plm, command, chip);
-	/* Both 610 and installed 615 _kgspBootGspRm reject preexisting WPR2
-	 * on this cold dGPU path, even our old in-bounds FRTS reservation.
-	 * kgspIsWpr2Up_TU102 uses HI.VAL != 0, not a LO/HI range comparison.
-	 */
-	if (hi >> 4) {
-		dev_err(&work->pdev->dev, "post-FLR WPR2 remains enabled: lo=%#x hi=%#x; stock driver requires HI.VAL=0\n", lo, hi);
-		return GU_RESULT(-EBUSY);
+	{
+		struct gcl_rs_ufsm_quiesce_in qin = { 0 };
+		u32 quiesced = 0;
+		bool devsta_ok = !diag_pci_word(work, true, PCI_EXP_DEVSTA, &pending);
+
+		if (read_bar(work, GU_GFW_CPUCTL_OFFSET, &cpuctl) ||
+		    read_bar(work, GU_WPR2_ADDR_LO_OFFSET, &lo) ||
+		    read_bar(work, GU_WPR2_ADDR_HI_OFFSET, &hi) ||
+		    read_bar(work, work->card->family->feat_ss0, &ss0) ||
+		    read_bar(work, work->card->family->feat_ss1, &ss1) ||
+		    read_bar(work, work->card->family->feat_plm, &plm))
+			return GU_RESULT(-ENODEV);
+		qin.devsta_ok = devsta_ok ? 1u : 0u;
+		qin.devsta = pending;
+		qin.cpuctl = cpuctl;
+		qin.wpr_lo = lo;
+		qin.wpr_hi = hi;
+		qin.ss0 = ss0;
+		qin.ss1 = ss1;
+		qin.plm = plm;
+		rc = gcl_rs_ufsm_eval_post_flr_quiesce(&qin, &quiesced);
+		if (quiesced)
+			work->state = GU_QUIESCED;
+		dev_dbg(&work->pdev->dev,
+			 "post-FLR SEC2 reset released, GSP halted, BME=0 pending=%u WPR2=%08x:%08x SS0=%08x SS1=%08x PLM=%08x CMD=%#x CHIP=%#x\n",
+			 pending, lo, hi, ss0, ss1, plm, command, chip);
+		if (rc == GCL_RS_UFSM_ERR_EBUSY && (hi >> 4))
+			dev_err(&work->pdev->dev, "post-FLR WPR2 remains enabled: lo=%#x hi=%#x; stock driver requires HI.VAL=0\n", lo, hi);
+		if (rc != GCL_RS_UFSM_OK)
+			return GU_RESULT(ufsm_rc_to_errno(rc));
 	}
-	work->state = GU_QUIESCED;
-	if (ss0 != GU_SS0_UNLOCK || ss1 != GU_SS1_UNLOCK)
-		return GU_RESULT(-EIO);
 	dev_info(&work->pdev->dev,
 		 "gpu_unlock: stage=flr post_wpr2=%#x:%#x ss0=%#x ss1=%#x plm=%#x cmd=%#x devsta=%#x chip=%#x\n",
 		 lo, hi, ss0, ss1, plm, command, pending, chip);
@@ -1616,8 +1614,8 @@ int gpu_unlock_610_unlock(const struct gu_device *device, const struct gpu_unloc
 		ret = unlock_transaction_claim(work);
 	if (!ret) {
 		u32 chip;
-		if (read_bar(work, GU_PMC_BOOT_0_OFFSET, &chip) || inaccessible(chip) ||
-		    ((chip >> 20) & 0x1ff) != work->card->chip)
+		if (read_bar(work, GU_PMC_BOOT_0_OFFSET, &chip) ||
+		    gcl_rs_ufsm_check_chip_id(chip, work->card->chip) != GCL_RS_UFSM_OK)
 			ret = GU_RESULT(-ENODEV);
 	}
 	if (!ret) {
@@ -1645,7 +1643,7 @@ int gpu_unlock_610_unlock(const struct gu_device *device, const struct gpu_unloc
 	if (!ret)
 		ret = unlock_transaction_reset(work);
 	/* Never leave the V67 signature published for a later stock boot. */
-	if (ret && (work->state == GU_PUBLISHED || work->state == GU_ACTIVE))
+	if (gcl_rs_ufsm_needs_stock_restore(ret, (u32)work->state))
 		restore_stock_signature(work);
 	work->error_reported = false;
 	cleanup = unlock_transaction_unwind(work);

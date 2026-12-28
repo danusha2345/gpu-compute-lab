@@ -4471,4 +4471,318 @@ mod tests {
             assert_eq!(mips[3].width, 1);
         }
     }
+
+    #[test]
+    fn vmm_ipc_and_fatbin_parse_ffi_guards() {
+        use crate::fatbin_parse::{CONTAINER_PTX, Elf64HeaderSummary, FatbinWrapperInfo};
+        use crate::vmm_ipc::{
+            CUDA_ERROR_INVALID_VALUE, CUDA_SUCCESS, IPC_HANDLE_SIZE, IpcEvHandleFields,
+            IpcMemHandleFields, VMM_GRANULARITY,
+        };
+        use core::ptr;
+
+        let mut dev = -1i32;
+        assert_eq!(
+            gcl_cuda_rs_vmm_validate_create(VMM_GRANULARITY, 1, 0, 2, 0, ptr::null_mut()),
+            CUDA_ERROR_INVALID_VALUE
+        );
+        assert_eq!(
+            gcl_cuda_rs_vmm_validate_create(VMM_GRANULARITY, 1, 1, 2, 0, &mut dev),
+            CUDA_SUCCESS
+        );
+        assert_eq!(dev, 1);
+        assert_eq!(gcl_cuda_rs_vmm_validate_access_flags(3), 1);
+        assert_eq!(gcl_cuda_rs_vmm_validate_access_flags(2), 0);
+
+        let mut raw = [0u8; IPC_HANDLE_SIZE];
+        assert_eq!(
+            gcl_cuda_rs_ipc_mem_encode(0x1234, 0x8000_0000, 64, 4096, 0, raw.as_mut_ptr()),
+            CUDA_SUCCESS
+        );
+        let mut fields = IpcMemHandleFields::default();
+        assert_eq!(
+            gcl_cuda_rs_ipc_mem_decode(raw.as_ptr(), 1, 0, &mut fields),
+            CUDA_SUCCESS
+        );
+        assert_eq!(fields.token, 0x1234);
+        let mut dptr = 0u64;
+        assert_eq!(
+            gcl_cuda_rs_ipc_mem_resolve_dptr(0x9000_0000, 4096, fields.offset, &mut dptr),
+            CUDA_SUCCESS
+        );
+        assert_eq!(dptr, 0x9000_0040);
+
+        let ev_name = b"Local\\GclEv_1\0";
+        let mut ev_raw = [0u8; IPC_HANDLE_SIZE];
+        assert_eq!(
+            gcl_cuda_rs_ipc_ev_encode(0, 4, ev_name.as_ptr(), ev_name.len(), ev_raw.as_mut_ptr()),
+            CUDA_SUCCESS
+        );
+        let mut ev_out = IpcEvHandleFields::default();
+        assert_eq!(
+            gcl_cuda_rs_ipc_ev_decode(ev_raw.as_ptr(), &mut ev_out),
+            CUDA_SUCCESS
+        );
+        assert_eq!(ev_out.flags, 4);
+
+        let ptx = b"// test\n.version 8.5\n.target sm_120\n";
+        assert_eq!(gcl_cuda_rs_looks_like_ptx(ptr::null(), 16), 0);
+        assert_eq!(gcl_cuda_rs_looks_like_ptx(ptx.as_ptr(), ptx.len()), 1);
+        assert_eq!(gcl_cuda_rs_container_classify(ptx.as_ptr(), ptx.len()), CONTAINER_PTX);
+        assert_eq!(gcl_cuda_rs_fatbin_span_len(ptr::null(), 16), 0);
+        let mut winfo = FatbinWrapperInfo::default();
+        assert_eq!(gcl_cuda_rs_fatbin_parse_wrapper(ptr::null(), 24, &mut winfo), 0);
+        let mut eh = Elf64HeaderSummary::default();
+        assert_eq!(gcl_cuda_rs_elf64_parse_header(ptr::null(), 64, &mut eh), 0);
+        assert_eq!(gcl_cuda_rs_elf64_validate_sections(ptr::null(), 64, &mut eh), 0);
+        assert_eq!(gcl_cuda_rs_elf64_sm_arch(ptr::null(), 64), 0);
+    }
+}
+
+// ============================================================================
+// VMM Validation + IPC 64-byte Handle FFI (vmm_ipc.rs)
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_vmm_validate_create(
+    size: u64,
+    loc_type: u32,
+    loc_id: i32,
+    ndevs: i32,
+    cur_dev: i32,
+    out_dev: *mut i32,
+) -> i32 {
+    if out_dev.is_null() || !out_dev.is_aligned() {
+        return crate::vmm_ipc::CUDA_ERROR_INVALID_VALUE;
+    }
+    match crate::vmm_ipc::vmm_validate_create(size, loc_type, loc_id, ndevs, cur_dev) {
+        Ok(dev) => {
+            unsafe { out_dev.write(dev) };
+            crate::vmm_ipc::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_vmm_validate_access_flags(flags: u64) -> i32 {
+    i32::from(crate::vmm_ipc::vmm_validate_access_flags(flags))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ipc_mem_encode(
+    token: u64,
+    base_va: u64,
+    offset: u64,
+    len: u64,
+    dev: u32,
+    out_handle64: *mut u8,
+) -> i32 {
+    let Some(dst) = (unsafe { slice_from_raw_mut(out_handle64, crate::vmm_ipc::IPC_HANDLE_SIZE) })
+    else {
+        return crate::vmm_ipc::CUDA_ERROR_INVALID_VALUE;
+    };
+    match crate::vmm_ipc::encode_ipc_mem_handle(token, base_va, offset, len, dev) {
+        Ok(raw) => {
+            dst.copy_from_slice(&raw);
+            crate::vmm_ipc::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ipc_mem_decode(
+    handle64: *const u8,
+    ndevs: i32,
+    cur_dev: i32,
+    out_fields: *mut crate::vmm_ipc::IpcMemHandleFields,
+) -> i32 {
+    if out_fields.is_null() || !out_fields.is_aligned() {
+        return crate::vmm_ipc::CUDA_ERROR_INVALID_VALUE;
+    }
+    let Some(src) = (unsafe { slice_from_raw(handle64, crate::vmm_ipc::IPC_HANDLE_SIZE) }) else {
+        return crate::vmm_ipc::CUDA_ERROR_INVALID_VALUE;
+    };
+    let mut raw = [0u8; crate::vmm_ipc::IPC_HANDLE_SIZE];
+    raw.copy_from_slice(src);
+    match crate::vmm_ipc::decode_ipc_mem_handle(&raw, ndevs, cur_dev) {
+        Ok(fields) => {
+            unsafe { out_fields.write(fields) };
+            crate::vmm_ipc::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ipc_mem_resolve_dptr(
+    imported_base_va: u64,
+    imported_len: u64,
+    offset: u64,
+    out_dptr: *mut u64,
+) -> i32 {
+    if out_dptr.is_null() || !out_dptr.is_aligned() {
+        return crate::vmm_ipc::CUDA_ERROR_INVALID_VALUE;
+    }
+    match crate::vmm_ipc::ipc_mem_resolve_dptr(imported_base_va, imported_len, offset) {
+        Some(va) => {
+            unsafe { out_dptr.write(va) };
+            crate::vmm_ipc::CUDA_SUCCESS
+        }
+        None => crate::vmm_ipc::CUDA_ERROR_INVALID_VALUE,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ipc_ev_encode(
+    dev: u32,
+    flags: u32,
+    name_ptr: *const u8,
+    name_max: usize,
+    out_handle64: *mut u8,
+) -> i32 {
+    let Some(name_slice) = (unsafe { slice_from_raw(name_ptr, name_max) }) else {
+        return crate::vmm_ipc::CUDA_ERROR_INVALID_VALUE;
+    };
+    let Some(dst) = (unsafe { slice_from_raw_mut(out_handle64, crate::vmm_ipc::IPC_HANDLE_SIZE) })
+    else {
+        return crate::vmm_ipc::CUDA_ERROR_INVALID_VALUE;
+    };
+    match crate::vmm_ipc::encode_ipc_ev_handle(dev, flags, name_slice) {
+        Ok(raw) => {
+            dst.copy_from_slice(&raw);
+            crate::vmm_ipc::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ipc_ev_decode(
+    handle64: *const u8,
+    out_fields: *mut crate::vmm_ipc::IpcEvHandleFields,
+) -> i32 {
+    if out_fields.is_null() || !out_fields.is_aligned() {
+        return crate::vmm_ipc::CUDA_ERROR_INVALID_VALUE;
+    }
+    let Some(src) = (unsafe { slice_from_raw(handle64, crate::vmm_ipc::IPC_HANDLE_SIZE) }) else {
+        return crate::vmm_ipc::CUDA_ERROR_INVALID_VALUE;
+    };
+    let mut raw = [0u8; crate::vmm_ipc::IPC_HANDLE_SIZE];
+    raw.copy_from_slice(src);
+    match crate::vmm_ipc::decode_ipc_ev_handle(&raw) {
+        Ok(fields) => {
+            unsafe { out_fields.write(fields) };
+            crate::vmm_ipc::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+// ============================================================================
+// Fatbin Wrapper / ELF64 Validation / PTX Detection FFI (fatbin_parse.rs)
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_fatbin_span_len(hdr: *const u8, len: usize) -> usize {
+    let Some(bytes) = (unsafe { slice_from_raw(hdr, len) }) else {
+        return 0;
+    };
+    crate::fatbin_parse::fatbin_span_len(bytes).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_fatbin_parse_wrapper(
+    data: *const u8,
+    len: usize,
+    out_info: *mut crate::fatbin_parse::FatbinWrapperInfo,
+) -> i32 {
+    if out_info.is_null() || !out_info.is_aligned() {
+        return 0;
+    }
+    let Some(bytes) = (unsafe { slice_from_raw(data, len) }) else {
+        return 0;
+    };
+    match crate::fatbin_parse::parse_fatbin_wrapper(bytes) {
+        Some(info) => {
+            unsafe { out_info.write(info) };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_looks_like_ptx(buf: *const u8, max_scan: usize) -> i32 {
+    if buf.is_null() || max_scan == 0 {
+        return 0;
+    }
+    let Some(bytes) = (unsafe { slice_from_raw(buf, max_scan) }) else {
+        return 0;
+    };
+    i32::from(crate::fatbin_parse::looks_like_ptx(bytes))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_container_classify(buf: *const u8, len: usize) -> u32 {
+    if buf.is_null() || len == 0 {
+        return crate::fatbin_parse::CONTAINER_UNKNOWN;
+    }
+    let Some(bytes) = (unsafe { slice_from_raw(buf, len) }) else {
+        return crate::fatbin_parse::CONTAINER_UNKNOWN;
+    };
+    crate::fatbin_parse::classify_container(bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_elf64_parse_header(
+    data: *const u8,
+    len: usize,
+    out_hdr: *mut crate::fatbin_parse::Elf64HeaderSummary,
+) -> i32 {
+    if out_hdr.is_null() || !out_hdr.is_aligned() {
+        return 0;
+    }
+    let Some(bytes) = (unsafe { slice_from_raw(data, len) }) else {
+        return 0;
+    };
+    match crate::fatbin_parse::parse_elf64_header(bytes) {
+        Some(hdr) => {
+            unsafe { out_hdr.write(hdr) };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_elf64_validate_sections(
+    data: *const u8,
+    len: usize,
+    out_hdr: *mut crate::fatbin_parse::Elf64HeaderSummary,
+) -> i32 {
+    if out_hdr.is_null() || !out_hdr.is_aligned() {
+        return 0;
+    }
+    let Some(bytes) = (unsafe { slice_from_raw(data, len) }) else {
+        return 0;
+    };
+    match crate::fatbin_parse::validate_elf64_all_sections(bytes) {
+        Some(hdr) => {
+            unsafe { out_hdr.write(hdr) };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_elf64_sm_arch(data: *const u8, len: usize) -> u32 {
+    let Some(bytes) = (unsafe { slice_from_raw(data, len) }) else {
+        return 0;
+    };
+    crate::fatbin_parse::parse_elf64_header(bytes)
+        .map(|h| u32::from(h.sm_arch))
+        .unwrap_or(0)
 }

@@ -423,6 +423,171 @@ uint32_t gcl_rs_pkt_gsp_msg_frame_verify(const uint8_t *frame, size_t frame_len,
 					 uint32_t *out_payload_len,
 					 uint32_t *out_rpc_result);
 
+/* ===================== GPU Unlock Transaction FSM FFI (kernel/unlock_fsm.rs) ===================== */
+
+#define GCL_RS_UFSM_OK                       0u
+#define GCL_RS_UFSM_ERR_EINVAL               1u
+#define GCL_RS_UFSM_ERR_ENODEV               2u
+#define GCL_RS_UFSM_ERR_EIO                  3u
+#define GCL_RS_UFSM_ERR_EBUSY                4u
+#define GCL_RS_UFSM_ERR_EALREADY             5u
+#define GCL_RS_UFSM_ERR_ERANGE               6u
+#define GCL_RS_UFSM_ERR_EOPNOTSUPP           7u
+#define GCL_RS_UFSM_ERR_EPROTO               8u
+
+#define GCL_RS_UFSM_STATE_ALLOCATED          0u
+#define GCL_RS_UFSM_STATE_PUBLISHED          1u
+#define GCL_RS_UFSM_STATE_ACTIVE             2u
+#define GCL_RS_UFSM_STATE_STOCK              3u
+#define GCL_RS_UFSM_STATE_QUIESCED           4u
+
+#define GCL_RS_UFSM_COMPLETION_HALT_RESET_PLM 0u
+#define GCL_RS_UFSM_COMPLETION_ECHO          1u
+#define GCL_RS_UFSM_COMPLETION_MARKER        2u
+#define GCL_RS_UFSM_COMPLETION_ZERO          3u
+
+#define GCL_RS_UFSM_RB_MATCH                 0u
+#define GCL_RS_UFSM_RB_OPTIONAL_MISMATCH     1u
+#define GCL_RS_UFSM_RB_MISMATCH              2u
+#define GCL_RS_UFSM_RB_INACCESSIBLE          3u
+
+struct gcl_rs_ufsm_plm_fields {
+	uint32_t rd;
+	uint32_t wr;
+	uint32_t src;
+	uint32_t rv;
+	uint32_t wv;
+};
+
+struct gcl_rs_ufsm_layout_decoded {
+	struct gcl_rs_layout_in layout_in;
+	uint64_t mmu_hi;
+	uint64_t mmu_top;
+	uint32_t top_lock;
+	uint32_t _pad0;
+};
+
+struct gcl_rs_ufsm_fwsec_result {
+	uint32_t frts_lo;
+	uint32_t frts_hi;
+	uint64_t frts_end;
+};
+
+struct gcl_rs_ufsm_boot_eval_in {
+	uint32_t identity;
+	uint32_t expected_identity;
+	uint32_t ctl;
+	uint32_t engine;
+	uint32_t reset_plm;
+	uint32_t mailbox0;
+	uint32_t mailbox1;
+	uint32_t completion_mode;
+	uint32_t marker;
+	uint32_t reset_asserted;
+	uint32_t reset_released;
+	uint32_t reloaded;
+	uint32_t started;
+	uint32_t _pad0;
+	uint64_t meta_dma;
+};
+
+struct gcl_rs_ufsm_boot_eval_out {
+	uint32_t invocation_halted;
+	uint32_t fresh;
+	uint32_t cleanup_complete;
+	uint32_t _pad0;
+};
+
+struct gcl_rs_ufsm_quiesce_in {
+	uint32_t devsta_ok;
+	uint32_t devsta;
+	uint32_t cpuctl;
+	uint32_t wpr_lo;
+	uint32_t wpr_hi;
+	uint32_t ss0;
+	uint32_t ss1;
+	uint32_t plm;
+};
+
+uint32_t gcl_rs_ufsm_inaccessible(uint32_t value);
+uint32_t gcl_rs_ufsm_is_badf(uint32_t value);
+uint32_t gcl_rs_ufsm_pci_identity(uint16_t vendor, uint16_t device);
+uint32_t gcl_rs_ufsm_booter_image_bytes(uint32_t os_data_off, uint32_t os_data_size);
+uint32_t gcl_rs_ufsm_wpr2_decode(uint32_t wpr_lo, uint32_t wpr_hi,
+				 uint64_t *out_start, uint64_t *out_end);
+uint32_t gcl_rs_ufsm_decode_plm(uint32_t plm, struct gcl_rs_ufsm_plm_fields *out);
+uint32_t gcl_rs_ufsm_check_chip_id(uint32_t pmc_boot_0, uint32_t expected_chip);
+
+uint32_t gcl_rs_ufsm_should_retain_dma(uint32_t firmware_started, uint32_t state);
+uint32_t gcl_rs_ufsm_needs_stock_restore(int32_t err, uint32_t state);
+uint32_t gcl_rs_ufsm_can_publish(uint32_t state, uint64_t meta_dma,
+				 uint64_t sig_dma, uint64_t stock_dma,
+				 uint32_t pages_allocated);
+uint32_t gcl_rs_ufsm_can_restore_stock(uint32_t state);
+uint32_t gcl_rs_ufsm_wpr_meta_patch_sig(uint8_t *meta, size_t meta_len,
+					uint64_t sig_dma, uint64_t sig_size);
+
+uint32_t gcl_rs_ufsm_turing_fb_range_ready(uint32_t range);
+uint32_t gcl_rs_ufsm_decode_turing_layout(uint32_t range, uint32_t vga_reg,
+					  uint64_t boot_size, uint64_t image_size,
+					  struct gcl_rs_ufsm_layout_decoded *out);
+uint32_t gcl_rs_ufsm_decode_ampere_layout(uint32_t mb, uint32_t vga,
+					  uint32_t plm, uint32_t lo, uint32_t hi,
+					  uint64_t boot_size, uint64_t image_size,
+					  struct gcl_rs_ufsm_layout_decoded *out);
+uint32_t gcl_rs_ufsm_check_scrub_floor(uint32_t turing_layout, uint64_t usable_fb,
+				       uint64_t nonwpr_start);
+
+uint32_t gcl_rs_ufsm_radix_leaf_slice(uint64_t table_pages, uint32_t page_index,
+				      uint64_t image_size, uint64_t *out_offset,
+				      size_t *out_len);
+uint32_t gcl_rs_ufsm_radix_child_slice(const uint64_t *pages, uint32_t level,
+				       uint32_t node_index,
+				       uint32_t *out_child_start,
+				       uint32_t *out_child_count);
+
+uint32_t gcl_rs_ufsm_check_claim_power_flr(uint32_t current_state_is_d0,
+					   uint32_t current_state_is_unknown,
+					   uint32_t pm_cap, uint32_t pmcsr_ok,
+					   uint16_t pmcsr, uint32_t no_flr_reset,
+					   uint32_t is_pcie, uint32_t devcap_ok,
+					   uint32_t devcap);
+uint32_t gcl_rs_ufsm_eval_gfw_entry(uint32_t plm, uint32_t ss0, uint32_t ss1,
+				    uint32_t wpr_hi);
+uint32_t gcl_rs_ufsm_eval_resume_entry(uint32_t wpr_hi, uint32_t ss0, uint32_t ss1);
+
+uint32_t gcl_rs_ufsm_check_fwsec_compat(uint32_t fw_version,
+					uint32_t expected_version,
+					uint32_t engine_mask);
+uint32_t gcl_rs_ufsm_eval_fwsec_result(uint32_t scratch, uint32_t wpr_lo,
+				       uint32_t wpr_hi, uint64_t frts_offset,
+				       uint64_t frts_size, uint64_t wpr_end,
+				       struct gcl_rs_ufsm_fwsec_result *out);
+
+uint32_t gcl_rs_ufsm_eval_boot_completion(const struct gcl_rs_ufsm_boot_eval_in *input,
+					  struct gcl_rs_ufsm_boot_eval_out *out);
+
+uint32_t gcl_rs_ufsm_pack_write_batch(size_t total, size_t start_idx,
+				      size_t per_launch, size_t *out_indices,
+				      size_t *out_count);
+uint32_t gcl_rs_ufsm_check_prelaunch(uint32_t state, uint32_t has_prior,
+				     uint32_t invocation_halted, uint32_t before,
+				     uint32_t engine);
+uint32_t gcl_rs_ufsm_eval_write_readback(uint32_t value, uint32_t expect,
+					 uint32_t optional, uint32_t observed,
+					 uint32_t *out_expected);
+
+uint32_t gcl_rs_ufsm_check_pre_flr_selectors(uint32_t state, uint32_t ss0,
+					     uint32_t ss1);
+uint32_t gcl_rs_ufsm_check_pre_flr_bme_chip(uint16_t cmd, uint32_t chip);
+uint32_t gcl_rs_ufsm_check_post_flr_pci(uint32_t identity,
+					uint32_t expected_identity, uint16_t cmd,
+					const uint32_t *saved_bars,
+					const uint32_t *live_bars,
+					uint32_t *out_bad_bar);
+uint32_t gcl_rs_ufsm_eval_post_flr_quiesce(const struct gcl_rs_ufsm_quiesce_in *input,
+					   uint32_t *out_quiesced);
+
 #ifdef __cplusplus
 }
 #endif

@@ -73,3 +73,5 @@ EXPORTS
     vkQueuePresentKHR
     vkGetMemoryWin32HandleKHR
     vkGetMemoryWin32HandlePropertiesKHR
+    gclVkInspectShaderModule
+    gclVkGetCudaBackingStats

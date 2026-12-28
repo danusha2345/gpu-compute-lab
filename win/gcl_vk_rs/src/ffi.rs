@@ -6,6 +6,7 @@ use crate::device_db::{AdapterProfile, parse_pci_bdf};
 use crate::dispatch::{
     lookup_device_proc, lookup_instance_proc, lookup_physical_device_proc, resolve_from_table,
 };
+use crate::spirv::GclSpirvInspection;
 use crate::state::{DEVICE_EXTENSIONS, GLOBAL_VK, INSTANCE_EXTENSIONS, VkState};
 use crate::types::{
     VK_ERROR_INITIALIZATION_FAILED, VK_SUCCESS, VkBufferCopy, VkExtent3D, VkExtensionProperties,
@@ -299,6 +300,16 @@ pub unsafe extern "C" fn gcl_vk_unmap_memory(device: *const c_void, memory: u64)
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_get_memory_host_ptr(
+    device: *const c_void,
+    memory: u64,
+    out_ptr: *mut *mut u8,
+    out_cap: *mut usize,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| st.get_memory_host_ptr(device, memory, out_ptr, out_cap))
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_vk_create_buffer(
     device: *const c_void,
     size: u64,
@@ -400,6 +411,15 @@ pub unsafe extern "C" fn gcl_vk_create_shader_module(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_vk_destroy_shader_module(device: *const c_void, module: u64) {
     GLOBAL_VK.with_lock(|st| st.destroy_shader_module(device, module));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_inspect_shader_module(
+    device: *const c_void,
+    module: u64,
+    out_info: *mut GclSpirvInspection,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| st.inspect_shader_module(device, module, out_info))
 }
 
 #[unsafe(no_mangle)]

@@ -17,6 +17,8 @@
 
 #define GCL_DEFAULT_VRAM_BYTES  (24ULL * 1024ULL * 1024ULL * 1024ULL)
 #define GCL_DEFAULT_BAR1_BYTES  (256ULL * 1024ULL * 1024ULL)
+#define GCL_BAR0_MAX_MAP_BYTES  (16u * 1024u * 1024u)
+#define GCL_BAR1_MIN_VRAM_BYTES (128ULL * 1024ULL * 1024ULL)
 
 typedef struct _GCL_WDDM_ADAPTER {
     PDEVICE_OBJECT               Pdo;
@@ -30,11 +32,15 @@ typedef struct _GCL_WDDM_ADAPTER {
     ULONG                        PciFunc;
     PHYSICAL_ADDRESS             Bar0Phys;
     SIZE_T                       Bar0Len;
+    PVOID                        Bar0Va;
+    ULONG                        Bar0MappedLen;
+    ULONG                        Boot0;
     PHYSICAL_ADDRESS             Bar1Phys;
     SIZE_T                       Bar1Len;
     ULONGLONG                    VramBytes;
     ULONGLONG                    Bar1Bytes;
     ULONGLONG                    SynthesizedLuid;
+    ULONGLONG                    AdapterLuid;
     struct gcl_rs_wddm_adapter_caps Caps;
     struct gcl_rs_wddm_segment_plan SegPlan;
     ULONG                        NumVidPnSources;
@@ -75,8 +81,11 @@ typedef struct _GCL_WDDM_UMD_PRIVATE {
     ULONG     SegmentCount;
     ULONG     GpuVaBits;
     ULONG     McdmComputeOnly;
+    ULONG     Boot0;
     ULONGLONG Luid;
     ULONGLONG VramBytes;
+    ULONGLONG Bar0Len;
+    ULONGLONG Bar1Len;
 } GCL_WDDM_UMD_PRIVATE, *PGCL_WDDM_UMD_PRIVATE;
 
 typedef struct _GCL_WDDM_ESC_COMPUTE_REQ {
@@ -108,6 +117,44 @@ typedef struct _GCL_WDDM_ESCAPE_PACKET {
 } GCL_WDDM_ESCAPE_PACKET, *PGCL_WDDM_ESCAPE_PACKET;
 
 static VOID
+GclWddmFillAdapterInfo(
+    _In_ CONST GCL_WDDM_ADAPTER *Adapter,
+    _Out_ PGCL_WDDM_UMD_PRIVATE Info
+    )
+{
+    RtlZeroMemory(Info, sizeof(*Info));
+    Info->Magic = GCL_WDDM_ESCAPE_MAGIC;
+    Info->WddmVersion = Adapter->Caps.wddm_version;
+    Info->VendorId = Adapter->VendorId;
+    Info->DeviceId = Adapter->DeviceId;
+    Info->NodeCount = Adapter->Caps.node_count;
+    Info->SegmentCount = Adapter->SegPlan.segment_count;
+    Info->GpuVaBits = Adapter->Caps.gpuva_bits;
+    Info->McdmComputeOnly = Adapter->Caps.mcdm_compute_only;
+    Info->Boot0 = Adapter->Boot0;
+    Info->Luid = (Adapter->AdapterLuid != 0ULL) ? Adapter->AdapterLuid : Adapter->SynthesizedLuid;
+    Info->VramBytes = Adapter->Caps.vram_bytes;
+    Info->Bar0Len = (ULONGLONG)Adapter->Bar0Len;
+    Info->Bar1Len = (ULONGLONG)Adapter->Bar1Len;
+}
+
+static VOID
+GclWddmUnmapBar0(
+    _Inout_ PGCL_WDDM_ADAPTER Adapter
+    )
+{
+    if (Adapter != NULL &&
+        Adapter->Bar0Va != NULL &&
+        Adapter->DxgkInterface.DxgkCbUnmapMemory != NULL) {
+        (VOID)Adapter->DxgkInterface.DxgkCbUnmapMemory(
+            Adapter->DxgkInterface.DeviceHandle,
+            Adapter->Bar0Va);
+        Adapter->Bar0Va = NULL;
+        Adapter->Bar0MappedLen = 0u;
+    }
+}
+
+static VOID
 GclWddmQueryPciResources(
     _Inout_ PGCL_WDDM_ADAPTER Adapter
     )
@@ -116,37 +163,6 @@ GclWddmQueryPciResources(
     NTSTATUS status;
     ULONG pciHeader[2] = { 0, 0 };
     ULONG bytesRead = 0;
-
-    RtlZeroMemory(&devInfo, sizeof(devInfo));
-    status = Adapter->DxgkInterface.DxgkCbGetDeviceInformation(
-        Adapter->DxgkInterface.DeviceHandle,
-        &devInfo);
-    if (NT_SUCCESS(status) && devInfo.TranslatedResourceList != NULL) {
-        ULONG i;
-        ULONG memIdx = 0;
-        PCM_FULL_RESOURCE_DESCRIPTOR fullDesc = &devInfo.TranslatedResourceList->List[0];
-        for (i = 0; i < fullDesc->PartialResourceList.Count; ++i) {
-            PCM_PARTIAL_RESOURCE_DESCRIPTOR desc =
-                &fullDesc->PartialResourceList.PartialDescriptors[i];
-            if (desc->Type == CmResourceTypeMemory || desc->Type == CmResourceTypeMemoryLarge) {
-                ULONGLONG len = desc->u.Memory.Length;
-                if (desc->Type == CmResourceTypeMemoryLarge) {
-                    len = RtlCmDecodeMemIoResource(desc, NULL);
-                }
-                if (memIdx == 0) {
-                    Adapter->Bar0Phys = desc->u.Memory.Start;
-                    Adapter->Bar0Len = (SIZE_T)len;
-                } else if (memIdx == 1) {
-                    Adapter->Bar1Phys = desc->u.Memory.Start;
-                    Adapter->Bar1Len = (SIZE_T)len;
-                    if (len >= GCL_RS_WDDM_PAGE_64K) {
-                        Adapter->Bar1Bytes = len;
-                    }
-                }
-                memIdx++;
-            }
-        }
-    }
 
     status = Adapter->DxgkInterface.DxgkCbReadDeviceSpace(
         Adapter->DxgkInterface.DeviceHandle,
@@ -161,6 +177,82 @@ GclWddmQueryPciResources(
         if (vid != 0xFFFFu && vid != 0u && did != 0xFFFFu && did != 0u) {
             Adapter->VendorId = vid;
             Adapter->DeviceId = did;
+        }
+    }
+
+    RtlZeroMemory(&devInfo, sizeof(devInfo));
+    status = Adapter->DxgkInterface.DxgkCbGetDeviceInformation(
+        Adapter->DxgkInterface.DeviceHandle,
+        &devInfo);
+    if (NT_SUCCESS(status) &&
+        devInfo.TranslatedResourceList != NULL &&
+        devInfo.TranslatedResourceList->Count > 0u) {
+        ULONG listIdx;
+        ULONG memIdx = 0u;
+        PCM_FULL_RESOURCE_DESCRIPTOR fullDesc = &devInfo.TranslatedResourceList->List[0];
+        for (listIdx = 0u; listIdx < devInfo.TranslatedResourceList->Count; ++listIdx) {
+            ULONG i;
+            for (i = 0u; i < fullDesc->PartialResourceList.Count; ++i) {
+                PCM_PARTIAL_RESOURCE_DESCRIPTOR desc =
+                    &fullDesc->PartialResourceList.PartialDescriptors[i];
+                if (desc->Type == CmResourceTypeMemory ||
+                    desc->Type == CmResourceTypeMemoryLarge) {
+                    ULONGLONG startAddr = 0ULL;
+                    ULONGLONG len = RtlCmDecodeMemIoResource(desc, &startAddr);
+                    PHYSICAL_ADDRESS phys;
+                    phys.QuadPart = (LONGLONG)startAddr;
+
+                    if (memIdx == 0u) {
+                        Adapter->Bar0Phys = phys;
+                        Adapter->Bar0Len = (SIZE_T)len;
+                    } else if (memIdx == 1u) {
+                        Adapter->Bar1Phys = phys;
+                        Adapter->Bar1Len = (SIZE_T)len;
+                        if (len >= GCL_RS_WDDM_PAGE_64K) {
+                            Adapter->Bar1Bytes = len;
+                        }
+                    } else if ((ULONGLONG)Adapter->Bar1Len < GCL_BAR1_MIN_VRAM_BYTES &&
+                               len > (ULONGLONG)Adapter->Bar1Len) {
+                        Adapter->Bar1Phys = phys;
+                        Adapter->Bar1Len = (SIZE_T)len;
+                        Adapter->Bar1Bytes = len;
+                    }
+                    memIdx++;
+                }
+            }
+            fullDesc = (PCM_FULL_RESOURCE_DESCRIPTOR)(
+                &fullDesc->PartialResourceList.PartialDescriptors[
+                    fullDesc->PartialResourceList.Count]);
+        }
+    }
+
+    Adapter->Boot0 = 0u;
+    if (Adapter->Bar0Phys.QuadPart != 0LL &&
+        Adapter->Bar0Len >= sizeof(ULONG) &&
+        Adapter->DxgkInterface.DxgkCbMapMemory != NULL) {
+        ULONG mapLen = (Adapter->Bar0Len > (SIZE_T)GCL_BAR0_MAX_MAP_BYTES)
+            ? GCL_BAR0_MAX_MAP_BYTES
+            : (ULONG)Adapter->Bar0Len;
+        PVOID bar0Va = NULL;
+
+        status = Adapter->DxgkInterface.DxgkCbMapMemory(
+            Adapter->DxgkInterface.DeviceHandle,
+            Adapter->Bar0Phys,
+            mapLen,
+            FALSE,
+            FALSE,
+            MmNonCached,
+            &bar0Va);
+        if (NT_SUCCESS(status) && bar0Va != NULL) {
+            Adapter->Bar0Va = bar0Va;
+            Adapter->Bar0MappedLen = mapLen;
+            if (Adapter->VendorId == GCL_RS_WDDM_VENDOR_NVIDIA) {
+                ULONG boot0 = READ_REGISTER_ULONG(
+                    (volatile ULONG *)((PUCHAR)Adapter->Bar0Va + GCL_RS_FALCON_PMC_BOOT_0));
+                if (boot0 != 0xFFFFFFFFu) {
+                    Adapter->Boot0 = boot0;
+                }
+            }
         }
     }
 }
@@ -242,6 +334,15 @@ GclWddmStartDevice(
     adapter->StartInfo = *DxgkStartInfo;
     adapter->DxgkInterface = *DxgkInterface;
 
+    if (DxgkStartInfo->AdapterLuid.LowPart != 0u ||
+        DxgkStartInfo->AdapterLuid.HighPart != 0) {
+        adapter->AdapterLuid =
+            (((ULONGLONG)(ULONG)DxgkStartInfo->AdapterLuid.HighPart) << 32) |
+            (ULONGLONG)DxgkStartInfo->AdapterLuid.LowPart;
+    } else {
+        adapter->AdapterLuid = adapter->SynthesizedLuid;
+    }
+
     GclWddmQueryPciResources(adapter);
 
     rc = gcl_rs_wddm_plan_segments(
@@ -249,6 +350,7 @@ GclWddmStartDevice(
         adapter->Bar1Bytes,
         &adapter->SegPlan);
     if (rc != GCL_RS_WDDM_OK) {
+        GclWddmUnmapBar0(adapter);
         return STATUS_UNSUCCESSFUL;
     }
 
@@ -265,9 +367,13 @@ GclWddmStartDevice(
             adapter->VramBytes,
             &adapter->Caps);
         if (rc != GCL_RS_WDDM_OK) {
+            GclWddmUnmapBar0(adapter);
             return STATUS_UNSUCCESSFUL;
         }
     }
+
+    adapter->Caps.segment_count = adapter->SegPlan.segment_count;
+    adapter->Caps.aperture_commit_limit = adapter->SegPlan.aperture_commit_limit;
 
     *NumberOfVideoPresentSources = adapter->Caps.mcdm_compute_only ? 0u : 1u;
     *NumberOfChildren = adapter->Caps.mcdm_compute_only ? 0u : 1u;
@@ -305,6 +411,7 @@ GclWddmStopDevice(
 {
     PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)MiniportDeviceContext;
     if (adapter != NULL) {
+        GclWddmUnmapBar0(adapter);
         adapter->Started = FALSE;
     }
     return STATUS_SUCCESS;
@@ -315,8 +422,10 @@ GclWddmRemoveDevice(
     _In_ CONST PVOID MiniportDeviceContext
     )
 {
-    if (MiniportDeviceContext != NULL) {
-        ExFreePoolWithTag(MiniportDeviceContext, GCL_WDDM_TAG);
+    PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)MiniportDeviceContext;
+    if (adapter != NULL) {
+        GclWddmUnmapBar0(adapter);
+        ExFreePoolWithTag(adapter, GCL_WDDM_TAG);
     }
     return STATUS_SUCCESS;
 }
@@ -417,22 +526,12 @@ GclWddmQueryAdapterInfo(
     }
 
     case DXGKQAITYPE_UMDRIVERPRIVATE: {
-        GCL_WDDM_UMD_PRIVATE *priv;
+        GCL_WDDM_UMD_PRIVATE info;
         if (pQueryAdapterInfo->OutputDataSize < sizeof(GCL_WDDM_UMD_PRIVATE)) {
             return STATUS_BUFFER_TOO_SMALL;
         }
-        priv = (GCL_WDDM_UMD_PRIVATE *)pQueryAdapterInfo->pOutputData;
-        RtlZeroMemory(priv, sizeof(*priv));
-        priv->Magic = GCL_WDDM_ESCAPE_MAGIC;
-        priv->WddmVersion = adapter->Caps.wddm_version;
-        priv->VendorId = adapter->Caps.vendor_id;
-        priv->DeviceId = adapter->Caps.device_id;
-        priv->NodeCount = adapter->Caps.node_count;
-        priv->SegmentCount = adapter->Caps.segment_count;
-        priv->GpuVaBits = adapter->Caps.gpuva_bits;
-        priv->McdmComputeOnly = adapter->Caps.mcdm_compute_only;
-        priv->Luid = adapter->SynthesizedLuid;
-        priv->VramBytes = adapter->Caps.vram_bytes;
+        GclWddmFillAdapterInfo(adapter, &info);
+        RtlCopyMemory(pQueryAdapterInfo->pOutputData, &info, sizeof(info));
         return STATUS_SUCCESS;
     }
 
@@ -1127,20 +1226,18 @@ GclWddmEscape(
     }
 
     switch (route.opcode) {
-    case GCL_RS_WDDM_ESC_QUERY_INFO:
-        RtlZeroMemory(&pkt->Data.AdapterInfo, sizeof(pkt->Data.AdapterInfo));
-        pkt->Data.AdapterInfo.Magic = GCL_WDDM_ESCAPE_MAGIC;
-        pkt->Data.AdapterInfo.WddmVersion = adapter->Caps.wddm_version;
-        pkt->Data.AdapterInfo.VendorId = adapter->Caps.vendor_id;
-        pkt->Data.AdapterInfo.DeviceId = adapter->Caps.device_id;
-        pkt->Data.AdapterInfo.NodeCount = adapter->Caps.node_count;
-        pkt->Data.AdapterInfo.SegmentCount = adapter->Caps.segment_count;
-        pkt->Data.AdapterInfo.GpuVaBits = adapter->Caps.gpuva_bits;
-        pkt->Data.AdapterInfo.McdmComputeOnly = adapter->Caps.mcdm_compute_only;
-        pkt->Data.AdapterInfo.Luid = adapter->SynthesizedLuid;
-        pkt->Data.AdapterInfo.VramBytes = adapter->Caps.vram_bytes;
+    case GCL_RS_WDDM_ESC_QUERY_INFO: {
+        GCL_WDDM_UMD_PRIVATE info;
+        ULONG payloadAvail = pEscape->PrivateDriverDataSize -
+            (ULONG)FIELD_OFFSET(GCL_WDDM_ESCAPE_PACKET, Data);
+        ULONG copyBytes = (payloadAvail < (ULONG)sizeof(info))
+            ? payloadAvail
+            : (ULONG)sizeof(info);
+        GclWddmFillAdapterInfo(adapter, &info);
+        RtlCopyMemory(&pkt->Data.AdapterInfo, &info, copyBytes);
         pkt->Status = GCL_RS_WDDM_OK;
         return STATUS_SUCCESS;
+    }
 
     case GCL_RS_WDDM_ESC_QUERY_NODE:
         pkt->Status = gcl_rs_wddm_node_meta(pkt->Arg0, &pkt->Data.NodeMeta);

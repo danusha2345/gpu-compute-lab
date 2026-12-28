@@ -1223,4 +1223,278 @@ mod tests {
         st.destroy_swapchain(dev, sc_hdr10);
         st.destroy_swapchain(dev, sc_fp16);
     }
+
+    #[test]
+    fn test_24_spirv_compute_entrypoint_localsize_and_bindings() {
+        use crate::spirv::{
+            SPIRV_DECORATION_BINDING, SPIRV_DECORATION_DESCRIPTOR_SET, SPIRV_EXEC_MODE_LOCAL_SIZE,
+            SPIRV_EXEC_MODEL_GL_COMPUTE, SPIRV_OP_DECORATE, SPIRV_OP_ENTRY_POINT,
+            SPIRV_OP_EXECUTION_MODE, SpirvExecutionModel,
+        };
+
+        // Compute shader with OpEntryPoint GLCompute %1 "vec_add",
+        // OpExecutionMode %1 LocalSize 64 1 1,
+        // and two SSBOs: %2 (set=0, binding=0), %3 (set=1, binding=2).
+        let spv: [u32; 38] = [
+            SPIRV_MAGIC,
+            0x0001_0500, // SPIR-V 1.5
+            0x000D_0001, // generator
+            10,          // bound
+            0,           // schema
+            (2 << 16) | 17, // OpCapability Shader
+            1,
+            (3 << 16) | 14, // OpMemoryModel Logical GLSL450
+            0,
+            1,
+            (5 << 16) | (SPIRV_OP_ENTRY_POINT as u32), // OpEntryPoint GLCompute %1 "vec_add"
+            SPIRV_EXEC_MODEL_GL_COMPUTE,
+            1,
+            u32::from_le_bytes(*b"vec_"),
+            u32::from_le_bytes(*b"add\0"),
+            (6 << 16) | (SPIRV_OP_EXECUTION_MODE as u32), // OpExecutionMode %1 LocalSize 64 1 1
+            1,
+            SPIRV_EXEC_MODE_LOCAL_SIZE,
+            64,
+            1,
+            1,
+            (4 << 16) | (SPIRV_OP_DECORATE as u32), // OpDecorate %2 DescriptorSet 0
+            2,
+            SPIRV_DECORATION_DESCRIPTOR_SET,
+            0,
+            (4 << 16) | (SPIRV_OP_DECORATE as u32), // OpDecorate %2 Binding 0
+            2,
+            SPIRV_DECORATION_BINDING,
+            0,
+            (4 << 16) | (SPIRV_OP_DECORATE as u32), // OpDecorate %3 Binding 2
+            3,
+            SPIRV_DECORATION_BINDING,
+            2,
+            (4 << 16) | (SPIRV_OP_DECORATE as u32), // OpDecorate %3 DescriptorSet 1
+            3,
+            SPIRV_DECORATION_DESCRIPTOR_SET,
+            1,
+            (1 << 16) | 0, // OpNop
+        ];
+
+        let info = validate_spirv_words(&spv).expect("valid compute SPIR-V");
+        assert_eq!(info.version_major, 1);
+        assert_eq!(info.version_minor, 5);
+        assert!(info.has_entry_point);
+        assert_eq!(info.entry_point_count, 1);
+        assert_eq!(info.execution_model, SPIRV_EXEC_MODEL_GL_COMPUTE);
+        assert_eq!(info.execution_model_kind(), Some(SpirvExecutionModel::Compute));
+        assert_eq!(info.entry_point_id, 1);
+        assert_eq!(info.entry_name_str(), Some("vec_add"));
+        assert!(info.has_local_size);
+        assert_eq!(info.local_size, [64, 1, 1]);
+        assert_eq!(info.binding_count, 2);
+
+        let b2 = info.find_binding(2).expect("binding %2");
+        assert!(b2.has_descriptor_set && b2.has_binding);
+        assert_eq!(b2.descriptor_set, 0);
+        assert_eq!(b2.binding, 0);
+
+        let b3 = info.find_binding(3).expect("binding %3");
+        assert!(b3.has_descriptor_set && b3.has_binding);
+        assert_eq!(b3.descriptor_set, 1);
+        assert_eq!(b3.binding, 2);
+    }
+
+    #[test]
+    fn test_25_spirv_vertex_and_fragment_execution_models() {
+        use crate::spirv::{
+            SPIRV_EXEC_MODEL_FRAGMENT, SPIRV_EXEC_MODEL_VERTEX, SPIRV_OP_ENTRY_POINT,
+            SpirvExecutionModel,
+        };
+
+        let vs_spv: [u32; 11] = [
+            SPIRV_MAGIC,
+            0x0001_0300,
+            0,
+            8,
+            0,
+            (6 << 16) | (SPIRV_OP_ENTRY_POINT as u32),
+            SPIRV_EXEC_MODEL_VERTEX,
+            2,
+            u32::from_le_bytes(*b"vs_m"),
+            u32::from_le_bytes(*b"ain\0"),
+            3, // interface id %3
+        ];
+        let vs_info = validate_spirv_words(&vs_spv).expect("valid vertex SPIR-V");
+        assert_eq!(vs_info.execution_model_kind(), Some(SpirvExecutionModel::Vertex));
+        assert_eq!(vs_info.entry_name_str(), Some("vs_main"));
+        assert!(!vs_info.has_local_size);
+
+        let fs_spv: [u32; 10] = [
+            SPIRV_MAGIC,
+            0x0001_0600,
+            0,
+            8,
+            0,
+            (5 << 16) | (SPIRV_OP_ENTRY_POINT as u32),
+            SPIRV_EXEC_MODEL_FRAGMENT,
+            4,
+            u32::from_le_bytes(*b"frag"),
+            0,
+        ];
+        let fs_info = validate_spirv_words(&fs_spv).expect("valid fragment SPIR-V");
+        assert_eq!(fs_info.execution_model_kind(), Some(SpirvExecutionModel::Fragment));
+        assert_eq!(fs_info.entry_name_str(), Some("frag"));
+        assert_eq!(fs_info.entry_point_id, 4);
+    }
+
+    #[test]
+    fn test_26_spirv_malformed_entrypoint_execmode_decorate_bounds() {
+        use crate::spirv::{
+            SPIRV_DECORATION_BINDING, SPIRV_EXEC_MODE_LOCAL_SIZE, SPIRV_EXEC_MODEL_GL_COMPUTE,
+            SPIRV_OP_DECORATE, SPIRV_OP_ENTRY_POINT, SPIRV_OP_EXECUTION_MODE,
+        };
+
+        // OpEntryPoint too short (word_count == 3 < 4)
+        let short_ep = [
+            SPIRV_MAGIC,
+            0x0001_0300,
+            0,
+            4,
+            0,
+            (3 << 16) | (SPIRV_OP_ENTRY_POINT as u32),
+            SPIRV_EXEC_MODEL_GL_COMPUTE,
+            1,
+        ];
+        assert_eq!(validate_spirv_words(&short_ep), Err(SpirvError::MalformedEntryPoint));
+
+        // OpEntryPoint missing NUL terminator in name
+        let unterminated_ep = [
+            SPIRV_MAGIC,
+            0x0001_0300,
+            0,
+            4,
+            0,
+            (4 << 16) | (SPIRV_OP_ENTRY_POINT as u32),
+            SPIRV_EXEC_MODEL_GL_COMPUTE,
+            1,
+            u32::from_le_bytes(*b"main"), // no NUL!
+        ];
+        assert_eq!(
+            validate_spirv_words(&unterminated_ep),
+            Err(SpirvError::MalformedEntryPoint)
+        );
+
+        // OpEntryPoint id >= bound
+        let oob_ep = [
+            SPIRV_MAGIC,
+            0x0001_0300,
+            0,
+            4,
+            0,
+            (5 << 16) | (SPIRV_OP_ENTRY_POINT as u32),
+            SPIRV_EXEC_MODEL_GL_COMPUTE,
+            4, // == bound (out of range)
+            u32::from_le_bytes(*b"main"),
+            0,
+        ];
+        assert_eq!(validate_spirv_words(&oob_ep), Err(SpirvError::MalformedEntryPoint));
+
+        // OpExecutionMode LocalSize missing Z operand (word_count == 5 < 6)
+        let short_ls = [
+            SPIRV_MAGIC,
+            0x0001_0300,
+            0,
+            4,
+            0,
+            (5 << 16) | (SPIRV_OP_EXECUTION_MODE as u32),
+            1,
+            SPIRV_EXEC_MODE_LOCAL_SIZE,
+            64,
+            1,
+        ];
+        assert_eq!(
+            validate_spirv_words(&short_ls),
+            Err(SpirvError::MalformedExecutionMode)
+        );
+
+        // OpDecorate Binding missing literal operand (word_count == 3 < 4)
+        let short_dec = [
+            SPIRV_MAGIC,
+            0x0001_0300,
+            0,
+            4,
+            0,
+            (3 << 16) | (SPIRV_OP_DECORATE as u32),
+            2,
+            SPIRV_DECORATION_BINDING,
+        ];
+        assert_eq!(validate_spirv_words(&short_dec), Err(SpirvError::MalformedDecoration));
+    }
+
+    #[test]
+    fn test_27_shader_module_inspection_ffi_struct() {
+        use crate::spirv::{
+            GclSpirvInspection, SPIRV_DECORATION_BINDING, SPIRV_DECORATION_DESCRIPTOR_SET,
+            SPIRV_EXEC_MODE_LOCAL_SIZE, SPIRV_EXEC_MODEL_GL_COMPUTE, SPIRV_OP_DECORATE,
+            SPIRV_OP_ENTRY_POINT, SPIRV_OP_EXECUTION_MODE,
+        };
+
+        let mut st = Box::new(VkState::new());
+        let mut inst: *mut c_void = ptr::null_mut();
+        assert_eq!(st.create_instance(&mut inst), VK_SUCCESS);
+        let mut count = 1u32;
+        let mut phys: *mut c_void = ptr::null_mut();
+        let _ = st.enumerate_physical_devices(inst, &mut count, &mut phys);
+        let mut dev: *mut c_void = ptr::null_mut();
+        assert_eq!(st.create_device(phys, &mut dev), VK_SUCCESS);
+
+        let spv: [u32; 24] = [
+            SPIRV_MAGIC,
+            0x0001_0400,
+            0,
+            8,
+            0,
+            (5 << 16) | (SPIRV_OP_ENTRY_POINT as u32),
+            SPIRV_EXEC_MODEL_GL_COMPUTE,
+            1,
+            u32::from_le_bytes(*b"cs_0"),
+            0,
+            (6 << 16) | (SPIRV_OP_EXECUTION_MODE as u32),
+            1,
+            SPIRV_EXEC_MODE_LOCAL_SIZE,
+            64,
+            1,
+            1,
+            (4 << 16) | (SPIRV_OP_DECORATE as u32),
+            2,
+            SPIRV_DECORATION_DESCRIPTOR_SET,
+            0,
+            (4 << 16) | (SPIRV_OP_DECORATE as u32),
+            2,
+            SPIRV_DECORATION_BINDING,
+            0,
+        ];
+        let mut shader = 0u64;
+        assert_eq!(
+            st.create_shader_module(dev, spv.len() * 4, spv.as_ptr(), &mut shader),
+            VK_SUCCESS
+        );
+
+        let mut insp = GclSpirvInspection {
+            version_major: 0,
+            version_minor: 0,
+            has_entry_point: 0,
+            has_local_size: 0,
+            execution_model: 0,
+            entry_point_id: 0,
+            local_size: [0; 3],
+            binding_count: 0,
+            entry_name: [0; 64],
+        };
+        assert_eq!(st.inspect_shader_module(dev, shader, &mut insp), VK_SUCCESS);
+        assert_eq!(insp.version_major, 1);
+        assert_eq!(insp.version_minor, 4);
+        assert_eq!(insp.has_entry_point, 1);
+        assert_eq!(insp.has_local_size, 1);
+        assert_eq!(insp.execution_model, SPIRV_EXEC_MODEL_GL_COMPUTE);
+        assert_eq!(insp.local_size, [64, 1, 1]);
+        assert_eq!(insp.binding_count, 1);
+        assert_eq!(&insp.entry_name[..5], b"cs_0\0");
+    }
 }

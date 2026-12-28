@@ -505,6 +505,27 @@ typedef struct VkMemoryWin32HandlePropertiesKHR {
     uint32_t        memoryTypeBits;
 } VkMemoryWin32HandlePropertiesKHR;
 
+typedef struct GclSpirvInspection {
+    uint8_t  version_major;
+    uint8_t  version_minor;
+    uint8_t  has_entry_point;
+    uint8_t  has_local_size;
+    uint32_t execution_model;
+    uint32_t entry_point_id;
+    uint32_t local_size[3];
+    uint32_t binding_count;
+    char     entry_name[64];
+} GclSpirvInspection;
+
+typedef struct GclVkCudaStats {
+    uint32_t cuda_active;
+    uint32_t vram_alloc_count;
+    uint32_t htod_count;
+    uint32_t dtod_count;
+    uint32_t dtoh_count;
+    uint32_t sync_count;
+} GclVkCudaStats;
+
 /* Rust FFI imports from gcl_vk_rs.lib */
 extern void     gcl_vk_clear_adapters(void);
 extern void     gcl_vk_init_virtual_adapters(void);
@@ -539,6 +560,7 @@ extern VkResult gcl_vk_allocate_memory(const void* device, uint64_t allocation_s
 extern uint8_t* gcl_vk_free_memory(const void* device, uint64_t memory);
 extern VkResult gcl_vk_map_memory(const void* device, uint64_t memory, uint64_t offset, uint64_t size, void** out_data);
 extern VkResult gcl_vk_unmap_memory(const void* device, uint64_t memory);
+extern VkResult gcl_vk_get_memory_host_ptr(const void* device, uint64_t memory, uint8_t** out_ptr, size_t* out_cap);
 extern VkResult gcl_vk_create_buffer(const void* device, uint64_t size, uint32_t usage, uint64_t* out_buffer);
 extern void     gcl_vk_destroy_buffer(const void* device, uint64_t buffer);
 extern VkResult gcl_vk_get_buffer_memory_requirements(const void* device, uint64_t buffer, VkMemoryRequirements* out_req);
@@ -551,6 +573,7 @@ extern VkResult gcl_vk_get_image_memory_requirements(const void* device, uint64_
 extern VkResult gcl_vk_bind_image_memory(const void* device, uint64_t image, uint64_t memory, uint64_t memory_offset);
 extern VkResult gcl_vk_create_shader_module(const void* device, size_t code_size, const uint32_t* code, uint64_t* out_module);
 extern void     gcl_vk_destroy_shader_module(const void* device, uint64_t module);
+extern VkResult gcl_vk_inspect_shader_module(const void* device, uint64_t module, GclSpirvInspection* out_info);
 extern VkResult gcl_vk_create_pipeline_layout(const void* device, uint64_t* out_layout);
 extern void     gcl_vk_destroy_pipeline_layout(const void* device, uint64_t layout);
 extern VkResult gcl_vk_create_compute_pipeline(const void* device, uint64_t shader_module, uint64_t layout, uint64_t* out_pipeline);
@@ -605,13 +628,129 @@ extern VkResult gcl_vk_get_memory_win32_handle_properties(const void* device, ui
                                                           const void* handle,
                                                           VkMemoryWin32HandlePropertiesKHR* out_props);
 
-/* Optional dynamic nvcuda.dll probe for live GCL6 GPUs */
+/* Optional dynamic nvcuda.dll probe & live VRAM backing for GCL6 GPUs */
+typedef uint64_t CUdeviceptr;
+typedef int      CUdevice;
+typedef void*    CUcontext;
+
 typedef int (*pfn_cuInit)(unsigned int);
 typedef int (*pfn_cuDeviceGetCount)(int*);
+typedef int (*pfn_cuDeviceGet)(CUdevice*, int);
 typedef int (*pfn_cuDeviceGetName)(char*, int, int);
 typedef int (*pfn_cuDeviceGetPCIBusId)(char*, int, int);
 typedef int (*pfn_cuDeviceTotalMem_v2)(size_t*, int);
 typedef int (*pfn_gclQueryPciIds)(int, uint32_t*, uint32_t*);
+typedef int (*pfn_cuDevicePrimaryCtxRetain)(CUcontext*, CUdevice);
+typedef int (*pfn_cuCtxCreate_v2)(CUcontext*, unsigned int, CUdevice);
+typedef int (*pfn_cuCtxSetCurrent)(CUcontext);
+typedef int (*pfn_cuCtxGetCurrent)(CUcontext*);
+typedef int (*pfn_cuCtxSynchronize)(void);
+typedef int (*pfn_cuMemAlloc_v2)(CUdeviceptr*, size_t);
+typedef int (*pfn_cuMemFree_v2)(CUdeviceptr);
+typedef int (*pfn_cuMemcpyHtoD_v2)(CUdeviceptr, const void*, size_t);
+typedef int (*pfn_cuMemcpyDtoH_v2)(void*, CUdeviceptr, size_t);
+typedef int (*pfn_cuMemcpyDtoD_v2)(CUdeviceptr, CUdeviceptr, size_t);
+
+#define GCL_CUDA_MAX_MEMS   64
+#define GCL_CUDA_MAX_BUFS   128
+#define GCL_CUDA_MAX_CBS    64
+#define GCL_CUDA_MAX_COPIES 32
+
+typedef struct GclCudaMemEntry {
+    int            active;
+    VkDevice       device;
+    VkDeviceMemory memory;
+    CUdeviceptr    dptr;
+    uint64_t       size;
+    uint32_t       mem_type;
+} GclCudaMemEntry;
+
+typedef struct GclCudaBufEntry {
+    int            active;
+    VkDevice       device;
+    VkBuffer       buffer;
+    VkDeviceMemory memory;
+    uint64_t       mem_offset;
+} GclCudaBufEntry;
+
+typedef struct GclCudaCopyRec {
+    VkBuffer src_buf;
+    VkBuffer dst_buf;
+    uint64_t src_off;
+    uint64_t dst_off;
+    uint64_t size;
+} GclCudaCopyRec;
+
+typedef struct GclCudaCbEntry {
+    int             active;
+    VkCommandBuffer cmd;
+    VkDevice        device;
+    uint32_t        count;
+    GclCudaCopyRec  copies[GCL_CUDA_MAX_COPIES];
+} GclCudaCbEntry;
+
+typedef struct GclCudaState {
+    int                          active;
+    CUdevice                     dev;
+    CUcontext                    ctx;
+    pfn_cuCtxSetCurrent          f_ctx_set_current;
+    pfn_cuCtxGetCurrent          f_ctx_get_current;
+    pfn_cuCtxSynchronize         f_ctx_sync;
+    pfn_cuMemAlloc_v2            f_mem_alloc;
+    pfn_cuMemFree_v2             f_mem_free;
+    pfn_cuMemcpyHtoD_v2          f_memcpy_htod;
+    pfn_cuMemcpyDtoH_v2          f_memcpy_dtoh;
+    pfn_cuMemcpyDtoD_v2          f_memcpy_dtod;
+    uint32_t                     vram_alloc_count;
+    uint32_t                     htod_count;
+    uint32_t                     dtod_count;
+    uint32_t                     dtoh_count;
+    uint32_t                     sync_count;
+} GclCudaState;
+
+static GclCudaState    g_cuda;
+static SRWLOCK         g_cuda_lock = SRWLOCK_INIT;
+static GclCudaMemEntry g_cuda_mems[GCL_CUDA_MAX_MEMS];
+static GclCudaBufEntry g_cuda_bufs[GCL_CUDA_MAX_BUFS];
+static GclCudaCbEntry  g_cuda_cbs[GCL_CUDA_MAX_CBS];
+
+static int ensure_cuda_ctx(void) {
+    if (!g_cuda.active || !g_cuda.ctx || !g_cuda.f_ctx_set_current) return 0;
+    if (g_cuda.f_ctx_get_current) {
+        CUcontext cur = NULL;
+        if (g_cuda.f_ctx_get_current(&cur) == 0 && cur == g_cuda.ctx) {
+            return 1;
+        }
+    }
+    return g_cuda.f_ctx_set_current(g_cuda.ctx) == 0;
+}
+
+static GclCudaMemEntry* cuda_find_mem_locked(VkDevice device, VkDeviceMemory memory) {
+    for (int i = 0; i < GCL_CUDA_MAX_MEMS; i++) {
+        if (g_cuda_mems[i].active && g_cuda_mems[i].device == device && g_cuda_mems[i].memory == memory) {
+            return &g_cuda_mems[i];
+        }
+    }
+    return NULL;
+}
+
+static GclCudaBufEntry* cuda_find_buf_locked(VkDevice device, VkBuffer buffer) {
+    for (int i = 0; i < GCL_CUDA_MAX_BUFS; i++) {
+        if (g_cuda_bufs[i].active && g_cuda_bufs[i].device == device && g_cuda_bufs[i].buffer == buffer) {
+            return &g_cuda_bufs[i];
+        }
+    }
+    return NULL;
+}
+
+static GclCudaCbEntry* cuda_find_cb_locked(VkCommandBuffer cmd) {
+    for (int i = 0; i < GCL_CUDA_MAX_CBS; i++) {
+        if (g_cuda_cbs[i].active && g_cuda_cbs[i].cmd == cmd) {
+            return &g_cuda_cbs[i];
+        }
+    }
+    return NULL;
+}
 
 static INIT_ONCE g_probe_once = INIT_ONCE_STATIC_INIT;
 
@@ -653,6 +792,46 @@ static BOOL CALLBACK probe_adapters_once(PINIT_ONCE init_once, PVOID param, PVOI
                 if (gcl_vk_register_adapter(0x10DE, pci_dev_id & 0xFFFF, name, (uint64_t)total_mem,
                                             dom, bus, dev, fn, (uint32_t)i, 0) == VK_SUCCESS) {
                     registered++;
+                }
+            }
+
+            /* Wire live CUDA context for DEVICE_LOCAL VRAM backing & D2D copies */
+            pfn_cuDeviceGet f_dev_get = (pfn_cuDeviceGet)GetProcAddress(hcu, "cuDeviceGet");
+            pfn_cuDevicePrimaryCtxRetain f_pctx = (pfn_cuDevicePrimaryCtxRetain)GetProcAddress(hcu, "cuDevicePrimaryCtxRetain");
+            pfn_cuCtxCreate_v2 f_ctx_create = (pfn_cuCtxCreate_v2)GetProcAddress(hcu, "cuCtxCreate_v2");
+            pfn_cuCtxSetCurrent f_ctx_set = (pfn_cuCtxSetCurrent)GetProcAddress(hcu, "cuCtxSetCurrent");
+            pfn_cuCtxGetCurrent f_ctx_get = (pfn_cuCtxGetCurrent)GetProcAddress(hcu, "cuCtxGetCurrent");
+            pfn_cuCtxSynchronize f_ctx_sync = (pfn_cuCtxSynchronize)GetProcAddress(hcu, "cuCtxSynchronize");
+            pfn_cuMemAlloc_v2 f_alloc = (pfn_cuMemAlloc_v2)GetProcAddress(hcu, "cuMemAlloc_v2");
+            pfn_cuMemFree_v2 f_free = (pfn_cuMemFree_v2)GetProcAddress(hcu, "cuMemFree_v2");
+            pfn_cuMemcpyHtoD_v2 f_htod = (pfn_cuMemcpyHtoD_v2)GetProcAddress(hcu, "cuMemcpyHtoD_v2");
+            pfn_cuMemcpyDtoH_v2 f_dtoh = (pfn_cuMemcpyDtoH_v2)GetProcAddress(hcu, "cuMemcpyDtoH_v2");
+            pfn_cuMemcpyDtoD_v2 f_dtod = (pfn_cuMemcpyDtoD_v2)GetProcAddress(hcu, "cuMemcpyDtoD_v2");
+
+            if (f_dev_get && (f_pctx || f_ctx_create) && f_ctx_set && f_ctx_sync &&
+                f_alloc && f_free && f_htod && f_dtoh && f_dtod) {
+                CUdevice cu_dev = 0;
+                if (f_dev_get(&cu_dev, 0) == 0) {
+                    CUcontext cu_ctx = NULL;
+                    if (f_pctx && f_pctx(&cu_ctx, cu_dev) != 0) {
+                        cu_ctx = NULL;
+                    }
+                    if (!cu_ctx && f_ctx_create && f_ctx_create(&cu_ctx, 0, cu_dev) != 0) {
+                        cu_ctx = NULL;
+                    }
+                    if (cu_ctx && f_ctx_set(cu_ctx) == 0) {
+                        g_cuda.dev = cu_dev;
+                        g_cuda.ctx = cu_ctx;
+                        g_cuda.f_ctx_set_current = f_ctx_set;
+                        g_cuda.f_ctx_get_current = f_ctx_get;
+                        g_cuda.f_ctx_sync = f_ctx_sync;
+                        g_cuda.f_mem_alloc = f_alloc;
+                        g_cuda.f_mem_free = f_free;
+                        g_cuda.f_memcpy_htod = f_htod;
+                        g_cuda.f_memcpy_dtoh = f_dtoh;
+                        g_cuda.f_memcpy_dtod = f_dtod;
+                        g_cuda.active = 1;
+                    }
                 }
             }
         }
@@ -782,6 +961,26 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateDevice(
 
 VKAPI_ATTR void VKAPI_CALL vkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
     (void)pAllocator;
+    AcquireSRWLockExclusive(&g_cuda_lock);
+    for (int i = 0; i < GCL_CUDA_MAX_MEMS; i++) {
+        if (g_cuda_mems[i].active && g_cuda_mems[i].device == device) {
+            if (g_cuda_mems[i].dptr != 0 && ensure_cuda_ctx()) {
+                g_cuda.f_mem_free(g_cuda_mems[i].dptr);
+            }
+            g_cuda_mems[i].active = 0;
+        }
+    }
+    for (int i = 0; i < GCL_CUDA_MAX_BUFS; i++) {
+        if (g_cuda_bufs[i].active && g_cuda_bufs[i].device == device) {
+            g_cuda_bufs[i].active = 0;
+        }
+    }
+    for (int i = 0; i < GCL_CUDA_MAX_CBS; i++) {
+        if (g_cuda_cbs[i].active && g_cuda_cbs[i].device == device) {
+            g_cuda_cbs[i].active = 0;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_cuda_lock);
     gcl_vk_destroy_device((void*)device);
 }
 
@@ -804,8 +1003,36 @@ VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(
     }
     VkResult rc = gcl_vk_allocate_memory((const void*)device, pAllocateInfo->allocationSize,
                                          pAllocateInfo->memoryTypeIndex, ext, ext_cap, pMemory);
-    if (rc != VK_SUCCESS && ext != NULL) {
-        HeapFree(GetProcessHeap(), 0, ext);
+    if (rc != VK_SUCCESS) {
+        if (ext != NULL) HeapFree(GetProcessHeap(), 0, ext);
+        return rc;
+    }
+
+    /* Back DEVICE_LOCAL allocations (types 0 and 3) with real CUDA VRAM when active */
+    int is_device_local = (pAllocateInfo->memoryTypeIndex == 0 || pAllocateInfo->memoryTypeIndex == 3);
+    if (is_device_local && pAllocateInfo->allocationSize > 0 && ensure_cuda_ctx()) {
+        CUdeviceptr dptr = 0;
+        if (g_cuda.f_mem_alloc(&dptr, (size_t)pAllocateInfo->allocationSize) == 0 && dptr != 0) {
+            AcquireSRWLockExclusive(&g_cuda_lock);
+            int stored = 0;
+            for (int i = 0; i < GCL_CUDA_MAX_MEMS; i++) {
+                if (!g_cuda_mems[i].active) {
+                    g_cuda_mems[i].active = 1;
+                    g_cuda_mems[i].device = device;
+                    g_cuda_mems[i].memory = *pMemory;
+                    g_cuda_mems[i].dptr = dptr;
+                    g_cuda_mems[i].size = pAllocateInfo->allocationSize;
+                    g_cuda_mems[i].mem_type = pAllocateInfo->memoryTypeIndex;
+                    g_cuda.vram_alloc_count++;
+                    stored = 1;
+                    break;
+                }
+            }
+            ReleaseSRWLockExclusive(&g_cuda_lock);
+            if (!stored) {
+                g_cuda.f_mem_free(dptr);
+            }
+        }
     }
     return rc;
 }
@@ -813,6 +1040,18 @@ VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(
 VKAPI_ATTR void VKAPI_CALL vkFreeMemory(
     VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* pAllocator) {
     (void)pAllocator;
+    CUdeviceptr dptr = 0;
+    AcquireSRWLockExclusive(&g_cuda_lock);
+    GclCudaMemEntry* me = cuda_find_mem_locked(device, memory);
+    if (me) {
+        dptr = me->dptr;
+        me->active = 0;
+    }
+    ReleaseSRWLockExclusive(&g_cuda_lock);
+    if (dptr != 0 && ensure_cuda_ctx()) {
+        g_cuda.f_mem_free(dptr);
+    }
+
     uint8_t* ext = gcl_vk_free_memory((const void*)device, memory);
     if (ext != NULL) {
         HeapFree(GetProcessHeap(), 0, ext);
@@ -822,10 +1061,45 @@ VKAPI_ATTR void VKAPI_CALL vkFreeMemory(
 VKAPI_ATTR VkResult VKAPI_CALL vkMapMemory(
     VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size, VkFlags flags, void** ppData) {
     (void)flags;
-    return gcl_vk_map_memory((const void*)device, memory, offset, size, ppData);
+    VkResult rc = gcl_vk_map_memory((const void*)device, memory, offset, size, ppData);
+    if (rc == VK_SUCCESS && ppData && *ppData) {
+        CUdeviceptr dptr = 0;
+        uint64_t msize = 0;
+        AcquireSRWLockShared(&g_cuda_lock);
+        GclCudaMemEntry* me = cuda_find_mem_locked(device, memory);
+        if (me) {
+            dptr = me->dptr;
+            msize = me->size;
+        }
+        ReleaseSRWLockShared(&g_cuda_lock);
+        if (dptr != 0 && offset < msize && ensure_cuda_ctx()) {
+            uint64_t eff = (size == UINT64_MAX) ? (msize - offset) : size;
+            if (eff > 0 && offset + eff <= msize) {
+                g_cuda.f_memcpy_dtoh(*ppData, dptr + offset, (size_t)eff);
+            }
+        }
+    }
+    return rc;
 }
 
 VKAPI_ATTR void VKAPI_CALL vkUnmapMemory(VkDevice device, VkDeviceMemory memory) {
+    CUdeviceptr dptr = 0;
+    uint64_t msize = 0;
+    AcquireSRWLockShared(&g_cuda_lock);
+    GclCudaMemEntry* me = cuda_find_mem_locked(device, memory);
+    if (me) {
+        dptr = me->dptr;
+        msize = me->size;
+    }
+    ReleaseSRWLockShared(&g_cuda_lock);
+    if (dptr != 0 && msize > 0 && ensure_cuda_ctx()) {
+        uint8_t* hptr = NULL;
+        size_t hcap = 0;
+        if (gcl_vk_get_memory_host_ptr((const void*)device, memory, &hptr, &hcap) == VK_SUCCESS && hptr && hcap > 0) {
+            size_t sync_sz = (msize < (uint64_t)hcap) ? (size_t)msize : hcap;
+            g_cuda.f_memcpy_htod(dptr, hptr, sync_sz);
+        }
+    }
     gcl_vk_unmap_memory((const void*)device, memory);
 }
 
@@ -840,6 +1114,10 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateBuffer(
 VKAPI_ATTR void VKAPI_CALL vkDestroyBuffer(
     VkDevice device, VkBuffer buffer, const VkAllocationCallbacks* pAllocator) {
     (void)pAllocator;
+    AcquireSRWLockExclusive(&g_cuda_lock);
+    GclCudaBufEntry* be = cuda_find_buf_locked(device, buffer);
+    if (be) be->active = 0;
+    ReleaseSRWLockExclusive(&g_cuda_lock);
     gcl_vk_destroy_buffer((const void*)device, buffer);
 }
 
@@ -850,7 +1128,28 @@ VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements(
 
 VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory(
     VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize memoryOffset) {
-    return gcl_vk_bind_buffer_memory((const void*)device, buffer, memory, memoryOffset);
+    VkResult rc = gcl_vk_bind_buffer_memory((const void*)device, buffer, memory, memoryOffset);
+    if (rc == VK_SUCCESS) {
+        AcquireSRWLockExclusive(&g_cuda_lock);
+        GclCudaBufEntry* be = cuda_find_buf_locked(device, buffer);
+        if (!be) {
+            for (int i = 0; i < GCL_CUDA_MAX_BUFS; i++) {
+                if (!g_cuda_bufs[i].active) {
+                    be = &g_cuda_bufs[i];
+                    break;
+                }
+            }
+        }
+        if (be) {
+            be->active = 1;
+            be->device = device;
+            be->buffer = buffer;
+            be->memory = memory;
+            be->mem_offset = memoryOffset;
+        }
+        ReleaseSRWLockExclusive(&g_cuda_lock);
+    }
+    return rc;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateImage(
@@ -946,18 +1245,52 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyCommandPool(
 VKAPI_ATTR VkResult VKAPI_CALL vkAllocateCommandBuffers(
     VkDevice device, const VkCommandBufferAllocateInfo* pAllocateInfo, VkCommandBuffer* pCommandBuffers) {
     if (!pAllocateInfo) return VK_ERROR_OUT_OF_HOST_MEMORY;
-    return gcl_vk_allocate_command_buffers((const void*)device, pAllocateInfo->commandPool,
-                                           pAllocateInfo->commandBufferCount, (void**)pCommandBuffers);
+    VkResult rc = gcl_vk_allocate_command_buffers((const void*)device, pAllocateInfo->commandPool,
+                                                  pAllocateInfo->commandBufferCount, (void**)pCommandBuffers);
+    if (rc == VK_SUCCESS && pCommandBuffers) {
+        AcquireSRWLockExclusive(&g_cuda_lock);
+        for (uint32_t k = 0; k < pAllocateInfo->commandBufferCount; k++) {
+            GclCudaCbEntry* cb = cuda_find_cb_locked(pCommandBuffers[k]);
+            if (!cb) {
+                for (int i = 0; i < GCL_CUDA_MAX_CBS; i++) {
+                    if (!g_cuda_cbs[i].active) {
+                        cb = &g_cuda_cbs[i];
+                        break;
+                    }
+                }
+            }
+            if (cb) {
+                cb->active = 1;
+                cb->cmd = pCommandBuffers[k];
+                cb->device = device;
+                cb->count = 0;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_cuda_lock);
+    }
+    return rc;
 }
 
 VKAPI_ATTR void VKAPI_CALL vkFreeCommandBuffers(
     VkDevice device, VkCommandPool commandPool, uint32_t commandBufferCount, const VkCommandBuffer* pCommandBuffers) {
+    if (pCommandBuffers) {
+        AcquireSRWLockExclusive(&g_cuda_lock);
+        for (uint32_t k = 0; k < commandBufferCount; k++) {
+            GclCudaCbEntry* cb = cuda_find_cb_locked(pCommandBuffers[k]);
+            if (cb) cb->active = 0;
+        }
+        ReleaseSRWLockExclusive(&g_cuda_lock);
+    }
     gcl_vk_free_command_buffers((const void*)device, commandPool, commandBufferCount, (void* const*)pCommandBuffers);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     VkCommandBuffer commandBuffer, const VkCommandBufferBeginInfo* pBeginInfo) {
     (void)pBeginInfo;
+    AcquireSRWLockExclusive(&g_cuda_lock);
+    GclCudaCbEntry* cb = cuda_find_cb_locked(commandBuffer);
+    if (cb) cb->count = 0;
+    ReleaseSRWLockExclusive(&g_cuda_lock);
     return gcl_vk_begin_command_buffer((void*)commandBuffer);
 }
 
@@ -978,6 +1311,21 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(
 VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer(
     VkCommandBuffer commandBuffer, VkBuffer srcBuffer, VkBuffer dstBuffer,
     uint32_t regionCount, const VkBufferCopy* pRegions) {
+    if (pRegions && regionCount > 0) {
+        AcquireSRWLockExclusive(&g_cuda_lock);
+        GclCudaCbEntry* cb = cuda_find_cb_locked(commandBuffer);
+        if (cb) {
+            for (uint32_t i = 0; i < regionCount && cb->count < GCL_CUDA_MAX_COPIES; i++) {
+                GclCudaCopyRec* rec = &cb->copies[cb->count++];
+                rec->src_buf = srcBuffer;
+                rec->dst_buf = dstBuffer;
+                rec->src_off = pRegions[i].srcOffset;
+                rec->dst_off = pRegions[i].dstOffset;
+                rec->size = pRegions[i].size;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_cuda_lock);
+    }
     gcl_vk_cmd_copy_buffer((void*)commandBuffer, srcBuffer, dstBuffer, regionCount, pRegions);
 }
 
@@ -1023,6 +1371,100 @@ VKAPI_ATTR void VKAPI_CALL vkDestroySemaphore(
     gcl_vk_destroy_semaphore((const void*)device, semaphore);
 }
 
+static void execute_cuda_copies_for_cb(VkCommandBuffer cmd) {
+    if (!g_cuda.active || !ensure_cuda_ctx()) return;
+
+    VkDevice dev = NULL;
+    uint32_t count = 0;
+    GclCudaCopyRec copies[GCL_CUDA_MAX_COPIES];
+
+    AcquireSRWLockShared(&g_cuda_lock);
+    GclCudaCbEntry* cb = cuda_find_cb_locked(cmd);
+    if (cb && cb->count > 0) {
+        dev = cb->device;
+        count = cb->count;
+        memcpy(copies, cb->copies, count * sizeof(GclCudaCopyRec));
+    }
+    ReleaseSRWLockShared(&g_cuda_lock);
+
+    if (!dev || count == 0) return;
+
+    int saw_gpu_copy = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        GclCudaCopyRec* r = &copies[i];
+        if (r->size == 0) continue;
+
+        VkDeviceMemory src_mem = 0, dst_mem = 0;
+        uint64_t src_base = 0, dst_base = 0;
+        CUdeviceptr src_dptr = 0, dst_dptr = 0;
+        uint64_t src_msize = 0, dst_msize = 0;
+
+        AcquireSRWLockShared(&g_cuda_lock);
+        GclCudaBufEntry* sb = cuda_find_buf_locked(dev, r->src_buf);
+        GclCudaBufEntry* db = cuda_find_buf_locked(dev, r->dst_buf);
+        if (sb && db) {
+            src_mem = sb->memory;
+            src_base = sb->mem_offset;
+            dst_mem = db->memory;
+            dst_base = db->mem_offset;
+            GclCudaMemEntry* sm = cuda_find_mem_locked(dev, src_mem);
+            GclCudaMemEntry* dm = cuda_find_mem_locked(dev, dst_mem);
+            if (sm) { src_dptr = sm->dptr; src_msize = sm->size; }
+            if (dm) { dst_dptr = dm->dptr; dst_msize = dm->size; }
+        }
+        ReleaseSRWLockShared(&g_cuda_lock);
+
+        if (!src_mem || !dst_mem) continue;
+
+        uint64_t src_off = src_base + r->src_off;
+        uint64_t dst_off = dst_base + r->dst_off;
+
+        if (src_dptr != 0 && dst_dptr != 0) {
+            if (src_off + r->size <= src_msize && dst_off + r->size <= dst_msize) {
+                if (g_cuda.f_memcpy_dtod(dst_dptr + dst_off, src_dptr + src_off, (size_t)r->size) == 0) {
+                    g_cuda.dtod_count++;
+                    saw_gpu_copy = 1;
+                }
+            }
+        } else if (src_dptr == 0 && dst_dptr != 0) {
+            uint8_t* src_hptr = NULL;
+            size_t src_hcap = 0;
+            if (dst_off + r->size <= dst_msize &&
+                gcl_vk_get_memory_host_ptr((const void*)dev, src_mem, &src_hptr, &src_hcap) == VK_SUCCESS &&
+                src_hptr && src_off + r->size <= (uint64_t)src_hcap) {
+                if (g_cuda.f_memcpy_htod(dst_dptr + dst_off, src_hptr + src_off, (size_t)r->size) == 0) {
+                    g_cuda.htod_count++;
+                    saw_gpu_copy = 1;
+                }
+            }
+        } else if (src_dptr != 0 && dst_dptr == 0) {
+            uint8_t* dst_hptr = NULL;
+            size_t dst_hcap = 0;
+            if (src_off + r->size <= src_msize &&
+                gcl_vk_get_memory_host_ptr((const void*)dev, dst_mem, &dst_hptr, &dst_hcap) == VK_SUCCESS &&
+                dst_hptr && dst_off + r->size <= (uint64_t)dst_hcap) {
+                /* Clear host destination first so result comes strictly from GPU VRAM */
+                memset(dst_hptr + dst_off, 0, (size_t)r->size);
+                if (g_cuda.f_memcpy_dtoh(dst_hptr + dst_off, src_dptr + src_off, (size_t)r->size) == 0) {
+                    g_cuda.dtoh_count++;
+                    saw_gpu_copy = 1;
+                }
+            }
+        } else if (saw_gpu_copy) {
+            uint8_t* src_hptr = NULL;
+            uint8_t* dst_hptr = NULL;
+            size_t src_hcap = 0, dst_hcap = 0;
+            if (gcl_vk_get_memory_host_ptr((const void*)dev, src_mem, &src_hptr, &src_hcap) == VK_SUCCESS &&
+                gcl_vk_get_memory_host_ptr((const void*)dev, dst_mem, &dst_hptr, &dst_hcap) == VK_SUCCESS &&
+                src_hptr && dst_hptr &&
+                src_off + r->size <= (uint64_t)src_hcap &&
+                dst_off + r->size <= (uint64_t)dst_hcap) {
+                memmove(dst_hptr + dst_off, src_hptr + src_off, (size_t)r->size);
+            }
+        }
+    }
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(
     VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence) {
     if (submitCount == 0) {
@@ -1038,16 +1480,49 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(
                                                 pSubmits[i].pSignalSemaphores,
                                                 batch_fence);
         if (rc != VK_SUCCESS) return rc;
+        if (g_cuda.active && pSubmits[i].pCommandBuffers) {
+            for (uint32_t c = 0; c < pSubmits[i].commandBufferCount; c++) {
+                execute_cuda_copies_for_cb(pSubmits[i].pCommandBuffers[c]);
+            }
+        }
     }
     return VK_SUCCESS;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueWaitIdle(VkQueue queue) {
-    return gcl_vk_queue_wait_idle((const void*)queue);
+    VkResult rc = gcl_vk_queue_wait_idle((const void*)queue);
+    if (rc == VK_SUCCESS && ensure_cuda_ctx()) {
+        if (g_cuda.f_ctx_sync() == 0) {
+            g_cuda.sync_count++;
+        }
+    }
+    return rc;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL vkDeviceWaitIdle(VkDevice device) {
-    return gcl_vk_device_wait_idle((const void*)device);
+    VkResult rc = gcl_vk_device_wait_idle((const void*)device);
+    if (rc == VK_SUCCESS && ensure_cuda_ctx()) {
+        if (g_cuda.f_ctx_sync() == 0) {
+            g_cuda.sync_count++;
+        }
+    }
+    return rc;
+}
+
+/* GCL6 diagnostic exports for SPIR-V inspection and CUDA VRAM backing telemetry */
+VKAPI_ATTR VkResult VKAPI_CALL gclVkInspectShaderModule(
+    VkDevice device, VkShaderModule shaderModule, GclSpirvInspection* pOutInfo) {
+    return gcl_vk_inspect_shader_module((const void*)device, shaderModule, pOutInfo);
+}
+
+VKAPI_ATTR void VKAPI_CALL gclVkGetCudaBackingStats(GclVkCudaStats* pOutStats) {
+    if (!pOutStats) return;
+    pOutStats->cuda_active = (uint32_t)g_cuda.active;
+    pOutStats->vram_alloc_count = g_cuda.vram_alloc_count;
+    pOutStats->htod_count = g_cuda.htod_count;
+    pOutStats->dtod_count = g_cuda.dtod_count;
+    pOutStats->dtoh_count = g_cuda.dtoh_count;
+    pOutStats->sync_count = g_cuda.sync_count;
 }
 
 /* WSI: VK_KHR_surface, VK_KHR_win32_surface, VK_KHR_swapchain */

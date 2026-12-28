@@ -130,6 +130,27 @@ typedef struct {
 } VkMemoryWin32HandlePropertiesKHR;
 
 typedef struct {
+    uint8_t  version_major;
+    uint8_t  version_minor;
+    uint8_t  has_entry_point;
+    uint8_t  has_local_size;
+    uint32_t execution_model;
+    uint32_t entry_point_id;
+    uint32_t local_size[3];
+    uint32_t binding_count;
+    char     entry_name[64];
+} GclSpirvInspection;
+
+typedef struct {
+    uint32_t cuda_active;
+    uint32_t vram_alloc_count;
+    uint32_t htod_count;
+    uint32_t dtod_count;
+    uint32_t dtoh_count;
+    uint32_t sync_count;
+} GclVkCudaStats;
+
+typedef struct {
     uint32_t apiVersion;
     uint32_t driverVersion;
     uint32_t vendorID;
@@ -486,16 +507,40 @@ int main(void) {
     VkShaderModule bad_sh = 0;
     if (f_createSh(dev, &bad_sci, NULL, &bad_sh) == VK_SUCCESS) FAIL("Invalid SPIR-V was accepted");
 
-    /* Valid SPIR-V 1.3 compute shader */
-    uint32_t valid_spv[15] = {
-        0x07230203u, 0x00010300u, 0x000D0001u, 4u, 0u,
+    /* Valid SPIR-V 1.3 compute shader with OpEntryPoint + LocalSize(64,1,1) + OpDecorate */
+    uint32_t valid_spv[31] = {
+        0x07230203u, 0x00010300u, 0x000D0001u, 10u, 0u,
         (2u << 16) | 17u, 1u,
         (3u << 16) | 14u, 0u, 1u,
-        (5u << 16) | 15u, 5u, 1u, 0x6E69616Du, 0u
+        (5u << 16) | 15u, 5u, 1u, 0x5F636576u, 0x00646461u, /* OpEntryPoint GLCompute %1 "vec_add" */
+        (6u << 16) | 16u, 1u, 17u, 64u, 1u, 1u,             /* OpExecutionMode %1 LocalSize 64 1 1 */
+        (4u << 16) | 71u, 2u, 34u, 0u,                      /* OpDecorate %2 DescriptorSet 0 */
+        (4u << 16) | 71u, 2u, 33u, 0u,                      /* OpDecorate %2 Binding 0 */
+        (2u << 16) | 0u, 0u
     };
     VkShaderModuleCreateInfo sci = { 16, NULL, 0, sizeof(valid_spv), valid_spv };
     VkShaderModule shader = 0;
     if (f_createSh(dev, &sci, NULL, &shader) != VK_SUCCESS || !shader) FAIL("vkCreateShaderModule valid");
+
+    typedef VkResult (VKAPI_CALL *PFN_inspectShader)(VkDevice, VkShaderModule, GclSpirvInspection*);
+    typedef void     (VKAPI_CALL *PFN_cudaStats)(GclVkCudaStats*);
+    PFN_inspectShader f_inspectShader = (PFN_inspectShader)GetProcAddress(dll, "gclVkInspectShaderModule");
+    PFN_cudaStats f_cudaStats = (PFN_cudaStats)GetProcAddress(dll, "gclVkGetCudaBackingStats");
+    if (!f_inspectShader || !f_cudaStats) FAIL("Missing GCL6 inspection/telemetry exports");
+
+    GclSpirvInspection spv_info;
+    memset(&spv_info, 0, sizeof(spv_info));
+    if (f_inspectShader(dev, shader, &spv_info) != VK_SUCCESS) FAIL("gclVkInspectShaderModule failed");
+    if (!spv_info.has_entry_point || spv_info.execution_model != 5u) FAIL("SPIR-V execution_model != GLCompute(5)");
+    if (strcmp(spv_info.entry_name, "vec_add") != 0) FAIL("SPIR-V entry_name != vec_add");
+    if (!spv_info.has_local_size || spv_info.local_size[0] != 64u ||
+        spv_info.local_size[1] != 1u || spv_info.local_size[2] != 1u)
+        FAIL("SPIR-V LocalSize != (64,1,1)");
+    if (spv_info.binding_count != 1u) FAIL("SPIR-V binding_count != 1");
+    printf("SPIR-V inspected: entry=%s model=%u local_size=(%u,%u,%u) bindings=%u\n",
+           spv_info.entry_name, spv_info.execution_model,
+           spv_info.local_size[0], spv_info.local_size[1], spv_info.local_size[2],
+           spv_info.binding_count);
 
     VkPipelineLayoutCreateInfo plci = { 30, NULL, 0, 0, NULL, 0, NULL };
     VkPipelineLayout pl = 0;
@@ -553,6 +598,80 @@ int main(void) {
         if (((uint8_t*)p_dst)[i] != (uint8_t)(0xA0 + i)) FAIL("vkCmdCopyBuffer payload mismatch");
     }
     f_unmapMem(dev, mem_dst);
+
+    /* GPU-backed DEVICE_LOCAL roundtrip: HOST -> DEVICE_LOCAL(A) -> DEVICE_LOCAL(B) -> HOST */
+    const uint32_t rt_bytes = 8192;
+    VkMemoryAllocateInfo mai_host = { 5, NULL, rt_bytes, 1 };
+    VkMemoryAllocateInfo mai_vram = { 5, NULL, rt_bytes, 0 };
+    VkDeviceMemory m_in = 0, m_dev_a = 0, m_dev_b = 0, m_out = 0;
+    if (f_allocMem(dev, &mai_host, NULL, &m_in) != VK_SUCCESS) FAIL("vkAllocateMemory stage_in");
+    if (f_allocMem(dev, &mai_vram, NULL, &m_dev_a) != VK_SUCCESS) FAIL("vkAllocateMemory dev_a");
+    if (f_allocMem(dev, &mai_vram, NULL, &m_dev_b) != VK_SUCCESS) FAIL("vkAllocateMemory dev_b");
+    if (f_allocMem(dev, &mai_host, NULL, &m_out) != VK_SUCCESS) FAIL("vkAllocateMemory stage_out");
+
+    VkBufferCreateInfo bci_rt = { 12, NULL, 0, rt_bytes, 0x3, 0, 0, NULL };
+    VkBuffer b_in = 0, b_dev_a = 0, b_dev_b = 0, b_out = 0;
+    if (f_createBuf(dev, &bci_rt, NULL, &b_in) != VK_SUCCESS) FAIL("vkCreateBuffer stage_in");
+    if (f_createBuf(dev, &bci_rt, NULL, &b_dev_a) != VK_SUCCESS) FAIL("vkCreateBuffer dev_a");
+    if (f_createBuf(dev, &bci_rt, NULL, &b_dev_b) != VK_SUCCESS) FAIL("vkCreateBuffer dev_b");
+    if (f_createBuf(dev, &bci_rt, NULL, &b_out) != VK_SUCCESS) FAIL("vkCreateBuffer stage_out");
+    if (f_bindBuf(dev, b_in, m_in, 0) != VK_SUCCESS) FAIL("vkBindBufferMemory stage_in");
+    if (f_bindBuf(dev, b_dev_a, m_dev_a, 0) != VK_SUCCESS) FAIL("vkBindBufferMemory dev_a");
+    if (f_bindBuf(dev, b_dev_b, m_dev_b, 0) != VK_SUCCESS) FAIL("vkBindBufferMemory dev_b");
+    if (f_bindBuf(dev, b_out, m_out, 0) != VK_SUCCESS) FAIL("vkBindBufferMemory stage_out");
+
+    void* p_rt_in = NULL;
+    if (f_mapMem(dev, m_in, 0, rt_bytes, 0, &p_rt_in) != VK_SUCCESS || !p_rt_in) FAIL("vkMapMemory stage_in");
+    for (uint32_t i = 0; i < rt_bytes; i++) {
+        ((uint8_t*)p_rt_in)[i] = (uint8_t)(((i * 37u) + 19u) ^ 0x5Au);
+    }
+    f_unmapMem(dev, m_in);
+
+    if (f_beginCB(cmd, &cbbi) != VK_SUCCESS) FAIL("vkBeginCommandBuffer GPU roundtrip");
+    VkBufferCopy rt_region = { 0, 0, rt_bytes };
+    f_cmdCopy(cmd, b_in, b_dev_a, 1, &rt_region);
+    f_cmdCopy(cmd, b_dev_a, b_dev_b, 1, &rt_region);
+    f_cmdCopy(cmd, b_dev_b, b_out, 1, &rt_region);
+    if (f_endCB(cmd) != VK_SUCCESS) FAIL("vkEndCommandBuffer GPU roundtrip");
+
+    VkSubmitInfo si_rt;
+    memset(&si_rt, 0, sizeof(si_rt));
+    si_rt.sType = 4;
+    si_rt.commandBufferCount = 1;
+    si_rt.pCommandBuffers = &cmd;
+    if (f_qSubmit(queue, 1, &si_rt, 0) != VK_SUCCESS) FAIL("vkQueueSubmit GPU roundtrip");
+    if (f_qWait(queue) != VK_SUCCESS) FAIL("vkQueueWaitIdle GPU roundtrip");
+    if (f_dWait(dev) != VK_SUCCESS) FAIL("vkDeviceWaitIdle GPU roundtrip");
+
+    void* p_rt_out = NULL;
+    if (f_mapMem(dev, m_out, 0, rt_bytes, 0, &p_rt_out) != VK_SUCCESS || !p_rt_out) FAIL("vkMapMemory stage_out");
+    for (uint32_t i = 0; i < rt_bytes; i++) {
+        uint8_t expected = (uint8_t)(((i * 37u) + 19u) ^ 0x5Au);
+        if (((uint8_t*)p_rt_out)[i] != expected) FAIL("GPU DEVICE_LOCAL roundtrip byte mismatch");
+    }
+    f_unmapMem(dev, m_out);
+
+    GclVkCudaStats cstats;
+    memset(&cstats, 0, sizeof(cstats));
+    f_cudaStats(&cstats);
+    printf("CUDA VRAM backing: active=%u allocs=%u htod=%u dtod=%u dtoh=%u syncs=%u\n",
+           cstats.cuda_active, cstats.vram_alloc_count, cstats.htod_count,
+           cstats.dtod_count, cstats.dtoh_count, cstats.sync_count);
+    if (cstats.cuda_active) {
+        if (cstats.vram_alloc_count < 2 || cstats.htod_count < 1 ||
+            cstats.dtod_count < 1 || cstats.dtoh_count < 1 || cstats.sync_count < 1) {
+            FAIL("CUDA VRAM backing counters incomplete on active GPU");
+        }
+    }
+
+    f_destroyBuf(dev, b_out, NULL);
+    f_destroyBuf(dev, b_dev_b, NULL);
+    f_destroyBuf(dev, b_dev_a, NULL);
+    f_destroyBuf(dev, b_in, NULL);
+    f_freeMem(dev, m_out, NULL);
+    f_freeMem(dev, m_dev_b, NULL);
+    f_freeMem(dev, m_dev_a, NULL);
+    f_freeMem(dev, m_in, NULL);
 
     /* WSI + External Memory Win32 lifecycle */
     PFN_enumDevExt f_enumDevExt = (PFN_enumDevExt)f_gpdpa(inst, "vkEnumerateDeviceExtensionProperties");

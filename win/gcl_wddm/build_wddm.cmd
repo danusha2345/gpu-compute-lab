@@ -30,9 +30,14 @@ link.exe /nologo /DRIVER /SUBSYSTEM:NATIVE /ENTRY:GsDriverEntry /NODEFAULTLIB ^
   /OUT:"%DIR%gcl_wddm.sys" || exit /b 1
 
 "%SIGNTOOL%" sign /q /fd SHA256 /sm /s My /n GCL6TestCert "%DIR%gcl_wddm.sys" || exit /b 1
+if exist "%DIR%..\gcl_gl\gcl_gl_icd.dll" (
+  copy /y "%DIR%..\gcl_gl\gcl_gl_icd.dll" "%DIR%gcl_gl_icd.dll" >nul || exit /b 1
+)
 if exist "%INF2CAT%" (
   "%INF2CAT%" /driver:"%DIR%." /os:10_VB_X64 >nul || exit /b 1
   "%SIGNTOOL%" sign /q /fd SHA256 /sm /s My /n GCL6TestCert "%DIR%gcl_wddm.cat" || exit /b 1
 )
+
+powershell -NoProfile -Command "$s1=(Get-AuthenticodeSignature '%DIR%gcl_wddm.sys').Status; $s2=(Get-AuthenticodeSignature '%DIR%gcl_wddm.cat').Status; Write-Host ('SIGN_VERIFY: sys=' + $s1 + ' cat=' + $s2); if ($s1 -ne 'Valid' -or $s2 -ne 'Valid') { exit 1 }" || exit /b 1
 
 echo BUILD_WDDM_OK

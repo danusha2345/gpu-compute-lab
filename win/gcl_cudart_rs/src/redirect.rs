@@ -11,6 +11,13 @@ pub const GCL_REDIR_NVCUVID: u32 = 3;
 pub const GCL_REDIR_NVML: u32 = 4;
 pub const GCL_REDIR_CUDART: u32 = 5;
 pub const GCL_REDIR_NVAPI64: u32 = 6;
+pub const GCL_REDIR_GL_ICD: u32 = 7;
+pub const GCL_REDIR_VK_ICD: u32 = 8;
+
+/// Opt-in redirection flag for `opengl32.dll` -> `gcl_gl_icd.dll` (`GCL6_GL_ICD=1`).
+pub const GCL_REDIR_FLAG_GL_ICD: u32 = 1 << 0;
+/// Opt-in redirection flag for `vulkan-1.dll` -> `gcl_vk_icd.dll` (`GCL6_VK_ICD=1`).
+pub const GCL_REDIR_FLAG_VK_ICD: u32 = 1 << 1;
 
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -22,6 +29,8 @@ pub enum DllTarget {
     Nvml = GCL_REDIR_NVML,
     Cudart = GCL_REDIR_CUDART,
     Nvapi64 = GCL_REDIR_NVAPI64,
+    GlIcd = GCL_REDIR_GL_ICD,
+    VkIcd = GCL_REDIR_VK_ICD,
 }
 
 impl DllTarget {
@@ -33,9 +42,16 @@ impl DllTarget {
             GCL_REDIR_NVML => Self::Nvml,
             GCL_REDIR_CUDART => Self::Cudart,
             GCL_REDIR_NVAPI64 => Self::Nvapi64,
+            GCL_REDIR_GL_ICD => Self::GlIcd,
+            GCL_REDIR_VK_ICD => Self::VkIcd,
             _ => Self::None,
         }
     }
+}
+
+/// Returns `true` only when an opt-in environment variable value is strictly `"1"`.
+pub fn env_opt_in_enabled(val: &[u8]) -> bool {
+    val == b"1"
 }
 
 const MAX_SCAN_LEN: usize = 32_768;
@@ -209,7 +225,15 @@ fn is_cudart64_utf16(base: &[u16]) -> bool {
 }
 
 /// Classify an ASCII DLL path or module name into a `GCL_REDIR_*` target ID.
+///
+/// Opt-in ICD targets (`opengl32.dll`, `vulkan-1.dll`) are left untouched (`GCL_REDIR_NONE`)
+/// unless enabled via `classify_dll_ascii_with_flags`.
 pub fn classify_dll_ascii(path: &[u8]) -> u32 {
+    classify_dll_ascii_with_flags(path, 0)
+}
+
+/// Classify an ASCII DLL path or module name with opt-in `GCL_REDIR_FLAG_*` bitmask.
+pub fn classify_dll_ascii_with_flags(path: &[u8], flags: u32) -> u32 {
     let base = basename_ascii(path);
     if base.is_empty() {
         return GCL_REDIR_NONE;
@@ -234,11 +258,29 @@ pub fn classify_dll_ascii(path: &[u8]) -> u32 {
     if is_cudart64_ascii(base) {
         return GCL_REDIR_CUDART;
     }
+    if (flags & GCL_REDIR_FLAG_GL_ICD) != 0
+        && (ascii_eq_ignore_case(base, b"opengl32.dll") || ascii_eq_ignore_case(base, b"opengl32"))
+    {
+        return GCL_REDIR_GL_ICD;
+    }
+    if (flags & GCL_REDIR_FLAG_VK_ICD) != 0
+        && (ascii_eq_ignore_case(base, b"vulkan-1.dll") || ascii_eq_ignore_case(base, b"vulkan-1"))
+    {
+        return GCL_REDIR_VK_ICD;
+    }
     GCL_REDIR_NONE
 }
 
 /// Classify a UTF-16LE DLL path or module name into a `GCL_REDIR_*` target ID.
+///
+/// Opt-in ICD targets (`opengl32.dll`, `vulkan-1.dll`) are left untouched (`GCL_REDIR_NONE`)
+/// unless enabled via `classify_dll_utf16_with_flags`.
 pub fn classify_dll_utf16(path: &[u16]) -> u32 {
+    classify_dll_utf16_with_flags(path, 0)
+}
+
+/// Classify a UTF-16LE DLL path or module name with opt-in `GCL_REDIR_FLAG_*` bitmask.
+pub fn classify_dll_utf16_with_flags(path: &[u16], flags: u32) -> u32 {
     let base = basename_utf16(path);
     if base.is_empty() {
         return GCL_REDIR_NONE;
@@ -269,6 +311,18 @@ pub fn classify_dll_utf16(path: &[u16]) -> u32 {
     if is_cudart64_utf16(base) {
         return GCL_REDIR_CUDART;
     }
+    if (flags & GCL_REDIR_FLAG_GL_ICD) != 0
+        && (utf16_eq_ascii_ignore_case(base, b"opengl32.dll")
+            || utf16_eq_ascii_ignore_case(base, b"opengl32"))
+    {
+        return GCL_REDIR_GL_ICD;
+    }
+    if (flags & GCL_REDIR_FLAG_VK_ICD) != 0
+        && (utf16_eq_ascii_ignore_case(base, b"vulkan-1.dll")
+            || utf16_eq_ascii_ignore_case(base, b"vulkan-1"))
+    {
+        return GCL_REDIR_VK_ICD;
+    }
     GCL_REDIR_NONE
 }
 
@@ -293,6 +347,8 @@ pub fn target_dll_name_ascii(target: u32) -> Option<&'static [u8]> {
         GCL_REDIR_NVML => Some(b"nvml.dll"),
         GCL_REDIR_CUDART => Some(b"gcl_cudart.dll"),
         GCL_REDIR_NVAPI64 => Some(b"nvapi64.dll"),
+        GCL_REDIR_GL_ICD => Some(b"gcl_gl_icd.dll"),
+        GCL_REDIR_VK_ICD => Some(b"gcl_vk_icd.dll"),
         _ => None,
     }
 }
@@ -498,6 +554,36 @@ pub unsafe extern "C" fn gcl_redirect_classify_dll_w(path: *const u16) -> u32 {
     }
     let s = unsafe { wcstr_slice(path) };
     classify_dll_utf16(s)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_redirect_classify_dll_flags_a(
+    path: *const c_char,
+    flags: u32,
+) -> u32 {
+    if path.is_null() {
+        return GCL_REDIR_NONE;
+    }
+    let s = unsafe { cstr_slice(path) };
+    classify_dll_ascii_with_flags(s, flags)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_redirect_classify_dll_flags_w(path: *const u16, flags: u32) -> u32 {
+    if path.is_null() {
+        return GCL_REDIR_NONE;
+    }
+    let s = unsafe { wcstr_slice(path) };
+    classify_dll_utf16_with_flags(s, flags)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_redirect_env_enabled_a(val: *const c_char) -> i32 {
+    if val.is_null() {
+        return 0;
+    }
+    let s = unsafe { cstr_slice(val) };
+    i32::from(env_opt_in_enabled(s))
 }
 
 #[unsafe(no_mangle)]
@@ -831,6 +917,130 @@ mod tests {
             );
             assert_eq!(out[0], 0);
             assert_eq!(gcl_redirect_win64_insn_len(core::ptr::null(), 16), -1);
+
+            // Opt-in GL/VK ICD FFI entry points + null guards.
+            assert_eq!(
+                gcl_redirect_classify_dll_flags_a(core::ptr::null(), GCL_REDIR_FLAG_GL_ICD),
+                GCL_REDIR_NONE
+            );
+            assert_eq!(
+                gcl_redirect_classify_dll_flags_w(core::ptr::null(), GCL_REDIR_FLAG_VK_ICD),
+                GCL_REDIR_NONE
+            );
+            assert_eq!(
+                gcl_redirect_classify_dll_flags_a(
+                    b"C:\\Windows\\System32\\opengl32.dll\0".as_ptr() as *const c_char,
+                    0
+                ),
+                GCL_REDIR_NONE
+            );
+            assert_eq!(
+                gcl_redirect_classify_dll_flags_a(
+                    b"C:\\Windows\\System32\\opengl32.dll\0".as_ptr() as *const c_char,
+                    GCL_REDIR_FLAG_GL_ICD
+                ),
+                GCL_REDIR_GL_ICD
+            );
+            let vk_w = to_utf16_nul(r"C:\Windows\System32\vulkan-1.dll");
+            assert_eq!(gcl_redirect_classify_dll_flags_w(vk_w.as_ptr(), 0), GCL_REDIR_NONE);
+            assert_eq!(
+                gcl_redirect_classify_dll_flags_w(vk_w.as_ptr(), GCL_REDIR_FLAG_VK_ICD),
+                GCL_REDIR_VK_ICD
+            );
+            assert_eq!(gcl_redirect_env_enabled_a(core::ptr::null()), 0);
+            assert_eq!(gcl_redirect_env_enabled_a(b"0\0".as_ptr() as *const c_char), 0);
+            assert_eq!(gcl_redirect_env_enabled_a(b"1\0".as_ptr() as *const c_char), 1);
+        }
+    }
+
+    #[test]
+    fn opt_in_gl_and_vk_icd_default_untouched_and_flag_gated() {
+        let gl_paths = [
+            "opengl32.dll",
+            "OPENGL32.DLL",
+            "OpenGL32",
+            r"C:\Windows\System32\opengl32.dll",
+            r"C:/Windows/System32/OPENGL32.dll",
+        ];
+        let vk_paths = [
+            "vulkan-1.dll",
+            "VULKAN-1.DLL",
+            "Vulkan-1",
+            r"C:\Windows\System32\vulkan-1.dll",
+            r"C:/Windows/System32/VULKAN-1.dll",
+        ];
+
+        // Default (flags = 0): opengl32.dll and vulkan-1.dll MUST remain untouched.
+        for p in gl_paths.iter().chain(vk_paths.iter()) {
+            assert_eq!(classify_dll_ascii(p.as_bytes()), GCL_REDIR_NONE, "default ascii: {p}");
+            assert_eq!(classify_dll_utf16(&to_utf16(p)), GCL_REDIR_NONE, "default utf16: {p}");
+        }
+
+        // GCL6_GL_ICD=1 only redirects opengl32.dll -> gcl_gl_icd.dll; vulkan-1.dll stays untouched.
+        for p in &gl_paths {
+            assert_eq!(
+                classify_dll_ascii_with_flags(p.as_bytes(), GCL_REDIR_FLAG_GL_ICD),
+                GCL_REDIR_GL_ICD
+            );
+            assert_eq!(
+                classify_dll_utf16_with_flags(&to_utf16(p), GCL_REDIR_FLAG_GL_ICD),
+                GCL_REDIR_GL_ICD
+            );
+        }
+        for p in &vk_paths {
+            assert_eq!(
+                classify_dll_ascii_with_flags(p.as_bytes(), GCL_REDIR_FLAG_GL_ICD),
+                GCL_REDIR_NONE
+            );
+            assert_eq!(
+                classify_dll_utf16_with_flags(&to_utf16(p), GCL_REDIR_FLAG_GL_ICD),
+                GCL_REDIR_NONE
+            );
+        }
+
+        // GCL6_VK_ICD=1 only redirects vulkan-1.dll -> gcl_vk_icd.dll; opengl32.dll stays untouched.
+        for p in &vk_paths {
+            assert_eq!(
+                classify_dll_ascii_with_flags(p.as_bytes(), GCL_REDIR_FLAG_VK_ICD),
+                GCL_REDIR_VK_ICD
+            );
+            assert_eq!(
+                classify_dll_utf16_with_flags(&to_utf16(p), GCL_REDIR_FLAG_VK_ICD),
+                GCL_REDIR_VK_ICD
+            );
+        }
+        for p in &gl_paths {
+            assert_eq!(
+                classify_dll_ascii_with_flags(p.as_bytes(), GCL_REDIR_FLAG_VK_ICD),
+                GCL_REDIR_NONE
+            );
+            assert_eq!(
+                classify_dll_utf16_with_flags(&to_utf16(p), GCL_REDIR_FLAG_VK_ICD),
+                GCL_REDIR_NONE
+            );
+        }
+
+        // Both flags enabled: both resolve cleanly and map to gcl_gl_icd.dll / gcl_vk_icd.dll.
+        let both = GCL_REDIR_FLAG_GL_ICD | GCL_REDIR_FLAG_VK_ICD;
+        assert_eq!(classify_dll_ascii_with_flags(b"opengl32.dll", both), GCL_REDIR_GL_ICD);
+        assert_eq!(classify_dll_ascii_with_flags(b"vulkan-1.dll", both), GCL_REDIR_VK_ICD);
+        assert_eq!(DllTarget::from_u32(GCL_REDIR_GL_ICD), DllTarget::GlIcd);
+        assert_eq!(DllTarget::from_u32(GCL_REDIR_VK_ICD), DllTarget::VkIcd);
+
+        let mut out = [0u16; 260];
+        let self_path = to_utf16(r"E:\gpu-compute-lab\win\gcl_kmdf\gcl_redirect.dll");
+        let n_gl = build_redirect_path_from_module_utf16(&self_path, GCL_REDIR_GL_ICD, &mut out);
+        assert_eq!(from_utf16_nul(&out), r"E:\gpu-compute-lab\win\gcl_kmdf\gcl_gl_icd.dll");
+        assert_eq!(n_gl, r"E:\gpu-compute-lab\win\gcl_kmdf\gcl_gl_icd.dll".len());
+
+        let n_vk = build_redirect_path_from_module_utf16(&self_path, GCL_REDIR_VK_ICD, &mut out);
+        assert_eq!(from_utf16_nul(&out), r"E:\gpu-compute-lab\win\gcl_kmdf\gcl_vk_icd.dll");
+        assert_eq!(n_vk, r"E:\gpu-compute-lab\win\gcl_kmdf\gcl_vk_icd.dll".len());
+
+        // Strict env opt-in parsing ("1" only).
+        assert!(env_opt_in_enabled(b"1"));
+        for off in [&b""[..], b"0", b"2", b"10", b"true", b"false", b" 1"] {
+            assert!(!env_opt_in_enabled(off));
         }
     }
 }

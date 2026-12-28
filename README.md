@@ -1,19 +1,22 @@
-# GPU Compute Lab (GCL6) — v1.8.0
+# GPU Compute Lab (GCL6) — v2.0.0
 
-An open-source, **Rust-first** compute-only GPU driver and user-mode runtime stack for **Windows (KMDF)** and **Linux (KMD)**, spanning **8 `#![no_std]`/Rust crates** (`>1,050` unit tests) across a 3-vendor architecture: **NVIDIA** (universal Turing..Blackwell, `4..480 GiB` VRAM; hardware-verified on 2× RTX 3090 / GA102), **Intel Xe / Xe2 / Xe3P**, and **AMD RDNA3 / RDNA4 / CDNA3**.
+An open-source, **Rust-first** universal GPU driver and user-mode runtime stack for **Windows (Compute KMDF + WDDM 3.x)** and **Linux (KMD)**, spanning **12 `#![no_std]`/Rust crates** (`>1,160` Rust unit tests + **6 C ABI verification suites**) across a 3-vendor architecture: **NVIDIA** (universal Turing..Blackwell, `4..480 GiB` VRAM; hardware-verified on 2× RTX 3090 / GA102), **Intel Xe / Xe2 / Xe3P**, and **AMD RDNA3 / RDNA4 / CDNA3**.
 
 ---
 
 ## Architecture
 
-- **Kernel Core (`kernel/`, `#![no_std]` Rust):**
-  - **NVIDIA:** Universal Turing..Blackwell (`4..480 GiB` VRAM) GSP-RM firmware boot, dynamic MMU/page-table management, GPFIFO/QMD submission, CE2/GR0 scheduling, and Direct BAR1 P2P (`gcl_kmdf.sys` on Windows, `gcl_kmd.ko` on Linux).
+- **Kernel Core & Drivers (`kernel/`, `#![no_std]` Rust):**
+  - **NVIDIA Compute KMD + WDDM 3.x:** Universal Turing..Blackwell (`4..480 GiB` VRAM) GSP-RM firmware boot, dynamic MMU/page-table management, GPFIFO/QMD submission, CE2/GR0 scheduling, and Direct BAR1 P2P — delivered via the Compute KMD (`gcl_kmdf.sys` on Windows, `gcl_kmd.ko` on Linux) alongside the WDDM 3.x KMD + UMD (`gcl_wddm.sys` + `gcl_umd.dll`).
   - **Intel Xe (`kernel/intel_xe.rs`):** 48/57-bit PPGTT, GuC CTB H2G/G2H rings, `COMPUTE_WALKER`, and `BCS_MEM_COPY` descriptors for Alchemist, Battlemage (Xe2), and Xe3P (`gcl_xe_kmd.ko`, `gcl_intel_rs`; up to 480 GiB).
   - **AMD GFX (`kernel/amd_gfx.rs`):** 4-level GPUVM, HSA AQL, PM4, and chunked SDMA packet builders for RDNA3 (`gfx1100`/`gfx1101`), RDNA4 (`gfx1201`), and CDNA3 (`gfx942`: MI300A / MI300X / MI325X) (`amd_kmd.sys`, `gcl_amd_kmd.ko`, `gcl_amd_rs`).
-- **User-Mode Runtimes (`win/gcl_*_rs`, `win/gcl_kmdf/gcl_nvcuda.c`, `linux/libcuda/`):**
-  - **NVIDIA (`nvcuda.dll` / `libcuda.so.1`):** Thin C ABI shell backed by `#![no_std]` Rust (`win/gcl_cuda_rs`) implementing ELF64/fatbin parsing, QMD v3, streams, events, VMM, CUDA Graphs (including conditional graphs), UVA/peer transfers, and PTX-JIT. Companion crates `gcl_cudart_rs`, `gcl_nvml_rs`, and `gcl_video_rs` provide CUDA Runtime, NVML telemetry/control, and video API shims.
-  - **Intel Xe (`win/gcl_intel_rs`, `src/intel.rs`):** Deterministic Level Zero (`ze_loader`) / ZEBin runtime across 16 virtual Intel GPUs.
-  - **AMD GFX (`win/gcl_amd_rs`, `src/amd.rs`):** Deterministic HIP / HSACO runtime across 8 virtual AMD GPUs (RDNA3, RDNA4, CDNA3 with xGMI P2P).
+- **User-Mode Runtimes & Graphics ICDs (`win/gcl_*_rs`, `win/gcl_kmdf/gcl_nvcuda.c`, `linux/libcuda/`):**
+  - **CUDA (`gcl_cuda_rs`, `gcl_cudart_rs`):** Thin C ABI shell (`nvcuda.dll` / `libcuda.so.1`) backed by `#![no_std]` Rust implementing ELF64/fatbin parsing, QMD v3, streams, events, VMM, CUDA Graphs (including conditional graphs), UVA/peer transfers, and PTX-JIT, paired with CUDA Runtime (`gcl_cudart_rs`) and `gcl_redirect.dll`.
+  - **NVML & NVAPI (`gcl_nvml_rs`, `gcl_nvapi_rs`):** Telemetry, clocks/power/thermal control (`nvml.dll`), and NVAPI64 (`nvapi64.dll`) query shims.
+  - **Video (`gcl_video_rs`):** NVENC 2-pass / HEVC 10-bit (`nvEncodeAPI64.dll`) and NVDEC (`nvcuvid.dll`) shims.
+  - **Vulkan 1.3 ICD + WSI (`gcl_vk_rs`) & OpenGL 4.5 ICD (`gcl_gl_rs`):** Graphics ICDs (`gcl_vk_icd.dll`, `gcl_gl_icd.dll`) with opt-in redirection (`GCL6_VK_ICD=1`, `GCL6_GL_ICD=1`; native `vulkan-1.dll` and `opengl32.dll` stay untouched by default).
+  - **Intel Xe (`gcl_intel_rs`, `src/intel.rs`):** Deterministic Level Zero (`ze_loader`) / ZEBin runtime across 16 virtual Intel GPUs.
+  - **AMD GFX (`gcl_amd_rs`, `src/amd.rs`):** Deterministic HIP / HSACO runtime across 8 virtual AMD GPUs (RDNA3, RDNA4, CDNA3 with xGMI P2P).
 - **Multi-Vendor KMD Drivers:**
   - **Intel Xe (`VEN_8086`):** Windows KMDF (`win/gcl_intel_kmd/`) and Linux KMD (`linux/intel_kmd/`, `gcl_xe_kmd.ko`, `/dev/gcl_xeN`).
   - **AMD GFX (`VEN_1002`):** Windows KMDF (`win/gcl_amd_kmd/`, `amd_kmd.sys`) and Linux KMD (`linux/amd_kmd/`, `gcl_amd_kmd.ko`, `/dev/gcl_amdN`).
@@ -28,7 +31,7 @@ An open-source, **Rust-first** compute-only GPU driver and user-mode runtime sta
   - `0` / `off` (default): unmodified PTX.
   - `1` / `opt`: prefixes PTX `.entry` symbols with `cutlass_` to trigger `ptxas -O3` scheduling heuristics.
   - `2` / `guard`: pure-Rust per-kernel ELF64 comparator (`win/gcl_cuda_rs/src/ptx_jit_opt.rs`) that selectively applies `cutlass_` only to kernels without register or local-memory spill inflation (and can neutralize spilling `cutlass` kernels), with transparent `cuModuleGetFunction` resolution.
-- **Quality & CI:** **>1,050 Rust unit tests** across all 8 core and `#![no_std]` driver crates, backed by automated **GitHub Actions CI** and a unified `gcl` benchmark/selftest CLI (`cuda`, `opencl`, `vulkan`, `intel-virt`, `amd-virt`, `p2p-virt`).
+- **Quality & CI:** **>1,160 Rust unit tests** across all 12 core and `#![no_std]` driver/ICD crates plus **6 C ABI verification suites**, backed by automated **GitHub Actions CI** and a unified `gcl` benchmark/selftest CLI (`cuda`, `opencl`, `vulkan`, `intel-virt`, `amd-virt`, `p2p-virt`).
 
 ---
 
@@ -49,18 +52,21 @@ Head-to-head comparison of **GCL6 v1.8.0** vs **Native NVIDIA 621.47**:
 
 ## Quick Start
 
-### Run Rust Unit Tests (>1,050) & Virtual Selftests
+### Run Rust Unit Tests (>1,160) & Virtual Selftests
 
 ```powershell
 # Core crate & PCI policy tests
 cargo test --lib
 cargo test --test pci_policy
 
-# no_std driver crates
+# no_std driver, runtime & ICD crates
 cargo test --lib --manifest-path win/gcl_cuda_rs/Cargo.toml
-cargo test --lib --manifest-path win/gcl_nvml_rs/Cargo.toml
-cargo test --lib --manifest-path win/gcl_video_rs/Cargo.toml
 cargo test --lib --manifest-path win/gcl_cudart_rs/Cargo.toml
+cargo test --lib --manifest-path win/gcl_nvml_rs/Cargo.toml
+cargo test --lib --manifest-path win/gcl_nvapi_rs/Cargo.toml
+cargo test --lib --manifest-path win/gcl_video_rs/Cargo.toml
+cargo test --lib --manifest-path win/gcl_vk_rs/Cargo.toml
+cargo test --lib --manifest-path win/gcl_gl_rs/Cargo.toml
 cargo test --lib --manifest-path win/gcl_intel_rs/Cargo.toml
 cargo test --lib --manifest-path win/gcl_amd_rs/Cargo.toml
 
@@ -97,4 +103,4 @@ make -C linux/amd_kmd
 
 Released under the **MIT License** (Linux kernel module sources dual-licensed/SPDX `GPL-2.0` as required by kbuild).
 
-GCL6 is an experimental **compute-only** research driver (no WDDM/DXGI/Direct3D display output). Use on dedicated compute GPUs and always keep a fallback path to restore the vendor driver. Hardware logs and historical bring-up reports are available in [`docs/`](docs/).
+GCL6 is an experimental research GPU driver stack (Compute KMD + WDDM 3.x KMD/UMD). Always keep a fallback path to restore the vendor driver. Hardware logs and historical bring-up reports are available in [`docs/`](docs/).

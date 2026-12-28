@@ -8,7 +8,7 @@ use crate::device_db::{
     AdapterProfile, QUEUE_FAMILY_COUNT, default_queue_families, default_virtual_adapters,
     make_driver_uuid,
 };
-use crate::spirv::{SpirvInfo, validate_spirv_raw};
+use crate::spirv::{GclSpirvInspection, SpirvInfo, validate_spirv_raw};
 use crate::types::{
     HANDLE_KIND_COMMAND_BUFFER, HANDLE_KIND_DEVICE, HANDLE_KIND_INSTANCE,
     HANDLE_KIND_PHYSICAL_DEVICE, HANDLE_KIND_QUEUE, SUPPORTED_ICD_VERSION, VK_API_VERSION_1_3_290,
@@ -263,15 +263,7 @@ impl ShaderSlot {
             active: false,
             generation: 1,
             device_slot: 0,
-            info: SpirvInfo {
-                version_major: 0,
-                version_minor: 0,
-                generator: 0,
-                bound: 0,
-                word_count: 0,
-                instruction_count: 0,
-                has_entry_point: false,
-            },
+            info: SpirvInfo::empty(),
         }
     }
 }
@@ -1109,6 +1101,41 @@ impl VkState {
         VK_SUCCESS
     }
 
+    pub fn get_memory_host_ptr(
+        &mut self,
+        device: *const c_void,
+        memory: u64,
+        out_ptr: *mut *mut u8,
+        out_cap: *mut usize,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if out_ptr.is_null() || out_cap.is_null() {
+            return VK_ERROR_MEMORY_MAP_FAILED;
+        }
+        let Some((slot, generation)) = decode_nd_handle(memory, ND_KIND_MEMORY) else {
+            return VK_ERROR_MEMORY_MAP_FAILED;
+        };
+        if slot >= MAX_MEMORIES {
+            return VK_ERROR_MEMORY_MAP_FAILED;
+        }
+        let m = &self.memories[slot];
+        if !m.active || m.generation != generation || m.device_slot != dev_slot {
+            return VK_ERROR_MEMORY_MAP_FAILED;
+        }
+        let (ptr, cap) = if !m.external_ptr.is_null() {
+            (m.external_ptr, m.external_cap)
+        } else {
+            (self.arena[slot].as_mut_ptr(), ARENA_SLOT_BYTES)
+        };
+        unsafe {
+            *out_ptr = ptr;
+            *out_cap = cap;
+        }
+        VK_SUCCESS
+    }
+
     pub fn create_buffer(
         &mut self,
         device: *const c_void,
@@ -1407,6 +1434,34 @@ impl VkState {
                 s.active = false;
             }
         }
+    }
+
+    pub fn inspect_shader_module(
+        &self,
+        device: *const c_void,
+        module: u64,
+        out_info: *mut GclSpirvInspection,
+    ) -> VkResult {
+        let Some(dev_slot) = self.validate_device(device) else {
+            return VK_ERROR_DEVICE_LOST;
+        };
+        if out_info.is_null() {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let Some((slot, generation)) = decode_nd_handle(module, ND_KIND_SHADER) else {
+            return VK_ERROR_INVALID_SHADER_NV;
+        };
+        if slot >= MAX_SHADERS {
+            return VK_ERROR_INVALID_SHADER_NV;
+        }
+        let s = &self.shaders[slot];
+        if !s.active || s.generation != generation || s.device_slot != dev_slot {
+            return VK_ERROR_INVALID_SHADER_NV;
+        }
+        unsafe {
+            *out_info = GclSpirvInspection::from(&s.info);
+        }
+        VK_SUCCESS
     }
 
     pub fn create_pipeline_layout(

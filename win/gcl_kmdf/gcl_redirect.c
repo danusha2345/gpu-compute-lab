@@ -13,10 +13,20 @@ enum {
     GCL_REDIR_NVML    = 4,
     GCL_REDIR_CUDART  = 5,
     GCL_REDIR_NVAPI64 = 6,
+    GCL_REDIR_GL_ICD  = 7,
+    GCL_REDIR_VK_ICD  = 8,
+};
+
+enum {
+    GCL_REDIR_FLAG_GL_ICD = 1u << 0,
+    GCL_REDIR_FLAG_VK_ICD = 1u << 1,
 };
 
 extern uint32_t gcl_redirect_classify_dll_a(const char *path);
 extern uint32_t gcl_redirect_classify_dll_w(const uint16_t *path);
+extern uint32_t gcl_redirect_classify_dll_flags_a(const char *path, uint32_t flags);
+extern uint32_t gcl_redirect_classify_dll_flags_w(const uint16_t *path, uint32_t flags);
+extern int32_t  gcl_redirect_env_enabled_a(const char *val);
 extern size_t   gcl_redirect_build_path_from_module_w(const uint16_t *module_path, uint32_t target, uint16_t *out_buf, size_t out_cap);
 extern int32_t  gcl_redirect_iat_name_matches(const char *import_name, const char *target_name);
 extern int32_t  gcl_redirect_win64_insn_len(const uint8_t *code, size_t max_len);
@@ -26,15 +36,33 @@ static HMODULE g_gcl_nvenc  = NULL;
 static HMODULE g_gcl_nvcuvid = NULL;
 static HMODULE g_gcl_nvml   = NULL;
 static HMODULE g_gcl_nvapi  = NULL;
+static HMODULE g_gcl_gl_icd = NULL;
+static HMODULE g_gcl_vk_icd = NULL;
 static wchar_t g_self_path[MAX_PATH] = L"";
 static wchar_t g_path_nvcuda[MAX_PATH] = L"";
 static wchar_t g_path_nvenc[MAX_PATH] = L"";
 static wchar_t g_path_nvcuvid[MAX_PATH] = L"";
 static wchar_t g_path_nvml[MAX_PATH] = L"";
 static wchar_t g_nvapi_path[MAX_PATH] = L"";
+static wchar_t g_path_gl_icd[MAX_PATH] = L"";
+static wchar_t g_path_vk_icd[MAX_PATH] = L"";
 static CRITICAL_SECTION g_hook_cs;
 static int g_cs_ready = 0;
 static __declspec(thread) int g_in_hook = 0;
+
+static int env_opt_in_flag(const char *name) {
+    char buf[16];
+    DWORD n = GetEnvironmentVariableA(name, buf, (DWORD)sizeof(buf));
+    if (n == 0 || n >= sizeof(buf)) return 0;
+    return gcl_redirect_env_enabled_a(buf);
+}
+
+static uint32_t get_opt_in_flags(void) {
+    uint32_t flags = 0;
+    if (env_opt_in_flag("GCL6_GL_ICD")) flags |= GCL_REDIR_FLAG_GL_ICD;
+    if (env_opt_in_flag("GCL6_VK_ICD")) flags |= GCL_REDIR_FLAG_VK_ICD;
+    return flags;
+}
 
 static void init_self_paths(HINSTANCE hinst) {
     DWORD n = GetModuleFileNameW(hinst, g_self_path, MAX_PATH);
@@ -44,6 +72,8 @@ static void init_self_paths(HINSTANCE hinst) {
     gcl_redirect_build_path_from_module_w((const uint16_t *)g_self_path, GCL_REDIR_NVCUVID, (uint16_t *)g_path_nvcuvid, MAX_PATH);
     gcl_redirect_build_path_from_module_w((const uint16_t *)g_self_path, GCL_REDIR_NVML,    (uint16_t *)g_path_nvml,    MAX_PATH);
     gcl_redirect_build_path_from_module_w((const uint16_t *)g_self_path, GCL_REDIR_NVAPI64, (uint16_t *)g_nvapi_path,   MAX_PATH);
+    gcl_redirect_build_path_from_module_w((const uint16_t *)g_self_path, GCL_REDIR_GL_ICD,  (uint16_t *)g_path_gl_icd,  MAX_PATH);
+    gcl_redirect_build_path_from_module_w((const uint16_t *)g_self_path, GCL_REDIR_VK_ICD,  (uint16_t *)g_path_vk_icd,  MAX_PATH);
 }
 
 typedef HMODULE (WINAPI *fn_LLEW)(LPCWSTR, HANDLE, DWORD);
@@ -185,6 +215,8 @@ static HMODULE load_redir(HMODULE *slot, const wchar_t *path) {
             if (slot == &g_gcl_nvcuda) rebind_all_modules("nvcuda.dll", loaded);
             else if (slot == &g_gcl_nvml) rebind_all_modules("nvml.dll", loaded);
             else if (slot == &g_gcl_nvapi) rebind_all_modules("nvapi64.dll", loaded);
+            else if (slot == &g_gcl_gl_icd) rebind_all_modules("opengl32.dll", loaded);
+            else if (slot == &g_gcl_vk_icd) rebind_all_modules("vulkan-1.dll", loaded);
             HMODULE prev = (HMODULE)InterlockedCompareExchangePointer((PVOID volatile *)slot, loaded, NULL);
             cur = prev ? prev : loaded;
         }
@@ -194,12 +226,14 @@ static HMODULE load_redir(HMODULE *slot, const wchar_t *path) {
 
 static HMODULE WINAPI hook_LLEW(LPCWSTR name, HANDLE h, DWORD f) {
     if (!g_in_hook) {
-        uint32_t target = gcl_redirect_classify_dll_w((const uint16_t *)name);
+        uint32_t target = gcl_redirect_classify_dll_flags_w((const uint16_t *)name, get_opt_in_flags());
         if (target == GCL_REDIR_NVCUDA)  return load_redir(&g_gcl_nvcuda,  g_path_nvcuda);
         if (target == GCL_REDIR_NVENC)   return load_redir(&g_gcl_nvenc,   g_path_nvenc);
         if (target == GCL_REDIR_NVCUVID) return load_redir(&g_gcl_nvcuvid, g_path_nvcuvid);
         if (target == GCL_REDIR_NVML)    return load_redir(&g_gcl_nvml,    g_path_nvml);
         if (target == GCL_REDIR_NVAPI64) return load_redir(&g_gcl_nvapi,   g_nvapi_path);
+        if (target == GCL_REDIR_GL_ICD)  return load_redir(&g_gcl_gl_icd,  g_path_gl_icd);
+        if (target == GCL_REDIR_VK_ICD)  return load_redir(&g_gcl_vk_icd,  g_path_vk_icd);
         /* Pre-load our nvcuda.dll before any dynamic DLL load so its static IAT binds to us instead of System32 */
         if (!g_gcl_nvcuda && g_path_nvcuda[0] && !(f & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE)))
             load_redir(&g_gcl_nvcuda, g_path_nvcuda);
@@ -215,9 +249,11 @@ static HMODULE WINAPI hook_LLEW(LPCWSTR name, HANDLE h, DWORD f) {
     }
     g_in_hook = 0;
     if (r && !(f & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE))) {
-        if (g_gcl_nvcuda) rebind_iat(r, "nvcuda.dll",  g_gcl_nvcuda);
-        if (g_gcl_nvml)   rebind_iat(r, "nvml.dll",    g_gcl_nvml);
-        if (g_gcl_nvapi)  rebind_iat(r, "nvapi64.dll", g_gcl_nvapi);
+        if (g_gcl_nvcuda) rebind_iat(r, "nvcuda.dll",   g_gcl_nvcuda);
+        if (g_gcl_nvml)   rebind_iat(r, "nvml.dll",     g_gcl_nvml);
+        if (g_gcl_nvapi)  rebind_iat(r, "nvapi64.dll",  g_gcl_nvapi);
+        if (g_gcl_gl_icd) rebind_iat(r, "opengl32.dll", g_gcl_gl_icd);
+        if (g_gcl_vk_icd) rebind_iat(r, "vulkan-1.dll", g_gcl_vk_icd);
     }
     if (!r && getenv("GCL6_REDIR_LOG")) {
         DWORD e = GetLastError();
@@ -230,12 +266,14 @@ static HMODULE WINAPI hook_LLEW(LPCWSTR name, HANDLE h, DWORD f) {
 
 static HMODULE WINAPI hook_LLEA(LPCSTR name, HANDLE h, DWORD f) {
     if (!g_in_hook) {
-        uint32_t target = gcl_redirect_classify_dll_a(name);
+        uint32_t target = gcl_redirect_classify_dll_flags_a(name, get_opt_in_flags());
         if (target == GCL_REDIR_NVCUDA)  return load_redir(&g_gcl_nvcuda,  g_path_nvcuda);
         if (target == GCL_REDIR_NVENC)   return load_redir(&g_gcl_nvenc,   g_path_nvenc);
         if (target == GCL_REDIR_NVCUVID) return load_redir(&g_gcl_nvcuvid, g_path_nvcuvid);
         if (target == GCL_REDIR_NVML)    return load_redir(&g_gcl_nvml,    g_path_nvml);
         if (target == GCL_REDIR_NVAPI64) return load_redir(&g_gcl_nvapi,   g_nvapi_path);
+        if (target == GCL_REDIR_GL_ICD)  return load_redir(&g_gcl_gl_icd,  g_path_gl_icd);
+        if (target == GCL_REDIR_VK_ICD)  return load_redir(&g_gcl_vk_icd,  g_path_vk_icd);
     }
     g_in_hook = 1;
     HMODULE r;
@@ -248,9 +286,11 @@ static HMODULE WINAPI hook_LLEA(LPCSTR name, HANDLE h, DWORD f) {
     }
     g_in_hook = 0;
     if (r && !(f & (LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE))) {
-        if (g_gcl_nvcuda) rebind_iat(r, "nvcuda.dll",  g_gcl_nvcuda);
-        if (g_gcl_nvml)   rebind_iat(r, "nvml.dll",    g_gcl_nvml);
-        if (g_gcl_nvapi)  rebind_iat(r, "nvapi64.dll", g_gcl_nvapi);
+        if (g_gcl_nvcuda) rebind_iat(r, "nvcuda.dll",   g_gcl_nvcuda);
+        if (g_gcl_nvml)   rebind_iat(r, "nvml.dll",     g_gcl_nvml);
+        if (g_gcl_nvapi)  rebind_iat(r, "nvapi64.dll",  g_gcl_nvapi);
+        if (g_gcl_gl_icd) rebind_iat(r, "opengl32.dll", g_gcl_gl_icd);
+        if (g_gcl_vk_icd) rebind_iat(r, "vulkan-1.dll", g_gcl_vk_icd);
     }
     if (!r && getenv("GCL6_REDIR_LOG")) {
         DWORD e = GetLastError();
@@ -449,6 +489,12 @@ static FARPROC WINAPI hook_GPA(HMODULE hm, LPCSTR name) {
             fflush(stderr);
         } else if (hm == g_gcl_nvapi) {
             fprintf(stderr, "[redir] GPA nvapi64!%s -> %p%s\n", name, r, r ? "" : " MISS");
+            fflush(stderr);
+        } else if (hm == g_gcl_gl_icd) {
+            fprintf(stderr, "[redir] GPA opengl32!%s -> %p%s\n", name, r, r ? "" : " MISS");
+            fflush(stderr);
+        } else if (hm == g_gcl_vk_icd) {
+            fprintf(stderr, "[redir] GPA vulkan-1!%s -> %p%s\n", name, r, r ? "" : " MISS");
             fflush(stderr);
         }
     }

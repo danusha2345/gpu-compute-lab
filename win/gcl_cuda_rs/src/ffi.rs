@@ -1674,6 +1674,38 @@ pub extern "C" fn gcl_cuda_rs_ring_alloc_ext_cb(
     1
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_h2d_ring_plan_alloc(
+    inp: *const crate::ring_sched::H2dRingAllocIn,
+    out: *mut crate::ring_sched::H2dRingAllocOut,
+) -> i32 {
+    if inp.is_null() || !inp.is_aligned() || out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    let res = crate::ring_sched::h2d_ring_plan_alloc(unsafe { &*inp });
+    unsafe {
+        *out = res;
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_w32_plan_append(
+    cur_cnt: u32,
+    add_cnt: u32,
+    cap: u32,
+    out: *mut crate::ring_sched::W32AppendPlan,
+) -> i32 {
+    if out.is_null() || !out.is_aligned() {
+        return 0;
+    }
+    let res = crate::ring_sched::w32_plan_append(cur_cnt, add_cnt, cap);
+    unsafe {
+        *out = res;
+    }
+    1
+}
+
 // --- xfer_plan FFI ---
 
 #[unsafe(no_mangle)]

@@ -153,6 +153,22 @@ extern u32  gcl_rs_graph_build_node_spec(const GCL_RS_GRAPH_NODE_INPUT *input, c
 extern u32  gcl_rs_graph_pack_chunk(const GCL_RS_GRAPH_PACK_CTX *ctx, const GCL6_LAUNCH_EX *items, const GCL_BATCH_META *metas, const ULONG *node_cb_off, const ULONG *node_cb_size, const ULONG *node_qmd_off, u32 start_idx, ULONG *io_wave_idx, u32 *stage_buf, u32 stage_cap_bytes, ULONG *out_next_idx, ULONG *out_chunk_bytes);
 extern u32  gcl_rs_cb0_fill_header(u32 *cb, u32 cb_words, const ULONG *block, const ULONG *grid, u64 va_cb);
 extern u32  gcl_rs_qmd_build_node(u32 *qmd, u32 qmd_words, const GCL_RS_QMD_SPEC *spec);
+typedef struct _GCL_RS_QMD_FAST_PATCH {
+    ULONG block[3];
+    ULONG grid[3];
+    u32 shared_bytes;
+    u32 regs_packed;
+    u32 lmem_bytes;
+    u32 boot0;
+    u32 qmd5;
+    u32 tag;
+    u64 cb3_va;
+    u32 cb3_bytes;
+    u32 cb4_bytes;
+    u64 cb4_va;
+} GCL_RS_QMD_FAST_PATCH;
+C_ASSERT(sizeof(GCL_RS_QMD_FAST_PATCH) == 72);
+extern u32  gcl_rs_qmd_patch_fast0(u32 *qmd, u32 qmd_words, const GCL_RS_QMD_FAST_PATCH *spec);
 extern u32  gcl_rs_qmd_patch_fast(u32 *cb, u32 cb_words, u32 *qmd, u32 qmd_words, const ULONG *block, const ULONG *grid, u64 va_cb, u32 boot0, u32 regs_packed, u32 cb3_bytes, u32 cb4_bytes, u32 tag);
 extern u32  gcl_rs_dag_scan_header(const u64 *rep3, u32 count, u32 emit_state, u32 has_lmem, u32 has_tex, u32 tex_gen, u32 max_chunk_bytes, ULONG *out_used_sem_mask, ULONG *out_push_words, ULONG *out_push_bytes);
 extern u32  gcl_rs_dag_emit_pushbuf(u32 *out, u32 out_cap_words, const u64 *rep3, const ULONG *node_qmd_off, u32 count, u64 base_va, u64 dag_sem_base, u32 used_sem_mask, u32 emit_state, u32 compute_class, u64 lmem_va, u64 lmem_per_tpc, u32 has_tex, u32 tex_gen, u64 tsc_va, u64 tic_va, ULONG *out_lmem_patch_off);
@@ -1360,13 +1376,6 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
         u64 vaQmd  = GCL_CTRL_VA_BASE + (144ULL + (u64)slot) * GCL_PG;
         u32 *cb   = (u32 *)(Hw->KernelCbBuf.Cpu   + (SIZE_T)slot * GCL_CB_SLOT_BYTES);
         u32 *qmd  = (u32 *)(Hw->KernelQmdBuf.Cpu  + (SIZE_T)slot * GCL_PG);
-        u32 barriers = 1U, carveHint = 0U;
-        u32 regs = GclUnpackRegs(l->regs, &barriers, &carveHint);
-        u32 maxSmemCfg = GclSmemCfgForBytes(GclMaxSmemBytesForBoot0(Hw->Boot0));
-        u32 smemAligned = (l->shared_bytes + 255U) & ~255U;
-        u32 lmemAligned = GclLmemHighSize(l->lmem_bytes);
-        u32 smemCfg = GclSmemCfgForBytes(smemAligned);
-        u32 targetSmemCfg = GclCalcSmemTargetCfgEx(Hw->Boot0, smemAligned, regs, l->block[0], l->block[1], l->block[2], carveHint);
         BOOLEAN fastQmd0 = (bank == 0U && count == 1U && s == 0U && Hw->Qmd0Init &&
             l->lmem_bytes == 0U &&
             (!useMeta ? !codeChanged
@@ -1417,39 +1426,22 @@ static LONG GclExecutePendingKernel(_In_ GCL_HW_CTX *Hw)
             spec.cb4_inv = 1U;
             gcl_rs_qmd_build_node(qmd, 64U, &spec);
         } else {
-            qmd[23] = (barriers << 27);
-            qmd[5] = (s == 0 && Hw->DataDirty) ? (0x3fU << 26)
-                   : (useMeta ? (s == 0 ? (0x28U << 26) : (0x28U << 26))
-                   : (codeChanged ? (0x3fU << 26) : 0U));
-            qmd[12] = cb[3];
-            qmd[13] = cb[4];
-            qmd[14] = cb[5];
-            qmd[17] = (smemAligned & 0x3ffffU) | (smemCfg << 18) | (maxSmemCfg << 25);
-            qmd[18] = (3U << 4) | (cb[0] << 16);
-            qmd[19] = cb[1] | (cb[2] << 16);
-            qmd[20] = 1U | (regs << 8) | (targetSmemCfg << 17);
-            qmd[50] = lmemAligned & 0x00ffffffU;
-            qmd[26] = tag;
-            {
-                u64 vaCb3 = (useMeta && Hw->PendingMeta[s].Cb3Va && Hw->PendingMeta[s].Cb3Bytes) ? Hw->PendingMeta[s].Cb3Va : GCL_CB3_EXT_VA;
-                u32 lenCb3 = (useMeta && Hw->PendingMeta[s].Cb3Va && Hw->PendingMeta[s].Cb3Bytes) ? Hw->PendingMeta[s].Cb3Bytes : Hw->Cb3Bytes;
-                if (lenCb3 > 0 && lenCb3 <= GCL_CB3_MAX_BYTES) {
-                    u32 c3Units = (lenCb3 + 15U) / 16U;
-                    qmd[20] |= (1U << 3);
-                    qmd[38] = (u32)vaCb3;
-                    qmd[39] = (u32)(vaCb3 >> 32) | (1U << 18) | (c3Units << 19);
-                }
-            }
-            {
-                u64 vaCb4 = (useMeta && Hw->PendingMeta[s].Cb4Va && Hw->PendingMeta[s].Cb4Bytes) ? Hw->PendingMeta[s].Cb4Va : GCL_CB4_EXT_VA;
-                u32 lenCb4 = (useMeta && Hw->PendingMeta[s].Cb4Va && Hw->PendingMeta[s].Cb4Bytes) ? Hw->PendingMeta[s].Cb4Bytes : Hw->Cb4Bytes;
-                if (lenCb4 > 0 && lenCb4 <= GCL_CB4_MAX_BYTES) {
-                    u32 c4Units = (lenCb4 + 15U) / 16U;
-                    qmd[20] |= (1U << 4);
-                    qmd[40] = (u32)vaCb4;
-                    qmd[41] = (u32)(vaCb4 >> 32) | (1U << 18) | (c4Units << 19);
-                }
-            }
+            GCL_RS_QMD_FAST_PATCH fp;
+            fp.block[0] = l->block[0]; fp.block[1] = l->block[1]; fp.block[2] = l->block[2];
+            fp.grid[0] = l->grid[0]; fp.grid[1] = l->grid[1]; fp.grid[2] = l->grid[2];
+            fp.shared_bytes = l->shared_bytes;
+            fp.regs_packed = l->regs;
+            fp.lmem_bytes = l->lmem_bytes;
+            fp.boot0 = Hw->Boot0;
+            fp.qmd5 = (s == 0 && Hw->DataDirty) ? (0x3fU << 26)
+                    : (useMeta ? (0x28U << 26)
+                    : (codeChanged ? (0x3fU << 26) : 0U));
+            fp.tag = tag;
+            fp.cb3_va = (useMeta && Hw->PendingMeta[s].Cb3Va && Hw->PendingMeta[s].Cb3Bytes) ? Hw->PendingMeta[s].Cb3Va : GCL_CB3_EXT_VA;
+            fp.cb3_bytes = (useMeta && Hw->PendingMeta[s].Cb3Va && Hw->PendingMeta[s].Cb3Bytes) ? Hw->PendingMeta[s].Cb3Bytes : Hw->Cb3Bytes;
+            fp.cb4_va = (useMeta && Hw->PendingMeta[s].Cb4Va && Hw->PendingMeta[s].Cb4Bytes) ? Hw->PendingMeta[s].Cb4Va : GCL_CB4_EXT_VA;
+            fp.cb4_bytes = (useMeta && Hw->PendingMeta[s].Cb4Va && Hw->PendingMeta[s].Cb4Bytes) ? Hw->PendingMeta[s].Cb4Bytes : Hw->Cb4Bytes;
+            gcl_rs_qmd_patch_fast0(qmd, 64U, &fp);
         }
 
         if (s == 0U) {
@@ -3782,19 +3774,33 @@ static NTSTATUS GclWaitCe2TagLocked(_Inout_ GCL_HW_CTX *Hw, _In_ u32 WaitTag)
 {
     volatile u32 *ce2Sem;
     u64 qpcFreq = Hw->QpcFreq ? (u64)Hw->QpcFreq : 10000000ULL;
+    u64 spinTicks = qpcFreq / 20ULL; /* ~500 us tight spin before yielding */
+    u64 t0 = 0ULL;
     u64 deadline = 0ULL;
     u32 spins = 0U;
+    BOOLEAN yielding = FALSE;
     if (!WaitTag || !Hw->KernelSemBuf.Cpu) return STATUS_SUCCESS;
     ce2Sem = (volatile u32 *)(Hw->KernelSemBuf.Cpu + 0x380);
     while ((INT32)(*ce2Sem - WaitTag) < 0) {
-        if ((++spins & 511U) == 0U) {
+        if (yielding || (++spins & 511U) == 0U) {
             u64 now = (u64)KeQueryPerformanceCounter(NULL).QuadPart;
-            if (!deadline) deadline = now + (qpcFreq * 3ULL);
-            else if (now >= deadline) {
+            if (!t0) {
+                t0 = now;
+                deadline = now + (qpcFreq * 3ULL);
+            } else if (now >= deadline) {
                 Hw->PendingRc = -110;
                 return STATUS_IO_TIMEOUT;
             }
-            KeStallExecutionProcessor(1U);
+            if (!yielding && (now - t0) >= spinTicks) {
+                yielding = TRUE;
+            }
+            if (yielding && KeGetCurrentIrql() <= APC_LEVEL) {
+                LARGE_INTEGER interval;
+                interval.QuadPart = -1000LL; /* 100 us */
+                KeDelayExecutionThread(KernelMode, FALSE, &interval);
+            } else {
+                YieldProcessor();
+            }
         } else {
             YieldProcessor();
         }
@@ -4968,17 +4974,22 @@ static NTSTATUS GclWaitTagLocked(_Inout_ GCL_HW_CTX *Hw, _In_ u32 WaitTag)
 {
     volatile u32 *sem;
     u64 qpcFreq = Hw->QpcFreq ? (u64)Hw->QpcFreq : 10000000ULL;
+    u64 spinTicks = qpcFreq / 20ULL; /* ~500 us tight spin before yielding */
+    u64 t0 = 0ULL;
     u64 deadline = 0ULL;
     u32 spins = 0U;
+    BOOLEAN yielding = FALSE;
 
     if (!WaitTag) return STATUS_SUCCESS;
     sem = (volatile u32 *)Hw->KernelSemBuf.Cpu;
     if (!sem) return STATUS_SUCCESS;
     while ((INT32)(*sem - WaitTag) < 0) {
-        if ((++spins & 511U) == 0U) {
+        if (yielding || (++spins & 511U) == 0U) {
             u64 now = (u64)KeQueryPerformanceCounter(NULL).QuadPart;
-            if (!deadline) deadline = now + (qpcFreq * 3ULL);
-            else if (now >= deadline) {
+            if (!t0) {
+                t0 = now;
+                deadline = now + (qpcFreq * 3ULL);
+            } else if (now >= deadline) {
                 GclCaptureHangDiag(Hw, WaitTag, *sem);
                 Hw->SeqDiag[0] = MmioR32(Hw, 0x400108U);
                 Hw->SeqDiag[1] = MmioR32(Hw, 0x400700U);
@@ -5004,6 +5015,17 @@ static NTSTATUS GclWaitTagLocked(_Inout_ GCL_HW_CTX *Hw, _In_ u32 WaitTag)
                 GclPublishUmState(Hw);
                 return STATUS_IO_TIMEOUT;
             }
+            if (!yielding && (now - t0) >= spinTicks) {
+                yielding = TRUE;
+            }
+            if (yielding && KeGetCurrentIrql() <= APC_LEVEL) {
+                LARGE_INTEGER interval;
+                interval.QuadPart = -1000LL; /* 100 us */
+                KeDelayExecutionThread(KernelMode, FALSE, &interval);
+            } else {
+                YieldProcessor();
+            }
+        } else {
             YieldProcessor();
         }
     }

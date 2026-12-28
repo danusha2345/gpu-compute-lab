@@ -75,6 +75,8 @@ mod gpu_topo;
 mod um_state;
 #[cfg(any(test, gcl_hardware))]
 mod vaspace_layout;
+#[cfg(any(test, gcl_hardware))]
+mod ipc_table;
 
 const VGA: u32 = 0x0300;
 const COMPUTE_3D: u32 = 0x0302;

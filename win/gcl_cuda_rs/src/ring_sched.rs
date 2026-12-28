@@ -123,6 +123,56 @@ pub struct UmCommitOut {
     pub tag: u32,
 }
 
+pub const GCL_H2D_RING_FLG_UM_READY: u32 = 1 << 0;
+pub const GCL_H2D_RING_FLG_HAS_SEM: u32 = 1 << 1;
+pub const GCL_H2D_RING_FLG_TRACK_BANK: u32 = 1 << 2;
+
+pub const GCL_H2D_RING_SYNC_NONE: u32 = 0;
+pub const GCL_H2D_RING_SYNC_GR_TAG: u32 = 1;
+pub const GCL_H2D_RING_SYNC_UNTRACKED: u32 = 2;
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct H2dRingAllocIn {
+    pub cur_bank: u32,
+    pub cur_off: u32,
+    pub bank_bytes: u32,
+    pub flags: u32,
+    pub req_bytes: u64,
+    pub ce2_tag: [u32; 2],
+    pub gr_tag: [u32; 2],
+    pub sem_cur: u32,
+    pub pad: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct H2dRingAllocOut {
+    pub ok: u32,
+    pub wrapped: u32,
+    pub bank: u32,
+    pub offset_in_bank: u32,
+    pub rel_offset: u32,
+    pub aligned_bytes: u32,
+    pub next_off: u32,
+    pub wait_ce2_tag: u32,
+    pub need_gr_sync: u32,
+    pub clear_gr_tag: u32,
+    pub invalidate_l1_l2: u32,
+    pub pad: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct W32AppendPlan {
+    pub ok: u32,
+    pub flush_before: u32,
+    pub start_idx: u32,
+    pub new_cnt: u32,
+    pub flush_after: u32,
+    pub pad: u32,
+}
+
 const _: () = {
     assert!(core::mem::size_of::<UmBatchItemMeta>() == 32);
     assert!(core::mem::size_of::<UmPrecond>() == 72);
@@ -131,6 +181,9 @@ const _: () = {
     assert!(core::mem::size_of::<UmBatchAlloc>() == 16);
     assert!(core::mem::size_of::<UmTagStep>() == 16);
     assert!(core::mem::size_of::<UmCommitOut>() == 24);
+    assert!(core::mem::size_of::<H2dRingAllocIn>() == 48);
+    assert!(core::mem::size_of::<H2dRingAllocOut>() == 48);
+    assert!(core::mem::size_of::<W32AppendPlan>() == 24);
 };
 
 /// Evaluates batch-level and per-item eligibility for zero-syscall UM GPFIFO launch.
@@ -518,6 +571,110 @@ pub fn alloc_ext_cb_slot(st: &mut UmRingState) -> (u32, u32) {
     (eslot, wt)
 }
 
+/// Plans a 16-byte-aligned allocation from the 2-bank pinned UVA H2D snapshot ring.
+///
+/// Picks the active bank if `cur_off + aligned_n <= bank_bytes`, otherwise wraps to
+/// `next_bank = (cur_bank ^ 1) & 1` and reports exact CE2 wait tag, GR sync requirement,
+/// tag clear, L1/L2 invalidation, and byte offsets.
+pub fn h2d_ring_plan_alloc(inp: &H2dRingAllocIn) -> H2dRingAllocOut {
+    let bank_bytes = inp.bank_bytes;
+    if bank_bytes == 0 || inp.req_bytes == 0 {
+        return H2dRingAllocOut::default();
+    }
+    let aligned_u64 = match inp.req_bytes.checked_add(15) {
+        Some(v) => v & !15u64,
+        None => return H2dRingAllocOut::default(),
+    };
+    if aligned_u64 == 0 || aligned_u64 > (bank_bytes as u64) {
+        return H2dRingAllocOut::default();
+    }
+    let aligned_bytes = aligned_u64 as u32;
+    let cur_bank = inp.cur_bank & 1;
+
+    if (inp.cur_off as u64) + aligned_u64 <= (bank_bytes as u64) {
+        let rel_offset = match cur_bank.checked_mul(bank_bytes).and_then(|b| b.checked_add(inp.cur_off)) {
+            Some(v) => v,
+            None => return H2dRingAllocOut::default(),
+        };
+        return H2dRingAllocOut {
+            ok: 1,
+            wrapped: 0,
+            bank: cur_bank,
+            offset_in_bank: inp.cur_off,
+            rel_offset,
+            aligned_bytes,
+            next_off: inp.cur_off + aligned_bytes,
+            wait_ce2_tag: 0,
+            need_gr_sync: GCL_H2D_RING_SYNC_NONE,
+            clear_gr_tag: 0,
+            invalidate_l1_l2: 0,
+            pad: 0,
+        };
+    }
+
+    let next_bank = cur_bank ^ 1;
+    let rel_offset = match next_bank.checked_mul(bank_bytes) {
+        Some(v) => v,
+        None => return H2dRingAllocOut::default(),
+    };
+    let um_ready = (inp.flags & GCL_H2D_RING_FLG_UM_READY) != 0;
+    let has_sem = (inp.flags & GCL_H2D_RING_FLG_HAS_SEM) != 0;
+    let track_bank = (inp.flags & GCL_H2D_RING_FLG_TRACK_BANK) != 0;
+
+    let ce2_t = inp.ce2_tag[next_bank as usize];
+    let wait_ce2_tag = if um_ready && ce2_t != 0 { ce2_t } else { 0 };
+
+    let gr_t = inp.gr_tag[next_bank as usize];
+    let (need_gr_sync, clear_gr_tag) = if gr_t != 0 {
+        let gr_done = um_ready && has_sem && (inp.sem_cur.wrapping_sub(gr_t) as i32) >= 0;
+        if gr_done {
+            (GCL_H2D_RING_SYNC_NONE, 1)
+        } else {
+            (GCL_H2D_RING_SYNC_GR_TAG, 1)
+        }
+    } else if !track_bank {
+        (GCL_H2D_RING_SYNC_UNTRACKED, 0)
+    } else {
+        (GCL_H2D_RING_SYNC_NONE, 0)
+    };
+
+    H2dRingAllocOut {
+        ok: 1,
+        wrapped: 1,
+        bank: next_bank,
+        offset_in_bank: 0,
+        rel_offset,
+        aligned_bytes,
+        next_off: aligned_bytes,
+        wait_ce2_tag,
+        need_gr_sync,
+        clear_gr_tag,
+        invalidate_l1_l2: if um_ready { 1 } else { 0 },
+        pad: 0,
+    }
+}
+
+/// Plans an append of `add_cnt` 32-bit inline writes into the W32 staging queue of capacity `cap`.
+pub fn w32_plan_append(cur_cnt: u32, add_cnt: u32, cap: u32) -> W32AppendPlan {
+    if cap == 0 || add_cnt == 0 || add_cnt > cap {
+        return W32AppendPlan::default();
+    }
+    let (flush_before, start_idx, new_cnt) = if cur_cnt.saturating_add(add_cnt) > cap {
+        (1, 0, add_cnt)
+    } else {
+        (0, cur_cnt, cur_cnt + add_cnt)
+    };
+    let flush_after = if new_cnt >= cap { 1 } else { 0 };
+    W32AppendPlan {
+        ok: 1,
+        flush_before,
+        start_idx,
+        new_cnt,
+        flush_after,
+        pad: 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -879,5 +1036,148 @@ mod tests {
         assert_eq!(a.wait_tag, 45);
         assert_eq!(st.last_bt0, 0);
         assert_eq!(st.last_bt1, 0);
+    }
+
+    #[test]
+    fn h2d_ring_plan_alloc_same_bank_and_reject() {
+        let bank_sz = 1u32 << 20;
+        let base = H2dRingAllocIn {
+            cur_bank: 0,
+            cur_off: 64,
+            bank_bytes: bank_sz,
+            flags: GCL_H2D_RING_FLG_UM_READY | GCL_H2D_RING_FLG_HAS_SEM | GCL_H2D_RING_FLG_TRACK_BANK,
+            req_bytes: 20, // aligns to 32
+            ce2_tag: [10, 20],
+            gr_tag: [30, 40],
+            sem_cur: 5,
+            pad: 0,
+        };
+        let o = h2d_ring_plan_alloc(&base);
+        assert_eq!(o.ok, 1);
+        assert_eq!(o.wrapped, 0);
+        assert_eq!(o.bank, 0);
+        assert_eq!(o.offset_in_bank, 64);
+        assert_eq!(o.rel_offset, 64);
+        assert_eq!(o.aligned_bytes, 32);
+        assert_eq!(o.next_off, 96);
+        assert_eq!(o.wait_ce2_tag, 0);
+        assert_eq!(o.need_gr_sync, GCL_H2D_RING_SYNC_NONE);
+        assert_eq!(o.clear_gr_tag, 0);
+        assert_eq!(o.invalidate_l1_l2, 0);
+
+        // Zero size or > bank_bytes or overflow rejected
+        let mut bad = base;
+        bad.req_bytes = 0;
+        assert_eq!(h2d_ring_plan_alloc(&bad).ok, 0);
+        bad.req_bytes = (bank_sz as u64) + 1;
+        assert_eq!(h2d_ring_plan_alloc(&bad).ok, 0);
+        bad.req_bytes = u64::MAX;
+        assert_eq!(h2d_ring_plan_alloc(&bad).ok, 0);
+        bad.req_bytes = 16;
+        bad.bank_bytes = 0;
+        assert_eq!(h2d_ring_plan_alloc(&bad).ok, 0);
+    }
+
+    #[test]
+    fn h2d_ring_plan_alloc_wrap_ce2_and_gr_tags() {
+        let bank_sz = 1u32 << 20;
+        // Wrap from bank 0 -> bank 1 where bank 1 has pending CE2 tag and incomplete GR tag
+        let inp = H2dRingAllocIn {
+            cur_bank: 0,
+            cur_off: bank_sz - 16,
+            bank_bytes: bank_sz,
+            flags: GCL_H2D_RING_FLG_UM_READY | GCL_H2D_RING_FLG_HAS_SEM | GCL_H2D_RING_FLG_TRACK_BANK,
+            req_bytes: 17, // aligns to 32 -> overflows bank 0
+            ce2_tag: [11, 22],
+            gr_tag: [33, 44],
+            sem_cur: 43, // < 44
+            pad: 0,
+        };
+        let o = h2d_ring_plan_alloc(&inp);
+        assert_eq!(o.ok, 1);
+        assert_eq!(o.wrapped, 1);
+        assert_eq!(o.bank, 1);
+        assert_eq!(o.offset_in_bank, 0);
+        assert_eq!(o.rel_offset, bank_sz);
+        assert_eq!(o.aligned_bytes, 32);
+        assert_eq!(o.next_off, 32);
+        assert_eq!(o.wait_ce2_tag, 22);
+        assert_eq!(o.need_gr_sync, GCL_H2D_RING_SYNC_GR_TAG);
+        assert_eq!(o.clear_gr_tag, 1);
+        assert_eq!(o.invalidate_l1_l2, 1);
+
+        // When sem_cur >= gr_tag[1] (including signed wraparound), no GR sync needed, still clear tag
+        let mut inp_done = inp;
+        inp_done.gr_tag[1] = u32::MAX - 1;
+        inp_done.sem_cur = 2; // 2 - (MAX-1) = +4 >= 0
+        let o2 = h2d_ring_plan_alloc(&inp_done);
+        assert_eq!(o2.wrapped, 1);
+        assert_eq!(o2.need_gr_sync, GCL_H2D_RING_SYNC_NONE);
+        assert_eq!(o2.clear_gr_tag, 1);
+
+        // Untracked wrap (out_bank == NULL) with gr_tag == 0 requires UNTRACKED sync
+        let mut inp_untracked = inp;
+        inp_untracked.cur_bank = 1;
+        inp_untracked.flags = GCL_H2D_RING_FLG_UM_READY; // no TRACK_BANK
+        inp_untracked.gr_tag = [0, 0];
+        inp_untracked.ce2_tag = [0, 0];
+        let o3 = h2d_ring_plan_alloc(&inp_untracked);
+        assert_eq!(o3.wrapped, 1);
+        assert_eq!(o3.bank, 0);
+        assert_eq!(o3.rel_offset, 0);
+        assert_eq!(o3.wait_ce2_tag, 0);
+        assert_eq!(o3.need_gr_sync, GCL_H2D_RING_SYNC_UNTRACKED);
+        assert_eq!(o3.clear_gr_tag, 0);
+        assert_eq!(o3.invalidate_l1_l2, 1);
+
+        // Tracked wrap with gr_tag == 0 and !um_ready: no sync, no ce2 wait, no L1/L2 inv
+        let mut inp_noum = inp;
+        inp_noum.flags = GCL_H2D_RING_FLG_TRACK_BANK;
+        inp_noum.gr_tag = [0, 0];
+        let o4 = h2d_ring_plan_alloc(&inp_noum);
+        assert_eq!(o4.wrapped, 1);
+        assert_eq!(o4.wait_ce2_tag, 0);
+        assert_eq!(o4.need_gr_sync, GCL_H2D_RING_SYNC_NONE);
+        assert_eq!(o4.invalidate_l1_l2, 0);
+    }
+
+    #[test]
+    fn w32_plan_append_budget_and_flush() {
+        // Fits without flush
+        let p0 = w32_plan_append(10, 4, 128);
+        assert_eq!(p0.ok, 1);
+        assert_eq!(p0.flush_before, 0);
+        assert_eq!(p0.start_idx, 10);
+        assert_eq!(p0.new_cnt, 14);
+        assert_eq!(p0.flush_after, 0);
+
+        // Exactly fills capacity -> flush_after = 1
+        let p1 = w32_plan_append(120, 8, 128);
+        assert_eq!(p1.ok, 1);
+        assert_eq!(p1.flush_before, 0);
+        assert_eq!(p1.start_idx, 120);
+        assert_eq!(p1.new_cnt, 128);
+        assert_eq!(p1.flush_after, 1);
+
+        // Overflows current queue -> flush_before = 1, start_idx = 0
+        let p2 = w32_plan_append(125, 4, 128);
+        assert_eq!(p2.ok, 1);
+        assert_eq!(p2.flush_before, 1);
+        assert_eq!(p2.start_idx, 0);
+        assert_eq!(p2.new_cnt, 4);
+        assert_eq!(p2.flush_after, 0);
+
+        // Full-capacity batch on non-empty queue -> both flush_before and flush_after
+        let p3 = w32_plan_append(1, 128, 128);
+        assert_eq!(p3.ok, 1);
+        assert_eq!(p3.flush_before, 1);
+        assert_eq!(p3.start_idx, 0);
+        assert_eq!(p3.new_cnt, 128);
+        assert_eq!(p3.flush_after, 1);
+
+        // Invalid inputs rejected
+        assert_eq!(w32_plan_append(0, 0, 128).ok, 0);
+        assert_eq!(w32_plan_append(0, 129, 128).ok, 0);
+        assert_eq!(w32_plan_append(0, 1, 0).ok, 0);
     }
 }

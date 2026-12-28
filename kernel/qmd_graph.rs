@@ -654,6 +654,99 @@ pub fn build_qmd_node(qmd: &mut [u32], spec: &QmdNodeSpec) -> bool {
     true
 }
 
+/// Compact input for in-place `fastQmd0` patching in `GclExecutePendingKernel`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct QmdFastPatchSpec {
+    pub block: [u32; 3],
+    pub grid: [u32; 3],
+    pub shared_bytes: u32,
+    pub regs_packed: u32,
+    pub lmem_bytes: u32,
+    pub boot0: u32,
+    pub qmd5: u32,
+    pub tag: u32,
+    pub cb3_va: u64,
+    pub cb3_bytes: u32,
+    pub cb4_bytes: u32,
+    pub cb4_va: u64,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<QmdFastPatchSpec>() == 72);
+    assert!(core::mem::align_of::<QmdFastPatchSpec>() == 8);
+};
+
+/// Patches QMDv3 slot 0 in-place for `GclExecutePendingKernel`'s `fastQmd0` path.
+///
+/// Updates words `[5, 12..=14, 17..=20, 23, 26, 50]` (plus `38..=39` if CB3 is
+/// active and `40..=41` if CB4 is active), leaving all other QMD words intact.
+pub fn patch_qmd_fast0(qmd: &mut [u32], spec: &QmdFastPatchSpec) -> bool {
+    if qmd.len() < 51 {
+        return false;
+    }
+    let bx = nz1(spec.block[0]);
+    let by = nz1(spec.block[1]);
+    let bz = nz1(spec.block[2]);
+    let gx = nz1(spec.grid[0]);
+    let gy = nz1(spec.grid[1]);
+    let gz = nz1(spec.grid[2]);
+
+    let (regs, barriers, carve_hint) = unpack_regs(spec.regs_packed);
+    let max_smem_cfg = smem_cfg_for_bytes(max_smem_bytes_for_boot0(spec.boot0));
+    let smem_aligned = spec.shared_bytes.saturating_add(255) & !255;
+    let lmem_aligned = lmem_high_size(spec.lmem_bytes);
+    let smem_cfg = smem_cfg_for_bytes(smem_aligned);
+    let target_smem_cfg = calc_smem_target_cfg(
+        spec.boot0,
+        smem_aligned,
+        regs,
+        spec.block[0],
+        spec.block[1],
+        spec.block[2],
+        carve_hint,
+    );
+
+    set_u32(qmd, 23, barriers << 27);
+    set_u32(qmd, 5, spec.qmd5);
+    set_u32(qmd, 12, gx);
+    set_u32(qmd, 13, gy);
+    set_u32(qmd, 14, gz);
+    set_u32(
+        qmd,
+        17,
+        (smem_aligned & 0x3_FFFF) | (smem_cfg << 18) | (max_smem_cfg << 25),
+    );
+    set_u32(qmd, 18, (3u32 << 4) | (bx << 16));
+    set_u32(qmd, 19, by | (bz << 16));
+    let mut qmd20 = 1u32 | (regs << 8) | (target_smem_cfg << 17);
+    set_u32(qmd, 50, lmem_aligned & 0x00FF_FFFF);
+    set_u32(qmd, 26, spec.tag);
+
+    if spec.cb3_bytes > 0 && spec.cb3_bytes <= GCL_CB_MAX_BYTES {
+        let c3_units = spec.cb3_bytes.saturating_add(15) / 16;
+        qmd20 |= 1u32 << 3;
+        set_u32(qmd, 38, spec.cb3_va as u32);
+        set_u32(
+            qmd,
+            39,
+            ((spec.cb3_va >> 32) as u32) | (1u32 << 18) | (c3_units << 19),
+        );
+    }
+    if spec.cb4_bytes > 0 && spec.cb4_bytes <= GCL_CB_MAX_BYTES {
+        let c4_units = spec.cb4_bytes.saturating_add(15) / 16;
+        qmd20 |= 1u32 << 4;
+        set_u32(qmd, 40, spec.cb4_va as u32);
+        set_u32(
+            qmd,
+            41,
+            ((spec.cb4_va >> 32) as u32) | (1u32 << 18) | (c4_units << 19),
+        );
+    }
+    set_u32(qmd, 20, qmd20);
+    true
+}
+
 /// Patches the persistent CB0 and QMDv3 slot in-place for `GclHwFastLaunch`.
 pub fn patch_fast_launch(
     cb: &mut [u32],
@@ -1452,6 +1545,20 @@ pub unsafe extern "C" fn gcl_rs_qmd_build_node(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_rs_qmd_patch_fast0(
+    qmd: *mut u32,
+    qmd_words: u32,
+    spec: *const QmdFastPatchSpec,
+) -> u32 {
+    if qmd.is_null() || !qmd.is_aligned() || spec.is_null() || !spec.is_aligned() || qmd_words < 51 {
+        return 0;
+    }
+    let qmd_s = unsafe { core::slice::from_raw_parts_mut(qmd, qmd_words as usize) };
+    let sp = unsafe { &*spec };
+    u32::from(patch_qmd_fast0(qmd_s, sp))
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_rs_qmd_patch_fast(
     cb: *mut u32,
     cb_words: u32,
@@ -2154,5 +2261,88 @@ mod tests {
             &ctx, &items, &metas, &cb_off, &cb_sz, &qmd_off, 0, 0, &mut tiny
         )
         .is_none());
+    }
+
+    #[test]
+    fn patch_qmd_fast0_matches_full_build_word_diffs() {
+        let base_spec = QmdNodeSpec {
+            block: [128, 1, 1],
+            grid: [16, 1, 1],
+            shared_bytes: 0,
+            regs_packed: 32 | (1 << 16),
+            lmem_bytes: 0,
+            boot0: BOOT0_GA102,
+            cb0_va: 0x80_4041_0000,
+            cb0_size: 0x160 + 4096,
+            qmd5: 0,
+            code_va: 0xBF80_0000_00,
+            code_bytes: 4096,
+            is_last_batch: 1,
+            dep_cnt: 0,
+            dep_action: 0,
+            next_qmd_va: 0,
+            sem_va: 0x80_4040_C000,
+            sem_val: 1,
+            sem_release_wfi: 1,
+            cb2_va: 0,
+            cb2_bytes: 0,
+            cb2_inv: 0,
+            cb3_va: 0xBF80_4100_00,
+            cb3_bytes: 0,
+            cb3_inv: 1,
+            cb4_va: 0xBF80_4200_00,
+            cb4_bytes: 0,
+            cb4_inv: 1,
+            pad: 0,
+        };
+
+        let mut qmd_patched = [0u32; 64];
+        assert!(build_qmd_node(&mut qmd_patched, &base_spec));
+        let before = qmd_patched;
+
+        // Now build a fresh QMD with updated launch parameters (grid, block, shared, regs, qmd5, tag, CB3/CB4)
+        let mut full_spec = base_spec;
+        full_spec.block = [64, 2, 4];
+        full_spec.grid = [32, 3, 2];
+        full_spec.shared_bytes = 12_300;
+        full_spec.regs_packed = 64 | (4 << 16) | (2 << 24);
+        full_spec.qmd5 = 0x3F << 26;
+        full_spec.sem_val = 42;
+        full_spec.cb3_va = 0xBF80_4100_00;
+        full_spec.cb3_bytes = 256;
+        full_spec.cb4_va = 0xBF80_4200_00;
+        full_spec.cb4_bytes = 512;
+
+        let mut qmd_full = [0u32; 64];
+        assert!(build_qmd_node(&mut qmd_full, &full_spec));
+
+        // Patch qmd_patched in-place using gcl_rs_qmd_patch_fast0
+        let fp = QmdFastPatchSpec {
+            block: full_spec.block,
+            grid: full_spec.grid,
+            shared_bytes: full_spec.shared_bytes,
+            regs_packed: full_spec.regs_packed,
+            lmem_bytes: full_spec.lmem_bytes,
+            boot0: full_spec.boot0,
+            qmd5: full_spec.qmd5,
+            tag: full_spec.sem_val,
+            cb3_va: full_spec.cb3_va,
+            cb3_bytes: full_spec.cb3_bytes,
+            cb4_bytes: full_spec.cb4_bytes,
+            cb4_va: full_spec.cb4_va,
+        };
+        unsafe {
+            assert_eq!(gcl_rs_qmd_patch_fast0(qmd_patched.as_mut_ptr(), 64, &fp), 1);
+            assert_eq!(gcl_rs_qmd_patch_fast0(core::ptr::null_mut(), 64, &fp), 0);
+            assert_eq!(gcl_rs_qmd_patch_fast0(qmd_patched.as_mut_ptr(), 50, &fp), 0);
+        }
+
+        // Exact 64-word match with a full rebuild!
+        assert_eq!(qmd_patched, qmd_full);
+
+        // Verify untouched words (e.g., code_va at 48..49, cb0 at 32..33, sem_va at 24..25, sass ver at 51)
+        for &idx in &[4usize, 11, 24, 25, 32, 33, 48, 49, 51] {
+            assert_eq!(qmd_patched[idx], before[idx], "word {idx} should stay intact");
+        }
     }
 }

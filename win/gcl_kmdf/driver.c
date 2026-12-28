@@ -92,6 +92,52 @@ typedef struct _GCL6_IPC_ENTRY {
     ULONG VramPages;
     ULONG RefCount;
 } GCL6_IPC_ENTRY;
+C_ASSERT(sizeof(GCL6_IPC_ENTRY) == 48);
+C_ASSERT(FIELD_OFFSET(GCL6_IPC_ENTRY, Used) == 0);
+C_ASSERT(FIELD_OFFSET(GCL6_IPC_ENTRY, OwnerFreed) == 1);
+C_ASSERT(FIELD_OFFSET(GCL6_IPC_ENTRY, Token) == 8);
+C_ASSERT(FIELD_OFFSET(GCL6_IPC_ENTRY, Va) == 16);
+C_ASSERT(FIELD_OFFSET(GCL6_IPC_ENTRY, Len) == 24);
+C_ASSERT(FIELD_OFFSET(GCL6_IPC_ENTRY, VramPa) == 32);
+C_ASSERT(FIELD_OFFSET(GCL6_IPC_ENTRY, VramPages) == 40);
+C_ASSERT(FIELD_OFFSET(GCL6_IPC_ENTRY, RefCount) == 44);
+
+#define GCL_RS_IPC_OK            0U
+#define GCL_RS_IPC_ERR_INVALID   1U
+#define GCL_RS_IPC_ERR_FULL      2U
+#define GCL_RS_IPC_ERR_NOT_FOUND 3U
+
+typedef struct _GCL_RS_IPC_SLOT_INFO {
+    UINT32 slot_1based;
+    UINT32 vram_pages;
+    ULONGLONG token;
+    ULONGLONG va;
+    ULONGLONG len;
+    ULONGLONG vram_pa;
+} GCL_RS_IPC_SLOT_INFO;
+C_ASSERT(sizeof(GCL_RS_IPC_SLOT_INFO) == 40);
+
+typedef struct _GCL_RS_IPC_FREE_ACTION {
+    UINT32 should_free_vram;
+    UINT32 vram_pages;
+    ULONGLONG va;
+    ULONGLONG vram_pa;
+} GCL_RS_IPC_FREE_ACTION;
+C_ASSERT(sizeof(GCL_RS_IPC_FREE_ACTION) == 24);
+
+extern UINT32 gcl_rs_ipc_export(
+    GCL6_IPC_ENTRY *table, UINT32 max_slots, ULONGLONG *io_next_token,
+    UINT32 existing_slot_1based, ULONGLONG va, ULONGLONG len, ULONGLONG vram_pa,
+    UINT32 vram_pages, GCL_RS_IPC_SLOT_INFO *out_info);
+extern UINT32 gcl_rs_ipc_import(
+    GCL6_IPC_ENTRY *table, UINT32 max_slots, ULONGLONG token,
+    GCL_RS_IPC_SLOT_INFO *out_info);
+extern UINT32 gcl_rs_ipc_close(
+    GCL6_IPC_ENTRY *table, UINT32 max_slots, UINT32 slot_1based,
+    GCL_RS_IPC_FREE_ACTION *out_action);
+extern UINT32 gcl_rs_ipc_owner_free(
+    GCL6_IPC_ENTRY *table, UINT32 max_slots, UINT32 slot_1based,
+    GCL_RS_IPC_FREE_ACTION *out_action);
 
 #define GCL6_MAX_VMM_PHYS 4096
 typedef struct _GCL6_VMM_PHYS {
@@ -495,29 +541,19 @@ VOID Gcl6EvtFileCleanup(_In_ WDFFILEOBJECT FileObject)
             ULONGLONG fVa = b->Va, fPa = b->VramPa;
             ULONG fPg = b->VramPages;
             if (b->IpcSlot >= 1U && b->IpcSlot <= GCL6_MAX_IPC) {
-                GCL6_IPC_ENTRY *ie = &ext->IpcTable[b->IpcSlot - 1U];
+                GCL_RS_IPC_FREE_ACTION act;
                 WdfSpinLockAcquire(ext->HwLock);
-                if (ie->Used) {
-                    if (b->IsIpcImport) {
-                        if (ie->RefCount > 0U) ie->RefCount--;
-                        if (ie->OwnerFreed && ie->RefCount == 0U) {
-                            fVa = ie->Va; fPa = ie->VramPa; fPg = ie->VramPages;
-                            RtlZeroMemory(ie, sizeof(*ie));
-                            doFree = TRUE;
-                        } else {
-                            doFree = FALSE;
-                        }
+                if (b->IsIpcImport) {
+                    (void)gcl_rs_ipc_close(ext->IpcTable, GCL6_MAX_IPC, b->IpcSlot, &act);
+                    if (act.should_free_vram) {
+                        fVa = act.va; fPa = act.vram_pa; fPg = act.vram_pages;
+                        doFree = TRUE;
                     } else {
-                        if (ie->RefCount > 0U) {
-                            ie->OwnerFreed = TRUE;
-                            doFree = FALSE;
-                        } else {
-                            RtlZeroMemory(ie, sizeof(*ie));
-                            doFree = TRUE;
-                        }
+                        doFree = FALSE;
                     }
-                } else if (b->IsIpcImport) {
-                    doFree = FALSE;
+                } else {
+                    (void)gcl_rs_ipc_owner_free(ext->IpcTable, GCL6_MAX_IPC, b->IpcSlot, &act);
+                    doFree = act.should_free_vram ? TRUE : FALSE;
                 }
                 WdfSpinLockRelease(ext->HwLock);
             }
@@ -1194,26 +1230,19 @@ VOID Gcl6EvtIoDeviceControl(
                                 ULONG islot = ext->Bufs[hdr[2] - 1].IpcSlot;
                                 BOOLEAN isImp = ext->Bufs[hdr[2] - 1].IsIpcImport;
                                 if (islot >= 1U && islot <= GCL6_MAX_IPC) {
-                                    GCL6_IPC_ENTRY *ie = &ext->IpcTable[islot - 1U];
-                                    if (ie->Used) {
-                                        if (isImp) {
-                                            if (ie->RefCount > 0U) ie->RefCount--;
-                                            if (ie->OwnerFreed && ie->RefCount == 0U) {
-                                                oldVa = ie->Va; oldVramPa = ie->VramPa; oldVramPages = ie->VramPages;
-                                                RtlZeroMemory(ie, sizeof(*ie));
-                                            } else {
-                                                wasMapped = FALSE;
-                                            }
+                                    GCL_RS_IPC_FREE_ACTION act;
+                                    if (isImp) {
+                                        (void)gcl_rs_ipc_close(ext->IpcTable, GCL6_MAX_IPC, islot, &act);
+                                        if (act.should_free_vram) {
+                                            oldVa = act.va; oldVramPa = act.vram_pa; oldVramPages = act.vram_pages;
                                         } else {
-                                            if (ie->RefCount > 0U) {
-                                                ie->OwnerFreed = TRUE;
-                                                wasMapped = FALSE;
-                                            } else {
-                                                RtlZeroMemory(ie, sizeof(*ie));
-                                            }
+                                            wasMapped = FALSE;
                                         }
-                                    } else if (isImp) {
-                                        wasMapped = FALSE;
+                                    } else {
+                                        (void)gcl_rs_ipc_owner_free(ext->IpcTable, GCL6_MAX_IPC, islot, &act);
+                                        if (!act.should_free_vram) {
+                                            wasMapped = FALSE;
+                                        }
                                     }
                                 }
                                 ext->Bufs[hdr[2] - 1].IpcSlot = 0U;
@@ -1981,32 +2010,18 @@ VOID Gcl6EvtIoDeviceControl(
                         {
                             GCL6_BUF *b = &ext->Bufs[hdr[2] - 1];
                             if (b->Used && b->IsGpuVram && b->Va && b->VramPages) {
-                                ULONG slot = b->IpcSlot;
-                                if (slot >= 1U && slot <= GCL6_MAX_IPC && ext->IpcTable[slot - 1U].Used) {
-                                    GCL6_IPC_ENTRY *ie = &ext->IpcTable[slot - 1U];
-                                    rep[2] = ie->Token; rep[3] = ie->Va; rep[4] = ie->Len; rep[5] = ie->VramPa;
+                                GCL_RS_IPC_SLOT_INFO ipcInfo;
+                                UINT32 rc = gcl_rs_ipc_export(
+                                    ext->IpcTable, GCL6_MAX_IPC, &ext->NextIpcToken,
+                                    b->IpcSlot, b->Va, b->Len, b->VramPa, b->VramPages, &ipcInfo);
+                                if (rc == GCL_RS_IPC_OK) {
+                                    b->IpcSlot = ipcInfo.slot_1based;
+                                    rep[2] = ipcInfo.token; rep[3] = ipcInfo.va; rep[4] = ipcInfo.len; rep[5] = ipcInfo.vram_pa;
                                     status = STATUS_SUCCESS;
-                                } else {
-                                    ULONG s;
+                                } else if (rc == GCL_RS_IPC_ERR_FULL) {
                                     status = STATUS_INSUFFICIENT_RESOURCES;
-                                    for (s = 0U; s < GCL6_MAX_IPC; s++) {
-                                        if (!ext->IpcTable[s].Used) {
-                                            GCL6_IPC_ENTRY *ie = &ext->IpcTable[s];
-                                            ext->NextIpcToken++;
-                                            ie->Used = TRUE;
-                                            ie->OwnerFreed = FALSE;
-                                            ie->Token = (0x47434C49ULL << 32) | (ext->NextIpcToken & 0xffffffffULL);
-                                            ie->Va = b->Va;
-                                            ie->Len = b->Len;
-                                            ie->VramPa = b->VramPa;
-                                            ie->VramPages = b->VramPages;
-                                            ie->RefCount = 0U;
-                                            b->IpcSlot = s + 1U;
-                                            rep[2] = ie->Token; rep[3] = ie->Va; rep[4] = ie->Len; rep[5] = ie->VramPa;
-                                            status = STATUS_SUCCESS;
-                                            break;
-                                        }
-                                    }
+                                } else {
+                                    status = STATUS_INVALID_PARAMETER;
                                 }
                             } else {
                                 status = STATUS_INVALID_PARAMETER;
@@ -2016,38 +2031,42 @@ VOID Gcl6EvtIoDeviceControl(
                     } else if (hdr[1] == GCL6_OP_IPC_IMPORT && hdr[2] != 0ULL) {
                         WdfSpinLockAcquire(ext->HwLock);
                         {
-                            ULONG s, bidx;
-                            status = STATUS_NOT_FOUND;
-                            for (s = 0U; s < GCL6_MAX_IPC; s++) {
-                                GCL6_IPC_ENTRY *ie = &ext->IpcTable[s];
-                                if (ie->Used && ie->Token == hdr[2]) {
-                                    status = STATUS_INSUFFICIENT_RESOURCES;
-                                    for (bidx = 0U; bidx < GCL6_MAX_BUFS; bidx++) {
-                                        if (!ext->Bufs[bidx].Used) {
-                                            GCL6_BUF *nb = &ext->Bufs[bidx];
-                                            RtlZeroMemory(nb, sizeof(*nb));
-                                            nb->Used = TRUE;
-                                            nb->IsVram = TRUE;
-                                            nb->IsGpuVram = TRUE;
-                                            nb->MappedInGpu = TRUE;
-                                            nb->IsIpcImport = TRUE;
-                                            nb->IpcSlot = s + 1U;
-                                            nb->Owner = WdfRequestGetFileObject(Request);
-                                            nb->Va = ie->Va;
-                                            nb->Len = ie->Len;
-                                            nb->VramPa = ie->VramPa;
-                                            nb->VramPages = ie->VramPages;
-                                            ie->RefCount++;
-                                            rep[2] = (ULONGLONG)(bidx + 1U);
-                                            rep[3] = ie->Va;
-                                            rep[4] = ie->Len;
-                                            rep[5] = ie->VramPa;
-                                            status = STATUS_SUCCESS;
-                                            break;
-                                        }
+                            GCL_RS_IPC_SLOT_INFO ipcInfo;
+                            UINT32 rc = gcl_rs_ipc_import(ext->IpcTable, GCL6_MAX_IPC, hdr[2], &ipcInfo);
+                            if (rc == GCL_RS_IPC_OK) {
+                                ULONG bidx;
+                                status = STATUS_INSUFFICIENT_RESOURCES;
+                                for (bidx = 0U; bidx < GCL6_MAX_BUFS; bidx++) {
+                                    if (!ext->Bufs[bidx].Used) {
+                                        GCL6_BUF *nb = &ext->Bufs[bidx];
+                                        RtlZeroMemory(nb, sizeof(*nb));
+                                        nb->Used = TRUE;
+                                        nb->IsVram = TRUE;
+                                        nb->IsGpuVram = TRUE;
+                                        nb->MappedInGpu = TRUE;
+                                        nb->IsIpcImport = TRUE;
+                                        nb->IpcSlot = ipcInfo.slot_1based;
+                                        nb->Owner = WdfRequestGetFileObject(Request);
+                                        nb->Va = ipcInfo.va;
+                                        nb->Len = ipcInfo.len;
+                                        nb->VramPa = ipcInfo.vram_pa;
+                                        nb->VramPages = ipcInfo.vram_pages;
+                                        rep[2] = (ULONGLONG)(bidx + 1U);
+                                        rep[3] = ipcInfo.va;
+                                        rep[4] = ipcInfo.len;
+                                        rep[5] = ipcInfo.vram_pa;
+                                        status = STATUS_SUCCESS;
+                                        break;
                                     }
-                                    break;
                                 }
+                                if (!NT_SUCCESS(status)) {
+                                    GCL_RS_IPC_FREE_ACTION dummy;
+                                    (void)gcl_rs_ipc_close(ext->IpcTable, GCL6_MAX_IPC, ipcInfo.slot_1based, &dummy);
+                                }
+                            } else if (rc == GCL_RS_IPC_ERR_FULL) {
+                                status = STATUS_INSUFFICIENT_RESOURCES;
+                            } else {
+                                status = STATUS_NOT_FOUND;
                             }
                         }
                         WdfSpinLockRelease(ext->HwLock);
@@ -2061,14 +2080,11 @@ VOID Gcl6EvtIoDeviceControl(
                             if (b->Used && b->IsIpcImport) {
                                 ULONG islot = b->IpcSlot;
                                 if (islot >= 1U && islot <= GCL6_MAX_IPC) {
-                                    GCL6_IPC_ENTRY *ie = &ext->IpcTable[islot - 1U];
-                                    if (ie->Used) {
-                                        if (ie->RefCount > 0U) ie->RefCount--;
-                                        if (ie->OwnerFreed && ie->RefCount == 0U) {
-                                            fVa = ie->Va; fPa = ie->VramPa; fPg = ie->VramPages;
-                                            RtlZeroMemory(ie, sizeof(*ie));
-                                            doFree = TRUE;
-                                        }
+                                    GCL_RS_IPC_FREE_ACTION act;
+                                    (void)gcl_rs_ipc_close(ext->IpcTable, GCL6_MAX_IPC, islot, &act);
+                                    if (act.should_free_vram) {
+                                        fVa = act.va; fPa = act.vram_pa; fPg = act.vram_pages;
+                                        doFree = TRUE;
                                     }
                                 }
                                 RtlZeroMemory(b, sizeof(*b));

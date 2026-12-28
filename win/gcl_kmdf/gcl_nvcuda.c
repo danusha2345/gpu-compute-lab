@@ -4013,6 +4013,7 @@ static CUresult cuMemcpyHtoD_v2_impl(CUdeviceptr dstDevice, const void *srcHost,
     if (ByteCount >= 1048576) MLOG("[ms] H2D done %zu MiB dt=%llu\n", ByteCount >> 20, (unsigned long long)(GetTickCount64() - t_h2d0));
     return CUDA_SUCCESS;
 }
+static CUresult gcl_queue_d2d_batch_st(int dev, uint64_t sVa, uint64_t dVa, size_t ByteCount, CUstream st);
 static CUresult cuMemcpyDtoH_v2_impl(void *dstHost, CUdeviceptr srcDevice, size_t ByteCount);
 DLLEXPORT CUresult cuMemcpyDtoH_v2(void *dstHost, CUdeviceptr srcDevice, size_t ByteCount) {
     if (!qpc_prof_on()) return cuMemcpyDtoH_v2_impl(dstHost, srcDevice, ByteCount);

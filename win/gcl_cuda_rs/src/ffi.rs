@@ -1137,6 +1137,54 @@ pub unsafe extern "C" fn gcl_cuda_rs_graph_edit_edges(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_graph_validate_node_ref(
+    graph: *const core::ffi::c_void,
+    refs_base: *const crate::graph_dag::GclRsGraphNodeRef,
+    node_count: u32,
+    handle: *const core::ffi::c_void,
+) -> i32 {
+    if graph.is_null() || refs_base.is_null() || handle.is_null() || !refs_base.is_aligned() {
+        return -1;
+    }
+    let Some(slot) = crate::graph_dag::check_node_ref_slot(
+        graph as usize,
+        refs_base as usize,
+        node_count,
+        handle as usize,
+    ) else {
+        return -1;
+    };
+    let r = unsafe { *(handle as *const crate::graph_dag::GclRsGraphNodeRef) };
+    if crate::graph_dag::validate_node_ref_fields(graph as usize, slot, &r) {
+        slot as i32
+    } else {
+        -1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_graph_edge_add_sorted(
+    edges: *mut u32,
+    edges_cap: usize,
+    io_edge_count: *mut u32,
+    delta: *mut u32,
+    delta_len: usize,
+) -> i32 {
+    unsafe { gcl_cuda_rs_graph_edit_edges(edges, edges_cap, io_edge_count, delta, delta_len, 0) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_graph_edge_remove_sorted(
+    edges: *mut u32,
+    edges_cap: usize,
+    io_edge_count: *mut u32,
+    delta: *mut u32,
+    delta_len: usize,
+) -> i32 {
+    unsafe { gcl_cuda_rs_graph_edit_edges(edges, edges_cap, io_edge_count, delta, delta_len, 1) }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn gcl_cuda_rs_check_wait_cond32(cur: u32, val: u32, flags: u32) -> i32 {
     if crate::mem_ops::check_wait_cond32(cur, val, flags) { 1 } else { 0 }
 }

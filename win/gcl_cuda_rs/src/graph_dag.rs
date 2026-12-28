@@ -280,6 +280,87 @@ pub fn edit_sorted_edges(
     true
 }
 
+pub const GCL_GNODE_MAGIC: u32 = 0x474E_4F44;
+
+/// Mirrors `gcl_gnode_ref` in `gcl_nvcuda.c`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GclRsGraphNodeRef {
+    pub magic: u32,
+    pub idx: u32,
+    pub graph: usize,
+}
+
+/// Validates that `handle` lies inside `refs_base[0..node_count]` at an exact
+/// `GclRsGraphNodeRef` stride boundary, returning the node slot index without
+/// dereferencing `handle`.
+#[inline]
+pub const fn check_node_ref_slot(
+    graph: usize,
+    refs_base: usize,
+    node_count: u32,
+    handle: usize,
+) -> Option<u32> {
+    if graph == 0 || refs_base == 0 || handle < refs_base {
+        return None;
+    }
+    let stride = core::mem::size_of::<GclRsGraphNodeRef>();
+    let delta = handle - refs_base;
+    if delta % stride != 0 {
+        return None;
+    }
+    let slot = delta / stride;
+    if slot >= node_count as usize {
+        return None;
+    }
+    Some(slot as u32)
+}
+
+/// Validates the fields of a `GclRsGraphNodeRef` against the expected owning
+/// graph pointer and slot index.
+#[inline]
+pub const fn validate_node_ref_fields(
+    expected_graph: usize,
+    expected_idx: u32,
+    r: &GclRsGraphNodeRef,
+) -> bool {
+    r.magic == GCL_GNODE_MAGIC && r.graph == expected_graph && r.idx == expected_idx
+}
+
+/// Validates a graph node handle against `refs[0..node_count]` and returns its
+/// slot index if valid.
+#[inline]
+pub fn validate_node_ref(
+    graph: usize,
+    refs: &[GclRsGraphNodeRef],
+    node_count: u32,
+    handle: usize,
+) -> Option<u32> {
+    let count = if (node_count as usize) <= refs.len() {
+        node_count
+    } else {
+        refs.len() as u32
+    };
+    let slot = check_node_ref_slot(graph, refs.as_ptr() as usize, count, handle)?;
+    if validate_node_ref_fields(graph, slot, &refs[slot as usize]) {
+        Some(slot)
+    } else {
+        None
+    }
+}
+
+/// Atomically validates, deduplicates, and inserts `delta` into sorted `edges[..*edge_count]`.
+#[inline]
+pub fn add_sorted_edges(edges: &mut [u32], edge_count: &mut u32, delta: &mut [u32]) -> bool {
+    edit_sorted_edges(edges, edge_count, delta, false)
+}
+
+/// Atomically validates and removes `delta` from sorted `edges[..*edge_count]`.
+#[inline]
+pub fn remove_sorted_edges(edges: &mut [u32], edge_count: &mut u32, delta: &mut [u32]) -> bool {
+    edit_sorted_edges(edges, edge_count, delta, true)
+}
+
 /// Pure `no_std` port of the multi-stream wave DAG scheduler in `gcl_nvcuda.c:7278-7398`.
 ///
 /// Writes packed `GCL6_DAG_*` descriptors into `out_descs[..run]`. Returns `None` if slice
@@ -788,6 +869,93 @@ mod tests {
         // Removing missing edge rejected
         let mut rem_miss = [(1u32 << 16) | 0];
         assert!(!edit_sorted_edges(&mut edges, &mut cnt, &mut rem_miss, true));
+        assert_eq!(cnt, 1);
+    }
+
+    #[test]
+    fn validate_node_ref_valid_invalid_and_stale() {
+        let graph_addr: usize = 0x1000_2000;
+        let other_graph: usize = 0x1000_3000;
+        let mut refs = [GclRsGraphNodeRef::default(); 4];
+        for i in 0..3u32 {
+            refs[i as usize] = GclRsGraphNodeRef {
+                magic: GCL_GNODE_MAGIC,
+                idx: i,
+                graph: graph_addr,
+            };
+        }
+        // Valid refs in [0..3)
+        for i in 0..3usize {
+            let h = (&refs[i] as *const GclRsGraphNodeRef) as usize;
+            assert_eq!(validate_node_ref(graph_addr, &refs, 3, h), Some(i as u32));
+        }
+        // Null graph or null handle
+        let h0 = (&refs[0] as *const GclRsGraphNodeRef) as usize;
+        assert_eq!(validate_node_ref(0, &refs, 3, h0), None);
+        assert_eq!(validate_node_ref(graph_addr, &refs, 3, 0), None);
+        // Handle before refs_base or misaligned
+        assert_eq!(validate_node_ref(graph_addr, &refs, 3, h0.saturating_sub(16)), None);
+        assert_eq!(validate_node_ref(graph_addr, &refs, 3, h0 + 4), None);
+        // Out-of-bounds slot (slot 3 >= node_count 3) even if valid magic
+        refs[3] = GclRsGraphNodeRef {
+            magic: GCL_GNODE_MAGIC,
+            idx: 3,
+            graph: graph_addr,
+        };
+        let h3 = (&refs[3] as *const GclRsGraphNodeRef) as usize;
+        assert_eq!(validate_node_ref(graph_addr, &refs, 3, h3), None);
+        // Stale magic
+        let mut bad_magic = refs;
+        bad_magic[1].magic = 0xDEAD_BEEF;
+        let h1_bm = (&bad_magic[1] as *const GclRsGraphNodeRef) as usize;
+        assert_eq!(validate_node_ref(graph_addr, &bad_magic, 3, h1_bm), None);
+        // Stale graph pointer (belongs to another graph)
+        let mut wrong_graph = refs;
+        wrong_graph[1].graph = other_graph;
+        let h1_wg = (&wrong_graph[1] as *const GclRsGraphNodeRef) as usize;
+        assert_eq!(validate_node_ref(graph_addr, &wrong_graph, 3, h1_wg), None);
+        // Mismatched idx field
+        let mut wrong_idx = refs;
+        wrong_idx[2].idx = 1;
+        let h2_wi = (&wrong_idx[2] as *const GclRsGraphNodeRef) as usize;
+        assert_eq!(validate_node_ref(graph_addr, &wrong_idx, 3, h2_wi), None);
+    }
+
+    #[test]
+    fn add_and_remove_sorted_edges_helpers() {
+        let mut edges = [0u32; 4];
+        let mut cnt = 0u32;
+        // Empty delta is a no-op
+        let mut empty: [u32; 0] = [];
+        assert!(add_sorted_edges(&mut edges, &mut cnt, &mut empty));
+        assert!(remove_sorted_edges(&mut edges, &mut cnt, &mut empty));
+        assert_eq!(cnt, 0);
+
+        // Insert unsorted batch
+        let mut batch = [(3u32 << 16) | 1, (1u32 << 16) | 0, (2u32 << 16) | 0];
+        assert!(add_sorted_edges(&mut edges, &mut cnt, &mut batch));
+        assert_eq!(cnt, 3);
+        assert_eq!(&edges[..3], &[(1 << 16) | 0, (2 << 16) | 0, (3 << 16) | 1]);
+
+        // Capacity overflow rejected without mutation
+        let mut overflow = [(4u32 << 16) | 0, (4u32 << 16) | 1];
+        assert!(!add_sorted_edges(&mut edges, &mut cnt, &mut overflow));
+        assert_eq!(cnt, 3);
+
+        // Duplicate rejected without mutation
+        let mut dup = [(2u32 << 16) | 0];
+        assert!(!add_sorted_edges(&mut edges, &mut cnt, &mut dup));
+        assert_eq!(cnt, 3);
+
+        // Remove middle + tail
+        let mut rem = [(3u32 << 16) | 1, (2u32 << 16) | 0];
+        assert!(remove_sorted_edges(&mut edges, &mut cnt, &mut rem));
+        assert_eq!(cnt, 1);
+        assert_eq!(edges[0], (1 << 16) | 0);
+
+        // Removing already-removed edge fails
+        let mut rem2 = [(2u32 << 16) | 0];
+        assert!(!remove_sorted_edges(&mut edges, &mut cnt, &mut rem2));
         assert_eq!(cnt, 1);
     }
 

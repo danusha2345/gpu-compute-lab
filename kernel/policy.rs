@@ -64,6 +64,8 @@ mod ce_pushbuf;
 #[cfg(any(test, gcl_hardware))]
 mod mmu_pte;
 #[cfg(any(test, gcl_hardware))]
+mod mmu_walk;
+#[cfg(any(test, gcl_hardware))]
 mod span_alloc;
 #[cfg(any(test, gcl_hardware))]
 mod bar1_window;

@@ -777,6 +777,9 @@ static int gcl_ext_cb_alloc_slot(int dev, uint8_t **out_cpu, uint64_t *out_va);
 static CUresult gcl_pin_uva_on_dev(int dev, void *p, size_t bytesize, unsigned int flags);
 static uint64_t find_uva_va(const void *p, size_t len, int dev);
 extern int32_t gcl_cuda_rs_graph_edit_edges(uint32_t *edges, size_t edges_cap, uint32_t *io_edge_count, uint32_t *delta, size_t delta_len, int32_t remove_edges);
+extern int32_t gcl_cuda_rs_graph_validate_node_ref(const void *graph, const void *refs_base, uint32_t node_count, const void *handle);
+extern int32_t gcl_cuda_rs_graph_edge_add_sorted(uint32_t *edges, size_t edges_cap, uint32_t *io_edge_count, uint32_t *delta, size_t delta_len);
+extern int32_t gcl_cuda_rs_graph_edge_remove_sorted(uint32_t *edges, size_t edges_cap, uint32_t *io_edge_count, uint32_t *delta, size_t delta_len);
 extern void gcl_cuda_rs_tex_map_format(uint32_t fmt, uint32_t ch, int32_t norm_float, uint32_t *out_comp, uint32_t *out_dt, uint32_t *out_ebytes);
 extern int32_t gcl_cuda_rs_tex_encode_tsc(uint32_t addr_u, uint32_t addr_v, uint32_t addr_p, uint32_t filter_mode, int32_t norm_coords, uint32_t *out_tsc8);
 extern int32_t gcl_cuda_rs_tex_encode_tic_linear(uint64_t dev_ptr, uint32_t fmt, uint32_t ch, uint64_t size_bytes, int32_t norm_float, uint32_t *out_tic8);
@@ -2312,53 +2315,71 @@ static CUresult sync_dev_hw_impl(int dev, int *out_via_um) {
         volatile uint32_t *ce2_sem = (volatile uint32_t *)(uintptr_t)(dc->um.sem_va + 0x380);
         uint32_t target = dc->pending_tag;
         uint32_t ce2_t = um_state[17];
+        uint64_t snap_epoch = dc->um_epoch;
         if (target != 0U || ce2_t != 0U) {
-            static LONGLONG g_spin_250us_ticks = 0;
-            uint32_t spins = 0U;
-            LONGLONG q_start = 0;
-            int past_spin_budget = 0;
-            ULONGLONG t_sy0 = 0ULL;
-            while ((target != 0U && (int32_t)(*sem - target) < 0) ||
-                   (ce2_t != 0U && (int32_t)(*ce2_sem - ce2_t) < 0)) {
-                _mm_pause();
-                if ((++spins & 1023U) == 0U) {
-                    if (!past_spin_budget) {
-                        LONGLONG budget = g_spin_250us_ticks;
-                        if (!budget) {
-                            LARGE_INTEGER qf;
-                            QueryPerformanceFrequency(&qf);
-                            budget = (qf.QuadPart >= 4000LL) ? (qf.QuadPart / 4000LL) : 1LL;
-                            g_spin_250us_ticks = budget;
+            int done = ((target == 0U || (int32_t)(*sem - target) >= 0) &&
+                        (ce2_t == 0U || (int32_t)(*ce2_sem - ce2_t) >= 0));
+            if (!done) {
+                /* Release dev_cs during pure read-only semaphore poll so concurrent
+                 * streams/threads on this device are never blocked while waiting for GPU. */
+                if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
+                static LONGLONG g_spin_250us_ticks = 0;
+                uint32_t spins = 0U;
+                LONGLONG q_start = 0;
+                int past_spin_budget = 0;
+                ULONGLONG t_sy0 = 0ULL;
+                while ((target != 0U && (int32_t)(*sem - target) < 0) ||
+                       (ce2_t != 0U && (int32_t)(*ce2_sem - ce2_t) < 0)) {
+                    _mm_pause();
+                    if ((++spins & 1023U) == 0U) {
+                        if (!past_spin_budget) {
+                            LONGLONG budget = g_spin_250us_ticks;
+                            if (!budget) {
+                                LARGE_INTEGER qf;
+                                QueryPerformanceFrequency(&qf);
+                                budget = (qf.QuadPart >= 4000LL) ? (qf.QuadPart / 4000LL) : 1LL;
+                                g_spin_250us_ticks = budget;
+                            }
+                            LARGE_INTEGER qn;
+                            QueryPerformanceCounter(&qn);
+                            if (!q_start) {
+                                q_start = qn.QuadPart;
+                            } else if (qn.QuadPart - q_start >= budget || spins >= 65536U) {
+                                past_spin_budget = 1;
+                            }
                         }
-                        LARGE_INTEGER qn;
-                        QueryPerformanceCounter(&qn);
-                        if (!q_start) {
-                            q_start = qn.QuadPart;
-                        } else if (qn.QuadPart - q_start >= budget || spins >= 65536U) {
-                            past_spin_budget = 1;
+                        if (past_spin_budget && (spins & 4095U) == 0U) {
+                            ULONGLONG now = GetTickCount64();
+                            if (!t_sy0) t_sy0 = now;
+                            else if (now - t_sy0 >= 3000ULL) break;
+                            Sleep(0);
                         }
-                    }
-                    if (past_spin_budget && (spins & 4095U) == 0U) {
-                        ULONGLONG now = GetTickCount64();
-                        if (!t_sy0) t_sy0 = now;
-                        else if (now - t_sy0 >= 3000ULL) break;
-                        Sleep(0);
                     }
                 }
+                done = ((target == 0U || (int32_t)(*sem - target) >= 0) &&
+                        (ce2_t == 0U || (int32_t)(*ce2_sem - ce2_t) >= 0));
+                if (use_dev_cs) EnterCriticalSection(&dc->dev_cs); else if (g_cs_init) EnterCriticalSection(&g_um_cs);
             }
-            if ((target == 0U || (int32_t)(*sem - target) >= 0) &&
-                (ce2_t == 0U || (int32_t)(*ce2_sem - ce2_t) >= 0)) {
-                dc->hw_pending = 0;
-                dc->pending_tag = 0;
-                dc->d2h_first = dc->d2h_end = 0;
-                dc->h2d_ring_gr_tag[0] = dc->h2d_ring_gr_tag[1] = 0U;
-                dc->gr_multi_stream = 0;
-                dc->gr_all_nonblocking = 1;
-                dc->last_gr_stream = 0ULL;
+            if (done) {
+                if (dc->um_epoch == snap_epoch && dc->pending_tag == target &&
+                    (!dc->um_ready || um_state[17] == ce2_t)) {
+                    dc->hw_pending = 0;
+                    dc->pending_tag = 0;
+                    dc->d2h_first = dc->d2h_end = 0;
+                    dc->h2d_ring_gr_tag[0] = dc->h2d_ring_gr_tag[1] = 0U;
+                    dc->gr_multi_stream = 0;
+                    dc->gr_all_nonblocking = 1;
+                    dc->last_gr_stream = 0ULL;
+                }
                 if (out_via_um) *out_via_um = 1;
                 g_sync_why = "?";
                 if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
                 return CUDA_SUCCESS;
+            }
+            if (dc->um_epoch != snap_epoch) {
+                g_sync_why = "?";
+                if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
+                return dc->sticky_err ? (CUresult)dc->sticky_err : CUDA_SUCCESS;
             }
         }
     }
@@ -9085,11 +9106,7 @@ static gcl_graph *gcl_graph_storage(const gcl_graph *src, int executable) {
  * destination, then source. Indices survive cloning and instantiation. */
 static int gcl_edge_ref(gcl_graph *g, CUgraphNode h) {
     if (!g || !g->meta || !h) return -1;
-    uintptr_t delta = (uintptr_t)h - (uintptr_t)g->meta->refs;
-    if (delta % sizeof(gcl_gnode_ref) || delta / sizeof(gcl_gnode_ref) >= g->count) return -1;
-    gcl_gnode_ref *ref = (gcl_gnode_ref *)h;
-    if (ref->magic != GCL_GNODE_MAGIC || ref->graph != g || ref->idx != delta / sizeof(*ref)) return -1;
-    return (int)ref->idx;
+    return (int)gcl_cuda_rs_graph_validate_node_ref(g, g->meta->refs, g->count, h);
 }
 static CUresult gcl_edge_data(const void *p, size_t n) {
     /* CUgraphEdgeData is eight bytes; only full dependencies are supported. */
@@ -9097,10 +9114,6 @@ static CUresult gcl_edge_data(const void *p, size_t n) {
     if (p) for (size_t i = 0; i < n * 8; ++i)
         if (((const uint8_t *)p)[i]) return CUDA_ERROR_NOT_SUPPORTED;
     return CUDA_SUCCESS;
-}
-static int gcl_edge_cmp(const void *a, const void *b) {
-    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
-    return (x > y) - (x < y);
 }
 static CUresult gcl_check_parents(gcl_graph *g, const CUgraphNode *deps, size_t n) {
     if (!g || !g->meta || n > g->count || (n && !deps)) return CUDA_ERROR_INVALID_VALUE;
@@ -9119,16 +9132,20 @@ static CUresult gcl_check_parents(gcl_graph *g, const CUgraphNode *deps, size_t 
 }
 static void gcl_record_parents(gcl_graph *g, uint32_t idx, const CUgraphNode *deps, size_t n) {
     if (!n) return;
-    uint32_t *p = g->edges + g->edge_count;
-    for (size_t i = 0; i < n; ++i) p[i] = (idx << 16) | ((gcl_gnode_ref *)deps[i])->idx;
-    if (n > 1) qsort(p, n, sizeof(*p), gcl_edge_cmp);
-    g->edge_count += (uint32_t)n;
+    uint32_t stack_buf[64];
+    uint32_t *delta = (n <= 64U) ? stack_buf : (uint32_t *)malloc(n * sizeof(*delta));
+    if (!delta) return;
+    for (size_t i = 0; i < n; ++i) delta[i] = (idx << 16) | ((gcl_gnode_ref *)deps[i])->idx;
+    (void)gcl_cuda_rs_graph_edge_add_sorted(g->edges, GCL_EDGE_LIMIT, &g->edge_count, delta, n);
+    if (delta != stack_buf) free(delta);
     g->explicit_order = 1;
 }
 static void gcl_capture_parents(gcl_graph *g, uint32_t dst, int32_t a, int32_t b) {
-    if (a > b) { int32_t t = a; a = b; b = t; }
-    if (a >= 0 && a != b && (uint32_t)a < dst) g->edges[g->edge_count++] = (dst << 16) | (uint32_t)a;
-    if (b >= 0 && (uint32_t)b < dst) g->edges[g->edge_count++] = (dst << 16) | (uint32_t)b;
+    uint32_t delta[2];
+    size_t n = 0;
+    if (a >= 0 && a != b && (uint32_t)a < dst) delta[n++] = (dst << 16) | (uint32_t)a;
+    if (b >= 0 && (uint32_t)b < dst) delta[n++] = (dst << 16) | (uint32_t)b;
+    if (n) (void)gcl_cuda_rs_graph_edge_add_sorted(g->edges, GCL_EDGE_LIMIT, &g->edge_count, delta, n);
 }
 
 
@@ -10033,7 +10050,8 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                             }
                             if (peer_dst_va) {
                                 ar = gcl_queue_d2d_batch_st(sdev, a->src, peer_dst_va, a->len, hStream);
-                                if (ar == CUDA_SUCCESS) ar = flush_dev_batch(sdev);
+                                if (ar == CUDA_SUCCESS && (g_devs[sdev].nbatch || g_devs[sdev].w32_cnt || g_devs[sdev].d2d_q_cnt))
+                                    ar = flush_dev_batch(sdev);
                                 if (ar == CUDA_SUCCESS) {
                                     g_devs[ddev].um_dirty = 1;
                                     if (g_devs[ddev].um_ready && g_devs[ddev].um.sem_va) {
@@ -10061,10 +10079,11 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                                     g_peer_sem_va[sdev] && g_peer_sem_va[ddev]) {
                                     int ok = 1;
                                     uint32_t seq1 = 0U, seq2 = 0U;
-                                    {
+                                    if (g_devs[ddev].nbatch || g_devs[ddev].w32_cnt || g_devs[ddev].d2d_q_cnt || g_devs[ddev].hw_pending) {
                                         CRITICAL_SECTION *dcs = g_devs[ddev].dev_cs_init ? &g_devs[ddev].dev_cs : (g_cs_init ? &g_um_cs : NULL);
                                         if (dcs) EnterCriticalSection(dcs);
-                                        if (flush_dev_batch(ddev) != CUDA_SUCCESS) ok = 0;
+                                        if ((g_devs[ddev].nbatch || g_devs[ddev].w32_cnt || g_devs[ddev].d2d_q_cnt) &&
+                                            flush_dev_batch(ddev) != CUDA_SUCCESS) ok = 0;
                                         if (ok && g_devs[ddev].hw_pending) {
                                             seq1 = ++g_devs[ddev].peer_ev_seq;
                                             if (seq1 == 0U) {
@@ -10091,7 +10110,8 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                                         }
                                         if (ok) {
                                             if (scs) EnterCriticalSection(scs);
-                                            if (flush_dev_batch(sdev) != CUDA_SUCCESS) ok = 0;
+                                            if ((g_devs[sdev].nbatch || g_devs[sdev].w32_cnt || g_devs[sdev].d2d_q_cnt) &&
+                                                flush_dev_batch(sdev) != CUDA_SUCCESS) ok = 0;
                                             if (ok && seq1 != 0U) {
                                                 uint64_t pva_s_wait = g_peer_sem_va[sdev] + (uint64_t)ddev * 64ULL;
                                                 if (!gcl_um_emit_peer_sem_locked(sdev, pva_s_wait, seq1, 0x00001003U, 0)) ok = 0;
@@ -10156,7 +10176,8 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                                 }
                                 if (peer_src_va) {
                                     ar = gcl_queue_d2d_batch_st(ddev, peer_src_va, a->dst, a->len, hStream);
-                                    if (ar == CUDA_SUCCESS) ar = flush_dev_batch(ddev);
+                                    if (ar == CUDA_SUCCESS && (g_devs[ddev].nbatch || g_devs[ddev].w32_cnt || g_devs[ddev].d2d_q_cnt))
+                                        ar = flush_dev_batch(ddev);
                                     if (ar == CUDA_SUCCESS) {
                                         g_devs[ddev].um_dirty = 1;
                                         if (g_devs[ddev].um_ready && g_devs[ddev].um.sem_va) {
@@ -10766,6 +10787,7 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                     }
                 }
             }
+            if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
             const gcl_graph_aux *tail = &g->aux[g->count-1];
             if (tail->orig_kind == 2 && next_off == g->count) {
                 LONG64 qp_tt0 = qpc_prof_on() ? qp_now() : 0;
@@ -10780,12 +10802,8 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                     InterlockedIncrement64(&g_qp_gl_tail_cnt);
                     InterlockedAdd64(&g_qp_gl_tail_ticks, qp_now() - qp_tt0);
                 }
-                if (read_rc != CUDA_SUCCESS) {
-                    if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
-                    return read_rc;
-                }
+                if (read_rc != CUDA_SUCCESS) return read_rc;
             }
-            if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
             gp_seg++;
             off = next_off;
             continue;
@@ -13089,7 +13107,10 @@ static CUresult gcl_edit_edges(gcl_graph *g, const CUgraphNode *from, const CUgr
         if (a > b) { free(delta); return CUDA_ERROR_NOT_SUPPORTED; }
         delta[i] = ((uint32_t)b << 16) | (uint32_t)a;
     }
-    if (!gcl_cuda_rs_graph_edit_edges(g->edges, GCL_EDGE_LIMIT, &g->edge_count, delta, n, remove_edges)) {
+    int32_t edit_ok = remove_edges
+        ? gcl_cuda_rs_graph_edge_remove_sorted(g->edges, GCL_EDGE_LIMIT, &g->edge_count, delta, n)
+        : gcl_cuda_rs_graph_edge_add_sorted(g->edges, GCL_EDGE_LIMIT, &g->edge_count, delta, n);
+    if (!edit_ok) {
         free(delta);
         return CUDA_ERROR_INVALID_VALUE;
     }

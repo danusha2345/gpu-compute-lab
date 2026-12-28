@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  rust-tests-and-virtual-selftests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, windows-latest ]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Core crate & PCI policy tests
+        run: |
+          cargo test --lib
+          cargo test --test pci_policy
+
+      - name: no_std driver crates unit tests
+        run: |
+          cargo test --lib --manifest-path win/gcl_cuda_rs/Cargo.toml
+          cargo test --lib --manifest-path win/gcl_nvml_rs/Cargo.toml
+          cargo test --lib --manifest-path win/gcl_video_rs/Cargo.toml
+          cargo test --lib --manifest-path win/gcl_intel_rs/Cargo.toml
+          cargo test --lib --manifest-path win/gcl_amd_rs/Cargo.toml
+
+      - name: Multi-vendor virtual selftests & 2-GPU P2P-LLM bench
+        run: |
+          cargo run --bin gcl -- intel-virt selftest
+          cargo run --bin gcl -- amd-virt selftest
+          cargo run --bin gcl -- bench p2p-virt - 1024 7 2

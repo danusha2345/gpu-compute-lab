@@ -3337,6 +3337,49 @@ pub extern "C" fn gcl_cuda_rs_ptx_per_kernel_mask(
         None => 2,
     }
 }
+static G_PTX_CACHE: crate::spinlock::SpinLock<crate::ptx_jit_opt::PtxCacheIndex> =
+    crate::spinlock::SpinLock::new(crate::ptx_jit_opt::PtxCacheIndex::new());
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ptx_cache_lookup(
+    hash: u64,
+    sm: u32,
+    opt_mode: u32,
+    out_ptr: *mut u64,
+    out_len: *mut usize,
+) -> i32 {
+    if out_ptr.is_null() || out_len.is_null() {
+        return 0;
+    }
+    let mut g = G_PTX_CACHE.lock();
+    match g.lookup(hash, sm, opt_mode) {
+        Some((p, l)) => {
+            unsafe {
+                *out_ptr = p;
+                *out_len = l;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ptx_cache_insert(
+    hash: u64,
+    sm: u32,
+    opt_mode: u32,
+    ptr: u64,
+    len: usize,
+    out_evicted_ptr: *mut u64,
+) -> i32 {
+    let mut g = G_PTX_CACHE.lock();
+    let evicted = g.insert(hash, sm, opt_mode, ptr, len);
+    if !out_evicted_ptr.is_null() {
+        unsafe { *out_evicted_ptr = evicted; }
+    }
+    0
+}
 #[cfg(test)]
 mod tests {
     use super::*;

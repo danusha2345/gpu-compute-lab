@@ -583,6 +583,114 @@ pub fn per_kernel_guard_select(
     Some(res)
 }
 
+/// Thread-safe, universal multi-SM / multi-mode 64-slot LRU PTX-JIT cubin cache index.
+/// Works for any target architecture (`sm_75` Turing through `sm_120` Blackwell)
+/// and stores opaque caller-owned cubin buffer pointers + lengths.
+pub const PTX_CACHE_CAP: usize = 64;
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PtxCacheSlot {
+    hash: u64,
+    sm: u32,
+    opt_mode: u32,
+    ptr: u64,
+    len: usize,
+    last_tick: u64,
+    occupied: bool,
+}
+
+pub struct PtxCacheIndex {
+    slots: [PtxCacheSlot; PTX_CACHE_CAP],
+    tick: u64,
+}
+
+impl PtxCacheIndex {
+    pub const fn new() -> Self {
+        Self {
+            slots: [PtxCacheSlot {
+                hash: 0,
+                sm: 0,
+                opt_mode: 0,
+                ptr: 0,
+                len: 0,
+                last_tick: 0,
+                occupied: false,
+            }; PTX_CACHE_CAP],
+            tick: 0,
+        }
+    }
+
+    pub fn lookup(&mut self, hash: u64, sm: u32, opt_mode: u32) -> Option<(u64, usize)> {
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
+        for s in &mut self.slots {
+            if s.occupied && s.hash == hash && s.sm == sm && s.opt_mode == opt_mode {
+                s.last_tick = now;
+                return Some((s.ptr, s.len));
+            }
+        }
+        None
+    }
+
+    /// Inserts `(hash, sm, opt_mode) -> (ptr, len)`.
+    /// Returns any evicted/replaced buffer pointer (`!= 0`) that the caller should free.
+    pub fn insert(&mut self, hash: u64, sm: u32, opt_mode: u32, ptr: u64, len: usize) -> u64 {
+        if ptr == 0 || len == 0 {
+            return 0;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
+
+        // 1. Replace existing identical key if present
+        for s in &mut self.slots {
+            if s.occupied && s.hash == hash && s.sm == sm && s.opt_mode == opt_mode {
+                let old = s.ptr;
+                s.ptr = ptr;
+                s.len = len;
+                s.last_tick = now;
+                return if old == ptr { 0 } else { old };
+            }
+        }
+
+        // 2. Use first empty slot, or evict LRU slot
+        let mut victim = 0usize;
+        let mut oldest = u64::MAX;
+        for (i, s) in self.slots.iter().enumerate() {
+            if !s.occupied {
+                victim = i;
+                break;
+            }
+            if s.last_tick < oldest {
+                oldest = s.last_tick;
+                victim = i;
+            }
+        }
+
+        let evicted = if self.slots[victim].occupied {
+            self.slots[victim].ptr
+        } else {
+            0
+        };
+        self.slots[victim] = PtxCacheSlot {
+            hash,
+            sm,
+            opt_mode,
+            ptr,
+            len,
+            last_tick: now,
+            occupied: true,
+        };
+        evicted
+    }
+
+    pub fn clear(&mut self) {
+        for s in &mut self.slots {
+            *s = PtxCacheSlot::default();
+        }
+        self.tick = 0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -713,5 +821,27 @@ mod tests {
         assert!(s.contains(".entry tiled_sgemm()"));
         assert!(!s.contains("cutlass_tiled_sgemm"));
         assert!(s.contains(".entry cutlass_sha256_miner()"));
+    }
+
+    #[test]
+    fn ptx_cache_multi_sm_and_lru_eviction() {
+        let mut cache = PtxCacheIndex::new();
+        // Same PTX hash across Turing(75), Ampere(86), Ada(89), Hopper(90), Blackwell(100/120)
+        for (i, &sm) in [75u32, 86, 89, 90, 100, 120].iter().enumerate() {
+            let ptr = 0x1000 + (i as u64) * 0x100;
+            assert_eq!(cache.insert(0xDEAD_BEEF, sm, 2, ptr, 4096 + i), 0);
+        }
+        assert_eq!(cache.lookup(0xDEAD_BEEF, 86, 2), Some((0x1100, 4097)));
+        assert_eq!(cache.lookup(0xDEAD_BEEF, 120, 2), Some((0x1500, 4101)));
+        assert_eq!(cache.lookup(0xDEAD_BEEF, 86, 0), None); // distinct opt_mode
+
+        // Fill remaining slots and verify LRU evicts the oldest untouched entry (sm_75 -> 0x1000)
+        for i in 6..PTX_CACHE_CAP {
+            assert_eq!(cache.insert(1000 + i as u64, 86, 0, 0x10_0000 + i as u64, 512), 0);
+        }
+        let evicted = cache.insert(9999, 120, 1, 0x99_0000, 1024);
+        assert_eq!(evicted, 0x1000);
+        assert_eq!(cache.lookup(0xDEAD_BEEF, 75, 2), None);
+        assert_eq!(cache.lookup(0xDEAD_BEEF, 86, 2), Some((0x1100, 4097)));
     }
 }

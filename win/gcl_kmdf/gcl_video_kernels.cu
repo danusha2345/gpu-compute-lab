@@ -350,7 +350,10 @@ extern "C" __global__ void k_enc_me_p16x16(
     int h,
     int qp,
     int thr_skip_y,
-    int thr_skip_uv) {
+    int thr_skip_uv,
+    int me_radius,
+    int aq_strength,
+    uint32_t *__restrict__ out_stats) {
     int mb_idx = (int)blockIdx.x;
     if (mb_idx >= mb_w * mb_h) return;
     int t = (int)threadIdx.x;
@@ -363,6 +366,7 @@ extern "C" __global__ void k_enc_me_p16x16(
     __shared__ uint8_t s_cur[16][16];
     __shared__ int s_tmp[32];
     __shared__ int s_best_dx, s_best_dy, s_best_sad, s_mode;
+    __shared__ int s_mean_y, s_intra_sad, s_aq_rnd_num;
 
     /* Load 16x16 current luma MB into shared memory */
     if (t < 16) {
@@ -374,7 +378,7 @@ extern "C" __global__ void k_enc_me_p16x16(
     }
     __syncthreads();
 
-    /* Step 0: compute zero-MV SAD (Y + UV) and intra mean/SAD */
+    /* Step 0: compute zero-MV SAD (Y + UV) and intra mean/variance for AQ + skip */
     int z_y = 0, z_uv = 0, sum_y = 0;
     if (t < 16) {
         int sy = gcl_clamp_i(by0 + t, h - 1);
@@ -398,10 +402,36 @@ extern "C" __global__ void k_enc_me_p16x16(
             z_uv += (du < 0 ? -du : du) + (dv < 0 ? -dv : dv);
         }
     }
+    s_tmp[t] = sum_y;
+    __syncthreads();
+    if (t == 0) {
+        int acc = 0;
+        for (int i = 0; i < 16; i++) acc += s_tmp[i];
+        s_mean_y = (acc + 128) >> 8;
+    }
+    __syncthreads();
+    int mean_y = s_mean_y;
+    int intra_sad_row = 0;
+    if (t < 16) {
+        for (int c = 0; c < 16; c++) {
+            int d = (int)s_cur[t][c] - mean_y;
+            intra_sad_row += (d < 0 ? -d : d);
+        }
+    }
+    s_tmp[t] = intra_sad_row;
+    __syncthreads();
+    if (t == 0) {
+        int isad = 0;
+        for (int i = 0; i < 16; i++) isad += s_tmp[i];
+        s_intra_sad = isad;
+    }
+    __syncthreads();
+    int intra_sad = s_intra_sad;
+
     s_tmp[t] = z_y;
     __syncthreads();
-    int total_zy = 0;
     if (t == 0) {
+        int total_zy = 0;
         for (int i = 0; i < 16; i++) total_zy += s_tmp[i];
         s_best_sad = total_zy;
         s_best_dx = 0;
@@ -413,7 +443,25 @@ extern "C" __global__ void k_enc_me_p16x16(
     if (t == 0) {
         int total_zuv = 0;
         for (int i = 0; i < 8; i++) total_zuv += s_tmp[i];
-        s_mode = (s_best_sad <= thr_skip_y && total_zuv <= thr_skip_uv) ? 1 : 2;
+        int local_thr_y = thr_skip_y;
+        int local_thr_uv = thr_skip_uv;
+        int aq_rnd = 8;
+        if (aq_strength > 0) {
+            int aqs = aq_strength > 15 ? 15 : aq_strength;
+            if (intra_sad < 1024 || mean_y < 64) {
+                /* Flat/dark MB: tighten skip threshold & rounding deadzone to preserve gradients */
+                local_thr_y = (thr_skip_y * (32 - aqs)) >> 5;
+                local_thr_uv = (thr_skip_uv * (32 - aqs)) >> 5;
+                aq_rnd = 8 + ((aqs + 1) >> 1);
+            } else if (intra_sad > 3072) {
+                /* Complex/textured MB: loosen skip & widen deadzone to save bits */
+                local_thr_y = (thr_skip_y * (32 + aqs)) >> 5;
+                local_thr_uv = (thr_skip_uv * (32 + aqs)) >> 5;
+                aq_rnd = 8 - ((aqs + 2) >> 2);
+            }
+        }
+        s_aq_rnd_num = aq_rnd;
+        s_mode = (s_best_sad <= local_thr_y && total_zuv <= local_thr_uv) ? 1 : 2;
     }
     __syncthreads();
 
@@ -422,51 +470,29 @@ extern "C" __global__ void k_enc_me_p16x16(
             out_mode[mb_idx] = 1;
             out_mv[mb_idx * 2 + 0] = 0;
             out_mv[mb_idx * 2 + 1] = 0;
+            if (out_stats) {
+                atomicAdd(&out_stats[1], (uint32_t)intra_sad);
+                atomicAdd(&out_stats[2], (uint32_t)s_best_sad);
+            }
         }
         return;
     }
 
-    /* Compute Intra DC variance estimate (SAD vs MB mean) to decide Inter vs Intra */
-    s_tmp[t] = sum_y;
-    __syncthreads();
-    int mean_y = 128;
-    if (t == 0) {
-        int acc = 0;
-        for (int i = 0; i < 16; i++) acc += s_tmp[i];
-        s_tmp[31] = (acc + 128) >> 8;
-    }
-    __syncthreads();
-    mean_y = s_tmp[31];
-    int intra_sad_row = 0;
-    if (t < 16) {
-        for (int c = 0; c < 16; c++) {
-            int d = (int)s_cur[t][c] - mean_y;
-            intra_sad_row += (d < 0 ? -d : d);
-        }
-    }
-    s_tmp[t] = intra_sad_row;
-    __syncthreads();
-    int intra_sad = 0;
-    if (t == 0) {
-        for (int i = 0; i < 16; i++) intra_sad += s_tmp[i];
-        s_tmp[30] = intra_sad;
-    }
-    __syncthreads();
-    intra_sad = s_tmp[30];
-
-    /* 3-step even-pel Motion Estimation: step = 8, 4, 2 (27 candidates in [-14..+14], plus (0,0))
+    /* Multi-step even-pel Motion Estimation driven by preset me_radius (4..24):
      * Threads 0..8 evaluate the 9 candidates of each step in parallel! */
     const int d_offs[9][2] = {
         { 0, 0 }, { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 },
         { -1, -1 }, { 1, -1 }, { -1, 1 }, { 1, 1 }
     };
-    for (int step = 8; step >= 2; step >>= 1) {
+    int r_lim = me_radius < 2 ? 2 : (me_radius > 32 ? 32 : (me_radius & ~1));
+    int init_step = (r_lim >= 20) ? 16 : ((r_lim >= 10) ? 8 : ((r_lim >= 6) ? 4 : 2));
+    for (int step = init_step; step >= 2; step >>= 1) {
         int cand_sad = 0x3fffffff;
         int cdx = s_best_dx, cdy = s_best_dy;
         if (t < 9) {
             cdx = s_best_dx + d_offs[t][0] * step;
             cdy = s_best_dy + d_offs[t][1] * step;
-            if (cdx >= -16 && cdx <= 16 && cdy >= -16 && cdy <= 16) {
+            if (cdx >= -r_lim && cdx <= r_lim && cdy >= -r_lim && cdy <= r_lim) {
                 int sad = (cdx != 0 || cdy != 0) ? (8 + ((cdx < 0 ? -cdx : cdx) + (cdy < 0 ? -cdy : cdy))) : 0;
                 for (int r = 0; r < 16; r++) {
                     int sy = gcl_clamp_i(by0 + cdy + r, h - 1);
@@ -496,6 +522,10 @@ extern "C" __global__ void k_enc_me_p16x16(
     }
 
     if (t == 0) {
+        if (out_stats) {
+            atomicAdd(&out_stats[1], (uint32_t)intra_sad);
+            atomicAdd(&out_stats[2], (uint32_t)s_best_sad);
+        }
         /* Choose P_L0_16x16 (mode=2) if motion-compensated SAD beats Intra DC SAD (with bias for Inter) */
         if (s_best_sad <= intra_sad + 128) {
             s_mode = 2;
@@ -514,11 +544,12 @@ extern "C" __global__ void k_enc_me_p16x16(
     if (t >= 24) return;
     int dx = s_best_dx, dy = s_best_dy;
     int is_inter = (s_mode == 2);
+    int aq_rnd = s_aq_rnd_num;
 
     if (t < 16) {
         int qp_mod = qp % 6;
         int qbits = 15 + (qp / 6);
-        int f_rnd = is_inter ? ((1 << qbits) / 6) : ((1 << qbits) / 3);
+        int f_rnd = (int)(((int64_t)(1 << qbits) * aq_rnd) / (is_inter ? 48 : 24));
         int bx = bx0 + (int)c_blk_x[t];
         int by = by0 + (int)c_blk_y[t];
         int x[16];
@@ -547,7 +578,7 @@ extern "C" __global__ void k_enc_me_p16x16(
         int qpc = (int)c_qpc[qp < 0 ? 0 : (qp > 51 ? 51 : qp)];
         int qp_mod = qpc % 6;
         int qbits = 15 + (qpc / 6);
-        int f_rnd = is_inter ? ((1 << qbits) / 6) : ((1 << qbits) / 3);
+        int f_rnd = (int)(((int64_t)(1 << qbits) * aq_rnd) / (is_inter ? 48 : 24));
         int is_v = (t >= 20) ? 1 : 0;
         int cb = (t - 16) & 3;
         int bx = mb_x * 8 + ((cb & 1) * 4);
@@ -840,7 +871,9 @@ typedef char gcl_compact_mb_size_check[(sizeof(gcl_compact_mb_t) == 820) ? 1 : -
 
 extern "C" __global__ void k_enc_zero_u32(uint32_t *__restrict__ ptr) {
     if (blockIdx.x == 0 && threadIdx.x == 0) {
-        *ptr = 0u;
+        ptr[0] = 0u;
+        ptr[1] = 0u;
+        ptr[2] = 0u;
     }
 }
 
@@ -963,6 +996,7 @@ __device__ __forceinline__ void hevc_block8x8_xform_recon(
     int qp_prime,
     int bit_depth,
     int is_inter,
+    int aq_rnd_num,
     int t) {
     /* 1. Forward 1D horizontal (threads 0..7) */
     int sh1 = 2 + (bit_depth - 8); /* log2N - 1 + bd - 8 */
@@ -1021,7 +1055,7 @@ __device__ __forceinline__ void hevc_block8x8_xform_recon(
     int qdiv = qp_prime / 6;
     int qbits = 26 - bit_depth + qdiv; /* 29 - 3 - bd + qp/6 */
     int qscale = c_hevc_quant[qmod];
-    int f_rnd = is_inter ? ((1 << qbits) / 6) : ((1 << qbits) / 3);
+    int f_rnd = (int)(((int64_t)(1 << qbits) * aq_rnd_num) / (is_inter ? 48 : 24));
     int dscale = c_hevc_dequant[qmod];
     int dshift = bit_depth - 6; /* bd + 3 - 9 = 2 (8-bit) or 4 (10-bit) */
     int dadd = 1 << (dshift - 1);
@@ -1097,7 +1131,8 @@ __device__ __forceinline__ void hevc_block4x4_xform_recon_1t(
     int16_t *out_q,
     int qp_prime,
     int bit_depth,
-    int is_inter) {
+    int is_inter,
+    int aq_rnd_num) {
     int tmp[16];
     int sh1 = 1 + (bit_depth - 8);
     int add1 = 1 << (sh1 - 1);
@@ -1124,7 +1159,7 @@ __device__ __forceinline__ void hevc_block4x4_xform_recon_1t(
     int qdiv = qp_prime / 6;
     int qbits = 27 - bit_depth + qdiv; /* 29 - 2 - bd + qp/6 */
     int qscale = c_hevc_quant[qmod];
-    int f_rnd = is_inter ? ((1 << qbits) / 6) : ((1 << qbits) / 3);
+    int f_rnd = (int)(((int64_t)(1 << qbits) * aq_rnd_num) / (is_inter ? 48 : 24));
     int dscale = c_hevc_dequant[qmod];
     int dshift = bit_depth - 7; /* bd + 2 - 9 = 1 (8-bit) or 3 (10-bit) */
     int dadd = 1 << (dshift - 1);
@@ -1277,7 +1312,7 @@ extern "C" __global__ void k_hevc_enc_intra_row(
             hevc_block8x8_xform_recon(
                 s_buf, s_tmp,
                 out_y_q + (size_t)ctu_idx * 256 + b * 64,
-                qp_y_prime, bit_depth, 0, t);
+                qp_y_prime, bit_depth, 0, 8, t);
 
             /* Reconstruct & store to shared CTU + VRAM ref_y */
             for (int i = t; i < 64; i += 32) {
@@ -1339,7 +1374,7 @@ extern "C" __global__ void k_hevc_enc_intra_row(
                 hevc_block4x4_xform_recon_1t(
                     blk,
                     out_uv_q + (size_t)ctu_idx * 128 + is_v * 64 + b * 16,
-                    qp_c_prime, bit_depth, 0);
+                    qp_c_prime, bit_depth, 0, 8);
 
                 for (int r = 0; r < 4; r++) {
                     for (int c = 0; c < 4; c++) {
@@ -1385,7 +1420,10 @@ extern "C" __global__ void k_hevc_enc_inter_p16x16(
     int thr_skip_y,
     int thr_skip_uv,
     int bit_depth,
-    int is_p010_in) {
+    int is_p010_in,
+    int me_radius,
+    int aq_strength,
+    uint32_t *__restrict__ out_stats) {
     int ctu_idx = (int)blockIdx.x;
     if (ctu_idx >= mb_w * mb_h) return;
     int t = (int)threadIdx.x;
@@ -1397,6 +1435,7 @@ extern "C" __global__ void k_hevc_enc_inter_p16x16(
     int cw = w >> 1, ch = h >> 1;
     int coded_cw = coded_w >> 1, coded_ch = coded_h >> 1;
     int is_10 = (bit_depth >= 10) ? 1 : 0;
+    int bd_shift = bit_depth - 8;
     int max_val = (1 << bit_depth) - 1;
     int qp_bd_off = (bit_depth - 8) * 6;
     int qp_y_prime = qp + qp_bd_off;
@@ -1408,6 +1447,7 @@ extern "C" __global__ void k_hevc_enc_inter_p16x16(
     __shared__ int s_tmp[64];
     __shared__ int s_pred[64];
     __shared__ int s_best_dx, s_best_dy, s_best_sad, s_mode;
+    __shared__ int s_mean_y8, s_intra_sad8, s_aq_rnd_num;
 
     /* Load 16x16 current luma into shared memory */
     if (t < 16) {
@@ -1418,13 +1458,15 @@ extern "C" __global__ void k_hevc_enc_inter_p16x16(
     }
     __syncthreads();
 
-    /* Step 0: Zero-MV SAD (Y + UV) */
-    int z_y = 0, z_uv = 0;
+    /* Step 0: Zero-MV SAD (Y + UV) + spatial activity (8-bit normalized) for per-CTU AQ */
+    int z_y = 0, z_uv = 0, sum_y = 0;
     if (t < 16) {
         for (int c = 0; c < 16; c++) {
+            int cv = s_cur[t][c];
             int rv = hevc_read_ref_sample(ref_y, ref_y_pitch, by0 + t, bx0 + c, is_10);
-            int d = s_cur[t][c] - rv;
+            int d = cv - rv;
             z_y += (d < 0 ? -d : d);
+            sum_y += (cv >> bd_shift);
         }
     }
     if (t < 8) {
@@ -1441,6 +1483,32 @@ extern "C" __global__ void k_hevc_enc_inter_p16x16(
             z_uv += (du < 0 ? -du : du) + (dv < 0 ? -dv : dv);
         }
     }
+    s_tmp_red[t] = sum_y;
+    __syncthreads();
+    if (t == 0) {
+        int acc = 0;
+        for (int i = 0; i < 16; i++) acc += s_tmp_red[i];
+        s_mean_y8 = (acc + 128) >> 8;
+    }
+    __syncthreads();
+    int mean_y8 = s_mean_y8;
+    int isad_row = 0;
+    if (t < 16) {
+        for (int c = 0; c < 16; c++) {
+            int d = (s_cur[t][c] >> bd_shift) - mean_y8;
+            isad_row += (d < 0 ? -d : d);
+        }
+    }
+    s_tmp_red[t] = isad_row;
+    __syncthreads();
+    if (t == 0) {
+        int acc = 0;
+        for (int i = 0; i < 16; i++) acc += s_tmp_red[i];
+        s_intra_sad8 = acc;
+    }
+    __syncthreads();
+    int intra_sad8 = s_intra_sad8;
+
     s_tmp_red[t] = z_y;
     __syncthreads();
     if (t == 0) {
@@ -1456,7 +1524,23 @@ extern "C" __global__ void k_hevc_enc_inter_p16x16(
     if (t == 0) {
         int acc = 0;
         for (int i = 0; i < 8; i++) acc += s_tmp_red[i];
-        s_mode = (s_best_sad <= thr_skip_y && acc <= thr_skip_uv) ? 1 : 2;
+        int local_thr_y = thr_skip_y;
+        int local_thr_uv = thr_skip_uv;
+        int aq_rnd = 8;
+        if (aq_strength > 0) {
+            int aqs = aq_strength > 15 ? 15 : aq_strength;
+            if (intra_sad8 < 1024 || mean_y8 < 64) {
+                local_thr_y = (thr_skip_y * (32 - aqs)) >> 5;
+                local_thr_uv = (thr_skip_uv * (32 - aqs)) >> 5;
+                aq_rnd = 8 + ((aqs + 1) >> 1);
+            } else if (intra_sad8 > 3072) {
+                local_thr_y = (thr_skip_y * (32 + aqs)) >> 5;
+                local_thr_uv = (thr_skip_uv * (32 + aqs)) >> 5;
+                aq_rnd = 8 - ((aqs + 2) >> 2);
+            }
+        }
+        s_aq_rnd_num = aq_rnd;
+        s_mode = (s_best_sad <= local_thr_y && acc <= local_thr_uv) ? 1 : 2;
     }
     __syncthreads();
 
@@ -1465,6 +1549,10 @@ extern "C" __global__ void k_hevc_enc_inter_p16x16(
             out_mode[ctu_idx] = 1;
             out_mv[ctu_idx * 2 + 0] = 0;
             out_mv[ctu_idx * 2 + 1] = 0;
+            if (out_stats) {
+                atomicAdd(&out_stats[1], (uint32_t)intra_sad8);
+                atomicAdd(&out_stats[2], (uint32_t)(s_best_sad >> bd_shift));
+            }
         }
         /* Copy ref -> recon for skipped CTU */
         if (t < 16) {
@@ -1486,18 +1574,20 @@ extern "C" __global__ void k_hevc_enc_inter_p16x16(
         return;
     }
 
-    /* Step 1: 3-step even-pel Motion Estimation ([-16..+16], exact integer UV) */
+    /* Step 1: Multi-step even-pel Motion Estimation driven by preset me_radius (4..24) */
     const int d_offs[9][2] = {
         { 0, 0 }, { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 },
         { -1, -1 }, { 1, -1 }, { -1, 1 }, { 1, 1 }
     };
     int mv_pen_shift = bit_depth - 8;
-    for (int step = 8; step >= 2; step >>= 1) {
+    int r_lim = me_radius < 2 ? 2 : (me_radius > 32 ? 32 : (me_radius & ~1));
+    int init_step = (r_lim >= 20) ? 16 : ((r_lim >= 10) ? 8 : ((r_lim >= 6) ? 4 : 2));
+    for (int step = init_step; step >= 2; step >>= 1) {
         int cand_sad = 0x3fffffff;
         if (t < 9) {
             int cdx = s_best_dx + d_offs[t][0] * step;
             int cdy = s_best_dy + d_offs[t][1] * step;
-            if (cdx >= -16 && cdx <= 16 && cdy >= -16 && cdy <= 16) {
+            if (cdx >= -r_lim && cdx <= r_lim && cdy >= -r_lim && cdy <= r_lim) {
                 int sad = (cdx != 0 || cdy != 0)
                     ? ((8 + ((cdx < 0 ? -cdx : cdx) + (cdy < 0 ? -cdy : cdy))) << mv_pen_shift)
                     : 0;
@@ -1529,10 +1619,15 @@ extern "C" __global__ void k_hevc_enc_inter_p16x16(
     }
 
     int dx = s_best_dx, dy = s_best_dy;
+    int aq_rnd = s_aq_rnd_num;
     if (t == 0) {
         out_mode[ctu_idx] = 2;
         out_mv[ctu_idx * 2 + 0] = (int16_t)(dx << 2);
         out_mv[ctu_idx * 2 + 1] = (int16_t)(dy << 2);
+        if (out_stats) {
+            atomicAdd(&out_stats[1], (uint32_t)intra_sad8);
+            atomicAdd(&out_stats[2], (uint32_t)(s_best_sad >> bd_shift));
+        }
     }
 
     /* Step 2: 4 x 8x8 Luma residual DCT/Quant/IDCT + Recon */
@@ -1552,7 +1647,7 @@ extern "C" __global__ void k_hevc_enc_inter_p16x16(
         hevc_block8x8_xform_recon(
             s_buf, s_tmp,
             out_y_q + (size_t)ctu_idx * 256 + b * 64,
-            qp_y_prime, bit_depth, 1, t);
+            qp_y_prime, bit_depth, 1, aq_rnd, t);
 
         for (int i = t; i < 64; i += 32) {
             int r = i >> 3, c = i & 7;
@@ -1586,7 +1681,7 @@ extern "C" __global__ void k_hevc_enc_inter_p16x16(
         hevc_block4x4_xform_recon_1t(
             blk,
             out_uv_q + (size_t)ctu_idx * 128 + is_v * 64 + b * 16,
-            qp_c_prime, bit_depth, 1);
+            qp_c_prime, bit_depth, 1, aq_rnd);
         for (int r = 0; r < 4; r++) {
             for (int c = 0; c < 4; c++) {
                 int rec = hevc_clip_bd(pred[r * 4 + c] + blk[r * 4 + c], max_val);

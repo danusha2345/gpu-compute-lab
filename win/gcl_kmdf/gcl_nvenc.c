@@ -137,6 +137,81 @@ typedef struct {
     uint32_t _pad;
 } gcl_enc_lookahead_t;
 
+typedef struct {
+    uint8_t preset_idx;
+    uint8_t tuning_info;
+    uint16_t _pad0;
+    int32_t me_radius;
+    int32_t me_init_step;
+    uint32_t skip_scale_q8;
+    int32_t qp_bias;
+    uint32_t default_multipass;
+    uint16_t default_lookahead;
+    uint16_t _pad1;
+} gcl_preset_params_t;
+
+typedef struct {
+    gcl_preset_params_t preset;
+    int32_t codec;
+    uint32_t gop_length;
+    int32_t frame_interval_p;
+    uint32_t rc_mode;
+    uint32_t avg_bitrate;
+    uint32_t max_bitrate;
+    uint32_t multi_pass;
+    int32_t const_qp_intra;
+    int32_t const_qp_inter_p;
+    int32_t const_qp_inter_b;
+    int32_t min_qp;
+    int32_t max_qp;
+    uint8_t enable_spatial_aq;
+    uint8_t aq_strength;
+    uint8_t enable_temporal_aq;
+    uint8_t enable_lookahead;
+    uint16_t lookahead_depth;
+    uint8_t disable_iadapt;
+    uint8_t disable_badapt;
+    uint8_t req_entropy_mode;
+    uint8_t eff_entropy_mode;
+    uint8_t h264_level;
+    uint8_t _pad;
+} gcl_fine_cfg_t;
+
+typedef struct {
+    int32_t force_scene_cut_idr;
+    int32_t qp_offset;
+    uint32_t budget_scale_q8;
+    int32_t is_scene_cut;
+} gcl_la_decision_t;
+
+typedef struct {
+    uint32_t complexity_hist[32];
+    uint16_t skip_pct_hist[32];
+    uint32_t energy_hist[32];
+    uint32_t head;
+    uint32_t count;
+    uint16_t depth;
+    uint8_t disable_iadapt;
+    uint8_t pending_scene_cut_idr;
+    uint32_t frames_since_idr;
+    uint32_t rolling_complexity;
+    uint32_t rolling_energy;
+    uint32_t last_motion_ratio_q8;
+    uint32_t last_avg_activity;
+    int32_t last_qp_offset;
+    uint32_t last_budget_scale_q8;
+} gcl_la_state_t;
+
+extern int32_t gcl_nvenc_preset_params_rs(const uint8_t *preset_guid, uint32_t tuning_info, gcl_preset_params_t *out);
+extern int32_t gcl_nvenc_parse_fine_config_rs(int32_t codec, const uint8_t *preset_guid, uint32_t tuning_info, const uint8_t *cfg_bytes, size_t cfg_len, gcl_fine_cfg_t *out);
+extern int32_t gcl_nvenc_fill_preset_config_ex_rs(uint8_t *cfg_body, size_t cfg_len, int32_t codec, const uint8_t *preset_guid, uint32_t tuning_info);
+extern int32_t gcl_nvenc_aq_modulate_qp_rs(int32_t base_qp, int32_t enable_spatial_aq, uint32_t aq_strength, int32_t enable_temporal_aq, uint32_t avg_activity, uint32_t motion_ratio_q8, int32_t min_qp, int32_t max_qp);
+extern uint32_t gcl_nvenc_aq_skip_scale_rs(int32_t enable_temporal_aq, uint32_t motion_ratio_q8);
+extern int32_t gcl_nvenc_lookahead_init_rs(uint16_t depth, int32_t disable_iadapt, gcl_la_state_t *out_state);
+extern int32_t gcl_nvenc_lookahead_update_rs(gcl_la_state_t *state, uint16_t skip_pct_permille, uint32_t complexity, uint32_t residual_energy, uint32_t avg_activity, int32_t is_idr, gcl_la_decision_t *out_decision);
+extern int32_t gcl_nvenc_lookahead_take_idr_rs(gcl_la_state_t *state);
+extern int32_t gcl_nvenc_adjust_frame_qp_fine_rs(int32_t qp, uint32_t rc_mode, uint32_t avg_bitrate, uint32_t max_bitrate, uint32_t fps_num, uint32_t fps_den, size_t frame_bytes, uint32_t budget_scale_q8, int32_t min_qp, int32_t max_qp);
+
 extern int32_t gcl_enc_parse_2pass_config_rs(const uint8_t *cfg_bytes, size_t cfg_len, int32_t enable_weighted_pred, gcl_enc_2pass_cfg_t *out);
 extern int32_t gcl_enc_2pass_init_rs(const gcl_enc_2pass_cfg_t *cfg, int32_t width, int32_t height, uint32_t fps_num, uint32_t fps_den, gcl_enc_2pass_rc_t *out_state);
 extern int32_t gcl_enc_2pass_plan_frame_rs(const gcl_enc_2pass_rc_t *state, uint32_t complexity_q8, uint32_t pic_type, uint64_t *out_budget_bits, int32_t *out_qp);
@@ -169,6 +244,10 @@ extern size_t gcl_hevc_write_vps_sps_pps(uint8_t *out, size_t cap, int32_t w, in
 extern size_t gcl_hevc_encode_i_row_slice(uint8_t *out, size_t cap, const int16_t *y_q, const int16_t *uv_q, int32_t mb_w, int32_t mb_h, int32_t ctu_y, int32_t qp);
 extern size_t gcl_hevc_encode_p_row_slice(uint8_t *out, size_t cap, const int16_t *y_q, const int16_t *uv_q, const uint8_t *mb_mode, const int16_t *mb_mv, int32_t mb_w, int32_t mb_h, int32_t ctu_y, int32_t qp, int32_t poc);
 extern int32_t gcl_hevc_query_caps_rs(uint32_t cap_id);
+extern size_t gcl_av1_write_seq_hdr_rs(uint8_t *out, size_t cap, uint32_t width, uint32_t height, uint32_t bit_depth);
+extern size_t gcl_av1_encode_keyframe_rs(uint8_t *out, size_t cap, const uint8_t *y_plane, const uint8_t *uv_plane, uint32_t y_stride, uint32_t uv_stride, uint32_t width, uint32_t height, uint32_t bit_depth, uint32_t q_idx, uint16_t *recon_y, uint16_t *recon_uv);
+extern size_t gcl_av1_encode_inter_frame_rs(uint8_t *out, size_t cap, const uint8_t *y_plane, const uint8_t *uv_plane, uint32_t y_stride, uint32_t uv_stride, const uint16_t *ref_y, const uint16_t *ref_uv, uint16_t *recon_y, uint16_t *recon_uv, uint32_t width, uint32_t height, uint32_t bit_depth, uint32_t q_idx);
+extern int32_t gcl_av1_query_caps_rs(uint32_t cap_id);
 
 typedef int CUresult;
 typedef uint64_t CUdeviceptr;
@@ -298,10 +377,16 @@ typedef struct {
     uint32_t sm_minor;
 
     gcl_avenc_api av;
-    int codec; /* 0=H264, 1=HEVC (GPU), 2=AV1 (CPU) */
+    int codec; /* 0=H264, 1=HEVC (GPU), 2=AV1 (native Rust) */
     int bit_depth; /* 8 or 10 */
     int hevc_poc;
     size_t hevc_ref_bytes;
+    /* Native Rust AV1 encoder host buffers (double-buffered 16-bit recon) */
+    uint8_t  *av1_host_frame;
+    size_t    av1_host_cap;
+    uint16_t *av1_recon_y[2];
+    uint16_t *av1_recon_uv[2];
+    int       av1_ref_idx;
     int width, height;
     int mb_w, mb_h, total_mbs;
     int qp;
@@ -318,10 +403,17 @@ typedef struct {
     int initialized;
     int has_2pass;
     int has_lookahead;
+    int has_fine_cfg;
+    uint8_t preset_guid[16];
+    uint32_t tuning_info;
+    int base_rc_qp;
+    uint32_t last_budget_scale_q8;
     uint64_t la_display_order;
     gcl_enc_2pass_cfg_t cfg_2pass;
     gcl_enc_2pass_rc_t rc_2pass;
     gcl_enc_lookahead_t lookahead;
+    gcl_fine_cfg_t fine_cfg;
+    gcl_la_state_t la_state;
     char last_err[128];
 
     /* Reusable GPU buffers */
@@ -531,6 +623,12 @@ static void enc_free_work(gcl_enc_t *e) {
     if (e->av.ctx) e->av.close(e->av.ctx);
     e->av.ctx=NULL; e->av.eos=0;
     free(e->av.host); e->av.host=NULL; e->av.capacity=0;
+    free(e->av1_host_frame); e->av1_host_frame=NULL; e->av1_host_cap=0;
+    for (int i = 0; i < 2; i++) {
+        free(e->av1_recon_y[i]);  e->av1_recon_y[i] = NULL;
+        free(e->av1_recon_uv[i]); e->av1_recon_uv[i] = NULL;
+    }
+    e->av1_ref_idx = 0;
     if (e->work) { WaitForThreadpoolWorkCallbacks(e->work,FALSE); CloseThreadpoolWork(e->work); e->work=NULL; }
     if (e->mem_free) {
         if (e->d_recon)       { e->mem_free(e->d_recon); e->d_recon = 0; }
@@ -619,8 +717,8 @@ static const GCL_GUID GCL_GUID_HEVC_MAIN10 = {
 };
 
 static int enc_effective_av_mask(const gcl_enc_t *e) {
-    /* Bit 1 (0x2) = native GPU HEVC encoder is always available. */
-    return (e ? e->av.mask : 0) | 2;
+    /* Bit 1 (0x2) = native GPU HEVC encoder; Bit 2 (0x4) = native Rust AV1 encoder. */
+    return (e ? e->av.mask : 0) | 2 | 4;
 }
 
 static int enc_codec(void *encoder, GCL_GUID guid) {
@@ -662,14 +760,14 @@ static int NVENCAPI gcl_nvEncGetInputFormatCount(void *encoder, GCL_GUID guid, u
     int codec=enc_codec(encoder,guid);
     if (codec<0) return NV_ENC_ERR_UNSUPPORTED_DEVICE;
     uint32_t base = gcl_enc_fill_input_formats_rs(NULL, 0);
-    if (count) *count = (codec == 1) ? (base + 1U) : base;
+    if (count) *count = (codec == 1 || codec == 2) ? (base + 1U) : base;
     return NV_ENC_SUCCESS;
 }
 static int NVENCAPI gcl_nvEncGetInputFormats(void *encoder, GCL_GUID guid, int *fmts, uint32_t sz, uint32_t *count) {
     int codec=enc_codec(encoder,guid);
     if (codec<0) return NV_ENC_ERR_UNSUPPORTED_DEVICE;
     uint32_t n = gcl_enc_fill_input_formats_rs(fmts, sz);
-    if (codec == 1) {
+    if (codec == 1 || codec == 2) {
         if (fmts && sz > n) fmts[n] = 0x00010000; /* NV_ENC_BUFFER_FORMAT_YUV420_10BIT */
         n += 1U;
     }
@@ -683,6 +781,10 @@ static int NVENCAPI gcl_nvEncGetEncodeCaps(void *encoder, GCL_GUID guid, void *c
     if (!capsParam || !capsVal) return NV_ENC_ERR_INVALID_PTR;
     /* NV_ENC_CAPS_PARAM: +0x00 version, +0x04 capsToQuery */
     uint32_t q = *(uint32_t *)((uint8_t *)capsParam + 0x04);
+    if (codec == 2) {
+        *capsVal = gcl_av1_query_caps_rs(q);
+        return NV_ENC_SUCCESS;
+    }
     /* Query architecture-dependent caps dynamically (H.264 4K, HEVC 8K, AV1 8K on Ada/Blackwell) */
     switch (q) {
         case 0: case 5: case 16: case 17: case 19: case 20: case 31: case 45: case 46: case 52:
@@ -707,27 +809,39 @@ static int NVENCAPI gcl_nvEncGetEncodePresetGUIDs(void *encoder, GCL_GUID guid, 
     if (count) *count = n;
     return NV_ENC_SUCCESS;
 }
-static void enc_fill_preset_config(void *presetCfg,int codec) {
+static void enc_fill_preset_config(void *presetCfg, int codec, const GCL_GUID *preset, uint32_t tuningInfo) {
     if (!presetCfg) return;
-    gcl_enc_fill_preset_config_for_codec_rs((uint8_t *)presetCfg + 0x08, 0x3C, codec);
+    gcl_nvenc_fill_preset_config_ex_rs((uint8_t *)presetCfg + 0x08, 0xF0, codec,
+                                       preset ? (const uint8_t *)preset : NULL, tuningInfo);
 }
 static int NVENCAPI gcl_nvEncGetEncodePresetConfig(void *encoder, GCL_GUID guid, GCL_GUID preset, void *cfg) {
     int codec=enc_codec(encoder,guid);
     if (codec<0) return NV_ENC_ERR_UNSUPPORTED_DEVICE;
-    (void)encoder; (void)guid; (void)preset;
-    enc_fill_preset_config(cfg,codec);
+    (void)encoder; (void)guid;
+    enc_fill_preset_config(cfg, codec, &preset, 0U);
     return NV_ENC_SUCCESS;
 }
 static int NVENCAPI gcl_nvEncGetEncodePresetConfigEx(void *encoder, GCL_GUID guid, GCL_GUID preset, uint32_t tuningInfo, void *cfg) {
     int codec=enc_codec(encoder,guid);
     if (codec<0) return NV_ENC_ERR_UNSUPPORTED_DEVICE;
-    (void)encoder; (void)guid; (void)preset; (void)tuningInfo;
-    enc_fill_preset_config(cfg,codec);
+    (void)encoder; (void)guid;
+    enc_fill_preset_config(cfg, codec, &preset, tuningInfo);
     return NV_ENC_SUCCESS;
 }
 static void enc_apply_config(gcl_enc_t *e, const uint8_t *cfg, int enable_weighted_pred) {
     gcl_enc_cfg_out_t st;
-    if (!e || !cfg) return;
+    if (!e) return;
+    e->has_fine_cfg = gcl_nvenc_parse_fine_config_rs(
+        e->codec, e->preset_guid, e->tuning_info, cfg, cfg ? 0x100 : 0, &e->fine_cfg);
+    gcl_nvenc_lookahead_init_rs(
+        e->has_fine_cfg ? e->fine_cfg.lookahead_depth : 0U,
+        e->has_fine_cfg ? (int32_t)e->fine_cfg.disable_iadapt : 0,
+        &e->la_state);
+    e->last_budget_scale_q8 = 256U;
+    if (!cfg) {
+        e->base_rc_qp = e->qp;
+        return;
+    }
     st.gop_len = e->gop_len;
     st.rc_mode = e->rc_mode;
     st.avg_bitrate = e->avg_bitrate;
@@ -755,6 +869,7 @@ static void enc_apply_config(gcl_enc_t *e, const uint8_t *cfg, int enable_weight
             e->qp = e->rc_2pass.cur_qp;
         }
     }
+    e->base_rc_qp = e->qp;
 }
 
 static int NVENCAPI gcl_nvEncInitializeEncoder(void *encoder, void *initParams) {
@@ -771,6 +886,13 @@ static int NVENCAPI gcl_nvEncInitializeEncoder(void *encoder, void *initParams) 
     if (codec == 1) {
         int max_w = gcl_enc_query_arch_caps_rs(e->sm_major, e->sm_minor, 1, 16);
         int max_h = gcl_enc_query_arch_caps_rs(e->sm_major, e->sm_minor, 1, 17);
+        if (max_w <= 0) max_w = 8192;
+        if (max_h <= 0) max_h = 8192;
+        if (w == 0 || h == 0 || ((w | h) & 1U) != 0 || w > (uint32_t)max_w || h > (uint32_t)max_h)
+            return NV_ENC_ERR_INVALID_PARAM;
+    } else if (codec == 2) {
+        int max_w = gcl_av1_query_caps_rs(16);
+        int max_h = gcl_av1_query_caps_rs(17);
         if (max_w <= 0) max_w = 8192;
         if (max_h <= 0) max_h = 8192;
         if (w == 0 || h == 0 || ((w | h) & 1U) != 0 || w > (uint32_t)max_w || h > (uint32_t)max_h)
@@ -794,14 +916,14 @@ static int NVENCAPI gcl_nvEncInitializeEncoder(void *encoder, void *initParams) 
     e->has_ref = 0;
     e->bit_depth = 8;
     e->hevc_ref_bytes = 0;
+    memcpy(e->preset_guid, p + 0x14, 16);
+    e->tuning_info = *(uint32_t *)(p + 0x88);
     uint32_t initFlags = *(uint32_t *)(p + 0x44);
     int weighted_pred = (initFlags & 0x10U) ? 1 : 0;
     const uint8_t *encCfg = *(const uint8_t **)(p + 0x58);
-    if (encCfg) {
-        enc_apply_config(e, encCfg, weighted_pred);
-        if (codec == 1 && memcmp(encCfg + 0x04, &GCL_GUID_HEVC_MAIN10, 16) == 0) {
-            e->bit_depth = 10;
-        }
+    enc_apply_config(e, encCfg, weighted_pred);
+    if (encCfg && codec == 1 && memcmp(encCfg + 0x04, &GCL_GUID_HEVC_MAIN10, 16) == 0) {
+        e->bit_depth = 10;
     }
 
     const char *opt = getenv("GCL6_OPEN_LOOP");
@@ -813,19 +935,19 @@ static int NVENCAPI gcl_nvEncInitializeEncoder(void *encoder, void *initParams) 
     e->total_mbs = ws.total_mbs;
 
     if (codec == 2) {
-        gcl_enc_cfg_out_t st = { e->gop_len, e->rc_mode, e->avg_bitrate, e->qp_intra, e->qp_inter_p, e->qp };
-        int verr = gcl_enc_validate_cpu_init_rs(codec, w, h, e->fps_num, e->fps_den, encCfg, encCfg ? 0x40 : 0, &st);
-        if (verr == 1) return NV_ENC_ERR_INVALID_PARAM;
-        if (verr != 0) {
-            strcpy(e->last_err,"CPU codec requires 8-bit 4:2:0, no B frames and constant quality or VBR");
-            return NV_ENC_ERR_INVALID_PARAM;
+        size_t w_pad = (size_t)(((w + 7U) >> 3) * 8U);
+        size_t h_pad = (size_t)(((h + 7U) >> 3) * 8U);
+        size_t recon_y_cnt = w_pad * h_pad;
+        size_t recon_uv_cnt = w_pad * (h_pad >> 1);
+        for (int i = 0; i < 2; i++) {
+            e->av1_recon_y[i]  = (uint16_t *)calloc(recon_y_cnt, sizeof(uint16_t));
+            e->av1_recon_uv[i] = (uint16_t *)calloc(recon_uv_cnt, sizeof(uint16_t));
+            if (!e->av1_recon_y[i] || !e->av1_recon_uv[i]) {
+                enc_free_work(e);
+                return NV_ENC_ERR_OUT_OF_MEMORY;
+            }
         }
-        e->av.ctx=e->av.open(codec,w,h,e->fps_num,e->fps_den,e->rc_mode?-1:e->qp_inter_p,
-                            e->gop_len,e->rc_mode?(int)e->avg_bitrate:0);
-        if(!e->av.ctx) {
-            strcpy(e->last_err,"Could not initialize CPU codec");
-            return NV_ENC_ERR_UNSUPPORTED_DEVICE;
-        }
+        e->av1_ref_idx = 0;
         e->d_nv12_sz = ws.d_nv12_sz;
         if (e->cuda_ready && e->mem_alloc) {
             if (e->mem_alloc(&e->d_nv12, e->d_nv12_sz)) {
@@ -833,9 +955,11 @@ static int NVENCAPI gcl_nvEncInitializeEncoder(void *encoder, void *initParams) 
                 return NV_ENC_ERR_OUT_OF_MEMORY;
             }
         }
-        fprintf(stderr,"[GCL6 VIDEO] CPU encoder=libaom-av1 width=%u height=%u quality=%d gop=%u bitrate=%u\n",
-                w,h,e->rc_mode?-1:e->qp_inter_p,e->gop_len,e->rc_mode?e->avg_bitrate:0);
-        e->initialized=1;
+        if (getenv("GCL6_VIDEO_TRACE")) {
+            fprintf(stderr, "[GCL6 VIDEO] native Rust AV1 encoder width=%u height=%u gop=%u rc=%u qp=%d/%d bitrate=%u\n",
+                    w, h, e->gop_len, e->rc_mode, e->qp_intra, e->qp_inter_p, e->avg_bitrate);
+        }
+        e->initialized = 1;
         return NV_ENC_SUCCESS;
     }
 
@@ -941,7 +1065,8 @@ static int NVENCAPI gcl_nvEncCreateInputBuffer(void *encoder, void *p) {
         if (w == 0 || h == 0 || ((w | h) & 1U) != 0) return NV_ENC_ERR_INVALID_PARAM;
         pitch = w * 2U;
         cap = (size_t)pitch * (size_t)h * 3u / 2u;
-    } else if (!gcl_enc_validate_input_buffer_rs(e->codec == 1 ? 0 : e->codec, e->width, e->height, w, h, fmt, &pitch, &cap)) {
+        if (e->codec == 2) e->bit_depth = 10;
+    } else if (!gcl_enc_validate_input_buffer_rs((e->codec == 1 || e->codec == 2) ? 0 : e->codec, e->width, e->height, w, h, fmt, &pitch, &cap)) {
         return NV_ENC_ERR_INVALID_PARAM;
     }
     gcl_enc_buf_t *ib = (gcl_enc_buf_t *)calloc(1, sizeof(*ib));
@@ -1060,34 +1185,6 @@ static int gcl_enc_skip_sad_y(int qp, uint32_t rc_mode) {
     return gcl_enc_skip_sad_y_rs(qp, rc_mode);
 }
 
-static int enc_cpu_packet(gcl_enc_t *e,gcl_enc_buf_t *bs,const uint8_t *host,
-                          CUdeviceptr device,int pitch,uint32_t flags,uint32_t index,
-                          uint64_t ts,uint64_t duration,HANDLE event) {
-    int key=0;
-    if(!e->av.ctx || e->av.eos || pitch<e->width || pitch>65536) return NV_ENC_ERR_INVALID_PARAM;
-    if(!host) {
-        size_t bytes=(size_t)pitch*e->height*3/2;
-        if(!device || e->sync()) return NV_ENC_ERR_INVALID_PARAM;
-        if(bytes>e->av.capacity) {
-            void *next=realloc(e->av.host,bytes);
-            if(!next) return NV_ENC_ERR_OUT_OF_MEMORY;
-            e->av.host=next; e->av.capacity=bytes;
-        }
-        if(e->d2h(e->av.host,device,bytes)) return NV_ENC_ERR_INVALID_PARAM;
-        host=e->av.host;
-    }
-    int n=e->av.frame(e->av.ctx,host,pitch,!!(flags&3U),bs->data,(int)bs->cap,&key);
-    if(n<=0 || (size_t)n>bs->cap) {
-        snprintf(e->last_err,sizeof(e->last_err),"CPU encode failed (%d)",n);
-        return NV_ENC_ERR_INVALID_PARAM;
-    }
-    bs->sz=(size_t)n; bs->frame_idx=index; bs->timestamp=ts; bs->duration=duration;
-    bs->num_slices=1U; bs->pic_type=key?3U:0U; bs->avg_qp=e->rc_mode?0:e->qp_inter_p;
-    e->frame_num++;
-    if(event) SetEvent(event);
-    return NV_ENC_SUCCESS;
-}
-
 static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
     gcl_enc_t *e = (gcl_enc_t *)encoder;
     if (!e || !e->initialized || !p) return NV_ENC_ERR_INVALID_PTR;
@@ -1105,11 +1202,6 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
     HANDLE compEv     = *(HANDLE *)(b + 0x38);
     uint32_t picFmt   = *(uint32_t *)(b + 0x40);
     if (picFlags & 0x8U /* NV_ENC_PIC_FLAG_EOS */) {
-        if(e->codec == 2 && !e->av.eos) {
-            if(e->av.flush(e->av.ctx)!=0) return NV_ENC_ERR_INVALID_PARAM;
-            e->av.eos=1;
-            if(getenv("GCL6_VIDEO_TRACE")) fprintf(stderr,"[GCL6 VIDEO] CPU EOS frames=%d\n",e->frame_num);
-        }
         if (compEv) SetEvent(compEv);
         return NV_ENC_SUCCESS;
     }
@@ -1139,8 +1231,10 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
                 e->has_ref = 0;
             }
             e->bit_depth = 10;
+        } else if (e->codec == 2) {
+            e->bit_depth = 10;
         }
-    } else if (!gcl_enc_validate_pic_input_rs(e->codec == 1 ? 0 : e->codec, e->width, e->height, ib->width, ib->height,
+    } else if (!gcl_enc_validate_pic_input_rs((e->codec == 1 || e->codec == 2) ? 0 : e->codec, e->width, e->height, ib->width, ib->height,
                                               ib->fmt, ib->pitch, picFmt, (ib->is_registered && ib->pitch > 0) ? (int)ib->pitch : *(int *)(b + 0x0c), &pi)) {
         return NV_ENC_ERR_INVALID_PARAM;
     }
@@ -1148,17 +1242,39 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
     int in_pitch = pi.in_pitch;
     gcl_nvenc_trace_log("EncPic", (uint32_t)e->width, (uint32_t)e->height, (uint32_t)in_pitch, fmt, (uint32_t)(ib->is_registered | ((picFlags & 0xFFU) << 8)), (uint64_t)ib->dev_ptr);
 
-    if(e->codec == 2 && fmt==1U)
-        return enc_cpu_packet(e,bs,ib->is_registered?NULL:ib->data,ib->dev_ptr,
-                              in_pitch,picFlags,frameIdx,inTs,inDur,compEv);
+    const uint8_t *av1_y = NULL;
+    const uint8_t *av1_uv = NULL;
+    uint32_t av1_stride = 0;
+    int av1_bd = is_p010_in ? 10 : 8;
     CUdeviceptr y_va = 0, uv_va = 0;
     int y_pitch = in_pitch;
-    if (fmt == 0x01000000U || fmt == 0x10000000U || fmt == 0x100U || fmt == 0x10U) {
+    if (e->codec == 2 && (fmt == 1U || is_p010_in)) {
+        e->bit_depth = av1_bd;
+        if (!ib->is_registered) {
+            av1_y = ib->data;
+            av1_uv = ib->data + (size_t)in_pitch * (size_t)e->height;
+            av1_stride = (uint32_t)in_pitch;
+        } else {
+            size_t bytes = (size_t)in_pitch * (size_t)e->height * 3u / 2u;
+            if (!ib->dev_ptr || !e->cuda_ready || !e->sync || !e->d2h) return NV_ENC_ERR_INVALID_PARAM;
+            if (bytes > e->av1_host_cap) {
+                uint8_t *next = (uint8_t *)realloc(e->av1_host_frame, bytes);
+                if (!next) return NV_ENC_ERR_OUT_OF_MEMORY;
+                e->av1_host_frame = next;
+                e->av1_host_cap = bytes;
+            }
+            if (e->sync() || e->d2h(e->av1_host_frame, ib->dev_ptr, bytes)) return NV_ENC_ERR_INVALID_PARAM;
+            av1_y = e->av1_host_frame;
+            av1_uv = e->av1_host_frame + (size_t)in_pitch * (size_t)e->height;
+            av1_stride = (uint32_t)in_pitch;
+        }
+    } else if (fmt == 0x01000000U || fmt == 0x10000000U || fmt == 0x100U || fmt == 0x10U) {
         size_t need = pi.need_bytes;
         CUdeviceptr src_va = 0;
         if (ib->is_registered && ib->dev_ptr) {
             src_va = ib->dev_ptr;
         } else {
+            if (!e->cuda_ready || !e->mem_alloc || !e->h2d) return NV_ENC_ERR_INVALID_PARAM;
             if (need > e->d_raw_sz) {
                 if (e->d_raw) e->mem_free(e->d_raw);
                 if (e->mem_alloc(&e->d_raw, need) != 0) return NV_ENC_ERR_OUT_OF_MEMORY;
@@ -1184,6 +1300,22 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
             void *cargs[] = { &src_va, &in_pitch, &y_va, &y_pitch, &uv_va, &uv_p, &e->width, &e->height, &swap_uv };
             if (e->launch(e->fn_iyuv, gx, gy, 1, 16, 16, 1, 0, e->in_stream, cargs, NULL)) return NV_ENC_ERR_INVALID_PARAM;
         } else return NV_ENC_ERR_INVALID_PARAM;
+        if (e->codec == 2) {
+            size_t bytes = (size_t)y_pitch * (size_t)e->height * 3u / 2u;
+            if (!e->sync || !e->d2h) return NV_ENC_ERR_INVALID_PARAM;
+            if (bytes > e->av1_host_cap) {
+                uint8_t *next = (uint8_t *)realloc(e->av1_host_frame, bytes);
+                if (!next) return NV_ENC_ERR_OUT_OF_MEMORY;
+                e->av1_host_frame = next;
+                e->av1_host_cap = bytes;
+            }
+            if (e->sync() || e->d2h(e->av1_host_frame, y_va, bytes)) return NV_ENC_ERR_INVALID_PARAM;
+            av1_y = e->av1_host_frame;
+            av1_uv = e->av1_host_frame + (size_t)y_pitch * (size_t)e->height;
+            av1_stride = (uint32_t)y_pitch;
+            av1_bd = 8;
+            e->bit_depth = 8;
+        }
     } else if (ib->is_registered && ib->dev_ptr) {
         y_va = ib->dev_ptr;
         uv_va = y_va + (size_t)y_pitch * (size_t)e->height;
@@ -1204,41 +1336,113 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
         uv_va = y_va + (size_t)y_pitch * (size_t)e->height;
     }
 
-    if(e->codec == 2) return enc_cpu_packet(e,bs,NULL,y_va,y_pitch,picFlags,frameIdx,inTs,inDur,compEv);
     int use_2pass_plan = (e->has_2pass && e->has_lookahead &&
         (e->cfg_2pass.multi_pass != 0 || e->cfg_2pass.enable_lookahead != 0 || e->cfg_2pass.frame_interval_p > 1));
     gcl_enc_planned_frame_t planned;
     memset(&planned, 0, sizeof(planned));
     uint32_t eff_pic_flags = picFlags;
+    if (e->has_fine_cfg && gcl_nvenc_lookahead_take_idr_rs(&e->la_state)) {
+        eff_pic_flags |= 0x2U; /* Adaptive IDR on abrupt scene cut */
+    }
     if (use_2pass_plan) {
         gcl_enc_lookahead_entry_t la_in;
         memset(&la_in, 0, sizeof(la_in));
         la_in.display_order = e->la_display_order++;
         la_in.pts = (int64_t)inTs;
-        la_in.complexity_q8 = 256U;
-        la_in.force_idr = ((picFlags & 0x3U) != 0) ? 1U : 0U;
+        la_in.complexity_q8 = e->has_fine_cfg && e->la_state.rolling_complexity > 0
+            ? (uint32_t)(((uint64_t)e->la_state.last_avg_activity * 256ULL) / 1536ULL)
+            : 256U;
+        if (la_in.complexity_q8 < 64U) la_in.complexity_q8 = 64U;
+        if (la_in.complexity_q8 > 1024U) la_in.complexity_q8 = 1024U;
+        la_in.force_idr = ((eff_pic_flags & 0x3U) != 0) ? 1U : 0U;
         gcl_enc_lookahead_plan_sync_rs(&e->lookahead, &la_in, &planned);
         if (planned.pic_type == 3U /* PIC_TYPE_IDR */) {
             eff_pic_flags |= 0x2U;
         }
         uint64_t budget_bits = 0;
-        int32_t planned_qp = e->qp;
-        if (gcl_enc_2pass_plan_frame_rs(&e->rc_2pass, 256U, planned.pic_type, &budget_bits, &planned_qp)) {
-            e->qp = planned_qp;
+        int32_t planned_qp = e->base_rc_qp;
+        if (gcl_enc_2pass_plan_frame_rs(&e->rc_2pass, la_in.complexity_q8, planned.pic_type, &budget_bits, &planned_qp)) {
+            e->base_rc_qp = planned_qp;
         }
     }
     gcl_enc_frame_step_t step;
     gcl_enc_decide_frame_step_rs(eff_pic_flags, e->has_ref, e->gop_len, e->frame_in_gop, e->frame_num,
-                                 (e->fn_me != NULL || e->fn_sad != NULL) ? 1 : 0,
-                                 e->rc_mode, e->qp, e->qp_intra, e->qp_inter_p, &step);
+                                 (e->codec == 2 || e->fn_me != NULL || e->fn_sad != NULL) ? 1 : 0,
+                                 e->rc_mode, e->base_rc_qp, e->qp_intra, e->qp_inter_p, &step);
     e->cur_is_p = step.cur_is_p;
     e->frame_in_gop = step.frame_in_gop;
     e->frame_num = step.frame_num;
-    e->qp = step.qp;
+    int frame_qp = step.qp;
+    if (e->has_fine_cfg) {
+        int lo_qp = (e->rc_mode == 0U) ? 0 : e->fine_cfg.min_qp;
+        int hi_qp = (e->rc_mode == 0U) ? 51 : e->fine_cfg.max_qp;
+        frame_qp += e->fine_cfg.preset.qp_bias;
+        if (e->rc_mode != 0U && e->fine_cfg.enable_lookahead) {
+            frame_qp += e->la_state.last_qp_offset;
+        }
+        if (e->fine_cfg.enable_spatial_aq || e->fine_cfg.enable_temporal_aq) {
+            frame_qp = gcl_nvenc_aq_modulate_qp_rs(
+                frame_qp,
+                (int32_t)e->fine_cfg.enable_spatial_aq,
+                (uint32_t)e->fine_cfg.aq_strength,
+                (int32_t)e->fine_cfg.enable_temporal_aq,
+                e->la_state.last_avg_activity,
+                e->la_state.last_motion_ratio_q8,
+                lo_qp,
+                hi_qp);
+        } else {
+            if (frame_qp < lo_qp) frame_qp = lo_qp;
+            if (frame_qp > hi_qp) frame_qp = hi_qp;
+        }
+    }
+    e->qp = frame_qp;
+
+    size_t pos = 0;
+    uint32_t frame_non_skip = (uint32_t)e->total_mbs;
+    if (e->codec == 2) {
+        int q_raw = e->qp * 4;
+        if (q_raw < 4) q_raw = 4;
+        if (q_raw > 252) q_raw = 252;
+        uint32_t q_idx = (uint32_t)q_raw;
+        if (!av1_y || !av1_uv) return NV_ENC_ERR_INVALID_PARAM;
+        if (e->cur_is_p) {
+            int ref_i = e->av1_ref_idx & 1;
+            int rec_i = ref_i ^ 1;
+            pos = gcl_av1_encode_inter_frame_rs(
+                bs->data, bs->cap,
+                av1_y, av1_uv, av1_stride, av1_stride,
+                e->av1_recon_y[ref_i], e->av1_recon_uv[ref_i],
+                e->av1_recon_y[rec_i], e->av1_recon_uv[rec_i],
+                (uint32_t)e->width, (uint32_t)e->height,
+                (uint32_t)av1_bd, q_idx);
+            e->av1_ref_idx = rec_i;
+        } else {
+            pos = gcl_av1_encode_keyframe_rs(
+                bs->data, bs->cap,
+                av1_y, av1_uv, av1_stride, av1_stride,
+                (uint32_t)e->width, (uint32_t)e->height,
+                (uint32_t)av1_bd, q_idx,
+                e->av1_recon_y[0], e->av1_recon_uv[0]);
+            e->av1_ref_idx = 0;
+            e->has_ref = 1;
+        }
+        if (pos == 0 || pos > bs->cap) {
+            snprintf(e->last_err, sizeof(e->last_err), "AV1 encode failed (pos=%zu)", pos);
+            return NV_ENC_ERR_INVALID_PARAM;
+        }
+        goto post_encode;
+    }
+
+    uint32_t preset_skip_q8 = e->has_fine_cfg ? e->fine_cfg.preset.skip_scale_q8 : 256U;
+    uint32_t taq_skip_q8 = e->has_fine_cfg
+        ? gcl_nvenc_aq_skip_scale_rs((int32_t)e->fine_cfg.enable_temporal_aq, e->la_state.last_motion_ratio_q8)
+        : 256U;
+    uint64_t comb_skip_q8 = ((uint64_t)preset_skip_q8 * (uint64_t)taq_skip_q8) >> 8;
+    int me_radius = e->has_fine_cfg ? e->fine_cfg.preset.me_radius : 16;
+    int aq_str = (e->has_fine_cfg && e->fine_cfg.enable_spatial_aq) ? (int)e->fine_cfg.aq_strength : 0;
 
     LARGE_INTEGER prof_t0 = {0}, prof_t_gpu = {0}, prof_t_d2h = {0}, prof_t_end = {0};
     size_t frame_d2h_bytes = 0;
-    uint32_t frame_non_skip = (uint32_t)e->total_mbs;
     if (e->profile_enabled) QueryPerformanceCounter(&prof_t0);
 
     int uv_pitch = y_pitch;
@@ -1254,7 +1458,7 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
         size_t ref_y_bytes = (size_t)ref_p * (size_t)(e->mb_h * 16);
         if (e->cur_is_p) {
             e->hevc_poc = (e->hevc_poc + 1) & 0xFF;
-            if (use_compact) {
+            if (e->fn_zero_u32) {
                 void *zargs[] = { &e->d_non_skip_count };
                 if (e->launch(e->fn_zero_u32, 1, 1, 1, 1, 1, 1, 0, NULL, zargs, NULL) != 0)
                     return NV_ENC_ERR_INVALID_PARAM;
@@ -1263,7 +1467,8 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
             CUdeviceptr ref_uv = e->d_ref_nv12 + ref_y_bytes;
             CUdeviceptr rec_y = e->d_recon;
             CUdeviceptr rec_uv = e->d_recon + ref_y_bytes;
-            int thr_y = (gcl_enc_skip_sad_y(e->qp, e->rc_mode) >> 1) << (bd - 8);
+            int base_thr_y = (gcl_enc_skip_sad_y(e->qp, e->rc_mode) >> 1) << (bd - 8);
+            int thr_y = (int)(((uint64_t)base_thr_y * comb_skip_q8) >> 8);
             int thr_uv = thr_y >> 1;
             void *hargs[] = {
                 &y_va, &y_pitch, &uv_va, &uv_pitch,
@@ -1272,7 +1477,8 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
                 &e->d_y_ac, &e->d_uv_ac,
                 &e->d_mb_skip, &e->d_mb_mv,
                 &e->mb_w, &e->mb_h, &e->width, &e->height, &e->qp,
-                &thr_y, &thr_uv, &bd, &is_p010_in
+                &thr_y, &thr_uv, &bd, &is_p010_in,
+                &me_radius, &aq_str, &e->d_non_skip_count
             };
             if (e->launch(e->fn_hevc_inter, (unsigned)e->total_mbs, 1, 1, 32, 1, 1, 0, NULL, hargs, NULL) != 0)
                 return NV_ENC_ERR_INVALID_PARAM;
@@ -1305,7 +1511,7 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
         }
     } else if (e->cur_is_p && e->fn_me) {
         /* Phase 4: Single-pass GPU 3-step Motion Estimation + Skip/P_L0_16x16/I_16x16 + 4x4 FDCT/Quant! */
-        if (use_compact) {
+        if (e->fn_zero_u32) {
             void *zargs[] = { &e->d_non_skip_count };
             if (e->launch(e->fn_zero_u32, 1, 1, 1, 1, 1, 1, 0, NULL, zargs, NULL) != 0)
                 return NV_ENC_ERR_INVALID_PARAM;
@@ -1313,7 +1519,8 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
         CUdeviceptr ref_y = e->d_ref_nv12;
         int ref_p = e->d_recon ? e->mb_w * 16 : e->width;
         CUdeviceptr ref_uv = e->d_ref_nv12 + (size_t)ref_p * e->height;
-        int thr_y = gcl_enc_skip_sad_y(e->qp, e->rc_mode);
+        int base_thr_y = gcl_enc_skip_sad_y(e->qp, e->rc_mode);
+        int thr_y = (int)(((uint64_t)base_thr_y * comb_skip_q8) >> 8);
         int thr_uv = thr_y >> 1;
         void *margs[] = {
             &y_va, &y_pitch, &uv_va, &uv_pitch,
@@ -1321,7 +1528,8 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
             &e->d_y_ac, &e->d_y_dc, &e->d_uv_ac, &e->d_uv_dc,
             &e->d_mb_skip, &e->d_mb_mv,
             &e->mb_w, &e->mb_h, &e->width, &e->height, &e->qp,
-            &thr_y, &thr_uv
+            &thr_y, &thr_uv,
+            &me_radius, &aq_str, &e->d_non_skip_count
         };
         if (e->launch(e->fn_me, (unsigned)e->total_mbs, 1, 1, 32, 1, 1, 0, NULL, margs, NULL) != 0) {
             return NV_ENC_ERR_INVALID_PARAM;
@@ -1463,7 +1671,7 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
     if (e->work) WaitForThreadpoolWorkCallbacks(e->work,FALSE);
 
     /* OUTPUT_SPSPPS alone does not force an IDR. */
-    size_t pos = !step.emit_sps_pps ? 0 : (
+    pos = !step.emit_sps_pps ? 0 : (
         (e->codec == 1)
             ? gcl_hevc_write_vps_sps_pps(bs->data, bs->cap, e->width, e->height, e->fps_num, e->fps_den, e->bit_depth)
             : gcl_h264_write_sps_pps(bs->data, bs->cap, e->width, e->height, e->fps_num, e->fps_den)
@@ -1506,22 +1714,60 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
             e->prof_skip_pct_sum = e->prof_d2h_mb_sum = 0.0;
         }
     }
+post_encode:
     bs->sz = pos;
     bs->frame_idx = frameIdx;
-    bs->num_slices = (uint32_t)e->mb_h;
+    bs->num_slices = (e->codec == 2) ? 1U : (uint32_t)e->mb_h;
     bs->timestamp = inTs;
     bs->duration = inDur;
     bs->avg_qp = (uint32_t)e->qp;
     bs->pic_type = use_2pass_plan
         ? (e->cur_is_p ? planned.pic_type : 0x3U)
         : (e->cur_is_p ? 0x0U /* NV_ENC_PIC_TYPE_P */ : 0x3U /* NV_ENC_PIC_TYPE_IDR */);
-    /* Frame-level CBR/VBR QP feedback controller (Two-Pass VBV when enabled) */
-    if (e->has_2pass && (e->cfg_2pass.multi_pass != 0 || use_2pass_plan) && (e->rc_mode == 1U || e->rc_mode == 2U)) {
-        int next_qp = gcl_enc_2pass_commit_frame_rs(&e->rc_2pass, (uint64_t)pos * 8ULL, 256U, bs->pic_type == 0x3U);
-        if (next_qp >= 0) e->qp = next_qp;
-    } else {
-        e->qp = gcl_enc_adjust_frame_qp_rs(e->qp, e->rc_mode, e->avg_bitrate, e->fps_num, e->fps_den, pos);
+    /* Update Lookahead & Scene-Cut Analyzer with GPU-measured activity, SAD, skip_pct, and frame bytes */
+    uint32_t la_cx_q8 = 256U;
+    if (e->has_fine_cfg) {
+        uint16_t skip_pm = 0U;
+        uint32_t avg_act = e->la_state.last_avg_activity;
+        uint32_t avg_sad = (uint32_t)(pos >> 4);
+        if (e->cur_is_p && e->total_mbs > 0) {
+            uint32_t skipped = (uint32_t)e->total_mbs - frame_non_skip;
+            skip_pm = (uint16_t)((skipped * 1000U) / (uint32_t)e->total_mbs);
+            if (e->h_non_skip_count) {
+                uint32_t act_sum = e->h_non_skip_count[1];
+                uint32_t sad_sum = e->h_non_skip_count[2];
+                if (act_sum > 0U) avg_act = act_sum / (uint32_t)e->total_mbs;
+                if (sad_sum > 0U) avg_sad = sad_sum / (uint32_t)e->total_mbs;
+            }
+        }
+        uint32_t frame_cx = (uint32_t)(pos > 0xFFFFFFFFULL ? 0xFFFFFFFFU : pos);
+        if (frame_cx == 0U) frame_cx = 1U;
+        gcl_la_decision_t la_dec;
+        memset(&la_dec, 0, sizeof(la_dec));
+        if (gcl_nvenc_lookahead_update_rs(&e->la_state, skip_pm, frame_cx, avg_sad, avg_act,
+                                          !e->cur_is_p ? 1 : 0, &la_dec)) {
+            e->last_budget_scale_q8 = la_dec.budget_scale_q8;
+            if (e->la_state.rolling_complexity > 0U) {
+                uint64_t r = ((uint64_t)frame_cx * 256ULL) / (uint64_t)e->la_state.rolling_complexity;
+                if (r < 64ULL) r = 64ULL;
+                if (r > 1024ULL) r = 1024ULL;
+                la_cx_q8 = (uint32_t)r;
+            }
+        }
     }
+    /* Frame-level CBR/VBR QP feedback controller (Two-Pass VBV + Lookahead + maxBitRate) */
+    if (e->has_2pass && (e->cfg_2pass.multi_pass != 0 || use_2pass_plan) && (e->rc_mode == 1U || e->rc_mode == 2U)) {
+        int next_qp = gcl_enc_2pass_commit_frame_rs(&e->rc_2pass, (uint64_t)pos * 8ULL, la_cx_q8, bs->pic_type == 0x3U);
+        if (next_qp >= 0) e->base_rc_qp = next_qp;
+    } else if (e->has_fine_cfg) {
+        e->base_rc_qp = gcl_nvenc_adjust_frame_qp_fine_rs(
+            e->base_rc_qp, e->rc_mode, e->avg_bitrate, e->fine_cfg.max_bitrate,
+            e->fps_num, e->fps_den, pos, e->last_budget_scale_q8,
+            e->fine_cfg.min_qp, e->fine_cfg.max_qp);
+    } else {
+        e->base_rc_qp = gcl_enc_adjust_frame_qp_rs(e->base_rc_qp, e->rc_mode, e->avg_bitrate, e->fps_num, e->fps_den, pos);
+    }
+    e->qp = e->base_rc_qp;
     if (!e->cur_is_p) e->idr_id++;
     e->frame_in_gop++;
     if (compEv) SetEvent(compEv);
@@ -1564,11 +1810,11 @@ static int NVENCAPI gcl_nvEncGetSequenceParams(void *encoder, void *p) {
     uint32_t cap = *(uint32_t *)(b + 0x04);
     uint8_t *dst = *(uint8_t **)(b + 0x10);
     uint32_t *out_sz = *(uint32_t **)(b + 0x18);
-    if(e->codec == 2) {
-        if(!e->av.ctx || !dst || !out_sz || !cap || cap>INT_MAX) return NV_ENC_ERR_INVALID_PARAM;
-        int n=e->av.headers(e->av.ctx,dst,(int)cap);
-        if(n<=0 || (uint32_t)n>cap) return NV_ENC_ERR_INVALID_PARAM;
-        *out_sz=(uint32_t)n;
+    if (e->codec == 2) {
+        if (!dst || !cap) return NV_ENC_ERR_INVALID_PARAM;
+        size_t n = gcl_av1_write_seq_hdr_rs(dst, cap, (uint32_t)e->width, (uint32_t)e->height, (uint32_t)e->bit_depth);
+        if (!n || n > cap) return NV_ENC_ERR_INVALID_PARAM;
+        if (out_sz) *out_sz = (uint32_t)n;
         return NV_ENC_SUCCESS;
     }
     if (dst && cap) {
@@ -1584,7 +1830,6 @@ static int NVENCAPI gcl_nvEncGetSequenceParams(void *encoder, void *p) {
 static int NVENCAPI gcl_nvEncReconfigureEncoder(void *encoder, void *reconfigParams) {
     gcl_enc_t *e = (gcl_enc_t *)encoder;
     if (!e || !reconfigParams) return NV_ENC_ERR_INVALID_PTR;
-    if (e->codec == 2) return NV_ENC_ERR_UNSUPPORTED_DEVICE;
     /* NV_ENC_RECONFIGURE_PARAMS: +0x00 version(4), +0x08 NV_ENC_INITIALIZE_PARAMS reInitEncodeParams */
     uint8_t *ip = (uint8_t *)reconfigParams + 0x08;
     uint32_t w = *(uint32_t *)(ip + 0x24);
@@ -1596,6 +1841,8 @@ static int NVENCAPI gcl_nvEncReconfigureEncoder(void *encoder, void *reconfigPar
     uint32_t fd = *(uint32_t *)(ip + 0x38);
     if (fn) e->fps_num = fn;
     if (fd) e->fps_den = fd;
+    memcpy(e->preset_guid, ip + 0x14, 16);
+    e->tuning_info = *(uint32_t *)(ip + 0x88);
     uint32_t initFlags = *(uint32_t *)(ip + 0x44);
     int weighted_pred = (initFlags & 0x10U) ? 1 : 0;
     const uint8_t *encCfg = *(const uint8_t **)(ip + 0x58);

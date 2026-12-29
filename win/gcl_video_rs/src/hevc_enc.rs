@@ -1144,6 +1144,19 @@ pub fn encode_hevc_p_row_slice(
                 left_is_skip = true;
                 left_mvx = mvx;
                 left_mvy = mvy;
+            } else if has_res && mvx == mvp0_x && mvy == mvp0_y {
+                // Bit-exact Inter Merge 2Nx2N: merge_flag = 1 skips merge_idx (MaxNumMergeCand=1),
+                // MVD, MVP, and rqt_root_cbf (inferred 1 by ITU-T H.265 7.3.8.5)!
+                cabac.encode_bin(CTX_CU_SKIP + skip_ctx, 0);
+                cabac.encode_bin(CTX_PRED_MODE, 0);     // MODE_INTER
+                cabac.encode_bin(CTX_PART_MODE, 1);     // PART_2Nx2N
+                cabac.encode_bin(CTX_MERGE_FLAG, 1);    // merge_flag = 1
+                let y_slice = &y_q[idx * 256..(idx + 1) * 256];
+                let uv_slice = &uv_q[idx * 128..(idx + 1) * 128];
+                cabac.encode_transform_tree_16x16(y_slice, uv_slice);
+                left_is_skip = false;
+                left_mvx = mvx;
+                left_mvy = mvy;
             } else {
                 // Non-skip Inter 2Nx2N
                 cabac.encode_bin(CTX_CU_SKIP + skip_ctx, 0);

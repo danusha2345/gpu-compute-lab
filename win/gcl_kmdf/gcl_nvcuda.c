@@ -4004,24 +4004,36 @@ static int mlog_on(void) {
 static void ensure_um_doorbell(int dev) {
     if (dev < 0 || dev >= g_ndevs) return;
     gcl_drv_dev *dc = &g_devs[dev];
-    if (dc->is_wddm || dc->um_ready || !dc->hw_ready || getenv("GCL6_NO_UM_DOORBELL")) return;
+    if (dc->h == GCL_MOCK_WDDM_HANDLE || dc->um_ready || getenv("GCL6_NO_UM_DOORBELL")) return;
+    if (!dc->hw_ready && !dc->is_wddm) return;
     static volatile LONG g_um_tries[GCL_MAX_DEVS] = {0};
     if (InterlockedCompareExchange(&g_um_tries[dev], 0, 0) >= 3) return;
     int use_dev_cs = dc->dev_cs_init;
     if (use_dev_cs) EnterCriticalSection(&dc->dev_cs);
-    if (!dc->um_ready && dc->hw_ready && g_um_tries[dev] < 3) {
-        InterlockedIncrement(&g_um_tries[dev]);
-        DWORD um_ret = 0;
-        if (gcl_ioctl(dc->h, IOCTL_GCL6_MAP_DOORBELL, NULL, 0,
-                      &dc->um, sizeof(dc->um), &um_ret, NULL) &&
-            dc->um.magic == GCL6_MAGIC && dc->um.status == 1U) {
-            ++dc->um_epoch;
-            dc->um_ready = 1;
-            NLOG("[nvcuda] dev=%d zero-syscall UM doorbell ready rl=%u\n", dev, dc->um.runlist);
-        } else {
-            fprintf(stderr, "[nvcuda] dev=%d MAP_DOORBELL FAIL gle=%lu magic=0x%llx st=%u\n",
-                    dev, (unsigned long)GetLastError(), (unsigned long long)dc->um.magic, dc->um.status);
-            fflush(stderr);
+    if (!dc->um_ready && g_um_tries[dev] < 3) {
+        if (dc->is_wddm && !dc->hw_ready) {
+            uint64_t bhdr[8] = { GCL6_MAGIC, GCL6_OP_HW_BOOT, 0, 0, 0, 0, 0, 0 }, brep[8] = { 0 };
+            GCL6_REQ_PKT bpkt = { (uint64_t)(uintptr_t)bhdr, 64, 0, (uint64_t)(uintptr_t)brep, 64, 0, 0, 0, 0 };
+            DWORD bret = 0;
+            if (gcl_ioctl(dc->h, IOCTL_GCL6_REQ, &bpkt, sizeof(bpkt), &bpkt, sizeof(bpkt), &bret, NULL) && brep[2]) {
+                dc->hw_ready = 1ULL;
+            }
+        }
+        if (dc->hw_ready) {
+            InterlockedIncrement(&g_um_tries[dev]);
+            DWORD um_ret = 0;
+            if (gcl_ioctl(dc->h, IOCTL_GCL6_MAP_DOORBELL, NULL, 0,
+                          &dc->um, sizeof(dc->um), &um_ret, NULL) &&
+                dc->um.magic == GCL6_MAGIC && dc->um.status == 1U) {
+                ++dc->um_epoch;
+                dc->um_ready = 1;
+                if (dc->um.ce_ready) dc->ce2_ready = 1;
+                NLOG("[nvcuda] dev=%d zero-syscall UM doorbell ready rl=%u wddm=%d\n", dev, dc->um.runlist, dc->is_wddm);
+            } else {
+                fprintf(stderr, "[nvcuda] dev=%d MAP_DOORBELL FAIL gle=%lu magic=0x%llx st=%u wddm=%d\n",
+                        dev, (unsigned long)GetLastError(), (unsigned long long)dc->um.magic, dc->um.status, dc->is_wddm);
+                fflush(stderr);
+            }
         }
     }
     if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs);
@@ -4534,7 +4546,9 @@ static CUresult cuMemcpyHtoD_v2_impl(CUdeviceptr dstDevice, const void *srcHost,
         }
         if (!uva && !dc->sticky_err && dc->h2d_ring_host && dc->h2d_ring_va &&
             (hout.route == GCL_RS_H2D_ROUTE_RING_PP || hout.route == GCL_RS_H2D_ROUTE_RING_SINGLE || hout.route == GCL_RS_H2D_ROUTE_CE2_NB)) {
-            int use_pp = (hout.route == GCL_RS_H2D_ROUTE_RING_PP && ce2_um_live);
+            int use_pp = ((hout.route == GCL_RS_H2D_ROUTE_RING_PP ||
+                           (hout.route == GCL_RS_H2D_ROUTE_RING_SINGLE && ByteCount >= (512U << 10))) &&
+                          ce2_um_live);
             int max_bk = use_pp ? 2 : 1;
             for (int bk = 0; bk < max_bk; bk++) {
                 if (dc->h2d_ring_ce2_tag[bk] != 0U && dc->um_ready) {
@@ -4570,11 +4584,16 @@ static CUresult cuMemcpyHtoD_v2_impl(CUdeviceptr dstDevice, const void *srcHost,
                 size_t done = 0;
                 int ok_all = 1;
                 if (use_pp) {
+                    size_t pp_chunk = GCL_H2D_RING_BANK;
+                    if (ByteCount <= (1U << 20)) pp_chunk = (256U << 10);
+                    else if (ByteCount <= (8U << 20)) pp_chunk = (512U << 10);
+                    else pp_chunk = (2U << 20);
+                    if (pp_chunk > GCL_H2D_RING_BANK) pp_chunk = GCL_H2D_RING_BANK;
                     uint32_t bank = 0U;
                     uint32_t inflight_tag[2] = { 0U, 0U };
                     while (done < ByteCount) {
                         size_t ch = ByteCount - done;
-                        if (ch > GCL_H2D_RING_BANK) ch = GCL_H2D_RING_BANK;
+                        if (ch > pp_chunk) ch = pp_chunk;
                         if (inflight_tag[bank] != 0U) {
                             if (gcl_wait_ce2_tag(dc, inflight_tag[bank]) != CUDA_SUCCESS) {
                                 ok_all = 0;

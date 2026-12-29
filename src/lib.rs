@@ -16,6 +16,7 @@ mod identity;
 pub mod intel;
 #[path = "../kernel/intel_xe.rs"]
 pub mod intel_xe;
+pub mod media_asic;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod native_queue;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

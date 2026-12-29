@@ -413,9 +413,6 @@ pub fn encode_p_row_slice(
             continue;
         }
 
-        bw.ue(skip_run);
-        skip_run = 0;
-
         if mode == 2
             && let Some(mvs) = mb_mv
         {
@@ -466,6 +463,28 @@ pub fn encode_p_row_slice(
                 0
             };
             let cbp = cbp_l | (cbp_c << 4);
+
+            // Bit-exact P_Skip folding: in single-row slices (above MB unavailable),
+            // H.264 8.4.1.1 P_Skip always has MV=(0,0). Fold when cbp==0 and mv==(0,0)
+            // and left MV is also (0,0)/intra (matching decode_slice).
+            if cbp == 0 && mvx == 0 && mvy == 0 && (!has_left_inter || (cur_mv_x == 0 && cur_mv_y == 0)) {
+                skip_run += 1;
+                has_left_inter = true;
+                cur_mv_x = 0;
+                cur_mv_y = 0;
+                pred_y = 128;
+                pred_u0 = 128;
+                pred_u1 = 128;
+                pred_v0 = 128;
+                pred_v1 = 128;
+                left_y = [0; 4];
+                left_u = [0; 2];
+                left_v = [0; 2];
+                continue;
+            }
+
+            bw.ue(skip_run);
+            skip_run = 0;
 
             bw.ue(0);
             bw.se(mvx - mvp_x);
@@ -542,6 +561,8 @@ pub fn encode_p_row_slice(
         }
 
         // I_16x16 intra MB in P-slice
+        bw.ue(skip_run);
+        skip_run = 0;
         let my_ac = &y_ac[mb_idx * 256..(mb_idx + 1) * 256];
         let my_dc = &y_dc[mb_idx * 16..(mb_idx + 1) * 16];
         let muv_ac = &uv_ac[mb_idx * 128..(mb_idx + 1) * 128];

@@ -308,6 +308,21 @@ impl DeviceCaps {
         matches!(self.vendor, GpuVendor::Nvidia | GpuVendor::Amd | GpuVendor::Intel)
     }
 
+    /// Resolve the universal hardware media ASIC profile (NVDEC/NVENC, AMD VCN, Intel VDBOX)
+    /// from discovered PCI vendor/device IDs.
+    pub const fn media_asic_profile(&self) -> crate::media_asic::MediaAsicProfile {
+        crate::media_asic::MediaAsicProfile::from_pci(self.vendor.pci_id(), self.device_id)
+    }
+
+    /// Resolve the hardware media ASIC profile using `PMC_BOOT_0` on NVIDIA GPUs
+    /// (falling back to PCI classification for AMD and Intel).
+    pub const fn media_asic_profile_with_boot0(&self, boot0: u32) -> crate::media_asic::MediaAsicProfile {
+        match self.vendor {
+            GpuVendor::Nvidia => crate::media_asic::MediaAsicProfile::from_nvidia_boot0(boot0),
+            _ => self.media_asic_profile(),
+        }
+    }
+
     /// Build portable capability descriptors from discovered PCI + memory bounds.
     pub const fn from_probe(
         vendor_id: u16,
@@ -987,5 +1002,18 @@ mod tests {
         let xe_a = intel_vdbox_packets::pipe_mode_select(true, VideoCodec::Av1);
         assert_eq!(xe_a[0], intel_vdbox_packets::AVP_PIPE_MODE_SELECT);
         assert_eq!(xe_a[1], 1);
+    }
+
+    #[test]
+    fn device_caps_resolves_media_asic_profiles_for_all_vendors() {
+        let nv = DeviceCaps::from_probe(PCI_VENDOR_NVIDIA, 0x2684, 24 << 30, 24 << 30, 128, 100 << 10);
+        assert_eq!(nv.media_asic_profile().codename, "ad102");
+        assert_eq!(nv.media_asic_profile_with_boot0(0x1b20_00a1).codename, "gb202");
+
+        let amd = DeviceCaps::from_probe(PCI_VENDOR_AMD, 0x744c, 24 << 30, 24 << 30, 96, 64 << 10);
+        assert_eq!(amd.media_asic_profile().codename, "vcn4");
+
+        let intel = DeviceCaps::from_probe(PCI_VENDOR_INTEL, 0xe20c, 12 << 30, 12 << 30, 20, 128 << 10);
+        assert_eq!(intel.media_asic_profile().codename, "xe2");
     }
 }

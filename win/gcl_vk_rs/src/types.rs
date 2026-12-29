@@ -66,6 +66,40 @@ pub const VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2: u32 = 1_000_059_005;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2: u32 = 1_000_059_006;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES: u32 = 1_000_071_004;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT: u32 = 1_000_212_000;
+pub const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR: u32 = 1_000_150_000;
+pub const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR: u32 = 1_000_150_002;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR: u32 = 1_000_150_013;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR: u32 = 1_000_150_014;
+pub const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR: u32 = 1_000_150_017;
+pub const VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR: u32 = 1_000_150_020;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR: u32 = 1_000_347_000;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR: u32 = 1_000_347_001;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR: u32 = 1_000_348_013;
+
+// VK_KHR_acceleration_structure / VK_KHR_ray_tracing_pipeline constants
+pub type VkDeviceAddress = u64;
+pub type VkAccelerationStructureKHR = u64;
+
+pub const VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR: u32 = 0;
+pub const VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR: u32 = 1;
+pub const VK_ACCELERATION_STRUCTURE_TYPE_GENERIC_KHR: u32 = 2;
+
+pub const VK_ACCELERATION_STRUCTURE_BUILD_TYPE_HOST_KHR: u32 = 0;
+pub const VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR: u32 = 1;
+pub const VK_ACCELERATION_STRUCTURE_BUILD_TYPE_HOST_OR_DEVICE_KHR: u32 = 2;
+
+pub const VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR: u32 = 0;
+pub const VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR: u32 = 1;
+
+pub const VK_GEOMETRY_TYPE_TRIANGLES_KHR: u32 = 0;
+pub const VK_GEOMETRY_TYPE_AABBS_KHR: u32 = 1;
+pub const VK_GEOMETRY_TYPE_INSTANCES_KHR: u32 = 2;
+
+pub const VK_INDEX_TYPE_UINT16: u32 = 0;
+pub const VK_INDEX_TYPE_UINT32: u32 = 1;
+pub const VK_INDEX_TYPE_NONE_KHR: u32 = 1_000_165_000;
+
+pub const VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR: u32 = 1_000_165_000;
 
 // VkPhysicalDeviceType
 pub const VK_PHYSICAL_DEVICE_TYPE_OTHER: u32 = 0;
@@ -610,4 +644,56 @@ pub struct VkBufferCopy {
     pub src_offset: u64,
     pub dst_offset: u64,
     pub size: u64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct VkAccelerationStructureBuildSizesInfoKHR {
+    pub s_type: u32,
+    pub p_next: *mut c_void,
+    pub acceleration_structure_size: u64,
+    pub update_scratch_size: u64,
+    pub build_scratch_size: u64,
+}
+
+impl Default for VkAccelerationStructureBuildSizesInfoKHR {
+    fn default() -> Self {
+        Self {
+            s_type: VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR,
+            p_next: core::ptr::null_mut(),
+            acceleration_structure_size: 0,
+            update_scratch_size: 0,
+            build_scratch_size: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct VkPhysicalDeviceAccelerationStructurePropertiesKHR {
+    pub s_type: u32,
+    pub p_next: *mut c_void,
+    pub max_geometry_count: u64,
+    pub max_instance_count: u64,
+    pub max_primitive_count: u64,
+    pub max_per_stage_descriptor_acceleration_structures: u32,
+    pub max_per_stage_descriptor_update_after_bind_acceleration_structures: u32,
+    pub max_descriptor_set_acceleration_structures: u32,
+    pub max_descriptor_set_update_after_bind_acceleration_structures: u32,
+    pub min_acceleration_structure_scratch_offset_alignment: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct VkPhysicalDeviceRayTracingPipelinePropertiesKHR {
+    pub s_type: u32,
+    pub p_next: *mut c_void,
+    pub shader_group_handle_size: u32,
+    pub max_ray_recursion_depth: u32,
+    pub max_shader_group_stride: u32,
+    pub shader_group_base_alignment: u32,
+    pub shader_group_handle_capture_replay_size: u32,
+    pub max_ray_dispatch_invocation_count: u32,
+    pub shader_group_handle_alignment: u32,
+    pub max_ray_hit_attribute_size: u32,
 }

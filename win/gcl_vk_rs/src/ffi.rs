@@ -3,10 +3,11 @@
 use core::ffi::c_void;
 
 use crate::cuda_backend::{GLOBAL_CUDA, GclCudaVtable, GclVkCudaStats};
-use crate::device_db::{AdapterProfile, parse_pci_bdf};
+use crate::device_db::{AdapterProfile, enumerate_device_extensions_with_rt, parse_pci_bdf};
 use crate::dispatch::{
     lookup_device_proc, lookup_instance_proc, lookup_physical_device_proc, resolve_from_table,
 };
+use crate::rt_pipeline::{GLOBAL_RT, GclRayHit, Ray};
 use crate::spirv::GclSpirvInspection;
 use crate::spirv_to_ptx::{GclPtxMeta, PtxTranslateError, translate_spirv_to_ptx};
 use crate::state::{
@@ -14,8 +15,9 @@ use crate::state::{
 };
 use crate::types::{
     VK_ERROR_INITIALIZATION_FAILED, VK_ERROR_INVALID_SHADER_NV, VK_ERROR_OUT_OF_HOST_MEMORY,
-    VK_SUCCESS, VkBufferCopy, VkExtent3D, VkExtensionProperties, VkMemoryRequirements,
-    VkPhysicalDeviceFeatures, VkPhysicalDeviceFeatures2, VkPhysicalDeviceMemoryProperties,
+    VK_SUCCESS, VkAccelerationStructureBuildSizesInfoKHR, VkBufferCopy, VkExtent3D,
+    VkExtensionProperties, VkMemoryRequirements, VkPhysicalDeviceFeatures,
+    VkPhysicalDeviceFeatures2, VkPhysicalDeviceMemoryProperties,
     VkPhysicalDeviceMemoryProperties2, VkPhysicalDeviceProperties, VkPhysicalDeviceProperties2,
     VkQueueFamilyProperties, VkQueueFamilyProperties2, VkResult,
 };
@@ -181,7 +183,7 @@ pub unsafe extern "C" fn gcl_vk_enumerate_device_extensions(
     count_ptr: *mut u32,
     props_ptr: *mut VkExtensionProperties,
 ) -> VkResult {
-    VkState::enumerate_extensions(DEVICE_EXTENSIONS, count_ptr, props_ptr)
+    enumerate_device_extensions_with_rt(DEVICE_EXTENSIONS, count_ptr, props_ptr)
 }
 
 #[unsafe(no_mangle)]
@@ -1155,4 +1157,122 @@ pub unsafe extern "C" fn gcl_vk_cmd_draw(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_vk_cmd_end_render_pass(cmd: *mut c_void) -> VkResult {
     GLOBAL_VK.with_lock(|st| st.cmd_end_render_pass(cmd))
+}
+
+// ============================================================================
+// VK_KHR_acceleration_structure / VK_KHR_ray_tracing_pipeline / VK_KHR_ray_query
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_get_as_build_sizes_khr(
+    device: *const c_void,
+    build_type: u32,
+    as_type: u32,
+    primitive_count: u32,
+    out_sizes: *mut VkAccelerationStructureBuildSizesInfoKHR,
+) -> VkResult {
+    if device.is_null() || out_sizes.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    GLOBAL_RT.with_lock(|rt| {
+        rt.compute_build_sizes(build_type, as_type, primitive_count, unsafe {
+            &mut *out_sizes
+        });
+    });
+    VK_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_create_as_khr(
+    device: *const c_void,
+    as_type: u32,
+    buffer: u64,
+    offset: u64,
+    size: u64,
+    out_as: *mut u64,
+) -> VkResult {
+    if device.is_null() || out_as.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    GLOBAL_RT.with_lock(|rt| match rt.create_as(as_type, buffer, offset, size) {
+        Ok(handle) => {
+            unsafe { *out_as = handle };
+            VK_SUCCESS
+        }
+        Err(rc) => rc,
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_destroy_as_khr(device: *const c_void, accel: u64) {
+    if device.is_null() || accel == 0 {
+        return;
+    }
+    GLOBAL_RT.with_lock(|rt| rt.destroy_as(accel));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_get_as_device_address_khr(
+    device: *const c_void,
+    accel: u64,
+) -> u64 {
+    if device.is_null() || accel == 0 {
+        return 0;
+    }
+    GLOBAL_RT.with_lock(|rt| rt.get_device_address(accel))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_build_as_host_khr(
+    device: *const c_void,
+    accel: u64,
+    vertices_xyz: *const f32,
+    vertex_count: u32,
+    vertex_stride_bytes: u32,
+    indices: *const u32,
+    index_count: u32,
+) -> VkResult {
+    if device.is_null() || accel == 0 || vertices_xyz.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    GLOBAL_RT.with_lock(|rt| unsafe {
+        rt.build_as_host(
+            accel,
+            vertices_xyz,
+            vertex_count,
+            vertex_stride_bytes,
+            indices,
+            index_count,
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_trace_ray_test_khr(
+    device: *const c_void,
+    accel: u64,
+    origin: *const f32,
+    dir: *const f32,
+    t_min: f32,
+    t_max: f32,
+    out_hit: *mut GclRayHit,
+) -> VkResult {
+    if device.is_null() || accel == 0 || origin.is_null() || dir.is_null() || out_hit.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let ray = unsafe {
+        Ray {
+            origin: [*origin, *origin.add(1), *origin.add(2)],
+            dir: [*dir, *dir.add(1), *dir.add(2)],
+            t_min,
+            t_max,
+        }
+    };
+    GLOBAL_RT.with_lock(|rt| match rt.trace_ray(accel, &ray) {
+        Ok(hit) => {
+            unsafe { *out_hit = hit };
+            VK_SUCCESS
+        }
+        Err(rc) => rc,
+    })
 }

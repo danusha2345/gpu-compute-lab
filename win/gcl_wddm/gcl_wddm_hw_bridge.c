@@ -8,7 +8,7 @@
  * NotifySurpriseRemoval.
  */
 
-#include <ntddk.h>
+#include <ntifs.h>
 #include <dispmprt.h>
 #include "../gcl_kmdf/gcl_hw.h"
 #include "../../kernel/gcl_rs.h"
@@ -104,6 +104,7 @@ static volatile LONG g_GclWddmNextVaOrdinal = 0;
 typedef struct _GCL_WDDM_HW_STATE {
     KMUTEX                     Lock;
     DXGKRNL_INTERFACE          DxgkInterface;
+    SIZE_T                     Bar0Len;
     PUCHAR                     Bar1Va;
     SIZE_T                     Bar1MappedLen;
     ULONGLONG                  FallbackVramBytes;
@@ -118,6 +119,12 @@ typedef struct _GCL_WDDM_HW_STATE {
     PVOID                     *GraphOwners;
     volatile LONG              ActiveGraphCount;
     GCL6_LAUNCH_EX            *BatchItems;
+    PMDL                       UmMdls[7];
+    PVOID                      UmVas[7];
+    PVOID                      UmSecBases[7];
+    PEPROCESS                  UmProcess;
+    BOOLEAN                    UmMapped;
+    volatile LONG              UmMappedFlag;
     GCL_HW_CTX                 Hw;
 } GCL_WDDM_HW_STATE, *PGCL_WDDM_HW_STATE;
 
@@ -247,6 +254,163 @@ GclWddmHwFreeUvaPin(
 }
 
 static VOID
+GclWddmHwUnmapUmDoorbell(
+    _Inout_ PGCL_WDDM_HW_STATE State
+    )
+{
+    ULONG i;
+    PEPROCESS owner;
+    BOOLEAN attached = FALSE;
+    BOOLEAN canUnmap = FALSE;
+    KAPC_STATE apcState;
+
+    if (State == NULL || !State->UmMapped) {
+        return;
+    }
+
+    owner = State->UmProcess;
+    if (owner != NULL) {
+        if (PsGetCurrentProcess() == owner) {
+            canUnmap = TRUE;
+        } else if (KeGetCurrentIrql() < DISPATCH_LEVEL &&
+                   PsGetProcessExitStatus(owner) == STATUS_PENDING) {
+            KeStackAttachProcess(owner, &apcState);
+            attached = TRUE;
+            canUnmap = TRUE;
+        }
+    } else {
+        canUnmap = TRUE;
+    }
+
+    for (i = 0u; i < 7u; ++i) {
+        if (State->UmSecBases[i] != NULL) {
+            if (canUnmap && KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                (VOID)ZwUnmapViewOfSection(ZwCurrentProcess(), State->UmSecBases[i]);
+            }
+            State->UmSecBases[i] = NULL;
+            State->UmVas[i] = NULL;
+        } else {
+            if (canUnmap && State->UmVas[i] != NULL && State->UmMdls[i] != NULL) {
+                MmUnmapLockedPages(State->UmVas[i], State->UmMdls[i]);
+            }
+            if (State->UmMdls[i] != NULL) {
+                IoFreeMdl(State->UmMdls[i]);
+            }
+            State->UmVas[i] = NULL;
+            State->UmMdls[i] = NULL;
+        }
+    }
+
+    if (attached) {
+        KeUnstackDetachProcess(&apcState);
+    }
+    if (owner != NULL) {
+        ObDereferenceObject(owner);
+        State->UmProcess = NULL;
+    }
+    State->UmMapped = FALSE;
+    InterlockedExchange(&State->UmMappedFlag, 0);
+}
+
+static PVOID
+GclWddmHwMapMmioRegion(
+    _In_ ULONGLONG PhysAddr,
+    _In_ SIZE_T Bytes,
+    _In_ ULONGLONG Bar0Pa,
+    _In_ SIZE_T Bar0Len,
+    _Out_ PVOID *BaseOut
+    )
+{
+    UNICODE_STRING physName;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE hPhys = NULL;
+    NTSTATUS st;
+    ULONGLONG alignedPa;
+    SIZE_T offsetInView;
+    SIZE_T viewSize;
+    LARGE_INTEGER secOff;
+    PVOID base = NULL;
+    struct gcl_rs_ioctl_mmio_view_plan viewPlan;
+
+    *BaseOut = NULL;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return NULL;
+    }
+    if (gcl_rs_ioctl_plan_mmio_view(PhysAddr, Bytes, Bar0Pa, Bar0Len, &viewPlan) != GCL_RS_IOCTL_OK) {
+        return NULL;
+    }
+    alignedPa = viewPlan.aligned_pa;
+    offsetInView = viewPlan.offset_in_view;
+    viewSize = viewPlan.view_size;
+
+    RtlInitUnicodeString(&physName, L"\\Device\\PhysicalMemory");
+    InitializeObjectAttributes(&oa, &physName, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    st = ZwOpenSection(&hPhys, SECTION_MAP_READ | SECTION_MAP_WRITE, &oa);
+    if (!NT_SUCCESS(st)) {
+        return NULL;
+    }
+
+    secOff.QuadPart = (LONGLONG)alignedPa;
+    st = ZwMapViewOfSection(
+        hPhys,
+        ZwCurrentProcess(),
+        &base,
+        0,
+        0,
+        &secOff,
+        &viewSize,
+        ViewUnmap,
+        0,
+        PAGE_READWRITE | PAGE_NOCACHE);
+    ZwClose(hPhys);
+    if (!NT_SUCCESS(st) || base == NULL) {
+        return NULL;
+    }
+
+    if ((ULONGLONG)secOff.QuadPart > PhysAddr ||
+        (PhysAddr - (ULONGLONG)secOff.QuadPart) + Bytes > viewSize) {
+        (VOID)ZwUnmapViewOfSection(ZwCurrentProcess(), base);
+        return NULL;
+    }
+    offsetInView = (SIZE_T)(PhysAddr - (ULONGLONG)secOff.QuadPart);
+    *BaseOut = base;
+    return (PUCHAR)base + offsetInView;
+}
+
+static PVOID
+GclWddmHwMapRegion(
+    _In_ PVOID Kva,
+    _In_ SIZE_T Bytes,
+    _In_ MEMORY_CACHING_TYPE CacheType,
+    _Out_ PMDL *MdlOut
+    )
+{
+    PMDL mdl;
+    PVOID uva = NULL;
+
+    *MdlOut = NULL;
+    if (Kva == NULL || Bytes == 0u) {
+        return NULL;
+    }
+    mdl = IoAllocateMdl(Kva, (ULONG)Bytes, FALSE, FALSE, NULL);
+    if (mdl == NULL) {
+        return NULL;
+    }
+    MmBuildMdlForNonPagedPool(mdl);
+    __try {
+        uva = MmMapLockedPagesSpecifyCache(mdl, UserMode, CacheType, NULL, FALSE, NormalPagePriority);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        uva = NULL;
+    }
+    if (uva == NULL) {
+        IoFreeMdl(mdl);
+        return NULL;
+    }
+    *MdlOut = mdl;
+    return uva;
+}
+
+static VOID
 GclWddmHwFreeState(
     _In_ _Post_invalid_ PGCL_WDDM_HW_STATE State
     )
@@ -257,10 +421,15 @@ GclWddmHwFreeState(
         return;
     }
 
+    if (State->Hw.HwReady && (State->UvaPins != NULL || State->UmMapped)) {
+        (VOID)GclHwWaitPending(&State->Hw);
+    }
+
+    if (State->UmMapped) {
+        GclWddmHwUnmapUmDoorbell(State);
+    }
+
     if (State->UvaPins != NULL) {
-        if (State->Hw.HwReady) {
-            (VOID)GclHwWaitPending(&State->Hw);
-        }
         for (i = 0u; i < GCL_WDDM_MAX_UVA_PINS; ++i) {
             if (State->UvaPins[i].Used) {
                 GclWddmHwFreeUvaPin(State, i, TRUE);
@@ -362,6 +531,7 @@ GclWddmHwEnsureState(
 
     KeInitializeMutex(&state->Lock, 0u);
     state->DxgkInterface     = InitInfo->DxgkInterface;
+    state->Bar0Len           = InitInfo->Bar0Len ? InitInfo->Bar0Len : (SIZE_T)InitInfo->Bar0MappedLen;
     state->FallbackVramBytes = InitInfo->VramBytes;
 
     state->Bufs = (GCL_WDDM_BUF *)ExAllocatePool2(
@@ -493,16 +663,21 @@ GclWddmHwCleanupProcess(
     ULONG i;
     BOOLEAN hasUvaMatch = FALSE;
     BOOLEAN hasGraphMatch = FALSE;
+    BOOLEAN hasUmMatch = FALSE;
 
     if (state == NULL || ExitingProc == NULL) {
         return;
     }
     if (InterlockedCompareExchange(&state->ActiveUvaPinCount, 0, 0) <= 0 &&
-        InterlockedCompareExchange(&state->ActiveGraphCount, 0, 0) <= 0) {
+        InterlockedCompareExchange(&state->ActiveGraphCount, 0, 0) <= 0 &&
+        InterlockedCompareExchange(&state->UmMappedFlag, 0, 0) == 0) {
         return;
     }
 
     KeWaitForSingleObject(&state->Lock, Executive, KernelMode, FALSE, NULL);
+    if (state->UmMapped && state->UmProcess == ExitingProc) {
+        hasUmMatch = TRUE;
+    }
     if (state->UvaPins != NULL) {
         for (i = 0u; i < GCL_WDDM_MAX_UVA_PINS; ++i) {
             if (state->UvaPins[i].Used && state->UvaPins[i].Owner == (PVOID)ExitingProc) {
@@ -519,12 +694,15 @@ GclWddmHwCleanupProcess(
             }
         }
     }
-    if (hasUvaMatch || hasGraphMatch) {
+    if (hasUvaMatch || hasGraphMatch || hasUmMatch) {
         BOOLEAN dmaQuiesced = TRUE;
         if (state->Hw.HwReady) {
             if (!NT_SUCCESS(GclHwWaitPending(&state->Hw))) {
                 dmaQuiesced = FALSE;
             }
+        }
+        if (hasUmMatch) {
+            GclWddmHwUnmapUmDoorbell(state);
         }
         if (hasUvaMatch && state->UvaPins != NULL) {
             for (i = 0u; i < GCL_WDDM_MAX_UVA_PINS; ++i) {
@@ -1169,6 +1347,9 @@ GclWddmHwHandleReq(
 
     case GCL6_OP_RESET_CHANNEL:
         status = GclHwResetChannel(&State->Hw);
+        if (NT_SUCCESS(status)) {
+            GclHwPublishUmState(&State->Hw);
+        }
         rep[2] = NT_SUCCESS(status) ? 1ULL : 0ULL;
         break;
 
@@ -1706,6 +1887,153 @@ GclWddmHwHandleVramXfer(
     return status;
 }
 
+static NTSTATUS
+GclWddmHwHandleMapDoorbell(
+    _Inout_ PGCL_WDDM_HW_STATE State,
+    _Out_ GCL6_UM_DOORBELL *Um
+    )
+{
+    ULONGLONG paUserd;
+    ULONG selUserd;
+    ULONG userdPageOff;
+    ULONG gpPutOff;
+    ULONG dbPageOff;
+    ULONG dbOff;
+    SIZE_T bar0Len;
+    PVOID kvas[7];
+    SIZE_T lens[7];
+    MEMORY_CACHING_TYPE cts[7];
+    ULONG i;
+    BOOLEAN ok = TRUE;
+    PEPROCESS curProc = PsGetCurrentProcess();
+
+    GclWddmHwEnsureBootedIfNeeded(State);
+    if (!State->Hw.HwReady || State->Hw.Bar0 == NULL) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    if (State->UmMapped) {
+        if (State->UmProcess == curProc) {
+            paUserd = State->Hw.ApAddr[1];
+            selUserd = (ULONG)((paUserd & ~(ULONGLONG)(1048576ULL - 1ULL)) >> 16);
+            gpPutOff = (ULONG)(paUserd & 0xFFFULL) + GCL_GP_PUT;
+            dbOff = GCL_DOORBELL & 0xFFFULL;
+            GclHwPublishUmState(&State->Hw);
+            RtlZeroMemory(Um, sizeof(*Um));
+            Um->magic = GCL6_MAGIC;
+            Um->cb0_va = (ULONGLONG)(ULONG_PTR)State->UmVas[0];
+            Um->qmd0_va = (ULONGLONG)(ULONG_PTR)State->UmVas[1];
+            Um->sem_va = (ULONGLONG)(ULONG_PTR)State->UmVas[2];
+            Um->ring_va = (ULONGLONG)(ULONG_PTR)State->UmVas[3];
+            Um->userd_va = (ULONGLONG)(ULONG_PTR)State->UmVas[4];
+            Um->doorbell_va = (ULONGLONG)(ULONG_PTR)State->UmVas[5];
+            Um->userd_sel = selUserd;
+            Um->gp_put_off = gpPutOff;
+            Um->doorbell_off = dbOff;
+            Um->runlist = State->Hw.Runlist;
+            Um->last_window = State->Hw.LastWindow;
+            Um->status = 1u;
+            Um->push_va = (ULONGLONG)(ULONG_PTR)State->UmVas[6];
+            Um->cb_bytes = (ULONG)((SIZE_T)GCL_BATCH_SLOTS * GCL_CB_SLOT_BYTES);
+            Um->qmd_bytes = (ULONG)((SIZE_T)GCL_BATCH_SLOTS * GCL_PG);
+            Um->push_bytes = (ULONG)(32u * PAGE_SIZE);
+            Um->ce_ready = (State->Hw.CeReady && !State->Hw.CeDisabled) ? 1u : 0u;
+            return STATUS_SUCCESS;
+        }
+        if (State->UmProcess != NULL && PsGetProcessExitStatus(State->UmProcess) != STATUS_PENDING) {
+            (VOID)GclHwWaitPending(&State->Hw);
+            GclWddmHwUnmapUmDoorbell(State);
+        } else {
+            return STATUS_DEVICE_BUSY;
+        }
+    }
+
+    (VOID)GclHwEnsureCopyCode(&State->Hw);
+    paUserd = State->Hw.ApAddr[1];
+    selUserd = (ULONG)((paUserd & ~(ULONGLONG)(1048576ULL - 1ULL)) >> 16);
+    userdPageOff = GCL_APERTURE + (ULONG)(paUserd & (1048576ULL - 1ULL) & ~0xFFFULL);
+    gpPutOff = (ULONG)(paUserd & 0xFFFULL) + GCL_GP_PUT;
+    dbPageOff = GCL_DOORBELL & ~0xFFFULL;
+    dbOff = GCL_DOORBELL & 0xFFFULL;
+    bar0Len = State->Bar0Len ? State->Bar0Len : State->Hw.Bar0Len;
+
+    kvas[0] = State->Hw.KernelCbBuf.Cpu;
+    kvas[1] = State->Hw.KernelQmdBuf.Cpu;
+    kvas[2] = State->Hw.KernelSemBuf.Cpu;
+    kvas[3] = State->Hw.ImageBuf.Cpu + 5u * GCL_PG;
+    kvas[4] = NULL;
+    kvas[5] = NULL;
+    kvas[6] = State->Hw.KernelPushBuf.Cpu;
+    lens[0] = (SIZE_T)GCL_BATCH_SLOTS * GCL_CB_SLOT_BYTES;
+    lens[1] = (SIZE_T)GCL_BATCH_SLOTS * GCL_PG;
+    lens[2] = PAGE_SIZE;
+    lens[3] = PAGE_SIZE;
+    lens[4] = PAGE_SIZE;
+    lens[5] = PAGE_SIZE;
+    lens[6] = 32u * PAGE_SIZE;
+    cts[0] = MmCached; cts[1] = MmCached; cts[2] = MmCached; cts[3] = MmCached;
+    cts[4] = MmNonCached; cts[5] = MmNonCached; cts[6] = MmCached;
+
+    if (State->UmProcess != NULL) {
+        ObDereferenceObject(State->UmProcess);
+        State->UmProcess = NULL;
+    }
+    State->UmProcess = curProc;
+    ObReferenceObject(State->UmProcess);
+
+    for (i = 0u; i < 7u; ++i) {
+        if (i == 4u || i == 5u) {
+            ULONGLONG pageOff = (i == 4u) ? (ULONGLONG)userdPageOff : (ULONGLONG)dbPageOff;
+            if (!State->Hw.Bar0Pa || pageOff > bar0Len || lens[i] > bar0Len - pageOff) {
+                ok = FALSE;
+                break;
+            }
+            State->UmVas[i] = GclWddmHwMapMmioRegion(
+                State->Hw.Bar0Pa + pageOff,
+                lens[i],
+                State->Hw.Bar0Pa,
+                bar0Len,
+                &State->UmSecBases[i]);
+        } else {
+            State->UmVas[i] = GclWddmHwMapRegion(kvas[i], lens[i], cts[i], &State->UmMdls[i]);
+        }
+        if (State->UmVas[i] == NULL) {
+            ok = FALSE;
+            break;
+        }
+    }
+
+    if (ok) {
+        GclHwPublishUmState(&State->Hw);
+        State->UmMapped = TRUE;
+        InterlockedExchange(&State->UmMappedFlag, 1);
+        RtlZeroMemory(Um, sizeof(*Um));
+        Um->magic = GCL6_MAGIC;
+        Um->cb0_va = (ULONGLONG)(ULONG_PTR)State->UmVas[0];
+        Um->qmd0_va = (ULONGLONG)(ULONG_PTR)State->UmVas[1];
+        Um->sem_va = (ULONGLONG)(ULONG_PTR)State->UmVas[2];
+        Um->ring_va = (ULONGLONG)(ULONG_PTR)State->UmVas[3];
+        Um->userd_va = (ULONGLONG)(ULONG_PTR)State->UmVas[4];
+        Um->doorbell_va = (ULONGLONG)(ULONG_PTR)State->UmVas[5];
+        Um->userd_sel = selUserd;
+        Um->gp_put_off = gpPutOff;
+        Um->doorbell_off = dbOff;
+        Um->runlist = State->Hw.Runlist;
+        Um->last_window = State->Hw.LastWindow;
+        Um->status = 1u;
+        Um->push_va = (ULONGLONG)(ULONG_PTR)State->UmVas[6];
+        Um->cb_bytes = (ULONG)lens[0];
+        Um->qmd_bytes = (ULONG)lens[1];
+        Um->push_bytes = (ULONG)lens[6];
+        Um->ce_ready = (State->Hw.CeReady && !State->Hw.CeDisabled) ? 1u : 0u;
+        return STATUS_SUCCESS;
+    }
+
+    State->UmMapped = TRUE;
+    GclWddmHwUnmapUmDoorbell(State);
+    return STATUS_INSUFFICIENT_RESOURCES;
+}
+
 NTSTATUS
 GclWddmHwBridgeDispatch(
     _Inout_ PVOID *BridgeCtxPtr,
@@ -1731,6 +2059,7 @@ GclWddmHwBridgeDispatch(
     case IOCTL_GCL6_LAUNCH_FAST:
     case IOCTL_GCL6_LAUNCH_BATCH:
     case IOCTL_GCL6_VRAM_XFER:
+    case IOCTL_GCL6_MAP_DOORBELL:
         break;
     default:
         return STATUS_NOT_SUPPORTED;
@@ -1793,6 +2122,19 @@ GclWddmHwBridgeDispatch(
             status = GclWddmHwHandleVramXfer(state, xf, InBytes);
             if (BytesWritten != NULL) {
                 *BytesWritten = (ULONG)sizeof(GCL6_VRAM_XFER);
+            }
+        }
+        break;
+    }
+
+    case IOCTL_GCL6_MAP_DOORBELL: {
+        GCL6_UM_DOORBELL *um = (GCL6_UM_DOORBELL *)OutBuf;
+        if (um == NULL || OutBytes < sizeof(GCL6_UM_DOORBELL)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+        } else {
+            status = GclWddmHwHandleMapDoorbell(state, um);
+            if (NT_SUCCESS(status) && BytesWritten != NULL) {
+                *BytesWritten = (ULONG)sizeof(GCL6_UM_DOORBELL);
             }
         }
         break;

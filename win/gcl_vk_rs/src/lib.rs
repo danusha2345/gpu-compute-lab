@@ -5,6 +5,7 @@ pub mod device_db;
 pub mod dispatch;
 pub mod ffi;
 pub mod raster;
+pub mod rt_pipeline;
 pub mod spirv;
 pub mod spirv_to_ptx;
 pub mod state;
@@ -2723,5 +2724,262 @@ mod tests {
         let before_free = MOCK_FREE_CNT.load(Ordering::Relaxed);
         cuda.on_destroy_device(dev);
         assert_eq!(MOCK_FREE_CNT.load(Ordering::Relaxed) - before_free, 2);
+    }
+
+    #[test]
+    fn test_rt_01_multi_vendor_hw_caps() {
+        use crate::rt_pipeline::{RtArchKind, RtHardwareCaps};
+
+        // NVIDIA Turing (Gen 1) -> Ampere (Gen 2) -> Ada (Gen 3) -> Blackwell (Gen 4)
+        let turing = RtHardwareCaps::for_adapter(VENDOR_ID_NVIDIA, 0x1E04);
+        assert_eq!(turing.arch, RtArchKind::NvidiaTuringRtGen1);
+        assert_eq!(turing.rt_core_gen, 1);
+        assert_eq!(turing.shader_group_handle_size, 32);
+        assert_eq!(turing.max_ray_recursion_depth, 31);
+        assert_eq!(turing.min_acceleration_structure_scratch_offset_alignment, 128);
+        assert_eq!(turing.supports_opacity_micromap, 0);
+
+        let ampere = RtHardwareCaps::for_adapter(VENDOR_ID_NVIDIA, 0x2204);
+        assert_eq!(ampere.arch, RtArchKind::NvidiaAmpereRtGen2);
+        assert_eq!(ampere.rt_core_gen, 2);
+
+        let ada = RtHardwareCaps::for_adapter(VENDOR_ID_NVIDIA, 0x2684);
+        assert_eq!(ada.arch, RtArchKind::NvidiaAdaRtGen3);
+        assert_eq!(ada.rt_core_gen, 3);
+        assert_eq!(ada.supports_opacity_micromap, 1);
+        assert_eq!(ada.supports_shader_execution_reordering, 1);
+
+        let blackwell = RtHardwareCaps::for_adapter(VENDOR_ID_NVIDIA, 0x2900);
+        assert_eq!(blackwell.arch, RtArchKind::NvidiaBlackwellRtGen4);
+        assert_eq!(blackwell.rt_core_gen, 4);
+        assert_eq!(blackwell.supports_linear_swept_spheres, 1);
+
+        // AMD RDNA2..4 Ray Accelerators
+        let rdna2 = RtHardwareCaps::for_adapter(VENDOR_ID_AMD, 0x73BF);
+        assert_eq!(rdna2.arch, RtArchKind::AmdRdna2RaGen1);
+        assert_eq!(rdna2.rt_core_gen, 1);
+
+        let rdna3 = RtHardwareCaps::for_adapter(VENDOR_ID_AMD, 0x744C);
+        assert_eq!(rdna3.arch, RtArchKind::AmdRdna3RaGen2);
+        assert_eq!(rdna3.rt_core_gen, 2);
+
+        let rdna4 = RtHardwareCaps::for_adapter(VENDOR_ID_AMD, 0x7550);
+        assert_eq!(rdna4.arch, RtArchKind::AmdRdna4RaGen3);
+        assert_eq!(rdna4.rt_core_gen, 3);
+        assert_eq!(rdna4.supports_opacity_micromap, 1);
+
+        // Intel Xe / Xe2 RTU
+        let xe1 = RtHardwareCaps::for_adapter(VENDOR_ID_INTEL, 0x56A0);
+        assert_eq!(xe1.arch, RtArchKind::IntelXeHpgRtuGen1);
+        assert_eq!(xe1.rt_core_gen, 1);
+
+        let xe2 = RtHardwareCaps::for_adapter(VENDOR_ID_INTEL, 0xE20B);
+        assert_eq!(xe2.arch, RtArchKind::IntelXe2RtuGen2);
+        assert_eq!(xe2.rt_core_gen, 2);
+        assert_eq!(xe2.supports_shader_execution_reordering, 1);
+    }
+
+    #[test]
+    fn test_rt_02_sah_bvh_build_and_exact_ray_triangle_traversal() {
+        use crate::rt_pipeline::{BvhTree, Ray, Triangle, build_bvh_aabb, trace_ray_bvh};
+
+        // Build a 12-triangle scene spread along X and Z to force multi-level SAH splits
+        let mut tris = [Triangle::zeroed(); 12];
+        for i in 0..12usize {
+            let x0 = (i as f32) * 3.0;
+            let z = 5.0 + (i as f32) * 1.5;
+            tris[i] = Triangle {
+                v0: [x0, 0.0, z],
+                v1: [x0 + 2.0, 0.0, z],
+                v2: [x0, 2.0, z],
+                prim_id: i as u32,
+            };
+        }
+
+        let mut tree = BvhTree::empty();
+        let node_count = build_bvh_aabb(&mut tree, &tris);
+        assert!(node_count >= 5, "SAH BVH should split 12 triangles into multiple nodes");
+        assert_eq!(tree.tri_count, 12);
+
+        // Exact hit on triangle #4 (x in [12, 14], y in [0, 2], z = 11.0)
+        // Point (12.5, 0.5, 11.0) => u = 0.25, v = 0.25, t = 11.0
+        let hit_ray = Ray {
+            origin: [12.5, 0.5, 0.0],
+            dir: [0.0, 0.0, 1.0],
+            t_min: 0.001,
+            t_max: 100.0,
+        };
+        let hit = trace_ray_bvh(&tree, &hit_ray);
+        assert_eq!(hit.hit, 1);
+        assert_eq!(hit.prim_id, 4);
+        assert!((hit.t - 11.0).abs() < 1e-4);
+        assert!((hit.u - 0.25).abs() < 1e-4);
+        assert!((hit.v - 0.25).abs() < 1e-4);
+        assert!(hit.tris_tested < 12, "BVH should prune most triangles");
+
+        // Closest-hit ordering: add an occluder in front of triangle #4 at z = 6.0
+        tris[11] = Triangle {
+            v0: [12.0, 0.0, 6.0],
+            v1: [14.0, 0.0, 6.0],
+            v2: [12.0, 2.0, 6.0],
+            prim_id: 99,
+        };
+        build_bvh_aabb(&mut tree, &tris);
+        let front_hit = trace_ray_bvh(&tree, &hit_ray);
+        assert_eq!(front_hit.hit, 1);
+        assert_eq!(front_hit.prim_id, 99);
+        assert!((front_hit.t - 6.0).abs() < 1e-4);
+
+        // Miss ray shooting into empty space
+        let miss_ray = Ray {
+            origin: [-5.0, 5.0, 0.0],
+            dir: [0.0, 0.0, 1.0],
+            t_min: 0.001,
+            t_max: 100.0,
+        };
+        let miss = trace_ray_bvh(&tree, &miss_ray);
+        assert_eq!(miss.hit, 0);
+        assert_eq!(miss.prim_id, u32::MAX);
+    }
+
+    #[test]
+    fn test_rt_03_as_handle_lifecycle_and_ffi_roundtrip() {
+        use crate::device_db::{RT_DEVICE_EXTENSIONS, enumerate_device_extensions_with_rt};
+        use crate::ffi::{
+            gcl_vk_build_as_host_khr, gcl_vk_create_as_khr, gcl_vk_destroy_as_khr,
+            gcl_vk_get_as_build_sizes_khr, gcl_vk_get_as_device_address_khr,
+            gcl_vk_trace_ray_test_khr,
+        };
+        use crate::rt_pipeline::GclRayHit;
+        use crate::types::{
+            VK_ACCELERATION_STRUCTURE_BUILD_TYPE_HOST_KHR,
+            VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+            VkAccelerationStructureBuildSizesInfoKHR, VkExtensionProperties,
+        };
+
+        // Verify all 4 RT extensions are advertised via enumerate_device_extensions_with_rt
+        let mut ext_count = 0u32;
+        assert_eq!(
+            enumerate_device_extensions_with_rt(DEVICE_EXTENSIONS, &mut ext_count, ptr::null_mut()),
+            VK_SUCCESS
+        );
+        assert_eq!(
+            ext_count as usize,
+            DEVICE_EXTENSIONS.len() + RT_DEVICE_EXTENSIONS.len()
+        );
+        let mut props = [VkExtensionProperties::default(); 32];
+        let mut cap = 32u32;
+        assert_eq!(
+            enumerate_device_extensions_with_rt(DEVICE_EXTENSIONS, &mut cap, props.as_mut_ptr()),
+            VK_SUCCESS
+        );
+        for &(expected, _) in RT_DEVICE_EXTENSIONS {
+            let found = props[..cap as usize].iter().any(|p| {
+                let len = p.extension_name.iter().position(|&b| b == 0).unwrap_or(256);
+                &p.extension_name[..len] == expected
+            });
+            assert!(found, "missing advertised RT extension");
+        }
+
+        // Full FFI lifecycle: build sizes -> create -> device address -> host build -> trace -> destroy
+        let fake_dev = 0x1234usize as *const c_void;
+        let mut sizes = VkAccelerationStructureBuildSizesInfoKHR::default();
+        assert_eq!(
+            unsafe {
+                gcl_vk_get_as_build_sizes_khr(
+                    fake_dev,
+                    VK_ACCELERATION_STRUCTURE_BUILD_TYPE_HOST_KHR,
+                    VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+                    2,
+                    &mut sizes,
+                )
+            },
+            VK_SUCCESS
+        );
+        assert!(sizes.acceleration_structure_size >= 256);
+        assert_eq!(sizes.acceleration_structure_size % 256, 0);
+        assert!(sizes.build_scratch_size >= 4096);
+
+        let mut as_handle = 0u64;
+        assert_eq!(
+            unsafe {
+                gcl_vk_create_as_khr(
+                    fake_dev,
+                    VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
+                    0x100,
+                    0,
+                    sizes.acceleration_structure_size,
+                    &mut as_handle,
+                )
+            },
+            VK_SUCCESS
+        );
+        assert_ne!(as_handle, 0);
+
+        let addr = unsafe { gcl_vk_get_as_device_address_khr(fake_dev, as_handle) };
+        assert_ne!(addr, 0);
+        assert_eq!(addr & 0xFF, 0);
+
+        // Build 2-triangle quad on z = 4.0 via indexed vertices
+        let verts: [f32; 12] = [
+            -1.0, -1.0, 4.0,
+             1.0, -1.0, 4.0,
+             1.0,  1.0, 4.0,
+            -1.0,  1.0, 4.0,
+        ];
+        let indices: [u32; 6] = [0, 1, 2, 0, 2, 3];
+        assert_eq!(
+            unsafe {
+                gcl_vk_build_as_host_khr(
+                    fake_dev,
+                    as_handle,
+                    verts.as_ptr(),
+                    4,
+                    12,
+                    indices.as_ptr(),
+                    6,
+                )
+            },
+            VK_SUCCESS
+        );
+
+        let origin = [0.25f32, -0.25, 0.0];
+        let dir = [0.0f32, 0.0, 1.0];
+        let mut hit = GclRayHit::miss();
+        assert_eq!(
+            unsafe {
+                gcl_vk_trace_ray_test_khr(
+                    fake_dev,
+                    as_handle,
+                    origin.as_ptr(),
+                    dir.as_ptr(),
+                    0.001,
+                    50.0,
+                    &mut hit,
+                )
+            },
+            VK_SUCCESS
+        );
+        assert_eq!(hit.hit, 1);
+        assert_eq!(hit.prim_id, 0);
+        assert!((hit.t - 4.0).abs() < 1e-4);
+
+        // Destroy and verify stale handle returns 0 device address and fails trace
+        unsafe { gcl_vk_destroy_as_khr(fake_dev, as_handle) };
+        assert_eq!(unsafe { gcl_vk_get_as_device_address_khr(fake_dev, as_handle) }, 0);
+        assert_ne!(
+            unsafe {
+                gcl_vk_trace_ray_test_khr(
+                    fake_dev,
+                    as_handle,
+                    origin.as_ptr(),
+                    dir.as_ptr(),
+                    0.001,
+                    50.0,
+                    &mut hit,
+                )
+            },
+            VK_SUCCESS
+        );
     }
 }

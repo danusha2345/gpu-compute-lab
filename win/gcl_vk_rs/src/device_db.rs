@@ -4,15 +4,70 @@
 
 use crate::types::{
     GCL_VK_DRIVER_VERSION, VENDOR_ID_AMD, VENDOR_ID_INTEL, VENDOR_ID_NVIDIA,
-    VK_API_VERSION_1_3_290, VK_LUID_SIZE, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE,
+    VK_API_VERSION_1_3_290, VK_ERROR_INITIALIZATION_FAILED, VK_INCOMPLETE, VK_LUID_SIZE,
+    VK_MAX_EXTENSION_NAME_SIZE, VK_MAX_PHYSICAL_DEVICE_NAME_SIZE,
     VK_MEMORY_HEAP_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
     VK_MEMORY_PROPERTY_HOST_CACHED_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
     VK_QUEUE_COMPUTE_BIT, VK_QUEUE_GRAPHICS_BIT, VK_QUEUE_TRANSFER_BIT,
-    VK_QUEUE_VIDEO_DECODE_BIT_KHR, VK_QUEUE_VIDEO_ENCODE_BIT_KHR, VK_UUID_SIZE, VkExtent3D,
-    VkMemoryHeap, VkMemoryType, VkPhysicalDeviceFeatures, VkPhysicalDeviceMemoryProperties,
-    VkPhysicalDeviceProperties, VkQueueFamilyProperties,
+    VK_QUEUE_VIDEO_DECODE_BIT_KHR, VK_QUEUE_VIDEO_ENCODE_BIT_KHR, VK_SUCCESS, VK_UUID_SIZE,
+    VkExtent3D, VkExtensionProperties, VkMemoryHeap, VkMemoryType, VkPhysicalDeviceFeatures,
+    VkPhysicalDeviceMemoryProperties, VkPhysicalDeviceProperties, VkQueueFamilyProperties,
+    VkResult,
 };
+
+/// Universal Ray-Tracing device extensions advertised across NVIDIA Turing..Blackwell,
+/// AMD RDNA2..4, and Intel Xe RTU adapters.
+pub const RT_DEVICE_EXTENSIONS: &[(&[u8], u32)] = &[
+    (b"VK_KHR_acceleration_structure", 13),
+    (b"VK_KHR_deferred_host_operations", 4),
+    (b"VK_KHR_ray_query", 1),
+    (b"VK_KHR_ray_tracing_pipeline", 1),
+];
+
+/// Enumerates base device extensions combined with `RT_DEVICE_EXTENSIONS` without
+/// mutating `state.rs::DEVICE_EXTENSIONS`.
+pub fn enumerate_device_extensions_with_rt(
+    base: &[(&[u8], u32)],
+    count_ptr: *mut u32,
+    props_ptr: *mut VkExtensionProperties,
+) -> VkResult {
+    if count_ptr.is_null() {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let total = base.len() + RT_DEVICE_EXTENSIONS.len();
+    if props_ptr.is_null() {
+        unsafe { *count_ptr = total as u32 };
+        return VK_SUCCESS;
+    }
+    let cap = unsafe { *count_ptr } as usize;
+    let to_copy = cap.min(total);
+    let mut i = 0usize;
+    while i < to_copy {
+        let (name, ver) = if i < base.len() {
+            base[i]
+        } else {
+            RT_DEVICE_EXTENSIONS[i - base.len()]
+        };
+        let mut entry = VkExtensionProperties::default();
+        let n = name.len().min(VK_MAX_EXTENSION_NAME_SIZE - 1);
+        let mut j = 0usize;
+        while j < n {
+            entry.extension_name[j] = name[j];
+            j += 1;
+        }
+        entry.extension_name[n] = 0;
+        entry.spec_version = ver;
+        unsafe { *props_ptr.add(i) = entry };
+        i += 1;
+    }
+    unsafe { *count_ptr = to_copy as u32 };
+    if cap < total {
+        VK_INCOMPLETE
+    } else {
+        VK_SUCCESS
+    }
+}
 
 pub const GIB: u64 = 1024 * 1024 * 1024;
 pub const MIN_VRAM_BYTES: u64 = 4 * GIB;

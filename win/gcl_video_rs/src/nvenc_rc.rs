@@ -270,7 +270,7 @@ impl GclFineConfig {
             disable_iadapt: 0,
             disable_badapt: 0,
             req_entropy_mode: ENTROPY_AUTO,
-            eff_entropy_mode: if codec == 1 { ENTROPY_CABAC } else { ENTROPY_CAVLC },
+            eff_entropy_mode: if codec == 0 || codec == 1 { ENTROPY_CABAC } else { ENTROPY_CAVLC },
             h264_level: 0,
             _pad: 0,
         }
@@ -286,7 +286,7 @@ pub fn parse_fine_config(
 ) -> GclFineConfig {
     let mut out = GclFineConfig::default_for_codec(codec);
     out.preset = resolve_preset_params(preset_guid, tuning_info);
-    out.eff_entropy_mode = if codec == 1 { ENTROPY_CABAC } else { ENTROPY_CAVLC };
+    out.eff_entropy_mode = if codec == 0 || codec == 1 { ENTROPY_CABAC } else { ENTROPY_CAVLC };
 
     let Some(b) = cfg else {
         return out;
@@ -387,8 +387,12 @@ pub fn parse_fine_config(
         }
         let ent = rd_u32(0xE4);
         out.req_entropy_mode = if ent <= 2 { ent as u8 } else { ENTROPY_AUTO };
-        // H.264 encoder emits compliant CAVLC bitstreams cleanly for AUTO/CAVLC/CABAC requests.
-        out.eff_entropy_mode = ENTROPY_CAVLC;
+        // H.264 defaults to Main Profile CABAC for AUTO/CABAC, or Baseline CAVLC when explicitly requested.
+        out.eff_entropy_mode = if out.req_entropy_mode == ENTROPY_CAVLC {
+            ENTROPY_CAVLC
+        } else {
+            ENTROPY_CABAC
+        };
     } else if codec == 1 {
         out.req_entropy_mode = ENTROPY_CABAC;
         out.eff_entropy_mode = ENTROPY_CABAC;

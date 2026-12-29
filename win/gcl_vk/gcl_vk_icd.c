@@ -53,6 +53,9 @@ typedef uint64_t VkSwapchainKHR;
 typedef uint64_t VkDescriptorSetLayout;
 typedef uint64_t VkDescriptorPool;
 typedef uint64_t VkDescriptorSet;
+typedef uint64_t VkDeviceAddress;
+typedef uint64_t VkAccelerationStructureKHR;
+typedef uint64_t VkDeferredOperationKHR;
 typedef uint32_t VkColorSpaceKHR;
 typedef uint32_t VkPresentModeKHR;
 typedef uint32_t VkSurfaceTransformFlagBitsKHR;
@@ -856,6 +859,134 @@ extern VkResult gcl_vk_cmd_bind_vertex_buffers(void* cmd, uint32_t first_binding
 extern VkResult gcl_vk_cmd_draw(void* cmd, uint32_t vertex_count, uint32_t instance_count,
                                 uint32_t first_vertex, uint32_t first_instance);
 extern VkResult gcl_vk_cmd_end_render_pass(void* cmd);
+
+/* VK_KHR_acceleration_structure & ray-tracing structs + Rust FFI imports */
+typedef struct VkAccelerationStructureBuildSizesInfoKHR {
+    VkStructureType sType;
+    void*           pNext;
+    VkDeviceSize    accelerationStructureSize;
+    VkDeviceSize    updateScratchSize;
+    VkDeviceSize    buildScratchSize;
+} VkAccelerationStructureBuildSizesInfoKHR;
+
+typedef struct VkAccelerationStructureCreateInfoKHR {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags         createFlags;
+    VkBuffer        buffer;
+    VkDeviceSize    offset;
+    VkDeviceSize    size;
+    uint32_t        type;
+    VkDeviceAddress deviceAddress;
+} VkAccelerationStructureCreateInfoKHR;
+
+typedef struct VkAccelerationStructureDeviceAddressInfoKHR {
+    VkStructureType            sType;
+    const void*                pNext;
+    VkAccelerationStructureKHR accelerationStructure;
+} VkAccelerationStructureDeviceAddressInfoKHR;
+
+typedef union VkDeviceOrHostAddressConstKHR {
+    VkDeviceAddress deviceAddress;
+    const void*     hostAddress;
+} VkDeviceOrHostAddressConstKHR;
+
+typedef union VkDeviceOrHostAddressKHR {
+    VkDeviceAddress deviceAddress;
+    void*           hostAddress;
+} VkDeviceOrHostAddressKHR;
+
+typedef struct VkAccelerationStructureGeometryTrianglesDataKHR {
+    VkStructureType               sType;
+    const void*                   pNext;
+    VkFormat                      vertexFormat;
+    VkDeviceOrHostAddressConstKHR vertexData;
+    VkDeviceSize                  vertexStride;
+    uint32_t                      maxVertex;
+    uint32_t                      indexType;
+    VkDeviceOrHostAddressConstKHR indexData;
+    VkDeviceOrHostAddressConstKHR transformData;
+} VkAccelerationStructureGeometryTrianglesDataKHR;
+
+typedef struct VkAccelerationStructureGeometryAabbsDataKHR {
+    VkStructureType               sType;
+    const void*                   pNext;
+    VkDeviceOrHostAddressConstKHR data;
+    VkDeviceSize                  stride;
+} VkAccelerationStructureGeometryAabbsDataKHR;
+
+typedef struct VkAccelerationStructureGeometryInstancesDataKHR {
+    VkStructureType               sType;
+    const void*                   pNext;
+    VkBool32                      arrayOfPointers;
+    VkDeviceOrHostAddressConstKHR data;
+} VkAccelerationStructureGeometryInstancesDataKHR;
+
+typedef union VkAccelerationStructureGeometryDataKHR {
+    VkAccelerationStructureGeometryTrianglesDataKHR triangles;
+    VkAccelerationStructureGeometryAabbsDataKHR     aabbs;
+    VkAccelerationStructureGeometryInstancesDataKHR instances;
+} VkAccelerationStructureGeometryDataKHR;
+
+typedef struct VkAccelerationStructureGeometryKHR {
+    VkStructureType                        sType;
+    const void*                            pNext;
+    uint32_t                               geometryType;
+    VkAccelerationStructureGeometryDataKHR geometry;
+    VkFlags                                flags;
+} VkAccelerationStructureGeometryKHR;
+
+typedef struct VkAccelerationStructureBuildGeometryInfoKHR {
+    VkStructureType                                  sType;
+    const void*                                      pNext;
+    uint32_t                                         type;
+    VkFlags                                          flags;
+    uint32_t                                         mode;
+    VkAccelerationStructureKHR                       srcAccelerationStructure;
+    VkAccelerationStructureKHR                       dstAccelerationStructure;
+    uint32_t                                         geometryCount;
+    const VkAccelerationStructureGeometryKHR*        pGeometries;
+    const VkAccelerationStructureGeometryKHR* const* ppGeometries;
+    VkDeviceOrHostAddressKHR                         scratchData;
+} VkAccelerationStructureBuildGeometryInfoKHR;
+
+typedef struct VkAccelerationStructureBuildRangeInfoKHR {
+    uint32_t primitiveCount;
+    uint32_t primitiveOffset;
+    uint32_t firstVertex;
+    uint32_t transformOffset;
+} VkAccelerationStructureBuildRangeInfoKHR;
+
+typedef struct VkStridedDeviceAddressRegionKHR {
+    VkDeviceAddress deviceAddress;
+    VkDeviceSize    stride;
+    VkDeviceSize    size;
+} VkStridedDeviceAddressRegionKHR;
+
+typedef struct GclRayHit {
+    uint32_t hit;
+    uint32_t prim_id;
+    float    t;
+    float    u;
+    float    v;
+    uint32_t nodes_visited;
+    uint32_t tris_tested;
+} GclRayHit;
+
+extern VkResult gcl_vk_get_as_build_sizes_khr(const void* device, uint32_t build_type,
+                                              uint32_t as_type, uint32_t primitive_count,
+                                              VkAccelerationStructureBuildSizesInfoKHR* out_sizes);
+extern VkResult gcl_vk_create_as_khr(const void* device, uint32_t as_type, uint64_t buffer,
+                                     uint64_t offset, uint64_t size, uint64_t* out_as);
+extern void     gcl_vk_destroy_as_khr(const void* device, uint64_t accel);
+extern uint64_t gcl_vk_get_as_device_address_khr(const void* device, uint64_t accel);
+extern VkResult gcl_vk_build_as_host_khr(const void* device, uint64_t accel,
+                                         const float* vertices_xyz, uint32_t vertex_count,
+                                         uint32_t vertex_stride_bytes, const uint32_t* indices,
+                                         uint32_t index_count);
+extern VkResult gcl_vk_trace_ray_test_khr(const void* device, uint64_t accel,
+                                          const float* origin, const float* dir,
+                                          float t_min, float t_max, GclRayHit* out_hit);
 
 /* Optional dynamic nvcuda.dll probe & live VRAM backing for GCL6 GPUs */
 typedef uint64_t CUdeviceptr;
@@ -1732,6 +1863,149 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetMemoryWin32HandlePropertiesKHR(
                                                      pMemoryWin32HandleProperties);
 }
 
+/* Ray-Tracing & Acceleration Structures: VK_KHR_acceleration_structure / VK_KHR_ray_tracing_pipeline */
+VKAPI_ATTR void VKAPI_CALL vkGetAccelerationStructureBuildSizesKHR(
+    VkDevice device,
+    uint32_t buildType,
+    const VkAccelerationStructureBuildGeometryInfoKHR* pBuildInfo,
+    const uint32_t* pMaxPrimitiveCounts,
+    VkAccelerationStructureBuildSizesInfoKHR* pSizeInfo) {
+    if (!device || !pBuildInfo || !pSizeInfo) return;
+    uint32_t total_prims = 0;
+    if (pMaxPrimitiveCounts && pBuildInfo->geometryCount > 0) {
+        for (uint32_t i = 0; i < pBuildInfo->geometryCount; i++) {
+            total_prims += pMaxPrimitiveCounts[i];
+        }
+    }
+    (void)gcl_vk_get_as_build_sizes_khr((const void*)device, buildType, pBuildInfo->type,
+                                        total_prims, pSizeInfo);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateAccelerationStructureKHR(
+    VkDevice device,
+    const VkAccelerationStructureCreateInfoKHR* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator,
+    VkAccelerationStructureKHR* pAccelerationStructure) {
+    (void)pAllocator;
+    if (!device || !pCreateInfo || !pAccelerationStructure) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    return gcl_vk_create_as_khr((const void*)device, pCreateInfo->type, pCreateInfo->buffer,
+                                pCreateInfo->offset, pCreateInfo->size, pAccelerationStructure);
+}
+
+VKAPI_ATTR void VKAPI_CALL vkDestroyAccelerationStructureKHR(
+    VkDevice device,
+    VkAccelerationStructureKHR accelerationStructure,
+    const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    gcl_vk_destroy_as_khr((const void*)device, accelerationStructure);
+}
+
+VKAPI_ATTR VkDeviceAddress VKAPI_CALL vkGetAccelerationStructureDeviceAddressKHR(
+    VkDevice device,
+    const VkAccelerationStructureDeviceAddressInfoKHR* pInfo) {
+    if (!device || !pInfo) return 0;
+    return gcl_vk_get_as_device_address_khr((const void*)device, pInfo->accelerationStructure);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL vkBuildAccelerationStructuresKHR(
+    VkDevice device,
+    VkDeferredOperationKHR deferredOperation,
+    uint32_t infoCount,
+    const VkAccelerationStructureBuildGeometryInfoKHR* pInfos,
+    const VkAccelerationStructureBuildRangeInfoKHR* const* ppBuildRangeInfos) {
+    (void)deferredOperation;
+    if (!device || !pInfos || infoCount == 0) return VK_ERROR_INITIALIZATION_FAILED;
+    for (uint32_t i = 0; i < infoCount; i++) {
+        const VkAccelerationStructureBuildGeometryInfoKHR* info = &pInfos[i];
+        const VkAccelerationStructureGeometryKHR* geom = NULL;
+        if (info->geometryCount > 0) {
+            if (info->pGeometries) geom = &info->pGeometries[0];
+            else if (info->ppGeometries) geom = info->ppGeometries[0];
+        }
+        if (!geom || geom->geometryType != 0 /* VK_GEOMETRY_TYPE_TRIANGLES_KHR */) {
+            continue;
+        }
+        const VkAccelerationStructureGeometryTrianglesDataKHR* td = &geom->geometry.triangles;
+        const float* verts = (const float*)td->vertexData.hostAddress;
+        const uint32_t* indices = (td->indexType == 1 /* UINT32 */)
+            ? (const uint32_t*)td->indexData.hostAddress : NULL;
+        uint32_t prim_count = (ppBuildRangeInfos && ppBuildRangeInfos[i])
+            ? ppBuildRangeInfos[i][0].primitiveCount : 0;
+        uint32_t idx_count = indices ? (prim_count * 3u) : 0u;
+        uint32_t vtx_count = td->maxVertex > 0 ? (td->maxVertex + 1u) : (prim_count * 3u);
+        uint32_t stride = (uint32_t)td->vertexStride;
+        VkResult rc = gcl_vk_build_as_host_khr((const void*)device,
+                                               info->dstAccelerationStructure,
+                                               verts, vtx_count, stride, indices, idx_count);
+        if (rc != VK_SUCCESS) return rc;
+    }
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkCmdBuildAccelerationStructuresKHR(
+    VkCommandBuffer commandBuffer,
+    uint32_t infoCount,
+    const VkAccelerationStructureBuildGeometryInfoKHR* pInfos,
+    const VkAccelerationStructureBuildRangeInfoKHR* const* ppBuildRangeInfos) {
+    (void)commandBuffer;
+    (void)infoCount;
+    (void)pInfos;
+    (void)ppBuildRangeInfos;
+}
+
+VKAPI_ATTR void VKAPI_CALL vkCmdTraceRaysKHR(
+    VkCommandBuffer commandBuffer,
+    const VkStridedDeviceAddressRegionKHR* pRaygenShaderBindingTable,
+    const VkStridedDeviceAddressRegionKHR* pMissShaderBindingTable,
+    const VkStridedDeviceAddressRegionKHR* pHitShaderBindingTable,
+    const VkStridedDeviceAddressRegionKHR* pCallableShaderBindingTable,
+    uint32_t width,
+    uint32_t height,
+    uint32_t depth) {
+    (void)commandBuffer;
+    (void)pRaygenShaderBindingTable;
+    (void)pMissShaderBindingTable;
+    (void)pHitShaderBindingTable;
+    (void)pCallableShaderBindingTable;
+    (void)width;
+    (void)height;
+    (void)depth;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL gclVkTraceRayTestKHR(
+    VkDevice device,
+    VkAccelerationStructureKHR accel,
+    const float* origin,
+    const float* dir,
+    float t_min,
+    float t_max,
+    GclRayHit* pOutHit) {
+    return gcl_vk_trace_ray_test_khr((const void*)device, accel, origin, dir, t_min, t_max, pOutHit);
+}
+
+static PFN_vkVoidFunction gcl_vk_lookup_rt_device_proc(const char* pName) {
+    if (!pName) return NULL;
+    if (strcmp(pName, "vkGetAccelerationStructureBuildSizesKHR") == 0)
+        return (PFN_vkVoidFunction)vkGetAccelerationStructureBuildSizesKHR;
+    if (strcmp(pName, "vkCreateAccelerationStructureKHR") == 0)
+        return (PFN_vkVoidFunction)vkCreateAccelerationStructureKHR;
+    if (strcmp(pName, "vkDestroyAccelerationStructureKHR") == 0)
+        return (PFN_vkVoidFunction)vkDestroyAccelerationStructureKHR;
+    if (strcmp(pName, "vkGetAccelerationStructureDeviceAddressKHR") == 0)
+        return (PFN_vkVoidFunction)vkGetAccelerationStructureDeviceAddressKHR;
+    if (strcmp(pName, "vkBuildAccelerationStructuresKHR") == 0)
+        return (PFN_vkVoidFunction)vkBuildAccelerationStructuresKHR;
+    if (strcmp(pName, "vkCmdBuildAccelerationStructuresKHR") == 0)
+        return (PFN_vkVoidFunction)vkCmdBuildAccelerationStructuresKHR;
+    if (strcmp(pName, "vkCmdTraceRaysKHR") == 0)
+        return (PFN_vkVoidFunction)vkCmdTraceRaysKHR;
+    if (strcmp(pName, "gclVkTraceRayTestKHR") == 0)
+        return (PFN_vkVoidFunction)gclVkTraceRayTestKHR;
+    return NULL;
+}
+
 /* Dispatch table indexed by gcl_vk_rs::dispatch::VkProcId (0..69) */
 static const void* const g_proc_table[VK_PROC_COUNT] = {
     (const void*)vkGetInstanceProcAddr,                  /* 0 */
@@ -1831,8 +2105,12 @@ VKAPI_ATTR VkResult VKAPI_CALL vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetInstanceProcAddr(VkInstance instance, const char* pName) {
-    return (PFN_vkVoidFunction)gcl_vk_resolve_instance_proc(
+    PFN_vkVoidFunction fn = (PFN_vkVoidFunction)gcl_vk_resolve_instance_proc(
         instance != NULL ? 1u : 0u, pName, g_proc_table, VK_PROC_COUNT);
+    if (!fn && instance != NULL) {
+        fn = gcl_vk_lookup_rt_device_proc(pName);
+    }
+    return fn;
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vk_icdGetPhysicalDeviceProcAddr(VkInstance instance, const char* pName) {
@@ -1846,5 +2124,9 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instan
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetDeviceProcAddr(VkDevice device, const char* pName) {
     if (!device) return NULL;
-    return (PFN_vkVoidFunction)gcl_vk_resolve_device_proc(pName, g_proc_table, VK_PROC_COUNT);
+    PFN_vkVoidFunction fn = (PFN_vkVoidFunction)gcl_vk_resolve_device_proc(pName, g_proc_table, VK_PROC_COUNT);
+    if (!fn) {
+        fn = gcl_vk_lookup_rt_device_proc(pName);
+    }
+    return fn;
 }

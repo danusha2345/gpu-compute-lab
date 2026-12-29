@@ -240,6 +240,17 @@ fail:
     memset(a,0,sizeof(*a));
 }
 
+#define GCL_ALIGN256(x) (((size_t)(x) + 255u) & ~(size_t)255u)
+
+typedef struct {
+    uint32_t mb_idx;
+    int16_t  y_ac[256];
+    int16_t  y_dc[16];
+    int16_t  uv_ac[128];
+    int16_t  uv_dc[8];
+} gcl_compact_mb_t;
+typedef char gcl_compact_mb_size_check[(sizeof(gcl_compact_mb_t) == 820) ? 1 : -1];
+
 typedef struct {
     void *h_cu;
     pfn_cuModuleLoadData mod_load;
@@ -269,6 +280,8 @@ typedef struct {
     CUfunction fn_dct;
     CUfunction fn_sad;
     CUfunction fn_me;
+    CUfunction fn_compact;
+    CUfunction fn_zero_u32;
     CUfunction fn_rgba;
     CUfunction fn_bgra;
     CUfunction fn_iyuv;
@@ -305,16 +318,40 @@ typedef struct {
     size_t d_nv12_sz;
     CUdeviceptr d_raw;
     size_t d_raw_sz;
-    CUdeviceptr d_y_ac, d_y_dc, d_uv_ac, d_uv_dc, d_mb_skip, d_mb_mv;
-    /* Pinned host readback buffers */
+    /* Coalesced coefficient slab: [y_ac | uv_ac | y_dc | uv_dc] */
+    CUdeviceptr d_coeff_slab;
+    void *h_coeff_slab;
+    size_t coeff_slab_sz, ac_slab_sz;
+    /* Coalesced meta slab: [mb_skip | mb_mv | non_skip_count] */
+    CUdeviceptr d_meta_slab;
+    void *h_meta_slab;
+    size_t meta_slab_sz, meta_mv_end_sz;
+    /* Compact non-skip MB buffer */
+    CUdeviceptr d_compact_mbs;
+    gcl_compact_mb_t *h_compact_mbs;
+    size_t compact_mbs_sz;
+    int max_compact;
+    /* Sub-pointers into coalesced slabs (do NOT free individually) */
+    CUdeviceptr d_y_ac, d_y_dc, d_uv_ac, d_uv_dc, d_mb_skip, d_mb_mv, d_non_skip_count;
     int16_t *h_y_ac, *h_y_dc, *h_uv_ac, *h_uv_dc, *h_mb_mv;
     uint8_t *h_mb_skip;
+    uint32_t *h_non_skip_count;
     size_t y_ac_sz, y_dc_sz, uv_ac_sz, uv_dc_sz, mb_skip_sz, mb_mv_sz;
     /* Per-row slice output buffers */
     uint8_t **row_bufs;
     size_t *row_lens;
     size_t row_cap;
     int num_threads;
+    /* Lightweight profiling (GCL6_NVENC_PROFILE=1) */
+    int profile_enabled;
+    LARGE_INTEGER prof_freq;
+    uint64_t prof_frames;
+    double prof_gpu_ms;
+    double prof_d2h_ms;
+    double prof_cavlc_ms;
+    double prof_total_ms;
+    double prof_skip_pct_sum;
+    double prof_d2h_mb_sum;
 } gcl_enc_t;
 
 typedef struct {
@@ -362,12 +399,10 @@ static int enc_reconstruct(gcl_enc_t *e) {
         memset(e->h_mb_skip, 0, e->mb_skip_sz);
         memset(e->h_mb_mv, 0, e->mb_mv_sz);
     }
-    if (e->h2d(e->d_y_ac,e->h_y_ac,e->y_ac_sz) ||
-        e->h2d(e->d_uv_ac,e->h_uv_ac,e->uv_ac_sz) ||
-        e->h2d(e->d_y_dc,e->recon_y,e->mb_skip_sz) ||
-        e->h2d(e->d_uv_dc,e->recon_uv,e->mb_mv_sz) ||
-        e->h2d(e->d_mb_skip,e->h_mb_skip,e->mb_skip_sz) ||
-        e->h2d(e->d_mb_mv,e->h_mb_mv,e->mb_mv_sz)) return -1;
+    if (e->h2d(e->d_coeff_slab, e->h_coeff_slab, e->ac_slab_sz) ||
+        e->h2d(e->d_y_dc, e->recon_y, e->mb_skip_sz) ||
+        e->h2d(e->d_uv_dc, e->recon_uv, e->mb_mv_sz) ||
+        e->h2d(e->d_meta_slab, e->h_meta_slab, e->meta_mv_end_sz)) return -1;
     int pitch = e->mb_w*16;
     CUdeviceptr ref_uv = e->d_ref_nv12 + (size_t)pitch*e->height;
     CUdeviceptr out_uv = e->d_recon + (size_t)pitch*e->height;
@@ -442,6 +477,8 @@ static int enc_load_cuda(gcl_enc_t *e) {
     (void)e->mod_fn(&e->fn_sad, e->mod, "k_enc_mb_sad_skip");
     (void)e->mod_fn(&e->fn_recon, e->mod, "k_dec_mb_idct_recon");
     (void)e->mod_fn(&e->fn_me, e->mod, "k_enc_me_p16x16");
+    (void)e->mod_fn(&e->fn_compact, e->mod, "k_compact_mbs");
+    (void)e->mod_fn(&e->fn_zero_u32, e->mod, "k_enc_zero_u32");
     (void)e->mod_fn(&e->fn_bgra, e->mod, "k_bgra_to_nv12_v");
     (void)e->mod_fn(&e->fn_iyuv, e->mod, "k_iyuv_to_nv12_v");
     e->cuda_ready = 1;
@@ -454,27 +491,28 @@ static void enc_free_work(gcl_enc_t *e) {
     free(e->av.host); e->av.host=NULL; e->av.capacity=0;
     if (e->work) { WaitForThreadpoolWorkCallbacks(e->work,FALSE); CloseThreadpoolWork(e->work); e->work=NULL; }
     if (e->mem_free) {
-        if (e->d_recon)    { e->mem_free(e->d_recon); e->d_recon=0; }
-        if (e->d_nv12)     { e->mem_free(e->d_nv12); e->d_nv12 = 0; }
-        if (e->d_ref_nv12) { e->mem_free(e->d_ref_nv12); e->d_ref_nv12 = 0; }
-        if (e->d_raw)      { e->mem_free(e->d_raw);  e->d_raw = 0; e->d_raw_sz = 0; }
-        if (e->d_y_ac)     { e->mem_free(e->d_y_ac); e->d_y_ac = 0; }
-        if (e->d_y_dc)     { e->mem_free(e->d_y_dc); e->d_y_dc = 0; }
-        if (e->d_uv_ac)    { e->mem_free(e->d_uv_ac); e->d_uv_ac = 0; }
-        if (e->d_uv_dc)    { e->mem_free(e->d_uv_dc); e->d_uv_dc = 0; }
-        if (e->d_mb_skip)  { e->mem_free(e->d_mb_skip); e->d_mb_skip = 0; }
-        if (e->d_mb_mv)    { e->mem_free(e->d_mb_mv); e->d_mb_mv = 0; }
+        if (e->d_recon)       { e->mem_free(e->d_recon); e->d_recon = 0; }
+        if (e->d_nv12)        { e->mem_free(e->d_nv12); e->d_nv12 = 0; }
+        if (e->d_ref_nv12)    { e->mem_free(e->d_ref_nv12); e->d_ref_nv12 = 0; }
+        if (e->d_raw)         { e->mem_free(e->d_raw); e->d_raw = 0; e->d_raw_sz = 0; }
+        if (e->d_coeff_slab)  { e->mem_free(e->d_coeff_slab); e->d_coeff_slab = 0; }
+        if (e->d_meta_slab)   { e->mem_free(e->d_meta_slab); e->d_meta_slab = 0; }
+        if (e->d_compact_mbs) { e->mem_free(e->d_compact_mbs); e->d_compact_mbs = 0; }
     }
+    e->d_y_ac = e->d_y_dc = e->d_uv_ac = e->d_uv_dc = 0;
+    e->d_mb_skip = e->d_mb_mv = e->d_non_skip_count = 0;
     if (e->host_free) {
-        if (e->recon_y)    { e->host_free(e->recon_y); e->recon_y=NULL; }
-        if (e->recon_uv)   { e->host_free(e->recon_uv); e->recon_uv=NULL; }
-        if (e->h_y_ac)     { e->host_free(e->h_y_ac); e->h_y_ac = NULL; }
-        if (e->h_y_dc)     { e->host_free(e->h_y_dc); e->h_y_dc = NULL; }
-        if (e->h_uv_ac)    { e->host_free(e->h_uv_ac); e->h_uv_ac = NULL; }
-        if (e->h_uv_dc)    { e->host_free(e->h_uv_dc); e->h_uv_dc = NULL; }
-        if (e->h_mb_skip)  { e->host_free(e->h_mb_skip); e->h_mb_skip = NULL; }
-        if (e->h_mb_mv)    { e->host_free(e->h_mb_mv); e->h_mb_mv = NULL; }
+        if (e->recon_y)       { e->host_free(e->recon_y); e->recon_y = NULL; }
+        if (e->recon_uv)      { e->host_free(e->recon_uv); e->recon_uv = NULL; }
+        if (e->h_coeff_slab)  { e->host_free(e->h_coeff_slab); e->h_coeff_slab = NULL; }
+        if (e->h_meta_slab)   { e->host_free(e->h_meta_slab); e->h_meta_slab = NULL; }
+        if (e->h_compact_mbs) { e->host_free(e->h_compact_mbs); e->h_compact_mbs = NULL; }
     }
+    e->h_y_ac = e->h_y_dc = e->h_uv_ac = e->h_uv_dc = e->h_mb_mv = NULL;
+    e->h_mb_skip = NULL;
+    e->h_non_skip_count = NULL;
+    e->coeff_slab_sz = e->ac_slab_sz = e->meta_slab_sz = e->meta_mv_end_sz = e->compact_mbs_sz = 0;
+    e->max_compact = 0;
     if (e->row_bufs) {
         for (int r = 0; r < e->mb_h; r++) free(e->row_bufs[r]);
         free(e->row_bufs);
@@ -505,7 +543,12 @@ static int NVENCAPI gcl_nvEncOpenEncodeSessionEx(void *params, void **encoder) {
     SYSTEM_INFO si; GetSystemInfo(&si);
     e->num_threads = (int)si.dwNumberOfProcessors;
     if (e->num_threads < 1) e->num_threads = 1;
-    if (e->num_threads > 16) e->num_threads = 16;
+    if (e->num_threads > 32) e->num_threads = 32;
+    const char *prof = getenv("GCL6_NVENC_PROFILE");
+    if (prof && prof[0] && strcmp(prof, "0") != 0) {
+        e->profile_enabled = 1;
+        QueryPerformanceFrequency(&e->prof_freq);
+    }
     enc_av_load(&e->av);
     int cu_rc = enc_load_cuda(e);
     if (cu_rc != 0) {
@@ -721,21 +764,50 @@ static int NVENCAPI gcl_nvEncInitializeEncoder(void *encoder, void *initParams) 
     e->mb_skip_sz = ws.mb_skip_sz;
     e->mb_mv_sz   = ws.mb_mv_sz;
 
+    size_t off_uv_ac  = GCL_ALIGN256(e->y_ac_sz);
+    size_t off_y_dc   = off_uv_ac + GCL_ALIGN256(e->uv_ac_sz);
+    size_t off_uv_dc  = off_y_dc  + GCL_ALIGN256(e->y_dc_sz);
+    e->ac_slab_sz     = off_uv_ac + e->uv_ac_sz;
+    e->coeff_slab_sz  = off_uv_dc + GCL_ALIGN256(e->uv_dc_sz);
+
+    size_t off_mb_mv  = GCL_ALIGN256(e->mb_skip_sz);
+    size_t off_ns_cnt = off_mb_mv + GCL_ALIGN256(e->mb_mv_sz);
+    e->meta_mv_end_sz = off_mb_mv + e->mb_mv_sz;
+    e->meta_slab_sz   = off_ns_cnt + 256u;
+
+    e->max_compact    = (e->total_mbs * 3) / 4;
+    int alloc_compact = e->max_compact > 0 ? e->max_compact : 1;
+    e->compact_mbs_sz = (size_t)alloc_compact * sizeof(gcl_compact_mb_t);
+
     if (e->mem_alloc(&e->d_nv12, e->d_nv12_sz) != 0 ||
         e->mem_alloc(&e->d_ref_nv12, ws.ref_size) != 0 ||
-        e->mem_alloc(&e->d_y_ac, e->y_ac_sz) != 0 ||
-        e->mem_alloc(&e->d_y_dc, e->y_dc_sz) != 0 ||
-        e->mem_alloc(&e->d_uv_ac, e->uv_ac_sz) != 0 ||
-        e->mem_alloc(&e->d_uv_dc, e->uv_dc_sz) != 0 ||
-        e->mem_alloc(&e->d_mb_skip, e->mb_skip_sz) != 0 ||
-        e->mem_alloc(&e->d_mb_mv, e->mb_mv_sz) != 0) return NV_ENC_ERR_OUT_OF_MEMORY;
+        e->mem_alloc(&e->d_coeff_slab, e->coeff_slab_sz) != 0 ||
+        e->mem_alloc(&e->d_meta_slab, e->meta_slab_sz) != 0 ||
+        e->mem_alloc(&e->d_compact_mbs, e->compact_mbs_sz) != 0) return NV_ENC_ERR_OUT_OF_MEMORY;
 
-    if (e->host_alloc((void **)&e->h_y_ac, e->y_ac_sz) != 0 ||
-        e->host_alloc((void **)&e->h_y_dc, e->y_dc_sz) != 0 ||
-        e->host_alloc((void **)&e->h_uv_ac, e->uv_ac_sz) != 0 ||
-        e->host_alloc((void **)&e->h_uv_dc, e->uv_dc_sz) != 0 ||
-        e->host_alloc((void **)&e->h_mb_skip, e->mb_skip_sz) != 0 ||
-        e->host_alloc((void **)&e->h_mb_mv, e->mb_mv_sz) != 0) return NV_ENC_ERR_OUT_OF_MEMORY;
+    if (e->host_alloc(&e->h_coeff_slab, e->coeff_slab_sz) != 0 ||
+        e->host_alloc(&e->h_meta_slab, e->meta_slab_sz) != 0 ||
+        e->host_alloc((void **)&e->h_compact_mbs, e->compact_mbs_sz) != 0) return NV_ENC_ERR_OUT_OF_MEMORY;
+
+    e->d_y_ac           = e->d_coeff_slab;
+    e->d_uv_ac          = e->d_coeff_slab + off_uv_ac;
+    e->d_y_dc           = e->d_coeff_slab + off_y_dc;
+    e->d_uv_dc          = e->d_coeff_slab + off_uv_dc;
+    e->d_mb_skip        = e->d_meta_slab;
+    e->d_mb_mv          = e->d_meta_slab + off_mb_mv;
+    e->d_non_skip_count = e->d_meta_slab + off_ns_cnt;
+
+    e->h_y_ac           = (int16_t *)((uint8_t *)e->h_coeff_slab);
+    e->h_uv_ac          = (int16_t *)((uint8_t *)e->h_coeff_slab + off_uv_ac);
+    e->h_y_dc           = (int16_t *)((uint8_t *)e->h_coeff_slab + off_y_dc);
+    e->h_uv_dc          = (int16_t *)((uint8_t *)e->h_coeff_slab + off_uv_dc);
+    e->h_mb_skip        = (uint8_t *)e->h_meta_slab;
+    e->h_mb_mv          = (int16_t *)((uint8_t *)e->h_meta_slab + off_mb_mv);
+    e->h_non_skip_count = (uint32_t *)((uint8_t *)e->h_meta_slab + off_ns_cnt);
+
+    e->prof_frames = 0;
+    e->prof_gpu_ms = e->prof_d2h_ms = e->prof_cavlc_ms = e->prof_total_ms = 0.0;
+    e->prof_skip_pct_sum = e->prof_d2h_mb_sum = 0.0;
 
     e->row_cap = ws.row_cap;
     e->row_bufs = (uint8_t **)calloc((size_t)e->mb_h, sizeof(uint8_t *));
@@ -1028,9 +1100,23 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
     e->frame_num = step.frame_num;
     e->qp = step.qp;
 
+    LARGE_INTEGER prof_t0 = {0}, prof_t_gpu = {0}, prof_t_d2h = {0}, prof_t_end = {0};
+    size_t frame_d2h_bytes = 0;
+    uint32_t frame_non_skip = (uint32_t)e->total_mbs;
+    if (e->profile_enabled) QueryPerformanceCounter(&prof_t0);
+
     int uv_pitch = y_pitch;
+    int use_compact = (e->cur_is_p && e->fn_compact && e->fn_zero_u32 &&
+                       e->d_compact_mbs && e->h_compact_mbs && e->max_compact > 0);
+    int zero_mv_after_meta = 0;
+
     if (e->cur_is_p && e->fn_me) {
         /* Phase 4: Single-pass GPU 3-step Motion Estimation + Skip/P_L0_16x16/I_16x16 + 4x4 FDCT/Quant! */
+        if (use_compact) {
+            void *zargs[] = { &e->d_non_skip_count };
+            if (e->launch(e->fn_zero_u32, 1, 1, 1, 1, 1, 1, 0, NULL, zargs, NULL) != 0)
+                return NV_ENC_ERR_INVALID_PARAM;
+        }
         CUdeviceptr ref_y = e->d_ref_nv12;
         int ref_p = e->d_recon ? e->mb_w * 16 : e->width;
         CUdeviceptr ref_uv = e->d_ref_nv12 + (size_t)ref_p * e->height;
@@ -1061,10 +1147,21 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
             };
             if (e->launch(e->fn_sad, (unsigned)e->total_mbs, 1, 1, 32, 1, 1, 0, NULL, sargs, NULL)) return NV_ENC_ERR_INVALID_PARAM;
         }
-        if (e->d2h(e->h_mb_skip, e->d_mb_skip, e->mb_skip_sz)) return NV_ENC_ERR_INVALID_PARAM;
-        if (e->d2h(e->h_mb_mv, e->d_mb_mv, e->mb_mv_sz)) return NV_ENC_ERR_INVALID_PARAM;
+        if (use_compact) {
+            void *cargs[] = {
+                &e->d_mb_skip, &e->d_y_ac, &e->d_y_dc, &e->d_uv_ac, &e->d_uv_dc,
+                &e->d_compact_mbs, &e->d_non_skip_count, &e->total_mbs, &e->max_compact
+            };
+            if (e->launch(e->fn_compact, (unsigned)e->total_mbs, 1, 1, 32, 1, 1, 0, NULL, cargs, NULL) != 0)
+                return NV_ENC_ERR_INVALID_PARAM;
+        }
     } else {
         if (e->cur_is_p) {
+            if (use_compact) {
+                void *zargs[] = { &e->d_non_skip_count };
+                if (e->launch(e->fn_zero_u32, 1, 1, 1, 1, 1, 1, 0, NULL, zargs, NULL) != 0)
+                    return NV_ENC_ERR_INVALID_PARAM;
+            }
             CUdeviceptr ref_y = e->d_ref_nv12;
             CUdeviceptr ref_uv = e->d_ref_nv12 + (size_t)e->width * e->height;
             int ref_p = e->width;
@@ -1077,7 +1174,7 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
                 &thr_y, &thr_uv
             };
             if (e->launch(e->fn_sad, (unsigned)e->total_mbs, 1, 1, 32, 1, 1, 0, NULL, sargs, NULL)) return NV_ENC_ERR_INVALID_PARAM;
-            memset(e->h_mb_mv, 0, e->mb_mv_sz);
+            zero_mv_after_meta = 1;
         } else if (!e->d_recon && e->d_ref_nv12 && e->d2d && y_pitch == e->width) {
             if (e->d2d(e->d_ref_nv12, y_va, e->d_nv12_sz)) return NV_ENC_ERR_INVALID_PARAM;
             e->has_ref = 1;
@@ -1102,17 +1199,71 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
         if (e->launch(e->fn_dct, (unsigned)e->total_mbs, 1, 1, 32, 1, 1, 0, NULL, args, NULL) != 0) {
             return NV_ENC_ERR_INVALID_PARAM;
         }
-        if (e->cur_is_p && e->d2h(e->h_mb_skip, e->d_mb_skip, e->mb_skip_sz)) return NV_ENC_ERR_INVALID_PARAM;
+        if (use_compact) {
+            void *cargs[] = {
+                &e->d_mb_skip, &e->d_y_ac, &e->d_y_dc, &e->d_uv_ac, &e->d_uv_dc,
+                &e->d_compact_mbs, &e->d_non_skip_count, &e->total_mbs, &e->max_compact
+            };
+            if (e->launch(e->fn_compact, (unsigned)e->total_mbs, 1, 1, 32, 1, 1, 0, NULL, cargs, NULL) != 0)
+                return NV_ENC_ERR_INVALID_PARAM;
+        }
     }
-    if (e->d2h(e->h_y_ac, e->d_y_ac, e->y_ac_sz)) return NV_ENC_ERR_INVALID_PARAM;
-    if (e->d2h(e->h_y_dc, e->d_y_dc, e->y_dc_sz)) return NV_ENC_ERR_INVALID_PARAM;
-    if (e->d2h(e->h_uv_ac, e->d_uv_ac, e->uv_ac_sz)) return NV_ENC_ERR_INVALID_PARAM;
-    if (e->d2h(e->h_uv_dc, e->d_uv_dc, e->uv_dc_sz)) return NV_ENC_ERR_INVALID_PARAM;
-    if (e->sync()) return NV_ENC_ERR_INVALID_PARAM;
 
-    /* Parallel multi-slice CAVLC entropy coding */
+    if (e->profile_enabled) {
+        if (e->sync()) return NV_ENC_ERR_INVALID_PARAM;
+        QueryPerformanceCounter(&prof_t_gpu);
+    }
+
+    if (e->cur_is_p) {
+        /* 1 coalesced D2H for mb_skip + mb_mv + non_skip_count */
+        if (e->d2h(e->h_meta_slab, e->d_meta_slab, e->meta_slab_sz)) return NV_ENC_ERR_INVALID_PARAM;
+        frame_d2h_bytes += e->meta_slab_sz;
+        if (zero_mv_after_meta) memset(e->h_mb_mv, 0, e->mb_mv_sz);
+        if (use_compact) {
+            uint32_t ns = *e->h_non_skip_count;
+            frame_non_skip = ns <= (uint32_t)e->total_mbs ? ns : (uint32_t)e->total_mbs;
+            if (ns == 0u) {
+                /* 100% skip frame: zero coefficient D2H required */
+            } else if ((int)ns < e->max_compact) {
+                size_t compact_bytes = (size_t)ns * sizeof(gcl_compact_mb_t);
+                if (e->d2h(e->h_compact_mbs, e->d_compact_mbs, compact_bytes))
+                    return NV_ENC_ERR_INVALID_PARAM;
+                frame_d2h_bytes += compact_bytes;
+                for (uint32_t i = 0; i < ns; i++) {
+                    const gcl_compact_mb_t *src = &e->h_compact_mbs[i];
+                    uint32_t mb = src->mb_idx;
+                    if (mb < (uint32_t)e->total_mbs) {
+                        memcpy(e->h_y_ac  + (size_t)mb * 256, src->y_ac,  sizeof(src->y_ac));
+                        memcpy(e->h_y_dc  + (size_t)mb * 16,  src->y_dc,  sizeof(src->y_dc));
+                        memcpy(e->h_uv_ac + (size_t)mb * 128, src->uv_ac, sizeof(src->uv_ac));
+                        memcpy(e->h_uv_dc + (size_t)mb * 8,   src->uv_dc, sizeof(src->uv_dc));
+                    }
+                }
+            } else {
+                /* High-motion P-frame (>=75% non-skip): 1 coalesced D2H of full coeff slab */
+                if (e->d2h(e->h_coeff_slab, e->d_coeff_slab, e->coeff_slab_sz))
+                    return NV_ENC_ERR_INVALID_PARAM;
+                frame_d2h_bytes += e->coeff_slab_sz;
+            }
+        } else {
+            if (e->d2h(e->h_coeff_slab, e->d_coeff_slab, e->coeff_slab_sz))
+                return NV_ENC_ERR_INVALID_PARAM;
+            frame_d2h_bytes += e->coeff_slab_sz;
+        }
+    } else {
+        /* I-frame: 1 coalesced D2H of full coeff slab (y_ac + uv_ac + y_dc + uv_dc) */
+        if (e->d2h(e->h_coeff_slab, e->d_coeff_slab, e->coeff_slab_sz))
+            return NV_ENC_ERR_INVALID_PARAM;
+        frame_d2h_bytes += e->coeff_slab_sz;
+    }
+    if (e->sync()) return NV_ENC_ERR_INVALID_PARAM;
+    if (e->profile_enabled) QueryPerformanceCounter(&prof_t_d2h);
+
+    /* Parallel multi-slice CAVLC entropy coding (up to 32 threads, >= 4 MB rows/thread) */
     int nt = e->num_threads;
-    if (nt > e->mb_h) nt = e->mb_h;
+    int max_nt = e->mb_h / 4;
+    if (max_nt < 1) max_nt = 1;
+    if (nt > max_nt) nt = max_nt;
     e->next_row = 0;
     if (e->work) for (int i=1;i<nt;i++) SubmitThreadpoolWork(e->work);
     gcl_enc_worker(NULL,e,NULL);
@@ -1128,6 +1279,36 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
         pos += e->row_lens[r];
     }
     if (e->d_recon && enc_reconstruct(e)) { e->has_ref=0; return NV_ENC_ERR_INVALID_PARAM; }
+    if (e->profile_enabled) {
+        QueryPerformanceCounter(&prof_t_end);
+        double inv_f = e->prof_freq.QuadPart > 0 ? (1000.0 / (double)e->prof_freq.QuadPart) : 0.0;
+        double gpu_ms   = (double)(prof_t_gpu.QuadPart - prof_t0.QuadPart) * inv_f;
+        double d2h_ms   = (double)(prof_t_d2h.QuadPart - prof_t_gpu.QuadPart) * inv_f;
+        double cavlc_ms = (double)(prof_t_end.QuadPart - prof_t_d2h.QuadPart) * inv_f;
+        double total_ms = (double)(prof_t_end.QuadPart - prof_t0.QuadPart) * inv_f;
+        double skip_pct = e->total_mbs > 0
+            ? (100.0 * (double)(e->total_mbs - (int)frame_non_skip) / (double)e->total_mbs)
+            : 0.0;
+        double d2h_mb   = (double)frame_d2h_bytes / (1024.0 * 1024.0);
+        e->prof_gpu_ms       += gpu_ms;
+        e->prof_d2h_ms       += d2h_ms;
+        e->prof_cavlc_ms     += cavlc_ms;
+        e->prof_total_ms     += total_ms;
+        e->prof_skip_pct_sum += skip_pct;
+        e->prof_d2h_mb_sum   += d2h_mb;
+        e->prof_frames++;
+        if ((e->prof_frames % 100ULL) == 0ULL) {
+            fprintf(stderr,
+                "[GCL6 NVENC PROFILE] frames=%llu (%dx%d nt=%d) avg: gpu_ms=%.2f d2h_ms=%.2f cavlc_ms=%.2f total_ms=%.2f skip_pct=%.1f%% d2h_mb=%.2f\n",
+                (unsigned long long)e->prof_frames, e->width, e->height, nt,
+                e->prof_gpu_ms / 100.0, e->prof_d2h_ms / 100.0,
+                e->prof_cavlc_ms / 100.0, e->prof_total_ms / 100.0,
+                e->prof_skip_pct_sum / 100.0, e->prof_d2h_mb_sum / 100.0);
+            fflush(stderr);
+            e->prof_gpu_ms = e->prof_d2h_ms = e->prof_cavlc_ms = e->prof_total_ms = 0.0;
+            e->prof_skip_pct_sum = e->prof_d2h_mb_sum = 0.0;
+        }
+    }
     bs->sz = pos;
     bs->frame_idx = frameIdx;
     bs->num_slices = (uint32_t)e->mb_h;

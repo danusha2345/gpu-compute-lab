@@ -13,11 +13,14 @@
 #include "../gcl_kmdf/gcl_hw.h"
 #include "../../kernel/gcl_rs.h"
 
-#define GCL_WDDM_HW_TAG       'HLCG'
-#define GCL_WDDM_MAX_BUFS     16384U
-#define GCL_WDDM_MAX_PROGS    16384U
-#define GCL_WDDM_MAX_VMM_PHYS 4096U
-#define GCL_WDDM_DMA_CHUNK    (2ULL * 1024ULL * 1024ULL)
+#define GCL_WDDM_HW_TAG        'HLCG'
+#define GCL_WDDM_MAX_BUFS      16384U
+#define GCL_WDDM_MAX_PROGS     16384U
+#define GCL_WDDM_MAX_VMM_PHYS  4096U
+#define GCL_WDDM_MAX_UVA_PINS  256U
+#define GCL_WDDM_MAX_UVA_MDLS  256U
+#define GCL_WDDM_UVA_CHUNK     (256ULL * 1024ULL * 1024ULL)
+#define GCL_WDDM_DMA_CHUNK     (2ULL * 1024ULL * 1024ULL)
 
 typedef struct _GCL_WDDM_HW_INIT_INFO {
     DXGKRNL_INTERFACE          DxgkInterface;
@@ -79,6 +82,23 @@ typedef struct _GCL_WDDM_VMM_PHYS {
     ULONG     Pages;
 } GCL_WDDM_VMM_PHYS;
 
+/* Layout-compatible with kernel/gcl_rs uva_pin helpers (2088 bytes) */
+typedef struct _GCL_WDDM_UVA_PIN {
+    BOOLEAN   Used;
+    PVOID     Owner;
+    ULONGLONG GpuVaBase;
+    ULONGLONG PageCount;
+    ULONG     MdlCount;
+    PMDL      Mdls[GCL_WDDM_MAX_UVA_MDLS];
+} GCL_WDDM_UVA_PIN;
+C_ASSERT(sizeof(GCL_WDDM_UVA_PIN) == 2088);
+C_ASSERT(FIELD_OFFSET(GCL_WDDM_UVA_PIN, Used) == 0);
+C_ASSERT(FIELD_OFFSET(GCL_WDDM_UVA_PIN, Owner) == 8);
+C_ASSERT(FIELD_OFFSET(GCL_WDDM_UVA_PIN, GpuVaBase) == 16);
+C_ASSERT(FIELD_OFFSET(GCL_WDDM_UVA_PIN, PageCount) == 24);
+C_ASSERT(FIELD_OFFSET(GCL_WDDM_UVA_PIN, MdlCount) == 32);
+C_ASSERT(FIELD_OFFSET(GCL_WDDM_UVA_PIN, Mdls) == 40);
+
 static volatile LONG g_GclWddmNextVaOrdinal = 0;
 
 typedef struct _GCL_WDDM_HW_STATE {
@@ -93,14 +113,18 @@ typedef struct _GCL_WDDM_HW_STATE {
     GCL_WDDM_BUF              *Bufs;
     GCL_WDDM_PROG             *Progs;
     GCL_WDDM_VMM_PHYS         *VmmPhys;
+    GCL_WDDM_UVA_PIN          *UvaPins;
+    volatile LONG              ActiveUvaPinCount;
     GCL6_LAUNCH_EX            *BatchItems;
     GCL_HW_CTX                 Hw;
 } GCL_WDDM_HW_STATE, *PGCL_WDDM_HW_STATE;
 
-/* External Rust buffer helpers from gcl_policy.obj */
+/* External Rust buffer & UVA pin helpers from gcl_policy.obj */
 #define GCL_RS_BUF_NOT_FOUND 0xFFFFFFFFU
 extern UINT32 gcl_rs_buf_find_slot_by_handle(const GCL_WDDM_BUF *bufs, UINT32 max_bufs, ULONGLONG handle_1based);
 extern UINT32 gcl_rs_buf_find_free_slot(const GCL_WDDM_BUF *bufs, UINT32 max_bufs);
+extern UINT32 gcl_rs_uva_pin_find_by_va(const GCL_WDDM_UVA_PIN *pins, UINT32 max_pins, ULONGLONG va);
+extern UINT32 gcl_rs_uva_pin_find_free_slot(const GCL_WDDM_UVA_PIN *pins, UINT32 max_pins);
 
 static ULONG NTAPI
 GclWddmHwPciGetBusData(
@@ -158,6 +182,68 @@ GclWddmHwPciSetBusData(
     return NT_SUCCESS(status) ? bytesWritten : 0u;
 }
 
+static BOOLEAN
+GclWddmHwIsUvaAddr(
+    _In_ CONST GCL_WDDM_HW_STATE *State,
+    _In_ ULONGLONG Va
+    )
+{
+    ULONG i;
+    if (State == NULL || State->UvaPins == NULL || Va == 0ULL) {
+        return FALSE;
+    }
+    for (i = 0u; i < GCL_WDDM_MAX_UVA_PINS; ++i) {
+        CONST GCL_WDDM_UVA_PIN *p = &State->UvaPins[i];
+        ULONGLONG span;
+        if (!p->Used || p->GpuVaBase == 0ULL || p->PageCount == 0ULL) {
+            continue;
+        }
+        span = p->PageCount * 4096ULL;
+        if (Va >= p->GpuVaBase && (Va - p->GpuVaBase) < span) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static VOID
+GclWddmHwFreeUvaPin(
+    _Inout_ PGCL_WDDM_HW_STATE State,
+    _In_ ULONG Idx,
+    _In_ BOOLEAN ForceUnlock
+    )
+{
+    ULONG m;
+    GCL_WDDM_UVA_PIN *p;
+
+    if (State == NULL || State->UvaPins == NULL || Idx >= GCL_WDDM_MAX_UVA_PINS) {
+        return;
+    }
+    p = &State->UvaPins[Idx];
+    if (!p->Used) {
+        return;
+    }
+    if (p->GpuVaBase != 0ULL && p->PageCount != 0ULL) {
+        if (ForceUnlock) {
+            (VOID)GclHwForceUnmapBigSys(&State->Hw, p->GpuVaBase, (ULONG)p->PageCount);
+        } else {
+            NTSTATUS ust = GclHwUnmapBigSys(&State->Hw, p->GpuVaBase, (ULONG)p->PageCount);
+            if (!NT_SUCCESS(ust)) {
+                return;
+            }
+        }
+    }
+    for (m = 0u; m < p->MdlCount; ++m) {
+        if (p->Mdls[m] != NULL) {
+            MmUnlockPages(p->Mdls[m]);
+            IoFreeMdl(p->Mdls[m]);
+            p->Mdls[m] = NULL;
+        }
+    }
+    InterlockedDecrement(&State->ActiveUvaPinCount);
+    RtlZeroMemory(p, sizeof(*p));
+}
+
 static VOID
 GclWddmHwFreeState(
     _In_ _Post_invalid_ PGCL_WDDM_HW_STATE State
@@ -167,6 +253,19 @@ GclWddmHwFreeState(
 
     if (State == NULL) {
         return;
+    }
+
+    if (State->UvaPins != NULL) {
+        if (State->Hw.HwReady) {
+            (VOID)GclHwWaitPending(&State->Hw);
+        }
+        for (i = 0u; i < GCL_WDDM_MAX_UVA_PINS; ++i) {
+            if (State->UvaPins[i].Used) {
+                GclWddmHwFreeUvaPin(State, i, TRUE);
+            }
+        }
+        ExFreePoolWithTag(State->UvaPins, GCL_WDDM_HW_TAG);
+        State->UvaPins = NULL;
     }
 
     GclHwStop(&State->Hw);
@@ -270,12 +369,17 @@ GclWddmHwEnsureState(
         POOL_FLAG_NON_PAGED,
         sizeof(GCL_WDDM_VMM_PHYS) * GCL_WDDM_MAX_VMM_PHYS,
         GCL_WDDM_HW_TAG);
+    state->UvaPins = (GCL_WDDM_UVA_PIN *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        sizeof(GCL_WDDM_UVA_PIN) * GCL_WDDM_MAX_UVA_PINS,
+        GCL_WDDM_HW_TAG);
     state->BatchItems = (GCL6_LAUNCH_EX *)ExAllocatePool2(
         POOL_FLAG_NON_PAGED,
         sizeof(GCL6_LAUNCH_EX) * GCL_BATCH_SLOTS,
         GCL_WDDM_HW_TAG);
     if (state->Bufs == NULL || state->Progs == NULL ||
-        state->VmmPhys == NULL || state->BatchItems == NULL) {
+        state->VmmPhys == NULL || state->UvaPins == NULL ||
+        state->BatchItems == NULL) {
         GclWddmHwFreeState(state);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -369,6 +473,45 @@ GclWddmHwBridgeGetVramBytes(
 }
 
 VOID
+GclWddmHwCleanupProcess(
+    _In_opt_ PVOID BridgeCtx,
+    _In_opt_ PEPROCESS ExitingProc
+    )
+{
+    PGCL_WDDM_HW_STATE state = (PGCL_WDDM_HW_STATE)BridgeCtx;
+    ULONG i;
+    BOOLEAN hasMatch = FALSE;
+
+    if (state == NULL || ExitingProc == NULL || state->UvaPins == NULL) {
+        return;
+    }
+    if (InterlockedCompareExchange(&state->ActiveUvaPinCount, 0, 0) <= 0) {
+        return;
+    }
+
+    KeWaitForSingleObject(&state->Lock, Executive, KernelMode, FALSE, NULL);
+    if (state->UvaPins != NULL) {
+        for (i = 0u; i < GCL_WDDM_MAX_UVA_PINS; ++i) {
+            if (state->UvaPins[i].Used && state->UvaPins[i].Owner == (PVOID)ExitingProc) {
+                hasMatch = TRUE;
+                break;
+            }
+        }
+        if (hasMatch) {
+            if (state->Hw.HwReady) {
+                (VOID)GclHwWaitPending(&state->Hw);
+            }
+            for (i = 0u; i < GCL_WDDM_MAX_UVA_PINS; ++i) {
+                if (state->UvaPins[i].Used && state->UvaPins[i].Owner == (PVOID)ExitingProc) {
+                    GclWddmHwFreeUvaPin(state, i, TRUE);
+                }
+            }
+        }
+    }
+    KeReleaseMutex(&state->Lock, FALSE);
+}
+
+VOID
 GclWddmHwBridgeTeardown(
     _Inout_ PVOID *BridgeCtxPtr
     )
@@ -415,6 +558,114 @@ GclWddmHwHandleReq(
     case GCL6_OP_ALLOC_PINNED:
         rep[2] = 0ULL;
         break;
+
+    case GCL6_OP_PIN_UVA: {
+        struct gcl_rs_ioctl_pin_uva_plan uvaPlan;
+        ULONG slot;
+        GclWddmHwEnsureBootedIfNeeded(State);
+        slot = gcl_rs_uva_pin_find_free_slot(State->UvaPins, GCL_WDDM_MAX_UVA_PINS);
+        if (gcl_rs_ioctl_plan_pin_uva(hdr[2], hdr[3], &uvaPlan) != GCL_RS_IOCTL_OK ||
+            !State->Hw.HwReady || slot >= GCL_WDDM_MAX_UVA_PINS) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        {
+            BOOLEAN cachedPin = (uvaPlan.cached_pin != 0u);
+            ULONGLONG base = uvaPlan.base;
+            ULONGLONG pageOff = uvaPlan.page_off;
+            ULONGLONG totalBytes = uvaPlan.total_bytes;
+            ULONGLONG totalPages = uvaPlan.total_pages;
+            GCL_WDDM_UVA_PIN *p = &State->UvaPins[slot];
+            ULONGLONG mapped = 0ULL;
+            NTSTATUS pinSt = STATUS_SUCCESS;
+            BOOLEAN isWritable = cachedPin ? FALSE : TRUE;
+
+            RtlZeroMemory(p, sizeof(*p));
+            while (mapped < totalBytes && p->MdlCount < GCL_WDDM_MAX_UVA_MDLS) {
+                ULONGLONG rem = totalBytes - mapped;
+                ULONG chunk = (ULONG)(rem > GCL_WDDM_UVA_CHUNK ? GCL_WDDM_UVA_CHUNK : rem);
+                PMDL mdl = IoAllocateMdl((PVOID)(ULONG_PTR)(base + mapped), chunk, FALSE, FALSE, NULL);
+                if (mdl == NULL) {
+                    pinSt = STATUS_INSUFFICIENT_RESOURCES;
+                    break;
+                }
+                if (cachedPin) {
+                    __try {
+                        MmProbeAndLockPages(mdl, UserMode, IoReadAccess);
+                    } __except (EXCEPTION_EXECUTE_HANDLER) {
+                        IoFreeMdl(mdl);
+                        mdl = NULL;
+                        pinSt = STATUS_ACCESS_VIOLATION;
+                    }
+                } else {
+                    __try {
+                        MmProbeAndLockPages(mdl, UserMode, IoModifyAccess);
+                    } __except (EXCEPTION_EXECUTE_HANDLER) {
+                        isWritable = FALSE;
+                        __try {
+                            MmProbeAndLockPages(mdl, UserMode, IoReadAccess);
+                        } __except (EXCEPTION_EXECUTE_HANDLER) {
+                            IoFreeMdl(mdl);
+                            mdl = NULL;
+                            pinSt = STATUS_ACCESS_VIOLATION;
+                        }
+                    }
+                }
+                if (mdl == NULL) {
+                    break;
+                }
+                p->Mdls[p->MdlCount++] = mdl;
+                mapped += chunk;
+            }
+            if (NT_SUCCESS(pinSt) && mapped == totalBytes) {
+                ULONGLONG gpuVa = 0ULL;
+                pinSt = GclHwMapBigSys(
+                    &State->Hw, p->Mdls, p->MdlCount, (ULONG)totalPages,
+                    (cachedPin && !isWritable), &gpuVa);
+                if (NT_SUCCESS(pinSt)) {
+                    p->Used = TRUE;
+                    p->Owner = (PVOID)PsGetCurrentProcess();
+                    p->GpuVaBase = gpuVa;
+                    p->PageCount = totalPages;
+                    InterlockedIncrement(&State->ActiveUvaPinCount);
+                    rep[2] = gpuVa + pageOff;
+                }
+            } else if (NT_SUCCESS(pinSt)) {
+                pinSt = STATUS_INSUFFICIENT_RESOURCES;
+            }
+            if (!NT_SUCCESS(pinSt)) {
+                ULONG m;
+                for (m = 0u; m < p->MdlCount; ++m) {
+                    if (p->Mdls[m] != NULL) {
+                        MmUnlockPages(p->Mdls[m]);
+                        IoFreeMdl(p->Mdls[m]);
+                        p->Mdls[m] = NULL;
+                    }
+                }
+                RtlZeroMemory(p, sizeof(*p));
+                status = pinSt;
+            }
+        }
+        break;
+    }
+
+    case GCL6_OP_UNPIN_UVA: {
+        ULONGLONG gpuVa = hdr[2];
+        NTSTATUS wst = GclHwWaitPending(&State->Hw);
+        if (!NT_SUCCESS(wst)) {
+            status = wst;
+            rep[2] = 0ULL;
+            break;
+        }
+        {
+            ULONG k = gcl_rs_uva_pin_find_by_va(State->UvaPins, GCL_WDDM_MAX_UVA_PINS, gpuVa);
+            if (k < GCL_WDDM_MAX_UVA_PINS) {
+                GclWddmHwFreeUvaPin(State, k, FALSE);
+            }
+            rep[2] = 0ULL;
+        }
+        break;
+    }
 
     case GCL6_OP_HW_INFO:
         if (hdr[2] == 1ULL) {
@@ -1227,7 +1478,8 @@ GclWddmHwHandleVramXfer(
             if (NT_SUCCESS(status)) done = sizeof(d2d);
         }
     } else if (xp.kind == GCL_RS_XFER_KIND_D2D_VRAM_TO_UVA && binfo != NULL) {
-        status = GclHwCopyD2DEx(&State->Hw, binfo->Va + Xf->offset, Xf->user_ptr, xp.copy_bytes, FALSE);
+        BOOLEAN dstIsSys = GclWddmHwIsUvaAddr(State, Xf->user_ptr);
+        status = GclHwCopyD2DEx(&State->Hw, binfo->Va + Xf->offset, Xf->user_ptr, xp.copy_bytes, dstIsSys);
         if (NT_SUCCESS(status)) done = xp.copy_bytes;
     } else if (xp.kind == GCL_RS_XFER_KIND_D2D_UVA_TO_VRAM && binfo != NULL) {
         status = GclHwCopyD2DEx(&State->Hw, Xf->user_ptr, binfo->Va + Xf->offset, xp.copy_bytes, TRUE);

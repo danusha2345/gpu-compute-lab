@@ -1,5 +1,7 @@
 /* Optional CPU decoder for complete HEVC Annex-B / MP4 hvc1 access units and AV1
  * low-overhead temporal units. No FFmpeg structs cross the DLL boundary. */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include <stdint.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -16,7 +18,23 @@ typedef struct {
     int codec;
     int drained;
     unsigned long long packets, outputs;
+    int profile;
+    LONGLONG qpc_freq;
+    LONGLONG decode_ticks;
+    LONGLONG win_decode_ticks;
+    unsigned long long prof_frames;
 } av_session;
+
+static int av_profile_enabled(void) {
+    const char *e = getenv("GCL6_AV_PROFILE");
+    return (e && e[0] && strcmp(e, "0") != 0) ? 1 : 0;
+}
+
+static LONGLONG av_qpc_now(void) {
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+}
 
 static const AVCodec *decoder(int codec) {
     if (avcodec_version() >> 16 != LIBAVCODEC_VERSION_MAJOR ||
@@ -30,6 +48,12 @@ __declspec(dllexport) int gcl_av_support_v1(int codec) { return decoder(codec)!=
 __declspec(dllexport) void gcl_av_close_v1(void *opaque) {
     av_session *s=opaque;
     if (!s) return;
+    if (s->profile && s->prof_frames > 0 && s->qpc_freq > 0) {
+        double avg_ms = (1000.0 * (double)s->decode_ticks / (double)s->qpc_freq) / (double)s->prof_frames;
+        fprintf(stderr,"[GCL6 AV PROF] total frames=%llu avg_decode_ms=%.3f (threads=%d)\n",
+                s->prof_frames, avg_ms, s->ctx ? s->ctx->thread_count : 0);
+        fflush(stderr);
+    }
     av_packet_free(&s->packet);
     av_frame_free(&s->frame);
     avcodec_free_context(&s->ctx);
@@ -42,16 +66,42 @@ __declspec(dllexport) void *gcl_av_open_v1(int codec) {
     av_session *s=calloc(1,sizeof(*s));
     if (!s) return NULL;
     s->codec=codec;
+    s->profile=av_profile_enabled();
+    if (s->profile) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        s->qpc_freq=f.QuadPart;
+    }
     s->ctx=avcodec_alloc_context3(dec);
     s->packet=av_packet_alloc();
     s->frame=av_frame_alloc();
     if (s->ctx && s->packet && s->frame) {
-        /* Keep the frame delay within the surface budget in gcl_av_bridge.h. */
-        s->ctx->thread_count=codec==8 ? 16 : 8;
-        s->ctx->max_pixels=8192LL*8192;
-        s->ctx->err_recognition=0;
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        int procs = (int)si.dwNumberOfProcessors;
+        if (procs < 1) procs = 1;
+        /* Keep frame delay within the surface budget in gcl_av_bridge.h (24-32 surfaces). */
+        int threads;
+        if (codec == 8) {
+            if (procs >= 48) threads = 32;
+            else if (procs >= 24) threads = (procs < 24 ? procs : 24);
+            else threads = (procs < 16 ? procs : 16);
+        } else {
+            threads = (procs < 8 ? procs : 8);
+        }
+        const char *env_thr = getenv("GCL6_AV_THREADS");
+        if (env_thr && env_thr[0]) {
+            int req = atoi(env_thr);
+            if (req >= 1) threads = (req > 32) ? 32 : req;
+        }
+        s->ctx->thread_count = threads;
+        s->ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
+        s->ctx->max_pixels = 8192LL*8192;
+        s->ctx->err_recognition = 0;
+        /* Note: intentionally omit AV_CODEC_FLAG2_FAST to preserve bit-exact deblocking/output. */
         if (avcodec_open2(s->ctx,dec,NULL)>=0) {
-            fprintf(stderr,"[GCL6 AV] CPU decoder=%s upload=NV12/P016 threads=%d\n",dec->name,s->ctx->thread_count);
+            fprintf(stderr,"[GCL6 AV] CPU decoder=%s upload=NV12/P016 threads=%d thread_type=%d procs=%d\n",
+                    dec->name, s->ctx->thread_count, s->ctx->thread_type, procs);
             return s;
         }
     }
@@ -181,19 +231,37 @@ __declspec(dllexport) int gcl_av_push_v1(void *opaque,const uint8_t *data,
         pkt->pts=pts;
         ++s->packets;
     }
+    LONGLONG t_send = s->profile ? av_qpc_now() : 0;
     int rc=avcodec_send_packet(s->ctx,len?pkt:NULL);
+    if (s->profile) {
+        LONGLONG dt = av_qpc_now() - t_send;
+        s->decode_ticks += dt;
+        s->win_decode_ticks += dt;
+    }
     av_packet_unref(pkt);
-    if (rc==AVERROR_INVALIDDATA) return 0;
+    if (rc==AVERROR_INVALIDDATA) {
+        return 0;
+    }
     if (rc==AVERROR_EOF && !len) {
         s->drained=1;
         return 0;
     }
-    if (rc<0 && rc!=AVERROR(EAGAIN)) return rc;
+    if (rc<0 && rc!=AVERROR(EAGAIN)) {
+        return rc;
+    }
     int skip_err=0;
     for (;;) {
         AVFrame *f=s->frame;
+        LONGLONG t_recv = s->profile ? av_qpc_now() : 0;
         rc=avcodec_receive_frame(s->ctx,f);
-        if (rc==AVERROR(EAGAIN) && len) return 0;
+        if (s->profile) {
+            LONGLONG dt = av_qpc_now() - t_recv;
+            s->decode_ticks += dt;
+            s->win_decode_ticks += dt;
+        }
+        if (rc==AVERROR(EAGAIN) && len) {
+            return 0;
+        }
         if (rc==AVERROR_EOF && !len) {
             s->drained=1;
             fprintf(stderr,"[GCL6 AV] packets=%llu frames=%llu\n",s->packets,s->outputs);
@@ -203,7 +271,9 @@ __declspec(dllexport) int gcl_av_push_v1(void *opaque,const uint8_t *data,
             if (++skip_err<=32) continue;
             return 0;
         }
-        if (rc<0) return rc;
+        if (rc<0) {
+            return rc;
+        }
         int w=f->width,h=f->height;
         int bit_depth=0,vsub_mul=1;
         switch (f->format) {
@@ -236,5 +306,16 @@ __declspec(dllexport) int gcl_av_push_v1(void *opaque,const uint8_t *data,
         av_frame_unref(f);
         if (!ok) return -1;
         ++s->outputs;
+        if (s->profile) {
+            ++s->prof_frames;
+            if ((s->prof_frames % 100ULL) == 0ULL && s->qpc_freq > 0) {
+                double avg_ms = (1000.0 * (double)s->decode_ticks / (double)s->qpc_freq) / (double)s->prof_frames;
+                double win_ms = (1000.0 * (double)s->win_decode_ticks / (double)s->qpc_freq) / 100.0;
+                fprintf(stderr,"[GCL6 AV PROF] frames=%llu avg_decode_ms=%.3f win100_decode_ms=%.3f (threads=%d)\n",
+                        s->prof_frames, avg_ms, win_ms, s->ctx->thread_count);
+                fflush(stderr);
+                s->win_decode_ticks = 0;
+            }
+        }
     }
 }

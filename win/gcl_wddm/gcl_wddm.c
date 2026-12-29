@@ -97,6 +97,7 @@ typedef struct _GCL_WDDM_HW_INIT_INFO {
 
 BOOLEAN GclWddmHwBridgeIsReady(_In_opt_ PVOID BridgeCtx);
 ULONGLONG GclWddmHwBridgeGetVramBytes(_In_opt_ PVOID BridgeCtx);
+VOID GclWddmHwCleanupProcess(_In_opt_ PVOID BridgeCtx, _In_opt_ PEPROCESS ExitingProc);
 VOID GclWddmHwBridgeTeardown(_Inout_ PVOID *BridgeCtxPtr);
 NTSTATUS GclWddmHwBridgeDispatch(
     _Inout_ PVOID *BridgeCtxPtr,
@@ -476,6 +477,98 @@ GclWddmAddDevice(
     return STATUS_SUCCESS;
 }
 
+#define GCL_WDDM_MAX_ADAPTERS 16U
+static KMUTEX            g_GclWddmAdaptersLock;
+static PGCL_WDDM_ADAPTER g_GclWddmAdapters[GCL_WDDM_MAX_ADAPTERS];
+static BOOLEAN           g_GclWddmAdaptersLockInit = FALSE;
+static BOOLEAN           g_GclWddmProcNotifyRegistered = FALSE;
+
+static VOID
+GclWddmRegisterAdapter(
+    _In_ PGCL_WDDM_ADAPTER Adapter
+    )
+{
+    ULONG i;
+    ULONG freeSlot = GCL_WDDM_MAX_ADAPTERS;
+
+    if (Adapter == NULL || !g_GclWddmAdaptersLockInit) {
+        return;
+    }
+    KeWaitForSingleObject(&g_GclWddmAdaptersLock, Executive, KernelMode, FALSE, NULL);
+    for (i = 0u; i < GCL_WDDM_MAX_ADAPTERS; ++i) {
+        if (g_GclWddmAdapters[i] == Adapter) {
+            KeReleaseMutex(&g_GclWddmAdaptersLock, FALSE);
+            return;
+        }
+        if (g_GclWddmAdapters[i] == NULL && freeSlot == GCL_WDDM_MAX_ADAPTERS) {
+            freeSlot = i;
+        }
+    }
+    if (freeSlot < GCL_WDDM_MAX_ADAPTERS) {
+        g_GclWddmAdapters[freeSlot] = Adapter;
+    }
+    KeReleaseMutex(&g_GclWddmAdaptersLock, FALSE);
+}
+
+static VOID
+GclWddmUnregisterAdapter(
+    _In_ PGCL_WDDM_ADAPTER Adapter
+    )
+{
+    ULONG i;
+
+    if (Adapter == NULL || !g_GclWddmAdaptersLockInit) {
+        return;
+    }
+    KeWaitForSingleObject(&g_GclWddmAdaptersLock, Executive, KernelMode, FALSE, NULL);
+    for (i = 0u; i < GCL_WDDM_MAX_ADAPTERS; ++i) {
+        if (g_GclWddmAdapters[i] == Adapter) {
+            g_GclWddmAdapters[i] = NULL;
+        }
+    }
+    KeReleaseMutex(&g_GclWddmAdaptersLock, FALSE);
+}
+
+NTKERNELAPI NTSTATUS NTAPI PsLookupProcessByProcessId(_In_ HANDLE ProcessId, _Outptr_ PEPROCESS *Process);
+
+static VOID
+GclWddmProcessNotifyCallback(
+    _In_ HANDLE ParentId,
+    _In_ HANDLE ProcessId,
+    _In_ BOOLEAN Create
+    )
+{
+    PEPROCESS exitingProc;
+    BOOLEAN deref = FALSE;
+    ULONG i;
+
+    UNREFERENCED_PARAMETER(ParentId);
+    if (Create || !g_GclWddmAdaptersLockInit) {
+        return;
+    }
+
+    exitingProc = PsGetCurrentProcess();
+    if (PsGetCurrentProcessId() != ProcessId) {
+        if (!NT_SUCCESS(PsLookupProcessByProcessId(ProcessId, &exitingProc))) {
+            return;
+        }
+        deref = TRUE;
+    }
+
+    KeWaitForSingleObject(&g_GclWddmAdaptersLock, Executive, KernelMode, FALSE, NULL);
+    for (i = 0u; i < GCL_WDDM_MAX_ADAPTERS; ++i) {
+        PGCL_WDDM_ADAPTER adapter = g_GclWddmAdapters[i];
+        if (adapter != NULL && adapter->HwBridge != NULL) {
+            GclWddmHwCleanupProcess(adapter->HwBridge, exitingProc);
+        }
+    }
+    KeReleaseMutex(&g_GclWddmAdaptersLock, FALSE);
+
+    if (deref) {
+        ObDereferenceObject(exitingProc);
+    }
+}
+
 static NTSTATUS
 GclWddmStartDevice(
     _In_ CONST PVOID MiniportDeviceContext,
@@ -563,6 +656,7 @@ GclWddmStartDevice(
     }
 
     adapter->Started = TRUE;
+    GclWddmRegisterAdapter(adapter);
     return STATUS_SUCCESS;
 }
 
@@ -573,6 +667,7 @@ GclWddmStopDevice(
 {
     PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)MiniportDeviceContext;
     if (adapter != NULL) {
+        GclWddmUnregisterAdapter(adapter);
         GclWddmHwBridgeTeardown(&adapter->HwBridge);
         GclWddmUnmapBar0(adapter);
         adapter->Started = FALSE;
@@ -587,6 +682,7 @@ GclWddmRemoveDevice(
 {
     PGCL_WDDM_ADAPTER adapter = (PGCL_WDDM_ADAPTER)MiniportDeviceContext;
     if (adapter != NULL) {
+        GclWddmUnregisterAdapter(adapter);
         GclWddmHwBridgeTeardown(&adapter->HwBridge);
         GclWddmUnmapBar0(adapter);
         ExFreePoolWithTag(adapter, GCL_WDDM_TAG);
@@ -1585,6 +1681,10 @@ GclWddmUnload(
     VOID
     )
 {
+    if (g_GclWddmProcNotifyRegistered) {
+        (VOID)PsSetCreateProcessNotifyRoutine(GclWddmProcessNotifyCallback, TRUE);
+        g_GclWddmProcNotifyRegistered = FALSE;
+    }
 }
 
 static NTSTATUS
@@ -2006,6 +2106,8 @@ GclWddmStopDeviceAndReleasePostDisplayOwnership(
         }
     }
     if (adapter != NULL) {
+        GclWddmUnregisterAdapter(adapter);
+        GclWddmHwBridgeTeardown(&adapter->HwBridge);
         GclWddmUnmapBar0(adapter);
         adapter->Started = FALSE;
     }
@@ -2600,6 +2702,18 @@ DriverEntry(
     initData.DxgkDdiFormatHistoryBuffer            = GclWddmFormatHistoryBuffer;
 #endif
 
-    return DxgkInitialize(DriverObject, RegistryPath, &initData);
+    KeInitializeMutex(&g_GclWddmAdaptersLock, 0);
+    RtlZeroMemory(g_GclWddmAdapters, sizeof(g_GclWddmAdapters));
+    g_GclWddmAdaptersLockInit = TRUE;
+
+    {
+        NTSTATUS initSt = DxgkInitialize(DriverObject, RegistryPath, &initData);
+        if (NT_SUCCESS(initSt)) {
+            if (NT_SUCCESS(PsSetCreateProcessNotifyRoutine(GclWddmProcessNotifyCallback, FALSE))) {
+                g_GclWddmProcNotifyRegistered = TRUE;
+            }
+        }
+        return initSt;
+    }
 }
 

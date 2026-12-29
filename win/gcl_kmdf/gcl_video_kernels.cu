@@ -828,3 +828,69 @@ extern "C" __global__ void k_iyuv_to_nv12_v(
         }
     }
 }
+
+typedef struct {
+    uint32_t mb_idx;
+    int16_t  y_ac[256];
+    int16_t  y_dc[16];
+    int16_t  uv_ac[128];
+    int16_t  uv_dc[8];
+} gcl_compact_mb_t;
+typedef char gcl_compact_mb_size_check[(sizeof(gcl_compact_mb_t) == 820) ? 1 : -1];
+
+extern "C" __global__ void k_enc_zero_u32(uint32_t *__restrict__ ptr) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        *ptr = 0u;
+    }
+}
+
+/* One CTA per macroblock (32 threads): pack only non-skip MBs (mb_skip[mb_idx] != 1)
+ * into a contiguous buffer of 820-byte records so host D2H only transfers active MBs. */
+extern "C" __global__ void k_compact_mbs(
+    const uint8_t *__restrict__ mb_skip,
+    const int16_t *__restrict__ y_ac,
+    const int16_t *__restrict__ y_dc,
+    const int16_t *__restrict__ uv_ac,
+    const int16_t *__restrict__ uv_dc,
+    gcl_compact_mb_t *__restrict__ out_compact,
+    uint32_t *__restrict__ out_count,
+    int total_mbs,
+    int max_compact) {
+    int mb_idx = (int)blockIdx.x;
+    if (mb_idx >= total_mbs) return;
+    if (mb_skip[mb_idx] == 1) return;
+
+    int t = (int)threadIdx.x;
+    __shared__ uint32_t s_slot;
+    if (t == 0) {
+        s_slot = atomicAdd(out_count, 1u);
+    }
+    __syncthreads();
+
+    uint32_t slot = s_slot;
+    if ((int)slot >= max_compact) return;
+
+    gcl_compact_mb_t *dst = out_compact + slot;
+    if (t == 0) {
+        dst->mb_idx = (uint32_t)mb_idx;
+    }
+
+    const uint32_t *sy_ac = (const uint32_t *)(y_ac + (size_t)mb_idx * 256);
+    uint32_t *dy_ac = (uint32_t *)dst->y_ac;
+    for (int i = t; i < 128; i += 32) {
+        dy_ac[i] = sy_ac[i];
+    }
+
+    const uint32_t *suv_ac = (const uint32_t *)(uv_ac + (size_t)mb_idx * 128);
+    uint32_t *duv_ac = (uint32_t *)dst->uv_ac;
+    for (int i = t; i < 64; i += 32) {
+        duv_ac[i] = suv_ac[i];
+    }
+
+    if (t < 8) {
+        ((uint32_t *)dst->y_dc)[t] = ((const uint32_t *)(y_dc + (size_t)mb_idx * 16))[t];
+    }
+    if (t < 4) {
+        ((uint32_t *)dst->uv_dc)[t] = ((const uint32_t *)(uv_dc + (size_t)mb_idx * 8))[t];
+    }
+}

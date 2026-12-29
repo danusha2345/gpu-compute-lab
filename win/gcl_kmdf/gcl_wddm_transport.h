@@ -220,6 +220,8 @@ static LONG gcl_wddm_send_escape(UINT hAdapter, void *buf, UINT buf_bytes) {
     return g_gcl_wddm_api.pEscape(&esc);
 }
 
+#define GCL_WDDM_T_TLS_CAP_MAX          (64u * 1024u * 1024u)
+
 static BOOL gcl_wddm_transport_ioctl(
     UINT hAdapter,
     DWORD code,
@@ -229,6 +231,8 @@ static BOOL gcl_wddm_transport_ioctl(
     DWORD out_sz,
     DWORD *ret)
 {
+    static __declspec(thread) uint8_t *t_esc_buf = NULL;
+    static __declspec(thread) size_t   t_esc_cap = 0u;
     uint8_t stack_buf[4128];
     uint8_t *buf = stack_buf;
     DWORD payload_sz = (in_sz > out_sz) ? in_sz : out_sz;
@@ -243,19 +247,33 @@ static BOOL gcl_wddm_transport_ioctl(
         SetLastError(ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    if (total_sz > 0x00FFFFFFu) {
+    if (total_sz > GCL_WDDM_T_TLS_CAP_MAX) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     if (total_sz > sizeof(stack_buf)) {
-        buf = (uint8_t *)malloc(total_sz);
-        if (!buf) {
-            SetLastError(ERROR_OUTOFMEMORY);
-            return FALSE;
+        if (total_sz > t_esc_cap) {
+            size_t new_cap = (t_esc_cap != 0u) ? t_esc_cap : 65536u;
+            uint8_t *nb;
+            while (new_cap < total_sz) {
+                if (new_cap >= (GCL_WDDM_T_TLS_CAP_MAX / 2u)) {
+                    new_cap = GCL_WDDM_T_TLS_CAP_MAX;
+                    break;
+                }
+                new_cap <<= 1;
+            }
+            nb = (uint8_t *)realloc(t_esc_buf, new_cap);
+            if (!nb) {
+                SetLastError(ERROR_OUTOFMEMORY);
+                return FALSE;
+            }
+            t_esc_buf = nb;
+            t_esc_cap = new_cap;
         }
+        buf = t_esc_buf;
     }
 
-    memset(buf, 0, total_sz);
+    memset(buf, 0, hdr_total);
     hdr.magic = GCL_WDDM_T_ESCAPE_MAGIC;
     hdr.opcode = GCL_WDDM_T_ESC_COMPUTE_IOCTL;
     hdr.arg0 = 0u;
@@ -273,7 +291,6 @@ static BOOL gcl_wddm_transport_ioctl(
 
     nt = gcl_wddm_send_escape(hAdapter, buf, (UINT)total_sz);
     if (nt != 0) {
-        if (buf != stack_buf) free(buf);
         SetLastError(nt == (LONG)0xC00000BBL ? ERROR_NOT_SUPPORTED : ERROR_GEN_FAILURE);
         return FALSE;
     }
@@ -281,7 +298,6 @@ static BOOL gcl_wddm_transport_ioctl(
     memcpy(&hdr, buf, sizeof(hdr));
     memcpy(&ihdr, buf + sizeof(hdr), sizeof(ihdr));
     if (hdr.magic != GCL_WDDM_T_ESCAPE_MAGIC || hdr.status != 0u || ihdr.status < 0) {
-        if (buf != stack_buf) free(buf);
         SetLastError(ihdr.status == (int32_t)0xC00000BBL ? ERROR_NOT_SUPPORTED : ERROR_GEN_FAILURE);
         return FALSE;
     }
@@ -291,7 +307,6 @@ static BOOL gcl_wddm_transport_ioctl(
         memcpy(out_b, buf + hdr_total, copy_n);
     }
     if (ret) *ret = ihdr.out_bytes;
-    if (buf != stack_buf) free(buf);
     return TRUE;
 }
 

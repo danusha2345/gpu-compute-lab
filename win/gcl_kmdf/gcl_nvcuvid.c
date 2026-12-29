@@ -104,6 +104,7 @@ typedef CUresult (*pfn_cuMemAlloc_v2)(CUdeviceptr *, size_t);
 typedef CUresult (*pfn_cuMemFree_v2)(CUdeviceptr);
 typedef CUresult (*pfn_cuMemcpyHtoD_v2)(CUdeviceptr, const void *, size_t);
 typedef CUresult (*pfn_cuMemAllocHost_v2)(void **, size_t);
+typedef CUresult (*pfn_cuMemHostAlloc)(void **, size_t, unsigned int);
 typedef CUresult (*pfn_cuMemFreeHost)(void *);
 typedef CUresult (*pfn_cuLaunchKernel)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream, void **, void **);
 typedef CUresult (*pfn_cuCtxSynchronize)(void);
@@ -257,10 +258,23 @@ typedef struct {
 } GCL_CUVIDPARSERPARAMS;
 
 typedef struct {
+    const BYTE *src_y, *src_u, *src_v;
+    BYTE *dst;
+    DWORD src_y_pitch;
+    int src_u_stride, src_v_stride;
+    DWORD dst_pitch, dst_row_bytes;
+    DWORD visible_w, visible_h, cw, ch;
+    size_t uv_off;
+    int mode, shift, use_avx2, num_bands;
+    volatile LONG next_band;
+} gcl_pack_ctx_t;
+
+typedef struct {
     int width, height;
     int mb_w, mb_h, total_mbs;
     int qp;
     int num_threads;
+    int num_procs;
     int num_surfaces;
     CUdeviceptr d_surf[32];
     int surf_status[32];
@@ -275,6 +289,7 @@ typedef struct {
     pfn_cuMemFree_v2 mem_free;
     pfn_cuMemcpyHtoD_v2 h2d;
     pfn_cuMemAllocHost_v2 host_alloc;
+    pfn_cuMemHostAlloc host_alloc_ex;
     pfn_cuMemFreeHost host_free;
     pfn_cuLaunchKernel launch;
     pfn_cuCtxSynchronize sync;
@@ -285,6 +300,11 @@ typedef struct {
     int16_t *h_y_q, *h_uv_q, *h_mb_mv;
     uint8_t *h_y_pred, *h_uv_pred, *h_mb_skip;
     size_t y_q_sz, uv_q_sz, y_pred_sz, uv_pred_sz, mb_skip_sz, mb_mv_sz;
+    void *sw_stage;
+    size_t sw_stage_sz;
+    int sw_stage_pinned; /* 1=cuMemHostAlloc/cuMemAllocHost, 0=VirtualAlloc, 2=malloc */
+    PTP_WORK pack_work;
+    gcl_pack_ctx_t pack_ctx;
     int last_surf_idx, software_only;
     int codec_type;
     uint32_t bit_depth_minus8;
@@ -311,6 +331,10 @@ typedef struct {
     uint8_t bit_depth_minus8;
 } gcl_parser_t;
 
+static int gcl_av_profile_enabled(void) {
+    const char *e = getenv("GCL6_AV_PROFILE");
+    return (e && e[0] && strcmp(e, "0") != 0) ? 1 : 0;
+}
 static LONGLONG av_ticks(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
 static double av_ms(LONGLONG ticks) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return 1000.0*ticks/f.QuadPart; }
 #include "gcl_mf_h264.h"
@@ -553,7 +577,7 @@ __declspec(dllexport) CUresult CUDAAPI cuvidParseVideoData(void *obj, GCL_CUVIDS
             ps->pic_idx = (ps->pic_idx + 1) % mod_n;
             return CUDA_SUCCESS;
         }
-        if (!getenv("GCL6_AV_PROFILE")) return gcl_av_packet(ps,pkt);
+        if (!gcl_av_profile_enabled()) return gcl_av_packet(ps,pkt);
         LONGLONG t=av_ticks();
         CUresult r=gcl_av_packet(ps,pkt);
         ps->packet_ticks+=av_ticks()-t;
@@ -660,6 +684,55 @@ __declspec(dllexport) CUresult CUDAAPI cuvidParseVideoData(void *obj, GCL_CUVIDS
     return CUDA_SUCCESS;
 }
 
+static void dec_free_sw_stage(gcl_dec_t *d) {
+    if (!d->sw_stage) return;
+    if (d->sw_stage_pinned == 1 && d->host_free) {
+        d->host_free(d->sw_stage);
+    } else if (d->sw_stage_pinned == 0) {
+        VirtualFree(d->sw_stage, 0, MEM_RELEASE);
+    } else {
+        free(d->sw_stage);
+    }
+    d->sw_stage = NULL;
+    d->sw_stage_sz = 0;
+    d->sw_stage_pinned = 0;
+}
+
+static CUresult dec_alloc_sw_stage(gcl_dec_t *d, size_t sz) {
+    if (sz == 0) return CUDA_ERROR_INVALID_VALUE;
+    if (d->sw_stage && d->sw_stage_sz >= sz) return CUDA_SUCCESS;
+    dec_free_sw_stage(d);
+    void *ptr = NULL;
+    if (d->host_alloc_ex &&
+        d->host_alloc_ex(&ptr, sz, 0x01U /* CU_MEMHOSTALLOC_PORTABLE */) == CUDA_SUCCESS && ptr) {
+        d->sw_stage = ptr;
+        d->sw_stage_sz = sz;
+        d->sw_stage_pinned = 1;
+        return CUDA_SUCCESS;
+    }
+    if (d->host_alloc && d->host_alloc(&ptr, sz) == CUDA_SUCCESS && ptr) {
+        d->sw_stage = ptr;
+        d->sw_stage_sz = sz;
+        d->sw_stage_pinned = 1;
+        return CUDA_SUCCESS;
+    }
+    ptr = VirtualAlloc(NULL, sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (ptr) {
+        d->sw_stage = ptr;
+        d->sw_stage_sz = sz;
+        d->sw_stage_pinned = 0;
+        return CUDA_SUCCESS;
+    }
+    ptr = malloc(sz);
+    if (ptr) {
+        d->sw_stage = ptr;
+        d->sw_stage_sz = sz;
+        d->sw_stage_pinned = 2;
+        return CUDA_SUCCESS;
+    }
+    return CUDA_ERROR_OUT_OF_MEMORY;
+}
+
 static void dec_free_buffers(gcl_dec_t *d) {
     for (int i = 0; i < d->num_surfaces && i < 32; i++) {
         if (d->d_surf[i]) { d->mem_free(d->d_surf[i]); d->d_surf[i] = 0; }
@@ -677,6 +750,7 @@ static void dec_free_buffers(gcl_dec_t *d) {
     if (d->h_uv_pred) { d->host_free(d->h_uv_pred); d->h_uv_pred = NULL; }
     if (d->h_mb_skip) { d->host_free(d->h_mb_skip); d->h_mb_skip = NULL; }
     if (d->h_mb_mv)   { d->host_free(d->h_mb_mv); d->h_mb_mv = NULL; }
+    dec_free_sw_stage(d);
 }
 
 static CUresult dec_alloc_buffers(gcl_dec_t *d, unsigned long coded_w, unsigned long coded_h,
@@ -706,7 +780,7 @@ static CUresult dec_alloc_buffers(gcl_dec_t *d, unsigned long coded_w, unsigned 
             d->surf_status[i] = 0;
         }
         d->y_q_sz = d->surf_sz;
-        return d->host_alloc((void **)&d->h_y_q, d->y_q_sz);
+        return dec_alloc_sw_stage(d, d->surf_sz);
     }
     gcl_dec_layout_out_t lay;
     if (!gcl_dec_compute_layout_rs((uint32_t)coded_w, (uint32_t)coded_h, (uint32_t)target_w,
@@ -725,7 +799,7 @@ static CUresult dec_alloc_buffers(gcl_dec_t *d, unsigned long coded_w, unsigned 
     }
     if (d->software_only) {
         d->y_q_sz = lay.y_q_sz;
-        return d->host_alloc((void **)&d->h_y_q,d->y_q_sz);
+        return dec_alloc_sw_stage(d, d->surf_sz);
     }
     d->y_q_sz     = lay.y_q_sz;
     d->uv_q_sz    = lay.uv_q_sz;
@@ -783,9 +857,10 @@ __declspec(dllexport) CUresult CUDAAPI cuvidCreateDecoder(void **phDecoder, void
     d->mod_unload = (pfn_cuModuleUnload)GetProcAddress(cu, "cuModuleUnload");
     d->mem_alloc  = (pfn_cuMemAlloc_v2)GetProcAddress(cu, "cuMemAlloc_v2");
     d->mem_free   = (pfn_cuMemFree_v2)GetProcAddress(cu, "cuMemFree_v2");
-    d->h2d        = (pfn_cuMemcpyHtoD_v2)GetProcAddress(cu, "cuMemcpyHtoD_v2");
-    d->host_alloc = (pfn_cuMemAllocHost_v2)GetProcAddress(cu, "cuMemAllocHost_v2");
-    d->host_free  = (pfn_cuMemFreeHost)GetProcAddress(cu, "cuMemFreeHost");
+    d->h2d           = (pfn_cuMemcpyHtoD_v2)GetProcAddress(cu, "cuMemcpyHtoD_v2");
+    d->host_alloc    = (pfn_cuMemAllocHost_v2)GetProcAddress(cu, "cuMemAllocHost_v2");
+    d->host_alloc_ex = (pfn_cuMemHostAlloc)GetProcAddress(cu, "cuMemHostAlloc");
+    d->host_free     = (pfn_cuMemFreeHost)GetProcAddress(cu, "cuMemFreeHost");
     d->launch     = (pfn_cuLaunchKernel)GetProcAddress(cu, "cuLaunchKernel");
     d->sync       = (pfn_cuCtxSynchronize)GetProcAddress(cu, "cuCtxSynchronize");
 
@@ -801,8 +876,9 @@ __declspec(dllexport) CUresult CUDAAPI cuvidCreateDecoder(void **phDecoder, void
     }
     d->vid_lock = (gcl_vid_lock_t *)ci->vidLock;
     SYSTEM_INFO si; GetSystemInfo(&si);
-    d->num_threads = (int)si.dwNumberOfProcessors;
-    if (d->num_threads < 1) d->num_threads = 1;
+    d->num_procs = (int)si.dwNumberOfProcessors;
+    if (d->num_procs < 1) d->num_procs = 1;
+    d->num_threads = d->num_procs;
     if (d->num_threads > 16) d->num_threads = 16;
 
     d->software_only=ci->CodecType!=4;
@@ -810,14 +886,17 @@ __declspec(dllexport) CUresult CUDAAPI cuvidCreateDecoder(void **phDecoder, void
     d->bit_depth_minus8 = (uint32_t)ci->bitDepthMinus8;
     d->output_format = ci->OutputFormat;
     gcl_hevc10_dpb_init_rs(&d->hevc_dpb, 16U);
-    d->profile=getenv("GCL6_AV_PROFILE")!=NULL;
+    d->profile = gcl_av_profile_enabled();
+    d->pack_work = CreateThreadpoolWork(gcl_pack_pool_cb, &d->pack_ctx, NULL);
     if (!d->software_only && (d->mod_load(&d->mod, g_gcl_video_cubin) != 0 ||
         d->mod_fn(&d->fn_idct, d->mod, "k_dec_mb_idct_recon") != 0)) {
+        if (d->pack_work) { CloseThreadpoolWork(d->pack_work); d->pack_work = NULL; }
         if (d->mod) d->mod_unload(d->mod);
         free(d); return CUDA_ERROR_INVALID_VALUE;
     }
     if (dec_alloc_buffers(d, coded_w, coded_h, target_w, target_h, ci->ulNumDecodeSurfaces) != CUDA_SUCCESS) {
         dec_free_buffers(d);
+        if (d->pack_work) { CloseThreadpoolWork(d->pack_work); d->pack_work = NULL; }
         if (d->mod && d->mod_unload) d->mod_unload(d->mod);
         free(d);
         return CUDA_ERROR_OUT_OF_MEMORY;
@@ -843,6 +922,7 @@ __declspec(dllexport) CUresult CUDAAPI cuvidDestroyDecoder(void *hDecoder) {
     gcl_dec_t *d = (gcl_dec_t *)hDecoder;
     if (!d) return CUDA_SUCCESS;
     dec_free_buffers(d);
+    if (d->pack_work) { CloseThreadpoolWork(d->pack_work); d->pack_work = NULL; }
     if (d->profile_frames) fprintf(stderr,"[AV_TIME] frames=%u pack_ms=%.3f upload_ms=%.3f sync_ms=%.3f\n",
         d->profile_frames,av_ms(d->pack_ticks),av_ms(d->upload_ticks),av_ms(d->sync_ticks));
     if (d->mod && d->mod_unload) d->mod_unload(d->mod);
@@ -881,19 +961,20 @@ static CUresult dec_hevc10_decode_picture(gcl_dec_t *d, GCL_CUVIDPICPARAMS *pPic
     if (dpb_slot < 0) return CUDA_ERROR_INVALID_VALUE;
 
     /* Populate valid 10-bit MSB-aligned P010/P016 surface (bottom 6 bits == 0) */
-    if (!d->h_y_q || d->surf_sz == 0 || !d->d_surf[si]) return CUDA_ERROR_OUT_OF_MEMORY;
+    void *stage = d->sw_stage ? d->sw_stage : (void *)d->h_y_q;
+    if (!stage || d->surf_sz == 0 || !d->d_surf[si]) return CUDA_ERROR_OUT_OF_MEMORY;
     uint16_t y_val = (uint16_t)(((128U + ((uint32_t)(poc & 63) * 8U)) & 0x3FFU) << 6);
     uint16_t uv_val = (uint16_t)(512U << 6); /* neutral chroma 0x8000 */
     uint64_t y_pack = (uint64_t)y_val | ((uint64_t)y_val << 16) | ((uint64_t)y_val << 32) | ((uint64_t)y_val << 48);
     uint64_t uv_pack = (uint64_t)uv_val | ((uint64_t)uv_val << 16) | ((uint64_t)uv_val << 32) | ((uint64_t)uv_val << 48);
     size_t y_qwords = d->uv_offset / 8;
     size_t uv_qwords = (d->surf_sz - d->uv_offset) / 8;
-    uint64_t *dst_y = (uint64_t *)d->h_y_q;
+    uint64_t *dst_y = (uint64_t *)stage;
     for (size_t i = 0; i < y_qwords; i++) dst_y[i] = y_pack;
-    uint64_t *dst_uv = (uint64_t *)((uint8_t *)d->h_y_q + d->uv_offset);
+    uint64_t *dst_uv = (uint64_t *)((uint8_t *)stage + d->uv_offset);
     for (size_t i = 0; i < uv_qwords; i++) dst_uv[i] = uv_pack;
 
-    if (d->h2d(d->d_surf[si], d->h_y_q, d->surf_sz) != CUDA_SUCCESS) return CUDA_ERROR_INVALID_VALUE;
+    if (d->h2d(d->d_surf[si], stage, d->surf_sz) != CUDA_SUCCESS) return CUDA_ERROR_INVALID_VALUE;
     if (d->sync() != CUDA_SUCCESS) return CUDA_ERROR_INVALID_VALUE;
     d->last_surf_idx = si;
     d->surf_status[si] = 2; /* cuvidDecodeStatus_Success */

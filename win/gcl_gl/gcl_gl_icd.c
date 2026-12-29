@@ -1,6 +1,7 @@
 /*
  * GCL6 Universal OpenGL 4.5 Core + Compatibility Installable Client Driver (ICD)
- * Wraps the standalone #![no_std] Rust state machine (gcl_gl_rs.lib).
+ * Thin CUDA/VRAM backing shim over the standalone #![no_std] Rust state machine
+ * and direct ICD/WGL/GL entrypoints in gcl_gl_rs.lib.
  */
 
 #include <windows.h>
@@ -16,11 +17,8 @@ typedef int32_t  GLint;
 typedef uint32_t GLuint;
 typedef uint64_t GLuint64;
 typedef int32_t  GLsizei;
-typedef float    GLfloat;
-typedef double   GLdouble;
 typedef intptr_t GLsizeiptr;
 typedef intptr_t GLintptr;
-typedef char     GLchar;
 
 typedef uintptr_t DHGLRC;
 
@@ -42,132 +40,6 @@ typedef struct _GLCLTPROCTABLE {
 
 typedef void (WINAPI *PFN_SETPROCTABLE)(PGLCLTPROCTABLE);
 
-/* ---- Rust FFI declarations (gcl_gl_rs.lib) ---- */
-extern int32_t  gcl_gl_validate_version(uint32_t ul_version);
-extern void     gcl_gl_set_renderer(const char *name_cstr);
-extern int32_t  gcl_gl_describe_pixel_format(int32_t iPixelFormat, uint32_t nBytes, PIXELFORMATDESCRIPTOR *ppfd);
-extern int32_t  gcl_gl_set_pixel_format(uint64_t hdc, int32_t iPixelFormat);
-extern uint64_t gcl_gl_create_context(uint64_t hdc);
-extern uint64_t gcl_gl_create_layer_context(uint64_t hdc, int32_t layer_plane);
-extern uint64_t gcl_gl_create_context_attribs(uint64_t hdc, uint64_t share_ctx, const int32_t *attrib_list);
-extern int32_t  gcl_gl_delete_context(uint64_t dhglrc);
-extern int32_t  gcl_gl_set_context(uint64_t hdc, uint64_t dhglrc);
-extern int32_t  gcl_gl_release_context(uint64_t dhglrc);
-extern int32_t  gcl_gl_swap_buffers(uint64_t hdc);
-extern int32_t  gcl_gl_copy_context(uint64_t src, uint64_t dst, uint32_t mask);
-extern int32_t  gcl_gl_share_lists(uint64_t h1, uint64_t h2);
-extern int32_t  gcl_gl_lookup_proc_id(const char *name_cstr);
-extern int32_t  gcl_gl_choose_pixel_format_arb(const int32_t *piAttribIList, uint32_t nMaxFormats, int32_t *piFormats, uint32_t *nNumFormats);
-extern int32_t  gcl_gl_get_pixel_format_attrib_iv(int32_t iPixelFormat, uint32_t nAttributes, const int32_t *piAttributes, int32_t *piValues);
-extern int32_t  gcl_gl_wgl_choose_pixel_format_arb(const int32_t *piAttribIList, uint32_t nMaxFormats, int32_t *piFormats, uint32_t *nNumFormats);
-extern int32_t  gcl_gl_wgl_get_pixel_format_attrib_iv(int32_t iPixelFormat, uint32_t nAttributes, const int32_t *piAttributes, int32_t *piValues);
-extern int32_t  gcl_gl_wgl_get_pixel_format_attrib_fv(int32_t iPixelFormat, uint32_t nAttributes, const int32_t *piAttributes, float *pfValues);
-extern const char *gcl_gl_get_wgl_extensions_string(void);
-extern int32_t  gcl_gl_swap_interval_ext(int32_t interval);
-
-extern void    *gcl_gl_lookup_resolve_proc_rs(const char *name_cstr, int32_t *out_c_id);
-extern void     gcl_gl_ctx_bindings_ensure(uint64_t dhglrc);
-extern void     gcl_gl_ctx_bindings_delete(uint64_t dhglrc);
-extern void     gcl_gl_get_integerv_ctx(uint64_t dhglrc, GLenum pname, GLint *data);
-extern void     gcl_gl_gen_textures_meta(GLsizei n, GLuint *textures);
-extern void     gcl_gl_create_textures_meta(GLenum target, GLsizei n, GLuint *textures);
-extern void     gcl_gl_active_texture_ctx(uint64_t dhglrc, GLenum texture);
-extern void     gcl_gl_bind_texture_ctx(uint64_t dhglrc, GLenum target, GLuint texture);
-extern void     gcl_gl_bind_texture_unit_ctx(uint64_t dhglrc, GLuint unit, GLuint texture);
-extern void     gcl_gl_bind_textures_ctx(uint64_t dhglrc, GLuint first, GLsizei count, const GLuint *textures);
-extern void     gcl_gl_delete_textures_meta(GLsizei n, const GLuint *textures);
-extern GLboolean gcl_gl_is_texture_meta(GLuint texture);
-extern GLuint   gcl_gl_tex_image_2d_ctx(uint64_t dhglrc, GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum pixel_type);
-extern GLuint   gcl_gl_tex_sub_image_2d_ctx(uint64_t dhglrc, GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum pixel_type);
-extern GLuint   gcl_gl_get_tex_image_ctx(uint64_t dhglrc, GLenum target, GLint level, GLenum format, GLenum pixel_type);
-extern GLuint   gcl_gl_tex_storage_2d_ctx(uint64_t dhglrc, GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, uint32_t *out_bpp);
-extern void     gcl_gl_tex_define_nd_ctx(uint64_t dhglrc, GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth, GLsizei levels_override, GLsizei samples, uint8_t immutable, uint8_t fixed_sample_locations, uint8_t allow_cube_faces, uint8_t sync_ms_2d);
-extern uint32_t gcl_gl_texture_storage_dsa(GLuint texture, GLenum default_target, GLsizei levels, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth, uint8_t fixed_sample_locations);
-extern void     gcl_gl_tex_storage_mem_2d_ext_ctx(uint64_t dhglrc, GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLuint memory, uint64_t offset);
-extern void     gcl_gl_get_tex_parameter_iv_ctx(uint64_t dhglrc, GLenum target, GLenum pname, GLint *params);
-extern void     gcl_gl_get_tex_level_parameter_iv_ctx(uint64_t dhglrc, GLenum target, GLint level, GLenum pname, GLint *params);
-extern void     gcl_gl_get_texture_level_parameter_iv_dsa(GLuint texture, GLint level, GLenum pname, GLint *params);
-extern void     gcl_gl_gen_renderbuffers_meta(GLsizei n, GLuint *renderbuffers, uint8_t mark_bound);
-extern void     gcl_gl_bind_renderbuffer_ctx(uint64_t dhglrc, GLenum target, GLuint renderbuffer);
-extern void     gcl_gl_renderbuffer_storage_ctx(uint64_t dhglrc, GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height);
-extern void     gcl_gl_named_renderbuffer_storage_dsa(GLuint renderbuffer, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height);
-extern void     gcl_gl_get_renderbuffer_parameter_iv_ctx(uint64_t dhglrc, GLenum target, GLenum pname, GLint *params);
-extern void     gcl_gl_get_named_renderbuffer_parameter_iv_dsa(GLuint renderbuffer, GLenum pname, GLint *params);
-extern void     gcl_gl_delete_renderbuffers_meta(GLsizei n, const GLuint *renderbuffers);
-extern GLboolean gcl_gl_is_renderbuffer_meta(GLuint renderbuffer);
-
-extern const uint8_t *gcl_gl_get_string(GLenum name);
-extern const uint8_t *gcl_gl_get_stringi(GLenum name, GLuint index);
-extern void     gcl_gl_get_integerv(GLenum pname, GLint *data);
-extern GLenum   gcl_gl_get_error(void);
-
-extern void     gcl_gl_gen_vertex_arrays(GLsizei n, GLuint *arrays);
-extern void     gcl_gl_bind_vertex_array(GLuint array);
-extern void     gcl_gl_delete_vertex_arrays(GLsizei n, const GLuint *arrays);
-extern GLboolean gcl_gl_is_vertex_array(GLuint array);
-
-extern void     gcl_gl_gen_buffers(GLsizei n, GLuint *buffers);
-extern void     gcl_gl_create_buffers(GLsizei n, GLuint *buffers);
-extern void     gcl_gl_bind_buffer(GLenum target, GLuint buffer);
-extern int32_t  gcl_gl_bind_buffer_base(GLenum target, GLuint index, GLuint buffer);
-extern GLuint   gcl_gl_get_ssbo_binding(GLuint index);
-extern GLuint   gcl_gl_buffer_data(GLenum target, ptrdiff_t size, GLenum usage);
-extern GLuint   gcl_gl_buffer_sub_data(GLenum target, ptrdiff_t offset, ptrdiff_t size);
-extern GLuint   gcl_gl_get_buffer_sub_data(GLenum target, ptrdiff_t offset, ptrdiff_t size);
-extern GLuint   gcl_gl_buffer_storage(GLenum target, ptrdiff_t size, GLenum flags);
-extern GLuint   gcl_gl_named_buffer_storage(GLuint buffer, ptrdiff_t size, GLenum flags);
-extern void     gcl_gl_delete_buffers(GLsizei n, const GLuint *buffers);
-extern GLboolean gcl_gl_is_buffer(GLuint buffer);
-
-extern void     gcl_gl_gen_textures(GLsizei n, GLuint *textures);
-extern void     gcl_gl_create_textures(GLenum target, GLsizei n, GLuint *textures);
-extern void     gcl_gl_bind_texture(GLenum target, GLuint texture);
-extern int32_t  gcl_gl_tex_image_2d(GLenum target, GLint level, GLenum internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum pixel_type);
-extern int32_t  gcl_gl_tex_sub_image_2d(GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum pixel_type);
-extern GLuint   gcl_gl_get_bound_texture_2d(void);
-extern GLuint   gcl_gl_get_tex_image(GLenum target, GLint level, GLenum format, GLenum pixel_type);
-extern void     gcl_gl_tex_storage_2d(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLsizei samples);
-extern void     gcl_gl_delete_textures(GLsizei n, const GLuint *textures);
-extern GLboolean gcl_gl_is_texture(GLuint texture);
-
-extern void     gcl_gl_create_memory_objects_ext(GLsizei n, GLuint *memory_objects);
-extern void     gcl_gl_delete_memory_objects_ext(GLsizei n, const GLuint *memory_objects);
-extern GLboolean gcl_gl_is_memory_object_ext(GLuint memory);
-extern int32_t  gcl_gl_import_memory_win32_handle_ext(GLuint memory, uint64_t size, GLenum handle_type, uint64_t handle);
-extern GLuint   gcl_gl_buffer_storage_mem_ext(GLenum target, ptrdiff_t size, GLuint memory, uint64_t offset);
-extern int32_t  gcl_gl_tex_storage_mem_2d_ext(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, GLuint memory, uint64_t offset);
-
-extern void     gcl_gl_gen_renderbuffers(GLsizei n, GLuint *rbos);
-extern void     gcl_gl_bind_renderbuffer(GLenum target, GLuint rbo);
-extern void     gcl_gl_renderbuffer_storage(GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height);
-extern void     gcl_gl_delete_renderbuffers(GLsizei n, const GLuint *rbos);
-extern GLboolean gcl_gl_is_renderbuffer(GLuint rbo);
-
-extern void     gcl_gl_gen_framebuffers(GLsizei n, GLuint *fbos);
-extern void     gcl_gl_bind_framebuffer(GLenum target, GLuint fbo);
-extern void     gcl_gl_framebuffer_attach(GLenum target, GLenum attachment, GLuint obj_id);
-extern GLenum   gcl_gl_check_framebuffer_status(GLenum target);
-extern void     gcl_gl_delete_framebuffers(GLsizei n, const GLuint *fbos);
-extern GLboolean gcl_gl_is_framebuffer(GLuint fbo);
-
-extern GLuint   gcl_gl_create_shader(GLenum shader_type);
-extern void     gcl_gl_shader_source(GLuint shader, GLsizei count, const char *const *string_ptrs, const GLint *lengths);
-extern void     gcl_gl_compile_shader(GLuint shader);
-extern void     gcl_gl_get_shaderiv(GLuint shader, GLenum pname, GLint *params);
-extern void     gcl_gl_get_shader_info_log(GLuint shader, GLsizei max_length, GLsizei *length, char *info_log);
-extern void     gcl_gl_delete_shader(GLuint shader);
-extern GLboolean gcl_gl_is_shader(GLuint shader);
-
-extern GLuint   gcl_gl_create_program(void);
-extern void     gcl_gl_attach_shader(GLuint program, GLuint shader);
-extern void     gcl_gl_detach_shader(GLuint program, GLuint shader);
-extern void     gcl_gl_link_program(GLuint program);
-extern void     gcl_gl_get_programiv(GLuint program, GLenum pname, GLint *params);
-extern void     gcl_gl_get_program_info_log(GLuint program, GLsizei max_length, GLsizei *length, char *info_log);
-extern void     gcl_gl_use_program(GLuint program);
-extern void     gcl_gl_delete_program(GLuint program);
-extern GLboolean gcl_gl_is_program(GLuint program);
-
 typedef struct GclGlComputeMetadata {
     uint32_t local_size_x;
     uint32_t local_size_y;
@@ -176,10 +48,44 @@ typedef struct GclGlComputeMetadata {
     uint32_t bindings[16];
 } GclGlComputeMetadata;
 
-extern void     gcl_gl_viewport(GLint x, GLint y, GLsizei width, GLsizei height);
-extern void     gcl_gl_clear_color(GLfloat r, GLfloat g, GLfloat b, GLfloat a);
-extern void     gcl_gl_clear_depth(GLdouble depth);
-extern void     gcl_gl_record_draw(void);
+/* ---- Rust FFI declarations (gcl_gl_rs.lib) ---- */
+extern void     gcl_gl_set_renderer(const char *name_cstr);
+extern uint64_t gcl_gl_create_context(uint64_t hdc);
+extern uint64_t gcl_gl_create_layer_context(uint64_t hdc, int32_t layer_plane);
+extern uint64_t gcl_gl_create_context_attribs(uint64_t hdc, uint64_t share_ctx, const int32_t *attrib_list);
+extern int32_t  gcl_gl_delete_context(uint64_t dhglrc);
+extern int32_t  gcl_gl_set_context(uint64_t hdc, uint64_t dhglrc);
+extern int32_t  gcl_gl_release_context(uint64_t dhglrc);
+extern uint64_t gcl_gl_get_tls_dhglrc(void);
+extern void     gcl_gl_set_tls_dhglrc(uint64_t dhglrc);
+extern void     gcl_gl_ctx_bindings_ensure(uint64_t dhglrc);
+extern void     gcl_gl_ctx_bindings_delete(uint64_t dhglrc);
+extern void    *gcl_gl_lookup_any_proc_rs(const char *name_cstr, int32_t *out_c_id);
+extern void     gcl_gl_fill_rust_proc_table(PROC *table, int32_t count);
+extern uint32_t gcl_gl_pixel_bpp(GLenum format, GLenum pixel_type);
+
+extern GLuint   gcl_gl_get_ssbo_binding(GLuint index);
+extern GLuint   gcl_gl_buffer_data(GLenum target, ptrdiff_t size, GLenum usage);
+extern GLuint   gcl_gl_buffer_sub_data(GLenum target, ptrdiff_t offset, ptrdiff_t size);
+extern GLuint   gcl_gl_get_buffer_sub_data(GLenum target, ptrdiff_t offset, ptrdiff_t size);
+extern GLuint   gcl_gl_buffer_storage(GLenum target, ptrdiff_t size, GLenum flags);
+extern GLuint   gcl_gl_named_buffer_storage(GLuint buffer, ptrdiff_t size, GLenum flags);
+extern void     gcl_gl_delete_buffers(GLsizei n, const GLuint *buffers);
+extern GLuint   gcl_gl_buffer_storage_mem_ext(GLenum target, ptrdiff_t size, GLuint memory, uint64_t offset);
+
+extern GLuint   gcl_gl_tex_image_2d_ctx(uint64_t dhglrc, GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height, GLint border, GLenum format, GLenum pixel_type);
+extern GLuint   gcl_gl_tex_sub_image_2d_ctx(uint64_t dhglrc, GLenum target, GLint level, GLint xoffset, GLint yoffset, GLsizei width, GLsizei height, GLenum format, GLenum pixel_type);
+extern GLuint   gcl_gl_get_tex_image_ctx(uint64_t dhglrc, GLenum target, GLint level, GLenum format, GLenum pixel_type);
+extern GLuint   gcl_gl_tex_storage_2d_ctx(uint64_t dhglrc, GLenum target, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height, uint32_t *out_bpp);
+extern uint32_t gcl_gl_texture_storage_dsa(GLuint texture, GLenum default_target, GLsizei levels, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height, GLsizei depth, uint8_t fixed_sample_locations);
+extern void     gcl_gl_delete_textures_meta(GLsizei n, const GLuint *textures);
+
+extern void     gcl_gl_link_program(GLuint program);
+extern void     gcl_gl_get_programiv(GLuint program, GLenum pname, GLint *params);
+extern void     gcl_gl_delete_program(GLuint program);
+extern int32_t  gcl_gl_translate_program_compute_to_ptx(GLuint prog_id, uint8_t *ptx_out, size_t ptx_cap, size_t *out_len, GclGlComputeMetadata *out_meta);
+extern void     gcl_gl_compute_prog_delete(GLuint prog_id);
+
 extern GLuint   gcl_gl_get_draw_fbo(void);
 extern GLuint   gcl_gl_get_read_fbo(void);
 extern GLuint   gcl_gl_get_fbo_color0(GLuint fbo);
@@ -205,11 +111,6 @@ extern int32_t  gcl_gl_blit_framebuffer_rgba8(
 );
 extern GLuint   gcl_gl_dispatch_compute(GLuint gx, GLuint gy, GLuint gz);
 extern void     gcl_gl_memory_barrier(GLbitfield barriers);
-extern int32_t  gcl_gl_translate_compute_to_ptx(
-    const uint8_t *glsl_ptr, size_t glsl_len,
-    uint8_t *ptx_out, size_t ptx_cap,
-    size_t *out_len, GclGlComputeMetadata *out_meta
-);
 
 /* ---- Lazy nvcuda.dll Probe & Live VRAM / Host Buffer + Texture + Compute Backing ---- */
 typedef uint64_t CUdeviceptr;
@@ -242,11 +143,9 @@ typedef int (*pfn_cuLaunchKernel)(
     unsigned int, CUstream, void**, void**
 );
 
-#define GCL_GL_MAX_BACKINGS      256
-#define GCL_GL_MAX_SHADERS       128
-#define GCL_GL_MAX_PROGRAMS      64
-#define GCL_GL_COMPUTE_SHADER_ENUM 0x91B9
-#define GCL_GL_LINK_STATUS_ENUM    0x8B82
+#define GCL_GL_MAX_BACKINGS     256
+#define GCL_GL_MAX_PROGRAMS     64
+#define GCL_GL_LINK_STATUS_ENUM 0x8B82
 
 typedef struct GclGlCudaState {
     int                          active;
@@ -291,18 +190,9 @@ typedef struct GclGlTexBacking {
     uint8_t*    host_ptr;
 } GclGlTexBacking;
 
-typedef struct GclGlShaderSrc {
-    int    active;
-    GLuint shader_id;
-    GLenum shader_type;
-    char*  src;
-    size_t len;
-} GclGlShaderSrc;
-
 typedef struct GclGlComputeProg {
     int                  active;
     GLuint               prog_id;
-    GLuint               compute_shader_id;
     int                  has_cuda_kernel;
     CUmodule             module;
     CUfunction           func;
@@ -319,10 +209,8 @@ typedef struct GclGlDefaultFb {
 static GclGlCudaState    g_gl_cuda;
 static GclGlBufBacking   g_gl_bufs[GCL_GL_MAX_BACKINGS];
 static GclGlTexBacking   g_gl_texs[GCL_GL_MAX_BACKINGS];
-static GclGlShaderSrc    g_gl_shaders[GCL_GL_MAX_SHADERS];
 static GclGlComputeProg  g_gl_progs[GCL_GL_MAX_PROGRAMS];
 static GclGlDefaultFb    g_gl_default_fb;
-static __declspec(thread) uint64_t g_tls_dhglrc = 0;
 static SRWLOCK           g_gl_buf_lock = SRWLOCK_INIT;
 static INIT_ONCE         g_gl_cuda_probe_once = INIT_ONCE_STATIC_INIT;
 
@@ -540,50 +428,32 @@ static void gl_buf_read_subdata(GLuint buf_id, size_t offset, size_t size, void 
     ReleaseSRWLockExclusive(&g_gl_buf_lock);
 }
 
-/* ---- Texture VRAM / Host Backing ---- */
-
-static uint32_t gl_pixel_bpp(GLenum format, GLenum type) {
-    uint32_t comps = 4;
-    switch (format) {
-        case 0x1903: /* GL_RED */
-        case 0x1902: /* GL_DEPTH_COMPONENT */
-        case 0x84F9: /* GL_DEPTH_STENCIL */
-            comps = 1;
-            break;
-        case 0x8227: /* GL_RG */
-            comps = 2;
-            break;
-        case 0x1907: /* GL_RGB */
-            comps = 3;
-            break;
-        case 0x1908: /* GL_RGBA */
-        case 0x80E1: /* GL_BGRA */
-        default:
-            comps = 4;
-            break;
+static void gl_buf_delete_backings(GLsizei n, const GLuint *buffers) {
+    if (n <= 0 || buffers == NULL) {
+        return;
     }
-    uint32_t comp_bytes = 1;
-    switch (type) {
-        case 0x1401: /* GL_UNSIGNED_BYTE */
-            comp_bytes = 1;
-            break;
-        case 0x1403: /* GL_UNSIGNED_SHORT */
-        case 0x140B: /* GL_HALF_FLOAT */
-            comp_bytes = 2;
-            break;
-        case 0x1405: /* GL_UNSIGNED_INT */
-        case 0x1406: /* GL_FLOAT */
-        case 0x84FA: /* GL_UNSIGNED_INT_24_8 */
-            comp_bytes = 4;
-            break;
-        default:
-            comp_bytes = 1;
-            break;
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    for (GLsizei i = 0; i < n; ++i) {
+        if (buffers[i] != 0) {
+            GclGlBufBacking *e = gl_buf_find_locked(buffers[i]);
+            if (e != NULL) {
+                gl_buf_free_entry_locked(e);
+            }
+        }
     }
-    return comps * comp_bytes;
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
 }
 
-static GclGlTexBacking *gl_tex_find_locked(GLuint tex_id);
+/* ---- Texture VRAM / Host Backing ---- */
+
+static GclGlTexBacking *gl_tex_find_locked(GLuint tex_id) {
+    for (int i = 0; i < GCL_GL_MAX_BACKINGS; ++i) {
+        if (g_gl_texs[i].active && g_gl_texs[i].tex_id == tex_id) {
+            return &g_gl_texs[i];
+        }
+    }
+    return NULL;
+}
 
 static void gl_tex_free_entry_locked(GclGlTexBacking *e) {
     if (!e || !e->active) {
@@ -698,15 +568,6 @@ static int gl_acquire_fb_locked(
     return 0;
 }
 
-static GclGlTexBacking *gl_tex_find_locked(GLuint tex_id) {
-    for (int i = 0; i < GCL_GL_MAX_BACKINGS; ++i) {
-        if (g_gl_texs[i].active && g_gl_texs[i].tex_id == tex_id) {
-            return &g_gl_texs[i];
-        }
-    }
-    return NULL;
-}
-
 static void gl_tex_alloc_backing_bpp(
     GLuint tex_id, GLsizei width, GLsizei height,
     uint32_t bpp, const void *pixels
@@ -783,7 +644,7 @@ static void gl_tex_alloc_backing(
     GLuint tex_id, GLsizei width, GLsizei height,
     GLenum format, GLenum type, const void *pixels
 ) {
-    gl_tex_alloc_backing_bpp(tex_id, width, height, gl_pixel_bpp(format, type), pixels);
+    gl_tex_alloc_backing_bpp(tex_id, width, height, gcl_gl_pixel_bpp(format, type), pixels);
 }
 
 static void gl_tex_write_subimage(
@@ -870,16 +731,7 @@ static void gl_tex_delete_backings(GLsizei n, const GLuint *textures) {
     ReleaseSRWLockExclusive(&g_gl_buf_lock);
 }
 
-/* ---- Compute Shader Source & CUDA Module Backing ---- */
-
-static GclGlShaderSrc *gl_shader_src_find_locked(GLuint shader_id) {
-    for (int i = 0; i < GCL_GL_MAX_SHADERS; ++i) {
-        if (g_gl_shaders[i].active && g_gl_shaders[i].shader_id == shader_id) {
-            return &g_gl_shaders[i];
-        }
-    }
-    return NULL;
-}
+/* ---- Compute Program CUDA Module Backing ---- */
 
 static GclGlComputeProg *gl_compute_prog_find_locked(GLuint prog_id) {
     for (int i = 0; i < GCL_GL_MAX_PROGRAMS; ++i) {
@@ -888,122 +740,6 @@ static GclGlComputeProg *gl_compute_prog_find_locked(GLuint prog_id) {
         }
     }
     return NULL;
-}
-
-static void gl_shader_track_create(GLuint shader_id, GLenum shader_type) {
-    if (shader_id == 0) {
-        return;
-    }
-    AcquireSRWLockExclusive(&g_gl_buf_lock);
-    GclGlShaderSrc *slot = gl_shader_src_find_locked(shader_id);
-    if (!slot) {
-        for (int i = 0; i < GCL_GL_MAX_SHADERS; ++i) {
-            if (!g_gl_shaders[i].active) {
-                slot = &g_gl_shaders[i];
-                break;
-            }
-        }
-    }
-    if (slot) {
-        if (slot->src) {
-            HeapFree(GetProcessHeap(), 0, slot->src);
-        }
-        memset(slot, 0, sizeof(*slot));
-        slot->active = 1;
-        slot->shader_id = shader_id;
-        slot->shader_type = shader_type;
-    }
-    ReleaseSRWLockExclusive(&g_gl_buf_lock);
-}
-
-static void gl_shader_track_source(
-    GLuint shader_id, GLsizei count,
-    const GLchar *const *strings, const GLint *lengths
-) {
-    if (shader_id == 0 || count <= 0 || strings == NULL) {
-        return;
-    }
-    size_t total = 0;
-    for (GLsizei i = 0; i < count; ++i) {
-        if (strings[i] != NULL) {
-            if (lengths != NULL && lengths[i] >= 0) {
-                total += (size_t)lengths[i];
-            } else {
-                total += strlen(strings[i]);
-            }
-        }
-    }
-    char *buf = (char *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, total + 1);
-    if (!buf) {
-        return;
-    }
-    size_t pos = 0;
-    for (GLsizei i = 0; i < count; ++i) {
-        if (strings[i] != NULL) {
-            size_t len = (lengths != NULL && lengths[i] >= 0)
-                ? (size_t)lengths[i]
-                : strlen(strings[i]);
-            if (len > 0) {
-                memcpy(buf + pos, strings[i], len);
-                pos += len;
-            }
-        }
-    }
-    buf[pos] = '\0';
-
-    AcquireSRWLockExclusive(&g_gl_buf_lock);
-    GclGlShaderSrc *slot = gl_shader_src_find_locked(shader_id);
-    if (slot) {
-        if (slot->src) {
-            HeapFree(GetProcessHeap(), 0, slot->src);
-        }
-        slot->src = buf;
-        slot->len = pos;
-    } else {
-        HeapFree(GetProcessHeap(), 0, buf);
-    }
-    ReleaseSRWLockExclusive(&g_gl_buf_lock);
-}
-
-static void gl_shader_track_delete(GLuint shader_id) {
-    if (shader_id == 0) {
-        return;
-    }
-    AcquireSRWLockExclusive(&g_gl_buf_lock);
-    GclGlShaderSrc *slot = gl_shader_src_find_locked(shader_id);
-    if (slot) {
-        if (slot->src) {
-            HeapFree(GetProcessHeap(), 0, slot->src);
-        }
-        memset(slot, 0, sizeof(*slot));
-    }
-    ReleaseSRWLockExclusive(&g_gl_buf_lock);
-}
-
-static void gl_prog_track_attach(GLuint prog_id, GLuint shader_id) {
-    if (prog_id == 0 || shader_id == 0) {
-        return;
-    }
-    AcquireSRWLockExclusive(&g_gl_buf_lock);
-    GclGlShaderSrc *sh = gl_shader_src_find_locked(shader_id);
-    if (sh && sh->shader_type == GCL_GL_COMPUTE_SHADER_ENUM) {
-        GclGlComputeProg *p = gl_compute_prog_find_locked(prog_id);
-        if (!p) {
-            for (int i = 0; i < GCL_GL_MAX_PROGRAMS; ++i) {
-                if (!g_gl_progs[i].active) {
-                    p = &g_gl_progs[i];
-                    memset(p, 0, sizeof(*p));
-                    p->active = 1;
-                    p->prog_id = prog_id;
-                    break;
-                }
-            }
-        }
-        if (p) {
-            p->compute_shader_id = shader_id;
-        }
-    }
-    ReleaseSRWLockExclusive(&g_gl_buf_lock);
 }
 
 static void gl_prog_compile_compute_ptx(GLuint prog_id) {
@@ -1015,41 +751,15 @@ static void gl_prog_compile_compute_ptx(GLuint prog_id) {
         return;
     }
 
-    char *src_copy = NULL;
-    size_t src_len = 0;
-
-    AcquireSRWLockExclusive(&g_gl_buf_lock);
-    GclGlComputeProg *p = gl_compute_prog_find_locked(prog_id);
-    if (p && p->compute_shader_id != 0) {
-        GclGlShaderSrc *sh = gl_shader_src_find_locked(p->compute_shader_id);
-        if (sh && sh->src && sh->len > 0) {
-            src_copy = (char *)HeapAlloc(GetProcessHeap(), 0, sh->len + 1);
-            if (src_copy) {
-                memcpy(src_copy, sh->src, sh->len + 1);
-                src_len = sh->len;
-            }
-        }
-    }
-    ReleaseSRWLockExclusive(&g_gl_buf_lock);
-
-    if (!src_copy) {
-        return;
-    }
-
     uint8_t *ptx_buf = (uint8_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 32768);
     if (!ptx_buf) {
-        HeapFree(GetProcessHeap(), 0, src_copy);
         return;
     }
 
     size_t ptx_len = 0;
     GclGlComputeMetadata meta;
     memset(&meta, 0, sizeof(meta));
-    int ok = gcl_gl_translate_compute_to_ptx(
-        (const uint8_t *)src_copy, src_len,
-        ptx_buf, 32768, &ptx_len, &meta
-    );
-    HeapFree(GetProcessHeap(), 0, src_copy);
+    int ok = gcl_gl_translate_program_compute_to_ptx(prog_id, ptx_buf, 32768, &ptx_len, &meta);
 
     if (ok && ptx_len > 0 && ensure_gl_cuda_ctx()) {
         CUmodule mod = NULL;
@@ -1057,15 +767,26 @@ static void gl_prog_compile_compute_ptx(GLuint prog_id) {
         if (g_gl_cuda.f_module_load_data(&mod, ptx_buf) == 0 && mod != NULL) {
             if (g_gl_cuda.f_module_get_func(&fn, mod, "gcl_gl_compute_main") == 0 && fn != NULL) {
                 AcquireSRWLockExclusive(&g_gl_buf_lock);
-                GclGlComputeProg *p2 = gl_compute_prog_find_locked(prog_id);
-                if (p2) {
-                    if (p2->has_cuda_kernel && p2->module && g_gl_cuda.f_module_unload) {
-                        g_gl_cuda.f_module_unload(p2->module);
+                GclGlComputeProg *p = gl_compute_prog_find_locked(prog_id);
+                if (!p) {
+                    for (int i = 0; i < GCL_GL_MAX_PROGRAMS; ++i) {
+                        if (!g_gl_progs[i].active) {
+                            p = &g_gl_progs[i];
+                            memset(p, 0, sizeof(*p));
+                            p->active = 1;
+                            p->prog_id = prog_id;
+                            break;
+                        }
                     }
-                    p2->module = mod;
-                    p2->func = fn;
-                    p2->meta = meta;
-                    p2->has_cuda_kernel = 1;
+                }
+                if (p) {
+                    if (p->has_cuda_kernel && p->module && g_gl_cuda.f_module_unload) {
+                        g_gl_cuda.f_module_unload(p->module);
+                    }
+                    p->module = mod;
+                    p->func = fn;
+                    p->meta = meta;
+                    p->has_cuda_kernel = 1;
                 } else if (g_gl_cuda.f_module_unload) {
                     g_gl_cuda.f_module_unload(mod);
                 }
@@ -1083,6 +804,7 @@ static void gl_prog_track_delete(GLuint prog_id) {
     if (prog_id == 0) {
         return;
     }
+    gcl_gl_compute_prog_delete(prog_id);
     AcquireSRWLockExclusive(&g_gl_buf_lock);
     GclGlComputeProg *p = gl_compute_prog_find_locked(prog_id);
     if (p) {
@@ -1141,22 +863,6 @@ static void gl_compute_launch_cuda(GLuint prog_id, GLuint gx, GLuint gy, GLuint 
     }
 }
 
-static void gl_buf_delete_backings(GLsizei n, const GLuint *buffers) {
-    if (n <= 0 || buffers == NULL) {
-        return;
-    }
-    AcquireSRWLockExclusive(&g_gl_buf_lock);
-    for (GLsizei i = 0; i < n; ++i) {
-        if (buffers[i] != 0) {
-            GclGlBufBacking *e = gl_buf_find_locked(buffers[i]);
-            if (e != NULL) {
-                gl_buf_free_entry_locked(e);
-            }
-        }
-    }
-    ReleaseSRWLockExclusive(&g_gl_buf_lock);
-}
-
 BOOL WINAPI gclGlGetCudaBackingStats(GclGlCudaBackingStats *out_stats) {
     if (out_stats == NULL) {
         return FALSE;
@@ -1183,206 +889,12 @@ BOOL WINAPI gclGlGetCudaBackingStats(GclGlCudaBackingStats *out_stats) {
     return TRUE;
 }
 
-/* ---- WGL Extension Entrypoints ---- */
+/* ---- CUDA-Backed WGL & OpenGL 4.5 Entrypoints (Pure-Rust Entrypoints Exported from gcl_gl_rs.lib) ---- */
 
 HGLRC WINAPI wglCreateContextAttribsARB(HDC hDC, HGLRC hShareContext, const int *attribList) {
     ensure_gl_cuda_probed();
     uint64_t h = gcl_gl_create_context_attribs((uint64_t)(uintptr_t)hDC, (uint64_t)(uintptr_t)hShareContext, attribList);
     return (HGLRC)(uintptr_t)h;
-}
-
-static const char g_wgl_extensions_string[] =
-    "WGL_ARB_create_context "
-    "WGL_ARB_create_context_profile "
-    "WGL_ARB_extensions_string "
-    "WGL_ARB_pixel_format "
-    "WGL_ARB_pixel_format_float "
-    "WGL_ARB_multisample "
-    "WGL_ARB_pbuffer "
-    "WGL_EXT_extensions_string "
-    "WGL_EXT_swap_control "
-    "WGL_EXT_swap_control_tear";
-
-static volatile LONG g_wgl_swap_interval = 1;
-
-typedef void *HPBUFFERARB;
-
-typedef struct GclWglPbuffer {
-    HDC hdc;
-    int pixel_format;
-    int width;
-    int height;
-} GclWglPbuffer;
-
-BOOL WINAPI wglChoosePixelFormatARB(
-    HDC hdc,
-    const int *piAttribIList,
-    const FLOAT *pfAttribFList,
-    UINT nMaxFormats,
-    int *piFormats,
-    UINT *nNumFormats
-) {
-    (void)hdc;
-    (void)pfAttribFList;
-    return gcl_gl_wgl_choose_pixel_format_arb(piAttribIList, nMaxFormats, piFormats, nNumFormats) ? TRUE : FALSE;
-}
-
-BOOL WINAPI wglGetPixelFormatAttribivARB(
-    HDC hdc,
-    int iPixelFormat,
-    int iLayerPlane,
-    UINT nAttributes,
-    const int *piAttributes,
-    int *piValues
-) {
-    (void)hdc;
-    (void)iLayerPlane;
-    return gcl_gl_wgl_get_pixel_format_attrib_iv(iPixelFormat, nAttributes, piAttributes, piValues) ? TRUE : FALSE;
-}
-
-BOOL WINAPI wglGetPixelFormatAttribfvARB(
-    HDC hdc,
-    int iPixelFormat,
-    int iLayerPlane,
-    UINT nAttributes,
-    const int *piAttributes,
-    FLOAT *pfValues
-) {
-    (void)hdc;
-    (void)iLayerPlane;
-    return gcl_gl_wgl_get_pixel_format_attrib_fv(iPixelFormat, nAttributes, piAttributes, pfValues) ? TRUE : FALSE;
-}
-
-const char *WINAPI wglGetExtensionsStringARB(HDC hdc) {
-    (void)hdc;
-    return g_wgl_extensions_string;
-}
-
-const char *WINAPI wglGetExtensionsStringEXT(void) {
-    return g_wgl_extensions_string;
-}
-
-BOOL WINAPI wglSwapIntervalEXT(int interval) {
-    InterlockedExchange(&g_wgl_swap_interval, (LONG)interval);
-    (void)gcl_gl_swap_interval_ext(interval);
-    return TRUE;
-}
-
-int WINAPI wglGetSwapIntervalEXT(void) {
-    return (int)InterlockedCompareExchange(&g_wgl_swap_interval, 0, 0);
-}
-
-HPBUFFERARB WINAPI wglCreatePbufferARB(
-    HDC hDC,
-    int iPixelFormat,
-    int iWidth,
-    int iHeight,
-    const int *piAttribList
-) {
-    (void)piAttribList;
-    GclWglPbuffer *pb = (GclWglPbuffer *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(GclWglPbuffer));
-    if (pb == NULL) {
-        return NULL;
-    }
-    pb->hdc = hDC != NULL ? hDC : (HDC)pb;
-    pb->pixel_format = iPixelFormat > 0 ? iPixelFormat : 1;
-    pb->width = iWidth > 0 ? iWidth : 1;
-    pb->height = iHeight > 0 ? iHeight : 1;
-    return (HPBUFFERARB)pb;
-}
-
-HDC WINAPI wglGetPbufferDCARB(HPBUFFERARB hPbuffer) {
-    GclWglPbuffer *pb = (GclWglPbuffer *)hPbuffer;
-    if (pb == NULL) {
-        return NULL;
-    }
-    return pb->hdc != NULL ? pb->hdc : (HDC)pb;
-}
-
-int WINAPI wglReleasePbufferDCARB(HPBUFFERARB hPbuffer, HDC hDC) {
-    (void)hPbuffer;
-    (void)hDC;
-    return 1;
-}
-
-BOOL WINAPI wglDestroyPbufferARB(HPBUFFERARB hPbuffer) {
-    if (hPbuffer == NULL) {
-        return FALSE;
-    }
-    HeapFree(GetProcessHeap(), 0, hPbuffer);
-    return TRUE;
-}
-
-BOOL WINAPI wglQueryPbufferARB(HPBUFFERARB hPbuffer, int iAttribute, int *piValue) {
-    GclWglPbuffer *pb = (GclWglPbuffer *)hPbuffer;
-    if (pb == NULL || piValue == NULL) {
-        return FALSE;
-    }
-    switch (iAttribute) {
-        case 0x2034: /* WGL_PBUFFER_WIDTH_ARB */
-            *piValue = pb->width;
-            break;
-        case 0x2035: /* WGL_PBUFFER_HEIGHT_ARB */
-            *piValue = pb->height;
-            break;
-        case 0x2036: /* WGL_PBUFFER_LOST_ARB */
-            *piValue = 0;
-            break;
-        default:
-            *piValue = 0;
-            break;
-    }
-    return TRUE;
-}
-
-/* ---- OpenGL 4.5 Core + Compatibility Entrypoints ---- */
-
-const uint8_t *APIENTRY glGetString(GLenum name) {
-    return gcl_gl_get_string(name);
-}
-
-const uint8_t *APIENTRY glGetStringi(GLenum name, GLuint index) {
-    return gcl_gl_get_stringi(name, index);
-}
-
-void APIENTRY glGetIntegerv(GLenum pname, GLint *data) {
-    gcl_gl_get_integerv_ctx(g_tls_dhglrc, pname, data);
-}
-
-GLenum APIENTRY glGetError(void) {
-    return gcl_gl_get_error();
-}
-
-void APIENTRY glGenVertexArrays(GLsizei n, GLuint *arrays) {
-    gcl_gl_gen_vertex_arrays(n, arrays);
-}
-
-void APIENTRY glBindVertexArray(GLuint array) {
-    gcl_gl_bind_vertex_array(array);
-}
-
-void APIENTRY glDeleteVertexArrays(GLsizei n, const GLuint *arrays) {
-    gcl_gl_delete_vertex_arrays(n, arrays);
-}
-
-GLboolean APIENTRY glIsVertexArray(GLuint array) {
-    return gcl_gl_is_vertex_array(array);
-}
-
-void APIENTRY glGenBuffers(GLsizei n, GLuint *buffers) {
-    gcl_gl_gen_buffers(n, buffers);
-}
-
-void APIENTRY glCreateBuffers(GLsizei n, GLuint *buffers) {
-    gcl_gl_create_buffers(n, buffers);
-}
-
-void APIENTRY glBindBuffer(GLenum target, GLuint buffer) {
-    gcl_gl_bind_buffer(target, buffer);
-}
-
-void APIENTRY glBindBufferBase(GLenum target, GLuint index, GLuint buffer) {
-    gcl_gl_bind_buffer_base(target, index, buffer);
 }
 
 void APIENTRY glBufferData(GLenum target, GLsizeiptr size, const void *data, GLenum usage) {
@@ -1425,41 +937,13 @@ void APIENTRY glDeleteBuffers(GLsizei n, const GLuint *buffers) {
     gcl_gl_delete_buffers(n, buffers);
 }
 
-GLboolean APIENTRY glIsBuffer(GLuint buffer) {
-    return gcl_gl_is_buffer(buffer);
-}
-
-void APIENTRY glGenTextures(GLsizei n, GLuint *textures) {
-    gcl_gl_gen_textures_meta(n, textures);
-}
-
-void APIENTRY glCreateTextures(GLenum target, GLsizei n, GLuint *textures) {
-    gcl_gl_create_textures_meta(target, n, textures);
-}
-
-void APIENTRY glActiveTexture(GLenum texture) {
-    gcl_gl_active_texture_ctx(g_tls_dhglrc, texture);
-}
-
-void APIENTRY glBindTexture(GLenum target, GLuint texture) {
-    gcl_gl_bind_texture_ctx(g_tls_dhglrc, target, texture);
-}
-
-void APIENTRY glBindTextureUnit(GLuint unit, GLuint texture) {
-    gcl_gl_bind_texture_unit_ctx(g_tls_dhglrc, unit, texture);
-}
-
-void APIENTRY glBindTextures(GLuint first, GLsizei count, const GLuint *textures) {
-    gcl_gl_bind_textures_ctx(g_tls_dhglrc, first, count, textures);
-}
-
 void APIENTRY glTexImage2D(
     GLenum target, GLint level, GLint internalformat,
     GLsizei width, GLsizei height, GLint border,
     GLenum format, GLenum type, const void *pixels
 ) {
     GLuint tid = gcl_gl_tex_image_2d_ctx(
-        g_tls_dhglrc, target, level, internalformat, width, height, border, format, type
+        gcl_gl_get_tls_dhglrc(), target, level, internalformat, width, height, border, format, type
     );
     if (tid != 0) {
         gl_tex_alloc_backing(tid, width, height, format, type, pixels);
@@ -1472,7 +956,7 @@ void APIENTRY glTexSubImage2D(
     GLenum format, GLenum type, const void *pixels
 ) {
     GLuint tid = gcl_gl_tex_sub_image_2d_ctx(
-        g_tls_dhglrc, target, level, xoffset, yoffset, width, height, format, type
+        gcl_gl_get_tls_dhglrc(), target, level, xoffset, yoffset, width, height, format, type
     );
     if (tid != 0 && pixels != NULL) {
         gl_tex_write_subimage(tid, xoffset, yoffset, width, height, pixels);
@@ -1483,7 +967,7 @@ void APIENTRY glGetTexImage(
     GLenum target, GLint level,
     GLenum format, GLenum type, void *pixels
 ) {
-    GLuint tid = gcl_gl_get_tex_image_ctx(g_tls_dhglrc, target, level, format, type);
+    GLuint tid = gcl_gl_get_tex_image_ctx(gcl_gl_get_tls_dhglrc(), target, level, format, type);
     if (tid != 0 && pixels != NULL) {
         gl_tex_read_image(tid, pixels);
     }
@@ -1495,80 +979,11 @@ void APIENTRY glTexStorage2D(
 ) {
     uint32_t bpp = 4;
     GLuint tid = gcl_gl_tex_storage_2d_ctx(
-        g_tls_dhglrc, target, levels, internalformat, width, height, &bpp
+        gcl_gl_get_tls_dhglrc(), target, levels, internalformat, width, height, &bpp
     );
     if (tid != 0) {
         gl_tex_alloc_backing_bpp(tid, width, height, bpp, NULL);
     }
-}
-
-void APIENTRY glTexStorage2DMultisample(
-    GLenum target, GLsizei samples, GLenum internalformat,
-    GLsizei width, GLsizei height, GLboolean fixedsamplelocations
-) {
-    gcl_gl_tex_define_nd_ctx(
-        g_tls_dhglrc, target, 0, internalformat, width, height, 1, 1, samples, 1,
-        fixedsamplelocations ? 1 : 0, 0, 1
-    );
-}
-
-void APIENTRY glTexImage2DMultisample(
-    GLenum target, GLsizei samples, GLenum internalformat,
-    GLsizei width, GLsizei height, GLboolean fixedsamplelocations
-) {
-    gcl_gl_tex_define_nd_ctx(
-        g_tls_dhglrc, target, 0, internalformat, width, height, 1, 1, samples, 0,
-        fixedsamplelocations ? 1 : 0, 0, 0
-    );
-}
-
-void APIENTRY glTexImage3D(
-    GLenum target, GLint level, GLint internalformat,
-    GLsizei width, GLsizei height, GLsizei depth, GLint border,
-    GLenum format, GLenum type, const void *pixels
-) {
-    (void)format; (void)type; (void)pixels;
-    if (border != 0) return;
-    gcl_gl_tex_define_nd_ctx(
-        g_tls_dhglrc, target, level, (GLenum)internalformat, width, height, depth, 0, 1, 0, 1, 0, 0
-    );
-}
-
-void APIENTRY glTexImage3DMultisample(
-    GLenum target, GLsizei samples, GLenum internalformat,
-    GLsizei width, GLsizei height, GLsizei depth, GLboolean fixedsamplelocations
-) {
-    gcl_gl_tex_define_nd_ctx(
-        g_tls_dhglrc, target, 0, internalformat, width, height, depth, 1, samples, 0,
-        fixedsamplelocations ? 1 : 0, 0, 0
-    );
-}
-
-void APIENTRY glTexStorage1D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width) {
-    if (levels <= 0) return;
-    gcl_gl_tex_define_nd_ctx(g_tls_dhglrc, target, 0, internalformat, width, 1, 1, levels, 1, 1, 1, 0, 0);
-}
-
-void APIENTRY glTexStorage3D(
-    GLenum target, GLsizei levels, GLenum internalformat,
-    GLsizei width, GLsizei height, GLsizei depth
-) {
-    if (levels <= 0) return;
-    gcl_gl_tex_define_nd_ctx(g_tls_dhglrc, target, 0, internalformat, width, height, depth, levels, 1, 1, 1, 0, 0);
-}
-
-void APIENTRY glTexStorage3DMultisample(
-    GLenum target, GLsizei samples, GLenum internalformat,
-    GLsizei width, GLsizei height, GLsizei depth, GLboolean fixedsamplelocations
-) {
-    gcl_gl_tex_define_nd_ctx(
-        g_tls_dhglrc, target, 0, internalformat, width, height, depth, 1, samples, 1,
-        fixedsamplelocations ? 1 : 0, 0, 0
-    );
-}
-
-void APIENTRY glTextureStorage1D(GLuint texture, GLsizei levels, GLenum internalformat, GLsizei width) {
-    (void)gcl_gl_texture_storage_dsa(texture, 0x0DE0u, levels, 1, internalformat, width, 1, 1, 1);
 }
 
 void APIENTRY glTextureStorage2D(
@@ -1581,109 +996,9 @@ void APIENTRY glTextureStorage2D(
     }
 }
 
-void APIENTRY glTextureStorage2DMultisample(
-    GLuint texture, GLsizei samples, GLenum internalformat,
-    GLsizei width, GLsizei height, GLboolean fixedsamplelocations
-) {
-    (void)gcl_gl_texture_storage_dsa(
-        texture, 0x9100u, 1, samples, internalformat, width, height, 1, fixedsamplelocations ? 1 : 0
-    );
-}
-
-void APIENTRY glTextureStorage3D(
-    GLuint texture, GLsizei levels, GLenum internalformat,
-    GLsizei width, GLsizei height, GLsizei depth
-) {
-    (void)gcl_gl_texture_storage_dsa(texture, 0x806Fu, levels, 1, internalformat, width, height, depth, 1);
-}
-
-void APIENTRY glTextureStorage3DMultisample(
-    GLuint texture, GLsizei samples, GLenum internalformat,
-    GLsizei width, GLsizei height, GLsizei depth, GLboolean fixedsamplelocations
-) {
-    (void)gcl_gl_texture_storage_dsa(
-        texture, 0x9102u, 1, samples, internalformat, width, height, depth, fixedsamplelocations ? 1 : 0
-    );
-}
-
-static void APIENTRY gcl_gl_res_compressed_tex_image_2d(
-    GLenum target, GLint level, GLenum internalformat,
-    GLsizei width, GLsizei height, GLint border,
-    GLsizei imageSize, const void *data
-) {
-    (void)imageSize; (void)data;
-    if (border != 0) return;
-    gcl_gl_tex_define_nd_ctx(g_tls_dhglrc, target, level, internalformat, width, height, 1, 0, 1, 0, 1, 1, 0);
-}
-
-static void APIENTRY gcl_gl_res_compressed_tex_image_3d(
-    GLenum target, GLint level, GLenum internalformat,
-    GLsizei width, GLsizei height, GLsizei depth, GLint border,
-    GLsizei imageSize, const void *data
-) {
-    (void)imageSize; (void)data;
-    if (border != 0) return;
-    gcl_gl_tex_define_nd_ctx(g_tls_dhglrc, target, level, internalformat, width, height, depth, 0, 1, 0, 1, 0, 0);
-}
-
-void APIENTRY glGetTexParameteriv(GLenum target, GLenum pname, GLint *params) {
-    gcl_gl_get_tex_parameter_iv_ctx(g_tls_dhglrc, target, pname, params);
-}
-
-void APIENTRY glGetTexParameterfv(GLenum target, GLenum pname, GLfloat *params) {
-    if (params == NULL) return;
-    GLint v = 0;
-    gcl_gl_get_tex_parameter_iv_ctx(g_tls_dhglrc, target, pname, &v);
-    *params = (GLfloat)v;
-}
-
-void APIENTRY glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint *params) {
-    gcl_gl_get_tex_level_parameter_iv_ctx(g_tls_dhglrc, target, level, pname, params);
-}
-
-void APIENTRY glGetTexLevelParameterfv(GLenum target, GLint level, GLenum pname, GLfloat *params) {
-    if (params == NULL) return;
-    GLint v = 0;
-    gcl_gl_get_tex_level_parameter_iv_ctx(g_tls_dhglrc, target, level, pname, &v);
-    *params = (GLfloat)v;
-}
-
-void APIENTRY glGetTextureLevelParameteriv(GLuint texture, GLint level, GLenum pname, GLint *params) {
-    gcl_gl_get_texture_level_parameter_iv_dsa(texture, level, pname, params);
-}
-
-void APIENTRY glGetTextureLevelParameterfv(GLuint texture, GLint level, GLenum pname, GLfloat *params) {
-    if (params == NULL) return;
-    GLint v = 0;
-    gcl_gl_get_texture_level_parameter_iv_dsa(texture, level, pname, &v);
-    *params = (GLfloat)v;
-}
-
 void APIENTRY glDeleteTextures(GLsizei n, const GLuint *textures) {
     gl_tex_delete_backings(n, textures);
     gcl_gl_delete_textures_meta(n, textures);
-}
-
-GLboolean APIENTRY glIsTexture(GLuint texture) {
-    return gcl_gl_is_texture_meta(texture);
-}
-
-/* ---- GL_EXT_memory_object / GL_EXT_memory_object_win32 ---- */
-
-void APIENTRY glCreateMemoryObjectsEXT(GLsizei n, GLuint *memoryObjects) {
-    gcl_gl_create_memory_objects_ext(n, memoryObjects);
-}
-
-void APIENTRY glDeleteMemoryObjectsEXT(GLsizei n, const GLuint *memoryObjects) {
-    gcl_gl_delete_memory_objects_ext(n, memoryObjects);
-}
-
-GLboolean APIENTRY glIsMemoryObjectEXT(GLuint memory) {
-    return gcl_gl_is_memory_object_ext(memory);
-}
-
-void APIENTRY glImportMemoryWin32HandleEXT(GLuint memory, GLuint64 size, GLenum handleType, void *handle) {
-    gcl_gl_import_memory_win32_handle_ext(memory, (uint64_t)size, handleType, (uint64_t)(uintptr_t)handle);
 }
 
 void APIENTRY glBufferStorageMemEXT(GLenum target, GLsizeiptr size, GLuint memory, GLuint64 offset) {
@@ -1691,153 +1006,6 @@ void APIENTRY glBufferStorageMemEXT(GLenum target, GLsizeiptr size, GLuint memor
     if (bid != 0 && size > 0) {
         gl_buf_alloc_backing(bid, (size_t)size, NULL);
     }
-}
-
-void APIENTRY glTexStorageMem2DEXT(
-    GLenum target, GLsizei levels, GLenum internalFormat,
-    GLsizei width, GLsizei height, GLuint memory, GLuint64 offset
-) {
-    gcl_gl_tex_storage_mem_2d_ext_ctx(
-        g_tls_dhglrc, target, levels, internalFormat, width, height, memory, (uint64_t)offset
-    );
-}
-
-void APIENTRY glGenFramebuffers(GLsizei n, GLuint *framebuffers) {
-    gcl_gl_gen_framebuffers(n, framebuffers);
-}
-
-void APIENTRY glBindFramebuffer(GLenum target, GLuint framebuffer) {
-    gcl_gl_bind_framebuffer(target, framebuffer);
-}
-
-void APIENTRY glFramebufferTexture2D(
-    GLenum target, GLenum attachment, GLenum textarget,
-    GLuint texture, GLint level
-) {
-    (void)textarget;
-    (void)level;
-    gcl_gl_framebuffer_attach(target, attachment, texture);
-}
-
-void APIENTRY glFramebufferRenderbuffer(
-    GLenum target, GLenum attachment, GLenum renderbuffertarget,
-    GLuint renderbuffer
-) {
-    (void)renderbuffertarget;
-    gcl_gl_framebuffer_attach(target, attachment, renderbuffer);
-}
-
-GLenum APIENTRY glCheckFramebufferStatus(GLenum target) {
-    return gcl_gl_check_framebuffer_status(target);
-}
-
-void APIENTRY glDeleteFramebuffers(GLsizei n, const GLuint *framebuffers) {
-    gcl_gl_delete_framebuffers(n, framebuffers);
-}
-
-GLboolean APIENTRY glIsFramebuffer(GLuint framebuffer) {
-    return gcl_gl_is_framebuffer(framebuffer);
-}
-
-void APIENTRY glGenRenderbuffers(GLsizei n, GLuint *renderbuffers) {
-    gcl_gl_gen_renderbuffers_meta(n, renderbuffers, 0);
-}
-
-void APIENTRY glCreateRenderbuffers(GLsizei n, GLuint *renderbuffers) {
-    gcl_gl_gen_renderbuffers_meta(n, renderbuffers, 1);
-}
-
-void APIENTRY glBindRenderbuffer(GLenum target, GLuint renderbuffer) {
-    gcl_gl_bind_renderbuffer_ctx(g_tls_dhglrc, target, renderbuffer);
-}
-
-void APIENTRY glRenderbufferStorage(
-    GLenum target, GLenum internalformat, GLsizei width, GLsizei height
-) {
-    gcl_gl_renderbuffer_storage_ctx(g_tls_dhglrc, target, 1, internalformat, width, height);
-}
-
-void APIENTRY glRenderbufferStorageMultisample(
-    GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height
-) {
-    gcl_gl_renderbuffer_storage_ctx(g_tls_dhglrc, target, samples, internalformat, width, height);
-}
-
-void APIENTRY glNamedRenderbufferStorage(
-    GLuint renderbuffer, GLenum internalformat, GLsizei width, GLsizei height
-) {
-    gcl_gl_named_renderbuffer_storage_dsa(renderbuffer, 1, internalformat, width, height);
-}
-
-void APIENTRY glNamedRenderbufferStorageMultisample(
-    GLuint renderbuffer, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height
-) {
-    gcl_gl_named_renderbuffer_storage_dsa(renderbuffer, samples, internalformat, width, height);
-}
-
-void APIENTRY glGetRenderbufferParameteriv(GLenum target, GLenum pname, GLint *params) {
-    gcl_gl_get_renderbuffer_parameter_iv_ctx(g_tls_dhglrc, target, pname, params);
-}
-
-void APIENTRY glGetNamedRenderbufferParameteriv(GLuint renderbuffer, GLenum pname, GLint *params) {
-    gcl_gl_get_named_renderbuffer_parameter_iv_dsa(renderbuffer, pname, params);
-}
-
-void APIENTRY glDeleteRenderbuffers(GLsizei n, const GLuint *renderbuffers) {
-    gcl_gl_delete_renderbuffers_meta(n, renderbuffers);
-}
-
-GLboolean APIENTRY glIsRenderbuffer(GLuint renderbuffer) {
-    return gcl_gl_is_renderbuffer_meta(renderbuffer);
-}
-
-GLuint APIENTRY glCreateShader(GLenum shaderType) {
-    GLuint id = gcl_gl_create_shader(shaderType);
-    if (id != 0) {
-        gl_shader_track_create(id, shaderType);
-    }
-    return id;
-}
-
-void APIENTRY glShaderSource(
-    GLuint shader, GLsizei count, const GLchar *const *string, const GLint *length
-) {
-    gl_shader_track_source(shader, count, string, length);
-    gcl_gl_shader_source(shader, count, string, length);
-}
-
-void APIENTRY glCompileShader(GLuint shader) {
-    gcl_gl_compile_shader(shader);
-}
-
-void APIENTRY glGetShaderiv(GLuint shader, GLenum pname, GLint *params) {
-    gcl_gl_get_shaderiv(shader, pname, params);
-}
-
-void APIENTRY glGetShaderInfoLog(GLuint shader, GLsizei maxLength, GLsizei *length, GLchar *infoLog) {
-    gcl_gl_get_shader_info_log(shader, maxLength, length, infoLog);
-}
-
-void APIENTRY glDeleteShader(GLuint shader) {
-    gl_shader_track_delete(shader);
-    gcl_gl_delete_shader(shader);
-}
-
-GLboolean APIENTRY glIsShader(GLuint shader) {
-    return gcl_gl_is_shader(shader);
-}
-
-GLuint APIENTRY glCreateProgram(void) {
-    return gcl_gl_create_program();
-}
-
-void APIENTRY glAttachShader(GLuint program, GLuint shader) {
-    gl_prog_track_attach(program, shader);
-    gcl_gl_attach_shader(program, shader);
-}
-
-void APIENTRY glDetachShader(GLuint program, GLuint shader) {
-    gcl_gl_detach_shader(program, shader);
 }
 
 void APIENTRY glLinkProgram(GLuint program) {
@@ -1849,37 +1017,9 @@ void APIENTRY glLinkProgram(GLuint program) {
     }
 }
 
-void APIENTRY glGetProgramiv(GLuint program, GLenum pname, GLint *params) {
-    gcl_gl_get_programiv(program, pname, params);
-}
-
-void APIENTRY glGetProgramInfoLog(GLuint program, GLsizei maxLength, GLsizei *length, GLchar *infoLog) {
-    gcl_gl_get_program_info_log(program, maxLength, length, infoLog);
-}
-
-void APIENTRY glUseProgram(GLuint program) {
-    gcl_gl_use_program(program);
-}
-
 void APIENTRY glDeleteProgram(GLuint program) {
     gl_prog_track_delete(program);
     gcl_gl_delete_program(program);
-}
-
-GLboolean APIENTRY glIsProgram(GLuint program) {
-    return gcl_gl_is_program(program);
-}
-
-void APIENTRY glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
-    gcl_gl_viewport(x, y, width, height);
-}
-
-void APIENTRY glClearColor(GLfloat red, GLfloat green, GLfloat blue, GLfloat alpha) {
-    gcl_gl_clear_color(red, green, blue, alpha);
-}
-
-void APIENTRY glClearDepth(GLdouble depth) {
-    gcl_gl_clear_depth(depth);
 }
 
 void APIENTRY glClear(GLbitfield mask) {
@@ -1956,7 +1096,7 @@ void APIENTRY glReadPixels(
 
     size_t out_len = 0;
     if (width > 0 && height > 0 && pixels != NULL) {
-        out_len = (size_t)width * (size_t)height * (size_t)gl_pixel_bpp(format, type);
+        out_len = (size_t)width * (size_t)height * (size_t)gcl_gl_pixel_bpp(format, type);
     }
     gcl_gl_read_pixels_rgba8(
         x, y, width, height, format, type,
@@ -2008,14 +1148,6 @@ void APIENTRY glBlitFramebuffer(
     ReleaseSRWLockExclusive(&g_gl_buf_lock);
 }
 
-void APIENTRY glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices) {
-    (void)mode;
-    (void)count;
-    (void)type;
-    (void)indices;
-    gcl_gl_record_draw();
-}
-
 void APIENTRY glDispatchCompute(GLuint num_groups_x, GLuint num_groups_y, GLuint num_groups_z) {
     GLuint prog_id = gcl_gl_dispatch_compute(num_groups_x, num_groups_y, num_groups_z);
     if (prog_id != 0 && num_groups_x > 0 && num_groups_y > 0 && num_groups_z > 0) {
@@ -2030,18 +1162,13 @@ void APIENTRY glMemoryBarrier(GLbitfield barriers) {
     }
 }
 
-void APIENTRY glFlush(void) {
-}
-
 void APIENTRY glFinish(void) {
     if (g_gl_cuda.active && g_gl_cuda.f_ctx_sync && ensure_gl_cuda_ctx()) {
         g_gl_cuda.f_ctx_sync();
     }
 }
 
-/* ---- Wave 33B: OpenGL 1.2-4.5 Resolve/Qt UI Entry Points (Rust dispatch + C backing hooks) ---- */
-
-typedef int64_t GLint64;
+/* ---- Resolve/Qt UI C Backing Hooks ---- */
 
 static uint8_t *g_res_map_scratch     = NULL;
 static size_t   g_res_map_scratch_cap = 0;
@@ -2179,69 +1306,35 @@ static void APIENTRY gcl_gl_res_blit_named_framebuffer(
     glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);
 }
 
-static void APIENTRY gcl_gl_res_get_integer64v(GLenum pname, GLint64 *data) {
-    if (data == NULL) return;
-    if (pname == 0x8E28u) { /* GL_TIMESTAMP */
-        *data = (GLint64)(GetTickCount64() * 1000000ULL);
-        return;
-    }
-    if (pname == 0x9111u) { /* GL_MAX_SERVER_WAIT_TIMEOUT */
-        *data = 1000000000LL;
-        return;
-    }
-    GLint v = 0;
-    glGetIntegerv(pname, &v);
-    *data = (GLint64)v;
-}
-
-static void APIENTRY gcl_gl_res_get_integeri_v(GLenum target, GLuint index, GLint *data) {
-    (void)index;
-    if (data == NULL) return;
-    if (target == 0x91BEu) { /* GL_MAX_COMPUTE_WORK_GROUP_COUNT */
-        *data = 65535;
-        return;
-    }
-    if (target == 0x91BFu) { /* GL_MAX_COMPUTE_WORK_GROUP_SIZE */
-        *data = 1024;
-        return;
-    }
-    GLint v = 0;
-    glGetIntegerv(target, &v);
-    *data = v;
-}
-
-static void APIENTRY gcl_gl_res_get_integer64i_v(GLenum target, GLuint index, GLint64 *data) {
-    if (data == NULL) return;
-    GLint v = 0;
-    gcl_gl_res_get_integeri_v(target, index, &v);
-    *data = (GLint64)v;
-}
-
-/* Must match ResolveTarget::C(0..44) order in win/gcl_gl_rs/src/resolve_procs.rs */
-static const PROC g_resolve_c_procs[45] = {
-    (PROC)glActiveTexture,
-    (PROC)glBindTextureUnit,
-    (PROC)glBindTextures,
+/* Must match C_PROC_* (0..35) in win/gcl_gl_rs/src/entrypoints.rs */
+static const PROC g_c_procs[36] = {
+    (PROC)wglCreateContextAttribsARB,
+    (PROC)glBufferData,
+    (PROC)glBufferSubData,
+    (PROC)glGetBufferSubData,
+    (PROC)glBufferStorage,
+    (PROC)glNamedBufferStorage,
+    (PROC)glDeleteBuffers,
+    (PROC)glTexImage2D,
+    (PROC)glTexSubImage2D,
+    (PROC)glGetTexImage,
+    (PROC)glTexStorage2D,
+    (PROC)glDeleteTextures,
+    (PROC)glBufferStorageMemEXT,
+    (PROC)glLinkProgram,
+    (PROC)glDeleteProgram,
+    (PROC)glClear,
+    (PROC)glDrawArrays,
+    (PROC)glReadPixels,
+    (PROC)glBlitFramebuffer,
+    (PROC)glDispatchCompute,
+    (PROC)glMemoryBarrier,
+    (PROC)glFinish,
+    (PROC)glTextureStorage2D,
     (PROC)gcl_gl_res_blit_named_framebuffer,
-    (PROC)gcl_gl_res_compressed_tex_image_2d,
-    (PROC)gcl_gl_res_compressed_tex_image_3d,
-    (PROC)glGenFramebuffers,
-    (PROC)glCreateRenderbuffers,
-    (PROC)glGenVertexArrays,
     (PROC)gcl_gl_res_get_buf_pointerv,
-    (PROC)gcl_gl_res_get_integer64i_v,
-    (PROC)gcl_gl_res_get_integer64v,
-    (PROC)gcl_gl_res_get_integeri_v,
     (PROC)gcl_gl_res_get_named_buffer_sub_data,
-    (PROC)glGetNamedRenderbufferParameteriv,
-    (PROC)glGetRenderbufferParameteriv,
-    (PROC)glGetTexLevelParameterfv,
-    (PROC)glGetTexLevelParameteriv,
-    (PROC)glGetTexParameterfv,
-    (PROC)glGetTexParameteriv,
     (PROC)gcl_gl_res_get_texture_image,
-    (PROC)glGetTextureLevelParameterfv,
-    (PROC)glGetTextureLevelParameteriv,
     (PROC)gcl_gl_res_getn_tex_image,
     (PROC)gcl_gl_res_map_buffer,
     (PROC)gcl_gl_res_map_buffer_range,
@@ -2249,184 +1342,32 @@ static const PROC g_resolve_c_procs[45] = {
     (PROC)gcl_gl_res_map_named_buffer_range,
     (PROC)gcl_gl_res_named_buffer_data,
     (PROC)gcl_gl_res_named_buffer_sub_data,
-    (PROC)glNamedRenderbufferStorage,
-    (PROC)glNamedRenderbufferStorageMultisample,
     (PROC)gcl_gl_res_readn_pixels,
-    (PROC)glTexImage2DMultisample,
-    (PROC)glTexImage3D,
-    (PROC)glTexImage3DMultisample,
-    (PROC)glTexStorage1D,
-    (PROC)glTexStorage3D,
-    (PROC)glTexStorage3DMultisample,
-    (PROC)glTextureStorage1D,
-    (PROC)glTextureStorage2D,
-    (PROC)glTextureStorage2DMultisample,
-    (PROC)glTextureStorage3D,
-    (PROC)glTextureStorage3DMultisample,
     (PROC)gcl_gl_res_texture_sub_image_2d,
-};
-
-static PROC gcl_gl_lookup_resolve_proc(const char *name) {
-    int32_t cid = -1;
-    PROC rust_fn = (PROC)gcl_gl_lookup_resolve_proc_rs(name, &cid);
-    if (rust_fn != NULL) {
-        return rust_fn;
-    }
-    if (cid >= 0 && cid < 45) {
-        return g_resolve_c_procs[cid];
-    }
-    return NULL;
-}
-/* ---- Dispatch Table for DrvGetProcAddress (must match GlProcId order) ---- */
-static const PROC g_ext_procs[81] = {
-    (PROC)wglCreateContextAttribsARB,
-    (PROC)wglChoosePixelFormatARB,
-    (PROC)wglGetPixelFormatAttribivARB,
-    (PROC)wglGetExtensionsStringARB,
-    (PROC)wglSwapIntervalEXT,
-    (PROC)glGetString,
-    (PROC)glGetStringi,
-    (PROC)glGetIntegerv,
-    (PROC)glGetError,
-    (PROC)glGenVertexArrays,
-    (PROC)glBindVertexArray,
-    (PROC)glDeleteVertexArrays,
-    (PROC)glIsVertexArray,
-    (PROC)glGenBuffers,
-    (PROC)glBindBuffer,
-    (PROC)glBufferData,
-    (PROC)glBufferStorage,
-    (PROC)glCreateBuffers,
-    (PROC)glNamedBufferStorage,
-    (PROC)glDeleteBuffers,
-    (PROC)glIsBuffer,
-    (PROC)glGenTextures,
-    (PROC)glBindTexture,
-    (PROC)glTexImage2D,
-    (PROC)glTexStorage2D,
-    (PROC)glTexStorage2DMultisample,
-    (PROC)glCreateTextures,
-    (PROC)glDeleteTextures,
-    (PROC)glIsTexture,
-    (PROC)glGenFramebuffers,
-    (PROC)glBindFramebuffer,
-    (PROC)glFramebufferTexture2D,
-    (PROC)glFramebufferRenderbuffer,
-    (PROC)glCheckFramebufferStatus,
-    (PROC)glDeleteFramebuffers,
-    (PROC)glIsFramebuffer,
-    (PROC)glGenRenderbuffers,
-    (PROC)glBindRenderbuffer,
-    (PROC)glRenderbufferStorage,
-    (PROC)glRenderbufferStorageMultisample,
-    (PROC)glDeleteRenderbuffers,
-    (PROC)glIsRenderbuffer,
-    (PROC)glCreateShader,
-    (PROC)glShaderSource,
-    (PROC)glCompileShader,
-    (PROC)glGetShaderiv,
-    (PROC)glGetShaderInfoLog,
-    (PROC)glDeleteShader,
-    (PROC)glIsShader,
-    (PROC)glCreateProgram,
-    (PROC)glAttachShader,
-    (PROC)glDetachShader,
-    (PROC)glLinkProgram,
-    (PROC)glGetProgramiv,
-    (PROC)glGetProgramInfoLog,
-    (PROC)glUseProgram,
-    (PROC)glDeleteProgram,
-    (PROC)glIsProgram,
-    (PROC)glViewport,
-    (PROC)glClearColor,
-    (PROC)glClearDepth,
-    (PROC)glClear,
-    (PROC)glDrawArrays,
-    (PROC)glDrawElements,
-    (PROC)glDispatchCompute,
-    (PROC)glMemoryBarrier,
-    (PROC)glFlush,
-    (PROC)glFinish,
-    (PROC)glBufferSubData,
-    (PROC)glGetBufferSubData,
-    (PROC)glTexSubImage2D,
-    (PROC)glCreateMemoryObjectsEXT,
-    (PROC)glDeleteMemoryObjectsEXT,
-    (PROC)glImportMemoryWin32HandleEXT,
-    (PROC)glBufferStorageMemEXT,
-    (PROC)glTexStorageMem2DEXT,
-    (PROC)glIsMemoryObjectEXT,
-    (PROC)glBindBufferBase,
-    (PROC)glGetTexImage,
-    (PROC)glReadPixels,
-    (PROC)glBlitFramebuffer,
 };
 
 static GLCLTPROCTABLE g_gl_proc_table;
 static int g_gl_proc_table_init = 0;
-
-static void APIENTRY gcl_gl_noop_stub(void) {
-}
 
 static void init_gl_proc_table(void) {
     if (g_gl_proc_table_init) {
         return;
     }
     g_gl_proc_table.cEntries = 336;
-    for (int i = 0; i < 336; ++i) {
-        g_gl_proc_table.glDispatchTable[i] = (PROC)gcl_gl_noop_stub;
-    }
-    /* Standard Windows 11 opengl32.dll GL 1.1 dispatch table indices (verified against System32\opengl32.dll) */
+    gcl_gl_fill_rust_proc_table(g_gl_proc_table.glDispatchTable, 336);
+    /* Standard Windows 11 opengl32.dll GL 1.1 dispatch table indices for C-backed procs */
     g_gl_proc_table.glDispatchTable[183] = (PROC)glTexImage2D;
     g_gl_proc_table.glDispatchTable[203] = (PROC)glClear;
-    g_gl_proc_table.glDispatchTable[206] = (PROC)glClearColor;
-    g_gl_proc_table.glDispatchTable[208] = (PROC)glClearDepth;
     g_gl_proc_table.glDispatchTable[216] = (PROC)glFinish;
-    g_gl_proc_table.glDispatchTable[217] = (PROC)glFlush;
     g_gl_proc_table.glDispatchTable[256] = (PROC)glReadPixels;
-    g_gl_proc_table.glDispatchTable[261] = (PROC)glGetError;
-    g_gl_proc_table.glDispatchTable[263] = (PROC)glGetIntegerv;
-    g_gl_proc_table.glDispatchTable[275] = (PROC)glGetString;
     g_gl_proc_table.glDispatchTable[281] = (PROC)glGetTexImage;
-    g_gl_proc_table.glDispatchTable[282] = (PROC)glGetTexParameterfv;
-    g_gl_proc_table.glDispatchTable[283] = (PROC)glGetTexParameteriv;
-    g_gl_proc_table.glDispatchTable[284] = (PROC)glGetTexLevelParameterfv;
-    g_gl_proc_table.glDispatchTable[285] = (PROC)glGetTexLevelParameteriv;
-    g_gl_proc_table.glDispatchTable[305] = (PROC)glViewport;
-    g_gl_proc_table.glDispatchTable[307] = (PROC)glBindTexture;
     g_gl_proc_table.glDispatchTable[310] = (PROC)glDrawArrays;
-    g_gl_proc_table.glDispatchTable[311] = (PROC)glDrawElements;
     g_gl_proc_table.glDispatchTable[327] = (PROC)glDeleteTextures;
-    g_gl_proc_table.glDispatchTable[328] = (PROC)glGenTextures;
-    g_gl_proc_table.glDispatchTable[330] = (PROC)glIsTexture;
     g_gl_proc_table.glDispatchTable[333] = (PROC)glTexSubImage2D;
     g_gl_proc_table_init = 1;
 }
 
-/* ---- Windows OpenGL ICD Entrypoints (Drv*) ---- */
-
-static PROC g_icd_callbacks[16];
-static INT  g_icd_callback_count = 0;
-
-BOOL WINAPI DrvValidateVersion(ULONG ulVersion) {
-    /* Accept Windows opengl32.dll WDDM ICD versions (0x1000 / 0x10000 / 0x00040005) and legacy 1/2 */
-    if (ulVersion == 0x00001000u || ulVersion == 0x00010000u || ulVersion == 0x00040005u) {
-        return TRUE;
-    }
-    return gcl_gl_validate_version((uint32_t)ulVersion) ? TRUE : FALSE;
-}
-
-VOID WINAPI DrvSetCallbackProcs(INT nProcs, PROC *pProcs) {
-    if (nProcs <= 0 || pProcs == NULL) {
-        g_icd_callback_count = 0;
-        return;
-    }
-    INT count = nProcs > 16 ? 16 : nProcs;
-    for (INT i = 0; i < count; ++i) {
-        g_icd_callbacks[i] = pProcs[i];
-    }
-    g_icd_callback_count = count;
-}
+/* ---- Windows OpenGL ICD Lifecycle Entrypoints (Remaining Drv* Exported from gcl_gl_rs.lib) ---- */
 
 DHGLRC WINAPI DrvCreateContext(HDC hdc) {
     ensure_gl_cuda_probed();
@@ -2442,8 +1383,8 @@ BOOL WINAPI DrvDeleteContext(DHGLRC dhglrc) {
     uint64_t h = (uint64_t)dhglrc;
     if (h != 0) {
         gcl_gl_ctx_bindings_delete(h);
-        if (g_tls_dhglrc == h) {
-            g_tls_dhglrc = 0;
+        if (gcl_gl_get_tls_dhglrc() == h) {
+            gcl_gl_set_tls_dhglrc(0);
         }
     }
     return gcl_gl_delete_context(h) ? TRUE : FALSE;
@@ -2455,10 +1396,10 @@ PGLCLTPROCTABLE WINAPI DrvSetContext(HDC hdc, DHGLRC dhglrc, PFN_SETPROCTABLE pf
         return NULL;
     }
     if (dhglrc == 0) {
-        g_tls_dhglrc = 0;
+        gcl_gl_set_tls_dhglrc(0);
         return NULL;
     }
-    g_tls_dhglrc = (uint64_t)dhglrc;
+    gcl_gl_set_tls_dhglrc((uint64_t)dhglrc);
     gcl_gl_ctx_bindings_ensure((uint64_t)dhglrc);
     if (pfnSetProcTable != NULL) {
         pfnSetProcTable(&g_gl_proc_table);
@@ -2467,74 +1408,25 @@ PGLCLTPROCTABLE WINAPI DrvSetContext(HDC hdc, DHGLRC dhglrc, PFN_SETPROCTABLE pf
 }
 
 BOOL WINAPI DrvReleaseContext(DHGLRC dhglrc) {
-    if (dhglrc == 0 || g_tls_dhglrc == (uint64_t)dhglrc) {
-        g_tls_dhglrc = 0;
+    if (dhglrc == 0 || gcl_gl_get_tls_dhglrc() == (uint64_t)dhglrc) {
+        gcl_gl_set_tls_dhglrc(0);
     }
     return gcl_gl_release_context((uint64_t)dhglrc) ? TRUE : FALSE;
-}
-
-LONG WINAPI DrvDescribePixelFormat(HDC hdc, INT iPixelFormat, ULONG cjpfd, PIXELFORMATDESCRIPTOR *ppfd) {
-    (void)hdc;
-    return (LONG)gcl_gl_describe_pixel_format((int32_t)iPixelFormat, (uint32_t)cjpfd, ppfd);
-}
-
-BOOL WINAPI DrvSetPixelFormat(HDC hdc, LONG iPixelFormat) {
-    return gcl_gl_set_pixel_format((uint64_t)(uintptr_t)hdc, (int32_t)iPixelFormat) ? TRUE : FALSE;
-}
-
-BOOL WINAPI DrvSwapBuffers(HDC hdc) {
-    return gcl_gl_swap_buffers((uint64_t)(uintptr_t)hdc) ? TRUE : FALSE;
 }
 
 PROC WINAPI DrvGetProcAddress(LPCSTR lpszProc) {
     if (lpszProc == NULL) {
         return NULL;
     }
-    if (strcmp(lpszProc, "wglCreateContextAttribsARB") == 0)   return (PROC)wglCreateContextAttribsARB;
-    if (strcmp(lpszProc, "wglGetExtensionsStringARB") == 0)    return (PROC)wglGetExtensionsStringARB;
-    if (strcmp(lpszProc, "wglGetExtensionsStringEXT") == 0)    return (PROC)wglGetExtensionsStringEXT;
-    if (strcmp(lpszProc, "wglChoosePixelFormatARB") == 0)      return (PROC)wglChoosePixelFormatARB;
-    if (strcmp(lpszProc, "wglGetPixelFormatAttribivARB") == 0) return (PROC)wglGetPixelFormatAttribivARB;
-    if (strcmp(lpszProc, "wglGetPixelFormatAttribfvARB") == 0) return (PROC)wglGetPixelFormatAttribfvARB;
-    if (strcmp(lpszProc, "wglSwapIntervalEXT") == 0)           return (PROC)wglSwapIntervalEXT;
-    if (strcmp(lpszProc, "wglGetSwapIntervalEXT") == 0)        return (PROC)wglGetSwapIntervalEXT;
-    if (strcmp(lpszProc, "wglCreatePbufferARB") == 0)          return (PROC)wglCreatePbufferARB;
-    if (strcmp(lpszProc, "wglGetPbufferDCARB") == 0)           return (PROC)wglGetPbufferDCARB;
-    if (strcmp(lpszProc, "wglReleasePbufferDCARB") == 0)       return (PROC)wglReleasePbufferDCARB;
-    if (strcmp(lpszProc, "wglDestroyPbufferARB") == 0)         return (PROC)wglDestroyPbufferARB;
-    if (strcmp(lpszProc, "wglQueryPbufferARB") == 0)           return (PROC)wglQueryPbufferARB;
-    int32_t id = gcl_gl_lookup_proc_id(lpszProc);
-    if (id >= 0 && id < 81) {
-        return g_ext_procs[id];
+    int32_t cid = -1;
+    PROC rust_fn = (PROC)gcl_gl_lookup_any_proc_rs(lpszProc, &cid);
+    if (rust_fn != NULL) {
+        return rust_fn;
     }
-    return gcl_gl_lookup_resolve_proc(lpszProc);
-}
-
-BOOL WINAPI DrvCopyContext(DHGLRC dhglrcSrc, DHGLRC dhglrcDst, UINT mask) {
-    return gcl_gl_copy_context((uint64_t)dhglrcSrc, (uint64_t)dhglrcDst, (uint32_t)mask) ? TRUE : FALSE;
-}
-
-BOOL WINAPI DrvShareLists(DHGLRC dhglrc1, DHGLRC dhglrc2) {
-    return gcl_gl_share_lists((uint64_t)dhglrc1, (uint64_t)dhglrc2) ? TRUE : FALSE;
-}
-
-BOOL WINAPI DrvPresentBuffers(HDC hdc, PVOID pPresentData) {
-    (void)pPresentData;
-    return DrvSwapBuffers(hdc);
-}
-
-BOOL WINAPI DrvSwapLayerBuffers(HDC hdc, UINT fuPlanes) {
-    (void)fuPlanes;
-    return DrvSwapBuffers(hdc);
-}
-
-BOOL WINAPI DrvDescribeLayerPlane(HDC hdc, INT iPixelFormat, INT iLayerPlane, UINT nBytes, LPLAYERPLANEDESCRIPTOR plpd) {
-    (void)hdc;
-    (void)iPixelFormat;
-    (void)iLayerPlane;
-    (void)nBytes;
-    (void)plpd;
-    return FALSE;
+    if (cid >= 0 && cid < 36) {
+        return g_c_procs[cid];
+    }
+    return NULL;
 }
 
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved) {

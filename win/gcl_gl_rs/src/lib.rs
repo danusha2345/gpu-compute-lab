@@ -1,6 +1,7 @@
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 
 pub mod dispatch;
+pub mod entrypoints;
 pub mod extensions;
 pub mod ffi;
 pub mod glsl_to_ptx;
@@ -1537,5 +1538,143 @@ mod tests {
         // Context deletion clears bindings
         store.ctx_bindings_delete(ctx2);
         assert_eq!(store.get_integerv_override(ctx2, 0x8069), Some(0));
+    }
+
+    #[test]
+    fn test_43_entrypoints_pixel_bpp_and_tls_dhglrc() {
+        use crate::entrypoints::{gcl_gl_get_tls_dhglrc, gcl_gl_set_tls_dhglrc, pixel_bpp};
+        assert_eq!(pixel_bpp(0x1903, 0x1401), 1); // GL_RED, UNSIGNED_BYTE
+        assert_eq!(pixel_bpp(0x8227, 0x140B), 4); // GL_RG, HALF_FLOAT
+        assert_eq!(pixel_bpp(0x1907, 0x1401), 3); // GL_RGB, UNSIGNED_BYTE
+        assert_eq!(pixel_bpp(0x1908, 0x1401), 4); // GL_RGBA, UNSIGNED_BYTE
+        assert_eq!(pixel_bpp(0x1908, 0x1406), 16); // GL_RGBA, FLOAT
+
+        gcl_gl_set_tls_dhglrc(0x474C_0005);
+        assert_eq!(gcl_gl_get_tls_dhglrc(), 0x474C_0005);
+        gcl_gl_set_tls_dhglrc(0);
+        assert_eq!(gcl_gl_get_tls_dhglrc(), 0);
+    }
+
+    #[test]
+    fn test_44_entrypoints_wgl_pbuffer_swap_and_drv_version() {
+        use crate::entrypoints::{
+            DrvValidateVersion, wglCreatePbufferARB, wglDestroyPbufferARB,
+            wglGetExtensionsStringARB, wglGetPbufferDCARB, wglGetSwapIntervalEXT,
+            wglQueryPbufferARB, wglReleasePbufferDCARB, wglSwapIntervalEXT,
+        };
+        assert_eq!(DrvValidateVersion(0x0000_1000), 1);
+        assert_eq!(DrvValidateVersion(0x0001_0000), 1);
+        assert_eq!(DrvValidateVersion(0x0004_0005), 1);
+        assert_eq!(DrvValidateVersion(1), 1);
+        assert_eq!(DrvValidateVersion(999), 0);
+
+        let ext = unsafe { ptr_to_str(wglGetExtensionsStringARB(core::ptr::null_mut())) };
+        assert!(ext.contains("WGL_ARB_pbuffer"));
+        assert!(ext.contains("WGL_EXT_swap_control_tear"));
+
+        assert_eq!(wglSwapIntervalEXT(0), 1);
+        assert_eq!(wglGetSwapIntervalEXT(), 0);
+        assert_eq!(wglSwapIntervalEXT(1), 1);
+        assert_eq!(wglGetSwapIntervalEXT(), 1);
+
+        let pb = unsafe { wglCreatePbufferARB(core::ptr::null_mut(), 1, 320, 240, core::ptr::null()) };
+        assert!(!pb.is_null());
+        let dc = wglGetPbufferDCARB(pb);
+        assert!(!dc.is_null());
+        let mut w = 0i32;
+        let mut h = 0i32;
+        let mut lost = -1i32;
+        assert_eq!(unsafe { wglQueryPbufferARB(pb, 0x2034, &mut w) }, 1);
+        assert_eq!(unsafe { wglQueryPbufferARB(pb, 0x2035, &mut h) }, 1);
+        assert_eq!(unsafe { wglQueryPbufferARB(pb, 0x2036, &mut lost) }, 1);
+        assert_eq!((w, h, lost), (320, 240, 0));
+        assert_eq!(wglReleasePbufferDCARB(pb, dc), 1);
+        assert_eq!(wglDestroyPbufferARB(pb), 1);
+        assert_eq!(wglDestroyPbufferARB(pb), 0);
+    }
+
+    #[test]
+    fn test_45_entrypoints_unified_proc_lookup_completeness() {
+        use crate::entrypoints::{C_PROC_COUNT, lookup_any_proc};
+        use crate::resolve_procs::RESOLVE_GL_PROCS;
+
+        let wgl_names: &[&[u8]] = &[
+            b"wglCreateContextAttribsARB",
+            b"wglGetExtensionsStringARB",
+            b"wglGetExtensionsStringEXT",
+            b"wglChoosePixelFormatARB",
+            b"wglGetPixelFormatAttribivARB",
+            b"wglGetPixelFormatAttribfvARB",
+            b"wglSwapIntervalEXT",
+            b"wglGetSwapIntervalEXT",
+            b"wglCreatePbufferARB",
+            b"wglGetPbufferDCARB",
+            b"wglReleasePbufferDCARB",
+            b"wglDestroyPbufferARB",
+            b"wglQueryPbufferARB",
+        ];
+        for &name in wgl_names {
+            match lookup_any_proc(name) {
+                Some(Ok(p)) => assert!(!p.is_null()),
+                Some(Err(cid)) => assert!((0..C_PROC_COUNT as i32).contains(&cid)),
+                None => panic!("missing WGL proc"),
+            }
+        }
+        for &(name, _) in ALL_GL_PROCS {
+            match lookup_any_proc(name) {
+                Some(Ok(p)) => assert!(!p.is_null()),
+                Some(Err(cid)) => assert!((0..C_PROC_COUNT as i32).contains(&cid)),
+                None => panic!("missing core GL proc"),
+            }
+        }
+        for &(name, _) in RESOLVE_GL_PROCS {
+            match lookup_any_proc(name) {
+                Some(Ok(p)) => assert!(!p.is_null()),
+                Some(Err(cid)) => assert!((0..C_PROC_COUNT as i32).contains(&cid)),
+                None => panic!("missing resolve GL proc"),
+            }
+        }
+        assert!(lookup_any_proc(b"glDoesNotExistAtAll").is_none());
+    }
+
+    #[test]
+    fn test_46_entrypoints_compute_shader_source_to_ptx() {
+        use crate::entrypoints::{
+            gcl_gl_compute_prog_delete, gcl_gl_translate_program_compute_to_ptx, glAttachShader,
+            glCompileShader, glCreateProgram, glCreateShader, glDeleteShader, glShaderSource,
+        };
+        use crate::glsl_to_ptx::GclGlComputeMetadata;
+
+        let sh = glCreateShader(GL_COMPUTE_SHADER);
+        assert_ne!(sh, 0);
+        let src = b"#version 450\nlayout(local_size_x = 64) in;\nlayout(std430, binding = 0) buffer Out { float data[]; };\nvoid main() { uint idx = gl_GlobalInvocationID.x; data[idx] = data[idx] * 2.0 + 1.0; }\0";
+        let ptrs = [src.as_ptr()];
+        unsafe {
+            glShaderSource(sh, 1, ptrs.as_ptr(), core::ptr::null());
+        }
+        glCompileShader(sh);
+        let prog = glCreateProgram();
+        assert_ne!(prog, 0);
+        glAttachShader(prog, sh);
+
+        let mut ptx = [0u8; 4096];
+        let mut out_len = 0usize;
+        let mut meta = GclGlComputeMetadata::empty();
+        let ok = unsafe {
+            gcl_gl_translate_program_compute_to_ptx(
+                prog,
+                ptx.as_mut_ptr(),
+                ptx.len(),
+                &mut out_len,
+                &mut meta,
+            )
+        };
+        assert_eq!(ok, 1);
+        assert!(out_len > 32);
+        assert_eq!(meta.local_size_x, 64);
+        assert_eq!(meta.binding_count, 1);
+
+        gcl_gl_compute_prog_delete(prog);
+        glDeleteShader(sh);
     }
 }

@@ -109,9 +109,20 @@ pub enum VkProcId {
     CmdBindVertexBuffers = 86,
     CmdDraw = 87,
     CmdEndRenderPass = 88,
+
+    // Ray-Tracing & Acceleration Structures (VK_KHR_acceleration_structure / VK_KHR_ray_tracing_pipeline)
+    GetAccelerationStructureBuildSizesKHR = 89,
+    CreateAccelerationStructureKHR = 90,
+    DestroyAccelerationStructureKHR = 91,
+    GetAccelerationStructureDeviceAddressKHR = 92,
+    BuildAccelerationStructuresKHR = 93,
+    CmdBuildAccelerationStructuresKHR = 94,
+    CmdTraceRaysKHR = 95,
+    GclVkTraceRayTestKHR = 96,
+    GclVkGetRtStats = 97,
 }
 
-pub const VK_PROC_COUNT: usize = 89;
+pub const VK_PROC_COUNT: usize = 98;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ProcScope {
@@ -228,6 +239,17 @@ pub const ALL_PROCS: [ProcEntry; VK_PROC_COUNT] = [
     ProcEntry { name: b"vkCmdBindVertexBuffers", id: VkProcId::CmdBindVertexBuffers, scope: ProcScope::Device },
     ProcEntry { name: b"vkCmdDraw", id: VkProcId::CmdDraw, scope: ProcScope::Device },
     ProcEntry { name: b"vkCmdEndRenderPass", id: VkProcId::CmdEndRenderPass, scope: ProcScope::Device },
+
+    // Ray-Tracing & Acceleration Structures
+    ProcEntry { name: b"vkGetAccelerationStructureBuildSizesKHR", id: VkProcId::GetAccelerationStructureBuildSizesKHR, scope: ProcScope::Device },
+    ProcEntry { name: b"vkCreateAccelerationStructureKHR", id: VkProcId::CreateAccelerationStructureKHR, scope: ProcScope::Device },
+    ProcEntry { name: b"vkDestroyAccelerationStructureKHR", id: VkProcId::DestroyAccelerationStructureKHR, scope: ProcScope::Device },
+    ProcEntry { name: b"vkGetAccelerationStructureDeviceAddressKHR", id: VkProcId::GetAccelerationStructureDeviceAddressKHR, scope: ProcScope::Device },
+    ProcEntry { name: b"vkBuildAccelerationStructuresKHR", id: VkProcId::BuildAccelerationStructuresKHR, scope: ProcScope::Device },
+    ProcEntry { name: b"vkCmdBuildAccelerationStructuresKHR", id: VkProcId::CmdBuildAccelerationStructuresKHR, scope: ProcScope::Device },
+    ProcEntry { name: b"vkCmdTraceRaysKHR", id: VkProcId::CmdTraceRaysKHR, scope: ProcScope::Device },
+    ProcEntry { name: b"gclVkTraceRayTestKHR", id: VkProcId::GclVkTraceRayTestKHR, scope: ProcScope::Device },
+    ProcEntry { name: b"gclVkGetRtStats", id: VkProcId::GclVkGetRtStats, scope: ProcScope::Device },
 ];
 
 pub fn lookup_instance_proc(has_instance: bool, name: &[u8]) -> Option<VkProcId> {

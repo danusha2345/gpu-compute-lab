@@ -4,6 +4,7 @@ pub mod cuda_backend;
 pub mod device_db;
 pub mod dispatch;
 pub mod ffi;
+pub mod icd_abi;
 pub mod raster;
 pub mod rt_pipeline;
 pub mod spirv;
@@ -3220,5 +3221,60 @@ mod tests {
         assert_eq!(MOCK_RT_FREES.load(Ordering::Relaxed) - frees_before, 2);
 
         GLOBAL_RT.with_lock(|rt| rt.destroy_as(as_handle));
+    }
+
+    #[test]
+    fn test_46_icd_abi_direct_proc_dispatch_and_rt_resolution() {
+        use crate::icd_abi::{
+            vkGetDeviceProcAddr, vk_icdGetInstanceProcAddr, vk_icdGetPhysicalDeviceProcAddr,
+            vk_icdNegotiateLoaderICDInterfaceVersion,
+        };
+
+        let mut ver = 5u32;
+        assert_eq!(
+            unsafe { vk_icdNegotiateLoaderICDInterfaceVersion(&mut ver) },
+            VK_SUCCESS
+        );
+        assert_eq!(ver, SUPPORTED_ICD_VERSION);
+
+        // Global proc with NULL instance succeeds; instance/device procs with NULL fail.
+        assert!(!unsafe {
+            vk_icdGetInstanceProcAddr(ptr::null(), b"vkCreateInstance\0".as_ptr())
+        }
+        .is_null());
+        assert!(unsafe {
+            vk_icdGetInstanceProcAddr(ptr::null(), b"vkQueueSubmit\0".as_ptr())
+        }
+        .is_null());
+
+        // Non-null instance resolves instance, physical device, device, and RT procs.
+        let fake_inst = 0x1000usize as *const c_void;
+        let fake_dev = 0x2000usize as *const c_void;
+        assert!(!unsafe {
+            vk_icdGetInstanceProcAddr(fake_inst, b"vkEnumeratePhysicalDevices\0".as_ptr())
+        }
+        .is_null());
+        assert!(!unsafe {
+            vk_icdGetPhysicalDeviceProcAddr(fake_inst, b"vkGetPhysicalDeviceProperties2\0".as_ptr())
+        }
+        .is_null());
+        assert!(unsafe {
+            vk_icdGetPhysicalDeviceProcAddr(fake_inst, b"vkQueueSubmit\0".as_ptr())
+        }
+        .is_null());
+        assert!(!unsafe {
+            vkGetDeviceProcAddr(fake_dev, b"vkCmdTraceRaysKHR\0".as_ptr())
+        }
+        .is_null());
+        assert!(!unsafe {
+            vkGetDeviceProcAddr(fake_dev, b"vkBuildAccelerationStructuresKHR\0".as_ptr())
+        }
+        .is_null());
+        assert!(!unsafe {
+            vkGetDeviceProcAddr(fake_dev, b"gclVkTraceRayTestKHR\0".as_ptr())
+        }
+        .is_null());
+        assert!(unsafe { vkGetDeviceProcAddr(ptr::null(), b"vkCmdTraceRaysKHR\0".as_ptr()) }
+            .is_null());
     }
 }

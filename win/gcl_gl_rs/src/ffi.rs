@@ -7,8 +7,18 @@ use crate::pixel_format::{
     choose_pixel_format_arb, describe_pixel_format, get_pixel_format_attrib_iv,
 };
 use crate::state::{GLOBAL_GL, GlState};
+use crate::tex_meta::{
+    GclGlRboMeta, GclGlTexMeta, eval_rbo_param, eval_tex_level_param, eval_tex_obj_param,
+    internal_format_bpp, normalize_internal_format, proxy_tex_target_to_slot,
+    rust_compat_internal_format, rust_compat_pixel_format, rust_compat_pixel_type,
+    tex_binding_pname_to_slot, tex_target_to_slot,
+};
 use crate::types::{
     GL_FALSE, GLbitfield, GLboolean, GLenum, GLint, GLsizei, GLuint, PixelFormatDescriptor,
+};
+use crate::wgl_attr::{
+    wgl_choose_pixel_format_with_fallback, wgl_get_pixel_format_attrib_fv_fallback,
+    wgl_get_pixel_format_attrib_iv_fallback,
 };
 
 unsafe fn cstr_bytes<'a>(ptr: *const u8, max_len: usize) -> Option<&'a [u8]> {
@@ -1005,6 +1015,167 @@ pub unsafe extern "C" fn gcl_gl_translate_compute_to_ptx(
             1
         }
         Err(_) => 0,
+    }
+}
+
+// ---- Wave 41: Texture/Renderbuffer Metadata & WGL Pixel-Format Attribute FFI ----
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_tex_target_to_slot(target: GLenum, allow_cube_faces: i32) -> i32 {
+    tex_target_to_slot(target, allow_cube_faces != 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_proxy_tex_target_to_slot(target: GLenum) -> i32 {
+    proxy_tex_target_to_slot(target)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_tex_binding_pname_to_slot(pname: GLenum) -> i32 {
+    tex_binding_pname_to_slot(pname)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_normalize_internal_format(internal_format: GLenum) -> GLenum {
+    normalize_internal_format(internal_format)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_rust_compat_internal_format(norm_ifmt: GLenum) -> GLenum {
+    rust_compat_internal_format(norm_ifmt)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_rust_compat_pixel_format(format: GLenum) -> GLenum {
+    rust_compat_pixel_format(format)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_rust_compat_pixel_type(pixel_type: GLenum) -> GLenum {
+    rust_compat_pixel_type(pixel_type)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_internal_format_bpp(norm_ifmt: GLenum) -> u32 {
+    internal_format_bpp(norm_ifmt)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_gl_eval_tex_level_param(
+    meta: *const GclGlTexMeta,
+    level: GLint,
+    pname: GLenum,
+) -> GLint {
+    let opt = if meta.is_null() {
+        None
+    } else {
+        Some(unsafe { &*meta })
+    };
+    eval_tex_level_param(opt, level, pname)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_gl_eval_tex_obj_param(
+    meta: *const GclGlTexMeta,
+    pname: GLenum,
+) -> GLint {
+    let opt = if meta.is_null() {
+        None
+    } else {
+        Some(unsafe { &*meta })
+    };
+    eval_tex_obj_param(opt, pname)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_gl_eval_rbo_param(
+    meta: *const GclGlRboMeta,
+    pname: GLenum,
+) -> GLint {
+    let opt = if meta.is_null() {
+        None
+    } else {
+        Some(unsafe { &*meta })
+    };
+    eval_rbo_param(opt, pname)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_gl_wgl_choose_pixel_format_arb(
+    pi_attrib_list: *const i32,
+    n_max_formats: u32,
+    pi_formats: *mut i32,
+    pn_num_formats: *mut u32,
+) -> i32 {
+    let attribs = if pi_attrib_list.is_null() {
+        None
+    } else {
+        let mut len = 0usize;
+        while len < 128 {
+            let k = unsafe { *pi_attrib_list.add(len) };
+            len += 1;
+            if k == 0 {
+                break;
+            }
+            len += 1;
+        }
+        Some(unsafe { core::slice::from_raw_parts(pi_attrib_list, len) })
+    };
+    let out = if pi_formats.is_null() || n_max_formats == 0 {
+        None
+    } else {
+        Some(unsafe { core::slice::from_raw_parts_mut(pi_formats, n_max_formats as usize) })
+    };
+    let count = wgl_choose_pixel_format_with_fallback(attribs, out);
+    if !pn_num_formats.is_null() {
+        unsafe {
+            *pn_num_formats = count;
+        }
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_gl_wgl_get_pixel_format_attrib_iv(
+    i_pixel_format: i32,
+    n_attributes: u32,
+    pi_attributes: *const i32,
+    pi_values: *mut i32,
+) -> i32 {
+    if n_attributes == 0 {
+        return 1;
+    }
+    if pi_attributes.is_null() || pi_values.is_null() {
+        return 0;
+    }
+    let attrs = unsafe { core::slice::from_raw_parts(pi_attributes, n_attributes as usize) };
+    let vals = unsafe { core::slice::from_raw_parts_mut(pi_values, n_attributes as usize) };
+    if wgl_get_pixel_format_attrib_iv_fallback(i_pixel_format, attrs, vals) {
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_gl_wgl_get_pixel_format_attrib_fv(
+    i_pixel_format: i32,
+    n_attributes: u32,
+    pi_attributes: *const i32,
+    pf_values: *mut f32,
+) -> i32 {
+    if n_attributes == 0 {
+        return 1;
+    }
+    if pi_attributes.is_null() || pf_values.is_null() {
+        return 0;
+    }
+    let attrs = unsafe { core::slice::from_raw_parts(pi_attributes, n_attributes as usize) };
+    let vals = unsafe { core::slice::from_raw_parts_mut(pf_values, n_attributes as usize) };
+    if wgl_get_pixel_format_attrib_fv_fallback(i_pixel_format, attrs, vals) {
+        1
+    } else {
+        0
     }
 }
 

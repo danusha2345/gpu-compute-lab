@@ -34,6 +34,7 @@ typedef struct {
     const BYTE *u, *v;
     int u_stride, v_stride;
     int bit_depth;
+    int chroma_format; /* 0 or 1 = 4:2:0, 2 = 4:2:2, 3 = 4:4:4 */
 } gcl_sw_frame_t;
 static __declspec(thread) gcl_sw_frame_t *gcl_sw_current;
 
@@ -322,28 +323,401 @@ static void gcl_pack_case_d_sse2(
     }
 }
 
+/* Fast SIMD vertical-pair chroma downsample: 4:2:2 -> 4:2:0 (NV12 or P016). */
+static __declspec(noinline) void gcl_pack_uv_422_avx2(
+    const gcl_pack_ctx_t *c, DWORD uv_start, DWORD uv_end) {
+    DWORD cw = c->cw;
+    DWORD row_pad = (c->dst_pitch > c->dst_row_bytes) ? (c->dst_pitch - c->dst_row_bytes) : 0;
+    if (c->mode == 0) {
+        /* 10/12-bit 4:2:2 -> P016 */
+        int lshift = c->shift;
+        __m128i sh = _mm_cvtsi32_si128(lshift);
+        for (DWORD row = uv_start; row < uv_end; ++row) {
+            DWORD r0 = 2 * row;
+            DWORD r1 = (r0 + 1 < c->visible_h) ? (r0 + 1) : r0;
+            const uint16_t *su0 = (const uint16_t *)(c->src_u + (size_t)r0 * (size_t)c->src_u_stride);
+            const uint16_t *su1 = (const uint16_t *)(c->src_u + (size_t)r1 * (size_t)c->src_u_stride);
+            const uint16_t *sv0 = (const uint16_t *)(c->src_v + (size_t)r0 * (size_t)c->src_v_stride);
+            const uint16_t *sv1 = (const uint16_t *)(c->src_v + (size_t)r1 * (size_t)c->src_v_stride);
+            uint16_t *duv = (uint16_t *)(c->dst + c->uv_off + (size_t)row * (size_t)c->dst_pitch);
+            DWORD x = 0;
+            for (; x + 16 <= cw; x += 16) {
+                __m256i u = _mm256_sll_epi16(_mm256_avg_epu16(
+                    _mm256_loadu_si256((const __m256i *)(su0 + x)),
+                    _mm256_loadu_si256((const __m256i *)(su1 + x))), sh);
+                __m256i v = _mm256_sll_epi16(_mm256_avg_epu16(
+                    _mm256_loadu_si256((const __m256i *)(sv0 + x)),
+                    _mm256_loadu_si256((const __m256i *)(sv1 + x))), sh);
+                __m256i lo = _mm256_unpacklo_epi16(u, v);
+                __m256i hi = _mm256_unpackhi_epi16(u, v);
+                _mm256_storeu_si256((__m256i *)(duv + 2 * x),      _mm256_permute2x128_si256(lo, hi, 0x20));
+                _mm256_storeu_si256((__m256i *)(duv + 2 * x + 16), _mm256_permute2x128_si256(lo, hi, 0x31));
+            }
+            for (; x < cw; ++x) {
+                duv[2 * x]     = (uint16_t)(((uint32_t)su0[x] + (uint32_t)su1[x] + 1U) >> 1) << lshift;
+                duv[2 * x + 1] = (uint16_t)(((uint32_t)sv0[x] + (uint32_t)sv1[x] + 1U) >> 1) << lshift;
+            }
+            if (row_pad) memset((BYTE *)duv + c->dst_row_bytes, 0, row_pad);
+        }
+    } else if (c->mode == 1) {
+        /* 8-bit 4:2:2 -> P016 */
+        for (DWORD row = uv_start; row < uv_end; ++row) {
+            DWORD r0 = 2 * row;
+            DWORD r1 = (r0 + 1 < c->visible_h) ? (r0 + 1) : r0;
+            const BYTE *su0 = c->src_u + (size_t)r0 * (size_t)c->src_u_stride;
+            const BYTE *su1 = c->src_u + (size_t)r1 * (size_t)c->src_u_stride;
+            const BYTE *sv0 = c->src_v + (size_t)r0 * (size_t)c->src_v_stride;
+            const BYTE *sv1 = c->src_v + (size_t)r1 * (size_t)c->src_v_stride;
+            uint16_t *duv = (uint16_t *)(c->dst + c->uv_off + (size_t)row * (size_t)c->dst_pitch);
+            DWORD x = 0;
+            for (; x + 16 <= cw; x += 16) {
+                __m128i u8 = _mm_avg_epu8(_mm_loadu_si128((const __m128i *)(su0 + x)),
+                                          _mm_loadu_si128((const __m128i *)(su1 + x)));
+                __m128i v8 = _mm_avg_epu8(_mm_loadu_si128((const __m128i *)(sv0 + x)),
+                                          _mm_loadu_si128((const __m128i *)(sv1 + x)));
+                __m128i uv_lo = _mm_unpacklo_epi8(u8, v8);
+                __m128i uv_hi = _mm_unpackhi_epi8(u8, v8);
+                _mm256_storeu_si256((__m256i *)(duv + 2 * x),      _mm256_slli_epi16(_mm256_cvtepu8_epi16(uv_lo), 8));
+                _mm256_storeu_si256((__m256i *)(duv + 2 * x + 16), _mm256_slli_epi16(_mm256_cvtepu8_epi16(uv_hi), 8));
+            }
+            for (; x < cw; ++x) {
+                duv[2 * x]     = (uint16_t)(((unsigned)su0[x] + (unsigned)su1[x] + 1U) >> 1) << 8;
+                duv[2 * x + 1] = (uint16_t)(((unsigned)sv0[x] + (unsigned)sv1[x] + 1U) >> 1) << 8;
+            }
+            if (row_pad) memset((BYTE *)duv + c->dst_row_bytes, 0, row_pad);
+        }
+    } else if (c->mode == 2) {
+        /* 10/12-bit 4:2:2 -> NV12 */
+        int rshift = c->shift;
+        __m128i sh = _mm_cvtsi32_si128(rshift);
+        for (DWORD row = uv_start; row < uv_end; ++row) {
+            DWORD r0 = 2 * row;
+            DWORD r1 = (r0 + 1 < c->visible_h) ? (r0 + 1) : r0;
+            const uint16_t *su0 = (const uint16_t *)(c->src_u + (size_t)r0 * (size_t)c->src_u_stride);
+            const uint16_t *su1 = (const uint16_t *)(c->src_u + (size_t)r1 * (size_t)c->src_u_stride);
+            const uint16_t *sv0 = (const uint16_t *)(c->src_v + (size_t)r0 * (size_t)c->src_v_stride);
+            const uint16_t *sv1 = (const uint16_t *)(c->src_v + (size_t)r1 * (size_t)c->src_v_stride);
+            BYTE *duv = c->dst + c->uv_off + (size_t)row * (size_t)c->dst_pitch;
+            DWORD x = 0;
+            for (; x + 8 <= cw; x += 8) {
+                __m128i u = _mm_srl_epi16(_mm_avg_epu16(
+                    _mm_loadu_si128((const __m128i *)(su0 + x)),
+                    _mm_loadu_si128((const __m128i *)(su1 + x))), sh);
+                __m128i v = _mm_srl_epi16(_mm_avg_epu16(
+                    _mm_loadu_si128((const __m128i *)(sv0 + x)),
+                    _mm_loadu_si128((const __m128i *)(sv1 + x))), sh);
+                _mm_storeu_si128((__m128i *)(duv + 2 * x),
+                    _mm_packus_epi16(_mm_unpacklo_epi16(u, v), _mm_unpackhi_epi16(u, v)));
+            }
+            for (; x < cw; ++x) {
+                duv[2 * x]     = (BYTE)((((uint32_t)su0[x] + (uint32_t)su1[x] + 1U) >> 1) >> rshift);
+                duv[2 * x + 1] = (BYTE)((((uint32_t)sv0[x] + (uint32_t)sv1[x] + 1U) >> 1) >> rshift);
+            }
+            if (row_pad) memset(duv + c->dst_row_bytes, 0, row_pad);
+        }
+    } else {
+        /* 8-bit 4:2:2 -> NV12 */
+        for (DWORD row = uv_start; row < uv_end; ++row) {
+            DWORD r0 = 2 * row;
+            DWORD r1 = (r0 + 1 < c->visible_h) ? (r0 + 1) : r0;
+            const BYTE *su0 = c->src_u + (size_t)r0 * (size_t)c->src_u_stride;
+            const BYTE *su1 = c->src_u + (size_t)r1 * (size_t)c->src_u_stride;
+            const BYTE *sv0 = c->src_v + (size_t)r0 * (size_t)c->src_v_stride;
+            const BYTE *sv1 = c->src_v + (size_t)r1 * (size_t)c->src_v_stride;
+            BYTE *duv = c->dst + c->uv_off + (size_t)row * (size_t)c->dst_pitch;
+            DWORD x = 0;
+            for (; x + 32 <= cw; x += 32) {
+                __m256i u = _mm256_avg_epu8(_mm256_loadu_si256((const __m256i *)(su0 + x)),
+                                            _mm256_loadu_si256((const __m256i *)(su1 + x)));
+                __m256i v = _mm256_avg_epu8(_mm256_loadu_si256((const __m256i *)(sv0 + x)),
+                                            _mm256_loadu_si256((const __m256i *)(sv1 + x)));
+                __m256i lo = _mm256_unpacklo_epi8(u, v);
+                __m256i hi = _mm256_unpackhi_epi8(u, v);
+                _mm256_storeu_si256((__m256i *)(duv + 2 * x),      _mm256_permute2x128_si256(lo, hi, 0x20));
+                _mm256_storeu_si256((__m256i *)(duv + 2 * x + 32), _mm256_permute2x128_si256(lo, hi, 0x31));
+            }
+            for (; x + 16 <= cw; x += 16) {
+                __m128i u = _mm_avg_epu8(_mm_loadu_si128((const __m128i *)(su0 + x)),
+                                         _mm_loadu_si128((const __m128i *)(su1 + x)));
+                __m128i v = _mm_avg_epu8(_mm_loadu_si128((const __m128i *)(sv0 + x)),
+                                         _mm_loadu_si128((const __m128i *)(sv1 + x)));
+                _mm_storeu_si128((__m128i *)(duv + 2 * x),      _mm_unpacklo_epi8(u, v));
+                _mm_storeu_si128((__m128i *)(duv + 2 * x + 16), _mm_unpackhi_epi8(u, v));
+            }
+            for (; x < cw; ++x) {
+                duv[2 * x]     = (BYTE)(((unsigned)su0[x] + (unsigned)su1[x] + 1U) >> 1);
+                duv[2 * x + 1] = (BYTE)(((unsigned)sv0[x] + (unsigned)sv1[x] + 1U) >> 1);
+            }
+            if (row_pad) memset(duv + c->dst_row_bytes, 0, row_pad);
+        }
+    }
+    _mm256_zeroupper();
+}
+
+static void gcl_pack_uv_422_sse2(
+    const gcl_pack_ctx_t *c, DWORD uv_start, DWORD uv_end) {
+    DWORD cw = c->cw;
+    DWORD row_pad = (c->dst_pitch > c->dst_row_bytes) ? (c->dst_pitch - c->dst_row_bytes) : 0;
+    if (c->mode == 0) {
+        int lshift = c->shift;
+        __m128i sh = _mm_cvtsi32_si128(lshift);
+        for (DWORD row = uv_start; row < uv_end; ++row) {
+            DWORD r0 = 2 * row, r1 = (r0 + 1 < c->visible_h) ? (r0 + 1) : r0;
+            const uint16_t *su0 = (const uint16_t *)(c->src_u + (size_t)r0 * (size_t)c->src_u_stride);
+            const uint16_t *su1 = (const uint16_t *)(c->src_u + (size_t)r1 * (size_t)c->src_u_stride);
+            const uint16_t *sv0 = (const uint16_t *)(c->src_v + (size_t)r0 * (size_t)c->src_v_stride);
+            const uint16_t *sv1 = (const uint16_t *)(c->src_v + (size_t)r1 * (size_t)c->src_v_stride);
+            uint16_t *duv = (uint16_t *)(c->dst + c->uv_off + (size_t)row * (size_t)c->dst_pitch);
+            DWORD x = 0;
+            for (; x + 8 <= cw; x += 8) {
+                __m128i u = _mm_sll_epi16(_mm_avg_epu16(
+                    _mm_loadu_si128((const __m128i *)(su0 + x)),
+                    _mm_loadu_si128((const __m128i *)(su1 + x))), sh);
+                __m128i v = _mm_sll_epi16(_mm_avg_epu16(
+                    _mm_loadu_si128((const __m128i *)(sv0 + x)),
+                    _mm_loadu_si128((const __m128i *)(sv1 + x))), sh);
+                _mm_storeu_si128((__m128i *)(duv + 2 * x),     _mm_unpacklo_epi16(u, v));
+                _mm_storeu_si128((__m128i *)(duv + 2 * x + 8), _mm_unpackhi_epi16(u, v));
+            }
+            for (; x < cw; ++x) {
+                duv[2 * x]     = (uint16_t)(((uint32_t)su0[x] + (uint32_t)su1[x] + 1U) >> 1) << lshift;
+                duv[2 * x + 1] = (uint16_t)(((uint32_t)sv0[x] + (uint32_t)sv1[x] + 1U) >> 1) << lshift;
+            }
+            if (row_pad) memset((BYTE *)duv + c->dst_row_bytes, 0, row_pad);
+        }
+    } else if (c->mode == 1) {
+        __m128i zero = _mm_setzero_si128();
+        for (DWORD row = uv_start; row < uv_end; ++row) {
+            DWORD r0 = 2 * row, r1 = (r0 + 1 < c->visible_h) ? (r0 + 1) : r0;
+            const BYTE *su0 = c->src_u + (size_t)r0 * (size_t)c->src_u_stride;
+            const BYTE *su1 = c->src_u + (size_t)r1 * (size_t)c->src_u_stride;
+            const BYTE *sv0 = c->src_v + (size_t)r0 * (size_t)c->src_v_stride;
+            const BYTE *sv1 = c->src_v + (size_t)r1 * (size_t)c->src_v_stride;
+            uint16_t *duv = (uint16_t *)(c->dst + c->uv_off + (size_t)row * (size_t)c->dst_pitch);
+            DWORD x = 0;
+            for (; x + 8 <= cw; x += 8) {
+                __m128i u8 = _mm_avg_epu8(_mm_loadl_epi64((const __m128i *)(su0 + x)),
+                                          _mm_loadl_epi64((const __m128i *)(su1 + x)));
+                __m128i v8 = _mm_avg_epu8(_mm_loadl_epi64((const __m128i *)(sv0 + x)),
+                                          _mm_loadl_epi64((const __m128i *)(sv1 + x)));
+                __m128i uv8 = _mm_unpacklo_epi8(u8, v8);
+                _mm_storeu_si128((__m128i *)(duv + 2 * x),     _mm_unpacklo_epi8(zero, uv8));
+                _mm_storeu_si128((__m128i *)(duv + 2 * x + 8), _mm_unpackhi_epi8(zero, uv8));
+            }
+            for (; x < cw; ++x) {
+                duv[2 * x]     = (uint16_t)(((unsigned)su0[x] + (unsigned)su1[x] + 1U) >> 1) << 8;
+                duv[2 * x + 1] = (uint16_t)(((unsigned)sv0[x] + (unsigned)sv1[x] + 1U) >> 1) << 8;
+            }
+            if (row_pad) memset((BYTE *)duv + c->dst_row_bytes, 0, row_pad);
+        }
+    } else if (c->mode == 2) {
+        int rshift = c->shift;
+        __m128i sh = _mm_cvtsi32_si128(rshift);
+        for (DWORD row = uv_start; row < uv_end; ++row) {
+            DWORD r0 = 2 * row, r1 = (r0 + 1 < c->visible_h) ? (r0 + 1) : r0;
+            const uint16_t *su0 = (const uint16_t *)(c->src_u + (size_t)r0 * (size_t)c->src_u_stride);
+            const uint16_t *su1 = (const uint16_t *)(c->src_u + (size_t)r1 * (size_t)c->src_u_stride);
+            const uint16_t *sv0 = (const uint16_t *)(c->src_v + (size_t)r0 * (size_t)c->src_v_stride);
+            const uint16_t *sv1 = (const uint16_t *)(c->src_v + (size_t)r1 * (size_t)c->src_v_stride);
+            BYTE *duv = c->dst + c->uv_off + (size_t)row * (size_t)c->dst_pitch;
+            DWORD x = 0;
+            for (; x + 8 <= cw; x += 8) {
+                __m128i u = _mm_srl_epi16(_mm_avg_epu16(
+                    _mm_loadu_si128((const __m128i *)(su0 + x)),
+                    _mm_loadu_si128((const __m128i *)(su1 + x))), sh);
+                __m128i v = _mm_srl_epi16(_mm_avg_epu16(
+                    _mm_loadu_si128((const __m128i *)(sv0 + x)),
+                    _mm_loadu_si128((const __m128i *)(sv1 + x))), sh);
+                _mm_storeu_si128((__m128i *)(duv + 2 * x),
+                    _mm_packus_epi16(_mm_unpacklo_epi16(u, v), _mm_unpackhi_epi16(u, v)));
+            }
+            for (; x < cw; ++x) {
+                duv[2 * x]     = (BYTE)((((uint32_t)su0[x] + (uint32_t)su1[x] + 1U) >> 1) >> rshift);
+                duv[2 * x + 1] = (BYTE)((((uint32_t)sv0[x] + (uint32_t)sv1[x] + 1U) >> 1) >> rshift);
+            }
+            if (row_pad) memset(duv + c->dst_row_bytes, 0, row_pad);
+        }
+    } else {
+        for (DWORD row = uv_start; row < uv_end; ++row) {
+            DWORD r0 = 2 * row, r1 = (r0 + 1 < c->visible_h) ? (r0 + 1) : r0;
+            const BYTE *su0 = c->src_u + (size_t)r0 * (size_t)c->src_u_stride;
+            const BYTE *su1 = c->src_u + (size_t)r1 * (size_t)c->src_u_stride;
+            const BYTE *sv0 = c->src_v + (size_t)r0 * (size_t)c->src_v_stride;
+            const BYTE *sv1 = c->src_v + (size_t)r1 * (size_t)c->src_v_stride;
+            BYTE *duv = c->dst + c->uv_off + (size_t)row * (size_t)c->dst_pitch;
+            DWORD x = 0;
+            for (; x + 16 <= cw; x += 16) {
+                __m128i u = _mm_avg_epu8(_mm_loadu_si128((const __m128i *)(su0 + x)),
+                                         _mm_loadu_si128((const __m128i *)(su1 + x)));
+                __m128i v = _mm_avg_epu8(_mm_loadu_si128((const __m128i *)(sv0 + x)),
+                                         _mm_loadu_si128((const __m128i *)(sv1 + x)));
+                _mm_storeu_si128((__m128i *)(duv + 2 * x),      _mm_unpacklo_epi8(u, v));
+                _mm_storeu_si128((__m128i *)(duv + 2 * x + 16), _mm_unpackhi_epi8(u, v));
+            }
+            for (; x < cw; ++x) {
+                duv[2 * x]     = (BYTE)(((unsigned)su0[x] + (unsigned)su1[x] + 1U) >> 1);
+                duv[2 * x + 1] = (BYTE)(((unsigned)sv0[x] + (unsigned)sv1[x] + 1U) >> 1);
+            }
+            if (row_pad) memset(duv + c->dst_row_bytes, 0, row_pad);
+        }
+    }
+}
+
+/* Fast SIMD 2x2 box chroma downsample: 4:4:4 -> 4:2:0 (NV12 or P016). */
+static void gcl_pack_uv_444_sse2(
+    const gcl_pack_ctx_t *c, DWORD uv_start, DWORD uv_end) {
+    DWORD cw = c->cw;
+    DWORD row_pad = (c->dst_pitch > c->dst_row_bytes) ? (c->dst_pitch - c->dst_row_bytes) : 0;
+    if (c->mode == 0 || c->mode == 2) {
+        /* 10/12-bit 4:4:4 -> P016 (mode 0) or NV12 (mode 2) */
+        int shift = c->shift;
+        __m128i ones16 = _mm_set1_epi16(1);
+        __m128i two32  = _mm_set1_epi32(2);
+        __m128i sh     = _mm_cvtsi32_si128(shift);
+        for (DWORD row = uv_start; row < uv_end; ++row) {
+            DWORD r0 = 2 * row, r1 = (r0 + 1 < c->visible_h) ? (r0 + 1) : r0;
+            const uint16_t *su0 = (const uint16_t *)(c->src_u + (size_t)r0 * (size_t)c->src_u_stride);
+            const uint16_t *su1 = (const uint16_t *)(c->src_u + (size_t)r1 * (size_t)c->src_u_stride);
+            const uint16_t *sv0 = (const uint16_t *)(c->src_v + (size_t)r0 * (size_t)c->src_v_stride);
+            const uint16_t *sv1 = (const uint16_t *)(c->src_v + (size_t)r1 * (size_t)c->src_v_stride);
+            if (c->mode == 0) {
+                uint16_t *duv = (uint16_t *)(c->dst + c->uv_off + (size_t)row * (size_t)c->dst_pitch);
+                DWORD x = 0;
+                for (; x + 4 <= cw; x += 4) {
+                    __m128i u32 = _mm_srli_epi32(_mm_add_epi32(_mm_add_epi32(
+                        _mm_madd_epi16(_mm_loadu_si128((const __m128i *)(su0 + 2 * x)), ones16),
+                        _mm_madd_epi16(_mm_loadu_si128((const __m128i *)(su1 + 2 * x)), ones16)), two32), 2);
+                    __m128i v32 = _mm_srli_epi32(_mm_add_epi32(_mm_add_epi32(
+                        _mm_madd_epi16(_mm_loadu_si128((const __m128i *)(sv0 + 2 * x)), ones16),
+                        _mm_madd_epi16(_mm_loadu_si128((const __m128i *)(sv1 + 2 * x)), ones16)), two32), 2);
+                    __m128i uv16 = _mm_sll_epi16(_mm_packs_epi32(_mm_unpacklo_epi32(u32, v32),
+                                                                 _mm_unpackhi_epi32(u32, v32)), sh);
+                    _mm_storeu_si128((__m128i *)(duv + 2 * x), uv16);
+                }
+                for (; x < cw; ++x) {
+                    uint32_t u = ((uint32_t)su0[2 * x] + su0[2 * x + 1] + su1[2 * x] + su1[2 * x + 1] + 2U) >> 2;
+                    uint32_t v = ((uint32_t)sv0[2 * x] + sv0[2 * x + 1] + sv1[2 * x] + sv1[2 * x + 1] + 2U) >> 2;
+                    duv[2 * x]     = (uint16_t)(u << shift);
+                    duv[2 * x + 1] = (uint16_t)(v << shift);
+                }
+                if (row_pad) memset((BYTE *)duv + c->dst_row_bytes, 0, row_pad);
+            } else {
+                BYTE *duv = c->dst + c->uv_off + (size_t)row * (size_t)c->dst_pitch;
+                DWORD x = 0;
+                for (; x + 4 <= cw; x += 4) {
+                    __m128i u32 = _mm_srli_epi32(_mm_add_epi32(_mm_add_epi32(
+                        _mm_madd_epi16(_mm_loadu_si128((const __m128i *)(su0 + 2 * x)), ones16),
+                        _mm_madd_epi16(_mm_loadu_si128((const __m128i *)(su1 + 2 * x)), ones16)), two32), 2);
+                    __m128i v32 = _mm_srli_epi32(_mm_add_epi32(_mm_add_epi32(
+                        _mm_madd_epi16(_mm_loadu_si128((const __m128i *)(sv0 + 2 * x)), ones16),
+                        _mm_madd_epi16(_mm_loadu_si128((const __m128i *)(sv1 + 2 * x)), ones16)), two32), 2);
+                    __m128i uv16 = _mm_srl_epi16(_mm_packs_epi32(_mm_unpacklo_epi32(u32, v32),
+                                                                 _mm_unpackhi_epi32(u32, v32)), sh);
+                    __m128i uv8 = _mm_packus_epi16(uv16, uv16);
+                    _mm_storel_epi64((__m128i *)(duv + 2 * x), uv8);
+                }
+                for (; x < cw; ++x) {
+                    uint32_t u = ((uint32_t)su0[2 * x] + su0[2 * x + 1] + su1[2 * x] + su1[2 * x + 1] + 2U) >> 2;
+                    uint32_t v = ((uint32_t)sv0[2 * x] + sv0[2 * x + 1] + sv1[2 * x] + sv1[2 * x + 1] + 2U) >> 2;
+                    duv[2 * x]     = (BYTE)(u >> shift);
+                    duv[2 * x + 1] = (BYTE)(v >> shift);
+                }
+                if (row_pad) memset(duv + c->dst_row_bytes, 0, row_pad);
+            }
+        }
+    } else {
+        /* 8-bit 4:4:4 -> P016 (mode 1) or NV12 (mode 3) */
+        __m128i maskFF = _mm_set1_epi16(0x00FF);
+        __m128i two16  = _mm_set1_epi16(2);
+        for (DWORD row = uv_start; row < uv_end; ++row) {
+            DWORD r0 = 2 * row, r1 = (r0 + 1 < c->visible_h) ? (r0 + 1) : r0;
+            const BYTE *su0 = c->src_u + (size_t)r0 * (size_t)c->src_u_stride;
+            const BYTE *su1 = c->src_u + (size_t)r1 * (size_t)c->src_u_stride;
+            const BYTE *sv0 = c->src_v + (size_t)r0 * (size_t)c->src_v_stride;
+            const BYTE *sv1 = c->src_v + (size_t)r1 * (size_t)c->src_v_stride;
+            if (c->mode == 1) {
+                uint16_t *duv = (uint16_t *)(c->dst + c->uv_off + (size_t)row * (size_t)c->dst_pitch);
+                DWORD x = 0;
+                for (; x + 8 <= cw; x += 8) {
+                    __m128i a0 = _mm_loadu_si128((const __m128i *)(su0 + 2 * x));
+                    __m128i a1 = _mm_loadu_si128((const __m128i *)(su1 + 2 * x));
+                    __m128i b0 = _mm_loadu_si128((const __m128i *)(sv0 + 2 * x));
+                    __m128i b1 = _mm_loadu_si128((const __m128i *)(sv1 + 2 * x));
+                    __m128i u = _mm_slli_epi16(_mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(
+                        _mm_add_epi16(_mm_and_si128(a0, maskFF), _mm_srli_epi16(a0, 8)),
+                        _mm_add_epi16(_mm_and_si128(a1, maskFF), _mm_srli_epi16(a1, 8))), two16), 2), 8);
+                    __m128i v = _mm_slli_epi16(_mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(
+                        _mm_add_epi16(_mm_and_si128(b0, maskFF), _mm_srli_epi16(b0, 8)),
+                        _mm_add_epi16(_mm_and_si128(b1, maskFF), _mm_srli_epi16(b1, 8))), two16), 2), 8);
+                    _mm_storeu_si128((__m128i *)(duv + 2 * x),     _mm_unpacklo_epi16(u, v));
+                    _mm_storeu_si128((__m128i *)(duv + 2 * x + 8), _mm_unpackhi_epi16(u, v));
+                }
+                for (; x < cw; ++x) {
+                    unsigned u = ((unsigned)su0[2 * x] + su0[2 * x + 1] + su1[2 * x] + su1[2 * x + 1] + 2U) >> 2;
+                    unsigned v = ((unsigned)sv0[2 * x] + sv0[2 * x + 1] + sv1[2 * x] + sv1[2 * x + 1] + 2U) >> 2;
+                    duv[2 * x]     = (uint16_t)(u << 8);
+                    duv[2 * x + 1] = (uint16_t)(v << 8);
+                }
+                if (row_pad) memset((BYTE *)duv + c->dst_row_bytes, 0, row_pad);
+            } else {
+                BYTE *duv = c->dst + c->uv_off + (size_t)row * (size_t)c->dst_pitch;
+                DWORD x = 0;
+                for (; x + 8 <= cw; x += 8) {
+                    __m128i a0 = _mm_loadu_si128((const __m128i *)(su0 + 2 * x));
+                    __m128i a1 = _mm_loadu_si128((const __m128i *)(su1 + 2 * x));
+                    __m128i b0 = _mm_loadu_si128((const __m128i *)(sv0 + 2 * x));
+                    __m128i b1 = _mm_loadu_si128((const __m128i *)(sv1 + 2 * x));
+                    __m128i u = _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(
+                        _mm_add_epi16(_mm_and_si128(a0, maskFF), _mm_srli_epi16(a0, 8)),
+                        _mm_add_epi16(_mm_and_si128(a1, maskFF), _mm_srli_epi16(a1, 8))), two16), 2);
+                    __m128i v = _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(
+                        _mm_add_epi16(_mm_and_si128(b0, maskFF), _mm_srli_epi16(b0, 8)),
+                        _mm_add_epi16(_mm_and_si128(b1, maskFF), _mm_srli_epi16(b1, 8))), two16), 2);
+                    _mm_storeu_si128((__m128i *)(duv + 2 * x),
+                        _mm_packus_epi16(_mm_unpacklo_epi16(u, v), _mm_unpackhi_epi16(u, v)));
+                }
+                for (; x < cw; ++x) {
+                    unsigned u = ((unsigned)su0[2 * x] + su0[2 * x + 1] + su1[2 * x] + su1[2 * x + 1] + 2U) >> 2;
+                    unsigned v = ((unsigned)sv0[2 * x] + sv0[2 * x + 1] + sv1[2 * x] + sv1[2 * x + 1] + 2U) >> 2;
+                    duv[2 * x]     = (BYTE)u;
+                    duv[2 * x + 1] = (BYTE)v;
+                }
+                if (row_pad) memset(duv + c->dst_row_bytes, 0, row_pad);
+            }
+        }
+    }
+}
+
 static void gcl_pack_run_band(const gcl_pack_ctx_t *c, int band) {
     int nb = c->num_bands;
     DWORD y0  = (DWORD)((uint64_t)band * c->visible_h / (uint64_t)nb);
     DWORD y1  = (DWORD)((uint64_t)(band + 1) * c->visible_h / (uint64_t)nb);
     DWORD uv0 = (DWORD)((uint64_t)band * c->ch / (uint64_t)nb);
     DWORD uv1 = (DWORD)((uint64_t)(band + 1) * c->ch / (uint64_t)nb);
+    DWORD uv0_direct = (c->chroma_fmt <= 1) ? uv0 : 0;
+    DWORD uv1_direct = (c->chroma_fmt <= 1) ? uv1 : 0;
     switch (c->mode) {
     case 0: /* Case A: 10/12-bit -> P016 */
-        if (c->use_avx2) gcl_pack_case_a_avx2(c, y0, y1, uv0, uv1);
-        else             gcl_pack_case_a_sse2(c, y0, y1, uv0, uv1);
+        if (c->use_avx2) gcl_pack_case_a_avx2(c, y0, y1, uv0_direct, uv1_direct);
+        else             gcl_pack_case_a_sse2(c, y0, y1, uv0_direct, uv1_direct);
         break;
     case 1: /* Case B: 8-bit -> P016 */
-        if (c->use_avx2) gcl_pack_case_b_avx2(c, y0, y1, uv0, uv1);
-        else             gcl_pack_case_b_sse2(c, y0, y1, uv0, uv1);
+        if (c->use_avx2) gcl_pack_case_b_avx2(c, y0, y1, uv0_direct, uv1_direct);
+        else             gcl_pack_case_b_sse2(c, y0, y1, uv0_direct, uv1_direct);
         break;
     case 2: /* Case C: 10/12-bit -> NV12 */
-        gcl_pack_case_c_sse2(c, y0, y1, uv0, uv1);
+        gcl_pack_case_c_sse2(c, y0, y1, uv0_direct, uv1_direct);
         break;
     default: /* Case D: 8-bit -> NV12 */
-        if (c->use_avx2) gcl_pack_case_d_avx2(c, y0, y1, uv0, uv1);
-        else             gcl_pack_case_d_sse2(c, y0, y1, uv0, uv1);
+        if (c->use_avx2) gcl_pack_case_d_avx2(c, y0, y1, uv0_direct, uv1_direct);
+        else             gcl_pack_case_d_sse2(c, y0, y1, uv0_direct, uv1_direct);
         break;
+    }
+    if (c->chroma_fmt == 2) {
+        if (c->use_avx2) gcl_pack_uv_422_avx2(c, uv0, uv1);
+        else             gcl_pack_uv_422_sse2(c, uv0, uv1);
+    } else if (c->chroma_fmt == 3) {
+        gcl_pack_uv_444_sse2(c, uv0, uv1);
     }
 }
 
@@ -433,6 +807,7 @@ static CUresult gcl_sw_upload(gcl_dec_t *d, gcl_sw_frame_t *src) {
         pc->mode = mode;
         pc->shift = shift;
         pc->use_avx2 = use_avx2;
+        pc->chroma_fmt = (src->chroma_format >= 1 && src->chroma_format <= 3) ? src->chroma_format : 1;
         pc->num_bands = workers;
         pc->next_band = 0;
 

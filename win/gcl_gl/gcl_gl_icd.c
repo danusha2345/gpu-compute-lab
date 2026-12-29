@@ -59,8 +59,25 @@ extern int32_t  gcl_gl_share_lists(uint64_t h1, uint64_t h2);
 extern int32_t  gcl_gl_lookup_proc_id(const char *name_cstr);
 extern int32_t  gcl_gl_choose_pixel_format_arb(const int32_t *piAttribIList, uint32_t nMaxFormats, int32_t *piFormats, uint32_t *nNumFormats);
 extern int32_t  gcl_gl_get_pixel_format_attrib_iv(int32_t iPixelFormat, uint32_t nAttributes, const int32_t *piAttributes, int32_t *piValues);
+extern int32_t  gcl_gl_wgl_choose_pixel_format_arb(const int32_t *piAttribIList, uint32_t nMaxFormats, int32_t *piFormats, uint32_t *nNumFormats);
+extern int32_t  gcl_gl_wgl_get_pixel_format_attrib_iv(int32_t iPixelFormat, uint32_t nAttributes, const int32_t *piAttributes, int32_t *piValues);
+extern int32_t  gcl_gl_wgl_get_pixel_format_attrib_fv(int32_t iPixelFormat, uint32_t nAttributes, const int32_t *piAttributes, float *pfValues);
 extern const char *gcl_gl_get_wgl_extensions_string(void);
 extern int32_t  gcl_gl_swap_interval_ext(int32_t interval);
+
+struct GclGlTexMeta;
+struct GclGlRboMeta;
+extern int32_t  gcl_gl_tex_target_to_slot(GLenum target, int32_t allow_cube_faces);
+extern int32_t  gcl_gl_proxy_tex_target_to_slot(GLenum target);
+extern int32_t  gcl_gl_tex_binding_pname_to_slot(GLenum pname);
+extern GLenum   gcl_gl_normalize_internal_format(GLenum internal_format);
+extern GLenum   gcl_gl_rust_compat_internal_format(GLenum norm_ifmt);
+extern GLenum   gcl_gl_rust_compat_pixel_format(GLenum format);
+extern GLenum   gcl_gl_rust_compat_pixel_type(GLenum pixel_type);
+extern uint32_t gcl_gl_internal_format_bpp(GLenum norm_ifmt);
+extern GLint    gcl_gl_eval_tex_level_param(const struct GclGlTexMeta *meta, GLint level, GLenum pname);
+extern GLint    gcl_gl_eval_tex_obj_param(const struct GclGlTexMeta *meta, GLenum pname);
+extern GLint    gcl_gl_eval_rbo_param(const struct GclGlRboMeta *meta, GLenum pname);
 
 extern const uint8_t *gcl_gl_get_string(GLenum name);
 extern const uint8_t *gcl_gl_get_stringi(GLenum name, GLuint index);
@@ -335,276 +352,38 @@ static __declspec(thread) uint64_t g_tls_dhglrc = 0;
 static SRWLOCK           g_gl_buf_lock = SRWLOCK_INIT;
 static INIT_ONCE         g_gl_cuda_probe_once = INIT_ONCE_STATIC_INIT;
 
-/* ---- Wave 36B: Texture & Renderbuffer Binding + Level Parameter State ---- */
+/* ---- Wave 36B / Wave 41: Texture & Renderbuffer Binding + Level Parameter State (Rust FFI) ---- */
 
 static int gl_tex_target_to_slot(GLenum target, int allow_cube_faces) {
-    switch (target) {
-        case 0x0DE0u: return 0;  /* GL_TEXTURE_1D */
-        case 0x0DE1u: return 1;  /* GL_TEXTURE_2D */
-        case 0x806Fu: return 2;  /* GL_TEXTURE_3D */
-        case 0x84F5u: return 3;  /* GL_TEXTURE_RECTANGLE */
-        case 0x8513u: return 4;  /* GL_TEXTURE_CUBE_MAP */
-        case 0x8C18u: return 5;  /* GL_TEXTURE_1D_ARRAY */
-        case 0x8C1Au: return 6;  /* GL_TEXTURE_2D_ARRAY */
-        case 0x8C2Au: return 7;  /* GL_TEXTURE_BUFFER */
-        case 0x9009u: return 8;  /* GL_TEXTURE_CUBE_MAP_ARRAY */
-        case 0x9100u: return 9;  /* GL_TEXTURE_2D_MULTISAMPLE */
-        case 0x9102u: return 10; /* GL_TEXTURE_2D_MULTISAMPLE_ARRAY */
-        default:
-            if (allow_cube_faces && target >= 0x8515u && target <= 0x851Au) {
-                return 4; /* GL_TEXTURE_CUBE_MAP_POSITIVE_X .. NEGATIVE_Z */
-            }
-            return -1;
-    }
+    return (int)gcl_gl_tex_target_to_slot(target, allow_cube_faces ? 1 : 0);
 }
 
 static int gl_proxy_tex_target_to_slot(GLenum target) {
-    switch (target) {
-        case 0x8063u: return 0;  /* GL_PROXY_TEXTURE_1D */
-        case 0x8064u: return 1;  /* GL_PROXY_TEXTURE_2D */
-        case 0x8070u: return 2;  /* GL_PROXY_TEXTURE_3D */
-        case 0x84F7u: return 3;  /* GL_PROXY_TEXTURE_RECTANGLE */
-        case 0x851Bu: return 4;  /* GL_PROXY_TEXTURE_CUBE_MAP */
-        case 0x8C19u: return 5;  /* GL_PROXY_TEXTURE_1D_ARRAY */
-        case 0x8C1Bu: return 6;  /* GL_PROXY_TEXTURE_2D_ARRAY */
-        case 0x900Bu: return 8;  /* GL_PROXY_TEXTURE_CUBE_MAP_ARRAY */
-        case 0x9101u: return 9;  /* GL_PROXY_TEXTURE_2D_MULTISAMPLE */
-        case 0x9103u: return 10; /* GL_PROXY_TEXTURE_2D_MULTISAMPLE_ARRAY */
-        default:      return -1;
-    }
+    return (int)gcl_gl_proxy_tex_target_to_slot(target);
 }
 
 static int gl_tex_binding_pname_to_slot(GLenum pname) {
-    switch (pname) {
-        case 0x8068u: return 0;  /* GL_TEXTURE_BINDING_1D */
-        case 0x8069u: return 1;  /* GL_TEXTURE_BINDING_2D */
-        case 0x806Au: return 2;  /* GL_TEXTURE_BINDING_3D */
-        case 0x84F6u: return 3;  /* GL_TEXTURE_BINDING_RECTANGLE */
-        case 0x8514u: return 4;  /* GL_TEXTURE_BINDING_CUBE_MAP */
-        case 0x8C1Cu: return 5;  /* GL_TEXTURE_BINDING_1D_ARRAY */
-        case 0x8C1Du: return 6;  /* GL_TEXTURE_BINDING_2D_ARRAY */
-        case 0x8C2Cu: return 7;  /* GL_TEXTURE_BINDING_BUFFER */
-        case 0x900Au: return 8;  /* GL_TEXTURE_BINDING_CUBE_MAP_ARRAY */
-        case 0x9104u: return 9;  /* GL_TEXTURE_BINDING_2D_MULTISAMPLE */
-        case 0x9105u: return 10; /* GL_TEXTURE_BINDING_2D_MULTISAMPLE_ARRAY */
-        default:      return -1;
-    }
+    return (int)gcl_gl_tex_binding_pname_to_slot(pname);
 }
 
 static GLenum gl_normalize_internal_format(GLenum internalformat) {
-    switch (internalformat) {
-        case 1u:
-        case 0x1903u: /* GL_RED */
-        case 0x1909u: /* GL_LUMINANCE */
-            return 0x8229u; /* GL_R8 */
-        case 2u:
-        case 0x8227u: /* GL_RG */
-        case 0x190Au: /* GL_LUMINANCE_ALPHA */
-            return 0x822Bu; /* GL_RG8 */
-        case 3u:
-        case 0x1907u: /* GL_RGB */
-        case 0x80E0u: /* GL_BGR */
-            return 0x8051u; /* GL_RGB8 */
-        case 4u:
-        case 0x1908u: /* GL_RGBA */
-        case 0x80E1u: /* GL_BGRA */
-            return 0x8058u; /* GL_RGBA8 */
-        case 0x1902u: /* GL_DEPTH_COMPONENT */
-            return 0x81A6u; /* GL_DEPTH_COMPONENT24 */
-        case 0x84F9u: /* GL_DEPTH_STENCIL */
-            return 0x88F0u; /* GL_DEPTH24_STENCIL8 */
-        default:
-            return internalformat;
-    }
+    return gcl_gl_normalize_internal_format(internalformat);
 }
 
 static GLenum gl_rust_compat_internal_format(GLenum norm_ifmt) {
-    switch (norm_ifmt) {
-        case 0x8229u: /* GL_R8 */
-        case 0x822Bu: /* GL_RG8 */
-        case 0x8051u: /* GL_RGB8 */
-        case 0x8058u: /* GL_RGBA8 */
-        case 0x8C43u: /* GL_SRGB8_ALPHA8 */
-        case 0x822Eu: /* GL_R32F */
-        case 0x8230u: /* GL_RG32F */
-        case 0x8815u: /* GL_RGB32F */
-        case 0x881Au: /* GL_RGBA16F */
-        case 0x8814u: /* GL_RGBA32F */
-        case 0x88F0u: /* GL_DEPTH24_STENCIL8 */
-        case 0x8CACu: /* GL_DEPTH_COMPONENT32F */
-            return norm_ifmt;
-        default:
-            return (norm_ifmt != 0) ? 0x8058u : 0u;
-    }
+    return gcl_gl_rust_compat_internal_format(norm_ifmt);
 }
 
 static GLenum gl_rust_compat_pixel_format(GLenum format) {
-    switch (format) {
-        case 0x1903u: /* GL_RED */
-        case 0x8227u: /* GL_RG */
-        case 0x1907u: /* GL_RGB */
-        case 0x1908u: /* GL_RGBA */
-        case 0x80E1u: /* GL_BGRA */
-        case 0x1902u: /* GL_DEPTH_COMPONENT */
-        case 0x84F9u: /* GL_DEPTH_STENCIL */
-            return format;
-        case 0x1909u: /* GL_LUMINANCE */
-        case 0x8D94u: /* GL_RED_INTEGER */
-            return 0x1903u;
-        case 0x190Au: /* GL_LUMINANCE_ALPHA */
-        case 0x8228u: /* GL_RG_INTEGER */
-            return 0x8227u;
-        case 0x80E0u: /* GL_BGR */
-        case 0x8D98u: /* GL_RGB_INTEGER */
-        case 0x8D9Au: /* GL_BGR_INTEGER */
-            return 0x1907u;
-        case 0x8D99u: /* GL_RGBA_INTEGER */
-        case 0x8D9Bu: /* GL_BGRA_INTEGER */
-            return 0x1908u;
-        default:
-            return format;
-    }
+    return gcl_gl_rust_compat_pixel_format(format);
 }
 
 static GLenum gl_rust_compat_pixel_type(GLenum type) {
-    switch (type) {
-        case 0x1401u: /* GL_UNSIGNED_BYTE */
-        case 0x1403u: /* GL_UNSIGNED_SHORT */
-        case 0x1405u: /* GL_UNSIGNED_INT */
-        case 0x1406u: /* GL_FLOAT */
-        case 0x140Bu: /* GL_HALF_FLOAT */
-        case 0x84FAu: /* GL_UNSIGNED_INT_24_8 */
-            return type;
-        case 0x1400u: /* GL_BYTE */
-        case 0x8035u: /* GL_UNSIGNED_INT_8_8_8_8 */
-        case 0x8367u: /* GL_UNSIGNED_INT_8_8_8_8_REV */
-        case 0x8036u: /* GL_UNSIGNED_INT_10_10_10_2 */
-        case 0x8368u: /* GL_UNSIGNED_INT_2_10_10_10_REV */
-            return 0x1401u;
-        case 0x1402u: /* GL_SHORT */
-            return 0x1403u;
-        case 0x1404u: /* GL_INT */
-            return 0x1405u;
-        default:
-            return type;
-    }
+    return gcl_gl_rust_compat_pixel_type(type);
 }
 
 static uint32_t gl_internal_format_bpp(GLenum norm_ifmt) {
-    switch (norm_ifmt) {
-        case 0x8229u: case 0x8F94u: case 0x8231u: case 0x8232u: /* R8* */
-        case 0x8D48u: /* STENCIL_INDEX8 */
-            return 1;
-        case 0x822Bu: case 0x8F95u: case 0x8237u: case 0x8238u: /* RG8* */
-        case 0x822Au: case 0x8F98u: case 0x822Du: case 0x8233u: case 0x8234u: /* R16* */
-        case 0x8D62u: case 0x8056u: case 0x8057u: case 0x81A5u: /* RGB565/RGBA4/RGB5_A1/DEPTH16 */
-            return 2;
-        case 0x8051u: case 0x8F96u: case 0x8C41u: case 0x8D8Fu: case 0x8D7Du: /* RGB8* */
-            return 3;
-        case 0x8054u: case 0x8F9Au: case 0x881Bu: case 0x8D89u: case 0x8D77u: /* RGB16* */
-            return 6;
-        case 0x805Bu: case 0x8F9Bu: case 0x881Au: case 0x8D88u: case 0x8D76u: /* RGBA16* */
-        case 0x822Eu: /* wait: R32F is 4, RG32F is 8 */
-            return (norm_ifmt == 0x822Eu) ? 4u : 8u;
-        case 0x8230u: case 0x823Bu: case 0x823Cu: /* RG32* */
-        case 0x8CADu: /* DEPTH32F_STENCIL8 */
-            return 8;
-        case 0x8815u: case 0x8D83u: case 0x8D71u: /* RGB32* */
-            return 12;
-        case 0x8814u: case 0x8D82u: case 0x8D70u: /* RGBA32* */
-            return 16;
-        default:
-            return 4;
-    }
-}
-
-static void gl_format_component_bits(
-    GLenum norm_ifmt,
-    GLint *out_r, GLint *out_g, GLint *out_b, GLint *out_a,
-    GLint *out_d, GLint *out_s, GLenum *out_comp_type
-) {
-    GLint r = 0, g = 0, b = 0, a = 0, d = 0, s = 0;
-    /* GL_UNSIGNED_NORMALIZED = 0x8C17, GL_SNORM = 0x8F90, GL_FLOAT = 0x1406, GL_INT = 0x1404, GL_UNSIGNED_INT = 0x1405 */
-    GLenum ctype = 0x8C17u;
-    if (norm_ifmt == 0) {
-        ctype = 0;
-    } else {
-        switch (norm_ifmt) {
-            case 0x8229u: r = 8; break;                                      /* GL_R8 */
-            case 0x8F94u: r = 8; ctype = 0x8F90u; break;                     /* GL_R8_SNORM */
-            case 0x8231u: r = 8; ctype = 0x1404u; break;                     /* GL_R8I */
-            case 0x8232u: r = 8; ctype = 0x1405u; break;                     /* GL_R8UI */
-            case 0x822Au: r = 16; break;                                     /* GL_R16 */
-            case 0x8F98u: r = 16; ctype = 0x8F90u; break;                    /* GL_R16_SNORM */
-            case 0x822Du: r = 16; ctype = 0x1406u; break;                    /* GL_R16F */
-            case 0x8233u: r = 16; ctype = 0x1404u; break;                    /* GL_R16I */
-            case 0x8234u: r = 16; ctype = 0x1405u; break;                    /* GL_R16UI */
-            case 0x822Eu: r = 32; ctype = 0x1406u; break;                    /* GL_R32F */
-            case 0x8235u: r = 32; ctype = 0x1404u; break;                    /* GL_R32I */
-            case 0x8236u: r = 32; ctype = 0x1405u; break;                    /* GL_R32UI */
-
-            case 0x822Bu: r = 8; g = 8; break;                               /* GL_RG8 */
-            case 0x8F95u: r = 8; g = 8; ctype = 0x8F90u; break;              /* GL_RG8_SNORM */
-            case 0x8237u: r = 8; g = 8; ctype = 0x1404u; break;              /* GL_RG8I */
-            case 0x8238u: r = 8; g = 8; ctype = 0x1405u; break;              /* GL_RG8UI */
-            case 0x822Cu: r = 16; g = 16; break;                             /* GL_RG16 */
-            case 0x8F99u: r = 16; g = 16; ctype = 0x8F90u; break;            /* GL_RG16_SNORM */
-            case 0x822Fu: r = 16; g = 16; ctype = 0x1406u; break;            /* GL_RG16F */
-            case 0x8239u: r = 16; g = 16; ctype = 0x1404u; break;            /* GL_RG16I */
-            case 0x823Au: r = 16; g = 16; ctype = 0x1405u; break;            /* GL_RG16UI */
-            case 0x8230u: r = 32; g = 32; ctype = 0x1406u; break;            /* GL_RG32F */
-            case 0x823Bu: r = 32; g = 32; ctype = 0x1404u; break;            /* GL_RG32I */
-            case 0x823Cu: r = 32; g = 32; ctype = 0x1405u; break;            /* GL_RG32UI */
-
-            case 0x8D62u: r = 5; g = 6; b = 5; break;                        /* GL_RGB565 */
-            case 0x8051u: case 0x8C41u: r = 8; g = 8; b = 8; break;          /* GL_RGB8 / GL_SRGB8 */
-            case 0x8F96u: r = 8; g = 8; b = 8; ctype = 0x8F90u; break;       /* GL_RGB8_SNORM */
-            case 0x8D8Fu: r = 8; g = 8; b = 8; ctype = 0x1404u; break;       /* GL_RGB8I */
-            case 0x8D7Du: r = 8; g = 8; b = 8; ctype = 0x1405u; break;       /* GL_RGB8UI */
-            case 0x8C3Au: r = 11; g = 11; b = 10; ctype = 0x1406u; break;    /* GL_R11F_G11F_B10F */
-            case 0x8054u: r = 16; g = 16; b = 16; break;                     /* GL_RGB16 */
-            case 0x8F9Au: r = 16; g = 16; b = 16; ctype = 0x8F90u; break;    /* GL_RGB16_SNORM */
-            case 0x881Bu: r = 16; g = 16; b = 16; ctype = 0x1406u; break;    /* GL_RGB16F */
-            case 0x8D89u: r = 16; g = 16; b = 16; ctype = 0x1404u; break;    /* GL_RGB16I */
-            case 0x8D77u: r = 16; g = 16; b = 16; ctype = 0x1405u; break;    /* GL_RGB16UI */
-            case 0x8815u: r = 32; g = 32; b = 32; ctype = 0x1406u; break;    /* GL_RGB32F */
-            case 0x8D83u: r = 32; g = 32; b = 32; ctype = 0x1404u; break;    /* GL_RGB32I */
-            case 0x8D71u: r = 32; g = 32; b = 32; ctype = 0x1405u; break;    /* GL_RGB32UI */
-
-            case 0x8056u: r = 4; g = 4; b = 4; a = 4; break;                 /* GL_RGBA4 */
-            case 0x8057u: r = 5; g = 5; b = 5; a = 1; break;                 /* GL_RGB5_A1 */
-            case 0x8058u: case 0x8C43u: r = 8; g = 8; b = 8; a = 8; break;   /* GL_RGBA8 / GL_SRGB8_ALPHA8 */
-            case 0x8F97u: r = 8; g = 8; b = 8; a = 8; ctype = 0x8F90u; break;/* GL_RGBA8_SNORM */
-            case 0x8D8Eu: r = 8; g = 8; b = 8; a = 8; ctype = 0x1404u; break;/* GL_RGBA8I */
-            case 0x8D7Cu: r = 8; g = 8; b = 8; a = 8; ctype = 0x1405u; break;/* GL_RGBA8UI */
-            case 0x8059u: r = 10; g = 10; b = 10; a = 2; break;              /* GL_RGB10_A2 */
-            case 0x906Fu: r = 10; g = 10; b = 10; a = 2; ctype = 0x1405u; break; /* GL_RGB10_A2UI */
-            case 0x805Bu: r = 16; g = 16; b = 16; a = 16; break;             /* GL_RGBA16 */
-            case 0x8F9Bu: r = 16; g = 16; b = 16; a = 16; ctype = 0x8F90u; break; /* GL_RGBA16_SNORM */
-            case 0x881Au: r = 16; g = 16; b = 16; a = 16; ctype = 0x1406u; break; /* GL_RGBA16F */
-            case 0x8D88u: r = 16; g = 16; b = 16; a = 16; ctype = 0x1404u; break; /* GL_RGBA16I */
-            case 0x8D76u: r = 16; g = 16; b = 16; a = 16; ctype = 0x1405u; break; /* GL_RGBA16UI */
-            case 0x8814u: r = 32; g = 32; b = 32; a = 32; ctype = 0x1406u; break; /* GL_RGBA32F */
-            case 0x8D82u: r = 32; g = 32; b = 32; a = 32; ctype = 0x1404u; break; /* GL_RGBA32I */
-            case 0x8D70u: r = 32; g = 32; b = 32; a = 32; ctype = 0x1405u; break; /* GL_RGBA32UI */
-
-            case 0x81A5u: d = 16; break;                                     /* GL_DEPTH_COMPONENT16 */
-            case 0x81A6u: d = 24; break;                                     /* GL_DEPTH_COMPONENT24 */
-            case 0x81A7u: d = 32; break;                                     /* GL_DEPTH_COMPONENT32 */
-            case 0x8CACu: d = 32; ctype = 0x1406u; break;                    /* GL_DEPTH_COMPONENT32F */
-            case 0x88F0u: d = 24; s = 8; break;                              /* GL_DEPTH24_STENCIL8 */
-            case 0x8CADu: d = 32; s = 8; ctype = 0x1406u; break;             /* GL_DEPTH32F_STENCIL8 */
-            case 0x8D48u: s = 8; ctype = 0x1405u; break;                     /* GL_STENCIL_INDEX8 */
-            default:      r = 8; g = 8; b = 8; a = 8; break;
-        }
-    }
-    if (out_r) *out_r = r;
-    if (out_g) *out_g = g;
-    if (out_b) *out_b = b;
-    if (out_a) *out_a = a;
-    if (out_d) *out_d = d;
-    if (out_s) *out_s = s;
-    if (out_comp_type) *out_comp_type = ctype;
+    return gcl_gl_internal_format_bpp(norm_ifmt);
 }
 
 static GclGlCtxBindings *gl_ctx_bindings_get_or_create_locked(uint64_t dhglrc) {
@@ -750,101 +529,11 @@ static void gl_record_tex_meta_locked(
 }
 
 static GLint gl_eval_tex_level_param_locked(const GclGlTexMeta *m, GLint level, GLenum pname) {
-    if (m == NULL || !m->active || level < 0) {
-        return 0;
-    }
-    if (m->immutable && m->levels > 0 && level >= m->levels) {
-        return 0;
-    }
-    int shift = (level < 30) ? (int)level : 30;
-    GLint r = 0, g = 0, b = 0, a = 0, d = 0, s = 0;
-    GLenum ctype = 0;
-    gl_format_component_bits(m->internal_format, &r, &g, &b, &a, &d, &s, &ctype);
-
-    switch (pname) {
-        case 0x1000u: /* GL_TEXTURE_WIDTH */
-            if (m->width <= 0) return 0;
-            if (level == 0) return (GLint)m->width;
-            return (m->width >> shift) > 0 ? (GLint)(m->width >> shift) : 1;
-        case 0x1001u: /* GL_TEXTURE_HEIGHT */
-            if (m->height <= 0) return 0;
-            if (level == 0 || m->target == 0x0DE0u /* 1D */ || m->target == 0x8C18u /* 1D_ARRAY */) {
-                return (GLint)m->height;
-            }
-            return (m->height >> shift) > 0 ? (GLint)(m->height >> shift) : 1;
-        case 0x8071u: /* GL_TEXTURE_DEPTH */
-            if (m->depth <= 0) return (m->width > 0) ? 1 : 0;
-            if (level == 0 || m->target != 0x806Fu /* only GL_TEXTURE_3D shrinks depth per mip */) {
-                return (GLint)m->depth;
-            }
-            return (m->depth >> shift) > 0 ? (GLint)(m->depth >> shift) : 1;
-        case 0x1003u: /* GL_TEXTURE_INTERNAL_FORMAT */
-            return (GLint)m->internal_format;
-        case 0x805Cu: /* GL_TEXTURE_RED_SIZE */
-            return (m->width > 0) ? r : 0;
-        case 0x805Du: /* GL_TEXTURE_GREEN_SIZE */
-            return (m->width > 0) ? g : 0;
-        case 0x805Eu: /* GL_TEXTURE_BLUE_SIZE */
-            return (m->width > 0) ? b : 0;
-        case 0x805Fu: /* GL_TEXTURE_ALPHA_SIZE */
-            return (m->width > 0) ? a : 0;
-        case 0x884Au: /* GL_TEXTURE_DEPTH_SIZE */
-            return (m->width > 0) ? d : 0;
-        case 0x88F1u: /* GL_TEXTURE_STENCIL_SIZE */
-            return (m->width > 0) ? s : 0;
-        case 0x8C10u: /* GL_TEXTURE_RED_TYPE */
-            return (m->width > 0 && r > 0) ? (GLint)ctype : 0;
-        case 0x8C11u: /* GL_TEXTURE_GREEN_TYPE */
-            return (m->width > 0 && g > 0) ? (GLint)ctype : 0;
-        case 0x8C12u: /* GL_TEXTURE_BLUE_TYPE */
-            return (m->width > 0 && b > 0) ? (GLint)ctype : 0;
-        case 0x8C13u: /* GL_TEXTURE_ALPHA_TYPE */
-            return (m->width > 0 && a > 0) ? (GLint)ctype : 0;
-        case 0x8C16u: /* GL_TEXTURE_DEPTH_TYPE */
-            return (m->width > 0 && d > 0) ? (GLint)ctype : 0;
-        case 0x9106u: /* GL_TEXTURE_SAMPLES */
-            return (m->width > 0) ? (GLint)(m->samples > 0 ? m->samples : 1) : 0;
-        case 0x9107u: /* GL_TEXTURE_FIXED_SAMPLE_LOCATIONS */
-            return (GLint)m->fixed_sample_locations;
-        case 0x86A1u: /* GL_TEXTURE_COMPRESSED */
-            return 0;
-        case 0x1005u: /* GL_TEXTURE_BORDER */
-            return 0;
-        default:
-            return 0;
-    }
+    return gcl_gl_eval_tex_level_param(m, level, pname);
 }
 
 static GLint gl_eval_rbo_param_locked(const GclGlRboMeta *m, GLenum pname) {
-    if (m == NULL || !m->active) {
-        return 0;
-    }
-    GLint r = 0, g = 0, b = 0, a = 0, d = 0, s = 0;
-    gl_format_component_bits(m->internal_format, &r, &g, &b, &a, &d, &s, NULL);
-    switch (pname) {
-        case 0x8D42u: /* GL_RENDERBUFFER_WIDTH */
-            return (GLint)m->width;
-        case 0x8D43u: /* GL_RENDERBUFFER_HEIGHT */
-            return (GLint)m->height;
-        case 0x8D44u: /* GL_RENDERBUFFER_INTERNAL_FORMAT */
-            return (GLint)m->internal_format;
-        case 0x8CABu: /* GL_RENDERBUFFER_SAMPLES */
-            return (GLint)(m->samples > 0 ? m->samples : 1);
-        case 0x8D50u: /* GL_RENDERBUFFER_RED_SIZE */
-            return (m->width > 0) ? r : 0;
-        case 0x8D51u: /* GL_RENDERBUFFER_GREEN_SIZE */
-            return (m->width > 0) ? g : 0;
-        case 0x8D52u: /* GL_RENDERBUFFER_BLUE_SIZE */
-            return (m->width > 0) ? b : 0;
-        case 0x8D53u: /* GL_RENDERBUFFER_ALPHA_SIZE */
-            return (m->width > 0) ? a : 0;
-        case 0x8D54u: /* GL_RENDERBUFFER_DEPTH_SIZE */
-            return (m->width > 0) ? d : 0;
-        case 0x8D55u: /* GL_RENDERBUFFER_STENCIL_SIZE */
-            return (m->width > 0) ? s : 0;
-        default:
-            return 0;
-    }
+    return gcl_gl_eval_rbo_param(m, pname);
 }
 
 static int ensure_gl_cuda_ctx(void) {
@@ -1756,36 +1445,6 @@ typedef struct GclWglPbuffer {
     int height;
 } GclWglPbuffer;
 
-static int gcl_wgl_default_pixel_format_attrib(int attr) {
-    switch (attr) {
-        case 0x2000: return 2;      /* WGL_NUMBER_PIXEL_FORMATS_ARB */
-        case 0x2001: return 1;      /* WGL_DRAW_TO_WINDOW_ARB */
-        case 0x2003: return 0x2027; /* WGL_ACCELERATION_ARB -> WGL_FULL_ACCELERATION_ARB */
-        case 0x2007: return 0x2028; /* WGL_SWAP_METHOD_ARB -> WGL_SWAP_EXCHANGE_ARB */
-        case 0x2008: return 0;      /* WGL_NUMBER_OVERLAYS_ARB */
-        case 0x2009: return 0;      /* WGL_NUMBER_UNDERLAYS_ARB */
-        case 0x2010: return 1;      /* WGL_SUPPORT_OPENGL_ARB */
-        case 0x2011: return 1;      /* WGL_DOUBLE_BUFFER_ARB */
-        case 0x2012: return 0;      /* WGL_STEREO_ARB */
-        case 0x2013: return 0x202B; /* WGL_PIXEL_TYPE_ARB -> WGL_TYPE_RGBA_ARB */
-        case 0x2014: return 32;     /* WGL_COLOR_BITS_ARB */
-        case 0x2015: return 8;      /* WGL_RED_BITS_ARB */
-        case 0x2016: return 0;      /* WGL_RED_SHIFT_ARB */
-        case 0x2017: return 8;      /* WGL_GREEN_BITS_ARB */
-        case 0x2018: return 8;      /* WGL_GREEN_SHIFT_ARB */
-        case 0x2019: return 8;      /* WGL_BLUE_BITS_ARB */
-        case 0x201A: return 16;     /* WGL_BLUE_SHIFT_ARB */
-        case 0x201B: return 8;      /* WGL_ALPHA_BITS_ARB */
-        case 0x201C: return 24;     /* WGL_ALPHA_SHIFT_ARB */
-        case 0x2022: return 24;     /* WGL_DEPTH_BITS_ARB */
-        case 0x2023: return 8;      /* WGL_STENCIL_BITS_ARB */
-        case 0x202D: return 1;      /* WGL_DRAW_TO_PBUFFER_ARB */
-        case 0x2041: return 0;      /* WGL_SAMPLE_BUFFERS_ARB */
-        case 0x2042: return 0;      /* WGL_SAMPLES_ARB */
-        default:     return 0;
-    }
-}
-
 BOOL WINAPI wglChoosePixelFormatARB(
     HDC hdc,
     const int *piAttribIList,
@@ -1796,22 +1455,7 @@ BOOL WINAPI wglChoosePixelFormatARB(
 ) {
     (void)hdc;
     (void)pfAttribFList;
-    if (piAttribIList != NULL && piFormats != NULL && nMaxFormats > 0) {
-        UINT matched = 0;
-        if (gcl_gl_choose_pixel_format_arb(piAttribIList, nMaxFormats, piFormats, &matched) && matched > 0) {
-            if (nNumFormats != NULL) {
-                *nNumFormats = matched;
-            }
-            return TRUE;
-        }
-    }
-    if (piFormats != NULL && nMaxFormats > 0) {
-        piFormats[0] = 1;
-    }
-    if (nNumFormats != NULL) {
-        *nNumFormats = 1;
-    }
-    return TRUE;
+    return gcl_gl_wgl_choose_pixel_format_arb(piAttribIList, nMaxFormats, piFormats, nNumFormats) ? TRUE : FALSE;
 }
 
 BOOL WINAPI wglGetPixelFormatAttribivARB(
@@ -1824,21 +1468,7 @@ BOOL WINAPI wglGetPixelFormatAttribivARB(
 ) {
     (void)hdc;
     (void)iLayerPlane;
-    if (nAttributes == 0) {
-        return TRUE;
-    }
-    if (piAttributes == NULL || piValues == NULL) {
-        return FALSE;
-    }
-    for (UINT i = 0; i < nAttributes; ++i) {
-        int val = 0;
-        if (gcl_gl_get_pixel_format_attrib_iv(iPixelFormat, 1, &piAttributes[i], &val)) {
-            piValues[i] = val;
-        } else {
-            piValues[i] = gcl_wgl_default_pixel_format_attrib(piAttributes[i]);
-        }
-    }
-    return TRUE;
+    return gcl_gl_wgl_get_pixel_format_attrib_iv(iPixelFormat, nAttributes, piAttributes, piValues) ? TRUE : FALSE;
 }
 
 BOOL WINAPI wglGetPixelFormatAttribfvARB(
@@ -1849,20 +1479,9 @@ BOOL WINAPI wglGetPixelFormatAttribfvARB(
     const int *piAttributes,
     FLOAT *pfValues
 ) {
-    if (nAttributes == 0) {
-        return TRUE;
-    }
-    if (piAttributes == NULL || pfValues == NULL) {
-        return FALSE;
-    }
-    for (UINT i = 0; i < nAttributes; ++i) {
-        int val = 0;
-        if (!wglGetPixelFormatAttribivARB(hdc, iPixelFormat, iLayerPlane, 1, &piAttributes[i], &val)) {
-            return FALSE;
-        }
-        pfValues[i] = (FLOAT)val;
-    }
-    return TRUE;
+    (void)hdc;
+    (void)iLayerPlane;
+    return gcl_gl_wgl_get_pixel_format_attrib_fv(iPixelFormat, nAttributes, piAttributes, pfValues) ? TRUE : FALSE;
 }
 
 const char *WINAPI wglGetExtensionsStringARB(HDC hdc) {
@@ -2712,27 +2331,7 @@ static void APIENTRY gcl_gl_res_compressed_tex_image_3d(
 }
 
 static GLint gl_eval_tex_obj_param_locked(const GclGlTexMeta *m, GLenum pname) {
-    switch (pname) {
-        case 0x2800u: /* GL_TEXTURE_MAG_FILTER */
-        case 0x2801u: /* GL_TEXTURE_MIN_FILTER */
-            return 0x2601; /* GL_LINEAR */
-        case 0x2802u: /* GL_TEXTURE_WRAP_S */
-        case 0x2803u: /* GL_TEXTURE_WRAP_T */
-        case 0x8072u: /* GL_TEXTURE_WRAP_R */
-            return 0x2901; /* GL_REPEAT */
-        case 0x813Cu: /* GL_TEXTURE_BASE_LEVEL */
-            return 0;
-        case 0x813Du: /* GL_TEXTURE_MAX_LEVEL */
-            return (m && m->immutable && m->levels > 0) ? (GLint)(m->levels - 1) : 1000;
-        case 0x912Fu: /* GL_TEXTURE_IMMUTABLE_FORMAT */
-            return (m && m->immutable) ? 1 : 0;
-        case 0x82DFu: /* GL_TEXTURE_IMMUTABLE_LEVELS */
-            return (m && m->immutable) ? (GLint)m->levels : 0;
-        case 0x8D45u: /* GL_TEXTURE_TARGET */
-            return m ? (GLint)m->target : 0;
-        default:
-            return 0;
-    }
+    return gcl_gl_eval_tex_obj_param(m, pname);
 }
 
 void APIENTRY glGetTexParameteriv(GLenum target, GLenum pname, GLint *params) {

@@ -1,5 +1,6 @@
-/* Optional CPU decoder for complete HEVC Annex-B / MP4 hvc1 access units and AV1
- * low-overhead temporal units. No FFmpeg structs cross the DLL boundary. */
+/* Optional CPU decoder for H.264 (8/10-bit 4:2:0/4:2:2/4:4:4), HEVC (8/10/12-bit
+ * 4:2:0/4:2:2/4:4:4), VP8, VP9 (8/10-bit), and AV1 (8/10-bit via libdav1d).
+ * No FFmpeg structs cross the DLL boundary. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdint.h>
@@ -39,8 +40,17 @@ static LONGLONG av_qpc_now(void) {
 static const AVCodec *decoder(int codec) {
     if (avcodec_version() >> 16 != LIBAVCODEC_VERSION_MAJOR ||
         avutil_version() >> 16 != LIBAVUTIL_VERSION_MAJOR) return NULL;
-    return codec == 8 ? avcodec_find_decoder_by_name("hevc") :
-           codec == 11 ? avcodec_find_decoder_by_name("libdav1d") : NULL;
+    switch (codec) {
+    case 4:  return avcodec_find_decoder_by_name("h264");
+    case 8:  return avcodec_find_decoder_by_name("hevc");
+    case 9:  return avcodec_find_decoder_by_name("vp8");
+    case 10: return avcodec_find_decoder_by_name("vp9");
+    case 11: {
+        const AVCodec *c = avcodec_find_decoder_by_name("libdav1d");
+        return c ? c : avcodec_find_decoder_by_name("av1");
+    }
+    default: return NULL;
+    }
 }
 
 __declspec(dllexport) int gcl_av_support_v1(int codec) { return decoder(codec)!=NULL; }
@@ -80,12 +90,14 @@ __declspec(dllexport) void *gcl_av_open_v1(int codec) {
         GetSystemInfo(&si);
         int procs = (int)si.dwNumberOfProcessors;
         if (procs < 1) procs = 1;
-        /* Keep frame delay within the surface budget in gcl_av_bridge.h (24-32 surfaces). */
+        /* Keep frame delay within the surface budget in gcl_av_bridge.h (16-32 surfaces). */
         int threads;
         if (codec == 8) {
             if (procs >= 48) threads = 32;
-            else if (procs >= 24) threads = (procs < 24 ? procs : 24);
+            else if (procs >= 24) threads = 24;
             else threads = (procs < 16 ? procs : 16);
+        } else if (codec == 4 || codec == 10 || codec == 11) {
+            threads = (procs < 16 ? procs : 16);
         } else {
             threads = (procs < 8 ? procs : 8);
         }
@@ -112,6 +124,83 @@ __declspec(dllexport) void *gcl_av_open_v1(int codec) {
 static int pack_input_packet(AVPacket *pkt, int codec, const uint8_t *data, unsigned len) {
     int is_annexb = (len >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1) ||
                     (len >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1);
+    if (codec == 4 && !is_annexb && len >= 5) {
+        /* 1. Check 4-byte big-endian length-prefixed MP4 avc1 NAL units */
+        unsigned pos = 0, nals = 0;
+        while (pos < len) {
+            if (len - pos < 5) { pos = 0; break; }
+            uint32_t nl = ((uint32_t)data[pos] << 24) | ((uint32_t)data[pos + 1] << 16) |
+                          ((uint32_t)data[pos + 2] << 8) | (uint32_t)data[pos + 3];
+            if (nl < 1 || nl > len - pos - 4) { pos = 0; break; }
+            if ((data[pos + 4] & 0x80U) != 0) { pos = 0; break; }
+            pos += 4 + nl;
+            ++nals;
+        }
+        if (pos == len && nals > 0) {
+            if (av_new_packet(pkt, (int)len) < 0) return -1;
+            memcpy(pkt->data, data, len);
+            pos = 0;
+            while (pos < len) {
+                uint32_t nl = ((uint32_t)data[pos] << 24) | ((uint32_t)data[pos + 1] << 16) |
+                              ((uint32_t)data[pos + 2] << 8) | (uint32_t)data[pos + 3];
+                pkt->data[pos] = 0; pkt->data[pos + 1] = 0;
+                pkt->data[pos + 2] = 0; pkt->data[pos + 3] = 1;
+                pos += 4 + nl;
+            }
+            return 0;
+        }
+        /* 2. Check ISO/IEC 14496-15 avcC configuration record */
+        if (data[0] == 1 && len >= 7) {
+            unsigned num_sps = data[5] & 0x1FU;
+            unsigned hpos = 6, total_out = 0, hnals = 0;
+            int ok_avcc = (num_sps >= 1);
+            for (unsigned k = 0; ok_avcc && k < num_sps; ++k) {
+                if (len - hpos < 2) { ok_avcc = 0; break; }
+                unsigned nl = ((unsigned)data[hpos] << 8) | data[hpos + 1];
+                hpos += 2;
+                if (nl < 1 || nl > len - hpos) { ok_avcc = 0; break; }
+                hpos += nl;
+                total_out += 4 + nl;
+                ++hnals;
+            }
+            unsigned num_pps = (ok_avcc && hpos < len) ? data[hpos++] : 0;
+            for (unsigned k = 0; ok_avcc && k < num_pps; ++k) {
+                if (len - hpos < 2) { ok_avcc = 0; break; }
+                unsigned nl = ((unsigned)data[hpos] << 8) | data[hpos + 1];
+                hpos += 2;
+                if (nl < 1 || nl > len - hpos) { ok_avcc = 0; break; }
+                hpos += nl;
+                total_out += 4 + nl;
+                ++hnals;
+            }
+            if (ok_avcc && hnals > 0 && hpos <= len &&
+                total_out <= (unsigned)(INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE)) {
+                if (av_new_packet(pkt, (int)total_out) < 0) return -1;
+                unsigned out = 0;
+                hpos = 6;
+                for (unsigned k = 0; k < num_sps; ++k) {
+                    unsigned nl = ((unsigned)data[hpos] << 8) | data[hpos + 1];
+                    hpos += 2;
+                    pkt->data[out] = 0; pkt->data[out + 1] = 0;
+                    pkt->data[out + 2] = 0; pkt->data[out + 3] = 1;
+                    memcpy(pkt->data + out + 4, data + hpos, nl);
+                    out += 4 + nl;
+                    hpos += nl;
+                }
+                ++hpos; /* num_pps */
+                for (unsigned k = 0; k < num_pps; ++k) {
+                    unsigned nl = ((unsigned)data[hpos] << 8) | data[hpos + 1];
+                    hpos += 2;
+                    pkt->data[out] = 0; pkt->data[out + 1] = 0;
+                    pkt->data[out + 2] = 0; pkt->data[out + 3] = 1;
+                    memcpy(pkt->data + out + 4, data + hpos, nl);
+                    out += 4 + nl;
+                    hpos += nl;
+                }
+                return 0;
+            }
+        }
+    }
     if (codec == 8 && !is_annexb && len >= 5) {
         /* 1. Check 4-byte big-endian length-prefixed MP4 hvc1 NAL units */
         unsigned pos = 0, nals = 0;
@@ -207,18 +296,23 @@ static int pack_input_packet(AVPacket *pkt, int codec, const uint8_t *data, unsi
     return 0;
 }
 
-__declspec(dllexport) int gcl_av_push_v1(void *opaque,const uint8_t *data,
-        unsigned len,int64_t pts, gcl_av_emit emit, void *owner) {
+typedef int (*gcl_av_emit_v2)(void *, int, int, const uint8_t *, int,
+                              const uint8_t *, int, const uint8_t *, int,
+                              int64_t, int, int);
+
+static int av_push_common(void *opaque, const uint8_t *data, unsigned len,
+                          int64_t pts, gcl_av_emit emit_v1, gcl_av_emit_v2 emit_v2,
+                          void *owner) {
     av_session *s=opaque;
     if (!s) return -1;
     /* Discontinuity reset without destroying parsed VPS/SPS/PPS or worker threads */
-    if (!len && !data && !emit) {
+    if (!len && !data && !emit_v1 && !emit_v2) {
         avcodec_flush_buffers(s->ctx);
         s->packets=s->outputs=0;
         s->drained=0;
         return 0;
     }
-    if (!emit || len>INT_MAX-AV_INPUT_BUFFER_PADDING_SIZE || (len&&!data)) return -1;
+    if ((!emit_v1 && !emit_v2) || len>INT_MAX-AV_INPUT_BUFFER_PADDING_SIZE || (len&&!data)) return -1;
     if (s->drained) {
         if (!len) return 0;
         avcodec_flush_buffers(s->ctx);
@@ -275,34 +369,49 @@ __declspec(dllexport) int gcl_av_push_v1(void *opaque,const uint8_t *data,
             return rc;
         }
         int w=f->width,h=f->height;
-        int bit_depth=0,vsub_mul=1;
+        int bit_depth=0,chroma_fmt=1,vsub_mul=1;
         switch (f->format) {
         case AV_PIX_FMT_YUV420P:
         case AV_PIX_FMT_YUVJ420P:
-            bit_depth=8; vsub_mul=1; break;
+            bit_depth=8; chroma_fmt=1; vsub_mul=1; break;
         case AV_PIX_FMT_YUV420P10LE:
-            bit_depth=10; vsub_mul=1; break;
+            bit_depth=10; chroma_fmt=1; vsub_mul=1; break;
         case AV_PIX_FMT_YUV420P12LE:
-            bit_depth=12; vsub_mul=1; break;
+            bit_depth=12; chroma_fmt=1; vsub_mul=1; break;
         case AV_PIX_FMT_YUV422P:
         case AV_PIX_FMT_YUVJ422P:
-            bit_depth=8; vsub_mul=2; break;
+            bit_depth=8; chroma_fmt=2; vsub_mul=2; break;
         case AV_PIX_FMT_YUV422P10LE:
-            bit_depth=10; vsub_mul=2; break;
+            bit_depth=10; chroma_fmt=2; vsub_mul=2; break;
         case AV_PIX_FMT_YUV422P12LE:
-            bit_depth=12; vsub_mul=2; break;
+            bit_depth=12; chroma_fmt=2; vsub_mul=2; break;
+        case AV_PIX_FMT_YUV444P:
+        case AV_PIX_FMT_YUVJ444P:
+            bit_depth=8; chroma_fmt=3; vsub_mul=1; break;
+        case AV_PIX_FMT_YUV444P10LE:
+            bit_depth=10; chroma_fmt=3; vsub_mul=1; break;
+        case AV_PIX_FMT_YUV444P12LE:
+            bit_depth=12; chroma_fmt=3; vsub_mul=1; break;
         default:
             bit_depth=0; break;
         }
         int bps=(bit_depth>8)?2:1;
+        int min_cw=(chroma_fmt==3)?w:(w/2);
         int valid=bit_depth>0 && w>=16 && h>=16 && w<=8192 && h<=8192 &&
             !((w|h)&1) && f->data[0] && f->data[1] && f->data[2] &&
-            f->linesize[0]>=w*bps && f->linesize[1]>=(w/2)*bps && f->linesize[2]>=(w/2)*bps;
+            f->linesize[0]>=w*bps && f->linesize[1]>=min_cw*bps && f->linesize[2]>=min_cw*bps;
         int64_t out_pts=f->pts!=AV_NOPTS_VALUE ? f->pts :
                         (f->best_effort_timestamp!=AV_NOPTS_VALUE ? f->best_effort_timestamp : 0);
-        int ok=valid && emit(owner,w,h,f->data[0],f->linesize[0],
-            f->data[1],f->linesize[1]*vsub_mul,f->data[2],f->linesize[2]*vsub_mul,
-            out_pts,bit_depth);
+        int ok;
+        if (emit_v2) {
+            ok=valid && emit_v2(owner,w,h,f->data[0],f->linesize[0],
+                f->data[1],f->linesize[1],f->data[2],f->linesize[2],
+                out_pts,bit_depth,chroma_fmt);
+        } else {
+            ok=valid && emit_v1(owner,w,h,f->data[0],f->linesize[0],
+                f->data[1],f->linesize[1]*vsub_mul,f->data[2],f->linesize[2]*vsub_mul,
+                out_pts,bit_depth);
+        }
         av_frame_unref(f);
         if (!ok) return -1;
         ++s->outputs;
@@ -318,4 +427,14 @@ __declspec(dllexport) int gcl_av_push_v1(void *opaque,const uint8_t *data,
             }
         }
     }
+}
+
+__declspec(dllexport) int gcl_av_push_v1(void *opaque,const uint8_t *data,
+        unsigned len,int64_t pts, gcl_av_emit emit, void *owner) {
+    return av_push_common(opaque, data, len, pts, emit, NULL, owner);
+}
+
+__declspec(dllexport) int gcl_av_push_v2(void *opaque,const uint8_t *data,
+        unsigned len,int64_t pts, gcl_av_emit_v2 emit, void *owner) {
+    return av_push_common(opaque, data, len, pts, NULL, emit, owner);
 }

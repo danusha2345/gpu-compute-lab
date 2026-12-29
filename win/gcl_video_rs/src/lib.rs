@@ -5,6 +5,7 @@ pub mod caps;
 pub mod cavlc;
 pub mod ffi;
 pub mod h264;
+pub mod hevc_enc;
 pub mod nal;
 pub mod nvdec;
 pub mod nvdec_hevc10;

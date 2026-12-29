@@ -9,8 +9,15 @@ use crate::nvdec::{
 };
 
 /// `cudaVideoCodec` constants matching `cuviddec.h`.
+pub const CUVID_CODEC_MPEG1: i32 = 0;
+pub const CUVID_CODEC_MPEG2: i32 = 1;
+pub const CUVID_CODEC_MPEG4: i32 = 2;
+pub const CUVID_CODEC_VC1: i32 = 3;
 pub const CUVID_CODEC_H264: i32 = 4;
+pub const CUVID_CODEC_JPEG: i32 = 5;
 pub const CUVID_CODEC_HEVC: i32 = 8;
+pub const CUVID_CODEC_VP8: i32 = 9;
+pub const CUVID_CODEC_VP9: i32 = 10;
 pub const CUVID_CODEC_AV1: i32 = 11;
 
 /// `cudaVideoSurfaceFormat` constants matching `cuviddec.h`.
@@ -556,6 +563,170 @@ pub const fn hevc10_runtime_dec_caps(
     crate::caps::gcl_runtime_dec_caps(codec_supported, chroma_format, bit_depth_minus8)
 }
 
+/// Universal architecture-aware NVDEC capability policy across Turing..Blackwell.
+///
+/// Computes per-codec maximum supported resolutions, NVDEC engine counts, and output
+/// surface masks dynamically from `(sm_major, sm_minor)` with zero GPU model hardcodes.
+pub const fn dec_arch_caps(
+    sm_major: u32,
+    sm_minor: u32,
+    codec_supported: bool,
+    codec_type: i32,
+    chroma_format: i32,
+    bit_depth_minus8: u32,
+) -> NvdecCapsOut {
+    if !codec_supported {
+        return NvdecCapsOut::UNSUPPORTED;
+    }
+    let arch = crate::caps::GpuArch::from_sm(sm_major, sm_minor);
+    let num_nvdecs: u8 = match arch {
+        Some(crate::caps::GpuArch::Hopper) => 7,
+        Some(crate::caps::GpuArch::Blackwell) => 2,
+        _ => 1,
+    };
+    let is_ada_or_newer = matches!(
+        arch,
+        Some(crate::caps::GpuArch::Ada)
+            | Some(crate::caps::GpuArch::Hopper)
+            | Some(crate::caps::GpuArch::Blackwell)
+    );
+    match codec_type {
+        CUVID_CODEC_H264 => {
+            if (chroma_format == 1 || chroma_format == 2)
+                && (bit_depth_minus8 == 0 || bit_depth_minus8 == 2)
+            {
+                NvdecCapsOut {
+                    is_supported: 1,
+                    num_nvdecs,
+                    output_format_mask: if bit_depth_minus8 == 0 { 0x01 } else { 0x02 },
+                    max_width: 4096,
+                    max_height: 4096,
+                    max_mb_count: 65_536,
+                    min_width: 16,
+                    min_height: 16,
+                }
+            } else {
+                NvdecCapsOut::UNSUPPORTED
+            }
+        }
+        CUVID_CODEC_HEVC => {
+            if (chroma_format == 1 || chroma_format == 2 || chroma_format == 3)
+                && (bit_depth_minus8 == 0 || bit_depth_minus8 == 2 || bit_depth_minus8 == 4)
+            {
+                NvdecCapsOut {
+                    is_supported: 1,
+                    num_nvdecs,
+                    output_format_mask: if bit_depth_minus8 == 0 { 0x01 } else { 0x02 },
+                    max_width: 8192,
+                    max_height: 8192,
+                    max_mb_count: 262_144,
+                    min_width: 144,
+                    min_height: 144,
+                }
+            } else {
+                NvdecCapsOut::UNSUPPORTED
+            }
+        }
+        CUVID_CODEC_VP8 => {
+            if chroma_format == 1 && bit_depth_minus8 == 0 {
+                NvdecCapsOut {
+                    is_supported: 1,
+                    num_nvdecs,
+                    output_format_mask: 0x01,
+                    max_width: 4096,
+                    max_height: 4096,
+                    max_mb_count: 65_536,
+                    min_width: 16,
+                    min_height: 16,
+                }
+            } else {
+                NvdecCapsOut::UNSUPPORTED
+            }
+        }
+        CUVID_CODEC_VP9 | CUVID_CODEC_AV1 => {
+            if chroma_format == 1 && (bit_depth_minus8 == 0 || bit_depth_minus8 == 2) {
+                NvdecCapsOut {
+                    is_supported: 1,
+                    num_nvdecs,
+                    output_format_mask: if bit_depth_minus8 == 0 { 0x01 } else { 0x02 },
+                    max_width: 8192,
+                    max_height: 8192,
+                    max_mb_count: 262_144,
+                    min_width: 128,
+                    min_height: 128,
+                }
+            } else {
+                NvdecCapsOut::UNSUPPORTED
+            }
+        }
+        CUVID_CODEC_MPEG1 | CUVID_CODEC_MPEG2 | CUVID_CODEC_MPEG4 | CUVID_CODEC_VC1 => {
+            if chroma_format == 1 && bit_depth_minus8 == 0 {
+                let max_dim = if is_ada_or_newer { 4096 } else { 4096 };
+                NvdecCapsOut {
+                    is_supported: 1,
+                    num_nvdecs,
+                    output_format_mask: 0x01,
+                    max_width: max_dim,
+                    max_height: max_dim,
+                    max_mb_count: (max_dim / 16) * (max_dim / 16),
+                    min_width: 48,
+                    min_height: 16,
+                }
+            } else {
+                NvdecCapsOut::UNSUPPORTED
+            }
+        }
+        CUVID_CODEC_JPEG => {
+            if (chroma_format == 1 || chroma_format == 2 || chroma_format == 3)
+                && bit_depth_minus8 == 0
+            {
+                let max_w = if is_ada_or_newer { 32_768 } else { 16_384 };
+                let max_h = 16_384;
+                NvdecCapsOut {
+                    is_supported: 1,
+                    num_nvdecs,
+                    output_format_mask: 0x01,
+                    max_width: max_w,
+                    max_height: max_h,
+                    max_mb_count: (max_w / 16) * (max_h / 16),
+                    min_width: 64,
+                    min_height: 64,
+                }
+            } else {
+                NvdecCapsOut::UNSUPPORTED
+            }
+        }
+        _ => NvdecCapsOut::UNSUPPORTED,
+    }
+}
+
+/// FFI entry point for architecture-aware `cuvidGetDecoderCaps` in `gcl_nvcuvid.c`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_dec_arch_caps_rs(
+    sm_major: u32,
+    sm_minor: u32,
+    codec_supported: i32,
+    codec_type: i32,
+    chroma_format: i32,
+    bit_depth_minus8: u32,
+    out: *mut NvdecCapsOut,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    unsafe {
+        *out = dec_arch_caps(
+            sm_major,
+            sm_minor,
+            codec_supported != 0,
+            codec_type,
+            chroma_format,
+            bit_depth_minus8,
+        );
+    }
+    1
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -822,5 +993,44 @@ mod tests {
         assert_eq!(lay_nv12.bytes_per_sample, 1);
         assert_eq!(lay_nv12.pitch_bytes, 3840);
         assert_eq!(lay_nv12.min_dpb_surfaces, 24);
+    }
+
+    #[test]
+    fn dec_arch_caps_universal_across_gpu_families() {
+        // H.264 8/10-bit 4:2:0 & 4:2:2 up to 4096x4096
+        let h264_10_422 = dec_arch_caps(8, 6, true, CUVID_CODEC_H264, 2, 2);
+        assert_eq!(h264_10_422.is_supported, 1);
+        assert_eq!(h264_10_422.output_format_mask, 0x02);
+        assert_eq!(h264_10_422.max_width, 4096);
+        assert_eq!(h264_10_422.max_height, 4096);
+
+        // HEVC 8/10/12-bit 4:2:0/4:2:2/4:4:4 up to 8192x8192
+        for chroma in [1, 2, 3] {
+            for bd in [0, 2, 4] {
+                let c = dec_arch_caps(12, 0, true, CUVID_CODEC_HEVC, chroma, bd);
+                assert_eq!(c.is_supported, 1);
+                assert_eq!(c.num_nvdecs, 2); // Blackwell
+                assert_eq!(c.max_width, 8192);
+                assert_eq!(c.max_height, 8192);
+                assert_eq!(c.output_format_mask, if bd == 0 { 0x01 } else { 0x02 });
+            }
+        }
+
+        // VP9 & AV1 8/10-bit 4:2:0 up to 8192x8192
+        for codec in [CUVID_CODEC_VP9, CUVID_CODEC_AV1] {
+            let c8 = dec_arch_caps(8, 9, true, codec, 1, 0);
+            let c10 = dec_arch_caps(9, 0, true, codec, 1, 2);
+            assert_eq!(c8.is_supported, 1);
+            assert_eq!(c8.max_width, 8192);
+            assert_eq!(c8.output_format_mask, 0x01);
+            assert_eq!(c10.is_supported, 1);
+            assert_eq!(c10.num_nvdecs, 7); // Hopper
+            assert_eq!(c10.output_format_mask, 0x02);
+        }
+
+        // JPEG scales dynamically on Ada/Blackwell vs Turing/Ampere
+        assert_eq!(dec_arch_caps(7, 5, true, CUVID_CODEC_JPEG, 1, 0).max_width, 16_384);
+        assert_eq!(dec_arch_caps(8, 9, true, CUVID_CODEC_JPEG, 1, 0).max_width, 32_768);
+        assert_eq!(dec_arch_caps(12, 0, true, CUVID_CODEC_MPEG2, 1, 0).max_width, 4096);
     }
 }

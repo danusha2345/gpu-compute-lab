@@ -1,6 +1,8 @@
-# GPU Compute Lab (GCL6) — v2.0.0
+# GPU Compute Lab (GCL6) — v2.1.0
 
 An open-source, **Rust-first** universal GPU driver and user-mode runtime stack for **Windows (Compute KMDF + WDDM 3.x)** and **Linux (KMD)**, spanning **12 `#![no_std]`/Rust crates** (`>1,160` Rust unit tests + **6 C ABI verification suites**) across a 3-vendor architecture: **NVIDIA** (universal Turing..Blackwell, `4..480 GiB` VRAM; hardware-verified on 2× RTX 3090 / GA102), **Intel Xe / Xe2 / Xe3P**, and **AMD RDNA3 / RDNA4 / CDNA3**.
+
+> **Setup & Installation:** See the complete [**Windows & Linux Installation Guide (`docs/INSTALL_WINDOWS_LINUX.md`)**](docs/INSTALL_WINDOWS_LINUX.md) for step-by-step build, driver binding, execution, rollback, and the Windows vs. Linux feature-parity matrix.
 
 ---
 
@@ -12,7 +14,7 @@ An open-source, **Rust-first** universal GPU driver and user-mode runtime stack 
   - **AMD GFX (`kernel/amd_gfx.rs`):** 4-level GPUVM, HSA AQL, PM4, and chunked SDMA packet builders for RDNA3 (`gfx1100`/`gfx1101`), RDNA4 (`gfx1201`), and CDNA3 (`gfx942`: MI300A / MI300X / MI325X) (`amd_kmd.sys`, `gcl_amd_kmd.ko`, `gcl_amd_rs`).
 - **User-Mode Runtimes & Graphics ICDs (`win/gcl_*_rs`, `win/gcl_kmdf/gcl_nvcuda.c`, `linux/libcuda/`):**
   - **CUDA (`gcl_cuda_rs`, `gcl_cudart_rs`):** Thin C ABI shell (`nvcuda.dll` / `libcuda.so.1`) backed by `#![no_std]` Rust implementing ELF64/fatbin parsing, QMD v3, streams, events, VMM, CUDA Graphs (including conditional graphs), UVA/peer transfers, and PTX-JIT, paired with CUDA Runtime (`gcl_cudart_rs`) and `gcl_redirect.dll`.
-  - **NVML & NVAPI (`gcl_nvml_rs`, `gcl_nvapi_rs`):** Telemetry, clocks/power/thermal control (`nvml.dll`), and NVAPI64 (`nvapi64.dll`) query shims.
+  - **NVML & NVAPI (`gcl_nvml_rs`, `gcl_nvapi_rs`):** Telemetry, clocks/power/thermal control (`nvml.dll` / `libnvidia-ml.so.1`), and NVAPI64 (`nvapi64.dll`) query shims.
   - **Video (`gcl_video_rs`):** NVENC 2-pass / HEVC 10-bit (`nvEncodeAPI64.dll`) and NVDEC (`nvcuvid.dll`) shims.
   - **Vulkan 1.3 ICD + WSI (`gcl_vk_rs`) & OpenGL 4.5 ICD (`gcl_gl_rs`):** Graphics ICDs (`gcl_vk_icd.dll`, `gcl_gl_icd.dll`) with opt-in redirection (`GCL6_VK_ICD=1`, `GCL6_GL_ICD=1`; native `vulkan-1.dll` and `opengl32.dll` stay untouched by default).
   - **Intel Xe (`gcl_intel_rs`, `src/intel.rs`):** Deterministic Level Zero (`ze_loader`) / ZEBin runtime across 16 virtual Intel GPUs.
@@ -37,10 +39,11 @@ An open-source, **Rust-first** universal GPU driver and user-mode runtime stack 
 
 ## Verified Hardware Results (2× NVIDIA RTX 3090, Windows 11)
 
-Head-to-head comparison of **GCL6 v1.8.0** vs **Native NVIDIA 621.47**:
+Head-to-head comparison of **GCL6** vs **Native NVIDIA 621.47**:
 
-| Workload | GCL6 v1.8.0 | Native 621.47 | Notes / Delta |
+| Workload | GCL6 | Native 621.47 | Notes / Delta |
 |---|---|---|---|
+| **DaVinci Resolve Studio 21** (4K `3840x2160` 24fps, `Timeline 1`, 12,453 frames) | **01:59** (`119.33s`, `104.36 fps`)<br>*(v2.1.0, `gcl_wddm.sys 2.0.0.18`)* | 03:41 (`221s`, `56.35 fps`) | **1.85× faster than native**, **4.33× faster than v2.0.0** |
 | **`llama.cpp b13759`** (CUDA 13.5, `Muse-Glimmer-30B IQ3_XXS`, 2× GPU, FA=1) | **2,745.5 t/s** (`pp16384`)<br>**1,973.9 t/s** (`pp16384+tg128`) | 2,488.1 t/s<br>1,857.0 t/s | **+10.3%** / **+6.3%**; `p2p(um=1379/kmd=0)`, `d2h(um=1118/kmd=0)` |
 | **`Basalt-Ampere v0.11.0-ampere.4`** (`Muse-Glimmer-30B NVFP4`, 2× GPU split) | **2,583 t/s** (`pp16384`) | 2,319 t/s | **+11.4%** |
 | **`Tundra v0.2.0`** (`Muse-Glimmer-30B`, 2× GPU, 16K prompt) | **133.2 t/s** decode<br>**196.5 ms** `iq_repack` | 126.4 t/s<br>674.9 ms | **+5.3%** decode / **3.4× faster** `iq_repack` |
@@ -51,6 +54,8 @@ Head-to-head comparison of **GCL6 v1.8.0** vs **Native NVIDIA 621.47**:
 ---
 
 ## Quick Start
+
+For full setup, driver binding, rollback, and platform parity details, see [**`docs/INSTALL_WINDOWS_LINUX.md`**](docs/INSTALL_WINDOWS_LINUX.md).
 
 ### Run Rust Unit Tests (>1,160) & Virtual Selftests
 
@@ -79,9 +84,14 @@ cargo run --bin gcl -- amd-virt selftest
 ### Build Drivers & Libraries
 
 ```powershell
-# Windows (requires WDK + MSVC + Rust)
+# Windows (requires WDK + MSVC + Rust + test signing; see docs/INSTALL_WINDOWS_LINUX.md)
+win\gcl_gl\build_gl.cmd
+win\gcl_wddm\build_umd.cmd
+win\gcl_wddm\build_wddm.cmd
 win\gcl_kmdf\build.cmd
 win\gcl_kmdf\build_nvcuda.cmd
+win\gcl_kmdf\build_video.cmd
+win\gcl_kmdf\build_redir.cmd
 win\gcl_intel_kmd\build_intel_kmd.cmd
 win\gcl_amd_kmd\build_amd_kmd.cmd
 
@@ -90,9 +100,10 @@ powershell -ExecutionPolicy Bypass -File lab\run_full_regression.ps1
 ```
 
 ```bash
-# Linux (Ubuntu, requires kernel headers + Rust + GCC)
+# Linux (Ubuntu, requires kernel headers + Rust x86_64-unknown-none + GCC)
 bash linux/kmd/build.sh
 bash linux/libcuda/build_libcuda.sh
+bash linux/libnvml/build_libnvml.sh
 make -C linux/intel_kmd
 make -C linux/amd_kmd
 ```

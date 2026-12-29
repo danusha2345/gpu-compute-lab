@@ -7,7 +7,9 @@ pub mod glsl_to_ptx;
 pub mod pixel_format;
 pub mod raster;
 pub mod state;
+pub mod tex_meta;
 pub mod types;
+pub mod wgl_attr;
 
 #[cfg(not(any(test, feature = "std")))]
 #[panic_handler]
@@ -1129,5 +1131,236 @@ mod tests {
             lookup_proc_id(b"glBlitFramebuffer"),
             Some(GlProcId::GlBlitFramebuffer)
         );
+    }
+
+    #[test]
+    fn test_34_tex_meta_struct_layouts_and_target_slot_mappings() {
+        use crate::tex_meta::{
+            GclGlRboMeta, GclGlTexMeta, proxy_tex_target_to_slot, tex_binding_pname_to_slot,
+            tex_target_to_slot,
+        };
+        assert_eq!(core::mem::size_of::<GclGlTexMeta>(), 40);
+        assert_eq!(core::mem::size_of::<GclGlRboMeta>(), 28);
+
+        assert_eq!(tex_target_to_slot(0x0DE0, false), 0); // 1D
+        assert_eq!(tex_target_to_slot(0x0DE1, false), 1); // 2D
+        assert_eq!(tex_target_to_slot(0x806F, false), 2); // 3D
+        assert_eq!(tex_target_to_slot(0x8513, false), 4); // CUBE_MAP
+        assert_eq!(tex_target_to_slot(0x8515, false), -1); // cube face disallowed
+        assert_eq!(tex_target_to_slot(0x8515, true), 4); // cube face allowed
+        assert_eq!(tex_target_to_slot(0x851A, true), 4);
+        assert_eq!(tex_target_to_slot(0x9102, false), 10); // 2D_MULTISAMPLE_ARRAY
+        assert_eq!(tex_target_to_slot(0xDEAD, true), -1);
+
+        assert_eq!(proxy_tex_target_to_slot(0x8064), 1); // PROXY_TEXTURE_2D
+        assert_eq!(proxy_tex_target_to_slot(0x851B), 4); // PROXY_TEXTURE_CUBE_MAP
+        assert_eq!(proxy_tex_target_to_slot(0x9103), 10);
+        assert_eq!(proxy_tex_target_to_slot(0x0DE1), -1);
+
+        assert_eq!(tex_binding_pname_to_slot(0x8069), 1); // GL_TEXTURE_BINDING_2D
+        assert_eq!(tex_binding_pname_to_slot(0x8514), 4); // GL_TEXTURE_BINDING_CUBE_MAP
+        assert_eq!(tex_binding_pname_to_slot(0x9105), 10);
+        assert_eq!(tex_binding_pname_to_slot(0xFFFF), -1);
+    }
+
+    #[test]
+    fn test_35_internal_format_normalization_compat_and_bpp() {
+        use crate::tex_meta::{
+            internal_format_bpp, normalize_internal_format, rust_compat_internal_format,
+            rust_compat_pixel_format, rust_compat_pixel_type,
+        };
+        assert_eq!(normalize_internal_format(1), 0x8229); // GL_R8
+        assert_eq!(normalize_internal_format(2), 0x822B); // GL_RG8
+        assert_eq!(normalize_internal_format(3), 0x8051); // GL_RGB8
+        assert_eq!(normalize_internal_format(4), 0x8058); // GL_RGBA8
+        assert_eq!(normalize_internal_format(0x1908), 0x8058); // GL_RGBA -> GL_RGBA8
+        assert_eq!(normalize_internal_format(0x1902), 0x81A6); // GL_DEPTH_COMPONENT -> D24
+        assert_eq!(normalize_internal_format(0x84F9), 0x88F0); // GL_DEPTH_STENCIL -> D24S8
+        assert_eq!(normalize_internal_format(0x881A), 0x881A); // GL_RGBA16F passthrough
+
+        assert_eq!(rust_compat_internal_format(0x881A), 0x881A);
+        assert_eq!(rust_compat_internal_format(0x8059), 0x8058); // RGB10_A2 -> RGBA8 fallback
+        assert_eq!(rust_compat_internal_format(0), 0);
+
+        assert_eq!(rust_compat_pixel_format(0x8D99), 0x1908); // RGBA_INTEGER -> RGBA
+        assert_eq!(rust_compat_pixel_format(0x80E0), 0x1907); // BGR -> RGB
+        assert_eq!(rust_compat_pixel_type(0x8367), 0x1401); // 8_8_8_8_REV -> UNSIGNED_BYTE
+        assert_eq!(rust_compat_pixel_type(0x1404), 0x1405); // INT -> UNSIGNED_INT
+
+        assert_eq!(internal_format_bpp(0x8229), 1); // R8
+        assert_eq!(internal_format_bpp(0x822D), 2); // R16F
+        assert_eq!(internal_format_bpp(0x8051), 3); // RGB8
+        assert_eq!(internal_format_bpp(0x8058), 4); // RGBA8
+        assert_eq!(internal_format_bpp(0x822E), 4); // R32F
+        assert_eq!(internal_format_bpp(0x881B), 6); // RGB16F
+        assert_eq!(internal_format_bpp(0x881A), 8); // RGBA16F
+        assert_eq!(internal_format_bpp(0x8CAD), 8); // DEPTH32F_STENCIL8
+        assert_eq!(internal_format_bpp(0x8815), 12); // RGB32F
+        assert_eq!(internal_format_bpp(0x8814), 16); // RGBA32F
+    }
+
+    #[test]
+    fn test_36_format_component_bits_all_families() {
+        use crate::tex_meta::{
+            GL_FLOAT_TYPE, GL_INT_TYPE, GL_SIGNED_NORMALIZED, GL_UNSIGNED_INT_TYPE,
+            GL_UNSIGNED_NORMALIZED, format_component_bits,
+        };
+        let rgba8 = format_component_bits(0x8058);
+        assert_eq!((rgba8.r, rgba8.g, rgba8.b, rgba8.a, rgba8.d, rgba8.s), (8, 8, 8, 8, 0, 0));
+        assert_eq!(rgba8.comp_type, GL_UNSIGNED_NORMALIZED);
+
+        let r16_snorm = format_component_bits(0x8F98);
+        assert_eq!((r16_snorm.r, r16_snorm.g), (16, 0));
+        assert_eq!(r16_snorm.comp_type, GL_SIGNED_NORMALIZED);
+
+        let r11g11b10f = format_component_bits(0x8C3A);
+        assert_eq!((r11g11b10f.r, r11g11b10f.g, r11g11b10f.b, r11g11b10f.a), (11, 11, 10, 0));
+        assert_eq!(r11g11b10f.comp_type, GL_FLOAT_TYPE);
+
+        let rgb10a2ui = format_component_bits(0x906F);
+        assert_eq!((rgb10a2ui.r, rgb10a2ui.g, rgb10a2ui.b, rgb10a2ui.a), (10, 10, 10, 2));
+        assert_eq!(rgb10a2ui.comp_type, GL_UNSIGNED_INT_TYPE);
+
+        let rgba32i = format_component_bits(0x8D82);
+        assert_eq!((rgba32i.r, rgba32i.g, rgba32i.b, rgba32i.a), (32, 32, 32, 32));
+        assert_eq!(rgba32i.comp_type, GL_INT_TYPE);
+
+        let d24s8 = format_component_bits(0x88F0);
+        assert_eq!((d24s8.r, d24s8.d, d24s8.s), (0, 24, 8));
+        assert_eq!(d24s8.comp_type, GL_UNSIGNED_NORMALIZED);
+
+        let d32fs8 = format_component_bits(0x8CAD);
+        assert_eq!((d32fs8.d, d32fs8.s), (32, 8));
+        assert_eq!(d32fs8.comp_type, GL_FLOAT_TYPE);
+
+        let zero = format_component_bits(0);
+        assert_eq!((zero.r, zero.d, zero.s, zero.comp_type), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn test_37_eval_tex_level_and_obj_params_mip_and_immutable() {
+        use crate::tex_meta::{
+            GL_FLOAT_TYPE, GclGlTexMeta, eval_tex_level_param, eval_tex_obj_param,
+        };
+        let meta = GclGlTexMeta {
+            active: 1,
+            tex_id: 7,
+            target: 0x0DE1, // GL_TEXTURE_2D
+            internal_format: 0x881A, // GL_RGBA16F
+            width: 256,
+            height: 128,
+            depth: 1,
+            levels: 4,
+            samples: 4,
+            immutable: 1,
+            fixed_sample_locations: 1,
+            ever_bound: 1,
+        };
+        assert_eq!(eval_tex_level_param(Some(&meta), 0, 0x1000), 256); // WIDTH
+        assert_eq!(eval_tex_level_param(Some(&meta), 0, 0x1001), 128); // HEIGHT
+        assert_eq!(eval_tex_level_param(Some(&meta), 1, 0x1000), 128); // mip 1
+        assert_eq!(eval_tex_level_param(Some(&meta), 1, 0x1001), 64);
+        assert_eq!(eval_tex_level_param(Some(&meta), 3, 0x1000), 32); // mip 3
+        assert_eq!(eval_tex_level_param(Some(&meta), 4, 0x1000), 0); // out of immutable range
+        assert_eq!(eval_tex_level_param(Some(&meta), -1, 0x1000), 0); // negative level
+        assert_eq!(eval_tex_level_param(Some(&meta), 0, 0x1003), 0x881A); // INTERNAL_FORMAT
+        assert_eq!(eval_tex_level_param(Some(&meta), 0, 0x805C), 16); // RED_SIZE
+        assert_eq!(eval_tex_level_param(Some(&meta), 0, 0x8C10), GL_FLOAT_TYPE as i32); // RED_TYPE
+        assert_eq!(eval_tex_level_param(Some(&meta), 0, 0x884A), 0); // DEPTH_SIZE
+        assert_eq!(eval_tex_level_param(Some(&meta), 0, 0x8C16), 0); // DEPTH_TYPE
+        assert_eq!(eval_tex_level_param(Some(&meta), 0, 0x9106), 4); // SAMPLES
+        assert_eq!(eval_tex_level_param(Some(&meta), 0, 0x9107), 1); // FIXED_SAMPLE_LOCATIONS
+
+        // 3D texture shrinks depth per mip, 2D_ARRAY does not
+        let tex3d = GclGlTexMeta {
+            target: 0x806F,
+            depth: 16,
+            immutable: 0,
+            ..meta
+        };
+        assert_eq!(eval_tex_level_param(Some(&tex3d), 2, 0x8071), 4);
+        let tex2d_arr = GclGlTexMeta {
+            target: 0x8C1A,
+            depth: 16,
+            immutable: 0,
+            ..meta
+        };
+        assert_eq!(eval_tex_level_param(Some(&tex2d_arr), 2, 0x8071), 16);
+
+        // Object params
+        assert_eq!(eval_tex_obj_param(Some(&meta), 0x2800), 0x2601); // GL_LINEAR
+        assert_eq!(eval_tex_obj_param(Some(&meta), 0x2802), 0x2901); // GL_REPEAT
+        assert_eq!(eval_tex_obj_param(Some(&meta), 0x813D), 3); // MAX_LEVEL = levels - 1
+        assert_eq!(eval_tex_obj_param(Some(&meta), 0x912F), 1); // IMMUTABLE_FORMAT
+        assert_eq!(eval_tex_obj_param(Some(&meta), 0x82DF), 4); // IMMUTABLE_LEVELS
+        assert_eq!(eval_tex_obj_param(Some(&meta), 0x8D45), 0x0DE1); // TEXTURE_TARGET
+        assert_eq!(eval_tex_obj_param(None, 0x813D), 1000);
+    }
+
+    #[test]
+    fn test_38_eval_rbo_param_color_and_depth_stencil() {
+        use crate::tex_meta::{GclGlRboMeta, eval_rbo_param};
+        let rbo = GclGlRboMeta {
+            active: 1,
+            rbo_id: 3,
+            internal_format: 0x88F0, // GL_DEPTH24_STENCIL8
+            width: 1920,
+            height: 1080,
+            samples: 4,
+            ever_bound: 1,
+        };
+        assert_eq!(eval_rbo_param(Some(&rbo), 0x8D42), 1920);
+        assert_eq!(eval_rbo_param(Some(&rbo), 0x8D43), 1080);
+        assert_eq!(eval_rbo_param(Some(&rbo), 0x8D44), 0x88F0);
+        assert_eq!(eval_rbo_param(Some(&rbo), 0x8CAB), 4);
+        assert_eq!(eval_rbo_param(Some(&rbo), 0x8D50), 0); // RED_SIZE
+        assert_eq!(eval_rbo_param(Some(&rbo), 0x8D54), 24); // DEPTH_SIZE
+        assert_eq!(eval_rbo_param(Some(&rbo), 0x8D55), 8); // STENCIL_SIZE
+        assert_eq!(eval_rbo_param(None, 0x8D42), 0);
+    }
+
+    #[test]
+    fn test_39_wgl_attr_fallback_iv_fv_and_choose() {
+        use crate::wgl_attr::{
+            wgl_choose_pixel_format_with_fallback, wgl_default_pixel_format_attrib,
+            wgl_get_pixel_format_attrib_fv_fallback, wgl_get_pixel_format_attrib_iv_fallback,
+        };
+        // Default fallback table
+        assert_eq!(wgl_default_pixel_format_attrib(0x202D), 1); // WGL_DRAW_TO_PBUFFER_ARB
+        assert_eq!(wgl_default_pixel_format_attrib(0x2003), 0x2027); // FULL_ACCELERATION
+        assert_eq!(wgl_default_pixel_format_attrib(0x9999), 0);
+
+        // Query format 1 including fallback-only attribute 0x202D (WGL_DRAW_TO_PBUFFER_ARB)
+        let attrs = [
+            WGL_COLOR_BITS_ARB,
+            WGL_DEPTH_BITS_ARB,
+            WGL_SUPPORT_OPENGL_ARB,
+            0x2003,
+            0x202D,
+            WGL_NUMBER_PIXEL_FORMATS_ARB,
+        ];
+        let mut ivals = [0i32; 6];
+        assert!(wgl_get_pixel_format_attrib_iv_fallback(1, &attrs, &mut ivals));
+        assert_eq!(ivals, [32, 24, 1, 0x2027, 1, PIXEL_FORMAT_COUNT]);
+
+        let mut fvals = [0.0f32; 6];
+        assert!(wgl_get_pixel_format_attrib_fv_fallback(1, &attrs, &mut fvals));
+        assert_eq!(fvals[0], 32.0);
+        assert_eq!(fvals[1], 24.0);
+        assert_eq!(fvals[4], 1.0);
+
+        // Choose with NULL attribs -> fallback to format 1
+        let mut fmts = [0i32; 4];
+        assert_eq!(wgl_choose_pixel_format_with_fallback(None, Some(&mut fmts)), 1);
+        assert_eq!(fmts[0], 1);
+
+        // Choose with impossible requirement -> fallback to format 1
+        let impossible = [WGL_COLOR_BITS_ARB, 256, 0];
+        let mut fmts2 = [0i32; 4];
+        assert_eq!(
+            wgl_choose_pixel_format_with_fallback(Some(&impossible), Some(&mut fmts2)),
+            1
+        );
+        assert_eq!(fmts2[0], 1);
     }
 }

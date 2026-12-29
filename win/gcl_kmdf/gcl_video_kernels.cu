@@ -894,3 +894,704 @@ extern "C" __global__ void k_compact_mbs(
         ((uint32_t *)dst->uv_dc)[t] = ((const uint32_t *)(uv_dc + (size_t)mb_idx * 8))[t];
     }
 }
+
+/* ============================================================================
+ * HEVC / H.265 Main (8-bit) & Main 10 (10-bit) GPU Kernels
+ *   - 16x16 CTU = 4 x 8x8 luma TUs + 4 x 4x4 Cb + 4 x 4x4 Cr TUs
+ *   - Exact ITU-T H.265 8x8 & 4x4 DCT-II, Quant, Dequant, IDCT, Intra_DC
+ *   - Bit-exact closed-loop VRAM reconstruction (zero drift vs FFmpeg)
+ * ============================================================================ */
+
+__device__ __constant__ int c_hevc_quant[6] = { 26214, 23302, 20560, 18396, 16384, 14564 };
+__device__ __constant__ int c_hevc_dequant[6] = { 40, 45, 51, 57, 64, 72 };
+__device__ __constant__ uint8_t c_hevc_qpc[14] = { 29, 30, 31, 32, 33, 33, 34, 34, 35, 35, 36, 36, 37, 37 };
+
+__device__ __forceinline__ int hevc_clip_bd(int v, int max_val) {
+    return v < 0 ? 0 : (v > max_val ? max_val : v);
+}
+
+__device__ __forceinline__ int hevc_clip_i16(int v) {
+    return v < -32768 ? -32768 : (v > 32767 ? 32767 : v);
+}
+
+__device__ __forceinline__ int hevc_chroma_qp(int qp_y, int qp_bd_offset) {
+    int qpi = qp_y;
+    if (qpi < -qp_bd_offset) qpi = -qp_bd_offset;
+    if (qpi > 57) qpi = 57;
+    int qpc;
+    if (qpi < 30) qpc = qpi;
+    else if (qpi > 43) qpc = qpi - 6;
+    else qpc = (int)c_hevc_qpc[qpi - 30];
+    return qpc + qp_bd_offset;
+}
+
+__device__ __forceinline__ int hevc_read_in_sample(
+    const uint8_t *plane, int pitch_bytes, int y, int x, int is_10bit, int is_p010_in) {
+    if (is_p010_in) {
+        const uint16_t *row = (const uint16_t *)(plane + (size_t)y * (size_t)pitch_bytes);
+        int v = (int)row[x];
+        return is_10bit ? (v >> 6) : (v >> 8);
+    }
+    int v = (int)plane[(size_t)y * (size_t)pitch_bytes + (size_t)x];
+    return is_10bit ? (v << 2) : v;
+}
+
+__device__ __forceinline__ int hevc_read_ref_sample(
+    const uint8_t *plane, int pitch_bytes, int y, int x, int is_10bit) {
+    if (is_10bit) {
+        const uint16_t *row = (const uint16_t *)(plane + (size_t)y * (size_t)pitch_bytes);
+        return (int)row[x];
+    }
+    return (int)plane[(size_t)y * (size_t)pitch_bytes + (size_t)x];
+}
+
+__device__ __forceinline__ void hevc_write_sample(
+    uint8_t *plane, int pitch_bytes, int y, int x, int val, int is_10bit) {
+    if (is_10bit) {
+        uint16_t *row = (uint16_t *)(plane + (size_t)y * (size_t)pitch_bytes);
+        row[x] = (uint16_t)val;
+    } else {
+        plane[(size_t)y * (size_t)pitch_bytes + (size_t)x] = (uint8_t)val;
+    }
+}
+
+/* 8x8 forward DCT-II + Quant + Dequant + Inverse DCT-II in shared memory (threads 0..31). */
+__device__ __forceinline__ void hevc_block8x8_xform_recon(
+    int s_buf[64],      /* in: residual[64], out: recon_residual[64] */
+    int s_tmp[64],
+    int16_t *out_q,
+    int qp_prime,
+    int bit_depth,
+    int is_inter,
+    int t) {
+    /* 1. Forward 1D horizontal (threads 0..7) */
+    int sh1 = 2 + (bit_depth - 8); /* log2N - 1 + bd - 8 */
+    int add1 = 1 << (sh1 - 1);
+    if (t < 8) {
+        int r = t * 8;
+        int e0 = s_buf[r + 0] + s_buf[r + 7];
+        int e1 = s_buf[r + 1] + s_buf[r + 6];
+        int e2 = s_buf[r + 2] + s_buf[r + 5];
+        int e3 = s_buf[r + 3] + s_buf[r + 4];
+        int ee0 = e0 + e3, ee1 = e1 + e2;
+        int eo0 = e0 - e3, eo1 = e1 - e2;
+        int o0 = s_buf[r + 0] - s_buf[r + 7];
+        int o1 = s_buf[r + 1] - s_buf[r + 6];
+        int o2 = s_buf[r + 2] - s_buf[r + 5];
+        int o3 = s_buf[r + 3] - s_buf[r + 4];
+        s_tmp[r + 0] = (64 * ee0 + 64 * ee1 + add1) >> sh1;
+        s_tmp[r + 4] = (64 * ee0 - 64 * ee1 + add1) >> sh1;
+        s_tmp[r + 2] = (83 * eo0 + 36 * eo1 + add1) >> sh1;
+        s_tmp[r + 6] = (36 * eo0 - 83 * eo1 + add1) >> sh1;
+        s_tmp[r + 1] = (89 * o0 + 75 * o1 + 50 * o2 + 18 * o3 + add1) >> sh1;
+        s_tmp[r + 3] = (75 * o0 - 18 * o1 - 89 * o2 - 50 * o3 + add1) >> sh1;
+        s_tmp[r + 5] = (50 * o0 - 89 * o1 + 18 * o2 + 75 * o3 + add1) >> sh1;
+        s_tmp[r + 7] = (18 * o0 - 50 * o1 + 75 * o2 - 89 * o3 + add1) >> sh1;
+    }
+    __syncthreads();
+
+    /* 2. Forward 1D vertical (threads 0..7) */
+    const int sh2 = 9; /* log2N + 6 */
+    const int add2 = 256;
+    if (t < 8) {
+        int c = t;
+        int e0 = s_tmp[0 * 8 + c] + s_tmp[7 * 8 + c];
+        int e1 = s_tmp[1 * 8 + c] + s_tmp[6 * 8 + c];
+        int e2 = s_tmp[2 * 8 + c] + s_tmp[5 * 8 + c];
+        int e3 = s_tmp[3 * 8 + c] + s_tmp[4 * 8 + c];
+        int ee0 = e0 + e3, ee1 = e1 + e2;
+        int eo0 = e0 - e3, eo1 = e1 - e2;
+        int o0 = s_tmp[0 * 8 + c] - s_tmp[7 * 8 + c];
+        int o1 = s_tmp[1 * 8 + c] - s_tmp[6 * 8 + c];
+        int o2 = s_tmp[2 * 8 + c] - s_tmp[5 * 8 + c];
+        int o3 = s_tmp[3 * 8 + c] - s_tmp[4 * 8 + c];
+        s_buf[0 * 8 + c] = (64 * ee0 + 64 * ee1 + add2) >> sh2;
+        s_buf[4 * 8 + c] = (64 * ee0 - 64 * ee1 + add2) >> sh2;
+        s_buf[2 * 8 + c] = (83 * eo0 + 36 * eo1 + add2) >> sh2;
+        s_buf[6 * 8 + c] = (36 * eo0 - 83 * eo1 + add2) >> sh2;
+        s_buf[1 * 8 + c] = (89 * o0 + 75 * o1 + 50 * o2 + 18 * o3 + add2) >> sh2;
+        s_buf[3 * 8 + c] = (75 * o0 - 18 * o1 - 89 * o2 - 50 * o3 + add2) >> sh2;
+        s_buf[5 * 8 + c] = (50 * o0 - 89 * o1 + 18 * o2 + 75 * o3 + add2) >> sh2;
+        s_buf[7 * 8 + c] = (18 * o0 - 50 * o1 + 75 * o2 - 89 * o3 + add2) >> sh2;
+    }
+    __syncthreads();
+
+    /* 3. Quantize + Dequantize (all 32 threads, 2 coeffs each) */
+    int qmod = qp_prime % 6;
+    int qdiv = qp_prime / 6;
+    int qbits = 26 - bit_depth + qdiv; /* 29 - 3 - bd + qp/6 */
+    int qscale = c_hevc_quant[qmod];
+    int f_rnd = is_inter ? ((1 << qbits) / 6) : ((1 << qbits) / 3);
+    int dscale = c_hevc_dequant[qmod];
+    int dshift = bit_depth - 6; /* bd + 3 - 9 = 2 (8-bit) or 4 (10-bit) */
+    int dadd = 1 << (dshift - 1);
+
+    for (int i = t; i < 64; i += 32) {
+        int v = s_buf[i];
+        int av = v < 0 ? -v : v;
+        int q = (int)(((int64_t)av * qscale + f_rnd) >> qbits);
+        if (q > 32767) q = 32767;
+        int sq = v < 0 ? -q : q;
+        out_q[i] = (int16_t)sq;
+        int dq = hevc_clip_i16((((sq * dscale) << qdiv) + dadd) >> dshift);
+        s_buf[i] = dq;
+    }
+    __syncthreads();
+
+    /* 4. Inverse 1D vertical (ITU-T H.265 8.6.4: columns first, shift=7, clip i16) */
+    if (t < 8) {
+        int c = t;
+        int c0 = s_buf[0 * 8 + c], c1 = s_buf[1 * 8 + c];
+        int c2 = s_buf[2 * 8 + c], c3 = s_buf[3 * 8 + c];
+        int c4 = s_buf[4 * 8 + c], c5 = s_buf[5 * 8 + c];
+        int c6 = s_buf[6 * 8 + c], c7 = s_buf[7 * 8 + c];
+        int ee0 = 64 * c0 + 64 * c4, ee1 = 64 * c0 - 64 * c4;
+        int eo0 = 83 * c2 + 36 * c6, eo1 = 36 * c2 - 83 * c6;
+        int e0 = ee0 + eo0, e1 = ee1 + eo1, e2 = ee1 - eo1, e3 = ee0 - eo0;
+        int o0 = 89 * c1 + 75 * c3 + 50 * c5 + 18 * c7;
+        int o1 = 75 * c1 - 18 * c3 - 89 * c5 - 50 * c7;
+        int o2 = 50 * c1 - 89 * c3 + 18 * c5 + 75 * c7;
+        int o3 = 18 * c1 - 50 * c3 + 75 * c5 - 89 * c7;
+        s_tmp[0 * 8 + c] = hevc_clip_i16((e0 + o0 + 64) >> 7);
+        s_tmp[1 * 8 + c] = hevc_clip_i16((e1 + o1 + 64) >> 7);
+        s_tmp[2 * 8 + c] = hevc_clip_i16((e2 + o2 + 64) >> 7);
+        s_tmp[3 * 8 + c] = hevc_clip_i16((e3 + o3 + 64) >> 7);
+        s_tmp[4 * 8 + c] = hevc_clip_i16((e3 - o3 + 64) >> 7);
+        s_tmp[5 * 8 + c] = hevc_clip_i16((e2 - o2 + 64) >> 7);
+        s_tmp[6 * 8 + c] = hevc_clip_i16((e1 - o1 + 64) >> 7);
+        s_tmp[7 * 8 + c] = hevc_clip_i16((e0 - o0 + 64) >> 7);
+    }
+    __syncthreads();
+
+    /* 5. Inverse 1D horizontal (shift = 20 - bit_depth) */
+    int ish2 = 20 - bit_depth;
+    int iadd2 = 1 << (ish2 - 1);
+    if (t < 8) {
+        int r = t * 8;
+        int c0 = s_tmp[r + 0], c1 = s_tmp[r + 1];
+        int c2 = s_tmp[r + 2], c3 = s_tmp[r + 3];
+        int c4 = s_tmp[r + 4], c5 = s_tmp[r + 5];
+        int c6 = s_tmp[r + 6], c7 = s_tmp[r + 7];
+        int ee0 = 64 * c0 + 64 * c4, ee1 = 64 * c0 - 64 * c4;
+        int eo0 = 83 * c2 + 36 * c6, eo1 = 36 * c2 - 83 * c6;
+        int e0 = ee0 + eo0, e1 = ee1 + eo1, e2 = ee1 - eo1, e3 = ee0 - eo0;
+        int o0 = 89 * c1 + 75 * c3 + 50 * c5 + 18 * c7;
+        int o1 = 75 * c1 - 18 * c3 - 89 * c5 - 50 * c7;
+        int o2 = 50 * c1 - 89 * c3 + 18 * c5 + 75 * c7;
+        int o3 = 18 * c1 - 50 * c3 + 75 * c5 - 89 * c7;
+        s_buf[r + 0] = (e0 + o0 + iadd2) >> ish2;
+        s_buf[r + 1] = (e1 + o1 + iadd2) >> ish2;
+        s_buf[r + 2] = (e2 + o2 + iadd2) >> ish2;
+        s_buf[r + 3] = (e3 + o3 + iadd2) >> ish2;
+        s_buf[r + 4] = (e3 - o3 + iadd2) >> ish2;
+        s_buf[r + 5] = (e2 - o2 + iadd2) >> ish2;
+        s_buf[r + 6] = (e1 - o1 + iadd2) >> ish2;
+        s_buf[r + 7] = (e0 - o0 + iadd2) >> ish2;
+    }
+    __syncthreads();
+}
+
+/* 4x4 chroma forward DCT-II + Quant + Dequant + Inverse DCT-II (single thread per 4x4 block). */
+__device__ __forceinline__ void hevc_block4x4_xform_recon_1t(
+    int x[16],
+    int16_t *out_q,
+    int qp_prime,
+    int bit_depth,
+    int is_inter) {
+    int tmp[16];
+    int sh1 = 1 + (bit_depth - 8);
+    int add1 = 1 << (sh1 - 1);
+    for (int r = 0; r < 4; r++) {
+        int i = r * 4;
+        int e0 = x[i + 0] + x[i + 3], e1 = x[i + 1] + x[i + 2];
+        int o0 = x[i + 0] - x[i + 3], o1 = x[i + 1] - x[i + 2];
+        tmp[i + 0] = (64 * e0 + 64 * e1 + add1) >> sh1;
+        tmp[i + 2] = (64 * e0 - 64 * e1 + add1) >> sh1;
+        tmp[i + 1] = (83 * o0 + 36 * o1 + add1) >> sh1;
+        tmp[i + 3] = (36 * o0 - 83 * o1 + add1) >> sh1;
+    }
+    int coeff[16];
+    for (int c = 0; c < 4; c++) {
+        int e0 = tmp[0 + c] + tmp[12 + c], e1 = tmp[4 + c] + tmp[8 + c];
+        int o0 = tmp[0 + c] - tmp[12 + c], o1 = tmp[4 + c] - tmp[8 + c];
+        coeff[0 + c]  = (64 * e0 + 64 * e1 + 128) >> 8;
+        coeff[8 + c]  = (64 * e0 - 64 * e1 + 128) >> 8;
+        coeff[4 + c]  = (83 * o0 + 36 * o1 + 128) >> 8;
+        coeff[12 + c] = (36 * o0 - 83 * o1 + 128) >> 8;
+    }
+
+    int qmod = qp_prime % 6;
+    int qdiv = qp_prime / 6;
+    int qbits = 27 - bit_depth + qdiv; /* 29 - 2 - bd + qp/6 */
+    int qscale = c_hevc_quant[qmod];
+    int f_rnd = is_inter ? ((1 << qbits) / 6) : ((1 << qbits) / 3);
+    int dscale = c_hevc_dequant[qmod];
+    int dshift = bit_depth - 7; /* bd + 2 - 9 = 1 (8-bit) or 3 (10-bit) */
+    int dadd = 1 << (dshift - 1);
+
+    for (int i = 0; i < 16; i++) {
+        int v = coeff[i];
+        int av = v < 0 ? -v : v;
+        int q = (int)(((int64_t)av * qscale + f_rnd) >> qbits);
+        if (q > 32767) q = 32767;
+        int sq = v < 0 ? -q : q;
+        out_q[i] = (int16_t)sq;
+        coeff[i] = hevc_clip_i16((((sq * dscale) << qdiv) + dadd) >> dshift);
+    }
+
+    /* Inverse 1D vertical (shift=7, clip i16) */
+    for (int c = 0; c < 4; c++) {
+        int c0 = coeff[0 + c], c1 = coeff[4 + c], c2 = coeff[8 + c], c3 = coeff[12 + c];
+        int e0 = 64 * c0 + 64 * c2, e1 = 64 * c0 - 64 * c2;
+        int o0 = 83 * c1 + 36 * c3, o1 = 36 * c1 - 83 * c3;
+        tmp[0 + c]  = hevc_clip_i16((e0 + o0 + 64) >> 7);
+        tmp[4 + c]  = hevc_clip_i16((e1 + o1 + 64) >> 7);
+        tmp[8 + c]  = hevc_clip_i16((e1 - o1 + 64) >> 7);
+        tmp[12 + c] = hevc_clip_i16((e0 - o0 + 64) >> 7);
+    }
+    /* Inverse 1D horizontal (shift = 20 - bit_depth) */
+    int ish2 = 20 - bit_depth;
+    int iadd2 = 1 << (ish2 - 1);
+    for (int r = 0; r < 4; r++) {
+        int i = r * 4;
+        int c0 = tmp[i + 0], c1 = tmp[i + 1], c2 = tmp[i + 2], c3 = tmp[i + 3];
+        int e0 = 64 * c0 + 64 * c2, e1 = 64 * c0 - 64 * c2;
+        int o0 = 83 * c1 + 36 * c3, o1 = 36 * c1 - 83 * c3;
+        x[i + 0] = (e0 + o0 + iadd2) >> ish2;
+        x[i + 1] = (e1 + o1 + iadd2) >> ish2;
+        x[i + 2] = (e1 - o1 + iadd2) >> ish2;
+        x[i + 3] = (e0 - o0 + iadd2) >> ish2;
+    }
+}
+
+/* HEVC Intra row kernel: 1 CTA per CTU row (blockIdx.x = ctu_y, 32 threads).
+ * Exact closed-loop HEVC Intra_DC (with luma 8x8 DC boundary filter) + 8x8/4x4 DCT/Quant/IDCT. */
+extern "C" __global__ void k_hevc_enc_intra_row(
+    const uint8_t *__restrict__ in_y,
+    int in_y_pitch,
+    const uint8_t *__restrict__ in_uv,
+    int in_uv_pitch,
+    uint8_t *__restrict__ ref_y,
+    int ref_y_pitch,
+    uint8_t *__restrict__ ref_uv,
+    int ref_uv_pitch,
+    int16_t *__restrict__ out_y_q,
+    int16_t *__restrict__ out_uv_q,
+    int mb_w,
+    int mb_h,
+    int w,
+    int h,
+    int qp,
+    int bit_depth,
+    int is_p010_in) {
+    int ctu_y = (int)blockIdx.x;
+    if (ctu_y >= mb_h) return;
+    int t = (int)threadIdx.x;
+    int is_10 = (bit_depth >= 10) ? 1 : 0;
+    int max_val = (1 << bit_depth) - 1;
+    int mid_val = 1 << (bit_depth - 1);
+    int qp_bd_off = (bit_depth - 8) * 6;
+    int qp_y_prime = qp + qp_bd_off;
+    int qp_c_prime = hevc_chroma_qp(qp, qp_bd_off);
+    int cw = w >> 1, ch = h >> 1;
+
+    __shared__ int s_left_y[16];
+    __shared__ int s_left_u[8];
+    __shared__ int s_left_v[8];
+    __shared__ int s_ctu_y[16][16];
+    __shared__ int s_buf[64];
+    __shared__ int s_tmp[64];
+    __shared__ int s_pred[64];
+
+    for (int ctu_x = 0; ctu_x < mb_w; ctu_x++) {
+        int ctu_idx = ctu_y * mb_w + ctu_x;
+        int bx0 = ctu_x * 16;
+        int by0 = ctu_y * 16;
+
+        /* 4 x 8x8 Luma TUs: b=0 (TL), 1 (TR), 2 (BL), 3 (BR) */
+        for (int b = 0; b < 4; b++) {
+            int ox = (b & 1) * 8;
+            int oy = (b >> 1) * 8;
+            int has_left = (ox > 0) || (ctu_x > 0);
+            int has_top  = (oy > 0); /* above CTU row is always unavailable in independent row slices */
+
+            /* Build exact HEVC Intra_DC prediction (ITU-T H.265 8.4.4.2.5) */
+            if (t == 0) {
+                int p_left[8], p_top[8];
+                int dc = mid_val;
+                if (has_left && has_top) {
+                    int sum = 0;
+                    for (int i = 0; i < 8; i++) {
+                        p_left[i] = (ox > 0) ? s_ctu_y[oy + i][ox - 1] : s_left_y[oy + i];
+                        p_top[i]  = s_ctu_y[oy - 1][ox + i];
+                        sum += p_left[i] + p_top[i];
+                    }
+                    dc = (sum + 8) >> 4;
+                } else if (has_left) {
+                    int sum = 0;
+                    for (int i = 0; i < 8; i++) {
+                        p_left[i] = (ox > 0) ? s_ctu_y[oy + i][ox - 1] : s_left_y[oy + i];
+                        p_top[i]  = p_left[0]; /* unused when !has_top, wait: in H.265 unavailable ref samples are substituted! */
+                        sum += p_left[i];
+                    }
+                    /* ITU-T H.265 8.4.4.2.2 Reference sample substitution:
+                     * When left is available and top is unavailable, p[-1][-1] and p[0..7][-1] = p[-1][0]! */
+                    int sub = p_left[0];
+                    for (int i = 0; i < 8; i++) p_top[i] = sub;
+                    dc = (sum + 8 * sub + 8) >> 4;
+                } else {
+                    /* Neither left nor top available: all ref samples = mid_val */
+                    for (int i = 0; i < 8; i++) {
+                        p_left[i] = mid_val;
+                        p_top[i]  = mid_val;
+                    }
+                    dc = mid_val;
+                }
+
+                /* Fill 8x8 prediction with exact HEVC luma DC boundary filter (nTbS = 8 < 32) */
+                for (int r = 0; r < 8; r++) {
+                    for (int c = 0; c < 8; c++) {
+                        s_pred[r * 8 + c] = dc;
+                    }
+                }
+                s_pred[0] = (p_left[0] + 2 * dc + p_top[0] + 2) >> 2;
+                for (int c = 1; c < 8; c++) {
+                    s_pred[c] = (p_top[c] + 3 * dc + 2) >> 2;
+                }
+                for (int r = 1; r < 8; r++) {
+                    s_pred[r * 8] = (p_left[r] + 3 * dc + 2) >> 2;
+                }
+            }
+            __syncthreads();
+
+            /* Load input 8x8 block & subtract prediction */
+            for (int i = t; i < 64; i += 32) {
+                int r = i >> 3, c = i & 7;
+                int sy = gcl_clamp_i(by0 + oy + r, h - 1);
+                int sx = gcl_clamp_i(bx0 + ox + c, w - 1);
+                int pix = hevc_read_in_sample(in_y, in_y_pitch, sy, sx, is_10, is_p010_in);
+                s_buf[i] = pix - s_pred[i];
+            }
+            __syncthreads();
+
+            hevc_block8x8_xform_recon(
+                s_buf, s_tmp,
+                out_y_q + (size_t)ctu_idx * 256 + b * 64,
+                qp_y_prime, bit_depth, 0, t);
+
+            /* Reconstruct & store to shared CTU + VRAM ref_y */
+            for (int i = t; i < 64; i += 32) {
+                int r = i >> 3, c = i & 7;
+                int rec = hevc_clip_bd(s_pred[i] + s_buf[i], max_val);
+                s_ctu_y[oy + r][ox + c] = rec;
+                hevc_write_sample(ref_y, ref_y_pitch, by0 + oy + r, bx0 + ox + c, rec, is_10);
+            }
+            __syncthreads();
+        }
+
+        if (t < 16) {
+            s_left_y[t] = s_ctu_y[t][15];
+        }
+
+        /* Chroma: 4 x 4x4 Cb (thread 0) and 4 x 4x4 Cr (thread 1) in parallel! */
+        if (t < 2) {
+            int is_v = t;
+            int *s_left_c = is_v ? s_left_v : s_left_u;
+            int ctu_c[8][8];
+            int cbx0 = ctu_x * 8;
+            int cby0 = ctu_y * 8;
+
+            for (int b = 0; b < 4; b++) {
+                int ox = (b & 1) * 4;
+                int oy = (b >> 1) * 4;
+                int has_left = (ox > 0) || (ctu_x > 0);
+                int has_top  = (oy > 0);
+
+                int dc = mid_val;
+                if (has_left && has_top) {
+                    int sum = 0;
+                    for (int i = 0; i < 4; i++) {
+                        int pl = (ox > 0) ? ctu_c[oy + i][ox - 1] : s_left_c[oy + i];
+                        int pt = ctu_c[oy - 1][ox + i];
+                        sum += pl + pt;
+                    }
+                    dc = (sum + 4) >> 3;
+                } else if (has_left) {
+                    int sum = 0;
+                    int p0 = (ox > 0) ? ctu_c[oy][ox - 1] : s_left_c[oy];
+                    for (int i = 0; i < 4; i++) {
+                        sum += (ox > 0) ? ctu_c[oy + i][ox - 1] : s_left_c[oy + i];
+                    }
+                    /* Reference substitution: top samples = p_left[0] */
+                    dc = (sum + 4 * p0 + 4) >> 3;
+                }
+
+                int blk[16];
+                for (int r = 0; r < 4; r++) {
+                    int sy = gcl_clamp_i(cby0 + oy + r, ch - 1);
+                    for (int c = 0; c < 4; c++) {
+                        int sx = gcl_clamp_i(cbx0 + ox + c, cw - 1);
+                        int pix = hevc_read_in_sample(in_uv, in_uv_pitch, sy, sx * 2 + is_v, is_10, is_p010_in);
+                        blk[r * 4 + c] = pix - dc;
+                    }
+                }
+
+                hevc_block4x4_xform_recon_1t(
+                    blk,
+                    out_uv_q + (size_t)ctu_idx * 128 + is_v * 64 + b * 16,
+                    qp_c_prime, bit_depth, 0);
+
+                for (int r = 0; r < 4; r++) {
+                    for (int c = 0; c < 4; c++) {
+                        int rec = hevc_clip_bd(dc + blk[r * 4 + c], max_val);
+                        ctu_c[oy + r][ox + c] = rec;
+                        hevc_write_sample(ref_uv, ref_uv_pitch, cby0 + oy + r, (cbx0 + ox + c) * 2 + is_v, rec, is_10);
+                    }
+                }
+            }
+            for (int r = 0; r < 8; r++) {
+                s_left_c[r] = ctu_c[r][7];
+            }
+        }
+        __syncthreads();
+    }
+}
+
+/* HEVC Inter P-frame kernel: 1 CTA per 16x16 CTU (full GPU parallelism!).
+ * Performs 3-step even-pel ME, skip decision, 8x8/4x4 residual DCT/Quant/IDCT,
+ * and writes bit-exact reconstructed CTU into recon_y / recon_uv in one pass. */
+extern "C" __global__ void k_hevc_enc_inter_p16x16(
+    const uint8_t *__restrict__ cur_y,
+    int cur_y_pitch,
+    const uint8_t *__restrict__ cur_uv,
+    int cur_uv_pitch,
+    const uint8_t *__restrict__ ref_y,
+    int ref_y_pitch,
+    const uint8_t *__restrict__ ref_uv,
+    int ref_uv_pitch,
+    uint8_t *__restrict__ recon_y,
+    int recon_y_pitch,
+    uint8_t *__restrict__ recon_uv,
+    int recon_uv_pitch,
+    int16_t *__restrict__ out_y_q,
+    int16_t *__restrict__ out_uv_q,
+    uint8_t *__restrict__ out_mode,
+    int16_t *__restrict__ out_mv,
+    int mb_w,
+    int mb_h,
+    int w,
+    int h,
+    int qp,
+    int thr_skip_y,
+    int thr_skip_uv,
+    int bit_depth,
+    int is_p010_in) {
+    int ctu_idx = (int)blockIdx.x;
+    if (ctu_idx >= mb_w * mb_h) return;
+    int t = (int)threadIdx.x;
+    int ctu_x = ctu_idx % mb_w;
+    int ctu_y = ctu_idx / mb_w;
+    int bx0 = ctu_x * 16;
+    int by0 = ctu_y * 16;
+    int coded_w = mb_w * 16, coded_h = mb_h * 16;
+    int cw = w >> 1, ch = h >> 1;
+    int coded_cw = coded_w >> 1, coded_ch = coded_h >> 1;
+    int is_10 = (bit_depth >= 10) ? 1 : 0;
+    int max_val = (1 << bit_depth) - 1;
+    int qp_bd_off = (bit_depth - 8) * 6;
+    int qp_y_prime = qp + qp_bd_off;
+    int qp_c_prime = hevc_chroma_qp(qp, qp_bd_off);
+
+    __shared__ int s_cur[16][16];
+    __shared__ int s_tmp_red[32];
+    __shared__ int s_buf[64];
+    __shared__ int s_tmp[64];
+    __shared__ int s_pred[64];
+    __shared__ int s_best_dx, s_best_dy, s_best_sad, s_mode;
+
+    /* Load 16x16 current luma into shared memory */
+    if (t < 16) {
+        int sy = gcl_clamp_i(by0 + t, h - 1);
+        for (int c = 0; c < 16; c++) {
+            s_cur[t][c] = hevc_read_in_sample(cur_y, cur_y_pitch, sy, gcl_clamp_i(bx0 + c, w - 1), is_10, is_p010_in);
+        }
+    }
+    __syncthreads();
+
+    /* Step 0: Zero-MV SAD (Y + UV) */
+    int z_y = 0, z_uv = 0;
+    if (t < 16) {
+        for (int c = 0; c < 16; c++) {
+            int rv = hevc_read_ref_sample(ref_y, ref_y_pitch, by0 + t, bx0 + c, is_10);
+            int d = s_cur[t][c] - rv;
+            z_y += (d < 0 ? -d : d);
+        }
+    }
+    if (t < 8) {
+        int sy = gcl_clamp_i(ctu_y * 8 + t, ch - 1);
+        int rsy = ctu_y * 8 + t;
+        for (int c = 0; c < 8; c++) {
+            int cx = gcl_clamp_i(ctu_x * 8 + c, cw - 1);
+            int rcx = ctu_x * 8 + c;
+            int cu = hevc_read_in_sample(cur_uv, cur_uv_pitch, sy, cx * 2 + 0, is_10, is_p010_in);
+            int cv = hevc_read_in_sample(cur_uv, cur_uv_pitch, sy, cx * 2 + 1, is_10, is_p010_in);
+            int ru = hevc_read_ref_sample(ref_uv, ref_uv_pitch, rsy, rcx * 2 + 0, is_10);
+            int rv = hevc_read_ref_sample(ref_uv, ref_uv_pitch, rsy, rcx * 2 + 1, is_10);
+            int du = cu - ru, dv = cv - rv;
+            z_uv += (du < 0 ? -du : du) + (dv < 0 ? -dv : dv);
+        }
+    }
+    s_tmp_red[t] = z_y;
+    __syncthreads();
+    if (t == 0) {
+        int acc = 0;
+        for (int i = 0; i < 16; i++) acc += s_tmp_red[i];
+        s_best_sad = acc;
+        s_best_dx = 0;
+        s_best_dy = 0;
+    }
+    __syncthreads();
+    s_tmp_red[t] = z_uv;
+    __syncthreads();
+    if (t == 0) {
+        int acc = 0;
+        for (int i = 0; i < 8; i++) acc += s_tmp_red[i];
+        s_mode = (s_best_sad <= thr_skip_y && acc <= thr_skip_uv) ? 1 : 2;
+    }
+    __syncthreads();
+
+    if (s_mode == 1) {
+        if (t == 0) {
+            out_mode[ctu_idx] = 1;
+            out_mv[ctu_idx * 2 + 0] = 0;
+            out_mv[ctu_idx * 2 + 1] = 0;
+        }
+        /* Copy ref -> recon for skipped CTU */
+        if (t < 16) {
+            for (int c = 0; c < 16; c++) {
+                int v = hevc_read_ref_sample(ref_y, ref_y_pitch, by0 + t, bx0 + c, is_10);
+                hevc_write_sample(recon_y, recon_y_pitch, by0 + t, bx0 + c, v, is_10);
+            }
+        }
+        if (t < 8) {
+            int rsy = ctu_y * 8 + t;
+            for (int c = 0; c < 8; c++) {
+                int rcx = ctu_x * 8 + c;
+                int u = hevc_read_ref_sample(ref_uv, ref_uv_pitch, rsy, rcx * 2 + 0, is_10);
+                int v = hevc_read_ref_sample(ref_uv, ref_uv_pitch, rsy, rcx * 2 + 1, is_10);
+                hevc_write_sample(recon_uv, recon_uv_pitch, rsy, rcx * 2 + 0, u, is_10);
+                hevc_write_sample(recon_uv, recon_uv_pitch, rsy, rcx * 2 + 1, v, is_10);
+            }
+        }
+        return;
+    }
+
+    /* Step 1: 3-step even-pel Motion Estimation ([-16..+16], exact integer UV) */
+    const int d_offs[9][2] = {
+        { 0, 0 }, { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 },
+        { -1, -1 }, { 1, -1 }, { -1, 1 }, { 1, 1 }
+    };
+    int mv_pen_shift = bit_depth - 8;
+    for (int step = 8; step >= 2; step >>= 1) {
+        int cand_sad = 0x3fffffff;
+        if (t < 9) {
+            int cdx = s_best_dx + d_offs[t][0] * step;
+            int cdy = s_best_dy + d_offs[t][1] * step;
+            if (cdx >= -16 && cdx <= 16 && cdy >= -16 && cdy <= 16) {
+                int sad = (cdx != 0 || cdy != 0)
+                    ? ((8 + ((cdx < 0 ? -cdx : cdx) + (cdy < 0 ? -cdy : cdy))) << mv_pen_shift)
+                    : 0;
+                for (int r = 0; r < 16; r++) {
+                    int rsy = gcl_clamp_i(by0 + cdy + r, coded_h - 1);
+                    for (int c = 0; c < 16; c++) {
+                        int rsx = gcl_clamp_i(bx0 + cdx + c, coded_w - 1);
+                        int d = s_cur[r][c] - hevc_read_ref_sample(ref_y, ref_y_pitch, rsy, rsx, is_10);
+                        sad += (d < 0 ? -d : d);
+                    }
+                }
+                cand_sad = sad;
+            }
+        }
+        s_tmp_red[t] = cand_sad;
+        __syncthreads();
+        if (t == 0) {
+            int bi = -1, bs = s_best_sad;
+            for (int i = 0; i < 9; i++) {
+                if (s_tmp_red[i] < bs) { bs = s_tmp_red[i]; bi = i; }
+            }
+            if (bi >= 0) {
+                s_best_sad = bs;
+                s_best_dx += d_offs[bi][0] * step;
+                s_best_dy += d_offs[bi][1] * step;
+            }
+        }
+        __syncthreads();
+    }
+
+    int dx = s_best_dx, dy = s_best_dy;
+    if (t == 0) {
+        out_mode[ctu_idx] = 2;
+        out_mv[ctu_idx * 2 + 0] = (int16_t)(dx << 2);
+        out_mv[ctu_idx * 2 + 1] = (int16_t)(dy << 2);
+    }
+
+    /* Step 2: 4 x 8x8 Luma residual DCT/Quant/IDCT + Recon */
+    for (int b = 0; b < 4; b++) {
+        int ox = (b & 1) * 8;
+        int oy = (b >> 1) * 8;
+        for (int i = t; i < 64; i += 32) {
+            int r = i >> 3, c = i & 7;
+            int rsy = gcl_clamp_i(by0 + oy + dy + r, coded_h - 1);
+            int rsx = gcl_clamp_i(bx0 + ox + dx + c, coded_w - 1);
+            int pv = hevc_read_ref_sample(ref_y, ref_y_pitch, rsy, rsx, is_10);
+            s_pred[i] = pv;
+            s_buf[i] = s_cur[oy + r][ox + c] - pv;
+        }
+        __syncthreads();
+
+        hevc_block8x8_xform_recon(
+            s_buf, s_tmp,
+            out_y_q + (size_t)ctu_idx * 256 + b * 64,
+            qp_y_prime, bit_depth, 1, t);
+
+        for (int i = t; i < 64; i += 32) {
+            int r = i >> 3, c = i & 7;
+            int rec = hevc_clip_bd(s_pred[i] + s_buf[i], max_val);
+            hevc_write_sample(recon_y, recon_y_pitch, by0 + oy + r, bx0 + ox + c, rec, is_10);
+        }
+        __syncthreads();
+    }
+
+    /* Step 3: 4 x 4x4 Cb + 4 x 4x4 Cr (8 threads: t=0..3 Cb, t=4..7 Cr) */
+    if (t < 8) {
+        int is_v = (t >= 4) ? 1 : 0;
+        int b = t & 3;
+        int ox = (b & 1) * 4;
+        int oy = (b >> 1) * 4;
+        int cdx = dx >> 1, cdy = dy >> 1;
+        int cbx0 = ctu_x * 8, cby0 = ctu_y * 8;
+        int pred[16], blk[16];
+        for (int r = 0; r < 4; r++) {
+            int sy = gcl_clamp_i(cby0 + oy + r, ch - 1);
+            int rsy = gcl_clamp_i(cby0 + oy + cdy + r, coded_ch - 1);
+            for (int c = 0; c < 4; c++) {
+                int sx = gcl_clamp_i(cbx0 + ox + c, cw - 1);
+                int rsx = gcl_clamp_i(cbx0 + ox + cdx + c, coded_cw - 1);
+                int cv = hevc_read_in_sample(cur_uv, cur_uv_pitch, sy, sx * 2 + is_v, is_10, is_p010_in);
+                int pv = hevc_read_ref_sample(ref_uv, ref_uv_pitch, rsy, rsx * 2 + is_v, is_10);
+                pred[r * 4 + c] = pv;
+                blk[r * 4 + c] = cv - pv;
+            }
+        }
+        hevc_block4x4_xform_recon_1t(
+            blk,
+            out_uv_q + (size_t)ctu_idx * 128 + is_v * 64 + b * 16,
+            qp_c_prime, bit_depth, 1);
+        for (int r = 0; r < 4; r++) {
+            for (int c = 0; c < 4; c++) {
+                int rec = hevc_clip_bd(pred[r * 4 + c] + blk[r * 4 + c], max_val);
+                hevc_write_sample(recon_uv, recon_uv_pitch, cby0 + oy + r, (cbx0 + ox + c) * 2 + is_v, rec, is_10);
+            }
+        }
+    }
+}

@@ -33,12 +33,16 @@ static int gcl_codec_supported(int codec) {
     return InitOnceExecuteOnce(&gcl_av_once,gcl_av_load,NULL,NULL) && av_support_fn && av_support_fn(codec);
 }
 static int gcl_av_output(void *owner,int w,int h,const uint8_t *y,int sy,
-                          const uint8_t *u,int su,const uint8_t *v,int sv,int64_t pts) {
+                         const uint8_t *u,int su,const uint8_t *v,int sv,
+                         int64_t pts,int bit_depth) {
     gcl_parser_t *ps=owner;
-    if (!ps->seq_sent || ps->width!=w || ps->height!=h) {
+    uint8_t bd_minus8=(bit_depth>8)?(uint8_t)(bit_depth-8):0;
+    if (!ps->seq_sent || ps->width!=w || ps->height!=h || ps->bit_depth_minus8!=bd_minus8) {
         GCL_CUVIDEOFORMAT fmt={0};
         fmt.codec=ps->params.CodecType;
         fmt.chroma_format=1;
+        fmt.bit_depth_luma_minus8=bd_minus8;
+        fmt.bit_depth_chroma_minus8=bd_minus8;
         /* A drain can emit the delayed frames from up to sixteen frame threads
          * and the display reorder queue in a single parser call. */
         fmt.min_num_decode_surfaces=ps->params.CodecType==8 ? 24 : 16;
@@ -48,17 +52,18 @@ static int gcl_av_output(void *owner,int w,int h,const uint8_t *y,int sy,
         if (!ps->params.pfnSequenceCallback) return 0;
         int rs=ps->params.pfnSequenceCallback(ps->params.pUserData,&fmt);
         if (rs<=0) return 0;
-        if (rs>=4 && rs<=32) ps->num_surfaces=rs;
+        if (rs>=4) ps->num_surfaces=(rs>32)?32:rs;
         if (getenv("GCL6_VIDEO_TRACE"))
-            fprintf(stderr,"[GCL6 AV] sequence %dx%d surfaces=%d\n",w,h,ps->num_surfaces);
-        ps->seq_sent=1; ps->width=w; ps->height=h;
+            fprintf(stderr,"[GCL6 AV] sequence %dx%d bit_depth=%d surfaces=%d\n",
+                    w,h,bit_depth,ps->num_surfaces);
+        ps->seq_sent=1; ps->width=w; ps->height=h; ps->bit_depth_minus8=bd_minus8;
         ps->mb_w=(w+15)/16; ps->mb_h=(h+15)/16;
         ps->pic_idx=0;
     }
     GCL_CUVIDPICPARAMS pp={0};
     pp.curr_pic_idx=ps->pic_idx;
     pp.pic_width_in_mbs=ps->mb_w; pp.frame_height_in_mbs=ps->mb_h;
-    gcl_sw_frame_t frame={&pp,y,sy,h,w,h,0,u,v,su,sv};
+    gcl_sw_frame_t frame={&pp,y,(DWORD)sy,(DWORD)h,(DWORD)w,(DWORD)h,0,u,v,su,sv,bit_depth};
     gcl_sw_frame_t *prev=gcl_sw_current;
     gcl_sw_current=&frame;
     int ok=ps->params.pfnDecodePicture && ps->params.pfnDecodePicture(ps->params.pUserData,&pp) && frame.uploaded;
@@ -73,8 +78,8 @@ static int gcl_av_output(void *owner,int w,int h,const uint8_t *y,int sy,
 }
 static CUresult gcl_av_packet(gcl_parser_t *ps,const GCL_CUVIDSOURCEDATAPACKET *pkt) {
     if (pkt->payload_size && !pkt->payload) return CUDA_ERROR_INVALID_VALUE;
-    if ((pkt->flags & 4U) && ps->av) { /* discontinuity: discard delayed pictures */
-        av_close_fn(ps->av); ps->av=NULL; ps->seq_sent=0;
+    if ((pkt->flags & 4U) && ps->av) { /* discontinuity: flush delayed pictures, keep VPS/SPS/PPS */
+        av_push_fn(ps->av,NULL,0,0,NULL,NULL);
     }
     if (pkt->payload_size) {
         if (!ps->av) ps->av=av_open_fn(ps->params.CodecType);
@@ -93,4 +98,3 @@ static CUresult gcl_av_packet(gcl_parser_t *ps,const GCL_CUVIDSOURCEDATAPACKET *
     }
     return CUDA_SUCCESS;
 }
-

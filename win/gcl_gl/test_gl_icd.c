@@ -737,6 +737,68 @@ int main(void) {
         CHECK(pResetStat() == 0u, "glGetGraphicsResetStatus == GL_NO_ERROR");
         printf("GL_RESOLVE_UI_PROCS_PASS count=%zu\n", n_procs);
     }
+    /* 6c. Verify WGL_ARB_pixel_format / WGL_ARB_extensions_string / WGL_EXT_swap_control / WGL_ARB_pbuffer */
+    {
+        typedef const char *(WINAPI *PFN_wglGetExtensionsStringARB)(HDC);
+        typedef const char *(WINAPI *PFN_wglGetExtensionsStringEXT)(void);
+        typedef BOOL        (WINAPI *PFN_wglGetPixelFormatAttribfvARB)(HDC, int, int, UINT, const int *, FLOAT *);
+        typedef BOOL        (WINAPI *PFN_wglSwapIntervalEXT)(int);
+        typedef int         (WINAPI *PFN_wglGetSwapIntervalEXT)(void);
+        typedef void *      (WINAPI *PFN_wglCreatePbufferARB)(HDC, int, int, int, const int *);
+        typedef HDC         (WINAPI *PFN_wglGetPbufferDCARB)(void *);
+        typedef int         (WINAPI *PFN_wglReleasePbufferDCARB)(void *, HDC);
+        typedef BOOL        (WINAPI *PFN_wglDestroyPbufferARB)(void *);
+        typedef BOOL        (WINAPI *PFN_wglQueryPbufferARB)(void *, int, int *);
+        PFN_wglGetExtensionsStringARB    pGetExtARB  = (PFN_wglGetExtensionsStringARB)pDrvGetProcAddress("wglGetExtensionsStringARB");
+        PFN_wglGetExtensionsStringEXT    pGetExtEXT  = (PFN_wglGetExtensionsStringEXT)pDrvGetProcAddress("wglGetExtensionsStringEXT");
+        PFN_wglChoosePixelFormatARB      pChoosePF2  = (PFN_wglChoosePixelFormatARB)pDrvGetProcAddress("wglChoosePixelFormatARB");
+        PFN_wglGetPixelFormatAttribivARB pGetAttriv  = (PFN_wglGetPixelFormatAttribivARB)pDrvGetProcAddress("wglGetPixelFormatAttribivARB");
+        PFN_wglGetPixelFormatAttribfvARB pGetAttrfv  = (PFN_wglGetPixelFormatAttribfvARB)pDrvGetProcAddress("wglGetPixelFormatAttribfvARB");
+        PFN_wglSwapIntervalEXT           pSwapInt    = (PFN_wglSwapIntervalEXT)pDrvGetProcAddress("wglSwapIntervalEXT");
+        PFN_wglGetSwapIntervalEXT        pGetSwapInt = (PFN_wglGetSwapIntervalEXT)pDrvGetProcAddress("wglGetSwapIntervalEXT");
+        PFN_wglCreatePbufferARB          pCreatePb   = (PFN_wglCreatePbufferARB)pDrvGetProcAddress("wglCreatePbufferARB");
+        PFN_wglGetPbufferDCARB           pGetPbDC    = (PFN_wglGetPbufferDCARB)pDrvGetProcAddress("wglGetPbufferDCARB");
+        PFN_wglReleasePbufferDCARB       pRelPbDC    = (PFN_wglReleasePbufferDCARB)pDrvGetProcAddress("wglReleasePbufferDCARB");
+        PFN_wglDestroyPbufferARB         pDestPb     = (PFN_wglDestroyPbufferARB)pDrvGetProcAddress("wglDestroyPbufferARB");
+        PFN_wglQueryPbufferARB           pQueryPb    = (PFN_wglQueryPbufferARB)pDrvGetProcAddress("wglQueryPbufferARB");
+        CHECK(pGetExtARB != NULL && pGetExtEXT != NULL, "wglGetExtensionsStringARB/EXT resolved");
+        CHECK(pChoosePF2 != NULL && pGetAttriv != NULL && pGetAttrfv != NULL, "WGL_ARB_pixel_format procs resolved");
+        CHECK(pSwapInt != NULL && pGetSwapInt != NULL, "WGL_EXT_swap_control procs resolved");
+        CHECK(pCreatePb != NULL && pGetPbDC != NULL && pRelPbDC != NULL && pDestPb != NULL && pQueryPb != NULL, "WGL_ARB_pbuffer procs resolved");
+        const char *wgl_exts_arb = pGetExtARB(dummy_hdc);
+        const char *wgl_exts_ext = pGetExtEXT();
+        CHECK(wgl_exts_arb != NULL && strstr(wgl_exts_arb, "WGL_ARB_pixel_format") != NULL, "WGL_ARB_pixel_format in ARB extensions");
+        CHECK(strstr(wgl_exts_arb, "WGL_ARB_pbuffer") != NULL && strstr(wgl_exts_arb, "WGL_EXT_swap_control") != NULL, "pbuffer + swap_control in WGL extensions");
+        CHECK(wgl_exts_ext != NULL && strstr(wgl_exts_ext, "WGL_EXT_extensions_string") != NULL, "WGL_EXT_extensions_string in EXT extensions");
+        int pf_out[4] = {0};
+        UINT pf_num = 0;
+        CHECK(pChoosePF2(dummy_hdc, NULL, NULL, 4, pf_out, &pf_num) && pf_num == 1 && pf_out[0] == 1, "wglChoosePixelFormatARB default returns 1 format");
+        int pf_attrs[] = {
+            WGL_COLOR_BITS_ARB,
+            WGL_DEPTH_BITS_ARB,
+            WGL_SUPPORT_OPENGL_ARB,
+            0x2003, /* WGL_ACCELERATION_ARB */
+            0x202D  /* WGL_DRAW_TO_PBUFFER_ARB */
+        };
+        int pf_ivals[5] = {0};
+        FLOAT pf_fvals[5] = {0};
+        CHECK(pGetAttriv(dummy_hdc, 1, 0, 5, pf_attrs, pf_ivals), "wglGetPixelFormatAttribivARB format 1");
+        CHECK(pf_ivals[0] == 32 && pf_ivals[1] == 24 && pf_ivals[2] == 1 && pf_ivals[3] == 0x2027 && pf_ivals[4] == 1,
+              "wglGetPixelFormatAttribivARB COLOR_BITS=32 DEPTH_BITS=24 SUPPORT_OPENGL=1");
+        CHECK(pGetAttrfv(dummy_hdc, 1, 0, 5, pf_attrs, pf_fvals), "wglGetPixelFormatAttribfvARB format 1");
+        CHECK(pf_fvals[0] == 32.0f && pf_fvals[1] == 24.0f && pf_fvals[2] == 1.0f, "wglGetPixelFormatAttribfvARB float values");
+        CHECK(pSwapInt(0) == TRUE && pGetSwapInt() == 0, "wglSwapIntervalEXT(0) / wglGetSwapIntervalEXT()");
+        CHECK(pSwapInt(1) == TRUE && pGetSwapInt() == 1, "wglSwapIntervalEXT(1) / wglGetSwapIntervalEXT()");
+        void *pb = pCreatePb(dummy_hdc, 1, 640, 480, NULL);
+        CHECK(pb != NULL, "wglCreatePbufferARB non-NULL");
+        HDC pb_dc = pGetPbDC(pb);
+        CHECK(pb_dc != NULL, "wglGetPbufferDCARB non-NULL");
+        int pb_w = 0, pb_h = 0;
+        CHECK(pQueryPb(pb, 0x2034, &pb_w) && pQueryPb(pb, 0x2035, &pb_h) && pb_w == 640 && pb_h == 480, "wglQueryPbufferARB 640x480");
+        CHECK(pRelPbDC(pb, pb_dc) == 1, "wglReleasePbufferDCARB");
+        CHECK(pDestPb(pb) == TRUE, "wglDestroyPbufferARB");
+        printf("WGL_ARB_PIXEL_FORMAT_PASS\n");
+    }
 
     /* 7. Switch to Compatibility context, swap buffers, cleanup */
     CHECK(pDrvSetContext(dummy_hdc, ctx_compat, NULL) != NULL, "DrvSetContext(ctx_compat)");

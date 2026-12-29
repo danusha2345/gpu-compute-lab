@@ -775,6 +775,199 @@ static FARPROC WINAPI hook_GPAFC(HMODULE hm, LPCSTR name, PVOID caller) {
     return r;
 }
 
+/*
+ * Minimal D3DKMT definitions for bridging BasicDisplay.sys -> WDDM OpenGL ICD
+ * when opengl32!bGetLDDMDriverInfoFromHdc queries gdi32!D3DKMTOpenAdapterFromHdc.
+ */
+typedef LONG GCL_NTSTATUS;
+typedef UINT GCL_D3DKMT_HANDLE;
+
+typedef struct {
+    HDC               hDc;
+    GCL_D3DKMT_HANDLE hAdapter;
+    LUID              AdapterLuid;
+    UINT              VidPnSourceId;
+} GCL_D3DKMT_OPENADAPTERFROMHDC;
+
+typedef struct {
+    GCL_D3DKMT_HANDLE hAdapter;
+} GCL_D3DKMT_CLOSEADAPTER;
+
+typedef struct {
+    GCL_D3DKMT_HANDLE hAdapter;
+    LUID              AdapterLuid;
+    ULONG             NumOfSources;
+    BOOL              bPresentMoveRegionsPreferred;
+} GCL_D3DKMT_ADAPTERINFO;
+
+typedef struct {
+    ULONG                   NumAdapters;
+    GCL_D3DKMT_ADAPTERINFO *pAdapters;
+} GCL_D3DKMT_ENUMADAPTERS2;
+
+typedef struct {
+    GCL_D3DKMT_HANDLE hAdapter;
+    UINT              Type;
+    VOID             *pPrivateDriverData;
+    UINT              PrivateDriverDataSize;
+} GCL_D3DKMT_QUERYADAPTERINFO;
+
+typedef struct {
+    WCHAR UmdOpenGlIcdFileName[260];
+    ULONG Version;
+    ULONG Flags;
+} GCL_D3DKMT_OPENGLINFO;
+
+typedef char gcl_chk_oafh_sz[(sizeof(GCL_D3DKMT_OPENADAPTERFROMHDC) == 24) ? 1 : -1];
+typedef char gcl_chk_ca_sz[(sizeof(GCL_D3DKMT_CLOSEADAPTER) == 4) ? 1 : -1];
+typedef char gcl_chk_ai_sz[(sizeof(GCL_D3DKMT_ADAPTERINFO) == 20) ? 1 : -1];
+typedef char gcl_chk_ea2_sz[(sizeof(GCL_D3DKMT_ENUMADAPTERS2) == 16) ? 1 : -1];
+typedef char gcl_chk_qai_sz[(sizeof(GCL_D3DKMT_QUERYADAPTERINFO) == 24) ? 1 : -1];
+typedef char gcl_chk_ogli_sz[(sizeof(GCL_D3DKMT_OPENGLINFO) == 0x210) ? 1 : -1];
+
+#define GCL_KMTQAITYPE_UMOPENGLINFO 2U
+#define GCL_MAX_ENUM_ADAPTERS       32U
+
+typedef GCL_NTSTATUS (WINAPI *fn_D3DKMTOpenAdapterFromHdc)(GCL_D3DKMT_OPENADAPTERFROMHDC *);
+typedef GCL_NTSTATUS (WINAPI *fn_D3DKMTEnumAdapters2)(GCL_D3DKMT_ENUMADAPTERS2 *);
+typedef GCL_NTSTATUS (WINAPI *fn_D3DKMTQueryAdapterInfo)(GCL_D3DKMT_QUERYADAPTERINFO *);
+typedef GCL_NTSTATUS (WINAPI *fn_D3DKMTCloseAdapter)(const GCL_D3DKMT_CLOSEADAPTER *);
+
+static void                        *g_p_open_adapter_hdc     = NULL;
+static fn_D3DKMTOpenAdapterFromHdc  g_tramp_open_adapter_hdc = NULL;
+static fn_D3DKMTEnumAdapters2       g_p_enum_adapters2       = NULL;
+static fn_D3DKMTQueryAdapterInfo    g_p_query_adapter_info   = NULL;
+static fn_D3DKMTCloseAdapter        g_p_close_adapter        = NULL;
+static __declspec(thread) int       g_in_oafh                = 0;
+
+static int adapter_has_ogl_icd(GCL_D3DKMT_HANDLE h, WCHAR *out_icd, size_t out_cch) {
+    if (!h || !g_p_query_adapter_info) return 0;
+    GCL_D3DKMT_OPENGLINFO info;
+    memset(&info, 0, sizeof(info));
+    GCL_D3DKMT_QUERYADAPTERINFO qai;
+    memset(&qai, 0, sizeof(qai));
+    qai.hAdapter = h;
+    qai.Type = GCL_KMTQAITYPE_UMOPENGLINFO;
+    qai.pPrivateDriverData = &info;
+    qai.PrivateDriverDataSize = (UINT)sizeof(info);
+    GCL_NTSTATUS qst = g_p_query_adapter_info(&qai);
+    if (qst >= 0 && info.UmdOpenGlIcdFileName[0] != 0) {
+        if (out_icd && out_cch > 0) {
+            size_t k = 0;
+            for (; k + 1 < out_cch && k < 260 && info.UmdOpenGlIcdFileName[k] != 0; k++) {
+                out_icd[k] = info.UmdOpenGlIcdFileName[k];
+            }
+            out_icd[k] = 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+#pragma intrinsic(_ReturnAddress)
+
+static GCL_NTSTATUS WINAPI hook_D3DKMTOpenAdapterFromHdc(GCL_D3DKMT_OPENADAPTERFROMHDC *pOa) {
+    void *ret_addr = _ReturnAddress();
+    DWORD pre_gle = GetLastError();
+    HMODULE hOgl32 = g_tramp_gmhw ? g_tramp_gmhw(L"opengl32.dll") : GetModuleHandleW(L"opengl32.dll");
+    HMODULE hCaller = NULL;
+    BOOL caller_ok = hOgl32 ? (g_tramp_gmhexw
+        ? g_tramp_gmhexw(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         (LPCWSTR)ret_addr, &hCaller)
+        : GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                             (LPCWSTR)ret_addr, &hCaller)) : FALSE;
+    SetLastError(pre_gle);
+    if (!hOgl32 || !caller_ok || hCaller != hOgl32) {
+        return g_tramp_open_adapter_hdc(pOa);
+    }
+
+    GCL_NTSTATUS st = g_tramp_open_adapter_hdc(pOa);
+    if (!pOa || g_in_oafh || !g_p_enum_adapters2 || !g_p_query_adapter_info || !g_p_close_adapter) {
+        return st;
+    }
+    DWORD saved_gle = GetLastError();
+    g_in_oafh = 1;
+
+    WCHAR cur_icd[260];
+    cur_icd[0] = 0;
+    if (st >= 0 && pOa->hAdapter != 0 && adapter_has_ogl_icd(pOa->hAdapter, cur_icd, 260)) {
+        redir_log("D3DKMTOpenAdapterFromHdc passthrough LUID=%08lx:%08lx h=%u icd='%ls'\n",
+                  (unsigned long)(uint32_t)pOa->AdapterLuid.HighPart,
+                  (unsigned long)pOa->AdapterLuid.LowPart,
+                  (unsigned)pOa->hAdapter, cur_icd);
+        g_in_oafh = 0;
+        SetLastError(saved_gle);
+        return st;
+    }
+
+    GCL_D3DKMT_ENUMADAPTERS2 ea;
+    memset(&ea, 0, sizeof(ea));
+    ea.NumAdapters = 0;
+    ea.pAdapters = NULL;
+    GCL_NTSTATUS est = g_p_enum_adapters2(&ea);
+    if (est >= 0 && ea.NumAdapters > 0) {
+        GCL_D3DKMT_ADAPTERINFO infos[GCL_MAX_ENUM_ADAPTERS];
+        memset(infos, 0, sizeof(infos));
+        if (ea.NumAdapters > GCL_MAX_ENUM_ADAPTERS) {
+            ea.NumAdapters = GCL_MAX_ENUM_ADAPTERS;
+        }
+        ea.pAdapters = infos;
+        est = g_p_enum_adapters2(&ea);
+        if (est >= 0 && ea.NumAdapters > 0) {
+            ULONG count = ea.NumAdapters;
+            if (count > GCL_MAX_ENUM_ADAPTERS) count = GCL_MAX_ENUM_ADAPTERS;
+            int best = -1;
+            WCHAR best_icd[260];
+            best_icd[0] = 0;
+            for (ULONG i = 0; i < count; i++) {
+                if (infos[i].hAdapter != 0 &&
+                    adapter_has_ogl_icd(infos[i].hAdapter, best_icd, 260)) {
+                    best = (int)i;
+                    break;
+                }
+            }
+            if (best >= 0) {
+                for (ULONG j = 0; j < count; j++) {
+                    if ((int)j != best && infos[j].hAdapter != 0) {
+                        GCL_D3DKMT_CLOSEADAPTER ca;
+                        ca.hAdapter = infos[j].hAdapter;
+                        g_p_close_adapter(&ca);
+                    }
+                }
+                GCL_D3DKMT_HANDLE old_h = (st >= 0) ? pOa->hAdapter : 0;
+                if (old_h != 0) {
+                    GCL_D3DKMT_CLOSEADAPTER ca_old;
+                    ca_old.hAdapter = old_h;
+                    g_p_close_adapter(&ca_old);
+                }
+                pOa->hAdapter      = infos[best].hAdapter;
+                pOa->AdapterLuid   = infos[best].AdapterLuid;
+                pOa->VidPnSourceId = 0;
+                redir_log("D3DKMTOpenAdapterFromHdc redirected BasicDisplay (st=0x%08lx old_h=%u) -> LUID=%08lx:%08lx h=%u icd='%ls'\n",
+                          (unsigned long)(uint32_t)st, (unsigned)old_h,
+                          (unsigned long)(uint32_t)pOa->AdapterLuid.HighPart,
+                          (unsigned long)pOa->AdapterLuid.LowPart,
+                          (unsigned)pOa->hAdapter, best_icd);
+                g_in_oafh = 0;
+                SetLastError(saved_gle);
+                return (GCL_NTSTATUS)0;
+            } else {
+                for (ULONG j = 0; j < count; j++) {
+                    if (infos[j].hAdapter != 0) {
+                        GCL_D3DKMT_CLOSEADAPTER ca;
+                        ca.hAdapter = infos[j].hAdapter;
+                        g_p_close_adapter(&ca);
+                    }
+                }
+            }
+        }
+    }
+
+    g_in_oafh = 0;
+    SetLastError(saved_gle);
+    return st;
+}
+
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
@@ -798,6 +991,16 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
             g_p_gpa   = (void *)GetProcAddress(kb, "GetProcAddress");
             g_p_gpafc = (void *)GetProcAddress(kb, "GetProcAddressForCaller");
         }
+        HMODULE gdi = LoadLibraryW(L"gdi32.dll");
+        if (gdi) {
+            HMODULE pinned_gdi = NULL;
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                               (LPCWSTR)gdi, &pinned_gdi);
+            g_p_open_adapter_hdc   = (void *)GetProcAddress(gdi, "D3DKMTOpenAdapterFromHdc");
+            g_p_enum_adapters2     = (fn_D3DKMTEnumAdapters2)GetProcAddress(gdi, "D3DKMTEnumAdapters2");
+            g_p_query_adapter_info = (fn_D3DKMTQueryAdapterInfo)GetProcAddress(gdi, "D3DKMTQueryAdapterInfo");
+            g_p_close_adapter      = (fn_D3DKMTCloseAdapter)GetProcAddress(gdi, "D3DKMTCloseAdapter");
+        }
         if (g_p_llew)   { g_tramp_llew   = (fn_LLEW)make_trampoline(g_p_llew, hook_LLEW);     if (!g_tramp_llew)   patch_12(g_p_llew, hook_LLEW, g_orig_llew); }
         if (g_p_llea)   { g_tramp_llea   = (fn_LLEA)make_trampoline(g_p_llea, hook_LLEA);     if (!g_tramp_llea)   patch_12(g_p_llea, hook_LLEA, g_orig_llea); }
         if (g_p_gmhw)   { g_tramp_gmhw   = (fn_GMHW)make_trampoline(g_p_gmhw, hook_GMHW);     if (!g_tramp_gmhw)   patch_12(g_p_gmhw, hook_GMHW, g_orig_gmhw); }
@@ -813,6 +1016,17 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
         if (want_gpa && g_p_gpafc) {
             g_tramp_gpafc = (fn_GPAFC)make_trampoline(g_p_gpafc, hook_GPAFC);
             if (!g_tramp_gpafc) patch_12(g_p_gpafc, hook_GPAFC, g_orig_gpafc);
+        }
+        if (g_p_open_adapter_hdc && g_p_enum_adapters2 && g_p_query_adapter_info && g_p_close_adapter) {
+            const uint8_t *ob = (const uint8_t *)g_p_open_adapter_hdc;
+            uint8_t b0 = ob[0], b1 = ob[1], b2 = ob[2], b3 = ob[3];
+            if (b0 != 0xE8 && b0 != 0xE9 && b0 != 0xEB && !(b0 == 0xFF && b1 == 0x25)) {
+                g_tramp_open_adapter_hdc = (fn_D3DKMTOpenAdapterFromHdc)make_trampoline(
+                    g_p_open_adapter_hdc, (void *)hook_D3DKMTOpenAdapterFromHdc);
+            }
+            redir_log("D3DKMTOpenAdapterFromHdc %p -> tramp %p (b=%02x %02x %02x %02x)\n",
+                      g_p_open_adapter_hdc, (void *)g_tramp_open_adapter_hdc,
+                      b0, b1, b2, b3);
         }
         {
             char exe[MAX_PATH] = "";

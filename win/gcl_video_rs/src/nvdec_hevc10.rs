@@ -447,21 +447,25 @@ pub const fn plan_hevc_surface_layout(
         return None;
     }
 
-    let is_10bit = bit_depth_minus8 == 2
-        || output_format == SURFACE_FMT_P016
-        || output_format == SURFACE_FMT_P010;
-    if bit_depth_minus8 != 0 && bit_depth_minus8 != 2 {
+    if bit_depth_minus8 != 0 && bit_depth_minus8 != 2 && bit_depth_minus8 != 4 {
         return None;
     }
-    if !is_10bit && output_format != SURFACE_FMT_NV12 {
+    let out_is_16bit = output_format == SURFACE_FMT_P016 || output_format == SURFACE_FMT_P010;
+    if !out_is_16bit && output_format != SURFACE_FMT_NV12 {
         return None;
     }
 
-    let bit_depth: u8 = if is_10bit { 10 } else { 8 };
-    let bps: u8 = if is_10bit { 2 } else { 1 };
+    let bit_depth: u8 = if bit_depth_minus8 == 4 {
+        12
+    } else if bit_depth_minus8 == 2 || out_is_16bit {
+        10
+    } else {
+        8
+    };
+    let bps: u8 = if out_is_16bit { 2 } else { 1 };
     let surf_fmt: u8 = if output_format == SURFACE_FMT_P010 {
         SURFACE_FMT_P010 as u8
-    } else if is_10bit {
+    } else if output_format == SURFACE_FMT_P016 {
         SURFACE_FMT_P016 as u8
     } else {
         SURFACE_FMT_NV12 as u8
@@ -475,7 +479,7 @@ pub const fn plan_hevc_surface_layout(
     let total_surface_bytes = uv_plane_offset.saturating_add(uv_plane_bytes);
 
     let min_surfs = if req_surfaces < DEC_MIN_SURFACES as u32 {
-        if is_10bit { 8 } else { DEC_MIN_SURFACES as u32 }
+        if bit_depth > 8 { 8 } else { DEC_MIN_SURFACES as u32 }
     } else if req_surfaces > DEC_MAX_SURFACES as u32 {
         DEC_MAX_SURFACES as u32
     } else {
@@ -808,5 +812,15 @@ mod tests {
             assert!((0..16).contains(&slot));
         }
         assert_eq!(dpb.active_count, 16);
+        // Verify 24..=32 surface requests and 10-bit -> NV12 layout
+        let lay24 = plan_hevc_surface_layout(3840, 2160, 3840, 2160, 2, SURFACE_FMT_P016, 24).unwrap();
+        assert_eq!(lay24.min_dpb_surfaces, 24);
+        assert_eq!(lay24.pitch_bytes, 7680);
+        let lay32 = plan_hevc_surface_layout(3840, 2160, 3840, 2160, 2, SURFACE_FMT_P016, 32).unwrap();
+        assert_eq!(lay32.min_dpb_surfaces, 32);
+        let lay_nv12 = plan_hevc_surface_layout(3840, 2160, 3840, 2160, 2, SURFACE_FMT_NV12, 24).unwrap();
+        assert_eq!(lay_nv12.bytes_per_sample, 1);
+        assert_eq!(lay_nv12.pitch_bytes, 3840);
+        assert_eq!(lay_nv12.min_dpb_surfaces, 24);
     }
 }

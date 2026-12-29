@@ -46,8 +46,28 @@ EXPORTS
     glTexImage2D
     glTexSubImage2D
     glGetTexImage
+    glGetTexParameterfv
+    glGetTexParameteriv
+    glGetTexLevelParameterfv
+    glGetTexLevelParameteriv
+    glGetTextureLevelParameterfv
+    glGetTextureLevelParameteriv
     glTexStorage2D
     glTexStorage2DMultisample
+    glTexImage2DMultisample
+    glTexImage3D
+    glTexImage3DMultisample
+    glTexStorage1D
+    glTexStorage3D
+    glTexStorage3DMultisample
+    glTextureStorage1D
+    glTextureStorage2D
+    glTextureStorage2DMultisample
+    glTextureStorage3D
+    glTextureStorage3DMultisample
+    glActiveTexture
+    glBindTextureUnit
+    glBindTextures
     glDeleteTextures
     glIsTexture
     glCreateMemoryObjectsEXT
@@ -64,9 +84,14 @@ EXPORTS
     glDeleteFramebuffers
     glIsFramebuffer
     glGenRenderbuffers
+    glCreateRenderbuffers
     glBindRenderbuffer
     glRenderbufferStorage
     glRenderbufferStorageMultisample
+    glNamedRenderbufferStorage
+    glNamedRenderbufferStorageMultisample
+    glGetRenderbufferParameteriv
+    glGetNamedRenderbufferParameteriv
     glDeleteRenderbuffers
     glIsRenderbuffer
     glCreateShader

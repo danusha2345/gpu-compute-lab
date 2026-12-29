@@ -825,6 +825,14 @@ static int NVENCAPI gcl_nvEncDestroyBitstreamBuffer(void *encoder, void *buf) {
     return NV_ENC_SUCCESS;
 }
 
+static void gcl_nvenc_trace_log(const char *tag, uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e, uint64_t ptr) {
+    const char *path = getenv("GCL6_NVENC_TRACE_FILE");
+    if (!path || !path[0]) return;
+    static LONG cnt = 0;
+    if (InterlockedIncrement(&cnt) > 40) return;
+    FILE *f = fopen(path, "a");
+    if (f) { fprintf(f, "[NVENC] %s a=%u b=%u c=%u d=0x%x e=0x%x ptr=0x%llx\n", tag, a, b, c, d, e, (unsigned long long)ptr); fclose(f); }
+}
 static int NVENCAPI gcl_nvEncRegisterResource(void *encoder, void *p) {
     (void)encoder; if (!p) return NV_ENC_ERR_INVALID_PTR;
     /* NV_ENC_REGISTER_RESOURCE: +0x00 ver, +0x04 resType, +0x08 w, +0x0c h, +0x10 pitch, +0x18 resPtr, +0x20 regRes, +0x28 fmt */
@@ -837,6 +845,7 @@ static int NVENCAPI gcl_nvEncRegisterResource(void *encoder, void *p) {
     rb->pitch = *(uint32_t *)(b + 0x10);
     rb->dev_ptr = (CUdeviceptr)*(void **)(b + 0x18);
     rb->fmt = *(uint32_t *)(b + 0x28);
+    gcl_nvenc_trace_log("RegRes", *(uint32_t *)(b + 0x04), rb->width, rb->height, rb->pitch, rb->fmt, (uint64_t)rb->dev_ptr);
     *(void **)(b + 0x20) = rb;
     return NV_ENC_SUCCESS;
 }
@@ -925,10 +934,11 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
     bs->sz = 0;
     gcl_enc_pic_input_t pi;
     if (!gcl_enc_validate_pic_input_rs(e->codec, e->width, e->height, ib->width, ib->height,
-                                       ib->fmt, ib->pitch, picFmt, *(int *)(b + 0x0c), &pi))
+                                       ib->fmt, ib->pitch, picFmt, (ib->is_registered && ib->pitch > 0) ? (int)ib->pitch : *(int *)(b + 0x0c), &pi))
         return NV_ENC_ERR_INVALID_PARAM;
     uint32_t fmt = pi.fmt;
     int in_pitch = pi.in_pitch;
+    gcl_nvenc_trace_log("EncPic", (uint32_t)e->width, (uint32_t)e->height, (uint32_t)in_pitch, fmt, (uint32_t)(ib->is_registered | ((picFlags & 0xFFU) << 8)), (uint64_t)ib->dev_ptr);
 
     if(e->codec && fmt==1U)
         return enc_cpu_packet(e,bs,ib->is_registered?NULL:ib->data,ib->dev_ptr,

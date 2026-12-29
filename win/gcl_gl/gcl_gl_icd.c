@@ -208,9 +208,14 @@ typedef int (*pfn_cuLaunchKernel)(
     unsigned int, CUstream, void**, void**
 );
 
-#define GCL_GL_MAX_BACKINGS 256
-#define GCL_GL_MAX_SHADERS  128
-#define GCL_GL_MAX_PROGRAMS 64
+#define GCL_GL_MAX_BACKINGS      256
+#define GCL_GL_MAX_SHADERS       128
+#define GCL_GL_MAX_PROGRAMS      64
+#define GCL_GL_MAX_CTX_BINDINGS  64
+#define GCL_GL_MAX_TEX_UNITS     32
+#define GCL_GL_TEX_TARGET_SLOTS  11
+#define GCL_GL_MAX_TEX_META      4096
+#define GCL_GL_MAX_RBO_META      1024
 #define GCL_GL_COMPUTE_SHADER_ENUM 0x91B9
 #define GCL_GL_LINK_STATUS_ENUM    0x8B82
 
@@ -282,14 +287,565 @@ typedef struct GclGlDefaultFb {
     size_t   cap_bytes;
 } GclGlDefaultFb;
 
-static GclGlCudaState   g_gl_cuda;
-static GclGlBufBacking  g_gl_bufs[GCL_GL_MAX_BACKINGS];
-static GclGlTexBacking  g_gl_texs[GCL_GL_MAX_BACKINGS];
-static GclGlShaderSrc   g_gl_shaders[GCL_GL_MAX_SHADERS];
-static GclGlComputeProg g_gl_progs[GCL_GL_MAX_PROGRAMS];
-static GclGlDefaultFb   g_gl_default_fb;
-static SRWLOCK          g_gl_buf_lock = SRWLOCK_INIT;
-static INIT_ONCE        g_gl_cuda_probe_once = INIT_ONCE_STATIC_INIT;
+typedef struct GclGlCtxBindings {
+    int      in_use;
+    uint64_t dhglrc;
+    uint32_t active_unit;
+    GLuint   bound_tex[GCL_GL_MAX_TEX_UNITS][GCL_GL_TEX_TARGET_SLOTS];
+    GLuint   bound_rbo;
+} GclGlCtxBindings;
+
+typedef struct GclGlTexMeta {
+    int     active;
+    GLuint  tex_id;
+    GLenum  target;
+    GLenum  internal_format;
+    GLsizei width;
+    GLsizei height;
+    GLsizei depth;
+    GLsizei levels;
+    GLsizei samples;
+    uint8_t immutable;
+    uint8_t fixed_sample_locations;
+    uint8_t ever_bound;
+} GclGlTexMeta;
+
+typedef struct GclGlRboMeta {
+    int     active;
+    GLuint  rbo_id;
+    GLenum  internal_format;
+    GLsizei width;
+    GLsizei height;
+    GLsizei samples;
+    uint8_t ever_bound;
+} GclGlRboMeta;
+
+static GclGlCudaState    g_gl_cuda;
+static GclGlBufBacking   g_gl_bufs[GCL_GL_MAX_BACKINGS];
+static GclGlTexBacking   g_gl_texs[GCL_GL_MAX_BACKINGS];
+static GclGlShaderSrc    g_gl_shaders[GCL_GL_MAX_SHADERS];
+static GclGlComputeProg  g_gl_progs[GCL_GL_MAX_PROGRAMS];
+static GclGlDefaultFb    g_gl_default_fb;
+static GclGlCtxBindings  g_gl_ctx_bindings[GCL_GL_MAX_CTX_BINDINGS];
+static GclGlCtxBindings  g_gl_default_ctx_bindings;
+static GclGlTexMeta      g_gl_tex_meta[GCL_GL_MAX_TEX_META];
+static GclGlTexMeta      g_gl_proxy_tex_meta[GCL_GL_TEX_TARGET_SLOTS];
+static GclGlRboMeta      g_gl_rbo_meta[GCL_GL_MAX_RBO_META];
+static __declspec(thread) uint64_t g_tls_dhglrc = 0;
+static SRWLOCK           g_gl_buf_lock = SRWLOCK_INIT;
+static INIT_ONCE         g_gl_cuda_probe_once = INIT_ONCE_STATIC_INIT;
+
+/* ---- Wave 36B: Texture & Renderbuffer Binding + Level Parameter State ---- */
+
+static int gl_tex_target_to_slot(GLenum target, int allow_cube_faces) {
+    switch (target) {
+        case 0x0DE0u: return 0;  /* GL_TEXTURE_1D */
+        case 0x0DE1u: return 1;  /* GL_TEXTURE_2D */
+        case 0x806Fu: return 2;  /* GL_TEXTURE_3D */
+        case 0x84F5u: return 3;  /* GL_TEXTURE_RECTANGLE */
+        case 0x8513u: return 4;  /* GL_TEXTURE_CUBE_MAP */
+        case 0x8C18u: return 5;  /* GL_TEXTURE_1D_ARRAY */
+        case 0x8C1Au: return 6;  /* GL_TEXTURE_2D_ARRAY */
+        case 0x8C2Au: return 7;  /* GL_TEXTURE_BUFFER */
+        case 0x9009u: return 8;  /* GL_TEXTURE_CUBE_MAP_ARRAY */
+        case 0x9100u: return 9;  /* GL_TEXTURE_2D_MULTISAMPLE */
+        case 0x9102u: return 10; /* GL_TEXTURE_2D_MULTISAMPLE_ARRAY */
+        default:
+            if (allow_cube_faces && target >= 0x8515u && target <= 0x851Au) {
+                return 4; /* GL_TEXTURE_CUBE_MAP_POSITIVE_X .. NEGATIVE_Z */
+            }
+            return -1;
+    }
+}
+
+static int gl_proxy_tex_target_to_slot(GLenum target) {
+    switch (target) {
+        case 0x8063u: return 0;  /* GL_PROXY_TEXTURE_1D */
+        case 0x8064u: return 1;  /* GL_PROXY_TEXTURE_2D */
+        case 0x8070u: return 2;  /* GL_PROXY_TEXTURE_3D */
+        case 0x84F7u: return 3;  /* GL_PROXY_TEXTURE_RECTANGLE */
+        case 0x851Bu: return 4;  /* GL_PROXY_TEXTURE_CUBE_MAP */
+        case 0x8C19u: return 5;  /* GL_PROXY_TEXTURE_1D_ARRAY */
+        case 0x8C1Bu: return 6;  /* GL_PROXY_TEXTURE_2D_ARRAY */
+        case 0x900Bu: return 8;  /* GL_PROXY_TEXTURE_CUBE_MAP_ARRAY */
+        case 0x9101u: return 9;  /* GL_PROXY_TEXTURE_2D_MULTISAMPLE */
+        case 0x9103u: return 10; /* GL_PROXY_TEXTURE_2D_MULTISAMPLE_ARRAY */
+        default:      return -1;
+    }
+}
+
+static int gl_tex_binding_pname_to_slot(GLenum pname) {
+    switch (pname) {
+        case 0x8068u: return 0;  /* GL_TEXTURE_BINDING_1D */
+        case 0x8069u: return 1;  /* GL_TEXTURE_BINDING_2D */
+        case 0x806Au: return 2;  /* GL_TEXTURE_BINDING_3D */
+        case 0x84F6u: return 3;  /* GL_TEXTURE_BINDING_RECTANGLE */
+        case 0x8514u: return 4;  /* GL_TEXTURE_BINDING_CUBE_MAP */
+        case 0x8C1Cu: return 5;  /* GL_TEXTURE_BINDING_1D_ARRAY */
+        case 0x8C1Du: return 6;  /* GL_TEXTURE_BINDING_2D_ARRAY */
+        case 0x8C2Cu: return 7;  /* GL_TEXTURE_BINDING_BUFFER */
+        case 0x900Au: return 8;  /* GL_TEXTURE_BINDING_CUBE_MAP_ARRAY */
+        case 0x9104u: return 9;  /* GL_TEXTURE_BINDING_2D_MULTISAMPLE */
+        case 0x9105u: return 10; /* GL_TEXTURE_BINDING_2D_MULTISAMPLE_ARRAY */
+        default:      return -1;
+    }
+}
+
+static GLenum gl_normalize_internal_format(GLenum internalformat) {
+    switch (internalformat) {
+        case 1u:
+        case 0x1903u: /* GL_RED */
+        case 0x1909u: /* GL_LUMINANCE */
+            return 0x8229u; /* GL_R8 */
+        case 2u:
+        case 0x8227u: /* GL_RG */
+        case 0x190Au: /* GL_LUMINANCE_ALPHA */
+            return 0x822Bu; /* GL_RG8 */
+        case 3u:
+        case 0x1907u: /* GL_RGB */
+        case 0x80E0u: /* GL_BGR */
+            return 0x8051u; /* GL_RGB8 */
+        case 4u:
+        case 0x1908u: /* GL_RGBA */
+        case 0x80E1u: /* GL_BGRA */
+            return 0x8058u; /* GL_RGBA8 */
+        case 0x1902u: /* GL_DEPTH_COMPONENT */
+            return 0x81A6u; /* GL_DEPTH_COMPONENT24 */
+        case 0x84F9u: /* GL_DEPTH_STENCIL */
+            return 0x88F0u; /* GL_DEPTH24_STENCIL8 */
+        default:
+            return internalformat;
+    }
+}
+
+static GLenum gl_rust_compat_internal_format(GLenum norm_ifmt) {
+    switch (norm_ifmt) {
+        case 0x8229u: /* GL_R8 */
+        case 0x822Bu: /* GL_RG8 */
+        case 0x8051u: /* GL_RGB8 */
+        case 0x8058u: /* GL_RGBA8 */
+        case 0x8C43u: /* GL_SRGB8_ALPHA8 */
+        case 0x822Eu: /* GL_R32F */
+        case 0x8230u: /* GL_RG32F */
+        case 0x8815u: /* GL_RGB32F */
+        case 0x881Au: /* GL_RGBA16F */
+        case 0x8814u: /* GL_RGBA32F */
+        case 0x88F0u: /* GL_DEPTH24_STENCIL8 */
+        case 0x8CACu: /* GL_DEPTH_COMPONENT32F */
+            return norm_ifmt;
+        default:
+            return (norm_ifmt != 0) ? 0x8058u : 0u;
+    }
+}
+
+static GLenum gl_rust_compat_pixel_format(GLenum format) {
+    switch (format) {
+        case 0x1903u: /* GL_RED */
+        case 0x8227u: /* GL_RG */
+        case 0x1907u: /* GL_RGB */
+        case 0x1908u: /* GL_RGBA */
+        case 0x80E1u: /* GL_BGRA */
+        case 0x1902u: /* GL_DEPTH_COMPONENT */
+        case 0x84F9u: /* GL_DEPTH_STENCIL */
+            return format;
+        case 0x1909u: /* GL_LUMINANCE */
+        case 0x8D94u: /* GL_RED_INTEGER */
+            return 0x1903u;
+        case 0x190Au: /* GL_LUMINANCE_ALPHA */
+        case 0x8228u: /* GL_RG_INTEGER */
+            return 0x8227u;
+        case 0x80E0u: /* GL_BGR */
+        case 0x8D98u: /* GL_RGB_INTEGER */
+        case 0x8D9Au: /* GL_BGR_INTEGER */
+            return 0x1907u;
+        case 0x8D99u: /* GL_RGBA_INTEGER */
+        case 0x8D9Bu: /* GL_BGRA_INTEGER */
+            return 0x1908u;
+        default:
+            return format;
+    }
+}
+
+static GLenum gl_rust_compat_pixel_type(GLenum type) {
+    switch (type) {
+        case 0x1401u: /* GL_UNSIGNED_BYTE */
+        case 0x1403u: /* GL_UNSIGNED_SHORT */
+        case 0x1405u: /* GL_UNSIGNED_INT */
+        case 0x1406u: /* GL_FLOAT */
+        case 0x140Bu: /* GL_HALF_FLOAT */
+        case 0x84FAu: /* GL_UNSIGNED_INT_24_8 */
+            return type;
+        case 0x1400u: /* GL_BYTE */
+        case 0x8035u: /* GL_UNSIGNED_INT_8_8_8_8 */
+        case 0x8367u: /* GL_UNSIGNED_INT_8_8_8_8_REV */
+        case 0x8036u: /* GL_UNSIGNED_INT_10_10_10_2 */
+        case 0x8368u: /* GL_UNSIGNED_INT_2_10_10_10_REV */
+            return 0x1401u;
+        case 0x1402u: /* GL_SHORT */
+            return 0x1403u;
+        case 0x1404u: /* GL_INT */
+            return 0x1405u;
+        default:
+            return type;
+    }
+}
+
+static uint32_t gl_internal_format_bpp(GLenum norm_ifmt) {
+    switch (norm_ifmt) {
+        case 0x8229u: case 0x8F94u: case 0x8231u: case 0x8232u: /* R8* */
+        case 0x8D48u: /* STENCIL_INDEX8 */
+            return 1;
+        case 0x822Bu: case 0x8F95u: case 0x8237u: case 0x8238u: /* RG8* */
+        case 0x822Au: case 0x8F98u: case 0x822Du: case 0x8233u: case 0x8234u: /* R16* */
+        case 0x8D62u: case 0x8056u: case 0x8057u: case 0x81A5u: /* RGB565/RGBA4/RGB5_A1/DEPTH16 */
+            return 2;
+        case 0x8051u: case 0x8F96u: case 0x8C41u: case 0x8D8Fu: case 0x8D7Du: /* RGB8* */
+            return 3;
+        case 0x8054u: case 0x8F9Au: case 0x881Bu: case 0x8D89u: case 0x8D77u: /* RGB16* */
+            return 6;
+        case 0x805Bu: case 0x8F9Bu: case 0x881Au: case 0x8D88u: case 0x8D76u: /* RGBA16* */
+        case 0x822Eu: /* wait: R32F is 4, RG32F is 8 */
+            return (norm_ifmt == 0x822Eu) ? 4u : 8u;
+        case 0x8230u: case 0x823Bu: case 0x823Cu: /* RG32* */
+        case 0x8CADu: /* DEPTH32F_STENCIL8 */
+            return 8;
+        case 0x8815u: case 0x8D83u: case 0x8D71u: /* RGB32* */
+            return 12;
+        case 0x8814u: case 0x8D82u: case 0x8D70u: /* RGBA32* */
+            return 16;
+        default:
+            return 4;
+    }
+}
+
+static void gl_format_component_bits(
+    GLenum norm_ifmt,
+    GLint *out_r, GLint *out_g, GLint *out_b, GLint *out_a,
+    GLint *out_d, GLint *out_s, GLenum *out_comp_type
+) {
+    GLint r = 0, g = 0, b = 0, a = 0, d = 0, s = 0;
+    /* GL_UNSIGNED_NORMALIZED = 0x8C17, GL_SNORM = 0x8F90, GL_FLOAT = 0x1406, GL_INT = 0x1404, GL_UNSIGNED_INT = 0x1405 */
+    GLenum ctype = 0x8C17u;
+    if (norm_ifmt == 0) {
+        ctype = 0;
+    } else {
+        switch (norm_ifmt) {
+            case 0x8229u: r = 8; break;                                      /* GL_R8 */
+            case 0x8F94u: r = 8; ctype = 0x8F90u; break;                     /* GL_R8_SNORM */
+            case 0x8231u: r = 8; ctype = 0x1404u; break;                     /* GL_R8I */
+            case 0x8232u: r = 8; ctype = 0x1405u; break;                     /* GL_R8UI */
+            case 0x822Au: r = 16; break;                                     /* GL_R16 */
+            case 0x8F98u: r = 16; ctype = 0x8F90u; break;                    /* GL_R16_SNORM */
+            case 0x822Du: r = 16; ctype = 0x1406u; break;                    /* GL_R16F */
+            case 0x8233u: r = 16; ctype = 0x1404u; break;                    /* GL_R16I */
+            case 0x8234u: r = 16; ctype = 0x1405u; break;                    /* GL_R16UI */
+            case 0x822Eu: r = 32; ctype = 0x1406u; break;                    /* GL_R32F */
+            case 0x8235u: r = 32; ctype = 0x1404u; break;                    /* GL_R32I */
+            case 0x8236u: r = 32; ctype = 0x1405u; break;                    /* GL_R32UI */
+
+            case 0x822Bu: r = 8; g = 8; break;                               /* GL_RG8 */
+            case 0x8F95u: r = 8; g = 8; ctype = 0x8F90u; break;              /* GL_RG8_SNORM */
+            case 0x8237u: r = 8; g = 8; ctype = 0x1404u; break;              /* GL_RG8I */
+            case 0x8238u: r = 8; g = 8; ctype = 0x1405u; break;              /* GL_RG8UI */
+            case 0x822Cu: r = 16; g = 16; break;                             /* GL_RG16 */
+            case 0x8F99u: r = 16; g = 16; ctype = 0x8F90u; break;            /* GL_RG16_SNORM */
+            case 0x822Fu: r = 16; g = 16; ctype = 0x1406u; break;            /* GL_RG16F */
+            case 0x8239u: r = 16; g = 16; ctype = 0x1404u; break;            /* GL_RG16I */
+            case 0x823Au: r = 16; g = 16; ctype = 0x1405u; break;            /* GL_RG16UI */
+            case 0x8230u: r = 32; g = 32; ctype = 0x1406u; break;            /* GL_RG32F */
+            case 0x823Bu: r = 32; g = 32; ctype = 0x1404u; break;            /* GL_RG32I */
+            case 0x823Cu: r = 32; g = 32; ctype = 0x1405u; break;            /* GL_RG32UI */
+
+            case 0x8D62u: r = 5; g = 6; b = 5; break;                        /* GL_RGB565 */
+            case 0x8051u: case 0x8C41u: r = 8; g = 8; b = 8; break;          /* GL_RGB8 / GL_SRGB8 */
+            case 0x8F96u: r = 8; g = 8; b = 8; ctype = 0x8F90u; break;       /* GL_RGB8_SNORM */
+            case 0x8D8Fu: r = 8; g = 8; b = 8; ctype = 0x1404u; break;       /* GL_RGB8I */
+            case 0x8D7Du: r = 8; g = 8; b = 8; ctype = 0x1405u; break;       /* GL_RGB8UI */
+            case 0x8C3Au: r = 11; g = 11; b = 10; ctype = 0x1406u; break;    /* GL_R11F_G11F_B10F */
+            case 0x8054u: r = 16; g = 16; b = 16; break;                     /* GL_RGB16 */
+            case 0x8F9Au: r = 16; g = 16; b = 16; ctype = 0x8F90u; break;    /* GL_RGB16_SNORM */
+            case 0x881Bu: r = 16; g = 16; b = 16; ctype = 0x1406u; break;    /* GL_RGB16F */
+            case 0x8D89u: r = 16; g = 16; b = 16; ctype = 0x1404u; break;    /* GL_RGB16I */
+            case 0x8D77u: r = 16; g = 16; b = 16; ctype = 0x1405u; break;    /* GL_RGB16UI */
+            case 0x8815u: r = 32; g = 32; b = 32; ctype = 0x1406u; break;    /* GL_RGB32F */
+            case 0x8D83u: r = 32; g = 32; b = 32; ctype = 0x1404u; break;    /* GL_RGB32I */
+            case 0x8D71u: r = 32; g = 32; b = 32; ctype = 0x1405u; break;    /* GL_RGB32UI */
+
+            case 0x8056u: r = 4; g = 4; b = 4; a = 4; break;                 /* GL_RGBA4 */
+            case 0x8057u: r = 5; g = 5; b = 5; a = 1; break;                 /* GL_RGB5_A1 */
+            case 0x8058u: case 0x8C43u: r = 8; g = 8; b = 8; a = 8; break;   /* GL_RGBA8 / GL_SRGB8_ALPHA8 */
+            case 0x8F97u: r = 8; g = 8; b = 8; a = 8; ctype = 0x8F90u; break;/* GL_RGBA8_SNORM */
+            case 0x8D8Eu: r = 8; g = 8; b = 8; a = 8; ctype = 0x1404u; break;/* GL_RGBA8I */
+            case 0x8D7Cu: r = 8; g = 8; b = 8; a = 8; ctype = 0x1405u; break;/* GL_RGBA8UI */
+            case 0x8059u: r = 10; g = 10; b = 10; a = 2; break;              /* GL_RGB10_A2 */
+            case 0x906Fu: r = 10; g = 10; b = 10; a = 2; ctype = 0x1405u; break; /* GL_RGB10_A2UI */
+            case 0x805Bu: r = 16; g = 16; b = 16; a = 16; break;             /* GL_RGBA16 */
+            case 0x8F9Bu: r = 16; g = 16; b = 16; a = 16; ctype = 0x8F90u; break; /* GL_RGBA16_SNORM */
+            case 0x881Au: r = 16; g = 16; b = 16; a = 16; ctype = 0x1406u; break; /* GL_RGBA16F */
+            case 0x8D88u: r = 16; g = 16; b = 16; a = 16; ctype = 0x1404u; break; /* GL_RGBA16I */
+            case 0x8D76u: r = 16; g = 16; b = 16; a = 16; ctype = 0x1405u; break; /* GL_RGBA16UI */
+            case 0x8814u: r = 32; g = 32; b = 32; a = 32; ctype = 0x1406u; break; /* GL_RGBA32F */
+            case 0x8D82u: r = 32; g = 32; b = 32; a = 32; ctype = 0x1404u; break; /* GL_RGBA32I */
+            case 0x8D70u: r = 32; g = 32; b = 32; a = 32; ctype = 0x1405u; break; /* GL_RGBA32UI */
+
+            case 0x81A5u: d = 16; break;                                     /* GL_DEPTH_COMPONENT16 */
+            case 0x81A6u: d = 24; break;                                     /* GL_DEPTH_COMPONENT24 */
+            case 0x81A7u: d = 32; break;                                     /* GL_DEPTH_COMPONENT32 */
+            case 0x8CACu: d = 32; ctype = 0x1406u; break;                    /* GL_DEPTH_COMPONENT32F */
+            case 0x88F0u: d = 24; s = 8; break;                              /* GL_DEPTH24_STENCIL8 */
+            case 0x8CADu: d = 32; s = 8; ctype = 0x1406u; break;             /* GL_DEPTH32F_STENCIL8 */
+            case 0x8D48u: s = 8; ctype = 0x1405u; break;                     /* GL_STENCIL_INDEX8 */
+            default:      r = 8; g = 8; b = 8; a = 8; break;
+        }
+    }
+    if (out_r) *out_r = r;
+    if (out_g) *out_g = g;
+    if (out_b) *out_b = b;
+    if (out_a) *out_a = a;
+    if (out_d) *out_d = d;
+    if (out_s) *out_s = s;
+    if (out_comp_type) *out_comp_type = ctype;
+}
+
+static GclGlCtxBindings *gl_ctx_bindings_get_or_create_locked(uint64_t dhglrc) {
+    if (dhglrc == 0) {
+        return &g_gl_default_ctx_bindings;
+    }
+    for (int i = 0; i < GCL_GL_MAX_CTX_BINDINGS; ++i) {
+        if (g_gl_ctx_bindings[i].in_use && g_gl_ctx_bindings[i].dhglrc == dhglrc) {
+            return &g_gl_ctx_bindings[i];
+        }
+    }
+    for (int i = 0; i < GCL_GL_MAX_CTX_BINDINGS; ++i) {
+        if (!g_gl_ctx_bindings[i].in_use) {
+            memset(&g_gl_ctx_bindings[i], 0, sizeof(g_gl_ctx_bindings[i]));
+            g_gl_ctx_bindings[i].in_use = 1;
+            g_gl_ctx_bindings[i].dhglrc = dhglrc;
+            return &g_gl_ctx_bindings[i];
+        }
+    }
+    return &g_gl_default_ctx_bindings;
+}
+
+static GclGlCtxBindings *gl_ctx_bindings_current_locked(void) {
+    return gl_ctx_bindings_get_or_create_locked(g_tls_dhglrc);
+}
+
+static GclGlTexMeta *gl_tex_meta_find_locked(GLuint tex_id) {
+    if (tex_id == 0) {
+        return NULL;
+    }
+    for (int i = 0; i < GCL_GL_MAX_TEX_META; ++i) {
+        if (g_gl_tex_meta[i].active && g_gl_tex_meta[i].tex_id == tex_id) {
+            return &g_gl_tex_meta[i];
+        }
+    }
+    return NULL;
+}
+
+static GclGlTexMeta *gl_tex_meta_get_or_create_locked(GLuint tex_id) {
+    if (tex_id == 0) {
+        return NULL;
+    }
+    GclGlTexMeta *m = gl_tex_meta_find_locked(tex_id);
+    if (m != NULL) {
+        return m;
+    }
+    for (int i = 0; i < GCL_GL_MAX_TEX_META; ++i) {
+        if (!g_gl_tex_meta[i].active) {
+            memset(&g_gl_tex_meta[i], 0, sizeof(g_gl_tex_meta[i]));
+            g_gl_tex_meta[i].active = 1;
+            g_gl_tex_meta[i].tex_id = tex_id;
+            g_gl_tex_meta[i].levels = 1;
+            g_gl_tex_meta[i].samples = 1;
+            return &g_gl_tex_meta[i];
+        }
+    }
+    return NULL;
+}
+
+static GclGlRboMeta *gl_rbo_meta_find_locked(GLuint rbo_id) {
+    if (rbo_id == 0) {
+        return NULL;
+    }
+    for (int i = 0; i < GCL_GL_MAX_RBO_META; ++i) {
+        if (g_gl_rbo_meta[i].active && g_gl_rbo_meta[i].rbo_id == rbo_id) {
+            return &g_gl_rbo_meta[i];
+        }
+    }
+    return NULL;
+}
+
+static GclGlRboMeta *gl_rbo_meta_get_or_create_locked(GLuint rbo_id) {
+    if (rbo_id == 0) {
+        return NULL;
+    }
+    GclGlRboMeta *m = gl_rbo_meta_find_locked(rbo_id);
+    if (m != NULL) {
+        return m;
+    }
+    for (int i = 0; i < GCL_GL_MAX_RBO_META; ++i) {
+        if (!g_gl_rbo_meta[i].active) {
+            memset(&g_gl_rbo_meta[i], 0, sizeof(g_gl_rbo_meta[i]));
+            g_gl_rbo_meta[i].active = 1;
+            g_gl_rbo_meta[i].rbo_id = rbo_id;
+            g_gl_rbo_meta[i].samples = 1;
+            return &g_gl_rbo_meta[i];
+        }
+    }
+    return NULL;
+}
+
+static GLuint gl_get_bound_tex_for_target_locked(GLenum target, int allow_cube_faces) {
+    int slot = gl_tex_target_to_slot(target, allow_cube_faces);
+    if (slot < 0) {
+        return 0;
+    }
+    GclGlCtxBindings *ctx = gl_ctx_bindings_current_locked();
+    return ctx->bound_tex[ctx->active_unit][slot];
+}
+
+static void gl_record_tex_meta_locked(
+    GclGlTexMeta *m,
+    GLenum canonical_target,
+    GLint level,
+    GLenum internalformat,
+    GLsizei width,
+    GLsizei height,
+    GLsizei depth,
+    GLsizei levels_override,
+    GLsizei samples,
+    uint8_t immutable,
+    uint8_t fixed_sample_locations
+) {
+    if (m == NULL) {
+        return;
+    }
+    GLenum norm_ifmt = gl_normalize_internal_format(internalformat);
+    if (canonical_target != 0) {
+        m->target = canonical_target;
+    }
+    m->internal_format = norm_ifmt;
+    if (level == 0) {
+        m->width = width;
+        m->height = height;
+        m->depth = depth;
+    } else if (level > 0 && m->width == 0 && width > 0) {
+        int sh = level < 15 ? level : 15;
+        m->width = width << sh;
+        m->height = (height > 0) ? (height << sh) : 1;
+        m->depth = (depth > 1 && canonical_target == 0x806Fu) ? (depth << sh) : depth;
+    }
+    if (levels_override > 0) {
+        m->levels = levels_override;
+    } else if (level + 1 > m->levels) {
+        m->levels = level + 1;
+    }
+    m->samples = samples > 0 ? samples : 1;
+    if (immutable) {
+        m->immutable = 1;
+    }
+    m->fixed_sample_locations = fixed_sample_locations;
+    m->ever_bound = 1;
+}
+
+static GLint gl_eval_tex_level_param_locked(const GclGlTexMeta *m, GLint level, GLenum pname) {
+    if (m == NULL || !m->active || level < 0) {
+        return 0;
+    }
+    if (m->immutable && m->levels > 0 && level >= m->levels) {
+        return 0;
+    }
+    int shift = (level < 30) ? (int)level : 30;
+    GLint r = 0, g = 0, b = 0, a = 0, d = 0, s = 0;
+    GLenum ctype = 0;
+    gl_format_component_bits(m->internal_format, &r, &g, &b, &a, &d, &s, &ctype);
+
+    switch (pname) {
+        case 0x1000u: /* GL_TEXTURE_WIDTH */
+            if (m->width <= 0) return 0;
+            if (level == 0) return (GLint)m->width;
+            return (m->width >> shift) > 0 ? (GLint)(m->width >> shift) : 1;
+        case 0x1001u: /* GL_TEXTURE_HEIGHT */
+            if (m->height <= 0) return 0;
+            if (level == 0 || m->target == 0x0DE0u /* 1D */ || m->target == 0x8C18u /* 1D_ARRAY */) {
+                return (GLint)m->height;
+            }
+            return (m->height >> shift) > 0 ? (GLint)(m->height >> shift) : 1;
+        case 0x8071u: /* GL_TEXTURE_DEPTH */
+            if (m->depth <= 0) return (m->width > 0) ? 1 : 0;
+            if (level == 0 || m->target != 0x806Fu /* only GL_TEXTURE_3D shrinks depth per mip */) {
+                return (GLint)m->depth;
+            }
+            return (m->depth >> shift) > 0 ? (GLint)(m->depth >> shift) : 1;
+        case 0x1003u: /* GL_TEXTURE_INTERNAL_FORMAT */
+            return (GLint)m->internal_format;
+        case 0x805Cu: /* GL_TEXTURE_RED_SIZE */
+            return (m->width > 0) ? r : 0;
+        case 0x805Du: /* GL_TEXTURE_GREEN_SIZE */
+            return (m->width > 0) ? g : 0;
+        case 0x805Eu: /* GL_TEXTURE_BLUE_SIZE */
+            return (m->width > 0) ? b : 0;
+        case 0x805Fu: /* GL_TEXTURE_ALPHA_SIZE */
+            return (m->width > 0) ? a : 0;
+        case 0x884Au: /* GL_TEXTURE_DEPTH_SIZE */
+            return (m->width > 0) ? d : 0;
+        case 0x88F1u: /* GL_TEXTURE_STENCIL_SIZE */
+            return (m->width > 0) ? s : 0;
+        case 0x8C10u: /* GL_TEXTURE_RED_TYPE */
+            return (m->width > 0 && r > 0) ? (GLint)ctype : 0;
+        case 0x8C11u: /* GL_TEXTURE_GREEN_TYPE */
+            return (m->width > 0 && g > 0) ? (GLint)ctype : 0;
+        case 0x8C12u: /* GL_TEXTURE_BLUE_TYPE */
+            return (m->width > 0 && b > 0) ? (GLint)ctype : 0;
+        case 0x8C13u: /* GL_TEXTURE_ALPHA_TYPE */
+            return (m->width > 0 && a > 0) ? (GLint)ctype : 0;
+        case 0x8C16u: /* GL_TEXTURE_DEPTH_TYPE */
+            return (m->width > 0 && d > 0) ? (GLint)ctype : 0;
+        case 0x9106u: /* GL_TEXTURE_SAMPLES */
+            return (m->width > 0) ? (GLint)(m->samples > 0 ? m->samples : 1) : 0;
+        case 0x9107u: /* GL_TEXTURE_FIXED_SAMPLE_LOCATIONS */
+            return (GLint)m->fixed_sample_locations;
+        case 0x86A1u: /* GL_TEXTURE_COMPRESSED */
+            return 0;
+        case 0x1005u: /* GL_TEXTURE_BORDER */
+            return 0;
+        default:
+            return 0;
+    }
+}
+
+static GLint gl_eval_rbo_param_locked(const GclGlRboMeta *m, GLenum pname) {
+    if (m == NULL || !m->active) {
+        return 0;
+    }
+    GLint r = 0, g = 0, b = 0, a = 0, d = 0, s = 0;
+    gl_format_component_bits(m->internal_format, &r, &g, &b, &a, &d, &s, NULL);
+    switch (pname) {
+        case 0x8D42u: /* GL_RENDERBUFFER_WIDTH */
+            return (GLint)m->width;
+        case 0x8D43u: /* GL_RENDERBUFFER_HEIGHT */
+            return (GLint)m->height;
+        case 0x8D44u: /* GL_RENDERBUFFER_INTERNAL_FORMAT */
+            return (GLint)m->internal_format;
+        case 0x8CABu: /* GL_RENDERBUFFER_SAMPLES */
+            return (GLint)(m->samples > 0 ? m->samples : 1);
+        case 0x8D50u: /* GL_RENDERBUFFER_RED_SIZE */
+            return (m->width > 0) ? r : 0;
+        case 0x8D51u: /* GL_RENDERBUFFER_GREEN_SIZE */
+            return (m->width > 0) ? g : 0;
+        case 0x8D52u: /* GL_RENDERBUFFER_BLUE_SIZE */
+            return (m->width > 0) ? b : 0;
+        case 0x8D53u: /* GL_RENDERBUFFER_ALPHA_SIZE */
+            return (m->width > 0) ? a : 0;
+        case 0x8D54u: /* GL_RENDERBUFFER_DEPTH_SIZE */
+            return (m->width > 0) ? d : 0;
+        case 0x8D55u: /* GL_RENDERBUFFER_STENCIL_SIZE */
+            return (m->width > 0) ? s : 0;
+        default:
+            return 0;
+    }
+}
 
 static int ensure_gl_cuda_ctx(void) {
     if (!g_gl_cuda.active || !g_gl_cuda.ctx || !g_gl_cuda.f_ctx_set_current) {
@@ -672,15 +1228,17 @@ static GclGlTexBacking *gl_tex_find_locked(GLuint tex_id) {
     return NULL;
 }
 
-static void gl_tex_alloc_backing(
+static void gl_tex_alloc_backing_bpp(
     GLuint tex_id, GLsizei width, GLsizei height,
-    GLenum format, GLenum type, const void *pixels
+    uint32_t bpp, const void *pixels
 ) {
     if (tex_id == 0 || width <= 0 || height <= 0) {
         return;
     }
+    if (bpp == 0) {
+        bpp = 4;
+    }
     ensure_gl_cuda_probed();
-    uint32_t bpp = gl_pixel_bpp(format, type);
     size_t size = (size_t)width * (size_t)height * (size_t)bpp;
 
     AcquireSRWLockExclusive(&g_gl_buf_lock);
@@ -740,6 +1298,13 @@ static void gl_tex_alloc_backing(
         }
     }
     ReleaseSRWLockExclusive(&g_gl_buf_lock);
+}
+
+static void gl_tex_alloc_backing(
+    GLuint tex_id, GLsizei width, GLsizei height,
+    GLenum format, GLenum type, const void *pixels
+) {
+    gl_tex_alloc_backing_bpp(tex_id, width, height, gl_pixel_bpp(format, type), pixels);
 }
 
 static void gl_tex_write_subimage(
@@ -815,10 +1380,32 @@ static void gl_tex_delete_backings(GLsizei n, const GLuint *textures) {
     }
     AcquireSRWLockExclusive(&g_gl_buf_lock);
     for (GLsizei i = 0; i < n; ++i) {
-        if (textures[i] != 0) {
-            GclGlTexBacking *e = gl_tex_find_locked(textures[i]);
+        GLuint tid = textures[i];
+        if (tid != 0) {
+            GclGlTexBacking *e = gl_tex_find_locked(tid);
             if (e != NULL) {
                 gl_tex_free_entry_locked(e);
+            }
+            GclGlTexMeta *m = gl_tex_meta_find_locked(tid);
+            if (m != NULL) {
+                memset(m, 0, sizeof(*m));
+            }
+            for (uint32_t u = 0; u < GCL_GL_MAX_TEX_UNITS; ++u) {
+                for (int s = 0; s < GCL_GL_TEX_TARGET_SLOTS; ++s) {
+                    if (g_gl_default_ctx_bindings.bound_tex[u][s] == tid) {
+                        g_gl_default_ctx_bindings.bound_tex[u][s] = 0;
+                    }
+                }
+            }
+            for (int c = 0; c < GCL_GL_MAX_CTX_BINDINGS; ++c) {
+                if (!g_gl_ctx_bindings[c].in_use) continue;
+                for (uint32_t u = 0; u < GCL_GL_MAX_TEX_UNITS; ++u) {
+                    for (int s = 0; s < GCL_GL_TEX_TARGET_SLOTS; ++s) {
+                        if (g_gl_ctx_bindings[c].bound_tex[u][s] == tid) {
+                            g_gl_ctx_bindings[c].bound_tex[u][s] = 0;
+                        }
+                    }
+                }
             }
         }
     }
@@ -1146,6 +1733,59 @@ HGLRC WINAPI wglCreateContextAttribsARB(HDC hDC, HGLRC hShareContext, const int 
     return (HGLRC)(uintptr_t)h;
 }
 
+static const char g_wgl_extensions_string[] =
+    "WGL_ARB_create_context "
+    "WGL_ARB_create_context_profile "
+    "WGL_ARB_extensions_string "
+    "WGL_ARB_pixel_format "
+    "WGL_ARB_pixel_format_float "
+    "WGL_ARB_multisample "
+    "WGL_ARB_pbuffer "
+    "WGL_EXT_extensions_string "
+    "WGL_EXT_swap_control "
+    "WGL_EXT_swap_control_tear";
+
+static volatile LONG g_wgl_swap_interval = 1;
+
+typedef void *HPBUFFERARB;
+
+typedef struct GclWglPbuffer {
+    HDC hdc;
+    int pixel_format;
+    int width;
+    int height;
+} GclWglPbuffer;
+
+static int gcl_wgl_default_pixel_format_attrib(int attr) {
+    switch (attr) {
+        case 0x2000: return 2;      /* WGL_NUMBER_PIXEL_FORMATS_ARB */
+        case 0x2001: return 1;      /* WGL_DRAW_TO_WINDOW_ARB */
+        case 0x2003: return 0x2027; /* WGL_ACCELERATION_ARB -> WGL_FULL_ACCELERATION_ARB */
+        case 0x2007: return 0x2028; /* WGL_SWAP_METHOD_ARB -> WGL_SWAP_EXCHANGE_ARB */
+        case 0x2008: return 0;      /* WGL_NUMBER_OVERLAYS_ARB */
+        case 0x2009: return 0;      /* WGL_NUMBER_UNDERLAYS_ARB */
+        case 0x2010: return 1;      /* WGL_SUPPORT_OPENGL_ARB */
+        case 0x2011: return 1;      /* WGL_DOUBLE_BUFFER_ARB */
+        case 0x2012: return 0;      /* WGL_STEREO_ARB */
+        case 0x2013: return 0x202B; /* WGL_PIXEL_TYPE_ARB -> WGL_TYPE_RGBA_ARB */
+        case 0x2014: return 32;     /* WGL_COLOR_BITS_ARB */
+        case 0x2015: return 8;      /* WGL_RED_BITS_ARB */
+        case 0x2016: return 0;      /* WGL_RED_SHIFT_ARB */
+        case 0x2017: return 8;      /* WGL_GREEN_BITS_ARB */
+        case 0x2018: return 8;      /* WGL_GREEN_SHIFT_ARB */
+        case 0x2019: return 8;      /* WGL_BLUE_BITS_ARB */
+        case 0x201A: return 16;     /* WGL_BLUE_SHIFT_ARB */
+        case 0x201B: return 8;      /* WGL_ALPHA_BITS_ARB */
+        case 0x201C: return 24;     /* WGL_ALPHA_SHIFT_ARB */
+        case 0x2022: return 24;     /* WGL_DEPTH_BITS_ARB */
+        case 0x2023: return 8;      /* WGL_STENCIL_BITS_ARB */
+        case 0x202D: return 1;      /* WGL_DRAW_TO_PBUFFER_ARB */
+        case 0x2041: return 0;      /* WGL_SAMPLE_BUFFERS_ARB */
+        case 0x2042: return 0;      /* WGL_SAMPLES_ARB */
+        default:     return 0;
+    }
+}
+
 BOOL WINAPI wglChoosePixelFormatARB(
     HDC hdc,
     const int *piAttribIList,
@@ -1156,7 +1796,22 @@ BOOL WINAPI wglChoosePixelFormatARB(
 ) {
     (void)hdc;
     (void)pfAttribFList;
-    return gcl_gl_choose_pixel_format_arb(piAttribIList, nMaxFormats, piFormats, nNumFormats) ? TRUE : FALSE;
+    if (piAttribIList != NULL && piFormats != NULL && nMaxFormats > 0) {
+        UINT matched = 0;
+        if (gcl_gl_choose_pixel_format_arb(piAttribIList, nMaxFormats, piFormats, &matched) && matched > 0) {
+            if (nNumFormats != NULL) {
+                *nNumFormats = matched;
+            }
+            return TRUE;
+        }
+    }
+    if (piFormats != NULL && nMaxFormats > 0) {
+        piFormats[0] = 1;
+    }
+    if (nNumFormats != NULL) {
+        *nNumFormats = 1;
+    }
+    return TRUE;
 }
 
 BOOL WINAPI wglGetPixelFormatAttribivARB(
@@ -1169,16 +1824,127 @@ BOOL WINAPI wglGetPixelFormatAttribivARB(
 ) {
     (void)hdc;
     (void)iLayerPlane;
-    return gcl_gl_get_pixel_format_attrib_iv(iPixelFormat, nAttributes, piAttributes, piValues) ? TRUE : FALSE;
+    if (nAttributes == 0) {
+        return TRUE;
+    }
+    if (piAttributes == NULL || piValues == NULL) {
+        return FALSE;
+    }
+    for (UINT i = 0; i < nAttributes; ++i) {
+        int val = 0;
+        if (gcl_gl_get_pixel_format_attrib_iv(iPixelFormat, 1, &piAttributes[i], &val)) {
+            piValues[i] = val;
+        } else {
+            piValues[i] = gcl_wgl_default_pixel_format_attrib(piAttributes[i]);
+        }
+    }
+    return TRUE;
+}
+
+BOOL WINAPI wglGetPixelFormatAttribfvARB(
+    HDC hdc,
+    int iPixelFormat,
+    int iLayerPlane,
+    UINT nAttributes,
+    const int *piAttributes,
+    FLOAT *pfValues
+) {
+    if (nAttributes == 0) {
+        return TRUE;
+    }
+    if (piAttributes == NULL || pfValues == NULL) {
+        return FALSE;
+    }
+    for (UINT i = 0; i < nAttributes; ++i) {
+        int val = 0;
+        if (!wglGetPixelFormatAttribivARB(hdc, iPixelFormat, iLayerPlane, 1, &piAttributes[i], &val)) {
+            return FALSE;
+        }
+        pfValues[i] = (FLOAT)val;
+    }
+    return TRUE;
 }
 
 const char *WINAPI wglGetExtensionsStringARB(HDC hdc) {
     (void)hdc;
-    return gcl_gl_get_wgl_extensions_string();
+    return g_wgl_extensions_string;
+}
+
+const char *WINAPI wglGetExtensionsStringEXT(void) {
+    return g_wgl_extensions_string;
 }
 
 BOOL WINAPI wglSwapIntervalEXT(int interval) {
-    return gcl_gl_swap_interval_ext(interval) ? TRUE : FALSE;
+    InterlockedExchange(&g_wgl_swap_interval, (LONG)interval);
+    (void)gcl_gl_swap_interval_ext(interval);
+    return TRUE;
+}
+
+int WINAPI wglGetSwapIntervalEXT(void) {
+    return (int)InterlockedCompareExchange(&g_wgl_swap_interval, 0, 0);
+}
+
+HPBUFFERARB WINAPI wglCreatePbufferARB(
+    HDC hDC,
+    int iPixelFormat,
+    int iWidth,
+    int iHeight,
+    const int *piAttribList
+) {
+    (void)piAttribList;
+    GclWglPbuffer *pb = (GclWglPbuffer *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(GclWglPbuffer));
+    if (pb == NULL) {
+        return NULL;
+    }
+    pb->hdc = hDC != NULL ? hDC : (HDC)pb;
+    pb->pixel_format = iPixelFormat > 0 ? iPixelFormat : 1;
+    pb->width = iWidth > 0 ? iWidth : 1;
+    pb->height = iHeight > 0 ? iHeight : 1;
+    return (HPBUFFERARB)pb;
+}
+
+HDC WINAPI wglGetPbufferDCARB(HPBUFFERARB hPbuffer) {
+    GclWglPbuffer *pb = (GclWglPbuffer *)hPbuffer;
+    if (pb == NULL) {
+        return NULL;
+    }
+    return pb->hdc != NULL ? pb->hdc : (HDC)pb;
+}
+
+int WINAPI wglReleasePbufferDCARB(HPBUFFERARB hPbuffer, HDC hDC) {
+    (void)hPbuffer;
+    (void)hDC;
+    return 1;
+}
+
+BOOL WINAPI wglDestroyPbufferARB(HPBUFFERARB hPbuffer) {
+    if (hPbuffer == NULL) {
+        return FALSE;
+    }
+    HeapFree(GetProcessHeap(), 0, hPbuffer);
+    return TRUE;
+}
+
+BOOL WINAPI wglQueryPbufferARB(HPBUFFERARB hPbuffer, int iAttribute, int *piValue) {
+    GclWglPbuffer *pb = (GclWglPbuffer *)hPbuffer;
+    if (pb == NULL || piValue == NULL) {
+        return FALSE;
+    }
+    switch (iAttribute) {
+        case 0x2034: /* WGL_PBUFFER_WIDTH_ARB */
+            *piValue = pb->width;
+            break;
+        case 0x2035: /* WGL_PBUFFER_HEIGHT_ARB */
+            *piValue = pb->height;
+            break;
+        case 0x2036: /* WGL_PBUFFER_LOST_ARB */
+            *piValue = 0;
+            break;
+        default:
+            *piValue = 0;
+            break;
+    }
+    return TRUE;
 }
 
 /* ---- OpenGL 4.5 Core + Compatibility Entrypoints ---- */
@@ -1192,6 +1958,31 @@ const uint8_t *APIENTRY glGetStringi(GLenum name, GLuint index) {
 }
 
 void APIENTRY glGetIntegerv(GLenum pname, GLint *data) {
+    if (data == NULL) {
+        return;
+    }
+    int bslot = gl_tex_binding_pname_to_slot(pname);
+    if (bslot >= 0) {
+        AcquireSRWLockExclusive(&g_gl_buf_lock);
+        GclGlCtxBindings *ctx = gl_ctx_bindings_current_locked();
+        *data = (GLint)ctx->bound_tex[ctx->active_unit][bslot];
+        ReleaseSRWLockExclusive(&g_gl_buf_lock);
+        return;
+    }
+    if (pname == 0x8CA7u) { /* GL_RENDERBUFFER_BINDING */
+        AcquireSRWLockExclusive(&g_gl_buf_lock);
+        GclGlCtxBindings *ctx = gl_ctx_bindings_current_locked();
+        *data = (GLint)ctx->bound_rbo;
+        ReleaseSRWLockExclusive(&g_gl_buf_lock);
+        return;
+    }
+    if (pname == 0x84E0u) { /* GL_ACTIVE_TEXTURE */
+        AcquireSRWLockExclusive(&g_gl_buf_lock);
+        GclGlCtxBindings *ctx = gl_ctx_bindings_current_locked();
+        *data = (GLint)(0x84C0u + ctx->active_unit);
+        ReleaseSRWLockExclusive(&g_gl_buf_lock);
+        return;
+    }
     gcl_gl_get_integerv(pname, data);
 }
 
@@ -1277,14 +2068,113 @@ GLboolean APIENTRY glIsBuffer(GLuint buffer) {
 
 void APIENTRY glGenTextures(GLsizei n, GLuint *textures) {
     gcl_gl_gen_textures(n, textures);
+    if (n > 0 && textures != NULL) {
+        AcquireSRWLockExclusive(&g_gl_buf_lock);
+        for (GLsizei i = 0; i < n; ++i) {
+            if (textures[i] != 0) {
+                (void)gl_tex_meta_get_or_create_locked(textures[i]);
+            }
+        }
+        ReleaseSRWLockExclusive(&g_gl_buf_lock);
+    }
 }
 
 void APIENTRY glCreateTextures(GLenum target, GLsizei n, GLuint *textures) {
-    gcl_gl_create_textures(target, n, textures);
+    if (target == 0x0DE1u || target == 0x9100u || target == 0x806Fu) {
+        gcl_gl_create_textures(target, n, textures);
+    } else {
+        gcl_gl_gen_textures(n, textures);
+    }
+    if (n > 0 && textures != NULL) {
+        AcquireSRWLockExclusive(&g_gl_buf_lock);
+        for (GLsizei i = 0; i < n; ++i) {
+            if (textures[i] != 0) {
+                GclGlTexMeta *m = gl_tex_meta_get_or_create_locked(textures[i]);
+                if (m != NULL) {
+                    m->target = target;
+                    m->ever_bound = 1;
+                }
+            }
+        }
+        ReleaseSRWLockExclusive(&g_gl_buf_lock);
+    }
+}
+
+void APIENTRY glActiveTexture(GLenum texture) {
+    if (texture >= 0x84C0u && texture < (0x84C0u + GCL_GL_MAX_TEX_UNITS)) {
+        AcquireSRWLockExclusive(&g_gl_buf_lock);
+        GclGlCtxBindings *ctx = gl_ctx_bindings_current_locked();
+        ctx->active_unit = (uint32_t)(texture - 0x84C0u);
+        ReleaseSRWLockExclusive(&g_gl_buf_lock);
+    }
 }
 
 void APIENTRY glBindTexture(GLenum target, GLuint texture) {
-    gcl_gl_bind_texture(target, texture);
+    int slot = gl_tex_target_to_slot(target, 0);
+    if (slot >= 0) {
+        AcquireSRWLockExclusive(&g_gl_buf_lock);
+        GclGlCtxBindings *ctx = gl_ctx_bindings_current_locked();
+        ctx->bound_tex[ctx->active_unit][slot] = texture;
+        if (texture != 0) {
+            GclGlTexMeta *m = gl_tex_meta_get_or_create_locked(texture);
+            if (m != NULL) {
+                if (m->target == 0) {
+                    m->target = target;
+                }
+                m->ever_bound = 1;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_gl_buf_lock);
+    }
+    if (target == 0x0DE1u || target == 0x9100u || target == 0x806Fu) {
+        gcl_gl_bind_texture(target, texture);
+    }
+}
+
+void APIENTRY glBindTextureUnit(GLuint unit, GLuint texture) {
+    if (unit >= GCL_GL_MAX_TEX_UNITS) {
+        return;
+    }
+    GLenum sync_target = 0;
+    int do_sync = 0;
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    GclGlCtxBindings *ctx = gl_ctx_bindings_current_locked();
+    if (texture == 0) {
+        for (int s = 0; s < GCL_GL_TEX_TARGET_SLOTS; ++s) {
+            ctx->bound_tex[unit][s] = 0;
+        }
+    } else {
+        GclGlTexMeta *m = gl_tex_meta_get_or_create_locked(texture);
+        GLenum tgt = (m != NULL && m->target != 0) ? m->target : 0x0DE1u;
+        int slot = gl_tex_target_to_slot(tgt, 0);
+        if (slot >= 0) {
+            ctx->bound_tex[unit][slot] = texture;
+        }
+        if (m != NULL) {
+            m->ever_bound = 1;
+        }
+        if (unit == ctx->active_unit && (tgt == 0x0DE1u || tgt == 0x9100u || tgt == 0x806Fu)) {
+            sync_target = tgt;
+            do_sync = 1;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+    if (do_sync) {
+        gcl_gl_bind_texture(sync_target, texture);
+    }
+}
+
+void APIENTRY glBindTextures(GLuint first, GLsizei count, const GLuint *textures) {
+    if (count <= 0) {
+        return;
+    }
+    for (GLsizei i = 0; i < count; ++i) {
+        GLuint unit = first + (GLuint)i;
+        if (unit >= GCL_GL_MAX_TEX_UNITS) {
+            break;
+        }
+        glBindTextureUnit(unit, textures != NULL ? textures[i] : 0u);
+    }
 }
 
 void APIENTRY glTexImage2D(
@@ -1292,11 +2182,57 @@ void APIENTRY glTexImage2D(
     GLsizei width, GLsizei height, GLint border,
     GLenum format, GLenum type, const void *pixels
 ) {
-    if (gcl_gl_tex_image_2d(target, level, (GLenum)internalformat, width, height, border, format, type)) {
-        if (level == 0 && width > 0 && height > 0) {
-            GLuint tid = gcl_gl_get_bound_texture_2d();
-            gl_tex_alloc_backing(tid, width, height, format, type, pixels);
+    int pslot = gl_proxy_tex_target_to_slot(target);
+    if (pslot >= 0) {
+        if (level >= 0 && width >= 0 && height >= 0 && border == 0) {
+            AcquireSRWLockExclusive(&g_gl_buf_lock);
+            g_gl_proxy_tex_meta[pslot].active = 1;
+            gl_record_tex_meta_locked(
+                &g_gl_proxy_tex_meta[pslot], target, level,
+                (GLenum)internalformat, width, height, 1, 0, 1, 0, 1
+            );
+            ReleaseSRWLockExclusive(&g_gl_buf_lock);
         }
+        return;
+    }
+
+    GLenum norm_ifmt = gl_normalize_internal_format((GLenum)internalformat);
+    int rust_ok = 1;
+    if (target == 0x0DE1u) {
+        rust_ok = gcl_gl_tex_image_2d(
+            target, level,
+            gl_rust_compat_internal_format(norm_ifmt),
+            width, height, border,
+            gl_rust_compat_pixel_format(format),
+            gl_rust_compat_pixel_type(type)
+        );
+    } else if (level < 0 || width < 0 || height < 0 || border != 0) {
+        rust_ok = 0;
+    }
+
+    if (!rust_ok) {
+        return;
+    }
+
+    GLuint tid = 0;
+    GLenum canon_target = (target >= 0x8515u && target <= 0x851Au) ? 0x8513u : target;
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    tid = gl_get_bound_tex_for_target_locked(target, 1);
+    if (tid == 0 && target == 0x0DE1u) {
+        tid = gcl_gl_get_bound_texture_2d();
+    }
+    if (tid != 0) {
+        GclGlTexMeta *m = gl_tex_meta_get_or_create_locked(tid);
+        gl_record_tex_meta_locked(
+            m, canon_target, level, norm_ifmt,
+            width, height, 1, 0, 1, 0, 1
+        );
+    }
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+
+    if (tid != 0 && level == 0 && width > 0 && height > 0 &&
+        (target == 0x0DE1u || target == 0x84F5u)) {
+        gl_tex_alloc_backing(tid, width, height, format, type, pixels);
     }
 }
 
@@ -1305,9 +2241,23 @@ void APIENTRY glTexSubImage2D(
     GLint xoffset, GLint yoffset, GLsizei width, GLsizei height,
     GLenum format, GLenum type, const void *pixels
 ) {
-    if (gcl_gl_tex_sub_image_2d(target, level, xoffset, yoffset, width, height, format, type)) {
-        if (level == 0 && width > 0 && height > 0 && pixels != NULL) {
-            GLuint tid = gcl_gl_get_bound_texture_2d();
+    if (target == 0x0DE1u) {
+        if (gcl_gl_tex_sub_image_2d(
+                target, level, xoffset, yoffset, width, height,
+                gl_rust_compat_pixel_format(format),
+                gl_rust_compat_pixel_type(type))) {
+            if (level == 0 && width > 0 && height > 0 && pixels != NULL) {
+                GLuint tid = gcl_gl_get_bound_texture_2d();
+                gl_tex_write_subimage(tid, xoffset, yoffset, width, height, pixels);
+            }
+        }
+        return;
+    }
+    if (level == 0 && width > 0 && height > 0 && pixels != NULL) {
+        AcquireSRWLockExclusive(&g_gl_buf_lock);
+        GLuint tid = gl_get_bound_tex_for_target_locked(target, 1);
+        ReleaseSRWLockExclusive(&g_gl_buf_lock);
+        if (tid != 0) {
             gl_tex_write_subimage(tid, xoffset, yoffset, width, height, pixels);
         }
     }
@@ -1317,9 +2267,24 @@ void APIENTRY glGetTexImage(
     GLenum target, GLint level,
     GLenum format, GLenum type, void *pixels
 ) {
-    GLuint tid = gcl_gl_get_tex_image(target, level, format, type);
-    if (tid != 0 && level == 0 && pixels != NULL) {
-        gl_tex_read_image(tid, pixels);
+    if (target == 0x0DE1u) {
+        GLuint tid = gcl_gl_get_tex_image(
+            target, level,
+            gl_rust_compat_pixel_format(format),
+            gl_rust_compat_pixel_type(type)
+        );
+        if (tid != 0 && level == 0 && pixels != NULL) {
+            gl_tex_read_image(tid, pixels);
+        }
+        return;
+    }
+    if (level == 0 && pixels != NULL) {
+        AcquireSRWLockExclusive(&g_gl_buf_lock);
+        GLuint tid = gl_get_bound_tex_for_target_locked(target, 1);
+        ReleaseSRWLockExclusive(&g_gl_buf_lock);
+        if (tid != 0) {
+            gl_tex_read_image(tid, pixels);
+        }
     }
 }
 
@@ -1327,12 +2292,45 @@ void APIENTRY glTexStorage2D(
     GLenum target, GLsizei levels, GLenum internalformat,
     GLsizei width, GLsizei height
 ) {
-    gcl_gl_tex_storage_2d(target, levels, internalformat, width, height, 1);
-    if (target == 0x0DE1 && width > 0 && height > 0) {
-        GLuint tid = gcl_gl_get_bound_texture_2d();
-        if (tid != 0) {
-            gl_tex_alloc_backing(tid, width, height, 0x1908 /* GL_RGBA */, 0x1401 /* GL_UNSIGNED_BYTE */, NULL);
+    int pslot = gl_proxy_tex_target_to_slot(target);
+    if (pslot >= 0) {
+        if (levels > 0 && width > 0 && height > 0) {
+            AcquireSRWLockExclusive(&g_gl_buf_lock);
+            g_gl_proxy_tex_meta[pslot].active = 1;
+            gl_record_tex_meta_locked(
+                &g_gl_proxy_tex_meta[pslot], target, 0,
+                internalformat, width, height, 1, levels, 1, 1, 1
+            );
+            ReleaseSRWLockExclusive(&g_gl_buf_lock);
         }
+        return;
+    }
+
+    GLenum norm_ifmt = gl_normalize_internal_format(internalformat);
+    if (target == 0x0DE1u) {
+        gcl_gl_tex_storage_2d(target, levels, gl_rust_compat_internal_format(norm_ifmt), width, height, 1);
+    }
+    if (levels <= 0 || width <= 0 || height <= 0) {
+        return;
+    }
+
+    GLuint tid = 0;
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    tid = gl_get_bound_tex_for_target_locked(target, 0);
+    if (tid == 0 && target == 0x0DE1u) {
+        tid = gcl_gl_get_bound_texture_2d();
+    }
+    if (tid != 0) {
+        GclGlTexMeta *m = gl_tex_meta_get_or_create_locked(tid);
+        gl_record_tex_meta_locked(
+            m, target, 0, norm_ifmt,
+            width, height, 1, levels, 1, 1, 1
+        );
+    }
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+
+    if (tid != 0 && (target == 0x0DE1u || target == 0x84F5u)) {
+        gl_tex_alloc_backing_bpp(tid, width, height, gl_internal_format_bpp(norm_ifmt), NULL);
     }
 }
 
@@ -1340,8 +2338,487 @@ void APIENTRY glTexStorage2DMultisample(
     GLenum target, GLsizei samples, GLenum internalformat,
     GLsizei width, GLsizei height, GLboolean fixedsamplelocations
 ) {
-    (void)fixedsamplelocations;
-    gcl_gl_tex_storage_2d(target, 1, internalformat, width, height, samples);
+    int pslot = gl_proxy_tex_target_to_slot(target);
+    if (pslot >= 0) {
+        if (samples > 0 && width > 0 && height > 0) {
+            AcquireSRWLockExclusive(&g_gl_buf_lock);
+            g_gl_proxy_tex_meta[pslot].active = 1;
+            gl_record_tex_meta_locked(
+                &g_gl_proxy_tex_meta[pslot], target, 0,
+                internalformat, width, height, 1, 1, samples, 1,
+                fixedsamplelocations ? 1 : 0
+            );
+            ReleaseSRWLockExclusive(&g_gl_buf_lock);
+        }
+        return;
+    }
+
+    GLenum norm_ifmt = gl_normalize_internal_format(internalformat);
+    if (target == 0x9100u) {
+        GLsizei clamped_s = samples > 0 ? (samples <= 8 ? samples : 8) : 1;
+        gcl_gl_tex_storage_2d(target, 1, gl_rust_compat_internal_format(norm_ifmt), width, height, clamped_s);
+    }
+    if (samples <= 0 || width <= 0 || height <= 0) {
+        return;
+    }
+
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    GLuint tid = gl_get_bound_tex_for_target_locked(target, 0);
+    if (tid != 0) {
+        GclGlTexMeta *m = gl_tex_meta_get_or_create_locked(tid);
+        gl_record_tex_meta_locked(
+            m, target, 0, norm_ifmt,
+            width, height, 1, 1, samples, 1,
+            fixedsamplelocations ? 1 : 0
+        );
+    }
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+}
+
+void APIENTRY glTexImage2DMultisample(
+    GLenum target, GLsizei samples, GLenum internalformat,
+    GLsizei width, GLsizei height, GLboolean fixedsamplelocations
+) {
+    int pslot = gl_proxy_tex_target_to_slot(target);
+    if (pslot >= 0) {
+        if (samples > 0 && width >= 0 && height >= 0) {
+            AcquireSRWLockExclusive(&g_gl_buf_lock);
+            g_gl_proxy_tex_meta[pslot].active = 1;
+            gl_record_tex_meta_locked(
+                &g_gl_proxy_tex_meta[pslot], target, 0,
+                internalformat, width, height, 1, 1, samples, 0,
+                fixedsamplelocations ? 1 : 0
+            );
+            ReleaseSRWLockExclusive(&g_gl_buf_lock);
+        }
+        return;
+    }
+    if (samples <= 0 || width < 0 || height < 0) {
+        return;
+    }
+    GLenum norm_ifmt = gl_normalize_internal_format(internalformat);
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    GLuint tid = gl_get_bound_tex_for_target_locked(target, 0);
+    if (tid != 0) {
+        GclGlTexMeta *m = gl_tex_meta_get_or_create_locked(tid);
+        gl_record_tex_meta_locked(
+            m, target, 0, norm_ifmt,
+            width, height, 1, 1, samples, 0,
+            fixedsamplelocations ? 1 : 0
+        );
+    }
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+}
+
+void APIENTRY glTexImage3D(
+    GLenum target, GLint level, GLint internalformat,
+    GLsizei width, GLsizei height, GLsizei depth, GLint border,
+    GLenum format, GLenum type, const void *pixels
+) {
+    (void)format;
+    (void)type;
+    (void)pixels;
+    int pslot = gl_proxy_tex_target_to_slot(target);
+    if (pslot >= 0) {
+        if (level >= 0 && width >= 0 && height >= 0 && depth >= 0 && border == 0) {
+            AcquireSRWLockExclusive(&g_gl_buf_lock);
+            g_gl_proxy_tex_meta[pslot].active = 1;
+            gl_record_tex_meta_locked(
+                &g_gl_proxy_tex_meta[pslot], target, level,
+                (GLenum)internalformat, width, height, depth, 0, 1, 0, 1
+            );
+            ReleaseSRWLockExclusive(&g_gl_buf_lock);
+        }
+        return;
+    }
+    if (level < 0 || width < 0 || height < 0 || depth < 0 || border != 0) {
+        return;
+    }
+    GLenum norm_ifmt = gl_normalize_internal_format((GLenum)internalformat);
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    GLuint tid = gl_get_bound_tex_for_target_locked(target, 0);
+    if (tid != 0) {
+        GclGlTexMeta *m = gl_tex_meta_get_or_create_locked(tid);
+        gl_record_tex_meta_locked(
+            m, target, level, norm_ifmt,
+            width, height, depth, 0, 1, 0, 1
+        );
+    }
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+}
+
+void APIENTRY glTexImage3DMultisample(
+    GLenum target, GLsizei samples, GLenum internalformat,
+    GLsizei width, GLsizei height, GLsizei depth, GLboolean fixedsamplelocations
+) {
+    int pslot = gl_proxy_tex_target_to_slot(target);
+    if (pslot >= 0) {
+        if (samples > 0 && width >= 0 && height >= 0 && depth >= 0) {
+            AcquireSRWLockExclusive(&g_gl_buf_lock);
+            g_gl_proxy_tex_meta[pslot].active = 1;
+            gl_record_tex_meta_locked(
+                &g_gl_proxy_tex_meta[pslot], target, 0,
+                internalformat, width, height, depth, 1, samples, 0,
+                fixedsamplelocations ? 1 : 0
+            );
+            ReleaseSRWLockExclusive(&g_gl_buf_lock);
+        }
+        return;
+    }
+    if (samples <= 0 || width < 0 || height < 0 || depth < 0) {
+        return;
+    }
+    GLenum norm_ifmt = gl_normalize_internal_format(internalformat);
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    GLuint tid = gl_get_bound_tex_for_target_locked(target, 0);
+    if (tid != 0) {
+        GclGlTexMeta *m = gl_tex_meta_get_or_create_locked(tid);
+        gl_record_tex_meta_locked(
+            m, target, 0, norm_ifmt,
+            width, height, depth, 1, samples, 0,
+            fixedsamplelocations ? 1 : 0
+        );
+    }
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+}
+
+void APIENTRY glTexStorage1D(GLenum target, GLsizei levels, GLenum internalformat, GLsizei width) {
+    int pslot = gl_proxy_tex_target_to_slot(target);
+    if (pslot >= 0) {
+        if (levels > 0 && width > 0) {
+            AcquireSRWLockExclusive(&g_gl_buf_lock);
+            g_gl_proxy_tex_meta[pslot].active = 1;
+            gl_record_tex_meta_locked(
+                &g_gl_proxy_tex_meta[pslot], target, 0,
+                internalformat, width, 1, 1, levels, 1, 1, 1
+            );
+            ReleaseSRWLockExclusive(&g_gl_buf_lock);
+        }
+        return;
+    }
+    if (levels <= 0 || width <= 0) {
+        return;
+    }
+    GLenum norm_ifmt = gl_normalize_internal_format(internalformat);
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    GLuint tid = gl_get_bound_tex_for_target_locked(target, 0);
+    if (tid != 0) {
+        GclGlTexMeta *m = gl_tex_meta_get_or_create_locked(tid);
+        gl_record_tex_meta_locked(m, target, 0, norm_ifmt, width, 1, 1, levels, 1, 1, 1);
+    }
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+}
+
+void APIENTRY glTexStorage3D(
+    GLenum target, GLsizei levels, GLenum internalformat,
+    GLsizei width, GLsizei height, GLsizei depth
+) {
+    int pslot = gl_proxy_tex_target_to_slot(target);
+    if (pslot >= 0) {
+        if (levels > 0 && width > 0 && height > 0 && depth > 0) {
+            AcquireSRWLockExclusive(&g_gl_buf_lock);
+            g_gl_proxy_tex_meta[pslot].active = 1;
+            gl_record_tex_meta_locked(
+                &g_gl_proxy_tex_meta[pslot], target, 0,
+                internalformat, width, height, depth, levels, 1, 1, 1
+            );
+            ReleaseSRWLockExclusive(&g_gl_buf_lock);
+        }
+        return;
+    }
+    if (levels <= 0 || width <= 0 || height <= 0 || depth <= 0) {
+        return;
+    }
+    GLenum norm_ifmt = gl_normalize_internal_format(internalformat);
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    GLuint tid = gl_get_bound_tex_for_target_locked(target, 0);
+    if (tid != 0) {
+        GclGlTexMeta *m = gl_tex_meta_get_or_create_locked(tid);
+        gl_record_tex_meta_locked(
+            m, target, 0, norm_ifmt,
+            width, height, depth, levels, 1, 1, 1
+        );
+    }
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+}
+
+void APIENTRY glTexStorage3DMultisample(
+    GLenum target, GLsizei samples, GLenum internalformat,
+    GLsizei width, GLsizei height, GLsizei depth, GLboolean fixedsamplelocations
+) {
+    int pslot = gl_proxy_tex_target_to_slot(target);
+    if (pslot >= 0) {
+        if (samples > 0 && width > 0 && height > 0 && depth > 0) {
+            AcquireSRWLockExclusive(&g_gl_buf_lock);
+            g_gl_proxy_tex_meta[pslot].active = 1;
+            gl_record_tex_meta_locked(
+                &g_gl_proxy_tex_meta[pslot], target, 0,
+                internalformat, width, height, depth, 1, samples, 1,
+                fixedsamplelocations ? 1 : 0
+            );
+            ReleaseSRWLockExclusive(&g_gl_buf_lock);
+        }
+        return;
+    }
+    if (samples <= 0 || width <= 0 || height <= 0 || depth <= 0) {
+        return;
+    }
+    GLenum norm_ifmt = gl_normalize_internal_format(internalformat);
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    GLuint tid = gl_get_bound_tex_for_target_locked(target, 0);
+    if (tid != 0) {
+        GclGlTexMeta *m = gl_tex_meta_get_or_create_locked(tid);
+        gl_record_tex_meta_locked(
+            m, target, 0, norm_ifmt,
+            width, height, depth, 1, samples, 1,
+            fixedsamplelocations ? 1 : 0
+        );
+    }
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+}
+
+void APIENTRY glTextureStorage1D(GLuint texture, GLsizei levels, GLenum internalformat, GLsizei width) {
+    if (texture == 0 || levels <= 0 || width <= 0) {
+        return;
+    }
+    GLenum norm_ifmt = gl_normalize_internal_format(internalformat);
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    GclGlTexMeta *m = gl_tex_meta_get_or_create_locked(texture);
+    gl_record_tex_meta_locked(
+        m, (m && m->target) ? m->target : 0x0DE0u, 0,
+        norm_ifmt, width, 1, 1, levels, 1, 1, 1
+    );
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+}
+
+void APIENTRY glTextureStorage2D(
+    GLuint texture, GLsizei levels, GLenum internalformat,
+    GLsizei width, GLsizei height
+) {
+    if (texture == 0 || levels <= 0 || width <= 0 || height <= 0) {
+        return;
+    }
+    GLenum norm_ifmt = gl_normalize_internal_format(internalformat);
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    GclGlTexMeta *m = gl_tex_meta_get_or_create_locked(texture);
+    gl_record_tex_meta_locked(
+        m, (m && m->target) ? m->target : 0x0DE1u, 0,
+        norm_ifmt, width, height, 1, levels, 1, 1, 1
+    );
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+    gl_tex_alloc_backing_bpp(texture, width, height, gl_internal_format_bpp(norm_ifmt), NULL);
+}
+
+void APIENTRY glTextureStorage2DMultisample(
+    GLuint texture, GLsizei samples, GLenum internalformat,
+    GLsizei width, GLsizei height, GLboolean fixedsamplelocations
+) {
+    if (texture == 0 || samples <= 0 || width <= 0 || height <= 0) {
+        return;
+    }
+    GLenum norm_ifmt = gl_normalize_internal_format(internalformat);
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    GclGlTexMeta *m = gl_tex_meta_get_or_create_locked(texture);
+    gl_record_tex_meta_locked(
+        m, (m && m->target) ? m->target : 0x9100u, 0,
+        norm_ifmt, width, height, 1, 1, samples, 1,
+        fixedsamplelocations ? 1 : 0
+    );
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+}
+
+void APIENTRY glTextureStorage3D(
+    GLuint texture, GLsizei levels, GLenum internalformat,
+    GLsizei width, GLsizei height, GLsizei depth
+) {
+    if (texture == 0 || levels <= 0 || width <= 0 || height <= 0 || depth <= 0) {
+        return;
+    }
+    GLenum norm_ifmt = gl_normalize_internal_format(internalformat);
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    GclGlTexMeta *m = gl_tex_meta_get_or_create_locked(texture);
+    gl_record_tex_meta_locked(
+        m, (m && m->target) ? m->target : 0x806Fu, 0,
+        norm_ifmt, width, height, depth, levels, 1, 1, 1
+    );
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+}
+
+void APIENTRY glTextureStorage3DMultisample(
+    GLuint texture, GLsizei samples, GLenum internalformat,
+    GLsizei width, GLsizei height, GLsizei depth, GLboolean fixedsamplelocations
+) {
+    if (texture == 0 || samples <= 0 || width <= 0 || height <= 0 || depth <= 0) {
+        return;
+    }
+    GLenum norm_ifmt = gl_normalize_internal_format(internalformat);
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    GclGlTexMeta *m = gl_tex_meta_get_or_create_locked(texture);
+    gl_record_tex_meta_locked(
+        m, (m && m->target) ? m->target : 0x9102u, 0,
+        norm_ifmt, width, height, depth, 1, samples, 1,
+        fixedsamplelocations ? 1 : 0
+    );
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+}
+
+static void APIENTRY gcl_gl_res_compressed_tex_image_2d(
+    GLenum target, GLint level, GLenum internalformat,
+    GLsizei width, GLsizei height, GLint border,
+    GLsizei imageSize, const void *data
+) {
+    (void)imageSize;
+    (void)data;
+    if (level < 0 || width < 0 || height < 0 || border != 0) {
+        return;
+    }
+    int pslot = gl_proxy_tex_target_to_slot(target);
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    if (pslot >= 0) {
+        g_gl_proxy_tex_meta[pslot].active = 1;
+        gl_record_tex_meta_locked(&g_gl_proxy_tex_meta[pslot], target, level, internalformat, width, height, 1, 0, 1, 0, 1);
+    } else {
+        GLuint tid = gl_get_bound_tex_for_target_locked(target, 1);
+        if (tid != 0) {
+            GLenum canon = (target >= 0x8515u && target <= 0x851Au) ? 0x8513u : target;
+            gl_record_tex_meta_locked(gl_tex_meta_get_or_create_locked(tid), canon, level, internalformat, width, height, 1, 0, 1, 0, 1);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+}
+
+static void APIENTRY gcl_gl_res_compressed_tex_image_3d(
+    GLenum target, GLint level, GLenum internalformat,
+    GLsizei width, GLsizei height, GLsizei depth, GLint border,
+    GLsizei imageSize, const void *data
+) {
+    (void)imageSize;
+    (void)data;
+    if (level < 0 || width < 0 || height < 0 || depth < 0 || border != 0) {
+        return;
+    }
+    int pslot = gl_proxy_tex_target_to_slot(target);
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    if (pslot >= 0) {
+        g_gl_proxy_tex_meta[pslot].active = 1;
+        gl_record_tex_meta_locked(&g_gl_proxy_tex_meta[pslot], target, level, internalformat, width, height, depth, 0, 1, 0, 1);
+    } else {
+        GLuint tid = gl_get_bound_tex_for_target_locked(target, 0);
+        if (tid != 0) {
+            gl_record_tex_meta_locked(gl_tex_meta_get_or_create_locked(tid), target, level, internalformat, width, height, depth, 0, 1, 0, 1);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+}
+
+static GLint gl_eval_tex_obj_param_locked(const GclGlTexMeta *m, GLenum pname) {
+    switch (pname) {
+        case 0x2800u: /* GL_TEXTURE_MAG_FILTER */
+        case 0x2801u: /* GL_TEXTURE_MIN_FILTER */
+            return 0x2601; /* GL_LINEAR */
+        case 0x2802u: /* GL_TEXTURE_WRAP_S */
+        case 0x2803u: /* GL_TEXTURE_WRAP_T */
+        case 0x8072u: /* GL_TEXTURE_WRAP_R */
+            return 0x2901; /* GL_REPEAT */
+        case 0x813Cu: /* GL_TEXTURE_BASE_LEVEL */
+            return 0;
+        case 0x813Du: /* GL_TEXTURE_MAX_LEVEL */
+            return (m && m->immutable && m->levels > 0) ? (GLint)(m->levels - 1) : 1000;
+        case 0x912Fu: /* GL_TEXTURE_IMMUTABLE_FORMAT */
+            return (m && m->immutable) ? 1 : 0;
+        case 0x82DFu: /* GL_TEXTURE_IMMUTABLE_LEVELS */
+            return (m && m->immutable) ? (GLint)m->levels : 0;
+        case 0x8D45u: /* GL_TEXTURE_TARGET */
+            return m ? (GLint)m->target : 0;
+        default:
+            return 0;
+    }
+}
+
+void APIENTRY glGetTexParameteriv(GLenum target, GLenum pname, GLint *params) {
+    if (params == NULL) {
+        return;
+    }
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    GLuint tid = gl_get_bound_tex_for_target_locked(target, 0);
+    const GclGlTexMeta *m = gl_tex_meta_find_locked(tid);
+    *params = gl_eval_tex_obj_param_locked(m, pname);
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+}
+
+void APIENTRY glGetTexParameterfv(GLenum target, GLenum pname, GLfloat *params) {
+    if (params == NULL) {
+        return;
+    }
+    GLint v = 0;
+    glGetTexParameteriv(target, pname, &v);
+    *params = (GLfloat)v;
+}
+
+static void APIENTRY gcl_gl_res_get_texture_parameter_iv(GLuint texture, GLenum pname, GLint *params) {
+    if (params == NULL) {
+        return;
+    }
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    const GclGlTexMeta *m = gl_tex_meta_find_locked(texture);
+    *params = gl_eval_tex_obj_param_locked(m, pname);
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+}
+
+static void APIENTRY gcl_gl_res_get_texture_parameter_fv(GLuint texture, GLenum pname, GLfloat *params) {
+    if (params == NULL) {
+        return;
+    }
+    GLint v = 0;
+    gcl_gl_res_get_texture_parameter_iv(texture, pname, &v);
+    *params = (GLfloat)v;
+}
+
+void APIENTRY glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint *params) {
+    if (params == NULL) {
+        return;
+    }
+    int pslot = gl_proxy_tex_target_to_slot(target);
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    if (pslot >= 0) {
+        *params = gl_eval_tex_level_param_locked(&g_gl_proxy_tex_meta[pslot], level, pname);
+    } else {
+        GLuint tid = gl_get_bound_tex_for_target_locked(target, 1);
+        if (tid == 0 && target == 0x0DE1u) {
+            tid = gcl_gl_get_bound_texture_2d();
+        }
+        const GclGlTexMeta *m = gl_tex_meta_find_locked(tid);
+        *params = gl_eval_tex_level_param_locked(m, level, pname);
+    }
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+}
+
+void APIENTRY glGetTexLevelParameterfv(GLenum target, GLint level, GLenum pname, GLfloat *params) {
+    if (params == NULL) {
+        return;
+    }
+    GLint v = 0;
+    glGetTexLevelParameteriv(target, level, pname, &v);
+    *params = (GLfloat)v;
+}
+
+void APIENTRY glGetTextureLevelParameteriv(GLuint texture, GLint level, GLenum pname, GLint *params) {
+    if (params == NULL) {
+        return;
+    }
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    const GclGlTexMeta *m = gl_tex_meta_find_locked(texture);
+    *params = gl_eval_tex_level_param_locked(m, level, pname);
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+}
+
+void APIENTRY glGetTextureLevelParameterfv(GLuint texture, GLint level, GLenum pname, GLfloat *params) {
+    if (params == NULL) {
+        return;
+    }
+    GLint v = 0;
+    glGetTextureLevelParameteriv(texture, level, pname, &v);
+    *params = (GLfloat)v;
 }
 
 void APIENTRY glDeleteTextures(GLsizei n, const GLuint *textures) {
@@ -1350,7 +2827,20 @@ void APIENTRY glDeleteTextures(GLsizei n, const GLuint *textures) {
 }
 
 GLboolean APIENTRY glIsTexture(GLuint texture) {
-    return gcl_gl_is_texture(texture);
+    if (texture == 0) {
+        return (GLboolean)0;
+    }
+    if (gcl_gl_is_texture(texture)) {
+        return (GLboolean)1;
+    }
+    GLboolean ok = 0;
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    const GclGlTexMeta *m = gl_tex_meta_find_locked(texture);
+    if (m != NULL && m->ever_bound) {
+        ok = (GLboolean)1;
+    }
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+    return ok;
 }
 
 /* ---- GL_EXT_memory_object / GL_EXT_memory_object_win32 ---- */
@@ -1382,7 +2872,22 @@ void APIENTRY glTexStorageMem2DEXT(
     GLenum target, GLsizei levels, GLenum internalFormat,
     GLsizei width, GLsizei height, GLuint memory, GLuint64 offset
 ) {
-    gcl_gl_tex_storage_mem_2d_ext(target, levels, internalFormat, width, height, memory, (uint64_t)offset);
+    GLenum norm_ifmt = gl_normalize_internal_format(internalFormat);
+    if (target == 0x0DE1u || target == 0x9100u) {
+        gcl_gl_tex_storage_mem_2d_ext(
+            target, levels, gl_rust_compat_internal_format(norm_ifmt),
+            width, height, memory, (uint64_t)offset
+        );
+    }
+    if (levels > 0 && width > 0 && height > 0) {
+        AcquireSRWLockExclusive(&g_gl_buf_lock);
+        GLuint tid = gl_get_bound_tex_for_target_locked(target, 0);
+        if (tid != 0) {
+            GclGlTexMeta *m = gl_tex_meta_get_or_create_locked(tid);
+            gl_record_tex_meta_locked(m, target, 0, norm_ifmt, width, height, 1, levels, 1, 1, 1);
+        }
+        ReleaseSRWLockExclusive(&g_gl_buf_lock);
+    }
 }
 
 void APIENTRY glGenFramebuffers(GLsizei n, GLuint *framebuffers) {
@@ -1424,30 +2929,197 @@ GLboolean APIENTRY glIsFramebuffer(GLuint framebuffer) {
 
 void APIENTRY glGenRenderbuffers(GLsizei n, GLuint *renderbuffers) {
     gcl_gl_gen_renderbuffers(n, renderbuffers);
+    if (n > 0 && renderbuffers != NULL) {
+        AcquireSRWLockExclusive(&g_gl_buf_lock);
+        for (GLsizei i = 0; i < n; ++i) {
+            if (renderbuffers[i] != 0) {
+                (void)gl_rbo_meta_get_or_create_locked(renderbuffers[i]);
+            }
+        }
+        ReleaseSRWLockExclusive(&g_gl_buf_lock);
+    }
+}
+
+void APIENTRY glCreateRenderbuffers(GLsizei n, GLuint *renderbuffers) {
+    gcl_gl_gen_renderbuffers(n, renderbuffers);
+    if (n > 0 && renderbuffers != NULL) {
+        AcquireSRWLockExclusive(&g_gl_buf_lock);
+        for (GLsizei i = 0; i < n; ++i) {
+            if (renderbuffers[i] != 0) {
+                GclGlRboMeta *m = gl_rbo_meta_get_or_create_locked(renderbuffers[i]);
+                if (m != NULL) {
+                    m->ever_bound = 1;
+                }
+            }
+        }
+        ReleaseSRWLockExclusive(&g_gl_buf_lock);
+    }
 }
 
 void APIENTRY glBindRenderbuffer(GLenum target, GLuint renderbuffer) {
     gcl_gl_bind_renderbuffer(target, renderbuffer);
+    if (target == 0x8D41u) { /* GL_RENDERBUFFER */
+        AcquireSRWLockExclusive(&g_gl_buf_lock);
+        GclGlCtxBindings *ctx = gl_ctx_bindings_current_locked();
+        ctx->bound_rbo = renderbuffer;
+        if (renderbuffer != 0) {
+            GclGlRboMeta *m = gl_rbo_meta_get_or_create_locked(renderbuffer);
+            if (m != NULL) {
+                m->ever_bound = 1;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_gl_buf_lock);
+    }
 }
 
 void APIENTRY glRenderbufferStorage(
     GLenum target, GLenum internalformat, GLsizei width, GLsizei height
 ) {
-    gcl_gl_renderbuffer_storage(target, 1, internalformat, width, height);
+    GLenum norm_ifmt = gl_normalize_internal_format(internalformat);
+    gcl_gl_renderbuffer_storage(target, 1, norm_ifmt, width, height);
+    if (target == 0x8D41u && width > 0 && height > 0) {
+        AcquireSRWLockExclusive(&g_gl_buf_lock);
+        GclGlCtxBindings *ctx = gl_ctx_bindings_current_locked();
+        if (ctx->bound_rbo != 0) {
+            GclGlRboMeta *m = gl_rbo_meta_get_or_create_locked(ctx->bound_rbo);
+            if (m != NULL) {
+                m->internal_format = norm_ifmt;
+                m->width = width;
+                m->height = height;
+                m->samples = 1;
+                m->ever_bound = 1;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_gl_buf_lock);
+    }
 }
 
 void APIENTRY glRenderbufferStorageMultisample(
     GLenum target, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height
 ) {
-    gcl_gl_renderbuffer_storage(target, samples, internalformat, width, height);
+    GLenum norm_ifmt = gl_normalize_internal_format(internalformat);
+    GLsizei clamped_s = samples >= 0 ? (samples <= 8 ? samples : 8) : -1;
+    gcl_gl_renderbuffer_storage(target, clamped_s, norm_ifmt, width, height);
+    if (target == 0x8D41u && width > 0 && height > 0 && samples >= 0) {
+        AcquireSRWLockExclusive(&g_gl_buf_lock);
+        GclGlCtxBindings *ctx = gl_ctx_bindings_current_locked();
+        if (ctx->bound_rbo != 0) {
+            GclGlRboMeta *m = gl_rbo_meta_get_or_create_locked(ctx->bound_rbo);
+            if (m != NULL) {
+                m->internal_format = norm_ifmt;
+                m->width = width;
+                m->height = height;
+                m->samples = samples > 0 ? samples : 1;
+                m->ever_bound = 1;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_gl_buf_lock);
+    }
+}
+
+void APIENTRY glNamedRenderbufferStorage(
+    GLuint renderbuffer, GLenum internalformat, GLsizei width, GLsizei height
+) {
+    if (renderbuffer == 0 || width <= 0 || height <= 0) {
+        return;
+    }
+    GLenum norm_ifmt = gl_normalize_internal_format(internalformat);
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    GclGlRboMeta *m = gl_rbo_meta_get_or_create_locked(renderbuffer);
+    if (m != NULL) {
+        m->internal_format = norm_ifmt;
+        m->width = width;
+        m->height = height;
+        m->samples = 1;
+        m->ever_bound = 1;
+    }
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+}
+
+void APIENTRY glNamedRenderbufferStorageMultisample(
+    GLuint renderbuffer, GLsizei samples, GLenum internalformat, GLsizei width, GLsizei height
+) {
+    if (renderbuffer == 0 || width <= 0 || height <= 0 || samples < 0) {
+        return;
+    }
+    GLenum norm_ifmt = gl_normalize_internal_format(internalformat);
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    GclGlRboMeta *m = gl_rbo_meta_get_or_create_locked(renderbuffer);
+    if (m != NULL) {
+        m->internal_format = norm_ifmt;
+        m->width = width;
+        m->height = height;
+        m->samples = samples > 0 ? samples : 1;
+        m->ever_bound = 1;
+    }
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+}
+
+void APIENTRY glGetRenderbufferParameteriv(GLenum target, GLenum pname, GLint *params) {
+    if (params == NULL) {
+        return;
+    }
+    if (target != 0x8D41u) {
+        *params = 0;
+        return;
+    }
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    GclGlCtxBindings *ctx = gl_ctx_bindings_current_locked();
+    const GclGlRboMeta *m = gl_rbo_meta_find_locked(ctx->bound_rbo);
+    *params = gl_eval_rbo_param_locked(m, pname);
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+}
+
+void APIENTRY glGetNamedRenderbufferParameteriv(GLuint renderbuffer, GLenum pname, GLint *params) {
+    if (params == NULL) {
+        return;
+    }
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    const GclGlRboMeta *m = gl_rbo_meta_find_locked(renderbuffer);
+    *params = gl_eval_rbo_param_locked(m, pname);
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
 }
 
 void APIENTRY glDeleteRenderbuffers(GLsizei n, const GLuint *renderbuffers) {
+    if (n > 0 && renderbuffers != NULL) {
+        AcquireSRWLockExclusive(&g_gl_buf_lock);
+        for (GLsizei i = 0; i < n; ++i) {
+            GLuint rid = renderbuffers[i];
+            if (rid != 0) {
+                GclGlRboMeta *m = gl_rbo_meta_find_locked(rid);
+                if (m != NULL) {
+                    memset(m, 0, sizeof(*m));
+                }
+                if (g_gl_default_ctx_bindings.bound_rbo == rid) {
+                    g_gl_default_ctx_bindings.bound_rbo = 0;
+                }
+                for (int c = 0; c < GCL_GL_MAX_CTX_BINDINGS; ++c) {
+                    if (g_gl_ctx_bindings[c].in_use && g_gl_ctx_bindings[c].bound_rbo == rid) {
+                        g_gl_ctx_bindings[c].bound_rbo = 0;
+                    }
+                }
+            }
+        }
+        ReleaseSRWLockExclusive(&g_gl_buf_lock);
+    }
     gcl_gl_delete_renderbuffers(n, renderbuffers);
 }
 
 GLboolean APIENTRY glIsRenderbuffer(GLuint renderbuffer) {
-    return gcl_gl_is_renderbuffer(renderbuffer);
+    if (renderbuffer == 0) {
+        return (GLboolean)0;
+    }
+    if (gcl_gl_is_renderbuffer(renderbuffer)) {
+        return (GLboolean)1;
+    }
+    GLboolean ok = 0;
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    const GclGlRboMeta *m = gl_rbo_meta_find_locked(renderbuffer);
+    if (m != NULL && m->ever_bound) {
+        ok = (GLboolean)1;
+    }
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+    return ok;
 }
 
 GLuint APIENTRY glCreateShader(GLenum shaderType) {
@@ -1934,14 +3606,6 @@ static void APIENTRY gcl_gl_res_get_named_buffer_sub_data(GLuint buffer, GLintpt
     }
 }
 
-static void APIENTRY gcl_gl_res_texture_storage_2d(GLuint texture, GLsizei levels, GLenum internalformat, GLsizei width, GLsizei height) {
-    (void)levels;
-    (void)internalformat;
-    if (texture != 0 && width > 0 && height > 0) {
-        gl_tex_alloc_backing(texture, width, height, 0x1908u, 0x1401u, NULL);
-    }
-}
-
 static void APIENTRY gcl_gl_res_texture_sub_image_2d(
     GLuint texture, GLint level, GLint xoffset, GLint yoffset,
     GLsizei width, GLsizei height, GLenum format, GLenum type, const void *pixels
@@ -2036,7 +3700,7 @@ static void APIENTRY gcl_gl_res_get_integer64v(GLenum pname, GLint64 *data) {
         return;
     }
     GLint v = 0;
-    gcl_gl_get_integerv(pname, &v);
+    glGetIntegerv(pname, &v);
     *data = (GLint64)v;
 }
 
@@ -2052,7 +3716,7 @@ static void APIENTRY gcl_gl_res_get_integeri_v(GLenum target, GLuint index, GLin
         return;
     }
     GLint v = 0;
-    gcl_gl_get_integerv(target, &v);
+    glGetIntegerv(target, &v);
     *data = v;
 }
 
@@ -2300,7 +3964,7 @@ static void APIENTRY gcl_gl_res_out4_f64(GLuint a, GLuint b, GLuint c, GLdouble 
 
 static const GclGlProcEntry g_resolve_gl_procs[] = {
     { "glActiveShaderProgram", (PROC)gcl_gl_res_void_stub },
-    { "glActiveTexture", (PROC)gcl_gl_res_void_stub },
+    { "glActiveTexture", (PROC)glActiveTexture },
     { "glBeginConditionalRender", (PROC)gcl_gl_res_void_stub },
     { "glBeginQuery", (PROC)gcl_gl_res_void_stub },
     { "glBeginQueryIndexed", (PROC)gcl_gl_res_void_stub },
@@ -2316,8 +3980,8 @@ static const GclGlProcEntry g_resolve_gl_procs[] = {
     { "glBindProgramPipeline", (PROC)gcl_gl_res_void_stub },
     { "glBindSampler", (PROC)gcl_gl_res_void_stub },
     { "glBindSamplers", (PROC)gcl_gl_res_void_stub },
-    { "glBindTextureUnit", (PROC)gcl_gl_res_void_stub },
-    { "glBindTextures", (PROC)gcl_gl_res_void_stub },
+    { "glBindTextureUnit", (PROC)glBindTextureUnit },
+    { "glBindTextures", (PROC)glBindTextures },
     { "glBindTransformFeedback", (PROC)gcl_gl_res_void_stub },
     { "glBindVertexBuffer", (PROC)gcl_gl_res_void_stub },
     { "glBindVertexBuffers", (PROC)gcl_gl_res_void_stub },
@@ -2351,8 +4015,8 @@ static const GclGlProcEntry g_resolve_gl_procs[] = {
     { "glClipControl", (PROC)gcl_gl_res_void_stub },
     { "glColorMaski", (PROC)gcl_gl_res_void_stub },
     { "glCompressedTexImage1D", (PROC)gcl_gl_res_void_stub },
-    { "glCompressedTexImage2D", (PROC)gcl_gl_res_void_stub },
-    { "glCompressedTexImage3D", (PROC)gcl_gl_res_void_stub },
+    { "glCompressedTexImage2D", (PROC)gcl_gl_res_compressed_tex_image_2d },
+    { "glCompressedTexImage3D", (PROC)gcl_gl_res_compressed_tex_image_3d },
     { "glCompressedTexSubImage1D", (PROC)gcl_gl_res_void_stub },
     { "glCompressedTexSubImage2D", (PROC)gcl_gl_res_void_stub },
     { "glCompressedTexSubImage3D", (PROC)gcl_gl_res_void_stub },
@@ -2369,7 +4033,7 @@ static const GclGlProcEntry g_resolve_gl_procs[] = {
     { "glCreateFramebuffers", (PROC)glGenFramebuffers },
     { "glCreateProgramPipelines", (PROC)gcl_gl_res_gen_program_pipelines },
     { "glCreateQueries", (PROC)gcl_gl_res_create_queries },
-    { "glCreateRenderbuffers", (PROC)glGenRenderbuffers },
+    { "glCreateRenderbuffers", (PROC)glCreateRenderbuffers },
     { "glCreateSamplers", (PROC)gcl_gl_res_gen_samplers },
     { "glCreateShaderProgramv", (PROC)gcl_gl_res_create_shader_programv },
     { "glCreateTransformFeedbacks", (PROC)gcl_gl_res_gen_transform_feedbacks },
@@ -2465,7 +4129,7 @@ static const GclGlProcEntry g_resolve_gl_procs[] = {
     { "glGetNamedBufferSubData", (PROC)gcl_gl_res_get_named_buffer_sub_data },
     { "glGetNamedFramebufferAttachmentParameteriv", (PROC)gcl_gl_res_get_fbo_attach_param_iv },
     { "glGetNamedFramebufferParameteriv", (PROC)gcl_gl_res_out3_i32 },
-    { "glGetNamedRenderbufferParameteriv", (PROC)gcl_gl_res_out3_i32 },
+    { "glGetNamedRenderbufferParameteriv", (PROC)glGetNamedRenderbufferParameteriv },
     { "glGetObjectLabel", (PROC)gcl_gl_res_get_str_5arg },
     { "glGetObjectPtrLabel", (PROC)gcl_gl_res_get_str_4arg_ptr },
     { "glGetProgramBinary", (PROC)gcl_gl_res_get_program_binary },
@@ -2488,7 +4152,7 @@ static const GclGlProcEntry g_resolve_gl_procs[] = {
     { "glGetQueryObjectui64v", (PROC)gcl_gl_res_get_query_obj_i64v },
     { "glGetQueryObjectuiv", (PROC)gcl_gl_res_get_query_obj_iv },
     { "glGetQueryiv", (PROC)gcl_gl_res_get_query_iv },
-    { "glGetRenderbufferParameteriv", (PROC)gcl_gl_res_out3_i32 },
+    { "glGetRenderbufferParameteriv", (PROC)glGetRenderbufferParameteriv },
     { "glGetSamplerParameterIiv", (PROC)gcl_gl_res_out3_i32 },
     { "glGetSamplerParameterIuiv", (PROC)gcl_gl_res_out3_i32 },
     { "glGetSamplerParameterfv", (PROC)gcl_gl_res_out3_f32 },
@@ -2498,15 +4162,19 @@ static const GclGlProcEntry g_resolve_gl_procs[] = {
     { "glGetSubroutineIndex", (PROC)gcl_gl_res_return_zero_i32 },
     { "glGetSubroutineUniformLocation", (PROC)gcl_gl_res_return_zero_i32 },
     { "glGetSynciv", (PROC)gcl_gl_res_get_synciv },
+    { "glGetTexLevelParameterfv", (PROC)glGetTexLevelParameterfv },
+    { "glGetTexLevelParameteriv", (PROC)glGetTexLevelParameteriv },
     { "glGetTexParameterIiv", (PROC)gcl_gl_res_out3_i32 },
     { "glGetTexParameterIuiv", (PROC)gcl_gl_res_out3_i32 },
+    { "glGetTexParameterfv", (PROC)glGetTexParameterfv },
+    { "glGetTexParameteriv", (PROC)glGetTexParameteriv },
     { "glGetTextureImage", (PROC)gcl_gl_res_get_texture_image },
-    { "glGetTextureLevelParameterfv", (PROC)gcl_gl_res_out4_f32 },
-    { "glGetTextureLevelParameteriv", (PROC)gcl_gl_res_out4_i32 },
+    { "glGetTextureLevelParameterfv", (PROC)glGetTextureLevelParameterfv },
+    { "glGetTextureLevelParameteriv", (PROC)glGetTextureLevelParameteriv },
     { "glGetTextureParameterIiv", (PROC)gcl_gl_res_out3_i32 },
     { "glGetTextureParameterIuiv", (PROC)gcl_gl_res_out3_i32 },
-    { "glGetTextureParameterfv", (PROC)gcl_gl_res_out3_f32 },
-    { "glGetTextureParameteriv", (PROC)gcl_gl_res_out3_i32 },
+    { "glGetTextureParameterfv", (PROC)gcl_gl_res_get_texture_parameter_fv },
+    { "glGetTextureParameteriv", (PROC)gcl_gl_res_get_texture_parameter_iv },
     { "glGetTextureSubImage", (PROC)gcl_gl_res_void_stub },
     { "glGetTransformFeedbackVarying", (PROC)gcl_gl_res_get_active_var },
     { "glGetTransformFeedbacki64_v", (PROC)gcl_gl_res_out4_i64 },
@@ -2570,8 +4238,8 @@ static const GclGlProcEntry g_resolve_gl_procs[] = {
     { "glNamedFramebufferRenderbuffer", (PROC)gcl_gl_res_void_stub },
     { "glNamedFramebufferTexture", (PROC)gcl_gl_res_void_stub },
     { "glNamedFramebufferTextureLayer", (PROC)gcl_gl_res_void_stub },
-    { "glNamedRenderbufferStorage", (PROC)gcl_gl_res_void_stub },
-    { "glNamedRenderbufferStorageMultisample", (PROC)gcl_gl_res_void_stub },
+    { "glNamedRenderbufferStorage", (PROC)glNamedRenderbufferStorage },
+    { "glNamedRenderbufferStorageMultisample", (PROC)glNamedRenderbufferStorageMultisample },
     { "glObjectLabel", (PROC)gcl_gl_res_void_stub },
     { "glObjectPtrLabel", (PROC)gcl_gl_res_void_stub },
     { "glPatchParameterfv", (PROC)gcl_gl_res_void_stub },
@@ -2659,14 +4327,14 @@ static const GclGlProcEntry g_resolve_gl_procs[] = {
     { "glStencilOpSeparate", (PROC)gcl_gl_res_void_stub },
     { "glTexBuffer", (PROC)gcl_gl_res_void_stub },
     { "glTexBufferRange", (PROC)gcl_gl_res_void_stub },
-    { "glTexImage2DMultisample", (PROC)gcl_gl_res_void_stub },
-    { "glTexImage3D", (PROC)gcl_gl_res_void_stub },
-    { "glTexImage3DMultisample", (PROC)gcl_gl_res_void_stub },
+    { "glTexImage2DMultisample", (PROC)glTexImage2DMultisample },
+    { "glTexImage3D", (PROC)glTexImage3D },
+    { "glTexImage3DMultisample", (PROC)glTexImage3DMultisample },
     { "glTexParameterIiv", (PROC)gcl_gl_res_void_stub },
     { "glTexParameterIuiv", (PROC)gcl_gl_res_void_stub },
-    { "glTexStorage1D", (PROC)gcl_gl_res_void_stub },
-    { "glTexStorage3D", (PROC)gcl_gl_res_void_stub },
-    { "glTexStorage3DMultisample", (PROC)gcl_gl_res_void_stub },
+    { "glTexStorage1D", (PROC)glTexStorage1D },
+    { "glTexStorage3D", (PROC)glTexStorage3D },
+    { "glTexStorage3DMultisample", (PROC)glTexStorage3DMultisample },
     { "glTexSubImage3D", (PROC)gcl_gl_res_void_stub },
     { "glTextureBarrier", (PROC)gcl_gl_res_void_stub },
     { "glTextureBuffer", (PROC)gcl_gl_res_void_stub },
@@ -2677,11 +4345,11 @@ static const GclGlProcEntry g_resolve_gl_procs[] = {
     { "glTextureParameterfv", (PROC)gcl_gl_res_void_stub },
     { "glTextureParameteri", (PROC)gcl_gl_res_void_stub },
     { "glTextureParameteriv", (PROC)gcl_gl_res_void_stub },
-    { "glTextureStorage1D", (PROC)gcl_gl_res_void_stub },
-    { "glTextureStorage2D", (PROC)gcl_gl_res_texture_storage_2d },
-    { "glTextureStorage2DMultisample", (PROC)gcl_gl_res_void_stub },
-    { "glTextureStorage3D", (PROC)gcl_gl_res_void_stub },
-    { "glTextureStorage3DMultisample", (PROC)gcl_gl_res_void_stub },
+    { "glTextureStorage1D", (PROC)glTextureStorage1D },
+    { "glTextureStorage2D", (PROC)glTextureStorage2D },
+    { "glTextureStorage2DMultisample", (PROC)glTextureStorage2DMultisample },
+    { "glTextureStorage3D", (PROC)glTextureStorage3D },
+    { "glTextureStorage3DMultisample", (PROC)glTextureStorage3DMultisample },
     { "glTextureSubImage1D", (PROC)gcl_gl_res_void_stub },
     { "glTextureSubImage2D", (PROC)gcl_gl_res_texture_sub_image_2d },
     { "glTextureSubImage3D", (PROC)gcl_gl_res_void_stub },
@@ -2972,6 +4640,10 @@ static void init_gl_proc_table(void) {
     g_gl_proc_table.glDispatchTable[263] = (PROC)glGetIntegerv;
     g_gl_proc_table.glDispatchTable[275] = (PROC)glGetString;
     g_gl_proc_table.glDispatchTable[281] = (PROC)glGetTexImage;
+    g_gl_proc_table.glDispatchTable[282] = (PROC)glGetTexParameterfv;
+    g_gl_proc_table.glDispatchTable[283] = (PROC)glGetTexParameteriv;
+    g_gl_proc_table.glDispatchTable[284] = (PROC)glGetTexLevelParameterfv;
+    g_gl_proc_table.glDispatchTable[285] = (PROC)glGetTexLevelParameteriv;
     g_gl_proc_table.glDispatchTable[305] = (PROC)glViewport;
     g_gl_proc_table.glDispatchTable[307] = (PROC)glBindTexture;
     g_gl_proc_table.glDispatchTable[310] = (PROC)glDrawArrays;
@@ -3019,7 +4691,21 @@ DHGLRC WINAPI DrvCreateLayerContext(HDC hdc, int iLayerPlane) {
 }
 
 BOOL WINAPI DrvDeleteContext(DHGLRC dhglrc) {
-    return gcl_gl_delete_context((uint64_t)dhglrc) ? TRUE : FALSE;
+    uint64_t h = (uint64_t)dhglrc;
+    if (h != 0) {
+        AcquireSRWLockExclusive(&g_gl_buf_lock);
+        for (int i = 0; i < GCL_GL_MAX_CTX_BINDINGS; ++i) {
+            if (g_gl_ctx_bindings[i].in_use && g_gl_ctx_bindings[i].dhglrc == h) {
+                memset(&g_gl_ctx_bindings[i], 0, sizeof(g_gl_ctx_bindings[i]));
+                break;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_gl_buf_lock);
+        if (g_tls_dhglrc == h) {
+            g_tls_dhglrc = 0;
+        }
+    }
+    return gcl_gl_delete_context(h) ? TRUE : FALSE;
 }
 
 PGLCLTPROCTABLE WINAPI DrvSetContext(HDC hdc, DHGLRC dhglrc, PFN_SETPROCTABLE pfnSetProcTable) {
@@ -3028,8 +4714,13 @@ PGLCLTPROCTABLE WINAPI DrvSetContext(HDC hdc, DHGLRC dhglrc, PFN_SETPROCTABLE pf
         return NULL;
     }
     if (dhglrc == 0) {
+        g_tls_dhglrc = 0;
         return NULL;
     }
+    g_tls_dhglrc = (uint64_t)dhglrc;
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+    (void)gl_ctx_bindings_get_or_create_locked((uint64_t)dhglrc);
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
     if (pfnSetProcTable != NULL) {
         pfnSetProcTable(&g_gl_proc_table);
     }
@@ -3037,6 +4728,9 @@ PGLCLTPROCTABLE WINAPI DrvSetContext(HDC hdc, DHGLRC dhglrc, PFN_SETPROCTABLE pf
 }
 
 BOOL WINAPI DrvReleaseContext(DHGLRC dhglrc) {
+    if (dhglrc == 0 || g_tls_dhglrc == (uint64_t)dhglrc) {
+        g_tls_dhglrc = 0;
+    }
     return gcl_gl_release_context((uint64_t)dhglrc) ? TRUE : FALSE;
 }
 
@@ -3057,6 +4751,19 @@ PROC WINAPI DrvGetProcAddress(LPCSTR lpszProc) {
     if (lpszProc == NULL) {
         return NULL;
     }
+    if (strcmp(lpszProc, "wglCreateContextAttribsARB") == 0)   return (PROC)wglCreateContextAttribsARB;
+    if (strcmp(lpszProc, "wglGetExtensionsStringARB") == 0)    return (PROC)wglGetExtensionsStringARB;
+    if (strcmp(lpszProc, "wglGetExtensionsStringEXT") == 0)    return (PROC)wglGetExtensionsStringEXT;
+    if (strcmp(lpszProc, "wglChoosePixelFormatARB") == 0)      return (PROC)wglChoosePixelFormatARB;
+    if (strcmp(lpszProc, "wglGetPixelFormatAttribivARB") == 0) return (PROC)wglGetPixelFormatAttribivARB;
+    if (strcmp(lpszProc, "wglGetPixelFormatAttribfvARB") == 0) return (PROC)wglGetPixelFormatAttribfvARB;
+    if (strcmp(lpszProc, "wglSwapIntervalEXT") == 0)           return (PROC)wglSwapIntervalEXT;
+    if (strcmp(lpszProc, "wglGetSwapIntervalEXT") == 0)        return (PROC)wglGetSwapIntervalEXT;
+    if (strcmp(lpszProc, "wglCreatePbufferARB") == 0)          return (PROC)wglCreatePbufferARB;
+    if (strcmp(lpszProc, "wglGetPbufferDCARB") == 0)           return (PROC)wglGetPbufferDCARB;
+    if (strcmp(lpszProc, "wglReleasePbufferDCARB") == 0)       return (PROC)wglReleasePbufferDCARB;
+    if (strcmp(lpszProc, "wglDestroyPbufferARB") == 0)         return (PROC)wglDestroyPbufferARB;
+    if (strcmp(lpszProc, "wglQueryPbufferARB") == 0)           return (PROC)wglQueryPbufferARB;
     int32_t id = gcl_gl_lookup_proc_id(lpszProc);
     if (id >= 0 && id < 81) {
         return g_ext_procs[id];

@@ -602,6 +602,190 @@ static CRITICAL_SECTION *gcl_dev_um_cs(gcl_drv_dev *dc) {
     return g_cs_init ? &g_um_cs : NULL;
 }
 static CRITICAL_SECTION *gcl_handle_um_cs(HANDLE h);
+#define GCL_MOCK_WDDM_HANDLE ((HANDLE)(uintptr_t)0x77DD0001ULL)
+typedef struct {
+    int      used;
+    uint64_t va;
+    size_t   len;
+    uint8_t *mem;
+} gcl_mock_wddm_buf_t;
+static gcl_mock_wddm_buf_t g_mock_wddm_bufs[512];
+static uint64_t g_mock_wddm_next_va = 0x8000000000ULL;
+
+static uint8_t *gcl_mock_wddm_resolve_va(uint64_t va, size_t len) {
+    for (int i = 0; i < 512; i++) {
+        if (!g_mock_wddm_bufs[i].used || !g_mock_wddm_bufs[i].mem) continue;
+        uint64_t base = g_mock_wddm_bufs[i].va;
+        size_t blen = g_mock_wddm_bufs[i].len;
+        if (va >= base && va <= base + blen && len <= (base + blen) - va) {
+            return g_mock_wddm_bufs[i].mem + (size_t)(va - base);
+        }
+    }
+    return NULL;
+}
+
+static BOOL gcl_mock_wddm_ioctl(DWORD code, void *in_b, DWORD in_sz, void *out_b, DWORD out_sz, DWORD *ret) {
+    if (ret) *ret = 0;
+    if (code == IOCTL_GCL6_REQ) {
+        if (!in_b || in_sz < sizeof(GCL6_REQ_PKT)) return FALSE;
+        const GCL6_REQ_PKT *pkt = (const GCL6_REQ_PKT *)in_b;
+        if (!pkt->hdr_ptr || pkt->hdr_bytes < 64 || !pkt->rep_ptr || pkt->rep_bytes < 64) return FALSE;
+        const uint64_t *hdr = (const uint64_t *)(uintptr_t)pkt->hdr_ptr;
+        uint64_t *rep = (uint64_t *)(uintptr_t)pkt->rep_ptr;
+        if (hdr[0] != GCL6_MAGIC) return FALSE;
+        memset(rep, 0, 64);
+        rep[0] = GCL6_MAGIC;
+        rep[1] = hdr[1];
+        switch (hdr[1]) {
+        case GCL6_OP_INIT:
+        case GCL6_OP_ALLOC_PINNED:
+            /* Exact gcl_wddm_hw_bridge.c:415-417 behavior: rep[2] = 0ULL */
+            rep[2] = 0ULL;
+            if (ret) *ret = sizeof(GCL6_REQ_PKT);
+            return TRUE;
+        case GCL6_OP_ALLOC_VRAM: {
+            size_t sz = (size_t)((hdr[2] + 4095ULL) & ~4095ULL);
+            if (!sz) sz = 4096U;
+            for (int i = 0; i < 512; i++) {
+                if (!g_mock_wddm_bufs[i].used) {
+                    uint8_t *m = (uint8_t *)VirtualAlloc(NULL, sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                    if (!m) return FALSE;
+                    uint64_t va = g_mock_wddm_next_va;
+                    g_mock_wddm_next_va += ((uint64_t)sz + 65535ULL) & ~65535ULL;
+                    g_mock_wddm_bufs[i].used = 1;
+                    g_mock_wddm_bufs[i].va = va;
+                    g_mock_wddm_bufs[i].len = sz;
+                    g_mock_wddm_bufs[i].mem = m;
+                    rep[2] = (uint64_t)(i + 1);
+                    rep[3] = va;
+                    rep[4] = va;
+                    if (ret) *ret = sizeof(GCL6_REQ_PKT);
+                    return TRUE;
+                }
+            }
+            return FALSE;
+        }
+        case GCL6_OP_FREE: {
+            uint64_t bid = hdr[2];
+            if (bid >= 1ULL && bid <= 512ULL && g_mock_wddm_bufs[bid - 1].used) {
+                if (g_mock_wddm_bufs[bid - 1].mem) VirtualFree(g_mock_wddm_bufs[bid - 1].mem, 0, MEM_RELEASE);
+                memset(&g_mock_wddm_bufs[bid - 1], 0, sizeof(g_mock_wddm_bufs[0]));
+            }
+            rep[2] = 1ULL;
+            if (ret) *ret = sizeof(GCL6_REQ_PKT);
+            return TRUE;
+        }
+        case GCL6_OP_BUF_VA: {
+            uint64_t bid = hdr[2];
+            if (bid < 1ULL || bid > 512ULL || !g_mock_wddm_bufs[bid - 1].used) return FALSE;
+            rep[2] = g_mock_wddm_bufs[bid - 1].va;
+            if (ret) *ret = sizeof(GCL6_REQ_PKT);
+            return TRUE;
+        }
+        case GCL6_OP_MEM_INFO:
+            rep[2] = 24ULL << 30;
+            rep[3] = 20ULL << 30;
+            if (ret) *ret = sizeof(GCL6_REQ_PKT);
+            return TRUE;
+        case GCL6_OP_SYNC:
+        case GCL6_OP_HW_STATUS:
+        case GCL6_OP_HW_INFO:
+        case GCL6_OP_TEX_SET:
+            if (ret) *ret = sizeof(GCL6_REQ_PKT);
+            return TRUE;
+        default:
+            /* Exact gcl_wddm_hw_bridge.c:1012 behavior (PIN_UVA / UNPIN_UVA -> STATUS_NOT_SUPPORTED) */
+            SetLastError(ERROR_NOT_SUPPORTED);
+            return FALSE;
+        }
+    } else if (code == IOCTL_GCL6_VRAM_XFER) {
+        if (!in_b || in_sz < sizeof(GCL6_VRAM_XFER) || !out_b || out_sz < sizeof(GCL6_VRAM_XFER)) return FALSE;
+        GCL6_VRAM_XFER *xf = (GCL6_VRAM_XFER *)out_b;
+        if (xf != in_b) memcpy(xf, in_b, sizeof(*xf));
+        if (xf->magic != GCL6_MAGIC) return FALSE;
+        if (xf->is_write == GCL6_XFER_STAGE_H2D || xf->is_write == 1U) {
+            if (xf->buf_id < 1U || xf->buf_id > 512U || !g_mock_wddm_bufs[xf->buf_id - 1U].used) return FALSE;
+            gcl_mock_wddm_buf_t *mb = &g_mock_wddm_bufs[xf->buf_id - 1U];
+            if (xf->offset > mb->len || xf->len > mb->len - (size_t)xf->offset) return FALSE;
+            memcpy(mb->mem + (size_t)xf->offset, (const void *)(uintptr_t)xf->user_ptr, (size_t)xf->len);
+            xf->rep = xf->len;
+            if (ret) *ret = sizeof(*xf);
+            return TRUE;
+        } else if (xf->is_write == GCL6_XFER_STAGE_D2H || xf->is_write == 0U) {
+            if (xf->buf_id < 1U || xf->buf_id > 512U || !g_mock_wddm_bufs[xf->buf_id - 1U].used) return FALSE;
+            gcl_mock_wddm_buf_t *mb = &g_mock_wddm_bufs[xf->buf_id - 1U];
+            if (xf->offset > mb->len || xf->len > mb->len - (size_t)xf->offset) return FALSE;
+            memcpy((void *)(uintptr_t)xf->user_ptr, mb->mem + (size_t)xf->offset, (size_t)xf->len);
+            xf->rep = xf->len;
+            if (ret) *ret = sizeof(*xf);
+            return TRUE;
+        } else if (xf->is_write == 9U) {
+            const struct { uint64_t src_va, dst_va; uint32_t len, pad; } *items =
+                (const void *)(uintptr_t)xf->user_ptr;
+            for (uint64_t k = 0; k < xf->len; k++) {
+                uint8_t *sp = gcl_mock_wddm_resolve_va(items[k].src_va, items[k].len);
+                uint8_t *dp = gcl_mock_wddm_resolve_va(items[k].dst_va, items[k].len);
+                if (!sp || !dp) return FALSE;
+                memmove(dp, sp, items[k].len);
+            }
+            xf->rep = xf->len;
+            if (ret) *ret = sizeof(*xf);
+            return TRUE;
+        } else if (xf->is_write == 10U) {
+            struct { uint64_t src_va, dst_va; uint32_t sp, dp, w, h; } d2d;
+            if (xf->len < sizeof(d2d)) return FALSE;
+            memcpy(&d2d, (const void *)(uintptr_t)xf->user_ptr, sizeof(d2d));
+            for (uint32_t y = 0; y < d2d.h; y++) {
+                uint8_t *sp = gcl_mock_wddm_resolve_va(d2d.src_va + (uint64_t)y * d2d.sp, d2d.w);
+                uint8_t *dp = gcl_mock_wddm_resolve_va(d2d.dst_va + (uint64_t)y * d2d.dp, d2d.w);
+                if (!sp || !dp) return FALSE;
+                memmove(dp, sp, d2d.w);
+            }
+            xf->rep = sizeof(d2d);
+            if (ret) *ret = sizeof(*xf);
+            return TRUE;
+        }
+        return FALSE;
+    } else if (code == IOCTL_GCL6_LAUNCH_EX || code == IOCTL_GCL6_LAUNCH_FAST) {
+        if (!in_b || in_sz < sizeof(GCL6_LAUNCH_EX)) return FALSE;
+        GCL6_LAUNCH_EX *ex = (GCL6_LAUNCH_EX *)(out_b ? out_b : in_b);
+        if (ex->prog_id == 0xFFFFU && ex->param_bytes >= 20U) {
+            uint64_t sVa = 0, dVa = 0; uint32_t n32 = 0;
+            memcpy(&sVa, ex->params + 0, 8);
+            memcpy(&dVa, ex->params + 8, 8);
+            memcpy(&n32, ex->params + 16, 4);
+            size_t nb = (size_t)n32 * 16ULL;
+            uint8_t *sp = gcl_mock_wddm_resolve_va(sVa, nb);
+            uint8_t *dp = gcl_mock_wddm_resolve_va(dVa, nb);
+            if (sp && dp) memmove(dp, sp, nb);
+        }
+        ex->rep[0] = 0ULL;
+        if (ret) *ret = sizeof(GCL6_LAUNCH_EX);
+        return TRUE;
+    } else if (code == IOCTL_GCL6_LAUNCH_BATCH) {
+        if (!in_b || in_sz < sizeof(GCL6_LAUNCH_BATCH)) return FALSE;
+        GCL6_LAUNCH_BATCH *lb = (GCL6_LAUNCH_BATCH *)(out_b ? out_b : in_b);
+        const GCL6_LAUNCH_EX *items = (const GCL6_LAUNCH_EX *)(uintptr_t)lb->items_ptr;
+        for (uint32_t k = 0; k < lb->count && items; k++) {
+            if (items[k].prog_id == 0xFFFFU && items[k].param_bytes >= 20U) {
+                uint64_t sVa = 0, dVa = 0; uint32_t n32 = 0;
+                memcpy(&sVa, items[k].params + 0, 8);
+                memcpy(&dVa, items[k].params + 8, 8);
+                memcpy(&n32, items[k].params + 16, 4);
+                size_t nb = (size_t)n32 * 16ULL;
+                uint8_t *sp = gcl_mock_wddm_resolve_va(sVa, nb);
+                uint8_t *dp = gcl_mock_wddm_resolve_va(dVa, nb);
+                if (sp && dp) memmove(dp, sp, nb);
+            }
+        }
+        lb->rep[0] = 0ULL;
+        if (ret) *ret = sizeof(GCL6_LAUNCH_BATCH);
+        return TRUE;
+    }
+    SetLastError(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+
 static BOOL gcl_ioctl(HANDLE h, DWORD code, void *in_b, DWORD in_sz, void *out_b, DWORD out_sz, DWORD *ret, LPOVERLAPPED ov) {
     LONG ef = gcl_env_flags();
     if (ef & GCL_ENV_PROF) {
@@ -632,7 +816,9 @@ static BOOL gcl_ioctl(HANDLE h, DWORD code, void *in_b, DWORD in_sz, void *out_b
     CRITICAL_SECTION *ucs = gcl_handle_um_cs(h);
     if (ucs) EnterCriticalSection(ucs);
     BOOL ok;
-    if (gcl_wddm_is_synth_handle(h)) {
+    if (h == GCL_MOCK_WDDM_HANDLE) {
+        ok = gcl_mock_wddm_ioctl(code, in_b, in_sz, out_b, out_sz, ret);
+    } else if (gcl_wddm_is_synth_handle(h)) {
         ok = gcl_wddm_transport_ioctl(gcl_wddm_handle_to_adapter(h), code, in_b, in_sz, out_b, out_sz, ret);
     } else {
         ok = DeviceIoControl(h, code, in_b, in_sz, out_b, out_sz, ret, ov);
@@ -3368,6 +3554,41 @@ DLLEXPORT CUresult cuInit(unsigned int Flags) {
                 g_ndevs++;
             }
         }
+        /* Opt-in offline mock WDDM device ONLY when no live KMDF/WDDM device is bound and GCL6_MOCK_WDDM=1 */
+        if (g_ndevs == 0) {
+            char mw[8] = {0};
+            DWORD mw_len = GetEnvironmentVariableA("GCL6_MOCK_WDDM", mw, sizeof(mw));
+            if (mw_len > 0 && mw[0] == '1') {
+                gcl_drv_dev *dc = &g_devs[0];
+                memset(dc, 0, sizeof(*dc));
+                dc->h = GCL_MOCK_WDDM_HANDLE;
+                dc->is_wddm = 1;
+                dc->wddm_luid = 0x4743000001000001ULL;
+                dc->hw_ready = 1ULL;
+                dc->vram_bytes = 24ULL << 30;
+                dc->bar1_len = 256ULL << 20;
+                dc->bdf = 0x0100ULL;
+                dc->boot0 = 0x172000A1U;
+                dc->pci_id = 0x220410DEU;
+                dc->cc_major = 8;
+                dc->cc_minor = 6;
+                dc->max_threads_per_sm = 1536;
+                dc->max_smem_per_sm = 102400;
+                dc->max_smem_optin = 101376;
+                dc->max_blocks_per_sm = 16;
+                dc->sm_count = 82;
+                dc->l2_bytes = 6291456;
+                dc->bus_width = 384;
+                dc->clk_khz = 1695000;
+                dc->mclk_khz = 9751000;
+                snprintf(dc->dev_name, sizeof(dc->dev_name), "NVIDIA GeForce RTX 3090 (GCL6 Mock WDDM)");
+                InitializeCriticalSection(&dc->dev_cs);
+                dc->dev_cs_init = 1;
+                InitializeCriticalSection(&dc->um_cs);
+                dc->um_cs_init = 1;
+                g_ndevs = 1;
+            }
+        }
         g_inited = g_ndevs > 0;
     }
     LeaveCriticalSection(&g_cs);
@@ -5079,6 +5300,7 @@ static CUresult gcl_capture_push_h2d_snapshot(uint64_t dst, const void *src, siz
 DLLEXPORT CUresult cuMemHostRegister_v2(void *p, size_t bytesize, unsigned int flags);
 static void gcl_h2d_ring_ensure(int dev) {
     gcl_drv_dev *dc = &g_devs[dev];
+    if (dc->is_wddm) { dc->h2d_ring_tried = 1; return; }
     if (!dc->h2d_ring_tried) {
         EnterCriticalSection(&g_cs);
         if (!dc->h2d_ring_tried) {
@@ -5106,6 +5328,7 @@ static void gcl_h2d_ring_ensure(int dev) {
 }
 static void gcl_d2h_stg_ensure(int dev) {
     gcl_drv_dev *dc = &g_devs[dev];
+    if (dc->is_wddm) { dc->d2h_stg_tried = 1; return; }
     if (!dc->d2h_stg_tried) {
         EnterCriticalSection(&g_cs);
         if (!dc->d2h_stg_tried) {
@@ -6059,28 +6282,126 @@ DLLEXPORT CUresult cuMemsetD8Async(CUdeviceptr d, unsigned char uc, size_t N, CU
     if (gcl_is_capturing(st)) { gcl_capture_push_aux(4, uc, (uint64_t)d, 0, N, g_cur_dev, st); return CUDA_SUCCESS; }
     return cuMemsetD8_impl(d, uc, N, st, 1);
 }
+/* User-mode VirtualAlloc / WDDM host-pinned allocation & lazy VRAM shadow table.
+ * On WDDM (gcl_wddm.sys), GCL6_OP_ALLOC_PINNED returns 0 user VA and GCL6_OP_PIN_UVA is
+ * unsupported, so host pinned buffers use 64 KiB-aligned VirtualAlloc memory transferred
+ * seamlessly via IOCTL_GCL6_VRAM_XFER, with lazy per-device VRAM shadow backing when
+ * cuMemHostGetDevicePointer_v2 is queried. */
+#define GCL_MAX_HOST_PINS 1024
+typedef struct {
+    void        *host;
+    size_t       req_len;
+    size_t       alloc_len;
+    CUdeviceptr  shadow_dptr[GCL_MAX_DEVS];
+    int          owner_dev;
+    unsigned int flags;
+    int          is_valloc; /* 1 = VirtualAlloc'd by cuMemAllocHost/cuMemHostAlloc, 0 = caller buffer */
+    int          used;
+} gcl_host_pin_entry;
+static gcl_host_pin_entry g_host_pins[GCL_MAX_HOST_PINS];
+
+static int gcl_host_pin_record_locked(void *host, size_t req_len, size_t alloc_len,
+                                      int owner_dev, unsigned int flags, int is_valloc) {
+    for (int i = 0; i < GCL_MAX_HOST_PINS; i++) {
+        if (g_host_pins[i].used && g_host_pins[i].host == host) {
+            if (req_len > g_host_pins[i].req_len) g_host_pins[i].req_len = req_len;
+            if (alloc_len > g_host_pins[i].alloc_len) g_host_pins[i].alloc_len = alloc_len;
+            g_host_pins[i].flags |= flags;
+            if (is_valloc) g_host_pins[i].is_valloc = 1;
+            return i;
+        }
+    }
+    for (int i = 0; i < GCL_MAX_HOST_PINS; i++) {
+        if (!g_host_pins[i].used) {
+            memset(&g_host_pins[i], 0, sizeof(g_host_pins[i]));
+            g_host_pins[i].host = host;
+            g_host_pins[i].req_len = req_len;
+            g_host_pins[i].alloc_len = alloc_len;
+            g_host_pins[i].owner_dev = owner_dev;
+            g_host_pins[i].flags = flags;
+            g_host_pins[i].is_valloc = is_valloc;
+            g_host_pins[i].used = 1;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void gcl_host_pin_free_shadows(const CUdeviceptr shadows[GCL_MAX_DEVS]) {
+    int saved_dev = g_cur_dev;
+    for (int d = 0; d < g_ndevs && d < GCL_MAX_DEVS; d++) {
+        if (shadows[d] != 0ULL) {
+            g_cur_dev = d;
+            (void)cuMemFree_v2(shadows[d]);
+        }
+    }
+    g_cur_dev = saved_dev;
+}
+
 DLLEXPORT CUresult cuMemHostRegister_v2(void *p, size_t bytesize, unsigned int flags);
 DLLEXPORT CUresult cuMemAllocHost_v2(void **pp, size_t bytesize) {
     if (!pp) return CUDA_ERROR_INVALID_VALUE;
-    if (bytesize > SIZE_MAX - 4095U) return CUDA_ERROR_INVALID_VALUE;
+    if (bytesize > SIZE_MAX - 65535U) return CUDA_ERROR_INVALID_VALUE;
+    ensure_cs();
     size_t alloc_sz = bytesize ? ((bytesize + 4095U) & ~(size_t)4095U) : 4096U;
-    *pp = _aligned_malloc(alloc_sz, 4096);
-    if (*pp) memset(*pp, 0, alloc_sz);
-    if (*pp && bytesize > 0 && alloc_sz <= (512ULL << 20) && g_ndevs > 0) {
-        (void)cuMemHostRegister_v2(*pp, alloc_sz, 0);
+    void *ptr = NULL;
+    int cur = (g_cur_dev >= 0 && g_cur_dev < g_ndevs) ? g_cur_dev : 0;
+    int is_wddm = (g_ndevs > 0 && g_devs[cur].is_wddm) ? 1 : 0;
+    int is_valloc = 0;
+    if (g_ndevs > 0 && !is_wddm) {
+        uint64_t k_va = 0ULL;
+        if (drv_req(g_devs[cur].h, GCL6_OP_ALLOC_PINNED, alloc_sz, 0ULL, NULL, 0, &k_va, NULL) == 0 && k_va != 0ULL) {
+            ptr = (void *)(uintptr_t)k_va;
+        }
+    }
+    if (!ptr) {
+        /* 64 KiB-aligned user-mode VirtualAlloc (zeroed by OS, no kernel contiguous pool limit) */
+        ptr = VirtualAlloc(NULL, alloc_sz, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        is_valloc = 1;
+    }
+    *pp = ptr;
+    if (!ptr) return CUDA_ERROR_OUT_OF_MEMORY;
+    EnterCriticalSection(&g_cs);
+    (void)gcl_host_pin_record_locked(ptr, bytesize ? bytesize : 4096U, alloc_sz, cur, 0U, is_valloc);
+    LeaveCriticalSection(&g_cs);
+    if (!is_wddm && bytesize > 0 && alloc_sz <= (512ULL << 20) && g_ndevs > 0) {
+        (void)cuMemHostRegister_v2(ptr, alloc_sz, 0);
     }
     if (getenv("GCL6_LOG_UVA")) {
-        fprintf(stderr, "[UVA-AH] sz=%zu alloc=%zu -> %p\n", bytesize, alloc_sz, *pp);
+        fprintf(stderr, "[UVA-AH] sz=%zu alloc=%zu wddm=%d -> %p\n", bytesize, alloc_sz, is_wddm, ptr);
         fflush(stderr);
     }
-    NLOG("[nvcuda] cuMemAllocHost(%zu) -> %p\n", bytesize, *pp);
-    if (bytesize >= 1048576) MLOG("[ms] hostalloc %zu MiB -> %p\n", bytesize >> 20, *pp);
-    return *pp ? CUDA_SUCCESS : CUDA_ERROR_OUT_OF_MEMORY;
+    NLOG("[nvcuda] cuMemAllocHost(%zu) -> %p (wddm=%d)\n", bytesize, ptr, is_wddm);
+    if (bytesize >= 1048576) MLOG("[ms] hostalloc %zu MiB -> %p\n", bytesize >> 20, ptr);
+    return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuMemHostUnregister(void *p);
 DLLEXPORT CUresult cuMemFreeHost(void *p) {
+    if (!p) return CUDA_SUCCESS;
+    ensure_cs();
     CUresult rc = cuMemHostUnregister(p);
     if (rc != CUDA_SUCCESS) return rc;
+    CUdeviceptr shadows[GCL_MAX_DEVS];
+    memset(shadows, 0, sizeof(shadows));
+    int found = 0, was_valloc = 0;
+    EnterCriticalSection(&g_cs);
+    for (int i = 0; i < GCL_MAX_HOST_PINS; i++) {
+        if (g_host_pins[i].used && g_host_pins[i].host == p) {
+            memcpy(shadows, g_host_pins[i].shadow_dptr, sizeof(shadows));
+            was_valloc = g_host_pins[i].is_valloc;
+            g_host_pins[i].used = 0;
+            found = 1;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_cs);
+    if (found) {
+        gcl_host_pin_free_shadows(shadows);
+        if (was_valloc) {
+            VirtualFree(p, 0, MEM_RELEASE);
+            return CUDA_SUCCESS;
+        }
+    }
     _aligned_free(p);
     return CUDA_SUCCESS;
 }
@@ -8906,13 +9227,22 @@ DLLEXPORT CUresult cuDeviceGetP2PAttribute(int *value, int attrib, CUdevice src,
     return r;
 }
 DLLEXPORT CUresult cuMemHostAlloc(void **pp, size_t bytesize, unsigned int flags) {
+    if (!pp || (flags & ~0x07U) != 0U) return CUDA_ERROR_INVALID_VALUE;
     CUresult r = cuMemAllocHost_v2(pp, bytesize);
-    if (r == CUDA_SUCCESS && (flags & 0x03U /* PORTABLE or DEVICEMAP */) && pp && *pp && bytesize) {
-        CUresult pr = cuMemHostRegister_v2(*pp, bytesize, flags);
-        if (pr != CUDA_SUCCESS) {
-            cuMemFreeHost(*pp);
-            *pp = NULL;
-            return pr;
+    if (r == CUDA_SUCCESS && pp && *pp) {
+        int cur = (g_cur_dev >= 0 && g_cur_dev < g_ndevs) ? g_cur_dev : 0;
+        int is_wddm = (g_ndevs > 0 && g_devs[cur].is_wddm) ? 1 : 0;
+        size_t alloc_sz = bytesize ? ((bytesize + 4095U) & ~(size_t)4095U) : 4096U;
+        EnterCriticalSection(&g_cs);
+        (void)gcl_host_pin_record_locked(*pp, bytesize ? bytesize : 4096U, alloc_sz, cur, flags, 1);
+        LeaveCriticalSection(&g_cs);
+        if (!is_wddm && (flags & 0x03U /* PORTABLE or DEVICEMAP */) && bytesize && g_ndevs > 0) {
+            CUresult pr = cuMemHostRegister_v2(*pp, bytesize, flags);
+            if (pr != CUDA_SUCCESS) {
+                /* Keep user-mode VirtualAlloc backing in g_host_pins if KMD PIN_UVA fails */
+                NLOG("[nvcuda] cuMemHostAlloc(%zu, 0x%x): PIN_UVA fallback to VirtualAlloc host table (pr=%d)\n",
+                     bytesize, flags, (int)pr);
+            }
         }
     }
     if (getenv("GCL6_LOG_UVA")) {
@@ -9458,6 +9788,18 @@ static CUresult gcl_pin_uva_on_dev(int dev, void *p, size_t bytesize, unsigned i
 }
 
 DLLEXPORT CUresult cuMemHostRegister_v2(void *p, size_t bytesize, unsigned int flags) {
+    if (!p || !bytesize || !g_ndevs || g_cur_dev < 0 || g_cur_dev >= g_ndevs)
+        return CUDA_ERROR_INVALID_VALUE;
+    if ((flags & ~0x0FU) != 0U) return CUDA_ERROR_INVALID_VALUE;
+    if (g_devs[g_cur_dev].is_wddm) {
+        ensure_cs();
+        if (bytesize > UINTPTR_MAX - (uintptr_t)p) return CUDA_ERROR_INVALID_VALUE;
+        size_t alloc_sz = (bytesize + 4095U) & ~(size_t)4095U;
+        EnterCriticalSection(&g_cs);
+        int slot = gcl_host_pin_record_locked(p, bytesize, alloc_sz, g_cur_dev, flags, 0);
+        LeaveCriticalSection(&g_cs);
+        return (slot >= 0) ? CUDA_SUCCESS : CUDA_ERROR_OUT_OF_MEMORY;
+    }
     return gcl_pin_uva_on_dev(g_cur_dev, p, bytesize, flags);
 }
 DLLEXPORT CUresult cuMemHostUnregister(void *p) {
@@ -9468,6 +9810,9 @@ DLLEXPORT CUresult cuMemHostUnregister(void *p) {
     ensure_cs();
     CUresult rc = flush_all_batches();
     if (rc != CUDA_SUCCESS) return rc;
+    CUdeviceptr shadows[GCL_MAX_DEVS];
+    memset(shadows, 0, sizeof(shadows));
+    int had_caller_pin = 0;
     EnterCriticalSection(&g_cs);
     for (int i = 0; i < GCL_MAX_UVA_PINS; i++) {
         if (!g_uva[i].used || g_uva[i].host != p) continue;
@@ -9483,7 +9828,20 @@ DLLEXPORT CUresult cuMemHostUnregister(void *p) {
         gcl_uva_refresh_bounds_locked();
         LeaveCriticalSection(&g_uva_cs);
     }
+    if (rc == CUDA_SUCCESS) {
+        for (int i = 0; i < GCL_MAX_HOST_PINS; i++) {
+            if (g_host_pins[i].used && g_host_pins[i].host == p && !g_host_pins[i].is_valloc) {
+                memcpy(shadows, g_host_pins[i].shadow_dptr, sizeof(shadows));
+                g_host_pins[i].used = 0;
+                had_caller_pin = 1;
+                break;
+            }
+        }
+    }
     LeaveCriticalSection(&g_cs);
+    if (had_caller_pin) {
+        gcl_host_pin_free_shadows(shadows);
+    }
     return rc;
 }
 DLLEXPORT CUresult cuMemHostGetDevicePointer_v2(CUdeviceptr *pdptr, void *p, unsigned int flags) {
@@ -9491,15 +9849,18 @@ DLLEXPORT CUresult cuMemHostGetDevicePointer_v2(CUdeviceptr *pdptr, void *p, uns
     ensure_cs();
     EnterCriticalSection(&g_cs);
     uint64_t va = find_uva_va(p, 1, g_cur_dev);
+    int in_any_kmd_uva = (va != 0ULL);
     /* Each device has its own page table. Lazily map the same host range
      * only when PORTABLE was requested. Keep the original base for unpin.
      * g_cs is recursive and serializes lookup against unregister. */
     if (!va) {
         for (int i = 0; i < GCL_MAX_UVA_PINS; ++i) {
             const gcl_uva_pin *entry = &g_uva[i];
-            if (!entry->used || !(entry->flags & 1U) || entry->dev == g_cur_dev ||
+            if (!entry->used ||
                 (uintptr_t)p < (uintptr_t)entry->host ||
                 (uintptr_t)p - (uintptr_t)entry->host >= entry->len) continue;
+            in_any_kmd_uva = 1;
+            if (!(entry->flags & 1U) || entry->dev == g_cur_dev) continue;
             CUresult mapped = cuMemHostRegister_v2(entry->host, entry->len, entry->flags);
             if (mapped != CUDA_SUCCESS) {
                 LeaveCriticalSection(&g_cs);
@@ -9508,6 +9869,50 @@ DLLEXPORT CUresult cuMemHostGetDevicePointer_v2(CUdeviceptr *pdptr, void *p, uns
             va = find_uva_va(p, 1, g_cur_dev);
             break;
         }
+    }
+    if (!va && !in_any_kmd_uva && g_cur_dev >= 0 && g_cur_dev < g_ndevs) {
+        int slot = -1;
+        size_t off = 0, req_len = 0, alloc_len = 0;
+        void *base_host = NULL;
+        CUdeviceptr existing = 0ULL;
+        for (int i = 0; i < GCL_MAX_HOST_PINS; i++) {
+            gcl_host_pin_entry *e = &g_host_pins[i];
+            if (!e->used || !e->host) continue;
+            if ((uintptr_t)p < (uintptr_t)e->host) continue;
+            size_t delta = (uintptr_t)p - (uintptr_t)e->host;
+            if (delta >= e->req_len) continue;
+            if (e->owner_dev != g_cur_dev && !(e->flags & 1U /* PORTABLE */)) break;
+            slot = i;
+            off = delta;
+            req_len = e->req_len;
+            alloc_len = e->alloc_len ? e->alloc_len : ((e->req_len + 4095U) & ~(size_t)4095U);
+            base_host = e->host;
+            existing = e->shadow_dptr[g_cur_dev];
+            break;
+        }
+        LeaveCriticalSection(&g_cs);
+        if (slot < 0) return CUDA_ERROR_INVALID_VALUE;
+        if (!existing) {
+            CUdeviceptr s_dptr = 0ULL;
+            CUresult ar = cuMemAlloc_v2(&s_dptr, alloc_len ? alloc_len : 4096U);
+            if (ar != CUDA_SUCCESS) return ar;
+            if (req_len > 0) (void)cuMemcpyHtoD_v2(s_dptr, base_host, req_len);
+            EnterCriticalSection(&g_cs);
+            if (g_host_pins[slot].used && g_host_pins[slot].host == base_host) {
+                if (g_host_pins[slot].shadow_dptr[g_cur_dev] == 0ULL) {
+                    g_host_pins[slot].shadow_dptr[g_cur_dev] = s_dptr;
+                    existing = s_dptr;
+                    s_dptr = 0ULL;
+                } else {
+                    existing = g_host_pins[slot].shadow_dptr[g_cur_dev];
+                }
+            }
+            LeaveCriticalSection(&g_cs);
+            if (s_dptr != 0ULL) (void)cuMemFree_v2(s_dptr);
+            if (!existing) return CUDA_ERROR_INVALID_VALUE;
+        }
+        *pdptr = existing + (CUdeviceptr)off;
+        return CUDA_SUCCESS;
     }
     LeaveCriticalSection(&g_cs);
     if (!va) return CUDA_ERROR_INVALID_VALUE;
@@ -12156,10 +12561,119 @@ typedef struct {
     uint64_t st_size;
 } Elf64_Sym;
 
-/* CUDA Graphics Interop (D3D11 + OpenGL) backed by Rust SpinLock<GraphicsResourceTable>. */
+/* CUDA Graphics Interop (D3D11 + OpenGL) backed by Rust SpinLock<GraphicsResourceTable>
+ * and real VRAM-backed CUdeviceptr / CUarray allocations. */
+DLLEXPORT CUresult cuArray3DCreate_v2(void **pHandle, const void *pAllocateArray);
+DLLEXPORT CUresult cuArrayDestroy(void *hArray);
+typedef struct { unsigned int num_levels; void *levels[16]; } gcl_mip_array_t;
+
+typedef struct {
+    uint64_t    res_handle;
+    int         owner_dev;
+    CUdeviceptr owned_dptr;
+    void       *owned_array;
+    void       *owned_mip_array;
+    int         used;
+} gcl_gfx_backing_entry;
+static gcl_gfx_backing_entry g_gfx_backing[512];
+
+static int gcl_is_valid_gl_image_target(unsigned target) {
+    switch (target) {
+    case 0x0DE1U: /* GL_TEXTURE_2D */
+    case 0x806FU: /* GL_TEXTURE_3D */
+    case 0x84F5U: /* GL_TEXTURE_RECTANGLE */
+    case 0x8513U: /* GL_TEXTURE_CUBE_MAP */
+    case 0x8515U: /* GL_TEXTURE_CUBE_MAP_POSITIVE_X */
+    case 0x8516U: /* GL_TEXTURE_CUBE_MAP_NEGATIVE_X */
+    case 0x8517U: /* GL_TEXTURE_CUBE_MAP_POSITIVE_Y */
+    case 0x8518U: /* GL_TEXTURE_CUBE_MAP_NEGATIVE_Y */
+    case 0x8519U: /* GL_TEXTURE_CUBE_MAP_POSITIVE_Z */
+    case 0x851AU: /* GL_TEXTURE_CUBE_MAP_NEGATIVE_Z */
+    case 0x8C1AU: /* GL_TEXTURE_2D_ARRAY */
+    case 0x8D41U: /* GL_RENDERBUFFER */
+    case 0x9009U: /* GL_TEXTURE_CUBE_MAP_ARRAY */
+    case 0x9100U: /* GL_TEXTURE_2D_MULTISAMPLE */
+    case 0x9102U: /* GL_TEXTURE_2D_MULTISAMPLE_ARRAY */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static void gcl_gfx_record_backing(uint64_t h, int dev, CUdeviceptr dptr, void *arr, void *mip) {
+    ensure_cs();
+    EnterCriticalSection(&g_cs);
+    for (int i = 0; i < 512; i++) {
+        if (!g_gfx_backing[i].used) {
+            g_gfx_backing[i].res_handle = h;
+            g_gfx_backing[i].owner_dev = dev;
+            g_gfx_backing[i].owned_dptr = dptr;
+            g_gfx_backing[i].owned_array = arr;
+            g_gfx_backing[i].owned_mip_array = mip;
+            g_gfx_backing[i].used = 1;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_cs);
+}
+
+static void gcl_gfx_release_backing(uint64_t h) {
+    ensure_cs();
+    CUdeviceptr dptr = 0ULL;
+    void *arr = NULL;
+    void *mip = NULL;
+    int dev = -1, found = 0;
+    EnterCriticalSection(&g_cs);
+    for (int i = 0; i < 512; i++) {
+        if (g_gfx_backing[i].used && g_gfx_backing[i].res_handle == h) {
+            dptr = g_gfx_backing[i].owned_dptr;
+            arr = g_gfx_backing[i].owned_array;
+            mip = g_gfx_backing[i].owned_mip_array;
+            dev = g_gfx_backing[i].owner_dev;
+            g_gfx_backing[i].used = 0;
+            found = 1;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_cs);
+    if (!found) return;
+    if (mip) free(mip); /* level[0] == arr is destroyed right below */
+    int saved_dev = g_cur_dev;
+    if (dev >= 0 && dev < g_ndevs) g_cur_dev = dev;
+    if (arr) (void)cuArrayDestroy(arr);
+    if (dptr) (void)cuMemFree_v2(dptr);
+    g_cur_dev = saved_dev;
+}
+
+DLLEXPORT CUresult cuGLInit(void) {
+    if (!g_inited) {
+        CUresult ir = cuInit(0);
+        if (ir != CUDA_SUCCESS) return ir;
+    }
+    return (g_ndevs > 0) ? CUDA_SUCCESS : CUDA_ERROR_NO_DEVICE;
+}
+
 DLLEXPORT CUresult cuGLGetDevices_v2(unsigned *count, CUdevice *dev, unsigned max, int list) {
-    (void)count; (void)dev; (void)max; (void)list;
-    return CUDA_ERROR_NOT_SUPPORTED;
+    if (!count) return CUDA_ERROR_INVALID_VALUE;
+    if (list < 1 || list > 3) return CUDA_ERROR_INVALID_VALUE;
+    if (!g_inited) {
+        CUresult ir = cuInit(0);
+        if (ir != CUDA_SUCCESS) {
+            *count = 0;
+            return ir;
+        }
+    }
+    if (g_ndevs <= 0) {
+        *count = 0;
+        return CUDA_ERROR_NO_DEVICE;
+    }
+    unsigned total = (unsigned)g_ndevs;
+    unsigned n = (dev && max < total) ? max : total;
+    if (dev) {
+        for (unsigned i = 0; i < n; i++) dev[i] = (CUdevice)i;
+    }
+    *count = dev ? n : total;
+    return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuD3D11GetDevice(CUdevice *dev, void *adapter) {
     if (!dev || !adapter) return CUDA_ERROR_INVALID_VALUE;
@@ -12184,6 +12698,7 @@ DLLEXPORT CUresult cuD3D11GetDevices(unsigned *count, CUdevice *dev, unsigned ma
 }
 DLLEXPORT CUresult cuGraphicsD3D11RegisterResource(void **res, void *resource, unsigned flags) {
     if (!res || !resource) return CUDA_ERROR_INVALID_VALUE;
+    if ((flags & ~0x0FU) != 0U || (flags & 0x03U) == 0x03U) return CUDA_ERROR_INVALID_VALUE;
     if (g_ndevs <= 0) return CUDA_ERROR_NO_DEVICE;
     uint64_t h = 0;
     CUresult rc = (CUresult)gcl_cuda_rs_gfx_register(
@@ -12194,22 +12709,350 @@ DLLEXPORT CUresult cuGraphicsD3D11RegisterResource(void **res, void *resource, u
 }
 DLLEXPORT CUresult cuGraphicsGLRegisterBuffer(void **res, unsigned buffer, unsigned flags) {
     if (!res || buffer == 0U) return CUDA_ERROR_INVALID_VALUE;
+    if ((flags & ~0x0FU) != 0U || (flags & 0x03U) == 0x03U) return CUDA_ERROR_INVALID_VALUE;
+    if (!g_inited) {
+        CUresult ir = cuInit(0);
+        if (ir != CUDA_SUCCESS) return ir;
+    }
     if (g_ndevs <= 0) return CUDA_ERROR_NO_DEVICE;
+    /* Allocate real VRAM backing (64 MiB covers 4K RGBA32/RGBA16F PBOs/VBOs; fall back if tight). */
+    static const size_t try_sizes[3] = { 64ULL << 20, 32ULL << 20, 4ULL << 20 };
+    CUdeviceptr backing_dptr = 0ULL;
+    size_t backing_sz = 0;
+    CUresult ar = CUDA_ERROR_OUT_OF_MEMORY;
+    for (int k = 0; k < 3; k++) {
+        ar = cuMemAlloc_v2(&backing_dptr, try_sizes[k]);
+        if (ar == CUDA_SUCCESS && backing_dptr != 0ULL) {
+            backing_sz = try_sizes[k];
+            break;
+        }
+    }
+    if (ar != CUDA_SUCCESS || backing_dptr == 0ULL) return ar;
     uint64_t h = 0;
     CUresult rc = (CUresult)gcl_cuda_rs_gfx_register(
-        g_cur_dev, 2U, (uint64_t)buffer, 0ULL, 0, 0ULL, (uint32_t)flags, &h);
-    if (rc != CUDA_SUCCESS) return rc;
+        g_cur_dev, 2U, (uint64_t)buffer, (uint64_t)backing_dptr, backing_sz, 0ULL, (uint32_t)flags, &h);
+    if (rc != CUDA_SUCCESS) {
+        (void)cuMemFree_v2(backing_dptr);
+        return rc;
+    }
+    gcl_gfx_record_backing(h, g_cur_dev, backing_dptr, NULL, NULL);
     *res = (void *)(uintptr_t)h;
     return CUDA_SUCCESS;
 }
+static void gcl_gl_map_internal_format(int ifmt, int *out_fmt, unsigned int *out_chans) {
+    /* CUarray_format:
+     * 0x01 = UNSIGNED_INT8,  0x02 = UNSIGNED_INT16, 0x03 = UNSIGNED_INT32,
+     * 0x08 = SIGNED_INT8,    0x09 = SIGNED_INT16,   0x0A = SIGNED_INT32,
+     * 0x10 = HALF (fp16),    0x20 = FLOAT (fp32). */
+    switch ((unsigned int)ifmt) {
+    /* ---- 8-bit unsigned normalized / uint8 ---- */
+    case 4U:      /* legacy 4-component base internalFormat */
+    case 3U:      /* legacy 3-component base internalFormat */
+    case 0x1908U: /* GL_RGBA */
+    case 0x1907U: /* GL_RGB */
+    case 0x8058U: /* GL_RGBA8 */
+    case 0x8051U: /* GL_RGB8 */
+    case 0x8C43U: /* GL_SRGB8_ALPHA8 */
+    case 0x8C42U: /* GL_SRGB_ALPHA */
+    case 0x8C41U: /* GL_SRGB8 */
+    case 0x8C40U: /* GL_SRGB */
+    case 0x80E1U: /* GL_BGRA */
+    case 0x80E0U: /* GL_BGR */
+    case 0x8D7CU: /* GL_RGBA8UI */
+    case 0x8D7DU: /* GL_RGB8UI */
+        *out_fmt = 0x01; *out_chans = 4U; return;
+    case 2U:      /* legacy 2-component */
+    case 0x822BU: /* GL_RG8 */
+    case 0x8227U: /* GL_RG */
+    case 0x8238U: /* GL_RG8UI */
+    case 0x190AU: /* GL_LUMINANCE_ALPHA */
+    case 0x8045U: /* GL_LUMINANCE8_ALPHA8 */
+        *out_fmt = 0x01; *out_chans = 2U; return;
+    case 1U:      /* legacy 1-component */
+    case 0x8229U: /* GL_R8 */
+    case 0x1903U: /* GL_RED */
+    case 0x8232U: /* GL_R8UI */
+    case 0x1909U: /* GL_LUMINANCE */
+    case 0x8040U: /* GL_LUMINANCE8 */
+    case 0x1906U: /* GL_ALPHA */
+    case 0x803CU: /* GL_ALPHA8 */
+    case 0x8049U: /* GL_INTENSITY */
+    case 0x804BU: /* GL_INTENSITY8 */
+        *out_fmt = 0x01; *out_chans = 1U; return;
+
+    /* ---- 8-bit signed / snorm ---- */
+    case 0x8D8EU: /* GL_RGBA8I */
+    case 0x8D8FU: /* GL_RGB8I */
+    case 0x8F97U: /* GL_RGBA8_SNORM */
+    case 0x8F96U: /* GL_RGB8_SNORM */
+        *out_fmt = 0x08; *out_chans = 4U; return;
+    case 0x8237U: /* GL_RG8I */
+    case 0x8F95U: /* GL_RG8_SNORM */
+        *out_fmt = 0x08; *out_chans = 2U; return;
+    case 0x8231U: /* GL_R8I */
+    case 0x8F94U: /* GL_R8_SNORM */
+        *out_fmt = 0x08; *out_chans = 1U; return;
+
+    /* ---- 16-bit unsigned normalized / uint16 / packed 10-bit ---- */
+    case 0x805BU: /* GL_RGBA16 */
+    case 0x805AU: /* GL_RGBA12 */
+    case 0x8054U: /* GL_RGB16 */
+    case 0x8052U: /* GL_RGB10 */
+    case 0x8059U: /* GL_RGB10_A2 */
+    case 0x906FU: /* GL_RGB10_A2UI */
+    case 0x8D76U: /* GL_RGBA16UI */
+    case 0x8D77U: /* GL_RGB16UI */
+        *out_fmt = 0x02; *out_chans = 4U; return;
+    case 0x822CU: /* GL_RG16 */
+    case 0x823AU: /* GL_RG16UI */
+    case 0x8048U: /* GL_LUMINANCE16_ALPHA16 */
+        *out_fmt = 0x02; *out_chans = 2U; return;
+    case 0x822AU: /* GL_R16 */
+    case 0x8234U: /* GL_R16UI */
+    case 0x8042U: /* GL_LUMINANCE16 */
+    case 0x803EU: /* GL_ALPHA16 */
+    case 0x804DU: /* GL_INTENSITY16 */
+    case 0x81A5U: /* GL_DEPTH_COMPONENT16 */
+        *out_fmt = 0x02; *out_chans = 1U; return;
+
+    /* ---- 16-bit signed / snorm ---- */
+    case 0x8D88U: /* GL_RGBA16I */
+    case 0x8D89U: /* GL_RGB16I */
+    case 0x8F9BU: /* GL_RGBA16_SNORM */
+    case 0x8F9AU: /* GL_RGB16_SNORM */
+        *out_fmt = 0x09; *out_chans = 4U; return;
+    case 0x8239U: /* GL_RG16I */
+    case 0x8F99U: /* GL_RG16_SNORM */
+        *out_fmt = 0x09; *out_chans = 2U; return;
+    case 0x8233U: /* GL_R16I */
+    case 0x8F98U: /* GL_R16_SNORM */
+        *out_fmt = 0x09; *out_chans = 1U; return;
+
+    /* ---- 32-bit unsigned int ---- */
+    case 0x8D70U: /* GL_RGBA32UI */
+    case 0x8D71U: /* GL_RGB32UI */
+        *out_fmt = 0x03; *out_chans = 4U; return;
+    case 0x823CU: /* GL_RG32UI */
+        *out_fmt = 0x03; *out_chans = 2U; return;
+    case 0x8236U: /* GL_R32UI */
+    case 0x88F0U: /* GL_DEPTH24_STENCIL8 */
+    case 0x81A6U: /* GL_DEPTH_COMPONENT24 */
+        *out_fmt = 0x03; *out_chans = 1U; return;
+
+    /* ---- 32-bit signed int ---- */
+    case 0x8D82U: /* GL_RGBA32I */
+    case 0x8D83U: /* GL_RGB32I */
+        *out_fmt = 0x0A; *out_chans = 4U; return;
+    case 0x823BU: /* GL_RG32I */
+        *out_fmt = 0x0A; *out_chans = 2U; return;
+    case 0x8235U: /* GL_R32I */
+        *out_fmt = 0x0A; *out_chans = 1U; return;
+
+    /* ---- 16-bit half float ---- */
+    case 0x881AU: /* GL_RGBA16F */
+    case 0x881BU: /* GL_RGB16F */
+        *out_fmt = 0x10; *out_chans = 4U; return;
+    case 0x822FU: /* GL_RG16F */
+        *out_fmt = 0x10; *out_chans = 2U; return;
+    case 0x822DU: /* GL_R16F */
+        *out_fmt = 0x10; *out_chans = 1U; return;
+
+    /* ---- 32-bit float ---- */
+    case 0x8814U: /* GL_RGBA32F */
+    case 0x8815U: /* GL_RGB32F */
+        *out_fmt = 0x20; *out_chans = 4U; return;
+    case 0x8230U: /* GL_RG32F */
+        *out_fmt = 0x20; *out_chans = 2U; return;
+    case 0x822EU: /* GL_R32F */
+    case 0x8CACU: /* GL_DEPTH_COMPONENT32F */
+    case 0x1902U: /* GL_DEPTH_COMPONENT */
+        *out_fmt = 0x20; *out_chans = 1U; return;
+
+    default:
+        *out_fmt = 0x01; /* Default to UNSIGNED_INT8 RGBA when GL texture is present */
+        *out_chans = 4U;
+        return;
+    }
+}
+
+static int gcl_gl_probe_image_desc(unsigned image, unsigned target,
+                                   size_t *out_w, size_t *out_h, size_t *out_d,
+                                   int *out_fmt, unsigned int *out_chans) {
+    typedef void *(WINAPI *pfn_wglGetCurrentContext)(void);
+    typedef PROC  (WINAPI *pfn_wglGetProcAddress)(LPCSTR);
+    typedef void  (WINAPI *pfn_glGetIntegerv)(unsigned int, int *);
+    typedef void  (WINAPI *pfn_glBindTexture)(unsigned int, unsigned int);
+    typedef void  (WINAPI *pfn_glGetTexLevelParameteriv)(unsigned int, int, unsigned int, int *);
+    typedef unsigned int (WINAPI *pfn_glGetError)(void);
+    typedef void  (WINAPI *pfn_glBindRenderbuffer)(unsigned int, unsigned int);
+    typedef void  (WINAPI *pfn_glGetRenderbufferParameteriv)(unsigned int, unsigned int, int *);
+
+    HMODULE hgl = GetModuleHandleA("opengl32.dll");
+    if (!hgl) return 0;
+
+    pfn_wglGetCurrentContext p_wglGetCurrentContext =
+        (pfn_wglGetCurrentContext)(void *)GetProcAddress(hgl, "wglGetCurrentContext");
+    if (!p_wglGetCurrentContext || p_wglGetCurrentContext() == NULL) return 0;
+
+    pfn_wglGetProcAddress p_wglGetProcAddress =
+        (pfn_wglGetProcAddress)(void *)GetProcAddress(hgl, "wglGetProcAddress");
+    pfn_glGetIntegerv p_glGetIntegerv =
+        (pfn_glGetIntegerv)(void *)GetProcAddress(hgl, "glGetIntegerv");
+    pfn_glGetError p_glGetError =
+        (pfn_glGetError)(void *)GetProcAddress(hgl, "glGetError");
+    if (!p_glGetIntegerv || !p_glGetError) return 0;
+
+    int w = 0, h = 0, d = 0, ifmt = 0;
+    __try {
+        for (int ei = 0; ei < 8 && p_glGetError() != 0U; ei++) {}
+
+        if (target == 0x8D41U /* GL_RENDERBUFFER */) {
+            pfn_glBindRenderbuffer p_glBindRenderbuffer = p_wglGetProcAddress
+                ? (pfn_glBindRenderbuffer)(void *)p_wglGetProcAddress("glBindRenderbuffer") : NULL;
+            pfn_glGetRenderbufferParameteriv p_glGetRenderbufferParameteriv = p_wglGetProcAddress
+                ? (pfn_glGetRenderbufferParameteriv)(void *)p_wglGetProcAddress("glGetRenderbufferParameteriv") : NULL;
+            if (!p_glBindRenderbuffer || !p_glGetRenderbufferParameteriv) return 0;
+            int prev_rb = 0;
+            p_glGetIntegerv(0x8CA7U /* GL_RENDERBUFFER_BINDING */, &prev_rb);
+            p_glBindRenderbuffer(0x8D41U, image);
+            p_glGetRenderbufferParameteriv(0x8D41U, 0x8D42U /* GL_RENDERBUFFER_WIDTH */, &w);
+            p_glGetRenderbufferParameteriv(0x8D41U, 0x8D43U /* GL_RENDERBUFFER_HEIGHT */, &h);
+            p_glGetRenderbufferParameteriv(0x8D41U, 0x8D44U /* GL_RENDERBUFFER_INTERNAL_FORMAT */, &ifmt);
+            p_glBindRenderbuffer(0x8D41U, (unsigned int)prev_rb);
+            for (int ei = 0; ei < 8 && p_glGetError() != 0U; ei++) {}
+        } else {
+            pfn_glBindTexture p_glBindTexture =
+                (pfn_glBindTexture)(void *)GetProcAddress(hgl, "glBindTexture");
+            pfn_glGetTexLevelParameteriv p_glGetTexLevelParameteriv =
+                (pfn_glGetTexLevelParameteriv)(void *)GetProcAddress(hgl, "glGetTexLevelParameteriv");
+            if (!p_glBindTexture || !p_glGetTexLevelParameteriv) return 0;
+
+            unsigned int bind_target = target;
+            unsigned int binding_pname = 0x8069U; /* GL_TEXTURE_BINDING_2D */
+            unsigned int query_target = target;
+            if (target == 0x0DE1U) {
+                binding_pname = 0x8069U; /* GL_TEXTURE_BINDING_2D */
+            } else if (target == 0x84F5U) {
+                binding_pname = 0x84F6U; /* GL_TEXTURE_BINDING_RECTANGLE */
+            } else if (target == 0x806FU) {
+                binding_pname = 0x806AU; /* GL_TEXTURE_BINDING_3D */
+            } else if (target == 0x8513U) {
+                binding_pname = 0x8514U; /* GL_TEXTURE_BINDING_CUBE_MAP */
+                query_target = 0x8515U;  /* GL_TEXTURE_CUBE_MAP_POSITIVE_X */
+            } else if (target >= 0x8515U && target <= 0x851AU) {
+                bind_target = 0x8513U;   /* GL_TEXTURE_CUBE_MAP */
+                binding_pname = 0x8514U; /* GL_TEXTURE_BINDING_CUBE_MAP */
+                query_target = target;
+            } else if (target == 0x8C1AU) {
+                binding_pname = 0x8C1DU; /* GL_TEXTURE_BINDING_2D_ARRAY */
+            } else if (target == 0x9009U) {
+                binding_pname = 0x900AU; /* GL_TEXTURE_BINDING_CUBE_MAP_ARRAY */
+            } else if (target == 0x9100U) {
+                binding_pname = 0x9104U; /* GL_TEXTURE_BINDING_2D_MULTISAMPLE */
+            } else if (target == 0x9102U) {
+                binding_pname = 0x9105U; /* GL_TEXTURE_BINDING_2D_MULTISAMPLE_ARRAY */
+            } else {
+                return 0;
+            }
+
+            int prev_tex = 0;
+            p_glGetIntegerv(binding_pname, &prev_tex);
+            p_glBindTexture(bind_target, image);
+            p_glGetTexLevelParameteriv(query_target, 0, 0x1000U /* GL_TEXTURE_WIDTH */, &w);
+            p_glGetTexLevelParameteriv(query_target, 0, 0x1001U /* GL_TEXTURE_HEIGHT */, &h);
+            if (target == 0x806FU || target == 0x8C1AU || target == 0x9009U || target == 0x9102U) {
+                p_glGetTexLevelParameteriv(query_target, 0, 0x8071U /* GL_TEXTURE_DEPTH */, &d);
+            }
+            p_glGetTexLevelParameteriv(query_target, 0, 0x1003U /* GL_TEXTURE_INTERNAL_FORMAT */, &ifmt);
+            p_glBindTexture(bind_target, (unsigned int)prev_tex);
+            for (int ei = 0; ei < 8 && p_glGetError() != 0U; ei++) {}
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+
+    if (w <= 0 || h <= 0) return 0;
+    int fmt = 0x01;
+    unsigned int chans = 4U;
+    gcl_gl_map_internal_format(ifmt, &fmt, &chans);
+    *out_w = (size_t)w;
+    *out_h = (size_t)h;
+    *out_d = (target == 0x8513U) ? 6U : ((d > 0) ? (size_t)d : 1U);
+    *out_fmt = fmt;
+    *out_chans = chans;
+    return 1;
+}
+
 DLLEXPORT CUresult cuGraphicsGLRegisterImage(void **res, unsigned image, unsigned target, unsigned flags) {
-    if (!res || image == 0U || target == 0U) return CUDA_ERROR_INVALID_VALUE;
+    if (!res || image == 0U || !gcl_is_valid_gl_image_target(target)) return CUDA_ERROR_INVALID_VALUE;
+    if ((flags & ~0x0FU) != 0U || (flags & 0x03U) == 0x03U) return CUDA_ERROR_INVALID_VALUE;
+    if (!g_inited) {
+        CUresult ir = cuInit(0);
+        if (ir != CUDA_SUCCESS) return ir;
+    }
     if (g_ndevs <= 0) return CUDA_ERROR_NO_DEVICE;
+    /* Probe live OpenGL texture/renderbuffer level-0 dimensions & internalFormat when a WGL context
+     * is current so cuArrayGetDescriptor_v2 / cuArray3DGetDescriptor_v2 match DVIP's exact data type
+     * (e.g. GL_RGBA8 -> CU_AD_FORMAT_UNSIGNED_INT8=0x01, GL_RGBA16F -> HALF=0x10, GL_RGBA32F -> FLOAT=0x20),
+     * falling back cleanly to 4K tiers when no OpenGL context is active. */
+    unsigned int arr_flags = 0U;
+    if (flags & 0x04U /* CU_GRAPHICS_REGISTER_FLAGS_SURFACE_LDST */) arr_flags |= 0x02U; /* CUDA_ARRAY3D_SURFACE_LDST */
+    if (flags & 0x08U /* CU_GRAPHICS_REGISTER_FLAGS_TEXTURE_GATHER */) arr_flags |= 0x08U; /* CUDA_ARRAY3D_TEXTURE_GATHER */
+    size_t depth = 1U;
+    if (target == 0x8513U /* GL_TEXTURE_CUBE_MAP */) {
+        depth = 6U;
+        arr_flags |= 0x04U; /* CUDA_ARRAY3D_CUBEMAP */
+    } else if (target == 0x8C1AU || target == 0x9009U || target == 0x9102U) {
+        arr_flags |= 0x01U; /* CUDA_ARRAY3D_LAYERED */
+    } else if (target == 0x806FU /* GL_TEXTURE_3D */) {
+        depth = 16U;
+    }
+    typedef struct { size_t Width, Height, Depth; int Format; unsigned int NumChannels, Flags; } gcl_gl_arr3d_desc;
+    gcl_gl_arr3d_desc tries[5];
+    int ntries = 0;
+    size_t gl_w = 0, gl_h = 0, gl_d = 0;
+    int gl_fmt = 0;
+    unsigned int gl_chans = 0;
+    if (gcl_gl_probe_image_desc(image, target, &gl_w, &gl_h, &gl_d, &gl_fmt, &gl_chans)) {
+        tries[ntries] = (gcl_gl_arr3d_desc){ gl_w, gl_h, (gl_d > 0U) ? gl_d : depth, gl_fmt, gl_chans, arr_flags };
+        ntries++;
+    }
+    tries[ntries++] = (gcl_gl_arr3d_desc){
+        (target == 0x806FU) ? 256U : 4096U, (target == 0x806FU) ? 256U : 2160U, depth, 0x20 /* FLOAT */, 4U, arr_flags
+    };
+    tries[ntries++] = (gcl_gl_arr3d_desc){
+        (target == 0x806FU) ? 128U : 3840U, (target == 0x806FU) ? 128U : 2160U, depth, 0x10 /* HALF */,  4U, arr_flags
+    };
+    tries[ntries++] = (gcl_gl_arr3d_desc){
+        (target == 0x806FU) ?  64U : 1920U, (target == 0x806FU) ?  64U : 1080U, depth, 0x10 /* HALF */,  4U, arr_flags
+    };
+    tries[ntries++] = (gcl_gl_arr3d_desc){
+        256U, 256U, (depth > 6U ? 4U : depth), 0x01 /* UINT8 */, 4U, arr_flags
+    };
+    void *backing_arr = NULL;
+    CUresult ar = CUDA_ERROR_OUT_OF_MEMORY;
+    for (int k = 0; k < ntries; k++) {
+        ar = cuArray3DCreate_v2(&backing_arr, &tries[k]);
+        if (ar == CUDA_SUCCESS && backing_arr != NULL) break;
+    }
+    if (ar != CUDA_SUCCESS || !backing_arr) return ar;
+    gcl_mip_array_t *mip = (gcl_mip_array_t *)calloc(1, sizeof(*mip));
+    if (!mip) {
+        (void)cuArrayDestroy(backing_arr);
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    mip->num_levels = 1U;
+    mip->levels[0] = backing_arr;
     uint64_t h = 0;
     uint64_t host_h = ((uint64_t)target << 32) | (uint64_t)image;
     CUresult rc = (CUresult)gcl_cuda_rs_gfx_register(
-        g_cur_dev, 3U, host_h, 0ULL, 0, 0ULL, (uint32_t)flags, &h);
-    if (rc != CUDA_SUCCESS) return rc;
+        g_cur_dev, 3U, host_h, 0ULL, 0, (uint64_t)(uintptr_t)backing_arr, (uint32_t)flags, &h);
+    if (rc != CUDA_SUCCESS) {
+        free(mip);
+        (void)cuArrayDestroy(backing_arr);
+        return rc;
+    }
+    gcl_gfx_record_backing(h, g_cur_dev, 0ULL, backing_arr, mip);
     *res = (void *)(uintptr_t)h;
     return CUDA_SUCCESS;
 }
@@ -12227,7 +13070,12 @@ DLLEXPORT CUresult cuGraphicsUnmapResources(unsigned n, void **res, CUstream str
     return (CUresult)gcl_cuda_rs_gfx_unmap_resources((const uint64_t *)(const void *)res, (uint32_t)n);
 }
 DLLEXPORT CUresult cuGraphicsUnregisterResource(void *res) {
-    return (CUresult)gcl_cuda_rs_gfx_unregister((uint64_t)(uintptr_t)res);
+    uint64_t rh = (uint64_t)(uintptr_t)res;
+    CUresult rc = (CUresult)gcl_cuda_rs_gfx_unregister(rh);
+    if (rc == CUDA_SUCCESS) {
+        gcl_gfx_release_backing(rh);
+    }
+    return rc;
 }
 DLLEXPORT CUresult cuGraphicsResourceGetMappedPointer_v2(CUdeviceptr *ptr, size_t *size, void *res) {
     return (CUresult)gcl_cuda_rs_gfx_get_mapped_pointer((uint64_t)(uintptr_t)res, (uint64_t *)ptr, size);
@@ -12239,6 +13087,26 @@ DLLEXPORT CUresult cuGraphicsSubResourceGetMappedArray(void **array, void *res, 
         (uint64_t)(uintptr_t)res, (uint32_t)index, (uint32_t)mip, &arr);
     if (rc != CUDA_SUCCESS) return rc;
     *array = (void *)(uintptr_t)arr;
+    return CUDA_SUCCESS;
+}
+DLLEXPORT CUresult cuGraphicsResourceGetMappedMipmappedArray(void **pMipmappedArray, void *res) {
+    if (!pMipmappedArray) return CUDA_ERROR_INVALID_VALUE;
+    uint64_t rh = (uint64_t)(uintptr_t)res;
+    uint64_t arr = 0;
+    CUresult rc = (CUresult)gcl_cuda_rs_gfx_get_subresource_mapped_array(rh, 0U, 0U, &arr);
+    if (rc != CUDA_SUCCESS) return rc;
+    ensure_cs();
+    void *mip = NULL;
+    EnterCriticalSection(&g_cs);
+    for (int i = 0; i < 512; i++) {
+        if (g_gfx_backing[i].used && g_gfx_backing[i].res_handle == rh) {
+            mip = g_gfx_backing[i].owned_mip_array;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_cs);
+    if (!mip) return (CUresult)212 /* CUDA_ERROR_NOT_MAPPED_AS_ARRAY */;
+    *pMipmappedArray = mip;
     return CUDA_SUCCESS;
 }
 /* CUDA 1.x exports use 32-bit outputs, even on win64. Never truncate VA. */
@@ -12508,9 +13376,29 @@ DLLEXPORT CUresult cuOccupancyMaxActiveClusters(int *numClusters, CUfunction fun
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuMemHostGetFlags(unsigned int *pFlags, void *p) {
-    (void)p;
-    if (pFlags) *pFlags = 0;
-    return CUDA_SUCCESS;
+    if (!pFlags || !p) return CUDA_ERROR_INVALID_VALUE;
+    ensure_cs();
+    EnterCriticalSection(&g_cs);
+    for (int i = 0; i < GCL_MAX_HOST_PINS; i++) {
+        const gcl_host_pin_entry *e = &g_host_pins[i];
+        if (e->used && e->host && (uintptr_t)p >= (uintptr_t)e->host &&
+            (uintptr_t)p - (uintptr_t)e->host < e->req_len) {
+            *pFlags = e->flags;
+            LeaveCriticalSection(&g_cs);
+            return CUDA_SUCCESS;
+        }
+    }
+    for (int i = 0; i < GCL_MAX_UVA_PINS; i++) {
+        const gcl_uva_pin *e = &g_uva[i];
+        if (e->used && e->host && (uintptr_t)p >= (uintptr_t)e->host &&
+            (uintptr_t)p - (uintptr_t)e->host < e->len) {
+            *pFlags = e->flags;
+            LeaveCriticalSection(&g_cs);
+            return CUDA_SUCCESS;
+        }
+    }
+    LeaveCriticalSection(&g_cs);
+    return CUDA_ERROR_INVALID_VALUE;
 }
 DLLEXPORT CUresult cuCtxDetach(CUcontext ctx) { (void)ctx; return CUDA_SUCCESS; }
 DLLEXPORT CUresult cuLaunchCooperativeKernel(CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz,
@@ -15200,7 +16088,11 @@ static CUresult gcl_array_alloc_from_plan(void **pHandle, const gcl_rs_array_pla
     if (!arr) return CUDA_ERROR_OUT_OF_MEMORY;
     arr->w = plan->width; arr->h = plan->height; arr->d = plan->depth;
     arr->fmt = (int)plan->format; arr->chans = plan->channels; arr->flags = plan->flags;
-    cuMemAlloc_v2(&arr->dptr, plan->total_bytes);
+    CUresult mr = cuMemAlloc_v2(&arr->dptr, plan->total_bytes);
+    if (mr != CUDA_SUCCESS || arr->dptr == 0ULL) {
+        free(arr);
+        return (mr != CUDA_SUCCESS) ? mr : CUDA_ERROR_OUT_OF_MEMORY;
+    }
     *pHandle = arr;
     return CUDA_SUCCESS;
 }
@@ -15238,7 +16130,6 @@ DLLEXPORT CUresult cuArray3DGetDescriptor_v2(void *pArrayDescriptor, void *hArra
     return CUDA_SUCCESS;
 }
 
-typedef struct { unsigned int num_levels; void *levels[16]; } gcl_mip_array_t;
 DLLEXPORT CUresult cuMipmappedArrayCreate(void **pHandle, const void *pMipmappedArrayDesc, unsigned int numMipmapLevels) {
     if (!pHandle || !pMipmappedArrayDesc) return CUDA_ERROR_INVALID_VALUE;
     const struct { size_t Width, Height, Depth; int Format; unsigned int NumChannels, Flags; } *d = pMipmappedArrayDesc;
@@ -15575,6 +16466,9 @@ static const struct gcl_sym g_syms[] = {
     { "cuDeviceGetLuid", (void *)cuDeviceGetLuid },
     { "cuD3D11GetDevice", (void *)cuD3D11GetDevice },
     { "cuD3D11GetDevices", (void *)cuD3D11GetDevices },
+    { "cuGLInit", (void *)cuGLInit },
+    { "cuGLGetDevices", (void *)cuGLGetDevices_v2 },
+    { "cuGLGetDevices_v2", (void *)cuGLGetDevices_v2 },
     { "cuGraphicsD3D11RegisterResource", (void *)cuGraphicsD3D11RegisterResource },
     { "cuGraphicsGLRegisterBuffer", (void *)cuGraphicsGLRegisterBuffer },
     { "cuGraphicsGLRegisterImage", (void *)cuGraphicsGLRegisterImage },
@@ -15586,6 +16480,7 @@ static const struct gcl_sym g_syms[] = {
     { "cuGraphicsResourceGetMappedPointer", (void *)cuGraphicsResourceGetMappedPointer_v2 },
     { "cuGraphicsResourceGetMappedPointer_v2", (void *)cuGraphicsResourceGetMappedPointer_v2 },
     { "cuGraphicsSubResourceGetMappedArray", (void *)cuGraphicsSubResourceGetMappedArray },
+    { "cuGraphicsResourceGetMappedMipmappedArray", (void *)cuGraphicsResourceGetMappedMipmappedArray },
     { "cuDeviceGetByPCIBusId", (void *)cuDeviceGetByPCIBusId },
     { "cuDeviceGetP2PAttribute", (void *)cuDeviceGetP2PAttribute },
     { "cuMemHostAlloc", (void *)cuMemHostAlloc },
@@ -15920,5 +16815,6 @@ DLLEXPORT CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaV
 #pragma comment(linker, "/EXPORT:cuMemsetD32=cuMemsetD32_v2")
 #pragma comment(linker, "/EXPORT:cuMemsetD8=cuMemsetD8_v2")
 #pragma comment(linker, "/EXPORT:cuStreamDestroy=cuStreamDestroy_v2")
+#pragma comment(linker, "/EXPORT:cuGLGetDevices=cuGLGetDevices_v2")
 #pragma comment(linker, "/EXPORT:cuGraphicsResourceSetMapFlags=cuGraphicsResourceSetMapFlags_v2")
 #pragma comment(linker, "/EXPORT:cuGraphicsResourceGetMappedPointer=cuGraphicsResourceGetMappedPointer_v2")

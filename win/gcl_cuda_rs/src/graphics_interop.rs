@@ -5,6 +5,11 @@
 //! - `make_device_luid(domain, bus, dev, func, ordinal)` — deterministic 8-byte
 //!   Windows `LUID` (`LowPart`, `HighPart`) matching WDDM/DXGI expectations
 //!   (non-zero, positive `HighPart`, collision-free across PCI BDF + ordinal).
+//! - OpenGL image target validation (`is_valid_gl_image_target`) covering all
+//!   CUDA-registered OpenGL texture and renderbuffer targets (`GL_TEXTURE_2D`,
+//!   `GL_TEXTURE_RECTANGLE`, `GL_TEXTURE_3D`, `GL_TEXTURE_2D_ARRAY`,
+//!   `GL_TEXTURE_CUBE_MAP`, `GL_TEXTURE_CUBE_MAP_ARRAY`, multisample targets,
+//!   and `GL_RENDERBUFFER`).
 //! - `GraphicsResourceTable` (capacity 512, wrapped in `SpinLock` in `ffi.rs`)
 //!   for registering, configuring map flags, atomically mapping/unmapping,
 //!   unregistering, and querying mapped device pointers / subresource arrays.
@@ -33,10 +38,53 @@ pub const GRAPHICS_KIND_D3D11: u32 = 1;
 pub const GRAPHICS_KIND_GL_BUFFER: u32 = 2;
 pub const GRAPHICS_KIND_GL_IMAGE: u32 = 3;
 
+/// Valid OpenGL targets accepted by `cuGraphicsGLRegisterImage`.
+pub const GL_TEXTURE_2D: u32 = 0x0DE1;
+pub const GL_TEXTURE_3D: u32 = 0x806F;
+pub const GL_TEXTURE_RECTANGLE: u32 = 0x84F5;
+pub const GL_TEXTURE_CUBE_MAP: u32 = 0x8513;
+pub const GL_TEXTURE_CUBE_MAP_POSITIVE_X: u32 = 0x8515;
+pub const GL_TEXTURE_CUBE_MAP_NEGATIVE_X: u32 = 0x8516;
+pub const GL_TEXTURE_CUBE_MAP_POSITIVE_Y: u32 = 0x8517;
+pub const GL_TEXTURE_CUBE_MAP_NEGATIVE_Y: u32 = 0x8518;
+pub const GL_TEXTURE_CUBE_MAP_POSITIVE_Z: u32 = 0x8519;
+pub const GL_TEXTURE_CUBE_MAP_NEGATIVE_Z: u32 = 0x851A;
+pub const GL_TEXTURE_2D_ARRAY: u32 = 0x8C1A;
+pub const GL_RENDERBUFFER: u32 = 0x8D41;
+pub const GL_TEXTURE_CUBE_MAP_ARRAY: u32 = 0x9009;
+pub const GL_TEXTURE_2D_MULTISAMPLE: u32 = 0x9100;
+pub const GL_TEXTURE_2D_MULTISAMPLE_ARRAY: u32 = 0x9102;
+
 pub const MAX_GRAPHICS_RESOURCES: usize = 512;
 
 /// Tag in the upper 16 bits of `LUID.HighPart` (`"GC"` = `0x4743`, positive `LONG`).
 const GCL_LUID_HIGH_TAG: u32 = 0x4743_0000;
+
+/// Returns `true` when `target` is a valid OpenGL texture or renderbuffer target
+/// supported by `cuGraphicsGLRegisterImage`.
+#[inline]
+pub const fn is_valid_gl_image_target(target: u32) -> bool {
+    matches!(
+        target,
+        GL_TEXTURE_2D
+            | GL_TEXTURE_RECTANGLE
+            | GL_TEXTURE_3D
+            | GL_TEXTURE_2D_ARRAY
+            | GL_TEXTURE_CUBE_MAP
+            | GL_TEXTURE_CUBE_MAP_POSITIVE_X..=GL_TEXTURE_CUBE_MAP_NEGATIVE_Z
+            | GL_TEXTURE_CUBE_MAP_ARRAY
+            | GL_TEXTURE_2D_MULTISAMPLE
+            | GL_TEXTURE_2D_MULTISAMPLE_ARRAY
+            | GL_RENDERBUFFER
+    )
+}
+
+/// Packs an OpenGL `(target, image)` pair into the 64-bit `host_handle` stored
+/// by `GraphicsResourceTable` (`(target << 32) | image`).
+#[inline]
+pub const fn pack_gl_image_handle(target: u32, image: u32) -> u64 {
+    ((target as u64) << 32) | (image as u64)
+}
 
 /// Synthesizes a deterministic 8-byte Windows `LUID` from PCI `(domain, bus, dev, func)`
 /// and CUDA device `ordinal`.
@@ -165,6 +213,13 @@ impl GraphicsResourceTable {
             && kind != GRAPHICS_KIND_GL_IMAGE
         {
             return Err(CUDA_ERROR_INVALID_VALUE);
+        }
+        if kind == GRAPHICS_KIND_GL_IMAGE {
+            let target = (host_handle >> 32) as u32;
+            let image = (host_handle & 0xFFFF_FFFF) as u32;
+            if image == 0 || (target != 0 && !is_valid_gl_image_target(target)) {
+                return Err(CUDA_ERROR_INVALID_VALUE);
+            }
         }
         if (flags & !REGISTER_FLAGS_MASK) != 0 {
             return Err(CUDA_ERROR_INVALID_VALUE);
@@ -344,7 +399,14 @@ impl GraphicsResourceTable {
         if entry.backing_array == 0 {
             return Err(CUDA_ERROR_NOT_MAPPED_AS_ARRAY);
         }
-        if array_idx != 0 || mip_idx != 0 {
+        let max_array_idx = if entry.kind == GRAPHICS_KIND_GL_IMAGE
+            && ((entry.host_handle >> 32) as u32) == GL_TEXTURE_CUBE_MAP
+        {
+            6
+        } else {
+            1
+        };
+        if array_idx >= max_array_idx || mip_idx != 0 {
             return Err(CUDA_ERROR_INVALID_VALUE);
         }
         Ok(entry.backing_array)
@@ -561,5 +623,109 @@ mod tests {
             tbl.register(0, GRAPHICS_KIND_D3D11, 1, 0, 0, 0, 0x03),
             Err(CUDA_ERROR_INVALID_VALUE)
         );
+    }
+
+    #[test]
+    fn gl_image_targets_and_all_register_flag_combinations_0_to_0xf() {
+        let mut tbl = GraphicsResourceTable::new();
+
+        let valid_targets = [
+            GL_TEXTURE_2D,
+            GL_TEXTURE_RECTANGLE,
+            GL_RENDERBUFFER,
+            GL_TEXTURE_3D,
+            GL_TEXTURE_2D_ARRAY,
+            GL_TEXTURE_CUBE_MAP,
+            GL_TEXTURE_CUBE_MAP_POSITIVE_X,
+            GL_TEXTURE_CUBE_MAP_NEGATIVE_Z,
+            GL_TEXTURE_CUBE_MAP_ARRAY,
+            GL_TEXTURE_2D_MULTISAMPLE,
+            GL_TEXTURE_2D_MULTISAMPLE_ARRAY,
+        ];
+
+        for &target in &valid_targets {
+            assert!(is_valid_gl_image_target(target));
+            for flags in 0u32..=0x0Fu32 {
+                let host_h = pack_gl_image_handle(target, 77);
+                let backing_arr = 0xA000_0000u64 + ((target as u64) << 8) + (flags as u64);
+                let res = tbl.register(
+                    0,
+                    GRAPHICS_KIND_GL_IMAGE,
+                    host_h,
+                    0,
+                    0,
+                    backing_arr,
+                    flags,
+                );
+                if (flags & 0x03) == 0x03 {
+                    // READ_ONLY | WRITE_DISCARD together are mutually exclusive in CUDA.
+                    assert_eq!(res, Err(CUDA_ERROR_INVALID_VALUE));
+                } else {
+                    let h = res.expect("valid GL target + flag mask must register");
+                    assert_eq!(tbl.map_resources(&[h], 1), CUDA_SUCCESS);
+                    assert_eq!(tbl.get_subresource_mapped_array(h, 0, 0), Ok(backing_arr));
+                    if target == GL_TEXTURE_CUBE_MAP {
+                        assert_eq!(tbl.get_subresource_mapped_array(h, 5, 0), Ok(backing_arr));
+                        assert_eq!(
+                            tbl.get_subresource_mapped_array(h, 6, 0),
+                            Err(CUDA_ERROR_INVALID_VALUE)
+                        );
+                    }
+                    assert_eq!(tbl.unmap_resources(&[h], 1), CUDA_SUCCESS);
+                    assert_eq!(tbl.unregister(h), CUDA_SUCCESS);
+                }
+            }
+        }
+
+        // Also test all 0..=0xF flag combinations on GL buffers.
+        for flags in 0u32..=0x0Fu32 {
+            let res = tbl.register(
+                0,
+                GRAPHICS_KIND_GL_BUFFER,
+                55,
+                0xB000_0000,
+                32 << 20,
+                0,
+                flags,
+            );
+            if (flags & 0x03) == 0x03 {
+                assert_eq!(res, Err(CUDA_ERROR_INVALID_VALUE));
+            } else {
+                let h = res.unwrap();
+                assert_eq!(tbl.map_resources(&[h], 1), CUDA_SUCCESS);
+                assert_eq!(tbl.get_mapped_pointer(h), Ok((0xB000_0000, 32 << 20)));
+                assert_eq!(tbl.unmap_resources(&[h], 1), CUDA_SUCCESS);
+                assert_eq!(tbl.unregister(h), CUDA_SUCCESS);
+            }
+        }
+
+        // Invalid GL image targets (e.g. GL_ARRAY_BUFFER = 0x8892 or bogus enum) and image == 0 must reject.
+        assert!(!is_valid_gl_image_target(0));
+        assert!(!is_valid_gl_image_target(0x8892));
+        assert_eq!(
+            tbl.register(
+                0,
+                GRAPHICS_KIND_GL_IMAGE,
+                pack_gl_image_handle(0x8892, 1),
+                0,
+                0,
+                0xA000,
+                CU_GRAPHICS_REGISTER_FLAGS_SURFACE_LDST,
+            ),
+            Err(CUDA_ERROR_INVALID_VALUE)
+        );
+        assert_eq!(
+            tbl.register(
+                0,
+                GRAPHICS_KIND_GL_IMAGE,
+                pack_gl_image_handle(GL_TEXTURE_RECTANGLE, 0),
+                0,
+                0,
+                0xA000,
+                CU_GRAPHICS_REGISTER_FLAGS_SURFACE_LDST,
+            ),
+            Err(CUDA_ERROR_INVALID_VALUE)
+        );
+        assert_eq!(tbl.active_count(), 0);
     }
 }

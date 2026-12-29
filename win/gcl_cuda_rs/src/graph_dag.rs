@@ -637,6 +637,684 @@ pub fn emit_k9_dag_chain(
     }
 }
 
+// =============================================================================
+// Wave 43: Pure DAG Cycle/Topo/Linear-Chain Planner, Dependency Validation &
+// Node Parameter Validation (`gcl_cuda_rs_graph_*` FFI exports)
+// =============================================================================
+
+pub const GRAPH_CUDA_SUCCESS: i32 = 0;
+pub const GRAPH_CUDA_ERROR_INVALID_VALUE: i32 = 1;
+pub const GRAPH_CUDA_ERROR_OUT_OF_MEMORY: i32 = 2;
+pub const GRAPH_CUDA_ERROR_NOT_SUPPORTED: i32 = 801;
+
+pub const GRAPH_MAX_NODES: usize = 4096;
+pub const GRAPH_EDGE_LIMIT: usize = 4 * GRAPH_MAX_NODES;
+
+pub const DAG_ANALYZE_OK: u32 = 0;
+pub const DAG_ANALYZE_ERR_CYCLE: u32 = 1;
+pub const DAG_ANALYZE_ERR_INVALID_EDGE: u32 = 2;
+pub const DAG_ANALYZE_ERR_CAPACITY: u32 = 3;
+
+/// Summary produced by pure Kahn topological sort + cycle & linear-chain analysis.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DagTopologyReport {
+    pub status: u32,
+    pub is_linear: u32,
+    pub root_count: u32,
+    pub max_depth: u32,
+    pub sorted_count: u32,
+    pub edge_count: u32,
+}
+
+/// Validated & normalized `gcl_graph_aux` fields for a CUDA Graph memset node.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GclRsGraphMemsetPlan {
+    pub dst: u64,
+    pub len: usize,
+    pub sp: u32,
+    pub dp: u32,
+    pub w: u32,
+    pub h: u32,
+    pub val32: u32,
+    pub kind: u8,
+    pub uc: u8,
+    pub _pad: [u8; 2],
+}
+
+/// Unpacked `CUDA_MEMSET_NODE_PARAMS` mirror for `cuGraphMemsetNodeGetParams`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GclRsGraphMemsetParamsOut {
+    pub dst: u64,
+    pub pitch: usize,
+    pub value: u32,
+    pub element_size: u32,
+    pub width: usize,
+    pub height: usize,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<DagTopologyReport>() == 24);
+    assert!(core::mem::size_of::<GclRsGraphMemsetPlan>() == 40);
+    assert!(core::mem::size_of::<GclRsGraphMemsetParamsOut>() == 40);
+};
+
+/// Pure `#![no_std]` Kahn topological sort, cycle detection, depth computation,
+/// and linear-chain detection (`is_linear`).
+///
+/// Edges are packed as `(dst << 16) | src`. Duplicate edges are ignored for
+/// degree/linear-chain accounting only if sorted; invalid edges (`src >= n`,
+/// `dst >= n`, or `src == dst`) immediately return `DAG_ANALYZE_ERR_INVALID_EDGE`.
+pub fn analyze_dag_topology(
+    node_count: u32,
+    edges: &[u32],
+    mut out_order: Option<&mut [u32]>,
+) -> DagTopologyReport {
+    let n = node_count as usize;
+    if n > GRAPH_MAX_NODES || edges.len() > GRAPH_EDGE_LIMIT {
+        return DagTopologyReport {
+            status: DAG_ANALYZE_ERR_CAPACITY,
+            edge_count: edges.len() as u32,
+            ..DagTopologyReport::default()
+        };
+    }
+    if let Some(ref ord) = out_order {
+        if ord.len() < n {
+            return DagTopologyReport {
+                status: DAG_ANALYZE_ERR_CAPACITY,
+                edge_count: edges.len() as u32,
+                ..DagTopologyReport::default()
+            };
+        }
+    }
+    if n == 0 {
+        return DagTopologyReport {
+            status: if edges.is_empty() {
+                DAG_ANALYZE_OK
+            } else {
+                DAG_ANALYZE_ERR_INVALID_EDGE
+            },
+            is_linear: 1,
+            root_count: 0,
+            max_depth: 0,
+            sorted_count: 0,
+            edge_count: edges.len() as u32,
+        };
+    }
+
+    let mut in_deg = [0u16; GRAPH_MAX_NODES];
+    let mut out_deg = [0u16; GRAPH_MAX_NODES];
+    for &e in edges {
+        let src = (e & 0xFFFF) as usize;
+        let dst = (e >> 16) as usize;
+        if src >= n || dst >= n || src == dst {
+            return DagTopologyReport {
+                status: DAG_ANALYZE_ERR_INVALID_EDGE,
+                edge_count: edges.len() as u32,
+                ..DagTopologyReport::default()
+            };
+        }
+        in_deg[dst] = in_deg[dst].saturating_add(1);
+        out_deg[src] = out_deg[src].saturating_add(1);
+    }
+
+    let mut root_count = 0u32;
+    let mut all_deg_le_1 = true;
+    let mut queue = [0u16; GRAPH_MAX_NODES];
+    let mut q_head = 0usize;
+    let mut q_tail = 0usize;
+    let mut depth = [0u16; GRAPH_MAX_NODES];
+
+    for i in 0..n {
+        if in_deg[i] > 1 || out_deg[i] > 1 {
+            all_deg_le_1 = false;
+        }
+        if in_deg[i] == 0 {
+            root_count += 1;
+            queue[q_tail] = i as u16;
+            q_tail += 1;
+        }
+    }
+
+    let mut sorted = 0usize;
+    let mut max_depth = 0u32;
+    while q_head < q_tail {
+        let u = queue[q_head] as usize;
+        q_head += 1;
+        if let Some(ref mut ord) = out_order {
+            ord[sorted] = u as u32;
+        }
+        sorted += 1;
+        let du = depth[u] as u32;
+        if du > max_depth {
+            max_depth = du;
+        }
+        for &e in edges {
+            let src = (e & 0xFFFF) as usize;
+            if src != u {
+                continue;
+            }
+            let dst = (e >> 16) as usize;
+            let cand_depth = depth[u].saturating_add(1);
+            if cand_depth > depth[dst] {
+                depth[dst] = cand_depth;
+            }
+            in_deg[dst] = in_deg[dst].saturating_sub(1);
+            if in_deg[dst] == 0 {
+                queue[q_tail] = dst as u16;
+                q_tail += 1;
+            }
+        }
+    }
+
+    if sorted != n {
+        return DagTopologyReport {
+            status: DAG_ANALYZE_ERR_CYCLE,
+            is_linear: 0,
+            root_count,
+            max_depth,
+            sorted_count: sorted as u32,
+            edge_count: edges.len() as u32,
+        };
+    }
+
+    let is_linear = n <= 1 || (root_count == 1 && all_deg_le_1 && edges.len() == n - 1);
+    DagTopologyReport {
+        status: DAG_ANALYZE_OK,
+        is_linear: u32::from(is_linear),
+        root_count,
+        max_depth,
+        sorted_count: sorted as u32,
+        edge_count: edges.len() as u32,
+    }
+}
+
+/// Validates `CUgraphEdgeData` (8 bytes per edge): only all-zero full dependencies are supported.
+#[inline]
+pub fn validate_edge_data(edge_data: Option<&[u8]>, edge_count: usize) -> i32 {
+    if edge_count > GRAPH_EDGE_LIMIT {
+        return GRAPH_CUDA_ERROR_INVALID_VALUE;
+    }
+    if let Some(bytes) = edge_data {
+        let Some(need) = edge_count.checked_mul(8) else {
+            return GRAPH_CUDA_ERROR_INVALID_VALUE;
+        };
+        if bytes.len() < need {
+            return GRAPH_CUDA_ERROR_INVALID_VALUE;
+        }
+        for &b in &bytes[..need] {
+            if b != 0 {
+                return GRAPH_CUDA_ERROR_NOT_SUPPORTED;
+            }
+        }
+    }
+    GRAPH_CUDA_SUCCESS
+}
+
+/// Validates parent dependency handles for adding a new node to a graph (`gcl_check_parents`).
+pub fn check_parent_handles(
+    graph: usize,
+    refs: &[GclRsGraphNodeRef],
+    node_count: u32,
+    edge_count: u32,
+    deps: &[usize],
+) -> i32 {
+    let n = deps.len();
+    if graph == 0 || n > node_count as usize {
+        return GRAPH_CUDA_ERROR_INVALID_VALUE;
+    }
+    if node_count as usize >= GRAPH_MAX_NODES {
+        return GRAPH_CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    if n == 0 {
+        return GRAPH_CUDA_SUCCESS;
+    }
+    let reserve = 2usize * (GRAPH_MAX_NODES - node_count as usize - 1);
+    if (edge_count as usize)
+        .checked_add(n)
+        .and_then(|v| v.checked_add(reserve))
+        .is_none_or(|tot| tot > GRAPH_EDGE_LIMIT)
+    {
+        return GRAPH_CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    let mut seen = [0u8; GRAPH_MAX_NODES / 8];
+    for &h in deps {
+        let Some(src) = validate_node_ref(graph, refs, node_count, h) else {
+            return GRAPH_CUDA_ERROR_INVALID_VALUE;
+        };
+        let s = src as usize;
+        let bit = 1u8 << (s & 7);
+        if (seen[s >> 3] & bit) != 0 {
+            return GRAPH_CUDA_ERROR_INVALID_VALUE;
+        }
+        seen[s >> 3] |= bit;
+    }
+    GRAPH_CUDA_SUCCESS
+}
+
+/// Atomically validates `(from[i], to[i])` handles, rejects self-loops (`a == b`)
+/// and backward edges (`a > b`), checks capacity/edge-data, and applies sorted add/remove.
+#[allow(clippy::too_many_arguments)]
+pub fn edit_dep_handles(
+    graph: usize,
+    refs: &[GclRsGraphNodeRef],
+    node_count: u32,
+    edges: &mut [u32],
+    edge_count: &mut u32,
+    from: &[usize],
+    to: &[usize],
+    edge_data: Option<&[u8]>,
+    remove_edges: bool,
+) -> i32 {
+    if graph == 0 || from.len() != to.len() {
+        return GRAPH_CUDA_ERROR_INVALID_VALUE;
+    }
+    let n = from.len();
+    if n == 0 {
+        return GRAPH_CUDA_SUCCESS;
+    }
+    let rc = validate_edge_data(edge_data, n);
+    if rc != GRAPH_CUDA_SUCCESS {
+        return rc;
+    }
+    if remove_edges {
+        if n > *edge_count as usize {
+            return GRAPH_CUDA_ERROR_INVALID_VALUE;
+        }
+    } else {
+        let reserve = 2usize * GRAPH_MAX_NODES.saturating_sub(node_count as usize);
+        if (*edge_count as usize)
+            .checked_add(n)
+            .and_then(|v| v.checked_add(reserve))
+            .is_none_or(|tot| tot > GRAPH_EDGE_LIMIT)
+        {
+            return GRAPH_CUDA_ERROR_OUT_OF_MEMORY;
+        }
+    }
+    let mut delta_buf = [0u32; GRAPH_EDGE_LIMIT];
+    for i in 0..n {
+        let Some(a) = validate_node_ref(graph, refs, node_count, from[i]) else {
+            return GRAPH_CUDA_ERROR_INVALID_VALUE;
+        };
+        let Some(b) = validate_node_ref(graph, refs, node_count, to[i]) else {
+            return GRAPH_CUDA_ERROR_INVALID_VALUE;
+        };
+        if a == b {
+            return GRAPH_CUDA_ERROR_INVALID_VALUE;
+        }
+        if a > b {
+            return GRAPH_CUDA_ERROR_NOT_SUPPORTED;
+        }
+        delta_buf[i] = (b << 16) | a;
+    }
+    if edit_sorted_edges(edges, edge_count, &mut delta_buf[..n], remove_edges) {
+        GRAPH_CUDA_SUCCESS
+    } else {
+        GRAPH_CUDA_ERROR_INVALID_VALUE
+    }
+}
+
+/// Collects root node indices (nodes with in-degree 0) from sorted/unsorted packed edges.
+/// Returns total number of root nodes; writes up to `out_indices.len()` entries.
+pub fn collect_root_nodes(
+    node_count: u32,
+    edges: &[u32],
+    mut out_indices: Option<&mut [u32]>,
+) -> usize {
+    let n = (node_count as usize).min(GRAPH_MAX_NODES);
+    let mut has_parent = [0u8; GRAPH_MAX_NODES / 8];
+    for &e in edges {
+        let dst = (e >> 16) as usize;
+        if dst < n {
+            has_parent[dst >> 3] |= 1u8 << (dst & 7);
+        }
+    }
+    let mut count = 0usize;
+    for i in 0..n {
+        if (has_parent[i >> 3] & (1u8 << (i & 7))) == 0 {
+            if let Some(ref mut out) = out_indices {
+                if count < out.len() {
+                    out[count] = i as u32;
+                }
+            }
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Collects incoming (`outgoing == false`) or outgoing (`outgoing == true`) neighbor
+/// node indices for `node_idx`. Returns total neighbor count; writes up to `out_indices.len()`.
+pub fn collect_node_neighbors(
+    node_idx: u32,
+    edges: &[u32],
+    outgoing: bool,
+    mut out_indices: Option<&mut [u32]>,
+) -> usize {
+    let mut count = 0usize;
+    for &e in edges {
+        let src = e & 0xFFFF;
+        let dst = e >> 16;
+        let matches = if outgoing { src == node_idx } else { dst == node_idx };
+        if !matches {
+            continue;
+        }
+        if let Some(ref mut out) = out_indices {
+            if count < out.len() {
+                out[count] = if outgoing { dst } else { src };
+            }
+        }
+        count += 1;
+    }
+    count
+}
+
+/// Maps internal `(kind, orig_kind)` to `CUgraphNodeType` (`cuGraphNodeGetType`).
+#[inline]
+pub const fn node_type_from_kind(kind: u8, orig_kind: u8) -> i32 {
+    let k = if orig_kind != 0 { orig_kind } else { kind };
+    match k {
+        0 => 0,                         // CU_GRAPH_NODE_TYPE_KERNEL
+        1 | 2 | 3 | 14 | 15 | 17 => 1,  // CU_GRAPH_NODE_TYPE_MEMCPY
+        4 | 7 | 8 => 2,                 // CU_GRAPH_NODE_TYPE_MEMSET
+        5 => 3,                         // CU_GRAPH_NODE_TYPE_HOST
+        11 => 4,                        // CU_GRAPH_NODE_TYPE_GRAPH
+        6 => 5,                         // CU_GRAPH_NODE_TYPE_EMPTY
+        10 => 6,                        // CU_GRAPH_NODE_TYPE_WAIT_EVENT
+        9 => 7,                         // CU_GRAPH_NODE_TYPE_EVENT_RECORD
+        12 => 10,                       // CU_GRAPH_NODE_TYPE_MEM_ALLOC
+        13 => 11,                       // CU_GRAPH_NODE_TYPE_MEM_FREE
+        16 => 12,                       // CU_GRAPH_NODE_TYPE_BATCH_MEM_OP
+        _ => 0,
+    }
+}
+
+/// Returns whether a node with `(kind, orig_kind)` supports `cuGraphNodeSetEnabled`.
+#[inline]
+pub const fn is_switchable_kind(kind: u8, orig_kind: u8) -> bool {
+    let k = if orig_kind != 0 { orig_kind } else { kind };
+    k <= 4 || k == 7 || k == 8 || k == 14 || k == 15 || k == 17
+}
+
+/// Validates and packs `CUDA_MEMSET_NODE_PARAMS` into `GclRsGraphMemsetPlan`.
+#[inline]
+pub const fn plan_memset_node(
+    dst: u64,
+    pitch: usize,
+    value: u32,
+    element_size: u32,
+    width: usize,
+    height: usize,
+) -> Option<GclRsGraphMemsetPlan> {
+    let h = if height != 0 { height } else { 1 };
+    let Some(len) = width.checked_mul(h) else {
+        return None;
+    };
+    let kind = if element_size == 4 {
+        8u8
+    } else if element_size == 2 {
+        7u8
+    } else {
+        4u8
+    };
+    Some(GclRsGraphMemsetPlan {
+        dst,
+        len,
+        sp: pitch as u32,
+        dp: pitch as u32,
+        w: width as u32,
+        h: h as u32,
+        val32: value,
+        kind,
+        uc: value as u8,
+        _pad: [0; 2],
+    })
+}
+
+/// Unpacks internal memset aux fields back to `CUDA_MEMSET_NODE_PARAMS`.
+#[inline]
+pub const fn unpack_memset_node(
+    kind: u8,
+    uc: u8,
+    val32: u32,
+    dst: u64,
+    sp: u32,
+    w: u32,
+    h: u32,
+    len: usize,
+) -> GclRsGraphMemsetParamsOut {
+    GclRsGraphMemsetParamsOut {
+        dst,
+        pitch: sp as usize,
+        value: if kind == 4 { uc as u32 } else { val32 },
+        element_size: if kind == 8 {
+            4
+        } else if kind == 7 {
+            2
+        } else {
+            1
+        },
+        width: if w != 0 { w as usize } else { len },
+        height: if h != 0 { h as usize } else { 1 },
+    }
+}
+
+// =============================================================================
+// C FFI exports (`gcl_cuda_rs_graph_*`)
+// =============================================================================
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_graph_analyze_dag(
+    node_count: u32,
+    edges: *const u32,
+    edge_count: usize,
+    out_order: *mut u32,
+    order_cap: usize,
+    out_report: *mut DagTopologyReport,
+) -> i32 {
+    if out_report.is_null() || (edge_count > 0 && edges.is_null()) {
+        return 0;
+    }
+    let eslice = if edge_count == 0 {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(edges, edge_count) }
+    };
+    let oslice = if out_order.is_null() || order_cap == 0 {
+        None
+    } else {
+        Some(unsafe { core::slice::from_raw_parts_mut(out_order, order_cap) })
+    };
+    let rep = analyze_dag_topology(node_count, eslice, oslice);
+    unsafe { *out_report = rep };
+    i32::from(rep.status == DAG_ANALYZE_OK)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_graph_validate_edge_data(
+    edge_data: *const u8,
+    edge_count: usize,
+) -> i32 {
+    if edge_data.is_null() {
+        return validate_edge_data(None, edge_count);
+    }
+    if edge_count > GRAPH_EDGE_LIMIT {
+        return GRAPH_CUDA_ERROR_INVALID_VALUE;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(edge_data, edge_count * 8) };
+    validate_edge_data(Some(slice), edge_count)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_graph_check_parents(
+    graph: *const core::ffi::c_void,
+    refs_base: *const GclRsGraphNodeRef,
+    node_count: u32,
+    edge_count: u32,
+    deps: *const *const core::ffi::c_void,
+    ndeps: usize,
+) -> i32 {
+    if graph.is_null() || refs_base.is_null() || (ndeps > 0 && deps.is_null()) {
+        return GRAPH_CUDA_ERROR_INVALID_VALUE;
+    }
+    let refs = unsafe { core::slice::from_raw_parts(refs_base, node_count as usize) };
+    let dep_slice = if ndeps == 0 {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(deps as *const usize, ndeps) }
+    };
+    check_parent_handles(graph as usize, refs, node_count, edge_count, dep_slice)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_graph_edit_dep_handles(
+    graph: *const core::ffi::c_void,
+    refs_base: *const GclRsGraphNodeRef,
+    node_count: u32,
+    edges: *mut u32,
+    edges_cap: usize,
+    io_edge_count: *mut u32,
+    from: *const *const core::ffi::c_void,
+    to: *const *const core::ffi::c_void,
+    edge_data: *const u8,
+    count: usize,
+    remove_edges: i32,
+) -> i32 {
+    if graph.is_null()
+        || refs_base.is_null()
+        || edges.is_null()
+        || io_edge_count.is_null()
+        || (count > 0 && (from.is_null() || to.is_null()))
+    {
+        return GRAPH_CUDA_ERROR_INVALID_VALUE;
+    }
+    if count == 0 {
+        return GRAPH_CUDA_SUCCESS;
+    }
+    if count > GRAPH_EDGE_LIMIT {
+        return GRAPH_CUDA_ERROR_INVALID_VALUE;
+    }
+    let refs = unsafe { core::slice::from_raw_parts(refs_base, node_count as usize) };
+    let eslice = unsafe { core::slice::from_raw_parts_mut(edges, edges_cap) };
+    let fslice = unsafe { core::slice::from_raw_parts(from as *const usize, count) };
+    let tslice = unsafe { core::slice::from_raw_parts(to as *const usize, count) };
+    let dslice = if edge_data.is_null() {
+        None
+    } else {
+        Some(unsafe { core::slice::from_raw_parts(edge_data, count * 8) })
+    };
+    let ecnt = unsafe { &mut *io_edge_count };
+    edit_dep_handles(
+        graph as usize,
+        refs,
+        node_count,
+        eslice,
+        ecnt,
+        fslice,
+        tslice,
+        dslice,
+        remove_edges != 0,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_graph_root_nodes(
+    node_count: u32,
+    edges: *const u32,
+    edge_count: usize,
+    out_indices: *mut u32,
+    cap: usize,
+) -> usize {
+    let eslice = if edge_count == 0 || edges.is_null() {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(edges, edge_count) }
+    };
+    let oslice = if out_indices.is_null() || cap == 0 {
+        None
+    } else {
+        Some(unsafe { core::slice::from_raw_parts_mut(out_indices, cap) })
+    };
+    collect_root_nodes(node_count, eslice, oslice)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_graph_node_neighbors(
+    node_idx: u32,
+    edges: *const u32,
+    edge_count: usize,
+    outgoing: i32,
+    out_indices: *mut u32,
+    cap: usize,
+) -> usize {
+    let eslice = if edge_count == 0 || edges.is_null() {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(edges, edge_count) }
+    };
+    let oslice = if out_indices.is_null() || cap == 0 {
+        None
+    } else {
+        Some(unsafe { core::slice::from_raw_parts_mut(out_indices, cap) })
+    };
+    collect_node_neighbors(node_idx, eslice, outgoing != 0, oslice)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_graph_node_type(kind: u8, orig_kind: u8) -> i32 {
+    node_type_from_kind(kind, orig_kind)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_graph_is_switchable_kind(kind: u8, orig_kind: u8) -> i32 {
+    i32::from(is_switchable_kind(kind, orig_kind))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_graph_plan_memset_node(
+    dst: u64,
+    pitch: usize,
+    value: u32,
+    element_size: u32,
+    width: usize,
+    height: usize,
+    out_plan: *mut GclRsGraphMemsetPlan,
+) -> i32 {
+    if out_plan.is_null() {
+        return GRAPH_CUDA_ERROR_INVALID_VALUE;
+    }
+    match plan_memset_node(dst, pitch, value, element_size, width, height) {
+        Some(p) => {
+            unsafe { *out_plan = p };
+            GRAPH_CUDA_SUCCESS
+        }
+        None => GRAPH_CUDA_ERROR_INVALID_VALUE,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_graph_unpack_memset_node(
+    kind: u8,
+    uc: u8,
+    val32: u32,
+    dst: u64,
+    sp: u32,
+    w: u32,
+    h: u32,
+    len: usize,
+    out_params: *mut GclRsGraphMemsetParamsOut,
+) -> i32 {
+    if out_params.is_null() {
+        return GRAPH_CUDA_ERROR_INVALID_VALUE;
+    }
+    unsafe {
+        *out_params = unpack_memset_node(kind, uc, val32, dst, sp, w, h, len);
+    }
+    GRAPH_CUDA_SUCCESS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1022,5 +1700,222 @@ mod tests {
             &mut out_rslots,
         );
         assert_eq!(res.emitted, 0);
+    }
+
+    #[test]
+    fn analyze_dag_linear_chain_diamond_and_cycle() {
+        // 1) Empty graph
+        let r0 = analyze_dag_topology(0, &[], None);
+        assert_eq!(r0.status, DAG_ANALYZE_OK);
+        assert_eq!(r0.is_linear, 1);
+
+        // 2) Linear chain: 0 -> 1 -> 2 -> 3
+        let lin_edges = [(1u32 << 16) | 0, (2u32 << 16) | 1, (3u32 << 16) | 2];
+        let mut ord = [0u32; 4];
+        let r_lin = analyze_dag_topology(4, &lin_edges, Some(&mut ord));
+        assert_eq!(r_lin.status, DAG_ANALYZE_OK);
+        assert_eq!(r_lin.is_linear, 1);
+        assert_eq!(r_lin.root_count, 1);
+        assert_eq!(r_lin.max_depth, 3);
+        assert_eq!(r_lin.sorted_count, 4);
+        assert_eq!(ord, [0, 1, 2, 3]);
+
+        // 3) Diamond DAG: 0 -> 1, 0 -> 2, 1 -> 3, 2 -> 3 (acyclic, NOT linear)
+        let dia_edges = [
+            (1u32 << 16) | 0,
+            (2u32 << 16) | 0,
+            (3u32 << 16) | 1,
+            (3u32 << 16) | 2,
+        ];
+        let r_dia = analyze_dag_topology(4, &dia_edges, Some(&mut ord));
+        assert_eq!(r_dia.status, DAG_ANALYZE_OK);
+        assert_eq!(r_dia.is_linear, 0);
+        assert_eq!(r_dia.root_count, 1);
+        assert_eq!(r_dia.max_depth, 2);
+        assert_eq!(ord[0], 0);
+        assert_eq!(ord[3], 3);
+
+        // 4) Cycle: 0 -> 1 -> 2 -> 0
+        let cyc_edges = [(1u32 << 16) | 0, (2u32 << 16) | 1, (0u32 << 16) | 2];
+        let r_cyc = analyze_dag_topology(3, &cyc_edges, None);
+        assert_eq!(r_cyc.status, DAG_ANALYZE_ERR_CYCLE);
+        assert_eq!(r_cyc.is_linear, 0);
+        assert_eq!(r_cyc.sorted_count, 0);
+
+        // 5) Self-loop & out-of-range edge rejected
+        let self_loop = [(1u32 << 16) | 1];
+        assert_eq!(
+            analyze_dag_topology(3, &self_loop, None).status,
+            DAG_ANALYZE_ERR_INVALID_EDGE
+        );
+        let oob = [(5u32 << 16) | 0];
+        assert_eq!(
+            analyze_dag_topology(3, &oob, None).status,
+            DAG_ANALYZE_ERR_INVALID_EDGE
+        );
+    }
+
+    #[test]
+    fn check_parents_and_edit_dep_handles_validation() {
+        let graph_addr: usize = 0x2000_0000;
+        let mut refs = [GclRsGraphNodeRef::default(); 4];
+        for i in 0..4u32 {
+            refs[i as usize] = GclRsGraphNodeRef {
+                magic: GCL_GNODE_MAGIC,
+                idx: i,
+                graph: graph_addr,
+            };
+        }
+        let h: [usize; 4] = [
+            (&refs[0] as *const GclRsGraphNodeRef) as usize,
+            (&refs[1] as *const GclRsGraphNodeRef) as usize,
+            (&refs[2] as *const GclRsGraphNodeRef) as usize,
+            (&refs[3] as *const GclRsGraphNodeRef) as usize,
+        ];
+
+        // Valid distinct parents
+        assert_eq!(
+            check_parent_handles(graph_addr, &refs, 4, 0, &[h[0], h[2]]),
+            GRAPH_CUDA_SUCCESS
+        );
+        // Duplicate parent rejected
+        assert_eq!(
+            check_parent_handles(graph_addr, &refs, 4, 0, &[h[1], h[1]]),
+            GRAPH_CUDA_ERROR_INVALID_VALUE
+        );
+        // Invalid handle rejected
+        assert_eq!(
+            check_parent_handles(graph_addr, &refs, 4, 0, &[0x1234]),
+            GRAPH_CUDA_ERROR_INVALID_VALUE
+        );
+
+        // Edge data validation
+        let zero_ed = [0u8; 16];
+        let mut bad_ed = [0u8; 16];
+        bad_ed[9] = 1;
+        assert_eq!(validate_edge_data(Some(&zero_ed), 2), GRAPH_CUDA_SUCCESS);
+        assert_eq!(validate_edge_data(Some(&bad_ed), 2), GRAPH_CUDA_ERROR_NOT_SUPPORTED);
+
+        // Edit dep handles: add (0->1, 0->2, 1->3), reject back-edge (2->1) and self-loop (1->1)
+        let mut edges = [0u32; 16];
+        let mut ecnt = 0u32;
+        assert_eq!(
+            edit_dep_handles(
+                graph_addr,
+                &refs,
+                4,
+                &mut edges,
+                &mut ecnt,
+                &[h[0], h[0], h[1]],
+                &[h[1], h[2], h[3]],
+                Some(&[0u8; 24]),
+                false,
+            ),
+            GRAPH_CUDA_SUCCESS
+        );
+        assert_eq!(ecnt, 3);
+        assert_eq!(
+            edit_dep_handles(
+                graph_addr,
+                &refs,
+                4,
+                &mut edges,
+                &mut ecnt,
+                &[h[2]],
+                &[h[1]],
+                None,
+                false,
+            ),
+            GRAPH_CUDA_ERROR_NOT_SUPPORTED
+        );
+        assert_eq!(
+            edit_dep_handles(
+                graph_addr,
+                &refs,
+                4,
+                &mut edges,
+                &mut ecnt,
+                &[h[1]],
+                &[h[1]],
+                None,
+                false,
+            ),
+            GRAPH_CUDA_ERROR_INVALID_VALUE
+        );
+        // Remove (0->2)
+        assert_eq!(
+            edit_dep_handles(
+                graph_addr,
+                &refs,
+                4,
+                &mut edges,
+                &mut ecnt,
+                &[h[0]],
+                &[h[2]],
+                None,
+                true,
+            ),
+            GRAPH_CUDA_SUCCESS
+        );
+        assert_eq!(ecnt, 2);
+    }
+
+    #[test]
+    fn root_nodes_neighbors_node_types_and_memset_params() {
+        // Edges: 0->1, 0->2, 1->3 (node 0 and node 4 are roots)
+        let edges = [(1u32 << 16) | 0, (2u32 << 16) | 0, (3u32 << 16) | 1];
+        let mut roots = [0u32; 4];
+        assert_eq!(collect_root_nodes(5, &edges, Some(&mut roots)), 2);
+        assert_eq!(&roots[..2], &[0, 4]);
+
+        let mut nbrs = [0u32; 4];
+        assert_eq!(collect_node_neighbors(0, &edges, true, Some(&mut nbrs)), 2);
+        assert_eq!(&nbrs[..2], &[1, 2]);
+        assert_eq!(collect_node_neighbors(3, &edges, false, Some(&mut nbrs)), 1);
+        assert_eq!(nbrs[0], 1);
+
+        // Node types & switchable classification
+        assert_eq!(node_type_from_kind(0, 0), 0);
+        assert_eq!(node_type_from_kind(0, 14), 1); // orig_kind wins
+        assert_eq!(node_type_from_kind(8, 0), 2);
+        assert_eq!(node_type_from_kind(9, 0), 7);
+        assert_eq!(node_type_from_kind(10, 0), 6);
+        assert_eq!(node_type_from_kind(11, 0), 4);
+        assert!(is_switchable_kind(0, 0));
+        assert!(is_switchable_kind(6, 14));
+        assert!(!is_switchable_kind(9, 0));
+        assert!(!is_switchable_kind(11, 0));
+
+        // Memset node plan + unpack roundtrip
+        let p = plan_memset_node(0x80_0000_1000, 256, 0xAABB_CCDD, 4, 64, 8).unwrap();
+        assert_eq!(p.kind, 8);
+        assert_eq!(p.len, 512);
+        assert_eq!(p.val32, 0xAABB_CCDD);
+        let u = unpack_memset_node(p.kind, p.uc, p.val32, p.dst, p.sp, p.w, p.h, p.len);
+        assert_eq!(u.dst, 0x80_0000_1000);
+        assert_eq!(u.pitch, 256);
+        assert_eq!(u.element_size, 4);
+        assert_eq!(u.value, 0xAABB_CCDD);
+        assert_eq!(u.width, 64);
+        assert_eq!(u.height, 8);
+
+        // Overflow rejected
+        assert_eq!(plan_memset_node(0x1000, 0, 0, 1, usize::MAX, 2), None);
+
+        // FFI null guards
+        unsafe {
+            assert_eq!(
+                gcl_cuda_rs_graph_analyze_dag(1, core::ptr::null(), 0, core::ptr::null_mut(), 0, core::ptr::null_mut()),
+                0
+            );
+            assert_eq!(
+                gcl_cuda_rs_graph_plan_memset_node(0, 0, 0, 1, 1, 1, core::ptr::null_mut()),
+                GRAPH_CUDA_ERROR_INVALID_VALUE
+            );
+            assert_eq!(
+                gcl_cuda_rs_graph_unpack_memset_node(4, 0, 0, 0, 0, 0, 0, 0, core::ptr::null_mut()),
+                GRAPH_CUDA_ERROR_INVALID_VALUE
+            );
+        }
     }
 }

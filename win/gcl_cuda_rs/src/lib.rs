@@ -24,6 +24,7 @@ pub mod pushbuf;
 pub mod qmd_v3;
 pub mod tex_desc;
 pub mod tex_ops;
+pub mod tex_surf;
 pub mod module_mgr;
 pub mod ring_sched;
 pub mod spinlock;

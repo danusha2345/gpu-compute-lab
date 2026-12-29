@@ -90,6 +90,8 @@ mod hw_packets;
 #[cfg(any(test, gcl_hardware))]
 mod unlock_fsm;
 #[cfg(any(test, gcl_hardware))]
+mod unlock_610_rs;
+#[cfg(any(test, gcl_hardware))]
 mod falcon_610;
 #[cfg(any(test, gcl_hardware))]
 mod ioctl_policy;

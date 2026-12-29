@@ -581,17 +581,22 @@ fn idct_8x8(dq: &[i32; 64], res: &mut [i32; 64]) {
 // ============================================================================
 
 #[inline]
-fn quantize_coeff(val: i32, q_step: i32) -> i32 {
-    if val == 0 || q_step <= 0 {
+fn precompute_q_inv(q_step: i32) -> (u32, u32, u64) {
+    let qs = if q_step <= 0 { 1u32 } else { q_step as u32 };
+    let bias = (qs.saturating_mul(3)) >> 3;
+    let inv = ((1u64 << 32) + (qs as u64) - 1) / (qs as u64);
+    (qs, bias, inv)
+}
+
+#[inline]
+fn quantize_coeff_fast(val: i32, bias: u32, q_inv: u64) -> i32 {
+    if val == 0 {
         return 0;
     }
-    let sign = if val < 0 { -1i32 } else { 1i32 };
     let mag = val.unsigned_abs();
-    let qs = q_step as u32;
-    // Rounded deadzone quantization (bias = 3/8 * q_step)
-    let q = (mag.saturating_add((qs.saturating_mul(3)) >> 3)) / qs;
+    let q = (((mag.saturating_add(bias)) as u64) * q_inv) >> 32;
     let q_clamped = if q > 16383 { 16383i32 } else { q as i32 };
-    sign * q_clamped
+    if val < 0 { -q_clamped } else { q_clamped }
 }
 
 #[inline]
@@ -829,15 +834,24 @@ struct TileLayout {
     mi_rows: u32,
     sb_cols: u32,
     sb_rows: u32,
+    min_log2_tile_cols: u32,
+    min_log2_tile_rows: u32,
     tile_cols_log2: u32,
     tile_rows_log2: u32,
     max_log2_tile_cols: u32,
     max_log2_tile_rows: u32,
+    tile_w_sb: u32,
+    tile_h_sb: u32,
     tile_cols: u32,
     tile_rows: u32,
 }
 
-fn compute_tile_layout(width: u32, height: u32) -> TileLayout {
+fn compute_tile_layout_with_log2(
+    width: u32,
+    height: u32,
+    req_cols_log2: u32,
+    req_rows_log2: u32,
+) -> TileLayout {
     let mi_cols = 2 * ((width + 7) >> 3);
     let mi_rows = 2 * ((height + 7) >> 3);
     let sb_cols = (mi_cols + 15) >> 4;
@@ -849,10 +863,10 @@ fn compute_tile_layout(width: u32, height: u32) -> TileLayout {
     let max_log2_tile_cols = tile_log2(1, sb_cols.min(64));
     let max_log2_tile_rows = tile_log2(1, sb_rows.min(64));
     let min_log2_tiles = min_log2_tile_cols.max(tile_log2(max_tile_area_sb, sb_cols * sb_rows));
-    let min_log2_tile_rows = min_log2_tiles.saturating_sub(min_log2_tile_cols);
 
-    let tile_cols_log2 = min_log2_tile_cols;
-    let tile_rows_log2 = min_log2_tile_rows;
+    let tile_cols_log2 = req_cols_log2.clamp(min_log2_tile_cols, max_log2_tile_cols);
+    let min_log2_tile_rows = min_log2_tiles.saturating_sub(tile_cols_log2);
+    let tile_rows_log2 = req_rows_log2.clamp(min_log2_tile_rows, max_log2_tile_rows);
 
     // Uniform tile spacing: tile_width_sb = (sb_cols + (1 << log2) - 1) >> log2
     let tile_w_sb = ((sb_cols + (1 << tile_cols_log2) - 1) >> tile_cols_log2).max(1);
@@ -865,12 +879,50 @@ fn compute_tile_layout(width: u32, height: u32) -> TileLayout {
         mi_rows,
         sb_cols,
         sb_rows,
+        min_log2_tile_cols,
+        min_log2_tile_rows,
         tile_cols_log2,
         tile_rows_log2,
         max_log2_tile_cols,
         max_log2_tile_rows,
+        tile_w_sb,
+        tile_h_sb,
         tile_cols,
         tile_rows,
+    }
+}
+
+fn compute_tile_layout(width: u32, height: u32) -> TileLayout {
+    compute_tile_layout_with_log2(width, height, 0, 0)
+}
+
+/// Choose a balanced uniform AV1 tile grid (`tile_cols_log2`, `tile_rows_log2`) targeting up to
+/// `max_threads` parallel tiles while respecting AV1 Spec Section 5.9.15 constraints.
+pub fn plan_av1_tiles(width: u32, height: u32, max_threads: u32) -> (u32, u32, u32) {
+    if width == 0 || height == 0 || width > MAX_WIDTH as u32 || height > MAX_HEIGHT as u32 {
+        return (0, 0, 0);
+    }
+    let target = max_threads.clamp(1, 64);
+    let base = compute_tile_layout(width, height);
+    let mut tc_log2 = base.min_log2_tile_cols;
+    let mut tr_log2 = base.min_log2_tile_rows;
+
+    loop {
+        let cur = compute_tile_layout_with_log2(width, height, tc_log2, tr_log2);
+        let cur_tiles = cur.tile_cols * cur.tile_rows;
+        if cur_tiles >= target {
+            return (cur.tile_cols_log2, cur.tile_rows_log2, cur_tiles);
+        }
+        let can_col = tc_log2 < cur.max_log2_tile_cols && (1u32 << (tc_log2 + 1)) <= cur.sb_cols;
+        let can_row = tr_log2 < cur.max_log2_tile_rows && (1u32 << (tr_log2 + 1)) <= cur.sb_rows;
+        if !can_col && !can_row {
+            return (cur.tile_cols_log2, cur.tile_rows_log2, cur_tiles);
+        }
+        if can_col && (!can_row || cur.tile_w_sb >= cur.tile_h_sb) {
+            tc_log2 += 1;
+        } else {
+            tr_log2 += 1;
+        }
     }
 }
 
@@ -989,10 +1041,16 @@ fn write_uncompressed_header(
         bw.write_bit(0); // render_and_frame_size_different = 0
     }
 
-    // tile_info()
+    // tile_info() (AV1 Spec 5.9.15)
     bw.write_bit(1); // uniform_tile_spacing_flag = 1
+    for _ in layout.min_log2_tile_cols..layout.tile_cols_log2 {
+        bw.write_bit(1); // increment_tile_cols_log2 = 1
+    }
     if layout.tile_cols_log2 < layout.max_log2_tile_cols {
         bw.write_bit(0); // stop incrementing tile_cols_log2
+    }
+    for _ in layout.min_log2_tile_rows..layout.tile_rows_log2 {
+        bw.write_bit(1); // increment_tile_rows_log2 = 1
     }
     if layout.tile_rows_log2 < layout.max_log2_tile_rows {
         bw.write_bit(0); // stop incrementing tile_rows_log2
@@ -1119,6 +1177,56 @@ fn gather_left_partition_prob(pc: &[u16; 10]) -> u16 {
     (a + b + c) as u16
 }
 
+#[derive(Clone, Copy)]
+struct ReconPlane {
+    ptr: *mut u16,
+    len: usize,
+}
+
+impl ReconPlane {
+    #[inline]
+    fn none() -> Self {
+        Self {
+            ptr: core::ptr::null_mut(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn from_raw(ptr: *mut u16, len: usize) -> Self {
+        if ptr.is_null() || len == 0 {
+            Self::none()
+        } else {
+            Self { ptr, len }
+        }
+    }
+
+    #[inline]
+    fn from_opt_slice(s: Option<&mut [u16]>) -> Self {
+        match s {
+            Some(sl) if !sl.is_empty() => Self {
+                ptr: sl.as_mut_ptr(),
+                len: sl.len(),
+            },
+            _ => Self::none(),
+        }
+    }
+
+    #[inline]
+    fn is_some(&self) -> bool {
+        !self.ptr.is_null()
+    }
+
+    #[inline]
+    fn write(&self, idx: usize, val: u16) {
+        if !self.ptr.is_null() && idx < self.len {
+            unsafe {
+                *self.ptr.add(idx) = val;
+            }
+        }
+    }
+}
+
 struct TileState<'a> {
     y_plane: &'a [u8],
     uv_plane: &'a [u8],
@@ -1126,8 +1234,8 @@ struct TileState<'a> {
     uv_stride: usize,
     ref_y: Option<&'a [u16]>,
     ref_uv: Option<&'a [u16]>,
-    recon_y: Option<&'a mut [u16]>,
-    recon_uv: Option<&'a mut [u16]>,
+    recon_y: ReconPlane,
+    recon_uv: ReconPlane,
     width: usize,
     height: usize,
     w_pad: usize,
@@ -1137,6 +1245,12 @@ struct TileState<'a> {
     qcat: usize,
     dc_q: i32,
     ac_q: i32,
+    dc_q_bias: u32,
+    dc_q_inv: u64,
+    ac_q_bias: u32,
+    ac_q_inv: u64,
+    skip_thr_y: i32,
+    skip_thr_uv: i32,
     mi_cols: usize,
     mi_rows: usize,
     tile_mi_x0: usize,
@@ -1154,7 +1268,7 @@ struct TileState<'a> {
     left_dc_sign_y: [i8; 8],
     left_dc_sign_u: [i8; 8],
     left_dc_sign_v: [i8; 8],
-    // Intra reconstruction border buffers (for keyframes)
+    // Intra reconstruction border buffers (indexed relative to tile_px0 for L1 locality)
     above_recon_y: [u16; MAX_WIDTH],
     above_recon_u: [u16; MAX_WIDTH / 2],
     above_recon_v: [u16; MAX_WIDTH / 2],
@@ -1174,6 +1288,8 @@ impl<'a> TileState<'a> {
         let py = mi_y * 4;
         let cpx = (px >> 1).min(MAX_WIDTH / 2 - 4);
         let cpy = py >> 1;
+        let lpx = (bx8 * 8).min(MAX_WIDTH - 8);
+        let lcpx = (bx8 * 4).min(MAX_WIDTH / 2 - 4);
 
         // 1. Compute prediction & residual for Y (8x8), U (4x4), V (4x4)
         let mut pred_y = [0i32; 64];
@@ -1187,7 +1303,7 @@ impl<'a> TileState<'a> {
                 (true, true) => {
                     let mut sum = 0i32;
                     for i in 0..8 {
-                        sum += self.above_recon_y[px + i] as i32;
+                        sum += self.above_recon_y[lpx + i] as i32;
                         sum += self.left_recon_y[by8_sb * 8 + i] as i32;
                     }
                     (sum + 8) >> 4
@@ -1195,7 +1311,7 @@ impl<'a> TileState<'a> {
                 (true, false) => {
                     let mut sum = 0i32;
                     for i in 0..8 {
-                        sum += self.above_recon_y[px + i] as i32;
+                        sum += self.above_recon_y[lpx + i] as i32;
                     }
                     (sum + 4) >> 3
                 }
@@ -1215,7 +1331,7 @@ impl<'a> TileState<'a> {
                 (true, true) => {
                     let mut sum = 0i32;
                     for i in 0..4 {
-                        sum += self.above_recon_u[cpx + i] as i32;
+                        sum += self.above_recon_u[lcpx + i] as i32;
                         sum += self.left_recon_u[by8_sb * 4 + i] as i32;
                     }
                     (sum + 4) >> 3
@@ -1223,7 +1339,7 @@ impl<'a> TileState<'a> {
                 (true, false) => {
                     let mut sum = 0i32;
                     for i in 0..4 {
-                        sum += self.above_recon_u[cpx + i] as i32;
+                        sum += self.above_recon_u[lcpx + i] as i32;
                     }
                     (sum + 2) >> 2
                 }
@@ -1243,7 +1359,7 @@ impl<'a> TileState<'a> {
                 (true, true) => {
                     let mut sum = 0i32;
                     for i in 0..4 {
-                        sum += self.above_recon_v[cpx + i] as i32;
+                        sum += self.above_recon_v[lcpx + i] as i32;
                         sum += self.left_recon_v[by8_sb * 4 + i] as i32;
                     }
                     (sum + 4) >> 3
@@ -1251,7 +1367,7 @@ impl<'a> TileState<'a> {
                 (true, false) => {
                     let mut sum = 0i32;
                     for i in 0..4 {
-                        sum += self.above_recon_v[cpx + i] as i32;
+                        sum += self.above_recon_v[lcpx + i] as i32;
                     }
                     (sum + 2) >> 2
                 }
@@ -1270,97 +1386,189 @@ impl<'a> TileState<'a> {
             let wp = self.w_pad;
             for r in 0..8 {
                 let row_off = (py + r) * wp + px;
-                for c in 0..8 {
-                    pred_y[r * 8 + c] = ref_y.get(row_off + c).copied().unwrap_or(0) as i32;
+                if let Some(src_row) = ref_y.get(row_off..row_off + 8) {
+                    let dst_base = r * 8;
+                    for c in 0..8 {
+                        pred_y[dst_base + c] = src_row[c] as i32;
+                    }
                 }
             }
             for r in 0..4 {
                 let row_off = (cpy + r) * wp + cpx * 2;
-                for c in 0..4 {
-                    pred_u[r * 4 + c] = ref_uv.get(row_off + c * 2).copied().unwrap_or(0) as i32;
-                    pred_v[r * 4 + c] = ref_uv.get(row_off + c * 2 + 1).copied().unwrap_or(0) as i32;
+                if let Some(src_row) = ref_uv.get(row_off..row_off + 8) {
+                    let dst_base = r * 4;
+                    for c in 0..4 {
+                        pred_u[dst_base + c] = src_row[c * 2] as i32;
+                        pred_v[dst_base + c] = src_row[c * 2 + 1] as i32;
+                    }
                 }
             }
         }
 
-        // Compute residuals
+        // Compute residuals (+ SAD for inter fast-skip early exit)
         let mut res_y = [0i32; 64];
-        for r in 0..8 {
-            for c in 0..8 {
-                let src = read_luma_sample(
-                    self.y_plane,
-                    self.y_stride,
-                    self.width,
-                    self.height,
-                    self.bit_depth,
-                    py + r,
-                    px + c,
-                );
-                res_y[r * 8 + c] = src - pred_y[r * 8 + c];
-            }
-        }
         let mut res_u = [0i32; 16];
         let mut res_v = [0i32; 16];
-        for r in 0..4 {
-            for c in 0..4 {
-                let su = read_chroma_sample(
-                    self.uv_plane,
-                    self.uv_stride,
-                    self.width,
-                    self.height,
-                    self.bit_depth,
-                    cpy + r,
-                    cpx + c,
-                    false,
-                );
-                let sv = read_chroma_sample(
-                    self.uv_plane,
-                    self.uv_stride,
-                    self.width,
-                    self.height,
-                    self.bit_depth,
-                    cpy + r,
-                    cpx + c,
-                    true,
-                );
-                res_u[r * 4 + c] = su - pred_u[r * 4 + c];
-                res_v[r * 4 + c] = sv - pred_v[r * 4 + c];
+        let mut sad_y = 0i32;
+        let mut sad_uv = 0i32;
+
+        let interior = px + 8 <= self.width && py + 8 <= self.height;
+        if interior && self.bit_depth == 8 {
+            let ys = self.y_stride;
+            let uvs = self.uv_stride;
+            for r in 0..8 {
+                let off = (py + r) * ys + px;
+                let base = r * 8;
+                if let Some(row) = self.y_plane.get(off..off + 8) {
+                    for c in 0..8 {
+                        let d = (row[c] as i32) - pred_y[base + c];
+                        res_y[base + c] = d;
+                        sad_y += d.abs();
+                    }
+                }
+            }
+            for r in 0..4 {
+                let off = (cpy + r) * uvs + cpx * 2;
+                let base = r * 4;
+                if let Some(row) = self.uv_plane.get(off..off + 8) {
+                    for c in 0..4 {
+                        let du = (row[c * 2] as i32) - pred_u[base + c];
+                        let dv = (row[c * 2 + 1] as i32) - pred_v[base + c];
+                        res_u[base + c] = du;
+                        res_v[base + c] = dv;
+                        sad_uv += du.abs() + dv.abs();
+                    }
+                }
+            }
+        } else if interior && self.bit_depth == 10 {
+            let ys = self.y_stride;
+            let uvs = self.uv_stride;
+            for r in 0..8 {
+                let off = (py + r) * ys + px * 2;
+                let base = r * 8;
+                if let Some(row) = self.y_plane.get(off..off + 16) {
+                    for c in 0..8 {
+                        let s = (u16::from_le_bytes([row[c * 2], row[c * 2 + 1]]) >> 6) as i32;
+                        let d = s - pred_y[base + c];
+                        res_y[base + c] = d;
+                        sad_y += d.abs();
+                    }
+                }
+            }
+            for r in 0..4 {
+                let off = (cpy + r) * uvs + cpx * 4;
+                let base = r * 4;
+                if let Some(row) = self.uv_plane.get(off..off + 16) {
+                    for c in 0..4 {
+                        let su = (u16::from_le_bytes([row[c * 4], row[c * 4 + 1]]) >> 6) as i32;
+                        let sv = (u16::from_le_bytes([row[c * 4 + 2], row[c * 4 + 3]]) >> 6) as i32;
+                        let du = su - pred_u[base + c];
+                        let dv = sv - pred_v[base + c];
+                        res_u[base + c] = du;
+                        res_v[base + c] = dv;
+                        sad_uv += du.abs() + dv.abs();
+                    }
+                }
+            }
+        } else {
+            for r in 0..8 {
+                for c in 0..8 {
+                    let src = read_luma_sample(
+                        self.y_plane,
+                        self.y_stride,
+                        self.width,
+                        self.height,
+                        self.bit_depth,
+                        py + r,
+                        px + c,
+                    );
+                    let d = src - pred_y[r * 8 + c];
+                    res_y[r * 8 + c] = d;
+                    sad_y += d.abs();
+                }
+            }
+            for r in 0..4 {
+                for c in 0..4 {
+                    let su = read_chroma_sample(
+                        self.uv_plane,
+                        self.uv_stride,
+                        self.width,
+                        self.height,
+                        self.bit_depth,
+                        cpy + r,
+                        cpx + c,
+                        false,
+                    );
+                    let sv = read_chroma_sample(
+                        self.uv_plane,
+                        self.uv_stride,
+                        self.width,
+                        self.height,
+                        self.bit_depth,
+                        cpy + r,
+                        cpx + c,
+                        true,
+                    );
+                    let du = su - pred_u[r * 4 + c];
+                    let dv = sv - pred_v[r * 4 + c];
+                    res_u[r * 4 + c] = du;
+                    res_v[r * 4 + c] = dv;
+                    sad_uv += du.abs() + dv.abs();
+                }
             }
         }
 
-        // 2. Forward DCT & Quantize
-        let mut cy = [0i32; 64];
-        let mut cu = [0i32; 16];
-        let mut cv = [0i32; 16];
-        fdct_8x8(&res_y, &mut cy);
-        fdct_4x4(&res_u, &mut cu);
-        fdct_4x4(&res_v, &mut cv);
-
+        // 2. Fast Inter Skip Early-Exit (bypasses FDCT + Quant + IDCT completely!)
         let mut qy = [0i32; 64];
         let mut qu = [0i32; 16];
         let mut qv = [0i32; 16];
-        let mut any_nz = false;
+        let skip = if !self.is_keyframe && sad_y <= self.skip_thr_y && sad_uv <= self.skip_thr_uv {
+            true
+        } else {
+            let mut cy = [0i32; 64];
+            let mut cu = [0i32; 16];
+            let mut cv = [0i32; 16];
+            fdct_8x8(&res_y, &mut cy);
+            fdct_4x4(&res_u, &mut cu);
+            fdct_4x4(&res_v, &mut cv);
 
-        for i in 0..64 {
-            let qstep = if i == 0 { self.dc_q } else { self.ac_q };
-            let q = quantize_coeff(cy[i], qstep);
-            qy[i] = q;
-            if q != 0 {
+            let mut any_nz = false;
+            let dc_b = self.dc_q_bias;
+            let dc_i = self.dc_q_inv;
+            let ac_b = self.ac_q_bias;
+            let ac_i = self.ac_q_inv;
+
+            let q0 = quantize_coeff_fast(cy[0], dc_b, dc_i);
+            qy[0] = q0;
+            if q0 != 0 {
                 any_nz = true;
             }
-        }
-        for i in 0..16 {
-            let qstep = if i == 0 { self.dc_q } else { self.ac_q };
-            let q_u = quantize_coeff(cu[i], qstep);
-            let q_v = quantize_coeff(cv[i], qstep);
-            qu[i] = q_u;
-            qv[i] = q_v;
-            if q_u != 0 || q_v != 0 {
+            for i in 1..64 {
+                let q = quantize_coeff_fast(cy[i], ac_b, ac_i);
+                qy[i] = q;
+                if q != 0 {
+                    any_nz = true;
+                }
+            }
+
+            let qu0 = quantize_coeff_fast(cu[0], dc_b, dc_i);
+            let qv0 = quantize_coeff_fast(cv[0], dc_b, dc_i);
+            qu[0] = qu0;
+            qv[0] = qv0;
+            if qu0 != 0 || qv0 != 0 {
                 any_nz = true;
             }
-        }
-
-        let skip = !any_nz;
+            for i in 1..16 {
+                let q_u = quantize_coeff_fast(cu[i], ac_b, ac_i);
+                let q_v = quantize_coeff_fast(cv[i], ac_b, ac_i);
+                qu[i] = q_u;
+                qv[i] = q_v;
+                if q_u != 0 || q_v != 0 {
+                    any_nz = true;
+                }
+            }
+            !any_nz
+        };
 
         // 3. Emit block mode syntax
         let skip_ctx = ((if have_top { self.above_skip[bx8] as usize } else { 0 })
@@ -1405,104 +1613,184 @@ impl<'a> TileState<'a> {
             self.left_dc_sign_u[by8_sb] = 0;
             self.above_dc_sign_v[bx8] = 0;
             self.left_dc_sign_v[by8_sb] = 0;
-        } else {
-            self.above_skip[bx8] = 0;
-            self.left_skip[by8_sb] = 0;
 
-            let dc_sign_y_ctx = Self::dc_sign_ctx(
-                if have_top { self.above_dc_sign_y[bx8] } else { 0 },
-                if have_left { self.left_dc_sign_y[by8_sb] } else { 0 },
-            );
-            let (_, dsy) = encode_tx_block(ec, &qy, false, self.is_keyframe, self.qcat, 0, dc_sign_y_ctx);
-            self.above_dc_sign_y[bx8] = dsy;
-            self.left_dc_sign_y[by8_sb] = dsy;
-
-            let u_skip_ctx = (if have_top { self.above_u_nz[bx8] as usize } else { 0 })
-                + (if have_left { self.left_u_nz[by8_sb] as usize } else { 0 });
-            let dc_sign_u_ctx = Self::dc_sign_ctx(
-                if have_top { self.above_dc_sign_u[bx8] } else { 0 },
-                if have_left { self.left_dc_sign_u[by8_sb] } else { 0 },
-            );
-            let (u_nz, dsu) = encode_tx_block(ec, &qu, true, self.is_keyframe, self.qcat, u_skip_ctx, dc_sign_u_ctx);
-            self.above_u_nz[bx8] = if u_nz { 1 } else { 0 };
-            self.left_u_nz[by8_sb] = if u_nz { 1 } else { 0 };
-            self.above_dc_sign_u[bx8] = dsu;
-            self.left_dc_sign_u[by8_sb] = dsu;
-
-            let v_skip_ctx = (if have_top { self.above_v_nz[bx8] as usize } else { 0 })
-                + (if have_left { self.left_v_nz[by8_sb] as usize } else { 0 });
-            let dc_sign_v_ctx = Self::dc_sign_ctx(
-                if have_top { self.above_dc_sign_v[bx8] } else { 0 },
-                if have_left { self.left_dc_sign_v[by8_sb] } else { 0 },
-            );
-            let (v_nz, dsv) = encode_tx_block(ec, &qv, true, self.is_keyframe, self.qcat, v_skip_ctx, dc_sign_v_ctx);
-            self.above_v_nz[bx8] = if v_nz { 1 } else { 0 };
-            self.left_v_nz[by8_sb] = if v_nz { 1 } else { 0 };
-            self.above_dc_sign_v[bx8] = dsv;
-            self.left_dc_sign_v[by8_sb] = dsv;
+            // Fast reconstruction path for skip blocks (no IDCT needed!)
+            let wp = self.w_pad;
+            if self.is_keyframe {
+                let dc_y = clamp_i32(pred_y[0], 0, self.max_sample) as u16;
+                let dc_u = clamp_i32(pred_u[0], 0, self.max_sample) as u16;
+                let dc_v = clamp_i32(pred_v[0], 0, self.max_sample) as u16;
+                for i in 0..8 {
+                    self.above_recon_y[lpx + i] = dc_y;
+                    self.left_recon_y[by8_sb * 8 + i] = dc_y;
+                }
+                for i in 0..4 {
+                    self.above_recon_u[lcpx + i] = dc_u;
+                    self.above_recon_v[lcpx + i] = dc_v;
+                    self.left_recon_u[by8_sb * 4 + i] = dc_u;
+                    self.left_recon_v[by8_sb * 4 + i] = dc_v;
+                }
+                if self.recon_y.is_some() {
+                    for r in 0..8 {
+                        let row_off = (py + r) * wp + px;
+                        for c in 0..8 {
+                            self.recon_y.write(row_off + c, dc_y);
+                        }
+                    }
+                }
+                if self.recon_uv.is_some() {
+                    for r in 0..4 {
+                        let row_off = (cpy + r) * wp + cpx * 2;
+                        for c in 0..4 {
+                            self.recon_uv.write(row_off + c * 2, dc_u);
+                            self.recon_uv.write(row_off + c * 2 + 1, dc_v);
+                        }
+                    }
+                }
+            } else {
+                // Inter skip: pred_* is already clamped reference values; intra borders unused
+                if self.recon_y.is_some() {
+                    for r in 0..8 {
+                        let row_off = (py + r) * wp + px;
+                        let base = r * 8;
+                        for c in 0..8 {
+                            self.recon_y.write(row_off + c, pred_y[base + c] as u16);
+                        }
+                    }
+                }
+                if self.recon_uv.is_some() {
+                    for r in 0..4 {
+                        let row_off = (cpy + r) * wp + cpx * 2;
+                        let base = r * 4;
+                        for c in 0..4 {
+                            self.recon_uv.write(row_off + c * 2, pred_u[base + c] as u16);
+                            self.recon_uv.write(row_off + c * 2 + 1, pred_v[base + c] as u16);
+                        }
+                    }
+                }
+            }
+            return;
         }
+
+        self.above_skip[bx8] = 0;
+        self.left_skip[by8_sb] = 0;
+
+        let dc_sign_y_ctx = Self::dc_sign_ctx(
+            if have_top { self.above_dc_sign_y[bx8] } else { 0 },
+            if have_left { self.left_dc_sign_y[by8_sb] } else { 0 },
+        );
+        let (_, dsy) = encode_tx_block(ec, &qy, false, self.is_keyframe, self.qcat, 0, dc_sign_y_ctx);
+        self.above_dc_sign_y[bx8] = dsy;
+        self.left_dc_sign_y[by8_sb] = dsy;
+
+        let u_skip_ctx = (if have_top { self.above_u_nz[bx8] as usize } else { 0 })
+            + (if have_left { self.left_u_nz[by8_sb] as usize } else { 0 });
+        let dc_sign_u_ctx = Self::dc_sign_ctx(
+            if have_top { self.above_dc_sign_u[bx8] } else { 0 },
+            if have_left { self.left_dc_sign_u[by8_sb] } else { 0 },
+        );
+        let (u_nz, dsu) = encode_tx_block(ec, &qu, true, self.is_keyframe, self.qcat, u_skip_ctx, dc_sign_u_ctx);
+        self.above_u_nz[bx8] = if u_nz { 1 } else { 0 };
+        self.left_u_nz[by8_sb] = if u_nz { 1 } else { 0 };
+        self.above_dc_sign_u[bx8] = dsu;
+        self.left_dc_sign_u[by8_sb] = dsu;
+
+        let v_skip_ctx = (if have_top { self.above_v_nz[bx8] as usize } else { 0 })
+            + (if have_left { self.left_v_nz[by8_sb] as usize } else { 0 });
+        let dc_sign_v_ctx = Self::dc_sign_ctx(
+            if have_top { self.above_dc_sign_v[bx8] } else { 0 },
+            if have_left { self.left_dc_sign_v[by8_sb] } else { 0 },
+        );
+        let (v_nz, dsv) = encode_tx_block(ec, &qv, true, self.is_keyframe, self.qcat, v_skip_ctx, dc_sign_v_ctx);
+        self.above_v_nz[bx8] = if v_nz { 1 } else { 0 };
+        self.left_v_nz[by8_sb] = if v_nz { 1 } else { 0 };
+        self.above_dc_sign_v[bx8] = dsv;
+        self.left_dc_sign_v[by8_sb] = dsv;
 
         // 5. Local Inverse Quantize + Inverse DCT + Reconstruction (zero drift!)
         let mut r_y = [0i32; 64];
         let mut r_u = [0i32; 16];
         let mut r_v = [0i32; 16];
-        if !skip {
-            let mut dqy = [0i32; 64];
-            for i in 0..64 {
-                let qstep = if i == 0 { self.dc_q } else { self.ac_q };
-                dqy[i] = qy[i] * qstep;
-            }
-            idct_8x8(&dqy, &mut r_y);
-
-            let mut dqu = [0i32; 16];
-            let mut dqv = [0i32; 16];
-            for i in 0..16 {
-                let qstep = if i == 0 { self.dc_q } else { self.ac_q };
-                dqu[i] = qu[i] * qstep;
-                dqv[i] = qv[i] * qstep;
-            }
-            idct_4x4(&dqu, &mut r_u);
-            idct_4x4(&dqv, &mut r_v);
+        let mut dqy = [0i32; 64];
+        dqy[0] = qy[0] * self.dc_q;
+        for i in 1..64 {
+            dqy[i] = qy[i] * self.ac_q;
         }
+        idct_8x8(&dqy, &mut r_y);
 
-        // Update intra borders + optional full reconstructed frame buffer
+        let mut dqu = [0i32; 16];
+        let mut dqv = [0i32; 16];
+        dqu[0] = qu[0] * self.dc_q;
+        dqv[0] = qv[0] * self.dc_q;
+        for i in 1..16 {
+            dqu[i] = qu[i] * self.ac_q;
+            dqv[i] = qv[i] * self.ac_q;
+        }
+        idct_4x4(&dqu, &mut r_u);
+        idct_4x4(&dqv, &mut r_v);
+
+        // Update intra borders (keyframes only) + optional full reconstructed frame buffer
         let max_s = self.max_sample;
         let wp = self.w_pad;
-        for r in 0..8 {
-            for c in 0..8 {
-                let val = clamp_i32(pred_y[r * 8 + c] + r_y[r * 8 + c], 0, max_s) as u16;
-                if r == 7 {
-                    self.above_recon_y[px + c] = val;
-                }
-                if c == 7 {
-                    self.left_recon_y[by8_sb * 8 + r] = val;
-                }
-                if let Some(ref mut ry) = self.recon_y {
-                    if let Some(dst) = ry.get_mut((py + r) * wp + px + c) {
-                        *dst = val;
+        let has_ry = self.recon_y.is_some();
+        let has_ruv = self.recon_uv.is_some();
+        if self.is_keyframe {
+            for r in 0..8 {
+                let row_off = (py + r) * wp + px;
+                let base = r * 8;
+                for c in 0..8 {
+                    let val = clamp_i32(pred_y[base + c] + r_y[base + c], 0, max_s) as u16;
+                    if r == 7 {
+                        self.above_recon_y[lpx + c] = val;
+                    }
+                    if c == 7 {
+                        self.left_recon_y[by8_sb * 8 + r] = val;
+                    }
+                    if has_ry {
+                        self.recon_y.write(row_off + c, val);
                     }
                 }
             }
-        }
-        for r in 0..4 {
-            for c in 0..4 {
-                let vu = clamp_i32(pred_u[r * 4 + c] + r_u[r * 4 + c], 0, max_s) as u16;
-                let vv = clamp_i32(pred_v[r * 4 + c] + r_v[r * 4 + c], 0, max_s) as u16;
-                if r == 3 {
-                    self.above_recon_u[cpx + c] = vu;
-                    self.above_recon_v[cpx + c] = vv;
-                }
-                if c == 3 {
-                    self.left_recon_u[by8_sb * 4 + r] = vu;
-                    self.left_recon_v[by8_sb * 4 + r] = vv;
-                }
-                if let Some(ref mut ruv) = self.recon_uv {
-                    let off = (cpy + r) * wp + (cpx + c) * 2;
-                    if let Some(dst) = ruv.get_mut(off) {
-                        *dst = vu;
+            for r in 0..4 {
+                let row_off = (cpy + r) * wp + cpx * 2;
+                let base = r * 4;
+                for c in 0..4 {
+                    let vu = clamp_i32(pred_u[base + c] + r_u[base + c], 0, max_s) as u16;
+                    let vv = clamp_i32(pred_v[base + c] + r_v[base + c], 0, max_s) as u16;
+                    if r == 3 {
+                        self.above_recon_u[lcpx + c] = vu;
+                        self.above_recon_v[lcpx + c] = vv;
                     }
-                    if let Some(dst) = ruv.get_mut(off + 1) {
-                        *dst = vv;
+                    if c == 3 {
+                        self.left_recon_u[by8_sb * 4 + r] = vu;
+                        self.left_recon_v[by8_sb * 4 + r] = vv;
+                    }
+                    if has_ruv {
+                        self.recon_uv.write(row_off + c * 2, vu);
+                        self.recon_uv.write(row_off + c * 2 + 1, vv);
+                    }
+                }
+            }
+        } else {
+            if has_ry {
+                for r in 0..8 {
+                    let row_off = (py + r) * wp + px;
+                    let base = r * 8;
+                    for c in 0..8 {
+                        let val = clamp_i32(pred_y[base + c] + r_y[base + c], 0, max_s) as u16;
+                        self.recon_y.write(row_off + c, val);
+                    }
+                }
+            }
+            if has_ruv {
+                for r in 0..4 {
+                    let row_off = (cpy + r) * wp + cpx * 2;
+                    let base = r * 4;
+                    for c in 0..4 {
+                        let vu = clamp_i32(pred_u[base + c] + r_u[base + c], 0, max_s) as u16;
+                        let vv = clamp_i32(pred_v[base + c] + r_v[base + c], 0, max_s) as u16;
+                        self.recon_uv.write(row_off + c * 2, vu);
+                        self.recon_uv.write(row_off + c * 2 + 1, vv);
                     }
                 }
             }
@@ -1572,6 +1860,180 @@ impl<'a> TileState<'a> {
 // High-Level Frame Encoding (OBU_FRAME)
 // ============================================================================
 
+/// Encode a single tile `tile_idx` into `tile_out` with zero shared mutable state.
+/// When `recon_y`/`recon_uv` are provided, only the tile's disjoint pixel rectangle is written.
+fn encode_single_tile(
+    tile_out: &mut [u8],
+    layout: &TileLayout,
+    tile_idx: u32,
+    y_plane: &[u8],
+    uv_plane: &[u8],
+    y_stride: usize,
+    uv_stride: usize,
+    ref_y: Option<&[u16]>,
+    ref_uv: Option<&[u16]>,
+    recon_y: ReconPlane,
+    recon_uv: ReconPlane,
+    width: u32,
+    height: u32,
+    bit_depth: u32,
+    q_idx: u32,
+    is_keyframe: bool,
+    skip_scale_q8: u32,
+) -> usize {
+    let num_tiles = layout.tile_cols * layout.tile_rows;
+    if tile_idx >= num_tiles || tile_out.is_empty() {
+        return 0;
+    }
+    let tr = tile_idx / layout.tile_cols;
+    let tc = tile_idx % layout.tile_cols;
+    let sb_y0 = tr * layout.tile_h_sb;
+    let sb_y1 = ((tr + 1) * layout.tile_h_sb).min(layout.sb_rows);
+    let sb_x0 = tc * layout.tile_w_sb;
+    let sb_x1 = ((tc + 1) * layout.tile_w_sb).min(layout.sb_cols);
+
+    let q = (q_idx.clamp(1, 255)) as u8;
+    let qcat = ((q > 20) as usize) + ((q > 60) as usize) + ((q > 120) as usize);
+    let dq_pair = if bit_depth == 10 {
+        DQ_TBL_10BIT[q as usize]
+    } else {
+        DQ_TBL_8BIT[q as usize]
+    };
+    let dc_q = dq_pair[0] as i32;
+    let ac_q = dq_pair[1] as i32;
+    let (_, dc_q_bias, dc_q_inv) = precompute_q_inv(dc_q);
+    let (_, ac_q_bias, ac_q_inv) = precompute_q_inv(ac_q);
+
+    let eff_scale = if skip_scale_q8 == 0 { 256u32 } else { skip_scale_q8 };
+    // Fast inter skip threshold: 0.75 * dc_q * (skip_scale_q8 / 256) (~1.0 avg pixel diff at q=96 -> >44 dB PSNR)
+    let skip_thr_y = (((dc_q as u64) * 3 * (eff_scale as u64)) >> 10) as i32;
+    let skip_thr_uv = skip_thr_y >> 1;
+
+    let w_pad = (layout.mi_cols * 4) as usize;
+
+    let mut state = TileState {
+        y_plane,
+        uv_plane,
+        y_stride,
+        uv_stride,
+        ref_y,
+        ref_uv,
+        recon_y,
+        recon_uv,
+        width: width as usize,
+        height: height as usize,
+        w_pad,
+        bit_depth,
+        max_sample: (1i32 << bit_depth) - 1,
+        is_keyframe,
+        qcat,
+        dc_q,
+        ac_q,
+        dc_q_bias,
+        dc_q_inv,
+        ac_q_bias,
+        ac_q_inv,
+        skip_thr_y,
+        skip_thr_uv,
+        mi_cols: layout.mi_cols as usize,
+        mi_rows: layout.mi_rows as usize,
+        tile_mi_x0: (sb_x0 * 16) as usize,
+        tile_mi_y0: (sb_y0 * 16) as usize,
+        above_skip: [0; MAX_B8_COLS],
+        above_u_nz: [0; MAX_B8_COLS],
+        above_v_nz: [0; MAX_B8_COLS],
+        above_dc_sign_y: [0; MAX_B8_COLS],
+        above_dc_sign_u: [0; MAX_B8_COLS],
+        above_dc_sign_v: [0; MAX_B8_COLS],
+        left_skip: [0; 8],
+        left_u_nz: [0; 8],
+        left_v_nz: [0; 8],
+        left_dc_sign_y: [0; 8],
+        left_dc_sign_u: [0; 8],
+        left_dc_sign_v: [0; 8],
+        above_recon_y: [0; MAX_WIDTH],
+        above_recon_u: [0; MAX_WIDTH / 2],
+        above_recon_v: [0; MAX_WIDTH / 2],
+        left_recon_y: [0; 64],
+        left_recon_u: [0; 32],
+        left_recon_v: [0; 32],
+    };
+
+    let mut ec = EcEnc::new(tile_out);
+    for sby in sb_y0..sb_y1 {
+        // Reset left contexts at start of each SB row
+        state.left_skip = [0; 8];
+        state.left_u_nz = [0; 8];
+        state.left_v_nz = [0; 8];
+        state.left_dc_sign_y = [0; 8];
+        state.left_dc_sign_u = [0; 8];
+        state.left_dc_sign_v = [0; 8];
+        for sbx in sb_x0..sb_x1 {
+            state.encode_sb_partition(&mut ec, 0, (sbx * 16) as usize, (sby * 16) as usize);
+        }
+    }
+    ec.finish()
+}
+
+/// Write TD + optional SeqHdr (if keyframe) + `OBU_FRAME` prefix (header + 4-byte LEB128 slot +
+/// uncompressed frame header + tile_group header byte if multi-tile).
+/// Returns `(total_hdr_len, frame_obu_off)` or `(0, 0)` on error.
+pub fn write_av1_frame_hdr(
+    out: &mut [u8],
+    width: u32,
+    height: u32,
+    bit_depth: u32,
+    q_idx: u32,
+    is_keyframe: bool,
+    tile_cols_log2: u32,
+    tile_rows_log2: u32,
+) -> (usize, usize) {
+    if width == 0 || height == 0 || width > MAX_WIDTH as u32 || height > MAX_HEIGHT as u32 {
+        return (0, 0);
+    }
+    let mut pos = write_av1_temporal_delimiter(out);
+    if pos == 0 {
+        return (0, 0);
+    }
+    if is_keyframe {
+        let Some(after_td) = out.get_mut(pos..) else {
+            return (0, 0);
+        };
+        let n_seq = write_av1_seq_header(after_td, width, height, bit_depth);
+        if n_seq == 0 {
+            return (0, 0);
+        }
+        pos += n_seq;
+    }
+    let frame_obu_off = pos;
+    if frame_obu_off + 64 > out.len() {
+        return (0, 0);
+    }
+    let layout = compute_tile_layout_with_log2(width, height, tile_cols_log2, tile_rows_log2);
+    let num_tiles = layout.tile_cols * layout.tile_rows;
+    let q = (q_idx.clamp(1, 255)) as u8;
+
+    // Reserve 1 byte OBU_FRAME header + 4 bytes fixed LEB128 size
+    out[pos] = (OBU_FRAME << 3) | 0x02;
+    pos += 5;
+
+    let hdr_len = write_uncompressed_header(&mut out[pos..], &layout, is_keyframe, q);
+    if hdr_len == 0 {
+        return (0, 0);
+    }
+    pos += hdr_len;
+
+    if num_tiles > 1 {
+        if pos >= out.len() {
+            return (0, 0);
+        }
+        // tile_start_and_end_present_flag = 0 + 7 zero padding bits
+        out[pos] = 0;
+        pos += 1;
+    }
+    (pos, frame_obu_off)
+}
+
 fn encode_av1_frame_obu(
     out: &mut [u8],
     y_plane: &[u8],
@@ -1580,8 +2042,8 @@ fn encode_av1_frame_obu(
     uv_stride: usize,
     ref_y: Option<&[u16]>,
     ref_uv: Option<&[u16]>,
-    mut recon_y: Option<&mut [u16]>,
-    mut recon_uv: Option<&mut [u16]>,
+    recon_y: Option<&mut [u16]>,
+    recon_uv: Option<&mut [u16]>,
     width: u32,
     height: u32,
     bit_depth: u32,
@@ -1595,18 +2057,10 @@ fn encode_av1_frame_obu(
         return 0;
     }
     let q = (q_idx.clamp(1, 255)) as u8;
-    let qcat = ((q > 20) as usize) + ((q > 60) as usize) + ((q > 120) as usize);
-    let dq_pair = if bit_depth == 10 {
-        DQ_TBL_10BIT[q as usize]
-    } else {
-        DQ_TBL_8BIT[q as usize]
-    };
-    let dc_q = dq_pair[0] as i32;
-    let ac_q = dq_pair[1] as i32;
-
     let layout = compute_tile_layout(width, height);
-    let w_pad = (layout.mi_cols * 4) as usize;
-    let num_tiles = (layout.tile_cols * layout.tile_rows) as usize;
+    let num_tiles = layout.tile_cols * layout.tile_rows;
+    let ry_plane = ReconPlane::from_opt_slice(recon_y);
+    let ruv_plane = ReconPlane::from_opt_slice(recon_uv);
 
     // Reserve 1 byte OBU header + 4 bytes fixed LEB128 size
     out[0] = (OBU_FRAME << 3) | 0x02;
@@ -1626,95 +2080,49 @@ fn encode_av1_frame_obu(
         pos += 1;
     }
 
-    let tile_w_sb = (layout.sb_cols + (1 << layout.tile_cols_log2) - 1) >> layout.tile_cols_log2;
-    let tile_h_sb = (layout.sb_rows + (1 << layout.tile_rows_log2) - 1) >> layout.tile_rows_log2;
-
-    let mut tile_idx = 0usize;
-    for tr in 0..layout.tile_rows {
-        let sb_y0 = tr * tile_h_sb;
-        let sb_y1 = ((tr + 1) * tile_h_sb).min(layout.sb_rows);
-        for tc in 0..layout.tile_cols {
-            let sb_x0 = tc * tile_w_sb;
-            let sb_x1 = ((tc + 1) * tile_w_sb).min(layout.sb_cols);
-
-            let is_last_tile = tile_idx + 1 == num_tiles;
-            let size_field_pos = pos;
-            if !is_last_tile {
-                if pos + 4 >= out.len() {
-                    return 0;
-                }
-                pos += 4;
-            }
-
-            let mut state = TileState {
-                y_plane,
-                uv_plane,
-                y_stride,
-                uv_stride,
-                ref_y,
-                ref_uv,
-                recon_y: recon_y.as_deref_mut(),
-                recon_uv: recon_uv.as_deref_mut(),
-                width: width as usize,
-                height: height as usize,
-                w_pad,
-                bit_depth,
-                max_sample: (1i32 << bit_depth) - 1,
-                is_keyframe,
-                qcat,
-                dc_q,
-                ac_q,
-                mi_cols: layout.mi_cols as usize,
-                mi_rows: layout.mi_rows as usize,
-                tile_mi_x0: (sb_x0 * 16) as usize,
-                tile_mi_y0: (sb_y0 * 16) as usize,
-                above_skip: [0; MAX_B8_COLS],
-                above_u_nz: [0; MAX_B8_COLS],
-                above_v_nz: [0; MAX_B8_COLS],
-                above_dc_sign_y: [0; MAX_B8_COLS],
-                above_dc_sign_u: [0; MAX_B8_COLS],
-                above_dc_sign_v: [0; MAX_B8_COLS],
-                left_skip: [0; 8],
-                left_u_nz: [0; 8],
-                left_v_nz: [0; 8],
-                left_dc_sign_y: [0; 8],
-                left_dc_sign_u: [0; 8],
-                left_dc_sign_v: [0; 8],
-                above_recon_y: [0; MAX_WIDTH],
-                above_recon_u: [0; MAX_WIDTH / 2],
-                above_recon_v: [0; MAX_WIDTH / 2],
-                left_recon_y: [0; 64],
-                left_recon_u: [0; 32],
-                left_recon_v: [0; 32],
-            };
-
-            let Some(tile_slice) = out.get_mut(pos..) else {
+    for tile_idx in 0..num_tiles {
+        let is_last_tile = tile_idx + 1 == num_tiles;
+        let size_field_pos = pos;
+        if !is_last_tile {
+            if pos + 4 >= out.len() {
                 return 0;
-            };
-            let mut ec = EcEnc::new(tile_slice);
-            for sby in sb_y0..sb_y1 {
-                // Reset left contexts at start of each SB row
-                state.left_skip = [0; 8];
-                state.left_u_nz = [0; 8];
-                state.left_v_nz = [0; 8];
-                state.left_dc_sign_y = [0; 8];
-                state.left_dc_sign_u = [0; 8];
-                state.left_dc_sign_v = [0; 8];
-                for sbx in sb_x0..sb_x1 {
-                    state.encode_sb_partition(&mut ec, 0, (sbx * 16) as usize, (sby * 16) as usize);
-                }
             }
-            let tile_bytes = ec.finish();
-
-            if !is_last_tile {
-                let tsz_m1 = (tile_bytes.saturating_sub(1)) as u32;
-                if let Some(hdr_slot) = out.get_mut(size_field_pos..size_field_pos + 4) {
-                    hdr_slot.copy_from_slice(&tsz_m1.to_le_bytes());
-                }
-            }
-            pos += tile_bytes;
-            tile_idx += 1;
+            pos += 4;
         }
+
+        let Some(tile_slice) = out.get_mut(pos..) else {
+            return 0;
+        };
+        let tile_bytes = encode_single_tile(
+            tile_slice,
+            &layout,
+            tile_idx,
+            y_plane,
+            uv_plane,
+            y_stride,
+            uv_stride,
+            ref_y,
+            ref_uv,
+            ry_plane,
+            ruv_plane,
+            width,
+            height,
+            bit_depth,
+            q_idx,
+            is_keyframe,
+            256,
+        );
+        if tile_bytes == 0 {
+            return 0;
+        }
+
+        if !is_last_tile {
+            let tsz_m1 = (tile_bytes.saturating_sub(1)) as u32;
+            if let Some(hdr_slot) = out.get_mut(size_field_pos..size_field_pos + 4) {
+                hdr_slot.copy_from_slice(&tsz_m1.to_le_bytes());
+            }
+        }
+        pos += tile_bytes;
     }
 
     let obu_payload_len = pos - 5;
@@ -1939,13 +2347,205 @@ pub extern "C" fn gcl_av1_encode_inter_frame_rs(
     )
 }
 
+/// Plan a uniform multi-tile AV1 layout (`tile_cols_log2`, `tile_rows_log2`) for parallel encoding.
+/// Returns `num_tiles` (`tile_cols * tile_rows`), or `0` on invalid dimensions.
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_av1_plan_tiles_rs(
+    width: u32,
+    height: u32,
+    max_threads: u32,
+    out_tile_cols_log2: *mut u32,
+    out_tile_rows_log2: *mut u32,
+) -> u32 {
+    let (tc_log2, tr_log2, num_tiles) = plan_av1_tiles(width, height, max_threads);
+    if !out_tile_cols_log2.is_null() {
+        unsafe { *out_tile_cols_log2 = tc_log2; }
+    }
+    if !out_tile_rows_log2.is_null() {
+        unsafe { *out_tile_rows_log2 = tr_log2; }
+    }
+    num_tiles
+}
+
+/// Write TD + SeqHdr (if `is_keyframe != 0`) + `OBU_FRAME` header prefix up to the tile group payloads.
+/// Stores the `OBU_FRAME` byte offset in `out_frame_obu_off` for `gcl_av1_assemble_frame_obu_rs`.
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_av1_write_frame_hdr_rs(
+    out: *mut u8,
+    cap: usize,
+    width: u32,
+    height: u32,
+    bit_depth: u32,
+    q_idx: u32,
+    is_keyframe: i32,
+    tile_cols_log2: u32,
+    tile_rows_log2: u32,
+    out_frame_obu_off: *mut usize,
+) -> usize {
+    if out.is_null() || cap == 0 || width == 0 || height == 0 {
+        return 0;
+    }
+    let out_s = unsafe { slice::from_raw_parts_mut(out, cap) };
+    let (hdr_len, frame_obu_off) = write_av1_frame_hdr(
+        out_s,
+        width,
+        height,
+        bit_depth,
+        q_idx,
+        is_keyframe != 0,
+        tile_cols_log2,
+        tile_rows_log2,
+    );
+    if !out_frame_obu_off.is_null() {
+        unsafe { *out_frame_obu_off = frame_obu_off; }
+    }
+    hdr_len
+}
+
+/// Thread-safe single-tile AV1 encoder. Encodes `tile_idx` into `out[..cap]` with zero shared mutable state.
+/// Disjoint tile pixel coordinates are written to `recon_y`/`recon_uv` (if non-null).
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_av1_encode_tile_rs(
+    out: *mut u8,
+    cap: usize,
+    tile_idx: u32,
+    tile_cols_log2: u32,
+    tile_rows_log2: u32,
+    y_plane: *const u8,
+    uv_plane: *const u8,
+    y_stride: u32,
+    uv_stride: u32,
+    ref_y: *const u16,
+    ref_uv: *const u16,
+    recon_y: *mut u16,
+    recon_uv: *mut u16,
+    width: u32,
+    height: u32,
+    bit_depth: u32,
+    q_idx: u32,
+    is_keyframe: i32,
+    skip_scale_q8: u32,
+) -> usize {
+    if out.is_null()
+        || y_plane.is_null()
+        || uv_plane.is_null()
+        || cap == 0
+        || width == 0
+        || height == 0
+        || width > MAX_WIDTH as u32
+        || height > MAX_HEIGHT as u32
+    {
+        return 0;
+    }
+    let is_kf = is_keyframe != 0;
+    if !is_kf && (ref_y.is_null() || ref_uv.is_null()) {
+        return 0;
+    }
+    let ys = y_stride as usize;
+    let uvs = uv_stride as usize;
+    let h = height as usize;
+    let ch = (h + 1) >> 1;
+    let w_pad = (((width + 7) >> 3) * 8) as usize;
+    let h_pad = (((height + 7) >> 3) * 8) as usize;
+
+    let out_s = unsafe { slice::from_raw_parts_mut(out, cap) };
+    let y_s = unsafe { slice::from_raw_parts(y_plane, ys * h) };
+    let uv_s = unsafe { slice::from_raw_parts(uv_plane, uvs * ch) };
+    let ref_y_s = if is_kf || ref_y.is_null() {
+        None
+    } else {
+        Some(unsafe { slice::from_raw_parts(ref_y, w_pad * h_pad) })
+    };
+    let ref_uv_s = if is_kf || ref_uv.is_null() {
+        None
+    } else {
+        Some(unsafe { slice::from_raw_parts(ref_uv, w_pad * (h_pad >> 1)) })
+    };
+    let ry_plane = ReconPlane::from_raw(recon_y, w_pad * h_pad);
+    let ruv_plane = ReconPlane::from_raw(recon_uv, w_pad * (h_pad >> 1));
+
+    let layout = compute_tile_layout_with_log2(width, height, tile_cols_log2, tile_rows_log2);
+    encode_single_tile(
+        out_s,
+        &layout,
+        tile_idx,
+        y_s,
+        uv_s,
+        ys,
+        uvs,
+        ref_y_s,
+        ref_uv_s,
+        ry_plane,
+        ruv_plane,
+        width,
+        height,
+        bit_depth,
+        q_idx,
+        is_kf,
+        skip_scale_q8,
+    )
+}
+
+/// Assemble `out[0..hdr_len]` (produced by `gcl_av1_write_frame_hdr_rs`) with `num_tiles` tile
+/// payloads (`tile_size_minus_1` LE32 headers + payloads) and patch the 4-byte LEB128 `OBU_FRAME` size.
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_av1_assemble_frame_obu_rs(
+    out: *mut u8,
+    cap: usize,
+    hdr_len: usize,
+    frame_obu_off: usize,
+    tile_bufs: *const *const u8,
+    tile_lens: *const usize,
+    num_tiles: u32,
+) -> usize {
+    if out.is_null()
+        || tile_bufs.is_null()
+        || tile_lens.is_null()
+        || num_tiles == 0
+        || hdr_len < frame_obu_off + 5
+        || hdr_len > cap
+    {
+        return 0;
+    }
+    let out_s = unsafe { slice::from_raw_parts_mut(out, cap) };
+    let bufs = unsafe { slice::from_raw_parts(tile_bufs, num_tiles as usize) };
+    let lens = unsafe { slice::from_raw_parts(tile_lens, num_tiles as usize) };
+
+    let mut pos = hdr_len;
+    let n = num_tiles as usize;
+    for i in 0..n {
+        let tlen = lens[i];
+        let tptr = bufs[i];
+        if tlen == 0 || tptr.is_null() {
+            return 0;
+        }
+        let is_last = i + 1 == n;
+        let need = tlen + if is_last { 0 } else { 4 };
+        if pos + need > cap {
+            return 0;
+        }
+        if !is_last {
+            let tsz_m1 = (tlen.saturating_sub(1)) as u32;
+            out_s[pos..pos + 4].copy_from_slice(&tsz_m1.to_le_bytes());
+            pos += 4;
+        }
+        let tsrc = unsafe { slice::from_raw_parts(tptr, tlen) };
+        out_s[pos..pos + tlen].copy_from_slice(tsrc);
+        pos += tlen;
+    }
+
+    let obu_payload_len = pos - (frame_obu_off + 5);
+    write_leb128_fixed4(&mut out_s[frame_obu_off + 1..frame_obu_off + 5], obu_payload_len);
+    pos
+}
+
 /// AV1 NVENC capability query (Main Profile 8-bit & 10-bit up to 8192x8192).
 #[unsafe(no_mangle)]
 pub extern "C" fn gcl_av1_query_caps_rs(cap_id: u32) -> i32 {
     match cap_id {
         0 => 0,          // NV_ENC_CAPS_NUM_MAX_BFRAMES (IPPP low-delay)
         1 => 0x07,       // NV_ENC_CAPS_SUPPORTED_RATECONTROL_MODES (CONSTQP | VBR | CBR)
-        5 | 6 | 7 | 8 | 19 | 20 | 21 | 22 | 24 | 26 | 27 | 28 | 30 | 37 | 38 | 41 | 47 | 49 | 56 => 1,
+        5 | 6 | 7 | 8 | 19 | 20 | 21 | 22 | 24 | 26 | 27 | 28 | 30 | 37 | 38 | 39 | 41 | 47 | 49 | 56 => 1,
         13 => 17,        // NV_ENC_CAPS_LEVEL_MAX (AV1 Level 6.1 for 8K)
         14 => 0,         // NV_ENC_CAPS_LEVEL_MIN (AV1 Level 2.0)
         16 | 17 => 8192, // NV_ENC_CAPS_WIDTH_MAX / HEIGHT_MAX
@@ -2077,6 +2677,187 @@ mod tests {
         );
         assert!(np > 16);
         assert_eq!(&out_p[0..2], &[0x12, 0x00]);
+    }
+
+    #[test]
+    fn plan_tiles_various_resolutions() {
+        let (tc64, tr64, n64) = plan_av1_tiles(64, 64, 32);
+        assert_eq!((tc64, tr64, n64), (0, 0, 1));
+
+        let (tc4k, tr4k, n4k) = plan_av1_tiles(3840, 2160, 32);
+        assert_eq!((tc4k, tr4k, n4k), (3, 2, 32));
+
+        let (tc1080, tr1080, n1080) = plan_av1_tiles(1920, 1080, 16);
+        assert_eq!((tc1080, tr1080, n1080), (2, 2, 16));
+
+        let (tc8k, tr8k, n8k) = plan_av1_tiles(7680, 4320, 32);
+        assert_eq!(n8k, 32);
+        assert!(tc8k >= 1 && tr8k >= 1);
+    }
+
+    #[test]
+    fn reciprocal_quant_matches_exact_division() {
+        for q_idx in 1..=255usize {
+            for &q_step in &[
+                DQ_TBL_8BIT[q_idx][0] as i32,
+                DQ_TBL_8BIT[q_idx][1] as i32,
+                DQ_TBL_10BIT[q_idx][0] as i32,
+                DQ_TBL_10BIT[q_idx][1] as i32,
+            ] {
+                let (qs, bias, inv) = precompute_q_inv(q_step);
+                for &val in &[-100_000i32, -12345, -1024, -17, -1, 0, 1, 17, 1024, 12345, 100_000] {
+                    let expected = if val == 0 {
+                        0
+                    } else {
+                        let mag = val.unsigned_abs();
+                        let q = (mag + bias) / qs;
+                        let qc = if q > 16383 { 16383i32 } else { q as i32 };
+                        if val < 0 { -qc } else { qc }
+                    };
+                    let got = quantize_coeff_fast(val, bias, inv);
+                    assert_eq!(got, expected, "q_step={q_step} val={val}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multi_tile_ffi_encode_and_assemble() {
+        let w = 256u32;
+        let h = 256u32;
+        let mut tc_log2 = 0u32;
+        let mut tr_log2 = 0u32;
+        let num_tiles = gcl_av1_plan_tiles_rs(w, h, 4, &mut tc_log2, &mut tr_log2);
+        assert_eq!(num_tiles, 4);
+        assert_eq!((tc_log2, tr_log2), (1, 1));
+
+        let mut y0 = [0u8; 256 * 256];
+        let uv0 = [128u8; 256 * 128];
+        for r in 0..256 {
+            for c in 0..256 {
+                y0[r * 256 + c] = ((r * 5 + c * 3) & 0xFF) as u8;
+            }
+        }
+        let mut recon_y0 = [0u16; 256 * 256];
+        let mut recon_uv0 = [0u16; 256 * 128];
+
+        let mut out_k = [0u8; 262144];
+        let mut obu_off = 0usize;
+        let hdr_len = gcl_av1_write_frame_hdr_rs(
+            out_k.as_mut_ptr(),
+            out_k.len(),
+            w,
+            h,
+            8,
+            64,
+            1,
+            tc_log2,
+            tr_log2,
+            &mut obu_off,
+        );
+        assert!(hdr_len > 20 && obu_off > 2);
+
+        let mut tile_bufs = [[0u8; 65536]; 4];
+        let mut tile_lens = [0usize; 4];
+        for t in 0..4u32 {
+            tile_lens[t as usize] = gcl_av1_encode_tile_rs(
+                tile_bufs[t as usize].as_mut_ptr(),
+                tile_bufs[t as usize].len(),
+                t,
+                tc_log2,
+                tr_log2,
+                y0.as_ptr(),
+                uv0.as_ptr(),
+                w,
+                w,
+                core::ptr::null(),
+                core::ptr::null(),
+                recon_y0.as_mut_ptr(),
+                recon_uv0.as_mut_ptr(),
+                w,
+                h,
+                8,
+                64,
+                1,
+                256,
+            );
+            assert!(tile_lens[t as usize] > 4);
+        }
+        let ptrs: [*const u8; 4] = [
+            tile_bufs[0].as_ptr(),
+            tile_bufs[1].as_ptr(),
+            tile_bufs[2].as_ptr(),
+            tile_bufs[3].as_ptr(),
+        ];
+        let total_k = gcl_av1_assemble_frame_obu_rs(
+            out_k.as_mut_ptr(),
+            out_k.len(),
+            hdr_len,
+            obu_off,
+            ptrs.as_ptr(),
+            tile_lens.as_ptr(),
+            4,
+        );
+        assert_eq!(
+            total_k,
+            hdr_len + 3 * 4 + tile_lens[0] + tile_lens[1] + tile_lens[2] + tile_lens[3]
+        );
+        assert_eq!(&out_k[0..2], &[0x12, 0x00]); // TD
+        assert_eq!(out_k[obu_off], (OBU_FRAME << 3) | 0x02);
+
+        // Inter frame with identical input should hit fast-skip and be much smaller than keyframe!
+        let mut recon_y1 = [0u16; 256 * 256];
+        let mut recon_uv1 = [0u16; 256 * 128];
+        let mut out_p = [0u8; 262144];
+        let mut obu_off_p = 0usize;
+        let hdr_len_p = gcl_av1_write_frame_hdr_rs(
+            out_p.as_mut_ptr(),
+            out_p.len(),
+            w,
+            h,
+            8,
+            64,
+            0,
+            tc_log2,
+            tr_log2,
+            &mut obu_off_p,
+        );
+        assert!(hdr_len_p > 8 && obu_off_p == 2);
+        let mut tile_lens_p = [0usize; 4];
+        for t in 0..4u32 {
+            tile_lens_p[t as usize] = gcl_av1_encode_tile_rs(
+                tile_bufs[t as usize].as_mut_ptr(),
+                tile_bufs[t as usize].len(),
+                t,
+                tc_log2,
+                tr_log2,
+                y0.as_ptr(),
+                uv0.as_ptr(),
+                w,
+                w,
+                recon_y0.as_ptr(),
+                recon_uv0.as_ptr(),
+                recon_y1.as_mut_ptr(),
+                recon_uv1.as_mut_ptr(),
+                w,
+                h,
+                8,
+                64,
+                0,
+                256,
+            );
+            assert!(tile_lens_p[t as usize] > 0);
+        }
+        let total_p = gcl_av1_assemble_frame_obu_rs(
+            out_p.as_mut_ptr(),
+            out_p.len(),
+            hdr_len_p,
+            obu_off_p,
+            ptrs.as_ptr(),
+            tile_lens_p.as_ptr(),
+            4,
+        );
+        assert!(total_p > hdr_len_p && total_p < total_k);
     }
 }
 

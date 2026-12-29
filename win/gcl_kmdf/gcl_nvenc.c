@@ -247,6 +247,10 @@ extern int32_t gcl_hevc_query_caps_rs(uint32_t cap_id);
 extern size_t gcl_av1_write_seq_hdr_rs(uint8_t *out, size_t cap, uint32_t width, uint32_t height, uint32_t bit_depth);
 extern size_t gcl_av1_encode_keyframe_rs(uint8_t *out, size_t cap, const uint8_t *y_plane, const uint8_t *uv_plane, uint32_t y_stride, uint32_t uv_stride, uint32_t width, uint32_t height, uint32_t bit_depth, uint32_t q_idx, uint16_t *recon_y, uint16_t *recon_uv);
 extern size_t gcl_av1_encode_inter_frame_rs(uint8_t *out, size_t cap, const uint8_t *y_plane, const uint8_t *uv_plane, uint32_t y_stride, uint32_t uv_stride, const uint16_t *ref_y, const uint16_t *ref_uv, uint16_t *recon_y, uint16_t *recon_uv, uint32_t width, uint32_t height, uint32_t bit_depth, uint32_t q_idx);
+extern uint32_t gcl_av1_plan_tiles_rs(uint32_t width, uint32_t height, uint32_t max_threads, uint32_t *out_tile_cols_log2, uint32_t *out_tile_rows_log2);
+extern size_t gcl_av1_write_frame_hdr_rs(uint8_t *out, size_t cap, uint32_t width, uint32_t height, uint32_t bit_depth, uint32_t q_idx, int32_t is_keyframe, uint32_t tile_cols_log2, uint32_t tile_rows_log2, size_t *out_frame_obu_off);
+extern size_t gcl_av1_encode_tile_rs(uint8_t *out, size_t cap, uint32_t tile_idx, uint32_t tile_cols_log2, uint32_t tile_rows_log2, const uint8_t *y_plane, const uint8_t *uv_plane, uint32_t y_stride, uint32_t uv_stride, const uint16_t *ref_y, const uint16_t *ref_uv, uint16_t *recon_y, uint16_t *recon_uv, uint32_t width, uint32_t height, uint32_t bit_depth, uint32_t q_idx, int32_t is_keyframe, uint32_t skip_scale_q8);
+extern size_t gcl_av1_assemble_frame_obu_rs(uint8_t *out, size_t cap, size_t hdr_len, size_t frame_obu_off, const uint8_t *const *tile_bufs, const size_t *tile_lens, uint32_t num_tiles);
 extern int32_t gcl_av1_query_caps_rs(uint32_t cap_id);
 
 typedef int CUresult;
@@ -381,12 +385,29 @@ typedef struct {
     int bit_depth; /* 8 or 10 */
     int hevc_poc;
     size_t hevc_ref_bytes;
-    /* Native Rust AV1 encoder host buffers (double-buffered 16-bit recon) */
+    /* Native Rust AV1 encoder host buffers (double-buffered 16-bit recon + parallel tiles) */
     uint8_t  *av1_host_frame;
     size_t    av1_host_cap;
     uint16_t *av1_recon_y[2];
     uint16_t *av1_recon_uv[2];
     int       av1_ref_idx;
+    uint32_t  av1_tile_cols_log2;
+    uint32_t  av1_tile_rows_log2;
+    uint32_t  av1_num_tiles;
+    uint8_t **av1_tile_bufs;
+    size_t   *av1_tile_lens;
+    size_t    av1_tile_cap;
+    const uint8_t  *av1_cur_y;
+    const uint8_t  *av1_cur_uv;
+    uint32_t        av1_cur_stride;
+    const uint16_t *av1_cur_ref_y;
+    const uint16_t *av1_cur_ref_uv;
+    uint16_t       *av1_cur_recon_y;
+    uint16_t       *av1_cur_recon_uv;
+    uint32_t        av1_cur_bd;
+    uint32_t        av1_cur_q_idx;
+    int32_t         av1_cur_is_kf;
+    uint32_t        av1_cur_skip_q8;
     int width, height;
     int mb_w, mb_h, total_mbs;
     int qp;
@@ -479,6 +500,22 @@ typedef struct {
 static VOID CALLBACK gcl_enc_worker(PTP_CALLBACK_INSTANCE instance, PVOID arg, PTP_WORK work) {
     (void)instance; (void)work;
     gcl_enc_t *e = (gcl_enc_t *)arg;
+    if (e->codec == 2) {
+        for (;;) {
+            int t = (int)InterlockedIncrement(&e->next_row) - 1;
+            if (t >= (int)e->av1_num_tiles) break;
+            e->av1_tile_lens[t] = gcl_av1_encode_tile_rs(
+                e->av1_tile_bufs[t], e->av1_tile_cap,
+                (uint32_t)t, e->av1_tile_cols_log2, e->av1_tile_rows_log2,
+                e->av1_cur_y, e->av1_cur_uv, e->av1_cur_stride, e->av1_cur_stride,
+                e->av1_cur_ref_y, e->av1_cur_ref_uv,
+                e->av1_cur_recon_y, e->av1_cur_recon_uv,
+                (uint32_t)e->width, (uint32_t)e->height,
+                e->av1_cur_bd, e->av1_cur_q_idx,
+                e->av1_cur_is_kf, e->av1_cur_skip_q8);
+        }
+        return;
+    }
     for (;;) {
         int r = (int)InterlockedIncrement(&e->next_row) - 1;
         if (r >= e->mb_h) break;
@@ -630,6 +667,16 @@ static void enc_free_work(gcl_enc_t *e) {
     }
     e->av1_ref_idx = 0;
     if (e->work) { WaitForThreadpoolWorkCallbacks(e->work,FALSE); CloseThreadpoolWork(e->work); e->work=NULL; }
+    if (e->av1_tile_bufs) {
+        for (uint32_t t = 0; t < e->av1_num_tiles; t++) free(e->av1_tile_bufs[t]);
+        free(e->av1_tile_bufs);
+        e->av1_tile_bufs = NULL;
+    }
+    free(e->av1_tile_lens); e->av1_tile_lens = NULL;
+    e->av1_num_tiles = 0;
+    e->av1_tile_cols_log2 = 0;
+    e->av1_tile_rows_log2 = 0;
+    e->av1_tile_cap = 0;
     if (e->mem_free) {
         if (e->d_recon)       { e->mem_free(e->d_recon); e->d_recon = 0; }
         if (e->d_nv12)        { e->mem_free(e->d_nv12); e->d_nv12 = 0; }
@@ -713,7 +760,7 @@ static const GCL_GUID GCL_GUID_HEVC_MAIN = {
     0xb514c39aU, 0xb55bU, 0x40faU, { 0x87, 0x8f, 0xf1, 0x25, 0x3b, 0x4d, 0xfd, 0xec }
 };
 static const GCL_GUID GCL_GUID_HEVC_MAIN10 = {
-    0xfa4d2b6cU, 0x3a5bU, 0x411aU, { 0x80, 0x18, 0x0a, 0x3f, 0x5e, 0x3c, 0x9b, 0x55 }
+    0xfa4d2b6cU, 0x3a5bU, 0x411aU, { 0x80, 0x18, 0x0a, 0x3f, 0x5e, 0x3c, 0x9b, 0xe5 }
 };
 
 static int enc_effective_av_mask(const gcl_enc_t *e) {
@@ -925,6 +972,18 @@ static int NVENCAPI gcl_nvEncInitializeEncoder(void *encoder, void *initParams) 
     if (encCfg && codec == 1 && memcmp(encCfg + 0x04, &GCL_GUID_HEVC_MAIN10, 16) == 0) {
         e->bit_depth = 10;
     }
+    if (encCfg && ((*(const uint32_t *)encCfg & 0xF0000000U) == 0x70000000U)) {
+        if (codec == 1) {
+            uint32_t out_bd = *(const uint32_t *)(encCfg + 0x170);
+            uint32_t in_bd  = *(const uint32_t *)(encCfg + 0x174);
+            uint32_t bf_bd  = (*(const uint32_t *)(encCfg + 0xB8) >> 14) & 7U;
+            if (out_bd == 10U || in_bd == 10U || bf_bd == 2U) e->bit_depth = 10;
+        } else if (codec == 2) {
+            uint32_t out_bd = *(const uint32_t *)(encCfg + 0x118);
+            uint32_t in_bd  = *(const uint32_t *)(encCfg + 0x11C);
+            if (out_bd == 10U || in_bd == 10U) e->bit_depth = 10;
+        }
+    }
 
     const char *opt = getenv("GCL6_OPEN_LOOP");
     int closed = (codec == 0) && e->gop_len > 1 && e->fn_me && e->fn_recon && !(opt && !strcmp(opt,"1"));
@@ -948,6 +1007,30 @@ static int NVENCAPI gcl_nvEncInitializeEncoder(void *encoder, void *initParams) 
             }
         }
         e->av1_ref_idx = 0;
+        e->av1_num_tiles = gcl_av1_plan_tiles_rs(
+            w, h, (uint32_t)e->num_threads,
+            &e->av1_tile_cols_log2, &e->av1_tile_rows_log2);
+        if (e->av1_num_tiles == 0) {
+            enc_free_work(e);
+            return NV_ENC_ERR_INVALID_PARAM;
+        }
+        size_t bs_cap = gcl_enc_bitstream_buf_cap_rs((int32_t)w, (int32_t)h);
+        e->av1_tile_cap = (bs_cap / (size_t)e->av1_num_tiles) + 262144u;
+        if (e->av1_tile_cap < 262144u) e->av1_tile_cap = 262144u;
+        e->av1_tile_bufs = (uint8_t **)calloc((size_t)e->av1_num_tiles, sizeof(uint8_t *));
+        e->av1_tile_lens = (size_t *)calloc((size_t)e->av1_num_tiles, sizeof(size_t));
+        if (!e->av1_tile_bufs || !e->av1_tile_lens) {
+            enc_free_work(e);
+            return NV_ENC_ERR_OUT_OF_MEMORY;
+        }
+        for (uint32_t t = 0; t < e->av1_num_tiles; t++) {
+            e->av1_tile_bufs[t] = (uint8_t *)malloc(e->av1_tile_cap);
+            if (!e->av1_tile_bufs[t]) {
+                enc_free_work(e);
+                return NV_ENC_ERR_OUT_OF_MEMORY;
+            }
+        }
+        e->work = CreateThreadpoolWork(gcl_enc_worker, e, NULL);
         e->d_nv12_sz = ws.d_nv12_sz;
         if (e->cuda_ready && e->mem_alloc) {
             if (e->mem_alloc(&e->d_nv12, e->d_nv12_sz)) {
@@ -956,8 +1039,9 @@ static int NVENCAPI gcl_nvEncInitializeEncoder(void *encoder, void *initParams) 
             }
         }
         if (getenv("GCL6_VIDEO_TRACE")) {
-            fprintf(stderr, "[GCL6 VIDEO] native Rust AV1 encoder width=%u height=%u gop=%u rc=%u qp=%d/%d bitrate=%u\n",
-                    w, h, e->gop_len, e->rc_mode, e->qp_intra, e->qp_inter_p, e->avg_bitrate);
+            fprintf(stderr, "[GCL6 VIDEO] native Rust AV1 encoder width=%u height=%u tiles=%u (2^%u x 2^%u) threads=%d gop=%u rc=%u qp=%d/%d bitrate=%u\n",
+                    w, h, e->av1_num_tiles, e->av1_tile_cols_log2, e->av1_tile_rows_log2, e->num_threads,
+                    e->gop_len, e->rc_mode, e->qp_intra, e->qp_inter_p, e->avg_bitrate);
         }
         e->initialized = 1;
         return NV_ENC_SUCCESS;
@@ -1405,31 +1489,60 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
         if (q_raw > 252) q_raw = 252;
         uint32_t q_idx = (uint32_t)q_raw;
         if (!av1_y || !av1_uv) return NV_ENC_ERR_INVALID_PARAM;
-        if (e->cur_is_p) {
-            int ref_i = e->av1_ref_idx & 1;
-            int rec_i = ref_i ^ 1;
-            pos = gcl_av1_encode_inter_frame_rs(
-                bs->data, bs->cap,
-                av1_y, av1_uv, av1_stride, av1_stride,
-                e->av1_recon_y[ref_i], e->av1_recon_uv[ref_i],
-                e->av1_recon_y[rec_i], e->av1_recon_uv[rec_i],
-                (uint32_t)e->width, (uint32_t)e->height,
-                (uint32_t)av1_bd, q_idx);
-            e->av1_ref_idx = rec_i;
-        } else {
-            pos = gcl_av1_encode_keyframe_rs(
-                bs->data, bs->cap,
-                av1_y, av1_uv, av1_stride, av1_stride,
-                (uint32_t)e->width, (uint32_t)e->height,
-                (uint32_t)av1_bd, q_idx,
-                e->av1_recon_y[0], e->av1_recon_uv[0]);
-            e->av1_ref_idx = 0;
-            e->has_ref = 1;
-        }
-        if (pos == 0 || pos > bs->cap) {
-            snprintf(e->last_err, sizeof(e->last_err), "AV1 encode failed (pos=%zu)", pos);
+        uint32_t preset_skip_q8 = e->has_fine_cfg ? e->fine_cfg.preset.skip_scale_q8 : 256U;
+        uint32_t taq_skip_q8 = e->has_fine_cfg
+            ? gcl_nvenc_aq_skip_scale_rs((int32_t)e->fine_cfg.enable_temporal_aq, e->la_state.last_motion_ratio_q8)
+            : 256U;
+        uint32_t av1_skip_q8 = (uint32_t)(((uint64_t)preset_skip_q8 * (uint64_t)taq_skip_q8) >> 8);
+        if (av1_skip_q8 == 0U) av1_skip_q8 = 256U;
+
+        int is_kf = !e->cur_is_p;
+        int ref_i = e->av1_ref_idx & 1;
+        int rec_i = is_kf ? 0 : (ref_i ^ 1);
+        size_t frame_obu_off = 0;
+        size_t hdr_len = gcl_av1_write_frame_hdr_rs(
+            bs->data, bs->cap,
+            (uint32_t)e->width, (uint32_t)e->height,
+            (uint32_t)av1_bd, q_idx, is_kf,
+            e->av1_tile_cols_log2, e->av1_tile_rows_log2,
+            &frame_obu_off);
+        if (hdr_len == 0 || hdr_len >= bs->cap) {
+            snprintf(e->last_err, sizeof(e->last_err), "AV1 header write failed (hdr_len=%zu)", hdr_len);
             return NV_ENC_ERR_INVALID_PARAM;
         }
+
+        e->av1_cur_y = av1_y;
+        e->av1_cur_uv = av1_uv;
+        e->av1_cur_stride = av1_stride;
+        e->av1_cur_ref_y = is_kf ? NULL : e->av1_recon_y[ref_i];
+        e->av1_cur_ref_uv = is_kf ? NULL : e->av1_recon_uv[ref_i];
+        e->av1_cur_recon_y = e->av1_recon_y[rec_i];
+        e->av1_cur_recon_uv = e->av1_recon_uv[rec_i];
+        e->av1_cur_bd = (uint32_t)av1_bd;
+        e->av1_cur_q_idx = q_idx;
+        e->av1_cur_is_kf = is_kf;
+        e->av1_cur_skip_q8 = av1_skip_q8;
+
+        int nt = e->num_threads;
+        if (nt > (int)e->av1_num_tiles) nt = (int)e->av1_num_tiles;
+        if (nt < 1) nt = 1;
+        e->next_row = 0;
+        if (e->work && nt > 1) {
+            for (int i = 1; i < nt; i++) SubmitThreadpoolWork(e->work);
+        }
+        gcl_enc_worker(NULL, e, NULL);
+        if (e->work && nt > 1) WaitForThreadpoolWorkCallbacks(e->work, FALSE);
+
+        pos = gcl_av1_assemble_frame_obu_rs(
+            bs->data, bs->cap, hdr_len, frame_obu_off,
+            (const uint8_t *const *)e->av1_tile_bufs,
+            e->av1_tile_lens, e->av1_num_tiles);
+        if (pos == 0 || pos > bs->cap) {
+            snprintf(e->last_err, sizeof(e->last_err), "AV1 tile assemble failed (pos=%zu)", pos);
+            return NV_ENC_ERR_INVALID_PARAM;
+        }
+        e->av1_ref_idx = rec_i;
+        if (is_kf) e->has_ref = 1;
         goto post_encode;
     }
 

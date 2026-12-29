@@ -1205,6 +1205,28 @@ extern int32_t gcl_cuda_rs_graph_edit_edges(uint32_t *edges, size_t edges_cap, u
 extern int32_t gcl_cuda_rs_graph_validate_node_ref(const void *graph, const void *refs_base, uint32_t node_count, const void *handle);
 extern int32_t gcl_cuda_rs_graph_edge_add_sorted(uint32_t *edges, size_t edges_cap, uint32_t *io_edge_count, uint32_t *delta, size_t delta_len);
 extern int32_t gcl_cuda_rs_graph_edge_remove_sorted(uint32_t *edges, size_t edges_cap, uint32_t *io_edge_count, uint32_t *delta, size_t delta_len);
+typedef struct { uint64_t dst; size_t len; uint32_t sp, dp, w, h, val32; uint8_t kind, uc, _pad[2]; } gcl_rs_graph_memset_plan;
+typedef struct { uint64_t dst; size_t pitch; uint32_t value, element_size; size_t width, height; } gcl_rs_graph_memset_out;
+extern int32_t gcl_cuda_rs_graph_validate_edge_data(const uint8_t *edge_data, size_t edge_count);
+extern int32_t gcl_cuda_rs_graph_check_parents(const void *graph, const void *refs_base, uint32_t node_count, uint32_t edge_count, const void *const *deps, size_t ndeps);
+extern int32_t gcl_cuda_rs_graph_edit_dep_handles(const void *graph, const void *refs_base, uint32_t node_count, uint32_t *edges, size_t edges_cap, uint32_t *io_edge_count, const void *const *from, const void *const *to, const uint8_t *edge_data, size_t count, int32_t remove_edges);
+extern size_t gcl_cuda_rs_graph_root_nodes(uint32_t node_count, const uint32_t *edges, size_t edge_count, uint32_t *out_indices, size_t cap);
+extern size_t gcl_cuda_rs_graph_node_neighbors(uint32_t node_idx, const uint32_t *edges, size_t edge_count, int32_t outgoing, uint32_t *out_indices, size_t cap);
+extern int32_t gcl_cuda_rs_graph_node_type(uint8_t kind, uint8_t orig_kind);
+extern int32_t gcl_cuda_rs_graph_is_switchable_kind(uint8_t kind, uint8_t orig_kind);
+extern int32_t gcl_cuda_rs_graph_plan_memset_node(uint64_t dst, size_t pitch, uint32_t value, uint32_t element_size, size_t width, size_t height, gcl_rs_graph_memset_plan *out_plan);
+extern int32_t gcl_cuda_rs_graph_unpack_memset_node(uint8_t kind, uint8_t uc, uint32_t val32, uint64_t dst, uint32_t sp, uint32_t w, uint32_t h, size_t len, gcl_rs_graph_memset_out *out_params);
+typedef struct { size_t src_x_in_bytes, src_y, src_z, src_pitch, src_height; uint64_t src_base; size_t dst_x_in_bytes, dst_y, dst_z, dst_pitch, dst_height; uint64_t dst_base; size_t width_in_bytes, height, depth; int32_t src_mem_type, dst_mem_type; } gcl_rs_memcpy3d_aux_in;
+typedef struct { uint64_t src_addr, dst_addr; size_t len; uint32_t sp, dp, w, h; uint8_t kind, uc, needs_h2d_snap, _pad; } gcl_rs_memcpy3d_aux_out;
+typedef struct { int32_t src_mem_type, dst_mem_type; uint64_t src_addr, dst_addr; size_t src_pitch, dst_pitch, width_in_bytes, height, depth; } gcl_rs_memcpy3d_unpack_out;
+typedef struct { uint32_t use_ce2d, _pad; size_t lines, depth, sp, dp, tile_limit; } gcl_rs_peer_rows_plan;
+extern int32_t gcl_cuda_rs_tex_map_gl_format(int32_t gl_ifmt, int32_t *out_fmt, uint32_t *out_chans);
+extern size_t gcl_cuda_rs_array_resolve_pitch(size_t arr_w, int32_t arr_fmt, uint32_t arr_chans, size_t explicit_pitch);
+extern int32_t gcl_cuda_rs_tex_validate_batch3d_op_header(size_t width, size_t height, size_t depth, uint32_t order, uint32_t flags);
+extern int32_t gcl_cuda_rs_tex_validate_batch3d_operand(uint32_t op_type, uint64_t ptr, size_t pitch_raw, size_t rows_raw, size_t width, size_t height, size_t depth, int32_t has_buf, uint64_t buf_off, uint64_t buf_len, size_t *out_span);
+extern int32_t gcl_cuda_rs_tex_plan_memcpy3d_aux(const gcl_rs_memcpy3d_aux_in *inp, gcl_rs_memcpy3d_aux_out *out);
+extern int32_t gcl_cuda_rs_tex_unpack_memcpy3d_aux(uint8_t kind, uint8_t uc, uint64_t src, uint64_t dst, size_t len, uint32_t sp, uint32_t dp, uint32_t w, uint32_t h, gcl_rs_memcpy3d_unpack_out *out);
+extern int32_t gcl_cuda_rs_tex_plan_peer_rows(size_t lines, size_t depth, size_t sp, size_t dp, size_t ss, size_t ds, size_t bytes, size_t p2p_chunk, gcl_rs_peer_rows_plan *out);
 extern size_t gcl_cuda_rs_pb_emit_um_batch(uint32_t *out, size_t out_cap, int32_t need_prev_wait, uint64_t va_sem, uint32_t prev_tag, int32_t need_ce2_wait, uint64_t va_ce2_sem, uint32_t ce2_pend, int32_t need_state, uint32_t compute_class, uint64_t lmem_va, uint64_t lmem_tpc, int32_t has_tex, uint64_t va_tsc, uint64_t va_tic, uint64_t va_qmd_head);
 extern int32_t gcl_cuda_rs_fuse_d2d_1d(uint64_t src_va, uint64_t dst_va, uint64_t len, gcl_rs_fuse_plan *out_plan);
 extern int32_t gcl_cuda_rs_fuse_d2d_2d(uint64_t src_va, uint64_t dst_va, uint32_t sp, uint32_t dp, uint32_t w, uint32_t h, gcl_rs_fuse_plan *out_plan);
@@ -10539,26 +10561,12 @@ static int gcl_edge_ref(gcl_graph *g, CUgraphNode h) {
     return (int)gcl_cuda_rs_graph_validate_node_ref(g, g->meta->refs, g->count, h);
 }
 static CUresult gcl_edge_data(const void *p, size_t n) {
-    /* CUgraphEdgeData is eight bytes; only full dependencies are supported. */
-    if (n > GCL_EDGE_LIMIT) return CUDA_ERROR_INVALID_VALUE;
-    if (p) for (size_t i = 0; i < n * 8; ++i)
-        if (((const uint8_t *)p)[i]) return CUDA_ERROR_NOT_SUPPORTED;
-    return CUDA_SUCCESS;
+    return (CUresult)gcl_cuda_rs_graph_validate_edge_data((const uint8_t *)p, n);
 }
 static CUresult gcl_check_parents(gcl_graph *g, const CUgraphNode *deps, size_t n) {
-    if (!g || !g->meta || n > g->count || (n && !deps)) return CUDA_ERROR_INVALID_VALUE;
-    if (g->count >= GCL_MAX_GRAPH_NODES) return CUDA_ERROR_OUT_OF_MEMORY;
-    if (!n) return CUDA_SUCCESS;
-    /* Reserve two implicit predecessors per future capture node. */
-    if (g->edge_count + n + 2 * (GCL_MAX_GRAPH_NODES - g->count - 1) > GCL_EDGE_LIMIT)
-        return CUDA_ERROR_OUT_OF_MEMORY;
-    uint8_t seen[GCL_MAX_GRAPH_NODES] = {0};
-    for (size_t i = 0; i < n; ++i) {
-        int src = gcl_edge_ref(g, deps[i]);
-        if (src < 0 || seen[src]) return CUDA_ERROR_INVALID_VALUE;
-        seen[src] = 1;
-    }
-    return CUDA_SUCCESS;
+    if (!g || !g->meta) return CUDA_ERROR_INVALID_VALUE;
+    return (CUresult)gcl_cuda_rs_graph_check_parents(
+        g, g->meta->refs, g->count, g->edge_count, (const void *const *)deps, n);
 }
 static void gcl_record_parents(gcl_graph *g, uint32_t idx, const CUgraphNode *deps, size_t n) {
     if (!n) return;
@@ -12933,139 +12941,11 @@ DLLEXPORT CUresult cuGraphicsGLRegisterBuffer(void **res, unsigned buffer, unsig
     return CUDA_SUCCESS;
 }
 static void gcl_gl_map_internal_format(int ifmt, int *out_fmt, unsigned int *out_chans) {
-    /* CUarray_format:
-     * 0x01 = UNSIGNED_INT8,  0x02 = UNSIGNED_INT16, 0x03 = UNSIGNED_INT32,
-     * 0x08 = SIGNED_INT8,    0x09 = SIGNED_INT16,   0x0A = SIGNED_INT32,
-     * 0x10 = HALF (fp16),    0x20 = FLOAT (fp32). */
-    switch ((unsigned int)ifmt) {
-    /* ---- 8-bit unsigned normalized / uint8 ---- */
-    case 4U:      /* legacy 4-component base internalFormat */
-    case 3U:      /* legacy 3-component base internalFormat */
-    case 0x1908U: /* GL_RGBA */
-    case 0x1907U: /* GL_RGB */
-    case 0x8058U: /* GL_RGBA8 */
-    case 0x8051U: /* GL_RGB8 */
-    case 0x8C43U: /* GL_SRGB8_ALPHA8 */
-    case 0x8C42U: /* GL_SRGB_ALPHA */
-    case 0x8C41U: /* GL_SRGB8 */
-    case 0x8C40U: /* GL_SRGB */
-    case 0x80E1U: /* GL_BGRA */
-    case 0x80E0U: /* GL_BGR */
-    case 0x8D7CU: /* GL_RGBA8UI */
-    case 0x8D7DU: /* GL_RGB8UI */
-        *out_fmt = 0x01; *out_chans = 4U; return;
-    case 2U:      /* legacy 2-component */
-    case 0x822BU: /* GL_RG8 */
-    case 0x8227U: /* GL_RG */
-    case 0x8238U: /* GL_RG8UI */
-    case 0x190AU: /* GL_LUMINANCE_ALPHA */
-    case 0x8045U: /* GL_LUMINANCE8_ALPHA8 */
-        *out_fmt = 0x01; *out_chans = 2U; return;
-    case 1U:      /* legacy 1-component */
-    case 0x8229U: /* GL_R8 */
-    case 0x1903U: /* GL_RED */
-    case 0x8232U: /* GL_R8UI */
-    case 0x1909U: /* GL_LUMINANCE */
-    case 0x8040U: /* GL_LUMINANCE8 */
-    case 0x1906U: /* GL_ALPHA */
-    case 0x803CU: /* GL_ALPHA8 */
-    case 0x8049U: /* GL_INTENSITY */
-    case 0x804BU: /* GL_INTENSITY8 */
-        *out_fmt = 0x01; *out_chans = 1U; return;
-
-    /* ---- 8-bit signed / snorm ---- */
-    case 0x8D8EU: /* GL_RGBA8I */
-    case 0x8D8FU: /* GL_RGB8I */
-    case 0x8F97U: /* GL_RGBA8_SNORM */
-    case 0x8F96U: /* GL_RGB8_SNORM */
-        *out_fmt = 0x08; *out_chans = 4U; return;
-    case 0x8237U: /* GL_RG8I */
-    case 0x8F95U: /* GL_RG8_SNORM */
-        *out_fmt = 0x08; *out_chans = 2U; return;
-    case 0x8231U: /* GL_R8I */
-    case 0x8F94U: /* GL_R8_SNORM */
-        *out_fmt = 0x08; *out_chans = 1U; return;
-
-    /* ---- 16-bit unsigned normalized / uint16 / packed 10-bit ---- */
-    case 0x805BU: /* GL_RGBA16 */
-    case 0x805AU: /* GL_RGBA12 */
-    case 0x8054U: /* GL_RGB16 */
-    case 0x8052U: /* GL_RGB10 */
-    case 0x8059U: /* GL_RGB10_A2 */
-    case 0x906FU: /* GL_RGB10_A2UI */
-    case 0x8D76U: /* GL_RGBA16UI */
-    case 0x8D77U: /* GL_RGB16UI */
-        *out_fmt = 0x02; *out_chans = 4U; return;
-    case 0x822CU: /* GL_RG16 */
-    case 0x823AU: /* GL_RG16UI */
-    case 0x8048U: /* GL_LUMINANCE16_ALPHA16 */
-        *out_fmt = 0x02; *out_chans = 2U; return;
-    case 0x822AU: /* GL_R16 */
-    case 0x8234U: /* GL_R16UI */
-    case 0x8042U: /* GL_LUMINANCE16 */
-    case 0x803EU: /* GL_ALPHA16 */
-    case 0x804DU: /* GL_INTENSITY16 */
-    case 0x81A5U: /* GL_DEPTH_COMPONENT16 */
-        *out_fmt = 0x02; *out_chans = 1U; return;
-
-    /* ---- 16-bit signed / snorm ---- */
-    case 0x8D88U: /* GL_RGBA16I */
-    case 0x8D89U: /* GL_RGB16I */
-    case 0x8F9BU: /* GL_RGBA16_SNORM */
-    case 0x8F9AU: /* GL_RGB16_SNORM */
-        *out_fmt = 0x09; *out_chans = 4U; return;
-    case 0x8239U: /* GL_RG16I */
-    case 0x8F99U: /* GL_RG16_SNORM */
-        *out_fmt = 0x09; *out_chans = 2U; return;
-    case 0x8233U: /* GL_R16I */
-    case 0x8F98U: /* GL_R16_SNORM */
-        *out_fmt = 0x09; *out_chans = 1U; return;
-
-    /* ---- 32-bit unsigned int ---- */
-    case 0x8D70U: /* GL_RGBA32UI */
-    case 0x8D71U: /* GL_RGB32UI */
-        *out_fmt = 0x03; *out_chans = 4U; return;
-    case 0x823CU: /* GL_RG32UI */
-        *out_fmt = 0x03; *out_chans = 2U; return;
-    case 0x8236U: /* GL_R32UI */
-    case 0x88F0U: /* GL_DEPTH24_STENCIL8 */
-    case 0x81A6U: /* GL_DEPTH_COMPONENT24 */
-        *out_fmt = 0x03; *out_chans = 1U; return;
-
-    /* ---- 32-bit signed int ---- */
-    case 0x8D82U: /* GL_RGBA32I */
-    case 0x8D83U: /* GL_RGB32I */
-        *out_fmt = 0x0A; *out_chans = 4U; return;
-    case 0x823BU: /* GL_RG32I */
-        *out_fmt = 0x0A; *out_chans = 2U; return;
-    case 0x8235U: /* GL_R32I */
-        *out_fmt = 0x0A; *out_chans = 1U; return;
-
-    /* ---- 16-bit half float ---- */
-    case 0x881AU: /* GL_RGBA16F */
-    case 0x881BU: /* GL_RGB16F */
-        *out_fmt = 0x10; *out_chans = 4U; return;
-    case 0x822FU: /* GL_RG16F */
-        *out_fmt = 0x10; *out_chans = 2U; return;
-    case 0x822DU: /* GL_R16F */
-        *out_fmt = 0x10; *out_chans = 1U; return;
-
-    /* ---- 32-bit float ---- */
-    case 0x8814U: /* GL_RGBA32F */
-    case 0x8815U: /* GL_RGB32F */
-        *out_fmt = 0x20; *out_chans = 4U; return;
-    case 0x8230U: /* GL_RG32F */
-        *out_fmt = 0x20; *out_chans = 2U; return;
-    case 0x822EU: /* GL_R32F */
-    case 0x8CACU: /* GL_DEPTH_COMPONENT32F */
-    case 0x1902U: /* GL_DEPTH_COMPONENT */
-        *out_fmt = 0x20; *out_chans = 1U; return;
-
-    default:
-        *out_fmt = 0x01; /* Default to UNSIGNED_INT8 RGBA when GL texture is present */
-        *out_chans = 4U;
-        return;
-    }
+    int32_t fmt = 0x01;
+    uint32_t chans = 4U;
+    (void)gcl_cuda_rs_tex_map_gl_format((int32_t)ifmt, &fmt, &chans);
+    *out_fmt = (int)fmt;
+    *out_chans = (unsigned int)chans;
 }
 
 static int gcl_gl_probe_image_desc(unsigned image, unsigned target,
@@ -14401,19 +14281,7 @@ DLLEXPORT CUresult cuGraphNodeGetType(CUgraphNode hNode, int *type) {
     if (ref->magic != GCL_GNODE_MAGIC || !ref->graph) { *type = 0; return CUDA_SUCCESS; }
     gcl_graph *g = (gcl_graph *)ref->graph;
     if (ref->idx >= g->count) return CUDA_ERROR_INVALID_VALUE;
-    uint8_t k = g->aux[ref->idx].orig_kind ? g->aux[ref->idx].orig_kind : g->aux[ref->idx].kind;
-    if (k == 0) *type = 0;                     /* KERNEL */
-    else if (k == 1 || k == 2 || k == 3 || k == 14 || k == 15 || k == 17) *type = 1; /* MEMCPY */
-    else if (k == 4 || k == 7 || k == 8) *type = 2; /* MEMSET */
-    else if (k == 5) *type = 3;                /* HOST */
-    else if (k == 6) *type = 5;                /* CU_GRAPH_NODE_TYPE_EMPTY */
-    else if (k == 9) *type = 7;                /* CU_GRAPH_NODE_TYPE_EVENT_RECORD */
-    else if (k == 10) *type = 6;               /* CU_GRAPH_NODE_TYPE_WAIT_EVENT */
-    else if (k == 11) *type = 4;               /* CU_GRAPH_NODE_TYPE_GRAPH (child) */
-    else if (k == 12) *type = 10;              /* CU_GRAPH_NODE_TYPE_MEM_ALLOC */
-    else if (k == 16) *type = 12; /* BATCH_MEM_OP */
-    else if (k == 13) *type = 11;              /* CU_GRAPH_NODE_TYPE_MEM_FREE */
-    else *type = 0;
+    *type = (int)gcl_cuda_rs_graph_node_type(g->aux[ref->idx].kind, g->aux[ref->idx].orig_kind);
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuMemcpy2D_v2(const void *pCopy) {
@@ -14447,15 +14315,13 @@ DLLEXPORT CUresult cuMemcpy2D_v2(const void *pCopy) {
     CUdeviceptr d_raw_dev = c->dstDevice;
     if (st == 3 && c->srcArray) {
         const struct { size_t w, h, d; int fmt; unsigned int chans, flags; CUdeviceptr dptr; } *arr = c->srcArray;
-        size_t bpe = (size_t)gcl_cuda_rs_array_bpe(arr->fmt);
         st = 2; s_raw_dev = arr->dptr;
-        if (!c->srcPitch) sp = arr->w * bpe * arr->chans;
+        sp = gcl_cuda_rs_array_resolve_pitch(arr->w, arr->fmt, arr->chans, c->srcPitch);
     }
     if (dt == 3 && c->dstArray) {
         const struct { size_t w, h, d; int fmt; unsigned int chans, flags; CUdeviceptr dptr; } *arr = c->dstArray;
-        size_t bpe = (size_t)gcl_cuda_rs_array_bpe(arr->fmt);
         dt = 2; d_raw_dev = arr->dptr;
-        if (!c->dstPitch) dp = arr->w * bpe * arr->chans;
+        dp = gcl_cuda_rs_array_resolve_pitch(arr->w, arr->fmt, arr->chans, c->dstPitch);
     }
     if (st == 4) {
         uint64_t s_any = c->srcDevice ? (uint64_t)c->srcDevice : (uint64_t)(uintptr_t)c->srcHost;
@@ -15347,32 +15213,13 @@ DLLEXPORT CUresult cuDeviceGraphMemTrim(CUdevice device) {
 
 static CUresult gcl_edit_edges(gcl_graph *g, const CUgraphNode *from, const CUgraphNode *to,
                                 const void *data, size_t n, int remove_edges) {
-    if (!g || !g->meta || (n && (!from || !to))) return CUDA_ERROR_INVALID_VALUE;
+    if (!g || !g->meta) return CUDA_ERROR_INVALID_VALUE;
     if (!n) return CUDA_SUCCESS;
-    CUresult r = gcl_edge_data(data, n);
-    if (r != CUDA_SUCCESS) return r;
-    if (remove_edges && n > g->edge_count) return CUDA_ERROR_INVALID_VALUE;
-    if (!remove_edges && g->edge_count + n + 2 * (GCL_MAX_GRAPH_NODES - g->count) > GCL_EDGE_LIMIT)
-        return CUDA_ERROR_OUT_OF_MEMORY;
-    /* Prepare the entire edit before committing, including duplicate checks. */
-    uint32_t *delta = (uint32_t *)malloc(n * sizeof(*delta));
-    if (!delta) return CUDA_ERROR_OUT_OF_MEMORY;
-    for (size_t i = 0; i < n; ++i) {
-        int a = gcl_edge_ref(g, from[i]), b = gcl_edge_ref(g, to[i]);
-        if (a < 0 || b < 0 || a == b) { free(delta); return CUDA_ERROR_INVALID_VALUE; }
-        if (a > b) { free(delta); return CUDA_ERROR_NOT_SUPPORTED; }
-        delta[i] = ((uint32_t)b << 16) | (uint32_t)a;
-    }
-    int32_t edit_ok = remove_edges
-        ? gcl_cuda_rs_graph_edge_remove_sorted(g->edges, GCL_EDGE_LIMIT, &g->edge_count, delta, n)
-        : gcl_cuda_rs_graph_edge_add_sorted(g->edges, GCL_EDGE_LIMIT, &g->edge_count, delta, n);
-    if (!edit_ok) {
-        free(delta);
-        return CUDA_ERROR_INVALID_VALUE;
-    }
-    free(delta);
-    g->explicit_order = 1;
-    return CUDA_SUCCESS;
+    CUresult rc = (CUresult)gcl_cuda_rs_graph_edit_dep_handles(
+        g, g->meta->refs, g->count, g->edges, GCL_EDGE_LIMIT, &g->edge_count,
+        (const void *const *)from, (const void *const *)to, (const uint8_t *)data, n, remove_edges);
+    if (rc == CUDA_SUCCESS) g->explicit_order = 1;
+    return rc;
 }
 static CUresult gcl_list_edges(gcl_graph *g, CUgraphNode *from, CUgraphNode *to, void *data, size_t *n) {
     if (!g || !g->meta || !n || (!!from != !!to)) return CUDA_ERROR_INVALID_VALUE;
@@ -15391,16 +15238,18 @@ static CUresult gcl_neighbors(CUgraphNode h, CUgraphNode *out, void *data, size_
     gcl_graph *g = (gcl_graph *)((gcl_gnode_ref *)h)->graph;
     int index = gcl_edge_ref(g, h);
     if (index < 0) return CUDA_ERROR_INVALID_VALUE;
-    size_t cap = out ? *n : 0, count = 0;
+    size_t cap = out ? *n : 0;
     if (cap > SIZE_MAX / 8) return CUDA_ERROR_INVALID_VALUE;
     if (data && cap) memset(data, 0, cap * 8);
-    for (uint32_t i = 0; i < g->edge_count; ++i) {
-        uint32_t src = g->edges[i] & 65535U, dst = g->edges[i] >> 16;
-        if ((outgoing ? src : dst) != (uint32_t)index) continue;
-        if (count < cap) out[count] = (CUgraphNode)&g->meta->refs[outgoing ? dst : src];
-        ++count;
+    uint32_t idxs[GCL_MAX_GRAPH_NODES];
+    size_t fill_cap = (cap < GCL_MAX_GRAPH_NODES) ? cap : GCL_MAX_GRAPH_NODES;
+    size_t count = gcl_cuda_rs_graph_node_neighbors(
+        (uint32_t)index, g->edges, g->edge_count, outgoing, out ? idxs : NULL, out ? fill_cap : 0U);
+    size_t written = (count < fill_cap) ? count : fill_cap;
+    if (out) {
+        for (size_t i = 0; i < written; ++i) out[i] = (CUgraphNode)&g->meta->refs[idxs[i]];
+        for (size_t i = written; i < cap; ++i) out[i] = NULL;
     }
-    for (size_t i = count; i < cap; ++i) out[i] = NULL;
     *n = (!out || count < cap) ? count : cap;
     return CUDA_SUCCESS;
 }
@@ -15425,14 +15274,16 @@ DLLEXPORT CUresult cuGraphGetEdges_v2(CUgraph hGraph, CUgraphNode *from, CUgraph
 DLLEXPORT CUresult cuGraphGetRootNodes(CUgraph hGraph, CUgraphNode *rootNodes, size_t *numRootNodes) {
     if (!hGraph || !numRootNodes) return CUDA_ERROR_INVALID_VALUE;
     gcl_graph *g = (gcl_graph *)hGraph;
-    size_t cap = rootNodes ? *numRootNodes : 0, count = 0;
-    uint8_t child[GCL_MAX_GRAPH_NODES] = {0};
-    for (uint32_t i = 0; i < g->edge_count; ++i) child[g->edges[i] >> 16] = 1;
-    for (uint32_t i = 0; i < g->count; ++i) if (!child[i]) {
-        if (count < cap) rootNodes[count] = (CUgraphNode)&g->meta->refs[i];
-        ++count;
+    size_t cap = rootNodes ? *numRootNodes : 0;
+    uint32_t idxs[GCL_MAX_GRAPH_NODES];
+    size_t fill_cap = (cap < GCL_MAX_GRAPH_NODES) ? cap : GCL_MAX_GRAPH_NODES;
+    size_t count = gcl_cuda_rs_graph_root_nodes(
+        g->count, g->edges, g->edge_count, rootNodes ? idxs : NULL, rootNodes ? fill_cap : 0U);
+    size_t written = (count < fill_cap) ? count : fill_cap;
+    if (rootNodes) {
+        for (size_t i = 0; i < written; ++i) rootNodes[i] = (CUgraphNode)&g->meta->refs[idxs[i]];
+        for (size_t i = written; i < cap; ++i) rootNodes[i] = NULL;
     }
-    for (size_t i = count; i < cap; ++i) rootNodes[i] = NULL;
     *numRootNodes = (!rootNodes || count < cap) ? count : cap;
     return CUDA_SUCCESS;
 }
@@ -15465,8 +15316,7 @@ static int gcl_switchable_node(gcl_graph *ex, gcl_gnode_ref *ref) {
     if (!ex || !ref || ref->magic != GCL_GNODE_MAGIC || !ex->meta ||
         ref->idx >= ex->count || &ex->meta->refs[ref->idx] != ref) return 0;
     const gcl_graph_aux *a = &ex->aux[ref->idx];
-    uint8_t kind = a->orig_kind ? a->orig_kind : a->kind;
-    return kind <= 4 || kind == 7 || kind == 8 || kind == 14 || kind == 15 || kind == 17;
+    return gcl_cuda_rs_graph_is_switchable_kind(a->kind, a->orig_kind);
 }
 DLLEXPORT CUresult cuGraphNodeSetEnabled(CUgraphExec hGraphExec, CUgraphNode hNode, unsigned int isEnabled) {
     gcl_graph *ex = (gcl_graph *)hGraphExec;
@@ -15530,14 +15380,15 @@ DLLEXPORT CUresult cuGraphAddMemsetNode(CUgraphNode *phGraphNode, CUgraph hGraph
         size_t width;
         size_t height;
     } *m = memsetParams;
-    uint8_t kind = (m->elementSize == 4) ? 8 : (m->elementSize == 2) ? 7 : 4;
-    size_t h = m->height ? m->height : 1;
-    size_t len = m->width * h;
+    gcl_rs_graph_memset_plan mp;
+    CUresult mrc = (CUresult)gcl_cuda_rs_graph_plan_memset_node(
+        (uint64_t)m->dst, m->pitch, m->value, m->elementSize, m->width, m->height, &mp);
+    if (mrc != CUDA_SUCCESS) return mrc;
     uint32_t idx = g->count++;
     gcl_graph_aux *a = &g->aux[idx];
     memset(a, 0, sizeof(*a));
-    a->kind = kind; a->uc = (uint8_t)m->value; a->val32 = m->value; a->dst = (uint64_t)m->dst; a->src = 0; a->len = len;
-    a->sp = (uint32_t)m->pitch; a->dp = (uint32_t)m->pitch; a->w = (uint32_t)m->width; a->h = (uint32_t)h;
+    a->kind = mp.kind; a->uc = mp.uc; a->val32 = mp.val32; a->dst = mp.dst; a->len = mp.len;
+    a->sp = mp.sp; a->dp = mp.dp; a->w = mp.w; a->h = mp.h;
     g->node_seg_start[idx] = 0xFFFFFFFFU;
     gcl_record_parents(g, idx, deps, ndeps);
     g->meta->refs[idx] = (gcl_gnode_ref){ GCL_GNODE_MAGIC, idx, g };
@@ -15673,92 +15524,64 @@ DLLEXPORT CUresult cuGraphExecChildGraphNodeSetParams(CUgraphExec hGraphExec, CU
     return CUDA_SUCCESS;
 }
 static void gcl_fill_memcpy3d_from_aux(const gcl_graph_aux *a, void *out) {
-    struct {
-        size_t srcXInBytes, srcY, srcZ, srcLOD; int srcMemoryType; const void *srcHost; CUdeviceptr srcDevice; void *srcArray; void *reserved0; size_t srcPitch, srcHeight;
-        size_t dstXInBytes, dstY, dstZ, dstLOD; int dstMemoryType; void *dstHost; CUdeviceptr dstDevice; void *dstArray; void *reserved1; size_t dstPitch, dstHeight;
-        size_t WidthInBytes, Height, Depth;
-    } *c = out;
+    gcl_cuda_memcpy3d *c = (gcl_cuda_memcpy3d *)out;
+    gcl_rs_memcpy3d_unpack_out up = {0};
+    (void)gcl_cuda_rs_tex_unpack_memcpy3d_aux(a->kind, a->uc, a->src, a->dst, a->len, a->sp, a->dp, a->w, a->h, &up);
     memset(c, 0, sizeof(*c));
-    c->WidthInBytes = a->len; c->Height = 1; c->Depth = 1;
-    if (a->kind == 14) {
-        int st = (int)(a->uc & 0xFU), dt = (int)((a->uc >> 4) & 0xFU);
-        c->srcMemoryType = st; c->dstMemoryType = dt;
-        if (st == 1) c->srcHost = (const void *)(uintptr_t)a->src; else c->srcDevice = (CUdeviceptr)a->src;
-        if (dt == 1) c->dstHost = (void *)(uintptr_t)a->dst; else c->dstDevice = (CUdeviceptr)a->dst;
-        c->srcPitch = a->sp; c->dstPitch = a->dp; c->WidthInBytes = a->w; c->Height = a->h; c->Depth = 1;
-    } else if (a->kind == 1 || a->kind == 15) { c->srcMemoryType = 2; c->srcDevice = (CUdeviceptr)a->src; c->dstMemoryType = 2; c->dstDevice = (CUdeviceptr)a->dst; }
-    else if (a->kind == 2) { c->srcMemoryType = 2; c->srcDevice = (CUdeviceptr)a->src; c->dstMemoryType = 1; c->dstHost = (void *)(uintptr_t)a->dst; }
-    else if (a->kind == 3) { c->srcMemoryType = 1; c->srcHost = (const void *)(uintptr_t)a->src; c->dstMemoryType = 2; c->dstDevice = (CUdeviceptr)a->dst; }
+    c->srcMemoryType = up.src_mem_type; c->dstMemoryType = up.dst_mem_type;
+    if (up.src_mem_type == 1) c->srcHost = (const void *)(uintptr_t)up.src_addr;
+    else if (up.src_mem_type == 2) c->srcDevice = (CUdeviceptr)up.src_addr;
+    if (up.dst_mem_type == 1) c->dstHost = (void *)(uintptr_t)up.dst_addr;
+    else if (up.dst_mem_type == 2) c->dstDevice = (CUdeviceptr)up.dst_addr;
+    c->srcPitch = up.src_pitch; c->dstPitch = up.dst_pitch;
+    c->WidthInBytes = up.width_in_bytes; c->Height = up.height; c->Depth = up.depth;
 }
 static CUresult gcl_apply_memcpy3d_to_aux(gcl_graph_aux *a, const void *pCopy, int snapshot_h2d) {
     const gcl_cuda_memcpy3d *c = (const gcl_cuda_memcpy3d *)pCopy;
-    size_t sp = c->srcPitch ? c->srcPitch : c->WidthInBytes;
-    size_t sh = c->srcHeight ? c->srcHeight : (c->Height ? c->Height : 1);
-    size_t dp = c->dstPitch ? c->dstPitch : c->WidthInBytes;
-    size_t dh = c->dstHeight ? c->dstHeight : (c->Height ? c->Height : 1);
-    size_t h = c->Height ? c->Height : 1;
-    size_t d = c->Depth ? c->Depth : 1;
     int st = c->srcMemoryType, dt = c->dstMemoryType;
-    const void *s_raw_host = c->srcHost;
-    void *d_raw_host = c->dstHost;
-    if (d > 1) return CUDA_ERROR_NOT_SUPPORTED;
+    uint64_t src_base = (st == 1) ? (uint64_t)(uintptr_t)c->srcHost : (uint64_t)c->srcDevice;
+    uint64_t dst_base = (dt == 1) ? (uint64_t)(uintptr_t)c->dstHost : (uint64_t)c->dstDevice;
     if (st == 4) {
-        if (find_buf_cur_first(c->srcDevice, &(uint64_t){0})) st = 2;
-        else { st = 1; s_raw_host = (const void *)(uintptr_t)c->srcDevice; }
+        if (find_buf_cur_first(c->srcDevice, &(uint64_t){0})) { st = 2; src_base = (uint64_t)c->srcDevice; }
+        else { st = 1; src_base = (uint64_t)c->srcDevice; }
     }
     if (dt == 4) {
-        if (find_buf_cur_first(c->dstDevice, &(uint64_t){0})) dt = 2;
-        else { dt = 1; d_raw_host = (void *)(uintptr_t)c->dstDevice; }
+        if (find_buf_cur_first(c->dstDevice, &(uint64_t){0})) { dt = 2; dst_base = (uint64_t)c->dstDevice; }
+        else { dt = 1; dst_base = (uint64_t)c->dstDevice; }
     }
-    if ((st != 1 && st != 2) || (dt != 1 && dt != 2) || (st == 1 && dt == 1)) {
-        return CUDA_ERROR_NOT_SUPPORTED;
-    }
-    size_t s_row = c->srcY + c->srcZ * sh;
-    size_t d_row = c->dstY + c->dstZ * dh;
-    uint64_t src = (st == 1) ? (uint64_t)(uintptr_t)((const uint8_t *)s_raw_host + s_row * sp + c->srcXInBytes)
-                             : (uint64_t)(c->srcDevice + s_row * sp + c->srcXInBytes);
-    uint64_t dst = (dt == 1) ? (uint64_t)(uintptr_t)((uint8_t *)d_raw_host + d_row * dp + c->dstXInBytes)
-                             : (uint64_t)(c->dstDevice + d_row * dp + c->dstXInBytes);
+    gcl_rs_memcpy3d_aux_in inp = {
+        c->srcXInBytes, c->srcY, c->srcZ, c->srcPitch, c->srcHeight, src_base,
+        c->dstXInBytes, c->dstY, c->dstZ, c->dstPitch, c->dstHeight, dst_base,
+        c->WidthInBytes, c->Height, c->Depth, st, dt
+    };
+    gcl_rs_memcpy3d_aux_out plan = {0};
+    CUresult rc = (CUresult)gcl_cuda_rs_tex_plan_memcpy3d_aux(&inp, &plan);
+    if (rc != CUDA_SUCCESS) return rc;
     memset(a, 0, sizeof(*a));
-    a->len = c->WidthInBytes * h;
-    if (h > 1 && (sp != c->WidthInBytes || dp != c->WidthInBytes)) {
-        a->kind = 14;
-        a->uc = (uint8_t)((st & 0xFU) | ((dt & 0xFU) << 4));
-        a->src = src; a->dst = dst;
-        a->sp = (uint32_t)sp; a->dp = (uint32_t)dp; a->w = (uint32_t)c->WidthInBytes; a->h = (uint32_t)h;
-        if (snapshot_h2d && st == 1 && dt == 2 && a->src && a->len > 0 && a->len <= (64ULL * 1024ULL * 1024ULL) &&
-                !gcl_graph_pinned_src(a->src, a->sp, a->w, a->h, g_cur_dev)) {
+    a->kind = plan.kind; a->uc = plan.uc;
+    a->src = plan.src_addr; a->dst = plan.dst_addr; a->len = plan.len;
+    if (plan.kind == 14) {
+        a->sp = plan.sp; a->dp = plan.dp; a->w = plan.w; a->h = plan.h;
+        if (snapshot_h2d && plan.needs_h2d_snap && !gcl_graph_pinned_src(a->src, a->sp, a->w, a->h, g_cur_dev)) {
             uint8_t *snap = (uint8_t *)malloc(a->len);
             if (!snap) return CUDA_ERROR_OUT_OF_MEMORY;
-            for (uint32_t y = 0; y < a->h; y++) {
+            for (uint32_t y = 0; y < a->h; y++)
                 memcpy(snap + (size_t)y * a->w, (const uint8_t *)(uintptr_t)a->src + (size_t)y * a->sp, a->w);
-            }
-            a->src = (uint64_t)(uintptr_t)snap;
-            a->sp = a->w;
-            a->flags |= GCL_AUX_FLAG_OWNED_SRC;
+            a->src = (uint64_t)(uintptr_t)snap; a->sp = a->w; a->flags |= GCL_AUX_FLAG_OWNED_SRC;
         }
-    } else if (st == 2 && dt == 2) {
+    } else if (plan.kind == 1) {
         uint64_t so = 0, doff = 0;
-        gcl_drv_buf *bs = find_buf_cur_first((CUdeviceptr)src, &so);
-        gcl_drv_buf *bd = find_buf_cur_first((CUdeviceptr)dst, &doff);
+        gcl_drv_buf *bs = find_buf_cur_first((CUdeviceptr)a->src, &so);
+        gcl_drv_buf *bd = find_buf_cur_first((CUdeviceptr)a->dst, &doff);
         if (bs && bd && bs->dev != bd->dev) {
-            a->kind = 15; a->src = src; a->dst = dst;
-            a->sp = (uint32_t)bs->dev; a->dp = (uint32_t)bd->dev;
-        } else {
-            a->kind = 1; a->src = src; a->dst = dst;
+            a->kind = 15; a->sp = (uint32_t)bs->dev; a->dp = (uint32_t)bd->dev;
         }
-    }
-    else if (st == 2 && dt == 1) { a->kind = 2; a->src = src; a->dst = dst; }
-    else {
-        a->kind = 3; a->src = src; a->dst = dst;
-        if (snapshot_h2d && a->src && a->len > 0 && a->len <= (64ULL * 1024ULL * 1024ULL) &&
-                !gcl_graph_pinned_src(a->src, a->len, a->len, 1, g_cur_dev)) {
-            void *snap = malloc(a->len);
-            if (!snap) return CUDA_ERROR_OUT_OF_MEMORY;
-            memcpy(snap, (const void *)(uintptr_t)a->src, a->len);
-            a->src = (uint64_t)(uintptr_t)snap;
-            a->flags |= GCL_AUX_FLAG_OWNED_SRC;
-        }
+    } else if (plan.kind == 3 && snapshot_h2d && plan.needs_h2d_snap &&
+               !gcl_graph_pinned_src(a->src, a->len, a->len, 1, g_cur_dev)) {
+        void *snap = malloc(a->len);
+        if (!snap) return CUDA_ERROR_OUT_OF_MEMORY;
+        memcpy(snap, (const void *)(uintptr_t)a->src, a->len);
+        a->src = (uint64_t)(uintptr_t)snap; a->flags |= GCL_AUX_FLAG_OWNED_SRC;
     }
     return CUDA_SUCCESS;
 }
@@ -15817,15 +15640,9 @@ DLLEXPORT CUresult cuGraphMemsetNodeGetParams(CUgraphNode hNode, void *nodeParam
     if (ref->magic != GCL_GNODE_MAGIC || !ref->graph) return CUDA_ERROR_INVALID_VALUE;
     gcl_graph *g = (gcl_graph *)ref->graph;
     if (ref->idx >= g->count) return CUDA_ERROR_INVALID_VALUE;
-    struct { CUdeviceptr dst; size_t pitch; unsigned int value; unsigned int elementSize; size_t width; size_t height; } *m = nodeParams;
     const gcl_graph_aux *a = &g->aux[ref->idx];
-    m->dst = (CUdeviceptr)a->dst;
-    m->pitch = a->sp;
-    m->width = a->w ? a->w : a->len;
-    m->height = a->h ? a->h : 1;
-    m->elementSize = (a->kind == 8) ? 4U : ((a->kind == 7) ? 2U : 1U);
-    m->value = (a->kind == 4) ? (unsigned int)a->uc : a->val32;
-    return CUDA_SUCCESS;
+    return (CUresult)gcl_cuda_rs_graph_unpack_memset_node(
+        a->kind, a->uc, a->val32, a->dst, a->sp, a->w, a->h, a->len, (gcl_rs_graph_memset_out *)nodeParams);
 }
 DLLEXPORT CUresult cuGraphMemsetNodeSetParams(CUgraphNode hNode, const void *nodeParams) {
     if (!hNode || !nodeParams) return CUDA_ERROR_INVALID_VALUE;
@@ -15833,16 +15650,16 @@ DLLEXPORT CUresult cuGraphMemsetNodeSetParams(CUgraphNode hNode, const void *nod
     if (ref->magic != GCL_GNODE_MAGIC || !ref->graph) return CUDA_ERROR_INVALID_VALUE;
     gcl_graph *g = (gcl_graph *)ref->graph;
     if (ref->idx >= g->count) return CUDA_ERROR_INVALID_VALUE;
-    const struct { CUdeviceptr dst; size_t pitch; unsigned int value; unsigned int elementSize; size_t width; size_t height; } *m = nodeParams;
+    const gcl_rs_graph_memset_out *m = (const gcl_rs_graph_memset_out *)nodeParams;
+    gcl_rs_graph_memset_plan mp;
+    CUresult mrc = (CUresult)gcl_cuda_rs_graph_plan_memset_node(
+        m->dst, m->pitch, m->value, m->element_size, m->width, m->height, &mp);
+    if (mrc != CUDA_SUCCESS) return mrc;
     gcl_graph_aux *a = &g->aux[ref->idx];
     gcl_aux_free_owned(a);
-    size_t h = m->height ? m->height : 1;
     memset(a, 0, sizeof(*a));
-    a->dst = (uint64_t)m->dst;
-    a->len = m->width * h;
-    a->kind = (m->elementSize == 4U) ? 8 : ((m->elementSize == 2U) ? 7 : 4);
-    a->uc = (uint8_t)m->value; a->val32 = m->value;
-    a->sp = (uint32_t)m->pitch; a->dp = (uint32_t)m->pitch; a->w = (uint32_t)m->width; a->h = (uint32_t)h;
+    a->dst = mp.dst; a->len = mp.len; a->kind = mp.kind; a->uc = mp.uc; a->val32 = mp.val32;
+    a->sp = mp.sp; a->dp = mp.dp; a->w = mp.w; a->h = mp.h;
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuGraphExecMemsetNodeSetParams(CUgraphExec hGraphExec, CUgraphNode hNode, const void *memsetParams, CUcontext ctx) {
@@ -15852,21 +15669,19 @@ DLLEXPORT CUresult cuGraphExecMemsetNodeSetParams(CUgraphExec hGraphExec, CUgrap
     gcl_graph *ex = (gcl_graph *)hGraphExec;
     if (ref->magic != GCL_GNODE_MAGIC || !ex->meta || ref->idx >= ex->count || &ex->meta->refs[ref->idx] != ref)
         return CUDA_ERROR_INVALID_VALUE;
-    {
-        uint8_t k = ex->aux[ref->idx].orig_kind ? ex->aux[ref->idx].orig_kind : ex->aux[ref->idx].kind;
-        if (k != 4 && k != 7 && k != 8) return CUDA_ERROR_INVALID_VALUE;
-    }
+    if (gcl_cuda_rs_graph_node_type(ex->aux[ref->idx].kind, ex->aux[ref->idx].orig_kind) != 2)
+        return CUDA_ERROR_INVALID_VALUE;
+    const gcl_rs_graph_memset_out *m = (const gcl_rs_graph_memset_out *)memsetParams;
+    gcl_rs_graph_memset_plan mp;
+    CUresult mrc = (CUresult)gcl_cuda_rs_graph_plan_memset_node(
+        m->dst, m->pitch, m->value, m->element_size, m->width, m->height, &mp);
+    if (mrc != CUDA_SUCCESS) return mrc;
     if (gcl_exec_invalidate_seg(ex, ref->idx)) return CUDA_ERROR_UNKNOWN;
-    const struct { CUdeviceptr dst; size_t pitch; unsigned int value; unsigned int elementSize; size_t width; size_t height; } *m = memsetParams;
     gcl_graph_aux *a = &ex->aux[ref->idx];
     gcl_aux_free_owned(a);
-    size_t h = m->height ? m->height : 1;
     memset(a, 0, sizeof(*a));
-    a->dst = (uint64_t)m->dst;
-    a->len = m->width * h;
-    a->kind = (m->elementSize == 4U) ? 8 : ((m->elementSize == 2U) ? 7 : 4);
-    a->uc = (uint8_t)m->value; a->val32 = m->value;
-    a->sp = (uint32_t)m->pitch; a->dp = (uint32_t)m->pitch; a->w = (uint32_t)m->width; a->h = (uint32_t)h;
+    a->dst = mp.dst; a->len = mp.len; a->kind = mp.kind; a->uc = mp.uc; a->val32 = mp.val32;
+    a->sp = mp.sp; a->dp = mp.dp; a->w = mp.w; a->h = mp.h;
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuGraphHostNodeGetParams(CUgraphNode hNode, void *nodeParams) {
@@ -16257,18 +16072,11 @@ typedef struct {
     uint32_t order, flags;
 } gcl_batch_op;
 static CUresult gcl_batch_operand_check(const gcl_batch_operand *a, const gcl_batch_op *op) {
-    if (a->type != 1) return CUDA_ERROR_NOT_SUPPORTED;
-    size_t pitch = a->pitch ? a->pitch : op->width;
-    size_t rows = a->rows ? a->rows : op->height;
-    if (!a->ptr || pitch < op->width || rows < op->height ||
-        pitch > SIZE_MAX / rows || pitch * rows > SIZE_MAX / op->depth)
-        return CUDA_ERROR_INVALID_VALUE;
-    size_t span = ((op->depth - 1) * rows + op->height - 1) * pitch + op->width;
-    if (a->ptr > UINT64_MAX - span) return CUDA_ERROR_INVALID_VALUE;
     uint64_t off = 0;
-    gcl_drv_buf *buf = find_buf_cur_first(a->ptr, &off);
-    if (buf && (off > buf->len || span > buf->len - off)) return CUDA_ERROR_INVALID_VALUE;
-    return CUDA_SUCCESS;
+    gcl_drv_buf *buf = (a->type == 1 && a->ptr) ? find_buf_cur_first(a->ptr, &off) : NULL;
+    return (CUresult)gcl_cuda_rs_tex_validate_batch3d_operand(
+        a->type, (uint64_t)a->ptr, a->pitch, a->rows, op->width, op->height, op->depth,
+        buf ? 1 : 0, off, buf ? buf->len : 0ULL, NULL);
 }
 DLLEXPORT CUresult cuMemcpy3DBatchAsync(size_t numOps, const void *opList, size_t *failIdx, unsigned long long flags, CUstream hStream) {
     if (!numOps || !opList || flags || numOps > SIZE_MAX / sizeof(gcl_batch_op)) return CUDA_ERROR_INVALID_VALUE;
@@ -16277,10 +16085,8 @@ DLLEXPORT CUresult cuMemcpy3DBatchAsync(size_t numOps, const void *opList, size_
     CUresult rc = CUDA_SUCCESS;
     for (i = 0; i < numOps; ++i) {
         const gcl_batch_op *op = &ops[i];
-        if (!op->width || !op->height || !op->depth || op->order < 1 || op->order > 3) {
-            rc = CUDA_ERROR_INVALID_VALUE; goto fail;
-        }
-        if (op->flags) { rc = CUDA_ERROR_NOT_SUPPORTED; goto fail; }
+        rc = (CUresult)gcl_cuda_rs_tex_validate_batch3d_op_header(op->width, op->height, op->depth, op->order, op->flags);
+        if (rc != CUDA_SUCCESS) goto fail;
         rc = gcl_batch_operand_check(&op->src, op);
         if (rc != CUDA_SUCCESS) goto fail;
         rc = gcl_batch_operand_check(&op->dst, op);
@@ -16324,16 +16130,12 @@ static CUresult gcl_peer_rows(int src, int dst, CUdeviceptr from, CUdeviceptr to
     if (!su || !du) return CUDA_SUCCESS;
     /* Dense planes with gaps between slices become one 2D transfer.
      * Also flatten slices when both pitches continue across boundaries. */
-    if (lines == 1) {
-        lines = depth; depth = 1;
-        sp = ss; dp = ds;
-    } else if (sp * lines == ss && dp * lines == ds) {
-        lines *= depth; depth = 1;
-    }
-    if (sp > INT32_MAX || dp > INT32_MAX) return CUDA_SUCCESS;
+    gcl_rs_peer_rows_plan rp = {0};
+    (void)gcl_cuda_rs_tex_plan_peer_rows(lines, depth, sp, dp, ss, ds, bytes, GCL_P2P_CHUNK, &rp);
+    if (!rp.use_ce2d) return CUDA_SUCCESS;
+    lines = rp.lines; depth = rp.depth; sp = rp.sp; dp = rp.dp;
     *used = 1;
-    size_t limit = GCL_P2P_CHUNK / bytes;
-    if (limit > 65535U) limit = 65535U;
+    size_t limit = rp.tile_limit;
     for (size_t z = 0; z < depth; ++z) {
         for (size_t y = 0; y < lines; ) {
             size_t n = lines - y;

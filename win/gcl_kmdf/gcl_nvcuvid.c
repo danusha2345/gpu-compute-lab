@@ -743,11 +743,11 @@ __declspec(dllexport) CUresult CUDAAPI cuvidParseVideoData(void *obj, GCL_CUVIDS
         ps->packet_ticks += av_ticks() - t;
         return r;
     }
-    /* Route H.264 10-bit / 4:2:2 / 4:4:4 profiles (or GCL6_AV_H264=1) through gcl_avdecode */
+    /* Route H.264 through gcl_avdecode by default (GCL6_AV_H264=0 opts out 8-bit 4:2:0 to legacy CAVLC/MF) */
     if (ps->params.CodecType == 4 && !ps->route && pkt->payload && pkt->payload_size >= 6 &&
         gcl_av_codec_supported(4)) {
         const char *force_av_h264 = getenv("GCL6_AV_H264");
-        int use_av_h264 = (force_av_h264 && !strcmp(force_av_h264, "1"));
+        int use_av_h264 = !(force_av_h264 && !strcmp(force_av_h264, "0"));
         if (!use_av_h264) {
             size_t si = 0, s_nal = 0, s_next = 0;
             uint8_t s_type = 0;

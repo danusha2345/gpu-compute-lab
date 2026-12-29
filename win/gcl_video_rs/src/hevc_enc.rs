@@ -1231,7 +1231,7 @@ pub extern "C" fn gcl_hevc_query_caps_rs(cap_id: u32) -> i32 {
     match cap_id {
         0 => 4,          // NV_ENC_CAPS_NUM_MAX_BFRAMES
         1 => 0x07,       // NV_ENC_CAPS_SUPPORTED_RATECONTROL_MODES (CONSTQP | VBR | CBR)
-        5 | 6 | 7 | 8 | 19 | 20 | 21 | 22 | 24 | 26 | 27 | 28 | 30 | 37 | 38 | 41 | 47 | 49 | 56 => 1,
+        5 | 6 | 7 | 8 | 19 | 20 | 21 | 22 | 24 | 26 | 27 | 28 | 30 | 37 | 38 | 39 | 41 | 47 | 49 | 56 => 1,
         13 => 186,       // NV_ENC_CAPS_LEVEL_MAX (Level 6.2 for 8K)
         14 => 30,        // NV_ENC_CAPS_LEVEL_MIN (Level 1.0)
         16 | 17 => 8192, // NV_ENC_CAPS_WIDTH_MAX / HEIGHT_MAX

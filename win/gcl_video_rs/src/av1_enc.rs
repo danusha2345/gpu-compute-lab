@@ -3095,7 +3095,7 @@ pub const AV1_RC_VBR: u32 = 1;
 pub const AV1_RC_CBR: u32 = 2;
 
 const AV1_RC_MIN_Q_DEFAULT: u32 = 24;
-const AV1_RC_MAX_Q_DEFAULT: u32 = 240;
+const AV1_RC_MAX_Q_DEFAULT: u32 = 248;
 
 /// Integer `log2(val)` in Q8 fixed-point (`256 = 1.0`), monotonic and `no_std`.
 #[inline]
@@ -3268,8 +3268,8 @@ impl Av1RateControl {
         let mut delta_q = if err_q8.abs() <= 16 {
             0
         } else {
-            let max_step = if err_q8.abs() >= 192 { 16 } else { 10 };
-            let mut step = err_q8 / 24;
+            let max_step = if err_q8.abs() >= 192 { 24 } else { 12 };
+            let mut step = err_q8 / 20;
             if step == 0 {
                 step = if err_q8 > 0 { 1 } else { -1 };
             }

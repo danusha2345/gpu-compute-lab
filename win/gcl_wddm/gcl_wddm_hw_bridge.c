@@ -134,6 +134,7 @@ extern UINT32 gcl_rs_buf_find_slot_by_handle(const GCL_WDDM_BUF *bufs, UINT32 ma
 extern UINT32 gcl_rs_buf_find_free_slot(const GCL_WDDM_BUF *bufs, UINT32 max_bufs);
 extern UINT32 gcl_rs_uva_pin_find_by_va(const GCL_WDDM_UVA_PIN *pins, UINT32 max_pins, ULONGLONG va);
 extern UINT32 gcl_rs_uva_pin_find_free_slot(const GCL_WDDM_UVA_PIN *pins, UINT32 max_pins);
+extern UINT32 gcl_rs_ce_media_validate_submit(ULONGLONG engine, ULONGLONG mode, const UINT32 *words, UINT32 word_count);
 
 static ULONG NTAPI
 GclWddmHwPciGetBusData(
@@ -1387,8 +1388,12 @@ GclWddmHwHandleReq(
         ULONG words[512];
         ULONG mTag = 0u;
         ULONGLONG mDiag[4] = { hdr[3], 0ULL, 0ULL, 0ULL };
+        BOOLEAN isEnc = (hdr[2] != 0ULL);
+        BOOLEAN mediaReady;
         GclWddmHwEnsureBootedIfNeeded(State);
-        if (gcl_rs_ioctl_validate_media_submit(Req->put_ptr, Req->put_bytes, &wcU32) != GCL_RS_IOCTL_OK) {
+        if (hdr[2] > 1ULL || hdr[3] > 3ULL ||
+            gcl_rs_ioctl_validate_media_submit(Req->put_ptr, Req->put_bytes, &wcU32) != GCL_RS_IOCTL_OK ||
+            wcU32 == 0u || wcU32 > 512u || (ULONGLONG)wcU32 * sizeof(ULONG) != Req->put_bytes) {
             status = STATUS_INVALID_PARAMETER;
             break;
         }
@@ -1399,7 +1404,24 @@ GclWddmHwHandleReq(
             status = STATUS_ACCESS_VIOLATION;
         }
         if (NT_SUCCESS(status)) {
-            status = GclHwMediaSubmit(&State->Hw, hdr[2] != 0ULL, words, wcU32, &mTag, mDiag);
+            if (!gcl_rs_ce_media_validate_submit(hdr[2], hdr[3], (const UINT32 *)words, wcU32)) {
+                status = STATUS_INVALID_PARAMETER;
+                break;
+            }
+            mediaReady = isEnc ? State->Hw.NvencReady : State->Hw.NvdecReady;
+            if (!State->Hw.HwReady || !mediaReady) {
+                /* Safe fallback when signed Falcon firmware / media engine is absent */
+                NTSTATUS fbStatus = State->Hw.HwReady ? STATUS_NOT_SUPPORTED : STATUS_DEVICE_NOT_READY;
+                rep[2] = 0ULL;
+                rep[3] = ((ULONGLONG)(ULONG)fbStatus << 32);
+                rep[4] = 0ULL;
+                rep[5] = 0ULL;
+                rep[6] = 0ULL;
+                rep[7] = 0ULL;
+                status = fbStatus;
+                break;
+            }
+            status = GclHwMediaSubmit(&State->Hw, isEnc, words, wcU32, &mTag, mDiag);
             rep[2] = NT_SUCCESS(status) ? 1ULL : 0ULL;
             rep[3] = ((ULONGLONG)(ULONG)status << 32) | (ULONGLONG)mTag;
             rep[4] = mDiag[0];

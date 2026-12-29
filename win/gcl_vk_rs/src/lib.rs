@@ -2982,4 +2982,243 @@ mod tests {
             VK_SUCCESS
         );
     }
+
+    #[test]
+    fn test_rt_04_ptx_kernel_and_cpu_raytrace_image_parity() {
+        use crate::rt_pipeline::{
+            AsRegistry, RT_BVH2_PTX, RT_BVH2_PTX_ENTRY, RT_MISS_RGBA8, generate_primary_ray,
+            shade_ray_hit,
+        };
+        use crate::types::VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+
+        // Verify universal PTX 7.8 sm_75 kernel header and NUL termination
+        assert_eq!(*RT_BVH2_PTX.last().unwrap(), 0);
+        let ptx_str = core::str::from_utf8(&RT_BVH2_PTX[..RT_BVH2_PTX.len() - 1]).unwrap();
+        assert!(ptx_str.contains(".version 7.8"));
+        assert!(ptx_str.contains(".target sm_75"));
+        assert!(ptx_str.contains(".address_size 64"));
+        assert!(ptx_str.contains(".visible .entry gcl_rt_trace_bvh2("));
+        assert_eq!(RT_BVH2_PTX_ENTRY, b"gcl_rt_trace_bvh2\0");
+
+        // Build a 3-triangle scene: background quad at z=4.0 + front occluder triangle at z=2.0
+        let mut reg = Box::new(AsRegistry::new());
+        let handle = reg
+            .create_as(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, 1, 0, 4096)
+            .unwrap();
+        let verts: [f32; 21] = [
+            // Background quad at z = 4.0 (x,y in [-1.5, 1.5])
+            -1.5, -1.5, 4.0,
+             1.5, -1.5, 4.0,
+             1.5,  1.5, 4.0,
+            -1.5,  1.5, 4.0,
+            // Front occluder triangle at z = 2.0 covering center
+            -0.6, -0.6, 2.0,
+             0.8, -0.4, 2.0,
+             0.0,  0.8, 2.0,
+        ];
+        let indices: [u32; 9] = [0, 1, 2, 0, 2, 3, 4, 5, 6];
+        assert_eq!(
+            unsafe {
+                reg.build_as_host(handle, verts.as_ptr(), 7, 12, indices.as_ptr(), 9)
+            },
+            VK_SUCCESS
+        );
+
+        let w = 16u32;
+        let h = 16u32;
+        let mut img = [0u32; 256];
+        assert!(reg.trace_image_cpu(handle, w, h, &mut img));
+
+        // Corners shoot toward (+/-1, +/-1, 1) which misses [-1.5, 1.5] at z=4.0 (needs +/-4.0)
+        assert_eq!(img[0], RT_MISS_RGBA8);
+        assert_eq!(img[(h * w - 1) as usize], RT_MISS_RGBA8);
+
+        // Center pixel (8, 8) hits the front occluder triangle (prim_id == 2) at z = 2.0
+        let center_ray = generate_primary_ray(8, 8, w, h);
+        let center_hit = reg.trace_ray(handle, &center_ray).unwrap();
+        assert_eq!(center_hit.hit, 1);
+        assert_eq!(center_hit.prim_id, 2);
+        assert_eq!(img[(8 * w + 8) as usize], shade_ray_hit(&center_hit));
+        assert_ne!(img[(8 * w + 8) as usize], RT_MISS_RGBA8);
+
+        // Count distinct non-miss colors across the image
+        let mut hit_count = 0usize;
+        for &px in &img {
+            if px != RT_MISS_RGBA8 {
+                hit_count += 1;
+            }
+        }
+        assert!(hit_count >= 16, "expected multiple hit pixels, got {hit_count}");
+    }
+
+    #[test]
+    fn test_rt_05_cmd_trace_rays_gpu_mock_and_cpu_fallback() {
+        use crate::cuda_backend::{
+            CuContext, CuDevicePtr, CuFunction, CuModule, CuStream, GclCudaVtable, GlobalCudaState,
+        };
+        use crate::rt_pipeline::{
+            GLOBAL_RT, RT_MISS_RGBA8, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+        };
+        use crate::types::VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+        use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        // 1) Create and build an AS in GLOBAL_RT
+        let dev_cpu = 0xCAFE_1001usize as *const c_void;
+        let cmd_cpu = 0xCAFE_2001usize as *mut c_void;
+        let dset = 0x5555u64;
+        let as_handle = GLOBAL_RT
+            .with_lock(|rt| {
+                rt.create_as(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, 1, 0, 4096)
+            })
+            .unwrap();
+        let verts: [f32; 9] = [-1.0, -1.0, 2.0, 1.0, -1.0, 2.0, 0.0, 1.0, 2.0];
+        assert_eq!(
+            GLOBAL_RT.with_lock(|rt| unsafe {
+                rt.build_as_host(as_handle, verts.as_ptr(), 3, 12, ptr::null(), 0)
+            }),
+            VK_SUCCESS
+        );
+        assert_eq!(
+            GLOBAL_RT.with_lock(|rt| rt.bind_descriptor_as(dev_cpu as usize, dset, 0, as_handle)),
+            VK_SUCCESS
+        );
+
+        // 2) Test automatic CPU SAH-BVH2 fallback when CUDA is inactive + staging copy
+        static CPU_ONLY_CUDA: GlobalCudaState = GlobalCudaState::new();
+        let mut dev_out = [0u32; 64]; // 8x8 RGBA8
+        let mut host_out = [0u32; 64];
+        CPU_ONLY_CUDA.on_bind_buffer_memory(dev_cpu, 100, 1, 0);
+        CPU_ONLY_CUDA.on_bind_buffer_memory(dev_cpu, 101, 2, 0);
+        CPU_ONLY_CUDA.on_allocate_command_buffers(dev_cpu, 1, &cmd_cpu);
+        CPU_ONLY_CUDA.on_begin_command_buffer(cmd_cpu);
+        CPU_ONLY_CUDA.on_cmd_bind_descriptor_sets(
+            cmd_cpu,
+            VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+            0,
+            1,
+            &dset,
+        );
+        CPU_ONLY_CUDA.on_cmd_trace_rays(cmd_cpu, 8, 8, 1);
+        let cp = VkBufferCopy {
+            src_offset: 0,
+            dst_offset: 0,
+            size: 256,
+        };
+        CPU_ONLY_CUDA.on_cmd_copy_buffer(cmd_cpu, 100, 101, 1, &cp);
+        CPU_ONLY_CUDA.execute_cb_with(
+            cmd_cpu,
+            |_d, s, b| if s == dset && b == 1 { Some((100, 0, 256)) } else { None },
+            |_d, mem| match mem {
+                1 => Some((dev_out.as_mut_ptr() as *mut u8, 256)),
+                2 => Some((host_out.as_mut_ptr() as *mut u8, 256)),
+                _ => None,
+            },
+        );
+        let cpu_stats = CPU_ONLY_CUDA.rt_stats();
+        assert_eq!(cpu_stats.cpu_rt_fallbacks, 1);
+        assert_eq!(cpu_stats.gpu_rt_dispatches, 0);
+        assert_eq!(cpu_stats.rays_traced, 64);
+        assert_eq!(cpu_stats.last_backend, 2);
+        assert_eq!(host_out[0], RT_MISS_RGBA8);
+        assert_ne!(host_out[4 * 8 + 4], RT_MISS_RGBA8);
+        assert_eq!(host_out[4 * 8 + 4], dev_out[4 * 8 + 4]);
+
+        // 3) Test GPU PTX SAH-BVH2 dispatch path via mock CUDA vtable
+        static MOCK_RT_DPTR: AtomicU64 = AtomicU64::new(0x2000_0000);
+        static MOCK_RT_MOD_LOADS: AtomicUsize = AtomicUsize::new(0);
+        static MOCK_RT_LAUNCHES: AtomicUsize = AtomicUsize::new(0);
+        static MOCK_RT_FREES: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn rt_ctx_set(_c: CuContext) -> i32 { 0 }
+        unsafe extern "C" fn rt_ctx_get(o: *mut CuContext) -> i32 {
+            unsafe { *o = 0xBEEF as CuContext };
+            0
+        }
+        unsafe extern "C" fn rt_ctx_sync() -> i32 { 0 }
+        unsafe extern "C" fn rt_alloc(o: *mut CuDevicePtr, sz: usize) -> i32 {
+            unsafe { *o = MOCK_RT_DPTR.fetch_add((sz as u64).max(256), Ordering::Relaxed) };
+            0
+        }
+        unsafe extern "C" fn rt_free(_p: CuDevicePtr) -> i32 {
+            MOCK_RT_FREES.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        unsafe extern "C" fn rt_htod(_d: CuDevicePtr, _s: *const c_void, _sz: usize) -> i32 { 0 }
+        unsafe extern "C" fn rt_dtoh(_d: *mut c_void, _s: CuDevicePtr, _sz: usize) -> i32 { 0 }
+        unsafe extern "C" fn rt_dtod(_d: CuDevicePtr, _s: CuDevicePtr, _sz: usize) -> i32 { 0 }
+        unsafe extern "C" fn rt_mod_load(o: *mut CuModule, _img: *const c_void) -> i32 {
+            MOCK_RT_MOD_LOADS.fetch_add(1, Ordering::Relaxed);
+            unsafe { *o = 0x7001 as CuModule };
+            0
+        }
+        unsafe extern "C" fn rt_mod_unload(_m: CuModule) -> i32 { 0 }
+        unsafe extern "C" fn rt_get_func(o: *mut CuFunction, _m: CuModule, _n: *const u8) -> i32 {
+            unsafe { *o = 0x7002 as CuFunction };
+            0
+        }
+        unsafe extern "C" fn rt_launch(
+            _f: CuFunction,
+            _gx: u32, _gy: u32, _gz: u32,
+            _bx: u32, _by: u32, _bz: u32,
+            _smem: u32, _stream: CuStream, _params: *mut *mut c_void, _extra: *mut *mut c_void,
+        ) -> i32 {
+            MOCK_RT_LAUNCHES.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+
+        static GPU_MOCK_CUDA: GlobalCudaState = GlobalCudaState::new();
+        let vt = GclCudaVtable {
+            dev: 0,
+            ctx: 0xBEEF as CuContext,
+            f_ctx_set_current: Some(rt_ctx_set),
+            f_ctx_get_current: Some(rt_ctx_get),
+            f_ctx_sync: Some(rt_ctx_sync),
+            f_mem_alloc: Some(rt_alloc),
+            f_mem_free: Some(rt_free),
+            f_memcpy_htod: Some(rt_htod),
+            f_memcpy_dtoh: Some(rt_dtoh),
+            f_memcpy_dtod: Some(rt_dtod),
+            f_mod_load_data: Some(rt_mod_load),
+            f_mod_unload: Some(rt_mod_unload),
+            f_mod_get_func: Some(rt_get_func),
+            f_launch_kernel: Some(rt_launch),
+        };
+        assert!(GPU_MOCK_CUDA.init(&vt));
+
+        let dev_gpu = 0xCAFE_3001usize as *const c_void;
+        let cmd_gpu = 0xCAFE_4001usize as *mut c_void;
+        assert_eq!(
+            GLOBAL_RT.with_lock(|rt| rt.bind_descriptor_as(dev_gpu as usize, dset, 0, as_handle)),
+            VK_SUCCESS
+        );
+        GPU_MOCK_CUDA.on_allocate_memory(dev_gpu, 10, 4096, 0);
+        GPU_MOCK_CUDA.on_bind_buffer_memory(dev_gpu, 200, 10, 0);
+        GPU_MOCK_CUDA.on_allocate_command_buffers(dev_gpu, 1, &cmd_gpu);
+        GPU_MOCK_CUDA.on_begin_command_buffer(cmd_gpu);
+        GPU_MOCK_CUDA.on_cmd_bind_descriptor_sets(
+            cmd_gpu,
+            VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+            0,
+            1,
+            &dset,
+        );
+        GPU_MOCK_CUDA.on_cmd_trace_rays(cmd_gpu, 32, 32, 1);
+        let frees_before = MOCK_RT_FREES.load(Ordering::Relaxed);
+        GPU_MOCK_CUDA.execute_cb_with(
+            cmd_gpu,
+            |_d, s, b| if s == dset && b == 1 { Some((200, 0, 4096)) } else { None },
+            |_d, _m| None,
+        );
+
+        let gpu_stats = GPU_MOCK_CUDA.rt_stats();
+        assert_eq!(gpu_stats.gpu_rt_dispatches, 1);
+        assert_eq!(gpu_stats.cpu_rt_fallbacks, 0);
+        assert_eq!(gpu_stats.rays_traced, 1024);
+        assert_eq!(gpu_stats.last_backend, 1);
+        assert_eq!(MOCK_RT_MOD_LOADS.load(Ordering::Relaxed), 1);
+        assert_eq!(MOCK_RT_LAUNCHES.load(Ordering::Relaxed), 1);
+        assert_eq!(MOCK_RT_FREES.load(Ordering::Relaxed) - frees_before, 2);
+
+        GLOBAL_RT.with_lock(|rt| rt.destroy_as(as_handle));
+    }
 }

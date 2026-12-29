@@ -38,6 +38,9 @@ typedef uint64_t VkSwapchainKHR;
 typedef uint64_t VkDescriptorSetLayout;
 typedef uint64_t VkDescriptorPool;
 typedef uint64_t VkDescriptorSet;
+typedef uint64_t VkDeviceAddress;
+typedef uint64_t VkAccelerationStructureKHR;
+typedef uint64_t VkDeferredOperationKHR;
 typedef void (VKAPI_CALL *PFN_vkVoidFunction)(void);
 
 #define VK_SUCCESS 0
@@ -51,8 +54,11 @@ typedef void (VKAPI_CALL *PFN_vkVoidFunction)(void);
 #define VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR               1000009000u
 #define VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR          1000073003u
 #define VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR            1000073004u
-#define VK_PIPELINE_BIND_POINT_GRAPHICS 0u
-#define VK_PIPELINE_BIND_POINT_COMPUTE  1u
+#define VK_PIPELINE_BIND_POINT_GRAPHICS        0u
+#define VK_PIPELINE_BIND_POINT_COMPUTE         1u
+#define VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR 1000165000u
+#define VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR 1000150000u
+#define VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR 1000150007u
 #define VK_FORMAT_R8G8B8A8_UNORM        37u
 #define VK_FORMAT_B8G8R8A8_UNORM        44u
 #define VK_ATTACHMENT_LOAD_OP_CLEAR     1u
@@ -506,6 +512,134 @@ typedef struct {
     const VkDescriptorBufferInfo* pBufferInfo;
     const void*                   pTexelBufferView;
 } VkWriteDescriptorSet;
+
+typedef struct {
+    VkStructureType                   sType;
+    const void*                       pNext;
+    uint32_t                          accelerationStructureCount;
+    const VkAccelerationStructureKHR* pAccelerationStructures;
+} VkWriteDescriptorSetAccelerationStructureKHR;
+
+typedef struct {
+    VkStructureType sType;
+    void*           pNext;
+    VkDeviceSize    accelerationStructureSize;
+    VkDeviceSize    updateScratchSize;
+    VkDeviceSize    buildScratchSize;
+} VkAccelerationStructureBuildSizesInfoKHR;
+
+typedef struct {
+    VkStructureType sType;
+    const void*     pNext;
+    VkFlags         createFlags;
+    VkBuffer        buffer;
+    VkDeviceSize    offset;
+    VkDeviceSize    size;
+    uint32_t        type;
+    VkDeviceAddress deviceAddress;
+} VkAccelerationStructureCreateInfoKHR;
+
+typedef struct {
+    VkStructureType            sType;
+    const void*                pNext;
+    VkAccelerationStructureKHR accelerationStructure;
+} VkAccelerationStructureDeviceAddressInfoKHR;
+
+typedef union {
+    VkDeviceAddress deviceAddress;
+    const void*     hostAddress;
+} VkDeviceOrHostAddressConstKHR;
+
+typedef union {
+    VkDeviceAddress deviceAddress;
+    void*           hostAddress;
+} VkDeviceOrHostAddressKHR;
+
+typedef struct {
+    VkStructureType               sType;
+    const void*                   pNext;
+    uint32_t                      vertexFormat;
+    VkDeviceOrHostAddressConstKHR vertexData;
+    VkDeviceSize                  vertexStride;
+    uint32_t                      maxVertex;
+    uint32_t                      indexType;
+    VkDeviceOrHostAddressConstKHR indexData;
+    VkDeviceOrHostAddressConstKHR transformData;
+} VkAccelerationStructureGeometryTrianglesDataKHR;
+
+typedef struct {
+    VkStructureType               sType;
+    const void*                   pNext;
+    VkDeviceOrHostAddressConstKHR data;
+    VkDeviceSize                  stride;
+} VkAccelerationStructureGeometryAabbsDataKHR;
+
+typedef struct {
+    VkStructureType               sType;
+    const void*                   pNext;
+    VkBool32                      arrayOfPointers;
+    VkDeviceOrHostAddressConstKHR data;
+} VkAccelerationStructureGeometryInstancesDataKHR;
+
+typedef union {
+    VkAccelerationStructureGeometryTrianglesDataKHR triangles;
+    VkAccelerationStructureGeometryAabbsDataKHR     aabbs;
+    VkAccelerationStructureGeometryInstancesDataKHR instances;
+} VkAccelerationStructureGeometryDataKHR;
+
+typedef struct {
+    VkStructureType                        sType;
+    const void*                            pNext;
+    uint32_t                               geometryType;
+    VkAccelerationStructureGeometryDataKHR geometry;
+    VkFlags                                flags;
+} VkAccelerationStructureGeometryKHR;
+
+typedef struct {
+    VkStructureType                                  sType;
+    const void*                                      pNext;
+    uint32_t                                         type;
+    VkFlags                                          flags;
+    uint32_t                                         mode;
+    VkAccelerationStructureKHR                       srcAccelerationStructure;
+    VkAccelerationStructureKHR                       dstAccelerationStructure;
+    uint32_t                                         geometryCount;
+    const VkAccelerationStructureGeometryKHR*        pGeometries;
+    const VkAccelerationStructureGeometryKHR* const* ppGeometries;
+    VkDeviceOrHostAddressKHR                         scratchData;
+} VkAccelerationStructureBuildGeometryInfoKHR;
+
+typedef struct {
+    uint32_t primitiveCount;
+    uint32_t primitiveOffset;
+    uint32_t firstVertex;
+    uint32_t transformOffset;
+} VkAccelerationStructureBuildRangeInfoKHR;
+
+typedef struct {
+    VkDeviceAddress deviceAddress;
+    VkDeviceSize    stride;
+    VkDeviceSize    size;
+} VkStridedDeviceAddressRegionKHR;
+
+typedef struct {
+    uint32_t hit;
+    uint32_t prim_id;
+    float    t;
+    float    u;
+    float    v;
+    uint32_t nodes_visited;
+    uint32_t tris_tested;
+} GclRayHit;
+
+typedef struct {
+    uint32_t gpu_rt_dispatches;
+    uint32_t cpu_rt_fallbacks;
+    uint32_t rays_traced;
+    uint32_t last_width;
+    uint32_t last_height;
+    uint32_t last_backend;
+} GclVkRtStats;
 
 #define FAIL(msg) do { fprintf(stderr, "FAIL: %s\n", msg); return 1; } while (0)
 
@@ -1522,6 +1656,266 @@ int main(void) {
         f_freeMem(dev, fb_mem, NULL);
 
         printf("VK_GRAPHICS_RENDERPASS_PASS\n");
+    }
+
+    /* Live GPU SAH-BVH2 Ray Tracing (vkCmdTraceRaysKHR) with automatic CPU fallback */
+    {
+        typedef void (VKAPI_CALL *PFN_getAsBuildSizes)(VkDevice, uint32_t,
+            const VkAccelerationStructureBuildGeometryInfoKHR*, const uint32_t*,
+            VkAccelerationStructureBuildSizesInfoKHR*);
+        typedef VkResult (VKAPI_CALL *PFN_createAs)(VkDevice,
+            const VkAccelerationStructureCreateInfoKHR*, const void*,
+            VkAccelerationStructureKHR*);
+        typedef void (VKAPI_CALL *PFN_destroyAs)(VkDevice, VkAccelerationStructureKHR, const void*);
+        typedef VkDeviceAddress (VKAPI_CALL *PFN_getAsAddr)(VkDevice,
+            const VkAccelerationStructureDeviceAddressInfoKHR*);
+        typedef VkResult (VKAPI_CALL *PFN_buildAs)(VkDevice, VkDeferredOperationKHR, uint32_t,
+            const VkAccelerationStructureBuildGeometryInfoKHR*,
+            const VkAccelerationStructureBuildRangeInfoKHR* const*);
+        typedef void (VKAPI_CALL *PFN_cmdTraceRays)(VkCommandBuffer,
+            const VkStridedDeviceAddressRegionKHR*, const VkStridedDeviceAddressRegionKHR*,
+            const VkStridedDeviceAddressRegionKHR*, const VkStridedDeviceAddressRegionKHR*,
+            uint32_t, uint32_t, uint32_t);
+        typedef VkResult (VKAPI_CALL *PFN_traceRayTest)(VkDevice, VkAccelerationStructureKHR,
+            const float*, const float*, float, float, GclRayHit*);
+        typedef void (VKAPI_CALL *PFN_getRtStats)(GclVkRtStats*);
+
+        PFN_getAsBuildSizes f_getAsSizes = (PFN_getAsBuildSizes)f_gdpa(dev, "vkGetAccelerationStructureBuildSizesKHR");
+        PFN_createAs f_createAs = (PFN_createAs)f_gdpa(dev, "vkCreateAccelerationStructureKHR");
+        PFN_destroyAs f_destroyAs = (PFN_destroyAs)f_gdpa(dev, "vkDestroyAccelerationStructureKHR");
+        PFN_getAsAddr f_getAsAddr = (PFN_getAsAddr)f_gdpa(dev, "vkGetAccelerationStructureDeviceAddressKHR");
+        PFN_buildAs f_buildAs = (PFN_buildAs)f_gdpa(dev, "vkBuildAccelerationStructuresKHR");
+        PFN_cmdTraceRays f_cmdTraceRays = (PFN_cmdTraceRays)f_gdpa(dev, "vkCmdTraceRaysKHR");
+        PFN_traceRayTest f_traceRayTest = (PFN_traceRayTest)f_gdpa(dev, "gclVkTraceRayTestKHR");
+        PFN_getRtStats f_getRtStats = (PFN_getRtStats)f_gdpa(dev, "gclVkGetRtStats");
+        PFN_createDSL f_createDSL = (PFN_createDSL)f_gdpa(dev, "vkCreateDescriptorSetLayout");
+        PFN_destroyDSL f_destroyDSL = (PFN_destroyDSL)f_gdpa(dev, "vkDestroyDescriptorSetLayout");
+        PFN_createDPool f_createDPool = (PFN_createDPool)f_gdpa(dev, "vkCreateDescriptorPool");
+        PFN_destroyDPool f_destroyDPool = (PFN_destroyDPool)f_gdpa(dev, "vkDestroyDescriptorPool");
+        PFN_allocDS f_allocDS = (PFN_allocDS)f_gdpa(dev, "vkAllocateDescriptorSets");
+        PFN_updateDS f_updateDS = (PFN_updateDS)f_gdpa(dev, "vkUpdateDescriptorSets");
+        PFN_cmdBindDS f_cmdBindDS = (PFN_cmdBindDS)f_gdpa(dev, "vkCmdBindDescriptorSets");
+        if (!f_getAsSizes || !f_createAs || !f_destroyAs || !f_getAsAddr || !f_buildAs ||
+            !f_cmdTraceRays || !f_traceRayTest || !f_getRtStats || !f_createDSL ||
+            !f_destroyDSL || !f_createDPool || !f_destroyDPool || !f_allocDS ||
+            !f_updateDS || !f_cmdBindDS)
+            FAIL("Ray-tracing KHR proc lookup failed");
+
+        /* Scene: background quad at z=4.0 (2 tris) + front occluder triangle at z=2.0 (prim_id=2) */
+        static const float rt_verts[21] = {
+            -1.5f, -1.5f, 4.0f,
+             1.5f, -1.5f, 4.0f,
+             1.5f,  1.5f, 4.0f,
+            -1.5f,  1.5f, 4.0f,
+            -0.6f, -0.6f, 2.0f,
+             0.8f, -0.4f, 2.0f,
+             0.0f,  0.8f, 2.0f
+        };
+        static const uint32_t rt_indices[9] = { 0, 1, 2, 0, 2, 3, 4, 5, 6 };
+
+        VkAccelerationStructureGeometryKHR as_geom;
+        memset(&as_geom, 0, sizeof(as_geom));
+        as_geom.geometryType = 0u; /* VK_GEOMETRY_TYPE_TRIANGLES_KHR */
+        as_geom.geometry.triangles.vertexData.hostAddress = rt_verts;
+        as_geom.geometry.triangles.vertexStride = 12u;
+        as_geom.geometry.triangles.maxVertex = 6u;
+        as_geom.geometry.triangles.indexType = 1u; /* VK_INDEX_TYPE_UINT32 */
+        as_geom.geometry.triangles.indexData.hostAddress = rt_indices;
+
+        VkAccelerationStructureBuildGeometryInfoKHR bgi;
+        memset(&bgi, 0, sizeof(bgi));
+        bgi.type = 1u; /* BOTTOM_LEVEL */
+        bgi.geometryCount = 1u;
+        bgi.pGeometries = &as_geom;
+
+        uint32_t prim_cnt = 3u;
+        VkAccelerationStructureBuildSizesInfoKHR as_sizes;
+        memset(&as_sizes, 0, sizeof(as_sizes));
+        f_getAsSizes(dev, 1u, &bgi, &prim_cnt, &as_sizes);
+        if (as_sizes.accelerationStructureSize < 256u)
+            FAIL("vkGetAccelerationStructureBuildSizesKHR returned small size");
+
+        VkBufferCreateInfo as_bci = { 12, NULL, 0, as_sizes.accelerationStructureSize, 0x100000u, 0, 0, NULL };
+        VkBuffer as_buf = 0;
+        if (f_createBuf(dev, &as_bci, NULL, &as_buf) != VK_SUCCESS || !as_buf)
+            FAIL("create AS backing buffer failed");
+
+        VkAccelerationStructureCreateInfoKHR asci;
+        memset(&asci, 0, sizeof(asci));
+        asci.buffer = as_buf;
+        asci.offset = 0;
+        asci.size = as_sizes.accelerationStructureSize;
+        asci.type = 1u; /* BOTTOM_LEVEL */
+        VkAccelerationStructureKHR accel = 0;
+        if (f_createAs(dev, &asci, NULL, &accel) != VK_SUCCESS || !accel)
+            FAIL("vkCreateAccelerationStructureKHR failed");
+
+        VkAccelerationStructureDeviceAddressInfoKHR as_addr_info;
+        memset(&as_addr_info, 0, sizeof(as_addr_info));
+        as_addr_info.accelerationStructure = accel;
+        VkDeviceAddress as_addr = f_getAsAddr(dev, &as_addr_info);
+        if (as_addr == 0) FAIL("vkGetAccelerationStructureDeviceAddressKHR returned 0");
+
+        bgi.dstAccelerationStructure = accel;
+        VkAccelerationStructureBuildRangeInfoKHR range_info = { 3u, 0u, 0u, 0u };
+        const VkAccelerationStructureBuildRangeInfoKHR* p_range_info = &range_info;
+        if (f_buildAs(dev, 0, 1u, &bgi, &p_range_info) != VK_SUCCESS)
+            FAIL("vkBuildAccelerationStructuresKHR failed");
+
+        /* Sanity check single-ray BVH hit on front occluder (z=2.0, prim_id=2) */
+        const float test_o[3] = { 0.0f, 0.0f, 0.0f };
+        const float test_d[3] = { 0.0f, 0.0f, 1.0f };
+        GclRayHit ref_hit;
+        memset(&ref_hit, 0, sizeof(ref_hit));
+        if (f_traceRayTest(dev, accel, test_o, test_d, 0.001f, 1000.0f, &ref_hit) != VK_SUCCESS ||
+            ref_hit.hit != 1u || ref_hit.prim_id != 2u)
+            FAIL("gclVkTraceRayTestKHR failed to hit front occluder");
+
+        /* Allocate 64x64 RGBA8 output buffers (DEVICE_LOCAL VRAM + HOST_VISIBLE staging) */
+        const uint32_t RT_W = 64u, RT_H = 64u;
+        const uint32_t rt_img_bytes = RT_W * RT_H * 4u;
+        VkMemoryAllocateInfo rt_mai_d = { 5, NULL, rt_img_bytes, 0 };
+        VkMemoryAllocateInfo rt_mai_h = { 5, NULL, rt_img_bytes, 1 };
+        VkDeviceMemory md_rt = 0, mh_rt = 0;
+        if (f_allocMem(dev, &rt_mai_d, NULL, &md_rt) != VK_SUCCESS) FAIL("alloc md_rt");
+        if (f_allocMem(dev, &rt_mai_h, NULL, &mh_rt) != VK_SUCCESS) FAIL("alloc mh_rt");
+
+        VkBufferCreateInfo rt_bci = { 12, NULL, 0, rt_img_bytes, 0x83, 0, 0, NULL };
+        VkBuffer bd_rt = 0, bh_rt = 0;
+        if (f_createBuf(dev, &rt_bci, NULL, &bd_rt) != VK_SUCCESS) FAIL("create bd_rt");
+        if (f_createBuf(dev, &rt_bci, NULL, &bh_rt) != VK_SUCCESS) FAIL("create bh_rt");
+        if (f_bindBuf(dev, bd_rt, md_rt, 0) != VK_SUCCESS) FAIL("bind bd_rt");
+        if (f_bindBuf(dev, bh_rt, mh_rt, 0) != VK_SUCCESS) FAIL("bind bh_rt");
+
+        VkDescriptorSetLayoutBinding rt_bindings[2] = {
+            { 0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, 0x100u, NULL },
+            { 1, 7u, 1, 0x100u, NULL }
+        };
+        VkDescriptorSetLayoutCreateInfo rt_dsl_ci = { 32, NULL, 0, 2, rt_bindings };
+        VkDescriptorSetLayout rt_dsl = 0;
+        if (f_createDSL(dev, &rt_dsl_ci, NULL, &rt_dsl) != VK_SUCCESS || !rt_dsl) FAIL("create rt DSL");
+
+        VkDescriptorPoolSize rt_pool_sz[2] = {
+            { VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1 },
+            { 7u, 1 }
+        };
+        VkDescriptorPoolCreateInfo rt_dp_ci = { 33, NULL, 0, 1, 2, rt_pool_sz };
+        VkDescriptorPool rt_dpool = 0;
+        if (f_createDPool(dev, &rt_dp_ci, NULL, &rt_dpool) != VK_SUCCESS || !rt_dpool) FAIL("create rt DPool");
+
+        VkDescriptorSetAllocateInfo rt_ds_ai = { 34, NULL, rt_dpool, 1, &rt_dsl };
+        VkDescriptorSet rt_dset = 0;
+        if (f_allocDS(dev, &rt_ds_ai, &rt_dset) != VK_SUCCESS || !rt_dset) FAIL("alloc rt DSet");
+
+        VkWriteDescriptorSetAccelerationStructureKHR write_as;
+        memset(&write_as, 0, sizeof(write_as));
+        write_as.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
+        write_as.accelerationStructureCount = 1u;
+        write_as.pAccelerationStructures = &accel;
+
+        VkDescriptorBufferInfo rt_dbi = { bd_rt, 0, rt_img_bytes };
+        VkWriteDescriptorSet rt_writes[2];
+        memset(rt_writes, 0, sizeof(rt_writes));
+        rt_writes[0].sType = 35;
+        rt_writes[0].pNext = &write_as;
+        rt_writes[0].dstSet = rt_dset;
+        rt_writes[0].dstBinding = 0;
+        rt_writes[0].descriptorCount = 1;
+        rt_writes[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+        rt_writes[1].sType = 35;
+        rt_writes[1].dstSet = rt_dset;
+        rt_writes[1].dstBinding = 1;
+        rt_writes[1].descriptorCount = 1;
+        rt_writes[1].descriptorType = 7u;
+        rt_writes[1].pBufferInfo = &rt_dbi;
+        f_updateDS(dev, 2, rt_writes, 0, NULL);
+
+        VkStridedDeviceAddressRegionKHR sbt_rgen = { as_addr, 32, 32 };
+        VkStridedDeviceAddressRegionKHR sbt_empty = { 0, 0, 0 };
+
+        if (f_beginCB(cmd, &cbbi) != VK_SUCCESS) FAIL("beginCB ray tracing");
+        f_cmdBindDS(cmd, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, pl, 0, 1, &rt_dset, 0, NULL);
+        f_cmdTraceRays(cmd, &sbt_rgen, &sbt_empty, &sbt_empty, &sbt_empty, RT_W, RT_H, 1u);
+        VkBufferCopy rt_copy = { 0, 0, rt_img_bytes };
+        f_cmdCopy(cmd, bd_rt, bh_rt, 1, &rt_copy);
+        if (f_endCB(cmd) != VK_SUCCESS) FAIL("endCB ray tracing");
+
+        VkSubmitInfo rtsi;
+        memset(&rtsi, 0, sizeof(rtsi));
+        rtsi.sType = 4u;
+        rtsi.commandBufferCount = 1u;
+        rtsi.pCommandBuffers = &cmd;
+        if (f_qSubmit(queue, 1u, &rtsi, 0) != VK_SUCCESS) FAIL("vkQueueSubmit ray tracing");
+        if (f_qWait(queue) != VK_SUCCESS) FAIL("vkQueueWaitIdle ray tracing");
+
+        GclVkRtStats rt_stats;
+        memset(&rt_stats, 0, sizeof(rt_stats));
+        f_getRtStats(&rt_stats);
+        printf("Ray tracing stats: backend=%u gpu_dispatches=%u cpu_fallbacks=%u rays=%u (%ux%u)\n",
+               rt_stats.last_backend, rt_stats.gpu_rt_dispatches, rt_stats.cpu_rt_fallbacks,
+               rt_stats.rays_traced, rt_stats.last_width, rt_stats.last_height);
+        if (rt_stats.rays_traced < RT_W * RT_H) FAIL("RT rays_traced < 4096");
+        if (cstats.cuda_active) {
+            if (rt_stats.gpu_rt_dispatches < 1u || rt_stats.last_backend != 1u)
+                FAIL("Expected GPU PTX SAH-BVH2 backend when CUDA is active");
+        } else {
+            if (rt_stats.cpu_rt_fallbacks < 1u || rt_stats.last_backend != 2u)
+                FAIL("Expected CPU SAH-BVH2 fallback when CUDA is inactive");
+        }
+
+        void* p_rt_px = NULL;
+        if (f_mapMem(dev, mh_rt, 0, rt_img_bytes, 0, &p_rt_px) != VK_SUCCESS || !p_rt_px)
+            FAIL("map mh_rt failed");
+        const uint8_t* rpx = (const uint8_t*)p_rt_px;
+        /* Corners (0,0) and (63,63) must be exact miss background (12, 18, 40, 255) */
+        if (rpx[0] != 12u || rpx[1] != 18u || rpx[2] != 40u || rpx[3] != 255u) {
+            fprintf(stderr, "RT corner(0,0) mismatch: (%u,%u,%u,%u)\n", rpx[0], rpx[1], rpx[2], rpx[3]);
+            FAIL("RT corner(0,0) miss color mismatch");
+        }
+        const uint32_t rt_br = (63u * RT_W + 63u) * 4u;
+        if (rpx[rt_br] != 12u || rpx[rt_br + 1] != 18u || rpx[rt_br + 2] != 40u || rpx[rt_br + 3] != 255u)
+            FAIL("RT corner(63,63) miss color mismatch");
+
+        /* Center (32,32) must hit front occluder triangle and match barycentric shading */
+        const uint32_t rt_ctr = (32u * RT_W + 32u) * 4u;
+        if (rpx[rt_ctr] < 40u || rpx[rt_ctr + 1] < 40u || rpx[rt_ctr + 2] < 40u || rpx[rt_ctr + 3] != 255u) {
+            fprintf(stderr, "RT center(32,32) mismatch: (%u,%u,%u,%u)\n",
+                    rpx[rt_ctr], rpx[rt_ctr + 1], rpx[rt_ctr + 2], rpx[rt_ctr + 3]);
+            FAIL("RT center(32,32) hit pixel mismatch");
+        }
+        uint32_t hit_pixels = 0u;
+        uint32_t unique_hits = 0u;
+        uint32_t prev_hit_px = 0u;
+        for (uint32_t i = 0; i < RT_W * RT_H; i++) {
+            uint32_t px32 = ((const uint32_t*)p_rt_px)[i];
+            if (px32 != 0xFF28120Cu) {
+                hit_pixels++;
+                if (px32 != prev_hit_px) {
+                    unique_hits++;
+                    prev_hit_px = px32;
+                }
+            }
+        }
+        if (hit_pixels < 200u || unique_hits < 32u) {
+            fprintf(stderr, "RT image stats too uniform: hit_pixels=%u unique=%u\n", hit_pixels, unique_hits);
+            FAIL("RT output image did not contain expected shaded BVH hits");
+        }
+        printf("RT 64x64 verified: hits=%u/%u unique=%u bg=(%u,%u,%u,%u) center=(%u,%u,%u,%u)\n",
+               hit_pixels, RT_W * RT_H, unique_hits,
+               rpx[0], rpx[1], rpx[2], rpx[3],
+               rpx[rt_ctr], rpx[rt_ctr + 1], rpx[rt_ctr + 2], rpx[rt_ctr + 3]);
+        f_unmapMem(dev, mh_rt);
+
+        f_destroyDPool(dev, rt_dpool, NULL);
+        f_destroyDSL(dev, rt_dsl, NULL);
+        f_destroyBuf(dev, bh_rt, NULL);
+        f_destroyBuf(dev, bd_rt, NULL);
+        f_freeMem(dev, mh_rt, NULL);
+        f_freeMem(dev, md_rt, NULL);
+        f_destroyAs(dev, accel, NULL);
+        f_destroyBuf(dev, as_buf, NULL);
+
+        printf("VK_RAYTRACING_BVH_PASS\n");
     }
 
     /* WSI + External Memory Win32 lifecycle */

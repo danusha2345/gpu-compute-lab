@@ -963,6 +963,13 @@ typedef struct VkStridedDeviceAddressRegionKHR {
     VkDeviceSize    size;
 } VkStridedDeviceAddressRegionKHR;
 
+typedef struct VkWriteDescriptorSetAccelerationStructureKHR {
+    VkStructureType                   sType;
+    const void*                       pNext;
+    uint32_t                          accelerationStructureCount;
+    const VkAccelerationStructureKHR* pAccelerationStructures;
+} VkWriteDescriptorSetAccelerationStructureKHR;
+
 typedef struct GclRayHit {
     uint32_t hit;
     uint32_t prim_id;
@@ -972,6 +979,15 @@ typedef struct GclRayHit {
     uint32_t nodes_visited;
     uint32_t tris_tested;
 } GclRayHit;
+
+typedef struct GclVkRtStats {
+    uint32_t gpu_rt_dispatches;
+    uint32_t cpu_rt_fallbacks;
+    uint32_t rays_traced;
+    uint32_t last_width;
+    uint32_t last_height;
+    uint32_t last_backend;
+} GclVkRtStats;
 
 extern VkResult gcl_vk_get_as_build_sizes_khr(const void* device, uint32_t build_type,
                                               uint32_t as_type, uint32_t primitive_count,
@@ -987,6 +1003,10 @@ extern VkResult gcl_vk_build_as_host_khr(const void* device, uint64_t accel,
 extern VkResult gcl_vk_trace_ray_test_khr(const void* device, uint64_t accel,
                                           const float* origin, const float* dir,
                                           float t_min, float t_max, GclRayHit* out_hit);
+extern VkResult gcl_vk_update_descriptor_set_as_khr(const void* device, uint64_t dst_set,
+                                                    uint32_t dst_binding, uint64_t accel);
+extern VkResult gcl_vk_cmd_trace_rays_khr(void* cmd, uint32_t width, uint32_t height, uint32_t depth);
+extern void     gcl_vk_get_rt_stats(GclVkRtStats* out_stats);
 
 /* Optional dynamic nvcuda.dll probe & live VRAM backing for GCL6 GPUs */
 typedef uint64_t CUdeviceptr;
@@ -1577,6 +1597,20 @@ VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
                                                     w->pBufferInfo[j].range);
             }
         }
+        const VkWriteDescriptorSetAccelerationStructureKHR* pnext =
+            (const VkWriteDescriptorSetAccelerationStructureKHR*)w->pNext;
+        while (pnext) {
+            if (pnext->sType == 1000150007u /* VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR */
+                && pnext->accelerationStructureCount > 0 && pnext->pAccelerationStructures) {
+                for (uint32_t j = 0; j < pnext->accelerationStructureCount; j++) {
+                    gcl_vk_update_descriptor_set_as_khr((const void*)device,
+                                                        w->dstSet,
+                                                        w->dstBinding + j,
+                                                        pnext->pAccelerationStructures[j]);
+                }
+            }
+            pnext = (const VkWriteDescriptorSetAccelerationStructureKHR*)pnext->pNext;
+        }
     }
 }
 
@@ -1964,14 +1998,11 @@ VKAPI_ATTR void VKAPI_CALL vkCmdTraceRaysKHR(
     uint32_t width,
     uint32_t height,
     uint32_t depth) {
-    (void)commandBuffer;
     (void)pRaygenShaderBindingTable;
     (void)pMissShaderBindingTable;
     (void)pHitShaderBindingTable;
     (void)pCallableShaderBindingTable;
-    (void)width;
-    (void)height;
-    (void)depth;
+    (void)gcl_vk_cmd_trace_rays_khr((void*)commandBuffer, width, height, depth);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL gclVkTraceRayTestKHR(
@@ -1983,6 +2014,10 @@ VKAPI_ATTR VkResult VKAPI_CALL gclVkTraceRayTestKHR(
     float t_max,
     GclRayHit* pOutHit) {
     return gcl_vk_trace_ray_test_khr((const void*)device, accel, origin, dir, t_min, t_max, pOutHit);
+}
+
+VKAPI_ATTR void VKAPI_CALL gclVkGetRtStats(GclVkRtStats* pOutStats) {
+    gcl_vk_get_rt_stats(pOutStats);
 }
 
 static PFN_vkVoidFunction gcl_vk_lookup_rt_device_proc(const char* pName) {
@@ -2003,6 +2038,8 @@ static PFN_vkVoidFunction gcl_vk_lookup_rt_device_proc(const char* pName) {
         return (PFN_vkVoidFunction)vkCmdTraceRaysKHR;
     if (strcmp(pName, "gclVkTraceRayTestKHR") == 0)
         return (PFN_vkVoidFunction)gclVkTraceRayTestKHR;
+    if (strcmp(pName, "gclVkGetRtStats") == 0)
+        return (PFN_vkVoidFunction)gclVkGetRtStats;
     return NULL;
 }
 

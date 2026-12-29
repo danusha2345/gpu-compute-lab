@@ -6,6 +6,7 @@ use crate::glsl_to_ptx::{GclGlComputeMetadata, translate_glsl_compute_to_ptx};
 use crate::pixel_format::{
     choose_pixel_format_arb, describe_pixel_format, get_pixel_format_attrib_iv,
 };
+use crate::resolve_procs::{ResolveTarget, lookup_resolve_proc, rust_stub_ptr};
 use crate::state::{GLOBAL_GL, GlState};
 use crate::tex_meta::{
     GclGlRboMeta, GclGlTexMeta, eval_rbo_param, eval_tex_level_param, eval_tex_obj_param,
@@ -1176,6 +1177,29 @@ pub unsafe extern "C" fn gcl_gl_wgl_get_pixel_format_attrib_fv(
         1
     } else {
         0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_gl_lookup_resolve_proc_rs(
+    name_cstr: *const u8,
+    out_c_id: *mut i32,
+) -> *const core::ffi::c_void {
+    if !out_c_id.is_null() {
+        unsafe { *out_c_id = -1 };
+    }
+    let Some(bytes) = (unsafe { cstr_bytes(name_cstr, 128) }) else {
+        return core::ptr::null();
+    };
+    match lookup_resolve_proc(bytes) {
+        Some(ResolveTarget::Rust(rid)) => rust_stub_ptr(rid),
+        Some(ResolveTarget::C(cid)) => {
+            if !out_c_id.is_null() {
+                unsafe { *out_c_id = cid as i32 };
+            }
+            core::ptr::null()
+        }
+        None => core::ptr::null(),
     }
 }
 

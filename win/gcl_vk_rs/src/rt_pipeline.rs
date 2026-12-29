@@ -25,11 +25,28 @@ use crate::types::{
 pub const MAX_BVH_TRIANGLES: usize = 512;
 pub const MAX_BVH_NODES: usize = MAX_BVH_TRIANGLES * 2;
 pub const MAX_AS_HANDLES: usize = 16;
+pub const MAX_AS_DESC_BINDINGS: usize = 32;
 const SAH_BINS: usize = 8;
 const TRAVERSAL_STACK_DEPTH: usize = 64;
 
+/// Vulkan pipeline bind point for `VK_KHR_ray_tracing_pipeline`.
+pub const VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR: u32 = 1000165000;
+
 /// Non-dispatchable handle kind tag for `VkAccelerationStructureKHR` (follows `ND_KIND_FRAMEBUFFER = 17`).
 pub const ND_KIND_ACCEL_STRUCT: u64 = 18;
+
+/// C-ABI ray-tracing execution telemetry returned by `gcl_vk_get_rt_stats` / `gclVkGetRtStats`.
+/// `last_backend`: 0 = none, 1 = GPU PTX SAH-BVH2, 2 = CPU SAH-BVH2 fallback.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct GclVkRtStats {
+    pub gpu_rt_dispatches: u32,
+    pub cpu_rt_fallbacks: u32,
+    pub rays_traced: u32,
+    pub last_width: u32,
+    pub last_height: u32,
+    pub last_backend: u32,
+}
 
 /// Hardware ray-tracing architecture family (universal across NVIDIA, AMD, Intel).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -293,6 +310,64 @@ fn f32_max(a: f32, b: f32) -> f32 {
 #[inline]
 fn f32_abs(x: f32) -> f32 {
     if x < 0.0 { -x } else { x }
+}
+
+/// `#![no_std]` IEEE-754 square root using bit-level seed + 4 Newton-Raphson iterations.
+#[inline]
+pub fn f32_sqrt(x: f32) -> f32 {
+    if x <= 0.0 {
+        return 0.0;
+    }
+    let mut y = f32::from_bits(0x1FBD_1DF5 + (x.to_bits() >> 1));
+    y = 0.5 * (y + x / y);
+    y = 0.5 * (y + x / y);
+    y = 0.5 * (y + x / y);
+    y = 0.5 * (y + x / y);
+    y
+}
+
+#[inline]
+fn f32_clamp_u8(x: f32) -> u32 {
+    if x <= 0.0 {
+        0
+    } else if x >= 255.0 {
+        255
+    } else {
+        x as u32
+    }
+}
+
+/// Miss background pixel (dark navy RGBA8: R=12, G=18, B=40, A=255).
+pub const RT_MISS_RGBA8: u32 = 0xFF28_120C;
+
+/// Generates the primary perspective pinhole ray for pixel `(x, y)` in a `width x height` frame.
+/// Matches the GPU PTX kernel `gcl_rt_trace_bvh2` exactly.
+#[inline]
+pub fn generate_primary_ray(x: u32, y: u32, width: u32, height: u32) -> Ray {
+    let u_ndc = (((x as f32) + 0.5) / (width as f32)) * 2.0 - 1.0;
+    let v_ndc = 1.0 - (((y as f32) + 0.5) / (height as f32)) * 2.0;
+    let len = f32_sqrt(u_ndc * u_ndc + v_ndc * v_ndc + 1.0);
+    let inv_len = if len > 0.0 { 1.0 / len } else { 1.0 };
+    Ray {
+        origin: [0.0, 0.0, 0.0],
+        dir: [u_ndc * inv_len, v_ndc * inv_len, inv_len],
+        t_min: 0.001,
+        t_max: 1000.0,
+    }
+}
+
+/// Shades a `GclRayHit` into packed little-endian RGBA8 (`R | (G << 8) | (B << 16) | (A << 24)`).
+/// Matches the GPU PTX kernel `gcl_rt_trace_bvh2` exactly.
+#[inline]
+pub fn shade_ray_hit(hit: &GclRayHit) -> u32 {
+    if hit.hit == 0 {
+        return RT_MISS_RGBA8;
+    }
+    let w = f32_max(0.0, 1.0 - hit.u - hit.v);
+    let r = f32_clamp_u8(hit.u * 215.0 + 40.0);
+    let g = f32_clamp_u8(hit.v * 215.0 + 40.0);
+    let b = f32_clamp_u8(w * 215.0 + 40.0);
+    r | (g << 8) | (b << 16) | 0xFF00_0000
 }
 
 #[inline]
@@ -967,14 +1042,39 @@ impl AsSlot {
     }
 }
 
+#[derive(Copy, Clone)]
+struct AsDescBinding {
+    active: bool,
+    device: usize,
+    set: u64,
+    binding: u32,
+    accel: VkAccelerationStructureKHR,
+}
+
+impl AsDescBinding {
+    const fn empty() -> Self {
+        Self {
+            active: false,
+            device: 0,
+            set: 0,
+            binding: 0,
+            accel: 0,
+        }
+    }
+}
+
 pub struct AsRegistry {
     slots: [AsSlot; MAX_AS_HANDLES],
+    desc_bindings: [AsDescBinding; MAX_AS_DESC_BINDINGS],
+    last_built: VkAccelerationStructureKHR,
 }
 
 impl AsRegistry {
     pub const fn new() -> Self {
         Self {
             slots: [const { AsSlot::empty() }; MAX_AS_HANDLES],
+            desc_bindings: [AsDescBinding::empty(); MAX_AS_DESC_BINDINGS],
+            last_built: 0,
         }
     }
 
@@ -1132,7 +1232,144 @@ impl AsRegistry {
         tree.tri_count = tri_written;
         build_bvh_in_place(tree);
         self.slots[slot].built = true;
+        self.last_built = handle;
         VK_SUCCESS
+    }
+
+    pub fn bind_descriptor_as(
+        &mut self,
+        device: usize,
+        set: u64,
+        binding: u32,
+        accel: VkAccelerationStructureKHR,
+    ) -> VkResult {
+        if set == 0 || accel == 0 {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let mut free_idx: Option<usize> = None;
+        let mut i = 0usize;
+        while i < MAX_AS_DESC_BINDINGS {
+            let e = &mut self.desc_bindings[i];
+            if e.active && e.device == device && e.set == set && e.binding == binding {
+                e.accel = accel;
+                return VK_SUCCESS;
+            }
+            if !e.active && free_idx.is_none() {
+                free_idx = Some(i);
+            }
+            i += 1;
+        }
+        if let Some(idx) = free_idx {
+            self.desc_bindings[idx] = AsDescBinding {
+                active: true,
+                device,
+                set,
+                binding,
+                accel,
+            };
+            VK_SUCCESS
+        } else {
+            VK_ERROR_TOO_MANY_OBJECTS
+        }
+    }
+
+    pub fn lookup_descriptor_as(&self, device: usize, set: u64) -> Option<VkAccelerationStructureKHR> {
+        let mut i = 0usize;
+        while i < MAX_AS_DESC_BINDINGS {
+            let e = &self.desc_bindings[i];
+            if e.active && e.device == device && e.set == set && e.accel != 0 {
+                return Some(e.accel);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub fn latest_built_as(&self) -> Option<VkAccelerationStructureKHR> {
+        if self.last_built != 0 {
+            if let Some((slot, generation)) = decode_as_handle(self.last_built) {
+                if self.slots[slot].active
+                    && self.slots[slot].generation == generation
+                    && self.slots[slot].built
+                {
+                    return Some(self.last_built);
+                }
+            }
+        }
+        let mut i = 0usize;
+        while i < MAX_AS_HANDLES {
+            if self.slots[i].active && self.slots[i].built {
+                return Some(encode_as_handle(i, self.slots[i].generation));
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Copies BVH2 nodes and `tri_indices`-reordered triangles for GPU VRAM upload.
+    pub fn snapshot_bvh_for_gpu(
+        &self,
+        handle: VkAccelerationStructureKHR,
+        out_nodes: &mut [BvhNode; MAX_BVH_NODES],
+        out_tris: &mut [Triangle; MAX_BVH_TRIANGLES],
+    ) -> Option<(usize, usize)> {
+        let (slot, generation) = decode_as_handle(handle)?;
+        if !self.slots[slot].active
+            || self.slots[slot].generation != generation
+            || !self.slots[slot].built
+        {
+            return None;
+        }
+        let tree = &self.slots[slot].bvh;
+        if tree.node_count == 0 || tree.tri_count == 0 {
+            return None;
+        }
+        let ncnt = tree.node_count.min(MAX_BVH_NODES);
+        let tcnt = tree.tri_count.min(MAX_BVH_TRIANGLES);
+        out_nodes[..ncnt].copy_from_slice(&tree.nodes[..ncnt]);
+        let mut i = 0usize;
+        while i < tcnt {
+            let tidx = (tree.tri_indices[i] as usize).min(tcnt - 1);
+            out_tris[i] = tree.triangles[tidx];
+            i += 1;
+        }
+        Some((ncnt, tcnt))
+    }
+
+    /// CPU SAH-BVH2 fallback ray-tracing pass producing identical RGBA8 pixels to `RT_BVH2_PTX`.
+    pub fn trace_image_cpu(
+        &self,
+        handle: VkAccelerationStructureKHR,
+        width: u32,
+        height: u32,
+        out_rgba: &mut [u32],
+    ) -> bool {
+        let Some((slot, generation)) = decode_as_handle(handle) else {
+            return false;
+        };
+        if !self.slots[slot].active
+            || self.slots[slot].generation != generation
+            || !self.slots[slot].built
+        {
+            return false;
+        }
+        let total = (width as usize).saturating_mul(height as usize);
+        if total == 0 || out_rgba.len() < total {
+            return false;
+        }
+        let tree = &self.slots[slot].bvh;
+        let mut y = 0u32;
+        while y < height {
+            let mut x = 0u32;
+            while x < width {
+                let ray = generate_primary_ray(x, y, width, height);
+                let hit = trace_ray_bvh(tree, &ray);
+                out_rgba[(y as usize) * (width as usize) + (x as usize)] = shade_ray_hit(&hit);
+                x += 1;
+            }
+            y += 1;
+        }
+        true
     }
 
     pub fn trace_ray(&self, handle: VkAccelerationStructureKHR, ray: &Ray) -> Result<GclRayHit, VkResult> {
@@ -1159,3 +1396,278 @@ impl AsRegistry {
 }
 
 pub static GLOBAL_RT: RtSpinLock<AsRegistry> = RtSpinLock::new(AsRegistry::new());
+
+/// Entry point symbol name for `RT_BVH2_PTX` (NUL-terminated for `cuModuleGetFunction`).
+pub const RT_BVH2_PTX_ENTRY: &[u8] = b"gcl_rt_trace_bvh2\0";
+
+/// Universal PTX 7.8 (`sm_75`, 64-bit) SAH-BVH2 ray-tracing kernel (Turing..Blackwell).
+/// Traverses 32-byte `BvhNode` and 40-byte `tri_indices`-ordered `Triangle` buffers in VRAM,
+/// performs slab ray-AABB culling + Möller–Trumbore ray-triangle intersection, and writes
+/// packed RGBA8 shaded pixels to `p_out`. NUL-terminated for `cuModuleLoadData`.
+pub const RT_BVH2_PTX: &[u8] = concat!(
+    ".version 7.8\n",
+    ".target sm_75\n",
+    ".address_size 64\n\n",
+    ".visible .entry gcl_rt_trace_bvh2(\n",
+    "    .param .u64 p_nodes,\n",
+    "    .param .u64 p_tris,\n",
+    "    .param .u64 p_out,\n",
+    "    .param .u32 p_width,\n",
+    "    .param .u32 p_height,\n",
+    "    .param .u32 p_node_count\n",
+    ")\n",
+    "{\n",
+    "    .local .align 4 .b32 l_stack[64];\n",
+    "    .reg .pred %p<12>;\n",
+    "    .reg .u32 %r<32>;\n",
+    "    .reg .u64 %rd<16>;\n",
+    "    .reg .f32 %f<72>;\n\n",
+    "    mov.u32 %r0, %ctaid.x;\n",
+    "    mov.u32 %r1, %ntid.x;\n",
+    "    mov.u32 %r2, %tid.x;\n",
+    "    mad.lo.u32 %r3, %r0, %r1, %r2;\n",
+    "    mov.u32 %r4, %ctaid.y;\n",
+    "    mov.u32 %r5, %ntid.y;\n",
+    "    mov.u32 %r6, %tid.y;\n",
+    "    mad.lo.u32 %r7, %r4, %r5, %r6;\n",
+    "    ld.param.u32 %r8, [p_width];\n",
+    "    ld.param.u32 %r9, [p_height];\n",
+    "    setp.ge.u32 %p0, %r3, %r8;\n",
+    "    @%p0 bra L_EXIT;\n",
+    "    setp.ge.u32 %p0, %r7, %r9;\n",
+    "    @%p0 bra L_EXIT;\n\n",
+    "    ld.param.u64 %rd0, [p_nodes];\n",
+    "    ld.param.u64 %rd1, [p_tris];\n",
+    "    ld.param.u64 %rd2, [p_out];\n",
+    "    ld.param.u32 %r10, [p_node_count];\n",
+    "    mov.u64 %rd3, l_stack;\n\n",
+    "    // Primary pinhole ray: origin=(0,0,0), dir=normalize(u_ndc, v_ndc, 1.0)\n",
+    "    cvt.rn.f32.u32 %f0, %r3;\n",
+    "    cvt.rn.f32.u32 %f1, %r7;\n",
+    "    cvt.rn.f32.u32 %f2, %r8;\n",
+    "    cvt.rn.f32.u32 %f3, %r9;\n",
+    "    add.f32 %f0, %f0, 0f3F000000;\n",
+    "    add.f32 %f1, %f1, 0f3F000000;\n",
+    "    div.rn.f32 %f0, %f0, %f2;\n",
+    "    div.rn.f32 %f1, %f1, %f3;\n",
+    "    mul.f32 %f0, %f0, 0f40000000;\n",
+    "    sub.f32 %f0, %f0, 0f3F800000;\n",
+    "    mul.f32 %f1, %f1, 0f40000000;\n",
+    "    sub.f32 %f1, 0f3F800000, %f1;\n",
+    "    mul.f32 %f4, %f0, %f0;\n",
+    "    fma.rn.f32 %f4, %f1, %f1, %f4;\n",
+    "    add.f32 %f4, %f4, 0f3F800000;\n",
+    "    sqrt.rn.f32 %f4, %f4;\n",
+    "    div.rn.f32 %f5, 0f3F800000, %f4;\n",
+    "    mul.f32 %f6, %f0, %f5;\n",
+    "    mul.f32 %f7, %f1, %f5;\n",
+    "    mov.f32 %f8, %f5;\n\n",
+    "    // Safe inverse ray directions (zero-safe, NaN-free)\n",
+    "    abs.f32 %f9, %f6;\n",
+    "    setp.lt.f32 %p1, %f9, 0f1E3CE508;\n",
+    "    selp.f32 %f9, 0f1E3CE508, %f6, %p1;\n",
+    "    div.rn.f32 %f10, 0f3F800000, %f9;\n",
+    "    abs.f32 %f9, %f7;\n",
+    "    setp.lt.f32 %p1, %f9, 0f1E3CE508;\n",
+    "    selp.f32 %f9, 0f1E3CE508, %f7, %p1;\n",
+    "    div.rn.f32 %f11, 0f3F800000, %f9;\n",
+    "    abs.f32 %f9, %f8;\n",
+    "    setp.lt.f32 %p1, %f9, 0f1E3CE508;\n",
+    "    selp.f32 %f9, 0f1E3CE508, %f8, %p1;\n",
+    "    div.rn.f32 %f12, 0f3F800000, %f9;\n\n",
+    "    mov.f32 %f13, 0f3A83126F;\n",
+    "    mov.f32 %f14, 0f447A0000;\n",
+    "    mov.u32 %r11, 0;\n",
+    "    mov.f32 %f15, 0f00000000;\n",
+    "    mov.f32 %f16, 0f00000000;\n",
+    "    setp.eq.u32 %p0, %r10, 0;\n",
+    "    @%p0 bra L_SHADE;\n\n",
+    "    // Push root node 0 onto traversal stack\n",
+    "    mov.u32 %r12, 0;\n",
+    "    st.local.u32 [%rd3], %r12;\n",
+    "    mov.u32 %r13, 1;\n\n",
+    "L_LOOP:\n",
+    "    setp.eq.u32 %p0, %r13, 0;\n",
+    "    @%p0 bra L_SHADE;\n",
+    "    sub.u32 %r13, %r13, 1;\n",
+    "    mul.wide.u32 %rd4, %r13, 4;\n",
+    "    add.u64 %rd4, %rd3, %rd4;\n",
+    "    ld.local.u32 %r14, [%rd4];\n",
+    "    setp.ge.u32 %p0, %r14, %r10;\n",
+    "    @%p0 bra L_LOOP;\n\n",
+    "    // Load 32-byte BvhNode\n",
+    "    mul.wide.u32 %rd5, %r14, 32;\n",
+    "    add.u64 %rd5, %rd0, %rd5;\n",
+    "    ld.global.f32 %f20, [%rd5 + 0];\n",
+    "    ld.global.f32 %f21, [%rd5 + 4];\n",
+    "    ld.global.f32 %f22, [%rd5 + 8];\n",
+    "    ld.global.u32 %r15, [%rd5 + 12];\n",
+    "    ld.global.f32 %f23, [%rd5 + 16];\n",
+    "    ld.global.f32 %f24, [%rd5 + 20];\n",
+    "    ld.global.f32 %f25, [%rd5 + 24];\n",
+    "    ld.global.u32 %r16, [%rd5 + 28];\n\n",
+    "    // Slab ray-AABB intersection (origin = 0)\n",
+    "    mul.f32 %f26, %f20, %f10;\n",
+    "    mul.f32 %f27, %f23, %f10;\n",
+    "    min.f32 %f28, %f26, %f27;\n",
+    "    max.f32 %f29, %f26, %f27;\n",
+    "    max.f32 %f30, %f13, %f28;\n",
+    "    min.f32 %f31, %f14, %f29;\n",
+    "    mul.f32 %f26, %f21, %f11;\n",
+    "    mul.f32 %f27, %f24, %f11;\n",
+    "    min.f32 %f28, %f26, %f27;\n",
+    "    max.f32 %f29, %f26, %f27;\n",
+    "    max.f32 %f30, %f30, %f28;\n",
+    "    min.f32 %f31, %f31, %f29;\n",
+    "    mul.f32 %f26, %f22, %f12;\n",
+    "    mul.f32 %f27, %f25, %f12;\n",
+    "    min.f32 %f28, %f26, %f27;\n",
+    "    max.f32 %f29, %f26, %f27;\n",
+    "    max.f32 %f30, %f30, %f28;\n",
+    "    min.f32 %f31, %f31, %f29;\n",
+    "    setp.lt.f32 %p0, %f31, %f30;\n",
+    "    @%p0 bra L_LOOP;\n\n",
+    "    // Leaf vs internal node\n",
+    "    setp.gt.u32 %p0, %r16, 0;\n",
+    "    @%p0 bra L_LEAF;\n\n",
+    "    // Internal node: push right (left_or_first + 1) then left\n",
+    "    setp.ge.u32 %p0, %r13, 62;\n",
+    "    @%p0 bra L_LOOP;\n",
+    "    add.u32 %r17, %r15, 1;\n",
+    "    mul.wide.u32 %rd4, %r13, 4;\n",
+    "    add.u64 %rd4, %rd3, %rd4;\n",
+    "    st.local.u32 [%rd4], %r17;\n",
+    "    add.u32 %r13, %r13, 1;\n",
+    "    mul.wide.u32 %rd4, %r13, 4;\n",
+    "    add.u64 %rd4, %rd3, %rd4;\n",
+    "    st.local.u32 [%rd4], %r15;\n",
+    "    add.u32 %r13, %r13, 1;\n",
+    "    bra L_LOOP;\n\n",
+    "L_LEAF:\n",
+    "    mov.u32 %r18, %r15;\n",
+    "    add.u32 %r19, %r15, %r16;\n",
+    "L_TRI:\n",
+    "    setp.ge.u32 %p0, %r18, %r19;\n",
+    "    @%p0 bra L_LOOP;\n",
+    "    mul.wide.u32 %rd6, %r18, 40;\n",
+    "    add.u64 %rd6, %rd1, %rd6;\n",
+    "    ld.global.f32 %f32, [%rd6 + 0];\n",
+    "    ld.global.f32 %f33, [%rd6 + 4];\n",
+    "    ld.global.f32 %f34, [%rd6 + 8];\n",
+    "    ld.global.f32 %f35, [%rd6 + 12];\n",
+    "    ld.global.f32 %f36, [%rd6 + 16];\n",
+    "    ld.global.f32 %f37, [%rd6 + 20];\n",
+    "    ld.global.f32 %f38, [%rd6 + 24];\n",
+    "    ld.global.f32 %f39, [%rd6 + 28];\n",
+    "    ld.global.f32 %f40, [%rd6 + 32];\n\n",
+    "    // Moller-Trumbore ray-triangle intersection\n",
+    "    sub.f32 %f41, %f35, %f32;\n",
+    "    sub.f32 %f42, %f36, %f33;\n",
+    "    sub.f32 %f43, %f37, %f34;\n",
+    "    sub.f32 %f44, %f38, %f32;\n",
+    "    sub.f32 %f45, %f39, %f33;\n",
+    "    sub.f32 %f46, %f40, %f34;\n",
+    "    // h = cross(D, e2)\n",
+    "    mul.f32 %f47, %f7, %f46;\n",
+    "    mul.f32 %f60, %f8, %f45;\n",
+    "    sub.f32 %f47, %f47, %f60;\n",
+    "    mul.f32 %f48, %f8, %f44;\n",
+    "    mul.f32 %f60, %f6, %f46;\n",
+    "    sub.f32 %f48, %f48, %f60;\n",
+    "    mul.f32 %f49, %f6, %f45;\n",
+    "    mul.f32 %f60, %f7, %f44;\n",
+    "    sub.f32 %f49, %f49, %f60;\n",
+    "    // a = dot(e1, h)\n",
+    "    mul.f32 %f50, %f41, %f47;\n",
+    "    fma.rn.f32 %f50, %f42, %f48, %f50;\n",
+    "    fma.rn.f32 %f50, %f43, %f49, %f50;\n",
+    "    abs.f32 %f60, %f50;\n",
+    "    setp.lt.f32 %p0, %f60, 0f33D6BF95;\n",
+    "    @%p0 bra L_TRI_NEXT;\n",
+    "    div.rn.f32 %f51, 0f3F800000, %f50;\n",
+    "    // s = O - v0 = -v0\n",
+    "    neg.f32 %f52, %f32;\n",
+    "    neg.f32 %f53, %f33;\n",
+    "    neg.f32 %f54, %f34;\n",
+    "    // u = f * dot(s, h)\n",
+    "    mul.f32 %f55, %f52, %f47;\n",
+    "    fma.rn.f32 %f55, %f53, %f48, %f55;\n",
+    "    fma.rn.f32 %f55, %f54, %f49, %f55;\n",
+    "    mul.f32 %f55, %f55, %f51;\n",
+    "    setp.lt.f32 %p0, %f55, 0f00000000;\n",
+    "    @%p0 bra L_TRI_NEXT;\n",
+    "    setp.gt.f32 %p0, %f55, 0f3F800000;\n",
+    "    @%p0 bra L_TRI_NEXT;\n",
+    "    // q = cross(s, e1)\n",
+    "    mul.f32 %f56, %f53, %f43;\n",
+    "    mul.f32 %f60, %f54, %f42;\n",
+    "    sub.f32 %f56, %f56, %f60;\n",
+    "    mul.f32 %f57, %f54, %f41;\n",
+    "    mul.f32 %f60, %f52, %f43;\n",
+    "    sub.f32 %f57, %f57, %f60;\n",
+    "    mul.f32 %f58, %f52, %f42;\n",
+    "    mul.f32 %f60, %f53, %f41;\n",
+    "    sub.f32 %f58, %f58, %f60;\n",
+    "    // v = f * dot(D, q)\n",
+    "    mul.f32 %f59, %f6, %f56;\n",
+    "    fma.rn.f32 %f59, %f7, %f57, %f59;\n",
+    "    fma.rn.f32 %f59, %f8, %f58, %f59;\n",
+    "    mul.f32 %f59, %f59, %f51;\n",
+    "    setp.lt.f32 %p0, %f59, 0f00000000;\n",
+    "    @%p0 bra L_TRI_NEXT;\n",
+    "    add.f32 %f60, %f55, %f59;\n",
+    "    setp.gt.f32 %p0, %f60, 0f3F800000;\n",
+    "    @%p0 bra L_TRI_NEXT;\n",
+    "    // t = f * dot(e2, q)\n",
+    "    mul.f32 %f61, %f44, %f56;\n",
+    "    fma.rn.f32 %f61, %f45, %f57, %f61;\n",
+    "    fma.rn.f32 %f61, %f46, %f58, %f61;\n",
+    "    mul.f32 %f61, %f61, %f51;\n",
+    "    setp.lt.f32 %p0, %f61, %f13;\n",
+    "    @%p0 bra L_TRI_NEXT;\n",
+    "    setp.gt.f32 %p0, %f61, %f14;\n",
+    "    @%p0 bra L_TRI_NEXT;\n",
+    "    mov.f32 %f14, %f61;\n",
+    "    mov.u32 %r11, 1;\n",
+    "    mov.f32 %f15, %f55;\n",
+    "    mov.f32 %f16, %f59;\n",
+    "L_TRI_NEXT:\n",
+    "    add.u32 %r18, %r18, 1;\n",
+    "    bra L_TRI;\n\n",
+    "L_SHADE:\n",
+    "    setp.eq.u32 %p0, %r11, 0;\n",
+    "    @%p0 bra L_MISS;\n",
+    "    // w = max(0.0, 1.0 - u - v)\n",
+    "    sub.f32 %f62, 0f3F800000, %f15;\n",
+    "    sub.f32 %f62, %f62, %f16;\n",
+    "    max.f32 %f62, %f62, 0f00000000;\n",
+    "    // R, G, B in [40, 255]\n",
+    "    fma.rn.f32 %f63, %f15, 0f43570000, 0f42200000;\n",
+    "    max.f32 %f63, %f63, 0f00000000;\n",
+    "    min.f32 %f63, %f63, 0f437F0000;\n",
+    "    cvt.rzi.u32.f32 %r20, %f63;\n",
+    "    fma.rn.f32 %f64, %f16, 0f43570000, 0f42200000;\n",
+    "    max.f32 %f64, %f64, 0f00000000;\n",
+    "    min.f32 %f64, %f64, 0f437F0000;\n",
+    "    cvt.rzi.u32.f32 %r21, %f64;\n",
+    "    fma.rn.f32 %f65, %f62, 0f43570000, 0f42200000;\n",
+    "    max.f32 %f65, %f65, 0f00000000;\n",
+    "    min.f32 %f65, %f65, 0f437F0000;\n",
+    "    cvt.rzi.u32.f32 %r22, %f65;\n",
+    "    shl.b32 %r21, %r21, 8;\n",
+    "    shl.b32 %r22, %r22, 16;\n",
+    "    or.b32 %r23, %r20, %r21;\n",
+    "    or.b32 %r23, %r23, %r22;\n",
+    "    or.b32 %r23, %r23, 0xFF000000;\n",
+    "    bra L_STORE;\n",
+    "L_MISS:\n",
+    "    mov.u32 %r23, 0xFF28120C;\n",
+    "L_STORE:\n",
+    "    mad.lo.u32 %r24, %r7, %r8, %r3;\n",
+    "    mul.wide.u32 %rd7, %r24, 4;\n",
+    "    add.u64 %rd7, %rd2, %rd7;\n",
+    "    st.global.u32 [%rd7], %r23;\n",
+    "L_EXIT:\n",
+    "    ret;\n",
+    "}\n\0"
+).as_bytes();

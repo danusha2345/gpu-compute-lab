@@ -329,6 +329,30 @@ extern "C" __global__ void k_enc_mb_sad_skip(
  *   out_mode[mb_idx]: 0 = I_16x16, 1 = P_Skip candidate (mv=0,0), 2 = P_L0_16x16 (with residual)
  *   out_mv[2*mb_idx + 0..1]: (mvx, mvy) in quarter-pel units
  *   out_y_ac / out_y_dc / out_uv_ac / out_uv_dc: exact quantized coeffs for chosen mode! */
+/* ITU-T H.264 Section 8.4.2.2.2 bit-exact 1/8-pel chroma bilinear interpolation.
+ * For full-pel luma MVs (mvx = dx<<2, mvy = dy<<2), fx and fy are in {0, 4}. */
+__device__ __forceinline__ int gcl_h264_chroma_pred(
+    const uint8_t *__restrict__ ref_uv, int ref_uv_pitch,
+    int cw, int ch, int bx, int by, int mvx, int mvy, int is_v) {
+    int ix = mvx >> 3;
+    int iy = mvy >> 3;
+    int fx = mvx & 7;
+    int fy = mvy & 7;
+    int x0 = gcl_clamp_i(bx + ix, cw - 1);
+    int y0 = gcl_clamp_i(by + iy, ch - 1);
+    if ((fx | fy) == 0) {
+        return (int)ref_uv[y0 * ref_uv_pitch + x0 * 2 + is_v];
+    }
+    int x1 = gcl_clamp_i(bx + ix + 1, cw - 1);
+    int y1 = gcl_clamp_i(by + iy + 1, ch - 1);
+    int a = (int)ref_uv[y0 * ref_uv_pitch + x0 * 2 + is_v];
+    int b = (int)ref_uv[y0 * ref_uv_pitch + x1 * 2 + is_v];
+    int c = (int)ref_uv[y1 * ref_uv_pitch + x0 * 2 + is_v];
+    int d = (int)ref_uv[y1 * ref_uv_pitch + x1 * 2 + is_v];
+    return ((8 - fx) * (8 - fy) * a + fx * (8 - fy) * b +
+            (8 - fx) * fy * c + fx * fy * d + 32) >> 6;
+}
+
 extern "C" __global__ void k_enc_me_p16x16(
     const uint8_t *__restrict__ cur_y,
     int cur_y_pitch,
@@ -478,22 +502,27 @@ extern "C" __global__ void k_enc_me_p16x16(
         return;
     }
 
-    /* Multi-step even-pel Motion Estimation driven by preset me_radius (4..24):
+    /* Multi-step full-pel (1-pixel) Motion Estimation driven by preset me_radius (4..24):
      * Threads 0..8 evaluate the 9 candidates of each step in parallel! */
     const int d_offs[9][2] = {
         { 0, 0 }, { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 },
         { -1, -1 }, { 1, -1 }, { -1, 1 }, { 1, 1 }
     };
-    int r_lim = me_radius < 2 ? 2 : (me_radius > 32 ? 32 : (me_radius & ~1));
+    int r_lim = me_radius < 2 ? 2 : (me_radius > 32 ? 32 : me_radius);
     int init_step = (r_lim >= 20) ? 16 : ((r_lim >= 10) ? 8 : ((r_lim >= 6) ? 4 : 2));
-    for (int step = init_step; step >= 2; step >>= 1) {
+    /* QP-scaled lambda_motion prevents noisy random MVs from breaking P_Skip at high QP */
+    int qp_c = qp < 12 ? 12 : (qp > 51 ? 51 : qp);
+    int mv_lambda = 1 << ((qp_c - 12) / 6); /* 1 at QP12, 4 at QP24, 16 at QP36, 32 at QP42 */
+    for (int step = init_step; step >= 1; step >>= 1) {
         int cand_sad = 0x3fffffff;
         int cdx = s_best_dx, cdy = s_best_dy;
         if (t < 9) {
             cdx = s_best_dx + d_offs[t][0] * step;
             cdy = s_best_dy + d_offs[t][1] * step;
             if (cdx >= -r_lim && cdx <= r_lim && cdy >= -r_lim && cdy <= r_lim) {
-                int sad = (cdx != 0 || cdy != 0) ? (8 + ((cdx < 0 ? -cdx : cdx) + (cdy < 0 ? -cdy : cdy))) : 0;
+                int mv_mag = (cdx < 0 ? -cdx : cdx) + (cdy < 0 ? -cdy : cdy);
+                int mv_odd = ((cdx | cdy) & 1);
+                int sad = (mv_mag > 0) ? (mv_lambda * (6 + (mv_mag >> 1) + mv_odd * 2)) : 0;
                 for (int r = 0; r < 16; r++) {
                     int sy = gcl_clamp_i(by0 + cdy + r, h - 1);
                     const uint8_t *rrow = ref_y + sy * ref_y_pitch;
@@ -583,16 +612,16 @@ extern "C" __global__ void k_enc_me_p16x16(
         int cb = (t - 16) & 3;
         int bx = mb_x * 8 + ((cb & 1) * 4);
         int by = mb_y * 8 + ((cb >> 1) * 4);
-        int cdx = dx >> 1, cdy = dy >> 1; /* Exact integer UV offset because dx, dy are even! */
+        int cmvx = dx << 2, cmvy = dy << 2; /* H.264 8.4.2.2.2: 1/8-pel chroma MV = luma 1/4-pel MV */
         int x[16];
         for (int r = 0; r < 4; r++) {
             int sy = gcl_clamp_i(by + r, ch - 1);
-            int rsy = gcl_clamp_i(by + cdy + r, ch - 1);
             const uint8_t *crow = cur_uv + sy * cur_uv_pitch;
-            const uint8_t *rrow = ref_uv + rsy * ref_uv_pitch;
             for (int c = 0; c < 4; c++) {
                 int cv = (int)crow[gcl_clamp_i(bx + c, cw - 1) * 2 + is_v];
-                int pv = is_inter ? (int)rrow[gcl_clamp_i(bx + cdx + c, cw - 1) * 2 + is_v] : 0;
+                int pv = is_inter
+                    ? gcl_h264_chroma_pred(ref_uv, ref_uv_pitch, cw, ch, bx + c, by + r, cmvx, cmvy, is_v)
+                    : 0;
                 x[r * 4 + c] = cv - pv;
             }
         }
@@ -651,7 +680,6 @@ extern "C" __global__ void k_dec_mb_idct_recon(
     int mvx = (in_mv && mode != 0) ? (int)in_mv[mb_idx * 2 + 0] : 0;
     int mvy = (in_mv && mode != 0) ? (int)in_mv[mb_idx * 2 + 1] : 0;
     int dx_y = mvx >> 2, dy_y = mvy >> 2;
-    int dx_c = mvx >> 3, dy_c = mvy >> 3;
 
     if (mode == 1 && ref_y && ref_uv) {
         if (t < 16) {
@@ -677,11 +705,10 @@ extern "C" __global__ void k_dec_mb_idct_recon(
             for (int r = 0; r < 4; r++) {
                 int sy = by + r;
                 if (sy < ch) {
-                    int rsy = gcl_clamp_i(sy + dy_c, ch - 1);
-                    const uint8_t *sr = ref_uv + rsy * ref_uv_pitch;
                     uint8_t *dr = out_uv + sy * uv_pitch;
                     for (int c = 0; c < 4 && (bx + c) < cw; c++) {
-                        dr[(bx + c) * 2 + is_v] = sr[gcl_clamp_i(bx + c + dx_c, cw - 1) * 2 + is_v];
+                        dr[(bx + c) * 2 + is_v] = (uint8_t)gcl_h264_chroma_pred(
+                            ref_uv, ref_uv_pitch, cw, ch, bx + c, sy, mvx, mvy, is_v);
                     }
                 }
             }
@@ -769,12 +796,11 @@ extern "C" __global__ void k_dec_mb_idct_recon(
             };
             int sx = bx + c;
             if (sx < cw) {
-                int rsx = gcl_clamp_i(sx + dx_c, cw - 1);
                 for (int r = 0; r < 4; r++) {
                     int sy = by + r;
                     if (sy < ch) {
                         int pval = (mode == 2 && ref_uv)
-                            ? (int)ref_uv[gcl_clamp_i(sy + dy_c, ch - 1) * ref_uv_pitch + rsx * 2 + is_v]
+                            ? gcl_h264_chroma_pred(ref_uv, ref_uv_pitch, cw, ch, sx, sy, mvx, mvy, is_v)
                             : pred_dc;
                         out_uv[sy * uv_pitch + sx * 2 + is_v] = (uint8_t)gcl_clip255(pval + delta[r]);
                     }
@@ -1136,6 +1162,557 @@ extern "C" __global__ void k_h264_deblock_row(
         prev_mvy  = cur_mvy;
         nz_prev   = nz_cur;
         __syncwarp();
+    }
+}
+
+/* Multi-row variant of k_dec_mb_idct_recon using 8-byte per-MB chroma DC prediction
+ * ([u00, u10, u01, u11, v00, v10, v01, v11]) for bit-exact H.264 8.3.4.1 top+left Intra DC. */
+extern "C" __global__ void k_dec_mb_idct_recon_mr(
+    const int16_t *__restrict__ in_y_q,
+    const int16_t *__restrict__ in_uv_q,
+    const uint8_t *__restrict__ in_y_pred,
+    const uint8_t *__restrict__ in_uv_pred8,
+    const uint8_t *__restrict__ in_mode,
+    const int16_t *__restrict__ in_mv,
+    const uint8_t *__restrict__ ref_y,
+    int ref_y_pitch,
+    const uint8_t *__restrict__ ref_uv,
+    int ref_uv_pitch,
+    uint8_t *__restrict__ out_y,
+    int y_pitch,
+    uint8_t *__restrict__ out_uv,
+    int uv_pitch,
+    int mb_w,
+    int mb_h,
+    int display_w,
+    int display_h,
+    int qp) {
+    const int w = mb_w * 16;
+    const int h = mb_h * 16;
+    (void)display_w;
+    int mb_idx = (int)blockIdx.x;
+    if (mb_idx >= mb_w * mb_h) return;
+    int t = (int)threadIdx.x;
+    if (t >= 24) return;
+
+    int mb_x = mb_idx % mb_w;
+    int mb_y = mb_idx / mb_w;
+    int mode = in_mode ? (int)in_mode[mb_idx] : 0;
+    int mvx = (in_mv && mode != 0) ? (int)in_mv[mb_idx * 2 + 0] : 0;
+    int mvy = (in_mv && mode != 0) ? (int)in_mv[mb_idx * 2 + 1] : 0;
+    int dx_y = mvx >> 2, dy_y = mvy >> 2;
+
+    if (mode == 1 && ref_y && ref_uv) {
+        if (t < 16) {
+            int bx = mb_x * 16 + (int)c_blk_x[t];
+            int by = mb_y * 16 + (int)c_blk_y[t];
+            for (int r = 0; r < 4; r++) {
+                int sy = by + r;
+                if (sy < h) {
+                    int rsy = gcl_clamp_i(sy + dy_y, h - 1);
+                    const uint8_t *sr = ref_y + gcl_dec_y_row(rsy, display_h, h) * ref_y_pitch;
+                    uint8_t *dr = out_y + gcl_dec_y_row(sy, display_h, h) * y_pitch;
+                    for (int c = 0; c < 4 && (bx + c) < w; c++) {
+                        dr[bx + c] = sr[gcl_clamp_i(bx + c + dx_y, w - 1)];
+                    }
+                }
+            }
+        } else {
+            int is_v = (t >= 20) ? 1 : 0;
+            int cb = (t - 16) & 3;
+            int bx = mb_x * 8 + ((cb & 1) * 4);
+            int by = mb_y * 8 + ((cb >> 1) * 4);
+            int cw = w >> 1, ch = h >> 1;
+            for (int r = 0; r < 4; r++) {
+                int sy = by + r;
+                if (sy < ch) {
+                    uint8_t *dr = out_uv + sy * uv_pitch;
+                    for (int c = 0; c < 4 && (bx + c) < cw; c++) {
+                        dr[(bx + c) * 2 + is_v] = (uint8_t)gcl_h264_chroma_pred(
+                            ref_uv, ref_uv_pitch, cw, ch, bx + c, sy, mvx, mvy, is_v);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    int use_qp = (t < 16) ? qp : (int)c_qpc[qp < 0 ? 0 : (qp > 51 ? 51 : qp)];
+    int qp_mod = use_qp % 6;
+    int qp_div = use_qp / 6;
+
+    const int16_t *src_q = (t < 16)
+        ? (in_y_q + (size_t)mb_idx * 256 + t * 16)
+        : (in_uv_q + (size_t)mb_idx * 128 + (t - 16) * 16);
+
+    int d[16];
+    d[0] = (int)src_q[0];
+    for (int i = 1; i < 16; i++) d[i] = 0;
+    for (int k = 1; k < 16; k++) {
+        int rc = c_zz4[k];
+        int r = rc >> 2, c = rc & 3;
+        d[rc] = ((int)src_q[k] * c_V[qp_mod][gcl_pos_cls(r, c)]) << qp_div;
+    }
+
+    int tmp[16];
+    for (int r = 0; r < 4; r++) {
+        int i = r * 4;
+        int e0 = d[i + 0] + d[i + 2];
+        int e1 = d[i + 0] - d[i + 2];
+        int e2 = (d[i + 1] >> 1) - d[i + 3];
+        int e3 = d[i + 1] + (d[i + 3] >> 1);
+        tmp[i + 0] = e0 + e3;
+        tmp[i + 1] = e1 + e2;
+        tmp[i + 2] = e1 - e2;
+        tmp[i + 3] = e0 - e3;
+    }
+
+    if (t < 16) {
+        int pred_dc = (int)in_y_pred[mb_idx];
+        int bx = mb_x * 16 + (int)c_blk_x[t];
+        int by = mb_y * 16 + (int)c_blk_y[t];
+        for (int c = 0; c < 4; c++) {
+            int e0 = tmp[0 + c] + tmp[8 + c];
+            int e1 = tmp[0 + c] - tmp[8 + c];
+            int e2 = (tmp[4 + c] >> 1) - tmp[12 + c];
+            int e3 = tmp[4 + c] + (tmp[12 + c] >> 1);
+            int delta[4] = {
+                (e0 + e3 + 32) >> 6,
+                (e1 + e2 + 32) >> 6,
+                (e1 - e2 + 32) >> 6,
+                (e0 - e3 + 32) >> 6
+            };
+            int sx = bx + c;
+            if (sx < w) {
+                int rsx = gcl_clamp_i(sx + dx_y, w - 1);
+                for (int r = 0; r < 4; r++) {
+                    int sy = by + r;
+                    if (sy < h) {
+                        int pval = (mode == 2 && ref_y)
+                            ? (int)ref_y[gcl_dec_y_row(gcl_clamp_i(sy + dy_y, h - 1), display_h, h) * ref_y_pitch + rsx]
+                            : pred_dc;
+                        out_y[gcl_dec_y_row(sy, display_h, h) * y_pitch + sx] = (uint8_t)gcl_clip255(pval + delta[r]);
+                    }
+                }
+            }
+        }
+    } else {
+        int is_v = (t >= 20) ? 1 : 0;
+        int cb = (t - 16) & 3;
+        int pred_dc = (int)in_uv_pred8[mb_idx * 8 + is_v * 4 + cb];
+        int bx = mb_x * 8 + ((cb & 1) * 4);
+        int by = mb_y * 8 + ((cb >> 1) * 4);
+        int cw = w >> 1, ch = h >> 1;
+        for (int c = 0; c < 4; c++) {
+            int e0 = tmp[0 + c] + tmp[8 + c];
+            int e1 = tmp[0 + c] - tmp[8 + c];
+            int e2 = (tmp[4 + c] >> 1) - tmp[12 + c];
+            int e3 = tmp[4 + c] + (tmp[12 + c] >> 1);
+            int delta[4] = {
+                (e0 + e3 + 32) >> 6,
+                (e1 + e2 + 32) >> 6,
+                (e1 - e2 + 32) >> 6,
+                (e0 - e3 + 32) >> 6
+            };
+            int sx = bx + c;
+            if (sx < cw) {
+                for (int r = 0; r < 4; r++) {
+                    int sy = by + r;
+                    if (sy < ch) {
+                        int pval = (mode == 2 && ref_uv)
+                            ? gcl_h264_chroma_pred(ref_uv, ref_uv_pitch, cw, ch, sx, sy, mvx, mvy, is_v)
+                            : pred_dc;
+                        out_uv[sy * uv_pitch + sx * 2 + is_v] = (uint8_t)gcl_clip255(pval + delta[r]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ int gcl_bs_h_edge0(
+    int bx4,
+    int top_mode, int top_mvx, int top_mvy, uint32_t nz_top_bot4,
+    int cur_mode, int cur_mvx, int cur_mvy, uint32_t nz_cur) {
+    if (top_mode == 0 || cur_mode == 0) return 4;
+    if (((nz_top_bot4 >> bx4) & 1u) || ((nz_cur >> bx4) & 1u)) return 2;
+    if (gcl_iabs(top_mvx - cur_mvx) >= 4 || gcl_iabs(top_mvy - cur_mvy) >= 4) return 1;
+    return 0;
+}
+
+/* Multi-row slice H.264 8.7 in-loop deblocking (disable_deblocking_filter_idc = 2).
+ * One warp (32 threads) per slice (gridDim.x = num_slices).
+ * Filters vertical edges x=0,4,8,12 and horizontal edges y=0 (for mb_y > y0), 4, 8, 12. */
+extern "C" __global__ void k_h264_deblock_slice(
+    uint8_t *__restrict__ io_y,
+    int y_pitch,
+    uint8_t *__restrict__ io_uv,
+    int uv_pitch,
+    const int16_t *__restrict__ in_y_q,
+    const uint8_t *__restrict__ in_mode,
+    const int16_t *__restrict__ in_mv,
+    int mb_w,
+    int mb_h,
+    int display_h,
+    int qp,
+    int num_slices) {
+    int s = (int)blockIdx.x;
+    if (s >= num_slices || num_slices <= 0) return;
+    int qp_c = qp < 0 ? 0 : (qp > 51 ? 51 : qp);
+    if (qp_c < 16) return;
+
+    int y0 = (s * mb_h) / num_slices;
+    int y1 = ((s + 1) * mb_h) / num_slices;
+    if (y0 >= y1) return;
+
+    int qpc = (int)c_qpc[qp_c];
+    int alpha_l = (int)c_dblk_alpha[qp_c];
+    int beta_l  = (int)c_dblk_beta[qp_c];
+    int alpha_c = (int)c_dblk_alpha[qpc];
+    int beta_c  = (int)c_dblk_beta[qpc];
+
+    int t = (int)threadIdx.x;
+    int coded_h = mb_h * 16;
+
+    __shared__ uint8_t s_y[16][20];
+    __shared__ uint8_t s_u[8][12];
+    __shared__ uint8_t s_v[8][12];
+    __shared__ uint8_t s_top_nz4[512];
+
+    for (int mb_y = y0; mb_y < y1; mb_y++) {
+        uint8_t *y_row_ptr = NULL;
+        uint8_t *uv_row_ptr = NULL;
+        if (t < 16) {
+            y_row_ptr = io_y + (size_t)gcl_dec_y_row(mb_y * 16 + t, display_h, coded_h) * y_pitch;
+        } else if (t < 24) {
+            uv_row_ptr = io_uv + (size_t)(mb_y * 8 + (t - 16)) * uv_pitch;
+        } else {
+            uv_row_ptr = io_uv + (size_t)(mb_y * 8 + (t - 24)) * uv_pitch;
+        }
+
+        uint8_t *top_y12 = NULL, *top_y13 = NULL, *top_y14 = NULL, *top_y15 = NULL;
+        uint8_t *top_uv6 = NULL, *top_uv7 = NULL;
+        if (mb_y > y0) {
+            top_y12 = io_y + (size_t)gcl_dec_y_row((mb_y - 1) * 16 + 12, display_h, coded_h) * y_pitch;
+            top_y13 = io_y + (size_t)gcl_dec_y_row((mb_y - 1) * 16 + 13, display_h, coded_h) * y_pitch;
+            top_y14 = io_y + (size_t)gcl_dec_y_row((mb_y - 1) * 16 + 14, display_h, coded_h) * y_pitch;
+            top_y15 = io_y + (size_t)gcl_dec_y_row((mb_y - 1) * 16 + 15, display_h, coded_h) * y_pitch;
+            top_uv6 = io_uv + (size_t)((mb_y - 1) * 8 + 6) * uv_pitch;
+            top_uv7 = io_uv + (size_t)((mb_y - 1) * 8 + 7) * uv_pitch;
+        }
+
+        int prev_mode = 0, prev_mvx = 0, prev_mvy = 0;
+        uint32_t nz_prev = 0u;
+        int prev_dirty = 0;
+
+        for (int mb_x = 0; mb_x < mb_w; mb_x++) {
+            int mb_idx = mb_y * mb_w + mb_x;
+            int cur_mode = in_mode ? (int)in_mode[mb_idx] : 0;
+            int cur_mvx = (in_mv && cur_mode != 0) ? (int)in_mv[mb_idx * 2 + 0] : 0;
+            int cur_mvy = (in_mv && cur_mode != 0) ? (int)in_mv[mb_idx * 2 + 1] : 0;
+
+            int blk_nz = 0;
+            if (cur_mode == 2 && t < 16) {
+                int bx4 = t & 3;
+                int by4 = t >> 2;
+                int blk = ((by4 & 2) << 2) | ((bx4 & 2) << 1) | ((by4 & 1) << 1) | (bx4 & 1);
+                const int16_t *bq = in_y_q + (size_t)mb_idx * 256 + blk * 16;
+                for (int k = 0; k < 16; k++) {
+                    if (bq[k] != 0) { blk_nz = 1; break; }
+                }
+            }
+            uint32_t nz_cur = __ballot_sync(0xFFFFFFFFu, blk_nz) & 0xFFFFu;
+
+            int top_mode = 0, top_mvx = 0, top_mvy = 0;
+            uint32_t nz_top_bot4 = 0u;
+            if (mb_y > y0) {
+                int top_idx = (mb_y - 1) * mb_w + mb_x;
+                top_mode = in_mode ? (int)in_mode[top_idx] : 0;
+                top_mvx = (in_mv && top_mode != 0) ? (int)in_mv[top_idx * 2 + 0] : 0;
+                top_mvy = (in_mv && top_mode != 0) ? (int)in_mv[top_idx * 2 + 1] : 0;
+                if (mb_x < 512) {
+                    nz_top_bot4 = (uint32_t)s_top_nz4[mb_x];
+                } else {
+                    int t_nz = 0;
+                    if (top_mode == 2 && t < 4) {
+                        const int b_tbl[4] = { 10, 11, 14, 15 };
+                        const int16_t *bq = in_y_q + (size_t)top_idx * 256 + b_tbl[t] * 16;
+                        for (int k = 0; k < 16; k++) {
+                            if (bq[k] != 0) { t_nz = 1; break; }
+                        }
+                    }
+                    nz_top_bot4 = __ballot_sync(0xFFFFFFFFu, t_nz) & 0xFu;
+                }
+            }
+            if (t == 0 && mb_x < 512) {
+                s_top_nz4[mb_x] = (uint8_t)((nz_cur >> 12) & 0xFu);
+            }
+
+            /* Fast-skip MBs where every vertical, horizontal, and internal edge has bS == 0 */
+            int need_v0 = (mb_x > 0) && (prev_mode == 0 || cur_mode == 0 ||
+                (nz_prev & 0x8888u) != 0u || (nz_cur & 0x1111u) != 0u ||
+                gcl_iabs(prev_mvx - cur_mvx) >= 4 || gcl_iabs(prev_mvy - cur_mvy) >= 4);
+            int need_h0 = (mb_y > y0) && (top_mode == 0 || cur_mode == 0 ||
+                nz_top_bot4 != 0u || (nz_cur & 0x000Fu) != 0u ||
+                gcl_iabs(top_mvx - cur_mvx) >= 4 || gcl_iabs(top_mvy - cur_mvy) >= 4);
+            int need_int = (cur_mode == 0) || (nz_cur != 0u);
+
+            if (!need_v0 && !need_h0 && !need_int) {
+                if (mb_x > 0 && prev_dirty) {
+                    if (t < 16) {
+                        uint8_t *dst = y_row_ptr + (mb_x - 1) * 16 + 12;
+                        for (int c = 0; c < 4; c++) dst[c] = s_y[t][c];
+                    } else if (t < 24) {
+                        int r = t - 16;
+                        uint8_t *dst = uv_row_ptr + (mb_x - 1) * 16 + 8;
+                        for (int c = 0; c < 4; c++) dst[c * 2 + 0] = s_u[r][c];
+                    } else {
+                        int r = t - 24;
+                        uint8_t *dst = uv_row_ptr + (mb_x - 1) * 16 + 8;
+                        for (int c = 0; c < 4; c++) dst[c * 2 + 1] = s_v[r][c];
+                    }
+                }
+                if (mb_x + 1 < mb_w) {
+                    if (t < 16) {
+                        const uint8_t *src = y_row_ptr + mb_x * 16 + 12;
+                        for (int c = 0; c < 4; c++) s_y[t][c] = src[c];
+                    } else if (t < 24) {
+                        int r = t - 16;
+                        const uint8_t *src = uv_row_ptr + mb_x * 16 + 8;
+                        for (int c = 0; c < 4; c++) s_u[r][c] = src[c * 2 + 0];
+                    } else {
+                        int r = t - 24;
+                        const uint8_t *src = uv_row_ptr + mb_x * 16 + 8;
+                        for (int c = 0; c < 4; c++) s_v[r][c] = src[c * 2 + 1];
+                    }
+                }
+                prev_dirty = 0;
+                prev_mode = cur_mode;
+                prev_mvx  = cur_mvx;
+                prev_mvy  = cur_mvy;
+                nz_prev   = nz_cur;
+                __syncwarp();
+                continue;
+            }
+
+            /* Load current MB pixels into shared memory cols 4..19 (Y) and 4..11 (U, V) */
+            if (t < 16) {
+                const uint8_t *src = y_row_ptr + mb_x * 16;
+                for (int c = 0; c < 16; c++) s_y[t][4 + c] = src[c];
+            } else if (t < 24) {
+                int r = t - 16;
+                const uint8_t *src = uv_row_ptr + mb_x * 16;
+                for (int c = 0; c < 8; c++) s_u[r][4 + c] = src[c * 2 + 0];
+            } else {
+                int r = t - 24;
+                const uint8_t *src = uv_row_ptr + mb_x * 16;
+                for (int c = 0; c < 8; c++) s_v[r][4 + c] = src[c * 2 + 1];
+            }
+            __syncwarp();
+
+            /* 1. Vertical edges (left-to-right): Y x=0,4,8,12; U/V cx=0,4 */
+            if (need_v0 || need_int) {
+                int e_end = need_int ? 4 : 1;
+                if (t < 16) {
+                    int by4 = t >> 2;
+                    for (int e = (need_v0 ? 0 : 1); e < e_end; e++) {
+                        int bs = gcl_bs_v_edge(e, by4, prev_mode, prev_mvx, prev_mvy, nz_prev,
+                                               cur_mode, cur_mvx, cur_mvy, nz_cur);
+                        if (bs > 0) {
+                            int col = 4 + e * 4;
+                            gcl_filter_luma_edge(
+                                (int)s_y[t][col - 4], (int)s_y[t][col - 3],
+                                (int)s_y[t][col - 2], (int)s_y[t][col - 1],
+                                (int)s_y[t][col + 0], (int)s_y[t][col + 1],
+                                (int)s_y[t][col + 2], (int)s_y[t][col + 3],
+                                bs, alpha_l, beta_l, qp_c,
+                                s_y[t][col - 3], s_y[t][col - 2], s_y[t][col - 1],
+                                s_y[t][col + 0], s_y[t][col + 1], s_y[t][col + 2]);
+                        }
+                    }
+                } else if (t < 24) {
+                    int r = t - 16;
+                    int by4 = r >> 1;
+                    if (need_v0) {
+                        int bs0 = gcl_bs_v_edge(0, by4, prev_mode, prev_mvx, prev_mvy, nz_prev,
+                                                cur_mode, cur_mvx, cur_mvy, nz_cur);
+                        gcl_filter_chroma_edge(
+                            (int)s_u[r][2], (int)s_u[r][3], (int)s_u[r][4], (int)s_u[r][5],
+                            bs0, alpha_c, beta_c, qpc, s_u[r][3], s_u[r][4]);
+                    }
+                    if (need_int) {
+                        int bs2 = gcl_bs_v_edge(2, by4, prev_mode, prev_mvx, prev_mvy, nz_prev,
+                                                cur_mode, cur_mvx, cur_mvy, nz_cur);
+                        gcl_filter_chroma_edge(
+                            (int)s_u[r][6], (int)s_u[r][7], (int)s_u[r][8], (int)s_u[r][9],
+                            bs2, alpha_c, beta_c, qpc, s_u[r][7], s_u[r][8]);
+                    }
+                } else {
+                    int r = t - 24;
+                    int by4 = r >> 1;
+                    if (need_v0) {
+                        int bs0 = gcl_bs_v_edge(0, by4, prev_mode, prev_mvx, prev_mvy, nz_prev,
+                                                cur_mode, cur_mvx, cur_mvy, nz_cur);
+                        gcl_filter_chroma_edge(
+                            (int)s_v[r][2], (int)s_v[r][3], (int)s_v[r][4], (int)s_v[r][5],
+                            bs0, alpha_c, beta_c, qpc, s_v[r][3], s_v[r][4]);
+                    }
+                    if (need_int) {
+                        int bs2 = gcl_bs_v_edge(2, by4, prev_mode, prev_mvx, prev_mvy, nz_prev,
+                                                cur_mode, cur_mvx, cur_mvy, nz_cur);
+                        gcl_filter_chroma_edge(
+                            (int)s_v[r][6], (int)s_v[r][7], (int)s_v[r][8], (int)s_v[r][9],
+                            bs2, alpha_c, beta_c, qpc, s_v[r][7], s_v[r][8]);
+                    }
+                }
+                __syncwarp();
+            }
+
+            /* Flush finalized left MB right-border (cols 0..3 of shared mem) */
+            if (mb_x > 0 && (prev_dirty || need_v0)) {
+                if (t < 16) {
+                    uint8_t *dst = y_row_ptr + (mb_x - 1) * 16 + 12;
+                    for (int c = 0; c < 4; c++) dst[c] = s_y[t][c];
+                } else if (t < 24) {
+                    int r = t - 16;
+                    uint8_t *dst = uv_row_ptr + (mb_x - 1) * 16 + 8;
+                    for (int c = 0; c < 4; c++) dst[c * 2 + 0] = s_u[r][c];
+                } else {
+                    int r = t - 24;
+                    uint8_t *dst = uv_row_ptr + (mb_x - 1) * 16 + 8;
+                    for (int c = 0; c < 4; c++) dst[c * 2 + 1] = s_v[r][c];
+                }
+            }
+
+            /* 2a. Horizontal top MB boundary (y=0 / cy=0) when mb_y > y0 */
+            if (need_h0) {
+                if (t < 16) {
+                    int bx4 = t >> 2;
+                    int sc = 4 + t;
+                    int gx = mb_x * 16 + t;
+                    int bs0 = gcl_bs_h_edge0(bx4, top_mode, top_mvx, top_mvy, nz_top_bot4,
+                                             cur_mode, cur_mvx, cur_mvy, nz_cur);
+                    if (bs0 > 0) {
+                        uint8_t op2 = top_y13[gx], op1 = top_y14[gx], op0 = top_y15[gx];
+                        gcl_filter_luma_edge(
+                            (int)top_y12[gx], (int)op2, (int)op1, (int)op0,
+                            (int)s_y[0][sc], (int)s_y[1][sc], (int)s_y[2][sc], (int)s_y[3][sc],
+                            bs0, alpha_l, beta_l, qp_c,
+                            op2, op1, op0, s_y[0][sc], s_y[1][sc], s_y[2][sc]);
+                        top_y13[gx] = op2;
+                        top_y14[gx] = op1;
+                        top_y15[gx] = op0;
+                    }
+                } else if (t < 24) {
+                    int c = t - 16;
+                    int bx4 = c >> 1;
+                    int sc = 4 + c;
+                    int gx = (mb_x * 8 + c) * 2 + 0;
+                    int bs0 = gcl_bs_h_edge0(bx4, top_mode, top_mvx, top_mvy, nz_top_bot4,
+                                             cur_mode, cur_mvx, cur_mvy, nz_cur);
+                    if (bs0 > 0) {
+                        uint8_t op0 = top_uv7[gx];
+                        gcl_filter_chroma_edge(
+                            (int)top_uv6[gx], (int)op0, (int)s_u[0][sc], (int)s_u[1][sc],
+                            bs0, alpha_c, beta_c, qpc, op0, s_u[0][sc]);
+                        top_uv7[gx] = op0;
+                    }
+                } else {
+                    int c = t - 24;
+                    int bx4 = c >> 1;
+                    int sc = 4 + c;
+                    int gx = (mb_x * 8 + c) * 2 + 1;
+                    int bs0 = gcl_bs_h_edge0(bx4, top_mode, top_mvx, top_mvy, nz_top_bot4,
+                                             cur_mode, cur_mvx, cur_mvy, nz_cur);
+                    if (bs0 > 0) {
+                        uint8_t op0 = top_uv7[gx];
+                        gcl_filter_chroma_edge(
+                            (int)top_uv6[gx], (int)op0, (int)s_v[0][sc], (int)s_v[1][sc],
+                            bs0, alpha_c, beta_c, qpc, op0, s_v[0][sc]);
+                        top_uv7[gx] = op0;
+                    }
+                }
+                __syncwarp();
+            }
+
+            /* 2b. Internal horizontal edges (top-to-bottom): Y y=4,8,12; U/V cy=4 */
+            if (need_int) {
+                if (t < 16) {
+                    int bx4 = t >> 2;
+                    int sc = 4 + t;
+                    for (int e = 1; e < 4; e++) {
+                        int bs = gcl_bs_h_edge(e, bx4, cur_mode, nz_cur);
+                        if (bs > 0) {
+                            int row = e * 4;
+                            gcl_filter_luma_edge(
+                                (int)s_y[row - 4][sc], (int)s_y[row - 3][sc],
+                                (int)s_y[row - 2][sc], (int)s_y[row - 1][sc],
+                                (int)s_y[row + 0][sc], (int)s_y[row + 1][sc],
+                                (int)s_y[row + 2][sc], (int)s_y[row + 3][sc],
+                                bs, alpha_l, beta_l, qp_c,
+                                s_y[row - 3][sc], s_y[row - 2][sc], s_y[row - 1][sc],
+                                s_y[row + 0][sc], s_y[row + 1][sc], s_y[row + 2][sc]);
+                        }
+                    }
+                } else if (t < 24) {
+                    int c = t - 16;
+                    int bx4 = c >> 1;
+                    int sc = 4 + c;
+                    int bs2 = gcl_bs_h_edge(2, bx4, cur_mode, nz_cur);
+                    gcl_filter_chroma_edge(
+                        (int)s_u[2][sc], (int)s_u[3][sc], (int)s_u[4][sc], (int)s_u[5][sc],
+                        bs2, alpha_c, beta_c, qpc, s_u[3][sc], s_u[4][sc]);
+                } else {
+                    int c = t - 24;
+                    int bx4 = c >> 1;
+                    int sc = 4 + c;
+                    int bs2 = gcl_bs_h_edge(2, bx4, cur_mode, nz_cur);
+                    gcl_filter_chroma_edge(
+                        (int)s_v[2][sc], (int)s_v[3][sc], (int)s_v[4][sc], (int)s_v[5][sc],
+                        bs2, alpha_c, beta_c, qpc, s_v[3][sc], s_v[4][sc]);
+                }
+                __syncwarp();
+            }
+
+            /* Store finalized left 12 cols (Y) / 4 cols (UV), and shift right 4 cols into 0..3 */
+            if (mb_x + 1 < mb_w) {
+                if (t < 16) {
+                    uint8_t *dst = y_row_ptr + mb_x * 16;
+                    for (int c = 0; c < 12; c++) dst[c] = s_y[t][4 + c];
+                    for (int c = 0; c < 4; c++) s_y[t][c] = s_y[t][16 + c];
+                } else if (t < 24) {
+                    int r = t - 16;
+                    uint8_t *dst = uv_row_ptr + mb_x * 16;
+                    for (int c = 0; c < 4; c++) dst[c * 2 + 0] = s_u[r][4 + c];
+                    for (int c = 0; c < 4; c++) s_u[r][c] = s_u[r][8 + c];
+                } else {
+                    int r = t - 24;
+                    uint8_t *dst = uv_row_ptr + mb_x * 16;
+                    for (int c = 0; c < 4; c++) dst[c * 2 + 1] = s_v[r][4 + c];
+                    for (int c = 0; c < 4; c++) s_v[r][c] = s_v[r][8 + c];
+                }
+            } else {
+                if (t < 16) {
+                    uint8_t *dst = y_row_ptr + mb_x * 16;
+                    for (int c = 0; c < 16; c++) dst[c] = s_y[t][4 + c];
+                } else if (t < 24) {
+                    int r = t - 16;
+                    uint8_t *dst = uv_row_ptr + mb_x * 16;
+                    for (int c = 0; c < 8; c++) dst[c * 2 + 0] = s_u[r][4 + c];
+                } else {
+                    int r = t - 24;
+                    uint8_t *dst = uv_row_ptr + mb_x * 16;
+                    for (int c = 0; c < 8; c++) dst[c * 2 + 1] = s_v[r][4 + c];
+                }
+            }
+
+            prev_dirty = 1;
+            prev_mode = cur_mode;
+            prev_mvx  = cur_mvx;
+            prev_mvy  = cur_mvy;
+            nz_prev   = nz_cur;
+            __syncwarp();
+        }
     }
 }
 

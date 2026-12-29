@@ -7,7 +7,7 @@ use crate::device_db::{AdapterProfile, enumerate_device_extensions_with_rt, pars
 use crate::dispatch::{
     lookup_device_proc, lookup_instance_proc, lookup_physical_device_proc, resolve_from_table,
 };
-use crate::rt_pipeline::{GLOBAL_RT, GclRayHit, Ray};
+use crate::rt_pipeline::{GLOBAL_RT, GclRayHit, GclVkRtStats, Ray};
 use crate::spirv::GclSpirvInspection;
 use crate::spirv_to_ptx::{GclPtxMeta, PtxTranslateError, translate_spirv_to_ptx};
 use crate::state::{
@@ -1275,4 +1275,41 @@ pub unsafe extern "C" fn gcl_vk_trace_ray_test_khr(
         }
         Err(rc) => rc,
     })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_update_descriptor_set_as_khr(
+    device: *const c_void,
+    dst_set: u64,
+    dst_binding: u32,
+    accel: u64,
+) -> VkResult {
+    if device.is_null() || dst_set == 0 || accel == 0 {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    GLOBAL_RT.with_lock(|rt| rt.bind_descriptor_as(device as usize, dst_set, dst_binding, accel))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_cmd_trace_rays_khr(
+    cmd: *mut c_void,
+    width: u32,
+    height: u32,
+    depth: u32,
+) -> VkResult {
+    if cmd.is_null() || width == 0 || height == 0 || depth == 0 {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    GLOBAL_CUDA.on_cmd_trace_rays(cmd, width, height, depth);
+    VK_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_get_rt_stats(out_stats: *mut GclVkRtStats) {
+    if out_stats.is_null() {
+        return;
+    }
+    unsafe {
+        *out_stats = GLOBAL_CUDA.rt_stats();
+    }
 }

@@ -11,6 +11,10 @@ use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use crate::rt_pipeline::{
+    BvhNode, GLOBAL_RT, GclVkRtStats, MAX_BVH_NODES, MAX_BVH_TRIANGLES, RT_BVH2_PTX,
+    RT_BVH2_PTX_ENTRY, Triangle, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+};
 use crate::spirv_to_ptx::{GclPtxMeta, translate_spirv_to_ptx};
 use crate::state::GLOBAL_VK;
 use crate::types::{VK_SUCCESS, VkBufferCopy};
@@ -238,6 +242,11 @@ enum CudaCmdRec {
         gy: u32,
         gz: u32,
     },
+    TraceRays {
+        width: u32,
+        height: u32,
+        depth: u32,
+    },
     PushConstants {
         offset: u32,
         size: u32,
@@ -277,6 +286,9 @@ pub struct CudaBackend {
     sync_count: u32,
     dispatch_count: u32,
     pc_dptr: CuDevicePtr,
+    rt_cu_mod: CuModule,
+    rt_cu_func: CuFunction,
+    rt_stats: GclVkRtStats,
     mems: [CudaMemEntry; CUDA_MAX_MEMS],
     bufs: [CudaBufEntry; CUDA_MAX_BUFS],
     cbs: [CudaCbEntry; CUDA_MAX_CBS],
@@ -296,6 +308,16 @@ impl CudaBackend {
             sync_count: 0,
             dispatch_count: 0,
             pc_dptr: 0,
+            rt_cu_mod: ptr::null_mut(),
+            rt_cu_func: ptr::null_mut(),
+            rt_stats: GclVkRtStats {
+                gpu_rt_dispatches: 0,
+                cpu_rt_fallbacks: 0,
+                rays_traced: 0,
+                last_width: 0,
+                last_height: 0,
+                last_backend: 0,
+            },
             mems: [CudaMemEntry::empty(); CUDA_MAX_MEMS],
             bufs: [CudaBufEntry::empty(); CUDA_MAX_BUFS],
             cbs: [CudaCbEntry::empty(); CUDA_MAX_CBS],
@@ -330,6 +352,10 @@ impl CudaBackend {
 
     pub fn dispatch_count(&self) -> u32 {
         self.dispatch_count
+    }
+
+    pub fn rt_stats(&self) -> GclVkRtStats {
+        self.rt_stats
     }
 
     fn find_mem(&self, device: usize, memory: u64) -> Option<usize> {
@@ -441,6 +467,10 @@ impl GlobalCudaState {
 
     pub fn stats(&self) -> GclVkCudaStats {
         self.with_lock(|b| b.stats())
+    }
+
+    pub fn rt_stats(&self) -> GclVkRtStats {
+        self.with_lock(|b| b.rt_stats())
     }
 
     pub fn on_destroy_device(&self, device: *const c_void) {
@@ -951,6 +981,22 @@ impl GlobalCudaState {
         });
     }
 
+    pub fn on_cmd_trace_rays(&self, cmd: *mut c_void, width: u32, height: u32, depth: u32) {
+        self.with_lock(|b| {
+            if let Some(idx) = b.find_cb(cmd as usize) {
+                let cb = &mut b.cbs[idx];
+                if cb.count < CUDA_MAX_CMDS {
+                    cb.cmds[cb.count] = CudaCmdRec::TraceRays {
+                        width,
+                        height,
+                        depth,
+                    };
+                    cb.count += 1;
+                }
+            }
+        });
+    }
+
     pub fn on_cmd_copy_buffer(
         &self,
         cmd: *mut c_void,
@@ -983,6 +1029,50 @@ impl GlobalCudaState {
         });
     }
 
+    fn ensure_rt_kernel(&self, vt: &GclCudaVtable) -> CuFunction {
+        let existing = self.with_lock(|b| b.rt_cu_func);
+        if !existing.is_null() {
+            return existing;
+        }
+        let (Some(f_load), Some(f_get_func)) = (vt.f_mod_load_data, vt.f_mod_get_func) else {
+            return ptr::null_mut();
+        };
+        let mut cu_mod: CuModule = ptr::null_mut();
+        let mut cu_func: CuFunction = ptr::null_mut();
+        if unsafe { f_load(&mut cu_mod, RT_BVH2_PTX.as_ptr() as *const c_void) } != 0
+            || cu_mod.is_null()
+        {
+            return ptr::null_mut();
+        }
+        if unsafe { f_get_func(&mut cu_func, cu_mod, RT_BVH2_PTX_ENTRY.as_ptr()) } != 0
+            || cu_func.is_null()
+        {
+            if let Some(f_unload) = vt.f_mod_unload {
+                unsafe {
+                    f_unload(cu_mod);
+                }
+            }
+            return ptr::null_mut();
+        }
+        let old_mod = self.with_lock(|b| {
+            if b.rt_cu_func.is_null() {
+                b.rt_cu_mod = cu_mod;
+                b.rt_cu_func = cu_func;
+                ptr::null_mut()
+            } else {
+                cu_mod
+            }
+        });
+        if !old_mod.is_null() {
+            if let Some(f_unload) = vt.f_mod_unload {
+                unsafe {
+                    f_unload(old_mod);
+                }
+            }
+        }
+        self.with_lock(|b| b.rt_cu_func)
+    }
+
     pub fn execute_cb_with<FDesc, FHost>(
         &self,
         cmd: *mut c_void,
@@ -994,30 +1084,47 @@ impl GlobalCudaState {
     {
         let mut cmds = [CudaCmdRec::None; CUDA_MAX_CMDS];
         let mut cb_pc_data = [0u8; CUDA_MAX_PUSH_CONSTANTS];
-        let (dev_key, count, vt_opt) = self.with_lock(|b| {
-            if !b.active {
-                return (0usize, 0usize, None);
-            }
+        let (dev_key, count, vt_opt, has_trace_rays) = self.with_lock(|b| {
             if let Some(idx) = b.find_cb(cmd as usize) {
                 let cb = &b.cbs[idx];
                 if cb.count > 0 {
                     let n = cb.count.min(CUDA_MAX_CMDS);
+                    let mut has_rt = false;
+                    let mut i = 0usize;
+                    while i < n {
+                        if matches!(cb.cmds[i], CudaCmdRec::TraceRays { .. }) {
+                            has_rt = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if !b.active && !has_rt {
+                        return (0usize, 0usize, None, false);
+                    }
                     cmds[..n].copy_from_slice(&cb.cmds[..n]);
                     cb_pc_data = cb.push_const_data;
-                    return (cb.device, n, Some(b.vt));
+                    let vt = if b.active { Some(b.vt) } else { None };
+                    return (cb.device, n, vt, has_rt);
                 }
             }
-            (0usize, 0usize, None)
+            (0usize, 0usize, None, false)
         });
 
-        let Some(vt) = vt_opt else { return };
-        if dev_key == 0 || count == 0 || !vt.ensure_ctx() {
+        if dev_key == 0 || count == 0 {
+            return;
+        }
+        let vt_live = match vt_opt {
+            Some(vt) if vt.ensure_ctx() => Some(vt),
+            _ => None,
+        };
+        if vt_live.is_none() && !has_trace_rays {
             return;
         }
         let dev_ptr = dev_key as *const c_void;
 
         let mut bound_pipe: u64 = 0;
         let mut bound_sets = [0u64; CUDA_MAX_SETS];
+        let mut bound_rt_sets = [0u64; CUDA_MAX_SETS];
         let mut push_const_buf = [0u8; CUDA_MAX_PUSH_CONSTANTS];
         let mut push_const_len: u32 = 0;
         let mut saw_gpu_copy = false;
@@ -1046,6 +1153,13 @@ impl GlobalCudaState {
                                 bound_sets[idx] = sets[s];
                             }
                         }
+                    } else if bind_point == VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR {
+                        for s in 0..(set_count as usize).min(CUDA_MAX_SETS) {
+                            let idx = (first_set as usize) + s;
+                            if idx < CUDA_MAX_SETS {
+                                bound_rt_sets[idx] = sets[s];
+                            }
+                        }
                     }
                 }
                 CudaCmdRec::PushConstants { offset, size } => {
@@ -1061,6 +1175,9 @@ impl GlobalCudaState {
                     }
                 }
                 CudaCmdRec::Dispatch { gx, gy, gz } => {
+                    let Some(vt) = vt_live else {
+                        continue;
+                    };
                     let Some(f_launch) = vt.f_launch_kernel else {
                         continue;
                     };
@@ -1244,6 +1361,264 @@ impl GlobalCudaState {
                         saw_gpu_copy = true;
                     }
                 }
+                CudaCmdRec::TraceRays {
+                    width,
+                    height,
+                    depth,
+                } => {
+                    if width == 0 || height == 0 || depth == 0 {
+                        continue;
+                    }
+                    let rt_set = if bound_rt_sets[0] != 0 {
+                        bound_rt_sets[0]
+                    } else {
+                        bound_sets[0]
+                    };
+                    let as_handle_opt = GLOBAL_RT.with_lock(|rt| {
+                        let bound = if rt_set != 0 {
+                            rt.lookup_descriptor_as(dev_key, rt_set)
+                        } else {
+                            None
+                        };
+                        bound.or_else(|| rt.latest_built_as())
+                    });
+                    let Some(as_handle) = as_handle_opt else {
+                        continue;
+                    };
+
+                    // Locate output RGBA8 storage buffer in bound descriptor set (binding 1, then 0, then 2..8).
+                    let mut out_desc: Option<(u64, u64, u64)> = None;
+                    if rt_set != 0 {
+                        for b_idx in [1u32, 0, 2, 3, 4, 5, 6, 7] {
+                            if let Some(d) = get_desc_buf(dev_ptr, rt_set, b_idx) {
+                                if d.0 != 0 {
+                                    out_desc = Some(d);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let Some((out_buf, out_buf_off, _out_buf_range)) = out_desc else {
+                        continue;
+                    };
+
+                    let (out_mem, out_mem_off, out_dptr, out_msize) = self.with_lock(|b| {
+                        if let Some(bi) = b.find_buf(dev_key, out_buf) {
+                            let be = b.bufs[bi];
+                            let (dp, ms) = b
+                                .find_mem(dev_key, be.memory)
+                                .map(|mi| (b.mems[mi].dptr, b.mems[mi].size))
+                                .unwrap_or((0, 0));
+                            (be.memory, be.mem_offset, dp, ms)
+                        } else {
+                            (0, 0, 0, 0)
+                        }
+                    });
+                    if out_mem == 0 {
+                        continue;
+                    }
+                    let total_off = out_mem_off.saturating_add(out_buf_off);
+                    let total_pixels = (width as u64).saturating_mul(height as u64);
+                    let req_bytes = total_pixels.saturating_mul(4);
+                    if req_bytes == 0 {
+                        continue;
+                    }
+
+                    let mut did_gpu = false;
+                    if let Some(vt) = vt_live {
+                        if let (
+                            Some(f_alloc),
+                            Some(f_free),
+                            Some(f_htod),
+                            Some(f_dtoh),
+                            Some(f_launch),
+                        ) = (
+                            vt.f_mem_alloc,
+                            vt.f_mem_free,
+                            vt.f_memcpy_htod,
+                            vt.f_memcpy_dtoh,
+                            vt.f_launch_kernel,
+                        ) {
+                            let rt_func = self.ensure_rt_kernel(&vt);
+                            if !rt_func.is_null() {
+                                let mut nodes_copy = [BvhNode::empty(); MAX_BVH_NODES];
+                                let mut tris_copy = [Triangle::zeroed(); MAX_BVH_TRIANGLES];
+                                let snap = GLOBAL_RT.with_lock(|rt| {
+                                    rt.snapshot_bvh_for_gpu(
+                                        as_handle,
+                                        &mut nodes_copy,
+                                        &mut tris_copy,
+                                    )
+                                });
+                                if let Some((ncnt, tcnt)) = snap {
+                                    let nodes_bytes =
+                                        ncnt.saturating_mul(core::mem::size_of::<BvhNode>());
+                                    let tris_bytes =
+                                        tcnt.saturating_mul(core::mem::size_of::<Triangle>());
+                                    let mut d_nodes: CuDevicePtr = 0;
+                                    let mut d_tris: CuDevicePtr = 0;
+                                    let mut d_out_tmp: CuDevicePtr = 0;
+                                    let use_direct_vram = out_dptr != 0
+                                        && total_off.saturating_add(req_bytes) <= out_msize;
+
+                                    let alloc_ok = unsafe { f_alloc(&mut d_nodes, nodes_bytes) }
+                                        == 0
+                                        && d_nodes != 0
+                                        && unsafe { f_alloc(&mut d_tris, tris_bytes) } == 0
+                                        && d_tris != 0
+                                        && (use_direct_vram
+                                            || (unsafe {
+                                                f_alloc(&mut d_out_tmp, req_bytes as usize)
+                                            } == 0
+                                                && d_out_tmp != 0));
+
+                                    if alloc_ok {
+                                        let mut target_out_dptr = if use_direct_vram {
+                                            out_dptr + total_off
+                                        } else {
+                                            d_out_tmp
+                                        };
+                                        let htod_ok = unsafe {
+                                            f_htod(
+                                                d_nodes,
+                                                nodes_copy.as_ptr() as *const c_void,
+                                                nodes_bytes,
+                                            )
+                                        } == 0
+                                            && unsafe {
+                                                f_htod(
+                                                    d_tris,
+                                                    tris_copy.as_ptr() as *const c_void,
+                                                    tris_bytes,
+                                                )
+                                            } == 0;
+                                        if htod_ok {
+                                            let mut p_w = width;
+                                            let mut p_h = height;
+                                            let mut p_ncnt = ncnt as u32;
+                                            let mut kparams: [*mut c_void; 6] = [
+                                                (&mut d_nodes as *mut u64) as *mut c_void,
+                                                (&mut d_tris as *mut u64) as *mut c_void,
+                                                (&mut target_out_dptr as *mut u64) as *mut c_void,
+                                                (&mut p_w as *mut u32) as *mut c_void,
+                                                (&mut p_h as *mut u32) as *mut c_void,
+                                                (&mut p_ncnt as *mut u32) as *mut c_void,
+                                            ];
+                                            let bx = 16u32;
+                                            let by = 16u32;
+                                            let gx = (width + bx - 1) / bx;
+                                            let gy = (height + by - 1) / by;
+                                            if unsafe {
+                                                f_launch(
+                                                    rt_func,
+                                                    gx,
+                                                    gy,
+                                                    1,
+                                                    bx,
+                                                    by,
+                                                    1,
+                                                    0,
+                                                    ptr::null_mut(),
+                                                    kparams.as_mut_ptr(),
+                                                    ptr::null_mut(),
+                                                )
+                                            } == 0
+                                            {
+                                                if !use_direct_vram {
+                                                    if let Some((hptr, hcap)) =
+                                                        get_host_ptr(dev_ptr, out_mem)
+                                                    {
+                                                        if !hptr.is_null()
+                                                            && total_off.saturating_add(req_bytes)
+                                                                <= (hcap as u64)
+                                                        {
+                                                            let _ = unsafe {
+                                                                f_dtoh(
+                                                                    hptr.add(total_off as usize)
+                                                                        as *mut c_void,
+                                                                    d_out_tmp,
+                                                                    req_bytes as usize,
+                                                                )
+                                                            };
+                                                        }
+                                                    }
+                                                }
+                                                self.with_lock(|b| {
+                                                    b.dispatch_count =
+                                                        b.dispatch_count.wrapping_add(1);
+                                                    b.rt_stats.gpu_rt_dispatches = b
+                                                        .rt_stats
+                                                        .gpu_rt_dispatches
+                                                        .wrapping_add(1);
+                                                    b.rt_stats.rays_traced = b
+                                                        .rt_stats
+                                                        .rays_traced
+                                                        .wrapping_add(total_pixels as u32);
+                                                    b.rt_stats.last_width = width;
+                                                    b.rt_stats.last_height = height;
+                                                    b.rt_stats.last_backend = 1;
+                                                });
+                                                saw_gpu_copy = true;
+                                                did_gpu = true;
+                                            }
+                                        }
+                                    }
+                                    if d_out_tmp != 0 {
+                                        unsafe {
+                                            f_free(d_out_tmp);
+                                        }
+                                    }
+                                    if d_tris != 0 {
+                                        unsafe {
+                                            f_free(d_tris);
+                                        }
+                                    }
+                                    if d_nodes != 0 {
+                                        unsafe {
+                                            f_free(d_nodes);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Automatic CPU SAH-BVH2 fallback when CUDA is unavailable or GPU launch failed
+                    if !did_gpu {
+                        if let Some((hptr, hcap)) = get_host_ptr(dev_ptr, out_mem) {
+                            if !hptr.is_null()
+                                && total_off.saturating_add(req_bytes) <= (hcap as u64)
+                            {
+                                let dst_byte_ptr = unsafe { hptr.add(total_off as usize) };
+                                if (dst_byte_ptr as usize) % core::mem::align_of::<u32>() == 0 {
+                                    let out_slice = unsafe {
+                                        core::slice::from_raw_parts_mut(
+                                            dst_byte_ptr as *mut u32,
+                                            total_pixels as usize,
+                                        )
+                                    };
+                                    let ok = GLOBAL_RT.with_lock(|rt| {
+                                        rt.trace_image_cpu(as_handle, width, height, out_slice)
+                                    });
+                                    if ok {
+                                        self.with_lock(|b| {
+                                            b.rt_stats.cpu_rt_fallbacks =
+                                                b.rt_stats.cpu_rt_fallbacks.wrapping_add(1);
+                                            b.rt_stats.rays_traced = b
+                                                .rt_stats
+                                                .rays_traced
+                                                .wrapping_add(total_pixels as u32);
+                                            b.rt_stats.last_width = width;
+                                            b.rt_stats.last_height = height;
+                                            b.rt_stats.last_backend = 2;
+                                        });
+                                        saw_gpu_copy = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 CudaCmdRec::Copy {
                     src_buf,
                     dst_buf,
@@ -1298,72 +1673,78 @@ impl GlobalCudaState {
                     let dst_off = dst_base.saturating_add(copy_dst_off);
 
                     if src_dptr != 0 && dst_dptr != 0 {
-                        if src_off.saturating_add(sz) <= src_msize
-                            && dst_off.saturating_add(sz) <= dst_msize
-                        {
-                            if let Some(f_dtod) = vt.f_memcpy_dtod {
-                                if unsafe {
-                                    f_dtod(dst_dptr + dst_off, src_dptr + src_off, sz as usize)
-                                } == 0
-                                {
-                                    self.with_lock(|b| {
-                                        b.dtod_count = b.dtod_count.wrapping_add(1);
-                                    });
-                                    saw_gpu_copy = true;
+                        if let Some(vt) = vt_live {
+                            if src_off.saturating_add(sz) <= src_msize
+                                && dst_off.saturating_add(sz) <= dst_msize
+                            {
+                                if let Some(f_dtod) = vt.f_memcpy_dtod {
+                                    if unsafe {
+                                        f_dtod(dst_dptr + dst_off, src_dptr + src_off, sz as usize)
+                                    } == 0
+                                    {
+                                        self.with_lock(|b| {
+                                            b.dtod_count = b.dtod_count.wrapping_add(1);
+                                        });
+                                        saw_gpu_copy = true;
+                                    }
                                 }
                             }
                         }
                     } else if src_dptr == 0 && dst_dptr != 0 {
-                        if dst_off.saturating_add(sz) <= dst_msize {
-                            if let Some((src_hptr, src_hcap)) = get_host_ptr(dev_ptr, src_mem) {
-                                if !src_hptr.is_null()
-                                    && src_off.saturating_add(sz) <= (src_hcap as u64)
-                                {
-                                    if let Some(f_htod) = vt.f_memcpy_htod {
-                                        if unsafe {
-                                            f_htod(
-                                                dst_dptr + dst_off,
-                                                src_hptr.add(src_off as usize) as *const c_void,
-                                                sz as usize,
-                                            )
-                                        } == 0
-                                        {
-                                            self.with_lock(|b| {
-                                                b.htod_count = b.htod_count.wrapping_add(1);
-                                            });
-                                            saw_gpu_copy = true;
+                        if let Some(vt) = vt_live {
+                            if dst_off.saturating_add(sz) <= dst_msize {
+                                if let Some((src_hptr, src_hcap)) = get_host_ptr(dev_ptr, src_mem) {
+                                    if !src_hptr.is_null()
+                                        && src_off.saturating_add(sz) <= (src_hcap as u64)
+                                    {
+                                        if let Some(f_htod) = vt.f_memcpy_htod {
+                                            if unsafe {
+                                                f_htod(
+                                                    dst_dptr + dst_off,
+                                                    src_hptr.add(src_off as usize) as *const c_void,
+                                                    sz as usize,
+                                                )
+                                            } == 0
+                                            {
+                                                self.with_lock(|b| {
+                                                    b.htod_count = b.htod_count.wrapping_add(1);
+                                                });
+                                                saw_gpu_copy = true;
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     } else if src_dptr != 0 && dst_dptr == 0 {
-                        if src_off.saturating_add(sz) <= src_msize {
-                            if let Some((dst_hptr, dst_hcap)) = get_host_ptr(dev_ptr, dst_mem) {
-                                if !dst_hptr.is_null()
-                                    && dst_off.saturating_add(sz) <= (dst_hcap as u64)
-                                {
-                                    // Clear host destination first so result comes strictly from GPU VRAM.
-                                    unsafe {
-                                        ptr::write_bytes(
-                                            dst_hptr.add(dst_off as usize),
-                                            0,
-                                            sz as usize,
-                                        );
-                                    }
-                                    if let Some(f_dtoh) = vt.f_memcpy_dtoh {
-                                        if unsafe {
-                                            f_dtoh(
-                                                dst_hptr.add(dst_off as usize) as *mut c_void,
-                                                src_dptr + src_off,
+                        if let Some(vt) = vt_live {
+                            if src_off.saturating_add(sz) <= src_msize {
+                                if let Some((dst_hptr, dst_hcap)) = get_host_ptr(dev_ptr, dst_mem) {
+                                    if !dst_hptr.is_null()
+                                        && dst_off.saturating_add(sz) <= (dst_hcap as u64)
+                                    {
+                                        // Clear host destination first so result comes strictly from GPU VRAM.
+                                        unsafe {
+                                            ptr::write_bytes(
+                                                dst_hptr.add(dst_off as usize),
+                                                0,
                                                 sz as usize,
-                                            )
-                                        } == 0
-                                        {
-                                            self.with_lock(|b| {
-                                                b.dtoh_count = b.dtoh_count.wrapping_add(1);
-                                            });
-                                            saw_gpu_copy = true;
+                                            );
+                                        }
+                                        if let Some(f_dtoh) = vt.f_memcpy_dtoh {
+                                            if unsafe {
+                                                f_dtoh(
+                                                    dst_hptr.add(dst_off as usize) as *mut c_void,
+                                                    src_dptr + src_off,
+                                                    sz as usize,
+                                                )
+                                            } == 0
+                                            {
+                                                self.with_lock(|b| {
+                                                    b.dtoh_count = b.dtoh_count.wrapping_add(1);
+                                                });
+                                                saw_gpu_copy = true;
+                                            }
                                         }
                                     }
                                 }
@@ -1395,10 +1776,6 @@ impl GlobalCudaState {
 
     pub fn execute_cmd_buffers(&self, cmd_count: u32, cmd_buffers: *const *mut c_void) {
         if cmd_buffers.is_null() || cmd_count == 0 {
-            return;
-        }
-        let is_active = self.with_lock(|b| b.active);
-        if !is_active {
             return;
         }
         let slice = unsafe { core::slice::from_raw_parts(cmd_buffers, cmd_count as usize) };

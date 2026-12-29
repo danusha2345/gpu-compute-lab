@@ -6,8 +6,11 @@ pub mod ffi;
 pub mod glsl_to_ptx;
 pub mod pixel_format;
 pub mod raster;
+pub mod resolve_procs;
+pub mod resolve_stubs;
 pub mod state;
 pub mod tex_meta;
+pub mod tex_store;
 pub mod types;
 pub mod wgl_attr;
 
@@ -1362,5 +1365,177 @@ mod tests {
             1
         );
         assert_eq!(fmts2[0], 1);
+    }
+
+    #[test]
+    fn test_40_resolve_procs_sorted_unique_and_complete() {
+        use crate::resolve_procs::{
+            RESOLVE_C_PROC_COUNT, RESOLVE_GL_PROC_COUNT, RESOLVE_GL_PROCS, ResolveTarget,
+            lookup_resolve_proc, rust_stub_ptr,
+        };
+        assert_eq!(RESOLVE_GL_PROCS.len(), RESOLVE_GL_PROC_COUNT);
+        assert_eq!(RESOLVE_GL_PROC_COUNT, 544);
+
+        // Verify strict ascending lexicographical order (no duplicates)
+        for i in 1..RESOLVE_GL_PROCS.len() {
+            assert!(
+                RESOLVE_GL_PROCS[i - 1].0 < RESOLVE_GL_PROCS[i].0,
+                "out of order at index {}: {:?} >= {:?}",
+                i,
+                core::str::from_utf8(RESOLVE_GL_PROCS[i - 1].0),
+                core::str::from_utf8(RESOLVE_GL_PROCS[i].0)
+            );
+        }
+
+        // Verify every entry resolves to itself with valid target
+        for &(name, expected) in RESOLVE_GL_PROCS {
+            let found = lookup_resolve_proc(name);
+            assert_eq!(found, Some(expected));
+            match expected {
+                ResolveTarget::Rust(rid) => {
+                    assert!(!rust_stub_ptr(rid).is_null(), "null stub ptr for rid={rid}");
+                }
+                ResolveTarget::C(cid) => {
+                    assert!((cid as usize) < RESOLVE_C_PROC_COUNT);
+                }
+            }
+        }
+        assert_eq!(lookup_resolve_proc(b"glDoesNotExistFooBar"), None);
+    }
+
+    #[test]
+    fn test_41_resolve_stubs_queries_sync_fbo_and_internalformat() {
+        use crate::resolve_stubs::{
+            res_check_named_fbo_status, res_client_wait_sync, res_fence_sync, res_gen_queries,
+            res_gen_samplers, res_get_active_var, res_get_fbo_attach_param_iv,
+            res_get_internalformat_i64v, res_get_internalformat_iv, res_get_query_iv,
+            res_get_query_obj_i64v, res_get_query_obj_iv, res_get_shader_precision_format,
+            res_get_synciv, res_get_uniform_indices, res_is_nonzero_u32, res_is_sync,
+            res_unmap_buffer,
+        };
+
+        let mut qids = [0u32; 3];
+        unsafe { res_gen_queries(3, qids.as_mut_ptr()) };
+        assert!(qids[0] > 0 && qids[1] == qids[0] + 1 && qids[2] == qids[1] + 1);
+
+        let mut sids = [0u32; 2];
+        unsafe { res_gen_samplers(2, sids.as_mut_ptr()) };
+        assert!(sids[0] > 0 && sids[1] == sids[0] + 1);
+
+        let sync = res_fence_sync(0x9117, 0);
+        assert_eq!(res_is_sync(sync), 1);
+        assert_eq!(res_is_sync(core::ptr::null_mut()), 0);
+        assert_eq!(res_client_wait_sync(sync, 0, 0), 0x911A);
+
+        let mut len = 0;
+        let mut val = 0;
+        unsafe { res_get_synciv(sync, 0x9114, 1, &mut len, &mut val) };
+        assert_eq!(len, 1);
+        assert_eq!(val, 0x9119);
+
+        let mut qavail = 0;
+        unsafe { res_get_query_obj_iv(qids[0], 0x8867, &mut qavail) };
+        assert_eq!(qavail, 1);
+        let mut qavail64 = 0i64;
+        unsafe { res_get_query_obj_i64v(qids[0], 0x8867, &mut qavail64) };
+        assert_eq!(qavail64, 1);
+        let mut qbits = 0;
+        unsafe { res_get_query_iv(0x88BF, 0x8864, &mut qbits) };
+        assert_eq!(qbits, 64);
+
+        let mut fbo_p = 0;
+        unsafe { res_get_fbo_attach_param_iv(1, GL_COLOR_ATTACHMENT0, 0x8CD0, &mut fbo_p) };
+        assert_eq!(fbo_p, 0x1702);
+        unsafe { res_get_fbo_attach_param_iv(1, GL_DEPTH_ATTACHMENT, 0x8216, &mut fbo_p) };
+        assert_eq!(fbo_p, 24);
+
+        let mut ifmt_v = [99i32; 2];
+        unsafe { res_get_internalformat_iv(GL_TEXTURE_2D, GL_RGBA8, 0x80A9, 2, ifmt_v.as_mut_ptr()) };
+        assert_eq!(ifmt_v, [4, 0]);
+        let mut ifmt_v64 = [99i64; 2];
+        unsafe { res_get_internalformat_i64v(GL_TEXTURE_2D, GL_RGBA8, 0x826F, 2, ifmt_v64.as_mut_ptr()) };
+        assert_eq!(ifmt_v64, [1, 0]);
+
+        let mut range = [0i32; 2];
+        let mut prec = 0i32;
+        unsafe { res_get_shader_precision_format(GL_FRAGMENT_SHADER, 0x8DF2, range.as_mut_ptr(), &mut prec) };
+        assert_eq!(range, [127, 127]);
+        assert_eq!(prec, 23);
+
+        let mut uidx = [99u32; 3];
+        unsafe { res_get_uniform_indices(1, 3, core::ptr::null(), uidx.as_mut_ptr()) };
+        assert_eq!(uidx, [0, 1, 2]);
+
+        let mut vlen = 7;
+        let mut vsize = 0;
+        let mut vtype = 0;
+        let mut vname = [b'x'; 4];
+        unsafe {
+            res_get_active_var(1, 0, 4, &mut vlen, &mut vsize, &mut vtype, vname.as_mut_ptr());
+        }
+        assert_eq!(vlen, 0);
+        assert_eq!(vsize, 1);
+        assert_eq!(vtype, 0x1406);
+        assert_eq!(vname[0], 0);
+
+        assert_eq!(res_check_named_fbo_status(1, GL_FRAMEBUFFER), GL_FRAMEBUFFER_COMPLETE);
+        assert_eq!(res_unmap_buffer(1), GL_TRUE);
+        assert_eq!(res_is_nonzero_u32(42), GL_TRUE);
+        assert_eq!(res_is_nonzero_u32(0), GL_FALSE);
+    }
+
+    #[test]
+    fn test_42_tex_store_per_context_bindings_and_metadata() {
+        use crate::tex_meta::{eval_rbo_param, eval_tex_level_param, eval_tex_obj_param};
+        use crate::tex_store::TexRboStore;
+
+        let mut store = Box::new(TexRboStore::new());
+        let ctx1 = 0x1111u64;
+        let ctx2 = 0x2222u64;
+
+        // Per-context active texture unit and binding isolation
+        store.active_texture(ctx1, 0x84C0 + 3);
+        store.bind_texture(ctx1, GL_TEXTURE_2D, 101);
+        store.bind_texture(ctx2, GL_TEXTURE_2D, 202);
+
+        assert_eq!(store.get_integerv_override(ctx1, 0x84E0), Some(0x84C3));
+        assert_eq!(store.get_integerv_override(ctx1, 0x8069), Some(101));
+        assert_eq!(store.get_integerv_override(ctx2, 0x84E0), Some(0x84C0));
+        assert_eq!(store.get_integerv_override(ctx2, 0x8069), Some(202));
+
+        // Record texture metadata and verify level/object param evaluation
+        store.record_tex_id_meta(101, GL_TEXTURE_2D, 0, GL_RGBA16F, 1920, 1080, 1, 4, 1, 1, 1);
+        let m101 = store.tex_meta_find(101).unwrap();
+        assert_eq!(eval_tex_level_param(Some(m101), 0, 0x1000), 1920);
+        assert_eq!(eval_tex_level_param(Some(m101), 1, 0x1000), 960);
+        assert_eq!(eval_tex_obj_param(Some(m101), 0x912F), 1); // IMMUTABLE_FORMAT
+        assert_eq!(eval_tex_obj_param(Some(m101), 0x82DF), 4); // IMMUTABLE_LEVELS
+
+        // Proxy texture metadata
+        store.record_proxy_tex_meta(1, 0x8064, 0, GL_RGBA8, 512, 256, 1, 1, 1, 0, 1);
+        assert_eq!(eval_tex_level_param(Some(&store.proxy_tex_meta[1]), 0, 0x1000), 512);
+        assert_eq!(eval_tex_level_param(Some(&store.proxy_tex_meta[1]), 0, 0x1001), 256);
+
+        // Delete texture unbinds across all contexts
+        store.delete_textures(&[101]);
+        assert!(store.tex_meta_find(101).is_none());
+        assert_eq!(store.get_integerv_override(ctx1, 0x8069), Some(0));
+        assert_eq!(store.get_integerv_override(ctx2, 0x8069), Some(202));
+
+        // Renderbuffer binding, storage, query, and delete unbinding
+        store.bind_renderbuffer(ctx1, GL_RENDERBUFFER, 77);
+        store.record_rbo_storage(77, 4, GL_DEPTH_COMPONENT32F, 1280, 720);
+        assert_eq!(store.get_integerv_override(ctx1, 0x8CA7), Some(77));
+        let r77 = store.rbo_meta_find(77).unwrap();
+        assert_eq!(eval_rbo_param(Some(r77), 0x8D42), 1280);
+        assert_eq!(eval_rbo_param(Some(r77), 0x8CAB), 4);
+
+        store.delete_renderbuffers(&[77]);
+        assert!(store.rbo_meta_find(77).is_none());
+        assert_eq!(store.get_integerv_override(ctx1, 0x8CA7), Some(0));
+
+        // Context deletion clears bindings
+        store.ctx_bindings_delete(ctx2);
+        assert_eq!(store.get_integerv_override(ctx2, 0x8069), Some(0));
     }
 }

@@ -101,6 +101,8 @@ mod ioctl_policy;
 mod wddm_policy;
 #[cfg(any(test, gcl_hardware))]
 mod wddm_vidpn;
+#[cfg(any(test, gcl_hardware))]
+mod ce_mmu_rs;
 
 const VGA: u32 = 0x0300;
 const COMPUTE_3D: u32 = 0x0302;

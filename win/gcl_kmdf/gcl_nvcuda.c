@@ -1251,12 +1251,29 @@ extern size_t gcl_cuda_rs_pb_emit_um_batch(uint32_t *out, size_t out_cap, int32_
 extern int32_t gcl_cuda_rs_fuse_d2d_1d(uint64_t src_va, uint64_t dst_va, uint64_t len, gcl_rs_fuse_plan *out_plan);
 extern int32_t gcl_cuda_rs_fuse_d2d_2d(uint64_t src_va, uint64_t dst_va, uint32_t sp, uint32_t dp, uint32_t w, uint32_t h, gcl_rs_fuse_plan *out_plan);
 extern int32_t gcl_cuda_rs_fuse_zero_memset(uint64_t zero_src_va, uint64_t dst_va, uint64_t len_bytes, uint64_t max_zero_bytes, gcl_rs_fuse_plan *out_plan);
-typedef struct {
-    uint64_t reserved_cur;
-    uint64_t reserved_high;
-    uint64_t used_cur;
-    uint64_t used_high;
-} gcl_rs_mempool_stats;
+typedef struct { int32_t owner_dev; uint32_t _pad; uint64_t owned_dptr, owned_array, owned_mip_array; } gcl_rs_gfx_backing_rec;
+typedef struct { uint32_t bind_target, binding_pname, query_target, has_depth; } gcl_rs_gl_target_info;
+typedef struct { size_t Width, Height, Depth; int Format; unsigned int NumChannels, Flags; } gcl_gl_arr3d_desc;
+typedef char gcl_rs_gfx_backing_rec_chk[(sizeof(gcl_rs_gfx_backing_rec) == 32) ? 1 : -1];
+typedef char gcl_gl_arr3d_desc_chk[(sizeof(gcl_gl_arr3d_desc) == 40) ? 1 : -1];
+extern int32_t gcl_cuda_rs_mempool_owner(uint64_t pool_handle, int32_t ndevs);
+extern int32_t gcl_cuda_rs_mempool_get(int32_t dev, int32_t ndevs, int32_t current, uint64_t *out_handle);
+extern int32_t gcl_cuda_rs_mempool_set_current(int32_t dev, int32_t ndevs, uint64_t pool_handle);
+extern int32_t gcl_cuda_rs_mempool_create(const void *props, int32_t ndevs, uint64_t *out_handle);
+extern int32_t gcl_cuda_rs_mempool_destroy(uint64_t pool_handle);
+extern int32_t gcl_cuda_rs_mempool_trim_to(uint64_t pool_handle, int32_t ndevs, uint64_t min_bytes);
+extern int32_t gcl_cuda_rs_mempool_set_attribute(uint64_t pool_handle, int32_t ndevs, int32_t attr, const void *value);
+extern int32_t gcl_cuda_rs_mempool_get_attribute(uint64_t pool_handle, int32_t ndevs, int32_t attr, void *value);
+extern void gcl_cuda_rs_mempool_account_alloc(uint64_t pool_handle, int32_t ndevs, uint64_t bytes);
+extern void gcl_cuda_rs_mempool_account_free(uint64_t pool_handle, int32_t ndevs, uint64_t bytes);
+extern int32_t gcl_cuda_rs_mempool_set_access(uint64_t pool_handle, int32_t ndevs, const void *map, size_t count);
+extern int32_t gcl_cuda_rs_mempool_get_access(uint64_t pool_handle, int32_t ndevs, const void *location, int32_t *out_flags);
+extern int32_t gcl_cuda_rs_gfx_backing_record(uint64_t res_handle, int32_t dev, uint64_t dptr, uint64_t arr, uint64_t mip);
+extern int32_t gcl_cuda_rs_gfx_backing_take(uint64_t res_handle, gcl_rs_gfx_backing_rec *out_rec);
+extern int32_t gcl_cuda_rs_gfx_backing_get_mip(uint64_t res_handle, uint64_t *out_mip);
+extern int32_t gcl_cuda_rs_gl_target_info(uint32_t target, gcl_rs_gl_target_info *out_info);
+extern uint32_t gcl_cuda_rs_gl_plan_image_descs(uint32_t target, uint32_t reg_flags, int32_t has_probed, size_t pw, size_t ph, size_t pd, int32_t pfmt, uint32_t pchans, gcl_gl_arr3d_desc *out_descs, size_t out_cap);
+extern int32_t gcl_cuda_rs_gfx_enum_devices(int32_t ndevs, int32_t list, uint32_t max_devs, int32_t *out_devs, uint32_t *out_count);
 typedef struct {
     size_t lead;
     uint64_t aligned_off;
@@ -1283,9 +1300,6 @@ typedef struct {
     size_t total_bytes;
 } gcl_rs_memcpy3d_plan;
 extern int32_t gcl_cuda_rs_check_wait_cond32(uint32_t cur, uint32_t val, uint32_t flags);
-extern void gcl_cuda_rs_mempool_on_alloc(gcl_rs_mempool_stats *stats, uint64_t bytes);
-extern void gcl_cuda_rs_mempool_on_free(gcl_rs_mempool_stats *stats, uint64_t bytes);
-extern int32_t gcl_cuda_rs_mempool_reset_high(gcl_rs_mempool_stats *stats, int32_t attr);
 extern int32_t gcl_cuda_rs_compute_align16_window(uint64_t off, size_t byte_count, uint64_t buf_len, gcl_rs_align16_window *out);
 extern int32_t gcl_cuda_rs_plan_memcpy2d(size_t width_in_bytes, size_t height, size_t src_pitch, size_t dst_pitch, gcl_rs_memcpy2d_plan *out);
 extern int32_t gcl_cuda_rs_plan_memcpy3d(size_t width_in_bytes, size_t height, size_t depth, size_t src_pitch, size_t src_height, size_t dst_pitch, size_t dst_height, gcl_rs_memcpy3d_plan *out);
@@ -4251,7 +4265,6 @@ DLLEXPORT CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
     }
     return CUDA_ERROR_OUT_OF_MEMORY;
 }
-static void gcl_pool_account_free(void *pool, uint64_t bytes);
 DLLEXPORT CUresult cuMemFree_v2(CUdeviceptr dptr) {
     if (!dptr) return CUDA_SUCCESS;
     EnterCriticalSection(&g_cs);
@@ -4298,7 +4311,7 @@ DLLEXPORT CUresult cuMemFree_v2(CUdeviceptr dptr) {
         }
         if (free_dev_cs) LeaveCriticalSection(&free_dc->dev_cs);
         if (b_pool) {
-            gcl_pool_account_free(b_pool, (uint64_t)b_len);
+            gcl_cuda_rs_mempool_account_free((uint64_t)(uintptr_t)b_pool, g_ndevs, (uint64_t)b_len);
         }
         return CUDA_SUCCESS;
     }
@@ -10042,166 +10055,46 @@ DLLEXPORT CUresult cuPointerGetAttribute(void *data, int attrib, CUdeviceptr ptr
     return CUDA_SUCCESS;
 }
 
-/* ===== basalt-inspired Memory Pools & Async Alloc ===== */
+/* ===== basalt-inspired Memory Pools & Async Alloc (backed by Rust mempool_mgr) ===== */
 typedef void *CUmemoryPool;
 typedef void *CUgraph;
 typedef void *CUgraphExec;
 typedef void *CUgraphNode;
 
-typedef struct gcl_mem_pool {
-    int dev;
-    int reuse_off[3];
-    uint64_t release_threshold;
-    uint64_t reserved_cur;
-    uint64_t reserved_high;
-    uint64_t used_cur;
-    uint64_t used_high;
-    struct gcl_mem_pool *next;
-} gcl_mem_pool;
-
-static gcl_mem_pool g_default_pools[GCL_MAX_DEVS];
-static gcl_mem_pool *g_cur_pools[GCL_MAX_DEVS];
-static gcl_mem_pool *g_custom_pools;
-static SRWLOCK pool_lock = SRWLOCK_INIT;
-
-/* Caller holds pool_lock. Never dereference a caller-provided handle directly. */
-static gcl_mem_pool *pool_lookup(CUmemoryPool pool) {
-    for (int i = 0; i < g_ndevs; ++i)
-        if (pool == &g_default_pools[i]) return &g_default_pools[i];
-    for (gcl_mem_pool *p = g_custom_pools; p; p = p->next)
-        if (pool == p) return p;
-    return NULL;
-}
-static int pool_owner(CUmemoryPool pool) {
-    AcquireSRWLockShared(&pool_lock);
-    gcl_mem_pool *p = pool_lookup(pool);
-    int dev = p ? p->dev : -1;
-    ReleaseSRWLockShared(&pool_lock);
-    return dev;
-}
 static CUresult pool_get(CUmemoryPool *out, int dev, int current) {
-    if (!out || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
-    AcquireSRWLockExclusive(&pool_lock);
-    g_default_pools[dev].dev = dev;
-    *out = current && g_cur_pools[dev] ? g_cur_pools[dev] : &g_default_pools[dev];
-    ReleaseSRWLockExclusive(&pool_lock);
-    return CUDA_SUCCESS;
-}
-DLLEXPORT CUresult cuDeviceGetDefaultMemPool(CUmemoryPool *out, CUdevice dev) {
-    return pool_get(out, dev, 0);
-}
-DLLEXPORT CUresult cuDeviceGetMemPool(CUmemoryPool *out, CUdevice dev) {
-    return pool_get(out, dev, 1);
-}
-DLLEXPORT CUresult cuDeviceSetMemPool(CUdevice dev, CUmemoryPool pool) {
-    AcquireSRWLockExclusive(&pool_lock);
-    gcl_mem_pool *p = pool_lookup(pool);
-    int ok = p && p->dev == dev;
-    if (ok) g_cur_pools[dev] = p;
-    ReleaseSRWLockExclusive(&pool_lock);
-    return ok ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
-}
-DLLEXPORT CUresult cuMemPoolCreate(CUmemoryPool *out, const void *props) {
-    /* CUmemPoolProps prefix: allocation type, handles, CUmemLocation. */
-    int v[4];
-    if (!out || !props) return CUDA_ERROR_INVALID_VALUE;
-    memcpy(v, props, sizeof(v));
-    if (v[0] != 1 || v[2] != 1 || v[3] < 0 || v[3] >= g_ndevs)
-        return CUDA_ERROR_INVALID_VALUE;
-    if (v[1]) return CUDA_ERROR_NOT_SUPPORTED;
-    gcl_mem_pool *p = (gcl_mem_pool *)calloc(1, sizeof(*p));
-    if (!p) return CUDA_ERROR_OUT_OF_MEMORY;
-    p->dev = v[3];
-    AcquireSRWLockExclusive(&pool_lock);
-    p->next = g_custom_pools;
-    g_custom_pools = p;
-    *out = p;
-    ReleaseSRWLockExclusive(&pool_lock);
-    return CUDA_SUCCESS;
-}
-DLLEXPORT CUresult cuMemPoolDestroy(CUmemoryPool pool) {
-    AcquireSRWLockExclusive(&pool_lock);
-    gcl_mem_pool **it = &g_custom_pools;
-    while (*it && *it != pool) it = &(*it)->next;
-    gcl_mem_pool *p = *it;
-    if (p) {
-        *it = p->next;
-        if (g_cur_pools[p->dev] == p) g_cur_pools[p->dev] = NULL;
-    }
-    ReleaseSRWLockExclusive(&pool_lock);
-    if (!p) return CUDA_ERROR_INVALID_VALUE;
-    free(p);
-    return CUDA_SUCCESS;
-}
-DLLEXPORT CUresult cuMemPoolTrimTo(CUmemoryPool pool, size_t minBytesToKeep) {
-    (void)minBytesToKeep;
-    return pool_owner(pool) < 0 ? CUDA_ERROR_INVALID_VALUE : CUDA_SUCCESS;
-}
-DLLEXPORT CUresult cuMemPoolSetAttribute(CUmemoryPool pool, int attr, void *value) {
-    if (!value) return CUDA_ERROR_INVALID_VALUE;
-    AcquireSRWLockExclusive(&pool_lock);
-    gcl_mem_pool *p = pool_lookup(pool);
-    CUresult rc = CUDA_ERROR_INVALID_VALUE;
-    if (p) {
-        if (attr >= 1 && attr <= 3) {
-            int v;
-            memcpy(&v, value, sizeof(v));
-            if (v == 0 || v == 1) { p->reuse_off[attr-1] = !v; rc = CUDA_SUCCESS; }
-        } else if (attr == 4) {
-            memcpy(&p->release_threshold, value, sizeof(uint64_t));
-            rc = CUDA_SUCCESS;
-        } else if (attr == 6 || attr == 8) {
-            uint64_t v;
-            memcpy(&v, value, sizeof(v));
-            if (!v) {
-                if (gcl_cuda_rs_mempool_reset_high((gcl_rs_mempool_stats *)&p->reserved_cur, attr))
-                    rc = CUDA_SUCCESS;
-            }
-        }
-    }
-    ReleaseSRWLockExclusive(&pool_lock);
+    if (!out) return CUDA_ERROR_INVALID_VALUE;
+    uint64_t h = 0;
+    CUresult rc = (CUresult)gcl_cuda_rs_mempool_get(dev, g_ndevs, current, &h);
+    if (rc == CUDA_SUCCESS) *out = (CUmemoryPool)(uintptr_t)h;
     return rc;
 }
+DLLEXPORT CUresult cuDeviceGetDefaultMemPool(CUmemoryPool *out, CUdevice dev) { return pool_get(out, dev, 0); }
+DLLEXPORT CUresult cuDeviceGetMemPool(CUmemoryPool *out, CUdevice dev) { return pool_get(out, dev, 1); }
+DLLEXPORT CUresult cuDeviceSetMemPool(CUdevice dev, CUmemoryPool pool) {
+    return (CUresult)gcl_cuda_rs_mempool_set_current(dev, g_ndevs, (uint64_t)(uintptr_t)pool);
+}
+DLLEXPORT CUresult cuMemPoolCreate(CUmemoryPool *out, const void *props) {
+    if (!out || !props) return CUDA_ERROR_INVALID_VALUE;
+    uint64_t h = 0;
+    CUresult rc = (CUresult)gcl_cuda_rs_mempool_create(props, g_ndevs, &h);
+    if (rc == CUDA_SUCCESS) *out = (CUmemoryPool)(uintptr_t)h;
+    return rc;
+}
+DLLEXPORT CUresult cuMemPoolDestroy(CUmemoryPool pool) {
+    return (CUresult)gcl_cuda_rs_mempool_destroy((uint64_t)(uintptr_t)pool);
+}
+DLLEXPORT CUresult cuMemPoolTrimTo(CUmemoryPool pool, size_t minBytesToKeep) {
+    return (CUresult)gcl_cuda_rs_mempool_trim_to((uint64_t)(uintptr_t)pool, g_ndevs, (uint64_t)minBytesToKeep);
+}
+DLLEXPORT CUresult cuMemPoolSetAttribute(CUmemoryPool pool, int attr, void *value) {
+    return (CUresult)gcl_cuda_rs_mempool_set_attribute((uint64_t)(uintptr_t)pool, g_ndevs, attr, value);
+}
 DLLEXPORT CUresult cuMemPoolGetAttribute(CUmemoryPool pool, int attr, void *value) {
-    if (!value || attr < 1 || attr > 8) return CUDA_ERROR_INVALID_VALUE;
-    AcquireSRWLockShared(&pool_lock);
-    gcl_mem_pool *p = pool_lookup(pool);
-    int ok = p != NULL;
-    if (p && attr <= 3) {
-        int v = !p->reuse_off[attr-1];
-        memcpy(value, &v, sizeof(v));
-    } else if (p) {
-        uint64_t v = 0;
-        if (attr == 4) v = p->release_threshold;
-        else if (attr == 5) v = p->reserved_cur;
-        else if (attr == 6) v = p->reserved_high;
-        else if (attr == 7) v = p->used_cur;
-        else if (attr == 8) v = p->used_high;
-        memcpy(value, &v, sizeof(v));
-    }
-    ReleaseSRWLockShared(&pool_lock);
-    return ok ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
-}
-static void gcl_pool_account_alloc(gcl_mem_pool *p, uint64_t bytes) {
-    if (!p || !bytes) return;
-    AcquireSRWLockExclusive(&pool_lock);
-    if (pool_lookup(p)) {
-        gcl_cuda_rs_mempool_on_alloc((gcl_rs_mempool_stats *)&p->reserved_cur, bytes);
-    }
-    ReleaseSRWLockExclusive(&pool_lock);
-}
-static void gcl_pool_account_free(void *pool, uint64_t bytes) {
-    if (!pool || !bytes) return;
-    AcquireSRWLockExclusive(&pool_lock);
-    gcl_mem_pool *p = pool_lookup((CUmemoryPool)pool);
-    if (p) {
-        gcl_cuda_rs_mempool_on_free((gcl_rs_mempool_stats *)&p->reserved_cur, bytes);
-    }
-    ReleaseSRWLockExclusive(&pool_lock);
+    return (CUresult)gcl_cuda_rs_mempool_get_attribute((uint64_t)(uintptr_t)pool, g_ndevs, attr, value);
 }
 DLLEXPORT CUresult cuMemAllocFromPoolAsync(CUdeviceptr *dptr, size_t bytesize, CUmemoryPool pool, CUstream hStream) {
     (void)hStream;
-    int owner = pool_owner(pool);
+    int owner = gcl_cuda_rs_mempool_owner((uint64_t)(uintptr_t)pool, g_ndevs);
     if (owner < 0) return CUDA_ERROR_INVALID_VALUE;
     int saved = g_cur_dev;
     g_cur_dev = owner;
@@ -10217,7 +10110,7 @@ DLLEXPORT CUresult cuMemAllocFromPoolAsync(CUdeviceptr *dptr, size_t bytesize, C
             acct = b->len;
         }
         LeaveCriticalSection(&g_cs);
-        if (acct) gcl_pool_account_alloc((gcl_mem_pool *)pool, (uint64_t)acct);
+        if (acct) gcl_cuda_rs_mempool_account_alloc((uint64_t)(uintptr_t)pool, g_ndevs, (uint64_t)acct);
     }
     return rc;
 }
@@ -12489,30 +12382,10 @@ DLLEXPORT CUresult cuStreamCopyAttributes(CUstream dst, CUstream src) {
     return (CUresult)gcl_cuda_rs_stream_copy_attrs((uint64_t)(uintptr_t)dst, (uint64_t)(uintptr_t)src);
 }
 DLLEXPORT CUresult cuMemPoolSetAccess(CUmemoryPool pool, const void *map, size_t count) {
-    int owner = pool_owner(pool);
-    if (owner < 0 || !map || !count || count > (size_t)g_ndevs) return CUDA_ERROR_INVALID_VALUE;
-    uint64_t seen = 0;
-    for (size_t i = 0; i < count; ++i) {
-        int d[3];
-        memcpy(d, (const char *)map + i*sizeof(d), sizeof(d));
-        if (d[0] != 1 || d[1] < 0 || d[1] >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
-        uint64_t bit = 1ULL << d[1];
-        if (d[2] == 1) return CUDA_ERROR_NOT_SUPPORTED; /* read-only pools */
-        if ((seen & bit) || (d[2] != 0 && d[2] != 3)) return CUDA_ERROR_INVALID_VALUE;
-        seen |= bit;
-        /* Copies via host UVA do not grant remote kernel access. */
-        if (owner == d[1] && !d[2]) return CUDA_ERROR_INVALID_DEVICE;
-        if (owner != d[1] && d[2]) return 217; /* CUDA_ERROR_PEER_ACCESS_UNSUPPORTED */
-    }
-    return CUDA_SUCCESS;
+    return (CUresult)gcl_cuda_rs_mempool_set_access((uint64_t)(uintptr_t)pool, g_ndevs, map, count);
 }
 DLLEXPORT CUresult cuMemPoolGetAccess(int *flags, CUmemoryPool pool, void *location) {
-    int owner = pool_owner(pool), loc[2];
-    if (!flags || !location || owner < 0) return CUDA_ERROR_INVALID_VALUE;
-    memcpy(loc, location, sizeof(loc));
-    if (loc[0] != 1 || loc[1] < 0 || loc[1] >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
-    *flags = loc[1] == owner ? 3 : 0;
-    return CUDA_SUCCESS;
+    return (CUresult)gcl_cuda_rs_mempool_get_access((uint64_t)(uintptr_t)pool, g_ndevs, location, flags);
 }
 typedef struct {
     uint32_t st_name;
@@ -12524,86 +12397,19 @@ typedef struct {
 } Elf64_Sym;
 
 /* CUDA Graphics Interop (D3D11 + OpenGL) backed by Rust SpinLock<GraphicsResourceTable>
- * and real VRAM-backed CUdeviceptr / CUarray allocations. */
+ * + Rust SpinLock<GfxBackingTable> and real VRAM-backed CUdeviceptr / CUarray allocations. */
 DLLEXPORT CUresult cuArray3DCreate_v2(void **pHandle, const void *pAllocateArray);
 DLLEXPORT CUresult cuArrayDestroy(void *hArray);
 typedef struct { unsigned int num_levels; void *levels[16]; } gcl_mip_array_t;
 
-typedef struct {
-    uint64_t    res_handle;
-    int         owner_dev;
-    CUdeviceptr owned_dptr;
-    void       *owned_array;
-    void       *owned_mip_array;
-    int         used;
-} gcl_gfx_backing_entry;
-static gcl_gfx_backing_entry g_gfx_backing[512];
-
-static int gcl_is_valid_gl_image_target(unsigned target) {
-    switch (target) {
-    case 0x0DE1U: /* GL_TEXTURE_2D */
-    case 0x806FU: /* GL_TEXTURE_3D */
-    case 0x84F5U: /* GL_TEXTURE_RECTANGLE */
-    case 0x8513U: /* GL_TEXTURE_CUBE_MAP */
-    case 0x8515U: /* GL_TEXTURE_CUBE_MAP_POSITIVE_X */
-    case 0x8516U: /* GL_TEXTURE_CUBE_MAP_NEGATIVE_X */
-    case 0x8517U: /* GL_TEXTURE_CUBE_MAP_POSITIVE_Y */
-    case 0x8518U: /* GL_TEXTURE_CUBE_MAP_NEGATIVE_Y */
-    case 0x8519U: /* GL_TEXTURE_CUBE_MAP_POSITIVE_Z */
-    case 0x851AU: /* GL_TEXTURE_CUBE_MAP_NEGATIVE_Z */
-    case 0x8C1AU: /* GL_TEXTURE_2D_ARRAY */
-    case 0x8D41U: /* GL_RENDERBUFFER */
-    case 0x9009U: /* GL_TEXTURE_CUBE_MAP_ARRAY */
-    case 0x9100U: /* GL_TEXTURE_2D_MULTISAMPLE */
-    case 0x9102U: /* GL_TEXTURE_2D_MULTISAMPLE_ARRAY */
-        return 1;
-    default:
-        return 0;
-    }
-}
-
-static void gcl_gfx_record_backing(uint64_t h, int dev, CUdeviceptr dptr, void *arr, void *mip) {
-    ensure_cs();
-    EnterCriticalSection(&g_cs);
-    for (int i = 0; i < 512; i++) {
-        if (!g_gfx_backing[i].used) {
-            g_gfx_backing[i].res_handle = h;
-            g_gfx_backing[i].owner_dev = dev;
-            g_gfx_backing[i].owned_dptr = dptr;
-            g_gfx_backing[i].owned_array = arr;
-            g_gfx_backing[i].owned_mip_array = mip;
-            g_gfx_backing[i].used = 1;
-            break;
-        }
-    }
-    LeaveCriticalSection(&g_cs);
-}
-
 static void gcl_gfx_release_backing(uint64_t h) {
-    ensure_cs();
-    CUdeviceptr dptr = 0ULL;
-    void *arr = NULL;
-    void *mip = NULL;
-    int dev = -1, found = 0;
-    EnterCriticalSection(&g_cs);
-    for (int i = 0; i < 512; i++) {
-        if (g_gfx_backing[i].used && g_gfx_backing[i].res_handle == h) {
-            dptr = g_gfx_backing[i].owned_dptr;
-            arr = g_gfx_backing[i].owned_array;
-            mip = g_gfx_backing[i].owned_mip_array;
-            dev = g_gfx_backing[i].owner_dev;
-            g_gfx_backing[i].used = 0;
-            found = 1;
-            break;
-        }
-    }
-    LeaveCriticalSection(&g_cs);
-    if (!found) return;
-    if (mip) free(mip); /* level[0] == arr is destroyed right below */
+    gcl_rs_gfx_backing_rec rec;
+    if (!gcl_cuda_rs_gfx_backing_take(h, &rec)) return;
+    if (rec.owned_mip_array) free((void *)(uintptr_t)rec.owned_mip_array);
     int saved_dev = g_cur_dev;
-    if (dev >= 0 && dev < g_ndevs) g_cur_dev = dev;
-    if (arr) (void)cuArrayDestroy(arr);
-    if (dptr) (void)cuMemFree_v2(dptr);
+    if (rec.owner_dev >= 0 && rec.owner_dev < g_ndevs) g_cur_dev = rec.owner_dev;
+    if (rec.owned_array) (void)cuArrayDestroy((void *)(uintptr_t)rec.owned_array);
+    if (rec.owned_dptr) (void)cuMemFree_v2((CUdeviceptr)rec.owned_dptr);
     g_cur_dev = saved_dev;
 }
 
@@ -12616,26 +12422,12 @@ DLLEXPORT CUresult cuGLInit(void) {
 }
 
 DLLEXPORT CUresult cuGLGetDevices_v2(unsigned *count, CUdevice *dev, unsigned max, int list) {
-    if (!count) return CUDA_ERROR_INVALID_VALUE;
-    if (list < 1 || list > 3) return CUDA_ERROR_INVALID_VALUE;
+    if (!count || list < 1 || list > 3) return CUDA_ERROR_INVALID_VALUE;
     if (!g_inited) {
         CUresult ir = cuInit(0);
-        if (ir != CUDA_SUCCESS) {
-            *count = 0;
-            return ir;
-        }
+        if (ir != CUDA_SUCCESS) { *count = 0; return ir; }
     }
-    if (g_ndevs <= 0) {
-        *count = 0;
-        return CUDA_ERROR_NO_DEVICE;
-    }
-    unsigned total = (unsigned)g_ndevs;
-    unsigned n = (dev && max < total) ? max : total;
-    if (dev) {
-        for (unsigned i = 0; i < n; i++) dev[i] = (CUdevice)i;
-    }
-    *count = dev ? n : total;
-    return CUDA_SUCCESS;
+    return (CUresult)gcl_cuda_rs_gfx_enum_devices(g_ndevs, list, max, (int32_t *)dev, (uint32_t *)count);
 }
 DLLEXPORT CUresult cuD3D11GetDevice(CUdevice *dev, void *adapter) {
     if (!dev || !adapter) return CUDA_ERROR_INVALID_VALUE;
@@ -12645,18 +12437,7 @@ DLLEXPORT CUresult cuD3D11GetDevice(CUdevice *dev, void *adapter) {
 }
 DLLEXPORT CUresult cuD3D11GetDevices(unsigned *count, CUdevice *dev, unsigned max, void *d3d, int list) {
     if (!count || !d3d) return CUDA_ERROR_INVALID_VALUE;
-    if (list < 1 || list > 3) return CUDA_ERROR_INVALID_VALUE;
-    if (g_ndevs <= 0) {
-        *count = 0;
-        return CUDA_ERROR_NO_DEVICE;
-    }
-    unsigned total = (unsigned)g_ndevs;
-    unsigned n = (dev && max < total) ? max : total;
-    if (dev) {
-        for (unsigned i = 0; i < n; i++) dev[i] = (CUdevice)i;
-    }
-    *count = dev ? n : total;
-    return CUDA_SUCCESS;
+    return (CUresult)gcl_cuda_rs_gfx_enum_devices(g_ndevs, list, max, (int32_t *)dev, (uint32_t *)count);
 }
 DLLEXPORT CUresult cuGraphicsD3D11RegisterResource(void **res, void *resource, unsigned flags) {
     if (!res || !resource) return CUDA_ERROR_INVALID_VALUE;
@@ -12697,18 +12478,10 @@ DLLEXPORT CUresult cuGraphicsGLRegisterBuffer(void **res, unsigned buffer, unsig
         (void)cuMemFree_v2(backing_dptr);
         return rc;
     }
-    gcl_gfx_record_backing(h, g_cur_dev, backing_dptr, NULL, NULL);
+    (void)gcl_cuda_rs_gfx_backing_record(h, g_cur_dev, (uint64_t)backing_dptr, 0ULL, 0ULL);
     *res = (void *)(uintptr_t)h;
     return CUDA_SUCCESS;
 }
-static void gcl_gl_map_internal_format(int ifmt, int *out_fmt, unsigned int *out_chans) {
-    int32_t fmt = 0x01;
-    uint32_t chans = 4U;
-    (void)gcl_cuda_rs_tex_map_gl_format((int32_t)ifmt, &fmt, &chans);
-    *out_fmt = (int)fmt;
-    *out_chans = (unsigned int)chans;
-}
-
 static int gcl_gl_probe_image_desc(unsigned image, unsigned target,
                                    size_t *out_w, size_t *out_h, size_t *out_d,
                                    int *out_fmt, unsigned int *out_chans) {
@@ -12761,44 +12534,19 @@ static int gcl_gl_probe_image_desc(unsigned image, unsigned target,
                 (pfn_glGetTexLevelParameteriv)(void *)GetProcAddress(hgl, "glGetTexLevelParameteriv");
             if (!p_glBindTexture || !p_glGetTexLevelParameteriv) return 0;
 
-            unsigned int bind_target = target;
-            unsigned int binding_pname = 0x8069U; /* GL_TEXTURE_BINDING_2D */
-            unsigned int query_target = target;
-            if (target == 0x0DE1U) {
-                binding_pname = 0x8069U; /* GL_TEXTURE_BINDING_2D */
-            } else if (target == 0x84F5U) {
-                binding_pname = 0x84F6U; /* GL_TEXTURE_BINDING_RECTANGLE */
-            } else if (target == 0x806FU) {
-                binding_pname = 0x806AU; /* GL_TEXTURE_BINDING_3D */
-            } else if (target == 0x8513U) {
-                binding_pname = 0x8514U; /* GL_TEXTURE_BINDING_CUBE_MAP */
-                query_target = 0x8515U;  /* GL_TEXTURE_CUBE_MAP_POSITIVE_X */
-            } else if (target >= 0x8515U && target <= 0x851AU) {
-                bind_target = 0x8513U;   /* GL_TEXTURE_CUBE_MAP */
-                binding_pname = 0x8514U; /* GL_TEXTURE_BINDING_CUBE_MAP */
-                query_target = target;
-            } else if (target == 0x8C1AU) {
-                binding_pname = 0x8C1DU; /* GL_TEXTURE_BINDING_2D_ARRAY */
-            } else if (target == 0x9009U) {
-                binding_pname = 0x900AU; /* GL_TEXTURE_BINDING_CUBE_MAP_ARRAY */
-            } else if (target == 0x9100U) {
-                binding_pname = 0x9104U; /* GL_TEXTURE_BINDING_2D_MULTISAMPLE */
-            } else if (target == 0x9102U) {
-                binding_pname = 0x9105U; /* GL_TEXTURE_BINDING_2D_MULTISAMPLE_ARRAY */
-            } else {
-                return 0;
-            }
+            gcl_rs_gl_target_info ti;
+            if (!gcl_cuda_rs_gl_target_info(target, &ti)) return 0;
 
             int prev_tex = 0;
-            p_glGetIntegerv(binding_pname, &prev_tex);
-            p_glBindTexture(bind_target, image);
-            p_glGetTexLevelParameteriv(query_target, 0, 0x1000U /* GL_TEXTURE_WIDTH */, &w);
-            p_glGetTexLevelParameteriv(query_target, 0, 0x1001U /* GL_TEXTURE_HEIGHT */, &h);
-            if (target == 0x806FU || target == 0x8C1AU || target == 0x9009U || target == 0x9102U) {
-                p_glGetTexLevelParameteriv(query_target, 0, 0x8071U /* GL_TEXTURE_DEPTH */, &d);
+            p_glGetIntegerv(ti.binding_pname, &prev_tex);
+            p_glBindTexture(ti.bind_target, image);
+            p_glGetTexLevelParameteriv(ti.query_target, 0, 0x1000U /* GL_TEXTURE_WIDTH */, &w);
+            p_glGetTexLevelParameteriv(ti.query_target, 0, 0x1001U /* GL_TEXTURE_HEIGHT */, &h);
+            if (ti.has_depth) {
+                p_glGetTexLevelParameteriv(ti.query_target, 0, 0x8071U /* GL_TEXTURE_DEPTH */, &d);
             }
-            p_glGetTexLevelParameteriv(query_target, 0, 0x1003U /* GL_TEXTURE_INTERNAL_FORMAT */, &ifmt);
-            p_glBindTexture(bind_target, (unsigned int)prev_tex);
+            p_glGetTexLevelParameteriv(ti.query_target, 0, 0x1003U /* GL_TEXTURE_INTERNAL_FORMAT */, &ifmt);
+            p_glBindTexture(ti.bind_target, (unsigned int)prev_tex);
             for (int ei = 0; ei < 8 && p_glGetError() != 0U; ei++) {}
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -12806,63 +12554,31 @@ static int gcl_gl_probe_image_desc(unsigned image, unsigned target,
     }
 
     if (w <= 0 || h <= 0) return 0;
-    int fmt = 0x01;
-    unsigned int chans = 4U;
-    gcl_gl_map_internal_format(ifmt, &fmt, &chans);
+    int32_t fmt = 0x01;
+    uint32_t chans = 4U;
+    (void)gcl_cuda_rs_tex_map_gl_format((int32_t)ifmt, &fmt, &chans);
     *out_w = (size_t)w;
     *out_h = (size_t)h;
     *out_d = (target == 0x8513U) ? 6U : ((d > 0) ? (size_t)d : 1U);
-    *out_fmt = fmt;
-    *out_chans = chans;
+    *out_fmt = (int)fmt;
+    *out_chans = (unsigned int)chans;
     return 1;
 }
 
 DLLEXPORT CUresult cuGraphicsGLRegisterImage(void **res, unsigned image, unsigned target, unsigned flags) {
-    if (!res || image == 0U || !gcl_is_valid_gl_image_target(target)) return CUDA_ERROR_INVALID_VALUE;
+    if (!res || image == 0U || !gcl_cuda_rs_gl_target_info(target, NULL)) return CUDA_ERROR_INVALID_VALUE;
     if ((flags & ~0x0FU) != 0U || (flags & 0x03U) == 0x03U) return CUDA_ERROR_INVALID_VALUE;
     if (!g_inited) {
         CUresult ir = cuInit(0);
         if (ir != CUDA_SUCCESS) return ir;
     }
     if (g_ndevs <= 0) return CUDA_ERROR_NO_DEVICE;
-    /* Probe live OpenGL texture/renderbuffer level-0 dimensions & internalFormat when a WGL context
-     * is current so cuArrayGetDescriptor_v2 / cuArray3DGetDescriptor_v2 match DVIP's exact data type
-     * (e.g. GL_RGBA8 -> CU_AD_FORMAT_UNSIGNED_INT8=0x01, GL_RGBA16F -> HALF=0x10, GL_RGBA32F -> FLOAT=0x20),
-     * falling back cleanly to 4K tiers when no OpenGL context is active. */
-    unsigned int arr_flags = 0U;
-    if (flags & 0x04U /* CU_GRAPHICS_REGISTER_FLAGS_SURFACE_LDST */) arr_flags |= 0x02U; /* CUDA_ARRAY3D_SURFACE_LDST */
-    if (flags & 0x08U /* CU_GRAPHICS_REGISTER_FLAGS_TEXTURE_GATHER */) arr_flags |= 0x08U; /* CUDA_ARRAY3D_TEXTURE_GATHER */
-    size_t depth = 1U;
-    if (target == 0x8513U /* GL_TEXTURE_CUBE_MAP */) {
-        depth = 6U;
-        arr_flags |= 0x04U; /* CUDA_ARRAY3D_CUBEMAP */
-    } else if (target == 0x8C1AU || target == 0x9009U || target == 0x9102U) {
-        arr_flags |= 0x01U; /* CUDA_ARRAY3D_LAYERED */
-    } else if (target == 0x806FU /* GL_TEXTURE_3D */) {
-        depth = 16U;
-    }
-    typedef struct { size_t Width, Height, Depth; int Format; unsigned int NumChannels, Flags; } gcl_gl_arr3d_desc;
     gcl_gl_arr3d_desc tries[5];
-    int ntries = 0;
     size_t gl_w = 0, gl_h = 0, gl_d = 0;
     int gl_fmt = 0;
     unsigned int gl_chans = 0;
-    if (gcl_gl_probe_image_desc(image, target, &gl_w, &gl_h, &gl_d, &gl_fmt, &gl_chans)) {
-        tries[ntries] = (gcl_gl_arr3d_desc){ gl_w, gl_h, (gl_d > 0U) ? gl_d : depth, gl_fmt, gl_chans, arr_flags };
-        ntries++;
-    }
-    tries[ntries++] = (gcl_gl_arr3d_desc){
-        (target == 0x806FU) ? 256U : 4096U, (target == 0x806FU) ? 256U : 2160U, depth, 0x20 /* FLOAT */, 4U, arr_flags
-    };
-    tries[ntries++] = (gcl_gl_arr3d_desc){
-        (target == 0x806FU) ? 128U : 3840U, (target == 0x806FU) ? 128U : 2160U, depth, 0x10 /* HALF */,  4U, arr_flags
-    };
-    tries[ntries++] = (gcl_gl_arr3d_desc){
-        (target == 0x806FU) ?  64U : 1920U, (target == 0x806FU) ?  64U : 1080U, depth, 0x10 /* HALF */,  4U, arr_flags
-    };
-    tries[ntries++] = (gcl_gl_arr3d_desc){
-        256U, 256U, (depth > 6U ? 4U : depth), 0x01 /* UINT8 */, 4U, arr_flags
-    };
+    int probed = gcl_gl_probe_image_desc(image, target, &gl_w, &gl_h, &gl_d, &gl_fmt, &gl_chans);
+    int ntries = (int)gcl_cuda_rs_gl_plan_image_descs(target, flags, probed, gl_w, gl_h, gl_d, gl_fmt, gl_chans, tries, 5);
     void *backing_arr = NULL;
     CUresult ar = CUDA_ERROR_OUT_OF_MEMORY;
     for (int k = 0; k < ntries; k++) {
@@ -12886,7 +12602,7 @@ DLLEXPORT CUresult cuGraphicsGLRegisterImage(void **res, unsigned image, unsigne
         (void)cuArrayDestroy(backing_arr);
         return rc;
     }
-    gcl_gfx_record_backing(h, g_cur_dev, 0ULL, backing_arr, mip);
+    (void)gcl_cuda_rs_gfx_backing_record(h, g_cur_dev, 0ULL, (uint64_t)(uintptr_t)backing_arr, (uint64_t)(uintptr_t)mip);
     *res = (void *)(uintptr_t)h;
     return CUDA_SUCCESS;
 }
@@ -12925,22 +12641,11 @@ DLLEXPORT CUresult cuGraphicsSubResourceGetMappedArray(void **array, void *res, 
 }
 DLLEXPORT CUresult cuGraphicsResourceGetMappedMipmappedArray(void **pMipmappedArray, void *res) {
     if (!pMipmappedArray) return CUDA_ERROR_INVALID_VALUE;
-    uint64_t rh = (uint64_t)(uintptr_t)res;
-    uint64_t arr = 0;
+    uint64_t rh = (uint64_t)(uintptr_t)res, arr = 0, mip = 0;
     CUresult rc = (CUresult)gcl_cuda_rs_gfx_get_subresource_mapped_array(rh, 0U, 0U, &arr);
     if (rc != CUDA_SUCCESS) return rc;
-    ensure_cs();
-    void *mip = NULL;
-    EnterCriticalSection(&g_cs);
-    for (int i = 0; i < 512; i++) {
-        if (g_gfx_backing[i].used && g_gfx_backing[i].res_handle == rh) {
-            mip = g_gfx_backing[i].owned_mip_array;
-            break;
-        }
-    }
-    LeaveCriticalSection(&g_cs);
-    if (!mip) return (CUresult)212 /* CUDA_ERROR_NOT_MAPPED_AS_ARRAY */;
-    *pMipmappedArray = mip;
+    if (!gcl_cuda_rs_gfx_backing_get_mip(rh, &mip)) return (CUresult)212 /* CUDA_ERROR_NOT_MAPPED_AS_ARRAY */;
+    *pMipmappedArray = (void *)(uintptr_t)mip;
     return CUDA_SUCCESS;
 }
 /* CUDA 1.x exports use 32-bit outputs, even on win64. Never truncate VA. */

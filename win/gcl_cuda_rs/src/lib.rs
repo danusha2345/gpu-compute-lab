@@ -19,6 +19,7 @@ pub mod graphics_interop;
 pub mod launch_pack;
 pub mod lz4;
 pub mod mem_ops;
+pub mod mempool_mgr;
 pub mod prof;
 pub mod ptx_jit_opt;
 pub mod pushbuf;

@@ -115,6 +115,8 @@ typedef struct _GCL_WDDM_HW_STATE {
     GCL_WDDM_VMM_PHYS         *VmmPhys;
     GCL_WDDM_UVA_PIN          *UvaPins;
     volatile LONG              ActiveUvaPinCount;
+    PVOID                     *GraphOwners;
+    volatile LONG              ActiveGraphCount;
     GCL6_LAUNCH_EX            *BatchItems;
     GCL_HW_CTX                 Hw;
 } GCL_WDDM_HW_STATE, *PGCL_WDDM_HW_STATE;
@@ -307,6 +309,11 @@ GclWddmHwFreeState(
         State->VmmPhys = NULL;
     }
 
+    if (State->GraphOwners != NULL) {
+        ExFreePoolWithTag(State->GraphOwners, GCL_WDDM_HW_TAG);
+        State->GraphOwners = NULL;
+    }
+
     if (State->BatchItems != NULL) {
         ExFreePoolWithTag(State->BatchItems, GCL_WDDM_HW_TAG);
         State->BatchItems = NULL;
@@ -373,13 +380,17 @@ GclWddmHwEnsureState(
         POOL_FLAG_NON_PAGED,
         sizeof(GCL_WDDM_UVA_PIN) * GCL_WDDM_MAX_UVA_PINS,
         GCL_WDDM_HW_TAG);
+    state->GraphOwners = (PVOID *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        sizeof(PVOID) * GCL_MAX_GRAPHS,
+        GCL_WDDM_HW_TAG);
     state->BatchItems = (GCL6_LAUNCH_EX *)ExAllocatePool2(
         POOL_FLAG_NON_PAGED,
         sizeof(GCL6_LAUNCH_EX) * GCL_BATCH_SLOTS,
         GCL_WDDM_HW_TAG);
     if (state->Bufs == NULL || state->Progs == NULL ||
         state->VmmPhys == NULL || state->UvaPins == NULL ||
-        state->BatchItems == NULL) {
+        state->GraphOwners == NULL || state->BatchItems == NULL) {
         GclWddmHwFreeState(state);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -480,12 +491,14 @@ GclWddmHwCleanupProcess(
 {
     PGCL_WDDM_HW_STATE state = (PGCL_WDDM_HW_STATE)BridgeCtx;
     ULONG i;
-    BOOLEAN hasMatch = FALSE;
+    BOOLEAN hasUvaMatch = FALSE;
+    BOOLEAN hasGraphMatch = FALSE;
 
-    if (state == NULL || ExitingProc == NULL || state->UvaPins == NULL) {
+    if (state == NULL || ExitingProc == NULL) {
         return;
     }
-    if (InterlockedCompareExchange(&state->ActiveUvaPinCount, 0, 0) <= 0) {
+    if (InterlockedCompareExchange(&state->ActiveUvaPinCount, 0, 0) <= 0 &&
+        InterlockedCompareExchange(&state->ActiveGraphCount, 0, 0) <= 0) {
         return;
     }
 
@@ -493,17 +506,41 @@ GclWddmHwCleanupProcess(
     if (state->UvaPins != NULL) {
         for (i = 0u; i < GCL_WDDM_MAX_UVA_PINS; ++i) {
             if (state->UvaPins[i].Used && state->UvaPins[i].Owner == (PVOID)ExitingProc) {
-                hasMatch = TRUE;
+                hasUvaMatch = TRUE;
                 break;
             }
         }
-        if (hasMatch) {
-            if (state->Hw.HwReady) {
-                (VOID)GclHwWaitPending(&state->Hw);
+    }
+    if (state->GraphOwners != NULL) {
+        for (i = 0u; i < GCL_MAX_GRAPHS; ++i) {
+            if (state->GraphOwners[i] == (PVOID)ExitingProc) {
+                hasGraphMatch = TRUE;
+                break;
             }
+        }
+    }
+    if (hasUvaMatch || hasGraphMatch) {
+        BOOLEAN dmaQuiesced = TRUE;
+        if (state->Hw.HwReady) {
+            if (!NT_SUCCESS(GclHwWaitPending(&state->Hw))) {
+                dmaQuiesced = FALSE;
+            }
+        }
+        if (hasUvaMatch && state->UvaPins != NULL) {
             for (i = 0u; i < GCL_WDDM_MAX_UVA_PINS; ++i) {
                 if (state->UvaPins[i].Used && state->UvaPins[i].Owner == (PVOID)ExitingProc) {
                     GclWddmHwFreeUvaPin(state, i, TRUE);
+                }
+            }
+        }
+        if (hasGraphMatch && state->GraphOwners != NULL) {
+            for (i = 0u; i < GCL_MAX_GRAPHS; ++i) {
+                if (state->GraphOwners[i] == (PVOID)ExitingProc) {
+                    if (dmaQuiesced && !NT_SUCCESS(GclHwGraphDestroy(&state->Hw, i + 1u))) {
+                        dmaQuiesced = FALSE;
+                    }
+                    state->GraphOwners[i] = NULL;
+                    InterlockedDecrement(&state->ActiveGraphCount);
                 }
             }
         }
@@ -1237,26 +1274,156 @@ GclWddmHwHandleReq(
         break;
     }
 
-    case GCL6_OP_GRAPH_EXEC: {
-        uint32_t gSlot = 0u;
+    case GCL6_OP_GRAPH_BUILD:
+    case GCL6_OP_GRAPH_UPDATE: {
+        struct gcl_rs_ioctl_graph_plan gp;
         GclWddmHwEnsureBootedIfNeeded(State);
-        if (gcl_rs_ioctl_validate_graph_handle(hdr[2], &gSlot) != GCL_RS_IOCTL_OK) {
+        if (gcl_rs_ioctl_plan_graph_op(
+                hdr[1], hdr[2], hdr[3], Req->put_ptr, Req->put_bytes, &gp) != GCL_RS_IOCTL_OK) {
             status = STATUS_INVALID_PARAMETER;
             break;
         }
-        status = GclHwGraphExec(&State->Hw, gSlot);
-        rep[2] = NT_SUCCESS(status) ? 1ULL : 0ULL;
+        if (gp.is_update != 0u &&
+            (gp.in_handle < 1u || gp.in_handle > GCL_MAX_GRAPHS ||
+             State->GraphOwners == NULL ||
+             State->GraphOwners[gp.in_handle - 1u] != (PVOID)PsGetCurrentProcess())) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        {
+            BOOLEAN isUpd = (gp.is_update != 0u);
+            ULONG inHandle = gp.in_handle;
+            ULONG count = gp.count;
+            GCL6_LAUNCH_EX *items = (GCL6_LAUNCH_EX *)ExAllocatePool2(
+                POOL_FLAG_NON_PAGED, (SIZE_T)gp.items_bytes, 'g6GB');
+            GCL_BATCH_META *metas = (GCL_BATCH_META *)ExAllocatePool2(
+                POOL_FLAG_NON_PAGED, (SIZE_T)count * sizeof(GCL_BATCH_META), 'g6GM');
+            if (items == NULL || metas == NULL) {
+                status = STATUS_INSUFFICIENT_RESOURCES;
+            } else {
+                ULONG k, handle = 0u;
+                __try {
+                    ProbeForRead((PVOID)(ULONG_PTR)Req->put_ptr, (SIZE_T)count * sizeof(GCL6_LAUNCH_EX), 1);
+                    RtlCopyMemory(items, (PVOID)(ULONG_PTR)Req->put_ptr, (SIZE_T)count * sizeof(GCL6_LAUNCH_EX));
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    status = STATUS_ACCESS_VIOLATION;
+                }
+                if (NT_SUCCESS(status)) {
+                    for (k = 0u; k < count; ++k) {
+                        ULONG pid = items[k].prog_id;
+                        if (pid == 0xFFFFu || pid == 0xFFFEu) {
+                            status = GclHwEnsureCopyCode(&State->Hw);
+                            if (!NT_SUCCESS(status)) break;
+                            items[k].regs = (pid == 0xFFFEu) ? GclHwCopy2DRegs() : GclHwCopyRegs();
+                            RtlZeroMemory(&metas[k], sizeof(metas[k]));
+                            metas[k].CodeVa = (pid == 0xFFFEu) ? GCL_COPY2D_EXT_VA : GCL_COPY_EXT_VA;
+                            continue;
+                        }
+                        if (pid == 0u || pid > GCL_WDDM_MAX_PROGS ||
+                            !State->Progs[pid - 1u].Used || !State->Progs[pid - 1u].CodeVa) {
+                            status = STATUS_INVALID_PARAMETER;
+                            break;
+                        }
+                        RtlZeroMemory(&metas[k], sizeof(metas[k]));
+                        metas[k].CodeVa    = State->Progs[pid - 1u].CodeVa;
+                        metas[k].CodeBytes = State->Progs[pid - 1u].TextLen;
+                        metas[k].Cb2Va     = State->Progs[pid - 1u].Cb2Va;
+                        metas[k].Cb2Bytes  = State->Progs[pid - 1u].C2Len;
+                        metas[k].Cb3Va     = State->Progs[pid - 1u].Cb3Va;
+                        metas[k].Cb3Bytes  = State->Progs[pid - 1u].Cb3Bytes;
+                        metas[k].Cb4Va     = State->Progs[pid - 1u].Cb4Va;
+                        metas[k].Cb4Bytes  = State->Progs[pid - 1u].Cb4Bytes;
+                    }
+                }
+                if (NT_SUCCESS(status)) {
+                    if (isUpd) {
+                        status = GclHwGraphUpdate(&State->Hw, inHandle, items, metas, count);
+                        if (NT_SUCCESS(status)) {
+                            rep[2] = 1ULL;
+                            if (inHandle >= 1u && inHandle <= GCL_MAX_GRAPHS && !State->Hw.Graphs[inHandle - 1u].IsDag) {
+                                rep[6] = State->Hw.Graphs[inHandle - 1u].StartQmdVa;
+                                rep[7] = 0ULL;
+                            }
+                        }
+                    } else {
+                        status = GclHwGraphBuild(&State->Hw, items, metas, count, &handle);
+                        if (NT_SUCCESS(status)) {
+                            if (handle >= 1u && handle <= GCL_MAX_GRAPHS) {
+                                GCL_PREBUILT_GRAPH *bg = &State->Hw.Graphs[handle - 1u];
+                                if (State->GraphOwners != NULL) {
+                                    if (State->GraphOwners[handle - 1u] == NULL) {
+                                        InterlockedIncrement(&State->ActiveGraphCount);
+                                    }
+                                    State->GraphOwners[handle - 1u] = (PVOID)PsGetCurrentProcess();
+                                }
+                                rep[3] = State->Hw.GraphArenaUsed;
+                                rep[4] = bg->ArenaOff;
+                                rep[5] = bg->ArenaBytes;
+                                if (!bg->IsDag) {
+                                    rep[6] = bg->StartQmdVa;
+                                    rep[7] = 0ULL;
+                                } else if (bg->PushVa != 0ULL && bg->PushWords > 0u &&
+                                           (bg->LmemPatchOff == 0u ||
+                                            (bg->BuiltLocalMemVa == State->Hw.LocalMemVa &&
+                                             bg->BuiltLocalMemPerTpc == State->Hw.LocalMemPerTpc)) &&
+                                           bg->BuiltTexGen == State->Hw.TexPoolGen) {
+                                    rep[6] = bg->PushVa;
+                                    rep[7] = (ULONGLONG)bg->PushWords;
+                                } else {
+                                    rep[6] = 0ULL;
+                                    rep[7] = 0ULL;
+                                }
+                            }
+                            rep[2] = (ULONGLONG)handle;
+                        } else {
+                            rep[2] = 0ULL;
+                            rep[3] = (ULONGLONG)(ULONG)status;
+                            rep[4] = State->Hw.GraphBuildDiag[0];
+                            rep[5] = State->Hw.GraphBuildDiag[1];
+                            rep[6] = State->Hw.GraphBuildDiag[2];
+                            rep[7] = State->Hw.GraphBuildDiag[3];
+                            status = STATUS_SUCCESS;
+                        }
+                    }
+                }
+            }
+            if (metas != NULL) ExFreePoolWithTag(metas, 'g6GM');
+            if (items != NULL) ExFreePoolWithTag(items, 'g6GB');
+        }
+        break;
+    }
+
+    case GCL6_OP_GRAPH_EXEC: {
+        uint32_t gSlot = 0u;
+        GclWddmHwEnsureBootedIfNeeded(State);
+        if (gcl_rs_ioctl_validate_graph_handle(hdr[2], &gSlot) != GCL_RS_IOCTL_OK ||
+            gSlot >= GCL_MAX_GRAPHS ||
+            State->GraphOwners == NULL ||
+            State->GraphOwners[gSlot] != (PVOID)PsGetCurrentProcess()) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        status = GclHwGraphExec(&State->Hw, gSlot + 1u);
+        rep[2] = NT_SUCCESS(status) ? 0ULL : (ULONGLONG)(ULONG)status;
+        rep[3] = NT_SUCCESS(status) ? (ULONGLONG)State->Hw.PendingTag : 0ULL;
         break;
     }
 
     case GCL6_OP_GRAPH_DESTROY: {
         uint32_t gSlot = 0u;
-        if (gcl_rs_ioctl_validate_graph_handle(hdr[2], &gSlot) != GCL_RS_IOCTL_OK) {
+        if (gcl_rs_ioctl_validate_graph_handle(hdr[2], &gSlot) != GCL_RS_IOCTL_OK ||
+            gSlot >= GCL_MAX_GRAPHS ||
+            State->GraphOwners == NULL ||
+            State->GraphOwners[gSlot] != (PVOID)PsGetCurrentProcess()) {
             status = STATUS_INVALID_PARAMETER;
             break;
         }
-        status = GclHwGraphDestroy(&State->Hw, gSlot);
-        rep[2] = NT_SUCCESS(status) ? 1ULL : 0ULL;
+        status = GclHwGraphDestroy(&State->Hw, gSlot + 1u);
+        if (NT_SUCCESS(status)) {
+            State->GraphOwners[gSlot] = NULL;
+            InterlockedDecrement(&State->ActiveGraphCount);
+            rep[2] = 1ULL;
+        }
         break;
     }
 

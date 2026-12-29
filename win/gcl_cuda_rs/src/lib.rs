@@ -3,6 +3,7 @@
 pub mod cond_graph;
 pub mod ctx_stream;
 pub mod dev_arch;
+pub mod device_attr;
 pub mod elf_info;
 pub mod event_state;
 pub mod export_tbl;

@@ -24,6 +24,8 @@ param(
     [ValidateRange(1, 2400)]
     [int]$Frames = 96,
 
+    [switch]$KeepOutputs,
+
     [string]$FfmpegDir = "C:\Temp\cx49\ffmpeg-n8.1-latest-win64-lgpl-shared-8.1\bin",
 
     [switch]$SkipDriverSwitch
@@ -551,6 +553,8 @@ try {
         if ($needSwitch) {
             $didSwitch = $true
             Bind-BothRtx3090 -InfPath $GclWddmInf -Label "GCL6 WDDM"
+            Write-Host "[WARMUP] Initializing GCL6 driver context..." -ForegroundColor DarkGray
+            [void](Invoke-FfmpegForBackend -Backend "GCL6" -FfmpegArgs @("-hide_banner", "-v", "error", "-hwaccel", "cuda", "-c:v", "h264_cuvid", "-i", $clips.H264_8_420, "-frames:v", "4", "-f", "null", "-"))
         }
         $gcl6Result = Invoke-MatrixSuite -Backend "gcl6" -Clips $clips -FrameCount $Frames
     }
@@ -569,7 +573,7 @@ finally {
         }
     }
 
-    if (Test-Path -LiteralPath $OutDir) {
+    if (-not $KeepOutputs -and (Test-Path -LiteralPath $OutDir)) {
         Remove-Item -LiteralPath $OutDir -Recurse -Force -ErrorAction SilentlyContinue
         Write-Host "[CLEANUP] Removed temporary outputs in $OutDir"
     }

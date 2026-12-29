@@ -1300,4 +1300,296 @@ mod tests {
         assert!(np > 8);
         assert_eq!(&out_p[0..6], &[0, 0, 0, 1, 1 << 1, 1]); // TRAIL_R
     }
+
+    /// Reference ITU-T H.265 8.4.4.2.2 + 8.4.4.2.5 8x8 luma Intra_DC predictor.
+    /// When `has_top && !has_left` (i.e. `ctu_x == 0, b == 2`, bottom-left 8x8 TU on column `x=0`),
+    /// unavailable left samples MUST be substituted with `p_top[0]` (not `mid_val`).
+    fn ref_hevc_intra_dc_8x8(
+        has_left: bool,
+        has_top: bool,
+        left: &[i32; 8],
+        top: &[i32; 8],
+        bit_depth: i32,
+        buggy_no_top_only: bool,
+    ) -> [i32; 64] {
+        let mid_val = 1 << (bit_depth - 1);
+        let mut p_left = [mid_val; 8];
+        let mut p_top = [mid_val; 8];
+        let dc = if has_left && has_top {
+            let mut sum = 0;
+            for i in 0..8 {
+                p_left[i] = left[i];
+                p_top[i] = top[i];
+                sum += p_left[i] + p_top[i];
+            }
+            (sum + 8) >> 4
+        } else if has_left {
+            let mut sum = 0;
+            for i in 0..8 {
+                p_left[i] = left[i];
+                sum += p_left[i];
+            }
+            let sub = p_left[0];
+            p_top = [sub; 8];
+            (sum + 8 * sub + 8) >> 4
+        } else if has_top && !buggy_no_top_only {
+            let mut sum = 0;
+            for i in 0..8 {
+                p_top[i] = top[i];
+                sum += p_top[i];
+            }
+            let sub = p_top[0];
+            p_left = [sub; 8];
+            (sum + 8 * sub + 8) >> 4
+        } else {
+            mid_val
+        };
+
+        let mut pred = [dc; 64];
+        pred[0] = (p_left[0] + 2 * dc + p_top[0] + 2) >> 2;
+        for c in 1..8 {
+            pred[c] = (p_top[c] + 3 * dc + 2) >> 2;
+        }
+        for r in 1..8 {
+            pred[r * 8] = (p_left[r] + 3 * dc + 2) >> 2;
+        }
+        pred
+    }
+
+    fn ref_hevc_8x8_fwd_quant(res: &[i32; 64], qp_prime: i32, bit_depth: i32) -> [i16; 64] {
+        const QUANT: [i32; 6] = [26214, 23302, 20560, 18396, 16384, 14564];
+        let mut tmp = [0i32; 64];
+        let sh1 = 2 + (bit_depth - 8);
+        let add1 = 1 << (sh1 - 1);
+        for t in 0..8 {
+            let r = t * 8;
+            let e0 = res[r] + res[r + 7];
+            let e1 = res[r + 1] + res[r + 6];
+            let e2 = res[r + 2] + res[r + 5];
+            let e3 = res[r + 3] + res[r + 4];
+            let (ee0, ee1) = (e0 + e3, e1 + e2);
+            let (eo0, eo1) = (e0 - e3, e1 - e2);
+            let o0 = res[r] - res[r + 7];
+            let o1 = res[r + 1] - res[r + 6];
+            let o2 = res[r + 2] - res[r + 5];
+            let o3 = res[r + 3] - res[r + 4];
+            tmp[r] = (64 * ee0 + 64 * ee1 + add1) >> sh1;
+            tmp[r + 4] = (64 * ee0 - 64 * ee1 + add1) >> sh1;
+            tmp[r + 2] = (83 * eo0 + 36 * eo1 + add1) >> sh1;
+            tmp[r + 6] = (36 * eo0 - 83 * eo1 + add1) >> sh1;
+            tmp[r + 1] = (89 * o0 + 75 * o1 + 50 * o2 + 18 * o3 + add1) >> sh1;
+            tmp[r + 3] = (75 * o0 - 18 * o1 - 89 * o2 - 50 * o3 + add1) >> sh1;
+            tmp[r + 5] = (50 * o0 - 89 * o1 + 18 * o2 + 75 * o3 + add1) >> sh1;
+            tmp[r + 7] = (18 * o0 - 50 * o1 + 75 * o2 - 89 * o3 + add1) >> sh1;
+        }
+        let mut coeff = [0i32; 64];
+        for c in 0..8 {
+            let e0 = tmp[c] + tmp[56 + c];
+            let e1 = tmp[8 + c] + tmp[48 + c];
+            let e2 = tmp[16 + c] + tmp[40 + c];
+            let e3 = tmp[24 + c] + tmp[32 + c];
+            let (ee0, ee1) = (e0 + e3, e1 + e2);
+            let (eo0, eo1) = (e0 - e3, e1 - e2);
+            let o0 = tmp[c] - tmp[56 + c];
+            let o1 = tmp[8 + c] - tmp[48 + c];
+            let o2 = tmp[16 + c] - tmp[40 + c];
+            let o3 = tmp[24 + c] - tmp[32 + c];
+            coeff[c] = (64 * ee0 + 64 * ee1 + 256) >> 9;
+            coeff[32 + c] = (64 * ee0 - 64 * ee1 + 256) >> 9;
+            coeff[16 + c] = (83 * eo0 + 36 * eo1 + 256) >> 9;
+            coeff[48 + c] = (36 * eo0 - 83 * eo1 + 256) >> 9;
+            coeff[8 + c] = (89 * o0 + 75 * o1 + 50 * o2 + 18 * o3 + 256) >> 9;
+            coeff[24 + c] = (75 * o0 - 18 * o1 - 89 * o2 - 50 * o3 + 256) >> 9;
+            coeff[40 + c] = (50 * o0 - 89 * o1 + 18 * o2 + 75 * o3 + 256) >> 9;
+            coeff[56 + c] = (18 * o0 - 50 * o1 + 75 * o2 - 89 * o3 + 256) >> 9;
+        }
+        let qmod = (qp_prime % 6) as usize;
+        let qdiv = qp_prime / 6;
+        let qbits = 26 - bit_depth + qdiv;
+        let qscale = QUANT[qmod] as i64;
+        let f_rnd = ((1i64 << qbits) * 8) / 24;
+        let mut out = [0i16; 64];
+        for i in 0..64 {
+            let v = coeff[i];
+            let av = v.abs() as i64;
+            let q = ((av * qscale + f_rnd) >> qbits).min(32767) as i16;
+            out[i] = if v < 0 { -q } else { q };
+        }
+        out
+    }
+
+    fn ref_hevc_8x8_dequant_inv(q: &[i16; 64], qp_prime: i32, bit_depth: i32) -> [i32; 64] {
+        const DEQUANT: [i32; 6] = [40, 45, 51, 57, 64, 72];
+        let qmod = (qp_prime % 6) as usize;
+        let qdiv = qp_prime / 6;
+        let dscale = DEQUANT[qmod];
+        let dshift = bit_depth - 6;
+        let dadd = 1 << (dshift - 1);
+        let mut dq = [0i32; 64];
+        for i in 0..64 {
+            dq[i] = ((((q[i] as i32 * dscale) << qdiv) + dadd) >> dshift).clamp(-32768, 32767);
+        }
+        let mut tmp = [0i32; 64];
+        for c in 0..8 {
+            let (c0, c1, c2, c3) = (dq[c], dq[8 + c], dq[16 + c], dq[24 + c]);
+            let (c4, c5, c6, c7) = (dq[32 + c], dq[40 + c], dq[48 + c], dq[56 + c]);
+            let (ee0, ee1) = (64 * c0 + 64 * c4, 64 * c0 - 64 * c4);
+            let (eo0, eo1) = (83 * c2 + 36 * c6, 36 * c2 - 83 * c6);
+            let (e0, e1, e2, e3) = (ee0 + eo0, ee1 + eo1, ee1 - eo1, ee0 - eo0);
+            let o0 = 89 * c1 + 75 * c3 + 50 * c5 + 18 * c7;
+            let o1 = 75 * c1 - 18 * c3 - 89 * c5 - 50 * c7;
+            let o2 = 50 * c1 - 89 * c3 + 18 * c5 + 75 * c7;
+            let o3 = 18 * c1 - 50 * c3 + 75 * c5 - 89 * c7;
+            tmp[c] = ((e0 + o0 + 64) >> 7).clamp(-32768, 32767);
+            tmp[8 + c] = ((e1 + o1 + 64) >> 7).clamp(-32768, 32767);
+            tmp[16 + c] = ((e2 + o2 + 64) >> 7).clamp(-32768, 32767);
+            tmp[24 + c] = ((e3 + o3 + 64) >> 7).clamp(-32768, 32767);
+            tmp[32 + c] = ((e3 - o3 + 64) >> 7).clamp(-32768, 32767);
+            tmp[40 + c] = ((e2 - o2 + 64) >> 7).clamp(-32768, 32767);
+            tmp[48 + c] = ((e1 - o1 + 64) >> 7).clamp(-32768, 32767);
+            tmp[56 + c] = ((e0 - o0 + 64) >> 7).clamp(-32768, 32767);
+        }
+        let ish2 = 20 - bit_depth;
+        let iadd2 = 1 << (ish2 - 1);
+        let mut out = [0i32; 64];
+        for t in 0..8 {
+            let r = t * 8;
+            let (c0, c1, c2, c3) = (tmp[r], tmp[r + 1], tmp[r + 2], tmp[r + 3]);
+            let (c4, c5, c6, c7) = (tmp[r + 4], tmp[r + 5], tmp[r + 6], tmp[r + 7]);
+            let (ee0, ee1) = (64 * c0 + 64 * c4, 64 * c0 - 64 * c4);
+            let (eo0, eo1) = (83 * c2 + 36 * c6, 36 * c2 - 83 * c6);
+            let (e0, e1, e2, e3) = (ee0 + eo0, ee1 + eo1, ee1 - eo1, ee0 - eo0);
+            let o0 = 89 * c1 + 75 * c3 + 50 * c5 + 18 * c7;
+            let o1 = 75 * c1 - 18 * c3 - 89 * c5 - 50 * c7;
+            let o2 = 50 * c1 - 89 * c3 + 18 * c5 + 75 * c7;
+            let o3 = 18 * c1 - 50 * c3 + 75 * c5 - 89 * c7;
+            out[r] = (e0 + o0 + iadd2) >> ish2;
+            out[r + 1] = (e1 + o1 + iadd2) >> ish2;
+            out[r + 2] = (e2 + o2 + iadd2) >> ish2;
+            out[r + 3] = (e3 + o3 + iadd2) >> ish2;
+            out[r + 4] = (e3 - o3 + iadd2) >> ish2;
+            out[r + 5] = (e2 - o2 + iadd2) >> ish2;
+            out[r + 6] = (e1 - o1 + iadd2) >> ish2;
+            out[r + 7] = (e0 - o0 + iadd2) >> ish2;
+        }
+        out
+    }
+
+    #[test]
+    fn hevc_10bit_left_border_column0_has_no_outlier_ticks() {
+        // 32x16 10-bit frame (2 CTUs in 1 row) with a smooth dark gradient on column x=0
+        // (far from mid_val = 512 so any missing `else if (has_top)` substitution bug
+        // in CTU 0, TU b=2 [x=0..7, y=8..15] immediately creates a ~400-level tick!).
+        let bit_depth = 10;
+        let max_val = (1 << bit_depth) - 1;
+        let qp = 24;
+        let qp_prime = qp + (bit_depth - 8) * 6;
+        let mut src = [[0i32; 32]; 16];
+        for y in 0..16 {
+            for x in 0..32 {
+                src[y][x] = 96 + (y as i32) * 3 + (x as i32) * 2;
+            }
+        }
+
+        // Encode CTU 0 and CTU 1 with compliant H.265 8.4.4.2.2 substitution
+        let mut enc_recon = [[0i32; 32]; 16];
+        let mut y_q = [0i16; 2 * 256];
+        let uv_q = [0i16; 2 * 128];
+
+        for ctu_x in 0..2 {
+            let bx0 = ctu_x * 16;
+            for b in 0..4 {
+                let ox = (b & 1) * 8;
+                let oy = (b >> 1) * 8;
+                let has_left = ox > 0 || ctu_x > 0;
+                let has_top = oy > 0;
+                let mut left = [0i32; 8];
+                let mut top = [0i32; 8];
+                if has_left {
+                    for i in 0..8 {
+                        left[i] = enc_recon[oy + i][bx0 + ox - 1];
+                    }
+                }
+                if has_top {
+                    for i in 0..8 {
+                        top[i] = enc_recon[oy - 1][bx0 + ox + i];
+                    }
+                }
+                let pred = ref_hevc_intra_dc_8x8(has_left, has_top, &left, &top, bit_depth, false);
+                let mut res = [0i32; 64];
+                for r in 0..8 {
+                    for c in 0..8 {
+                        res[r * 8 + c] = src[oy + r][bx0 + ox + c] - pred[r * 8 + c];
+                    }
+                }
+                let q = ref_hevc_8x8_fwd_quant(&res, qp_prime, bit_depth);
+                y_q[ctu_x * 256 + b * 64..ctu_x * 256 + (b + 1) * 64].copy_from_slice(&q);
+                let inv = ref_hevc_8x8_dequant_inv(&q, qp_prime, bit_depth);
+                for r in 0..8 {
+                    for c in 0..8 {
+                        enc_recon[oy + r][bx0 + ox + c] = (pred[r * 8 + c] + inv[r * 8 + c]).clamp(0, max_val);
+                    }
+                }
+            }
+        }
+
+        // Verify valid 10-bit Annex-B bitstream emission (VPS/SPS/PPS + IDR row slice)
+        let mut hdr = [0u8; 256];
+        let nh = write_hevc_vps_sps_pps(&mut hdr, 32, 16, 24, 1, 10);
+        assert!(nh > 40);
+        let mut slice_buf = [0u8; 4096];
+        let ns = encode_hevc_i_row_slice(&mut slice_buf, &y_q, &uv_q, 2, 1, 0, qp);
+        assert!(ns > 12);
+        assert_eq!(&slice_buf[0..6], &[0, 0, 0, 1, 19 << 1, 1]);
+
+        // Independent standard ITU-T H.265 decoder reconstruction from y_q
+        let mut dec_recon = [[0i32; 32]; 16];
+        for ctu_x in 0..2 {
+            let bx0 = ctu_x * 16;
+            for b in 0..4 {
+                let ox = (b & 1) * 8;
+                let oy = (b >> 1) * 8;
+                let has_left = ox > 0 || ctu_x > 0;
+                let has_top = oy > 0;
+                let mut left = [0i32; 8];
+                let mut top = [0i32; 8];
+                if has_left {
+                    for i in 0..8 {
+                        left[i] = dec_recon[oy + i][bx0 + ox - 1];
+                    }
+                }
+                if has_top {
+                    for i in 0..8 {
+                        top[i] = dec_recon[oy - 1][bx0 + ox + i];
+                    }
+                }
+                let pred = ref_hevc_intra_dc_8x8(has_left, has_top, &left, &top, bit_depth, false);
+                let mut q = [0i16; 64];
+                q.copy_from_slice(&y_q[ctu_x * 256 + b * 64..ctu_x * 256 + (b + 1) * 64]);
+                let inv = ref_hevc_8x8_dequant_inv(&q, qp_prime, bit_depth);
+                for r in 0..8 {
+                    for c in 0..8 {
+                        dec_recon[oy + r][bx0 + ox + c] = (pred[r * 8 + c] + inv[r * 8 + c]).clamp(0, max_val);
+                    }
+                }
+            }
+        }
+
+        // Assert column x=0 (including b=2 rows y=8..15) matches encoder bit-for-bit and has no outlier ticks
+        for y in 0..16 {
+            assert_eq!(dec_recon[y][0], enc_recon[y][0], "bit-exact mismatch at x=0, y={y}");
+            let err = (dec_recon[y][0] - src[y][0]).abs();
+            assert!(err <= 8, "left-border tick at x=0, y={y}: src={} dec={} err={err}", src[y][0], dec_recon[y][0]);
+        }
+
+        // Regression guard: prove the old buggy encoder (missing `else if (has_top)`) produced
+        // a massive >300-level outlier tick at x=0, y=8..15 when decoded by a compliant decoder.
+        let top_b2: [i32; 8] = core::array::from_fn(|i| enc_recon[7][i]);
+        let buggy_pred = ref_hevc_intra_dc_8x8(false, true, &[0; 8], &top_b2, bit_depth, true);
+        let compliant_pred = ref_hevc_intra_dc_8x8(false, true, &[0; 8], &top_b2, bit_depth, false);
+        assert!(
+            (buggy_pred[0] - compliant_pred[0]).abs() > 300,
+            "regression check: buggy mid_val prediction should diverge strongly from compliant H.265 top-only substitution"
+        );
+    }
 }

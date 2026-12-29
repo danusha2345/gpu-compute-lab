@@ -20,9 +20,11 @@ use crate::types::{
     VK_PIPELINE_BIND_POINT_GRAPHICS, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT, VK_SUCCESS, VK_TRUE,
     VK_WHOLE_SIZE, VkBaseOutStructure, VkBufferCopy, VkDispatchHeader, VkExtent3D,
-    VkExtensionProperties, VkMemoryRequirements, VkPhysicalDeviceIDProperties,
-    VkPhysicalDeviceMemoryProperties, VkPhysicalDevicePCIBusInfoPropertiesEXT,
-    VkPhysicalDeviceProperties, VkPhysicalDeviceProperties2, VkQueueFamilyProperties, VkResult,
+    VkExtensionProperties, VkMemoryRequirements, VkPhysicalDeviceFeatures,
+    VkPhysicalDeviceFeatures2, VkPhysicalDeviceIDProperties, VkPhysicalDeviceMemoryProperties,
+    VkPhysicalDeviceMemoryProperties2, VkPhysicalDevicePCIBusInfoPropertiesEXT,
+    VkPhysicalDeviceProperties, VkPhysicalDeviceProperties2, VkQueueFamilyProperties,
+    VkQueueFamilyProperties2, VkResult,
 };
 
 pub const MAX_ADAPTERS: usize = 16;
@@ -1053,6 +1055,37 @@ impl VkState {
         VK_SUCCESS
     }
 
+    pub fn get_physical_device_features(
+        &self,
+        phys: *const c_void,
+        features: *mut VkPhysicalDeviceFeatures,
+    ) -> VkResult {
+        if features.is_null() {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let out = unsafe { &mut *features };
+        if let Some((_, adapter_idx)) = self.validate_physical_device(phys) {
+            self.adapters[adapter_idx].fill_features(out);
+            VK_SUCCESS
+        } else {
+            // Preserve compatibility if called with an unvalidated handle: zero-fill then return error.
+            *out = VkPhysicalDeviceFeatures::default();
+            VK_ERROR_INITIALIZATION_FAILED
+        }
+    }
+
+    pub fn get_physical_device_features2(
+        &self,
+        phys: *const c_void,
+        features2: *mut VkPhysicalDeviceFeatures2,
+    ) -> VkResult {
+        if features2.is_null() {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let out = unsafe { &mut *features2 };
+        self.get_physical_device_features(phys, &mut out.features)
+    }
+
     pub fn get_physical_device_memory_properties(
         &self,
         phys: *const c_void,
@@ -1067,6 +1100,18 @@ impl VkState {
         let out = unsafe { &mut *mem_props };
         self.adapters[adapter_idx].fill_memory_properties(out);
         VK_SUCCESS
+    }
+
+    pub fn get_physical_device_memory_properties2(
+        &self,
+        phys: *const c_void,
+        mem_props2: *mut VkPhysicalDeviceMemoryProperties2,
+    ) -> VkResult {
+        if mem_props2.is_null() {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let out = unsafe { &mut *mem_props2 };
+        self.get_physical_device_memory_properties(phys, &mut out.memory_properties)
     }
 
     pub fn get_physical_device_queue_family_properties(
@@ -1090,6 +1135,35 @@ impl VkState {
         for i in 0..to_write {
             unsafe {
                 *props_ptr.add(i) = families[i];
+            }
+        }
+        unsafe {
+            *count_ptr = to_write as u32;
+        }
+        VK_SUCCESS
+    }
+
+    pub fn get_physical_device_queue_family_properties2(
+        &self,
+        phys: *const c_void,
+        count_ptr: *mut u32,
+        props2_ptr: *mut VkQueueFamilyProperties2,
+    ) -> VkResult {
+        if self.validate_physical_device(phys).is_none() || count_ptr.is_null() {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        let families = default_queue_families();
+        if props2_ptr.is_null() {
+            unsafe {
+                *count_ptr = QUEUE_FAMILY_COUNT as u32;
+            }
+            return VK_SUCCESS;
+        }
+        let cap = unsafe { *count_ptr } as usize;
+        let to_write = cap.min(QUEUE_FAMILY_COUNT);
+        for i in 0..to_write {
+            unsafe {
+                (*props2_ptr.add(i)).queue_family_properties = families[i];
             }
         }
         unsafe {

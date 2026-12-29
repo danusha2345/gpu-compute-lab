@@ -1274,6 +1274,19 @@ extern "C" __global__ void k_hevc_enc_intra_row(
                     int sub = p_left[0];
                     for (int i = 0; i < 8; i++) p_top[i] = sub;
                     dc = (sum + 8 * sub + 8) >> 4;
+                } else if (has_top) {
+                    /* ITU-T H.265 8.4.4.2.2 Reference sample substitution:
+                     * When top is available and left is unavailable (ctu_x == 0, b == 2),
+                     * first available sample in scan order is p[0][-1] = p_top[0],
+                     * so p[-1][0..7] and p[-1][-1] are substituted with p_top[0]! */
+                    int sum = 0;
+                    for (int i = 0; i < 8; i++) {
+                        p_top[i] = s_ctu_y[oy - 1][ox + i];
+                        sum += p_top[i];
+                    }
+                    int sub = p_top[0];
+                    for (int i = 0; i < 8; i++) p_left[i] = sub;
+                    dc = (sum + 8 * sub + 8) >> 4;
                 } else {
                     /* Neither left nor top available: all ref samples = mid_val */
                     for (int i = 0; i < 8; i++) {
@@ -1358,6 +1371,14 @@ extern "C" __global__ void k_hevc_enc_intra_row(
                         sum += (ox > 0) ? ctu_c[oy + i][ox - 1] : s_left_c[oy + i];
                     }
                     /* Reference substitution: top samples = p_left[0] */
+                    dc = (sum + 4 * p0 + 4) >> 3;
+                } else if (has_top) {
+                    int sum = 0;
+                    int p0 = ctu_c[oy - 1][ox];
+                    for (int i = 0; i < 4; i++) {
+                        sum += ctu_c[oy - 1][ox + i];
+                    }
+                    /* Reference substitution: left samples = p_top[0] (ctu_x == 0, b == 2) */
                     dc = (sum + 4 * p0 + 4) >> 3;
                 }
 

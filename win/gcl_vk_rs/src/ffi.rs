@@ -2,6 +2,7 @@
 
 use core::ffi::c_void;
 
+use crate::cuda_backend::{GLOBAL_CUDA, GclCudaVtable, GclVkCudaStats};
 use crate::device_db::{AdapterProfile, parse_pci_bdf};
 use crate::dispatch::{
     lookup_device_proc, lookup_instance_proc, lookup_physical_device_proc, resolve_from_table,
@@ -14,8 +15,9 @@ use crate::state::{
 use crate::types::{
     VK_ERROR_INITIALIZATION_FAILED, VK_ERROR_INVALID_SHADER_NV, VK_ERROR_OUT_OF_HOST_MEMORY,
     VK_SUCCESS, VkBufferCopy, VkExtent3D, VkExtensionProperties, VkMemoryRequirements,
-    VkPhysicalDeviceMemoryProperties, VkPhysicalDeviceProperties, VkPhysicalDeviceProperties2,
-    VkQueueFamilyProperties, VkResult,
+    VkPhysicalDeviceFeatures, VkPhysicalDeviceFeatures2, VkPhysicalDeviceMemoryProperties,
+    VkPhysicalDeviceMemoryProperties2, VkPhysicalDeviceProperties, VkPhysicalDeviceProperties2,
+    VkQueueFamilyProperties, VkQueueFamilyProperties2, VkResult,
 };
 use crate::wsi::{
     VkMemoryWin32HandlePropertiesKHR, VkSurfaceCapabilitiesKHR, VkSurfaceFormatKHR,
@@ -218,11 +220,53 @@ pub unsafe extern "C" fn gcl_vk_get_physical_device_properties2(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_cuda_init(vtable: *const GclCudaVtable) -> u32 {
+    if vtable.is_null() {
+        return 0;
+    }
+    u32::from(GLOBAL_CUDA.init(unsafe { &*vtable }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_get_cuda_backing_stats(out_stats: *mut GclVkCudaStats) {
+    if out_stats.is_null() {
+        return;
+    }
+    unsafe {
+        *out_stats = GLOBAL_CUDA.stats();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_get_physical_device_features(
+    phys: *const c_void,
+    features: *mut VkPhysicalDeviceFeatures,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| st.get_physical_device_features(phys, features))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_get_physical_device_features2(
+    phys: *const c_void,
+    features2: *mut VkPhysicalDeviceFeatures2,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| st.get_physical_device_features2(phys, features2))
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_vk_get_physical_device_memory_properties(
     phys: *const c_void,
     mem_props: *mut VkPhysicalDeviceMemoryProperties,
 ) -> VkResult {
     GLOBAL_VK.with_lock(|st| st.get_physical_device_memory_properties(phys, mem_props))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_get_physical_device_memory_properties2(
+    phys: *const c_void,
+    mem_props2: *mut VkPhysicalDeviceMemoryProperties2,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| st.get_physical_device_memory_properties2(phys, mem_props2))
 }
 
 #[unsafe(no_mangle)]
@@ -237,6 +281,17 @@ pub unsafe extern "C" fn gcl_vk_get_physical_device_queue_family_properties(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_get_physical_device_queue_family_properties2(
+    phys: *const c_void,
+    count_ptr: *mut u32,
+    props2_ptr: *mut VkQueueFamilyProperties2,
+) -> VkResult {
+    GLOBAL_VK.with_lock(|st| {
+        st.get_physical_device_queue_family_properties2(phys, count_ptr, props2_ptr)
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_vk_create_device(
     phys: *const c_void,
     out_device: *mut *mut c_void,
@@ -246,6 +301,7 @@ pub unsafe extern "C" fn gcl_vk_create_device(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_vk_destroy_device(device: *mut c_void) {
+    GLOBAL_CUDA.on_destroy_device(device as *const c_void);
     GLOBAL_VK.with_lock(|st| st.destroy_device(device));
 }
 
@@ -270,7 +326,7 @@ pub unsafe extern "C" fn gcl_vk_allocate_memory(
     external_cap: usize,
     out_mem: *mut u64,
 ) -> VkResult {
-    GLOBAL_VK.with_lock(|st| {
+    let rc = GLOBAL_VK.with_lock(|st| {
         st.allocate_memory(
             device,
             allocation_size,
@@ -279,11 +335,17 @@ pub unsafe extern "C" fn gcl_vk_allocate_memory(
             external_cap,
             out_mem,
         )
-    })
+    });
+    if rc == VK_SUCCESS && !out_mem.is_null() {
+        let mem = unsafe { *out_mem };
+        GLOBAL_CUDA.on_allocate_memory(device, mem, allocation_size, memory_type_index);
+    }
+    rc
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_vk_free_memory(device: *const c_void, memory: u64) -> *mut u8 {
+    GLOBAL_CUDA.on_free_memory(device, memory);
     GLOBAL_VK.with_lock(|st| st.free_memory(device, memory))
 }
 
@@ -295,11 +357,17 @@ pub unsafe extern "C" fn gcl_vk_map_memory(
     size: u64,
     out_data: *mut *mut c_void,
 ) -> VkResult {
-    GLOBAL_VK.with_lock(|st| st.map_memory(device, memory, offset, size, out_data))
+    let rc = GLOBAL_VK.with_lock(|st| st.map_memory(device, memory, offset, size, out_data));
+    if rc == VK_SUCCESS && !out_data.is_null() {
+        let ptr = unsafe { *out_data };
+        GLOBAL_CUDA.on_map_memory(device, memory, offset, size, ptr);
+    }
+    rc
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_vk_unmap_memory(device: *const c_void, memory: u64) -> VkResult {
+    GLOBAL_CUDA.on_unmap_memory(device, memory);
     GLOBAL_VK.with_lock(|st| st.unmap_memory(device, memory))
 }
 
@@ -325,6 +393,7 @@ pub unsafe extern "C" fn gcl_vk_create_buffer(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_vk_destroy_buffer(device: *const c_void, buffer: u64) {
+    GLOBAL_CUDA.on_destroy_buffer(device, buffer);
     GLOBAL_VK.with_lock(|st| st.destroy_buffer(device, buffer));
 }
 
@@ -344,7 +413,11 @@ pub unsafe extern "C" fn gcl_vk_bind_buffer_memory(
     memory: u64,
     memory_offset: u64,
 ) -> VkResult {
-    GLOBAL_VK.with_lock(|st| st.bind_buffer_memory(device, buffer, memory, memory_offset))
+    let rc = GLOBAL_VK.with_lock(|st| st.bind_buffer_memory(device, buffer, memory, memory_offset));
+    if rc == VK_SUCCESS {
+        GLOBAL_CUDA.on_bind_buffer_memory(device, buffer, memory, memory_offset);
+    }
+    rc
 }
 
 #[unsafe(no_mangle)]
@@ -409,11 +482,17 @@ pub unsafe extern "C" fn gcl_vk_create_shader_module(
     code: *const u32,
     out_module: *mut u64,
 ) -> VkResult {
-    GLOBAL_VK.with_lock(|st| st.create_shader_module(device, code_size, code, out_module))
+    let rc = GLOBAL_VK.with_lock(|st| st.create_shader_module(device, code_size, code, out_module));
+    if rc == VK_SUCCESS && !out_module.is_null() {
+        let module = unsafe { *out_module };
+        GLOBAL_CUDA.on_create_shader_module(device, module, code_size, code);
+    }
+    rc
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_vk_destroy_shader_module(device: *const c_void, module: u64) {
+    GLOBAL_CUDA.on_destroy_shader_module(device, module);
     GLOBAL_VK.with_lock(|st| st.destroy_shader_module(device, module));
 }
 
@@ -446,13 +525,19 @@ pub unsafe extern "C" fn gcl_vk_create_compute_pipeline(
     layout: u64,
     out_pipeline: *mut u64,
 ) -> VkResult {
-    GLOBAL_VK.with_lock(|st| {
+    let rc = GLOBAL_VK.with_lock(|st| {
         st.create_compute_pipeline(device, shader_module, layout, out_pipeline)
-    })
+    });
+    if rc == VK_SUCCESS && !out_pipeline.is_null() {
+        let pipeline = unsafe { *out_pipeline };
+        GLOBAL_CUDA.on_create_compute_pipeline(device, shader_module, pipeline);
+    }
+    rc
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_vk_destroy_pipeline(device: *const c_void, pipeline: u64) {
+    GLOBAL_CUDA.on_destroy_pipeline(device, pipeline);
     GLOBAL_VK.with_lock(|st| st.destroy_pipeline(device, pipeline));
 }
 
@@ -477,7 +562,11 @@ pub unsafe extern "C" fn gcl_vk_allocate_command_buffers(
     count: u32,
     out_cmds: *mut *mut c_void,
 ) -> VkResult {
-    GLOBAL_VK.with_lock(|st| st.allocate_command_buffers(device, pool, count, out_cmds))
+    let rc = GLOBAL_VK.with_lock(|st| st.allocate_command_buffers(device, pool, count, out_cmds));
+    if rc == VK_SUCCESS {
+        GLOBAL_CUDA.on_allocate_command_buffers(device, count, out_cmds);
+    }
+    rc
 }
 
 #[unsafe(no_mangle)]
@@ -487,11 +576,13 @@ pub unsafe extern "C" fn gcl_vk_free_command_buffers(
     count: u32,
     cmds: *const *mut c_void,
 ) {
+    GLOBAL_CUDA.on_free_command_buffers(count, cmds);
     GLOBAL_VK.with_lock(|st| st.free_command_buffers(device, pool, count, cmds));
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_vk_begin_command_buffer(cmd: *mut c_void) -> VkResult {
+    GLOBAL_CUDA.on_begin_command_buffer(cmd);
     GLOBAL_VK.with_lock(|st| st.begin_command_buffer(cmd))
 }
 
@@ -506,6 +597,7 @@ pub unsafe extern "C" fn gcl_vk_cmd_bind_pipeline(
     bind_point: u32,
     pipeline: u64,
 ) -> VkResult {
+    GLOBAL_CUDA.on_cmd_bind_pipeline(cmd, bind_point, pipeline);
     GLOBAL_VK.with_lock(|st| st.cmd_bind_pipeline(cmd, bind_point, pipeline))
 }
 
@@ -516,6 +608,7 @@ pub unsafe extern "C" fn gcl_vk_cmd_dispatch(
     group_y: u32,
     group_z: u32,
 ) -> VkResult {
+    GLOBAL_CUDA.on_cmd_dispatch(cmd, group_x, group_y, group_z);
     GLOBAL_VK.with_lock(|st| st.cmd_dispatch(cmd, group_x, group_y, group_z))
 }
 
@@ -527,6 +620,7 @@ pub unsafe extern "C" fn gcl_vk_cmd_copy_buffer(
     region_count: u32,
     regions: *const VkBufferCopy,
 ) -> VkResult {
+    GLOBAL_CUDA.on_cmd_copy_buffer(cmd, src_buffer, dst_buffer, region_count, regions);
     GLOBAL_VK.with_lock(|st| {
         st.cmd_copy_buffer(cmd, src_buffer, dst_buffer, region_count, regions)
     })
@@ -592,7 +686,7 @@ pub unsafe extern "C" fn gcl_vk_queue_submit_batch(
     signal_sems: *const u64,
     fence: u64,
 ) -> VkResult {
-    GLOBAL_VK.with_lock(|st| {
+    let rc = GLOBAL_VK.with_lock(|st| {
         st.queue_submit_batch(
             queue,
             cmd_count,
@@ -601,17 +695,29 @@ pub unsafe extern "C" fn gcl_vk_queue_submit_batch(
             signal_sems,
             fence,
         )
-    })
+    });
+    if rc == VK_SUCCESS {
+        GLOBAL_CUDA.execute_cmd_buffers(cmd_count, cmd_buffers);
+    }
+    rc
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_vk_queue_wait_idle(queue: *const c_void) -> VkResult {
-    GLOBAL_VK.with_lock(|st| st.queue_wait_idle(queue))
+    let rc = GLOBAL_VK.with_lock(|st| st.queue_wait_idle(queue));
+    if rc == VK_SUCCESS {
+        GLOBAL_CUDA.on_wait_idle();
+    }
+    rc
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_vk_device_wait_idle(device: *const c_void) -> VkResult {
-    GLOBAL_VK.with_lock(|st| st.device_wait_idle(device))
+    let rc = GLOBAL_VK.with_lock(|st| st.device_wait_idle(device));
+    if rc == VK_SUCCESS {
+        GLOBAL_CUDA.on_wait_idle();
+    }
+    rc
 }
 
 #[unsafe(no_mangle)]
@@ -893,6 +999,7 @@ pub unsafe extern "C" fn gcl_vk_cmd_bind_descriptor_sets(
     set_count: u32,
     sets: *const u64,
 ) -> VkResult {
+    GLOBAL_CUDA.on_cmd_bind_descriptor_sets(cmd, bind_point, first_set, set_count, sets);
     GLOBAL_VK.with_lock(|st| {
         st.cmd_bind_descriptor_sets(cmd, bind_point, layout, first_set, set_count, sets)
     })
@@ -907,6 +1014,7 @@ pub unsafe extern "C" fn gcl_vk_cmd_push_constants(
     size: u32,
     values: *const u8,
 ) -> VkResult {
+    GLOBAL_CUDA.on_cmd_push_constants(cmd, offset, size, values);
     GLOBAL_VK.with_lock(|st| {
         st.cmd_push_constants(cmd, layout, stage_flags, offset, size, values)
     })

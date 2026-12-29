@@ -487,6 +487,26 @@ impl Default for VkPhysicalDeviceProperties {
 }
 
 #[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct VkPhysicalDeviceFeatures {
+    pub features: [u32; 55],
+}
+
+impl Default for VkPhysicalDeviceFeatures {
+    fn default() -> Self {
+        Self { features: [0u32; 55] }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct VkPhysicalDeviceFeatures2 {
+    pub s_type: u32,
+    pub p_next: *mut c_void,
+    pub features: VkPhysicalDeviceFeatures,
+}
+
+#[repr(C)]
 #[derive(Copy, Clone)]
 pub struct VkPhysicalDeviceProperties2 {
     pub s_type: u32,

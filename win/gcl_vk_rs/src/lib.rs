@@ -1,5 +1,6 @@
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 
+pub mod cuda_backend;
 pub mod device_db;
 pub mod dispatch;
 pub mod ffi;
@@ -2516,5 +2517,211 @@ mod tests {
         let c = (16 * 32 + 16) * 4;
         assert_eq!(&px[c..c + 4], &[0, 255, 0, 255]);
         assert_eq!(st.unmap_memory(dev, imem), VK_SUCCESS);
+    }
+
+    #[test]
+    fn test_44_physical_device_features_and_properties2_multi_vendor() {
+        use crate::types::{
+            VkPhysicalDeviceFeatures, VkPhysicalDeviceFeatures2,
+            VkPhysicalDeviceMemoryProperties2, VkQueueFamilyProperties2,
+        };
+
+        let mut st = Box::new(VkState::new());
+        let mut inst: *mut c_void = ptr::null_mut();
+        assert_eq!(st.create_instance(&mut inst), VK_SUCCESS);
+
+        let mut count = 3u32;
+        let mut devs = [ptr::null_mut::<c_void>(); 3];
+        assert_eq!(
+            st.enumerate_physical_devices(inst, &mut count, devs.as_mut_ptr()),
+            VK_SUCCESS
+        );
+        assert_eq!(count, 3);
+
+        // Verify NVIDIA, Intel Xe, and AMD GFX adapters all populate features & properties2
+        for &phys in &devs {
+            let mut feats = VkPhysicalDeviceFeatures::default();
+            assert_eq!(st.get_physical_device_features(phys, &mut feats), VK_SUCCESS);
+            assert!(feats.features.iter().all(|&v| v == 1));
+
+            let mut feats2 = VkPhysicalDeviceFeatures2 {
+                s_type: 0,
+                p_next: ptr::null_mut(),
+                features: VkPhysicalDeviceFeatures::default(),
+            };
+            assert_eq!(st.get_physical_device_features2(phys, &mut feats2), VK_SUCCESS);
+            assert!(feats2.features.features.iter().all(|&v| v == 1));
+
+            let mut mp2 = VkPhysicalDeviceMemoryProperties2 {
+                s_type: 0,
+                p_next: ptr::null_mut(),
+                memory_properties: VkPhysicalDeviceMemoryProperties::default(),
+            };
+            assert_eq!(
+                st.get_physical_device_memory_properties2(phys, &mut mp2),
+                VK_SUCCESS
+            );
+            assert_eq!(mp2.memory_properties.memory_heap_count, 2);
+            assert_eq!(mp2.memory_properties.memory_type_count, 4);
+
+            let mut qcnt = 0u32;
+            assert_eq!(
+                st.get_physical_device_queue_family_properties2(phys, &mut qcnt, ptr::null_mut()),
+                VK_SUCCESS
+            );
+            assert_eq!(qcnt, QUEUE_FAMILY_COUNT as u32);
+            let mut qprops2 = [VkQueueFamilyProperties2 {
+                s_type: 0,
+                p_next: ptr::null_mut(),
+                queue_family_properties: VkQueueFamilyProperties::default(),
+            }; QUEUE_FAMILY_COUNT];
+            assert_eq!(
+                st.get_physical_device_queue_family_properties2(
+                    phys,
+                    &mut qcnt,
+                    qprops2.as_mut_ptr()
+                ),
+                VK_SUCCESS
+            );
+            assert_eq!(qcnt, QUEUE_FAMILY_COUNT as u32);
+            assert_ne!(
+                qprops2[0].queue_family_properties.queue_flags & VK_QUEUE_GRAPHICS_BIT,
+                0
+            );
+        }
+
+        // Invalid handle / null checks
+        let mut feats = VkPhysicalDeviceFeatures::default();
+        assert_eq!(
+            st.get_physical_device_features(ptr::null(), &mut feats),
+            VK_ERROR_INITIALIZATION_FAILED
+        );
+        assert_eq!(
+            st.get_physical_device_features(devs[0], ptr::null_mut()),
+            VK_ERROR_INITIALIZATION_FAILED
+        );
+        st.destroy_instance(inst);
+    }
+
+    #[test]
+    fn test_45_cuda_backend_vram_copy_and_lifecycle() {
+        use crate::cuda_backend::{CuContext, CuDevicePtr, GclCudaVtable, GlobalCudaState};
+        use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        static MOCK_NEXT_DPTR: AtomicU64 = AtomicU64::new(0x1000_0000);
+        static MOCK_FREE_CNT: AtomicUsize = AtomicUsize::new(0);
+        static MOCK_HTOD_CNT: AtomicUsize = AtomicUsize::new(0);
+        static MOCK_DTOD_CNT: AtomicUsize = AtomicUsize::new(0);
+        static MOCK_DTOH_CNT: AtomicUsize = AtomicUsize::new(0);
+        static MOCK_SYNC_CNT: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn mock_ctx_set(_ctx: CuContext) -> i32 {
+            0
+        }
+        unsafe extern "C" fn mock_ctx_get(out: *mut CuContext) -> i32 {
+            unsafe { *out = 0xCAFE as CuContext };
+            0
+        }
+        unsafe extern "C" fn mock_ctx_sync() -> i32 {
+            MOCK_SYNC_CNT.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        unsafe extern "C" fn mock_mem_alloc(out: *mut CuDevicePtr, sz: usize) -> i32 {
+            let p = MOCK_NEXT_DPTR.fetch_add((sz as u64).max(256), Ordering::Relaxed);
+            unsafe { *out = p };
+            0
+        }
+        unsafe extern "C" fn mock_mem_free(_p: CuDevicePtr) -> i32 {
+            MOCK_FREE_CNT.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        unsafe extern "C" fn mock_htod(_dst: CuDevicePtr, _src: *const c_void, _sz: usize) -> i32 {
+            MOCK_HTOD_CNT.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        unsafe extern "C" fn mock_dtoh(dst: *mut c_void, _src: CuDevicePtr, sz: usize) -> i32 {
+            MOCK_DTOH_CNT.fetch_add(1, Ordering::Relaxed);
+            unsafe { ptr::write_bytes(dst as *mut u8, 0x5A, sz) };
+            0
+        }
+        unsafe extern "C" fn mock_dtod(_dst: CuDevicePtr, _src: CuDevicePtr, _sz: usize) -> i32 {
+            MOCK_DTOD_CNT.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+
+        static TEST_CUDA: GlobalCudaState = GlobalCudaState::new();
+        let cuda = &TEST_CUDA;
+        let vt = GclCudaVtable {
+            dev: 0,
+            ctx: 0xCAFE as CuContext,
+            f_ctx_set_current: Some(mock_ctx_set),
+            f_ctx_get_current: Some(mock_ctx_get),
+            f_ctx_sync: Some(mock_ctx_sync),
+            f_mem_alloc: Some(mock_mem_alloc),
+            f_mem_free: Some(mock_mem_free),
+            f_memcpy_htod: Some(mock_htod),
+            f_memcpy_dtoh: Some(mock_dtoh),
+            f_memcpy_dtod: Some(mock_dtod),
+            f_mod_load_data: None,
+            f_mod_unload: None,
+            f_mod_get_func: None,
+            f_launch_kernel: None,
+        };
+        assert!(cuda.init(&vt));
+
+        let dev = 0xDEAD_BEEF as *const c_void;
+        let cmd = 0x1111_2222 as *mut c_void;
+        let mut host_src = [0x11u8; 256];
+        let mut host_dst = [0x00u8; 256];
+
+        // Allocate 2 DEVICE_LOCAL memories (type 0) + 2 HOST memories (type 1, not VRAM-backed)
+        cuda.on_allocate_memory(dev, 1, 256, 0);
+        cuda.on_allocate_memory(dev, 2, 256, 0);
+        cuda.on_allocate_memory(dev, 3, 256, 1);
+        cuda.on_allocate_memory(dev, 4, 256, 1);
+        assert_eq!(cuda.stats().vram_alloc_count, 2);
+
+        // Bind buffers: 10->mem3 (host), 11->mem1 (vram), 12->mem2 (vram), 13->mem4 (host)
+        cuda.on_bind_buffer_memory(dev, 10, 3, 0);
+        cuda.on_bind_buffer_memory(dev, 11, 1, 0);
+        cuda.on_bind_buffer_memory(dev, 12, 2, 0);
+        cuda.on_bind_buffer_memory(dev, 13, 4, 0);
+
+        cuda.on_allocate_command_buffers(dev, 1, &cmd);
+        cuda.on_begin_command_buffer(cmd);
+        let r = VkBufferCopy {
+            src_offset: 0,
+            dst_offset: 0,
+            size: 128,
+        };
+        cuda.on_cmd_copy_buffer(cmd, 10, 11, 1, &r); // HtoD
+        cuda.on_cmd_copy_buffer(cmd, 11, 12, 1, &r); // DtoD
+        cuda.on_cmd_copy_buffer(cmd, 12, 13, 1, &r); // DtoH
+
+        cuda.execute_cb_with(
+            cmd,
+            |_d, _s, _b| None,
+            |_d, mem| match mem {
+                3 => Some((host_src.as_mut_ptr(), host_src.len())),
+                4 => Some((host_dst.as_mut_ptr(), host_dst.len())),
+                _ => None,
+            },
+        );
+        cuda.on_wait_idle();
+
+        let st = cuda.stats();
+        assert_eq!(st.cuda_active, 1);
+        assert_eq!(st.vram_alloc_count, 2);
+        assert_eq!(st.htod_count, 1);
+        assert_eq!(st.dtod_count, 1);
+        assert_eq!(st.dtoh_count, 1);
+        assert_eq!(st.sync_count, 1);
+        assert_eq!(&host_dst[..128], &[0x5Au8; 128]);
+        assert_eq!(&host_dst[128..], &[0x00u8; 128]);
+
+        // Destroy device frees both VRAM allocations
+        let before_free = MOCK_FREE_CNT.load(Ordering::Relaxed);
+        cuda.on_destroy_device(dev);
+        assert_eq!(MOCK_FREE_CNT.load(Ordering::Relaxed) - before_free, 2);
     }
 }

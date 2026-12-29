@@ -227,9 +227,11 @@ pub const fn skip_sad_y(qp: i32, rc_mode: u32) -> i32 {
         return if qp <= 24 {
             512
         } else if qp <= 32 {
-            1024
+            896
+        } else if qp <= 38 {
+            1152
         } else {
-            2048
+            1408
         };
     }
     if qp <= 30 {
@@ -243,7 +245,7 @@ pub const fn skip_sad_y(qp: i32, rc_mode: u32) -> i32 {
 
 /// Computes initial QP from target bitrate, frame rate, and frame size (integer-safe equivalent of C `double` thresholds).
 ///
-/// Exact thresholds: `bpp >= 0.4 -> 18`, `>= 0.15 -> 24`, `>= 0.06 -> 30`, else `36`.
+/// Exact thresholds: `bpp >= 0.4 -> 18`, `>= 0.15 -> 24`, `>= 0.06 -> 30`, `>= 0.012 -> 32`, else `36`.
 #[inline]
 pub const fn init_qp_from_bitrate(
     avg_bitrate: u32,
@@ -263,15 +265,17 @@ pub const fn init_qp_from_bitrate(
         (30u128, 1u128)
     };
     // bpp = avg_bitrate * fps_den / (fps_num * pixels)
-    // Compare using cross-multiplication against 40/100, 15/100, 6/100 to avoid float in no_std.
-    let lhs = (avg_bitrate as u128) * fd_u * 100;
+    // Compare using cross-multiplication against 400/1000, 150/1000, 60/1000, 12/1000 to avoid float in no_std.
+    let lhs = (avg_bitrate as u128) * fd_u * 1000;
     let denom = fn_u * pixels;
-    if lhs >= denom * 40 {
+    if lhs >= denom * 400 {
         18
-    } else if lhs >= denom * 15 {
+    } else if lhs >= denom * 150 {
         24
-    } else if lhs >= denom * 6 {
+    } else if lhs >= denom * 60 {
         30
+    } else if lhs >= denom * 12 {
+        32
     } else {
         36
     }
@@ -602,8 +606,9 @@ mod tests {
         assert_eq!(skip_sad_y(10, 0), 128);
         assert_eq!(skip_sad_y(16, 1), 128);
         assert_eq!(skip_sad_y(24, 1), 512);
-        assert_eq!(skip_sad_y(25, 1), 1024);
-        assert_eq!(skip_sad_y(33, 1), 2048);
+        assert_eq!(skip_sad_y(25, 1), 896);
+        assert_eq!(skip_sad_y(33, 1), 1152);
+        assert_eq!(skip_sad_y(39, 1), 1408);
         assert_eq!(skip_sad_y(24, 0), 512);
         assert_eq!(skip_sad_y(30, 0), 512);
         assert_eq!(skip_sad_y(31, 0), 640);
@@ -617,7 +622,9 @@ mod tests {
         assert_eq!(init_qp_from_bitrate(25_000_000, 30, 1, 1920, 1080), 18); // ~0.402 bpp
         assert_eq!(init_qp_from_bitrate(10_000_000, 30, 1, 1920, 1080), 24); // ~0.161 bpp
         assert_eq!(init_qp_from_bitrate(4_000_000, 30, 1, 1920, 1080), 30); // ~0.064 bpp
-        assert_eq!(init_qp_from_bitrate(2_000_000, 30, 1, 1920, 1080), 36); // ~0.032 bpp
+        assert_eq!(init_qp_from_bitrate(2_000_000, 30, 1, 1920, 1080), 32); // ~0.032 bpp
+        assert_eq!(init_qp_from_bitrate(4_000_000, 30, 1, 3840, 2160), 32); // ~0.016 bpp (4K 4M)
+        assert_eq!(init_qp_from_bitrate(2_000_000, 30, 1, 3840, 2160), 36); // ~0.008 bpp
     }
 
     #[test]

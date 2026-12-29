@@ -231,8 +231,6 @@ typedef struct {
     uint32_t pending_tag;
     int cache_cfg;
     int shmem_cfg;
-    int limits_init;
-    size_t limits[16];
     int sticky_err;
     uint8_t stream_attr_apw[32];
     int stream_sync_policy;
@@ -1044,19 +1042,53 @@ extern int32_t gcl_cuda_rs_um_qmd_build_node(uint32_t *qmd, size_t qmd_words, co
 extern void gcl_cuda_rs_bloom_add(uint64_t *bloom, uint64_t h);
 extern int32_t gcl_cuda_rs_bloom_may_have(const uint64_t *bloom, uint64_t h);
 extern size_t gcl_cuda_rs_peer_chunk(size_t remaining, size_t stride, int32_t pinned, size_t max_chunk);
-typedef struct { int32_t cc_major, cc_minor, max_threads_per_sm, max_smem_per_sm, max_smem_optin, max_blocks_per_sm; } gcl_rs_arch_profile;
-typedef struct { int32_t clk_khz, mclk_khz, sm_count, bus_width, l2_bytes, max_threads_per_sm, max_smem_per_sm, max_smem_optin, max_blocks_per_sm, cc_major, cc_minor; uint32_t bdf; } gcl_rs_dev_attr_info;
+typedef struct {
+    uint16_t vendor_id, device_id;
+    uint32_t arch_family;
+    int32_t cc_major, cc_minor, sm_count, l2_bytes, bus_width, clk_khz, mclk_khz;
+    int32_t max_threads_per_sm, max_smem_per_sm, max_smem_optin, max_blocks_per_sm;
+    int32_t warp_size, native_wavefront_size, reserved_smem_per_block, async_engine_count, cluster_launch_supported;
+    uint64_t default_vram_bytes;
+    uint8_t dev_name[96];
+} gcl_rs_hw_profile;
+typedef struct {
+    int32_t clk_khz, mclk_khz, sm_count, bus_width, l2_bytes;
+    int32_t max_threads_per_sm, max_smem_per_sm, max_smem_optin, max_blocks_per_sm;
+    int32_t cc_major, cc_minor;
+    uint16_t vendor_id, device_id;
+    uint32_t bdf;
+} gcl_rs_device_caps;
+typedef struct {
+    int32_t maxThreadsPerBlock, maxThreadsDim[3], maxGridSize[3];
+    int32_t sharedMemPerBlock, totalConstantMemory, SIMDWidth, memPitch, regsPerBlock, clockRate, textureAlign;
+} gcl_rs_dev_prop;
 typedef struct { uint32_t action, prog_id, grid_x, block_x, param_bytes, pad; uint8_t params[32]; } gcl_rs_fuse_plan;
 typedef struct { uint64_t st_value, st_size, sec_offset, sec_size; uint32_t sec_type; uint16_t st_shndx; uint8_t st_info, is_constant3; } gcl_rs_elf64_sym;
 typedef char gcl_rs_kparam_size_check[(sizeof(gcl_kparam) == 6) ? 1 : -1];
-typedef char gcl_rs_arch_profile_size_check[(sizeof(gcl_rs_arch_profile) == 24) ? 1 : -1];
-typedef char gcl_rs_dev_attr_info_size_check[(sizeof(gcl_rs_dev_attr_info) == 48) ? 1 : -1];
+typedef char gcl_rs_device_caps_size_check[(sizeof(gcl_rs_device_caps) == 52) ? 1 : -1];
+typedef char gcl_rs_dev_prop_size_check[(sizeof(gcl_rs_dev_prop) == 56) ? 1 : -1];
 typedef char gcl_rs_fuse_plan_size_check[(sizeof(gcl_rs_fuse_plan) == 56) ? 1 : -1];
 typedef char gcl_rs_elf64_sym_size_check[(sizeof(gcl_rs_elf64_sym) == 40) ? 1 : -1];
-extern int32_t gcl_cuda_rs_arch_profile_for_boot0(uint32_t boot0, gcl_rs_arch_profile *out_prof);
-extern int32_t gcl_cuda_rs_format_gpu_name(uint16_t vid, uint16_t did, uint8_t *out_buf, size_t out_cap, int32_t *out_clk_khz, int32_t *out_mclk_khz);
+extern int32_t gcl_rs_device_resolve_profile(uint16_t vid, uint16_t did, uint32_t boot0, int32_t hw_sm, int32_t hw_l2, int32_t hw_bus, int32_t is_wddm, int32_t is_mock, gcl_rs_hw_profile *out);
+extern int32_t gcl_rs_device_get_attribute(const gcl_rs_device_caps *caps, int32_t attrib, int32_t *out_val);
+extern int32_t gcl_rs_device_get_properties(const gcl_rs_device_caps *caps, gcl_rs_dev_prop *out_prop);
+extern int32_t gcl_rs_device_make_uuid(uint32_t bdf, uint8_t *out_uuid);
+extern int32_t gcl_rs_device_get_luid(int32_t is_wddm, uint64_t wddm_luid, uint32_t bdf, uint32_t dev_ord, uint8_t *out_luid, uint32_t *out_node_mask);
+extern int32_t gcl_rs_device_find_by_pci_bus_id(const uint8_t *pci_bus_id, const uint64_t *bdfs, int32_t ndevs, int32_t *out_dev);
+extern int32_t gcl_rs_device_can_access_peer(int32_t src, int32_t dst, uint32_t src_boot0, uint32_t dst_boot0, uint64_t dst_bar1_pa, uint64_t dst_bar1_base, uint64_t dst_bar1_bytes, int32_t env_override);
+extern int32_t gcl_rs_device_get_p2p_attribute(int32_t src, int32_t dst, uint32_t src_boot0, uint32_t dst_boot0, uint64_t dst_bar1_pa, uint64_t dst_bar1_base, uint64_t dst_bar1_bytes, int32_t env_override, int32_t attrib, int32_t *out_val);
+extern int32_t gcl_rs_ctx_get_limit(int32_t dev, int32_t ndevs, int32_t limit, size_t *out_val);
+extern int32_t gcl_rs_ctx_set_limit(int32_t dev, int32_t ndevs, int32_t l2_bytes, int32_t limit, size_t value);
+extern int32_t gcl_rs_cls_set(int32_t dev, uint64_t key, uint64_t val, uint64_t dtor);
+extern int32_t gcl_rs_cls_remove(int32_t dev, uint64_t key);
+extern int32_t gcl_rs_cls_get(int32_t dev, uint64_t key, uint64_t *out_val);
+extern int32_t gcl_rs_et_d408_digest(uint32_t dver, uint32_t rver, uint32_t pid, uint32_t tid, uint64_t mod_ptr, uint64_t etp_ptr, uint64_t fn1_ptr, uint64_t a1, const uint64_t *bdfs, int32_t ndevs, uint8_t *out_digest);
+extern int32_t gcl_rs_fill_dev_resource(int32_t sm_count, int32_t res_type, uint8_t *out_res);
+extern size_t gcl_rs_occ_available_dyn_smem(int32_t max_smem_per_sm, int32_t max_smem_optin, uint32_t static_smem, int32_t num_blocks, int32_t block_size);
+extern int32_t gcl_rs_occ_max_potential_cluster_size(int32_t cc_major, int32_t cc_minor);
+extern int32_t gcl_rs_occ_max_active_clusters(int32_t sm_count, int32_t active_blocks_per_sm);
+extern size_t gcl_rs_device_tex1d_linear_max_width(int32_t cc_major, int32_t format, int32_t num_channels);
 extern int32_t gcl_cuda_rs_format_pci_bus_id(uint32_t bdf, uint8_t *out_buf, size_t out_cap);
-extern int32_t gcl_cuda_rs_make_device_luid(uint32_t domain, uint32_t bus, uint32_t dev, uint32_t func, uint32_t ordinal, uint8_t *out_luid);
 extern uint32_t gcl_cuda_rs_gfx_register(int32_t dev, uint32_t kind, uint64_t host_handle, uint64_t backing_ptr, size_t backing_size, uint64_t backing_array, uint32_t flags, uint64_t *out_handle);
 extern uint32_t gcl_cuda_rs_gfx_set_map_flags(uint64_t res_handle, uint32_t flags);
 extern uint32_t gcl_cuda_rs_gfx_map_resources(const uint64_t *handles, uint32_t count);
@@ -1064,7 +1096,6 @@ extern uint32_t gcl_cuda_rs_gfx_unmap_resources(const uint64_t *handles, uint32_
 extern uint32_t gcl_cuda_rs_gfx_unregister(uint64_t res_handle);
 extern uint32_t gcl_cuda_rs_gfx_get_mapped_pointer(uint64_t res_handle, uint64_t *out_ptr, size_t *out_size);
 extern uint32_t gcl_cuda_rs_gfx_get_subresource_mapped_array(uint64_t res_handle, uint32_t array_idx, uint32_t mip_idx, uint64_t *out_array);
-extern int32_t gcl_cuda_rs_device_get_attribute(const gcl_rs_dev_attr_info *info, int32_t attrib);
 extern int32_t gcl_cuda_rs_calc_occupancy_blocks(int32_t max_thr, int32_t max_blk, int32_t max_smem, uint32_t regs, uint32_t static_smem, int32_t block_size, uint64_t dynamic_smem);
 extern uint32_t gcl_cuda_rs_elf64_populate_sym_bloom(const uint8_t *elf, size_t elf_len, uint64_t *bloom2);
 extern int32_t gcl_cuda_rs_elf64_find_symbol(const uint8_t *elf, size_t elf_len, const uint8_t *name, size_t name_len, gcl_rs_elf64_sym *out_sym);
@@ -1091,20 +1122,8 @@ extern int32_t gcl_cuda_rs_uva_lookup_host(int32_t dev, uint64_t host_ptr, uint6
 extern int32_t gcl_cuda_rs_uva_lookup_gpu(int32_t dev, uint64_t gpu_va, uint64_t len, uint64_t *out_host_ptr, uint32_t *out_flags);
 extern int32_t gcl_cuda_rs_uva_bounds(uint64_t *out_host_lo, uint64_t *out_host_hi, uint64_t *out_port_gpu_lo, uint64_t *out_port_gpu_hi);
 
-typedef struct {
-    int32_t src_dev;
-    int32_t dst_dev;
-    uint64_t dst_bar1_pa;
-    uint64_t dst_bar1_mapped_base;
-    uint64_t dst_bar1_mapped_bytes;
-    int32_t env_override;
-} gcl_rs_peer_caps_in;
-typedef char gcl_rs_peer_caps_in_size_check[(sizeof(gcl_rs_peer_caps_in) == 40) ? 1 : -1];
-extern int32_t gcl_cuda_rs_peer_can_access(const gcl_rs_peer_caps_in *inp);
-extern int32_t gcl_cuda_rs_peer_get_attribute(const gcl_rs_peer_caps_in *inp, int32_t attrib, int32_t *out_val);
 extern int32_t gcl_cuda_rs_peer_import_offset(uint64_t vram_pa, uint64_t len, uint64_t bar1_pa, uint64_t bar1_mapped_base, uint64_t bar1_mapped_bytes, uint32_t src_slot, uint32_t dst_slot, uint64_t *out_peer_pa);
 extern uint64_t gcl_cuda_rs_alloc_prefer_bar1(uint64_t bytesize, int32_t ndevs, uint64_t peer_enabled_mask, int32_t peer_prefer_bar1, uint64_t bar1_mapped_bytes, uint64_t vram_bytes);
-extern int32_t gcl_cuda_rs_peer_p2p_supported(uint32_t boot0);
 
 typedef struct {
     uint32_t wait_flags;
@@ -3409,6 +3428,32 @@ static int gcl_kmdf_index(const char *value) {
     return value[0] - '0';
 }
 
+static void gcl_apply_hw_profile(gcl_drv_dev *dc, const gcl_rs_hw_profile *p) {
+    dc->cc_major = p->cc_major;
+    dc->cc_minor = p->cc_minor;
+    dc->sm_count = p->sm_count;
+    dc->l2_bytes = p->l2_bytes;
+    dc->bus_width = p->bus_width;
+    dc->clk_khz = p->clk_khz;
+    dc->mclk_khz = p->mclk_khz;
+    dc->max_threads_per_sm = p->max_threads_per_sm;
+    dc->max_smem_per_sm = p->max_smem_per_sm;
+    dc->max_smem_optin = p->max_smem_optin;
+    dc->max_blocks_per_sm = p->max_blocks_per_sm;
+    memcpy(dc->dev_name, p->dev_name, sizeof(dc->dev_name));
+}
+
+static gcl_rs_device_caps gcl_make_dev_caps(const gcl_drv_dev *d) {
+    gcl_rs_device_caps c = {
+        d->clk_khz, d->mclk_khz, d->sm_count, d->bus_width, d->l2_bytes,
+        d->max_threads_per_sm, d->max_smem_per_sm, d->max_smem_optin, d->max_blocks_per_sm,
+        d->cc_major, d->cc_minor,
+        (uint16_t)(d->pci_id & 0xFFFFU), (uint16_t)((d->pci_id >> 16) & 0xFFFFU),
+        (uint32_t)d->bdf
+    };
+    return c;
+}
+
 DLLEXPORT CUresult cuInit(unsigned int Flags) {
     (void)Flags;
     if (nlog_enabled()) {
@@ -3509,24 +3554,11 @@ DLLEXPORT CUresult cuInit(unsigned int Flags) {
                     dc->l2_bytes = (int)(uint32_t)rep[5];
                     dc->bus_width = (int)(uint32_t)rep[6];
                 }
-                uint32_t chip = (dc->boot0 >> 20) & 0x1FFU;
                 uint16_t vid = (uint16_t)(dc->pci_id & 0xFFFFU);
                 uint16_t did = (uint16_t)((dc->pci_id >> 16) & 0xFFFFU);
-                /* Compute capability & SM microarchitecture limits from PMC_BOOT_0 */
-                gcl_rs_arch_profile ap = {0};
-                gcl_cuda_rs_arch_profile_for_boot0(dc->boot0, &ap);
-                dc->cc_major = ap.cc_major; dc->cc_minor = ap.cc_minor;
-                dc->max_threads_per_sm = ap.max_threads_per_sm;
-                dc->max_smem_per_sm = ap.max_smem_per_sm;
-                dc->max_smem_optin = ap.max_smem_optin;
-                dc->max_blocks_per_sm = ap.max_blocks_per_sm;
-                int def_clk = 1700000, def_mclk = 9500000;
-                gcl_cuda_rs_format_gpu_name(vid, did, (uint8_t *)dc->dev_name, sizeof(dc->dev_name), &def_clk, &def_mclk);
-                dc->clk_khz = def_clk;
-                dc->mclk_khz = def_mclk;
-                if (dc->sm_count <= 0) dc->sm_count = 68;
-                if (dc->l2_bytes <= 0) dc->l2_bytes = 4194304;
-                if (dc->bus_width <= 0) dc->bus_width = 256;
+                gcl_rs_hw_profile hp = {0};
+                gcl_rs_device_resolve_profile(vid, did, dc->boot0, dc->sm_count, dc->l2_bytes, dc->bus_width, 0, 0, &hp);
+                gcl_apply_hw_profile(dc, &hp);
                 NLOG("[nvcuda] dev=%d '%s' boot0=0x%08x pci=%04x:%04x cc=%d.%d sm=%d l2=%dKiB bus=%dbit vram=%lluMiB\n",
                      g_ndevs, dc->dev_name, dc->boot0, vid, did, dc->cc_major, dc->cc_minor,
                      dc->sm_count, dc->l2_bytes / 1024, dc->bus_width,
@@ -3577,58 +3609,9 @@ DLLEXPORT CUresult cuInit(unsigned int Flags) {
                           ((uint64_t)(wd->pci_func & 0x7U));
                 dc->boot0 = wd->boot0;
                 dc->pci_id = ((uint32_t)wd->device_id << 16) | (uint32_t)wd->vendor_id;
-                gcl_rs_arch_profile ap = {0};
-                gcl_cuda_rs_arch_profile_for_boot0(dc->boot0, &ap);
-                dc->cc_major = (ap.cc_major > 0) ? ap.cc_major : 8;
-                dc->cc_minor = (ap.cc_major > 0) ? ap.cc_minor : 6;
-                dc->max_threads_per_sm = (ap.max_threads_per_sm > 0) ? ap.max_threads_per_sm : 1536;
-                dc->max_smem_per_sm = (ap.max_smem_per_sm > 0) ? ap.max_smem_per_sm : 102400;
-                dc->max_smem_optin = (ap.max_smem_optin > 0) ? ap.max_smem_optin : 101376;
-                dc->max_blocks_per_sm = (ap.max_blocks_per_sm > 0) ? ap.max_blocks_per_sm : 16;
-                int def_clk = 1700000, def_mclk = 9500000;
-                gcl_cuda_rs_format_gpu_name(
-                    wd->vendor_id, wd->device_id,
-                    (uint8_t *)dc->dev_name, sizeof(dc->dev_name),
-                    &def_clk, &def_mclk);
-                dc->clk_khz = (def_clk > 0) ? def_clk : 1700000;
-                dc->mclk_khz = (def_mclk > 0) ? def_mclk : 9500000;
-                switch (wd->device_id) {
-                case 0x2204U: /* RTX 3090 */
-                case 0x2203U: /* RTX 3090 Ti */
-                    dc->sm_count = 82;
-                    dc->l2_bytes = 6291456;
-                    dc->bus_width = 384;
-                    break;
-                case 0x2206U: /* RTX 3080 */
-                case 0x2216U: /* RTX 3080 LHR */
-                    dc->sm_count = 68;
-                    dc->l2_bytes = 5242880;
-                    dc->bus_width = 320;
-                    break;
-                case 0x2208U: /* RTX 3080 Ti */
-                    dc->sm_count = 80;
-                    dc->l2_bytes = 6291456;
-                    dc->bus_width = 384;
-                    break;
-                case 0x2684U: /* RTX 4090 */
-                    dc->sm_count = 128;
-                    dc->l2_bytes = 75497472;
-                    dc->bus_width = 384;
-                    break;
-                case 0x2B85U: /* RTX 5090 */
-                    dc->sm_count = 170;
-                    dc->l2_bytes = 100663296;
-                    dc->bus_width = 512;
-                    break;
-                default:
-                    dc->sm_count = 68;
-                    dc->l2_bytes = 4194304;
-                    dc->bus_width = 256;
-                    break;
-                }
-                if (dc->sm_count < 16) dc->sm_count = 16;
-                if (dc->bus_width < 128) dc->bus_width = 128;
-                if (dc->l2_bytes < 2097152) dc->l2_bytes = 2097152;
+                gcl_rs_hw_profile hp = {0};
+                gcl_rs_device_resolve_profile(wd->vendor_id, wd->device_id, dc->boot0, 0, 0, 0, 1, 0, &hp);
+                gcl_apply_hw_profile(dc, &hp);
                 if (!dc->dev_cs_init) {
                     InitializeCriticalSection(&dc->dev_cs);
                     dc->dev_cs_init = 1;
@@ -3668,23 +3651,13 @@ DLLEXPORT CUresult cuInit(unsigned int Flags) {
                 dc->ce2_ready = 1;
                 dc->wddm_luid = 0x4743000001000001ULL;
                 dc->hw_ready = 1ULL;
-                dc->vram_bytes = 24ULL << 30;
                 dc->bar1_len = 256ULL << 20;
                 dc->bdf = 0x0100ULL;
-                dc->boot0 = 0x172000A1U;
-                dc->pci_id = 0x220410DEU;
-                dc->cc_major = 8;
-                dc->cc_minor = 6;
-                dc->max_threads_per_sm = 1536;
-                dc->max_smem_per_sm = 102400;
-                dc->max_smem_optin = 101376;
-                dc->max_blocks_per_sm = 16;
-                dc->sm_count = 82;
-                dc->l2_bytes = 6291456;
-                dc->bus_width = 384;
-                dc->clk_khz = 1695000;
-                dc->mclk_khz = 9751000;
-                snprintf(dc->dev_name, sizeof(dc->dev_name), "NVIDIA GeForce RTX 3090 (GCL6 Mock WDDM)");
+                gcl_rs_hw_profile hp = {0};
+                gcl_rs_device_resolve_profile(0, 0, 0, 0, 0, 0, 1, 1, &hp);
+                dc->vram_bytes = hp.default_vram_bytes;
+                dc->pci_id = ((uint32_t)hp.device_id << 16) | (uint32_t)hp.vendor_id;
+                gcl_apply_hw_profile(dc, &hp);
                 InitializeCriticalSection(&dc->dev_cs);
                 dc->dev_cs_init = 1;
                 InitializeCriticalSection(&dc->um_cs);
@@ -3756,21 +3729,18 @@ DLLEXPORT CUresult cuDeviceGetAttribute(int *pi, int attrib, CUdevice dev) {
     static volatile LONG g_attr_redir_cnt = 0;
     if (!pi || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
     ALOG("[after] cuDeviceGetAttribute(dev=%d, attr=%d)\n", dev, attrib);
-    const gcl_drv_dev *d = &g_devs[dev];
-    gcl_rs_dev_attr_info info = {
-        d->clk_khz, d->mclk_khz, d->sm_count, d->bus_width, d->l2_bytes,
-        d->max_threads_per_sm, d->max_smem_per_sm, d->max_smem_optin, d->max_blocks_per_sm,
-        d->cc_major, d->cc_minor, (uint32_t)d->bdf
-    };
-    *pi = gcl_cuda_rs_device_get_attribute(&info, attrib);
-    if (attrib == 50 /* CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID */) {
-        *pi = (int)((d->bdf >> 16) & 0xFFFFU);
-    }
+    gcl_rs_device_caps caps = gcl_make_dev_caps(&g_devs[dev]);
+    CUresult rc = (CUresult)gcl_rs_device_get_attribute(&caps, attrib, pi);
     if (InterlockedIncrement(&g_attr_redir_cnt) <= 20) {
         gcl_nvcuda_redir_log("cuDeviceGetAttribute(dev=%d, attr=%d) -> %d", dev, attrib, *pi);
     }
     ALOG("[after] attr(%d) -> %d\n", attrib, *pi);
-    return CUDA_SUCCESS;
+    return rc;
+}
+DLLEXPORT CUresult cuDeviceGetProperties(void *prop, CUdevice dev) {
+    if (!prop || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
+    gcl_rs_device_caps caps = gcl_make_dev_caps(&g_devs[dev]);
+    return (CUresult)gcl_rs_device_get_properties(&caps, (gcl_rs_dev_prop *)prop);
 }
 DLLEXPORT CUresult cuDeviceGetPCIBusId(char *pciBusId, int len, CUdevice dev) {
     if (!pciBusId || len <= 0 || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
@@ -3780,14 +3750,7 @@ DLLEXPORT CUresult cuDeviceGetPCIBusId(char *pciBusId, int len, CUdevice dev) {
 }
 DLLEXPORT CUresult cuDeviceGetUuid(uint8_t *uuid, CUdevice dev) {
     if (!uuid || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
-    memset(uuid, 0, 16);
-    memcpy(uuid, "GCL6WIN-", 8);
-    /* GCL6 slot identity, PCI domain 0. KMDF indices and CUDA ordinals
-       can change across rebinds and single-board enumeration. */
-    uint32_t bdf = (uint32_t)g_devs[dev].bdf;
-    uuid[14] = (uint8_t)(bdf >> 8);
-    uuid[15] = (uint8_t)bdf;
-    return CUDA_SUCCESS;
+    return (CUresult)gcl_rs_device_make_uuid((uint32_t)g_devs[dev].bdf, uuid);
 }
 DLLEXPORT CUresult cuDeviceGetUuid_v2(uint8_t *uuid, CUdevice dev) { return cuDeviceGetUuid(uuid, dev); }
 DLLEXPORT CUresult cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
@@ -3942,40 +3905,16 @@ DLLEXPORT CUresult cuCtxSynchronize(void) {
         return (CUresult)g_devs[g_cur_dev].sticky_err;
     return r;
 }
-static void gcl_init_dev_limits(gcl_drv_dev *dc) {
-    if (dc->limits_init) return;
-    dc->limits_init = 1;
-    dc->limits[0] = 1024;    /* CU_LIMIT_STACK_SIZE */
-    dc->limits[1] = 1048576; /* CU_LIMIT_PRINTF_FIFO_SIZE */
-    dc->limits[2] = 8388608; /* CU_LIMIT_MALLOC_HEAP_SIZE */
-    dc->limits[3] = 2;       /* CU_LIMIT_DEV_RUNTIME_SYNC_DEPTH */
-    dc->limits[4] = 2048;    /* CU_LIMIT_DEV_RUNTIME_PENDING_LAUNCH_COUNT */
-    dc->limits[5] = 128;     /* CU_LIMIT_MAX_L2_FETCH_GRANULARITY */
-    dc->limits[6] = 0;       /* CU_LIMIT_PERSISTING_L2_CACHE_SIZE */
-}
 DLLEXPORT CUresult cuCtxGetLimit(size_t *pvalue, int limit) {
-    if (!pvalue || limit < 0 || limit >= 16 || !g_ndevs) return CUDA_ERROR_INVALID_VALUE;
-    gcl_drv_dev *dc = &g_devs[g_cur_dev];
-    gcl_init_dev_limits(dc);
-    *pvalue = dc->limits[limit];
-    return CUDA_SUCCESS;
+    return (CUresult)gcl_rs_ctx_get_limit(g_cur_dev, g_ndevs, limit, pvalue);
 }
 DLLEXPORT CUresult cuCtxSetLimit(int limit, size_t value) {
-    if (limit < 0 || limit >= 16 || !g_ndevs) return CUDA_ERROR_INVALID_VALUE;
-    gcl_drv_dev *dc = &g_devs[g_cur_dev];
-    gcl_init_dev_limits(dc);
-    if (limit == 6 /* CU_LIMIT_PERSISTING_L2_CACHE_SIZE */) {
-        if (qpc_prof_on()) {
-            InterlockedIncrement64(&g_qp_l2p_cnt);
-            if ((LONG64)value > g_qp_l2p_max) g_qp_l2p_max = (LONG64)value;
-        }
-        if (dc->l2_bytes > 0) {
-            size_t max_p = (size_t)dc->l2_bytes / 2U;
-            if (value > max_p) return CUDA_ERROR_INVALID_VALUE;
-        }
+    int l2 = (g_cur_dev >= 0 && g_cur_dev < g_ndevs) ? g_devs[g_cur_dev].l2_bytes : 0;
+    if (limit == 6 && qpc_prof_on()) {
+        InterlockedIncrement64(&g_qp_l2p_cnt);
+        if ((LONG64)value > g_qp_l2p_max) g_qp_l2p_max = (LONG64)value;
     }
-    dc->limits[limit] = value;
-    return CUDA_SUCCESS;
+    return (CUresult)gcl_rs_ctx_set_limit(g_cur_dev, g_ndevs, l2, limit, value);
 }
 
 /* ===== Memory API ===== */
@@ -8512,18 +8451,10 @@ DLLEXPORT CUresult cuDeviceCanAccessPeer(int *canAccessPeer, CUdevice dev, CUdev
     if (dev != peerDev && g_devs[peerDev].bar1_pa != 0ULL) {
         gcl_ensure_bar1_win(peerDev);
     }
-    gcl_rs_peer_caps_in inp = {
-        dev, peerDev, g_devs[peerDev].bar1_pa,
-        g_devs[peerDev].bar1_mapped_base, g_devs[peerDev].bar1_mapped_bytes,
-        gcl_peer_env_override()
-    };
-    int can = gcl_cuda_rs_peer_can_access(&inp);
-    if (can && g_devs[dev].boot0 && g_devs[peerDev].boot0) {
-        if (!gcl_cuda_rs_peer_p2p_supported(g_devs[dev].boot0) ||
-            !gcl_cuda_rs_peer_p2p_supported(g_devs[peerDev].boot0)) {
-            can = 0;
-        }
-    }
+    int can = gcl_rs_device_can_access_peer(
+        dev, peerDev, g_devs[dev].boot0, g_devs[peerDev].boot0,
+        g_devs[peerDev].bar1_pa, g_devs[peerDev].bar1_mapped_base, g_devs[peerDev].bar1_mapped_bytes,
+        gcl_peer_env_override());
     *canAccessPeer = can;
     gcl_nvcuda_redir_log("cuDeviceCanAccessPeer(dev=%d, peer=%d) -> rc=0 can=%d", dev, peerDev, can);
     return CUDA_SUCCESS;
@@ -8533,16 +8464,11 @@ DLLEXPORT CUresult cuCtxEnablePeerAccess(CUcontext peerCtx, unsigned int Flags) 
     int cur_dev = g_cur_dev;
     if (!peerCtx || Flags || peer_dev < 0 || peer_dev >= g_ndevs || peer_dev == cur_dev) return CUDA_ERROR_INVALID_VALUE;
     gcl_ensure_bar1_win(peer_dev);
-    gcl_rs_peer_caps_in inp = {
-        cur_dev, peer_dev, g_devs[peer_dev].bar1_pa,
-        g_devs[peer_dev].bar1_mapped_base, g_devs[peer_dev].bar1_mapped_bytes,
-        gcl_peer_env_override()
-    };
-    if (!gcl_cuda_rs_peer_can_access(&inp)) return (CUresult)217; /* CUDA_ERROR_PEER_ACCESS_UNSUPPORTED */
-    if (g_devs[cur_dev].boot0 && g_devs[peer_dev].boot0 &&
-        (!gcl_cuda_rs_peer_p2p_supported(g_devs[cur_dev].boot0) ||
-         !gcl_cuda_rs_peer_p2p_supported(g_devs[peer_dev].boot0))) {
-        return (CUresult)217;
+    if (!gcl_rs_device_can_access_peer(
+            cur_dev, peer_dev, g_devs[cur_dev].boot0, g_devs[peer_dev].boot0,
+            g_devs[peer_dev].bar1_pa, g_devs[peer_dev].bar1_mapped_base, g_devs[peer_dev].bar1_mapped_bytes,
+            gcl_peer_env_override())) {
+        return (CUresult)217; /* CUDA_ERROR_PEER_ACCESS_UNSUPPORTED */
     }
     if (g_devs[cur_dev].peer_enabled_mask & (1ULL << peer_dev)) {
         g_devs[cur_dev].peer_prefer_bar1 = 1;
@@ -8685,113 +8611,21 @@ static int et_s6_impl(uint64_t a0, uint64_t a1, uint64_t a2) {
     return 0;
 }
 
-static const uint8_t g_md2_s[256] = {
-    41,46,67,201,162,216,124,1,61,54,84,161,236,240,6,19,
-    98,167,5,243,192,199,115,140,152,147,43,217,188,76,130,202,
-    30,155,87,60,253,212,224,22,103,66,111,24,138,23,229,18,
-    190,78,196,214,218,158,222,73,160,251,245,142,187,47,238,122,
-    169,104,121,145,21,178,7,63,148,194,16,137,11,34,95,33,
-    128,127,93,154,90,144,50,39,53,62,204,231,191,247,151,3,
-    255,25,48,179,72,165,181,209,215,94,146,42,172,86,170,198,
-    79,184,56,210,150,164,125,182,118,252,107,226,156,116,4,241,
-    69,157,112,89,100,113,135,32,134,91,207,101,230,45,168,2,
-    27,96,37,173,174,176,185,246,28,70,97,105,52,64,126,15,
-    85,71,163,35,221,81,175,58,195,92,249,206,186,197,234,38,
-    44,83,13,110,133,40,132,9,211,223,205,244,65,129,77,82,
-    106,220,55,200,108,193,171,250,36,225,123,8,12,189,177,74,
-    120,136,149,139,227,99,232,109,233,203,213,254,59,0,29,57,
-    242,239,183,14,102,88,208,228,166,119,114,248,235,117,75,10,
-    49,68,80,180,143,237,31,26,219,153,141,51,159,17,131,20
-};
-typedef struct { uint8_t X[48], C[16], pos, L; } gcl_md2_ctx;
-static void gcl_md2_init(gcl_md2_ctx *c) { memset(c, 0, sizeof(*c)); }
-static void gcl_md2_update(gcl_md2_ctx *c, const uint8_t *data, size_t len) {
-    for (size_t i = 0; i < len; i++) {
-        uint8_t b = data[i];
-        c->X[16 + c->pos] = b;
-        c->X[32 + c->pos] = (uint8_t)(b ^ c->X[c->pos]);
-        c->L = (uint8_t)(c->C[c->pos] ^ g_md2_s[b ^ c->L]);
-        c->C[c->pos] = c->L;
-        c->pos = (uint8_t)((c->pos + 1) & 15);
-        if (c->pos == 0) {
-            uint8_t t = 0;
-            for (int r = 0; r < 18; r++) {
-                for (int j = 0; j < 48; j++) {
-                    c->X[j] = (uint8_t)(c->X[j] ^ g_md2_s[t]);
-                    t = c->X[j];
-                }
-                t = (uint8_t)(t + r);
-            }
-        }
-    }
-}
-static void gcl_md2_final(gcl_md2_ctx *c, uint8_t out[16]) {
-    uint8_t pad = (uint8_t)(16 - c->pos);
-    for (uint8_t i = 0; i < pad; i++) gcl_md2_update(c, &pad, 1);
-    uint8_t chk[16];
-    memcpy(chk, c->C, 16);
-    gcl_md2_update(c, chk, 16);
-    memcpy(out, c->X, 16);
-}
-
 static HMODULE g_self_hmod = NULL;
 static const void *g_et_6bd5[25];
 static const void *g_et_d408[25];
 static int et_d408_s1(uint64_t a0, uint64_t a1, uint64_t a2) {
-    static const uint8_t ktbl[64] = {
-        0x6B,0xCF,0x32,0x0F,0xA4,0x49,0xD3,0xA8,0x33,0xF8,0xD0,0x8E,0x12,0x4E,0xA8,0x00,
-        0xEB,0x94,0x2C,0x8F,0x34,0x49,0xDE,0xF6,0xBF,0x29,0x91,0x20,0xC7,0x65,0xF6,0xBA,
-        0x78,0x5C,0x66,0x27,0xA7,0xB2,0x73,0x92,0xDB,0x22,0x1E,0x20,0x14,0x6F,0x87,0xFF,
-        0xA5,0xC3,0x18,0x01,0x66,0x64,0xA5,0x0E,0x70,0x51,0x52,0xA7,0x80,0x4B,0xDF,0xEF
-    };
     if (!a2) return 0;
-    uint8_t key[16] = { 0 };
-    uint8_t idx = 0x0D, st = 0x8B;
-    do {
-        uint8_t a = ktbl[idx], b = ktbl[idx + 16], c = ktbl[idx + 32], d = ktbl[idx + 48];
-        uint8_t dl = (uint8_t)(b ^ a ^ st);
-        uint8_t r9 = (uint8_t)(d ^ c ^ b);
-        st = (uint8_t)~(st ^ r9);
-        key[dl >> 4] = r9;
-        idx = (uint8_t)(dl & 0x0F);
-    } while (idx != 0x0D);
-
-    uint8_t hdr[48];
-    uint32_t dver = (uint32_t)GCL_CUDA_DRIVER_VERSION, rver = (uint32_t)a0;
-    uint32_t pid = GetCurrentProcessId(), tid = GetCurrentThreadId();
-    uint64_t mod = (uint64_t)(uintptr_t)g_et_6bd5;
-    uint64_t etp = (uint64_t)(uintptr_t)g_et_d408;
-    uint64_t fn1 = (uint64_t)(uintptr_t)et_d408_s1;
-    memcpy(hdr + 0x00, &dver, 4);
-    memcpy(hdr + 0x04, &rver, 4);
-    memcpy(hdr + 0x08, &pid, 4);
-    memcpy(hdr + 0x0C, &tid, 4);
-    memcpy(hdr + 0x10, &mod, 8);
-    memcpy(hdr + 0x18, &etp, 8);
-    memcpy(hdr + 0x20, &fn1, 8);
-    memcpy(hdr + 0x28, &a1, 8);
-
-    gcl_md2_ctx mc;
-    gcl_md2_init(&mc);
-    uint8_t ipad[16], opad[16], inner[16];
-    for (int i = 0; i < 16; i++) { ipad[i] = (uint8_t)(key[i] ^ 0x36); opad[i] = (uint8_t)(key[i] ^ 0x5C); }
-    gcl_md2_update(&mc, ipad, 16);
-    gcl_md2_update(&mc, hdr, 48);
-    for (int d = 0; d < g_ndevs; d++) {
-        uint8_t devblk[28] = { 0 };
-        cuDeviceGetUuid(devblk, d);
-        uint32_t dom = 0, bus = (uint32_t)((g_devs[d].bdf >> 8) & 0xff), dev = (uint32_t)((g_devs[d].bdf >> 3) & 0x1f);
-        memcpy(devblk + 16, &dom, 4);
-        memcpy(devblk + 20, &bus, 4);
-        memcpy(devblk + 24, &dev, 4);
-        gcl_md2_update(&mc, devblk, 28);
-    }
-    gcl_md2_final(&mc, inner);
-    gcl_md2_init(&mc);
-    gcl_md2_update(&mc, opad, 16);
-    gcl_md2_update(&mc, inner, 16);
-    gcl_md2_final(&mc, (uint8_t *)(uintptr_t)a2);
-    NLOG("[et] d408 slot=1 ver=0x%x devs=%d\n", rver, g_ndevs);
+    uint64_t bdfs[GCL_MAX_DEVS];
+    int n = (g_ndevs < GCL_MAX_DEVS) ? g_ndevs : GCL_MAX_DEVS;
+    for (int d = 0; d < n; d++) bdfs[d] = g_devs[d].bdf;
+    gcl_rs_et_d408_digest(
+        (uint32_t)GCL_CUDA_DRIVER_VERSION, (uint32_t)a0,
+        GetCurrentProcessId(), GetCurrentThreadId(),
+        (uint64_t)(uintptr_t)g_et_6bd5, (uint64_t)(uintptr_t)g_et_d408,
+        (uint64_t)(uintptr_t)et_d408_s1, a1,
+        bdfs, n, (uint8_t *)(uintptr_t)a2);
+    NLOG("[et] d408 slot=1 ver=0x%x devs=%d\n", (uint32_t)a0, g_ndevs);
     return 0;
 }
 
@@ -8884,75 +8718,14 @@ static int et_misc_s2(uint64_t a0, uint64_t a1, uint64_t a2) {
 }
 
 /* Context-Local Storage (CU_ETID_ContextLocalStorage: c693336e-1121-df11-a8c3-68f355d89593) */
-#define GCL_MAX_CLS 1024
-typedef struct {
-    int used;
-    int dev;
-    uint64_t key;
-    uint64_t val;
-    uint64_t dtor;
-} gcl_cls_entry;
-static gcl_cls_entry g_cls[GCL_MAX_CLS];
-
 static int et_c693_set(uint64_t ctx, uint64_t key, uint64_t val, uint64_t dtor) {
-    int dev = ctx_to_dev((CUcontext)(uintptr_t)ctx);
-    int free_idx = -1;
-    if (g_cs_init) EnterCriticalSection(&g_cs);
-    for (int i = 0; i < GCL_MAX_CLS; i++) {
-        if (g_cls[i].used) {
-            if (g_cls[i].dev == dev && g_cls[i].key == key) {
-                g_cls[i].val = val;
-                g_cls[i].dtor = dtor;
-                if (g_cs_init) LeaveCriticalSection(&g_cs);
-                return CUDA_SUCCESS;
-            }
-        } else if (free_idx < 0) {
-            free_idx = i;
-        }
-    }
-    if (free_idx < 0) {
-        if (g_cs_init) LeaveCriticalSection(&g_cs);
-        return CUDA_ERROR_OUT_OF_MEMORY;
-    }
-    g_cls[free_idx].used = 1;
-    g_cls[free_idx].dev = dev;
-    g_cls[free_idx].key = key;
-    g_cls[free_idx].val = val;
-    g_cls[free_idx].dtor = dtor;
-    if (g_cs_init) LeaveCriticalSection(&g_cs);
-    return CUDA_SUCCESS;
+    return gcl_rs_cls_set(ctx_to_dev((CUcontext)(uintptr_t)ctx), key, val, dtor);
 }
-
 static int et_c693_rem(uint64_t ctx, uint64_t key) {
-    int dev = ctx_to_dev((CUcontext)(uintptr_t)ctx);
-    if (g_cs_init) EnterCriticalSection(&g_cs);
-    for (int i = 0; i < GCL_MAX_CLS; i++) {
-        if (g_cls[i].used && g_cls[i].dev == dev && g_cls[i].key == key) {
-            g_cls[i].used = 0;
-            g_cls[i].key = 0;
-            g_cls[i].val = 0;
-            g_cls[i].dtor = 0;
-            break;
-        }
-    }
-    if (g_cs_init) LeaveCriticalSection(&g_cs);
-    return CUDA_SUCCESS;
+    return gcl_rs_cls_remove(ctx_to_dev((CUcontext)(uintptr_t)ctx), key);
 }
-
 static int et_c693_get(uint64_t out_ptr, uint64_t ctx, uint64_t key) {
-    if (!out_ptr) return CUDA_ERROR_INVALID_VALUE;
-    int dev = ctx_to_dev((CUcontext)(uintptr_t)ctx);
-    if (g_cs_init) EnterCriticalSection(&g_cs);
-    for (int i = 0; i < GCL_MAX_CLS; i++) {
-        if (g_cls[i].used && g_cls[i].dev == dev && g_cls[i].key == key) {
-            *(uint64_t *)(uintptr_t)out_ptr = g_cls[i].val;
-            if (g_cs_init) LeaveCriticalSection(&g_cs);
-            return CUDA_SUCCESS;
-        }
-    }
-    if (g_cs_init) LeaveCriticalSection(&g_cs);
-    *(uint64_t *)(uintptr_t)out_ptr = 0;
-    return CUDA_ERROR_NOT_FOUND;
+    return gcl_rs_cls_get(ctx_to_dev((CUcontext)(uintptr_t)ctx), key, (uint64_t *)(uintptr_t)out_ptr);
 }
 
 static const void *g_et_c693[25] = {
@@ -9380,59 +9153,29 @@ DLLEXPORT CUresult cuCtxGetStreamPriorityRange(int *least, int *greatest) {
 }
 DLLEXPORT CUresult cuDeviceGetLuid(char *luid, unsigned int *nodeMask, CUdevice dev) {
     if (!luid || !nodeMask || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
-    if (g_devs[dev].is_wddm && g_devs[dev].wddm_luid != 0ULL) {
-        memcpy(luid, &g_devs[dev].wddm_luid, 8);
-        *nodeMask = 1U;
-        return CUDA_SUCCESS;
-    }
-    uint32_t bdf = (uint32_t)g_devs[dev].bdf;
-    uint32_t domain = (bdf >> 16) & 0xFFFFU;
-    uint32_t bus    = (bdf >> 8) & 0xFFU;
-    uint32_t pdev   = (bdf >> 3) & 0x1FU;
-    uint32_t pfn    = bdf & 0x7U;
-    CUresult rc = (CUresult)gcl_cuda_rs_make_device_luid(domain, bus, pdev, pfn, (uint32_t)dev, (uint8_t *)luid);
-    if (rc != CUDA_SUCCESS) return rc;
-    *nodeMask = 1U;
-    return CUDA_SUCCESS;
+    return (CUresult)gcl_rs_device_get_luid(
+        g_devs[dev].is_wddm, g_devs[dev].wddm_luid, (uint32_t)g_devs[dev].bdf, (uint32_t)dev,
+        (uint8_t *)luid, (uint32_t *)nodeMask);
 }
 DLLEXPORT CUresult cuDeviceGetByPCIBusId(CUdevice *dev, const char *pciBusId) {
     if (!dev || !pciBusId || !g_ndevs) return CUDA_ERROR_INVALID_DEVICE;
-    unsigned int d = 0, b = 0, dv = 0, fn = 0;
-    int ok = 0;
-    if (sscanf(pciBusId, "%x:%x:%x.%x", &d, &b, &dv, &fn) == 4) ok = 1;
-    else if (sscanf(pciBusId, "%x:%x.%x", &b, &dv, &fn) == 3) { d = 0; ok = 1; }
-    if (!ok) return CUDA_ERROR_INVALID_VALUE;
-    if (d != 0) return CUDA_ERROR_INVALID_DEVICE;
-    for (int i = 0; i < g_ndevs; i++) {
-        unsigned int cb = (unsigned int)((g_devs[i].bdf >> 8) & 0xffU);
-        unsigned int cd = (unsigned int)((g_devs[i].bdf >> 3) & 0x1fU);
-        unsigned int cf = (unsigned int)(g_devs[i].bdf & 0x7U);
-        if (cb == b && cd == dv && cf == fn) {
-            *dev = i;
-            NLOG("[nvcuda] cuDeviceGetByPCIBusId('%s') -> %d\n", pciBusId, i);
-            return CUDA_SUCCESS;
-        }
-    }
-    NLOG("[nvcuda] cuDeviceGetByPCIBusId('%s') -> NOT FOUND\n", pciBusId);
-    return CUDA_ERROR_INVALID_DEVICE;
+    uint64_t bdfs[GCL_MAX_DEVS];
+    int n = (g_ndevs < GCL_MAX_DEVS) ? g_ndevs : GCL_MAX_DEVS;
+    for (int i = 0; i < n; i++) bdfs[i] = g_devs[i].bdf;
+    CUresult rc = (CUresult)gcl_rs_device_find_by_pci_bus_id((const uint8_t *)pciBusId, bdfs, n, dev);
+    if (rc == CUDA_SUCCESS) NLOG("[nvcuda] cuDeviceGetByPCIBusId('%s') -> %d\n", pciBusId, *dev);
+    else NLOG("[nvcuda] cuDeviceGetByPCIBusId('%s') -> NOT FOUND\n", pciBusId);
+    return rc;
 }
 DLLEXPORT CUresult cuDeviceGetP2PAttribute(int *value, int attrib, CUdevice src, CUdevice dst) {
     if (!value || src < 0 || src >= g_ndevs || dst < 0 || dst >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
     if (src != dst && g_devs[dst].bar1_pa != 0ULL) {
         gcl_ensure_bar1_win(dst);
     }
-    gcl_rs_peer_caps_in inp = {
-        src, dst, g_devs[dst].bar1_pa,
-        g_devs[dst].bar1_mapped_base, g_devs[dst].bar1_mapped_bytes,
-        gcl_peer_env_override()
-    };
-    CUresult r = (CUresult)gcl_cuda_rs_peer_get_attribute(&inp, attrib, value);
-    if (r == CUDA_SUCCESS && attrib == 2 && *value && g_devs[src].boot0 && g_devs[dst].boot0 &&
-        (!gcl_cuda_rs_peer_p2p_supported(g_devs[src].boot0) ||
-         !gcl_cuda_rs_peer_p2p_supported(g_devs[dst].boot0))) {
-        *value = 0;
-    }
-    return r;
+    return (CUresult)gcl_rs_device_get_p2p_attribute(
+        src, dst, g_devs[src].boot0, g_devs[dst].boot0,
+        g_devs[dst].bar1_pa, g_devs[dst].bar1_mapped_base, g_devs[dst].bar1_mapped_bytes,
+        gcl_peer_env_override(), attrib, value);
 }
 DLLEXPORT CUresult cuMemHostAlloc(void **pp, size_t bytesize, unsigned int flags) {
     if (!pp || (flags & ~0x07U) != 0U) return CUDA_ERROR_INVALID_VALUE;
@@ -13339,8 +13082,19 @@ DLLEXPORT CUresult cuStreamGetCaptureInfo_v2(CUstream hStream, int *captureStatu
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuOccupancyAvailableDynamicSMemPerBlock(size_t *dynamicSmemSize, CUfunction func, int numBlocks, int blockSize) {
-    (void)func; (void)numBlocks; (void)blockSize;
-    if (dynamicSmemSize) *dynamicSmemSize = 49152;
+    if (!dynamicSmemSize) return CUDA_ERROR_INVALID_VALUE;
+    int dev = (g_cur_dev >= 0 && g_cur_dev < g_ndevs) ? g_cur_dev : 0;
+    uint32_t static_smem = 0;
+    if (func) {
+        gcl_rs_func_info fi;
+        if (gcl_cuda_rs_mod_func_get_info((uint64_t)(uintptr_t)func, &fi) == CUDA_SUCCESS) {
+            if (fi.dev >= 0 && fi.dev < g_ndevs) dev = fi.dev;
+            static_smem = fi.shmem;
+        }
+    }
+    int max_smem = (g_ndevs > 0) ? g_devs[dev].max_smem_per_sm : 0;
+    int max_optin = (g_ndevs > 0) ? g_devs[dev].max_smem_optin : 0;
+    *dynamicSmemSize = gcl_rs_occ_available_dyn_smem(max_smem, max_optin, static_smem, numBlocks, blockSize);
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuLibraryGetGlobal(CUdeviceptr *dptr, size_t *bytes, CUmodule lib, const char *name) {
@@ -13434,7 +13188,8 @@ DLLEXPORT CUresult cuOccupancyMaxPotentialClusterSize(int *clusterSize, CUfuncti
     (void)func; (void)config;
     if (!clusterSize) return CUDA_ERROR_INVALID_VALUE;
     int cc_maj = (g_cur_dev >= 0 && g_cur_dev < g_ndevs) ? g_devs[g_cur_dev].cc_major : 8;
-    *clusterSize = (cc_maj >= 9) ? 8 : 1;
+    int cc_min = (g_cur_dev >= 0 && g_cur_dev < g_ndevs) ? g_devs[g_cur_dev].cc_minor : 6;
+    *clusterSize = gcl_rs_occ_max_potential_cluster_size(cc_maj, cc_min);
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuOccupancyMaxActiveClusters(int *numClusters, CUfunction func, const void *config) {
@@ -13444,8 +13199,8 @@ DLLEXPORT CUresult cuOccupancyMaxActiveClusters(int *numClusters, CUfunction fun
     size_t smem = c ? (size_t)c->smem : 0;
     int blks = 1;
     cuOccupancyMaxActiveBlocksPerMultiprocessor(&blks, func, bs, smem);
-    int sms = (g_cur_dev >= 0 && g_cur_dev < g_ndevs && g_devs[g_cur_dev].sm_count > 0) ? g_devs[g_cur_dev].sm_count : 1;
-    *numClusters = (blks > 0 ? blks : 1) * sms;
+    int sms = (g_cur_dev >= 0 && g_cur_dev < g_ndevs) ? g_devs[g_cur_dev].sm_count : 1;
+    *numClusters = gcl_rs_occ_max_active_clusters(sms, blks);
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuMemHostGetFlags(unsigned int *pFlags, void *p) {
@@ -13486,8 +13241,9 @@ DLLEXPORT CUresult cuMemAllocPitch(CUdeviceptr *dptr, size_t *pPitch, size_t Wid
     return cuMemAlloc_v2(dptr, pitch * Height);
 }
 DLLEXPORT CUresult cuDeviceGetTexture1DLinearMaxWidth(size_t *maxWidth, int format, int numChannels, CUdevice dev) {
-    (void)format; (void)numChannels; (void)dev;
-    if (maxWidth) *maxWidth = 134217728ULL;
+    if (!maxWidth) return CUDA_ERROR_INVALID_VALUE;
+    int cc_maj = (dev >= 0 && dev < g_ndevs) ? g_devs[dev].cc_major : 8;
+    *maxWidth = gcl_rs_device_tex1d_linear_max_width(cc_maj, format, numChannels);
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuFlushGPUDirectRDMAWrites(int target, int scope) {
@@ -14747,20 +14503,7 @@ DLLEXPORT CUresult cuTensorMapReplaceAddress(void *tm, void *ga) {
 /* CUDA 12.4-13.x Green Contexts & Device Resources (universal SM resource query for cuBLAS 13.x+) */
 static CUresult gcl_fill_dev_resource(int dev, void *res, int type) {
     if (!res || dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
-    if (type == 1 /* CU_DEV_RESOURCE_TYPE_SM */) {
-        uint8_t *p = (uint8_t *)res;
-        memset(p, 0, 120);
-        *(uint32_t *)(p + 0) = 1U; /* CU_DEV_RESOURCE_TYPE_SM */
-        /* CUdevResource_st: type(4) + _internal_padding[92] -> CUdevSmResource at offset 96 */
-        uint32_t sm = (g_devs[dev].sm_count > 0) ? (uint32_t)g_devs[dev].sm_count : 16U;
-        *(uint32_t *)(p + 96)  = sm; /* smCount */
-        *(uint32_t *)(p + 100) = 2U; /* minSmPartitionSize */
-        *(uint32_t *)(p + 104) = 2U; /* smCoscheduledAlignment */
-        *(uint32_t *)(p + 108) = 0U; /* flags */
-        *(uint32_t *)(p + 112) = 0U; /* localityDomainId */
-        return CUDA_SUCCESS;
-    }
-    return CUDA_ERROR_NOT_SUPPORTED;
+    return (CUresult)gcl_rs_fill_dev_resource(g_devs[dev].sm_count, type, (uint8_t *)res);
 }
 DLLEXPORT CUresult cuDeviceGetDevResource(CUdevice dev, void *res, int type) { return gcl_fill_dev_resource(dev, res, type); }
 DLLEXPORT CUresult cuCtxGetDevResource(CUcontext ctx, void *res, int type) { return gcl_fill_dev_resource(ctx_to_dev(ctx), res, type); }
@@ -16735,6 +16478,7 @@ static const struct gcl_sym g_syms[] = {
     { "cuDeviceTotalMem_v2", (void *)cuDeviceTotalMem_v2 },
     { "cuDeviceComputeCapability", (void *)cuDeviceComputeCapability },
     { "cuDeviceGetAttribute", (void *)cuDeviceGetAttribute },
+    { "cuDeviceGetProperties", (void *)cuDeviceGetProperties },
     { "cuDeviceGetPCIBusId", (void *)cuDeviceGetPCIBusId },
     { "cuDeviceGetUuid", (void *)cuDeviceGetUuid_v2 },
     { "cuDeviceGetUuid_v2", (void *)cuDeviceGetUuid_v2 },

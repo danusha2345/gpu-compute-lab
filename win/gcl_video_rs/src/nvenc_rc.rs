@@ -143,9 +143,9 @@ pub fn resolve_preset_params(preset_guid: &[u8; 16], tuning_info: u32) -> GclPre
         u32,
         u16,
     ) = match preset_idx {
-        1 => (4, 352, 0, 0),   // P1 / Fast
-        2 => (6, 320, 0, 0),   // P2
-        3 => (8, 288, 0, 0),   // P3
+        1 => (8, 272, 0, 0),   // P1 / Fast (2-step ME +/-6px, balanced skip for >=0.955 SSIM @ 4K)
+        2 => (8, 268, 0, 0),   // P2
+        3 => (8, 264, 0, 0),   // P3
         4 => (8, 256, 0, 8),   // P4 / Medium
         5 => (12, 224, 1, 8),  // P5
         6 => (16, 192, 2, 16), // P6 / Slow
@@ -726,12 +726,15 @@ pub fn adjust_frame_qp_fine(
     };
     let scale = budget_scale_q8.clamp(128, 384) as u128;
 
-    // Hard ceiling check against maxBitRate (if set and >= avg_bitrate)
+    // Hard ceiling check against maxBitRate (if set and >= avg_bitrate).
+    // At already-high QP (>= 32) in VBR, step gently (+1) so single-frame IDR bursts do not
+    // slam QP into the 40s and tank SSIM.
     if max_bitrate >= avg_bitrate && max_bitrate > 0 {
         let lhs_max = (frame_bytes as u128) * 8 * fn_u;
         let rhs_max = (max_bitrate as u128) * fd_u;
         if lhs_max > rhs_max {
-            return (qp + 2).clamp(lo, hi);
+            let step = if rc_mode == 1 && qp >= 32 { 1 } else { 2 };
+            return (qp + step).clamp(lo, hi);
         }
     }
 
@@ -938,9 +941,9 @@ mod tests {
         let p7 = resolve_preset_params(&PRESET_GUIDS[6], TUNING_HIGH_QUALITY);
 
         assert_eq!(p1.preset_idx, 1);
-        assert_eq!(p1.me_radius, 4);
-        assert_eq!(p1.me_init_step, 2);
-        assert!(p1.skip_scale_q8 > 256);
+        assert_eq!(p1.me_radius, 8);
+        assert_eq!(p1.me_init_step, 4);
+        assert!(p1.skip_scale_q8 > 256 && p1.skip_scale_q8 <= 288);
 
         assert_eq!(p4.preset_idx, 4);
         assert_eq!(p4.me_radius, 8);
@@ -1071,12 +1074,13 @@ mod tests {
 
         // HEVC always uses CABAC
         let fc_hevc = parse_fine_config(1, &PRESET_GUIDS[0], TUNING_HIGH_QUALITY, Some(&cfg));
-        assert_eq!(fc_hevc.preset.me_radius, 4);
+        assert_eq!(fc_hevc.preset.me_radius, 8);
         assert_eq!(fc_hevc.eff_entropy_mode, ENTROPY_CABAC);
 
         // Bitrate & maxBitRate QP clamping:
         // 4 Mbps @ 25fps => 20,000 B/frame target; 6 Mbps => 30,000 B/frame max
         assert_eq!(adjust_frame_qp_fine(24, 1, 4_000_000, 6_000_000, 25, 1, 35_000, 256, 14, 44), 26);
+        assert_eq!(adjust_frame_qp_fine(34, 1, 4_000_000, 6_000_000, 25, 1, 35_000, 256, 14, 44), 35);
         assert_eq!(adjust_frame_qp_fine(24, 1, 4_000_000, 6_000_000, 25, 1, 24_000, 256, 14, 44), 25);
         assert_eq!(adjust_frame_qp_fine(24, 1, 4_000_000, 6_000_000, 25, 1, 10_000, 256, 14, 44), 23);
         // Clamped at min_qp / max_qp

@@ -475,10 +475,11 @@ typedef struct {
     uint64_t va;
     uint64_t size;
     uint64_t phys_pa_off;
+    uint64_t drv_handle;
     uint32_t target_access;
     int32_t needs_ioctl;
 } gcl_rs_vmm_update_step;
-typedef char gcl_rs_vmm_update_step_size_check[(sizeof(gcl_rs_vmm_update_step) == 40) ? 1 : -1];
+typedef char gcl_rs_vmm_update_step_size_check[(sizeof(gcl_rs_vmm_update_step) == 48) ? 1 : -1];
 
 typedef struct {
     uint32_t alloc_type;
@@ -4022,12 +4023,29 @@ static int gcl_zero_small_alloc_on(void) {
 static void gcl_ensure_bar1_win(int dev) {
     if (dev < 0 || dev >= g_ndevs) return;
     if (g_devs[dev].bar1_win_queried || g_devs[dev].h == INVALID_HANDLE_VALUE) return;
+    if (g_devs[dev].is_wddm && !g_devs[dev].hw_ready) {
+        uint64_t bhdr[8] = { GCL6_MAGIC, GCL6_OP_HW_BOOT, 0, 0, 0, 0, 0, 0 }, brep[8] = { 0 };
+        GCL6_REQ_PKT bpkt = { (uint64_t)(uintptr_t)bhdr, 64, 0, (uint64_t)(uintptr_t)brep, 64, 0, 0, 0, 0 };
+        DWORD bret = 0;
+        if (gcl_ioctl(g_devs[dev].h, IOCTL_GCL6_REQ, &bpkt, sizeof(bpkt), &bpkt, sizeof(bpkt), &bret, NULL) && brep[2]) {
+            g_devs[dev].hw_ready = 1ULL;
+        }
+    }
+    if (g_devs[dev].bar1_pa == 0ULL) {
+        uint64_t ihdr[8] = { GCL6_MAGIC, GCL6_OP_HW_INFO, 0ULL, 0, 0, 0, 0, 0 }, irep[8] = { 0 };
+        GCL6_REQ_PKT ipkt = { (uint64_t)(uintptr_t)ihdr, 64, 0, (uint64_t)(uintptr_t)irep, 64, 0, 0, 0, 0 };
+        DWORD iret = 0;
+        if (gcl_ioctl(g_devs[dev].h, IOCTL_GCL6_REQ, &ipkt, sizeof(ipkt), &ipkt, sizeof(ipkt), &iret, NULL)) {
+            if (irep[5]) g_devs[dev].bar1_pa = irep[5];
+            if (irep[6]) g_devs[dev].bar1_len = irep[6];
+        }
+    }
     ensure_um_doorbell(dev);
     uint64_t hdr[8] = { GCL6_MAGIC, GCL6_OP_HW_INFO, 1ULL, 0, 0, 0, 0, 0 }, rep[8] = { 0 };
     GCL6_REQ_PKT pkt = { (uint64_t)(uintptr_t)hdr, 64, 0, (uint64_t)(uintptr_t)rep, 64, 0, 0, 0, 0 };
     DWORD ret = 0;
-    g_devs[dev].bar1_win_queried = 1;
     if (gcl_ioctl(g_devs[dev].h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &ret, NULL) && rep[5] == 1ULL) {
+        g_devs[dev].bar1_win_queried = 1;
         g_devs[dev].bar1_mapped_base = rep[2];
         g_devs[dev].bar1_mapped_bytes = rep[3];
         NLOG("[nvcuda] dev%d BAR1 window: vram_pa=0x%llx len=%llu MiB root=0x%llx diag=0x%llx\n",
@@ -8448,7 +8466,7 @@ static int32_t gcl_peer_env_override(void) {
 }
 DLLEXPORT CUresult cuDeviceCanAccessPeer(int *canAccessPeer, CUdevice dev, CUdevice peerDev) {
     if (!canAccessPeer || dev < 0 || dev >= g_ndevs || peerDev < 0 || peerDev >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
-    if (dev != peerDev && g_devs[peerDev].bar1_pa != 0ULL) {
+    if (dev != peerDev) {
         gcl_ensure_bar1_win(peerDev);
     }
     int can = gcl_rs_device_can_access_peer(
@@ -9169,7 +9187,7 @@ DLLEXPORT CUresult cuDeviceGetByPCIBusId(CUdevice *dev, const char *pciBusId) {
 }
 DLLEXPORT CUresult cuDeviceGetP2PAttribute(int *value, int attrib, CUdevice src, CUdevice dst) {
     if (!value || src < 0 || src >= g_ndevs || dst < 0 || dst >= g_ndevs) return CUDA_ERROR_INVALID_VALUE;
-    if (src != dst && g_devs[dst].bar1_pa != 0ULL) {
+    if (src != dst) {
         gcl_ensure_bar1_win(dst);
     }
     return (CUresult)gcl_rs_device_get_p2p_attribute(
@@ -9574,7 +9592,7 @@ static CUresult vmm_apply_step(const gcl_rs_vmm_update_step *step) {
     DWORD ret = 0;
     if (step->target_access) {
         hdr[1] = GCL6_OP_VMM_MAP;
-        hdr[3] = step->phys_pa_off;
+        hdr[3] = dc->is_wddm ? step->drv_handle : step->phys_pa_off;
         hdr[4] = step->size;
     }
     pkt.hdr_ptr = (uint64_t)(uintptr_t)hdr; pkt.hdr_bytes = sizeof(hdr);

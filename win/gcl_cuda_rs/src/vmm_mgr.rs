@@ -59,6 +59,7 @@ pub struct VmmUpdateStep {
     pub va: u64,
     pub size: u64,
     pub phys_pa_off: u64,
+    pub drv_handle: u64,
     pub target_access: u32,
     pub needs_ioctl: i32,
 }
@@ -77,7 +78,7 @@ const _: () = {
     assert!(align_of::<VmmAccessDesc>() == 4);
     assert!(size_of::<VmmReserveFreeInfo>() == 32);
     assert!(size_of::<VmmPhysReleaseOut>() == 16);
-    assert!(size_of::<VmmUpdateStep>() == 40);
+    assert!(size_of::<VmmUpdateStep>() == 48);
     assert!(size_of::<VmmAllocPropsOut>() == 16);
 };
 
@@ -525,10 +526,10 @@ impl VmmManager {
             };
             let needs_ioctl = m.access_flags != target_access;
             let ps = m.phys_slot as usize;
-            let phys_pa_off = if ps < MAX_VMM_PHYS && self.phys[ps].used {
-                self.phys[ps].phys_pa.wrapping_add(m.phys_off)
+            let (phys_pa_off, drv_handle) = if ps < MAX_VMM_PHYS && self.phys[ps].used {
+                (self.phys[ps].phys_pa.wrapping_add(m.phys_off), self.phys[ps].drv_handle)
             } else {
-                0
+                (0, 0)
             };
             *cursor = i;
             return Some(VmmUpdateStep {
@@ -537,6 +538,7 @@ impl VmmManager {
                 va: m.va,
                 size: m.size,
                 phys_pa_off,
+                drv_handle,
                 target_access,
                 needs_ioctl: i32::from(needs_ioctl),
             });
@@ -680,6 +682,7 @@ mod tests {
         while let Some(st) = mgr.next_update_op(BASE, 4 * MIB2, seen, rw, false, &mut cursor) {
             assert_eq!(st.target_access, 3);
             assert_eq!(st.needs_ioctl, 1);
+            assert!(st.drv_handle == 100 || st.drv_handle == 101);
             let rel = mgr.commit_update_op(st.map_slot, st.target_access, false);
             assert_eq!(rel.should_free, 0);
             steps += 1;

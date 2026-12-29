@@ -148,8 +148,8 @@ pub fn resolve_preset_params(preset_guid: &[u8; 16], tuning_info: u32) -> GclPre
         3 => (8, 264, 0, 0),   // P3
         4 => (8, 256, 0, 8),   // P4 / Medium
         5 => (12, 224, 1, 8),  // P5
-        6 => (16, 192, 2, 16), // P6 / Slow
-        _ => (24, 160, 2, 16), // P7 / Very Slow
+        6 => (16, 176, 2, 16), // P6 / Slow
+        _ => (24, 144, 2, 16), // P7 / Very Slow
     };
 
     let mut qp_bias: i32 = 0;

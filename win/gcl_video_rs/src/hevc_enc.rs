@@ -802,6 +802,21 @@ pub fn write_hevc_vps_sps_pps(
     fps_den: u32,
     bit_depth: i32,
 ) -> usize {
+    write_hevc_vps_sps_pps_vui(out, w, h, fps_num, fps_den, bit_depth, 0, 0, 0, 0)
+}
+
+pub fn write_hevc_vps_sps_pps_vui(
+    out: &mut [u8],
+    w: i32,
+    h: i32,
+    fps_num: u32,
+    fps_den: u32,
+    bit_depth: i32,
+    full_range: u8,
+    colour_primaries: u8,
+    transfer_characteristics: u8,
+    matrix_coeffs: u8,
+) -> usize {
     if w <= 0 || h <= 0 || out.len() < 128 {
         return 0;
     }
@@ -879,10 +894,30 @@ pub fn write_hevc_vps_sps_pps(
     bw.put(0, 1);      // long_term_ref_pics_present_flag
     bw.put(0, 1);      // sps_temporal_mvp_enabled_flag
     bw.put(0, 1);      // strong_intra_smoothing_enabled_flag
+    let has_color_desc = (colour_primaries != 0 && colour_primaries != 2)
+        || (transfer_characteristics != 0 && transfer_characteristics != 2)
+        || (matrix_coeffs != 0 && matrix_coeffs != 2);
     bw.put(1, 1);      // vui_parameters_present_flag
     bw.put(0, 1);      // aspect_ratio_info_present_flag
     bw.put(0, 1);      // overscan_info_present_flag
-    bw.put(0, 1);      // video_signal_type_present_flag
+    if has_color_desc || full_range != 0 {
+        bw.put(1, 1);  // video_signal_type_present_flag
+        bw.put(5, 3);  // video_format = 5 (unspecified)
+        bw.put(u32::from(full_range != 0), 1);  // video_full_range_flag
+        if has_color_desc {
+            let cp = if colour_primaries == 0 { 2 } else { colour_primaries };
+            let tc = if transfer_characteristics == 0 { 2 } else { transfer_characteristics };
+            let mc = if matrix_coeffs == 0 { 2 } else { matrix_coeffs };
+            bw.put(1, 1);  // colour_description_present_flag = 1
+            bw.put(u32::from(cp), 8);
+            bw.put(u32::from(tc), 8);
+            bw.put(u32::from(mc), 8);
+        } else {
+            bw.put(0, 1);  // colour_description_present_flag = 0
+        }
+    } else {
+        bw.put(0, 1);  // video_signal_type_present_flag = 0 (unspecified)
+    }
     bw.put(0, 1);      // chroma_loc_info_present_flag
     bw.put(0, 1);      // neutral_chroma_indication_flag
     bw.put(0, 1);      // field_seq_flag
@@ -1170,6 +1205,38 @@ pub unsafe extern "C" fn gcl_hevc_write_vps_sps_pps(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_hevc_write_vps_sps_pps_vui(
+    out: *mut u8,
+    cap: usize,
+    w: i32,
+    h: i32,
+    fps_num: u32,
+    fps_den: u32,
+    bit_depth: i32,
+    full_range: u8,
+    colour_primaries: u8,
+    transfer_characteristics: u8,
+    matrix_coeffs: u8,
+) -> usize {
+    if out.is_null() || cap == 0 {
+        return 0;
+    }
+    let buf = unsafe { slice::from_raw_parts_mut(out, cap) };
+    write_hevc_vps_sps_pps_vui(
+        buf,
+        w,
+        h,
+        fps_num,
+        fps_den,
+        bit_depth,
+        full_range,
+        colour_primaries,
+        transfer_characteristics,
+        matrix_coeffs,
+    )
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_hevc_encode_i_row_slice(
     out: *mut u8,
     cap: usize,
@@ -1246,6 +1313,18 @@ pub extern "C" fn gcl_hevc_query_caps_rs(cap_id: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hevc_vui_default_unspecified_and_explicit_bt709() {
+        let mut def = [0u8; 512];
+        let mut unspec = [0u8; 512];
+        let mut bt709 = [0u8; 512];
+        let n_def = write_hevc_vps_sps_pps(&mut def, 3840, 2160, 24, 1, 8);
+        let n_unspec = write_hevc_vps_sps_pps_vui(&mut unspec, 3840, 2160, 24, 1, 8, 0, 2, 2, 2);
+        let n_bt709 = write_hevc_vps_sps_pps_vui(&mut bt709, 3840, 2160, 24, 1, 8, 0, 1, 1, 1);
+        assert_eq!(&def[..n_def], &unspec[..n_unspec]);
+        assert!(n_bt709 >= n_def + 3);
+    }
 
     #[test]
     fn vps_sps_pps_8bit_and_10bit_emit_valid_nal_headers() {

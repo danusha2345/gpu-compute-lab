@@ -240,15 +240,19 @@ extern size_t gcl_enc_bitstream_buf_cap_rs(int32_t width, int32_t height);
 extern int32_t gcl_enc_validate_pic_input_rs(int32_t codec, int32_t enc_w, int32_t enc_h, uint32_t ib_w, uint32_t ib_h, uint32_t ib_fmt, uint32_t ib_pitch, uint32_t pic_fmt, int32_t pic_pitch, gcl_enc_pic_input_t *out);
 extern int32_t gcl_enc_decide_frame_step_rs(uint32_t pic_flags, int32_t has_ref, uint32_t gop_len, uint32_t frame_in_gop, int32_t frame_num, int32_t has_me_or_sad, uint32_t rc_mode, int32_t qp, int32_t qp_intra, int32_t qp_inter_p, gcl_enc_frame_step_t *out);
 extern int32_t gcl_enc_query_arch_caps_rs(uint32_t sm_major, uint32_t sm_minor, int32_t codec, uint32_t cap_id);
+extern size_t gcl_h264_write_sps_pps_vui(uint8_t *out, size_t cap, int32_t w, int32_t h, uint32_t fps_num, uint32_t fps_den, uint8_t full_range, uint8_t primaries, uint8_t transfer, uint8_t matrix);
 extern size_t gcl_hevc_write_vps_sps_pps(uint8_t *out, size_t cap, int32_t w, int32_t h, uint32_t fps_num, uint32_t fps_den, int32_t bit_depth);
+extern size_t gcl_hevc_write_vps_sps_pps_vui(uint8_t *out, size_t cap, int32_t w, int32_t h, uint32_t fps_num, uint32_t fps_den, int32_t bit_depth, uint8_t full_range, uint8_t primaries, uint8_t transfer, uint8_t matrix);
 extern size_t gcl_hevc_encode_i_row_slice(uint8_t *out, size_t cap, const int16_t *y_q, const int16_t *uv_q, int32_t mb_w, int32_t mb_h, int32_t ctu_y, int32_t qp);
 extern size_t gcl_hevc_encode_p_row_slice(uint8_t *out, size_t cap, const int16_t *y_q, const int16_t *uv_q, const uint8_t *mb_mode, const int16_t *mb_mv, int32_t mb_w, int32_t mb_h, int32_t ctu_y, int32_t qp, int32_t poc);
 extern int32_t gcl_hevc_query_caps_rs(uint32_t cap_id);
 extern size_t gcl_av1_write_seq_hdr_rs(uint8_t *out, size_t cap, uint32_t width, uint32_t height, uint32_t bit_depth);
+extern size_t gcl_av1_write_seq_hdr_vui_rs(uint8_t *out, size_t cap, uint32_t width, uint32_t height, uint32_t bit_depth, uint8_t full_range, uint8_t primaries, uint8_t transfer, uint8_t matrix);
 extern size_t gcl_av1_encode_keyframe_rs(uint8_t *out, size_t cap, const uint8_t *y_plane, const uint8_t *uv_plane, uint32_t y_stride, uint32_t uv_stride, uint32_t width, uint32_t height, uint32_t bit_depth, uint32_t q_idx, uint16_t *recon_y, uint16_t *recon_uv);
 extern size_t gcl_av1_encode_inter_frame_rs(uint8_t *out, size_t cap, const uint8_t *y_plane, const uint8_t *uv_plane, uint32_t y_stride, uint32_t uv_stride, const uint16_t *ref_y, const uint16_t *ref_uv, uint16_t *recon_y, uint16_t *recon_uv, uint32_t width, uint32_t height, uint32_t bit_depth, uint32_t q_idx);
 extern uint32_t gcl_av1_plan_tiles_rs(uint32_t width, uint32_t height, uint32_t max_threads, uint32_t *out_tile_cols_log2, uint32_t *out_tile_rows_log2);
 extern size_t gcl_av1_write_frame_hdr_rs(uint8_t *out, size_t cap, uint32_t width, uint32_t height, uint32_t bit_depth, uint32_t q_idx, int32_t is_keyframe, uint32_t tile_cols_log2, uint32_t tile_rows_log2, size_t *out_frame_obu_off);
+extern size_t gcl_av1_write_frame_hdr_vui_rs(uint8_t *out, size_t cap, uint32_t width, uint32_t height, uint32_t bit_depth, uint32_t q_idx, int32_t is_keyframe, uint32_t tile_cols_log2, uint32_t tile_rows_log2, uint8_t full_range, uint8_t primaries, uint8_t transfer, uint8_t matrix, size_t *out_frame_obu_off);
 extern size_t gcl_av1_encode_tile_rs(uint8_t *out, size_t cap, uint32_t tile_idx, uint32_t tile_cols_log2, uint32_t tile_rows_log2, const uint8_t *y_plane, const uint8_t *uv_plane, uint32_t y_stride, uint32_t uv_stride, const uint16_t *ref_y, const uint16_t *ref_uv, uint16_t *recon_y, uint16_t *recon_uv, uint32_t width, uint32_t height, uint32_t bit_depth, uint32_t q_idx, int32_t is_keyframe, uint32_t skip_scale_q8);
 extern size_t gcl_av1_assemble_frame_obu_rs(uint8_t *out, size_t cap, size_t hdr_len, size_t frame_obu_off, const uint8_t *const *tile_bufs, const size_t *tile_lens, uint32_t num_tiles);
 extern int32_t gcl_av1_query_caps_rs(uint32_t cap_id);
@@ -383,6 +387,10 @@ typedef struct {
     gcl_avenc_api av;
     int codec; /* 0=H264, 1=HEVC (GPU), 2=AV1 (native Rust) */
     int bit_depth; /* 8 or 10 */
+    uint8_t vui_full_range;
+    uint8_t vui_primaries;
+    uint8_t vui_transfer;
+    uint8_t vui_matrix;
     int hevc_poc;
     size_t hevc_ref_bytes;
     /* Native Rust AV1 encoder host buffers (double-buffered 16-bit recon + parallel tiles) */
@@ -962,6 +970,10 @@ static int NVENCAPI gcl_nvEncInitializeEncoder(void *encoder, void *initParams) 
     e->hevc_poc = 0;
     e->has_ref = 0;
     e->bit_depth = 8;
+    e->vui_full_range = 0;
+    e->vui_primaries = 0;
+    e->vui_transfer = 0;
+    e->vui_matrix = 0;
     e->hevc_ref_bytes = 0;
     memcpy(e->preset_guid, p + 0x14, 16);
     e->tuning_info = *(uint32_t *)(p + 0x88);
@@ -973,15 +985,57 @@ static int NVENCAPI gcl_nvEncInitializeEncoder(void *encoder, void *initParams) 
         e->bit_depth = 10;
     }
     if (encCfg && ((*(const uint32_t *)encCfg & 0xF0000000U) == 0x70000000U)) {
-        if (codec == 1) {
+        if (codec == 0) {
+            /* NV_ENC_CONFIG_H264::h264VUIParameters starts at encCfg + 0xF0 on x64 */
+            uint32_t vst = *(const uint32_t *)(encCfg + 0xF8);
+            uint32_t vfr = *(const uint32_t *)(encCfg + 0x100);
+            uint32_t cdp = *(const uint32_t *)(encCfg + 0x104);
+            uint32_t cp  = *(const uint32_t *)(encCfg + 0x108);
+            uint32_t tc  = *(const uint32_t *)(encCfg + 0x10C);
+            uint32_t mc  = *(const uint32_t *)(encCfg + 0x110);
+            if (vst == 1U) {
+                e->vui_full_range = (vfr == 1U) ? 1U : 0U;
+                if (cdp == 1U && cp <= 255U && tc <= 255U && mc <= 255U) {
+                    e->vui_primaries = (uint8_t)cp;
+                    e->vui_transfer  = (uint8_t)tc;
+                    e->vui_matrix    = (uint8_t)mc;
+                }
+            }
+        } else if (codec == 1) {
             uint32_t out_bd = *(const uint32_t *)(encCfg + 0x170);
             uint32_t in_bd  = *(const uint32_t *)(encCfg + 0x174);
             uint32_t bf_bd  = (*(const uint32_t *)(encCfg + 0xB8) >> 14) & 7U;
             if (out_bd == 10U || in_bd == 10U || bf_bd == 2U) e->bit_depth = 10;
+            /* NV_ENC_CONFIG_HEVC::hevcVUIParameters starts at encCfg + 0xE8 on x64 */
+            uint32_t vst = *(const uint32_t *)(encCfg + 0xF0);
+            uint32_t vfr = *(const uint32_t *)(encCfg + 0xF8);
+            uint32_t cdp = *(const uint32_t *)(encCfg + 0xFC);
+            uint32_t cp  = *(const uint32_t *)(encCfg + 0x100);
+            uint32_t tc  = *(const uint32_t *)(encCfg + 0x104);
+            uint32_t mc  = *(const uint32_t *)(encCfg + 0x108);
+            if (vst == 1U) {
+                e->vui_full_range = (vfr == 1U) ? 1U : 0U;
+                if (cdp == 1U && cp <= 255U && tc <= 255U && mc <= 255U) {
+                    e->vui_primaries = (uint8_t)cp;
+                    e->vui_transfer  = (uint8_t)tc;
+                    e->vui_matrix    = (uint8_t)mc;
+                }
+            }
         } else if (codec == 2) {
             uint32_t out_bd = *(const uint32_t *)(encCfg + 0x118);
             uint32_t in_bd  = *(const uint32_t *)(encCfg + 0x11C);
             if (out_bd == 10U || in_bd == 10U) e->bit_depth = 10;
+            /* NV_ENC_CONFIG_AV1 color fields start at encCfg + 0xEC on x64 */
+            uint32_t cp = *(const uint32_t *)(encCfg + 0xEC);
+            uint32_t tc = *(const uint32_t *)(encCfg + 0xF0);
+            uint32_t mc = *(const uint32_t *)(encCfg + 0xF4);
+            uint32_t cr = *(const uint32_t *)(encCfg + 0xF8);
+            e->vui_full_range = (cr == 1U) ? 1U : 0U;
+            if (cp <= 255U && tc <= 255U && mc <= 255U) {
+                e->vui_primaries = (uint8_t)cp;
+                e->vui_transfer  = (uint8_t)tc;
+                e->vui_matrix    = (uint8_t)mc;
+            }
         }
     }
 
@@ -1500,11 +1554,12 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
         int ref_i = e->av1_ref_idx & 1;
         int rec_i = is_kf ? 0 : (ref_i ^ 1);
         size_t frame_obu_off = 0;
-        size_t hdr_len = gcl_av1_write_frame_hdr_rs(
+        size_t hdr_len = gcl_av1_write_frame_hdr_vui_rs(
             bs->data, bs->cap,
             (uint32_t)e->width, (uint32_t)e->height,
             (uint32_t)av1_bd, q_idx, is_kf,
             e->av1_tile_cols_log2, e->av1_tile_rows_log2,
+            e->vui_full_range, e->vui_primaries, e->vui_transfer, e->vui_matrix,
             &frame_obu_off);
         if (hdr_len == 0 || hdr_len >= bs->cap) {
             snprintf(e->last_err, sizeof(e->last_err), "AV1 header write failed (hdr_len=%zu)", hdr_len);
@@ -1582,7 +1637,7 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
             CUdeviceptr rec_uv = e->d_recon + ref_y_bytes;
             int base_thr_y = (gcl_enc_skip_sad_y(e->qp, e->rc_mode) >> 1) << (bd - 8);
             int thr_y = (int)(((uint64_t)base_thr_y * comb_skip_q8) >> 8);
-            int thr_uv = thr_y >> 1;
+            int thr_uv = (thr_y * 3) >> 3;
             void *hargs[] = {
                 &y_va, &y_pitch, &uv_va, &uv_pitch,
                 &ref_y, &ref_p, &ref_uv, &ref_p,
@@ -1634,7 +1689,7 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
         CUdeviceptr ref_uv = e->d_ref_nv12 + (size_t)ref_p * e->height;
         int base_thr_y = gcl_enc_skip_sad_y(e->qp, e->rc_mode);
         int thr_y = (int)(((uint64_t)base_thr_y * comb_skip_q8) >> 8);
-        int thr_uv = thr_y >> 1;
+        int thr_uv = (thr_y * 3) >> 3;
         void *margs[] = {
             &y_va, &y_pitch, &uv_va, &uv_pitch,
             &ref_y, &ref_p, &ref_uv, &ref_p,
@@ -1680,7 +1735,7 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
             CUdeviceptr ref_uv = e->d_ref_nv12 + (size_t)e->width * e->height;
             int ref_p = e->width;
             int thr_y = gcl_enc_skip_sad_y(e->qp, e->rc_mode);
-            int thr_uv = thr_y >> 1;
+            int thr_uv = (thr_y * 3) >> 3;
             void *sargs[] = {
                 &y_va, &y_pitch, &uv_va, &uv_pitch,
                 &ref_y, &ref_p, &ref_uv, &ref_p,
@@ -1786,8 +1841,8 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
     /* OUTPUT_SPSPPS alone does not force an IDR. */
     pos = !step.emit_sps_pps ? 0 : (
         (e->codec == 1)
-            ? gcl_hevc_write_vps_sps_pps(bs->data, bs->cap, e->width, e->height, e->fps_num, e->fps_den, e->bit_depth)
-            : gcl_h264_write_sps_pps(bs->data, bs->cap, e->width, e->height, e->fps_num, e->fps_den)
+            ? gcl_hevc_write_vps_sps_pps_vui(bs->data, bs->cap, e->width, e->height, e->fps_num, e->fps_den, e->bit_depth, e->vui_full_range, e->vui_primaries, e->vui_transfer, e->vui_matrix)
+            : gcl_h264_write_sps_pps_vui(bs->data, bs->cap, e->width, e->height, e->fps_num, e->fps_den, e->vui_full_range, e->vui_primaries, e->vui_transfer, e->vui_matrix)
     );
     if (pos > bs->cap) return NV_ENC_ERR_INVALID_PARAM;
     for (int r = 0; r < e->mb_h; r++) {
@@ -1925,15 +1980,15 @@ static int NVENCAPI gcl_nvEncGetSequenceParams(void *encoder, void *p) {
     uint32_t *out_sz = *(uint32_t **)(b + 0x18);
     if (e->codec == 2) {
         if (!dst || !cap) return NV_ENC_ERR_INVALID_PARAM;
-        size_t n = gcl_av1_write_seq_hdr_rs(dst, cap, (uint32_t)e->width, (uint32_t)e->height, (uint32_t)e->bit_depth);
+        size_t n = gcl_av1_write_seq_hdr_vui_rs(dst, cap, (uint32_t)e->width, (uint32_t)e->height, (uint32_t)e->bit_depth, e->vui_full_range, e->vui_primaries, e->vui_transfer, e->vui_matrix);
         if (!n || n > cap) return NV_ENC_ERR_INVALID_PARAM;
         if (out_sz) *out_sz = (uint32_t)n;
         return NV_ENC_SUCCESS;
     }
     if (dst && cap) {
         size_t n = (e->codec == 1)
-            ? gcl_hevc_write_vps_sps_pps(dst, cap, e->width, e->height, e->fps_num, e->fps_den, e->bit_depth)
-            : gcl_h264_write_sps_pps(dst, cap, e->width, e->height, e->fps_num, e->fps_den);
+            ? gcl_hevc_write_vps_sps_pps_vui(dst, cap, e->width, e->height, e->fps_num, e->fps_den, e->bit_depth, e->vui_full_range, e->vui_primaries, e->vui_transfer, e->vui_matrix)
+            : gcl_h264_write_sps_pps_vui(dst, cap, e->width, e->height, e->fps_num, e->fps_den, e->vui_full_range, e->vui_primaries, e->vui_transfer, e->vui_matrix);
         if (!n || n > cap) return NV_ENC_ERR_INVALID_PARAM;
         if (out_sz) *out_sz = (uint32_t)n;
     }

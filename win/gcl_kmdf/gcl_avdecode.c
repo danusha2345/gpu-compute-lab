@@ -9,6 +9,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <libavcodec/avcodec.h>
+#include <libavutil/dict.h>
 #include <libavutil/error.h>
 #include "gcl_av_api.h"
 
@@ -90,13 +91,22 @@ __declspec(dllexport) void *gcl_av_open_v1(int codec) {
         GetSystemInfo(&si);
         int procs = (int)si.dwNumberOfProcessors;
         if (procs < 1) procs = 1;
-        /* Keep frame delay within the surface budget in gcl_av_bridge.h (16-32 surfaces). */
+        /* Universal thread scaling by logical CPU count (dwNumberOfProcessors).
+         * HEVC frame-threading peaks at 16 threads (higher counts inflate per-thread DPB
+         * startup cost and L3/memory contention). libdav1d scales best with 28 threads
+         * and explicit max_frame_delay=12 on >=48-thread hosts. */
         int threads;
         if (codec == 8) {
-            if (procs >= 48) threads = 32;
-            else if (procs >= 24) threads = 24;
+            threads = (procs < 16 ? procs : 16);
+        } else if (codec == 11) {
+            if (procs >= 48) threads = 28;
+            else if (procs >= 24) threads = 20;
             else threads = (procs < 16 ? procs : 16);
-        } else if (codec == 4 || codec == 10 || codec == 11) {
+        } else if (codec == 4) {
+            if (procs >= 48) threads = 24;
+            else if (procs >= 24) threads = 20;
+            else threads = (procs < 16 ? procs : 16);
+        } else if (codec == 10) {
             threads = (procs < 16 ? procs : 16);
         } else {
             threads = (procs < 8 ? procs : 8);
@@ -104,16 +114,33 @@ __declspec(dllexport) void *gcl_av_open_v1(int codec) {
         const char *env_thr = getenv("GCL6_AV_THREADS");
         if (env_thr && env_thr[0]) {
             int req = atoi(env_thr);
-            if (req >= 1) threads = (req > 32) ? 32 : req;
+            if (req >= 1) threads = (req > 64) ? 64 : req;
         }
         s->ctx->thread_count = threads;
         s->ctx->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
         s->ctx->max_pixels = 8192LL*8192;
         s->ctx->err_recognition = 0;
         /* Note: intentionally omit AV_CODEC_FLAG2_FAST to preserve bit-exact deblocking/output. */
-        if (avcodec_open2(s->ctx,dec,NULL)>=0) {
-            fprintf(stderr,"[GCL6 AV] CPU decoder=%s upload=NV12/P016 threads=%d thread_type=%d procs=%d\n",
-                    dec->name, s->ctx->thread_count, s->ctx->thread_type, procs);
+        AVDictionary *opts = NULL;
+        int frame_delay = 0;
+        if (codec == 11 && dec->name && strcmp(dec->name, "libdav1d") == 0) {
+            frame_delay = (procs >= 16) ? 12 : ((procs >= 8) ? 8 : 4);
+            const char *env_fd = getenv("GCL6_AV1_FRAME_DELAY");
+            if (env_fd && env_fd[0]) {
+                int req_fd = atoi(env_fd);
+                if (req_fd >= 0 && req_fd <= 64) frame_delay = req_fd;
+            }
+            if (frame_delay > 0) {
+                char fd_buf[16];
+                snprintf(fd_buf, sizeof(fd_buf), "%d", frame_delay);
+                av_dict_set(&opts, "max_frame_delay", fd_buf, 0);
+            }
+        }
+        int open_rc = avcodec_open2(s->ctx, dec, &opts);
+        av_dict_free(&opts);
+        if (open_rc >= 0) {
+            fprintf(stderr,"[GCL6 AV] CPU decoder=%s upload=NV12/P016 threads=%d delay=%d thread_type=%d procs=%d\n",
+                    dec->name, s->ctx->thread_count, frame_delay, s->ctx->thread_type, procs);
             return s;
         }
     }
@@ -299,20 +326,30 @@ static int pack_input_packet(AVPacket *pkt, int codec, const uint8_t *data, unsi
 typedef int (*gcl_av_emit_v2)(void *, int, int, const uint8_t *, int,
                               const uint8_t *, int, const uint8_t *, int,
                               int64_t, int, int);
+typedef int (*gcl_av_emit_v3)(void *, int, int, const uint8_t *, int,
+                              const uint8_t *, int, const uint8_t *, int,
+                              int64_t, int, int, void *);
+
+__declspec(dllexport) void gcl_av_frame_unref_v1(void *frame_ref) {
+    if (frame_ref) {
+        AVFrame *f = (AVFrame *)frame_ref;
+        av_frame_free(&f);
+    }
+}
 
 static int av_push_common(void *opaque, const uint8_t *data, unsigned len,
                           int64_t pts, gcl_av_emit emit_v1, gcl_av_emit_v2 emit_v2,
-                          void *owner) {
+                          gcl_av_emit_v3 emit_v3, void *owner) {
     av_session *s=opaque;
     if (!s) return -1;
     /* Discontinuity reset without destroying parsed VPS/SPS/PPS or worker threads */
-    if (!len && !data && !emit_v1 && !emit_v2) {
+    if (!len && !data && !emit_v1 && !emit_v2 && !emit_v3) {
         avcodec_flush_buffers(s->ctx);
         s->packets=s->outputs=0;
         s->drained=0;
         return 0;
     }
-    if ((!emit_v1 && !emit_v2) || len>INT_MAX-AV_INPUT_BUFFER_PADDING_SIZE || (len&&!data)) return -1;
+    if ((!emit_v1 && !emit_v2 && !emit_v3) || len>INT_MAX-AV_INPUT_BUFFER_PADDING_SIZE || (len&&!data)) return -1;
     if (s->drained) {
         if (!len) return 0;
         avcodec_flush_buffers(s->ctx);
@@ -403,16 +440,40 @@ static int av_push_common(void *opaque, const uint8_t *data, unsigned len,
         int64_t out_pts=f->pts!=AV_NOPTS_VALUE ? f->pts :
                         (f->best_effort_timestamp!=AV_NOPTS_VALUE ? f->best_effort_timestamp : 0);
         int ok;
-        if (emit_v2) {
+        if (emit_v3) {
+            if (!valid) {
+                av_frame_unref(f);
+                ok = 0;
+            } else {
+                AVFrame *owned = av_frame_alloc();
+                if (owned) {
+                    av_frame_move_ref(owned, f);
+                    int erc = emit_v3(owner, w, h, owned->data[0], owned->linesize[0],
+                                      owned->data[1], owned->linesize[1],
+                                      owned->data[2], owned->linesize[2],
+                                      out_pts, bit_depth, chroma_fmt, owned);
+                    if (erc != 2) av_frame_free(&owned);
+                    ok = (erc > 0);
+                } else {
+                    int erc = emit_v3(owner, w, h, f->data[0], f->linesize[0],
+                                      f->data[1], f->linesize[1],
+                                      f->data[2], f->linesize[2],
+                                      out_pts, bit_depth, chroma_fmt, NULL);
+                    av_frame_unref(f);
+                    ok = (erc > 0);
+                }
+            }
+        } else if (emit_v2) {
             ok=valid && emit_v2(owner,w,h,f->data[0],f->linesize[0],
                 f->data[1],f->linesize[1],f->data[2],f->linesize[2],
                 out_pts,bit_depth,chroma_fmt);
+            av_frame_unref(f);
         } else {
             ok=valid && emit_v1(owner,w,h,f->data[0],f->linesize[0],
                 f->data[1],f->linesize[1]*vsub_mul,f->data[2],f->linesize[2]*vsub_mul,
                 out_pts,bit_depth);
+            av_frame_unref(f);
         }
-        av_frame_unref(f);
         if (!ok) return -1;
         ++s->outputs;
         if (s->profile) {
@@ -431,10 +492,15 @@ static int av_push_common(void *opaque, const uint8_t *data, unsigned len,
 
 __declspec(dllexport) int gcl_av_push_v1(void *opaque,const uint8_t *data,
         unsigned len,int64_t pts, gcl_av_emit emit, void *owner) {
-    return av_push_common(opaque, data, len, pts, emit, NULL, owner);
+    return av_push_common(opaque, data, len, pts, emit, NULL, NULL, owner);
 }
 
 __declspec(dllexport) int gcl_av_push_v2(void *opaque,const uint8_t *data,
         unsigned len,int64_t pts, gcl_av_emit_v2 emit, void *owner) {
-    return av_push_common(opaque, data, len, pts, NULL, emit, owner);
+    return av_push_common(opaque, data, len, pts, NULL, emit, NULL, owner);
+}
+
+__declspec(dllexport) int gcl_av_push_v3(void *opaque,const uint8_t *data,
+        unsigned len,int64_t pts, gcl_av_emit_v3 emit, void *owner) {
+    return av_push_common(opaque, data, len, pts, NULL, NULL, emit, owner);
 }

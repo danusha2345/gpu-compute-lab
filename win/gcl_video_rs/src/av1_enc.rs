@@ -938,6 +938,19 @@ pub fn write_av1_temporal_delimiter(out: &mut [u8]) -> usize {
 
 /// Write `OBU_SEQUENCE_HEADER` (type 1, length-delimited).
 pub fn write_av1_seq_header(out: &mut [u8], width: u32, height: u32, bit_depth: u32) -> usize {
+    write_av1_seq_header_vui(out, width, height, bit_depth, 0, 0, 0, 0)
+}
+
+pub fn write_av1_seq_header_vui(
+    out: &mut [u8],
+    width: u32,
+    height: u32,
+    bit_depth: u32,
+    full_range: u8,
+    color_primaries: u8,
+    transfer_characteristics: u8,
+    matrix_coeffs: u8,
+) -> usize {
     if width == 0 || height == 0 || width > MAX_WIDTH as u32 || height > MAX_HEIGHT as u32 {
         return 0;
     }
@@ -982,10 +995,23 @@ pub fn write_av1_seq_header(out: &mut [u8], width: u32, height: u32, bit_depth: 
     bw.write_bit(0); // enable_restoration = 0
 
     // color_config()
+    let has_color_desc = (color_primaries != 0 && color_primaries != 2)
+        || (transfer_characteristics != 0 && transfer_characteristics != 2)
+        || (matrix_coeffs != 0 && matrix_coeffs != 2);
     bw.write_bit(if bit_depth == 10 { 1 } else { 0 }); // high_bitdepth
     bw.write_bit(0); // mono_chrome = 0
-    bw.write_bit(0); // color_description_present_flag = 0
-    bw.write_bit(0); // color_range = 0 (studio)
+    if has_color_desc {
+        let cp = if color_primaries == 0 { 2 } else { color_primaries };
+        let tc = if transfer_characteristics == 0 { 2 } else { transfer_characteristics };
+        let mc = if matrix_coeffs == 0 { 2 } else { matrix_coeffs };
+        bw.write_bit(1); // color_description_present_flag = 1
+        bw.write_bits(u32::from(cp), 8);
+        bw.write_bits(u32::from(tc), 8);
+        bw.write_bits(u32::from(mc), 8);
+    } else {
+        bw.write_bit(0); // color_description_present_flag = 0 (unspecified)
+    }
+    bw.write_bit(if full_range != 0 { 1 } else { 0 }); // color_range (0 = studio, 1 = full)
     bw.write_bits(0, 2); // chroma_sample_position = 0 (unknown)
     bw.write_bit(0); // separate_uv_delta_q = 0
 
@@ -1251,6 +1277,8 @@ struct TileState<'a> {
     ac_q_inv: u64,
     skip_thr_y: i32,
     skip_thr_uv: i32,
+    max_px_y: i32,
+    max_px_uv: i32,
     mi_cols: usize,
     mi_rows: usize,
     tile_mi_x0: usize,
@@ -1411,6 +1439,8 @@ impl<'a> TileState<'a> {
         let mut res_v = [0i32; 16];
         let mut sad_y = 0i32;
         let mut sad_uv = 0i32;
+        let mut max_abs_y = 0i32;
+        let mut max_abs_uv = 0i32;
 
         let interior = px + 8 <= self.width && py + 8 <= self.height;
         if interior && self.bit_depth == 8 {
@@ -1423,7 +1453,11 @@ impl<'a> TileState<'a> {
                     for c in 0..8 {
                         let d = (row[c] as i32) - pred_y[base + c];
                         res_y[base + c] = d;
-                        sad_y += d.abs();
+                        let da = d.abs();
+                        sad_y += da;
+                        if da > max_abs_y {
+                            max_abs_y = da;
+                        }
                     }
                 }
             }
@@ -1436,7 +1470,15 @@ impl<'a> TileState<'a> {
                         let dv = (row[c * 2 + 1] as i32) - pred_v[base + c];
                         res_u[base + c] = du;
                         res_v[base + c] = dv;
-                        sad_uv += du.abs() + dv.abs();
+                        let dau = du.abs();
+                        let dav = dv.abs();
+                        sad_uv += dau + dav;
+                        if dau > max_abs_uv {
+                            max_abs_uv = dau;
+                        }
+                        if dav > max_abs_uv {
+                            max_abs_uv = dav;
+                        }
                     }
                 }
             }
@@ -1451,7 +1493,11 @@ impl<'a> TileState<'a> {
                         let s = (u16::from_le_bytes([row[c * 2], row[c * 2 + 1]]) >> 6) as i32;
                         let d = s - pred_y[base + c];
                         res_y[base + c] = d;
-                        sad_y += d.abs();
+                        let da = d.abs();
+                        sad_y += da;
+                        if da > max_abs_y {
+                            max_abs_y = da;
+                        }
                     }
                 }
             }
@@ -1466,7 +1512,15 @@ impl<'a> TileState<'a> {
                         let dv = sv - pred_v[base + c];
                         res_u[base + c] = du;
                         res_v[base + c] = dv;
-                        sad_uv += du.abs() + dv.abs();
+                        let dau = du.abs();
+                        let dav = dv.abs();
+                        sad_uv += dau + dav;
+                        if dau > max_abs_uv {
+                            max_abs_uv = dau;
+                        }
+                        if dav > max_abs_uv {
+                            max_abs_uv = dav;
+                        }
                     }
                 }
             }
@@ -1484,7 +1538,11 @@ impl<'a> TileState<'a> {
                     );
                     let d = src - pred_y[r * 8 + c];
                     res_y[r * 8 + c] = d;
-                    sad_y += d.abs();
+                    let da = d.abs();
+                    sad_y += da;
+                    if da > max_abs_y {
+                        max_abs_y = da;
+                    }
                 }
             }
             for r in 0..4 {
@@ -1513,7 +1571,15 @@ impl<'a> TileState<'a> {
                     let dv = sv - pred_v[r * 4 + c];
                     res_u[r * 4 + c] = du;
                     res_v[r * 4 + c] = dv;
-                    sad_uv += du.abs() + dv.abs();
+                    let dau = du.abs();
+                    let dav = dv.abs();
+                    sad_uv += dau + dav;
+                    if dau > max_abs_uv {
+                        max_abs_uv = dau;
+                    }
+                    if dav > max_abs_uv {
+                        max_abs_uv = dav;
+                    }
                 }
             }
         }
@@ -1522,7 +1588,12 @@ impl<'a> TileState<'a> {
         let mut qy = [0i32; 64];
         let mut qu = [0i32; 16];
         let mut qv = [0i32; 16];
-        let skip = if !self.is_keyframe && sad_y <= self.skip_thr_y && sad_uv <= self.skip_thr_uv {
+        let skip = if !self.is_keyframe
+            && sad_y <= self.skip_thr_y
+            && sad_uv <= self.skip_thr_uv
+            && max_abs_y <= self.max_px_y
+            && max_abs_uv <= self.max_px_uv
+        {
             true
         } else {
             let mut cy = [0i32; 64];
@@ -1905,9 +1976,15 @@ fn encode_single_tile(
     let (_, ac_q_bias, ac_q_inv) = precompute_q_inv(ac_q);
 
     let eff_scale = if skip_scale_q8 == 0 { 256u32 } else { skip_scale_q8 };
-    // Fast inter skip threshold: 0.75 * dc_q * (skip_scale_q8 / 256) (~1.0 avg pixel diff at q=96 -> >44 dB PSNR)
-    let skip_thr_y = (((dc_q as u64) * 3 * (eff_scale as u64)) >> 10) as i32;
-    let skip_thr_uv = skip_thr_y >> 1;
+    let bd_shift = if bit_depth == 10 { 2u32 } else { 0u32 };
+    // Balanced inter skip thresholds: 0.5 * dc_q * (skip_scale_q8 / 256) + per-pixel max diff guard
+    // eliminates diagonal-line ghosting on solid color bars while keeping 4K static-block fast-skip >= 150 fps.
+    let skip_thr_y = (((dc_q as u64) * (eff_scale as u64)) >> 9) as i32;
+    let skip_thr_uv = (skip_thr_y * 3) >> 3;
+    let max_px_y = ((((dc_q as u64) * (eff_scale as u64)) >> 12) as i32)
+        .clamp(2 << bd_shift, 5 << bd_shift);
+    let max_px_uv = ((((dc_q as u64) * (eff_scale as u64)) >> 13) as i32)
+        .clamp(1 << bd_shift, 3 << bd_shift);
 
     let w_pad = (layout.mi_cols * 4) as usize;
 
@@ -1935,6 +2012,8 @@ fn encode_single_tile(
         ac_q_inv,
         skip_thr_y,
         skip_thr_uv,
+        max_px_y,
+        max_px_uv,
         mi_cols: layout.mi_cols as usize,
         mi_rows: layout.mi_rows as usize,
         tile_mi_x0: (sb_x0 * 16) as usize,
@@ -1988,6 +2067,36 @@ pub fn write_av1_frame_hdr(
     tile_cols_log2: u32,
     tile_rows_log2: u32,
 ) -> (usize, usize) {
+    write_av1_frame_hdr_vui(
+        out,
+        width,
+        height,
+        bit_depth,
+        q_idx,
+        is_keyframe,
+        tile_cols_log2,
+        tile_rows_log2,
+        0,
+        0,
+        0,
+        0,
+    )
+}
+
+pub fn write_av1_frame_hdr_vui(
+    out: &mut [u8],
+    width: u32,
+    height: u32,
+    bit_depth: u32,
+    q_idx: u32,
+    is_keyframe: bool,
+    tile_cols_log2: u32,
+    tile_rows_log2: u32,
+    full_range: u8,
+    color_primaries: u8,
+    transfer_characteristics: u8,
+    matrix_coeffs: u8,
+) -> (usize, usize) {
     if width == 0 || height == 0 || width > MAX_WIDTH as u32 || height > MAX_HEIGHT as u32 {
         return (0, 0);
     }
@@ -1999,7 +2108,16 @@ pub fn write_av1_frame_hdr(
         let Some(after_td) = out.get_mut(pos..) else {
             return (0, 0);
         };
-        let n_seq = write_av1_seq_header(after_td, width, height, bit_depth);
+        let n_seq = write_av1_seq_header_vui(
+            after_td,
+            width,
+            height,
+            bit_depth,
+            full_range,
+            color_primaries,
+            transfer_characteristics,
+            matrix_coeffs,
+        );
         if n_seq == 0 {
             return (0, 0);
         }
@@ -2245,6 +2363,35 @@ pub extern "C" fn gcl_av1_write_seq_hdr_rs(
     write_av1_seq_header(out_s, width, height, bit_depth)
 }
 
+/// Write an AV1 `OBU_SEQUENCE_HEADER` with optional explicit VUI color metadata.
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_av1_write_seq_hdr_vui_rs(
+    out: *mut u8,
+    cap: usize,
+    width: u32,
+    height: u32,
+    bit_depth: u32,
+    full_range: u8,
+    color_primaries: u8,
+    transfer_characteristics: u8,
+    matrix_coeffs: u8,
+) -> usize {
+    if out.is_null() || cap == 0 {
+        return 0;
+    }
+    let out_s = unsafe { slice::from_raw_parts_mut(out, cap) };
+    write_av1_seq_header_vui(
+        out_s,
+        width,
+        height,
+        bit_depth,
+        full_range,
+        color_primaries,
+        transfer_characteristics,
+        matrix_coeffs,
+    )
+}
+
 /// Encode an AV1 Keyframe (`TD + SeqHdr + Frame OBU`) from NV12 (8-bit) or P010 (10-bit).
 /// `recon_y` (size `w_pad * h_pad`) and `recon_uv` (size `w_pad * (h_pad / 2)`) may be null.
 #[unsafe(no_mangle)]
@@ -2382,11 +2529,46 @@ pub extern "C" fn gcl_av1_write_frame_hdr_rs(
     tile_rows_log2: u32,
     out_frame_obu_off: *mut usize,
 ) -> usize {
+    gcl_av1_write_frame_hdr_vui_rs(
+        out,
+        cap,
+        width,
+        height,
+        bit_depth,
+        q_idx,
+        is_keyframe,
+        tile_cols_log2,
+        tile_rows_log2,
+        0,
+        0,
+        0,
+        0,
+        out_frame_obu_off,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_av1_write_frame_hdr_vui_rs(
+    out: *mut u8,
+    cap: usize,
+    width: u32,
+    height: u32,
+    bit_depth: u32,
+    q_idx: u32,
+    is_keyframe: i32,
+    tile_cols_log2: u32,
+    tile_rows_log2: u32,
+    full_range: u8,
+    color_primaries: u8,
+    transfer_characteristics: u8,
+    matrix_coeffs: u8,
+    out_frame_obu_off: *mut usize,
+) -> usize {
     if out.is_null() || cap == 0 || width == 0 || height == 0 {
         return 0;
     }
     let out_s = unsafe { slice::from_raw_parts_mut(out, cap) };
-    let (hdr_len, frame_obu_off) = write_av1_frame_hdr(
+    let (hdr_len, frame_obu_off) = write_av1_frame_hdr_vui(
         out_s,
         width,
         height,
@@ -2395,6 +2577,10 @@ pub extern "C" fn gcl_av1_write_frame_hdr_rs(
         is_keyframe != 0,
         tile_cols_log2,
         tile_rows_log2,
+        full_range,
+        color_primaries,
+        transfer_characteristics,
+        matrix_coeffs,
     );
     if !out_frame_obu_off.is_null() {
         unsafe { *out_frame_obu_off = frame_obu_off; }
@@ -2591,6 +2777,18 @@ pub fn write_ivf_frame_header(out: &mut [u8], frame_size: u32, pts: u64) -> usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn av1_vui_default_unspecified_and_explicit_bt709() {
+        let mut def = [0u8; 64];
+        let mut unspec = [0u8; 64];
+        let mut bt709 = [0u8; 64];
+        let n_def = write_av1_seq_header(&mut def, 3840, 2160, 8);
+        let n_unspec = write_av1_seq_header_vui(&mut unspec, 3840, 2160, 8, 0, 2, 2, 2);
+        let n_bt709 = write_av1_seq_header_vui(&mut bt709, 3840, 2160, 8, 0, 1, 1, 1);
+        assert_eq!(&def[..n_def], &unspec[..n_unspec]);
+        assert_eq!(n_bt709, n_def + 3);
+    }
 
     #[test]
     fn seq_hdr_8bit_and_10bit_valid_obu() {

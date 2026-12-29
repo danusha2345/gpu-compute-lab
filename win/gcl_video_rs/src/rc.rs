@@ -221,25 +221,25 @@ pub const fn adjust_frame_qp(
 #[inline]
 pub const fn skip_sad_y(qp: i32, rc_mode: u32) -> i32 {
     if qp <= 16 {
-        return 128;
+        return 80;
     }
     if rc_mode != 0 {
         return if qp <= 24 {
-            512
+            320
         } else if qp <= 32 {
-            896
+            512
         } else if qp <= 38 {
-            1152
+            672
         } else {
-            1408
+            832
         };
     }
     if qp <= 30 {
-        512
+        320
     } else if qp >= 42 {
-        2048
+        1088
     } else {
-        512 + 128 * (qp - 30)
+        320 + 64 * (qp - 30)
     }
 }
 
@@ -603,17 +603,17 @@ mod tests {
 
     #[test]
     fn skip_sad_y_curve() {
-        assert_eq!(skip_sad_y(10, 0), 128);
-        assert_eq!(skip_sad_y(16, 1), 128);
-        assert_eq!(skip_sad_y(24, 1), 512);
-        assert_eq!(skip_sad_y(25, 1), 896);
-        assert_eq!(skip_sad_y(33, 1), 1152);
-        assert_eq!(skip_sad_y(39, 1), 1408);
-        assert_eq!(skip_sad_y(24, 0), 512);
-        assert_eq!(skip_sad_y(30, 0), 512);
-        assert_eq!(skip_sad_y(31, 0), 640);
-        assert_eq!(skip_sad_y(42, 0), 2048);
-        assert_eq!(skip_sad_y(51, 0), 2048);
+        assert_eq!(skip_sad_y(10, 0), 80);
+        assert_eq!(skip_sad_y(16, 1), 80);
+        assert_eq!(skip_sad_y(24, 1), 320);
+        assert_eq!(skip_sad_y(25, 1), 512);
+        assert_eq!(skip_sad_y(33, 1), 672);
+        assert_eq!(skip_sad_y(39, 1), 832);
+        assert_eq!(skip_sad_y(24, 0), 320);
+        assert_eq!(skip_sad_y(30, 0), 320);
+        assert_eq!(skip_sad_y(31, 0), 384);
+        assert_eq!(skip_sad_y(42, 0), 1088);
+        assert_eq!(skip_sad_y(51, 0), 1088);
     }
 
     #[test]

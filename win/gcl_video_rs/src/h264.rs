@@ -59,6 +59,20 @@ fn nc_chroma(nn: &[u8; 4], left: &[u8; 2], mb_x: i32, b: usize) -> i32 {
 }
 
 pub fn write_sps_pps(out: &mut [u8], w: i32, h: i32, fps_num: u32, fps_den: u32) -> usize {
+    write_sps_pps_vui(out, w, h, fps_num, fps_den, 0, 0, 0, 0)
+}
+
+pub fn write_sps_pps_vui(
+    out: &mut [u8],
+    w: i32,
+    h: i32,
+    fps_num: u32,
+    fps_den: u32,
+    full_range: u8,
+    colour_primaries: u8,
+    transfer_characteristics: u8,
+    matrix_coeffs: u8,
+) -> usize {
     let mb_w = (w + 15) / 16;
     let mb_h = (h + 15) / 16;
     let crop_r = (mb_w * 16 - w) / 2;
@@ -88,10 +102,32 @@ pub fn write_sps_pps(out: &mut [u8], w: i32, h: i32, fps_num: u32, fps_den: u32)
         bw.put(0, 1);
     }
     let timed = fps_num != 0 && fps_den != 0 && fps_num <= 0x7fff_ffff;
-    bw.put(1, 1);
-    bw.put(1, 1);
-    bw.put(1, 8);
-    bw.put(0, 3);
+    let has_color_desc = (colour_primaries != 0 && colour_primaries != 2)
+        || (transfer_characteristics != 0 && transfer_characteristics != 2)
+        || (matrix_coeffs != 0 && matrix_coeffs != 2);
+    bw.put(1, 1); // vui_parameters_present_flag
+    bw.put(1, 1); // aspect_ratio_info_present_flag
+    bw.put(1, 8); // aspect_ratio_idc = 1 (1:1)
+    bw.put(0, 1); // overscan_info_present_flag
+    if has_color_desc || full_range != 0 {
+        bw.put(1, 1); // video_signal_type_present_flag
+        bw.put(5, 3); // video_format = 5 (unspecified)
+        bw.put(u32::from(full_range != 0), 1); // video_full_range_flag
+        if has_color_desc {
+            let cp = if colour_primaries == 0 { 2 } else { colour_primaries };
+            let tc = if transfer_characteristics == 0 { 2 } else { transfer_characteristics };
+            let mc = if matrix_coeffs == 0 { 2 } else { matrix_coeffs };
+            bw.put(1, 1); // colour_description_present_flag = 1
+            bw.put(u32::from(cp), 8);
+            bw.put(u32::from(tc), 8);
+            bw.put(u32::from(mc), 8);
+        } else {
+            bw.put(0, 1); // colour_description_present_flag = 0
+        }
+    } else {
+        bw.put(0, 1); // video_signal_type_present_flag = 0 (unspecified)
+    }
+    bw.put(0, 1); // chroma_loc_info_present_flag
     bw.put(u32::from(timed), 1);
     if timed {
         bw.put(fps_den, 32);
@@ -119,6 +155,37 @@ pub fn write_sps_pps(out: &mut [u8], w: i32, h: i32, fps_num: u32, fps_den: u32)
     bw.put(0, 1);
     bw.rbsp_trailing();
     bw.pos
+}
+
+/// C-ABI entry point for writing H.264 SPS+PPS with optional explicit VUI color metadata.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_h264_write_sps_pps_vui(
+    out: *mut u8,
+    cap: usize,
+    w: i32,
+    h: i32,
+    fps_num: u32,
+    fps_den: u32,
+    full_range: u8,
+    colour_primaries: u8,
+    transfer_characteristics: u8,
+    matrix_coeffs: u8,
+) -> usize {
+    if out.is_null() || cap == 0 {
+        return 0;
+    }
+    let buf = unsafe { core::slice::from_raw_parts_mut(out, cap) };
+    write_sps_pps_vui(
+        buf,
+        w,
+        h,
+        fps_num,
+        fps_den,
+        full_range,
+        colour_primaries,
+        transfer_characteristics,
+        matrix_coeffs,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1208,5 +1275,24 @@ mod tests {
         assert_eq!(&dec_mv[2..4], &[4, -2]);
         assert_eq!(&dec_mv[4..6], &[0, 0]);
         assert_eq!(dec_yq, y_ac);
+    }
+
+    #[test]
+    fn sps_vui_default_unspecified_and_explicit_bt709() {
+        let mut def = [0u8; 128];
+        let mut unspec = [0u8; 128];
+        let mut bt709 = [0u8; 128];
+        let n_def = write_sps_pps(&mut def, 3840, 2160, 24, 1);
+        let n_unspec = write_sps_pps_vui(&mut unspec, 3840, 2160, 24, 1, 0, 2, 2, 2);
+        let n_bt709 = write_sps_pps_vui(&mut bt709, 3840, 2160, 24, 1, 0, 1, 1, 1);
+        assert_eq!(&def[..n_def], &unspec[..n_unspec]);
+        assert!(n_bt709 >= n_def + 3);
+        let sps_end = bt709[4..n_bt709]
+            .windows(4)
+            .position(|w| w == [0, 0, 0, 1])
+            .unwrap()
+            + 4;
+        let info = parse_sps(&bt709[5..sps_end]).unwrap();
+        assert_eq!((info.0, info.1), (3840, 2160));
     }
 }

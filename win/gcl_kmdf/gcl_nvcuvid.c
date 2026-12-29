@@ -125,6 +125,8 @@ typedef CUresult (*pfn_cuMemHostAlloc)(void **, size_t, unsigned int);
 typedef CUresult (*pfn_cuMemFreeHost)(void *);
 typedef CUresult (*pfn_cuLaunchKernel)(CUfunction, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, CUstream, void **, void **);
 typedef CUresult (*pfn_cuCtxSynchronize)(void);
+typedef CUresult (*pfn_cuCtxGetCurrent)(CUcontext *);
+typedef CUresult (*pfn_cuCtxSetCurrent)(CUcontext);
 typedef CUresult (*pfn_cuCtxPushCurrent_v2)(CUcontext);
 typedef CUresult (*pfn_cuCtxPopCurrent_v2)(CUcontext *);
 typedef CUresult (*pfn_cuStreamCreate)(CUstream *, unsigned int);
@@ -133,6 +135,7 @@ typedef CUresult (*pfn_cuStreamSynchronize)(CUstream);
 typedef CUresult (*pfn_cuEventCreate)(CUevent *, unsigned int);
 typedef CUresult (*pfn_cuEventDestroy_v2)(CUevent);
 typedef CUresult (*pfn_cuEventRecord)(CUevent, CUstream);
+typedef CUresult (*pfn_cuEventQuery)(CUevent);
 typedef CUresult (*pfn_cuEventSynchronize)(CUevent);
 
 typedef struct {
@@ -294,7 +297,22 @@ typedef struct {
     volatile LONG next_band;
 } gcl_pack_ctx_t;
 
-#define GCL_STAGE_RING_SLOTS 4
+#define GCL_STAGE_RING_SLOTS 8
+#define GCL_STAGE_RING_INIT  4
+#define GCL_PACK_Q_CAP       16
+#define GCL_PACK_MAX_WORKERS 12
+
+typedef struct {
+    gcl_pack_ctx_t ctx;
+    int surf_idx;
+    int slot;
+    size_t y_end_bytes;
+    size_t uv_end_bytes;
+    size_t surf_sz;
+    void *frame_ref;
+    int next_band_claimed;
+    volatile LONG bands_done;
+} gcl_pack_job_t;
 
 typedef struct {
     int width, height;
@@ -304,6 +322,7 @@ typedef struct {
     int num_procs;
     int num_surfaces;
     CUdeviceptr d_surf[32];
+    CUdeviceptr d_surf_slab;
     int surf_status[32];
     size_t surf_sz;
     int pitch;
@@ -321,12 +340,16 @@ typedef struct {
     pfn_cuMemFreeHost host_free;
     pfn_cuLaunchKernel launch;
     pfn_cuCtxSynchronize sync;
+    pfn_cuCtxGetCurrent ctx_get_current;
+    pfn_cuCtxSetCurrent ctx_set_current;
+    CUcontext cu_ctx;
     pfn_cuStreamCreate stream_create;
     pfn_cuStreamDestroy_v2 stream_destroy;
     pfn_cuStreamSynchronize stream_sync;
     pfn_cuEventCreate event_create;
     pfn_cuEventDestroy_v2 event_destroy;
     pfn_cuEventRecord event_record;
+    pfn_cuEventQuery event_query;
     pfn_cuEventSynchronize event_sync;
     CUmodule mod;
     CUfunction fn_idct;
@@ -339,6 +362,8 @@ typedef struct {
     size_t sw_stage_sz;
     int sw_stage_pinned; /* 1=cuMemHostAlloc/cuMemAllocHost, 0=VirtualAlloc, 2=malloc */
     void *sw_stage_ring[GCL_STAGE_RING_SLOTS];
+    void *sw_stage_slab;
+    int sw_stage_slab_pinned;
     size_t sw_stage_ring_sz;
     int sw_stage_ring_pinned[GCL_STAGE_RING_SLOTS];
     int sw_stage_ring_cnt;
@@ -347,11 +372,30 @@ typedef struct {
     int async_upload;
     CUevent stage_ev[GCL_STAGE_RING_SLOTS];
     uint8_t stage_ev_pending[GCL_STAGE_RING_SLOTS];
+    uint8_t stage_slot_busy[GCL_STAGE_RING_SLOTS];
     CUevent surf_ev[32];
     uint8_t surf_ev_pending[32];
+    int surf_pack_state[32]; /* 0=idle, 1=packing, 2=packed_ready_for_h2d */
     PTP_WORK pack_work;
     PTP_WORK nt_pack_work;
     gcl_pack_ctx_t pack_ctx;
+    /* Persistent SRWLock+CV async pack worker pool */
+    SRWLOCK pack_lock;
+    CONDITION_VARIABLE pack_cv;
+    CONDITION_VARIABLE pack_done_cv;
+    HANDLE pack_threads[GCL_PACK_MAX_WORKERS];
+    HANDLE upload_thread;
+    int pack_nthreads;
+    int pack_stop;
+    int upload_busy;
+    CONDITION_VARIABLE upload_cv;
+    gcl_pack_job_t pack_q[GCL_PACK_Q_CAP];
+    unsigned pack_head;
+    unsigned pack_tail;
+    int h2d_ready_surf[GCL_PACK_Q_CAP];
+    int h2d_ready_slot[GCL_PACK_Q_CAP];
+    unsigned h2d_ready_head;
+    unsigned h2d_ready_tail;
     int last_surf_idx, software_only;
     int codec_type;
     uint32_t bit_depth_minus8;
@@ -360,7 +404,7 @@ typedef struct {
     gcl_hevc_dpb_t hevc_dpb;
     int hevc_poc_counter;
     int profile;
-    LONGLONG pack_ticks, upload_ticks, sync_ticks; unsigned profile_frames;
+    LONGLONG pack_ticks, upload_ticks, sync_ticks, create_ticks; unsigned profile_frames;
 } gcl_dec_t;
 
 typedef struct {
@@ -376,6 +420,9 @@ typedef struct {
     uint8_t *headers;
     DWORD headers_size;
     uint8_t bit_depth_minus8;
+    struct { int index; int64_t pts; } disp_q[4];
+    int disp_head, disp_tail, disp_cnt;
+    int disp_delay;
 } gcl_parser_t;
 
 static int gcl_av_profile_enabled(void) {
@@ -546,7 +593,312 @@ static VOID CALLBACK gcl_nt_pack_pool_cb(PTP_CALLBACK_INSTANCE inst, PVOID arg, 
     }
 }
 
+typedef void (*gcl_av_frame_unref_fn)(void *);
+static gcl_av_frame_unref_fn av_frame_unref_fn;
+static __declspec(thread) void *gcl_sw_current_frame_ref;
+static __declspec(thread) int gcl_sw_current_frame_owned;
+
 static CUresult dec_alloc_sw_stage_ring(gcl_dec_t *d, size_t sz);
+static int dec_alloc_one_stage_buf(gcl_dec_t *d, size_t sz, void **out_ptr, int *out_pinned);
+
+static DWORD WINAPI gcl_pack_worker_main(LPVOID arg) {
+    gcl_dec_t *d = (gcl_dec_t *)arg;
+    for (;;) {
+        AcquireSRWLockExclusive(&d->pack_lock);
+        while (!d->pack_stop && d->pack_head == d->pack_tail) {
+            SleepConditionVariableSRW(&d->pack_cv, &d->pack_lock, INFINITE, 0);
+        }
+        if (d->pack_stop && d->pack_head == d->pack_tail) {
+            ReleaseSRWLockExclusive(&d->pack_lock);
+            break;
+        }
+        unsigned idx = d->pack_head;
+        gcl_pack_job_t *job = &d->pack_q[idx & (GCL_PACK_Q_CAP - 1)];
+        if (job->next_band_claimed >= job->ctx.num_bands) {
+            while (!d->pack_stop && d->pack_head == idx) {
+                SleepConditionVariableSRW(&d->pack_cv, &d->pack_lock, INFINITE, 0);
+            }
+            ReleaseSRWLockExclusive(&d->pack_lock);
+            continue;
+        }
+        int band = job->next_band_claimed++;
+        ReleaseSRWLockExclusive(&d->pack_lock);
+
+        if (band == 0) {
+            if (job->ctx.uv_off > job->y_end_bytes)
+                memset(job->ctx.dst + job->y_end_bytes, 0, job->ctx.uv_off - job->y_end_bytes);
+            if (job->surf_sz > job->uv_end_bytes)
+                memset(job->ctx.dst + job->uv_end_bytes, 0, job->surf_sz - job->uv_end_bytes);
+        }
+        gcl_nt_pack_run_band(&job->ctx, band);
+
+        if (InterlockedIncrement(&job->bands_done) == job->ctx.num_bands) {
+            void *fref = job->frame_ref;
+            job->frame_ref = NULL;
+            if (fref && av_frame_unref_fn) {
+                av_frame_unref_fn(fref);
+            }
+            AcquireSRWLockExclusive(&d->pack_lock);
+            int si = job->surf_idx;
+            int sl = job->slot;
+            if (si >= 0 && si < 32) {
+                d->surf_pack_state[si] = 2; /* packed, ready for H2D */
+                unsigned ht = d->h2d_ready_tail++;
+                d->h2d_ready_surf[ht & (GCL_PACK_Q_CAP - 1)] = si;
+                d->h2d_ready_slot[ht & (GCL_PACK_Q_CAP - 1)] = sl;
+            }
+            d->pack_head = idx + 1;
+            WakeConditionVariable(&d->upload_cv);
+            WakeAllConditionVariable(&d->pack_done_cv);
+            WakeAllConditionVariable(&d->pack_cv);
+            ReleaseSRWLockExclusive(&d->pack_lock);
+        }
+    }
+    return 0;
+}
+
+static DWORD WINAPI gcl_upload_worker_main(LPVOID arg) {
+    gcl_dec_t *d = (gcl_dec_t *)arg;
+    if (d->cu_ctx && d->ctx_set_current) {
+        (void)d->ctx_set_current(d->cu_ctx);
+    }
+    for (;;) {
+        AcquireSRWLockExclusive(&d->pack_lock);
+        while (!d->pack_stop && d->h2d_ready_head == d->h2d_ready_tail) {
+            SleepConditionVariableSRW(&d->upload_cv, &d->pack_lock, INFINITE, 0);
+        }
+        if (d->pack_stop && d->h2d_ready_head == d->h2d_ready_tail) {
+            ReleaseSRWLockExclusive(&d->pack_lock);
+            break;
+        }
+        unsigned hi = d->h2d_ready_head++;
+        int si = d->h2d_ready_surf[hi & (GCL_PACK_Q_CAP - 1)];
+        int sl = d->h2d_ready_slot[hi & (GCL_PACK_Q_CAP - 1)];
+        d->upload_busy = 1;
+        ReleaseSRWLockExclusive(&d->pack_lock);
+
+        BYTE *packed = (BYTE *)d->sw_stage_ring[sl];
+        LONGLONG t0 = d->profile ? av_ticks() : 0;
+        CUresult rc = CUDA_SUCCESS;
+        int ev_rec_stage = 0, ev_rec_surf = 0;
+        if (packed && si >= 0 && si < 32 && d->d_surf[si]) {
+            if (d->async_upload && d->h2d_async && d->upload_stream) {
+                rc = d->h2d_async(d->d_surf[si], packed, d->surf_sz, d->upload_stream);
+                if (rc == CUDA_SUCCESS) {
+                    if (d->stage_ev[sl] && d->event_record &&
+                        d->event_record(d->stage_ev[sl], d->upload_stream) == CUDA_SUCCESS) {
+                        ev_rec_stage = 1;
+                    }
+                    if (d->surf_ev[si] && d->event_record &&
+                        d->event_record(d->surf_ev[si], d->upload_stream) == CUDA_SUCCESS) {
+                        ev_rec_surf = 1;
+                    }
+                } else {
+                    rc = d->h2d(d->d_surf[si], packed, d->surf_sz);
+                    if (rc == CUDA_SUCCESS) rc = d->sync();
+                }
+            } else {
+                rc = d->h2d(d->d_surf[si], packed, d->surf_sz);
+                if (rc == CUDA_SUCCESS) rc = d->sync();
+            }
+        }
+        LONGLONG dt = d->profile ? (av_ticks() - t0) : 0;
+
+        AcquireSRWLockExclusive(&d->pack_lock);
+        if (d->profile) d->upload_ticks += dt;
+        if (sl >= 0 && sl < GCL_STAGE_RING_SLOTS) {
+            if (ev_rec_stage) d->stage_ev_pending[sl] = 1;
+            d->stage_slot_busy[sl] = 0;
+        }
+        if (si >= 0 && si < 32) {
+            if (ev_rec_surf) d->surf_ev_pending[si] = 1;
+            d->surf_pack_state[si] = (rc == CUDA_SUCCESS) ? 0 : -1;
+        }
+        d->upload_busy = 0;
+        WakeAllConditionVariable(&d->pack_done_cv);
+        ReleaseSRWLockExclusive(&d->pack_lock);
+    }
+    return 0;
+}
+
+static void dec_pack_pool_init(gcl_dec_t *d) {
+    if (!d || d->pack_nthreads > 0) return;
+    InitializeSRWLock(&d->pack_lock);
+    InitializeConditionVariable(&d->pack_cv);
+    InitializeConditionVariable(&d->pack_done_cv);
+    InitializeConditionVariable(&d->upload_cv);
+    d->pack_stop = 0;
+    d->upload_busy = 0;
+    d->pack_head = d->pack_tail = 0;
+    d->h2d_ready_head = d->h2d_ready_tail = 0;
+
+    int nt = (d->num_procs >= 32) ? 6 : ((d->num_procs >= 16) ? 4 : ((d->num_procs >= 8) ? 4 : 2));
+    const char *env_pw = getenv("GCL6_PACK_THREADS");
+    if (env_pw && env_pw[0]) {
+        int req = atoi(env_pw);
+        if (req >= 1) nt = (req > GCL_PACK_MAX_WORKERS) ? GCL_PACK_MAX_WORKERS : req;
+    }
+    if (nt > GCL_PACK_MAX_WORKERS) nt = GCL_PACK_MAX_WORKERS;
+    for (int i = 0; i < nt; ++i) {
+        HANDLE h = CreateThread(NULL, 0, gcl_pack_worker_main, d, 0, NULL);
+        if (!h) break;
+        d->pack_threads[d->pack_nthreads++] = h;
+    }
+    if (d->pack_nthreads > 0) {
+        d->upload_thread = CreateThread(NULL, 0, gcl_upload_worker_main, d, 0, NULL);
+    }
+}
+
+static CUresult dec_flush_ready_h2d(gcl_dec_t *d) {
+    /* When dedicated upload_thread is running, it drains h2d_ready asynchronously! */
+    if (!d || d->pack_nthreads <= 0 || d->upload_thread) return CUDA_SUCCESS;
+    int surfs[GCL_PACK_Q_CAP];
+    int slots[GCL_PACK_Q_CAP];
+    int cnt = 0;
+    AcquireSRWLockExclusive(&d->pack_lock);
+    while (d->h2d_ready_head != d->h2d_ready_tail && cnt < GCL_PACK_Q_CAP) {
+        unsigned hi = d->h2d_ready_head++;
+        int si = d->h2d_ready_surf[hi & (GCL_PACK_Q_CAP - 1)];
+        int sl = d->h2d_ready_slot[hi & (GCL_PACK_Q_CAP - 1)];
+        surfs[cnt] = si;
+        slots[cnt] = sl;
+        if (si >= 0 && si < 32 && d->surf_pack_state[si] == 2) {
+            d->surf_pack_state[si] = 0;
+        }
+        ++cnt;
+    }
+    ReleaseSRWLockExclusive(&d->pack_lock);
+    CUresult first_err = CUDA_SUCCESS;
+    for (int k = 0; k < cnt; ++k) {
+        BYTE *packed = (BYTE *)d->sw_stage_ring[slots[k]];
+        CUresult rc = d->h2d(d->d_surf[surfs[k]], packed, d->surf_sz);
+        if (rc == CUDA_SUCCESS) rc = d->sync();
+        d->stage_slot_busy[slots[k]] = 0;
+        if (rc != CUDA_SUCCESS && first_err == CUDA_SUCCESS) first_err = rc;
+    }
+    return first_err;
+}
+
+static CUresult dec_ensure_surface_ready(gcl_dec_t *d, int si) {
+    if (!d || d->pack_nthreads <= 0 || si < 0 || si >= 32) return CUDA_SUCCESS;
+    if (!d->upload_thread) {
+        CUresult rc = dec_flush_ready_h2d(d);
+        if (rc != CUDA_SUCCESS) return rc;
+    }
+    AcquireSRWLockExclusive(&d->pack_lock);
+    while (d->surf_pack_state[si] == 1 || (d->upload_thread && d->surf_pack_state[si] == 2)) {
+        SleepConditionVariableSRW(&d->pack_done_cv, &d->pack_lock, INFINITE, 0);
+    }
+    int st = d->surf_pack_state[si];
+    if (st < 0) d->surf_pack_state[si] = 0;
+    int need_flush = (!d->upload_thread && d->h2d_ready_head != d->h2d_ready_tail);
+    ReleaseSRWLockExclusive(&d->pack_lock);
+    if (need_flush) return dec_flush_ready_h2d(d);
+    return (st < 0) ? CUDA_ERROR_INVALID_VALUE : CUDA_SUCCESS;
+}
+
+static void dec_pack_pool_drain(gcl_dec_t *d, int discard_h2d) {
+    if (!d || d->pack_nthreads <= 0) return;
+    AcquireSRWLockExclusive(&d->pack_lock);
+    if (discard_h2d) {
+        while (d->pack_head != d->pack_tail || d->upload_busy) {
+            SleepConditionVariableSRW(&d->pack_done_cv, &d->pack_lock, INFINITE, 0);
+        }
+        d->h2d_ready_head = d->h2d_ready_tail = 0;
+        for (int i = 0; i < 32; ++i) d->surf_pack_state[i] = 0;
+        for (int s = 0; s < GCL_STAGE_RING_SLOTS; ++s) d->stage_slot_busy[s] = 0;
+    } else {
+        while (d->pack_head != d->pack_tail ||
+               (d->upload_thread && (d->h2d_ready_head != d->h2d_ready_tail || d->upload_busy))) {
+            SleepConditionVariableSRW(&d->pack_done_cv, &d->pack_lock, INFINITE, 0);
+        }
+    }
+    ReleaseSRWLockExclusive(&d->pack_lock);
+    if (!discard_h2d && !d->upload_thread) (void)dec_flush_ready_h2d(d);
+}
+
+static void dec_pack_pool_shutdown(gcl_dec_t *d) {
+    if (!d || d->pack_nthreads <= 0) return;
+    dec_pack_pool_drain(d, 1);
+    AcquireSRWLockExclusive(&d->pack_lock);
+    d->pack_stop = 1;
+    WakeAllConditionVariable(&d->pack_cv);
+    WakeAllConditionVariable(&d->upload_cv);
+    ReleaseSRWLockExclusive(&d->pack_lock);
+    WaitForMultipleObjects((DWORD)d->pack_nthreads, d->pack_threads, TRUE, INFINITE);
+    for (int i = 0; i < d->pack_nthreads; ++i) {
+        if (d->pack_threads[i]) {
+            CloseHandle(d->pack_threads[i]);
+            d->pack_threads[i] = NULL;
+        }
+    }
+    if (d->upload_thread) {
+        WaitForSingleObject(d->upload_thread, INFINITE);
+        CloseHandle(d->upload_thread);
+        d->upload_thread = NULL;
+    }
+    d->pack_nthreads = 0;
+}
+
+static int dec_acquire_stage_slot(gcl_dec_t *d, int *out_slot) {
+    for (;;) {
+        if (!d->upload_thread) (void)dec_flush_ready_h2d(d);
+        /* 1. Prefer a slot that is neither busy in pack/upload nor pending in H2D
+         *    (poll cuEventQuery non-blockingly to reclaim completed slots without extra allocs) */
+        AcquireSRWLockExclusive(&d->pack_lock);
+        for (int n = 0; n < d->sw_stage_ring_cnt; ++n) {
+            int s = (int)((d->sw_stage_cursor + (unsigned)n) % (unsigned)d->sw_stage_ring_cnt);
+            if (!d->stage_slot_busy[s]) {
+                if (d->stage_ev_pending[s] && d->event_query && d->stage_ev[s] &&
+                    d->event_query(d->stage_ev[s]) == CUDA_SUCCESS) {
+                    d->stage_ev_pending[s] = 0;
+                }
+                if (!d->stage_ev_pending[s]) {
+                    d->sw_stage_cursor = (unsigned)(s + 1);
+                    ReleaseSRWLockExclusive(&d->pack_lock);
+                    *out_slot = s;
+                    return 1;
+                }
+            }
+        }
+        ReleaseSRWLockExclusive(&d->pack_lock);
+        /* 2. Lazily grow staging ring up to GCL_STAGE_RING_SLOTS before stalling */
+        if (d->sw_stage_ring_cnt < GCL_STAGE_RING_SLOTS && d->sw_stage_ring_sz >= d->surf_sz) {
+            void *ptr = NULL;
+            int pinned = 0;
+            if (dec_alloc_one_stage_buf(d, d->sw_stage_ring_sz, &ptr, &pinned)) {
+                int s = d->sw_stage_ring_cnt++;
+                d->sw_stage_ring[s] = ptr;
+                d->sw_stage_ring_pinned[s] = pinned;
+                d->stage_slot_busy[s] = 0;
+                d->stage_ev_pending[s] = 0;
+                d->sw_stage_cursor = (unsigned)(s + 1);
+                *out_slot = s;
+                return 1;
+            }
+        }
+        /* 3. Wait for upload/pack pool to release a slot */
+        AcquireSRWLockExclusive(&d->pack_lock);
+        int found = -1;
+        for (int n = 0; n < d->sw_stage_ring_cnt; ++n) {
+            int s = (int)((d->sw_stage_cursor + (unsigned)n) % (unsigned)d->sw_stage_ring_cnt);
+            if (!d->stage_slot_busy[s]) { found = s; break; }
+        }
+        if (found < 0) {
+            SleepConditionVariableSRW(&d->pack_done_cv, &d->pack_lock, INFINITE, 0);
+            ReleaseSRWLockExclusive(&d->pack_lock);
+            continue;
+        }
+        ReleaseSRWLockExclusive(&d->pack_lock);
+        if (d->stage_ev_pending[found] && d->stage_ev[found] && d->event_sync) {
+            (void)d->event_sync(d->stage_ev[found]);
+            d->stage_ev_pending[found] = 0;
+        }
+        d->sw_stage_cursor = (unsigned)(found + 1);
+        *out_slot = found;
+        return 1;
+    }
+}
 
 static CUresult gcl_sw_upload_fast(gcl_dec_t *d, gcl_sw_frame_t *src) {
     int i = src->picture->curr_pic_idx;
@@ -572,9 +924,91 @@ static CUresult gcl_sw_upload_fast(gcl_dec_t *d, gcl_sw_frame_t *src) {
     }
 
     int use_async = (d->async_upload && d->h2d_async && d->upload_stream && d->sw_stage_ring_cnt >= 2);
+    int use_avx2 = gcl_cpu_has_avx2();
+
+    /* True async pack+H2D overlap path: hand off ref-counted AVFrame to persistent pack pool
+     * and return immediately so avcodec decodes frame N+1 while frame N is packed and DMA'd! */
+    if (use_async && src->u && src->v && gcl_sw_current_frame_ref && av_frame_unref_fn) {
+        if (d->pack_nthreads <= 0) dec_pack_pool_init(d);
+        if (d->pack_nthreads > 0) {
+            LONGLONG t0 = d->profile ? av_ticks() : 0;
+            /* Ensure this surface isn't still in flight from a previous wrap-around */
+            CUresult pre_rc = dec_ensure_surface_ready(d, i);
+            if (pre_rc != CUDA_SUCCESS) return pre_rc;
+
+            int slot = 0;
+            if (!dec_acquire_stage_slot(d, &slot)) return CUDA_ERROR_OUT_OF_MEMORY;
+            BYTE *packed = (BYTE *)d->sw_stage_ring[slot];
+            if (!packed) return CUDA_ERROR_OUT_OF_MEMORY;
+
+            int workers = d->pack_nthreads;
+            if ((DWORD)workers > plan.ch) workers = (plan.ch > 0) ? (int)plan.ch : 1;
+
+            AcquireSRWLockExclusive(&d->pack_lock);
+            while ((d->pack_tail - d->pack_head) >= (GCL_PACK_Q_CAP - 1U)) {
+                SleepConditionVariableSRW(&d->pack_done_cv, &d->pack_lock, INFINITE, 0);
+            }
+            unsigned tidx = d->pack_tail;
+            gcl_pack_job_t *job = &d->pack_q[tidx & (GCL_PACK_Q_CAP - 1)];
+            job->ctx.src_y = src->nv12;
+            job->ctx.src_u = src->u;
+            job->ctx.src_v = src->v;
+            job->ctx.dst = packed;
+            job->ctx.src_y_pitch = src->pitch;
+            job->ctx.src_u_stride = src->u_stride;
+            job->ctx.src_v_stride = src->v_stride;
+            job->ctx.dst_pitch = (DWORD)d->pitch;
+            job->ctx.dst_row_bytes = plan.dst_row_bytes;
+            job->ctx.visible_w = src->visible_w;
+            job->ctx.visible_h = src->visible_h;
+            job->ctx.cw = plan.cw;
+            job->ctx.ch = plan.ch;
+            job->ctx.uv_off = plan.uv_off;
+            job->ctx.mode = plan.mode;
+            job->ctx.shift = plan.shift;
+            job->ctx.use_avx2 = use_avx2;
+            job->ctx.chroma_fmt = plan.chroma_fmt;
+            job->ctx.num_bands = workers;
+            job->ctx.next_band = 0;
+            job->surf_idx = i;
+            job->slot = slot;
+            job->y_end_bytes = (size_t)src->visible_h * (size_t)d->pitch;
+            job->uv_end_bytes = plan.uv_off + (size_t)plan.ch * (size_t)d->pitch;
+            job->surf_sz = d->surf_sz;
+            job->frame_ref = gcl_sw_current_frame_ref;
+            job->next_band_claimed = 0;
+            job->bands_done = 0;
+            d->stage_slot_busy[slot] = 1;
+            d->surf_pack_state[i] = 1; /* packing */
+            d->pack_tail = tidx + 1;
+            WakeAllConditionVariable(&d->pack_cv);
+            ReleaseSRWLockExclusive(&d->pack_lock);
+
+            gcl_sw_current_frame_owned = 1;
+            d->surf_status[i] = 2;
+            src->uploaded = 1;
+            if (d->profile) {
+                d->pack_ticks += av_ticks() - t0;
+                ++d->profile_frames;
+                if ((d->profile_frames % 100U) == 0U) {
+                    fprintf(stderr, "[GCL6 AV PROF] frames=%u avg_enq_ms=%.3f avg_upload_ms=%.3f avg_sync_ms=%.3f (async_pool=1 slots=%d workers=%d avx2=%d)\n",
+                            d->profile_frames,
+                            av_ms(d->pack_ticks) / d->profile_frames,
+                            av_ms(d->upload_ticks) / d->profile_frames,
+                            av_ms(d->sync_ticks) / d->profile_frames,
+                            d->sw_stage_ring_cnt, workers, use_avx2);
+                }
+            }
+            return CUDA_SUCCESS;
+        }
+    }
+
     int slot = 0;
     BYTE *packed = NULL;
     if (d->sw_stage_ring_cnt > 0 && d->sw_stage_ring_sz >= d->surf_sz) {
+        if (d->pack_nthreads > 0) {
+            (void)dec_pack_pool_drain(d, 0);
+        }
         slot = use_async ? (int)(d->sw_stage_cursor % (unsigned)d->sw_stage_ring_cnt) : 0;
         d->sw_stage_cursor++;
         if (use_async && d->stage_ev_pending[slot] && d->stage_ev[slot] && d->event_sync) {
@@ -590,7 +1024,6 @@ static CUresult gcl_sw_upload_fast(gcl_dec_t *d, gcl_sw_frame_t *src) {
 
     LONGLONG t0 = d->profile ? av_ticks() : 0;
     int workers = plan.recommended_workers;
-    int use_avx2 = gcl_cpu_has_avx2();
     if (src->u && src->v) {
         size_t y_end_bytes = (size_t)src->visible_h * (size_t)d->pitch;
         size_t uv_end_bytes = plan.uv_off + (size_t)plan.ch * (size_t)d->pitch;
@@ -626,6 +1059,9 @@ static CUresult gcl_sw_upload_fast(gcl_dec_t *d, gcl_sw_frame_t *src) {
         pc->num_bands = workers;
         pc->next_band = 0;
 
+        if (workers > 1 && !d->nt_pack_work) {
+            d->nt_pack_work = CreateThreadpoolWork(gcl_nt_pack_pool_cb, &d->pack_ctx, NULL);
+        }
         if (workers > 1 && d->nt_pack_work) {
             for (int w = 1; w < workers; ++w) SubmitThreadpoolWork(d->nt_pack_work);
             gcl_nt_pack_pool_cb(NULL, pc, NULL);
@@ -758,34 +1194,34 @@ static VOID CALLBACK gcl_dec_pool(PTP_CALLBACK_INSTANCE instance, PVOID arg, PTP
 typedef int (*gcl_av_emit_v2)(void *, int, int, const uint8_t *, int,
                               const uint8_t *, int, const uint8_t *, int,
                               int64_t, int, int);
+typedef int (*gcl_av_emit_v3)(void *, int, int, const uint8_t *, int,
+                              const uint8_t *, int, const uint8_t *, int,
+                              int64_t, int, int, void *);
 typedef int (*gcl_av_push_v2_fn)(void *, const uint8_t *, unsigned, int64_t,
                                  gcl_av_emit_v2, void *);
+typedef int (*gcl_av_push_v3_fn)(void *, const uint8_t *, unsigned, int64_t,
+                                 gcl_av_emit_v3, void *);
 static INIT_ONCE gcl_av_v2_once = INIT_ONCE_STATIC_INIT;
 static gcl_av_push_v2_fn av_push_v2_fn;
+static gcl_av_push_v3_fn av_push_v3_fn;
 
 static BOOL CALLBACK gcl_av_v2_load(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     (void)once; (void)param; (void)ctx;
     InitOnceExecuteOnce(&gcl_av_once, gcl_av_load, NULL, NULL);
     HMODULE h = GetModuleHandleW(L"gcl_avdecode.dll");
-    if (h) av_push_v2_fn = (gcl_av_push_v2_fn)GetProcAddress(h, "gcl_av_push_v2");
+    if (h) {
+        av_push_v2_fn = (gcl_av_push_v2_fn)GetProcAddress(h, "gcl_av_push_v2");
+        av_push_v3_fn = (gcl_av_push_v3_fn)GetProcAddress(h, "gcl_av_push_v3");
+        av_frame_unref_fn = (gcl_av_frame_unref_fn)GetProcAddress(h, "gcl_av_frame_unref_v1");
+    }
     return TRUE;
 }
 
 static __declspec(thread) int gcl_in_av_seq_cb;
 
 static void gcl_av_prepare_env_for_codec(int codec) {
-    char existing[32];
-    if (GetEnvironmentVariableA("GCL6_AV_THREADS", existing, (DWORD)sizeof(existing)) > 0) return;
-    SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    int procs = (int)si.dwNumberOfProcessors;
-    if (codec == 11) {
-        if (procs >= 48) SetEnvironmentVariableA("GCL6_AV_THREADS", "32");
-        else if (procs >= 24) SetEnvironmentVariableA("GCL6_AV_THREADS", "24");
-    } else if (codec == 4) {
-        if (procs >= 48) SetEnvironmentVariableA("GCL6_AV_THREADS", "24");
-        else if (procs >= 24) SetEnvironmentVariableA("GCL6_AV_THREADS", "20");
-    }
+    /* Thread count and libdav1d max_frame_delay are now configured universally inside gcl_avdecode.c. */
+    (void)codec;
 }
 
 static int gcl_av_codec_supported(int codec) {
@@ -796,19 +1232,35 @@ static int gcl_av_codec_supported(int codec) {
     return InitOnceExecuteOnce(&gcl_av_once, gcl_av_load, NULL, NULL) && av_support_fn && av_support_fn(codec);
 }
 
-static int gcl_av_output_ex(void *owner, int w, int h, const uint8_t *y, int sy,
+static int gcl_parser_flush_disp_q(gcl_parser_t *ps) {
+    if (!ps) return 1;
+    while (ps->disp_cnt > 0) {
+        int idx = ps->disp_q[ps->disp_head].index;
+        int64_t ts = ps->disp_q[ps->disp_head].pts;
+        ps->disp_head = (ps->disp_head + 1) & 3;
+        ps->disp_cnt--;
+        if (ps->params.pfnDisplayPicture) {
+            struct { int index, progressive, top, repeat; int64_t timestamp; } di = { idx, 1, 0, 0, ts };
+            if (!ps->params.pfnDisplayPicture(ps->params.pUserData, &di)) return 0;
+        }
+    }
+    return 1;
+}
+
+static int gcl_av_output_v3(void *owner, int w, int h, const uint8_t *y, int sy,
                             const uint8_t *u, int su, const uint8_t *v, int sv,
-                            int64_t pts, int bit_depth, int chroma_fmt) {
+                            int64_t pts, int bit_depth, int chroma_fmt, void *frame_ref) {
     gcl_parser_t *ps = (gcl_parser_t *)owner;
     uint8_t bd_minus8 = (bit_depth > 8) ? (uint8_t)(bit_depth - 8) : 0;
     int cf = (chroma_fmt >= 1 && chroma_fmt <= 3) ? chroma_fmt : 1;
     if (!ps->seq_sent || ps->width != w || ps->height != h || ps->bit_depth_minus8 != bd_minus8) {
+        if (!gcl_parser_flush_disp_q(ps)) return 0;
         GCL_CUVIDEOFORMAT fmt = {0};
         fmt.codec = ps->params.CodecType;
         fmt.chroma_format = cf;
         fmt.bit_depth_luma_minus8 = bd_minus8;
         fmt.bit_depth_chroma_minus8 = bd_minus8;
-        fmt.min_num_decode_surfaces = (ps->params.CodecType == 8 || ps->params.CodecType == 4 || ps->params.CodecType == 11) ? 24 : 16;
+        fmt.min_num_decode_surfaces = (ps->params.CodecType == 4) ? 20 : ((ps->params.CodecType == 8) ? 18 : 16);
         fmt.coded_width = w; fmt.coded_height = h;
         fmt.display_area.right = w; fmt.display_area.bottom = h;
         fmt.progressive_sequence = 1;
@@ -825,45 +1277,92 @@ static int gcl_av_output_ex(void *owner, int w, int h, const uint8_t *y, int sy,
         ps->seq_sent = 1; ps->width = w; ps->height = h; ps->bit_depth_minus8 = bd_minus8;
         ps->mb_w = (w + 15) / 16; ps->mb_h = (h + 15) / 16;
         ps->pic_idx = 0;
+        int dd = (ps->params.ulMaxDisplayDelay == 0) ? 0
+               : ((ps->params.ulMaxDisplayDelay >= 3) ? 3 : (int)ps->params.ulMaxDisplayDelay);
+        const char *env_dd = getenv("GCL6_CUVID_DISP_DELAY");
+        if (env_dd && env_dd[0]) {
+            int req = atoi(env_dd);
+            if (req >= 0 && req <= 3) dd = req;
+        }
+        ps->disp_delay = dd;
     }
     GCL_CUVIDPICPARAMS pp = {0};
     pp.curr_pic_idx = ps->pic_idx;
     pp.pic_width_in_mbs = ps->mb_w; pp.frame_height_in_mbs = ps->mb_h;
     gcl_sw_frame_t frame = { &pp, y, (DWORD)sy, (DWORD)h, (DWORD)w, (DWORD)h, 0, u, v, su, sv, bit_depth, cf };
     gcl_sw_frame_t *prev = gcl_sw_current;
+    void *prev_ref = gcl_sw_current_frame_ref;
+    int prev_owned = gcl_sw_current_frame_owned;
     gcl_sw_current = &frame;
+    gcl_sw_current_frame_ref = frame_ref;
+    gcl_sw_current_frame_owned = 0;
     int ok = ps->params.pfnDecodePicture && ps->params.pfnDecodePicture(ps->params.pUserData, &pp) && frame.uploaded;
+    int owned = gcl_sw_current_frame_owned;
     gcl_sw_current = prev;
+    gcl_sw_current_frame_ref = prev_ref;
+    gcl_sw_current_frame_owned = prev_owned;
     if (!ok) return 0;
     if (ps->params.pfnDisplayPicture) {
-        struct { int index, progressive, top, repeat; int64_t timestamp; } di = { ps->pic_idx, 1, 0, 0, pts };
-        if (!ps->params.pfnDisplayPicture(ps->params.pUserData, &di)) return 0;
+        if (owned && ps->disp_delay > 0) {
+            ps->disp_q[ps->disp_tail].index = ps->pic_idx;
+            ps->disp_q[ps->disp_tail].pts = pts;
+            ps->disp_tail = (ps->disp_tail + 1) & 3;
+            ps->disp_cnt++;
+            while (ps->disp_cnt > ps->disp_delay) {
+                int idx = ps->disp_q[ps->disp_head].index;
+                int64_t ts = ps->disp_q[ps->disp_head].pts;
+                ps->disp_head = (ps->disp_head + 1) & 3;
+                ps->disp_cnt--;
+                struct { int index, progressive, top, repeat; int64_t timestamp; } di = { idx, 1, 0, 0, ts };
+                if (!ps->params.pfnDisplayPicture(ps->params.pUserData, &di)) return 0;
+            }
+        } else {
+            struct { int index, progressive, top, repeat; int64_t timestamp; } di = { ps->pic_idx, 1, 0, 0, pts };
+            if (!ps->params.pfnDisplayPicture(ps->params.pUserData, &di)) return 0;
+        }
     }
     ps->pic_idx = (ps->pic_idx + 1) % ps->num_surfaces;
-    return 1;
+    return owned ? 2 : 1;
+}
+
+static int gcl_av_output_ex(void *owner, int w, int h, const uint8_t *y, int sy,
+                            const uint8_t *u, int su, const uint8_t *v, int sv,
+                            int64_t pts, int bit_depth, int chroma_fmt) {
+    return gcl_av_output_v3(owner, w, h, y, sy, u, su, v, sv, pts, bit_depth, chroma_fmt, NULL) > 0;
 }
 
 static CUresult gcl_av_packet_ex(gcl_parser_t *ps, const GCL_CUVIDSOURCEDATAPACKET *pkt) {
     InitOnceExecuteOnce(&gcl_av_v2_once, gcl_av_v2_load, NULL, NULL);
-    if (!av_push_v2_fn) return gcl_av_packet(ps, pkt);
+    if (!av_push_v3_fn && !av_push_v2_fn) return gcl_av_packet(ps, pkt);
     if (pkt->payload_size && !pkt->payload) return CUDA_ERROR_INVALID_VALUE;
     if ((pkt->flags & 4U) && ps->av) {
-        av_push_v2_fn(ps->av, NULL, 0, 0, NULL, NULL);
+        if (!gcl_parser_flush_disp_q(ps)) return CUDA_ERROR_INVALID_VALUE;
+        if (av_push_v3_fn) av_push_v3_fn(ps->av, NULL, 0, 0, NULL, NULL);
+        else av_push_v2_fn(ps->av, NULL, 0, 0, NULL, NULL);
     }
     if (pkt->payload_size) {
         if (!ps->av) ps->av = av_open_fn(ps->params.CodecType);
         if (!ps->av) return CUDA_ERROR_NOT_SUPPORTED;
-        int rc = av_push_v2_fn(ps->av, pkt->payload, pkt->payload_size,
-                               (pkt->flags & 2U) ? pkt->timestamp : INT64_MIN,
-                               gcl_av_output_ex, ps);
+        int rc = av_push_v3_fn
+            ? av_push_v3_fn(ps->av, pkt->payload, pkt->payload_size,
+                            (pkt->flags & 2U) ? pkt->timestamp : INT64_MIN,
+                            gcl_av_output_v3, ps)
+            : av_push_v2_fn(ps->av, pkt->payload, pkt->payload_size,
+                            (pkt->flags & 2U) ? pkt->timestamp : INT64_MIN,
+                            gcl_av_output_ex, ps);
         if (rc) {
             fprintf(stderr, "[GCL6 AV] packet failure %d\n", rc);
             return CUDA_ERROR_INVALID_VALUE;
         }
     }
     if (pkt->flags & 1U) {
-        if (ps->av && av_push_v2_fn(ps->av, NULL, 0, 0, gcl_av_output_ex, ps))
-            return CUDA_ERROR_INVALID_VALUE;
+        if (ps->av) {
+            int drc = av_push_v3_fn
+                ? av_push_v3_fn(ps->av, NULL, 0, 0, gcl_av_output_v3, ps)
+                : av_push_v2_fn(ps->av, NULL, 0, 0, gcl_av_output_ex, ps);
+            if (drc) return CUDA_ERROR_INVALID_VALUE;
+        }
+        if (!gcl_parser_flush_disp_q(ps)) return CUDA_ERROR_INVALID_VALUE;
         if ((pkt->flags & 16U) && ps->params.pfnDisplayPicture)
             ps->params.pfnDisplayPicture(ps->params.pUserData, NULL);
     }
@@ -1266,8 +1765,10 @@ static void dec_sync_upload_stream(gcl_dec_t *d) {
 }
 
 static void dec_free_sw_stage(gcl_dec_t *d) {
+    dec_pack_pool_drain(d, 1);
     dec_sync_upload_stream(d);
-    for (int s = 0; s < d->sw_stage_ring_cnt && s < GCL_STAGE_RING_SLOTS; ++s) {
+    int slab_cnt = d->sw_stage_slab ? GCL_STAGE_RING_INIT : 0;
+    for (int s = slab_cnt; s < d->sw_stage_ring_cnt && s < GCL_STAGE_RING_SLOTS; ++s) {
         void *p = d->sw_stage_ring[s];
         if (!p) continue;
         if (d->sw_stage_ring_pinned[s] == 1 && d->host_free) {
@@ -1279,6 +1780,23 @@ static void dec_free_sw_stage(gcl_dec_t *d) {
         }
         d->sw_stage_ring[s] = NULL;
         d->sw_stage_ring_pinned[s] = 0;
+        d->stage_slot_busy[s] = 0;
+    }
+    if (d->sw_stage_slab) {
+        if (d->sw_stage_slab_pinned == 1 && d->host_free) {
+            d->host_free(d->sw_stage_slab);
+        } else if (d->sw_stage_slab_pinned == 0) {
+            VirtualFree(d->sw_stage_slab, 0, MEM_RELEASE);
+        } else {
+            free(d->sw_stage_slab);
+        }
+        d->sw_stage_slab = NULL;
+        d->sw_stage_slab_pinned = 0;
+    }
+    for (int s = 0; s < GCL_STAGE_RING_SLOTS; ++s) {
+        d->sw_stage_ring[s] = NULL;
+        d->sw_stage_ring_pinned[s] = 0;
+        d->stage_slot_busy[s] = 0;
     }
     d->sw_stage_ring_cnt = 0;
     d->sw_stage_ring_sz = 0;
@@ -1308,21 +1826,42 @@ static CUresult dec_alloc_sw_stage_ring(gcl_dec_t *d, size_t sz) {
     if (sz == 0) return CUDA_ERROR_INVALID_VALUE;
     if (d->sw_stage_ring_cnt > 0 && d->sw_stage_ring_sz >= sz) return CUDA_SUCCESS;
     dec_free_sw_stage(d);
-    int target = d->async_upload ? GCL_STAGE_RING_SLOTS : 1;
+    size_t aligned_sz = (sz + 4095ULL) & ~4095ULL;
+    int target = d->async_upload ? GCL_STAGE_RING_INIT : 1;
+    if (target > 1) {
+        void *slab = NULL;
+        int pinned = 0;
+        if (dec_alloc_one_stage_buf(d, aligned_sz * (size_t)target, &slab, &pinned)) {
+            d->sw_stage_slab = slab;
+            d->sw_stage_slab_pinned = pinned;
+            for (int s = 0; s < target; ++s) {
+                d->sw_stage_ring[s] = (BYTE *)slab + (size_t)s * aligned_sz;
+                d->sw_stage_ring_pinned[s] = pinned;
+                d->stage_slot_busy[s] = 0;
+            }
+            d->sw_stage_ring_cnt = target;
+            d->sw_stage_ring_sz = aligned_sz;
+            d->sw_stage = d->sw_stage_ring[0];
+            d->sw_stage_sz = aligned_sz;
+            d->sw_stage_pinned = pinned;
+            return CUDA_SUCCESS;
+        }
+    }
     for (int s = 0; s < target; ++s) {
         void *ptr = NULL;
         int pinned = 0;
-        if (!dec_alloc_one_stage_buf(d, sz, &ptr, &pinned)) {
+        if (!dec_alloc_one_stage_buf(d, aligned_sz, &ptr, &pinned)) {
             if (s == 0) return CUDA_ERROR_OUT_OF_MEMORY;
             break;
         }
         d->sw_stage_ring[s] = ptr;
         d->sw_stage_ring_pinned[s] = pinned;
+        d->stage_slot_busy[s] = 0;
         d->sw_stage_ring_cnt = s + 1;
     }
-    d->sw_stage_ring_sz = sz;
+    d->sw_stage_ring_sz = aligned_sz;
     d->sw_stage = d->sw_stage_ring[0];
-    d->sw_stage_sz = sz;
+    d->sw_stage_sz = aligned_sz;
     d->sw_stage_pinned = d->sw_stage_ring_pinned[0];
     return CUDA_SUCCESS;
 }
@@ -1332,9 +1871,15 @@ static CUresult dec_alloc_sw_stage(gcl_dec_t *d, size_t sz) {
 }
 
 static void dec_free_buffers(gcl_dec_t *d) {
-    for (int i = 0; i < d->num_surfaces && i < 32; i++) {
-        if (d->d_surf[i]) { d->mem_free(d->d_surf[i]); d->d_surf[i] = 0; }
-        d->surf_status[i] = 0;
+    if (d->d_surf_slab) {
+        d->mem_free(d->d_surf_slab);
+        d->d_surf_slab = 0;
+        for (int i = 0; i < 32; i++) { d->d_surf[i] = 0; d->surf_status[i] = 0; }
+    } else {
+        for (int i = 0; i < d->num_surfaces && i < 32; i++) {
+            if (d->d_surf[i]) { d->mem_free(d->d_surf[i]); d->d_surf[i] = 0; }
+            d->surf_status[i] = 0;
+        }
     }
     if (d->d_y_q)     { d->mem_free(d->d_y_q); d->d_y_q = 0; }
     if (d->d_uv_q)    { d->mem_free(d->d_uv_q); d->d_uv_q = 0; }
@@ -1374,9 +1919,21 @@ static CUresult dec_alloc_buffers(gcl_dec_t *d, unsigned long coded_w, unsigned 
         }
         d->num_surfaces = (int)slay.min_dpb_surfaces;
         gcl_hevc10_dpb_init_rs(&d->hevc_dpb, 16U);
-        for (int i = 0; i < d->num_surfaces && i < 32; i++) {
-            if (d->mem_alloc(&d->d_surf[i], d->surf_sz) != 0) return CUDA_ERROR_OUT_OF_MEMORY;
-            d->surf_status[i] = 0;
+        {
+            size_t surf_stride = (d->surf_sz + 4095ULL) & ~4095ULL;
+            int nsurf = (d->num_surfaces < 32) ? d->num_surfaces : 32;
+            if (nsurf > 0 && d->mem_alloc(&d->d_surf_slab, surf_stride * (size_t)nsurf) == 0 && d->d_surf_slab) {
+                for (int i = 0; i < nsurf; i++) {
+                    d->d_surf[i] = d->d_surf_slab + (size_t)i * surf_stride;
+                    d->surf_status[i] = 0;
+                }
+            } else {
+                d->d_surf_slab = 0;
+                for (int i = 0; i < nsurf; i++) {
+                    if (d->mem_alloc(&d->d_surf[i], d->surf_sz) != 0) return CUDA_ERROR_OUT_OF_MEMORY;
+                    d->surf_status[i] = 0;
+                }
+            }
         }
         d->y_q_sz = d->surf_sz;
         return dec_alloc_sw_stage(d, d->surf_sz);
@@ -1392,9 +1949,21 @@ static CUresult dec_alloc_buffers(gcl_dec_t *d, unsigned long coded_w, unsigned 
     d->pitch = lay.pitch;
     d->surf_sz = lay.surf_sz;
     d->num_surfaces = lay.num_surfaces;
-    for (int i = 0; i < d->num_surfaces; i++) {
-        if (d->mem_alloc(&d->d_surf[i], d->surf_sz) != 0) return CUDA_ERROR_OUT_OF_MEMORY;
-        d->surf_status[i] = 0;
+    {
+        size_t surf_stride = (d->surf_sz + 4095ULL) & ~4095ULL;
+        int nsurf = (d->num_surfaces < 32) ? d->num_surfaces : 32;
+        if (nsurf > 0 && d->mem_alloc(&d->d_surf_slab, surf_stride * (size_t)nsurf) == 0 && d->d_surf_slab) {
+            for (int i = 0; i < nsurf; i++) {
+                d->d_surf[i] = d->d_surf_slab + (size_t)i * surf_stride;
+                d->surf_status[i] = 0;
+            }
+        } else {
+            d->d_surf_slab = 0;
+            for (int i = 0; i < nsurf; i++) {
+                if (d->mem_alloc(&d->d_surf[i], d->surf_sz) != 0) return CUDA_ERROR_OUT_OF_MEMORY;
+                d->surf_status[i] = 0;
+            }
+        }
     }
     if (d->software_only) {
         d->y_q_sz = lay.y_q_sz;
@@ -1468,12 +2037,15 @@ __declspec(dllexport) CUresult CUDAAPI cuvidCreateDecoder(void **phDecoder, void
     d->host_free     = (pfn_cuMemFreeHost)GetProcAddress(cu, "cuMemFreeHost");
     d->launch        = (pfn_cuLaunchKernel)GetProcAddress(cu, "cuLaunchKernel");
     d->sync          = (pfn_cuCtxSynchronize)GetProcAddress(cu, "cuCtxSynchronize");
+    d->ctx_get_current = (pfn_cuCtxGetCurrent)GetProcAddress(cu, "cuCtxGetCurrent");
+    d->ctx_set_current = (pfn_cuCtxSetCurrent)GetProcAddress(cu, "cuCtxSetCurrent");
     d->stream_create = (pfn_cuStreamCreate)GetProcAddress(cu, "cuStreamCreate");
     d->stream_destroy = (pfn_cuStreamDestroy_v2)GetProcAddress(cu, "cuStreamDestroy_v2");
     d->stream_sync   = (pfn_cuStreamSynchronize)GetProcAddress(cu, "cuStreamSynchronize");
     d->event_create  = (pfn_cuEventCreate)GetProcAddress(cu, "cuEventCreate");
     d->event_destroy = (pfn_cuEventDestroy_v2)GetProcAddress(cu, "cuEventDestroy_v2");
     d->event_record  = (pfn_cuEventRecord)GetProcAddress(cu, "cuEventRecord");
+    d->event_query   = (pfn_cuEventQuery)GetProcAddress(cu, "cuEventQuery");
     d->event_sync    = (pfn_cuEventSynchronize)GetProcAddress(cu, "cuEventSynchronize");
 
     if (!d->mod_load || !d->mod_fn || !d->mod_unload || !d->mem_alloc || !d->mem_free ||
@@ -1487,6 +2059,8 @@ __declspec(dllexport) CUresult CUDAAPI cuvidCreateDecoder(void **phDecoder, void
         if (getdev && !getdev(&id)) fprintf(stderr,"[GCL6 VIDEO] decoder gpu=%d\n",id);
     }
     d->vid_lock = (gcl_vid_lock_t *)ci->vidLock;
+    if (d->ctx_get_current) (void)d->ctx_get_current(&d->cu_ctx);
+    if (!d->cu_ctx && d->vid_lock) d->cu_ctx = d->vid_lock->ctx;
     SYSTEM_INFO si; GetSystemInfo(&si);
     d->num_procs = (int)si.dwNumberOfProcessors;
     if (d->num_procs < 1) d->num_procs = 1;
@@ -1500,8 +2074,11 @@ __declspec(dllexport) CUresult CUDAAPI cuvidCreateDecoder(void **phDecoder, void
     d->output_format = ci->OutputFormat;
     gcl_hevc10_dpb_init_rs(&d->hevc_dpb, 16U);
     d->profile = gcl_av_profile_enabled();
-    d->pack_work = CreateThreadpoolWork(gcl_pack_pool_cb, &d->pack_ctx, NULL);
-    d->nt_pack_work = CreateThreadpoolWork(gcl_nt_pack_pool_cb, &d->pack_ctx, NULL);
+    LONGLONG t_create0 = d->profile ? av_ticks() : 0;
+    if (!d->software_only) {
+        d->pack_work = CreateThreadpoolWork(gcl_pack_pool_cb, &d->pack_ctx, NULL);
+        d->nt_pack_work = CreateThreadpoolWork(gcl_nt_pack_pool_cb, &d->pack_ctx, NULL);
+    }
 
     {
         const char *sync_env = getenv("GCL6_CUVID_SYNC_UPLOAD");
@@ -1567,6 +2144,10 @@ __declspec(dllexport) CUresult CUDAAPI cuvidCreateDecoder(void **phDecoder, void
         free(d);
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
+    if (d->software_only && d->async_upload) {
+        dec_pack_pool_init(d);
+    }
+    if (d->profile) d->create_ticks = av_ticks() - t_create0;
     *phDecoder = d;
     return CUDA_SUCCESS;
 }
@@ -1587,6 +2168,7 @@ __declspec(dllexport) CUresult CUDAAPI cuvidReconfigureDecoder(void *hDecoder, G
 __declspec(dllexport) CUresult CUDAAPI cuvidDestroyDecoder(void *hDecoder) {
     gcl_dec_t *d = (gcl_dec_t *)hDecoder;
     if (!d) return CUDA_SUCCESS;
+    dec_pack_pool_shutdown(d);
     dec_free_buffers(d);
     if (d->pack_work) { CloseThreadpoolWork(d->pack_work); d->pack_work = NULL; }
     if (d->nt_pack_work) { CloseThreadpoolWork(d->nt_pack_work); d->nt_pack_work = NULL; }
@@ -1597,8 +2179,8 @@ __declspec(dllexport) CUresult CUDAAPI cuvidDestroyDecoder(void *hDecoder) {
         if (d->surf_ev[s] && d->event_destroy) { d->event_destroy(d->surf_ev[s]); d->surf_ev[s] = NULL; }
     }
     if (d->upload_stream && d->stream_destroy) { d->stream_destroy(d->upload_stream); d->upload_stream = NULL; }
-    if (d->profile_frames) fprintf(stderr,"[AV_TIME] frames=%u pack_ms=%.3f upload_ms=%.3f sync_ms=%.3f\n",
-        d->profile_frames,av_ms(d->pack_ticks),av_ms(d->upload_ticks),av_ms(d->sync_ticks));
+    if (d->profile_frames) fprintf(stderr,"[AV_TIME] frames=%u create_ms=%.3f pack_ms=%.3f upload_ms=%.3f sync_ms=%.3f\n",
+        d->profile_frames,av_ms(d->create_ticks),av_ms(d->pack_ticks),av_ms(d->upload_ticks),av_ms(d->sync_ticks));
     if (d->mod && d->mod_unload) d->mod_unload(d->mod);
     free(d);
     return CUDA_SUCCESS;
@@ -1742,11 +2324,17 @@ __declspec(dllexport) CUresult CUDAAPI cuvidMapVideoFrame64(void *hDecoder, int 
     (void)pVPP;
     if (!d || !pDevPtr || !pPitch || nPicIdx < 0 || nPicIdx >= d->num_surfaces || d->surf_status[nPicIdx] != 2) return CUDA_ERROR_INVALID_VALUE;
     int si = nPicIdx % d->num_surfaces;
+    LONGLONG t0 = d->profile ? av_ticks() : 0;
+    if (d->pack_nthreads > 0) {
+        CUresult prc = dec_ensure_surface_ready(d, si);
+        if (prc != CUDA_SUCCESS) return prc;
+    }
     if (d->async_upload && d->surf_ev_pending[si] && d->surf_ev[si] && d->event_sync) {
         CUresult s_rc = d->event_sync(d->surf_ev[si]);
         d->surf_ev_pending[si] = 0;
         if (s_rc != CUDA_SUCCESS) return s_rc;
     }
+    if (d->profile) d->sync_ticks += av_ticks() - t0;
     *pDevPtr = d->d_surf[si];
     *pPitch = (unsigned int)d->pitch;
     return CUDA_SUCCESS;

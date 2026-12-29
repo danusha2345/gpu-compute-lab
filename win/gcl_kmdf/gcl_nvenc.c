@@ -368,6 +368,7 @@ typedef struct {
     uint32_t dev_type;
     CUmodule mod;
     CUfunction fn_recon;
+    CUfunction fn_deblock;
     CUdeviceptr d_recon;
     uint8_t *recon_y, *recon_uv;
     volatile LONG next_row;
@@ -587,7 +588,14 @@ static int enc_reconstruct(gcl_enc_t *e) {
     void *args[] = { &e->d_y_ac,&e->d_uv_ac,&e->d_y_dc,&e->d_uv_dc,
         &e->d_mb_skip,&e->d_mb_mv,&e->d_ref_nv12,&pitch,&ref_uv,&pitch,
         &e->d_recon,&pitch,&out_uv,&pitch,&e->mb_w,&e->mb_h,&e->width,&e->height,&e->qp };
-    if (e->launch(e->fn_recon,(unsigned)e->total_mbs,1,1,32,1,1,0,NULL,args,NULL) || e->sync()) return -1;
+    if (e->launch(e->fn_recon,(unsigned)e->total_mbs,1,1,32,1,1,0,NULL,args,NULL)) return -1;
+    if (e->fn_deblock && e->qp >= 16) {
+        void *dargs[] = { &e->d_recon,&pitch,&out_uv,&pitch,
+            &e->d_y_ac,&e->d_mb_skip,&e->d_mb_mv,
+            &e->mb_w,&e->mb_h,&e->height,&e->qp };
+        if (e->launch(e->fn_deblock,(unsigned)e->mb_h,1,1,32,1,1,0,NULL,dargs,NULL)) return -1;
+    }
+    if (e->sync()) return -1;
     CUdeviceptr old = e->d_ref_nv12;
     e->d_ref_nv12 = e->d_recon;
     e->d_recon = old;
@@ -654,6 +662,7 @@ static int enc_load_cuda(gcl_enc_t *e) {
     if (e->mod_fn(&e->fn_rgba, e->mod, "k_rgba_to_nv12_v") != 0) return -5;
     (void)e->mod_fn(&e->fn_sad, e->mod, "k_enc_mb_sad_skip");
     (void)e->mod_fn(&e->fn_recon, e->mod, "k_dec_mb_idct_recon");
+    (void)e->mod_fn(&e->fn_deblock, e->mod, "k_h264_deblock_row");
     (void)e->mod_fn(&e->fn_me, e->mod, "k_enc_me_p16x16");
     (void)e->mod_fn(&e->fn_compact, e->mod, "k_compact_mbs");
     (void)e->mod_fn(&e->fn_zero_u32, e->mod, "k_enc_zero_u32");

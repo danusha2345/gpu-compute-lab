@@ -60,6 +60,8 @@ mod qmd_v3;
 #[cfg(any(test, gcl_hardware))]
 mod qmd_graph;
 #[cfg(any(test, gcl_hardware))]
+pub mod qmd_rs;
+#[cfg(any(test, gcl_hardware))]
 mod ce_pushbuf;
 #[cfg(any(test, gcl_hardware))]
 mod mmu_pte;

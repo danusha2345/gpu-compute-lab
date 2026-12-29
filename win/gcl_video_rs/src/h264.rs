@@ -212,7 +212,9 @@ pub fn encode_row_slice(
     bw.ue((idr_pic_id & 0xffff) as u32);
     bw.put(0, 2);
     bw.se(qp - 26);
-    bw.ue(1);
+    bw.ue(2); // disable_deblocking_filter_idc = 2 (in-loop deblock, no cross-slice)
+    bw.se(0); // slice_alpha_c0_offset_div2 = 0
+    bw.se(0); // slice_beta_offset_div2 = 0
 
     let (mut pred_y, mut pred_u0, mut pred_u1, mut pred_v0, mut pred_v1) =
         (128i32, 128i32, 128i32, 128i32, 128i32);
@@ -372,7 +374,9 @@ pub fn encode_p_row_slice(
     bw.put(0, 1);
     bw.put(0, 1);
     bw.se(qp - 26);
-    bw.ue(1);
+    bw.ue(2); // disable_deblocking_filter_idc = 2 (in-loop deblock, no cross-slice)
+    bw.se(0); // slice_alpha_c0_offset_div2 = 0
+    bw.se(0); // slice_beta_offset_div2 = 0
 
     let (mut pred_y, mut pred_u0, mut pred_u1, mut pred_v0, mut pred_v1) =
         (128i32, 128i32, 128i32, 128i32, 128i32);

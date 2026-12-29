@@ -902,7 +902,9 @@ static int g_inited = 0;
 static int g_nvcuda_log = -1;
 static void ensure_um_doorbell(int dev);
 static inline int gcl_stream_is_nb_raw(CUstream h) {
-    return gcl_cuda_rs_stream_is_nonblocking((uint64_t)(uintptr_t)h);
+    uint64_t raw = (uint64_t)(uintptr_t)h;
+    if (raw <= 2ULL) return 0;
+    return gcl_cuda_rs_stream_is_nonblocking(raw);
 }
 static void gcl_stream_mark_gr(CUstream h, uint64_t epoch, uint32_t tag);
 static int gcl_stream_gr_done(gcl_drv_dev *dc, CUstream h);
@@ -918,18 +920,25 @@ static int gcl_independent_graph(gcl_drv_dev *dc, CUstream stream) {
     volatile uint32_t *sem=(volatile uint32_t *)(uintptr_t)dc->um.sem_va;
     return (sem[0x100/4+19]&1U) && (int32_t)(*sem-(dc->nb_graph_tag-1U))>=0;
 }
-static LONGLONG g_um_spin_250us_ticks = 0;
+static LONGLONG g_um_spin_budget_ticks = 0;
 static inline LONGLONG gcl_um_spin_budget_ticks(void) {
-    LONGLONG budget = g_um_spin_250us_ticks;
+    LONGLONG budget = g_um_spin_budget_ticks;
     if (!budget) {
         LARGE_INTEGER qf;
         QueryPerformanceFrequency(&qf);
-        budget = (qf.QuadPart >= 4000LL) ? (qf.QuadPart / 4000LL) : 1LL;
-        g_um_spin_250us_ticks = budget;
+        LONGLONG spin_us = 25000LL; /* 25 ms default (matches CUDA spin wait on multi-core hosts) */
+        const char *ev = getenv("GCL6_UM_SPIN_US");
+        if (ev && ev[0]) {
+            long long parsed = _strtoi64(ev, NULL, 10);
+            if (parsed > 0LL && parsed <= 5000000LL) spin_us = (LONGLONG)parsed;
+        }
+        budget = (qf.QuadPart * spin_us) / 1000000LL;
+        if (budget < 1LL) budget = 1LL;
+        g_um_spin_budget_ticks = budget;
     }
     return budget;
 }
-/* Adaptive 250 us _mm_pause() spin before yielding with Sleep(0).
+/* Adaptive _mm_pause() spin (default 25 ms via GCL6_UM_SPIN_US) before yielding with Sleep(0).
  * Returns 1 if *sem reached target within max_ms, 0 on timeout. */
 static inline int gcl_um_spin_wait_sem(volatile uint32_t *sem, uint32_t target, ULONGLONG max_ms) {
     if ((int32_t)(*sem - target) >= 0) return 1;
@@ -939,18 +948,51 @@ static inline int gcl_um_spin_wait_sem(volatile uint32_t *sem, uint32_t target, 
     ULONGLONG t0 = 0ULL;
     while ((int32_t)(*sem - target) < 0) {
         _mm_pause();
-        if ((++spins & 1023U) == 0U) {
+        if ((++spins & 4095U) == 0U) {
             if (!past_spin_budget) {
                 LONGLONG budget = gcl_um_spin_budget_ticks();
                 LARGE_INTEGER qn;
                 QueryPerformanceCounter(&qn);
                 if (!q_start) {
                     q_start = qn.QuadPart;
-                } else if (qn.QuadPart - q_start >= budget || spins >= 65536U) {
+                } else if (qn.QuadPart - q_start >= budget) {
                     past_spin_budget = 1;
                 }
             }
-            if (past_spin_budget && (spins & 4095U) == 0U) {
+            if (past_spin_budget) {
+                ULONGLONG now = GetTickCount64();
+                if (!t0) t0 = now;
+                else if (now - t0 >= max_ms) return 0;
+                Sleep(0);
+            }
+        }
+    }
+    return 1;
+}
+static inline int gcl_um_spin_wait_gr_ce2(volatile uint32_t *sem, uint32_t target,
+                                          volatile uint32_t *ce2_sem, uint32_t ce2_t,
+                                          ULONGLONG max_ms) {
+    if ((target == 0U || (int32_t)(*sem - target) >= 0) &&
+        (ce2_t == 0U || (int32_t)(*ce2_sem - ce2_t) >= 0)) return 1;
+    uint32_t spins = 0U;
+    LONGLONG q_start = 0;
+    int past_spin_budget = 0;
+    ULONGLONG t0 = 0ULL;
+    while ((target != 0U && (int32_t)(*sem - target) < 0) ||
+           (ce2_t != 0U && (int32_t)(*ce2_sem - ce2_t) < 0)) {
+        _mm_pause();
+        if ((++spins & 4095U) == 0U) {
+            if (!past_spin_budget) {
+                LONGLONG budget = gcl_um_spin_budget_ticks();
+                LARGE_INTEGER qn;
+                QueryPerformanceCounter(&qn);
+                if (!q_start) {
+                    q_start = qn.QuadPart;
+                } else if (qn.QuadPart - q_start >= budget) {
+                    past_spin_budget = 1;
+                }
+            }
+            if (past_spin_budget) {
                 ULONGLONG now = GetTickCount64();
                 if (!t0) t0 = now;
                 else if (now - t0 >= max_ms) return 0;
@@ -2177,7 +2219,7 @@ static inline void gcl_um_ring_doorbell_locked(gcl_drv_dev *dc, uint32_t next_gp
     volatile uint32_t *gp_put = (volatile uint32_t *)(uintptr_t)(dc->um.userd_va + dc->um.gp_put_off);
     volatile uint32_t *doorbell = (volatile uint32_t *)(uintptr_t)(dc->um.doorbell_va + dc->um.doorbell_off);
     um_state[1] = next_gp_put;
-    MemoryBarrier();
+    _WriteBarrier();
     um_state[2] = 1U;
     *gp_put = next_gp_put;
     _mm_sfence();
@@ -2638,6 +2680,8 @@ static CUresult flush_dev_batch_impl(int dev) {
                     const uint64_t va_cb4 = 0xBF80420000ULL;
                     if (rs_step.wrapped) *sem = 0U;
 
+                    const uint32_t max_smem = um_state[29] ? um_state[29] : ((dc->max_smem_per_sm > 0) ? (uint32_t)dc->max_smem_per_sm : 102400U);
+                    const uint32_t sass_ver = gcl_cuda_rs_qmd_sass_version_for_boot0(dc->boot0);
                     for (uint32_t s = 0; s < n; s++) {
                         const GCL6_LAUNCH_EX *l = &dc->batch[s];
                         uint32_t slot = slot_base + s;
@@ -2652,15 +2696,9 @@ static CUresult flush_dev_batch_impl(int dev) {
                             : (uint32_t *)((uint8_t *)(uintptr_t)dc->um.qmd0_va + (size_t)slot * 4096U);
                         uint32_t raw_packed = (l->prog_id == 0xFFFFU) ? copy_regs : l->regs;
                         uint32_t raw_regs = raw_packed & 0xFFU;
-                        uint32_t barriers = (raw_packed >> 8) & 0x1FU;
                         uint32_t carve_hint = (raw_packed >> 13) & 0x7U;
-                        if (barriers == 0U) barriers = 1U;
-                        if (barriers > 16U) barriers = 16U;
                         uint32_t regs = (raw_regs < 16U) ? 16U : (raw_regs > 255U ? 255U : raw_regs);
-                        uint32_t max_smem = um_state[29] ? um_state[29] : ((dc->max_smem_per_sm > 0) ? (uint32_t)dc->max_smem_per_sm : 102400U);
-                        uint32_t max_smem_cfg = gcl_um_smem_cfg_for_bytes(max_smem);
                         uint32_t smem_aligned = (l->shared_bytes + 255U) & ~255U;
-                        uint32_t smem_cfg = gcl_um_smem_cfg_for_bytes(smem_aligned);
                         uint32_t target_smem_cfg = gcl_um_calc_smem_target_cfg(dc, max_smem, smem_aligned, regs, l->block[0], l->block[1], l->block[2], carve_hint);
                         uint64_t s_code_va = (l->prog_id == 0xFFFFU) ? copy_code_va : dc->batch_code_va[s];
                         uint64_t s_cb2_va = dc->batch_cb2_va[s];
@@ -2681,7 +2719,7 @@ static CUresult flush_dev_batch_impl(int dev) {
                         spec.data_dirty = data_dirty ? 1U : 0U;
                         spec.is_first = (s == 0U) ? 1U : 0U;
                         spec.is_last = (s + 1U == n) ? 1U : 0U;
-                        spec.sass_ver = gcl_cuda_rs_qmd_sass_version_for_boot0(dc->boot0);
+                        spec.sass_ver = sass_ver;
                         spec.cb0_va = dc->batch_ext_cb_va[s] ? dc->batch_ext_cb_va[s] : va_cb;
                         spec.cb0_size_bytes = dc->batch_ext_cb_va[s] ? dc->batch_ext_cb_sz[s] : 0U;
                         spec.next_qmd_va = (s + 1U < n)
@@ -2700,7 +2738,6 @@ static CUresult flush_dev_batch_impl(int dev) {
                         spec.cb4_va = (dc->batch_cb4_va[s] && dc->batch_cb4_sz[s]) ? dc->batch_cb4_va[s] : va_cb4;
                         spec.cb4_bytes = (dc->batch_cb4_va[s] && dc->batch_cb4_sz[s]) ? dc->batch_cb4_sz[s] : cb4_bytes;
                         gcl_cuda_rs_um_qmd_build_node(qmd, 64U, &spec);
-                        (void)max_smem_cfg; (void)smem_aligned; (void)smem_cfg; (void)barriers;
                     }
 
                     uint64_t va_qmd_head = use_ext
@@ -2767,9 +2804,14 @@ static CUresult flush_dev_batch_impl(int dev) {
                     dc->hw_pending = 1;
                     dc->pending_tag = tag;
                     dc->um_dirty = 1;
+                    CUstream prev_st = NULL;
                     for (uint32_t k = 0; k < n; k++) {
-                        if (dc->batch_stream[k]) {
-                            gcl_stream_mark_gr(dc->batch_stream[k], dc->um_epoch, tag);
+                        CUstream st = dc->batch_stream[k];
+                        if (st) {
+                            if (st != prev_st) {
+                                gcl_stream_mark_gr(st, dc->um_epoch, tag);
+                                prev_st = st;
+                            }
                             dc->batch_stream[k] = NULL;
                         }
                     }
@@ -3022,34 +3064,7 @@ static CUresult sync_dev_hw_impl(int dev, int *out_via_um) {
                 /* Release dev_cs during pure read-only semaphore poll so concurrent
                  * streams/threads on this device are never blocked while waiting for GPU. */
                 if (use_dev_cs) LeaveCriticalSection(&dc->dev_cs); else if (g_cs_init) LeaveCriticalSection(&g_um_cs);
-                uint32_t spins = 0U;
-                LONGLONG q_start = 0;
-                int past_spin_budget = 0;
-                ULONGLONG t_sy0 = 0ULL;
-                while ((target != 0U && (int32_t)(*sem - target) < 0) ||
-                       (ce2_t != 0U && (int32_t)(*ce2_sem - ce2_t) < 0)) {
-                    _mm_pause();
-                    if ((++spins & 1023U) == 0U) {
-                        if (!past_spin_budget) {
-                            LONGLONG budget = gcl_um_spin_budget_ticks();
-                            LARGE_INTEGER qn;
-                            QueryPerformanceCounter(&qn);
-                            if (!q_start) {
-                                q_start = qn.QuadPart;
-                            } else if (qn.QuadPart - q_start >= budget || spins >= 65536U) {
-                                past_spin_budget = 1;
-                            }
-                        }
-                        if (past_spin_budget && (spins & 4095U) == 0U) {
-                            ULONGLONG now = GetTickCount64();
-                            if (!t_sy0) t_sy0 = now;
-                            else if (now - t_sy0 >= 3000ULL) break;
-                            Sleep(0);
-                        }
-                    }
-                }
-                done = ((target == 0U || (int32_t)(*sem - target) >= 0) &&
-                        (ce2_t == 0U || (int32_t)(*ce2_sem - ce2_t) >= 0));
+                done = gcl_um_spin_wait_gr_ce2(sem, target, ce2_sem, ce2_t, 3000ULL);
                 if (use_dev_cs) EnterCriticalSection(&dc->dev_cs); else if (g_cs_init) EnterCriticalSection(&g_um_cs);
             }
             if (done) {
@@ -8063,7 +8078,9 @@ static int gcl_stream_dev(CUstream st) {
     return gcl_cuda_rs_stream_dev_or_default((uint64_t)(uintptr_t)st, g_cur_dev);
 }
 static void gcl_stream_mark_gr(CUstream h, uint64_t epoch, uint32_t tag) {
-    (void)gcl_cuda_rs_stream_mark_gr((uint64_t)(uintptr_t)h, epoch, tag);
+    uint64_t raw = (uint64_t)(uintptr_t)h;
+    if (raw <= 2ULL) return;
+    (void)gcl_cuda_rs_stream_mark_gr(raw, epoch, tag);
 }
 static int gcl_stream_gr_done(gcl_drv_dev *dc, CUstream h) {
     if (!dc || !dc->um_ready || !dc->um.sem_va) return 0;
@@ -8136,28 +8153,26 @@ static CUresult gcl_query_hw_pending(int dev) {
     if (cs) LeaveCriticalSection(cs);
     return rc;
 }
-/* Both submission and completion must be serialized with the owner.
- * Sampling hw_pending without its lock can miss a concurrent DMA submit. */
+/* Both submission and completion are serialized internally via dev_cs inside
+ * flush_dev_batch / sync_dev_hw (without holding a recursive outer lock so
+ * sync_dev_hw can actually release dev_cs during its semaphore spin-wait). */
 static CUresult gcl_wait_owner(int dev) {
     if (dev < 0 || dev >= g_ndevs) return CUDA_ERROR_INVALID_DEVICE;
     gcl_drv_dev *dc=&g_devs[dev];
-    CRITICAL_SECTION *cs=dc->dev_cs_init ? &dc->dev_cs : (g_cs_init ? &g_um_cs : NULL);
-    if (cs) EnterCriticalSection(cs);
     CUresult rc=flush_dev_batch(dev);
     if (rc==CUDA_SUCCESS && dc->hw_pending) {
-        ULONGLONG t0=GetTickCount64();
+        int gprof = gcl_graph_prof_on();
+        ULONGLONG t0 = gprof ? GetTickCount64() : 0ULL;
         rc=sync_dev_hw(dev);
-        InterlockedAdd64(&g_gp_sync_ms,(LONG64)(GetTickCount64()-t0));
+        if (gprof) InterlockedAdd64(&g_gp_sync_ms,(LONG64)(GetTickCount64()-t0));
     }
-    if (rc==CUDA_SUCCESS) dc->d2h_first=dc->d2h_end=0;
-    if (cs) LeaveCriticalSection(cs);
     return rc;
 }
 DLLEXPORT CUresult cuStreamSynchronize(CUstream hStream) {
     g_sync_why = "stream_sync";
     uint64_t sh = (uint64_t)(uintptr_t)hStream;
     gcl_rs_stream_info si;
-    int valid_s = (gcl_cuda_rs_stream_get_info(sh, &si) == CUDA_SUCCESS);
+    int valid_s = (sh > 2ULL && gcl_cuda_rs_stream_get_info(sh, &si) == CUDA_SUCCESS);
     int dev = valid_s ? si.dev : g_cur_dev;
     if (dev>=0 && dev<g_ndevs && g_devs[dev].sticky_err) return (CUresult)g_devs[dev].sticky_err;
     if (dev>=0 && dev<g_ndevs && hStream && g_devs[dev].dev_cs_init) {
@@ -8216,7 +8231,7 @@ DLLEXPORT CUresult cuStreamSynchronize(CUstream hStream) {
 DLLEXPORT CUresult cuStreamQuery(CUstream hStream) {
     uint64_t sh = (uint64_t)(uintptr_t)hStream;
     gcl_rs_stream_info si;
-    int valid_s = (gcl_cuda_rs_stream_get_info(sh, &si) == CUDA_SUCCESS);
+    int valid_s = (sh > 2ULL && gcl_cuda_rs_stream_get_info(sh, &si) == CUDA_SUCCESS);
     int dev = valid_s ? si.dev : g_cur_dev;
     if (dev >= 0 && dev < g_ndevs && g_devs[dev].sticky_err) return (CUresult)g_devs[dev].sticky_err;
     if (valid_s) {
@@ -8432,18 +8447,18 @@ static CUresult gcl_event_status(gcl_drv_event *ev, int wait) {
                 return CUDA_SUCCESS;
             }
             if (!wait) return CUDA_ERROR_NOT_READY;
-            if ((++spins & 1023U) == 0U) {
+            if ((++spins & 4095U) == 0U) {
                 if (!past_spin_budget) {
                     LONGLONG budget = gcl_um_spin_budget_ticks();
                     LARGE_INTEGER qn;
                     QueryPerformanceCounter(&qn);
                     if (!q_start) {
                         q_start = qn.QuadPart;
-                    } else if (qn.QuadPart - q_start >= budget || spins >= 65536U) {
+                    } else if (qn.QuadPart - q_start >= budget) {
                         past_spin_budget = 1;
                     }
                 }
-                if (past_spin_budget && (spins & 4095U) == 0U) {
+                if (past_spin_budget) {
                     ULONGLONG now = GetTickCount64();
                     if (!start) start = now;
                     else if (now - start >= 5000ULL) return 719;
@@ -11073,14 +11088,14 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
             }
         }
     }
-    ensure_um_doorbell(g->dev);
+    if (!dc->um_ready) ensure_um_doorbell(g->dev);
     if (dc->d2d_q_cnt || dc->w32_cnt || dc->nbatch) {
         CUresult rc = flush_dev_batch(g->dev);
         if (rc != CUDA_SUCCESS) return rc;
     }
+    const int cur_nb = gcl_stream_is_nb_raw(hStream);
     {
         uint64_t cur_st = (uint64_t)(uintptr_t)hStream;
-        int cur_nb = gcl_stream_is_nb_raw(hStream);
         if (!dc->hw_pending && dc->nbatch == 0U) dc->gr_all_nonblocking = cur_nb;
         else dc->gr_all_nonblocking = (dc->gr_all_nonblocking && cur_nb);
         if (dc->last_gr_stream != 0ULL && cur_st != dc->last_gr_stream) dc->gr_multi_stream = 1;
@@ -11347,7 +11362,7 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                     g_graph_peer_copy = 0;
                 } else if (ar == CUDA_SUCCESS && dc->hw_pending && dc->pending_tag) {
                     gcl_stream_mark_gr(hStream, dc->um_epoch, dc->pending_tag);
-                    dc->nb_graph_tag = gcl_stream_is_nb_raw(hStream) ? dc->pending_tag : 0U;
+                    dc->nb_graph_tag = cur_nb ? dc->pending_tag : 0U;
                     dc->nb_graph_stream = (uint64_t)(uintptr_t)hStream;
                     dc->nb_graph_epoch = dc->um_epoch;
                     dc->ce_upload_stream = 0;
@@ -11879,7 +11894,7 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
             dc->hw_pending = 1;
             dc->pending_tag = um_gr_tag;
             gcl_stream_mark_gr(hStream, dc->um_epoch, um_gr_tag);
-            dc->nb_graph_tag = gcl_stream_is_nb_raw(hStream) ? dc->pending_tag : 0U;
+            dc->nb_graph_tag = cur_nb ? dc->pending_tag : 0U;
             dc->nb_graph_stream = (uint64_t)(uintptr_t)hStream;
             dc->nb_graph_epoch = dc->um_epoch;
             dc->ce_upload_stream = 0;
@@ -11989,7 +12004,7 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
             }
             if (dc->hw_pending && dc->pending_tag) {
                 gcl_stream_mark_gr(hStream, dc->um_epoch, dc->pending_tag);
-                dc->nb_graph_tag = gcl_stream_is_nb_raw(hStream) ? dc->pending_tag : 0U;
+                dc->nb_graph_tag = cur_nb ? dc->pending_tag : 0U;
                 dc->nb_graph_stream = (uint64_t)(uintptr_t)hStream;
                 dc->nb_graph_epoch = dc->um_epoch;
                 dc->ce_upload_stream = 0;
@@ -12096,7 +12111,7 @@ static CUresult cuGraphLaunch_impl(CUgraphExec hGraphExec, CUstream hStream) {
                 dc->hw_pending = 1;
                 dc->pending_tag = (uint32_t)b.rep[3];
                 gcl_stream_mark_gr(hStream, dc->um_epoch, dc->pending_tag);
-                dc->nb_graph_tag = gcl_stream_is_nb_raw(hStream) ? dc->pending_tag : 0U;
+                dc->nb_graph_tag = cur_nb ? dc->pending_tag : 0U;
                 dc->nb_graph_stream = (uint64_t)(uintptr_t)hStream;
                 dc->nb_graph_epoch = dc->um_epoch;
                 dc->ce_upload_stream = 0;
@@ -16025,473 +16040,29 @@ DLLEXPORT CUresult cuProfilerStop(void) {
     return CUDA_SUCCESS;
 }
 
-/* ===== Dynamic symbol lookup for CUDA 11.3-13.5 ===== */
+/* ===== Dynamic symbol lookup for CUDA 11.3-13.5 (resolved via no_std Rust proc_addr.rs) ===== */
+extern int32_t gcl_cuda_rs_proc_addr_resolve(const uint8_t *symbol, int32_t cuda_version, uint64_t flags, uint8_t *out_export, size_t out_cap);
 DLLEXPORT CUresult cuGetProcAddress(const char *symbol, void **pfn, int cudaVersion, uint64_t flags);
 DLLEXPORT CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion, uint64_t flags, int *symbolStatus);
-struct gcl_sym { const char *name; void *fn; };
-static const struct gcl_sym g_syms[] = {
-    { "cuDeviceGetDefaultMemPool", (void *)cuDeviceGetDefaultMemPool },
-    { "cuDeviceGetMemPool", (void *)cuDeviceGetMemPool },
-    { "cuDeviceSetMemPool", (void *)cuDeviceSetMemPool },
-    { "cuMemPoolCreate", (void *)cuMemPoolCreate },
-    { "cuMemPoolDestroy", (void *)cuMemPoolDestroy },
-    { "cuMemPoolTrimTo", (void *)cuMemPoolTrimTo },
-    { "cuMemPoolSetAttribute", (void *)cuMemPoolSetAttribute },
-    { "cuMemPoolGetAttribute", (void *)cuMemPoolGetAttribute },
-    { "cuMemAllocAsync", (void *)cuMemAllocAsync },
-    { "cuMemAllocFromPoolAsync", (void *)cuMemAllocFromPoolAsync },
-    { "cuMemFreeAsync", (void *)cuMemFreeAsync },
-    { "cuGraphCreate", (void *)cuGraphCreate },
-    { "cuGraphDestroy", (void *)cuGraphDestroy },
-    { "cuGraphAddEmptyNode", (void *)cuGraphAddEmptyNode },
-    { "cuGraphAddKernelNode", (void *)cuGraphAddKernelNode },
-    { "cuGraphInstantiate", (void *)cuGraphInstantiate },
-    { "cuGraphInstantiate_v2", (void *)cuGraphInstantiate_v2 },
-    { "cuGraphInstantiateWithFlags", (void *)cuGraphInstantiateWithFlags },
-    { "cuGraphExecDestroy", (void *)cuGraphExecDestroy },
-    { "cuGraphLaunch", (void *)cuGraphLaunch },
-    { "cuStreamBeginCapture", (void *)cuStreamBeginCapture },
-    { "cuStreamBeginCapture_v2", (void *)cuStreamBeginCapture_v2 },
-    { "cuStreamEndCapture", (void *)cuStreamEndCapture },
-    { "cuStreamIsCapturing", (void *)cuStreamIsCapturing },
-    { "cuStreamWaitEvent", (void *)cuStreamWaitEvent },
-    { "cuStreamAttachMemAsync", (void *)cuStreamAttachMemAsync },
-    { "cuCtxGetLimit", (void *)cuCtxGetLimit },
-    { "cuCtxSetLimit", (void *)cuCtxSetLimit },
-    { "cuCtxResetPersistingL2Cache", (void *)cuCtxResetPersistingL2Cache },
-    { "cuStreamGetFlags", (void *)cuStreamGetFlags },
-    { "cuStreamGetPriority", (void *)cuStreamGetPriority },
-    { "cuStreamGetCtx", (void *)cuStreamGetCtx },
-    { "cuStreamGetCtx_v2", (void *)cuStreamGetCtx_v2 },
-    { "cuGreenCtxGetId", (void *)cuGreenCtxGetId },
-    { "cuStreamGetId", (void *)cuStreamGetId },
-    { "cuStreamGetAttribute", (void *)cuStreamGetAttribute },
-    { "cuStreamSetAttribute", (void *)cuStreamSetAttribute },
-    { "cuStreamCopyAttributes", (void *)cuStreamCopyAttributes },
-    { "cuMemPoolSetAccess", (void *)cuMemPoolSetAccess },
-    { "cuMemPoolGetAccess", (void *)cuMemPoolGetAccess },
-    { "cuModuleGetGlobal", (void *)cuModuleGetGlobal_v2 },
-    { "cuModuleGetGlobal_v2", (void *)cuModuleGetGlobal_v2 },
-    { "cuFuncGetName", (void *)cuFuncGetName },
-    { "cuKernelGetName", (void *)cuKernelGetName },
-    { "cuPointerGetAttributes", (void *)cuPointerGetAttributes },
-    { "cuStreamCreateWithPriority", (void *)cuStreamCreateWithPriority },
-    { "cuStreamGetDevice", (void *)cuStreamGetDevice },
-    { "cuEventRecordWithFlags", (void *)cuEventRecordWithFlags },
-    { "cuThreadExchangeStreamCaptureMode", (void *)cuThreadExchangeStreamCaptureMode },
-    { "cuStreamGetCaptureInfo", (void *)cuStreamGetCaptureInfo },
-    { "cuStreamGetCaptureInfo_v2", (void *)cuStreamGetCaptureInfo_v2 },
-    { "cuOccupancyAvailableDynamicSMemPerBlock", (void *)cuOccupancyAvailableDynamicSMemPerBlock },
-    { "cuLibraryGetGlobal", (void *)cuLibraryGetGlobal },
-    { "cuLaunchKernelEx", (void *)cuLaunchKernelEx },
-    { "cuOccupancyMaxActiveBlocksPerMultiprocessor", (void *)cuOccupancyMaxActiveBlocksPerMultiprocessor },
-    { "cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags", (void *)cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags },
-    { "cuMemHostGetFlags", (void *)cuMemHostGetFlags },
-    { "cuCtxDetach", (void *)cuCtxDetach },
-    { "cuLaunchCooperativeKernel", (void *)cuLaunchCooperativeKernel },
-    { "cuMemAllocPitch", (void *)cuMemAllocPitch },
-    { "cuDeviceGetTexture1DLinearMaxWidth", (void *)cuDeviceGetTexture1DLinearMaxWidth },
-    { "cuFlushGPUDirectRDMAWrites", (void *)cuFlushGPUDirectRDMAWrites },
-    { "cuLinkCreate_v2", (void *)cuLinkCreate_v2 },
-    { "cuLinkAddData_v2", (void *)cuLinkAddData_v2 },
-    { "cuLinkComplete", (void *)cuLinkComplete },
-    { "cuLinkDestroy", (void *)cuLinkDestroy },
-    { "cuMemGetAllocationGranularity", (void *)cuMemGetAllocationGranularity },
-    { "cuMemAddressReserve", (void *)cuMemAddressReserve },
-    { "cuMemAddressFree", (void *)cuMemAddressFree },
-    { "cuMemCreate", (void *)cuMemCreate },
-    { "cuMemRelease", (void *)cuMemRelease },
-    { "cuMemMap", (void *)cuMemMap },
-    { "cuMemUnmap", (void *)cuMemUnmap },
-    { "cuMemSetAccess", (void *)cuMemSetAccess },
-    { "cuMemGetAccess", (void *)cuMemGetAccess },
-    { "cuMemRetainAllocationHandle", (void *)cuMemRetainAllocationHandle },
-    { "cuMemGetAllocationPropertiesFromHandle", (void *)cuMemGetAllocationPropertiesFromHandle },
-    { "cuLinkAddFile_v2", (void *)cuLinkAddFile_v2 },
-    { "cuKernelGetLibrary", (void *)cuKernelGetLibrary },
-    { "cuDevicePrimaryCtxRelease_v2", (void *)cuDevicePrimaryCtxRelease_v2 },
-    { "cuDevicePrimaryCtxReset_v2", (void *)cuDevicePrimaryCtxReset_v2 },
-    { "cuDevicePrimaryCtxSetFlags_v2", (void *)cuDevicePrimaryCtxSetFlags_v2 },
-    { "cuCtxCreate_v4", (void *)cuCtxCreate_v4 },
-    { "cuMemsetD16", (void *)cuMemsetD16_v2 },
-    { "cuMemsetD16_v2", (void *)cuMemsetD16_v2 },
-    { "cuMemsetD16Async", (void *)cuMemsetD16Async },
-    { "cuMemsetD32", (void *)cuMemsetD32_v2 },
-    { "cuMemsetD32_v2", (void *)cuMemsetD32_v2 },
-    { "cuMemsetD32Async", (void *)cuMemsetD32Async },
-    { "cuLaunchHostFunc", (void *)cuLaunchHostFunc },
-    { "cuStreamWaitValue32", (void *)cuStreamWaitValue32 },
-    { "cuStreamWaitValue32_v2", (void *)cuStreamWaitValue32_v2 },
-    { "cuStreamWriteValue32", (void *)cuStreamWriteValue32 },
-    { "cuStreamWriteValue32_v2", (void *)cuStreamWriteValue32_v2 },
-    { "cuStreamBatchMemOp", (void *)cuStreamBatchMemOp },
-    { "cuStreamBatchMemOp_v2", (void *)cuStreamBatchMemOp_v2 },
-    { "cuGraphAddHostNode", (void *)cuGraphAddHostNode },
-    { "cuGraphKernelNodeGetParams", (void *)cuGraphKernelNodeGetParams },
-    { "cuGraphKernelNodeGetParams_v2", (void *)cuGraphKernelNodeGetParams_v2 },
-    { "cuGraphKernelNodeSetParams", (void *)cuGraphKernelNodeSetParams },
-    { "cuGraphKernelNodeSetParams_v2", (void *)cuGraphKernelNodeSetParams_v2 },
-    { "cuGraphExecKernelNodeSetParams", (void *)cuGraphExecKernelNodeSetParams },
-    { "cuGraphExecKernelNodeSetParams_v2", (void *)cuGraphExecKernelNodeSetParams_v2 },
-    { "cuGraphExecUpdate", (void *)cuGraphExecUpdate },
-    { "cuGraphExecUpdate_v2", (void *)cuGraphExecUpdate_v2 },
-    { "cuGraphGetNodes", (void *)cuGraphGetNodes },
-    { "cuGraphNodeGetType", (void *)cuGraphNodeGetType },
-    { "cuMemcpy2D", (void *)cuMemcpy2D_v2 },
-    { "cuMemcpy2D_v2", (void *)cuMemcpy2D_v2 },
-    { "cuMemcpy2DAsync", (void *)cuMemcpy2DAsync_v2 },
-    { "cuMemcpy2DAsync_v2", (void *)cuMemcpy2DAsync_v2 },
-    { "cuTensorMapEncodeTiled", (void *)cuTensorMapEncodeTiled },
-    { "cuTensorMapEncodeIm2col", (void *)cuTensorMapEncodeIm2col },
-    { "cuTensorMapReplaceAddress", (void *)cuTensorMapReplaceAddress },
-    { "cuDeviceGetDevResource", (void *)cuDeviceGetDevResource },
-    { "cuCtxGetDevResource", (void *)cuCtxGetDevResource },
-    { "cuGreenCtxGetDevResource", (void *)cuGreenCtxGetDevResource },
-    { "cuDevSmResourceSplitByCount", (void *)cuDevSmResourceSplitByCount },
-    { "cuDevResourceGenerateDesc", (void *)cuDevResourceGenerateDesc },
-    { "cuGreenCtxCreate", (void *)cuGreenCtxCreate },
-    { "cuGreenCtxDestroy", (void *)cuGreenCtxDestroy },
-    { "cuGreenCtxRecordEvent", (void *)cuGreenCtxRecordEvent },
-    { "cuGreenCtxWaitEvent", (void *)cuGreenCtxWaitEvent },
-    { "cuGreenCtxStreamCreate", (void *)cuGreenCtxStreamCreate },
-    { "cuCtxFromGreenCtx", (void *)cuCtxFromGreenCtx },
-    { "cuStreamGetGreenCtx", (void *)cuStreamGetGreenCtx },
-    { "cuStreamGetDevResource", (void *)cuStreamGetDevResource },
-    { "cuMemPrefetchAsync", (void *)cuMemPrefetchAsync },
-    { "cuGetProcAddress", (void *)cuGetProcAddress },
-    { "cuGetProcAddress_v2", (void *)cuGetProcAddress_v2 },
-    { "cuGetExportTable", (void *)cuGetExportTable },
-    { "cuLibraryLoadData", (void *)cuLibraryLoadData },
-    { "cuLibraryUnload", (void *)cuLibraryUnload },
-    { "cuLibraryGetKernel", (void *)cuLibraryGetKernel },
-    { "cuLibraryGetModule", (void *)cuLibraryGetModule },
-    { "cuKernelGetFunction", (void *)cuKernelGetFunction },
-    { "cuKernelGetAttribute", (void *)cuKernelGetAttribute },
-    { "cuKernelSetAttribute", (void *)cuKernelSetAttribute },
-    { "cuKernelSetCacheConfig", (void *)cuKernelSetCacheConfig },
-    { "cuModuleGetLoadingMode", (void *)cuModuleGetLoadingMode },
-    { "cuCtxGetFlags", (void *)cuCtxGetFlags },
-    { "cuCtxGetCacheConfig", (void *)cuCtxGetCacheConfig },
-    { "cuCtxSetCacheConfig", (void *)cuCtxSetCacheConfig },
-    { "cuCtxGetSharedMemConfig", (void *)cuCtxGetSharedMemConfig },
-    { "cuCtxSetSharedMemConfig", (void *)cuCtxSetSharedMemConfig },
-    { "cuCtxGetStreamPriorityRange", (void *)cuCtxGetStreamPriorityRange },
-    { "cuDeviceGetLuid", (void *)cuDeviceGetLuid },
-    { "cuD3D11GetDevice", (void *)cuD3D11GetDevice },
-    { "cuD3D11GetDevices", (void *)cuD3D11GetDevices },
-    { "cuGLInit", (void *)cuGLInit },
-    { "cuGLGetDevices", (void *)cuGLGetDevices_v2 },
-    { "cuGLGetDevices_v2", (void *)cuGLGetDevices_v2 },
-    { "cuGraphicsD3D11RegisterResource", (void *)cuGraphicsD3D11RegisterResource },
-    { "cuGraphicsGLRegisterBuffer", (void *)cuGraphicsGLRegisterBuffer },
-    { "cuGraphicsGLRegisterImage", (void *)cuGraphicsGLRegisterImage },
-    { "cuGraphicsResourceSetMapFlags", (void *)cuGraphicsResourceSetMapFlags_v2 },
-    { "cuGraphicsResourceSetMapFlags_v2", (void *)cuGraphicsResourceSetMapFlags_v2 },
-    { "cuGraphicsMapResources", (void *)cuGraphicsMapResources },
-    { "cuGraphicsUnmapResources", (void *)cuGraphicsUnmapResources },
-    { "cuGraphicsUnregisterResource", (void *)cuGraphicsUnregisterResource },
-    { "cuGraphicsResourceGetMappedPointer", (void *)cuGraphicsResourceGetMappedPointer_v2 },
-    { "cuGraphicsResourceGetMappedPointer_v2", (void *)cuGraphicsResourceGetMappedPointer_v2 },
-    { "cuGraphicsSubResourceGetMappedArray", (void *)cuGraphicsSubResourceGetMappedArray },
-    { "cuGraphicsResourceGetMappedMipmappedArray", (void *)cuGraphicsResourceGetMappedMipmappedArray },
-    { "cuDeviceGetByPCIBusId", (void *)cuDeviceGetByPCIBusId },
-    { "cuDeviceGetP2PAttribute", (void *)cuDeviceGetP2PAttribute },
-    { "cuMemHostAlloc", (void *)cuMemHostAlloc },
-    { "cuMemHostRegister", (void *)cuMemHostRegister_v2 },
-    { "cuMemHostRegister_v2", (void *)cuMemHostRegister_v2 },
-    { "cuMemHostUnregister", (void *)cuMemHostUnregister },
-    { "cuMemHostGetDevicePointer", (void *)cuMemHostGetDevicePointer_v2 },
-    { "cuMemHostGetDevicePointer_v2", (void *)cuMemHostGetDevicePointer_v2 },
-    { "cuMemGetAddressRange", (void *)cuMemGetAddressRange_v2 },
-    { "cuMemGetAddressRange_v2", (void *)cuMemGetAddressRange_v2 },
-    { "cuFuncGetAttribute", (void *)cuFuncGetAttribute },
-    { "cuFuncSetAttribute", (void *)cuFuncSetAttribute },
-    { "cuFuncSetCacheConfig", (void *)cuFuncSetCacheConfig },
-    { "cuFuncSetSharedMemConfig", (void *)cuFuncSetSharedMemConfig },
-    { "cuMemcpy", (void *)cuMemcpy },
-    { "cuMemcpyAsync", (void *)cuMemcpyAsync },
-    { "cuPointerGetAttribute", (void *)cuPointerGetAttribute },
-    { "cuInit", (void *)cuInit },
-    { "cuDriverGetVersion", (void *)cuDriverGetVersion },
-    { "cuDeviceGetCount", (void *)cuDeviceGetCount },
-    { "cuDeviceGet", (void *)cuDeviceGet },
-    { "cuDeviceGetName", (void *)cuDeviceGetName },
-    { "cuDeviceTotalMem", (void *)cuDeviceTotalMem_v2 },
-    { "cuDeviceTotalMem_v2", (void *)cuDeviceTotalMem_v2 },
-    { "cuDeviceComputeCapability", (void *)cuDeviceComputeCapability },
-    { "cuDeviceGetAttribute", (void *)cuDeviceGetAttribute },
-    { "cuDeviceGetProperties", (void *)cuDeviceGetProperties },
-    { "cuDeviceGetPCIBusId", (void *)cuDeviceGetPCIBusId },
-    { "cuDeviceGetUuid", (void *)cuDeviceGetUuid_v2 },
-    { "cuDeviceGetUuid_v2", (void *)cuDeviceGetUuid_v2 },
-    { "cuDevicePrimaryCtxRetain", (void *)cuDevicePrimaryCtxRetain },
-    { "cuDevicePrimaryCtxRelease", (void *)cuDevicePrimaryCtxRelease },
-    { "cuDevicePrimaryCtxReset", (void *)cuDevicePrimaryCtxReset },
-    { "cuDevicePrimaryCtxSetFlags", (void *)cuDevicePrimaryCtxSetFlags },
-    { "cuDevicePrimaryCtxGetState", (void *)cuDevicePrimaryCtxGetState },
-    { "cuCtxCreate", (void *)cuCtxCreate_v2 },
-    { "cuCtxCreate_v2", (void *)cuCtxCreate_v2 },
-    { "cuCtxDestroy", (void *)cuCtxDestroy_v2 },
-    { "cuCtxDestroy_v2", (void *)cuCtxDestroy_v2 },
-    { "cuCtxGetCurrent", (void *)cuCtxGetCurrent },
-    { "cuCtxSetCurrent", (void *)cuCtxSetCurrent },
-    { "cuCtxPushCurrent", (void *)cuCtxPushCurrent_v2 },
-    { "cuCtxPushCurrent_v2", (void *)cuCtxPushCurrent_v2 },
-    { "cuCtxPopCurrent", (void *)cuCtxPopCurrent_v2 },
-    { "cuCtxPopCurrent_v2", (void *)cuCtxPopCurrent_v2 },
-    { "cuCtxGetDevice", (void *)cuCtxGetDevice },
-    { "cuCtxGetApiVersion", (void *)cuCtxGetApiVersion },
-    { "cuCtxSynchronize", (void *)cuCtxSynchronize },
-    { "cuMemGetInfo", (void *)cuMemGetInfo_v2 },
-    { "cuMemGetInfo_v2", (void *)cuMemGetInfo_v2 },
-    { "cuMemAlloc", (void *)cuMemAlloc_v2 },
-    { "cuMemAlloc_v2", (void *)cuMemAlloc_v2 },
-    { "cuMemFree", (void *)cuMemFree_v2 },
-    { "cuMemFree_v2", (void *)cuMemFree_v2 },
-    { "cuMemcpyHtoD", (void *)cuMemcpyHtoD_v2 },
-    { "cuMemcpyHtoD_v2", (void *)cuMemcpyHtoD_v2 },
-    { "cuMemcpyDtoH", (void *)cuMemcpyDtoH_v2 },
-    { "cuMemcpyDtoH_v2", (void *)cuMemcpyDtoH_v2 },
-    { "cuMemcpyDtoD", (void *)cuMemcpyDtoD_v2 },
-    { "cuMemcpyDtoD_v2", (void *)cuMemcpyDtoD_v2 },
-    { "cuMemcpyHtoDAsync", (void *)cuMemcpyHtoDAsync_v2 },
-    { "cuMemcpyHtoDAsync_v2", (void *)cuMemcpyHtoDAsync_v2 },
-    { "cuMemcpyDtoHAsync", (void *)cuMemcpyDtoHAsync_v2 },
-    { "cuMemcpyDtoHAsync_v2", (void *)cuMemcpyDtoHAsync_v2 },
-    { "cuMemcpyDtoDAsync", (void *)cuMemcpyDtoDAsync_v2 },
-    { "cuMemcpyDtoDAsync_v2", (void *)cuMemcpyDtoDAsync_v2 },
-    { "cuMemcpyPeer", (void *)cuMemcpyPeer },
-    { "cuMemcpyPeerAsync", (void *)cuMemcpyPeerAsync },
-    { "cuMemsetD8", (void *)cuMemsetD8_v2 },
-    { "cuMemsetD8_v2", (void *)cuMemsetD8_v2 },
-    { "cuMemsetD8Async", (void *)cuMemsetD8Async },
-    { "cuMemAllocHost", (void *)cuMemAllocHost_v2 },
-    { "cuMemAllocHost_v2", (void *)cuMemAllocHost_v2 },
-    { "cuMemFreeHost", (void *)cuMemFreeHost },
-    { "cuModuleLoad", (void *)cuModuleLoad },
-    { "cuModuleLoadData", (void *)cuModuleLoadData },
-    { "cuModuleLoadDataEx", (void *)cuModuleLoadDataEx },
-    { "cuModuleLoadFatBinary", (void *)cuModuleLoadFatBinary },
-    { "cuModuleUnload", (void *)cuModuleUnload },
-    { "cuModuleGetFunction", (void *)cuModuleGetFunction },
-    { "cuLaunchKernel", (void *)cuLaunchKernel },
-    { "cuStreamCreate", (void *)cuStreamCreate },
-    { "cuStreamDestroy", (void *)cuStreamDestroy_v2 },
-    { "cuStreamDestroy_v2", (void *)cuStreamDestroy_v2 },
-    { "cuStreamSynchronize", (void *)cuStreamSynchronize },
-    { "cuStreamQuery", (void *)cuStreamQuery },
-    { "cuEventCreate", (void *)cuEventCreate },
-    { "cuEventDestroy", (void *)cuEventDestroy_v2 },
-    { "cuEventDestroy_v2", (void *)cuEventDestroy_v2 },
-    { "cuEventRecord", (void *)cuEventRecord },
-    { "cuEventSynchronize", (void *)cuEventSynchronize },
-    { "cuEventQuery", (void *)cuEventQuery },
-    { "cuEventElapsedTime", (void *)cuEventElapsedTime },
-    { "cuDeviceCanAccessPeer", (void *)cuDeviceCanAccessPeer },
-    { "cuCtxEnablePeerAccess", (void *)cuCtxEnablePeerAccess },
-    { "cuCtxDisablePeerAccess", (void *)cuCtxDisablePeerAccess },
-    { "cuStreamWaitValue64", (void *)cuStreamWaitValue64 },
-    { "cuStreamWaitValue64_v2", (void *)cuStreamWaitValue64_v2 },
-    { "cuStreamWriteValue64", (void *)cuStreamWriteValue64 },
-    { "cuStreamWriteValue64_v2", (void *)cuStreamWriteValue64_v2 },
-    { "cuStreamAddCallback", (void *)cuStreamAddCallback },
-    { "cuFuncGetModule", (void *)cuFuncGetModule },
-    { "cuFuncIsLoaded", (void *)cuFuncIsLoaded },
-    { "cuFuncLoad", (void *)cuFuncLoad },
-    { "cuFuncGetParamCount", (void *)cuFuncGetParamCount },
-    { "cuFuncGetParamInfo", (void *)cuFuncGetParamInfo },
-    { "cuKernelGetParamCount", (void *)cuKernelGetParamCount },
-    { "cuKernelGetParamInfo", (void *)cuKernelGetParamInfo },
-    { "cuLibraryGetKernelCount", (void *)cuLibraryGetKernelCount },
-    { "cuLibraryEnumerateKernels", (void *)cuLibraryEnumerateKernels },
-    { "cuLibraryLoadFromFile", (void *)cuLibraryLoadFromFile },
-    { "cuMemcpy2DUnaligned", (void *)cuMemcpy2DUnaligned },
-    { "cuMemcpy2DUnaligned_v2", (void *)cuMemcpy2DUnaligned_v2 },
-    { "cuMemsetD2D8", (void *)cuMemsetD2D8 },
-    { "cuMemsetD2D8_v2", (void *)cuMemsetD2D8_v2 },
-    { "cuMemsetD2D8Async", (void *)cuMemsetD2D8Async },
-    { "cuMemsetD2D16", (void *)cuMemsetD2D16 },
-    { "cuMemsetD2D16_v2", (void *)cuMemsetD2D16_v2 },
-    { "cuMemsetD2D16Async", (void *)cuMemsetD2D16Async },
-    { "cuMemsetD2D32", (void *)cuMemsetD2D32 },
-    { "cuMemsetD2D32_v2", (void *)cuMemsetD2D32_v2 },
-    { "cuMemsetD2D32Async", (void *)cuMemsetD2D32Async },
-    { "cuMemcpy3D", (void *)cuMemcpy3D },
-    { "cuMemcpy3D_v2", (void *)cuMemcpy3D_v2 },
-    { "cuMemcpy3DAsync", (void *)cuMemcpy3DAsync },
-    { "cuMemcpy3DAsync_v2", (void *)cuMemcpy3DAsync_v2 },
-    { "cuCtxGetId", (void *)cuCtxGetId },
-    { "cuCtxRecordEvent", (void *)cuCtxRecordEvent },
-    { "cuCtxWaitEvent", (void *)cuCtxWaitEvent },
-    { "cuDeviceGetGraphMemAttribute", (void *)cuDeviceGetGraphMemAttribute },
-    { "cuDeviceSetGraphMemAttribute", (void *)cuDeviceSetGraphMemAttribute },
-    { "cuDeviceGraphMemTrim", (void *)cuDeviceGraphMemTrim },
-    { "cuGraphAddDependencies", (void *)cuGraphAddDependencies },
-    { "cuGraphAddDependencies_v2", (void *)cuGraphAddDependencies_v2 },
-    { "cuGraphRemoveDependencies", (void *)cuGraphRemoveDependencies },
-    { "cuGraphRemoveDependencies_v2", (void *)cuGraphRemoveDependencies_v2 },
-    { "cuGraphGetEdges", (void *)cuGraphGetEdges },
-    { "cuGraphGetEdges_v2", (void *)cuGraphGetEdges_v2 },
-    { "cuGraphGetRootNodes", (void *)cuGraphGetRootNodes },
-    { "cuGraphNodeGetDependencies", (void *)cuGraphNodeGetDependencies },
-    { "cuGraphNodeGetDependencies_v2", (void *)cuGraphNodeGetDependencies_v2 },
-    { "cuGraphNodeGetDependentNodes", (void *)cuGraphNodeGetDependentNodes },
-    { "cuGraphNodeGetDependentNodes_v2", (void *)cuGraphNodeGetDependentNodes_v2 },
-    { "cuGraphUpload", (void *)cuGraphUpload },
-    { "cuGraphInstantiateWithParams", (void *)cuGraphInstantiateWithParams },
-    { "cuGraphExecGetFlags", (void *)cuGraphExecGetFlags },
-    { "cuGraphNodeSetEnabled", (void *)cuGraphNodeSetEnabled },
-    { "cuGraphNodeGetEnabled", (void *)cuGraphNodeGetEnabled },
-    { "cuGraphDestroyNode", (void *)cuGraphDestroyNode },
-    { "cuGraphAddMemcpyNode", (void *)cuGraphAddMemcpyNode },
-    { "cuGraphAddMemsetNode", (void *)cuGraphAddMemsetNode },
-    { "cuGraphAddEventRecordNode", (void *)cuGraphAddEventRecordNode },
-    { "cuGraphAddEventWaitNode", (void *)cuGraphAddEventWaitNode },
-    { "cuGraphAddKernelNode_v2", (void *)cuGraphAddKernelNode_v2 },
-    { "cuGraphClone", (void *)cuGraphClone },
-    { "cuGraphNodeFindInClone", (void *)cuGraphNodeFindInClone },
-    { "cuGraphAddChildGraphNode", (void *)cuGraphAddChildGraphNode },
-    { "cuGraphChildGraphNodeGetGraph", (void *)cuGraphChildGraphNodeGetGraph },
-    { "cuGraphExecChildGraphNodeSetParams", (void *)cuGraphExecChildGraphNodeSetParams },
-    { "cuGraphMemcpyNodeGetParams", (void *)cuGraphMemcpyNodeGetParams },
-    { "cuGraphMemcpyNodeSetParams", (void *)cuGraphMemcpyNodeSetParams },
-    { "cuGraphExecMemcpyNodeSetParams", (void *)cuGraphExecMemcpyNodeSetParams },
-    { "cuGraphMemsetNodeGetParams", (void *)cuGraphMemsetNodeGetParams },
-    { "cuGraphMemsetNodeSetParams", (void *)cuGraphMemsetNodeSetParams },
-    { "cuGraphExecMemsetNodeSetParams", (void *)cuGraphExecMemsetNodeSetParams },
-    { "cuGraphHostNodeGetParams", (void *)cuGraphHostNodeGetParams },
-    { "cuGraphHostNodeSetParams", (void *)cuGraphHostNodeSetParams },
-    { "cuGraphExecHostNodeSetParams", (void *)cuGraphExecHostNodeSetParams },
-    { "cuGraphEventRecordNodeGetEvent", (void *)cuGraphEventRecordNodeGetEvent },
-    { "cuGraphEventRecordNodeSetEvent", (void *)cuGraphEventRecordNodeSetEvent },
-    { "cuGraphExecEventRecordNodeSetEvent", (void *)cuGraphExecEventRecordNodeSetEvent },
-    { "cuGraphEventWaitNodeGetEvent", (void *)cuGraphEventWaitNodeGetEvent },
-    { "cuGraphEventWaitNodeSetEvent", (void *)cuGraphEventWaitNodeSetEvent },
-    { "cuGraphExecEventWaitNodeSetEvent", (void *)cuGraphExecEventWaitNodeSetEvent },
-    { "cuGraphAddMemAllocNode", (void *)cuGraphAddMemAllocNode },
-    { "cuGraphMemAllocNodeGetParams", (void *)cuGraphMemAllocNodeGetParams },
-    { "cuGraphAddMemFreeNode", (void *)cuGraphAddMemFreeNode },
-    { "cuGraphMemFreeNodeGetParams", (void *)cuGraphMemFreeNodeGetParams },
-    { "cuGraphAddNode", (void *)cuGraphAddNode },
-        { "cuGraphAddNode_v2", (void *)cuGraphAddNode_v2 },
-    { "cuGraphConditionalHandleCreate", (void *)cuGraphConditionalHandleCreate },
-    { "cuGraphNodeSetParams", (void *)cuGraphNodeSetParams },
-    { "cuGraphExecNodeSetParams", (void *)cuGraphExecNodeSetParams },
-    { "cuStreamBeginCaptureToGraph", (void *)cuStreamBeginCaptureToGraph },
-    { "cuStreamGetCaptureInfo_v3", (void *)cuStreamGetCaptureInfo_v3 },
-    { "cuStreamUpdateCaptureDependencies", (void *)cuStreamUpdateCaptureDependencies },
-    { "cuStreamUpdateCaptureDependencies_v2", (void *)cuStreamUpdateCaptureDependencies_v2 },
-    { "cuOccupancyMaxPotentialBlockSize", (void *)cuOccupancyMaxPotentialBlockSize },
-    { "cuOccupancyMaxPotentialBlockSizeWithFlags", (void *)cuOccupancyMaxPotentialBlockSizeWithFlags },
-    { "cuOccupancyMaxPotentialClusterSize", (void *)cuOccupancyMaxPotentialClusterSize },
-    { "cuOccupancyMaxActiveClusters", (void *)cuOccupancyMaxActiveClusters },
-    { "cuMemAllocManaged", (void *)cuMemAllocManaged },
-    { "cuMemAdvise", (void *)cuMemAdvise },
-    { "cuMemAdvise_v2", (void *)cuMemAdvise_v2 },
-    { "cuMemPrefetchAsync_v2", (void *)cuMemPrefetchAsync_v2 },
-    { "cuMemRangeGetAttribute", (void *)cuMemRangeGetAttribute },
-    { "cuMemRangeGetAttributes", (void *)cuMemRangeGetAttributes },
-    { "cuMemcpyBatchAsync", (void *)cuMemcpyBatchAsync },
-    { "cuMemcpy3DBatchAsync_v2", (void *)cuMemcpy3DBatchAsync_v2 },
-    { "cuMemcpy3DBatchAsync", (void *)cuMemcpy3DBatchAsync },
-    { "cuMemcpy3DPeer", (void *)cuMemcpy3DPeer },
-    { "cuMemcpy3DPeerAsync", (void *)cuMemcpy3DPeerAsync },
-    { "cuEventElapsedTime_v2", (void *)cuEventElapsedTime_v2 },
-    { "cuMemAllocPitch_v2", (void *)cuMemAllocPitch_v2 },
-    { "cuCtxCreate_v3", (void *)cuCtxCreate_v3 },
-    { "cuCtxSetFlags", (void *)cuCtxSetFlags },
-    { "cuPointerSetAttribute", (void *)cuPointerSetAttribute },
-    { "cuLibraryGetManaged", (void *)cuLibraryGetManaged },
-    { "cuLinkCreate", (void *)cuLinkCreate },
-    { "cuLinkAddData", (void *)cuLinkAddData },
-    { "cuLinkAddFile", (void *)cuLinkAddFile },
-    { "cuTexObjectCreate", (void *)cuTexObjectCreate },
-    { "cuTexObjectDestroy", (void *)cuTexObjectDestroy },
-    { "cuTexObjectGetResourceDesc", (void *)cuTexObjectGetResourceDesc },
-    { "cuTexObjectGetTextureDesc", (void *)cuTexObjectGetTextureDesc },
-    { "cuTexObjectGetResourceViewDesc", (void *)cuTexObjectGetResourceViewDesc },
-    { "cuArrayCreate", (void *)cuArrayCreate_v2 },
-    { "cuArrayCreate_v2", (void *)cuArrayCreate_v2 },
-    { "cuArray3DCreate", (void *)cuArray3DCreate_v2 },
-    { "cuArray3DCreate_v2", (void *)cuArray3DCreate_v2 },
-    { "cuArrayDestroy", (void *)cuArrayDestroy },
-    { "cuArrayGetDescriptor", (void *)cuArrayGetDescriptor_v2 },
-    { "cuArrayGetDescriptor_v2", (void *)cuArrayGetDescriptor_v2 },
-    { "cuArray3DGetDescriptor", (void *)cuArray3DGetDescriptor_v2 },
-    { "cuArray3DGetDescriptor_v2", (void *)cuArray3DGetDescriptor_v2 },
-    { "cuSurfObjectCreate", (void *)cuSurfObjectCreate },
-    { "cuSurfObjectDestroy", (void *)cuSurfObjectDestroy },
-    { "cuSurfObjectGetResourceDesc", (void *)cuSurfObjectGetResourceDesc },
-    { "cuMipmappedArrayCreate", (void *)cuMipmappedArrayCreate },
-    { "cuMipmappedArrayDestroy", (void *)cuMipmappedArrayDestroy },
-    { "cuMipmappedArrayGetLevel", (void *)cuMipmappedArrayGetLevel },
-    { "cuIpcGetMemHandle", (void *)cuIpcGetMemHandle },
-    { "cuIpcOpenMemHandle", (void *)cuIpcOpenMemHandle_abi },
-    { "cuIpcOpenMemHandle_v2", (void *)cuIpcOpenMemHandle_abi },
-    { "cuIpcCloseMemHandle", (void *)cuIpcCloseMemHandle },
-    { "cuIpcGetEventHandle", (void *)cuIpcGetEventHandle },
-    { "cuIpcOpenEventHandle", (void *)cuIpcOpenEventHandle_abi },
-    { "cuMemExportToShareableHandle", (void *)cuMemExportToShareableHandle },
-    { "cuMemImportFromShareableHandle", (void *)cuMemImportFromShareableHandle },
-    { "cuGetErrorName", (void *)cuGetErrorName },
-    { "cuGetErrorString", (void *)cuGetErrorString },
-    { "cuProfilerInitialize", (void *)cuProfilerInitialize },
-    { "cuProfilerStart", (void *)cuProfilerStart },
-    { "cuProfilerStop", (void *)cuProfilerStop },
-    { NULL, NULL }
-};
 
 DLLEXPORT CUresult cuGetProcAddress(const char *symbol, void **pfn, int cudaVersion, uint64_t flags) {
-    (void)flags;
     if (!symbol || !pfn) return CUDA_ERROR_INVALID_VALUE;
-    /* cudaTypedefs.h: CUDA 12.3 adds the edge-data parameter. */
-    if (cudaVersion >= 12030) {
-        if (!strcmp(symbol, "cuGraphAddNode")) { *pfn = (void *)cuGraphAddNode_v2; return CUDA_SUCCESS; }
-        if (!strcmp(symbol, "cuGraphAddKernelNode")) { *pfn = (void *)cuGraphAddKernelNode_v2; return CUDA_SUCCESS; }
-        if (!strcmp(symbol, "cuGraphAddDependencies")) { *pfn = (void *)cuGraphAddDependencies_v2; return CUDA_SUCCESS; }
-        if (!strcmp(symbol, "cuGraphRemoveDependencies")) { *pfn = (void *)cuGraphRemoveDependencies_v2; return CUDA_SUCCESS; }
-        if (!strcmp(symbol, "cuGraphGetEdges")) { *pfn = (void *)cuGraphGetEdges_v2; return CUDA_SUCCESS; }
-        if (!strcmp(symbol, "cuGraphNodeGetDependencies")) { *pfn = (void *)cuGraphNodeGetDependencies_v2; return CUDA_SUCCESS; }
-        if (!strcmp(symbol, "cuGraphNodeGetDependentNodes")) { *pfn = (void *)cuGraphNodeGetDependentNodes_v2; return CUDA_SUCCESS; }
-    }
-    if (cudaVersion >= 11030 && (!strcmp(symbol, "cuStreamGetCaptureInfo") || !strcmp(symbol, "cuStreamGetCaptureInfo_ptsz"))) {
-        *pfn = cudaVersion >= 12030 ? (void *)cuStreamGetCaptureInfo_v3 : (void *)cuStreamGetCaptureInfo_v2;
-        return CUDA_SUCCESS;
-    }
-    if (cudaVersion >= 13000 && (!strcmp(symbol, "cuMemcpy3DBatchAsync") || !strcmp(symbol, "cuMemcpy3DBatchAsync_ptsz"))) {
-        *pfn = (void *)cuMemcpy3DBatchAsync_v2;
-        return CUDA_SUCCESS;
-    }
-    if (cudaVersion >= 12000 && strcmp(symbol, "cuGraphExecUpdate") == 0) {
-        *pfn = (void *)cuGraphExecUpdate_v2;
-        return CUDA_SUCCESS;
-    }
-    if (cudaVersion >= 12050 && strcmp(symbol, "cuStreamGetCtx") == 0) {
-        *pfn = (void *)cuStreamGetCtx_v2;
-        return CUDA_SUCCESS;
-    }
     if (nlog_enabled() && g_after_glob) {
         fprintf(stderr, "[after] cuGetProcAddress(%s)\n", symbol);
         fflush(stderr);
     }
-    for (int i = 0; g_syms[i].name; i++) {
-        if (strcmp(g_syms[i].name, symbol) == 0) {
-            *pfn = g_syms[i].fn;
-            return CUDA_SUCCESS;
+    char resolved[128];
+    int32_t rc = gcl_cuda_rs_proc_addr_resolve((const uint8_t *)symbol, cudaVersion, flags, (uint8_t *)resolved, sizeof(resolved));
+    if (rc == 1) {
+        HMODULE hm = g_self_hmod;
+        if (!hm) {
+            GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                               (LPCSTR)&cuGetProcAddress, &hm);
         }
-    }
-    size_t slen = strlen(symbol);
-    if (slen > 5 && (strcmp(symbol + slen - 5, "_ptsz") == 0 || strcmp(symbol + slen - 5, "_ptds") == 0)) {
-        char base[128];
-        if (slen - 5 < sizeof(base)) {
-            memcpy(base, symbol, slen - 5);
-            base[slen - 5] = '\0';
-            for (int i = 0; g_syms[i].name; i++) {
-                if (strcmp(g_syms[i].name, base) == 0) {
-                    *pfn = g_syms[i].fn;
-                    return CUDA_SUCCESS;
-                }
-            }
+        FARPROC fp = hm ? GetProcAddress(hm, resolved) : NULL;
+        if (fp) {
+            *pfn = (void *)fp;
+            return CUDA_SUCCESS;
         }
     }
     if (nlog_enabled()) {
@@ -16501,8 +16072,7 @@ DLLEXPORT CUresult cuGetProcAddress(const char *symbol, void **pfn, int cudaVers
     }
     *pfn = NULL;
     return CUDA_ERROR_NOT_FOUND;
-}
-DLLEXPORT CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion, uint64_t flags, int *symbolStatus) {
+}DLLEXPORT CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion, uint64_t flags, int *symbolStatus) {
     CUresult r = cuGetProcAddress(symbol, pfn, cudaVersion, flags);
     if (symbolStatus) *symbolStatus = (r == CUDA_SUCCESS) ? 0 : 1;
     return r;

@@ -599,7 +599,9 @@ pub fn encode_row_slice_cabac(
     bw.ue(idr_id);
     bw.put(0, 2);
     bw.se(qp_delta);
-    bw.ue(1); // disable_deblocking_filter_idc = 1
+    bw.ue(2); // disable_deblocking_filter_idc = 2 (in-loop deblock, no cross-slice)
+    bw.se(0); // slice_alpha_c0_offset_div2 = 0
+    bw.se(0); // slice_beta_offset_div2 = 0
 
     let hdr_bits = ue_bit_len(first_mb)
         + ue_bit_len(7)
@@ -608,7 +610,9 @@ pub fn encode_row_slice_cabac(
         + ue_bit_len(idr_id)
         + 2
         + se_bit_len(qp_delta)
-        + ue_bit_len(1);
+        + ue_bit_len(2)
+        + se_bit_len(0)
+        + se_bit_len(0);
     let pad = (8 - (hdr_bits & 7)) & 7;
     if pad > 0 {
         bw.put((1u32 << pad) - 1, pad as i32);
@@ -801,7 +805,9 @@ pub fn encode_p_row_slice_cabac(
     bw.put(0, 1);
     bw.ue(0); // cabac_init_idc = 0
     bw.se(qp_delta);
-    bw.ue(1); // disable_deblocking_filter_idc = 1
+    bw.ue(2); // disable_deblocking_filter_idc = 2 (in-loop deblock, no cross-slice)
+    bw.se(0); // slice_alpha_c0_offset_div2 = 0
+    bw.se(0); // slice_beta_offset_div2 = 0
 
     let hdr_bits = ue_bit_len(first_mb)
         + ue_bit_len(5)
@@ -810,7 +816,9 @@ pub fn encode_p_row_slice_cabac(
         + 3
         + ue_bit_len(0)
         + se_bit_len(qp_delta)
-        + ue_bit_len(1);
+        + ue_bit_len(2)
+        + se_bit_len(0)
+        + se_bit_len(0);
     let pad = (8 - (hdr_bits & 7)) & 7;
     if pad > 0 {
         bw.put((1u32 << pad) - 1, pad as i32);
@@ -1474,6 +1482,63 @@ mod tests {
             Some(&mut ry), Some(&mut ruv), Some(&mode), Some(&mv), mb_w as i32, 0, 28, 1,
         );
         assert!(np > 8 && bs_p[4] == 0x41);
+    }
+
+    #[test]
+    fn cabac_slice_headers_emit_deblock_idc2_and_byte_align() {
+        let mb_w = 4usize;
+        let rows = 3usize;
+        let n_mbs = mb_w * rows;
+        let mut y_ac = vec![0i16; n_mbs * 256];
+        let y_dc = vec![2048i16; n_mbs * 16];
+        let mut uv_ac = vec![0i16; n_mbs * 128];
+        let uv_dc = vec![2048i16; n_mbs * 8];
+        let mut bs_i = [0u8; 1024];
+        let ni = encode_row_slice_cabac(
+            &mut bs_i, &mut y_ac, &y_dc, &mut uv_ac, &uv_dc,
+            None, None, mb_w as i32, 1, 32, 0,
+        );
+        assert!(ni > 8 && bs_i[4] == 0x65);
+
+        // Parse I-slice header RBSP and verify idc == 2, alpha == 0, beta == 0
+        let mut rbsp = [0u8; 1024];
+        let rlen = crate::bitstream::ebsp_to_rbsp(&bs_i[5..ni], &mut rbsp);
+        let mut br = crate::bitstream::BitReader::new(&rbsp[..rlen]);
+        assert_eq!(br.ue(), 4); // first_mb_in_slice = mb_y * mb_w = 4
+        assert_eq!(br.ue(), 7); // slice_type = I (all-I)
+        assert_eq!(br.ue(), 0); // pps_id
+        assert_eq!(br.get(4), 0); // frame_num
+        assert_eq!(br.ue(), 0); // idr_pic_id
+        assert_eq!(br.get(2), 0); // dec_ref_pic_marking
+        assert_eq!(br.se(), 6); // slice_qp_delta = 32 - 26
+        assert_eq!(br.ue(), 2); // disable_deblocking_filter_idc = 2
+        assert_eq!(br.se(), 0); // slice_alpha_c0_offset_div2 = 0
+        assert_eq!(br.se(), 0); // slice_beta_offset_div2 = 0
+
+        let mut y_ac_p = vec![0i16; n_mbs * 256];
+        let mut uv_ac_p = vec![0i16; n_mbs * 128];
+        let mut mode = vec![1u8; n_mbs];
+        mode[8..12].copy_from_slice(&[1, 2, 0, 1]);
+        let mut mv = vec![0i16; n_mbs * 2];
+        mv[18] = 8;
+        let mut bs_p = [0u8; 1024];
+        let np = encode_p_row_slice_cabac(
+            &mut bs_p, &mut y_ac_p, &y_dc, &mut uv_ac_p, &uv_dc,
+            None, None, Some(&mode), Some(&mv), mb_w as i32, 2, 34, 3,
+        );
+        assert!(np > 8 && bs_p[4] == 0x41);
+        let rlen_p = crate::bitstream::ebsp_to_rbsp(&bs_p[5..np], &mut rbsp);
+        let mut brp = crate::bitstream::BitReader::new(&rbsp[..rlen_p]);
+        assert_eq!(brp.ue(), 8); // first_mb_in_slice = 2 * 4
+        assert_eq!(brp.ue(), 5); // slice_type = P (all-P)
+        assert_eq!(brp.ue(), 0); // pps_id
+        assert_eq!(brp.get(4), 3); // frame_num
+        assert_eq!(brp.get(3), 0); // num_ref_idx_active_override + ref_pic_list_mod + dec_ref_pic_marking
+        assert_eq!(brp.ue(), 0); // cabac_init_idc = 0
+        assert_eq!(brp.se(), 8); // slice_qp_delta = 34 - 26
+        assert_eq!(brp.ue(), 2); // disable_deblocking_filter_idc = 2
+        assert_eq!(brp.se(), 0); // slice_alpha_c0_offset_div2 = 0
+        assert_eq!(brp.se(), 0); // slice_beta_offset_div2 = 0
     }
 }
 

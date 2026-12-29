@@ -784,6 +784,361 @@ extern "C" __global__ void k_dec_mb_idct_recon(
     }
 }
 
+/* =========================================================================
+ * ITU-T H.264 Section 8.7 In-Loop Deblocking Filter (disable_deblocking_filter_idc = 2)
+ *
+ * One warp (32 threads) per MB row (gridDim.x = mb_h).
+ * Since our encoder uses 1 slice per MB row and disable_deblocking_filter_idc = 2
+ * disables filtering across slice boundaries, every MB row is 100% independent
+ * (horizontal edge y=0 / cy=0 is skipped). Within each MB row, MBs are processed
+ * left-to-right in strict H.264 8.7 raster order:
+ *   1. Vertical edges x = 0 (if mb_x > 0), 4, 8, 12 (Luma) & cx = 0, 4 (Cb, Cr)
+ *   2. Horizontal edges y = 4, 8, 12 (Luma) & cy = 4 (Cb, Cr)
+ * Bit-exact with ITU-T H.264 8.7 / FFmpeg h264 decoder (zero reference drift).
+ * ========================================================================= */
+__device__ __constant__ uint8_t c_dblk_alpha[52] = {
+      0,  0,  0,  0,  0,  0,  0,  0,  0,  0,
+      0,  0,  0,  0,  0,  0,  4,  4,  5,  6,
+      7,  8,  9, 10, 12, 13, 15, 17, 20, 22,
+     25, 28, 32, 36, 40, 45, 50, 56, 63, 71,
+     80, 90,101,113,127,144,162,182,203,226,
+    255,255
+};
+
+__device__ __constant__ uint8_t c_dblk_beta[52] = {
+     0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+     0, 0, 0, 0, 0, 0, 2, 2, 2, 3,
+     3, 3, 3, 4, 4, 4, 6, 6, 7, 7,
+     8, 8, 9, 9,10,10,11,11,12,12,
+    13,13,14,14,15,15,16,16,17,17,
+    18,18
+};
+
+__device__ __constant__ uint8_t c_dblk_tc0[52][3] = {
+    { 0, 0, 0},{ 0, 0, 0},{ 0, 0, 0},{ 0, 0, 0},{ 0, 0, 0},{ 0, 0, 0},{ 0, 0, 0},{ 0, 0, 0},
+    { 0, 0, 0},{ 0, 0, 0},{ 0, 0, 0},{ 0, 0, 0},{ 0, 0, 0},{ 0, 0, 0},{ 0, 0, 0},{ 0, 0, 0},
+    { 0, 0, 0},{ 0, 0, 1},{ 0, 0, 1},{ 0, 0, 1},{ 0, 0, 1},{ 0, 1, 1},{ 0, 1, 1},{ 1, 1, 1},
+    { 1, 1, 1},{ 1, 1, 1},{ 1, 1, 1},{ 1, 1, 2},{ 1, 1, 2},{ 1, 1, 2},{ 1, 1, 2},{ 1, 2, 3},
+    { 1, 2, 3},{ 2, 2, 3},{ 2, 2, 4},{ 2, 3, 4},{ 2, 3, 4},{ 3, 3, 5},{ 3, 4, 6},{ 3, 4, 6},
+    { 4, 5, 7},{ 4, 5, 8},{ 4, 6, 9},{ 5, 7,10},{ 6, 8,11},{ 6, 8,13},{ 7,10,14},{ 8,11,16},
+    { 9,12,18},{10,13,20},{11,15,23},{13,17,25}
+};
+
+__device__ __forceinline__ int gcl_iabs(int v) { return v < 0 ? -v : v; }
+
+__device__ __forceinline__ int gcl_clip_sym(int v, int lim) {
+    return v < -lim ? -lim : (v > lim ? lim : v);
+}
+
+__device__ __forceinline__ void gcl_filter_luma_edge(
+    int p3, int p2, int p1, int p0,
+    int q0, int q1, int q2, int q3,
+    int bs, int alpha, int beta, int qp,
+    uint8_t &out_p2, uint8_t &out_p1, uint8_t &out_p0,
+    uint8_t &out_q0, uint8_t &out_q1, uint8_t &out_q2) {
+    if (bs <= 0) return;
+    if (gcl_iabs(p0 - q0) >= alpha || gcl_iabs(p1 - p0) >= beta || gcl_iabs(q1 - q0) >= beta)
+        return;
+
+    int ap = gcl_iabs(p2 - p0);
+    int aq = gcl_iabs(q2 - q0);
+
+    if (bs < 4) {
+        int tc0 = (int)c_dblk_tc0[qp][bs - 1];
+        int tc = tc0 + (ap < beta ? 1 : 0) + (aq < beta ? 1 : 0);
+        int delta = gcl_clip_sym((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3, tc);
+        out_p0 = (uint8_t)gcl_clip255(p0 + delta);
+        out_q0 = (uint8_t)gcl_clip255(q0 - delta);
+        if (ap < beta) {
+            int dp1 = gcl_clip_sym((p2 + ((p0 + q0 + 1) >> 1) - (p1 << 1)) >> 1, tc0);
+            out_p1 = (uint8_t)(p1 + dp1);
+        }
+        if (aq < beta) {
+            int dq1 = gcl_clip_sym((q2 + ((p0 + q0 + 1) >> 1) - (q1 << 1)) >> 1, tc0);
+            out_q1 = (uint8_t)(q1 + dq1);
+        }
+    } else {
+        int small_gap = (gcl_iabs(p0 - q0) < ((alpha >> 2) + 2));
+        if (ap < beta && small_gap) {
+            out_p0 = (uint8_t)((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3);
+            out_p1 = (uint8_t)((p2 + p1 + p0 + q0 + 2) >> 2);
+            out_p2 = (uint8_t)((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3);
+        } else {
+            out_p0 = (uint8_t)((2 * p1 + p0 + q1 + 2) >> 2);
+        }
+        if (aq < beta && small_gap) {
+            out_q0 = (uint8_t)((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3);
+            out_q1 = (uint8_t)((p0 + q0 + q1 + q2 + 2) >> 2);
+            out_q2 = (uint8_t)((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3);
+        } else {
+            out_q0 = (uint8_t)((2 * q1 + q0 + p1 + 2) >> 2);
+        }
+    }
+}
+
+__device__ __forceinline__ void gcl_filter_chroma_edge(
+    int p1, int p0, int q0, int q1,
+    int bs, int alpha, int beta, int qpc,
+    uint8_t &out_p0, uint8_t &out_q0) {
+    if (bs <= 0) return;
+    if (gcl_iabs(p0 - q0) >= alpha || gcl_iabs(p1 - p0) >= beta || gcl_iabs(q1 - q0) >= beta)
+        return;
+
+    if (bs < 4) {
+        int tc = (int)c_dblk_tc0[qpc][bs - 1] + 1;
+        int delta = gcl_clip_sym((((q0 - p0) << 2) + (p1 - q1) + 4) >> 3, tc);
+        out_p0 = (uint8_t)gcl_clip255(p0 + delta);
+        out_q0 = (uint8_t)gcl_clip255(q0 - delta);
+    } else {
+        out_p0 = (uint8_t)((2 * p1 + p0 + q1 + 2) >> 2);
+        out_q0 = (uint8_t)((2 * q1 + q0 + p1 + 2) >> 2);
+    }
+}
+
+__device__ __forceinline__ int gcl_bs_v_edge(
+    int e, int by4,
+    int prev_mode, int prev_mvx, int prev_mvy, uint32_t nz_prev,
+    int cur_mode,  int cur_mvx,  int cur_mvy,  uint32_t nz_cur) {
+    if (e == 0) {
+        if (prev_mode == 0 || cur_mode == 0) return 4;
+        if (((nz_prev >> (by4 * 4 + 3)) & 1u) || ((nz_cur >> (by4 * 4 + 0)) & 1u)) return 2;
+        if (gcl_iabs(prev_mvx - cur_mvx) >= 4 || gcl_iabs(prev_mvy - cur_mvy) >= 4) return 1;
+        return 0;
+    } else {
+        if (cur_mode == 0) return 3;
+        if (((nz_cur >> (by4 * 4 + (e - 1))) & 1u) || ((nz_cur >> (by4 * 4 + e)) & 1u)) return 2;
+        return 0;
+    }
+}
+
+__device__ __forceinline__ int gcl_bs_h_edge(
+    int e, int bx4, int cur_mode, uint32_t nz_cur) {
+    if (cur_mode == 0) return 3;
+    if (((nz_cur >> ((e - 1) * 4 + bx4)) & 1u) || ((nz_cur >> (e * 4 + bx4)) & 1u)) return 2;
+    return 0;
+}
+
+extern "C" __global__ void k_h264_deblock_row(
+    uint8_t *__restrict__ io_y,
+    int y_pitch,
+    uint8_t *__restrict__ io_uv,
+    int uv_pitch,
+    const int16_t *__restrict__ in_y_q,
+    const uint8_t *__restrict__ in_mode,
+    const int16_t *__restrict__ in_mv,
+    int mb_w,
+    int mb_h,
+    int display_h,
+    int qp) {
+    int mb_y = (int)blockIdx.x;
+    if (mb_y >= mb_h) return;
+    int qp_c = qp < 0 ? 0 : (qp > 51 ? 51 : qp);
+    if (qp_c < 16) return; /* alpha == 0 for both luma and chroma when qp < 16 */
+
+    int qpc = (int)c_qpc[qp_c];
+    int alpha_l = (int)c_dblk_alpha[qp_c];
+    int beta_l  = (int)c_dblk_beta[qp_c];
+    int alpha_c = (int)c_dblk_alpha[qpc];
+    int beta_c  = (int)c_dblk_beta[qpc];
+
+    int t = (int)threadIdx.x;
+    int coded_h = mb_h * 16;
+
+    __shared__ uint8_t s_y[16][20];
+    __shared__ uint8_t s_u[8][12];
+    __shared__ uint8_t s_v[8][12];
+
+    uint8_t *y_row_ptr = NULL;
+    uint8_t *uv_row_ptr = NULL;
+    if (t < 16) {
+        y_row_ptr = io_y + (size_t)gcl_dec_y_row(mb_y * 16 + t, display_h, coded_h) * y_pitch;
+    } else if (t < 24) {
+        uv_row_ptr = io_uv + (size_t)(mb_y * 8 + (t - 16)) * uv_pitch;
+    } else {
+        uv_row_ptr = io_uv + (size_t)(mb_y * 8 + (t - 24)) * uv_pitch;
+    }
+
+    int prev_mode = 0, prev_mvx = 0, prev_mvy = 0;
+    uint32_t nz_prev = 0u;
+
+    for (int mb_x = 0; mb_x < mb_w; mb_x++) {
+        int mb_idx = mb_y * mb_w + mb_x;
+        int cur_mode = in_mode ? (int)in_mode[mb_idx] : 0;
+        int cur_mvx = (in_mv && cur_mode == 2) ? (int)in_mv[mb_idx * 2 + 0] : 0;
+        int cur_mvy = (in_mv && cur_mode == 2) ? (int)in_mv[mb_idx * 2 + 1] : 0;
+
+        /* Compute 16-bit non-zero luma 4x4 block mask in raster order (by4*4 + bx4) */
+        int blk_nz = 0;
+        if (cur_mode == 2 && t < 16) {
+            int bx4 = t & 3;
+            int by4 = t >> 2;
+            int blk = ((by4 & 2) << 2) | ((bx4 & 2) << 1) | ((by4 & 1) << 1) | (bx4 & 1);
+            const int16_t *bq = in_y_q + (size_t)mb_idx * 256 + blk * 16;
+            for (int k = 0; k < 16; k++) {
+                if (bq[k] != 0) { blk_nz = 1; break; }
+            }
+        }
+        uint32_t nz_cur = __ballot_sync(0xFFFFFFFFu, blk_nz) & 0xFFFFu;
+
+        /* Load current MB pixels into shared memory cols 4..19 (Y) and 4..11 (U, V) */
+        if (t < 16) {
+            const uint8_t *src = y_row_ptr + mb_x * 16;
+            for (int c = 0; c < 16; c++) s_y[t][4 + c] = src[c];
+        } else if (t < 24) {
+            int r = t - 16;
+            const uint8_t *src = uv_row_ptr + mb_x * 16;
+            for (int c = 0; c < 8; c++) s_u[r][4 + c] = src[c * 2 + 0];
+        } else {
+            int r = t - 24;
+            const uint8_t *src = uv_row_ptr + mb_x * 16;
+            for (int c = 0; c < 8; c++) s_v[r][4 + c] = src[c * 2 + 1];
+        }
+        __syncwarp();
+
+        /* 1. Vertical edges (left-to-right): Y x=0,4,8,12; U/V cx=0,4 */
+        if (t < 16) {
+            int by4 = t >> 2;
+            for (int e = (mb_x > 0 ? 0 : 1); e < 4; e++) {
+                int bs = gcl_bs_v_edge(e, by4, prev_mode, prev_mvx, prev_mvy, nz_prev,
+                                       cur_mode, cur_mvx, cur_mvy, nz_cur);
+                if (bs > 0) {
+                    int col = 4 + e * 4;
+                    gcl_filter_luma_edge(
+                        (int)s_y[t][col - 4], (int)s_y[t][col - 3],
+                        (int)s_y[t][col - 2], (int)s_y[t][col - 1],
+                        (int)s_y[t][col + 0], (int)s_y[t][col + 1],
+                        (int)s_y[t][col + 2], (int)s_y[t][col + 3],
+                        bs, alpha_l, beta_l, qp_c,
+                        s_y[t][col - 3], s_y[t][col - 2], s_y[t][col - 1],
+                        s_y[t][col + 0], s_y[t][col + 1], s_y[t][col + 2]);
+                }
+            }
+        } else if (t < 24) {
+            int r = t - 16;
+            int by4 = r >> 1;
+            if (mb_x > 0) {
+                int bs0 = gcl_bs_v_edge(0, by4, prev_mode, prev_mvx, prev_mvy, nz_prev,
+                                        cur_mode, cur_mvx, cur_mvy, nz_cur);
+                gcl_filter_chroma_edge(
+                    (int)s_u[r][2], (int)s_u[r][3], (int)s_u[r][4], (int)s_u[r][5],
+                    bs0, alpha_c, beta_c, qpc, s_u[r][3], s_u[r][4]);
+            }
+            int bs2 = gcl_bs_v_edge(2, by4, prev_mode, prev_mvx, prev_mvy, nz_prev,
+                                    cur_mode, cur_mvx, cur_mvy, nz_cur);
+            gcl_filter_chroma_edge(
+                (int)s_u[r][6], (int)s_u[r][7], (int)s_u[r][8], (int)s_u[r][9],
+                bs2, alpha_c, beta_c, qpc, s_u[r][7], s_u[r][8]);
+        } else {
+            int r = t - 24;
+            int by4 = r >> 1;
+            if (mb_x > 0) {
+                int bs0 = gcl_bs_v_edge(0, by4, prev_mode, prev_mvx, prev_mvy, nz_prev,
+                                        cur_mode, cur_mvx, cur_mvy, nz_cur);
+                gcl_filter_chroma_edge(
+                    (int)s_v[r][2], (int)s_v[r][3], (int)s_v[r][4], (int)s_v[r][5],
+                    bs0, alpha_c, beta_c, qpc, s_v[r][3], s_v[r][4]);
+            }
+            int bs2 = gcl_bs_v_edge(2, by4, prev_mode, prev_mvx, prev_mvy, nz_prev,
+                                    cur_mode, cur_mvx, cur_mvy, nz_cur);
+            gcl_filter_chroma_edge(
+                (int)s_v[r][6], (int)s_v[r][7], (int)s_v[r][8], (int)s_v[r][9],
+                bs2, alpha_c, beta_c, qpc, s_v[r][7], s_v[r][8]);
+        }
+        __syncwarp();
+
+        /* Flush finalized left MB right-border (cols 0..3 of shared mem) */
+        if (mb_x > 0) {
+            if (t < 16) {
+                uint8_t *dst = y_row_ptr + (mb_x - 1) * 16 + 12;
+                for (int c = 0; c < 4; c++) dst[c] = s_y[t][c];
+            } else if (t < 24) {
+                int r = t - 16;
+                uint8_t *dst = uv_row_ptr + (mb_x - 1) * 16 + 8;
+                for (int c = 0; c < 4; c++) dst[c * 2 + 0] = s_u[r][c];
+            } else {
+                int r = t - 24;
+                uint8_t *dst = uv_row_ptr + (mb_x - 1) * 16 + 8;
+                for (int c = 0; c < 4; c++) dst[c * 2 + 1] = s_v[r][c];
+            }
+        }
+
+        /* 2. Horizontal edges (top-to-bottom): Y y=4,8,12; U/V cy=4 (y=0 skipped for idc=2) */
+        if (t < 16) {
+            int bx4 = t >> 2;
+            int sc = 4 + t;
+            for (int e = 1; e < 4; e++) {
+                int bs = gcl_bs_h_edge(e, bx4, cur_mode, nz_cur);
+                if (bs > 0) {
+                    int row = e * 4;
+                    gcl_filter_luma_edge(
+                        (int)s_y[row - 4][sc], (int)s_y[row - 3][sc],
+                        (int)s_y[row - 2][sc], (int)s_y[row - 1][sc],
+                        (int)s_y[row + 0][sc], (int)s_y[row + 1][sc],
+                        (int)s_y[row + 2][sc], (int)s_y[row + 3][sc],
+                        bs, alpha_l, beta_l, qp_c,
+                        s_y[row - 3][sc], s_y[row - 2][sc], s_y[row - 1][sc],
+                        s_y[row + 0][sc], s_y[row + 1][sc], s_y[row + 2][sc]);
+                }
+            }
+        } else if (t < 24) {
+            int c = t - 16;
+            int bx4 = c >> 1;
+            int sc = 4 + c;
+            int bs2 = gcl_bs_h_edge(2, bx4, cur_mode, nz_cur);
+            gcl_filter_chroma_edge(
+                (int)s_u[2][sc], (int)s_u[3][sc], (int)s_u[4][sc], (int)s_u[5][sc],
+                bs2, alpha_c, beta_c, qpc, s_u[3][sc], s_u[4][sc]);
+        } else {
+            int c = t - 24;
+            int bx4 = c >> 1;
+            int sc = 4 + c;
+            int bs2 = gcl_bs_h_edge(2, bx4, cur_mode, nz_cur);
+            gcl_filter_chroma_edge(
+                (int)s_v[2][sc], (int)s_v[3][sc], (int)s_v[4][sc], (int)s_v[5][sc],
+                bs2, alpha_c, beta_c, qpc, s_v[3][sc], s_v[4][sc]);
+        }
+        __syncwarp();
+
+        /* Store finalized left 12 cols (Y) / 4 cols (UV), and shift right 4 cols into 0..3 */
+        if (mb_x + 1 < mb_w) {
+            if (t < 16) {
+                uint8_t *dst = y_row_ptr + mb_x * 16;
+                for (int c = 0; c < 12; c++) dst[c] = s_y[t][4 + c];
+                for (int c = 0; c < 4; c++) s_y[t][c] = s_y[t][16 + c];
+            } else if (t < 24) {
+                int r = t - 16;
+                uint8_t *dst = uv_row_ptr + mb_x * 16;
+                for (int c = 0; c < 4; c++) dst[c * 2 + 0] = s_u[r][4 + c];
+                for (int c = 0; c < 4; c++) s_u[r][c] = s_u[r][8 + c];
+            } else {
+                int r = t - 24;
+                uint8_t *dst = uv_row_ptr + mb_x * 16;
+                for (int c = 0; c < 4; c++) dst[c * 2 + 1] = s_v[r][4 + c];
+                for (int c = 0; c < 4; c++) s_v[r][c] = s_v[r][8 + c];
+            }
+        } else {
+            if (t < 16) {
+                uint8_t *dst = y_row_ptr + mb_x * 16;
+                for (int c = 0; c < 16; c++) dst[c] = s_y[t][4 + c];
+            } else if (t < 24) {
+                int r = t - 16;
+                uint8_t *dst = uv_row_ptr + mb_x * 16;
+                for (int c = 0; c < 8; c++) dst[c * 2 + 0] = s_u[r][4 + c];
+            } else {
+                int r = t - 24;
+                uint8_t *dst = uv_row_ptr + mb_x * 16;
+                for (int c = 0; c < 8; c++) dst[c * 2 + 1] = s_v[r][4 + c];
+            }
+        }
+
+        prev_mode = cur_mode;
+        prev_mvx  = cur_mvx;
+        prev_mvy  = cur_mvy;
+        nz_prev   = nz_cur;
+        __syncwarp();
+    }
+}
+
 extern "C" __global__ void k_rgba_to_nv12_v(
     const uchar4 *__restrict__ rgba,
     int rgba_pitch,

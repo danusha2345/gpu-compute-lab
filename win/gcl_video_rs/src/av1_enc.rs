@@ -1284,12 +1284,14 @@ struct TileState<'a> {
     tile_mi_x0: usize,
     tile_mi_y0: usize,
     // Context arrays indexed by 8x8 block coordinate relative to tile
+    above_part_w: [u8; MAX_B8_COLS],
     above_skip: [u8; MAX_B8_COLS],
     above_u_nz: [u8; MAX_B8_COLS],
     above_v_nz: [u8; MAX_B8_COLS],
     above_dc_sign_y: [i8; MAX_B8_COLS],
     above_dc_sign_u: [i8; MAX_B8_COLS],
     above_dc_sign_v: [i8; MAX_B8_COLS],
+    left_part_h: [u8; 8],     // 8 blocks of 8x8 per 64x64 SB height
     left_skip: [u8; 8],       // 8 blocks of 8x8 per 64x64 SB height
     left_u_nz: [u8; 8],
     left_v_nz: [u8; 8],
@@ -1311,6 +1313,8 @@ impl<'a> TileState<'a> {
         let by8_sb = ((mi_y - self.tile_mi_y0) >> 1) & 7;
         let have_top = mi_y > self.tile_mi_y0;
         let have_left = mi_x > self.tile_mi_x0;
+        self.above_part_w[bx8] = 1;
+        self.left_part_h[by8_sb] = 1;
 
         let px = (mi_x * 4).min(MAX_WIDTH - 8);
         let py = mi_y * 4;
@@ -1880,49 +1884,355 @@ impl<'a> TileState<'a> {
         }
     }
 
-    /// Recursively partition `bl` (`0 = 64x64`, `1 = 32x32`, `2 = 16x16`, `3 = 8x8`) down to `8x8`.
-    fn encode_sb_partition(&mut self, ec: &mut EcEnc<'_>, bl: usize, mi_x: usize, mi_y: usize) {
+    #[inline]
+    fn subblock_mask_u64(local_bx: usize, local_by: usize, bw8: usize) -> u64 {
+        match bw8 {
+            8 => u64::MAX,
+            4 => {
+                let row = 0x0Fu64 << local_bx;
+                (row | (row << 8) | (row << 16) | (row << 24)) << (local_by * 8)
+            }
+            2 => {
+                let row = 0x03u64 << local_bx;
+                (row | (row << 8)) << (local_by * 8)
+            }
+            _ => 1u64 << (local_by * 8 + local_bx),
+        }
+    }
+
+    /// Pre-scan an inter 64x64 superblock and return a 64-bit mask where bit `by8 * 8 + bx8` is 1
+    /// iff that 8x8 sub-block satisfies the exact inter fast-skip criteria (`sad` + `max_px`).
+    /// Early-exits on the first pixel exceeding the threshold for speed.
+    fn compute_sb_skip_mask(&self, sb_mi_x: usize, sb_mi_y: usize) -> u64 {
+        let (Some(ref_y), Some(ref_uv)) = (self.ref_y, self.ref_uv) else {
+            return 0;
+        };
+        let mut mask = 0u64;
+        let wp = self.w_pad;
+        let ys = self.y_stride;
+        let uvs = self.uv_stride;
+        let thr_y = self.skip_thr_y;
+        let thr_uv = self.skip_thr_uv;
+        let max_y = self.max_px_y;
+        let max_uv = self.max_px_uv;
+
+        for by8 in 0..8usize {
+            let mi_y = sb_mi_y + by8 * 2;
+            if mi_y + 2 > self.mi_rows {
+                break;
+            }
+            let py = mi_y * 4;
+            let cpy = py >> 1;
+            for bx8 in 0..8usize {
+                let mi_x = sb_mi_x + bx8 * 2;
+                if mi_x + 2 > self.mi_cols {
+                    break;
+                }
+                let px = mi_x * 4;
+                let cpx = px >> 1;
+                let interior = px + 8 <= self.width && py + 8 <= self.height;
+
+                let mut sad_y = 0i32;
+                let mut ok = true;
+                if interior && self.bit_depth == 8 {
+                    'y8: for r in 0..8 {
+                        let soff = (py + r) * ys + px;
+                        let roff = (py + r) * wp + px;
+                        if let (Some(srow), Some(rrow)) = (
+                            self.y_plane.get(soff..soff + 8),
+                            ref_y.get(roff..roff + 8),
+                        ) {
+                            for c in 0..8 {
+                                let da = ((srow[c] as i32) - (rrow[c] as i32)).abs();
+                                if da > max_y {
+                                    ok = false;
+                                    break 'y8;
+                                }
+                                sad_y += da;
+                            }
+                            if sad_y > thr_y {
+                                ok = false;
+                                break 'y8;
+                            }
+                        }
+                    }
+                    if ok {
+                        let mut sad_uv = 0i32;
+                        'uv8: for r in 0..4 {
+                            let soff = (cpy + r) * uvs + cpx * 2;
+                            let roff = (cpy + r) * wp + cpx * 2;
+                            if let (Some(srow), Some(rrow)) = (
+                                self.uv_plane.get(soff..soff + 8),
+                                ref_uv.get(roff..roff + 8),
+                            ) {
+                                for c in 0..8 {
+                                    let da = ((srow[c] as i32) - (rrow[c] as i32)).abs();
+                                    if da > max_uv {
+                                        ok = false;
+                                        break 'uv8;
+                                    }
+                                    sad_uv += da;
+                                }
+                                if sad_uv > thr_uv {
+                                    ok = false;
+                                    break 'uv8;
+                                }
+                            }
+                        }
+                    }
+                } else if interior && self.bit_depth == 10 {
+                    'y10: for r in 0..8 {
+                        let soff = (py + r) * ys + px * 2;
+                        let roff = (py + r) * wp + px;
+                        if let (Some(srow), Some(rrow)) = (
+                            self.y_plane.get(soff..soff + 16),
+                            ref_y.get(roff..roff + 8),
+                        ) {
+                            for c in 0..8 {
+                                let s = (u16::from_le_bytes([srow[c * 2], srow[c * 2 + 1]]) >> 6) as i32;
+                                let da = (s - (rrow[c] as i32)).abs();
+                                if da > max_y {
+                                    ok = false;
+                                    break 'y10;
+                                }
+                                sad_y += da;
+                            }
+                            if sad_y > thr_y {
+                                ok = false;
+                                break 'y10;
+                            }
+                        }
+                    }
+                    if ok {
+                        let mut sad_uv = 0i32;
+                        'uv10: for r in 0..4 {
+                            let soff = (cpy + r) * uvs + cpx * 4;
+                            let roff = (cpy + r) * wp + cpx * 2;
+                            if let (Some(srow), Some(rrow)) = (
+                                self.uv_plane.get(soff..soff + 16),
+                                ref_uv.get(roff..roff + 8),
+                            ) {
+                                for c in 0..8 {
+                                    let s = (u16::from_le_bytes([srow[c * 2], srow[c * 2 + 1]]) >> 6) as i32;
+                                    let da = (s - (rrow[c] as i32)).abs();
+                                    if da > max_uv {
+                                        ok = false;
+                                        break 'uv10;
+                                    }
+                                    sad_uv += da;
+                                }
+                                if sad_uv > thr_uv {
+                                    ok = false;
+                                    break 'uv10;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    'ye: for r in 0..8 {
+                        let roff = (py + r) * wp + px;
+                        for c in 0..8 {
+                            let s = read_luma_sample(
+                                self.y_plane, ys, self.width, self.height, self.bit_depth, py + r, px + c,
+                            );
+                            let rp = ref_y.get(roff + c).copied().unwrap_or(0) as i32;
+                            let da = (s - rp).abs();
+                            if da > max_y {
+                                ok = false;
+                                break 'ye;
+                            }
+                            sad_y += da;
+                        }
+                        if sad_y > thr_y {
+                            ok = false;
+                            break 'ye;
+                        }
+                    }
+                    if ok {
+                        let mut sad_uv = 0i32;
+                        'uve: for r in 0..4 {
+                            let roff = (cpy + r) * wp + cpx * 2;
+                            for c in 0..4 {
+                                let su = read_chroma_sample(
+                                    self.uv_plane, uvs, self.width, self.height, self.bit_depth, cpy + r, cpx + c, false,
+                                );
+                                let sv = read_chroma_sample(
+                                    self.uv_plane, uvs, self.width, self.height, self.bit_depth, cpy + r, cpx + c, true,
+                                );
+                                let ru = ref_uv.get(roff + c * 2).copied().unwrap_or(0) as i32;
+                                let rv = ref_uv.get(roff + c * 2 + 1).copied().unwrap_or(0) as i32;
+                                let dau = (su - ru).abs();
+                                let dav = (sv - rv).abs();
+                                if dau > max_uv || dav > max_uv {
+                                    ok = false;
+                                    break 'uve;
+                                }
+                                sad_uv += dau + dav;
+                            }
+                            if sad_uv > thr_uv {
+                                ok = false;
+                                break 'uve;
+                            }
+                        }
+                    }
+                }
+
+                if ok {
+                    mask |= 1u64 << (by8 * 8 + bx8);
+                }
+            }
+        }
+        mask
+    }
+
+    /// Emit a merged `bw8*8 x bw8*8` inter skip block (`16x16`, `32x32`, or `64x64`, `LAST_FRAME`, `GLOBALMV`).
+    fn encode_inter_skip_block(&mut self, ec: &mut EcEnc<'_>, mi_x: usize, mi_y: usize, bw8: usize) {
+        let bx8 = ((mi_x - self.tile_mi_x0) >> 1).min(MAX_B8_COLS - bw8);
+        let by8_sb = ((mi_y - self.tile_mi_y0) >> 1) & 7;
+        let have_top = mi_y > self.tile_mi_y0;
+        let have_left = mi_x > self.tile_mi_x0;
+
+        let skip_ctx = ((if have_top { self.above_skip[bx8] as usize } else { 0 })
+            + (if have_left { self.left_skip[by8_sb] as usize } else { 0 }))
+        .min(2);
+        ec.encode_bool(1, SKIP_CDF[skip_ctx]);
+
+        // is_inter = 1, single_ref = LAST_FRAME (0), inter_mode = GLOBALMV
+        ec.encode_bool(1, INTRA_CDF_0);
+        let ref_ctx = if !have_top && !have_left { 1 } else { 2 };
+        ec.encode_bool(0, SINGLE_REF_CDF[0][ref_ctx]);
+        ec.encode_bool(0, SINGLE_REF_CDF[1][ref_ctx]);
+        ec.encode_bool(0, SINGLE_REF_CDF[2][ref_ctx]);
+        let newmv_ctx = match (have_top, have_left) {
+            (false, false) => 0,
+            (true, true) => 5,
+            _ => 3,
+        };
+        ec.encode_bool(1, NEWMV_MODE_CDF[newmv_ctx]);
+        ec.encode_bool(0, GLOBALMV_MODE_CDF_0);
+
+        for k in 0..bw8 {
+            let ax = bx8 + k;
+            let ly = by8_sb + k;
+            self.above_part_w[ax] = bw8 as u8;
+            self.above_skip[ax] = 1;
+            self.above_u_nz[ax] = 0;
+            self.above_v_nz[ax] = 0;
+            self.above_dc_sign_y[ax] = 0;
+            self.above_dc_sign_u[ax] = 0;
+            self.above_dc_sign_v[ax] = 0;
+            if ly < 8 {
+                self.left_part_h[ly] = bw8 as u8;
+                self.left_skip[ly] = 1;
+                self.left_u_nz[ly] = 0;
+                self.left_v_nz[ly] = 0;
+                self.left_dc_sign_y[ly] = 0;
+                self.left_dc_sign_u[ly] = 0;
+                self.left_dc_sign_v[ly] = 0;
+            }
+        }
+
+        // Copy reference pixels straight to recon_y / recon_uv (zero drift!)
+        let px = mi_x * 4;
+        let py = mi_y * 4;
+        let cpx = px >> 1;
+        let cpy = py >> 1;
+        let w_px = bw8 * 8;
+        let cw_px = bw8 * 4;
+        let wp = self.w_pad;
+        if self.recon_y.is_some() {
+            if let Some(ref_y) = self.ref_y {
+                for r in 0..w_px {
+                    let row_off = (py + r) * wp + px;
+                    if let Some(src_row) = ref_y.get(row_off..row_off + w_px) {
+                        for c in 0..w_px {
+                            self.recon_y.write(row_off + c, src_row[c]);
+                        }
+                    }
+                }
+            }
+        }
+        if self.recon_uv.is_some() {
+            if let Some(ref_uv) = self.ref_uv {
+                for r in 0..cw_px {
+                    let row_off = (cpy + r) * wp + cpx * 2;
+                    let n_vals = cw_px * 2;
+                    if let Some(src_row) = ref_uv.get(row_off..row_off + n_vals) {
+                        for c in 0..n_vals {
+                            self.recon_uv.write(row_off + c, src_row[c]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Recursively partition `bl` (`0 = 64x64`, `1 = 32x32`, `2 = 16x16`, `3 = 8x8`), collapsing
+    /// all-skip inter regions (`64x64`, `32x32`, `16x16`) into single `PARTITION_NONE` skip blocks.
+    fn encode_sb_partition(
+        &mut self,
+        ec: &mut EcEnc<'_>,
+        bl: usize,
+        mi_x: usize,
+        mi_y: usize,
+        sb_skip_mask: u64,
+    ) {
         if mi_x >= self.mi_cols || mi_y >= self.mi_rows {
             return;
         }
-        // Half size in 4x4 MI units: 64x64 -> 8, 32x32 -> 4, 16x16 -> 2, 8x8 -> 1
+        // Half size in 4x4 MI units (also equals block width in 8x8 units!):
+        // 64x64 -> 8, 32x32 -> 4, 16x16 -> 2, 8x8 -> 1
         let hsz = 8usize >> bl;
+        let bw8 = hsz;
         let have_h = self.mi_cols > mi_x + hsz;
         let have_v = self.mi_rows > mi_y + hsz;
 
         if bl == 3 {
-            // BL_8X8: always PARTITION_NONE (0), ctx = 0 (since all blocks are 8x8 -> neither neighbor < 8)
+            // BL_8X8: always PARTITION_NONE (0), ctx = 0 (no block is smaller than 8x8)
             ec.encode_symbol(PARTITION_NONE, &PARTITION_CDF[3][0], 4);
             self.encode_8x8_block(ec, mi_x, mi_y);
             return;
         }
 
-        // For bl = 0 (64x64), 1 (32x32), 2 (16x16): all neighbors have size 8 < block_size
-        let above_bit = if mi_y > self.tile_mi_y0 { 1 } else { 0 };
-        let left_bit = if mi_x > self.tile_mi_x0 { 1 } else { 0 };
+        let bx8 = ((mi_x - self.tile_mi_x0) >> 1).min(MAX_B8_COLS - 1);
+        let by8_sb = ((mi_y - self.tile_mi_y0) >> 1) & 7;
+        let have_top = mi_y > self.tile_mi_y0;
+        let have_left = mi_x > self.tile_mi_x0;
+        let above_bit = if have_top && (self.above_part_w[bx8] as usize) < bw8 { 1 } else { 0 };
+        let left_bit = if have_left && (self.left_part_h[by8_sb] as usize) < bw8 { 1 } else { 0 };
         let ctx = (above_bit + (left_bit << 1)) & 3;
         let pc = &PARTITION_CDF[bl.min(3)][ctx];
+
+        // Collapse interior all-skip inter blocks (64x64 / 32x32 / 16x16) to PARTITION_NONE
+        if !self.is_keyframe && mi_x + (hsz << 1) <= self.mi_cols && mi_y + (hsz << 1) <= self.mi_rows {
+            let req_mask = Self::subblock_mask_u64(bx8 & 7, by8_sb, bw8);
+            if (sb_skip_mask & req_mask) == req_mask {
+                ec.encode_symbol(PARTITION_NONE, pc, 10);
+                self.encode_inter_skip_block(ec, mi_x, mi_y, bw8);
+                return;
+            }
+        }
 
         if have_h && have_v {
             // Emit PARTITION_SPLIT (3) out of 10 symbols
             ec.encode_symbol(PARTITION_SPLIT, pc, 10);
-            self.encode_sb_partition(ec, bl + 1, mi_x, mi_y);
-            self.encode_sb_partition(ec, bl + 1, mi_x + hsz, mi_y);
-            self.encode_sb_partition(ec, bl + 1, mi_x, mi_y + hsz);
-            self.encode_sb_partition(ec, bl + 1, mi_x + hsz, mi_y + hsz);
+            self.encode_sb_partition(ec, bl + 1, mi_x, mi_y, sb_skip_mask);
+            self.encode_sb_partition(ec, bl + 1, mi_x + hsz, mi_y, sb_skip_mask);
+            self.encode_sb_partition(ec, bl + 1, mi_x, mi_y + hsz, sb_skip_mask);
+            self.encode_sb_partition(ec, bl + 1, mi_x + hsz, mi_y + hsz, sb_skip_mask);
         } else if have_h {
             // Bottom edge: split_or_horz -> emit 1 (SPLIT)
             ec.encode_bool(1, gather_top_partition_prob(pc));
-            self.encode_sb_partition(ec, bl + 1, mi_x, mi_y);
-            self.encode_sb_partition(ec, bl + 1, mi_x + hsz, mi_y);
+            self.encode_sb_partition(ec, bl + 1, mi_x, mi_y, sb_skip_mask);
+            self.encode_sb_partition(ec, bl + 1, mi_x + hsz, mi_y, sb_skip_mask);
         } else if have_v {
             // Right edge: split_or_vert -> emit 1 (SPLIT)
             ec.encode_bool(1, gather_left_partition_prob(pc));
-            self.encode_sb_partition(ec, bl + 1, mi_x, mi_y);
-            self.encode_sb_partition(ec, bl + 1, mi_x, mi_y + hsz);
+            self.encode_sb_partition(ec, bl + 1, mi_x, mi_y, sb_skip_mask);
+            self.encode_sb_partition(ec, bl + 1, mi_x, mi_y + hsz, sb_skip_mask);
         } else {
             // Bottom-right corner: PARTITION_SPLIT is inferred (0 bits!)
-            self.encode_sb_partition(ec, bl + 1, mi_x, mi_y);
+            self.encode_sb_partition(ec, bl + 1, mi_x, mi_y, sb_skip_mask);
         }
     }
 }
@@ -1973,18 +2283,42 @@ fn encode_single_tile(
     let dc_q = dq_pair[0] as i32;
     let ac_q = dq_pair[1] as i32;
     let (_, dc_q_bias, dc_q_inv) = precompute_q_inv(dc_q);
-    let (_, ac_q_bias, ac_q_inv) = precompute_q_inv(ac_q);
+    let (ac_qs, ac_q_bias_base, ac_q_inv) = precompute_q_inv(ac_q);
+    // At elevated base_q_idx (>= 128) on inter frames, use a firmer deadzone (1/4 vs 3/8) on AC
+    // coefficients so noise-driven +/-1 AC residuals quantize cleanly to zero instead of wasting bits.
+    let ac_q_bias = if !is_keyframe && q >= 128 {
+        ac_qs >> 2
+    } else {
+        ac_q_bias_base
+    };
 
     let eff_scale = if skip_scale_q8 == 0 { 256u32 } else { skip_scale_q8 };
     let bd_shift = if bit_depth == 10 { 2u32 } else { 0u32 };
-    // Balanced inter skip thresholds: 0.5 * dc_q * (skip_scale_q8 / 256) + per-pixel max diff guard
-    // eliminates diagonal-line ghosting on solid color bars while keeping 4K static-block fast-skip >= 150 fps.
-    let skip_thr_y = (((dc_q as u64) * (eff_scale as u64)) >> 9) as i32;
+    // Balanced inter skip thresholds: 0.5 * dc_q * (skip_scale_q8 / 256) + per-pixel max diff guard.
+    // At high q_idx (>= 128, VBR/CBR constrained bitrate), scale the SAD and per-pixel guards with dc_q
+    // (remaining well below the ac_q quantization step) so static/low-energy inter blocks collapse
+    // cleanly into 64x64/32x32/16x16 PARTITION_NONE skips instead of hitting an 8x8 partition floor.
+    let high_q_boost_q8: u64 = if q >= 128 {
+        256 + (((q as u64 - 128) * 384) / 127) // 1.0x at q=128 -> 2.5x at q=255
+    } else {
+        256
+    };
+    let skip_thr_y = (((dc_q as u64) * (eff_scale as u64) * high_q_boost_q8) >> 17) as i32;
     let skip_thr_uv = (skip_thr_y * 3) >> 3;
+    let max_px_cap_y = if q >= 128 {
+        (8 + (((q as i32 - 128) * 18) / 127)) << bd_shift // 8 -> 26 (8-bit), 32 -> 104 (10-bit)
+    } else {
+        5 << bd_shift
+    };
+    let max_px_cap_uv = if q >= 128 {
+        (4 + (((q as i32 - 128) * 10) / 127)) << bd_shift // 4 -> 14 (8-bit), 16 -> 56 (10-bit)
+    } else {
+        3 << bd_shift
+    };
     let max_px_y = ((((dc_q as u64) * (eff_scale as u64)) >> 12) as i32)
-        .clamp(2 << bd_shift, 5 << bd_shift);
+        .clamp(2 << bd_shift, max_px_cap_y);
     let max_px_uv = ((((dc_q as u64) * (eff_scale as u64)) >> 13) as i32)
-        .clamp(1 << bd_shift, 3 << bd_shift);
+        .clamp(1 << bd_shift, max_px_cap_uv);
 
     let w_pad = (layout.mi_cols * 4) as usize;
 
@@ -2018,12 +2352,14 @@ fn encode_single_tile(
         mi_rows: layout.mi_rows as usize,
         tile_mi_x0: (sb_x0 * 16) as usize,
         tile_mi_y0: (sb_y0 * 16) as usize,
+        above_part_w: [0; MAX_B8_COLS],
         above_skip: [0; MAX_B8_COLS],
         above_u_nz: [0; MAX_B8_COLS],
         above_v_nz: [0; MAX_B8_COLS],
         above_dc_sign_y: [0; MAX_B8_COLS],
         above_dc_sign_u: [0; MAX_B8_COLS],
         above_dc_sign_v: [0; MAX_B8_COLS],
+        left_part_h: [0; 8],
         left_skip: [0; 8],
         left_u_nz: [0; 8],
         left_v_nz: [0; 8],
@@ -2041,6 +2377,7 @@ fn encode_single_tile(
     let mut ec = EcEnc::new(tile_out);
     for sby in sb_y0..sb_y1 {
         // Reset left contexts at start of each SB row
+        state.left_part_h = [0; 8];
         state.left_skip = [0; 8];
         state.left_u_nz = [0; 8];
         state.left_v_nz = [0; 8];
@@ -2048,7 +2385,14 @@ fn encode_single_tile(
         state.left_dc_sign_u = [0; 8];
         state.left_dc_sign_v = [0; 8];
         for sbx in sb_x0..sb_x1 {
-            state.encode_sb_partition(&mut ec, 0, (sbx * 16) as usize, (sby * 16) as usize);
+            let sb_mi_x = (sbx * 16) as usize;
+            let sb_mi_y = (sby * 16) as usize;
+            let sb_skip_mask = if state.is_keyframe {
+                0
+            } else {
+                state.compute_sb_skip_mask(sb_mi_x, sb_mi_y)
+            };
+            state.encode_sb_partition(&mut ec, 0, sb_mi_x, sb_mi_y, sb_skip_mask);
         }
     }
     ec.finish()
@@ -2743,6 +3087,269 @@ pub extern "C" fn gcl_av1_query_caps_rs(cap_id: u32) -> i32 {
 }
 
 // ============================================================================
+// Pure `no_std` VBR/CBR Rate Control (`base_q_idx` Dynamic Convergence)
+// ============================================================================
+
+pub const AV1_RC_CONSTQP: u32 = 0;
+pub const AV1_RC_VBR: u32 = 1;
+pub const AV1_RC_CBR: u32 = 2;
+
+const AV1_RC_MIN_Q_DEFAULT: u32 = 24;
+const AV1_RC_MAX_Q_DEFAULT: u32 = 240;
+
+/// Integer `log2(val)` in Q8 fixed-point (`256 = 1.0`), monotonic and `no_std`.
+#[inline]
+fn log2_u64_q8(val: u64) -> i32 {
+    if val == 0 {
+        return 0;
+    }
+    let msb = 63 - val.leading_zeros();
+    let frac = if msb >= 8 {
+        ((val >> (msb - 8)) & 0xFF) as i32
+    } else {
+        ((val << (8 - msb)) & 0xFF) as i32
+    };
+    ((msb as i32) << 8) + frac
+}
+
+/// Map `(width, height, fps_num/fps_den, target_kbps)` via bits-per-pixel (`bpp`) to a realistic
+/// initial AV1 `base_q_idx` in `[24, 240]`.
+/// - 4K24 @ 4,000 kbps -> `q_idx ~ 156` (within `140..=170`)
+/// - 4K24 @ 6,000 kbps -> `q_idx ~ 133` (within `125..=155`)
+/// - 4K24 @ 12,000 kbps -> `q_idx ~ 97`
+pub fn av1_initial_q_idx(
+    width: u32,
+    height: u32,
+    fps_num: u32,
+    fps_den: u32,
+    target_kbps: u32,
+) -> u32 {
+    if width == 0 || height == 0 || target_kbps == 0 {
+        return 128;
+    }
+    let fn_u = if fps_num == 0 { 30u128 } else { fps_num as u128 };
+    let fd_u = if fps_den == 0 { 1u128 } else { fps_den as u128 };
+    let pps = (width as u128) * (height as u128) * fn_u;
+    if pps == 0 {
+        return 128;
+    }
+    let bps = (target_kbps as u128) * 1000u128 * fd_u;
+    // bpp_q16 = (bps << 16) / pps; at 4K24 @ 4M bps, bpp_q16 = 1317, log2_u64_q8(1317) = 2633.
+    let bpp_q16 = ((bps << 16) / pps).max(1) as u64;
+    let l2_q8 = log2_u64_q8(bpp_q16);
+    let q = 156 - (((l2_q8 - 2633) * 36) / 256);
+    q.clamp(AV1_RC_MIN_Q_DEFAULT as i32, AV1_RC_MAX_Q_DEFAULT as i32) as u32
+}
+
+/// Running-average + VBV-aware `base_q_idx` rate controller for AV1 (pure `no_std`, zero alloc).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct Av1RateControl {
+    pub rc_mode: u32,
+    pub target_kbps: u32,
+    pub max_kbps: u32,
+    pub width: u32,
+    pub height: u32,
+    pub fps_num: u32,
+    pub fps_den: u32,
+    pub const_q_idx: u32,
+    pub min_q_idx: u32,
+    pub max_q_idx: u32,
+    pub cur_q_idx: i32,
+    pub target_frame_bits: u64,
+    pub vbv_size_bits: u64,
+    pub vbv_level_bits: i64,
+    pub total_bits: u64,
+    pub total_frames: u64,
+}
+
+impl Av1RateControl {
+    /// Initialize a new AV1 rate controller.
+    /// When `rc_mode == AV1_RC_CONSTQP (0)` or `target_kbps == 0`, `const_q_idx` is preserved verbatim.
+    pub fn new(
+        rc_mode: u32,
+        target_kbps: u32,
+        max_kbps: u32,
+        width: u32,
+        height: u32,
+        fps_num: u32,
+        fps_den: u32,
+        const_q_idx: u32,
+    ) -> Self {
+        let fn_u = if fps_num == 0 { 30 } else { fps_num };
+        let fd_u = if fps_den == 0 { 1 } else { fps_den };
+        let eff_const_q = const_q_idx.clamp(1, 255);
+        let init_q = if rc_mode == AV1_RC_CONSTQP || target_kbps == 0 {
+            eff_const_q as i32
+        } else {
+            av1_initial_q_idx(width, height, fn_u, fd_u, target_kbps) as i32
+        };
+        let target_frame_bits = if target_kbps == 0 {
+            0
+        } else {
+            (((target_kbps as u64) * 1000 * (fd_u as u64)) / (fn_u as u64)).max(1)
+        };
+        let vbv_secs: u64 = if rc_mode == AV1_RC_CBR { 1 } else { 2 };
+        let vbv_size_bits = (target_kbps as u64).saturating_mul(1000).saturating_mul(vbv_secs).max(target_frame_bits.saturating_mul(4));
+        Self {
+            rc_mode,
+            target_kbps,
+            max_kbps: if max_kbps == 0 { target_kbps } else { max_kbps },
+            width,
+            height,
+            fps_num: fn_u,
+            fps_den: fd_u,
+            const_q_idx: eff_const_q,
+            min_q_idx: AV1_RC_MIN_Q_DEFAULT,
+            max_q_idx: AV1_RC_MAX_Q_DEFAULT,
+            cur_q_idx: init_q,
+            target_frame_bits,
+            vbv_size_bits,
+            vbv_level_bits: (vbv_size_bits / 2) as i64,
+            total_bits: 0,
+            total_frames: 0,
+        }
+    }
+
+    /// Return the `base_q_idx` to encode the next frame with.
+    /// ConstQP (`rc_mode == 0`) returns `const_q_idx` untouched; VBR/CBR gives keyframes a slight quality boost.
+    pub fn next_frame_q_idx(&self, is_keyframe: bool) -> u32 {
+        if self.rc_mode == AV1_RC_CONSTQP || self.target_kbps == 0 {
+            return self.const_q_idx.clamp(1, 255);
+        }
+        let lo = self.min_q_idx.clamp(1, 255) as i32;
+        let hi = self.max_q_idx.clamp(lo as u32, 255) as i32;
+        let q = if is_keyframe {
+            self.cur_q_idx - 12
+        } else {
+            self.cur_q_idx
+        };
+        q.clamp(lo, hi) as u32
+    }
+
+    /// Commit an encoded frame's bit count and smoothly update `cur_q_idx` using instantaneous,
+    /// cumulative running-average, and VBV fullness feedback. Returns the updated `cur_q_idx`.
+    pub fn update_frame(&mut self, actual_bits: u64, is_keyframe: bool) -> u32 {
+        if self.rc_mode == AV1_RC_CONSTQP || self.target_kbps == 0 || self.target_frame_bits == 0 {
+            return self.const_q_idx.clamp(1, 255);
+        }
+        self.total_bits = self.total_bits.saturating_add(actual_bits);
+        self.total_frames = self.total_frames.saturating_add(1);
+
+        let vbv_max = (self.vbv_size_bits.saturating_mul(2)) as i64;
+        self.vbv_level_bits = (self.vbv_level_bits
+            .saturating_add(actual_bits as i64)
+            .saturating_sub(self.target_frame_bits as i64))
+        .clamp(0, vbv_max);
+
+        let frame_budget = if is_keyframe {
+            self.target_frame_bits.saturating_mul(4)
+        } else {
+            self.target_frame_bits
+        }
+        .max(1);
+        let inst_ratio_q8 = ((actual_bits.saturating_mul(256)) / frame_budget).min(1024) as i32;
+        let inst_err_q8 = inst_ratio_q8 - 256;
+
+        let target_total_bits = self.target_frame_bits.saturating_mul(self.total_frames).max(1);
+        let cum_ratio_q8 = ((self.total_bits.saturating_mul(256)) / target_total_bits).min(1024) as i32;
+        let cum_err_q8 = cum_ratio_q8 - 256;
+
+        let half_vbv = (self.vbv_size_bits / 2).max(1) as i64;
+        let vbv_err_q8 = (((self.vbv_level_bits - half_vbv).saturating_mul(256)) / half_vbv)
+            .clamp(-256, 512) as i32;
+
+        let err_q8 = if self.rc_mode == AV1_RC_CBR {
+            (inst_err_q8 * 4 + cum_err_q8 * 4 + vbv_err_q8 * 4) / 12
+        } else {
+            (inst_err_q8 * 4 + cum_err_q8 * 6 + vbv_err_q8 * 2) / 12
+        };
+
+        let mut delta_q = if err_q8.abs() <= 16 {
+            0
+        } else {
+            let max_step = if err_q8.abs() >= 192 { 16 } else { 10 };
+            let mut step = err_q8 / 24;
+            if step == 0 {
+                step = if err_q8 > 0 { 1 } else { -1 };
+            }
+            step.clamp(-max_step, max_step)
+        };
+        if is_keyframe && delta_q > 4 {
+            delta_q = 4;
+        }
+
+        let lo = self.min_q_idx.clamp(1, 255) as i32;
+        let hi = self.max_q_idx.clamp(lo as u32, 255) as i32;
+        self.cur_q_idx = (self.cur_q_idx + delta_q).clamp(lo, hi);
+        self.cur_q_idx as u32
+    }
+
+    /// Running average bitrate in kbps across all committed frames so far.
+    pub fn avg_kbps(&self) -> u32 {
+        if self.total_frames == 0 || self.fps_den == 0 {
+            return 0;
+        }
+        let num = (self.total_bits as u128) * (self.fps_num as u128);
+        let den = (self.total_frames as u128) * (self.fps_den as u128) * 1000u128;
+        if den == 0 { 0 } else { (num / den) as u32 }
+    }
+}
+
+/// Initialize `Av1RateControl` over C FFI. Returns `1` on success, `0` on null pointer.
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_av1_rc_init_rs(
+    rc: *mut Av1RateControl,
+    rc_mode: u32,
+    target_kbps: u32,
+    max_kbps: u32,
+    width: u32,
+    height: u32,
+    fps_num: u32,
+    fps_den: u32,
+    const_q_idx: u32,
+) -> i32 {
+    if rc.is_null() {
+        return 0;
+    }
+    unsafe {
+        *rc = Av1RateControl::new(
+            rc_mode,
+            target_kbps,
+            max_kbps,
+            width,
+            height,
+            fps_num,
+            fps_den,
+            const_q_idx,
+        );
+    }
+    1
+}
+
+/// Query `base_q_idx` for the next AV1 frame over C FFI.
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_av1_rc_next_q_idx_rs(rc: *const Av1RateControl, is_keyframe: i32) -> u32 {
+    if rc.is_null() {
+        return 128;
+    }
+    unsafe { (*rc).next_frame_q_idx(is_keyframe != 0) }
+}
+
+/// Commit encoded frame bits and return updated `cur_q_idx` over C FFI.
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_av1_rc_update_rs(
+    rc: *mut Av1RateControl,
+    actual_bits: u64,
+    is_keyframe: i32,
+) -> u32 {
+    if rc.is_null() {
+        return 128;
+    }
+    unsafe { (*rc).update_frame(actual_bits, is_keyframe != 0) }
+}
+
+// ============================================================================
 // Unit Tests & IVF Container Helper
 // ============================================================================
 
@@ -2875,6 +3482,93 @@ mod tests {
         );
         assert!(np > 16);
         assert_eq!(&out_p[0..2], &[0x12, 0x00]);
+
+        extern crate std;
+        let ffmpeg_path = std::path::Path::new(r"C:\Temp\cx49\ffmpeg-n8.1-latest-win64-lgpl-shared-8.1\bin\ffmpeg.exe");
+        if ffmpeg_path.exists() {
+            let mut ivf = std::vec::Vec::new();
+            let mut hdr32 = [0u8; 32];
+            write_ivf_header(&mut hdr32, w as u16, h as u16, 24, 1, 3);
+            ivf.extend_from_slice(&hdr32);
+            let mut fhdr = [0u8; 12];
+            write_ivf_frame_header(&mut fhdr, nk as u32, 0);
+            ivf.extend_from_slice(&fhdr);
+            ivf.extend_from_slice(&out_k[..nk]);
+            write_ivf_frame_header(&mut fhdr, np as u32, 1);
+            ivf.extend_from_slice(&fhdr);
+            ivf.extend_from_slice(&out_p[..np]);
+            // Frame 2: identical to recon_y1 -> triggers 64x64 PARTITION_NONE inter skip!
+            let mut out_p2 = [0u8; 65536];
+            let np2 = encode_av1_inter_frame(
+                &mut out_p2, &y1, &uv0, 64, 64,
+                &recon_y1, &recon_uv1,
+                None, None,
+                w, h, 8, 150,
+            );
+            assert!(np2 > 10);
+            write_ivf_frame_header(&mut fhdr, np2 as u32, 2);
+            ivf.extend_from_slice(&fhdr);
+            ivf.extend_from_slice(&out_p2[..np2]);
+            let p = std::env::temp_dir().join("gcl_av1_64x64_test.ivf");
+            std::fs::write(&p, &ivf).unwrap();
+            let st = std::process::Command::new(ffmpeg_path)
+                .args(["-v", "error", "-i"]).arg(&p).args(["-f", "null", "-"])
+                .output().unwrap();
+            let _ = std::fs::remove_file(&p);
+            assert!(st.status.success() && st.stderr.is_empty(), "64x64 decode failed (nk={nk}, np={np}, np2={np2}): {}", std::string::String::from_utf8_lossy(&st.stderr));
+
+            // Also test 128x128 1-tile KF + Inter (2x2 SBs, triggers 64x64 PARTITION_NONE with neighbors!)
+            {
+                let w2 = 128u32;
+                let h2 = 128u32;
+                let mut y2 = std::vec![0u8; 128 * 128];
+                let uv2 = std::vec![128u8; 128 * 64];
+                for r in 0..128 {
+                    for c in 0..128 {
+                        y2[r * 128 + c] = ((r * 2 + c * 3) & 0xFF) as u8;
+                    }
+                }
+                let mut ry2 = std::vec![0u16; 128 * 128];
+                let mut ruv2 = std::vec![0u16; 128 * 64];
+                let mut ok2 = std::vec![0u8; 131072];
+                let nk2 = encode_av1_keyframe(&mut ok2, &y2, &uv2, 128, 128, Some(&mut ry2), Some(&mut ruv2), w2, h2, 8, 40);
+                let mut op2 = std::vec![0u8; 131072];
+                let np2_128 = encode_av1_inter_frame(&mut op2, &y2, &uv2, 128, 128, &ry2, &ruv2, None, None, w2, h2, 8, 150);
+
+                // KF-only
+                let mut ivf_k = std::vec::Vec::new();
+                write_ivf_header(&mut hdr32, w2 as u16, h2 as u16, 24, 1, 1);
+                ivf_k.extend_from_slice(&hdr32);
+                write_ivf_frame_header(&mut fhdr, nk2 as u32, 0);
+                ivf_k.extend_from_slice(&fhdr);
+                ivf_k.extend_from_slice(&ok2[..nk2]);
+                let pk = std::env::temp_dir().join("gcl_av1_128_kf.ivf");
+                std::fs::write(&pk, &ivf_k).unwrap();
+                let stk = std::process::Command::new(ffmpeg_path)
+                    .args(["-v", "error", "-i"]).arg(&pk).args(["-f", "null", "-"])
+                    .output().unwrap();
+                let _ = std::fs::remove_file(&pk);
+                assert!(stk.status.success() && stk.stderr.is_empty(), "128x128 1-tile KF(q=40) failed: {}", std::string::String::from_utf8_lossy(&stk.stderr));
+
+                // KF + Inter
+                let mut ivf_p = std::vec::Vec::new();
+                write_ivf_header(&mut hdr32, w2 as u16, h2 as u16, 24, 1, 2);
+                ivf_p.extend_from_slice(&hdr32);
+                write_ivf_frame_header(&mut fhdr, nk2 as u32, 0);
+                ivf_p.extend_from_slice(&fhdr);
+                ivf_p.extend_from_slice(&ok2[..nk2]);
+                write_ivf_frame_header(&mut fhdr, np2_128 as u32, 1);
+                ivf_p.extend_from_slice(&fhdr);
+                ivf_p.extend_from_slice(&op2[..np2_128]);
+                let pp = std::env::temp_dir().join("gcl_av1_128_p.ivf");
+                std::fs::write(&pp, &ivf_p).unwrap();
+                let stp = std::process::Command::new(ffmpeg_path)
+                    .args(["-v", "error", "-i"]).arg(&pp).args(["-f", "null", "-"])
+                    .output().unwrap();
+                let _ = std::fs::remove_file(&pp);
+                assert!(stp.status.success() && stp.stderr.is_empty(), "128x128 1-tile KF+Inter failed (np2={np2_128}): {}", std::string::String::from_utf8_lossy(&stp.stderr));
+            }
+        }
     }
 
     #[test]
@@ -3056,6 +3750,420 @@ mod tests {
             4,
         );
         assert!(total_p > hdr_len_p && total_p < total_k);
+
+        extern crate std;
+        let ffmpeg_path = std::path::Path::new(r"C:\Temp\cx49\ffmpeg-n8.1-latest-win64-lgpl-shared-8.1\bin\ffmpeg.exe");
+        if ffmpeg_path.exists() {
+            let mut ivf = std::vec::Vec::new();
+            let mut hdr32 = [0u8; 32];
+            write_ivf_header(&mut hdr32, w as u16, h as u16, 24, 1, 2);
+            ivf.extend_from_slice(&hdr32);
+            let mut fhdr = [0u8; 12];
+            write_ivf_frame_header(&mut fhdr, total_k as u32, 0);
+            ivf.extend_from_slice(&fhdr);
+            ivf.extend_from_slice(&out_k[..total_k]);
+            write_ivf_frame_header(&mut fhdr, total_p as u32, 1);
+            ivf.extend_from_slice(&fhdr);
+            ivf.extend_from_slice(&out_p[..total_p]);
+            let p = std::env::temp_dir().join("gcl_av1_256_4t_test.ivf");
+            std::fs::write(&p, &ivf).unwrap();
+            let st = std::process::Command::new(ffmpeg_path)
+                .args(["-v", "error", "-i"]).arg(&p).args(["-f", "null", "-"])
+                .output().unwrap();
+            let _ = std::fs::remove_file(&p);
+            assert!(st.status.success() && st.stderr.is_empty(), "256x256 4-tile decode failed: {}", std::string::String::from_utf8_lossy(&st.stderr));
+        }
+    }
+
+    #[test]
+    fn av1_rc_constqp_mode_exact() {
+        let mut rc = Av1RateControl::new(AV1_RC_CONSTQP, 4000, 6000, 3840, 2160, 24, 1, 72);
+        assert_eq!(rc.next_frame_q_idx(true), 72);
+        assert_eq!(rc.next_frame_q_idx(false), 72);
+        for _ in 0..30 {
+            assert_eq!(rc.update_frame(5_000_000, false), 72);
+            assert_eq!(rc.next_frame_q_idx(false), 72);
+            assert_eq!(rc.next_frame_q_idx(true), 72);
+        }
+    }
+
+    #[test]
+    fn av1_rc_initial_q_idx_4k_targets() {
+        let q_4m = av1_initial_q_idx(3840, 2160, 24, 1, 4000);
+        let q_6m = av1_initial_q_idx(3840, 2160, 24, 1, 6000);
+        let q_12m = av1_initial_q_idx(3840, 2160, 24, 1, 12000);
+        assert!(
+            (140..=170).contains(&q_4m),
+            "4K24@4M initial q_idx={q_4m} outside 140..=170"
+        );
+        assert!(
+            (125..=155).contains(&q_6m),
+            "4K24@6M initial q_idx={q_6m} outside 125..=155"
+        );
+        assert!(q_4m > q_6m && q_6m > q_12m, "monotonicity: {q_4m} > {q_6m} > {q_12m}");
+
+        // Keyframe gets a gentle boost relative to P-frame
+        let rc = Av1RateControl::new(AV1_RC_VBR, 4000, 6000, 3840, 2160, 24, 1, 80);
+        let q_kf = rc.next_frame_q_idx(true);
+        let q_p = rc.next_frame_q_idx(false);
+        assert!(q_kf < q_p && q_kf >= 24 && q_p <= 240);
+    }
+
+    #[test]
+    fn av1_rc_vbr_4m_vs_12m_bitrate_convergence() {
+        // Encode a 20-frame 512x288x24fps moving-gradient + moving-bar sequence at two distinct
+        // VBR targets (scaled to 512x288 so bpp matches 4K@4M vs 4K@12M, and also directly at 4M vs 12M
+        // using 1024x576x24fps).
+        extern crate std;
+        let w = 640u32;
+        let h = 384u32;
+        let fps = 24u32;
+        let n_frames = 24usize;
+
+        let run_vbr = |target_kbps: u32| -> (u32, u32, u32) {
+            let mut rc = Av1RateControl::new(AV1_RC_VBR, target_kbps, target_kbps * 3 / 2, w, h, fps, 1, 100);
+            let mut y = std::vec![0u8; (w * h) as usize];
+            let uv = std::vec![128u8; (w * h / 2) as usize];
+            let mut recon_y = [
+                std::vec![0u16; (w * h) as usize],
+                std::vec![0u16; (w * h) as usize],
+            ];
+            let mut recon_uv = [
+                std::vec![0u16; (w * h / 2) as usize],
+                std::vec![0u16; (w * h / 2) as usize],
+            ];
+            let mut out = std::vec![0u8; 512 * 1024];
+            let mut ref_idx = 0usize;
+            let mut last_q = 0u32;
+            let mut inter_bits = 0u64;
+            for f in 0..n_frames {
+                // Moving high-contrast pattern + static background (exercises both residuals and skip merge)
+                let shift = (f * 3) as u32;
+                for r in 0..h {
+                    let row_off = (r * w) as usize;
+                    for c in 0..w {
+                        let v = if r < h / 2 {
+                            // Dynamic moving texture in top half
+                            (((c.wrapping_add(shift) * 5) ^ (r.wrapping_add(shift) * 3)) & 0xFF) as u8
+                        } else {
+                            // Static gradient in bottom half
+                            ((c * 255 / w) as u8).saturating_add(((r & 15) * 4) as u8)
+                        };
+                        y[row_off + c as usize] = v;
+                    }
+                }
+                let is_kf = f == 0;
+                let q = rc.next_frame_q_idx(is_kf);
+                last_q = q;
+                let rec_idx = if is_kf { 0 } else { ref_idx ^ 1 };
+                let n = if is_kf {
+                    encode_av1_keyframe(
+                        &mut out,
+                        &y,
+                        &uv,
+                        w as usize,
+                        w as usize,
+                        Some(&mut recon_y[rec_idx]),
+                        Some(&mut recon_uv[rec_idx]),
+                        w,
+                        h,
+                        8,
+                        q,
+                    )
+                } else {
+                    let (src_ry, dst_ry) = if ref_idx == 0 {
+                        let (a, b) = recon_y.split_at_mut(1);
+                        (&a[0][..], &mut b[0][..])
+                    } else {
+                        let (a, b) = recon_y.split_at_mut(1);
+                        (&b[0][..], &mut a[0][..])
+                    };
+                    let (src_ruv, dst_ruv) = if ref_idx == 0 {
+                        let (a, b) = recon_uv.split_at_mut(1);
+                        (&a[0][..], &mut b[0][..])
+                    } else {
+                        let (a, b) = recon_uv.split_at_mut(1);
+                        (&b[0][..], &mut a[0][..])
+                    };
+                    encode_av1_inter_frame(
+                        &mut out,
+                        &y,
+                        &uv,
+                        w as usize,
+                        w as usize,
+                        src_ry,
+                        src_ruv,
+                        Some(dst_ry),
+                        Some(dst_ruv),
+                        w,
+                        h,
+                        8,
+                        q,
+                    )
+                };
+                assert!(n > 16);
+                let bits = (n as u64) * 8;
+                if !is_kf {
+                    inter_bits += bits;
+                }
+                rc.update_frame(bits, is_kf);
+                ref_idx = rec_idx;
+            }
+            let inter_kbps = ((inter_bits * fps as u64) / ((n_frames - 1) as u64 * 1000)) as u32;
+            (rc.avg_kbps(), inter_kbps, last_q)
+        };
+
+        let (avg_4m, inter_4m, q_4m) = run_vbr(4_000);
+        let (avg_12m, inter_12m, q_12m) = run_vbr(12_000);
+
+        assert!(
+            avg_12m > avg_4m && inter_12m > inter_4m,
+            "12M VBR ({avg_12m} kbps, inter {inter_12m}) must exceed 4M VBR ({avg_4m} kbps, inter {inter_4m})"
+        );
+        assert!(
+            q_4m > q_12m,
+            "4M VBR should converge to higher q_idx ({q_4m}) than 12M VBR ({q_12m})"
+        );
+        assert!(
+            avg_4m <= 6_500 && avg_4m >= 1_500,
+            "4M VBR avg bitrate {avg_4m} kbps should converge near 4000 kbps"
+        );
+        assert!(
+            avg_12m <= 16_000 && avg_12m >= 7_000,
+            "12M VBR avg bitrate {avg_12m} kbps should converge near 12000 kbps"
+        );
+    }
+
+    #[test]
+    fn av1_4k_8bit_and_10bit_multi_tile_roundtrip() {
+        extern crate std;
+        let w = 3840u32;
+        let h = 2160u32;
+        let mut tc_log2 = 0u32;
+        let mut tr_log2 = 0u32;
+        let num_tiles = gcl_av1_plan_tiles_rs(w, h, 16, &mut tc_log2, &mut tr_log2);
+        assert_eq!(num_tiles, 16);
+
+        let w_pad = (((w + 7) >> 3) * 8) as usize;
+        let h_pad = (((h + 7) >> 3) * 8) as usize;
+
+        for &bd in &[8u32, 10u32] {
+            let bpp_bytes = if bd == 10 { 2usize } else { 1usize };
+            let ys = (w as usize) * bpp_bytes;
+            let uvs = (w as usize) * bpp_bytes;
+            let mut y0 = std::vec![0u8; ys * (h as usize)];
+            let uv0 = if bd == 10 {
+                let mut v = std::vec![0u8; uvs * ((h / 2) as usize)];
+                for chunk in v.chunks_exact_mut(2) {
+                    let s = (512u16 << 6).to_le_bytes();
+                    chunk[0] = s[0];
+                    chunk[1] = s[1];
+                }
+                v
+            } else {
+                std::vec![128u8; uvs * ((h / 2) as usize)]
+            };
+
+            // Smooth triangle-wave gradient (no artificial 255->0 wrap cliff) + moving center patch
+            for r in 0..(h as usize) {
+                let row_off = r * ys;
+                for c in 0..(w as usize) {
+                    let phase = ((c >> 4) + (r >> 4)) & 511;
+                    let val8 = if phase < 256 { phase as u8 } else { (511 - phase) as u8 };
+                    if bd == 10 {
+                        let s = (((val8 as u16) << 2) << 6).to_le_bytes();
+                        y0[row_off + c * 2] = s[0];
+                        y0[row_off + c * 2 + 1] = s[1];
+                    } else {
+                        y0[row_off + c] = val8;
+                    }
+                }
+            }
+
+            let mut recon_y0 = std::vec![0u16; w_pad * h_pad];
+            let mut recon_uv0 = std::vec![0u16; w_pad * (h_pad >> 1)];
+            let mut recon_y1 = std::vec![0u16; w_pad * h_pad];
+            let mut recon_uv1 = std::vec![0u16; w_pad * (h_pad >> 1)];
+            let mut out_k = std::vec![0u8; 4 * 1024 * 1024];
+            let mut out_p = std::vec![0u8; 2 * 1024 * 1024];
+            let mut tile_bufs = std::vec![std::vec![0u8; 256 * 1024]; num_tiles as usize];
+            let mut tile_lens = std::vec![0usize; num_tiles as usize];
+
+            let q_idx = av1_initial_q_idx(w, h, 24, 1, if bd == 10 { 6000 } else { 4000 });
+            let mut obu_off = 0usize;
+            let hdr_k = gcl_av1_write_frame_hdr_rs(
+                out_k.as_mut_ptr(),
+                out_k.len(),
+                w,
+                h,
+                bd,
+                q_idx,
+                1,
+                tc_log2,
+                tr_log2,
+                &mut obu_off,
+            );
+            assert!(hdr_k > 20);
+            for t in 0..num_tiles {
+                tile_lens[t as usize] = gcl_av1_encode_tile_rs(
+                    tile_bufs[t as usize].as_mut_ptr(),
+                    tile_bufs[t as usize].len(),
+                    t,
+                    tc_log2,
+                    tr_log2,
+                    y0.as_ptr(),
+                    uv0.as_ptr(),
+                    ys as u32,
+                    uvs as u32,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    recon_y0.as_mut_ptr(),
+                    recon_uv0.as_mut_ptr(),
+                    w,
+                    h,
+                    bd,
+                    q_idx,
+                    1,
+                    256,
+                );
+                assert!(tile_lens[t as usize] > 4);
+            }
+            let ptrs: std::vec::Vec<*const u8> = tile_bufs.iter().map(|b| b.as_ptr()).collect();
+            let total_k = gcl_av1_assemble_frame_obu_rs(
+                out_k.as_mut_ptr(),
+                out_k.len(),
+                hdr_k,
+                obu_off,
+                ptrs.as_ptr(),
+                tile_lens.as_ptr(),
+                num_tiles,
+            );
+            assert!(total_k > hdr_k);
+
+            // Modify an unaligned 128x128 patch in the center to exercise mixed 64x64/32x32/16x16/8x8
+            // partition adjacencies across both 8-bit and 10-bit 4K multi-tile frames.
+            let mut y1 = y0.clone();
+            for r in 1032..1160usize {
+                let row_off = r * ys;
+                for c in 1864..1992usize {
+                    if bd == 10 {
+                        let s = (((200u16) << 2) << 6).to_le_bytes();
+                        y1[row_off + c * 2] = s[0];
+                        y1[row_off + c * 2 + 1] = s[1];
+                    } else {
+                        y1[row_off + c] = 200;
+                    }
+                }
+            }
+
+            let mut obu_off_p = 0usize;
+            let hdr_p = gcl_av1_write_frame_hdr_rs(
+                out_p.as_mut_ptr(),
+                out_p.len(),
+                w,
+                h,
+                bd,
+                q_idx,
+                0,
+                tc_log2,
+                tr_log2,
+                &mut obu_off_p,
+            );
+            assert!(hdr_p > 8);
+            for t in 0..num_tiles {
+                tile_lens[t as usize] = gcl_av1_encode_tile_rs(
+                    tile_bufs[t as usize].as_mut_ptr(),
+                    tile_bufs[t as usize].len(),
+                    t,
+                    tc_log2,
+                    tr_log2,
+                    y1.as_ptr(),
+                    uv0.as_ptr(),
+                    ys as u32,
+                    uvs as u32,
+                    recon_y0.as_ptr(),
+                    recon_uv0.as_ptr(),
+                    recon_y1.as_mut_ptr(),
+                    recon_uv1.as_mut_ptr(),
+                    w,
+                    h,
+                    bd,
+                    q_idx,
+                    0,
+                    256,
+                );
+                assert!(tile_lens[t as usize] > 0);
+            }
+            let total_p = gcl_av1_assemble_frame_obu_rs(
+                out_p.as_mut_ptr(),
+                out_p.len(),
+                hdr_p,
+                obu_off_p,
+                ptrs.as_ptr(),
+                tile_lens.as_ptr(),
+                num_tiles,
+            );
+            assert!(total_p > hdr_p);
+            // With hierarchical 64x64/32x32/16x16 inter skip, a mostly-static 4K inter frame must be
+            // well under 45 KB (instead of the old ~145 KB 8x8-split floor = 28 Mbps at 24 fps!)
+            assert!(
+                total_p < 45_000,
+                "4K {bd}-bit mostly-static inter frame too large: {total_p} bytes (expected < 45000)"
+            );
+
+            // If ffmpeg (with libdav1d) is present on the test machine, verify spec-exact decoding!
+            let ffmpeg_path = std::path::Path::new(r"C:\Temp\cx49\ffmpeg-n8.1-latest-win64-lgpl-shared-8.1\bin\ffmpeg.exe");
+            if ffmpeg_path.exists() {
+                let mut ivf = std::vec::Vec::with_capacity(32 + 24 + total_k + total_p);
+                let mut hdr32 = [0u8; 32];
+                write_ivf_header(&mut hdr32, w as u16, h as u16, 24, 1, 2);
+                ivf.extend_from_slice(&hdr32);
+                let mut fhdr = [0u8; 12];
+                write_ivf_frame_header(&mut fhdr, total_k as u32, 0);
+                ivf.extend_from_slice(&fhdr);
+                ivf.extend_from_slice(&out_k[..total_k]);
+                write_ivf_frame_header(&mut fhdr, total_p as u32, 1);
+                ivf.extend_from_slice(&fhdr);
+                ivf.extend_from_slice(&out_p[..total_p]);
+
+                let ivf_path = std::env::temp_dir().join(std::format!("gcl_av1_4k_{bd}b_test.ivf"));
+                std::fs::write(&ivf_path, &ivf).expect("write temp ivf");
+                // Also test KF alone to isolate KF vs Inter!
+                let mut ivf_k = std::vec::Vec::with_capacity(32 + 12 + total_k);
+                write_ivf_header(&mut hdr32, w as u16, h as u16, 24, 1, 1);
+                ivf_k.extend_from_slice(&hdr32);
+                write_ivf_frame_header(&mut fhdr, total_k as u32, 0);
+                ivf_k.extend_from_slice(&fhdr);
+                ivf_k.extend_from_slice(&out_k[..total_k]);
+                let ivf_k_path = std::env::temp_dir().join(std::format!("gcl_av1_4k_{bd}b_kf_test.ivf"));
+                std::fs::write(&ivf_k_path, &ivf_k).expect("write temp kf ivf");
+                let st_k = std::process::Command::new(ffmpeg_path)
+                    .args(["-v", "error", "-i"])
+                    .arg(&ivf_k_path)
+                    .args(["-f", "null", "-"])
+                    .output()
+                    .expect("run ffmpeg kf decode");
+                let _ = std::fs::remove_file(&ivf_k_path);
+                assert!(
+                    st_k.status.success() && st_k.stderr.is_empty(),
+                    "KF-only decode failed for 4K {bd}-bit (total_k={total_k}): {}",
+                    std::string::String::from_utf8_lossy(&st_k.stderr)
+                );
+                let status = std::process::Command::new(ffmpeg_path)
+                    .args(["-v", "error", "-i"])
+                    .arg(&ivf_path)
+                    .args(["-f", "null", "-"])
+                    .output()
+                    .expect("run ffmpeg av1 decode");
+                let _ = std::fs::remove_file(&ivf_path);
+                assert!(
+                    status.status.success() && status.stderr.is_empty(),
+                    "KF+Inter decode failed for 4K {bd}-bit (total_k={total_k}, total_p={total_p}): status={:?}, stderr={}",
+                    status.status,
+                    std::string::String::from_utf8_lossy(&status.stderr)
+                );
+            }
+        }
     }
 }
 

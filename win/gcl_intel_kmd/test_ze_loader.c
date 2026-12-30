@@ -442,8 +442,8 @@ int main(int argc, char **argv)
     CHECK_ZE(zeDriverGet(&drvCount, &drv));
 
     CHECK_ZE(zeDeviceGet(drv, &devCount, NULL));
-    if (devCount != 16) {
-        fprintf(stderr, "FAIL: expected 16 virtual Intel GPUs, got %u\n", devCount);
+    if (devCount != 19) {
+        fprintf(stderr, "FAIL: expected 19 virtual Intel GPUs, got %u\n", devCount);
         return 1;
     }
     memset(devs, 0, sizeof(devs));
@@ -676,7 +676,7 @@ int main(int argc, char **argv)
     CHECK_ZE(zeContextDestroy(ctx));
     GCL_LIB_CLOSE(dll);
 
-    printf("PASS test_ze_loader (16 GPUs, D270 480GiB, B580, host bridge H2D/D2H, fill, P2P)\n");
+    printf("PASS test_ze_loader (19 GPUs, D270 480GiB, B580, host bridge H2D/D2H, fill, P2P)\n");
     printf("TEST_ZE_LOADER_PASS\n");
     return 0;
 }

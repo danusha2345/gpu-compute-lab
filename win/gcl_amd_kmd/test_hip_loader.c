@@ -255,8 +255,8 @@ int main(int argc, char **argv) {
     int32_t devCount = 0;
     CHECK_HIP(hipGetDeviceCount(&devCount));
     printf("HIP device count: %d\n", devCount);
-    if (devCount != 8) {
-        fprintf(stderr, "FAIL: expected 8 virtual AMD GPUs, got %d\n", devCount);
+    if (devCount != 16) {
+        fprintf(stderr, "FAIL: expected 16 virtual AMD GPUs, got %d\n", devCount);
         return 1;
     }
 

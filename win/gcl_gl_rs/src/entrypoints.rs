@@ -59,6 +59,14 @@ const TLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
 
 static TLS_DHGLRC_SLOT: AtomicU32 = AtomicU32::new(TLS_OUT_OF_INDEXES);
 
+#[cfg(all(not(windows), test))]
+std::thread_local! {
+    static NONWIN_TLS_DHGLRC: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(all(not(windows), not(test)))]
+static NONWIN_TLS_DHGLRC: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 #[cfg(windows)]
 fn ensure_tls_slot() -> u32 {
     let slot = TLS_DHGLRC_SLOT.load(Ordering::Acquire);
@@ -95,9 +103,13 @@ pub extern "C" fn gcl_gl_get_tls_dhglrc() -> u64 {
         }
         unsafe { TlsGetValue(slot) as usize as u64 }
     }
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), test))]
     {
-        0
+        NONWIN_TLS_DHGLRC.with(|c| c.get())
+    }
+    #[cfg(all(not(windows), not(test)))]
+    {
+        NONWIN_TLS_DHGLRC.load(core::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -112,9 +124,13 @@ pub extern "C" fn gcl_gl_set_tls_dhglrc(dhglrc: u64) {
             }
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), test))]
     {
-        let _ = dhglrc;
+        NONWIN_TLS_DHGLRC.with(|c| c.set(dhglrc));
+    }
+    #[cfg(all(not(windows), not(test)))]
+    {
+        NONWIN_TLS_DHGLRC.store(dhglrc, core::sync::atomic::Ordering::Release);
     }
 }
 

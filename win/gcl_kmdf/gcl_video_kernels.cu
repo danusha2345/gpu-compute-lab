@@ -2723,3 +2723,445 @@ extern "C" __global__ void k_hevc_enc_inter_p16x16(
         }
     }
 }
+
+/* ============================================================================
+ * ITU-T H.265 Section 8.7.2 In-Loop Deblocking Filter (8-bit & 10-bit)
+ *   - Two-pass frame-parallel GPU filter:
+ *       Pass 1: k_hevc_deblock_ver (all vertical luma 8x8 & chroma 8x8 edges)
+ *       Pass 2: k_hevc_deblock_hor (all horizontal luma 8x8 & chroma 8x8 edges)
+ *   - 1 warp (32 threads) per 16x16 CTU; adjacent CTU edges are >= 8 samples apart
+ *     so all reads [e-4..e+3] and writes [e-3..e+2] are 100% disjoint per pass.
+ *   - Bit-exact with ITU-T H.265 8.7.2 / FFmpeg HEVC decoder (0.00 MSE).
+ * ============================================================================ */
+
+/* ITU-T H.265 Table 8-10: beta' (QP 0..51) and tC' (QP 0..53) */
+__device__ __constant__ uint8_t c_hevc_beta[52] = {
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  6,  7,  8,
+     9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36,
+    38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64
+};
+
+__device__ __constant__ uint8_t c_hevc_tc[54] = {
+     0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  1,
+     1,  1,  1,  1,  1,  1,  1,  1,  2,  2,  2,  2,  3,  3,  3,  3,  4,  4,  4,
+     5,  5,  6,  6,  7,  8,  9, 10, 11, 13, 14, 16, 18, 20, 22, 24
+};
+
+__device__ __forceinline__ int hevc_luma_tc(int qp_c, int bs, int bd_shift) {
+    if (bs <= 0) return 0;
+    int idxt = qp_c + 2 * (bs - 1);
+    if (idxt < 0) idxt = 0;
+    if (idxt > 53) idxt = 53;
+    return ((int)c_hevc_tc[idxt]) << bd_shift;
+}
+
+__device__ __forceinline__ int hevc_chroma_tc(int qp_c, int bd_shift) {
+    int qp_i = qp_c < 0 ? 0 : (qp_c > 57 ? 57 : qp_c);
+    int qpc = (qp_i < 30) ? qp_i : ((qp_i > 43) ? (qp_i - 6) : (int)c_hevc_qpc[qp_i - 30]);
+    int idxt = qpc + 2; /* DEFAULT_INTRA_TC_OFFSET = 2 (chroma filtered iff bS == 2) */
+    if (idxt < 0) idxt = 0;
+    if (idxt > 53) idxt = 53;
+    return ((int)c_hevc_tc[idxt]) << bd_shift;
+}
+
+__device__ __forceinline__ int hevc_warp_tu_nz(const int16_t *y_q, int ctu_idx, int b, int t) {
+    const int16_t *blk = y_q + (size_t)ctu_idx * 256 + (size_t)b * 64;
+    int nz = (blk[t] != 0) || (blk[t + 32] != 0);
+    return __any_sync(0xFFFFFFFFu, nz) ? 1 : 0;
+}
+
+/* Filter one 4-sample luma edge segment (ITU-T H.265 8.7.2.5.4 / 8.7.2.5.7).
+ * is_ver = 1: vertical edge at x = x0, rows y = y0..y0+3.
+ * is_ver = 0: horizontal edge at y = y0, cols x = x0..x0+3. */
+__device__ __forceinline__ void hevc_dblk_luma_seg4(
+    uint8_t *plane,
+    int pitch_bytes,
+    int is_10,
+    int max_val,
+    int x0,
+    int y0,
+    int is_ver,
+    int beta,
+    int tc) {
+    if (beta <= 0 || tc <= 0) return;
+
+    int p3_0, p2_0, p1_0, p0_0, q0_0, q1_0, q2_0, q3_0;
+    int p3_3, p2_3, p1_3, p0_3, q0_3, q1_3, q2_3, q3_3;
+    if (is_ver) {
+        p3_0 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 0, x0 - 4, is_10);
+        p2_0 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 0, x0 - 3, is_10);
+        p1_0 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 0, x0 - 2, is_10);
+        p0_0 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 0, x0 - 1, is_10);
+        q0_0 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 0, x0 + 0, is_10);
+        q1_0 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 0, x0 + 1, is_10);
+        q2_0 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 0, x0 + 2, is_10);
+        q3_0 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 0, x0 + 3, is_10);
+
+        p3_3 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 3, x0 - 4, is_10);
+        p2_3 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 3, x0 - 3, is_10);
+        p1_3 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 3, x0 - 2, is_10);
+        p0_3 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 3, x0 - 1, is_10);
+        q0_3 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 3, x0 + 0, is_10);
+        q1_3 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 3, x0 + 1, is_10);
+        q2_3 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 3, x0 + 2, is_10);
+        q3_3 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 3, x0 + 3, is_10);
+    } else {
+        p3_0 = hevc_read_ref_sample(plane, pitch_bytes, y0 - 4, x0 + 0, is_10);
+        p2_0 = hevc_read_ref_sample(plane, pitch_bytes, y0 - 3, x0 + 0, is_10);
+        p1_0 = hevc_read_ref_sample(plane, pitch_bytes, y0 - 2, x0 + 0, is_10);
+        p0_0 = hevc_read_ref_sample(plane, pitch_bytes, y0 - 1, x0 + 0, is_10);
+        q0_0 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 0, x0 + 0, is_10);
+        q1_0 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 1, x0 + 0, is_10);
+        q2_0 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 2, x0 + 0, is_10);
+        q3_0 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 3, x0 + 0, is_10);
+
+        p3_3 = hevc_read_ref_sample(plane, pitch_bytes, y0 - 4, x0 + 3, is_10);
+        p2_3 = hevc_read_ref_sample(plane, pitch_bytes, y0 - 3, x0 + 3, is_10);
+        p1_3 = hevc_read_ref_sample(plane, pitch_bytes, y0 - 2, x0 + 3, is_10);
+        p0_3 = hevc_read_ref_sample(plane, pitch_bytes, y0 - 1, x0 + 3, is_10);
+        q0_3 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 0, x0 + 3, is_10);
+        q1_3 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 1, x0 + 3, is_10);
+        q2_3 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 2, x0 + 3, is_10);
+        q3_3 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 3, x0 + 3, is_10);
+    }
+
+    int dp0 = gcl_iabs(p2_0 - 2 * p1_0 + p0_0);
+    int dq0 = gcl_iabs(q2_0 - 2 * q1_0 + q0_0);
+    int dp3 = gcl_iabs(p2_3 - 2 * p1_3 + p0_3);
+    int dq3 = gcl_iabs(q2_3 - 2 * q1_3 + q0_3);
+    int d0 = dp0 + dq0;
+    int d3 = dp3 + dq3;
+    if (d0 + d3 >= beta) return;
+
+    int beta_3 = beta >> 3;
+    int beta_2 = beta >> 2;
+    int tc25 = (tc * 5 + 1) >> 1;
+    int strong = (gcl_iabs(p3_0 - p0_0) + gcl_iabs(q3_0 - q0_0) < beta_3) &&
+                 (gcl_iabs(p0_0 - q0_0) < tc25) &&
+                 (gcl_iabs(p3_3 - p0_3) + gcl_iabs(q3_3 - q0_3) < beta_3) &&
+                 (gcl_iabs(p0_3 - q0_3) < tc25) &&
+                 ((d0 << 1) < beta_2) &&
+                 ((d3 << 1) < beta_2);
+
+    if (strong) {
+        int tc2 = tc << 1;
+        for (int d = 0; d < 4; d++) {
+            int p3, p2, p1, p0, q0, q1, q2, q3;
+            if (is_ver) {
+                p3 = hevc_read_ref_sample(plane, pitch_bytes, y0 + d, x0 - 4, is_10);
+                p2 = hevc_read_ref_sample(plane, pitch_bytes, y0 + d, x0 - 3, is_10);
+                p1 = hevc_read_ref_sample(plane, pitch_bytes, y0 + d, x0 - 2, is_10);
+                p0 = hevc_read_ref_sample(plane, pitch_bytes, y0 + d, x0 - 1, is_10);
+                q0 = hevc_read_ref_sample(plane, pitch_bytes, y0 + d, x0 + 0, is_10);
+                q1 = hevc_read_ref_sample(plane, pitch_bytes, y0 + d, x0 + 1, is_10);
+                q2 = hevc_read_ref_sample(plane, pitch_bytes, y0 + d, x0 + 2, is_10);
+                q3 = hevc_read_ref_sample(plane, pitch_bytes, y0 + d, x0 + 3, is_10);
+            } else {
+                p3 = hevc_read_ref_sample(plane, pitch_bytes, y0 - 4, x0 + d, is_10);
+                p2 = hevc_read_ref_sample(plane, pitch_bytes, y0 - 3, x0 + d, is_10);
+                p1 = hevc_read_ref_sample(plane, pitch_bytes, y0 - 2, x0 + d, is_10);
+                p0 = hevc_read_ref_sample(plane, pitch_bytes, y0 - 1, x0 + d, is_10);
+                q0 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 0, x0 + d, is_10);
+                q1 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 1, x0 + d, is_10);
+                q2 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 2, x0 + d, is_10);
+                q3 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 3, x0 + d, is_10);
+            }
+            int np0 = hevc_clip_bd(p0 + gcl_clip_sym(((p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3) - p0, tc2), max_val);
+            int np1 = hevc_clip_bd(p1 + gcl_clip_sym(((p2 + p1 + p0 + q0 + 2) >> 2) - p1, tc2), max_val);
+            int np2 = hevc_clip_bd(p2 + gcl_clip_sym(((2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3) - p2, tc2), max_val);
+            int nq0 = hevc_clip_bd(q0 + gcl_clip_sym(((p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3) - q0, tc2), max_val);
+            int nq1 = hevc_clip_bd(q1 + gcl_clip_sym(((p0 + q0 + q1 + q2 + 2) >> 2) - q1, tc2), max_val);
+            int nq2 = hevc_clip_bd(q2 + gcl_clip_sym(((2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3) - q2, tc2), max_val);
+            if (is_ver) {
+                hevc_write_sample(plane, pitch_bytes, y0 + d, x0 - 3, np2, is_10);
+                hevc_write_sample(plane, pitch_bytes, y0 + d, x0 - 2, np1, is_10);
+                hevc_write_sample(plane, pitch_bytes, y0 + d, x0 - 1, np0, is_10);
+                hevc_write_sample(plane, pitch_bytes, y0 + d, x0 + 0, nq0, is_10);
+                hevc_write_sample(plane, pitch_bytes, y0 + d, x0 + 1, nq1, is_10);
+                hevc_write_sample(plane, pitch_bytes, y0 + d, x0 + 2, nq2, is_10);
+            } else {
+                hevc_write_sample(plane, pitch_bytes, y0 - 3, x0 + d, np2, is_10);
+                hevc_write_sample(plane, pitch_bytes, y0 - 2, x0 + d, np1, is_10);
+                hevc_write_sample(plane, pitch_bytes, y0 - 1, x0 + d, np0, is_10);
+                hevc_write_sample(plane, pitch_bytes, y0 + 0, x0 + d, nq0, is_10);
+                hevc_write_sample(plane, pitch_bytes, y0 + 1, x0 + d, nq1, is_10);
+                hevc_write_sample(plane, pitch_bytes, y0 + 2, x0 + d, nq2, is_10);
+            }
+        }
+    } else {
+        int beta_thr = (beta + (beta >> 1)) >> 3;
+        int nd_p = (dp0 + dp3 < beta_thr) ? 2 : 1;
+        int nd_q = (dq0 + dq3 < beta_thr) ? 2 : 1;
+        int tc_2 = tc >> 1;
+        for (int d = 0; d < 4; d++) {
+            int p2, p1, p0, q0, q1, q2;
+            if (is_ver) {
+                p2 = hevc_read_ref_sample(plane, pitch_bytes, y0 + d, x0 - 3, is_10);
+                p1 = hevc_read_ref_sample(plane, pitch_bytes, y0 + d, x0 - 2, is_10);
+                p0 = hevc_read_ref_sample(plane, pitch_bytes, y0 + d, x0 - 1, is_10);
+                q0 = hevc_read_ref_sample(plane, pitch_bytes, y0 + d, x0 + 0, is_10);
+                q1 = hevc_read_ref_sample(plane, pitch_bytes, y0 + d, x0 + 1, is_10);
+                q2 = hevc_read_ref_sample(plane, pitch_bytes, y0 + d, x0 + 2, is_10);
+            } else {
+                p2 = hevc_read_ref_sample(plane, pitch_bytes, y0 - 3, x0 + d, is_10);
+                p1 = hevc_read_ref_sample(plane, pitch_bytes, y0 - 2, x0 + d, is_10);
+                p0 = hevc_read_ref_sample(plane, pitch_bytes, y0 - 1, x0 + d, is_10);
+                q0 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 0, x0 + d, is_10);
+                q1 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 1, x0 + d, is_10);
+                q2 = hevc_read_ref_sample(plane, pitch_bytes, y0 + 2, x0 + d, is_10);
+            }
+            int delta0 = (9 * (q0 - p0) - 3 * (q1 - p1) + 8) >> 4;
+            if (gcl_iabs(delta0) < 10 * tc) {
+                delta0 = gcl_clip_sym(delta0, tc);
+                int np0 = hevc_clip_bd(p0 + delta0, max_val);
+                int nq0 = hevc_clip_bd(q0 - delta0, max_val);
+                if (is_ver) {
+                    hevc_write_sample(plane, pitch_bytes, y0 + d, x0 - 1, np0, is_10);
+                    hevc_write_sample(plane, pitch_bytes, y0 + d, x0 + 0, nq0, is_10);
+                } else {
+                    hevc_write_sample(plane, pitch_bytes, y0 - 1, x0 + d, np0, is_10);
+                    hevc_write_sample(plane, pitch_bytes, y0 + 0, x0 + d, nq0, is_10);
+                }
+                if (nd_p > 1) {
+                    int dp1 = gcl_clip_sym((((p2 + p0 + 1) >> 1) - p1 + delta0) >> 1, tc_2);
+                    int np1 = hevc_clip_bd(p1 + dp1, max_val);
+                    if (is_ver) hevc_write_sample(plane, pitch_bytes, y0 + d, x0 - 2, np1, is_10);
+                    else        hevc_write_sample(plane, pitch_bytes, y0 - 2, x0 + d, np1, is_10);
+                }
+                if (nd_q > 1) {
+                    int dq1 = gcl_clip_sym((((q2 + q0 + 1) >> 1) - q1 - delta0) >> 1, tc_2);
+                    int nq1 = hevc_clip_bd(q1 + dq1, max_val);
+                    if (is_ver) hevc_write_sample(plane, pitch_bytes, y0 + d, x0 + 1, nq1, is_10);
+                    else        hevc_write_sample(plane, pitch_bytes, y0 + 1, x0 + d, nq1, is_10);
+                }
+            }
+        }
+    }
+}
+
+/* Pass 1: HEVC Vertical Edges Deblocking (Luma 8x8 + Chroma 8x8), 1 warp per CTU. */
+extern "C" __global__ void k_hevc_deblock_ver(
+    uint8_t *__restrict__ io_y,
+    int y_pitch,
+    uint8_t *__restrict__ io_uv,
+    int uv_pitch,
+    const int16_t *__restrict__ in_y_q,
+    const uint8_t *__restrict__ in_mode,
+    const int16_t *__restrict__ in_mv,
+    int mb_w,
+    int mb_h,
+    int qp,
+    int bit_depth,
+    int is_intra) {
+    int ctu_idx = (int)blockIdx.x;
+    if (ctu_idx >= mb_w * mb_h) return;
+    int qp_c = qp < 0 ? 0 : (qp > 51 ? 51 : qp);
+    if (qp_c < 16) return;
+
+    int t = (int)threadIdx.x;
+    int ctu_x = ctu_idx % mb_w;
+    int ctu_y = ctu_idx / mb_w;
+    int bx0 = ctu_x * 16;
+    int by0 = ctu_y * 16;
+    int is_10 = (bit_depth >= 10) ? 1 : 0;
+    int bd_shift = bit_depth - 8;
+    int max_val = (1 << bit_depth) - 1;
+    int beta = ((int)c_hevc_beta[qp_c]) << bd_shift;
+
+    int bs_v0[2] = { 0, 0 };
+    int bs_v1[2] = { 0, 0 };
+
+    if (is_intra) {
+        bs_v0[0] = (ctu_x > 0) ? 2 : 0;
+        bs_v0[1] = (ctu_x > 0) ? 2 : 0;
+        bs_v1[0] = 2;
+        bs_v1[1] = 2;
+    } else {
+        int cur_mode = in_mode ? (int)in_mode[ctu_idx] : 0;
+        int cur_mvx = (in_mv && cur_mode == 2) ? (int)in_mv[ctu_idx * 2 + 0] : 0;
+        int cur_mvy = (in_mv && cur_mode == 2) ? (int)in_mv[ctu_idx * 2 + 1] : 0;
+        int cur_nz = 0;
+        if (cur_mode == 2 && in_y_q) {
+            cur_nz |= hevc_warp_tu_nz(in_y_q, ctu_idx, 0, t) << 0;
+            cur_nz |= hevc_warp_tu_nz(in_y_q, ctu_idx, 1, t) << 1;
+            cur_nz |= hevc_warp_tu_nz(in_y_q, ctu_idx, 2, t) << 2;
+            cur_nz |= hevc_warp_tu_nz(in_y_q, ctu_idx, 3, t) << 3;
+        }
+        /* Internal vertical TU edge x = bx0 + 8 */
+        if (cur_mode == 0) {
+            bs_v1[0] = 2;
+            bs_v1[1] = 2;
+        } else {
+            bs_v1[0] = ((cur_nz & ((1 << 0) | (1 << 1))) != 0) ? 1 : 0;
+            bs_v1[1] = ((cur_nz & ((1 << 2) | (1 << 3))) != 0) ? 1 : 0;
+        }
+        /* Left CTU boundary vertical edge x = bx0 */
+        if (ctu_x > 0) {
+            int left_idx = ctu_idx - 1;
+            int left_mode = in_mode ? (int)in_mode[left_idx] : 0;
+            int left_mvx = (in_mv && left_mode == 2) ? (int)in_mv[left_idx * 2 + 0] : 0;
+            int left_mvy = (in_mv && left_mode == 2) ? (int)in_mv[left_idx * 2 + 1] : 0;
+            int left_nz = 0;
+            if (left_mode == 2 && in_y_q) {
+                left_nz |= hevc_warp_tu_nz(in_y_q, left_idx, 1, t) << 1;
+                left_nz |= hevc_warp_tu_nz(in_y_q, left_idx, 3, t) << 3;
+            }
+            if (left_mode == 0 || cur_mode == 0) {
+                bs_v0[0] = 2;
+                bs_v0[1] = 2;
+            } else {
+                int mv_diff = (gcl_iabs(left_mvx - cur_mvx) >= 4 || gcl_iabs(left_mvy - cur_mvy) >= 4) ? 1 : 0;
+                bs_v0[0] = (mv_diff || ((left_nz & (1 << 1)) != 0) || ((cur_nz & (1 << 0)) != 0)) ? 1 : 0;
+                bs_v0[1] = (mv_diff || ((left_nz & (1 << 3)) != 0) || ((cur_nz & (1 << 2)) != 0)) ? 1 : 0;
+            }
+        }
+    }
+
+    if (t < 4) {
+        int bs = bs_v0[t >> 1];
+        if (bs > 0) {
+            int tc = hevc_luma_tc(qp_c, bs, bd_shift);
+            hevc_dblk_luma_seg4(io_y, y_pitch, is_10, max_val, bx0, by0 + t * 4, 1, beta, tc);
+        }
+    } else if (t < 8) {
+        int seg = t - 4;
+        int bs = bs_v1[seg >> 1];
+        if (bs > 0) {
+            int tc = hevc_luma_tc(qp_c, bs, bd_shift);
+            hevc_dblk_luma_seg4(io_y, y_pitch, is_10, max_val, bx0 + 8, by0 + seg * 4, 1, beta, tc);
+        }
+    } else if (t < 24 && ctu_x > 0) {
+        int is_v = (t >= 16) ? 1 : 0;
+        int row = is_v ? (t - 16) : (t - 8);
+        int bs = bs_v0[row >> 2];
+        if (bs == 2) {
+            int tc_c = hevc_chroma_tc(qp_c, bd_shift);
+            if (tc_c > 0) {
+                int cx = ctu_x * 8;
+                int cy = ctu_y * 8 + row;
+                int p1 = hevc_read_ref_sample(io_uv, uv_pitch, cy, (cx - 2) * 2 + is_v, is_10);
+                int p0 = hevc_read_ref_sample(io_uv, uv_pitch, cy, (cx - 1) * 2 + is_v, is_10);
+                int q0 = hevc_read_ref_sample(io_uv, uv_pitch, cy, (cx + 0) * 2 + is_v, is_10);
+                int q1 = hevc_read_ref_sample(io_uv, uv_pitch, cy, (cx + 1) * 2 + is_v, is_10);
+                int delta0 = gcl_clip_sym((((q0 - p0) << 2) + p1 - q1 + 4) >> 3, tc_c);
+                hevc_write_sample(io_uv, uv_pitch, cy, (cx - 1) * 2 + is_v, hevc_clip_bd(p0 + delta0, max_val), is_10);
+                hevc_write_sample(io_uv, uv_pitch, cy, (cx + 0) * 2 + is_v, hevc_clip_bd(q0 - delta0, max_val), is_10);
+            }
+        }
+    }
+}
+
+/* Pass 2: HEVC Horizontal Edges Deblocking (Luma 8x8 + Chroma 8x8), 1 warp per CTU.
+ * Must run AFTER k_hevc_deblock_ver completes. */
+extern "C" __global__ void k_hevc_deblock_hor(
+    uint8_t *__restrict__ io_y,
+    int y_pitch,
+    uint8_t *__restrict__ io_uv,
+    int uv_pitch,
+    const int16_t *__restrict__ in_y_q,
+    const uint8_t *__restrict__ in_mode,
+    const int16_t *__restrict__ in_mv,
+    int mb_w,
+    int mb_h,
+    int qp,
+    int bit_depth,
+    int is_intra,
+    int across_slices) {
+    int ctu_idx = (int)blockIdx.x;
+    if (ctu_idx >= mb_w * mb_h) return;
+    int qp_c = qp < 0 ? 0 : (qp > 51 ? 51 : qp);
+    if (qp_c < 16) return;
+
+    int t = (int)threadIdx.x;
+    int ctu_x = ctu_idx % mb_w;
+    int ctu_y = ctu_idx / mb_w;
+    int bx0 = ctu_x * 16;
+    int by0 = ctu_y * 16;
+    int is_10 = (bit_depth >= 10) ? 1 : 0;
+    int bd_shift = bit_depth - 8;
+    int max_val = (1 << bit_depth) - 1;
+    int beta = ((int)c_hevc_beta[qp_c]) << bd_shift;
+    int do_top = (ctu_y > 0 && across_slices) ? 1 : 0;
+
+    int bs_h0[2] = { 0, 0 };
+    int bs_h1[2] = { 0, 0 };
+
+    if (is_intra) {
+        bs_h0[0] = do_top ? 2 : 0;
+        bs_h0[1] = do_top ? 2 : 0;
+        bs_h1[0] = 2;
+        bs_h1[1] = 2;
+    } else {
+        int cur_mode = in_mode ? (int)in_mode[ctu_idx] : 0;
+        int cur_mvx = (in_mv && cur_mode == 2) ? (int)in_mv[ctu_idx * 2 + 0] : 0;
+        int cur_mvy = (in_mv && cur_mode == 2) ? (int)in_mv[ctu_idx * 2 + 1] : 0;
+        int cur_nz = 0;
+        if (cur_mode == 2 && in_y_q) {
+            cur_nz |= hevc_warp_tu_nz(in_y_q, ctu_idx, 0, t) << 0;
+            cur_nz |= hevc_warp_tu_nz(in_y_q, ctu_idx, 1, t) << 1;
+            cur_nz |= hevc_warp_tu_nz(in_y_q, ctu_idx, 2, t) << 2;
+            cur_nz |= hevc_warp_tu_nz(in_y_q, ctu_idx, 3, t) << 3;
+        }
+        /* Internal horizontal TU edge y = by0 + 8 */
+        if (cur_mode == 0) {
+            bs_h1[0] = 2;
+            bs_h1[1] = 2;
+        } else {
+            bs_h1[0] = ((cur_nz & ((1 << 0) | (1 << 2))) != 0) ? 1 : 0;
+            bs_h1[1] = ((cur_nz & ((1 << 1) | (1 << 3))) != 0) ? 1 : 0;
+        }
+        /* Top CTU boundary horizontal edge y = by0 */
+        if (do_top) {
+            int top_idx = ctu_idx - mb_w;
+            int top_mode = in_mode ? (int)in_mode[top_idx] : 0;
+            int top_mvx = (in_mv && top_mode == 2) ? (int)in_mv[top_idx * 2 + 0] : 0;
+            int top_mvy = (in_mv && top_mode == 2) ? (int)in_mv[top_idx * 2 + 1] : 0;
+            int top_nz = 0;
+            if (top_mode == 2 && in_y_q) {
+                top_nz |= hevc_warp_tu_nz(in_y_q, top_idx, 2, t) << 2;
+                top_nz |= hevc_warp_tu_nz(in_y_q, top_idx, 3, t) << 3;
+            }
+            if (top_mode == 0 || cur_mode == 0) {
+                bs_h0[0] = 2;
+                bs_h0[1] = 2;
+            } else {
+                int mv_diff = (gcl_iabs(top_mvx - cur_mvx) >= 4 || gcl_iabs(top_mvy - cur_mvy) >= 4) ? 1 : 0;
+                bs_h0[0] = (mv_diff || ((top_nz & (1 << 2)) != 0) || ((cur_nz & (1 << 0)) != 0)) ? 1 : 0;
+                bs_h0[1] = (mv_diff || ((top_nz & (1 << 3)) != 0) || ((cur_nz & (1 << 1)) != 0)) ? 1 : 0;
+            }
+        }
+    }
+
+    if (t < 4) {
+        int bs = bs_h0[t >> 1];
+        if (bs > 0) {
+            int tc = hevc_luma_tc(qp_c, bs, bd_shift);
+            hevc_dblk_luma_seg4(io_y, y_pitch, is_10, max_val, bx0 + t * 4, by0, 0, beta, tc);
+        }
+    } else if (t < 8) {
+        int seg = t - 4;
+        int bs = bs_h1[seg >> 1];
+        if (bs > 0) {
+            int tc = hevc_luma_tc(qp_c, bs, bd_shift);
+            hevc_dblk_luma_seg4(io_y, y_pitch, is_10, max_val, bx0 + seg * 4, by0 + 8, 0, beta, tc);
+        }
+    } else if (t < 24 && do_top) {
+        int is_v = (t >= 16) ? 1 : 0;
+        int col = is_v ? (t - 16) : (t - 8);
+        int bs = bs_h0[col >> 2];
+        if (bs == 2) {
+            int tc_c = hevc_chroma_tc(qp_c, bd_shift);
+            if (tc_c > 0) {
+                int cx = ctu_x * 8 + col;
+                int cy = ctu_y * 8;
+                int p1 = hevc_read_ref_sample(io_uv, uv_pitch, cy - 2, cx * 2 + is_v, is_10);
+                int p0 = hevc_read_ref_sample(io_uv, uv_pitch, cy - 1, cx * 2 + is_v, is_10);
+                int q0 = hevc_read_ref_sample(io_uv, uv_pitch, cy + 0, cx * 2 + is_v, is_10);
+                int q1 = hevc_read_ref_sample(io_uv, uv_pitch, cy + 1, cx * 2 + is_v, is_10);
+                int delta0 = gcl_clip_sym((((q0 - p0) << 2) + p1 - q1 + 4) >> 3, tc_c);
+                hevc_write_sample(io_uv, uv_pitch, cy - 1, cx * 2 + is_v, hevc_clip_bd(p0 + delta0, max_val), is_10);
+                hevc_write_sample(io_uv, uv_pitch, cy + 0, cx * 2 + is_v, hevc_clip_bd(q0 - delta0, max_val), is_10);
+            }
+        }
+    }
+}

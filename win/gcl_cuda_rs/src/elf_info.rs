@@ -130,16 +130,11 @@ pub fn parse_nv_info_fn(
     };
 
     let mut p: usize = 0;
-    while let Some(hdr_end) = p.checked_add(4) {
-        if hdr_end > nv_info_fn.len() {
-            break;
-        }
-        let fmt = nv_info_fn[p];
-        let attr = nv_info_fn[p + 1];
-        let Some(asz) = read_u16_le(nv_info_fn, p + 2) else {
-            break;
-        };
-        p = hdr_end;
+    while let Some(hdr) = p.checked_add(4).and_then(|end| nv_info_fn.get(p..end)) {
+        let fmt = hdr[0];
+        let attr = hdr[1];
+        let asz = u16::from_le_bytes([hdr[2], hdr[3]]);
+        p = p.saturating_add(4);
 
         if fmt == EIFMT_SVAL {
             let Some(val_end) = p.checked_add(asz as usize) else {
@@ -166,11 +161,13 @@ pub fn parse_nv_info_fn(
                 } else {
                     (flags_or_sz >> 18) as u16
                 };
-                out_params[n] = GclKernelParam { ord, off, sz: psz };
-                summary.nparams = summary.nparams.saturating_add(1);
-                let end_byte = (off as u32).saturating_add(psz as u32);
-                if end_byte > summary.param_bytes {
-                    summary.param_bytes = end_byte;
+                if let Some(slot) = out_params.get_mut(n) {
+                    *slot = GclKernelParam { ord, off, sz: psz };
+                    summary.nparams = summary.nparams.saturating_add(1);
+                    let end_byte = (off as u32).saturating_add(psz as u32);
+                    if end_byte > summary.param_bytes {
+                        summary.param_bytes = end_byte;
+                    }
                 }
             }
         } else if fmt == EIFMT_SVAL && attr == EIATTR_FRAME_SIZE && asz >= 8 {
@@ -248,16 +245,11 @@ pub fn apply_nv_info_mod(
     if sym_entsize >= ELF64_SYM_SIZE {
         let nsyms = symtab.len() / sym_entsize;
         let mut p: usize = 0;
-        while let Some(hdr_end) = p.checked_add(4) {
-            if hdr_end > nv_info_mod.len() {
-                break;
-            }
-            let fmt = nv_info_mod[p];
-            let attr = nv_info_mod[p + 1];
-            let Some(asz) = read_u16_le(nv_info_mod, p + 2) else {
-                break;
-            };
-            p = hdr_end;
+        while let Some(hdr) = p.checked_add(4).and_then(|end| nv_info_mod.get(p..end)) {
+            let fmt = hdr[0];
+            let attr = hdr[1];
+            let asz = u16::from_le_bytes([hdr[2], hdr[3]]);
+            p = p.saturating_add(4);
 
             if fmt == EIFMT_SVAL {
                 let Some(val_end) = p.checked_add(asz as usize) else {
@@ -316,16 +308,11 @@ pub fn apply_nv_info_mod(
 /// extended parameter space (>4096 B).
 pub fn parse_nv_info_param_cbank_off(nv_info_fn: &[u8]) -> u32 {
     let mut p: usize = 0;
-    while let Some(hdr_end) = p.checked_add(4) {
-        if hdr_end > nv_info_fn.len() {
-            break;
-        }
-        let fmt = nv_info_fn[p];
-        let attr = nv_info_fn[p + 1];
-        let Some(asz) = read_u16_le(nv_info_fn, p + 2) else {
-            break;
-        };
-        p = hdr_end;
+    while let Some(hdr) = p.checked_add(4).and_then(|end| nv_info_fn.get(p..end)) {
+        let fmt = hdr[0];
+        let attr = hdr[1];
+        let asz = u16::from_le_bytes([hdr[2], hdr[3]]);
+        p = p.saturating_add(4);
         if fmt == EIFMT_SVAL {
             let Some(val_end) = p.checked_add(asz as usize) else {
                 break;

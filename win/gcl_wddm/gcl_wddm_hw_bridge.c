@@ -1123,6 +1123,13 @@ GclWddmHwHandleReq(
         slot = gcl_rs_buf_find_slot_by_handle(State->Bufs, GCL_WDDM_MAX_BUFS, hdr[2]);
         if (slot < GCL_WDDM_MAX_BUFS && !State->Bufs[slot].IsVmm) {
             GCL_WDDM_BUF *b = &State->Bufs[slot];
+            if (b->IsPeerBar1) {
+                if (b->MappedInGpu && b->Va && b->VramPages) {
+                    GclHwUnmapPeerBar1(&State->Hw, b->Va, b->VramPages);
+                }
+                RtlZeroMemory(b, sizeof(*b));
+                break;
+            }
             if (b->MappedInGpu && b->IsGpuVram && b->Va && b->VramPages) {
                 GclHwFreeVram(&State->Hw, b->Va, b->VramPa, b->VramPages);
             } else if (b->MappedInGpu && b->Va && b->Len) {
@@ -1626,6 +1633,73 @@ GclWddmHwHandleReq(
             State->GraphOwners[gSlot] = NULL;
             InterlockedDecrement(&State->ActiveGraphCount);
             rep[2] = 1ULL;
+        }
+        break;
+    }
+
+    case GCL6_OP_MAP_PEER_BAR1: {
+        ULONGLONG peerPa = hdr[2];
+        ULONGLONG sizeBytes = hdr[3];
+        ULONGLONG targetVa = hdr[4];
+        ULONGLONG gpuVa = 0ULL;
+        ULONG pages = 0u, slot = GCL_RS_BUF_NOT_FOUND;
+        GclWddmHwEnsureBootedIfNeeded(State);
+        if (targetVa != 0ULL) {
+            BOOLEAN deferTlb = (hdr[5] & 1ULL) != 0ULL;
+            if (peerPa != 0ULL) {
+                status = GclHwMapPeerAtVaEx(&State->Hw, targetVa, peerPa, sizeBytes, deferTlb);
+                rep[2] = NT_SUCCESS(status) ? targetVa : 0ULL;
+                rep[3] = 0ULL;
+            } else {
+                GclHwUnmapPeerAtVaEx(&State->Hw, targetVa, sizeBytes, deferTlb);
+                status = STATUS_SUCCESS;
+                rep[2] = 0ULL;
+                rep[3] = 0ULL;
+            }
+        } else if (peerPa == 0ULL && hdr[5] == 2ULL) {
+            GclHwFlushTlb(&State->Hw);
+            status = STATUS_SUCCESS;
+            rep[2] = 1ULL;
+            rep[3] = 0ULL;
+        } else {
+            status = GclHwMapPeerBar1(&State->Hw, peerPa, sizeBytes, &gpuVa, &pages);
+            if (NT_SUCCESS(status)) {
+                slot = gcl_rs_buf_find_free_slot(State->Bufs, GCL_WDDM_MAX_BUFS);
+                if (slot < GCL_WDDM_MAX_BUFS) {
+                    RtlZeroMemory(&State->Bufs[slot], sizeof(State->Bufs[slot]));
+                    State->Bufs[slot].Used = TRUE;
+                    State->Bufs[slot].IsPeerBar1 = TRUE;
+                    State->Bufs[slot].MappedInGpu = TRUE;
+                    State->Bufs[slot].Va = gpuVa;
+                    State->Bufs[slot].Len = (ULONGLONG)pages * 4096ULL;
+                    State->Bufs[slot].VramPa = peerPa;
+                    State->Bufs[slot].VramPages = pages;
+                    rep[2] = gpuVa;
+                    rep[3] = (ULONGLONG)(slot + 1u);
+                } else {
+                    GclHwUnmapPeerBar1(&State->Hw, gpuVa, pages);
+                    status = STATUS_INSUFFICIENT_RESOURCES;
+                }
+            }
+        }
+        break;
+    }
+
+    case GCL6_OP_UNMAP_PEER_BAR1: {
+        ULONG slot;
+        if (hdr[2] < 1ULL || hdr[2] > GCL_WDDM_MAX_BUFS) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        slot = gcl_rs_buf_find_slot_by_handle(State->Bufs, GCL_WDDM_MAX_BUFS, hdr[2]);
+        if (slot < GCL_WDDM_MAX_BUFS && State->Bufs[slot].IsPeerBar1) {
+            ULONGLONG va = State->Bufs[slot].Va;
+            ULONG pages = State->Bufs[slot].VramPages;
+            RtlZeroMemory(&State->Bufs[slot], sizeof(State->Bufs[slot]));
+            if (va && pages) {
+                GclHwUnmapPeerBar1(&State->Hw, va, pages);
+                rep[2] = 1ULL;
+            }
         }
         break;
     }

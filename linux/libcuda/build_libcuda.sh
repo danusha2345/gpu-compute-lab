@@ -52,6 +52,9 @@ gcc -O2 -shared -fPIC -fvisibility=hidden \
 ln -sf libcuda.so.1 "$BUILD_DIR/libcuda.so"
 echo "Built: $BUILD_DIR/libcuda.so.1 (symlink: $BUILD_DIR/libcuda.so)"
 
-mkdir -p /mnt/epyc4tb/Temp/linux_build
-cp -f "$BUILD_DIR/libcuda.so.1" /mnt/epyc4tb/Temp/linux_build/libcuda.so.1
-ln -sf libcuda.so.1 /mnt/epyc4tb/Temp/linux_build/libcuda.so
+OUT_DIR="${GCL_LINUX_OUT_DIR:-/mnt/epyc4tb/Temp/linux_build}"
+if [[ -d "$(dirname "$OUT_DIR")" ]] && mkdir -p "$OUT_DIR" 2>/dev/null; then
+    cp -f "$BUILD_DIR/libcuda.so.1" "$OUT_DIR/libcuda.so.1"
+    ln -sf libcuda.so.1 "$OUT_DIR/libcuda.so"
+    echo "Copied to: $OUT_DIR/libcuda.so.1"
+fi

@@ -100,6 +100,14 @@ typedef const void         *LPCVOID;
 typedef char               *LPSTR;
 typedef const char         *LPCSTR;
 typedef DWORD              *LPDWORD;
+
+#ifndef _LUID_DEFINED
+#define _LUID_DEFINED
+typedef struct _LUID {
+    DWORD LowPart;
+    LONG  HighPart;
+} LUID, *PLUID;
+#endif
 typedef void               *HANDLE;
 typedef void               *HMODULE;
 typedef void               *HINSTANCE;

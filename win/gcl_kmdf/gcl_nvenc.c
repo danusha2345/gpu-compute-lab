@@ -415,6 +415,8 @@ typedef struct {
     CUfunction fn_iyuv;
     CUfunction fn_hevc_intra;
     CUfunction fn_hevc_inter;
+    CUfunction fn_hevc_deblock_ver;
+    CUfunction fn_hevc_deblock_hor;
     CUstream in_stream;
     CUstream out_stream;
     uint32_t sm_major;
@@ -729,6 +731,8 @@ static int enc_load_cuda(gcl_enc_t *e) {
     (void)e->mod_fn(&e->fn_iyuv, e->mod, "k_iyuv_to_nv12_v");
     (void)e->mod_fn(&e->fn_hevc_intra, e->mod, "k_hevc_enc_intra_row");
     (void)e->mod_fn(&e->fn_hevc_inter, e->mod, "k_hevc_enc_inter_p16x16");
+    (void)e->mod_fn(&e->fn_hevc_deblock_ver, e->mod, "k_hevc_deblock_ver");
+    (void)e->mod_fn(&e->fn_hevc_deblock_hor, e->mod, "k_hevc_deblock_hor");
     /* Query live GPU SM architecture dynamically (no hardcoded GPU assumptions) */
     {
         int dev_id = 0, maj = 8, min = 6;
@@ -1791,6 +1795,23 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
             };
             if (e->launch(e->fn_hevc_inter, (unsigned)e->total_mbs, 1, 1, 32, 1, 1, 0, NULL, hargs, NULL) != 0)
                 return NV_ENC_ERR_INVALID_PARAM;
+            if (e->fn_hevc_deblock_ver && e->fn_hevc_deblock_hor && e->qp >= 16) {
+                int is_intra_f = 0;
+                int across_slices = 1;
+                void *dvargs[] = {
+                    &rec_y, &ref_p, &rec_uv, &ref_p,
+                    &e->d_y_ac, &e->d_mb_skip, &e->d_mb_mv,
+                    &e->mb_w, &e->mb_h, &e->qp, &bd, &is_intra_f
+                };
+                void *dhargs[] = {
+                    &rec_y, &ref_p, &rec_uv, &ref_p,
+                    &e->d_y_ac, &e->d_mb_skip, &e->d_mb_mv,
+                    &e->mb_w, &e->mb_h, &e->qp, &bd, &is_intra_f, &across_slices
+                };
+                if (e->launch(e->fn_hevc_deblock_ver, (unsigned)e->total_mbs, 1, 1, 32, 1, 1, 0, NULL, dvargs, NULL) != 0 ||
+                    e->launch(e->fn_hevc_deblock_hor, (unsigned)e->total_mbs, 1, 1, 32, 1, 1, 0, NULL, dhargs, NULL) != 0)
+                    return NV_ENC_ERR_INVALID_PARAM;
+            }
             /* Swap ref and recon surfaces */
             CUdeviceptr old_ref = e->d_ref_nv12;
             e->d_ref_nv12 = e->d_recon;
@@ -1816,6 +1837,23 @@ static int NVENCAPI gcl_nvEncEncodePicture(void *encoder, void *p) {
             };
             if (e->launch(e->fn_hevc_intra, (unsigned)e->mb_h, 1, 1, 32, 1, 1, 0, NULL, hargs, NULL) != 0)
                 return NV_ENC_ERR_INVALID_PARAM;
+            if (e->fn_hevc_deblock_ver && e->fn_hevc_deblock_hor && e->qp >= 16) {
+                int is_intra_f = 1;
+                int across_slices = 1;
+                void *dvargs[] = {
+                    &ref_y, &ref_p, &ref_uv, &ref_p,
+                    &e->d_y_ac, &e->d_mb_skip, &e->d_mb_mv,
+                    &e->mb_w, &e->mb_h, &e->qp, &bd, &is_intra_f
+                };
+                void *dhargs[] = {
+                    &ref_y, &ref_p, &ref_uv, &ref_p,
+                    &e->d_y_ac, &e->d_mb_skip, &e->d_mb_mv,
+                    &e->mb_w, &e->mb_h, &e->qp, &bd, &is_intra_f, &across_slices
+                };
+                if (e->launch(e->fn_hevc_deblock_ver, (unsigned)e->total_mbs, 1, 1, 32, 1, 1, 0, NULL, dvargs, NULL) != 0 ||
+                    e->launch(e->fn_hevc_deblock_hor, (unsigned)e->total_mbs, 1, 1, 32, 1, 1, 0, NULL, dhargs, NULL) != 0)
+                    return NV_ENC_ERR_INVALID_PARAM;
+            }
             e->has_ref = 1;
         }
     } else if (e->cur_is_p && e->fn_me) {

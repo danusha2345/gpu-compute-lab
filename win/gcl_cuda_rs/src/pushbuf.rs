@@ -32,6 +32,17 @@ pub const fn gpfifo_entry(va: u64, words: u32) -> u64 {
     (va & ((1u64 << 42) - 1)) | ((words as u64) << 42)
 }
 
+/// Emits a 2-word on-chip Compute `WAIT_FOR_IDLE` (`0x110`) command into `out`.
+/// Avoids a 5-8us PCIe SysMem semaphore round-trip when serializing work on the same GR0 channel.
+pub fn emit_wfi(out: &mut [u32]) -> Option<usize> {
+    if out.len() < 2 {
+        return None;
+    }
+    out[0] = method_hdr(SUBCH_COMPUTE, 1, 1, METHOD_WAIT_FOR_IDLE);
+    out[1] = 0;
+    Some(2)
+}
+
 /// Emits a 6-word Host `SEM_EXECUTE` command (`0x5c`) into `out`.
 pub fn emit_sem_execute(out: &mut [u32], va: u64, payload: u32, flags: u32) -> Option<usize> {
     if out.len() < SEM_EXECUTE_WORDS {

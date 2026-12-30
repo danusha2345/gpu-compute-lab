@@ -6,6 +6,7 @@
 #include "gcl_linux_pal.h"
 #include "gcl_uapi_ioctl.h"
 #include "gcl_hw.h"
+#include "gcl_drm_kms.h"
 
 #include <linux/miscdevice.h>
 #include <linux/fs.h>
@@ -172,6 +173,7 @@ typedef struct _GCL6_DEV_EXT {
     GCL6_IPC_ENTRY IpcTable[GCL6_MAX_IPC];
 
     GCL_HW_CTX Hw;
+    struct gcl_drm_device *DrmDev;
 } GCL6_DEV_EXT;
 
 static atomic_t g_GclSlots[GCL_SLOT_COUNT];
@@ -2308,6 +2310,9 @@ static int gcl_kmd_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (rc)
         goto err_unmap;
 
+    if (gcl_drm_kms_register(pdev, ext, &ext->DrmDev) != 0)
+        dev_warn(&pdev->dev, "gcl_kmd: optional DRM/KMS registration failed; continuing in compute-only mode\n");
+
     pci_set_drvdata(pdev, ext);
     dev_info(&pdev->dev, "gcl_kmd: bound %s -> /dev/%s (BAR0=0x%llx len=0x%zx BAR1=0x%llx len=0x%zx)\n",
              pci_name(pdev), ext->dev_name,
@@ -2334,6 +2339,9 @@ static void gcl_kmd_remove(struct pci_dev *pdev)
 
     if (!ext)
         return;
+
+    gcl_drm_kms_unregister(ext->DrmDev);
+    ext->DrmDev = NULL;
 
     misc_deregister(&ext->misc);
 
@@ -2380,5 +2388,6 @@ static struct pci_driver gcl_kmd_pci_driver = {
 module_pci_driver(gcl_kmd_pci_driver);
 
 MODULE_LICENSE("GPL");
+MODULE_VERSION("3.2.0");
 MODULE_AUTHOR("GPU Compute Lab");
 MODULE_DESCRIPTION("GCL6 Linux Kernel Mode Driver (GA102 GSP-RM + Compute + CE + Direct BAR1 P2P)");

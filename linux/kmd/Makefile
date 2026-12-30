@@ -6,6 +6,9 @@ gcl_kmd-y := gcl_kmd_linux.o gcl_hw.o gcl_policy_shim_linux.o gcl_policy.o \
              gpu_unlock/recipes.o gpu_unlock/unlock_610.o gpu_unlock/vbios_610.o
 
 ccflags-y += -I$(src) -I$(src)/gpu_unlock -DGCL_HARDWARE -Wno-unused-function -Wno-unused-variable -Wno-missing-prototypes -Wno-missing-declarations -Wno-declaration-after-statement -Wno-multichar
+ifeq ($(GCL_ENABLE_DRM_KMS),1)
+ccflags-y += -DGCL_ENABLE_DRM_KMS
+endif
 
 targets += gcl_policy.S policy-raw.s
 clean-files += gcl_policy.S policy-raw.s

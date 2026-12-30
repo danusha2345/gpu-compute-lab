@@ -42,7 +42,11 @@ pub fn decompress_block(src: &[u8], dst: &mut [u8]) -> i32 {
             _ => return -1,
         };
         if lit != 0 {
-            dst[op..op_end].copy_from_slice(&src[ip..ip_end]);
+            let (Some(d_slice), Some(s_slice)) = (dst.get_mut(op..op_end), src.get(ip..ip_end))
+            else {
+                return -1;
+            };
+            d_slice.copy_from_slice(s_slice);
             ip = ip_end;
             op = op_end;
         }
@@ -50,10 +54,10 @@ pub fn decompress_block(src: &[u8], dst: &mut [u8]) -> i32 {
             break;
         }
 
-        if iend - ip < 2 {
+        let Some(off_bytes) = ip.checked_add(2).and_then(|end| src.get(ip..end)) else {
             return -1;
-        }
-        let off = (src[ip] as usize) | ((src[ip + 1] as usize) << 8);
+        };
+        let off = (off_bytes[0] as usize) | ((off_bytes[1] as usize) << 8);
         ip += 2;
         if off == 0 || off > op {
             return -1;
@@ -82,17 +86,25 @@ pub fn decompress_block(src: &[u8], dst: &mut [u8]) -> i32 {
             _ => return -1,
         };
         let ref_start = op - off;
-        if off >= mlen {
-            dst.copy_within(ref_start..ref_start + mlen, op);
-            op = m_end;
-        } else if off == 1 {
-            let b = dst[ref_start];
-            dst[op..m_end].fill(b);
+        if off == 1 {
+            let Some(&b) = dst.get(ref_start) else {
+                return -1;
+            };
+            let Some(out_slice) = dst.get_mut(op..m_end) else {
+                return -1;
+            };
+            out_slice.fill(b);
             op = m_end;
         } else {
             let mut r = ref_start;
             while op < m_end {
-                dst[op] = dst[r];
+                let Some(&b) = dst.get(r) else {
+                    return -1;
+                };
+                let Some(slot) = dst.get_mut(op) else {
+                    return -1;
+                };
+                *slot = b;
                 op += 1;
                 r += 1;
             }

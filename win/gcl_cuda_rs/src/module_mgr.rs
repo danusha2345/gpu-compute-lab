@@ -759,6 +759,34 @@ impl ModuleManager {
         Ok(f.nparams)
     }
 
+    pub fn get_func_param_count(&self, func_h: u64) -> Result<i32, i32> {
+        let Some((_, f)) = self.func_ref(func_h) else {
+            return Err(CUDA_ERROR_INVALID_HANDLE);
+        };
+        let n = (f.nparams as usize).min(MAX_FUNC_PARAMS);
+        let mut max_ord = -1i32;
+        for kp in &f.kp[..n] {
+            let ord = kp.ord as i32;
+            if ord > max_ord {
+                max_ord = ord;
+            }
+        }
+        Ok(if max_ord >= 0 { max_ord + 1 } else { 0 })
+    }
+
+    pub fn get_func_param_info(&self, func_h: u64, param_index: usize) -> Result<(usize, usize), i32> {
+        let Some((_, f)) = self.func_ref(func_h) else {
+            return Err(CUDA_ERROR_INVALID_HANDLE);
+        };
+        let n = (f.nparams as usize).min(MAX_FUNC_PARAMS);
+        for kp in &f.kp[..n] {
+            if (kp.ord as usize) == param_index {
+                return Ok((kp.off as usize, kp.sz as usize));
+            }
+        }
+        Err(CUDA_ERROR_INVALID_VALUE)
+    }
+
     pub fn get_func_loaded_dev(&self, func_h: u64, dev: i32) -> Result<(u32, u64, u64), i32> {
         if dev < 0 || dev as usize >= MAX_DEVS {
             return Err(CUDA_ERROR_INVALID_VALUE);

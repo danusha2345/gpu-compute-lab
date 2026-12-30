@@ -1125,6 +1125,171 @@ uint32_t gcl_rs_wddm_escape_classify(uint32_t magic, uint32_t opcode,
 uint32_t gcl_rs_vidpn_record_flip(struct gcl_rs_vidpn_vsync_state *state,
 				  uint64_t primary_phys_addr,
 				  uint32_t advance_vsync);
+
+/* ===================== Wave 50/52: Freestanding HW Ops & Channel/CE/GSP FFI (kernel/hw_init_rs.rs, kernel/hw_chan_rs.rs) ===================== */
+
+typedef struct _GCL_RS_HW_OPS {
+	uint32_t (*mmio_r32)(void *ctx, uint32_t off);
+	void (*mmio_w32)(void *ctx, uint32_t off, uint32_t val);
+	uint32_t (*bar1_r32)(void *ctx, uint32_t off);
+	void (*bar1_w32)(void *ctx, uint32_t off, uint32_t val);
+	uint32_t (*pci_cfg_rw)(void *ctx, uint32_t is_write, uint32_t off, uint8_t *buf, uint32_t len);
+	uint64_t (*qpc_now)(void);
+	void (*delay_us)(uint32_t us, uint32_t allow_sleep);
+	void (*barrier_yield)(uint32_t op);
+} GCL_RS_HW_OPS;
+
+typedef struct _GCL_RS_CHAN_STATE {
+	uint64_t bar0_len;
+	uint64_t qpc_freq;
+	uint64_t image_pa;
+	uint64_t ap_addr1;
+	uint64_t ce2_userd_pa;
+	uint64_t local_mem_va;
+	uint64_t local_mem_per_tpc;
+	uint64_t tex_pool_pa;
+	uint64_t channel_state_lmem_va;
+	uint64_t channel_state_lmem_tpc;
+	uint64_t last_code_va;
+	uint64_t pending_sem_val;
+
+	uint32_t boot0;
+	uint32_t compute_class;
+	uint32_t copy_class;
+	uint32_t runlist;
+	uint32_t ce2_runlist;
+	uint32_t ce2_chid;
+	uint32_t ce2_doorbell;
+	uint32_t tex_pool_gen;
+	uint32_t channel_state_tex_gen;
+	uint32_t cb3_bytes;
+	uint32_t cb4_bytes;
+
+	uint32_t hw_ready;
+	uint32_t ce_ready;
+	uint32_t ce_disabled;
+	uint32_t ce2_ready;
+	uint32_t ce2_disabled;
+	uint32_t allow_sleep;
+	uint32_t last_window;
+	uint32_t tlb_dirty;
+	uint32_t data_dirty;
+	uint32_t push_init;
+	uint32_t qmd0_init;
+	uint32_t channel_state_init;
+	uint32_t last_release_wfi;
+	uint32_t reset_graphs_flag;
+
+	uint32_t put;
+	uint32_t next_tag;
+	uint32_t pending_tag;
+	uint32_t bank_tag[2];
+	uint32_t next_bank;
+	uint32_t last_graph_handle;
+
+	uint32_t ce2_put;
+	uint32_t ce2_next_tag;
+	uint32_t ce2_pending_tag;
+	uint32_t ce2_synced_on_gr_tag;
+	uint32_t ce_ring_idx;
+	uint32_t ce2_ring_idx;
+	uint32_t graph_ring_next;
+	int32_t  pending_rc;
+
+	uint8_t  *sem_cpu;
+	uint64_t *gr_ring;
+	uint64_t *ce2_ring;
+	uint8_t  *push_cpu;
+	uint32_t *ce_ring_tag;
+	uint32_t *ce2_ring_tag;
+	uint32_t *graph_ring_tag;
+	uint32_t *seq_diag;
+	uint32_t *vm_words;
+	uint32_t *hang_diag;
+	uint32_t *hang_mmu;
+	uint64_t *hang_ring;
+	uint32_t *hang_push;
+} GCL_RS_CHAN_STATE;
+
+typedef struct _GCL_RS_KERNEL_EXEC_IN {
+	const void *items;
+	const void *metas;
+	const uint8_t *pending_code;
+	const uint8_t *last_code_ptr;
+	const uint8_t *pending_cb2;
+	const uint8_t *last_cb2_ptr;
+	uint8_t  *code_cpu;
+	uint8_t  *cb2_cpu;
+	uint32_t *cb_cpu;
+	uint32_t *qmd_cpu;
+	uint32_t count;
+	uint32_t use_meta;
+	uint32_t pending_async;
+	uint32_t pending_code_bytes;
+	uint32_t last_code_bytes;
+	uint32_t pending_cb2_bytes;
+	uint32_t last_cb2_bytes;
+	uint32_t pad0;
+} GCL_RS_KERNEL_EXEC_IN;
+
+typedef struct _GCL_RS_GRAPH_EXEC_IN {
+	uint64_t start_qmd_va;
+	uint64_t push_va;
+	uint64_t dag_sem_va;
+	uint64_t built_local_mem_va;
+	uint64_t built_local_mem_per_tpc;
+	const uint32_t *push_cpu;
+	uint32_t handle;
+	uint32_t is_dag;
+	uint32_t push_words;
+	uint32_t lmem_patch_off;
+	uint32_t built_tex_gen;
+	uint32_t last_tag;
+} GCL_RS_GRAPH_EXEC_IN;
+
+typedef struct _GCL_RS_BOOT_STAGE_IN {
+	const void *rx_chunks_base;
+	uint32_t dma_stride;
+	uint32_t cpu_off;
+	uint32_t rx_chunk_count;
+	uint32_t pad0;
+	const uint8_t *rx_tables_src;
+	const uint8_t *fw_gsp;
+	size_t   fw_gsp_len;
+	size_t   gsp_off;
+	size_t   gsp_sig_off;
+	const uint8_t *fw_loader;
+	size_t   fw_loader_len;
+	const uint64_t *wpr_metadata;
+	uint8_t  *boot_buf_cpu;
+	uint64_t boot_buf_pa;
+	uint64_t copy_pa[3];
+	uint64_t lib_pa;
+	uint64_t flush_pa;
+	uint64_t wpr_fb;
+	uint64_t wpr_first;
+	uint64_t mask;
+	uint64_t params5[5];
+} GCL_RS_BOOT_STAGE_IN;
+
+int32_t  gcl_rs_chan_wait_ce2_tag(const GCL_RS_HW_OPS *ops, GCL_RS_CHAN_STATE *cs, uint32_t wait_tag);
+int32_t  gcl_rs_chan_wait_gr_tag(const GCL_RS_HW_OPS *ops, void *ctx, GCL_RS_CHAN_STATE *cs, uint32_t wait_tag, uint32_t reset_graph_ring);
+int32_t  gcl_rs_chan_wait_pending(const GCL_RS_HW_OPS *ops, void *ctx, GCL_RS_CHAN_STATE *cs);
+uint32_t gcl_rs_chan_is_pending(GCL_RS_CHAN_STATE *cs);
+int32_t  gcl_rs_chan_reset(const GCL_RS_HW_OPS *ops, void *ctx, GCL_RS_CHAN_STATE *cs);
+int32_t  gcl_rs_chan_ce_copy_ex(const GCL_RS_HW_OPS *ops, void *ctx, GCL_RS_CHAN_STATE *cs, uint64_t src_va, uint64_t dst_va, uint64_t bytes, uint32_t async_mode, uint32_t wait_gr, uint32_t *out_tag);
+int32_t  gcl_rs_chan_ce_copy_batch(const GCL_RS_HW_OPS *ops, void *ctx, GCL_RS_CHAN_STATE *cs, const void *items, uint32_t count);
+int32_t  gcl_rs_chan_ce_copy2d(const GCL_RS_HW_OPS *ops, void *ctx, GCL_RS_CHAN_STATE *cs, const void *desc, uint32_t async_mode);
+int32_t  gcl_rs_chan_exec_pending_kernel(const GCL_RS_HW_OPS *ops, void *ctx, GCL_RS_CHAN_STATE *cs, GCL_RS_KERNEL_EXEC_IN *inp);
+int32_t  gcl_rs_chan_fast_launch(const GCL_RS_HW_OPS *ops, void *ctx, GCL_RS_CHAN_STATE *cs, const void *launch, uint32_t *cb_cpu, uint32_t *qmd_cpu);
+int32_t  gcl_rs_chan_graph_exec(const GCL_RS_HW_OPS *ops, void *ctx, GCL_RS_CHAN_STATE *cs, const GCL_RS_GRAPH_EXEC_IN *g, uint32_t *out_graph_last_tag);
+void     gcl_rs_hw_read_telemetry(const GCL_RS_HW_OPS *ops, void *ctx, uint64_t bar0_len, uint32_t pending, uint32_t boost_word, uint32_t vm_word44, uint64_t *out6);
+uint32_t gcl_rs_hw_stage_copy_code(uint8_t *stage_cpu, uint32_t stage_cap, const uint8_t *sass, uint32_t sass_len, uint64_t src_va, uint64_t dst_va, uint32_t regs, void *out_launch);
+uint32_t gcl_rs_boot_probe_regs(const GCL_RS_HW_OPS *ops, void *ctx, uint32_t has_bus_if, uint32_t *out_boot0, uint32_t *out_compute_class, uint32_t *out_copy_class, uint32_t *out_mb, uint32_t *out_fuse, uint32_t *out_vga);
+uint32_t gcl_rs_boot_dump_vbios(const GCL_RS_HW_OPS *ops, void *ctx, uint32_t *bios_out, uint32_t bios_len_bytes);
+uint32_t gcl_rs_boot_stage_gsp_and_bind_flush(const GCL_RS_HW_OPS *ops, void *ctx, const GCL_RS_BOOT_STAGE_IN *inp, uint64_t *out_dma8, uint64_t *out_args11);
+uint32_t gcl_rs_boot_teardown_plan(const GCL_RS_HW_OPS *ops, void *ctx, uint32_t launched, int32_t live_rc, const uint32_t *rpc, uint32_t *out_seq_diag4);
+uint32_t gcl_rs_mmu_fill_big_sys_pfns(const void *big_pde0_base, const void *const *big_pts_arr, uint32_t dma_stride, uint32_t cpu_off, uint32_t pde1_count, const uint64_t *pfns, uint32_t n_pfn, uint32_t total_pages, uint32_t cached, uint64_t *io_slot, uint32_t *io_mapped);
 #ifdef __cplusplus
 }
 #endif

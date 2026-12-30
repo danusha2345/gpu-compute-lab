@@ -2284,9 +2284,11 @@ fn encode_single_tile(
     let ac_q = dq_pair[1] as i32;
     let (_, dc_q_bias, dc_q_inv) = precompute_q_inv(dc_q);
     let (ac_qs, ac_q_bias_base, ac_q_inv) = precompute_q_inv(ac_q);
-    // At elevated base_q_idx (>= 128) on inter frames, use a firmer deadzone (1/4 vs 3/8) on AC
-    // coefficients so noise-driven +/-1 AC residuals quantize cleanly to zero instead of wasting bits.
-    let ac_q_bias = if !is_keyframe && q >= 128 {
+    // At elevated base_q_idx (VBR/CBR constrained bitrate), progressively firm up the AC deadzone
+    // so noise-driven +/-1 AC residuals quantize cleanly to zero while preserving DC color accuracy.
+    let ac_q_bias = if !is_keyframe && q >= 192 {
+        ac_qs >> 3
+    } else if (!is_keyframe && q >= 128) || (is_keyframe && q >= 192) {
         ac_qs >> 2
     } else {
         ac_q_bias_base
@@ -2296,22 +2298,28 @@ fn encode_single_tile(
     let bd_shift = if bit_depth == 10 { 2u32 } else { 0u32 };
     // Balanced inter skip thresholds: 0.5 * dc_q * (skip_scale_q8 / 256) + per-pixel max diff guard.
     // At high q_idx (>= 128, VBR/CBR constrained bitrate), scale the SAD and per-pixel guards with dc_q
-    // (remaining well below the ac_q quantization step) so static/low-energy inter blocks collapse
+    // (staying matched to the ac_q quantization step) so static/low-energy inter blocks collapse
     // cleanly into 64x64/32x32/16x16 PARTITION_NONE skips instead of hitting an 8x8 partition floor.
-    let high_q_boost_q8: u64 = if q >= 128 {
-        256 + (((q as u64 - 128) * 384) / 127) // 1.0x at q=128 -> 2.5x at q=255
+    let high_q_boost_q8: u64 = if q >= 192 {
+        448 + (((q as u64 - 192) * 704) / 63) // 1.75x at q=192 -> 4.5x at q=255
+    } else if q >= 128 {
+        256 + (((q as u64 - 128) * 192) / 64) // 1.0x at q=128 -> 1.75x at q=192
     } else {
         256
     };
     let skip_thr_y = (((dc_q as u64) * (eff_scale as u64) * high_q_boost_q8) >> 17) as i32;
     let skip_thr_uv = (skip_thr_y * 3) >> 3;
-    let max_px_cap_y = if q >= 128 {
-        (8 + (((q as i32 - 128) * 18) / 127)) << bd_shift // 8 -> 26 (8-bit), 32 -> 104 (10-bit)
+    let max_px_cap_y = if q >= 192 {
+        (20 + (((q as i32 - 192) * 44) / 63)) << bd_shift // 20 -> 64 (8-bit), 80 -> 256 (10-bit)
+    } else if q >= 128 {
+        (8 + (((q as i32 - 128) * 12) / 64)) << bd_shift // 8 -> 20 (8-bit), 32 -> 80 (10-bit)
     } else {
         5 << bd_shift
     };
-    let max_px_cap_uv = if q >= 128 {
-        (4 + (((q as i32 - 128) * 10) / 127)) << bd_shift // 4 -> 14 (8-bit), 16 -> 56 (10-bit)
+    let max_px_cap_uv = if q >= 192 {
+        (10 + (((q as i32 - 192) * 22) / 63)) << bd_shift // 10 -> 32 (8-bit), 40 -> 128 (10-bit)
+    } else if q >= 128 {
+        (4 + (((q as i32 - 128) * 6) / 64)) << bd_shift // 4 -> 10 (8-bit), 16 -> 40 (10-bit)
     } else {
         3 << bd_shift
     };
@@ -3095,7 +3103,7 @@ pub const AV1_RC_VBR: u32 = 1;
 pub const AV1_RC_CBR: u32 = 2;
 
 const AV1_RC_MIN_Q_DEFAULT: u32 = 24;
-const AV1_RC_MAX_Q_DEFAULT: u32 = 248;
+const AV1_RC_MAX_Q_DEFAULT: u32 = 255;
 
 /// Integer `log2(val)` in Q8 fixed-point (`256 = 1.0`), monotonic and `no_std`.
 #[inline]
@@ -3137,9 +3145,9 @@ pub fn av1_initial_q_idx(
     // bpp_q16 = (bps << 16) / pps; at 4K24 @ 4M bps, bpp_q16 = 1317, log2_u64_q8(1317) = 2633.
     let bpp_q16 = ((bps << 16) / pps).max(1) as u64;
     let l2_q8 = log2_u64_q8(bpp_q16);
-    // Wave 51: bias initial q_idx upward (+12) so 4K24@4M starts at ~168 (in 140..=170)
-    // and 4K24@6M starts at ~147 (in 125..=155), reducing initial keyframe overshoot.
-    let q = 168 - (((l2_q8 - 2633) * 36) / 256);
+    // Wave 52: start 4K24@4M at 170 (in 140..=170) and 4K24@6M at 153 (in 125..=155)
+    // to tighten initial keyframe quota and accelerate VBR convergence.
+    let q = 170 - (((l2_q8 - 2633) * 30) / 256);
     q.clamp(AV1_RC_MIN_Q_DEFAULT as i32, AV1_RC_MAX_Q_DEFAULT as i32) as u32
 }
 
@@ -3215,7 +3223,7 @@ impl Av1RateControl {
 
     /// Return the `base_q_idx` to encode the next frame with.
     /// ConstQP (`rc_mode == 0`) returns `const_q_idx` untouched; VBR/CBR gives keyframes a modest
-    /// quality boost (-4 instead of -12) so 4K keyframes do not consume ~45-55% of the GOP budget.
+    /// quality boost (-4) when on/under budget, and restrains keyframe Q when running over budget.
     pub fn next_frame_q_idx(&self, is_keyframe: bool) -> u32 {
         if self.rc_mode == AV1_RC_CONSTQP || self.target_kbps == 0 {
             return self.const_q_idx.clamp(1, 255);
@@ -3223,7 +3231,18 @@ impl Av1RateControl {
         let lo = self.min_q_idx.clamp(1, 255) as i32;
         let hi = self.max_q_idx.clamp(lo as u32, 255) as i32;
         let q = if is_keyframe {
-            self.cur_q_idx - 4
+            if self.total_frames > 0 && self.target_frame_bits > 0 {
+                let target_total = self.target_frame_bits.saturating_mul(self.total_frames);
+                if self.total_bits.saturating_mul(100) > target_total.saturating_mul(110) {
+                    self.cur_q_idx + 4
+                } else if self.total_bits > target_total {
+                    self.cur_q_idx
+                } else {
+                    self.cur_q_idx - 4
+                }
+            } else {
+                self.cur_q_idx - 4
+            }
         } else {
             self.cur_q_idx
         };
@@ -3246,16 +3265,16 @@ impl Av1RateControl {
         .clamp(0, vbv_max);
 
         let frame_budget = if is_keyframe {
-            self.target_frame_bits.saturating_mul(6)
+            self.target_frame_bits.saturating_mul(3)
         } else {
             self.target_frame_bits
         }
         .max(1);
-        let inst_ratio_q8 = ((actual_bits.saturating_mul(256)) / frame_budget).min(1024) as i32;
+        let inst_ratio_q8 = ((actual_bits.saturating_mul(256)) / frame_budget).min(1536) as i32;
         let inst_err_q8 = inst_ratio_q8 - 256;
 
         let target_total_bits = self.target_frame_bits.saturating_mul(self.total_frames).max(1);
-        let cum_ratio_q8 = ((self.total_bits.saturating_mul(256)) / target_total_bits).min(1024) as i32;
+        let cum_ratio_q8 = ((self.total_bits.saturating_mul(256)) / target_total_bits).min(1536) as i32;
         let cum_err_q8 = cum_ratio_q8 - 256;
 
         let half_vbv = (self.vbv_size_bits / 2).max(1) as i64;
@@ -3263,23 +3282,23 @@ impl Av1RateControl {
             .clamp(-256, 512) as i32;
 
         let err_q8 = if self.rc_mode == AV1_RC_CBR {
-            (inst_err_q8 * 4 + cum_err_q8 * 4 + vbv_err_q8 * 4) / 12
+            (inst_err_q8 * 4 + cum_err_q8 * 5 + vbv_err_q8 * 5) / 14
         } else {
-            (inst_err_q8 * 4 + cum_err_q8 * 6 + vbv_err_q8 * 2) / 12
+            (inst_err_q8 * 4 + cum_err_q8 * 7 + vbv_err_q8 * 3) / 14
         };
 
-        let mut delta_q = if err_q8.abs() <= 16 {
+        let mut delta_q = if err_q8.abs() <= 10 {
             0
         } else {
-            let max_step = if err_q8.abs() >= 192 { 24 } else { 12 };
-            let mut step = err_q8 / 20;
+            let max_step = if err_q8.abs() >= 192 { 28 } else { 14 };
+            let mut step = err_q8 / 14;
             if step == 0 {
                 step = if err_q8 > 0 { 1 } else { -1 };
             }
             step.clamp(-max_step, max_step)
         };
-        if is_keyframe && delta_q > 12 {
-            delta_q = 12;
+        if is_keyframe && delta_q > 24 {
+            delta_q = 24;
         }
 
         let lo = self.min_q_idx.clamp(1, 255) as i32;
@@ -3805,11 +3824,16 @@ mod tests {
         );
         assert!(q_4m > q_6m && q_6m > q_12m, "monotonicity: {q_4m} > {q_6m} > {q_12m}");
 
-        // Keyframe gets a gentle boost relative to P-frame
-        let rc = Av1RateControl::new(AV1_RC_VBR, 4000, 6000, 3840, 2160, 24, 1, 80);
+        // Keyframe gets a gentle boost relative to P-frame on frame 0
+        let mut rc = Av1RateControl::new(AV1_RC_VBR, 4000, 6000, 3840, 2160, 24, 1, 80);
         let q_kf = rc.next_frame_q_idx(true);
         let q_p = rc.next_frame_q_idx(false);
         assert!(q_kf < q_p && q_kf >= 24 && q_p <= 240);
+        assert_eq!(rc.max_q_idx, 255);
+
+        // When running >10% over budget, keyframe Q is restrained (>= cur_q_idx) instead of boosted
+        rc.update_frame(rc.target_frame_bits * 6, true);
+        assert!(rc.next_frame_q_idx(true) >= rc.next_frame_q_idx(false));
     }
 
     #[test]

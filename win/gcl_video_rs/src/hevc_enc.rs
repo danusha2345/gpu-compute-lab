@@ -955,10 +955,12 @@ pub fn write_hevc_vps_sps_pps_vui(
     bw.put(0, 1);      // transquant_bypass_enabled_flag
     bw.put(0, 1);      // tiles_enabled_flag
     bw.put(0, 1);      // entropy_coding_sync_enabled_flag
-    bw.put(0, 1);      // pps_loop_filter_across_slices_enabled_flag
+    bw.put(1, 1);      // pps_loop_filter_across_slices_enabled_flag
     bw.put(1, 1);      // deblocking_filter_control_present_flag
     bw.put(0, 1);      // deblocking_filter_override_enabled_flag
-    bw.put(1, 1);      // pps_deblocking_filter_disabled_flag (1 = disabled for bit-exact closed-loop)
+    bw.put(0, 1);      // pps_deblocking_filter_disabled_flag (0 = enabled, matches GPU HEVC deblock)
+    bw.se(0);          // pps_beta_offset_div2
+    bw.se(0);          // pps_tc_offset_div2
     bw.put(0, 1);      // pps_scaling_list_data_present_flag
     bw.put(0, 1);      // lists_modification_present_flag
     bw.ue(0);          // log2_parallel_merge_level_minus2
@@ -1015,6 +1017,7 @@ fn write_slice_header(
         bw.ue(4);                       // five_minus_max_num_merge_cand = 4 -> MaxNumMergeCand = 1
     }
     bw.se(qp - 26); // slice_qp_delta
+    bw.put(1, 1);   // slice_loop_filter_across_slices_enabled_flag
     bw.rbsp_trailing(); // byte_alignment() (1 bit + 0s to byte boundary)
 }
 
@@ -1683,5 +1686,85 @@ mod tests {
             (buggy_pred[0] - compliant_pred[0]).abs() > 300,
             "regression check: buggy mid_val prediction should diverge strongly from compliant H.265 top-only substitution"
         );
+    }
+
+    #[test]
+    fn hevc_pps_enables_in_loop_deblocking_across_slices() {
+        let mut buf = [0u8; 256];
+        let n = write_hevc_vps_sps_pps(&mut buf, 64, 64, 24, 1, 8);
+        // Locate PPS NAL (nal_type == 34 -> header byte 0x44)
+        let mut pps_off = None;
+        for i in 0..n.saturating_sub(6) {
+            if buf[i..i + 4] == [0, 0, 0, 1] && ((buf[i + 4] >> 1) & 0x3F) == 34 {
+                pps_off = Some(i + 6);
+                break;
+            }
+        }
+        let off = pps_off.expect("PPS NAL not found");
+        // Strip EBSP emulation-prevention bytes (0x00 0x00 0x03)
+        let mut rbsp = [0u8; 64];
+        let mut rlen = 0usize;
+        let mut i = off;
+        while i < n && rlen < rbsp.len() {
+            if i + 2 < n && buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 3 {
+                rbsp[rlen] = 0;
+                rbsp[rlen + 1] = 0;
+                rlen += 2;
+                i += 3;
+            } else {
+                rbsp[rlen] = buf[i];
+                rlen += 1;
+                i += 1;
+            }
+        }
+        // Minimal bit reader for PPS RBSP
+        struct Br<'a> { b: &'a [u8], bit: usize }
+        impl<'a> Br<'a> {
+            fn u(&mut self, k: usize) -> u32 {
+                let mut v = 0u32;
+                for _ in 0..k {
+                    v = (v << 1) | (((self.b[self.bit >> 3] >> (7 - (self.bit & 7))) & 1) as u32);
+                    self.bit += 1;
+                }
+                v
+            }
+            fn ue(&mut self) -> u32 {
+                let mut z = 0usize;
+                while self.u(1) == 0 { z += 1; }
+                if z == 0 { 0 } else { (1u32 << z) - 1 + self.u(z) }
+            }
+            fn se(&mut self) -> i32 {
+                let c = self.ue();
+                if (c & 1) != 0 { ((c + 1) >> 1) as i32 } else { -((c >> 1) as i32) }
+            }
+        }
+        let mut br = Br { b: &rbsp[..rlen], bit: 0 };
+        assert_eq!(br.ue(), 0); // pps_pic_parameter_set_id
+        assert_eq!(br.ue(), 0); // pps_seq_parameter_set_id
+        assert_eq!(br.u(1), 0); // dependent_slice_segments_enabled_flag
+        assert_eq!(br.u(1), 0); // output_flag_present_flag
+        assert_eq!(br.u(3), 0); // num_extra_slice_header_bits
+        assert_eq!(br.u(1), 0); // sign_data_hiding_enabled_flag
+        assert_eq!(br.u(1), 0); // cabac_init_present_flag
+        assert_eq!(br.ue(), 0); // num_ref_idx_l0_default_active_minus1
+        assert_eq!(br.ue(), 0); // num_ref_idx_l1_default_active_minus1
+        assert_eq!(br.se(), 0); // init_qp_minus26
+        assert_eq!(br.u(1), 0); // constrained_intra_pred_flag
+        assert_eq!(br.u(1), 0); // transform_skip_enabled_flag
+        assert_eq!(br.u(1), 0); // cu_qp_delta_enabled_flag
+        assert_eq!(br.se(), 0); // pps_cb_qp_offset
+        assert_eq!(br.se(), 0); // pps_cr_qp_offset
+        assert_eq!(br.u(1), 0); // pps_slice_chroma_qp_offsets_present_flag
+        assert_eq!(br.u(1), 0); // weighted_pred_flag
+        assert_eq!(br.u(1), 0); // weighted_bipred_flag
+        assert_eq!(br.u(1), 0); // transquant_bypass_enabled_flag
+        assert_eq!(br.u(1), 0); // tiles_enabled_flag
+        assert_eq!(br.u(1), 0); // entropy_coding_sync_enabled_flag
+        assert_eq!(br.u(1), 1); // pps_loop_filter_across_slices_enabled_flag == 1
+        assert_eq!(br.u(1), 1); // deblocking_filter_control_present_flag == 1
+        assert_eq!(br.u(1), 0); // deblocking_filter_override_enabled_flag == 0
+        assert_eq!(br.u(1), 0); // pps_deblocking_filter_disabled_flag == 0 (ENABLED!)
+        assert_eq!(br.se(), 0); // pps_beta_offset_div2 == 0
+        assert_eq!(br.se(), 0); // pps_tc_offset_div2 == 0
     }
 }

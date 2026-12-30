@@ -7,12 +7,18 @@ use crate::cond_graph::{
     GCL_MAX_WHILE_ITERS, cond_stub_for_cc, handle_to_slab_offset, select_body, valid_cond_node,
     valid_handle_flags,
 };
+use crate::elf_fatbin::{
+    GclElfConstBankMeta, GclElfIndexSummary, GclElfKernelEntry, GclElfKernelMeta,
+    GclFatbinProbeOut, GclShEnt, elf64_enum_kernels, elf64_extract_const_bank,
+    elf64_extract_kernel_meta, elf64_index_sections, fatbin_decompress_lz4_elf,
+    fatbin_probe_container, fatbin_select_cubin_v1v2,
+};
 use crate::elf_info::{
     GclElfInfoSummary, GclKernelParam, apply_nv_info_mod, compute_lmem_bytes, elf64_image_extent,
     parse_nv_info_fn, parse_nv_info_param_cbank_off, patch_cb4_relocs,
 };
 use crate::pushbuf::{
-    emit_pcas2_launch, emit_sem_execute, emit_w32_batch, gpfifo_entry, method_hdr,
+    emit_pcas2_launch, emit_sem_execute, emit_w32_batch, emit_wfi, gpfifo_entry, method_hdr,
 };
 use crate::qmd_v3::{
     apply_qmd_prefetch, calc_smem_target_cfg, max_smem_bytes_for_boot0, pack_launch_regs,
@@ -3177,6 +3183,43 @@ pub extern "C" fn gcl_cuda_rs_mod_func_get_params(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_func_param_count(hfunc: u64, out_count: *mut i32) -> i32 {
+    if out_count.is_null() || !out_count.is_aligned() {
+        return crate::module_mgr::CUDA_ERROR_INVALID_VALUE;
+    }
+    let mgr = G_MOD_MGR.lock();
+    match mgr.get_func_param_count(hfunc) {
+        Ok(cnt) => {
+            unsafe { out_count.write(cnt) };
+            crate::module_mgr::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mod_func_param_info(
+    hfunc: u64,
+    param_index: usize,
+    out_offset: *mut usize,
+    out_size: *mut usize,
+) -> i32 {
+    let mgr = G_MOD_MGR.lock();
+    match mgr.get_func_param_info(hfunc, param_index) {
+        Ok((off, sz)) => {
+            if !out_offset.is_null() && out_offset.is_aligned() {
+                unsafe { out_offset.write(off) };
+            }
+            if !out_size.is_null() && out_size.is_aligned() {
+                unsafe { out_size.write(sz) };
+            }
+            crate::module_mgr::CUDA_SUCCESS
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn gcl_cuda_rs_mod_func_get_loaded_dev(
     hfunc: u64,
     dev: i32,
@@ -5582,5 +5625,268 @@ mod graphics_interop_ffi_tests {
         assert_eq!(gcl_cuda_rs_gfx_unmap_resources(&h, 1), CUDA_SUCCESS);
         assert_eq!(gcl_cuda_rs_gfx_unregister(h), CUDA_SUCCESS);
         assert_eq!(gcl_cuda_rs_gfx_unregister(h), CUDA_ERROR_INVALID_HANDLE);
+    }
+}
+
+// --- pushbuf WFI + elf_fatbin FFI ---
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_pb_emit_wfi(out: *mut u32, out_cap: usize) -> usize {
+    let Some(buf) = (unsafe { slice_from_raw_mut(out, out_cap) }) else {
+        return 0;
+    };
+    emit_wfi(buf).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_elf_index_sections(
+    cubin: *const u8,
+    cubin_len: usize,
+    ht_out: *mut GclShEnt,
+    ht_cap: usize,
+    out_sum: *mut GclElfIndexSummary,
+) -> i32 {
+    if out_sum.is_null() || !out_sum.is_aligned() {
+        return 0;
+    }
+    let Some(bytes) = (unsafe { slice_from_raw(cubin, cubin_len) }) else {
+        return 0;
+    };
+    let Some(ht) = (unsafe { slice_from_raw_mut(ht_out, ht_cap) }) else {
+        return 0;
+    };
+    match elf64_index_sections(bytes, ht) {
+        Some(sum) => {
+            unsafe { out_sum.write(sum) };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_elf_extract_kernel_meta(
+    cubin: *const u8,
+    cubin_len: usize,
+    sh_ht: *const GclShEnt,
+    sh_cap: usize,
+    name: *const u8,
+    name_len: usize,
+    out_params: *mut GclKernelParam,
+    max_params: u32,
+    out_meta: *mut GclElfKernelMeta,
+) -> i32 {
+    if out_meta.is_null() || !out_meta.is_aligned() {
+        return 0;
+    }
+    let Some(bytes) = (unsafe { slice_from_raw(cubin, cubin_len) }) else {
+        return 0;
+    };
+    let Some(ht) = (unsafe { slice_from_raw(sh_ht, sh_cap) }) else {
+        return 0;
+    };
+    let Some(nm) = (unsafe { slice_from_raw(name, name_len) }) else {
+        return 0;
+    };
+    let Some(params) = (unsafe { slice_from_raw_mut(out_params, max_params as usize) }) else {
+        return 0;
+    };
+    match elf64_extract_kernel_meta(bytes, ht, nm, params) {
+        Some(meta) => {
+            unsafe { out_meta.write(meta) };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_elf_extract_const_bank(
+    cubin: *const u8,
+    cubin_len: usize,
+    sh_ht: *const GclShEnt,
+    sh_cap: usize,
+    bank_id: u32,
+    out_meta: *mut GclElfConstBankMeta,
+) -> i32 {
+    if out_meta.is_null() || !out_meta.is_aligned() {
+        return 0;
+    }
+    let Some(bytes) = (unsafe { slice_from_raw(cubin, cubin_len) }) else {
+        return 0;
+    };
+    let Some(ht) = (unsafe { slice_from_raw(sh_ht, sh_cap) }) else {
+        return 0;
+    };
+    let meta = elf64_extract_const_bank(bytes, ht, bank_id);
+    unsafe { out_meta.write(meta) };
+    i32::from(meta.found != 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_elf_enum_kernels(
+    cubin: *const u8,
+    cubin_len: usize,
+    start_sec: u32,
+    skip_empty_text: i32,
+    out_entries: *mut GclElfKernelEntry,
+    out_cap: usize,
+    out_next_sec: *mut u32,
+) -> usize {
+    let Some(bytes) = (unsafe { slice_from_raw(cubin, cubin_len) }) else {
+        if !out_next_sec.is_null() && out_next_sec.is_aligned() {
+            unsafe { out_next_sec.write(u32::MAX) };
+        }
+        return 0;
+    };
+    let Some(entries) = (unsafe { slice_from_raw_mut(out_entries, out_cap) }) else {
+        if !out_next_sec.is_null() && out_next_sec.is_aligned() {
+            unsafe { out_next_sec.write(u32::MAX) };
+        }
+        return 0;
+    };
+    let mut next_sec = u32::MAX;
+    let cnt = elf64_enum_kernels(bytes, start_sec, skip_empty_text != 0, entries, &mut next_sec);
+    if !out_next_sec.is_null() && out_next_sec.is_aligned() {
+        unsafe { out_next_sec.write(next_sec) };
+    }
+    cnt
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_fatbin_probe_container(
+    hdr: *const u8,
+    len: usize,
+    out_probe: *mut GclFatbinProbeOut,
+) -> i32 {
+    if out_probe.is_null() || !out_probe.is_aligned() {
+        return 0;
+    }
+    let Some(bytes) = (unsafe { slice_from_raw(hdr, len) }) else {
+        return 0;
+    };
+    let pr = fatbin_probe_container(bytes);
+    unsafe { out_probe.write(pr) };
+    i32::from(pr.format != 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_fatbin_select_cubin_v1v2(
+    fb: *const u8,
+    fb_len: usize,
+    max_arch: u32,
+    lazy_only: i32,
+    out_rec: *mut FatbinRecordInfo,
+) -> i32 {
+    if out_rec.is_null() || !out_rec.is_aligned() {
+        return 0;
+    }
+    let Some(bytes) = (unsafe { slice_from_raw(fb, fb_len) }) else {
+        return 0;
+    };
+    match fatbin_select_cubin_v1v2(bytes, max_arch, lazy_only != 0) {
+        Some(rec) => {
+            unsafe { out_rec.write(rec) };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_fatbin_decompress_lz4_elf(
+    payload: *const u8,
+    payload_len: usize,
+    comp_sz: usize,
+    dst: *mut u8,
+    dst_len: usize,
+) -> i32 {
+    let Some(src) = (unsafe { slice_from_raw(payload, payload_len) }) else {
+        return 0;
+    };
+    let Some(out) = (unsafe { slice_from_raw_mut(dst, dst_len) }) else {
+        return 0;
+    };
+    i32::from(fatbin_decompress_lz4_elf(src, comp_sz, out))
+}
+
+#[cfg(test)]
+mod elf_fatbin_ffi_tests {
+    use super::*;
+    use core::ptr;
+
+    #[test]
+    fn elf_fatbin_and_wfi_ffi_null_guards() {
+        assert_eq!(gcl_cuda_rs_pb_emit_wfi(ptr::null_mut(), 2), 0);
+        let mut wfi = [0u32; 2];
+        assert_eq!(gcl_cuda_rs_pb_emit_wfi(wfi.as_mut_ptr(), 1), 0);
+        assert_eq!(gcl_cuda_rs_pb_emit_wfi(wfi.as_mut_ptr(), 2), 2);
+        assert_eq!(wfi[0], method_hdr(1, 1, 1, 0x110));
+        assert_eq!(wfi[1], 0);
+
+        let mut isum = GclElfIndexSummary::default();
+        assert_eq!(
+            gcl_cuda_rs_elf_index_sections(ptr::null(), 64, ptr::null_mut(), 0, &mut isum),
+            0
+        );
+        assert_eq!(
+            gcl_cuda_rs_elf_index_sections(ptr::null(), 0, ptr::null_mut(), 0, ptr::null_mut()),
+            0
+        );
+
+        let mut km = GclElfKernelMeta::default();
+        assert_eq!(
+            gcl_cuda_rs_elf_extract_kernel_meta(
+                ptr::null(),
+                64,
+                ptr::null(),
+                0,
+                b"k".as_ptr(),
+                1,
+                ptr::null_mut(),
+                0,
+                &mut km
+            ),
+            0
+        );
+
+        let mut cb = GclElfConstBankMeta::default();
+        assert_eq!(
+            gcl_cuda_rs_elf_extract_const_bank(ptr::null(), 64, ptr::null(), 0, 3, &mut cb),
+            0
+        );
+
+        let mut nxt = 0u32;
+        assert_eq!(
+            gcl_cuda_rs_elf_enum_kernels(ptr::null(), 64, 0, 1, ptr::null_mut(), 0, &mut nxt),
+            0
+        );
+        assert_eq!(nxt, u32::MAX);
+
+        let mut pr = GclFatbinProbeOut::default();
+        assert_eq!(gcl_cuda_rs_fatbin_probe_container(ptr::null(), 16, &mut pr), 0);
+        let mut rec = FatbinRecordInfo::default();
+        assert_eq!(gcl_cuda_rs_fatbin_select_cubin_v1v2(ptr::null(), 16, 86, 0, &mut rec), 0);
+        assert_eq!(
+            gcl_cuda_rs_fatbin_decompress_lz4_elf(ptr::null(), 16, 0, ptr::null_mut(), 16),
+            0
+        );
+
+        let mut pcnt = -1i32;
+        assert_eq!(
+            gcl_cuda_rs_mod_func_param_count(0, &mut pcnt),
+            crate::module_mgr::CUDA_ERROR_INVALID_HANDLE
+        );
+        assert_eq!(
+            gcl_cuda_rs_mod_func_param_count(0, ptr::null_mut()),
+            crate::module_mgr::CUDA_ERROR_INVALID_VALUE
+        );
+        let mut poff = 0usize;
+        let mut psz = 0usize;
+        assert_eq!(
+            gcl_cuda_rs_mod_func_param_info(0, 0, &mut poff, &mut psz),
+            crate::module_mgr::CUDA_ERROR_INVALID_HANDLE
+        );
     }
 }

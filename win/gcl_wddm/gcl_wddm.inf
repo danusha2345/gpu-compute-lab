@@ -8,7 +8,7 @@ Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ManufacturerName%
 CatalogFile = gcl_wddm.cat
-DriverVer   = 12/29/2026,3.1.0.0
+DriverVer   = 12/30/2026,3.2.0.0
 PnpLockdown = 1
 
 [DestinationDirs]

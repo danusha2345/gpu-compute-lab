@@ -61,6 +61,7 @@ fn write_channel_state(
     compute_class: u32,
     lmem_va: u64,
     lmem_per_tpc: u64,
+    lmem_max_sm_count: u32,
     has_tex_pool: bool,
     tsc_va: u64,
     tic_va: u64,
@@ -75,13 +76,22 @@ fn write_channel_state(
     w.push(0);
     w.push(0xff00_0000);
     if lmem_va != 0 {
+        let sm_cnt = if lmem_max_sm_count != 0 {
+            lmem_max_sm_count & 0x1ff
+        } else {
+            0xff
+        };
         w.push(hdr(SUBCH_COMPUTE, 1, 2, 0x790));
         w.push(((lmem_va >> 32) as u32) & 0x1_ffff);
         w.push(lmem_va as u32);
         w.push(hdr(SUBCH_COMPUTE, 1, 3, 0x2e4));
         w.push(((lmem_per_tpc >> 32) as u32) & 0xff);
         w.push(lmem_per_tpc as u32);
-        w.push(0xff);
+        w.push(sm_cnt);
+    } else if lmem_max_sm_count != 0 {
+        // Explicit MAX_SM_COUNT restore (e.g. 0xff) after releasing a throttled high-LMEM pool.
+        w.push(hdr(SUBCH_COMPUTE, 1, 1, 0x2ec));
+        w.push(lmem_max_sm_count & 0x1ff);
     }
     if has_tex_pool {
         w.push(hdr(SUBCH_COMPUTE, 1, 3, 0x155c));
@@ -99,14 +109,15 @@ fn write_channel_state(
     }
 }
 
-/// Encodes standalone GR channel state setup (`GclEmitChannelState`).
+/// Encodes standalone GR channel state setup (`GclEmitChannelState`) with optional `MAX_SM_COUNT`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gcl_hw_emit_channel_state(
+pub unsafe extern "C" fn gcl_hw_emit_channel_state_ex(
     out: *mut u32,
     cap: usize,
     compute_class: u32,
     lmem_va: u64,
     lmem_per_tpc: u64,
+    lmem_max_sm_count: u32,
     has_tex_pool: u32,
     tsc_va: u64,
     tic_va: u64,
@@ -121,6 +132,7 @@ pub unsafe extern "C" fn gcl_hw_emit_channel_state(
         compute_class,
         lmem_va,
         lmem_per_tpc,
+        lmem_max_sm_count,
         has_tex_pool != 0,
         tsc_va,
         tic_va,
@@ -128,9 +140,36 @@ pub unsafe extern "C" fn gcl_hw_emit_channel_state(
     w.len() as u32
 }
 
-/// Encodes optional CE2 acquire, optional GR channel state, and QMD launch (`GclEmitComputePush`).
+/// Encodes standalone GR channel state setup (`GclEmitChannelState`).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn gcl_hw_emit_compute_push(
+pub unsafe extern "C" fn gcl_hw_emit_channel_state(
+    out: *mut u32,
+    cap: usize,
+    compute_class: u32,
+    lmem_va: u64,
+    lmem_per_tpc: u64,
+    has_tex_pool: u32,
+    tsc_va: u64,
+    tic_va: u64,
+) -> u32 {
+    unsafe {
+        gcl_hw_emit_channel_state_ex(
+            out,
+            cap,
+            compute_class,
+            lmem_va,
+            lmem_per_tpc,
+            0,
+            has_tex_pool,
+            tsc_va,
+            tic_va,
+        )
+    }
+}
+
+/// Encodes optional CE2 acquire, optional GR channel state (with `MAX_SM_COUNT`), and QMD launch.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_hw_emit_compute_push_ex(
     out: *mut u32,
     cap: usize,
     need_ce2_acq: u32,
@@ -140,6 +179,7 @@ pub unsafe extern "C" fn gcl_hw_emit_compute_push(
     compute_class: u32,
     lmem_va: u64,
     lmem_per_tpc: u64,
+    lmem_max_sm_count: u32,
     has_tex_pool: u32,
     tsc_va: u64,
     tic_va: u64,
@@ -164,6 +204,7 @@ pub unsafe extern "C" fn gcl_hw_emit_compute_push(
             compute_class,
             lmem_va,
             lmem_per_tpc,
+            lmem_max_sm_count,
             has_tex_pool != 0,
             tsc_va,
             tic_va,
@@ -174,6 +215,43 @@ pub unsafe extern "C" fn gcl_hw_emit_compute_push(
     w.push(hdr(SUBCH_COMPUTE, 1, 1, 0x2c0));
     w.push(3);
     w.len() as u32
+}
+
+/// Encodes optional CE2 acquire, optional GR channel state, and QMD launch (`GclEmitComputePush`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_hw_emit_compute_push(
+    out: *mut u32,
+    cap: usize,
+    need_ce2_acq: u32,
+    va_ce2_sem: u64,
+    ce2_tag: u32,
+    need_state: u32,
+    compute_class: u32,
+    lmem_va: u64,
+    lmem_per_tpc: u64,
+    has_tex_pool: u32,
+    tsc_va: u64,
+    tic_va: u64,
+    va_qmd: u64,
+) -> u32 {
+    unsafe {
+        gcl_hw_emit_compute_push_ex(
+            out,
+            cap,
+            need_ce2_acq,
+            va_ce2_sem,
+            ce2_tag,
+            need_state,
+            compute_class,
+            lmem_va,
+            lmem_per_tpc,
+            0,
+            has_tex_pool,
+            tsc_va,
+            tic_va,
+            va_qmd,
+        )
+    }
 }
 
 /// Encodes CE linear DMA copy pushbuffer chunks (<=64 MiB each) + semaphore release (+ optional WFI).
@@ -364,6 +442,41 @@ mod tests {
         assert_eq!(buf[8], hdr(1, 1, 2, 0x790));
         assert_eq!(buf[15], hdr(1, 1, 3, 0x155c));
         assert_eq!(buf[25], hdr(1, 1, 1, 0x1424));
+    }
+
+    #[test]
+    fn channel_state_throttled_max_sm_count_and_restore() {
+        let mut buf = [0u32; 32];
+        // Throttled 1-SM aliased high-LMEM mode
+        let n = unsafe {
+            gcl_hw_emit_channel_state_ex(
+                buf.as_mut_ptr(),
+                32,
+                0xc7c0,
+                0x0400_0000_0000,
+                0x0c_0000_0000,
+                1,
+                0,
+                0,
+                0,
+            )
+        };
+        assert_eq!(n, 15);
+        assert_eq!(buf[8], hdr(1, 1, 2, 0x790));
+        assert_eq!(buf[9], 0x400); // 4 TiB >> 32
+        assert_eq!(buf[10], 0);
+        assert_eq!(buf[11], hdr(1, 1, 3, 0x2e4));
+        assert_eq!(buf[12], 0x0c); // 48 GiB >> 32
+        assert_eq!(buf[13], 0);
+        assert_eq!(buf[14], 1); // MAX_SM_COUNT = 1
+
+        // Explicit restore of MAX_SM_COUNT = 0xff when lmem_va == 0
+        let nr = unsafe {
+            gcl_hw_emit_channel_state_ex(buf.as_mut_ptr(), 32, 0xc7c0, 0, 0, 0xff, 0, 0, 0)
+        };
+        assert_eq!(nr, 10);
+        assert_eq!(buf[8], hdr(1, 1, 1, 0x2ec));
+        assert_eq!(buf[9], 0xff);
     }
 
     #[test]

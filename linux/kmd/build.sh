@@ -32,6 +32,7 @@ cp "$REPO_ROOT/win/gcl_kmdf/gcl_hw.h" \
 cp "$REPO_ROOT/kernel/"*.rs "$BUILD_DIR/rs/"
 cp "$REPO_ROOT/kernel/"*.sm86 "$BUILD_DIR/rs/" 2>/dev/null || true
 cp "$REPO_ROOT/kernel/gcl_rs.h" "$BUILD_DIR/gcl_rs.h"
+cp "$REPO_ROOT/kernel/gpu_unlock_gates.h" "$BUILD_DIR/gpu_unlock_gates.h"
 
 # 4. Adapt staged gcl_hw.h, gcl_hw.c & gcl_rs.h in $BUILD_DIR for Linux GCC + SMAP
 python3 - "$BUILD_DIR/gcl_hw.h" "$BUILD_DIR/gcl_hw.c" "$BUILD_DIR/gcl_rs.h" <<'PY'
@@ -133,6 +134,7 @@ PY
 # 5. Build Linux kernel module against running kernel headers
 KVER="${GCL_KVER:-$(uname -r)}"
 sed -i 's|../../../kernel/gcl_rs.h|../gcl_rs.h|g' "$BUILD_DIR/gpu_unlock/unlock_610.c"
+sed -i 's|../../../kernel/gpu_unlock_gates.h|../gpu_unlock_gates.h|g' "$BUILD_DIR/gpu_unlock/unlock_610.c"
 make -C "/lib/modules/$KVER/build" M="$BUILD_DIR" modules
 
 # 6. Verify module and copy artifact

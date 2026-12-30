@@ -6211,3 +6211,706 @@ pub extern "C" fn gcl_cuda_rs_memcpy2d_ce_disjoint(
 ) -> i32 {
     if crate::cuda_helpers::memcpy2d_ce_disjoint(sd, dd, sp, dp, w, h) { 1 } else { 0 }
 }
+
+
+/* ==================== Track 3 FFI: Stack Limit, QPC Prof, Host/UVA Pins & Helpers ==================== */
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ctx_clamp_stack_limit(value: usize) -> usize {
+    crate::cuda_helpers::clamp_stack_limit(value)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ctx_set_stack_limit(ctx_key: u64, value: usize) -> usize {
+    crate::cuda_helpers::CTX_STACK_LIMITS.lock().set(ctx_key, value)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ctx_get_stack_limit(ctx_key: u64) -> usize {
+    crate::cuda_helpers::CTX_STACK_LIMITS.lock().get(ctx_key)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_ctx_clear_stack_limit(ctx_key: u64) {
+    crate::cuda_helpers::CTX_STACK_LIMITS.lock().clear(ctx_key);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_func_set_unbounded_stack(
+    func_handle: u64,
+    mod_handle: u64,
+    is_unbounded: i32,
+) {
+    crate::cuda_helpers::UNBOUNDED_STACK_FUNCS
+        .lock()
+        .set(func_handle, mod_handle, is_unbounded != 0);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_func_clear_mod_unbounded_stack(mod_handle: u64) {
+    crate::cuda_helpers::UNBOUNDED_STACK_FUNCS
+        .lock()
+        .clear_module(mod_handle);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_effective_func_lmem(
+    fn_lmem: u32,
+    func_handle: u64,
+    ctx_key: u64,
+) -> u32 {
+    crate::cuda_helpers::effective_func_lmem(fn_lmem, func_handle, ctx_key)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_qpc_inc(id: u32, delta: i64) {
+    crate::cuda_helpers::QPC_PROF.lock().inc(id, delta);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_qpc_add_timed(kind: u32, extra: i64, ticks: i64) -> i64 {
+    crate::cuda_helpers::QPC_PROF.lock().add_timed(kind, extra, ticks)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_qpc_inc_aux_kind(aux_kind: u32) {
+    crate::cuda_helpers::QPC_PROF.lock().inc_aux_kind(aux_kind);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_qpc_record_sync(
+    bkt: i32,
+    why_cstr: *const u8,
+    via_um: i32,
+    dt: i64,
+) -> i64 {
+    let why = if why_cstr.is_null() {
+        &[][..]
+    } else {
+        let mut n = 0usize;
+        while n < 64 && unsafe { *why_cstr.add(n) } != 0 {
+            n += 1;
+        }
+        unsafe { core::slice::from_raw_parts(why_cstr, n) }
+    };
+    crate::cuda_helpers::QPC_PROF
+        .lock()
+        .record_sync(bkt, why, via_um, dt)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_qpc_record_apw(nb: i64, hr_milli: i64) {
+    crate::cuda_helpers::QPC_PROF.lock().record_apw(nb, hr_milli);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_qpc_record_l2p(val: i64) {
+    crate::cuda_helpers::QPC_PROF.lock().record_l2p(val);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_qpc_format_report(
+    pid: u32,
+    w32_on: i32,
+    freq: i64,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> usize {
+    if out_buf.is_null() || out_cap == 0 {
+        return 0;
+    }
+    let slice = unsafe { core::slice::from_raw_parts_mut(out_buf, out_cap) };
+    crate::cuda_helpers::QPC_PROF
+        .lock()
+        .format_report(pid, w32_on, freq, slice)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_host_pin_record(
+    host: u64,
+    req_len: usize,
+    alloc_len: usize,
+    owner_dev: i32,
+    flags: u32,
+    is_valloc: i32,
+) -> i32 {
+    crate::cuda_helpers::HOST_PINS
+        .lock()
+        .record(host, req_len, alloc_len, owner_dev, flags, is_valloc != 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_host_pin_remove(
+    host: u64,
+    caller_only: i32,
+    out_shadows64: *mut u64,
+) -> i32 {
+    let mut sh = [0u64; crate::cuda_helpers::HOST_PIN_DEVS];
+    let rc = crate::cuda_helpers::HOST_PINS
+        .lock()
+        .remove(host, caller_only != 0, &mut sh);
+    if !out_shadows64.is_null() {
+        let dst = unsafe { core::slice::from_raw_parts_mut(out_shadows64, crate::cuda_helpers::HOST_PIN_DEVS) };
+        dst.copy_from_slice(&sh);
+    }
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_host_pin_lookup_dev(
+    ptr: u64,
+    cur_dev: i32,
+    out: *mut crate::cuda_helpers::HostPinLookup,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    match crate::cuda_helpers::HOST_PINS.lock().lookup_for_dev(ptr, cur_dev) {
+        Some(v) => {
+            unsafe { *out = v };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_host_pin_commit_shadow(
+    slot: i32,
+    base_host: u64,
+    dev: i32,
+    new_shadow: u64,
+) -> u64 {
+    crate::cuda_helpers::HOST_PINS
+        .lock()
+        .commit_shadow(slot, base_host, dev, new_shadow)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_host_pin_get_flags(ptr: u64, out_flags: *mut u32) -> i32 {
+    if out_flags.is_null() {
+        return 0;
+    }
+    match crate::cuda_helpers::HOST_PINS.lock().get_flags(ptr) {
+        Some(f) => {
+            unsafe { *out_flags = f };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_uva_pin_clear() {
+    crate::cuda_helpers::UVA_PINS.lock().clear();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_uva_pin_hi_idx() -> i32 {
+    crate::cuda_helpers::UVA_PINS.lock().hi_idx()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_uva_pin_find_free() -> i32 {
+    crate::cuda_helpers::UVA_PINS.lock().find_free_slot()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_uva_pin_insert(
+    slot: u32,
+    dev: i32,
+    host: u64,
+    len: usize,
+    gpu_va: u64,
+    flags: u32,
+) -> i32 {
+    if crate::cuda_helpers::UVA_PINS.lock().insert(slot, dev, host, len, gpu_va, flags) { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_uva_pin_remove(slot: u32) {
+    crate::cuda_helpers::UVA_PINS.lock().remove_slot(slot);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_uva_pin_update_flags(
+    dev: i32,
+    host: u64,
+    len: usize,
+    add_flags: u32,
+    out: *mut crate::cuda_helpers::UvaPinInfo,
+) -> i32 {
+    match crate::cuda_helpers::UVA_PINS.lock().update_existing_flags(dev, host, len, add_flags) {
+        Some(v) => {
+            if !out.is_null() {
+                unsafe { *out = v };
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_uva_pin_find_next_host(
+    host: u64,
+    start_slot: u32,
+    out: *mut crate::cuda_helpers::UvaPinInfo,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    match crate::cuda_helpers::UVA_PINS.lock().find_next_for_host(host, start_slot) {
+        Some(v) => {
+            unsafe { *out = v };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_uva_pin_find_portable_base(
+    base_host: u64,
+    flags_mask: u32,
+    out: *mut crate::cuda_helpers::UvaPinInfo,
+) -> i32 {
+    match crate::cuda_helpers::UVA_PINS.lock().find_portable_by_base(base_host, flags_mask) {
+        Some(v) => {
+            if !out.is_null() {
+                unsafe { *out = v };
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_uva_pin_find_containing(
+    ptr: u64,
+    exclude_dev: i32,
+    require_portable: i32,
+    out_in_any: *mut i32,
+    out: *mut crate::cuda_helpers::UvaPinInfo,
+) -> i32 {
+    let (in_any, opt) = crate::cuda_helpers::UVA_PINS
+        .lock()
+        .find_containing(ptr, exclude_dev, require_portable != 0);
+    if !out_in_any.is_null() {
+        unsafe { *out_in_any = if in_any { 1 } else { 0 } };
+    }
+    match opt {
+        Some(v) => {
+            if !out.is_null() {
+                unsafe { *out = v };
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_uva_pin_get_flags(ptr: u64, out_flags: *mut u32) -> i32 {
+    if out_flags.is_null() {
+        return 0;
+    }
+    match crate::cuda_helpers::UVA_PINS.lock().get_flags(ptr) {
+        Some(f) => {
+            unsafe { *out_flags = f };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_uva_pin_stream_flag_lookup(
+    dev: i32,
+    addr: u64,
+    width: usize,
+    out_hp: *mut u64,
+) -> i32 {
+    let (rc, hp) = crate::cuda_helpers::UVA_PINS.lock().stream_flag_lookup(dev, addr, width);
+    if rc == 1 && !out_hp.is_null() {
+        unsafe { *out_hp = hp };
+    }
+    rc
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_parse_kmdf_index(val_cstr: *const u8) -> i32 {
+    if val_cstr.is_null() {
+        return crate::cuda_helpers::parse_kmdf_index(None);
+    }
+    let mut n = 0usize;
+    while n < 16 && unsafe { *val_cstr.add(n) } != 0 {
+        n += 1;
+    }
+    let s = unsafe { core::slice::from_raw_parts(val_cstr, n) };
+    crate::cuda_helpers::parse_kmdf_index(Some(s))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_host_arg_selected(
+    table_cstr: *const u8,
+    name_cstr: *const u8,
+    ordinal: u32,
+) -> i32 {
+    if table_cstr.is_null() || name_cstr.is_null() {
+        return 0;
+    }
+    let mut tn = 0usize;
+    while tn < 4096 && unsafe { *table_cstr.add(tn) } != 0 {
+        tn += 1;
+    }
+    let mut nn = 0usize;
+    while nn < 512 && unsafe { *name_cstr.add(nn) } != 0 {
+        nn += 1;
+    }
+    let tbl = unsafe { core::slice::from_raw_parts(table_cstr, tn) };
+    let nm = unsafe { core::slice::from_raw_parts(name_cstr, nn) };
+    if crate::cuda_helpers::host_arg_selected(tbl, nm, ordinal) { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_format_hang_diag(
+    tag_cstr: *const u8,
+    regs_56: *const u64,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> usize {
+    if regs_56.is_null() || out_buf.is_null() || out_cap == 0 {
+        return 0;
+    }
+    let tag = if tag_cstr.is_null() {
+        "?"
+    } else {
+        let mut n = 0usize;
+        while n < 32 && unsafe { *tag_cstr.add(n) } != 0 {
+            n += 1;
+        }
+        core::str::from_utf8(unsafe { core::slice::from_raw_parts(tag_cstr, n) }).unwrap_or("?")
+    };
+    let flat = unsafe { core::slice::from_raw_parts(regs_56, 56) };
+    let mut regs = [[0u64; 8]; 7];
+    for r in 0..7 {
+        regs[r].copy_from_slice(&flat[r * 8..(r + 1) * 8]);
+    }
+    let out = unsafe { core::slice::from_raw_parts_mut(out_buf, out_cap) };
+    crate::cuda_helpers::format_hang_diag(tag, &regs, out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_error_name(err: i32) -> *const u8 {
+    crate::cuda_helpers::cuda_error_name_cstr(err).as_ptr()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_error_string(err: i32) -> *const u8 {
+    crate::cuda_helpers::cuda_error_string_cstr(err).as_ptr()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_pack_fuse_read_launch(
+    src_va: u64,
+    dst_va: u64,
+    len: u64,
+    out: *mut crate::cuda_helpers::FuseReadLaunch,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    match crate::cuda_helpers::pack_fuse_read_launch(src_va, dst_va, len) {
+        Some(v) => {
+            unsafe { *out = v };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_validate_zero_memset_fuse(
+    kind: u8,
+    uc: u8,
+    val32: u32,
+    len: u64,
+    h: u32,
+    dst_va: u64,
+    max_zero_bytes: u64,
+) -> u64 {
+    crate::cuda_helpers::validate_zero_memset_fuse(kind, uc, val32, len, h, dst_va, max_zero_bytes)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_plan_memcpy2d_host_ce(
+    width: usize,
+    height: usize,
+    sp: usize,
+    dp: usize,
+    is_h2d: i32,
+    max_stg_bytes: usize,
+    out: *mut crate::cuda_helpers::Memcpy2dHostCePlan,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let p = crate::cuda_helpers::plan_memcpy2d_host_ce(width, height, sp, dp, is_h2d != 0, max_stg_bytes);
+    unsafe { *out = p };
+    p.eligible as i32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_mem_advise_apply(
+    advice: i32,
+    device: i32,
+    io_read_mostly: *mut i32,
+    io_pref_loc: *mut i32,
+) {
+    if io_read_mostly.is_null() || io_pref_loc.is_null() {
+        return;
+    }
+    let mut rm = unsafe { *io_read_mostly };
+    let mut pl = unsafe { *io_pref_loc };
+    crate::cuda_helpers::mem_advise_apply(advice, device, &mut rm, &mut pl);
+    unsafe {
+        *io_read_mostly = rm;
+        *io_pref_loc = pl;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_mem_range_get_attr(
+    attribute: i32,
+    has_buf: i32,
+    read_mostly: i32,
+    pref_loc: i32,
+    buf_dev: i32,
+    cur_dev: i32,
+) -> i32 {
+    crate::cuda_helpers::mem_range_get_attr(
+        attribute,
+        has_buf != 0,
+        read_mostly,
+        pref_loc,
+        buf_dev,
+        cur_dev,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_occ_best_block_const(
+    max_thr: i32,
+    max_blk: i32,
+    max_smem: i32,
+    regs: u32,
+    static_smem: u32,
+    dyn_smem: u64,
+    block_limit: i32,
+    sm_count: i32,
+    out_min_grid: *mut i32,
+    out_block_size: *mut i32,
+) {
+    let (mg, bs) = crate::cuda_helpers::occ_best_block_size_const(
+        max_thr, max_blk, max_smem, regs, static_smem, dyn_smem, block_limit, sm_count,
+    );
+    if !out_min_grid.is_null() {
+        unsafe { *out_min_grid = mg };
+    }
+    if !out_block_size.is_null() {
+        unsafe { *out_block_size = bs };
+    }
+}
+
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_hist_push_batch(
+    tag: u32,
+    items: *const crate::cuda_helpers::HistItem,
+    count: u32,
+) {
+    if items.is_null() || count == 0 {
+        return;
+    }
+    let n = (count as usize).min(32);
+    let slice = unsafe { core::slice::from_raw_parts(items, n) };
+    crate::cuda_helpers::HIST_BATCH.lock().push_batch(tag, slice);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_hist_get_slot_hdr(
+    rel: u32,
+    out_tag: *mut u32,
+    out_n: *mut u32,
+) {
+    let (tag, n) = crate::cuda_helpers::HIST_BATCH.lock().get_slot_hdr(rel);
+    if !out_tag.is_null() {
+        unsafe { *out_tag = tag };
+    }
+    if !out_n.is_null() {
+        unsafe { *out_n = n };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_hist_get_item(
+    rel: u32,
+    k: u32,
+    out: *mut crate::cuda_helpers::HistItem,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    match crate::cuda_helpers::HIST_BATCH.lock().get_item(rel, k) {
+        Some(it) => {
+            unsafe { *out = it };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_peer_stat_record(
+    path: u32,
+    src: i32,
+    dst: i32,
+    len: u64,
+    out_calls: *mut u64,
+    out_bytes: *mut u64,
+) -> i32 {
+    let (should_log, calls, bytes) = crate::cuda_helpers::PEER_STATS
+        .lock()
+        .record(path, src, dst, len);
+    if !out_calls.is_null() {
+        unsafe { *out_calls = calls };
+    }
+    if !out_bytes.is_null() {
+        unsafe { *out_bytes = bytes };
+    }
+    if should_log { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_watch_va_check_fused(
+    watch_va: u64,
+    prog_id: u32,
+    param_bytes: u32,
+    params: *const u8,
+    params_len: usize,
+    out_src: *mut u64,
+    out_dst: *mut u64,
+    out_len: *mut u64,
+) -> i32 {
+    if params.is_null() || params_len == 0 {
+        return 0;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(params, params_len) };
+    match crate::cuda_helpers::watch_va_check_fused(watch_va, prog_id, param_bytes, slice) {
+        Some((s, d, l)) => {
+            if !out_src.is_null() { unsafe { *out_src = s }; }
+            if !out_dst.is_null() { unsafe { *out_dst = d }; }
+            if !out_len.is_null() { unsafe { *out_len = l }; }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_parse_peer_env(no_peer_first: u8, en_peer_first: u8) -> i32 {
+    crate::cuda_helpers::parse_peer_env_override(no_peer_first, en_peer_first)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_h2d_pp_chunk(byte_count: usize, ring_bank: usize) -> usize {
+    crate::cuda_helpers::h2d_pp_chunk(byte_count, ring_bank)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_graph_aux_async_h2d_ok(
+    um_ready: i32,
+    push_va: u64,
+    dst: u64,
+    len: u64,
+    w32_on: i32,
+) -> i32 {
+    if crate::cuda_helpers::graph_aux_async_h2d_ok(um_ready != 0, push_va, dst, len, w32_on != 0) {
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_graph_aux_memset_2d_rows(
+    kind: u8,
+    h: u32,
+    sp: u32,
+    w: u32,
+) -> u32 {
+    crate::cuda_helpers::graph_aux_memset_2d_rows(kind, h, sp, w)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_jit_guard_action(
+    total_kernels: u32,
+    accepted: u32,
+    rejected: u32,
+    prefer_cand: i32,
+) -> u32 {
+    crate::cuda_helpers::jit_guard_action(total_kernels, accepted, rejected, prefer_cand != 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_is_gpu_va_range(va: u64) -> i32 {
+    if crate::cuda_helpers::is_gpu_va_range(va) { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_format_hw_status(
+    rep_8: *const u64,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> usize {
+    if rep_8.is_null() || out_buf.is_null() || out_cap == 0 {
+        return 0;
+    }
+    let flat = unsafe { core::slice::from_raw_parts(rep_8, 8) };
+    let mut rep = [0u64; 8];
+    rep.copy_from_slice(flat);
+    let out = unsafe { core::slice::from_raw_parts_mut(out_buf, out_cap) };
+    crate::cuda_helpers::format_hw_status_line(&rep, out)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_format_prof_summary(
+    vals_12: *const u64,
+    ops: *const u64,
+    ops_len: usize,
+    order: *const u32,
+    order_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> usize {
+    if vals_12.is_null() || out_buf.is_null() || out_cap == 0 {
+        return 0;
+    }
+    let vf = unsafe { core::slice::from_raw_parts(vals_12, 12) };
+    let mut vals = [0u64; 12];
+    vals.copy_from_slice(vf);
+    let ops_sl = if ops.is_null() || ops_len == 0 {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(ops, ops_len) }
+    };
+    let ord_sl = if order.is_null() || order_len == 0 {
+        &[][..]
+    } else {
+        unsafe { core::slice::from_raw_parts(order, order_len) }
+    };
+    let out = unsafe { core::slice::from_raw_parts_mut(out_buf, out_cap) };
+    crate::cuda_helpers::format_prof_summary(&vals, ops_sl, ord_sl, out)
+}

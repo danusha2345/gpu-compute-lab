@@ -885,11 +885,11 @@ pub fn scan_dag_header(
     Some((used_sem_mask, push_words, push_bytes))
 }
 
-/// Emits the complete DAG pushbuffer (`GclHwGraphBuild` lines 4477–4575).
+/// Emits the complete DAG pushbuffer (`GclHwGraphBuild` lines 4477–4575) with explicit `MAX_SM_COUNT`.
 ///
 /// Returns `Some((words_written, lmem_patch_off))` or `None` on overflow.
 #[allow(clippy::too_many_arguments)]
-pub fn emit_dag_pushbuf(
+pub fn emit_dag_pushbuf_ex(
     out: &mut [u32],
     rep3: &[u64],
     node_qmd_off: &[u32],
@@ -900,6 +900,7 @@ pub fn emit_dag_pushbuf(
     compute_class: u32,
     lmem_va: u64,
     lmem_per_tpc: u64,
+    lmem_max_sm_count: u32,
     has_tex: bool,
     tex_gen: u32,
     tsc_va: u64,
@@ -927,6 +928,11 @@ pub fn emit_dag_pushbuf(
         w.push(0);
         w.push(0xFF00_0000);
         if lmem_va != 0 {
+            let sm_cnt = if lmem_max_sm_count != 0 {
+                lmem_max_sm_count & 0x1FF
+            } else {
+                0xFF
+            };
             lmem_patch_off = w.nw as u32;
             w.push(method_hdr(SUBCH_COMPUTE, 1, 2, 0x790));
             w.push(((lmem_va >> 32) as u32) & 0x1_FFFF);
@@ -934,7 +940,7 @@ pub fn emit_dag_pushbuf(
             w.push(method_hdr(SUBCH_COMPUTE, 1, 3, 0x2E4));
             w.push(((lmem_per_tpc >> 32) as u32) & 0xFF);
             w.push(lmem_per_tpc as u32);
-            w.push(0xFF);
+            w.push(sm_cnt);
         }
         if has_tex {
             w.push(method_hdr(SUBCH_COMPUTE, 1, 3, 0x155C));
@@ -1027,6 +1033,43 @@ pub fn emit_dag_pushbuf(
     } else {
         Some((w.nw as u32, lmem_patch_off))
     }
+}
+
+/// Emits the complete DAG pushbuffer (`GclHwGraphBuild` lines 4477–4575) with default `MAX_SM_COUNT = 0xFF`.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn emit_dag_pushbuf(
+    out: &mut [u32],
+    rep3: &[u64],
+    node_qmd_off: &[u32],
+    base_va: u64,
+    dag_sem_base: u64,
+    used_sem_mask: u32,
+    emit_state: bool,
+    compute_class: u32,
+    lmem_va: u64,
+    lmem_per_tpc: u64,
+    has_tex: bool,
+    tex_gen: u32,
+    tsc_va: u64,
+    tic_va: u64,
+) -> Option<(u32, u32)> {
+    emit_dag_pushbuf_ex(
+        out,
+        rep3,
+        node_qmd_off,
+        base_va,
+        dag_sem_base,
+        used_sem_mask,
+        emit_state,
+        compute_class,
+        lmem_va,
+        lmem_per_tpc,
+        0,
+        has_tex,
+        tex_gen,
+        tsc_va,
+        tic_va,
+    )
 }
 
 /// Decodes raw BAR0 telemetry registers into the 6-`u64` ioctl reply array.
@@ -1122,13 +1165,14 @@ pub fn emit_sem_execute(out: &mut [u32], va: u64, payload: u32, flags: u32) -> u
     6
 }
 
-/// Patches the LMEM base/per-TPC words inside a cached DAG pushbuffer (`gcl_hw.c:4952-4961`).
-pub fn patch_dag_lmem(
+/// Patches the LMEM base, per-TPC size, and `MAX_SM_COUNT` words inside a cached DAG pushbuffer.
+pub fn patch_dag_lmem_ex(
     pb: &mut [u32],
     push_words: u32,
     patch_off: u32,
     lmem_va: u64,
     lmem_per_tpc: u64,
+    lmem_max_sm_count: u32,
 ) -> bool {
     if patch_off == 0 || lmem_va == 0 {
         return false;
@@ -1139,12 +1183,30 @@ pub fn patch_dag_lmem(
     if end > push_words || (end as usize) > pb.len() {
         return false;
     }
+    let sm_cnt = if lmem_max_sm_count != 0 {
+        lmem_max_sm_count & 0x1FF
+    } else {
+        0xFF
+    };
     let base = patch_off as usize;
     set_u32(pb, base.saturating_add(1), ((lmem_va >> 32) as u32) & 0x1_FFFF);
     set_u32(pb, base.saturating_add(2), lmem_va as u32);
     set_u32(pb, base.saturating_add(4), ((lmem_per_tpc >> 32) as u32) & 0xFF);
     set_u32(pb, base.saturating_add(5), lmem_per_tpc as u32);
+    set_u32(pb, base.saturating_add(6), sm_cnt);
     true
+}
+
+/// Patches the LMEM base/per-TPC words inside a cached DAG pushbuffer (`gcl_hw.c:4952-4961`).
+#[allow(dead_code)]
+pub fn patch_dag_lmem(
+    pb: &mut [u32],
+    push_words: u32,
+    patch_off: u32,
+    lmem_va: u64,
+    lmem_per_tpc: u64,
+) -> bool {
+    patch_dag_lmem_ex(pb, push_words, patch_off, lmem_va, lmem_per_tpc, 0)
 }
 
 /// Finds a contiguous run of `need_bits` clear bits starting at `hint` (wrapping once to 0).
@@ -1421,6 +1483,29 @@ pub unsafe extern "C" fn gcl_rs_pb_emit_sem_execute(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_rs_pb_patch_dag_lmem_ex(
+    pb: *mut u32,
+    push_words: u32,
+    patch_off: u32,
+    lmem_va: u64,
+    lmem_per_tpc: u64,
+    lmem_max_sm_count: u32,
+) -> u32 {
+    if pb.is_null() || !pb.is_aligned() || push_words == 0 {
+        return 0;
+    }
+    let slice = unsafe { core::slice::from_raw_parts_mut(pb, push_words as usize) };
+    u32::from(patch_dag_lmem_ex(
+        slice,
+        push_words,
+        patch_off,
+        lmem_va,
+        lmem_per_tpc,
+        lmem_max_sm_count,
+    ))
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_rs_pb_patch_dag_lmem(
     pb: *mut u32,
     push_words: u32,
@@ -1428,11 +1513,7 @@ pub unsafe extern "C" fn gcl_rs_pb_patch_dag_lmem(
     lmem_va: u64,
     lmem_per_tpc: u64,
 ) -> u32 {
-    if pb.is_null() || !pb.is_aligned() || push_words == 0 {
-        return 0;
-    }
-    let slice = unsafe { core::slice::from_raw_parts_mut(pb, push_words as usize) };
-    u32::from(patch_dag_lmem(slice, push_words, patch_off, lmem_va, lmem_per_tpc))
+    unsafe { gcl_rs_pb_patch_dag_lmem_ex(pb, push_words, patch_off, lmem_va, lmem_per_tpc, 0) }
 }
 
 #[unsafe(no_mangle)]
@@ -1633,6 +1714,65 @@ pub unsafe extern "C" fn gcl_rs_dag_scan_header(
 
 #[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_rs_dag_emit_pushbuf_ex(
+    out: *mut u32,
+    out_cap_words: u32,
+    rep3: *const u64,
+    node_qmd_off: *const u32,
+    count: u32,
+    base_va: u64,
+    dag_sem_base: u64,
+    used_sem_mask: u32,
+    emit_state: u32,
+    compute_class: u32,
+    lmem_va: u64,
+    lmem_per_tpc: u64,
+    lmem_max_sm_count: u32,
+    has_tex: u32,
+    tex_gen: u32,
+    tsc_va: u64,
+    tic_va: u64,
+    out_lmem_patch_off: *mut u32,
+) -> u32 {
+    if out.is_null() || !out.is_aligned() || rep3.is_null() || !rep3.is_aligned()
+        || node_qmd_off.is_null() || !node_qmd_off.is_aligned() || out_cap_words == 0
+    {
+        return 0;
+    }
+    let out_s = unsafe { core::slice::from_raw_parts_mut(out, out_cap_words as usize) };
+    let r_s = unsafe { core::slice::from_raw_parts(rep3, count as usize) };
+    let q_s = unsafe { core::slice::from_raw_parts(node_qmd_off, count as usize) };
+    match emit_dag_pushbuf_ex(
+        out_s,
+        r_s,
+        q_s,
+        base_va,
+        dag_sem_base,
+        used_sem_mask,
+        emit_state != 0,
+        compute_class,
+        lmem_va,
+        lmem_per_tpc,
+        lmem_max_sm_count,
+        has_tex != 0,
+        tex_gen,
+        tsc_va,
+        tic_va,
+    ) {
+        Some((nw, patch_off)) => {
+            if !out_lmem_patch_off.is_null() && out_lmem_patch_off.is_aligned() {
+                unsafe {
+                    out_lmem_patch_off.write(patch_off);
+                }
+            }
+            nw
+        }
+        None => 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn gcl_rs_dag_emit_pushbuf(
     out: *mut u32,
     out_cap_words: u32,
@@ -1652,39 +1792,27 @@ pub unsafe extern "C" fn gcl_rs_dag_emit_pushbuf(
     tic_va: u64,
     out_lmem_patch_off: *mut u32,
 ) -> u32 {
-    if out.is_null() || !out.is_aligned() || rep3.is_null() || !rep3.is_aligned()
-        || node_qmd_off.is_null() || !node_qmd_off.is_aligned() || out_cap_words == 0
-    {
-        return 0;
-    }
-    let out_s = unsafe { core::slice::from_raw_parts_mut(out, out_cap_words as usize) };
-    let r_s = unsafe { core::slice::from_raw_parts(rep3, count as usize) };
-    let q_s = unsafe { core::slice::from_raw_parts(node_qmd_off, count as usize) };
-    match emit_dag_pushbuf(
-        out_s,
-        r_s,
-        q_s,
-        base_va,
-        dag_sem_base,
-        used_sem_mask,
-        emit_state != 0,
-        compute_class,
-        lmem_va,
-        lmem_per_tpc,
-        has_tex != 0,
-        tex_gen,
-        tsc_va,
-        tic_va,
-    ) {
-        Some((nw, patch_off)) => {
-            if !out_lmem_patch_off.is_null() && out_lmem_patch_off.is_aligned() {
-                unsafe {
-                    out_lmem_patch_off.write(patch_off);
-                }
-            }
-            nw
-        }
-        None => 0,
+    unsafe {
+        gcl_rs_dag_emit_pushbuf_ex(
+            out,
+            out_cap_words,
+            rep3,
+            node_qmd_off,
+            count,
+            base_va,
+            dag_sem_base,
+            used_sem_mask,
+            emit_state,
+            compute_class,
+            lmem_va,
+            lmem_per_tpc,
+            0,
+            has_tex,
+            tex_gen,
+            tsc_va,
+            tic_va,
+            out_lmem_patch_off,
+        )
     }
 }
 
@@ -1868,6 +1996,31 @@ mod tests {
         assert_eq!(nw, words);
         assert_eq!(lmem_off, 8);
         assert_eq!(pb[1], 0xC7C0);
+        assert_eq!(pb[14], 0xFF);
+        // Verify throttled MAX_SM_COUNT=1 emit + patch_dag_lmem_ex
+        let (nw_th, lmem_off_th) = emit_dag_pushbuf_ex(
+            &mut pb,
+            &rep3,
+            &qmd_offs,
+            0xBF82_8000_00,
+            0xBF82_8010_00,
+            mask,
+            true,
+            0xC7C0,
+            0x0400_0000_0000,
+            0x0C_0000_0000,
+            1,
+            true,
+            1,
+            0xBF80_4480_00,
+            0xBF80_4400_00,
+        )
+        .unwrap();
+        assert_eq!(nw_th, words);
+        assert_eq!(lmem_off_th, 8);
+        assert_eq!(pb[14], 1);
+        assert!(patch_dag_lmem_ex(&mut pb, nw_th, lmem_off_th, 0x80_9000_0000, 0x20000, 0));
+        assert_eq!(pb[14], 0xFF);
         // Verify tail overflow check
         let mut tiny = [0u32; 4];
         assert!(emit_dag_pushbuf(

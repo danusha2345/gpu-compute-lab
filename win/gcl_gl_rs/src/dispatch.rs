@@ -94,9 +94,23 @@ pub enum GlProcId {
     GlGetTexImage = 78,
     GlReadPixels = 79,
     GlBlitFramebuffer = 80,
+
+    // Quadro CAD / Fixed-function raster & lighting state entrypoints
+    GlEnable = 81,
+    GlDisable = 82,
+    GlIsEnabled = 83,
+    GlLightModeli = 84,
+    GlLightModelf = 85,
+    GlLightModeliv = 86,
+    GlLightModelfv = 87,
+    GlPolygonMode = 88,
+    GlLineWidth = 89,
+    GlHint = 90,
+    GlGetBooleanv = 91,
+    GlGetFloatv = 92,
 }
 
-pub const GL_PROC_COUNT: usize = 81;
+pub const GL_PROC_COUNT: usize = 93;
 
 pub const ALL_GL_PROCS: &[(&[u8], GlProcId)] = &[
     (b"wglCreateContextAttribsARB", GlProcId::WglCreateContextAttribsARB),
@@ -180,6 +194,18 @@ pub const ALL_GL_PROCS: &[(&[u8], GlProcId)] = &[
     (b"glGetTexImage", GlProcId::GlGetTexImage),
     (b"glReadPixels", GlProcId::GlReadPixels),
     (b"glBlitFramebuffer", GlProcId::GlBlitFramebuffer),
+    (b"glEnable", GlProcId::GlEnable),
+    (b"glDisable", GlProcId::GlDisable),
+    (b"glIsEnabled", GlProcId::GlIsEnabled),
+    (b"glLightModeli", GlProcId::GlLightModeli),
+    (b"glLightModelf", GlProcId::GlLightModelf),
+    (b"glLightModeliv", GlProcId::GlLightModeliv),
+    (b"glLightModelfv", GlProcId::GlLightModelfv),
+    (b"glPolygonMode", GlProcId::GlPolygonMode),
+    (b"glLineWidth", GlProcId::GlLineWidth),
+    (b"glHint", GlProcId::GlHint),
+    (b"glGetBooleanv", GlProcId::GlGetBooleanv),
+    (b"glGetFloatv", GlProcId::GlGetFloatv),
 ];
 
 pub fn lookup_proc_id(name: &[u8]) -> Option<GlProcId> {

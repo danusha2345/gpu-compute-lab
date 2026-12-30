@@ -2388,6 +2388,6 @@ static struct pci_driver gcl_kmd_pci_driver = {
 module_pci_driver(gcl_kmd_pci_driver);
 
 MODULE_LICENSE("GPL");
-MODULE_VERSION("3.3.0");
+MODULE_VERSION("3.4.0");
 MODULE_AUTHOR("GPU Compute Lab");
 MODULE_DESCRIPTION("GCL6 Linux Kernel Mode Driver (GA102 GSP-RM + Compute + CE + Direct BAR1 P2P)");

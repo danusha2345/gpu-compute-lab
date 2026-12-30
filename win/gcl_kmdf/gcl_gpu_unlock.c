@@ -5,6 +5,7 @@
 #include "gpu_unlock/registers.h"
 #include "gpu_unlock/firmware_610.h"
 #include "gpu_unlock/unlock_610.h"
+#include "../../kernel/gpu_unlock_gates.h"
 
 void gcl_gu_log_printf(const char *prefix, const char *fmt, ...)
 {
@@ -294,6 +295,65 @@ static int gcl_gu_pre_flr_if_wpr2_up(struct pci_dev *pdev)
     return 0;
 }
 
+/* Read-only Quadro, floorsweep/RECONFIG_PLM, and Blackwell telemetry logger */
+static void gcl_gu_log_gates_telemetry(struct pci_dev *pdev, u32 bdf, u32 chip, const char *phase)
+{
+    struct gcl_rs_ugate_quadro_plan qplan;
+    struct gcl_rs_ugate_tpc_regs tregs;
+    struct gcl_rs_ugate_blackwell_telemetry bw;
+    struct gcl_rs_ugate_bme_plan bme;
+    u16 cmd = 0xffffu;
+
+    RtlZeroMemory(&qplan, sizeof(qplan));
+    RtlZeroMemory(&tregs, sizeof(tregs));
+    RtlZeroMemory(&bw, sizeof(bw));
+    RtlZeroMemory(&bme, sizeof(bme));
+
+    /* Note: KMDF BUS_INTERFACE_STANDARD accesses only this GPU PDO's PCI config space
+     * (upstream root-port BridgeMaster BME is handled by Linux KMD via pdev->bus->self
+     * or pre-boot firmware on Windows). Still validate/log endpoint PCI_COMMAND BME. */
+    if (pci_read_config_word(pdev, PCI_COMMAND, &cmd) == 0 &&
+        gcl_rs_ugate_bme_plan(cmd, &bme) == GCL_RS_UGATE_OK) {
+        dev_info(&pdev->dev, "bdf=0x%x [%s] pci_cmd=0x%04x endpoint_bme_need_enable=%u\n",
+                 bdf, phase, cmd, bme.need_enable);
+    }
+
+    if (gcl_rs_ugate_quadro_regs(chip, &qplan) == GCL_RS_UGATE_OK &&
+        qplan.supported &&
+        (u64)qplan.quadro_reg + 4ULL <= pdev->bar0_len &&
+        (u64)qplan.readout_reg + 4ULL <= pdev->bar0_len) {
+        u32 qval = readl((volatile u8 __iomem *)pdev->bar0 + qplan.quadro_reg);
+        u32 rval = readl((volatile u8 __iomem *)pdev->bar0 + qplan.readout_reg);
+        u32 qok = gcl_rs_ugate_quadro_verify(qval, rval);
+        dev_info(&pdev->dev, "bdf=0x%x [%s] quadro reg=0x%x val=0x%08x readout=0x%08x ok=%u\n",
+                 bdf, phase, qplan.quadro_reg, qval, rval, qok);
+    }
+
+    if (gcl_rs_ugate_tpc_regs(chip, &tregs) == GCL_RS_UGATE_OK &&
+        tregs.supported &&
+        (u64)tregs.plm_reg + 4ULL <= pdev->bar0_len) {
+        u32 plm = readl((volatile u8 __iomem *)pdev->bar0 + tregs.plm_reg);
+        u32 open = gcl_rs_ugate_tpc_plm_is_open(plm);
+        dev_info(&pdev->dev, "bdf=0x%x [%s] floorsweep plm_reg=0x%x val=0x%08x open=%u\n",
+                 bdf, phase, tregs.plm_reg, plm, open);
+    }
+
+    if ((((chip >> 24) & 0xffu) == 0x1bu || ((chip >> 24) & 0xffu) == 0x21u) &&
+        pdev->bar0_len >= (GCL_RS_UGATE_BW_FEAT_READOUT_1_REG + 4ULL)) {
+        u32 bw_plm = readl((volatile u8 __iomem *)pdev->bar0 + GCL_RS_UGATE_BW_FEAT_OVR_PLM_REG);
+        u32 bw_r1  = readl((volatile u8 __iomem *)pdev->bar0 + GCL_RS_UGATE_BW_FEAT_READOUT_1_REG);
+        u32 bw_fm  = readl((volatile u8 __iomem *)pdev->bar0 + GCL_RS_UGATE_BW_FUSE_SS_FMLA32_REG);
+        u32 bw_dis = readl((volatile u8 __iomem *)pdev->bar0 + GCL_RS_UGATE_BW_FUSE_FEAT_OVR_DIS_REG);
+        if (gcl_rs_ugate_blackwell_decode(chip, bw_plm, bw_r1, bw_fm, bw_dis, &bw) == GCL_RS_UGATE_OK &&
+            bw.is_blackwell) {
+            dev_info(&pdev->dev,
+                     "bdf=0x%x [%s] blackwell chip=0x%x arch=0x%x clamped=%u pl3_only=%u ovr_open=%u can_unlock_from_host=%u (read-only)\n",
+                     bdf, phase, bw.chip, bw.arch, bw.is_clamped, bw.is_pl3_only,
+                     bw.override_path_open, bw.can_unlock_from_host);
+        }
+    }
+}
+
 /* Public entry point called from Gcl6EvtPrepareHardware (before GclHwInit) */
 VOID Gcl6TryGpuUnlock(GCL_HW_CTX *hw)
 {
@@ -330,16 +390,19 @@ VOID Gcl6TryGpuUnlock(GCL_HW_CTX *hw)
     pdev.device = did;
     gcl_gu_scan_caps(&pdev);
 
-    card = gu_card_find(did);
-    if (!card || !card->family)
-        return;
-
     chip = readl((volatile u8 __iomem *)pdev.bar0 + GU_PMC_BOOT_0_OFFSET);
+    card = gu_card_find(did);
+    if (!card || !card->family) {
+        gcl_gu_log_gates_telemetry(&pdev, hw->PciBdf, chip, "unsupported-ro");
+        return;
+    }
+
     ss0  = readl((volatile u8 __iomem *)pdev.bar0 + card->family->feat_ss0);
     ss1  = readl((volatile u8 __iomem *)pdev.bar0 + card->family->feat_ss1);
     if (ss0 == GU_SS0_UNLOCK && ss1 == GU_SS1_UNLOCK) {
         dev_info(&pdev.dev, "bdf=0x%x did=0x%04x already unlocked (ss0=0x%08x ss1=0x%x)\n",
                  hw->PciBdf, did, ss0, ss1);
+        gcl_gu_log_gates_telemetry(&pdev, hw->PciBdf, chip, "already-unlocked");
         return;
     }
 
@@ -366,4 +429,5 @@ VOID Gcl6TryGpuUnlock(GCL_HW_CTX *hw)
     ss1 = readl((volatile u8 __iomem *)pdev.bar0 + card->family->feat_ss1);
     dev_info(&pdev.dev, "bdf=0x%x unlock done ret=%d ss0=0x%08x ss1=0x%x\n",
              hw->PciBdf, ret, ss0, ss1);
+    gcl_gu_log_gates_telemetry(&pdev, hw->PciBdf, chip, "post-unlock");
 }

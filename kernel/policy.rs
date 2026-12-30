@@ -108,6 +108,7 @@ mod hw_init_rs;
 #[cfg(any(test, gcl_hardware))]
 mod hw_chan_rs;
 mod hw_vmm_rs;
+pub mod gpu_unlock_gates;
 
 const VGA: u32 = 0x0300;
 const COMPUTE_3D: u32 = 0x0302;

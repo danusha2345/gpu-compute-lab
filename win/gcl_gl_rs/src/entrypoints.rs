@@ -16,12 +16,14 @@ use crate::ffi::{
     gcl_gl_create_memory_objects_ext, gcl_gl_create_program, gcl_gl_create_shader,
     gcl_gl_delete_framebuffers, gcl_gl_delete_memory_objects_ext, gcl_gl_delete_shader,
     gcl_gl_delete_vertex_arrays, gcl_gl_describe_pixel_format, gcl_gl_detach_shader,
-    gcl_gl_framebuffer_attach, gcl_gl_gen_buffers, gcl_gl_gen_framebuffers,
-    gcl_gl_gen_vertex_arrays, gcl_gl_get_error, gcl_gl_get_program_info_log,
-    gcl_gl_get_programiv, gcl_gl_get_shader_info_log, gcl_gl_get_shaderiv, gcl_gl_get_string,
-    gcl_gl_get_stringi, gcl_gl_import_memory_win32_handle_ext, gcl_gl_is_buffer,
+    gcl_gl_disable, gcl_gl_enable, gcl_gl_framebuffer_attach, gcl_gl_gen_buffers,
+    gcl_gl_gen_framebuffers, gcl_gl_gen_vertex_arrays, gcl_gl_get_booleanv, gcl_gl_get_error,
+    gcl_gl_get_floatv, gcl_gl_get_program_info_log, gcl_gl_get_programiv,
+    gcl_gl_get_shader_info_log, gcl_gl_get_shaderiv, gcl_gl_get_string, gcl_gl_get_stringi,
+    gcl_gl_hint, gcl_gl_import_memory_win32_handle_ext, gcl_gl_is_buffer, gcl_gl_is_enabled,
     gcl_gl_is_framebuffer, gcl_gl_is_memory_object_ext, gcl_gl_is_program, gcl_gl_is_shader,
-    gcl_gl_is_vertex_array, gcl_gl_record_draw, gcl_gl_set_pixel_format, gcl_gl_shader_source,
+    gcl_gl_is_vertex_array, gcl_gl_light_model_f, gcl_gl_light_model_i, gcl_gl_line_width,
+    gcl_gl_polygon_mode, gcl_gl_record_draw, gcl_gl_set_pixel_format, gcl_gl_shader_source,
     gcl_gl_share_lists, gcl_gl_swap_buffers, gcl_gl_swap_interval_ext, gcl_gl_use_program,
     gcl_gl_validate_version, gcl_gl_viewport, gcl_gl_wgl_choose_pixel_format_arb,
     gcl_gl_wgl_get_pixel_format_attrib_fv, gcl_gl_wgl_get_pixel_format_attrib_iv,
@@ -1615,6 +1617,72 @@ pub extern "system" fn glDrawElements(
 #[unsafe(no_mangle)]
 pub extern "system" fn glFlush() {}
 
+// ---- Quadro CAD Fast-Path Entrypoints (GL_LINE_SMOOTH / GL_LIGHT_MODEL_TWO_SIDE) ----
+
+#[unsafe(no_mangle)]
+pub extern "system" fn glEnable(cap: GLenum) {
+    gcl_gl_enable(cap);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn glDisable(cap: GLenum) {
+    gcl_gl_disable(cap);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn glIsEnabled(cap: GLenum) -> GLboolean {
+    gcl_gl_is_enabled(cap)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn glLightModeli(pname: GLenum, param: GLint) {
+    gcl_gl_light_model_i(pname, param);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn glLightModelf(pname: GLenum, param: f32) {
+    gcl_gl_light_model_f(pname, param);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn glLightModeliv(pname: GLenum, params: *const GLint) {
+    if !params.is_null() {
+        gcl_gl_light_model_i(pname, unsafe { *params });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn glLightModelfv(pname: GLenum, params: *const f32) {
+    if !params.is_null() {
+        gcl_gl_light_model_f(pname, unsafe { *params });
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn glPolygonMode(face: GLenum, mode: GLenum) {
+    gcl_gl_polygon_mode(face, mode);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn glLineWidth(width: f32) {
+    gcl_gl_line_width(width);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn glHint(target: GLenum, mode: GLenum) {
+    gcl_gl_hint(target, mode);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn glGetBooleanv(pname: GLenum, data: *mut GLboolean) {
+    unsafe { gcl_gl_get_booleanv(pname, data) };
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn glGetFloatv(pname: GLenum, data: *mut f32) {
+    unsafe { gcl_gl_get_floatv(pname, data) };
+}
+
 unsafe extern "system" fn res_get_integer64v(pname: GLenum, data: *mut i64) {
     if data.is_null() {
         return;
@@ -1699,16 +1767,28 @@ pub unsafe extern "C" fn gcl_gl_fill_rust_proc_table(table: *mut *const c_void, 
         i += 1;
     }
     let rust_slots: &[(usize, *const ())] = &[
+        (158, glHint as *const ()),
+        (163, glLightModelf as *const ()),
+        (164, glLightModelfv as *const ()),
+        (165, glLightModeli as *const ()),
+        (166, glLightModeliv as *const ()),
+        (168, glLineWidth as *const ()),
+        (174, glPolygonMode as *const ()),
         (206, glClearColor as *const ()),
         (208, glClearDepth as *const ()),
+        (214, glDisable as *const ()),
+        (215, glEnable as *const ()),
         (217, glFlush as *const ()),
+        (258, glGetBooleanv as *const ()),
         (261, glGetError as *const ()),
+        (262, glGetFloatv as *const ()),
         (263, glGetIntegerv as *const ()),
         (275, glGetString as *const ()),
         (282, glGetTexParameterfv as *const ()),
         (283, glGetTexParameteriv as *const ()),
         (284, glGetTexLevelParameterfv as *const ()),
         (285, glGetTexLevelParameteriv as *const ()),
+        (286, glIsEnabled as *const ()),
         (305, glViewport as *const ()),
         (307, glBindTexture as *const ()),
         (311, glDrawElements as *const ()),
@@ -1868,6 +1948,18 @@ fn resolve_core_proc(id: GlProcId) -> Result<*const c_void, i32> {
         GlProcId::GlGetTexImage => return Err(C_PROC_GL_GET_TEX_IMAGE),
         GlProcId::GlReadPixels => return Err(C_PROC_GL_READ_PIXELS),
         GlProcId::GlBlitFramebuffer => return Err(C_PROC_GL_BLIT_FRAMEBUFFER),
+        GlProcId::GlEnable => glEnable as *const (),
+        GlProcId::GlDisable => glDisable as *const (),
+        GlProcId::GlIsEnabled => glIsEnabled as *const (),
+        GlProcId::GlLightModeli => glLightModeli as *const (),
+        GlProcId::GlLightModelf => glLightModelf as *const (),
+        GlProcId::GlLightModeliv => glLightModeliv as *const (),
+        GlProcId::GlLightModelfv => glLightModelfv as *const (),
+        GlProcId::GlPolygonMode => glPolygonMode as *const (),
+        GlProcId::GlLineWidth => glLineWidth as *const (),
+        GlProcId::GlHint => glHint as *const (),
+        GlProcId::GlGetBooleanv => glGetBooleanv as *const (),
+        GlProcId::GlGetFloatv => glGetFloatv as *const (),
     };
     Ok(p as *const c_void)
 }

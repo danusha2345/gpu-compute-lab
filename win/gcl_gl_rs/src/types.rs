@@ -154,6 +154,41 @@ pub const GL_TRIANGLES: GLenum = 0x0004;
 pub const GL_TRIANGLE_STRIP: GLenum = 0x0005;
 pub const GL_TRIANGLE_FAN: GLenum = 0x0006;
 
+// Quadro CAD / Fixed-Function & Rasterization State Enums
+pub const GL_FRONT: GLenum = 0x0404;
+pub const GL_BACK: GLenum = 0x0405;
+pub const GL_FRONT_AND_BACK: GLenum = 0x0408;
+
+pub const GL_LINE_SMOOTH: GLenum = 0x0B20;
+pub const GL_LINE_WIDTH: GLenum = 0x0B21;
+pub const GL_POLYGON_MODE: GLenum = 0x0B40;
+pub const GL_POLYGON_SMOOTH: GLenum = 0x0B41;
+pub const GL_CULL_FACE: GLenum = 0x0B44;
+pub const GL_LIGHTING: GLenum = 0x0B50;
+pub const GL_LIGHT_MODEL_LOCAL_VIEWER: GLenum = 0x0B51;
+pub const GL_LIGHT_MODEL_TWO_SIDE: GLenum = 0x0B52;
+pub const GL_LIGHT_MODEL_AMBIENT: GLenum = 0x0B53;
+pub const GL_COLOR_MATERIAL: GLenum = 0x0B57;
+pub const GL_DEPTH_TEST: GLenum = 0x0B71;
+pub const GL_STENCIL_TEST: GLenum = 0x0B90;
+pub const GL_NORMALIZE: GLenum = 0x0BA1;
+pub const GL_DITHER: GLenum = 0x0BD0;
+pub const GL_BLEND: GLenum = 0x0BE2;
+pub const GL_SCISSOR_TEST: GLenum = 0x0C11;
+pub const GL_LINE_SMOOTH_HINT: GLenum = 0x0C52;
+pub const GL_POLYGON_SMOOTH_HINT: GLenum = 0x0C53;
+pub const GL_PERSPECTIVE_CORRECTION_HINT: GLenum = 0x0C50;
+pub const GL_DONT_CARE: GLenum = 0x1100;
+pub const GL_FASTEST: GLenum = 0x1101;
+pub const GL_NICEST: GLenum = 0x1102;
+pub const GL_POINT: GLenum = 0x1B00;
+pub const GL_LINE: GLenum = 0x1B01;
+pub const GL_FILL: GLenum = 0x1B02;
+pub const GL_LIGHT0: GLenum = 0x4000;
+pub const GL_LIGHT7: GLenum = 0x4007;
+pub const GL_MULTISAMPLE: GLenum = 0x809D;
+pub const GL_LIGHT_MODEL_COLOR_CONTROL: GLenum = 0x81F8;
+
 // Blit filters
 pub const GL_NEAREST: GLenum = 0x2600;
 pub const GL_LINEAR: GLenum = 0x2601;

@@ -32,6 +32,57 @@
 #include "unlock_610.h"
 #include "vbios_610.h"
 #include "../../../kernel/gcl_rs.h"
+#if defined(__has_include)
+#if __has_include("../../../kernel/gpu_unlock_gates.h")
+#include "../../../kernel/gpu_unlock_gates.h"
+#elif __has_include("../gpu_unlock_gates.h")
+#include "../gpu_unlock_gates.h"
+#endif
+#endif
+#ifndef GCL_RS_GPU_UNLOCK_GATES_H
+#define GCL_RS_GPU_UNLOCK_GATES_H
+#define GCL_RS_UGATE_OK                     0u
+#define GCL_RS_UGATE_TPC_FAMILY_AMPERE_ADA  2u
+struct gcl_rs_ugate_quadro_plan {
+	uint32_t supported;
+	uint32_t can_write;
+	uint32_t reason;
+	uint32_t arch;
+	uint32_t feat_plm_reg;
+	uint32_t quadro_reg;
+	uint32_t readout_reg;
+	uint32_t master_dis_reg;
+	uint32_t write_val;
+};
+struct gcl_rs_ugate_tpc_regs {
+	uint32_t supported;
+	uint32_t family_kind;
+	uint32_t plm_reg;
+	uint32_t gpc_ovr_base;
+	uint32_t gpc_ovr_stride;
+	uint32_t ctrl_opt_tpc_base;
+	uint32_t ctrl_opt_tpc_stride;
+	uint32_t status_opt_tpc_base;
+	uint32_t status_opt_tpc_stride;
+	uint32_t en_sw_override_reg;
+	uint32_t opt_tpc_gpc0_dis_reg;
+	uint32_t max_gpcs;
+};
+extern uint32_t gcl_rs_ugate_quadro_regs(uint32_t boot0, struct gcl_rs_ugate_quadro_plan *out);
+extern uint32_t gcl_rs_ugate_quadro_plan(uint32_t boot0, uint32_t feat_plm_val,
+					 uint32_t master_dis_val,
+					 struct gcl_rs_ugate_quadro_plan *out);
+extern uint32_t gcl_rs_ugate_quadro_verify(uint32_t quadro_after, uint32_t readout_after);
+extern uint32_t gcl_rs_ugate_tpc_regs(uint32_t boot0, struct gcl_rs_ugate_tpc_regs *out);
+extern uint32_t gcl_rs_ugate_tpc_safe_mask(uint32_t reconf_mask, uint32_t defective_mask,
+					   uint32_t disable_cp_mask, uint32_t status_disabled_mask);
+#endif
+
+static bool gu_unlock_quadro = true;
+#if !defined(_WIN32) && !defined(_WIN64)
+module_param_named(unlock_quadro, gu_unlock_quadro, bool, 0644);
+MODULE_PARM_DESC(unlock_quadro, "Enable Quadro hardware graphics unlock while FEAT_OVR_PLM is open (default: 1)");
+#endif
 
 /* Freestanding Rust FFI from kernel/unlock_610_rs.rs */
 #define GCL_RS_U610_USE_ASSETS_ERR 10u
@@ -85,6 +136,8 @@ C_ASSERT(sizeof(struct gcl_rs_ufsm_fwsec_result) == 16);
 C_ASSERT(sizeof(struct gcl_rs_ufsm_boot_eval_in) == 64);
 C_ASSERT(sizeof(struct gcl_rs_ufsm_boot_eval_out) == 16);
 C_ASSERT(sizeof(struct gcl_rs_ufsm_quiesce_in) == 32);
+C_ASSERT(sizeof(struct gcl_rs_ugate_quadro_plan) == 36);
+C_ASSERT(sizeof(struct gcl_rs_ugate_tpc_regs) == 48);
 #endif
 
 static int ufsm_rc_to_errno(u32 rc)
@@ -1140,6 +1193,89 @@ static int run_host_writes(struct unlock_transaction_work *work, const struct gu
 	return 0;
 }
 
+static void run_quadro_and_tpc_gates(struct unlock_transaction_work *work)
+{
+	struct gcl_rs_ugate_quadro_plan qplan = { 0 };
+	struct gcl_rs_ugate_tpc_regs tregs = { 0 };
+	u32 boot0 = 0;
+
+	if (read_bar(work, GU_PMC_BOOT_0_OFFSET, &boot0))
+		return;
+
+	if (gu_unlock_quadro) {
+		(void)gcl_rs_ugate_quadro_regs(boot0, &qplan);
+		if (!qplan.supported) {
+			dev_info(&work->pdev->dev,
+				 "gpu_unlock: stage=quadro skipped boot0=%#x reason=%u\n",
+				 boot0, qplan.reason);
+		} else {
+			u32 feat_plm = 0xffffffffu, master_dis = 0xffffffffu;
+
+			(void)read_bar(work, qplan.feat_plm_reg, &feat_plm);
+			(void)read_bar(work, qplan.master_dis_reg, &master_dis);
+			(void)gcl_rs_ugate_quadro_plan(boot0, feat_plm, master_dis, &qplan);
+			if (!qplan.can_write ||
+			    !gcl_rs_u610_bar_bounds_ok((u64)work->bar_len, qplan.quadro_reg, 4) ||
+			    !gcl_rs_u610_bar_bounds_ok((u64)work->bar_len, qplan.readout_reg, 4)) {
+				dev_info(&work->pdev->dev,
+					 "gpu_unlock: stage=quadro skipped reg=%#x plm=%#x master_dis=%#x reason=%u\n",
+					 qplan.quadro_reg, feat_plm, master_dis, qplan.reason);
+			} else {
+				u32 before = 0, after = 0, r_before = 0, r_after = 0, ok = 0;
+
+				(void)read_bar(work, qplan.quadro_reg, &before);
+				(void)read_bar(work, qplan.readout_reg, &r_before);
+				write_bar(work, qplan.quadro_reg, qplan.write_val);
+				(void)read_bar(work, qplan.quadro_reg, &after);
+				(void)read_bar(work, qplan.readout_reg, &r_after);
+				ok = gcl_rs_ugate_quadro_verify(after, r_after);
+				dev_info(&work->pdev->dev,
+					 "gpu_unlock: stage=quadro reg=%#x before=%#x after=%#x readout=%#x->%#x ok=%u\n",
+					 qplan.quadro_reg, before, after, r_before, r_after, ok);
+			}
+		}
+	}
+
+	if (gcl_rs_ugate_tpc_regs(boot0, &tregs) == GCL_RS_UGATE_OK &&
+	    tregs.supported &&
+	    tregs.family_kind == GCL_RS_UGATE_TPC_FAMILY_AMPERE_ADA &&
+	    gcl_rs_u610_bar_bounds_ok((u64)work->bar_len, tregs.plm_reg, 4)) {
+		u32 reconfig_plm = 0;
+
+		if (!read_bar(work, tregs.plm_reg, &reconfig_plm)) {
+			if (reconfig_plm == 0xffffffffu &&
+			    gcl_rs_u610_bar_bounds_ok((u64)work->bar_len, tregs.status_opt_tpc_base, 4) &&
+			    gcl_rs_u610_bar_bounds_ok((u64)work->bar_len, tregs.ctrl_opt_tpc_base, 4) &&
+			    gcl_rs_u610_bar_bounds_ok((u64)work->bar_len, tregs.gpc_ovr_base, 4)) {
+				u32 status0 = 0, ctrl0 = 0, ovr0 = 0;
+				u32 reconf_mask = 0, defective = 0, disable_cp = 0;
+				u32 safe_mask;
+
+				(void)read_bar(work, tregs.status_opt_tpc_base, &status0);
+				(void)read_bar(work, tregs.ctrl_opt_tpc_base, &ctrl0);
+				(void)read_bar(work, tregs.gpc_ovr_base, &ovr0);
+				safe_mask = gcl_rs_ugate_tpc_safe_mask(reconf_mask, defective,
+								       disable_cp, status0);
+				if (safe_mask != 0u && defective == 0u) {
+					write_bar(work, tregs.ctrl_opt_tpc_base, status0 & ~safe_mask);
+					write_bar(work, tregs.gpc_ovr_base, ovr0 | 1u);
+					dev_info(&work->pdev->dev,
+						 "gpu_unlock: stage=tpc reconfig_plm=%#x safe_mask=%#x status0=%#x applied=1\n",
+						 reconfig_plm, safe_mask, status0);
+				} else {
+					dev_info(&work->pdev->dev,
+						 "gpu_unlock: stage=tpc reconfig_plm=%#x status0=%#x ctrl0=%#x ovr0=%#x tpc_reconf=0 (read-only)\n",
+						 reconfig_plm, status0, ctrl0, ovr0);
+				}
+			} else {
+				dev_info(&work->pdev->dev,
+					 "gpu_unlock: stage=tpc reconfig_plm=%#x tpc_reconf=0 (read-only)\n",
+					 reconfig_plm);
+			}
+		}
+	}
+}
+
 static int wait_post_flr_bar(struct unlock_transaction_work *work, u32 chip)
 {
 	ktime_t deadline = ktime_add_us(ktime_get(), 1000000);
@@ -1341,6 +1477,7 @@ int gpu_unlock_610_unlock(const struct gu_device *device, const struct gpu_unloc
 	if (!ret) ret = run_privileged_writes(work, &fam->privileged);
 	if (!ret) ret = restore_stock_signature(work);
 	if (!ret) ret = run_host_writes(work, &fam->host);
+	if (!ret) run_quadro_and_tpc_gates(work);
 	if (!ret) ret = unlock_transaction_reset(work);
 	if (gcl_rs_ufsm_needs_stock_restore(ret, (u32)work->state))
 		restore_stock_signature(work);

@@ -12,6 +12,7 @@ pub mod export_tbl;
 pub mod fatbin;
 pub mod fatbin_parse;
 pub mod ffi;
+pub mod gemm_autotune;
 pub mod buf_index;
 pub mod graph_dag;
 pub mod graph_exec;

@@ -91,15 +91,18 @@ pub const fn compute_lmem_bytes(
     max_stack_sz: u32,
     crs_sz: u32,
 ) -> u32 {
-    let max_lmem = local_sz as u64;
-    let mut eff_fr = frame_sz as u64;
-    if (stack_sz as u64) > eff_fr {
+    let max_lmem = if local_sz != u32::MAX { local_sz as u64 } else { 0 };
+    let mut eff_fr = if frame_sz != u32::MAX { frame_sz as u64 } else { 0 };
+    if stack_sz != u32::MAX && (stack_sz as u64) > eff_fr {
         eff_fr = stack_sz as u64;
     }
     if max_stack_sz != u32::MAX && (max_stack_sz as u64) > eff_fr {
         eff_fr = max_stack_sz as u64;
     }
-    let mut total_lmem = max_lmem.saturating_add(eff_fr).saturating_add(crs_sz as u64);
+    // EIATTR_CRS_STACK_SIZE == u32::MAX is nvcc/ptxas sentinel for recursive/indirect calls;
+    // reserve modest 1 KiB CRS headroom instead of clamping the whole kernel to 16 MiB.
+    let eff_crs = if crs_sz == u32::MAX { 1024u64 } else { crs_sz as u64 };
+    let mut total_lmem = max_lmem.saturating_add(eff_fr).saturating_add(eff_crs);
     if total_lmem > GCL_LMEM_CAP {
         total_lmem = GCL_LMEM_CAP;
     }
@@ -732,8 +735,9 @@ mod tests {
         assert_eq!(compute_lmem_bytes(1, 0, 0, 0, 0), 32);
         assert_eq!(compute_lmem_bytes(32, 0, 0, 0, 0), 32);
         assert_eq!(compute_lmem_bytes(33, 0, 0, 0, 0), 64);
+        assert_eq!(compute_lmem_bytes(64, 128, u32::MAX, u32::MAX, u32::MAX), 1216);
         assert_eq!(
-            compute_lmem_bytes(u32::MAX, u32::MAX, u32::MAX, u32::MAX - 1, u32::MAX),
+            compute_lmem_bytes(0x0100_0000, 0, 0, 0x0100_0000, 0),
             0x00ff_fda0
         );
     }

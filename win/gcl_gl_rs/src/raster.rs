@@ -34,6 +34,15 @@ pub const DEFAULT_TRIANGLE_VERTS: [Vertex2D; 3] = [
     Vertex2D::new(0.0, 0.5, 0.0, 0.0, 1.0, 1.0),
 ];
 
+/// Default NDC crosshair line segments used when `glDrawArrays(GL_LINES, ...)` is
+/// invoked without a populated VBO.
+pub const DEFAULT_LINE_VERTS: [Vertex2D; 4] = [
+    Vertex2D::new(-0.6, -0.6, 0.2, 0.85, 1.0, 1.0),
+    Vertex2D::new(0.6, 0.6, 1.0, 0.85, 0.2, 1.0),
+    Vertex2D::new(-0.6, 0.6, 0.2, 1.0, 0.4, 1.0),
+    Vertex2D::new(0.6, -0.6, 1.0, 0.4, 0.2, 1.0),
+];
+
 #[inline]
 pub fn f32_to_u8_clamped(v: f32) -> u8 {
     if v.is_nan() || v <= 0.0 {
@@ -247,6 +256,193 @@ pub fn rasterize_triangles_rgba8(
         t += 1;
     }
     tri_count
+}
+
+#[inline]
+fn blend_pixel_rgba8(fb: &mut [u8], off: usize, r: u8, g: u8, b: u8, a: u8, cov_u8: u8) {
+    if cov_u8 == 0 {
+        return;
+    }
+    if cov_u8 == 255 {
+        fb[off] = r;
+        fb[off + 1] = g;
+        fb[off + 2] = b;
+        fb[off + 3] = a;
+        return;
+    }
+    let alpha = cov_u8 as u32;
+    let inv = 255u32 - alpha;
+    fb[off] = (((r as u32) * alpha + (fb[off] as u32) * inv + 127) / 255) as u8;
+    fb[off + 1] = (((g as u32) * alpha + (fb[off + 1] as u32) * inv + 127) / 255) as u8;
+    fb[off + 2] = (((b as u32) * alpha + (fb[off + 2] as u32) * inv + 127) / 255) as u8;
+    let out_a = (a as u32).max(fb[off + 3] as u32);
+    fb[off + 3] = out_a as u8;
+}
+
+/// Fast `#![no_std]` Quadro CAD line segment rasterizer supporting `GL_LINE_SMOOTH`
+/// anti-aliased edge coverage and arbitrary `glLineWidth >= 1.0`.
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_line_rgba8(
+    fb: &mut [u8],
+    fb_width: u32,
+    fb_height: u32,
+    viewport: [i32; 4],
+    v0: Vertex2D,
+    v1: Vertex2D,
+    line_width: f32,
+    smooth: bool,
+) -> usize {
+    if fb_width == 0 || fb_height == 0 {
+        return 0;
+    }
+    let required = (fb_width as usize)
+        .saturating_mul(fb_height as usize)
+        .saturating_mul(4);
+    if fb.len() < required {
+        return 0;
+    }
+    let [vx, vy, vw, vh] = viewport;
+    if vw <= 0 || vh <= 0 {
+        return 0;
+    }
+    let clip_min_x = vx.max(0);
+    let clip_min_y = vy.max(0);
+    let clip_max_x = vx.saturating_add(vw).min(fb_width as i32);
+    let clip_max_y = vy.saturating_add(vh).min(fb_height as i32);
+    if clip_min_x >= clip_max_x || clip_min_y >= clip_max_y {
+        return 0;
+    }
+
+    let x0 = (vx as f32) + (v0.x + 1.0) * 0.5 * (vw as f32);
+    let y0 = (vy as f32) + (v0.y + 1.0) * 0.5 * (vh as f32);
+    let x1 = (vx as f32) + (v1.x + 1.0) * 0.5 * (vw as f32);
+    let y1 = (vy as f32) + (v1.y + 1.0) * 0.5 * (vh as f32);
+    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+        return 0;
+    }
+
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let adx = f32_abs(dx);
+    let ady = f32_abs(dy);
+    let steps = ceil_to_i32(f32_max(adx, ady)).max(1);
+    let inv_steps = 1.0 / (steps as f32);
+    let radius = if line_width > 1.5 {
+        floor_to_i32((line_width - 1.0) * 0.5).clamp(0, 8)
+    } else {
+        0
+    };
+    let stride = fb_width as usize;
+    let mut shaded = 0usize;
+
+    let mut s = 0i32;
+    while s <= steps {
+        let t = (s as f32) * inv_steps;
+        let fx = x0 + dx * t;
+        let fy = y0 + dy * t;
+        let ix = floor_to_i32(fx);
+        let iy = floor_to_i32(fy);
+        let r = f32_to_u8_clamped(v0.r + (v1.r - v0.r) * t);
+        let g = f32_to_u8_clamped(v0.g + (v1.g - v0.g) * t);
+        let b = f32_to_u8_clamped(v0.b + (v1.b - v0.b) * t);
+        let a = f32_to_u8_clamped(v0.a + (v1.a - v0.a) * t);
+
+        if smooth && radius == 0 {
+            let minor_frac = if adx >= ady {
+                fy - (iy as f32)
+            } else {
+                fx - (ix as f32)
+            };
+            let c0 = f32_to_u8_clamped(1.0 - minor_frac);
+            let c1 = f32_to_u8_clamped(minor_frac);
+            if ix >= clip_min_x && ix < clip_max_x && iy >= clip_min_y && iy < clip_max_y {
+                let off = ((iy as usize) * stride + (ix as usize)) * 4;
+                blend_pixel_rgba8(fb, off, r, g, b, a, c0);
+                shaded += 1;
+            }
+            let (nx, ny) = if adx >= ady { (ix, iy + 1) } else { (ix + 1, iy) };
+            if c1 > 0 && nx >= clip_min_x && nx < clip_max_x && ny >= clip_min_y && ny < clip_max_y
+            {
+                let off = ((ny as usize) * stride + (nx as usize)) * 4;
+                blend_pixel_rgba8(fb, off, r, g, b, a, c1);
+                shaded += 1;
+            }
+        } else {
+            let mut oy = -radius;
+            while oy <= radius {
+                let py = iy + oy;
+                if py >= clip_min_y && py < clip_max_y {
+                    let row_base = (py as usize) * stride;
+                    let mut ox = -radius;
+                    while ox <= radius {
+                        let px = ix + ox;
+                        if px >= clip_min_x && px < clip_max_x {
+                            let off = (row_base + (px as usize)) * 4;
+                            let cov = if smooth && (ox.abs() == radius || oy.abs() == radius) && radius > 0 {
+                                192
+                            } else {
+                                255
+                            };
+                            blend_pixel_rgba8(fb, off, r, g, b, a, cov);
+                            shaded += 1;
+                        }
+                        ox += 1;
+                    }
+                }
+                oy += 1;
+            }
+        }
+        s += 1;
+    }
+    shaded
+}
+
+/// Rasterize wireframe edges of a triangle (`GL_POLYGON_MODE == GL_LINE`).
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_triangle_wireframe_rgba8(
+    fb: &mut [u8],
+    fb_width: u32,
+    fb_height: u32,
+    viewport: [i32; 4],
+    v0: Vertex2D,
+    v1: Vertex2D,
+    v2: Vertex2D,
+    line_width: f32,
+    smooth: bool,
+) -> usize {
+    let mut n = rasterize_line_rgba8(fb, fb_width, fb_height, viewport, v0, v1, line_width, smooth);
+    n += rasterize_line_rgba8(fb, fb_width, fb_height, viewport, v1, v2, line_width, smooth);
+    n += rasterize_line_rgba8(fb, fb_width, fb_height, viewport, v2, v0, line_width, smooth);
+    n
+}
+
+/// Rasterize a slice of independent line segments (every 2 vertices form one line).
+pub fn rasterize_lines_rgba8(
+    fb: &mut [u8],
+    fb_width: u32,
+    fb_height: u32,
+    viewport: [i32; 4],
+    vertices: &[Vertex2D],
+    line_width: f32,
+    smooth: bool,
+) -> usize {
+    let seg_count = vertices.len() / 2;
+    let mut i = 0usize;
+    while i < seg_count {
+        let base = i * 2;
+        rasterize_line_rgba8(
+            fb,
+            fb_width,
+            fb_height,
+            viewport,
+            vertices[base],
+            vertices[base + 1],
+            line_width,
+            smooth,
+        );
+        i += 1;
+    }
+    seg_count
 }
 
 /// Copy a `(x, y, width, height)` rectangle from an `RGBA8` framebuffer into

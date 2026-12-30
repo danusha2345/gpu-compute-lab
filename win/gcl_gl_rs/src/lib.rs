@@ -1677,4 +1677,130 @@ mod tests {
         gcl_gl_compute_prog_delete(prog);
         glDeleteShader(sh);
     }
+
+    #[test]
+    fn test_47_quadro_cad_state_line_smooth_twoside_and_polygon_mode() {
+        use crate::types::*;
+        let mut st = GlState::new();
+        let ctx = st.create_layer_context(0xCA01, 0);
+        assert!(st.set_context(0xCA01, ctx));
+
+        assert_eq!(st.is_enabled(GL_LINE_SMOOTH), GL_FALSE);
+        st.enable(GL_LINE_SMOOTH);
+        st.enable(GL_LIGHTING);
+        st.enable(GL_LIGHT0);
+        st.enable(GL_BLEND);
+        st.enable(GL_DEPTH_TEST);
+        assert_eq!(st.is_enabled(GL_LINE_SMOOTH), GL_TRUE);
+        assert_eq!(st.is_enabled(GL_LIGHTING), GL_TRUE);
+        assert_eq!(st.is_enabled(GL_LIGHT0), GL_TRUE);
+
+        st.light_model_i(GL_LIGHT_MODEL_TWO_SIDE, 1);
+        st.polygon_mode(GL_FRONT_AND_BACK, GL_LINE);
+        st.line_width(2.5);
+        st.hint(GL_LINE_SMOOTH_HINT, GL_NICEST);
+
+        let mut iv = [0i32; 2];
+        st.get_integerv(GL_LIGHT_MODEL_TWO_SIDE, &mut iv[..1]);
+        assert_eq!(iv[0], 1);
+        st.get_integerv(GL_POLYGON_MODE, &mut iv);
+        assert_eq!(iv, [GL_LINE as i32, GL_LINE as i32]);
+        st.get_integerv(GL_LINE_SMOOTH_HINT, &mut iv[..1]);
+        assert_eq!(iv[0], GL_NICEST as i32);
+
+        let mut fv = [0.0f32; 1];
+        st.get_floatv(GL_LINE_WIDTH, &mut fv);
+        assert!((fv[0] - 2.5).abs() < 1e-5);
+
+        let mut bv = [0u8; 1];
+        st.get_booleanv(GL_LINE_SMOOTH, &mut bv);
+        assert_eq!(bv[0], GL_TRUE);
+
+        st.disable(GL_LINE_SMOOTH);
+        assert_eq!(st.is_enabled(GL_LINE_SMOOTH), GL_FALSE);
+        assert_eq!(st.get_error(), GL_NO_ERROR);
+
+        // Invalid values set errors cleanly
+        st.line_width(0.0);
+        assert_eq!(st.get_error(), GL_INVALID_VALUE);
+        st.polygon_mode(GL_FRONT_AND_BACK, 0xDEAD);
+        assert_eq!(st.get_error(), GL_INVALID_ENUM);
+    }
+
+    #[test]
+    fn test_48_quadro_cad_draw_arrays_smooth_lines_nonblack() {
+        use crate::raster::Vertex2D;
+        use crate::types::*;
+        let mut st = GlState::new();
+        let ctx = st.create_layer_context(0xCA02, 0);
+        assert!(st.set_context(0xCA02, ctx));
+        st.viewport(0, 0, 64, 64);
+        st.clear_color(0.0, 0.0, 0.0, 1.0);
+        st.enable(GL_LINE_SMOOTH);
+        st.hint(GL_LINE_SMOOTH_HINT, GL_NICEST);
+        st.line_width(1.5);
+
+        let mut fb = [0u8; 64 * 64 * 4];
+        assert!(st.clear_into(GL_COLOR_BUFFER_BIT, Some((&mut fb, 64, 64))));
+
+        let verts = [
+            Vertex2D::new(-0.8, -0.8, 0.1, 0.9, 1.0, 1.0),
+            Vertex2D::new(0.8, 0.8, 1.0, 0.6, 0.1, 1.0),
+        ];
+        let vbytes = unsafe {
+            core::slice::from_raw_parts(
+                verts.as_ptr() as *const u8,
+                core::mem::size_of_val(&verts),
+            )
+        };
+        assert!(st.draw_arrays_into(GL_LINES, 0, 2, Some(vbytes), Some((&mut fb, 64, 64))));
+        assert_eq!(st.get_error(), GL_NO_ERROR);
+
+        let nonblack = fb.chunks_exact(4).filter(|p| p[0] > 0 || p[1] > 0 || p[2] > 0).count();
+        assert!(nonblack >= 40, "expected >= 40 lit smooth-line pixels, got {nonblack}");
+    }
+
+    #[test]
+    fn test_49_quadro_cad_wireframe_polygon_mode_and_twosided_lighting() {
+        use crate::types::*;
+        let mut st = GlState::new();
+        let ctx = st.create_layer_context(0xCA03, 0);
+        assert!(st.set_context(0xCA03, ctx));
+        st.viewport(0, 0, 64, 64);
+        st.clear_color(0.0, 0.0, 0.0, 1.0);
+        st.enable(GL_LIGHTING);
+        st.light_model_i(GL_LIGHT_MODEL_TWO_SIDE, 1);
+        st.enable(GL_LINE_SMOOTH);
+        st.polygon_mode(GL_FRONT_AND_BACK, GL_LINE);
+
+        let mut fb = [0u8; 64 * 64 * 4];
+        assert!(st.clear_into(GL_COLOR_BUFFER_BIT, Some((&mut fb, 64, 64))));
+        assert!(st.draw_arrays_into(GL_TRIANGLES, 0, 3, None, Some((&mut fb, 64, 64))));
+
+        // Center of wireframe triangle should stay background (black), edges should be non-black!
+        let center_off = (32 * 64 + 32) * 4;
+        assert_eq!(&fb[center_off..center_off + 3], &[0, 0, 0]);
+        let nonblack = fb.chunks_exact(4).filter(|p| p[0] > 0 || p[1] > 0 || p[2] > 0).count();
+        assert!(nonblack >= 50, "expected >= 50 wireframe edge pixels, got {nonblack}");
+    }
+
+    #[test]
+    fn test_50_quadro_cad_dispatch_table_slots_populated() {
+        use crate::entrypoints::{
+            gcl_gl_fill_rust_proc_table, glDisable, glEnable, glGetBooleanv, glGetFloatv, glHint,
+            glIsEnabled, glLightModelf, glLightModeli, glLineWidth, glPolygonMode,
+        };
+        let mut tbl: [*const core::ffi::c_void; 336] = [core::ptr::null(); 336];
+        unsafe { gcl_gl_fill_rust_proc_table(tbl.as_mut_ptr(), 336) };
+        assert_eq!(tbl[158], glHint as *const () as *const core::ffi::c_void);
+        assert_eq!(tbl[163], glLightModelf as *const () as *const core::ffi::c_void);
+        assert_eq!(tbl[165], glLightModeli as *const () as *const core::ffi::c_void);
+        assert_eq!(tbl[168], glLineWidth as *const () as *const core::ffi::c_void);
+        assert_eq!(tbl[174], glPolygonMode as *const () as *const core::ffi::c_void);
+        assert_eq!(tbl[214], glDisable as *const () as *const core::ffi::c_void);
+        assert_eq!(tbl[215], glEnable as *const () as *const core::ffi::c_void);
+        assert_eq!(tbl[258], glGetBooleanv as *const () as *const core::ffi::c_void);
+        assert_eq!(tbl[262], glGetFloatv as *const () as *const core::ffi::c_void);
+        assert_eq!(tbl[286], glIsEnabled as *const () as *const core::ffi::c_void);
+    }
 }

@@ -229,11 +229,80 @@ pub unsafe extern "C" fn gcl_gl_get_integerv(pname: GLenum, data: *mut GLint) {
     if data.is_null() {
         return;
     }
-    let max_out = if pname == crate::types::GL_VIEWPORT { 4 } else { 1 };
+    let max_out = if pname == crate::types::GL_VIEWPORT {
+        4
+    } else if pname == crate::types::GL_POLYGON_MODE {
+        2
+    } else {
+        1
+    };
     let out = unsafe { core::slice::from_raw_parts_mut(data, max_out) };
     GLOBAL_GL.with_lock(|st| {
         st.get_integerv(pname, out);
     });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_gl_get_booleanv(pname: GLenum, data: *mut GLboolean) {
+    if data.is_null() {
+        return;
+    }
+    let out = unsafe { core::slice::from_raw_parts_mut(data, 1) };
+    GLOBAL_GL.with_lock(|st| {
+        st.get_booleanv(pname, out);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_gl_get_floatv(pname: GLenum, data: *mut f32) {
+    if data.is_null() {
+        return;
+    }
+    let max_out = if pname == crate::types::GL_VIEWPORT { 4 } else { 1 };
+    let out = unsafe { core::slice::from_raw_parts_mut(data, max_out) };
+    GLOBAL_GL.with_lock(|st| {
+        st.get_floatv(pname, out);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_enable(cap: GLenum) {
+    GLOBAL_GL.with_lock(|st| st.enable(cap));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_disable(cap: GLenum) {
+    GLOBAL_GL.with_lock(|st| st.disable(cap));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_is_enabled(cap: GLenum) -> GLboolean {
+    GLOBAL_GL.with_lock(|st| st.is_enabled(cap))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_light_model_i(pname: GLenum, param: GLint) {
+    GLOBAL_GL.with_lock(|st| st.light_model_i(pname, param));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_light_model_f(pname: GLenum, param: f32) {
+    GLOBAL_GL.with_lock(|st| st.light_model_f(pname, param));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_polygon_mode(face: GLenum, mode: GLenum) {
+    GLOBAL_GL.with_lock(|st| st.polygon_mode(face, mode));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_line_width(width: f32) {
+    GLOBAL_GL.with_lock(|st| st.line_width(width));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_hint(target: GLenum, mode: GLenum) {
+    GLOBAL_GL.with_lock(|st| st.hint(target, mode));
 }
 
 #[unsafe(no_mangle)]

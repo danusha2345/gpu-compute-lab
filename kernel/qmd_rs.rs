@@ -15,7 +15,7 @@
 //! Compiled into `gcl_policy.obj` with `PANIC_SYMS=0` (strictly `.get()`/`.get_mut()`,
 //! checked/saturating/wrapping arithmetic, no runtime panics).
 
-use crate::ce_pushbuf::{gcl_hw_emit_channel_state, gcl_hw_emit_compute_push};
+use crate::ce_pushbuf::{gcl_hw_emit_channel_state_ex, gcl_hw_emit_compute_push_ex};
 use crate::hw_packets::{gcl_rs_pkt_gpfifo_entry, gcl_rs_pkt_qmd_select_qmd5};
 use crate::mmu_pte::{gcl_mmu_pde_sys, gcl_mmu_pte_sys, gcl_mmu_pte_vid};
 use crate::qmd_graph::{
@@ -686,7 +686,7 @@ pub struct GclGraphExecEmitIn {
     pub has_tex_pool: u32,
     pub push_words: u32,
     pub cur_put: u32,
-    pub _pad: u32,
+    pub lmem_max_sm_count: u32,
 }
 
 const _: () = {
@@ -723,7 +723,7 @@ pub fn emit_graph_exec_gpfifo(
         }
         let tail = gslot.get_mut(pre_nw..)?;
         let cnw = unsafe {
-            gcl_hw_emit_compute_push(
+            gcl_hw_emit_compute_push_ex(
                 tail.as_mut_ptr(),
                 tail.len(),
                 inp.need_ce2_acq,
@@ -733,6 +733,7 @@ pub fn emit_graph_exec_gpfifo(
                 inp.compute_class,
                 inp.lmem_va,
                 inp.lmem_per_tpc,
+                inp.lmem_max_sm_count,
                 inp.has_tex_pool,
                 inp.tsc_va,
                 inp.tic_va,
@@ -761,12 +762,13 @@ pub fn emit_graph_exec_gpfifo(
         if inp.use_vram_push != 0 && inp.need_state != 0 {
             let sub = gslot.get_mut(24..56)?;
             let snw = unsafe {
-                gcl_hw_emit_channel_state(
+                gcl_hw_emit_channel_state_ex(
                     sub.as_mut_ptr(),
                     sub.len(),
                     inp.compute_class,
                     inp.lmem_va,
                     inp.lmem_per_tpc,
+                    inp.lmem_max_sm_count,
                     inp.has_tex_pool,
                     inp.tsc_va,
                     inp.tic_va,
@@ -1880,7 +1882,7 @@ mod tests {
             has_tex_pool: 1,
             push_words: 0,
             cur_put: 3,
-            _pad: 0,
+            lmem_max_sm_count: 0,
         };
         let (put1, emitted) = emit_graph_exec_gpfifo(&lin_in, &mut gslot, &mut ring).unwrap();
         assert_eq!(put1, 4);

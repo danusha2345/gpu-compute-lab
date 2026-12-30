@@ -13,7 +13,7 @@ use crate::ce_mmu_rs::{
     GclRsCeChannelIn, GclRsCeChannelOut, gcl_rs_ce_build_copy2d_desc, gcl_rs_ce_build_linear_desc,
     gcl_rs_ce_select_channel, gcl_rs_ce_validate_copy2d,
 };
-use crate::ce_pushbuf::{CeBatchItem, gcl_hw_emit_ce_batch, gcl_hw_emit_compute_push};
+use crate::ce_pushbuf::{CeBatchItem, gcl_hw_emit_ce_batch, gcl_hw_emit_compute_push_ex};
 use crate::hw_init_rs::{
     GclRsHangDiagIn, GclRsHwOps, gcl_rs_hw_capture_hang_diag, gcl_rs_hw_pci_flr,
     gcl_rs_hw_tlb_invalidate, gcl_rs_hw_wait_sem,
@@ -30,7 +30,7 @@ use crate::mmu_walk::{
 };
 use crate::qmd_graph::{
     GclBatchMeta, GclLaunchEx, gcl_rs_hw_decode_telemetry, gcl_rs_pb_emit_sem_execute,
-    gcl_rs_pb_patch_dag_lmem,
+    gcl_rs_pb_patch_dag_lmem_ex,
 };
 use crate::qmd_rs::{
     GclGraphExecEmitIn, GclQmdBatchCtx, gcl_rs_qmd_emit_graph_exec, gcl_rs_qmd_pack_batch,
@@ -101,6 +101,8 @@ pub struct GclRsChanState {
     pub channel_state_tex_gen: u32,
     pub cb3_bytes: u32,
     pub cb4_bytes: u32,
+    pub local_mem_max_sm_count: u32,
+    pub channel_state_lmem_sm: u32,
 
     pub hw_ready: u32,
     pub ce_ready: u32,
@@ -149,7 +151,7 @@ pub struct GclRsChanState {
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<GclRsChanState>() == 360);
+    assert!(core::mem::size_of::<GclRsChanState>() == 368);
 };
 
 /// 2D copy descriptor mirroring `GCL6_D2D_2D`.
@@ -618,6 +620,7 @@ unsafe fn emit_compute_push_inner(
     let need_state = cs.channel_state_init == 0
         || cs.channel_state_lmem_va != cs.local_mem_va
         || cs.channel_state_lmem_tpc != cs.local_mem_per_tpc
+        || cs.channel_state_lmem_sm != cs.local_mem_max_sm_count
         || cs.channel_state_tex_gen != cs.tex_pool_gen;
 
     let mut need_ce2 = 0u32;
@@ -639,7 +642,7 @@ unsafe fn emit_compute_push_inner(
     }
 
     let nw = unsafe {
-        gcl_hw_emit_compute_push(
+        gcl_hw_emit_compute_push_ex(
             push,
             cap,
             need_ce2,
@@ -649,6 +652,7 @@ unsafe fn emit_compute_push_inner(
             cs.compute_class,
             cs.local_mem_va,
             cs.local_mem_per_tpc,
+            cs.local_mem_max_sm_count,
             u32::from(cs.tex_pool_pa != 0),
             GCL_TSC_VA,
             GCL_TIC_VA,
@@ -659,6 +663,12 @@ unsafe fn emit_compute_push_inner(
         cs.channel_state_init = 1;
         cs.channel_state_lmem_va = cs.local_mem_va;
         cs.channel_state_lmem_tpc = cs.local_mem_per_tpc;
+        if cs.local_mem_va == 0 && cs.local_mem_max_sm_count == 0xff {
+            cs.local_mem_max_sm_count = 0;
+            cs.channel_state_lmem_sm = 0;
+        } else {
+            cs.channel_state_lmem_sm = cs.local_mem_max_sm_count;
+        }
         cs.channel_state_tex_gen = cs.tex_pool_gen;
     }
     nw
@@ -1989,6 +1999,8 @@ pub unsafe extern "C" fn gcl_rs_chan_graph_exec(
         && gi.push_va != 0
         && gi.push_words > 0
         && gi.built_tex_gen == st.tex_pool_gen
+        && st.local_mem_max_sm_count == 0
+        && st.channel_state_lmem_sm == 0
         && (gi.lmem_patch_off == 0
             || (gi.built_local_mem_va == st.local_mem_va
                 && gi.built_local_mem_per_tpc == st.local_mem_per_tpc));
@@ -2078,12 +2090,13 @@ pub unsafe extern "C" fn gcl_rs_chan_graph_exec(
                     return GCL_RS_RC_NOMEM;
                 }
                 unsafe {
-                    gcl_rs_pb_patch_dag_lmem(
+                    gcl_rs_pb_patch_dag_lmem_ex(
                         dst_pb,
                         gi.push_words,
                         gi.lmem_patch_off,
                         st.local_mem_va,
                         st.local_mem_per_tpc,
+                        st.local_mem_max_sm_count,
                     );
                 }
             }
@@ -2114,6 +2127,7 @@ pub unsafe extern "C" fn gcl_rs_chan_graph_exec(
     let need_state = st.channel_state_init == 0
         || st.channel_state_lmem_va != st.local_mem_va
         || st.channel_state_lmem_tpc != st.local_mem_per_tpc
+        || st.channel_state_lmem_sm != st.local_mem_max_sm_count
         || st.channel_state_tex_gen != st.tex_pool_gen;
     let ge_in = GclGraphExecEmitIn {
         va_slot,
@@ -2141,7 +2155,7 @@ pub unsafe extern "C" fn gcl_rs_chan_graph_exec(
         has_tex_pool: u32::from(st.tex_pool_pa != 0),
         push_words: gi.push_words,
         cur_put: next_put,
-        _pad: 0,
+        lmem_max_sm_count: st.local_mem_max_sm_count,
     };
     let mut emitted_state = 0u32;
     unsafe {
@@ -2159,6 +2173,12 @@ pub unsafe extern "C" fn gcl_rs_chan_graph_exec(
         st.channel_state_init = 1;
         st.channel_state_lmem_va = st.local_mem_va;
         st.channel_state_lmem_tpc = st.local_mem_per_tpc;
+        if st.local_mem_va == 0 && st.local_mem_max_sm_count == 0xff {
+            st.local_mem_max_sm_count = 0;
+            st.channel_state_lmem_sm = 0;
+        } else {
+            st.channel_state_lmem_sm = st.local_mem_max_sm_count;
+        }
         st.channel_state_tex_gen = st.tex_pool_gen;
     }
 
@@ -2864,6 +2884,8 @@ mod tests {
                 channel_state_tex_gen: 0,
                 cb3_bytes: 0,
                 cb4_bytes: 0,
+                local_mem_max_sm_count: 0,
+                channel_state_lmem_sm: 0,
                 hw_ready: 1,
                 ce_ready: 1,
                 ce_disabled: 0,

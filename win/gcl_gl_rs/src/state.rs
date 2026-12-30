@@ -6,41 +6,48 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::extensions::{GL_EXTENSIONS_FLAT_STR, GL_NUM_EXTENSIONS_COUNT, get_extension_cstr};
 use crate::pixel_format::get_pixel_format;
 use crate::raster::{
-    DEFAULT_TRIANGLE_VERTS, Vertex2D, blit_framebuffer_rgba8, clear_rgba8,
-    rasterize_triangle_rgba8, rasterize_triangles_rgba8, read_pixels_rgba8,
+    DEFAULT_LINE_VERTS, DEFAULT_TRIANGLE_VERTS, Vertex2D, blit_framebuffer_rgba8, clear_rgba8,
+    rasterize_line_rgba8, rasterize_lines_rgba8, rasterize_triangle_rgba8,
+    rasterize_triangle_wireframe_rgba8, rasterize_triangles_rgba8, read_pixels_rgba8,
 };
 use crate::types::{
     GCL_GL_MAJOR_VERSION, GCL_GL_MAX_COLOR_ATTACHMENTS, GCL_GL_MAX_COMPUTE_WORK_GROUP_COUNT,
     GCL_GL_MAX_SAMPLES, GCL_GL_MAX_SSBO_BINDINGS, GCL_GL_MAX_TEXTURE_SIZE, GCL_GL_MINOR_VERSION,
-    GL_ARRAY_BUFFER, GL_ARRAY_BUFFER_BINDING, GL_ATTACHED_SHADERS, GL_BGRA, GL_COLOR_ATTACHMENT0,
-    GL_COLOR_ATTACHMENT7, GL_COLOR_BUFFER_BIT, GL_COMPILE_STATUS, GL_COMPUTE_SHADER,
-    GL_CONTEXT_COMPATIBILITY_PROFILE_BIT, GL_CONTEXT_CORE_PROFILE_BIT, GL_CONTEXT_FLAGS,
-    GL_CONTEXT_PROFILE_MASK, GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, GL_CURRENT_PROGRAM,
-    GL_DELETE_STATUS, GL_DEPTH24_STENCIL8, GL_DEPTH_ATTACHMENT, GL_DEPTH_BUFFER_BIT,
-    GL_DEPTH_COMPONENT, GL_DEPTH_COMPONENT32F, GL_DEPTH_STENCIL, GL_DEPTH_STENCIL_ATTACHMENT,
-    GL_DRAW_FRAMEBUFFER, GL_DRAW_FRAMEBUFFER_BINDING, GL_ELEMENT_ARRAY_BUFFER, GL_EXTENSIONS,
-    GL_FALSE, GL_FLOAT, GL_FRAGMENT_SHADER, GL_FRAMEBUFFER, GL_FRAMEBUFFER_COMPLETE,
-    GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT, GL_GEOMETRY_SHADER, GL_HALF_FLOAT,
-    GL_HANDLE_TYPE_D3D11_IMAGE_EXT, GL_HANDLE_TYPE_D3D11_IMAGE_KMT_EXT,
+    GL_ARRAY_BUFFER, GL_ARRAY_BUFFER_BINDING, GL_ATTACHED_SHADERS, GL_BACK, GL_BGRA, GL_BLEND,
+    GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT7, GL_COLOR_BUFFER_BIT, GL_COLOR_MATERIAL,
+    GL_COMPILE_STATUS, GL_COMPUTE_SHADER, GL_CONTEXT_COMPATIBILITY_PROFILE_BIT,
+    GL_CONTEXT_CORE_PROFILE_BIT, GL_CONTEXT_FLAGS, GL_CONTEXT_PROFILE_MASK, GL_COPY_READ_BUFFER,
+    GL_COPY_WRITE_BUFFER, GL_CULL_FACE, GL_CURRENT_PROGRAM, GL_DELETE_STATUS,
+    GL_DEPTH24_STENCIL8, GL_DEPTH_ATTACHMENT, GL_DEPTH_BUFFER_BIT, GL_DEPTH_COMPONENT,
+    GL_DEPTH_COMPONENT32F, GL_DEPTH_STENCIL, GL_DEPTH_STENCIL_ATTACHMENT, GL_DEPTH_TEST,
+    GL_DITHER, GL_DONT_CARE, GL_DRAW_FRAMEBUFFER, GL_DRAW_FRAMEBUFFER_BINDING,
+    GL_ELEMENT_ARRAY_BUFFER, GL_EXTENSIONS, GL_FALSE, GL_FASTEST, GL_FILL, GL_FLOAT,
+    GL_FRAGMENT_SHADER, GL_FRAMEBUFFER, GL_FRAMEBUFFER_COMPLETE,
+    GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT, GL_FRONT, GL_FRONT_AND_BACK, GL_GEOMETRY_SHADER,
+    GL_HALF_FLOAT, GL_HANDLE_TYPE_D3D11_IMAGE_EXT, GL_HANDLE_TYPE_D3D11_IMAGE_KMT_EXT,
     GL_HANDLE_TYPE_D3D12_RESOURCE_EXT, GL_HANDLE_TYPE_D3D12_TILEPOOL_EXT,
     GL_HANDLE_TYPE_OPAQUE_WIN32_EXT, GL_HANDLE_TYPE_OPAQUE_WIN32_KMT_EXT, GL_INFO_LOG_LENGTH,
-    GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_LINEAR, GL_LINES, GL_LINE_LOOP,
-    GL_LINE_STRIP, GL_LINK_STATUS, GL_MAJOR_VERSION, GL_MAX_COLOR_ATTACHMENTS, GL_MAX_SAMPLES,
-    GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS, GL_MAX_TEXTURE_SIZE, GL_MINOR_VERSION, GL_NEAREST,
-    GL_NO_ERROR, GL_NUM_EXTENSIONS, GL_OUT_OF_MEMORY, GL_POINTS, GL_R8, GL_R32F,
+    GL_INVALID_ENUM, GL_INVALID_OPERATION, GL_INVALID_VALUE, GL_LIGHT0, GL_LIGHT7, GL_LIGHTING,
+    GL_LIGHT_MODEL_AMBIENT, GL_LIGHT_MODEL_COLOR_CONTROL, GL_LIGHT_MODEL_LOCAL_VIEWER,
+    GL_LIGHT_MODEL_TWO_SIDE, GL_LINE, GL_LINEAR, GL_LINES, GL_LINE_LOOP, GL_LINE_SMOOTH,
+    GL_LINE_SMOOTH_HINT, GL_LINE_STRIP, GL_LINE_WIDTH, GL_LINK_STATUS, GL_MAJOR_VERSION,
+    GL_MAX_COLOR_ATTACHMENTS, GL_MAX_SAMPLES, GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS,
+    GL_MAX_TEXTURE_SIZE, GL_MINOR_VERSION, GL_MULTISAMPLE, GL_NEAREST, GL_NICEST, GL_NORMALIZE,
+    GL_NO_ERROR, GL_NUM_EXTENSIONS, GL_OUT_OF_MEMORY, GL_PERSPECTIVE_CORRECTION_HINT, GL_POINT,
+    GL_POINTS, GL_POLYGON_MODE, GL_POLYGON_SMOOTH, GL_POLYGON_SMOOTH_HINT, GL_R8, GL_R32F,
     GL_READ_FRAMEBUFFER, GL_READ_FRAMEBUFFER_BINDING, GL_RED, GL_RENDERBUFFER,
     GL_RENDERBUFFER_BINDING, GL_RENDERER, GL_RG, GL_RG8, GL_RG32F, GL_RGB, GL_RGB8, GL_RGB32F,
-    GL_RGBA, GL_RGBA8, GL_RGBA16F, GL_RGBA32F, GL_SHADER_STORAGE_BUFFER,
+    GL_RGBA, GL_RGBA8, GL_RGBA16F, GL_RGBA32F, GL_SCISSOR_TEST, GL_SHADER_STORAGE_BUFFER,
     GL_SHADER_STORAGE_BUFFER_BINDING, GL_SHADER_TYPE, GL_SHADING_LANGUAGE_VERSION,
-    GL_SRGB8_ALPHA8, GL_STENCIL_ATTACHMENT, GL_STENCIL_BUFFER_BIT, GL_TESS_CONTROL_SHADER,
-    GL_TESS_EVALUATION_SHADER, GL_TEXTURE_2D, GL_TEXTURE_2D_MULTISAMPLE, GL_TEXTURE_3D,
-    GL_TEXTURE_BINDING_2D, GL_TRIANGLES, GL_TRIANGLE_FAN, GL_TRIANGLE_STRIP, GL_TRUE,
-    GL_UNIFORM_BUFFER, GL_UNSIGNED_BYTE, GL_UNSIGNED_INT, GL_UNSIGNED_INT_24_8, GL_UNSIGNED_SHORT,
-    GL_VALIDATE_STATUS, GL_VENDOR, GL_VERSION, GL_VERTEX_ARRAY_BINDING, GL_VERTEX_SHADER,
-    GL_VIEWPORT, GLbitfield, GLboolean, GLenum, GLint, GLsizei, GLuint, ICD_VERSION_1,
-    ICD_VERSION_2, WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB, WGL_CONTEXT_CORE_PROFILE_BIT_ARB,
-    WGL_CONTEXT_FLAGS_ARB, WGL_CONTEXT_LAYER_PLANE_ARB, WGL_CONTEXT_MAJOR_VERSION_ARB,
-    WGL_CONTEXT_MINOR_VERSION_ARB, WGL_CONTEXT_PROFILE_MASK_ARB,
+    GL_SRGB8_ALPHA8, GL_STENCIL_ATTACHMENT, GL_STENCIL_BUFFER_BIT, GL_STENCIL_TEST,
+    GL_TESS_CONTROL_SHADER, GL_TESS_EVALUATION_SHADER, GL_TEXTURE_2D, GL_TEXTURE_2D_MULTISAMPLE,
+    GL_TEXTURE_3D, GL_TEXTURE_BINDING_2D, GL_TRIANGLES, GL_TRIANGLE_FAN, GL_TRIANGLE_STRIP,
+    GL_TRUE, GL_UNIFORM_BUFFER, GL_UNSIGNED_BYTE, GL_UNSIGNED_INT, GL_UNSIGNED_INT_24_8,
+    GL_UNSIGNED_SHORT, GL_VALIDATE_STATUS, GL_VENDOR, GL_VERSION, GL_VERTEX_ARRAY_BINDING,
+    GL_VERTEX_SHADER, GL_VIEWPORT, GLbitfield, GLboolean, GLenum, GLint, GLsizei, GLuint,
+    ICD_VERSION_1, ICD_VERSION_2, WGL_CONTEXT_COMPATIBILITY_PROFILE_BIT_ARB,
+    WGL_CONTEXT_CORE_PROFILE_BIT_ARB, WGL_CONTEXT_FLAGS_ARB, WGL_CONTEXT_LAYER_PLANE_ARB,
+    WGL_CONTEXT_MAJOR_VERSION_ARB, WGL_CONTEXT_MINOR_VERSION_ARB, WGL_CONTEXT_PROFILE_MASK_ARB,
 };
 
 pub const GL_VENDOR_STR: &[u8] = b"GCL6 Open Source\0";
@@ -114,6 +121,27 @@ pub struct GlContext {
     pub viewport: [GLint; 4],
     pub clear_color: [f32; 4],
     pub clear_depth: f64,
+    // Quadro CAD / Fixed-Function raster & lighting fast-path state
+    pub line_smooth: bool,
+    pub polygon_smooth: bool,
+    pub lighting_enabled: bool,
+    pub light_mask: u8,
+    pub color_material_enabled: bool,
+    pub normalize_enabled: bool,
+    pub blend_enabled: bool,
+    pub depth_test_enabled: bool,
+    pub stencil_test_enabled: bool,
+    pub cull_face_enabled: bool,
+    pub scissor_test_enabled: bool,
+    pub dither_enabled: bool,
+    pub multisample_enabled: bool,
+    pub light_model_two_side: GLint,
+    pub light_model_local_viewer: GLint,
+    pub polygon_mode_front: GLenum,
+    pub polygon_mode_back: GLenum,
+    pub line_width: f32,
+    pub line_smooth_hint: GLenum,
+    pub polygon_smooth_hint: GLenum,
     pub draw_calls: u64,
     pub compute_dispatches: u64,
     pub memory_barriers: u64,
@@ -151,6 +179,26 @@ impl GlContext {
             viewport: [0, 0, 1920, 1080],
             clear_color: [0.0, 0.0, 0.0, 1.0],
             clear_depth: 1.0,
+            line_smooth: false,
+            polygon_smooth: false,
+            lighting_enabled: false,
+            light_mask: 0,
+            color_material_enabled: false,
+            normalize_enabled: false,
+            blend_enabled: false,
+            depth_test_enabled: false,
+            stencil_test_enabled: false,
+            cull_face_enabled: false,
+            scissor_test_enabled: false,
+            dither_enabled: true,
+            multisample_enabled: true,
+            light_model_two_side: 0,
+            light_model_local_viewer: 0,
+            polygon_mode_front: GL_FILL,
+            polygon_mode_back: GL_FILL,
+            line_width: 1.0,
+            line_smooth_hint: GL_DONT_CARE,
+            polygon_smooth_hint: GL_DONT_CARE,
             draw_calls: 0,
             compute_dispatches: 0,
             memory_barriers: 0,
@@ -738,6 +786,15 @@ impl GlState {
             self.contexts[di].viewport = self.contexts[si].viewport;
             self.contexts[di].clear_color = self.contexts[si].clear_color;
             self.contexts[di].clear_depth = self.contexts[si].clear_depth;
+            self.contexts[di].line_smooth = self.contexts[si].line_smooth;
+            self.contexts[di].polygon_smooth = self.contexts[si].polygon_smooth;
+            self.contexts[di].lighting_enabled = self.contexts[si].lighting_enabled;
+            self.contexts[di].light_mask = self.contexts[si].light_mask;
+            self.contexts[di].light_model_two_side = self.contexts[si].light_model_two_side;
+            self.contexts[di].polygon_mode_front = self.contexts[si].polygon_mode_front;
+            self.contexts[di].polygon_mode_back = self.contexts[si].polygon_mode_back;
+            self.contexts[di].line_width = self.contexts[si].line_width;
+            self.contexts[di].line_smooth_hint = self.contexts[si].line_smooth_hint;
         }
         true
     }
@@ -910,10 +967,232 @@ impl GlState {
                 }
                 n
             }
+            GL_LINE_SMOOTH => {
+                out[0] = ctx_opt.map(|c| if c.line_smooth { 1 } else { 0 }).unwrap_or(0);
+                1
+            }
+            GL_POLYGON_SMOOTH => {
+                out[0] = ctx_opt.map(|c| if c.polygon_smooth { 1 } else { 0 }).unwrap_or(0);
+                1
+            }
+            GL_LIGHTING => {
+                out[0] = ctx_opt.map(|c| if c.lighting_enabled { 1 } else { 0 }).unwrap_or(0);
+                1
+            }
+            GL_LIGHT_MODEL_TWO_SIDE => {
+                out[0] = ctx_opt.map(|c| c.light_model_two_side).unwrap_or(0);
+                1
+            }
+            GL_LIGHT_MODEL_LOCAL_VIEWER => {
+                out[0] = ctx_opt.map(|c| c.light_model_local_viewer).unwrap_or(0);
+                1
+            }
+            GL_POLYGON_MODE => {
+                let (f, b) = ctx_opt
+                    .map(|c| (c.polygon_mode_front as GLint, c.polygon_mode_back as GLint))
+                    .unwrap_or((GL_FILL as GLint, GL_FILL as GLint));
+                out[0] = f;
+                if out.len() >= 2 {
+                    out[1] = b;
+                    2
+                } else {
+                    1
+                }
+            }
+            GL_LINE_WIDTH => {
+                out[0] = ctx_opt.map(|c| (c.line_width + 0.5) as GLint).unwrap_or(1);
+                1
+            }
+            GL_LINE_SMOOTH_HINT => {
+                out[0] = ctx_opt.map(|c| c.line_smooth_hint as GLint).unwrap_or(GL_DONT_CARE as GLint);
+                1
+            }
+            GL_POLYGON_SMOOTH_HINT => {
+                out[0] = ctx_opt.map(|c| c.polygon_smooth_hint as GLint).unwrap_or(GL_DONT_CARE as GLint);
+                1
+            }
+            GL_BLEND => {
+                out[0] = ctx_opt.map(|c| if c.blend_enabled { 1 } else { 0 }).unwrap_or(0);
+                1
+            }
+            GL_DEPTH_TEST => {
+                out[0] = ctx_opt.map(|c| if c.depth_test_enabled { 1 } else { 0 }).unwrap_or(0);
+                1
+            }
+            GL_CULL_FACE => {
+                out[0] = ctx_opt.map(|c| if c.cull_face_enabled { 1 } else { 0 }).unwrap_or(0);
+                1
+            }
             _ => {
                 self.set_error(GL_INVALID_ENUM);
                 0
             }
+        }
+    }
+
+    pub fn get_booleanv(&mut self, pname: GLenum, out: &mut [GLboolean]) -> usize {
+        if out.is_empty() {
+            return 0;
+        }
+        let mut iv = [0i32; 4];
+        let n = self.get_integerv(pname, &mut iv);
+        let cnt = n.min(out.len());
+        let mut i = 0;
+        while i < cnt {
+            out[i] = if iv[i] != 0 { GL_TRUE } else { GL_FALSE };
+            i += 1;
+        }
+        cnt
+    }
+
+    pub fn get_floatv(&mut self, pname: GLenum, out: &mut [f32]) -> usize {
+        if out.is_empty() {
+            return 0;
+        }
+        if pname == GL_LINE_WIDTH {
+            out[0] = self
+                .current_ctx_idx()
+                .map(|i| self.contexts[i].line_width)
+                .unwrap_or(1.0);
+            return 1;
+        }
+        let mut iv = [0i32; 4];
+        let n = self.get_integerv(pname, &mut iv);
+        let cnt = n.min(out.len());
+        let mut i = 0;
+        while i < cnt {
+            out[i] = iv[i] as f32;
+            i += 1;
+        }
+        cnt
+    }
+
+    // ---- Quadro CAD Fast-Path State Controls ----
+
+    fn set_cap(&mut self, cap: GLenum, enabled: bool) {
+        let Some(cidx) = self.current_ctx_idx() else {
+            return;
+        };
+        let c = &mut self.contexts[cidx];
+        match cap {
+            GL_LINE_SMOOTH => c.line_smooth = enabled,
+            GL_POLYGON_SMOOTH => c.polygon_smooth = enabled,
+            GL_LIGHTING => c.lighting_enabled = enabled,
+            GL_COLOR_MATERIAL => c.color_material_enabled = enabled,
+            GL_NORMALIZE => c.normalize_enabled = enabled,
+            GL_BLEND => c.blend_enabled = enabled,
+            GL_DEPTH_TEST => c.depth_test_enabled = enabled,
+            GL_STENCIL_TEST => c.stencil_test_enabled = enabled,
+            GL_CULL_FACE => c.cull_face_enabled = enabled,
+            GL_SCISSOR_TEST => c.scissor_test_enabled = enabled,
+            GL_DITHER => c.dither_enabled = enabled,
+            GL_MULTISAMPLE => c.multisample_enabled = enabled,
+            x if (GL_LIGHT0..=GL_LIGHT7).contains(&x) => {
+                let bit = 1u8 << (x - GL_LIGHT0);
+                if enabled {
+                    c.light_mask |= bit;
+                } else {
+                    c.light_mask &= !bit;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn enable(&mut self, cap: GLenum) {
+        self.set_cap(cap, true);
+    }
+
+    pub fn disable(&mut self, cap: GLenum) {
+        self.set_cap(cap, false);
+    }
+
+    pub fn is_enabled(&self, cap: GLenum) -> GLboolean {
+        let Some(cidx) = self.current_ctx_idx() else {
+            return GL_FALSE;
+        };
+        let c = &self.contexts[cidx];
+        let on = match cap {
+            GL_LINE_SMOOTH => c.line_smooth,
+            GL_POLYGON_SMOOTH => c.polygon_smooth,
+            GL_LIGHTING => c.lighting_enabled,
+            GL_COLOR_MATERIAL => c.color_material_enabled,
+            GL_NORMALIZE => c.normalize_enabled,
+            GL_BLEND => c.blend_enabled,
+            GL_DEPTH_TEST => c.depth_test_enabled,
+            GL_STENCIL_TEST => c.stencil_test_enabled,
+            GL_CULL_FACE => c.cull_face_enabled,
+            GL_SCISSOR_TEST => c.scissor_test_enabled,
+            GL_DITHER => c.dither_enabled,
+            GL_MULTISAMPLE => c.multisample_enabled,
+            x if (GL_LIGHT0..=GL_LIGHT7).contains(&x) => (c.light_mask & (1u8 << (x - GL_LIGHT0))) != 0,
+            _ => false,
+        };
+        if on { GL_TRUE } else { GL_FALSE }
+    }
+
+    pub fn light_model_i(&mut self, pname: GLenum, param: GLint) {
+        let Some(cidx) = self.current_ctx_idx() else {
+            return;
+        };
+        match pname {
+            GL_LIGHT_MODEL_TWO_SIDE => {
+                self.contexts[cidx].light_model_two_side = if param != 0 { 1 } else { 0 };
+            }
+            GL_LIGHT_MODEL_LOCAL_VIEWER => {
+                self.contexts[cidx].light_model_local_viewer = if param != 0 { 1 } else { 0 };
+            }
+            GL_LIGHT_MODEL_COLOR_CONTROL | GL_LIGHT_MODEL_AMBIENT => {}
+            _ => self.set_error(GL_INVALID_ENUM),
+        }
+    }
+
+    pub fn light_model_f(&mut self, pname: GLenum, param: f32) {
+        self.light_model_i(pname, if param != 0.0 { 1 } else { 0 });
+    }
+
+    pub fn polygon_mode(&mut self, face: GLenum, mode: GLenum) {
+        if mode != GL_POINT && mode != GL_LINE && mode != GL_FILL {
+            self.set_error(GL_INVALID_ENUM);
+            return;
+        }
+        let Some(cidx) = self.current_ctx_idx() else {
+            return;
+        };
+        match face {
+            GL_FRONT => self.contexts[cidx].polygon_mode_front = mode,
+            GL_BACK => self.contexts[cidx].polygon_mode_back = mode,
+            GL_FRONT_AND_BACK => {
+                self.contexts[cidx].polygon_mode_front = mode;
+                self.contexts[cidx].polygon_mode_back = mode;
+            }
+            _ => self.set_error(GL_INVALID_ENUM),
+        }
+    }
+
+    pub fn line_width(&mut self, width: f32) {
+        if !width.is_finite() || width <= 0.0 {
+            self.set_error(GL_INVALID_VALUE);
+            return;
+        }
+        if let Some(cidx) = self.current_ctx_idx() {
+            self.contexts[cidx].line_width = width;
+        }
+    }
+
+    pub fn hint(&mut self, target: GLenum, mode: GLenum) {
+        if mode != GL_DONT_CARE && mode != GL_FASTEST && mode != GL_NICEST {
+            self.set_error(GL_INVALID_ENUM);
+            return;
+        }
+        let Some(cidx) = self.current_ctx_idx() else {
+            return;
+        };
+        match target {
+            GL_LINE_SMOOTH_HINT => self.contexts[cidx].line_smooth_hint = mode,
+            GL_POLYGON_SMOOTH_HINT => self.contexts[cidx].polygon_smooth_hint = mode,
+            GL_PERSPECTIVE_CORRECTION_HINT => {}
+            _ => {}
         }
     }
 
@@ -2538,23 +2817,82 @@ impl GlState {
             return true;
         }
         let vp = self.get_viewport();
+        let (line_smooth, line_width, poly_wire, two_sided_lit) = self
+            .current_ctx_idx()
+            .map(|cidx| {
+                let c = &self.contexts[cidx];
+                (
+                    c.line_smooth,
+                    c.line_width,
+                    c.polygon_mode_front == GL_LINE || c.polygon_mode_back == GL_LINE,
+                    c.lighting_enabled && c.light_model_two_side != 0,
+                )
+            })
+            .unwrap_or((false, 1.0, false, false));
         let Some((buf, fb_w, fb_h)) = fb else {
             return true;
         };
+        let first_u = first as usize;
+        let count_u = count as usize;
         if mode == GL_TRIANGLES {
-            let first_u = first as usize;
-            let count_u = count as usize;
             let tri_count = count_u / 3;
             if tri_count == 0 {
                 return true;
             }
             if let Some(bytes) = vbo_bytes {
-                if Self::rasterize_from_vbo_rgba8(bytes, first_u, tri_count, buf, fb_w, fb_h, vp) {
+                if Self::rasterize_from_vbo_rgba8(
+                    bytes,
+                    first_u,
+                    tri_count,
+                    buf,
+                    fb_w,
+                    fb_h,
+                    vp,
+                    poly_wire,
+                    line_width,
+                    line_smooth,
+                    two_sided_lit,
+                ) {
                     return true;
                 }
             }
             // No populated VBO / vertex attrib array bound -> rasterize default NDC triangle.
-            rasterize_triangles_rgba8(buf, fb_w, fb_h, vp, &DEFAULT_TRIANGLE_VERTS);
+            if poly_wire {
+                rasterize_triangle_wireframe_rgba8(
+                    buf,
+                    fb_w,
+                    fb_h,
+                    vp,
+                    DEFAULT_TRIANGLE_VERTS[0],
+                    DEFAULT_TRIANGLE_VERTS[1],
+                    DEFAULT_TRIANGLE_VERTS[2],
+                    line_width,
+                    line_smooth,
+                );
+            } else {
+                rasterize_triangles_rgba8(buf, fb_w, fb_h, vp, &DEFAULT_TRIANGLE_VERTS);
+            }
+        } else if mode == GL_LINES || mode == GL_LINE_STRIP || mode == GL_LINE_LOOP {
+            if count_u < 2 {
+                return true;
+            }
+            if let Some(bytes) = vbo_bytes {
+                if Self::rasterize_lines_from_vbo_rgba8(
+                    mode,
+                    bytes,
+                    first_u,
+                    count_u,
+                    buf,
+                    fb_w,
+                    fb_h,
+                    vp,
+                    line_width,
+                    line_smooth,
+                ) {
+                    return true;
+                }
+            }
+            rasterize_lines_rgba8(buf, fb_w, fb_h, vp, &DEFAULT_LINE_VERTS, line_width, line_smooth);
         }
         true
     }
@@ -2563,6 +2901,18 @@ impl GlState {
         f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
     }
 
+    #[inline]
+    fn shade_cad_vertex(mut v: Vertex2D, two_sided_lit: bool) -> Vertex2D {
+        if two_sided_lit {
+            // Subtle two-sided CAD diffuse boost ensuring both front/back faces stay lit.
+            v.r = (v.r * 0.85 + 0.15).min(1.0);
+            v.g = (v.g * 0.85 + 0.15).min(1.0);
+            v.b = (v.b * 0.85 + 0.15).min(1.0);
+        }
+        v
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn rasterize_from_vbo_rgba8(
         bytes: &[u8],
         first: usize,
@@ -2571,6 +2921,10 @@ impl GlState {
         fb_w: u32,
         fb_h: u32,
         vp: [i32; 4],
+        wireframe: bool,
+        line_width: f32,
+        line_smooth: bool,
+        two_sided_lit: bool,
     ) -> bool {
         let vert_end = first.saturating_add(tri_count.saturating_mul(3));
         // Layout A: packed Vertex2D (6 * f32 = 24 bytes per vertex: x, y, r, g, b, a)
@@ -2599,17 +2953,26 @@ impl GlState {
                         let mut k = 0usize;
                         while k < 3 {
                             let base = (first + t * 3 + k) * 24;
-                            tri[k] = Vertex2D {
-                                x: Self::read_f32_le(bytes, base),
-                                y: Self::read_f32_le(bytes, base + 4),
-                                r: Self::read_f32_le(bytes, base + 8),
-                                g: Self::read_f32_le(bytes, base + 12),
-                                b: Self::read_f32_le(bytes, base + 16),
-                                a: Self::read_f32_le(bytes, base + 20),
-                            };
+                            tri[k] = Self::shade_cad_vertex(
+                                Vertex2D {
+                                    x: Self::read_f32_le(bytes, base),
+                                    y: Self::read_f32_le(bytes, base + 4),
+                                    r: Self::read_f32_le(bytes, base + 8),
+                                    g: Self::read_f32_le(bytes, base + 12),
+                                    b: Self::read_f32_le(bytes, base + 16),
+                                    a: Self::read_f32_le(bytes, base + 20),
+                                },
+                                two_sided_lit,
+                            );
                             k += 1;
                         }
-                        rasterize_triangle_rgba8(fb, fb_w, fb_h, vp, tri[0], tri[1], tri[2]);
+                        if wireframe {
+                            rasterize_triangle_wireframe_rgba8(
+                                fb, fb_w, fb_h, vp, tri[0], tri[1], tri[2], line_width, line_smooth,
+                            );
+                        } else {
+                            rasterize_triangle_rgba8(fb, fb_w, fb_h, vp, tri[0], tri[1], tri[2]);
+                        }
                         t += 1;
                     }
                     return true;
@@ -2648,17 +3011,26 @@ impl GlState {
                         while k < 3 {
                             let base = (first + t * 3 + k) * 8;
                             let c = cols[k];
-                            tri[k] = Vertex2D::new(
-                                Self::read_f32_le(bytes, base),
-                                Self::read_f32_le(bytes, base + 4),
-                                c[0],
-                                c[1],
-                                c[2],
-                                c[3],
+                            tri[k] = Self::shade_cad_vertex(
+                                Vertex2D::new(
+                                    Self::read_f32_le(bytes, base),
+                                    Self::read_f32_le(bytes, base + 4),
+                                    c[0],
+                                    c[1],
+                                    c[2],
+                                    c[3],
+                                ),
+                                two_sided_lit,
                             );
                             k += 1;
                         }
-                        rasterize_triangle_rgba8(fb, fb_w, fb_h, vp, tri[0], tri[1], tri[2]);
+                        if wireframe {
+                            rasterize_triangle_wireframe_rgba8(
+                                fb, fb_w, fb_h, vp, tri[0], tri[1], tri[2], line_width, line_smooth,
+                            );
+                        } else {
+                            rasterize_triangle_rgba8(fb, fb_w, fb_h, vp, tri[0], tri[1], tri[2]);
+                        }
                         t += 1;
                     }
                     return true;
@@ -2666,6 +3038,96 @@ impl GlState {
             }
         }
         false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rasterize_lines_from_vbo_rgba8(
+        mode: GLenum,
+        bytes: &[u8],
+        first: usize,
+        count: usize,
+        fb: &mut [u8],
+        fb_w: u32,
+        fb_h: u32,
+        vp: [i32; 4],
+        line_width: f32,
+        line_smooth: bool,
+    ) -> bool {
+        let vert_end = first.saturating_add(count);
+        let read_v24 = |vi: usize| -> Vertex2D {
+            let base = vi * 24;
+            Vertex2D {
+                x: Self::read_f32_le(bytes, base),
+                y: Self::read_f32_le(bytes, base + 4),
+                r: Self::read_f32_le(bytes, base + 8),
+                g: Self::read_f32_le(bytes, base + 12),
+                b: Self::read_f32_le(bytes, base + 16),
+                a: Self::read_f32_le(bytes, base + 20),
+            }
+        };
+        let read_v8 = |vi: usize| -> Vertex2D {
+            let base = vi * 8;
+            Vertex2D::new(
+                Self::read_f32_le(bytes, base),
+                Self::read_f32_le(bytes, base + 4),
+                0.85,
+                0.92,
+                1.0,
+                1.0,
+            )
+        };
+
+        let stride = if vert_end.checked_mul(24).is_some_and(|n| bytes.len() >= n) {
+            24usize
+        } else if vert_end.checked_mul(8).is_some_and(|n| bytes.len() >= n) {
+            8usize
+        } else {
+            return false;
+        };
+
+        let mut any_nonzero = false;
+        let mut vi = first;
+        while vi < vert_end {
+            let base = vi * stride;
+            let x = Self::read_f32_le(bytes, base);
+            let y = Self::read_f32_le(bytes, base + 4);
+            if !x.is_finite() || !y.is_finite() {
+                return false;
+            }
+            if x != 0.0 || y != 0.0 {
+                any_nonzero = true;
+            }
+            vi += 1;
+        }
+        if !any_nonzero {
+            return false;
+        }
+
+        let load_v = |idx: usize| if stride == 24 { read_v24(idx) } else { read_v8(idx) };
+        if mode == GL_LINES {
+            let segs = count / 2;
+            let mut s = 0usize;
+            while s < segs {
+                let v0 = load_v(first + s * 2);
+                let v1 = load_v(first + s * 2 + 1);
+                rasterize_line_rgba8(fb, fb_w, fb_h, vp, v0, v1, line_width, line_smooth);
+                s += 1;
+            }
+        } else {
+            let mut s = 0usize;
+            while s + 1 < count {
+                let v0 = load_v(first + s);
+                let v1 = load_v(first + s + 1);
+                rasterize_line_rgba8(fb, fb_w, fb_h, vp, v0, v1, line_width, line_smooth);
+                s += 1;
+            }
+            if mode == GL_LINE_LOOP && count >= 3 {
+                let v0 = load_v(first + count - 1);
+                let v1 = load_v(first);
+                rasterize_line_rgba8(fb, fb_w, fb_h, vp, v0, v1, line_width, line_smooth);
+            }
+        }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]

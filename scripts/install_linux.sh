@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# GCL6 v3.3.0 Safe Linux Installer & Native NVIDIA Rollback Script
+# GCL6 v3.4.0 Safe Linux Installer & Native NVIDIA Rollback Script
 # Installs gcl_kmd.ko + libcuda.so.1 + libnvcuvid.so.1 + libnvidia-encode.so.1 (and optional libnvidia-ml.so.1)
 # without modifying system /usr/lib NVIDIA libraries.
 
@@ -21,7 +21,7 @@ STATE_FILE="$STATE_DIR/state.env"
 
 usage() {
     cat <<'EOF'
-GCL6 v3.3.0 Linux Installer & Rollback
+GCL6 v3.4.0 Linux Installer & Rollback
 
 Usage:
   install_linux.sh (--install | --restore | --status) [OPTIONS]
@@ -216,7 +216,7 @@ find_libnvml() {
 }
 
 show_status() {
-    printf '\n=== GCL6 v3.3.0 Linux Driver Status ===\n'
+    printf '\n=== GCL6 v3.4.0 Linux Driver Status ===\n'
     log_info "Kernel          : $(uname -r)"
     log_info "Repository root : $REPO_ROOT"
     log_info "Library dir     : $LIB_DIR"
@@ -447,7 +447,7 @@ do_install() {
         log_info "[DRY-RUN] Would write environment helper: $env_file"
     else
         cat > "$env_file" <<EOF
-# Source this file to run CUDA/NVDEC/NVENC/NVML applications against GCL6 v3.3.0
+# Source this file to run CUDA/NVDEC/NVENC/NVML applications against GCL6 v3.4.0
 export LD_LIBRARY_PATH="$LIB_DIR:\${LD_LIBRARY_PATH:-}"
 EOF
         log_ok "Wrote environment helper: $env_file"

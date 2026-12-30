@@ -1164,6 +1164,8 @@ typedef struct _GCL_RS_CHAN_STATE {
 	uint32_t channel_state_tex_gen;
 	uint32_t cb3_bytes;
 	uint32_t cb4_bytes;
+	uint32_t local_mem_max_sm_count;
+	uint32_t channel_state_lmem_sm;
 
 	uint32_t hw_ready;
 	uint32_t ce_ready;
@@ -1565,6 +1567,199 @@ typedef struct _GCL_RS_VMM_STATE {
 	uint8_t          multi_gpu;
 } GCL_RS_VMM_STATE;
 
+typedef struct _GCL_RS_SLM_ALIASED_PLAN {
+	uint32_t use_aliased;
+	uint32_t max_sm_count;
+	uint32_t backing_2m_slots;
+	uint32_t pde2_start;
+	uint32_t pde2_count;
+	uint32_t pad0;
+	uint64_t backing_bytes;
+	uint64_t per_tpc;
+	uint64_t total_va_bytes;
+	uint64_t alias_va_base;
+} GCL_RS_SLM_ALIASED_PLAN;
+
+typedef struct _GCL_RS_LMEM_CHUNK {
+	uint64_t phys_base;
+	uint32_t pages;
+	uint8_t  is_sys;
+	uint8_t  pad[3];
+	GCL_RS_DMA_BUF dma;
+} GCL_RS_LMEM_CHUNK;
+
+typedef struct _GCL_RS_SLM_STATE {
+	uint64_t          *pde2;
+	uint64_t           local_mem_va;
+	uint64_t           local_mem_phys;
+	uint64_t           local_mem_per_tpc;
+	GCL_RS_LMEM_CHUNK *local_mem_chunks;
+	uint32_t           local_mem_pages;
+	uint32_t           local_mem_per_thread;
+	uint32_t           local_mem_chunk_count;
+	uint32_t           boot0;
+	uint32_t           hw_tpcs;
+	uint32_t           alias_active;
+	uint32_t           need_sm_restore;
+	uint32_t           pde2_start;
+	uint32_t           pde2_count;
+	uint32_t           max_sm_count;
+	uint32_t           backing_2m_slots;
+	uint32_t           state_changed;
+	GCL_RS_DMA_BUF     alias_pde1;
+	GCL_RS_DMA_BUF     alias_pde0;
+} GCL_RS_SLM_STATE;
+
+typedef struct _GCL_RS_PREBUILT_GRAPH {
+	uint8_t   valid;
+	uint8_t   is_dag;
+	uint8_t   pad0[2];
+	uint32_t  count;
+	uint32_t  arena_off;
+	uint32_t  arena_bytes;
+	uint64_t  start_qmd_va;
+	uint64_t  push_va;
+	uint64_t  dag_sem_va;
+	uint32_t  push_words;
+	uint32_t  pad1;
+	uint32_t *push_cpu;
+	uint32_t  lmem_patch_off;
+	uint32_t  pad2;
+	uint64_t  built_local_mem_va;
+	uint64_t  built_local_mem_per_tpc;
+	uint32_t  built_tex_gen;
+	uint32_t  last_tag;
+	uint32_t  tail_qmd[64];
+} GCL_RS_PREBUILT_GRAPH;
+
+typedef struct _GCL_RS_GRAPH_CTX GCL_RS_GRAPH_CTX;
+
+typedef struct _GCL_RS_GRAPH_OPS {
+	void    *(*alloc_pool)(uint64_t bytes, uint32_t tag);
+	void     (*free_pool)(void *ptr, uint32_t tag);
+	int32_t  (*wait_pending)(void *ctx);
+	int32_t  (*ensure_copy_code)(void *ctx);
+	int32_t  (*ensure_lmem)(void *ctx, GCL_RS_GRAPH_CTX *gc, uint32_t max_lmem);
+	int32_t  (*copy_d2d)(void *ctx, uint64_t src_va, uint64_t dst_va, uint64_t bytes, uint32_t prefer_ce);
+	int32_t  (*ce_copy_ex)(void *ctx, uint64_t src_va, uint64_t dst_va, uint64_t bytes);
+	int32_t  (*submit_copy_batch)(void *ctx, const void *launch, const uint8_t *sass, uint32_t sass_len);
+	uint64_t (*query_free_vram)(void *ctx);
+	void     (*publish_um)(void *ctx);
+	void     (*mem_barrier)(void);
+} GCL_RS_GRAPH_OPS;
+
+struct _GCL_RS_GRAPH_CTX {
+	GCL_RS_PREBUILT_GRAPH *graphs;
+	uint32_t *arena_bits;
+	uint64_t *build_diag;
+	uint8_t  *stage_cpu;
+	uint32_t *arena_used;
+	uint32_t *arena_hint;
+	uint32_t *last_graph_handle;
+	uint8_t  *data_dirty;
+	uint64_t  graph_arena_vid_pa;
+	uint64_t  graph_arena_va_base;
+	uint64_t  stage_va;
+	uint64_t  cb3_ext_va;
+	uint64_t  cb4_ext_va;
+	uint64_t  tsc_va;
+	uint64_t  tic_va;
+	uint64_t  local_mem_va;
+	uint64_t  local_mem_per_tpc;
+	uint64_t  channel_state_lmem_va;
+	uint64_t  channel_state_lmem_tpc;
+	uint32_t  max_graphs;
+	uint32_t  bit_words;
+	uint32_t  arena_bytes;
+	uint32_t  boot0;
+	uint32_t  compute_class;
+	uint32_t  cb3_bytes;
+	uint32_t  cb4_bytes;
+	uint32_t  tex_pool_gen;
+	uint32_t  channel_state_tex_gen;
+	uint32_t  lmem_max_sm_count;
+	uint8_t   hw_ready;
+	uint8_t   has_stage_pt;
+	uint8_t   ce_avail;
+	uint8_t   channel_state_init;
+	uint8_t   has_tex_pool;
+	uint8_t   pad[3];
+};
+
+typedef struct _GCL_RS_ARENA_CTX {
+	const GCL_RS_DMA_BUF *code_arena_buf;
+	const GCL_RS_DMA_BUF *code_arena_pts;
+	uint8_t  *stage_cpu;
+	uint8_t  *cb3_sys_cpu;
+	uint8_t  *cb4_sys_cpu;
+	uint32_t *code_arena_chunk;
+	uint32_t *code_arena_off;
+	uint32_t *cb3_bytes;
+	uint32_t *cb4_bytes;
+	uint8_t  *copy_code_ready;
+	uint8_t  *data_dirty;
+	uint64_t  vram_bytes;
+	uint64_t  code_arena_vid_pa;
+	uint64_t  code_arena_va_base;
+	uint64_t  stage_va;
+	uint64_t  cb3_ext_va;
+	uint64_t  cb4_ext_va;
+	uint64_t  copy_ext_va;
+	uint64_t  copy2d_ext_va;
+	uint32_t  boot0;
+	uint32_t  code_arena_max_chunks;
+	uint8_t   hw_ready;
+	uint8_t   has_stage_pt;
+	uint8_t   ce_avail;
+	uint8_t   direct_ce2;
+	uint32_t  pad;
+} GCL_RS_ARENA_CTX;
+
+typedef struct _GCL_RS_DMA_SPEC {
+	GCL_RS_DMA_BUF *buf;
+	uint64_t        bytes;
+} GCL_RS_DMA_SPEC;
+
+typedef struct _GCL_RS_INSTALL_VASPACE_IN {
+	uint8_t               *image_cpu;
+	uint64_t              *user_pt0_cpu;
+	uint64_t              *epde0_cpu;
+	uint64_t              *ept0_cpu;
+	uint64_t              *ept1_cpu;
+	uint64_t              *ept2_cpu;
+	uint64_t              *stage_pt_cpu;
+	const GCL_RS_DMA_BUF  *code_arena_buf;
+	const GCL_RS_DMA_BUF  *code_arena_pts;
+	const GCL_RS_DMA_BUF  *user_pts;
+	void                  *vram_spans;
+	void                  *big_va_spans;
+	void                  *free_spans;
+	uint32_t              *graph_arena_bits;
+	GCL_RS_CTRL_PT_PA_IN   pt_in;
+	GCL_RS_VASPACE_LAYOUT_INPUT layout_in;
+	uint64_t               stage_pt_pa;
+	uint64_t               code_arena_buf0_pa;
+	uint32_t               image_len;
+	uint32_t               staging_pt_start;
+	uint32_t               staging_pt_count;
+	uint32_t               max_vram_spans;
+	uint32_t               max_va_spans;
+	uint32_t               graph_bits_words;
+} GCL_RS_INSTALL_VASPACE_IN;
+
+typedef struct _GCL_RS_POOL_ALLOC_SPEC {
+	void   **slot;
+	uint64_t bytes;
+	uint32_t tag;
+	uint32_t required;
+} GCL_RS_POOL_ALLOC_SPEC;
+
+typedef struct _GCL_RS_POOL_SLOT {
+	void   **slot;
+	uint32_t tag;
+	uint32_t pad;
+} GCL_RS_POOL_SLOT;
+
 #ifdef C_ASSERT
 C_ASSERT(sizeof(GCL_RS_CODE_ARENA_PLAN) == 56);
 C_ASSERT(sizeof(GCL_RS_CTRL_PT_PA_IN) == 152);
@@ -1576,6 +1771,14 @@ C_ASSERT(sizeof(GCL_RS_UM_STATE_SYNC) == 48);
 C_ASSERT(sizeof(GCL_RS_DMA_BUF) == 32);
 C_ASSERT(sizeof(GCL_RS_VMM_OPS) == 80);
 C_ASSERT(sizeof(GCL_RS_VMM_STATE) == 176);
+C_ASSERT(sizeof(GCL_RS_SLM_ALIASED_PLAN) == 56);
+C_ASSERT(sizeof(GCL_RS_LMEM_CHUNK) == 48);
+C_ASSERT(sizeof(GCL_RS_SLM_STATE) == 152);
+C_ASSERT(sizeof(GCL_RS_PREBUILT_GRAPH) == 344);
+C_ASSERT(sizeof(GCL_RS_GRAPH_OPS) == 88);
+C_ASSERT(sizeof(GCL_RS_GRAPH_CTX) == 200);
+C_ASSERT(sizeof(GCL_RS_ARENA_CTX) == 168);
+C_ASSERT(sizeof(GCL_RS_DMA_SPEC) == 16);
 #endif
 
 extern uint32_t gcl_rs_qmd_lmem_high_size(uint32_t lmem_bytes);
@@ -1665,6 +1868,29 @@ extern int32_t  gcl_rs_vmm_map(const GCL_RS_VMM_OPS *ops, void *ctx, const GCL_R
 extern void     gcl_rs_vmm_flush_tlb(const GCL_RS_VMM_OPS *ops, void *ctx, const GCL_RS_VMM_STATE *st);
 extern uint64_t gcl_rs_vmm_query_free_bytes(const GCL_RS_VMM_OPS *ops, void *ctx, const GCL_RS_VMM_STATE *st);
 extern void     gcl_rs_vmm_release_all_big_pts(const GCL_RS_VMM_OPS *ops, void *ctx, const GCL_RS_VMM_STATE *st);
+extern uint32_t gcl_rs_vmm_plan_slm_aliased(uint32_t boot0, uint32_t min_per_thread, uint32_t hw_tpcs, uint64_t free_vram, GCL_RS_SLM_ALIASED_PLAN *out);
+extern uint32_t gcl_rs_vmm_fill_aliased_slm_tables(uint64_t *pde2, uint64_t *pde1_cpu, uint64_t pde1_pa, uint64_t *pde0_cpu, uint64_t pde0_pa, uint32_t pde2_start, uint32_t pde2_count, const uint64_t *chunk_pas_2m, const uint8_t *chunk_is_sys, uint32_t chunk_count_2m);
+extern void     gcl_rs_vmm_clear_aliased_slm_pde2(uint64_t *pde2, uint32_t pde2_start, uint32_t pde2_count);
+extern void     gcl_rs_vmm_slm_free_backing(const GCL_RS_VMM_OPS *ops, void *ctx, const GCL_RS_VMM_STATE *st, GCL_RS_SLM_STATE *slm);
+extern int32_t  gcl_rs_vmm_slm_release(const GCL_RS_VMM_OPS *ops, void *ctx, const GCL_RS_VMM_STATE *st, GCL_RS_SLM_STATE *slm);
+extern int32_t  gcl_rs_vmm_slm_ensure(const GCL_RS_VMM_OPS *ops, void *ctx, const GCL_RS_VMM_STATE *st, GCL_RS_SLM_STATE *slm, uint32_t max_lmem_bytes);
+extern void     gcl_rs_vmm_graphs_reset(const GCL_RS_GRAPH_OPS *ops, void *ctx, const GCL_RS_GRAPH_CTX *gc);
+extern int32_t  gcl_rs_vmm_graph_destroy(const GCL_RS_GRAPH_OPS *ops, void *ctx, const GCL_RS_GRAPH_CTX *gc, uint32_t handle);
+extern int32_t  gcl_rs_vmm_graph_build(const GCL_RS_GRAPH_OPS *ops, void *ctx, GCL_RS_GRAPH_CTX *gc, const void *items, const void *metas, uint32_t count, uint32_t *out_handle);
+extern int32_t  gcl_rs_vmm_graph_update(const GCL_RS_GRAPH_OPS *ops, void *ctx, GCL_RS_GRAPH_CTX *gc, uint32_t handle, const void *items, const void *metas, uint32_t count);
+extern uint32_t gcl_rs_vmm_arena_alloc(const GCL_RS_GRAPH_OPS *ops, void *ctx, const GCL_RS_ARENA_CTX *ac, const uint8_t *code, uint32_t text_len, uint32_t c2_len, uint64_t *out_code_va, uint64_t *out_cb2_va);
+extern int32_t  gcl_rs_vmm_set_const_buf(const GCL_RS_GRAPH_OPS *ops, void *ctx, const GCL_RS_ARENA_CTX *ac, uint32_t slot, const uint8_t *data, uint32_t bytes);
+extern int32_t  gcl_rs_vmm_ensure_copy_code(const GCL_RS_GRAPH_OPS *ops, void *ctx, const GCL_RS_ARENA_CTX *ac, const uint8_t *copy_u4_sass, uint32_t copy_u4_bytes, uint32_t copy_u4_regs, const uint8_t *copy_2d_sass, uint32_t copy_2d_bytes);
+extern uint32_t gcl_rs_vmm_alloc_dma_table(const GCL_RS_VMM_OPS *ops, void *ctx, const GCL_RS_DMA_SPEC *specs, uint32_t count);
+extern void     gcl_rs_vmm_free_dma_table(const GCL_RS_VMM_OPS *ops, GCL_RS_DMA_BUF *const *bufs, uint32_t count);
+extern uint32_t gcl_rs_vmm_prepare_sm_copy_u4(uint64_t src_va, uint64_t dst_va, uint64_t copy_bytes, uint32_t max_blocks, uint32_t regs, uint64_t magic, void *out_launch);
+extern int32_t  gcl_rs_vmm_install_user_vaspace(const GCL_RS_INSTALL_VASPACE_IN *inp, GCL_RS_VASPACE_LAYOUT_PLAN *out_plan);
+extern uint32_t gcl_rs_vmm_alloc_pool_table(const GCL_RS_VMM_OPS *ops, const GCL_RS_POOL_ALLOC_SPEC *specs, uint32_t count);
+extern uint32_t gcl_rs_vmm_alloc_boot_rings(const GCL_RS_VMM_OPS *ops, void *ctx, GCL_RS_DMA_BUF *user_pts, uint32_t staging_pt_count, GCL_RS_DMA_BUF *rx_chunks, uint32_t *rx_chunk_count, uint64_t *rx_dma, uint32_t rx_total);
+extern void     gcl_rs_vmm_free_pool_table(const GCL_RS_VMM_OPS *ops, const GCL_RS_POOL_SLOT *slots, uint32_t count);
+extern void     gcl_rs_vmm_stop_free_arrays(const GCL_RS_VMM_OPS *ops, GCL_RS_DMA_BUF **big_pts, GCL_RS_DMA_BUF *big_pde0, uint32_t big_pde1_count, GCL_RS_DMA_BUF *rx_chunks, uint32_t rx_chunk_count, GCL_RS_DMA_BUF *user_pts, uint32_t max_user_pts, GCL_RS_DMA_BUF *code_arena_buf, GCL_RS_DMA_BUF *code_arena_pts, uint32_t code_arena_chunks, GCL_RS_PREBUILT_GRAPH *graphs, uint32_t max_graphs);
+extern int32_t  gcl_rs_vmm_set_tex_entry(const GCL_RS_VMM_OPS *ops, void *ctx, uint8_t *tex_cpu, uint32_t tic_idx, uint32_t tsc_idx, const uint8_t *tic, const uint8_t *tsc, uint32_t *tex_pool_gen, uint8_t *ch_state_init, uint8_t *last_rel_wfi, uint8_t *data_dirty);
+extern int32_t  gcl_rs_vmm_copy_d2d_ex(const GCL_RS_VMM_OPS *ops, void *ctx, uint32_t boot0, uint32_t hw_ready, uint32_t ce_ready, uint32_t ce_disabled, uint32_t prefer_ce, uint64_t src_va, uint64_t dst_va, uint64_t bytes, uint8_t *data_dirty, int32_t (*ce_copy_fn)(void *, uint64_t, uint64_t, uint64_t), int32_t (*sm_copy_fn)(void *, uint64_t, uint64_t, uint64_t, uint32_t));
 
 #ifdef __cplusplus
 }

@@ -2,6 +2,7 @@
 
 pub mod cond_graph;
 pub mod ctx_stream;
+pub mod cuda_helpers;
 pub mod dev_arch;
 pub mod device_attr;
 pub mod elf_fatbin;

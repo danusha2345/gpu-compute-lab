@@ -137,6 +137,7 @@ struct CudaMemEntry {
     memory: u64,
     dptr: CuDevicePtr,
     size: u64,
+    vram_dirty: bool,
 }
 
 impl CudaMemEntry {
@@ -147,6 +148,7 @@ impl CudaMemEntry {
             memory: 0,
             dptr: 0,
             size: 0,
+            vram_dirty: false,
         }
     }
 }
@@ -534,6 +536,7 @@ impl GlobalCudaState {
                         memory,
                         dptr,
                         size: alloc_size,
+                        vram_dirty: false,
                     };
                     b.vram_alloc_count = b.vram_alloc_count.wrapping_add(1);
                     return true;
@@ -636,8 +639,16 @@ impl GlobalCudaState {
                         if let Some((hptr, hcap)) = get_host_ptr(device, memory) {
                             if !hptr.is_null() && hcap > 0 {
                                 let sync_sz = (msize.min(hcap as u64)) as usize;
-                                unsafe {
-                                    f_htod(dptr, hptr as *const c_void, sync_sz);
+                                if unsafe {
+                                    f_htod(dptr, hptr as *const c_void, sync_sz)
+                                } == 0
+                                {
+                                    self.with_lock(|b| {
+                                        if let Some(idx) = b.find_mem(device as usize, memory) {
+                                            b.mems[idx].vram_dirty = true;
+                                        }
+                                        b.htod_count = b.htod_count.wrapping_add(1);
+                                    });
                                 }
                             }
                         }
@@ -1744,6 +1755,13 @@ impl GlobalCudaState {
                                                     }
                                                 }
                                                 self.with_lock(|b| {
+                                                    if use_direct_vram {
+                                                        if let Some(idx) =
+                                                            b.find_mem(dev_key, out_mem)
+                                                        {
+                                                            b.mems[idx].vram_dirty = true;
+                                                        }
+                                                    }
                                                     b.dispatch_count =
                                                         b.dispatch_count.wrapping_add(1);
                                                     b.rt_stats.gpu_rt_dispatches = b
@@ -1883,6 +1901,9 @@ impl GlobalCudaState {
                                     } == 0
                                     {
                                         self.with_lock(|b| {
+                                            if let Some(idx) = b.find_mem(dev_key, dst_mem) {
+                                                b.mems[idx].vram_dirty = true;
+                                            }
                                             b.dtod_count = b.dtod_count.wrapping_add(1);
                                         });
                                         saw_gpu_copy = true;
@@ -1907,6 +1928,10 @@ impl GlobalCudaState {
                                             } == 0
                                             {
                                                 self.with_lock(|b| {
+                                                    if let Some(idx) = b.find_mem(dev_key, dst_mem)
+                                                    {
+                                                        b.mems[idx].vram_dirty = true;
+                                                    }
                                                     b.htod_count = b.htod_count.wrapping_add(1);
                                                 });
                                                 saw_gpu_copy = true;
@@ -2010,6 +2035,65 @@ impl GlobalCudaState {
                     }
                 },
             );
+        }
+    }
+
+    pub fn mark_memory_host_newer(&self, device: *const c_void, memory: u64) {
+        self.with_lock(|b| {
+            if let Some(idx) = b.find_mem(device as usize, memory) {
+                b.mems[idx].vram_dirty = false;
+            }
+        });
+    }
+
+    pub fn read_memory_if_vram_dirty(
+        &self,
+        device: *const c_void,
+        memory: u64,
+        offset: u64,
+        dst_ptr: *mut u8,
+        dst_len: usize,
+    ) -> bool {
+        if dst_ptr.is_null() || dst_len == 0 || memory == 0 {
+            return false;
+        }
+        let (dptr, msize, dirty, vt_opt) = self.with_lock(|b| {
+            let mut dptr = 0u64;
+            let mut msize = 0u64;
+            let mut dirty = false;
+            if let Some(idx) = b.find_mem(device as usize, memory) {
+                dptr = b.mems[idx].dptr;
+                msize = b.mems[idx].size;
+                dirty = b.mems[idx].vram_dirty;
+            }
+            (dptr, msize, dirty, if b.active { Some(b.vt) } else { None })
+        });
+        if !dirty || dptr == 0 || offset.saturating_add(dst_len as u64) > msize {
+            return false;
+        }
+        let Some(vt) = vt_opt else {
+            return false;
+        };
+        if !vt.ensure_ctx() {
+            return false;
+        }
+        if let Some(f_sync) = vt.f_ctx_sync {
+            if unsafe { f_sync() } == 0 {
+                self.with_lock(|b| {
+                    b.sync_count = b.sync_count.wrapping_add(1);
+                });
+            }
+        }
+        let Some(f_dtoh) = vt.f_memcpy_dtoh else {
+            return false;
+        };
+        if unsafe { f_dtoh(dst_ptr as *mut c_void, dptr + offset, dst_len) } == 0 {
+            self.with_lock(|b| {
+                b.dtoh_count = b.dtoh_count.wrapping_add(1);
+            });
+            true
+        } else {
+            false
         }
     }
 

@@ -1,0 +1,23 @@
+[package]
+name = "gpurustc"
+version = "0.1.0"
+edition = "2021"
+description = "GPU-accelerated Rust-subset to native x86-64 compiler running on CUDA SMs"
+license = "MIT"
+
+[lib]
+name = "gpurustc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gpurustc"
+path = "src/main.rs"
+
+[dependencies]
+# Zero external dependencies — pure std + dynamic nvcuda.dll/libcuda.so.1 loader!
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = false

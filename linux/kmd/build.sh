@@ -132,6 +132,7 @@ PY
 
 # 5. Build Linux kernel module against running kernel headers
 KVER="${GCL_KVER:-$(uname -r)}"
+sed -i 's|../../../kernel/gcl_rs.h|../gcl_rs.h|g' "$BUILD_DIR/gpu_unlock/unlock_610.c"
 make -C "/lib/modules/$KVER/build" M="$BUILD_DIR" modules
 
 # 6. Verify module and copy artifact

@@ -992,4 +992,89 @@ static BOOL DeviceIoControl(HANDLE hDevice, DWORD dwIoControlCode,
  * and win/gcl_kmdf/gcl6_uapi.h (__u64 = uint64_t = unsigned long). */
 #define __u64 gcl6_compat_u64
 
+
+/* GCL_V330_LINUX_COMPAT */
+#ifndef GCL_V330_VOID_DEFINED
+#define GCL_V330_VOID_DEFINED
+typedef void VOID;
+typedef void *(*PROC)(void);
+typedef const char *LPCSTR;
+typedef char *LPSTR;
+#endif
+#ifndef ERROR_GEN_FAILURE
+#define ERROR_GEN_FAILURE 31L
+#endif
+#ifndef ERROR_NOT_SUPPORTED
+#define ERROR_NOT_SUPPORTED 50L
+#endif
+#ifndef ERROR_OUTOFMEMORY
+#define ERROR_OUTOFMEMORY 14L
+#endif
+#ifndef GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+#define GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS 0x00000004U
+#endif
+#ifndef GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT
+#define GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT 0x00000002U
+#endif
+#ifndef MOVEFILE_REPLACE_EXISTING
+#define MOVEFILE_REPLACE_EXISTING 0x1U
+#endif
+#ifndef MOVEFILE_WRITE_THROUGH
+#define MOVEFILE_WRITE_THROUGH 0x8U
+#endif
+#ifndef MEM_COMMIT
+#define MEM_COMMIT 0x1000U
+#define MEM_RESERVE 0x2000U
+#define MEM_RELEASE 0x8000U
+#define PAGE_READWRITE 0x04U
+#endif
+#ifndef _strtoi64
+#define _strtoi64 strtoll
+#endif
+#ifndef _WriteBarrier
+#define _WriteBarrier() __asm__ volatile("" ::: "memory")
+#endif
+#include <sys/stat.h>
+static inline void *VirtualAlloc(void *addr, size_t size, unsigned int type, unsigned int prot) {
+    (void)type; (void)prot;
+    void *p = mmap(addr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return (p == MAP_FAILED) ? NULL : p;
+}
+static inline int VirtualFree(void *addr, size_t size, unsigned int type) {
+    (void)type;
+    if (!addr) return 0;
+    return munmap(addr, size ? size : 4096) == 0 ? 1 : 0;
+}
+static inline int CreateDirectoryA(const char *path, void *sec) {
+    (void)sec;
+    return (mkdir(path, 0755) == 0 || errno == EEXIST) ? 1 : 0;
+}
+static inline int MoveFileExA(const char *src, const char *dst, unsigned int flags) {
+    (void)flags;
+    return (rename(src, dst) == 0) ? 1 : 0;
+}
+static inline int GetModuleHandleExA(unsigned int flags, const char *name, HMODULE *out) {
+    if (out) {
+        *out = (HMODULE)RTLD_DEFAULT;
+        if ((flags & GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS) && name) {
+            Dl_info di;
+            if (dladdr((const void *)name, &di) && di.dli_fname) {
+                void *h = dlopen(di.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+                if (h) *out = (HMODULE)h;
+            }
+        }
+    }
+    return 1;
+}
+
+
+/* GCL_V330_CUDA_RS_PROTOS */
+#include <stdint.h>
+#include <stddef.h>
+extern uint32_t gcl_cuda_rs_container_classify(const uint8_t *buf, size_t len);
+extern int32_t  gcl_cuda_rs_memcpy2d_ce_disjoint(uint64_t sd, uint64_t dd, uint64_t sp, uint64_t dp, uint64_t w, uint64_t h);
+extern int32_t  gcl_cuda_rs_graph_check_node_ref(uint32_t magic, int32_t has_graph, uint32_t idx, uint32_t count, int32_t ptr_match);
+extern int32_t  gcl_cuda_rs_graph_exec_kind_allowed(uint8_t orig_kind, uint8_t kind, uint32_t allowed_mask);
+extern int32_t  gcl_cuda_rs_graph_validate_add_slot(int32_t has_graph, int32_t has_meta, uint32_t count, uint32_t max_nodes);
+
 #endif /* GCL_WIN_COMPAT_H */

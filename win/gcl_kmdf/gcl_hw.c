@@ -7,247 +7,40 @@ typedef UINT8  u8;
 typedef UINT32 u32;
 typedef UINT64 u64;
 
-/* External Rust policy entry points in gcl_policy.obj */
-extern int  gcl_ga102_rom(const u8 *rom, size_t len, u32 board_id, u32 *out);
-extern int  gcl_fwsec_info(const u8 *rom, size_t len, u32 board_id, u32 *meta);
-extern int  gcl_ga102_sec2_prepare(u32 kind, const u8 *fw, size_t len, u32 rev, u8 *out, size_t out_len, u32 *desc);
-extern int  gcl_fwsec_images(const u8 *rom, size_t len, u32 board_id, const u64 *meta64, u32 rev, u8 *out, size_t out_len, u32 *meta, u32 build);
-extern int  gcl_fwsec_plan(const u32 *rom, const u64 *meta64, u32 *fwsec, u32 check);
+/* External Rust policy entry points in gcl_policy.obj (shared structs/externs live in kernel/gcl_rs.h) */
 extern size_t gcl_ga10x_radix(const u8 *img, size_t len, GCL_RADIX_WORKSPACE *ws, size_t ws_len, u64 mask);
+extern u64    gcl_ga10x_wpr(const GCL_RADIX_WORKSPACE *ws, GCL_WPR_REQUEST *req, const u8 *loader, size_t loader_len);
+extern u8     gcl_rs_span_alloc(GCL_VRAM_SPAN *spans, u32 max_spans, u64 need_pages, u64 align_2m_threshold, u8 allow_unaligned_fallback, u64 *out_start_page);
+extern u8     gcl_rs_span_alloc_top(GCL_VRAM_SPAN *spans, u32 max_spans, u64 need_pages, u64 *out_start_page);
+extern u8     gcl_rs_vram_alloc_plan(GCL_VRAM_SPAN *spans, u32 max_spans, u64 need_pages, u64 bar1_mapped_base_pa, u64 bar1_mapped_bytes, u8 prefer_bar1, u8 bar1_active, u8 is_vmm, u8 multi_gpu, u64 *out_start_page);
+extern void   gcl_rs_span_return_coalesced(GCL_VRAM_SPAN *spans, u32 max_spans, u64 start_page, u64 page_count);
+extern u64    gcl_rs_span_total_free_pages(const GCL_VRAM_SPAN *spans, u32 max_spans);
+extern u8     gcl_rs_va_span_alloc(GCL_VA_SPAN *spans, u32 max_spans, u32 need_pages, ULONG *out_start_page);
+extern void   gcl_rs_va_span_return_coalesced(GCL_VA_SPAN *spans, u32 max_spans, u32 start_page, u32 page_count);
+extern u32    gcl_rs_qmd_scan_max_lmem(const GCL6_LAUNCH_EX *items, u32 count);
+extern u32    gcl_rs_graph_layout_nodes(const ULONG *param_bytes, u32 count, ULONG *out_cb_off, ULONG *out_cb_size, ULONG *out_qmd_off, ULONG *out_total_bytes);
+extern u32    gcl_rs_graph_pack_chunk(const GCL_RS_GRAPH_PACK_CTX *ctx, const GCL6_LAUNCH_EX *items, const GCL_BATCH_META *metas, const ULONG *node_cb_off, const ULONG *node_cb_size, const ULONG *node_qmd_off, u32 start_idx, ULONG *io_wave_idx, u32 *stage_buf, u32 stage_cap_bytes, ULONG *out_next_idx, ULONG *out_chunk_bytes);
+extern u32    gcl_rs_dag_scan_header(const u64 *rep3, u32 count, u32 emit_state, u32 has_lmem, u32 has_tex, u32 tex_gen, u32 max_chunk_bytes, ULONG *out_used_sem_mask, ULONG *out_push_words, ULONG *out_push_bytes);
+extern u32    gcl_rs_dag_emit_pushbuf(u32 *out, u32 out_cap_words, const u64 *rep3, const ULONG *node_qmd_off, u32 count, u64 base_va, u64 dag_sem_base, u32 used_sem_mask, u32 emit_state, u32 compute_class, u64 lmem_va, u64 lmem_per_tpc, u32 has_tex, u32 tex_gen, u64 tsc_va, u64 tic_va, ULONG *out_lmem_patch_off);
+extern u32    gcl_rs_graph_find_space(const ULONG *bits, u32 bit_words, u32 arena_bytes, u32 used_bytes, u32 hint, u32 bytes, ULONG *out_off);
+extern void   gcl_rs_graph_commit_space(ULONG *bits, u32 bit_words, u32 arena_bytes, ULONG *used_bytes, ULONG *hint, u32 off, u32 bytes);
+extern void   gcl_rs_graph_free_space(ULONG *bits, u32 bit_words, ULONG *used_bytes, ULONG *hint, u32 off, u32 bytes);
 C_ASSERT(sizeof(GCL_VRAM_SPAN) == 24);
 C_ASSERT(FIELD_OFFSET(GCL_VRAM_SPAN, Used) == 16);
 C_ASSERT(sizeof(GCL_VA_SPAN) == 12);
 C_ASSERT(FIELD_OFFSET(GCL_VA_SPAN, Used) == 8);
 C_ASSERT(sizeof(GCL6_D2D_ITEM) == 24);
-extern u8   gcl_rs_span_alloc(GCL_VRAM_SPAN *spans, u32 max_spans, u64 need_pages, u64 align_2m_threshold, u8 allow_unaligned_fallback, u64 *out_start_page);
-extern u8   gcl_rs_span_alloc_top(GCL_VRAM_SPAN *spans, u32 max_spans, u64 need_pages, u64 *out_start_page);
-extern u8   gcl_rs_vram_alloc_plan(GCL_VRAM_SPAN *spans, u32 max_spans, u64 need_pages, u64 bar1_mapped_base_pa, u64 bar1_mapped_bytes, u8 prefer_bar1, u8 bar1_active, u8 is_vmm, u8 multi_gpu, u64 *out_start_page);
-extern void gcl_rs_span_return_coalesced(GCL_VRAM_SPAN *spans, u32 max_spans, u64 start_page, u64 page_count);
-extern u64  gcl_rs_span_total_free_pages(const GCL_VRAM_SPAN *spans, u32 max_spans);
-extern u8   gcl_rs_va_span_alloc(GCL_VA_SPAN *spans, u32 max_spans, u32 need_pages, ULONG *out_start_page);
-extern void gcl_rs_va_span_return_coalesced(GCL_VA_SPAN *spans, u32 max_spans, u32 start_page, u32 page_count);
-extern u32  gcl_rs_qmd_lmem_high_size(u32 lmem_bytes);
-typedef struct _GCL_RS_CODE_ARENA_PLAN {
-    u64 out_code_va;
-    u64 out_cb2_va;
-    u64 dst_base_va;
-    u32 text_aligned;
-    u32 c2_aligned;
-    u32 need;
-    u32 alloc_chunk;
-    u32 alloc_off;
-    u32 next_chunk;
-    u32 next_off;
-    u32 valid;
-} GCL_RS_CODE_ARENA_PLAN;
-C_ASSERT(sizeof(GCL_RS_CODE_ARENA_PLAN) == 56);
-typedef struct _GCL_RS_CTRL_PT_PA_IN {
-    u64 image_pa;
-    u64 gr_pa;
-    u64 ce2_ring_pa;
-    u64 nvdec_ring_pa;
-    u64 nvenc_ring_pa;
-    u64 user_pt0_pa;
-    u64 sem_pa;
-    u64 cb_pa;
-    u64 qmd_pa;
-    u64 push_pa;
-    u64 ctrl_ext_pde0_pa;
-    u64 ctrl_ext_pt0_pa;
-    u64 ctrl_ext_pt1_pa;
-    u64 ctrl_ext_pt2_pa;
-    u64 code_pa;
-    u64 cb2_pa;
-    u64 cb3_pa;
-    u64 cb4_pa;
-    u64 tex_pool_pa;
-} GCL_RS_CTRL_PT_PA_IN;
-C_ASSERT(sizeof(GCL_RS_CTRL_PT_PA_IN) == 152);
-extern u32  gcl_rs_qmd_scan_max_lmem(const GCL6_LAUNCH_EX *items, u32 count);
-extern u32  gcl_rs_qmd_code_arena_plan(u32 text_len, u32 c2_len, u32 cur_chunk, u32 cur_off, u32 max_chunks, u32 chunk_bytes, u32 max_need_bytes, u32 vram_backed, u64 code_arena_va_base, GCL_RS_CODE_ARENA_PLAN *out_plan);
-extern u32  gcl_rs_qmd_code_arena_stage_slice(const u8 *code, u32 text_len, u32 c2_len, u32 text_aligned, u32 copied, u32 step, u8 *dst, u32 dst_cap);
-extern u32  gcl_rs_qmd_fill_ctrl_pagetables(const GCL_RS_CTRL_PT_PA_IN *inp, u64 *image_u64, u64 *pt0, u64 *epde0, u64 *ept0, u64 *ept1, u64 *ept2);
-extern u32  gcl_rs_qmd_fill_arena_pagetables(u64 *epde0, u64 *spt, u64 *ept2, u64 stage_pt_pa, u64 stage_buf_pa, u64 code_arena_vid_pa, u32 code_max_chunks, u64 graph_arena_vid_pa, u32 graph_chunks, u64 cb_vid_pa);
 C_ASSERT(sizeof(GCL6_LAUNCH_EX) == 4280);
 C_ASSERT(FIELD_OFFSET(GCL6_LAUNCH_EX, params) == 152);
 C_ASSERT(FIELD_OFFSET(GCL6_LAUNCH_EX, rep) == 4248);
 C_ASSERT(sizeof(GCL_BATCH_META) == 48);
 C_ASSERT(FIELD_OFFSET(GCL_BATCH_META, CodeBytes) == 44);
-typedef struct _GCL_RS_GRAPH_PACK_CTX {
-    u64 first_rep2;
-    u64 base_va;
-    u64 dag_sem_base;
-    u64 fallback_cb3_va;
-    u64 fallback_cb4_va;
-    u32 boot0;
-    u32 is_dag;
-    u32 fallback_cb3_bytes;
-    u32 fallback_cb4_bytes;
-    u32 total_count;
-    u32 pad;
-} GCL_RS_GRAPH_PACK_CTX;
-C_ASSERT(sizeof(GCL_RS_GRAPH_PACK_CTX) == 64);
-typedef struct _GCL_RS_VASPACE_LAYOUT_INPUT {
-    u64 vram_bytes;
-    u64 wpr2_first;
-    u64 gr_pa;
-    u64 gr_bytes;
-    u32 va_ordinal;
-    u32 va_partitions;
-    u32 max_code_chunks;
-    u32 max_user_pts;
-    u32 user_pool_start_page;
-    u32 big_pde1_count;
-    u32 has_arena_backing;
-    u32 pad;
-} GCL_RS_VASPACE_LAYOUT_INPUT;
-C_ASSERT(sizeof(GCL_RS_VASPACE_LAYOUT_INPUT) == 64);
-typedef struct _GCL_RS_VASPACE_LAYOUT_PLAN {
-    u64 code_arena_vid_pa;
-    u64 cb_const_vid_pa;
-    u64 graph_arena_vid_pa;
-    u64 vram_free_base;
-    u64 vram_free_limit;
-    u64 vram_start_page;
-    u64 vram_count_pages;
-    u64 big_va_start_page;
-    u64 big_va_count_pages;
-    u32 code_arena_max_chunks;
-    u32 graph_arena_chunks;
-    u32 graph_arena_bytes;
-    u32 small_va_start_page;
-    u32 small_va_count_pages;
-    u32 arenas_ready;
-    u32 vram_ready;
-    u32 va_slot;
-} GCL_RS_VASPACE_LAYOUT_PLAN;
-C_ASSERT(sizeof(GCL_RS_VASPACE_LAYOUT_PLAN) == 104);
-extern u32  gcl_rs_plan_vaspace_layout(const GCL_RS_VASPACE_LAYOUT_INPUT *input, GCL_RS_VASPACE_LAYOUT_PLAN *out);
-extern u32  gcl_rs_graph_layout_nodes(const ULONG *param_bytes, u32 count, ULONG *out_cb_off, ULONG *out_cb_size, ULONG *out_qmd_off, ULONG *out_total_bytes);
-extern u32  gcl_rs_graph_pack_chunk(const GCL_RS_GRAPH_PACK_CTX *ctx, const GCL6_LAUNCH_EX *items, const GCL_BATCH_META *metas, const ULONG *node_cb_off, const ULONG *node_cb_size, const ULONG *node_qmd_off, u32 start_idx, ULONG *io_wave_idx, u32 *stage_buf, u32 stage_cap_bytes, ULONG *out_next_idx, ULONG *out_chunk_bytes);
-extern u32  gcl_rs_dag_scan_header(const u64 *rep3, u32 count, u32 emit_state, u32 has_lmem, u32 has_tex, u32 tex_gen, u32 max_chunk_bytes, ULONG *out_used_sem_mask, ULONG *out_push_words, ULONG *out_push_bytes);
-extern u32  gcl_rs_dag_emit_pushbuf(u32 *out, u32 out_cap_words, const u64 *rep3, const ULONG *node_qmd_off, u32 count, u64 base_va, u64 dag_sem_base, u32 used_sem_mask, u32 emit_state, u32 compute_class, u64 lmem_va, u64 lmem_per_tpc, u32 has_tex, u32 tex_gen, u64 tsc_va, u64 tic_va, ULONG *out_lmem_patch_off);
-extern u32  gcl_rs_graph_find_space(const ULONG *bits, u32 bit_words, u32 arena_bytes, u32 used_bytes, u32 hint, u32 bytes, ULONG *out_off);
-extern void gcl_rs_graph_commit_space(ULONG *bits, u32 bit_words, u32 arena_bytes, ULONG *used_bytes, ULONG *hint, u32 off, u32 bytes);
-extern void gcl_rs_graph_free_space(ULONG *bits, u32 bit_words, ULONG *used_bytes, ULONG *hint, u32 off, u32 bytes);
-#define GCL_RS_MMU_MODE_CLEAR 0U
-#define GCL_RS_MMU_MODE_VID 1U
-#define GCL_RS_MMU_MODE_SYS 2U
-#define GCL_RS_MMU_MODE_SYS_CACHED 3U
-#define GCL_RS_MMU_MODE_PFN_SYS 4U
-typedef struct _GCL_RS_VA_RANGE_PLAN { u32 kind, page_count; u64 start_page, first_pt, last_pt; } GCL_RS_VA_RANGE_PLAN;
-typedef struct _GCL_RS_CE_VRAM_CHUNK_PLAN {
-    u64 xfer_bytes; u32 n_pages, next_cursor; u64 base_slot, next_half_idx, src_va, dst_va;
-} GCL_RS_CE_VRAM_CHUNK_PLAN;
-extern u32 gcl_rs_ce_mmu_classify_va_range(u64 gpu_va, u64 size_bytes, u32 require_aligned, u64 user_base, u32 max_user_pts, u64 big_base, u64 big_max_pages, GCL_RS_VA_RANGE_PLAN *out);
-extern u32 gcl_rs_ce_mmu_big_slot_is_full_2m(u64 pt_abs, u64 start_page, u64 end_page, u64 base_pa);
-extern u32 gcl_rs_ce_mmu_fill_user_pts(const void *user_pts_base, u32 dma_stride, u32 cpu_off, u32 max_user_pts, u32 start_page, u32 page_count, const u64 *pas_or_pfns, u64 base_pa, u32 mode);
-extern u32 gcl_rs_ce_mmu_fill_big_range(const void *big_pde0_base, const void *const *big_pts_arr, u32 dma_stride, u32 cpu_off, u32 pde1_count, u64 start_page, u32 page_count, u64 base_pa, u32 mode);
-extern u32 gcl_rs_ce_plan_vram_copy_chunk(u64 total_bytes, u64 done, u32 use_ce_pipe, u32 use_ce, u64 max_chunk, u64 half_pages, u32 total_pages, u32 cur_cursor, u64 half_idx, u64 staging_va_base, u64 gpu_va, u64 gpu_off, u32 page_off, u32 is_write, GCL_RS_CE_VRAM_CHUNK_PLAN *out);
-extern u32 gcl_rs_ce_should_use_hw_ce(u32 boot0, u32 ce_ready, u32 ce_disabled, u32 prefer_ce, u64 src_va, u64 dst_va, u64 bytes);
-typedef struct _GCL_RS_UM_STATE_PACK_IN {
-    u64 local_mem_va;
-    u64 local_mem_per_tpc;
-    u64 copy_ext_va;
-    u64 tex_pool_pa;
-    u64 channel_state_lmem_va;
-    u64 channel_state_lmem_tpc;
-    u32 next_tag;
-    u32 put;
-    u32 last_window;
-    u32 tlb_dirty;
-    u32 data_dirty;
-    u32 next_bank;
-    u32 bank_tag_0;
-    u32 bank_tag_1;
-    u32 pending_tag;
-    u32 cb3_bytes;
-    u32 cb4_bytes;
-    u32 ce_ready;
-    u32 ce_disabled;
-    u32 local_mem_per_thread;
-    u32 ce2_pending_tag;
-    u32 ce2_synced_on_gr_tag;
-    u32 ce2_ready;
-    u32 ce2_disabled;
-    u32 ce2_runlist;
-    u32 compute_class;
-    u32 copy_code_ready;
-    u32 copy_regs;
-    u32 tex_pool_gen;
-    u32 nvdec_ready;
-    u32 nvdec_runlist;
-    u32 nvdec_class;
-    u32 nvdec_db;
-    u32 nvenc_ready;
-    u32 nvenc_runlist;
-    u32 nvenc_class;
-    u32 nvenc_db;
-    u32 boot0;
-    u32 channel_state_init;
-    u32 channel_state_tex_gen;
-    u32 last_release_wfi;
-    u32 pad;
-} GCL_RS_UM_STATE_PACK_IN;
-C_ASSERT(sizeof(GCL_RS_UM_STATE_PACK_IN) == 192);
-
-typedef struct _GCL_RS_UM_STATE_SYNC {
-    u32 next_tag;
-    u32 put;
-    u32 next_bank;
-    u32 bank_tag_0;
-    u32 bank_tag_1;
-    u32 pending_tag;
-    u32 ce2_synced_on_gr_tag;
-    u32 data_dirty;
-    u32 channel_state_valid;
-    u32 last_release_wfi;
-    u32 invalidate_caches;
-    u32 pad;
-} GCL_RS_UM_STATE_SYNC;
-C_ASSERT(sizeof(GCL_RS_UM_STATE_SYNC) == 48);
-
-extern u32  gcl_rs_um_state_pack(const GCL_RS_UM_STATE_PACK_IN *input, u32 *out_words);
-extern u32  gcl_rs_um_state_reconcile(const u32 *words, GCL_RS_UM_STATE_SYNC *km);
-extern u32  gcl_hw_compute_class_for_boot0(u32 boot0);
-extern u32  gcl_hw_copy_class_for_boot0(u32 boot0);
-extern u32  gcl_hw_slm_pool_layout(u32 boot0, u32 per_thread, u32 min_per_thread, u32 hw_tpcs, u64 *out_per_tpc, u64 *out_total_bytes);
-extern u64  gcl_mmu_pte_sys(u64 pa);
-extern u64  gcl_mmu_pte_sys_cached(u64 pa);
-extern u64  gcl_mmu_pte_vid(u64 pa);
-extern u64  gcl_mmu_pde_sys(u64 pa);
-extern u64  gcl_mmu_pde_vid(u64 pa);
-extern u64  gcl_mmu_bar1_pte_vid(u64 pa);
-extern u64  gcl_bar1_rebind_check(u32 block_reg, u64 fb_len);
-extern u32  gcl_bar1_is_ampere(u32 boot0);
-extern u32  gcl_bar1_inv_cmd(u32 boot0);
-extern u32  gcl_bar1_plan(u64 bar1_len, u64 vram_bytes, u64 vram_free_base, u64 vram_free_limit, u64 span_start_page, u64 span_pages, GCL_BAR1_PLAN *out);
-extern u32  gcl_bar1_slide_base(u64 cur_base, u64 map_bytes, u64 vram_free_limit, u64 target_pa, u64 length, u64 *out_new_base);
-extern u32  gcl_rs_bar1_diff_slide_range(u64 old_base_2m, u64 new_base_2m, u32 slot_count, u32 force_all, u32 *out_dirty_start, u32 *out_dirty_count);
-extern u32  gcl_rs_bar1_slot_needs_write(u64 cached_slot_pa, u64 new_slot_pa, u32 force_all);
-extern u32  gcl_bar1_rebind_seq(u32 boot0, u32 block_reg, u64 fb_len, u64 root_pa, GCL_BAR1_REBIND_SEQ *out);
-extern u64  gcl_bar1_pd0_slot_offset(u64 page_2m_index);
-extern u32  gcl_bar1_build_tables(const GCL_BAR1_PLAN *plan, u64 *pd2_out, u64 *pd1_out, u64 *pd0_out, size_t pd0_cap_u64);
-extern void gcl_mmu_fill_split_pt(u64 *pt, u64 leaf_pte);
-#define GCL_MMU_TARGET_CLEAR 0U
-#define GCL_MMU_TARGET_VID   1U
-#define GCL_MMU_TARGET_SYS   2U
-#define GCL_MMU_FLAG_CACHED  1U
-extern u32  gcl_rs_mmu_fill_pt0_contig(u64 *pt0_base, u32 slot_start, u32 count, u64 pa_start, u32 target, u32 aperture_flags);
-extern u32  gcl_rs_mmu_pfn_run_is_2m_contig(const u64 *pfns, size_t offset);
-extern u32  gcl_hw_code_arena_chunks(u64 vram_bytes);
-extern u64  gcl_hw_max_warps_per_sm(u32 boot0);
-extern u64  gcl_ga10x_wpr(const GCL_RADIX_WORKSPACE *ws, GCL_WPR_REQUEST *req, const u8 *loader, size_t loader_len);
-extern int  gcl_gsp_init(u8 *lib, size_t len, u64 dma, u64 mask);
-extern int  gcl_gsp_host_prefix(u8 *lib, size_t len, u64 dma, u64 mask, const u64 *params, u8 *tmp, size_t tmp_len, u64 fb, u64 first, u32 check);
-extern u32  gcl_ga102_bounds(u32 mib, u32 fuse, u32 vga, u64 *out);
-extern int  gcl_ga102_falcon(void *port, u32 boot0, const u32 *meta, u64 dma, u32 step, u32 *stats);
-extern int  gcl_gsp_live(void *port, u8 *lib, size_t len, const u64 *args, u8 *work, size_t work_len, u32 *rpc);
-extern int  gcl_ga102_booter(void *port, u32 boot0, const u32 *meta, const u32 (*desc)[8], const u64 *dma, u32 action, u32 *out);
-extern int  gcl_ga102_seq_core(void *port, u32 op, u32 boot0, u64 lib_dma, u32 loader_ver);
-extern int  gcl_gr_tables(u8 *gr_cpu, size_t gr_len, u64 gr_dma, u64 pa, const u32 *sizes, u32 mode);
-extern int  gcl_gr_pdb(u64 *staging, size_t len, u64 pd, u64 pa, const u32 *sizes);
-extern int  gcl_gr_tlb_plan(u64 dma, size_t len, u64 *plan);
+C_ASSERT(sizeof(GCL_DMA_BUF) == sizeof(GCL_RS_DMA_BUF));
+C_ASSERT(FIELD_OFFSET(GCL_DMA_BUF, Handle) == FIELD_OFFSET(GCL_RS_DMA_BUF, handle));
+C_ASSERT(FIELD_OFFSET(GCL_DMA_BUF, Cpu) == FIELD_OFFSET(GCL_RS_DMA_BUF, cpu));
+C_ASSERT(FIELD_OFFSET(GCL_DMA_BUF, Pa) == FIELD_OFFSET(GCL_RS_DMA_BUF, pa));
+C_ASSERT(FIELD_OFFSET(GCL_DMA_BUF, Bytes) == FIELD_OFFSET(GCL_RS_DMA_BUF, bytes));
+C_ASSERT(sizeof(BOOLEAN) == 1);
 
 static __inline u32 MmioR32(_In_ const GCL_HW_CTX *Hw, _In_ u32 Off)
 {
@@ -259,43 +52,11 @@ static __inline VOID MmioW32(_In_ const GCL_HW_CTX *Hw, _In_ u32 Off, _In_ u32 V
     WRITE_REGISTER_ULONG((volatile ULONG *)(Hw->Bar0 + Off), Val);
 }
 
-/* Wave 50/52: Freestanding Rust hardware boot/arch/BAR0/PRAMIN/BAR1/event/media/channel helpers */
+/* Wave 50/52/53: Freestanding Rust hardware/VMM/channel layout checks */
 C_ASSERT(sizeof(GCL_RS_CHAN_STATE) == 360);
 C_ASSERT(sizeof(GCL_RS_KERNEL_EXEC_IN) == 112);
 C_ASSERT(sizeof(GCL_RS_GRAPH_EXEC_IN) == 72);
 C_ASSERT(sizeof(GCL_RS_BOOT_STAGE_IN) == 208);
-typedef struct _GCL_RS_BAR1_SETUP_OUT {
-    u64 mapped_base_pa, mapped_bytes, root_pa, pd0_pa, saved_root, diag, new_span_pages, new_free_limit;
-    u32 window_active, span_updated;
-} GCL_RS_BAR1_SETUP_OUT;
-typedef struct _GCL_RS_GR_EVENT_PATCH {
-    u32 mask, runlist, inst_or_idx, cls_or_chid, db_or_ce, pad0;
-    u64 ce2_userd_pa;
-} GCL_RS_GR_EVENT_PATCH;
-typedef struct _GCL_RS_MEDIA_CHAN_IO {
-    u32 is_enc, runlist, boot0, tlb_dirty, last_window, db_val, put_val, next_tag, allow_sleep, pad0;
-    u64 qpc_freq, image_pa, ap_addr1, userd_pa, media_mode;
-    u32 *sem_ptr;
-    u64 *ring_ptr;
-    u32 *push_ptr;
-    const u8 *lib_cpu;
-    const u32 *vm_words;
-    u32 vm_words_len, pad1;
-} GCL_RS_MEDIA_CHAN_IO;
-extern u32  gcl_rs_hw_query_total_tpcs(const GCL_RS_HW_OPS *ops, void *ctx, u64 bar0_len);
-extern void gcl_rs_hw_pci_flr(const GCL_RS_HW_OPS *ops, void *ctx, u32 boot0);
-extern u32  gcl_rs_hw_pramin_valid(u32 val);
-extern int  gcl_rs_hw_pramin_flush(const GCL_RS_HW_OPS *ops, void *ctx, u64 qpc_freq);
-extern u32  gcl_rs_hw_tlb_invalidate(const GCL_RS_HW_OPS *ops, void *ctx, u64 pdb_pa, u32 boot0, u32 is_bar1, u32 blk_reg, u64 vram_bytes);
-extern int  gcl_rs_hw_pramin_io(const GCL_RS_HW_OPS *ops, void *ctx, u64 qpc_freq, u32 op, u64 pa, u32 ap_saved, u8 *buf, u32 *out_cur_win, u32 *out_closed);
-extern int  gcl_rs_hw_gr_vram_xfer(const GCL_RS_HW_OPS *ops, void *ctx, u64 qpc_freq, u64 gr_pa, u64 gr_bytes, u8 *gr_saved, u32 restore);
-extern int  gcl_rs_hw_gr_bootstrap_xfer(const GCL_RS_HW_OPS *ops, void *ctx, u64 qpc_freq, u64 gr_pa, u64 gr_bytes, u8 *saved, u64 ap_addr0, u64 ap_addr1, u32 ap_saved, u32 restore);
-extern u32  gcl_rs_hw_bar1_setup_window(const GCL_RS_HW_OPS *ops, void *ctx, u64 qpc_freq, u32 boot0, u32 vram_ready, u32 has_bar1, u64 bar1_len, u64 vram_bytes, u64 vram_free_base, u64 vram_free_limit, u32 span0_used, u64 span0_start, u64 span0_count, GCL_RS_BAR1_SETUP_OUT *out);
-extern void gcl_rs_hw_bar1_restore_window(const GCL_RS_HW_OPS *ops, void *ctx, u64 qpc_freq, u32 boot0, u64 vram_bytes, u64 root_pa, u64 saved_root);
-extern u32  gcl_rs_hw_bar1_slide_window(const GCL_RS_HW_OPS *ops, void *ctx, u64 qpc_freq, u32 boot0, u64 vram_bytes, u64 vram_free_limit, u64 root_pa, u64 pd0_pa, u64 cur_base, u64 map_bytes, u32 window_valid, u64 target_pa, u64 length, u64 *out_new_base);
-extern int  gcl_rs_hw_decode_gr_event(u32 phase, u32 runlist, u64 ap_addr1, u32 *vm_words, u32 vm_words_len, GCL_RS_GR_EVENT_PATCH *out_patch);
-extern int  gcl_rs_hw_media_ping(const GCL_RS_HW_OPS *ops, void *ctx, GCL_RS_MEDIA_CHAN_IO *io, u32 *out_tag, u32 *out_db);
-extern int  gcl_rs_hw_media_submit(const GCL_RS_HW_OPS *ops, void *ctx, GCL_RS_MEDIA_CHAN_IO *io, const u32 *words, u32 word_count, u32 *out_tag, u64 *out_diag);
 
 static u32  GclOpsMmioR32(void *ctx, u32 off) { return MmioR32((const GCL_HW_CTX *)ctx, off); }
 static void GclOpsMmioW32(void *ctx, u32 off, u32 val) { MmioW32((const GCL_HW_CTX *)ctx, off, val); }
@@ -1814,494 +1575,130 @@ NTSTATUS GclHwWaitReady(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG TimeoutMs)
     return Hw->HwReady ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }
 
-static NTSTATUS GclEnsureUserPts(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG FirstPt, _In_ ULONG LastPt)
+/* Wave 53: VMM / VRAM / user & big PT / PDE0 split / peer BAR1 delegated to kernel/hw_vmm_rs.rs */
+static NTSTATUS GclVmmNtStatusFromRs(_In_ INT32 Rc)
 {
-    u64 *pde0 = (u64 *)(Hw->ImageBuf.Cpu + 3U * GCL_PG);
-    ULONG p;
-    if (LastPt >= GCL_MAX_USER_PTS) return STATUS_INSUFFICIENT_RESOURCES;
-    for (p = FirstPt; p <= LastPt; p++) {
-        if (!Hw->UserPts[p].Cpu) {
-            GCL_DMA_BUF newPt;
-            if (!GclAllocDma(Hw, GCL_PG, &newPt)) return STATUS_INSUFFICIENT_RESOURCES;
-            ExAcquireFastMutex(&Hw->SubmitLock);
-            if (!Hw->UserPts[p].Cpu) {
-                Hw->UserPts[p] = newPt;
-                pde0[(2U + p) * 2U + 1U] = GclMakePdeSys(Hw->UserPts[p].Pa);
-                newPt.Handle = NULL;
-            }
-            ExReleaseFastMutex(&Hw->SubmitLock);
-            if (newPt.Handle) GclFreeDma(&newPt);
-        }
-    }
-    return STATUS_SUCCESS;
+    if (Rc == -19) return STATUS_DEVICE_NOT_READY;
+    return GclNtStatusFromRs(Rc);
+}
+static PVOID GclVmmAllocPool(u64 bytes, u32 tag) { return ExAllocatePool2(POOL_FLAG_NON_PAGED, (SIZE_T)bytes, tag); }
+static VOID GclVmmFreePool(PVOID ptr, u32 tag) { ExFreePoolWithTag(ptr, tag); }
+static u32 GclVmmAllocDma(PVOID ctx, u64 bytes, GCL_RS_DMA_BUF *out) { return GclAllocDma((GCL_HW_CTX *)ctx, (SIZE_T)bytes, (GCL_DMA_BUF *)out) ? 1U : 0U; }
+static VOID GclVmmFreeDma(GCL_RS_DMA_BUF *buf) { GclFreeDma((GCL_DMA_BUF *)buf); }
+static VOID GclVmmLockAcquire(PVOID ctx) { ExAcquireFastMutex(&((GCL_HW_CTX *)ctx)->SubmitLock); }
+static VOID GclVmmLockRelease(PVOID ctx) { ExReleaseFastMutex(&((GCL_HW_CTX *)ctx)->SubmitLock); }
+NTSTATUS GclHwWaitPending(_Inout_ GCL_HW_CTX *Hw);
+static INT32 GclVmmWaitPending(PVOID ctx)
+{
+    NTSTATUS st = GclHwWaitPending((GCL_HW_CTX *)ctx);
+    if (NT_SUCCESS(st)) return 0;
+    return (st == STATUS_IO_TIMEOUT) ? -110 : -1;
+}
+static VOID GclVmmTlbInvalidate(PVOID ctx) { GclTlbInvalidate((GCL_HW_CTX *)ctx); }
+static VOID GclVmmPublishUm(PVOID ctx) { GclPublishUmState((GCL_HW_CTX *)ctx); }
+static VOID GclVmmMemBarrier(VOID) { KeMemoryBarrier(); }
+
+static const GCL_RS_VMM_OPS g_GclVmmOps = {
+    GclVmmAllocPool, GclVmmFreePool, GclVmmAllocDma, GclVmmFreeDma,
+    GclVmmLockAcquire, GclVmmLockRelease, GclVmmWaitPending,
+    GclVmmTlbInvalidate, GclVmmPublishUm, GclVmmMemBarrier,
+};
+
+static VOID GclVmmStateInit(_In_ GCL_HW_CTX *Hw, _Out_ GCL_RS_VMM_STATE *Vs)
+{
+    Vs->user_pts = (GCL_RS_DMA_BUF *)Hw->UserPts;
+    Vs->big_pde0 = (GCL_RS_DMA_BUF *)Hw->BigPde0;
+    Vs->big_pts = (GCL_RS_DMA_BUF **)Hw->BigPts;
+    Vs->vram_spans = Hw->VramSpans;
+    Vs->big_va_spans = Hw->BigVaSpans;
+    Vs->free_spans = Hw->FreeSpans;
+    Vs->pde0_user = Hw->ImageBuf.Cpu ? (u64 *)(Hw->ImageBuf.Cpu + 3U * GCL_PG) : NULL;
+    Vs->pde1 = Hw->ImageBuf.Cpu ? (u64 *)(Hw->ImageBuf.Cpu + 2U * GCL_PG) : NULL;
+    Vs->total_mapped_pages = (uint64_t *)&Hw->TotalMappedPages;
+    Vs->last_window = (uint32_t *)&Hw->LastWindow;
+    Vs->tlb_dirty = (uint8_t *)&Hw->TlbDirty;
+    Vs->data_dirty = (uint8_t *)&Hw->DataDirty;
+    Vs->staging_va = Hw->StagingVa;
+    Vs->bar1_mapped_base_pa = Hw->Bar1MappedBasePa;
+    Vs->bar1_mapped_bytes = Hw->Bar1MappedBytes;
+    Vs->user_va_base = GCL_USER_VA_BASE;
+    Vs->big_va_base = GCL_BIG_VA_BASE;
+    Vs->big_max_pages = GCL_BIG_MAX_PAGES;
+    Vs->max_user_pts = GCL_MAX_USER_PTS;
+    Vs->big_pde1_start = GCL_BIG_PDE1_START;
+    Vs->big_pde1_count = GCL_BIG_PDE1_COUNT;
+    Vs->max_vram_spans = GCL_MAX_VRAM_SPANS;
+    Vs->max_va_spans = GCL_MAX_VA_SPANS;
+    Vs->user_pool_start_page = GCL_USER_POOL_START_PAGE;
+    Vs->max_user_pages = GCL_MAX_USER_PAGES;
+    Vs->hw_ready = Hw->HwReady ? 1U : 0U;
+    Vs->vram_ready = Hw->VramReady ? 1U : 0U;
+    Vs->bar1_window_active = Hw->Bar1WindowActive ? 1U : 0U;
+    Vs->multi_gpu = Hw->MultiGpu ? 1U : 0U;
 }
 
-static NTSTATUS GclHwMapPagesInternal(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_opt_ const ULONGLONG *PagePas,
-    _In_ ULONGLONG VidBasePa,
-    _In_ ULONG PageCount,
-    _Out_ ULONGLONG *GpuVaOut)
+static NTSTATUS GclHwMapPagesInternal(_Inout_ GCL_HW_CTX *Hw, _In_opt_ const ULONGLONG *PagePas, _In_ ULONGLONG VidBasePa, _In_ ULONG PageCount, _Out_ ULONGLONG *GpuVaOut)
 {
-    ULONG startPage = 0;
-    NTSTATUS pst;
-    if (!PageCount || !GpuVaOut || (!PagePas && !VidBasePa)) return STATUS_INVALID_PARAMETER;
-    ExAcquireFastMutex(&Hw->SubmitLock);
-    if (!Hw->HwReady) { ExReleaseFastMutex(&Hw->SubmitLock); return STATUS_DEVICE_NOT_READY; }
-    if (!gcl_rs_va_span_alloc(Hw->FreeSpans, GCL_MAX_VA_SPANS, PageCount, &startPage)) {
-        ExReleaseFastMutex(&Hw->SubmitLock);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    ExReleaseFastMutex(&Hw->SubmitLock);
-    pst = GclEnsureUserPts(Hw, startPage / 512U, (startPage + PageCount - 1U) / 512U);
-    if (!NT_SUCCESS(pst)) {
-        ExAcquireFastMutex(&Hw->SubmitLock);
-        gcl_rs_va_span_return_coalesced(Hw->FreeSpans, GCL_MAX_VA_SPANS, startPage, PageCount);
-        ExReleaseFastMutex(&Hw->SubmitLock);
-        return pst;
-    }
-    ExAcquireFastMutex(&Hw->SubmitLock);
-    if (!gcl_rs_ce_mmu_fill_user_pts(
-            Hw->UserPts, (u32)sizeof(GCL_DMA_BUF), (u32)FIELD_OFFSET(GCL_DMA_BUF, Cpu),
-            GCL_MAX_USER_PTS, startPage, PageCount, (const u64 *)PagePas, VidBasePa,
-            PagePas ? GCL_RS_MMU_MODE_SYS : GCL_RS_MMU_MODE_VID)) {
-        ExReleaseFastMutex(&Hw->SubmitLock);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    Hw->TotalMappedPages += PageCount;
-    Hw->DataDirty = TRUE;
-    KeMemoryBarrier();
-    GclTlbInvalidate(Hw);
-    Hw->TlbDirty = FALSE;
-    GclPublishUmState(Hw);
-    ExReleaseFastMutex(&Hw->SubmitLock);
-    *GpuVaOut = GCL_USER_VA_BASE + (ULONGLONG)startPage * GCL_PG;
-    return STATUS_SUCCESS;
+    GCL_RS_VMM_STATE vs;
+    GclVmmStateInit(Hw, &vs);
+    return GclVmmNtStatusFromRs(gcl_rs_vmm_map_pages(&g_GclVmmOps, Hw, &vs, (const u64 *)PagePas, VidBasePa, PageCount, GpuVaOut));
 }
 
-NTSTATUS GclHwMapPages(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_reads_(PageCount) const ULONGLONG *PagePas,
-    _In_ ULONG PageCount,
-    _Out_ ULONGLONG *GpuVaOut)
+NTSTATUS GclHwMapPages(_Inout_ GCL_HW_CTX *Hw, _In_reads_(PageCount) const ULONGLONG *PagePas, _In_ ULONG PageCount, _Out_ ULONGLONG *GpuVaOut)
 {
     return GclHwMapPagesInternal(Hw, PagePas, 0ULL, PageCount, GpuVaOut);
 }
 
-static VOID GclFillSplitPt(_Out_writes_(512) u64 *Pt, _In_ u64 LeafPte);
-static NTSTATUS GclSplitBigLeafPt(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG p1, _In_ ULONG p0);
-
-static VOID GclFlushFreePts(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_opt_ GCL_DMA_BUF *FreePts,
-    _In_ ULONG FreeCount)
+static NTSTATUS GclHwMapSysAtVaInternal(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG TargetGpuVa, _In_ ULONGLONG PeerBar1Pa, _In_ ULONGLONG SizeBytes, _In_ BOOLEAN Cached, _In_ BOOLEAN DeferTlb)
 {
-    ULONG fi;
-    if (FreeCount > 0U && FreePts) {
-        GclHwWaitPending(Hw);
-        ExAcquireFastMutex(&Hw->SubmitLock);
-        KeMemoryBarrier();
-        GclTlbInvalidate(Hw);
-        ExReleaseFastMutex(&Hw->SubmitLock);
-        for (fi = 0U; fi < FreeCount; fi++) GclFreeDma(&FreePts[fi]);
-    }
-    if (FreePts) ExFreePoolWithTag(FreePts, 'fPtG');
+    GCL_RS_VMM_STATE vs;
+    if (!Hw) return STATUS_INVALID_PARAMETER;
+    GclVmmStateInit(Hw, &vs);
+    return GclVmmNtStatusFromRs(gcl_rs_vmm_map_sys_at_va(&g_GclVmmOps, Hw, &vs, TargetGpuVa, PeerBar1Pa, SizeBytes, Cached ? 1U : 0U, DeferTlb ? 1U : 0U));
 }
 
-static NTSTATUS GclPrepBigPtSlot(
-    _Inout_ GCL_HW_CTX *Hw,
-    _Inout_ u64 *Pde1,
-    _In_ ULONG p1,
-    _In_ ULONG p0,
-    _In_ BOOLEAN Full2M,
-    _Inout_ GCL_DMA_BUF **IoFreePts,
-    _Inout_ ULONG *IoFreeCount)
-{
-    if (p1 >= GCL_BIG_PDE1_COUNT) return STATUS_INSUFFICIENT_RESOURCES;
-    if (!Hw->BigPde0[p1].Cpu) {
-        GCL_DMA_BUF newPde0;
-        GCL_DMA_BUF *ptArr = (GCL_DMA_BUF *)ExAllocatePool2(
-            POOL_FLAG_NON_PAGED, 256ULL * sizeof(GCL_DMA_BUF), 'tPgB');
-        if (!ptArr) return STATUS_INSUFFICIENT_RESOURCES;
-        if (!GclAllocDma(Hw, GCL_PG, &newPde0)) {
-            ExFreePoolWithTag(ptArr, 'tPgB');
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        ExAcquireFastMutex(&Hw->SubmitLock);
-        if (!Hw->BigPde0[p1].Cpu) {
-            Hw->BigPde0[p1] = newPde0;
-            Hw->BigPts[p1] = ptArr;
-            Pde1[GCL_BIG_PDE1_START + p1] = GclMakePdeSys(newPde0.Pa);
-            newPde0.Handle = NULL;
-            ptArr = NULL;
-        }
-        ExReleaseFastMutex(&Hw->SubmitLock);
-        if (newPde0.Handle) GclFreeDma(&newPde0);
-        if (ptArr) ExFreePoolWithTag(ptArr, 'tPgB');
-    }
-    if (!Hw->BigPts[p1]) return STATUS_INSUFFICIENT_RESOURCES;
-
-    if (Full2M && Hw->BigPts[p1][p0].Cpu) {
-        if (!*IoFreePts) {
-            *IoFreePts = (GCL_DMA_BUF *)ExAllocatePool2(
-                POOL_FLAG_NON_PAGED, 32U * sizeof(GCL_DMA_BUF), 'fPtG');
-            if (!*IoFreePts) return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        if (*IoFreeCount == 32U) {
-            ULONG fi;
-            GclHwWaitPending(Hw);
-            ExAcquireFastMutex(&Hw->SubmitLock);
-            KeMemoryBarrier();
-            GclTlbInvalidate(Hw);
-            ExReleaseFastMutex(&Hw->SubmitLock);
-            for (fi = 0U; fi < *IoFreeCount; fi++) GclFreeDma(&(*IoFreePts)[fi]);
-            *IoFreeCount = 0U;
-        }
-        ExAcquireFastMutex(&Hw->SubmitLock);
-        if (Hw->BigPts[p1] && Hw->BigPts[p1][p0].Cpu) {
-            ((u64 *)Hw->BigPde0[p1].Cpu)[p0 * 2U + 1U] = 0ULL;
-            (*IoFreePts)[(*IoFreeCount)++] = Hw->BigPts[p1][p0];
-            RtlZeroMemory(&Hw->BigPts[p1][p0], sizeof(GCL_DMA_BUF));
-            Hw->TlbDirty = TRUE;
-        }
-        ExReleaseFastMutex(&Hw->SubmitLock);
-    } else if (!Full2M && !Hw->BigPts[p1][p0].Cpu) {
-        NTSTATUS sst = GclSplitBigLeafPt(Hw, p1, p0);
-        if (!NT_SUCCESS(sst)) return sst;
-        if (!Hw->BigPts[p1][p0].Cpu) {
-            GCL_DMA_BUF newPt;
-            if (!GclAllocDma(Hw, GCL_PG, &newPt)) return STATUS_INSUFFICIENT_RESOURCES;
-            ExAcquireFastMutex(&Hw->SubmitLock);
-            if (!Hw->BigPts[p1][p0].Cpu) {
-                u64 *pde0 = (u64 *)Hw->BigPde0[p1].Cpu;
-                u64 leafPte = pde0[p0 * 2U + 0U];
-                if ((leafPte & 1ULL) != 0ULL) {
-                    GclFillSplitPt((u64 *)newPt.Cpu, leafPte);
-                    KeMemoryBarrier();
-                }
-                Hw->BigPts[p1][p0] = newPt;
-                pde0[p0 * 2U + 1U] = GclMakePdeSys(newPt.Pa);
-                KeMemoryBarrier();
-                pde0[p0 * 2U + 0U] = 0ULL;
-                newPt.Handle = NULL;
-            }
-            ExReleaseFastMutex(&Hw->SubmitLock);
-            if (newPt.Handle) GclFreeDma(&newPt);
-        }
-    }
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS GclPrepBigRangeContig(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG StartPage,
-    _In_ ULONG PageCount,
-    _In_ ULONGLONG BasePa)
-{
-    u64 *pde1 = (u64 *)(Hw->ImageBuf.Cpu + 2U * GCL_PG);
-    ULONGLONG endPage = StartPage + PageCount;
-    ULONGLONG ptAbs;
-    GCL_DMA_BUF *freePts = NULL;
-    ULONG nFreePts = 0U;
-    NTSTATUS prepStatus = STATUS_SUCCESS;
-    for (ptAbs = StartPage / 512ULL; ptAbs <= (endPage - 1ULL) / 512ULL; ptAbs++) {
-        BOOLEAN full2M = gcl_rs_ce_mmu_big_slot_is_full_2m(ptAbs, StartPage, endPage, BasePa) != 0U;
-        prepStatus = GclPrepBigPtSlot(Hw, pde1, (ULONG)(ptAbs / 256ULL), (ULONG)(ptAbs % 256ULL), full2M, &freePts, &nFreePts);
-        if (!NT_SUCCESS(prepStatus)) break;
-    }
-    GclFlushFreePts(Hw, freePts, nFreePts);
-    return prepStatus;
-}
-
-static NTSTATUS GclSplitPartialBigRange(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG StartPage,
-    _In_ ULONG PageCount,
-    _In_ BOOLEAN Force)
-{
-    ULONGLONG endPage = StartPage + PageCount;
-    ULONGLONG ptAbs;
-    for (ptAbs = StartPage / 512ULL; ptAbs <= (endPage - 1ULL) / 512ULL; ptAbs++) {
-        if ((ptAbs * 512ULL) < StartPage || ((ptAbs + 1ULL) * 512ULL) > endPage) {
-            ULONG p1 = (ULONG)(ptAbs / 256ULL);
-            if (p1 < GCL_BIG_PDE1_COUNT) {
-                NTSTATUS sst = GclSplitBigLeafPt(Hw, p1, (ULONG)(ptAbs % 256ULL));
-                if (!NT_SUCCESS(sst) && !Force) return sst;
-            }
-        }
-    }
-    return STATUS_SUCCESS;
-}
-
-static VOID GclFillBigContigLocked(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG StartPage,
-    _In_ ULONG PageCount,
-    _In_ ULONGLONG BasePa,
-    _In_ BOOLEAN IsSysBar1)
-{
-    (void)gcl_rs_ce_mmu_fill_big_range(
-        Hw->BigPde0, (const void *const *)Hw->BigPts,
-        (u32)sizeof(GCL_DMA_BUF), (u32)FIELD_OFFSET(GCL_DMA_BUF, Cpu),
-        GCL_BIG_PDE1_COUNT, StartPage, PageCount, BasePa,
-        IsSysBar1 ? GCL_RS_MMU_MODE_SYS : GCL_RS_MMU_MODE_VID);
-}
-
-static NTSTATUS GclHwMapBigContig(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG VidBasePa,
-    _In_ ULONG PageCount,
-    _In_ BOOLEAN IsSysBar1,
-    _Out_ ULONGLONG *GpuVaOut)
-{
-    ULONGLONG startPage = 0;
-    NTSTATUS prepStatus;
-    ExAcquireFastMutex(&Hw->SubmitLock);
-    if (!gcl_rs_span_alloc(Hw->BigVaSpans, GCL_MAX_VA_SPANS, (u64)PageCount, 512ULL, 1U, &startPage)) {
-        ExReleaseFastMutex(&Hw->SubmitLock);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    ExReleaseFastMutex(&Hw->SubmitLock);
-    prepStatus = GclPrepBigRangeContig(Hw, startPage, PageCount, VidBasePa);
-    if (!NT_SUCCESS(prepStatus)) return prepStatus;
-    GclHwWaitPending(Hw);
-    ExAcquireFastMutex(&Hw->SubmitLock);
-    GclFillBigContigLocked(Hw, startPage, PageCount, VidBasePa, IsSysBar1);
-    Hw->DataDirty = TRUE;
-    KeMemoryBarrier();
-    GclTlbInvalidate(Hw);
-    Hw->TlbDirty = FALSE;
-    GclPublishUmState(Hw);
-    ExReleaseFastMutex(&Hw->SubmitLock);
-    *GpuVaOut = GCL_BIG_VA_BASE + startPage * GCL_PG;
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS GclHwMapBigVram(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG VidBasePa,
-    _In_ ULONG PageCount,
-    _Out_ ULONGLONG *GpuVaOut)
-{
-    return GclHwMapBigContig(Hw, VidBasePa, PageCount, FALSE, GpuVaOut);
-}
-
-static NTSTATUS GclHwMapSysAtVaInternal(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG TargetGpuVa,
-    _In_ ULONGLONG PeerBar1Pa,
-    _In_ ULONGLONG SizeBytes,
-    _In_ BOOLEAN Cached,
-    _In_ BOOLEAN DeferTlb)
-{
-    GCL_RS_VA_RANGE_PLAN vp;
-    u32 mode = Cached ? GCL_RS_MMU_MODE_SYS_CACHED : GCL_RS_MMU_MODE_SYS;
-    NTSTATUS st;
-    if (!Hw || !Hw->HwReady || !PeerBar1Pa || (PeerBar1Pa & (GCL_PG - 1ULL)) != 0ULL) return STATUS_INVALID_PARAMETER;
-    if (!gcl_rs_ce_mmu_classify_va_range(
-            TargetGpuVa, SizeBytes, 1U, GCL_USER_VA_BASE, GCL_MAX_USER_PTS,
-            GCL_BIG_VA_BASE, GCL_BIG_MAX_PAGES, &vp)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if (vp.kind == 1U) {
-        st = GclEnsureUserPts(Hw, (ULONG)vp.first_pt, (ULONG)vp.last_pt);
-        if (!NT_SUCCESS(st)) return st;
-        ExAcquireFastMutex(&Hw->SubmitLock);
-        if (!gcl_rs_ce_mmu_fill_user_pts(
-                Hw->UserPts, (u32)sizeof(GCL_DMA_BUF), (u32)FIELD_OFFSET(GCL_DMA_BUF, Cpu),
-                GCL_MAX_USER_PTS, (u32)vp.start_page, vp.page_count, NULL, PeerBar1Pa, mode)) {
-            ExReleaseFastMutex(&Hw->SubmitLock);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-    } else {
-        st = GclPrepBigRangeContig(Hw, vp.start_page, vp.page_count, PeerBar1Pa);
-        if (!NT_SUCCESS(st)) return st;
-        ExAcquireFastMutex(&Hw->SubmitLock);
-        (void)gcl_rs_ce_mmu_fill_big_range(
-            Hw->BigPde0, (const void *const *)Hw->BigPts,
-            (u32)sizeof(GCL_DMA_BUF), (u32)FIELD_OFFSET(GCL_DMA_BUF, Cpu),
-            GCL_BIG_PDE1_COUNT, vp.start_page, vp.page_count, PeerBar1Pa, mode);
-    }
-    Hw->TlbDirty = TRUE;
-    KeMemoryBarrier();
-    if (!DeferTlb) { GclTlbInvalidate(Hw); Hw->TlbDirty = FALSE; }
-    GclPublishUmState(Hw);
-    ExReleaseFastMutex(&Hw->SubmitLock);
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS GclHwMapPeerAtVaEx(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG TargetGpuVa,
-    _In_ ULONGLONG PeerBar1Pa,
-    _In_ ULONGLONG SizeBytes,
-    _In_ BOOLEAN DeferTlb)
+NTSTATUS GclHwMapPeerAtVaEx(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG TargetGpuVa, _In_ ULONGLONG PeerBar1Pa, _In_ ULONGLONG SizeBytes, _In_ BOOLEAN DeferTlb)
 {
     return GclHwMapSysAtVaInternal(Hw, TargetGpuVa, PeerBar1Pa, SizeBytes, FALSE, DeferTlb);
 }
 
-NTSTATUS GclHwMapPeerAtVa(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG TargetGpuVa,
-    _In_ ULONGLONG PeerBar1Pa,
-    _In_ ULONGLONG SizeBytes)
+NTSTATUS GclHwMapPeerAtVa(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG TargetGpuVa, _In_ ULONGLONG PeerBar1Pa, _In_ ULONGLONG SizeBytes)
 {
     return GclHwMapSysAtVaInternal(Hw, TargetGpuVa, PeerBar1Pa, SizeBytes, FALSE, FALSE);
 }
 
-VOID GclHwUnmapPeerAtVaEx(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG TargetGpuVa,
-    _In_ ULONGLONG SizeBytes,
-    _In_ BOOLEAN DeferTlb)
+VOID GclHwUnmapPeerAtVaEx(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG TargetGpuVa, _In_ ULONGLONG SizeBytes, _In_ BOOLEAN DeferTlb)
 {
-    GCL_RS_VA_RANGE_PLAN vp;
-    if (!Hw || !Hw->HwReady) return;
-    if (!gcl_rs_ce_mmu_classify_va_range(
-            TargetGpuVa, SizeBytes, 0U, GCL_USER_VA_BASE, GCL_MAX_USER_PTS,
-            GCL_BIG_VA_BASE, GCL_BIG_MAX_PAGES, &vp)) {
-        return;
-    }
-    ExAcquireFastMutex(&Hw->SubmitLock);
-    if (vp.kind == 1U) {
-        (void)gcl_rs_ce_mmu_fill_user_pts(
-            Hw->UserPts, (u32)sizeof(GCL_DMA_BUF), (u32)FIELD_OFFSET(GCL_DMA_BUF, Cpu),
-            GCL_MAX_USER_PTS, (u32)vp.start_page, vp.page_count, NULL, 0ULL, GCL_RS_MMU_MODE_CLEAR);
-    } else {
-        (void)gcl_rs_ce_mmu_fill_big_range(
-            Hw->BigPde0, (const void *const *)Hw->BigPts,
-            (u32)sizeof(GCL_DMA_BUF), (u32)FIELD_OFFSET(GCL_DMA_BUF, Cpu),
-            GCL_BIG_PDE1_COUNT, vp.start_page, vp.page_count, 0ULL, GCL_RS_MMU_MODE_CLEAR);
-    }
-    Hw->TlbDirty = TRUE;
-    KeMemoryBarrier();
-    if (!DeferTlb) { GclTlbInvalidate(Hw); Hw->TlbDirty = FALSE; }
-    GclPublishUmState(Hw);
-    ExReleaseFastMutex(&Hw->SubmitLock);
+    GCL_RS_VMM_STATE vs;
+    if (!Hw) return;
+    GclVmmStateInit(Hw, &vs);
+    gcl_rs_vmm_unmap_peer_at_va(&g_GclVmmOps, Hw, &vs, TargetGpuVa, SizeBytes, DeferTlb ? 1U : 0U);
 }
 
-VOID GclHwUnmapPeerAtVa(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG TargetGpuVa,
-    _In_ ULONGLONG SizeBytes)
+VOID GclHwUnmapPeerAtVa(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG TargetGpuVa, _In_ ULONGLONG SizeBytes)
 {
     GclHwUnmapPeerAtVaEx(Hw, TargetGpuVa, SizeBytes, FALSE);
 }
 
 VOID GclHwFlushTlb(_Inout_ GCL_HW_CTX *Hw)
 {
-    if (!Hw || !Hw->HwReady) return;
-    ExAcquireFastMutex(&Hw->SubmitLock);
-    if (Hw->TlbDirty) {
-        KeMemoryBarrier();
-        GclTlbInvalidate(Hw);
-        Hw->TlbDirty = FALSE;
-        GclPublishUmState(Hw);
-    }
-    ExReleaseFastMutex(&Hw->SubmitLock);
+    GCL_RS_VMM_STATE vs;
+    if (!Hw) return;
+    GclVmmStateInit(Hw, &vs);
+    gcl_rs_vmm_flush_tlb(&g_GclVmmOps, Hw, &vs);
 }
 
-NTSTATUS GclHwMapPeerBar1(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG PeerBar1Pa,
-    _In_ ULONGLONG SizeBytes,
-    _Out_ ULONGLONG *GpuVaOut,
-    _Out_ ULONG *PagesOut)
+NTSTATUS GclHwMapPeerBar1(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG PeerBar1Pa, _In_ ULONGLONG SizeBytes, _Out_ ULONGLONG *GpuVaOut, _Out_ ULONG *PagesOut)
 {
-    ULONGLONG alignedPa = PeerBar1Pa & ~(ULONGLONG)(GCL_PG - 1ULL);
-    ULONGLONG off = PeerBar1Pa - alignedPa;
-    ULONGLONG total = (off + SizeBytes + GCL_PG - 1ULL) & ~(ULONGLONG)(GCL_PG - 1ULL);
-    ULONG pages;
-    ULONGLONG va = 0ULL;
-    NTSTATUS st;
-    *GpuVaOut = 0ULL;
-    *PagesOut = 0U;
-    if (!Hw->HwReady || !PeerBar1Pa || !SizeBytes || total > (32ULL << 30)) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    pages = (ULONG)(total / GCL_PG);
-    st = GclHwMapBigContig(Hw, alignedPa, pages, TRUE, &va);
-    if (!NT_SUCCESS(st)) return st;
-    *GpuVaOut = va + off;
-    *PagesOut = pages;
-    return STATUS_SUCCESS;
+    GCL_RS_VMM_STATE vs;
+    if (!Hw) return STATUS_INVALID_PARAMETER;
+    GclVmmStateInit(Hw, &vs);
+    return GclVmmNtStatusFromRs(gcl_rs_vmm_map_peer_bar1(&g_GclVmmOps, Hw, &vs, PeerBar1Pa, SizeBytes, GpuVaOut, (uint32_t *)PagesOut));
 }
 
-VOID GclHwUnmapPeerBar1(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG GpuVa,
-    _In_ ULONG PageCount)
+VOID GclHwUnmapPeerBar1(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG GpuVa, _In_ ULONG PageCount)
 {
     GclHwUnmapBigSys(Hw, GpuVa & ~(ULONGLONG)(GCL_PG - 1ULL), PageCount);
-}
-
-/* Coalesce [StartPage, StartPage + PageCount) back into a span table (caller holds SubmitLock). */
-static VOID GclReturnSpanCoalesced(
-    _Inout_updates_(MaxSpans) GCL_VRAM_SPAN *Spans,
-    _In_ ULONG MaxSpans,
-    _In_ ULONGLONG StartPage,
-    _In_ ULONGLONG PageCount);
-
-static VOID GclReturnBigVaSpanLocked(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG StartPage,
-    _In_ ULONGLONG PageCount)
-{
-    GclReturnSpanCoalesced(Hw->BigVaSpans, GCL_MAX_VA_SPANS, StartPage, PageCount);
-}
-
-/* Populate a freshly allocated 4 KiB PT from a GA102 MMU v2 2 MiB leaf PTE, preserving
- * exact PA and all flag bits (aperture/vol/cache/kind/RO/atomic/priv) for untouched entries. */
-static VOID GclFillSplitPt(_Out_writes_(512) u64 *Pt, _In_ u64 LeafPte)
-{
-    gcl_mmu_fill_split_pt(Pt, LeafPte);
-}
-
-/* Split a 2 MiB PDE0 leaf into 512 x 4 KiB PTEs at PASSIVE_LEVEL (must NOT hold SubmitLock). */
-static NTSTATUS GclSplitBigLeafPt(_Inout_ GCL_HW_CTX *Hw, _In_ ULONG p1, _In_ ULONG p0)
-{
-    GCL_DMA_BUF newPt;
-    BOOLEAN needSplit = FALSE;
-    u64 *pde0;
-    u64 leafPte;
-
-    if (!Hw || p1 >= GCL_BIG_PDE1_COUNT || p0 >= 256U) return STATUS_INVALID_PARAMETER;
-
-    ExAcquireFastMutex(&Hw->SubmitLock);
-    if (Hw->BigPde0[p1].Cpu && Hw->BigPts[p1] && !Hw->BigPts[p1][p0].Cpu) {
-        pde0 = (u64 *)Hw->BigPde0[p1].Cpu;
-        if ((pde0[p0 * 2U + 0U] & 1ULL) != 0ULL) {
-            needSplit = TRUE;
-        }
-    }
-    ExReleaseFastMutex(&Hw->SubmitLock);
-
-    if (!needSplit) return STATUS_SUCCESS;
-
-    if (!GclAllocDma(Hw, GCL_PG, &newPt)) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    ExAcquireFastMutex(&Hw->SubmitLock);
-    if (Hw->BigPde0[p1].Cpu && Hw->BigPts[p1] && !Hw->BigPts[p1][p0].Cpu) {
-        pde0 = (u64 *)Hw->BigPde0[p1].Cpu;
-        leafPte = pde0[p0 * 2U + 0U];
-        if ((leafPte & 1ULL) != 0ULL) {
-            GclFillSplitPt((u64 *)newPt.Cpu, leafPte);
-            KeMemoryBarrier();
-            Hw->BigPts[p1][p0] = newPt;
-            pde0[p0 * 2U + 1U] = GclMakePdeSys(newPt.Pa);
-            KeMemoryBarrier();
-            pde0[p0 * 2U + 0U] = 0ULL;
-            newPt.Handle = NULL;
-        }
-    }
-    ExReleaseFastMutex(&Hw->SubmitLock);
-
-    if (newPt.Handle) {
-        GclFreeDma(&newPt);
-    }
-    return STATUS_SUCCESS;
 }
 
 static BOOLEAN GclMdlSlotIs2mContig(
@@ -2313,16 +1710,16 @@ static BOOLEAN GclMdlSlotIs2mContig(
 {
     ULONG m = *IoMdlIdx;
     ULONG base = *IoMdlBase;
+    if (m >= MdlCount || PageOffset < base) { m = 0U; base = 0U; }
     while (m < MdlCount) {
-        ULONG nPfn = ADDRESS_AND_SIZE_TO_SPAN_PAGES(
-            MmGetMdlVirtualAddress(Mdls[m]), MmGetMdlByteCount(Mdls[m]));
-        if (PageOffset < base + nPfn) {
+        PMDL mdl = Mdls[m];
+        ULONG nPfn = ADDRESS_AND_SIZE_TO_SPAN_PAGES(MmGetMdlVirtualAddress(mdl), MmGetMdlByteCount(mdl));
+        if (PageOffset >= base && PageOffset < base + nPfn) {
             ULONG localOff = PageOffset - base;
             *IoMdlIdx = m;
             *IoMdlBase = base;
-            if (nPfn - localOff < 512U) return FALSE;
-            return gcl_rs_mmu_pfn_run_is_2m_contig(
-                (const u64 *)MmGetMdlPfnArray(Mdls[m]), (size_t)localOff) != 0U;
+            if (localOff + 512U > nPfn) return FALSE;
+            return gcl_rs_mmu_pfn_run_is_2m_contig((const u64 *)MmGetMdlPfnArray(mdl), (size_t)localOff) != 0U;
         }
         base += nPfn;
         m++;
@@ -2330,17 +1727,6 @@ static BOOLEAN GclMdlSlotIs2mContig(
     *IoMdlIdx = m;
     *IoMdlBase = base;
     return FALSE;
-}
-
-static VOID GclClearBigRangeLocked(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG StartPage,
-    _In_ ULONG PageCount)
-{
-    (void)gcl_rs_ce_mmu_fill_big_range(
-        Hw->BigPde0, (const void *const *)Hw->BigPts,
-        (u32)sizeof(GCL_DMA_BUF), (u32)FIELD_OFFSET(GCL_DMA_BUF, Cpu),
-        GCL_BIG_PDE1_COUNT, StartPage, PageCount, 0ULL, GCL_RS_MMU_MODE_CLEAR);
 }
 
 NTSTATUS GclHwMapBigSys(
@@ -2351,20 +1737,15 @@ NTSTATUS GclHwMapBigSys(
     _In_ BOOLEAN Cached,
     _Out_ ULONGLONG *GpuVaOut)
 {
+    GCL_RS_VMM_STATE vs;
     ULONGLONG startPage = 0;
-    ULONG i, m;
-    u64 *pde1 = (u64 *)(Hw->ImageBuf.Cpu + 2U * GCL_PG);
+    ULONG m;
     NTSTATUS wst;
     NTSTATUS failSt = STATUS_INSUFFICIENT_RESOURCES;
 
-    if (!Hw->HwReady || !TotalPages || !MdlCount || !Mdls || !GpuVaOut) {
-        return STATUS_INVALID_PARAMETER;
-    }
-
+    if (!Hw->HwReady || !TotalPages || !MdlCount || !Mdls || !GpuVaOut) return STATUS_INVALID_PARAMETER;
     wst = GclHwWaitPending(Hw);
-    if (!NT_SUCCESS(wst)) {
-        return wst;
-    }
+    if (!NT_SUCCESS(wst)) return wst;
     ExAcquireFastMutex(&Hw->SubmitLock);
     if (!gcl_rs_span_alloc(Hw->BigVaSpans, GCL_MAX_VA_SPANS, (u64)TotalPages, 512ULL, 1U, &startPage)) {
         ExReleaseFastMutex(&Hw->SubmitLock);
@@ -2372,35 +1753,27 @@ NTSTATUS GclHwMapBigSys(
     }
     ExReleaseFastMutex(&Hw->SubmitLock);
 
+    GclVmmStateInit(Hw, &vs);
     {
-        ULONGLONG endPage;
-        ULONGLONG firstPtAbs;
-        ULONGLONG lastPtAbs;
-        ULONGLONG ptAbs;
-        GCL_DMA_BUF *freePts = NULL;
-        ULONG nFreePts = 0U;
-        ULONG mdlCursorIdx = 0U, mdlCursorBase = 0U;
-        NTSTATUS prepStatus = STATUS_SUCCESS;
+        ULONGLONG endPage, ptAbs;
+        GCL_RS_DMA_BUF *freePts = NULL;
+        ULONG nFreePts = 0U, mdlCursorIdx = 0U, mdlCursorBase = 0U;
+        INT32 prepRc = 0;
         if (startPage >= GCL_BIG_MAX_PAGES || TotalPages > GCL_BIG_MAX_PAGES - startPage) {
             failSt = STATUS_INSUFFICIENT_RESOURCES;
             goto fail_span;
         }
         endPage = startPage + TotalPages;
-        firstPtAbs = startPage / 512ULL;
-        lastPtAbs = (endPage - 1ULL) / 512ULL;
-        for (ptAbs = firstPtAbs; ptAbs <= lastPtAbs; ptAbs++) {
-            ULONG p1 = (ULONG)(ptAbs / 256ULL);
-            ULONG p0 = (ULONG)(ptAbs % 256ULL);
+        for (ptAbs = startPage / 512ULL; ptAbs <= (endPage - 1ULL) / 512ULL; ptAbs++) {
             ULONGLONG ptStart = ptAbs * 512ULL;
-            ULONGLONG ptEnd = ptStart + 512ULL;
-            BOOLEAN full2M = (ptStart >= startPage && ptEnd <= endPage &&
+            BOOLEAN full2M = (ptStart >= startPage && ptStart + 512ULL <= endPage &&
                               GclMdlSlotIs2mContig(Mdls, MdlCount, (ULONG)(ptStart - startPage), &mdlCursorIdx, &mdlCursorBase));
-            prepStatus = GclPrepBigPtSlot(Hw, pde1, p1, p0, full2M, &freePts, &nFreePts);
-            if (!NT_SUCCESS(prepStatus)) break;
+            prepRc = gcl_rs_vmm_prep_big_pt_slot(&g_GclVmmOps, Hw, &vs, (ULONG)(ptAbs / 256ULL), (ULONG)(ptAbs % 256ULL), full2M ? 1U : 0U, &freePts, (uint32_t *)&nFreePts);
+            if (prepRc != 0) break;
         }
-        GclFlushFreePts(Hw, freePts, nFreePts);
-        if (!NT_SUCCESS(prepStatus)) {
-            failSt = prepStatus;
+        gcl_rs_vmm_flush_free_pts(&g_GclVmmOps, Hw, freePts, nFreePts);
+        if (prepRc != 0) {
+            failSt = GclVmmNtStatusFromRs(prepRc);
             goto fail_span;
         }
     }
@@ -2412,340 +1785,105 @@ NTSTATUS GclHwMapBigSys(
         for (m = 0; m < MdlCount && mapped < TotalPages; m++) {
             PMDL mdl = Mdls[m];
             ULONG nPfn = ADDRESS_AND_SIZE_TO_SPAN_PAGES(MmGetMdlVirtualAddress(mdl), MmGetMdlByteCount(mdl));
-            PPFN_NUMBER pfns = MmGetMdlPfnArray(mdl);
             gcl_rs_mmu_fill_big_sys_pfns(
                 Hw->BigPde0, (const void *const *)Hw->BigPts,
                 (u32)sizeof(GCL_DMA_BUF), (u32)FIELD_OFFSET(GCL_DMA_BUF, Cpu),
-                GCL_BIG_PDE1_COUNT, (const u64 *)pfns, nPfn, TotalPages,
+                GCL_BIG_PDE1_COUNT, (const u64 *)MmGetMdlPfnArray(mdl), nPfn, TotalPages,
                 Cached ? 1U : 0U, &slot, &mapped);
         }
     }
-    (void)i;
     Hw->DataDirty = TRUE;
     KeMemoryBarrier();
     GclTlbInvalidate(Hw);
     Hw->TlbDirty = FALSE;
     GclPublishUmState(Hw);
     ExReleaseFastMutex(&Hw->SubmitLock);
-
     *GpuVaOut = GCL_BIG_VA_BASE + startPage * GCL_PG;
     return STATUS_SUCCESS;
 
 fail_span:
     ExAcquireFastMutex(&Hw->SubmitLock);
-    GclReturnBigVaSpanLocked(Hw, startPage, TotalPages);
+    gcl_rs_span_return_coalesced(Hw->BigVaSpans, GCL_MAX_VA_SPANS, startPage, TotalPages);
     ExReleaseFastMutex(&Hw->SubmitLock);
     return failSt;
 }
 
-/* Coalesce [StartPage, StartPage + PageCount) back into a span table (caller holds SubmitLock). */
-static VOID GclReturnSpanCoalesced(
-    _Inout_updates_(MaxSpans) GCL_VRAM_SPAN *Spans,
-    _In_ ULONG MaxSpans,
-    _In_ ULONGLONG StartPage,
-    _In_ ULONGLONG PageCount)
+static NTSTATUS GclHwUnmapBigVramEx(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG GpuVa, _In_ ULONG PageCount, _In_ BOOLEAN Force)
 {
-    gcl_rs_span_return_coalesced(Spans, MaxSpans, StartPage, PageCount);
+    GCL_RS_VMM_STATE vs;
+    GclVmmStateInit(Hw, &vs);
+    return GclVmmNtStatusFromRs(gcl_rs_vmm_unmap_big_vram(&g_GclVmmOps, Hw, &vs, GpuVa, PageCount, Force ? 1U : 0U));
 }
 
-static NTSTATUS GclHwUnmapBigVramEx(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG GpuVa,
-    _In_ ULONG PageCount,
-    _In_ BOOLEAN Force)
+NTSTATUS GclHwUnmapBigSys(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG GpuVa, _In_ ULONG PageCount) { return GclHwUnmapBigVramEx(Hw, GpuVa, PageCount, FALSE); }
+NTSTATUS GclHwForceUnmapBigSys(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG GpuVa, _In_ ULONG PageCount) { return GclHwUnmapBigVramEx(Hw, GpuVa, PageCount, TRUE); }
+
+NTSTATUS GclHwAllocVramEx(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG SizeBytes, _In_ BOOLEAN PreferBar1, _Out_ ULONGLONG *GpuVaOut, _Out_ ULONGLONG *PhysBaseOut, _Out_ ULONG *PageCountOut)
 {
-    ULONGLONG startPage;
-    NTSTATUS st;
-    if (!PageCount || GpuVa < GCL_BIG_VA_BASE) return STATUS_SUCCESS;
-    startPage = (GpuVa - GCL_BIG_VA_BASE) / GCL_PG;
-    if (startPage >= GCL_BIG_MAX_PAGES || PageCount > GCL_BIG_MAX_PAGES - startPage) return STATUS_INVALID_PARAMETER;
-    st = GclHwWaitPending(Hw);
-    if (!NT_SUCCESS(st) && !Force) return st;
-    st = GclSplitPartialBigRange(Hw, startPage, PageCount, Force);
-    if (!NT_SUCCESS(st) && !Force) return st;
-    ExAcquireFastMutex(&Hw->SubmitLock);
-    GclClearBigRangeLocked(Hw, startPage, PageCount);
-    Hw->DataDirty = TRUE;
-    KeMemoryBarrier();
-    GclTlbInvalidate(Hw);
-    Hw->TlbDirty = FALSE;
-    GclPublishUmState(Hw);
-    GclReturnBigVaSpanLocked(Hw, startPage, PageCount);
-    ExReleaseFastMutex(&Hw->SubmitLock);
-    return STATUS_SUCCESS;
+    GCL_RS_VMM_STATE vs;
+    GclVmmStateInit(Hw, &vs);
+    return GclVmmNtStatusFromRs(gcl_rs_vmm_alloc_vram(&g_GclVmmOps, Hw, &vs, SizeBytes, PreferBar1 ? 1U : 0U, GpuVaOut, PhysBaseOut, (uint32_t *)PageCountOut));
 }
 
-static NTSTATUS GclHwUnmapBigVram(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG GpuVa,
-    _In_ ULONG PageCount)
-{
-    return GclHwUnmapBigVramEx(Hw, GpuVa, PageCount, FALSE);
-}
-
-NTSTATUS GclHwUnmapBigSys(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG GpuVa,
-    _In_ ULONG PageCount)
-{
-    return GclHwUnmapBigVramEx(Hw, GpuVa, PageCount, FALSE);
-}
-
-NTSTATUS GclHwForceUnmapBigSys(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG GpuVa,
-    _In_ ULONG PageCount)
-{
-    return GclHwUnmapBigVramEx(Hw, GpuVa, PageCount, TRUE);
-}
-
-NTSTATUS GclHwAllocVramEx(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG SizeBytes,
-    _In_ BOOLEAN PreferBar1,
-    _Out_ ULONGLONG *GpuVaOut,
-    _Out_ ULONGLONG *PhysBaseOut,
-    _Out_ ULONG *PageCountOut)
-{
-    ULONGLONG needPages = (SizeBytes + GCL_PG - 1ULL) / GCL_PG;
-    ULONGLONG startPage = 0;
-    NTSTATUS st;
-
-    if (!Hw->HwReady || !Hw->VramReady || !Hw->StagingVa || needPages == 0 || needPages > GCL_BIG_MAX_PAGES) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    ExAcquireFastMutex(&Hw->SubmitLock);
-    if (!gcl_rs_vram_alloc_plan(
-            Hw->VramSpans, GCL_MAX_VRAM_SPANS, needPages,
-            Hw->Bar1MappedBasePa, Hw->Bar1MappedBytes,
-            PreferBar1 ? 1U : 0U,
-            Hw->Bar1WindowActive ? 1U : 0U,
-            0U,
-            Hw->MultiGpu ? 1U : 0U,
-            &startPage)) {
-        ExReleaseFastMutex(&Hw->SubmitLock);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    ExReleaseFastMutex(&Hw->SubmitLock);
-
-    /* Route >= 2 MiB allocations into multi-PDE1 VASpace to get 2 MiB PDE0 huge pages! */
-    if (needPages >= 512ULL) {
-        st = GclHwMapBigVram(Hw, startPage * GCL_PG, (ULONG)needPages, GpuVaOut);
-    } else {
-        st = GclHwMapPagesInternal(Hw, NULL, startPage * GCL_PG, (ULONG)needPages, GpuVaOut);
-        if (!NT_SUCCESS(st)) {
-            st = GclHwMapBigVram(Hw, startPage * GCL_PG, (ULONG)needPages, GpuVaOut);
-        }
-    }
-    if (!NT_SUCCESS(st)) {
-        ExAcquireFastMutex(&Hw->SubmitLock);
-        GclReturnSpanCoalesced(Hw->VramSpans, GCL_MAX_VRAM_SPANS, startPage, needPages);
-        ExReleaseFastMutex(&Hw->SubmitLock);
-        return st;
-    }
-    *PhysBaseOut = startPage * GCL_PG;
-    *PageCountOut = (ULONG)needPages;
-    return STATUS_SUCCESS;
-}
-
-NTSTATUS GclHwAllocVram(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG SizeBytes,
-    _Out_ ULONGLONG *GpuVaOut,
-    _Out_ ULONGLONG *PhysBaseOut,
-    _Out_ ULONG *PageCountOut)
+NTSTATUS GclHwAllocVram(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG SizeBytes, _Out_ ULONGLONG *GpuVaOut, _Out_ ULONGLONG *PhysBaseOut, _Out_ ULONG *PageCountOut)
 {
     return GclHwAllocVramEx(Hw, SizeBytes, FALSE, GpuVaOut, PhysBaseOut, PageCountOut);
 }
 
-static NTSTATUS GclHwAllocVramTop(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG SizeBytes,
-    _Out_ ULONGLONG *GpuVaOut,
-    _Out_ ULONGLONG *PhysBaseOut,
-    _Out_ ULONG *PageCountOut)
+static NTSTATUS GclHwAllocVramTop(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG SizeBytes, _Out_ ULONGLONG *GpuVaOut, _Out_ ULONGLONG *PhysBaseOut, _Out_ ULONG *PageCountOut)
 {
-    ULONGLONG needPages = (SizeBytes + GCL_PG - 1ULL) / GCL_PG;
-    ULONGLONG startPage = 0;
-    NTSTATUS st;
-
-    if (!Hw->HwReady || !Hw->VramReady || !Hw->StagingVa || needPages == 0 || needPages > GCL_BIG_MAX_PAGES) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    ExAcquireFastMutex(&Hw->SubmitLock);
-    if (!gcl_rs_span_alloc_top(Hw->VramSpans, GCL_MAX_VRAM_SPANS, needPages, &startPage)) {
-        ExReleaseFastMutex(&Hw->SubmitLock);
-        return GclHwAllocVramEx(Hw, SizeBytes, TRUE, GpuVaOut, PhysBaseOut, PageCountOut);
-    }
-    ExReleaseFastMutex(&Hw->SubmitLock);
-
-    st = GclHwMapBigVram(Hw, startPage * GCL_PG, (ULONG)needPages, GpuVaOut);
-    if (!NT_SUCCESS(st)) {
-        ExAcquireFastMutex(&Hw->SubmitLock);
-        GclReturnSpanCoalesced(Hw->VramSpans, GCL_MAX_VRAM_SPANS, startPage, needPages);
-        ExReleaseFastMutex(&Hw->SubmitLock);
-        return st;
-    }
-    *PhysBaseOut = startPage * GCL_PG;
-    *PageCountOut = (ULONG)needPages;
-    return STATUS_SUCCESS;
+    GCL_RS_VMM_STATE vs;
+    GclVmmStateInit(Hw, &vs);
+    return GclVmmNtStatusFromRs(gcl_rs_vmm_alloc_vram_top(&g_GclVmmOps, Hw, &vs, SizeBytes, GpuVaOut, PhysBaseOut, (uint32_t *)PageCountOut));
 }
 
-VOID GclHwFreeVram(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG GpuVa,
-    _In_ ULONGLONG PhysBase,
-    _In_ ULONG PageCount)
+VOID GclHwFreeVram(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG GpuVa, _In_ ULONGLONG PhysBase, _In_ ULONG PageCount)
 {
-    ULONGLONG startPage = PhysBase / GCL_PG;
-    NTSTATUS ust = STATUS_SUCCESS;
-
-    if (GpuVa >= GCL_BIG_VA_BASE) {
-        ust = GclHwUnmapBigVram(Hw, GpuVa, PageCount);
-    } else {
-        ust = GclHwUnmapPages(Hw, GpuVa, PageCount);
-    }
-    if (!NT_SUCCESS(ust)) return;
-
-    ExAcquireFastMutex(&Hw->SubmitLock);
-    GclReturnSpanCoalesced(Hw->VramSpans, GCL_MAX_VRAM_SPANS, startPage, PageCount);
-    ExReleaseFastMutex(&Hw->SubmitLock);
+    GCL_RS_VMM_STATE vs;
+    GclVmmStateInit(Hw, &vs);
+    gcl_rs_vmm_free_vram(&g_GclVmmOps, Hw, &vs, GpuVa, PhysBase, PageCount);
 }
 
-NTSTATUS GclHwVmmReserveVa(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG SizeBytes,
-    _Out_ ULONGLONG *GpuVaOut,
-    _Out_ ULONG *PagesOut)
+NTSTATUS GclHwVmmReserveVa(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG SizeBytes, _Out_ ULONGLONG *GpuVaOut, _Out_ ULONG *PagesOut)
 {
-    ULONGLONG needPages = (SizeBytes + GCL_PG - 1ULL) / GCL_PG;
-    ULONGLONG bestCand = ~0ULL;
-
-    if (!Hw->HwReady || needPages == 0ULL || needPages > GCL_BIG_MAX_PAGES) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-
-    ExAcquireFastMutex(&Hw->SubmitLock);
-    if (!gcl_rs_span_alloc(Hw->BigVaSpans, GCL_MAX_VA_SPANS, needPages, 512ULL, 0U, &bestCand)) {
-        ExReleaseFastMutex(&Hw->SubmitLock);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    ExReleaseFastMutex(&Hw->SubmitLock);
-
-    *GpuVaOut = GCL_BIG_VA_BASE + bestCand * GCL_PG;
-    *PagesOut = (ULONG)needPages;
-    return STATUS_SUCCESS;
+    GCL_RS_VMM_STATE vs;
+    GclVmmStateInit(Hw, &vs);
+    return GclVmmNtStatusFromRs(gcl_rs_vmm_reserve_va(&g_GclVmmOps, Hw, &vs, SizeBytes, GpuVaOut, (uint32_t *)PagesOut));
 }
 
-VOID GclHwVmmUnmap(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG GpuVa,
-    _In_ ULONG PageCount)
+VOID GclHwVmmUnmap(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG GpuVa, _In_ ULONG PageCount)
 {
-    ULONGLONG startPage;
-    if (!PageCount || GpuVa < GCL_BIG_VA_BASE) return;
-    startPage = (GpuVa - GCL_BIG_VA_BASE) / GCL_PG;
-    if (startPage >= GCL_BIG_MAX_PAGES || PageCount > GCL_BIG_MAX_PAGES - startPage) return;
-    if (!NT_SUCCESS(GclHwWaitPending(Hw))) return;
-    if (!NT_SUCCESS(GclSplitPartialBigRange(Hw, startPage, PageCount, FALSE))) return;
-    ExAcquireFastMutex(&Hw->SubmitLock);
-    GclClearBigRangeLocked(Hw, startPage, PageCount);
-    Hw->LastWindow = 0xFFFFFFFFU;
-    Hw->DataDirty = TRUE;
-    Hw->TlbDirty = TRUE;
-    GclPublishUmState(Hw);
-    KeMemoryBarrier();
-    GclTlbInvalidate(Hw);
-    Hw->TlbDirty = FALSE;
-    GclPublishUmState(Hw);
-    ExReleaseFastMutex(&Hw->SubmitLock);
+    GCL_RS_VMM_STATE vs;
+    GclVmmStateInit(Hw, &vs);
+    gcl_rs_vmm_unmap(&g_GclVmmOps, Hw, &vs, GpuVa, PageCount);
 }
 
-VOID GclHwVmmFreeVa(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG GpuVa,
-    _In_ ULONG PageCount)
+VOID GclHwVmmFreeVa(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG GpuVa, _In_ ULONG PageCount)
 {
-    ULONGLONG startPage;
-    if (!PageCount || GpuVa < GCL_BIG_VA_BASE) return;
-    GclHwVmmUnmap(Hw, GpuVa, PageCount);
-    startPage = (GpuVa - GCL_BIG_VA_BASE) / GCL_PG;
-    ExAcquireFastMutex(&Hw->SubmitLock);
-    GclReturnSpanCoalesced(Hw->BigVaSpans, GCL_MAX_VA_SPANS, startPage, PageCount);
-    ExReleaseFastMutex(&Hw->SubmitLock);
+    GCL_RS_VMM_STATE vs;
+    GclVmmStateInit(Hw, &vs);
+    gcl_rs_vmm_free_va(&g_GclVmmOps, Hw, &vs, GpuVa, PageCount);
 }
 
-NTSTATUS GclHwVmmAllocPhys(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG SizeBytes,
-    _Out_ ULONGLONG *PhysBaseOut,
-    _Out_ ULONG *PagesOut)
+NTSTATUS GclHwVmmAllocPhys(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG SizeBytes, _Out_ ULONGLONG *PhysBaseOut, _Out_ ULONG *PagesOut)
 {
-    ULONGLONG needPages = (SizeBytes + GCL_PG - 1ULL) / GCL_PG;
-    ULONGLONG startPage = 0;
-
-    if (!Hw->HwReady || !Hw->VramReady || needPages == 0ULL || needPages > GCL_BIG_MAX_PAGES) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    ExAcquireFastMutex(&Hw->SubmitLock);
-    if (!gcl_rs_vram_alloc_plan(
-            Hw->VramSpans, GCL_MAX_VRAM_SPANS, needPages,
-            Hw->Bar1MappedBasePa, Hw->Bar1MappedBytes,
-            0U,
-            Hw->Bar1WindowActive ? 1U : 0U,
-            1U,
-            Hw->MultiGpu ? 1U : 0U,
-            &startPage)) {
-        ExReleaseFastMutex(&Hw->SubmitLock);
-        return STATUS_INSUFFICIENT_RESOURCES;
-    }
-    ExReleaseFastMutex(&Hw->SubmitLock);
-
-    *PhysBaseOut = startPage * GCL_PG;
-    *PagesOut = (ULONG)needPages;
-    return STATUS_SUCCESS;
+    GCL_RS_VMM_STATE vs;
+    GclVmmStateInit(Hw, &vs);
+    return GclVmmNtStatusFromRs(gcl_rs_vmm_alloc_phys(&g_GclVmmOps, Hw, &vs, SizeBytes, PhysBaseOut, (uint32_t *)PagesOut));
 }
 
-VOID GclHwVmmFreePhys(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG PhysBase,
-    _In_ ULONG PageCount)
+VOID GclHwVmmFreePhys(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG PhysBase, _In_ ULONG PageCount)
 {
-    if (!PageCount) return;
-    ExAcquireFastMutex(&Hw->SubmitLock);
-    GclReturnSpanCoalesced(Hw->VramSpans, GCL_MAX_VRAM_SPANS, PhysBase / GCL_PG, PageCount);
-    ExReleaseFastMutex(&Hw->SubmitLock);
+    GCL_RS_VMM_STATE vs;
+    GclVmmStateInit(Hw, &vs);
+    gcl_rs_vmm_free_phys(&g_GclVmmOps, Hw, &vs, PhysBase, PageCount);
 }
 
-NTSTATUS GclHwVmmMap(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG GpuVa,
-    _In_ ULONGLONG PhysBase,
-    _In_ ULONG PageCount)
+NTSTATUS GclHwVmmMap(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG GpuVa, _In_ ULONGLONG PhysBase, _In_ ULONG PageCount)
 {
-    ULONGLONG startPage;
-    NTSTATUS st;
-    if (!Hw->HwReady || !Hw->VramReady || !PageCount || GpuVa < GCL_BIG_VA_BASE) return STATUS_INVALID_PARAMETER;
-    startPage = (GpuVa - GCL_BIG_VA_BASE) / GCL_PG;
-    if (startPage >= GCL_BIG_MAX_PAGES || PageCount > GCL_BIG_MAX_PAGES - startPage) return STATUS_INVALID_PARAMETER;
-    st = GclHwWaitPending(Hw);
-    if (!NT_SUCCESS(st)) return st;
-    st = GclPrepBigRangeContig(Hw, startPage, PageCount, PhysBase);
-    if (!NT_SUCCESS(st)) return st;
-    ExAcquireFastMutex(&Hw->SubmitLock);
-    GclFillBigContigLocked(Hw, startPage, PageCount, PhysBase, FALSE);
-    Hw->LastWindow = 0xFFFFFFFFU;
-    Hw->DataDirty = TRUE;
-    Hw->TlbDirty = TRUE;
-    GclPublishUmState(Hw);
-    KeMemoryBarrier();
-    GclTlbInvalidate(Hw);
-    Hw->TlbDirty = FALSE;
-    GclPublishUmState(Hw);
-    ExReleaseFastMutex(&Hw->SubmitLock);
-    return STATUS_SUCCESS;
+    GCL_RS_VMM_STATE vs;
+    GclVmmStateInit(Hw, &vs);
+    return GclVmmNtStatusFromRs(gcl_rs_vmm_map(&g_GclVmmOps, Hw, &vs, GpuVa, PhysBase, PageCount));
 }
 
 /* Hardware Copy Engine (NVC7B5 / GRCE subchannel 4) direct 1-byte granular DMA (Rust hw_chan_rs.rs). */
@@ -2998,43 +2136,18 @@ NTSTATUS GclHwCopyVram(
     return STATUS_SUCCESS;
 }
 
-NTSTATUS GclHwUnmapPages(
-    _Inout_ GCL_HW_CTX *Hw,
-    _In_ ULONGLONG GpuVa,
-    _In_ ULONG PageCount)
+NTSTATUS GclHwUnmapPages(_Inout_ GCL_HW_CTX *Hw, _In_ ULONGLONG GpuVa, _In_ ULONG PageCount)
 {
-    ULONG startPage;
-    NTSTATUS wst;
-    if (!PageCount || GpuVa < GCL_USER_VA_BASE) return STATUS_SUCCESS;
-    startPage = (ULONG)((GpuVa - GCL_USER_VA_BASE) / GCL_PG);
-    if (startPage < GCL_USER_POOL_START_PAGE || PageCount > GCL_MAX_USER_PAGES ||
-        startPage > GCL_MAX_USER_PAGES - PageCount) return STATUS_INVALID_PARAMETER;
-    wst = GclHwWaitPending(Hw);
-    if (!NT_SUCCESS(wst)) return wst;
-    ExAcquireFastMutex(&Hw->SubmitLock);
-    if (!Hw->HwReady) { ExReleaseFastMutex(&Hw->SubmitLock); return STATUS_DEVICE_NOT_READY; }
-    (void)gcl_rs_ce_mmu_fill_user_pts(
-        Hw->UserPts, (u32)sizeof(GCL_DMA_BUF), (u32)FIELD_OFFSET(GCL_DMA_BUF, Cpu),
-        GCL_MAX_USER_PTS, startPage, PageCount, NULL, 0ULL, GCL_RS_MMU_MODE_CLEAR);
-    if (Hw->TotalMappedPages >= PageCount) Hw->TotalMappedPages -= PageCount;
-    Hw->DataDirty = TRUE;
-    KeMemoryBarrier();
-    GclTlbInvalidate(Hw);
-    Hw->TlbDirty = FALSE;
-    GclPublishUmState(Hw);
-    gcl_rs_va_span_return_coalesced(Hw->FreeSpans, GCL_MAX_VA_SPANS, startPage, PageCount);
-    ExReleaseFastMutex(&Hw->SubmitLock);
-    return STATUS_SUCCESS;
+    GCL_RS_VMM_STATE vs;
+    GclVmmStateInit(Hw, &vs);
+    return GclVmmNtStatusFromRs(gcl_rs_vmm_unmap_pages(&g_GclVmmOps, Hw, &vs, GpuVa, PageCount));
 }
 
 ULONGLONG GclHwQueryFreeVram(_Inout_ GCL_HW_CTX *Hw)
 {
-    ULONGLONG pages;
-    if (!Hw->VramReady) return 0ULL;
-    ExAcquireFastMutex(&Hw->SubmitLock);
-    pages = gcl_rs_span_total_free_pages(Hw->VramSpans, GCL_MAX_VRAM_SPANS);
-    ExReleaseFastMutex(&Hw->SubmitLock);
-    return pages * GCL_PG;
+    GCL_RS_VMM_STATE vs;
+    GclVmmStateInit(Hw, &vs);
+    return gcl_rs_vmm_query_free_bytes(&g_GclVmmOps, Hw, &vs);
 }
 
 NTSTATUS GclHwEnsureCopyCode(_Inout_ GCL_HW_CTX *Hw)
@@ -3109,7 +2222,7 @@ static NTSTATUS GclLaunchSmCopyU4(
         }
     }
     copyEx->param_bytes = gcl_rs_pkt_sm_copy_u4_params(
-        SrcVa, DstVa, CopyBytes, MaxBlocks, &blocks, copyEx->params, sizeof(copyEx->params));
+        SrcVa, DstVa, CopyBytes, MaxBlocks, (uint32_t *)&blocks, copyEx->params, sizeof(copyEx->params));
     copyEx->magic = GCL6_MAGIC;
     copyEx->grid[0] = blocks; copyEx->grid[1] = 1U; copyEx->grid[2] = 1U;
     copyEx->block[0] = 256U; copyEx->block[1] = 1U; copyEx->block[2] = 1U;
@@ -4020,36 +3133,10 @@ NTSTATUS GclHwResetChannel(_Inout_ GCL_HW_CTX *Hw)
 
 VOID GclHwReleaseAllBigPts(_Inout_ GCL_HW_CTX *Hw)
 {
-    ULONG p1, p0;
-    BOOLEAN anyFreed = FALSE;
-    if (!Hw || !Hw->HwReady) return;
-    if (!NT_SUCCESS(GclHwWaitPending(Hw))) return;
-    for (p1 = 0U; p1 < GCL_BIG_PDE1_COUNT; p1++) {
-        if (!Hw->BigPts[p1] || !Hw->BigPde0[p1].Cpu) continue;
-        for (p0 = 0U; p0 < 256U; p0++) {
-            GCL_DMA_BUF oldPt;
-            RtlZeroMemory(&oldPt, sizeof(oldPt));
-            ExAcquireFastMutex(&Hw->SubmitLock);
-            if (Hw->BigPts[p1] && Hw->BigPts[p1][p0].Cpu) {
-                ((u64 *)Hw->BigPde0[p1].Cpu)[p0 * 2U + 0U] = 0ULL;
-                ((u64 *)Hw->BigPde0[p1].Cpu)[p0 * 2U + 1U] = 0ULL;
-                oldPt = Hw->BigPts[p1][p0];
-                RtlZeroMemory(&Hw->BigPts[p1][p0], sizeof(GCL_DMA_BUF));
-                Hw->TlbDirty = TRUE;
-                anyFreed = TRUE;
-            }
-            ExReleaseFastMutex(&Hw->SubmitLock);
-            if (oldPt.Handle) GclFreeDma(&oldPt);
-        }
-    }
-    if (anyFreed) {
-        ExAcquireFastMutex(&Hw->SubmitLock);
-        KeMemoryBarrier();
-        GclTlbInvalidate(Hw);
-        Hw->TlbDirty = FALSE;
-        GclPublishUmState(Hw);
-        ExReleaseFastMutex(&Hw->SubmitLock);
-    }
+    GCL_RS_VMM_STATE vs;
+    if (!Hw) return;
+    GclVmmStateInit(Hw, &vs);
+    gcl_rs_vmm_release_all_big_pts(&g_GclVmmOps, Hw, &vs);
 }
 
 VOID GclHwStop(_Inout_ GCL_HW_CTX *Hw)

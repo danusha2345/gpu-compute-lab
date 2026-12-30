@@ -215,6 +215,68 @@ static int run_direct_icd_validation(void) {
         return 1;
     }
 
+    /* Verify DrvSwapBuffers performs a real HDC DIB blit on a live memory DC */
+    {
+        typedef void (APIENTRY *PFN_glViewport)(GLint, GLint, GLsizei, GLsizei);
+        typedef void (APIENTRY *PFN_glClearColor)(float, float, float, float);
+        typedef void (APIENTRY *PFN_glClear)(GLbitfield);
+        PFN_glViewport   pglViewport   = (PFN_glViewport)g_captured_table->glDispatchTable[305];
+        PFN_glClearColor pglClearColor = (PFN_glClearColor)g_captured_table->glDispatchTable[206];
+        PFN_glClear      pglClear      = (PFN_glClear)g_captured_table->glDispatchTable[203];
+
+        BITMAPINFO bmi;
+        memset(&bmi, 0, sizeof(bmi));
+        bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth       = 64;
+        bmi.bmiHeader.biHeight      = 64;
+        bmi.bmiHeader.biPlanes      = 1;
+        bmi.bmiHeader.biBitCount    = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        void *dib_bits = NULL;
+        HDC mem_dc = CreateCompatibleDC(NULL);
+        HBITMAP dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &dib_bits, NULL, 0);
+        if (!mem_dc || !dib || !dib_bits) {
+            fprintf(stderr, "FAIL: CreateDIBSection for DrvSwapBuffers blit test failed\n");
+            if (dib) DeleteObject(dib);
+            if (mem_dc) DeleteDC(mem_dc);
+            pDrvReleaseContext(ctx);
+            pDrvDeleteContext(ctx);
+            FreeLibrary(dll);
+            return 1;
+        }
+        HGDIOBJ old_bmp = SelectObject(mem_dc, dib);
+        memset(dib_bits, 0, 64u * 64u * 4u);
+
+        pglViewport(0, 0, 64, 64);
+        pglClearColor(0.2f, 0.6f, 0.9f, 1.0f);
+        pglClear(GL_COLOR_BUFFER_BIT);
+        if (!pDrvSwapBuffers(mem_dc)) {
+            fprintf(stderr, "FAIL: DrvSwapBuffers(mem_dc) returned FALSE\n");
+            SelectObject(mem_dc, old_bmp);
+            DeleteObject(dib);
+            DeleteDC(mem_dc);
+            pDrvReleaseContext(ctx);
+            pDrvDeleteContext(ctx);
+            FreeLibrary(dll);
+            return 1;
+        }
+        const uint8_t *px = (const uint8_t *)dib_bits + ((32u * 64u + 32u) * 4u);
+        int b = (int)px[0], g = (int)px[1], r = (int)px[2];
+        printf("WGL_SWAP_BLIT_PIXEL: R=%d G=%d B=%d\n", r, g, b);
+        SelectObject(mem_dc, old_bmp);
+        DeleteObject(dib);
+        DeleteDC(mem_dc);
+        if (abs(r - 51) > 4 || abs(g - 153) > 4 || abs(b - 230) > 4) {
+            fprintf(stderr, "FAIL: DrvSwapBuffers did not blit expected clear color (got R=%d G=%d B=%d)\n", r, g, b);
+            pDrvReleaseContext(ctx);
+            pDrvDeleteContext(ctx);
+            FreeLibrary(dll);
+            return 1;
+        }
+        printf("WGL_SWAP_BLIT_PASS\n");
+    }
+
     pDrvReleaseContext(ctx);
     pDrvDeleteContext(ctx);
     FreeLibrary(dll);

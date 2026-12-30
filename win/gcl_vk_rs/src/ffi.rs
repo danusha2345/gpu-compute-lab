@@ -22,7 +22,8 @@ use crate::types::{
     VkQueueFamilyProperties, VkQueueFamilyProperties2, VkResult,
 };
 use crate::wsi::{
-    VkMemoryWin32HandlePropertiesKHR, VkSurfaceCapabilitiesKHR, VkSurfaceFormatKHR,
+    PresentTargetInfo, VkMemoryWin32HandlePropertiesKHR, VkSurfaceCapabilitiesKHR,
+    VkSurfaceFormatKHR,
 };
 
 unsafe fn cstr_bytes<'a>(ptr: *const u8) -> Option<&'a [u8]> {
@@ -688,17 +689,35 @@ pub unsafe extern "C" fn gcl_vk_queue_submit_batch(
     signal_sems: *const u64,
     fence: u64,
 ) -> VkResult {
+    let mut drawn_dev: *const c_void = core::ptr::null();
+    let mut drawn_mems = [0u64; 16];
+    let mut drawn_cnt = 0usize;
     let rc = GLOBAL_VK.with_lock(|st| {
-        st.queue_submit_batch(
+        let rc = st.queue_submit_batch(
             queue,
             cmd_count,
             cmd_buffers,
             signal_sem_count,
             signal_sems,
             fence,
-        )
+        );
+        if rc == VK_SUCCESS {
+            drawn_cnt = st.collect_cmd_render_pass_memories(
+                queue,
+                cmd_count,
+                cmd_buffers,
+                &mut drawn_dev,
+                &mut drawn_mems,
+            );
+        }
+        rc
     });
     if rc == VK_SUCCESS {
+        if !drawn_dev.is_null() {
+            for &m in &drawn_mems[..drawn_cnt] {
+                GLOBAL_CUDA.mark_memory_host_newer(drawn_dev, m);
+            }
+        }
         GLOBAL_CUDA.execute_cmd_buffers(cmd_count, cmd_buffers);
     }
     rc
@@ -864,6 +883,14 @@ pub unsafe extern "C" fn gcl_vk_queue_present(
             results,
         )
     })
+}
+
+pub unsafe fn gcl_vk_get_present_target(
+    queue: *const c_void,
+    swapchain: u64,
+    image_index: u32,
+) -> Option<PresentTargetInfo> {
+    GLOBAL_VK.with_lock(|st| st.get_present_target(queue, swapchain, image_index))
 }
 
 #[unsafe(no_mangle)]

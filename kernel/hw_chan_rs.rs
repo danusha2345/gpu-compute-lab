@@ -1057,14 +1057,26 @@ pub unsafe extern "C" fn gcl_rs_chan_reset(
     if st.bar0_len >= 0x41_0000 {
         let gr_st = unsafe { ops_r32(ops_ref, ctx, 0x400700) };
         let gr_exc = unsafe { ops_r32(ops_ref, ctx, 0x400100) };
-        if gr_exc != 0 {
+        if gr_exc != 0 && gr_exc != 0xffff_ffff {
             unsafe { ops_w32(ops_ref, ctx, 0x400100, gr_exc) };
         }
         if gr_st != 0 || st.pending_rc == GCL_RS_RC_TIMEDOUT {
             need_full_restart = true;
+            // Drain unread non-replayable MMU fault ring entries (nr_get = nr_put)
+            // using only verified registers (never touch 0x400138 or 0x400500).
+            let nr_put = unsafe { ops_r32(ops_ref, ctx, 0x10_0e30) };
+            let nr_get = unsafe { ops_r32(ops_ref, ctx, 0x10_0e2c) };
+            if nr_put != 0xffff_ffff
+                && nr_get != 0xffff_ffff
+                && (nr_put & 0x000f_ffff) != (nr_get & 0x000f_ffff)
+            {
+                unsafe { ops_w32(ops_ref, ctx, 0x10_0e2c, nr_put & 0x000f_ffff) };
+            }
         }
     }
-    if !need_full_restart && !st.sem_cpu.is_null() {
+    // Always advance GR/CE2 semaphores and sync tag to current next_tag so a
+    // subsequent process never inherits a permanently wedged gpGet/sem mismatch.
+    if !st.sem_cpu.is_null() {
         unsafe {
             core::ptr::write_volatile(sem_gr_ptr(st), st.next_tag);
             core::ptr::write_volatile(sem_ce2_ptr(st), st.ce2_next_tag);
@@ -1075,9 +1087,7 @@ pub unsafe extern "C" fn gcl_rs_chan_reset(
     st.bank_tag[0] = 0;
     st.bank_tag[1] = 0;
     st.ce2_pending_tag = 0;
-    if !need_full_restart {
-        st.ce2_synced_on_gr_tag = st.ce2_next_tag;
-    }
+    st.ce2_synced_on_gr_tag = st.ce2_next_tag;
     st.pending_rc = 0;
     st.qmd0_init = 0;
     st.push_init = 0;
@@ -1097,6 +1107,7 @@ pub unsafe extern "C" fn gcl_rs_chan_reset(
     st.reset_graphs_flag = 1;
 
     if need_full_restart {
+        st.last_window = 0xffff_ffff;
         unsafe {
             gcl_rs_hw_tlb_invalidate(
                 ops,
@@ -2946,19 +2957,51 @@ mod tests {
             assert_eq!(cs.ce_disabled, 1); // unchanged on non-fault reset
         }
 
-        // Faulty PGRAPH -> clears 0x400100, invalidates TLB, re-enables CE/CE2
+        // Faulty PGRAPH / timeout -> clears 0x400100, drains nr_get = nr_put,
+        // advances semaphores & ce2_synced_on_gr_tag, resets last_window,
+        // invalidates TLB, re-enables CE/CE2, never writes 0x400138/0x400500.
+        hw.writes.clear();
         hw.regs.insert(0x400700, 1);
         hw.regs.insert(0x400100, 0x10);
+        hw.regs.insert(0x10_0e30, 0x8000_0003); // PUT=3 with overflow bit set
+        hw.regs.insert(0x10_0e2c, 0x0000_0001); // GET=1
+        cs.next_tag = 21;
+        cs.ce2_next_tag = 9;
+        cs.ce2_synced_on_gr_tag = 4;
+        cs.pending_rc = GCL_RS_RC_TIMEDOUT;
+        cs.last_window = 0x55;
         cs.tlb_dirty = 1;
+        cs.ce_disabled = 1;
+        cs.ce2_disabled = 1;
         unsafe {
             assert_eq!(
                 gcl_rs_chan_reset(&ops, &mut hw as *mut MockHw as *mut c_void, &mut cs),
                 0
             );
+            assert_eq!(*(cs.sem_cpu as *const u32), 21);
+            assert_eq!(*(cs.sem_cpu.add(0x380) as *const u32), 9);
+            assert_eq!(cs.ce2_synced_on_gr_tag, 9);
+            assert_eq!(cs.last_window, 0xffff_ffff);
             assert_eq!(cs.tlb_dirty, 0);
             assert_eq!(cs.ce_disabled, 0);
             assert_eq!(cs.ce2_disabled, 0);
             assert!(hw.writes.iter().any(|&(o, v)| o == 0x400100 && v == 0x10));
+            assert!(hw.writes.iter().any(|&(o, v)| o == 0x10_0e2c && v == 3));
+            assert!(!hw.writes.iter().any(|&(o, _)| o == 0x400138 || o == 0x400500));
+        }
+
+        // Bus-lost sentinel (0xffffffff) must NOT trigger writes to 0x400100 or 0x10_0e2c.
+        hw.writes.clear();
+        hw.regs.insert(0x400100, 0xffff_ffff);
+        hw.regs.insert(0x10_0e30, 0xffff_ffff);
+        hw.regs.insert(0x10_0e2c, 0);
+        cs.pending_rc = GCL_RS_RC_TIMEDOUT;
+        unsafe {
+            assert_eq!(
+                gcl_rs_chan_reset(&ops, &mut hw as *mut MockHw as *mut c_void, &mut cs),
+                0
+            );
+            assert!(!hw.writes.iter().any(|&(o, _)| o == 0x400100 || o == 0x10_0e2c));
         }
     }
 

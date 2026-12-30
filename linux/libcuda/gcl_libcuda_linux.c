@@ -138,7 +138,7 @@ static BOOL DeviceIoControl(HANDLE hDevice, DWORD dwIoControlCode,
 /* ---- ELF constructor / destructor (replaces Win32 DllMain) ---- */
 __attribute__((constructor))
 static void gcl_linux_libcuda_init(void) {
-    DllMain((HINSTANCE)&gcl_linux_libcuda_init, DLL_PROCESS_ATTACH, NULL);
+    DllMain(NULL, DLL_PROCESS_ATTACH, NULL);
 }
 
 __attribute__((destructor))

@@ -58,6 +58,7 @@ extern int32_t  gcl_gl_set_context(uint64_t hdc, uint64_t dhglrc);
 extern int32_t  gcl_gl_release_context(uint64_t dhglrc);
 extern uint64_t gcl_gl_get_tls_dhglrc(void);
 extern void     gcl_gl_set_tls_dhglrc(uint64_t dhglrc);
+extern void     gcl_gl_set_swap_blit_hook(void (*hook)(HDC hdc));
 extern void     gcl_gl_ctx_bindings_ensure(uint64_t dhglrc);
 extern void     gcl_gl_ctx_bindings_delete(uint64_t dhglrc);
 extern void    *gcl_gl_lookup_any_proc_rs(const char *name_cstr, int32_t *out_c_id);
@@ -1429,11 +1430,159 @@ PROC WINAPI DrvGetProcAddress(LPCSTR lpszProc) {
     return NULL;
 }
 
+typedef HWND  (WINAPI *pfn_WindowFromDC)(HDC);
+typedef BOOL  (WINAPI *pfn_GlIsWindow)(HWND);
+typedef BOOL  (WINAPI *pfn_GlGetClientRect)(HWND, LPRECT);
+typedef DWORD (WINAPI *pfn_GetObjectType)(HGDIOBJ);
+typedef int   (WINAPI *pfn_GlStretchDIBits)(HDC, int, int, int, int, int, int, int, int,
+                                            const void*, const BITMAPINFO*, UINT, DWORD);
+typedef int   (WINAPI *pfn_GlSetDIBitsToDevice)(HDC, int, int, DWORD, DWORD, int, int,
+                                                UINT, UINT, const void*, const BITMAPINFO*, UINT);
+
+typedef struct GclGlGdiProcs {
+    pfn_WindowFromDC        f_window_from_dc;
+    pfn_GlIsWindow          f_is_window;
+    pfn_GlGetClientRect     f_get_client_rect;
+    pfn_GetObjectType       f_get_object_type;
+    pfn_GlStretchDIBits     f_stretch_dibits;
+    pfn_GlSetDIBitsToDevice f_set_dibits_to_device;
+} GclGlGdiProcs;
+
+static GclGlGdiProcs g_gl_gdi;
+static INIT_ONCE     g_gl_gdi_once = INIT_ONCE_STATIC_INIT;
+static SRWLOCK       g_gl_swap_lock = SRWLOCK_INIT;
+static uint8_t      *g_gl_swap_bgra = NULL;
+static size_t        g_gl_swap_bgra_cap = 0;
+
+static BOOL CALLBACK init_gl_gdi_once(PINIT_ONCE init_once, PVOID param, PVOID *ctx) {
+    (void)init_once;
+    (void)param;
+    (void)ctx;
+    HMODULE huser32 = LoadLibraryA("user32.dll");
+    HMODULE hgdi32  = LoadLibraryA("gdi32.dll");
+    if (huser32) {
+        g_gl_gdi.f_window_from_dc  = (pfn_WindowFromDC)GetProcAddress(huser32, "WindowFromDC");
+        g_gl_gdi.f_is_window       = (pfn_GlIsWindow)GetProcAddress(huser32, "IsWindow");
+        g_gl_gdi.f_get_client_rect = (pfn_GlGetClientRect)GetProcAddress(huser32, "GetClientRect");
+    }
+    if (hgdi32) {
+        g_gl_gdi.f_get_object_type      = (pfn_GetObjectType)GetProcAddress(hgdi32, "GetObjectType");
+        g_gl_gdi.f_stretch_dibits       = (pfn_GlStretchDIBits)GetProcAddress(hgdi32, "StretchDIBits");
+        g_gl_gdi.f_set_dibits_to_device = (pfn_GlSetDIBitsToDevice)GetProcAddress(hgdi32, "SetDIBitsToDevice");
+    }
+    return TRUE;
+}
+
+static void gl_swap_blit_to_hdc(HDC hdc) {
+    if (hdc == NULL) {
+        return;
+    }
+    InitOnceExecuteOnce(&g_gl_gdi_once, init_gl_gdi_once, NULL, NULL);
+    if (!g_gl_gdi.f_get_object_type || (!g_gl_gdi.f_set_dibits_to_device && !g_gl_gdi.f_stretch_dibits)) {
+        return;
+    }
+    DWORD obj_type = g_gl_gdi.f_get_object_type((HGDIOBJ)hdc);
+    if (obj_type != OBJ_DC && obj_type != OBJ_MEMDC) {
+        return;
+    }
+
+    AcquireSRWLockExclusive(&g_gl_swap_lock);
+    AcquireSRWLockExclusive(&g_gl_buf_lock);
+
+    uint8_t *fb_ptr = NULL;
+    size_t fb_len = 0;
+    uint32_t fb_w = 0, fb_h = 0;
+    GclGlTexBacking *tex = NULL;
+
+    if (g_gl_default_fb.pixels != NULL && g_gl_default_fb.width > 0 && g_gl_default_fb.height > 0) {
+        fb_ptr = g_gl_default_fb.pixels;
+        fb_w = g_gl_default_fb.width;
+        fb_h = g_gl_default_fb.height;
+        fb_len = (size_t)fb_w * (size_t)fb_h * 4u;
+    } else {
+        GLuint draw_fbo = gcl_gl_get_draw_fbo();
+        if (draw_fbo != 0) {
+            gl_acquire_fb_locked(draw_fbo, 1, &fb_ptr, &fb_len, &fb_w, &fb_h, &tex);
+        }
+    }
+
+    size_t req_bytes = (size_t)fb_w * (size_t)fb_h * 4u;
+    int have_bgra = 0;
+    if (fb_ptr != NULL && fb_w > 0 && fb_h > 0 && fb_len >= req_bytes && req_bytes > 0) {
+        if (g_gl_swap_bgra == NULL || g_gl_swap_bgra_cap < req_bytes) {
+            uint8_t *next = (uint8_t *)HeapAlloc(GetProcessHeap(), 0, req_bytes);
+            if (next != NULL) {
+                if (g_gl_swap_bgra != NULL) {
+                    HeapFree(GetProcessHeap(), 0, g_gl_swap_bgra);
+                }
+                g_gl_swap_bgra = next;
+                g_gl_swap_bgra_cap = req_bytes;
+            }
+        }
+        if (g_gl_swap_bgra != NULL && g_gl_swap_bgra_cap >= req_bytes) {
+            size_t npx = (size_t)fb_w * (size_t)fb_h;
+            for (size_t i = 0; i < npx; ++i) {
+                size_t b = i * 4u;
+                g_gl_swap_bgra[b + 0] = fb_ptr[b + 2]; /* B */
+                g_gl_swap_bgra[b + 1] = fb_ptr[b + 1]; /* G */
+                g_gl_swap_bgra[b + 2] = fb_ptr[b + 0]; /* R */
+                g_gl_swap_bgra[b + 3] = fb_ptr[b + 3]; /* A */
+            }
+            have_bgra = 1;
+        }
+    }
+
+    ReleaseSRWLockExclusive(&g_gl_buf_lock);
+
+    if (have_bgra) {
+        int dst_w = (int)fb_w;
+        int dst_h = (int)fb_h;
+        if (g_gl_gdi.f_window_from_dc && g_gl_gdi.f_get_client_rect) {
+            HWND hwnd = g_gl_gdi.f_window_from_dc(hdc);
+            if (hwnd != NULL && (!g_gl_gdi.f_is_window || g_gl_gdi.f_is_window(hwnd))) {
+                RECT rc;
+                if (g_gl_gdi.f_get_client_rect(hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+                    dst_w = (int)(rc.right - rc.left);
+                    dst_h = (int)(rc.bottom - rc.top);
+                }
+            }
+        }
+
+        BITMAPINFO bmi;
+        memset(&bmi, 0, sizeof(bmi));
+        bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth       = (LONG)fb_w;
+        bmi.bmiHeader.biHeight      = (LONG)fb_h; /* positive = bottom-up DIB matching GL origin */
+        bmi.bmiHeader.biPlanes      = 1;
+        bmi.bmiHeader.biBitCount    = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        bmi.bmiHeader.biSizeImage   = (DWORD)req_bytes;
+
+        if (dst_w == (int)fb_w && dst_h == (int)fb_h && g_gl_gdi.f_set_dibits_to_device) {
+            g_gl_gdi.f_set_dibits_to_device(
+                hdc, 0, 0, fb_w, fb_h, 0, 0, 0, fb_h, g_gl_swap_bgra, &bmi, DIB_RGB_COLORS
+            );
+        } else if (g_gl_gdi.f_stretch_dibits) {
+            g_gl_gdi.f_stretch_dibits(
+                hdc, 0, 0, dst_w, dst_h, 0, 0, (int)fb_w, (int)fb_h,
+                g_gl_swap_bgra, &bmi, DIB_RGB_COLORS, SRCCOPY
+            );
+        } else if (g_gl_gdi.f_set_dibits_to_device) {
+            g_gl_gdi.f_set_dibits_to_device(
+                hdc, 0, 0, fb_w, fb_h, 0, 0, 0, fb_h, g_gl_swap_bgra, &bmi, DIB_RGB_COLORS
+            );
+        }
+    }
+
+    ReleaseSRWLockExclusive(&g_gl_swap_lock);
+}
+
 BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved) {
     (void)lpReserved;
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinstDLL);
         init_gl_proc_table();
+        gcl_gl_set_swap_blit_hook(gl_swap_blit_to_hdc);
     }
     return TRUE;
 }

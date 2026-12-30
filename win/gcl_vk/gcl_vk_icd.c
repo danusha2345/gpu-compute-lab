@@ -65,6 +65,24 @@ typedef struct GclCudaVtable {
     pfn_cuLaunchKernel      f_launch_kernel;
 } GclCudaVtable;
 
+typedef BOOL (WINAPI *pfn_IsWindow)(HWND);
+typedef BOOL (WINAPI *pfn_GetClientRect)(HWND, LPRECT);
+typedef HDC  (WINAPI *pfn_GetDC)(HWND);
+typedef int  (WINAPI *pfn_ReleaseDC)(HWND, HDC);
+typedef int  (WINAPI *pfn_StretchDIBits)(HDC, int, int, int, int, int, int, int, int,
+                                         const void*, const BITMAPINFO*, UINT, DWORD);
+typedef int  (WINAPI *pfn_SetDIBitsToDevice)(HDC, int, int, DWORD, DWORD, int, int,
+                                             UINT, UINT, const void*, const BITMAPINFO*, UINT);
+
+typedef struct GclWsiVtable {
+    pfn_IsWindow          f_is_window;
+    pfn_GetClientRect     f_get_client_rect;
+    pfn_GetDC             f_get_dc;
+    pfn_ReleaseDC         f_release_dc;
+    pfn_StretchDIBits     f_stretch_dibits;
+    pfn_SetDIBitsToDevice f_set_dibits_to_device;
+} GclWsiVtable;
+
 /* Rust FFI imports from gcl_vk_rs.lib */
 extern void     gcl_vk_clear_adapters(void);
 extern void     gcl_vk_init_virtual_adapters(void);
@@ -75,9 +93,28 @@ extern VkResult gcl_vk_register_adapter(uint32_t vendor_id, uint32_t device_id, 
 extern VkResult gcl_vk_parse_pci_bdf(const char* bdf_cstr, uint32_t* out_domain, uint32_t* out_bus,
                                      uint32_t* out_device, uint32_t* out_function);
 extern uint32_t gcl_vk_cuda_init(const GclCudaVtable* vtable);
+extern uint32_t gcl_vk_set_wsi_vtable(const GclWsiVtable* vtable);
 extern void     gcl_vk_set_probe_hook(void (*hook)(void));
 
 static INIT_ONCE g_probe_once = INIT_ONCE_STATIC_INIT;
+
+static void init_wsi_vtable(void) {
+    HMODULE huser32 = LoadLibraryA("user32.dll");
+    HMODULE hgdi32  = LoadLibraryA("gdi32.dll");
+    if (!huser32 || !hgdi32) {
+        return;
+    }
+    GclWsiVtable wsi;
+    wsi.f_is_window            = (pfn_IsWindow)GetProcAddress(huser32, "IsWindow");
+    wsi.f_get_client_rect      = (pfn_GetClientRect)GetProcAddress(huser32, "GetClientRect");
+    wsi.f_get_dc               = (pfn_GetDC)GetProcAddress(huser32, "GetDC");
+    wsi.f_release_dc           = (pfn_ReleaseDC)GetProcAddress(huser32, "ReleaseDC");
+    wsi.f_stretch_dibits       = (pfn_StretchDIBits)GetProcAddress(hgdi32, "StretchDIBits");
+    wsi.f_set_dibits_to_device = (pfn_SetDIBitsToDevice)GetProcAddress(hgdi32, "SetDIBitsToDevice");
+    if (wsi.f_get_dc && wsi.f_release_dc && (wsi.f_stretch_dibits || wsi.f_set_dibits_to_device)) {
+        gcl_vk_set_wsi_vtable(&wsi);
+    }
+}
 
 static BOOL CALLBACK probe_adapters_once(PINIT_ONCE init_once, PVOID param, PVOID* ctx) {
     (void)init_once;
@@ -174,6 +211,7 @@ static BOOL CALLBACK probe_adapters_once(PINIT_ONCE init_once, PVOID param, PVOI
     if (registered == 0) {
         gcl_vk_init_virtual_adapters();
     }
+    init_wsi_vtable();
     return TRUE;
 }
 

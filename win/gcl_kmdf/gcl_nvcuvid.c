@@ -6,6 +6,159 @@
 #include "gcl_h264_cavlc.h"
 #include "gcl_video_cubin.h"
 
+/* ===== Optional Falcon ASIC Offload Plumbing (zero proprietary blobs) ===== */
+#include "gcl6_uapi.h"
+
+typedef struct {
+    uint32_t bin_magic, bin_ver, bin_size, header_offset, data_offset, data_size;
+} gcl_nvfw_bin_hdr_t;
+
+typedef struct {
+    uint32_t class_id, is_encode, codec, subch, picture_index, bitstream_bytes;
+    uint64_t bitstream_va, surface_va, sem_va;
+    uint32_t sem_tag, control_flags;
+} gcl_falcon_req_t;
+
+extern int32_t gcl_falcon_parse_bin_hdr_rs(const uint8_t *data, size_t len, gcl_nvfw_bin_hdr_t *out_hdr);
+extern uint32_t gcl_falcon_class_for_sm_rs(uint32_t sm_major, uint32_t sm_minor, int32_t is_encode);
+extern int32_t gcl_falcon_build_media_submit_rs(const gcl_falcon_req_t *req, uint32_t *out_words, size_t out_cap, size_t *out_word_count);
+extern int32_t gcl_falcon_validate_media_submit_rs(const uint32_t *words, size_t word_count);
+
+static LONG g_falcon_dec_init = 0;
+static volatile int g_falcon_dec_ready = 0;
+static HANDLE g_falcon_dec_handle = INVALID_HANDLE_VALUE;
+static uint32_t g_falcon_dec_class = 0xC7B0U;
+static int g_falcon_dec_fw_found = 0;
+
+static int gcl_falcon_dec_validate_fw_file(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    uint8_t hdr[256];
+    size_t n = fread(hdr, 1, sizeof(hdr), f);
+    fseek(f, 0, SEEK_END);
+    long total = ftell(f);
+    fclose(f);
+    if (n < 24 || total < 24) return 0;
+    /* Probe header only via temporary buffer sized to min(total, 1024) */
+    gcl_nvfw_bin_hdr_t bh = {0};
+    FILE *f2 = fopen(path, "rb");
+    if (!f2) return 0;
+    uint8_t *full = (uint8_t *)malloc((size_t)total);
+    if (!full) { fclose(f2); return 0; }
+    size_t rn = fread(full, 1, (size_t)total, f2);
+    fclose(f2);
+    int ok = (rn == (size_t)total && gcl_falcon_parse_bin_hdr_rs(full, rn, &bh) == 0 && bh.bin_magic == 0x10DEU);
+    free(full);
+    return ok;
+}
+
+static int gcl_falcon_dec_discover_fw(void) {
+    const char *env_dir = getenv("GCL6_FALCON_FW_DIR");
+    char cand[MAX_PATH];
+    if (env_dir && env_dir[0]) {
+        snprintf(cand, sizeof(cand), "%s\\booter_load-535.113.01.bin", env_dir);
+        if (gcl_falcon_dec_validate_fw_file(cand)) return 1;
+        snprintf(cand, sizeof(cand), "%s/booter_load-535.113.01.bin", env_dir);
+        if (gcl_falcon_dec_validate_fw_file(cand)) return 1;
+    }
+    const char *fixed[] = {
+        "win\\gcl_kmdf\\fw\\booter_load-535.113.01.bin",
+        "E:\\gpu-compute-lab\\win\\gcl_kmdf\\fw\\booter_load-535.113.01.bin",
+        "/lib/firmware/nvidia/ga102/gsp/booter_load-535.113.01.bin",
+        NULL
+    };
+    for (int i = 0; fixed[i]; ++i) {
+        if (gcl_falcon_dec_validate_fw_file(fixed[i])) return 1;
+    }
+    /* Probe Windows DriverStore\FileRepository\nv_dispi.inf_amd64_* */
+    char sysroot[MAX_PATH];
+    DWORD sr_len = GetEnvironmentVariableA("SystemRoot", sysroot, sizeof(sysroot));
+    if (sr_len > 0 && sr_len < sizeof(sysroot) - 64) {
+        char pattern[MAX_PATH];
+        WIN32_FIND_DATAA fd;
+        snprintf(pattern, sizeof(pattern), "%s\\System32\\DriverStore\\FileRepository\\nv_dispi.inf_amd64_*", sysroot);
+        HANDLE hf = FindFirstFileA(pattern, &fd);
+        if (hf != INVALID_HANDLE_VALUE) {
+            do {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                    snprintf(cand, sizeof(cand), "%s\\System32\\DriverStore\\FileRepository\\%s\\booter_load-535.113.01.bin",
+                             sysroot, fd.cFileName);
+                    if (gcl_falcon_dec_validate_fw_file(cand)) { FindClose(hf); return 1; }
+                }
+            } while (FindNextFileA(hf, &fd));
+            FindClose(hf);
+        }
+    }
+    return 0;
+}
+
+static int gcl_falcon_dec_probe_once(void) {
+    if (InterlockedCompareExchange(&g_falcon_dec_init, 1, 0) == 0) {
+        const char *env = getenv("GCL6_MEDIA_ASIC");
+        if (!(env && env[0] == '0' && env[1] == '\0')) {
+            g_falcon_dec_fw_found = gcl_falcon_dec_discover_fw();
+            HANDLE h = CreateFileA("\\\\.\\GclKmdf0", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+            if (h == INVALID_HANDLE_VALUE) {
+                h = CreateFileA("\\\\.\\GclKmdf", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+            }
+            if (h != INVALID_HANDLE_VALUE) {
+                uint64_t hdr[4] = { GCL6_MAGIC, GCL6_OP_MEDIA_PING, 0ULL, 0ULL };
+                uint64_t rep[8] = {0};
+                GCL6_REQ_PKT pkt = {0};
+                pkt.hdr_ptr = (uint64_t)(uintptr_t)hdr;
+                pkt.hdr_bytes = sizeof(hdr);
+                pkt.rep_ptr = (uint64_t)(uintptr_t)rep;
+                pkt.rep_bytes = sizeof(rep);
+                DWORD ret = 0;
+                if (DeviceIoControl(h, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &ret, NULL) &&
+                    rep[2] != 0ULL) {
+                    g_falcon_dec_handle = h;
+                    g_falcon_dec_class = gcl_falcon_class_for_sm_rs(8, 6, 0);
+                    g_falcon_dec_ready = 1;
+                } else {
+                    CloseHandle(h);
+                    g_falcon_dec_ready = 0;
+                }
+            }
+            if (getenv("GCL6_VIDEO_TRACE")) {
+                fprintf(stderr, "[GCL6 FALCON] NVDEC probe: ready=%d fw_found=%d class=0x%x\n",
+                        g_falcon_dec_ready, g_falcon_dec_fw_found, g_falcon_dec_class);
+            }
+        }
+        InterlockedExchange(&g_falcon_dec_init, 2);
+    } else {
+        while (InterlockedCompareExchange(&g_falcon_dec_init, 2, 2) != 2) {
+            YieldProcessor();
+        }
+    }
+    return g_falcon_dec_ready;
+}
+
+static int gcl_falcon_dec_submit(uint32_t codec, uint32_t pic_idx, uint64_t bs_va, uint32_t bs_bytes, uint64_t surf_va) {
+    if (!g_falcon_dec_ready || g_falcon_dec_handle == INVALID_HANDLE_VALUE) return 0;
+    uint32_t words[32] = {0};
+    size_t wc = 0;
+    gcl_falcon_req_t req = {
+        g_falcon_dec_class, 0U, codec, 0U, pic_idx, bs_bytes, bs_va, surf_va, 0ULL, 0U, 0U
+    };
+    if (gcl_falcon_build_media_submit_rs(&req, words, 32, &wc) != 0) return 0;
+    if (gcl_falcon_validate_media_submit_rs(words, wc) != 0) return 0;
+    uint64_t hdr[4] = { GCL6_MAGIC, GCL6_OP_MEDIA_SUBMIT, 0ULL, (uint64_t)pic_idx };
+    uint64_t rep[8] = {0};
+    GCL6_REQ_PKT pkt = {0};
+    pkt.hdr_ptr = (uint64_t)(uintptr_t)hdr;
+    pkt.hdr_bytes = sizeof(hdr);
+    pkt.rep_ptr = (uint64_t)(uintptr_t)rep;
+    pkt.rep_bytes = sizeof(rep);
+    pkt.put_ptr = (uint64_t)(uintptr_t)words;
+    pkt.put_bytes = (uint32_t)(wc * sizeof(uint32_t));
+    DWORD ret = 0;
+    if (!DeviceIoControl(g_falcon_dec_handle, IOCTL_GCL6_REQ, &pkt, sizeof(pkt), &pkt, sizeof(pkt), &ret, NULL)) {
+        return 0;
+    }
+    return rep[2] != 0ULL;
+}
+
 typedef struct {
     uint8_t is_supported;
     uint8_t num_nvdecs;
@@ -404,6 +557,7 @@ typedef struct {
     gcl_hevc_dpb_t hevc_dpb;
     int hevc_poc_counter;
     int profile;
+    int falcon_ready;
     LONGLONG pack_ticks, upload_ticks, sync_ticks, create_ticks; unsigned profile_frames;
 } gcl_dec_t;
 
@@ -2074,6 +2228,7 @@ __declspec(dllexport) CUresult CUDAAPI cuvidCreateDecoder(void **phDecoder, void
     d->output_format = ci->OutputFormat;
     gcl_hevc10_dpb_init_rs(&d->hevc_dpb, 16U);
     d->profile = gcl_av_profile_enabled();
+    d->falcon_ready = gcl_falcon_dec_probe_once();
     LONGLONG t_create0 = d->profile ? av_ticks() : 0;
     if (!d->software_only) {
         d->pack_work = CreateThreadpoolWork(gcl_pack_pool_cb, &d->pack_ctx, NULL);
@@ -2282,6 +2437,7 @@ __declspec(dllexport) CUresult CUDAAPI cuvidDecodePicture(void *hDecoder, GCL_CU
     }
     d->qp = qp;
 
+    if (d->falcon_ready && gcl_falcon_dec_submit(0U, (uint32_t)pPic->curr_pic_idx, (uint64_t)d->d_y_q, pPic->nBitstreamDataLen, (uint64_t)d->d_surf[pPic->curr_pic_idx % d->num_surfaces])) { d->last_surf_idx = pPic->curr_pic_idx % d->num_surfaces; d->surf_status[d->last_surf_idx] = 2; return CUDA_SUCCESS; }
     if (d->h2d(d->d_y_q, d->h_y_q, d->y_q_sz) != CUDA_SUCCESS) return CUDA_ERROR_INVALID_VALUE;
     if (d->h2d(d->d_uv_q, d->h_uv_q, d->uv_q_sz) != CUDA_SUCCESS) return CUDA_ERROR_INVALID_VALUE;
     if (d->h2d(d->d_y_pred, d->h_y_pred, d->y_pred_sz) != CUDA_SUCCESS) return CUDA_ERROR_INVALID_VALUE;

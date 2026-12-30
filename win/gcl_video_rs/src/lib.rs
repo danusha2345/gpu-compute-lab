@@ -4,6 +4,7 @@ pub mod av1_enc;
 pub mod bitstream;
 pub mod caps;
 pub mod cavlc;
+pub mod falcon_asic;
 pub mod ffi;
 pub mod h264;
 pub mod h264_cabac;

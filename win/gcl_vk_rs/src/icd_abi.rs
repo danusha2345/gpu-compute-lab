@@ -9,7 +9,7 @@ use core::ffi::c_void;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
-use crate::cuda_backend::GclVkCudaStats;
+use crate::cuda_backend::{GLOBAL_CUDA, GclVkCudaStats};
 use crate::dispatch::{
     VK_PROC_COUNT, lookup_device_proc, lookup_instance_proc, lookup_physical_device_proc,
     resolve_from_table,
@@ -47,7 +47,8 @@ use crate::ffi::{
     gcl_vk_get_physical_device_queue_family_properties2,
     gcl_vk_get_physical_device_surface_capabilities, gcl_vk_get_physical_device_surface_formats,
     gcl_vk_get_physical_device_surface_present_modes, gcl_vk_get_physical_device_surface_support,
-    gcl_vk_get_rt_stats, gcl_vk_get_swapchain_images, gcl_vk_inspect_shader_module,
+    gcl_vk_get_present_target, gcl_vk_get_rt_stats, gcl_vk_get_swapchain_images,
+    gcl_vk_inspect_shader_module,
     gcl_vk_map_memory, gcl_vk_negotiate_icd_version, gcl_vk_queue_present,
     gcl_vk_queue_submit_batch, gcl_vk_queue_wait_idle, gcl_vk_ray_query_batch_khr,
     gcl_vk_reset_fences, gcl_vk_trace_ray_test_khr, gcl_vk_unmap_memory,
@@ -66,7 +67,8 @@ use crate::types::{
     VkQueueFamilyProperties, VkQueueFamilyProperties2, VkRect2D, VkResult,
 };
 use crate::wsi::{
-    VkMemoryWin32HandlePropertiesKHR, VkSurfaceCapabilitiesKHR, VkSurfaceFormatKHR,
+    GLOBAL_WSI, VK_FORMAT_B8G8R8A8_UNORM, VkMemoryWin32HandlePropertiesKHR,
+    VkSurfaceCapabilitiesKHR, VkSurfaceFormatKHR, convert_pixels_to_bgra8_topdown,
 };
 
 const VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR: u32 = 1_000_150_007;
@@ -1755,6 +1757,7 @@ pub unsafe extern "system" fn vkCreateWin32SurfaceKHR(
     if p_create_info.is_null() || p_surface.is_null() {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    run_probe_hook();
     let info = unsafe { &*p_create_info };
     let (w, h) = unsafe { win32::get_client_rect(info.hwnd) };
     unsafe {
@@ -1918,7 +1921,7 @@ pub unsafe extern "system" fn vkQueuePresentKHR(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     let info = unsafe { &*p_present_info };
-    unsafe {
+    let rc = unsafe {
         gcl_vk_queue_present(
             queue,
             info.wait_semaphore_count,
@@ -1928,7 +1931,87 @@ pub unsafe extern "system" fn vkQueuePresentKHR(
             info.p_image_indices,
             info.p_results,
         )
+    };
+    if info.swapchain_count > 0 && !info.p_swapchains.is_null() && !info.p_image_indices.is_null() {
+        for i in 0..(info.swapchain_count as usize) {
+            let sc_handle = unsafe { *info.p_swapchains.add(i) };
+            let img_idx = unsafe { *info.p_image_indices.add(i) };
+            let Some(target) = (unsafe { gcl_vk_get_present_target(queue, sc_handle, img_idx) })
+            else {
+                continue;
+            };
+            if target.hwnd == 0 || !GLOBAL_WSI.is_live_window(target.hwnd) {
+                continue;
+            }
+            if target.width == 0 || target.height == 0 {
+                continue;
+            }
+            let pixel_count = (target.width as usize).saturating_mul(target.height as usize);
+            let req_bytes = pixel_count.saturating_mul(4);
+            if req_bytes == 0 {
+                continue;
+            }
+            let bgra_ptr = unsafe { win32::heap_alloc_zero(req_bytes) };
+            if bgra_ptr.is_null() {
+                continue;
+            }
+            let from_vram = GLOBAL_CUDA.read_memory_if_vram_dirty(
+                target.device_ptr,
+                target.mem_handle,
+                target.mem_offset,
+                bgra_ptr,
+                req_bytes,
+            );
+            let have_pixels = if from_vram {
+                if target.format != VK_FORMAT_B8G8R8A8_UNORM {
+                    let buf = unsafe { core::slice::from_raw_parts_mut(bgra_ptr, req_bytes) };
+                    let mut p = 0usize;
+                    while p < pixel_count {
+                        let base = p * 4;
+                        let r = buf[base];
+                        let b = buf[base + 2];
+                        buf[base] = b;
+                        buf[base + 2] = r;
+                        p += 1;
+                    }
+                }
+                true
+            } else if !target.host_ptr.is_null() {
+                let off = target.mem_offset as usize;
+                if off < target.host_cap && (target.host_cap - off) >= req_bytes {
+                    let src = unsafe {
+                        core::slice::from_raw_parts(target.host_ptr.add(off), req_bytes)
+                    };
+                    let dst = unsafe { core::slice::from_raw_parts_mut(bgra_ptr, req_bytes) };
+                    let _ = convert_pixels_to_bgra8_topdown(
+                        src,
+                        dst,
+                        target.width,
+                        target.height,
+                        target.format,
+                    );
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if have_pixels {
+                let _ = GLOBAL_WSI.blit_bgra8_to_hwnd(
+                    target.hwnd,
+                    bgra_ptr,
+                    target.width,
+                    target.height,
+                    from_vram,
+                );
+            }
+            unsafe {
+                win32::heap_free(bgra_ptr);
+            }
+        }
     }
+    rc
 }
 
 // ============================================================================

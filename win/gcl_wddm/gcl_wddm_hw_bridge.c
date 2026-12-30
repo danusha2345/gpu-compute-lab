@@ -99,7 +99,8 @@ C_ASSERT(FIELD_OFFSET(GCL_WDDM_UVA_PIN, PageCount) == 24);
 C_ASSERT(FIELD_OFFSET(GCL_WDDM_UVA_PIN, MdlCount) == 32);
 C_ASSERT(FIELD_OFFSET(GCL_WDDM_UVA_PIN, Mdls) == 40);
 
-static volatile LONG g_GclWddmNextVaOrdinal = 0;
+static volatile LONG64 g_GclWddmOrdinalMask = 0LL;
+static volatile LONG   g_GclWddmActiveBridges = 0L;
 
 typedef struct _GCL_WDDM_HW_STATE {
     KMUTEX                     Lock;
@@ -125,6 +126,8 @@ typedef struct _GCL_WDDM_HW_STATE {
     PEPROCESS                  UmProcess;
     BOOLEAN                    UmMapped;
     volatile LONG              UmMappedFlag;
+    LONG64                     OrdinalBit;
+    BOOLEAN                    OrdinalOwned;
     GCL_HW_CTX                 Hw;
 } GCL_WDDM_HW_STATE, *PGCL_WDDM_HW_STATE;
 
@@ -497,6 +500,13 @@ GclWddmHwFreeState(
         State->Bar1MappedLen = 0u;
     }
 
+    if (State->OrdinalOwned) {
+        InterlockedAnd64(&g_GclWddmOrdinalMask, ~State->OrdinalBit);
+        InterlockedDecrement(&g_GclWddmActiveBridges);
+        State->OrdinalBit = 0LL;
+        State->OrdinalOwned = FALSE;
+    }
+
     ExFreePoolWithTag(State, GCL_WDDM_HW_TAG);
 }
 
@@ -578,7 +588,31 @@ GclWddmHwEnsureState(
     state->Hw.PciBdf  = ((InitInfo->PciBus & 0xFFu) << 8) |
                         ((InitInfo->PciDev & 0x1Fu) << 3) |
                         (InitInfo->PciFunc & 0x07u);
-    state->Hw.VaOrdinal = ((ULONG)InterlockedIncrement(&g_GclWddmNextVaOrdinal) - 1u) % GCL_VA_PARTITIONS;
+    {
+        ULONG bitIdx;
+        state->OrdinalBit = 0LL;
+        state->OrdinalOwned = FALSE;
+        state->Hw.VaOrdinal = 0u;
+        for (bitIdx = 0u; bitIdx < 64u; ++bitIdx) {
+            LONG64 bit = (LONG64)(1ULL << bitIdx);
+            LONG64 cur = InterlockedCompareExchange64(&g_GclWddmOrdinalMask, 0LL, 0LL);
+            while ((cur & bit) == 0LL) {
+                LONG64 prevMask = InterlockedCompareExchange64(&g_GclWddmOrdinalMask, cur | bit, cur);
+                if (prevMask == cur) {
+                    state->OrdinalBit = bit;
+                    state->OrdinalOwned = TRUE;
+                    state->Hw.VaOrdinal = bitIdx % GCL_VA_PARTITIONS;
+                    InterlockedIncrement(&g_GclWddmActiveBridges);
+                    break;
+                }
+                cur = prevMask;
+            }
+            if (state->OrdinalOwned) {
+                break;
+            }
+        }
+        state->Hw.MultiGpu = (InterlockedCompareExchange(&g_GclWddmActiveBridges, 0, 0) > 1);
+    }
 
     /* Wire PCI config space access through DXGKRNL callbacks (no WDF/IRP needed) */
     state->Hw.BusIf.Size       = sizeof(BUS_INTERFACE_STANDARD);
@@ -627,6 +661,7 @@ GclWddmHwEnsureBootedIfNeeded(
     _Inout_ PGCL_WDDM_HW_STATE State
     )
 {
+    State->Hw.MultiGpu = (InterlockedCompareExchange(&g_GclWddmActiveBridges, 0, 0) > 1);
     if (!State->Hw.HwReady && !State->Hw.HwFailed && !State->Hw.BootStarted &&
         State->Hw.Bar0 != NULL) {
         (VOID)GclHwWaitReady(&State->Hw, 25000u);
@@ -925,7 +960,9 @@ GclWddmHwHandleReq(
     }
 
     case GCL6_OP_HW_BOOT: {
-        NTSTATUS bst = (State->Hw.Bar0 != NULL)
+        NTSTATUS bst;
+        State->Hw.MultiGpu = (InterlockedCompareExchange(&g_GclWddmActiveBridges, 0, 0) > 1);
+        bst = (State->Hw.Bar0 != NULL)
             ? GclHwWaitReady(&State->Hw, 25000u)
             : STATUS_DEVICE_NOT_READY;
         rep[2] = State->Hw.HwReady ? 1ULL : 0ULL;
@@ -1006,6 +1043,7 @@ GclWddmHwHandleReq(
             BOOLEAN isGpuVram = FALSE;
             ULONG slot;
 
+            State->Hw.MultiGpu = (InterlockedCompareExchange(&g_GclWddmActiveBridges, 0, 0) > 1) || (avPlan.force_multi_gpu != 0u);
             if (avPlan.try_gpu_vram) {
                 BOOLEAN preferBar1 = (avPlan.prefer_bar1 != 0u);
                 if (NT_SUCCESS(GclHwAllocVramEx(&State->Hw, alen, preferBar1, &gpuVa, &vramPa, &vramPages))) {
@@ -1266,6 +1304,7 @@ GclWddmHwHandleReq(
         ULONGLONG va = 0ULL;
         ULONG pages = 0u;
         GclWddmHwEnsureBootedIfNeeded(State);
+        State->Hw.MultiGpu = (InterlockedCompareExchange(&g_GclWddmActiveBridges, 0, 0) > 1);
         status = GclHwVmmReserveVa(&State->Hw, hdr[2], &va, &pages);
         if (NT_SUCCESS(status)) {
             rep[2] = va;
@@ -1297,6 +1336,7 @@ GclWddmHwHandleReq(
             status = STATUS_INSUFFICIENT_RESOURCES;
             break;
         }
+        State->Hw.MultiGpu = (InterlockedCompareExchange(&g_GclWddmActiveBridges, 0, 0) > 1) || ((hdr[3] & 2ULL) != 0ULL);
         status = GclHwVmmAllocPhys(&State->Hw, hdr[2], &pa, &pages);
         if (NT_SUCCESS(status)) {
             State->VmmPhys[slot].Used = TRUE;

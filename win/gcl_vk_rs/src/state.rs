@@ -56,7 +56,7 @@ pub const MAX_BOUND_VERTEX_BUFFERS: usize = 4;
 
 pub(crate) const ND_KIND_MEMORY: u64 = 1;
 const ND_KIND_BUFFER: u64 = 2;
-const ND_KIND_IMAGE: u64 = 3;
+pub(crate) const ND_KIND_IMAGE: u64 = 3;
 const ND_KIND_SHADER: u64 = 4;
 const ND_KIND_PIPELINE_LAYOUT: u64 = 5;
 const ND_KIND_PIPELINE: u64 = 6;
@@ -3399,6 +3399,141 @@ impl VkState {
             first_vertex,
             verts_opt,
         );
+    }
+
+    pub fn collect_cmd_render_pass_memories(
+        &self,
+        queue: *const c_void,
+        cmd_count: u32,
+        cmd_buffers: *const *mut c_void,
+        out_dev: &mut *const c_void,
+        out_mems: &mut [u64],
+    ) -> usize {
+        let Some((dev_slot, _)) = self.validate_queue(queue) else {
+            return 0;
+        };
+        *out_dev = (&self.devices[dev_slot].header as *const VkDispatchHeader) as *const c_void;
+        if cmd_count == 0 || cmd_buffers.is_null() || out_mems.is_empty() {
+            return 0;
+        }
+        let mut written = 0usize;
+        for i in 0..(cmd_count as usize) {
+            let cb_ptr = unsafe { *cmd_buffers.add(i) };
+            let Some(cb_slot) = self.validate_cmd_buffer(cb_ptr) else {
+                continue;
+            };
+            let n = self.cmd_buffers[cb_slot].cmd_count;
+            let mut active_fb = 0u64;
+            for c in &self.cmd_buffers[cb_slot].cmds[..n] {
+                match *c {
+                    RecordedCmd::BeginRenderPass {
+                        render_pass,
+                        framebuffer,
+                        has_clear_color,
+                        ..
+                    } => {
+                        active_fb = framebuffer;
+                        let clears = if has_clear_color {
+                            true
+                        } else if let Some((rpslot, rpgen)) =
+                            decode_nd_handle(render_pass, ND_KIND_RENDER_PASS)
+                        {
+                            rpslot < MAX_RENDER_PASSES
+                                && self.render_passes[rpslot].active
+                                && self.render_passes[rpslot].generation == rpgen
+                                && self.render_passes[rpslot].load_op == VK_ATTACHMENT_LOAD_OP_CLEAR
+                        } else {
+                            false
+                        };
+                        if clears && active_fb != 0 && written < out_mems.len() {
+                            if let Some((fbslot, fbgen)) =
+                                decode_nd_handle(active_fb, ND_KIND_FRAMEBUFFER)
+                            {
+                                if fbslot < MAX_FRAMEBUFFERS
+                                    && self.framebuffers[fbslot].active
+                                    && self.framebuffers[fbslot].generation == fbgen
+                                    && self.framebuffers[fbslot].device_slot == dev_slot
+                                {
+                                    if let Some((vslot, vgen)) = decode_nd_handle(
+                                        self.framebuffers[fbslot].color_image_view,
+                                        ND_KIND_IMAGE_VIEW,
+                                    ) {
+                                        if vslot < MAX_IMAGE_VIEWS
+                                            && self.image_views[vslot].active
+                                            && self.image_views[vslot].generation == vgen
+                                        {
+                                            if let Some((islot, igen)) = decode_nd_handle(
+                                                self.image_views[vslot].image_handle,
+                                                ND_KIND_IMAGE,
+                                            ) {
+                                                if islot < MAX_IMAGES
+                                                    && self.images[islot].active
+                                                    && self.images[islot].generation == igen
+                                                {
+                                                    let mh = self.images[islot].mem_handle;
+                                                    if mh != 0
+                                                        && !out_mems[..written].contains(&mh)
+                                                    {
+                                                        out_mems[written] = mh;
+                                                        written += 1;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    RecordedCmd::Draw { .. } => {
+                        if active_fb != 0 && written < out_mems.len() {
+                            if let Some((fbslot, fbgen)) =
+                                decode_nd_handle(active_fb, ND_KIND_FRAMEBUFFER)
+                            {
+                                if fbslot < MAX_FRAMEBUFFERS
+                                    && self.framebuffers[fbslot].active
+                                    && self.framebuffers[fbslot].generation == fbgen
+                                    && self.framebuffers[fbslot].device_slot == dev_slot
+                                {
+                                    if let Some((vslot, vgen)) = decode_nd_handle(
+                                        self.framebuffers[fbslot].color_image_view,
+                                        ND_KIND_IMAGE_VIEW,
+                                    ) {
+                                        if vslot < MAX_IMAGE_VIEWS
+                                            && self.image_views[vslot].active
+                                            && self.image_views[vslot].generation == vgen
+                                        {
+                                            if let Some((islot, igen)) = decode_nd_handle(
+                                                self.image_views[vslot].image_handle,
+                                                ND_KIND_IMAGE,
+                                            ) {
+                                                if islot < MAX_IMAGES
+                                                    && self.images[islot].active
+                                                    && self.images[islot].generation == igen
+                                                {
+                                                    let mh = self.images[islot].mem_handle;
+                                                    if mh != 0
+                                                        && !out_mems[..written].contains(&mh)
+                                                    {
+                                                        out_mems[written] = mh;
+                                                        written += 1;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    RecordedCmd::EndRenderPass => {
+                        active_fb = 0;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        written
     }
 
     pub fn queue_submit_batch(

@@ -5890,3 +5890,324 @@ mod elf_fatbin_ffi_tests {
         );
     }
 }
+
+/* ==================== cuda_helpers FFI (Wave 53) ==================== */
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_mock_resolve_va(va: u64, len: usize) -> u64 {
+    crate::cuda_helpers::MOCK_WDDM
+        .lock()
+        .resolve_va(va, len)
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_mock_plan_req(
+    op: u64,
+    hdr2: u64,
+    hdr3: u64,
+    out: *mut crate::cuda_helpers::MockReqResult,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let res = crate::cuda_helpers::MOCK_WDDM.lock().plan_req(op, hdr2, hdr3);
+    unsafe { *out = res };
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_mock_commit_alloc(
+    slot_idx: u32,
+    mem_ptr: u64,
+    alloc_size: u64,
+) -> u64 {
+    crate::cuda_helpers::MOCK_WDDM
+        .lock()
+        .commit_alloc(slot_idx, mem_ptr, alloc_size)
+        .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_mock_plan_xfer(
+    buf_id: u32,
+    is_write: u32,
+    offset: u64,
+    len: u64,
+    user_ptr: u64,
+    out: *mut crate::cuda_helpers::MockXferResult,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let res = crate::cuda_helpers::MOCK_WDDM
+        .lock()
+        .plan_xfer(buf_id, is_write, offset, len, user_ptr);
+    unsafe { *out = res };
+    1
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_mock_decode_inline_copy(
+    prog_id: u32,
+    param_bytes: u32,
+    params: *const u8,
+    params_len: usize,
+    out_dp: *mut u64,
+    out_sp: *mut u64,
+    out_bytes: *mut usize,
+) -> i32 {
+    if params.is_null() || out_dp.is_null() || out_sp.is_null() || out_bytes.is_null() {
+        return 0;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(params, params_len) };
+    match crate::cuda_helpers::MOCK_WDDM
+        .lock()
+        .decode_inline_copy(prog_id, param_bytes, slice)
+    {
+        Some((dp, sp, nb)) => {
+            unsafe {
+                *out_dp = dp;
+                *out_sp = sp;
+                *out_bytes = nb;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_sort_nonzero_desc(
+    ops: *const u64,
+    nops: usize,
+    out_order: *mut u32,
+    out_cap: usize,
+) -> usize {
+    if ops.is_null() || out_order.is_null() {
+        return 0;
+    }
+    let os = unsafe { core::slice::from_raw_parts(ops, nops) };
+    let od = unsafe { core::slice::from_raw_parts_mut(out_order, out_cap) };
+    crate::cuda_helpers::sort_nonzero_desc(os, od)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_classify_env_value(flag_kind: u32, first_byte: u8, as_int: i32) -> u32 {
+    crate::cuda_helpers::classify_env_value(flag_kind, first_byte, as_int)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_uva_param_range_check(
+    raw: u64,
+    host_lo: u64,
+    host_hi: u64,
+    port_lo: u64,
+    port_hi: u64,
+) -> u32 {
+    crate::cuda_helpers::uva_param_range_check(raw, host_lo, host_hi, port_lo, port_hi)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_uva_kp_slot_bounds(
+    off: u16,
+    sz: u16,
+    pbytes: usize,
+    out_start: *mut usize,
+    out_end: *mut usize,
+) -> i32 {
+    if out_start.is_null() || out_end.is_null() {
+        return 0;
+    }
+    match crate::cuda_helpers::uva_kp_slot_bounds(off, sz, pbytes) {
+        Some((s, e)) => {
+            unsafe {
+                *out_start = s;
+                *out_end = e;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_batch_mem_validate_entry(
+    entry: *const u8,
+    entry_len: usize,
+    v2: i32,
+    out: *mut crate::cuda_helpers::BatchMemCheck,
+) -> i32 {
+    if entry.is_null() || out.is_null() {
+        return crate::cuda_helpers::CUDA_ERROR_INVALID_VALUE;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(entry, entry_len) };
+    let r = crate::cuda_helpers::batch_mem_validate_entry(slice, v2 != 0);
+    unsafe { *out = r };
+    r.cuda_rc
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_graph_aux_eq(
+    orig_kind: u8,
+    new_kind: u8,
+    uc_a: u8,
+    uc_b: u8,
+    val_a: u32,
+    val_b: u32,
+    dst_a: u64,
+    dst_b: u64,
+    src_a: u64,
+    src_b: u64,
+    len_a: u64,
+    len_b: u64,
+    sp_a: u32,
+    sp_b: u32,
+    dp_a: u32,
+    dp_b: u32,
+    w_a: u32,
+    w_b: u32,
+    h_a: u32,
+    h_b: u32,
+) -> i32 {
+    if crate::cuda_helpers::graph_aux_eq(
+        orig_kind, new_kind, uc_a, uc_b, val_a, val_b, dst_a, dst_b, src_a, src_b,
+        len_a, len_b, sp_a, sp_b, dp_a, dp_b, w_a, w_b, h_a, h_b,
+    ) { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_graph_peer_bar1_side(
+    sdev: i32,
+    ddev: i32,
+    ex_dev: i32,
+    src_va: u64,
+    dst_va: u64,
+    len: u64,
+) -> u32 {
+    crate::cuda_helpers::graph_peer_bar1_side(sdev, ddev, ex_dev, src_va, dst_va, len)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_graph_node_type_info(
+    node_type: i32,
+    out_payload_off: *mut u32,
+) -> u32 {
+    let mut off = 0u32;
+    let mask = crate::cuda_helpers::graph_node_type_info(node_type, &mut off);
+    if !out_payload_off.is_null() {
+        unsafe { *out_payload_off = off };
+    }
+    mask
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_memcpy3d_slice_step(
+    width_bytes: u64,
+    height: u64,
+    src_y_base: u64,
+    src_z_base: u64,
+    src_pitch: u64,
+    src_height: u64,
+    dst_y_base: u64,
+    dst_z_base: u64,
+    dst_pitch: u64,
+    dst_height: u64,
+    z: u64,
+    out: *mut crate::cuda_helpers::Memcpy3dSliceStep,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let mut s = crate::cuda_helpers::Memcpy3dSliceStep::default();
+    if crate::cuda_helpers::memcpy3d_slice_step(
+        width_bytes, height, src_y_base, src_z_base, src_pitch, src_height,
+        dst_y_base, dst_z_base, dst_pitch, dst_height, z, &mut s,
+    ) {
+        unsafe { *out = s };
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_memcpy2d_needs_h2d_snap(st: i32, dt: i32, src: u64, len: u64) -> i32 {
+    if crate::cuda_helpers::memcpy2d_needs_h2d_snap(st, dt, src, len) { 1 } else { 0 }
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_pack_inline_d2d_launch(
+    src_va: u64,
+    dst_va: u64,
+    byte_count: u64,
+    out: *mut crate::cuda_helpers::InlineD2dLaunch,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    match crate::cuda_helpers::pack_inline_d2d_launch(src_va, dst_va, byte_count) {
+        Some(v) => {
+            unsafe { *out = v };
+            1
+        }
+        None => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_cuda_rs_fill_kernel_param_ptrs(
+    base_ptr: u64,
+    kp_ords: *const u16,
+    kp_offs: *const u16,
+    nparams: usize,
+    out_ptrs: *mut u64,
+    out_cap: usize,
+) {
+    if kp_ords.is_null() || kp_offs.is_null() || out_ptrs.is_null() {
+        return;
+    }
+    let ords = unsafe { core::slice::from_raw_parts(kp_ords, nparams) };
+    let offs = unsafe { core::slice::from_raw_parts(kp_offs, nparams) };
+    let out = unsafe { core::slice::from_raw_parts_mut(out_ptrs, out_cap) };
+    crate::cuda_helpers::fill_kernel_param_ptrs(base_ptr, ords, offs, out);
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_graph_check_node_ref(
+    magic: u32,
+    has_graph: i32,
+    idx: u32,
+    count: u32,
+    ptr_match: i32,
+) -> i32 {
+    crate::cuda_helpers::graph_validate_node_ref(magic, has_graph != 0, idx, count, ptr_match != 0)
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_graph_validate_add_slot(
+    has_graph: i32,
+    has_meta: i32,
+    count: u32,
+    max_nodes: u32,
+) -> i32 {
+    crate::cuda_helpers::graph_validate_add_slot(has_graph != 0, has_meta != 0, count, max_nodes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_graph_exec_kind_allowed(
+    orig_kind: u8,
+    kind: u8,
+    allowed_mask: u32,
+) -> i32 {
+    if crate::cuda_helpers::graph_exec_kind_allowed(orig_kind, kind, allowed_mask) { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_memcpy2d_ce_disjoint(
+    sd: u64,
+    dd: u64,
+    sp: u64,
+    dp: u64,
+    w: u64,
+    h: u64,
+) -> i32 {
+    if crate::cuda_helpers::memcpy2d_ce_disjoint(sd, dd, sp, dp, w, h) { 1 } else { 0 }
+}

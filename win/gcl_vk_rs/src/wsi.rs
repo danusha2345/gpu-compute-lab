@@ -1,12 +1,16 @@
 //! Vulkan WSI (`VK_KHR_surface`, `VK_KHR_win32_surface`, `VK_KHR_swapchain`) and
 //! External Memory Win32 (`VK_KHR_external_memory_win32`) state machine.
 
+use core::cell::UnsafeCell;
 use core::ffi::c_void;
+use core::ptr;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::device_db::QUEUE_FAMILY_COUNT;
 use crate::state::{
-    MAX_FENCES, MAX_MEMORIES, MAX_SEMAPHORES, ND_KIND_FENCE, ND_KIND_MEMORY, ND_KIND_SEMAPHORE,
-    ND_KIND_SURFACE, ND_KIND_SWAPCHAIN, VkState, decode_nd_handle, encode_nd_handle,
+    ARENA_SLOT_BYTES, MAX_FENCES, MAX_IMAGES, MAX_MEMORIES, MAX_SEMAPHORES, ND_KIND_FENCE,
+    ND_KIND_IMAGE, ND_KIND_MEMORY, ND_KIND_SEMAPHORE, ND_KIND_SURFACE, ND_KIND_SWAPCHAIN, VkState,
+    decode_nd_handle, encode_nd_handle,
 };
 use crate::types::{
     VK_ERROR_DEVICE_LOST, VK_ERROR_FORMAT_NOT_SUPPORTED, VK_ERROR_INITIALIZATION_FAILED,
@@ -69,6 +73,442 @@ pub const VK_STRUCTURE_TYPE_PRESENT_INFO_KHR: u32 = 1_000_001_001;
 pub const VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR: u32 = 1_000_009_000;
 pub const VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR: u32 = 1_000_073_003;
 pub const VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR: u32 = 1_000_073_004;
+
+pub const DIB_RGB_COLORS: u32 = 0;
+pub const BI_RGB: u32 = 0;
+pub const SRCCOPY: u32 = 0x00CC_0020;
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct WsiRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct BitmapInfoHeader {
+    pub bi_size: u32,
+    pub bi_width: i32,
+    pub bi_height: i32,
+    pub bi_planes: u16,
+    pub bi_bit_count: u16,
+    pub bi_compression: u32,
+    pub bi_size_image: u32,
+    pub bi_x_pels_per_meter: i32,
+    pub bi_y_pels_per_meter: i32,
+    pub bi_clr_used: u32,
+    pub bi_clr_important: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct GclWsiVtable {
+    pub f_is_window: Option<unsafe extern "system" fn(*mut c_void) -> i32>,
+    pub f_get_client_rect: Option<unsafe extern "system" fn(*mut c_void, *mut WsiRect) -> i32>,
+    pub f_get_dc: Option<unsafe extern "system" fn(*mut c_void) -> *mut c_void>,
+    pub f_release_dc: Option<unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32>,
+    pub f_stretch_dibits: Option<
+        unsafe extern "system" fn(
+            *mut c_void,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            *const c_void,
+            *const c_void,
+            u32,
+            u32,
+        ) -> i32,
+    >,
+    pub f_set_dibits_to_device: Option<
+        unsafe extern "system" fn(
+            *mut c_void,
+            i32,
+            i32,
+            u32,
+            u32,
+            i32,
+            i32,
+            u32,
+            u32,
+            *const c_void,
+            *const c_void,
+            u32,
+        ) -> i32,
+    >,
+}
+
+impl GclWsiVtable {
+    pub const fn empty() -> Self {
+        Self {
+            f_is_window: None,
+            f_get_client_rect: None,
+            f_get_dc: None,
+            f_release_dc: None,
+            f_stretch_dibits: None,
+            f_set_dibits_to_device: None,
+        }
+    }
+
+    #[inline]
+    pub fn has_present(&self) -> bool {
+        self.f_get_dc.is_some()
+            && self.f_release_dc.is_some()
+            && (self.f_stretch_dibits.is_some() || self.f_set_dibits_to_device.is_some())
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GclVkWsiPresentStats {
+    pub vtable_active: u32,
+    pub blit_count: u32,
+    pub vram_blit_count: u32,
+    pub host_blit_count: u32,
+    pub last_width: u32,
+    pub last_height: u32,
+    pub last_source: u32,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct PresentTargetInfo {
+    pub hwnd: usize,
+    pub device_ptr: *const c_void,
+    pub mem_handle: u64,
+    pub mem_offset: u64,
+    pub host_ptr: *mut u8,
+    pub host_cap: usize,
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+}
+
+struct WsiHostState {
+    active: bool,
+    vt: GclWsiVtable,
+    blit_count: u32,
+    vram_blit_count: u32,
+    host_blit_count: u32,
+    last_width: u32,
+    last_height: u32,
+    last_source: u32,
+}
+
+impl WsiHostState {
+    const fn new() -> Self {
+        Self {
+            active: false,
+            vt: GclWsiVtable::empty(),
+            blit_count: 0,
+            vram_blit_count: 0,
+            host_blit_count: 0,
+            last_width: 0,
+            last_height: 0,
+            last_source: 0,
+        }
+    }
+}
+
+pub struct GlobalWsiState {
+    lock: AtomicBool,
+    inner: UnsafeCell<WsiHostState>,
+}
+
+unsafe impl Sync for GlobalWsiState {}
+
+impl GlobalWsiState {
+    pub const fn new() -> Self {
+        Self {
+            lock: AtomicBool::new(false),
+            inner: UnsafeCell::new(WsiHostState::new()),
+        }
+    }
+
+    #[inline]
+    fn with_lock<R, F: FnOnce(&mut WsiHostState) -> R>(&self, f: F) -> R {
+        while self
+            .lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        let res = f(unsafe { &mut *self.inner.get() });
+        self.lock.store(false, Ordering::Release);
+        res
+    }
+
+    pub fn set_vtable(&self, vt: &GclWsiVtable) -> bool {
+        if !vt.has_present() {
+            return false;
+        }
+        self.with_lock(|s| {
+            s.vt = *vt;
+            s.active = true;
+        });
+        true
+    }
+
+    pub fn stats(&self) -> GclVkWsiPresentStats {
+        self.with_lock(|s| GclVkWsiPresentStats {
+            vtable_active: u32::from(s.active),
+            blit_count: s.blit_count,
+            vram_blit_count: s.vram_blit_count,
+            host_blit_count: s.host_blit_count,
+            last_width: s.last_width,
+            last_height: s.last_height,
+            last_source: s.last_source,
+        })
+    }
+
+    pub fn is_live_window(&self, hwnd: usize) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        let vt_opt = self.with_lock(|s| if s.active { Some(s.vt) } else { None });
+        let Some(vt) = vt_opt else {
+            return false;
+        };
+        let Some(f_is_win) = vt.f_is_window else {
+            return false;
+        };
+        unsafe { f_is_win(hwnd as *mut c_void) != 0 }
+    }
+
+    pub fn query_window_client_size(&self, hwnd: usize) -> Option<(u32, u32)> {
+        if hwnd == 0 {
+            return None;
+        }
+        let vt_opt = self.with_lock(|s| if s.active { Some(s.vt) } else { None });
+        let vt = vt_opt?;
+        if let Some(f_is_win) = vt.f_is_window {
+            if unsafe { f_is_win(hwnd as *mut c_void) } == 0 {
+                return None;
+            }
+        } else {
+            return None;
+        }
+        let f_rect = vt.f_get_client_rect?;
+        let mut rc = WsiRect::default();
+        if unsafe { f_rect(hwnd as *mut c_void, &mut rc) } != 0
+            && rc.right > rc.left
+            && rc.bottom > rc.top
+        {
+            Some(((rc.right - rc.left) as u32, (rc.bottom - rc.top) as u32))
+        } else {
+            None
+        }
+    }
+
+    pub fn blit_bgra8_to_hwnd(
+        &self,
+        hwnd: usize,
+        bgra_ptr: *const u8,
+        width: u32,
+        height: u32,
+        from_vram: bool,
+    ) -> bool {
+        if hwnd == 0 || bgra_ptr.is_null() || width == 0 || height == 0 {
+            return false;
+        }
+        let vt_opt = self.with_lock(|s| if s.active { Some(s.vt) } else { None });
+        let Some(vt) = vt_opt else {
+            return false;
+        };
+        if let Some(f_is_win) = vt.f_is_window {
+            if unsafe { f_is_win(hwnd as *mut c_void) } == 0 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        let (Some(f_get_dc), Some(f_rel_dc)) = (vt.f_get_dc, vt.f_release_dc) else {
+            return false;
+        };
+
+        let mut dst_w = width;
+        let mut dst_h = height;
+        if let Some(f_rect) = vt.f_get_client_rect {
+            let mut rc = WsiRect::default();
+            if unsafe { f_rect(hwnd as *mut c_void, &mut rc) } != 0
+                && rc.right > rc.left
+                && rc.bottom > rc.top
+            {
+                dst_w = (rc.right - rc.left) as u32;
+                dst_h = (rc.bottom - rc.top) as u32;
+            }
+        }
+
+        let hdc = unsafe { f_get_dc(hwnd as *mut c_void) };
+        if hdc.is_null() {
+            return false;
+        }
+
+        let bmi = BitmapInfoHeader {
+            bi_size: core::mem::size_of::<BitmapInfoHeader>() as u32,
+            bi_width: width as i32,
+            bi_height: -(height as i32), // top-down DIB
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: BI_RGB,
+            bi_size_image: width.saturating_mul(height).saturating_mul(4),
+            bi_x_pels_per_meter: 0,
+            bi_y_pels_per_meter: 0,
+            bi_clr_used: 0,
+            bi_clr_important: 0,
+        };
+        let bmi_ptr = (&bmi as *const BitmapInfoHeader) as *const c_void;
+        let bits_ptr = bgra_ptr as *const c_void;
+
+        let drawn = if dst_w == width && dst_h == height {
+            if let Some(f_set) = vt.f_set_dibits_to_device {
+                unsafe {
+                    f_set(
+                        hdc,
+                        0,
+                        0,
+                        width,
+                        height,
+                        0,
+                        0,
+                        0,
+                        height,
+                        bits_ptr,
+                        bmi_ptr,
+                        DIB_RGB_COLORS,
+                    )
+                }
+            } else if let Some(f_stretch) = vt.f_stretch_dibits {
+                unsafe {
+                    f_stretch(
+                        hdc,
+                        0,
+                        0,
+                        dst_w as i32,
+                        dst_h as i32,
+                        0,
+                        0,
+                        width as i32,
+                        height as i32,
+                        bits_ptr,
+                        bmi_ptr,
+                        DIB_RGB_COLORS,
+                        SRCCOPY,
+                    )
+                }
+            } else {
+                0
+            }
+        } else if let Some(f_stretch) = vt.f_stretch_dibits {
+            unsafe {
+                f_stretch(
+                    hdc,
+                    0,
+                    0,
+                    dst_w as i32,
+                    dst_h as i32,
+                    0,
+                    0,
+                    width as i32,
+                    height as i32,
+                    bits_ptr,
+                    bmi_ptr,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                )
+            }
+        } else if let Some(f_set) = vt.f_set_dibits_to_device {
+            unsafe {
+                f_set(
+                    hdc,
+                    0,
+                    0,
+                    width,
+                    height,
+                    0,
+                    0,
+                    0,
+                    height,
+                    bits_ptr,
+                    bmi_ptr,
+                    DIB_RGB_COLORS,
+                )
+            }
+        } else {
+            0
+        };
+
+        unsafe {
+            let _ = f_rel_dc(hwnd as *mut c_void, hdc);
+        }
+
+        if drawn != 0 {
+            self.with_lock(|s| {
+                s.blit_count = s.blit_count.wrapping_add(1);
+                if from_vram {
+                    s.vram_blit_count = s.vram_blit_count.wrapping_add(1);
+                    s.last_source = 1;
+                } else {
+                    s.host_blit_count = s.host_blit_count.wrapping_add(1);
+                    s.last_source = 2;
+                }
+                s.last_width = width;
+                s.last_height = height;
+            });
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub static GLOBAL_WSI: GlobalWsiState = GlobalWsiState::new();
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_set_wsi_vtable(vtable: *const GclWsiVtable) -> u32 {
+    if vtable.is_null() {
+        return 0;
+    }
+    u32::from(GLOBAL_WSI.set_vtable(unsafe { &*vtable }))
+}
+
+/// Converts a `width x height` 4-bpp image buffer into top-down `BGRA8` order
+/// suitable for a Win32 `BI_RGB` 32-bit DIB with negative `biHeight`.
+pub fn convert_pixels_to_bgra8_topdown(
+    src: &[u8],
+    dst: &mut [u8],
+    width: u32,
+    height: u32,
+    format: u32,
+) -> usize {
+    let pixel_count = (width as usize).saturating_mul(height as usize);
+    let max_px = (src.len() / 4).min(dst.len() / 4);
+    let count = pixel_count.min(max_px);
+    if format == VK_FORMAT_B8G8R8A8_UNORM {
+        let bytes = count * 4;
+        unsafe {
+            ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr(), bytes);
+        }
+    } else {
+        let mut i = 0usize;
+        while i < count {
+            let base = i * 4;
+            dst[base] = src[base + 2]; // B
+            dst[base + 1] = src[base + 1]; // G
+            dst[base + 2] = src[base]; // R
+            dst[base + 3] = src[base + 3]; // A
+            i += 1;
+        }
+    }
+    count
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -367,13 +807,16 @@ impl VkState {
             return VK_ERROR_INITIALIZATION_FAILED;
         };
         let surf = &self.wsi.surfaces[surf_slot];
+        let (surf_w, surf_h) = GLOBAL_WSI
+            .query_window_client_size(surf.hwnd)
+            .unwrap_or((surf.width, surf.height));
         unsafe {
             *out_caps = VkSurfaceCapabilitiesKHR {
                 min_image_count: 2,
                 max_image_count: MAX_SWAPCHAIN_IMAGES as u32,
                 current_extent: VkExtent2D {
-                    width: surf.width,
-                    height: surf.height,
+                    width: surf_w,
+                    height: surf_h,
                 },
                 min_image_extent: VkExtent2D {
                     width: 1,
@@ -796,6 +1239,74 @@ impl VkState {
             next_acquire_index: sc.next_acquire_index,
             acquire_count: sc.acquire_count,
             present_count: sc.present_count,
+        })
+    }
+
+    pub fn get_present_target(
+        &self,
+        queue: *const c_void,
+        swapchain: u64,
+        image_index: u32,
+    ) -> Option<PresentTargetInfo> {
+        let (dev_slot, _) = self.validate_queue(queue)?;
+        let sc_slot = self.validate_swapchain(swapchain, dev_slot)?;
+        let sc = &self.wsi.swapchains[sc_slot];
+        if image_index >= sc.image_count {
+            return None;
+        }
+        let (surf_slot, surf_gen) = decode_nd_handle(sc.surface_handle, ND_KIND_SURFACE)?;
+        if surf_slot >= MAX_SURFACES {
+            return None;
+        }
+        let surf = &self.wsi.surfaces[surf_slot];
+        if !surf.active || surf.generation != surf_gen || surf.hwnd == 0 {
+            return None;
+        }
+        let img_handle = sc.images[image_index as usize];
+        let (islot, igen) = decode_nd_handle(img_handle, ND_KIND_IMAGE)?;
+        if islot >= MAX_IMAGES {
+            return None;
+        }
+        let im = &self.images[islot];
+        if !im.active || im.generation != igen || im.device_slot != dev_slot {
+            return None;
+        }
+        let (mslot, mgen) = decode_nd_handle(im.mem_handle, ND_KIND_MEMORY)?;
+        if mslot >= MAX_MEMORIES {
+            return None;
+        }
+        let m = &self.memories[mslot];
+        if !m.active || m.generation != mgen || m.device_slot != dev_slot {
+            return None;
+        }
+        let (host_ptr, host_cap) = if !m.external_ptr.is_null() {
+            (m.external_ptr, m.external_cap)
+        } else {
+            (self.arena[mslot].as_ptr() as *mut u8, ARENA_SLOT_BYTES)
+        };
+        let width = if im.extent.width > 0 {
+            im.extent.width.min(sc.extent.width)
+        } else {
+            sc.extent.width
+        };
+        let height = if im.extent.height > 0 {
+            im.extent.height.min(sc.extent.height)
+        } else {
+            sc.extent.height
+        };
+        let format = if im.format != 0 { im.format } else { sc.format };
+        let device_ptr = (&self.devices[dev_slot].header as *const crate::types::VkDispatchHeader)
+            as *const c_void;
+        Some(PresentTargetInfo {
+            hwnd: surf.hwnd,
+            device_ptr,
+            mem_handle: im.mem_handle,
+            mem_offset: im.mem_offset,
+            host_ptr,
+            host_cap,
+            width,
+            height,
+            format,
         })
     }
 

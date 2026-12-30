@@ -1051,3 +1051,112 @@ pub unsafe extern "C" fn gcl_hevc10_fill_caps_rs(
     }
     1
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_falcon_parse_bin_hdr_rs(
+    data: *const u8,
+    len: usize,
+    out_hdr: *mut crate::falcon_asic::NvfwBinHdr,
+) -> i32 {
+    if data.is_null() || out_hdr.is_null() {
+        return crate::falcon_asic::FwErr::NullPtr as i32;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(data, len) };
+    match crate::falcon_asic::NvfwBinHdr::parse(slice) {
+        Ok(h) => {
+            unsafe { *out_hdr = h };
+            0
+        }
+        Err(e) => e as i32,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_falcon_parse_bl_desc_rs(
+    data: *const u8,
+    len: usize,
+    out_desc: *mut crate::falcon_asic::NvfwBlDesc,
+) -> i32 {
+    if data.is_null() || out_desc.is_null() {
+        return crate::falcon_asic::FwErr::NullPtr as i32;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(data, len) };
+    match crate::falcon_asic::NvfwBlDesc::parse(slice) {
+        Ok(d) => {
+            unsafe { *out_desc = d };
+            0
+        }
+        Err(e) => e as i32,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_falcon_parse_hs_hdr_rs(
+    data: *const u8,
+    len: usize,
+    container_limit: usize,
+    out_hs: *mut crate::falcon_asic::NvfwHsHeader,
+) -> i32 {
+    if data.is_null() || out_hs.is_null() {
+        return crate::falcon_asic::FwErr::NullPtr as i32;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(data, len) };
+    match crate::falcon_asic::NvfwHsHeader::parse(slice, container_limit) {
+        Ok(h) => {
+            unsafe { *out_hs = h };
+            0
+        }
+        Err(e) => e as i32,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_falcon_is_valid_class_rs(class_id: u32, is_encode: i32) -> i32 {
+    let ok = if is_encode != 0 {
+        crate::falcon_asic::is_valid_nvenc_class(class_id)
+    } else {
+        crate::falcon_asic::is_valid_nvdec_class(class_id)
+    };
+    if ok { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_falcon_class_for_sm_rs(sm_major: u32, sm_minor: u32, is_encode: i32) -> u32 {
+    crate::falcon_asic::falcon_class_for_sm(sm_major, sm_minor, is_encode != 0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_falcon_build_media_submit_rs(
+    req: *const crate::falcon_asic::FalconMediaSubmitReq,
+    out_words: *mut u32,
+    out_cap: usize,
+    out_word_count: *mut usize,
+) -> i32 {
+    if req.is_null() || out_words.is_null() || out_word_count.is_null() {
+        return crate::falcon_asic::PktErr::NullPtr as i32;
+    }
+    let r = unsafe { &*req };
+    let buf = unsafe { core::slice::from_raw_parts_mut(out_words, out_cap) };
+    match crate::falcon_asic::build_falcon_pushbuf(r, buf) {
+        Ok(n) => {
+            unsafe { *out_word_count = n };
+            0
+        }
+        Err(e) => e as i32,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_falcon_validate_media_submit_rs(
+    words: *const u32,
+    word_count: usize,
+) -> i32 {
+    if words.is_null() {
+        return crate::falcon_asic::PktErr::NullPtr as i32;
+    }
+    let slice = unsafe { core::slice::from_raw_parts(words, word_count) };
+    match crate::falcon_asic::validate_media_submit_words(slice) {
+        Ok(()) => 0,
+        Err(e) => e as i32,
+    }
+}

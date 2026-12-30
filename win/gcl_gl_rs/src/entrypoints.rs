@@ -6,7 +6,7 @@
 
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
 
 use crate::dispatch::{GlProcId, lookup_proc_id};
 use crate::ffi::{
@@ -713,9 +713,25 @@ pub extern "system" fn DrvSetPixelFormat(hdc: *mut c_void, i_pixel_format: i32) 
     }
 }
 
+static SWAP_BLIT_HOOK: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_gl_set_swap_blit_hook(hook: Option<extern "C" fn(*mut c_void)>) {
+    let p = match hook {
+        Some(f) => f as *mut c_void,
+        None => core::ptr::null_mut(),
+    };
+    SWAP_BLIT_HOOK.store(p, Ordering::Release);
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn DrvSwapBuffers(hdc: *mut c_void) -> i32 {
     if gcl_gl_swap_buffers(hdc as usize as u64) != 0 {
+        let hook_ptr = SWAP_BLIT_HOOK.load(Ordering::Acquire);
+        if !hook_ptr.is_null() {
+            let f: extern "C" fn(*mut c_void) = unsafe { core::mem::transmute(hook_ptr) };
+            f(hdc);
+        }
         1
     } else {
         0

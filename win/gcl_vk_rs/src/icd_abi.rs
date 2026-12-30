@@ -49,11 +49,12 @@ use crate::ffi::{
     gcl_vk_get_physical_device_surface_present_modes, gcl_vk_get_physical_device_surface_support,
     gcl_vk_get_rt_stats, gcl_vk_get_swapchain_images, gcl_vk_inspect_shader_module,
     gcl_vk_map_memory, gcl_vk_negotiate_icd_version, gcl_vk_queue_present,
-    gcl_vk_queue_submit_batch, gcl_vk_queue_wait_idle, gcl_vk_reset_fences,
-    gcl_vk_trace_ray_test_khr, gcl_vk_unmap_memory, gcl_vk_update_descriptor_set_as_khr,
-    gcl_vk_update_descriptor_set_buffer, gcl_vk_wait_for_fences,
+    gcl_vk_queue_submit_batch, gcl_vk_queue_wait_idle, gcl_vk_ray_query_batch_khr,
+    gcl_vk_reset_fences, gcl_vk_trace_ray_test_khr, gcl_vk_unmap_memory,
+    gcl_vk_update_descriptor_set_as_khr, gcl_vk_update_descriptor_set_buffer,
+    gcl_vk_wait_for_fences,
 };
-use crate::rt_pipeline::{GclRayHit, GclVkRtStats};
+use crate::rt_pipeline::{GclRayHit, GclRayQueryInput, GclVkRtStats};
 use crate::spirv::GclSpirvInspection;
 use crate::state::DescriptorBindingDesc;
 use crate::types::{
@@ -2171,6 +2172,17 @@ pub unsafe extern "system" fn gclVkGetRtStats(p_out_stats: *mut GclVkRtStats) {
     unsafe { gcl_vk_get_rt_stats(p_out_stats) }
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn gclVkRayQueryBatchKHR(
+    device: *const c_void,
+    accel: u64,
+    p_rays: *const GclRayQueryInput,
+    ray_count: u32,
+    p_out_hits: *mut GclRayHit,
+) -> VkResult {
+    unsafe { gcl_vk_ray_query_batch_khr(device, accel, p_rays, ray_count, p_out_hits) }
+}
+
 // ============================================================================
 // Internal procedure dispatch table & Khronos ICD v5 entry points
 // ============================================================================
@@ -2277,6 +2289,7 @@ static PROC_TABLE: SyncProcTable = SyncProcTable([
     vkCmdTraceRaysKHR as *const c_void,                          // 95
     gclVkTraceRayTestKHR as *const c_void,                       // 96
     gclVkGetRtStats as *const c_void,                            // 97
+    gclVkRayQueryBatchKHR as *const c_void,                      // 98
 ]);
 
 unsafe fn cstr_bytes<'a>(ptr: *const u8) -> Option<&'a [u8]> {

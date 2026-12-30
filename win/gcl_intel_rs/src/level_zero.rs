@@ -844,6 +844,63 @@ impl XeDeviceDescriptor {
         }
     }
 
+    /// Intel Iris Xe Graphics (Xe-LP Tiger Lake) - 4 GiB shared LPDDR4X/LPDDR5.
+    pub fn intel_iris_xe_4gib(slot: u8) -> Self {
+        Self {
+            name: "Intel(R) Iris(R) Xe Graphics (Xe-LP 4GB)".to_string(),
+            memory_name: "LPDDR5 4GiB".to_string(),
+            device_id: 0x9A49,
+            core_clock_rate_mhz: 1350,
+            memory_clock_rate_mhz: 4266,
+            memory_bus_width_bits: 128,
+            vram_bytes: 4 * GIB,
+            num_slices: 1,
+            num_subslices_per_slice: 6,
+            num_eus_per_subslice: 16,
+            num_threads_per_eu: 7,
+            simd_width: 16,
+            uuid: [0x80, 0x86, 0x9A, 0x49, 0x00, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, slot],
+        }
+    }
+
+    /// Intel Arc A380 (Xe-HPG Alchemist DG2-G11) - 6 GiB GDDR6.
+    pub fn intel_arc_a380_6gib(slot: u8) -> Self {
+        Self {
+            name: "Intel(R) Arc(TM) A380 Graphics (Alchemist 6GB)".to_string(),
+            memory_name: "GDDR6 6GiB".to_string(),
+            device_id: 0x56A5,
+            core_clock_rate_mhz: 2000,
+            memory_clock_rate_mhz: 15500,
+            memory_bus_width_bits: 96,
+            vram_bytes: 6 * GIB,
+            num_slices: 2,
+            num_subslices_per_slice: 4,
+            num_eus_per_subslice: 16,
+            num_threads_per_eu: 8,
+            simd_width: 16,
+            uuid: [0x80, 0x86, 0x56, 0xA5, 0x00, 0x06, 0, 0, 0, 0, 0, 0, 0, 0, 0, slot],
+        }
+    }
+
+    /// Intel Arc A580 (Xe-HPG Alchemist DG2-G10) - 8 GiB GDDR6.
+    pub fn intel_arc_a580_8gib(slot: u8) -> Self {
+        Self {
+            name: "Intel(R) Arc(TM) A580 Graphics (Alchemist 8GB)".to_string(),
+            memory_name: "GDDR6 8GiB".to_string(),
+            device_id: 0x56A2,
+            core_clock_rate_mhz: 1700,
+            memory_clock_rate_mhz: 16000,
+            memory_bus_width_bits: 256,
+            vram_bytes: 8 * GIB,
+            num_slices: 6,
+            num_subslices_per_slice: 4,
+            num_eus_per_subslice: 16,
+            num_threads_per_eu: 8,
+            simd_width: 16,
+            uuid: [0x80, 0x86, 0x56, 0xA2, 0x00, 0x08, 0, 0, 0, 0, 0, 0, 0, 0, 0, slot],
+        }
+    }
+
     /// Converts this descriptor into standard [`ZeDeviceProperties`].
     pub fn to_device_properties(&self) -> ZeDeviceProperties {
         ZeDeviceProperties {

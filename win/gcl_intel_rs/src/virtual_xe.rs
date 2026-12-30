@@ -1,5 +1,5 @@
 //! Virtual Intel Xe2 (Battlemage B570/B580/Pro B60/Pro B70) & Xe3P (Crescent Island D270
-//! 160–480 GiB) hardware emulator implementing [`XeBackend`].
+//! 160вЂ“480 GiB) hardware emulator implementing [`XeBackend`].
 //!
 //! Exercises the real freestanding `no_std` hardware control layer (`kernel/intel_xe.rs`):
 //! - 4-level (48-bit) and 5-level (57-bit) PPGTT page tables with 4K / 64K / 2M / 1G PTEs
@@ -489,7 +489,7 @@ pub struct VirtualXeBackend {
 }
 
 impl Default for VirtualXeBackend {
-    /// Default 16-GPU virtual Intel fleet (indices 0..=5 preserved identically):
+    /// Default 19-GPU virtual Intel fleet (indices 0..=15 preserved identically):
     /// - 0: Intel GPU D270 "Crescent Island" (Xe3P, 160 GiB LPDDR5X, 57-bit VA)
     /// - 1: Intel GPU D270 "Crescent Island" (Xe3P, 480 GiB LPDDR5X, 57-bit VA)
     /// - 2: Intel Arc Pro B70 (Xe2 Battlemage G31, 32 GiB GDDR6, 48-bit VA)
@@ -506,6 +506,9 @@ impl Default for VirtualXeBackend {
     /// - 13: Intel Arc Celestial (Xe3, 24 GiB GDDR7, 48-bit VA)
     /// - 14: Intel Data Center GPU Xe3P Server (Xe3P, 288 GiB HBM3e, 57-bit VA)
     /// - 15: Intel Data Center GPU Xe3P Pro (Xe3P, 64 GiB LPDDR5X/GDDR7, 57-bit VA)
+    /// - 16: Intel Iris Xe Graphics (Xe-LP, 4 GiB LPDDR5, 48-bit VA)
+    /// - 17: Intel Arc A380 (Xe-HPG Alchemist, 6 GiB GDDR6, 48-bit VA)
+    /// - 18: Intel Arc A580 (Xe-HPG Alchemist, 8 GiB GDDR6, 48-bit VA)
     fn default() -> Self {
         Self::with_devices(vec![
             XeDeviceDescriptor::intel_d270_160gib(0),
@@ -524,6 +527,9 @@ impl Default for VirtualXeBackend {
             XeDeviceDescriptor::intel_xe3_celestial_24gib(13),
             XeDeviceDescriptor::intel_xe3p_server_288gib(14),
             XeDeviceDescriptor::intel_xe3p_pro_64gib(15),
+            XeDeviceDescriptor::intel_iris_xe_4gib(16),
+            XeDeviceDescriptor::intel_arc_a380_6gib(17),
+            XeDeviceDescriptor::intel_arc_a580_8gib(18),
         ])
     }
 }
@@ -843,6 +849,133 @@ impl VirtualXeBackend {
                     out_raw[i * 4..i * 4 + 4].copy_from_slice(&av.wrapping_add(bv).to_le_bytes());
                 }
                 self.write_va(device_idx, dst_va, &out_raw)?;
+            }
+            crate::compute_algos::KERNEL_GEMM_F16_BF16_F32 => {
+                if payload.len() < 44 {
+                    return Err(ZeResult::ErrorInvalidArgument);
+                }
+                let c_va = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+                let a_va = u64::from_le_bytes(payload[8..16].try_into().unwrap());
+                let b_va = u64::from_le_bytes(payload[16..24].try_into().unwrap());
+                let m = u32::from_le_bytes(payload[24..28].try_into().unwrap()) as usize;
+                let n = u32::from_le_bytes(payload[28..32].try_into().unwrap()) as usize;
+                let k = u32::from_le_bytes(payload[32..36].try_into().unwrap()) as usize;
+                let mode = u32::from_le_bytes(payload[36..40].try_into().unwrap());
+                let tile = u32::from_le_bytes(payload[40..44].try_into().unwrap()) as usize;
+                let mut a_raw = vec![0u8; m * k * 2];
+                let mut b_raw = vec![0u8; k * n * 2];
+                self.read_va(device_idx, a_va, &mut a_raw)?;
+                self.read_va(device_idx, b_va, &mut b_raw)?;
+                let a: Vec<u16> = a_raw
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                let b: Vec<u16> = b_raw
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                let c = crate::compute_algos::tiled_gemm_f16_bf16_f32(&a, &b, m, n, k, mode, if tile == 0 { 16 } else { tile });
+                let mut c_raw = Vec::with_capacity(c.len() * 4);
+                for v in c {
+                    c_raw.extend_from_slice(&v.to_le_bytes());
+                }
+                self.write_va(device_idx, c_va, &c_raw)?;
+            }
+            crate::compute_algos::KERNEL_BLELLOCH_SCAN_U32 => {
+                if payload.len() < 24 {
+                    return Err(ZeResult::ErrorInvalidArgument);
+                }
+                let out_va = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+                let in_va = u64::from_le_bytes(payload[8..16].try_into().unwrap());
+                let n = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
+                let inclusive = u32::from_le_bytes(payload[20..24].try_into().unwrap()) != 0;
+                let mut in_raw = vec![0u8; n * 4];
+                self.read_va(device_idx, in_va, &mut in_raw)?;
+                let inp: Vec<u32> = in_raw
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                let out = crate::compute_algos::blelloch_scan_u32(&inp, inclusive);
+                let mut out_raw = Vec::with_capacity(out.len() * 4);
+                for v in out {
+                    out_raw.extend_from_slice(&v.to_le_bytes());
+                }
+                self.write_va(device_idx, out_va, &out_raw)?;
+            }
+            crate::compute_algos::KERNEL_RADIX_SORT_PASS_U32 => {
+                if payload.len() < 24 {
+                    return Err(ZeResult::ErrorInvalidArgument);
+                }
+                let out_va = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+                let in_va = u64::from_le_bytes(payload[8..16].try_into().unwrap());
+                let n = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
+                let shift = u32::from_le_bytes(payload[20..24].try_into().unwrap());
+                let mut in_raw = vec![0u8; n * 4];
+                self.read_va(device_idx, in_va, &mut in_raw)?;
+                let inp: Vec<u32> = in_raw
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                let out = crate::compute_algos::radix_sort_pass_u32(&inp, shift);
+                let mut out_raw = Vec::with_capacity(out.len() * 4);
+                for v in out {
+                    out_raw.extend_from_slice(&v.to_le_bytes());
+                }
+                self.write_va(device_idx, out_va, &out_raw)?;
+            }
+            crate::compute_algos::KERNEL_FLASH_ATTENTION_TILE_F32 => {
+                if payload.len() < 56 {
+                    return Err(ZeResult::ErrorInvalidArgument);
+                }
+                let o_va = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+                let q_va = u64::from_le_bytes(payload[8..16].try_into().unwrap());
+                let k_va = u64::from_le_bytes(payload[16..24].try_into().unwrap());
+                let v_va = u64::from_le_bytes(payload[24..32].try_into().unwrap());
+                let seq_q = u32::from_le_bytes(payload[32..36].try_into().unwrap()) as usize;
+                let seq_kv = u32::from_le_bytes(payload[36..40].try_into().unwrap()) as usize;
+                let head_dim = u32::from_le_bytes(payload[40..44].try_into().unwrap()) as usize;
+                let scale = f32::from_bits(u32::from_le_bytes(payload[44..48].try_into().unwrap()));
+                let tile_kv = u32::from_le_bytes(payload[48..52].try_into().unwrap()) as usize;
+                let causal = u32::from_le_bytes(payload[52..56].try_into().unwrap()) != 0;
+                let mut q_raw = vec![0u8; seq_q * head_dim * 4];
+                let mut k_raw = vec![0u8; seq_kv * head_dim * 4];
+                let mut v_raw = vec![0u8; seq_kv * head_dim * 4];
+                self.read_va(device_idx, q_va, &mut q_raw)?;
+                self.read_va(device_idx, k_va, &mut k_raw)?;
+                self.read_va(device_idx, v_va, &mut v_raw)?;
+                let to_f32 = |buf: &[u8]| -> Vec<f32> {
+                    buf.chunks_exact(4)
+                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                        .collect()
+                };
+                let o = crate::compute_algos::flash_attention_tile_f32(
+                    &to_f32(&q_raw),
+                    &to_f32(&k_raw),
+                    &to_f32(&v_raw),
+                    seq_q,
+                    seq_kv,
+                    head_dim,
+                    scale,
+                    if tile_kv == 0 { 16 } else { tile_kv },
+                    causal,
+                );
+                let mut o_raw = Vec::with_capacity(o.len() * 4);
+                for v in o {
+                    o_raw.extend_from_slice(&v.to_le_bytes());
+                }
+                self.write_va(device_idx, o_va, &o_raw)?;
+            }
+            crate::compute_algos::KERNEL_SHA256_BLOCKS => {
+                if payload.len() < 24 {
+                    return Err(ZeResult::ErrorInvalidArgument);
+                }
+                let out_va = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+                let in_va = u64::from_le_bytes(payload[8..16].try_into().unwrap());
+                let n_blocks = u32::from_le_bytes(payload[16..20].try_into().unwrap()) as usize;
+                let mut in_raw = vec![0u8; n_blocks * 64];
+                self.read_va(device_idx, in_va, &mut in_raw)?;
+                let out = crate::compute_algos::sha256_blocks(&in_raw, n_blocks);
+                self.write_va(device_idx, out_va, &out)?;
             }
             _ => {
                 // Unknown/custom ZEBin kernels still validate indirect payload fetch & walker fields
@@ -1645,7 +1778,7 @@ kernels:
         rt.ze_init(0).unwrap();
         let drv = rt.ze_driver_get().unwrap()[0];
         let devs = rt.ze_device_get(drv).unwrap();
-        assert_eq!(devs.len(), 16);
+        assert_eq!(devs.len(), 19);
 
         let expected = [
             ("D270", 0xD270u32, 160 * GIB, XE_VA_BITS_57, "LPDDR5X"),
@@ -1664,6 +1797,9 @@ kernels:
             ("Celestial", 0xE310, 24 * GIB, XE_VA_BITS_48, "GDDR7"),
             ("Xe3P Server", 0xE3C0, 288 * GIB, XE_VA_BITS_57, "HBM3e"),
             ("Xe3P Pro", 0xE3D0, 64 * GIB, XE_VA_BITS_57, "LPDDR5X"),
+            ("Iris", 0x9A49, 4 * GIB, XE_VA_BITS_48, "LPDDR5"),
+            ("A380", 0x56A5, 6 * GIB, XE_VA_BITS_48, "GDDR6"),
+            ("A580", 0x56A2, 8 * GIB, XE_VA_BITS_48, "GDDR6"),
         ];
         for (i, (needle, dev_id, vram, va_bits, mem_needle)) in expected.iter().enumerate() {
             let props = rt.ze_device_get_properties(devs[i]).unwrap();
@@ -1939,7 +2075,7 @@ kernels:
         rt.ze_init(0).unwrap();
         let drv = rt.ze_driver_get().unwrap()[0];
         let devs = rt.ze_device_get(drv).unwrap();
-        assert_eq!(devs.len(), 16);
+        assert_eq!(devs.len(), 19);
 
         let ctx = rt.ze_context_create(drv, &ZeContextDesc::default()).unwrap();
         let ddesc = ZeDeviceMemAllocDesc::default();
@@ -2802,5 +2938,413 @@ kernels:
             XE_VA_BITS_48,
             0xB580_0002,
         );
+    }
+
+    fn build_algos_zebin() -> Vec<u8> {
+        use crate::compute_algos::*;
+        let ze_info = r#"
+kernels:
+  - name: gemm_f16_bf16_f32
+    execution_env:
+      grf_count: 128
+      simd_size: 32
+      slm_size: 0
+      private_size: 0
+      has_barriers: false
+    payload_arguments:
+      - arg_type: arg_bypointer
+        arg_index: 0
+        offset: 0
+        size: 8
+        addrmode: stateless
+      - arg_type: arg_bypointer
+        arg_index: 1
+        offset: 8
+        size: 8
+        addrmode: stateless
+      - arg_type: arg_bypointer
+        arg_index: 2
+        offset: 16
+        size: 8
+        addrmode: stateless
+      - arg_type: arg_byvalue
+        arg_index: 3
+        offset: 24
+        size: 4
+        addrmode: stateless
+      - arg_type: arg_byvalue
+        arg_index: 4
+        offset: 28
+        size: 4
+        addrmode: stateless
+      - arg_type: arg_byvalue
+        arg_index: 5
+        offset: 32
+        size: 4
+        addrmode: stateless
+      - arg_type: arg_byvalue
+        arg_index: 6
+        offset: 36
+        size: 4
+        addrmode: stateless
+      - arg_type: arg_byvalue
+        arg_index: 7
+        offset: 40
+        size: 4
+        addrmode: stateless
+  - name: blelloch_scan_u32
+    execution_env:
+      grf_count: 128
+      simd_size: 32
+      slm_size: 0
+      private_size: 0
+      has_barriers: true
+    payload_arguments:
+      - arg_type: arg_bypointer
+        arg_index: 0
+        offset: 0
+        size: 8
+        addrmode: stateless
+      - arg_type: arg_bypointer
+        arg_index: 1
+        offset: 8
+        size: 8
+        addrmode: stateless
+      - arg_type: arg_byvalue
+        arg_index: 2
+        offset: 16
+        size: 4
+        addrmode: stateless
+      - arg_type: arg_byvalue
+        arg_index: 3
+        offset: 20
+        size: 4
+        addrmode: stateless
+  - name: radix_sort_pass_u32
+    execution_env:
+      grf_count: 128
+      simd_size: 32
+      slm_size: 0
+      private_size: 0
+      has_barriers: true
+    payload_arguments:
+      - arg_type: arg_bypointer
+        arg_index: 0
+        offset: 0
+        size: 8
+        addrmode: stateless
+      - arg_type: arg_bypointer
+        arg_index: 1
+        offset: 8
+        size: 8
+        addrmode: stateless
+      - arg_type: arg_byvalue
+        arg_index: 2
+        offset: 16
+        size: 4
+        addrmode: stateless
+      - arg_type: arg_byvalue
+        arg_index: 3
+        offset: 20
+        size: 4
+        addrmode: stateless
+  - name: flash_attention_tile_f32
+    execution_env:
+      grf_count: 128
+      simd_size: 32
+      slm_size: 0
+      private_size: 0
+      has_barriers: true
+    payload_arguments:
+      - arg_type: arg_bypointer
+        arg_index: 0
+        offset: 0
+        size: 8
+        addrmode: stateless
+      - arg_type: arg_bypointer
+        arg_index: 1
+        offset: 8
+        size: 8
+        addrmode: stateless
+      - arg_type: arg_bypointer
+        arg_index: 2
+        offset: 16
+        size: 8
+        addrmode: stateless
+      - arg_type: arg_bypointer
+        arg_index: 3
+        offset: 24
+        size: 8
+        addrmode: stateless
+      - arg_type: arg_byvalue
+        arg_index: 4
+        offset: 32
+        size: 4
+        addrmode: stateless
+      - arg_type: arg_byvalue
+        arg_index: 5
+        offset: 36
+        size: 4
+        addrmode: stateless
+      - arg_type: arg_byvalue
+        arg_index: 6
+        offset: 40
+        size: 4
+        addrmode: stateless
+      - arg_type: arg_byvalue
+        arg_index: 7
+        offset: 44
+        size: 4
+        addrmode: stateless
+      - arg_type: arg_byvalue
+        arg_index: 8
+        offset: 48
+        size: 4
+        addrmode: stateless
+      - arg_type: arg_byvalue
+        arg_index: 9
+        offset: 52
+        size: 4
+        addrmode: stateless
+  - name: sha256_blocks
+    execution_env:
+      grf_count: 128
+      simd_size: 32
+      slm_size: 0
+      private_size: 0
+      has_barriers: false
+    payload_arguments:
+      - arg_type: arg_bypointer
+        arg_index: 0
+        offset: 0
+        size: 8
+        addrmode: stateless
+      - arg_type: arg_bypointer
+        arg_index: 1
+        offset: 8
+        size: 8
+        addrmode: stateless
+      - arg_type: arg_byvalue
+        arg_index: 2
+        offset: 16
+        size: 4
+        addrmode: stateless
+      - arg_type: arg_byvalue
+        arg_index: 3
+        offset: 20
+        size: 4
+        addrmode: stateless
+"#;
+        ZeBinBuilder::new()
+            .add_kernel(KERNEL_GEMM_F16_BF16_F32, vec![0x61; 64])
+            .add_kernel(KERNEL_BLELLOCH_SCAN_U32, vec![0x61; 64])
+            .add_kernel(KERNEL_RADIX_SORT_PASS_U32, vec![0x61; 64])
+            .add_kernel(KERNEL_FLASH_ATTENTION_TILE_F32, vec![0x61; 64])
+            .add_kernel(KERNEL_SHA256_BLOCKS, vec![0x61; 64])
+            .ze_info(ze_info)
+            .build()
+    }
+
+    #[test]
+    fn test_virtual_xe_5_cross_vendor_algorithms_level_zero() {
+        use crate::compute_algos::*;
+
+        let mut rt = LevelZeroRuntime::new(VirtualXeBackend::default());
+        rt.ze_init(0).unwrap();
+        let drv = rt.ze_driver_get().unwrap()[0];
+        let slot = 4usize; // Arc B580 (Xe2 Battlemage, XMX DPAS)
+        let dev = rt.ze_device_get(drv).unwrap()[slot];
+        let ctx = rt.ze_context_create(drv, &ZeContextDesc::default()).unwrap();
+        let ddesc = ZeDeviceMemAllocDesc::default();
+        let q = rt.ze_command_queue_create(ctx, dev, &ZeCommandQueueDesc::default()).unwrap();
+        let cl = rt.ze_command_list_create(ctx, dev, &ZeCommandListDesc::default()).unwrap();
+        let module = rt.ze_module_create(ctx, dev, ZeModuleFormat::Native, &build_algos_zebin()).unwrap();
+        let g1 = ZeGroupCount { group_count_x: 1, group_count_y: 1, group_count_z: 1 };
+
+        // 1. Tiled FP16/BF16 -> FP32 GEMM
+        let (m, n, k) = (17usize, 19usize, 23usize);
+        let a_f32: Vec<f32> = (0..m * k).map(|i| ((i % 13) as f32 - 6.0) * 0.25).collect();
+        let b_f32: Vec<f32> = (0..k * n).map(|i| ((i % 11) as f32 - 5.0) * 0.25).collect();
+        let k_gemm = rt.ze_kernel_create(module, KERNEL_GEMM_F16_BF16_F32).unwrap();
+        rt.ze_kernel_set_group_size(k_gemm, 32, 1, 1).unwrap();
+        for &mode in &[GEMM_MODE_FP16, GEMM_MODE_BF16] {
+            let a_u16: Vec<u16> = a_f32.iter().map(|&v| if mode == GEMM_MODE_BF16 { f32_to_bf16(v) } else { f32_to_f16(v) }).collect();
+            let b_u16: Vec<u16> = b_f32.iter().map(|&v| if mode == GEMM_MODE_BF16 { f32_to_bf16(v) } else { f32_to_f16(v) }).collect();
+            let d_a = rt.ze_mem_alloc_device(ctx, &ddesc, (a_u16.len() * 2).max(4096) as u64, PAGE_4K, dev).unwrap();
+            let d_b = rt.ze_mem_alloc_device(ctx, &ddesc, (b_u16.len() * 2).max(4096) as u64, PAGE_4K, dev).unwrap();
+            let d_c = rt.ze_mem_alloc_device(ctx, &ddesc, (m * n * 4).max(4096) as u64, PAGE_4K, dev).unwrap();
+            rt.backend_mut().write_va(slot, d_a, &a_u16.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+            rt.backend_mut().write_va(slot, d_b, &b_u16.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+            rt.ze_kernel_set_argument_value(k_gemm, 0, &d_c.to_le_bytes()).unwrap();
+            rt.ze_kernel_set_argument_value(k_gemm, 1, &d_a.to_le_bytes()).unwrap();
+            rt.ze_kernel_set_argument_value(k_gemm, 2, &d_b.to_le_bytes()).unwrap();
+            rt.ze_kernel_set_argument_value(k_gemm, 3, &(m as u32).to_le_bytes()).unwrap();
+            rt.ze_kernel_set_argument_value(k_gemm, 4, &(n as u32).to_le_bytes()).unwrap();
+            rt.ze_kernel_set_argument_value(k_gemm, 5, &(k as u32).to_le_bytes()).unwrap();
+            rt.ze_kernel_set_argument_value(k_gemm, 6, &mode.to_le_bytes()).unwrap();
+            rt.ze_kernel_set_argument_value(k_gemm, 7, &8u32.to_le_bytes()).unwrap();
+            rt.ze_command_list_reset(cl).unwrap();
+            rt.ze_command_list_append_launch_kernel(cl, k_gemm, g1, None, &[]).unwrap();
+            rt.ze_command_list_close(cl).unwrap();
+            rt.ze_command_queue_execute_command_lists(q, &[cl], None).unwrap();
+            let mut out = vec![0u8; m * n * 4];
+            rt.backend_mut().read_va(slot, d_c, &mut out).unwrap();
+            let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            for i in 0..m {
+                for j in 0..n {
+                    let mut ref_v = 0.0f32;
+                    for kk in 0..k {
+                        let av = if mode == GEMM_MODE_BF16 { bf16_to_f32(a_u16[i * k + kk]) } else { f16_to_f32(a_u16[i * k + kk]) };
+                        let bv = if mode == GEMM_MODE_BF16 { bf16_to_f32(b_u16[kk * n + j]) } else { f16_to_f32(b_u16[kk * n + j]) };
+                        ref_v += av * bv;
+                    }
+                    assert!((got[i * n + j] - ref_v).abs() < 1e-4);
+                }
+            }
+            rt.ze_mem_free(ctx, d_a).unwrap();
+            rt.ze_mem_free(ctx, d_b).unwrap();
+            rt.ze_mem_free(ctx, d_c).unwrap();
+        }
+
+        // 2. Blelloch Parallel Prefix-Scan
+        let k_scan = rt.ze_kernel_create(module, KERNEL_BLELLOCH_SCAN_U32).unwrap();
+        rt.ze_kernel_set_group_size(k_scan, 32, 1, 1).unwrap();
+        let scan_in: Vec<u32> = (0..137u32).map(|i| (i * 7 + 3) % 29).collect();
+        let d_in = rt.ze_mem_alloc_device(ctx, &ddesc, 4096, PAGE_4K, dev).unwrap();
+        let d_out = rt.ze_mem_alloc_device(ctx, &ddesc, 4096, PAGE_4K, dev).unwrap();
+        rt.backend_mut().write_va(slot, d_in, &scan_in.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        for &incl in &[0u32, 1u32] {
+            rt.ze_kernel_set_argument_value(k_scan, 0, &d_out.to_le_bytes()).unwrap();
+            rt.ze_kernel_set_argument_value(k_scan, 1, &d_in.to_le_bytes()).unwrap();
+            rt.ze_kernel_set_argument_value(k_scan, 2, &(scan_in.len() as u32).to_le_bytes()).unwrap();
+            rt.ze_kernel_set_argument_value(k_scan, 3, &incl.to_le_bytes()).unwrap();
+            rt.ze_command_list_reset(cl).unwrap();
+            rt.ze_command_list_append_launch_kernel(cl, k_scan, g1, None, &[]).unwrap();
+            rt.ze_command_list_close(cl).unwrap();
+            rt.ze_command_queue_execute_command_lists(q, &[cl], None).unwrap();
+            let mut out = vec![0u8; scan_in.len() * 4];
+            rt.backend_mut().read_va(slot, d_out, &mut out).unwrap();
+            let got: Vec<u32> = out.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let mut sum = 0u32;
+            let expected: Vec<u32> = scan_in.iter().map(|&x| {
+                if incl != 0 { sum = sum.wrapping_add(x); sum } else { let r = sum; sum = sum.wrapping_add(x); r }
+            }).collect();
+            assert_eq!(got, expected);
+        }
+
+        // 3. 4-pass 8-bit Radix Sort
+        let k_radix = rt.ze_kernel_create(module, KERNEL_RADIX_SORT_PASS_U32).unwrap();
+        rt.ze_kernel_set_group_size(k_radix, 32, 1, 1).unwrap();
+        let sort_in: Vec<u32> = (0..193u32).map(|i| i.wrapping_mul(0x9E37_79B9) ^ 0xA5A5_5A5A).collect();
+        let mut sort_expected = sort_in.clone();
+        sort_expected.sort_unstable();
+        rt.backend_mut().write_va(slot, d_in, &sort_in.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        let (mut src_va, mut dst_va) = (d_in, d_out);
+        for shift in [0u32, 8, 16, 24] {
+            rt.ze_kernel_set_argument_value(k_radix, 0, &dst_va.to_le_bytes()).unwrap();
+            rt.ze_kernel_set_argument_value(k_radix, 1, &src_va.to_le_bytes()).unwrap();
+            rt.ze_kernel_set_argument_value(k_radix, 2, &(sort_in.len() as u32).to_le_bytes()).unwrap();
+            rt.ze_kernel_set_argument_value(k_radix, 3, &shift.to_le_bytes()).unwrap();
+            rt.ze_command_list_reset(cl).unwrap();
+            rt.ze_command_list_append_launch_kernel(cl, k_radix, g1, None, &[]).unwrap();
+            rt.ze_command_list_close(cl).unwrap();
+            rt.ze_command_queue_execute_command_lists(q, &[cl], None).unwrap();
+            core::mem::swap(&mut src_va, &mut dst_va);
+        }
+        let mut sort_out = vec![0u8; sort_in.len() * 4];
+        rt.backend_mut().read_va(slot, src_va, &mut sort_out).unwrap();
+        let got_sorted: Vec<u32> = sort_out.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(got_sorted, sort_expected);
+        rt.ze_mem_free(ctx, d_in).unwrap();
+        rt.ze_mem_free(ctx, d_out).unwrap();
+
+        // 4. Online-Softmax FlashAttention Tile Kernel
+        let k_fa = rt.ze_kernel_create(module, KERNEL_FLASH_ATTENTION_TILE_F32).unwrap();
+        rt.ze_kernel_set_group_size(k_fa, 32, 1, 1).unwrap();
+        let (seq_q, seq_kv, head_dim) = (12usize, 18usize, 8usize);
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let q_vec: Vec<f32> = (0..seq_q * head_dim).map(|i| ((i % 7) as f32 - 3.0) * 0.2).collect();
+        let kv_k: Vec<f32> = (0..seq_kv * head_dim).map(|i| ((i % 9) as f32 - 4.0) * 0.15).collect();
+        let kv_v: Vec<f32> = (0..seq_kv * head_dim).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect();
+        let d_q = rt.ze_mem_alloc_device(ctx, &ddesc, 4096, PAGE_4K, dev).unwrap();
+        let d_k = rt.ze_mem_alloc_device(ctx, &ddesc, 4096, PAGE_4K, dev).unwrap();
+        let d_v = rt.ze_mem_alloc_device(ctx, &ddesc, 4096, PAGE_4K, dev).unwrap();
+        let d_o = rt.ze_mem_alloc_device(ctx, &ddesc, 4096, PAGE_4K, dev).unwrap();
+        rt.backend_mut().write_va(slot, d_q, &q_vec.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        rt.backend_mut().write_va(slot, d_k, &kv_k.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        rt.backend_mut().write_va(slot, d_v, &kv_v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        for &causal in &[0u32, 1u32] {
+            rt.ze_kernel_set_argument_value(k_fa, 0, &d_o.to_le_bytes()).unwrap();
+            rt.ze_kernel_set_argument_value(k_fa, 1, &d_q.to_le_bytes()).unwrap();
+            rt.ze_kernel_set_argument_value(k_fa, 2, &d_k.to_le_bytes()).unwrap();
+            rt.ze_kernel_set_argument_value(k_fa, 3, &d_v.to_le_bytes()).unwrap();
+            rt.ze_kernel_set_argument_value(k_fa, 4, &(seq_q as u32).to_le_bytes()).unwrap();
+            rt.ze_kernel_set_argument_value(k_fa, 5, &(seq_kv as u32).to_le_bytes()).unwrap();
+            rt.ze_kernel_set_argument_value(k_fa, 6, &(head_dim as u32).to_le_bytes()).unwrap();
+            rt.ze_kernel_set_argument_value(k_fa, 7, &scale.to_bits().to_le_bytes()).unwrap();
+            rt.ze_kernel_set_argument_value(k_fa, 8, &5u32.to_le_bytes()).unwrap();
+            rt.ze_kernel_set_argument_value(k_fa, 9, &causal.to_le_bytes()).unwrap();
+            rt.ze_command_list_reset(cl).unwrap();
+            rt.ze_command_list_append_launch_kernel(cl, k_fa, g1, None, &[]).unwrap();
+            rt.ze_command_list_close(cl).unwrap();
+            rt.ze_command_queue_execute_command_lists(q, &[cl], None).unwrap();
+            let mut o_raw = vec![0u8; seq_q * head_dim * 4];
+            rt.backend_mut().read_va(slot, d_o, &mut o_raw).unwrap();
+            let got_o: Vec<f32> = o_raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            for i in 0..seq_q {
+                let mut scores = vec![f32::NEG_INFINITY; seq_kv];
+                let mut mx = f32::NEG_INFINITY;
+                for j in 0..seq_kv {
+                    if causal != 0 && j > i { continue; }
+                    let dot: f32 = (0..head_dim).map(|d| q_vec[i * head_dim + d] * kv_k[j * head_dim + d]).sum();
+                    scores[j] = dot * scale;
+                    mx = mx.max(scores[j]);
+                }
+                let exps: Vec<f32> = scores.iter().map(|&s| if s.is_finite() { (s - mx).exp() } else { 0.0 }).collect();
+                let denom: f32 = exps.iter().sum();
+                for d in 0..head_dim {
+                    let ref_o: f32 = (0..seq_kv).map(|j| exps[j] * kv_v[j * head_dim + d]).sum::<f32>() / denom;
+                    assert!((got_o[i * head_dim + d] - ref_o).abs() < 1e-5);
+                }
+            }
+        }
+        rt.ze_mem_free(ctx, d_q).unwrap();
+        rt.ze_mem_free(ctx, d_k).unwrap();
+        rt.ze_mem_free(ctx, d_v).unwrap();
+        rt.ze_mem_free(ctx, d_o).unwrap();
+
+        // 5. Parallel SHA-256 Block Hashing
+        let k_sha = rt.ze_kernel_create(module, KERNEL_SHA256_BLOCKS).unwrap();
+        rt.ze_kernel_set_group_size(k_sha, 32, 1, 1).unwrap();
+        let mut blocks = Vec::new();
+        blocks.extend_from_slice(&sha256_pad_single_block(b""));
+        blocks.extend_from_slice(&sha256_pad_single_block(b"abc"));
+        let d_sha_in = rt.ze_mem_alloc_device(ctx, &ddesc, 4096, PAGE_4K, dev).unwrap();
+        let d_sha_out = rt.ze_mem_alloc_device(ctx, &ddesc, 4096, PAGE_4K, dev).unwrap();
+        rt.backend_mut().write_va(slot, d_sha_in, &blocks).unwrap();
+        rt.ze_kernel_set_argument_value(k_sha, 0, &d_sha_out.to_le_bytes()).unwrap();
+        rt.ze_kernel_set_argument_value(k_sha, 1, &d_sha_in.to_le_bytes()).unwrap();
+        rt.ze_kernel_set_argument_value(k_sha, 2, &2u32.to_le_bytes()).unwrap();
+        rt.ze_kernel_set_argument_value(k_sha, 3, &0u32.to_le_bytes()).unwrap();
+        rt.ze_command_list_reset(cl).unwrap();
+        rt.ze_command_list_append_launch_kernel(cl, k_sha, g1, None, &[]).unwrap();
+        rt.ze_command_list_close(cl).unwrap();
+        rt.ze_command_queue_execute_command_lists(q, &[cl], None).unwrap();
+        let mut digests = [0u8; 64];
+        rt.backend_mut().read_va(slot, d_sha_out, &mut digests).unwrap();
+        assert_eq!(&digests[0..32], &[
+            0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+            0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+        ]);
+        assert_eq!(&digests[32..64], &[
+            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+            0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+        ]);
+        rt.ze_mem_free(ctx, d_sha_in).unwrap();
+        rt.ze_mem_free(ctx, d_sha_out).unwrap();
+        rt.ze_module_destroy(module).unwrap();
+        rt.ze_command_list_destroy(cl).unwrap();
+        rt.ze_command_queue_destroy(q).unwrap();
+        rt.ze_context_destroy(ctx).unwrap();
     }
 }

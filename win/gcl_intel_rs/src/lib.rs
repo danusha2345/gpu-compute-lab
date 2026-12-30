@@ -7,6 +7,7 @@
 //!   [`level_zero::MockXeBackend`], and safe runtime/scheduler supporting multi-GPU & >480 GiB VRAM.
 //! - [`ffi`]: C ABI Level Zero entry points (`zeInit`, `zeDriverGet`, `zeDeviceGet`, etc.).
 
+pub mod compute_algos;
 pub mod ffi;
 pub mod level_zero;
 pub mod prof;

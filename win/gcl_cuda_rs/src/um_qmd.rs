@@ -1,8 +1,19 @@
-//! Pure `no_std` user-mode QMDv3/CB0 batch node builder, Bloom filter, and P2P chunk helper.
+//! Pure `no_std` universal user-mode QMD v2.02 / v3.00 / v4.00+ / CB0 batch node
+//! builder, Bloom filter, and P2P chunk helper.
 //!
-//! Mirrors `win/gcl_kmdf/gcl_nvcuda.c` lines 787–862, 2587–2592, and 3764–3773 bit-for-bit.
+//! Matches `kernel/qmd_rs.rs` bitfield layouts across:
+//! - Turing (`sm_75`, `0x160..=0x16F`): QMD v2.02 (`0x0202`)
+//! - Ampere/Ada (`sm_80..89`, `0x170..=0x17F`, `0x190..=0x19F`): QMD v3.00 (`0x0300`, bit-for-bit identical)
+//! - Hopper/Blackwell DC (`sm_90/100`, `0x180..=0x18F`, `0x1A0..=0x1AF`): QMD v4.00 (`0x0400`)
+//! - Blackwell GB20x (`sm_120`, `0x1B0..=0x1BF`): QMD v4.01 (`0x0401`)
 
-use crate::qmd_v3::{apply_qmd_prefetch, smem_cfg_for_bytes};
+use crate::qmd_v3::{apply_qmd_prefetch, sass_version_for_boot0, smem_cfg_for_bytes};
+
+/// QMD hardware version encoded as `(major << 8) | minor` (matches `kernel/qmd_rs.rs`).
+pub const QMD_VER_V2_02: u32 = 0x0202;
+pub const QMD_VER_V3_00: u32 = 0x0300;
+pub const QMD_VER_V4_00: u32 = 0x0400;
+pub const QMD_VER_V4_01: u32 = 0x0401;
 
 const GCL_CB_MAX_BYTES: u32 = 65_536;
 const GCL_UM_CB0_HEADER_BYTES: usize = 0x160;
@@ -13,7 +24,54 @@ const fn nz1(v: u32) -> u32 {
     if v != 0 { v } else { 1 }
 }
 
-/// Complete description of one user-mode GPFIFO batch QMDv3 node.
+/// Determines hardware QMD `(major << 8) | minor` version from `NV_PMC_BOOT_0`.
+/// Mirrors `kernel/qmd_rs.rs::qmd_version_for_boot0` exactly.
+#[inline]
+pub const fn um_qmd_version_for_boot0(boot0: u32) -> u32 {
+    let chip = (boot0 >> 20) & 0x1FF;
+    if chip >= 0x160 && chip <= 0x16F {
+        QMD_VER_V2_02
+    } else if (chip >= 0x180 && chip <= 0x18F) || (chip >= 0x1A0 && chip <= 0x1AF) {
+        QMD_VER_V4_00
+    } else if chip >= 0x1B0 && chip <= 0x1BF {
+        QMD_VER_V4_01
+    } else {
+        QMD_VER_V3_00
+    }
+}
+
+/// Resolves QMD version from `boot0` (preferred) or `sass_ver` fallback when `boot0 == 0`.
+#[inline]
+pub const fn um_qmd_version_for_spec(boot0: u32, sass_ver: u32) -> u32 {
+    if boot0 != 0 {
+        um_qmd_version_for_boot0(boot0)
+    } else {
+        match sass_ver {
+            0x75 => QMD_VER_V2_02,
+            0x90 | 0xA0 => QMD_VER_V4_00,
+            0xC0 => QMD_VER_V4_01,
+            _ => QMD_VER_V3_00,
+        }
+    }
+}
+
+/// Encodes word 18 version/block-x header: `(major << 4) | (minor & 0xF) | (bx << 16)`.
+#[inline]
+const fn qmd_word18(ver: u32, bx: u32) -> u32 {
+    let major = (ver >> 8) & 0xF;
+    let minor = ver & 0xF;
+    (major << 4) | minor | (bx << 16)
+}
+
+/// C ABI export returning hardware QMD `(major << 8) | minor` version for `NV_PMC_BOOT_0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn gcl_cuda_rs_um_qmd_version_for_boot0(boot0: u32) -> u32 {
+    um_qmd_version_for_boot0(boot0)
+}
+
+/// Complete description of one user-mode GPFIFO batch QMD v2/v3/v4 node.
+/// `boot0` occupies the 4-byte slot immediately after `sass_ver` (previously
+/// implicit alignment padding), preserving exact 144-byte ABI size.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct UmQmdNodeSpec {
@@ -28,6 +86,7 @@ pub struct UmQmdNodeSpec {
     pub is_first: u32,
     pub is_last: u32,
     pub sass_ver: u32,
+    pub boot0: u32,
     pub cb0_va: u64,
     pub next_qmd_va: u64,
     pub sem_va: u64,
@@ -90,9 +149,15 @@ pub fn fill_um_cb0(
     true
 }
 
-/// Builds a 64-word user-mode batch QMDv3 descriptor matching `gcl_nvcuda.c:805-862`.
+/// Builds a 64-word user-mode batch QMD v2.02 / v3.00 / v4.00+ descriptor
+/// matching `kernel/qmd_rs.rs::build_qmd_universal`.
+/// On Ampere/Ada (QMD v3.00), output words `[0..64]` are bit-for-bit unchanged.
 pub fn build_um_qmd_node(qmd: &mut [u32; 64], spec: &UmQmdNodeSpec) {
     qmd.fill(0);
+
+    let ver = um_qmd_version_for_spec(spec.boot0, spec.sass_ver);
+    let is_v2 = ver == QMD_VER_V2_02;
+    let is_v4 = (ver >> 8) >= 4;
 
     let bx = nz1(spec.block[0]);
     let by = nz1(spec.block[1]);
@@ -125,14 +190,22 @@ pub fn build_um_qmd_node(qmd: &mut [u32; 64], spec: &UmQmdNodeSpec) {
     };
     qmd[11] = (if spec.is_last != 0 { 1u32 << 16 } else { 0 }) | (1u32 << 26);
     qmd[12] = gx;
-    qmd[13] = gy;
-    qmd[14] = gz;
+    if is_v2 {
+        // Turing QMD v2.02 packs 16-bit CTA_RASTER_HEIGHT (lo16) and CTA_RASTER_DEPTH (hi16) in word 13.
+        let gy16 = if gy > 0xFFFF { 0xFFFF } else { gy };
+        let gz16 = if gz > 0xFFFF { 0xFFFF } else { gz };
+        qmd[13] = (gy16 & 0xFFFF) | ((gz16 & 0xFFFF) << 16);
+        qmd[14] = 0;
+    } else {
+        qmd[13] = gy;
+        qmd[14] = gz;
+    }
     if spec.is_last == 0 && spec.next_qmd_va != 0 {
         qmd[15] = (spec.next_qmd_va >> 8) as u32;
         qmd[16] = 1u32 | (1u32 << 1) | (1u32 << 4);
     }
     qmd[17] = (smem_aligned & 0x3_FFFF) | (smem_cfg << 18) | (max_smem_cfg << 25);
-    qmd[18] = (3u32 << 4) | (bx << 16);
+    qmd[18] = qmd_word18(ver, bx);
     qmd[19] = by | (bz << 16);
     qmd[20] = 1u32 | (regs << 8) | (spec.target_smem_cfg << 17);
     qmd[23] = barriers << 27;
@@ -174,12 +247,24 @@ pub fn build_um_qmd_node(qmd: &mut [u32; 64], spec: &UmQmdNodeSpec) {
     } else {
         0
     };
-    qmd[51] = (if spec.sass_ver != 0 {
+    let resolved_sass = if spec.sass_ver != 0 {
         spec.sass_ver
+    } else if spec.boot0 != 0 {
+        sass_version_for_boot0(spec.boot0)
     } else {
         0x86
-    }) << 24;
-    apply_qmd_prefetch(qmd, spec.code_va, spec.code_bytes);
+    };
+    qmd[51] = resolved_sass << 24;
+    if is_v2 {
+        // Turing QMD v2.02 uses 32-bit PROGRAM_OFFSET in word 8 (no v3 prefetch field).
+        qmd[8] = spec.code_va as u32;
+    } else {
+        apply_qmd_prefetch(qmd, spec.code_va, spec.code_bytes);
+    }
+    if is_v4 {
+        // Hopper/Blackwell QMD v4.00+ default 1x1x1 cluster dimension (X=1, Y=1, Z=1).
+        qmd[52] = 1u32 | (1u32 << 8) | (1u32 << 16);
+    }
 }
 
 /// Inserts a 64-bit hash into the 128-bit 4-probe Bloom filter.
@@ -373,6 +458,7 @@ mod tests {
             is_first: 1,
             is_last: 0,
             sass_ver: 0x86,
+            boot0: 0,
             cb0_va: 0x80_4041_0000,
             next_qmd_va: 0x80_4049_1000,
             sem_va: 0x80_4040_C000,
@@ -553,5 +639,173 @@ mod tests {
         // 3. Same-device portable GPU VA is already mapped for dev 0 (returns 0).
         p.copy_from_slice(&0x0080_8021_0040u64.to_le_bytes());
         assert_eq!(translate_uva_host_params(&mut p, &kps, &pins, 0, host_lo, host_hi), 0);
+    }
+
+    #[test]
+    fn um_qmd_universal_v2_v3_v4_layouts() {
+        let base = UmQmdNodeSpec {
+            block: [128, 2, 1],
+            grid: [64, 4, 2],
+            shared_bytes: 16_384,
+            regs_packed: 48 | (2 << 8),
+            lmem_bytes: 512,
+            max_smem: 102_400,
+            target_smem_cfg: 17,
+            data_dirty: 1,
+            is_first: 1,
+            is_last: 1,
+            sass_ver: 0,
+            boot0: 0,
+            cb0_va: 0x80_4041_0000,
+            next_qmd_va: 0,
+            sem_va: 0x80_4040_C000,
+            sem_tag: 7,
+            code_bytes: 4096,
+            code_va: 0xBF_8060_0000,
+            cb2_va: 0,
+            cb2_bytes: 0,
+            cb3_bytes: 0,
+            cb3_va: 0,
+            cb4_va: 0,
+            cb4_bytes: 0,
+            cb0_size_bytes: 0,
+        };
+
+        // Version mapping matches kernel/qmd_rs.rs
+        assert_eq!(um_qmd_version_for_boot0(0x1620_00A1), QMD_VER_V2_02);
+        assert_eq!(um_qmd_version_for_boot0(0x1700_00A1), QMD_VER_V3_00);
+        assert_eq!(um_qmd_version_for_boot0(0x1720_00A1), QMD_VER_V3_00);
+        assert_eq!(um_qmd_version_for_boot0(0x1920_00A1), QMD_VER_V3_00);
+        assert_eq!(um_qmd_version_for_boot0(0x1800_00A1), QMD_VER_V4_00);
+        assert_eq!(um_qmd_version_for_boot0(0x1A00_00A1), QMD_VER_V4_00);
+        assert_eq!(um_qmd_version_for_boot0(0x1B20_00A1), QMD_VER_V4_01);
+        assert_eq!(gcl_cuda_rs_um_qmd_version_for_boot0(0x1640_00A1), 0x0202);
+        assert_eq!(gcl_cuda_rs_um_qmd_version_for_boot0(0x1B20_00A1), 0x0401);
+
+        // Turing QMD v2.02: word18=0x22|(bx<<16), packed gy|gz in word13, word14=0, word8=code_va lo32, no cluster word52
+        let mut s_v2 = base;
+        s_v2.boot0 = 0x1620_00A1;
+        s_v2.max_smem = 65_536;
+        let mut q2 = [0u32; 64];
+        build_um_qmd_node(&mut q2, &s_v2);
+        assert_eq!(q2[18], 0x22 | (128 << 16));
+        assert_eq!(q2[12], 64);
+        assert_eq!(q2[13], 4 | (2 << 16));
+        assert_eq!(q2[14], 0);
+        assert_eq!(q2[8], s_v2.code_va as u32);
+        assert_eq!(q2[51] >> 24, 0x75);
+        assert_eq!(q2[52], 0);
+
+        // Ampere/Ada QMD v3.00: word18=0x30|(bx<<16), 32-bit grid y/z, prefetch in word8, no cluster word52
+        for &(boot0, exp_sass) in &[
+            (0x1700_00A1u32, 0x80u32),
+            (0x1720_00A1, 0x86),
+            (0x1920_00A1, 0x89),
+        ] {
+            let mut s3 = base;
+            s3.boot0 = boot0;
+            let mut q3 = [0u32; 64];
+            build_um_qmd_node(&mut q3, &s3);
+            assert_eq!(q3[18], 0x30 | (128 << 16));
+            assert_eq!(q3[12], 64);
+            assert_eq!(q3[13], 4);
+            assert_eq!(q3[14], 2);
+            assert_eq!(q3[8], (s3.code_va >> 8) as u32);
+            assert_eq!(q3[51] >> 24, exp_sass);
+            assert_eq!(q3[52], 0);
+        }
+
+        // Hopper / Blackwell DC / Blackwell GB20x QMD v4.00/v4.01: word18=(4<<4)|minor|(bx<<16), cluster 1x1x1 in word52
+        for &(boot0, exp_minor, exp_sass) in &[
+            (0x1800_00A1u32, 0u32, 0x90u32),
+            (0x1A00_00A1, 0, 0xA0),
+            (0x1B20_00A1, 1, 0xC0),
+        ] {
+            let mut s4 = base;
+            s4.boot0 = boot0;
+            let mut q4 = [0u32; 64];
+            build_um_qmd_node(&mut q4, &s4);
+            assert_eq!(q4[18], (4 << 4) | exp_minor | (128 << 16));
+            assert_eq!(q4[12], 64);
+            assert_eq!(q4[13], 4);
+            assert_eq!(q4[14], 2);
+            assert_eq!(q4[8], (s4.code_va >> 8) as u32);
+            assert_eq!(q4[51] >> 24, exp_sass);
+            assert_eq!(q4[52], 1 | (1 << 8) | (1 << 16));
+        }
+    }
+
+    #[test]
+    fn um_qmd_v3_bit_exact_with_zero_boot0() {
+        // Explicit sass_ver=0x86 and boot0=0 must stay bit-for-bit identical to legacy QMD v3.00.
+        let spec = UmQmdNodeSpec {
+            block: [256, 1, 1],
+            grid: [10, 5, 3],
+            shared_bytes: 4096,
+            regs_packed: 32 | (1 << 8),
+            lmem_bytes: 0,
+            max_smem: 102_400,
+            target_smem_cfg: 17,
+            data_dirty: 0,
+            is_first: 1,
+            is_last: 1,
+            sass_ver: 0x86,
+            boot0: 0,
+            cb0_va: 0x80_4041_0000,
+            next_qmd_va: 0,
+            sem_va: 0x80_4040_C000,
+            sem_tag: 42,
+            code_bytes: 1024,
+            code_va: 0xBF_8060_0000,
+            cb2_va: 0,
+            cb2_bytes: 0,
+            cb3_bytes: 0,
+            cb3_va: 0,
+            cb4_va: 0,
+            cb4_bytes: 0,
+            cb0_size_bytes: 0,
+        };
+        let mut q_zero = [0u32; 64];
+        let mut q_amp = [0u32; 64];
+        build_um_qmd_node(&mut q_zero, &spec);
+        let mut s_amp = spec;
+        s_amp.boot0 = 0x1720_00A1;
+        build_um_qmd_node(&mut q_amp, &s_amp);
+        assert_eq!(q_zero, q_amp);
+    }
+
+    #[test]
+    fn um_qmd_v2_clamps_grid_yz_to_16bit() {
+        let spec = UmQmdNodeSpec {
+            block: [64, 1, 1],
+            grid: [1, 70_000, 99_999],
+            shared_bytes: 0,
+            regs_packed: 24,
+            lmem_bytes: 0,
+            max_smem: 65_536,
+            target_smem_cfg: 9,
+            data_dirty: 0,
+            is_first: 1,
+            is_last: 1,
+            sass_ver: 0x75,
+            boot0: 0x1640_00A1,
+            cb0_va: 0x80_4041_0000,
+            next_qmd_va: 0,
+            sem_va: 0,
+            sem_tag: 0,
+            code_bytes: 256,
+            code_va: 0xBF_8060_0100,
+            cb2_va: 0,
+            cb2_bytes: 0,
+            cb3_bytes: 0,
+            cb3_va: 0,
+            cb4_va: 0,
+            cb4_bytes: 0,
+            cb0_size_bytes: 0,
+        };
+        let mut q = [0u32; 64];
+        build_um_qmd_node(&mut q, &spec);
+        assert_eq!(q[13], 0xFFFF_FFFF);
+        assert_eq!(q[14], 0);
     }
 }

@@ -58,6 +58,153 @@ pub struct XeTileTopology {
 
 const _: () = assert!(core::mem::size_of::<XeTileTopology>() == 8);
 
+/// XMX DPAS systolic precision bitflags.
+pub const XE_XMX_NONE: u32 = 0;
+pub const XE_XMX_DPAS_FP16: u32 = 1 << 0;
+pub const XE_XMX_DPAS_BF16: u32 = 1 << 1;
+pub const XE_XMX_DPAS_INT8: u32 = 1 << 2;
+pub const XE_XMX_DPAS_TF32: u32 = 1 << 3;
+pub const XE_XMX_DPAS_FP8: u32 = 1 << 4;
+pub const XE_XMX_DPAS_FP4: u32 = 1 << 5;
+
+/// Maximum single BCS 2D matrix copy packet size (`16 GiB`).
+pub const XE_MAX_BCS_SINGLE_COPY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+/// Number of sequential BCS `MEM_COPY` packets required for a transfer (handles `>16 GiB` splits).
+#[inline]
+pub const fn xe_bcs_split_chunk_count(len_bytes: u64) -> u64 {
+    if len_bytes == 0 {
+        0
+    } else {
+        len_bytes.div_ceil(XE_MAX_BCS_SINGLE_COPY_BYTES)
+    }
+}
+
+/// Stepping, XMX DPAS systolic, and CCS/BCS ring capability profile (`#[repr(C)]`, 12 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct XeXmxAndRingCaps {
+    pub xmx_flags: u32,
+    pub ccs_engines: u8,
+    pub bcs_engines: u8,
+    pub max_simd_width: u8,
+    pub va_bits: u8,
+    pub supports_split_copy_over_16g: u8,
+    pub supports_xelink_p2p: u8,
+    pub _pad: [u8; 2],
+}
+
+const _: () = assert!(core::mem::size_of::<XeXmxAndRingCaps>() == 12);
+
+impl XeXmxAndRingCaps {
+    /// Resolve stepping/family string for diagnostics.
+    pub const fn stepping_name(device_id: u16) -> &'static str {
+        match device_id {
+            0x9a40..=0x9a78 | 0x4680..=0x46d4 | 0xa780..=0xa7ab => "TGL-XE-LP-B0",
+            0x56a5 => "DG2-G11-A380-B0",
+            0x56a2 => "DG2-G10-A580-C0",
+            0x56a0..=0x56a1 => "DG2-G10-A7XX-C0",
+            0x56b1 => "DG2-G12-PRO-A60-A0",
+            0x56c0..=0x56c2 => "ATS-M-FLEX-B0",
+            0x0bd5 | 0x0bd9 => "PVC-MAX1550-B0",
+            0x0bd0..=0x0bdf => "PVC-MAX1100-B0",
+            0xe20c => "BMG-G21-B570-A0",
+            0xe20b => "BMG-G21-B580-A0",
+            0xe211 => "BMG-G21-PRO-B60-A0",
+            0xe212 | 0xe223 => "BMG-G31-PRO-B70-A0",
+            0xe202..=0xe223 => "BMG-G21-A0",
+            0xb080..=0xb0bf | 0xe300..=0xe37f => "XE3-CELESTIAL-A0",
+            0xd270..=0xd27f | 0xe380..=0xe3bf => "XE3P-D270-A0",
+            0xe3c0..=0xe3ff => "XE3P-SERVER-PRO-A0",
+            _ => "XE-UNKNOWN",
+        }
+    }
+
+    /// Resolve XMX DPAS, CCS/BCS ring, and >16 GiB split-copy capabilities from PCI device ID.
+    pub const fn from_pci_device_id(device_id: u16) -> Self {
+        match device_id {
+            // Xe-LP (Iris Xe): DP4a only, no XMX systolic
+            0x9a40..=0x9a78 | 0x4680..=0x46d4 | 0xa780..=0xa7ab => Self {
+                xmx_flags: XE_XMX_NONE,
+                ccs_engines: 1,
+                bcs_engines: 1,
+                max_simd_width: 16,
+                va_bits: XE_VA_BITS_48,
+                supports_split_copy_over_16g: 1,
+                supports_xelink_p2p: 0,
+                _pad: [0; 2],
+            },
+            // Xe-HPG Alchemist (A380/A580/A750/A770/Pro A60) & Flex
+            0x5690..=0x56c2 => Self {
+                xmx_flags: XE_XMX_DPAS_FP16 | XE_XMX_DPAS_BF16 | XE_XMX_DPAS_INT8,
+                ccs_engines: if device_id == 0x56a5 || device_id == 0x56b1 { 2 } else { 4 },
+                bcs_engines: 2,
+                max_simd_width: 16,
+                va_bits: XE_VA_BITS_48,
+                supports_split_copy_over_16g: 1,
+                supports_xelink_p2p: 0,
+                _pad: [0; 2],
+            },
+            // Xe-HPC Ponte Vecchio (Max 1100 / 1550)
+            0x0bd0..=0x0bdf => Self {
+                xmx_flags: XE_XMX_DPAS_FP16 | XE_XMX_DPAS_BF16 | XE_XMX_DPAS_INT8 | XE_XMX_DPAS_TF32,
+                ccs_engines: if device_id == 0x0bd5 || device_id == 0x0bd9 { 8 } else { 4 },
+                bcs_engines: if device_id == 0x0bd5 || device_id == 0x0bd9 { 8 } else { 4 },
+                max_simd_width: 32,
+                va_bits: XE_VA_BITS_57,
+                supports_split_copy_over_16g: 1,
+                supports_xelink_p2p: 1,
+                _pad: [0; 2],
+            },
+            // Xe2-HPG Battlemage (B570 / B580 / Pro B60 / Pro B70)
+            0xe202..=0xe223 => Self {
+                xmx_flags: XE_XMX_DPAS_FP16
+                    | XE_XMX_DPAS_BF16
+                    | XE_XMX_DPAS_INT8
+                    | XE_XMX_DPAS_TF32,
+                ccs_engines: 4,
+                bcs_engines: 2,
+                max_simd_width: 32,
+                va_bits: XE_VA_BITS_48,
+                supports_split_copy_over_16g: 1,
+                supports_xelink_p2p: 0,
+                _pad: [0; 2],
+            },
+            // Xe3 Celestial (Xe3-HPG)
+            0xb080..=0xb0bf | 0xe300..=0xe37f => Self {
+                xmx_flags: XE_XMX_DPAS_FP16
+                    | XE_XMX_DPAS_BF16
+                    | XE_XMX_DPAS_INT8
+                    | XE_XMX_DPAS_TF32
+                    | XE_XMX_DPAS_FP8,
+                ccs_engines: 4,
+                bcs_engines: 2,
+                max_simd_width: 32,
+                va_bits: XE_VA_BITS_48,
+                supports_split_copy_over_16g: 1,
+                supports_xelink_p2p: 0,
+                _pad: [0; 2],
+            },
+            // Xe3P (D270 / Server / Pro)
+            _ => Self {
+                xmx_flags: XE_XMX_DPAS_FP16
+                    | XE_XMX_DPAS_BF16
+                    | XE_XMX_DPAS_INT8
+                    | XE_XMX_DPAS_TF32
+                    | XE_XMX_DPAS_FP8
+                    | XE_XMX_DPAS_FP4,
+                ccs_engines: if device_id == 0xe3c0 { 8 } else { 4 },
+                bcs_engines: if device_id == 0xe3c0 { 8 } else { 4 },
+                max_simd_width: 32,
+                va_bits: XE_VA_BITS_57,
+                supports_split_copy_over_16g: 1,
+                supports_xelink_p2p: 1,
+                _pad: [0; 2],
+            },
+        }
+    }
+}
+
 /// Hardware capability descriptor for Intel Xe compute architectures (`#[repr(C)]`, 24 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -432,16 +579,184 @@ impl XeDeviceCapabilities {
         }
     }
 
+    /// Xe-LP Iris Xe (`0x9A49`, Tiger Lake integrated, 48-bit VA, SIMD16, 96 EUs, no XMX).
+    pub const fn xe_lp_iris_xe() -> Self {
+        Self {
+            arch: XeArchGen::XeLp,
+            memory_kind: XeMemoryKind::Lpddr5x,
+            va_bits: XE_VA_BITS_48,
+            max_page_shift: XE_PAGE_SHIFT_2M as u8,
+            simd_width: 16,
+            has_xmx: 0,
+            full_rate_fp64: 0,
+            num_tiles: 1,
+            ccs_engines: 1,
+            bcs_engines: 1,
+            _pad: [0; 2],
+            vram_gib: 4,
+            topology: XeTileTopology {
+                num_tiles: 1,
+                slices_per_tile: 1,
+                subslices_per_slice: 6,
+                eus_per_subslice: 16,
+                threads_per_eu: 7,
+                supports_p2p_xelink: 0,
+                _pad: [0; 2],
+            },
+        }
+    }
+
+    /// Xe-HPG Alchemist Arc A380 (`0x56A5`, 6 GiB GDDR6, 48-bit VA, 8 Xe-cores / 128 EUs).
+    pub const fn xe_hpg_alchemist_a380() -> Self {
+        Self {
+            arch: XeArchGen::XeHpgAlchemist,
+            memory_kind: XeMemoryKind::Gddr6,
+            va_bits: XE_VA_BITS_48,
+            max_page_shift: XE_PAGE_SHIFT_2M as u8,
+            simd_width: 16,
+            has_xmx: 1,
+            full_rate_fp64: 0,
+            num_tiles: 1,
+            ccs_engines: 2,
+            bcs_engines: 2,
+            _pad: [0; 2],
+            vram_gib: 6,
+            topology: XeTileTopology {
+                num_tiles: 1,
+                slices_per_tile: 2,
+                subslices_per_slice: 4,
+                eus_per_subslice: 16,
+                threads_per_eu: 8,
+                supports_p2p_xelink: 0,
+                _pad: [0; 2],
+            },
+        }
+    }
+
+    /// Xe-HPG Alchemist Arc A580 (`0x56A2`, 8 GiB GDDR6, 48-bit VA, 24 Xe-cores / 384 EUs).
+    pub const fn xe_hpg_alchemist_a580() -> Self {
+        Self {
+            arch: XeArchGen::XeHpgAlchemist,
+            memory_kind: XeMemoryKind::Gddr6,
+            va_bits: XE_VA_BITS_48,
+            max_page_shift: XE_PAGE_SHIFT_2M as u8,
+            simd_width: 16,
+            has_xmx: 1,
+            full_rate_fp64: 0,
+            num_tiles: 1,
+            ccs_engines: 4,
+            bcs_engines: 2,
+            _pad: [0; 2],
+            vram_gib: 8,
+            topology: XeTileTopology {
+                num_tiles: 1,
+                slices_per_tile: 6,
+                subslices_per_slice: 4,
+                eus_per_subslice: 16,
+                threads_per_eu: 8,
+                supports_p2p_xelink: 0,
+                _pad: [0; 2],
+            },
+        }
+    }
+
+    /// Xe2 Battlemage Arc B570 (`0xE20C`, 10 GiB GDDR6, 48-bit VA, 18 Xe2-cores).
+    pub const fn xe2_battlemage_b570() -> Self {
+        Self {
+            arch: XeArchGen::Xe2Battlemage,
+            memory_kind: XeMemoryKind::Gddr6,
+            va_bits: XE_VA_BITS_48,
+            max_page_shift: XE_PAGE_SHIFT_2M as u8,
+            simd_width: 16,
+            has_xmx: 1,
+            full_rate_fp64: 0,
+            num_tiles: 1,
+            ccs_engines: 4,
+            bcs_engines: 2,
+            _pad: [0; 2],
+            vram_gib: 10,
+            topology: XeTileTopology {
+                num_tiles: 1,
+                slices_per_tile: 5,
+                subslices_per_slice: 4,
+                eus_per_subslice: 8,
+                threads_per_eu: 8,
+                supports_p2p_xelink: 0,
+                _pad: [0; 2],
+            },
+        }
+    }
+
+    /// Xe2 Battlemage Arc B580 (`0xE20B`, 12 GiB GDDR6, 48-bit VA, 20 Xe2-cores).
+    pub const fn xe2_battlemage_b580() -> Self {
+        Self {
+            arch: XeArchGen::Xe2Battlemage,
+            memory_kind: XeMemoryKind::Gddr6,
+            va_bits: XE_VA_BITS_48,
+            max_page_shift: XE_PAGE_SHIFT_2M as u8,
+            simd_width: 16,
+            has_xmx: 1,
+            full_rate_fp64: 0,
+            num_tiles: 1,
+            ccs_engines: 4,
+            bcs_engines: 2,
+            _pad: [0; 2],
+            vram_gib: 12,
+            topology: XeTileTopology {
+                num_tiles: 1,
+                slices_per_tile: 5,
+                subslices_per_slice: 4,
+                eus_per_subslice: 8,
+                threads_per_eu: 8,
+                supports_p2p_xelink: 0,
+                _pad: [0; 2],
+            },
+        }
+    }
+
+    /// Xe2 Battlemage Arc Pro B60 (`0xE211`, 24 GiB GDDR6, 48-bit VA, 20 Xe2-cores).
+    pub const fn xe2_battlemage_pro_b60() -> Self {
+        Self {
+            arch: XeArchGen::Xe2Battlemage,
+            memory_kind: XeMemoryKind::Gddr6,
+            va_bits: XE_VA_BITS_48,
+            max_page_shift: XE_PAGE_SHIFT_2M as u8,
+            simd_width: 16,
+            has_xmx: 1,
+            full_rate_fp64: 0,
+            num_tiles: 1,
+            ccs_engines: 4,
+            bcs_engines: 2,
+            _pad: [0; 2],
+            vram_gib: 24,
+            topology: XeTileTopology {
+                num_tiles: 1,
+                slices_per_tile: 5,
+                subslices_per_slice: 4,
+                eus_per_subslice: 8,
+                threads_per_eu: 8,
+                supports_p2p_xelink: 0,
+                _pad: [0; 2],
+            },
+        }
+    }
+
     /// Classify an Intel PCI device ID into its freestanding hardware capability profile.
     pub const fn from_pci_device_id(device_id: u16) -> Self {
         match device_id {
+            0x9a40..=0x9a78 | 0x4680..=0x46d4 | 0xa780..=0xa7ab => Self::xe_lp_iris_xe(),
             0x0bd5 | 0x0bd9 => Self::xe_hpc_max_1550(),
             0x0bd0..=0x0bdf => Self::xe_hpc_max_1100(),
             0x56c0 => Self::xe_flex_170(),
             0x56c1..=0x56c2 => Self::xe_flex_140(),
             0x56a0 => Self::xe_hpg_alchemist_a770(),
+            0x56a2 => Self::xe_hpg_alchemist_a580(),
+            0x56a5 => Self::xe_hpg_alchemist_a380(),
             0x56a1..=0x56af => Self::xe_hpg_alchemist_a750(),
             0x5690..=0x56bf => Self::xe_hpg_alchemist_pro_a60(),
+            0xe20b => Self::xe2_battlemage_b580(),
+            0xe20c => Self::xe2_battlemage_b570(),
+            0xe211 => Self::xe2_battlemage_pro_b60(),
             0xe202..=0xe223 => Self::xe2_battlemage_pro_b70(),
             0xb080..=0xb0bf | 0xe300..=0xe37f => Self::xe3_celestial_24g(),
             0xd270..=0xd27f | 0xe380..=0xe3bf => Self::xe3p_d270_480g(),
@@ -1822,6 +2137,56 @@ mod tests {
         assert_eq!(xe3p_pro.memory_kind, XeMemoryKind::Lpddr5x);
         assert_eq!(xe3p_pro.vram_gib, 64);
         assert!(xe3p_pro.supports_57bit_va());
+    }
+
+    #[test]
+    fn xe_lp_alchemist_battlemage_xe3_stepping_and_xmx_caps() {
+        assert_eq!(core::mem::size_of::<XeXmxAndRingCaps>(), 12);
+
+        let iris = XeDeviceCapabilities::from_pci_device_id(0x9a49);
+        assert_eq!(iris.arch, XeArchGen::XeLp);
+        assert_eq!(iris.has_xmx, 0);
+        assert_eq!(iris.total_eus(), 96);
+        let iris_xmx = XeXmxAndRingCaps::from_pci_device_id(0x9a49);
+        assert_eq!(iris_xmx.xmx_flags, XE_XMX_NONE);
+        assert_eq!(XeXmxAndRingCaps::stepping_name(0x9a49), "TGL-XE-LP-B0");
+
+        let a380 = XeDeviceCapabilities::from_pci_device_id(0x56a5);
+        assert_eq!(a380.arch, XeArchGen::XeHpgAlchemist);
+        assert_eq!(a380.vram_gib, 6);
+        assert_eq!(a380.total_eus(), 128);
+        let a580 = XeDeviceCapabilities::from_pci_device_id(0x56a2);
+        assert_eq!(a580.arch, XeArchGen::XeHpgAlchemist);
+        assert_eq!(a580.vram_gib, 8);
+        assert_eq!(a580.total_eus(), 384);
+        let alc_xmx = XeXmxAndRingCaps::from_pci_device_id(0x56a2);
+        assert_ne!(alc_xmx.xmx_flags & (XE_XMX_DPAS_FP16 | XE_XMX_DPAS_BF16 | XE_XMX_DPAS_INT8), 0);
+
+        let b570 = XeDeviceCapabilities::from_pci_device_id(0xe20c);
+        assert_eq!(b570.arch, XeArchGen::Xe2Battlemage);
+        assert_eq!(b570.vram_gib, 10);
+        let b580 = XeDeviceCapabilities::from_pci_device_id(0xe20b);
+        assert_eq!(b580.arch, XeArchGen::Xe2Battlemage);
+        assert_eq!(b580.vram_gib, 12);
+        let bmg_xmx = XeXmxAndRingCaps::from_pci_device_id(0xe20b);
+        assert_ne!(bmg_xmx.xmx_flags & XE_XMX_DPAS_TF32, 0);
+        assert_eq!(XeXmxAndRingCaps::stepping_name(0xe20b), "BMG-G21-B580-A0");
+        assert_eq!(XeXmxAndRingCaps::stepping_name(0xe20c), "BMG-G21-B570-A0");
+
+        let cel_xmx = XeXmxAndRingCaps::from_pci_device_id(0xe310);
+        assert_ne!(cel_xmx.xmx_flags & XE_XMX_DPAS_FP8, 0);
+        assert_eq!(XeXmxAndRingCaps::stepping_name(0xe310), "XE3-CELESTIAL-A0");
+
+        let xe3p_xmx = XeXmxAndRingCaps::from_pci_device_id(0xd270);
+        assert_ne!(xe3p_xmx.xmx_flags & (XE_XMX_DPAS_FP8 | XE_XMX_DPAS_FP4), 0);
+        assert_eq!(xe3p_xmx.va_bits, XE_VA_BITS_57);
+        assert_eq!(xe3p_xmx.supports_xelink_p2p, 1);
+
+        assert_eq!(xe_bcs_split_chunk_count(0), 0);
+        assert_eq!(xe_bcs_split_chunk_count(1024), 1);
+        assert_eq!(xe_bcs_split_chunk_count(XE_MAX_BCS_SINGLE_COPY_BYTES), 1);
+        assert_eq!(xe_bcs_split_chunk_count(XE_MAX_BCS_SINGLE_COPY_BYTES + 1), 2);
+        assert_eq!(xe_bcs_split_chunk_count(40 * 1024 * 1024 * 1024), 3);
     }
 
     #[test]

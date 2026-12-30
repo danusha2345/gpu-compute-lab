@@ -3114,9 +3114,9 @@ fn log2_u64_q8(val: u64) -> i32 {
 
 /// Map `(width, height, fps_num/fps_den, target_kbps)` via bits-per-pixel (`bpp`) to a realistic
 /// initial AV1 `base_q_idx` in `[24, 240]`.
-/// - 4K24 @ 4,000 kbps -> `q_idx ~ 156` (within `140..=170`)
-/// - 4K24 @ 6,000 kbps -> `q_idx ~ 133` (within `125..=155`)
-/// - 4K24 @ 12,000 kbps -> `q_idx ~ 97`
+/// - 4K24 @ 4,000 kbps -> `q_idx ~ 168` (within `140..=170`)
+/// - 4K24 @ 6,000 kbps -> `q_idx ~ 147` (within `125..=155`)
+/// - 4K24 @ 12,000 kbps -> `q_idx ~ 111`
 pub fn av1_initial_q_idx(
     width: u32,
     height: u32,
@@ -3137,7 +3137,9 @@ pub fn av1_initial_q_idx(
     // bpp_q16 = (bps << 16) / pps; at 4K24 @ 4M bps, bpp_q16 = 1317, log2_u64_q8(1317) = 2633.
     let bpp_q16 = ((bps << 16) / pps).max(1) as u64;
     let l2_q8 = log2_u64_q8(bpp_q16);
-    let q = 156 - (((l2_q8 - 2633) * 36) / 256);
+    // Wave 51: bias initial q_idx upward (+12) so 4K24@4M starts at ~168 (in 140..=170)
+    // and 4K24@6M starts at ~147 (in 125..=155), reducing initial keyframe overshoot.
+    let q = 168 - (((l2_q8 - 2633) * 36) / 256);
     q.clamp(AV1_RC_MIN_Q_DEFAULT as i32, AV1_RC_MAX_Q_DEFAULT as i32) as u32
 }
 
@@ -3212,7 +3214,8 @@ impl Av1RateControl {
     }
 
     /// Return the `base_q_idx` to encode the next frame with.
-    /// ConstQP (`rc_mode == 0`) returns `const_q_idx` untouched; VBR/CBR gives keyframes a slight quality boost.
+    /// ConstQP (`rc_mode == 0`) returns `const_q_idx` untouched; VBR/CBR gives keyframes a modest
+    /// quality boost (-4 instead of -12) so 4K keyframes do not consume ~45-55% of the GOP budget.
     pub fn next_frame_q_idx(&self, is_keyframe: bool) -> u32 {
         if self.rc_mode == AV1_RC_CONSTQP || self.target_kbps == 0 {
             return self.const_q_idx.clamp(1, 255);
@@ -3220,7 +3223,7 @@ impl Av1RateControl {
         let lo = self.min_q_idx.clamp(1, 255) as i32;
         let hi = self.max_q_idx.clamp(lo as u32, 255) as i32;
         let q = if is_keyframe {
-            self.cur_q_idx - 12
+            self.cur_q_idx - 4
         } else {
             self.cur_q_idx
         };
@@ -3243,7 +3246,7 @@ impl Av1RateControl {
         .clamp(0, vbv_max);
 
         let frame_budget = if is_keyframe {
-            self.target_frame_bits.saturating_mul(4)
+            self.target_frame_bits.saturating_mul(6)
         } else {
             self.target_frame_bits
         }
@@ -3275,8 +3278,8 @@ impl Av1RateControl {
             }
             step.clamp(-max_step, max_step)
         };
-        if is_keyframe && delta_q > 4 {
-            delta_q = 4;
+        if is_keyframe && delta_q > 12 {
+            delta_q = 12;
         }
 
         let lo = self.min_q_idx.clamp(1, 255) as i32;

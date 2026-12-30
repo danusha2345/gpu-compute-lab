@@ -1,6 +1,8 @@
-//! Freestanding (`no_std`-compatible, panic-free) AMD RDNA2/3/4 (GFX10.3/GFX11/GFX12) &
-//! CDNA2/3 (MI250X/MI300X/MI300A/MI325X, GFX90A/GFX942) hardware control layer:
+//! Freestanding (`no_std`-compatible, panic-free) AMD Vega20 (`gfx906`),
+//! CDNA1/2/3/4 (`gfx908`/`gfx90a`/`gfx942`/`gfx950`), and RDNA1/2/3/3.5/4
+//! (`gfx1010`/`gfx1030`/`gfx1100`/`gfx1150`/`gfx1200`/`gfx1201`) hardware control layer:
 //! - 4-level (48-bit) GPUVM page-table encoders/decoders supporting 4 KiB, 64 KiB, 2 MiB, and 1 GiB pages
+//! - Matrix-core (MFMA FP16/BF16/FP8/FP4, WMMA), XGMI P2P, and VCN2/3/4/5 media capability descriptors
 //! - HSA AQL 64-byte Kernel Dispatch & Barrier-AND packet builders
 //! - PM4 Type-3 compute ring packet builders (`SET_SH_REG`, `DISPATCH_DIRECT`, `RELEASE_MEM`, `WAIT_REG_MEM`)
 //! - SDMA v5/v6 DMA engine packet builders (`COPY` with 4 MiB chunk splitting, `CONST_FILL`, `FENCE`, `NOP`)
@@ -47,6 +49,11 @@ pub enum AmdArchGen {
     Rdna4 = 2,
     Cdna2 = 3,
     Cdna3 = 4,
+    Vega20 = 5,
+    Cdna1 = 6,
+    Cdna4 = 7,
+    Rdna1 = 8,
+    Rdna3_5 = 9,
 }
 
 /// Device memory technology for AMD discrete and data-center GPUs.
@@ -57,6 +64,221 @@ pub enum AmdMemoryKind {
     Hbm2e = 1,
     Hbm3 = 2,
     Hbm3e = 3,
+    Hbm2 = 4,
+    Lpddr5x = 5,
+}
+
+/// Matrix-core (MFMA / WMMA) capability bitflags.
+pub const AMD_MATRIX_NONE: u32 = 0;
+pub const AMD_MATRIX_MFMA_FP16: u32 = 1 << 0;
+pub const AMD_MATRIX_MFMA_BF16: u32 = 1 << 1;
+pub const AMD_MATRIX_MFMA_FP8: u32 = 1 << 2;
+pub const AMD_MATRIX_MFMA_FP4: u32 = 1 << 3;
+pub const AMD_MATRIX_MFMA_FP64: u32 = 1 << 4;
+pub const AMD_MATRIX_WMMA_FP16_BF16: u32 = 1 << 5;
+pub const AMD_MATRIX_WMMA_FP8: u32 = 1 << 6;
+pub const AMD_MATRIX_WMMA_FP4: u32 = 1 << 7;
+
+/// VCN media engine generation identifier.
+pub const AMD_VCN_NONE: u8 = 0;
+pub const AMD_VCN_2: u8 = 2;
+pub const AMD_VCN_3: u8 = 3;
+pub const AMD_VCN_4: u8 = 4;
+pub const AMD_VCN_5: u8 = 5;
+
+/// Extended ISA, matrix-core, XGMI, and VCN media capabilities (`#[repr(C)]`, 12 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmdIsaAndMediaCaps {
+    pub gfx_ip_major: u8,
+    pub gfx_ip_minor: u8,
+    pub gfx_ip_step: u8,
+    pub vcn_gen: u8,
+    pub sdma_gen: u8,
+    pub has_xgmi: u8,
+    pub supports_av1_encode: u8,
+    pub supports_aql_pm4: u8,
+    pub matrix_flags: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<AmdIsaAndMediaCaps>() == 12);
+
+impl AmdIsaAndMediaCaps {
+    /// Resolve canonical LLVM/HSACO target name (e.g. `"gfx942"`, `"gfx1201"`).
+    pub const fn gfx_isa_target(&self) -> &'static str {
+        match (self.gfx_ip_major, self.gfx_ip_minor, self.gfx_ip_step) {
+            (9, 0, 6) => "gfx906",
+            (9, 0, 8) => "gfx908",
+            (9, 0, 10) => "gfx90a",
+            (9, 4, 2) => "gfx942",
+            (9, 5, 0) => "gfx950",
+            (10, 1, 0) => "gfx1010",
+            (10, 3, 0) => "gfx1030",
+            (11, 0, 0) => "gfx1100",
+            (11, 0, 1) => "gfx1101",
+            (11, 5, 0) => "gfx1150",
+            (12, 0, 0) => "gfx1200",
+            (12, 0, 1) => "gfx1201",
+            _ => "gfx1100",
+        }
+    }
+
+    /// Resolve ISA/matrix/VCN/XGMI caps for an AMD PCI device ID (panic-free).
+    pub const fn from_pci_device_id(device_id: u16) -> Self {
+        match device_id {
+            // Vega20 (gfx906: MI50 / Radeon VII)
+            0x66a0..=0x66af => Self {
+                gfx_ip_major: 9,
+                gfx_ip_minor: 0,
+                gfx_ip_step: 6,
+                vcn_gen: AMD_VCN_NONE,
+                sdma_gen: 4,
+                has_xgmi: 1,
+                supports_av1_encode: 0,
+                supports_aql_pm4: 1,
+                matrix_flags: AMD_MATRIX_NONE,
+            },
+            // CDNA1 (gfx908: MI100)
+            0x738c | 0x738e => Self {
+                gfx_ip_major: 9,
+                gfx_ip_minor: 0,
+                gfx_ip_step: 8,
+                vcn_gen: AMD_VCN_NONE,
+                sdma_gen: 4,
+                has_xgmi: 1,
+                supports_av1_encode: 0,
+                supports_aql_pm4: 1,
+                matrix_flags: AMD_MATRIX_MFMA_FP16 | AMD_MATRIX_MFMA_BF16,
+            },
+            // CDNA2 (gfx90a: MI250X)
+            0x7408..=0x743f => Self {
+                gfx_ip_major: 9,
+                gfx_ip_minor: 0,
+                gfx_ip_step: 10,
+                vcn_gen: AMD_VCN_NONE,
+                sdma_gen: 5,
+                has_xgmi: 1,
+                supports_av1_encode: 0,
+                supports_aql_pm4: 1,
+                matrix_flags: AMD_MATRIX_MFMA_FP16 | AMD_MATRIX_MFMA_BF16 | AMD_MATRIX_MFMA_FP64,
+            },
+            // CDNA3 (gfx942: MI300A / MI300X / MI325X)
+            0x74a0..=0x74bf => Self {
+                gfx_ip_major: 9,
+                gfx_ip_minor: 4,
+                gfx_ip_step: 2,
+                vcn_gen: AMD_VCN_4,
+                sdma_gen: 5,
+                has_xgmi: 1,
+                supports_av1_encode: 0,
+                supports_aql_pm4: 1,
+                matrix_flags: AMD_MATRIX_MFMA_FP16
+                    | AMD_MATRIX_MFMA_BF16
+                    | AMD_MATRIX_MFMA_FP8
+                    | AMD_MATRIX_MFMA_FP64,
+            },
+            // CDNA4 (gfx950: MI350X / MI355X)
+            0x75a0..=0x75bf => Self {
+                gfx_ip_major: 9,
+                gfx_ip_minor: 5,
+                gfx_ip_step: 0,
+                vcn_gen: AMD_VCN_4,
+                sdma_gen: 5,
+                has_xgmi: 1,
+                supports_av1_encode: 0,
+                supports_aql_pm4: 1,
+                matrix_flags: AMD_MATRIX_MFMA_FP16
+                    | AMD_MATRIX_MFMA_BF16
+                    | AMD_MATRIX_MFMA_FP8
+                    | AMD_MATRIX_MFMA_FP4
+                    | AMD_MATRIX_MFMA_FP64,
+            },
+            // RDNA1 (gfx1010: RX 5700 XT)
+            0x7310..=0x731f => Self {
+                gfx_ip_major: 10,
+                gfx_ip_minor: 1,
+                gfx_ip_step: 0,
+                vcn_gen: AMD_VCN_2,
+                sdma_gen: 5,
+                has_xgmi: 0,
+                supports_av1_encode: 0,
+                supports_aql_pm4: 1,
+                matrix_flags: AMD_MATRIX_NONE,
+            },
+            // RDNA2 (gfx1030: RX 6800 / RX 6800 XT / RX 6900 XT)
+            0x73a0..=0x73ff => Self {
+                gfx_ip_major: 10,
+                gfx_ip_minor: 3,
+                gfx_ip_step: 0,
+                vcn_gen: AMD_VCN_3,
+                sdma_gen: 5,
+                has_xgmi: 0,
+                supports_av1_encode: 0,
+                supports_aql_pm4: 1,
+                matrix_flags: AMD_MATRIX_NONE,
+            },
+            // RDNA3 (gfx1101: RX 7800 XT / Navi 32)
+            0x7460..=0x748f => Self {
+                gfx_ip_major: 11,
+                gfx_ip_minor: 0,
+                gfx_ip_step: 1,
+                vcn_gen: AMD_VCN_4,
+                sdma_gen: 6,
+                has_xgmi: 0,
+                supports_av1_encode: 1,
+                supports_aql_pm4: 1,
+                matrix_flags: AMD_MATRIX_WMMA_FP16_BF16,
+            },
+            // RDNA3.5 (gfx1150: Radeon 890M / Strix Point)
+            0x150e..=0x150f | 0x1586 => Self {
+                gfx_ip_major: 11,
+                gfx_ip_minor: 5,
+                gfx_ip_step: 0,
+                vcn_gen: AMD_VCN_4,
+                sdma_gen: 6,
+                has_xgmi: 0,
+                supports_av1_encode: 1,
+                supports_aql_pm4: 1,
+                matrix_flags: AMD_MATRIX_WMMA_FP16_BF16,
+            },
+            // RDNA4 Navi 44 (gfx1200: RX 9060 / 9060 XT)
+            0x7590..=0x759f => Self {
+                gfx_ip_major: 12,
+                gfx_ip_minor: 0,
+                gfx_ip_step: 0,
+                vcn_gen: AMD_VCN_5,
+                sdma_gen: 7,
+                has_xgmi: 0,
+                supports_av1_encode: 1,
+                supports_aql_pm4: 1,
+                matrix_flags: AMD_MATRIX_WMMA_FP16_BF16 | AMD_MATRIX_WMMA_FP8 | AMD_MATRIX_WMMA_FP4,
+            },
+            // RDNA4 Navi 48 (gfx1201: RX 9070 / RX 9070 XT)
+            0x7550..=0x758f => Self {
+                gfx_ip_major: 12,
+                gfx_ip_minor: 0,
+                gfx_ip_step: 1,
+                vcn_gen: AMD_VCN_5,
+                sdma_gen: 7,
+                has_xgmi: 0,
+                supports_av1_encode: 1,
+                supports_aql_pm4: 1,
+                matrix_flags: AMD_MATRIX_WMMA_FP16_BF16 | AMD_MATRIX_WMMA_FP8 | AMD_MATRIX_WMMA_FP4,
+            },
+            // RDNA3 (gfx1100: RX 7900 XTX / Pro W7900)
+            _ => Self {
+                gfx_ip_major: 11,
+                gfx_ip_minor: 0,
+                gfx_ip_step: 0,
+                vcn_gen: AMD_VCN_4,
+                sdma_gen: 6,
+                has_xgmi: 0,
+                supports_av1_encode: 1,
+                supports_aql_pm4: 1,
+                matrix_flags: AMD_MATRIX_WMMA_FP16_BF16,
+            },
+        }
+    }
 }
 
 /// Multi-XCD / Shader Engine / CU hardware topology (`#[repr(C)]`, 8 bytes).
@@ -395,16 +617,212 @@ impl AmdDeviceCapabilities {
         }
     }
 
+    /// Vega20 Instinct MI50 / Radeon VII (`0x66A1`, GFX906, 32 GiB HBM2, 60 CUs, wave64, full-rate FP64, xGMI).
+    pub const fn vega20_mi50() -> Self {
+        Self {
+            arch: AmdArchGen::Vega20,
+            memory_kind: AmdMemoryKind::Hbm2,
+            va_bits: AMD_VA_BITS_48,
+            max_page_shift: AMD_PAGE_SHIFT_1G as u8,
+            wave_size: 64,
+            has_matrix_core: 0,
+            full_rate_fp64: 1,
+            num_xcds: 1,
+            compute_rings: 4,
+            sdma_engines: 2,
+            _pad: [0; 2],
+            vram_gib: 32,
+            topology: AmdComputeTopology {
+                num_xcds: 1,
+                ses_per_xcd: 4,
+                cus_per_se: 15,
+                simds_per_cu: 4,
+                wave_size: 64,
+                supports_xgmi: 1,
+                _pad: [0; 2],
+            },
+        }
+    }
+
+    /// CDNA1 Instinct MI100 (`0x738C`, GFX908, 32 GiB HBM2, 120 CUs, wave64, MFMA FP16/BF16, full-rate FP64, xGMI).
+    pub const fn cdna1_mi100() -> Self {
+        Self {
+            arch: AmdArchGen::Cdna1,
+            memory_kind: AmdMemoryKind::Hbm2,
+            va_bits: AMD_VA_BITS_48,
+            max_page_shift: AMD_PAGE_SHIFT_1G as u8,
+            wave_size: 64,
+            has_matrix_core: 1, // MFMA
+            full_rate_fp64: 1,
+            num_xcds: 1,
+            compute_rings: 8,
+            sdma_engines: 8,
+            _pad: [0; 2],
+            vram_gib: 32,
+            topology: AmdComputeTopology {
+                num_xcds: 1,
+                ses_per_xcd: 8,
+                cus_per_se: 15,
+                simds_per_cu: 4,
+                wave_size: 64,
+                supports_xgmi: 1,
+                _pad: [0; 2],
+            },
+        }
+    }
+
+    /// CDNA4 Instinct MI350X (`0x75A0`, GFX950, 288 GiB HBM3e, 8 XCDs / 256 CUs, wave64, MFMA FP16/BF16/FP8/FP4, xGMI).
+    pub const fn cdna4_mi350x() -> Self {
+        Self {
+            arch: AmdArchGen::Cdna4,
+            memory_kind: AmdMemoryKind::Hbm3e,
+            va_bits: AMD_VA_BITS_48,
+            max_page_shift: AMD_PAGE_SHIFT_1G as u8,
+            wave_size: 64,
+            has_matrix_core: 1, // MFMA v4 (FP4/FP6/FP8/BF16/FP16)
+            full_rate_fp64: 1,
+            num_xcds: 8,
+            compute_rings: 8,
+            sdma_engines: 16,
+            _pad: [0; 2],
+            vram_gib: 288,
+            topology: AmdComputeTopology {
+                num_xcds: 8,
+                ses_per_xcd: 2,
+                cus_per_se: 16,
+                simds_per_cu: 4,
+                wave_size: 64,
+                supports_xgmi: 1,
+                _pad: [0; 2],
+            },
+        }
+    }
+
+    /// RDNA1 Radeon RX 5700 XT (`0x731F`, GFX1010, 8 GiB GDDR6, 40 CUs, wave32).
+    pub const fn rdna1_rx_5700_xt() -> Self {
+        Self {
+            arch: AmdArchGen::Rdna1,
+            memory_kind: AmdMemoryKind::Gddr6,
+            va_bits: AMD_VA_BITS_48,
+            max_page_shift: AMD_PAGE_SHIFT_2M as u8,
+            wave_size: 32,
+            has_matrix_core: 0,
+            full_rate_fp64: 0,
+            num_xcds: 1,
+            compute_rings: 2,
+            sdma_engines: 2,
+            _pad: [0; 2],
+            vram_gib: 8,
+            topology: AmdComputeTopology {
+                num_xcds: 1,
+                ses_per_xcd: 2,
+                cus_per_se: 20,
+                simds_per_cu: 2,
+                wave_size: 32,
+                supports_xgmi: 0,
+                _pad: [0; 2],
+            },
+        }
+    }
+
+    /// RDNA2 Radeon RX 6800 (`0x73A5`, GFX1030, 16 GiB GDDR6, 60 CUs, wave32).
+    pub const fn rdna2_rx_6800() -> Self {
+        Self {
+            arch: AmdArchGen::Rdna2,
+            memory_kind: AmdMemoryKind::Gddr6,
+            va_bits: AMD_VA_BITS_48,
+            max_page_shift: AMD_PAGE_SHIFT_2M as u8,
+            wave_size: 32,
+            has_matrix_core: 0,
+            full_rate_fp64: 0,
+            num_xcds: 1,
+            compute_rings: 2,
+            sdma_engines: 2,
+            _pad: [0; 2],
+            vram_gib: 16,
+            topology: AmdComputeTopology {
+                num_xcds: 1,
+                ses_per_xcd: 3,
+                cus_per_se: 20,
+                simds_per_cu: 2,
+                wave_size: 32,
+                supports_xgmi: 0,
+                _pad: [0; 2],
+            },
+        }
+    }
+
+    /// RDNA3.5 Radeon 890M (`0x150E`, GFX1150 Strix Point APU, 16 GiB LPDDR5X shared, 16 CUs, wave32, WMMA, VCN4).
+    pub const fn rdna3_5_radeon_890m() -> Self {
+        Self {
+            arch: AmdArchGen::Rdna3_5,
+            memory_kind: AmdMemoryKind::Lpddr5x,
+            va_bits: AMD_VA_BITS_48,
+            max_page_shift: AMD_PAGE_SHIFT_2M as u8,
+            wave_size: 32,
+            has_matrix_core: 1, // WMMA
+            full_rate_fp64: 0,
+            num_xcds: 1,
+            compute_rings: 2,
+            sdma_engines: 1,
+            _pad: [0; 2],
+            vram_gib: 16,
+            topology: AmdComputeTopology {
+                num_xcds: 1,
+                ses_per_xcd: 1,
+                cus_per_se: 16,
+                simds_per_cu: 2,
+                wave_size: 32,
+                supports_xgmi: 0,
+                _pad: [0; 2],
+            },
+        }
+    }
+
+    /// RDNA4 Radeon RX 9060 XT (`0x7590`, Navi 44 GFX1200, 16 GiB GDDR6, 32 CUs, wave32, WMMA v2, VCN5).
+    pub const fn rdna4_rx_9060_xt() -> Self {
+        Self {
+            arch: AmdArchGen::Rdna4,
+            memory_kind: AmdMemoryKind::Gddr6,
+            va_bits: AMD_VA_BITS_48,
+            max_page_shift: AMD_PAGE_SHIFT_2M as u8,
+            wave_size: 32,
+            has_matrix_core: 1,
+            full_rate_fp64: 0,
+            num_xcds: 1,
+            compute_rings: 2,
+            sdma_engines: 2,
+            _pad: [0; 2],
+            vram_gib: 16,
+            topology: AmdComputeTopology {
+                num_xcds: 1,
+                ses_per_xcd: 2,
+                cus_per_se: 16,
+                simds_per_cu: 2,
+                wave_size: 32,
+                supports_xgmi: 0,
+                _pad: [0; 2],
+            },
+        }
+    }
+
     /// Classify an AMD PCI device ID into its freestanding hardware capability profile.
     pub const fn from_pci_device_id(device_id: u16) -> Self {
         match device_id {
+            0x66a0..=0x66af => Self::vega20_mi50(),
+            0x7310..=0x731f => Self::rdna1_rx_5700_xt(),
+            0x738c | 0x738e => Self::cdna1_mi100(),
+            0x73a5 => Self::rdna2_rx_6800(),
             0x73a0..=0x73ff => Self::rdna2_rx_6900_xt(),
+            0x150e..=0x150f | 0x1586 => Self::rdna3_5_radeon_890m(),
             0x7448 => Self::rdna3_pro_w7900(),
             0x744c => Self::rdna3_rx_7900_xtx(),
             0x7460..=0x748f => Self::rdna3_rx_7800_xt(),
             0x7440..=0x745f => Self::rdna3_rx_7900_xtx(),
             0x7550 => Self::rdna4_rx_9070_xt(),
-            0x7551..=0x759f => Self::rdna4_rx_9070(),
+            0x7590..=0x759f => Self::rdna4_rx_9060_xt(),
+            0x7551..=0x758f => Self::rdna4_rx_9070(),
+            0x75a0..=0x75bf => Self::cdna4_mi350x(),
             0x7408..=0x743f => Self::cdna2_mi250x(),
             0x74a0 => Self::cdna3_mi300a(),
             0x74a1 => Self::cdna3_mi300x(),
@@ -973,6 +1391,80 @@ mod tests {
         let mi325x = AmdDeviceCapabilities::from_pci_device_id(0x74A5);
         assert_eq!(mi325x.memory_kind, AmdMemoryKind::Hbm3e);
         assert_eq!(mi325x.vram_gib, 256);
+    }
+
+    #[test]
+    fn amd_all_generations_vega20_cdna1_4_rdna1_4_isa_and_media_caps() {
+        assert_eq!(core::mem::size_of::<AmdIsaAndMediaCaps>(), 12);
+
+        let vega20 = AmdDeviceCapabilities::from_pci_device_id(0x66A1);
+        assert_eq!(vega20.arch, AmdArchGen::Vega20);
+        assert_eq!(vega20.memory_kind, AmdMemoryKind::Hbm2);
+        assert_eq!(vega20.total_cus(), 60);
+        assert_eq!(vega20.wave_size, 64);
+        assert_eq!(vega20.topology.supports_xgmi, 1);
+        let v_isa = AmdIsaAndMediaCaps::from_pci_device_id(0x66A1);
+        assert_eq!(v_isa.gfx_isa_target(), "gfx906");
+
+        let mi100 = AmdDeviceCapabilities::from_pci_device_id(0x738C);
+        assert_eq!(mi100.arch, AmdArchGen::Cdna1);
+        assert_eq!(mi100.total_cus(), 120);
+        assert_eq!(mi100.has_matrix_core, 1);
+        let c1_isa = AmdIsaAndMediaCaps::from_pci_device_id(0x738C);
+        assert_eq!(c1_isa.gfx_isa_target(), "gfx908");
+        assert_ne!(c1_isa.matrix_flags & (AMD_MATRIX_MFMA_FP16 | AMD_MATRIX_MFMA_BF16), 0);
+
+        let mi250x = AmdDeviceCapabilities::from_pci_device_id(0x740C);
+        assert_eq!(mi250x.arch, AmdArchGen::Cdna2);
+        assert_eq!(mi250x.total_cus(), 220);
+        assert_eq!(AmdIsaAndMediaCaps::from_pci_device_id(0x740C).gfx_isa_target(), "gfx90a");
+
+        let c3_isa = AmdIsaAndMediaCaps::from_pci_device_id(0x74A1);
+        assert_eq!(c3_isa.gfx_isa_target(), "gfx942");
+        assert_ne!(c3_isa.matrix_flags & AMD_MATRIX_MFMA_FP8, 0);
+        assert_eq!(c3_isa.vcn_gen, AMD_VCN_4);
+
+        let mi350x = AmdDeviceCapabilities::from_pci_device_id(0x75A0);
+        assert_eq!(mi350x.arch, AmdArchGen::Cdna4);
+        assert_eq!(mi350x.memory_kind, AmdMemoryKind::Hbm3e);
+        assert_eq!(mi350x.vram_gib, 288);
+        assert_eq!(mi350x.total_cus(), 256);
+        assert_eq!(mi350x.topology.supports_xgmi, 1);
+        let c4_isa = AmdIsaAndMediaCaps::from_pci_device_id(0x75A0);
+        assert_eq!(c4_isa.gfx_isa_target(), "gfx950");
+        assert_ne!(c4_isa.matrix_flags & AMD_MATRIX_MFMA_FP4, 0);
+        assert_ne!(c4_isa.matrix_flags & AMD_MATRIX_MFMA_FP8, 0);
+
+        let rx5700 = AmdDeviceCapabilities::from_pci_device_id(0x731F);
+        assert_eq!(rx5700.arch, AmdArchGen::Rdna1);
+        assert_eq!(rx5700.total_cus(), 40);
+        assert_eq!(rx5700.wave_size, 32);
+        assert_eq!(AmdIsaAndMediaCaps::from_pci_device_id(0x731F).gfx_isa_target(), "gfx1010");
+
+        let rx6800 = AmdDeviceCapabilities::from_pci_device_id(0x73A5);
+        assert_eq!(rx6800.arch, AmdArchGen::Rdna2);
+        assert_eq!(rx6800.total_cus(), 60);
+        assert_eq!(AmdIsaAndMediaCaps::from_pci_device_id(0x73BF).gfx_isa_target(), "gfx1030");
+
+        let r890m = AmdDeviceCapabilities::from_pci_device_id(0x150E);
+        assert_eq!(r890m.arch, AmdArchGen::Rdna3_5);
+        assert_eq!(r890m.memory_kind, AmdMemoryKind::Lpddr5x);
+        assert_eq!(r890m.total_cus(), 16);
+        let r35_isa = AmdIsaAndMediaCaps::from_pci_device_id(0x150E);
+        assert_eq!(r35_isa.gfx_isa_target(), "gfx1150");
+        assert_eq!(r35_isa.vcn_gen, AMD_VCN_4);
+        assert_eq!(r35_isa.supports_av1_encode, 1);
+
+        let rx9060 = AmdDeviceCapabilities::from_pci_device_id(0x7590);
+        assert_eq!(rx9060.arch, AmdArchGen::Rdna4);
+        assert_eq!(rx9060.total_cus(), 32);
+        let r4_00_isa = AmdIsaAndMediaCaps::from_pci_device_id(0x7590);
+        assert_eq!(r4_00_isa.gfx_isa_target(), "gfx1200");
+        assert_eq!(r4_00_isa.vcn_gen, AMD_VCN_5);
+        assert_ne!(r4_00_isa.matrix_flags & AMD_MATRIX_WMMA_FP8, 0);
+        let r4_01_isa = AmdIsaAndMediaCaps::from_pci_device_id(0x7550);
+        assert_eq!(r4_01_isa.gfx_isa_target(), "gfx1201");
+        assert_eq!(r4_01_isa.vcn_gen, AMD_VCN_5);
     }
 
     #[test]

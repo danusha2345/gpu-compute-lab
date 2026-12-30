@@ -458,15 +458,23 @@ pub struct VirtualAmdBackend {
 }
 
 impl Default for VirtualAmdBackend {
-    /// Default 8-GPU virtual AMD fleet covering RDNA3, RDNA4, and CDNA3:
-    /// - 0: AMD Radeon RX 7900 XTX (`0x744C`, RDNA3, 24 GiB GDDR6, wave32)
-    /// - 1: AMD Radeon Pro W7900 (`0x7448`, RDNA3, 48 GiB GDDR6, wave32)
-    /// - 2: AMD Radeon RX 7800 XT (`0x747E`, RDNA3, 16 GiB GDDR6, wave32)
-    /// - 3: AMD Radeon RX 9070 XT (`0x7550`, RDNA4, 16 GiB GDDR6, wave32)
-    /// - 4: AMD Radeon RX 9070 (`0x7551`, RDNA4, 16 GiB GDDR6, wave32)
-    /// - 5: AMD Instinct MI300X (`0x74A1`, CDNA3, 192 GiB HBM3, 8 XCDs / 304 CUs, wave64, xGMI)
-    /// - 6: AMD Instinct MI300A (`0x74A0`, CDNA3, 128 GiB HBM3, 6 XCDs / 228 CUs, wave64, xGMI)
-    /// - 7: AMD Instinct MI325X (`0x74A5`, CDNA3, 256 GiB HBM3e, 8 XCDs / 304 CUs, wave64, xGMI)
+    /// Default 16-GPU virtual AMD fleet covering Vega20, CDNA1..4, and RDNA1..4:
+    /// - 0: AMD Radeon RX 7900 XTX (`0x744C`, RDNA3 gfx1100, 24 GiB GDDR6, wave32)
+    /// - 1: AMD Radeon Pro W7900 (`0x7448`, RDNA3 gfx1100, 48 GiB GDDR6, wave32)
+    /// - 2: AMD Radeon RX 7800 XT (`0x747E`, RDNA3 gfx1101, 16 GiB GDDR6, wave32)
+    /// - 3: AMD Radeon RX 9070 XT (`0x7550`, RDNA4 gfx1201, 16 GiB GDDR6, wave32)
+    /// - 4: AMD Radeon RX 9070 (`0x7551`, RDNA4 gfx1201, 16 GiB GDDR6, wave32)
+    /// - 5: AMD Instinct MI300X (`0x74A1`, CDNA3 gfx942, 192 GiB HBM3, 8 XCDs / 304 CUs, wave64, xGMI)
+    /// - 6: AMD Instinct MI300A (`0x74A0`, CDNA3 gfx942, 128 GiB HBM3, 6 XCDs / 228 CUs, wave64, xGMI)
+    /// - 7: AMD Instinct MI325X (`0x74A5`, CDNA3 gfx942, 256 GiB HBM3e, 8 XCDs / 304 CUs, wave64, xGMI)
+    /// - 8: AMD Instinct MI50 / Radeon VII (`0x66A1`, Vega20 gfx906, 32 GiB HBM2, 60 CUs, wave64, xGMI)
+    /// - 9: AMD Instinct MI100 (`0x738C`, CDNA1 gfx908, 32 GiB HBM2, 120 CUs, wave64, xGMI)
+    /// - 10: AMD Instinct MI250X (`0x740C`, CDNA2 gfx90a, 128 GiB HBM2e, 220 CUs, wave64, xGMI)
+    /// - 11: AMD Instinct MI350X (`0x75A0`, CDNA4 gfx950, 288 GiB HBM3e, 256 CUs, wave64, xGMI)
+    /// - 12: AMD Radeon RX 5700 XT (`0x731F`, RDNA1 gfx1010, 8 GiB GDDR6, 40 CUs, wave32)
+    /// - 13: AMD Radeon RX 6900 XT (`0x73BF`, RDNA2 gfx1030, 16 GiB GDDR6, 80 CUs, wave32)
+    /// - 14: AMD Radeon 890M (`0x150E`, RDNA3.5 gfx1150, 16 GiB LPDDR5X, 16 CUs, wave32)
+    /// - 15: AMD Radeon RX 9060 XT (`0x7590`, RDNA4 gfx1200, 16 GiB GDDR6, 32 CUs, wave32)
     fn default() -> Self {
         Self::with_devices(vec![
             AmdDeviceDescriptor::rx_7900_xtx(0),
@@ -477,6 +485,14 @@ impl Default for VirtualAmdBackend {
             AmdDeviceDescriptor::mi300x(5),
             AmdDeviceDescriptor::mi300a(6),
             AmdDeviceDescriptor::mi325x(7),
+            AmdDeviceDescriptor::mi50(8),
+            AmdDeviceDescriptor::mi100(9),
+            AmdDeviceDescriptor::mi250x(10),
+            AmdDeviceDescriptor::mi350x(11),
+            AmdDeviceDescriptor::rx_5700_xt(12),
+            AmdDeviceDescriptor::rx_6900_xt(13),
+            AmdDeviceDescriptor::radeon_890m(14),
+            AmdDeviceDescriptor::rx_9060_xt(15),
         ])
     }
 }
@@ -764,6 +780,128 @@ impl VirtualAmdBackend {
                     out_raw[i * 4..i * 4 + 4].copy_from_slice(&av.wrapping_add(bv).to_le_bytes());
                 }
                 self.write_va(device_idx, dst_va, &out_raw)?;
+            }
+            crate::compute_algos::KERNEL_GEMM_F16_BF16_F32 => {
+                let mut ka = [0u8; 44];
+                self.read_va(device_idx, spec.kernarg_address, &mut ka)?;
+                let c_va = u64::from_le_bytes(ka[0..8].try_into().unwrap());
+                let a_va = u64::from_le_bytes(ka[8..16].try_into().unwrap());
+                let b_va = u64::from_le_bytes(ka[16..24].try_into().unwrap());
+                let m = u32::from_le_bytes(ka[24..28].try_into().unwrap()) as usize;
+                let n = u32::from_le_bytes(ka[28..32].try_into().unwrap()) as usize;
+                let k = u32::from_le_bytes(ka[32..36].try_into().unwrap()) as usize;
+                let mode = u32::from_le_bytes(ka[36..40].try_into().unwrap());
+                let tile = u32::from_le_bytes(ka[40..44].try_into().unwrap()) as usize;
+                let mut a_raw = vec![0u8; m * k * 2];
+                let mut b_raw = vec![0u8; k * n * 2];
+                self.read_va(device_idx, a_va, &mut a_raw)?;
+                self.read_va(device_idx, b_va, &mut b_raw)?;
+                let a: Vec<u16> = a_raw
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                let b: Vec<u16> = b_raw
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                let c = crate::compute_algos::tiled_gemm_f16_bf16_f32(&a, &b, m, n, k, mode, if tile == 0 { 16 } else { tile });
+                let mut c_raw = Vec::with_capacity(c.len() * 4);
+                for v in c {
+                    c_raw.extend_from_slice(&v.to_le_bytes());
+                }
+                self.write_va(device_idx, c_va, &c_raw)?;
+            }
+            crate::compute_algos::KERNEL_BLELLOCH_SCAN_U32 => {
+                let mut ka = [0u8; 24];
+                self.read_va(device_idx, spec.kernarg_address, &mut ka)?;
+                let out_va = u64::from_le_bytes(ka[0..8].try_into().unwrap());
+                let in_va = u64::from_le_bytes(ka[8..16].try_into().unwrap());
+                let n = u32::from_le_bytes(ka[16..20].try_into().unwrap()) as usize;
+                let inclusive = u32::from_le_bytes(ka[20..24].try_into().unwrap()) != 0;
+                let mut in_raw = vec![0u8; n * 4];
+                self.read_va(device_idx, in_va, &mut in_raw)?;
+                let inp: Vec<u32> = in_raw
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                let out = crate::compute_algos::blelloch_scan_u32(&inp, inclusive);
+                let mut out_raw = Vec::with_capacity(out.len() * 4);
+                for v in out {
+                    out_raw.extend_from_slice(&v.to_le_bytes());
+                }
+                self.write_va(device_idx, out_va, &out_raw)?;
+            }
+            crate::compute_algos::KERNEL_RADIX_SORT_PASS_U32 => {
+                let mut ka = [0u8; 24];
+                self.read_va(device_idx, spec.kernarg_address, &mut ka)?;
+                let out_va = u64::from_le_bytes(ka[0..8].try_into().unwrap());
+                let in_va = u64::from_le_bytes(ka[8..16].try_into().unwrap());
+                let n = u32::from_le_bytes(ka[16..20].try_into().unwrap()) as usize;
+                let shift = u32::from_le_bytes(ka[20..24].try_into().unwrap());
+                let mut in_raw = vec![0u8; n * 4];
+                self.read_va(device_idx, in_va, &mut in_raw)?;
+                let inp: Vec<u32> = in_raw
+                    .chunks_exact(4)
+                    .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                let out = crate::compute_algos::radix_sort_pass_u32(&inp, shift);
+                let mut out_raw = Vec::with_capacity(out.len() * 4);
+                for v in out {
+                    out_raw.extend_from_slice(&v.to_le_bytes());
+                }
+                self.write_va(device_idx, out_va, &out_raw)?;
+            }
+            crate::compute_algos::KERNEL_FLASH_ATTENTION_TILE_F32 => {
+                let mut ka = [0u8; 56];
+                self.read_va(device_idx, spec.kernarg_address, &mut ka)?;
+                let o_va = u64::from_le_bytes(ka[0..8].try_into().unwrap());
+                let q_va = u64::from_le_bytes(ka[8..16].try_into().unwrap());
+                let k_va = u64::from_le_bytes(ka[16..24].try_into().unwrap());
+                let v_va = u64::from_le_bytes(ka[24..32].try_into().unwrap());
+                let seq_q = u32::from_le_bytes(ka[32..36].try_into().unwrap()) as usize;
+                let seq_kv = u32::from_le_bytes(ka[36..40].try_into().unwrap()) as usize;
+                let head_dim = u32::from_le_bytes(ka[40..44].try_into().unwrap()) as usize;
+                let scale = f32::from_bits(u32::from_le_bytes(ka[44..48].try_into().unwrap()));
+                let tile_kv = u32::from_le_bytes(ka[48..52].try_into().unwrap()) as usize;
+                let causal = u32::from_le_bytes(ka[52..56].try_into().unwrap()) != 0;
+                let mut q_raw = vec![0u8; seq_q * head_dim * 4];
+                let mut k_raw = vec![0u8; seq_kv * head_dim * 4];
+                let mut v_raw = vec![0u8; seq_kv * head_dim * 4];
+                self.read_va(device_idx, q_va, &mut q_raw)?;
+                self.read_va(device_idx, k_va, &mut k_raw)?;
+                self.read_va(device_idx, v_va, &mut v_raw)?;
+                let to_f32 = |buf: &[u8]| -> Vec<f32> {
+                    buf.chunks_exact(4)
+                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                        .collect()
+                };
+                let o = crate::compute_algos::flash_attention_tile_f32(
+                    &to_f32(&q_raw),
+                    &to_f32(&k_raw),
+                    &to_f32(&v_raw),
+                    seq_q,
+                    seq_kv,
+                    head_dim,
+                    scale,
+                    if tile_kv == 0 { 16 } else { tile_kv },
+                    causal,
+                );
+                let mut o_raw = Vec::with_capacity(o.len() * 4);
+                for v in o {
+                    o_raw.extend_from_slice(&v.to_le_bytes());
+                }
+                self.write_va(device_idx, o_va, &o_raw)?;
+            }
+            crate::compute_algos::KERNEL_SHA256_BLOCKS => {
+                let mut ka = [0u8; 24];
+                self.read_va(device_idx, spec.kernarg_address, &mut ka)?;
+                let out_va = u64::from_le_bytes(ka[0..8].try_into().unwrap());
+                let in_va = u64::from_le_bytes(ka[8..16].try_into().unwrap());
+                let n_blocks = u32::from_le_bytes(ka[16..20].try_into().unwrap()) as usize;
+                let mut in_raw = vec![0u8; n_blocks * 64];
+                self.read_va(device_idx, in_va, &mut in_raw)?;
+                let out = crate::compute_algos::sha256_blocks(&in_raw, n_blocks);
+                self.write_va(device_idx, out_va, &out)?;
             }
             _ => {}
         }
@@ -1235,7 +1373,7 @@ mod tests {
         let mut rt = AmdRuntime::new(VirtualAmdBackend::default());
         rt.hip_init(0).unwrap();
         let count = rt.hip_get_device_count().unwrap();
-        assert_eq!(count, 8);
+        assert_eq!(count, 16);
 
         let hsaco = HsacoBuilder::new()
             .add_simple_kernel("gcl_step", 64, 16, 0, vec![0xbf; 32])
@@ -1764,5 +1902,195 @@ mod tests {
             64,
             0x0300_0002,
         );
+    }
+
+    #[test]
+    fn test_virtual_amd_5_cross_vendor_algorithms_hip() {
+        use crate::compute_algos::*;
+
+        let mut rt = AmdRuntime::new(VirtualAmdBackend::default());
+        rt.hip_init(0).unwrap();
+        let dev_idx = 5; // MI300X (CDNA3 gfx942, MFMA)
+        rt.hip_set_device(dev_idx as i32).unwrap();
+
+        let hsaco = HsacoBuilder::new()
+            .add_simple_kernel(KERNEL_GEMM_F16_BF16_F32, 64, 44, 0, vec![0xbf; 32])
+            .add_simple_kernel(KERNEL_BLELLOCH_SCAN_U32, 64, 24, 0, vec![0xbf; 32])
+            .add_simple_kernel(KERNEL_RADIX_SORT_PASS_U32, 64, 24, 0, vec![0xbf; 32])
+            .add_simple_kernel(KERNEL_FLASH_ATTENTION_TILE_F32, 64, 56, 0, vec![0xbf; 32])
+            .add_simple_kernel(KERNEL_SHA256_BLOCKS, 64, 24, 0, vec![0xbf; 32])
+            .build();
+        let module = rt.hip_module_load_data(&hsaco).unwrap();
+
+        // 1. Tiled FP16/BF16 -> FP32 GEMM
+        let (m, n, k) = (17usize, 19usize, 23usize);
+        let a_f32: Vec<f32> = (0..m * k).map(|i| ((i % 13) as f32 - 6.0) * 0.25).collect();
+        let b_f32: Vec<f32> = (0..k * n).map(|i| ((i % 11) as f32 - 5.0) * 0.25).collect();
+        let f_gemm = rt.hip_module_get_function(module, KERNEL_GEMM_F16_BF16_F32).unwrap();
+        for &mode in &[GEMM_MODE_FP16, GEMM_MODE_BF16] {
+            let a_u16: Vec<u16> = a_f32.iter().map(|&v| if mode == GEMM_MODE_BF16 { f32_to_bf16(v) } else { f32_to_f16(v) }).collect();
+            let b_u16: Vec<u16> = b_f32.iter().map(|&v| if mode == GEMM_MODE_BF16 { f32_to_bf16(v) } else { f32_to_f16(v) }).collect();
+            let d_a = rt.hip_malloc((a_u16.len() * 2).max(4096) as u64).unwrap();
+            let d_b = rt.hip_malloc((b_u16.len() * 2).max(4096) as u64).unwrap();
+            let d_c = rt.hip_malloc((m * n * 4).max(4096) as u64).unwrap();
+            let a_bytes: Vec<u8> = a_u16.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let b_bytes: Vec<u8> = b_u16.iter().flat_map(|v| v.to_le_bytes()).collect();
+            rt.backend_mut().write_va(dev_idx, d_a, &a_bytes).unwrap();
+            rt.backend_mut().write_va(dev_idx, d_b, &b_bytes).unwrap();
+            let mut ka = [0u8; 44];
+            ka[0..8].copy_from_slice(&d_c.to_le_bytes());
+            ka[8..16].copy_from_slice(&d_a.to_le_bytes());
+            ka[16..24].copy_from_slice(&d_b.to_le_bytes());
+            ka[24..28].copy_from_slice(&(m as u32).to_le_bytes());
+            ka[28..32].copy_from_slice(&(n as u32).to_le_bytes());
+            ka[32..36].copy_from_slice(&(k as u32).to_le_bytes());
+            ka[36..40].copy_from_slice(&mode.to_le_bytes());
+            ka[40..44].copy_from_slice(&8u32.to_le_bytes());
+            rt.hip_module_launch_kernel(f_gemm, [1, 1, 1], [64, 1, 1], 0, None, &ka).unwrap();
+            let mut out = vec![0u8; m * n * 4];
+            rt.backend_mut().read_va(dev_idx, d_c, &mut out).unwrap();
+            let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            for i in 0..m {
+                for j in 0..n {
+                    let mut ref_v = 0.0f32;
+                    for kk in 0..k {
+                        let av = if mode == GEMM_MODE_BF16 { bf16_to_f32(a_u16[i * k + kk]) } else { f16_to_f32(a_u16[i * k + kk]) };
+                        let bv = if mode == GEMM_MODE_BF16 { bf16_to_f32(b_u16[kk * n + j]) } else { f16_to_f32(b_u16[kk * n + j]) };
+                        ref_v += av * bv;
+                    }
+                    assert!((got[i * n + j] - ref_v).abs() < 1e-4);
+                }
+            }
+            rt.hip_free(d_a).unwrap();
+            rt.hip_free(d_b).unwrap();
+            rt.hip_free(d_c).unwrap();
+        }
+
+        // 2. Blelloch Parallel Prefix-Scan (exclusive & inclusive)
+        let f_scan = rt.hip_module_get_function(module, KERNEL_BLELLOCH_SCAN_U32).unwrap();
+        let scan_in: Vec<u32> = (0..137u32).map(|i| (i * 7 + 3) % 29).collect();
+        let d_in = rt.hip_malloc(4096).unwrap();
+        let d_out = rt.hip_malloc(4096).unwrap();
+        let scan_bytes: Vec<u8> = scan_in.iter().flat_map(|v| v.to_le_bytes()).collect();
+        rt.backend_mut().write_va(dev_idx, d_in, &scan_bytes).unwrap();
+        for &incl in &[0u32, 1u32] {
+            let mut ka = [0u8; 24];
+            ka[0..8].copy_from_slice(&d_out.to_le_bytes());
+            ka[8..16].copy_from_slice(&d_in.to_le_bytes());
+            ka[16..20].copy_from_slice(&(scan_in.len() as u32).to_le_bytes());
+            ka[20..24].copy_from_slice(&incl.to_le_bytes());
+            rt.hip_module_launch_kernel(f_scan, [1, 1, 1], [64, 1, 1], 0, None, &ka).unwrap();
+            let mut out = vec![0u8; scan_in.len() * 4];
+            rt.backend_mut().read_va(dev_idx, d_out, &mut out).unwrap();
+            let got: Vec<u32> = out.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+            let mut sum = 0u32;
+            let expected: Vec<u32> = scan_in.iter().map(|&x| {
+                if incl != 0 { sum = sum.wrapping_add(x); sum } else { let r = sum; sum = sum.wrapping_add(x); r }
+            }).collect();
+            assert_eq!(got, expected);
+        }
+
+        // 3. 4-pass 8-bit Radix Sort
+        let f_radix = rt.hip_module_get_function(module, KERNEL_RADIX_SORT_PASS_U32).unwrap();
+        let sort_in: Vec<u32> = (0..193u32).map(|i| i.wrapping_mul(0x9E37_79B9) ^ 0xA5A5_5A5A).collect();
+        let mut sort_expected = sort_in.clone();
+        sort_expected.sort_unstable();
+        let sort_bytes: Vec<u8> = sort_in.iter().flat_map(|v| v.to_le_bytes()).collect();
+        rt.backend_mut().write_va(dev_idx, d_in, &sort_bytes).unwrap();
+        let (mut src_va, mut dst_va) = (d_in, d_out);
+        for shift in [0u32, 8, 16, 24] {
+            let mut ka = [0u8; 24];
+            ka[0..8].copy_from_slice(&dst_va.to_le_bytes());
+            ka[8..16].copy_from_slice(&src_va.to_le_bytes());
+            ka[16..20].copy_from_slice(&(sort_in.len() as u32).to_le_bytes());
+            ka[20..24].copy_from_slice(&shift.to_le_bytes());
+            rt.hip_module_launch_kernel(f_radix, [1, 1, 1], [64, 1, 1], 0, None, &ka).unwrap();
+            core::mem::swap(&mut src_va, &mut dst_va);
+        }
+        let mut sort_out = vec![0u8; sort_in.len() * 4];
+        rt.backend_mut().read_va(dev_idx, src_va, &mut sort_out).unwrap();
+        let got_sorted: Vec<u32> = sort_out.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(got_sorted, sort_expected);
+        rt.hip_free(d_in).unwrap();
+        rt.hip_free(d_out).unwrap();
+
+        // 4. Online-Softmax FlashAttention Tile Kernel
+        let f_fa = rt.hip_module_get_function(module, KERNEL_FLASH_ATTENTION_TILE_F32).unwrap();
+        let (seq_q, seq_kv, head_dim) = (12usize, 18usize, 8usize);
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let q: Vec<f32> = (0..seq_q * head_dim).map(|i| ((i % 7) as f32 - 3.0) * 0.2).collect();
+        let kv_k: Vec<f32> = (0..seq_kv * head_dim).map(|i| ((i % 9) as f32 - 4.0) * 0.15).collect();
+        let kv_v: Vec<f32> = (0..seq_kv * head_dim).map(|i| ((i % 11) as f32 - 5.0) * 0.1).collect();
+        let d_q = rt.hip_malloc(4096).unwrap();
+        let d_k = rt.hip_malloc(4096).unwrap();
+        let d_v = rt.hip_malloc(4096).unwrap();
+        let d_o = rt.hip_malloc(4096).unwrap();
+        rt.backend_mut().write_va(dev_idx, d_q, &q.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        rt.backend_mut().write_va(dev_idx, d_k, &kv_k.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        rt.backend_mut().write_va(dev_idx, d_v, &kv_v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+        for &causal in &[0u32, 1u32] {
+            let mut ka = [0u8; 56];
+            ka[0..8].copy_from_slice(&d_o.to_le_bytes());
+            ka[8..16].copy_from_slice(&d_q.to_le_bytes());
+            ka[16..24].copy_from_slice(&d_k.to_le_bytes());
+            ka[24..32].copy_from_slice(&d_v.to_le_bytes());
+            ka[32..36].copy_from_slice(&(seq_q as u32).to_le_bytes());
+            ka[36..40].copy_from_slice(&(seq_kv as u32).to_le_bytes());
+            ka[40..44].copy_from_slice(&(head_dim as u32).to_le_bytes());
+            ka[44..48].copy_from_slice(&scale.to_bits().to_le_bytes());
+            ka[48..52].copy_from_slice(&5u32.to_le_bytes());
+            ka[52..56].copy_from_slice(&causal.to_le_bytes());
+            rt.hip_module_launch_kernel(f_fa, [1, 1, 1], [64, 1, 1], 0, None, &ka).unwrap();
+            let mut o_raw = vec![0u8; seq_q * head_dim * 4];
+            rt.backend_mut().read_va(dev_idx, d_o, &mut o_raw).unwrap();
+            let got_o: Vec<f32> = o_raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+            for i in 0..seq_q {
+                let mut scores = vec![f32::NEG_INFINITY; seq_kv];
+                let mut mx = f32::NEG_INFINITY;
+                for j in 0..seq_kv {
+                    if causal != 0 && j > i { continue; }
+                    let dot: f32 = (0..head_dim).map(|d| q[i * head_dim + d] * kv_k[j * head_dim + d]).sum();
+                    scores[j] = dot * scale;
+                    mx = mx.max(scores[j]);
+                }
+                let exps: Vec<f32> = scores.iter().map(|&s| if s.is_finite() { (s - mx).exp() } else { 0.0 }).collect();
+                let denom: f32 = exps.iter().sum();
+                for d in 0..head_dim {
+                    let ref_o: f32 = (0..seq_kv).map(|j| exps[j] * kv_v[j * head_dim + d]).sum::<f32>() / denom;
+                    assert!((got_o[i * head_dim + d] - ref_o).abs() < 1e-5);
+                }
+            }
+        }
+        rt.hip_free(d_q).unwrap();
+        rt.hip_free(d_k).unwrap();
+        rt.hip_free(d_v).unwrap();
+        rt.hip_free(d_o).unwrap();
+
+        // 5. Parallel SHA-256 Block Hashing (FIPS 180-4 vectors "" and "abc")
+        let f_sha = rt.hip_module_get_function(module, KERNEL_SHA256_BLOCKS).unwrap();
+        let mut blocks = Vec::new();
+        blocks.extend_from_slice(&sha256_pad_single_block(b""));
+        blocks.extend_from_slice(&sha256_pad_single_block(b"abc"));
+        let d_sha_in = rt.hip_malloc(4096).unwrap();
+        let d_sha_out = rt.hip_malloc(4096).unwrap();
+        rt.backend_mut().write_va(dev_idx, d_sha_in, &blocks).unwrap();
+        let mut ka = [0u8; 24];
+        ka[0..8].copy_from_slice(&d_sha_out.to_le_bytes());
+        ka[8..16].copy_from_slice(&d_sha_in.to_le_bytes());
+        ka[16..20].copy_from_slice(&2u32.to_le_bytes());
+        rt.hip_module_launch_kernel(f_sha, [1, 1, 1], [64, 1, 1], 0, None, &ka).unwrap();
+        let mut digests = [0u8; 64];
+        rt.backend_mut().read_va(dev_idx, d_sha_out, &mut digests).unwrap();
+        assert_eq!(&digests[0..32], &[
+            0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+            0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+        ]);
+        assert_eq!(&digests[32..64], &[
+            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
+            0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad,
+        ]);
+        rt.hip_free(d_sha_in).unwrap();
+        rt.hip_free(d_sha_out).unwrap();
+        rt.hip_module_unload(module).unwrap();
     }
 }

@@ -263,6 +263,177 @@ impl AmdDeviceDescriptor {
         }
     }
 
+    pub fn mi50(ordinal: usize) -> Self {
+        Self {
+            ordinal,
+            pci_vendor_id: 0x1002,
+            device_id: 0x66A1,
+            name: "AMD Instinct MI50 / Radeon VII".into(),
+            gcn_arch_name: "gfx906".into(),
+            gcn_arch: 906,
+            vram_bytes: 32 * GIB,
+            wave_size: 64,
+            cu_count: 60,
+            lds_bytes_per_cu: 65536,
+            clock_mhz: 1725,
+            num_xcds: 1,
+            supports_xgmi: true,
+            full_rate_fp64: true,
+        }
+    }
+
+    pub fn mi100(ordinal: usize) -> Self {
+        Self {
+            ordinal,
+            pci_vendor_id: 0x1002,
+            device_id: 0x738C,
+            name: "AMD Instinct MI100".into(),
+            gcn_arch_name: "gfx908".into(),
+            gcn_arch: 908,
+            vram_bytes: 32 * GIB,
+            wave_size: 64,
+            cu_count: 120,
+            lds_bytes_per_cu: 65536,
+            clock_mhz: 1502,
+            num_xcds: 1,
+            supports_xgmi: true,
+            full_rate_fp64: true,
+        }
+    }
+
+    pub fn mi250x(ordinal: usize) -> Self {
+        Self {
+            ordinal,
+            pci_vendor_id: 0x1002,
+            device_id: 0x740C,
+            name: "AMD Instinct MI250X".into(),
+            gcn_arch_name: "gfx90a".into(),
+            gcn_arch: 909,
+            vram_bytes: 128 * GIB,
+            wave_size: 64,
+            cu_count: 220,
+            lds_bytes_per_cu: 65536,
+            clock_mhz: 1700,
+            num_xcds: 2,
+            supports_xgmi: true,
+            full_rate_fp64: true,
+        }
+    }
+
+    pub fn mi350x(ordinal: usize) -> Self {
+        Self {
+            ordinal,
+            pci_vendor_id: 0x1002,
+            device_id: 0x75A0,
+            name: "AMD Instinct MI350X".into(),
+            gcn_arch_name: "gfx950".into(),
+            gcn_arch: 950,
+            vram_bytes: 288 * GIB,
+            wave_size: 64,
+            cu_count: 256,
+            lds_bytes_per_cu: 65536,
+            clock_mhz: 2200,
+            num_xcds: 8,
+            supports_xgmi: true,
+            full_rate_fp64: true,
+        }
+    }
+
+    pub fn rx_5700_xt(ordinal: usize) -> Self {
+        Self {
+            ordinal,
+            pci_vendor_id: 0x1002,
+            device_id: 0x731F,
+            name: "AMD Radeon RX 5700 XT".into(),
+            gcn_arch_name: "gfx1010".into(),
+            gcn_arch: 1010,
+            vram_bytes: 8 * GIB,
+            wave_size: 32,
+            cu_count: 40,
+            lds_bytes_per_cu: 65536,
+            clock_mhz: 1905,
+            num_xcds: 1,
+            supports_xgmi: false,
+            full_rate_fp64: false,
+        }
+    }
+
+    pub fn rx_6900_xt(ordinal: usize) -> Self {
+        Self {
+            ordinal,
+            pci_vendor_id: 0x1002,
+            device_id: 0x73BF,
+            name: "AMD Radeon RX 6900 XT".into(),
+            gcn_arch_name: "gfx1030".into(),
+            gcn_arch: 1030,
+            vram_bytes: 16 * GIB,
+            wave_size: 32,
+            cu_count: 80,
+            lds_bytes_per_cu: 65536,
+            clock_mhz: 2250,
+            num_xcds: 1,
+            supports_xgmi: false,
+            full_rate_fp64: false,
+        }
+    }
+
+    pub fn rx_6800(ordinal: usize) -> Self {
+        Self {
+            ordinal,
+            pci_vendor_id: 0x1002,
+            device_id: 0x73A5,
+            name: "AMD Radeon RX 6800".into(),
+            gcn_arch_name: "gfx1030".into(),
+            gcn_arch: 1030,
+            vram_bytes: 16 * GIB,
+            wave_size: 32,
+            cu_count: 60,
+            lds_bytes_per_cu: 65536,
+            clock_mhz: 2105,
+            num_xcds: 1,
+            supports_xgmi: false,
+            full_rate_fp64: false,
+        }
+    }
+
+    pub fn radeon_890m(ordinal: usize) -> Self {
+        Self {
+            ordinal,
+            pci_vendor_id: 0x1002,
+            device_id: 0x150E,
+            name: "AMD Radeon 890M".into(),
+            gcn_arch_name: "gfx1150".into(),
+            gcn_arch: 1150,
+            vram_bytes: 16 * GIB,
+            wave_size: 32,
+            cu_count: 16,
+            lds_bytes_per_cu: 65536,
+            clock_mhz: 2900,
+            num_xcds: 1,
+            supports_xgmi: false,
+            full_rate_fp64: false,
+        }
+    }
+
+    pub fn rx_9060_xt(ordinal: usize) -> Self {
+        Self {
+            ordinal,
+            pci_vendor_id: 0x1002,
+            device_id: 0x7590,
+            name: "AMD Radeon RX 9060 XT".into(),
+            gcn_arch_name: "gfx1200".into(),
+            gcn_arch: 1200,
+            vram_bytes: 16 * GIB,
+            wave_size: 32,
+            cu_count: 32,
+            lds_bytes_per_cu: 65536,
+            clock_mhz: 3130,
+            num_xcds: 1,
+            supports_xgmi: false,
+            full_rate_fp64: false,
+        }
+    }
+
     pub fn to_hip_prop(&self) -> HipDeviceProp {
         let mut prop = HipDeviceProp::default();
         let name_bytes = self.name.as_bytes();

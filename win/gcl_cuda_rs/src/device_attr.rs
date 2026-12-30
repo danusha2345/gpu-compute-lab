@@ -37,6 +37,9 @@ pub const ARCH_NVIDIA_BLACKWELL_DC: u32 = 6;
 pub const ARCH_NVIDIA_BLACKWELL_CONSUMER: u32 = 7;
 pub const ARCH_INTEL_XE: u32 = 8;
 pub const ARCH_AMD_GFX: u32 = 9;
+pub const ARCH_NVIDIA_PASCAL_DC: u32 = 10;
+pub const ARCH_NVIDIA_PASCAL: u32 = 11;
+pub const ARCH_NVIDIA_VOLTA: u32 = 12;
 
 /// Parameterized universal hardware profile resolved from `(vid, did, boot0)`
 /// plus any live hardware-probed counts (`sm_count`, `l2_bytes`, `bus_width`).
@@ -62,6 +65,9 @@ pub struct GclHwProfile {
     pub reserved_smem_per_block: i32,
     pub async_engine_count: i32,
     pub cluster_launch_supported: i32,
+    pub tensor_core_gen: i32,
+    pub fp8_supported: i32,
+    pub fp4_supported: i32,
     pub default_vram_bytes: u64,
     pub dev_name: [u8; GCL_DEV_NAME_CAP],
 }
@@ -88,6 +94,9 @@ impl GclHwProfile {
             reserved_smem_per_block: 1024,
             async_engine_count: 2,
             cluster_launch_supported: 0,
+            tensor_core_gen: 0,
+            fp8_supported: 0,
+            fp4_supported: 0,
             default_vram_bytes: 0,
             dev_name: [0u8; GCL_DEV_NAME_CAP],
         }
@@ -132,6 +141,7 @@ pub struct GclDevProp {
 }
 
 const _: () = {
+    assert!(core::mem::size_of::<GclHwProfile>() == 192);
     assert!(core::mem::size_of::<GclDeviceCaps>() == 52);
     assert!(core::mem::size_of::<GclDevProp>() == 56);
 };
@@ -148,7 +158,55 @@ pub struct ArchLimits {
     pub max_blocks_per_sm: i32,
     pub native_wavefront_size: i32,
     pub cluster_launch_supported: i32,
+    pub tensor_core_gen: i32,
+    pub fp8_supported: i32,
+    pub fp4_supported: i32,
 }
+
+const LIMITS_PASCAL_DC: ArchLimits = ArchLimits {
+    arch_family: ARCH_NVIDIA_PASCAL_DC,
+    cc_major: 6,
+    cc_minor: 0,
+    max_threads_per_sm: 2048,
+    max_smem_per_sm: 65_536,
+    max_smem_optin: 49_152,
+    max_blocks_per_sm: 32,
+    native_wavefront_size: 32,
+    cluster_launch_supported: 0,
+    tensor_core_gen: 0,
+    fp8_supported: 0,
+    fp4_supported: 0,
+};
+
+const LIMITS_PASCAL: ArchLimits = ArchLimits {
+    arch_family: ARCH_NVIDIA_PASCAL,
+    cc_major: 6,
+    cc_minor: 1,
+    max_threads_per_sm: 2048,
+    max_smem_per_sm: 98_304,
+    max_smem_optin: 49_152,
+    max_blocks_per_sm: 32,
+    native_wavefront_size: 32,
+    cluster_launch_supported: 0,
+    tensor_core_gen: 0,
+    fp8_supported: 0,
+    fp4_supported: 0,
+};
+
+const LIMITS_VOLTA: ArchLimits = ArchLimits {
+    arch_family: ARCH_NVIDIA_VOLTA,
+    cc_major: 7,
+    cc_minor: 0,
+    max_threads_per_sm: 2048,
+    max_smem_per_sm: 98_304,
+    max_smem_optin: 98_304,
+    max_blocks_per_sm: 32,
+    native_wavefront_size: 32,
+    cluster_launch_supported: 0,
+    tensor_core_gen: 1,
+    fp8_supported: 0,
+    fp4_supported: 0,
+};
 
 const LIMITS_TURING: ArchLimits = ArchLimits {
     arch_family: ARCH_NVIDIA_TURING,
@@ -160,6 +218,9 @@ const LIMITS_TURING: ArchLimits = ArchLimits {
     max_blocks_per_sm: 16,
     native_wavefront_size: 32,
     cluster_launch_supported: 0,
+    tensor_core_gen: 2,
+    fp8_supported: 0,
+    fp4_supported: 0,
 };
 
 const LIMITS_AMPERE_DC: ArchLimits = ArchLimits {
@@ -172,6 +233,9 @@ const LIMITS_AMPERE_DC: ArchLimits = ArchLimits {
     max_blocks_per_sm: 32,
     native_wavefront_size: 32,
     cluster_launch_supported: 0,
+    tensor_core_gen: 3,
+    fp8_supported: 0,
+    fp4_supported: 0,
 };
 
 const LIMITS_AMPERE_CONSUMER: ArchLimits = ArchLimits {
@@ -184,6 +248,9 @@ const LIMITS_AMPERE_CONSUMER: ArchLimits = ArchLimits {
     max_blocks_per_sm: 16,
     native_wavefront_size: 32,
     cluster_launch_supported: 0,
+    tensor_core_gen: 3,
+    fp8_supported: 0,
+    fp4_supported: 0,
 };
 
 const LIMITS_ADA: ArchLimits = ArchLimits {
@@ -196,6 +263,9 @@ const LIMITS_ADA: ArchLimits = ArchLimits {
     max_blocks_per_sm: 24,
     native_wavefront_size: 32,
     cluster_launch_supported: 0,
+    tensor_core_gen: 4,
+    fp8_supported: 1,
+    fp4_supported: 0,
 };
 
 const LIMITS_HOPPER: ArchLimits = ArchLimits {
@@ -208,6 +278,9 @@ const LIMITS_HOPPER: ArchLimits = ArchLimits {
     max_blocks_per_sm: 32,
     native_wavefront_size: 32,
     cluster_launch_supported: 1,
+    tensor_core_gen: 4,
+    fp8_supported: 1,
+    fp4_supported: 0,
 };
 
 const LIMITS_BLACKWELL_DC: ArchLimits = ArchLimits {
@@ -220,6 +293,9 @@ const LIMITS_BLACKWELL_DC: ArchLimits = ArchLimits {
     max_blocks_per_sm: 32,
     native_wavefront_size: 32,
     cluster_launch_supported: 1,
+    tensor_core_gen: 5,
+    fp8_supported: 1,
+    fp4_supported: 1,
 };
 
 const LIMITS_BLACKWELL_CONSUMER: ArchLimits = ArchLimits {
@@ -232,6 +308,9 @@ const LIMITS_BLACKWELL_CONSUMER: ArchLimits = ArchLimits {
     max_blocks_per_sm: 24,
     native_wavefront_size: 32,
     cluster_launch_supported: 1,
+    tensor_core_gen: 5,
+    fp8_supported: 1,
+    fp4_supported: 1,
 };
 
 const LIMITS_INTEL_XE: ArchLimits = ArchLimits {
@@ -244,6 +323,9 @@ const LIMITS_INTEL_XE: ArchLimits = ArchLimits {
     max_blocks_per_sm: 16,
     native_wavefront_size: 16,
     cluster_launch_supported: 0,
+    tensor_core_gen: 0,
+    fp8_supported: 0,
+    fp4_supported: 0,
 };
 
 const LIMITS_AMD_GFX: ArchLimits = ArchLimits {
@@ -256,6 +338,9 @@ const LIMITS_AMD_GFX: ArchLimits = ArchLimits {
     max_blocks_per_sm: 32,
     native_wavefront_size: 64,
     cluster_launch_supported: 0,
+    tensor_core_gen: 0,
+    fp8_supported: 0,
+    fp4_supported: 0,
 };
 
 const LIMITS_GENERIC: ArchLimits = ArchLimits {
@@ -268,6 +353,9 @@ const LIMITS_GENERIC: ArchLimits = ArchLimits {
     max_blocks_per_sm: 16,
     native_wavefront_size: 32,
     cluster_launch_supported: 0,
+    tensor_core_gen: 0,
+    fp8_supported: 0,
+    fp4_supported: 0,
 };
 
 /// Parameterized PCI SKU descriptor (vendor-neutral across NVIDIA, Intel Xe, AMD GFX).
@@ -285,13 +373,58 @@ struct PciSkuDesc {
 }
 
 const PCI_SKU_TABLE: &[PciSkuDesc] = &[
+    // NVIDIA Pascal (sm_60 / sm_61)
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x15F7, name: b"NVIDIA Tesla P100 PCIe 12GB", limits: LIMITS_PASCAL_DC, sm_count: 56, l2_bytes: 3_145_728, bus_width: 3072, clk_khz: 1_328_000, mclk_khz: 715_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x15F8, name: b"NVIDIA Tesla P100 PCIe 16GB", limits: LIMITS_PASCAL_DC, sm_count: 56, l2_bytes: 4_194_304, bus_width: 4096, clk_khz: 1_328_000, mclk_khz: 715_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x15F9, name: b"NVIDIA Tesla P100 SXM2 16GB", limits: LIMITS_PASCAL_DC, sm_count: 56, l2_bytes: 4_194_304, bus_width: 4096, clk_khz: 1_480_000, mclk_khz: 715_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1B00, name: b"NVIDIA TITAN X (Pascal)", limits: LIMITS_PASCAL, sm_count: 28, l2_bytes: 3_145_728, bus_width: 384, clk_khz: 1_531_000, mclk_khz: 5_005_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1B02, name: b"NVIDIA TITAN Xp", limits: LIMITS_PASCAL, sm_count: 30, l2_bytes: 3_145_728, bus_width: 384, clk_khz: 1_582_000, mclk_khz: 5_705_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1B06, name: b"NVIDIA GeForce GTX 1080 Ti", limits: LIMITS_PASCAL, sm_count: 28, l2_bytes: 2_883_584, bus_width: 352, clk_khz: 1_582_000, mclk_khz: 5_505_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1B38, name: b"NVIDIA Tesla P40", limits: LIMITS_PASCAL, sm_count: 30, l2_bytes: 3_145_728, bus_width: 384, clk_khz: 1_531_000, mclk_khz: 3_615_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1B80, name: b"NVIDIA GeForce GTX 1080", limits: LIMITS_PASCAL, sm_count: 20, l2_bytes: 2_097_152, bus_width: 256, clk_khz: 1_733_000, mclk_khz: 5_005_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1B81, name: b"NVIDIA GeForce GTX 1070", limits: LIMITS_PASCAL, sm_count: 15, l2_bytes: 2_097_152, bus_width: 256, clk_khz: 1_683_000, mclk_khz: 4_004_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1B82, name: b"NVIDIA GeForce GTX 1070 Ti", limits: LIMITS_PASCAL, sm_count: 19, l2_bytes: 2_097_152, bus_width: 256, clk_khz: 1_683_000, mclk_khz: 4_004_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1BB3, name: b"NVIDIA Tesla P4", limits: LIMITS_PASCAL, sm_count: 20, l2_bytes: 2_097_152, bus_width: 256, clk_khz: 1_113_000, mclk_khz: 3_003_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1C02, name: b"NVIDIA GeForce GTX 1060 3GB", limits: LIMITS_PASCAL, sm_count: 9, l2_bytes: 1_572_864, bus_width: 192, clk_khz: 1_708_000, mclk_khz: 4_004_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1C03, name: b"NVIDIA GeForce GTX 1060 6GB", limits: LIMITS_PASCAL, sm_count: 10, l2_bytes: 1_572_864, bus_width: 192, clk_khz: 1_708_000, mclk_khz: 4_004_000 },
+    // NVIDIA Volta (sm_70)
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1D81, name: b"NVIDIA TITAN V", limits: LIMITS_VOLTA, sm_count: 80, l2_bytes: 4_718_592, bus_width: 3072, clk_khz: 1_455_000, mclk_khz: 850_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1DB1, name: b"NVIDIA Tesla V100 SXM2 16GB", limits: LIMITS_VOLTA, sm_count: 80, l2_bytes: 6_291_456, bus_width: 4096, clk_khz: 1_530_000, mclk_khz: 877_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1DB4, name: b"NVIDIA Tesla V100 PCIe 16GB", limits: LIMITS_VOLTA, sm_count: 80, l2_bytes: 6_291_456, bus_width: 4096, clk_khz: 1_380_000, mclk_khz: 877_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1DB5, name: b"NVIDIA Tesla V100 SXM2 32GB", limits: LIMITS_VOLTA, sm_count: 80, l2_bytes: 6_291_456, bus_width: 4096, clk_khz: 1_530_000, mclk_khz: 877_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1DB6, name: b"NVIDIA Tesla V100 PCIe 32GB", limits: LIMITS_VOLTA, sm_count: 80, l2_bytes: 6_291_456, bus_width: 4096, clk_khz: 1_380_000, mclk_khz: 877_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1DBA, name: b"NVIDIA Quadro GV100", limits: LIMITS_VOLTA, sm_count: 80, l2_bytes: 6_291_456, bus_width: 4096, clk_khz: 1_627_000, mclk_khz: 850_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1DF6, name: b"NVIDIA Tesla V100S PCIe 32GB", limits: LIMITS_VOLTA, sm_count: 80, l2_bytes: 6_291_456, bus_width: 4096, clk_khz: 1_601_000, mclk_khz: 1_107_000 },
     // NVIDIA Turing (sm_75)
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1E02, name: b"NVIDIA TITAN RTX", limits: LIMITS_TURING, sm_count: 72, l2_bytes: 6_291_456, bus_width: 384, clk_khz: 1_770_000, mclk_khz: 7_000_000 },
     PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1E04, name: b"NVIDIA GeForce RTX 2080 Ti", limits: LIMITS_TURING, sm_count: 68, l2_bytes: 5_767_168, bus_width: 352, clk_khz: 1_545_000, mclk_khz: 7_000_000 },
     PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1E07, name: b"NVIDIA GeForce RTX 2080 Ti", limits: LIMITS_TURING, sm_count: 68, l2_bytes: 5_767_168, bus_width: 352, clk_khz: 1_545_000, mclk_khz: 7_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1E30, name: b"NVIDIA Quadro RTX 6000", limits: LIMITS_TURING, sm_count: 72, l2_bytes: 6_291_456, bus_width: 384, clk_khz: 1_770_000, mclk_khz: 7_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1E78, name: b"NVIDIA Quadro RTX 8000", limits: LIMITS_TURING, sm_count: 72, l2_bytes: 6_291_456, bus_width: 384, clk_khz: 1_770_000, mclk_khz: 7_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1E81, name: b"NVIDIA GeForce RTX 2080 SUPER", limits: LIMITS_TURING, sm_count: 48, l2_bytes: 4_194_304, bus_width: 256, clk_khz: 1_815_000, mclk_khz: 7_750_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1E82, name: b"NVIDIA GeForce RTX 2080", limits: LIMITS_TURING, sm_count: 46, l2_bytes: 4_194_304, bus_width: 256, clk_khz: 1_710_000, mclk_khz: 7_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1E87, name: b"NVIDIA GeForce RTX 2080", limits: LIMITS_TURING, sm_count: 46, l2_bytes: 4_194_304, bus_width: 256, clk_khz: 1_710_000, mclk_khz: 7_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1E84, name: b"NVIDIA GeForce RTX 2070 SUPER", limits: LIMITS_TURING, sm_count: 40, l2_bytes: 4_194_304, bus_width: 256, clk_khz: 1_770_000, mclk_khz: 7_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1E89, name: b"NVIDIA GeForce RTX 2060", limits: LIMITS_TURING, sm_count: 30, l2_bytes: 3_145_728, bus_width: 192, clk_khz: 1_680_000, mclk_khz: 7_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1EB0, name: b"NVIDIA Quadro RTX 5000", limits: LIMITS_TURING, sm_count: 48, l2_bytes: 4_194_304, bus_width: 256, clk_khz: 1_815_000, mclk_khz: 7_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1EB1, name: b"NVIDIA Quadro RTX 4000", limits: LIMITS_TURING, sm_count: 36, l2_bytes: 4_194_304, bus_width: 256, clk_khz: 1_545_000, mclk_khz: 6_500_000 },
     PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1EB8, name: b"NVIDIA Tesla T4", limits: LIMITS_TURING, sm_count: 40, l2_bytes: 4_194_304, bus_width: 256, clk_khz: 1_590_000, mclk_khz: 5_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1F02, name: b"NVIDIA GeForce RTX 2070", limits: LIMITS_TURING, sm_count: 36, l2_bytes: 4_194_304, bus_width: 256, clk_khz: 1_620_000, mclk_khz: 7_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1F07, name: b"NVIDIA GeForce RTX 2070", limits: LIMITS_TURING, sm_count: 36, l2_bytes: 4_194_304, bus_width: 256, clk_khz: 1_620_000, mclk_khz: 7_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1F06, name: b"NVIDIA GeForce RTX 2060 SUPER", limits: LIMITS_TURING, sm_count: 34, l2_bytes: 4_194_304, bus_width: 256, clk_khz: 1_650_000, mclk_khz: 7_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1F08, name: b"NVIDIA GeForce RTX 2060", limits: LIMITS_TURING, sm_count: 30, l2_bytes: 3_145_728, bus_width: 192, clk_khz: 1_680_000, mclk_khz: 7_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1F0A, name: b"NVIDIA GeForce GTX 1650", limits: LIMITS_TURING, sm_count: 14, l2_bytes: 1_048_576, bus_width: 128, clk_khz: 1_665_000, mclk_khz: 6_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x1F82, name: b"NVIDIA GeForce GTX 1650", limits: LIMITS_TURING, sm_count: 14, l2_bytes: 1_048_576, bus_width: 128, clk_khz: 1_665_000, mclk_khz: 6_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2182, name: b"NVIDIA GeForce GTX 1660 Ti", limits: LIMITS_TURING, sm_count: 24, l2_bytes: 1_572_864, bus_width: 192, clk_khz: 1_770_000, mclk_khz: 6_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2184, name: b"NVIDIA GeForce GTX 1660", limits: LIMITS_TURING, sm_count: 22, l2_bytes: 1_572_864, bus_width: 192, clk_khz: 1_785_000, mclk_khz: 4_001_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2187, name: b"NVIDIA GeForce GTX 1650 SUPER", limits: LIMITS_TURING, sm_count: 20, l2_bytes: 1_048_576, bus_width: 128, clk_khz: 1_725_000, mclk_khz: 6_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x21C4, name: b"NVIDIA GeForce GTX 1660 SUPER", limits: LIMITS_TURING, sm_count: 22, l2_bytes: 1_572_864, bus_width: 192, clk_khz: 1_785_000, mclk_khz: 7_000_000 },
     // NVIDIA Ampere Datacenter (sm_80)
-    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x20B0, name: b"NVIDIA A100", limits: LIMITS_AMPERE_DC, sm_count: 108, l2_bytes: 41_943_040, bus_width: 5120, clk_khz: 1_410_000, mclk_khz: 1_593_000 },
-    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x20B2, name: b"NVIDIA A100", limits: LIMITS_AMPERE_DC, sm_count: 108, l2_bytes: 41_943_040, bus_width: 5120, clk_khz: 1_410_000, mclk_khz: 1_593_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x20B0, name: b"NVIDIA A100", limits: LIMITS_AMPERE_DC, sm_count: 108, l2_bytes: 41_943_040, bus_width: 5120, clk_khz: 1_410_000, mclk_khz: 1_215_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x20F1, name: b"NVIDIA A100", limits: LIMITS_AMPERE_DC, sm_count: 108, l2_bytes: 41_943_040, bus_width: 5120, clk_khz: 1_410_000, mclk_khz: 1_215_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x20B2, name: b"NVIDIA A100 80GB", limits: LIMITS_AMPERE_DC, sm_count: 108, l2_bytes: 41_943_040, bus_width: 5120, clk_khz: 1_410_000, mclk_khz: 1_593_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x20B5, name: b"NVIDIA A100 80GB", limits: LIMITS_AMPERE_DC, sm_count: 108, l2_bytes: 41_943_040, bus_width: 5120, clk_khz: 1_410_000, mclk_khz: 1_593_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x20B7, name: b"NVIDIA A30", limits: LIMITS_AMPERE_DC, sm_count: 56, l2_bytes: 25_165_824, bus_width: 3072, clk_khz: 1_440_000, mclk_khz: 1_215_000 },
     // NVIDIA Ampere Consumer / Workstation (sm_86)
     PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2204, name: b"NVIDIA GeForce RTX 3090", limits: LIMITS_AMPERE_CONSUMER, sm_count: 82, l2_bytes: 6_291_456, bus_width: 384, clk_khz: 1_695_000, mclk_khz: 9_751_000 },
     PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2203, name: b"NVIDIA GeForce RTX 3090 Ti", limits: LIMITS_AMPERE_CONSUMER, sm_count: 84, l2_bytes: 6_291_456, bus_width: 384, clk_khz: 1_860_000, mclk_khz: 10_501_000 },
@@ -304,27 +437,60 @@ const PCI_SKU_TABLE: &[PciSkuDesc] = &[
     PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2488, name: b"NVIDIA GeForce RTX 3070", limits: LIMITS_AMPERE_CONSUMER, sm_count: 46, l2_bytes: 4_194_304, bus_width: 256, clk_khz: 1_725_000, mclk_khz: 7_000_000 },
     PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2486, name: b"NVIDIA GeForce RTX 3060 Ti", limits: LIMITS_AMPERE_CONSUMER, sm_count: 38, l2_bytes: 4_194_304, bus_width: 256, clk_khz: 1_665_000, mclk_khz: 7_000_000 },
     PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2489, name: b"NVIDIA GeForce RTX 3060 Ti", limits: LIMITS_AMPERE_CONSUMER, sm_count: 38, l2_bytes: 4_194_304, bus_width: 256, clk_khz: 1_665_000, mclk_khz: 7_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x24C9, name: b"NVIDIA GeForce RTX 3060 Ti", limits: LIMITS_AMPERE_CONSUMER, sm_count: 38, l2_bytes: 4_194_304, bus_width: 256, clk_khz: 1_665_000, mclk_khz: 9_501_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2487, name: b"NVIDIA GeForce RTX 3060", limits: LIMITS_AMPERE_CONSUMER, sm_count: 28, l2_bytes: 3_145_728, bus_width: 192, clk_khz: 1_777_000, mclk_khz: 7_500_000 },
     PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2503, name: b"NVIDIA GeForce RTX 3060", limits: LIMITS_AMPERE_CONSUMER, sm_count: 28, l2_bytes: 3_145_728, bus_width: 192, clk_khz: 1_777_000, mclk_khz: 7_500_000 },
     PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2504, name: b"NVIDIA GeForce RTX 3060", limits: LIMITS_AMPERE_CONSUMER, sm_count: 28, l2_bytes: 3_145_728, bus_width: 192, clk_khz: 1_777_000, mclk_khz: 7_500_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2507, name: b"NVIDIA GeForce RTX 3050", limits: LIMITS_AMPERE_CONSUMER, sm_count: 20, l2_bytes: 2_097_152, bus_width: 128, clk_khz: 1_777_000, mclk_khz: 7_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2508, name: b"NVIDIA GeForce RTX 3050", limits: LIMITS_AMPERE_CONSUMER, sm_count: 20, l2_bytes: 2_097_152, bus_width: 128, clk_khz: 1_777_000, mclk_khz: 7_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2582, name: b"NVIDIA GeForce RTX 3050", limits: LIMITS_AMPERE_CONSUMER, sm_count: 18, l2_bytes: 2_097_152, bus_width: 96, clk_khz: 1_470_000, mclk_khz: 7_000_000 },
     PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2230, name: b"NVIDIA RTX A6000", limits: LIMITS_AMPERE_CONSUMER, sm_count: 84, l2_bytes: 6_291_456, bus_width: 384, clk_khz: 1_800_000, mclk_khz: 8_000_000 },
     PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2231, name: b"NVIDIA RTX A5000", limits: LIMITS_AMPERE_CONSUMER, sm_count: 64, l2_bytes: 6_291_456, bus_width: 384, clk_khz: 1_695_000, mclk_khz: 8_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2232, name: b"NVIDIA RTX A4500", limits: LIMITS_AMPERE_CONSUMER, sm_count: 56, l2_bytes: 6_291_456, bus_width: 320, clk_khz: 1_650_000, mclk_khz: 8_000_000 },
     PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2235, name: b"NVIDIA A40", limits: LIMITS_AMPERE_CONSUMER, sm_count: 84, l2_bytes: 6_291_456, bus_width: 384, clk_khz: 1_740_000, mclk_khz: 7_250_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2236, name: b"NVIDIA A10", limits: LIMITS_AMPERE_CONSUMER, sm_count: 72, l2_bytes: 6_291_456, bus_width: 384, clk_khz: 1_695_000, mclk_khz: 6_251_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2237, name: b"NVIDIA A10G", limits: LIMITS_AMPERE_CONSUMER, sm_count: 80, l2_bytes: 6_291_456, bus_width: 384, clk_khz: 1_710_000, mclk_khz: 6_251_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x24B0, name: b"NVIDIA RTX A4000", limits: LIMITS_AMPERE_CONSUMER, sm_count: 48, l2_bytes: 4_194_304, bus_width: 256, clk_khz: 1_560_000, mclk_khz: 7_000_000 },
     // NVIDIA Hopper (sm_90)
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2321, name: b"NVIDIA H100 NVL", limits: LIMITS_HOPPER, sm_count: 132, l2_bytes: 52_428_800, bus_width: 6144, clk_khz: 1_785_000, mclk_khz: 2_619_000 },
     PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2330, name: b"NVIDIA H100", limits: LIMITS_HOPPER, sm_count: 132, l2_bytes: 52_428_800, bus_width: 5120, clk_khz: 1_830_000, mclk_khz: 2_619_000 },
-    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2331, name: b"NVIDIA H100", limits: LIMITS_HOPPER, sm_count: 114, l2_bytes: 52_428_800, bus_width: 5120, clk_khz: 1_755_000, mclk_khz: 1_593_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2331, name: b"NVIDIA H100 PCIe", limits: LIMITS_HOPPER, sm_count: 114, l2_bytes: 52_428_800, bus_width: 5120, clk_khz: 1_755_000, mclk_khz: 1_593_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2335, name: b"NVIDIA H200 SXM", limits: LIMITS_HOPPER, sm_count: 132, l2_bytes: 52_428_800, bus_width: 6144, clk_khz: 1_980_000, mclk_khz: 3_201_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x233B, name: b"NVIDIA H200 NVL", limits: LIMITS_HOPPER, sm_count: 132, l2_bytes: 52_428_800, bus_width: 6144, clk_khz: 1_785_000, mclk_khz: 3_201_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2342, name: b"NVIDIA GH200", limits: LIMITS_HOPPER, sm_count: 132, l2_bytes: 52_428_800, bus_width: 6144, clk_khz: 1_980_000, mclk_khz: 2_619_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2348, name: b"NVIDIA GH200", limits: LIMITS_HOPPER, sm_count: 132, l2_bytes: 52_428_800, bus_width: 6144, clk_khz: 1_980_000, mclk_khz: 3_201_000 },
     // NVIDIA Ada Lovelace (sm_89)
     PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2684, name: b"NVIDIA GeForce RTX 4090", limits: LIMITS_ADA, sm_count: 128, l2_bytes: 75_497_472, bus_width: 384, clk_khz: 2_520_000, mclk_khz: 10_501_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2685, name: b"NVIDIA GeForce RTX 4090 D", limits: LIMITS_ADA, sm_count: 114, l2_bytes: 75_497_472, bus_width: 384, clk_khz: 2_520_000, mclk_khz: 10_501_000 },
     PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x26B1, name: b"NVIDIA RTX 6000 Ada", limits: LIMITS_ADA, sm_count: 142, l2_bytes: 100_663_296, bus_width: 384, clk_khz: 2_505_000, mclk_khz: 10_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x26B2, name: b"NVIDIA RTX 5000 Ada", limits: LIMITS_ADA, sm_count: 100, l2_bytes: 67_108_864, bus_width: 256, clk_khz: 2_550_000, mclk_khz: 9_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x26B3, name: b"NVIDIA RTX 4500 Ada", limits: LIMITS_ADA, sm_count: 60, l2_bytes: 50_331_648, bus_width: 192, clk_khz: 2_580_000, mclk_khz: 9_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x26B5, name: b"NVIDIA L40", limits: LIMITS_ADA, sm_count: 142, l2_bytes: 100_663_296, bus_width: 384, clk_khz: 2_490_000, mclk_khz: 9_000_000 },
     PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x26B9, name: b"NVIDIA L40S", limits: LIMITS_ADA, sm_count: 142, l2_bytes: 100_663_296, bus_width: 384, clk_khz: 2_520_000, mclk_khz: 9_000_000 },
-    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x27B8, name: b"NVIDIA L4", limits: LIMITS_ADA, sm_count: 58, l2_bytes: 50_331_648, bus_width: 192, clk_khz: 2_040_000, mclk_khz: 6_250_000 },
-    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2704, name: b"NVIDIA GeForce RTX 4080", limits: LIMITS_ADA, sm_count: 76, l2_bytes: 67_108_864, bus_width: 256, clk_khz: 2_505_000, mclk_khz: 11_200_000 },
     PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2702, name: b"NVIDIA GeForce RTX 4080 SUPER", limits: LIMITS_ADA, sm_count: 80, l2_bytes: 67_108_864, bus_width: 256, clk_khz: 2_550_000, mclk_khz: 11_500_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2704, name: b"NVIDIA GeForce RTX 4080", limits: LIMITS_ADA, sm_count: 76, l2_bytes: 67_108_864, bus_width: 256, clk_khz: 2_505_000, mclk_khz: 11_200_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2705, name: b"NVIDIA GeForce RTX 4070 Ti SUPER", limits: LIMITS_ADA, sm_count: 66, l2_bytes: 50_331_648, bus_width: 256, clk_khz: 2_610_000, mclk_khz: 10_501_000 },
     PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2782, name: b"NVIDIA GeForce RTX 4070 Ti", limits: LIMITS_ADA, sm_count: 60, l2_bytes: 50_331_648, bus_width: 192, clk_khz: 2_610_000, mclk_khz: 10_501_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2783, name: b"NVIDIA GeForce RTX 4070 SUPER", limits: LIMITS_ADA, sm_count: 56, l2_bytes: 50_331_648, bus_width: 192, clk_khz: 2_475_000, mclk_khz: 10_501_000 },
     PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2786, name: b"NVIDIA GeForce RTX 4070", limits: LIMITS_ADA, sm_count: 46, l2_bytes: 37_748_736, bus_width: 192, clk_khz: 2_475_000, mclk_khz: 10_501_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x27B0, name: b"NVIDIA RTX 4000 Ada", limits: LIMITS_ADA, sm_count: 48, l2_bytes: 50_331_648, bus_width: 160, clk_khz: 2_175_000, mclk_khz: 9_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x27B2, name: b"NVIDIA RTX 4000 Ada", limits: LIMITS_ADA, sm_count: 48, l2_bytes: 50_331_648, bus_width: 160, clk_khz: 2_175_000, mclk_khz: 9_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x27B8, name: b"NVIDIA L4", limits: LIMITS_ADA, sm_count: 58, l2_bytes: 50_331_648, bus_width: 192, clk_khz: 2_040_000, mclk_khz: 6_250_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2803, name: b"NVIDIA GeForce RTX 4060 Ti", limits: LIMITS_ADA, sm_count: 34, l2_bytes: 33_554_432, bus_width: 128, clk_khz: 2_535_000, mclk_khz: 9_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2805, name: b"NVIDIA GeForce RTX 4060 Ti", limits: LIMITS_ADA, sm_count: 34, l2_bytes: 33_554_432, bus_width: 128, clk_khz: 2_535_000, mclk_khz: 9_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2882, name: b"NVIDIA GeForce RTX 4060", limits: LIMITS_ADA, sm_count: 24, l2_bytes: 25_165_824, bus_width: 128, clk_khz: 2_460_000, mclk_khz: 8_500_000 },
     // NVIDIA Blackwell (sm_100 / sm_120)
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2900, name: b"NVIDIA B100", limits: LIMITS_BLACKWELL_DC, sm_count: 132, l2_bytes: 100_663_296, bus_width: 8192, clk_khz: 1_837_000, mclk_khz: 4_000_000 },
     PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2901, name: b"NVIDIA B200", limits: LIMITS_BLACKWELL_DC, sm_count: 148, l2_bytes: 100_663_296, bus_width: 8192, clk_khz: 1_965_000, mclk_khz: 4_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2941, name: b"NVIDIA B200", limits: LIMITS_BLACKWELL_DC, sm_count: 148, l2_bytes: 100_663_296, bus_width: 8192, clk_khz: 1_965_000, mclk_khz: 4_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x29C0, name: b"NVIDIA GB200", limits: LIMITS_BLACKWELL_DC, sm_count: 148, l2_bytes: 100_663_296, bus_width: 8192, clk_khz: 2_062_000, mclk_khz: 4_000_000 },
     PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2B85, name: b"NVIDIA GeForce RTX 5090", limits: LIMITS_BLACKWELL_CONSUMER, sm_count: 170, l2_bytes: 100_663_296, bus_width: 512, clk_khz: 2_407_000, mclk_khz: 14_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2B87, name: b"NVIDIA GeForce RTX 5090 D", limits: LIMITS_BLACKWELL_CONSUMER, sm_count: 170, l2_bytes: 100_663_296, bus_width: 512, clk_khz: 2_407_000, mclk_khz: 14_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2BB1, name: b"NVIDIA RTX PRO 6000 Blackwell", limits: LIMITS_BLACKWELL_CONSUMER, sm_count: 188, l2_bytes: 134_217_728, bus_width: 512, clk_khz: 2_617_000, mclk_khz: 14_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2BB5, name: b"NVIDIA RTX PRO 6000 Blackwell", limits: LIMITS_BLACKWELL_CONSUMER, sm_count: 188, l2_bytes: 134_217_728, bus_width: 512, clk_khz: 2_617_000, mclk_khz: 14_000_000 },
     PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2C02, name: b"NVIDIA GeForce RTX 5080", limits: LIMITS_BLACKWELL_CONSUMER, sm_count: 84, l2_bytes: 67_108_864, bus_width: 256, clk_khz: 2_617_000, mclk_khz: 15_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2C05, name: b"NVIDIA GeForce RTX 5070 Ti", limits: LIMITS_BLACKWELL_CONSUMER, sm_count: 70, l2_bytes: 50_331_648, bus_width: 256, clk_khz: 2_452_000, mclk_khz: 14_000_000 },
+    PciSkuDesc { vid: PCI_VENDOR_NVIDIA, did: 0x2F04, name: b"NVIDIA GeForce RTX 5070", limits: LIMITS_BLACKWELL_CONSUMER, sm_count: 48, l2_bytes: 50_331_648, bus_width: 192, clk_khz: 2_512_000, mclk_khz: 14_000_000 },
     // Intel Xe (Arc Alchemist / Battlemage / Data Center Max)
     PciSkuDesc { vid: PCI_VENDOR_INTEL, did: 0x56A0, name: b"Intel Arc A770", limits: LIMITS_INTEL_XE, sm_count: 32, l2_bytes: 16_777_216, bus_width: 256, clk_khz: 2_100_000, mclk_khz: 8_750_000 },
     PciSkuDesc { vid: PCI_VENDOR_INTEL, did: 0x56A1, name: b"Intel Arc A750", limits: LIMITS_INTEL_XE, sm_count: 28, l2_bytes: 16_777_216, bus_width: 256, clk_khz: 2_050_000, mclk_khz: 8_000_000 },
@@ -384,6 +550,12 @@ pub const fn arch_limits_for_hw(vid: u16, boot0: u32) -> ArchLimits {
         LIMITS_BLACKWELL_CONSUMER
     } else if chip >= 0x160 && chip <= 0x16F {
         LIMITS_TURING
+    } else if chip >= 0x140 && chip <= 0x14F {
+        LIMITS_VOLTA
+    } else if chip == 0x130 {
+        LIMITS_PASCAL_DC
+    } else if chip >= 0x131 && chip <= 0x13F {
+        LIMITS_PASCAL
     } else {
         LIMITS_GENERIC
     }
@@ -434,6 +606,9 @@ pub fn resolve_hw_profile(
         prof.reserved_smem_per_block = 1024;
         prof.async_engine_count = 2;
         prof.cluster_launch_supported = mock_limits.cluster_launch_supported;
+        prof.tensor_core_gen = mock_limits.tensor_core_gen;
+        prof.fp8_supported = mock_limits.fp8_supported;
+        prof.fp4_supported = mock_limits.fp4_supported;
         prof.sm_count = if hw_sm > 0 { hw_sm } else { 68 };
         prof.l2_bytes = if hw_l2 > 0 { hw_l2 } else { 4_194_304 };
         prof.bus_width = if hw_bus > 0 { hw_bus } else { 256 };
@@ -466,9 +641,16 @@ pub fn resolve_hw_profile(
     prof.max_blocks_per_sm = limits.max_blocks_per_sm;
     prof.warp_size = 32;
     prof.native_wavefront_size = limits.native_wavefront_size;
-    prof.reserved_smem_per_block = 1024;
+    prof.reserved_smem_per_block = if limits.cc_major < 7 || (limits.cc_major == 7 && limits.cc_minor == 0) {
+        0
+    } else {
+        1024
+    };
     prof.async_engine_count = 2;
     prof.cluster_launch_supported = limits.cluster_launch_supported;
+    prof.tensor_core_gen = limits.tensor_core_gen;
+    prof.fp8_supported = limits.fp8_supported;
+    prof.fp4_supported = limits.fp4_supported;
 
     let (def_sm, def_l2, def_bus, def_clk, def_mclk) = if let Some(s) = sku {
         (s.sm_count, s.l2_bytes, s.bus_width, s.clk_khz, s.mclk_khz)
@@ -569,9 +751,9 @@ pub const fn device_get_attribute(caps: &GclDeviceCaps, attrib: i32) -> i32 {
         97 => caps.max_smem_optin,                         // MAX_SHARED_MEMORY_PER_BLOCK_OPTIN
         99 | 102 | 113 | 115 | 122 | 123 | 129 => 1,
         106 => caps.max_blocks_per_sm,                     // MAX_BLOCKS_PER_MULTIPROCESSOR
-        108 => caps.l2_bytes / 2,                          // MAX_PERSISTING_L2_CACHE_SIZE
+        108 => if caps.cc_major >= 8 { caps.l2_bytes / 2 } else { 0 }, // MAX_PERSISTING_L2_CACHE_SIZE
         109 => 134_217_728,                                // MAX_ACCESS_POLICY_WINDOW_SIZE
-        111 => 1024,                                       // RESERVED_SHARED_MEMORY_PER_BLOCK
+        111 => if caps.cc_major < 7 || (caps.cc_major == 7 && caps.cc_minor == 0) { 0 } else { 1024 }, // RESERVED_SHARED_MEMORY_PER_BLOCK
         125 | 141 | 145 | 150 => 0,
         127 => if caps.cc_major >= 9 { 1 } else { 0 },     // CLUSTER_LAUNCH (Hopper/Blackwell+)
         _ => 0,

@@ -9,6 +9,7 @@
 //!   GPUVM page tables, AQL rings, PM4 EOP fences, and SDMA copy/fill engines.
 //! - [`ffi`]: C ABI HIP entry points (`hipInit`, `hipGetDeviceCount`, `hipMalloc`, `hipMemcpy`, etc.).
 
+pub mod compute_algos;
 pub mod ffi;
 pub mod hip_hsa;
 pub mod hsaco;

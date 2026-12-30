@@ -414,9 +414,9 @@ mod tests {
     use crate::{input, reference, validate};
 
     #[test]
-    fn virtual_intel_fleet_enumerates_all_16_gpus() {
+    fn virtual_intel_fleet_enumerates_all_19_gpus() {
         let devs = virtual_devices();
-        assert_eq!(devs.len(), 16);
+        assert_eq!(devs.len(), 19);
         assert!(devs[0].contains("D270") && devs[0].contains("160GiB") && devs[0].contains("va=57b"));
         assert!(devs[1].contains("D270") && devs[1].contains("480GiB") && devs[1].contains("va=57b"));
         assert!(devs[2].contains("B70") && devs[2].contains("32GiB") && devs[2].contains("va=48b"));
@@ -433,11 +433,14 @@ mod tests {
         assert!(devs[13].contains("Celestial") && devs[13].contains("24GiB") && devs[13].contains("va=48b"));
         assert!(devs[14].contains("Xe3P Server") && devs[14].contains("288GiB") && devs[14].contains("va=57b"));
         assert!(devs[15].contains("Xe3P Pro") && devs[15].contains("64GiB") && devs[15].contains("va=57b"));
+        assert!(devs[16].contains("Iris") && devs[16].contains("4GiB") && devs[16].contains("va=48b"));
+        assert!(devs[17].contains("A380") && devs[17].contains("6GiB") && devs[17].contains("va=48b"));
+        assert!(devs[18].contains("A580") && devs[18].contains("8GiB") && devs[18].contains("va=48b"));
     }
 
     #[test]
-    fn intel_virtual_queue_single_and_batch_match_reference_on_all_16_gpus() {
-        for dev_idx in 0..16 {
+    fn intel_virtual_queue_single_and_batch_match_reference_on_all_19_gpus() {
+        for dev_idx in 0..19 {
             let mut q = IntelVirtualQueue::new(dev_idx, 1024).unwrap();
             assert!(q.supports_batch());
 
@@ -477,7 +480,7 @@ mod tests {
         use gcl_intel_rs::XeBackend;
         let backend = VirtualXeBackend::default();
         let devs = backend.enumerate_devices();
-        assert_eq!(devs.len(), 16);
+        assert_eq!(devs.len(), 19);
         assert_eq!(classify_intel_xe(devs[0].device_id as u16), IntelXeArch::Xe3pD270);
         assert_eq!(classify_intel_xe(devs[1].device_id as u16), IntelXeArch::Xe3pD270);
         assert_eq!(classify_intel_xe(devs[2].device_id as u16), IntelXeArch::Battlemage);
@@ -494,5 +497,8 @@ mod tests {
         assert_eq!(classify_intel_xe(devs[13].device_id as u16), IntelXeArch::Xe3);
         assert_eq!(classify_intel_xe(devs[14].device_id as u16), IntelXeArch::Xe3p);
         assert_eq!(classify_intel_xe(devs[15].device_id as u16), IntelXeArch::Xe3p);
+        assert_eq!(classify_intel_xe(devs[16].device_id as u16), IntelXeArch::XeLp);
+        assert_eq!(classify_intel_xe(devs[17].device_id as u16), IntelXeArch::Alchemist);
+        assert_eq!(classify_intel_xe(devs[18].device_id as u16), IntelXeArch::Alchemist);
     }
 }

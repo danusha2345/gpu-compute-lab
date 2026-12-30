@@ -804,7 +804,7 @@ mod tests {
 
             let mut count = 0i32;
             assert_eq!(hipGetDeviceCount(&mut count), HipResult::Success);
-            assert_eq!(count, 8);
+            assert_eq!(count, 16);
 
             let mut prop = HipDeviceProp::default();
             assert_eq!(hipGetDeviceProperties(&mut prop, 5), HipResult::Success);

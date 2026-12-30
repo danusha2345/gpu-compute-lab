@@ -2345,9 +2345,81 @@ extern "C" __global__ void k_hevc_enc_intra_row(
     }
 }
 
+/* Approximate HEVC CABAC EG1 bit cost for an integer-pel MV (cdx, cdy) encoded as qpel. */
+__device__ __forceinline__ int hevc_est_mv_bits(int cdx, int cdy) {
+    int bits = 2;
+    int adx = cdx < 0 ? -cdx : cdx;
+    int ady = cdy < 0 ? -cdy : cdy;
+    if (adx > 0) bits += 1 + ((31 - __clz((unsigned)(adx << 2))) << 1);
+    if (ady > 0) bits += 1 + ((31 - __clz((unsigned)(ady << 2))) << 1);
+    return bits;
+}
+
+/* Exact ITU-T H.265 Section 8.5.3.3.3.3 / Table 8-12 4-tap chroma half-pel MC
+ * for full-pel luma MVs (xFracC, yFracC in {0, 4} -> xf, yf in {0, 1}). */
+__device__ __forceinline__ int hevc_read_chroma_mc(
+    const uint8_t *ref_uv,
+    int pitch,
+    int cy,
+    int cx,
+    int is_v,
+    int xf,
+    int yf,
+    int coded_cw,
+    int coded_ch,
+    int is_10,
+    int bit_depth,
+    int max_val) {
+    if ((xf | yf) == 0) {
+        return hevc_read_ref_sample(
+            ref_uv, pitch,
+            gcl_clamp_i(cy, coded_ch - 1),
+            gcl_clamp_i(cx, coded_cw - 1) * 2 + is_v,
+            is_10);
+    }
+    int shift1 = bit_depth - 8;
+    int shift3 = 14 - bit_depth;
+    int offset3 = 1 << (shift3 - 1);
+    if (yf == 0) {
+        int cyc = gcl_clamp_i(cy, coded_ch - 1);
+        int s0 = hevc_read_ref_sample(ref_uv, pitch, cyc, gcl_clamp_i(cx - 1, coded_cw - 1) * 2 + is_v, is_10);
+        int s1 = hevc_read_ref_sample(ref_uv, pitch, cyc, gcl_clamp_i(cx,     coded_cw - 1) * 2 + is_v, is_10);
+        int s2 = hevc_read_ref_sample(ref_uv, pitch, cyc, gcl_clamp_i(cx + 1, coded_cw - 1) * 2 + is_v, is_10);
+        int s3 = hevc_read_ref_sample(ref_uv, pitch, cyc, gcl_clamp_i(cx + 2, coded_cw - 1) * 2 + is_v, is_10);
+        int tmp = (-4 * s0 + 36 * s1 + 36 * s2 - 4 * s3) >> shift1;
+        return hevc_clip_bd((tmp + offset3) >> shift3, max_val);
+    }
+    if (xf == 0) {
+        int cxc = gcl_clamp_i(cx, coded_cw - 1) * 2 + is_v;
+        int s0 = hevc_read_ref_sample(ref_uv, pitch, gcl_clamp_i(cy - 1, coded_ch - 1), cxc, is_10);
+        int s1 = hevc_read_ref_sample(ref_uv, pitch, gcl_clamp_i(cy,     coded_ch - 1), cxc, is_10);
+        int s2 = hevc_read_ref_sample(ref_uv, pitch, gcl_clamp_i(cy + 1, coded_ch - 1), cxc, is_10);
+        int s3 = hevc_read_ref_sample(ref_uv, pitch, gcl_clamp_i(cy + 2, coded_ch - 1), cxc, is_10);
+        int tmp = (-4 * s0 + 36 * s1 + 36 * s2 - 4 * s3) >> shift1;
+        return hevc_clip_bd((tmp + offset3) >> shift3, max_val);
+    }
+    int cxm1 = gcl_clamp_i(cx - 1, coded_cw - 1) * 2 + is_v;
+    int cx0  = gcl_clamp_i(cx,     coded_cw - 1) * 2 + is_v;
+    int cxp1 = gcl_clamp_i(cx + 1, coded_cw - 1) * 2 + is_v;
+    int cxp2 = gcl_clamp_i(cx + 2, coded_cw - 1) * 2 + is_v;
+    int t_row[4];
+    #pragma unroll
+    for (int k = 0; k < 4; k++) {
+        int ry = gcl_clamp_i(cy + k - 1, coded_ch - 1);
+        int s0 = hevc_read_ref_sample(ref_uv, pitch, ry, cxm1, is_10);
+        int s1 = hevc_read_ref_sample(ref_uv, pitch, ry, cx0,  is_10);
+        int s2 = hevc_read_ref_sample(ref_uv, pitch, ry, cxp1, is_10);
+        int s3 = hevc_read_ref_sample(ref_uv, pitch, ry, cxp2, is_10);
+        t_row[k] = (-4 * s0 + 36 * s1 + 36 * s2 - 4 * s3) >> shift1;
+    }
+    int tmp = (-4 * t_row[0] + 36 * t_row[1] + 36 * t_row[2] - 4 * t_row[3]) >> 6;
+    return hevc_clip_bd((tmp + offset3) >> shift3, max_val);
+}
+
 /* HEVC Inter P-frame kernel: 1 CTA per 16x16 CTU (full GPU parallelism!).
- * Performs 3-step even-pel ME, skip decision, 8x8/4x4 residual DCT/Quant/IDCT,
- * and writes bit-exact reconstructed CTU into recon_y / recon_uv in one pass. */
+ * Performs multi-step 1-pel ME with QP-scaled lambda_mv, skip decision, 8x8/4x4 residual
+ * DCT/Quant/IDCT, exact H.265 4-tap chroma half-pel MC for odd MVs, and writes bit-exact
+ * reconstructed CTU into recon_y / recon_uv in one pass. */
 extern "C" __global__ void k_hevc_enc_inter_p16x16(
     const uint8_t *__restrict__ cur_y,
     int cur_y_pitch,
@@ -2527,22 +2599,25 @@ extern "C" __global__ void k_hevc_enc_inter_p16x16(
         return;
     }
 
-    /* Step 1: Multi-step even-pel Motion Estimation driven by preset me_radius (4..24) */
+    /* Step 1: Multi-step full-pel Motion Estimation (down to step = 1) with QP-scaled lambda_mv */
     const int d_offs[9][2] = {
         { 0, 0 }, { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 },
         { -1, -1 }, { 1, -1 }, { -1, 1 }, { 1, 1 }
     };
+    const int k_lambda_q4[6] = { 9, 10, 11, 13, 14, 16 }; /* ~0.57 * 2^((qp-12)/6) * 16 */
+    int qp_cl = qp < 12 ? 12 : (qp > 51 ? 51 : qp);
+    int lambda_mv_q4 = k_lambda_q4[(qp_cl - 12) % 6] << ((qp_cl - 12) / 6);
     int mv_pen_shift = bit_depth - 8;
-    int r_lim = me_radius < 2 ? 2 : (me_radius > 32 ? 32 : (me_radius & ~1));
+    int r_lim = me_radius < 2 ? 2 : (me_radius > 32 ? 32 : me_radius);
     int init_step = (r_lim >= 20) ? 16 : ((r_lim >= 10) ? 8 : ((r_lim >= 6) ? 4 : 2));
-    for (int step = init_step; step >= 2; step >>= 1) {
+    for (int step = init_step; step >= 1; step >>= 1) {
         int cand_sad = 0x3fffffff;
         if (t < 9) {
             int cdx = s_best_dx + d_offs[t][0] * step;
             int cdy = s_best_dy + d_offs[t][1] * step;
             if (cdx >= -r_lim && cdx <= r_lim && cdy >= -r_lim && cdy <= r_lim) {
                 int sad = (cdx != 0 || cdy != 0)
-                    ? ((8 + ((cdx < 0 ? -cdx : cdx) + (cdy < 0 ? -cdy : cdy))) << mv_pen_shift)
+                    ? (((lambda_mv_q4 * hevc_est_mv_bits(cdx, cdy) + 8) >> 4) << mv_pen_shift)
                     : 0;
                 for (int r = 0; r < 16; r++) {
                     int rsy = gcl_clamp_i(by0 + cdy + r, coded_h - 1);
@@ -2616,17 +2691,22 @@ extern "C" __global__ void k_hevc_enc_inter_p16x16(
         int b = t & 3;
         int ox = (b & 1) * 4;
         int oy = (b >> 1) * 4;
-        int cdx = dx >> 1, cdy = dy >> 1;
+        int cdx = (dx >= 0) ? (dx / 2) : -((1 - dx) / 2);
+        int cdy = (dy >= 0) ? (dy / 2) : -((1 - dy) / 2);
+        int xf = dx & 1;
+        int yf = dy & 1;
         int cbx0 = ctu_x * 8, cby0 = ctu_y * 8;
         int pred[16], blk[16];
         for (int r = 0; r < 4; r++) {
             int sy = gcl_clamp_i(cby0 + oy + r, ch - 1);
-            int rsy = gcl_clamp_i(cby0 + oy + cdy + r, coded_ch - 1);
+            int rsy = cby0 + oy + cdy + r;
             for (int c = 0; c < 4; c++) {
                 int sx = gcl_clamp_i(cbx0 + ox + c, cw - 1);
-                int rsx = gcl_clamp_i(cbx0 + ox + cdx + c, coded_cw - 1);
+                int rsx = cbx0 + ox + cdx + c;
                 int cv = hevc_read_in_sample(cur_uv, cur_uv_pitch, sy, sx * 2 + is_v, is_10, is_p010_in);
-                int pv = hevc_read_ref_sample(ref_uv, ref_uv_pitch, rsy, rsx * 2 + is_v, is_10);
+                int pv = hevc_read_chroma_mc(
+                    ref_uv, ref_uv_pitch, rsy, rsx, is_v, xf, yf,
+                    coded_cw, coded_ch, is_10, bit_depth, max_val);
                 pred[r * 4 + c] = pv;
                 blk[r * 4 + c] = cv - pv;
             }

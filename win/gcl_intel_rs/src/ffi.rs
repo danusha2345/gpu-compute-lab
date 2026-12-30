@@ -2712,7 +2712,7 @@ kernels:
         rt.ze_init(0).unwrap();
         let drv = rt.ze_driver_get().unwrap()[0];
         let devs = rt.ze_device_get(drv).unwrap();
-        assert_eq!(devs.len(), 16);
+        assert_eq!(devs.len(), 19);
 
         let d270_480 = devs[1];
         let b580 = devs[4];

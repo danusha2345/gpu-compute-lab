@@ -316,9 +316,9 @@ mod tests {
     use crate::{input, reference, validate};
 
     #[test]
-    fn virtual_amd_fleet_enumerates_all_8_gpus() {
+    fn virtual_amd_fleet_enumerates_all_16_gpus() {
         let devs = virtual_devices();
-        assert_eq!(devs.len(), 8);
+        assert_eq!(devs.len(), 16);
         assert!(devs[0].contains("RX 7900 XTX") && devs[0].contains("24GiB") && devs[0].contains("wave=32"));
         assert!(devs[1].contains("Pro W7900") && devs[1].contains("48GiB"));
         assert!(devs[2].contains("RX 7800 XT") && devs[2].contains("16GiB"));
@@ -327,11 +327,19 @@ mod tests {
         assert!(devs[5].contains("MI300X") && devs[5].contains("192GiB") && devs[5].contains("wave=64") && devs[5].contains("cus=304"));
         assert!(devs[6].contains("MI300A") && devs[6].contains("128GiB"));
         assert!(devs[7].contains("MI325X") && devs[7].contains("256GiB"));
+        assert!(devs[8].contains("MI50") && devs[8].contains("gfx906"));
+        assert!(devs[9].contains("MI100") && devs[9].contains("gfx908"));
+        assert!(devs[10].contains("MI250X") && devs[10].contains("gfx90a"));
+        assert!(devs[11].contains("MI350X") && devs[11].contains("gfx950"));
+        assert!(devs[12].contains("RX 5700 XT") && devs[12].contains("gfx1010"));
+        assert!(devs[13].contains("RX 6900 XT") && devs[13].contains("gfx1030"));
+        assert!(devs[14].contains("890M") && devs[14].contains("gfx1150"));
+        assert!(devs[15].contains("RX 9060 XT") && devs[15].contains("gfx1200"));
     }
 
     #[test]
-    fn amd_virtual_queue_single_and_batch_match_reference_on_all_8_gpus() {
-        for dev_idx in 0..8 {
+    fn amd_virtual_queue_single_and_batch_match_reference_on_all_16_gpus() {
+        for dev_idx in 0..16 {
             let mut q = AmdVirtualQueue::new(dev_idx, 1024).unwrap();
             assert!(q.supports_batch());
 
@@ -368,7 +376,7 @@ mod tests {
 
         let backend = VirtualAmdBackend::default();
         let devs = backend.enumerate_devices();
-        assert_eq!(devs.len(), 8);
+        assert_eq!(devs.len(), 16);
         assert_eq!(classify_amd_gfx(devs[0].device_id), AmdGfxArch::Rdna3);
         assert_eq!(classify_amd_gfx(devs[1].device_id), AmdGfxArch::Rdna3);
         assert_eq!(classify_amd_gfx(devs[2].device_id), AmdGfxArch::Rdna3);
@@ -377,5 +385,8 @@ mod tests {
         assert_eq!(classify_amd_gfx(devs[5].device_id), AmdGfxArch::Cdna);
         assert_eq!(classify_amd_gfx(devs[6].device_id), AmdGfxArch::Cdna);
         assert_eq!(classify_amd_gfx(devs[7].device_id), AmdGfxArch::Cdna);
+        assert_eq!(classify_amd_gfx(devs[10].device_id), AmdGfxArch::Cdna);
+        assert_eq!(classify_amd_gfx(devs[13].device_id), AmdGfxArch::Rdna2);
+        assert_eq!(classify_amd_gfx(devs[15].device_id), AmdGfxArch::Rdna4);
     }
 }

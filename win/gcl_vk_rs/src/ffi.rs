@@ -7,7 +7,7 @@ use crate::device_db::{AdapterProfile, enumerate_device_extensions_with_rt, pars
 use crate::dispatch::{
     lookup_device_proc, lookup_instance_proc, lookup_physical_device_proc, resolve_from_table,
 };
-use crate::rt_pipeline::{GLOBAL_RT, GclRayHit, GclVkRtStats, Ray};
+use crate::rt_pipeline::{GLOBAL_RT, GclRayHit, GclRayQueryInput, GclVkRtStats, Ray};
 use crate::spirv::GclSpirvInspection;
 use crate::spirv_to_ptx::{GclPtxMeta, PtxTranslateError, translate_spirv_to_ptx};
 use crate::state::{
@@ -1302,6 +1302,27 @@ pub unsafe extern "C" fn gcl_vk_cmd_trace_rays_khr(
     }
     GLOBAL_CUDA.on_cmd_trace_rays(cmd, width, height, depth);
     VK_SUCCESS
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gcl_vk_ray_query_batch_khr(
+    device: *const c_void,
+    accel: u64,
+    rays: *const GclRayQueryInput,
+    ray_count: u32,
+    out_hits: *mut GclRayHit,
+) -> VkResult {
+    if device.is_null() || accel == 0 || rays.is_null() || out_hits.is_null() || ray_count == 0 {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    let count = ray_count as usize;
+    let rays_slice = unsafe { core::slice::from_raw_parts(rays, count) };
+    let hits_slice = unsafe { core::slice::from_raw_parts_mut(out_hits, count) };
+    if GLOBAL_CUDA.ray_query_batch(accel, rays_slice, hits_slice) {
+        VK_SUCCESS
+    } else {
+        VK_ERROR_INITIALIZATION_FAILED
+    }
 }
 
 #[unsafe(no_mangle)]

@@ -120,9 +120,10 @@ pub enum VkProcId {
     CmdTraceRaysKHR = 95,
     GclVkTraceRayTestKHR = 96,
     GclVkGetRtStats = 97,
+    GclVkRayQueryBatchKHR = 98,
 }
 
-pub const VK_PROC_COUNT: usize = 98;
+pub const VK_PROC_COUNT: usize = 99;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ProcScope {
@@ -250,6 +251,7 @@ pub const ALL_PROCS: [ProcEntry; VK_PROC_COUNT] = [
     ProcEntry { name: b"vkCmdTraceRaysKHR", id: VkProcId::CmdTraceRaysKHR, scope: ProcScope::Device },
     ProcEntry { name: b"gclVkTraceRayTestKHR", id: VkProcId::GclVkTraceRayTestKHR, scope: ProcScope::Device },
     ProcEntry { name: b"gclVkGetRtStats", id: VkProcId::GclVkGetRtStats, scope: ProcScope::Device },
+    ProcEntry { name: b"gclVkRayQueryBatchKHR", id: VkProcId::GclVkRayQueryBatchKHR, scope: ProcScope::Device },
 ];
 
 pub fn lookup_instance_proc(has_instance: bool, name: &[u8]) -> Option<VkProcId> {

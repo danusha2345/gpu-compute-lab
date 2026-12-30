@@ -5,7 +5,7 @@
 //! - Multi-vendor `RtHardwareCaps` across NVIDIA Turing..Blackwell RT Cores (Gen 1..4),
 //!   AMD RDNA2..4 Ray Accelerators (Gen 1..3), and Intel Xe / Xe2 RTUs.
 //! - `#![no_std]` binned Surface Area Heuristic (SAH) BVH2 builder (`BvhNode`, `build_bvh_aabb`).
-//! - Exact slab ray-AABB & Möller–Trumbore ray-triangle BVH traversal (`trace_ray_bvh`).
+//! - Exact slab ray-AABB & MР“В¶llerРІР‚вЂњTrumbore ray-triangle BVH traversal (`trace_ray_bvh`).
 //! - `SpinLock`-protected `VkAccelerationStructureKHR` handle registry with zero-panic FFI helpers.
 
 use core::cell::UnsafeCell;
@@ -339,6 +339,31 @@ fn f32_clamp_u8(x: f32) -> u32 {
 
 /// Miss background pixel (dark navy RGBA8: R=12, G=18, B=40, A=255).
 pub const RT_MISS_RGBA8: u32 = 0xFF28_120C;
+pub const RT_MISS_RGB_F32: [f32; 3] = [12.0, 18.0, 40.0];
+
+/// Directional light vector for secondary shadow rays and Lambertian shading.
+/// Matches `RT_BVH2_PTX` constants (`0f3F13B646`, `0f3F13B646`, `0fBF13B646`).
+pub const RT_LIGHT_DIR: [f32; 3] = [0.577, 0.577, -0.577];
+
+pub const RT_SHADOW_BIAS: f32 = 0.002;
+pub const RT_REFLECT_BIAS: f32 = 0.002;
+pub const RT_AMBIENT_FACTOR: f32 = 0.35;
+pub const RT_DIFFUSE_FACTOR: f32 = 0.65;
+pub const RT_SHADOW_FACTOR: f32 = 0.25;
+pub const RT_REFLECT_BLEND: f32 = 0.5;
+
+/// Optional material bit on `Triangle::prim_id` marking a specular-reflective surface.
+pub const RT_PRIM_REFLECTIVE_FLAG: u32 = 0x8000_0000;
+
+/// Returns `true` if `prim_id` uses 1-bounce specular reflection shading.
+/// Matches `RT_BVH2_PTX` (`(prim_id & 0x80000000) != 0 || prim_id == 2 || prim_id == 3 || prim_id == 4`).
+#[inline]
+pub const fn is_reflective_prim(prim_id: u32) -> bool {
+    (prim_id & RT_PRIM_REFLECTIVE_FLAG) != 0
+        || prim_id == 2
+        || prim_id == 3
+        || prim_id == 4
+}
 
 /// Generates the primary perspective pinhole ray for pixel `(x, y)` in a `width x height` frame.
 /// Matches the GPU PTX kernel `gcl_rt_trace_bvh2` exactly.
@@ -356,8 +381,7 @@ pub fn generate_primary_ray(x: u32, y: u32, width: u32, height: u32) -> Ray {
     }
 }
 
-/// Shades a `GclRayHit` into packed little-endian RGBA8 (`R | (G << 8) | (B << 16) | (A << 24)`).
-/// Matches the GPU PTX kernel `gcl_rt_trace_bvh2` exactly.
+/// Shades a single `GclRayHit` into packed little-endian RGBA8 (`R | (G << 8) | (B << 16) | (A << 24)`).
 #[inline]
 pub fn shade_ray_hit(hit: &GclRayHit) -> u32 {
     if hit.hit == 0 {
@@ -368,6 +392,138 @@ pub fn shade_ray_hit(hit: &GclRayHit) -> u32 {
     let g = f32_clamp_u8(hit.v * 215.0 + 40.0);
     let b = f32_clamp_u8(w * 215.0 + 40.0);
     r | (g << 8) | (b << 16) | 0xFF00_0000
+}
+
+#[inline]
+fn pack_rgba8(rgb: [f32; 3]) -> u32 {
+    let r = f32_clamp_u8(rgb[0]);
+    let g = f32_clamp_u8(rgb[1]);
+    let b = f32_clamp_u8(rgb[2]);
+    r | (g << 8) | (b << 16) | 0xFF00_0000
+}
+
+#[inline]
+fn bary_base_rgb(u: f32, v: f32) -> [f32; 3] {
+    let w = f32_max(0.0, 1.0 - u - v);
+    [u * 215.0 + 40.0, v * 215.0 + 40.0, w * 215.0 + 40.0]
+}
+
+#[inline]
+fn triangle_face_normal(tri: &Triangle, ray_dir: [f32; 3]) -> [f32; 3] {
+    let e1 = vec3_sub(tri.v1, tri.v0);
+    let e2 = vec3_sub(tri.v2, tri.v0);
+    let n_raw = vec3_cross(e1, e2);
+    let len_sq = vec3_dot(n_raw, n_raw);
+    let mut n = if len_sq > 1e-24 {
+        let inv = 1.0 / f32_sqrt(len_sq);
+        [n_raw[0] * inv, n_raw[1] * inv, n_raw[2] * inv]
+    } else {
+        [0.0, 0.0, -1.0]
+    };
+    if vec3_dot(n, ray_dir) > 0.0 {
+        n = [-n[0], -n[1], -n[2]];
+    }
+    n
+}
+
+#[inline]
+fn find_triangle_by_prim_id<'a>(tree: &'a BvhTree, prim_id: u32) -> Option<&'a Triangle> {
+    let mut i = 0usize;
+    while i < tree.tri_count {
+        if tree.triangles[i].prim_id == prim_id {
+            return Some(&tree.triangles[i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Multi-bounce shading matching `RT_BVH2_PTX` (`gcl_rt_trace_bvh2`) exactly:
+/// - Lambertian shading toward `RT_LIGHT_DIR`
+/// - Secondary early-exit shadow ray (`trace_any_hit_bvh`)
+/// - 1-bounce specular reflection ray on `is_reflective_prim(prim_id)` surfaces
+pub fn shade_ray_multibounce(tree: &BvhTree, ray: &Ray, hit: &GclRayHit) -> u32 {
+    if hit.hit == 0 {
+        return RT_MISS_RGBA8;
+    }
+    let Some(tri) = find_triangle_by_prim_id(tree, hit.prim_id) else {
+        return shade_ray_hit(hit);
+    };
+
+    let p = [
+        ray.origin[0] + ray.dir[0] * hit.t,
+        ray.origin[1] + ray.dir[1] * hit.t,
+        ray.origin[2] + ray.dir[2] * hit.t,
+    ];
+    let n = triangle_face_normal(tri, ray.dir);
+    let base_rgb = bary_base_rgb(hit.u, hit.v);
+    let ndotl = f32_max(0.0, vec3_dot(n, RT_LIGHT_DIR));
+
+    let sec_origin = [
+        p[0] + n[0] * RT_SHADOW_BIAS,
+        p[1] + n[1] * RT_SHADOW_BIAS,
+        p[2] + n[2] * RT_SHADOW_BIAS,
+    ];
+
+    let shadowed = if ndotl <= 0.0 {
+        true
+    } else {
+        let shadow_ray = Ray {
+            origin: sec_origin,
+            dir: RT_LIGHT_DIR,
+            t_min: 0.001,
+            t_max: 1000.0,
+        };
+        trace_any_hit_bvh(tree, &shadow_ray)
+    };
+
+    let lit = if shadowed {
+        RT_SHADOW_FACTOR
+    } else {
+        RT_AMBIENT_FACTOR + RT_DIFFUSE_FACTOR * ndotl
+    };
+    let local_rgb = [base_rgb[0] * lit, base_rgb[1] * lit, base_rgb[2] * lit];
+
+    if !is_reflective_prim(hit.prim_id) {
+        return pack_rgba8(local_rgb);
+    }
+
+    let dn = vec3_dot(ray.dir, n);
+    let refl_dir = [
+        ray.dir[0] - 2.0 * dn * n[0],
+        ray.dir[1] - 2.0 * dn * n[1],
+        ray.dir[2] - 2.0 * dn * n[2],
+    ];
+    let refl_origin = [
+        p[0] + n[0] * RT_REFLECT_BIAS,
+        p[1] + n[1] * RT_REFLECT_BIAS,
+        p[2] + n[2] * RT_REFLECT_BIAS,
+    ];
+    let refl_ray = Ray {
+        origin: refl_origin,
+        dir: refl_dir,
+        t_min: 0.001,
+        t_max: 1000.0,
+    };
+    let refl_hit = trace_ray_bvh(tree, &refl_ray);
+    let refl_rgb = if refl_hit.hit == 0 {
+        RT_MISS_RGB_F32
+    } else if let Some(rtri) = find_triangle_by_prim_id(tree, refl_hit.prim_id) {
+        let rn = triangle_face_normal(rtri, refl_dir);
+        let r_ndotl = f32_max(0.0, vec3_dot(rn, RT_LIGHT_DIR));
+        let r_lit = RT_AMBIENT_FACTOR + RT_DIFFUSE_FACTOR * r_ndotl;
+        let rb = bary_base_rgb(refl_hit.u, refl_hit.v);
+        [rb[0] * r_lit, rb[1] * r_lit, rb[2] * r_lit]
+    } else {
+        RT_MISS_RGB_F32
+    };
+
+    let inv_blend = 1.0 - RT_REFLECT_BLEND;
+    pack_rgba8([
+        local_rgb[0] * inv_blend + refl_rgb[0] * RT_REFLECT_BLEND,
+        local_rgb[1] * inv_blend + refl_rgb[1] * RT_REFLECT_BLEND,
+        local_rgb[2] * inv_blend + refl_rgb[2] * RT_REFLECT_BLEND,
+    ])
 }
 
 #[inline]
@@ -511,6 +667,16 @@ pub struct Ray {
     pub origin: [f32; 3],
     pub dir: [f32; 3],
     pub t_min: f32,
+    pub t_max: f32,
+}
+
+/// 32-byte C-ABI input ray for inline `VK_KHR_ray_query` batch dispatch (`gcl_vk_ray_query_batch_khr`).
+#[derive(Copy, Clone, Debug)]
+#[repr(C)]
+pub struct GclRayQueryInput {
+    pub origin: [f32; 3],
+    pub t_min: f32,
+    pub dir: [f32; 3],
     pub t_max: f32,
 }
 
@@ -813,7 +979,7 @@ pub fn intersect_aabb(
     Some(tmin)
 }
 
-/// Exact Möller–Trumbore ray-triangle intersection.
+/// Exact MР“В¶llerРІР‚вЂњTrumbore ray-triangle intersection.
 /// Returns `Some((t, u, v))` if the ray hits the triangle within `[t_min, t_max_cur]`.
 #[inline]
 pub fn intersect_triangle(ray: &Ray, tri: &Triangle, t_max_cur: f32) -> Option<(f32, f32, f32)> {
@@ -844,7 +1010,9 @@ pub fn intersect_triangle(ray: &Ray, tri: &Triangle, t_max_cur: f32) -> Option<(
     }
 }
 
-/// Ordered nearest-first BVH2 traversal using slab AABB culling + Möller–Trumbore triangle tests.
+/// Ordered short-stack nearest-first BVH2 traversal using slab AABB culling + MР“В¶llerРІР‚вЂњTrumbore.
+/// Immediately descends into the nearer child and stores `(far_idx, far_t)` on the short stack,
+/// culling the farther child whenever `far_t >= closest_t` (both on push and on pop).
 pub fn trace_ray_bvh(tree: &BvhTree, ray: &Ray) -> GclRayHit {
     let mut best = GclRayHit::miss();
     if tree.node_count == 0 || tree.tri_count == 0 || ray.t_max < ray.t_min {
@@ -857,18 +1025,26 @@ pub fn trace_ray_bvh(tree: &BvhTree, ray: &Ray) -> GclRayHit {
     }
 
     let mut closest_t = ray.t_max;
-    let mut stack = [0usize; TRAVERSAL_STACK_DEPTH];
+    let mut stack = [(0usize, 0.0f32); TRAVERSAL_STACK_DEPTH];
     let mut sp = 0usize;
-    stack[sp] = 0;
-    sp += 1;
+    let mut cur = 0usize;
 
-    while sp > 0 {
-        sp -= 1;
-        let node_idx = stack[sp];
-        if node_idx >= tree.node_count {
+    loop {
+        if cur >= tree.node_count {
+            loop {
+                if sp == 0 {
+                    return best;
+                }
+                sp -= 1;
+                let (next_idx, next_t) = stack[sp];
+                if next_t < closest_t {
+                    cur = next_idx;
+                    break;
+                }
+            }
             continue;
         }
-        let node = &tree.nodes[node_idx];
+        let node = &tree.nodes[cur];
         best.nodes_visited += 1;
 
         if node.is_leaf() {
@@ -889,10 +1065,32 @@ pub fn trace_ray_bvh(tree: &BvhTree, ray: &Ray) -> GclRayHit {
                 }
                 k += 1;
             }
+            loop {
+                if sp == 0 {
+                    return best;
+                }
+                sp -= 1;
+                let (next_idx, next_t) = stack[sp];
+                if next_t < closest_t {
+                    cur = next_idx;
+                    break;
+                }
+            }
         } else {
             let left_idx = node.left_or_first as usize;
             let right_idx = left_idx + 1;
             if right_idx >= tree.node_count {
+                loop {
+                    if sp == 0 {
+                        return best;
+                    }
+                    sp -= 1;
+                    let (next_idx, next_t) = stack[sp];
+                    if next_t < closest_t {
+                        cur = next_idx;
+                        break;
+                    }
+                }
                 continue;
             }
             let hit_l = intersect_aabb(
@@ -910,36 +1108,128 @@ pub fn trace_ray_bvh(tree: &BvhTree, ray: &Ray) -> GclRayHit {
 
             match (hit_l, hit_r) {
                 (Some(tl), Some(tr)) => {
-                    if sp + 2 <= TRAVERSAL_STACK_DEPTH {
-                        // Push farther child first so nearer child is popped first
-                        if tl <= tr {
-                            stack[sp] = right_idx;
-                            stack[sp + 1] = left_idx;
-                        } else {
-                            stack[sp] = left_idx;
-                            stack[sp + 1] = right_idx;
-                        }
-                        sp += 2;
-                    }
-                }
-                (Some(_), None) => {
-                    if sp < TRAVERSAL_STACK_DEPTH {
-                        stack[sp] = left_idx;
+                    let (near_idx, far_idx, far_t) = if tl <= tr {
+                        (left_idx, right_idx, tr)
+                    } else {
+                        (right_idx, left_idx, tl)
+                    };
+                    if far_t < closest_t && sp < TRAVERSAL_STACK_DEPTH {
+                        stack[sp] = (far_idx, far_t);
                         sp += 1;
                     }
+                    cur = near_idx;
                 }
-                (None, Some(_)) => {
-                    if sp < TRAVERSAL_STACK_DEPTH {
-                        stack[sp] = right_idx;
-                        sp += 1;
+                (Some(_), None) => cur = left_idx,
+                (None, Some(_)) => cur = right_idx,
+                (None, None) => loop {
+                    if sp == 0 {
+                        return best;
                     }
-                }
-                (None, None) => {}
+                    sp -= 1;
+                    let (next_idx, next_t) = stack[sp];
+                    if next_t < closest_t {
+                        cur = next_idx;
+                        break;
+                    }
+                },
             }
         }
     }
+}
 
-    best
+/// Fast early-exit any-hit BVH2 traversal for secondary shadow rays.
+/// Uses ordered short-stack traversal and returns `true` on the first hit in `[t_min, t_max]`.
+pub fn trace_any_hit_bvh(tree: &BvhTree, ray: &Ray) -> bool {
+    if tree.node_count == 0 || tree.tri_count == 0 || ray.t_max < ray.t_min {
+        return false;
+    }
+
+    let root = &tree.nodes[0];
+    if intersect_aabb(ray, root.aabb_min, root.aabb_max, ray.t_max).is_none() {
+        return false;
+    }
+
+    let mut stack = [0usize; TRAVERSAL_STACK_DEPTH];
+    let mut sp = 0usize;
+    let mut cur = 0usize;
+
+    loop {
+        if cur >= tree.node_count {
+            if sp == 0 {
+                return false;
+            }
+            sp -= 1;
+            cur = stack[sp];
+            continue;
+        }
+        let node = &tree.nodes[cur];
+
+        if node.is_leaf() {
+            let first = node.left_or_first as usize;
+            let count = node.tri_count as usize;
+            let end = (first + count).min(tree.tri_count);
+            let mut k = first;
+            while k < end {
+                let tri = &tree.triangles[tree.tri_indices[k] as usize];
+                if intersect_triangle(ray, tri, ray.t_max).is_some() {
+                    return true;
+                }
+                k += 1;
+            }
+            if sp == 0 {
+                return false;
+            }
+            sp -= 1;
+            cur = stack[sp];
+        } else {
+            let left_idx = node.left_or_first as usize;
+            let right_idx = left_idx + 1;
+            if right_idx >= tree.node_count {
+                if sp == 0 {
+                    return false;
+                }
+                sp -= 1;
+                cur = stack[sp];
+                continue;
+            }
+            let hit_l = intersect_aabb(
+                ray,
+                tree.nodes[left_idx].aabb_min,
+                tree.nodes[left_idx].aabb_max,
+                ray.t_max,
+            );
+            let hit_r = intersect_aabb(
+                ray,
+                tree.nodes[right_idx].aabb_min,
+                tree.nodes[right_idx].aabb_max,
+                ray.t_max,
+            );
+
+            match (hit_l, hit_r) {
+                (Some(tl), Some(tr)) => {
+                    let (near_idx, far_idx) = if tl <= tr {
+                        (left_idx, right_idx)
+                    } else {
+                        (right_idx, left_idx)
+                    };
+                    if sp < TRAVERSAL_STACK_DEPTH {
+                        stack[sp] = far_idx;
+                        sp += 1;
+                    }
+                    cur = near_idx;
+                }
+                (Some(_), None) => cur = left_idx,
+                (None, Some(_)) => cur = right_idx,
+                (None, None) => {
+                    if sp == 0 {
+                        return false;
+                    }
+                    sp -= 1;
+                    cur = stack[sp];
+                }
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -1336,7 +1626,19 @@ impl AsRegistry {
         Some((ncnt, tcnt))
     }
 
-    /// CPU SAH-BVH2 fallback ray-tracing pass producing identical RGBA8 pixels to `RT_BVH2_PTX`.
+    /// CPU SAH-BVH2 multi-bounce ray-tracing pass producing identical RGBA8 pixels to `RT_BVH2_PTX`.
+    pub fn bvh_ref(&self, handle: VkAccelerationStructureKHR) -> Option<&BvhTree> {
+        let (slot, generation) = decode_as_handle(handle)?;
+        if self.slots[slot].active
+            && self.slots[slot].generation == generation
+            && self.slots[slot].built
+        {
+            Some(&self.slots[slot].bvh)
+        } else {
+            None
+        }
+    }
+
     pub fn trace_image_cpu(
         &self,
         handle: VkAccelerationStructureKHR,
@@ -1364,12 +1666,47 @@ impl AsRegistry {
             while x < width {
                 let ray = generate_primary_ray(x, y, width, height);
                 let hit = trace_ray_bvh(tree, &ray);
-                out_rgba[(y as usize) * (width as usize) + (x as usize)] = shade_ray_hit(&hit);
+                out_rgba[(y as usize) * (width as usize) + (x as usize)] =
+                    shade_ray_multibounce(tree, &ray, &hit);
                 x += 1;
             }
             y += 1;
         }
         true
+    }
+
+    /// CPU fallback for inline `VK_KHR_ray_query` batch dispatch (`gcl_vk_ray_query_batch_khr`).
+    pub fn trace_ray_batch_cpu(
+        &self,
+        handle: VkAccelerationStructureKHR,
+        rays: &[GclRayQueryInput],
+        out_hits: &mut [GclRayHit],
+    ) -> Result<(), VkResult> {
+        let Some((slot, generation)) = decode_as_handle(handle) else {
+            return Err(VK_ERROR_INITIALIZATION_FAILED);
+        };
+        if !self.slots[slot].active
+            || self.slots[slot].generation != generation
+            || !self.slots[slot].built
+        {
+            return Err(VK_ERROR_INITIALIZATION_FAILED);
+        }
+        if out_hits.len() < rays.len() {
+            return Err(VK_ERROR_INITIALIZATION_FAILED);
+        }
+        let tree = &self.slots[slot].bvh;
+        let mut i = 0usize;
+        while i < rays.len() {
+            let r = Ray {
+                origin: rays[i].origin,
+                dir: rays[i].dir,
+                t_min: rays[i].t_min,
+                t_max: rays[i].t_max,
+            };
+            out_hits[i] = trace_ray_bvh(tree, &r);
+            i += 1;
+        }
+        Ok(())
     }
 
     pub fn trace_ray(&self, handle: VkAccelerationStructureKHR, ray: &Ray) -> Result<GclRayHit, VkResult> {
@@ -1400,10 +1737,17 @@ pub static GLOBAL_RT: RtSpinLock<AsRegistry> = RtSpinLock::new(AsRegistry::new()
 /// Entry point symbol name for `RT_BVH2_PTX` (NUL-terminated for `cuModuleGetFunction`).
 pub const RT_BVH2_PTX_ENTRY: &[u8] = b"gcl_rt_trace_bvh2\0";
 
-/// Universal PTX 7.8 (`sm_75`, 64-bit) SAH-BVH2 ray-tracing kernel (Turing..Blackwell).
-/// Traverses 32-byte `BvhNode` and 40-byte `tri_indices`-ordered `Triangle` buffers in VRAM,
-/// performs slab ray-AABB culling + Möller–Trumbore ray-triangle intersection, and writes
-/// packed RGBA8 shaded pixels to `p_out`. NUL-terminated for `cuModuleLoadData`.
+/// Entry point symbol name for inline `VK_KHR_ray_query` batch kernel inside `RT_BVH2_PTX`.
+pub const RT_RAY_QUERY_PTX_ENTRY: &[u8] = b"gcl_rt_ray_query_batch\0";
+
+/// Universal PTX 7.8 (`sm_75`, 64-bit) ordered short-stack SAH-BVH2 ray-tracing module (Turing..Blackwell).
+///
+/// Exports two entry points:
+/// 1. `gcl_rt_trace_bvh2`: Ordered short-stack SAH-BVH2 traversal with near/far child distance ordering,
+///    far-child culling (`t_far >= best_t`), secondary early-exit shadow ray toward `(0.577, 0.577, -0.577)`,
+///    and 1-bounce specular reflection ray on reflective triangles (`is_reflective_prim`).
+/// 2. `gcl_rt_ray_query_batch`: Inline `VK_KHR_ray_query` batch closest-hit tracer returning `GclRayHit`
+///    (including exact `nodes_visited` and `tris_tested` telemetry).
 pub const RT_BVH2_PTX: &[u8] = concat!(
     ".version 7.8\n",
     ".target sm_75\n",
@@ -1417,11 +1761,12 @@ pub const RT_BVH2_PTX: &[u8] = concat!(
     "    .param .u32 p_node_count\n",
     ")\n",
     "{\n",
-    "    .local .align 4 .b32 l_stack[64];\n",
-    "    .reg .pred %p<12>;\n",
-    "    .reg .u32 %r<32>;\n",
-    "    .reg .u64 %rd<16>;\n",
-    "    .reg .f32 %f<72>;\n\n",
+    "    .local .align 4 .b32 l_stack_idx[64];\n",
+    "    .local .align 4 .f32 l_stack_t[64];\n",
+    "    .reg .pred %p<10>;\n",
+    "    .reg .u32 %r<36>;\n",
+    "    .reg .u64 %rd<12>;\n",
+    "    .reg .f32 %f<96>;\n\n",
     "    mov.u32 %r0, %ctaid.x;\n",
     "    mov.u32 %r1, %ntid.x;\n",
     "    mov.u32 %r2, %tid.x;\n",
@@ -1440,115 +1785,205 @@ pub const RT_BVH2_PTX: &[u8] = concat!(
     "    ld.param.u64 %rd1, [p_tris];\n",
     "    ld.param.u64 %rd2, [p_out];\n",
     "    ld.param.u32 %r10, [p_node_count];\n",
-    "    mov.u64 %rd3, l_stack;\n\n",
-    "    // Primary pinhole ray: origin=(0,0,0), dir=normalize(u_ndc, v_ndc, 1.0)\n",
-    "    cvt.rn.f32.u32 %f0, %r3;\n",
-    "    cvt.rn.f32.u32 %f1, %r7;\n",
-    "    cvt.rn.f32.u32 %f2, %r8;\n",
-    "    cvt.rn.f32.u32 %f3, %r9;\n",
-    "    add.f32 %f0, %f0, 0f3F000000;\n",
-    "    add.f32 %f1, %f1, 0f3F000000;\n",
-    "    div.rn.f32 %f0, %f0, %f2;\n",
-    "    div.rn.f32 %f1, %f1, %f3;\n",
-    "    mul.f32 %f0, %f0, 0f40000000;\n",
-    "    sub.f32 %f0, %f0, 0f3F800000;\n",
-    "    mul.f32 %f1, %f1, 0f40000000;\n",
-    "    sub.f32 %f1, 0f3F800000, %f1;\n",
-    "    mul.f32 %f4, %f0, %f0;\n",
-    "    fma.rn.f32 %f4, %f1, %f1, %f4;\n",
-    "    add.f32 %f4, %f4, 0f3F800000;\n",
-    "    sqrt.rn.f32 %f4, %f4;\n",
-    "    div.rn.f32 %f5, 0f3F800000, %f4;\n",
-    "    mul.f32 %f6, %f0, %f5;\n",
-    "    mul.f32 %f7, %f1, %f5;\n",
-    "    mov.f32 %f8, %f5;\n\n",
+    "    mov.u64 %rd3, l_stack_idx;\n",
+    "    mov.u64 %rd4, l_stack_t;\n\n",
+    "    // Primary pinhole ray: O=(0,0,0), D=normalize(u_ndc, v_ndc, 1.0)\n",
+    "    cvt.rn.f32.u32 %f3, %r3;\n",
+    "    cvt.rn.f32.u32 %f16, %r7;\n",
+    "    cvt.rn.f32.u32 %f30, %r8;\n",
+    "    cvt.rn.f32.u32 %f31, %r9;\n",
+    "    add.f32 %f3, %f3, 0f3F000000;\n",
+    "    add.f32 %f16, %f16, 0f3F000000;\n",
+    "    div.rn.f32 %f3, %f3, %f30;\n",
+    "    div.rn.f32 %f16, %f16, %f31;\n",
+    "    mul.f32 %f3, %f3, 0f40000000;\n",
+    "    sub.f32 %f3, %f3, 0f3F800000;\n",
+    "    mul.f32 %f16, %f16, 0f40000000;\n",
+    "    sub.f32 %f16, 0f3F800000, %f16;\n",
+    "    mul.f32 %f30, %f3, %f3;\n",
+    "    fma.rn.f32 %f30, %f16, %f16, %f30;\n",
+    "    add.f32 %f30, %f30, 0f3F800000;\n",
+    "    sqrt.rn.f32 %f30, %f30;\n",
+    "    div.rn.f32 %f31, 0f3F800000, %f30;\n",
+    "    mov.f32 %f0, 0f00000000;\n",
+    "    mov.f32 %f1, 0f00000000;\n",
+    "    mov.f32 %f2, 0f00000000;\n",
+    "    mul.f32 %f4, %f3, %f31;\n",
+    "    mul.f32 %f5, %f16, %f31;\n",
+    "    mov.f32 %f6, %f31;\n",
+    "    mov.f32 %f17, %f4;\n",
+    "    mov.f32 %f18, %f5;\n",
+    "    mov.f32 %f19, %f6;\n",
+    "    mov.u32 %r14, 0;\n\n",
+    "L_RAY_START:\n",
     "    // Safe inverse ray directions (zero-safe, NaN-free)\n",
-    "    abs.f32 %f9, %f6;\n",
-    "    setp.lt.f32 %p1, %f9, 0f1E3CE508;\n",
-    "    selp.f32 %f9, 0f1E3CE508, %f6, %p1;\n",
-    "    div.rn.f32 %f10, 0f3F800000, %f9;\n",
-    "    abs.f32 %f9, %f7;\n",
-    "    setp.lt.f32 %p1, %f9, 0f1E3CE508;\n",
-    "    selp.f32 %f9, 0f1E3CE508, %f7, %p1;\n",
-    "    div.rn.f32 %f11, 0f3F800000, %f9;\n",
-    "    abs.f32 %f9, %f8;\n",
-    "    setp.lt.f32 %p1, %f9, 0f1E3CE508;\n",
-    "    selp.f32 %f9, 0f1E3CE508, %f8, %p1;\n",
-    "    div.rn.f32 %f12, 0f3F800000, %f9;\n\n",
-    "    mov.f32 %f13, 0f3A83126F;\n",
-    "    mov.f32 %f14, 0f447A0000;\n",
+    "    abs.f32 %f30, %f4;\n",
+    "    setp.lt.f32 %p1, %f30, 0f1E3CE508;\n",
+    "    selp.f32 %f30, 0f1E3CE508, %f4, %p1;\n",
+    "    div.rn.f32 %f7, 0f3F800000, %f30;\n",
+    "    abs.f32 %f30, %f5;\n",
+    "    setp.lt.f32 %p1, %f30, 0f1E3CE508;\n",
+    "    selp.f32 %f30, 0f1E3CE508, %f5, %p1;\n",
+    "    div.rn.f32 %f8, 0f3F800000, %f30;\n",
+    "    abs.f32 %f30, %f6;\n",
+    "    setp.lt.f32 %p1, %f30, 0f1E3CE508;\n",
+    "    selp.f32 %f30, 0f1E3CE508, %f6, %p1;\n",
+    "    div.rn.f32 %f9, 0f3F800000, %f30;\n\n",
+    "    mov.f32 %f10, 0f3A83126F;\n",
+    "    mov.f32 %f11, 0f447A0000;\n",
+    "    mov.f32 %f12, 0f00000000;\n",
+    "    mov.f32 %f13, 0f00000000;\n",
     "    mov.u32 %r11, 0;\n",
-    "    mov.f32 %f15, 0f00000000;\n",
-    "    mov.f32 %f16, 0f00000000;\n",
+    "    mov.u64 %rd9, 0;\n",
     "    setp.eq.u32 %p0, %r10, 0;\n",
-    "    @%p0 bra L_SHADE;\n\n",
-    "    // Push root node 0 onto traversal stack\n",
-    "    mov.u32 %r12, 0;\n",
-    "    st.local.u32 [%rd3], %r12;\n",
-    "    mov.u32 %r13, 1;\n\n",
-    "L_LOOP:\n",
-    "    setp.eq.u32 %p0, %r13, 0;\n",
-    "    @%p0 bra L_SHADE;\n",
-    "    sub.u32 %r13, %r13, 1;\n",
-    "    mul.wide.u32 %rd4, %r13, 4;\n",
-    "    add.u64 %rd4, %rd3, %rd4;\n",
-    "    ld.local.u32 %r14, [%rd4];\n",
-    "    setp.ge.u32 %p0, %r14, %r10;\n",
-    "    @%p0 bra L_LOOP;\n\n",
-    "    // Load 32-byte BvhNode\n",
-    "    mul.wide.u32 %rd5, %r14, 32;\n",
-    "    add.u64 %rd5, %rd0, %rd5;\n",
-    "    ld.global.f32 %f20, [%rd5 + 0];\n",
-    "    ld.global.f32 %f21, [%rd5 + 4];\n",
-    "    ld.global.f32 %f22, [%rd5 + 8];\n",
-    "    ld.global.u32 %r15, [%rd5 + 12];\n",
-    "    ld.global.f32 %f23, [%rd5 + 16];\n",
-    "    ld.global.f32 %f24, [%rd5 + 20];\n",
-    "    ld.global.f32 %f25, [%rd5 + 24];\n",
-    "    ld.global.u32 %r16, [%rd5 + 28];\n\n",
-    "    // Slab ray-AABB intersection (origin = 0)\n",
-    "    mul.f32 %f26, %f20, %f10;\n",
-    "    mul.f32 %f27, %f23, %f10;\n",
-    "    min.f32 %f28, %f26, %f27;\n",
-    "    max.f32 %f29, %f26, %f27;\n",
-    "    max.f32 %f30, %f13, %f28;\n",
-    "    min.f32 %f31, %f14, %f29;\n",
-    "    mul.f32 %f26, %f21, %f11;\n",
-    "    mul.f32 %f27, %f24, %f11;\n",
-    "    min.f32 %f28, %f26, %f27;\n",
-    "    max.f32 %f29, %f26, %f27;\n",
-    "    max.f32 %f30, %f30, %f28;\n",
-    "    min.f32 %f31, %f31, %f29;\n",
-    "    mul.f32 %f26, %f22, %f12;\n",
-    "    mul.f32 %f27, %f25, %f12;\n",
-    "    min.f32 %f28, %f26, %f27;\n",
-    "    max.f32 %f29, %f26, %f27;\n",
-    "    max.f32 %f30, %f30, %f28;\n",
-    "    min.f32 %f31, %f31, %f29;\n",
+    "    @%p0 bra L_TRAV_DONE;\n\n",
+    "    // Root AABB check (node 0)\n",
+    "    ld.global.f32 %f60, [%rd0 + 0];\n",
+    "    ld.global.f32 %f61, [%rd0 + 4];\n",
+    "    ld.global.f32 %f62, [%rd0 + 8];\n",
+    "    ld.global.f32 %f63, [%rd0 + 16];\n",
+    "    ld.global.f32 %f64, [%rd0 + 20];\n",
+    "    ld.global.f32 %f65, [%rd0 + 24];\n",
+    "    sub.f32 %f66, %f60, %f0;\n",
+    "    sub.f32 %f67, %f63, %f0;\n",
+    "    mul.f32 %f66, %f66, %f7;\n",
+    "    mul.f32 %f67, %f67, %f7;\n",
+    "    min.f32 %f68, %f66, %f67;\n",
+    "    max.f32 %f69, %f66, %f67;\n",
+    "    max.f32 %f30, %f10, %f68;\n",
+    "    min.f32 %f31, %f11, %f69;\n",
+    "    sub.f32 %f66, %f61, %f1;\n",
+    "    sub.f32 %f67, %f64, %f1;\n",
+    "    mul.f32 %f66, %f66, %f8;\n",
+    "    mul.f32 %f67, %f67, %f8;\n",
+    "    min.f32 %f68, %f66, %f67;\n",
+    "    max.f32 %f69, %f66, %f67;\n",
+    "    max.f32 %f30, %f30, %f68;\n",
+    "    min.f32 %f31, %f31, %f69;\n",
+    "    sub.f32 %f66, %f62, %f2;\n",
+    "    sub.f32 %f67, %f65, %f2;\n",
+    "    mul.f32 %f66, %f66, %f9;\n",
+    "    mul.f32 %f67, %f67, %f9;\n",
+    "    min.f32 %f68, %f66, %f67;\n",
+    "    max.f32 %f69, %f66, %f67;\n",
+    "    max.f32 %f30, %f30, %f68;\n",
+    "    min.f32 %f31, %f31, %f69;\n",
     "    setp.lt.f32 %p0, %f31, %f30;\n",
-    "    @%p0 bra L_LOOP;\n\n",
-    "    // Leaf vs internal node\n",
+    "    @%p0 bra L_TRAV_DONE;\n\n",
+    "    mov.u32 %r12, 0;\n",
+    "    mov.u32 %r13, 0;\n\n",
+    "L_TRAV_NODE:\n",
+    "    setp.ge.u32 %p0, %r12, %r10;\n",
+    "    @%p0 bra L_TRAV_POP;\n",
+    "    mul.wide.u32 %rd5, %r12, 32;\n",
+    "    add.u64 %rd5, %rd0, %rd5;\n",
+    "    ld.global.u32 %r15, [%rd5 + 12];\n",
+    "    ld.global.u32 %r16, [%rd5 + 28];\n",
     "    setp.gt.u32 %p0, %r16, 0;\n",
-    "    @%p0 bra L_LEAF;\n\n",
-    "    // Internal node: push right (left_or_first + 1) then left\n",
-    "    setp.ge.u32 %p0, %r13, 62;\n",
-    "    @%p0 bra L_LOOP;\n",
+    "    @%p0 bra L_TRAV_LEAF;\n\n",
+    "    // Internal node: ordered near/far child slab test + far-child cull\n",
     "    add.u32 %r17, %r15, 1;\n",
-    "    mul.wide.u32 %rd4, %r13, 4;\n",
-    "    add.u64 %rd4, %rd3, %rd4;\n",
-    "    st.local.u32 [%rd4], %r17;\n",
+    "    setp.ge.u32 %p0, %r17, %r10;\n",
+    "    @%p0 bra L_TRAV_POP;\n\n",
+    "    // Left child AABB\n",
+    "    mul.wide.u32 %rd10, %r15, 32;\n",
+    "    add.u64 %rd10, %rd0, %rd10;\n",
+    "    ld.global.f32 %f60, [%rd10 + 0];\n",
+    "    ld.global.f32 %f61, [%rd10 + 4];\n",
+    "    ld.global.f32 %f62, [%rd10 + 8];\n",
+    "    ld.global.f32 %f63, [%rd10 + 16];\n",
+    "    ld.global.f32 %f64, [%rd10 + 20];\n",
+    "    ld.global.f32 %f65, [%rd10 + 24];\n",
+    "    sub.f32 %f66, %f60, %f0;\n",
+    "    sub.f32 %f67, %f63, %f0;\n",
+    "    mul.f32 %f66, %f66, %f7;\n",
+    "    mul.f32 %f67, %f67, %f7;\n",
+    "    min.f32 %f68, %f66, %f67;\n",
+    "    max.f32 %f69, %f66, %f67;\n",
+    "    max.f32 %f14, %f10, %f68;\n",
+    "    min.f32 %f31, %f11, %f69;\n",
+    "    sub.f32 %f66, %f61, %f1;\n",
+    "    sub.f32 %f67, %f64, %f1;\n",
+    "    mul.f32 %f66, %f66, %f8;\n",
+    "    mul.f32 %f67, %f67, %f8;\n",
+    "    min.f32 %f68, %f66, %f67;\n",
+    "    max.f32 %f69, %f66, %f67;\n",
+    "    max.f32 %f14, %f14, %f68;\n",
+    "    min.f32 %f31, %f31, %f69;\n",
+    "    sub.f32 %f66, %f62, %f2;\n",
+    "    sub.f32 %f67, %f65, %f2;\n",
+    "    mul.f32 %f66, %f66, %f9;\n",
+    "    mul.f32 %f67, %f67, %f9;\n",
+    "    min.f32 %f68, %f66, %f67;\n",
+    "    max.f32 %f69, %f66, %f67;\n",
+    "    max.f32 %f14, %f14, %f68;\n",
+    "    min.f32 %f31, %f31, %f69;\n",
+    "    setp.ge.f32 %p1, %f31, %f14;\n\n",
+    "    // Right child AABB\n",
+    "    add.u64 %rd10, %rd10, 32;\n",
+    "    ld.global.f32 %f60, [%rd10 + 0];\n",
+    "    ld.global.f32 %f61, [%rd10 + 4];\n",
+    "    ld.global.f32 %f62, [%rd10 + 8];\n",
+    "    ld.global.f32 %f63, [%rd10 + 16];\n",
+    "    ld.global.f32 %f64, [%rd10 + 20];\n",
+    "    ld.global.f32 %f65, [%rd10 + 24];\n",
+    "    sub.f32 %f66, %f60, %f0;\n",
+    "    sub.f32 %f67, %f63, %f0;\n",
+    "    mul.f32 %f66, %f66, %f7;\n",
+    "    mul.f32 %f67, %f67, %f7;\n",
+    "    min.f32 %f68, %f66, %f67;\n",
+    "    max.f32 %f69, %f66, %f67;\n",
+    "    max.f32 %f15, %f10, %f68;\n",
+    "    min.f32 %f31, %f11, %f69;\n",
+    "    sub.f32 %f66, %f61, %f1;\n",
+    "    sub.f32 %f67, %f64, %f1;\n",
+    "    mul.f32 %f66, %f66, %f8;\n",
+    "    mul.f32 %f67, %f67, %f8;\n",
+    "    min.f32 %f68, %f66, %f67;\n",
+    "    max.f32 %f69, %f66, %f67;\n",
+    "    max.f32 %f15, %f15, %f68;\n",
+    "    min.f32 %f31, %f31, %f69;\n",
+    "    sub.f32 %f66, %f62, %f2;\n",
+    "    sub.f32 %f67, %f65, %f2;\n",
+    "    mul.f32 %f66, %f66, %f9;\n",
+    "    mul.f32 %f67, %f67, %f9;\n",
+    "    min.f32 %f68, %f66, %f67;\n",
+    "    max.f32 %f69, %f66, %f67;\n",
+    "    max.f32 %f15, %f15, %f68;\n",
+    "    min.f32 %f31, %f31, %f69;\n",
+    "    setp.ge.f32 %p2, %f31, %f15;\n\n",
+    "    // Dispatch near/far child order\n",
+    "    and.pred %p3, %p1, %p2;\n",
+    "    @%p3 bra L_BOTH_HIT;\n",
+    "    @%p1 mov.u32 %r12, %r15;\n",
+    "    @%p1 bra L_TRAV_NODE;\n",
+    "    @%p2 mov.u32 %r12, %r17;\n",
+    "    @%p2 bra L_TRAV_NODE;\n",
+    "    bra L_TRAV_POP;\n\n",
+    "L_BOTH_HIT:\n",
+    "    setp.le.f32 %p3, %f14, %f15;\n",
+    "    selp.u32 %r20, %r15, %r17, %p3;\n",
+    "    selp.u32 %r21, %r17, %r15, %p3;\n",
+    "    selp.f32 %f16, %f15, %f14, %p3;\n",
+    "    setp.lt.f32 %p4, %f16, %f11;\n",
+    "    setp.lt.u32 %p5, %r13, 64;\n",
+    "    and.pred %p4, %p4, %p5;\n",
+    "    @!%p4 bra L_DESCEND_NEAR;\n",
+    "    mul.wide.u32 %rd8, %r13, 4;\n",
+    "    add.u64 %rd10, %rd3, %rd8;\n",
+    "    st.local.u32 [%rd10], %r21;\n",
+    "    add.u64 %rd10, %rd4, %rd8;\n",
+    "    st.local.f32 [%rd10], %f16;\n",
     "    add.u32 %r13, %r13, 1;\n",
-    "    mul.wide.u32 %rd4, %r13, 4;\n",
-    "    add.u64 %rd4, %rd3, %rd4;\n",
-    "    st.local.u32 [%rd4], %r15;\n",
-    "    add.u32 %r13, %r13, 1;\n",
-    "    bra L_LOOP;\n\n",
-    "L_LEAF:\n",
+    "L_DESCEND_NEAR:\n",
+    "    mov.u32 %r12, %r20;\n",
+    "    bra L_TRAV_NODE;\n\n",
+    "L_TRAV_LEAF:\n",
     "    mov.u32 %r18, %r15;\n",
     "    add.u32 %r19, %r15, %r16;\n",
     "L_TRI:\n",
     "    setp.ge.u32 %p0, %r18, %r19;\n",
-    "    @%p0 bra L_LOOP;\n",
+    "    @%p0 bra L_TRAV_POP;\n",
     "    mul.wide.u32 %rd6, %r18, 40;\n",
     "    add.u64 %rd6, %rd1, %rd6;\n",
     "    ld.global.f32 %f32, [%rd6 + 0];\n",
@@ -1559,7 +1994,7 @@ pub const RT_BVH2_PTX: &[u8] = concat!(
     "    ld.global.f32 %f37, [%rd6 + 20];\n",
     "    ld.global.f32 %f38, [%rd6 + 24];\n",
     "    ld.global.f32 %f39, [%rd6 + 28];\n",
-    "    ld.global.f32 %f40, [%rd6 + 32];\n\n",
+    "    ld.global.f32 %f40, [%rd6 + 32];\n",
     "    // Moller-Trumbore ray-triangle intersection\n",
     "    sub.f32 %f41, %f35, %f32;\n",
     "    sub.f32 %f42, %f36, %f33;\n",
@@ -1567,93 +2002,285 @@ pub const RT_BVH2_PTX: &[u8] = concat!(
     "    sub.f32 %f44, %f38, %f32;\n",
     "    sub.f32 %f45, %f39, %f33;\n",
     "    sub.f32 %f46, %f40, %f34;\n",
-    "    // h = cross(D, e2)\n",
-    "    mul.f32 %f47, %f7, %f46;\n",
-    "    mul.f32 %f60, %f8, %f45;\n",
-    "    sub.f32 %f47, %f47, %f60;\n",
-    "    mul.f32 %f48, %f8, %f44;\n",
-    "    mul.f32 %f60, %f6, %f46;\n",
-    "    sub.f32 %f48, %f48, %f60;\n",
-    "    mul.f32 %f49, %f6, %f45;\n",
-    "    mul.f32 %f60, %f7, %f44;\n",
-    "    sub.f32 %f49, %f49, %f60;\n",
-    "    // a = dot(e1, h)\n",
+    "    mul.f32 %f47, %f5, %f46;\n",
+    "    mul.f32 %f30, %f6, %f45;\n",
+    "    sub.f32 %f47, %f47, %f30;\n",
+    "    mul.f32 %f48, %f6, %f44;\n",
+    "    mul.f32 %f30, %f4, %f46;\n",
+    "    sub.f32 %f48, %f48, %f30;\n",
+    "    mul.f32 %f49, %f4, %f45;\n",
+    "    mul.f32 %f30, %f5, %f44;\n",
+    "    sub.f32 %f49, %f49, %f30;\n",
     "    mul.f32 %f50, %f41, %f47;\n",
     "    fma.rn.f32 %f50, %f42, %f48, %f50;\n",
     "    fma.rn.f32 %f50, %f43, %f49, %f50;\n",
-    "    abs.f32 %f60, %f50;\n",
-    "    setp.lt.f32 %p0, %f60, 0f33D6BF95;\n",
+    "    abs.f32 %f30, %f50;\n",
+    "    setp.lt.f32 %p0, %f30, 0f33D6BF95;\n",
     "    @%p0 bra L_TRI_NEXT;\n",
     "    div.rn.f32 %f51, 0f3F800000, %f50;\n",
-    "    // s = O - v0 = -v0\n",
-    "    neg.f32 %f52, %f32;\n",
-    "    neg.f32 %f53, %f33;\n",
-    "    neg.f32 %f54, %f34;\n",
-    "    // u = f * dot(s, h)\n",
+    "    sub.f32 %f52, %f0, %f32;\n",
+    "    sub.f32 %f53, %f1, %f33;\n",
+    "    sub.f32 %f54, %f2, %f34;\n",
     "    mul.f32 %f55, %f52, %f47;\n",
     "    fma.rn.f32 %f55, %f53, %f48, %f55;\n",
     "    fma.rn.f32 %f55, %f54, %f49, %f55;\n",
     "    mul.f32 %f55, %f55, %f51;\n",
-    "    setp.lt.f32 %p0, %f55, 0f00000000;\n",
+    "    setp.lt.f32 %p0, %f55, 0fB727C5AC;\n",
     "    @%p0 bra L_TRI_NEXT;\n",
-    "    setp.gt.f32 %p0, %f55, 0f3F800000;\n",
+    "    setp.gt.f32 %p0, %f55, 0f3F800054;\n",
     "    @%p0 bra L_TRI_NEXT;\n",
-    "    // q = cross(s, e1)\n",
     "    mul.f32 %f56, %f53, %f43;\n",
-    "    mul.f32 %f60, %f54, %f42;\n",
-    "    sub.f32 %f56, %f56, %f60;\n",
+    "    mul.f32 %f30, %f54, %f42;\n",
+    "    sub.f32 %f56, %f56, %f30;\n",
     "    mul.f32 %f57, %f54, %f41;\n",
-    "    mul.f32 %f60, %f52, %f43;\n",
-    "    sub.f32 %f57, %f57, %f60;\n",
+    "    mul.f32 %f30, %f52, %f43;\n",
+    "    sub.f32 %f57, %f57, %f30;\n",
     "    mul.f32 %f58, %f52, %f42;\n",
-    "    mul.f32 %f60, %f53, %f41;\n",
-    "    sub.f32 %f58, %f58, %f60;\n",
-    "    // v = f * dot(D, q)\n",
-    "    mul.f32 %f59, %f6, %f56;\n",
-    "    fma.rn.f32 %f59, %f7, %f57, %f59;\n",
-    "    fma.rn.f32 %f59, %f8, %f58, %f59;\n",
+    "    mul.f32 %f30, %f53, %f41;\n",
+    "    sub.f32 %f58, %f58, %f30;\n",
+    "    mul.f32 %f59, %f4, %f56;\n",
+    "    fma.rn.f32 %f59, %f5, %f57, %f59;\n",
+    "    fma.rn.f32 %f59, %f6, %f58, %f59;\n",
     "    mul.f32 %f59, %f59, %f51;\n",
-    "    setp.lt.f32 %p0, %f59, 0f00000000;\n",
+    "    setp.lt.f32 %p0, %f59, 0fB727C5AC;\n",
     "    @%p0 bra L_TRI_NEXT;\n",
-    "    add.f32 %f60, %f55, %f59;\n",
-    "    setp.gt.f32 %p0, %f60, 0f3F800000;\n",
+    "    add.f32 %f30, %f55, %f59;\n",
+    "    setp.gt.f32 %p0, %f30, 0f3F800054;\n",
     "    @%p0 bra L_TRI_NEXT;\n",
-    "    // t = f * dot(e2, q)\n",
-    "    mul.f32 %f61, %f44, %f56;\n",
-    "    fma.rn.f32 %f61, %f45, %f57, %f61;\n",
-    "    fma.rn.f32 %f61, %f46, %f58, %f61;\n",
-    "    mul.f32 %f61, %f61, %f51;\n",
-    "    setp.lt.f32 %p0, %f61, %f13;\n",
+    "    mul.f32 %f31, %f44, %f56;\n",
+    "    fma.rn.f32 %f31, %f45, %f57, %f31;\n",
+    "    fma.rn.f32 %f31, %f46, %f58, %f31;\n",
+    "    mul.f32 %f31, %f31, %f51;\n",
+    "    setp.lt.f32 %p0, %f31, %f10;\n",
     "    @%p0 bra L_TRI_NEXT;\n",
-    "    setp.gt.f32 %p0, %f61, %f14;\n",
+    "    setp.gt.f32 %p0, %f31, %f11;\n",
     "    @%p0 bra L_TRI_NEXT;\n",
-    "    mov.f32 %f14, %f61;\n",
+    "    // Hit! Early-exit immediately on secondary shadow rays (%r14 == 1)\n",
     "    mov.u32 %r11, 1;\n",
-    "    mov.f32 %f15, %f55;\n",
-    "    mov.f32 %f16, %f59;\n",
+    "    setp.eq.u32 %p0, %r14, 1;\n",
+    "    @%p0 bra L_TRAV_DONE;\n",
+    "    mov.f32 %f11, %f31;\n",
+    "    mov.f32 %f12, %f55;\n",
+    "    mov.f32 %f13, %f59;\n",
+    "    mov.u64 %rd9, %rd6;\n",
     "L_TRI_NEXT:\n",
     "    add.u32 %r18, %r18, 1;\n",
     "    bra L_TRI;\n\n",
-    "L_SHADE:\n",
+    "L_TRAV_POP:\n",
+    "    setp.eq.u32 %p0, %r13, 0;\n",
+    "    @%p0 bra L_TRAV_DONE;\n",
+    "    sub.u32 %r13, %r13, 1;\n",
+    "    mul.wide.u32 %rd8, %r13, 4;\n",
+    "    add.u64 %rd10, %rd4, %rd8;\n",
+    "    ld.local.f32 %f16, [%rd10];\n",
+    "    setp.ge.f32 %p0, %f16, %f11;\n",
+    "    @%p0 bra L_TRAV_POP;\n",
+    "    add.u64 %rd10, %rd3, %rd8;\n",
+    "    ld.local.u32 %r12, [%rd10];\n",
+    "    bra L_TRAV_NODE;\n\n",
+    "L_TRAV_DONE:\n",
+    "    setp.eq.u32 %p0, %r14, 0;\n",
+    "    @%p0 bra L_PRIMARY_DONE;\n",
+    "    setp.eq.u32 %p0, %r14, 1;\n",
+    "    @%p0 bra L_SHADOW_DONE;\n",
+    "    bra L_REFL_DONE;\n\n",
+    "L_PRIMARY_DONE:\n",
     "    setp.eq.u32 %p0, %r11, 0;\n",
     "    @%p0 bra L_MISS;\n",
-    "    // w = max(0.0, 1.0 - u - v)\n",
-    "    sub.f32 %f62, 0f3F800000, %f15;\n",
-    "    sub.f32 %f62, %f62, %f16;\n",
-    "    max.f32 %f62, %f62, 0f00000000;\n",
-    "    // R, G, B in [40, 255]\n",
-    "    fma.rn.f32 %f63, %f15, 0f43570000, 0f42200000;\n",
-    "    max.f32 %f63, %f63, 0f00000000;\n",
-    "    min.f32 %f63, %f63, 0f437F0000;\n",
-    "    cvt.rzi.u32.f32 %r20, %f63;\n",
-    "    fma.rn.f32 %f64, %f16, 0f43570000, 0f42200000;\n",
-    "    max.f32 %f64, %f64, 0f00000000;\n",
-    "    min.f32 %f64, %f64, 0f437F0000;\n",
-    "    cvt.rzi.u32.f32 %r21, %f64;\n",
-    "    fma.rn.f32 %f65, %f62, 0f43570000, 0f42200000;\n",
-    "    max.f32 %f65, %f65, 0f00000000;\n",
-    "    min.f32 %f65, %f65, 0f437F0000;\n",
-    "    cvt.rzi.u32.f32 %r22, %f65;\n",
+    "    // Primary hit point P = O + t*D (O=0)\n",
+    "    mul.f32 %f20, %f17, %f11;\n",
+    "    mul.f32 %f21, %f18, %f11;\n",
+    "    mul.f32 %f22, %f19, %f11;\n",
+    "    // Load winning triangle vertices & prim_id\n",
+    "    ld.global.f32 %f32, [%rd9 + 0];\n",
+    "    ld.global.f32 %f33, [%rd9 + 4];\n",
+    "    ld.global.f32 %f34, [%rd9 + 8];\n",
+    "    ld.global.f32 %f35, [%rd9 + 12];\n",
+    "    ld.global.f32 %f36, [%rd9 + 16];\n",
+    "    ld.global.f32 %f37, [%rd9 + 20];\n",
+    "    ld.global.f32 %f38, [%rd9 + 24];\n",
+    "    ld.global.f32 %f39, [%rd9 + 28];\n",
+    "    ld.global.f32 %f40, [%rd9 + 32];\n",
+    "    ld.global.u32 %r25, [%rd9 + 36];\n",
+    "    // Face-forward geometric normal N\n",
+    "    sub.f32 %f41, %f35, %f32;\n",
+    "    sub.f32 %f42, %f36, %f33;\n",
+    "    sub.f32 %f43, %f37, %f34;\n",
+    "    sub.f32 %f44, %f38, %f32;\n",
+    "    sub.f32 %f45, %f39, %f33;\n",
+    "    sub.f32 %f46, %f40, %f34;\n",
+    "    mul.f32 %f23, %f42, %f46;\n",
+    "    mul.f32 %f30, %f43, %f45;\n",
+    "    sub.f32 %f23, %f23, %f30;\n",
+    "    mul.f32 %f24, %f43, %f44;\n",
+    "    mul.f32 %f30, %f41, %f46;\n",
+    "    sub.f32 %f24, %f24, %f30;\n",
+    "    mul.f32 %f25, %f41, %f45;\n",
+    "    mul.f32 %f30, %f42, %f44;\n",
+    "    sub.f32 %f25, %f25, %f30;\n",
+    "    mul.f32 %f30, %f23, %f23;\n",
+    "    fma.rn.f32 %f30, %f24, %f24, %f30;\n",
+    "    fma.rn.f32 %f30, %f25, %f25, %f30;\n",
+    "    setp.gt.f32 %p0, %f30, 0f17E8BA2E;\n",
+    "    @!%p0 mov.f32 %f23, 0f00000000;\n",
+    "    @!%p0 mov.f32 %f24, 0f00000000;\n",
+    "    @!%p0 mov.f32 %f25, 0fBF800000;\n",
+    "    @!%p0 bra L_NORM_OK;\n",
+    "    sqrt.rn.f32 %f30, %f30;\n",
+    "    div.rn.f32 %f31, 0f3F800000, %f30;\n",
+    "    mul.f32 %f23, %f23, %f31;\n",
+    "    mul.f32 %f24, %f24, %f31;\n",
+    "    mul.f32 %f25, %f25, %f31;\n",
+    "L_NORM_OK:\n",
+    "    mul.f32 %f30, %f23, %f17;\n",
+    "    fma.rn.f32 %f30, %f24, %f18, %f30;\n",
+    "    fma.rn.f32 %f30, %f25, %f19, %f30;\n",
+    "    setp.gt.f32 %p0, %f30, 0f00000000;\n",
+    "    @%p0 neg.f32 %f23, %f23;\n",
+    "    @%p0 neg.f32 %f24, %f24;\n",
+    "    @%p0 neg.f32 %f25, %f25;\n",
+    "    // Barycentric base color RGB\n",
+    "    sub.f32 %f30, 0f3F800000, %f12;\n",
+    "    sub.f32 %f30, %f30, %f13;\n",
+    "    max.f32 %f30, %f30, 0f00000000;\n",
+    "    fma.rn.f32 %f26, %f12, 0f43570000, 0f42200000;\n",
+    "    fma.rn.f32 %f27, %f13, 0f43570000, 0f42200000;\n",
+    "    fma.rn.f32 %f28, %f30, 0f43570000, 0f42200000;\n",
+    "    // ndotl toward directional light (0.577, 0.577, -0.577)\n",
+    "    mul.f32 %f29, %f23, 0f3F13B646;\n",
+    "    fma.rn.f32 %f29, %f24, 0f3F13B646, %f29;\n",
+    "    fma.rn.f32 %f29, %f25, 0fBF13B646, %f29;\n",
+    "    max.f32 %f29, %f29, 0f00000000;\n",
+    "    setp.le.f32 %p0, %f29, 0f00000000;\n",
+    "    @%p0 mov.u32 %r29, 1;\n",
+    "    @%p0 bra L_SHADOW_RESOLVED;\n",
+    "    // Launch secondary shadow ray\n",
+    "    fma.rn.f32 %f0, %f23, 0f3B03126F, %f20;\n",
+    "    fma.rn.f32 %f1, %f24, 0f3B03126F, %f21;\n",
+    "    fma.rn.f32 %f2, %f25, 0f3B03126F, %f22;\n",
+    "    mov.f32 %f4, 0f3F13B646;\n",
+    "    mov.f32 %f5, 0f3F13B646;\n",
+    "    mov.f32 %f6, 0fBF13B646;\n",
+    "    mov.u32 %r14, 1;\n",
+    "    bra L_RAY_START;\n\n",
+    "L_SHADOW_DONE:\n",
+    "    mov.u32 %r29, %r11;\n",
+    "L_SHADOW_RESOLVED:\n",
+    "    fma.rn.f32 %f30, %f29, 0f3F266666, 0f3EB33333;\n",
+    "    setp.ne.u32 %p0, %r29, 0;\n",
+    "    selp.f32 %f30, 0f3E800000, %f30, %p0;\n",
+    "    mul.f32 %f26, %f26, %f30;\n",
+    "    mul.f32 %f27, %f27, %f30;\n",
+    "    mul.f32 %f28, %f28, %f30;\n",
+    "    // Check is_reflective_prim(prim_id)\n",
+    "    and.b32 %r30, %r25, 0x80000000;\n",
+    "    setp.ne.u32 %p6, %r30, 0;\n",
+    "    setp.eq.u32 %p7, %r25, 2;\n",
+    "    or.pred %p6, %p6, %p7;\n",
+    "    setp.eq.u32 %p7, %r25, 3;\n",
+    "    or.pred %p6, %p6, %p7;\n",
+    "    setp.eq.u32 %p7, %r25, 4;\n",
+    "    or.pred %p6, %p6, %p7;\n",
+    "    @!%p6 bra L_PACK_LOCAL;\n",
+    "    // Launch 1-bounce specular reflection ray: R = D - 2*dot(D,N)*N\n",
+    "    mul.f32 %f30, %f17, %f23;\n",
+    "    fma.rn.f32 %f30, %f18, %f24, %f30;\n",
+    "    fma.rn.f32 %f30, %f19, %f25, %f30;\n",
+    "    mul.f32 %f30, %f30, 0f40000000;\n",
+    "    mul.f32 %f31, %f30, %f23;\n",
+    "    sub.f32 %f4, %f17, %f31;\n",
+    "    mul.f32 %f31, %f30, %f24;\n",
+    "    sub.f32 %f5, %f18, %f31;\n",
+    "    mul.f32 %f31, %f30, %f25;\n",
+    "    sub.f32 %f6, %f19, %f31;\n",
+    "    fma.rn.f32 %f0, %f23, 0f3B03126F, %f20;\n",
+    "    fma.rn.f32 %f1, %f24, 0f3B03126F, %f21;\n",
+    "    fma.rn.f32 %f2, %f25, 0f3B03126F, %f22;\n",
+    "    mov.u32 %r14, 2;\n",
+    "    bra L_RAY_START;\n\n",
+    "L_REFL_DONE:\n",
+    "    setp.eq.u32 %p0, %r11, 0;\n",
+    "    @%p0 mov.f32 %f80, 0f41400000;\n",
+    "    @%p0 mov.f32 %f81, 0f41900000;\n",
+    "    @%p0 mov.f32 %f82, 0f42200000;\n",
+    "    @%p0 bra L_BLEND_REFL;\n",
+    "    // Reflected hit shading\n",
+    "    ld.global.f32 %f32, [%rd9 + 0];\n",
+    "    ld.global.f32 %f33, [%rd9 + 4];\n",
+    "    ld.global.f32 %f34, [%rd9 + 8];\n",
+    "    ld.global.f32 %f35, [%rd9 + 12];\n",
+    "    ld.global.f32 %f36, [%rd9 + 16];\n",
+    "    ld.global.f32 %f37, [%rd9 + 20];\n",
+    "    ld.global.f32 %f38, [%rd9 + 24];\n",
+    "    ld.global.f32 %f39, [%rd9 + 28];\n",
+    "    ld.global.f32 %f40, [%rd9 + 32];\n",
+    "    sub.f32 %f41, %f35, %f32;\n",
+    "    sub.f32 %f42, %f36, %f33;\n",
+    "    sub.f32 %f43, %f37, %f34;\n",
+    "    sub.f32 %f44, %f38, %f32;\n",
+    "    sub.f32 %f45, %f39, %f33;\n",
+    "    sub.f32 %f46, %f40, %f34;\n",
+    "    mul.f32 %f70, %f42, %f46;\n",
+    "    mul.f32 %f30, %f43, %f45;\n",
+    "    sub.f32 %f70, %f70, %f30;\n",
+    "    mul.f32 %f71, %f43, %f44;\n",
+    "    mul.f32 %f30, %f41, %f46;\n",
+    "    sub.f32 %f71, %f71, %f30;\n",
+    "    mul.f32 %f72, %f41, %f45;\n",
+    "    mul.f32 %f30, %f42, %f44;\n",
+    "    sub.f32 %f72, %f72, %f30;\n",
+    "    mul.f32 %f30, %f70, %f70;\n",
+    "    fma.rn.f32 %f30, %f71, %f71, %f30;\n",
+    "    fma.rn.f32 %f30, %f72, %f72, %f30;\n",
+    "    setp.gt.f32 %p0, %f30, 0f17E8BA2E;\n",
+    "    @!%p0 mov.f32 %f70, 0f00000000;\n",
+    "    @!%p0 mov.f32 %f71, 0f00000000;\n",
+    "    @!%p0 mov.f32 %f72, 0fBF800000;\n",
+    "    @!%p0 bra L_RNORM_OK;\n",
+    "    sqrt.rn.f32 %f30, %f30;\n",
+    "    div.rn.f32 %f31, 0f3F800000, %f30;\n",
+    "    mul.f32 %f70, %f70, %f31;\n",
+    "    mul.f32 %f71, %f71, %f31;\n",
+    "    mul.f32 %f72, %f72, %f31;\n",
+    "L_RNORM_OK:\n",
+    "    mul.f32 %f30, %f70, %f4;\n",
+    "    fma.rn.f32 %f30, %f71, %f5, %f30;\n",
+    "    fma.rn.f32 %f30, %f72, %f6, %f30;\n",
+    "    setp.gt.f32 %p0, %f30, 0f00000000;\n",
+    "    @%p0 neg.f32 %f70, %f70;\n",
+    "    @%p0 neg.f32 %f71, %f71;\n",
+    "    @%p0 neg.f32 %f72, %f72;\n",
+    "    mul.f32 %f73, %f70, 0f3F13B646;\n",
+    "    fma.rn.f32 %f73, %f71, 0f3F13B646, %f73;\n",
+    "    fma.rn.f32 %f73, %f72, 0fBF13B646, %f73;\n",
+    "    max.f32 %f73, %f73, 0f00000000;\n",
+    "    fma.rn.f32 %f73, %f73, 0f3F266666, 0f3EB33333;\n",
+    "    sub.f32 %f30, 0f3F800000, %f12;\n",
+    "    sub.f32 %f30, %f30, %f13;\n",
+    "    max.f32 %f30, %f30, 0f00000000;\n",
+    "    fma.rn.f32 %f80, %f12, 0f43570000, 0f42200000;\n",
+    "    fma.rn.f32 %f81, %f13, 0f43570000, 0f42200000;\n",
+    "    fma.rn.f32 %f82, %f30, 0f43570000, 0f42200000;\n",
+    "    mul.f32 %f80, %f80, %f73;\n",
+    "    mul.f32 %f81, %f81, %f73;\n",
+    "    mul.f32 %f82, %f82, %f73;\n",
+    "L_BLEND_REFL:\n",
+    "    mul.f32 %f26, %f26, 0f3F000000;\n",
+    "    fma.rn.f32 %f26, %f80, 0f3F000000, %f26;\n",
+    "    mul.f32 %f27, %f27, 0f3F000000;\n",
+    "    fma.rn.f32 %f27, %f81, 0f3F000000, %f27;\n",
+    "    mul.f32 %f28, %f28, 0f3F000000;\n",
+    "    fma.rn.f32 %f28, %f82, 0f3F000000, %f28;\n",
+    "L_PACK_LOCAL:\n",
+    "    max.f32 %f26, %f26, 0f00000000;\n",
+    "    min.f32 %f26, %f26, 0f437F0000;\n",
+    "    cvt.rzi.u32.f32 %r20, %f26;\n",
+    "    max.f32 %f27, %f27, 0f00000000;\n",
+    "    min.f32 %f27, %f27, 0f437F0000;\n",
+    "    cvt.rzi.u32.f32 %r21, %f27;\n",
+    "    max.f32 %f28, %f28, 0f00000000;\n",
+    "    min.f32 %f28, %f28, 0f437F0000;\n",
+    "    cvt.rzi.u32.f32 %r22, %f28;\n",
     "    shl.b32 %r21, %r21, 8;\n",
     "    shl.b32 %r22, %r22, 16;\n",
     "    or.b32 %r23, %r20, %r21;\n",
@@ -1668,6 +2295,318 @@ pub const RT_BVH2_PTX: &[u8] = concat!(
     "    add.u64 %rd7, %rd2, %rd7;\n",
     "    st.global.u32 [%rd7], %r23;\n",
     "L_EXIT:\n",
+    "    ret;\n",
+    "}\n\n",
+    ".visible .entry gcl_rt_ray_query_batch(\n",
+    "    .param .u64 p_nodes,\n",
+    "    .param .u64 p_tris,\n",
+    "    .param .u64 p_rays,\n",
+    "    .param .u64 p_hits,\n",
+    "    .param .u32 p_ray_count,\n",
+    "    .param .u32 p_node_count\n",
+    ")\n",
+    "{\n",
+    "    .local .align 4 .b32 rq_stack_idx[64];\n",
+    "    .local .align 4 .f32 rq_stack_t[64];\n",
+    "    .reg .pred %p<8>;\n",
+    "    .reg .u32 %r<24>;\n",
+    "    .reg .u64 %rd<12>;\n",
+    "    .reg .f32 %f<72>;\n\n",
+    "    mov.u32 %r0, %ctaid.x;\n",
+    "    mov.u32 %r1, %ntid.x;\n",
+    "    mov.u32 %r2, %tid.x;\n",
+    "    mad.lo.u32 %r3, %r0, %r1, %r2;\n",
+    "    ld.param.u32 %r4, [p_ray_count];\n",
+    "    setp.ge.u32 %p0, %r3, %r4;\n",
+    "    @%p0 bra RQ_EXIT;\n\n",
+    "    ld.param.u64 %rd0, [p_nodes];\n",
+    "    ld.param.u64 %rd1, [p_tris];\n",
+    "    ld.param.u64 %rd2, [p_rays];\n",
+    "    ld.param.u64 %rd3, [p_hits];\n",
+    "    ld.param.u32 %r5, [p_node_count];\n",
+    "    mov.u64 %rd4, rq_stack_idx;\n",
+    "    mov.u64 %rd5, rq_stack_t;\n\n",
+    "    // Load 32-byte GclRayQueryInput\n",
+    "    mul.wide.u32 %rd6, %r3, 32;\n",
+    "    add.u64 %rd6, %rd2, %rd6;\n",
+    "    ld.global.f32 %f0, [%rd6 + 0];\n",
+    "    ld.global.f32 %f1, [%rd6 + 4];\n",
+    "    ld.global.f32 %f2, [%rd6 + 8];\n",
+    "    ld.global.f32 %f10, [%rd6 + 12];\n",
+    "    ld.global.f32 %f4, [%rd6 + 16];\n",
+    "    ld.global.f32 %f5, [%rd6 + 20];\n",
+    "    ld.global.f32 %f6, [%rd6 + 24];\n",
+    "    ld.global.f32 %f11, [%rd6 + 28];\n\n",
+    "    mov.u32 %r6, 0;\n",
+    "    mov.u32 %r7, 0xFFFFFFFF;\n",
+    "    mov.f32 %f12, 0f00000000;\n",
+    "    mov.f32 %f13, 0f00000000;\n",
+    "    mov.f32 %f16, 0f7F800000;\n",
+    "    mov.u32 %r8, 0;\n",
+    "    mov.u32 %r9, 0;\n",
+    "    setp.eq.u32 %p0, %r5, 0;\n",
+    "    @%p0 bra RQ_STORE;\n",
+    "    setp.lt.f32 %p0, %f11, %f10;\n",
+    "    @%p0 bra RQ_STORE;\n\n",
+    "    abs.f32 %f30, %f4;\n",
+    "    setp.lt.f32 %p1, %f30, 0f1E3CE508;\n",
+    "    selp.f32 %f30, 0f1E3CE508, %f4, %p1;\n",
+    "    div.rn.f32 %f7, 0f3F800000, %f30;\n",
+    "    abs.f32 %f30, %f5;\n",
+    "    setp.lt.f32 %p1, %f30, 0f1E3CE508;\n",
+    "    selp.f32 %f30, 0f1E3CE508, %f5, %p1;\n",
+    "    div.rn.f32 %f8, 0f3F800000, %f30;\n",
+    "    abs.f32 %f30, %f6;\n",
+    "    setp.lt.f32 %p1, %f30, 0f1E3CE508;\n",
+    "    selp.f32 %f30, 0f1E3CE508, %f6, %p1;\n",
+    "    div.rn.f32 %f9, 0f3F800000, %f30;\n\n",
+    "    // Root AABB check\n",
+    "    ld.global.f32 %f60, [%rd0 + 0];\n",
+    "    ld.global.f32 %f61, [%rd0 + 4];\n",
+    "    ld.global.f32 %f62, [%rd0 + 8];\n",
+    "    ld.global.f32 %f63, [%rd0 + 16];\n",
+    "    ld.global.f32 %f64, [%rd0 + 20];\n",
+    "    ld.global.f32 %f65, [%rd0 + 24];\n",
+    "    sub.f32 %f66, %f60, %f0;\n",
+    "    sub.f32 %f67, %f63, %f0;\n",
+    "    mul.f32 %f66, %f66, %f7;\n",
+    "    mul.f32 %f67, %f67, %f7;\n",
+    "    min.f32 %f68, %f66, %f67;\n",
+    "    max.f32 %f69, %f66, %f67;\n",
+    "    max.f32 %f30, %f10, %f68;\n",
+    "    min.f32 %f31, %f11, %f69;\n",
+    "    sub.f32 %f66, %f61, %f1;\n",
+    "    sub.f32 %f67, %f64, %f1;\n",
+    "    mul.f32 %f66, %f66, %f8;\n",
+    "    mul.f32 %f67, %f67, %f8;\n",
+    "    min.f32 %f68, %f66, %f67;\n",
+    "    max.f32 %f69, %f66, %f67;\n",
+    "    max.f32 %f30, %f30, %f68;\n",
+    "    min.f32 %f31, %f31, %f69;\n",
+    "    sub.f32 %f66, %f62, %f2;\n",
+    "    sub.f32 %f67, %f65, %f2;\n",
+    "    mul.f32 %f66, %f66, %f9;\n",
+    "    mul.f32 %f67, %f67, %f9;\n",
+    "    min.f32 %f68, %f66, %f67;\n",
+    "    max.f32 %f69, %f66, %f67;\n",
+    "    max.f32 %f30, %f30, %f68;\n",
+    "    min.f32 %f31, %f31, %f69;\n",
+    "    setp.lt.f32 %p0, %f31, %f30;\n",
+    "    @%p0 bra RQ_STORE;\n\n",
+    "    mov.u32 %r10, 0;\n",
+    "    mov.u32 %r11, 0;\n",
+    "RQ_NODE:\n",
+    "    setp.ge.u32 %p0, %r10, %r5;\n",
+    "    @%p0 bra RQ_POP;\n",
+    "    add.u32 %r8, %r8, 1;\n",
+    "    mul.wide.u32 %rd7, %r10, 32;\n",
+    "    add.u64 %rd7, %rd0, %rd7;\n",
+    "    ld.global.u32 %r12, [%rd7 + 12];\n",
+    "    ld.global.u32 %r13, [%rd7 + 28];\n",
+    "    setp.gt.u32 %p0, %r13, 0;\n",
+    "    @%p0 bra RQ_LEAF;\n",
+    "    add.u32 %r14, %r12, 1;\n",
+    "    setp.ge.u32 %p0, %r14, %r5;\n",
+    "    @%p0 bra RQ_POP;\n",
+    "    mul.wide.u32 %rd8, %r12, 32;\n",
+    "    add.u64 %rd8, %rd0, %rd8;\n",
+    "    ld.global.f32 %f60, [%rd8 + 0];\n",
+    "    ld.global.f32 %f61, [%rd8 + 4];\n",
+    "    ld.global.f32 %f62, [%rd8 + 8];\n",
+    "    ld.global.f32 %f63, [%rd8 + 16];\n",
+    "    ld.global.f32 %f64, [%rd8 + 20];\n",
+    "    ld.global.f32 %f65, [%rd8 + 24];\n",
+    "    sub.f32 %f66, %f60, %f0;\n",
+    "    sub.f32 %f67, %f63, %f0;\n",
+    "    mul.f32 %f66, %f66, %f7;\n",
+    "    mul.f32 %f67, %f67, %f7;\n",
+    "    min.f32 %f68, %f66, %f67;\n",
+    "    max.f32 %f69, %f66, %f67;\n",
+    "    max.f32 %f14, %f10, %f68;\n",
+    "    min.f32 %f31, %f11, %f69;\n",
+    "    sub.f32 %f66, %f61, %f1;\n",
+    "    sub.f32 %f67, %f64, %f1;\n",
+    "    mul.f32 %f66, %f66, %f8;\n",
+    "    mul.f32 %f67, %f67, %f8;\n",
+    "    min.f32 %f68, %f66, %f67;\n",
+    "    max.f32 %f69, %f66, %f67;\n",
+    "    max.f32 %f14, %f14, %f68;\n",
+    "    min.f32 %f31, %f31, %f69;\n",
+    "    sub.f32 %f66, %f62, %f2;\n",
+    "    sub.f32 %f67, %f65, %f2;\n",
+    "    mul.f32 %f66, %f66, %f9;\n",
+    "    mul.f32 %f67, %f67, %f9;\n",
+    "    min.f32 %f68, %f66, %f67;\n",
+    "    max.f32 %f69, %f66, %f67;\n",
+    "    max.f32 %f14, %f14, %f68;\n",
+    "    min.f32 %f31, %f31, %f69;\n",
+    "    setp.ge.f32 %p1, %f31, %f14;\n",
+    "    add.u64 %rd8, %rd8, 32;\n",
+    "    ld.global.f32 %f60, [%rd8 + 0];\n",
+    "    ld.global.f32 %f61, [%rd8 + 4];\n",
+    "    ld.global.f32 %f62, [%rd8 + 8];\n",
+    "    ld.global.f32 %f63, [%rd8 + 16];\n",
+    "    ld.global.f32 %f64, [%rd8 + 20];\n",
+    "    ld.global.f32 %f65, [%rd8 + 24];\n",
+    "    sub.f32 %f66, %f60, %f0;\n",
+    "    sub.f32 %f67, %f63, %f0;\n",
+    "    mul.f32 %f66, %f66, %f7;\n",
+    "    mul.f32 %f67, %f67, %f7;\n",
+    "    min.f32 %f68, %f66, %f67;\n",
+    "    max.f32 %f69, %f66, %f67;\n",
+    "    max.f32 %f15, %f10, %f68;\n",
+    "    min.f32 %f31, %f11, %f69;\n",
+    "    sub.f32 %f66, %f61, %f1;\n",
+    "    sub.f32 %f67, %f64, %f1;\n",
+    "    mul.f32 %f66, %f66, %f8;\n",
+    "    mul.f32 %f67, %f67, %f8;\n",
+    "    min.f32 %f68, %f66, %f67;\n",
+    "    max.f32 %f69, %f66, %f67;\n",
+    "    max.f32 %f15, %f15, %f68;\n",
+    "    min.f32 %f31, %f31, %f69;\n",
+    "    sub.f32 %f66, %f62, %f2;\n",
+    "    sub.f32 %f67, %f65, %f2;\n",
+    "    mul.f32 %f66, %f66, %f9;\n",
+    "    mul.f32 %f67, %f67, %f9;\n",
+    "    min.f32 %f68, %f66, %f67;\n",
+    "    max.f32 %f69, %f66, %f67;\n",
+    "    max.f32 %f15, %f15, %f68;\n",
+    "    min.f32 %f31, %f31, %f69;\n",
+    "    setp.ge.f32 %p2, %f31, %f15;\n",
+    "    and.pred %p3, %p1, %p2;\n",
+    "    @%p3 bra RQ_BOTH;\n",
+    "    @%p1 mov.u32 %r10, %r12;\n",
+    "    @%p1 bra RQ_NODE;\n",
+    "    @%p2 mov.u32 %r10, %r14;\n",
+    "    @%p2 bra RQ_NODE;\n",
+    "    bra RQ_POP;\n",
+    "RQ_BOTH:\n",
+    "    setp.le.f32 %p3, %f14, %f15;\n",
+    "    selp.u32 %r15, %r12, %r14, %p3;\n",
+    "    selp.u32 %r16, %r14, %r12, %p3;\n",
+    "    selp.f32 %f17, %f15, %f14, %p3;\n",
+    "    setp.lt.f32 %p4, %f17, %f11;\n",
+    "    setp.lt.u32 %p5, %r11, 64;\n",
+    "    and.pred %p4, %p4, %p5;\n",
+    "    @!%p4 bra RQ_NEAR;\n",
+    "    mul.wide.u32 %rd9, %r11, 4;\n",
+    "    add.u64 %rd10, %rd4, %rd9;\n",
+    "    st.local.u32 [%rd10], %r16;\n",
+    "    add.u64 %rd10, %rd5, %rd9;\n",
+    "    st.local.f32 [%rd10], %f17;\n",
+    "    add.u32 %r11, %r11, 1;\n",
+    "RQ_NEAR:\n",
+    "    mov.u32 %r10, %r15;\n",
+    "    bra RQ_NODE;\n",
+    "RQ_LEAF:\n",
+    "    mov.u32 %r17, %r12;\n",
+    "    add.u32 %r18, %r12, %r13;\n",
+    "RQ_TRI:\n",
+    "    setp.ge.u32 %p0, %r17, %r18;\n",
+    "    @%p0 bra RQ_POP;\n",
+    "    add.u32 %r9, %r9, 1;\n",
+    "    mul.wide.u32 %rd11, %r17, 40;\n",
+    "    add.u64 %rd11, %rd1, %rd11;\n",
+    "    ld.global.f32 %f32, [%rd11 + 0];\n",
+    "    ld.global.f32 %f33, [%rd11 + 4];\n",
+    "    ld.global.f32 %f34, [%rd11 + 8];\n",
+    "    ld.global.f32 %f35, [%rd11 + 12];\n",
+    "    ld.global.f32 %f36, [%rd11 + 16];\n",
+    "    ld.global.f32 %f37, [%rd11 + 20];\n",
+    "    ld.global.f32 %f38, [%rd11 + 24];\n",
+    "    ld.global.f32 %f39, [%rd11 + 28];\n",
+    "    ld.global.f32 %f40, [%rd11 + 32];\n",
+    "    sub.f32 %f41, %f35, %f32;\n",
+    "    sub.f32 %f42, %f36, %f33;\n",
+    "    sub.f32 %f43, %f37, %f34;\n",
+    "    sub.f32 %f44, %f38, %f32;\n",
+    "    sub.f32 %f45, %f39, %f33;\n",
+    "    sub.f32 %f46, %f40, %f34;\n",
+    "    mul.f32 %f47, %f5, %f46;\n",
+    "    mul.f32 %f30, %f6, %f45;\n",
+    "    sub.f32 %f47, %f47, %f30;\n",
+    "    mul.f32 %f48, %f6, %f44;\n",
+    "    mul.f32 %f30, %f4, %f46;\n",
+    "    sub.f32 %f48, %f48, %f30;\n",
+    "    mul.f32 %f49, %f4, %f45;\n",
+    "    mul.f32 %f30, %f5, %f44;\n",
+    "    sub.f32 %f49, %f49, %f30;\n",
+    "    mul.f32 %f50, %f41, %f47;\n",
+    "    fma.rn.f32 %f50, %f42, %f48, %f50;\n",
+    "    fma.rn.f32 %f50, %f43, %f49, %f50;\n",
+    "    abs.f32 %f30, %f50;\n",
+    "    setp.lt.f32 %p0, %f30, 0f33D6BF95;\n",
+    "    @%p0 bra RQ_TRI_NEXT;\n",
+    "    div.rn.f32 %f51, 0f3F800000, %f50;\n",
+    "    sub.f32 %f52, %f0, %f32;\n",
+    "    sub.f32 %f53, %f1, %f33;\n",
+    "    sub.f32 %f54, %f2, %f34;\n",
+    "    mul.f32 %f55, %f52, %f47;\n",
+    "    fma.rn.f32 %f55, %f53, %f48, %f55;\n",
+    "    fma.rn.f32 %f55, %f54, %f49, %f55;\n",
+    "    mul.f32 %f55, %f55, %f51;\n",
+    "    setp.lt.f32 %p0, %f55, 0fB727C5AC;\n",
+    "    @%p0 bra RQ_TRI_NEXT;\n",
+    "    setp.gt.f32 %p0, %f55, 0f3F800054;\n",
+    "    @%p0 bra RQ_TRI_NEXT;\n",
+    "    mul.f32 %f56, %f53, %f43;\n",
+    "    mul.f32 %f30, %f54, %f42;\n",
+    "    sub.f32 %f56, %f56, %f30;\n",
+    "    mul.f32 %f57, %f54, %f41;\n",
+    "    mul.f32 %f30, %f52, %f43;\n",
+    "    sub.f32 %f57, %f57, %f30;\n",
+    "    mul.f32 %f58, %f52, %f42;\n",
+    "    mul.f32 %f30, %f53, %f41;\n",
+    "    sub.f32 %f58, %f58, %f30;\n",
+    "    mul.f32 %f59, %f4, %f56;\n",
+    "    fma.rn.f32 %f59, %f5, %f57, %f59;\n",
+    "    fma.rn.f32 %f59, %f6, %f58, %f59;\n",
+    "    mul.f32 %f59, %f59, %f51;\n",
+    "    setp.lt.f32 %p0, %f59, 0fB727C5AC;\n",
+    "    @%p0 bra RQ_TRI_NEXT;\n",
+    "    add.f32 %f30, %f55, %f59;\n",
+    "    setp.gt.f32 %p0, %f30, 0f3F800054;\n",
+    "    @%p0 bra RQ_TRI_NEXT;\n",
+    "    mul.f32 %f31, %f44, %f56;\n",
+    "    fma.rn.f32 %f31, %f45, %f57, %f31;\n",
+    "    fma.rn.f32 %f31, %f46, %f58, %f31;\n",
+    "    mul.f32 %f31, %f31, %f51;\n",
+    "    setp.lt.f32 %p0, %f31, %f10;\n",
+    "    @%p0 bra RQ_TRI_NEXT;\n",
+    "    setp.gt.f32 %p0, %f31, %f11;\n",
+    "    @%p0 bra RQ_TRI_NEXT;\n",
+    "    mov.f32 %f11, %f31;\n",
+    "    mov.f32 %f16, %f31;\n",
+    "    mov.f32 %f12, %f55;\n",
+    "    mov.f32 %f13, %f59;\n",
+    "    mov.u32 %r6, 1;\n",
+    "    ld.global.u32 %r7, [%rd11 + 36];\n",
+    "RQ_TRI_NEXT:\n",
+    "    add.u32 %r17, %r17, 1;\n",
+    "    bra RQ_TRI;\n",
+    "RQ_POP:\n",
+    "    setp.eq.u32 %p0, %r11, 0;\n",
+    "    @%p0 bra RQ_STORE;\n",
+    "    sub.u32 %r11, %r11, 1;\n",
+    "    mul.wide.u32 %rd9, %r11, 4;\n",
+    "    add.u64 %rd10, %rd5, %rd9;\n",
+    "    ld.local.f32 %f17, [%rd10];\n",
+    "    setp.ge.f32 %p0, %f17, %f11;\n",
+    "    @%p0 bra RQ_POP;\n",
+    "    add.u64 %rd10, %rd4, %rd9;\n",
+    "    ld.local.u32 %r10, [%rd10];\n",
+    "    bra RQ_NODE;\n",
+    "RQ_STORE:\n",
+    "    mul.wide.u32 %rd6, %r3, 28;\n",
+    "    add.u64 %rd6, %rd3, %rd6;\n",
+    "    st.global.u32 [%rd6 + 0], %r6;\n",
+    "    st.global.u32 [%rd6 + 4], %r7;\n",
+    "    st.global.f32 [%rd6 + 8], %f16;\n",
+    "    st.global.f32 [%rd6 + 12], %f12;\n",
+    "    st.global.f32 [%rd6 + 16], %f13;\n",
+    "    st.global.u32 [%rd6 + 20], %r8;\n",
+    "    st.global.u32 [%rd6 + 24], %r9;\n",
+    "RQ_EXIT:\n",
     "    ret;\n",
     "}\n\0"
 ).as_bytes();

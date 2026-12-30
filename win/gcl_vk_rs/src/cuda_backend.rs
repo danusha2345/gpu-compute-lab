@@ -12,8 +12,9 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::rt_pipeline::{
-    BvhNode, GLOBAL_RT, GclVkRtStats, MAX_BVH_NODES, MAX_BVH_TRIANGLES, RT_BVH2_PTX,
-    RT_BVH2_PTX_ENTRY, Triangle, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+    BvhNode, GLOBAL_RT, GclRayHit, GclRayQueryInput, GclVkRtStats, MAX_BVH_NODES,
+    MAX_BVH_TRIANGLES, RT_BVH2_PTX, RT_BVH2_PTX_ENTRY, RT_RAY_QUERY_PTX_ENTRY, Triangle,
+    VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
 };
 use crate::spirv_to_ptx::{GclPtxMeta, translate_spirv_to_ptx};
 use crate::state::GLOBAL_VK;
@@ -288,6 +289,7 @@ pub struct CudaBackend {
     pc_dptr: CuDevicePtr,
     rt_cu_mod: CuModule,
     rt_cu_func: CuFunction,
+    rt_rq_func: CuFunction,
     rt_stats: GclVkRtStats,
     mems: [CudaMemEntry; CUDA_MAX_MEMS],
     bufs: [CudaBufEntry; CUDA_MAX_BUFS],
@@ -310,6 +312,7 @@ impl CudaBackend {
             pc_dptr: 0,
             rt_cu_mod: ptr::null_mut(),
             rt_cu_func: ptr::null_mut(),
+            rt_rq_func: ptr::null_mut(),
             rt_stats: GclVkRtStats {
                 gpu_rt_dispatches: 0,
                 cpu_rt_fallbacks: 0,
@@ -1071,6 +1074,203 @@ impl GlobalCudaState {
             }
         }
         self.with_lock(|b| b.rt_cu_func)
+    }
+
+    fn ensure_rt_ray_query_kernel(&self, vt: &GclCudaVtable) -> CuFunction {
+        let existing = self.with_lock(|b| b.rt_rq_func);
+        if !existing.is_null() {
+            return existing;
+        }
+        let trace_func = self.ensure_rt_kernel(vt);
+        if trace_func.is_null() {
+            return ptr::null_mut();
+        }
+        let cu_mod = self.with_lock(|b| b.rt_cu_mod);
+        if cu_mod.is_null() {
+            return ptr::null_mut();
+        }
+        let Some(f_get_func) = vt.f_mod_get_func else {
+            return ptr::null_mut();
+        };
+        let mut rq_func: CuFunction = ptr::null_mut();
+        if unsafe { f_get_func(&mut rq_func, cu_mod, RT_RAY_QUERY_PTX_ENTRY.as_ptr()) } != 0
+            || rq_func.is_null()
+        {
+            return ptr::null_mut();
+        }
+        self.with_lock(|b| {
+            if b.rt_rq_func.is_null() {
+                b.rt_rq_func = rq_func;
+            }
+            b.rt_rq_func
+        })
+    }
+
+    /// Executes an inline `VK_KHR_ray_query` batch on GPU PTX (`gcl_rt_ray_query_batch`),
+    /// falling back automatically to CPU ordered short-stack SAH-BVH2 traversal when CUDA is inactive.
+    pub fn ray_query_batch(
+        &self,
+        as_handle: u64,
+        rays: &[GclRayQueryInput],
+        out_hits: &mut [GclRayHit],
+    ) -> bool {
+        let ray_count = rays.len();
+        if ray_count == 0 || out_hits.len() < ray_count || as_handle == 0 {
+            return false;
+        }
+        let vt_opt = self.with_lock(|b| if b.active { Some(b.vt) } else { None });
+        if let Some(vt) = vt_opt {
+            if vt.ensure_ctx() {
+                if let (
+                    Some(f_alloc),
+                    Some(f_free),
+                    Some(f_htod),
+                    Some(f_dtoh),
+                    Some(f_launch),
+                ) = (
+                    vt.f_mem_alloc,
+                    vt.f_mem_free,
+                    vt.f_memcpy_htod,
+                    vt.f_memcpy_dtoh,
+                    vt.f_launch_kernel,
+                ) {
+                    let rq_func = self.ensure_rt_ray_query_kernel(&vt);
+                    if !rq_func.is_null() {
+                        let mut nodes_copy = [BvhNode::empty(); MAX_BVH_NODES];
+                        let mut tris_copy = [Triangle::zeroed(); MAX_BVH_TRIANGLES];
+                        let snap = GLOBAL_RT.with_lock(|rt| {
+                            rt.snapshot_bvh_for_gpu(as_handle, &mut nodes_copy, &mut tris_copy)
+                        });
+                        if let Some((ncnt, tcnt)) = snap {
+                            let nodes_bytes =
+                                ncnt.saturating_mul(core::mem::size_of::<BvhNode>());
+                            let tris_bytes =
+                                tcnt.saturating_mul(core::mem::size_of::<Triangle>());
+                            let rays_bytes =
+                                ray_count.saturating_mul(core::mem::size_of::<GclRayQueryInput>());
+                            let hits_bytes =
+                                ray_count.saturating_mul(core::mem::size_of::<GclRayHit>());
+                            let mut d_nodes: CuDevicePtr = 0;
+                            let mut d_tris: CuDevicePtr = 0;
+                            let mut d_rays: CuDevicePtr = 0;
+                            let mut d_hits: CuDevicePtr = 0;
+                            let alloc_ok = unsafe { f_alloc(&mut d_nodes, nodes_bytes) } == 0
+                                && d_nodes != 0
+                                && unsafe { f_alloc(&mut d_tris, tris_bytes) } == 0
+                                && d_tris != 0
+                                && unsafe { f_alloc(&mut d_rays, rays_bytes) } == 0
+                                && d_rays != 0
+                                && unsafe { f_alloc(&mut d_hits, hits_bytes) } == 0
+                                && d_hits != 0;
+                            let mut did_gpu = false;
+                            if alloc_ok {
+                                let htod_ok = unsafe {
+                                    f_htod(
+                                        d_nodes,
+                                        nodes_copy.as_ptr() as *const c_void,
+                                        nodes_bytes,
+                                    )
+                                } == 0
+                                    && unsafe {
+                                        f_htod(
+                                            d_tris,
+                                            tris_copy.as_ptr() as *const c_void,
+                                            tris_bytes,
+                                        )
+                                    } == 0
+                                    && unsafe {
+                                        f_htod(d_rays, rays.as_ptr() as *const c_void, rays_bytes)
+                                    } == 0;
+                                if htod_ok {
+                                    let mut p_rcnt = ray_count as u32;
+                                    let mut p_ncnt = ncnt as u32;
+                                    let mut kparams: [*mut c_void; 6] = [
+                                        (&mut d_nodes as *mut u64) as *mut c_void,
+                                        (&mut d_tris as *mut u64) as *mut c_void,
+                                        (&mut d_rays as *mut u64) as *mut c_void,
+                                        (&mut d_hits as *mut u64) as *mut c_void,
+                                        (&mut p_rcnt as *mut u32) as *mut c_void,
+                                        (&mut p_ncnt as *mut u32) as *mut c_void,
+                                    ];
+                                    let bx = 128u32;
+                                    let gx = ((ray_count as u32) + bx - 1) / bx;
+                                    if unsafe {
+                                        f_launch(
+                                            rq_func,
+                                            gx,
+                                            1,
+                                            1,
+                                            bx,
+                                            1,
+                                            1,
+                                            0,
+                                            ptr::null_mut(),
+                                            kparams.as_mut_ptr(),
+                                            ptr::null_mut(),
+                                        )
+                                    } == 0
+                                        && unsafe {
+                                            f_dtoh(
+                                                out_hits.as_mut_ptr() as *mut c_void,
+                                                d_hits,
+                                                hits_bytes,
+                                            )
+                                        } == 0
+                                    {
+                                        if let Some(f_sync) = vt.f_ctx_sync {
+                                            let _ = unsafe { f_sync() };
+                                        }
+                                        self.with_lock(|b| {
+                                            b.dispatch_count = b.dispatch_count.wrapping_add(1);
+                                            b.rt_stats.gpu_rt_dispatches =
+                                                b.rt_stats.gpu_rt_dispatches.wrapping_add(1);
+                                            b.rt_stats.rays_traced = b
+                                                .rt_stats
+                                                .rays_traced
+                                                .wrapping_add(ray_count as u32);
+                                            b.rt_stats.last_width = ray_count as u32;
+                                            b.rt_stats.last_height = 1;
+                                            b.rt_stats.last_backend = 1;
+                                        });
+                                        did_gpu = true;
+                                    }
+                                }
+                            }
+                            if d_hits != 0 {
+                                unsafe { f_free(d_hits) };
+                            }
+                            if d_rays != 0 {
+                                unsafe { f_free(d_rays) };
+                            }
+                            if d_tris != 0 {
+                                unsafe { f_free(d_tris) };
+                            }
+                            if d_nodes != 0 {
+                                unsafe { f_free(d_nodes) };
+                            }
+                            if did_gpu {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Automatic CPU fallback when CUDA is inactive or launch failed
+        let ok = GLOBAL_RT
+            .with_lock(|rt| rt.trace_ray_batch_cpu(as_handle, rays, out_hits).is_ok());
+        if ok {
+            self.with_lock(|b| {
+                b.rt_stats.cpu_rt_fallbacks = b.rt_stats.cpu_rt_fallbacks.wrapping_add(1);
+                b.rt_stats.rays_traced =
+                    b.rt_stats.rays_traced.wrapping_add(ray_count as u32);
+                b.rt_stats.last_width = ray_count as u32;
+                b.rt_stats.last_height = 1;
+                b.rt_stats.last_backend = 2;
+            });
+        }
+        ok
     }
 
     pub fn execute_cb_with<FDesc, FHost>(

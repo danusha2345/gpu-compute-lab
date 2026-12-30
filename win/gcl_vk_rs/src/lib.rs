@@ -2988,7 +2988,7 @@ mod tests {
     fn test_rt_04_ptx_kernel_and_cpu_raytrace_image_parity() {
         use crate::rt_pipeline::{
             AsRegistry, RT_BVH2_PTX, RT_BVH2_PTX_ENTRY, RT_MISS_RGBA8, generate_primary_ray,
-            shade_ray_hit,
+            shade_ray_multibounce,
         };
         use crate::types::VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
 
@@ -3039,7 +3039,7 @@ mod tests {
         let center_hit = reg.trace_ray(handle, &center_ray).unwrap();
         assert_eq!(center_hit.hit, 1);
         assert_eq!(center_hit.prim_id, 2);
-        assert_eq!(img[(8 * w + 8) as usize], shade_ray_hit(&center_hit));
+        assert_eq!(img[(8 * w + 8) as usize], shade_ray_multibounce(reg.bvh_ref(handle).unwrap(), &center_ray, &center_hit));
         assert_ne!(img[(8 * w + 8) as usize], RT_MISS_RGBA8);
 
         // Count distinct non-miss colors across the image

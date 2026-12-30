@@ -1,9 +1,9 @@
 //! Pure `no_std` GPU architecture classification, PCI device lookup, and CUDA
 //! `cuDeviceGetAttribute` / `cuDeviceGetPCIBusId` helpers.
 //!
-//! Mirrors `win/gcl_kmdf/gcl_nvcuda.c` lines 1644вЂ“1700 and 1773вЂ“1853,
-//! extended with Blackwell datacenter (`0x1A0..=0x1AF`, `sm_100`) and full
-//! Ada Lovelace (`0x190..=0x19F`) coverage.
+//! Covers Pascal (`sm_60/61`), Volta (`sm_70`), Turing (`sm_75`), Ampere
+//! (`sm_80/86`), Ada Lovelace (`sm_89`), Hopper (`sm_90`), and Blackwell
+//! (`sm_100/120`).
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -104,6 +104,33 @@ pub const fn arch_profile_for_boot0(boot0: u32) -> ArchProfile {
             max_smem_optin: 65_536,
             max_blocks_per_sm: 16,
         }
+    } else if chip >= 0x140 && chip <= 0x14F {
+        ArchProfile {
+            cc_major: 7,
+            cc_minor: 0,
+            max_threads_per_sm: 2048,
+            max_smem_per_sm: 98_304,
+            max_smem_optin: 98_304,
+            max_blocks_per_sm: 32,
+        }
+    } else if chip == 0x130 {
+        ArchProfile {
+            cc_major: 6,
+            cc_minor: 0,
+            max_threads_per_sm: 2048,
+            max_smem_per_sm: 65_536,
+            max_smem_optin: 49_152,
+            max_blocks_per_sm: 32,
+        }
+    } else if chip >= 0x131 && chip <= 0x13F {
+        ArchProfile {
+            cc_major: 6,
+            cc_minor: 1,
+            max_threads_per_sm: 2048,
+            max_smem_per_sm: 98_304,
+            max_smem_optin: 49_152,
+            max_blocks_per_sm: 32,
+        }
     } else {
         ArchProfile {
             cc_major: 8,
@@ -122,32 +149,103 @@ pub const fn lookup_pci_gpu(vid: u16, did: u16) -> (Option<&'static [u8]>, i32, 
         return (None, 1_700_000, 9_500_000);
     }
     match did {
-        0x2204 => (Some(b"NVIDIA GeForce RTX 3090"), 1_695_000, 9_751_000),
+        // Pascal (sm_60 / sm_61)
+        0x15F7 | 0x15F8 | 0x15F9 => (Some(b"NVIDIA Tesla P100"), 1_328_000, 715_000),
+        0x1B00 => (Some(b"NVIDIA TITAN X (Pascal)"), 1_531_000, 5_005_000),
+        0x1B02 => (Some(b"NVIDIA TITAN Xp"), 1_582_000, 5_705_000),
+        0x1B06 => (Some(b"NVIDIA GeForce GTX 1080 Ti"), 1_582_000, 5_505_000),
+        0x1B38 => (Some(b"NVIDIA Tesla P40"), 1_531_000, 3_615_000),
+        0x1B80 => (Some(b"NVIDIA GeForce GTX 1080"), 1_733_000, 5_005_000),
+        0x1B81 => (Some(b"NVIDIA GeForce GTX 1070"), 1_683_000, 4_004_000),
+        0x1B82 => (Some(b"NVIDIA GeForce GTX 1070 Ti"), 1_683_000, 4_004_000),
+        0x1BB3 => (Some(b"NVIDIA Tesla P4"), 1_113_000, 3_003_000),
+        0x1C02 => (Some(b"NVIDIA GeForce GTX 1060 3GB"), 1_708_000, 4_004_000),
+        0x1C03 => (Some(b"NVIDIA GeForce GTX 1060 6GB"), 1_708_000, 4_004_000),
+        // Volta (sm_70)
+        0x1D81 => (Some(b"NVIDIA TITAN V"), 1_455_000, 850_000),
+        0x1DB1 => (Some(b"NVIDIA Tesla V100 SXM2 16GB"), 1_530_000, 877_000),
+        0x1DB4 => (Some(b"NVIDIA Tesla V100 PCIe 16GB"), 1_380_000, 877_000),
+        0x1DB5 => (Some(b"NVIDIA Tesla V100 SXM2 32GB"), 1_530_000, 877_000),
+        0x1DB6 => (Some(b"NVIDIA Tesla V100 PCIe 32GB"), 1_380_000, 877_000),
+        0x1DBA => (Some(b"NVIDIA Quadro GV100"), 1_627_000, 850_000),
+        0x1DF6 => (Some(b"NVIDIA Tesla V100S PCIe 32GB"), 1_601_000, 1_107_000),
+        // Turing (sm_75)
+        0x1E02 => (Some(b"NVIDIA TITAN RTX"), 1_770_000, 7_000_000),
+        0x1E04 | 0x1E07 => (Some(b"NVIDIA GeForce RTX 2080 Ti"), 1_545_000, 7_000_000),
+        0x1E30 => (Some(b"NVIDIA Quadro RTX 6000"), 1_770_000, 7_000_000),
+        0x1E78 => (Some(b"NVIDIA Quadro RTX 8000"), 1_770_000, 7_000_000),
+        0x1E81 => (Some(b"NVIDIA GeForce RTX 2080 SUPER"), 1_815_000, 7_750_000),
+        0x1E82 | 0x1E87 => (Some(b"NVIDIA GeForce RTX 2080"), 1_710_000, 7_000_000),
+        0x1E84 => (Some(b"NVIDIA GeForce RTX 2070 SUPER"), 1_770_000, 7_000_000),
+        0x1E89 | 0x1F08 => (Some(b"NVIDIA GeForce RTX 2060"), 1_680_000, 7_000_000),
+        0x1EB0 => (Some(b"NVIDIA Quadro RTX 5000"), 1_815_000, 7_000_000),
+        0x1EB1 => (Some(b"NVIDIA Quadro RTX 4000"), 1_545_000, 6_500_000),
+        0x1EB8 => (Some(b"NVIDIA Tesla T4"), 1_590_000, 5_000_000),
+        0x1F02 | 0x1F07 => (Some(b"NVIDIA GeForce RTX 2070"), 1_620_000, 7_000_000),
+        0x1F06 => (Some(b"NVIDIA GeForce RTX 2060 SUPER"), 1_650_000, 7_000_000),
+        0x1F0A | 0x1F82 => (Some(b"NVIDIA GeForce GTX 1650"), 1_665_000, 6_000_000),
+        0x2182 => (Some(b"NVIDIA GeForce GTX 1660 Ti"), 1_770_000, 6_000_000),
+        0x2184 => (Some(b"NVIDIA GeForce GTX 1660"), 1_785_000, 4_001_000),
+        0x2187 => (Some(b"NVIDIA GeForce GTX 1650 SUPER"), 1_725_000, 6_000_000),
+        0x21C4 => (Some(b"NVIDIA GeForce GTX 1660 SUPER"), 1_785_000, 7_000_000),
+        // Ampere Datacenter (sm_80)
+        0x20B0 | 0x20F1 => (Some(b"NVIDIA A100"), 1_410_000, 1_215_000),
+        0x20B2 | 0x20B5 => (Some(b"NVIDIA A100 80GB"), 1_410_000, 1_593_000),
+        0x20B7 => (Some(b"NVIDIA A30"), 1_440_000, 1_215_000),
+        // Ampere Consumer / Workstation (sm_86)
         0x2203 => (Some(b"NVIDIA GeForce RTX 3090 Ti"), 1_860_000, 10_501_000),
-        0x2208 => (Some(b"NVIDIA GeForce RTX 3080 Ti"), 1_665_000, 9_501_000),
+        0x2204 => (Some(b"NVIDIA GeForce RTX 3090"), 1_695_000, 9_751_000),
         0x2206 | 0x2216 => (Some(b"NVIDIA GeForce RTX 3080"), 1_710_000, 9_501_000),
+        0x2208 => (Some(b"NVIDIA GeForce RTX 3080 Ti"), 1_665_000, 9_501_000),
         0x220A => (Some(b"NVIDIA GeForce RTX 3080 12GB"), 1_710_000, 9_501_000),
-        0x2482 => (Some(b"NVIDIA GeForce RTX 3070 Ti"), 1_770_000, 9_501_000),
-        0x2484 | 0x2488 => (Some(b"NVIDIA GeForce RTX 3070"), 1_725_000, 7_000_000),
-        0x2486 | 0x2489 => (Some(b"NVIDIA GeForce RTX 3060 Ti"), 1_665_000, 7_000_000),
-        0x2503 | 0x2504 => (Some(b"NVIDIA GeForce RTX 3060"), 1_777_000, 7_500_000),
         0x2230 => (Some(b"NVIDIA RTX A6000"), 1_800_000, 8_000_000),
         0x2231 => (Some(b"NVIDIA RTX A5000"), 1_695_000, 8_000_000),
+        0x2232 => (Some(b"NVIDIA RTX A4500"), 1_650_000, 8_000_000),
         0x2235 => (Some(b"NVIDIA A40"), 1_740_000, 7_250_000),
-        0x20B0 | 0x20B2 => (Some(b"NVIDIA A100"), 1_410_000, 1_593_000),
-        0x2330 | 0x2331 => (Some(b"NVIDIA H100"), 1_830_000, 2_619_000),
+        0x2236 => (Some(b"NVIDIA A10"), 1_695_000, 6_251_000),
+        0x2237 => (Some(b"NVIDIA A10G"), 1_710_000, 6_251_000),
+        0x2482 => (Some(b"NVIDIA GeForce RTX 3070 Ti"), 1_770_000, 9_501_000),
+        0x2484 | 0x2488 => (Some(b"NVIDIA GeForce RTX 3070"), 1_725_000, 7_000_000),
+        0x2486 | 0x2489 | 0x24C9 => (Some(b"NVIDIA GeForce RTX 3060 Ti"), 1_665_000, 7_000_000),
+        0x2487 | 0x2503 | 0x2504 => (Some(b"NVIDIA GeForce RTX 3060"), 1_777_000, 7_500_000),
+        0x24B0 => (Some(b"NVIDIA RTX A4000"), 1_560_000, 7_000_000),
+        0x2507 | 0x2508 | 0x2582 => (Some(b"NVIDIA GeForce RTX 3050"), 1_777_000, 7_000_000),
+        // Hopper (sm_90)
+        0x2321 => (Some(b"NVIDIA H100 NVL"), 1_785_000, 2_619_000),
+        0x2330 => (Some(b"NVIDIA H100"), 1_830_000, 2_619_000),
+        0x2331 => (Some(b"NVIDIA H100 PCIe"), 1_755_000, 1_593_000),
+        0x2335 => (Some(b"NVIDIA H200 SXM"), 1_980_000, 3_201_000),
+        0x233B => (Some(b"NVIDIA H200 NVL"), 1_785_000, 3_201_000),
+        0x2342 | 0x2348 => (Some(b"NVIDIA GH200"), 1_980_000, 2_619_000),
+        // Ada Lovelace (sm_89)
         0x2684 => (Some(b"NVIDIA GeForce RTX 4090"), 2_520_000, 10_501_000),
+        0x2685 => (Some(b"NVIDIA GeForce RTX 4090 D"), 2_520_000, 10_501_000),
         0x26B1 => (Some(b"NVIDIA RTX 6000 Ada"), 2_505_000, 10_000_000),
+        0x26B2 => (Some(b"NVIDIA RTX 5000 Ada"), 2_550_000, 9_000_000),
+        0x26B3 => (Some(b"NVIDIA RTX 4500 Ada"), 2_580_000, 9_000_000),
+        0x26B5 => (Some(b"NVIDIA L40"), 2_490_000, 9_000_000),
         0x26B9 => (Some(b"NVIDIA L40S"), 2_520_000, 9_000_000),
-        0x27B8 => (Some(b"NVIDIA L4"), 2_040_000, 6_250_000),
-        0x2704 => (Some(b"NVIDIA GeForce RTX 4080"), 2_505_000, 11_200_000),
         0x2702 => (Some(b"NVIDIA GeForce RTX 4080 SUPER"), 2_550_000, 11_500_000),
+        0x2704 => (Some(b"NVIDIA GeForce RTX 4080"), 2_505_000, 11_200_000),
+        0x2705 => (Some(b"NVIDIA GeForce RTX 4070 Ti SUPER"), 2_610_000, 10_501_000),
         0x2782 => (Some(b"NVIDIA GeForce RTX 4070 Ti"), 2_610_000, 10_501_000),
+        0x2783 => (Some(b"NVIDIA GeForce RTX 4070 SUPER"), 2_475_000, 10_501_000),
         0x2786 => (Some(b"NVIDIA GeForce RTX 4070"), 2_475_000, 10_501_000),
+        0x27B0 | 0x27B2 => (Some(b"NVIDIA RTX 4000 Ada"), 2_175_000, 9_000_000),
+        0x27B8 => (Some(b"NVIDIA L4"), 2_040_000, 6_250_000),
+        0x2803 | 0x2805 => (Some(b"NVIDIA GeForce RTX 4060 Ti"), 2_535_000, 9_000_000),
+        0x2882 => (Some(b"NVIDIA GeForce RTX 4060"), 2_460_000, 8_500_000),
+        // Blackwell Datacenter (sm_100)
+        0x2900 => (Some(b"NVIDIA B100"), 1_837_000, 4_000_000),
+        0x2901 | 0x2941 => (Some(b"NVIDIA B200"), 1_965_000, 4_000_000),
+        0x29C0 => (Some(b"NVIDIA GB200"), 2_062_000, 4_000_000),
+        // Blackwell Consumer / Workstation (sm_120)
         0x2B85 => (Some(b"NVIDIA GeForce RTX 5090"), 2_407_000, 14_000_000),
+        0x2B87 => (Some(b"NVIDIA GeForce RTX 5090 D"), 2_407_000, 14_000_000),
+        0x2BB1 | 0x2BB5 => (Some(b"NVIDIA RTX PRO 6000 Blackwell"), 2_617_000, 14_000_000),
         0x2C02 => (Some(b"NVIDIA GeForce RTX 5080"), 2_617_000, 15_000_000),
-        0x1E04 | 0x1E07 => (Some(b"NVIDIA GeForce RTX 2080 Ti"), 1_545_000, 7_000_000),
-        0x1EB8 => (Some(b"NVIDIA Tesla T4"), 1_590_000, 5_000_000),
+        0x2C05 => (Some(b"NVIDIA GeForce RTX 5070 Ti"), 2_452_000, 14_000_000),
+        0x2F04 => (Some(b"NVIDIA GeForce RTX 5070"), 2_512_000, 14_000_000),
         _ => (None, 1_700_000, 9_500_000),
     }
 }
@@ -374,7 +472,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn arch_profiles_cover_turing_through_blackwell() {
+    fn arch_profiles_cover_pascal_through_blackwell() {
+        let p100 = arch_profile_for_boot0(0x1300_00A1);
+        assert_eq!((p100.cc_major, p100.cc_minor), (6, 0));
+        assert_eq!(p100.max_threads_per_sm, 2048);
+        assert_eq!(p100.max_smem_per_sm, 65_536);
+
+        let gp102 = arch_profile_for_boot0(0x1320_00A1);
+        assert_eq!((gp102.cc_major, gp102.cc_minor), (6, 1));
+        assert_eq!(gp102.max_smem_per_sm, 98_304);
+        assert_eq!(gp102.max_smem_optin, 49_152);
+
+        let gv100 = arch_profile_for_boot0(0x1400_00A1);
+        assert_eq!((gv100.cc_major, gv100.cc_minor), (7, 0));
+        assert_eq!(gv100.max_threads_per_sm, 2048);
+        assert_eq!(gv100.max_smem_optin, 98_304);
+
         assert_eq!(arch_profile_for_boot0(0x1640_00A1).cc_major, 7);
         assert_eq!(arch_profile_for_boot0(0x1700_00A1).max_smem_per_sm, 167_936);
         assert_eq!(arch_profile_for_boot0(0x1720_00A1).cc_minor, 6);
@@ -383,6 +496,67 @@ mod tests {
         assert_eq!(arch_profile_for_boot0(0x1A00_00A1).cc_major, 10);
         assert_eq!(arch_profile_for_boot0(0x1A00_00A1).max_blocks_per_sm, 32);
         assert_eq!(arch_profile_for_boot0(0x1B20_00A1).cc_major, 12);
+    }
+
+    #[test]
+    fn pci_lookup_covers_all_nvidia_generations() {
+        let cases: &[(u16, &[u8])] = &[
+            // Pascal
+            (0x15F8, b"NVIDIA Tesla P100"),
+            (0x1B06, b"NVIDIA GeForce GTX 1080 Ti"),
+            (0x1B80, b"NVIDIA GeForce GTX 1080"),
+            (0x1B81, b"NVIDIA GeForce GTX 1070"),
+            (0x1C03, b"NVIDIA GeForce GTX 1060 6GB"),
+            // Volta
+            (0x1DB4, b"NVIDIA Tesla V100 PCIe 16GB"),
+            (0x1DB5, b"NVIDIA Tesla V100 SXM2 32GB"),
+            (0x1D81, b"NVIDIA TITAN V"),
+            // Turing
+            (0x1F82, b"NVIDIA GeForce GTX 1650"),
+            (0x21C4, b"NVIDIA GeForce GTX 1660 SUPER"),
+            (0x1F08, b"NVIDIA GeForce RTX 2060"),
+            (0x1E82, b"NVIDIA GeForce RTX 2080"),
+            (0x1E04, b"NVIDIA GeForce RTX 2080 Ti"),
+            (0x1EB8, b"NVIDIA Tesla T4"),
+            (0x1E30, b"NVIDIA Quadro RTX 6000"),
+            // Ampere
+            (0x20B0, b"NVIDIA A100"),
+            (0x20B7, b"NVIDIA A30"),
+            (0x2236, b"NVIDIA A10"),
+            (0x2235, b"NVIDIA A40"),
+            (0x2507, b"NVIDIA GeForce RTX 3050"),
+            (0x2504, b"NVIDIA GeForce RTX 3060"),
+            (0x2484, b"NVIDIA GeForce RTX 3070"),
+            (0x2206, b"NVIDIA GeForce RTX 3080"),
+            (0x2204, b"NVIDIA GeForce RTX 3090"),
+            (0x2203, b"NVIDIA GeForce RTX 3090 Ti"),
+            // Ada
+            (0x2882, b"NVIDIA GeForce RTX 4060"),
+            (0x2786, b"NVIDIA GeForce RTX 4070"),
+            (0x2704, b"NVIDIA GeForce RTX 4080"),
+            (0x2684, b"NVIDIA GeForce RTX 4090"),
+            (0x27B8, b"NVIDIA L4"),
+            (0x26B9, b"NVIDIA L40S"),
+            (0x26B1, b"NVIDIA RTX 6000 Ada"),
+            // Hopper
+            (0x2330, b"NVIDIA H100"),
+            (0x2335, b"NVIDIA H200 SXM"),
+            (0x2342, b"NVIDIA GH200"),
+            // Blackwell
+            (0x2900, b"NVIDIA B100"),
+            (0x2901, b"NVIDIA B200"),
+            (0x29C0, b"NVIDIA GB200"),
+            (0x2F04, b"NVIDIA GeForce RTX 5070"),
+            (0x2C05, b"NVIDIA GeForce RTX 5070 Ti"),
+            (0x2C02, b"NVIDIA GeForce RTX 5080"),
+            (0x2B85, b"NVIDIA GeForce RTX 5090"),
+            (0x2BB1, b"NVIDIA RTX PRO 6000 Blackwell"),
+        ];
+        for &(did, exp) in cases {
+            let (name, clk, mclk) = lookup_pci_gpu(0x10DE, did);
+            assert_eq!(name, Some(exp), "mismatch for did={did:#06x}");
+            assert!(clk > 0 && mclk > 0, "bad clocks for did={did:#06x}");
+        }
     }
 
     #[test]

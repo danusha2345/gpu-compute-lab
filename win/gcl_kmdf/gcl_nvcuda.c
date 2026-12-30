@@ -1060,6 +1060,7 @@ typedef struct {
     uint32_t is_first;
     uint32_t is_last;
     uint32_t sass_ver;
+    uint32_t boot0;
     uint64_t cb0_va;
     uint64_t next_qmd_va;
     uint64_t sem_va;
@@ -1091,6 +1092,7 @@ typedef struct {
     int32_t cc_major, cc_minor, sm_count, l2_bytes, bus_width, clk_khz, mclk_khz;
     int32_t max_threads_per_sm, max_smem_per_sm, max_smem_optin, max_blocks_per_sm;
     int32_t warp_size, native_wavefront_size, reserved_smem_per_block, async_engine_count, cluster_launch_supported;
+    int32_t tensor_core_gen, fp8_supported, fp4_supported;
     uint64_t default_vram_bytes;
     uint8_t dev_name[96];
 } gcl_rs_hw_profile;
@@ -1107,6 +1109,7 @@ typedef struct {
 } gcl_rs_dev_prop;
 typedef struct { uint32_t action, prog_id, grid_x, block_x, param_bytes, pad; uint8_t params[32]; } gcl_rs_fuse_plan;
 typedef struct { uint64_t st_value, st_size, sec_offset, sec_size; uint32_t sec_type; uint16_t st_shndx; uint8_t st_info, is_constant3; } gcl_rs_elf64_sym;
+typedef char gcl_rs_hw_profile_size_check[(sizeof(gcl_rs_hw_profile) == 192) ? 1 : -1];
 typedef char gcl_rs_kparam_size_check[(sizeof(gcl_kparam) == 6) ? 1 : -1];
 typedef char gcl_rs_device_caps_size_check[(sizeof(gcl_rs_device_caps) == 52) ? 1 : -1];
 typedef char gcl_rs_dev_prop_size_check[(sizeof(gcl_rs_dev_prop) == 56) ? 1 : -1];
@@ -1224,6 +1227,28 @@ extern int32_t gcl_cuda_rs_pctx_set_flags(int32_t dev, int32_t ndevs, uint32_t f
 extern int32_t gcl_cuda_rs_pctx_reset(int32_t dev, int32_t ndevs);
 extern int32_t gcl_cuda_rs_pctx_get_state(int32_t dev, int32_t ndevs, uint32_t *out_flags, int32_t *out_active);
 extern int32_t gcl_cuda_rs_jit_parse_options(uint32_t num_options, const uint32_t *options, const uint64_t *option_values, gcl_rs_jit_options *out);
+typedef struct {
+    uint64_t info_log_buf;
+    uint64_t error_log_buf;
+    uint32_t info_log_size;
+    uint32_t error_log_size;
+    uint32_t target_sm;
+    uint32_t opt_level;
+    uint32_t max_registers;
+    uint32_t threads_per_block;
+    uint32_t jit_opt_flags;
+    uint32_t flags_mask;
+    uint32_t fallback_strategy;
+    uint32_t cache_mode;
+} gcl_rs_jit_compile_config;
+typedef char gcl_rs_jit_compile_config_size_check[(sizeof(gcl_rs_jit_compile_config) == 56) ? 1 : -1];
+extern uint64_t gcl_cuda_rs_jit_cache_key(const uint8_t *ptx, size_t ptx_len, uint32_t sm_target, uint32_t jit_opt_flags, uint32_t rewrite_mode);
+extern int32_t gcl_cuda_rs_jit_cache_validate_cubin(const uint8_t *cubin, size_t cubin_len);
+extern int32_t gcl_cuda_rs_jit_build_compile_config(uint32_t num_options, const uint32_t *options, const uint64_t *option_values, uint32_t default_sm, gcl_rs_jit_compile_config *out_cfg);
+extern size_t gcl_cuda_rs_jit_format_ptxas_flags(const gcl_rs_jit_compile_config *cfg, uint32_t default_sm, uint8_t *out, size_t out_cap);
+extern int32_t gcl_cuda_rs_jit_parse_cutlass_mode(const uint8_t *env_val);
+extern int32_t gcl_cuda_rs_jit_select_disk_cache_dir(const uint8_t *local_appdata, const uint8_t *temp_dir, const uint8_t *disable_env, uint8_t *out_dir, size_t out_cap);
+extern int32_t gcl_cuda_rs_jit_build_cache_paths(const uint8_t *cache_dir, size_t cache_dir_len, uint64_t key, uint32_t pid, uint32_t seq, uint8_t *out_final, size_t out_final_cap, uint8_t *out_tmp, size_t out_tmp_cap);
 
 typedef struct {
     size_t w, h, d;
@@ -2720,6 +2745,7 @@ static CUresult flush_dev_batch_impl(int dev) {
                         spec.is_first = (s == 0U) ? 1U : 0U;
                         spec.is_last = (s + 1U == n) ? 1U : 0U;
                         spec.sass_ver = sass_ver;
+                        spec.boot0 = dc->boot0;
                         spec.cb0_va = dc->batch_ext_cb_va[s] ? dc->batch_ext_cb_va[s] : va_cb;
                         spec.cb0_size_bytes = dc->batch_ext_cb_va[s] ? dc->batch_ext_cb_sz[s] : 0U;
                         spec.next_qmd_va = (s + 1U < n)
@@ -6656,10 +6682,6 @@ static volatile LONG g_ptx_seq = 0;
 static char g_ptxas_path[MAX_PATH] = {0};
 static int g_ptxas_checked = 0;
 
-static uint64_t gcl_fnv1a64(const uint8_t *p, size_t n, uint64_t seed) {
-    return gcl_cuda_rs_fatbin_fnv1a64(p, n, seed);
-}
-
 static const char *gcl_find_ptxas(void) {
     if (g_ptxas_checked) return g_ptxas_path[0] ? g_ptxas_path : NULL;
     g_ptxas_checked = 1;
@@ -6758,13 +6780,92 @@ extern int gcl_cuda_rs_ptx_alt_symbol(
     uint8_t *out, size_t out_cap, size_t *out_len);
 
 static int gcl_ptx_cutlass_mode(void) {
-    const char *e = getenv("GCL6_PTX_CUTLASS_OPT");
-    if (!e || !e[0] || strcmp(e, "0") == 0 || _stricmp(e, "off") == 0) return 0;
-    if (strcmp(e, "2") == 0 || _stricmp(e, "guard") == 0 || _stricmp(e, "auto") == 0) return 2;
-    return 1;
+    return gcl_cuda_rs_jit_parse_cutlass_mode((const uint8_t *)getenv("GCL6_PTX_CUTLASS_OPT"));
 }
 
-static uint8_t *gcl_run_ptxas_once(const char *ptxas, int sm, const char *ptx, size_t ptx_len, size_t *out_len) {
+static char g_jit_disk_dir[MAX_PATH] = {0};
+static int g_jit_disk_checked = 0;
+
+static const char *gcl_jit_disk_cache_dir(void) {
+    if (getenv("GCL6_DISABLE_JIT_CACHE")) {
+        const char *dis = getenv("GCL6_DISABLE_JIT_CACHE");
+        if (dis[0] == '1' || _stricmp(dis, "true") == 0) return NULL;
+    }
+    if (g_jit_disk_checked) return g_jit_disk_dir[0] ? g_jit_disk_dir : NULL;
+    g_jit_disk_checked = 1;
+    char tmp_env[MAX_PATH] = {0};
+    GetTempPathA(MAX_PATH, tmp_env);
+    int n = gcl_cuda_rs_jit_select_disk_cache_dir(
+        (const uint8_t *)getenv("LOCALAPPDATA"),
+        (const uint8_t *)tmp_env,
+        (const uint8_t *)getenv("GCL6_DISABLE_JIT_CACHE"),
+        (uint8_t *)g_jit_disk_dir,
+        sizeof(g_jit_disk_dir));
+    if (n <= 0) {
+        g_jit_disk_dir[0] = '\0';
+        return NULL;
+    }
+    /* Ensure %LOCALAPPDATA%\GCL6\jit_cache (or fallback) directory exists. */
+    char parent[MAX_PATH];
+    strncpy(parent, g_jit_disk_dir, sizeof(parent) - 1);
+    parent[sizeof(parent) - 1] = '\0';
+    char *slash = strrchr(parent, '\\');
+    if (slash) {
+        *slash = '\0';
+        CreateDirectoryA(parent, NULL);
+    }
+    CreateDirectoryA(g_jit_disk_dir, NULL);
+    return g_jit_disk_dir;
+}
+
+static uint8_t *gcl_jit_disk_read(const char *dir, uint64_t key, size_t *out_len) {
+    if (!dir || !key || !out_len) return NULL;
+    char fin[MAX_PATH], tmp[MAX_PATH];
+    if (!gcl_cuda_rs_jit_build_cache_paths((const uint8_t *)dir, strlen(dir), key, 0U, 0U,
+                                           (uint8_t *)fin, sizeof(fin), (uint8_t *)tmp, sizeof(tmp))) {
+        return NULL;
+    }
+    FILE *fp = fopen(fin, "rb");
+    if (!fp) return NULL;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
+    long sz = ftell(fp);
+    if (sz < 64 || sz > (256L * 1024L * 1024L) || fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return NULL; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    if (!buf) { fclose(fp); return NULL; }
+    size_t nr = fread(buf, 1, (size_t)sz, fp);
+    fclose(fp);
+    if (nr != (size_t)sz || !gcl_cuda_rs_jit_cache_validate_cubin(buf, (size_t)sz)) {
+        free(buf);
+        DeleteFileA(fin);
+        return NULL;
+    }
+    *out_len = (size_t)sz;
+    return buf;
+}
+
+static void gcl_jit_disk_write_atomic(const char *dir, uint64_t key, const uint8_t *cubin, size_t len) {
+    if (!dir || !key || !cubin || len < 64 || !gcl_cuda_rs_jit_cache_validate_cubin(cubin, len)) return;
+    char fin[MAX_PATH], tmp[MAX_PATH];
+    DWORD pid = GetCurrentProcessId();
+    LONG seq = InterlockedIncrement(&g_ptx_seq);
+    if (!gcl_cuda_rs_jit_build_cache_paths((const uint8_t *)dir, strlen(dir), key, (uint32_t)pid, (uint32_t)seq,
+                                           (uint8_t *)fin, sizeof(fin), (uint8_t *)tmp, sizeof(tmp))) {
+        return;
+    }
+    FILE *fp = fopen(tmp, "wb");
+    if (!fp) return;
+    size_t nw = fwrite(cubin, 1, len, fp);
+    int rc = fclose(fp);
+    if (nw == len && rc == 0) {
+        if (!MoveFileExA(tmp, fin, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DeleteFileA(tmp);
+        }
+    } else {
+        DeleteFileA(tmp);
+    }
+}
+
+static uint8_t *gcl_run_ptxas_once(const char *ptxas, int sm, const char *flags, const char *ptx, size_t ptx_len, size_t *out_len) {
     char tmpdir[MAX_PATH];
     if (!GetTempPathA(MAX_PATH, tmpdir)) strcpy(tmpdir, ".");
     LONG seq = InterlockedIncrement(&g_ptx_seq);
@@ -6779,7 +6880,11 @@ static uint8_t *gcl_run_ptxas_once(const char *ptxas, int sm, const char *ptx, s
     fclose(fp);
 
     char cmd[1024];
-    snprintf(cmd, sizeof(cmd), "\"%s\" -arch=sm_%d -O3 -o \"%s\" \"%s\"", ptxas, sm, out_f, in_f);
+    if (flags && flags[0]) {
+        snprintf(cmd, sizeof(cmd), "\"%s\" %s -o \"%s\" \"%s\"", ptxas, flags, out_f, in_f);
+    } else {
+        snprintf(cmd, sizeof(cmd), "\"%s\" -arch=sm_%d -O3 -o \"%s\" \"%s\"", ptxas, sm, out_f, in_f);
+    }
     STARTUPINFOA si; PROCESS_INFORMATION pi;
     memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
     memset(&pi, 0, sizeof(pi));
@@ -6813,16 +6918,18 @@ static uint8_t *gcl_run_ptxas_once(const char *ptxas, int sm, const char *ptx, s
     return cubin;
 }
 
-static uint8_t *gcl_jit_ptx_to_cubin(const char *ptx, size_t ptx_len, size_t *out_len) {
+static uint8_t *gcl_jit_ptx_to_cubin_ex(const char *ptx, size_t ptx_len, const gcl_rs_jit_compile_config *cfg, size_t *out_len) {
     if (!ptx || ptx_len == 0 || !out_len) return NULL;
-    int sm = gcl_get_target_sm();
+    int sm = (cfg && cfg->target_sm >= 60U) ? (int)cfg->target_sm : gcl_get_target_sm();
+    uint32_t jit_flags = cfg ? cfg->jit_opt_flags : 3U;
     int opt_mode = gcl_ptx_cutlass_mode();
-    uint64_t h = gcl_fnv1a64((const uint8_t *)ptx, ptx_len, ((uint64_t)sm) ^ ((uint64_t)opt_mode << 32));
+    uint64_t h = gcl_cuda_rs_jit_cache_key((const uint8_t *)ptx, ptx_len, (uint32_t)sm, jit_flags, (uint32_t)opt_mode);
+    uint32_t mem_mode = (uint32_t)opt_mode ^ (jit_flags << 4);
     EnterCriticalSection(&g_um_cs);
     {
         uint64_t cptr = 0;
         size_t clen_hit = 0;
-        if (gcl_cuda_rs_ptx_cache_lookup(h, (uint32_t)sm, (uint32_t)opt_mode, &cptr, &clen_hit) && cptr && clen_hit) {
+        if (gcl_cuda_rs_ptx_cache_lookup(h, (uint32_t)sm, mem_mode, &cptr, &clen_hit) && cptr && clen_hit) {
             uint8_t *cp = (uint8_t *)malloc(clen_hit);
             if (cp) {
                 memcpy(cp, (const void *)(uintptr_t)cptr, clen_hit);
@@ -6835,8 +6942,30 @@ static uint8_t *gcl_jit_ptx_to_cubin(const char *ptx, size_t ptx_len, size_t *ou
     }
     LeaveCriticalSection(&g_um_cs);
 
+    const char *disk_dir = gcl_jit_disk_cache_dir();
+    if (disk_dir) {
+        size_t dlen = 0;
+        uint8_t *dhit = gcl_jit_disk_read(disk_dir, h, &dlen);
+        if (dhit && dlen > 0) {
+            uint8_t *stored = (uint8_t *)malloc(dlen);
+            if (stored) {
+                memcpy(stored, dhit, dlen);
+                uint64_t evicted = 0;
+                EnterCriticalSection(&g_um_cs);
+                gcl_cuda_rs_ptx_cache_insert(h, (uint32_t)sm, mem_mode, (uint64_t)(uintptr_t)stored, dlen, &evicted);
+                LeaveCriticalSection(&g_um_cs);
+                if (evicted) free((void *)(uintptr_t)evicted);
+            }
+            gcl_prof_inc(GCL_PROF_PTX_JIT_CACHE_HITS);
+            *out_len = dlen;
+            return dhit;
+        }
+    }
+
     const char *ptxas = gcl_find_ptxas();
     if (!ptxas) return NULL;
+    char ptxas_flags[128] = {0};
+    (void)gcl_cuda_rs_jit_format_ptxas_flags(cfg, (uint32_t)sm, (uint8_t *)ptxas_flags, sizeof(ptxas_flags));
 
     uint8_t *cubin = NULL;
     size_t clen = 0;
@@ -6846,13 +6975,13 @@ static uint8_t *gcl_jit_ptx_to_cubin(const char *ptx, size_t ptx_len, size_t *ou
         uint8_t *rew = (uint8_t *)malloc(cap);
         size_t rlen = 0; uint32_t rcnt = 0;
         if (rew && gcl_cuda_rs_ptx_rewrite_entries((const uint8_t *)ptx, ptx_len, 1, rew, cap, &rlen, &rcnt) == 0 && rcnt > 0) {
-            cubin = gcl_run_ptxas_once(ptxas, sm, (const char *)rew, rlen, &clen);
+            cubin = gcl_run_ptxas_once(ptxas, sm, ptxas_flags, (const char *)rew, rlen, &clen);
             NLOG("[nvcuda] ptx-jit cutlass opt=1 rewritten=%u cubin=%zu\n", rcnt, clen);
         }
         free(rew);
-        if (!cubin) cubin = gcl_run_ptxas_once(ptxas, sm, ptx, ptx_len, &clen);
+        if (!cubin) cubin = gcl_run_ptxas_once(ptxas, sm, ptxas_flags, ptx, ptx_len, &clen);
     } else if (opt_mode == 2) {
-        cubin = gcl_run_ptxas_once(ptxas, sm, ptx, ptx_len, &clen);
+        cubin = gcl_run_ptxas_once(ptxas, sm, ptxas_flags, ptx, ptx_len, &clen);
         if (cubin && clen > 0) {
             gcl_rs_cubin_ptx_metrics bm;
             if (gcl_cuda_rs_cubin_ptx_metrics(cubin, clen, &bm) == 0) {
@@ -6869,7 +6998,7 @@ static uint8_t *gcl_jit_ptx_to_cubin(const char *ptx, size_t ptx_len, size_t *ou
                 }
                 if (rew && rcnt > 0) {
                     size_t cand_len = 0;
-                    uint8_t *cand = gcl_run_ptxas_once(ptxas, sm, (const char *)rew, rlen, &cand_len);
+                    uint8_t *cand = gcl_run_ptxas_once(ptxas, sm, ptxas_flags, (const char *)rew, rlen, &cand_len);
                     gcl_rs_cubin_ptx_metrics cm;
                     if (cand && cand_len > 0 && gcl_cuda_rs_cubin_ptx_metrics(cand, cand_len, &cm) == 0) {
                         gcl_rs_per_kernel_guard pk;
@@ -6879,7 +7008,7 @@ static uint8_t *gcl_jit_ptx_to_cubin(const char *ptx, size_t ptx_len, size_t *ou
                             size_t mlen = 0; uint32_t mcnt = 0;
                             if (gcl_cuda_rs_ptx_rewrite_entries_masked((const uint8_t *)ptx, ptx_len, try_mode, pk.accept_mask, rew, cap, &mlen, &mcnt) == 0 && mcnt > 0) {
                                 size_t mix_len = 0;
-                                uint8_t *mix = gcl_run_ptxas_once(ptxas, sm, (const char *)rew, mlen, &mix_len);
+                                uint8_t *mix = gcl_run_ptxas_once(ptxas, sm, ptxas_flags, (const char *)rew, mlen, &mix_len);
                                 if (mix && mix_len > 0) {
                                     NLOG("[nvcuda] ptx-jit per-kernel guard mode=%u total=%u accepted=%u rejected=%u mask=0x%llx -> MIXED\n",
                                          try_mode, pk.total_kernels, pk.accepted_count, pk.rejected_count, (unsigned long long)pk.accept_mask);
@@ -6916,17 +7045,20 @@ static uint8_t *gcl_jit_ptx_to_cubin(const char *ptx, size_t ptx_len, size_t *ou
             }
         }
     } else {
-        cubin = gcl_run_ptxas_once(ptxas, sm, ptx, ptx_len, &clen);
+        cubin = gcl_run_ptxas_once(ptxas, sm, ptxas_flags, ptx, ptx_len, &clen);
     }
 
     if (cubin && clen > 0) {
         gcl_prof_inc(GCL_PROF_PTX_JIT_COMPILES);
+        if (disk_dir) {
+            gcl_jit_disk_write_atomic(disk_dir, h, cubin, clen);
+        }
         uint8_t *stored = (uint8_t *)malloc(clen);
         if (stored) {
             memcpy(stored, cubin, clen);
             uint64_t evicted = 0;
             EnterCriticalSection(&g_um_cs);
-            gcl_cuda_rs_ptx_cache_insert(h, (uint32_t)sm, (uint32_t)opt_mode, (uint64_t)(uintptr_t)stored, clen, &evicted);
+            gcl_cuda_rs_ptx_cache_insert(h, (uint32_t)sm, mem_mode, (uint64_t)(uintptr_t)stored, clen, &evicted);
             LeaveCriticalSection(&g_um_cs);
             if (evicted) free((void *)(uintptr_t)evicted);
         }
@@ -6934,6 +7066,8 @@ static uint8_t *gcl_jit_ptx_to_cubin(const char *ptx, size_t ptx_len, size_t *ou
     }
     return cubin;
 }
+
+static __declspec(thread) const gcl_rs_jit_compile_config *g_tls_jit_cfg = NULL;
 
 DLLEXPORT CUresult cuModuleLoadData(CUmodule *module, const void *image) {
     if (!module || !image) return CUDA_ERROR_INVALID_VALUE;
@@ -6973,7 +7107,7 @@ DLLEXPORT CUresult cuModuleLoadData(CUmodule *module, const void *image) {
     if (clen >= 65536) MLOG("[ms] modload len=%zu KiB\n", clen >> 10);
     if (!cubin && gcl_looks_like_ptx((const uint8_t *)image, 4096)) {
         size_t plen = strlen((const char *)image);
-        uint8_t *jit = gcl_jit_ptx_to_cubin((const char *)image, plen, &clen);
+        uint8_t *jit = gcl_jit_ptx_to_cubin_ex((const char *)image, plen, g_tls_jit_cfg, &clen);
         if (jit && clen > 0) { cubin = jit; owned = 1; }
     }
     if (!cubin) {
@@ -7007,12 +7141,17 @@ DLLEXPORT CUresult cuModuleLoadData(CUmodule *module, const void *image) {
     return CUDA_SUCCESS;
 }
 DLLEXPORT CUresult cuModuleLoadDataEx(CUmodule *m, const void *img, unsigned int numOpt, void *opt, void **optVal) {
-    gcl_rs_jit_options jopt;
-    CUresult jrc = (CUresult)gcl_cuda_rs_jit_parse_options(numOpt, (const uint32_t *)opt, (const uint64_t *)(const void *)optVal, &jopt);
+    gcl_rs_jit_compile_config jcfg;
+    CUresult jrc = (CUresult)gcl_cuda_rs_jit_build_compile_config(
+        numOpt, (const uint32_t *)opt, (const uint64_t *)(const void *)optVal, (uint32_t)gcl_get_target_sm(), &jcfg);
     if (jrc != CUDA_SUCCESS) return jrc;
-    if (jopt.info_log_buf && jopt.info_log_size) ((char *)(uintptr_t)jopt.info_log_buf)[0] = '\0';
-    if (jopt.error_log_buf && jopt.error_log_size) ((char *)(uintptr_t)jopt.error_log_buf)[0] = '\0';
-    return cuModuleLoadData(m, img);
+    if (jcfg.info_log_buf && jcfg.info_log_size) ((char *)(uintptr_t)jcfg.info_log_buf)[0] = '\0';
+    if (jcfg.error_log_buf && jcfg.error_log_size) ((char *)(uintptr_t)jcfg.error_log_buf)[0] = '\0';
+    const gcl_rs_jit_compile_config *prev = g_tls_jit_cfg;
+    g_tls_jit_cfg = &jcfg;
+    CUresult rc = cuModuleLoadData(m, img);
+    g_tls_jit_cfg = prev;
+    return rc;
 }
 DLLEXPORT CUresult cuModuleLoad(CUmodule *module, const char *fname) {
     if (!module || !fname || !fname[0]) return CUDA_ERROR_INVALID_VALUE;

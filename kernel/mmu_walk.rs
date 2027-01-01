@@ -164,6 +164,14 @@ pub unsafe extern "C" fn gcl_rs_mmu_fill_pt0_pfns(
     if pfn_offset.checked_add(count as usize).is_none() {
         return 0;
     }
+    let mut chk = 0u32;
+    while chk < count {
+        let pfn = unsafe { pfns.add(pfn_offset + (chk as usize)).read() };
+        if (pfn >> 52) != 0 {
+            return 0;
+        }
+        chk += 1;
+    }
 
     let cached = (aperture_flags & GCL_MMU_FLAG_CACHED) != 0;
     let mut k = 0u32;

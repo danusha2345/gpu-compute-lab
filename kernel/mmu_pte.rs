@@ -4,22 +4,24 @@
 const GCL_GRAPH_ARENA_MAX_CHUNKS: u32 = 64;
 const VID_MASK: u64 = ((1u64 << 25) - 1u64) << 8;
 
+const SYS_PA_MASK: u64 = 0x000f_ffff_ffff_f000;
+
 /// Uncached coherent system-memory leaf PTE (`VOL` bit 3 set).
 #[unsafe(no_mangle)]
 pub extern "C" fn gcl_mmu_pte_sys(pa: u64) -> u64 {
-    (6u64 << 56) | ((pa >> 4) | 4u64) | (1u64 << 3) | 1u64
+    (6u64 << 56) | (((pa & SYS_PA_MASK) >> 4) | 4u64) | (1u64 << 3) | 1u64
 }
 
 /// L2-cached system-memory leaf PTE (no `VOL` bit) for read-only CodeArena & UVA tables.
 #[unsafe(no_mangle)]
 pub extern "C" fn gcl_mmu_pte_sys_cached(pa: u64) -> u64 {
-    (6u64 << 56) | ((pa >> 4) | 4u64) | 1u64
+    (6u64 << 56) | (((pa & SYS_PA_MASK) >> 4) | 4u64) | 1u64
 }
 
 /// L2-cached local VRAM leaf PTE matching `kernel/nv_mmu.rs::pte`.
 #[unsafe(no_mangle)]
 pub extern "C" fn gcl_mmu_pte_vid(pa: u64) -> u64 {
-    let loc = ((pa >> 4) & VID_MASK) | ((pa >> 37) << 36);
+    let loc = ((pa >> 4) & VID_MASK) | (((pa >> 37) & 0xf) << 36);
     (6u64 << 56) | loc | 1u64
 }
 

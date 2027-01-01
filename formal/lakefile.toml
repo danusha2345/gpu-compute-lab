@@ -1,0 +1,10 @@
+name = "gcl_lean_verify"
+version = "0.1.0"
+defaultTargets = ["GclVerify", "gcl_check"]
+
+[[lean_lib]]
+name = "GclVerify"
+
+[[lean_exe]]
+name = "gcl_check"
+root = "Main"

@@ -618,7 +618,11 @@ pub unsafe extern "C" fn gcl_rs_ufsm_eval_fwsec_result(
     if frts_end < GCL_RS_UFSM_WPR2_ALIGN || (frts_end & (GCL_RS_UFSM_WPR2_ALIGN - 1)) != 0 {
         return GCL_RS_UFSM_ERR_EINVAL;
     }
-    let booter_hi = (((frts_end - GCL_RS_UFSM_WPR2_ALIGN) >> 12) << 4) as u32;
+    let hi_pages = (frts_end - GCL_RS_UFSM_WPR2_ALIGN) >> 12;
+    if hi_pages > 0x0fff_ffff {
+        return GCL_RS_UFSM_ERR_ERANGE;
+    }
+    let booter_hi = (hi_pages << 4) as u32;
     unsafe {
         *out = GclRsUfsmFwsecResult {
             frts_lo: wpr_lo,

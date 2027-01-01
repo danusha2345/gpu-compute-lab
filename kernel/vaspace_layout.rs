@@ -177,13 +177,15 @@ pub fn plan_vaspace_layout(input: &GclVaspaceLayoutInput) -> Option<GclVaspaceLa
     let hi_big = big_cnt.saturating_mul(slot.saturating_add(1)) / parts;
     let pages_per_pde1 = GCL_VASPACE_PTS_PER_PDE1 * GCL_VASPACE_PAGES_PER_PT;
 
+    let small_start = lo_pt.checked_mul(GCL_VASPACE_PAGES_PER_PT)?;
+    let small_count = hi_pt
+        .saturating_sub(lo_pt)
+        .checked_mul(GCL_VASPACE_PAGES_PER_PT)?;
     out.va_slot = slot as u32;
     out.big_va_start_page = lo_big.saturating_mul(pages_per_pde1);
     out.big_va_count_pages = hi_big.saturating_sub(lo_big).saturating_mul(pages_per_pde1);
-    out.small_va_start_page = lo_pt.saturating_mul(GCL_VASPACE_PAGES_PER_PT) as u32;
-    out.small_va_count_pages = hi_pt
-        .saturating_sub(lo_pt)
-        .saturating_mul(GCL_VASPACE_PAGES_PER_PT) as u32;
+    out.small_va_start_page = u32::try_from(small_start).ok()?;
+    out.small_va_count_pages = u32::try_from(small_count).ok()?;
 
     Some(out)
 }

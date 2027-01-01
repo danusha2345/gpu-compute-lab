@@ -190,7 +190,11 @@ pub unsafe extern "C" fn gcl_bar1_slide_base(
     {
         return GCL_BAR1_SLIDE_INVALID;
     }
-    if target_pa >= cur_base {
+    if target_pa >= cur_base
+        && cur_base
+            .checked_add(map_bytes)
+            .is_some_and(|cur_end| cur_end <= vram_free_limit)
+    {
         if let Some(end_off) = (target_pa - cur_base).checked_add(length) {
             if end_off <= map_bytes {
                 unsafe {

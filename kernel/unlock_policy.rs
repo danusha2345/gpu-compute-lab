@@ -246,13 +246,19 @@ const CARDS: &[CardSpec] = &[
 
 const _: () = assert!(CARDS.len() <= GCL_RS_UNLOCK_MAX_CARDS);
 
-/// Extract 9-bit chip ID from `NV_PMC_BOOT_0` (`(boot0 >> 20) & 0x1ff`).
+/// Extract chip ID from `NV_PMC_BOOT_0` (matches `gpu_unlock_gates::chip_from_boot0`,
+/// preserving 12-bit Blackwell GB21x `hi8 == 0x21` and 9-bit Turing..GB20x with foundry bits).
 #[inline]
 pub const fn chip_from_boot0(boot0: u32) -> u32 {
-    (boot0 >> 20) & 0x1ff
+    let hi8 = (boot0 >> 24) & 0xff;
+    if hi8 == 0x21 {
+        (boot0 >> 20) & 0xfff
+    } else {
+        (boot0 >> 20) & 0x1ff
+    }
 }
 
-/// Classify NVIDIA GPU architecture from a 9-bit `PMC_BOOT_0` chip ID.
+/// Classify NVIDIA GPU architecture from a `PMC_BOOT_0` chip ID.
 #[inline]
 pub const fn arch_from_chip(chip: u32) -> u32 {
     match chip {
@@ -260,7 +266,7 @@ pub const fn arch_from_chip(chip: u32) -> u32 {
         0x170..=0x17f => GCL_RS_UNLOCK_ARCH_AMPERE,
         0x180..=0x18f => GCL_RS_UNLOCK_ARCH_HOPPER,
         0x190..=0x19f => GCL_RS_UNLOCK_ARCH_ADA,
-        0x1b0..=0x1bf => GCL_RS_UNLOCK_ARCH_BLACKWELL,
+        0x1b0..=0x1bf | 0x210..=0x21f => GCL_RS_UNLOCK_ARCH_BLACKWELL,
         _ => GCL_RS_UNLOCK_ARCH_UNKNOWN,
     }
 }
@@ -732,6 +738,12 @@ mod tests {
         );
         assert_eq!(
             gcl_rs_unlock_classify_arch(0, 0x2b85),
+            GCL_RS_UNLOCK_ARCH_BLACKWELL
+        );
+        // Lean-verified regression: GB21x (0x2120_00a1) must classify as Blackwell even with RTX 3090 PCI ID.
+        assert_eq!(chip_from_boot0(0x2120_00a1), 0x212);
+        assert_eq!(
+            gcl_rs_unlock_classify_arch(0x2120_00a1, 0x2204),
             GCL_RS_UNLOCK_ARCH_BLACKWELL
         );
 

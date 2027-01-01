@@ -175,18 +175,21 @@ pub fn parse_nv_info_fn(
             }
         } else if fmt == EIFMT_SVAL && attr == EIATTR_FRAME_SIZE && asz >= 8 {
             if let Some(v) = read_u32_le(nv_info_fn, p + 4)
+                && v != u32::MAX
                 && v > summary.frame_sz
             {
                 summary.frame_sz = v;
             }
         } else if fmt == EIFMT_SVAL && attr == EIATTR_MIN_STACK_SIZE && asz >= 8 {
             if let Some(v) = read_u32_le(nv_info_fn, p + 4)
+                && v != u32::MAX
                 && v > summary.stack_sz
             {
                 summary.stack_sz = v;
             }
         } else if fmt == EIFMT_SVAL && attr == EIATTR_MAX_STACK_SIZE && asz >= 8 {
             if let Some(v) = read_u32_le(nv_info_fn, p + 4)
+                && v != u32::MAX
                 && v > summary.max_stack_sz
             {
                 summary.max_stack_sz = v;
@@ -282,9 +285,9 @@ pub fn apply_nv_info_mod(
                 && (st_info & 0x0F) == STT_FUNC
             {
                 match attr {
-                    EIATTR_FRAME_SIZE if v > summary.frame_sz => summary.frame_sz = v,
-                    EIATTR_MIN_STACK_SIZE if v > summary.stack_sz => summary.stack_sz = v,
-                    EIATTR_MAX_STACK_SIZE if v > summary.max_stack_sz => summary.max_stack_sz = v,
+                    EIATTR_FRAME_SIZE if v != u32::MAX && v > summary.frame_sz => summary.frame_sz = v,
+                    EIATTR_MIN_STACK_SIZE if v != u32::MAX && v > summary.stack_sz => summary.stack_sz = v,
+                    EIATTR_MAX_STACK_SIZE if v != u32::MAX && v > summary.max_stack_sz => summary.max_stack_sz = v,
                     EIATTR_CRS_STACK_SIZE if v > summary.crs_sz => summary.crs_sz = v,
                     _ => {}
                 }
@@ -583,10 +586,22 @@ mod tests {
         assert_eq!(params[1], GclKernelParam { ord: 1, off: 8, sz: 4 });
         assert_eq!(sum.frame_sz, 40);
         assert_eq!(sum.stack_sz, 64);
-        assert_eq!(sum.max_stack_sz, u32::MAX);
+        assert_eq!(sum.max_stack_sz, 0);
         assert_eq!(sum.crs_sz, 16);
         assert_eq!(sum.barriers, 3);
         assert_eq!(sum.lmem_bytes, 96);
+
+        // Lean-verified regression: u32::MAX sentinel must NOT clobber a prior valid frame/stack size.
+        let mut reg = Vec::new();
+        let mut f1 = [0u8; 8];
+        f1[4..8].copy_from_slice(&16384u32.to_le_bytes());
+        push_sval(&mut reg, EIATTR_FRAME_SIZE, &f1);
+        let mut f2 = [0u8; 8];
+        f2[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        push_sval(&mut reg, EIATTR_FRAME_SIZE, &f2);
+        let sum_reg = parse_nv_info_fn(&reg, 0, &mut []);
+        assert_eq!(sum_reg.frame_sz, 16384);
+        assert_eq!(sum_reg.lmem_bytes, 16384);
     }
 
     #[test]

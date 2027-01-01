@@ -64,3 +64,18 @@ jobs:
           cargo run --bin gcl -- intel-virt selftest
           cargo run --bin gcl -- amd-virt selftest
           cargo run --bin gcl -- bench p2p-virt - 1024 7 2
+
+  lean4-formal-verification:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan (Lean 4)
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build Lean 4 proofs & run conformance vectors
+        working-directory: formal
+        run: |
+          lake build
+          lake exe gcl_check
+          ! grep -rnE '\b(sorry|admit|axiom)\b' GclVerify/
